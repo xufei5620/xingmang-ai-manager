@@ -179,7 +179,15 @@ export function isUsedUpKeyLimit(key: { remainQuota: number; unlimitedQuota: boo
   return !key.unlimitedQuota && !(key.remainQuota > 0)
 }
 
-export const inheritedKeyExpiredMessage = '原密钥已到期，本次未自动更换。如需继续使用，请再次点击，将更换为新密钥。'
+/**
+ * 撤销的那把已经过了有效期（KEY-04，yoyo 2026-12-14「到期确认改」）：自动同步、「重新同步」、「重新写入密钥」都停在这句，
+ * 记下的额度设置留着；只有客户在密钥页点「确认更换」（confirmExpiredReplacement）才照抄上限、去掉有效期换新。
+ * 首页认这句给「前往确认」，密钥页认这句换成「确认更换」。
+ */
+export const inheritedKeyExpiredMessage = '原密钥已过有效期，本次未自动更换。如需继续使用，请前往「个人中心 › 密钥」确认更换。'
+
+/** 撤销以后还没跑完的旧操作又拿这把去写工具、查型号、复制（KEY-03）。 */
+export const revokedAccountKeyMessage = '该密钥已撤销，请重新选择密钥。'
 
 export interface ManagedCliKeyLimit {
   provider: ProviderId

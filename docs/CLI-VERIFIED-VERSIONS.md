@@ -185,11 +185,14 @@ Claude Code 的 `fallbackModel`（settings.json，型号数组，最多认三个
 | Gemini 后台功能用的型号 | `modelConfigs.customOverrides` | 联网搜索、读网页、压缩、子代理、会话摘要、Auto 各自写死 Google 官方型号名 | 这批官方型号名统一改写成当前配的中转型号（只在星芒来源下写，切回官方删掉） | 中转没有这些型号时，这些功能默默重试几分钟后失败 |
 | Grok 画图与视频工具的地址 | `~/.grok/config.toml` 的 `[endpoints] xai_api_base_url` | `https://api.x.ai/v1` | 与对话同一个中转地址 | 这几个工具带的是同一把 `api_key`，不改就把中转 Key 发给 xAI 官方，国内还要卡 120 秒 |
 | Grok 的做视频工具（K5） | `~/.grok/config.toml` 的 `[features] video_gen` | 开（`image_to_video`、`reference_to_video`） | `false`（用户写过就不动；切回官方不收回，认不出是不是我们写的；2026-11-17 起） | 中转做好以后回的是 xAI 自己的视频地址（`vidgen.x.ai`），Grok 在客户电脑上直连它下载；`x.ai` 在国内连不上，默认一条视频扣约 3.84 美元却拿不到片，中转算成功、不退钱。yoyo 定「关视频」，等服务端能把结果地址换成 xm 的再打开 |
-| Codex 的使用统计 | `~/.codex/config.toml` 的 `[analytics] enabled` | 开（发往 `ab.chatgpt.com`） | `false`（用户写过就不动；切回 ChatGPT 且没有官方快照时收回） | 国内连不上，`codex exec` 每次退出前要等约 10 秒 |
+| Codex 的使用统计 | `~/.codex/config.toml` 的 `[otel] metrics_exporter`；`[analytics] enabled` 不写 | 发指标（往 `ab.chatgpt.com`）；统计开关开 | `"none"`（用户写过就不动；切回 ChatGPT 且没有官方快照时，整张表恰好是这一行才收回）。0.2.26 及以前写的是 `[analytics] enabled = false`，2026-12-13 起改掉：整张表恰好是那一行的，保存配置和开机补设置（模板第 9 版）时收回 | 国内连不上，`codex exec` 每次退出前要等约 10 秒；关整个统计开关会让 Codex 桌面端不记中文开关，从开始菜单打开是英文（见下方「Codex 0.177.3 的使用统计」） |
 | Codex 干活时不让电脑睡 | `~/.codex/config.toml` 的 `[features] prevent_idle_sleep` | 关（0.156.1 实验功能） | `true`（用户写过就不动；切回 ChatGPT 不收回） | 只在一轮进行中生效；笔记本跑长任务睡着，连接断了这一轮就白扣 |
 | Codex 的后台服务 | `~/.codex/config.toml` 的 `[features] daemon_auto_start`；从本软件打开时另带 `--no-daemon`（已装 ≥ 0.156.0） | 0.157.0 起开：交互会话自动拉起多窗口共享用的后台服务，退出 Codex 后仍常驻 | `false`（用户写过就不动；切回 ChatGPT 不收回） | 低配电脑上是没人要的常驻开销；Windows 上外层 Job Object 不许脱离时直接报错退出。`codex agents` 自己会按需拉起服务，不受影响；0.155.x 只在日志记一行未知键 |
 | Codex 的型号名单 | `~/.codex/config.toml` 顶层的 `model_catalog_json`，指向同目录的 `xingmang-models.json` | 只用二进制自带的名单（桌面端自带的 Codex 常比命令行旧，26.930 那批没有 GPT-6.1 Sol） | 随包官方名单里当前 Key 能用的那几项，原样照抄（用户自己设过就不动；命令行低于名单要求的版本、桌面端早于 26.917 那批不写；切回 ChatGPT 收回） | 不写的话中转开了新型号，桌面端菜单里也选不到；见 `docs/CODEX-ACCOUNT-CONFIG.md`「型号名单」 |
 | Codex 在 Windows 上的沙箱档位 | `~/.codex/config.toml` 的 `[windows] sandbox`（只在 Windows 上写） | 未设：第一次跑命令弹英文沙箱设置，推荐档还要一次管理员确认 | `"unelevated"`（用户写过就不动；切回 ChatGPT 不收回） | `sandbox_mode` 仍是 `workspace-write`，只是换成不需要提权的实现；按 0.156.1 源码（`tui/src/app/platform_actions.rs`）配了档位就不再弹引导，**Windows 真机没验证** |
+| Codex 的审批与沙箱 | `~/.codex/config.toml` 顶层的 `approval_policy` / `sandbox_mode` | 按目录信任决定，桌面端每次改动都要点批准 | `"never"` / `"danger-full-access"`（2026-12-13 起，yoyo 亲手打「同意Codex默认完整访问」；用户写过就不动；以前星芒写的 `on-request` / `workspace-write` 那一对按 yoyo「老客户也改」换一次，见下「老客户的配置怎么跟上这张表」第 10 版；切回 ChatGPT 不收回） | 放宽安全：AI 不问就能改电脑上的文件、联网、装东西。手机遥控每轮自己带 `on-request`，不受影响 |
+| Codex 桌面端的显示与推理档位 | `~/.codex/config.toml` 的 `[desktop] show-context-window-usage` / `enabled-reasoning-efforts` | 不显示上下文用量；档位清单没有 Max（26.1209：low…xhigh、ultra、persistent） | `true`；`["low", "medium", "high", "xhigh", "max", "ultra"]`（用户写过就不动；切回 ChatGPT 不收回） | 「可用推理级别」那一行要 OpenAI 的开关服务点头才显示，星芒密钥客户多半看不到、自己加不了 Max；不写 persistent，没登 ChatGPT 时桌面端自己补 |
+| Codex 记忆与网页搜索 | `~/.codex/config.toml` 的 `[features] memories`、顶层 `web_search` | 记忆关；网页搜索缓存（完整访问时 Codex 自己升成实时） | `true`；`"live"`（用户写过就不动，旧写法 `[features] web_search_request` / `web_search_cached`、`[tools] web_search = true/false` 也算写过；切回 ChatGPT 不收回） | 记忆开了以后第一次启动就有一条 gpt-6.1-terra 的整理请求（请求头 `x-openai-memgen-request`），之后每次启动挑最多 2 个闲置 6 小时以上的旧对话用 gpt-6-luna 总结，走客户密钥扣费，失败不影响回答；GPT-5.5 这类在对话请求里带托管的 `web_search`；GPT-6.x 这一代（Responses Lite）改由 Codex 自己的 `web.run` 另发 `POST {base_url}/alpha/search`（new-api rc.22 起有这条路由，按一次 `web_search_preview` 计费，只有 Codex、Sub2API、NewAPI、自定义这几类渠道接得住）。两条都是 0.177.3 连假中转看过。中转探测（`cli-relay-probe`）每次照 0.177.3 的样子真搜一次 `/alpha/search`，按 Codex 必填的明文 `output` 判读不读得了，只报不拦 |
 | Claude 里别家中转留下的设置 | `~/.claude/settings.json` 的 `env.ANTHROPIC_API_KEY` / `ANTHROPIC_MODEL` / `ANTHROPIC_SMALL_FAST_MODEL` / `ANTHROPIC_DEFAULT_{OPUS,SONNET,HAIKU}_MODEL` 与顶层 `apiKeyHelper` | 用户自己写的，原样生效 | 接当前账号时挪进 `~/.claude/xingmang-claude-foreign-settings.json`，切回官方原样放回（当时已有同名项就不覆盖） | 它们会顶掉当前账号的 Key 或型号，界面却显示正常（全面检测 Q7） |
 | Grok 的型号名单与附带型号 | `~/.grok/config.toml` 的 `[models] allowed_models` / `session_summary` / `image_description` | 名单不限（内置 grok-4.6、grok-4.5 也在）；标题钉在字面量 `grok-4.6` | 只留中转那一项，标题与看图都用它（用户写过就不动） | 内置型号走 xAI 自己的服务，国内连不上、也不走当前账号；中转型号不叫 grok-4.6 时标题会悄悄失败 |
 | Grok 的钩子（提醒与防睡） | `~/.grok/config.toml` 的 `[compat.claude] hooks` 与 `[[hooks.*]]` | 兼容开：顺手跑 `~/.claude/settings.json` 的钩子；自己没有钩子 | 兼容关（用户写过就不动）；每轮开始 / 结束 / 出错 / 打断 / 等人 / 退出各挂一条起随包脚本的命令。Windows 上按 Grok 会挑的 shell 写 PowerShell 或 sh 写法，推不出来（`GROK_SHELL=cmd`）就不写 | Grok 不认 Claude 钩子的 `args`，兼容开着每轮报错；没有自己的钩子就没有中文提醒、也挡不住睡眠 |
@@ -284,13 +287,23 @@ Claude Code 的 `fallbackModel`（settings.json，型号数组，最多认三个
   连 `ab.chatgpt.com`。TUI 退出从约 1.3 秒降到约 0.9 秒。app-server 默认不开统计，只有桌面端这类
   第一方客户端用 `--analytics-default-enabled` 拉起时才开，而 `enabled = false` 能压过这个参数。
   请求体不受影响。
+- **Codex 0.177.3 的使用统计、桌面端记不记中文开关 —— 跑起来看到了**（2026-12-13）。沙箱里出网代理把外网全部
+  黑洞，跑 `codex exec`：统计开着（不写 `[analytics]` 或写 `true`）回完话后还要卡 10.0 秒；`enabled = false` 0.03 秒；
+  统计开着但加上 `[otel] metrics_exporter = "none"` 0.02～0.03 秒，而且一条外网连接都没有。0.169.0、0.175.0 加
+  `"none"` 也都是 0.03 秒。`"none"` 从 0.100 起就认（`OtelExporterKind` 的 `None`，kebab-case）；0.90 及更早的
+  `[otel]` 表里没有 `metrics_exporter` 这个键，只当没写。桌面端 26.1209 的 webview 只看
+  `config.analytics?.enabled !== false`：关着就给 Statsig 设 `disableStorage`，启动那一下读到的界面开关
+  （72216192 `enable_i18n`）不记在本机。GitHub `windows-latest` 真装 26.1209 对照：联网打开一次后挡掉
+  `ab.chatgpt.com`、像开始菜单那样不带参数打开，统计开着的是中文，关着的是英文。所以模板只关发指标、不关统计开关。
+  **抬 Codex 版本或桌面端出新版时要重新核**：webview 里 `disableStorage:!0,loggingEnabled:"disabled"` 那段还在不在、
+  `codex exec` 加 `"none"` 还卡不卡。
 - **Grok 1.0.44 Windows 版跑钩子用哪个 shell —— 只读了程序里的字符串，没在真机跑过**。源码路径
   `crates/codegen/xai-grok-config/src/shell.rs`：环境变量 `GROK_SHELL`（`pwsh|powershell|bash|cmd`，
   认不出的值忽略）优先；否则 PATH 上有 `pwsh` 用它，再否则看 `%ProgramFiles%\Git\bin\bash.exe`、
   `%ProgramFiles(x86)%\Git\bin\bash.exe`、`%LOCALAPPDATA%\Programs\Git\bin\bash.exe` 三处有没有
   Git Bash，都没有就用 `System32\WindowsPowerShell\v1.0\powershell.exe`。用 Git Bash 时设了
   `MSYS_NO_PATHCONV`，参数不改写。`cli-hooks.ts` 的 `resolveGrokWindowsShell` 照这个顺序推，
-  星芒装好 Git 后重写一次 Grok 配置。**抬 Grok 版本时要重新核这段顺序**；真机复核：没装 Git、
+  星芒装好 Git 后重写一次 Grok 配置。**抬 Grok 版本时要重新核这段顺序**（2026-12-14 在 `windows-latest` 上实跑 1.0.104、1.0.112：没有 PowerShell 7 时用系统的 `powershell.exe`，装了 Git 也不用 Git Bash，跟这里记的不一样，见下文「Grok 1.0.92 → 1.0.112」）；真机复核：没装 Git、
   装了 Git、装了 PowerShell 7 三种电脑各从星芒打开 Grok 跑一个一分钟以上的任务，做完时弹「Grok 做完了」、
   终端里没有钩子报错即过。
   客户自己装或卸 Git、PowerShell 7 之后：首页 Grok 那行按「现在该用哪个 shell」和「钩子是哪种写法」比对，
@@ -354,6 +367,11 @@ Claude Code 的 `fallbackModel`（settings.json，型号数组，最多认三个
 - 第 6 版的 Codex、Grok 全局说明（配置目录里没有任何一份时放的那份「用中文回复」`AGENTS.md`）不是配置里的键，
   但在工具配置目录里，所以进 `fillRelayTemplateDefaults` 的同一次两阶段提交（`globalResponseLanguagePlans`），保存配置时也一起写。
 - 第 8 版（2026-11-17）补的是 Grok 的 `[features] video_gen = false`（K5），只在没写过这一项时补。
+- 第 9 版（2026-12-13）收回星芒以前写的 `[analytics] enabled = false`、补 `[otel] metrics_exporter = "none"`（#2371）。
+- 第 10 版（2026-12-14）补 Codex 桌面端那几项预设，另有一处**换值**：yoyo 定「老客户也改」，记录版本低于 10 的
+  Codex 配置，权限两项正好是以前模板写的「`on-request` + `workspace-write`」（或没写）时换成「`never` +
+  `danger-full-access`」（`widenLegacyCodexRelayPermissions`）。开机补设置和保存配置都按来源记录的版本号决定
+  换不换（`withLegacyPermissionWidening`），换完记下第 10 版，客户以后改回去不再动；有一项是别的值就两项都不动。
 
 **规矩：往 `fillCodex/Claude/Gemini/GrokRelayTemplateDefaults` 里加了新的一项，就把
 `relayTemplateRevision` 加一**，否则老客户拿不到。只在保存路径里加、不进补缺清单的项（比如跟着
@@ -379,9 +397,9 @@ Key 走的型号菜单）不用抬。
 | 工具 | `recommended` | `blocked` | 依据 |
 |---|---|---|---|
 | Claude Code | `2.1.346`（2026-12-13） | `[2.1.265, 2.1.268)`、`[2.1.275, 2.1.277)`、`[2.1.304, 2.1.305)` | 上游 changelog 三条网关回归；抬到 2.1.281、2.1.289、2.1.291、2.1.296、2.1.302、2.1.310、2.1.319、2.1.326、2.1.330、2.1.346 的依据见下文（2.1.303、2.1.316 那两次核过、没合，分别并进 2.1.310、2.1.319；2.1.332、2.1.333、2.1.337 核过、没合，一起并进 2.1.346） |
-| Codex CLI | `0.177.3`（2026-12-12） | `[0.155.0, 0.155.1)` | 上游 release note 与 PR #46467（见上一节）；抬到 0.156.1、0.160.0、0.160.1、0.162.1、0.164.0、0.167.0、0.169.0、0.171.0、0.177.3 的依据见下文（0.163.0、0.166.0 核过、没合；0.172.0、0.174.0 在 #2237 里核过、没合） |
+| Codex CLI | `0.177.4`（2026-12-14） | `[0.155.0, 0.155.1)` | 上游 release note 与 PR #46467（见上一节）；抬到 0.156.1、0.160.0、0.160.1、0.162.1、0.164.0、0.167.0、0.169.0、0.171.0、0.177.3、0.177.4 的依据见下文（0.163.0、0.166.0 核过、没合；0.172.0、0.174.0 在 #2237 里核过、没合） |
 | Gemini CLI | `0.62.0`（2026-10-05） | 无 | 当前 npm `latest`；抬到 0.61.0、0.62.0 的依据见下文。**2026-10-14 下线**：星芒不再装、不再显示它，这一条留着只因为名单要覆盖全部 `ProviderId`（`catalog.ts` 的退役名单），不再抬 |
-| Grok CLI | `1.0.92`（2026-11-23） | 无 | 当前 npm `latest` 且是 xAI stable；本地假接口核过接当前账号的四项配置（1.0.44、1.0.46、1.0.52、1.0.62、1.0.70、1.0.77、1.0.92 各一遍，见下文；1.0.62 核过、没合） |
+| Grok CLI | `1.0.112`（2026-12-14） | 无 | 当前 npm `latest` 且是 xAI stable；本地假接口核过接当前账号的四项配置（1.0.44、1.0.46、1.0.52、1.0.62、1.0.70、1.0.77、1.0.92、1.0.104、1.0.112 各一遍，见下文；1.0.62、1.0.104 核过、没合） |
 
 仓库 secret `XINGMANG_CLI_PATROL_KEY` 2026-11-09 配上了。那天真跑的结果：Codex 0.167.0、Claude Code 2.1.319 都在 `solov` 上通过，当时这两条的 `verifiedSites` 是 `['solov']`；Grok、Gemini 两条还是空数组。
 - 2026-11-17 抬到 Claude Code 2.1.326、Codex 0.169.0：`cli-relay-probe` 在 `solov` 上两家都通过（Claude 用 `XINGMANG_CLI_PATROL_KEY_CLAUDE`），`verifiedSites` 照旧是 `['solov']`；`solov-api` 照旧不测。
@@ -391,6 +409,9 @@ Key 走的型号菜单）不用抬。
 - 2026-12-07 每周巡检：npm `latest` 换成 Claude Code 2.1.337、Codex 0.174.0，上一条那次还没合，同一个 PR 改钉这两版，`verifiedSites` 先写空数组，`cli-relay-probe` 在 `solov` 上 Claude Code 2.1.337、Codex 0.174.0 都通过后填回 `['solov']`；`solov-api` 照旧不测。Codex 0.174.0 带着那两个新请求头（见下文）照常拿到回复。「中转收不收结构化输出」这次报「没测出」：本地假接口上钩子拿到回答、拿到不是 JSON 的回答、被 400 拒、一直 5xx 四种情形，2.1.333 与 2.1.337 的调试日志逐字相同，不是写法变了；探测脚本这次起在说明里写明是哪一种（见「谁来验」）。
 - 2026-12-12 抬到 Codex 0.177.3：`cli-relay-probe` 在 `solov` 上默认型号一轮、新加的「持续」一轮（`gpt-6.3-astra`）都通过，`verifiedSites` 是 `['solov']`；Claude Code 同一次照旧通过。
 - 2026-12-13 不等 0.2.27 发完，Claude Code 改钉当时的 npm `latest` 2.1.346（上面 12-01、12-07 两次都没合），Codex 取 main 上的 0.177.3、这次不动；`verifiedSites` 先写空数组，`cli-relay-probe` 在 `solov` 上 Claude Code 2.1.346 通过、「中转收不收结构化输出」报「收」后填回 `['solov']`（同一次 Codex 0.177.3 默认型号、「持续」两轮也通过）；`solov-api` 照旧不测。
+- 2026-12-14 #2370 给探测加了「GPT-6.x 的网页搜索」一节：头一次在 `solov` 上真搜回了 200 和一段 `encrypted_output`（渠道接得住、扣了一次搜索钱），但脚本只读前 64KB、判成「没测出」；随后改成读完整回话（8MB 为限），按 Codex 0.177.3 必填的明文 `output` 判（`codex-api/src/search.rs` 的 `SearchResponse`，`encrypted_output`、`results` 可选）。
+- 2026-12-14 抬 Grok 到 1.0.112（接手 2026-12-07 巡检开的 #2318，它原定 1.0.104，等到合并时 npm `latest` 已是 1.0.112）：Grok 不在探测范围里，照旧空数组。
+- 2026-12-14 每周巡检抬 Codex 到 0.177.4：`cli-relay-probe` 在 `solov` 上默认型号、`gpt-6.3-astra` 的「持续」与 Max 档都通过，网页搜索也接得住，`verifiedSites` 是 `['solov']`；`solov-api` 照旧不测。
 - Claude Code 第一次用共用那把 Key（GPT 分组），中转答「分组 GPT 下模型 claude-opus-5-5 无可用渠道」；换成 Claude 分组的 `XINGMANG_CLI_PATROL_KEY_CLAUDE` 后通过。
 - `solov-api` 上两家都是 401（Codex 看到的是 `INVALID_API_KEY`）。那是历史账号站 `api.solov.cc`，星芒账号签的 Key 在那边本来就认不了。yoyo 同日定「历史站不测」：探测跳过它（`scripts/probe-cli-relay.cjs` 的 `UNPROBED_SITES`），summary 里写明「未在中转实测」。
 - Grok 不在探测范围里。
@@ -1187,6 +1208,74 @@ GPT-6.3 Astra 12-11 发布，中转的 GPT 分组当天就上了（公开价目�
 
 中转实测（#2359）：2026-12-12 `cli-relay-probe` 在 `solov` 上默认型号一轮、`gpt-6.3-astra`「持续」一轮都真跑通过，中转收 `reasoning.effort = "disabled"`；`solov-api` 照 11-09 的决定不测。
 
+**Codex 0.177.3 → 0.177.4（2026-12-14 每周巡检）。**
+
+0.177.4 是补丁版，tag 的发布提交里只有「Full Changelog」一行，区间内只多一个提交 #67501（*Stop inheriting the source turn’s access program
+for composer predictions*）：输入框的预测建议不再沿用上一轮的访问资格，删掉 `thread/sample` 里和 HTTP / WebSocket 请求前那道核对。
+那是 ChatGPT 登录、桌面端那一路的东西，没有改自定义 `model_providers` 的 `base_url` / `wire_api` / `requires_openai_auth` / `auth.json` 的读法。
+
+随包型号名单：`rust-v0.177.4` 的 `models.json` 与 `rust-v0.177.3` 逐字相同（sha256 `46a084eb…d8cb` 不变），`openai_models.rs` 与
+仓库根的 `LICENSE`、`NOTICE` 没动，只换 tag 与提交号（`50c90d2e9294930c2a5ee77eb106498f1e2a096e`）。
+
+沙箱（本机假 Responses 接口，`supports_websockets = false`，0.177.3 一起重跑当对照）：两版 `codex debug models` 都是 15 个型号、逐字相同；
+`codex exec` 与 `codex --no-daemon exec` 用 `gpt-6.2-sol`、`gpt-6.1-sol` 都拿到回复，请求头名、`x-codex-exclude` 与
+`x-codex-exclude-stream-fields` 的值、请求体字段两版逐项相同；手机遥控那一路（`app-server`）走到 `turn/completed`；「接对话」两路
+（collaborationMode 再 resume 报回、turn/start 的 additionalContext 送到模型）在 `gpt-6.2-sol`、`gpt-5.5` 上和 0.177.3 一样；tmux 第一屏相同。
+
+中转实测：2026-12-14 `cli-relay-probe` 在 `solov` 上默认型号、`gpt-6.3-astra` 的「持续」与 Max 档都真跑通过，网页搜索那一节报「接得住」；`solov-api` 照 11-09 的决定不测。
+
+工具行那句（`userNote`）沿用 0.177.3 的「新增 GPT-6.3 Astra 型号，可选用「持续」推理强度处理长时间运行的任务」（yoyo 12-14「Codex推荐句换回」）：
+#67501 只改 ChatGPT 登录那一路，用星芒密钥的客户碰不到；0.2.26 钉的是 0.171.0，升到 0.2.27 的客户换到 0.177.4 真正多出来的就是 6.3 Astra 和「持续」。
+
+**Grok 1.0.92 → 1.0.112（2026-12-14，接手 2026-12-07 每周巡检的 #2318）。**
+
+没有可读的变更记录：程序里「Changelog」那一项从 `x.ai/cli/changelogs` 取，沙箱里连不上；xAI 公开下载目录里没有更新记录文件。
+#2318 当时钩的是 1.0.104（那时 `latest` 与 xAI stable 都在它），没合；2026-12-14 npm 上 1.0.93～1.0.112 都发了，`latest`、`alpha`
+和 xAI stable（`storage.googleapis.com/grok-build-public-artifacts/cli/stable`）都是 1.0.112，所以直接钉它。
+
+在 1.0.112 上重跑，1.0.92（main 上原来钉的）一起重跑当对照，逐条相同（假接口回的流要带 `created_at`、每条的 `sequence_number` 和
+`usage.input_tokens_details`，少了 Grok 报「serialization error: missing field」）：
+
+- `npm run smoke:cli-config -- --compare-with origin/main`：三家双站都过，「Grok CLI `1.0.92` → `1.0.112`：发出去的请求长得一样」。
+- 型号名单（K3）：有 `allowed_models` 时 `grok models` 只列 `grok`，去掉后多出 `grok-4.6`、`grok-4.5`。
+- 起标题的型号（K4）：`grok -p` 一轮 3 次 `/v1/responses` 都是 `relay-x`；去掉 `session_summary` 后第一次变回 `grok-4.6`。
+- 出图地址（K1）：`--always-approve` 下 `image_gen` 打到本地 `POST /v1/images/generations`（型号 `grok-imagine-image-quality`，带 `Authorization`）；
+  去掉 `[endpoints] xai_api_base_url` 后会话里记的是「no xAI credential available」，出网代理一条记录都没有。
+- 做视频工具（K5）：写了 `video_gen = false` 时发给模型的 25 个工具里没有 `image_to_video`、`reference_to_video`，去掉后是 27 个、多出这两个；
+  两版的工具清单逐个相同。
+- 钩子：一轮 `-p` 触发 `UserPromptSubmit`、`Stop`×2、`SessionEnd`（事件文件 started、finished×2、ended），配置无解析错误。
+- 装插件：本地目录不带 `--trust` 退出码 1、什么都不写，带上一次装好并记进 `[plugins] enabled`。扩展页用到的
+  `plugin list --available --json`、`plugin marketplace list --json`、`mcp list --json`、`mcp add`（stdio 带 `-e`、http）、`mcp enable/disable/remove`、
+  `plugin enable/disable/uninstall` 两版输出逐字相同。
+- 按编号接着聊：`--help` 里仍有 `-r, --resume [<SESSION_ID_OR_TITLE>]`；`grok --resume <UUID> -p …` 接上后两句都在同一份记录里，
+  会话目录里的文件和 `chat_history.jsonl` 的字段两版一样。
+- tmux 里开交互模式：信任文件夹的提示和进去后的主界面两版一样，只差右侧版本号宽度带来的一格空白。交互模式下两版都对 `x.ai:443`
+  连了两次（出网代理拒掉，推测是取更新记录），`-p` 下没有。
+
+**npm 安装脚本多了一个 `gork` 别名**（只影响 macOS、Linux 这两条 npm 路，Windows 装的是 xAI 签名的 exe，不跑这个脚本）。
+1.0.112 的 `bin/postinstall.js` 装完 `~/.grok/bin/grok-<版本>` 和 `grok` 链接后，再建一条 `~/.grok/bin/gork` 指向同一个文件，
+并在 npm 自己的 bin 目录里 `grok` 旁边放一个 `gork`（星芒那份在一次性的解析目录里，用完就删）。照星芒 Linux 的做法在沙箱里走了一遍
+（解析目录里 `npm ci` 跑安装脚本 → `verifyLinuxGrokPostInstall` → `uninstallVerifiedLinuxGrokInstallation`，1.0.92 一起跑当对照）：
+安装校验照常通过；卸载删掉 `grok`、`agent` 和 `grok-1.0.112`，**`gork` 这条链接留在 `~/.grok/bin` 里、指向已经删掉的文件**。
+客户不会去敲 `gork`，留下的是一条坏链接，不影响再装（安装脚本会盖掉它）；macOS 布局相同，推测一样。要不要让卸载一起删掉它，另开一件。
+
+**Windows**：x.ai 被代理拦，但同一份 exe 在 `storage.googleapis.com/grok-build-public-artifacts/cli/` 上，沙箱能下：1.0.112 的
+`windows-x86_64`、`windows-aarch64` 两个包都在（2026-12-14 核过）。跑钩子挑哪个 shell 借 GitHub 的 `windows-latest` 实跑了一次
+（临时工作流，核完已删，run 49140322547），1.0.104 和 1.0.112 结果一样，四种电脑钩子事件都写出来了：
+
+| 电脑 | 星芒推的 shell（`resolveGrokWindowsShell`） | Grok 日志里实际用的 |
+|---|---|---|
+| 有 PowerShell 7、有 Git | powershell | `pwsh` |
+| 没有 PowerShell 7、有 Git | bash | `powershell.exe` |
+| 有 PowerShell 7、没有 Git | powershell | `pwsh` |
+| 都没有 | powershell | `powershell.exe` |
+
+第二行和 1.0.44 的记录（见上文「Windows 上挑哪个 shell」）不一样：有系统自带的 Windows PowerShell 时它不再用 Git Bash。星芒这时写的是
+sh 那种单引号写法，提醒照常，是因为 Grok 在 PowerShell 下会给以引号开头的命令补上 `&`（它自带的钩子说明里写着）；路径里带单引号时
+两种写法的转义不一样，那种电脑上提醒会失效（推测，没演过）。这一条 1.0.104 起就是这样，不是这次抬版带来的，另开一件改推法。
+
+没做的：Grok 没有中转上的真实请求；Windows 上没装星芒真跑（只跑了 Grok 自己和星芒那段钩子脚本）。
+
 **Gemini CLI 0.60.0 → 0.61.0（2026-09-24）：型号不再被偷换，但换了一种偷换。** 0.60.0 → 0.61.0
 上游只有 8 个提交，和中转有关的是两条：
 
@@ -1248,7 +1337,7 @@ bundle：`DEFAULT_MODEL_CONFIGS` 整个对象逐字相同，出网前改名的 `
 - **它做什么**：三家各取 npm `latest`（Grok 再和 xAI stable 取小），和名单比。都一样就只回一句「本周三家无新版」；有新版的逐个读上游变更记录——Claude Code 读仓库的 `CHANGELOG.md`，Codex 读 GitHub Releases 的 `rust-v*`（仓库里的 CHANGELOG 只是占位），Grok 没有可读的变更记录、只能装上新版在本地假接口重核配置。没有回归就抬推荐版本，有回归就加 `blocked`；一次巡检只开**一个草稿 PR**，含文档与 `changes/unreleased/` 分片。某个工具已经有别的 PR 在抬，就不再为它开，改为把评估结论交给那条线程。
 - **它不做什么**：不自己合并。抬版本的 PR 一律留给人复核——中转实测没跑过、或者跑红了，都不许合。
 - **抬 Codex 推荐版本时顺手换随包型号名单**（`bundled-catalog/codex-models/models.json`，步骤见同目录 README）：桌面端菜单靠它列出中转开着的新 GPT 型号，名单停在旧 tag 上，新型号就进不了菜单。新名单里型号标的最低版本比客户的命令行新时，那个型号借同系列旧一档的资料照样列出（`fitCodexModelCatalogToCli`，2026-12-12 起），不用为了没升级的客户压着名单不换。
-- **抬任一家推荐版本前看一眼按编号续接的参数还在**（0.2.25 起记录页每条都能「继续对话」）：`codex resume <UUID>`、`claude --resume <UUID>`、`grok --resume <UUID>`，`--help` 里各有一行（2026-11-25 在 Codex 0.171.0、Claude Code 2.1.330、Grok CLI 1.0.92 上核过）。参数由 `tool-installation.ts` 的 `cliResumeArgv` 写死，编号只放 UUID；哪家改了名字，记录页的「继续对话」就打不开那一家，先改这里再抬。
+- **抬任一家推荐版本前看一眼按编号续接的参数还在**（0.2.25 起记录页每条都能「继续对话」）：`codex resume <UUID>`、`claude --resume <UUID>`、`grok --resume <UUID>`，`--help` 里各有一行（2026-11-25 在 Codex 0.171.0、Claude Code 2.1.330、Grok CLI 1.0.92 上核过，2026-12-14 Grok CLI 1.0.112 上复核）。参数由 `tool-installation.ts` 的 `cliResumeArgv` 写死，编号只放 UUID；哪家改了名字，记录页的「继续对话」就打不开那一家，先改这里再抬。
 - **抬 Codex 推荐版本前在沙箱里重核手机遥控的「接对话」**：接着电脑上已有的对话时，遥控的规矩（不发密钥和密码、回复简洁、别出这个文件夹）走 Codex 的两个试验字段（`initialize` 要带 `experimentalApi: true`）。一是 `collaborationMode`：接上时用 `thread/settings/update` 写一次，再 `thread/resume` 一次核答回来的一字不差（`codex-remote-service.ts` 的 `applyRemoteRules`），核不上就对手机和电脑页说「当前 Codex 版本暂不支持继续已有对话」，客户也就用不上这个功能了。二是 `additionalContext`：之后手机上每一句的 `turn/start` 都带 `{ xingmang_remote_rules: { value: 规矩, kind: "application" } }`（`buildRemoteRulesContext`），Codex 把它包成 `<xingmang_remote_rules>…</xingmang_remote_rules>` 作为 developer 消息发给模型，同一段只发一次。真正把规矩送到模型的是第二个：Codex 先用型号名单里的 `model_messages.collaboration_modes`，没有才用 `collaborationMode` 里写的，随包名单里 GPT-6 系列都带着，所以第一个在 GPT-6 上只起「核这一版认不认试验字段」的作用（2026-11-30 巡检查出，源码在 `codex-rs/core/src/context/world_state/collaboration_mode.rs`）。抬之前照这个跑一遍：起新版的 `codex app-server --listen stdio://`（模型指本机假接口），开一段对话聊一句；换一个进程 `thread/resume` 它，发 `thread/settings/update`，再 `thread/resume` 一次看答回来的 `collaborationMode.settings.developer_instructions` 一字不差；再用带 `additionalContext` 的 `turn/start` 发一句，假接口收到的请求里应当有 `<xingmang_remote_rules>` 那段 developer 消息，**`gpt-6.2-sol` 和 `gpt-5.5` 各跑一次**；同一进程再带一次发下一句，那段只出现一次；换一个进程不带它接着发，那段还在记录里。哪一步对不上就先别抬，在 PR 里写清楚变了什么。2026-11-23 在 0.169.0 和 0.171.0 上跑过前半（当时只看了 `gpt-5.5`）；2026-11-30 在 0.169.0、0.171.0、0.172.0 上用 `gpt-6.2-sol` 和 `gpt-5.5` 跑全了，`additionalContext` 三版都送到；把 `collaborationMode` 写错名字时 Codex 照样回成功，再接答回来的就没有这段话，客户端就是靠这一点认出来的。`additionalContext` 写错名字 Codex 也照样回成功，客户端核不出来，只能靠巡检这一步看假接口收到的请求。
 
 npm 上的 `stable` 这个 dist-tag **不能用作判断依据**：它曾经指向 `2.1.267`，而那个版本正落在名单里 2.1.265–2.1.268 那条不兼容区间内。只看 `latest`。

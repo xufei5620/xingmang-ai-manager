@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -15,6 +16,7 @@ import {
   Pause,
   Play,
   Repeat,
+  Square,
   Rewind,
   FastForward,
   Volume2,
@@ -32,14 +34,18 @@ import {
   type PersistedTimelineClip,
   type PersistedWorkflowSequence,
   type TimelinePlaybackController,
+  type TimelineTakeOption,
 } from './timeline-dock-types'
+import { bindVideoPreview } from './video-preview'
 
 export interface TimelineMonitorProps {
   variant: 'pip' | 'embedded'
   sequence: PersistedWorkflowSequence | null
   playback: TimelinePlaybackController
   resolveMediaUrl?: (assetId: string, mediaKind: 'video' | 'image') => string | undefined
+  takesByClipId?: Readonly<Record<string, readonly TimelineTakeOption[]>>
   onExpandToSplit?: () => void
+  onReviewClip?: (clip: PersistedTimelineClip) => void
   onClosePip?: () => void
   onLocateNode?: (nodeId: string) => void
 }
@@ -54,12 +60,38 @@ function aspectRatioCss(ratio: PersistedWorkflowSequence['aspectRatio'] | undefi
   }
 }
 
+function TimelineVideo({ clip, url, playback, fps, onError }: {
+  onError: () => void
+  clip: PersistedTimelineClip
+  url: string
+  playback: TimelinePlaybackController
+  fps: number
+}) {
+  const ref = useRef<HTMLVideoElement>(null)
+  const [notice, setNotice] = useState('')
+  const { startSeconds, durationSeconds, trimInSeconds, trimOutSeconds, gain, muted } = clip
+  useLayoutEffect(() => {
+    const video = ref.current
+    if (!video) return
+    return bindVideoPreview(video, playback, {
+      startSeconds, durationSeconds, trimInSeconds, trimOutSeconds, gain, muted,
+    }, fps, setNotice)
+  }, [playback, startSeconds, durationSeconds, trimInSeconds, trimOutSeconds, gain, muted, fps])
+
+  return <>
+    <video ref={ref} className="tl-monitor-media" src={url} preload="metadata" playsInline onError={onError} />
+    {notice && <span className="tl-monitor-notice" role="status">{notice}</span>}
+  </>
+}
+
 export function TimelineMonitor({
   variant,
   sequence,
   playback,
   resolveMediaUrl,
   onExpandToSplit,
+  onReviewClip,
+  takesByClipId,
   onClosePip,
   onLocateNode,
 }: TimelineMonitorProps) {
@@ -73,69 +105,48 @@ export function TimelineMonitor({
   )
   const playStateKey = useSyncExternalStore(subscribePlayState, getPlayStateKey, getPlayStateKey)
   const playState = useMemo(() => parseTimelinePlaybackState(playStateKey), [playStateKey])
-  const [activeClip, setActiveClip] = useState<PersistedTimelineClip | null>(() =>
-    resolveActiveClipAtTime(sequence, playback.getTime()),
-  )
-  const [activeSubtitleText, setActiveSubtitleText] = useState<string>(() =>
-    resolveActiveSubtitleAtTime(sequence, playback.getTime())?.text ?? '',
-  )
-  const [activeSubtitleMeta, setActiveSubtitleMeta] = useState<{ position: string; size: string }>(() => {
-    const sub = resolveActiveSubtitleAtTime(sequence, playback.getTime())
-    return { position: sub?.position ?? 'bottom', size: sub?.size ?? 'md' }
-  })
+  // Subscribe to the actual object, not its ID. A take or trim edit can keep
+  // the same clip ID while changing the active source at a stationary cursor.
+  const subscribeTime = useCallback((update: () => void) => playback.subscribeTime(update), [playback])
+  const currentClip = () => resolveActiveClipAtTime(sequence, playback.getTime())
+  const currentSubtitle = () => resolveActiveSubtitleAtTime(sequence, playback.getTime())
+  const activeClip = useSyncExternalStore(subscribeTime, currentClip, currentClip)
+  const subtitle = useSyncExternalStore(subscribeTime, currentSubtitle, currentSubtitle)
   const [pipOffset, setPipOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 })
-
   const timecodeRef = useRef<HTMLSpanElement | null>(null)
-  const videoRef = useRef<HTMLVideoElement | null>(null)
-  const dragRef = useRef<{ startX: number; startY: number; baseX: number; baseY: number } | null>(null)
-  const activeClipIdRef = useRef<string | null>(activeClip?.id ?? null)
-  const activeSubKeyRef = useRef<string>('')
-
+  const dragRef = useRef<{ startX: number; startY: number; baseX: number; baseY: number; bounds: DOMRect } | null>(null)
   const fps = sequence?.fps ?? 30
   const totalDuration = computeSequenceDuration(sequence)
 
-  // 高频时间订阅直接驱动时间码 ref，仅当命中片段或字幕发生变化时才触发轻量 state 更新，避免 60fps 重绘整树。
   useEffect(() => {
-    function syncAtTime(timeSeconds: number): void {
-      if (timecodeRef.current) {
-        timecodeRef.current.textContent = formatTimecode(timeSeconds, fps)
-      }
-      const clip = resolveActiveClipAtTime(sequence, timeSeconds)
-      const nextClipId = clip?.id ?? null
-      if (nextClipId !== activeClipIdRef.current) {
-        activeClipIdRef.current = nextClipId
-        setActiveClip(clip)
-      }
-      const sub = resolveActiveSubtitleAtTime(sequence, timeSeconds)
-      const subKey = sub ? `${sub.id}:${sub.text}:${sub.position ?? 'bottom'}:${sub.size ?? 'md'}` : ''
-      if (subKey !== activeSubKeyRef.current) {
-        activeSubKeyRef.current = subKey
-        setActiveSubtitleText(sub?.text ?? '')
-        setActiveSubtitleMeta({ position: sub?.position ?? 'bottom', size: sub?.size ?? 'md' })
-      }
-      if (videoRef.current && clip && clip.mediaKind === 'video') {
-        const localTime = Math.max(0, clip.trimInSeconds + (timeSeconds - clip.startSeconds))
-        if (Math.abs(videoRef.current.currentTime - localTime) > 0.25) {
-          try {
-            videoRef.current.currentTime = localTime
-          } catch {
-            // 元数据尚未就绪时静默忽略，待 loadedmetadata 后自动对齐。
-          }
-        }
-      }
+    function updateTimecode(timeSeconds: number) {
+      if (timecodeRef.current) timecodeRef.current.textContent = formatTimecode(timeSeconds, fps)
     }
-    syncAtTime(playback.getTime())
-    return playback.subscribeTime(syncAtTime)
-  }, [fps, playback, sequence])
+    updateTimecode(playback.getTime())
+    return playback.subscribeTime(updateTimecode)
+  }, [fps, playback])
 
+  const nextShot = !activeClip && !playState.playing && sequence?.clips.reduce<PersistedTimelineClip | null>(
+    (next, clip) => clip.startSeconds > playback.getTime() && (!next || clip.startSeconds < next.startSeconds) ? clip : next, null,
+  )
+  const ratio = aspectRatioCss(sequence?.aspectRatio)
+  const frameStyle = { aspectRatio: ratio, '--tl-ratio': ratio }
   const rawMediaUrl = activeClip?.assetId ? resolveMediaUrl?.(activeClip.assetId, activeClip.mediaKind) : undefined
-  const safeMediaUrl = isSafeCanvasPreviewUrl(rawMediaUrl) ? rawMediaUrl : undefined
+  const [failedSource, setFailedSource] = useState<string>()
+  const source = JSON.stringify([sequence?.id, activeClip?.id, activeClip?.assetId, activeClip?.mediaKind, rawMediaUrl])
+  const safeMediaUrl = source !== failedSource && isSafeCanvasPreviewUrl(rawMediaUrl) ? rawMediaUrl : undefined
+  const alternatives = activeClip && takesByClipId?.[activeClip.id]?.some((take) => !take.active)
+  function mediaFailed() {
+    playback.pause()
+    setFailedSource(source)
+  }
 
   function handlePipPointerDown(event: ReactPointerEvent<HTMLDivElement>): void {
-    if (variant !== 'pip') return
+    if (variant !== 'pip' || event.button !== 0 || !event.isPrimary) return
     if ((event.target as HTMLElement | null)?.closest('button')) return
     event.currentTarget.setPointerCapture?.(event.pointerId)
     dragRef.current = {
+      bounds: (event.currentTarget.parentElement ?? event.currentTarget).getBoundingClientRect(),
       startX: event.clientX,
       startY: event.clientY,
       baseX: pipOffset.x,
@@ -147,7 +158,11 @@ export function TimelineMonitor({
     if (!dragRef.current) return
     const dx = event.clientX - dragRef.current.startX
     const dy = event.clientY - dragRef.current.startY
-    setPipOffset({ x: dragRef.current.baseX + dx, y: dragRef.current.baseY + dy })
+    const { bounds, baseX, baseY } = dragRef.current
+    setPipOffset({
+      x: baseX + Math.max(6 - bounds.left, Math.min(dx, window.innerWidth - 6 - bounds.right)),
+      y: baseY + Math.max(50 - bounds.top, Math.min(dy, window.innerHeight - 50 - bounds.bottom)),
+    })
   }
 
   function handlePipPointerUp(event: ReactPointerEvent<HTMLDivElement>): void {
@@ -155,6 +170,13 @@ export function TimelineMonitor({
     event.currentTarget.releasePointerCapture?.(event.pointerId)
     dragRef.current = null
   }
+
+  useEffect(() => {
+    if (variant !== 'pip') return
+    const reset = () => setPipOffset({ x: 0, y: 0 })
+    window.addEventListener('resize', reset)
+    return () => window.removeEventListener('resize', reset)
+  }, [variant])
 
   const rateLabel = playState.rate === 1 ? '1x' : `${playState.rate}x`
   const containerClass = variant === 'pip' ? 'tl-monitor tl-monitor-pip' : 'tl-monitor tl-monitor-embedded'
@@ -172,6 +194,7 @@ export function TimelineMonitor({
           onPointerDown={handlePipPointerDown}
           onPointerMove={handlePipPointerMove}
           onPointerUp={handlePipPointerUp}
+          onLostPointerCapture={() => { dragRef.current = null }}
         >
           <span className="tl-monitor-pip-title">
             <Film size={13} />
@@ -208,26 +231,32 @@ export function TimelineMonitor({
       <div className="tl-monitor-stage">
         <div
           className="tl-monitor-frame"
-          style={{ aspectRatio: aspectRatioCss(sequence?.aspectRatio) }}
+          style={frameStyle}
         >
           {activeClip && safeMediaUrl && activeClip.mediaKind === 'video' ? (
-            <video
-              ref={videoRef}
-              className="tl-monitor-media"
-              src={safeMediaUrl}
-              preload="metadata"
-              muted={playState.muted || Boolean(activeClip.muted)}
-              playsInline
+            <TimelineVideo
+              key={source} onError={mediaFailed}
+              url={safeMediaUrl} clip={activeClip} playback={playback} fps={fps}
             />
           ) : activeClip && safeMediaUrl && activeClip.mediaKind === 'image' ? (
-            <img className="tl-monitor-media" src={safeMediaUrl} alt={activeClip.label} />
+            <img key={source} onError={mediaFailed} className="tl-monitor-media" src={safeMediaUrl} alt={activeClip.label} />
           ) : activeClip ? (
             <div className="tl-monitor-animatic" data-testid="timeline-monitor-animatic">
-              <span className="tl-monitor-animatic-badge">动态分镜预演</span>
+              <span className="tl-monitor-animatic-badge">{activeClip.assetId ? '预览不可用' : '动态分镜预演'}</span>
               <strong>{activeClip.label}</strong>
               <small>
-                {activeClip.borrowed ? '复用已有素材 · 不重复扣费' : '待生成视频 · 已按节奏占位'}
+                {activeClip.assetId ? '当前素材无法预览，请核对已有结果'
+                  : alternatives ? '已有素材，请在时间轴中选择镜次'
+                    : '缺少素材，请核对画布中的已有结果'}
               </small>
+              {source === failedSource && (
+                <button type="button" className="tl-chip-btn" onClick={() => setFailedSource(undefined)}>重新加载预览</button>
+              )}
+              {onReviewClip && (
+                <button type="button" className="tl-chip-btn" onClick={() => onReviewClip(activeClip)}>
+                  {alternatives ? '选择已有镜次' : '回画布核对素材'}
+                </button>
+              )}
               {activeClip.sourceNodeId && onLocateNode && (
                 <button
                   type="button"
@@ -238,6 +267,11 @@ export function TimelineMonitor({
                 </button>
               )}
             </div>
+          ) : sequence?.clips.length ? (
+            !playState.playing && <div className="tl-monitor-empty">
+              <span>此处没有画面</span>
+              {nextShot && <button type="button" className="tl-chip-btn" onClick={() => playback.seek(nextShot.startSeconds)}>跳到下一镜</button>}
+            </div>
           ) : (
             <div className="tl-monitor-empty">
               <Film size={20} />
@@ -245,12 +279,12 @@ export function TimelineMonitor({
             </div>
           )}
 
-          {activeSubtitleText && (
+          {subtitle?.text && (
             <div
-              className={`tl-monitor-subtitle is-pos-${activeSubtitleMeta.position} is-size-${activeSubtitleMeta.size}`}
+              className={`tl-monitor-subtitle is-pos-${subtitle.position ?? 'bottom'} is-size-${subtitle.size ?? 'md'}`}
               data-testid="timeline-monitor-subtitle"
             >
-              <span>{activeSubtitleText}</span>
+              <span>{subtitle.text}</span>
             </div>
           )}
         </div>
@@ -293,6 +327,10 @@ export function TimelineMonitor({
           >
             {playState.playing ? <Pause size={13} /> : <Play size={13} />}
           </button>
+          <button type="button" className="tl-icon-btn" aria-label="停止并回到开头" title="停止并回到开头"
+            onClick={() => { playback.pause(); playback.seek(0) }}>
+            <Square size={12} fill="currentColor" />
+          </button>
           <button
             type="button"
             className="tl-icon-btn"
@@ -314,6 +352,7 @@ export function TimelineMonitor({
         </div>
 
         <div className="tl-monitor-aux">
+          {variant === 'embedded' && sequence && <span className="tl-ratio" title="画面比例">{sequence.aspectRatio}</span>}
           <span className="tl-rate-pill" title="当前播放倍率">{rateLabel}</span>
           <button
             type="button"

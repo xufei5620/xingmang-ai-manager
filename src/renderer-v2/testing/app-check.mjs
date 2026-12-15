@@ -836,6 +836,27 @@ test('Antigravity switches both cards to the official account from the source ch
   } finally { await page.close() }
 })
 
+// B08：首页「重新检测」要等 Antigravity 两张卡也检查完再比，比的时候也算上它们；它们变了就不能说「无变化」。
+test('the home rescan does not say nothing changed when only an Antigravity card changed', async () => {
+  const page = await open('antigravity=installed')
+  const notice = '检测完成，工具和运行环境无变化'
+  try {
+    const source = page.getByTestId('tool-row-antigravity').getByTestId('tool-antigravity-source')
+    await expect(source).toHaveText('当前账号')
+    await page.waitForFunction(() => !document.querySelector('[data-testid="home-rescan"]')?.hasAttribute('aria-busy'))
+    await page.evaluate(() => window.v2Test.setAntigravityConfigured(false))
+    await page.getByTestId('home-rescan').click()
+    await expect(source).toHaveCount(0)
+    await page.waitForFunction(() => !document.querySelector('[data-testid="home-rescan"]')?.hasAttribute('aria-busy'))
+    await page.waitForTimeout(200)
+    await assertNoToast(page, notice)
+    // 什么都没变的再点一次照样说一句，免得客户以为没点上。
+    await page.getByTestId('home-rescan').click()
+    await waitForToast(page, notice)
+    await clean(page)
+  } finally { await page.close() }
+})
+
 test('opening Claude Desktop says it is preparing the program while it downloads, then opens', async () => {
   const page = await open('externalInstalled=1&externalReady=claudeDesktop&externalLaunchPending=1')
   try {
@@ -1411,6 +1432,23 @@ test('the home Codex CLI menu leads to the phone remote page', async () => {
   } finally { await page.close() }
 })
 
+// B24：遥控页离开时不卸载，「与电脑端相同（…）」里的型号只在第一次进来时读过。在别处改了 Codex 的默认模型
+// 再回来，要显示改过的那个，不能还是旧的。
+test('the phone remote page shows the computer Codex model changed while it was hidden', async () => {
+  const page = await open()
+  try {
+    await page.getByTestId('nav-remote').click()
+    const choice = page.getByTestId('page-remote').getByTestId('settings-remote-model-choice')
+    await expect(choice.locator('option').first()).toHaveText('与电脑端相同（fixture-model）')
+    await page.getByTestId('nav-home').click()
+    await page.getByTestId('tool-row-codex').waitFor()
+    await page.evaluate(() => window.xingmang.saveConfig({ provider: 'codex', model: 'gpt-fixture-new' }))
+    await page.getByTestId('nav-remote').click()
+    await expect(choice.locator('option').first()).toHaveText('与电脑端相同（gpt-fixture-new）')
+    await clean(page)
+  } finally { await page.close() }
+})
+
 test('Codex non-GPT menu requires a detected non-GPT model before saving', async () => {
   const page = await open('clientModels=1')
   try {
@@ -1948,6 +1986,23 @@ test('the arrow of a home suggestion still opens the row', async () => {
   } finally { await fresh.close() }
 })
 
+// B14：首页「Codex 入门：4 步快速上手」直接打开那一篇，不落在教程列表，也不重新打开上回读的别的文章。
+test('the home Codex getting-started suggestion opens that article even after reading another one', async () => {
+  const page = await open('allInstalled=1')
+  try {
+    await page.getByTestId('home-suggestion-codex').click()
+    const tutorial = page.getByTestId('page-tutorial')
+    await expect(tutorial.getByTestId('tutorial-article').locator('h2')).toHaveText('首次使用？请按以下 4 步操作')
+    await tutorial.getByTestId('tutorial-back').click()
+    await tutorial.getByTestId('tutorial-topic-config').click()
+    await expect(tutorial.getByTestId('tutorial-article').locator('h2')).not.toHaveText('首次使用？请按以下 4 步操作')
+    await page.getByTestId('nav-home').click()
+    await page.getByTestId('home-suggestion-codex').click()
+    await expect(tutorial.getByTestId('tutorial-article').locator('h2')).toHaveText('首次使用？请按以下 4 步操作')
+    await clean(page)
+  } finally { await page.close() }
+})
+
 // v4 记录页是一张表：标题、工具、项目文件夹、最后活动四列；标题下面那行小字只剩模型和几条消息，时间在自己那一列。
 test('the records table puts each record on one row with tool chips that count', async () => {
   const page = await open('allInstalled=1&recentWorkspaces=1')
@@ -1958,6 +2013,16 @@ test('the records table puts each record on one row with tool chips that count',
     assert.deepEqual(await sessions.locator('thead th').evaluateAll((cells) => cells.map((cell) => cell.textContent)), ['标题', '工具', '项目文件夹', '最后活动', '操作'])
     const row = sessions.getByTestId('sessions-row-claude:1')
     assert.equal(await row.locator('.v2-sessions-open small').innerText(), 'fixture-model · 2 条消息')
+    // 有「继续对话」的那一行，最右边的「…」要整个露出来，表格也不该因为这一列出横向滚动条。
+    const fit = await sessions.locator('td.v2-sessions-actions').evaluateAll((cells) => cells.map((cell) => {
+      const box = cell.getBoundingClientRect()
+      const right = Math.max(...Array.from(cell.querySelectorAll('button')).map((button) => button.getBoundingClientRect().right))
+      return { resume: Boolean(cell.querySelector('[data-testid^="sessions-resume-"]')), clipped: cell.scrollWidth > cell.clientWidth || right > box.right - 1 }
+    }))
+    assert.ok(fit.some((cell) => cell.resume), 'the fixture has a row that can resume')
+    assert.deepEqual(fit.filter((cell) => cell.clipped), [])
+    const wrap = await sessions.locator('.xm-table-wrap').evaluate((el) => ({ scroll: el.scrollWidth, client: el.clientWidth }))
+    assert.ok(wrap.scroll <= wrap.client, `the records table fits without a sideways scrollbar (${wrap.scroll} > ${wrap.client})`)
     assert.equal(await row.locator('td').nth(1).innerText(), 'Claude Code')
     // 工具按钮带数：全部 = Claude Code 3 + Codex 1；下线的 Gemini CLI 不算、也不出按钮。
     await page.waitForFunction(() => document.querySelector('[data-testid="sessions-tool-all"] .xm-chip-count')?.textContent === '4')
@@ -2700,6 +2765,33 @@ test('the records page reads again when the window comes back after half a minut
     await page.getByTestId('page-home').waitFor()
     await foreground('focus')
     assert.deepEqual(await recordsReads(page), [list + 2, latest + 2])
+    await clean(page)
+  } finally { await page.close() }
+})
+
+// 0.2.27 发版前复查 C4-44「记录页书面」（yoyo 12-14「这些都要放进0.2.27」）：详情里的几句改成书面的说法。
+test('the record detail speaks in formal words: 查看全部, the partial-transcript notice and the copied number', async () => {
+  const page = await open('allInstalled=1&recentWorkspaces=1')
+  try {
+    await page.evaluate(() => {
+      Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async () => {} } })
+      window.xingmang.getProviderSessionDetail = async (id) => ({
+        session: { id, provider: 'claude', nativeId: '1', title: '会话 1', cwd: 'C:\\work\\my-app', model: 'fixture-model', archived: false, readonly: true,
+          createdAt: 400, updatedAt: 400, messageCount: 3, sourcePath: 'C:\\Fixture\\1.jsonl', detailAvailable: true, cwdExists: true },
+        messages: [{ role: 'user', text: '第一句' }, { role: 'assistant', text: '第二句' }, { role: 'user', text: '第三句' }],
+        messageStats: { total: 3, user: 2, assistant: 1, system: 0, other: 0, invalidLines: 0 },
+        messagesTruncated: true, sourceTruncated: false,
+      })
+    })
+    await page.getByTestId('nav-sessions').click()
+    await page.getByTestId('sessions-view-claude:1').click()
+    const drawer = page.getByTestId('session-detail-drawer')
+    await drawer.getByText('第一句').waitFor()
+    assert.equal((await drawer.getByTestId('session-detail-show-all').innerText()).trim(), '查看全部')
+    await drawer.getByText('仅显示部分对话', { exact: true }).waitFor()
+    await drawer.getByText('如需查看完整对话，请点击「导出对话」。', { exact: true }).waitFor()
+    await drawer.getByTestId('session-detail-copy-id').click()
+    await waitForToast(page, '对话编号已复制')
     await clean(page)
   } finally { await page.close() }
 })
@@ -3699,6 +3791,43 @@ test('an empty wallet whose subscription could not be read is not called empty a
     await clean(page)
   } finally { await page.close() }
 })
+// #2375 B06（yoyo 12-14「Mac检查更新」）：Mac 上主进程查到 Codex 桌面端装着就直接返回，「重新安装」点了没用。
+// 那一项换成「检查更新」，点了重新检测一遍；已经有新版时卡片上就有「更新到…」，不再给这一项。Windows 不变。
+test('macOS offers 检查更新 instead of 重新安装 on the Codex desktop card', async () => {
+  const mac = await open('os=mac&allInstalled=1')
+  try {
+    await mac.getByTestId('tool-row-codexDesktop').getByRole('button', { name: '更多操作' }).click()
+    const check = mac.getByTestId('tool-codexDesktop-check-update')
+    await check.waitFor()
+    assert.equal(await check.innerText(), '检查更新')
+    assert.equal(await mac.getByTestId('tool-codexDesktop-reinstall').count(), 0)
+    const forcedScans = () => mac.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'scanSystem' && entry.args[0] === true).length)
+    const before = await forcedScans()
+    await check.click()
+    await mac.waitForFunction((count) => window.v2Test.calls.filter((entry) => entry.method === 'scanSystem' && entry.args[0] === true).length > count, before)
+    assert.equal(await mac.evaluate(() => window.v2Test.calls.some((entry) => entry.method === 'installCodexDesktop')), false)
+    await clean(mac)
+  } finally { await mac.close() }
+
+  const newer = await open('os=mac&codexMacUpdate=1')
+  try {
+    await newer.getByTestId('tool-row-codexDesktop').getByRole('button', { name: '更多操作' }).click()
+    await newer.getByTestId('tool-codexDesktop-update-menu').waitFor()
+    assert.equal(await newer.getByTestId('tool-codexDesktop-check-update').count(), 0)
+    assert.equal(await newer.getByTestId('tool-codexDesktop-reinstall').count(), 0)
+    await newer.keyboard.press('Escape')
+    await clean(newer)
+  } finally { await newer.close() }
+
+  const windows = await open('allInstalled=1')
+  try {
+    await windows.getByTestId('tool-row-codexDesktop').getByRole('button', { name: '更多操作' }).click()
+    await windows.getByTestId('tool-codexDesktop-reinstall').waitFor()
+    assert.equal(await windows.getByTestId('tool-codexDesktop-check-update').count(), 0)
+    await windows.keyboard.press('Escape')
+    await clean(windows)
+  } finally { await windows.close() }
+})
 // 第二十六批 D：系统给的英文原话（EPERM……）不再上屏，换成一句中文。
 test('an English probe failure reads as a plain Chinese sentence on the home row', async () => {
   const page = await open('detectionFailed=eperm')
@@ -4081,6 +4210,30 @@ test('the home card being installed shows plain progress, a bar once there is a 
     await row.getByTestId('tool-grok-cancel').waitFor({ state: 'detached' })
     await row.getByText('未安装').waitFor()
     assert.equal(await row.locator('.xm-tool-card-progress').count(), 0)
+    await clean(page)
+  } finally { await page.close() }
+})
+// #2375：连点「安装」，第一下就换成了「取消」，后面几下不能落到「取消」上；单独再点一下才停。
+test('a burst of clicks on install starts it once and does not hit the cancel button that replaced it', async () => {
+  const page = await open()
+  try {
+    const row = page.getByTestId('tool-row-grok')
+    await row.getByText('未安装').waitFor()
+    const calls = () => page.evaluate(() => window.v2Test.calls
+      .filter((entry) => ['installCli', 'cancelCliInstall'].includes(entry.method)).map((entry) => [entry.method, entry.args[0]]))
+    await page.evaluate(() => window.v2Test.holdNextInstall())
+    await page.getByTestId('tool-grok-primary').click({ clickCount: 3 })
+    await page.waitForFunction(() => window.v2Test.calls.some((entry) => entry.method === 'installCli'))
+    const cancel = row.getByTestId('tool-grok-cancel')
+    await cancel.dispatchEvent('click', { detail: 2 })
+    await cancel.dispatchEvent('click', { detail: 3 })
+    await expect(cancel).toHaveText('取消')
+    assert.deepEqual(await calls(), [['installCli', 'grok']])
+    await cancel.click()
+    await expect(cancel).toHaveText('正在停止')
+    assert.deepEqual(await calls(), [['installCli', 'grok'], ['cancelCliInstall', 'grok']])
+    await page.evaluate(() => window.v2Test.releaseInstall('安装已取消'))
+    await cancel.waitFor({ state: 'detached' })
     await clean(page)
   } finally { await page.close() }
 })
@@ -4635,6 +4788,8 @@ test('the unread films note offers a reread that lists them once they can be rea
     await retry.click()
     await canvas.waitForFunction((count) => window.v2Test.calls.filter((call) => call.method === 'listCanvasProjects').length > count && document.querySelector('[data-testid="create-list-note-retry"]'), before)
     assert.deepEqual(await canvas.getByTestId('create-list-note').allTextContents(), ['画布项目读取失败'])
+    // 0.2.27 发版前复查 C4-32「重读失败提示」：点了还是没读出来，说一句，不再像没点上。
+    await canvas.locator('.xm-toasts').getByRole('status').getByText('画布项目仍无法读取，请稍后重试。', { exact: true }).waitFor()
     assert.equal(await canvas.getByTestId('create-item-canvas-fixture-canvas-poster').count(), 0)
     await canvas.evaluate(() => { window.v2Test.fail = '' })
     await canvas.getByTestId('create-list-note-retry').click()
@@ -4708,6 +4863,58 @@ test('the column says a film is being worked on while its workbench is busy, and
     await page.waitForFunction(() => window.v2Test.calls.some((entry) => entry.method === 'resumeAiVideo'))
     await page.evaluate(() => window.v2Test.releaseChatVideo())
     await expect(row).toHaveText('橘猫回家2 个镜头 · 已生成 1 段')
+    await clean(page)
+  } finally { await page.close() }
+})
+
+// 0.2.27 发版前复查 C4-12（yoyo 12-14「第四块字全按推荐」）：还在出的视频转进工坊，没出来的那几格是空的，片子出完只回原视频工程。
+// 忙时「在创作工坊中打开」跟删除一样灰着，悬停说原因；忙完照旧能点。
+test('a film still being generated cannot be opened in the canvas studio until it is done', async () => {
+  const page = await openCreate('videoFilms=pending&chatVideo=1')
+  try {
+    await page.getByTestId('nav-chat').click()
+    await page.getByTestId('create-item-video-fixture-film-cat').click()
+    const openInStudio = page.getByTestId('create-video-open-canvas')
+    await expect(openInStudio).toBeDisabled()
+    assert.equal(await openInStudio.getAttribute('title'), '视频正在生成或合成，完成后可在创作工坊中打开')
+    await page.waitForFunction(() => window.v2Test.calls.some((entry) => entry.method === 'resumeAiVideo'))
+    await page.evaluate(() => window.v2Test.releaseChatVideo())
+    await expect(openInStudio).toBeEnabled()
+    assert.equal(await openInStudio.getAttribute('title'), '无损转入创作工坊继续剪辑与创作，原视频工程保持不变')
+    assert.equal((await fixtureCalls(page, 'openVideoProjectInCanvas')).length, 0)
+    await clean(page)
+  } finally { await page.close() }
+})
+
+// 0.2.27 发版前复查 C4-13（yoyo 12-14「第四块字全按推荐」，按「工坊开旧份」做）：以前每点一次「在创作工坊中打开」就新建一份同名副本，
+// 在工坊里刚改的像是没了。再点打开上次转过去的那一份；那一份归档、删掉了才再转一份。
+test('opening a film in the canvas studio again opens the copy made the first time, and makes a new copy only once that one is gone', async () => {
+  const page = await openCreate('videoFilms=library&canvasProjects=1')
+  try {
+    await page.getByTestId('nav-chat').click()
+    await page.getByTestId('create-item-video-fixture-film-cat').click()
+    const openInStudio = page.getByTestId('create-video-open-canvas')
+    await expect(openInStudio).toBeEnabled()
+    await openInStudio.click()
+    const copyRow = page.locator('[data-testid^="create-item-canvas-fixture-canvas-video-"]')
+    await copyRow.waitFor()
+    const copyId = (await copyRow.getAttribute('data-testid')).replace('create-item-canvas-', '')
+    await expect(openInStudio).toBeEnabled()
+
+    const opened = (await fixtureCalls(page, 'openCanvasProject')).length
+    await openInStudio.click()
+    await page.waitForFunction((count) => window.v2Test.calls.filter((entry) => entry.method === 'openCanvasProject').length > count, opened)
+    assert.equal((await fixtureCalls(page, 'openCanvasProject')).at(-1)[0], copyId)
+    await expect(openInStudio).toBeEnabled()
+    assert.equal((await fixtureCalls(page, 'openVideoProjectInCanvas')).length, 1)
+    assert.equal(await page.locator('[data-testid^="create-item-canvas-fixture-canvas-video-"]').count(), 1)
+
+    // 那一份在画布窗口里归档了：清单里没有它，再点照旧转一份新的。
+    await page.evaluate(() => window.v2Test.setCanvasProjects([{ id: 'fixture-canvas-poster', name: '双 11 主图', updatedAt: Date.now() }]))
+    await openInStudio.click()
+    await page.waitForFunction(() => window.v2Test.calls.filter((entry) => entry.method === 'openVideoProjectInCanvas').length === 2)
+    await expect(openInStudio).toBeEnabled()
+    assert.equal((await fixtureCalls(page, 'openCanvasProject')).filter(([id]) => id === copyId).length, 1)
     await clean(page)
   } finally { await page.close() }
 })
@@ -5740,6 +5947,46 @@ test('a shot takes its start picture or a ready-made clip from the library', asy
   } finally { await page.close() }
 })
 
+for (const project of [false, true]) {
+  test(`library renames refresh the loaded pages and open detail in ${project ? 'a project' : 'the account'}`, async () => {
+    const page = await openCreate('library=many&canvasProjects=1&canvasWorks=many')
+    try {
+      await serveLibraryPictures(page)
+      await page.getByTestId('nav-chat').click()
+      await page.getByTestId(project ? 'create-item-canvas-fixture-canvas-poster' : 'create-library-open').click()
+      const prefix = project ? 'create-canvas-works' : 'create-library'
+      const pane = page.getByTestId(project ? prefix : 'create-library-pane')
+      await pane.getByTestId(`${prefix}-grid`).waitFor()
+      for (const wanted of project ? [33] : [48, 68]) {
+        await pane.getByTestId(`${prefix}-more`).click()
+        await pane.locator('[data-testid^="create-library-item-"]').nth(wanted - 1).waitFor()
+      }
+      const ids = await libraryTiles(pane)
+      const selected = ids.at(-1)
+      const tile = (id) => pane.getByTestId(`create-library-item-${id}`)
+      await tile(selected).click()
+      const detail = page.getByTestId('create-library-detail')
+      await detail.waitFor()
+      const rename = (id, name) => page.evaluate(([assetId, name]) => window.v2Test.renameLibraryAsset(assetId, name), [id, name])
+      // 首屏完全没变，末页原地改名，数量也没变。
+      await rename(selected, '末页新名')
+      await detail.getByRole('heading', { name: '末页新名', exact: true }).waitFor({ timeout: 4000 })
+      assert.equal(await tile(selected).getAttribute('title'), '末页新名')
+      // 连续事件涉及首屏、中间和末尾。重读后不能收掉已经展开的分页或显示旧详情。
+      await rename(ids[0], '首件新名')
+      await rename(ids[24], '中间新名')
+      await rename(selected, '末页定稿')
+      await detail.getByRole('heading', { name: '末页定稿', exact: true }).waitFor({ timeout: 4000 })
+      assert.deepEqual(await libraryTiles(pane), ids)
+      for (const [id, title] of [[ids[0], '首件新名'], [ids[24], '中间新名'], [selected, '末页定稿']]) {
+        assert.equal(await tile(id).getAttribute('aria-label'), title)
+      }
+      assert.ok((await fixtureCalls(page, 'listAiLibrary')).every(([arg]) => arg.limit <= 60))
+      await clean(page)
+    } finally { await page.close() }
+  })
+}
+
 test('the library pages through a long list and keeps what was loaded when it is read again', async () => {
   const page = await openCreate('library=many&videoFilms=library&chatVideo=1')
   try {
@@ -5883,6 +6130,36 @@ test('what a canvas project made is listed in the library, leads to the project,
     assert.equal(await page.getByTestId('create-canvas-pane').count(), 0)
     assert.equal(await pane.isVisible(), true)
     await page.getByTestId('create-item-canvas-fixture-canvas-poster').waitFor({ state: 'detached' })
+    await clean(page)
+  } finally { await page.close() }
+})
+
+// 0.2.27 发版前复查 C4-31「添加排队提示」（yoyo 12-14「这些都要放进0.2.27」）：上一个「添加到画布」还没做完时再点一个，
+// 以前什么反应都没有；现在说一句等一等，上一个照常做完。
+test('adding to a canvas while the previous add is still running says to wait instead of doing nothing', async () => {
+  const page = await openCreate('library=1&canvasProjects=1')
+  try {
+    await serveLibraryPictures(page)
+    await page.getByTestId('nav-chat').click()
+    // 夹具记录调用的那层每次现取方法，这里换掉的就是它调到的那个：挂着，等测试放开再照抄成功回去。
+    await page.evaluate(() => {
+      window.xingmang.addMediaToCanvasProject = (input) => new Promise((resolve) => {
+        window.releaseCanvasAdd = () => resolve({ projectId: input.projectId, projectName: '双 11 主图', created: false, assetId: input.assetId, mediaType: input.mediaType })
+      })
+    })
+    await page.getByTestId('create-library-open').click()
+    await page.getByTestId('create-library-pane').getByTestId(`create-library-item-${libraryPoster}`).click()
+    const detail = page.getByTestId('create-library-detail')
+    await detail.getByTestId('create-library-canvas').click()
+    await page.getByTestId('create-library-canvas-fixture-canvas-poster').click()
+    await page.waitForFunction(() => typeof window.releaseCanvasAdd === 'function')
+    await detail.getByTestId('create-library-canvas').click()
+    await page.getByTestId('create-library-canvas-fixture-canvas-old').click()
+    const toasts = page.locator('.xm-toasts').getByRole('status')
+    await toasts.getByText('上一项正在添加到画布，请稍候再试。', { exact: true }).waitFor()
+    assert.deepEqual(await fixtureCalls(page, 'addMediaToCanvasProject'), [[{ mediaType: 'image', assetId: libraryPoster, projectId: 'fixture-canvas-poster' }]])
+    await page.evaluate(() => window.releaseCanvasAdd())
+    await toasts.getByText('已添加到画布项目「双 11 主图」的素材库', { exact: true }).waitFor()
     await clean(page)
   } finally { await page.close() }
 })
@@ -12206,6 +12483,66 @@ test('tutorial pins the step being read on top and puts help at the end of the a
 })
 
 // v4 问8：卡片上记着读完了几步，「继续」翻到没读完的那一步；滚到文章底才算整篇读完；记在这台电脑上，重开还在。
+async function afterTutorialLayout(page) {
+  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))))
+}
+
+test('startup paths keep a hidden or unmeasurable tutorial out of reading progress', async () => {
+  const page = await open()
+  try {
+    const article = page.getByTestId('tutorial-article')
+    const done = () => page.evaluate(() => JSON.parse(localStorage.getItem('xingmang-ui-v2:tutorial-progress') || '{}').start ?? 0)
+    const pane = page.getByTestId('page-viewport')
+    await page.getByTestId('nav-tutorial').click()
+    await page.getByTestId('tutorial-topic-start').click()
+    await expect(article).toBeVisible()
+    await afterTutorialLayout(page)
+    assert.equal(await done(), 0)
+    await page.getByTestId('nav-home').click()
+    await expect(article).toBeHidden()
+    await pane.evaluate((element) => {
+      element.scrollTop = element.scrollHeight
+      element.dispatchEvent(new Event('scroll'))
+      window.dispatchEvent(new Event('resize'))
+    })
+    await afterTutorialLayout(page)
+    assert.equal(await done(), 0)
+    await page.getByTestId('nav-tutorial').click()
+    await expect(article).toBeVisible()
+    await article.evaluate((element) => {
+      element.style.display = 'none'
+      window.dispatchEvent(new Event('resize'))
+    })
+    await afterTutorialLayout(page)
+    assert.equal(await done(), 0)
+    await article.evaluate((element) => {
+      element.style.removeProperty('display')
+      window.dispatchEvent(new Event('resize'))
+    })
+    await afterTutorialLayout(page)
+    assert.equal(await done(), 0)
+    const visibility = (state) => page.evaluate((value) => {
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value })
+      document.dispatchEvent(new Event('visibilitychange'))
+    }, state)
+    await visibility('hidden')
+    await pane.evaluate((element) => { element.scrollTop = element.scrollHeight })
+    await afterTutorialLayout(page)
+    await visibility('visible')
+    await afterTutorialLayout(page)
+    assert.equal(await done(), 0)
+    await pane.evaluate((element) => { element.scrollTop = 0 })
+    await afterTutorialLayout(page)
+    await article.locator('.v2-tutorial-step-links a').nth(2).click()
+    await expect.poll(done).toBe(2)
+    await page.getByTestId('nav-home').click()
+    await pane.evaluate((element) => { element.scrollTop = element.scrollHeight })
+    await afterTutorialLayout(page)
+    assert.equal(await done(), 2)
+    await clean(page)
+  } finally { await page.close() }
+})
+
 test('tutorial cards remember how far each chapter was read and continue from there', async () => {
   const page = await open()
   try {
@@ -12780,6 +13117,29 @@ test('the feedback page reads the run log again when it is shown again', async (
 })
 
 // 改用失败的错误框叫人「到「设置 › 备份迁移」里恢复改用之前的那一份」：去过的备份卡回来时，列表里得有这一份。
+for (const [fixture, expected] of [['desktopOnly=1', ['codex']], ['', ['claude', 'codex']]]) {
+  test('the backup menu backs up the shared Codex config exactly once with ' + expected.join(' and '), async () => {
+    const page = await open(fixture)
+    try {
+      await page.getByTestId('tool-codexDesktop-primary').waitFor()
+      await page.evaluate(() => { window.xingmang.createBackup = async () => ({}) })
+      const card = await openBackupCard(page)
+      await card.getByTestId('backups-create').click()
+      const all = page.getByTestId('backups-create-all')
+      await expect(all).toBeEnabled({ timeout: 1500 })
+      await all.click()
+      await waitForToast(page, '备份完成')
+      const targets = () => page.evaluate(() => window.v2Test.calls.filter(entry => entry.method === 'createBackup').map(entry => entry.args[0]))
+      assert.deepEqual((await targets()).sort(), expected)
+      await card.getByTestId('backups-create').click()
+      await page.getByTestId('backups-create-codex').click()
+      await expect.poll(async () => (await targets()).length).toBe(expected.length + 1)
+      assert.equal((await targets()).at(-1), 'codex')
+      await clean(page)
+    } finally { await page.close() }
+  })
+}
+
 test('the backup card in settings lists a backup made while it was hidden once it is shown again', async () => {
   const page = await open()
   try {
@@ -13846,6 +14206,45 @@ test('importing while the chat is still replying waits for the reply instead of 
     await settings.getByTestId('settings-transfer-import').click()
     await waitForToast(page, '已导入 1 个对话。')
     await expect(notice).toHaveCount(0)
+    await clean(page)
+  } finally { await page.close() }
+})
+
+// #2375 B23：删掉第三页唯一的一条，主进程退回第二页，翻页器跟着回到「2 / 2」，搜索和工具筛选不丢。
+test('remote records keep the search and tool after deleting the last row of page three', async () => {
+  const page = await open('allInstalled=1&recentWorkspaces=1&sessionDelete=1')
+  try {
+    await page.evaluate(async () => {
+      const base = await window.xingmang.listProviderSessions()
+      const item = base.items[0]
+      const rows = Array.from({ length: 41 }, (_, i) => ({ ...item, id: 'claude:' + (41 - i), title: '会话 ' + (41 - i) }))
+      window.xingmang.listProviderSessions = async (query) => {
+        const deleted = window.v2Test.calls.some((call) => call.method === 'deleteProviderSession')
+        const total = deleted ? 40 : 41
+        const pages = Math.ceil(total / query.pageSize)
+        const page = Math.min(query.page, pages)
+        return { ...base, total, pages, page, items: rows.slice((page - 1) * query.pageSize, Math.min(total, page * query.pageSize)) }
+      }
+    })
+    await page.getByTestId('nav-sessions').click()
+    const sessions = page.getByTestId('page-sessions')
+    await sessions.getByTestId('sessions-tool-claude').click()
+    await sessions.getByTestId('sessions-search').fill('会话')
+    await page.waitForFunction(() => window.v2Test.calls.some((entry) => entry.method === 'listProviderSessions' && entry.args[0]?.search === '会话'))
+    const next = sessions.getByRole('button', { name: '下一页' })
+    await next.click()
+    await expect(sessions.getByTestId('sessions-row-claude:21')).toBeVisible()
+    await next.click()
+    await sessions.getByTestId('sessions-view-claude:1').click()
+    await page.getByTestId('session-detail-delete').click()
+    await page.getByTestId('session-delete-confirm').getByRole('button', { name: '彻底删除' }).click()
+    await expect(sessions.getByTestId('sessions-row-claude:21')).toBeVisible()
+    await expect(sessions.locator('.v2-business-pagination')).toContainText('2 / 2')
+    await expect(next).toBeDisabled()
+    await sessions.getByRole('button', { name: '上一页' }).click()
+    await expect(sessions.getByTestId('sessions-row-claude:41')).toBeVisible()
+    const last = await page.evaluate(() => window.v2Test.calls.filter((call) => call.method === 'listProviderSessions' && call.args[0]?.pageSize === 20).at(-1).args[0])
+    assert.deepEqual([last.page, last.search, last.provider], [1, '会话', 'claude'])
     await clean(page)
   } finally { await page.close() }
 })

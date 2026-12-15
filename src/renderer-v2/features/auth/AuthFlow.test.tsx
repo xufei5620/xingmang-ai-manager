@@ -1,9 +1,10 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import { AuthFlow, type AuthFlowProps } from './AuthFlow'
-import { OtpCodeInput, otpActiveSlotIndex, otpSlotCharacters, sanitizeOtpCode } from './OtpCodeInput'
+import { OtpCodeInput, extractPastedOtpCode, mergeOtpInput, otpActiveSlotIndex, otpSlotCharacters, sanitizeOtpCode } from './OtpCodeInput'
 import { createAuthApi, type AuthBridge } from './api'
 import { sessionOnlyLoginNotice } from '../app/remembered-login'
+import { parseTwoFactorCode } from './state'
 
 // renderToStaticMarkup 不跑 effect，桥上的方法一个都不会被调到。
 const api = createAuthApi({} as unknown as AuthBridge)
@@ -140,6 +141,35 @@ describe('renderer-v2 alphanumeric 6-slot OTP input (#2334 F8)', () => {
     expect(otpActiveSlotIndex('3fa', 1)).toBe(1)
     expect(otpActiveSlotIndex('3fa', null)).toBe(3)
     expect(otpActiveSlotIndex('3fa9c1', 6)).toBe(5)
+  })
+
+  it('overwrites the slot under the caret once all six are filled instead of pushing the last one out', () => {
+    expect(mergeOtpInput('3fa9c1', '3efa9c1', 2)).toEqual({ value: '3ea9c1', caret: 2 })
+    expect(mergeOtpInput('3fa9c1', '3fa9c1x', 7)).toEqual({ value: '3fa9c1', caret: 6 })
+    expect(mergeOtpInput('3fa9c1', 'xy3fa9c1', 2)).toEqual({ value: 'xya9c1', caret: 2 })
+    // Not full yet: a missed character can still be inserted.
+    expect(mergeOtpInput('3fa9c', '3efa9c', 2)).toEqual({ value: '3efa9c', caret: 2 })
+    expect(mergeOtpInput('3f', '3f a', 4)).toEqual({ value: '3fa', caret: 3 })
+    expect(mergeOtpInput('', ' ３ＦＡ 9C1 ', 10)).toEqual({ value: '3fa9c1', caret: 6 })
+  })
+
+  it('pulls the code out of a pasted sentence and leaves short fragments to normal typing', () => {
+    expect(extractPastedOtpCode('验证码：3fa9c1，10 分钟内有效')).toBe('3fa9c1')
+    expect(extractPastedOtpCode('Please enter 123456 to continue')).toBe('123456')
+    expect(extractPastedOtpCode('您的验证码为 ３ＦＡ 9C1')).toBe('3fa9c1')
+    expect(extractPastedOtpCode('123 456')).toBe('123456')
+    expect(extractPastedOtpCode('K8m2X9')).toBe('K8m2X9')
+    expect(extractPastedOtpCode('3fa')).toBeNull()
+    expect(extractPastedOtpCode('a1b2c3d4')).toBeNull()
+  })
+
+  it('drops the dash an authenticator or password manager copies into the middle of the code', () => {
+    expect(extractPastedOtpCode('123-456')).toBe('123456')
+    expect(extractPastedOtpCode('验证码：123-456，10 分钟内有效')).toBe('123456')
+    expect(mergeOtpInput('', '123-456', 7)).toEqual({ value: '123456', caret: 6 })
+    expect(mergeOtpInput('', '１２３－４５６', 7)).toEqual({ value: '123456', caret: 6 })
+    expect(sanitizeOtpCode('123-456')).toBe('123456')
+    expect(parseTwoFactorCode(mergeOtpInput('', '123-456', 7).value, false)).toEqual({ ok: true, code: '123456' })
   })
 
   it('renders 6 visual character slots with invalid state and alert feedback SSR-safely', () => {

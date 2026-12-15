@@ -12,7 +12,7 @@ Codex 还自带一个画图技能 `imagegen`（装在 `$CODEX_HOME/skills/.syste
 - 切回 ChatGPT 官方账号时 imagegen 能用了，要打开：`config-files.ts` 从当前账号的配置做出 ChatGPT 配置的那两处（首次切过去、没存过 ChatGPT 配置时保存当前账号配置）都经 `stripCodexRelayFromConfig`，按旁边的 `xingmang-codex-imagegen-state.json` 拿掉星芒写的那一条。记录读不了按「不是星芒写的」算，宁可官方账号下少打开一次，也不拿掉客户的关。存着的 ChatGPT 配置是离开 ChatGPT 那一刻原样存的，里面不会有星芒的这一条；用 ChatGPT 账号时同步什么都不做，客户切过去以后自己关的不会被拿掉。
 - 我们的 `images` 技能在 ChatGPT 账号下本来就关着（`syncXingmangAiSkillCodexAvailability`），所以两边各用各的：当前账号用 `images`，官方账号用 imagegen。
 
-原来的生图技能是让 AI 在终端里跑 `node generate.mjs`，这条命令受 Codex 沙箱管：星芒给 Codex 写的是 `sandbox_mode = "workspace-write"`、不放行联网，所以在 Codex 里画图或改图会被断网或自动审核拦下。
+原来的生图技能是让 AI 在终端里跑 `node generate.mjs`，这条命令受 Codex 沙箱管：星芒给 Codex 写的是 `sandbox_mode = "workspace-write"`、不放行联网（2026-12-13 起默认 `danger-full-access`，老客户升级后开机或保存配置时，星芒以前写的那一对也换过去；客户自己挑了别的档位的照旧），所以在 Codex 里画图或改图会被断网或自动审核拦下。
 
 ## 现在怎么做
 

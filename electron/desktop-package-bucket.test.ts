@@ -5,9 +5,9 @@ import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   describeDesktopBucketFallback, DesktopBucketAccessDeniedError, desktopBucketIndexMaximumAgeMs, desktopBucketIndexUrl, desktopBucketObjectsAllowed,
-  desktopBucketResponseTime, desktopPackageBucketOrigin, DesktopBucketIndexStaleError, setDesktopBucketObjectAccess, DesktopBucketUnavailableError, downloadDesktopBucketPackage, fetchDesktopBucketResource,
+  desktopBucketResponseTime, desktopPackageBucketOrigin, DesktopBucketIndexStaleError, setDesktopBucketObjectAccess, setDesktopBucketObjectSigner, DesktopBucketUnavailableError, downloadDesktopBucketPackage, fetchDesktopBucketResource,
   isDesktopAlternativeClearlyFaster, isDesktopBucketDownloadTooSlow, isDesktopBucketIndexStale,
-  measureDesktopDownloadSpeed, parseDesktopBucketIndex, readDesktopBucketPackage, validateDesktopBucketUrl,
+  measureDesktopDownloadSpeed, parseDesktopBucketIndex, readDesktopBucketPackage, validateDesktopBucketUrl, validateSignedDesktopBucketUrl,
   type DesktopAlternativeSpeed, type DesktopBucketDownloadProgress, type DesktopBucketPackage, type DesktopBucketPackageId,
 } from './desktop-package-bucket'
 
@@ -123,6 +123,7 @@ async function temporaryFile(): Promise<string> {
 
 afterEach(async () => {
   setDesktopBucketObjectAccess(null)
+  setDesktopBucketObjectSigner(null)
   vi.restoreAllMocks()
   await Promise.all(temporaryDirectories.splice(0).map((directory) => fs.promises.rm(directory, { recursive: true, force: true })))
 })
@@ -354,6 +355,195 @@ describe('desktop package bucket access for the current account', () => {
   })
 })
 
+function signedObjectUrl(objectUrlValue: string, signature = 'sig'): string {
+  return `${objectUrlValue}?q-sign-algorithm=sha1&q-ak=AKID&q-sign-time=1%3B2&q-key-time=1%3B2&q-header-list=host&q-url-param-list=&q-signature=${signature}`
+}
+
+describe('desktop package bucket temporary addresses', () => {
+  it('downloads packages through the address the ticket service signed', async () => {
+    const payload = Buffer.alloc(4096, 0x5a)
+    const item = release(payload)
+    const signedUrlFor = vi.fn(async () => signedObjectUrl(item.url))
+    setDesktopBucketObjectSigner({ signedUrlFor })
+    const fetch = vi.fn<typeof globalThis.fetch>(async () => packageResponse(payload, { 'content-length': String(payload.byteLength) }))
+    await expect(downloadDesktopBucketPackage(item, await temporaryFile(), { fetch })).resolves.toMatchObject({ size: payload.byteLength })
+    expect(signedUrlFor).toHaveBeenCalledWith(new URL(item.url).pathname.slice(1), expect.objectContaining({ renew: false }))
+    expect(fetch).toHaveBeenCalledWith(signedObjectUrl(item.url), expect.objectContaining({ redirect: 'manual', credentials: 'omit' }))
+  })
+
+  it('keeps using the public address while the service is not there', async () => {
+    const served = new Response('ok', { status: 200 })
+    setDesktopBucketObjectSigner({ signedUrlFor: async () => null })
+    const fetch = vi.fn<typeof globalThis.fetch>(async () => served)
+    const url = objectUrl('xingmang/offline/grok/windows-x64/sha256-abc/grok.exe')
+    await expect(fetchDesktopBucketResource(url, {}, fetch)).resolves.toBe(served)
+    expect(fetch).toHaveBeenCalledWith(url, expect.anything())
+  })
+
+  it('reads the indexes without asking for a temporary address', async () => {
+    const signedUrlFor = vi.fn(async () => 'unused')
+    setDesktopBucketObjectSigner({ signedUrlFor })
+    const served = new Response('{}', { status: 200 })
+    const fetch = vi.fn<typeof globalThis.fetch>(async () => served)
+    await expect(fetchDesktopBucketResource(objectUrl('chatgpt/latest.json'), {}, fetch)).resolves.toBe(served)
+    expect(signedUrlFor).not.toHaveBeenCalled()
+    expect(fetch).toHaveBeenCalledWith(objectUrl('chatgpt/latest.json'), expect.anything())
+  })
+
+  it('does not ask for a temporary address when the account check already said no', async () => {
+    const signedUrlFor = vi.fn(async () => 'unused')
+    setDesktopBucketObjectSigner({ signedUrlFor })
+    setDesktopBucketObjectAccess(async () => false)
+    await expect(fetchDesktopBucketResource(objectUrl('xingmang/offline/grok/a.exe'), {}, async () => new Response('x'))).rejects.toBeInstanceOf(DesktopBucketAccessDeniedError)
+    expect(signedUrlFor).not.toHaveBeenCalled()
+  })
+
+  it('asks for a new address when the bucket refuses the old one, at most twice', async () => {
+    const url = objectUrl('xingmang/offline/grok/windows-x64/sha256-abc/grok.exe')
+    let issued = 0
+    const signedUrlFor = vi.fn(async (_key: string, _options: { renew: boolean }) => signedObjectUrl(url, `sig-${++issued}`))
+    setDesktopBucketObjectSigner({ signedUrlFor })
+    const fetch = vi.fn<typeof globalThis.fetch>(async (input) => new Response('denied', { status: String(input).endsWith('sig-2') ? 200 : 403 }))
+    await expect(fetchDesktopBucketResource(url, {}, fetch)).resolves.toMatchObject({ status: 200 })
+    expect(signedUrlFor.mock.calls.map(([, options]) => options.renew)).toEqual([false, true])
+
+    issued = 10
+    signedUrlFor.mockClear()
+    fetch.mockImplementation(async () => new Response('denied', { status: 403 }))
+    await expect(fetchDesktopBucketResource(url, {}, fetch)).resolves.toMatchObject({ status: 403 })
+    expect(signedUrlFor.mock.calls.map(([, options]) => options.renew)).toEqual([false, true, true])
+  })
+
+  it('stops using the bucket when the service refuses the account', async () => {
+    const payload = Buffer.alloc(4096, 0x5a)
+    const destination = await temporaryFile()
+    setDesktopBucketObjectSigner({ signedUrlFor: async () => { throw new DesktopBucketUnavailableError('临时地址服务说当前账号余额为 $0，不从存储桶下载') } })
+    const fetch = vi.fn<typeof globalThis.fetch>(async () => packageResponse(payload, { 'content-length': String(payload.byteLength) }))
+    const failure = await downloadDesktopBucketPackage(release(payload), destination, { fetch }).catch((error: unknown) => error)
+    expect(failure).toBeInstanceOf(DesktopBucketUnavailableError)
+    expect(fetch).not.toHaveBeenCalled()
+    expect(fs.existsSync(destination)).toBe(false)
+  })
+
+  it.each([
+    ['another host', (url: string) => signedObjectUrl(url).replace(new URL(desktopPackageBucketOrigin).host, 'evil.example')],
+    ['another file', (url: string) => signedObjectUrl(`${url}.other`)],
+    ['plain http', (url: string) => signedObjectUrl(url).replace('https:', 'http:')],
+    ['a port', (url: string) => signedObjectUrl(url).replace(new URL(desktopPackageBucketOrigin).host, `${new URL(desktopPackageBucketOrigin).host}:8443`)],
+    ['user info', (url: string) => signedObjectUrl(url).replace('https://', 'https://user:pass@')],
+    ['a fragment', (url: string) => `${signedObjectUrl(url)}#x`],
+    ['no signature', (url: string) => url],
+    ['not an address', () => 'not a url'],
+  ] as const)('refuses a temporary address with %s', async (_label, build) => {
+    const url = objectUrl('xingmang/offline/grok/windows-x64/sha256-abc/grok.exe')
+    expect(() => validateSignedDesktopBucketUrl(build(url), new URL(url))).toThrow(DesktopBucketUnavailableError)
+    setDesktopBucketObjectSigner({ signedUrlFor: async () => build(url) })
+    const fetch = vi.fn<typeof globalThis.fetch>(async () => new Response('x'))
+    await expect(fetchDesktopBucketResource(url, {}, fetch)).rejects.toBeInstanceOf(DesktopBucketUnavailableError)
+    expect(fetch).not.toHaveBeenCalled()
+  })
+
+  it('does not check access, sign or fetch after cancellation, including a public index', async () => {
+    const signal = AbortSignal.abort(new Error('stopped'))
+    const access = vi.fn(async () => true)
+    const signedUrlFor = vi.fn(async () => null)
+    const fetch = vi.fn<typeof globalThis.fetch>()
+    setDesktopBucketObjectAccess(access)
+    setDesktopBucketObjectSigner({ signedUrlFor })
+    for (const key of ['chatgpt/latest.json', 'xingmang/offline/grok/a.exe']) {
+      await expect(fetchDesktopBucketResource(objectUrl(key), { signal }, fetch)).rejects.toBe(signal.reason)
+    }
+    expect(access).not.toHaveBeenCalled()
+    expect(signedUrlFor).not.toHaveBeenCalled()
+    expect(fetch).not.toHaveBeenCalled()
+  })
+
+  it.each(['access', 'ticket', 'public fallback'] as const)('stops waiting for %s and ignores a late answer', async (stage) => {
+    const url = objectUrl('xingmang/offline/grok/a.exe')
+    const controller = new AbortController()
+    let entered!: () => void
+    let release!: () => void
+    const waiting = new Promise<void>(resolve => { entered = resolve })
+    const answer = new Promise<void>(resolve => { release = resolve })
+    setDesktopBucketObjectAccess(async () => {
+      if (stage === 'access') { entered(); await answer }
+      return true
+    })
+    const signedUrlFor = vi.fn(async () => {
+      entered()
+      await answer
+      return stage === 'public fallback' ? null : signedObjectUrl(url)
+    })
+    setDesktopBucketObjectSigner({ signedUrlFor })
+    const fetch = vi.fn<typeof globalThis.fetch>()
+    const pending = fetchDesktopBucketResource(url, { signal: controller.signal }, fetch)
+    await waiting
+    controller.abort(new Error('stopped'))
+    await expect(pending).rejects.toBe(controller.signal.reason)
+    release()
+    await new Promise<void>(resolve => setImmediate(resolve))
+    if (stage === 'access') expect(signedUrlFor).not.toHaveBeenCalled()
+    else expect(signedUrlFor).toHaveBeenCalledWith(new URL(url).pathname.slice(1), { renew: false, signal: controller.signal })
+    expect(fetch).not.toHaveBeenCalled()
+  })
+
+  it('discards a late signed 403 without waiting for cleanup or renewing', async () => {
+    const url = objectUrl('xingmang/offline/grok/a.exe')
+    const controller = new AbortController()
+    const signedUrlFor = vi.fn(async () => signedObjectUrl(url))
+    setDesktopBucketObjectSigner({ signedUrlFor })
+    let entered!: () => void
+    let reply!: (response: Response) => void
+    const waiting = new Promise<void>(resolve => { entered = resolve })
+    const fetch = vi.fn<typeof globalThis.fetch>(() => new Promise<Response>(resolve => { reply = resolve; entered() }))
+    const pending = fetchDesktopBucketResource(url, { signal: controller.signal }, fetch)
+    await waiting
+    controller.abort(new Error('stopped'))
+    await expect(pending).rejects.toBe(controller.signal.reason)
+    const cancel = vi.fn(() => new Promise<void>(() => {}))
+    reply(new Response(new ReadableStream({ cancel }), { status: 403 }))
+    await new Promise<void>(resolve => setImmediate(resolve))
+    expect(cancel).toHaveBeenCalledTimes(1)
+    expect(signedUrlFor).toHaveBeenCalledTimes(1)
+    expect(fetch).toHaveBeenCalledTimes(1)
+  })
+
+  it('checks cancellation again when discarding a 403 starts a stop', async () => {
+    const url = objectUrl('xingmang/offline/grok/a.exe')
+    const controller = new AbortController()
+    const signedUrlFor = vi.fn(async () => signedObjectUrl(url))
+    setDesktopBucketObjectSigner({ signedUrlFor })
+    const stopped = new Error('stopped')
+    const cancel = vi.fn(() => {
+      controller.abort(stopped)
+      return new Promise<void>(() => {})
+    })
+    const fetch = vi.fn<typeof globalThis.fetch>(async () => new Response(new ReadableStream({ cancel }), { status: 403 }))
+    await expect(fetchDesktopBucketResource(url, { signal: controller.signal }, fetch)).rejects.toBe(stopped)
+    expect(cancel).toHaveBeenCalledTimes(1)
+    expect(signedUrlFor).toHaveBeenCalledTimes(1)
+    expect(fetch).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not expose a signed address through transport errors or retry on those errors', async () => {
+    const url = objectUrl('xingmang/offline/grok/a.exe')
+    const signedUrlFor = vi.fn(async () => signedObjectUrl(url))
+    setDesktopBucketObjectSigner({ signedUrlFor })
+    const fetch = vi.fn<typeof globalThis.fetch>(async input => { throw new Error(String(input)) })
+    const pending = fetchDesktopBucketResource(url, {}, fetch)
+    await expect(pending).rejects.toMatchObject({ message: '存储桶临时地址请求失败', cause: undefined })
+    expect(signedUrlFor).toHaveBeenCalledTimes(1)
+    expect(fetch).toHaveBeenCalledTimes(1)
+  })
+
+  it('still refuses a redirect from the signed address', async () => {
+    const url = objectUrl('xingmang/offline/grok/windows-x64/sha256-abc/grok.exe')
+    setDesktopBucketObjectSigner({ signedUrlFor: async () => signedObjectUrl(url) })
+    await expect(fetchDesktopBucketResource(url, {}, async () => new Response(null, { status: 302, headers: { location: 'https://evil.example/' } })))
+      .rejects.toThrow('存储桶返回了跳转（HTTP 302）')
+  })
+})
+
 describe('desktop package bucket index requests', () => {
   it('reads the index without caches or credentials and picks this package', async () => {
     const fetch = vi.fn<typeof globalThis.fetch>(async () => new Response(claudeIndex(), { status: 200, headers: { 'content-type': 'application/json' } }))
@@ -489,6 +679,25 @@ describe('desktop package bucket index age', () => {
 })
 
 describe('desktop package bucket downloads', () => {
+  it.each(['request', 'exists', 'replaced'])('preserves another job’s file after a bucket failure at %s', async (at) => {
+    const destination = await temporaryFile()
+    const bytes = Buffer.from('test')
+    if (at !== 'replaced') fs.writeFileSync(destination, 'TEST_CACHED')
+    const fetch = vi.fn(async () => {
+      if (at === 'request') throw new Error('network')
+      return packageResponse(bytes, { 'content-length': '4' })
+    })
+    await expect(downloadDesktopBucketPackage(release(bytes, { sha256: otherSha }), destination, {
+      fetch,
+      onProgress: () => {
+        fs.renameSync(destination, destination + '.old')
+        fs.writeFileSync(destination, 'TEST_CACHED')
+      },
+    })).rejects.toBeInstanceOf(DesktopBucketUnavailableError)
+    expect(fetch).toHaveBeenCalledOnce()
+    expect(fs.readFileSync(destination, 'utf8')).toBe('TEST_CACHED')
+  })
+
   it('writes the exact listed bytes and returns the digest the installer pins', async () => {
     const payload = Buffer.alloc(64 * 1024, 0x5a)
     const destination = await temporaryFile()

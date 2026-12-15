@@ -116,6 +116,8 @@ describe('TimelineInspector and ScrubbableNumberField', () => {
     expect(seqHtml).toContain('镜头数：1')
     expect(seqHtml).toContain('最近导出：')
     expect(seqHtml).not.toMatch(/AM|PM|上午|下午/)
+    expect(seqHtml).toContain('>每秒 25 帧</option>')
+    expect(seqHtml).not.toMatch(/fps/i)
   })
 })
 

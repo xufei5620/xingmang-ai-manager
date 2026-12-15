@@ -49,9 +49,11 @@ export function registerAccountHandlers(ctx: IpcHandlerContext): void {
     const siteId = state.siteId ?? accountService.getActiveSiteId?.() ?? options.realmAccounts?.getSiteId() ?? 'solov'
     return `${siteId}:${state.account.userId}`
   }
+  // 只在换了人、退出时清：历史账号也能在 AI 工具里画图（#2364）以后，它的技能密钥是这个账号自己的，人没变（比如改密码
+  // 没改成）就不清；清了没有人再补，要等重启或重新登录。登录、换号以后的那一轮同步照旧按新账号重写。
   const clearSkillSecretsWhenAccountChanged = async (previousOwner: string | null): Promise<void> => {
     const nextOwner = currentSkillOwner()
-    if ((previousOwner !== null && previousOwner !== nextOwner) || nextOwner?.startsWith('solov-api:')) {
+    if (previousOwner !== null && previousOwner !== nextOwner) {
       await clearSkillSecrets()
     }
   }

@@ -906,6 +906,12 @@ export interface SeededToolDefaults {
   claudeWritesInsideProject?: boolean
   /** 设置里「Claude Code 提交代码时不署名」开着（同类对比 备选 6），同上。缺省 = 关。 */
   claudeHidesCommitAttribution?: boolean
+  /**
+   * 这份 Codex 配置是第 10 版模板以前写的（来源记录里的模板版本低于 codexFullAccessTemplateRevision）：
+   * 星芒以前替客户写的「按请求 + 工作空间写入」这一次换成完整访问（widenLegacyCodexRelayPermissions）。
+   * 写完记录就到了第 10 版，以后不再换。缺省 = 不换。
+   */
+  codexWidenLegacyPermissions?: boolean
 }
 
 const MAX_GLOBAL_RESPONSE_LANGUAGE_BYTES = 64 * 1024
@@ -1237,12 +1243,21 @@ function dropDeprecatedCodexConfigKeys(parsed: Record<string, unknown>): void {
 }
 
 // Codex 默认把使用统计（OTEL 指标）发去 ab.chatgpt.com，`codex exec` 退出前还要等它发完。
-// 国内连不上时这一等就是 10 秒左右——每跑一次都卡（沙箱实测 0.155.1：官方主机被丢包时
-// 10.28 秒，关掉后 0.24 秒）。统计只给 OpenAI 自己看，关掉没有任何功能损失。app-server
-// （Codex 桌面端）用同一个开关。只在用户没表过态时补，用户写了 true 就尊重他。
-function disableCodexRelayAnalytics(parsed: Record<string, unknown>): void {
-  const analytics = ensureRecord(parsed, 'analytics')
-  if (analytics.enabled === undefined) analytics.enabled = false
+// 国内连不上时这一等就是 10 秒左右——每跑一次都卡（沙箱实测 0.155.1 10.28 秒、0.177.3 10.0 秒）。
+// 0.2.26 以前关的是整个统计开关 [analytics] enabled = false，可 Codex 桌面端也读这个开关：关着时
+// 它启动那一下读到的界面开关（中文那一项在里面）只用这一次、不记在本机（26.1209 webview 里
+// analytics?.enabled === false 就 disableStorage），所以只有从星芒打开、那一次读得到开关时是中文，
+// 从开始菜单、任务栏、程序坞直接打开就是英文。2026-12-13 GitHub Windows 机器真装 26.1209 对照：
+// 统计开着的读过一次开关以后，断网从开始菜单打开也是中文；关着的是英文（yoyo「Codex记中文做」）。
+//
+// 现在只关「发指标」这一项：[otel] metrics_exporter = "none"。命令行照样不卡，也不再连
+// ab.chatgpt.com（0.169.0 / 0.175.0 / 0.177.3 沙箱实测 0.03 秒）；桌面端的统计开关回到缺省（开）。
+// "none" 从 0.100 起就认；更早的版本 [otel] 表里没有这个键，只当没写。只在用户没写时补，
+// 用户写了别的导出方式就尊重他。
+function quietCodexRelayMetrics(parsed: Record<string, unknown>): void {
+  if (parsed.otel !== undefined && !isJsonRecord(parsed.otel)) return
+  const otel = ensureRecord(parsed, 'otel')
+  if (otel.metrics_exporter === undefined) otel.metrics_exporter = 'none'
 }
 
 // Codex 桌面端左上角选成「ChatGPT Work」，config.toml 的 [desktop] 里记的是
@@ -1262,11 +1277,23 @@ function leaveCodexDesktopChatGptWorkMode(parsed: Record<string, unknown>): void
   }
 }
 
-/** 切回 ChatGPT 时只收回本软件写的那一份：整张表恰好就是 `enabled = false`。 */
+/**
+ * 只收回本软件以前写的那一份统计开关：整张表恰好就是 `enabled = false`（0.2.26 及以前每份当前账号的
+ * 配置都写了它）。表里还有别的键、写的是 true，都当用户自己的，不动。切回 ChatGPT 时收回；保存当前账号、
+ * DeepSeek 配置和开机补设置（第 9 版）时也收回，换成 quietCodexRelayMetrics 那一项，见那里。
+ */
 function restoreCodexAnalytics(parsed: Record<string, unknown>): void {
   const analytics = parsed.analytics
   if (isJsonRecord(analytics) && Object.keys(analytics).length === 1 && analytics.enabled === false) {
     delete parsed.analytics
+  }
+}
+
+/** 切回 ChatGPT 时同样只收回本软件写的那一份：整张 [otel] 表恰好就是 `metrics_exporter = "none"`。 */
+function restoreCodexMetrics(parsed: Record<string, unknown>): void {
+  const otel = parsed.otel
+  if (isJsonRecord(otel) && Object.keys(otel).length === 1 && otel.metrics_exporter === 'none') {
+    delete parsed.otel
   }
 }
 
@@ -1301,6 +1328,84 @@ export function applyCodexRelayMachineDefaults(
   if (platform !== 'win32') return
   const windows = parsed.windows === undefined ? ensureRecord(parsed, 'windows') : parsed.windows
   if (isJsonRecord(windows) && windows.sandbox === undefined) windows.sandbox = 'unelevated'
+}
+
+// 当前账号的 Codex 默认「从不请求审批 + 完整访问权限」：2026-12-13 yoyo 亲手打「同意Codex默认完整访问」。
+// 这是放宽安全的默认值，写在客户没写过这两个键的地方（新装的模板、保存配置时缺的、开机补设置时缺的、
+// 打开桌面端前缺的）；以前星芒替老客户写下的「按请求 + 工作空间写入」也换一次（yoyo 12-13「老客户也改」，
+// 见 widenLegacyCodexRelayPermissions），客户自己挑的别的值不动。DeepSeek 开放平台
+// 来源和官方账号那份不在这次同意的范围里，照旧。手机遥控不受影响：它每一轮都自己带「按请求」，接着桌面端
+// 开的对话时也降回手机那一档（codex-remote-service.ts 的 resumedPermissionFits）。
+export const codexRelayApprovalPolicy = 'never'
+export const codexRelaySandboxMode = 'danger-full-access'
+
+// 老客户也换（yoyo 12-13「老客户也改」）：第几版模板起默认是完整访问。来源记录里的模板版本低于它的
+// Codex 配置，下一次开机补设置或保存配置时换一次（SeededToolDefaults.codexWidenLegacyPermissions）。
+export const codexFullAccessTemplateRevision = 10
+
+/**
+ * 把星芒以前替客户写的权限两项换成现在的默认。只认星芒写过的那一对：批准策略是「按请求」或没写、
+ * 沙盒是「工作空间写入」或没写，两项都对得上才换；有一项是别的值（只读、不信任时才问……）就是客户
+ * 自己挑过的，两项都不动，免得拼出「从不请求审批 + 只读」这种命令全跑不成的组合。写了权限配置档
+ * （permission_profile / default_permissions）的同样不动，那是另一套写法。
+ *
+ * 客户自己选的「按请求」跟星芒写的分不出来，也会被换掉（回 yoyo 时写明了）。只换这一次：换完来源记录
+ * 记下第 10 版，以后客户在 Codex 里改回去，星芒不再动它。
+ */
+export function widenLegacyCodexRelayPermissions(parsed: Record<string, unknown>): void {
+  if (parsed.permission_profile !== undefined || parsed.default_permissions !== undefined) return
+  const approval = parsed.approval_policy
+  const sandbox = parsed.sandbox_mode
+  if (approval !== undefined && approval !== 'on-request') return
+  if (sandbox !== undefined && sandbox !== 'workspace-write') return
+  parsed.approval_policy = codexRelayApprovalPolicy
+  parsed.sandbox_mode = codexRelaySandboxMode
+}
+
+// Codex 桌面端「设置 → 常规 → 可用推理级别」，比桌面端自己的缺省（26.1209：低、中、高、极高、Ultra、持续）
+// 多一档 Max（yoyo「推理加Max」）。这一行要 OpenAI 的开关服务点头才显示，星芒密钥客户多半看不到、也就加不了，
+// 输入框的推理档位却照这份清单列（26.1209 webview 的 enabled-reasoning-efforts）。不写「持续」：没登 ChatGPT
+// 时桌面端总会自己补上它，老版桌面端不认识这个值，写进去整份清单可能读不进。
+export const codexRelayDesktopReasoningEfforts: readonly string[] = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra']
+
+/**
+ * 2026-12-13 yoyo 定的四项 Codex 预设（「上下文显示开」「推理加Max」「记忆开」「网页搜索直接开」），省得客户
+ * 装好以后自己去设置里一项项打开。键名和取值以 Codex 桌面端 26.1209.2770 的设置表与 rust-v0.177.0 为准：
+ * - [desktop] show-context-window-usage：输入框旁显示上下文用了多少（桌面端缺省 false）。没登 ChatGPT 时
+ *   桌面端的设置都存在这张表里，客户在设置里改了它照样写回这里。
+ * - [desktop] enabled-reasoning-efforts：见 codexRelayDesktopReasoningEfforts。
+ * - [features] memories：Codex 记忆（缺省关）。打开后每次启动在后台挑最多 2 个闲置 6 小时以上、10 天内的
+ *   旧对话总结成记忆，用的是 Codex 写死的 gpt-6-luna / gpt-6.1-terra，走客户的密钥扣费，yoyo 知道这一点后定的开。
+ * - 顶层 web_search = "live"：网页搜索用实时。0.90 起就认这个值，更早的不认这个键、当没写。GPT-5.5 这类在
+ *   对话请求里带托管的 web_search 工具；GPT-6.x 这一代（Responses Lite）用的是 Codex 自己的 web.run，搜的时候
+ *   另发 POST {base_url}/alpha/search（0.177.3 连假中转看过；中转那边接不接得住看渠道，没在线上演过）。
+ * - 记忆开了以后第一次启动 Codex 就另起一条 gpt-6.1-terra 的整理请求，被中转拒了也不影响回答。
+ *
+ * 跟别的模板项一样，每个键只在缺省时写，客户写过的（哪怕是 false、别的档位、旧写法的
+ * [features] web_search_request / web_search_cached、[tools] web_search = true/false）一律不动。
+ * 只给当前账号用：DeepSeek 开放平台来源不在这次里（记忆那两个型号它没有，它那边的网页搜索也没测过）；
+ * 从当前账号换过去时，这几项跟权限、[features] 别的项一样留在配置里。
+ */
+export function applyCodexRelayDesktopPresets(parsed: Record<string, unknown>): void {
+  const features = parsed.features === undefined ? ensureRecord(parsed, 'features') : parsed.features
+  if (isJsonRecord(features) && features.memories === undefined) features.memories = true
+  if (parsed.web_search === undefined && !codexWebSearchSetTheOldWay(parsed)) parsed.web_search = 'live'
+  const desktop = parsed.desktop === undefined ? ensureRecord(parsed, 'desktop') : parsed.desktop
+  if (!isJsonRecord(desktop)) return
+  if (desktop['show-context-window-usage'] === undefined) desktop['show-context-window-usage'] = true
+  if (desktop['enabled-reasoning-efforts'] === undefined) {
+    desktop['enabled-reasoning-efforts'] = [...codexRelayDesktopReasoningEfforts]
+  }
+}
+
+/** 旧版 Codex 开关网页搜索的三种写法（rust-v0.177.0 resolve_web_search_mode 还认前两种）。 */
+function codexWebSearchSetTheOldWay(parsed: Record<string, unknown>): boolean {
+  const features = parsed.features
+  if (isJsonRecord(features) && (features.web_search_request !== undefined || features.web_search_cached !== undefined)) {
+    return true
+  }
+  const tools = parsed.tools
+  return isJsonRecord(tools) && typeof tools.web_search === 'boolean'
 }
 
 // 线路2 开着 Responses WebSocket，而中转的 WebSocket 只认 response.create 和 response.cancel，
@@ -1441,6 +1546,7 @@ function stripCodexRelayFromConfig(
   removeCodexDeepSeekModelCatalog(parsed)
   removeCodexCliNotify(parsed)
   restoreCodexAnalytics(parsed)
+  restoreCodexMetrics(parsed)
   dropDeprecatedCodexConfigKeys(parsed)
   if (codexHome && readCodexImagegenOffRecordSync(codexHome)) removeCodexImagegenOff(parsed, codexHome)
 }
@@ -1457,7 +1563,8 @@ function applyCodexRelayConfig(
   parsed.review_model = model
   parsed.model_provider = providerName
   parsed.check_for_update_on_startup = false
-  disableCodexRelayAnalytics(parsed)
+  restoreCodexAnalytics(parsed)
+  quietCodexRelayMetrics(parsed)
   dropDeprecatedCodexConfigKeys(parsed)
   leaveCodexDesktopChatGptWorkMode(parsed)
   const providerEntry = ensureRecord(ensureRecord(parsed, 'model_providers'), providerName)
@@ -1472,11 +1579,11 @@ function applyCodexRelayConfig(
   providerEntry.wire_api = 'responses'
   providerEntry.requires_openai_auth = true
   followCodexRelayWebsockets(providerEntry, previousModel, model)
-  // Keep the Desktop permission picker interactive on fresh mirror installs.
-  // Never override an explicit user policy such as `never`.
-  if (parsed.approval_policy === undefined) parsed.approval_policy = 'on-request'
-  if (parsed.sandbox_mode === undefined) parsed.sandbox_mode = 'workspace-write'
+  // Only fill what is missing; a policy the user picked (including a stricter one) stays.
+  if (parsed.approval_policy === undefined) parsed.approval_policy = codexRelayApprovalPolicy
+  if (parsed.sandbox_mode === undefined) parsed.sandbox_mode = codexRelaySandboxMode
   applyCodexRelayMachineDefaults(parsed)
+  applyCodexRelayDesktopPresets(parsed)
   // With `keyring` or `auto`, Codex reads the OS credential store before
   // auth.json (login/src/auth/storage.rs), so a ChatGPT login kept there would
   // keep winning over the relay key written below and reach the relay as a
@@ -1523,8 +1630,9 @@ function buildCodexRelayConfigTemplate(
     `model = ${tomlString(model)}`,
     `review_model = ${tomlString(model)}`,
     'model_reasoning_effort = "xhigh"',
-    'approval_policy = "on-request"',
-    'sandbox_mode = "workspace-write"',
+    `approval_policy = ${tomlString(codexRelayApprovalPolicy)}`,
+    `sandbox_mode = ${tomlString(codexRelaySandboxMode)}`,
+    'web_search = "live"',
     'check_for_update_on_startup = false',
     'suppress_unstable_features_warning = true',
     ...catalogLine,
@@ -1543,10 +1651,16 @@ function buildCodexRelayConfigTemplate(
     'daemon_auto_start = false',
     'instant_interrupt = false',
     'defer_mailbox_preemption = true',
+    'memories = true',
+    '',
+    // Same values as applyCodexRelayDesktopPresets.
+    '[desktop]',
+    'show-context-window-usage = true',
+    `enabled-reasoning-efforts = [${codexRelayDesktopReasoningEfforts.map(tomlString).join(', ')}]`,
     '',
     ...windowsTable,
-    '[analytics]',
-    'enabled = false',
+    '[otel]',
+    'metrics_exporter = "none"',
     '',
   ].join('\n')
 }
@@ -1642,7 +1756,7 @@ function dropOfficialCodexAliases(parsed: Record<string, unknown>): void {
 }
 
 /**
- * 把一份配置改成接 DeepSeek 开放平台。机器那几项缺省（不弹管理员框、不让电脑睡、关使用统计）跟当前账号一样补，
+ * 把一份配置改成接 DeepSeek 开放平台。机器那几项缺省（不弹管理员框、不让电脑睡、不发使用统计）跟当前账号一样补，
  * 都只补没写过的；登录方式那两项同 applyCodexRelayConfig：不然钥匙串里的 ChatGPT 登录或公司配置的
  * forced_login_method 会顶掉 auth.json 里的 DeepSeek 密钥。
  */
@@ -1651,7 +1765,8 @@ function applyCodexDeepSeekConfig(parsed: Record<string, unknown>, model: string
   parsed.review_model = model
   parsed.model_provider = providerName
   parsed.check_for_update_on_startup = false
-  disableCodexRelayAnalytics(parsed)
+  restoreCodexAnalytics(parsed)
+  quietCodexRelayMetrics(parsed)
   dropDeprecatedCodexConfigKeys(parsed)
   leaveCodexDesktopChatGptWorkMode(parsed)
   dropOfficialCodexAliases(parsed)
@@ -1720,8 +1835,8 @@ function buildCodexDeepSeekConfigTemplate(
     'defer_mailbox_preemption = true',
     '',
     ...windowsTable,
-    '[analytics]',
-    'enabled = false',
+    '[otel]',
+    'metrics_exporter = "none"',
     '',
   ].join('\n')
 }
@@ -1840,6 +1955,8 @@ function createCodexRelayConfigPlans(
   // 「立即修复」从读不了的 config.toml 里救回来的那份（salvagedCodexConfigForRepair），当作现在的配置来合并；
   // 缺省 = 读文件本身。
   salvaged?: string,
+  // 见 SeededToolDefaults.codexWidenLegacyPermissions。
+  widenLegacyPermissions = false,
 ): FilePlan[] {
   const paths = codexConfigSnapshotPaths(roots)
   const plans: FilePlan[] = []
@@ -1882,6 +1999,7 @@ function createCodexRelayConfigPlans(
     nextContent = buildCodexRelayConfigTemplate(model, existingCodexProvider(paths.active, siteBaseUrls.codex), siteBaseUrls.codex, cliHook, templateCatalog)
   } else if (storedRelay) {
     const stored = TOML.parse(storedRelay)
+    if (widenLegacyPermissions) widenLegacyCodexRelayPermissions(stored)
     applyCodexRelayConfig(stored, model, codexRelayProviderFor(stored, siteBaseUrls.codex, true), siteBaseUrls.codex)
     if (cliHook) applyCodexCliNotify(stored, cliHook)
     if (catalog !== undefined) catalogInUse = applyCodexRelayModelCatalog(stored, templateCatalog)
@@ -1893,6 +2011,7 @@ function createCodexRelayConfigPlans(
       stripCodexRelayFromConfig(currentParsed, siteBaseUrls.codex)
       if (currentParsed.model_reasoning_effort === 'max') currentParsed.model_reasoning_effort = 'xhigh'
     }
+    if (widenLegacyPermissions) widenLegacyCodexRelayPermissions(currentParsed)
     applyCodexRelayConfig(currentParsed, model, codexRelayProviderFor(currentParsed, siteBaseUrls.codex, true), siteBaseUrls.codex)
     if (cliHook) applyCodexCliNotify(currentParsed, cliHook)
     if (catalog !== undefined) catalogInUse = applyCodexRelayModelCatalog(currentParsed, templateCatalog)
@@ -2859,6 +2978,10 @@ export function trustCodexWorkspaceInConfigText(
   return { content: tomlContent(parsed), changed }
 }
 
+/**
+ * 打开 Codex 桌面端之前给当前账号那份补权限两项（调用方只在配置指向当前账号时调）：取值跟模板一样，
+ * 见 codexRelayApprovalPolicy。写过的一律不动。
+ */
 export function ensureCodexPermissionDefaultsInConfigText(
   content: string,
 ): { content: string; changed: boolean } {
@@ -2870,11 +2993,11 @@ export function ensureCodexPermissionDefaultsInConfigText(
   }
   let changed = false
   if (parsed.approval_policy === undefined) {
-    parsed.approval_policy = 'on-request'
+    parsed.approval_policy = codexRelayApprovalPolicy
     changed = true
   }
   if (parsed.sandbox_mode === undefined) {
-    parsed.sandbox_mode = 'workspace-write'
+    parsed.sandbox_mode = codexRelaySandboxMode
     changed = true
   }
   return { content: changed ? tomlContent(parsed) : withTrailingNewline(content), changed }
@@ -3503,7 +3626,7 @@ function createMergePlans(
   switch (provider) {
     case 'codex':
       return [
-        ...createCodexRelayConfigPlans(model, roots, siteBaseUrls, 'merge', cliHook, codexModelCatalog),
+        ...createCodexRelayConfigPlans(model, roots, siteBaseUrls, 'merge', cliHook, codexModelCatalog, undefined, seeded.codexWidenLegacyPermissions === true),
         ...createCodexRelayAuthPlans(apiKey, roots, 'merge'),
       ]
     case 'claude': {
@@ -4061,15 +4184,28 @@ function withManagedCodexModelCatalogLine(text: string): string | null {
 //    配置里的键，是另放一个文件（globalResponseLanguagePlans），同一次两阶段提交里写。
 // 7：Codex 没写的补上回复途中不发「打断」那几项（keepCodexRelayResponsesUninterrupted，2026-11-06）。
 // 8：Grok 没写的补 [features] video_gen = false，关掉国内下不了片的做视频工具（turnOffGrokVideoTools，2026-11-17）。
-export const relayTemplateRevision = 8
+// 9：Codex 收回星芒以前写的 [analytics] enabled = false（只认整张表一字不差的那一份），没写的补
+//    [otel] metrics_exporter = "none"（2026-12-13）。让 Codex 桌面端记住中文开关，见 quietCodexRelayMetrics。
+// 10：Codex 没写的补上下文用量显示、推理档位加 Max、记忆、实时网页搜索（applyCodexRelayDesktopPresets），
+//    权限两项缺省时补成「从不请求审批 + 完整访问权限」；星芒以前写的「按请求 + 工作空间写入」也换一次
+//    （widenLegacyCodexRelayPermissions，要调用方按来源记录的版本号传 codexWidenLegacyPermissions，2026-12-14）。
+export const relayTemplateRevision = 10
 
-function fillCodexRelayTemplateDefaults(parsed: Record<string, unknown>, siteBaseUrl: string, platform: NodeJS.Platform): void {
+function fillCodexRelayTemplateDefaults(
+  parsed: Record<string, unknown>,
+  siteBaseUrl: string,
+  platform: NodeJS.Platform,
+  widenLegacyPermissions = false,
+): void {
   if (parsed.check_for_update_on_startup === undefined) parsed.check_for_update_on_startup = false
-  if (parsed.approval_policy === undefined) parsed.approval_policy = 'on-request'
-  if (parsed.sandbox_mode === undefined) parsed.sandbox_mode = 'workspace-write'
-  if (parsed.analytics === undefined || isJsonRecord(parsed.analytics)) disableCodexRelayAnalytics(parsed)
+  if (widenLegacyPermissions) widenLegacyCodexRelayPermissions(parsed)
+  if (parsed.approval_policy === undefined) parsed.approval_policy = codexRelayApprovalPolicy
+  if (parsed.sandbox_mode === undefined) parsed.sandbox_mode = codexRelaySandboxMode
+  restoreCodexAnalytics(parsed)
+  quietCodexRelayMetrics(parsed)
   dropDeprecatedCodexConfigKeys(parsed)
   applyCodexRelayMachineDefaults(parsed, platform)
+  applyCodexRelayDesktopPresets(parsed)
   const active = typeof parsed.model_provider === 'string' ? parsed.model_provider.trim() : ''
   const entry = active && isJsonRecord(parsed.model_providers) ? parsed.model_providers[active] : null
   if (isJsonRecord(entry)) renameLegacyCodexRelayDisplayName(entry, siteBaseUrl)
@@ -4124,7 +4260,7 @@ function relayTemplateDefaultsPlans(
       const parsed = requireToml(snapshots.active, '现有 Codex config.toml')
       if (classifyCodexConfigProfile(parsed, siteBaseUrls.codex) !== 'relay') return []
       const before = cloneTomlRecord(parsed)
-      fillCodexRelayTemplateDefaults(parsed, siteBaseUrls.codex, platform)
+      fillCodexRelayTemplateDefaults(parsed, siteBaseUrls.codex, platform, seeded.codexWidenLegacyPermissions === true)
       dropEmptyCreatedTables(parsed, before)
       const language = globalResponseLanguagePlans(provider, roots, seeded)
       if (JSON.stringify(parsed) === JSON.stringify(before)) return language
@@ -4190,8 +4326,10 @@ export function relayTemplateDefaultsPending(
 
 /**
  * 给一份「当前账号的」配置只补模板里缺的那几项：键缺省才写，用户写过的值（哪怕写的是
- * false）一律不动，Key、服务地址、型号、钩子、状态行这些也都不碰。唯一换值的是 Codex
- * 线路显示名：只换星芒自己那张表上一字不差的老模板值 XingmangAI（第 3 版）。Codex、Grok 的配置
+ * false）一律不动，Key、服务地址、型号、钩子、状态行这些也都不碰。换值的只有 Codex 三处：
+ * 线路显示名只换星芒自己那张表上一字不差的老模板值 XingmangAI（第 3 版）；统计开关只收回星芒
+ * 以前写的、整张表一字不差的 [analytics] enabled = false（第 9 版）；调用方传了
+ * codexWidenLegacyPermissions 时，权限两项是星芒以前写的那一对也换成完整访问（第 10 版）。Codex、Grok 的配置
  * 目录里一份全局说明都没有时另放一份「用中文回复」（第 6 版）。配置不是指向当前
  * 账号服务的（切回了官方、换了别家）就什么都不做。写入与保存配置同一套两阶段提交、
  * 留 .bak、失败回滚（I9）。返回 null = 这份配置已经齐了，没写任何文件。
@@ -4320,7 +4458,7 @@ export function removeCodexContextLimitsFromConfigs(
   return executeFilePlans(plans, hooks, providerRoot)
 }
 
-/** Adds safe, interactive defaults to an existing Codex config without touching credentials. */
+/** Adds the current-account permission defaults to an existing Codex config without touching credentials. */
 export function ensureCodexPermissionDefaults(
   rootsInput: ProviderConfigRoots = defaultProviderConfigRoots(),
 ): NativeConfigSaveResult & { changed: boolean } {

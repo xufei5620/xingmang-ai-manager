@@ -313,7 +313,14 @@ yoyo 2026-12-13 定：存储桶最后要改成私有读，只留各份清单匿�
 
 星芒在 Windows、Mac 上一键安装或更新 Codex 桌面端、Claude Desktop 时，先读 `chatgpt/latest.json` 或 `xingmang/offline/claude/latest.json`，从这个桶下同一个官方包；没走通才照旧走原来的路（Windows：Codex 是微软商店、OpenAI 官网，都没装上再回头用清单过期的桶；Claude 是系统自带的安装组件、Claude 官网；Mac：问官方的更新信息）。Windows 首页 Codex 桌面端的「可更新」也只看这份清单（2026-11-24 起，以前看的是第三方的国内镜像，已拿掉，见 `docs/RELEASING.md`「Codex Desktop 下载来源」）。代码在 `electron/desktop-package-bucket.ts`。
 
-**只给有余额的账号下**（yoyo 2026-12-13）：桶里的安装包、程序包只在当前账号确认有余额时下（登录着、余额大于 $0 或有能用的订阅）；没登录、余额为 $0、一时读不到余额时客户端不碰桶里的包，照旧走上面说的官方那一路，各 `.json` 清单照旧读。同时星芒里没登录、余额为 $0 时根本不让点安装（`electron/install-account-gate.ts`）。这是客户端这一侧；桶本身目前仍是公开读，绕开星芒直接下的挡不住，要等桶改私有读、客户端改用临时签名地址（另做）。
+**只给有余额的账号下**（yoyo 2026-12-13）：桶里的安装包、程序包只在当前账号确认有余额时下（登录着、余额大于 $0 或有能用的订阅）；没登录、余额为 $0、一时读不到余额时客户端不碰桶里的包，照旧走上面说的官方那一路，各 `.json` 清单照旧读。同时星芒里没登录、余额为 $0 时根本不让点安装（`electron/install-account-gate.ts`）。这是客户端这一侧；桶本身目前仍是公开读，绕开星芒直接下的挡不住，要等桶改私有读。
+
+**临时地址**（同一天定，桶上锁的准备）：客户端下桶里的安装包前，先拿当前登录的凭证向教程站上的小服务要这个文件的临时签名地址（星芒站那套包问 `https://docs-new.solov.cc/api/bucket-ticket`，历史站那套问 `https://docs-sub.solov.cc/api/bucket-ticket`，`electron/desktop-bucket-ticket.ts`），服务核过账号和余额才发，6 小时有效。约定在项目文件「存储桶上锁/临时地址服务约定.md」，服务端在教程仓库 codex-tutorial-cn。客户端这边：
+- 服务回 401 / 402（没认出登录、余额为 $0）：这次不走桶，跟本机查出来的那种同一个处理。星芒站那套先续一次登录再问一次。
+- 服务回 404、503、429、连不上、超时、回得不对：照旧用公开地址，5 分钟内不再问。所以服务、密钥、锁桶不用跟客户端版本排先后；桶上锁以后公开地址 403，各调用方自然换回官方那几路。
+- 临时地址只认「桶 origin + 原 key + 签名查询串」，别的整个不认（`validateSignedDesktopBucketUrl`）；下载途中桶回 403（多半是过期）就重新要，一次下载最多重要 2 次。
+- 各 `.json` 清单不要临时地址，上锁后也要一直匿名可读（存储桶策略里单独放行）。
+- 凭证只在主进程里借给这一次请求（`realm-account-service.ts` 的 `withServiceAuthorization`），不过 IPC、不进日志，只发这两个写死的地址，拒绝重定向。
 
 - 桶的地址写死在代码里，设置、环境变量、清单内容都改不了它。清单只指对象路径：路径必须和同步脚本写的样子一模一样，下载地址必须正好是桶地址加这个路径，跳转一律不跟。
 - 客户端认的对象：Codex 是 `platforms` 下的 `windows-x64`、`windows-arm64`（MSIX）和 `macos-arm64`、`macos-x64`（完整应用 ZIP）；Claude 是 `files` 里的 `windows-x64`、`windows-arm64`（MSIX）和 `macos-pkg-universal`（通用 PKG：先用 `pkgutil --check-signature` 核安装包签名是 Anthropic 的 Developer ID Installer，再用 `pkgutil --expand-full` 只展开、不安装；DMG 不用）。每条要核的字段：路径、地址、大小、SHA-256、`contentType`/`type`、`verification`、版本号格式；Codex Windows 还要求 `windows.packageIdentity` 为 `OpenAI.Codex`、包版本不比 `windows.buildVersion` 新（另一架构先同步到新版时，这一架构还是上一版，照样从桶里装；0.2.21 及以前的客户端要求两者相等，这时不认这一条，改走原来的路）。

@@ -42,6 +42,11 @@ export const macosAppManagementSettingsUrl = 'x-apple.systempreferences:com.appl
 export interface MacosDesktopLatestVersionLookup {
   /** 存储桶里这一家、这种芯片的最新版本号；桶里没有、读不到都是 null。永不抛错。 */
   latest(tool: MacosDesktopAppId, architecture: MacosDesktopArchitecture): Promise<string | null>
+  /**
+   * 忘掉这一家记下的答案（两种芯片都算），下一次 latest 重新读桶。客户自己点「检查更新」「重新检测」
+   * （强制检测）时用：缓存最长 6 小时，不忘掉的话点了只重读装着的版本，桶里刚到的新版要等下一轮。
+   */
+  forget?(tool: MacosDesktopAppId): void
 }
 
 export interface MacosDesktopLatestVersionLookupOptions {
@@ -53,7 +58,7 @@ export interface MacosDesktopLatestVersionLookupOptions {
   onFailure?(detail: string): void
 }
 
-export function createMacosDesktopLatestVersionLookup(options: MacosDesktopLatestVersionLookupOptions): MacosDesktopLatestVersionLookup {
+export function createMacosDesktopLatestVersionLookup(options: MacosDesktopLatestVersionLookupOptions): Required<MacosDesktopLatestVersionLookup> {
   const now = options.now ?? Date.now
   const readPackage = options.readPackage ?? readDesktopBucketPackage
   const entries = new Map<string, { at: number; ttl: number; version: Promise<string | null> }>()
@@ -72,7 +77,13 @@ export function createMacosDesktopLatestVersionLookup(options: MacosDesktopLates
     entries.set(id, entry)
     return entry.version
   }
-  return { latest }
+  function forget(tool: MacosDesktopAppId): void {
+    for (const architecture of ['arm64', 'x64'] as const) {
+      const id = macosDesktopBucketPackageId(tool, architecture)
+      if (id) entries.delete(id)
+    }
+  }
+  return { latest, forget }
 }
 
 /** 在 budgetMs 之内拿到就用，拿不到先当不知道（返回 null）；那次请求不取消，照样跑完。 */

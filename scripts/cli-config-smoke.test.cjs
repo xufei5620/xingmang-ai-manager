@@ -105,6 +105,22 @@ test('judgeRun reports each way a run can fail', () => {
   assert.match(judgeRun(passing, [websocket], 'gpt-6-astra').join(), /中转不认的消息：response\.interrupt/)
 })
 
+test('judgeRun leaves the Codex memory request out of the model check but not out of the key check', () => {
+  // With Codex memories on, the first start opens its own connection for the
+  // memory pass, on a model Codex picks itself.
+  const conversation = httpRecord({
+    transport: 'websocket', method: 'GET', path: '/v1/responses', model: null,
+    messageTypes: ['response.create'], models: ['gpt-6.3-astra'],
+  })
+  const memory = { ...conversation, headers: ['authorization', 'x-openai-memgen-request', 'x-openai-subagent'], models: ['gpt-6.1-terra'] }
+  assert.deepEqual(judgeRun(passing, [memory, conversation], 'gpt-6.3-astra'), [])
+  assert.match(judgeRun(passing, [{ ...memory, credential: 'other' }, conversation], 'gpt-6.3-astra').join(), /不是星芒写进配置的那把密钥/)
+  // A memory request alone is not the customer's message reaching the relay.
+  assert.match(judgeRun(passing, [memory], 'gpt-6.3-astra').join(), /没有一条对话请求/)
+  // Without the header, a wrong model is still a wrong model.
+  assert.match(judgeRun(passing, [{ ...conversation, models: ['gpt-6.1-terra'] }], 'gpt-6.3-astra').join(), /型号是 gpt-6\.1-terra/)
+})
+
 test('requestShape keeps only what does not change between runs, and diffShapes lists what moved', () => {
   const before = requestShape([httpRecord({ anthropicBeta: ['a-1'], headers: ['authorization', 'x-old'] })])
   const after = requestShape([

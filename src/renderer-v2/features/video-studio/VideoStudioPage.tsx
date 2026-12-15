@@ -20,6 +20,8 @@ import {
   videoStudioCommonSeconds,
   videoStudioFitNames,
   videoStudioReadyToCompose,
+  videoStudioResumeCount,
+  videoStudioResumeNote,
   videoStudioSecondsChoices,
   videoStudioShotCounts,
   videoStudioShotSeconds,
@@ -138,7 +140,6 @@ function VideoStudioWorkspace({ bridge, accountScope, site, active, visible, onO
   const { settings, shots, exported } = project
   const hasShots = shots.length > 0
   const [ideaCollapsed, setIdeaCollapsed] = useState(() => Boolean(defaultCollapseIdea && hasShots))
-  const ideaBodyRef = useRef<HTMLDivElement>(null)
   const prevShotsRef = useRef(shots.length)
   const prevPlanningRef = useRef(studio.planning)
   useEffect(() => {
@@ -150,9 +151,6 @@ function VideoStudioWorkspace({ bridge, accountScope, site, active, visible, onO
     prevPlanningRef.current = studio.planning
   }, [defaultCollapseIdea, shots.length, studio.planning])
   const collapsed = hasShots && ideaCollapsed && !studio.planning
-  useEffect(() => {
-    if (ideaBodyRef.current) ideaBodyRef.current.inert = collapsed
-  }, [collapsed])
   // 几条视频同时挂着时，不在前面的那几条不画出来；放在所有 hook 之后，切换时 hook 个数才不变。
   if (!visible) return null
   const ideaSummaryText = [
@@ -182,6 +180,8 @@ function VideoStudioWorkspace({ bridge, accountScope, site, active, visible, onO
   const regenerating = confirmation?.kind === 'generate' && confirmation.ids.some((id) => shots.find((shot) => shot.id === id)?.clip)
   // 上次提交没收到答复的那几段：钱可能已经扣了，再生成可能多扣一次，确认框要另外说清（#1489 N2）。
   const unconfirmed = confirmation?.kind === 'generate' ? videoStudioUnconfirmedIndexes(project, confirmation.ids) : []
+  // 上一单没等到结果就失败了的那几段会先接回，接得回来不再扣费：确认框说清，不让人以为一律再付一次。
+  const resumeNote = confirmation?.kind === 'generate' ? videoStudioResumeNote(videoStudioResumeCount(project, confirmation.ids)) : ''
   // 各镜单独定了时长、长短不一时，分镜卡和确认框不说「每段 S 秒」，改说一共多少秒。
   const commonSeconds = videoStudioCommonSeconds(project)
   const confirmShots = confirmation?.kind === 'generate' ? shots.filter((shot) => confirmation.ids.includes(shot.id)) : []
@@ -204,7 +204,8 @@ function VideoStudioWorkspace({ bridge, accountScope, site, active, visible, onO
       actions={hasShots ? <Button size="sm" variant="ghost" icon={ChevronDown} aria-expanded={!collapsed} disabled={studio.planning} onClick={() => setIdeaCollapsed((value) => !value)} testId="video-idea-toggle">{collapsed ? '展开编辑想法' : '收起想法'}</Button> : undefined}
       testId="video-idea"
     >
-      <div ref={ideaBodyRef} className={collapsed ? 'video-studio-idea-collapse is-collapsed' : 'video-studio-idea-collapse'} aria-hidden={collapsed || undefined}>
+      {/* 收起时整块 inert：写成属性而不是在 effect 里补，生成中的视频切走再切回来、这块重新挂上时也带着。 */}
+      <div className={collapsed ? 'video-studio-idea-collapse is-collapsed' : 'video-studio-idea-collapse'} aria-hidden={collapsed || undefined} inert={collapsed}>
         <div className="video-studio-idea-collapse-inner">
           <div className="video-studio-idea">
             <Textarea label="想拍什么" value={settings.idea} maxLength={videoStudioPlanLimits.maximumIdeaLength} rows={3} disabled={studio.planning}
@@ -276,7 +277,7 @@ function VideoStudioWorkspace({ bridge, accountScope, site, active, visible, onO
           onPickImage={() => void studio.pickShotImage(shot.id)} onRemoveImage={() => studio.removeShotImage(shot.id)}
           onPickLibraryImage={library ? () => void studio.pickLibraryImage(shot.id, library.pickImage) : undefined}
           onPickLibraryClip={library ? () => void studio.pickLibraryClip(shot.id, library.pickClip) : undefined} onRemoveClip={() => studio.removeShotClip(shot.id)}
-          onDraw={() => openDraw(shot.id)} onStopDrawing={() => void studio.stopDrawing(shot.id)}
+          onDraw={() => openDraw(shot.id)} onStopDrawing={() => void studio.stopDrawing(shot.id)} onRetryDownload={() => void studio.retryShotImageDownload(shot.id)}
           onTrim={(side, seconds) => studio.setShotTrim(shot.id, side, seconds)} onSeconds={(seconds) => studio.setShotSeconds(shot.id, seconds)} />)}
       </ol>
       {canAddVideoStudioShot(project) && <Button variant="ghost" icon={Plus} disabled={studio.planning || composing} onClick={studio.addShot} testId="video-shot-add">加一个镜头</Button>}
@@ -328,7 +329,7 @@ function VideoStudioWorkspace({ bridge, accountScope, site, active, visible, onO
     {active && confirmation && <Confirm testId="video-confirm"
       title={confirmation.kind === 'generate' ? regenerating ? '是否重新生成此片段？' : `是否生成 ${confirmCount} 段视频？` : confirmation.kind === 'plan' ? '是否重新编写分镜？' : '是否删除此镜头？'}
       body={confirmation.kind === 'generate'
-        ? <><p>{regenerating ? `用「${settings.videoModel}」重新生成 ${confirmCount} 段（${confirmSeconds === null ? `共 ${confirmShots.reduce((total, shot) => total + videoStudioShotSeconds(shot, settings), 0)} 秒` : `每段 ${confirmSeconds} 秒`}），将再次扣费${quote ? `，${quote}` : ''}。${balance ? `当前余额 ${dollars(balance.displayAmount)}。` : ''}新片段生成后将替换当前片段，原片段仍保留在作品库中。` : `用「${settings.videoModel}」生成 ${confirmCount} 段、${confirmSeconds === null ? `共 ${confirmShots.reduce((total, shot) => total + videoStudioShotSeconds(shot, settings), 0)} 秒` : `每段 ${confirmSeconds} 秒`}，每段单独计费${quote ? `，${quote}` : ''}。${balance ? `当前余额 ${dollars(balance.displayAmount)}。` : ''}`}</p>{unconfirmed.length > 0 && <p data-testid="video-confirm-unconfirmed">{videoStudioUnconfirmedWarning(unconfirmed, confirmCount)}</p>}<p>每段约需几分钟。如中途停止，已提交至服务端的片段仍将生成并扣费。</p></>
+        ? <><p>{regenerating ? `用「${settings.videoModel}」重新生成 ${confirmCount} 段（${confirmSeconds === null ? `共 ${confirmShots.reduce((total, shot) => total + videoStudioShotSeconds(shot, settings), 0)} 秒` : `每段 ${confirmSeconds} 秒`}），将再次扣费${quote ? `，${quote}` : ''}。${balance ? `当前余额 ${dollars(balance.displayAmount)}。` : ''}新片段生成后将替换当前片段，原片段仍保留在作品库中。` : `用「${settings.videoModel}」生成 ${confirmCount} 段、${confirmSeconds === null ? `共 ${confirmShots.reduce((total, shot) => total + videoStudioShotSeconds(shot, settings), 0)} 秒` : `每段 ${confirmSeconds} 秒`}，每段单独计费${quote ? `，${quote}` : ''}。${balance ? `当前余额 ${dollars(balance.displayAmount)}。` : ''}`}</p>{unconfirmed.length > 0 && <p data-testid="video-confirm-unconfirmed">{videoStudioUnconfirmedWarning(unconfirmed, confirmCount)}</p>}<p>每段约需几分钟。如中途停止，已提交至服务端的片段仍将生成并扣费。</p>{resumeNote && <p data-testid="video-confirm-resume">{resumeNote}</p>}</>
         : confirmation.kind === 'plan' ? <p>当前镜头和片段将替换为新编写的分镜。已生成的片段仍保留在作品库中，此处不再列出。</p>
         : <p>此镜头及其片段将从分镜中移除，片段仍保留在作品库中。</p>}
       okLabel={confirmation.kind === 'generate' ? regenerating ? '重新生成' : '开始生成' : confirmation.kind === 'plan' ? '重新编写' : '删除'}
@@ -397,10 +398,10 @@ const stageNames: Record<NonNullable<VideoStudioShot['stage']>, string> = { proc
 // yoyo 2026-11-09 批的字（「画图改」）。
 const drawTip = '根据此镜头的画面描述先生成一张图片，确认后再用于生成视频；生成图片单独计费'
 
-function ShotRow({ shot, index, total, captions, seconds, videoModel, locked, onEdit, onMove, onRemove, onGenerate, onOpen, onPickImage, onRemoveImage, onPickLibraryImage, onPickLibraryClip, onRemoveClip, onDraw, onStopDrawing, onTrim, onSeconds }: {
+function ShotRow({ shot, index, total, captions, seconds, videoModel, locked, onEdit, onMove, onRemove, onGenerate, onOpen, onPickImage, onRemoveImage, onPickLibraryImage, onPickLibraryClip, onRemoveClip, onDraw, onStopDrawing, onRetryDownload, onTrim, onSeconds }: {
   shot: VideoStudioShot, index: number, total: number, captions: boolean, seconds: number, videoModel: string, locked: boolean
   onEdit(patch: Partial<Pick<VideoStudioShot, 'prompt' | 'caption'>>): void, onMove(offset: -1 | 1): void, onRemove(): void, onGenerate(): void, onOpen(): void
-  onPickImage(): void, onRemoveImage(): void, onDraw(): void, onStopDrawing(): void, onTrim(side: VideoStudioTrimSide, seconds: number): void, onSeconds(seconds: number): void
+  onPickImage(): void, onRemoveImage(): void, onDraw(): void, onStopDrawing(): void, onRetryDownload(): void, onTrim(side: VideoStudioTrimSide, seconds: number): void, onSeconds(seconds: number): void
   /** 「从作品库选图」「使用已有片段」：「创作」页给了作品库才有。 */
   onPickLibraryImage?: () => void, onPickLibraryClip?: () => void, onRemoveClip(): void
 }) {
@@ -410,6 +411,7 @@ function ShotRow({ shot, index, total, captions, seconds, videoModel, locked, on
   // 这一镜用的是作品库里现成的一段（融合第 3 步）：不用生成，那一排换成「更换片段」「不使用此片段」。
   const borrowed = Boolean(shot.clip && shot.borrowed)
   const hasLibrary = Boolean(onPickLibraryImage || onPickLibraryClip)
+  const download = shot.drawDownload
   const status = shot.status === 'queued' ? <Pill tone="neutral">排队中</Pill>
     : shot.status === 'generating' ? <Pill tone="accent" dot><span className="video-studio-shiny-text">{shot.delayed ? '排队较久' : stageNames[shot.stage ?? 'processing']}{shot.progress !== undefined && shot.stage !== 'saving' ? ` ${shot.progress}%` : ''}</span></Pill>
     : shot.status === 'failed' ? <Pill tone="bad">生成失败</Pill>
@@ -472,7 +474,9 @@ function ShotRow({ shot, index, total, captions, seconds, videoModel, locked, on
           options={videoStudioTrimOptions(shot, side, seconds).map((trim) => ({ value: String(trim), label: trim ? `${trim} 秒` : '不剪' }))}
           onChange={(event) => onTrim(side, Number(event.target.value))} testId={`video-shot-trim-${side}-${index}`} />)}
       </div>
-      {shot.drawError && !drawing && <p className="video-studio-shot-error" role="alert" data-testid={`video-shot-draw-error-${index}`}>{shot.drawError}</p>}
+      {shot.drawError && !drawing && <p className="video-studio-shot-error" role="alert" data-testid={`video-shot-draw-error-${index}`}>{shot.drawError}{download?.offered && <Button size="xs" variant="ghost" icon={Download} loading={download.busy} disabled={download.busy || busy || locked} onClick={onRetryDownload} testId={`video-shot-redownload-${index}`}>{download.busy ? '正在重新下载…' : '重新下载'}</Button>}</p>}
+      {/* 字同对话页那颗「重新下载」旁边那句（C4-10「分镜图重下」）。 */}
+      {shot.drawError && !drawing && download && <p className="video-studio-shot-note" role="status" data-testid={`video-shot-redownload-note-${index}`}>{download.note ?? '图片仍可重新下载，不会再次产生扣费'}</p>}
       {shot.status === 'failed' && shot.error && <p className="video-studio-shot-error" role="alert">{shot.error}</p>}
       {shot.status === 'generating' && shot.progress !== undefined && <Progress value={shot.progress} label={`第 ${index + 1} 段生成进度`} />}
     </div>

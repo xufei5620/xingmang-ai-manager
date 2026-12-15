@@ -108,6 +108,40 @@ describe('canvas run download recovery', () => {
     expect(record.status).toBe('succeeded')
   })
 
+  it('offers the picture still coming in after a stop that did not download, with the not-downloaded sentence', () => {
+    const record = run([attempt('a-1', 'cancelled')], '', 'cancelled')
+    record.nodes[1] = { nodeId: 'image', kind: 'image-generate', state: 'cancelled', attempts: record.nodes[1].attempts }
+    record.outcome = { succeeded: ['prompt'], failed: [], skipped: [], cancelled: ['image', 'after'], cached: [] }
+    record.nodes[2] = { nodeId: 'after', kind: 'image-edit', state: 'cancelled', attempts: [] }
+    const held = (id: string) => id === canvasRunImageRequestId('a-1')
+
+    expect(heldImageDownloadAttempts(record, 'image', held).map((entry) => entry.attemptId)).toEqual(['a-1'])
+    expect(heldImageDownloadAttempts(record, 'image', () => false)).toEqual([])
+    const marked = markRecoverableImageDownloads(record, held)
+    expect(marked.nodes[1]).toMatchObject({ state: 'cancelled', recoverableDownload: true, errorMessage: '图片已生成但下载失败，本次可能已扣费，请勿立即重复提交；请先检查网络，稍后再重新生成' })
+    expect(marked.nodes[2]).toEqual(record.nodes[2])
+    expect(record.nodes[1]).not.toHaveProperty('errorMessage')
+    expect(markRecoverableImageDownloads(record, () => false).nodes[1]).not.toHaveProperty('errorMessage')
+
+    const result = applyRecoveredImageDownload(record, 'image', 'a-1', [candidate('a-1', 'back')], at)
+    expect(result.event).toMatchObject({ type: 'node-state', nodeId: 'image', state: 'succeeded', attemptId: 'a-1', candidateIds: ['candidate-back'] })
+    expect(record.nodes[1]).toMatchObject({ state: 'succeeded', attempts: [{ state: 'succeeded' }] })
+    expect(record.outcome).toEqual({ succeeded: ['prompt', 'image'], failed: [], skipped: [], cancelled: ['after'], cached: [] })
+  })
+
+  it('keeps a stopped batch stopped, without a count sentence, until every picture is back', () => {
+    const record = run([attempt('a-1', 'succeeded', 1, 2), attempt('a-2', 'cancelled', 2, 2)], '', 'cancelled')
+    record.nodes[1] = { nodeId: 'image', kind: 'image-generate', state: 'cancelled', attempts: record.nodes[1].attempts }
+    expect(applyRecoveredImageDownload(record, 'image', 'a-2', [candidate('a-2', 'second')], at).event).toMatchObject({ state: 'succeeded', candidateIds: ['candidate-a-1-picture', 'candidate-second'] })
+    expect(record.nodes[1].state).toBe('succeeded')
+
+    const twoOfThree = run([attempt('a-1', 'succeeded', 1, 3), attempt('a-2', 'cancelled', 2, 3), attempt('a-3', 'cancelled', 3, 3)], '', 'cancelled')
+    twoOfThree.nodes[1] = { nodeId: 'image', kind: 'image-generate', state: 'cancelled', attempts: twoOfThree.nodes[1].attempts }
+    expect(applyRecoveredImageDownload(twoOfThree, 'image', 'a-2', [candidate('a-2', 'second')], at)).toEqual({ changed: true })
+    expect(twoOfThree.nodes[1].state).toBe('cancelled')
+    expect(twoOfThree.nodes[1]).not.toHaveProperty('errorMessage')
+  })
+
   it('changes nothing for an attempt that is no longer failed, unknown or got no picture', () => {
     const record = run([attempt('a-1', 'failed')], '图片已生成但下载失败')
     const before = structuredClone(record)

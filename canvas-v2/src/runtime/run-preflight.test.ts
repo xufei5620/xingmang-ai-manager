@@ -36,7 +36,7 @@ describe('paid node prompt admission', () => {
       const value = graph(kind, prompt), before = structuredClone(value)
       const result = inspect(value)
       expect(result).toMatchObject({ canStart: false, blockedCount: 1, paidRequestCount: 0, imageRequestCount: 0, videoRequestCount: 0, textRequestCount: 0, cacheHitCount: 0 })
-      expect(result.items.find((item) => item.nodeId === 'target')).toMatchObject({ action: 'blocked', requestCount: 0, reasonCode: 'invalid-parameters', reason: '生成节点没有提示词，请填写提示词，或者连一个文字节点进来' })
+      expect(result.items.find((item) => item.nodeId === 'target')).toMatchObject({ action: 'blocked', requestCount: 0, reasonCode: 'invalid-parameters', reason: '生成节点缺少提示词，请填写提示词或连接文字节点' })
       expect(value).toEqual(before)
     }
   })
@@ -66,7 +66,7 @@ describe('paid node prompt admission', () => {
     const value = graph('image-edit')
     value.nodes.push({ id: 'words', kind: 'prompt', definitionVersion: 1, data: { prompt: 'Words elsewhere', model: '' } }, { id: 'other', kind: 'output', definitionVersion: 1, data: { prompt: '', model: '' } })
     value.edges.push({ id: 'elsewhere', source: 'words', sourceHandle: 'out:text', target: 'other', targetHandle: 'in:text' })
-    expect(inspect(value).items.find((item) => item.nodeId === 'target')).toMatchObject({ action: 'blocked', reason: '生成节点没有提示词，请填写提示词，或者连一个文字节点进来' })
+    expect(inspect(value).items.find((item) => item.nodeId === 'target')).toMatchObject({ action: 'blocked', reason: '生成节点缺少提示词，请填写提示词或连接文字节点' })
   })
   it('preserves disabled, upstream-skip and existing block reasons before prompt admission', () => {
     const disabled = graph('image-generate'); disabled.nodes[0].disabled = true
@@ -291,5 +291,12 @@ describe('native video source preflight', () => {
     expect(buildCanvasRunPreflight({ ...input, videoProtocol: 'xai-native' })).toMatchObject({ canStart: true, videoRequestCount: 3 })
     graph.nodes[0].data.model = 'grok-imagine-video'
     expect(buildCanvasRunPreflight({ ...input, videoModels: ['grok-imagine-video'], videoProtocol: 'xai-native' })).toMatchObject({ canStart: false, paidRequestCount: 0 })
+  })
+
+  it('says in plain words when a node was set up for another video source', () => {
+    const model = 'grok-imagine-video-1.5'
+    const graph: CanvasRunGraph = { nodes: [{ id: 'video', kind: 'video-generate', definitionVersion: 1, data: { prompt: 'A quiet scene', model, group: 'provider', videoProtocol: 'relay-videos' } }], edges: [] }
+    const result = buildCanvasRunPreflight({ graph, scope: { kind: 'all' }, imageModels: [], videoModels: [model], videoProtocol: 'xai-native' })
+    expect(result.items[0]).toMatchObject({ action: 'blocked', reason: '此节点的视频生成方式与当前来源不一致，请重新检查' })
   })
 })

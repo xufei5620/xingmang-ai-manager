@@ -1,14 +1,19 @@
 import type { WorkflowFile } from '../model'
 
-export function canvasAutosaveGraphSignature(workflow: Pick<WorkflowFile, 'nodes' | 'edges'>): string {
-  return JSON.stringify({ nodes: workflow.nodes, edges: workflow.edges })
+type AutosaveGraph = Pick<WorkflowFile, 'nodes' | 'edges' | 'sequences' | 'activeSequenceId'>
+
+function graphParts({ nodes, edges, sequences, activeSequenceId }: AutosaveGraph) {
+  return { nodes, edges, ...(sequences?.length ? { sequences, activeSequenceId } : {}) }
 }
 
-export function canvasAutosaveSignature(workflow: Pick<WorkflowFile, 'nodes' | 'edges' | 'mediaGroups'>): string {
+export function canvasAutosaveGraphSignature(workflow: AutosaveGraph): string {
+  return JSON.stringify(graphParts(workflow))
+}
+
+export function canvasAutosaveSignature(workflow: AutosaveGraph & Pick<WorkflowFile, 'mediaGroups'>): string {
   return JSON.stringify({
     mediaGroups: workflow.mediaGroups ?? {},
-    nodes: workflow.nodes,
-    edges: workflow.edges,
+    ...graphParts(workflow),
   })
 }
 

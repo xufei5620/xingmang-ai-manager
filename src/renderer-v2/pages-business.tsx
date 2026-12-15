@@ -29,6 +29,8 @@ export type BusinessPageProps = Omit<BusinessActions, 'navigate'> & {
   accountRechargeAmount?: number
   /** 密钥管理「配置到工具」下拉里的工具和它们的状态；缺省 = 只列名字。 */
   accountKeyTools?: Parameters<typeof AccountPage>[0]['keyTools']
+  /** 撤销的那把已过有效期、等客户确认才换的工具（KEY-04），密钥页给「确认更换」；缺省 = 没有。 */
+  accountExpiredKeyTools?: Parameters<typeof AccountPage>[0]['expiredKeyTools']
   /**
    * 外壳手上的登录状态，个人中心自己读回来之前先拿它摆出页签；检查页拿它认「星芒 AI 网络」
    * 给不给「去处理」。缺省 = 等个人中心自己读，检查页按访客算。
@@ -51,7 +53,7 @@ export type BusinessPageProps = Omit<BusinessActions, 'navigate'> & {
   toolConfigConfirmed?: Parameters<typeof AccountPage>[0]['toolConfigConfirmed']
   /** 装好的命令行工具：扩展三页用它挑默认显示哪个，记录页用它把没装的那家「继续对话」按灰；缺省 = 默认 Claude、不按灰（旧行为）。 */
   installedProviders?: readonly string[]
-  /** 装没装 Codex 桌面端：只装了它时，扩展几页和精选照样替 Codex 加外接工具和技能；缺省 = 当没装（旧行为）。 */
+  /** 装没装 Codex 桌面端：只装了它时，扩展几页和精选照样替 Codex 加外接工具和技能，设置里「全部工具」备份也算上 Codex；缺省 = 当没装（旧行为）。 */
   codexDesktopInstalled?: boolean
   /** 订阅开通后把用得上它的工具换过去；缺省 = 不换（旧行为）。 */
   onSubscriptionActivated?: Parameters<typeof AccountPage>[0]['onSubscriptionActivated']
@@ -74,6 +76,7 @@ export function BusinessPage({
   accountRechargeAmount,
   accountSession,
   accountKeyTools,
+  accountExpiredKeyTools,
   tutorialTopic,
   packageSite,
   paymentReturn,
@@ -103,6 +106,7 @@ export function BusinessPage({
         paymentReturn={paymentReturn}
         accountSession={accountSession}
         keyTools={accountKeyTools}
+        expiredKeyTools={accountExpiredKeyTools}
         onLogin={actions.openLogin}
         onAccountChanged={actions.onAccountChanged ?? actions.refresh}
         onBack={onAccountBack ?? (actions.navigate ? () => actions.navigate?.('home') : undefined)}
@@ -129,8 +133,12 @@ export function BusinessPage({
     return <PluginsHub api={api} installedProviders={installedProviders} codexDesktopInstalled={codexDesktopInstalled} onRecommend={actions.navigate ? () => actions.navigate?.('feedback', 'form') : undefined} onOpenHelp={actions.openHelp} onSystemChanged={actions.onSystemChanged} onOpenHome={actions.navigate ? () => actions.navigate?.('home') : undefined} active={actions.active} />
   if (page === 'health') return <HealthPage api={api} accountSession={accountSession} {...actions} />
   if (page === 'feedback') return <FeedbackPage api={api} {...actions} />
-  if (page === 'remote') return <CodexRemotePage api={api} navigate={actions.navigate} onOpenHelp={actions.openHelp} />
-  if (page === 'settings') return <SettingsPage api={api} {...actions} onBackupRestored={onBackupRestored} installedProviders={installedProviders} />
+  if (page === 'remote') return <CodexRemotePage api={api} navigate={actions.navigate} onOpenHelp={actions.openHelp} active={actions.active} />
+  if (page === 'settings') {
+    // Codex 桌面端和命令行共用一份配置：只装了桌面端也要能「全部工具」备份，两样都装时也只备份一次。
+    const backups = codexDesktopInstalled && installedProviders && !installedProviders.includes('codex') ? [...installedProviders, 'codex'] : installedProviders
+    return <SettingsPage api={api} {...actions} onBackupRestored={onBackupRestored} installedProviders={backups} />
+  }
   if (page === 'tutorial') return <TutorialPage {...actions} topic={tutorialTopic} packageSite={packageSite} />
   // 聊天、画布、视频剪辑合成了「创作」（融合第 1 步）：视频工作台在 features/create 里，跟对话同一页，不在这里画。
   return null

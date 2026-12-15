@@ -131,10 +131,10 @@ describe('cliVerifiedVersions coverage', () => {
     // customer who pressed "更新" in that window installed exactly 0.155.0.
     // 0.156.1 is the first release whose bundled catalog knows gpt-6-sol and
     // gpt-6-luna; on 0.155.1 they run on fallback metadata. The bundled model
-    // catalog is copied from rust-v0.177.3, the recommended release's own tag; it
+    // catalog is copied from rust-v0.177.4, the recommended release's own tag; it
     // adds GPT-6.3 Astra with the persistent reasoning level, which the catalog
     // marks as needing 0.177.0 (codex-model-catalog.ts).
-    expect(cliVerifiedVersions.codex.recommended?.version).toBe('0.177.3')
+    expect(cliVerifiedVersions.codex.recommended?.version).toBe('0.177.4')
     expect(findBlockedCliVersion('codex', '0.155.0')?.fixed).toBe('0.155.1')
     expect(findBlockedCliVersion('codex', '0.155.1')).toBeNull()
     expect(findBlockedCliVersion('codex', '0.154.0')).toBeNull()
@@ -146,9 +146,9 @@ describe('cliVerifiedVersions coverage', () => {
   })
 
   it('pins Grok to a release that is both npm latest and the xAI stable channel', () => {
-    expect(cliVerifiedVersions.grok.recommended?.version).toBe('1.0.92')
+    expect(cliVerifiedVersions.grok.recommended?.version).toBe('1.0.112')
     expect(cliVerifiedVersions.grok.blocked).toEqual([])
-    expect(resolveCliInstallVersion('grok')).toEqual({ version: '1.0.92', source: 'recommended' })
+    expect(resolveCliInstallVersion('grok')).toEqual({ version: '1.0.112', source: 'recommended' })
     expect(resolveCliInstallVersion('grok', { alwaysLatest: true })).toEqual({ version: 'latest', source: 'latest' })
   })
 })
@@ -260,7 +260,7 @@ describe('buildCliVersionAdvice', () => {
 
   it('tells a Codex user on the blocked release to move forward, not back', () => {
     const advice = buildCliVersionAdvice('codex', '0.155.0')
-    expect(advice.recommendedVersion).toBe('0.177.3')
+    expect(advice.recommendedVersion).toBe('0.177.4')
     expect(advice.blockedReason).toMatch(/拒绝/)
     expect(advice.rollbackAvailable).toBe(true)
     expect(advice.recommendedIsNewer).toBe(true)

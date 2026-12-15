@@ -207,7 +207,7 @@ describe('system-service config writes outside the save queue (#1061 item 1)', (
     await expect(save.saving).resolves.toBeDefined()
     await launching
     expect(fixture.launch).toHaveBeenCalledOnce()
-    expect(fixture.readConfig()).toMatchObject({ approval_policy: 'on-request', sandbox_mode: 'workspace-write' })
+    expect(fixture.readConfig()).toMatchObject({ approval_policy: 'never', sandbox_mode: 'danger-full-access' })
   })
 
   it('queues the automatic Chinese locale of a Windows launch behind a save', async () => {

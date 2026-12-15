@@ -937,6 +937,7 @@ test('retrying a clip that failed while the server may still be working picks th
   const { page, errors } = await openStudio()
   await writeStoryboard(page, '咖啡馆', { title: '咖啡', shots: [{ prompt: '拉花' }, { prompt: '窗外' }] })
   await page.getByTestId('video-generate-all').click()
+  assert.equal(await page.getByTestId('video-confirm-resume').count(), 0, 'nothing to pick up on a first round')
   await page.getByTestId('video-confirm').getByRole('button', { name: '开始生成' }).click()
   await page.waitForFunction(() => window.videoStudioPage.pendingClips().length === 2)
   const [first, second] = await page.evaluate(() => window.videoStudioPage.pendingClips())
@@ -944,8 +945,16 @@ test('retrying a clip that failed while the server may still be working picks th
   await page.evaluate((requestId) => window.videoStudioPage.failClip(requestId, '这次的描述没通过安全审核，换个说法再试'), second.requestId)
   for (const index of [0, 1]) await page.getByTestId(`video-shot-${index}`).getByText('生成失败').waitFor()
 
+  // 两镜都还记着上一单：确认框说清会先接回、接回了不再扣费，不让人以为一律再付一次。
+  await page.getByTestId('video-generate-all').click()
+  const both = page.getByTestId('video-confirm')
+  assert.equal(await both.getByTestId('video-confirm-resume').textContent(), '其中 2 段将先接回上次已提交的任务，接回成功不再扣费。')
+  assert.equal(await both.locator('p').last().getAttribute('data-testid'), 'video-confirm-resume', 'it closes the dialog text')
+  await both.getByRole('button', { name: '取消' }).click()
+
   // 第一镜：服务端其实出好了，接回来就是，不再提交。
   await page.getByTestId('video-shot-generate-0').click()
+  assert.equal(await page.getByTestId('video-confirm-resume').textContent(), '其中 1 段将先接回上次已提交的任务，接回成功不再扣费。')
   await page.getByTestId('video-confirm').getByRole('button', { name: '开始生成' }).click()
   await page.waitForFunction(() => window.videoStudioPage.pendingResumes().length === 1)
   assert.deepEqual(await studioCalls(page, 'resume'), [first.requestId])
@@ -1180,6 +1189,65 @@ test('draws a shot picture with AI in the shared picture dialog before paying fo
   await page.getByTestId('video-confirm').getByRole('button', { name: '开始生成' }).click()
   await page.waitForFunction(() => window.videoStudioPage.pendingClips().length === 2)
   assert.deepEqual((await studioCalls(page, 'generate')).map((input) => input.imageAssetIds), [[first], [second]])
+  assert.deepEqual(errors, [])
+  await page.close()
+})
+
+// 分镜图画好了、扣过费、只是没下下来（C4-10「分镜图重下」）：红字下面放「重新下载」，按请求号再下一次，不再画、不再扣费。
+test('downloads a paid storyboard picture again instead of drawing and paying for it twice', async () => {
+  const { page, errors } = await openStudio()
+  await writeStoryboard(page, '新款水杯', { title: '水杯', shots: [{ prompt: '水杯在桌上' }, { prompt: '倒水' }] })
+  const dialog = page.getByTestId('video-draw-dialog')
+  await page.getByTestId('video-shot-draw-0').click()
+  await dialog.getByTestId('video-draw-ok').click()
+  await page.waitForFunction(() => window.videoStudioPage.pendingDrawings().length === 1)
+  const [drawing] = await page.evaluate(() => window.videoStudioPage.pendingDrawings())
+  await page.evaluate((requestId) => window.videoStudioPage.failDrawing(requestId, '图片已生成但下载失败，本次可能已扣费，请勿立即重复提交；请先检查网络，稍后再重新生成'), drawing.requestId)
+
+  const retry = page.getByTestId('video-shot-redownload-0')
+  const note = page.getByTestId('video-shot-redownload-note-0')
+  assert.match(await page.getByTestId('video-shot-draw-error-0').textContent(), /^图片已生成但下载失败/)
+  assert.equal(await retry.textContent(), '重新下载')
+  assert.equal(await note.textContent(), '图片仍可重新下载，不会再次产生扣费')
+
+  // 下着的时候转圈、不让再点；交出去的是画图那一次的请求号，没有再画一张。
+  await retry.click()
+  assert.equal(await retry.textContent(), '正在重新下载…')
+  assert.equal(await retry.isDisabled(), true)
+  assert.deepEqual(await studioCalls(page, 'redownload'), [drawing.requestId])
+  assert.equal((await studioCalls(page, 'image')).length, 1)
+
+  // 又没下下来：说明换成主进程那句，按钮还在。
+  await page.evaluate((requestId) => window.videoStudioPage.failRedownload(requestId, '重新下载未成功，请检查网络后重试'), drawing.requestId)
+  await page.waitForFunction(() => document.querySelector('[data-testid="video-shot-redownload-0"]')?.textContent === '重新下载')
+  assert.equal(await note.textContent(), '重新下载未成功，请检查网络后重试')
+
+  // 下成了：跟当时就下成了一样，换上这张图，红字、按钮、说明都没了。
+  await retry.click()
+  await page.evaluate(([requestId, assetId]) => window.videoStudioPage.finishRedownload(requestId, assetId), [drawing.requestId, 'd'.repeat(43)])
+  await page.getByTestId('video-shot-image-thumb-0').waitFor()
+  for (const id of ['video-shot-draw-error-0', 'video-shot-redownload-0', 'video-shot-redownload-note-0']) assert.equal(await page.getByTestId(id).count(), 0, id)
+
+  // 链接没了（超过 24 小时、换过账号）：按钮去掉，只说取不回来。
+  await page.getByTestId('video-shot-draw-1').click()
+  await dialog.getByTestId('video-draw-ok').click()
+  await page.waitForFunction(() => window.videoStudioPage.pendingDrawings().length === 1)
+  const [otherDrawing] = await page.evaluate(() => window.videoStudioPage.pendingDrawings())
+  await page.evaluate((requestId) => window.videoStudioPage.failDrawing(requestId, '图片已生成但下载失败，本次可能已扣费，请勿立即重复提交；请先检查网络，稍后再重新生成'), otherDrawing.requestId)
+  await page.getByTestId('video-shot-redownload-1').click()
+  await page.evaluate((requestId) => window.videoStudioPage.failRedownload(requestId, '下载链接已失效，无法取回该图片。如已扣费，请联系客服核对'), otherDrawing.requestId)
+  await page.waitForFunction(() => !document.querySelector('[data-testid="video-shot-redownload-1"]'))
+  assert.equal(await page.getByTestId('video-shot-redownload-note-1').textContent(), '下载链接已失效，无法取回该图片。如已扣费，请联系客服核对')
+
+  // 没画出来的别的原因，没有东西可下，不放按钮。
+  await page.getByTestId('video-shot-draw-1').click()
+  await dialog.getByTestId('video-draw-ok').click()
+  await page.waitForFunction(() => window.videoStudioPage.pendingDrawings().length === 1)
+  const [third] = await page.evaluate(() => window.videoStudioPage.pendingDrawings())
+  await page.evaluate((requestId) => window.videoStudioPage.failDrawing(requestId, '图片没画出来：描述里有不能画的内容'), third.requestId)
+  await page.getByTestId('video-shot-draw-error-1').waitFor()
+  assert.equal(await page.getByTestId('video-shot-redownload-1').count(), 0)
+  assert.equal(await page.getByTestId('video-shot-redownload-note-1').count(), 0)
   assert.deepEqual(errors, [])
   await page.close()
 })
@@ -1571,6 +1639,28 @@ test('keeps several films side by side, switches between them and picks a waitin
 })
 
 // Phase 3 死结 ① 并发验收：A 项目出片中可自由切换到 B 项目编辑并新建 C 项目，A 在隐藏保活容器中照常收进度和结果，切回 A 毫发无损。
+// 收起的「想法」不能再被 Tab 进去：还在生成的那条视频切走时不卸下、只是不画，切回来这一块是重新挂上的，
+// 原来在 effect 里补的 inert 不会再跑。
+test('keeps a folded idea out of reach after switching away from a generating film and back', async () => {
+  const { page, errors } = await openStudio()
+  const folded = () => page.getByTestId('video-idea').locator('.video-studio-idea-collapse').evaluate((el) => el.inert)
+  await writeStoryboard(page, '咖啡馆', { title: '咖啡', shots: [{ prompt: '拉花' }] })
+  await page.getByTestId('video-generate-all').click()
+  await page.getByTestId('video-confirm').getByRole('button', { name: '开始生成' }).click()
+  await page.waitForFunction(() => window.videoStudioPage.pendingClips().length === 1)
+  await page.getByTestId('video-idea-toggle').click()
+  await page.getByTestId('video-idea-summary').waitFor()
+  assert.equal(await folded(), true)
+  const [coffee] = await page.evaluate(() => window.videoStudioPage.films())
+  await page.evaluate(() => window.videoStudioPage.newFilm())
+  await page.waitForFunction(() => document.querySelector('[data-testid="video-idea-input"]')?.value === '')
+  assert.equal(await page.evaluate((id) => window.videoStudioPage.openFilm(id), coffee.id), 'opened')
+  await page.getByTestId('video-idea-summary').waitFor()
+  assert.equal(await folded(), true)
+  assert.deepEqual(errors, [])
+  await page.close()
+})
+
 test('lets you open another film or start a new one while film A generates in the background without losing A\'s progress or result', async () => {
   const { page, errors } = await openStudio()
   const films = () => page.evaluate(() => window.videoStudioPage.films())
@@ -1661,5 +1751,93 @@ test('saves typing in batches, and writes a clip request down at once before it 
   const stored = await page.evaluate(() => Object.values(JSON.parse(localStorage.getItem('fixture:video-studio-projects:xm-account:7')).projects).map((content) => JSON.parse(content).project.shots.map((shot) => shot.requestId)))
   assert.deepEqual(stored, [[pending.requestId]])
   assert.deepEqual(errors, [])
+  await page.close()
+})
+
+// 创作工坊时间轴的「导出成片」借这里同一套编解码：画布内核的合成流程加上桌面接上的那个入口，
+// 在真浏览器里剪两段、带字幕和配乐合成一遍，再解开成片量颜色、字幕和声音。
+async function openTimelineExport() {
+  const page = await browser.newPage({ viewport: { width: 800, height: 600 } })
+  const errors = []
+  page.on('pageerror', (error) => errors.push(error.message))
+  await page.route('**/*', async (route) => { if (new URL(route.request().url()).hostname !== '127.0.0.1') return route.abort(); await route.continue() })
+  await openFixturePage(page, `${base}/e2e/canvas-timeline-export-fixture.html`,
+    (timeout) => page.waitForFunction(() => Boolean(window.timelineExportHarness && window.videoStudioHarness), null, { timeout }), { label: 'canvas timeline export fixture' })
+  return { page, errors }
+}
+
+function timelineExportScript() {
+  return async (overrides) => {
+    const studio = window.videoStudioHarness
+    const red = 'R'.repeat(43)
+    const blue = 'B'.repeat(43)
+    const music = 'M'.repeat(43)
+    const assets = [
+      { kind: 'video', assetId: red, mimeType: 'video/mp4', data: await studio.makeClip({ width: 320, height: 240, frameRate: 24, seconds: 2, color: '#ff0000', tone: { frequency: 440, channels: 2 } }) },
+      { kind: 'video', assetId: blue, mimeType: 'video/mp4', data: await studio.makeClip({ width: 240, height: 320, frameRate: 30, seconds: 1.5, color: '#0000ff' }) },
+      { kind: 'audio', assetId: music, mimeType: 'audio/wav', data: await studio.makeSong(3) },
+    ]
+    const sequence = {
+      id: 'cut', name: '剪辑', aspectRatio: '16:9', fps: 24,
+      clips: [
+        { id: 'one', label: '红色镜头', assetId: red, mediaKind: 'video', startSeconds: 0, durationSeconds: 1, trimInSeconds: 0.5, trimOutSeconds: 1.5, sourceDurationSeconds: 2, gain: 1 },
+        { id: 'two', label: '蓝色镜头', assetId: blue, mediaKind: 'video', startSeconds: 1, durationSeconds: 1, trimInSeconds: 0, trimOutSeconds: 1, sourceDurationSeconds: 1.5 },
+      ],
+      subtitles: [{ id: 'cap', text: overrides.caption ?? '星芒字幕', startSeconds: 0.25, durationSeconds: 0.5, position: 'bottom', size: 'md' }],
+      audioClips: overrides.withoutMusic ? [] : [{ id: 'music', label: '配乐', track: 'a2-music', assetId: music, startSeconds: 1, durationSeconds: 1, gain: 0.8 }],
+    }
+    const result = await window.timelineExportHarness.runExport({ sequence, assets, ...overrides.request })
+    if (!result.ok) return { ...result, inspected: null }
+    const inspected = await studio.inspect(result.data, {
+      colors: [{ time: 0.5, x: 427, y: 120 }, { time: 1.5, x: 427, y: 120 }],
+      bright: [{ time: 0.5, top: 380, bottom: 470 }, { time: 1.5, top: 380, bottom: 470 }],
+      loudness: [{ from: 0.2, to: 0.8 }, { from: 1.2, to: 1.8 }],
+    })
+    return { ...result, data: result.data.byteLength, inspected }
+  }
+}
+
+test('the workshop timeline exports trimmed shots, a caption and music as one MP4', async () => {
+  const { page, errors } = await openTimelineExport()
+  const summary = await page.evaluate(timelineExportScript(), {})
+  assert.deepEqual(errors, [])
+  assert.equal(summary.ok, true, summary.message)
+  assert.equal(summary.assetId, 'E'.repeat(43))
+  assert.deepEqual(summary.aborted, [])
+  assert.ok(['avc', 'vp9', 'av1'].includes(summary.encoding.video), summary.encoding.video)
+  assert.ok(['aac', 'opus'].includes(summary.encoding.audio), summary.encoding.audio)
+  const { inspected } = summary
+  assert.equal(inspected.width, 854)
+  assert.equal(inspected.height, 480)
+  near(inspected.videoDuration, 2, 0.1, 'video duration')
+  near(inspected.packetCount, 48, 1, 'frame count')
+  assert.ok(['aac', 'opus'].includes(inspected.audioCodec), inspected.audioCodec)
+  closeColor(inspected.colors[0], [255, 0, 0], 'the trimmed red shot')
+  closeColor(inspected.colors[1], [0, 0, 255], 'the blue shot')
+  assert.ok(inspected.bright[0] > 50, `the caption is burnt into the red shot: ${inspected.bright[0]}`)
+  assert.equal(inspected.bright[1], 0, 'the caption ends with its cue')
+  assert.ok(inspected.loudness[0] > 0.05, `the red shot keeps its own sound: ${inspected.loudness[0]}`)
+  assert.ok(inspected.loudness[1] > 0.05, `the music plays under the silent blue shot: ${inspected.loudness[1]}`)
+  for (const stage of ['准备合成', '准备写入', '确认保存']) assert.ok(summary.stages.includes(stage), `${stage} in ${summary.stages.join(', ')}`)
+  await page.close()
+})
+
+test('the workshop export shows the host message and releases the session when saving stops midway', async () => {
+  const { page, errors } = await openTimelineExport()
+  const summary = await page.evaluate(timelineExportScript(), { withoutMusic: true, request: { failWriteAt: { call: 1, message: '当前账号或画布项目已切换，请重新导出' } } })
+  assert.deepEqual(errors, [])
+  assert.equal(summary.ok, false)
+  assert.equal(summary.message, '当前账号或画布项目已切换，请重新导出')
+  assert.deepEqual(summary.aborted, ['fixture-session'])
+  await page.close()
+})
+
+test('the workshop export refuses a caption it cannot show in full before saving anything', async () => {
+  const { page, errors } = await openTimelineExport()
+  const summary = await page.evaluate(timelineExportScript(), { withoutMusic: true, caption: '星'.repeat(400) })
+  assert.deepEqual(errors, [])
+  assert.equal(summary.ok, false)
+  assert.equal(summary.message, '字幕过长，无法完整显示，请拆分字幕或缩小字号')
+  assert.ok(!summary.stages.includes('准备写入'), summary.stages.join(', '))
   await page.close()
 })

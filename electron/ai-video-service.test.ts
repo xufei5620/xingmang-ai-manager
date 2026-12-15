@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
-import { awakeVideoPollSpan, createAiVideoService, delayVideoPoll, isAllowedVideoDownloadAddress } from './ai-video-service'
+import { awakeVideoPollSpan, createAiVideoService, delayVideoPoll, isAllowedVideoDownloadAddress, type AiVideoAfterStopOutcome } from './ai-video-service'
 import { aiVideoDiskFullMessage, aiVideoUnconfirmedSubmissionMessage } from './ai-video-submission'
 import { networkFailureMessages } from './network-failure'
 import { AI_VIDEO_TASK_VERSION, AiVideoTaskStore, MAXIMUM_VIDEO_TASKS, type FinishedAiVideoAsset, type FinishedAiVideoTask, type StoredAiVideoTask } from './ai-video-task-store'
@@ -41,6 +41,8 @@ function setup(
     requestTimeoutMs?: number
     maximumPollOutageMs?: number
     onRequestStarted?: () => (() => void) | undefined
+    finishDispatchedAfterStop?: boolean
+    onFinishedAfterStop?: (outcome: AiVideoAfterStopOutcome) => void
   } = {},
 ) {
   const credentials = {
@@ -116,6 +118,8 @@ function setup(
       ...(options.requestTimeoutMs ? { requestTimeoutMs: options.requestTimeoutMs } : {}),
       ...(options.maximumPollOutageMs ? { maximumPollOutageMs: options.maximumPollOutageMs } : {}),
       ...(options.onRequestStarted ? { onRequestStarted: options.onRequestStarted } : {}),
+      ...(options.finishDispatchedAfterStop ? { finishDispatchedAfterStop: true } : {}),
+      ...(options.onFinishedAfterStop ? { onFinishedAfterStop: options.onFinishedAfterStop } : {}),
     }),
   }
 }
@@ -1127,6 +1131,89 @@ describe('createAiVideoService', () => {
     resolvePoll(jsonResponse({ id: 'video_waiting', status: 'queued' }))
     await expect(pending).rejects.toThrow('服务端可能仍在生成视频')
     expect(tasks.remove).not.toHaveBeenCalled()
+  })
+
+  // 画布那份（C4-09「视频停止改」）：停下的只是这个窗口的等待，已经付过钱的那一单当场接着取回、存进本项目素材库。
+  function stoppableClip(taskId: string) {
+    // Polls hang until the stop; every poll after it finds the clip done.
+    let stopped = false
+    const fetchImpl = vi.fn((input: URL | RequestInfo, init?: RequestInit) => {
+      const url = String(input)
+      if (init?.method === 'POST') return Promise.resolve(jsonResponse({ id: taskId, status: 'queued' }))
+      if (url.endsWith('/content')) return Promise.resolve(mp4Response())
+      if (stopped) return Promise.resolve(jsonResponse({ id: taskId, status: 'completed', progress: 100 }))
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => { stopped = true; reject(init.signal?.reason) }, { once: true })
+      })
+    }) as unknown as typeof fetch
+    return fetchImpl
+  }
+
+  it('goes on to fetch a paid canvas clip after 「停止」 or closing the canvas, into the paying account\'s project library', async () => {
+    for (const stop of ['stop', 'close'] as const) {
+      const outcomes: AiVideoAfterStopOutcome[] = []
+      const { service, tasks, assets } = setup(stoppableClip(`video_after_${stop}`), { finishDispatchedAfterStop: true, onFinishedAfterStop: (outcome) => { outcomes.push(outcome) } })
+      const pending = service.generate(41, {
+        requestId: `after-${stop}`, group: '生图分组', model: 'grok-imagine-video', prompt: '海浪', seconds: '5', projectId: 'project-1',
+      })
+      await vi.waitFor(() => expect(tasks.upsert).toHaveBeenCalled())
+      if (stop === 'stop') expect(service.cancel(41, `after-${stop}`)).toEqual({ canceled: true, mayStillComplete: true })
+      else expect(service.cancelSender(41, { finishDispatched: true })).toBe(1)
+      await expect(pending).rejects.toThrow('服务端可能仍在生成视频')
+      await service.whenIdle()
+      expect(assets.storeMp4).toHaveBeenCalledOnce()
+      expect(assets.storeMp4).toHaveBeenCalledWith(7, expect.any(Buffer), expect.objectContaining({ taskId: `video_after_${stop}`, projectId: 'project-1' }))
+      expect(tasks.remove).toHaveBeenCalledWith(7, `video_after_${stop}`)
+      expect(outcomes).toEqual([{ taskId: `video_after_${stop}`, assetId: 'a'.repeat(43) }])
+      expect(service.hasActiveRequests()).toBe(false)
+    }
+  })
+
+  it('leaves a stopped clip for the next sign-in when the account changes, the app quits, or the service is not the canvas one', async () => {
+    const cases = [
+      { name: 'account', finish: true, stop: (service: ReturnType<typeof setup>['service']) => service.cancelUser(7) },
+      { name: 'quit', finish: true, stop: (service: ReturnType<typeof setup>['service']) => service.cancelAll() },
+      { name: 'switch', finish: true, stop: (service: ReturnType<typeof setup>['service']) => service.cancelSender(41) },
+      { name: 'studio', finish: false, stop: (service: ReturnType<typeof setup>['service']) => service.cancel(41, 'left-studio').canceled ? 1 : 0 },
+    ]
+    for (const entry of cases) {
+      const onFinishedAfterStop = vi.fn()
+      const { service, tasks, assets } = setup(stoppableClip(`video_left_${entry.name}`), { finishDispatchedAfterStop: entry.finish, onFinishedAfterStop })
+      const pending = service.generate(41, {
+        requestId: `left-${entry.name}`, group: '生图分组', model: 'grok-imagine-video', prompt: '海浪', seconds: '5', expectedUserId: 7,
+      })
+      await vi.waitFor(() => expect(tasks.upsert).toHaveBeenCalled())
+      expect(entry.stop(service)).toBe(1)
+      await expect(pending).rejects.toThrow('服务端可能仍在生成视频')
+      await service.whenIdle()
+      expect(assets.storeMp4, entry.name).not.toHaveBeenCalled()
+      expect(tasks.remove, entry.name).not.toHaveBeenCalled()
+      expect(onFinishedAfterStop, entry.name).not.toHaveBeenCalled()
+    }
+  })
+
+  it('stops the wait that goes on after 「停止」 when the account then changes, and keeps the task for the next sign-in', async () => {
+    const fetchImpl = vi.fn((input: URL | RequestInfo, init?: RequestInit) => {
+      if (init?.method === 'POST') return Promise.resolve(jsonResponse({ id: 'video_then_switch', status: 'queued' }))
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true })
+      })
+    }) as unknown as typeof fetch
+    const outcomes: AiVideoAfterStopOutcome[] = []
+    const { service, tasks, assets } = setup(fetchImpl, { finishDispatchedAfterStop: true, onFinishedAfterStop: (outcome) => { outcomes.push(outcome) } })
+    const pending = service.generate(41, { requestId: 'then-switch', group: '生图分组', model: 'grok-imagine-video', prompt: '海浪', seconds: '5' })
+    await vi.waitFor(() => expect(tasks.upsert).toHaveBeenCalled())
+    service.cancel(41, 'then-switch')
+    await expect(pending).rejects.toThrow('服务端可能仍在生成视频')
+    // The fetch after the stop is the wait that goes on.
+    await vi.waitFor(() => expect(service.hasActiveRequests()).toBe(true))
+    await vi.waitFor(() => expect(vi.mocked(fetchImpl).mock.calls.length).toBeGreaterThan(2))
+    expect(service.cancelUser(7)).toBe(1)
+    await service.whenIdle()
+    expect(outcomes).toEqual([{ taskId: 'video_then_switch', error: expect.any(String) }])
+    expect(assets.storeMp4).not.toHaveBeenCalled()
+    expect(tasks.remove).not.toHaveBeenCalled()
+    expect(service.hasActiveRequests()).toBe(false)
   })
 
   it('recovers by polling persisted ids only and never submits again', async () => {

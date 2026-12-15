@@ -616,6 +616,12 @@ export interface AccountManagedCliConfigurationInput {
    * 是客户在密钥页、配置窗口自己选的。只传工具名，Key 不跨进程。缺省 = 一律写托管 Key。
    */
   keepKeys?: ProviderId[]
+  /**
+   * 撤销时那把已经过了有效期（KEY-04，yoyo 2026-12-14「到期确认改」）：只有客户在密钥页点「确认更换」才带 true，
+   * 主进程才照抄原有额度上限、去掉有效期签一把新的。只能跟 intent 'explicit'、单个工具、merge 一起来。
+   * 缺省 = 停在「原密钥已过有效期」那句，不换。
+   */
+  confirmExpiredReplacement?: true
 }
 
 export type RendererLogLevel = 'info' | 'warn' | 'error'
@@ -730,6 +736,11 @@ export type AiChatStreamEvent =
   | { requestId: string; type: 'complete'; cutOff?: AiChatCutOff }
   | { requestId: string; type: 'canceled'; mayStillComplete?: boolean }
   | { requestId: string; type: 'error'; code?: AiChatErrorCode; message: string }
+  /**
+   * 点了停止以后主进程接着收的那张图生成了、扣了费，照链接却没下下来，链接还记着（C4-28）。只发给点停止的那个页面，
+   * 页面把那条「已停止等待」换成「已生成但下载失败」，下面放「重新下载」。
+   */
+  | { requestId: string; type: 'image-download-held' }
 
 /** 一个对话一份文件；key 由渲染层分配，只含字母、数字、_ 和 -。 */
 export interface AiChatHistoryFile {

@@ -213,7 +213,8 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
   const [homeNoticeSlot, setHomeNoticeSlot] = useState<HTMLElement | null>(null)
   const [homeNoticeRoom, setHomeNoticeRoom] = useState(2)
   // 首页「重新检测」点下去那一刻的工具和运行环境（rescanFingerprint）；null = 没在等这一轮检测。
-  const [rescanBefore, setRescanBefore] = useState<string | null>(null)
+  // antigravity：Antigravity 两张卡这一轮读完没有（pending）、读到没有（read / failed），读完才比（B08）。
+  const [rescanBefore, setRescanBefore] = useState<{ fingerprint: string | null; antigravity: 'pending' | 'read' | 'failed' } | null>(null)
   // 错误框里点了「更新 Node.js」：先问一次，确认后换完接着重做刚才失败的那一步。
   const [nodeReplace, setNodeReplace] = useState<{ retry?: () => void } | null>(null)
   const scope = sessionScope(session)
@@ -289,11 +290,11 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
   })
   // 首页「重新检测」两边都检测完、都没出错，结果和点之前一样：说一句，免得以为没点上。
   useEffect(() => {
-    if (rescanBefore === null || toolbox.loading || toolbox.externalLoading) return
+    if (rescanBefore === null || rescanBefore.antigravity === 'pending' || toolbox.loading || toolbox.externalLoading) return
     setRescanBefore(null)
-    if (toolbox.error || toolbox.externalError) return
-    if (rescanFingerprint(toolbox.snapshot, toolbox.externalClients) === rescanBefore) toast.show('检测完成，工具和运行环境无变化', 'neutral')
-  }, [rescanBefore, toast, toolbox.error, toolbox.externalClients, toolbox.externalError, toolbox.externalLoading, toolbox.loading, toolbox.snapshot])
+    if (toolbox.error || toolbox.externalError || rescanBefore.antigravity === 'failed') return
+    if (rescanFingerprint(toolbox.snapshot, toolbox.externalClients, toolbox.antigravity) === rescanBefore.fingerprint) toast.show('检测完成，工具和运行环境无变化', 'neutral')
+  }, [rescanBefore, toast, toolbox.antigravity, toolbox.error, toolbox.externalClients, toolbox.externalError, toolbox.externalLoading, toolbox.loading, toolbox.snapshot])
   const {
     page, setPage, chatScope, setChatScope, chatParametersPending, setChatParametersPending, createVideoPending, setCreateVideoPending, createLibraryPending, setCreateLibraryPending, visitedPages, settingsGroup, setSettingsGroup,
     accountTab, shownAccountTab, setShownAccountTab, tutorialTopic, settingsRequest, healthRequest, feedbackRequest,
@@ -533,9 +534,11 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
       externalClients={visibleExternalClients(os, toolbox.externalClients)} externalLoading={toolbox.externalLoading} externalError={toolbox.externalError} recentRevision={recentRevision}
       toolRouteStatus={session.authenticated && siteId === 'solov' ? settings?.relayToolRouteStatus : undefined}
       onScan={() => {
-        setRescanBefore(rescanFingerprint(toolbox.snapshot, toolbox.externalClients))
+        const rescan = { fingerprint: rescanFingerprint(toolbox.snapshot, toolbox.externalClients, toolbox.antigravity), antigravity: 'pending' as const }
+        setRescanBefore(rescan)
         refreshRecent(); void toolbox.refresh(true, { recheckRoutes: true }).catch(() => undefined); void toolbox.refreshExternal(true).catch(() => undefined)
-        void toolbox.refreshAntigravity()
+        // 只改这一轮的：读完之前又点了一次，那一次自己等自己的。
+        void toolbox.refreshAntigravity().then((read) => setRescanBefore((current) => current === rescan ? { ...rescan, antigravity: read ? 'read' : 'failed' } : current))
       }} onInstall={(id, version, intent) => {
         if (isMacDesktopUpdate(toolbox.snapshot, id, intent) && version) { void requestDesktopUpdate(id, version); return }
         installFromHome(id, version, intent)
@@ -566,7 +569,7 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
       : null}
     {(Object.keys(visitedPages) as PageId[]).filter((id) => visitedPages[id] === scope || id === page).map((id) => <div key={id === 'settings' ? `settings:${settingsRequest}` : id === 'health' ? `health:${healthRequest}` : id} hidden={page !== id} inert={page !== id}>
       <Suspense fallback={pageLoading}>
-        <BusinessPage api={native} page={id} active={page === id} onLogout={logoutVoluntarily} logoutNote={logoutJobsNote(toolbox.jobs, jobToolName)} onAccountBack={goBackFromAccount} accountBackLabel={accountBackLabel} accountTab={accountTab.value} accountTabRequest={accountTab.sequence} onAccountTabChange={setShownAccountTab} accountRechargeAmount={accountTab.rechargeAmount} accountSession={session} accountKeyTools={accountKeyTools} tutorialTopic={tutorialTopic ?? undefined} packageSite={platform?.packageSite} paymentReturn={paymentReturn} navigate={navigate} openLogin={(target) => { setAuthTarget(target ?? null); setAuth('login') }} openHelp={() => setHelp(true)} openLegal={setLegal}
+        <BusinessPage api={native} page={id} active={page === id} onLogout={logoutVoluntarily} logoutNote={logoutJobsNote(toolbox.jobs, jobToolName)} onAccountBack={goBackFromAccount} accountBackLabel={accountBackLabel} accountTab={accountTab.value} accountTabRequest={accountTab.sequence} onAccountTabChange={setShownAccountTab} accountRechargeAmount={accountTab.rechargeAmount} accountSession={session} accountKeyTools={accountKeyTools} accountExpiredKeyTools={accountBootstrap?.scope === scope ? accountBootstrap.result?.expiryConfirmations : undefined} tutorialTopic={tutorialTopic ?? undefined} packageSite={platform?.packageSite} paymentReturn={paymentReturn} navigate={navigate} openLogin={(target) => { setAuthTarget(target ?? null); setAuth('login') }} openHelp={() => setHelp(true)} openLegal={setLegal}
           switchAccount={() => setSwitcher(true)} appSettings={settings ?? undefined}
           updateAvailable={Boolean(update && !update.error && (update.phase === 'available' || update.phase === 'downloading' || update.phase === 'downloaded'))}
           accelerating={acceleration.snapshot.state?.phase === 'active'}
@@ -595,7 +598,7 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
           }} uiScale={settings ? settings.uiScale ?? 'auto' : undefined} openConfig={openToolConfig}
           openGuide={() => setGuide(true)} replayTour={replayTour} chatTransfer={chatTransfer}
           installTool={install} cancelToolInstall={(tool) => toolbox.cancel(tool)} toolJobs={toolbox.jobs}
-          onRewriteKey={(provider) => rewriteAccountKeys([provider])} rewritableKeys={rewritableKeys}
+          onRewriteKey={(provider, options) => rewriteAccountKeys([provider], options)} rewritableKeys={rewritableKeys}
           onInstallRuntime={(runtime) => void perform('准备环境', () => installRuntime(runtime))} onReplaceNode={() => setNodeReplace({})}
           support={feedbackSupport} feedbackRequest={feedbackRequest} ordersVisible={!session.authenticated || visibleAccountTab('orders', session)}
           onSubscriptionActivated={applySubscriptionToTools} onSubscriptionPurchased={() => void refreshSubscription()} />
@@ -603,7 +606,7 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
     </div>)}
   </div>
   return <AccountBalanceContext.Provider value={balanceStore}><OnlineStatusContext.Provider value={onlineStatus}><AccountMoneyProvider store={balanceStore} toolsApi={toolsApi} session={session} scope={scope} subscription={subscription} subscriptionUnknown={subscriptionUnknown}>
-    {!session.authenticated && !restoring && !workspaceEntered ? <Welcome platform={os} onLogin={() => setAuth('login')} onRegister={packageAccounts.registration ? () => setAuth('register') : undefined} onSteps={() => setGuide(true)} onHelp={() => setHelp(true)} onLegal={setLegal}
+    {!session.authenticated && !restoring && !workspaceEntered ? <Welcome platform={os} packageSite={platform?.packageSite} onLogin={() => setAuth('login')} onRegister={packageAccounts.registration ? () => setAuth('register') : undefined} onSteps={() => setGuide(true)} onHelp={() => setHelp(true)} onLegal={setLegal}
         theme={settings?.theme} onThemeToggle={toggleTheme}
         reducedMotion={settings?.reducedMotion} supportQrUrl={qr} onReducedMotionChange={(reducedMotion) => void perform('保存外观', async () => setSettings(await app.savePreferences({ version: 2, reducedMotion })))} />
         : <AccountMoneyView key={scope}>{(money) => <AppFrame activePage={page} account={{ signedIn: session.authenticated, supportsBilling: accountSupports(session, 'supportsBilling'), supportsAnnouncements: session.authenticated, identity: avatarIdentity, displayName: restoreRetrying ? '暂时无法连接，登录状态已保留' : restoring ? '正在恢复登录' : session.account?.username, email: restoreRetrying ? '将自动重试，无需重新登录' : restoring ? '网络较慢时需稍候' : undefined, restoring: restoreRetrying ? 'retrying' : restoring ? 'pending' : undefined, sourceTag: siteId === 'solov-api' ? accountSources[siteId].label : undefined, balance: money.balanceAmount === null ? undefined : dollars(money.balanceAmount), balanceAmount: money.balanceAmount, subscription: subscription ? `订阅：${subscriptionSummaryText(subscription, dollars)}` : undefined, balanceLoading: money.balanceState.loading, balanceUpdatedAt: money.balanceState.updatedAt, balanceError: money.balanceState.error,

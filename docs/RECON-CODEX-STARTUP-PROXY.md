@@ -83,6 +83,10 @@ localeOverride = "zh-CN"
 
 Statsig 开启 `enableLiveValuesAutoRefresh`，SDK 缺省 600 秒刷新（服务端可覆盖）。初始化可能使用稳定 ID 对应的缓存，但仍尝试联网；`analytics.enabled=false` 分支还设置 `disableStorage=true`。不能用一次有缓存的成功启动证明全新用户、下一次启动或账号切换也能不联网。
 
+> 2026-12-13 补记（26.1209 真装核对）：统计开着时缓存确实留得住，读过一次开关后断网、从开始菜单打开也是中文；`analytics.enabled=false` 时不是。星芒从这天起不再写 `enabled=false`（改写 `[otel] metrics_exporter = "none"`），Windows 上 26.1201 及以后打补丁时也先经代取读一次开关（`codexDesktopReadsStartupGateSafely`）。全新用户、换了 Codex 登录的照旧要从星芒打开一次才有。
+
+> 2026-12-14 补记：代取以前只有星芒账号有（票由 xm 发），历史账号从哪打开都读不到开关。从这天起历史站另开一套同样的代取服务，客户端按当前账号的站要票、只连同一个站的通道（`codex-startup-ticket.ts`、`codexStartupTunnelUrlsFor`）；历史站服务上线前，历史账号照旧没票、Windows 上靠补丁出中文。
+
 HTTPS CONNECT / PAC 通常只能按主机选择路由，不能在不解密 TLS 的前提下保证仅代理同一主机上的某个 URL 路径。若选择 `chatgpt.com`，必须承认该主机其它流量也可能走节点。建议从实际初始化涉及的最小域名集合开始，保持星芒中转域名直连，避免直接全局通配。
 
 ## 离线实验

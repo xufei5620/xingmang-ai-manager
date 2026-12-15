@@ -20,7 +20,7 @@ import { chatModelDisplayName } from './model-names'
 import { ChatImage } from './ChatImage'
 import { ImageOptionMenus } from './ImageOptions'
 import { ChatVideoClip, ChatVideoPending, type ChatVideoFilm } from './ChatVideo'
-import { chatVideoMade, chatVideoSecondsChoices, chatVideoSecondsFor, chatVideoSource, type ChatVideoMade, type ChatVideoProgress } from './video'
+import { chatVideoMade, chatVideoRetry, chatVideoSecondsChoices, chatVideoSecondsFor, chatVideoSource, type ChatVideoMade, type ChatVideoProgress } from './video'
 import { ParametersDialog } from './ParametersDialog'
 import { PhrasesDialog } from './PhrasesDialog'
 import { useChatController } from './useChatController'
@@ -549,6 +549,8 @@ function ChatView({ api, scope, active, onOpenAccount, openParameters, onParamet
   const videoAskLine = videoAsk ? `用「${videoAsk.model}」生成 1 段、${chatVideoSecondsFor(videoAsk)} 秒，单独计费${videoQuote ? `，${videoQuote}` : ''}。${videoFeature?.balance ? `当前余额 ${videoFeature.balance}。` : ''}` : ''
   // 上一次提交结果不明的那一段：再生成可能多扣一次，要先勾「我已了解影响」（同视频工作台）。
   const videoUnconfirmed = Boolean(retryMessage?.video?.unconfirmed)
+  // 上一单没等到结果就失败了的那一条：重新生成先拿请求号接回（useChatController 的 resume），查到了不再扣费。
+  const videoResume = retryMessage?.video ? chatVideoRetry(retryMessage).kind === 'resume' : false
   const confirmTitle = confirmation?.kind === 'video' ? '生成 1 段视频？' : confirmation?.kind === 'retry' ? '是否重新生成此回复？' : confirmation?.kind === 'stop' ? '停止等待图片生成？' : confirmation?.kind === 'clear' ? '清空当前对话？' : confirmation?.kind === 'clear-all' ? '清空全部对话？' : confirmation?.kind === 'delete-conversation' ? `删除「${chat.state.conversations.find((item) => item.id === confirmation.id)?.title ?? '新对话'}」？` : '是否删除此条及之后的消息？'
   const running = chat.state.conversations.some(isGenerating) || Object.values(preparations).some((item) => item.phase === 'loading')
   const anyGenerating = chat.state.conversations.some(isGenerating)
@@ -633,7 +635,7 @@ function ChatView({ api, scope, active, onOpenAccount, openParameters, onParamet
       </div>
     </div>
     {confirmation && <Confirm title={confirmTitle} body={confirmation.kind === 'video' ? <><p>{videoAskLine}</p><p>{videoWaitNote}</p></>
-      : confirmation.kind === 'retry' && videoAsk ? <><p>重新生成会发起新的付费请求，并替换此条及之后的回复。</p><p>{videoAskLine}</p>{videoUnconfirmed && <p data-testid="chat-confirm-unconfirmed">{videoStudioUnconfirmedWarning([0], 1)}</p>}<p>{videoWaitNote}</p></>
+      : confirmation.kind === 'retry' && videoAsk ? <><p>{videoResume ? '将先查询上次已提交的任务，查到即取回、不再扣费；查不到才会发起新的付费请求。此条及之后的回复将被替换。' : '重新生成会发起新的付费请求，并替换此条及之后的回复。'}</p><p>{videoAskLine}</p>{videoUnconfirmed && <p data-testid="chat-confirm-unconfirmed">{videoStudioUnconfirmedWarning([0], 1)}</p>}<p>{videoWaitNote}</p></>
       : confirmation.kind === 'retry' ? <><p>{confirmation.mayStillComplete ? '上次请求可能仍在服务端处理。' : ''}重新生成会发起新的付费请求，并替换此条及之后的回复。</p>{retrySettings && <p>{chatModelDisplayName(retrySettings.model)}</p>}</> : confirmation.kind === 'stop' ? <p>停止等待后服务端仍可能继续生成图片并计费，已产生的费用不会自动退回。图片生成完成后将存入作品库。</p> : confirmation.kind === 'clear-all' ? <p>聊天记录将从本机全部删除且无法恢复，用量账单不受影响。</p> : confirmation.kind === 'delete-conversation' ? <p>该对话将从本机删除且无法恢复，已产生的用量不受影响。</p> : <p>将移除对应的本地消息记录，无法撤销。已产生的用量不会改变。</p>} okLabel={confirmation.kind === 'video' ? '开始生成' : confirmation.kind === 'retry' ? '重新生成' : confirmation.kind === 'stop' ? '停止等待' : confirmation.kind === 'clear-all' ? '全部清空' : confirmation.kind === 'delete-conversation' ? '删除' : '确认删除'} danger={(confirmation.kind !== 'retry' && confirmation.kind !== 'video') || videoUnconfirmed} requireAck={confirmation.mayStillComplete || confirmation.kind === 'stop' || videoUnconfirmed} onOk={confirmAction} onClose={() => setConfirmation(null)} testId="chat-confirm" />}
     {active && parametersOpen && <ParametersDialog key={conversation.id} settings={conversation.settings} onApply={(patch) => { chat.changeSettings(patch); setParametersOpen(false); toast.show('参数已应用到当前对话', 'ok') }} onClose={() => setParametersOpen(false)} />}
     {active && phrasesOpen && <PhrasesDialog phrases={chat.state.phrases ?? []} draft={conversation.draft} onUse={fillPhrase} onSave={chat.savePhrase} onRemove={chat.removePhrase} onClose={() => setPhrasesOpen(false)} />}

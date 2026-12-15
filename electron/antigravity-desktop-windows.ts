@@ -11,7 +11,7 @@ import {
   resolveAntigravityDesktopPlatform,
   type AntigravityDesktopRelease,
 } from './antigravity-desktop-release'
-import { readBoundedResponseText } from './bounded-response'
+import { discardResponseBody, readBoundedResponseText, requestWithAbort } from './bounded-response'
 import { commandEnvironment, runCommand } from './command-runner'
 import {
   describeDesktopBucketFallback,
@@ -23,7 +23,7 @@ import {
   type DesktopBucketOptions,
   type DesktopBucketPackageId,
 } from './desktop-package-bucket'
-import { downloadWithResume, DownloadStalledError } from './download-retry'
+import { downloadWithResume, DownloadStalledError, verifyDownloadedFile } from './download-retry'
 import { NativeCliPublisherMismatchError, verifyOfficialNativeCliFile } from './trusted-native-cli'
 import type { WindowsCliExecutionMode } from './windows-elevation'
 
@@ -145,30 +145,32 @@ async function hashFile(filePath: string, algorithm: 'sha256' | 'sha512'): Promi
 
 async function readFeed(platform: AntigravityDesktopRelease['platform'], fetchImpl: typeof fetch, signal: AbortSignal | undefined): Promise<AntigravityDesktopRelease> {
   const timeout = AbortSignal.timeout(feedTimeoutMs)
-  const response = await fetchImpl(buildAntigravityDesktopFeedUrl(platform), {
+  const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout
+  const response = await requestWithAbort(requestSignal, () => fetchImpl(buildAntigravityDesktopFeedUrl(platform), {
     headers: { Accept: '*/*' },
     redirect: 'error',
     credentials: 'omit',
-    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-  })
+    signal: requestSignal,
+  }))
   if (response.url && new URL(response.url).host !== allowedFeedHost) {
-    await response.body?.cancel().catch(() => undefined)
+    discardResponseBody(response.body)
     throw new Error('谷歌的版本信息被转到了别的地址')
   }
   if (response.status !== 200) {
-    await response.body?.cancel().catch(() => undefined)
+    discardResponseBody(response.body)
     throw new Error(`谷歌的版本信息返回 HTTP ${response.status}`)
   }
-  const release = parseAntigravityDesktopFeed(await readBoundedResponseText(response, maximumAntigravityDesktopFeedBytes, 'Antigravity 版本信息'), platform)
+  const release = parseAntigravityDesktopFeed(await readBoundedResponseText(response, maximumAntigravityDesktopFeedBytes, 'Antigravity 版本信息', { guard: { signal: requestSignal } }), platform)
   if (!release) throw new Error('谷歌的版本信息里没有这台电脑能用的安装包')
   return release
 }
 
 /** 向谷歌要安装包，拿到响应头就交回；地址只认版本信息里那一个，不跟跳转。 */
 async function openGoogleInstaller(release: AntigravityDesktopRelease, headers: Record<string, string>, signal: AbortSignal, fetchImpl: typeof fetch): Promise<Response> {
+  signal.throwIfAborted()
   const response = await fetchImpl(release.url, { method: 'GET', headers: { Accept: 'application/octet-stream', ...headers }, redirect: 'error', credentials: 'omit', signal })
   if (response.url && (response.url !== release.url || new URL(response.url).host !== allowedArtifactHost)) {
-    await response.body?.cancel().catch(() => undefined)
+    discardResponseBody(response.body)
     throw new Error('谷歌的下载被转到了别的地址')
   }
   return response
@@ -282,9 +284,8 @@ export async function installAntigravityDesktopWindows(options: InstallAntigravi
             // 桶太慢时先比一比谷歌那一路，确实更快才换（同 Mac 上的桌面端）。
             : (probeSignal) => measureAntigravityDesktopGoogleSpeed(feedPlatform, fetchImpl, probeSignal),
         })
-        return { version: release.version, sha256Hex: await verifyDownloaded(release.bytes) }
+        return { version: release.version, sha256Hex: await verifyDownloadedFile(installerPath, () => verifyDownloaded(release.bytes)) }
       } catch (error) {
-        await fs.promises.rm(installerPath, { force: true }).catch(() => undefined)
         options.signal?.throwIfAborted()
         bucket.onFallback?.(describeDesktopBucketFallback(id, error instanceof AntigravityDesktopNotOfficialError ? error.cause : error))
         return !allowStale && error instanceof DesktopBucketIndexStaleError ? 'stale' : null
@@ -295,9 +296,8 @@ export async function installAntigravityDesktopWindows(options: InstallAntigravi
         options.onProgress?.({ phase: 'downloading', percent: 0 })
         const release = await readFeed(feedPlatform, fetchImpl, options.signal)
         await downloadInstaller(release, installerPath, options, fetchImpl)
-        return { version: release.version, sha256Hex: await verifyDownloaded(release.bytes) }
+        return { version: release.version, sha256Hex: await verifyDownloadedFile(installerPath, () => verifyDownloaded(release.bytes)) }
       } catch (error) {
-        await fs.promises.rm(installerPath, { force: true }).catch(() => undefined)
         options.signal?.throwIfAborted()
         if (error instanceof AntigravityDesktopNotOfficialError) throw error
         // 原因留在 cause 里，随错误一起进运行日志；客户只看这一句，超时的另说一句检查网络。

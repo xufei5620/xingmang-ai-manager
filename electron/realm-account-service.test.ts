@@ -112,7 +112,13 @@ function fixture(overrides: Partial<RealmAccountServiceOptions> = {}) {
       savedSessionsEnded: [] as RealmSavedAccount[] }
     clients.push(item)
     const endSavedSession = vi.fn(async (value: RealmSavedAccount) => { item.savedSessionsEnded.push(value) })
-    return { client, restore, getSavedAccount: () => current, endSavedSession }
+    // Lends a header derived from the credential this handle holds right now, like the real handles.
+    async function withServiceAuthorization<T>(call: (headers: Readonly<Record<string, string>>) => Promise<T>): Promise<T> {
+      const credential = current?.credential
+      if (!credential) throw new Error('not signed in')
+      return call({ Authorization: credential.kind === 'sub2api' ? `Bearer ${credential.accessToken}` : credential.cookies.join('; ') })
+    }
+    return { client, restore, getSavedAccount: () => current, endSavedSession, withServiceAuthorization }
   }
   const quiesce = vi.fn(async (): Promise<void> => undefined)
   const options = { ...disk, createClient, quiesce, ...overrides }
@@ -848,6 +854,39 @@ describe('realm account service', () => {
     await expect(f.service.client.revokeLoginSession('test-current-session')).resolves.toEqual({ revoked: true, current: true })
     expect(f.service.client.getSessionState().authenticated).toBe(false)
     expect(await f.vault.active()).toBeNull()
+  })
+})
+
+describe('realm account loans to other Xingmang services', () => {
+  it('lends the active account\'s credential and nothing when signed out', async () => {
+    const f = fixture()
+    const call = vi.fn(async (headers: Readonly<Record<string, string>>) => headers.Authorization)
+    await expect(f.service.withServiceAuthorization(call, () => false)).rejects.toMatchObject({ code: 'UNSUPPORTED' })
+    expect(call).not.toHaveBeenCalled()
+
+    await f.service.login({ ...login, siteId: 'solov-api' })
+    await expect(f.service.withServiceAuthorization(call, () => false)).resolves.toBe('Bearer test-original')
+  })
+
+  it('throws away an answer that arrived after the account signed out', async () => {
+    const f = fixture()
+    await f.service.login(login)
+    const active = f.clients.at(-1)
+    const answer = deferred<string>()
+    const loan = f.service.withServiceAuthorization(async () => answer.promise, () => false)
+    active?.emit(null)
+    answer.resolve('issued')
+    await expect(loan).rejects.toMatchObject({ code: 'STALE' })
+  })
+
+  it('refuses to lend while an account switch is under way', async () => {
+    const f = fixture()
+    await f.service.login(login)
+    const second = f.service.login({ ...login, siteId: 'solov-api' })
+    const call = vi.fn(async () => 'issued')
+    await expect(f.service.withServiceAuthorization(call, () => false)).rejects.toMatchObject({ code: 'BUSY' })
+    expect(call).not.toHaveBeenCalled()
+    await second
   })
 })
 

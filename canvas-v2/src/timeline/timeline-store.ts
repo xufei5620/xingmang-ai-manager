@@ -18,10 +18,12 @@ import {
   maximumSequenceFps,
   maximumSequenceSubtitles,
   maximumTimelineGain,
+  maximumTimelineIdLength,
   maximumTimelineSeconds,
   maximumTransitionSeconds,
   maximumWorkflowSequences,
   minimumSequenceFps,
+  parsePersistedTimelineClip,
   parsePersistedWorkflowSequences,
 } from '../persistence/timeline-schema'
 
@@ -79,10 +81,13 @@ export interface AddClipFromNodeInput {
 
 export interface SwitchClipTakeInput {
   takeId: string
+  mediaKind?: TimelineClipMediaKind
   assetId?: string
   durationSeconds: number
   label?: string
 }
+
+export type ClipEdit = Pick<PersistedTimelineClip, 'label' | 'startSeconds' | 'durationSeconds' | 'trimInSeconds' | 'trimOutSeconds'>
 
 export interface TrimClipInput {
   trimInSeconds?: number
@@ -141,6 +146,8 @@ export interface TimelineStore {
   getSnapshot(): TimelineStoreSnapshot
   subscribe(listener: () => void): () => void
   loadPersisted(sequences?: readonly PersistedWorkflowSequence[], activeSequenceId?: string): void
+  appendSequence(sequence: PersistedWorkflowSequence, commitGraph?: (next: TimelineDocumentState) => object | void): void
+  linkedInsertion(direction: 'undo' | 'redo'): object | undefined
   toPersisted(): { sequences?: PersistedWorkflowSequence[]; activeSequenceId?: string }
   createSequence(input: CreateSequenceInput): PersistedWorkflowSequence
   setActiveSequence(sequenceId: string): boolean
@@ -154,6 +161,7 @@ export interface TimelineStore {
   getLinkedNodeId(clipId: string): string | undefined
   switchClipTake(clipId: string, nextTake: SwitchClipTakeInput): PersistedTimelineClip | null
   closeClipShortfallGap(clipId: string, strategy?: 'snap-pull' | 'trim-only'): PersistedTimelineClip | null
+  editClip(clipId: string, patch: Partial<ClipEdit>): boolean
   trimClip(clipId: string, patch: TrimClipInput): PersistedTimelineClip | null
   splitClipAt(clipId: string, timelineSeconds: number): [PersistedTimelineClip, PersistedTimelineClip] | null
   reorderClips(fromIndex: number, toIndex: number): boolean
@@ -180,6 +188,21 @@ function roundSeconds(value: number): number {
 
 function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value))
+}
+
+function clipDuration(seconds: number): number {
+  return clamp(roundSeconds(seconds), minimumTimelineClipDurationSeconds, maximumTimelineSeconds)
+}
+
+/** Verify the whole selection before a store event can invalidate an export or redo stack. */
+export function checkTimelineAppend(clips: readonly PersistedTimelineClip[], durations: readonly number[]): number {
+  if (clips.length + durations.length > maximumSequenceClips) {
+    throw new Error(`单条序列最多支持 ${maximumSequenceClips} 个视频片段`)
+  }
+  const start = roundSeconds(clips.reduce((end, item) => Math.max(end, item.startSeconds + item.durationSeconds), 0))
+  const end = durations.reduce((time, duration) => roundSeconds(time + clipDuration(duration)), start)
+  if (!Number.isFinite(end) || end > maximumTimelineSeconds) throw new Error('添加镜头后将超出时间轴长度上限')
+  return start
 }
 
 function cloneSequence(sequence: PersistedWorkflowSequence): PersistedWorkflowSequence {
@@ -316,13 +339,18 @@ export function createTimelineStore(
   initialSequences?: readonly PersistedWorkflowSequence[],
   initialActiveSequenceId?: string,
 ): TimelineStore {
-  const initialParsed = parsePersistedWorkflowSequences(
-    initialSequences && initialSequences.length > 0 ? initialSequences : undefined,
-    initialSequences && initialSequences.length > 0 ? initialActiveSequenceId : undefined,
-  )
-  let present: TimelineDocumentState = {
-    sequences: initialParsed?.sequences ? initialParsed.sequences.map(cloneSequence) : [],
-    activeSequenceId: initialParsed?.activeSequenceId ?? initialParsed?.sequences?.[0]?.id,
+  function readDocument(sequences?: readonly PersistedWorkflowSequence[], activeSequenceId?: string): TimelineDocumentState {
+    const parsed = parsePersistedWorkflowSequences(sequences, activeSequenceId)
+    if (!parsed) throw new Error('时间轴序列数据无效，未替换当前剪辑')
+    return { sequences: parsed.sequences ?? [], activeSequenceId: parsed.activeSequenceId }
+  }
+  let present = readDocument(initialSequences, initialActiveSequenceId)
+  const insertions = new WeakMap<TimelineDocumentState, object>()
+  function counterpart(entry: TimelineDocumentState): TimelineDocumentState {
+    const copy = cloneDocument(present)
+    const token = insertions.get(entry)
+    if (token) insertions.set(copy, token)
+    return copy
   }
   let past: TimelineDocumentState[] = []
   let future: TimelineDocumentState[] = []
@@ -336,12 +364,14 @@ export function createTimelineStore(
     for (const listener of listeners) listener()
   }
 
-  function applyChange(next: TimelineDocumentState, recordHistory = true): void {
+  function applyChange(next: TimelineDocumentState, recordHistory = true, token?: object): void {
     if (recordHistory) {
       if (transactionStart) {
         transactionDirty = true
       } else {
-        past = [...past.slice(-(maximumTimelineHistoryDepth - 1)), cloneDocument(present)]
+        const previous = cloneDocument(present)
+        if (token) insertions.set(previous, token)
+        past = [...past.slice(-(maximumTimelineHistoryDepth - 1)), previous]
         future = []
       }
     }
@@ -377,6 +407,7 @@ export function createTimelineStore(
     const { state, sequence } = ensureActiveSequence()
     const updated = updater(sequence)
     if (!updated) return false
+    delete updated.exportedAssetId
     const nextSequences = state.sequences.map((item) => (item.id === updated.id ? updated : item))
     applyChange({ sequences: nextSequences, activeSequenceId: updated.id })
     return true
@@ -391,14 +422,7 @@ export function createTimelineStore(
       return () => { listeners.delete(listener) }
     },
     loadPersisted(sequences, activeSequenceId) {
-      const parsed = parsePersistedWorkflowSequences(
-        sequences && sequences.length > 0 ? sequences : undefined,
-        sequences && sequences.length > 0 ? activeSequenceId : undefined,
-      )
-      present = {
-        sequences: parsed?.sequences ? parsed.sequences.map(cloneSequence) : [],
-        activeSequenceId: parsed?.activeSequenceId ?? parsed?.sequences?.[0]?.id,
-      }
+      present = readDocument(sequences, activeSequenceId)
       past = []
       future = []
       transactionStart = null
@@ -407,13 +431,23 @@ export function createTimelineStore(
     },
     toPersisted() {
       if (present.sequences.length === 0) return {}
-      const activeId = present.sequences.some((item) => item.id === present.activeSequenceId)
-        ? present.activeSequenceId
-        : present.sequences[0].id
       return {
         sequences: present.sequences.map(cloneSequence),
-        activeSequenceId: activeId,
+        ...(present.activeSequenceId ? { activeSequenceId: present.activeSequenceId } : {}),
       }
+    },
+    linkedInsertion(direction) {
+      const entry = direction === 'undo' ? past.at(-1) : future[0]
+      return entry && insertions.get(entry)
+    },
+    appendSequence(sequence, commitGraph) {
+      if (transactionStart) throw new Error('请先完成当前时间轴编辑')
+      if (present.sequences.length >= maximumWorkflowSequences) throw new Error(`最多只能创建 ${maximumWorkflowSequences} 个剪辑序列，未添加分镜`)
+      // Validate the whole proposal before the synchronous graph command. A rejected
+      // command must leave both history stacks and all persistence listeners alone.
+      const next = readDocument([...present.sequences, sequence], sequence.id)
+      const token = commitGraph?.(next)
+      applyChange(next, true, token || undefined)
     },
     createSequence(input) {
       if (present.sequences.length >= maximumWorkflowSequences) {
@@ -438,7 +472,7 @@ export function createTimelineStore(
     },
     setActiveSequence(sequenceId) {
       if (!present.sequences.some((item) => item.id === sequenceId)) return false
-      if (present.activeSequenceId === sequenceId) return true
+      if (cachedSnapshot.activeSequenceId === sequenceId) return true
       applyChange({ sequences: present.sequences.map(cloneSequence), activeSequenceId: sequenceId }, false)
       return true
     },
@@ -456,11 +490,11 @@ export function createTimelineStore(
       applyChange({
         sequences: present.sequences.map((item) => {
           if (item.id !== sequenceId) return cloneSequence(item)
-          return {
-            ...cloneSequence(item),
-            ...(patch.aspectRatio ? { aspectRatio: patch.aspectRatio } : {}),
-            ...(patch.fps !== undefined ? { fps: clamp(Math.round(patch.fps), minimumSequenceFps, maximumSequenceFps) } : {}),
-          }
+          const next = cloneSequence(item)
+          if (patch.aspectRatio) next.aspectRatio = patch.aspectRatio
+          if (patch.fps !== undefined) next.fps = clamp(Math.round(patch.fps), minimumSequenceFps, maximumSequenceFps)
+          if (next.aspectRatio !== item.aspectRatio || next.fps !== item.fps) delete next.exportedAssetId
+          return next
         }),
         activeSequenceId: present.activeSequenceId,
       })
@@ -501,7 +535,7 @@ export function createTimelineStore(
           return next
         }),
         activeSequenceId: present.activeSequenceId,
-      })
+      }, false) // Saving an export receipt must not consume an edit or split linked undo.
       return true
     },
     addClipFromNode(input) {
@@ -511,7 +545,7 @@ export function createTimelineStore(
           throw new Error(`单条序列最多支持 ${maximumSequenceClips} 个视频片段`)
         }
         const id = uniqueId('clip', new Set(sequence.clips.map((item) => item.id)), input.id)
-        const duration = clamp(roundSeconds(input.durationSeconds), minimumTimelineClipDurationSeconds, maximumTimelineSeconds)
+        const duration = clipDuration(input.durationSeconds)
         const sourceDuration = input.sourceDurationSeconds !== undefined
           ? clamp(roundSeconds(input.sourceDurationSeconds), minimumTimelineClipDurationSeconds, maximumTimelineSeconds)
           : duration
@@ -541,6 +575,12 @@ export function createTimelineStore(
         const insertIndex = input.insertAtIndex === undefined
           ? clips.length
           : clamp(input.insertAtIndex, 0, clips.length)
+        // Appending from the pool must preserve earlier cuts, padding and captions.
+        if (insertIndex === clips.length) {
+          nextClip.startSeconds = checkTimelineAppend(clips, [duration])
+          added = nextClip
+          return { ...sequence, clips: [...clips, nextClip] }
+        }
         clips.splice(insertIndex, 0, nextClip)
         const reflowed = reflowClipStarts(clips, sequence.subtitles)
         added = reflowed.clips.find((item) => item.id === id) ?? nextClip
@@ -564,6 +604,7 @@ export function createTimelineStore(
       return sequence.clips.find((clip) => clip.id === clipId)?.sourceNodeId
     },
     switchClipTake(clipId, nextTake) {
+      if (!nextTake.assetId || !Number.isFinite(nextTake.durationSeconds) || nextTake.durationSeconds <= 0) return null
       let updatedClip: PersistedTimelineClip | null = null
       replaceActiveSequence((sequence) => {
         const index = sequence.clips.findIndex((item) => item.id === clipId)
@@ -574,7 +615,8 @@ export function createTimelineStore(
         const next: PersistedTimelineClip = {
           ...current,
           takeId: nextTake.takeId,
-          ...(nextTake.assetId !== undefined ? { assetId: nextTake.assetId } : {}),
+          mediaKind: nextTake.mediaKind ?? current.mediaKind,
+          assetId: nextTake.assetId,
           ...(nextTake.label ? { label: nextTake.label.trim().slice(0, 160) } : {}),
           sourceDurationSeconds: incomingDuration,
         }
@@ -591,6 +633,7 @@ export function createTimelineStore(
           next.trimOutSeconds = incomingDuration
           next.durationSeconds = incomingDuration
         }
+        if (!parsePersistedTimelineClip(next)) return null
         const clips = sequence.clips.map((item, idx) => (idx === index ? next : item))
         const reflowed = linkMode === 'follow-duration'
           ? reflowClipStarts(clips, sequence.subtitles)
@@ -634,6 +677,32 @@ export function createTimelineStore(
       })
       return updatedClip
     },
+    editClip(clipId, patch) {
+      return replaceActiveSequence((sequence) => {
+        const clip = sequence.clips.find((item) => item.id === clipId)
+        if (!clip || (patch.label !== undefined && !patch.label.trim())) return null
+        const next = parsePersistedTimelineClip({
+          ...clip,
+          label: patch.label ?? clip.label,
+          startSeconds: patch.startSeconds ?? clip.startSeconds,
+          durationSeconds: patch.durationSeconds ?? clip.durationSeconds,
+          trimInSeconds: patch.trimInSeconds ?? clip.trimInSeconds,
+          trimOutSeconds: patch.trimOutSeconds ?? clip.trimOutSeconds,
+        })
+        if (!next) return null
+        const timing = next.startSeconds !== clip.startSeconds || next.durationSeconds !== clip.durationSeconds
+          || next.trimInSeconds !== clip.trimInSeconds || next.trimOutSeconds !== clip.trimOutSeconds
+        if (!timing && next.label === clip.label) return null
+        if (timing) {
+          if (next.durationSeconds < minimumTimelineClipDurationSeconds || next.trimOutSeconds <= next.trimInSeconds
+            || (next.sourceDurationSeconds !== undefined && next.trimOutSeconds > next.sourceDurationSeconds)) return null
+          const end = roundSeconds(next.startSeconds + next.durationSeconds)
+          if (end > maximumTimelineSeconds || sequence.clips.some((item) => item.id !== clipId
+            && item.startSeconds < end && roundSeconds(item.startSeconds + item.durationSeconds) > next.startSeconds)) return null
+        }
+        return { ...sequence, clips: sequence.clips.map((item) => item.id === clipId ? next : item) }
+      })
+    },
     trimClip(clipId, patch) {
       let updatedClip: PersistedTimelineClip | null = null
       replaceActiveSequence((sequence) => {
@@ -675,7 +744,7 @@ export function createTimelineStore(
     splitClipAt(clipId, timelineSeconds) {
       let splitPair: [PersistedTimelineClip, PersistedTimelineClip] | null = null
       replaceActiveSequence((sequence) => {
-        if (sequence.clips.length >= maximumSequenceClips) return null
+        if (!Number.isFinite(timelineSeconds) || sequence.clips.length >= maximumSequenceClips) return null
         const index = sequence.clips.findIndex((item) => item.id === clipId)
         if (index < 0) return null
         const target = sequence.clips[index]
@@ -683,8 +752,10 @@ export function createTimelineStore(
         if (offset < minimumTimelineClipDurationSeconds || target.durationSeconds - offset < minimumTimelineClipDurationSeconds) {
           return null
         }
-        const secondId = uniqueId(`${target.id}-b`, new Set(sequence.clips.map((item) => item.id)), `${target.id}-b`)
+        const prefix = target.id.length + 7 <= maximumTimelineIdLength ? `${target.id}-b` : 'clip'
+        const secondId = uniqueId(prefix, new Set(sequence.clips.map((item) => item.id)), prefix)
         const splitSourceTime = roundSeconds(target.trimInSeconds + offset)
+        if (splitSourceTime >= target.trimOutSeconds || (target.sourceDurationSeconds !== undefined && splitSourceTime >= target.sourceDurationSeconds)) return null
         const first: PersistedTimelineClip = {
           ...target,
           durationSeconds: offset,
@@ -702,14 +773,13 @@ export function createTimelineStore(
           ...(target.transitionOut ? { transitionOut: { ...target.transitionOut } } : {}),
         }
         const clips = [...sequence.clips]
+        if (!parsePersistedTimelineClip(first) || !parsePersistedTimelineClip(second)) return null
         clips.splice(index, 1, first, second)
-        const reflowed = reflowClipStarts(clips, sequence.subtitles)
-        splitPair = [reflowed.clips[index], reflowed.clips[index + 1]]
-        return {
-          ...sequence,
-          clips: reflowed.clips,
-          ...(reflowed.subtitles !== undefined ? { subtitles: reflowed.subtitles } : {}),
-        }
+        // Splitting does not change total time. Only re-link captions starting in the second half.
+        const subtitles = sequence.subtitles?.map((sub) => sub.clipId === clipId && sub.startSeconds >= second.startSeconds
+          ? { ...sub, clipId: second.id } : sub)
+        splitPair = [first, second]
+        return { ...sequence, clips, ...(subtitles ? { subtitles } : {}) }
       })
       return splitPair
     },
@@ -951,7 +1021,7 @@ export function createTimelineStore(
       if (past.length === 0) return false
       const previous = past[past.length - 1]
       past = past.slice(0, -1)
-      future = [cloneDocument(present), ...future.slice(0, maximumTimelineHistoryDepth - 1)]
+      future = [counterpart(previous), ...future.slice(0, maximumTimelineHistoryDepth - 1)]
       present = previous
       emit()
       return true
@@ -964,7 +1034,7 @@ export function createTimelineStore(
       if (future.length === 0) return false
       const next = future[0]
       future = future.slice(1)
-      past = [...past.slice(-(maximumTimelineHistoryDepth - 1)), cloneDocument(present)]
+      past = [...past.slice(-(maximumTimelineHistoryDepth - 1)), counterpart(next)]
       present = next
       emit()
       return true

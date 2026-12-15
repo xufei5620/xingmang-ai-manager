@@ -477,6 +477,18 @@ export interface CanvasRunChargeEvent extends CanvasRunEventBase {
   attempts: { nodeId: string; attemptId: string; charge: CanvasRunAttemptCharge }[]
 }
 
+/**
+ * Published (not kept in `events`) when a picture of a stopped run, still
+ * coming in after the stop, came back but did not download and its link is
+ * held (复查第 4 块 C4-28): the canvas reads that run again and offers
+ * 「重新下载」 on the node. As with run-charge, a kernel that does not know
+ * this type drops it, since the run is no longer one it tracks.
+ */
+export interface CanvasRunDownloadHeldEvent extends CanvasRunEventBase {
+  type: 'run-download-held'
+  nodeId: string
+}
+
 export interface CanvasRunOutcome {
   succeeded: string[]
   failed: string[]

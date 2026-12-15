@@ -168,6 +168,23 @@ export function createAiVideoStreamingHandlers(deps: AiVideoStreamingHandlerDeps
     sender.once('destroyed', () => {
       void cleanupSender(sender.id)
     })
+    // A reload (the crash recovery in main.ts, or the person's own) keeps the
+    // same WebContents but replaces the page that was feeding these sessions,
+    // so nothing will ever finish or abort them. Without this they stay
+    // counted against maximumActiveExportSessionsPerSender with their temp
+    // files on disk, and two leaks lock the window out of exporting until the
+    // app restarts. did-navigate fires only once a new main-frame document has
+    // committed (same as the canvas window's abortLocalExportsForSender), so a
+    // same-document route change never cuts off a running export. Only the
+    // export writes are cleared here: the paid generation jobs tracked in
+    // registerAiVideoHandlers stay alive across a reload on purpose, the new
+    // page picks them back up.
+    sender.on('did-navigate', () => {
+      void cleanupSender(sender.id)
+    })
+    sender.on('render-process-gone', () => {
+      void cleanupSender(sender.id)
+    })
   }
 
   const runRangeRead = <T>(sender: WebContents, operation: () => Promise<T>): Promise<T> => {

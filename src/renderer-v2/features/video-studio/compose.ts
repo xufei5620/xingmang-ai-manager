@@ -133,9 +133,9 @@ const stageWeights: Record<VideoStudioComposeStage, [number, number]> = {
   rendering: [0.05, 0.95],
   finishing: [0.95, 1],
 }
-const readableFormats = [MP4, QTFF, WEBM, MATROSKA]
+export const readableFormats = [MP4, QTFF, WEBM, MATROSKA]
 // 配乐是客户自己电脑里的歌：MP3、M4A（MP4 容器）、WAV、OGG，顺带认 AAC 裸流和 FLAC。
-const musicFormats = [MP3, MP4, QTFF, WAVE, OGG, ADTS, FLAC]
+export const musicFormats = [MP3, MP4, QTFF, WAVE, OGG, ADTS, FLAC]
 // 配乐收尾时淡出的长度（秒）。
 const musicFadeSeconds = 2
 
@@ -146,7 +146,7 @@ interface ReadMusic {
   duration: number
 }
 
-const mediabunnyEncodeProbe: VideoStudioEncodeProbe = {
+export const mediabunnyEncodeProbe: VideoStudioEncodeProbe = {
   video(codec, size) {
     return canEncodeVideo(codec, { ...size, quality: QUALITY_HIGH })
   },

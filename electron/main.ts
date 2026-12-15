@@ -122,7 +122,6 @@ import { claudeDesktopModelTopUpStartupDelayMs } from './claude-desktop-model-to
 import { findExecutable, isTrustedHighIntegrityExecutable, trustedCommandEnvironment } from './command-runner'
 import { CodexExtensionService, isCodexCliInstalled, sumSkillImportLeftoverSweeps } from './codex-extensions'
 import { CodexSessionsService } from './codex-sessions'
-import type { NewApiCodexStartupTicket } from './new-api-client'
 import { buildAccountIdentity, createAccountIdentityTracker } from './account-identity-tracker'
 import { createRealmAccountService } from './realm-account-service'
 import { isRegularFile, resolveLinuxPasswordStore } from './linux-password-store'
@@ -141,7 +140,10 @@ import { installThirdPartyUserAgentPolicy } from './third-party-user-agent'
 import { configureRelocatedFolderAccess } from './relocated-folders'
 import { createRemoteFeatureGate } from './remote-feature-gate'
 import { createInstallAccountCheck } from './install-account-gate'
-import { setDesktopBucketObjectAccess } from './desktop-package-bucket'
+import { setDesktopBucketObjectAccess, setDesktopBucketObjectSigner } from './desktop-package-bucket'
+import { createDesktopBucketTicketSigner } from './desktop-bucket-ticket'
+import { issueCodexStartupTicketFor } from './codex-startup-ticket'
+import type { CodexStartupTicket } from './codex-desktop-startup-route'
 import { RuntimeLogStore } from './runtime-log'
 import { hostNotifier } from './platform/host-notification-bridge'
 import { hiddenWindowNotification, hostNotificationMessage, type PlatformHostNotification } from './platform/notifications'
@@ -1381,7 +1383,7 @@ if (!hasSingleInstanceLock) {
     let accelerationDownloadRoutes: Pick<AccelerationDevelopmentHost, 'startDownloadRoute' | 'stopDownloadRoute'> | null = null
     // Codex 启动时读中文开关的那一下先试着经星芒服务器代取，走不通才照旧连加速（issue #977，
     // codex-desktop-startup-route.ts）。账号服务建得比这里晚，建好以后才换成真的换票。
-    let issueCodexStartupTicket: () => Promise<NewApiCodexStartupTicket> = () => Promise.reject(new Error('账号服务尚未就绪'))
+    let issueCodexStartupTicket: () => Promise<CodexStartupTicket> = () => Promise.reject(new Error('账号服务尚未就绪'))
     // Windows 上装、卸 Codex 前让手机遥控放开它那份 Codex（#1407 P3-3）。遥控建得比系统服务晚，建好以后换成真的；
     // 在那之前遥控还没起过 Codex，没什么要放开。
     let releaseCodexRemote: (action: CodexRemoteReleaseAction) => Promise<void> = async () => undefined
@@ -1640,7 +1642,7 @@ if (!hasSingleInstanceLock) {
     const pendingUpdateAtLaunch = pendingUpdateStore.read()
     // 撤回名单和分批放量记在本地（#1055），同样在更新服务之前读好：开机那次检查时状态文件
     // 还没读到、或者读不到，也按上次读成功的那份算。
-    const releaseGuardStore = createReleaseGuardStore({ filePath: path.join(managerDataDirectory, 'release-guard.json') })
+    const releaseGuardStore = createReleaseGuardStore({ filePath: path.join(managerDataDirectory, 'release-guard.json'), site: packageSite })
     const releaseGuardAtLaunch = releaseGuardStore.read()
     let pendingUpdateRecord = { ...pendingUpdateAtLaunch }
     // 开机自启时在后台装新版本（见下面打开时装），安装器把它重新拉起的这一次照开机自启
@@ -2154,13 +2156,12 @@ if (!hasSingleInstanceLock) {
       },
     })
     readAccountSiteId = () => accounts.getSiteId()
-    // 只有星芒账号的站有代取服务；历史账号的客户端没有这个方法。票只在主进程里用。
-    issueCodexStartupTicket = async () => {
-      if (accounts.getSiteId() !== 'solov') throw new Error('当前账号没有 Codex 中文启动通道')
-      const issue = accounts.client.issueCodexStartupTicket
-      if (!issue) throw new Error('当前账号没有 Codex 中文启动通道')
-      return issue()
-    }
+    // 星芒站、历史站各有一套代取服务，按当前账号的站去要；票上记着是哪个站发的，通道跟着它走。票只在主进程里用。
+    issueCodexStartupTicket = () => issueCodexStartupTicketFor(accounts.getSiteId(), {
+      star: accounts.client.issueCodexStartupTicket,
+      authorize: (call, rejected) => accounts.withServiceAuthorization(call, rejected),
+      fetch: networkRoutes.codexStartupTicketFetch,
+    })
     const accountService = accounts.client
     // 余额跌破 5 美元、余额到了 $0、花费突然变多这几条提醒由主进程判断（balance-alerts.ts），界面关着时也照样提醒。
     const balanceAlerts = createBalanceAlerts({
@@ -2619,6 +2620,18 @@ if (!hasSingleInstanceLock) {
       sessionPending: () => accounts.restoringAccount() !== null || accounts.stalledAccount() !== null,
     })
     setDesktopBucketObjectAccess(() => installAccountCheck.allowsBucketObjects())
+    // 桶里的安装包改用临时地址下（yoyo 2026-12-13「桶那边也要有凭证」，desktop-bucket-ticket.ts）：按包问教程站上的小服务，
+    // 带当前登录的凭证；服务还没上线时照旧用公开地址，服务说没登录、余额为 $0 时这次不走桶。
+    setDesktopBucketObjectSigner(createDesktopBucketTicketSigner({
+      site: packageSite,
+      accountScope: () => {
+        const state = accountService.getSessionState()
+        return state.authenticated && state.account ? `${accounts.getSiteId()}:${state.account.userId}` : null
+      },
+      authorize: (call, rejected) => accounts.withServiceAuthorization(call, rejected),
+      fetch: downloadFetch,
+      onUnavailable: (reason) => runtimeLog.log('info', 'install', 'desktop-bucket.ticket-unavailable', '没要到存储桶的临时地址，这次照旧用公开地址', { reason }),
+    }))
     if (startupQuiet.active()) {
       runtimeLog.log('info', 'main', 'launch.quiet-started', '开机自动启动，检测和更新稍后再做', { durationMs: loginQuietPeriodMs })
       // 托盘在安静期里先用上次落盘的检测结果（能打开哪些工具），真扫描回来再换掉。
@@ -2663,12 +2676,8 @@ if (!hasSingleInstanceLock) {
     void startupQuiet.whenOver().then(() => systemService.reclaimRetiredToolIntegrations?.()).catch(() => undefined)
     // 卸了星芒再装回来：卸载时收回的做完提醒、防睡和状态栏，按卸载时留下的记录补回。没登录的也补。
     void startupQuiet.whenOver().then(() => systemService.restoreCliHooksRemovedByUninstall?.()).catch(() => undefined)
-    // Claude Desktop 的型号菜单只在客户保存配置那一刻写，账号新上的型号它看不到：开机替他补进去，只加不减、默认的不动，
-    // 它开着就这次不补（external-client-route-service.ts 的 topUpClaudeDesktopModels）。要按当前账号查型号，等登录恢复完；
-    // 再等开机那一阵检测跑完。要联网一个个试，放后台，不等它。
-    void startupQuiet.whenOver().then(() => accountSessionReady).then(() => new Promise<void>((resolve) => {
-      setTimeout(resolve, claudeDesktopModelTopUpStartupDelayMs).unref()
-    })).then(() => systemService.topUpClaudeDesktopModels?.()).catch(() => undefined)
+    // Claude Desktop 的型号菜单只在客户保存配置时试过再写。开机不再替他补新型号：那要拿当前账号的密钥一个个发消息试，
+    // 没人点就扣钱（yoyo 2026-12-14「只停开机那条」）。
     // Claude Desktop 的 Cowork 工作区（约 1.3 GB）国内从它官网下不动：开机检测跑完再等一会儿，替已经装着的从星芒
     // 下载站放好（external-client-route-service.ts 的 seedClaudeDesktopWorkspace）。放过的、盘不够的不下；下载站只给
     // 确认有余额的账号下（yoyo 2026-12-13），所以等登录恢复完再看。

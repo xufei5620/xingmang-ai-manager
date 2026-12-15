@@ -51,6 +51,31 @@ describe('release guard store', () => {
     expect(fs.readFileSync(filePath, 'utf8')).toBe('{"version":1,"badVersions":["0.2.19"],"rollout":null}\n')
   })
 
+  // 历史账号的客户先被自动升到星芒站那套、再换装历史站那套：两套共用这个文件，读到另一站记的那份当没记过，
+  // 不然另一站后来单独放量、撤回过（比本站的新），本站的状态文件就一直被当成旧的不用。
+  it('ignores a record the other package set wrote, and reads its own back', async () => {
+    const filePath = temporaryFile()
+    const xmGuard = { badVersions: ['0.2.27'], rollout: { version: '0.2.28', percent: 100 }, updatedAt: '2026-12-10T02:00:00.000Z' }
+    await createReleaseGuardStore({ filePath, site: 'xm' }).write(xmGuard)
+    expect(createReleaseGuardStore({ filePath, site: 'api' }).read()).toBeNull()
+    expect(createReleaseGuardStore({ filePath, site: 'xm' }).read()).toEqual(xmGuard)
+
+    const apiGuard = { badVersions: [], rollout: { version: '0.2.28', percent: 20 }, updatedAt: '2026-12-09T02:00:00.000Z' }
+    await createReleaseGuardStore({ filePath, site: 'api' }).write(apiGuard)
+    expect(createReleaseGuardStore({ filePath, site: 'api' }).read()).toEqual(apiGuard)
+    expect(createReleaseGuardStore({ filePath, site: 'xm' }).read()).toBeNull()
+  })
+
+  it('treats a record written before there were two package sets as the xm package\'s, and keeps writing that one unchanged', async () => {
+    const filePath = temporaryFile()
+    fs.writeFileSync(filePath, '{"version":1,"badVersions":["0.2.19"],"rollout":null}\n', 'utf8')
+    expect(createReleaseGuardStore({ filePath, site: 'xm' }).read()).toEqual({ badVersions: ['0.2.19'], rollout: null })
+    expect(createReleaseGuardStore({ filePath, site: 'api' }).read()).toBeNull()
+    await createReleaseGuardStore({ filePath, site: 'xm' }).write({ badVersions: ['0.2.19'], rollout: null })
+    expect(fs.readFileSync(filePath, 'utf8')).toBe('{"version":1,"badVersions":["0.2.19"],"rollout":null}\n')
+    expect(parseStoredReleaseGuard('{"version":1,"site":"other","badVersions":[],"rollout":null}', 'xm')).toBeNull()
+  })
+
   it('keeps the later of two writes issued back to back', async () => {
     const filePath = temporaryFile()
     const store = createReleaseGuardStore({ filePath })

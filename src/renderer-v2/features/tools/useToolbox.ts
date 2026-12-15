@@ -172,11 +172,14 @@ export function useToolbox(bridge: XingmangApi | null, enabled: boolean, scope: 
   }, [bridge, scope])
   // Antigravity 两张卡只看本机：程序在不在、写下的设置是不是当前这条线路的。没读到就留着上次的结果，
   // 一次都没读到就不摆这两张卡，不出红条：它们不是首页必须有的东西。
+  // 回的是这一次读到并摆上了没有：首页「重新检测」要等它读完再比（B08），没读到、读到时已经过时的都不比。
   const refreshAntigravity = useCallback(async () => {
-    if (!bridge || currentScope.current !== scope) return
+    if (!bridge || currentScope.current !== scope) return false
     const id = antigravityRequest.begin()
     const status = await createToolsApi(bridge).inspectAntigravity().catch(() => null)
-    if (status && active.current && currentScope.current === scope && id()) setAntigravity(status)
+    if (!status || !active.current || currentScope.current !== scope || !id()) return false
+    setAntigravity(status)
+    return true
   }, [bridge, scope])
   // 装完时主进程顺手回的那一份：比再查一次早，换了账号的就不要了。
   const noteAntigravityStatus = useCallback((status: AntigravityStatus) => {

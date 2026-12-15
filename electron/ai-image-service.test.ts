@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { aiImageKeptInMemoryMessage, aiImageKeptUnsavedMessage, buildImageDownloadFailureLog, chargedAfterStopAssetTag, createAiImageService, type AiImageAssetWriter, type AiImageDownloadFailureLog, type GeneratedAiAsset } from './ai-image-service'
+import { aiImageKeptInMemoryMessage, aiImageKeptUnsavedMessage, buildImageDownloadFailureLog, buildImageDownloadHeldNotice, chargedAfterStopAssetTag, createAiImageService, type AiImageAssetWriter, type AiImageDownloadFailureLog, type GeneratedAiAsset } from './ai-image-service'
 import { aiImageDownloadMessages } from './ai-image-download-messages'
 import { networkFailureMessages } from './network-failure'
 import { relayQuotaFailureMessages } from './relay-quota-failure'
@@ -1237,6 +1237,50 @@ describe('canvas image service after a stop', () => {
     requests[1].resolve(response({ data: [{ b64_json: 'aGVsbG8=' }] }))
     await expect(next).resolves.toHaveLength(1)
     expect(addTag).not.toHaveBeenCalled()
+  })
+
+  // 发版前复查 C4-28：停了以后接着收的那张图没下下来，链接照样记着；只告诉点停止的那个页面，重新下载的图照样打「已停止，但已扣费」。
+  it('keeps the link of a picture that did not download after a stop, tells the page that stopped it, and tags it once downloaded again', async () => {
+    const { fetchImpl, requests } = heldFetch()
+    const { service, assets, addTag, onFinishedAfterStop } = canvasSetup(fetchImpl)
+    const pending = service.generate(4, { requestId: 'chat-image-stopped', group: '图片模型', model: 'gpt-image-2', prompt: '一只猫', expectedUserId: 7 })
+    await vi.waitFor(() => expect(requests).toHaveLength(1))
+    expect(service.cancel(4, 'chat-image-stopped', 7)).toEqual({ canceled: true, mayStillComplete: true })
+    await expect(pending).rejects.toThrow('已停止等待')
+    vi.mocked(assets.storeRemoteUrl).mockRejectedValueOnce(Object.assign(new Error('图片下载超时'), { code: 'AI_IMAGE_DOWNLOAD_FAILED', attempts: 5, host: 'download.example' }))
+
+    requests[0].resolve(response({ data: [{ url: 'https://download.example/a.png' }] }))
+    await vi.waitFor(() => expect(onFinishedAfterStop).toHaveBeenCalledWith({
+      requestId: 'chat-image-stopped', error: aiImageDownloadMessages.failed, downloadHeld: { senderId: 4, userId: 7 },
+    }))
+    expect(service.hasHeldDownload(7, 'chat-image-stopped')).toBe(true)
+    expect(addTag).not.toHaveBeenCalled()
+
+    await expect(service.retryDownload(7, 'chat-image-stopped')).resolves.toEqual([expect.objectContaining({ assetId: 'asset-url' })])
+    expect(addTag).toHaveBeenCalledWith(7, ['asset-url'], chargedAfterStopAssetTag, undefined)
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
+  })
+
+  it('builds the page notice only for a stop whose picture is waiting to be downloaded again', () => {
+    expect(buildImageDownloadHeldNotice({ requestId: 'r1', error: aiImageDownloadMessages.failed, downloadHeld: { senderId: 4, userId: 7 } }))
+      .toEqual({ senderId: 4, event: { requestId: 'r1', type: 'image-download-held' } })
+    expect(buildImageDownloadHeldNotice({ requestId: 'r1', error: aiImageDownloadMessages.failed })).toBeNull()
+    expect(buildImageDownloadHeldNotice({ requestId: 'r1', stored: 1 })).toBeNull()
+  })
+
+  it('never tells the next account about a picture that did not download after an account switch', async () => {
+    const { fetchImpl, requests } = heldFetch()
+    const { service, assets, onFinishedAfterStop } = canvasSetup(fetchImpl)
+    const pending = service.generate(4, { requestId: 'chat-image-switched', group: '图片模型', model: 'gpt-image-2', prompt: '一只猫', expectedUserId: 7 })
+    await vi.waitFor(() => expect(requests).toHaveLength(1))
+    expect(service.cancelUser(7)).toBe(1)
+    await expect(pending).rejects.toThrow('已停止等待')
+    vi.mocked(assets.storeRemoteUrl).mockRejectedValueOnce(Object.assign(new Error('图片下载超时'), { code: 'AI_IMAGE_DOWNLOAD_FAILED', attempts: 5, host: 'download.example' }))
+
+    requests[0].resolve(response({ data: [{ url: 'https://download.example/a.png' }] }))
+    await vi.waitFor(() => expect(onFinishedAfterStop).toHaveBeenCalledWith({ requestId: 'chat-image-switched', error: aiImageDownloadMessages.failed }))
+    // The paying account can still have it downloaded again; only the page is not told.
+    expect(service.hasHeldDownload(7, 'chat-image-switched')).toBe(true)
   })
 })
 

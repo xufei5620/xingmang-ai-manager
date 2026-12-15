@@ -57,7 +57,7 @@ export interface CreateLibrary {
   /** matchedAssetIds：页面这边对得上这几个字的作品（当时写的那句话、对话和视频的名字），主进程再加上它自己记着的。 */
   setSearch(search: string, matchedAssetIds: readonly string[]): void
   loadMore(): void
-  /** 再读一遍第一页：有新作品、删过东西就换成新的，没变就原样不动（已经点开的「加载更多」不收回去）。 */
+  /** 重读已展开的作品，保留分页位置。 */
   refresh(): void
 }
 
@@ -95,37 +95,38 @@ export function useCreateLibrary(bridge: CreateLibraryBridge, active: boolean, f
     ...(filmsRef.current.length ? { filmAssetIds: [...filmsRef.current] } : {}),
     ...(canvasProjectId ? { canvasProjectId } : {}),
   })
-  // replace：换了筛选或搜索，列表整个换掉；不是的话（再读一遍）只在第一页真的变了时才换。
+  // 静默刷新也要覆盖已展开的页。每次只取元数据，按主进程 MAXIMUM_LIBRARY_PAGE_SIZE 分批串行，
+  // 全部读完再替换，避免后页失败或切换筛选时把新旧结果拼在一起。
   const load = (replace: boolean) => {
     const current = latest.begin()
+    const shown = listedRef.current
+    const target = replace ? libraryPageSize : Math.max(libraryPageSize, shown.items.length)
+    const query = input(0)
     setLoadingMore(false)
-    bridge.listAiLibrary(input(0)).then(
-      (page) => {
+    const refresh = async () => {
+      const items = new Map<string, AiLibraryEntry>()
+      for (let offset = 0; offset < target;) {
+        const page = await bridge.listAiLibrary({ ...query, offset, limit: Math.min(60, target - offset) })
         if (!current()) return
+        for (const item of page.items) items.set(item.assetId, item)
+        offset += page.items.length
+        if (page.hasMore && page.items.length && offset < target) continue
         setCounts(page.counts)
         setStatus('ready')
-        const shown = listedRef.current
-        const unchanged = !replace
-          && shown.total === page.total
-          && shown.items.length >= page.items.length
-          && page.items.every((item, index) => {
-            const previous = shown.items[index]
-            return previous?.assetId === item.assetId
-              && previous?.name === item.name
-              && previous?.prompt === item.prompt
-              && previous?.canvas?.projectId === item.canvas?.projectId
-              && previous?.canvas?.projectName === item.canvas?.projectName
-              && previous?.canvas?.used === item.canvas?.used
-          })
-        if (!unchanged) setListed({ items: page.items, total: page.total, hasMore: page.hasMore })
-      },
-      () => {
-        if (!current()) return
-        // 换了筛选没读出来：不能拿上一类的东西充数。再读一遍没读出来：留着已经列出来的。
-        if (replace) setListed(nothingListed)
-        setStatus((previous) => replace || previous !== 'ready' ? 'unreadable' : previous)
-      },
-    )
+        const loaded = [...items.values()]
+        if (replace || shown.total !== page.total || shown.hasMore !== page.hasMore || loaded.length !== shown.items.length
+          || !loaded.every((item, index) => sameWork(shown.items[index], item))) {
+          setListed({ items: loaded, total: page.total, hasMore: page.hasMore })
+        }
+        return
+      }
+    }
+    void refresh().catch(() => {
+      if (!current()) return
+      // 换了筛选没读出来：不能拿上一类的东西充数。再读一遍没读出来：留着已经列出来的。
+      if (replace) setListed(nothingListed)
+      setStatus((previous) => replace || previous !== 'ready' ? 'unreadable' : previous)
+    })
   }
   const loadRef = useRef(load)
   loadRef.current = load
@@ -181,6 +182,14 @@ export function useCreateLibrary(bridge: CreateLibraryBridge, active: boolean, f
     loadMore,
     refresh: () => loadRef.current(false),
   }
+}
+
+function sameWork(left: AiLibraryEntry, right: AiLibraryEntry): boolean {
+  return left.assetId === right.assetId && left.name === right.name && left.prompt === right.prompt
+    && left.mediaType === right.mediaType && left.createdAt === right.createdAt
+    && left.fileName === right.fileName && left.mimeType === right.mimeType
+    && left.canvas?.projectId === right.canvas?.projectId && left.canvas?.projectName === right.canvas?.projectName
+    && left.canvas?.used === right.canvas?.used
 }
 
 function sameIds(left: readonly string[], right: readonly string[]): boolean {

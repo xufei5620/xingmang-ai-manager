@@ -73,6 +73,17 @@ describe('home rescan fingerprint', () => {
     expect(rescanFingerprint(snapshot(), [{ ...pending, model: 'fixture-desktop-model' }])).not.toBe(before)
   })
 
+  it('includes both Antigravity cards and their shared source when comparing scans', () => {
+    const status = { supported: true, cliInstalled: false, desktopInstalled: false, configured: false }
+    const before = rescanFingerprint(snapshot(), [], status)
+    expect(rescanFingerprint(snapshot(), [], { ...status })).toBe(before)
+    for (const change of [{ cliInstalled: true }, { desktopInstalled: true }, { configured: true }, { official: true }] as const) {
+      expect(rescanFingerprint(snapshot(), [], { ...status, ...change })).not.toBe(before)
+    }
+    // 这台电脑不摆这两张卡（Linux）：读没读到都一样。
+    expect(rescanFingerprint(snapshot(), [], { ...status, supported: false })).toBe(rescanFingerprint(snapshot(), []))
+  })
+
   it('notices a tool whose configured model changed', () => {
     const changed = snapshot()
     const before = rescanFingerprint(changed, [])

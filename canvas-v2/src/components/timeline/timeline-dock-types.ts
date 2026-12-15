@@ -1,5 +1,6 @@
 // 底部时间轴坞与 AI 导演栏共享类型与纯逻辑辅助（ES2022 兼容，零网络依赖，零 React 依赖）。
 // 所有持久化序列结构直接复用 model.ts 中的全局契约 1 单一真源，零重复定义。
+import type { CompositionEncoding } from '../../timeline/composition-codecs'
 import type {
   PersistedTimelineAudioClip,
   PersistedTimelineClip,
@@ -41,6 +42,7 @@ export type TimelineSelection =
 
 export interface TimelineTakeOption {
   takeId: string
+  mediaKind?: 'video' | 'image'
   label: string
   assetId?: string
   localUrl?: string
@@ -58,6 +60,7 @@ export interface TimelineClipGap {
 
 export interface TimelinePoolItem {
   nodeId: string
+  takeId?: string
   label: string
   mediaKind: 'video' | 'image'
   assetId?: string
@@ -107,8 +110,15 @@ export function parseTimelinePlaybackState(serialized: string): TimelinePlayback
   }
 }
 
+/** Customers see no codec names. Only combinations with limited playback support get a notice. */
+export function timelineEncodingNotice({ video, audio }: CompositionEncoding): string | undefined {
+  return video !== 'avc' || audio === 'opus' ? '这台电脑生成的视频格式较新，部分播放器或平台可能无法播放。' : undefined
+}
+
 export interface TimelineExportState {
-  status: 'idle' | 'exporting' | 'succeeded' | 'failed'
+  encoding?: CompositionEncoding
+  status: 'idle' | 'exporting' | 'succeeded' | 'original-saved' | 'failed'
+  finalizing?: boolean
   progress?: number
   stageLabel?: string
   exportedAssetId?: string
@@ -148,7 +158,9 @@ export const timelineShortcutLegend: readonly TimelineShortcutEntry[] = [
   { keys: 'J / K / L', label: '倒放 / 停 / 倍速播放' },
   { keys: '← / →', label: '上一帧 / 下一帧（Shift + 10 帧）' },
   { keys: 'V / C / S', label: '选择 / 切刀 / 滑移工具' },
-  { keys: 'Tab', label: '切换时间轴视图（极简 / 共屏 / 全屏）' },
+  { keys: 'Tab', label: '标尺聚焦时切换视图' },
+  { keys: 'Alt + 拖动', label: '临时关闭吸附' },
+  { keys: 'Esc', label: '取消拖动或收起面板' },
   { keys: 'Delete', label: '移除选中片段' },
   { keys: 'Ctrl + Z', label: '撤销（Ctrl+Shift+Z 重做）' },
   { keys: '?', label: '展开 / 关闭快捷键速查' },
@@ -191,10 +203,15 @@ export function formatCanvasDateTime(value: string | number | Date | undefined):
   return date.toLocaleString('zh-CN', { hour12: false })
 }
 
+function frameNumber(seconds: number, fps: number) {
+  // Stored time is rounded to milliseconds. A frame at 1.958333 s may be saved as 1.958 s.
+  return Math.floor((seconds + 0.0005) * fps + 1e-6)
+}
+
 export function formatTimecode(seconds: number, fps = 30): string {
   const safeFps = Number.isFinite(fps) && fps >= 1 ? Math.round(fps) : 30
   const clamped = Number.isFinite(seconds) && seconds > 0 ? seconds : 0
-  const totalFrames = Math.floor(clamped * safeFps + 1e-6)
+  const totalFrames = frameNumber(clamped, safeFps)
   const frames = totalFrames % safeFps
   const totalSeconds = Math.floor(totalFrames / safeFps)
   const secs = totalSeconds % 60
@@ -298,12 +315,12 @@ export function resolveActiveClipAtTime(
 ): PersistedTimelineClip | null {
   if (!sequence || sequence.clips.length === 0) return null
   const t = Math.max(0, timeSeconds)
+  let last: PersistedTimelineClip | undefined
   for (const clip of sequence.clips) {
     if (t >= clip.startSeconds && t < clip.startSeconds + clip.durationSeconds) return clip
+    if (!last || clip.startSeconds >= last.startSeconds) last = clip
   }
-  // 落到最末尾时显示最后一个镜头，便于审片定格。
-  const sorted = [...sequence.clips].sort((left, right) => left.startSeconds - right.startSeconds)
-  const last = sorted[sorted.length - 1]
+  // Hold the last frame at the end. Gaps need no per-frame sort.
   if (last && t >= last.startSeconds && t <= last.startSeconds + last.durationSeconds + 0.05) return last
   return null
 }
@@ -482,7 +499,7 @@ export function createLocalTimelinePlaybackController(
     stepFrame(deltaFrames, fps) {
       const safeFps = fps >= 1 ? fps : 30
       this.pause()
-      this.seek(timeSeconds + deltaFrames / safeFps)
+      this.seek((frameNumber(timeSeconds, safeFps) + deltaFrames) / safeFps)
     },
     setRate(rate) {
       if (!Number.isFinite(rate) || rate === 0) return
@@ -584,7 +601,7 @@ export function adaptPlaybackStoreToController(store: PlaybackStore): TimelinePl
     stepFrame(deltaFrames, fps) {
       const safeFps = fps >= 1 ? fps : 30
       store.pause()
-      store.step(deltaFrames / safeFps)
+      store.seek((frameNumber(store.getTime(), safeFps) + deltaFrames) / safeFps)
     },
     setRate(rate) {
       store.setRate(rate)

@@ -1,4 +1,4 @@
-import type { CanvasImageDownloadRetryResult, CanvasRunRecord } from '../host'
+import type { CanvasImageDownloadRetryResult, CanvasRunDownloadHeldEvent, CanvasRunRecord } from '../host'
 
 /**
  * 「重新下载」（桌面 0.2.25，yoyo 2026-12-01 回「重下按钮改」）：出图扣过费、照链接没下下来的节点，宿主在读出的
@@ -18,7 +18,8 @@ export const downloadRecoveryNote = '图片仍可重新下载，不会再次产�
 export const downloadRecoveredNotice = '图片已重新下载，并已保存到素材库'
 
 /**
- * 一条运行记录投影到节点上以后，哪些节点能重新下载。还在跑的运行、输入已经变了的节点都不算：
+ * 一条运行记录投影到节点上以后，哪些节点能重新下载。失败的节点当场就可能有；停止的节点是停止后宿主接着收的那张
+ * 没下下来（C4-28，宿主另推 run-download-held 叫画布再读一次）。还在跑的运行、输入已经变了的节点都不算：
  * 补回来的是当时那组输入出的图。同一次运行已经记着的（正在下、说过一句话）原样留着，换了运行的重新记。
  */
 export function withRunDownloadRecoveries(
@@ -28,7 +29,7 @@ export function withRunDownloadRecoveries(
 ): ReadonlyMap<string, CanvasDownloadRecovery> {
   let next: Map<string, CanvasDownloadRecovery> | null = null
   for (const node of record.nodes) {
-    const offered = record.status !== 'running' && node.state === 'failed' && node.recoverableDownload === true && matchingNodeIds.has(node.nodeId)
+    const offered = record.status !== 'running' && (node.state === 'failed' || node.state === 'cancelled') && node.recoverableDownload === true && matchingNodeIds.has(node.nodeId)
     const existing = current.get(node.nodeId)
     if (offered ? existing?.runId === record.runId : !existing) continue
     next ??= new Map(current)
@@ -67,4 +68,14 @@ export function readDownloadRetryResult(value: unknown): CanvasImageDownloadRetr
 /** 只投影这一个节点：同一次运行的别的节点（被它连累跳过的下游）留给客户自己再运行。 */
 export function singleNodeRunRecord(record: CanvasRunRecord, nodeId: string): CanvasRunRecord {
   return { ...record, nodes: record.nodes.filter((node) => node.nodeId === nodeId) }
+}
+
+/** 宿主推来的 run-download-held，跟别的宿主回答一样先认形状；不是它或形状不对时为 null。 */
+export function parseRunDownloadHeldEvent(value: unknown): Pick<CanvasRunDownloadHeldEvent, 'runId' | 'nodeId'> | null {
+  if (!value || typeof value !== 'object') return null
+  const event = value as { type?: unknown; version?: unknown; runId?: unknown; nodeId?: unknown }
+  if (event.type !== 'run-download-held' || event.version !== 1) return null
+  if (typeof event.runId !== 'string' || !event.runId || event.runId.length > 256) return null
+  if (typeof event.nodeId !== 'string' || !event.nodeId || event.nodeId.length > 256) return null
+  return { runId: event.runId, nodeId: event.nodeId }
 }

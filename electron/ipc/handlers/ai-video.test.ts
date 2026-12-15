@@ -66,7 +66,7 @@ function sampleWav(): Buffer {
   return bytes
 }
 
-function fakeSender(id: number): { sender: WebContents; destroy: () => void } {
+function fakeSender(id: number): { sender: WebContents; destroy: () => void; emit: (event: string) => void } {
   const emitter = new EventEmitter()
   let destroyed = false
   const sender = Object.assign(emitter, {
@@ -78,6 +78,9 @@ function fakeSender(id: number): { sender: WebContents; destroy: () => void } {
     destroy: () => {
       destroyed = true
       emitter.emit('destroyed')
+    },
+    emit: (event) => {
+      emitter.emit(event)
     },
   }
 }
@@ -311,5 +314,39 @@ describe('ai-video streaming IPC handlers', () => {
       expect(handlers.activeSessionCount(22)).toBe(0)
       expect(listAllFiles(path.join(root, 'videos', 'user-7'))).toEqual([])
     })
+  })
+
+  // 合成到一半界面崩了自动重载、或客户点「重新加载」：窗口还是那个，新页面已经不知道这几次导出了。
+  // 不收掉的话，漏两次后这个窗口再合成就一直报「同时进行的视频导出任务过多」，只能重启星芒。
+  it.each(['did-navigate', 'render-process-gone'])('aborts the sessions a page left behind on %s and lets the new page export again', async (event) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-ipc-video-reload-'))
+    roots.push(root)
+    const videoStore = new AiVideoAssetStore({ outputRoot: path.join(root, 'videos') })
+    const audioStore = new AiAudioAssetStore({ outputRoot: path.join(root, 'audio') })
+    const handlers = createAiVideoStreamingHandlers({
+      currentUserId: () => 7,
+      videoAssets: () => videoStore,
+      videoStoreOf: async () => videoStore,
+      audioAssets: () => audioStore,
+    })
+    const page = fakeSender(33)
+    const other = fakeSender(44)
+    const kept = await handlers.beginExport({ sender: other.sender })
+    for (let index = 0; index < maximumActiveExportSessionsPerSender; index += 1) {
+      const started = await handlers.beginExport({ sender: page.sender })
+      await handlers.writeExportChunk({ sender: page.sender }, { sessionId: started.sessionId, position: 0, bytes: Buffer.from('partial-012345') })
+    }
+    await expect(handlers.beginExport({ sender: page.sender })).rejects.toThrow('同时进行的视频导出任务过多')
+
+    // The sessions are dropped before the cleanup awaits anything, so the count is checked right away.
+    page.emit(event)
+    expect(handlers.activeSessionCount(33)).toBe(0)
+    expect(handlers.activeSessionCount(44)).toBe(1)
+    const again = await handlers.beginExport({ sender: page.sender })
+    expect(handlers.activeSessionCount(33)).toBe(1)
+    await handlers.abortExport({ sender: page.sender }, again.sessionId)
+    await handlers.abortExport({ sender: other.sender }, kept.sessionId)
+    // The left-behind temp files are unlinked in the background; give a slow Windows runner room (R16).
+    await vi.waitFor(() => expect(listAllFiles(path.join(root, 'videos', 'user-7'))).toEqual([]), { timeout: 10_000 })
   })
 })

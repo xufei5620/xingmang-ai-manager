@@ -63,6 +63,8 @@ export interface VideoPaneHeaderProps {
   canOpenInCanvas: boolean
   openingInCanvas: boolean
   removeDisabled: boolean
+  /** 这一条正在编写分镜、生成或合成：转进工坊会带走还没出来的空镜头（C4-12），按钮灰着。 */
+  openInCanvasDisabled?: boolean
   /** 还没填想法的新视频：没有可改的名字，也没有要删的东西，两个按钮灰着。 */
   blankDraft?: boolean
   onBack: () => void
@@ -72,9 +74,9 @@ export interface VideoPaneHeaderProps {
 }
 
 /** 视频项目顶栏：提供无损转入统一创作工坊的轻量入口，同时保留原视频工作台重命名与删除控制（5A 兜底）。 */
-export function VideoPaneHeader({ name, headerLeading, canOpenInCanvas, openingInCanvas, removeDisabled, blankDraft = false, onBack, onOpenInCanvas, onRename, onRemove }: VideoPaneHeaderProps) {
+export function VideoPaneHeader({ name, headerLeading, canOpenInCanvas, openingInCanvas, removeDisabled, openInCanvasDisabled = false, blankDraft = false, onBack, onOpenInCanvas, onRename, onRemove }: VideoPaneHeaderProps) {
   return <header className="chat-bar">{headerLeading}<span className="chat-bar-back"><Button icon={ArrowLeft} variant="ghost" size="sm" aria-label="返回创作起始页" title="返回创作起始页" onClick={onBack} testId="create-video-back">返回创作</Button></span><span className="chat-bar-badge"><Pill tone="neutral">视频</Pill></span><strong title={name} data-testid="create-video-name">{name}</strong><div className="chat-bar-actions">
-    {canOpenInCanvas && <Button icon={InfinityIcon} variant="ghost" size="sm" loading={openingInCanvas} title="无损转入创作工坊继续剪辑与创作，原视频工程保持不变" onClick={onOpenInCanvas} testId="create-video-open-canvas">在创作工坊中打开</Button>}
+    {canOpenInCanvas && <Button icon={InfinityIcon} variant="ghost" size="sm" loading={openingInCanvas} title={openInCanvasDisabled ? '视频正在生成或合成，完成后可在创作工坊中打开' : '无损转入创作工坊继续剪辑与创作，原视频工程保持不变'} disabled={openInCanvasDisabled} onClick={() => { if (!openInCanvasDisabled) onOpenInCanvas() }} testId="create-video-open-canvas">在创作工坊中打开</Button>}
     <Button icon={Pencil} variant="ghost" size="sm" aria-label="重命名" title={blankDraft ? '填写想法后可重命名' : '重命名'} disabled={blankDraft} onClick={() => { if (!blankDraft) onRename() }} testId="create-video-rename" />
     <Button icon={Trash2} variant="ghost" size="sm" aria-label="删除此视频" title={blankDraft ? '尚未保存的新视频无需删除' : removeDisabled ? '视频正在处理中，暂不可删除' : '删除此视频'} disabled={removeDisabled || blankDraft} onClick={() => { if (!blankDraft) onRemove() }} testId="create-video-remove" />
   </div></header>
@@ -146,8 +148,8 @@ interface CanvasProjects {
 function useCanvasProjects(bridge: Pick<XingmangApi, 'listCanvasProjects'>, active: boolean) {
   const latest = useLatestRequest()
   const [state, setState] = useState<CanvasProjects>({ status: 'loading', projects: [] })
-  // 回的是这一次读到、已经记下的清单；被更新的一次读顶掉了、或者没读出来，回 null。
-  const refresh = (): Promise<CanvasProjectListEntry[] | null> => {
+  // 读一遍：回这一次读到、已经记下的清单；没读出来回 'failed'；被更新的一次读顶掉了回 null。
+  const read = (): Promise<CanvasProjectListEntry[] | 'failed' | null> => {
     const current = latest.begin()
     return bridge.listCanvasProjects().then(
       (projects) => {
@@ -156,11 +158,14 @@ function useCanvasProjects(bridge: Pick<XingmangApi, 'listCanvasProjects'>, acti
         return projects
       },
       () => {
-        if (current()) setState((previous) => previous.status === 'ready' ? previous : { status: 'unreadable', projects: [] })
-        return null
+        if (!current()) return null
+        setState((previous) => previous.status === 'ready' ? previous : { status: 'unreadable', projects: [] })
+        return 'failed'
       },
     )
   }
+  // 回的是这一次读到、已经记下的清单；被更新的一次读顶掉了、或者没读出来，回 null。
+  const refresh = (): Promise<CanvasProjectListEntry[] | null> => read().then((outcome) => outcome === 'failed' ? null : outcome)
   const refreshRef = useRef(refresh)
   refreshRef.current = refresh
   useEffect(() => {
@@ -170,7 +175,7 @@ function useCanvasProjects(bridge: Pick<XingmangApi, 'listCanvasProjects'>, acti
     window.addEventListener('focus', onFocus)
     return () => window.removeEventListener('focus', onFocus)
   }, [active, bridge])
-  return { ...state, refresh }
+  return { ...state, refresh, read }
 }
 
 function CreateScope({ bridge, accountScope, active = true, site, videoAccess, openVideo, onVideoOpened, openLibrary, onLibraryOpened, onOpenCanvas, onOpenCanvasProject, ...chat }: CreatePageProps) {
@@ -338,8 +343,9 @@ function CreateScope({ bridge, accountScope, active = true, site, videoAccess, o
   // 「添加到画布」（融合第 5 步 + Phase 4 多媒体统一入口）：把图片、视频或音频抄一份进选的画布项目的素材库，
   // null 是先新建一个项目。抄在主进程，这里只交媒体类型、素材编号和选的项目。前一次还没回来就不接第二次：
   // 连点两下「新建画布项目」不该建出两个。成了、没成都重读一遍项目清单：新建的要出现在左边，刚被归档、删掉的要从菜单里拿掉。
+  // 不接的那一次说一句（C4-31「添加排队提示」，yoyo 12-14「这些都要放进0.2.27」）：以前点了什么反应都没有，像是坏了。
   const addMediaToCanvas = (projectId: string | null, assetId: string, mediaType: CanvasIntakeMediaType, description: string) => {
-    if (addingToCanvas.current) return
+    if (addingToCanvas.current) { toast.show('上一项正在添加到画布，请稍候再试。', 'warn'); return }
     addingToCanvas.current = true
     const ticket = owner.capture()
     submitCanvasMediaIntake(bridge, projectId, assetId, mediaType, description).then((result) => {
@@ -353,20 +359,34 @@ function CreateScope({ bridge, accountScope, active = true, site, videoAccess, o
   const addImageToCanvas = (projectId: string | null, assetId: string, description: string) => addMediaToCanvas(projectId, assetId, 'image', description)
   // 「在创作工坊中打开」（Phase 4 决策 5A）：先将当前视频改动落盘，再交主进程无损转存并在独立创作工坊窗口打开；
   // 原视频工作台工程与本地存储保持原样，不删不改，确保随时可回原表单页继续操作。
+  // 转过一次的再点就打开转过去的那一份（C4-13「工坊开旧份」，yoyo 12-14「第四块字全按推荐」）：以前每点一次都新建一份同名副本，
+  // 在工坊里刚改的像是没了。那一份归档、删掉了才再转一份；先重读一遍清单，它可能刚在画布窗口里归档、删掉。
   const openVideoInCanvas = (id: string) => {
     const opener = videoToCanvasBridge.openVideoProjectInCanvas
-    if (!opener || openingVideoInCanvasRef.current) return
+    // 还在编写分镜、出片或合成的不转（C4-12）：没出来的镜头只带着请求号过去，工坊不会去取，那几格是空的，片子出完只回这边。
+    if (!opener || openingVideoInCanvasRef.current || session.isBusy(id)) return
     const initial = library.get(id)
     if (!initial) return
     openingVideoInCanvasRef.current = true
     setOpeningVideoInCanvas(id)
     const ticket = owner.capture()
-    void library.flush().then(() => {
+    void library.flush().then(async () => {
       if (!ticket()) return null
       const latest = library.get(id) ?? initial
+      const linked = latest.canvasProjectId
+      if (linked) {
+        const listed = await canvas.refresh()
+        if (!ticket()) return null
+        if ((listed ?? canvasProjectsRef.current).some((entry) => entry.id === linked)) {
+          await onOpenCanvasProject(linked)
+          if (ticket()) void canvas.refresh()
+          return null
+        }
+      }
       return opener({ projectKey: latest.id, name: videoStudioItemName(latest), project: latest.project })
     }).then((result) => {
       if (!ticket() || !result) return
+      library.rememberCanvasProject(id, result.projectId)
       void canvas.refresh()
       if (!result.opened) toast.show(videoToCanvasNotOpenedMessage(result.projectName), 'ok')
     }, (reason) => {
@@ -474,6 +494,7 @@ function CreateScope({ bridge, accountScope, active = true, site, videoAccess, o
         canOpenInCanvas={canOpenVideoInCanvas && !openItemBlankDraft}
         openingInCanvas={openingVideoInCanvas === openItem.id}
         removeDisabled={session.busyIds.has(openItem.id)}
+        openInCanvasDisabled={session.busyIds.has(openItem.id)}
         blankDraft={openItemBlankDraft}
         onBack={onBack ?? leave}
         onOpenInCanvas={() => openVideoInCanvas(openItem.id)}
@@ -503,7 +524,11 @@ function CreateScope({ bridge, accountScope, active = true, site, videoAccess, o
   }
 
   // 「画布项目读取失败」后面的「重新读取」（创作页深查第 5 条，yoyo 2026-12-09 同意「画布重读按钮」）：以前只有切走再切回窗口才会再读，客户不知道。
-  const rereadCanvasProjects = () => { void canvas.refresh() }
+  // 点了还是没读出来说一句（C4-32「重读失败提示」，yoyo 12-14「这些都要放进0.2.27」）：以前界面没反应，像是没点上。
+  const rereadCanvasProjects = () => {
+    const ticket = owner.capture()
+    void canvas.read().then((outcome) => { if (ticket() && outcome === 'failed') toast.show('画布项目仍无法读取，请稍后重试。', 'bad') })
+  }
 
   const create: ChatPageCreate = {
     items: stableItems,

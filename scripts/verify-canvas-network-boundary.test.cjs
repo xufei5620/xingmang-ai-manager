@@ -12,7 +12,7 @@ const test = require('node:test')
 // canvas-v2/shared/，两处一起扫。
 
 const projectRoot = path.resolve(__dirname, '..')
-const sourceRoots = ['canvas-v2/src', 'canvas-v2/shared']
+const sourceRoots = ['canvas-v2/src', 'canvas-v2/shared', 'src/renderer-v2/features/video-studio/canvas-timeline']
 const siteApiPath = /\/api\//g
 const networkPrimitives = {
   fetch: /\bfetch\s*\(/g,

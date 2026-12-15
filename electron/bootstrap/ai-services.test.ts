@@ -206,13 +206,13 @@ describe('realm businesses', () => {
 // createRealmBusinesses needs a signed-in account to resolve an image key, so
 // which image service finishes a paid picture after a stop is read from source.
 describe('image services that finish a paid picture after a stop', () => {
-  function imageServiceOptions(name: string): ts.ObjectLiteralExpression {
+  function imageServiceOptions(name: string, factory = 'createAiImageService'): ts.ObjectLiteralExpression {
     const file = path.join(__dirname, 'ai-services.ts')
     const source = ts.createSourceFile(file, fs.readFileSync(file, 'utf8'), ts.ScriptTarget.Latest, true)
     let found: ts.ObjectLiteralExpression | undefined
     function visit(node: ts.Node): void {
       if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === name && node.initializer
-        && ts.isCallExpression(node.initializer) && node.initializer.expression.getText() === 'createAiImageService') {
+        && ts.isCallExpression(node.initializer) && node.initializer.expression.getText() === factory) {
         const [options] = node.initializer.arguments
         if (options && ts.isObjectLiteralExpression(options)) found = options
       }
@@ -236,5 +236,13 @@ describe('image services that finish a paid picture after a stop', () => {
       const assets = property(options, 'assets')
       expect(assets && ts.isPropertyAssignment(assets) && ts.isObjectLiteralExpression(assets.initializer) ? property(assets.initializer, 'addTag') : undefined, name).toBeDefined()
     }
+  })
+
+  it('goes on to fetch a paid clip after a stop only for the canvas, whose close prompt says so (C4-09)', () => {
+    const canvas = imageServiceOptions('videoService', 'createAiVideoService')
+    const finish = property(canvas, 'finishDispatchedAfterStop')
+    expect(finish && ts.isPropertyAssignment(finish) ? finish.initializer.kind : undefined).toBe(ts.SyntaxKind.TrueKeyword)
+    expect(property(canvas, 'onFinishedAfterStop')).toBeDefined()
+    expect(property(imageServiceOptions('chatVideoService', 'createAiVideoService'), 'finishDispatchedAfterStop')).toBeUndefined()
   })
 })

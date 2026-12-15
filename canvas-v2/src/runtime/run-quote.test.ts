@@ -66,6 +66,6 @@ describe('canvas run quote', () => {
     expect(canvasRunQuoteText({ state: 'ready', quote: buildCanvasRunQuote({ items: [item({ model: 'nano-banana-2' })] }, snapshot)! })).toBe('预计约 $0.04（估算）')
     expect(canvasRunQuoteText({ state: 'ready', quote: buildCanvasRunQuote({ items: [item({ model: 'cheap' })] }, snapshot)! })).toBe('预计不到 $0.01')
     expect(canvasRunQuoteText({ state: 'ready', quote: { estimateUsd: 0, pricedRequests: 1, unknownRequests: 0, approximate: false } })).toBe('预计约 $0.00')
-    expect(canvasRunQuoteText({ state: 'loading' })).toBe('正在算预计多少钱')
+    expect(canvasRunQuoteText({ state: 'loading' })).toBe('正在计算预计费用')
   })
 })

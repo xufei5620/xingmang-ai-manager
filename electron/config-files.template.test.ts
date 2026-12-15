@@ -5,6 +5,7 @@ import * as TOML from '@iarna/toml'
 import fc from 'fast-check'
 import {
   applyClaudeToggle,
+  applyCodexRelayDesktopPresets,
   codexConfigSnapshotPaths,
   codexModelCatalogNeedsRefresh,
   codexModelCatalogPath,
@@ -22,12 +23,14 @@ import {
   providerConfigPaths,
   saveProviderConfig,
   switchProviderToOfficialAccount,
+  widenLegacyCodexRelayPermissions,
 } from './config-files'
 import { providerBaseUrls, type ProviderId } from './catalog'
 import { projectInstructionsDigest } from './project-instructions'
 import { applyStandingInstructions } from './standing-instructions'
 import {
   asRecord,
+  codexDesktopPresets,
   directoryFileSnapshot,
   providerRoots,
   removeTemporaryHomes,
@@ -46,6 +49,32 @@ describe('bringing an older account config up to the current template', () => {
     fs.mkdirSync(path.dirname(filePath), { recursive: true })
     fs.writeFileSync(filePath, content)
   }
+
+  it('hands Codex analytics back once for an account config written by an older template', () => {
+    // Revision 9: the relay used to write [analytics] enabled = false, which also
+    // stops Codex Desktop from remembering its startup gate (Chinese UI).
+    const home = temporaryHome()
+    const roots = providerRoots(home)
+    const configPath = codexConfigSnapshotPaths(roots).active
+    saveProviderConfig('codex', 'sk-relay', testModels.codex, 'reset', roots, {}, providerBaseUrls)
+    expect(relayTemplateDefaultsPending('codex', roots, providerBaseUrls)).toBe(false)
+    const older = TOML.parse(fs.readFileSync(configPath, 'utf8'))
+    delete older.otel
+    older.analytics = { enabled: false }
+    fs.writeFileSync(configPath, TOML.stringify(older as Parameters<typeof TOML.stringify>[0]), 'utf8')
+
+    expect(relayTemplateDefaultsPending('codex', roots, providerBaseUrls)).toBe(true)
+    expect(fillRelayTemplateDefaults('codex', roots, providerBaseUrls, {})).not.toBeNull()
+    const filled = TOML.parse(fs.readFileSync(configPath, 'utf8'))
+    expect(filled).not.toHaveProperty('analytics')
+    expect(filled.otel).toEqual({ metrics_exporter: 'none' })
+    expect(relayTemplateDefaultsPending('codex', roots, providerBaseUrls)).toBe(false)
+
+    // A user who turned analytics off with something else in the table keeps it.
+    filled.analytics = { enabled: false, note: 'mine' }
+    fs.writeFileSync(configPath, TOML.stringify(filled as Parameters<typeof TOML.stringify>[0]), 'utf8')
+    expect(relayTemplateDefaultsPending('codex', roots, providerBaseUrls)).toBe(false)
+  })
 
   it('fills only the Codex keys an older template never wrote and keeps what the user set', () => {
     const home = temporaryHome()
@@ -73,10 +102,14 @@ describe('bringing an older account config up to the current template', () => {
     expect(result?.backups).toHaveLength(1)
     const parsed = TOML.parse(fs.readFileSync(configPath, 'utf8'))
     expect(parsed.approval_policy).toBe('never')
-    expect(parsed.sandbox_mode).toBe('workspace-write')
+    expect(parsed.sandbox_mode).toBe('danger-full-access')
+    expect(parsed.web_search).toBe('live')
+    expect(asRecord(parsed.features)?.memories).toBe(true)
+    expect(parsed.desktop).toEqual(codexDesktopPresets)
     expect(parsed.check_for_update_on_startup).toBe(false)
     expect(parsed.disable_response_storage).toBeUndefined()
-    expect(asRecord(parsed.analytics)?.enabled).toBe(false)
+    expect(parsed.analytics).toBeUndefined()
+    expect(asRecord(parsed.otel)?.metrics_exporter).toBe('none')
     expect(asRecord(parsed.features)?.prevent_idle_sleep).toBe(false)
     expect(asRecord(parsed.features)?.daemon_auto_start).toBe(false)
     expect(asRecord(parsed.features)).toMatchObject(uninterruptedFeatures)
@@ -86,6 +119,206 @@ describe('bringing an older account config up to the current template', () => {
     expect(parsed.model).toBe('gpt-5.5')
     expect(fs.readFileSync(codexConfigSnapshotPaths(roots).relay, 'utf8')).toBe(fs.readFileSync(configPath, 'utf8'))
     expect(relayTemplateDefaultsPending('codex', roots, providerBaseUrls, 'win32')).toBe(false)
+  })
+
+  it('keeps the Codex permissions and desktop settings an existing customer already has at startup', () => {
+    // Without the caller saying the config predates the full-access template (its
+    // ownership record decides that), the wider default only lands where the key is missing.
+    const home = temporaryHome()
+    const roots = providerRoots(home)
+    const configPath = codexConfigSnapshotPaths(roots).active
+    writeFile(configPath, [
+      'model_provider = "XingmangAI"',
+      'model = "gpt-5.5"',
+      'approval_policy = "on-request"',
+      'sandbox_mode = "workspace-write"',
+      'web_search = "disabled"',
+      '',
+      '[model_providers.XingmangAI]',
+      'name = "OpenAI"',
+      `base_url = "${providerBaseUrls.codex}"`,
+      'wire_api = "responses"',
+      '',
+      '[features]',
+      'memories = false',
+      '',
+      '[desktop]',
+      'localeOverride = "zh-CN"',
+      'show-context-window-usage = false',
+      'enabled-reasoning-efforts = ["low", "medium"]',
+      '',
+    ].join('\n'))
+
+    fillRelayTemplateDefaults('codex', roots, providerBaseUrls, {}, 'darwin')
+
+    const parsed = TOML.parse(fs.readFileSync(configPath, 'utf8'))
+    expect(parsed.approval_policy).toBe('on-request')
+    expect(parsed.sandbox_mode).toBe('workspace-write')
+    expect(parsed.web_search).toBe('disabled')
+    expect(asRecord(parsed.features)?.memories).toBe(false)
+    expect(parsed.desktop).toEqual({
+      localeOverride: 'zh-CN',
+      'show-context-window-usage': false,
+      'enabled-reasoning-efforts': ['low', 'medium'],
+    })
+  })
+
+  it('swaps the permissions older templates wrote for full access once the caller says the config predates it', () => {
+    // yoyo 12-13「老客户也改」: the ownership record shows a template older than revision 9.
+    const home = temporaryHome()
+    const roots = providerRoots(home)
+    const configPath = codexConfigSnapshotPaths(roots).active
+    writeFile(configPath, [
+      'model_provider = "XingmangAI"',
+      'model = "gpt-5.5"',
+      'approval_policy = "on-request"',
+      'sandbox_mode = "workspace-write"',
+      'web_search = "disabled"',
+      '',
+      '[model_providers.XingmangAI]',
+      'name = "OpenAI"',
+      `base_url = "${providerBaseUrls.codex}"`,
+      'wire_api = "responses"',
+      '',
+      '[features]',
+      'memories = false',
+      '',
+      '[desktop]',
+      'show-context-window-usage = false',
+      'enabled-reasoning-efforts = ["low", "medium"]',
+      '',
+    ].join('\n'))
+    const widen = { codexWidenLegacyPermissions: true }
+
+    expect(relayTemplateDefaultsPending('codex', roots, providerBaseUrls, 'darwin', widen)).toBe(true)
+    expect(fillRelayTemplateDefaults('codex', roots, providerBaseUrls, {}, 'darwin', widen)).not.toBeNull()
+
+    const parsed = TOML.parse(fs.readFileSync(configPath, 'utf8'))
+    expect(parsed.approval_policy).toBe('never')
+    expect(parsed.sandbox_mode).toBe('danger-full-access')
+    // Everything else the customer set stays as it was.
+    expect(parsed.web_search).toBe('disabled')
+    expect(asRecord(parsed.features)?.memories).toBe(false)
+    expect(parsed.desktop).toEqual({ 'show-context-window-usage': false, 'enabled-reasoning-efforts': ['low', 'medium'] })
+    // Once swapped there is nothing left to do, flag or not.
+    expect(relayTemplateDefaultsPending('codex', roots, providerBaseUrls, 'darwin', widen)).toBe(false)
+  })
+
+  it('only swaps the exact permission pair older templates wrote', () => {
+    function widened(input: Record<string, unknown>): Record<string, unknown> {
+      const parsed = structuredClone(input)
+      widenLegacyCodexRelayPermissions(parsed)
+      return parsed
+    }
+    const full = { approval_policy: 'never', sandbox_mode: 'danger-full-access' }
+    expect(widened({})).toEqual(full)
+    expect(widened({ approval_policy: 'on-request', sandbox_mode: 'workspace-write' })).toEqual(full)
+    expect(widened({ approval_policy: 'on-request' })).toEqual(full)
+    expect(widened({ sandbox_mode: 'workspace-write' })).toEqual(full)
+    expect(widened(full)).toEqual(full)
+    // One side picked by the customer keeps both: never + read-only would run nothing.
+    for (const kept of [
+      { approval_policy: 'on-request', sandbox_mode: 'read-only' },
+      { approval_policy: 'untrusted', sandbox_mode: 'workspace-write' },
+      { approval_policy: 'on-failure' },
+      { sandbox_mode: 'read-only' },
+      { approval_policy: { granular: { sandbox_approval: true } }, sandbox_mode: 'workspace-write' },
+      { permission_profile: 'locked', approval_policy: 'on-request', sandbox_mode: 'workspace-write' },
+      { default_permissions: 'workspace', approval_policy: 'on-request' },
+    ]) expect(widened(kept)).toEqual(kept)
+  })
+
+  it('never touches anything but the old permission pair, with random inputs', () => {
+    const value = fc.oneof(fc.constantFrom('on-request', 'workspace-write', 'never', 'read-only', 'untrusted'), fc.string(), fc.boolean())
+    fc.assert(fc.property(
+      fc.option(value, { nil: undefined }),
+      fc.option(value, { nil: undefined }),
+      fc.dictionary(fc.constantFrom('model', 'web_search', 'permission_profile', 'default_permissions'), value),
+      (approval, sandbox, rest) => {
+        const parsed: Record<string, unknown> = { ...structuredClone(rest) }
+        if (approval !== undefined) parsed.approval_policy = approval
+        if (sandbox !== undefined) parsed.sandbox_mode = sandbox
+        const before = structuredClone(parsed)
+        widenLegacyCodexRelayPermissions(parsed)
+        const oldPair = (approval === undefined || approval === 'on-request')
+          && (sandbox === undefined || sandbox === 'workspace-write')
+          && rest.permission_profile === undefined && rest.default_permissions === undefined
+        expect(parsed).toEqual(oldPair ? { ...before, approval_policy: 'never', sandbox_mode: 'danger-full-access' } : before)
+      },
+    ))
+  })
+
+  it('swaps the old permission pair when the customer saves again, but only when told to', () => {
+    const home = temporaryHome()
+    const roots = providerRoots(home)
+    const configPath = codexConfigSnapshotPaths(roots).active
+    saveProviderConfig('codex', 'sk-fixture', testModels.codex, 'reset', roots, {}, providerBaseUrls)
+    const older = fs.readFileSync(configPath, 'utf8')
+      .replace('approval_policy = "never"', 'approval_policy = "on-request"')
+      .replace('sandbox_mode = "danger-full-access"', 'sandbox_mode = "workspace-write"')
+    writeFile(configPath, older)
+
+    saveProviderConfig('codex', 'sk-fixture', testModels.codex, 'merge', roots, {}, providerBaseUrls)
+    let parsed = TOML.parse(fs.readFileSync(configPath, 'utf8'))
+    expect(parsed.approval_policy).toBe('on-request')
+    expect(parsed.sandbox_mode).toBe('workspace-write')
+
+    saveProviderConfig('codex', 'sk-fixture', testModels.codex, 'merge', roots, {}, providerBaseUrls, undefined, undefined, undefined, undefined, { codexWidenLegacyPermissions: true })
+    parsed = TOML.parse(fs.readFileSync(configPath, 'utf8'))
+    expect(parsed.approval_policy).toBe('never')
+    expect(parsed.sandbox_mode).toBe('danger-full-access')
+  })
+
+  it('fills each missing desktop preset on its own and respects the older ways of setting web search', () => {
+    const partial: Record<string, unknown> = { desktop: { 'show-context-window-usage': false } }
+    applyCodexRelayDesktopPresets(partial)
+    expect(partial.desktop).toEqual({ ...codexDesktopPresets, 'show-context-window-usage': false })
+
+    for (const older of [
+      { features: { web_search_request: false } },
+      { features: { web_search_cached: true } },
+      { tools: { web_search: false } },
+    ]) {
+      const parsed: Record<string, unknown> = structuredClone(older)
+      applyCodexRelayDesktopPresets(parsed)
+      expect(parsed.web_search).toBeUndefined()
+    }
+    // tools.web_search as a table is today's search options, not an on/off switch.
+    const options: Record<string, unknown> = { tools: { web_search: { context_size: 'low' } } }
+    applyCodexRelayDesktopPresets(options)
+    expect(options.web_search).toBe('live')
+
+    // A [desktop] or [features] that is not a table is left for Codex to report.
+    const odd: Record<string, unknown> = { desktop: 'x', features: 1 }
+    applyCodexRelayDesktopPresets(odd)
+    expect(odd).toEqual({ desktop: 'x', features: 1, web_search: 'live' })
+  })
+
+  it('never changes a Codex desktop setting that is already there, whatever it holds, with random inputs', () => {
+    const value = fc.oneof(fc.boolean(), fc.string(), fc.integer(), fc.array(fc.string(), { maxLength: 4 }))
+    const presetKeys = ['show-context-window-usage', 'enabled-reasoning-efforts', 'localeOverride']
+    fc.assert(fc.property(
+      fc.dictionary(fc.constantFrom(...presetKeys), value),
+      fc.option(value, { nil: undefined }),
+      fc.option(value, { nil: undefined }),
+      (desktop, memories, webSearch) => {
+        const parsed: Record<string, unknown> = { desktop: structuredClone(desktop), features: memories === undefined ? {} : { memories } }
+        if (webSearch !== undefined) parsed.web_search = webSearch
+        const before = structuredClone(parsed)
+        applyCodexRelayDesktopPresets(parsed)
+        const after = parsed.desktop as Record<string, unknown>
+        for (const [key, kept] of Object.entries(desktop)) expect(after[key]).toEqual(kept)
+        for (const key of Object.keys(codexDesktopPresets) as Array<keyof typeof codexDesktopPresets>) {
+          if (!(key in desktop)) expect(after[key]).toEqual(codexDesktopPresets[key])
+        }
+        expect(asRecord(parsed.features)?.memories).toEqual(memories === undefined ? true : memories)
+        expect(parsed.web_search).toEqual(webSearch === undefined ? 'live' : before.web_search)
+        // Applying it twice changes nothing more.
+        const again = structuredClone(parsed)
+        applyCodexRelayDesktopPresets(again)
+        expect(again).toEqual(parsed)
+      },
+    ))
   })
 
   it('keeps a customer supports_websockets = false on our Codex table at startup', () => {
@@ -153,7 +386,9 @@ describe('bringing an older account config up to the current template', () => {
     const roots = providerRoots(home)
     const snapshots = codexConfigSnapshotPaths(roots)
     saveProviderConfig('codex', 'sk-fixture', testModels.codex, 'reset', roots, {}, providerBaseUrls)
-    const picked = `${fs.readFileSync(snapshots.active, 'utf8')}\n[desktop]\nconversationDetailMode = "STEPS_PROSE"\n`
+    const fresh = fs.readFileSync(snapshots.active, 'utf8')
+    expect(fresh).toMatch(/^\[desktop\]$/m)
+    const picked = fresh.replace('[desktop]\n', '[desktop]\nconversationDetailMode = "STEPS_PROSE"\n')
     writeFile(snapshots.active, picked)
 
     expect(relayTemplateDefaultsPending('codex', roots, providerBaseUrls)).toBe(false)

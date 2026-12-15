@@ -287,7 +287,9 @@ describe('Grok signed binary installer', () => {
       const reason = new Error('客户取消了')
       controller.abort(reason)
       await expect(downloadLatestGrokBinary({ ...f.options, version: '1.0.46', signal: controller.signal })).rejects.toBe(reason)
-      expect(f.requested).toEqual(stableUrls)
+      expect(f.requested).toEqual([])
+      expect(f.unavailable).toEqual([])
+      expect(f.verifyBinary).not.toHaveBeenCalled()
     })
   })
 

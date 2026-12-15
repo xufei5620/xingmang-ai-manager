@@ -11,6 +11,7 @@ import {
   downloadRetryErrorResult,
   readDownloadRetryResult,
   singleNodeRunRecord,
+  withRunDownloadRecoveries,
   type CanvasDownloadRecovery,
 } from './download-recovery'
 
@@ -207,5 +208,100 @@ describe('actual App 重新下载', () => {
     oldHost.window.xingmangCanvasHost = { listRuns: oldHost.listRuns } as never
     await oldHost.retry('image')
     expect(oldHost.retryImageDownload).not.toHaveBeenCalled()
+  })
+})
+
+// 桌面复查第 4 块 C4-28：停止后宿主接着收的那张图没下下来，宿主推 run-download-held，画布在那个节点下放「重新下载」。
+function stoppedRecord(options: { held?: boolean; projectId?: string } = {}): CanvasRunRecord {
+  const held = options.held ?? true
+  return {
+    version: 1, userId: 7, ownerId: 7, projectId: options.projectId ?? 'project-1', runId: 'run-1', graphRevision: 'graph-1', scope: { kind: 'all' },
+    status: 'cancelled', createdAt: at, startedAt: at, completedAt: at, events: [],
+    nodes: [
+      {
+        nodeId: 'image', kind: 'image-generate', state: 'cancelled',
+        ...(held ? { errorMessage: failedMessage, recoverableDownload: true as const } : {}),
+        attempts: [{ attemptId: 'attempt-1', fingerprint: 'f'.repeat(64), state: 'cancelled', cached: false, startedAt: at, completedAt: at, durationMs: 1, candidates: [] }],
+      },
+      { nodeId: 'after', kind: 'image-edit', state: 'cancelled', attempts: [] },
+    ],
+  }
+}
+
+function heldFixture(options: { listed?: () => CanvasRunRecord[]; status?: WorkflowNode['data']['status'] } = {}) {
+  const stoppedNode: WorkflowNode = { id: 'image', kind: 'image-generate', position: { x: 0, y: 0 }, data: { prompt: '一只猫', model: 'gpt-image-2', status: options.status ?? 'failed', errorMessage: '运行已取消', dirty: true } }
+  let nodes: WorkflowNode[] = [stoppedNode, workflowNode('after', 'image-edit', '换成夜景', 'failed')]
+  const submitted = toCanvasRunGraph(nodes)
+  const graphRef = { current: { nodes, edges: [] } }
+  const downloadRecoveriesRef: { current: ReadonlyMap<string, CanvasDownloadRecovery> } = { current: new Map() }
+  const recoveryInputGraphsRef = { current: new Map<string, CanvasRunGraph>() }
+  const replaceDownloadRecoveries = vi.fn((next: ReadonlyMap<string, CanvasDownloadRecovery>) => { downloadRecoveriesRef.current = next })
+  const patchNodeData = vi.fn((nodeId: string, patch: Partial<WorkflowNode['data']>) => {
+    nodes = nodes.map((node) => node.id === nodeId ? { ...node, data: { ...node.data, ...patch } } : node)
+    graphRef.current = { ...graphRef.current, nodes }
+  })
+  const listRuns = vi.fn(async () => (options.listed ?? (() => [stoppedRecord()]))())
+  const getRunInputGraph = vi.fn(async () => submitted)
+  const retryImageDownload = vi.fn()
+  const environment = {
+    window: { xingmangCanvasHost: { retryImageDownload, listRuns, getRunInputGraph } },
+    projectCanRunRef: { current: true }, projectTransitionRef: { current: false }, projectEpochRef: { current: 1 }, activeProjectIdRef: { current: 'project-1' },
+    singleNodeRunRecord, withRunDownloadRecoveries, matchingCanvasRunNodeIds, toCanvasRunGraph, confirmedRunGroups: () => ({}), nodeSourceCatalogRef: { current: {} },
+    graphRef, downloadRecoveriesRef, recoveryInputGraphsRef, replaceDownloadRecoveries, patchNodeData,
+  }
+  const offer = actual<(runId: string, nodeId: string) => Promise<void>>('offerHeldImageDownload', environment)
+  return {
+    ...environment, offer, listRuns, getRunInputGraph, submitted,
+    node: (id: string) => nodes.find((node) => node.id === id)!,
+    edit(prompt: string) { nodes = nodes.map((node) => node.id === 'image' ? { ...node, data: { ...node.data, prompt } } : node); graphRef.current = { ...graphRef.current, nodes } },
+  }
+}
+
+describe('actual App 停止后没下下来的图', () => {
+  it('offers 重新下载 on the stopped node and says the picture was made but did not download', async () => {
+    const f = heldFixture()
+    await f.offer('run-1', 'image')
+    expect(f.downloadRecoveriesRef.current.get('image')).toEqual({ runId: 'run-1', offered: true })
+    expect(f.recoveryInputGraphsRef.current.get('run-1')).toBe(f.submitted)
+    expect(f.node('image').data).toMatchObject({ status: 'failed', errorMessage: failedMessage })
+    // The node it stopped with stays as it was, to be run again by the customer.
+    expect(f.downloadRecoveriesRef.current.has('after')).toBe(false)
+  })
+
+  it('leaves a node whose inputs changed, or that is running again, as it is', async () => {
+    const edited = heldFixture()
+    edited.edit('一只狗')
+    await edited.offer('run-1', 'image')
+    expect(edited.replaceDownloadRecoveries).not.toHaveBeenCalled()
+    expect(edited.patchNodeData).not.toHaveBeenCalled()
+    const running = heldFixture({ status: 'running' })
+    await running.offer('run-1', 'image')
+    expect(running.replaceDownloadRecoveries).not.toHaveBeenCalled()
+    expect(running.patchNodeData).not.toHaveBeenCalled()
+  })
+
+  it('does nothing for a run of another project, a picture no longer held, a changed project or a host without the method', async () => {
+    const other = heldFixture({ listed: () => [stoppedRecord({ projectId: 'project-2' })] })
+    await other.offer('run-1', 'image')
+    const gone = heldFixture({ listed: () => [stoppedRecord({ held: false })] })
+    await gone.offer('run-1', 'image')
+    for (const f of [other, gone]) {
+      expect(f.getRunInputGraph).not.toHaveBeenCalled()
+      expect(f.replaceDownloadRecoveries).not.toHaveBeenCalled()
+    }
+    const moved = heldFixture()
+    const pending = moved.offer('run-1', 'image')
+    moved.projectEpochRef.current += 1
+    await pending
+    expect(moved.replaceDownloadRecoveries).not.toHaveBeenCalled()
+    const oldHost = heldFixture()
+    oldHost.window.xingmangCanvasHost = { listRuns: oldHost.listRuns } as never
+    await oldHost.offer('run-1', 'image')
+    expect(oldHost.listRuns).not.toHaveBeenCalled()
+  })
+
+  it('hands the host notice to that callback from the run event listener', () => {
+    const app = readFileSync(new URL('../App.tsx', import.meta.url), 'utf8')
+    expect(app).toMatch(/if \(event\.type === 'run-download-held'\) \{\s+const held = parseRunDownloadHeldEvent\(event\)\s+if \(held\) void offerHeldImageDownload\(held\.runId, held\.nodeId\)\s+return\s+\}/)
   })
 })

@@ -6,18 +6,23 @@
  * 加速、两分钟后断开（codex-desktop-acceleration.ts），那两分钟整台电脑的流量都绕道。这里按顺序
  * 试三条路，前一条走不通才走下一条：
  *
- * 1. 代取：向星芒服务器换一张两分钟的通行票，在本机 127.0.0.1 开一个随机端口，用启动参数
+ * 1. 代取：向当前账号的站换一张两分钟的通行票（星芒站、历史站各开一套，2026-12-14 起历史站也有，见
+ *    codex-startup-ticket.ts），在本机 127.0.0.1 开一个随机端口，用启动参数
  *    `--host-resolver-rules` 只把 ab.chatgpt.com 指到这个端口。Codex 连上来的字节原样经加密的
- *    WebSocket 交给服务器，服务器只连 ab.chatgpt.com:443（目标写死在服务端）。Codex 和 OpenAI 之间
+ *    WebSocket 交给发票的那个站，服务器只连 ab.chatgpt.com:443（目标写死在服务端）。Codex 和 OpenAI 之间
  *    的 TLS 是端到端的，中间谁都解不开。不连加速、不改系统代理，别的流量一律不动。
  * 2. 退回加速：服务端还没上、没登录、票或通道走不通，照旧连加速。服务端就绪之前中文不能变差。
  * 3. 立刻失败：加速也没连上，而且这台电脑确实连不到 ab.chatgpt.com，就把它指到一个没人听的本机
  *    端口，让那个请求当场失败：界面还是英文，但不再白屏等半分钟。先问系统代理、再探一次：开着自己的
  *    代理或者 TUN 模式梯子的客户本来拿得到中文，不能把他们弄成英文（#976 路 A）。
  *
- * 这次要打星芒中文补丁时（chineseByRuntimePatch）三条都不试，直接让它立刻失败：开关一读到，用密钥、没登
- * ChatGPT 的客户一打开 Codex 设置，它那条「云端对话」连接就每秒失败重连上百次，界面卡死几分钟（2026-12-02
- * 干净 Windows 机器上实测，Codex 26.1120 / 26.1123 都这样）。读不到开关就不卡，中文交给补丁。
+ * 这次要打星芒中文补丁时（chineseByRuntimePatch）、Codex 又是 26.1201 以前的版本，三条都不试，直接让它
+ * 立刻失败：开关一读到，用密钥、没登 ChatGPT 的客户一打开 Codex 设置，它那条「云端对话」连接就每秒失败重连
+ * 上百次，界面卡死几分钟（2026-12-02 干净 Windows 机器上实测，Codex 26.1120 / 26.1123 都这样）。读不到开关
+ * 就不卡，中文交给补丁。26.1201 起 OpenAI 修好了这一处（startupGateSafe），打补丁时也照上面三条走：开关
+ * 读到一次，Codex 就记在本机，以后从开始菜单、任务栏直接打开也是中文（要配上 config.toml 里统计开着，
+ * 见 config-files.ts 的 quietCodexRelayMetrics；yoyo 2026-12-13「Codex记中文做」）。补丁照旧打，读不到
+ * 开关时中文靠它。
  *
  * 只管「只在启动那一下要」的客户（用星芒 Key，见 codexDesktopNeedsAccelerationOnlyAtStartup）。登
  * ChatGPT 账号的整个使用过程都要连 chatgpt.com，照旧连加速，这里不碰。启动参数只有拉起新进程时才
@@ -29,6 +34,7 @@
 import net, { type AddressInfo } from 'node:net'
 import tls from 'node:tls'
 import type { CodexDesktopAccelerationOutcome } from './codex-desktop-acceleration'
+import { relayEndpointOrigin, type RelayEndpointId, type RelayRouteSiteId } from './relay-sites'
 
 /** Codex 启动时读中文开关的那个主机。 */
 export const codexStartupConfigHost = 'ab.chatgpt.com'
@@ -40,6 +46,26 @@ export const codexStartupTunnelPath = '/api/xingmang-tunnel/v1/ab-chatgpt'
 const fastFailPort = 1
 
 const hostResolverRulesPattern = /^MAP ab\.chatgpt\.com 127\.0\.0\.1:\d{1,5}$/
+
+/**
+ * Codex 桌面端从这一版起读到中文开关也不会让设置页卡住：那条云端连接改成退避重连（2026-12-06 GitHub 干净
+ * Windows / macOS 机器真装 26.1201 复测，「配置」「个性化」3 秒左右打开）。版本号是「年.月日.…」。
+ */
+const startupGateSafeSince = { year: 26, monthDay: 1201 }
+
+/**
+ * 这一版 Codex 读中文开关安不安全。Windows 上是商店包的四段版本号（26.1209.5187.0），Mac 是三段
+ * （26.1209.41427），只看前两段。认不出、读不到版本号都按「不安全」：宁可照旧让开关请求立刻失败、中文
+ * 交给补丁，也不冒设置页卡死的险。
+ */
+export function codexDesktopReadsStartupGateSafely(version: string | null | undefined): boolean {
+  const match = /^(\d{1,4})\.(\d{1,4})(?:\.\d{1,9}){0,2}$/.exec(typeof version === 'string' ? version.trim() : '')
+  if (!match) return false
+  const year = Number(match[1])
+  const monthDay = Number(match[2])
+  return year > startupGateSafeSince.year
+    || (year === startupGateSafeSince.year && monthDay >= startupGateSafeSince.monthDay)
+}
 
 export type CodexDesktopStartupRoute =
   /** 不带启动参数：加速连上了、用户自己有路，或者判断不了。 */
@@ -86,6 +112,29 @@ export function buildCodexStartupTunnelUrl(origin: string): string | null {
   if (url.protocol !== 'https:' || url.origin !== origin) return null
   url.protocol = 'wss:'
   return url.href
+}
+
+/**
+ * 一张通行票。siteId = 哪个站发的：星芒站、历史站各开各的代取服务，一个站的票只在同一个站的通道上认，所以
+ * 通道地址跟着票走，不跟着别的。缺省 = 星芒站（旧行为）。
+ */
+export interface CodexStartupTicket {
+  ticket: string
+  expiresInSeconds: number
+  siteId?: RelayRouteSiteId
+}
+
+/**
+ * 发票那个站的两条线路的通道地址，这会儿走的那条在前，另一条留作握不上手时再试。只给这一个站的地址：
+ * 星芒站、历史站两套互不连对方（yoyo 2026-12-04「拆过桥」）。
+ */
+export function codexStartupTunnelUrlsFor(siteId: RelayRouteSiteId, currentLine: RelayEndpointId): string[] {
+  const lines: RelayEndpointId[] = currentLine === 'direct' ? ['direct', 'primary'] : ['primary', 'direct']
+  return lines.flatMap((line) => {
+    const origin = relayEndpointOrigin(siteId, line)
+    const url = origin ? buildCodexStartupTunnelUrl(origin) : null
+    return url ? [url] : []
+  })
 }
 
 /** 只用到 WebSocket 的这几样，测试换成假的。 */
@@ -391,10 +440,10 @@ export interface CodexDesktopStartupRouteOptions {
   skipAccelerationWhenRunning?: boolean
   /** 同 codex-desktop-acceleration.ts 的 onlyNeededAtStartup：认不准按「一直要」，不走这里。 */
   onlyNeededAtStartup(): boolean | Promise<boolean>
-  /** 向星芒服务器换通行票；没登录、站点没有这个服务时抛错。 */
-  issueTicket(): Promise<{ ticket: string; expiresInSeconds: number }>
-  /** 通道地址，这会儿走的线路在前。 */
-  tunnelUrls(): readonly string[]
+  /** 向当前账号的站换通行票；没登录、站点没有这个服务时抛错。 */
+  issueTicket(): Promise<CodexStartupTicket>
+  /** 发这张票的那个站的通道地址，这会儿走的线路在前。 */
+  tunnelUrls(ticket: CodexStartupTicket): readonly string[]
   /** 永不抛错，见 codex-desktop-acceleration.ts。 */
   ensureAccelerated(): Promise<CodexDesktopAccelerationOutcome>
   /** 系统代理对这个地址怎么走（Chromium resolveProxy 的原样结果）。 */
@@ -426,6 +475,11 @@ export interface CodexDesktopStartupRouteContext {
    * 缺省 = 旧行为。
    */
   chineseByRuntimePatch?: boolean
+  /**
+   * 这次拉起的 Codex 读到开关也不卡（codexDesktopReadsStartupGateSafely）：打补丁时也不让开关请求立刻失败，
+   * 照常先走代取，让 Codex 把开关记下来。缺省 = 旧行为（按会卡算）。
+   */
+  startupGateSafe?: boolean
 }
 
 function withTimeout<T>(operation: Promise<T>, milliseconds: number): Promise<T> {
@@ -467,14 +521,14 @@ export function createCodexDesktopStartupRouteCoordinator(
   }
 
   async function tryTunnel(): Promise<CodexDesktopStartupRoute | null> {
-    let ticket: { ticket: string; expiresInSeconds: number }
+    let ticket: CodexStartupTicket
     try { ticket = await withTimeout(options.issueTicket(), ticketTimeoutMs) }
     catch (error) {
       log('info', 'codex-desktop.startup-route.unavailable', '没拿到 Codex 中文启动通道的通行票，改走加速', { reason: 'ticket', ...failureDetail(error) })
       return null
     }
     let urls: readonly string[] = []
-    try { urls = options.tunnelUrls() } catch { /* 线路还没就绪：当作没有通道，下面照旧退回加速。 */ }
+    try { urls = options.tunnelUrls(ticket) } catch { /* 线路还没就绪：当作没有通道，下面照旧退回加速。 */ }
     const preferred = urls.length
       ? await preflightCodexStartupTunnel(urls, ticket.ticket, { connect: options.connect, timeoutMs: preflightTimeoutMs })
       : null
@@ -517,7 +571,8 @@ export function createCodexDesktopStartupRouteCoordinator(
     catch { return true }
   }
 
-  async function prepare(launchArgumentsUsable: boolean, chineseByRuntimePatch: boolean): Promise<CodexDesktopStartupRoute> {
+  async function prepare(context: CodexDesktopStartupRouteContext): Promise<CodexDesktopStartupRoute> {
+    const { launchArgumentsUsable } = context
     if (!launchArgumentsUsable && options.skipAccelerationWhenRunning && await startupOnly()) {
       log('info', 'codex-desktop.startup-route.already-running', 'Codex 已经开着，中文开关在它启动时已经读过，不连加速')
       return noCodexDesktopStartupRoute
@@ -526,10 +581,13 @@ export function createCodexDesktopStartupRouteCoordinator(
       await accelerate()
       return noCodexDesktopStartupRoute
     }
-    if (chineseByRuntimePatch && options.fastFailSupported) {
-      // 开着梯子、本来连得上的客户也一样：读到开关就会卡，见文件头。
-      log('info', 'codex-desktop.startup-route.runtime-patch', '这次中文由星芒补丁负责，让 Codex 启动时读开关的那一下立刻失败，免得打开设置时卡住')
-      return { kind: 'fast-fail', hostResolverRules: buildCodexStartupHostResolverRules(fastFailPort) }
+    if (context.chineseByRuntimePatch === true && options.fastFailSupported) {
+      if (context.startupGateSafe !== true) {
+        // 开着梯子、本来连得上的客户也一样：读到开关就会卡，见文件头。
+        log('info', 'codex-desktop.startup-route.runtime-patch', '这次中文由星芒补丁负责，让 Codex 启动时读开关的那一下立刻失败，免得打开设置时卡住')
+        return { kind: 'fast-fail', hostResolverRules: buildCodexStartupHostResolverRules(fastFailPort) }
+      }
+      log('info', 'codex-desktop.startup-route.remember-gate', '这一版 Codex 读到中文开关也不卡，打补丁时也先替它把开关读回来，让它记在本机')
     }
     const tunnel = await tryTunnel()
     if (tunnel) return tunnel
@@ -545,7 +603,7 @@ export function createCodexDesktopStartupRouteCoordinator(
 
   return {
     async prepare(context) {
-      try { return await prepare(context.launchArgumentsUsable, context.chineseByRuntimePatch === true) }
+      try { return await prepare(context) }
       catch (error) {
         log('warn', 'codex-desktop.startup-route.failed', '准备 Codex 启动参数时出错，按普通方式打开', failureDetail(error))
         return noCodexDesktopStartupRoute

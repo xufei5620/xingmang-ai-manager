@@ -3,7 +3,9 @@
 import { resolveCanvasAssetDisplayUrl } from '../../asset-display-url'
 import { dramaShotBlockedReason } from '../../library/drama-gate'
 import type { DramaAssetData } from '../../library/drama-model'
-import type { WorkflowNodeData } from '../../model'
+import type { AssetRef, WorkflowNodeData } from '../../model'
+import { stableAssetId } from '../../persistence/workflow-schema'
+import { currentNodeCandidates } from '../../runtime/current-batch-candidates'
 import type {
   PersistedTimelineClip,
   PersistedWorkflowSequence,
@@ -65,6 +67,12 @@ export function resolveTimelineNodeDurationSeconds(node: CanvasTimelineNodeLike,
   return mediaKind === 'video' ? 5 : 3
 }
 
+// Runtime IDs such as document:... cannot be persisted in a workflow.
+function persistedTakeId(id: string | undefined, kind: 'image' | 'video', assetId?: string): string | undefined {
+  if (id && /^[A-Za-z0-9_-]{1,128}$/.test(id)) return id
+  return assetId ? `${kind}-${assetId}` : undefined
+}
+
 /** 将画布所有视频/图片/分镜节点投影为时间轴镜头池列表。 */
 export function projectNodesToTimelinePool(nodes: readonly CanvasTimelineNodeLike[]): TimelinePoolItem[] {
   const items: TimelinePoolItem[] = []
@@ -77,13 +85,17 @@ export function projectNodesToTimelinePool(nodes: readonly CanvasTimelineNodeLik
     const mediaKind = resolveTimelineNodeMediaKind(node)
     if (!mediaKind) continue
     const result = node.data.result
-    const candidateCount = Array.isArray(node.data.candidates) ? node.data.candidates.length : 0
-    const latestCreatedAt = candidateCount > 0 ? node.data.candidates![candidateCount - 1]?.createdAt : undefined
+    const candidates = currentNodeCandidates(node.id, kind, node.data)
+    const assetId = result?.kind === mediaKind ? stableAssetId(result.assetId) ?? undefined : undefined
+    const takeId = persistedTakeId(node.data.adoptedCandidateId ?? node.data.selectedCandidateId, mediaKind, assetId)
+    const candidateCount = candidates.length
+    const latestCreatedAt = candidates.at(-1)?.createdAt
     items.push({
       nodeId: node.id,
       label: resolveTimelineNodeLabel(node, items.length),
       mediaKind,
-      ...(result?.assetId ? { assetId: result.assetId } : {}),
+      ...(assetId ? { assetId } : {}),
+      ...(takeId ? { takeId } : {}),
       ...(result?.localUrl ? { thumbnailUrl: resolveCanvasAssetDisplayUrl(result.localUrl) } : {}),
       durationSeconds: resolveTimelineNodeDurationSeconds(node, mediaKind),
       ...(candidateCount > 0 ? { takeCount: candidateCount } : {}),
@@ -111,34 +123,36 @@ export function projectNodeTakesForSequence(
   if (!sequence || sequence.clips.length === 0) return {}
   const nodeById = new Map<string, CanvasTimelineNodeLike>()
   for (const node of nodes) nodeById.set(node.id, node)
-  const map: Record<string, TimelineTakeOption[]> = {}
+  const map: Record<string, TimelineTakeOption[]> = Object.create(null)
 
   for (const clip of sequence.clips) {
     if (!clip.sourceNodeId) continue
     const node = nodeById.get(clip.sourceNodeId)
     if (!node) continue
-    const candidates = Array.isArray(node.data.candidates) ? node.data.candidates : []
-    const options: TimelineTakeOption[] = candidates.map((candidate, index) => ({
-      takeId: candidate.candidateId,
-      label: `Take ${index + 1}`,
-      ...(candidate.asset.assetId ? { assetId: candidate.asset.assetId } : {}),
-      ...(candidate.asset.localUrl ? { localUrl: resolveCanvasAssetDisplayUrl(candidate.asset.localUrl) } : {}),
-      ...(candidate.asset.durationSeconds ? { durationSeconds: candidate.asset.durationSeconds } : {}),
-      ...(candidate.createdAt ? { createdAt: candidate.createdAt } : {}),
-      active: clip.takeId
-        ? clip.takeId === candidate.candidateId
-        : Boolean(clip.assetId && clip.assetId === candidate.asset.assetId),
-    }))
-    if (options.length === 0 && node.data.result?.assetId) {
+    const options: TimelineTakeOption[] = []
+    const seen = new Set<string>()
+    function offer(asset: AssetRef, id: string | undefined, label: string, createdAt?: string) {
+      const assetId = stableAssetId(asset.assetId), mediaKind = asset.kind
+      if (!assetId || (mediaKind !== 'video' && mediaKind !== 'image')) return
+      const key = `${mediaKind}-${assetId}`
+      if (seen.has(key)) return
+      seen.add(key)
+      let takeId = persistedTakeId(id, mediaKind, assetId) ?? key
+      let suffix = 0
+      while (options.some((option) => option.takeId === takeId)) takeId = `${key}-${++suffix}`
       options.push({
-        takeId: node.data.adoptedCandidateId ?? `adopted-${node.id}`,
-        label: '当前采纳版',
-        assetId: node.data.result.assetId,
-        localUrl: resolveCanvasAssetDisplayUrl(node.data.result.localUrl),
-        durationSeconds: node.data.result.durationSeconds,
-        active: true,
+        takeId, label, assetId, mediaKind,
+        localUrl: resolveCanvasAssetDisplayUrl(asset.localUrl),
+        ...(asset.durationSeconds && Number.isFinite(asset.durationSeconds) && asset.durationSeconds > 0
+          ? { durationSeconds: asset.durationSeconds } : {}),
+        ...(createdAt ? { createdAt } : {}),
+        active: clip.assetId === assetId && clip.mediaKind === mediaKind,
       })
     }
+    for (const candidate of currentNodeCandidates(node.id, resolveNodeKind(node), node.data)) {
+      offer(candidate.asset, candidate.candidateId, `镜次 ${options.length + 1}`, candidate.createdAt)
+    }
+    if (node.data.result) offer(node.data.result, node.data.adoptedCandidateId, '当前结果')
     if (options.length > 0) map[clip.id] = options
   }
   return map
@@ -152,7 +166,7 @@ export function buildTimelineClipFromPoolItem(
   node?: CanvasTimelineNodeLike,
 ): PersistedTimelineClip {
   const duration = item.durationSeconds && item.durationSeconds > 0 ? item.durationSeconds : (item.mediaKind === 'video' ? 5 : 3)
-  const adoptedTakeId = node?.data.adoptedCandidateId ?? node?.data.selectedCandidateId
+  const adoptedTakeId = persistedTakeId(item.takeId ?? node?.data.adoptedCandidateId ?? node?.data.selectedCandidateId, item.mediaKind, item.assetId)
   return {
     id: clipId,
     sourceNodeId: item.nodeId,

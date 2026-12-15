@@ -173,6 +173,20 @@ describe('CanvasRunStore', () => {
     expect(recovered[0].nodes[0].errorMessage).toContain('未自动重试')
   })
 
+  it('tells an interrupted video node that its submitted clip comes back after sign-in, and leaves other nodes as they were', async () => {
+    const { store } = fixture()
+    const running = record('running', 'running')
+    running.nodes = [
+      { nodeId: 'clip', kind: 'video-generate', state: 'running', attempts: [] },
+      { nodeId: 'legacy-clip', kind: 'video', state: 'queued', attempts: [] },
+      { nodeId: 'picture', kind: 'image-generate', state: 'running', attempts: [] },
+    ]
+    await store.saveRun(7, running)
+    const [recovered] = await store.initializeUser(7)
+    const video = '应用上次退出时节点仍在运行，未自动重试付费操作。已提交的视频会在登录后自动取回，存入本项目素材库，请先查看再决定是否重新运行。'
+    expect(recovered.nodes.map((node) => node.errorMessage)).toEqual([video, video, '应用上次退出时节点仍在运行，未自动重试付费操作'])
+  })
+
   it('never writes the pictures a run waits on, nor their recipes in waiting events, to the run file', async () => {
     const { root, store } = fixture()
     const preparation = {

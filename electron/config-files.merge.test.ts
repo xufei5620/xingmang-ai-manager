@@ -4,6 +4,7 @@ import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import * as TOML from '@iarna/toml'
 import {
+  applyCodexRelayDesktopPresets,
   applyCodexRelayMachineDefaults,
   codexConfigSnapshotPaths,
   codexDaemonAutoStartSetting,
@@ -30,6 +31,7 @@ import {
   removeTemporaryHomes,
   statusLineCommand,
   temporaryHome,
+  codexDesktopPresets,
   testModels,
   uninterruptedFeatures,
 } from './config-files.test-support'
@@ -313,6 +315,7 @@ describe('native CLI configuration files', () => {
       expect(asRecord(TOML.parse(fs.readFileSync(file, 'utf8')))?.desktop).toEqual({
         localeOverride: 'zh-CN',
         conversationDetailMode: 'STEPS_COMMANDS',
+        ...codexDesktopPresets,
       })
     }
 
@@ -333,9 +336,10 @@ describe('native CLI configuration files', () => {
       return asRecord(TOML.parse(fs.readFileSync(configPath, 'utf8')))?.desktop
     }
 
-    expect(savedDesktop('[desktop]\nconversationDetailMode = "STEPS_EXECUTION"\n')).toEqual({ conversationDetailMode: 'STEPS_EXECUTION' })
-    expect(savedDesktop('[desktop]\nlocaleOverride = "zh-CN"\n')).toEqual({ localeOverride: 'zh-CN' })
-    expect(savedDesktop(null)).toBeUndefined()
+    expect(savedDesktop('[desktop]\nconversationDetailMode = "STEPS_EXECUTION"\n')).toEqual({ conversationDetailMode: 'STEPS_EXECUTION', ...codexDesktopPresets })
+    expect(savedDesktop('[desktop]\nlocaleOverride = "zh-CN"\n')).toEqual({ localeOverride: 'zh-CN', ...codexDesktopPresets })
+    // Only the display presets go in; no detail mode the customer never picked.
+    expect(savedDesktop(null)).toEqual(codexDesktopPresets)
   })
 
   it('writes no hooks at all when none are given', () => {
@@ -476,23 +480,47 @@ describe('native CLI configuration files', () => {
     expect(merged.custom_official).toEqual({ enabled: true })
   })
 
-  it('turns off Codex analytics for the relay without overriding a user who enabled it', () => {
+  it('stops Codex metrics instead of its whole analytics switch, so Codex Desktop can remember its startup gate', () => {
     // Codex waits ~10 s on exit to flush metrics to ab.chatgpt.com, which is
-    // unreachable from mainland China.
+    // unreachable from mainland China. [analytics] enabled = false also makes
+    // Codex Desktop skip its local Statsig cache, so the Chinese UI gate it read
+    // once is forgotten and a Start-menu launch comes up in English.
     const home = temporaryHome()
     const roots = providerRoots(home)
     const configPath = codexConfigSnapshotPaths(roots).active
     saveProviderConfig('codex', 'sk-relay', testModels.codex, 'reset', roots, {}, providerBaseUrls)
-    expect(TOML.parse(fs.readFileSync(configPath, 'utf8')).analytics).toEqual({ enabled: false })
-
-    const seeded = TOML.parse(fs.readFileSync(configPath, 'utf8'))
-    seeded.analytics = { enabled: true }
-    fs.writeFileSync(configPath, TOML.stringify(seeded as Parameters<typeof TOML.stringify>[0]), 'utf8')
-    saveProviderConfig('codex', 'sk-relay', testModels.codex, 'merge', roots, {}, providerBaseUrls)
-    expect(TOML.parse(fs.readFileSync(configPath, 'utf8')).analytics).toEqual({ enabled: true })
+    const written = TOML.parse(fs.readFileSync(configPath, 'utf8'))
+    expect(written).not.toHaveProperty('analytics')
+    expect(written.otel).toEqual({ metrics_exporter: 'none' })
   })
 
-  it('takes back only its own analytics switch when Codex leaves the relay without a ChatGPT snapshot', () => {
+  it('takes back only the analytics switch the relay used to write and keeps the user’s own analytics and metrics choices', () => {
+    const home = temporaryHome()
+    const roots = providerRoots(home)
+    const configPath = codexConfigSnapshotPaths(roots).active
+    saveProviderConfig('codex', 'sk-relay', testModels.codex, 'reset', roots, {}, providerBaseUrls)
+    const relay = TOML.parse(fs.readFileSync(configPath, 'utf8'))
+    delete relay.otel
+    function saveOver(changes: Record<string, unknown>): Record<string, unknown> {
+      const seeded = { ...relay, ...changes }
+      fs.writeFileSync(configPath, TOML.stringify(seeded as Parameters<typeof TOML.stringify>[0]), 'utf8')
+      saveProviderConfig('codex', 'sk-relay', testModels.codex, 'merge', roots, {}, providerBaseUrls)
+      return TOML.parse(fs.readFileSync(configPath, 'utf8'))
+    }
+
+    const migrated = saveOver({ analytics: { enabled: false } })
+    expect(migrated).not.toHaveProperty('analytics')
+    expect(migrated.otel).toEqual({ metrics_exporter: 'none' })
+
+    expect(saveOver({ analytics: { enabled: true } }).analytics).toEqual({ enabled: true })
+    // Not the exact table the relay wrote: the user added something, so it is theirs.
+    expect(saveOver({ analytics: { enabled: false, note: 'mine' } }).analytics).toEqual({ enabled: false, note: 'mine' })
+    expect(saveOver({ otel: { metrics_exporter: 'statsig', environment: 'work' } }).otel)
+      .toEqual({ metrics_exporter: 'statsig', environment: 'work' })
+    expect(saveOver({ otel: 'not a table' }).otel).toBe('not a table')
+  })
+
+  it('takes back only its own analytics and metrics settings when Codex leaves the relay without a ChatGPT snapshot', () => {
     const home = temporaryHome()
     const roots = providerRoots(home)
     const configPath = codexConfigSnapshotPaths(roots).active
@@ -503,7 +531,18 @@ describe('native CLI configuration files', () => {
 
     switchProviderToOfficialAccount('codex', roots, {}, providerBaseUrls)
 
-    expect(TOML.parse(fs.readFileSync(configPath, 'utf8'))).not.toHaveProperty('analytics')
+    const official = TOML.parse(fs.readFileSync(configPath, 'utf8'))
+    expect(official).not.toHaveProperty('analytics')
+    expect(official).not.toHaveProperty('otel')
+
+    // A metrics table the user extended stays: only the relay's exact one-line table is ours.
+    saveProviderConfig('codex', 'sk-relay', testModels.codex, 'merge', roots, {}, providerBaseUrls)
+    const relay = TOML.parse(fs.readFileSync(configPath, 'utf8'))
+    relay.otel = { metrics_exporter: 'none', environment: 'work' }
+    fs.writeFileSync(configPath, TOML.stringify(relay as Parameters<typeof TOML.stringify>[0]), 'utf8')
+    fs.rmSync(codexConfigSnapshotPaths(roots).chatgpt, { force: true })
+    switchProviderToOfficialAccount('codex', roots, {}, providerBaseUrls)
+    expect(TOML.parse(fs.readFileSync(configPath, 'utf8')).otel).toEqual({ metrics_exporter: 'none', environment: 'work' })
   })
 
   it('keeps the computer awake, leaves no background server and skips the admin sandbox prompt', () => {
@@ -632,13 +671,14 @@ describe('native CLI configuration files', () => {
 
     saveProviderConfig('codex', 'sk-relay', testModels.codex, 'reset', roots, {}, providerBaseUrls)
     const fresh = TOML.parse(fs.readFileSync(configPath, 'utf8'))
-    expect(fresh.features).toEqual({ ...uninterruptedFeatures, goals: true, prevent_idle_sleep: true, daemon_auto_start: false })
+    expect(fresh.features).toEqual({ ...uninterruptedFeatures, goals: true, prevent_idle_sleep: true, daemon_auto_start: false, memories: true })
     expect(fresh.suppress_unstable_features_warning).toBe(true)
     expect(fresh.windows).toEqual(expectedWindows)
     // The spelled-out template and the merge path must agree, or a fresh install and a
     // merged config would behave differently.
     const reapplied = structuredClone(fresh)
     applyCodexRelayMachineDefaults(reapplied)
+    applyCodexRelayDesktopPresets(reapplied)
     expect(reapplied).toEqual(fresh)
 
     const existingRoots = providerRoots(temporaryHome())
@@ -647,7 +687,7 @@ describe('native CLI configuration files', () => {
     fs.writeFileSync(existingPath, '[custom_official]\nenabled = true\n', 'utf8')
     saveProviderConfig('codex', 'sk-relay', testModels.codex, 'merge', existingRoots, {}, providerBaseUrls)
     const merged = TOML.parse(fs.readFileSync(existingPath, 'utf8'))
-    expect(merged.features).toEqual({ ...uninterruptedFeatures, prevent_idle_sleep: true, daemon_auto_start: false })
+    expect(merged.features).toEqual({ ...uninterruptedFeatures, prevent_idle_sleep: true, daemon_auto_start: false, memories: true })
     expect(merged.suppress_unstable_features_warning).toBe(true)
     expect(merged.windows).toEqual(expectedWindows)
     expect(merged.custom_official).toEqual({ enabled: true })

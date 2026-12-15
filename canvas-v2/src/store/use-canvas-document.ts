@@ -1,7 +1,7 @@
 import { supportsImageCandidateCount } from '../runtime/image-candidate-count'
 import { canvasCommandAllowed, retainReadonlyEdges, retainReadonlyNodes } from './document-access'
 import { supportsVideoCandidateCount } from '../runtime/video-candidate-count'
-import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react'
 import {
   applyEdgeChanges,
   applyNodeChanges,
@@ -159,6 +159,7 @@ export interface CanvasDocumentController {
   execute(command: CanvasCommand, options?: { insertionViewport: CanvasViewport }): InsertionViewportToken | null
   undo(): InsertionViewportAction | null
   redo(): InsertionViewportAction | null
+  pendingInsertion(direction: 'undo' | 'redo'): InsertionViewportToken | undefined
   isInsertionViewportCurrent(token: InsertionViewportToken): boolean
   cancelInsertionViewportNavigation(): void
   onNodesChange(changes: NodeChange<CanvasNode>[]): void
@@ -172,20 +173,21 @@ export function useCanvasDocument(
   options?: { canEdit(): boolean; onMutation?(): void },
 ): CanvasDocumentController {
   const accessRef = useRef(options)
-  accessRef.current = options
-  const initial = createCanvasHistory(createCanvasDocument('画布工作流'))
-  const historyRef = useRef<CanvasHistoryState>(initial)
+  // A suspended render must not replace the visible document's edit guard.
+  useLayoutEffect(() => { accessRef.current = options }, [options])
+  // Commands and close handlers need the live graph within an event. Render
+  // history alongside the matching nodes and edges, even across transitions.
+  const [history, publishHistory] = useState(() => createCanvasHistory(createCanvasDocument('画布工作流')))
+  const historyRef = useRef(history)
   const insertionViewportsRef = useRef(createInsertionViewportHistory())
   const dragTransactionRef = useRef<DragTransaction | null>(null)
   const dragSequenceRef = useRef(0)
   const resizeTransactionRef = useRef<DragTransaction | null>(null)
   const resizeSequenceRef = useRef(0)
-  const [historyVersion, setHistoryVersion] = useState(0)
   const [nodes, publishNodes] = useState<CanvasNode[]>([])
   const [edges, publishEdges] = useState<Edge[]>([])
   const nodesRef = useRef(nodes)
   const edgesRef = useRef(edges)
-  const measurementsRef = useRef<ReturnType<typeof createNodeMeasurementScheduler> | null>(null)
 
   // Upload completions and consecutive commands can arrive before React has
   // committed its batched render. Publish the live graph to refs first so an
@@ -202,11 +204,7 @@ export function useCanvasDocument(
     })
   }, [publishDocumentNodes])
 
-  if (!measurementsRef.current) measurementsRef.current = createNodeMeasurementScheduler({
-    requestFrame: (callback) => requestAnimationFrame(callback),
-    cancelFrame: (handle) => cancelAnimationFrame(handle),
-    apply: (changes) => setNodes((current) => applyNodeMeasurements(current, changes)),
-  })
+  const measurementsRef = useRef<ReturnType<typeof createNodeMeasurementScheduler> | null>(null)
   useEffect(() => () => measurementsRef.current?.clear(), [])
 
   const publishDocumentEdges = useCallback((update: SetStateAction<Edge[]>) => {
@@ -249,7 +247,7 @@ export function useCanvasDocument(
   const updateHistory = useCallback((next: CanvasHistoryState, previousNodes: CanvasNode[], previousEdges: Edge[]) => {
     historyRef.current = next
     renderDocument(next.present, previousNodes, previousEdges)
-    setHistoryVersion((version) => version + 1)
+    publishHistory(next)
   }, [renderDocument])
 
   const applyRemoteDocument = useCallback((document: CanvasDocumentState) => {
@@ -366,7 +364,15 @@ export function useCanvasDocument(
       && change.type !== 'dimensions'
     ))
     if (transient.length > 0) setNodes((current) => applyNodeChanges(transient, current))
-    measurementsRef.current?.enqueue(changes.filter((change): change is NodeDimensionChange => change.type === 'dimensions' && change.resizing === undefined))
+    const measurements = changes.filter((change): change is NodeDimensionChange => change.type === 'dimensions' && change.resizing === undefined)
+    if (measurements.length) {
+      measurementsRef.current ??= createNodeMeasurementScheduler({
+        requestFrame: (callback) => requestAnimationFrame(callback),
+        cancelFrame: (handle) => cancelAnimationFrame(handle),
+        apply: (sizes) => setNodes((current) => applyNodeMeasurements(current, sizes)),
+      })
+      measurementsRef.current.enqueue(measurements)
+    }
   }, [execute, setNodes])
 
   const onEdgesChange = useCallback((changes: EdgeChange<Edge>[]) => {
@@ -380,20 +386,20 @@ export function useCanvasDocument(
     const next = updateCanvasHistoryViewport(historyRef.current, viewport)
     if (next === historyRef.current) return
     historyRef.current = next
-    setHistoryVersion((version) => version + 1)
+    publishHistory(next)
   }, [])
+  const pendingInsertion = useCallback((direction: 'undo' | 'redo') => insertionViewportsRef.current.pending(direction), [])
   const isInsertionViewportCurrent = useCallback((token: InsertionViewportToken) => insertionViewportsRef.current.current(token), [])
   const cancelInsertionViewportNavigation = useCallback(() => insertionViewportsRef.current.userNavigation(), [])
 
-  const storedMediaGroups = historyRef.current.present.mediaGroups
+  const storedMediaGroups = history.present.mediaGroups
   const mediaGroups = useMemo(() => ({ ...storedMediaGroups }), [storedMediaGroups])
 
-  void historyVersion
   return {
     nodes,
     edges,
     getGraphSnapshot,
-    viewport: historyRef.current.present.viewport,
+    viewport: history.present.viewport,
     mediaGroups,
     setNodes,
     setEdges,
@@ -402,11 +408,12 @@ export function useCanvasDocument(
     execute,
     undo,
     redo,
+    pendingInsertion,
     isInsertionViewportCurrent,
     cancelInsertionViewportNavigation,
     onNodesChange,
     onEdgesChange,
-    canUndo: options?.canEdit() !== false && historyRef.current.past.length > 0,
-    canRedo: options?.canEdit() !== false && historyRef.current.future.length > 0,
+    canUndo: options?.canEdit() !== false && history.past.length > 0,
+    canRedo: options?.canEdit() !== false && history.future.length > 0,
   }
 }

@@ -82,12 +82,18 @@ export function parseManagedCliConfigurationInput(value: unknown): AccountManage
   if (new Set(keepKeys).size !== keepKeys.length) throw new Error('CLI 配置目标不能重复')
   // 点名重写是客户要换成自动那把，和「沿用现有密钥」相反，一起来说明渲染层算错了。
   if (value.intent === 'explicit' && keepKeys.length) throw new Error('CLI 配置意图无效')
+  // 去掉有效期只给客户在密钥页亲手点的那一个工具（KEY-04）：自动同步、整轮重写、重置都不许带。
+  if (value.confirmExpiredReplacement !== undefined && (value.confirmExpiredReplacement !== true
+    || value.intent !== 'explicit' || (value.mode !== undefined && value.mode !== 'merge'))) {
+    throw new Error('CLI 配置意图无效')
+  }
   return {
     providers,
     preferredModels,
     ...(value.mode === undefined ? {} : { mode: value.mode }),
     ...(value.intent === undefined ? {} : { intent: value.intent }),
     ...(keepKeys.length ? { keepKeys } : {}),
+    ...(value.confirmExpiredReplacement === true ? { confirmExpiredReplacement: true as const } : {}),
   }
 }
 

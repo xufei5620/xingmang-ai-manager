@@ -361,7 +361,11 @@ export class CanvasRunStore {
         for (const node of run.nodes) {
           if (node.state === 'queued' || node.state === 'running' || node.state === 'cancelling') {
             node.state = 'interrupted'
-            node.errorMessage = '应用上次退出时节点仍在运行，未自动重试付费操作'
+            // 交给服务端的视频照样出、照样扣费，任务记录留着，登录后主进程接着取回放进本项目素材库（main.ts 的
+            // resumeUser）；节点上说清楚，免得客户以为没了再跑一次再付一次（复查第 4 块 C4-09「视频停止改」）。
+            node.errorMessage = node.kind === 'video' || node.kind === 'video-generate'
+              ? '应用上次退出时节点仍在运行，未自动重试付费操作。已提交的视频会在登录后自动取回，存入本项目素材库，请先查看再决定是否重新运行。'
+              : '应用上次退出时节点仍在运行，未自动重试付费操作'
           }
         }
         changed = true

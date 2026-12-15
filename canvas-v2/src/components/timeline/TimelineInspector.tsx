@@ -1,4 +1,7 @@
 import { useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react'
+import { clipEditBounds, editClipRange, type ClipGesture } from './clip-range'
+import { maximumTimelineLabelLength } from '../../persistence/timeline-schema'
+import { minimumTimelineClipDurationSeconds as minimum } from '../../timeline/timeline-store'
 import { Crosshair, Link2, Music, Sliders, Subtitles, Trash2, Video, Volume2, VolumeX } from 'lucide-react'
 import {
   formatCanvasDateTime,
@@ -65,43 +68,56 @@ export function ScrubbableNumberField({
   const [editing, setEditing] = useState(false)
   const [draft, setDraft] = useState('')
   const [scrubbing, setScrubbing] = useState(false)
-  const dragRef = useRef<{ startX: number; baseValue: number; moved: boolean } | null>(null)
+  const dragRef = useRef<{ pointer: number; startX: number; baseValue: number; moved: boolean; next: number } | null>(null)
+  const valueRef = useRef<HTMLSpanElement>(null)
+  const fieldRef = useRef<HTMLDivElement>(null)
+
+  function cancelScrub() {
+    dragRef.current = null
+    setScrubbing(false)
+    if (valueRef.current) valueRef.current.textContent = value.toFixed(precision)
+  }
+
+  function startInput() {
+    setDraft(value.toFixed(precision))
+    setEditing(true)
+  }
 
   function handlePointerDown(event: ReactPointerEvent<HTMLDivElement>): void {
-    if (disabled || editing) return
+    if (disabled || editing || !event.isPrimary || event.button !== 0) return
     event.currentTarget.setPointerCapture?.(event.pointerId)
-    dragRef.current = { startX: event.clientX, baseValue: value, moved: false }
+    dragRef.current = { pointer: event.pointerId, startX: event.clientX, baseValue: value, moved: false, next: value }
   }
 
   function handlePointerMove(event: ReactPointerEvent<HTMLDivElement>): void {
-    if (!dragRef.current || disabled) return
+    if (dragRef.current?.pointer !== event.pointerId || disabled) return
     const dx = event.clientX - dragRef.current.startX
     if (!dragRef.current.moved && Math.abs(dx) < 3) return
+    if (!dragRef.current.moved) setScrubbing(true)
     dragRef.current.moved = true
-    setScrubbing(true)
     const next = clampScrubValue(
       dragRef.current.baseValue + computeScrubDelta(dx, step, event.shiftKey, event.altKey),
       min,
       max,
       precision,
     )
-    if (next !== value) onChange(next)
+    dragRef.current.next = next
+    if (valueRef.current) valueRef.current.textContent = next.toFixed(precision)
   }
 
   function handlePointerUp(event: ReactPointerEvent<HTMLDivElement>): void {
-    if (!dragRef.current) return
-    const moved = dragRef.current.moved
-    dragRef.current = null
-    setScrubbing(false)
+    const drag = dragRef.current
+    if (drag?.pointer !== event.pointerId) return
+    cancelScrub()
     event.currentTarget.releasePointerCapture?.(event.pointerId)
-    if (!moved && !disabled) {
-      setDraft(value.toFixed(precision))
-      setEditing(true)
-    }
+    if (disabled || drag.baseValue !== value) return
+    if (!drag.moved) startInput()
+    else if (drag.next !== value) onChange(drag.next)
   }
 
   function commitDraft(): void {
     setEditing(false)
+    if (!draft.trim()) return
     const parsed = Number(draft.trim())
     if (!Number.isFinite(parsed)) return
     const next = clampScrubValue(parsed, min, max, precision)
@@ -110,10 +126,12 @@ export function ScrubbableNumberField({
 
   function handleKeyDown(event: ReactKeyboardEvent<HTMLInputElement>): void {
     event.stopPropagation()
-    if (event.key === 'Enter') {
-      commitDraft()
-    } else if (event.key === 'Escape') {
-      setEditing(false)
+    if (event.nativeEvent.isComposing) return
+    if (event.key === 'Enter' || event.key === 'Escape') {
+      event.preventDefault()
+      if (event.key === 'Enter') commitDraft()
+      else setEditing(false)
+      queueMicrotask(() => fieldRef.current?.focus())
     }
   }
 
@@ -121,7 +139,28 @@ export function ScrubbableNumberField({
     <div
       className={`tl-scrub-field${scrubbing ? ' is-scrubbing' : ''}${disabled ? ' is-disabled' : ''}`}
       data-testid={testId}
+      ref={fieldRef}
       role="spinbutton"
+      tabIndex={disabled || editing ? -1 : 0}
+      aria-disabled={disabled}
+      onKeyDown={(event) => {
+        if (editing || disabled) return
+        if (event.key === 'Escape') { cancelScrub(); return }
+        if (event.key === 'Enter' || event.key === ' ') {
+          event.preventDefault()
+          event.stopPropagation()
+          startInput()
+          return
+        }
+        const direction = event.key === 'ArrowUp' || event.key === 'ArrowRight' ? 1 : event.key === 'ArrowDown' || event.key === 'ArrowLeft' ? -1 : 0
+        if (direction) {
+          event.preventDefault()
+          event.stopPropagation()
+          const next = clampScrubValue(value + computeScrubDelta(direction * 4, step, event.shiftKey, event.altKey), min, max, precision)
+          if (next !== value) onChange(next)
+        }
+      }}
+      onLostPointerCapture={cancelScrub}
       aria-label={label}
       aria-valuemin={min}
       aria-valuemax={max}
@@ -136,6 +175,7 @@ export function ScrubbableNumberField({
         <input
           type="text"
           inputMode="decimal"
+          aria-label={label}
           className="tl-scrub-input"
           value={draft}
           autoFocus
@@ -145,12 +185,27 @@ export function ScrubbableNumberField({
         />
       ) : (
         <span className="tl-scrub-value">
-          {value.toFixed(precision)}
+          <span ref={valueRef}>{value.toFixed(precision)}</span>
           {unit ? <small>{unit}</small> : null}
         </span>
       )}
     </div>
   )
+}
+
+function ClipName({ clip, onCommit }: { clip: PersistedTimelineClip; onCommit: (label: string) => void }) {
+  const [draft, setDraft] = useState<string>()
+  return <input type="text" maxLength={maximumTimelineLabelLength} value={draft ?? clip.label} onChange={(event) => setDraft(event.target.value)}
+    onBlur={() => {
+      const label = draft?.trim()
+      if (label && label !== clip.label) onCommit(label)
+      setDraft(undefined)
+    }}
+    onKeyDown={(event) => {
+      if (event.nativeEvent.isComposing) return
+      if (event.key === 'Escape') setDraft(undefined)
+      if (event.key === 'Enter') event.currentTarget.blur()
+    }} />
 }
 
 export interface TimelineInspectorProps {
@@ -199,6 +254,12 @@ export function TimelineInspector({
   const selectedClip = selection?.kind === 'clip'
     ? sequence.clips.find((clip) => clip.id === selection.id) ?? null
     : null
+  const bounds = selectedClip && clipEditBounds(sequence.clips, selectedClip)
+  function changeRange(gesture: ClipGesture, offset: number) {
+    if (!sequence || !selectedClip || !offset) return
+    const next = editClipRange(sequence.clips, selectedClip, gesture, offset)
+    if (next) onUpdateClip?.(selectedClip.id, next)
+  }
   const selectedSubtitle = selection?.kind === 'subtitle'
     ? (sequence.subtitles ?? []).find((sub) => sub.id === selection.id) ?? null
     : null
@@ -211,7 +272,7 @@ export function TimelineInspector({
       className="tl-inspector"
       data-testid="timeline-inspector"
       aria-label="属性检查器"
-      onKeyDown={(event) => event.stopPropagation()}
+      onKeyDown={(event) => { if (event.key !== 'Escape' || (event.target as HTMLElement).matches('input,textarea,select')) event.stopPropagation() }}
     >
       <div className="tl-inspector-head">
         {selectedClip ? <Video size={14} /> : selectedSubtitle ? <Subtitles size={14} /> : selectedAudio ? <Music size={14} /> : <Sliders size={14} />}
@@ -221,16 +282,11 @@ export function TimelineInspector({
       </div>
 
       <div className="tl-inspector-body">
-        {selectedClip ? (
+        {selectedClip && bounds ? (
           <>
             <label className="tl-field">
               <span>镜头名称</span>
-              <input
-                type="text"
-                value={selectedClip.label}
-                maxLength={160}
-                onChange={(event) => onUpdateClip?.(selectedClip.id, { label: event.target.value })}
-              />
+              <ClipName clip={selectedClip} onCommit={(label) => onUpdateClip?.(selectedClip.id, { label })} />
             </label>
 
             {selectedClip.sourceNodeId && (
@@ -267,9 +323,10 @@ export function TimelineInspector({
               <label className="tl-field">
                 <span>镜次</span>
                 <select
-                  value={selectedClip.takeId ?? ''}
+                  value={takesByClipId![selectedClip.id].find((take) => take.active ?? take.takeId === selectedClip.takeId)?.takeId ?? ''}
                   onChange={(event) => onSwitchTake?.(selectedClip.id, event.target.value)}
                 >
+                  <option value="" disabled>选择已有镜次</option>
                   {takesByClipId![selectedClip.id].map((take) => (
                     <option key={take.takeId} value={take.takeId}>
                       {take.label}{take.durationSeconds ? ` (${take.durationSeconds.toFixed(1)}s)` : ''}
@@ -284,41 +341,49 @@ export function TimelineInspector({
                 label="起始"
                 unit="s"
                 value={selectedClip.startSeconds}
-                min={0}
-                max={86400}
+                min={bounds.left}
+                max={bounds.movableTo}
+                precision={3}
+                disabled={bounds.locked}
                 step={0.1}
                 testId="scrub-clip-start"
-                onChange={(startSeconds) => onUpdateClip?.(selectedClip.id, { startSeconds })}
+                onChange={(value) => changeRange('move', value - selectedClip.startSeconds)}
               />
               <ScrubbableNumberField
                 label="时长"
                 unit="s"
                 value={selectedClip.durationSeconds}
-                min={0.1}
-                max={86400}
+                min={minimum}
+                max={bounds.maxEnd - selectedClip.startSeconds}
+                precision={3}
+                disabled={bounds.locked}
                 step={0.1}
                 testId="scrub-clip-duration"
-                onChange={(durationSeconds) => onUpdateClip?.(selectedClip.id, { durationSeconds })}
+                onChange={(value) => changeRange('out', value - selectedClip.durationSeconds)}
               />
               <ScrubbableNumberField
                 label="入点"
                 unit="s"
                 value={selectedClip.trimInSeconds}
-                min={0}
-                max={86400}
+                min={selectedClip.trimInSeconds + bounds.earliestIn - selectedClip.startSeconds}
+                max={selectedClip.trimInSeconds + bounds.latestIn - selectedClip.startSeconds}
+                precision={3}
+                disabled={bounds.locked}
                 step={0.1}
                 testId="scrub-clip-trim-in"
-                onChange={(trimInSeconds) => onUpdateClip?.(selectedClip.id, { trimInSeconds })}
+                onChange={(value) => changeRange('in', value - selectedClip.trimInSeconds)}
               />
               <ScrubbableNumberField
                 label="出点"
                 unit="s"
                 value={selectedClip.trimOutSeconds}
-                min={0}
-                max={86400}
+                min={selectedClip.trimInSeconds + minimum}
+                max={Math.min(bounds.limit, selectedClip.trimInSeconds + bounds.maxEnd - selectedClip.startSeconds)}
+                precision={3}
+                disabled={bounds.locked}
                 step={0.1}
                 testId="scrub-clip-trim-out"
-                onChange={(trimOutSeconds) => onUpdateClip?.(selectedClip.id, { trimOutSeconds })}
+                onChange={(value) => changeRange('out', value - selectedClip.trimInSeconds - selectedClip.durationSeconds)}
               />
             </div>
 
@@ -459,11 +524,12 @@ export function TimelineInspector({
           </>
         ) : selectedAudio ? (
           <>
+            <div className="tl-inspector-meta">监看只播放镜头原声，不含配音和配乐。</div>
             <label className="tl-field">
               <span>音频名称</span>
               <input
                 type="text"
-                maxLength={160}
+                maxLength={maximumTimelineLabelLength}
                 value={selectedAudio.label}
                 onChange={(event) => onUpdateAudioClip?.(selectedAudio.id, { label: event.target.value })}
               />
@@ -530,7 +596,7 @@ export function TimelineInspector({
               <span>序列名称</span>
               <input
                 type="text"
-                maxLength={160}
+                maxLength={maximumTimelineLabelLength}
                 value={sequence.name}
                 onChange={(event) => onUpdateSequenceMeta?.({ name: event.target.value })}
               />
@@ -554,7 +620,7 @@ export function TimelineInspector({
                   onChange={(event) => onUpdateSequenceMeta?.({ fps: Number(event.target.value) })}
                 >
                   {timelineFpsOptions.map((fps) => (
-                    <option key={fps} value={fps}>{fps} fps</option>
+                    <option key={fps} value={fps}>每秒 {fps} 帧</option>
                   ))}
                 </select>
               </label>

@@ -32,8 +32,8 @@ describe('SessionTurnActivity', () => {
     const markup = renderToStaticMarkup(<SessionTurnActivity activity={activity()} />)
     expect(markup).toContain('<details class="v2-transcript-activity" data-testid="session-detail-turn-activity">')
     expect(markup).toContain('本轮：运行了 3 条命令，修改了 2 个文件')
-    expect(markup).toContain('<dt>改过的文件</dt><dd>app.ts、README.md</dd>')
-    expect(markup).toContain('<dt>跑过的命令（只列名字）</dt><dd>npm、git</dd>')
+    expect(markup).toContain('<dt>修改过的文件</dt><dd>app.ts、README.md</dd>')
+    expect(markup).toContain('<dt>执行过的命令（仅显示名称）</dt><dd>npm、git</dd>')
   })
 
   it('shows a plain line when there are no names to unfold', () => {

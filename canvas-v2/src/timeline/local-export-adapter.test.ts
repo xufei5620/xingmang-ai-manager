@@ -1,12 +1,20 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
+import type { PersistedWorkflowSequence } from '../model'
+import type { TimelineCodecs } from './composition-codecs'
+import { exportTimelineComposition } from './composition-export'
+import { buildDirectorStoryboardPlan } from './director-storyboard'
+import { resolveTimelineNodeDurationSeconds } from '../components/timeline/canvas-timeline-bridge'
 import { fullCanvasCapabilities } from '../host-capabilities.test-fixture'
 import { resolveCanvasCapabilities, v2EquivalentCapabilities } from '../host-capabilities'
 import {
   CANVAS_LOCAL_EXPORT_UNAVAILABLE_MESSAGE,
+  planTimelineExport,
+  saveTimelineOriginal,
   canUseCanvasLocalExport,
   createHostMediaRangeReader,
+  originalDurationMatchesSlot,
   runCanvasLocalStreamingExport,
   type CanvasLocalExportHostBridge,
 } from './local-export-adapter'
@@ -33,11 +41,14 @@ function createMockBridge(sourceBytes: Uint8Array) {
     const slice = sourceBytes.subarray(start ?? 0, end ?? sourceBytes.byteLength)
     return { totalBytes: sourceBytes.byteLength, mimeType: 'video/mp4', bytes: new Uint8Array(slice) }
   })
-  const beginLocalExport = vi.fn<NonNullable<CanvasLocalExportHostBridge['beginLocalExport']>>(async () => ({
-    sessionId: '11111111-1111-4111-8111-111111111111',
-    maximumBytes: 512 * 1024 * 1024,
-    maximumChunkBytes: 4 * 1024 * 1024,
-  }))
+  const beginLocalExport = vi.fn<NonNullable<CanvasLocalExportHostBridge['beginLocalExport']>>(async () => {
+    totalBytes = 0
+    return {
+      sessionId: '11111111-1111-4111-8111-111111111111',
+      maximumBytes: 512 * 1024 * 1024,
+      maximumChunkBytes: 4 * 1024 * 1024,
+    }
+  })
   const writeLocalExportChunk = vi.fn<NonNullable<CanvasLocalExportHostBridge['writeLocalExportChunk']>>(async ({ position, bytes }) => {
     writtenChunks.push({ position, bytes: new Uint8Array(bytes) })
     totalBytes = Math.max(totalBytes, position + bytes.byteLength)
@@ -65,7 +76,7 @@ function createMockBridge(sourceBytes: Uint8Array) {
   return { bridge, writtenChunks, abortedSessions }
 }
 
-describe('local-export-adapter (Contract 2 zero-network streaming bridge)', () => {
+describe('local-export-adapter (zero-network streaming bridge)', () => {
   it('returns clear Chinese error when host lacks localCompose capability or bridge methods', async () => {
     const { bridge } = createMockBridge(new Uint8Array(16))
     expect(canUseCanvasLocalExport(bridge, v2EquivalentCapabilities)).toBe(false)
@@ -172,4 +183,171 @@ describe('local-export-adapter (Contract 2 zero-network streaming bridge)', () =
       expect(source, name).not.toMatch(/\/api\//)
     }
   })
+})
+
+function unedited(): PersistedWorkflowSequence {
+  return {
+    id: 's', name: '原片', aspectRatio: '16:9', fps: 24,
+    clips: [{ id: 'c', assetId: validAssetId, mediaKind: 'video', label: '现有视频',
+      startSeconds: 0, durationSeconds: 3, trimInSeconds: 0, trimOutSeconds: 3,
+      sourceDurationSeconds: 3, transitionOut: { kind: 'cut', durationSeconds: 0 } }],
+  }
+}
+
+describe('original-only export safety', () => {
+  it('rejects every non-identity edit before reading an asset or starting a session', async () => {
+    const original = unedited()
+    expect(planTimelineExport(original)).toMatchObject({ kind: 'original', assetId: validAssetId })
+    const template = buildDirectorStoryboardPlan({ idea: '四个镜头' }).sequence
+    for (const clip of template.clips) { clip.assetId = validAssetId; clip.mediaKind = 'video' }
+    const source = original.clips[0]
+    const complex: PersistedWorkflowSequence[] = [
+      template, { ...original, clips: [source, { ...source, id: 'other', startSeconds: 3 }] },
+      { ...original, subtitles: template.subtitles }, { ...original, audioClips: template.audioClips },
+      ...[
+        { startSeconds: 1 }, { trimInSeconds: 0.2 }, { trimOutSeconds: 2 },
+        { durationSeconds: 4 }, { sourceDurationSeconds: 4 }, { muted: true }, { gain: 0.5 },
+        { unconfirmed: true }, { unrecorded: true }, { assetId: undefined }, { assetId: 'invalid' },
+        { mediaKind: 'image' as const }, { transitionOut: { kind: 'dissolve' as const, durationSeconds: 0.2 } },
+        { transitionOut: { kind: 'fade-black' as const, durationSeconds: 1 } },
+      ].map((change) => ({ ...original, clips: [{ ...source, ...change }] })),
+    ]
+    const { bridge } = createMockBridge(new Uint8Array(20))
+    for (const sequence of complex) {
+      expect(planTimelineExport(sequence).kind).toBe('blocked')
+      await expect(saveTimelineOriginal(sequence, { bridge, capabilities: localComposeEnabledProfile })).rejects.toThrow()
+    }
+    expect(bridge.readMediaRange).not.toHaveBeenCalled()
+    expect(bridge.beginLocalExport).not.toHaveBeenCalled()
+    expect(bridge.finishLocalExport).not.toHaveBeenCalled()
+  })
+
+  it('gives the original-only reason before a missing shot, so nobody fills in footage that still cannot be saved', () => {
+    const originalOnly = '画布只能保存单段未剪辑的原片；剪辑后的成片请到创作页「视频」导出。'
+    const template = buildDirectorStoryboardPlan({ idea: '四个镜头' }).sequence
+    expect(template.clips.some((clip) => !clip.assetId)).toBe(true)
+    expect(planTimelineExport(template)).toEqual({ kind: 'blocked', message: originalOnly })
+    const source = unedited().clips[0]
+    expect(planTimelineExport({ ...unedited(), clips: [{ ...source, trimInSeconds: 0.2 }] })).toEqual({ kind: 'blocked', message: originalOnly })
+    expect(planTimelineExport({ ...unedited(), clips: [{ ...source, assetId: undefined }] })).toEqual({
+      kind: 'blocked', message: '第 1 个镜头缺少可用素材，请先在时间轴选择已有镜次，或回到源节点核对结果。',
+    })
+  })
+
+  it('accepts a generated clip whose measured length the pool rounded, and still refuses a different clip', () => {
+    // 121 frames at 24 per second, as a generated MP4 reports it in its header.
+    const measured = 121 / 24
+    const slot = resolveTimelineNodeDurationSeconds({ id: 'v', data: { result: { kind: 'video', durationSeconds: measured } } } as never, 'video')
+    expect(slot).toBe(5.04)
+    expect(originalDurationMatchesSlot(measured, slot, 24)).toBe(true)
+    expect(originalDurationMatchesSlot(5.005, 5, 60)).toBe(true)
+    expect(originalDurationMatchesSlot(5, 6, 24)).toBe(false)
+    expect(originalDurationMatchesSlot(5.03, 5, 24)).toBe(false)
+    expect(originalDurationMatchesSlot(5.01, 5, 60)).toBe(false)
+    expect(originalDurationMatchesSlot(Number.NaN, 5, 24)).toBe(false)
+    expect(originalDurationMatchesSlot(5, 0, 24)).toBe(false)
+    expect(originalDurationMatchesSlot(5.01, 5, Number.NaN)).toBe(true)
+  })
+
+  it('rejects incomplete and inconsistent ranges', async () => {
+    const { bridge } = createMockBridge(new Uint8Array(10))
+    const reader = createHostMediaRangeReader('video', validAssetId, { bridge, capabilities: localComposeEnabledProfile })
+    expect(await reader.getSize()).toBe(10)
+    for (const [totalBytes, size] of [[10, 0], [10, 9], [11, 10], [10, 11]]) {
+      bridge.readMediaRange.mockResolvedValueOnce({ totalBytes, mimeType: 'video/mp4', bytes: new Uint8Array(size) })
+      await expect(reader.read(0, 10)).rejects.toThrow()
+    }
+  })
+
+  it('aborts on a short write, an empty stream or a missing receipt', async () => {
+    const { bridge } = createMockBridge(new Uint8Array(10))
+    const write = () => runCanvasLocalStreamingExport({
+      bridge, capabilities: localComposeEnabledProfile,
+      produce: async (writer) => { await writer.writeChunk(0, new Uint8Array(10)) },
+    })
+    bridge.writeLocalExportChunk.mockResolvedValueOnce({ writtenBytes: 8, totalBytes: 8 })
+    await expect(write()).rejects.toThrow()
+    await expect(runCanvasLocalStreamingExport({ bridge, capabilities: localComposeEnabledProfile, produce: async () => {} })).rejects.toThrow()
+    expect(bridge.finishLocalExport).not.toHaveBeenCalled()
+    expect(bridge.abortLocalExport).toHaveBeenCalledTimes(2)
+    bridge.finishLocalExport.mockResolvedValueOnce({ assetId: '', mimeType: 'video/mp4', fileName: 'bad.mp4', localUrl: '', taskId: 'bad' })
+    await expect(write()).rejects.toThrow()
+  })
+})
+
+it('aborts once while a producer is stalled, and never aborts an accepted finalization', async () => {
+  for (const finalizing of [false, true]) {
+    const { bridge } = createMockBridge(new Uint8Array(2))
+    const controller = new AbortController()
+    let release!: () => void
+    const stalled = new Promise<void>((resolve) => { release = resolve })
+    if (finalizing) {
+      const finish = bridge.finishLocalExport.getMockImplementation()!
+      bridge.finishLocalExport.mockImplementationOnce(async (id) => {
+        await stalled
+        return finish(id)
+      })
+    }
+    const pending = runCanvasLocalStreamingExport({
+      bridge, signal: controller.signal, capabilities: localComposeEnabledProfile,
+      async produce(writer) {
+        await writer.writeChunk(0, new Uint8Array([1, 2]))
+        if (!finalizing) await stalled
+      },
+    })
+    await vi.waitFor(() => expect(finalizing ? bridge.finishLocalExport : bridge.writeLocalExportChunk).toHaveBeenCalledOnce())
+    controller.abort()
+    const immediate = bridge.abortLocalExport.mock.calls.length
+    release()
+    if (finalizing) await expect(pending).resolves.toMatchObject({ mimeType: 'video/mp4' })
+    else await expect(pending).rejects.toThrow()
+    expect(immediate).toBe(finalizing ? 0 : 1)
+    expect(bridge.abortLocalExport).toHaveBeenCalledTimes(finalizing ? 0 : 1)
+    expect(bridge.finishLocalExport).toHaveBeenCalledTimes(finalizing ? 1 : 0)
+  }
+})
+
+it('checks the current scope again between two pieces of one encoded chunk', async () => {
+  const { bridge } = createMockBridge(new Uint8Array(2))
+  bridge.beginLocalExport.mockResolvedValueOnce({ sessionId: 'a', maximumBytes: 8, maximumChunkBytes: 2 })
+  let current = true
+  bridge.writeLocalExportChunk.mockImplementationOnce(async () => {
+    current = false
+    return { writtenBytes: 2, totalBytes: 2 }
+  })
+  await expect(runCanvasLocalStreamingExport({
+    bridge, isCurrent: () => current, capabilities: localComposeEnabledProfile,
+    async produce(writer) { await writer.writeChunk(0, new Uint8Array(4)) },
+  })).rejects.toThrow(/工程或剪辑/)
+  expect(bridge.writeLocalExportChunk).toHaveBeenCalledOnce()
+  expect(bridge.abortLocalExport).toHaveBeenCalledOnce()
+  expect(bridge.finishLocalExport).not.toHaveBeenCalled()
+})
+
+it('fails closed without a desktop bridge or on late metadata from an old scope', async () => {
+  const { bridge } = createMockBridge(new Uint8Array(8))
+  let current = true
+  const loadCodecs = vi.fn(async (): Promise<TimelineCodecs> => ({
+    async inspect(source) {
+      expect(Object.keys(source).sort()).toEqual(['getSize', 'kind', 'read'])
+      expect(await source.getSize()).toBe(8)
+      await expect(source.read(0, 4 * 1024 * 1024 + 1)).rejects.toThrow(/素材读取异常/)
+      current = false
+      await expect(source.read(0, 1)).rejects.toThrow(/工程或剪辑/)
+      return { duration: 3 }
+    },
+    frames: vi.fn(), samples: vi.fn(), caption: vi.fn(), prepare: vi.fn(),
+  }))
+  const options = {
+    bridge, isCurrent: () => current, onProgress: vi.fn(), resolution: 720 as const,
+    signal: new AbortController().signal, capabilities: localComposeEnabledProfile, loadCodecs,
+  }
+  await expect(exportTimelineComposition(unedited(), {
+    ...options, capabilities: { ...localComposeEnabledProfile, host: 'web' },
+  })).rejects.toThrow(/暂不支持在画布中导出成片/)
+  await expect(exportTimelineComposition(unedited(), { ...options, bridge: {} })).rejects.toThrow(/暂不支持在画布中导出成片/)
+  expect(loadCodecs).not.toHaveBeenCalled()
+  await expect(exportTimelineComposition(unedited(), options)).rejects.toThrow(/工程或剪辑/)
+  expect(bridge.readMediaRange).toHaveBeenCalledOnce()
+  expect(bridge.beginLocalExport).not.toHaveBeenCalled()
 })

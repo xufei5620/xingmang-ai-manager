@@ -693,6 +693,42 @@ test('a paid picture that did not download offers 重新下载 under its reply a
   } finally { await page.close() }
 })
 
+// 发版前复查 C4-28：停了以后主进程接着收的那张图生成了、扣了费却没下下来，那条回复跟当场没下下来一样放「重新下载」。
+test('a picture still coming in after a stop that did not download offers 重新下载 under its reply', async () => {
+  const failed = '图片已生成但下载失败，本次可能已扣费，请勿立即重复提交；请先检查网络，稍后再重新生成'
+  const stopped = '已停止等待，服务端仍可能完成生成并计费，完成后图片将存入作品库'
+  const page = await open('cancelReject=1')
+  try {
+    await ready(page)
+    await allPrepared(page)
+    await page.getByTestId('chat-mode').getByRole('button', { name: '图片生成' }).click()
+    const request = await sendImage(page, 'A paid scene', 1)
+    await page.getByTestId('chat-stop').click()
+    const confirm = page.getByTestId('chat-confirm')
+    await confirm.getByRole('checkbox').check()
+    await confirm.getByRole('button', { name: '停止等待', exact: true }).click()
+    await page.getByText(stopped, { exact: true }).waitFor()
+
+    // Word about some other request changes nothing.
+    await emit(page, { requestId: 'someone-else', type: 'image-download-held' })
+    assert.equal(await page.getByTestId('chat-error-redownload').count(), 0)
+
+    await emit(page, { requestId: request.requestId, type: 'image-download-held' })
+    const reply = page.locator('.chat-message[data-status="error"]').last()
+    const button = reply.getByTestId('chat-error-redownload')
+    await button.waitFor()
+    assert.equal(await reply.locator('.chat-message-error').evaluate((line) => line.firstChild.textContent), failed)
+    assert.equal(await reply.getByTestId('chat-error-redownload-note').innerText(), '图片仍可重新下载，不会再次产生扣费')
+    assert.equal(await page.getByText(stopped, { exact: true }).count(), 0)
+
+    await button.click()
+    const recovered = page.locator('[data-testid^="chat-message-"][data-status="complete"]').last()
+    await recovered.getByRole('button', { name: '查看生成图片' }).waitFor()
+    assert.deepEqual((await calls(page, 'retry-download')).map((call) => call.input), [request.requestId])
+    assert.equal((await calls(page, 'image')).length, 1, 'downloading again never pays again')
+  } finally { await page.close() }
+})
+
 test('canceling paid image work requires acknowledgement and ignores a late asset result', async () => {
   const page = await open('cancelReject=1')
   try {
@@ -2164,6 +2200,8 @@ test('regenerating a video whose submission got no answer reuses its request id 
     await failed.getByRole('button', { name: '重新生成', exact: true }).click()
     await dialog.waitFor()
     assert.equal(await page.getByTestId('chat-confirm-unconfirmed').count(), 0)
+    // 会先接回那一单，确认框不说「会发起新的付费请求」，说清查到了不再扣费。
+    assert.equal(await dialog.locator('p').first().textContent(), '将先查询上次已提交的任务，查到即取回、不再扣费；查不到才会发起新的付费请求。此条及之后的回复将被替换。')
     await dialog.getByRole('button', { name: '重新生成', exact: true }).click()
     assert.equal(await nextCall(page, 'video-resume', 0), slow.requestId)
     assert.equal((await calls(page, 'video')).length, 2, 'asks for the old job first')

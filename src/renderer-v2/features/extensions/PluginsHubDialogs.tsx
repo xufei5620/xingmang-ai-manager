@@ -45,7 +45,7 @@ export function familyNames(ids: readonly string[]): string {
 export function hubChoiceNote(state: HubTargetState, provider: Provider): string | null {
   if (state.state === 'installed') return '已安装'
   if (state.state === 'tool-missing') return `本机尚未安装 ${extensionToolName(provider)}`
-  if (state.state === 'vendor-only') return `插件各家格式不通用，这一条只有 ${extensionFamilies[state.vendor].name} 版`
+  if (state.state === 'vendor-only') return `插件格式因工具而异，此项仅提供 ${extensionFamilies[state.vendor].name} 版本`
   if (state.state === 'unsupported') return '不支持'
   return null
 }

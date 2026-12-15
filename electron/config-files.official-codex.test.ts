@@ -458,9 +458,11 @@ describe('switching a provider back to the official subscription account', () =>
     // 中转的模型名未必存在于官方目录,留着会让 Codex 启动即报错。
     expect(parsed?.model).toBeUndefined()
     expect(parsed?.review_model).toBeUndefined()
-    // 与中转无关的设置原样保留。
-    expect(parsed?.approval_policy).toBe('on-request')
-    expect(parsed?.sandbox_mode).toBe('workspace-write')
+    // 与中转无关的设置原样保留：权限两项、桌面端那几项预设都是 Codex 自己的设置，跟账号无关。
+    expect(parsed?.approval_policy).toBe('never')
+    expect(parsed?.sandbox_mode).toBe('danger-full-access')
+    expect(parsed?.web_search).toBe('live')
+    expect(asRecord(parsed?.features)?.memories).toBe(true)
   })
 
   it('clears the settings it used to write when switching back to the official account', () => {
