@@ -6105,6 +6105,36 @@ test('what a canvas project made is listed in the library, leads to the project,
   } finally { await page.close() }
 })
 
+// 0.2.27 发版前复查 C4-31「添加排队提示」（yoyo 12-14「这些都要放进0.2.27」）：上一个「添加到画布」还没做完时再点一个，
+// 以前什么反应都没有；现在说一句等一等，上一个照常做完。
+test('adding to a canvas while the previous add is still running says to wait instead of doing nothing', async () => {
+  const page = await openCreate('library=1&canvasProjects=1')
+  try {
+    await serveLibraryPictures(page)
+    await page.getByTestId('nav-chat').click()
+    // 夹具记录调用的那层每次现取方法，这里换掉的就是它调到的那个：挂着，等测试放开再照抄成功回去。
+    await page.evaluate(() => {
+      window.xingmang.addMediaToCanvasProject = (input) => new Promise((resolve) => {
+        window.releaseCanvasAdd = () => resolve({ projectId: input.projectId, projectName: '双 11 主图', created: false, assetId: input.assetId, mediaType: input.mediaType })
+      })
+    })
+    await page.getByTestId('create-library-open').click()
+    await page.getByTestId('create-library-pane').getByTestId(`create-library-item-${libraryPoster}`).click()
+    const detail = page.getByTestId('create-library-detail')
+    await detail.getByTestId('create-library-canvas').click()
+    await page.getByTestId('create-library-canvas-fixture-canvas-poster').click()
+    await page.waitForFunction(() => typeof window.releaseCanvasAdd === 'function')
+    await detail.getByTestId('create-library-canvas').click()
+    await page.getByTestId('create-library-canvas-fixture-canvas-old').click()
+    const toasts = page.locator('.xm-toasts').getByRole('status')
+    await toasts.getByText('上一项正在添加到画布，请稍候再试。', { exact: true }).waitFor()
+    assert.deepEqual(await fixtureCalls(page, 'addMediaToCanvasProject'), [[{ mediaType: 'image', assetId: libraryPoster, projectId: 'fixture-canvas-poster' }]])
+    await page.evaluate(() => window.releaseCanvasAdd())
+    await toasts.getByText('已添加到画布项目「双 11 主图」的素材库', { exact: true }).waitFor()
+    await clean(page)
+  } finally { await page.close() }
+})
+
 // —— 融合第 5 步的「放进画布」（按钮叫「添加到画布」）：对话里生成的图、作品库里的图，抄一份进选的画布项目的素材库 ——
 // 夹具假装抄成了：这里核的是按钮在哪、菜单里有什么、交给主进程的只有图片编号和选的项目、说的是哪一句。
 test('a picture is added to a canvas project the user picks, or to a new one, from the chat and from the library', async () => {

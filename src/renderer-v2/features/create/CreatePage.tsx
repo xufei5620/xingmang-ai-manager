@@ -340,8 +340,9 @@ function CreateScope({ bridge, accountScope, active = true, site, videoAccess, o
   // 「添加到画布」（融合第 5 步 + Phase 4 多媒体统一入口）：把图片、视频或音频抄一份进选的画布项目的素材库，
   // null 是先新建一个项目。抄在主进程，这里只交媒体类型、素材编号和选的项目。前一次还没回来就不接第二次：
   // 连点两下「新建画布项目」不该建出两个。成了、没成都重读一遍项目清单：新建的要出现在左边，刚被归档、删掉的要从菜单里拿掉。
+  // 不接的那一次说一句（C4-31「添加排队提示」，yoyo 12-14「这些都要放进0.2.27」）：以前点了什么反应都没有，像是坏了。
   const addMediaToCanvas = (projectId: string | null, assetId: string, mediaType: CanvasIntakeMediaType, description: string) => {
-    if (addingToCanvas.current) return
+    if (addingToCanvas.current) { toast.show('上一项正在添加到画布，请稍候再试。', 'warn'); return }
     addingToCanvas.current = true
     const ticket = owner.capture()
     submitCanvasMediaIntake(bridge, projectId, assetId, mediaType, description).then((result) => {
