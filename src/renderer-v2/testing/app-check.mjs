@@ -12121,6 +12121,22 @@ test('the paid Codex check waits for startup account restore instead of reportin
   } finally { await page.close() }
 })
 
+// 接手 #2375 第 4 件：按需加载的一页这份代码没读进来，出错页点「重新开始」以前只是再渲染一遍，还是同一个失败。
+test('a page whose code failed to load opens after a restart from the failure screen', async () => {
+  const page = await open('')
+  try {
+    let blocked = true
+    await page.route(/pages-business/, (route) => blocked ? route.abort() : route.continue())
+    await page.getByTestId('nav-settings').click()
+    await page.getByTestId('startup-splash-retry').waitFor()
+    blocked = false
+    await page.getByTestId('startup-splash-retry').click()
+    await page.getByTestId('nav-settings').click()
+    await page.getByTestId('page-settings').waitFor()
+    await clean(page)
+  } finally { await page.close() }
+})
+
 test('the paid Codex check stays hidden when Codex is not installed', async () => {
   const page = await open('codexMissing=1')
   try {

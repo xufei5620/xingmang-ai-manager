@@ -56,6 +56,7 @@ import { useNetworkLocation } from './features/shell/useNetworkLocation'
 import { latestNetworkLocation } from './features/shell/network'
 import { platformApi } from './platform-api'
 import { FailureBoundary } from './features/app/FailureBoundary'
+import { loadPage } from './features/app/page-load'
 import { PageLoading } from './features/app/PageLoading'
 import { OperationErrorDialog, type OperationFailure } from './features/app/OperationErrorDialog'
 import { NodeReplaceDialog } from './features/tools/NodeReplaceDialog'
@@ -108,10 +109,10 @@ import { jobToolName } from './features/tools/tool-jobs'
 import { resolveToolKeySyncFailure } from './features/tools/key-sync-failure'
 import './business.css'
 
-const BusinessPage = lazy(() => import('./pages-business').then((module) => ({ default: module.BusinessPage })))
+const BusinessPage = lazy(loadPage(() => import('./pages-business').then((module) => ({ default: module.BusinessPage }))))
 // 「创作」：聊天、画布、视频剪辑合成的一页（融合第 1 步），对话那一半还是 features/chat。
-const CreatePage = lazy(() => import('./features/create').then((module) => ({ default: module.CreatePage })))
-const AccelerationPage = lazy(() => import('./features/acceleration/AccelerationPage').then((module) => ({ default: module.AccelerationPage })))
+const CreatePage = lazy(loadPage(() => import('./features/create').then((module) => ({ default: module.CreatePage }))))
+const AccelerationPage = lazy(loadPage(() => import('./features/acceleration/AccelerationPage').then((module) => ({ default: module.AccelerationPage }))))
 const pageLoading = <PageLoading />
 
 /**
