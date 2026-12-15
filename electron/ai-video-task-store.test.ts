@@ -1,12 +1,34 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AI_VIDEO_TASK_VERSION, AiVideoTaskStore, MAXIMUM_FINISHED_VIDEO_TASKS, MAXIMUM_UNCONFIRMED_VIDEO_REQUESTS, type StoredAiVideoTask } from './ai-video-task-store'
+
+// Lets a test make the next few reads fail the way a file held open by an
+// antivirus scanner or backup tool does on Windows; everything else is the real
+// safe-local-data module.
+const failingReads = vi.hoisted(() => ({ remaining: 0, code: 'EBUSY', calls: 0 }))
+vi.mock('./safe-local-data', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./safe-local-data')>()
+  return {
+    ...actual,
+    readSafeUtf8File: async (...args: Parameters<typeof actual.readSafeUtf8File>) => {
+      failingReads.calls += 1
+      if (failingReads.remaining > 0) {
+        failingReads.remaining -= 1
+        throw Object.assign(new Error(`${failingReads.code}: resource busy or locked, open '${String(args[0])}'`), { code: failingReads.code })
+      }
+      return actual.readSafeUtf8File(...args)
+    },
+  }
+})
 
 const roots: string[] = []
 
 afterEach(() => {
+  failingReads.remaining = 0
+  failingReads.code = 'EBUSY'
+  failingReads.calls = 0
   for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true })
 })
 
@@ -81,6 +103,51 @@ describe('AiVideoTaskStore', () => {
     fs.writeFileSync(filePath, '{invalid', 'utf8')
     expect(await store.list(7)).toEqual([])
     expect(fs.readdirSync(path.dirname(filePath)).some((entry) => entry.includes('.corrupt-'))).toBe(true)
+  })
+
+  it('keeps every paid task when the record cannot be opened for a moment', async () => {
+    const { root, store } = fixture()
+    await store.upsert(task())
+    const filePath = path.join(root, 'user-7', 'video-tasks.json')
+    failingReads.calls = 0
+    failingReads.remaining = 1
+
+    expect(await store.list(7)).toEqual([task()])
+    expect(failingReads.calls).toBe(2)
+    expect(fs.readdirSync(path.dirname(filePath)).some((entry) => entry.includes('.corrupt-'))).toBe(false)
+  })
+
+  it('leaves a record it cannot read in place and refuses, rather than starting over empty', async () => {
+    const { root, store } = fixture()
+    await store.upsert(task())
+    const filePath = path.join(root, 'user-7', 'video-tasks.json')
+    const before = fs.readFileSync(filePath, 'utf8')
+    failingReads.code = 'EPERM'
+    failingReads.remaining = 100
+
+    await expect(store.list(7)).rejects.toMatchObject({ code: 'EPERM' })
+    // Nothing is paid for yet here, so refusing costs nothing; writing an empty
+    // list over the file would have cost every clip still waiting to come back.
+    await expect(store.reserve(7)).rejects.toMatchObject({ code: 'EPERM' })
+    await expect(store.markUnconfirmed(7, 'request-2')).rejects.toMatchObject({ code: 'EPERM' })
+    expect(fs.readFileSync(filePath, 'utf8')).toBe(before)
+    expect(fs.readdirSync(path.dirname(filePath)).some((entry) => entry.includes('.corrupt-'))).toBe(false)
+
+    failingReads.remaining = 0
+    expect(await store.list(7)).toEqual([task()])
+  })
+
+  it('does not wait on a read failure that will not clear by itself', async () => {
+    const { root, store } = fixture()
+    await store.upsert(task())
+    failingReads.code = 'EIO'
+    failingReads.calls = 0
+    failingReads.remaining = 1
+
+    await expect(store.list(7)).rejects.toMatchObject({ code: 'EIO' })
+    expect(failingReads.calls).toBe(1)
+    expect(fs.readdirSync(path.join(root, 'user-7')).some((entry) => entry.includes('.corrupt-'))).toBe(false)
+    expect(await store.list(7)).toEqual([task()])
   })
 
   it('carries the prompt so a task resumed after a restart can still label its clip', async () => {

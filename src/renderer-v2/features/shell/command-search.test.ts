@@ -91,6 +91,9 @@ describe('searchCommands', () => {
       { key: 'action:open-canvas', group: 'action', label: '打开画布窗口', page: 'canvas' },
     ])
     expect(searchCommands('工作流').some((item) => item.key === 'action:open-canvas')).toBe(true)
+    // 卡片和窗口都叫「创作工坊」，搜旧名「无限画布」也还找得到（复查 J-3）。
+    expect(searchCommands('创作工坊').some((item) => item.key === 'action:open-canvas')).toBe(true)
+    expect(searchCommands('无限画布').some((item) => item.key === 'action:open-canvas')).toBe(true)
     expect(searchCommands('画布', { pageVisible: (page) => page !== 'canvas' }).some((item) => item.key === 'action:open-canvas')).toBe(false)
   })
 

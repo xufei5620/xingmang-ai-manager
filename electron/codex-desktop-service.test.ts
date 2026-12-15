@@ -9,6 +9,8 @@ import type { MacosCodexAppInspection } from './macos-codex-app'
 import { scanPowerShell, unbalancedBracket } from './powershell-script-scan.test-support'
 import { buildPowerShellJsonOutputStatements, powerShellUtf8OutputStatement } from './powershell-constrained-language'
 import { AppSettingsStore } from './app-settings'
+import type { DesktopBucketPackageId } from './desktop-package-bucket'
+import { createMacosDesktopLatestVersionLookup } from './macos-desktop-app-update'
 import { InstallationQueue } from './installation-queue'
 import { installationQueueWaitingMessage } from './installation-queue-copy'
 import { createAccountWorkGate } from './account-work-gate'
@@ -37,6 +39,7 @@ import {
   buildCodexDesktopWindowsProbes,
   buildDesktopUpdateStatus,
   canAttemptCodexDesktopFirstInstallFallback,
+  codexDesktopChineseLocaleAfterPlainFallback,
   initialCodexDesktopChineseLocale,
   buildCodexDesktopActivationFailureSummary,
   describeCodexDesktopLaunchFailure,
@@ -1948,13 +1951,32 @@ describe('initialCodexDesktopChineseLocale', () => {
     expect(initialCodexDesktopChineseLocale({ chineseSuspended: true }, false)).toBeUndefined()
     expect(initialCodexDesktopChineseLocale({}, true)).toBeUndefined()
     expect(initialCodexDesktopChineseLocale({ injectChinese: true }, true)?.status).toBe('failed')
-    expect(initialCodexDesktopChineseLocale({ injectChinese: true }, false)?.status).toBe('restart-required')
   })
 
-  it('does not ask to restart an already open Codex when the patch was only given by default', () => {
-    // Most often 星芒 patched it on the previous open; a reminder on every click would only nag.
+  it('does not ask to restart an already open Codex, whether the customer asked for Chinese or it was given by default', () => {
+    // Most often 星芒 patched it on the previous open; a reminder on every click would only nag (复查 D3).
+    // Enabling Chinese in the config dialog restarts Codex by itself, so that stays the retry path.
+    expect(initialCodexDesktopChineseLocale({ injectChinese: true }, false)).toBeUndefined()
     expect(initialCodexDesktopChineseLocale({ injectChinese: true, chineseByDefault: true }, false)).toBeUndefined()
     expect(initialCodexDesktopChineseLocale({ injectChinese: true, chineseByDefault: true }, true)?.status).toBe('failed')
+  })
+})
+
+describe('codexDesktopChineseLocaleAfterPlainFallback', () => {
+  it('stays quiet when a default patch could not start Codex with the debugging port and it opened plainly instead', () => {
+    // A PowerShell held to ConstrainedLanguage refuses the activation script every time, so 「重开 Codex 重试」
+    // can never help; 0.2.26 showed these customers nothing because the patch was opt-in.
+    const pending = initialCodexDesktopChineseLocale({ injectChinese: true, chineseByDefault: true }, true)
+    expect(pending?.status).toBe('failed')
+    expect(codexDesktopChineseLocaleAfterPlainFallback({ chineseByDefault: true }, pending)).toBeUndefined()
+  })
+
+  it('still tells a customer who asked for Chinese that this open is not Chinese', () => {
+    const asked = initialCodexDesktopChineseLocale({ injectChinese: true }, true)
+    expect(codexDesktopChineseLocaleAfterPlainFallback({}, asked)).toEqual(asked)
+    const off = initialCodexDesktopChineseLocale({ chineseSuspended: true }, true)
+    expect(codexDesktopChineseLocaleAfterPlainFallback({}, off)).toEqual(off)
+    expect(codexDesktopChineseLocaleAfterPlainFallback({}, undefined)).toBeUndefined()
   })
 })
 
@@ -2543,6 +2565,22 @@ describe('Codex Desktop updates on macOS', () => {
     expect(cancelled.signals).toEqual([])
   })
 
+  // B06: on a Mac the card menu offers 检查更新, which runs a forced scan. The bucket answer is kept for six
+  // hours, so without forgetting it the click would only re-read the installed version.
+  it('reads the bucket again for a forced update check', async () => {
+    const readPackage = vi.fn(async (id: DesktopBucketPackageId) => ({
+      id, version: '26.1003.2', url: `https://bucket.example/${id}`, bytes: 1, sha256: '0'.repeat(64), contentType: 'application/zip',
+    }))
+    const f = updateFixture(installed('26.930.31730'), {
+      latestMacosDesktopVersions: createMacosDesktopLatestVersionLookup({ fetch: vi.fn<typeof fetch>(), readPackage }),
+    })
+    await f.service.inspectCodexDesktopUpdate()
+    await f.service.inspectCodexDesktopUpdate()
+    expect(readPackage).toHaveBeenCalledTimes(1)
+    await expect(f.service.inspectCodexDesktopUpdate(true)).resolves.toMatchObject({ latestVersion: '26.1003.2', updateState: 'available' })
+    expect(readPackage).toHaveBeenCalledTimes(2)
+  })
+
   it('reports an update that found nothing newer as unchanged', async () => {
     const f = updateFixture(installed('26.930.31730'), {
       installMacosDesktopApp: async () => ({ version: '26.930.31730', path: '/Applications/ChatGPT.app', unchanged: true }),
@@ -2675,6 +2713,34 @@ describe('Codex Desktop official offline package', () => {
     temporaryDirectories.push(directory)
     return path.join(directory, 'ChatGPT-x64.msix')
   }
+
+  it('keeps a replacement placed during a failed signature inspection', async () => {
+    const destination = officialDestination()
+    const { fetchMock, requested } = officialFetch()
+    const failure = new Error('signature rejected')
+    await expect(downloadCodexDesktopOfficialPackage({
+      architecture: 'x64', destination, installedVersion: null, knownVersion: '26.930.1.0', fetchImplementation: fetchMock,
+      inspectPackage: async () => {
+        fs.renameSync(destination, destination + '.old')
+        fs.writeFileSync(destination, 'new job')
+        throw failure
+      },
+    })).rejects.toBe(failure)
+    expect(requested).toEqual([packageUrl])
+    expect(fs.readFileSync(destination, 'utf8')).toBe('new job')
+  })
+
+  it('preserves a previous file when the official download did not acquire its destination', async () => {
+    const destination = officialDestination()
+    fs.writeFileSync(destination, 'TEST_CACHED')
+    const { fetchMock, requested } = officialFetch()
+    await expect(downloadCodexDesktopOfficialPackage({
+      architecture: 'x64', destination, installedVersion: null, knownVersion: null, fetchImplementation: fetchMock,
+      inspectPackage: async () => officialMetadata('26.930.1.0'),
+    })).rejects.toMatchObject({ code: 'EEXIST' })
+    expect(requested).toEqual([manifestUrl, packageUrl])
+    expect(fs.readFileSync(destination, 'utf8')).toBe('TEST_CACHED')
+  })
 
   it('words the official download step the way the customer was told', () => {
     const storeFailed = { storeFailure: '无法连接微软商店' }

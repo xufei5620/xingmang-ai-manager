@@ -18,7 +18,7 @@ import { savedAccountId } from './saved-accounts'
 import { createAccountWorkGate, type QueuedAccountWork } from './account-work-gate'
 import { accelerationBonusCode } from './acceleration-contract'
 import { managedCliKeyProfiles, providerIds } from './catalog'
-import { managedKeyQuotaExhaustedMessage } from './account-key-quota'
+import { inheritedKeyExpiredMessage, managedKeyQuotaExhaustedMessage, revokedAccountKeyMessage } from './account-key-quota'
 import { DEFAULT_CODEX_MODEL } from './cli-model-defaults'
 import { createManagedKeyReplacementStore, managedKeyReplacementUnreadableRevokeMessage, type ManagedKeyReplacementStore } from './managed-key-replacement-store'
 import { externalUrlBlockedErrorName, isExternalUrlBlockedError } from './external-url-blocked'
@@ -266,6 +266,7 @@ function trustedEvent(url = 'http://localhost:5173/', senderId = 101) {
       isDestroyed: () => false,
       send: vi.fn(),
       once: vi.fn(),
+      on: vi.fn(),
     },
   }
 }
@@ -7530,16 +7531,18 @@ describe('hand-written parse validators in ipc.ts (issue #15)', () => {
       expect(service.launchProvider).toHaveBeenCalledWith('codex', nativeFolder('C:\\projects\\demo'), 'resumeLast', '0199a3c2-7b1e-7d40-9f5a-2c3d4e5f6a7b')
     })
 
-    it('falls back to the latest one in the folder when the record is gone or elsewhere', async () => {
+    // #2375 R8：以前核对不上就退回按目录接最近一条，接上的不是点的那条。
+    it('opens nothing instead of the latest one in the folder when the record is gone or elsewhere', async () => {
       const { service, providerSessionsService } = register()
       const handler = electronMocks.handlers.get('cli:launch')!
       providerSessionsService.resolveResumeTarget.mockRejectedValueOnce(new Error('未找到这条记录'))
-      await handler(trustedEvent(), 'codex', nativeFolder('C:\\projects\\demo'), 'resumeLast', 'codex:0199a3c2-7b1e-7d40-9f5a-2c3d4e5f6a7b')
-      expect(service.launchProvider).toHaveBeenLastCalledWith('codex', nativeFolder('C:\\projects\\demo'), 'resumeLast')
+      await expect(handler(trustedEvent(), 'codex', nativeFolder('C:\\projects\\demo'), 'resumeLast', 'codex:0199a3c2-7b1e-7d40-9f5a-2c3d4e5f6a7b'))
+        .rejects.toThrow('未能找到所选对话，请重新加载后重试。')
 
       providerSessionsService.resolveResumeTarget.mockResolvedValueOnce({ workspace: nativeFolder('C:\\projects\\other'), sessionId: '0199a3c2-7b1e-7d40-9f5a-2c3d4e5f6a7b' })
-      await handler(trustedEvent(), 'codex', nativeFolder('C:\\projects\\demo'), 'resumeLast', 'codex:0199a3c2-7b1e-7d40-9f5a-2c3d4e5f6a7b')
-      expect(service.launchProvider).toHaveBeenLastCalledWith('codex', nativeFolder('C:\\projects\\demo'), 'resumeLast')
+      await expect(handler(trustedEvent(), 'codex', nativeFolder('C:\\projects\\demo'), 'resumeLast', 'codex:0199a3c2-7b1e-7d40-9f5a-2c3d4e5f6a7b'))
+        .rejects.toThrow('未能找到所选对话，请重新加载后重试。')
+      expect(service.launchProvider).not.toHaveBeenCalled()
     })
 
     it('rejects a record id for another tool, a new conversation or a malformed id', () => {
@@ -7575,24 +7578,26 @@ describe('hand-written parse validators in ipc.ts (issue #15)', () => {
       expect(service.launchProvider).toHaveBeenLastCalledWith('grok', nativeFolder('C:\\projects\\demo'), 'resumeLast', '0199a3c2-7b1e-7d40-9f5a-2c3d4e5f6a7b')
     })
 
-    it('falls back to the latest one in the folder when the record is gone, elsewhere or has no usable id', async () => {
+    // #2375 R8：读记录的报错（里面可能有本机路径）不交给界面，换成同一句。
+    it('opens nothing instead of the latest one in the folder when the record is gone, elsewhere or has no usable id', async () => {
       const { service, providerSessionsService } = register()
       const handler = electronMocks.handlers.get('cli:launch')!
-      providerSessionsService.resolveResumeTarget.mockRejectedValueOnce(new Error('未找到 claude 会话'))
-      await handler(trustedEvent(), 'claude', nativeFolder('C:\\projects\\demo'), 'resumeLast', claudeRecord)
-      expect(service.launchProvider).toHaveBeenLastCalledWith('claude', nativeFolder('C:\\projects\\demo'), 'resumeLast')
+      providerSessionsService.resolveResumeTarget.mockRejectedValueOnce(new Error('未找到 claude 会话：C:\\Users\\demo\\.claude'))
+      await expect(handler(trustedEvent(), 'claude', nativeFolder('C:\\projects\\demo'), 'resumeLast', claudeRecord))
+        .rejects.toThrow(/^未能找到所选对话，请重新加载后重试。$/)
 
       providerSessionsService.resolveResumeTarget.mockResolvedValueOnce({ workspace: nativeFolder('C:\\projects\\other'), sessionId: '6b1f3c2a-0d4e-4f5a-9b8c-7d6e5f4a3b2c' })
-      await handler(trustedEvent(), 'claude', nativeFolder('C:\\projects\\demo'), 'resumeLast', claudeRecord)
-      expect(service.launchProvider).toHaveBeenLastCalledWith('claude', nativeFolder('C:\\projects\\demo'), 'resumeLast')
+      await expect(handler(trustedEvent(), 'claude', nativeFolder('C:\\projects\\demo'), 'resumeLast', claudeRecord))
+        .rejects.toThrow('未能找到所选对话，请重新加载后重试。')
 
       providerSessionsService.resolveResumeTarget.mockResolvedValueOnce({ workspace: nativeFolder('C:\\projects\\demo'), sessionId: null })
-      await handler(trustedEvent(), 'grok', nativeFolder('C:\\projects\\demo'), 'resumeLast', grokRecord)
-      expect(service.launchProvider).toHaveBeenLastCalledWith('grok', nativeFolder('C:\\projects\\demo'), 'resumeLast')
+      await expect(handler(trustedEvent(), 'grok', nativeFolder('C:\\projects\\demo'), 'resumeLast', grokRecord))
+        .rejects.toThrow('未能找到所选对话，请重新加载后重试。')
 
       providerSessionsService.resolveResumeTarget.mockResolvedValueOnce({ workspace: '', sessionId: '0199a3c2-7b1e-7d40-9f5a-2c3d4e5f6a7b' })
-      await handler(trustedEvent(), 'grok', nativeFolder('C:\\projects\\demo'), 'resumeLast', grokRecord)
-      expect(service.launchProvider).toHaveBeenLastCalledWith('grok', nativeFolder('C:\\projects\\demo'), 'resumeLast')
+      await expect(handler(trustedEvent(), 'grok', nativeFolder('C:\\projects\\demo'), 'resumeLast', grokRecord))
+        .rejects.toThrow('未能找到所选对话，请重新加载后重试。')
+      expect(service.launchProvider).not.toHaveBeenCalled()
     })
 
     it('rejects a record of another tool or a record id that is not the record hash', () => {
@@ -9207,10 +9212,63 @@ describe('hand-written parse validators in ipc.ts (issue #15)', () => {
         const { accountService, service } = setup(accountKey({ expiredAt: '2020-01-01T00:00:00.000Z' }), undefined, true, sourceSwitchOptions())
         await electronMocks.handlers.get('account:revoke-key')!(trustedEvent(), 7)
 
-        await expect(switchCodexToAccount()).rejects.toThrow('原密钥已到期')
+        await expect(switchCodexToAccount()).rejects.toThrow(inheritedKeyExpiredMessage)
 
         expect(accountService.provisionCliKey).not.toHaveBeenCalledWith(expect.objectContaining({ name: codex.keyName }))
         expect(service.saveConfig).not.toHaveBeenCalled()
+      })
+
+      // KEY-04（yoyo 2026-12-14「到期确认改」）：以前第一次停下就把记下的额度设置删了，再点一次「重新更换」、
+      // 首页「重新同步」或开机那一轮同步，都会悄悄签一把不限额、不设有效期的。
+      it('keeps stopping at an expired key until the customer confirms, however often it is retried', async () => {
+        const { accountService, service } = setup(accountKey({ expiredAt: '2020-01-01T00:00:00.000Z' }))
+        await electronMocks.handlers.get('account:revoke-key')!(trustedEvent(), 7)
+
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          await expect(configureCodex()).resolves.toEqual({
+            configured: [], failed: [expect.objectContaining({ provider: 'codex', message: inheritedKeyExpiredMessage })],
+          })
+        }
+        await expect(electronMocks.handlers.get('account:sync-managed-cli-keys')!(trustedEvent()))
+          .resolves.toMatchObject({ failed: [expect.objectContaining({ provider: 'codex', message: inheritedKeyExpiredMessage })] })
+
+        expect(accountService.provisionCliKey).not.toHaveBeenCalledWith(expect.objectContaining({ name: codex.keyName }))
+        expect(service.saveConfig).not.toHaveBeenCalled()
+      })
+
+      it('replaces an expired key once confirmed, keeping its cap and dropping only the expiry', async () => {
+        const { accountService, service } = setup(accountKey({ expiredAt: '2020-01-01T00:00:00.000Z' }))
+        await electronMocks.handlers.get('account:revoke-key')!(trustedEvent(), 7)
+        await expect(configureCodex()).resolves.toMatchObject({ configured: [] })
+
+        await expect(electronMocks.handlers.get('account:configure-managed-clis')!(trustedEvent(), {
+          providers: ['codex'], preferredModels: {}, intent: 'explicit', mode: 'merge', confirmExpiredReplacement: true,
+        })).resolves.toEqual({ configured: ['codex'], failed: [] })
+
+        expect(accountService.provisionCliKey).toHaveBeenCalledWith({
+          name: codex.keyName, group: codex.group, remainQuota: 5_000, unlimitedQuota: false, expiredTime: -1, fresh: true,
+        })
+        expect(service.saveConfig).toHaveBeenCalledWith(
+          expect.objectContaining({ provider: 'codex', apiKey: `sk-new-${codex.keyName}` }), false, expect.any(Function), expect.any(Object),
+        )
+        // 换好了：记下的那份删掉，之后照常签，不再停。
+        vi.mocked(accountService.provisionCliKey).mockClear()
+        await expect(configureCodex()).resolves.toEqual({ configured: ['codex'], failed: [] })
+        expect(accountService.provisionCliKey).toHaveBeenCalledWith({ name: codex.keyName, group: codex.group })
+      })
+
+      it('accepts the expiry confirmation only for one explicitly named tool in merge mode', async () => {
+        setup(accountKey({}))
+        const configure = electronMocks.handlers.get('account:configure-managed-clis')!
+        for (const input of [
+          { providers: ['codex'], preferredModels: {}, confirmExpiredReplacement: true },
+          { providers: ['codex'], preferredModels: {}, intent: 'automatic', confirmExpiredReplacement: true },
+          { providers: ['codex'], preferredModels: {}, intent: 'explicit', mode: 'reset', confirmExpiredReplacement: true },
+          { providers: ['codex'], preferredModels: {}, intent: 'explicit', confirmExpiredReplacement: 'yes' },
+          { providers: ['codex', 'claude'], preferredModels: {}, intent: 'explicit', confirmExpiredReplacement: true },
+        ]) {
+          expect(() => configure(trustedEvent(), input)).toThrow()
+        }
       })
 
       it('keeps pending key limits across a restart before switching account source', async () => {
@@ -9571,6 +9629,35 @@ describe('hand-written parse validators in ipc.ts (issue #15)', () => {
       expect(chatKeyStore.removeByKeyId).toHaveBeenCalledWith(101, 42)
       expect(chatKeyStore.removeByKeyId).not.toHaveBeenCalledWith(202, 42)
       expect(accountService.getSessionState).toHaveBeenCalledOnce()
+    })
+
+    // KEY-02：只改额度、到期时间时工具用的还是这一把，本机工具密钥记录里那条不能清，不然密钥页的「在用」标记就没了。
+    it.each([
+      ['keeps the tool key record when only the limits change', 'managed-codex-key', 'codex-pro', false],
+      ['drops the tool key record when the group changes', 'managed-codex-key', 'codex-max', true],
+      ['drops the tool key record when the name changes', 'renamed-key', 'codex-pro', true],
+    ] as const)('%s', async (_name, name, group, dropped) => {
+      const accountService = accountServiceStub()
+      vi.mocked(accountService.getSessionState).mockReturnValue({
+        authenticated: true,
+        account: { userId: 42, username: 'tester', group: 'default', role: 1, quota: 1_000, usedQuota: 0 },
+      })
+      vi.mocked(accountService.updateKey).mockResolvedValue(undefined)
+      const managedCliKeys: NonNullable<Parameters<typeof registerIpcHandlers>[0]['managedCliKeys']> = {
+        read: vi.fn(async () => [{ id: 7, provider: 'codex' as const, group: 'codex-pro', name: 'managed-codex-key', key: 'sk-cached-secret' }]),
+        save: vi.fn(async () => undefined),
+        remove: vi.fn(async () => undefined),
+      }
+      const chatKeyStore = { removeByKeyId: vi.fn(async () => undefined) }
+      register(serviceStub(), 'C:\\app-data\\logs', undefined, accountService, undefined, managedCliKeys, { chatKeyStore })
+
+      await expect(electronMocks.handlers.get('account:update-key')!(trustedEvent(), {
+        id: 7, name, group, remainQuota: 500, unlimitedQuota: false, expiredTime: -1,
+      })).resolves.toBeUndefined()
+
+      if (dropped) expect(managedCliKeys.remove).toHaveBeenCalledWith(42, 7)
+      else expect(managedCliKeys.remove).not.toHaveBeenCalled()
+      expect(chatKeyStore.removeByKeyId).toHaveBeenCalledWith(42, 7)
     })
 
     it('keeps a successful remote update successful when one local cache cannot be cleared', async () => {
@@ -10201,6 +10288,37 @@ describe('hand-written parse validators in ipc.ts (issue #15)', () => {
       try {
         await electronMocks.handlers.get('account:switch-saved')!(trustedEvent(), targetId)
         expect(fs.readFileSync(path.join(skillDirectory, 'config.json'), 'utf8')).not.toContain('sk-')
+      } finally {
+        fs.rmSync(userHome, { recursive: true, force: true })
+      }
+    })
+
+    // 历史账号也能在 AI 工具里画图（#2364）以后，它的技能密钥是这个账号自己的：改密码没改成、人还登着，
+    // 不该把三个工具里的画图密钥清掉（清了没人再补，要等重启或重新登录）。
+    it('keeps a history account\'s own image Skill secret when its password change fails', async () => {
+      const userHome = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-history-password-skill-'))
+      const skillDirectory = path.join(userHome, '.agents', 'skills', 'images')
+      fs.mkdirSync(skillDirectory, { recursive: true })
+      fs.writeFileSync(path.join(skillDirectory, '.xingmang-managed.json'), '{"version":1,"files":{}}\n', 'utf8')
+      fs.writeFileSync(path.join(skillDirectory, 'SKILL.md'), '---\nname: images\n---\n', 'utf8')
+      fs.writeFileSync(path.join(skillDirectory, 'config.json'), JSON.stringify({
+        baseUrl: 'https://api.solov.cc',
+        group: 'GPT-image2',
+        apiKey: 'sk-history-image-secret-123456',
+      }, null, 2), 'utf8')
+      const sessionState = { authenticated: true, siteId: 'solov-api' as const, account: { userId: 9 } }
+      const accountService = accountServiceStub()
+      vi.mocked(accountService.getSessionState).mockImplementation(() => sessionState as never)
+      accountService.getActiveSiteId = () => 'solov-api'
+      vi.mocked(accountService.changePassword).mockRejectedValue(new Error('原密码错误'))
+      register(serviceStub(), 'C:\\app-data\\logs', undefined, accountService, undefined, undefined, {
+        xingmangAiSkill: { bundledRoot: resolveXingmangAiBundledSkillRoot(path.resolve(__dirname, '..')), userHome },
+      })
+
+      try {
+        await expect(electronMocks.handlers.get('account:change-password')!(trustedEvent(), { originalPassword: 'old-password-1', newPassword: 'new-password-2' }))
+          .rejects.toThrow('原密码错误')
+        expect(fs.readFileSync(path.join(skillDirectory, 'config.json'), 'utf8')).toContain('sk-history-image-secret-123456')
       } finally {
         fs.rmSync(userHome, { recursive: true, force: true })
       }
@@ -10855,6 +10973,38 @@ describe('hand-written parse validators in ipc.ts (issue #15)', () => {
       expect(service.saveConfig).not.toHaveBeenCalled()
     })
 
+    // KEY-03：「写进工具」要先取明文、再查型号，中间客户把这把撤销了，以前照样写进去。
+    it('refuses to write or list a key that was revoked while the request was still running', async () => {
+      const service = serviceStub()
+      const accountService = accountServiceStub()
+      vi.mocked(accountService.getSessionState).mockReturnValue({
+        authenticated: true,
+        account: { userId: 42, username: 'tester', group: 'default', role: 1, quota: 1_000, usedQuota: 0 },
+      })
+      vi.mocked(accountService.revealKey).mockResolvedValue('sk-selected-account-key')
+      vi.mocked(accountService.revokeKey).mockResolvedValue(undefined)
+      register(service, 'C:\\app-data\\logs', undefined, accountService)
+      const revoke = electronMocks.handlers.get('account:revoke-key')!
+      for (const channel of ['account:configure-cli-with-key', 'account:list-key-models'] as const) {
+        const keyId = channel === 'account:list-key-models' ? 89 : 88
+        vi.mocked(service.fetchAvailableModels).mockImplementationOnce(async () => {
+          await revoke(trustedEvent(), keyId)
+          return ['gpt-5.6-sol']
+        })
+        const input = channel === 'account:list-key-models' ? keyId : { provider: 'codex', keyId, model: 'gpt-5.6-sol', mode: 'merge' }
+        await expect(electronMocks.handlers.get(channel)!(trustedEvent(), input)).rejects.toThrow(revokedAccountKeyMessage)
+        // 之后再拿它来，取明文那一步就停下。
+        await expect(electronMocks.handlers.get('account:reveal-key')!(trustedEvent(), keyId)).rejects.toThrow(revokedAccountKeyMessage)
+      }
+      expect(service.saveConfig).not.toHaveBeenCalled()
+      expect(accountService.revealKey).toHaveBeenCalledTimes(2)
+      // 别的 Key 照常。
+      vi.mocked(service.fetchAvailableModels).mockResolvedValue(['gpt-5.6-sol'])
+      await expect(electronMocks.handlers.get('account:configure-cli-with-key')!(trustedEvent(), {
+        provider: 'codex', keyId: 90, model: 'gpt-5.6-sol', mode: 'merge',
+      })).resolves.toEqual({ backups: [], files: [] })
+    })
+
     it('rejects stale or malformed account-key CLI configuration before writing', async () => {
       const service = serviceStub()
       const accountService = accountServiceStub()
@@ -11196,6 +11346,17 @@ describe('provider-sessions:open-directory', () => {
     }
     expect(providerSessionsService.resolveWorkspace).not.toHaveBeenCalled()
     expect(electronMocks.openPath).not.toHaveBeenCalled()
+  })
+})
+
+describe('provider-sessions:export', () => {
+  it('names the save dialog 导出对话, the same words as the button that opened it', async () => {
+    register()
+    electronMocks.showSaveDialog.mockResolvedValueOnce({ canceled: true, filePath: '' })
+
+    await expect(electronMocks.handlers.get('provider-sessions:export')!(trustedEvent(), 'claude:1')).resolves.toBeNull()
+
+    expect(electronMocks.showSaveDialog).toHaveBeenCalledWith(expect.objectContaining({ title: '导出对话' }))
   })
 })
 
@@ -12005,6 +12166,62 @@ describe('Antigravity channels', () => {
     expect(antigravity.openCli).toHaveBeenLastCalledWith(service.readStoredConfig().workspace, expect.any(Function), undefined)
     expect(() => electronMocks.handlers.get('antigravity:open-cli')!(trustedEvent(), { path: folder })).toThrow('项目文件夹路径格式错误')
     expect(antigravity.openCli).toHaveBeenCalledTimes(2)
+  })
+
+  // #2375 B05：Antigravity 命令行以前不问这一句，主目录、桌面这一类照开。
+  it('asks before opening agy in the home folder, like the other command line tools', async () => {
+    const { service, antigravity } = withAntigravity()
+    const { runtimeLog } = register(service)
+    const home = os.homedir()
+    electronMocks.showMessageBox.mockResolvedValueOnce({ response: 2 })
+    await electronMocks.handlers.get('antigravity:open-cli')!(trustedEvent(), home)
+    expect(electronMocks.showMessageBox).toHaveBeenCalledTimes(1)
+    expect(electronMocks.showMessageBox).toHaveBeenCalledWith(expect.objectContaining({
+      title: '该文件夹范围过大',
+      buttons: ['新建项目文件夹', '更换文件夹', '仍然打开'],
+    }))
+    expect(antigravity.openCli).toHaveBeenLastCalledWith(home, expect.any(Function), undefined)
+    expect(runtimeLog.log).toHaveBeenCalledWith('warn', 'config', 'workspace.guard.accepted', expect.any(String), { kind: 'home', policy: 'once' })
+
+    // Asked again the next time, and a project folder is opened without asking.
+    electronMocks.showMessageBox.mockResolvedValueOnce({ response: 2 })
+    await electronMocks.handlers.get('antigravity:open-cli')!(trustedEvent(), home)
+    await electronMocks.handlers.get('antigravity:open-cli')!(trustedEvent(), path.join(home, 'project'))
+    expect(electronMocks.showMessageBox).toHaveBeenCalledTimes(2)
+    expect(antigravity.openCli).toHaveBeenCalledTimes(3)
+  })
+
+  it('does not open agy when the home folder question ends without a folder, and opens the one picked instead', async () => {
+    const { service, antigravity } = withAntigravity()
+    const { runtimeLog } = register(service)
+    electronMocks.showMessageBox.mockResolvedValueOnce({ response: 1 })
+    electronMocks.showOpenDialog.mockResolvedValueOnce({ canceled: true, filePaths: [] })
+    await expect(electronMocks.handlers.get('antigravity:open-cli')!(trustedEvent(), os.homedir())).resolves.toBeUndefined()
+    expect(antigravity.openCli).not.toHaveBeenCalled()
+    expect(runtimeLog.log).toHaveBeenCalledWith('info', 'config', 'workspace.guard.declined', expect.any(String), { kind: 'home' })
+
+    const project = path.join(os.homedir(), 'project')
+    electronMocks.showMessageBox.mockResolvedValueOnce({ response: 1 })
+    electronMocks.showOpenDialog.mockResolvedValueOnce({ canceled: false, filePaths: [project] })
+    await electronMocks.handlers.get('antigravity:open-cli')!(trustedEvent(), os.homedir())
+    expect(antigravity.openCli).toHaveBeenCalledWith(project, expect.any(Function), undefined)
+    expect(service.updateStoredConfig).toHaveBeenCalledWith({ version: 2, workspace: project })
+  })
+
+  it('does not ask twice for the folder the picker just confirmed for agy', async () => {
+    const { service, antigravity } = withAntigravity()
+    register(service)
+    const desktop = path.join(os.homedir(), 'Desktop')
+    electronMocks.showOpenDialog.mockResolvedValueOnce({ canceled: false, filePaths: [desktop] })
+    electronMocks.showMessageBox.mockResolvedValueOnce({ response: 2 })
+    await electronMocks.handlers.get('workspace:choose')!(trustedEvent())
+    await electronMocks.handlers.get('antigravity:open-cli')!(trustedEvent(), desktop)
+    expect(electronMocks.showMessageBox).toHaveBeenCalledTimes(1)
+    expect(antigravity.openCli).toHaveBeenCalledWith(desktop, expect.any(Function), undefined)
+    // The confirmation was used up by agy: another tool opened there right after still asks.
+    electronMocks.showMessageBox.mockResolvedValueOnce({ response: 2 })
+    await electronMocks.handlers.get('cli:launch')!(trustedEvent(), 'claude', desktop)
+    expect(electronMocks.showMessageBox).toHaveBeenCalledTimes(2)
   })
 
   it('hands both opens queued account work instead of holding an account change while they wait', async () => {

@@ -14,7 +14,8 @@ import type {
 import type { AccountPaymentWindowTerminalEvent, AccountSubscriptionPlan, FeedbackMessageCopyRequest, ProviderId } from '../electron/ipc-contract'
 import { usageDetailFixture } from '../src/renderer-v2/testing/usage-fixture'
 import { platformCapabilitiesFor } from '../electron/platform-capabilities'
-import { accountKeyEnableExpiredMessage } from '../electron/account-key-quota'
+import { accountKeyEnableExpiredMessage, inheritedKeyExpiredMessage } from '../electron/account-key-quota'
+import type { KeyRewriteOptions } from '../src/renderer-v2/business-actions'
 import { KeyRewriteSkippedError } from '../src/renderer-v2/features/tools/account-bootstrap'
 import { settingsPageAlias } from '../src/renderer-v2/registry/pages'
 import { settingsItems } from '../src/renderer-v2/registry/business'
@@ -28,6 +29,8 @@ declare global {
     rerenderFixture: () => void
     // 后台把充值活动撤了：之后读到的充值信息不带折扣，试算按原价。
     endTopupPromotion: () => void
+    // 后台把最低充值额调到 20：之后读到的充值信息按 20 算（M4）。
+    raiseTopupMinimum: () => void
     // 外壳切走 / 切回个人中心（App.tsx 的 active）；不调就不传，同旧夹具。
     setPageActive: (active: boolean) => void
     // 停在充值页时从首页活动卡片又点了一档（App.tsx 的 accountRechargeAmount + accountTabRequest）。
@@ -37,6 +40,10 @@ declare global {
       holdNext(): void
       release(): void
       fail(message: string): void
+      // 下一次下单（充值开支付窗口、买套餐）也挂着，等 releasePayment() 才回：看「正在打开支付窗口…」那段（C4-40），
+      // 和订单创建中报价框、买套餐的框锁着那段（B31）。
+      holdNextPayment(): void
+      releasePayment(): void
     }
     // 后台改了 subscriptionExternal 那个套餐（patch）、下架了它（remove）或者又上架了（restore）：
     // 只改夹具里存着的，页面下一次读套餐列表才看得到（N3）。
@@ -106,6 +113,8 @@ let storageBackupsCleaned = false
 // 只有带 topupBonus 的用例给「20」这一档配 8 折，其余用例的充值页保持原样。
 let topupPromotionEnded = false
 window.endTopupPromotion = () => { topupPromotionEnded = true }
+let topupMinimumRaised = false
+window.raiseTopupMinimum = () => { topupMinimumRaised = true }
 function topupPromotionRunning(): boolean {
   return query.has('topupBonus') && !topupPromotionEnded
 }
@@ -114,10 +123,19 @@ function fixtureTopupDiscounts(): Record<string, number> {
 }
 let holdNextTopupQuote = false
 let heldTopupQuote: { release: () => void; fail: (message: string) => void } | null = null
+let holdNextTopupPayment = false
+let heldTopupPayment: (() => void) | null = null
+async function holdPaymentIfAsked() {
+  if (!holdNextTopupPayment) return
+  holdNextTopupPayment = false
+  await new Promise<void>((resolve) => { heldTopupPayment = resolve })
+}
 window.topupQuoteHarness = {
   holdNext() { holdNextTopupQuote = true },
   release() { heldTopupQuote?.release(); heldTopupQuote = null },
   fail(message) { heldTopupQuote?.fail(message); heldTopupQuote = null },
+  holdNextPayment() { holdNextTopupPayment = true },
+  releasePayment() { heldTopupPayment?.(); heldTopupPayment = null },
 }
 const calls: Array<{ name: string; args: unknown }> = []
 const record = (name: string, args?: unknown) => {
@@ -127,9 +145,11 @@ const record = (name: string, args?: unknown) => {
 const failOnce = new Set<string>()
 window.failNextRead = (read) => { failOnce.add(read) }
 // planBalancePay：那个套餐按美元标价、能用余额买（$5，余额 $10 够付）。
-let externalPlanPatch: Partial<AccountSubscriptionPlan> = query.has('planBalancePay')
-  ? { currency: 'USD', priceAmount: 5, allowBalancePay: true }
-  : {}
+// planShortfall：那个套餐按美元标价 $20，比余额 $10 贵；能不能用余额买照旧看 planBalancePay（历史账号的套餐都不能）。
+let externalPlanPatch: Partial<AccountSubscriptionPlan> = {
+  ...(query.has('planBalancePay') ? { currency: 'USD', priceAmount: 5, allowBalancePay: true } : {}),
+  ...(query.has('planShortfall') ? { currency: 'USD', priceAmount: 20 } : {}),
+}
 let externalPlanRemoved = false
 window.subscriptionPlanHarness = {
   set(patch) { externalPlanPatch = { ...externalPlanPatch, ...patch } },
@@ -530,6 +550,12 @@ const customMarketMethods = {
     customMarkets = customMarkets.filter((market) => market.name !== name)
     return { plugins: [], marketplaces: customMarkets }
   },
+  // 「添加插件市场」那张表单交上来的：照主进程加给 Codex CLI，清单里多一个。
+  addMarketplace: async (input: Parameters<V2Bridge['addMarketplace']>[0]) => {
+    record('add-marketplace', input)
+    customMarkets = [...customMarkets, { name: 'new-market', root: '/Users/me/new-market' }]
+    return { plugins: [], marketplaces: customMarkets }
+  },
 } satisfies Partial<V2Bridge>
 const codexCatalogPlugin = {
   provider: 'codex' as const,
@@ -723,12 +749,15 @@ const keyInUse = query.has('keyInUse')
 let replaceFailures = Number(query.get('replaceFails') ?? 0)
 // replaceSkipped：那个工具的配置是手填的，自动换新把它跳过（#478）。
 const replaceSkipped = query.has('replaceSkipped')
+// replaceExpired：在用的那把已过有效期（KEY-04），不点「确认更换」就停在主进程那句；expiredKeyTools：从首页「前往确认」进来。
+const replaceExpired = query.has('replaceExpired')
 // revokeHold：撤销密钥的请求挂着不回，好看执行中这几秒弹窗还能不能关（#1099 第 2 条）。
 let releaseHeldRevoke: (() => void) | undefined
 window.releaseRevoke = () => { releaseHeldRevoke?.(); releaseHeldRevoke = undefined }
-async function rewriteKey(provider: ProviderId) {
-  record('rewriteKey', provider)
+async function rewriteKey(provider: ProviderId, options?: KeyRewriteOptions) {
+  record('rewriteKey', options?.confirmExpiredReplacement ? [provider, 'confirm'] : provider)
   if (replaceSkipped) throw new KeyRewriteSkippedError([{ provider, reason: 'manual', message: 'Claude Code 保留手动填写的密钥' }])
+  if (replaceExpired && !options?.confirmExpiredReplacement) throw new Error(inheritedKeyExpiredMessage)
   if (replaceFailures <= 0) return true
   replaceFailures--
   return false
@@ -759,6 +788,8 @@ window.changeKeyElsewhere = (id, patch) => {
 let activeUserId = 7
 let taskReads = 0
 let detailReads = 0
+// ?sessionsReadFailed：进页那一次（列表和上面那排数量各读一次）Claude Code 有记录没读出来，「重新读取」之后读全了。
+let sessionListReads = 0
 const nativeConfig = {
   exists: true,
   hasApiKey: true,
@@ -906,13 +937,17 @@ function hubItems(provider: Parameters<V2Bridge['listProviderExtensions']>[0]) {
         : extra('grok', 'grokMcp')
   return items.filter((item) => !hubRemoved.has(`${provider}:${item.kind}:${item.id}`))
 }
+// claudeMcpUnread：Claude Code 的 ~/.claude.json 读坏了，连接照列、全局那层说不准有没有同名（看加连接时停下）。
+const claudeMcpUnreadScopes: Array<'user' | 'local'> = ['user', 'local']
 // 「插件」页读的列表；listProviderExtensions 先记一笔再交给它，用例数得出读了几次。
 function extensionList(provider: Parameters<V2Bridge['listProviderExtensions']>[0]) {
   return {
     provider,
     checkedAt: time,
     capabilities: {
-      mcp: { list: true, reason: null },
+      mcp: provider === 'claude' && query.has('claudeMcpUnread')
+        ? { list: true, reason: null, unreadScopes: claudeMcpUnreadScopes }
+        : { list: true, reason: null },
       skill: { list: true, reason: null },
       plugin: { list: true, reason: null },
     },
@@ -1062,7 +1097,7 @@ const apiMethods = {
       pageSize: 20,
       total: empty ? 0 : (stoppedKeys ?? managedKeys)?.length ?? 1,
       // 每次读都给一份新的，跟真的跨进程一样：页面手里那份不会跟着夹具里存的悄悄变。
-      keys: empty ? [] : (stoppedKeys ?? managedKeys)?.map((entry) => ({ ...entry })) ?? [keyInUse ? { ...key, managedProvider: 'claude' as const } : key],
+      keys: empty ? [] : (stoppedKeys ?? managedKeys)?.map((entry) => ({ ...entry })) ?? [keyInUse ? { ...key, managedProvider: 'claude' as const, ...(replaceExpired ? { expiredAt: '2020-01-01T00:00:00.000Z' } : {}) } : key],
     }
   },
   updateAccountKey: async (input: Parameters<V2Bridge['updateAccountKey']>[0]) => {
@@ -1240,7 +1275,7 @@ const apiMethods = {
           },
         ],
     // highMinimum：最低充值额比默认那档 10 还高。
-    minTopup: query.has('highMinimum') ? 20 : 1,
+    minTopup: query.has('highMinimum') || topupMinimumRaised ? 20 : 1,
     amountOptions: [10, 20],
     discounts: fixtureTopupDiscounts(),
     topupLink: null,
@@ -1264,7 +1299,10 @@ const apiMethods = {
     input: Parameters<V2Bridge['createAccountTopupPayment']>[0],
   ) => {
     record('create-topup-payment', input)
+    await holdPaymentIfAsked()
     if (query.has('fastPayment')) window.emitPaymentWindowTerminal({ status: 'success', tradeNo: 'XM-VISUAL-TOPUP' })
+    // fail=topupPayment：后台没建成这笔充值订单（M3）。
+    if (fail === 'topupPayment') throw new Error('充值服务暂时不可用')
     openPaymentTradeNo = 'XM-VISUAL-TOPUP'
     return { opened: true as const, tradeNo: 'XM-VISUAL-TOPUP' }
   },
@@ -1308,6 +1346,7 @@ const apiMethods = {
     input: Parameters<V2Bridge['createAccountSubscriptionPayment']>[0],
   ) => {
     record('create-subscription-payment', input)
+    await holdPaymentIfAsked()
     openPaymentTradeNo = 'XM-VISUAL-SUBSCRIPTION'
     return {
       opened: true as const,
@@ -1317,6 +1356,7 @@ const apiMethods = {
   },
   purchaseAccountSubscriptionWithBalance: async (planId: number) => {
     record('purchase-subscription-balance', planId)
+    await holdPaymentIfAsked()
     return { purchased: true as const }
   },
   getAccountSubscriptionSelf: async () => {
@@ -1389,6 +1429,8 @@ const apiMethods = {
     // 「同时搜索对话内容」：只在勾上时记一笔，别的用例看到的调用照旧；搜「没说过」时一条都不给。
     if (input?.searchContent) record('list-sessions-content', { search: input.search, searchContent: input.searchContent })
     const none = empty || Boolean(input?.searchContent && input.search === '没说过')
+    sessionListReads += 1
+    const readFailed = query.has('sessionsReadFailed') && sessionListReads <= 2
     return {
     items: none ? [] : query.has('sameFolder') ? [session, olderSameFolderSession]
       : query.has('missingFolder') ? [missingFolderSession] : [session],
@@ -1402,7 +1444,7 @@ const apiMethods = {
     },
     capabilities: {
       codex: { ...capabilities, provider: 'codex' as const },
-      claude: { ...capabilities, provider: 'claude' as const },
+      claude: { ...capabilities, provider: 'claude' as const, ...(readFailed ? { readFailed: true } : {}) },
       gemini: { ...capabilities, provider: 'gemini' as const },
       grok: { ...capabilities, provider: 'grok' as const },
     },
@@ -2011,12 +2053,15 @@ const renderFixture = (paymentReturn?: {
           // 设置 › 隐私数据的协议交给外壳那个弹窗：这里只记下要开哪一份。
           openLegal={(kind) => record('open-legal', kind)}
           onRewriteKey={rewriteKey}
+          accountExpiredKeyTools={query.has('expiredKeyTools') ? ['claude'] : undefined}
           openConfig={(provider) => record('openConfig', provider)}
           toolConfigConfirmed={toolConfigConfirmed}
           // 设置 › 备份迁移恢复成功后，外壳要让首页重读这个工具的配置。
           onBackupRestored={(provider) => record('backup-restored', provider)}
           // installedProviders=claude,codex：扩展几页认得哪些工具没装；不带 = 还没检测完（旧行为）。
           installedProviders={query.get('installedProviders')?.split(',').filter(Boolean)}
+          // codexDesktop：装了 Codex 桌面端（不管命令行装没装）；扩展页靠它认 Codex 连接能不能加。
+          codexDesktopInstalled={query.has('codexDesktop')}
           installTool={query.has('installedProviders') ? async (tool) => {
             record('install-tool', tool)
             return 'installed' as const

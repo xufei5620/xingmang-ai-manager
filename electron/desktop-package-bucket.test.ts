@@ -443,6 +443,99 @@ describe('desktop package bucket temporary addresses', () => {
     expect(fetch).not.toHaveBeenCalled()
   })
 
+  it('does not check access, sign or fetch after cancellation, including a public index', async () => {
+    const signal = AbortSignal.abort(new Error('stopped'))
+    const access = vi.fn(async () => true)
+    const signedUrlFor = vi.fn(async () => null)
+    const fetch = vi.fn<typeof globalThis.fetch>()
+    setDesktopBucketObjectAccess(access)
+    setDesktopBucketObjectSigner({ signedUrlFor })
+    for (const key of ['chatgpt/latest.json', 'xingmang/offline/grok/a.exe']) {
+      await expect(fetchDesktopBucketResource(objectUrl(key), { signal }, fetch)).rejects.toBe(signal.reason)
+    }
+    expect(access).not.toHaveBeenCalled()
+    expect(signedUrlFor).not.toHaveBeenCalled()
+    expect(fetch).not.toHaveBeenCalled()
+  })
+
+  it.each(['access', 'ticket', 'public fallback'] as const)('stops waiting for %s and ignores a late answer', async (stage) => {
+    const url = objectUrl('xingmang/offline/grok/a.exe')
+    const controller = new AbortController()
+    let entered!: () => void
+    let release!: () => void
+    const waiting = new Promise<void>(resolve => { entered = resolve })
+    const answer = new Promise<void>(resolve => { release = resolve })
+    setDesktopBucketObjectAccess(async () => {
+      if (stage === 'access') { entered(); await answer }
+      return true
+    })
+    const signedUrlFor = vi.fn(async () => {
+      entered()
+      await answer
+      return stage === 'public fallback' ? null : signedObjectUrl(url)
+    })
+    setDesktopBucketObjectSigner({ signedUrlFor })
+    const fetch = vi.fn<typeof globalThis.fetch>()
+    const pending = fetchDesktopBucketResource(url, { signal: controller.signal }, fetch)
+    await waiting
+    controller.abort(new Error('stopped'))
+    await expect(pending).rejects.toBe(controller.signal.reason)
+    release()
+    await new Promise<void>(resolve => setImmediate(resolve))
+    if (stage === 'access') expect(signedUrlFor).not.toHaveBeenCalled()
+    else expect(signedUrlFor).toHaveBeenCalledWith(new URL(url).pathname.slice(1), { renew: false, signal: controller.signal })
+    expect(fetch).not.toHaveBeenCalled()
+  })
+
+  it('discards a late signed 403 without waiting for cleanup or renewing', async () => {
+    const url = objectUrl('xingmang/offline/grok/a.exe')
+    const controller = new AbortController()
+    const signedUrlFor = vi.fn(async () => signedObjectUrl(url))
+    setDesktopBucketObjectSigner({ signedUrlFor })
+    let entered!: () => void
+    let reply!: (response: Response) => void
+    const waiting = new Promise<void>(resolve => { entered = resolve })
+    const fetch = vi.fn<typeof globalThis.fetch>(() => new Promise<Response>(resolve => { reply = resolve; entered() }))
+    const pending = fetchDesktopBucketResource(url, { signal: controller.signal }, fetch)
+    await waiting
+    controller.abort(new Error('stopped'))
+    await expect(pending).rejects.toBe(controller.signal.reason)
+    const cancel = vi.fn(() => new Promise<void>(() => {}))
+    reply(new Response(new ReadableStream({ cancel }), { status: 403 }))
+    await new Promise<void>(resolve => setImmediate(resolve))
+    expect(cancel).toHaveBeenCalledTimes(1)
+    expect(signedUrlFor).toHaveBeenCalledTimes(1)
+    expect(fetch).toHaveBeenCalledTimes(1)
+  })
+
+  it('checks cancellation again when discarding a 403 starts a stop', async () => {
+    const url = objectUrl('xingmang/offline/grok/a.exe')
+    const controller = new AbortController()
+    const signedUrlFor = vi.fn(async () => signedObjectUrl(url))
+    setDesktopBucketObjectSigner({ signedUrlFor })
+    const stopped = new Error('stopped')
+    const cancel = vi.fn(() => {
+      controller.abort(stopped)
+      return new Promise<void>(() => {})
+    })
+    const fetch = vi.fn<typeof globalThis.fetch>(async () => new Response(new ReadableStream({ cancel }), { status: 403 }))
+    await expect(fetchDesktopBucketResource(url, { signal: controller.signal }, fetch)).rejects.toBe(stopped)
+    expect(cancel).toHaveBeenCalledTimes(1)
+    expect(signedUrlFor).toHaveBeenCalledTimes(1)
+    expect(fetch).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not expose a signed address through transport errors or retry on those errors', async () => {
+    const url = objectUrl('xingmang/offline/grok/a.exe')
+    const signedUrlFor = vi.fn(async () => signedObjectUrl(url))
+    setDesktopBucketObjectSigner({ signedUrlFor })
+    const fetch = vi.fn<typeof globalThis.fetch>(async input => { throw new Error(String(input)) })
+    const pending = fetchDesktopBucketResource(url, {}, fetch)
+    await expect(pending).rejects.toMatchObject({ message: '存储桶临时地址请求失败', cause: undefined })
+    expect(signedUrlFor).toHaveBeenCalledTimes(1)
+    expect(fetch).toHaveBeenCalledTimes(1)
+  })
+
   it('still refuses a redirect from the signed address', async () => {
     const url = objectUrl('xingmang/offline/grok/windows-x64/sha256-abc/grok.exe')
     setDesktopBucketObjectSigner({ signedUrlFor: async () => signedObjectUrl(url) })
@@ -586,6 +679,25 @@ describe('desktop package bucket index age', () => {
 })
 
 describe('desktop package bucket downloads', () => {
+  it.each(['request', 'exists', 'replaced'])('preserves another job’s file after a bucket failure at %s', async (at) => {
+    const destination = await temporaryFile()
+    const bytes = Buffer.from('test')
+    if (at !== 'replaced') fs.writeFileSync(destination, 'TEST_CACHED')
+    const fetch = vi.fn(async () => {
+      if (at === 'request') throw new Error('network')
+      return packageResponse(bytes, { 'content-length': '4' })
+    })
+    await expect(downloadDesktopBucketPackage(release(bytes, { sha256: otherSha }), destination, {
+      fetch,
+      onProgress: () => {
+        fs.renameSync(destination, destination + '.old')
+        fs.writeFileSync(destination, 'TEST_CACHED')
+      },
+    })).rejects.toBeInstanceOf(DesktopBucketUnavailableError)
+    expect(fetch).toHaveBeenCalledOnce()
+    expect(fs.readFileSync(destination, 'utf8')).toBe('TEST_CACHED')
+  })
+
   it('writes the exact listed bytes and returns the digest the installer pins', async () => {
     const payload = Buffer.alloc(64 * 1024, 0x5a)
     const destination = await temporaryFile()

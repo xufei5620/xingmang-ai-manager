@@ -704,6 +704,16 @@ describe('createCanvasWindowController', () => {
     expect(electronMocks.latestBrowserWindow?.loadURL).toHaveBeenCalledTimes(1)
   })
 
+  // 页面读进来以后标题栏、任务栏显示的是 canvas-v2/index.html 的 <title>（没拦 page-title-updated），
+  // 两处写成同一句，打开过程中窗口名不会从一个变成另一个（复查 J-3，统一叫「创作工坊」）。
+  it('names the window and the canvas page the same', async () => {
+    const controller = createCanvasWindowController(controllerOptions())
+    await controller.open()
+    const page = fs.readFileSync(path.join(process.cwd(), 'canvas-v2', 'index.html'), 'utf8')
+    expect(page.match(/<title>([^<]*)<\/title>/)?.[1]).toBe('创作工坊 - 星芒AI管理工具')
+    expect(electronMocks.browserWindowOptions).toEqual([expect.objectContaining({ title: '创作工坊 - 星芒AI管理工具' })])
+  })
+
   it('defines the dark canvas color used before the renderer becomes visible', () => {
     expect(canvasWindowBackgroundColor).toBe('#1f2023')
   })
@@ -714,7 +724,7 @@ describe('createCanvasWindowController', () => {
     await controller.open()
 
     expect(electronMocks.browserWindowOptions).toEqual([
-      expect.objectContaining({ backgroundColor: canvasWindowBackgroundColor, icon: path.join(process.cwd(), 'assets', 'brand', 'v3', 'app-icon.png') }),
+      expect.objectContaining({ backgroundColor: canvasWindowBackgroundColor, icon: path.join(process.cwd(), 'assets', 'brand', 'v3', 'app-icon.png'), title: '创作工坊 - 星芒AI管理工具' }),
     ])
     expect(electronMocks.latestBrowserWindow?.loadURL).toHaveBeenCalledWith(
       'xingmang-canvas://app/?theme=dark',
@@ -2949,7 +2959,7 @@ describe('a canvas that stops responding', () => {
     expect(electronMocks.showMessageBox).toHaveBeenCalledWith(window, {
       type: 'warning',
       title: '界面无响应',
-      message: '无限画布暂时无响应。',
+      message: '创作工坊暂时无响应。',
       detail: '可稍候片刻，画布通常会自动恢复。重新加载仅会重启画布，正在进行的安装、下载和已保存的设置均不受影响，但画布上尚未保存的改动将丢失。',
       buttons: ['继续等待', '重新加载'],
       defaultId: 0,
@@ -3124,7 +3134,8 @@ describe('canvas close confirmation', () => {
   })
 
   it('does not resolve success until the native window actually emits closed', async () => {
-    const controller = createCanvasWindowController(controllerOptions())
+    const options = controllerOptions()
+    const controller = createCanvasWindowController(options)
     await controller.open()
     const window = electronMocks.latestBrowserWindow!
     ;(window.close as ReturnType<typeof vi.fn>).mockImplementation(() => {})
@@ -3137,6 +3148,8 @@ describe('canvas close confirmation', () => {
     const on = window.on as ReturnType<typeof vi.fn>
     on.mock.calls.find(([event]) => event === 'closed')![1]()
     expect(await closing).toBe(true)
+    // Closing the canvas is the person's stop: paid clips go on into the project library (C4-09).
+    expect(options.videoService.cancelSender).toHaveBeenCalledWith(41, { finishDispatched: true })
   })
 
   it('routes the native X button through confirmation instead of destroying the renderer', async () => {
@@ -3186,7 +3199,7 @@ describe('canvas close confirmation', () => {
     expect(cancelTasks(trustedEvent(), requestId)).toBe(true)
     expect(options.canvasRuns.cancelOwner).toHaveBeenCalledExactlyOnceWith(41)
     expect(options.imageService.cancelSender).toHaveBeenCalledExactlyOnceWith(41)
-    expect(options.videoService.cancelSender).toHaveBeenCalledExactlyOnceWith(41)
+    expect(options.videoService.cancelSender).toHaveBeenCalledExactlyOnceWith(41, { finishDispatched: true })
     finish(trustedEvent(), requestId, false)
     expect(await closing).toBe(false)
     expect(cancelTasks(trustedEvent(), requestId)).toBe(false)

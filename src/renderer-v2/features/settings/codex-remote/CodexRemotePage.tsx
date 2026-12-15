@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState, type KeyboardEvent, type ReactNode } from 'react'
 import { Check, FolderOpen, FolderPlus, Headset, Home, RefreshCw, TriangleAlert, Zap } from 'lucide-react'
 import { Button, Card, Confirm, Notice, PageHead, Pill, Segment, Select, SettingRow, Switch, useBalanceTier } from '../../../ui'
-import { dollars, ResultNotice, useOperation, useResource } from '../../../business-common'
+import { dollars, ResultNotice, useOperation, useReloadWhenShown, useResource } from '../../../business-common'
+import { useLatestRequest } from '../../../latest-request'
 import { useSharedBalanceSelector } from '../../app/balance-context'
 import { isRemoteIdleCloseHours, isRemotePermission, remoteChannelIds, remoteIdleCloseHours } from '../../../../../electron/codex-remote-channel'
 import type { CodexRemoteChannelSnapshot, CodexRemoteSnapshot, RemoteChannelId, RemotePermission } from '../../../../../electron/ipc-contract'
@@ -553,7 +554,7 @@ function ModelRow({ snapshot, choices, api, busy, run, navigate }: {
  * 页面本身：拿到快照以后怎么摆。和取数分开，好用 renderToStaticMarkup 按各种快照直接测。
  * 旧的 data-testid（settings-remote-*）照留，自动化脚本和客服说的位置都还认得。
  */
-export function CodexRemotePageView({ snapshot, api, busy, run, error, navigate, onOpenHelp, lowBalance = null, now, isMac = false, modelChoices = { computerModel: '', models: [] }, initialMethod }: {
+export function CodexRemotePageView({ snapshot, api, busy, run, error, navigate, onOpenHelp, lowBalance = null, now, isMac = false, modelChoices = { computerModel: '', models: [] }, initialMethod, onLeaveMethod }: {
   snapshot: CodexRemoteSnapshot
   /** 页上那条红条；没有失败时是空的。 */
   error: ReactNode
@@ -569,8 +570,14 @@ export function CodexRemotePageView({ snapshot, api, busy, run, error, navigate,
   modelChoices?: RemoteModelChoices
   /** 先摆哪一种连接方式；缺省按 initialRemoteMethod。 */
   initialMethod?: RemoteChannelId
+  /** 换到另一种连接方式之前，交出要离开的那一种：它的红条该收起来。 */
+  onLeaveMethod?: (method: RemoteChannelId) => void
 } & Pick<RemoteChannelSectionProps, 'api' | 'busy' | 'run'>) {
   const [method, setMethod] = useState<RemoteChannelId>(() => initialMethod ?? initialRemoteMethod(snapshot))
+  function selectMethod(next: RemoteChannelId) {
+    if (next !== method) onLeaveMethod?.(method)
+    setMethod(next)
+  }
   const persistenceNotice = snapshot.credentialPersistence === 'durable' ? null : codexRemotePersistenceNotices[snapshot.credentialPersistence]
   const anyEnabled = remoteAnyEnabled(snapshot)
   const meta = remoteCardMeta(snapshot)
@@ -654,7 +661,7 @@ export function CodexRemotePageView({ snapshot, api, busy, run, error, navigate,
           </li>
         </ol>
         <Card title={text.methodsTitle} meta={text.methodsMeta} padding="none" testId="remote-methods">
-          <MethodPicker snapshot={snapshot} method={method} onSelect={setMethod} />
+          <MethodPicker snapshot={snapshot} method={method} onSelect={selectMethod} />
           <div role="tabpanel" id="remote-method-panel" aria-labelledby={`remote-method-${method}`}>
             <ChannelBlock
               key={method}
@@ -775,21 +782,25 @@ function WorkspaceRow({ snapshot, api, busy, run }: { snapshot: CodexRemoteSnaps
 /**
  * 「手机端使用的模型」那张单：电脑上 Codex 配置里的模型，和首页 Codex「配置」里「默认模型」一样读当前账号能用的
  * （不列 isHiddenCodexModel 挡掉的）。读不到就只剩「与电脑端相同」，不报错：这一行不是非选不可。
+ * 离开这一页时它不卸载，所以藏着再显示时重读一次（B24）：客户多半是去首页改了默认模型才回来的。
+ * 重读时不先清空，读不到就留着上一次的。
  */
-function useRemoteModelChoices(api: V2Bridge): RemoteModelChoices {
+function useRemoteModelChoices(api: V2Bridge, active: boolean | undefined): RemoteModelChoices {
   const [choices, setChoices] = useState<RemoteModelChoices>({ computerModel: '', models: [], loaded: false })
-  useEffect(() => {
-    let current = true
+  const latest = useLatestRequest()
+  const read = useCallback(() => {
+    const current = latest.begin()
     void api.getConfig()
-      .then((config) => { if (current) setChoices((state) => ({ ...state, computerModel: config.providers.codex.model })) })
+      .then((config) => { if (current()) setChoices((state) => ({ ...state, computerModel: config.providers.codex.model })) })
       .catch(() => undefined)
     void api.listConfiguredModels('codex')
       .then(
-        (models) => { if (current) setChoices((state) => ({ ...state, models: models.filter((model) => !isHiddenCodexModel(model)), loaded: true })) },
-        () => { if (current) setChoices((state) => ({ ...state, loaded: true })) },
+        (models) => { if (current()) setChoices((state) => ({ ...state, models: models.filter((model) => !isHiddenCodexModel(model)), loaded: true })) },
+        () => { if (current()) setChoices((state) => ({ ...state, loaded: true })) },
       )
-    return () => { current = false }
-  }, [api])
+  }, [api, latest])
+  useEffect(() => { read() }, [read])
+  useReloadWhenShown(active, read)
   return choices
 }
 
@@ -810,14 +821,16 @@ function useIsMac(api: V2Bridge): boolean {
  * 左侧栏「手机遥控」（0.2.25）。操作的返回值、state-changed 事件和第一次读取的结果都是整份快照，按 revision
  * 只收新的那份（newerRemoteSnapshot；第一次读取经 createRemoteSnapshotKeeper，M16）。
  */
-export function CodexRemotePage({ api, navigate, onOpenHelp }: {
+export function CodexRemotePage({ api, navigate, onOpenHelp, active }: {
   api: V2Bridge
   navigate?: (page: V2Page, section?: string) => void
   onOpenHelp?: () => void
+  /** 外壳说的「现在显示的是这一页」（同 BusinessActions.active）；缺省不重读（旧行为）。 */
+  active?: boolean
 }) {
   const lowBalance = useRemoteLowBalance()
   const isMac = useIsMac(api)
-  const modelChoices = useRemoteModelChoices(api)
+  const modelChoices = useRemoteModelChoices(api, active)
   const [keeper] = useState(createRemoteSnapshotKeeper)
   const load = useCallback(async () => keeper.keep(await api.getCodexRemoteState()), [api, keeper])
   const resource = useResource(load)
@@ -863,6 +876,10 @@ export function CodexRemotePage({ api, navigate, onOpenHelp }: {
       lowBalance={lowBalance}
       isMac={isMac}
       modelChoices={modelChoices}
+      onLeaveMethod={(left) => {
+        // 只收离开的那一种自己的失败（飞书存凭据、微信登录这类，动作名以渠道开头）；文件夹、模型这些跟页签无关，照旧挂着。
+        if (operation.failed.startsWith(`${left}-`)) operation.clear()
+      }}
     />
   )
 }

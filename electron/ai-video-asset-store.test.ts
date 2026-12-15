@@ -34,6 +34,14 @@ function failTemporaryFileWrites(): void {
   })
 }
 
+/** The customer sees one plain sentence; the check that refused the file stays on `cause` for the logs. */
+async function expectReadFailed(read: Promise<unknown>, reason: string): Promise<void> {
+  const error = await read.then(() => null, (failure: unknown) => failure)
+  expect(error).toBeInstanceOf(Error)
+  expect((error as Error).message).toBe('视频文件读取失败，请重试')
+  expect(String(((error as Error).cause as Error | undefined)?.message)).toContain(reason)
+}
+
 function box(type: string, payload: Buffer): Buffer {
   const header = Buffer.alloc(8)
   header.writeUInt32BE(header.length + payload.length, 0)
@@ -112,7 +120,7 @@ describe('AiVideoAssetStore', () => {
     // A second hard link, or bytes that are not an MP4 any more, are refused exactly like a whole read.
     const filePath = await store.resolveOwnedFilePath(7, asset.assetId)
     fs.linkSync(filePath, `${filePath}.link`)
-    await expect(store.readOwnedRange(7, asset.assetId, () => null)).rejects.toThrow('无效或超过安全上限')
+    await expectReadFailed(store.readOwnedRange(7, asset.assetId, () => null), '无效或超过安全上限')
     fs.rmSync(`${filePath}.link`)
     fs.writeFileSync(filePath, Buffer.from('<html>not a video</html>'))
     await expect(store.readOwnedRange(7, asset.assetId, () => ({ start: 0, end: 3 }))).rejects.toThrow('MP4')
@@ -518,8 +526,23 @@ describe('AiVideoAssetStore lookup by identifier', () => {
     fs.rmSync(filePath)
     fs.symlinkSync(outside, filePath)
 
-    await expect(store.readOwned(7, asset.assetId)).rejects.toThrow('不能经过符号链接或目录联接')
-    await expect(store.resolveOwnedFilePath(7, asset.assetId)).rejects.toThrow('单链接普通文件')
+    await expectReadFailed(store.readOwned(7, asset.assetId), '不能经过符号链接或目录联接')
+    await expectReadFailed(store.resolveOwnedFilePath(7, asset.assetId), '单链接普通文件')
+  })
+
+  it.runIf(process.platform !== 'win32')('tells the customer only that the video could not be read when its folder became a link', async () => {
+    const outputRoot = accountWithDays(1)
+    const store = new AiVideoAssetStore({ outputRoot })
+    const asset = await store.storeComposed(7, mp4())
+    const filePath = await store.resolveOwnedFilePath(7, asset.assetId)
+    const directory = path.dirname(filePath)
+    const moved = `${directory}-moved`
+    fs.renameSync(directory, moved)
+    fs.symlinkSync(moved, directory)
+
+    await expectReadFailed(store.readOwned(7, asset.assetId), '不能经过符号链接或目录联接')
+    await expectReadFailed(store.readOwnedRange(7, asset.assetId, () => null), '不能经过符号链接或目录联接')
+    await expectReadFailed(store.resolveOwnedFilePath(7, asset.assetId), '不能经过符号链接或目录联接')
   })
 })
 

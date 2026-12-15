@@ -15,7 +15,7 @@ import { createRouteStatusReader, type RouteStatus } from '../route-status-file'
 import type { RuntimeLogStore } from '../runtime-log'
 import { readWindowsProxyScopes } from '../stale-proxy-environment'
 import type { SystemService } from '../system-service'
-import { environmentProxyCandidates, probeToolPathDirect, probeToolPathThroughFetch } from '../tool-path-probe'
+import { environmentProxyCandidates, probeToolPathDirect, probeToolPathThroughFetch, withinToolPathBudget } from '../tool-path-probe'
 import { createToolRouteController, createToolRouteStateStore, type ToolRouteProbeResult } from '../tool-route-controller'
 import { createToolRouteProbe } from '../tool-route-probe'
 import { createToolRouteStatusBoard, type ToolRouteProbeRecord } from '../tool-route-status'
@@ -79,14 +79,17 @@ export function createNetworkRoutes(options: NetworkRoutesOptions) {
   const systemProxySessionFetch = chromiumSessionFetch(systemProxySession)
   let systemProxyMode: Promise<void> | null = null
   function ensureSystemProxyMode(): Promise<void> {
-    systemProxyMode ??= systemProxySession.setProxy({ mode: 'system' }).catch((error: unknown) => {
+    systemProxyMode ??= withinToolPathBudget(() => systemProxySession.setProxy({ mode: 'system' })).catch((error: unknown) => {
       systemProxyMode = null
       throw error
     })
     return systemProxyMode
   }
   const systemProxyFetch: typeof fetch = (input, init) => (
-    ensureSystemProxyMode().then(() => systemProxySessionFetch(input, init))
+    ensureSystemProxyMode().then(() => {
+      init?.signal?.throwIfAborted()
+      return systemProxySessionFetch(input, init)
+    })
   )
   // 工具线路探测问「系统代理对星芒这个地址生不生效」（PAC、绕过列表都算在内），问的是同一个会话。
   function resolveSystemProxy(url: string): Promise<string> {
@@ -134,6 +137,9 @@ export function createNetworkRoutes(options: NetworkRoutesOptions) {
   const routedAccountFetch = createRelayLineFetch(relayRouteController, accountFetch, { abortMeansNoAnswer: true, log: logRelayLine })
   // 公告里官网自己的图（announcement-image.ts，决定单 D89 a）：跟着线路走、照样换线路重发，下不下来不报给线路那边。
   const announcementImageFetch = createRelayLineFetch(relayRouteController, relayFetch, { unreported: true, log: logRelayLine })
+  // 历史账号要 Codex 中文启动通行票（codex-startup-ticket.ts）：历史站那边的服务没上线时回的是网页，不能叫线路
+  // 每开一次 Codex 就去查一轮健康；照样跟着线路走、换线路重发。
+  const codexStartupTicketFetch = createRelayLineFetch(relayRouteController, relayFetch, { unreported: true, log: logRelayLine })
 
   // ---- xm 三线路：星芒账号的工具线路（写进各 AI 工具配置的那条，tool-route-controller.ts） ----
   // 管理工具自己的请求照旧走上面的应用线路；工具线路照 AI 工具自己的网络路径探（Node 的 TLS、系统代理、
@@ -179,13 +185,16 @@ export function createNetworkRoutes(options: NetworkRoutesOptions) {
     if (!entry) {
       if (toolProxySessions.size >= 6) toolProxySessions.clear()
       const target = session.fromPartition(`xingmang-tool-proxy-${toolProxyPartitions++}`)
-      const created = { fetch: chromiumSessionFetch(target), ready: target.setProxy({ proxyRules: proxy }) }
+      const created = { fetch: chromiumSessionFetch(target), ready: withinToolPathBudget(() => target.setProxy({ proxyRules: proxy })) }
       created.ready.catch(() => { if (toolProxySessions.get(proxy) === created) toolProxySessions.delete(proxy) })
       toolProxySessions.set(proxy, created)
       entry = created
     }
     const { fetch: proxied, ready } = entry
-    return (input, init) => ready.then(() => proxied(input, init))
+    return (input, init) => ready.then(() => {
+      init?.signal?.throwIfAborted()
+      return proxied(input, init)
+    })
   }
   // 开发构建可以把工具线路的各个计时缩短 60 倍（需求 5.8，给 V14 这种 24 小时的测试用），打包版不认。
   const toolRouteTimeScale = !app.isPackaged && process.env.XINGMANG_TOOL_ROUTE_FAST === '1' ? 60 : 1
@@ -199,9 +208,9 @@ export function createNetworkRoutes(options: NetworkRoutesOptions) {
       direct: (origin) => probeToolPathDirect(origin),
       ...(process.platform === 'linux' ? {} : {
         systemProxyActive: async (origin: string) => parseChromiumProxyResult(await resolveSystemProxy(origin)) !== null,
-        throughSystemProxy: (origin: string) => probeToolPathThroughFetch(systemProxyFetch, origin),
+        throughSystemProxy: (origin: string, ms: number) => probeToolPathThroughFetch(systemProxyFetch, origin, ms),
         environmentProxies: readToolEnvironmentProxies,
-        throughProxy: (proxy: string, origin: string) => probeToolPathThroughFetch(toolProxyFetch(proxy), origin),
+        throughProxy: (proxy: string, origin: string, ms: number) => probeToolPathThroughFetch(toolProxyFetch(proxy), origin, ms),
       }),
     })),
     readStatus: ({ fresh }) => {
@@ -271,6 +280,7 @@ export function createNetworkRoutes(options: NetworkRoutesOptions) {
     routedAccountRelayFetch,
     routedAccountFetch,
     announcementImageFetch,
+    codexStartupTicketFetch,
     observedRelayFetch,
     latestRouteStatus: () => latestRouteStatus,
     readRouteStatus,

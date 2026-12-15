@@ -33,7 +33,7 @@ export function registerSessionHandlers(ctx: IpcHandlerContext): void {
     const id = requiredString(sessionId, '会话 ID', 256)
     const safeId = id.replace(/[^A-Za-z0-9_-]+/g, '-').slice(0, 48)
     const result = await dialog.showSaveDialog({
-      title: '导出 AI 会话',
+      title: '导出对话',
       defaultPath: `ai-session-${safeId}.md`,
       filters: [{ name: 'Markdown', extensions: ['md'] }],
     })

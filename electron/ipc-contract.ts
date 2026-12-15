@@ -616,6 +616,12 @@ export interface AccountManagedCliConfigurationInput {
    * 是客户在密钥页、配置窗口自己选的。只传工具名，Key 不跨进程。缺省 = 一律写托管 Key。
    */
   keepKeys?: ProviderId[]
+  /**
+   * 撤销时那把已经过了有效期（KEY-04，yoyo 2026-12-14「到期确认改」）：只有客户在密钥页点「确认更换」才带 true，
+   * 主进程才照抄原有额度上限、去掉有效期签一把新的。只能跟 intent 'explicit'、单个工具、merge 一起来。
+   * 缺省 = 停在「原密钥已过有效期」那句，不换。
+   */
+  confirmExpiredReplacement?: true
 }
 
 export type RendererLogLevel = 'info' | 'warn' | 'error'
@@ -730,6 +736,11 @@ export type AiChatStreamEvent =
   | { requestId: string; type: 'complete'; cutOff?: AiChatCutOff }
   | { requestId: string; type: 'canceled'; mayStillComplete?: boolean }
   | { requestId: string; type: 'error'; code?: AiChatErrorCode; message: string }
+  /**
+   * 点了停止以后主进程接着收的那张图生成了、扣了费，照链接却没下下来，链接还记着（C4-28）。只发给点停止的那个页面，
+   * 页面把那条「已停止等待」换成「已生成但下载失败」，下面放「重新下载」。
+   */
+  | { requestId: string; type: 'image-download-held' }
 
 /** 一个对话一份文件；key 由渲染层分配，只含字母、数字、_ 和 -。 */
 export interface AiChatHistoryFile {
@@ -1442,7 +1453,7 @@ export interface XingmangInvokeContract {
    * mode 省略 = 开新对话(旧行为);resumeLast 由主进程按工具映射成固定参数。
    * sessionId 只给 Codex、Claude Code、Grok CLI 的 resumeLast:那条记录自己的 id(`codex:<UUID>`,
    * `claude:` / `grok:` 加 64 位十六进制),主进程在记录里核对过、且就在 workspace 里,才按
-   * 记录里读出的编号接,否则照旧按目录找最近一条。
+   * 记录里读出的编号接;核对不上就不打开,报「未能找到所选对话」(#2375 R8),不再退回按目录找最近一条。
    */
   launchCli: IpcInvokeDefinition<
     'cli:launch',
@@ -2007,6 +2018,11 @@ export interface XingmangEventContract {
    * 那两张卡，不借线路那一声，免得把三个外部客户端再检测一遍（复查 A 第 2 轮第 2 条）。
    */
   onAntigravitySettingsFollowed: IpcEventDefinition<'antigravity:settings-followed', undefined>
+  /**
+   * 主进程在后台核完外部客户端、有话要首页说或者改了它的配置（开机核 Claude Desktop 的型号菜单，0.2.27 复查 L1）。
+   * 载荷为空：界面只重读客户端那一栏，不强制重新盘点本机。
+   */
+  onExternalClientsChanged: IpcEventDefinition<'external-clients:changed', undefined>
   onAccountSessionChanged: IpcEventDefinition<'account:session-changed', AccountSessionState>
   onAccountUsageChanged: IpcEventDefinition<'account:usage-changed', AccountUsageChangedEvent>
   /** 本机账号存储被重建。载荷为空：备份文件名与账号内容都不跨 IPC。 */
@@ -2357,6 +2373,7 @@ export const ipcEventChannels = {
   onExternalClientLaunchProgress: 'external-clients:launch-progress',
   onAntigravityInstallProgress: 'antigravity:install-progress',
   onAntigravitySettingsFollowed: 'antigravity:settings-followed',
+  onExternalClientsChanged: 'external-clients:changed',
   onAccountSessionChanged: 'account:session-changed',
   onAccountUsageChanged: 'account:usage-changed',
   onAccountVaultRecovered: 'account:vault-recovered',

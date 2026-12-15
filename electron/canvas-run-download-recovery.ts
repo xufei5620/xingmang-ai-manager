@@ -8,6 +8,7 @@ import type {
 } from './canvas-run-contract'
 import { canvasRunContractVersion } from './canvas-run-contract'
 import { appendCanvasRunTimelineEvent, canvasImageBatchFailureMessage, canvasRunOutcomeOf, canvasRunStatusOf } from './canvas-run-engine'
+import { aiImageDownloadMessages } from './ai-image-download-messages'
 import type { GeneratedAiAsset } from './ai-image-service'
 
 /**
@@ -27,6 +28,12 @@ export function canvasRunImageRequestId(attemptId: string): string {
   return `canvas-run:${attemptId}`
 }
 
+/**
+ * 没下下来的那几次尝试记成什么：当场没下下来的是失败；点了停止、请求已经发出去的那张在后台接着收（生图服务的
+ * finishDispatchedAfterStop），运行记录里早已记成停止，收到了却没下下来时链接同样记着（复查第 4 块 C4-28）。
+ */
+const unfinishedStates: ReadonlySet<string> = new Set(['failed', 'cancelled'])
+
 /** 运行结束后这个节点没下下来、链接还记着的那几次尝试；还在跑的运行一律没有。 */
 export function heldImageDownloadAttempts(
   run: CanvasRunRecord,
@@ -35,12 +42,13 @@ export function heldImageDownloadAttempts(
 ): CanvasRunAttempt[] {
   if (run.status === 'running') return []
   const node = run.nodes.find((entry) => entry.nodeId === nodeId)
-  if (!node || node.state !== 'failed' || !pictureNodeKinds.has(node.kind)) return []
-  return node.attempts.filter((attempt) => attempt.state === 'failed' && isHeld(canvasRunImageRequestId(attempt.attemptId)))
+  if (!node || !unfinishedStates.has(node.state) || !pictureNodeKinds.has(node.kind)) return []
+  return node.attempts.filter((attempt) => unfinishedStates.has(attempt.state) && isHeld(canvasRunImageRequestId(attempt.attemptId)))
 }
 
 /**
- * 给页面看的那份记录：链接还记着的失败节点标上 recoverableDownload，页面据此放「重新下载」。
+ * 给页面看的那份记录：链接还记着的节点标上 recoverableDownload，页面据此放「重新下载」。停止的节点自己没有
+ * 报错的话，另配上当场没下下来时那句，免得按钮上面写「运行已取消」。
  * 只加在读出去的副本上，运行记录文件里从来没有它：重开星芒以后链接就不在了。
  */
 export function markRecoverableImageDownloads(run: CanvasRunRecord, isHeld: (requestId: string) => boolean): CanvasRunRecord {
@@ -48,7 +56,12 @@ export function markRecoverableImageDownloads(run: CanvasRunRecord, isHeld: (req
     ...run,
     nodes: run.nodes.map((node) => {
       const { recoverableDownload: _fromFile, ...rest } = node
-      return heldImageDownloadAttempts(run, node.nodeId, isHeld).length > 0 ? { ...rest, recoverableDownload: true as const } : rest
+      if (heldImageDownloadAttempts(run, node.nodeId, isHeld).length === 0) return rest
+      return {
+        ...rest,
+        ...(rest.state === 'cancelled' && !rest.errorMessage ? { errorMessage: aiImageDownloadMessages.failed } : {}),
+        recoverableDownload: true as const,
+      }
     }),
   }
 }
@@ -81,9 +94,9 @@ function recoveredRunAsset(asset: GeneratedAiAsset): CanvasRunAsset {
 }
 
 /**
- * 把补回来的图写进那次尝试，再按引擎的规矩重算节点和整次运行的结果。一组几张里还有没补回的，节点照旧失败，
- * 只把「已生成几张」那句话改对。节点因此成功时，往记录的时间线上加一条 node-state，并把它交回去。
- * changed 为 false 时什么都没改（尝试已不是失败、不在这个节点上，或没拿到图）。
+ * 把补回来的图写进那次尝试，再按引擎的规矩重算节点和整次运行的结果。一组几张里还有没补回的，节点照旧失败
+ * （停止的照旧停止），失败的只把「已生成几张」那句话改对。节点因此成功时，往记录的时间线上加一条 node-state，
+ * 并把它交回去。changed 为 false 时什么都没改（尝试已不是失败或停止、不在这个节点上，或没拿到图）。
  */
 export function applyRecoveredImageDownload(
   run: CanvasRunRecord,
@@ -94,7 +107,7 @@ export function applyRecoveredImageDownload(
 ): { changed: boolean; event?: CanvasRunNodeEvent } {
   const node = run.nodes.find((entry) => entry.nodeId === nodeId)
   const attempt = node?.attempts.find((entry) => entry.attemptId === attemptId)
-  if (!node || !attempt || node.state !== 'failed' || attempt.state !== 'failed' || candidates.length === 0) return { changed: false }
+  if (!node || !attempt || !unfinishedStates.has(node.state) || !unfinishedStates.has(attempt.state) || candidates.length === 0) return { changed: false }
   attempt.state = 'succeeded'
   delete attempt.errorMessage
   attempt.candidates = candidates.map((candidate) => structuredClone(candidate))
@@ -106,7 +119,7 @@ export function applyRecoveredImageDownload(
   const done = settled.filter((entry) => entry.state === 'succeeded' || entry.state === 'cached')
   if (done.length < (batch?.count ?? 1)) {
     const reason = settled.find((entry) => entry.state === 'failed')?.errorMessage ?? '节点执行失败'
-    if (batch) node.errorMessage = canvasImageBatchFailureMessage(batch.count, done.length, reason)
+    if (batch && node.state === 'failed') node.errorMessage = canvasImageBatchFailureMessage(batch.count, done.length, reason)
     return { changed: true }
   }
   node.state = 'succeeded'

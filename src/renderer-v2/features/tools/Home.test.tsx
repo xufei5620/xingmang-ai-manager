@@ -6,6 +6,7 @@ import type { ProviderId } from '../../../../electron/ipc-contract'
 import type { ToolboxPartitionFailure, ToolsApi } from './api'
 import type { ToolJob } from './useToolbox'
 import { networkFailureMessages } from '../../../../electron/network-failure'
+import { inheritedKeyExpiredMessage } from '../../../../electron/account-key-quota'
 import { configurationFailureMessages, type AccountBootstrapResult } from './account-bootstrap'
 import { buildBalanceRunway } from '../app/balance-runway'
 
@@ -784,6 +785,37 @@ describe('renderer-v2 home account key bootstrap notice', () => {
   })
 
   // 账号没开通的只有客服能开（主路卡点 F5）：横幅给「联系客服」，卡片主按钮也换成它，「确认连接」点进去的配置框帮不上忙。
+  // KEY-04（「到期确认改」）：撤销的那把已过有效期，「重新同步」不会换，横幅只给「前往确认」去密钥页。
+  it('sends a tool whose revoked key had expired to the keys page to confirm instead of offering a resync', () => {
+    const expired = { provider: 'claude' as const, message: inheritedKeyExpiredMessage }
+    const props = {
+      bootstrap: {
+        phase: 'verifying' as const, label: 'Key 同步完成，部分工具待处理', percent: 100, scope: 'scope',
+        result: bootstrapResult({ failed: [expired], expiryConfirmations: ['claude'] }),
+      },
+      supportsKeys: true,
+      onBootstrapRetry: () => undefined,
+    }
+    const markup = render({}, undefined, props)
+    expect(markup).toContain('Claude Code：原密钥已过有效期，本次未自动更换。如需继续使用，请前往「个人中心 › 密钥」确认更换')
+    expect(markup).toMatch(/data-testid="home-bootstrap-confirm-expiry"[^>]*>(?:<[^>]+>)*前往确认</)
+    expect(markup).not.toContain('>重新同步<')
+    // A failure resync can fix still gets its button next to it.
+    const mixed = render({}, undefined, { ...props, bootstrap: { ...props.bootstrap, result: bootstrapResult({
+      failed: [expired, { provider: 'grok', message: '当前分组未返回可用模型' }], expiryConfirmations: ['claude'],
+    }) } })
+    expect(mixed).toContain('data-testid="home-bootstrap-confirm-expiry"')
+    expect(mixed).toContain('>重新同步<')
+    // The same stop reported while signing the key (the tool was already connected) counts too.
+    const signing = render({}, undefined, { ...props, bootstrap: { ...props.bootstrap, result: bootstrapResult({
+      warnings: [`Claude Code：${inheritedKeyExpiredMessage}`], expiryConfirmations: ['claude'],
+    }) } })
+    expect(signing).toContain('data-testid="home-bootstrap-confirm-expiry"')
+    expect(signing).not.toContain('>重新同步<')
+    // Without a keys page for this account there is nowhere to send the customer.
+    expect(render({}, undefined, { ...props, supportsKeys: false })).not.toContain('home-bootstrap-confirm-expiry')
+  })
+
   it('offers support instead of the configuration dialog for a tool the account has not enabled', () => {
     const failure = { provider: 'grok' as const, message: '分组不存在、不可用或名称重复，请确认账号可用分组' }
     const markup = render({}, undefined, {
@@ -1605,6 +1637,18 @@ describe('renderer-v2 home missing runtime guidance on macOS', () => {
         expect(markup).not.toContain('Claude Desktop 已被 CC Switch 接管')
       })
 
+      // 0.2.27 复查 L1：开机核出型号菜单该重新保存一次，卡下面给「立即同步」。
+      it('offers a sync link when the model list is out of date', () => {
+        const owned = { ...desktop, configured: true, configurationSource: 'xingmang', ccSwitchProfile: undefined, modelsOutdated: true } as typeof desktop
+        const row = desktopRow(render({}, undefined, { externalClients: [owned], onSyncExternalModels: () => undefined }))
+        expect(row).toContain('可用模型已更新，模型列表尚未同步')
+        expect(buttonTag(row, 'tool-claudeDesktop-sync-models')).toContain('class="xm-tool-card-link"')
+        expect(row).toContain('>立即同步<')
+        expect(desktopRow(render({}, undefined, { externalClients: [owned] }))).not.toContain('立即同步')
+        const current = { ...owned, modelsOutdated: undefined } as typeof desktop
+        expect(desktopRow(render({}, undefined, { externalClients: [current], onSyncExternalModels: () => undefined }))).not.toContain('立即同步')
+      })
+
       it('does not call a profile the current account owns taken over', () => {
         const owned = { ...desktop, configured: true, configurationSource: 'xingmang' } as typeof desktop
         const markup = render({}, undefined, { externalClients: [owned], onSwitchExternalSource: () => undefined })
@@ -2352,6 +2396,13 @@ describe('renderer-v2 home v4 top cards', () => {
     expect(markup).not.toContain('data-testid="home-low-balance"')
   })
 
+  it('draws no day count from the balance for an account that only spends a subscription it no longer has (S5)', () => {
+    const markup = render({}, undefined, { account, accountScope: scope, balance: balance(21), api: api(14), subscriptionOnly: true })
+    expect(markup).toContain('data-testid="home-balance"><span class="xm-tabular-nums">$21.00</span></strong>')
+    expect(markup).not.toContain('data-testid="home-balance-days"')
+    expect(markup).not.toContain('预计可用 10 天')
+  })
+
   it('keeps the week total but draws no bars for an account that cannot read daily spend', () => {
     const markup = render({}, undefined, { account, accountScope: scope, balance: balance(21), supportsUsageTrend: false, api: api(14, [1, 2, 0, 3, 2, 4, 2]) })
     expect(markup).toContain('<b>$14.00</b>')
@@ -2402,6 +2453,19 @@ describe('renderer-v2 home v4 top cards', () => {
     expect(markup).toContain('data-testid="home-setup"')
     expect(markup).toContain('未安装。安装后可在此一键打开')
     expect(markup).toMatch(/data-testid="home-hero-install"[^>]*>(?:<[^>]+>)*安装 Codex 桌面端/)
+  })
+
+  it('words the big card\'s install button the same way as the tool cards', () => {
+    const missing = { ...cliStatus, installed: false, version: null, path: null, installDirectory: null }
+    const base = managed({ claude: missing, codex: missing, grok: missing, gemini: missing })
+    const allMissing = { ...base, system: { ...base.system, desktopApps: { codex: { ...missing, appVersion: null } } } } as unknown as ToolboxSnapshot
+    const hero = (gate: HomeProps['installGate']) => {
+      const markup = render({}, undefined, { snapshot: allMissing, installGate: gate })
+      return markup.slice(markup.indexOf('data-testid="home-hero"'), markup.indexOf('data-testid="home-recent-card"'))
+    }
+    expect(hero('login')).toMatch(/data-testid="home-hero-install"[^>]*>(?:<[^>]+>)*登录后安装</)
+    expect(hero('recharge')).toMatch(/data-testid="home-hero-install"[^>]*>(?:<[^>]+>)*充值后安装</)
+    expect(hero(null)).toMatch(/data-testid="home-hero-install"[^>]*>(?:<[^>]+>)*安装 Codex 桌面端/)
   })
 
   it('groups installed tools first and missing tools under available section while preserving vendor order', () => {

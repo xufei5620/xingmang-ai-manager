@@ -53,7 +53,8 @@ export function registerAccountKeyHandlers(ctx: IpcHandlerContext): void {
   const {
     options, registerTrustedHandler, service, accountService, sensitiveClipboard, invalidateAccountKeyCaches,
     keyReplacements, replacementSlot, logManagedCliFailures, automaticProvisioning, explicitProvisioning,
-    backupBeforeReset, assertAccountSessionUser, revealAccountKeySecret,
+    confirmedExpiryProvisioning, backupBeforeReset, assertAccountSessionUser, revealAccountKeySecret,
+    noteKeyRevoked, assertKeyNotRevoked,
   } = ctx
   // 撤销前先认出这是不是某个工具在用、又设了上限或到期时间的 Key。读不到就先不撤：
   // 撤完再想知道新 Key 该照抄什么已经无从查起。
@@ -153,7 +154,8 @@ export function registerAccountKeyHandlers(ctx: IpcHandlerContext): void {
   registerTrustedHandler('account:configure-managed-clis', (_event, input: unknown) => {
     const parsed = parseManagedCliConfigurationInput(input)
     const configure = () => configureManagedClis(
-      parsed.intent === 'explicit' ? explicitProvisioning : automaticProvisioning,
+      parsed.confirmExpiredReplacement ? confirmedExpiryProvisioning
+        : parsed.intent === 'explicit' ? explicitProvisioning : automaticProvisioning,
       service,
       parsed.providers,
       parsed.preferredModels,
@@ -239,10 +241,13 @@ export function registerAccountKeyHandlers(ctx: IpcHandlerContext): void {
       }
       throw error
     }
-    if (userId) await invalidateAccountKeyCaches(userId, keyId)
+    if (userId) {
+      noteKeyRevoked(userId, keyId)
+      await invalidateAccountKeyCaches(userId, keyId)
+    }
   })
   // 「启用」不动这把密钥的明文、名字和分组，本机记着的工具密钥照旧对得上，所以不清缓存
-  // （update-key 清，是因为改了分组或名字以后缓存里那条就不准了）。
+  // （update-key 只在改了分组或名字时清：那以后缓存里那条就不准了）。
   registerTrustedHandler('account:enable-key', async (_event, id: unknown) => {
     const keyId = parseAccountRevokeKeyId(id)
     if (!accountService.enableKey) throw new Error('当前账号暂不支持在此启用密钥')
@@ -256,10 +261,12 @@ export function registerAccountKeyHandlers(ctx: IpcHandlerContext): void {
   registerTrustedHandler('account:list-key-models', async (_event, id: unknown) => {
     const userId = accountService.getSessionState().account?.userId
     if (!userId) throw new Error('请先登录星芒账号')
-    const apiKey = await revealAccountKeySecret(id, userId)
+    const keyId = parseAccountRevokeKeyId(id)
+    const apiKey = await revealAccountKeySecret(keyId, userId)
     assertAccountSessionUser(userId)
     const models = await service.fetchAvailableModels(apiKey)
     assertAccountSessionUser(userId)
+    assertKeyNotRevoked(userId, keyId)
     return models
   })
   registerTrustedHandler('account:configure-cli-with-key', async (_event, input: unknown) => {
@@ -267,17 +274,23 @@ export function registerAccountKeyHandlers(ctx: IpcHandlerContext): void {
     const userId = accountService.getSessionState().account?.userId
     if (!userId) throw new Error('请先登录星芒账号')
     const apiKey = await revealAccountKeySecret(parsed.keyId, userId)
-    assertAccountSessionUser(userId)
+    // 取明文、查型号、备份都要等一会儿，客户可能在这中间撤销了这把（KEY-03）：每一步之后、真写之前都再看一眼。
+    const assertKeyStillUsable = () => {
+      assertAccountSessionUser(userId)
+      assertKeyNotRevoked(userId, parsed.keyId)
+    }
+    assertKeyStillUsable()
     const models = await service.fetchAvailableModels(apiKey)
-    assertAccountSessionUser(userId)
+    assertKeyStillUsable()
     if (!models.includes(parsed.model)) throw new Error('所选密钥当前不支持该模型，请重新检测')
     if (parsed.mode === 'reset') await backupBeforeReset(parsed.provider)
+    assertKeyStillUsable()
     const result = await service.saveConfig({
       provider: parsed.provider,
       apiKey,
       model: parsed.model,
       mode: parsed.mode,
-    }, options.previewOnboarding, () => assertAccountSessionUser(userId), { source: 'account', automatic: false })
+    }, options.previewOnboarding, assertKeyStillUsable, { source: 'account', automatic: false })
     assertAccountSessionUser(userId)
     return result
   })
@@ -288,7 +301,7 @@ export function registerAccountKeyHandlers(ctx: IpcHandlerContext): void {
     const parsed = parseAccountKeyUpdateInput(input, accountService.getActiveSiteId?.() === 'solov-api')
     const userId = accountService.getSessionState().account?.userId
     await accountService.updateKey(parsed)
-    if (userId) await invalidateAccountKeyCaches(userId, parsed.id)
+    if (userId) await invalidateAccountKeyCaches(userId, parsed.id, { name: parsed.name, group: parsed.group })
   })
   registerTrustedHandler('account:get-key-options', (_event, provider: unknown) => {
     // 入参校验必须同步抛出，所以这里不把整个 handler 改成 async。

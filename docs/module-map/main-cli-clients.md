@@ -88,6 +88,7 @@
 - `codex-desktop-cdp.ts` — 打开桌面端时经本机回环端口的 CDP，把官方已经带着的中文资源显示出来（只打机制层的补丁，不替换 Codex 的资源）；端口只认回环、核对端口归属，防别的进程冒充
 - `codex-desktop-locale.ts` — 读写 `config.toml` 里 `[desktop] localeOverride`（中文 / 跟随系统），并检查本机桌面端带没带全官方中文资源；客户自己设过的语言从不覆盖
 - `codex-desktop-startup-route.ts` — 桌面端冷启动要向 `ab.chatgpt.com` 读一次界面开关，国内读不到就是英文加白屏半分钟（#977）：按「星芒服务器代取（两分钟通行票 + 本机端口 + 只改这一个主机的解析）→ 退回加速 → 当场失败不白屏」依次试；票只在主进程换、不交给 Codex、不进日志（I3、I13、I15）
+- `codex-startup-ticket.ts` — 上面那张通行票按当前账号的站去要：星芒账号走账号客户端，历史账号借它的登录（`withServiceAuthorization`）问历史站那套同样的代取服务（2026-12-14 起）；票上记着哪个站发的，通道只连同一个站。历史站服务没上线时回的网页不读、不报线路，照旧走「当场失败」
 - `codex-desktop-acceleration.ts` — 打开桌面端前悄悄替用户连上加速（桌面端只认系统代理）：不扣免费时长、用完就断、用户自己连的线路一律不碰、不在加速页和托盘上露面，连不上照常打开。不含 Electron 依赖
 - `codex-desktop-state.ts` — 修 `.codex-global-state.json` 里权限选择器那一项：旧版写的是布尔值，新版界面拿到它就把权限选择禁掉；只改这一项，别的状态不动
 - `codex-desktop-install-failure.ts` — 桌面端装不上 / 更新不了时客户看到的那句话（按原因分几类，原话只进日志），外加微软商店链接（外链白名单全等收录，I12）；主进程与渲染层共用，不许引 Node（I6）
@@ -115,7 +116,7 @@
 OpenCode 下架后代码没删：`external-client-contract.ts` 的 `retiredExternalToolIds` 记着它，IPC 入口用 `isActiveExternalToolId` 拒掉，`external-client-runtime.ts` 每一轮检测只看 `externalToolIds`（还在管的两家），上次检测结果文件里留着的那一行读的时候丢掉（`external-client-snapshot-cache.ts`）。下面讲 OpenCode 的几处是还留着、走不到的代码。
 
 - `external-client-runtime.ts` — **三家客户端的探测、安装与打开**：Windows 用一段 PowerShell 盘点并核签名，Claude Desktop 装法是存储桶 → winget → 官网 MSIX，OpenCode 走 winget，WorkBuddy 一律让客户去官网自己下；Mac 交给 `macos-desktop-app-installer.ts` 并核 Developer ID。「打开」不排安装队列，是 I11 的登记例外（只等同一家正在装的那一次）
-- `external-client-route-service.ts` — **三家客户端在系统服务里的那一段**（#1070 第 3 步从 `system-service.ts` 原样搬出，`createSystemService` 照旧对外给 `scanExternalClients`、`configureExternalTool`、`switchExternalClientSource` 这些）：盘点（合并、落盘先画首页）、安装、打开、测试连接，写配置前绕过缓存现查型号、核账号没换，Claude Desktop 切回官方账号或改用当前账号；换线路、换 Key 以后替当前账号写的那份跟着换，客户端开着就每 5 分钟看一眼进程、等它退出再换（星芒退出时撤掉这个定时）。写配置、切账号、跟线路改的是同一批文件，排同一个队（`queueExternalConfigWork`，原来手抄三份）；开机后台替 Claude Desktop 补账号新上的型号（`topUpClaudeDesktopModels`，查型号、试型号在队外，只有最后那一笔写排队）
+- `external-client-route-service.ts` — **三家客户端在系统服务里的那一段**（#1070 第 3 步从 `system-service.ts` 原样搬出，`createSystemService` 照旧对外给 `scanExternalClients`、`configureExternalTool`、`switchExternalClientSource` 这些）：盘点（合并、落盘先画首页）、安装、打开、测试连接，写配置前绕过缓存现查型号、核账号没换，Claude Desktop 切回官方账号或改用当前账号；换线路、换 Key 以后替当前账号写的那份跟着换，客户端开着就每 5 分钟看一眼进程、等它退出再换（星芒退出时撤掉这个定时）。写配置、切账号、跟线路改的是同一批文件，排同一个队（`queueExternalConfigWork`，原来手抄三份）；开机核一次 Claude Desktop 的型号菜单（`checkClaudeDesktopModels`，2026-12-15 起：只读一次账号的型号列表，不发对话；菜单里账号已经没有的型号在客户端没开着时拿掉，这一笔写排队；有新上的型号就在首页那张卡上提示「立即同步」，经 `external-clients:changed` 通知界面重读）
 - `external-client-contract.ts` — 三家的共用类型、名字表、「前往官网下载」网址（主进程外链白名单逐条全等收录，I12）和配置请求的入参校验（I5）；`ipc-contract.ts` 引它的类型
 - `external-tool-config.ts` — WorkBuddy 与 OpenCode 的配置文件：找位置、合并，经 `config-files.ts` 同一套两阶段提交写入（I9）；换线路时只改星芒写的那几处地址，客户刚改过就一个字不写。Claude Desktop 不在这里，见 `claude-desktop-config.ts`
 - `external-client-connection.ts` — 三家的连接自检：回读客户端自己的配置，用里面那把密钥问一次星芒（WorkBuddy、OpenCode 查模型清单不花额度，Claude Desktop 照它自己的样子发一个字）；客户端里真正发的对话本机测不到，结论照实说，不假绿
@@ -130,8 +131,8 @@ OpenCode 下架后代码没删：`external-client-contract.ts` 的 `retiredExter
 - `claude-desktop-paths.ts` — 定 Claude Desktop 的配置目录：由当前装着的那一份（和它的 MSIX 虚拟化设置）决定，不看遗留目录；测试用的主目录绝不继承真实 AppData
 - `claude-desktop-manifest.ts` — 读微软商店版 Claude Desktop 的清单，判断它的配置目录有没有被 MSIX 虚拟化（决定实际写到哪）；PowerShell 脚本由纯函数生成，各平台都能按文本单测
 - `claude-desktop-policy.ts` — 写配置前确认 Claude Desktop 没被组织策略（注册表或托管文件）接管推理设置；PowerShell 只带出策略的名字和类型，值里可能有 Key，不出来（I3、I13）
-- `claude-desktop-models.ts` — 保存 Claude Desktop 配置时型号菜单里放哪几个：选中的排第一，其余 `claude-*` 按版本新到旧最多再试 7 个，照它的启动检查发一个字、通了才写；也照它的挑法算出启动检查用哪个型号，给连接自检多问一次；开机补型号挑哪几个去试（`claudeDesktopTopUpCandidates`）也在这里，试的那一步两边共用。不含 Electron 依赖
-- `claude-desktop-model-topup.ts` — 开机补型号：账号新上的 Claude 型号照保存时的挑法试通了才补进 Claude Desktop 的菜单，只加不减、默认不动、最多 12 个；记下这把 Key 上次列着的型号（Key 只存摘要），客户拿掉的不补回、没试通的下次再试。由 `external-client-route-service.ts` 的 `topUpClaudeDesktopModels` 在开机后台叫
+- `claude-desktop-models.ts` — 保存 Claude Desktop 配置时型号菜单里放哪几个：选中的排第一，其余 `claude-*` 按版本新到旧最多再试 7 个，照它的启动检查发一个字、通了才写；也照它的挑法算出启动检查用哪个型号，给连接自检多问一次。不含 Electron 依赖
+- `claude-desktop-model-check.ts` — 开机核 Claude Desktop 的型号菜单（0.2.27 复查 L1）：只读这把密钥列着的型号、不发消息，算出哪些已停用要拿掉、有没有新上的要催客户保存一次（`planClaudeDesktopModelCheck`）；每次保存后记下这把 Key 当时列着的 Claude 型号（Key 只存摘要）。由 `external-client-route-service.ts` 的 `checkClaudeDesktopModels` 开机叫一次，拿掉的那一笔写是 `claude-desktop-config.ts` 的 `removeModels`。也放开机读 Claude Desktop 配置那几件共用的延时
 - `claude-desktop-model-repair.ts` — 开机一次性修复：0.2.12 往 Claude Desktop 配置里写了一串型号，导致发消息没回复；只认星芒自己那份、只认那个写法，改回单个型号，最多试三次，查完记一笔以后不再读
 - `claude-desktop-msix-installer.ts` — Windows 上 Claude Desktop 的离线 MSIX 一路（存储桶或 Claude 官网，官网只认 `claude.ai` 入口与 `downloads.claude.ai/releases/` 的逐跳重定向），PowerShell 只读核对包身份与 Anthropic 签名，再交给 `codex-desktop-appx.ts` 的共用安装（带服务的包走 UAC）
 - `claude-desktop-acceleration.ts` — 从星芒打开 Claude Desktop 前悄悄替用户连上加速，好让它从 `downloads.claude.ai` 下得到 Claude Code 程序和 Cowork 工作区（#1373）：约束同 `codex-desktop-acceleration.ts`，Claude 退出或连满一小时就断，和 Codex 桌面端共用同一次会话时先用完的那边交给另一边（`heldElsewhere`）。不含 Electron 依赖

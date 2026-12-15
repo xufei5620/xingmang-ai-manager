@@ -9,6 +9,7 @@ import {
   inheritedKeyExpiredMessage,
   isUsedUpKeyLimit,
   managedKeyQuotaExhaustedMessage,
+  revokedAccountKeyMessage,
 } from '../../account-key-quota'
 import { createMemoryManagedKeyReplacementStore, type ManagedKeyReplacementStore } from '../../managed-key-replacement-store'
 import { configureManagedClis, type ManagedCliConfigurationOutcome, type ManagedCliKeyStoreLike } from '../../account-cli-provisioner'
@@ -56,7 +57,14 @@ export interface IpcHandlerContext {
   exportedFiles: readonly string[]
   rememberExportedFile(filePath: string): void
   logDetectionFailures(lines: DetectionFailureLogLine[]): void
-  invalidateAccountKeyCaches(userId: number, keyId: number): Promise<void>
+  /**
+   * edited：这把是改了额度、到期时间这类，名字和分组给的是改后的样子。跟本机工具密钥记录里那条名字、分组都一样时，
+   * 工具用的还是这一把（明文没变），那条留着，密钥页「在用」的标记和下次登录都照旧认得它（KEY-02）。缺省 = 撤销，一律清掉。
+   */
+  invalidateAccountKeyCaches(userId: number, keyId: number, edited?: { name: string; group: string }): Promise<void>
+  /** 这把刚被撤销（KEY-03）：之后还没跑完的旧操作再拿它写工具、查型号、取明文，一律停下。 */
+  noteKeyRevoked(userId: number, keyId: number): void
+  assertKeyNotRevoked(userId: number, keyId: number): void
   keyReplacements: ManagedKeyReplacementStore
   replacementSlot(userId: number, provider: ProviderId): string
   logManagedCliFailures(outcome: ManagedCliConfigurationOutcome): void
@@ -64,6 +72,8 @@ export interface IpcHandlerContext {
   automaticProvisioning: ManagedCliProvisioningService
   /** 用户亲手点的「重新写入密钥」：读坏的额度记录可以清掉再签。 */
   explicitProvisioning: ManagedCliProvisioningService
+  /** 客户在密钥页点「确认更换」：撤销时已过有效期的那把，照抄额度上限、去掉有效期换新（KEY-04）。 */
+  confirmedExpiryProvisioning: ManagedCliProvisioningService
   currentBackupAccountId(): string | null
   readBackupAccountContext(): Promise<ConfigBackupAccountContext | null>
   backupBeforeReset(provider: ProviderId): Promise<void>
@@ -99,11 +109,32 @@ export function createIpcHandlerContext(
   }
   const service = options.systemService
   const accountService = options.accountService ?? createNewApiClient()
-  const invalidateAccountKeyCaches = async (userId: number, keyId: number): Promise<void> => {
+  // 撤销过的 Key（KEY-03）：密钥页「写进工具」要先取明文、再查型号、最后写配置，中间客户撤销了这把，
+  // 以前照样写进去，工具拿着一把作废的 Key 连不上。只记在内存里：重开软件以后不会还有跑到一半的旧操作。
+  // 按站点、账号、编号记，两个站的编号各数各的。
+  const revokedKeys = new Set<string>()
+  const revokedKeySlot = (userId: number, keyId: number): string => JSON.stringify([
+    accountService.getActiveSiteId?.() ?? options.realmAccounts?.getSiteId() ?? 'solov', userId, keyId,
+  ])
+  function noteKeyRevoked(userId: number, keyId: number): void {
+    revokedKeys.add(revokedKeySlot(userId, keyId))
+  }
+  function assertKeyNotRevoked(userId: number, keyId: number): void {
+    if (revokedKeys.has(revokedKeySlot(userId, keyId))) throw new Error(revokedAccountKeyMessage)
+  }
+  const invalidateAccountKeyCaches = async (userId: number, keyId: number, edited?: { name: string; group: string }): Promise<void> => {
     const invalidations = [
       ...(options.managedCliKeys ? [{
         cache: 'managed-cli',
-        run: () => options.managedCliKeys!.remove(userId, keyId),
+        run: async () => {
+          const store = options.managedCliKeys!
+          if (edited) {
+            // 读不到就照旧清掉：宁可下次登录再认一遍，也不留一条说不准的。
+            const cached = (await store.read(userId).catch(() => null))?.find((entry) => entry.id === keyId)
+            if (cached && cached.name === edited.name && cached.group === edited.group) return
+          }
+          await store.remove(userId, keyId)
+        },
       }] : []),
       ...(options.chatKeyStore ? [{
         cache: 'ai-chat',
@@ -145,7 +176,8 @@ export function createIpcHandlerContext(
     }
   }
   // explicit：用户亲手点的「重新写入密钥」「再换一次」。只有这一种能越过读坏的记录。
-  const provisioningAccountService = (explicit: boolean): Parameters<typeof configureManagedClis>[0] => ({
+  // confirmExpired：密钥页的「确认更换」。只有这一种能去掉撤销时那把已经过了的有效期（KEY-04）。
+  const provisioningAccountService = (explicit: boolean, confirmExpired = false): Parameters<typeof configureManagedClis>[0] => ({
     getSessionState: accountService.getSessionState.bind(accountService),
     getSessionRevision: accountService.getSessionRevision?.bind(accountService),
     getActiveSiteId: accountService.getActiveSiteId?.bind(accountService),
@@ -165,6 +197,7 @@ export function createIpcHandlerContext(
         options.runtimeLog.exception('account', 'managed-cli.old-key-revoke-failed', error, { keyId: id })
         throw error
       }
+      if (userId) noteKeyRevoked(userId, id)
       options.runtimeLog.log('info', 'account', 'managed-cli.old-key-revoked', '分组没了，换上新密钥后删掉了星芒签的旧那把', { keyId: id })
       if (userId) await invalidateAccountKeyCaches(userId, id)
     },
@@ -188,15 +221,17 @@ export function createIpcHandlerContext(
         pending = null
       }
       if (!pending) return accountService.provisionCliKey(input)
+      // Sub2API 的额度是金额、new-api 的是整数额度单位，各取后端允许的最小正数。
+      const minimumQuota = siteId === 'solov-api' ? 0.01 : 1
       let settings: ReturnType<typeof inheritedKeySettings>
       try {
-        // Sub2API 的额度是金额、new-api 的是整数额度单位，各取后端允许的最小正数。
-        settings = inheritedKeySettings(pending, siteId === 'solov-api' ? 0.01 : 1)
+        settings = inheritedKeySettings(pending, minimumQuota)
       } catch (error) {
-        if (error instanceof Error && error.message === inheritedKeyExpiredMessage) {
-          await keyReplacements.remove(slot).catch(() => undefined)
-        }
-        throw error
+        // 过了有效期的：记下的额度设置留着。以前这里删掉记录，客户再点一次「重新更换」、首页「重新同步」，
+        // 甚至开机那一轮自动同步，都会悄悄签一把不限额、不设有效期的（KEY-04）。现在只有「确认更换」
+        // 才换，而且照抄原有额度上限，只去掉有效期。
+        if (!confirmExpired || !(error instanceof Error) || error.message !== inheritedKeyExpiredMessage) throw error
+        settings = inheritedKeySettings({ ...pending, expiredAt: null }, minimumQuota)
       }
       if (!settings) {
         await keyReplacements.remove(slot).catch(() => undefined)
@@ -212,6 +247,7 @@ export function createIpcHandlerContext(
   })
   const automaticProvisioning = provisioningAccountService(false)
   const explicitProvisioning = provisioningAccountService(true)
+  const confirmedExpiryProvisioning = provisioningAccountService(true, true)
   // 原话里常带着配置文件的绝对路径（I13）：进日志前把主目录换掉，同 config.ts 里切换来源那条日志。
   const logDetectionFailures = (lines: DetectionFailureLogLine[]) => {
     const home = options.providerRoots?.userHome ?? os.homedir()
@@ -276,6 +312,7 @@ export function createIpcHandlerContext(
     const assertStartingSessionIsCurrent = () => {
       if (!userId) return
       assertAccountSessionUser(userId)
+      assertKeyNotRevoked(userId, keyId)
     }
     assertStartingSessionIsCurrent()
     if (userId && options.managedCliKeys) {
@@ -318,11 +355,14 @@ export function createIpcHandlerContext(
     service,
     accountService,
     invalidateAccountKeyCaches,
+    noteKeyRevoked,
+    assertKeyNotRevoked,
     keyReplacements,
     replacementSlot,
     logManagedCliFailures,
     automaticProvisioning,
     explicitProvisioning,
+    confirmedExpiryProvisioning,
     logDetectionFailures,
     currentBackupAccountId,
     readBackupAccountContext,

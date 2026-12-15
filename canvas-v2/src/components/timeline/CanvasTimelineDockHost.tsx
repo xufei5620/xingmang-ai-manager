@@ -331,12 +331,12 @@ function TimelineSession({
   const plannedShots: AiDirectorPlannedShot[] = useMemo(() => {
     if (!directorPlan) return []
     const subs = directorPlan.sequence.subtitles ?? []
-    return directorPlan.sequence.clips.map((clip, index) => ({
+    return directorPlan.sequence.clips.map((clip) => ({
       id: clip.id,
       title: clip.label,
       prompt: directorPlan.nodes.find((node) => node.id === clip.sourceNodeId)?.data.prompt ?? clip.label,
       durationSeconds: clip.durationSeconds,
-      caption: subs[index]?.text,
+      caption: subs.find((sub) => sub.clipId === clip.id)?.text,
     }))
   }, [directorPlan])
 

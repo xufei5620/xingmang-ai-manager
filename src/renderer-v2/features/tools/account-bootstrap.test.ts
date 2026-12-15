@@ -27,6 +27,7 @@ import {
   type AccountBootstrapResult,
 } from './account-bootstrap'
 import { networkFailureMessages } from '../../../../electron/network-failure'
+import { inheritedKeyExpiredMessage } from '../../../../electron/account-key-quota'
 import { relayProviderBaseUrls } from '../../../../electron/relay-sites'
 import type { ActiveProviderId } from '../../../../electron/catalog'
 import type { RunningToolsReport } from '../../../../electron/running-tools'
@@ -149,6 +150,45 @@ describe('account managed Key bootstrap', () => {
     expect(configure).toHaveBeenCalledWith(expect.objectContaining({ providers: ['claude'], intent: 'explicit' }))
   })
 
+  // KEY-04（「到期确认改」）：去掉有效期只跟着密钥页点名的那一次「确认更换」走；还在等确认的工具交给首页和密钥页。
+  it('passes the expiry confirmation only with a named rewrite and reports the tools still waiting for it', async () => {
+    const current = config()
+    const storage = memoryStorage()
+    current.providers.claude = {
+      ...current.providers.claude, exists: true, hasApiKey: true, matchesRelay: true,
+      actualBaseUrl: current.providers.claude.baseUrl, model: 'kept-model',
+      configurationOwnership: 'changed',
+    }
+    const expired = { provider: 'claude' as ProviderId, message: inheritedKeyExpiredMessage }
+    const configure = vi.fn(async (input: Parameters<AccountBootstrapBridge['configureManagedCliKeys']>[0]) => {
+      if (!input.confirmExpiredReplacement) return { configured: [], failed: [expired] }
+      for (const provider of input.providers) current.providers[provider] = { ...current.providers[provider], configurationOwnership: 'account' as const }
+      return { configured: [...input.providers], failed: [] }
+    })
+    const api: AccountBootstrapBridge = {
+      getAccountSession: vi.fn(async () => ({ authenticated: true, account: { userId: 17, username: 'member', quota: 0, usedQuota: 0, group: 'default', role: 1 } })),
+      // 签 Key 那一步（自动）同样停在这句。
+      syncManagedCliKeys: vi.fn(async () => ({ ready: [], failed: [{ ...expired, group: 'Claude-MAX' }] })),
+      scanSystem: vi.fn(async () => system(['claude'])),
+      getSettings: vi.fn(async () => settings),
+      getConfig: vi.fn(async () => structuredClone(current)),
+      configureManagedCliKeys: configure,
+    }
+
+    const waiting = await bootstrapAccountTools(api, 17, () => undefined, 'rewrite', ['claude'], storage)
+    expect(waiting.failed).toEqual([expired])
+    expect(waiting.expiryConfirmations).toEqual(['claude'])
+    // A login round never carries the confirmation, even if asked to; the tool skipped there still waits.
+    const login = await bootstrapAccountTools(api, 17, () => undefined, 'login', undefined, storage, true)
+    expect(login.expiryConfirmations).toEqual(['claude'])
+    expect(configure.mock.calls.every(([input]) => input.confirmExpiredReplacement === undefined)).toBe(true)
+
+    const confirmed = await bootstrapAccountTools(api, 17, () => undefined, 'rewrite', ['claude'], storage, true)
+    expect(configure).toHaveBeenLastCalledWith(expect.objectContaining({ providers: ['claude'], intent: 'explicit', confirmExpiredReplacement: true }))
+    expect(confirmed.configured).toEqual(['claude'])
+    expect(confirmed).not.toHaveProperty('expiryConfirmations')
+  })
+
   it('syncs first, writes every installed missing provider except the retired Gemini CLI, and verifies the readback', async () => {
     const current = config()
     const storage = memoryStorage()
@@ -243,15 +283,49 @@ describe('account managed Key bootstrap', () => {
           { provider: 'codex' as ProviderId, group: 'group', message: '当前分组未返回可用模型' },
         ],
       })),
-      scanSystem: vi.fn(async () => system(['claude'])),
+      scanSystem: vi.fn(async () => system(['claude', 'codex'])),
       getSettings: vi.fn(async () => settings),
       getConfig: vi.fn(async () => structuredClone(current)),
-      configureManagedCliKeys: vi.fn(async () => ({ configured: [], failed: [{ provider: 'claude' as ProviderId, message: networkFailureMessages.dns }] })),
+      configureManagedCliKeys: vi.fn(async () => ({ configured: [], failed: [
+        { provider: 'claude' as ProviderId, message: networkFailureMessages.dns },
+        { provider: 'codex' as ProviderId, message: '当前分组未返回可用模型' },
+      ] })),
     }
 
     await expect(
       bootstrapAccountTools(api, 17, undefined, 'restore', undefined, memoryStorage()),
     ).resolves.toMatchObject({ networkBlocked: false })
+  })
+
+  // S2：没装的 Grok 签不下 Key（不管为什么）不该挡住已装 Codex 联网以后补写，也不该让已写好的那一轮白白再补一次。
+  it.each([
+    ['a non-network reason keeps an installed tool waiting for the network', '当前分组未返回可用模型', networkFailureMessages.offline, true],
+    ['a network failure alone triggers no retry once the installed tool is written', networkFailureMessages.offline, null, false],
+  ] as const)('ignores the key result of a tool that is not installed: %s', async (_name, grokMessage, codexMessage, expected) => {
+    const current = config()
+    const api: AccountBootstrapBridge = {
+      getAccountSession: vi.fn(async () => ({ authenticated: true, account: { userId: 17, username: 'member', quota: 0, usedQuota: 0, group: 'default', role: 1 } })),
+      syncManagedCliKeys: vi.fn(async () => ({
+        ready: codexMessage ? [] : [{ provider: 'codex' as ProviderId, group: 'group', name: 'codex' }],
+        failed: [
+          { provider: 'grok' as ProviderId, group: 'group', message: grokMessage },
+          ...(codexMessage ? [{ provider: 'codex' as ProviderId, group: 'group', message: codexMessage }] : []),
+        ],
+      })),
+      scanSystem: vi.fn(async () => system(['codex'])),
+      getSettings: vi.fn(async () => settings),
+      getConfig: vi.fn(async () => structuredClone(current)),
+      configureManagedCliKeys: vi.fn(async (input: Parameters<AccountBootstrapBridge['configureManagedCliKeys']>[0]) => {
+        if (codexMessage) return { configured: [], failed: [{ provider: 'codex' as ProviderId, message: codexMessage }] }
+        for (const provider of input.providers) current.providers[provider] = { ...current.providers[provider], exists: true, hasApiKey: true, matchesRelay: true, actualBaseUrl: current.providers[provider].baseUrl, model: 'model', configurationOwnership: 'account' }
+        return { configured: [...input.providers], failed: [] }
+      }),
+    }
+
+    const result = await bootstrapAccountTools(api, 17, undefined, 'login', undefined, memoryStorage())
+
+    expect(api.configureManagedCliKeys).toHaveBeenCalledWith(expect.objectContaining({ providers: ['codex'] }))
+    expect(result.networkBlocked).toBe(expected)
   })
 
   // 主进程不再替已下线的 Gemini CLI 签 Key；万一回来的结果里还带着它，首页横幅不提它，也不拿它当断网的证据。

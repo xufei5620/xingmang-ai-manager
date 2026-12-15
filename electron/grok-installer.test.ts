@@ -15,6 +15,8 @@ import {
   type DownloadedGrokBinary,
 } from './grok-installer'
 import { desktopPackageBucketOrigin } from './desktop-package-bucket'
+import { downloadCeilingMs } from './download-retry'
+import { createSlowPackageServer, slowChunkEveryMs, type SlowPackageServer } from './slow-download.test-support'
 import type { GrokVersionFetch } from './grok-update'
 import { NativeCliPublisherMismatchError, type VerifiedNativeCliFile } from './trusted-native-cli'
 
@@ -287,7 +289,9 @@ describe('Grok signed binary installer', () => {
       const reason = new Error('客户取消了')
       controller.abort(reason)
       await expect(downloadLatestGrokBinary({ ...f.options, version: '1.0.46', signal: controller.signal })).rejects.toBe(reason)
-      expect(f.requested).toEqual(stableUrls)
+      expect(f.requested).toEqual([])
+      expect(f.unavailable).toEqual([])
+      expect(f.verifyBinary).not.toHaveBeenCalled()
     })
   })
 
@@ -470,6 +474,80 @@ describe('Grok signed binary installer', () => {
 
       expect(failure).toBe(reason)
       expect(f.requests.map((request) => request.url)).toEqual([firstUrl])
+    })
+  })
+
+  // 复查第 3 块 G2：以前从 xAI 下只有「20 秒没响应、45 秒没数据」和续传次数，网很慢但一直有数据时会一直下。
+  // 现在跟 Node.js、Git、Python 一样，3 分钟没进展才停，每个地址 30 分钟兜底。
+  describe('when the xAI download is slow', () => {
+    const firstUrl = 'https://x.ai/cli/grok-1.0.62-windows-x86_64.exe'
+
+    afterEach(() => {
+      vi.useRealTimers()
+    })
+
+    // Every chunk moves the percent on (each is over 1% of the file), so the customer-facing
+    // progress callback fires once per chunk and the driver can tell when it is safe to move the clock.
+    function slowSetup(server: SlowPackageServer, size: number, chunkBytes: number) {
+      const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-grok-slow-'))
+      temporaryDirectories.push(directory)
+      const requested: string[] = []
+      const fetchImpl = vi.fn<GrokVersionFetch>(async (input) => {
+        const url = String(input)
+        if (url === 'https://x.ai/cli/stable') return new Response('1.0.62\n', { status: 200, headers: { 'Content-Type': 'text/plain' } })
+        requested.push(url)
+        if (url !== firstUrl) return new Response('missing', { status: 404, headers: { 'Content-Type': 'text/plain' } })
+        const slow = server.respond(url, size, 0x5b, chunkBytes)
+        const response = new Response(slow.body, {
+          status: 200,
+          headers: { 'Content-Type': 'application/octet-stream', 'Content-Length': String(size) },
+        })
+        Object.defineProperty(response, 'url', { value: url })
+        return response
+      })
+      return {
+        requested,
+        options: {
+          fetchImpl,
+          architecture: 'x64' as const,
+          createTemporaryDirectory: async () => directory,
+          verifyBinary: fakeVerification,
+          onProgress: () => server.reported(),
+        },
+      }
+    }
+
+    it('finishes a slow but steady download that takes longer than the three-minute stall window', async () => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date', 'performance'] })
+      const server = createSlowPackageServer()
+      // 8 chunks of 128 KiB, one every 40 seconds: over five minutes.
+      const f = slowSetup(server, 1024 * 1024, 128 * 1024)
+      const startedAt = Date.now()
+
+      const result = await server.drive(downloadLatestGrokBinary(f.options))
+
+      expect(Date.now() - startedAt).toBeGreaterThan(3 * 60_000)
+      expect(result).toMatchObject({ sourceUrl: firstUrl, size: 1024 * 1024 })
+      expect(f.requested).toEqual([firstUrl])
+    })
+
+    it('gives up on an address at the ceiling and moves on, instead of trickling forever', async () => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date', 'performance'] })
+      const server = createSlowPackageServer()
+      // 64 chunks of 32 KiB, one every 40 seconds, would take about 43 minutes.
+      const f = slowSetup(server, 2 * 1024 * 1024, 32 * 1024)
+      const startedAt = Date.now()
+
+      await expect(server.drive(downloadLatestGrokBinary(f.options)))
+        .rejects.toThrow(/^Grok 官方二进制下载或签名校验失败：x\.ai：下载超时；/)
+
+      const elapsed = Date.now() - startedAt
+      expect(elapsed).toBeGreaterThanOrEqual(downloadCeilingMs)
+      expect(elapsed).toBeLessThan(downloadCeilingMs + slowChunkEveryMs)
+      expect(server.downloads).toHaveLength(1)
+      expect(server.downloads[0].reported).toBeGreaterThan(0)
+      expect(f.requested[0]).toBe(firstUrl)
+      expect(f.requested.length).toBeGreaterThan(1)
     })
   })
 

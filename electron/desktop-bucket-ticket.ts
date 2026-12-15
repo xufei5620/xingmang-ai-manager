@@ -1,5 +1,5 @@
 import type { PackageSite } from './package-site'
-import { DesktopBucketUnavailableError, type DesktopBucketObjectSigner } from './desktop-package-bucket'
+import { DesktopBucketUnavailableError, desktopBucketResponseTime, type DesktopBucketObjectSigner } from './desktop-package-bucket'
 import { raceAbort, readBoundedResponseText } from './bounded-response'
 
 /**
@@ -37,6 +37,7 @@ export class DesktopBucketAccessDeniedByServiceError extends DesktopBucketUnavai
 }
 
 export type DesktopBucketTicketReply =
+  /** expiresAt：parseDesktopBucketTicketReply 给的是服务的钟；requestDesktopBucketTicket 交出去前折成本机的钟。 */
   | { kind: 'issued'; expiresAt: number; urls: ReadonlyMap<string, string> }
   | { kind: 'rejected'; code: 'login-required' | 'balance-empty' }
   | { kind: 'unavailable'; reason: string }
@@ -99,7 +100,12 @@ export async function requestDesktopBucketTicket(request: DesktopBucketTicketReq
       return { kind: 'unavailable', reason: '临时地址服务的回答被转到了别的地址' }
     }
     const text = await readBoundedResponseText(response, maximumTicketResponseBytes, '临时地址', { guard: { signal } })
-    return parseDesktopBucketTicketReply(response.status, text, request.keys, now())
+    // 有效期是服务那边的钟写的，客户电脑的钟可能差好几个小时（时区手调、主板电池没电）：按服务回答带的时间核，
+    // 再折成本机的钟记下。直接拿本机的钟比，钟快过 6 小时的电脑每一把都当过期，桶上锁以后这些客户就永远下不动。
+    const localNow = now()
+    const serverNow = desktopBucketResponseTime(response, () => localNow)
+    const reply = parseDesktopBucketTicketReply(response.status, text, request.keys, serverNow)
+    return reply.kind === 'issued' ? { ...reply, expiresAt: localNow + (reply.expiresAt - serverNow) } : reply
   } catch (error) {
     if (request.signal?.aborted) throw request.signal.reason ?? new Error('下载已取消')
     return { kind: 'unavailable', reason: timeout.aborted ? '临时地址服务超时' : error instanceof Error ? error.message.slice(0, 120) : '临时地址服务连不上' }

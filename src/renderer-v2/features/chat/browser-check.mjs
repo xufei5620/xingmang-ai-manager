@@ -693,6 +693,42 @@ test('a paid picture that did not download offers 重新下载 under its reply a
   } finally { await page.close() }
 })
 
+// 发版前复查 C4-28：停了以后主进程接着收的那张图生成了、扣了费却没下下来，那条回复跟当场没下下来一样放「重新下载」。
+test('a picture still coming in after a stop that did not download offers 重新下载 under its reply', async () => {
+  const failed = '图片已生成但下载失败，本次可能已扣费，请勿立即重复提交；请先检查网络，稍后再重新生成'
+  const stopped = '已停止等待，服务端仍可能完成生成并计费，完成后图片将存入作品库'
+  const page = await open('cancelReject=1')
+  try {
+    await ready(page)
+    await allPrepared(page)
+    await page.getByTestId('chat-mode').getByRole('button', { name: '图片生成' }).click()
+    const request = await sendImage(page, 'A paid scene', 1)
+    await page.getByTestId('chat-stop').click()
+    const confirm = page.getByTestId('chat-confirm')
+    await confirm.getByRole('checkbox').check()
+    await confirm.getByRole('button', { name: '停止等待', exact: true }).click()
+    await page.getByText(stopped, { exact: true }).waitFor()
+
+    // Word about some other request changes nothing.
+    await emit(page, { requestId: 'someone-else', type: 'image-download-held' })
+    assert.equal(await page.getByTestId('chat-error-redownload').count(), 0)
+
+    await emit(page, { requestId: request.requestId, type: 'image-download-held' })
+    const reply = page.locator('.chat-message[data-status="error"]').last()
+    const button = reply.getByTestId('chat-error-redownload')
+    await button.waitFor()
+    assert.equal(await reply.locator('.chat-message-error').evaluate((line) => line.firstChild.textContent), failed)
+    assert.equal(await reply.getByTestId('chat-error-redownload-note').innerText(), '图片仍可重新下载，不会再次产生扣费')
+    assert.equal(await page.getByText(stopped, { exact: true }).count(), 0)
+
+    await button.click()
+    const recovered = page.locator('[data-testid^="chat-message-"][data-status="complete"]').last()
+    await recovered.getByRole('button', { name: '查看生成图片' }).waitFor()
+    assert.deepEqual((await calls(page, 'retry-download')).map((call) => call.input), [request.requestId])
+    assert.equal((await calls(page, 'image')).length, 1, 'downloading again never pays again')
+  } finally { await page.close() }
+})
+
 test('canceling paid image work requires acknowledgement and ignores a late asset result', async () => {
   const page = await open('cancelReject=1')
   try {
@@ -1896,7 +1932,7 @@ test('the parameters dialog starts every slider at the model default, explains b
 // —— 输入框的第三档「生成视频」（融合第 2 步）——
 // 夹具带 ?video 时对话页拿到「创作」页给的那一份（价目、余额、做过的视频），视频那几条通道由测试放行（browser-fixture.tsx）。
 const videoGoneText = '该视频已不在本机，可能已被移动或删除。'
-const videoBilledText = '该片段已提交至服务端并完成扣费，无法中止；将继续等待生成完成，完成后保留在此处。'
+const videoCheckingText = '服务端可能仍在生成视频并计费。正在查询原任务，请勿重复提交。请在作品库和用量账单核对结果。'
 const videoUnconfirmedText = '视频提交结果不明确，服务端可能已创建任务，请勿立即重复提交'
 async function enterVideoMode(page) {
   await ready(page)
@@ -1951,7 +1987,7 @@ test('a video is priced before it is sent, shows how far it is and ends as a cli
     assert.equal(await dialog.getByRole('heading').textContent(), '生成 1 段视频？')
     assert.deepEqual(await dialog.locator('p').allTextContents(), [
       '用「grok-imagine-video-1.5」生成 1 段、5 秒，单独计费，预计约 $0.25（估算）。当前余额 $12.40。',
-      '生成一段需要几分钟。中途停止时，已提交至服务端的片段仍会继续生成并扣费。',
+      '生成一段需要几分钟。中途停止后，服务端仍可能继续生成并计费。',
     ])
     await dialog.getByRole('button', { name: '取消', exact: true }).click()
     await dialog.waitFor({ state: 'detached' })
@@ -2047,7 +2083,7 @@ test('a video is priced before it is sent, shows how far it is and ends as a cli
   } finally { await page.close() }
 })
 
-test('stopping a video before it reaches the server costs nothing, and after that it says the money is spent and keeps waiting', async () => {
+test('stopping a video before it reaches the server costs nothing, and after that it says the server may still charge and keeps checking', async () => {
   const page = await open('video=1')
   try {
     await enterVideoMode(page)
@@ -2056,15 +2092,15 @@ test('stopping a video before it reaches the server costs nothing, and after tha
     await page.getByTestId('chat-video-stop').click()
     await page.locator('.chat-message[data-role=assistant][data-status=canceled]').waitFor()
     assert.equal((await calls(page, 'video-cancel'))[0].input, unsent.requestId)
-    assert.equal(await page.getByText(videoBilledText, { exact: true }).count(), 0)
+    assert.equal(await page.getByText(videoCheckingText, { exact: true }).count(), 0)
     // 没花钱的那一单什么都不留：重开不会去接它。
     assert.deepEqual((await lastSavedMessage(page)).video, {})
     assert.equal((await calls(page, 'video-resume')).length, 0)
 
-    // 已经交给服务端的：停不下来，说清钱已经扣了，接着拿请求号等它回来。
+    // 已经交给服务端的：停不下来，扣没扣钱这时还不知道，说清可能还在出、在按原请求号查，接着等它回来。
     const sent = await startVideo(page, '第二段')
     await page.getByTestId('chat-video-stop').click()
-    await page.locator('.chat-banner').getByText(videoBilledText, { exact: true }).waitFor()
+    await page.locator('.chat-banner').getByText(videoCheckingText, { exact: true }).waitFor()
     assert.equal(await nextCall(page, 'video-resume', 0), sent.requestId)
     await page.getByTestId('chat-video-pending').waitFor()
     assert.deepEqual((await lastSavedMessage(page)).video, { requestId: sent.requestId })
@@ -2083,6 +2119,48 @@ test('stopping a video before it reaches the server costs nothing, and after tha
     const failed = page.locator('.chat-message[data-role=assistant][data-status=error]')
     await failed.waitFor()
     assert.match(await failed.locator('.chat-message-error').textContent(), /已停止等待；服务端可能仍在生成视频/)
+  } finally { await page.close() }
+})
+
+test('a video is not sent while the conversation cannot be saved, and 仅重试保存 only saves it', async () => {
+  const page = await open('video=1')
+  try {
+    await enterVideoMode(page)
+    const unsaved = '聊天记录未能保存到本机，本次视频请求未提交。请保留窗口，重试保存后再确认生成。'
+    await page.evaluate(() => window.chatHarness.failHistoryWrites(true))
+    const dialog = await askVideo(page, '一只橘猫在雨里慢慢走')
+    await dialog.getByRole('button', { name: '开始生成', exact: true }).click()
+    // 请求号存不下就不交：交了以后关掉软件，这一段接不回来、钱白花。这一条照「已停止」收起。
+    const banner = page.getByRole('alert').filter({ hasText: unsaved })
+    await banner.waitFor()
+    await page.locator('.chat-message[data-role=assistant][data-status=canceled]').waitFor()
+    assert.equal((await calls(page, 'video')).length, 0)
+    assert.equal(await page.getByTestId('chat-video-pending').count(), 0)
+    // 之后自动保存再失败，横条也还是这一句，不换回一般那句（那句没说这一单没交）。
+    await page.getByTestId('chat-composer-input').fill('先存一下')
+    // 自动保存停 250 毫秒就存（storage.ts 的 autosaveQuietMs），等它四倍。
+    await page.waitForTimeout(1_000)
+    assert.equal(await banner.count(), 1)
+    // 还是存不下：照旧那一句，按钮能再点。
+    await banner.getByTestId('chat-history-retry-save').click()
+    await page.waitForFunction(() => !document.querySelector('[data-testid=chat-history-retry-save]')?.disabled)
+    assert.equal(await banner.count(), 1)
+    // 存下了：只存记录，不替客户再交一单。
+    await page.evaluate(() => window.chatHarness.failHistoryWrites(false))
+    await banner.getByTestId('chat-history-retry-save').click()
+    await page.locator('.chat-banner[data-tone=neutral]').getByText('聊天记录已保存。本次只保存记录，未发起新请求。', { exact: true }).waitFor()
+    assert.equal(await banner.count(), 0)
+    assert.equal((await calls(page, 'video')).length, 0)
+    const stored = await lastSavedMessage(page)
+    assert.equal(stored.status, 'canceled')
+    assert.deepEqual(stored.video, {})
+    // 客户自己再点「重新生成」、再确认一次，才交。
+    await page.locator('.chat-message[data-role=assistant][data-status=canceled]').getByRole('button', { name: '重新生成', exact: true }).click()
+    const again = page.getByTestId('chat-confirm')
+    await again.waitFor()
+    await again.getByRole('button', { name: '重新生成', exact: true }).click()
+    const request = await nextCall(page, 'video', 0)
+    assert.equal(request.prompt, '一只橘猫在雨里慢慢走')
   } finally { await page.close() }
 })
 
@@ -2115,7 +2193,7 @@ test('a video still being made when the app closed is picked back up by its requ
     assert.deepEqual(await dialog.locator('p').allTextContents(), [
       '重新生成会发起新的付费请求，并替换此条及之后的回复。',
       '用「grok-imagine-video-1.5」生成 1 段、5 秒，单独计费，预计约 $0.25（估算）。当前余额 $12.40。',
-      '生成一段需要几分钟。中途停止时，已提交至服务端的片段仍会继续生成并扣费。',
+      '生成一段需要几分钟。中途停止后，服务端仍可能继续生成并计费。',
     ])
     await dialog.getByRole('button', { name: '重新生成', exact: true }).click()
     const again = await nextCall(page, 'video', 0)
@@ -2164,12 +2242,79 @@ test('regenerating a video whose submission got no answer reuses its request id 
     await failed.getByRole('button', { name: '重新生成', exact: true }).click()
     await dialog.waitFor()
     assert.equal(await page.getByTestId('chat-confirm-unconfirmed').count(), 0)
+    // 会先接回那一单，确认框不说「会发起新的付费请求」，说清查到了不再扣费。
+    assert.equal(await dialog.locator('p').first().textContent(), '将先查询上次已提交的任务，查到即取回、不再扣费；查不到才会发起新的付费请求。此条及之后的回复将被替换。')
     await dialog.getByRole('button', { name: '重新生成', exact: true }).click()
     assert.equal(await nextCall(page, 'video-resume', 0), slow.requestId)
     assert.equal((await calls(page, 'video')).length, 2, 'asks for the old job first')
     await page.evaluate((id) => window.chatHarness.finishVideoResume(id, 'clip'), slow.requestId)
     await page.waitForFunction(() => document.querySelectorAll('[data-testid=chat-video][data-state=done]').length === 2)
     assert.equal((await calls(page, 'video')).length, 2, 'the clip came back, so nothing was submitted again')
+  } finally { await page.close() }
+})
+
+test('editing a sent video prompt asks the same priced question before paying again, and cancelling goes back to the edit', async () => {
+  const page = await open('video=1')
+  try {
+    await enterVideoMode(page)
+    const ask = await askVideo(page, '一只橘猫在雨里慢慢走')
+    const waitNote = await ask.locator('p').last().textContent()
+    await ask.getByRole('button', { name: '取消', exact: true }).click()
+    await ask.waitFor({ state: 'detached' })
+    const first = await startVideo(page, '一只橘猫在雨里慢慢走')
+    await page.evaluate((id) => window.chatHarness.completeVideo(id), first.requestId)
+    const clip = page.locator('[data-testid=chat-video][data-state=done]')
+    await clip.waitFor()
+    const from = (await calls(page, 'video')).length
+    await page.getByRole('button', { name: '编辑后重新发送', exact: true }).click()
+    await page.getByTestId('chat-edit-input').fill('一只橘猫在雪里慢慢走')
+    await page.getByTestId('chat-edit-send').click()
+    // 改了旧消息再发也是新的一段、单独计费：跟新发一样先问价，编辑框收起，什么都还没交。
+    const dialog = page.getByTestId('chat-confirm')
+    await dialog.waitFor()
+    assert.equal(await page.getByTestId('chat-edit-dialog').count(), 0)
+    assert.equal(await dialog.getByRole('heading').textContent(), '生成 1 段视频？')
+    // 第三行是新发时也有的那句等待说明，跟新发的确认框比，不在这里钉字。
+    const lines = await dialog.locator('p').allTextContents()
+    assert.deepEqual(lines.slice(0, 2), [
+      '确认后将替换这条消息及之后的回复。',
+      '用「grok-imagine-video-1.5」生成 1 段、5 秒，单独计费，预计约 $0.25（估算）。当前余额 $12.40。',
+    ])
+    assert.equal(lines.length, 3)
+    assert.equal(lines[2], waitNote)
+    assert.equal((await calls(page, 'video')).length, from)
+    // 取消回到编辑框，改过的字还在，原来那一段也还在。
+    await dialog.getByRole('button', { name: '取消', exact: true }).click()
+    await dialog.waitFor({ state: 'detached' })
+    await page.getByTestId('chat-edit-dialog').waitFor()
+    assert.equal(await page.getByTestId('chat-edit-input').inputValue(), '一只橘猫在雪里慢慢走')
+    assert.equal((await calls(page, 'video')).length, from)
+    assert.equal(await clip.count(), 1)
+    // 点了「开始生成」才交，交的是改过的字，替换原来那一条和它的回复。
+    await page.getByTestId('chat-edit-send').click()
+    await dialog.waitFor()
+    await dialog.getByRole('button', { name: '开始生成', exact: true }).click()
+    const request = await nextCall(page, 'video', from)
+    assert.equal(request.prompt, '一只橘猫在雪里慢慢走')
+    assert.notEqual(request.requestId, first.requestId)
+    assert.equal((await calls(page, 'video')).length, from + 1)
+    assert.equal(await page.getByTestId('chat-edit-dialog').count(), 0)
+    assert.equal(await page.locator('.chat-message[data-role=user]').count(), 1)
+    assert.equal(await clip.count(), 0)
+  } finally { await page.close() }
+})
+
+test('a video model without a price says the cost cannot be estimated instead of leaving the line short', async () => {
+  const page = await open('video=1')
+  try {
+    await enterVideoMode(page)
+    await pickModel(page, 'minimax-h3-base')
+    const seconds = (await page.getByTestId('chat-video-seconds').textContent()).replace(' 秒', '')
+    const dialog = await askVideo(page, '一只橘猫在雨里慢慢走')
+    assert.equal(await dialog.locator('p').first().textContent(), `用「minimax-h3-base」生成 1 段、${seconds} 秒，单独计费，暂时无法估算费用。当前余额 $12.40。`)
+    await dialog.getByRole('button', { name: '取消', exact: true }).click()
+    await dialog.waitFor({ state: 'detached' })
+    assert.equal((await calls(page, 'video')).length, 0)
   } finally { await page.close() }
 })
 

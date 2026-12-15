@@ -11,6 +11,7 @@ import { markDiagnosticsStale } from './environment-status'
 import { toolTemplateFilledNotice, type StartupNotice } from './startup-notice'
 import { createTemplateFillRetry } from './template-fill-retry'
 import type { AppToast, Toolbox } from './runtime-context'
+import type { KeyRewriteOptions } from '../../business-actions'
 
 export interface AccountBootstrapView extends AccountBootstrapProgress {
   scope: string
@@ -79,7 +80,7 @@ export function useAccountBootstrap(options: AccountBootstrapOptions) {
   const [accountBootstrap, setAccountBootstrap] = useState<AccountBootstrapView | null>(null)
   const accountBootstrapRef = useRef(accountBootstrap)
   accountBootstrapRef.current = accountBootstrap
-  const runAccountBootstrap = useCallback(async (userId: number, mode: AccountBootstrapMode = 'restore', force = false, onlyProviders?: readonly ProviderId[], accountSite: AccountSiteId = siteId, quiet = false) => {
+  const runAccountBootstrap = useCallback(async (userId: number, mode: AccountBootstrapMode = 'restore', force = false, onlyProviders?: readonly ProviderId[], accountSite: AccountSiteId = siteId, quiet = false, confirmExpiredReplacement = false) => {
     if (!settings || !Number.isSafeInteger(userId) || userId < 1) return
     const bootstrapScope = accountScope({ siteId: accountSite, account: { userId } as AccountSessionState['account'] })
     const attemptKey = `${bootstrapScope}:${mode}:${onlyProviders?.join(',') ?? 'all'}`
@@ -104,7 +105,7 @@ export function useAccountBootstrap(options: AccountBootstrapOptions) {
     }
     const promise = (async () => {
       try {
-        const result = await bootstrapAccountTools(native, userId, updateProgress, mode, onlyProviders)
+        const result = await bootstrapAccountTools(native, userId, updateProgress, mode, onlyProviders, undefined, confirmExpiredReplacement)
         outcome.result = result
         // 真往工具配置里写了（或顺手修了 Codex 认不出的老配置），状态栏那份检查结果就说不准了（已知6）。
         // 换了账号也照样算：文件已经改了。
@@ -157,13 +158,15 @@ export function useAccountBootstrap(options: AccountBootstrapOptions) {
    * 那条同样的重写流程（syncAfterToolInstalled 里的这一行），只是限定到指定的工具。
    * 主进程说不成的原因原样抛回给调用方，由它决定显示在哪，不在这里吞掉。
    */
-  const rewriteAccountKeys = useCallback(async (providers?: readonly ProviderId[]) => {
+  const rewriteAccountKeys = useCallback(async (providers?: readonly ProviderId[], options: KeyRewriteOptions = {}) => {
     // 登录已经掉了就没有「当前账号」可写，这时该做的是把登录框打开，而不是报一句
     // 成功。返回值说的就是这次到底写没写。
     if (!session.authenticated || !session.account) { setAuth('login'); return false }
     // 点名某个工具 = 用户明确要求覆盖它，这一档才会去改写一份「被改动过」的配置；
     // 不点名的整轮修复照旧只碰来源确认过的那些，免得顺手改掉别的工具。
-    const outcome = await runAccountBootstrap(session.account.userId, providers ? 'rewrite' : 'login', true, providers)
+    // 「确认更换」（KEY-04）只认点名的那一个工具。
+    const confirm = Boolean(options.confirmExpiredReplacement && providers?.length === 1)
+    const outcome = await runAccountBootstrap(session.account.userId, providers ? 'rewrite' : 'login', true, providers, siteId, false, confirm)
     if (outcome?.error) throw new Error(outcome.error)
     const failed = outcome?.result?.failed ?? []
     const relevant = providers ? failed.filter((entry) => providers.includes(entry.provider)) : failed
@@ -172,7 +175,7 @@ export function useAccountBootstrap(options: AccountBootstrapOptions) {
     const skipped = skippedNamedProviders(outcome?.result, providers)
     if (skipped.length) throw new KeyRewriteSkippedError(skipped)
     return true
-  }, [runAccountBootstrap, session.account, session.authenticated, setAuth])
+  }, [runAccountBootstrap, session.account, session.authenticated, setAuth, siteId])
   /**
    * 订阅开通之后把用得上它的工具换过去。走的是开机恢复那一档：主进程这一轮发现哪家
    * 工具的 Key 换进了订阅分组，就只改写那几家，其余已连好的工具不碰。

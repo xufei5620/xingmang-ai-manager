@@ -116,6 +116,8 @@ describe('TimelineInspector and ScrubbableNumberField', () => {
     expect(seqHtml).toContain('镜头数：1')
     expect(seqHtml).toContain('最近导出：')
     expect(seqHtml).not.toMatch(/AM|PM|上午|下午/)
+    expect(seqHtml).toContain('>每秒 25 帧</option>')
+    expect(seqHtml).not.toMatch(/fps/i)
   })
 })
 
@@ -129,6 +131,15 @@ describe('AiDirectorBar', () => {
       expect(plan.sequence.clips).toHaveLength(4)
       expect(plan.sequence.subtitles).toHaveLength(4)
     }
+  })
+
+  it('takes the offsets the dock measured and otherwise keeps its stylesheet place', () => {
+    const placed = renderToStaticMarkup(createElement(AiDirectorBar, { open: true, inset: { top: 104, bottom: 14 }, onClose: vi.fn(), onConfirmPlan: vi.fn() }))
+    expect(placed).toContain('style="top:104px;bottom:14px"')
+    const split = renderToStaticMarkup(createElement(AiDirectorBar, { open: true, inset: { bottom: 313 }, onClose: vi.fn(), onConfirmPlan: vi.fn() }))
+    expect(split).toContain('style="bottom:313px"')
+    const plain = renderToStaticMarkup(createElement(AiDirectorBar, { open: true, onClose: vi.fn(), onConfirmPlan: vi.fn() }))
+    expect(plain).not.toContain('style=')
   })
 
   it('renders nothing when collapsed', () => {

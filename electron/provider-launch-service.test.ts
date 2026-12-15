@@ -36,7 +36,7 @@ const desktopMissing: DesktopAppStatus = {
   running: false,
 }
 
-function createService(options: SystemServiceOptions = {}) {
+function createService(options: SystemServiceOptions = {}, inspectCodexDesktop: () => Promise<DesktopAppStatus> = async () => desktopMissing) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-provider-launch-service-'))
   temporaryDirectories.push(root)
   const workspace = path.join(root, 'project')
@@ -53,7 +53,7 @@ function createService(options: SystemServiceOptions = {}) {
   const repairGrokHooksBeforeLaunch = vi.fn(async () => undefined)
   const service = createProviderLaunchService(context, {
     providerEnvironment: () => ({}),
-    inspectCodexDesktop: async () => desktopMissing,
+    inspectCodexDesktop,
     launchCodexDesktopOperation: vi.fn(),
     inspectCliTool,
     rememberedWorkspaceFor: () => null,
@@ -137,6 +137,48 @@ describe('provider launch service', () => {
 })
 
 // D4：只有「确实没有」才替客户答信任，看不清的一律交还给 Claude Code 自己问。
+describe('Codex desktop Chinese status', () => {
+  // OpenAI 再挪中文文件时按版本当作有中文：日志里每个版本只记一次，首页、配置框、打开前反复查不会刷屏。
+  it('logs once per version when Chinese is assumed from the version alone', async () => {
+    const log = vi.fn()
+    let version = '26.1215.1000.0'
+    const { service, root } = createService({ platform: 'win32', runtimeLog: { log } }, async () => ({
+      ...desktopMissing,
+      installed: true,
+      version,
+      appVersion: version,
+      installDirectory: path.join(root, 'codex-desktop'),
+    }))
+    fs.mkdirSync(path.join(root, 'codex-desktop'))
+
+    const first = await service.inspectCodexDesktopLocale()
+    await service.inspectCodexDesktopLocale()
+    expect(first.chineseResources).toMatchObject({ available: true, inferredFromVersion: true })
+    const inferred = () => log.mock.calls.filter((call) => call[2] === 'codex-desktop.locale.inferred')
+    expect(inferred()).toEqual([['info', 'config', 'codex-desktop.locale.inferred', 'Codex 桌面端 26.1215.1000.0 未认出中文资源文件，按版本当作自带中文', { version: '26.1215.1000.0' }]])
+
+    version = '26.1220.1000.0'
+    await service.inspectCodexDesktopLocale()
+    expect(inferred()).toHaveLength(2)
+  })
+
+  it('logs nothing for a version too old to carry Chinese', async () => {
+    const log = vi.fn()
+    const { service, root } = createService({ platform: 'win32', runtimeLog: { log } }, async () => ({
+      ...desktopMissing,
+      installed: true,
+      version: '26.1120.6357.0',
+      appVersion: '26.1120.6357.0',
+      installDirectory: path.join(root, 'codex-desktop'),
+    }))
+    fs.mkdirSync(path.join(root, 'codex-desktop'))
+
+    const status = await service.inspectCodexDesktopLocale()
+    expect(status.chineseResources.available).toBe(false)
+    expect(log.mock.calls.filter((call) => call[2] === 'codex-desktop.locale.inferred')).toEqual([])
+  })
+})
+
 describe('telling whether a folder carries Claude Code project settings', () => {
   function folder(): string {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-claude-project-settings-'))

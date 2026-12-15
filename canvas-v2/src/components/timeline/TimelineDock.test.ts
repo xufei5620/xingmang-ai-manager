@@ -19,6 +19,7 @@ import {
   nextTransitionKind,
   resolveActiveClipAtTime,
   resolveActiveSubtitleAtTime,
+  resolveDirectorPanelInset,
   resolveTimelineKeyboardAction,
   type PersistedWorkflowSequence,
   type TimelineTakeOption,
@@ -147,6 +148,19 @@ describe('timeline dock pure helpers and keyboard routing', () => {
     expect(resolveActiveSubtitleAtTime(seq, 8)).toBeNull()
   })
 
+  // 桌面复查 C4-34：分镜模板面板原来上下固定在 56px / 62px，共屏和全屏时压住时间轴工具栏右边那排按钮。
+  it('keeps the storyboard panel off the expanded dock toolbar', () => {
+    expect(resolveDirectorPanelInset(0, 768, 720, 720)).toBeUndefined()
+    // Split view at 1024×768: the panel ends 8px above the dock.
+    expect(resolveDirectorPanelInset(1, 768, 463, 511)).toEqual({ bottom: 313 })
+    // Split view dragged so high that less than 240px is left above it: start under the toolbar instead.
+    expect(resolveDirectorPanelInset(1, 768, 304, 352)).toEqual({ bottom: 472 })
+    expect(resolveDirectorPanelInset(1, 768, 303, 351)).toEqual({ top: 359, bottom: 14 })
+    // Full view: start under the toolbar, wherever a wrapping toolbar ends.
+    expect(resolveDirectorPanelInset(2, 768, 48, 96)).toEqual({ top: 104, bottom: 14 })
+    expect(resolveDirectorPanelInset(2, 768, 48, 140.6)).toEqual({ top: 149, bottom: 14 })
+  })
+
   it('routes all timeline keyboard shortcuts and ignores text input elements', () => {
     expect(resolveTimelineKeyboardAction({ key: ' ', code: 'Space' }, { hasSelection: false, dockMode: 1 })).toEqual({ type: 'toggle-play' })
     expect(resolveTimelineKeyboardAction({ key: 'j' }, { hasSelection: false, dockMode: 1 })).toEqual({ type: 'jkl', key: 'j' })
@@ -216,7 +230,57 @@ describe('TimelineDock & TimelineMonitor three-state rendering', () => {
     expect(html).toContain('data-testid="timeline-resize-handle"')
     expect(html).toContain('主成片序列')
     expect(html).toContain('镜 1 · 咖啡开场')
-    expect(html).toContain('导出成片')
+    expect(html).toContain('保存原片')
+  })
+
+  it('names the button 保存原片 whenever the host cannot compose, and greys it out beside the reason for an edited sequence', () => {
+    const reason = '画布只能保存单段未剪辑的原片；剪辑后的成片请到创作页「视频」导出。'
+    const exportButton = /<button[^>]*data-testid="timeline-export-btn"[^>]*>/
+    for (const initialMode of [0, 1, 2] as const) {
+      const html = renderToStaticMarkup(createElement(TimelineDock, {
+        sequences: [sampleSequence()],
+        activeSequenceId: 'seq-main',
+        initialMode,
+        localComposeEnabled: true,
+        resolveMediaUrl: (id) => `xingmang-asset://video/${id}`,
+      }))
+      expect(html).not.toContain('导出成片')
+      expect(html).toContain('保存原片')
+      const button = html.match(exportButton)?.[0] ?? ''
+      expect(button).toContain('disabled=""')
+      expect(button).toContain(`title="${reason}"`)
+      if (initialMode === 0) expect(html).not.toContain('data-testid="timeline-export-limit"')
+      else expect(html).toContain(`data-testid="timeline-export-limit">${reason}</div>`)
+    }
+
+    const source = sampleSequence().clips[0]
+    const original: PersistedWorkflowSequence = {
+      ...sampleSequence(),
+      clips: [{ ...source, durationSeconds: 3.5, sourceDurationSeconds: 3.5, transitionOut: { kind: 'cut', durationSeconds: 0 } }],
+      subtitles: [],
+      audioClips: [],
+    }
+    const saving = renderToStaticMarkup(createElement(TimelineDock, {
+      sequences: [original],
+      activeSequenceId: 'seq-main',
+      initialMode: 1,
+      localComposeEnabled: true,
+      resolveMediaUrl: (id) => `xingmang-asset://video/${id}`,
+    }))
+    expect(saving.match(exportButton)?.[0]).not.toContain('disabled')
+    expect(saving).not.toContain('data-testid="timeline-export-limit"')
+
+    const composing = renderToStaticMarkup(createElement(TimelineDock, {
+      sequences: [sampleSequence()],
+      activeSequenceId: 'seq-main',
+      initialMode: 1,
+      localComposeEnabled: true,
+      canRender: true,
+      resolveMediaUrl: (id) => `xingmang-asset://video/${id}`,
+    }))
+    expect(composing).toContain('导出成片')
+    expect(composing.match(exportButton)?.[0]).not.toContain('disabled')
+    expect(composing).not.toContain('data-testid="timeline-export-limit"')
   })
 
   it('keeps the floating monitor closed by default while the sequence has no clips', () => {
@@ -255,6 +319,27 @@ describe('TimelineDock & TimelineMonitor three-state rendering', () => {
     expect(html).toContain('吸附补齐')
     expect(html).toContain('顺延')
     expect(html).toContain('清晨的第一缕阳光洒进窗台')
+  })
+
+  it('writes the frame rate as 每秒 N 帧 in the sequence picker, never fps', () => {
+    for (const initialMode of [0, 1, 2] as const) {
+      const html = renderToStaticMarkup(createElement(TimelineDock, {
+        sequences: [sampleSequence()],
+        activeSequenceId: 'seq-main',
+        initialMode,
+        takesByClipId: sampleTakes,
+        localComposeEnabled: true,
+        resolveMediaUrl: (id) => `xingmang-asset://video/${id}`,
+      }))
+      expect(html).not.toMatch(/fps/i)
+    }
+    const split = renderToStaticMarkup(createElement(TimelineDock, {
+      sequences: [sampleSequence()],
+      activeSequenceId: 'seq-main',
+      initialMode: 1,
+      localComposeEnabled: true,
+    }))
+    expect(split).toContain('· 每秒 30 帧')
   })
 
   it('renders mode 2 full editor with shot pool and scrubbable inspector', () => {

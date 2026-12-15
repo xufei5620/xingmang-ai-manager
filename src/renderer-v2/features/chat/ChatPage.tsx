@@ -20,7 +20,7 @@ import { chatModelDisplayName } from './model-names'
 import { ChatImage } from './ChatImage'
 import { ImageOptionMenus } from './ImageOptions'
 import { ChatVideoClip, ChatVideoPending, type ChatVideoFilm } from './ChatVideo'
-import { chatVideoMade, chatVideoSecondsChoices, chatVideoSecondsFor, chatVideoSource, type ChatVideoMade, type ChatVideoProgress } from './video'
+import { chatVideoMade, chatVideoRetry, chatVideoSecondsChoices, chatVideoSecondsFor, chatVideoSource, type ChatVideoMade, type ChatVideoProgress } from './video'
 import { ParametersDialog } from './ParametersDialog'
 import { PhrasesDialog } from './PhrasesDialog'
 import { useChatController } from './useChatController'
@@ -160,8 +160,9 @@ export interface ChatPageCreateActions {
   removeVideo: (id: string) => void
   openCanvas: (id: string) => void
 }
-// video：发一段视频之前先问的那一句（每次都问：一段单独计费）。
-type Confirmation = { kind: 'retry' | 'delete-message' | 'delete-conversation' | 'clear' | 'clear-all' | 'stop' | 'video'; id?: string; mayStillComplete?: boolean } | null
+// video：发一段视频之前先问的那一句（每次都问：一段单独计费）。edit 是「编辑后重新发送」带过来的那一条：
+// 视频那一档改了旧消息再发也是一笔新的付费请求，同样先问，点了「开始生成」才替换。
+type Confirmation = { kind: 'retry' | 'delete-message' | 'delete-conversation' | 'clear' | 'clear-all' | 'stop' | 'video'; id?: string; mayStillComplete?: boolean; edit?: { id: string; prompt: string } } | null
 
 export function ChatPage({ bridge, accountScope, active = true, onOpenAccount, openParameters, onParametersOpened, create }: ChatPageProps) {
   const api = useMemo(() => createChatApi(bridge), [bridge])
@@ -457,7 +458,7 @@ function ChatView({ api, scope, active, onOpenAccount, openParameters, onParamet
     setConfirmation(null)
     if (!action) return
     if (action.kind === 'retry' && action.id) void chat.send({ retryId: action.id })
-    if (action.kind === 'video') void chat.send()
+    if (action.kind === 'video' && action.edit) { setEditing(null); void chat.send({ editId: action.edit.id, prompt: action.edit.prompt }) } else if (action.kind === 'video') void chat.send()
     if (action.kind === 'delete-message' && action.id) chat.deleteFrom(action.id)
     if (action.kind === 'delete-conversation' && action.id) chat.removeConversation(action.id)
     if (action.kind === 'clear') chat.clearConversation()
@@ -525,6 +526,14 @@ function ChatView({ api, scope, active, onOpenAccount, openParameters, onParamet
   const sendDisabled = !selectedGroup || (!conversation.draft.trim() && (!(draftImages.length || draftFiles.length) || !textMode)) || Boolean(draftTooLong) || imagesBlocked || filesBlocked || chat.attaching || preparation?.phase !== 'ready' || !conversation.settings.model || (videoMode && !videoReady)
   // 发一段视频之前先问一句、报个价（方案 2.6）：点发送和按 Enter 都先到这里，点了「开始生成」才真的发。
   const submit = () => { if (videoMode) { videoFeature?.refreshPrices(); setConfirmation({ kind: 'video' }) } else void chat.send() }
+  // 视频那一档改了旧消息再发，也是新的一段、单独计费：跟新发一样先问价。编辑框先收起，取消就回到编辑框，改过的字还在。
+  const resendEdited = () => {
+    if (!editing) return
+    if (videoMode) { videoFeature?.refreshPrices(); setConfirmation({ kind: 'video', edit: { id: editing.id, prompt: editing.text } }); return }
+    const value = editing
+    setEditing(null)
+    void chat.send({ editId: value.id, prompt: value.text })
+  }
   const selectedGroupMissing = chat.groupsLoaded && Boolean(conversation.settings.group) && !selectedGroup
   const modelKind = textMode ? '聊天' : videoMode ? '视频' : '图片'
   // 按钮上写模型；还没得选的时候写卡在哪一步。
@@ -546,9 +555,11 @@ function ChatView({ api, scope, active, onOpenAccount, openParameters, onParamet
   // 要出视频的那一问（新发的，或者重新生成一条视频回复）：照哪份设置出、多少钱、还剩多少钱。
   const videoAsk = confirmation?.kind === 'video' ? conversation.settings : retryMessage?.video ? retrySettings : undefined
   const videoQuote = videoAsk ? videoFeature?.quote(videoAsk.model, videoAsk.group) : null
-  const videoAskLine = videoAsk ? `用「${videoAsk.model}」生成 1 段、${chatVideoSecondsFor(videoAsk)} 秒，单独计费${videoQuote ? `，${videoQuote}` : ''}。${videoFeature?.balance ? `当前余额 ${videoFeature.balance}。` : ''}` : ''
+  const videoAskLine = videoAsk ? `用「${videoAsk.model}」生成 1 段、${chatVideoSecondsFor(videoAsk)} 秒，单独计费，${videoQuote || '暂时无法估算费用'}。${videoFeature?.balance ? `当前余额 ${videoFeature.balance}。` : ''}` : ''
   // 上一次提交结果不明的那一段：再生成可能多扣一次，要先勾「我已了解影响」（同视频工作台）。
   const videoUnconfirmed = Boolean(retryMessage?.video?.unconfirmed)
+  // 上一单没等到结果就失败了的那一条：重新生成先拿请求号接回（useChatController 的 resume），查到了不再扣费。
+  const videoResume = retryMessage?.video ? chatVideoRetry(retryMessage).kind === 'resume' : false
   const confirmTitle = confirmation?.kind === 'video' ? '生成 1 段视频？' : confirmation?.kind === 'retry' ? '是否重新生成此回复？' : confirmation?.kind === 'stop' ? '停止等待图片生成？' : confirmation?.kind === 'clear' ? '清空当前对话？' : confirmation?.kind === 'clear-all' ? '清空全部对话？' : confirmation?.kind === 'delete-conversation' ? `删除「${chat.state.conversations.find((item) => item.id === confirmation.id)?.title ?? '新对话'}」？` : '是否删除此条及之后的消息？'
   const running = chat.state.conversations.some(isGenerating) || Object.values(preparations).some((item) => item.phase === 'loading')
   const anyGenerating = chat.state.conversations.some(isGenerating)
@@ -586,7 +597,7 @@ function ChatView({ api, scope, active, onOpenAccount, openParameters, onParamet
     {library?.render(libraryContext)}
     <div className="chat-conversation" hidden={paneCovered}>
       <header className="chat-bar">{sidebarLeading}{!startPage && <span className="chat-bar-back"><Button icon={ArrowLeft} variant="ghost" size="sm" aria-label="返回创作起始页" title="返回创作起始页" onClick={startNew} testId="chat-back-create">返回创作</Button></span>}<strong title={startPage ? undefined : conversation.title}>{startPage ? '新建' : conversation.title}</strong><div className="chat-bar-actions"><Button icon={SlidersHorizontal} variant="ghost" size="sm" aria-label="参数设置" title="参数设置" onClick={() => setParametersOpen(true)} testId="chat-parameters-open" />{(!startPage || conversation.messages.length > 0) && <><Button icon={Trash2} variant="ghost" size="sm" aria-label="清空对话" title="清空对话" disabled={pending || !conversation.messages.length} onClick={() => setConfirmation({ kind: 'clear' })} testId="chat-conversation-clear" /><Button icon={FileText} variant="ghost" size="sm" aria-label="导出此对话" title="导出此对话" disabled={pending || !conversation.messages.length} onClick={() => void exportConversation(conversation.id)} testId="chat-conversation-export" /></>}</div></header>
-      {(chat.groupError || chat.error || chat.notice || chat.storageError || preparationWarning) && <div className="chat-banner" data-tone={chat.groupError || chat.error || chat.storageError ? 'bad' : 'neutral'} role={chat.groupError || chat.error || chat.storageError ? 'alert' : 'status'}><span>{chat.storageError || chat.groupError || chat.error || chat.notice || preparationWarning}</span>{chat.historyUnreadable && chat.storageError && <Button size="xs" icon={RefreshCw} loading={reloading} disabled={running} onClick={() => void reloadHistory()} testId="chat-history-reload">重新读取</Button>}{chat.groupError && <Button size="xs" icon={RefreshCw} onClick={() => void chat.refreshGroups()} testId="chat-groups-retry">重试</Button>}{!chat.groupError && !chat.storageError && chat.error === offlineSendMessage && <Button size="xs" icon={RefreshCw} disabled={pending} onClick={() => void chat.retryOfflineSend()} testId="chat-send-retry">重试</Button>}{!chat.groupError && !chat.storageError && isConversationTooLongMessage(chat.error) && <Button size="xs" variant="primary" icon={Plus} onClick={chat.continueInNew} testId="chat-continue-new">带着这句话开新对话</Button>}{!chat.groupError && !chat.storageError && !preparationWarning && <Button variant="ghost" size="xs" icon={X} aria-label="关闭提示" title="关闭提示" onClick={() => { chat.setError(''); chat.setNotice('') }} />}</div>}
+      {(chat.groupError || chat.error || chat.notice || chat.storageError || preparationWarning) && <div className="chat-banner" data-tone={chat.groupError || chat.error || chat.storageError ? 'bad' : 'neutral'} role={chat.groupError || chat.error || chat.storageError ? 'alert' : 'status'}><span>{chat.storageError || chat.groupError || chat.error || chat.notice || preparationWarning}</span>{chat.historyUnreadable && chat.storageError && <Button size="xs" icon={RefreshCw} loading={reloading} disabled={running} onClick={() => void reloadHistory()} testId="chat-history-reload">重新读取</Button>}{chat.videoSaveBlocked && chat.storageError && <Button size="xs" icon={RefreshCw} loading={chat.retryingSave} disabled={chat.retryingSave} onClick={() => void chat.retrySave()} testId="chat-history-retry-save">仅重试保存</Button>}{chat.groupError && <Button size="xs" icon={RefreshCw} onClick={() => void chat.refreshGroups()} testId="chat-groups-retry">重试</Button>}{!chat.groupError && !chat.storageError && chat.error === offlineSendMessage && <Button size="xs" icon={RefreshCw} disabled={pending} onClick={() => void chat.retryOfflineSend()} testId="chat-send-retry">重试</Button>}{!chat.groupError && !chat.storageError && isConversationTooLongMessage(chat.error) && <Button size="xs" variant="primary" icon={Plus} onClick={chat.continueInNew} testId="chat-continue-new">带着这句话开新对话</Button>}{!chat.groupError && !chat.storageError && !preparationWarning && <Button variant="ghost" size="xs" icon={X} aria-label="关闭提示" title="关闭提示" onClick={() => { chat.setError(''); chat.setNotice('') }} />}</div>}
       <div className="chat-messages" ref={list} aria-label="消息记录" onScroll={(event) => { if (!active) return; const element = event.currentTarget; stickToBottom.current = !conversation.messages.length || element.scrollHeight - element.scrollTop - element.clientHeight < 80; scrolls.current.set(conversation.id, element.scrollTop) }}>
         {!conversation.messages.length && create?.intro?.(chat.state.conversations.length)}
         {!conversation.messages.length && <div className="chat-empty" data-start={create?.cards ? 'true' : undefined} data-testid="chat-empty"><Logo kind="symbol" height={create?.cards ? 44 : 56} /><h2>今天想创作什么？</h2><p>{videoFeature?.access === 'ready' ? '提问、写作、绘图、制作视频均可在下方输入框中完成，额度与工具共用同一账号。' : '提问、写作、绘图均可在下方输入框中完成，额度与工具共用同一账号。'}</p><ChatStartModes mode={conversation.settings.mode} video={videoReady} onSelect={selectStartMode} /><div className="chat-empty-examples" data-shown={examplesShown} aria-hidden={examplesShown ? undefined : true}>{examples.map((text, index) => <Button key={text} size="sm" onClick={() => fillExample(text)} testId={`chat-example-${index + 1}`}>{text}</Button>)}</div></div>}
@@ -632,12 +643,12 @@ function ChatView({ api, scope, active, onOpenAccount, openParameters, onParamet
         <div className="chat-compose-foot">{videoMode ? <span data-testid="chat-cost-note">生成一段视频需要几分钟，按段计费，发送前将显示预计费用。</span> : <span data-testid="chat-compose-note">{textMode ? '回答由模型生成，可能有误，重要内容请核对。' : '图片由模型生成，'}<span data-testid="chat-cost-note">{draftImages.length ? textMode ? '按实际用量计费，带图片的提问会更贵一些。' : '按实际用量计费，带参考图的会更贵一些。' : textMode ? '按实际用量计费，回复越长花得越多。' : '按实际用量计费。'}</span></span>}</div>
       </div>
     </div>
-    {confirmation && <Confirm title={confirmTitle} body={confirmation.kind === 'video' ? <><p>{videoAskLine}</p><p>{videoWaitNote}</p></>
-      : confirmation.kind === 'retry' && videoAsk ? <><p>重新生成会发起新的付费请求，并替换此条及之后的回复。</p><p>{videoAskLine}</p>{videoUnconfirmed && <p data-testid="chat-confirm-unconfirmed">{videoStudioUnconfirmedWarning([0], 1)}</p>}<p>{videoWaitNote}</p></>
+    {confirmation && <Confirm title={confirmTitle} body={confirmation.kind === 'video' ? <>{confirmation.edit && <p>确认后将替换这条消息及之后的回复。</p>}<p>{videoAskLine}</p><p>{videoWaitNote}</p></>
+      : confirmation.kind === 'retry' && videoAsk ? <><p>{videoResume ? '将先查询上次已提交的任务，查到即取回、不再扣费；查不到才会发起新的付费请求。此条及之后的回复将被替换。' : '重新生成会发起新的付费请求，并替换此条及之后的回复。'}</p><p>{videoAskLine}</p>{videoUnconfirmed && <p data-testid="chat-confirm-unconfirmed">{videoStudioUnconfirmedWarning([0], 1)}</p>}<p>{videoWaitNote}</p></>
       : confirmation.kind === 'retry' ? <><p>{confirmation.mayStillComplete ? '上次请求可能仍在服务端处理。' : ''}重新生成会发起新的付费请求，并替换此条及之后的回复。</p>{retrySettings && <p>{chatModelDisplayName(retrySettings.model)}</p>}</> : confirmation.kind === 'stop' ? <p>停止等待后服务端仍可能继续生成图片并计费，已产生的费用不会自动退回。图片生成完成后将存入作品库。</p> : confirmation.kind === 'clear-all' ? <p>聊天记录将从本机全部删除且无法恢复，用量账单不受影响。</p> : confirmation.kind === 'delete-conversation' ? <p>该对话将从本机删除且无法恢复，已产生的用量不受影响。</p> : <p>将移除对应的本地消息记录，无法撤销。已产生的用量不会改变。</p>} okLabel={confirmation.kind === 'video' ? '开始生成' : confirmation.kind === 'retry' ? '重新生成' : confirmation.kind === 'stop' ? '停止等待' : confirmation.kind === 'clear-all' ? '全部清空' : confirmation.kind === 'delete-conversation' ? '删除' : '确认删除'} danger={(confirmation.kind !== 'retry' && confirmation.kind !== 'video') || videoUnconfirmed} requireAck={confirmation.mayStillComplete || confirmation.kind === 'stop' || videoUnconfirmed} onOk={confirmAction} onClose={() => setConfirmation(null)} testId="chat-confirm" />}
     {active && parametersOpen && <ParametersDialog key={conversation.id} settings={conversation.settings} onApply={(patch) => { chat.changeSettings(patch); setParametersOpen(false); toast.show('参数已应用到当前对话', 'ok') }} onClose={() => setParametersOpen(false)} />}
     {active && phrasesOpen && <PhrasesDialog phrases={chat.state.phrases ?? []} draft={conversation.draft} onUse={fillPhrase} onSave={chat.savePhrase} onRemove={chat.removePhrase} onClose={() => setPhrasesOpen(false)} />}
-    {active && editing && <Dialog open title="编辑消息" subtitle="修改后重新发送，将移除此消息之后的回复，并产生新的请求用量。" width={480} onClose={() => setEditing(null)} dirty={editing.text !== conversation.messages.find((message) => message.id === editing.id)?.content} footer={<><Button onClick={() => setEditing(null)}>取消</Button><Button variant="primary" icon={ArrowUp} disabled={!editing.text.trim() || Boolean(editTooLong)} onClick={() => { const value = editing; setEditing(null); void chat.send({ editId: value.id, prompt: value.text }) }} testId="chat-edit-send">修改并重发</Button></>} testId="chat-edit-dialog"><Textarea label="消息内容" value={editing.text} onChange={(event) => setEditing({ ...editing, text: event.target.value })} rows={8} error={editTooLong || undefined} testId="chat-edit-input" /></Dialog>}
+    {active && editing && !confirmation?.edit && <Dialog open title="编辑消息" subtitle="修改后重新发送，将移除此消息之后的回复，并产生新的请求用量。" width={480} onClose={() => setEditing(null)} dirty={editing.text !== conversation.messages.find((message) => message.id === editing.id)?.content} footer={<><Button onClick={() => setEditing(null)}>取消</Button><Button variant="primary" icon={ArrowUp} disabled={!editing.text.trim() || Boolean(editTooLong)} onClick={resendEdited} testId="chat-edit-send">修改并重发</Button></>} testId="chat-edit-dialog"><Textarea label="消息内容" value={editing.text} onChange={(event) => setEditing({ ...editing, text: event.target.value })} rows={8} error={editTooLong || undefined} testId="chat-edit-input" /></Dialog>}
     {active && renaming && <Dialog open title="重命名对话" width={480} onClose={() => setRenaming(null)} dirty={renameReady} footer={<><Button onClick={() => setRenaming(null)}>取消</Button><Button variant="primary" disabled={!renameReady} onClick={saveRename} testId="chat-rename-save">保存</Button></>} testId="chat-rename-dialog"><Input aria-label="对话名字" value={renaming.text} onChange={(event) => setRenaming({ ...renaming, text: event.target.value })} onKeyDown={(event) => { if (event.key === 'Enter' && !event.nativeEvent.isComposing) { event.preventDefault(); saveRename() } }} maxLength={MAX_CONVERSATION_TITLE_LENGTH} autoFocus testId="chat-rename-input" /></Dialog>}
     {active && copyFallback !== null && <Dialog open title="手动复制内容" subtitle="无法访问剪贴板，选中文字后使用系统复制操作。" width={640} onClose={() => setCopyFallback(null)} footer={<Button variant="primary" onClick={() => setCopyFallback(null)}>关闭</Button>} testId="chat-copy-fallback"><Textarea label="待复制内容" value={copyFallback} readOnly rows={12} onFocus={(event) => event.currentTarget.select()} /></Dialog>}
     {active && preview && <Dialog open title={preview.mine ? '您发送的图片' : '生成的图片'} width={640} onClose={() => setPreview(null)} footer={<><Button icon={Copy} onClick={() => void task(() => api.copyAsset(preview.asset.assetId), '图片已复制')}>复制图片</Button><Button icon={Download} onClick={() => void saveAsset(preview.asset.assetId)}>另存图片</Button><Button icon={ArrowUpRight} onClick={() => void task(() => api.assetMenu(preview.asset.assetId), '')}>更多操作</Button></>} testId="chat-image-preview"><img className="chat-preview-image" src={preview.asset.localUrl} alt={preview.mine ? '您发送的图片' : preview.asset.revisedPrompt || '生成的图片'} onError={(event) => { event.currentTarget.alt = missingAiAssetMessages.image }} /></Dialog>}
@@ -651,7 +662,7 @@ type ExtraActions = Omit<ChatPageCreateActions, 'leave'>
 interface ExtraListItemProps { item: CreateExtraItem; current: boolean; locked: boolean; pageActive: boolean; actions: ExtraActions }
 const unreadableHistoryNote = '历史对话读取失败'
 // 出视频的两处确认框（新发的、重新生成的）都带这一句，同视频工作台的确认框（那边说「那几段」）。
-const videoWaitNote = '生成一段需要几分钟。中途停止时，已提交至服务端的片段仍会继续生成并扣费。'
+const videoWaitNote = '生成一段需要几分钟。中途停止后，服务端仍可能继续生成并计费。'
 const noExtraKinds: readonly CreateExtraKind[] = []
 const noExtraItems: readonly CreateExtraItem[] = []
 // 每一行前面的小图标：一眼分得出是对话、视频还是画布。

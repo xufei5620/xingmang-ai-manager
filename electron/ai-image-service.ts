@@ -16,6 +16,7 @@ import { imageEditMaskUnsupportedMessage } from './ai-image-model-catalog'
 import { aiImageDownloadMessages } from './ai-image-download-messages'
 import { readBoundedResponseBytes } from './bounded-response'
 import type { ChatCredentialCoordinator } from './chat-credential-coordinator'
+import type { AiChatStreamEvent } from './ipc-contract'
 import type { AiOperationProgressObserver, AiOperationProgressStage } from './ai-operation-progress'
 import { readRelayRequestId, reportRelayAnswer, reportRelayDispatch } from './relay-request-id'
 import { observeAiOperation, type AiOperationStartedObserver } from './ai-operation-lifecycle'
@@ -36,8 +37,9 @@ const AI_ASSET_DOWNLOAD_ERROR_CODE = 'AI_IMAGE_DOWNLOAD_FAILED'
 // 一单只是一两条链接，记 32 单足够，再多丢最早的。只在内存里：链接带签名，不写盘、不交给页面。
 const HELD_DOWNLOAD_TTL_MS = 24 * 60 * 60 * 1000
 const MAXIMUM_HELD_DOWNLOADS = 32
-// 「重新下载」时对方回这两个，链接就是没了：出图那一刻已经隔着 2、5、10、20 秒等过一轮，不会再是「图还没放好」。
-const EXPIRED_DOWNLOAD_STATUSES = new Set([404, 410])
+// 「重新下载」时对方回这几个，链接就是没了：出图那一刻已经隔着 2、5、10、20 秒等过一轮，不会再是「图还没放好」。
+// 带签名的对象存储链接过了期回的是 403（拒绝签名），不是 404：以前当网络问题留着按钮，怎么点都是 403（复查 C4-25）。
+const EXPIRED_DOWNLOAD_STATUSES = new Set([403, 404, 410])
 /** 停止以后才收到的图，钱已经扣了，存好后在素材栏里带着这个标签（#1394 第 6 条）。素材标签最多 32 字。 */
 export const chargedAfterStopAssetTag = '已停止，但已扣费'
 
@@ -140,14 +142,28 @@ interface HeldImageDownload {
   heldUntil: number
   /** 正在重新下载的那一次：连点两下共用它，不会同时下两遍。 */
   retrying?: Promise<GeneratedAiAsset[]>
+  /** 点了停止以后接着收、没下下来的那一单：重新下载回来的图跟停了以后收完的一样打「已停止，但已扣费」。 */
+  afterStop?: true
 }
 
 type AiImageStoreMetadata = { revisedPrompt?: string; projectId?: string; prompt?: string }
 
-/** 停止后还在收的那张图最后怎样了，只进日志。 */
+/**
+ * 停止后还在收的那张图最后怎样了，进日志。downloadHeld：图生成了、钱扣了、照链接没下下来，链接记着能「重新下载」；
+ * 只在客户自己点停止时带上点停止的那个页面和付钱的账号，换账号、关窗时不带，别的账号的页面永远听不到这一单（C4-28）。
+ */
 export type AiImageAfterStopOutcome =
   | { requestId: string; stored: number }
-  | { requestId: string; error: string }
+  | { requestId: string; error: string; downloadHeld?: { senderId: number; userId: number } }
+
+/**
+ * 停了以后没下下来、链接还记着的那一单（outcome.downloadHeld）要告诉哪个页面、告诉什么：对话页据此把那条回复换成
+ * 「已生成但下载失败」并放「重新下载」（C4-28）。别的结局什么都不发。
+ */
+export function buildImageDownloadHeldNotice(outcome: AiImageAfterStopOutcome): { senderId: number; event: AiChatStreamEvent } | null {
+  if (!('error' in outcome) || !outcome.downloadHeld) return null
+  return { senderId: outcome.downloadHeld.senderId, event: { requestId: outcome.requestId, type: 'image-download-held' } }
+}
 
 interface ActiveImageRequest {
   senderId: number
@@ -747,7 +763,7 @@ export function createAiImageService(options: {
 
   /**
    * 客户点「重新下载」：照记着的链接再下一次，存进出图时那个账号、那个项目。不发生图请求，不扣费。
-   * 对方说链接没了（404、410）就不再记着；连不上、超时这类留着，还能再点。
+   * 对方说链接没了（403 签名过期、404、410）就不再记着；连不上、超时这类留着，还能再点。
    */
   async function retryDownload(userId: number, requestIdInput: string, expectedProjectId?: string): Promise<GeneratedAiAsset[]> {
     const requestId = requiredRequestId(requestIdInput)
@@ -758,6 +774,16 @@ export function createAiImageService(options: {
     if (held.userId !== userId) throw new Error(aiImageDownloadMessages.accountChanged)
     held.retrying ??= downloadHeld(held).finally(() => { held.retrying = undefined })
     return held.retrying
+  }
+
+  // The picture is stored either way; only the label can be missing.
+  async function tagChargedAfterStop(userId: number, assets: readonly GeneratedAiAsset[], projectId?: string): Promise<void> {
+    if (assets.length === 0 || !options.assets.addTag) return
+    try {
+      await options.assets.addTag(userId, assets.map((asset) => asset.assetId), chargedAfterStopAssetTag, projectId)
+    } catch {
+      // Best effort, as above.
+    }
   }
 
   async function downloadHeld(held: HeldImageDownload): Promise<GeneratedAiAsset[]> {
@@ -787,7 +813,9 @@ export function createAiImageService(options: {
         if (held.entries.length === 0) heldDownloads.delete(held.requestId)
       }
     }
-    return [...held.recovered]
+    const recovered = [...held.recovered]
+    if (held.afterStop) await tagChargedAfterStop(held.userId, recovered, held.projectId)
+    return recovered
   }
 
   // The request is already out and paid for, so the stop only releases the
@@ -810,16 +838,18 @@ export function createAiImageService(options: {
     let outcome: AiImageAfterStopOutcome
     try {
       const assets = await operation.handle.promise
-      if (operation.userId !== undefined && assets.length > 0 && options.assets.addTag) {
-        try {
-          await options.assets.addTag(operation.userId, assets.map((asset) => asset.assetId), chargedAfterStopAssetTag, operation.projectId)
-        } catch {
-          // The picture is stored either way; only the label is missing.
-        }
-      }
+      if (operation.userId !== undefined) await tagChargedAfterStop(operation.userId, assets, operation.projectId)
       outcome = { requestId: operation.requestId, stored: assets.length }
     } catch (error) {
-      outcome = { requestId: operation.requestId, error: safeUpstreamMessage(error instanceof Error ? error.message : String(error)) }
+      const message = safeUpstreamMessage(error instanceof Error ? error.message : String(error))
+      const held = heldDownload(operation.requestId)
+      const kept = held !== undefined && held.userId === operation.userId && held.entries.length > 0 ? held : undefined
+      if (kept) kept.afterStop = true
+      outcome = {
+        requestId: operation.requestId,
+        error: message,
+        ...(kept && operation.cancelReason === 'user' ? { downloadHeld: { senderId: operation.senderId, userId: kept.userId } } : {}),
+      }
     }
     try { options.onFinishedAfterStop?.(outcome) } catch { /* logging is best effort */ }
     operation.onSettled()

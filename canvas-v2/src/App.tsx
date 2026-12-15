@@ -335,7 +335,7 @@ import {
 import { canvasRunStatusLabel, mergeCanvasRunEvent } from './runtime/run-events'
 import { latestCanvasNodeCharges, mergeCanvasRunChargeEvent } from './runtime/run-charge'
 import { matchingCanvasRunNodeIds, matchingRunRecordNodes } from './runtime/run-input-matching'
-import { downloadRecoveredNotice, downloadRecoveryAfterFailure, downloadRetryErrorResult, readDownloadRetryResult, singleNodeRunRecord, withRunDownloadRecoveries, type CanvasDownloadRecovery } from './runtime/download-recovery'
+import { downloadRecoveredNotice, downloadRecoveryAfterFailure, downloadRetryErrorResult, parseRunDownloadHeldEvent, readDownloadRetryResult, singleNodeRunRecord, withRunDownloadRecoveries, type CanvasDownloadRecovery } from './runtime/download-recovery'
 import { sameCanvasMediaAsset } from './library/media-result'
 import {
   canvasStartupUiPreferences,
@@ -3686,6 +3686,39 @@ function CanvasWorkspace({
     void refreshRunsRef.current()
   }, [confirmedRunGroups, refreshAssets, replaceDownloadRecoveries, setNodes])
 
+  // 停止后宿主接着收的那张图没下下来（复查第 4 块 C4-28）：宿主推一次 run-download-held。只读这一次运行、只看这一个节点，
+  // 节点没在跑、输入还是当时那组时放「重新下载」，节点上那句换成宿主配的「已生成但下载失败」。读不到就不放，链接照样记着。
+  const offerHeldImageDownload = useCallback(async (runId: string, nodeId: string) => {
+    const bridge = window.xingmangCanvasHost
+    if (!bridge?.retryImageDownload || !bridge.getRunInputGraph || !projectCanRunRef.current || projectTransitionRef.current) return
+    const projectEpoch = projectEpochRef.current
+    const projectId = activeProjectIdRef.current
+    function current() { return projectEpochRef.current === projectEpoch && !projectTransitionRef.current }
+    try {
+      const listed = await bridge.listRuns()
+      if (!current()) return
+      const record = listed.find((candidate) => candidate.runId === runId && (!candidate.projectId || candidate.projectId === projectId))
+      const held = record ? singleNodeRunRecord(record, nodeId) : null
+      if (!record || !held?.nodes[0]?.recoverableDownload) return
+      const submitted = await bridge.getRunInputGraph(runId)
+      if (!current()) return
+      const graph = graphRef.current
+      const status = graph.nodes.find((node) => node.id === nodeId)?.data.status
+      if (status !== 'failed') return
+      const matching = matchingCanvasRunNodeIds(submitted, toCanvasRunGraph(graph.nodes, graph.edges, confirmedRunGroups(), nodeSourceCatalogRef.current), record).has(nodeId)
+        ? new Set([nodeId])
+        : new Set<string>()
+      const recoveries = withRunDownloadRecoveries(downloadRecoveriesRef.current, held, matching)
+      if (recoveries.get(nodeId)?.runId !== runId) return
+      recoveryInputGraphsRef.current.set(runId, submitted)
+      replaceDownloadRecoveries(recoveries)
+      const errorMessage = held.nodes[0].errorMessage
+      if (errorMessage) patchNodeData(nodeId, { errorMessage })
+    } catch {
+      // 读不到运行记录或当时的输入：不放按钮。客户照样能重新运行，宿主那边的链接也还记着。
+    }
+  }, [confirmedRunGroups, patchNodeData, replaceDownloadRecoveries])
+
   useEffect(function retryPendingRunProjectionAfterCatalog() {
     // This runs after the render updates runGroupsRef with the known protocol.
     // Project epochs in refreshRuns still reject replies from a previous canvas.
@@ -3753,6 +3786,11 @@ function CanvasWorkspace({
   }, [closeInspector, inspectorTab, openInspectorTab, runInspectorOpen])
 
   useEffect(() => hostBridge().onRunEvent((event) => {
+    if (event.type === 'run-download-held') {
+      const held = parseRunDownloadHeldEvent(event)
+      if (held) void offerHeldImageDownload(held.runId, held.nodeId)
+      return
+    }
     if (event.type === 'run-charge') {
       // 实扣在运行结束几秒后才到，那时这次运行早已不算进行中：只并进运行记录，不碰画布上的节点。
       setRunRecords((current) => mergeCanvasRunChargeEvent(current, event))
@@ -3821,7 +3859,7 @@ function CanvasWorkspace({
       void refreshRuns(event.runId)
       setAccountSummarySignal((signal) => signal + 1)
     }
-  }), [confirmedRunGroups, forgetActiveRun, patchNodeData, refreshAssets, refreshRuns, assetQuery])
+  }), [confirmedRunGroups, forgetActiveRun, offerHeldImageDownload, patchNodeData, refreshAssets, refreshRuns, assetQuery])
 
   // 断线恢复:视频节点凭已落盘的 taskId 继续轮询(应用重启/中途关窗后
   // 打开工作流文件即可续查,不重新扣费提交任务)。
@@ -8774,6 +8812,10 @@ function CanvasWorkspace({
     })
     closeGuardRef.current = guard
     const unsubscribeRequest = host.onCloseRequested(({ requestId }) => {
+      // 工坊里的名称、字幕失焦才交给时间轴（C4-19）。点窗口的关闭按钮、按快捷键关窗都不会让输入框失焦，
+      // 先让它交上来，再判断有没有没存的改动，免得刚改的名字没存就关了。
+      const focused = document.activeElement
+      if (focused instanceof HTMLElement && focused.closest('.tl-dock')) focused.blur()
       timelineExportRef.current?.abort()
       const request = guard.request(requestId)
       closeRequestRef.current = requestId

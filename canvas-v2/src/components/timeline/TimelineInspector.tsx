@@ -1,4 +1,4 @@
-import { useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react'
+import { useRef, useState, type ChangeEvent, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react'
 import { clipEditBounds, editClipRange, type ClipGesture } from './clip-range'
 import { maximumTimelineLabelLength } from '../../persistence/timeline-schema'
 import { minimumTimelineClipDurationSeconds as minimum } from '../../timeline/timeline-store'
@@ -206,6 +206,39 @@ function ClipName({ clip, onCommit }: { clip: PersistedTimelineClip; onCommit: (
       if (event.key === 'Escape') setDraft(undefined)
       if (event.key === 'Enter') event.currentTarget.blur()
     }} />
+}
+
+/**
+ * 桌面复查 C4-19：序列名、音频名、字幕原来每敲一个字就写进时间轴；名称写进去时去掉首尾空格、拒收空名字，
+ * 结果空格打不进去、删不到空，撤销记录（最多 40 步）也被一个个字刷满。照 ClipName 先存草稿，失焦或回车才交一次，
+ * 去空格、空名字退回原名都交给时间轴那边。
+ */
+function DraftTextField({ value, maxLength, multiline = false, onCommit }: {
+  value: string
+  maxLength: number
+  multiline?: boolean
+  onCommit: (value: string) => void
+}) {
+  const [draft, setDraft] = useState<string>()
+  const field = {
+    maxLength,
+    value: draft ?? value,
+    onChange: (event: ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => setDraft(event.target.value),
+    onBlur: () => {
+      if (draft !== undefined && draft !== value) onCommit(draft)
+      setDraft(undefined)
+    },
+    onKeyDown: (event: ReactKeyboardEvent<HTMLInputElement | HTMLTextAreaElement>) => {
+      if (event.nativeEvent.isComposing) return
+      if (event.key === 'Escape') setDraft(undefined)
+      // Subtitles show on one wrapped line, so Enter finishes the textarea too.
+      if (event.key === 'Enter') {
+        event.preventDefault()
+        event.currentTarget.blur()
+      }
+    },
+  }
+  return multiline ? <textarea rows={3} {...field} /> : <input type="text" {...field} />
 }
 
 export interface TimelineInspectorProps {
@@ -464,11 +497,12 @@ export function TimelineInspector({
           <>
             <label className="tl-field">
               <span>字幕正文</span>
-              <textarea
-                rows={3}
+              <DraftTextField
+                key={selectedSubtitle.id}
+                multiline
                 maxLength={2000}
                 value={selectedSubtitle.text}
-                onChange={(event) => onUpdateSubtitle?.(selectedSubtitle.id, { text: event.target.value })}
+                onCommit={(text) => onUpdateSubtitle?.(selectedSubtitle.id, { text })}
               />
             </label>
             <div className="tl-scrub-grid">
@@ -527,11 +561,11 @@ export function TimelineInspector({
             <div className="tl-inspector-meta">监看只播放镜头原声，不含配音和配乐。</div>
             <label className="tl-field">
               <span>音频名称</span>
-              <input
-                type="text"
+              <DraftTextField
+                key={selectedAudio.id}
                 maxLength={maximumTimelineLabelLength}
                 value={selectedAudio.label}
-                onChange={(event) => onUpdateAudioClip?.(selectedAudio.id, { label: event.target.value })}
+                onCommit={(label) => onUpdateAudioClip?.(selectedAudio.id, { label })}
               />
             </label>
             <div className="tl-scrub-grid">
@@ -594,11 +628,11 @@ export function TimelineInspector({
           <>
             <label className="tl-field">
               <span>序列名称</span>
-              <input
-                type="text"
+              <DraftTextField
+                key={sequence.id}
                 maxLength={maximumTimelineLabelLength}
                 value={sequence.name}
-                onChange={(event) => onUpdateSequenceMeta?.({ name: event.target.value })}
+                onCommit={(name) => onUpdateSequenceMeta?.({ name })}
               />
             </label>
             <div className="tl-inspector-grid-2">
@@ -620,7 +654,7 @@ export function TimelineInspector({
                   onChange={(event) => onUpdateSequenceMeta?.({ fps: Number(event.target.value) })}
                 >
                   {timelineFpsOptions.map((fps) => (
-                    <option key={fps} value={fps}>{fps} fps</option>
+                    <option key={fps} value={fps}>每秒 {fps} 帧</option>
                   ))}
                 </select>
               </label>

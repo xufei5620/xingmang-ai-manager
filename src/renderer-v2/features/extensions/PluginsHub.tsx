@@ -301,6 +301,11 @@ export function PluginsHub({
   const reload = async () => {
     await resource.reload()
   }
+  // 市场加给的是 Codex CLI（C4-14）：加好后筛选换到 GPT，新加的市场和它的插件就在眼前。
+  const reloadAfterMarket = async () => {
+    setFilter('codex')
+    await reload()
+  }
   const reloadAll = () => {
     setDismissedWarnings([])
     healthPending.current = true
@@ -358,17 +363,28 @@ export function PluginsHub({
   const [choosingTool, setChoosingTool] = useState(false)
   const [importing, setImporting] = useState(0)
   const [importFrom, setImportFrom] = useState<'folder' | 'archive'>('folder')
-  // 「从所有工具里移除」时哪一家没卸掉：记在那一行下面，别的照卸。
+  // 「从所有工具里移除」时哪一家没卸掉：记在那一行下面，别的照卸。跟页头那条红字一样只说上一次：
+  // 再开始下一件事、打开装或删的对话框就清掉，不然重装好了、在工具里删掉了，那一行底下还挂着旧的那句（C4-42）。
   const [rowErrors, setRowErrors] = useState<Record<string, string>>({})
+  const clearNotices = () => {
+    operation.clear()
+    setRowErrors({})
+  }
+  const execute = <T,>(...args: Parameters<typeof operation.execute<T>>) => {
+    setRowErrors({})
+    return operation.execute(...args)
+  }
   const authCancel = useRef('')
   const [authStopping, setAuthStopping] = useState('')
   const [marketRemoval, setMarketRemoval] = useState<string | null>(null)
   const openInstall = (entry: HubEntry, initial = entryAddableTargets(entry, context)) => {
-    operation.clear()
+    clearNotices()
     setInstalling((current) => ({ entry, initial, key: (current?.key ?? 0) + 1 }))
   }
   const openAdd = (form: ExtensionAddRequest['form'], kind: 'mcp' | 'plugin', provider: Provider) => {
-    operation.clear()
+    // 插件要装好的命令行工具；只有 Codex 桌面端时 Codex 能加连接，加不了插件（B25）。
+    if (kind === 'plugin' && pluginTools && !pluginTools.includes(provider)) return
+    clearNotices()
     setAddRequest((current) => ({ form, kind, provider, key: (current?.key ?? 0) + 1 }))
   }
   const openDetail = (entry: HubEntry) => {
@@ -379,7 +395,7 @@ export function PluginsHub({
     const state = rowState(install)
     const allowed = action === 'update' ? state.canUpdate : action === 'uninstall' ? state.canUninstall : state.canToggle
     if (!allowed) return
-    void operation.execute(
+    void execute(
       action,
       async () => {
         await runExtensionAction(api, install.item, action, nativeSkill(install))
@@ -389,14 +405,14 @@ export function PluginsHub({
     )
   }
   const updateAll = (entry: HubEntry) =>
-    void operation.execute('update', async () => {
+    void execute('update', async () => {
       for (const install of entry.installs) if (rowState(install).canUpdate) await runExtensionAction(api, install.item, 'update', nativeSkill(install))
       await reload()
     })
   const logout = (install: HubInstall) => {
     const native = nativeMcp(install)
     if (!native) return
-    void operation.execute(`auth:${install.item.id}`, async () => {
+    void execute(`auth:${install.item.id}`, async () => {
       await api.logoutMcpServer(native.name)
       await reload()
     })
@@ -407,7 +423,7 @@ export function PluginsHub({
     const authKey = `auth:${install.item.id}`
     authCancel.current = ''
     setAuthStopping('')
-    void operation.execute(
+    void execute(
       authKey,
       async () => {
         const servers = await api.loginMcpServer(native.name)
@@ -425,7 +441,7 @@ export function PluginsHub({
   }
   const removable = (entry: HubEntry) => entry.installs.filter((install) => rowState(install).canUninstall)
   const removeAll = (entry: HubEntry) =>
-    void operation.execute(
+    void execute(
       'hub-remove',
       async () => {
         const done: Provider[] = []
@@ -452,7 +468,7 @@ export function PluginsHub({
     )
   // Codex 的目录缺了就直接替用户下载（同插件页），每次进到这一页只自动下一次；失败了留着按钮。
   const ensureMarketplace = (provider: Provider, automatic = false) =>
-    void operation.execute(
+    void execute(
       'marketplace-ensure',
       async () => {
         await api.ensureProviderMarketplace(provider)
@@ -468,7 +484,7 @@ export function PluginsHub({
     ensureMarketplace('codex', true)
   })
   const installPython = () =>
-    void operation.execute(
+    void execute(
       'python',
       async () => {
         await api.installPythonRuntime()
@@ -562,7 +578,7 @@ export function PluginsHub({
                   : []
               }),
               ...(removable(entry).length
-                ? [{ label: '从所有工具里移除', icon: Trash2, danger: true, onSelect: () => { operation.clear(); setRemoving(entry) } }]
+                ? [{ label: '从所有工具里移除', icon: Trash2, danger: true, onSelect: () => { clearNotices(); setRemoving(entry) } }]
                 : []),
             ]}
           />
@@ -682,7 +698,7 @@ export function PluginsHub({
                       icon={RefreshCw}
                       disabled={Boolean(operation.busy)}
                       onClick={() =>
-                        void operation.execute('market-update', async () => {
+                        void execute('market-update', async () => {
                           await api.upgradeMarketplace(market.name)
                           await reload()
                         })
@@ -693,7 +709,7 @@ export function PluginsHub({
                     <Menu
                       label={`市场 ${market.name} 的更多操作`}
                       anchor={<MoreHorizontal size={18} />}
-                      items={[{ label: '移除市场', icon: Trash2, danger: true, onSelect: () => { operation.clear(); setMarketRemoval(market.name) } }]}
+                      items={[{ label: '移除市场', icon: Trash2, danger: true, onSelect: () => { clearNotices(); setMarketRemoval(market.name) } }]}
                     />
                   </div>
                 ))}
@@ -776,13 +792,13 @@ export function PluginsHub({
           <section className="v2-hub-section" data-testid="hub-section-builtin">
             <h2>
               <span>Codex 自带</span>
-              <small>随 Codex 一起更新，不能删</small>
+              <small>随 Codex 一同更新，不可删除</small>
             </h2>
             <div className="v2-hub-grid">{builtin.map(renderRow)}</div>
           </section>
         )}
         <p className="v2-hub-note" data-testid="skills-codex-official">
-          OpenAI 的官方技能现在放在插件里，去「插件」页的「
+          OpenAI 官方技能已并入插件，请在「插件」页的「
           <button
             type="button"
             className="v2-hub-inline-link"
@@ -799,7 +815,7 @@ export function PluginsHub({
           >
             GPT 官方
           </button>
-          」里找。
+          」中查看。
         </p>
       </>
     )
@@ -888,7 +904,7 @@ export function PluginsHub({
                         icon: Trash2,
                         danger: true,
                         onSelect: () => {
-                          operation.clear()
+                          clearNotices()
                           setDeletion({ entry, install })
                         },
                       }]
@@ -903,7 +919,7 @@ export function PluginsHub({
       state.state === 'tool-missing'
         ? `本机尚未安装 ${extensionToolName(provider)}`
         : state.state === 'vendor-only'
-          ? `插件各家格式不通用，这一条只有 ${extensionFamilies[state.vendor].name} 版`
+          ? `插件格式因工具而异，此项仅提供 ${extensionFamilies[state.vendor].name} 版本`
           : '未安装'
     return (
       <div key={provider} className={`v2-hub-where${state.state === 'tool-missing' || state.state === 'vendor-only' ? ' is-off' : ''}`} data-testid={`hub-where-${provider}`}>
@@ -954,11 +970,11 @@ export function PluginsHub({
           )}
         </div>
         <section className="v2-hub-card" data-testid="hub-detail-where">
-          <h3>装在哪里</h3>
+          <h3>安装位置</h3>
           {activeProviderIds.map((provider) => renderInstallRow(entry, provider))}
         </section>
         <section className="v2-hub-card" data-testid="hub-detail-about">
-          <h3>它会做什么</h3>
+          <h3>功能说明</h3>
           {/* resource-detail-drawer 是旧外接工具页详情框留下的 testid（再往前是旧界面的 ResourceDetails），旧页删了以后挂在
               新页详情的这一块上：同样是说明加提供方、来源那几行，check:v2 要求旧 testid 不丢。 */}
           <div className="v2-hub-about" data-testid="resource-detail-drawer">
@@ -972,7 +988,7 @@ export function PluginsHub({
               )}
               {curated && (
                 <>
-                  <dt>怎么运行</dt>
+                  <dt>运行方式</dt>
                   <dd>
                     {curatedRuntimeLabels[curated.runtime]}
                     {network ? `，${network}` : ''}
@@ -985,7 +1001,7 @@ export function PluginsHub({
                   <dd className="v2-business-path">{firstInstall.item.source.locator || '未提供'}</dd>
                 </>
               )}
-              <dt>装的是哪一版</dt>
+              <dt>版本</dt>
               <dd>{curated ? curatedVersionText(curated) : firstInstall?.item.currentVersion || entry.available[termProvider]?.latestVersion || '未提供'}</dd>
               {!curated && firstInstall && (
                 <>
@@ -993,7 +1009,7 @@ export function PluginsHub({
                   <dd>{extensionUpdateStatus(firstInstall.item)}</dd>
                 </>
               )}
-              <dt>官方叫法</dt>
+              <dt>官方名称</dt>
               <dd>{extensionOfficialTerms[entry.kind][termProvider]}</dd>
             </dl>
             {curated && <p>{curated.riskNote}</p>}
@@ -1003,7 +1019,7 @@ export function PluginsHub({
         </section>
         {removable(entry).length > 0 && (
           <div className="v2-hub-remove">
-            <Button icon={Trash2} disabled={Boolean(operation.busy)} onClick={() => { operation.clear(); setRemoving(entry) }} testId="hub-remove-all">
+            <Button icon={Trash2} disabled={Boolean(operation.busy)} onClick={() => { clearNotices(); setRemoving(entry) }} testId="hub-remove-all">
               从所有工具里移除
             </Button>
           </div>
@@ -1013,7 +1029,7 @@ export function PluginsHub({
   }
 
   function openImport(from: 'folder' | 'archive') {
-    operation.clear()
+    clearNotices()
     setImportFrom(from)
     setImporting((current) => current + 1)
   }
@@ -1030,6 +1046,7 @@ export function PluginsHub({
             label: '添加插件',
             icon: Package,
             testId: 'hub-add-plugin',
+            disabled: Boolean(filter !== 'all' && pluginTools && !pluginTools.includes(filter)),
             onSelect: () => {
               if (filter === 'all') setChoosingTool(true)
               else openAdd('add', 'plugin', filter)
@@ -1039,7 +1056,8 @@ export function PluginsHub({
             label: '添加插件市场',
             icon: Store,
             testId: 'hub-add-market',
-            disabled: Boolean(pluginTools && !pluginTools.includes('codex')),
+            // 插件市场只加给 Codex CLI（C4-14）：筛到 Claude、Grok 时跟「添加插件」一样灰着（#2387），免得加完在这一家的列表里看不到变化。
+            disabled: Boolean(pluginTools && !pluginTools.includes('codex')) || (filter !== 'all' && filter !== 'codex'),
             onSelect: () => openAdd('market', 'plugin', 'codex'),
           },
         ]
@@ -1148,7 +1166,7 @@ export function PluginsHub({
               <header className="v2-hub-head">
                 <div className="v2-hub-head-copy">
                   <h1>{view === 'skills' ? '技能' : '插件'}</h1>
-                  <p>{view === 'skills' ? '教 AI 做好某类事的说明书，几家 AI 通用。' : '安装插件，扩展 Claude 和 GPT 的能力。'}</p>
+                  <p>{view === 'skills' ? '为 AI 提供特定任务的操作说明，各工具通用。' : '安装插件，扩展 Claude 和 GPT 的能力。'}</p>
                 </div>
                 <div className="v2-hub-tools">
                   <SearchInput value={query} onChange={setQuery} placeholder={view === 'skills' ? '搜索技能' : '搜索插件'} testId="hub-search" />
@@ -1254,7 +1272,7 @@ export function PluginsHub({
           operation={operation}
           runtimeNoticeActions={runtimeNoticeActions}
           onClose={() => setAddRequest(null)}
-          onChanged={reload}
+          onChanged={addRequest.form === 'market' ? reloadAfterMarket : reload}
         />
       )}
       <Dialog
@@ -1303,7 +1321,7 @@ export function PluginsHub({
           const open = deletion
           if (!open) return
           const toolName = extensionToolName(open.install.provider, codexViaDesktop)
-          void operation.execute(
+          void execute(
             'delete',
             async () => {
               await runExtensionAction(api, open.install.item, 'uninstall', nativeSkill(open.install))
@@ -1324,7 +1342,7 @@ export function PluginsHub({
         onClose={() => setMarketRemoval(null)}
         onConfirm={() => {
           if (marketRemoval !== null)
-            void operation.execute('market-delete', async () => {
+            void execute('market-delete', async () => {
               await api.removeMarketplace(marketRemoval)
               setMarketRemoval(null)
               await reload()
@@ -1392,9 +1410,9 @@ export function HubDeleteConfirmDialog({
         {deletion?.install.item.kind === 'plugin'
           ? '插件中的技能、命令和连接将一并移除。'
           : deletion?.install.item.kind === 'skill'
-            ? '其他工具里的不受影响。以后要用，再「从文件夹导入」一次。'
+            ? '其他工具中的不受影响。如需使用，可再次「从文件夹导入」。'
             : deletion?.entry.group === 'custom'
-              ? '其他工具里的不受影响。自己加的要重新填一遍。'
+              ? '其他工具中的不受影响。自定义连接如需使用，需重新填写。'
               : '其他工具中的不受影响。如需使用，可重新安装。'}
       </p>
       {otherBusy && (

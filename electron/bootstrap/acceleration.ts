@@ -16,17 +16,15 @@ import type { ApplicationTrayController } from '../application-tray'
 import { createClaudeDesktopAccelerationCoordinator, type ClaudeDesktopLaunchContext } from '../claude-desktop-acceleration'
 import { createCodexDesktopAccelerationCoordinator, createCodexDesktopAccelerationNeedReader } from '../codex-desktop-acceleration'
 import { probeCodexDesktopRunning } from '../codex-desktop-service'
-import { buildCodexStartupTunnelUrl, createCodexDesktopStartupRouteCoordinator } from '../codex-desktop-startup-route'
+import { codexStartupTunnelUrlsFor, createCodexDesktopStartupRouteCoordinator, type CodexStartupTicket } from '../codex-desktop-startup-route'
 import { inspectProviderConfig } from '../config-files'
 import { createDownloadAccelerationCoordinator } from '../download-acceleration'
 import type { DownloadProxyEndpoint } from '../download-proxy'
 import { ipcEventChannels } from '../ipc-contract'
 import type { RootedMainServiceOptions } from '../main-service-options'
 import { createManualRedirectFetch } from '../manual-redirect-fetch'
-import type { NewApiCodexStartupTicket } from '../new-api-client'
 import { platformCapabilitiesFor } from '../platform-capabilities'
 import { hostNotifier } from '../platform/host-notification-bridge'
-import { relayEndpointOrigin, type RelayEndpointId } from '../relay-sites'
 import type { RuntimeLogStore } from '../runtime-log'
 import { createTrayAccelerationCoordinator, type TrayAccelerationCoordinator } from '../tray-acceleration'
 import type { NetworkRoutes } from './network-routes'
@@ -40,7 +38,7 @@ export interface AccelerationRoutingOptions {
   readAccelerationAccountScope: () => string | null
   downloadRoutes: () => Pick<AccelerationDevelopmentHost, 'startDownloadRoute' | 'stopDownloadRoute'> | null
   accelerationService: () => AccelerationService | undefined
-  issueCodexStartupTicket: () => Promise<NewApiCodexStartupTicket>
+  issueCodexStartupTicket: () => Promise<CodexStartupTicket>
   readStoredConfig: () => Pick<AppSettings, 'relaySiteId'>
   /** 这个平台有没有网络加速（platform-capabilities.ts 的 acceleration）。缺省按这台电脑的平台。 */
   accelerationOffered?: boolean
@@ -156,14 +154,10 @@ export function createAccelerationRouting(options: AccelerationRoutingOptions) {
       rootedOptions.system.providerRoots, relayRouting.resolve(readStoredConfig().relaySiteId).providerBaseUrls),
     log: (level, event, message, detail) => runtimeLog.log(level, 'network', event, message, detail),
   })
-  // 通道地址跟账号请求走同一个站、同一套线路：这会儿走的那条在前，另一条留作握不上手时再试。
-  function codexStartupTunnelUrls(): string[] {
-    const lines: RelayEndpointId[] = relayRouting.lines().solov.line === 'direct' ? ['direct', 'primary'] : ['primary', 'direct']
-    return lines.flatMap((line) => {
-      const origin = relayEndpointOrigin('solov', line)
-      const url = origin ? buildCodexStartupTunnelUrl(origin) : null
-      return url ? [url] : []
-    })
+  // 通道地址跟发票的那个站、跟账号请求同一套线路：这会儿走的那条在前，另一条留作握不上手时再试。
+  function codexStartupTunnelUrls(ticket: CodexStartupTicket): string[] {
+    const siteId = ticket.siteId ?? 'solov'
+    return codexStartupTunnelUrlsFor(siteId, relayRouting.lines()[siteId].line)
   }
   const codexDesktopStartupRoute = createCodexDesktopStartupRouteCoordinator({
     launchArgumentsSupported: process.platform === 'win32' || process.platform === 'darwin',
@@ -171,7 +165,7 @@ export function createAccelerationRouting(options: AccelerationRoutingOptions) {
     skipAccelerationWhenRunning: process.platform === 'darwin',
     onlyNeededAtStartup: () => codexDesktopUsesStarKeyOnly(),
     issueTicket: () => issueCodexStartupTicket(),
-    tunnelUrls: () => codexStartupTunnelUrls(),
+    tunnelUrls: (ticket) => codexStartupTunnelUrls(ticket),
     // 网络加速下线以后（2026-10-30）不再替 Codex 连，也不去读加速状态（那会白白拉起加速辅助进程）：
     // 当作加速连不上，Windows 上照旧让读中文开关那一下立刻失败，不白屏等。
     ensureAccelerated: accelerationOffered

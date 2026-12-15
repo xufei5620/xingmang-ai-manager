@@ -1,9 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
+import { discardResponseBody } from './bounded-response'
 import { readBoundedUtf8File } from './bounded-file'
 import { downloadDesktopBucketPackage, type DesktopBucketOptions } from './desktop-package-bucket'
-import { downloadWithResume, DownloadStalledError, type ResumableDownloadOptions } from './download-retry'
+import { createDownloadDeadline, downloadWithResume, DownloadStalledError, verifyDownloadedFile, type ResumableDownloadOptions } from './download-retry'
 import { readGrokBucketRelease } from './grok-bucket'
 import { sameLocalPathIdentity } from './path-identity'
 import { isNewerVersion } from './versions'
@@ -104,6 +105,11 @@ export interface InstallDownloadedGrokOptions {
   applyWindowsAcl?: ApplyWindowsAcl
   verifyBinary?: typeof verifyOfficialNativeCliFile
   fileOperations?: GrokFileOperations
+  /**
+   * Runs once all three files are in place, inside the same transaction: if it
+   * throws, the previous grok.exe, agent.exe and version.json are put back.
+   */
+  verifyInstalled?: (installed: InstalledGrokBinary) => Promise<void>
 }
 
 export interface GrokFileOperations {
@@ -209,6 +215,8 @@ function assertPlainSingleLinkFile(filePath: string): void {
  * 以前这里自己写单次下载：45 秒没数据就换下一个地址从 0 开始。桶过期或没走通时 xAI 是唯一的路，
  * 弱网客户 170 MB 的包轮几个地址都可能下不完（#1061 第 3 条）。现在先在同一个地址从断开处接着下；
  * 地址不支持续传、连着几次接不上，照旧交回去换下一个地址。地址、类型、大小、SHA-256 和签名核对一条没少。
+ * 每个地址另有一道整份下载的时限（复查第 3 块 G2，同 Node.js、Git、Python）：3 分钟没进展才停，30 分钟兜底。
+ * 以前网很慢但一直有数据时会一直下下去；到点算这个地址失败，照旧换下一个。
  */
 async function downloadArtifact(
   url: string,
@@ -220,66 +228,64 @@ async function downloadArtifact(
 ): Promise<{ size: number; sha256Hex: string }> {
   let total = 0
   let lastPercent = -1
-  try {
-    const download = await downloadWithResume({
-      targetPath: destination,
-      fileMode: 0o600,
-      maximumBytes: maximumBinaryBytes,
-      oversizeMessage: '下载数据超过声明的文件大小',
-      ...(cancelSignal ? { signal: cancelSignal } : {}),
-      responseTimeoutMs: connectionTimeoutMs,
-      idleTimeoutMs,
-      ...resumeOptions,
-      request: async (headers, signal) => {
-        const response = await fetchImpl(url, {
-          method: 'GET',
-          headers: { Accept: 'application/octet-stream', ...headers },
-          redirect: 'error',
-          signal,
-        })
-        // Checked on every request, resumes included: the first response's
-        // acceptResponse is not run again for the ranges that follow it.
-        try {
-          validateGrokArtifactResponseUrl(response.url, url)
-        } catch (error) {
-          await response.body?.cancel().catch(() => undefined)
-          throw error
-        }
-        return response
-      },
-      acceptResponse: (response) => {
-        if (!response.ok) throw new Error(`返回 HTTP ${response.status}`)
-        const contentType = response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase() ?? ''
-        if (!['application/octet-stream', 'binary/octet-stream', 'application/x-msdownload'].includes(contentType)) {
-          throw new Error(`返回的不是 Windows 可执行文件（Content-Type: ${contentType || '缺失'}）`)
-        }
-        const declaredLength = response.headers.get('content-length')
-        if (!declaredLength || !/^\d+$/.test(declaredLength)) {
-          throw new Error('响应缺少有效的 Content-Length')
-        }
-        const declared = Number(declaredLength)
-        if (!Number.isSafeInteger(declared) || declared < minimumBinaryBytes || declared > maximumBinaryBytes) {
-          throw new Error('Grok 二进制文件大小超出 1 MiB 至 512 MiB 安全范围')
-        }
-        if (!response.body) throw new Error('没有响应正文')
-        total = declared
-        return declared
-      },
-      onProgress: (transferred) => {
-        const percent = Math.min(100, Math.floor((transferred / total) * 100))
-        if (percent === lastPercent) return
-        lastPercent = percent
-        onProgress({ transferred, total, percent })
-      },
-    })
-    if (download.size !== total) {
-      throw new Error(`下载不完整：应为 ${total} 字节，实际 ${download.size} 字节`)
-    }
-    return { size: download.size, sha256Hex: download.sha256.toString('hex') }
-  } catch (error) {
-    await fs.promises.rm(destination, { force: true }).catch(() => undefined)
-    throw error
+  const expired = new AbortController()
+  const deadline = createDownloadDeadline('下载超时', (reason) => expired.abort(reason))
+  const download = await downloadWithResume({
+    targetPath: destination,
+    fileMode: 0o600,
+    maximumBytes: maximumBinaryBytes,
+    oversizeMessage: '下载数据超过声明的文件大小',
+    signal: cancelSignal ? AbortSignal.any([cancelSignal, expired.signal]) : expired.signal,
+    responseTimeoutMs: connectionTimeoutMs,
+    idleTimeoutMs,
+    ...resumeOptions,
+    request: async (headers, signal) => {
+      const response = await fetchImpl(url, {
+        method: 'GET',
+        headers: { Accept: 'application/octet-stream', ...headers },
+        redirect: 'error',
+        signal,
+      })
+      // Checked on every request, resumes included: the first response's
+      // acceptResponse is not run again for the ranges that follow it.
+      try {
+        validateGrokArtifactResponseUrl(response.url, url)
+      } catch (error) {
+        discardResponseBody(response.body)
+        throw error
+      }
+      return response
+    },
+    acceptResponse: (response) => {
+      if (!response.ok) throw new Error(`返回 HTTP ${response.status}`)
+      const contentType = response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase() ?? ''
+      if (!['application/octet-stream', 'binary/octet-stream', 'application/x-msdownload'].includes(contentType)) {
+        throw new Error(`返回的不是 Windows 可执行文件（Content-Type: ${contentType || '缺失'}）`)
+      }
+      const declaredLength = response.headers.get('content-length')
+      if (!declaredLength || !/^\d+$/.test(declaredLength)) {
+        throw new Error('响应缺少有效的 Content-Length')
+      }
+      const declared = Number(declaredLength)
+      if (!Number.isSafeInteger(declared) || declared < minimumBinaryBytes || declared > maximumBinaryBytes) {
+        throw new Error('Grok 二进制文件大小超出 1 MiB 至 512 MiB 安全范围')
+      }
+      if (!response.body) throw new Error('没有响应正文')
+      total = declared
+      return declared
+    },
+    onProgress: (transferred) => {
+      deadline.progressed(transferred)
+      const percent = Math.min(100, Math.floor((transferred / total) * 100))
+      if (percent === lastPercent) return
+      lastPercent = percent
+      onProgress({ transferred, total, percent })
+    },
+  }).finally(() => deadline.stop())
+  if (download.size !== total) {
+    throw new Error(`下载不完整：应为 ${total} 字节，实际 ${download.size} 字节`)
   }
+  return { size: download.size, sha256Hex: download.sha256.toString('hex') }
 }
 
 function runDirectly<T>(operation: () => Promise<T>): Promise<T> {
@@ -313,10 +319,14 @@ async function downloadFromBucket(
       ...(options.signal ? { signal: options.signal } : {}),
       onProgress: ({ transferred, total, percent }) => options.onProgress?.({ transferred, total, percent }),
     })
-    const verified = await verifyBinary('grok', binaryPath)
-    if (verified.size !== release.bytes || verified.sha256Hex !== release.sha256) {
-      throw new Error('Grok 二进制在签名校验期间发生变化')
-    }
+    await verifyDownloadedFile(binaryPath, async () => {
+      options.signal?.throwIfAborted()
+      const verified = await verifyBinary('grok', binaryPath)
+      if (verified.size !== release.bytes || verified.sha256Hex !== release.sha256) {
+        throw new Error('Grok 二进制在签名校验期间发生变化')
+      }
+      options.signal?.throwIfAborted()
+    })
     return {
       directory,
       binaryPath,
@@ -326,7 +336,6 @@ async function downloadFromBucket(
       sha256Hex: release.sha256,
     }
   } catch (error) {
-    await fs.promises.rm(binaryPath, { force: true }).catch(() => undefined)
     options.signal?.throwIfAborted()
     bucket.onFallback?.(`grok-windows-${architecture}：${compactError(error)}`)
     return null
@@ -344,8 +353,9 @@ async function resolveXaiDownloadVersion(
 ): Promise<{ version: string; preferredStableUrl?: string }> {
   let stable: GrokStableVersionResult
   try {
-    stable = await fetchGrokStableVersion({ fetchImpl })
+    stable = await fetchGrokStableVersion({ fetchImpl, signal: options.signal })
   } catch (error) {
+    options.signal?.throwIfAborted()
     const named = resolveGrokNamedVersion(options.version)
     if (!named) throw error
     options.onStableUnavailable?.(`按指定的 ${named} 直接下载；${compactError(error)}`)
@@ -362,6 +372,7 @@ async function downloadFromXai(
   binaryPath: string,
   verifyBinary: typeof verifyOfficialNativeCliFile,
 ): Promise<DownloadedGrokBinary> {
+  options.signal?.throwIfAborted()
   const { version, preferredStableUrl } = await resolveXaiDownloadVersion(options, fetchImpl)
   const errors: string[] = []
   for (const url of buildGrokArtifactUrls(version, architecture, preferredStableUrl)) {
@@ -376,10 +387,14 @@ async function downloadFromXai(
         options.signal,
         options.resumeOptions,
       )
-      const verified = await verifyBinary('grok', binaryPath)
-      if (verified.size !== downloaded.size || verified.sha256Hex !== downloaded.sha256Hex) {
-        throw new Error('Grok 二进制在签名校验期间发生变化')
-      }
+      await verifyDownloadedFile(binaryPath, async () => {
+        options.signal?.throwIfAborted()
+        const verified = await verifyBinary('grok', binaryPath)
+        if (verified.size !== downloaded.size || verified.sha256Hex !== downloaded.sha256Hex) {
+          throw new Error('Grok 二进制在签名校验期间发生变化')
+        }
+        options.signal?.throwIfAborted()
+      })
       return {
         directory,
         binaryPath,
@@ -389,7 +404,6 @@ async function downloadFromXai(
         sha256Hex: downloaded.sha256Hex,
       }
     } catch (error) {
-      await fs.promises.rm(binaryPath, { force: true }).catch(() => undefined)
       options.signal?.throwIfAborted()
       errors.push(`${new URL(url).hostname}：${compactError(error)}`)
       // 两个地址发的是同一个文件：签名有效、签名者却对不上，换地址再下一遍 170 MB
@@ -406,6 +420,7 @@ export async function downloadLatestGrokBinary(
   if (process.platform !== 'win32' && options.architecture === undefined) {
     throw new Error('Grok CLI 一键安装目前仅支持 Windows')
   }
+  options.signal?.throwIfAborted()
   const fetchImpl = options.fetchImpl ?? fetch
   const architecture = options.architecture ?? process.arch
   const verifyBinary = options.verifyBinary ?? verifyOfficialNativeCliFile
@@ -650,6 +665,7 @@ async function commitManagedReplacements(
   replacements: StagedManagedReplacement[],
   transactionDirectory: string,
   operations: GrokFileOperations,
+  verifyInstalled: () => Promise<void>,
 ): Promise<void> {
   let preserveTransaction = false
   try {
@@ -671,6 +687,8 @@ async function commitManagedReplacements(
       replacement.installed = true
     }
     for (const replacement of replacements) await replacement.validateInstalled()
+    // 装好的这份认不出来、版本对不上，跟写坏了一样退回原来那三个文件，不留一个跑不起来的新版。
+    await verifyInstalled()
   } catch (error) {
     const rollbackErrors: string[] = []
     for (const replacement of [...replacements].reverse()) {
@@ -781,6 +799,9 @@ export async function installDownloadedGrokBinary(
       replacements,
       transactionDirectory,
       options.fileOperations ?? fs.promises,
+      async () => {
+        await options.verifyInstalled?.({ version: download.version, executablePath, agentPath, installDirectory })
+      },
     )
   } catch (error) {
     preserveTransaction = error instanceof GrokRollbackError && error.preserveTransaction

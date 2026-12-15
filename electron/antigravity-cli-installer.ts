@@ -13,7 +13,7 @@ import {
   resolveAntigravityCliPlatform,
   type AntigravityCliPlatform,
 } from './antigravity-cli-release'
-import { readBoundedResponseText } from './bounded-response'
+import { discardResponseBody, readBoundedResponseText, requestWithAbort } from './bounded-response'
 import { commandEnvironment, runCommand, type CommandResult } from './command-runner'
 import { downloadDesktopBucketPackage } from './desktop-package-bucket'
 import { downloadWithResume, DownloadStalledError } from './download-retry'
@@ -112,14 +112,16 @@ export interface InstallAntigravityCliOptions {
   verifyWindowsExecutable?(filePath: string): Promise<{ size: number; sha256Hex: string }>
   runDarwinProcess?(plan: AntigravityCliDarwinProcess): Promise<CommandResult>
   ensureWindowsUserPath?(directory: string): Promise<UserPathOutcome>
+  /** 只有 Windows：用户 PATH 没加上时把原因交给调用方记日志，安装照样算成。 */
+  onUserPathFailed?(error: unknown): void
 }
 
 export interface InstalledAntigravityCli {
   version: string
   executablePath: string
   source: 'bucket' | 'google'
-  /** 只有 Windows 有：用户 PATH 这次加上了，还是本来就有。 */
-  userPath?: UserPathOutcome
+  /** 只有 Windows 有：用户 PATH 这次加上了、本来就有，还是没加上（程序已经放好，星芒按完整路径打开它）。 */
+  userPath?: UserPathOutcome | 'failed'
 }
 
 interface StagedAntigravityCli {
@@ -221,8 +223,6 @@ async function downloadFromBucket(context: InstallContext): Promise<StagedAntigr
     if (await hashFile(filePath, 'sha512') !== release.sha512) throw new Error('存储桶里的文件和谷歌清单的 SHA-512 不一致')
     return await verifyDownloaded(context, filePath, release.version, 'bucket')
   } catch (error) {
-    await fs.promises.rm(filePath, { force: true }).catch(() => undefined)
-    await fs.promises.rm(path.join(context.directory, 'agy-bucket'), { force: true }).catch(() => undefined)
     options.signal?.throwIfAborted()
     options.bucket.onFallback?.(`antigravity-cli-${context.platform}：${compactError(error)}`)
     return null
@@ -233,16 +233,16 @@ async function readGoogleManifest(context: InstallContext) {
   const url = buildAntigravityCliManifestUrl(context.platform)
   const timeout = AbortSignal.timeout(manifestTimeoutMs)
   const signal = context.options.signal ? AbortSignal.any([context.options.signal, timeout]) : timeout
-  const response = await context.fetchImpl(url, { headers: { Accept: 'application/json' }, redirect: 'error', credentials: 'omit', signal })
+  const response = await requestWithAbort(signal, () => context.fetchImpl(url, { headers: { Accept: 'application/json' }, redirect: 'error', credentials: 'omit', signal }))
   if (response.url && new URL(response.url).host !== allowedManifestHost) {
-    await response.body?.cancel().catch(() => undefined)
+    discardResponseBody(response.body)
     throw new Error('谷歌的版本清单被转到了别的地址')
   }
   if (response.status !== 200) {
-    await response.body?.cancel().catch(() => undefined)
+    discardResponseBody(response.body)
     throw new Error(`谷歌的版本清单返回 HTTP ${response.status}`)
   }
-  return parseAntigravityCliManifest(await readBoundedResponseText(response, maximumAntigravityCliManifestBytes, 'Antigravity 命令行版本清单'), context.platform)
+  return parseAntigravityCliManifest(await readBoundedResponseText(response, maximumAntigravityCliManifestBytes, 'Antigravity 命令行版本清单', { guard: { signal } }), context.platform)
 }
 
 async function downloadFromGoogle(context: InstallContext): Promise<StagedAntigravityCli> {
@@ -264,7 +264,7 @@ async function downloadFromGoogle(context: InstallContext): Promise<StagedAntigr
         const response = await context.fetchImpl(release.url, { method: 'GET', headers: { Accept: 'application/octet-stream', ...headers }, redirect: 'error', credentials: 'omit', signal })
         // Checked on every request, resumes included.
         if (response.url && (response.url !== release.url || new URL(response.url).host !== allowedArtifactHost)) {
-          await response.body?.cancel().catch(() => undefined)
+          discardResponseBody(response.body)
           throw new Error('谷歌的下载被转到了别的地址')
         }
         return response
@@ -292,7 +292,6 @@ async function downloadFromGoogle(context: InstallContext): Promise<StagedAntigr
     if (await hashFile(filePath, 'sha512') !== release.sha512) throw new Error('下载的文件和谷歌清单的 SHA-512 不一致')
     return await verifyDownloaded(context, filePath, release.version, 'google')
   } catch (error) {
-    await fs.promises.rm(filePath, { force: true }).catch(() => undefined)
     options.signal?.throwIfAborted()
     // Somebody else's build is reported as such, not as a download problem worth retrying.
     if (error instanceof NativeCliPublisherMismatchError) throw new AntigravityCliNotOfficialError()
@@ -373,7 +372,14 @@ export async function installAntigravityCli(options: InstallAntigravityCliOption
     await placeVerifiedExecutable(staged, target, platform)
     const installed: InstalledAntigravityCli = { version: staged.version, executablePath: target.executablePath, source: staged.source }
     if (platform === 'win32') {
-      installed.userPath = await (options.ensureWindowsUserPath ?? ensureDirectoryOnWindowsUserPath)(target.directory)
+      // 程序已经核过签名放好了。PATH 没加上只影响客户自己开的终端敲 agy，星芒打开它走完整路径；
+      // 以前这里一抛整次安装算失败，后面写设置也跳过了（B04）。
+      try {
+        installed.userPath = await (options.ensureWindowsUserPath ?? ensureDirectoryOnWindowsUserPath)(target.directory)
+      } catch (error) {
+        installed.userPath = 'failed'
+        options.onUserPathFailed?.(error)
+      }
     }
     return installed
   } finally {

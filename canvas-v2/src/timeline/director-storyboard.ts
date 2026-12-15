@@ -13,6 +13,7 @@ import { parseWorkflowFile, serializeWorkflow } from '../persistence/workflow-se
 import type { TimelineDocumentState } from './timeline-store'
 import { dramaPreflightBlockReasons } from '../library/drama-graph'
 import { defaultImageModel, defaultVideoModel } from '../models'
+import { videoRequestParameters } from '../lib/video-request-protocol'
 
 export interface DirectorShotSpec {
   title: string
@@ -90,7 +91,7 @@ export const DIRECTOR_SCRIPT_TEMPLATES: readonly DirectorScriptTemplate[] = [
     characterPrompt: '毛发湿润蓬松的胖橘猫，琥珀色大眼睛，脖戴褪色红布铃铛项圈，电影级写实光影',
     sceneName: '旧城雨夜巷口',
     scenePrompt: '潮湿青石板老街，暖黄路灯与微弱霓虹倒影在水洼中，细密雨丝，温暖电影调色',
-    musicLabel: '雨夜钢琴轻吟 · 动态分镜配乐',
+    musicLabel: '配乐占位：雨夜钢琴轻吟（未选音频）',
     shots: [
       {
         title: '镜头 1 · 霓虹雨街远景',
@@ -138,7 +139,7 @@ export const DIRECTOR_SCRIPT_TEMPLATES: readonly DirectorScriptTemplate[] = [
     characterPrompt: '极简陶土手冲滤杯与细口手冲壶，深色胡桃木吧台，商业级高速微距布光',
     sceneName: '清晨精品咖啡馆',
     scenePrompt: '晨光斜射穿过落地窗，空气中飘散柔和蒸汽与光柱，温润极简木质空间',
-    musicLabel: '慵懒爵士律动 · 动态分镜配乐',
+    musicLabel: '配乐占位：慵懒爵士律动（未选音频）',
     shots: [
       {
         title: '镜头 1 · 烘焙豆落入磨豆机',
@@ -186,7 +187,7 @@ export const DIRECTOR_SCRIPT_TEMPLATES: readonly DirectorScriptTemplate[] = [
     characterPrompt: '国风厚涂动画风格，青衫墨发少年与周身泛起柔金星辉的白鹿，线条克制高级',
     sceneName: '云海昆仑古阙',
     scenePrompt: '层峦叠嶂的丹青云海，悬空古石桥与飘浮星灯，水墨与鎏金交融的光影质感',
-    musicLabel: '古筝箫声意境 · 动态分镜配乐',
+    musicLabel: '配乐占位：古筝箫声意境（未选音频）',
     shots: [
       {
         title: '镜头 1 · 云海古卷舒展',
@@ -255,13 +256,17 @@ function buildCustomShots(idea: string): {
   const beat2 = sentences[1] ?? `近景刻画细节：${beat1}`
   const beat3 = sentences[2] ?? `情绪转折推进：${beat1}`
   const beat4 = sentences[3] ?? `温暖定格收尾：${beat1}`
+  // 补位的镜头描述只喂给生成，字幕只放客户自己写的句子：短创意不把「近景刻画细节：…」这类提示词打在画面上。
+  function writtenSubtitle(index: number): string {
+    return (sentences[index] ?? '').slice(0, 60)
+  }
   return {
     title,
     characterName: '主角定妆',
     characterPrompt: `围绕「${title}」设计的主角定妆照，服装与五官保持跨镜一致，自然电影光影`,
     sceneName: '主场景定妆',
     scenePrompt: `围绕「${title}」设计的核心环境空镜，统一色调与光线方向，层次分明`,
-    musicLabel: '轻盈电影氛围配乐 · 动态分镜配乐',
+    musicLabel: '配乐占位：轻盈电影氛围（未选音频）',
     shots: [
       {
         title: '镜头 1 · 建立全景',
@@ -276,7 +281,7 @@ function buildCustomShots(idea: string): {
         scene: '第一幕 · 开篇',
         actTitle: '第一幕 · 氛围建立',
         actionPrompt: `中近景柔和推镜，突出主体神态与细节：${beat2}`,
-        subtitle: beat2.slice(0, 60),
+        subtitle: writtenSubtitle(1),
         durationSeconds: 5,
         carryPreviousFrame: true,
       },
@@ -285,7 +290,7 @@ function buildCustomShots(idea: string): {
         scene: '第二幕 · 展开',
         actTitle: '第二幕 · 情绪收束',
         actionPrompt: `平滑跟拍镜头，承接上一镜尾帧继续推进：${beat3}`,
-        subtitle: beat3.slice(0, 60),
+        subtitle: writtenSubtitle(2),
         durationSeconds: 5,
         carryPreviousFrame: true,
       },
@@ -294,7 +299,7 @@ function buildCustomShots(idea: string): {
         scene: '第二幕 · 展开',
         actTitle: '第二幕 · 情绪收束',
         actionPrompt: `缓慢拉远定格，留出干净呼吸空间与光影余韵：${beat4}`,
-        subtitle: beat4.slice(0, 60),
+        subtitle: writtenSubtitle(3),
         durationSeconds: 5,
         carryPreviousFrame: true,
       },
@@ -331,6 +336,38 @@ function allocateId(base: string, taken: Set<string>): string {
   }
 }
 
+/**
+ * Whether the chosen video model takes a first and a last frame, so a shot can
+ * start on the previous shot's keyframe. Grok takes one picture only, and the
+ * run preflight refuses a second one; such shots start from their own keyframe.
+ */
+export function directorVideoModelTakesStartEndFrames(model: string): boolean {
+  try {
+    videoRequestParameters({ model, prompt: '首尾帧检查', seconds: '5', imageCount: 2 })
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * The shortest length the chosen video model accepts that is at least the
+ * shot's planned length. MiniMax takes 5 to 15 seconds only; a 4-second shot
+ * would be refused before it runs. Unknown models keep the planned length.
+ */
+export function directorShotSecondsForModel(model: string, plannedSeconds: number): number {
+  const planned = Math.min(15, Math.max(1, Math.round(plannedSeconds)))
+  for (let seconds = planned; seconds <= 15; seconds += 1) {
+    try {
+      videoRequestParameters({ model, prompt: '时长检查', seconds: String(seconds), imageCount: 1 })
+      return seconds
+    } catch {
+      // Try the next whole second.
+    }
+  }
+  return planned
+}
+
 function imageSizeForAspectRatio(aspectRatio: WorkflowSequenceAspectRatio): string {
   switch (aspectRatio) {
     case '9:16': return '720x1280'
@@ -356,6 +393,7 @@ export function buildDirectorStoryboardPlan(input: DirectorStoryboardInput): Dir
   const aspectRatio = input.aspectRatio ?? template?.aspectRatio ?? '16:9'
   const imageModel = input.imageModel?.trim() || defaultImageModel
   const videoModel = input.videoModel?.trim() || defaultVideoModel
+  const carriesPreviousFrame = directorVideoModelTakesStartEndFrames(videoModel)
   const imageSize = imageSizeForAspectRatio(aspectRatio)
   const originX = input.origin?.x ?? 80
   const originY = input.origin?.y ?? 80
@@ -467,6 +505,7 @@ export function buildDirectorStoryboardPlan(input: DirectorStoryboardInput): Dir
     const rowY = 60 + act.count * 205
     act.count += 1
 
+    const shotSeconds = directorShotSecondsForModel(videoModel, shot.durationSeconds)
     const shotNodeId = allocateId(`dir-shot-${shotIndex + 1}`, takenIds)
     const frameNodeId = allocateId(`dir-frame-${shotIndex + 1}`, takenIds)
     const videoNodeId = allocateId(`dir-video-${shotIndex + 1}`, takenIds)
@@ -515,7 +554,7 @@ export function buildDirectorStoryboardPlan(input: DirectorStoryboardInput): Dir
         data: {
           prompt: shot.actionPrompt,
           model: videoModel,
-          seconds: String(Math.min(15, Math.max(1, Math.round(shot.durationSeconds)))),
+          seconds: String(shotSeconds),
           size: imageSize,
           status: 'idle',
           settings: { title: `${shot.title} · 视频` },
@@ -550,17 +589,14 @@ export function buildDirectorStoryboardPlan(input: DirectorStoryboardInput): Dir
         target: frameNodeId,
         targetHandle: 'in:text',
       },
-      {
-        id: allocateId(`dir-edge-frame-video-${shotIndex + 1}`, takenIds),
-        source: frameNodeId,
-        sourceHandle: 'out:image',
-        target: videoNodeId,
-        targetHandle: 'in:images',
-      },
     )
 
-    // Optional start/end frame continuity link to the previous shot's keyframe.
-    if (shot.carryPreviousFrame && previousImageNodeId) {
+    // Start/end frame continuity: the video's pictures go in connection order,
+    // so the previous keyframe is connected first (start frame) and this
+    // shot's keyframe second (end frame). Each shot then ends where the next
+    // one starts. Connected the other way round, every shot played backwards
+    // into the previous one.
+    if (shot.carryPreviousFrame && previousImageNodeId && carriesPreviousFrame) {
       edges.push({
         id: allocateId(`dir-edge-continuity-${shotIndex + 1}`, takenIds),
         source: previousImageNodeId,
@@ -569,6 +605,13 @@ export function buildDirectorStoryboardPlan(input: DirectorStoryboardInput): Dir
         targetHandle: 'in:images',
       })
     }
+    edges.push({
+      id: allocateId(`dir-edge-frame-video-${shotIndex + 1}`, takenIds),
+      source: frameNodeId,
+      sourceHandle: 'out:image',
+      target: videoNodeId,
+      targetHandle: 'in:images',
+    })
     previousImageNodeId = frameNodeId
 
     const clipId = allocateId(`animatic-clip-${shotIndex + 1}`, takenIds)
@@ -579,10 +622,10 @@ export function buildDirectorStoryboardPlan(input: DirectorStoryboardInput): Dir
       mediaKind: 'video',
       label: shot.title,
       startSeconds: cursorSeconds,
-      durationSeconds: shot.durationSeconds,
-      sourceDurationSeconds: shot.durationSeconds,
+      durationSeconds: shotSeconds,
+      sourceDurationSeconds: shotSeconds,
       trimInSeconds: 0,
-      trimOutSeconds: shot.durationSeconds,
+      trimOutSeconds: shotSeconds,
       linkMode: 'slot-preserving',
       gain: 1,
       muted: false,
@@ -591,16 +634,18 @@ export function buildDirectorStoryboardPlan(input: DirectorStoryboardInput): Dir
         : { kind: 'cut', durationSeconds: 0 },
     })
 
-    subtitles.push({
-      id: allocateId(`animatic-sub-${shotIndex + 1}`, takenIds),
-      clipId,
-      text: shot.subtitle,
-      startSeconds: cursorSeconds,
-      durationSeconds: shot.durationSeconds,
-      position: aspectRatio === '9:16' ? 'center' : 'bottom',
-      size: 'md',
-    })
-    cursorSeconds += shot.durationSeconds
+    if (shot.subtitle) {
+      subtitles.push({
+        id: allocateId(`animatic-sub-${shotIndex + 1}`, takenIds),
+        clipId,
+        text: shot.subtitle,
+        startSeconds: cursorSeconds,
+        durationSeconds: shotSeconds,
+        position: aspectRatio === '9:16' ? 'center' : 'bottom',
+        size: 'md',
+      })
+    }
+    cursorSeconds += shotSeconds
   })
 
   const audioClips: PersistedTimelineAudioClip[] = cursorSeconds > 0

@@ -13,7 +13,7 @@ import { tools } from '../../registry/tools'
 import { codexNeedsRepair, connectionReady, sourceFor } from './model'
 import { userFacingErrorMessage } from '../../business-common'
 import { certificateBlockedFailures, networkBlockedFailures } from './online-resync'
-import { keySyncFailureText } from './key-sync-failure'
+import { isKeyExpiryConfirmationFailure, keySyncFailureText } from './key-sync-failure'
 import { relayProviderBaseUrls, relaySiteEndpointIdForBaseUrl } from '../../../../electron/relay-sites'
 import { activeProviderIds, isActiveProviderId, type ActiveProviderId } from '../../../../electron/catalog'
 import {
@@ -173,6 +173,11 @@ export interface AccountBootstrapResult {
    * （bootstrapOnlyFollowedRoute），运行日志照记。缺省 = 这一轮没改线路。
    */
   routeFollowed?: ActiveProviderId[]
+  /**
+   * 撤销的那把已过有效期、停着等客户确认才换的工具（KEY-04）：首页据此给「前往确认」，密钥页据此给「确认更换」。
+   * 缺省 = 没有。
+   */
+  expiryConfirmations?: ActiveProviderId[]
   /**
    * 星芒画图没装进工具、只因为这台电脑没有 Node.js 时主进程给的那句。不放进 warnings：说不说要跟着
    * 首页运行环境卡对 Node.js 的说法走（Home 的 homeBootstrapWarnings）。缺省 = 没这回事。
@@ -509,6 +514,8 @@ export async function bootstrapAccountTools(
   mode: AccountBootstrapMode = 'login',
   onlyProviders?: readonly ProviderId[],
   storage: SourceMarkerStorage | null = getSourceMarkerStorage(),
+  /** 密钥页的「确认更换」（KEY-04）：只在点名重写一个工具时才带给主进程。缺省 = 不确认。 */
+  confirmExpiredReplacement = false,
 ): Promise<AccountBootstrapResult> {
   const expectedSiteId = await assertAccount(api, expectedUserId)
   // Key sync may issue server tokens and update the bundled Skill. If the
@@ -570,6 +577,7 @@ export async function bootstrapAccountTools(
       // 被改动过的配置在主进程那一侧也受「来源未确认就不自动改写」拦着，
       // 用户点名的这一次要说清楚是他自己要求的，才能穿过那道闸。
       ...(mode === 'rewrite' ? { intent: 'explicit' as const } : {}),
+      ...(mode === 'rewrite' && confirmExpiredReplacement ? { confirmExpiredReplacement: true as const } : {}),
       ...keepKeys,
     })
   }
@@ -645,13 +653,18 @@ export async function bootstrapAccountTools(
   // 只看「这次为什么没写成」的那几条：syncError（整次同步都没发出去）、逐个工具的
   // Key 签发失败、逐个工具的配置失败。加密缓存警告、来源标记警告和图片技能提示
   // 不在其列——它们换个网络也一样，拿来当断网证据会让补跑白跑。
+  // 没装的工具也不算（S2）：它签不下 Key 跟这次补不补得上已装的那几个无关。它那条要是网络以外的原因，
+  // 会让已装工具的断网失败等不来联网补写；要是网络原因，已装的都写好了还会白白再补一轮。
   const failureSignals = [
     ...(syncError ? [syncError] : []),
-    ...syncFailed.map((entry) => entry.message),
+    ...syncFailed.filter((entry) => !notInstalled.has(entry.provider)).map((entry) => entry.message),
     ...failed.map((entry) => entry.message),
   ]
 
   const repairedShadowed = configured.filter((provider) => plan.shadowRepairs?.includes(provider))
+  // 写配置那一步停下的，和签 Key 那一步停下、这一轮没轮到写的（已连好的工具），都算。
+  const expiryConfirmations = activeProviderIds.filter((provider) => !configured.includes(provider) && !notInstalled.has(provider)
+    && [...failed, ...syncFailed].some((entry) => entry.provider === provider && isKeyExpiryConfirmationFailure(entry.message)))
   const keyChangeFailed = [
     ...failed.filter((entry) => keyChanges.includes(entry.provider)),
     // 已连好、这一轮却签不出新 Key 的：缓存里没有能接着用的那把才会去签（换了分组、缓存丢了），配置里还是旧那把。
@@ -673,6 +686,7 @@ export async function bootstrapAccountTools(
       : {}),
     ...(keyChangeFailed.length ? { keyChangeFailed } : {}),
     ...(followed.length ? { routeFollowed: followed } : {}),
+    ...(expiryConfirmations.length ? { expiryConfirmations } : {}),
     ...(synchronized?.imageMcpWarning && synchronized.imageMcpNeedsNode
       ? { drawingNeedsNode: synchronized.imageMcpWarning }
       : {}),

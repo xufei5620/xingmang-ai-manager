@@ -42,6 +42,8 @@ const heldCancelActions: Array<() => void> = []
 const library = new Map<string, ArrayBuffer>()
 // 「AI 生成图片」发出去、还没回的画图请求。
 const drawings = new Map<string, { input: AiChatImageInput, resolve: (assets: AiChatAsset[]) => void, reject: (reason: Error) => void }>()
+// 「重新下载」发出去、还没回的（按画图时的请求号记）。
+const redownloads = new Map<string, { resolve: (assets: AiChatAsset[]) => void, reject: (reason: Error) => void }>()
 let exported: ArrayBuffer | null = null
 let assetCounter = 0
 let folderOpens = true
@@ -169,6 +171,7 @@ const bridge: VideoStudioBridge & VideoStudioPriceBridge & VideoStudioLibraryBri
     return picked.map((assetId) => ({ assetId, localUrl: `xingmang-asset://image/${assetId}`, mimeType: 'image/png' as const, fileName: `${assetId}.png` }))
   },
   generateAiImage: (input) => { record('image', input); return new Promise((resolve, reject) => { drawings.set(input.requestId, { input, resolve, reject }) }) },
+  retryAiImageDownload: (requestId) => { record('redownload', requestId); return new Promise((resolve, reject) => { redownloads.set(requestId, { resolve, reject }) }) },
   cancelAiChat: async (requestId) => {
     record('cancel-image', requestId)
     const drawing = drawings.get(requestId)
@@ -243,6 +246,9 @@ declare global {
       pendingDrawings(): Array<{ requestId: string, prompt: string, size?: string, model: string }>
       finishDrawing(requestId: string, assetId: string): void
       failDrawing(requestId: string, message: string): void
+      /** 「重新下载」交回这张图；message 是没下成时主进程那句。 */
+      finishRedownload(requestId: string, assetId: string): void
+      failRedownload(requestId: string, message: string): void
       /** 重启、退出前主进程会点名的那几样，和换账号、退出登录前要不要问一句（画分镜图时都要）。 */
       askFirst(): { restartWork: string[], imageWork: boolean }
       balance(): number | null
@@ -299,6 +305,16 @@ window.videoStudioPage = {
     drawings.delete(requestId)
     drawing?.reject(new Error(`Error invoking remote method 'chat:generate-image': Error: ${message}`))
   },
+  finishRedownload: (requestId, assetId) => {
+    const redownload = redownloads.get(requestId)
+    redownloads.delete(requestId)
+    redownload?.resolve([{ assetId, localUrl: `xingmang-asset://image/${assetId}`, mimeType: 'image/png', fileName: `${assetId}.png` }])
+  },
+  failRedownload: (requestId, message) => {
+    const redownload = redownloads.get(requestId)
+    redownloads.delete(requestId)
+    redownload?.reject(new Error(`Error invoking remote method 'chat:retry-image-download': Error: ${message}`))
+  },
   askFirst: () => ({ restartWork: activeRestartWork(), imageWork: chatImageWorkActive() }),
   balance: () => balanceStore?.getSnapshot().balance?.displayAmount ?? null,
   films: () => host.library?.items.map((item) => ({ id: item.id, name: videoStudioItemName(item), progress: videoStudioDraftProgress(item.project), open: item.id === host.session?.openId, busy: host.session?.isBusy(item.id) ?? false })) ?? [],
@@ -315,7 +331,7 @@ window.videoStudioPage = {
 
 // 页面最近一次渲染拿到的那两样，给上面那几个测试用的入口用。
 const host: { library?: VideoStudioLibrary, session?: VideoStudioSession } = {}
-const emptySource: VideoStudioSource = { read: () => createVideoStudioProject(), write: () => undefined, warning: '' }
+const emptySource: VideoStudioSource = { read: () => createVideoStudioProject(), write: () => undefined, save: async () => true, warning: '' }
 
 const access = query.get('access') === 'guest' ? 'guest' : query.get('access') === 'unsupported' ? 'unsupported' : 'ready'
 

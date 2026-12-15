@@ -54,6 +54,11 @@ export interface RealmAccountServiceOptions {
   startupRetryDelayMs?: number
   onChanged?(siteId: RealmAccountSiteId, session: RealmAccountSessionState): void
   /**
+   * 一次登录、切换、退出、恢复做完了，成没成都叫（在 onChanged 之后，这时已经不忙了）。quiesce 叫停的东西
+   * 账号最后没换成时据此接着做（付款窗口，payment-window.ts 的 resume）。说「忙」被拒的那次没有 quiesce，也不叫。
+   */
+  onTransitionSettled?(): void
+  /**
    * 这套包只认哪一种账号（package-site.ts 的 accountSiteFor）：另一种账号不登录、不恢复、不切换，
    * 保存的账号列表里也不出现。缺省 = 两种都认（旧行为）。
    */
@@ -316,6 +321,8 @@ export function createRealmAccountService(options: RealmAccountServiceOptions): 
       busy = false
       quiescing = false
       if (notifyPending) { notifyPending = false; changed() }
+      // Same as changed(): a host callback cannot undo or fail the transition that already ended.
+      try { options.onTransitionSettled?.() } catch { /* the transition result stands */ }
     }
   }
   async function promote(handle: RuntimeHandle, expected?: RealmSavedAccount, identifier?: string, fresh = false): Promise<void> {

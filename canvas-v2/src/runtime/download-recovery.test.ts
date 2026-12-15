@@ -3,6 +3,7 @@ import type { CanvasRunRecord } from '../host'
 import {
   downloadRecoveryAfterFailure,
   downloadRetryErrorResult,
+  parseRunDownloadHeldEvent,
   readDownloadRetryResult,
   singleNodeRunRecord,
   withRunDownloadRecoveries,
@@ -42,6 +43,25 @@ describe('canvas download recovery', () => {
     expect(withRunDownloadRecoveries(empty, run('run-1'), new Set(['prompt', 'after']))).toBe(empty)
     expect(withRunDownloadRecoveries(empty, run('run-1', {}, { recoverableDownload: undefined }), everyNode)).toBe(empty)
     expect(withRunDownloadRecoveries(empty, run('run-1', {}, { state: 'succeeded' }), everyNode)).toBe(empty)
+  })
+
+  // 桌面复查第 4 块 C4-28：停止后宿主接着收的那张没下下来，停止的节点也放「重新下载」。
+  it('offers 重新下载 on a stopped node the host marked after its picture did not download', () => {
+    const empty = new Map<string, CanvasDownloadRecovery>()
+    const stopped = run('run-1', { status: 'cancelled' }, { state: 'cancelled' })
+    expect([...withRunDownloadRecoveries(empty, stopped, everyNode)]).toEqual([['image', { runId: 'run-1', offered: true }]])
+    expect(withRunDownloadRecoveries(empty, run('run-1', { status: 'cancelled' }, { state: 'cancelled', recoverableDownload: undefined }), everyNode)).toBe(empty)
+    expect(withRunDownloadRecoveries(empty, run('run-1', {}, { state: 'skipped' }), everyNode)).toBe(empty)
+  })
+
+  it('reads the host notice of a stopped picture to download again only when it has that shape', () => {
+    const event = { version: 1, type: 'run-download-held', runId: 'run-1', graphRevision: 'revision-1', sequence: 13, at, nodeId: 'image' }
+    expect(parseRunDownloadHeldEvent(event)).toEqual({ runId: 'run-1', nodeId: 'image' })
+    expect(parseRunDownloadHeldEvent({ ...event, type: 'run-charge' })).toBeNull()
+    expect(parseRunDownloadHeldEvent({ ...event, version: 2 })).toBeNull()
+    expect(parseRunDownloadHeldEvent({ ...event, nodeId: '' })).toBeNull()
+    expect(parseRunDownloadHeldEvent({ ...event, runId: 'r'.repeat(257) })).toBeNull()
+    expect(parseRunDownloadHeldEvent(null)).toBeNull()
   })
 
   it('keeps what the same run already says and starts over for another run of the node', () => {

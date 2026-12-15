@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs/promises'
 import path from 'node:path'
-import { before, after, test } from 'node:test'
+import { before, after } from 'node:test'
+// Windows CI deals this file's tests across runners; see e2e/shard-tests.mjs.
+import { test } from './shard-tests.mjs'
 import { expect } from '@playwright/test'
 import { openFixturePage } from './fixture-readiness.mjs'
 import { actionTimeoutMs, createBrowserFixture, navigationTimeoutMs } from './harness.mjs'
@@ -637,6 +639,35 @@ test('account lists that could not be read say so with the reason and read again
       await page.close()
     }
   }
+})
+
+// M5：星芒账号没填起止时间时，调用明细跟着上面「24 小时 / 7 天 / 30 天」查。只按模型筛、或点「重置筛选」，
+// 框里空着的两格不能把这段时间抹掉，不然查的是服务端默认的那一段，跟上面的看板对不上。
+test('filtering usage by model or resetting keeps the chosen time range', async () => {
+  const page = await fixture('page=account&system=1&taskTransition=1')
+  try {
+    await page.getByRole('tab', { name: '用量账单', exact: true }).click()
+    const usage = page.getByTestId('account-usage-section')
+    await usage.getByTestId('account-filters-toggle').click()
+    const usageQueries = async () => (await calls(page)).filter((call) => call.name === 'query-usage').map((call) => call.args)
+    // 「7 天」从 6 天前的本地零点算到读的这一刻：开头那一刻每次都一样，结尾跟着读的时候走。
+    const first = (await usageQueries()).at(-1)
+    assert.equal(typeof first.startTimestamp, 'number')
+    const ranged = (query) => query.startTimestamp === first.startTimestamp && typeof query.endTimestamp === 'number'
+    const before = (await usageQueries()).length
+    await usage.getByLabel('模型名称', { exact: true }).fill('gpt-fixture')
+    await usage.getByRole('button', { name: '查询', exact: true }).click()
+    await page.waitForFunction((count) => JSON.parse(document.documentElement.dataset.calls || '[]').filter((call) => call.name === 'query-usage').length > count, before)
+    const filtered = (await usageQueries()).at(-1)
+    assert.equal(filtered.modelName, 'gpt-fixture')
+    assert.ok(ranged(filtered), 'a model filter keeps the 7-day range')
+    const applied = (await usageQueries()).length
+    await usage.getByRole('button', { name: '重置筛选', exact: true }).click()
+    await page.waitForFunction((count) => JSON.parse(document.documentElement.dataset.calls || '[]').filter((call) => call.name === 'query-usage').length > count, applied)
+    const reset = (await usageQueries()).at(-1)
+    assert.equal(reset.modelName, undefined)
+    assert.ok(ranged(reset), 'resetting goes back to the 7-day range')
+  } finally { await page.close() }
 })
 
 test('the usage and task filters fold behind one button on the toolbar and count what was applied', async () => {
@@ -1328,6 +1359,38 @@ test('a failed key replacement after revoking says what to press and retries on 
   } finally { await page.close() }
 })
 
+// KEY-04（「到期确认改」）：在用的那把已过有效期，撤销后不悄悄换成不设有效期的，等客户点「确认更换」。
+test('revoking a tool key that had already expired waits for the customer to confirm before replacing it', async () => {
+  const page = await fixture('page=account&keyInUse=1&replaceExpired=1')
+  try {
+    const dialog = await revokeTestKey(page)
+    assert.match(await dialog.innerText(), /Claude Code 正在使用该密钥，且该密钥已过有效期。撤销后需要您确认，才会更换为不设有效期的新密钥。/)
+    assert.doesNotMatch(await dialog.innerText(), /将立即写入新密钥/)
+    await dialog.getByRole('button', { name: '撤销', exact: true }).click()
+    const notice = page.getByTestId('account-key-expiry-confirm-claude')
+    await notice.getByText('Claude Code 暂时无法使用', { exact: true }).waitFor()
+    await notice.getByText('原密钥已过有效期，本次未自动更换。确认后将更换为新密钥：沿用原有额度上限，不设有效期。', { exact: true }).waitFor()
+    await waitForToast(page, '已撤销「Test key」')
+    assert.equal(await page.getByTestId('account-key-replace-retry').count(), 0)
+    await page.getByTestId('account-key-expiry-confirm-claude-button').filter({ hasText: '确认更换' }).click()
+    await waitForToast(page, 'Claude Code 已更换为新密钥')
+    assert.equal(await notice.count(), 0)
+    assert.deepEqual((await calls(page)).filter((call) => call.name === 'rewriteKey').map((call) => call.args), ['claude', ['claude', 'confirm']])
+  } finally { await page.close() }
+})
+
+test('the keys page offers the expiry confirmation the home page sent the customer to', async () => {
+  const page = await fixture('page=account&keyInUse=1&replaceExpired=1&expiredKeyTools=1')
+  try {
+    await page.getByRole('tab', { name: '密钥管理', exact: true }).click()
+    const notice = page.getByTestId('account-key-expiry-confirm-claude')
+    await notice.getByText('原密钥已过有效期，本次未自动更换。确认后将更换为新密钥：沿用原有额度上限，不设有效期。', { exact: true }).waitFor()
+    await page.getByTestId('account-key-expiry-confirm-claude-button').click()
+    await waitForToast(page, 'Claude Code 已更换为新密钥')
+    assert.deepEqual((await calls(page)).filter((call) => call.name === 'rewriteKey').map((call) => call.args), [['claude', 'confirm']])
+  } finally { await page.close() }
+})
+
 test('revoking a key a hand-configured tool is using never claims a fresh key and points at its settings', async () => {
   const page = await fixture('page=account&keyInUse=1&replaceSkipped=1')
   try {
@@ -1694,6 +1757,31 @@ test('settings failure restores the persisted control and never announces succes
   }
 })
 
+// #2375 B22（yoyo 12-14「记录短提示」）：有记录没读出来时只说一句、给「重新读取」，读全了就不说。
+test('the records page says some records could not be read and reads them again on request', async () => {
+  const normal = await fixture('page=sessions')
+  try {
+    await normal.getByTestId('sessions-row-codex:session-1').waitFor()
+    assert.equal(await normal.getByTestId('sessions-read-failed').count(), 0)
+  } finally {
+    await normal.close()
+  }
+  const page = await fixture('page=sessions&sessionsReadFailed=1')
+  try {
+    const notice = page.getByTestId('sessions-read-failed')
+    await notice.waitFor()
+    assert.equal(await notice.locator('strong').innerText(), '部分记录未能读取')
+    // 读到的照常列出来。
+    await page.getByTestId('sessions-row-codex:session-1').waitFor()
+    const retry = page.getByTestId('sessions-read-failed-retry')
+    assert.equal(await retry.innerText(), '重新读取')
+    await retry.click()
+    await notice.waitFor({ state: 'detached' })
+  } finally {
+    await page.close()
+  }
+})
+
 test('session detail shows transcript and archives the native id after a user action', async () => {
   const page = await fixture('page=sessions')
   try {
@@ -2028,9 +2116,9 @@ test('a recommended Claude plugin lists both commands, says which version lands 
     // 官方市场装到的是它当下那一份，钉不住版本这件事要在点「安装」之前说出来。
     await dialog.getByText(/将安装官方市场的当前版本/).waitFor()
     await dialog.getByText(/第三方软件/).first().waitFor()
-    // 插件各家格式不通用：另两家灰着说为什么。
+    // 插件格式因工具而异：另两家灰着说为什么。
     await expect(dialog.getByTestId('hub-install-tools-codex')).toBeDisabled()
-    await expect(dialog.getByTestId('hub-install-tools-codex')).toContainText('插件各家格式不通用，这一条只有 Claude 版')
+    await expect(dialog.getByTestId('hub-install-tools-codex')).toContainText('插件格式因工具而异，此项仅提供 Claude 版本')
     assert.equal((await callsNamed(page, 'extension')).length, 0)
     await dialog.getByTestId('hub-install-submit').click()
     await dialog.getByText('扩展操作失败，已有配置保留').first().waitFor()
@@ -2272,7 +2360,7 @@ test('removing a connection from one tool says which tool it leaves and that the
     await custom.getByTestId('hub-where-claude').getByRole('button', { name: '测试连接 更多操作', exact: true }).click()
     await page.getByRole('menuitem', { name: '从 Claude Code 移除…', exact: true }).click()
     await page.getByRole('dialog', { name: '从 Claude Code 移除「测试连接」？', exact: true })
-      .getByText('其他工具里的不受影响。自己加的要重新填一遍。', { exact: true }).waitFor()
+      .getByText('其他工具中的不受影响。自定义连接如需使用，需重新填写。', { exact: true }).waitFor()
   } finally {
     await page.close()
   }
@@ -2327,6 +2415,35 @@ test('removing a custom plugin market asks first and only removes it after confi
   }
 })
 
+// 0.2.27 发版前复查 C4-14（yoyo 12-14「第四块字全按推荐」）：插件市场只加给 Codex CLI。筛到 Claude、Grok 时这一项灰着，
+// 表单标题写明给谁加；加好后筛选换到 GPT，不再在 Claude 的列表里报「已添加」却看不到变化。
+test('a plugin market goes to the Codex CLI only: other filters grey it out and adding one turns the filter to GPT', async () => {
+  const page = await fixture(`${hubAllTools}&customMarket`)
+  try {
+    await hubCatalogReady(page)
+    for (const [tool, name] of [['claude', 'Claude'], ['grok', 'Grok']]) {
+      await page.getByTestId('hub-filter').click()
+      await page.getByTestId(`hub-filter-${tool}`).click()
+      await expect(page.getByTestId('hub-filter')).toHaveText(`装到：${name}`)
+      await page.getByTestId('hub-add').click()
+      await expect(page.getByTestId('hub-add-market')).toBeDisabled()
+      await page.keyboard.press('Escape')
+    }
+    await page.getByTestId('hub-filter').click()
+    await page.getByTestId('hub-filter-all').click()
+    await openHubAdd(page, 'market')
+    const form = page.getByRole('dialog', { name: '给 Codex CLI 添加插件市场', exact: true })
+    await form.getByTestId('plugins-source').fill('owner/market')
+    await form.getByTestId('plugins-form-submit').click()
+    await form.waitFor({ state: 'detached' })
+    await waitForToast(page, '已添加，列表已更新')
+    assert.deepEqual((await callsNamed(page, 'add-marketplace')).map((call) => call.args), [{ source: 'owner/market' }])
+    await expect(page.getByTestId('hub-filter')).toHaveText('装到：GPT')
+  } finally {
+    await page.close()
+  }
+})
+
 test('a custom connection checks its name first and then goes to every tool picked', async () => {
   const page = await fixture('page=extensions&installedProviders=claude,codex&extensionOk')
   try {
@@ -2337,7 +2454,7 @@ test('a custom connection checks its name first and then goes to every tool pick
     await page.getByTestId('mcp-source').fill('npx')
     await page.getByTestId('mcp-name').fill('我的数据库')
     await submit.click()
-    await dialog.getByText('名称只能用字母、数字和 - _，最多 40 位', { exact: true }).waitFor()
+    await dialog.getByText('名称仅限英文字母、数字、短横线和下划线，最多 40 个字符', { exact: true }).waitFor()
     await page.getByTestId('mcp-name').fill('test-extension')
     await submit.click()
     await dialog.getByText('已存在名为「test-extension」的连接，请更换名称', { exact: true }).waitFor()
@@ -2400,6 +2517,62 @@ test('a whole command line in the launch box goes to the tool as the program and
   }
 })
 
+// 0.2.27 发版前复查 C4-46「连接表单书面」（yoyo 12-14「这些都要放进0.2.27」）：表单里的例子和提示用书面说法；
+// 「登录信息的名称」填了 Codex 不收的写法，在表单里就挡住，不再交给工具后报「Bearer Token 环境变量名无效」。
+test('the custom connection form uses formal examples and stops a login name Codex would refuse', async () => {
+  const page = await fixture('page=extensions&installedProviders=claude,codex&extensionOk')
+  try {
+    await hubCatalogReady(page)
+    await openHubAdd(page, 'mcp')
+    const dialog = page.getByRole('dialog', { name: '自定义连接', exact: true })
+    assert.equal(await dialog.getByTestId('mcp-name').getAttribute('placeholder'), '例如：my-database')
+    await dialog.getByText('仅限英文字母、数字、短横线（-）和下划线（_）', { exact: true }).waitFor()
+    assert.equal(await dialog.getByTestId('mcp-source').getAttribute('placeholder'), '例如：提供方说明中的启动命令')
+    await dialog.getByRole('button', { name: '网络服务', exact: true }).click()
+    await dialog.getByTestId('mcp-name').fill('docs')
+    await dialog.getByTestId('mcp-source').fill('https://docs.example.test/mcp')
+    await dialog.getByTestId('mcp-form-tools-codex').click()
+    await dialog.getByText('高级认证设置', { exact: true }).click()
+    await dialog.getByLabel('登录信息的名称', { exact: true }).fill('我的密钥')
+    await dialog.getByTestId('mcp-form-submit').click()
+    await dialog.getByText('登录信息的名称仅限英文字母、数字和下划线，且不能以数字开头', { exact: true }).waitFor()
+    assert.deepEqual(await callsNamed(page, 'extension'), [])
+    assert.deepEqual(await callsNamed(page, 'add-mcp'), [])
+  } finally {
+    await page.close()
+  }
+})
+
+// #2375 R7「认证分开加」（yoyo 12-15）：高级认证设置只交给 Codex CLI，同时勾了别的工具先拦下，别让那几家加上一条没有登录信息的连接。
+test('a custom connection with Codex-only login details is not added to other tools at the same time', async () => {
+  const page = await fixture('page=extensions&installedProviders=claude,codex&extensionOk')
+  try {
+    await hubCatalogReady(page)
+    await openHubAdd(page, 'mcp')
+    const dialog = page.getByRole('dialog', { name: '自定义连接', exact: true })
+    await dialog.getByRole('button', { name: '网络服务', exact: true }).click()
+    await dialog.getByTestId('mcp-name').fill('docs')
+    await dialog.getByTestId('mcp-source').fill('https://docs.example.test/mcp')
+    await dialog.getByTestId('mcp-form-tools-codex').click()
+    await dialog.getByText('高级认证设置', { exact: true }).click()
+    await dialog.getByLabel('登录信息的名称', { exact: true }).fill('DOCS_TOKEN')
+    await dialog.getByTestId('mcp-form-submit').click()
+    await dialog.getByText('高级认证设置仅适用于 Codex CLI。如需添加到 Claude Code，请取消勾选后单独添加，并按提供方说明填写请求头。', { exact: true }).waitFor()
+    assert.deepEqual(await callsNamed(page, 'extension'), [])
+    assert.deepEqual(await callsNamed(page, 'add-mcp'), [])
+
+    await dialog.getByTestId('mcp-form-tools-claude').click()
+    await dialog.getByTestId('mcp-form-submit').click()
+    await page.getByText('已添加「docs」，给 Codex CLI 使用，下次打开工具时生效', { exact: true }).waitFor()
+    assert.deepEqual(await callsNamed(page, 'extension'), [])
+    assert.deepEqual((await callsNamed(page, 'add-mcp')).map((call) => call.args), [
+      { name: 'docs', type: 'http', url: 'https://docs.example.test/mcp', bearerTokenEnvVar: 'DOCS_TOKEN' },
+    ])
+  } finally {
+    await page.close()
+  }
+})
+
 // 同类对比第 1 条：提供方给的一整段配置直接粘贴，替他填好表单；带密钥的网络服务连请求头一起给到每个勾上的工具。
 test('a pasted provider config fills the custom connection and carries its headers to every tool', async () => {
   const page = await fixture('page=extensions&installedProviders=claude,codex&extensionOk')
@@ -2446,6 +2619,72 @@ test('a pasted provider config fills the custom connection and carries its heade
   }
 })
 
+// #2375 B20（yoyo 12-15 回「全部按照推荐」）：粘贴的一段里有几条，先选带登录信息的、再改选不带的，
+// 上一条的登录信息不能跟着写进这一条。
+test('switching to another pasted connection drops the login details the previous one brought', async () => {
+  const page = await fixture('page=extensions&installedProviders=claude,codex&extensionOk')
+  try {
+    await hubCatalogReady(page)
+    await openHubAdd(page, 'mcp')
+    const dialog = page.getByRole('dialog', { name: '自定义连接', exact: true })
+    await dialog.getByTestId('mcp-form-tools-codex').click()
+    await dialog.getByTestId('mcp-paste').fill([
+      '[mcp_servers.docs]', 'url = "https://docs.example.test/mcp"', 'bearer_token_env_var = "DOCS_TOKEN"', '',
+      '[mcp_servers.plain]', 'url = "https://plain.example.test/mcp"', '',
+    ].join('\n'))
+    await dialog.getByText('已识别：网络服务「docs」', { exact: true }).waitFor()
+    await dialog.getByText('高级认证设置', { exact: true }).click()
+    const login = dialog.getByLabel('登录信息的名称', { exact: true })
+    assert.equal(await login.inputValue(), 'DOCS_TOKEN')
+    await dialog.getByTestId('mcp-paste-choice').selectOption('1')
+    await dialog.getByText('已识别：网络服务「plain」', { exact: true }).waitFor()
+    assert.equal(await login.inputValue(), '')
+    await dialog.getByTestId('mcp-form-submit').click()
+    await page.getByText('已添加「plain」，给 Claude Code、Codex CLI 使用，下次打开工具时生效', { exact: true }).waitFor()
+    assert.deepEqual((await callsNamed(page, 'add-mcp')).map((call) => call.args), [
+      { name: 'plain', type: 'http', url: 'https://plain.example.test/mcp' },
+    ])
+  } finally {
+    await page.close()
+  }
+})
+
+// #2375 R6：改选到一条加不了的（旧版 SSE），或者换成一段认不出的，上一条填进去的撤掉，点「添加」不会把上一条加进去。
+test('switching to a pasted connection that cannot be added clears what the previous one filled in', async () => {
+  const page = await fixture('page=extensions&installedProviders=claude,codex&extensionOk')
+  try {
+    await hubCatalogReady(page)
+    await openHubAdd(page, 'mcp')
+    const dialog = page.getByRole('dialog', { name: '自定义连接', exact: true })
+    const paste = dialog.getByTestId('mcp-paste')
+    await paste.fill(JSON.stringify({
+      mcpServers: {
+        docs: { type: 'http', url: 'https://docs.example.test/mcp', headers: { Authorization: 'Bearer sk-docs' } },
+        legacy: { type: 'sse', url: 'https://legacy.example.test/sse' },
+      },
+    }))
+    await dialog.getByText('已识别：网络服务「docs」', { exact: true }).waitFor()
+    await dialog.getByTestId('mcp-paste-choice').selectOption('1')
+    await dialog.getByText('「legacy」无法添加', { exact: true }).waitFor()
+    assert.equal(await dialog.getByTestId('mcp-name').inputValue(), '')
+    assert.equal(await dialog.getByTestId('mcp-source').inputValue(), '')
+    assert.equal(await dialog.getByTestId('mcp-headers').inputValue(), '')
+    await dialog.getByTestId('mcp-form-submit').click()
+    await dialog.getByText('请为此连接命名', { exact: true }).waitFor()
+
+    await dialog.getByTestId('mcp-paste-choice').selectOption('0')
+    assert.equal(await dialog.getByTestId('mcp-source').inputValue(), 'https://docs.example.test/mcp')
+    await paste.fill('随便写的一句话')
+    await dialog.getByTestId('mcp-paste-result').getByText('无法识别此配置', { exact: true }).waitFor()
+    assert.equal(await dialog.getByTestId('mcp-name').inputValue(), '')
+    assert.equal(await dialog.getByTestId('mcp-source').inputValue(), '')
+    assert.equal((await callsNamed(page, 'extension')).length, 0)
+    assert.equal((await callsNamed(page, 'add-mcp')).length, 0)
+  } finally {
+    await page.close()
+  }
+})
+
 test('a custom connection leaves alone a same-named one another picked tool already has', async () => {
   const page = await fixture('page=extensions&installedProviders=claude,codex&extensionOk&codexMcp=github')
   try {
@@ -2457,6 +2696,26 @@ test('a custom connection leaves alone a same-named one another picked tool alre
     await dialog.getByTestId('mcp-form-tools-codex').click()
     await dialog.getByTestId('mcp-form-submit').click()
     await dialog.getByText('Codex CLI 中已存在名为「github」的连接，为保留原连接，本次未添加。请更换名称，或取消勾选 Codex CLI。', { exact: true }).waitFor()
+    assert.equal((await callsNamed(page, 'extension')).length, 0)
+    assert.equal((await callsNamed(page, 'add-mcp')).length, 0)
+  } finally {
+    await page.close()
+  }
+})
+
+// #2375 B21「连接读不到不加」（yoyo 12-15 回「全部按照推荐」）：勾上的工具里有一个的连接列表没读全，整个不加，
+// 免得把读不到的那条同名连接换掉。
+test('a custom connection is not added while a picked tool could not read its connection list', async () => {
+  const page = await fixture('page=extensions&installedProviders=claude,codex&extensionOk&claudeMcpUnread')
+  try {
+    await hubCatalogReady(page)
+    await openHubAdd(page, 'mcp')
+    const dialog = page.getByRole('dialog', { name: '自定义连接', exact: true })
+    await dialog.getByTestId('mcp-name').fill('my-db')
+    await dialog.getByTestId('mcp-source').fill('npx')
+    await dialog.getByTestId('mcp-form-tools-codex').click()
+    await dialog.getByTestId('mcp-form-submit').click()
+    await dialog.getByText('Claude Code 的连接列表未能完整读取，本次未添加。请重新加载后重试。', { exact: true }).waitFor()
     assert.equal((await callsNamed(page, 'extension')).length, 0)
     assert.equal((await callsNamed(page, 'add-mcp')).length, 0)
   } finally {
@@ -3351,6 +3610,58 @@ test('a purchase dialog left open follows a reread plan list instead of charging
   }
 })
 
+// 余额不够买套餐时那句「可先充值至少 $x 后再用余额支付」只给能用余额买的套餐：历史账号的套餐都不能用余额买，
+// 照着充完回来框里照样没有「账号余额」那一项，只能再在线付一次（0.2.27 发版前复查）。
+test('a plan that cannot be paid from the balance never offers to top up the shortfall first', async () => {
+  const page = await fixture('page=account&accountTab=recharge&subscriptionExternal=1&planShortfall=1')
+  try {
+    await page.getByRole('button', { name: '购买', exact: true }).click()
+    const purchase = page.getByRole('dialog', { name: '购买外部订阅' })
+    await purchase.getByRole('button', { name: '打开支付窗口', exact: true }).waitFor()
+    assert.equal(await purchase.getByText('账号余额', { exact: true }).count(), 0)
+    assert.equal(await purchase.getByTestId('account-subscription-topup-shortfall').count(), 0)
+    assert.equal(await purchase.getByText(/后再用余额支付/).count(), 0)
+  } finally {
+    await page.close()
+  }
+
+  const payable = await fixture('page=account&accountTab=recharge&subscriptionExternal=1&planShortfall=1&planBalancePay=1')
+  try {
+    await payable.getByRole('button', { name: '购买', exact: true }).click()
+    const purchase = payable.getByRole('dialog', { name: '购买外部订阅' })
+    await purchase.getByText('当前余额不足，可先充值至少 $10 后再用余额支付', { exact: true }).waitFor()
+    assert.equal(await purchase.getByTestId('account-subscription-topup-shortfall').count(), 1)
+  } finally {
+    await payable.close()
+  }
+})
+
+// M2「余额支付撤下」（yoyo 12-15 回）：框开着时后台把套餐改成不能用余额付，价格没变。以前框里支付方式悄悄换成在线支付，
+// 点下去却仍按余额下单，被后台拒掉。现在这次不下单，框顶说清楚；换好的在线支付再点照常开支付窗口。
+test('a plan that stops taking the balance while its dialog is open is not bought from the balance', async () => {
+  const page = await fixture('page=account&accountTab=recharge&subscriptionExternal=1&planBalancePay=1')
+  try {
+    await page.getByRole('button', { name: '购买', exact: true }).click()
+    const purchase = page.getByRole('dialog', { name: '购买外部订阅' })
+    const pay = purchase.getByRole('button', { name: '使用余额支付 $5', exact: true })
+    await pay.waitFor()
+    await page.evaluate(() => window.subscriptionPlanHarness.set({ allowBalancePay: false }))
+
+    await pay.click()
+    const notice = purchase.getByTestId('account-subscription-plan-changed')
+    await notice.getByText('支付方式已更新', { exact: true }).waitFor()
+    assert.equal(await notice.getByText('该套餐已不支持使用余额支付，请选择其他支付方式后重新支付。', { exact: true }).count(), 1)
+    assert.deepEqual(await subscriptionCalls(page), [])
+    assert.equal(await purchase.getByText('账号余额', { exact: true }).count(), 0)
+
+    await purchase.getByRole('button', { name: '打开支付窗口', exact: true }).click()
+    await page.getByTestId('account-payment-notice').getByText('XM-VISUAL-SUBSCRIPTION', { exact: true }).waitFor()
+    assert.deepEqual((await subscriptionCalls(page)).map((call) => call.name), ['create-subscription-payment'])
+  } finally {
+    await page.close()
+  }
+})
+
 test('a plan taken down while its purchase dialog is open cannot be bought from the stale dialog', async () => {
   const page = await fixture('page=account&accountTab=recharge&subscriptionExternal=1&planBalancePay=1', (next) => next.clock.install())
   try {
@@ -3375,6 +3686,27 @@ test('a plan taken down while its purchase dialog is open cannot be bought from 
     await page.evaluate(() => window.dispatchEvent(new Event('focus')))
     await notice.waitFor({ state: 'detached' })
     assert.equal(await pay.isDisabled(), false)
+  } finally {
+    await page.close()
+  }
+})
+
+// B33（接手 #2375）：已有的套餐点「续费」，框的标题是「续费…」。框一打开就按套餐列表换成后台那份，
+// 以前「续费」记在框里那份套餐上，一换就丢了，标题变成「购买…」；后台改了价、重读以后也一样。
+test('a renewal dialog stays a renewal when the plan list is reread', async () => {
+  const page = await fixture('page=account&accountTab=recharge&subscriptionExternal=1&subscriptionStates=1', (next) => next.clock.install())
+  try {
+    await page.getByTestId('account-recharge-plans').getByRole('button', { name: '续费', exact: true }).click()
+    const renewal = page.getByRole('dialog', { name: '续费外部订阅' })
+    await renewal.getByRole('button', { name: '打开支付窗口', exact: true }).waitFor()
+    assert.equal(await page.getByRole('dialog', { name: '购买外部订阅' }).count(), 0)
+
+    // 后台改了价，窗口回到前台重读：框里换成新价，标题还是「续费」。
+    await page.evaluate(() => window.subscriptionPlanHarness.set({ priceAmount: 39 }))
+    await page.clock.fastForward(61_000)
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+    await renewal.getByText('¥39', { exact: true }).waitFor()
+    assert.equal(await page.getByRole('dialog', { name: '购买外部订阅' }).count(), 0)
   } finally {
     await page.close()
   }
@@ -3565,6 +3897,24 @@ test('a default amount below the minimum says why recharging is unavailable', as
   }
 })
 
+// M4（接手 #2375）：页面摆着时后台把最低充值额调高了，按旧额度点「充值」以前照样下单；
+// 现在按点下去那一刻重读的那份再核一遍，金额不够就停下，不下单。
+test('a recharge below a minimum raised since the page loaded is stopped before ordering', async () => {
+  const page = await fixture('page=account&accountTab=recharge')
+  try {
+    await page.getByRole('button', { name: '到账 $10，实付 10.00', exact: true }).waitFor()
+    await page.evaluate(() => window.raiseTopupMinimum())
+    await submitTopupDirectly(page)
+    await page.getByText('充值金额不能低于 20，请输入整数', { exact: true }).first().waitFor()
+    await page.locator('[data-testid="account-recharge-submit"]:not([aria-busy])').waitFor()
+    assert.deepEqual(await topupPaymentAmounts(page), [])
+    assert.equal(await page.getByRole('dialog', { name: '确认充值报价' }).count(), 0)
+    assert.equal(await page.getByText('等待支付结果', { exact: true }).count(), 0)
+  } finally {
+    await page.close()
+  }
+})
+
 test('changing the recharge channel invalidates the previous quote', async () => {
   const page = await fixture('page=account&multiPayment=1')
   try {
@@ -3625,6 +3975,66 @@ test('the recharge form is locked while the price is being confirmed, so the quo
   }
 })
 
+// 0.2.27 发版前复查 C4-40「问价字」（yoyo 12-14「这些都要放进0.2.27」）：按下「充值」先问价，这时按钮写「正在确认价格…」；
+// 价格没变、真去开支付窗口了才写「正在打开支付窗口…」。以前问价时就写开窗，结果弹的可能是价格确认框。
+test('the recharge button says it is confirming the price first, and opening the payment window only once it does', async () => {
+  const page = await fixture('page=account&accountTab=recharge&topupBonus=1')
+  try {
+    await page.getByRole('button', { name: '到账 $10，实付 10.00', exact: true }).waitFor()
+    await page.getByRole('button', { name: '到账 $20，实付 16.00，送 25%', exact: true }).click()
+    const submit = page.getByTestId('account-recharge-submit')
+    await page.evaluate(() => window.topupQuoteHarness.holdNextPayment())
+    await holdTopupQuote(page)
+    assert.equal((await submit.innerText()).trim(), '正在确认价格…')
+
+    await page.evaluate(() => window.topupQuoteHarness.release())
+    await page.waitForFunction(() => JSON.parse(document.documentElement.dataset.calls ?? '[]').some((call) => call.name === 'create-topup-payment'))
+    await page.locator('[data-testid="account-recharge-submit"]', { hasText: '正在打开支付窗口…' }).waitFor()
+
+    await page.evaluate(() => window.topupQuoteHarness.releasePayment())
+    await page.getByText('等待支付结果', { exact: true }).waitFor()
+  } finally {
+    await page.close()
+  }
+})
+
+// M3（接手 #2375）：关了支付窗口、还在后台确认的上一笔，结果赶在下一笔订单创建的那几秒里回来。以前这一条被吞掉：
+// 下一笔开成了，按「不是手上这一笔」扔掉；下一笔没开成，缓着的结果直接丢了。客户付了钱却看不到到账。
+async function closeSubscriptionPaymentThenHoldTopup(page) {
+  await page.getByRole('button', { name: '购买', exact: true }).click()
+  await page.getByRole('dialog', { name: '购买外部订阅' }).getByRole('button', { name: '打开支付窗口', exact: true }).click()
+  await page.getByTestId('account-payment-notice').getByText('XM-VISUAL-SUBSCRIPTION', { exact: true }).waitFor()
+  await page.getByRole('button', { name: '关闭支付窗口', exact: true }).click()
+  await page.getByText('正在确认订单 XM-VISUAL-SUBSCRIPTION 是否到账…', { exact: true }).waitFor()
+  await page.evaluate(() => window.topupQuoteHarness.holdNextPayment())
+  await submitTopupDirectly(page)
+  await page.waitForFunction(() => JSON.parse(document.documentElement.dataset.calls ?? '[]').some((call) => call.name === 'create-topup-payment'))
+  await page.evaluate(() => window.emitPaymentWindowTerminal({ status: 'success', tradeNo: 'XM-VISUAL-SUBSCRIPTION' }))
+  await page.evaluate(() => window.topupQuoteHarness.releasePayment())
+}
+
+test('a closed order confirmed while the next order is being opened still reports its result', async () => {
+  const page = await fixture('page=account&accountTab=recharge&subscriptionExternal=1')
+  try {
+    await closeSubscriptionPaymentThenHoldTopup(page)
+    await page.getByText('等待支付结果', { exact: true }).waitFor()
+    await page.getByText('订单 XM-VISUAL-SUBSCRIPTION 已付款，外部订阅已开通。', { exact: true }).waitFor()
+  } finally {
+    await page.close()
+  }
+})
+
+test('a closed order confirmed while the next order fails to open still reports its result', async () => {
+  const page = await fixture('page=account&accountTab=recharge&subscriptionExternal=1&fail=topupPayment')
+  try {
+    await closeSubscriptionPaymentThenHoldTopup(page)
+    await page.getByText('订单 XM-VISUAL-SUBSCRIPTION 已付款，外部订阅已开通。', { exact: true }).waitFor()
+    assert.equal(await page.getByText('等待支付结果', { exact: true }).count(), 0)
+  } finally {
+    await page.close()
+  }
+})
+
 test('a tier picked on the home activity card while the price is being confirmed drops the stale quote', async () => {
   const page = await fixture('page=account&accountTab=recharge&topupBonus=1')
   try {
@@ -3646,6 +4056,60 @@ test('a tier picked on the home activity card while the price is being confirmed
     await page.getByText('等待支付结果', { exact: true }).waitFor()
     assert.equal(await page.getByRole('dialog', { name: '确认充值报价' }).count(), 0)
     assert.deepEqual(await topupPaymentAmounts(page), [10])
+  } finally {
+    await page.close()
+  }
+})
+
+// B31「充值下单锁框」（yoyo 12-15「全部按照推荐」）：报价框里点了「打开支付窗口」，订单就在后台创建了；
+// 这几秒里关掉框，订单照样建好、支付窗口照样弹出来。所以取消、关闭和 Esc 都先锁住，框里说清楚。
+test('the quote dialog cannot be dismissed while its order is being created', async () => {
+  const page = await fixture('page=account&accountTab=recharge&topupBonus=1')
+  try {
+    await page.getByRole('button', { name: '到账 $20，实付 16.00，送 25%', exact: true }).click()
+    await page.evaluate(() => window.endTopupPromotion())
+    await page.getByTestId('account-recharge-submit').click()
+    const quote = page.getByRole('dialog', { name: '确认充值报价' })
+    await quote.getByTestId('account-recharge-quote-changed').waitFor()
+    const committing = quote.getByText('正在创建订单，已提交的订单无法在此撤回。', { exact: true })
+    assert.equal(await committing.count(), 0)
+    assert.equal(await quote.getByRole('button', { name: '取消', exact: true }).isDisabled(), false)
+
+    await page.evaluate(() => window.topupQuoteHarness.holdNextPayment())
+    await quote.getByRole('button', { name: '打开支付窗口', exact: true }).click()
+    await committing.waitFor()
+    assert.equal(await quote.getByRole('button', { name: '取消', exact: true }).isDisabled(), true)
+    assert.equal(await quote.getByRole('button', { name: '关闭', exact: true }).isDisabled(), true)
+    await page.keyboard.press('Escape')
+    assert.equal(await quote.count(), 1)
+
+    await page.evaluate(() => window.topupQuoteHarness.releasePayment())
+    await page.getByText('等待支付结果', { exact: true }).waitFor()
+    await quote.waitFor({ state: 'detached' })
+    assert.deepEqual(await topupPaymentAmounts(page), [20])
+  } finally {
+    await page.close()
+  }
+})
+
+test('the plan purchase dialog says a submitted order cannot be withdrawn while it is placed', async () => {
+  const page = await fixture('page=account&accountTab=recharge&subscriptionExternal=1')
+  try {
+    await page.getByRole('button', { name: '购买', exact: true }).click()
+    const purchase = page.getByRole('dialog', { name: '购买外部订阅' })
+    const submitting = purchase.getByText('正在提交，已提交的订单无法在此撤回。', { exact: true })
+    await purchase.getByRole('button', { name: '打开支付窗口', exact: true }).waitFor()
+    assert.equal(await submitting.count(), 0)
+
+    await page.evaluate(() => window.topupQuoteHarness.holdNextPayment())
+    await purchase.getByRole('button', { name: '打开支付窗口', exact: true }).click()
+    await submitting.waitFor()
+    assert.equal(await purchase.getByRole('button', { name: '取消', exact: true }).isDisabled(), true)
+    assert.equal(await purchase.getByRole('button', { name: '关闭', exact: true }).isDisabled(), true)
+
+    await page.evaluate(() => window.topupQuoteHarness.releasePayment())
+    await page.getByTestId('account-payment-notice').getByText('XM-VISUAL-SUBSCRIPTION', { exact: true }).waitFor()
+    await purchase.waitFor({ state: 'detached' })
   } finally {
     await page.close()
   }
@@ -4269,6 +4733,27 @@ test('the phone remote page switches between the two ways to connect and shows o
     assert.equal(await page.evaluate(() => document.activeElement?.getAttribute('data-testid')), 'remote-method-feishu')
     // 「通用设置」一直在下面，不跟着换。
     await page.getByTestId('remote-shared').getByTestId('settings-remote-workspace-row').waitFor()
+  } finally {
+    await page.close()
+  }
+})
+
+// 飞书存失败的红条说的是飞书：切到「微信」页签就收起来，不然看着像微信出错（复查第 4 块 C4-07）。
+test('the phone remote page drops a Feishu failure from the banner once the Weixin tab is chosen', async () => {
+  const page = await fixture('page=remote')
+  try {
+    const card = page.getByTestId('settings-remote-card')
+    await card.getByTestId('settings-remote-feishu-app-id').fill('cli_a1b2c3d4e5')
+    await card.getByTestId('settings-remote-feishu-app-secret').fill('wrong-secret')
+    await card.getByTestId('settings-remote-feishu-save').click()
+    const failure = card.getByRole('alert').getByText('飞书应用的 App ID 或 App Secret 不正确，请在飞书开放平台核对后重新填写。')
+    await failure.waitFor()
+    await card.getByTestId('remote-method-weixin').click()
+    await card.getByTestId('settings-remote-weixin').waitFor()
+    assert.equal(await failure.count(), 0)
+    await card.getByTestId('remote-method-feishu').click()
+    await card.getByTestId('settings-remote-feishu').waitFor()
+    assert.equal(await failure.count(), 0)
   } finally {
     await page.close()
   }
@@ -4959,13 +5444,31 @@ test('installing from the plugins page puts a recommended connection into every 
   }
 })
 
+// 0.2.27 发版前复查 C4-43：装到一半「前往首页安装」跟别的选项一起灰着，不能借它把正在装的框关掉、绕过「忙时不让关」。
+test('the home page shortcut in the install dialog stays greyed until the install finishes', async () => {
+  const page = await fixture(`${hub}&extensionOk&extensionHold`)
+  try {
+    await page.getByTestId('hub-add-mcp-sequential-thinking').click()
+    const dialog = page.getByRole('dialog', { name: '安装「逐步思考」', exact: true })
+    const home = dialog.getByTestId('hub-install-tools-grok-home')
+    await expect(home).toBeEnabled()
+    await dialog.getByTestId('hub-install-submit').click()
+    await page.waitForFunction(() => JSON.parse(document.documentElement.dataset.calls || '[]').some((call) => call.name === 'extension'))
+    await expect(home).toBeDisabled()
+    await page.evaluate(() => window.releaseExtension())
+    await waitForToast(page, '已安装「逐步思考」，给 Claude Code、Codex CLI 使用，下次打开工具时生效')
+  } finally {
+    await page.close()
+  }
+})
+
 test('a GPT official plugin installs only into GPT and the Claude row says why not', async () => {
   const page = await fixture(`${hub}&extensionOk`)
   try {
     await page.getByTestId('hub-add-plugin-linear-openai-api-curated').click()
     const dialog = page.getByRole('dialog', { name: '安装「Linear」', exact: true })
     await expect(dialog.getByTestId('hub-install-tools-claude')).toBeDisabled()
-    await expect(dialog.getByTestId('hub-install-tools-claude')).toContainText('插件各家格式不通用，这一条只有 GPT 版')
+    await expect(dialog.getByTestId('hub-install-tools-claude')).toContainText('插件格式因工具而异，此项仅提供 GPT 版本')
     await dialog.getByTestId('hub-install-submit').click()
     await waitForToast(page, '已安装「Linear」，给 Codex CLI 使用，下次打开工具时生效')
     assert.deepEqual((await callsNamed(page, 'extension')).at(-1).args, { provider: 'codex', kind: 'plugin', action: 'install', id: 'linear@openai-api-curated' })
@@ -4986,6 +5489,10 @@ test('an entry opens to where it is installed and what it does, and comes out of
     await expect(detail.getByTestId('hub-where-grok')).toContainText('本机尚未安装 Grok CLI')
     await expect(detail.getByTestId('hub-detail-add')).toHaveText('装到 GPT')
     await expect(detail.getByTestId('hub-detail-about')).toContainText('MCP 服务器')
+    // 0.2.27 发版前复查 C4-45「插件页书面」：两块的标题和几行的名字用书面说法。
+    await expect(detail.getByTestId('hub-detail-where').getByRole('heading', { level: 3 })).toHaveText('安装位置')
+    await expect(detail.getByTestId('hub-detail-about').getByRole('heading', { level: 3 })).toHaveText('功能说明')
+    assert.deepEqual(await detail.getByTestId('hub-detail-about').locator('dt').allInnerTexts(), ['提供方', '运行方式', '版本', '官方名称'])
     await detail.getByTestId('hub-remove-all').click()
     const confirm = page.getByRole('dialog', { name: '从所有工具里移除「本地文件」？', exact: true })
     await expect(confirm).toContainText('将同时从 Claude Code 中移除。如需使用，可重新安装。')
@@ -4997,6 +5504,34 @@ test('an entry opens to where it is installed and what it does, and comes out of
     assert.equal(await page.getByTestId('hub-installed').getByRole('button', { name: /本地文件/ }).count(), 0)
     await detail.getByTestId('hub-back').click()
     await page.getByTestId('hub-section-common').waitFor()
+  } finally {
+    await page.close()
+  }
+})
+
+// 0.2.27 发版前复查 C4-42：「从所有工具里移除」没卸掉的那一家，原因写在那一行下面；跟页头红字一样只说上一次，
+// 再打开对话框、开始下一件事就清掉，不再一直挂着。
+test('a failed remove-all keeps its reason under that row only until the next action', async () => {
+  const page = await fixture(hub)
+  try {
+    await page.getByTestId('hub-installed').getByRole('button', { name: /本地文件/ }).click()
+    const detail = page.getByTestId('hub-detail')
+    const confirm = page.getByRole('dialog', { name: '从所有工具里移除「本地文件」？', exact: true })
+    const reason = detail.getByTestId('hub-where-claude').locator('.v2-hub-where-error')
+    await detail.getByTestId('hub-remove-all').click()
+    await confirm.getByTestId('hub-remove-confirm').click()
+    await expect(reason).toHaveText('扩展操作失败，已有配置保留')
+    // 再点「从所有工具里移除」又取消：上一次那句已经清掉。
+    await detail.getByTestId('hub-remove-all').click()
+    await confirm.getByRole('button', { name: '取消', exact: true }).click()
+    await confirm.waitFor({ state: 'detached' })
+    assert.equal(await reason.count(), 0)
+    // 再移除失败一次，接着去停用它：这一下一开始，上一次移除留下的那句就撤掉。
+    await detail.getByTestId('hub-remove-all').click()
+    await confirm.getByTestId('hub-remove-confirm').click()
+    await expect(reason).toHaveText('扩展操作失败，已有配置保留')
+    await detail.getByTestId('hub-toggle-claude').getByRole('switch').click()
+    await page.waitForFunction(() => document.querySelector('[data-testid="hub-where-claude"] .v2-hub-where-error') === null)
   } finally {
     await page.close()
   }
@@ -5033,6 +5568,29 @@ test('without the Codex CLI the GPT official group asks for it and offers the ho
     await expect(page.getByTestId('hub-codex-missing')).toHaveText('安装 Codex CLI 后可查看 GPT 官方插件。前往首页安装')
     await page.getByTestId('hub-codex-open-home').waitFor()
     assert.equal(await page.getByTestId('hub-row-plugin-sentry-openai-api-curated').count(), 0)
+  } finally {
+    await page.close()
+  }
+})
+
+// B25：只装了 Codex 桌面端时，连接能加到 Codex，插件不行（插件要 Codex CLI）。「全部」那条路在选工具时灰着，
+// 筛到 GPT 再点「添加插件」也不能打开 Codex 的插件表单。
+test('with only the Codex desktop app the GPT filter does not offer adding a plugin', async () => {
+  const page = await fixture('page=extensions&installedProviders=claude&codexDesktop')
+  try {
+    await page.getByTestId('hub-filter').click()
+    await page.getByTestId('hub-filter-codex').click()
+    await expect(page.getByTestId('hub-filter')).toHaveText('装到：GPT')
+    await page.getByTestId('hub-add').click()
+    await expect(page.getByTestId('hub-add-mcp')).toBeEnabled()
+    await expect(page.getByTestId('hub-add-plugin')).toBeDisabled()
+    await expect(page.getByTestId('hub-add-market')).toBeDisabled()
+    await page.keyboard.press('Escape')
+    await page.getByTestId('hub-filter').click()
+    await page.getByTestId('hub-filter-all').click()
+    await openHubAdd(page, 'plugin')
+    await expect(page.getByTestId('hub-tool-chooser-codex')).toBeDisabled()
+    await expect(page.getByTestId('hub-tool-chooser-claude')).toBeEnabled()
   } finally {
     await page.close()
   }

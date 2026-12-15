@@ -5,7 +5,7 @@ import { relayQuotaFailureMessages } from '../../../../electron/relay-quota-fail
 import { missingAiAssetMessages } from '../../../../electron/ai-asset-missing'
 import { aiImageDownloadMessages } from '../../../../electron/ai-image-download-messages'
 import { buildChatCompletionsRequest, IMAGE_GROUP_MODEL_ORDER } from '../../../../electron/ai-chat-protocol'
-import { activeConversation, imageEditModelSwitchedNotice, pickImageEditModel, isGeneratingImage, addDraftImages, applyStreamEvent, attachmentErrorMessage, autoConversationTitle, buildChatCatalog, chatAssetSaveErrorMessage, chatImageDownloadRetryFailure, offersImageDownloadRetry, recoverImages, chatCutOffNotice, chatCutOffNotices, chatErrorAction, chatErrorMessage, chatExampleDraft, chatExamples, chatImageExamples, chatVideoExamples, chatModelVendor, chatModelVendors, continueInNewConversation, conversationContextShare, conversationDay, conversationReplyTooLongMessage, conversationTooLongMessage, createConversation, createWorkspace, DEFAULT_CHAT_GROUP, DEFAULT_CHAT_MODEL, draftLengthError, DEFAULT_IMAGE_MODELS, defaultChatSettings, filterConversations, groupConversationList, groupConversationsByDay, MAX_CONVERSATION_TITLE_LENGTH, renameConversation, setConversationPinned, isConversationTooLongMessage, noImageModelMessage, pendingChatGroups, pickChatGroup, planTurn, recommendedChatGroup, removeDraftImage, resolveChatModel, resolveDefaultChatModel, saveConversation, settleChatModel, shouldPasteScreenshot, shouldSendOnEnter, shouldShowLengthNotice, type ChatMessage, type ChatSettings, type ChatWorkspace, addDraftFiles, draftFileRoom, fileAttachmentErrorMessage, fileTruncationNotice, imageModeFilesMessage, messageWithFiles, removeDraftFile, shouldShowOfflineReplyNotice, offlineReplyNotice, addChatPhrase, draftWithPhrase, removeChatPhrase, MAX_CHAT_PHRASES, MAX_CHAT_PHRASE_LENGTH, customImageSizeRule, imageSizeFits } from './state'
+import { activeConversation, imageEditModelSwitchedNotice, pickImageEditModel, isGeneratingImage, addDraftImages, applyStreamEvent, attachmentErrorMessage, autoConversationTitle, buildChatCatalog, chatAssetSaveErrorMessage, chatImageDownloadRetryFailure, holdStoppedImageDownload, isAwaitingStoppedImage, offersImageDownloadRetry, recoverImages, chatCutOffNotice, chatCutOffNotices, chatErrorAction, chatErrorMessage, chatExampleDraft, chatExamples, chatImageExamples, chatVideoExamples, chatModelVendor, chatModelVendors, continueInNewConversation, conversationContextShare, conversationDay, conversationReplyTooLongMessage, conversationTooLongMessage, createConversation, createWorkspace, DEFAULT_CHAT_GROUP, DEFAULT_CHAT_MODEL, draftLengthError, DEFAULT_IMAGE_MODELS, defaultChatSettings, filterConversations, groupConversationList, groupConversationsByDay, MAX_CONVERSATION_TITLE_LENGTH, renameConversation, setConversationPinned, isConversationTooLongMessage, noImageModelMessage, pendingChatGroups, pickChatGroup, planTurn, recommendedChatGroup, removeDraftImage, resolveChatModel, resolveDefaultChatModel, saveConversation, settleChatModel, shouldPasteScreenshot, shouldSendOnEnter, shouldShowLengthNotice, type ChatMessage, type ChatSettings, type ChatWorkspace, addDraftFiles, draftFileRoom, fileAttachmentErrorMessage, fileTruncationNotice, imageModeFilesMessage, messageWithFiles, removeDraftFile, shouldShowOfflineReplyNotice, offlineReplyNotice, addChatPhrase, draftWithPhrase, removeChatPhrase, MAX_CHAT_PHRASES, MAX_CHAT_PHRASE_LENGTH, customImageSizeRule, imageSizeFits } from './state'
 import { createParameterDraft, parseParameters } from './parameters'
 import { historyKey, importLegacyHistory, parseHistorySnapshot, planHistoryWrite, readWorkspace } from './storage'
 import { canEditImages, chatLimits, inspectModel, noImageEditModelMessage, validateImageRequest } from './api'
@@ -382,6 +382,34 @@ describe('v2 chat request transitions', () => {
     expect(recoverImages(state, 'image-1', [])).toBe(state)
     expect(activeConversation(recoverImages(state, 'image-2', [asset])).messages).toEqual(activeConversation(state).messages)
     expect(activeConversation(recoverImages(recovered, 'image-1', [{ ...asset, assetId: 's'.repeat(43) }])).messages.at(-1)?.assets).toEqual([asset])
+  })
+  // C4-28：停了以后主进程接着收的那张图没下下来，那条回复换成「已生成但下载失败」，跟当场没下下来一样能重新下载。
+  it('turns a stopped picture reply into the paid-but-not-downloaded one once the main process says it kept the link', () => {
+    const plan = planTurn({ ...readyConversation(), settings: { ...readyConversation().settings, mode: 'image', model: 'gpt-image-2' } }, { prompt: '一只猫', requestId: 'image-1', assistantId: 'assistant-1', userMessageId: 'user-1' })
+    let state = saveConversation(createWorkspace('owner:7'), plan.conversation)
+    // Still being made: nothing to turn yet.
+    expect(isAwaitingStoppedImage(state, 'image-1')).toBe(false)
+    expect(holdStoppedImageDownload(state, 'image-1')).toBe(state)
+    state = applyStreamEvent(state, { type: 'canceled', requestId: 'image-1', mayStillComplete: true })
+    expect(isAwaitingStoppedImage(state, 'image-1')).toBe(true)
+    const held = holdStoppedImageDownload(state, 'image-1')
+    const reply = activeConversation(held).messages.at(-1)!
+    expect(reply).toMatchObject({ id: 'assistant-1', status: 'error', error: aiImageDownloadMessages.failed })
+    expect(reply).not.toHaveProperty('mayStillComplete')
+    expect(offersImageDownloadRetry(reply.error!)).toBe(true)
+    // Downloaded again: filled in like any other recovered picture.
+    const asset: AiChatAsset = { assetId: 'r'.repeat(43), localUrl: `xingmang-asset://image/${'r'.repeat(43)}`, mimeType: 'image/png', fileName: 'r.png' }
+    expect(activeConversation(recoverImages(held, 'image-1', [asset])).messages.at(-1)).toMatchObject({ status: 'complete', assets: [asset] })
+    // Another request, a stop that could not still complete, or a text reply: left alone.
+    expect(holdStoppedImageDownload(state, 'image-2')).toBe(state)
+    const stoppedForGood = applyStreamEvent(saveConversation(createWorkspace('owner:7'), plan.conversation), { type: 'canceled', requestId: 'image-1' })
+    expect(holdStoppedImageDownload(stoppedForGood, 'image-1')).toBe(stoppedForGood)
+    const text = planTurn(readyConversation(), { prompt: 'hi', requestId: 'text-1', assistantId: 'assistant-2', userMessageId: 'user-2' })
+    const stoppedText = applyStreamEvent(saveConversation(createWorkspace('owner:7'), text.conversation), { type: 'canceled', requestId: 'text-1', mayStillComplete: true })
+    expect(holdStoppedImageDownload(stoppedText, 'text-1')).toBe(stoppedText)
+    // A live reply never changes on this event.
+    const live = saveConversation(createWorkspace('owner:7'), plan.conversation)
+    expect(activeConversation(applyStreamEvent(live, { type: 'image-download-held', requestId: 'image-1' })).messages).toEqual(activeConversation(live).messages)
   })
   it('shows the network reason the main process gave when an image request never left', () => {
     for (const reason of ['offline', 'dns', 'proxy', 'refused', 'intercepted'] as const) {

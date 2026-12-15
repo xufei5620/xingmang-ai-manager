@@ -21,6 +21,11 @@ export interface VideoStudioSource {
    * urgent：马上交给主进程，不等攒一会儿。付费请求发出去之前记请求号用它，主进程等这一笔写完才提交（video:generate）。
    */
   write(project: VideoStudioProject, options: { touch: boolean, urgent: boolean }): void
+  /**
+   * 手上攒着的马上交给主进程、等它回话：这一条到这一刻为止的改动都存下了是 true。付费请求之前用（请求号没落盘就不交，
+   * 交了以后关掉软件这一段接不回来），也是「仅重试保存」那一下。不抛错。
+   */
+  save(): Promise<boolean>
   /** 没存下来时页面上那句提醒；存得下是空的。 */
   warning: string
 }
@@ -47,6 +52,8 @@ export interface VideoStudioLibrary {
   /** 这一条被 replace 写过几次。 */
   revision(id: string): number
   rename(id: string, name: string): void
+  /** 记下这一条转进创作工坊后的那个画布项目（C4-13），下次「在创作工坊中打开」直接开它。不动时间。 */
+  rememberCanvasProject(id: string, projectId: string): void
   remove(id: string): void
   /** 手上没交出去的马上交，连同还在路上的都落定了才交回；不抛错。 */
   flush(): Promise<void>
@@ -83,6 +90,8 @@ export function useVideoStudioLibrary(bridge: VideoStudioLibraryBridge, scope: s
   const removed = useRef(new Set<string>())
   const versions = useRef(new Map<string, number>())
   const revisions = useRef(new Map<string, number>())
+  // 每一条已经存下的最新一版（versions 的号）：存失败的那一笔不算，之后更新的那一笔存下了也算数。
+  const savedVersions = useRef(new Map<string, number>())
   const timer = useRef<number | null>(null)
   const inFlight = useRef(new Set<Promise<void>>())
   const mounted = useRef(true)
@@ -99,7 +108,10 @@ export function useVideoStudioLibrary(bridge: VideoStudioLibraryBridge, scope: s
     dirty.current.clear(); removed.current.clear()
     if (!put.length && !remove.length) return Promise.resolve()
     const request = bridge.writeVideoStudioProjects({ scope, put: put.map(({ file }) => file), remove }).then(
-      () => { if (mounted.current && !dirty.current.size) setWarning('') },
+      () => {
+        for (const { id, version } of put) savedVersions.current.set(id, Math.max(savedVersions.current.get(id) ?? 0, version))
+        if (mounted.current && !dirty.current.size) setWarning('')
+      },
       () => {
         // 没存下：这几条还算没存，下一次改动、或者退出前那一次再试。之后又改过的那一条不用补，新的那一笔自己会管。
         for (const { id, version } of put) if (entries.current.has(id) && (versions.current.get(id) ?? 0) === version) dirty.current.add(id)
@@ -114,6 +126,11 @@ export function useVideoStudioLibrary(bridge: VideoStudioLibraryBridge, scope: s
   const sendRef = useRef(send)
   sendRef.current = send
   const flush = async () => { void sendRef.current(); await Promise.allSettled([...inFlight.current]) }
+  const saveOne = async (id: string): Promise<boolean> => {
+    const version = versions.current.get(id) ?? 0
+    await flush()
+    return entries.current.has(id) && (savedVersions.current.get(id) ?? 0) >= version
+  }
   const schedule = () => { if (timer.current === null) timer.current = window.setTimeout(() => { timer.current = null; void sendRef.current() }, saveDelayMs) }
   const mark = (id: string, urgent: boolean) => {
     versions.current.set(id, (versions.current.get(id) ?? 0) + 1)
@@ -183,6 +200,7 @@ export function useVideoStudioLibrary(bridge: VideoStudioLibraryBridge, scope: s
       },
       // 发出去以后这一条被外面换过（replace），拿着它的是照旧内容开的工作台：它再交来的不收。
       write: (project, options) => { if (revision(id) === issued) write(id, project, options) },
+      save: () => saveOne(id),
       warning,
     }
   }
@@ -201,6 +219,14 @@ export function useVideoStudioLibrary(bridge: VideoStudioLibraryBridge, scope: s
     if (entry.listed) mark(id, false)
     redraw()
   }
+  const rememberCanvasProject = (id: string, projectId: string) => {
+    const entry = entries.current.get(id)
+    if (!entry || entry.item.canvasProjectId === projectId) return
+    // 同改名：记一笔转到哪儿了不算动过这条视频，不挪到「今天」里去；也不换版本号，开着的工作台照旧。
+    entry.item = { ...entry.item, canvasProjectId: projectId }
+    if (entry.listed) mark(id, false)
+    redraw()
+  }
   const remove = (id: string) => {
     const entry = entries.current.get(id)
     if (!entry) return
@@ -212,7 +238,7 @@ export function useVideoStudioLibrary(bridge: VideoStudioLibraryBridge, scope: s
     redraw()
   }
 
-  return { status, items: listed, warning, reload: () => setAttempt((value) => value + 1), create, get: (id: string) => entries.current.get(id)?.item ?? null, source, replace, revision, rename, remove, flush }
+  return { status, items: listed, warning, reload: () => setAttempt((value) => value + 1), create, get: (id: string) => entries.current.get(id)?.item ?? null, source, replace, revision, rename, rememberCanvasProject, remove, flush }
 }
 
 export interface VideoStudioSessionState {

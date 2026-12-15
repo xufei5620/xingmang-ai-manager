@@ -26,7 +26,7 @@ describe('run preflight quote', () => {
   })
 
   it('says it is working, or that the price is unknown, and keeps the old sentence where the host has no price list', () => {
-    expect(markup({ state: 'loading' })).toContain('>正在算预计多少钱</span>。')
+    expect(markup({ state: 'loading' })).toContain('>正在计算预计费用</span>。')
     expect(markup({ state: 'ready', quote: { estimateUsd: 0, pricedRequests: 0, unknownRequests: 3, approximate: false } })).toContain('>价格暂未获取</span>。')
     expect(markup(null)).toContain('本次最多产生 3 次付费生成。输入与上次相同的节点将沿用上次结果，不会产生扣费。')
     expect(markup()).not.toContain('run-preflight-quote')

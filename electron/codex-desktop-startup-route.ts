@@ -6,9 +6,10 @@
  * 加速、两分钟后断开（codex-desktop-acceleration.ts），那两分钟整台电脑的流量都绕道。这里按顺序
  * 试三条路，前一条走不通才走下一条：
  *
- * 1. 代取：向星芒服务器换一张两分钟的通行票，在本机 127.0.0.1 开一个随机端口，用启动参数
+ * 1. 代取：向当前账号的站换一张两分钟的通行票（星芒站、历史站各开一套，2026-12-14 起历史站也有，见
+ *    codex-startup-ticket.ts），在本机 127.0.0.1 开一个随机端口，用启动参数
  *    `--host-resolver-rules` 只把 ab.chatgpt.com 指到这个端口。Codex 连上来的字节原样经加密的
- *    WebSocket 交给服务器，服务器只连 ab.chatgpt.com:443（目标写死在服务端）。Codex 和 OpenAI 之间
+ *    WebSocket 交给发票的那个站，服务器只连 ab.chatgpt.com:443（目标写死在服务端）。Codex 和 OpenAI 之间
  *    的 TLS 是端到端的，中间谁都解不开。不连加速、不改系统代理，别的流量一律不动。
  * 2. 退回加速：服务端还没上、没登录、票或通道走不通，照旧连加速。服务端就绪之前中文不能变差。
  * 3. 立刻失败：加速也没连上，而且这台电脑确实连不到 ab.chatgpt.com，就把它指到一个没人听的本机
@@ -33,6 +34,7 @@
 import net, { type AddressInfo } from 'node:net'
 import tls from 'node:tls'
 import type { CodexDesktopAccelerationOutcome } from './codex-desktop-acceleration'
+import { relayEndpointOrigin, type RelayEndpointId, type RelayRouteSiteId } from './relay-sites'
 
 /** Codex 启动时读中文开关的那个主机。 */
 export const codexStartupConfigHost = 'ab.chatgpt.com'
@@ -110,6 +112,29 @@ export function buildCodexStartupTunnelUrl(origin: string): string | null {
   if (url.protocol !== 'https:' || url.origin !== origin) return null
   url.protocol = 'wss:'
   return url.href
+}
+
+/**
+ * 一张通行票。siteId = 哪个站发的：星芒站、历史站各开各的代取服务，一个站的票只在同一个站的通道上认，所以
+ * 通道地址跟着票走，不跟着别的。缺省 = 星芒站（旧行为）。
+ */
+export interface CodexStartupTicket {
+  ticket: string
+  expiresInSeconds: number
+  siteId?: RelayRouteSiteId
+}
+
+/**
+ * 发票那个站的两条线路的通道地址，这会儿走的那条在前，另一条留作握不上手时再试。只给这一个站的地址：
+ * 星芒站、历史站两套互不连对方（yoyo 2026-12-04「拆过桥」）。
+ */
+export function codexStartupTunnelUrlsFor(siteId: RelayRouteSiteId, currentLine: RelayEndpointId): string[] {
+  const lines: RelayEndpointId[] = currentLine === 'direct' ? ['direct', 'primary'] : ['primary', 'direct']
+  return lines.flatMap((line) => {
+    const origin = relayEndpointOrigin(siteId, line)
+    const url = origin ? buildCodexStartupTunnelUrl(origin) : null
+    return url ? [url] : []
+  })
 }
 
 /** 只用到 WebSocket 的这几样，测试换成假的。 */
@@ -415,10 +440,10 @@ export interface CodexDesktopStartupRouteOptions {
   skipAccelerationWhenRunning?: boolean
   /** 同 codex-desktop-acceleration.ts 的 onlyNeededAtStartup：认不准按「一直要」，不走这里。 */
   onlyNeededAtStartup(): boolean | Promise<boolean>
-  /** 向星芒服务器换通行票；没登录、站点没有这个服务时抛错。 */
-  issueTicket(): Promise<{ ticket: string; expiresInSeconds: number }>
-  /** 通道地址，这会儿走的线路在前。 */
-  tunnelUrls(): readonly string[]
+  /** 向当前账号的站换通行票；没登录、站点没有这个服务时抛错。 */
+  issueTicket(): Promise<CodexStartupTicket>
+  /** 发这张票的那个站的通道地址，这会儿走的线路在前。 */
+  tunnelUrls(ticket: CodexStartupTicket): readonly string[]
   /** 永不抛错，见 codex-desktop-acceleration.ts。 */
   ensureAccelerated(): Promise<CodexDesktopAccelerationOutcome>
   /** 系统代理对这个地址怎么走（Chromium resolveProxy 的原样结果）。 */
@@ -496,14 +521,14 @@ export function createCodexDesktopStartupRouteCoordinator(
   }
 
   async function tryTunnel(): Promise<CodexDesktopStartupRoute | null> {
-    let ticket: { ticket: string; expiresInSeconds: number }
+    let ticket: CodexStartupTicket
     try { ticket = await withTimeout(options.issueTicket(), ticketTimeoutMs) }
     catch (error) {
       log('info', 'codex-desktop.startup-route.unavailable', '没拿到 Codex 中文启动通道的通行票，改走加速', { reason: 'ticket', ...failureDetail(error) })
       return null
     }
     let urls: readonly string[] = []
-    try { urls = options.tunnelUrls() } catch { /* 线路还没就绪：当作没有通道，下面照旧退回加速。 */ }
+    try { urls = options.tunnelUrls(ticket) } catch { /* 线路还没就绪：当作没有通道，下面照旧退回加速。 */ }
     const preferred = urls.length
       ? await preflightCodexStartupTunnel(urls, ticket.ticket, { connect: options.connect, timeoutMs: preflightTimeoutMs })
       : null
@@ -537,11 +562,15 @@ export function createCodexDesktopStartupRouteCoordinator(
     }
   }
 
+  /** 系统代理会把开关请求交给别处（多半是客户自己的梯子）。拿不准按「会」。 */
+  async function proxiedToGate(): Promise<boolean> {
+    try { return !chromiumProxyResultIsDirect(await options.resolveSystemProxy(`https://${codexStartupConfigHost}/`)) }
+    catch { return true }
+  }
+
   /** 拿不准就按「连得上」：宁可照旧白屏，也不能把本来拿得到中文的人弄成英文。 */
   async function reachableWithoutUs(): Promise<boolean> {
-    try {
-      if (!chromiumProxyResultIsDirect(await options.resolveSystemProxy(`https://${codexStartupConfigHost}/`))) return true
-    } catch { return true }
+    if (await proxiedToGate()) return true
     try { return await probeDirect() }
     catch { return true }
   }
@@ -571,8 +600,13 @@ export function createCodexDesktopStartupRouteCoordinator(
     if (!options.fastFailSupported || outcome?.status !== 'skipped' || outcome.reason === 'timeout') {
       return noCodexDesktopStartupRoute
     }
-    if (await reachableWithoutUs()) return noCodexDesktopStartupRoute
-    log('info', 'codex-desktop.startup-route.fast-fail', '这台电脑连不到 Codex 的中文开关，让它立刻失败，免得白屏等半分钟')
+    // 走到这里还打补丁的，只有读开关不卡的新版 Codex（26.1201 起）：中文已由补丁负责，直连握手探测只为让开着
+    // 全局梯子、没设系统代理的客户顺带把开关记下来，却让连不上的客户每次多等最多 5 秒（复查 D2）。这时只看系统代理，
+    // 不握手；没设代理的照 26.1201 以前那样让开关请求立刻失败。
+    const reachable = context.chineseByRuntimePatch === true ? await proxiedToGate() : await reachableWithoutUs()
+    if (reachable) return noCodexDesktopStartupRoute
+    log('info', 'codex-desktop.startup-route.fast-fail', '这台电脑连不到 Codex 的中文开关，让它立刻失败，免得白屏等半分钟',
+      context.chineseByRuntimePatch === true ? { probed: false } : undefined)
     return { kind: 'fast-fail', hostResolverRules: buildCodexStartupHostResolverRules(fastFailPort) }
   }
 

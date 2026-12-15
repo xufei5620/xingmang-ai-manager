@@ -57,6 +57,7 @@ import {
   nextTimelineDockMode,
   nextTransitionKind,
   parseTimelinePlaybackState,
+  resolveDirectorPanelInset,
   resolveTimelineKeyboardAction,
   serializeTimelinePlaybackState,
   timelineDockModeLabels,
@@ -67,6 +68,7 @@ import {
   type PersistedTimelineClip,
   type PersistedTimelineSubtitle,
   type PersistedWorkflowSequence,
+  type DirectorPanelInset,
   type TimelineAspectRatio,
   type TimelineDockMode,
   type TimelineExportState,
@@ -102,7 +104,7 @@ export interface TimelineDockProps {
   canRedo?: boolean
   exportState?: TimelineExportState
   resolveMediaUrl?: (assetId: string, mediaKind: 'video' | 'image') => string | undefined
-  directorProps?: Omit<AiDirectorBarProps, 'open' | 'onClose'>
+  directorProps?: Omit<AiDirectorBarProps, 'open' | 'onClose' | 'inset'>
   onSelectSequence?: (sequenceId: string) => void
   onCreateSequence?: () => void
   onUpdateSequenceMeta?: (sequenceId: string, patch: { name?: string; aspectRatio?: TimelineAspectRatio; fps?: number }) => void
@@ -203,6 +205,7 @@ export function TimelineDock({
   const frames = useMemo(() => createTimelineFrames(lowEnd), [lowEnd])
   const tracksRef = useRef<HTMLDivElement>(null)
   const [showDirector, setShowDirector] = useState(false)
+  const [directorInset, setDirectorInset] = useState<DirectorPanelInset | undefined>(undefined)
   const [showShortcuts, setShowShortcuts] = useState(false)
   const [notice, setNotice] = useState<string | null>(null)
 
@@ -276,6 +279,32 @@ export function TimelineDock({
     if (controlledMode === undefined) setUncontrolledMode(next)
     onModeChange?.(next)
   }, [controlledMode, onModeChange])
+
+  // The storyboard panel is fixed to the window, the dock is not: follow the dock's
+  // edge through drags, window resizes and a wrapping toolbar while the panel is open.
+  useLayoutEffect(() => {
+    const dock = dockRootRef.current
+    if (!showDirector || dockMode === 0 || !dock) {
+      setDirectorInset(undefined)
+      return
+    }
+    const toolbar = dock.querySelector<HTMLElement>('.tl-toolbar')
+    function place() {
+      if (!dock) return
+      const dockTop = dock.getBoundingClientRect().top
+      const next = resolveDirectorPanelInset(dockMode, window.innerHeight, dockTop, toolbar?.getBoundingClientRect().bottom ?? dockTop)
+      setDirectorInset((current) => (current?.top === next?.top && current?.bottom === next?.bottom ? current : next))
+    }
+    place()
+    const observer = new ResizeObserver(place)
+    observer.observe(dock)
+    if (toolbar) observer.observe(toolbar)
+    window.addEventListener('resize', place)
+    return () => {
+      observer.disconnect()
+      window.removeEventListener('resize', place)
+    }
+  }, [showDirector, dockMode])
 
   // A menu belongs to its trigger. Never leave an old list over a different edit or viewport.
   useLayoutEffect(() => {
@@ -515,10 +544,14 @@ export function TimelineDock({
     ? planTimelineExport(activeSequence) : undefined, [localComposeEnabled, activeSequence, canRender])
   const size = activeSequence && compositionSize(activeSequence.aspectRatio, resolution)
   const saveOriginal = exportPlan?.kind === 'original'
-  const exportLabel = saveOriginal ? '保存原片' : '导出成片'
+  // Without a renderer the button can only copy one original file, so it never
+  // promises a finished film; when even that is impossible it is greyed out
+  // with the reason beside it instead of refusing after the click.
+  const exportLabel = localComposeEnabled && !canRender ? '保存原片' : '导出成片'
+  const exportLimit = exportPlan?.kind === 'blocked' && sortedClips.length > 0 ? exportPlan.message : undefined
   const exportTitle = canRender && size
     ? `MP4 视频 · ${size.width} × ${size.height} · 每秒 ${activeSequence?.fps} 帧 · 画面完整显示`
-    : saveOriginal ? '保存未经剪辑的 MP4，保留原片画幅和帧率' : undefined
+    : saveOriginal ? '保存未经剪辑的 MP4，保留原片画幅和帧率' : exportLimit
 
   function edit(action: () => void) {
     try {
@@ -605,6 +638,7 @@ export function TimelineDock({
       {directorProps && (
         <AiDirectorBar
           {...directorProps}
+          inset={directorInset}
           open={showDirector}
           onClose={() => setShowDirector(false)}
         />
@@ -655,7 +689,7 @@ export function TimelineDock({
                 <select
                   className="tl-seq-select"
                   aria-label="切换时间轴序列"
-                  title={activeSequence && `${activeSequence.name} · ${activeSequence.aspectRatio} · ${activeSequence.fps} fps`}
+                  title={activeSequence && `${activeSequence.name} · ${activeSequence.aspectRatio} · 每秒 ${activeSequence.fps} 帧`}
                   value={activeSequence?.id ?? ''}
                   onChange={(event) => onSelectSequence?.(event.target.value)}
                 >
@@ -766,7 +800,7 @@ export function TimelineDock({
                   className="tl-primary-btn"
                   data-testid="timeline-export-btn"
                   title={exportTitle}
-                  disabled={exportBlocked || !activeSequence || sortedClips.length === 0 || (isExporting && !onCancelExport)}
+                  disabled={exportBlocked || !activeSequence || sortedClips.length === 0 || (isExporting ? !onCancelExport : Boolean(exportLimit))}
                   onClick={isExporting ? onCancelExport : handleExportClick}
                 >
                   <Download size={13} />
@@ -795,13 +829,13 @@ export function TimelineDock({
                 <select
                   className="tl-seq-select"
                   aria-label="切换时间轴序列"
-                  title={activeSequence && `${activeSequence.name} · ${activeSequence.aspectRatio} · ${activeSequence.fps} fps`}
+                  title={activeSequence && `${activeSequence.name} · ${activeSequence.aspectRatio} · 每秒 ${activeSequence.fps} 帧`}
                   value={activeSequence?.id ?? ''}
                   onChange={(event) => onSelectSequence?.(event.target.value)}
                 >
                   {sequences.map((seq) => (
                     <option key={seq.id} value={seq.id}>
-                      {seq.name} · {seq.aspectRatio} · {seq.fps}fps
+                      {seq.name} · {seq.aspectRatio} · 每秒 {seq.fps} 帧
                     </option>
                   ))}
                 </select>
@@ -968,7 +1002,7 @@ export function TimelineDock({
                     className="tl-primary-btn"
                     data-testid="timeline-export-btn"
                     title={exportTitle}
-                    disabled={exportBlocked || !activeSequence || sortedClips.length === 0}
+                    disabled={exportBlocked || !activeSequence || sortedClips.length === 0 || Boolean(exportLimit)}
                     onClick={handleExportClick}
                   >
                     <Download size={13} />
@@ -979,6 +1013,9 @@ export function TimelineDock({
             </header>
 
             {exportBanner}
+            {exportLimit && !isExporting && (
+              <div className="tl-encoding-note" role="note" data-testid="timeline-export-limit">{exportLimit}</div>
+            )}
             {hold && (
               <div className="tl-hold" data-testid="timeline-short-take">
                 <span>素材较短</span>

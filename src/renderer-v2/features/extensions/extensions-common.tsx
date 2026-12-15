@@ -209,9 +209,20 @@ export function extensionRowState(
   }
 }
 
-/** 详情里的「更新状态」。Git 来源的「版本」是一串提交号，不往句子里放。 */
+/**
+ * 详情里的「更新状态」。按状态说固定的中文，不摆主进程的原话（C4-15「更新状态改字」，yoyo 12-14「第四块字全按推荐」）：
+ * 原话里有 Skill、MCP、npm、PyPI、Git 和查询失败的英文报错，几乎每个自己导入的技能都写「本地 Skill 没有可验证的 Git 来源」。
+ * 有新版本的照旧。Git 来源的「版本」是一串提交号，不往句子里放。
+ */
 export function extensionUpdateStatus(item: ExtensionItem): string {
-  if (item.kind !== 'mcp' || item.update.state !== 'update-available') return item.update.reason || '尚未检查'
+  switch (item.update.state) {
+    case 'source-unknown': return '无法自动检查更新'
+    case 'unsupported': return '暂不支持自动检查更新'
+    case 'up-to-date': return '已是最新版本'
+    case 'check-failed': return '暂时无法检查更新，请稍后重试'
+    case 'update-available': break
+  }
+  if (item.kind !== 'mcp') return item.update.reason || '尚未检查'
   const latest = item.source.kind === 'git' ? null : item.latestVersion
   return `有新版本${latest ? ` ${latest}` : ''}。此项不在此处更新：推荐项使用经星芒核验的版本，无需处理；自行添加的如需更新，请先移除，再按新版本号重新添加。`
 }
@@ -438,20 +449,25 @@ export function ExtensionToolPicker({
  * 「自定义连接」点「添加」时先查的几样，按表单从上往下报第一处不对。名称照 Codex 的规矩只收字母、数字和 - _
  * （Claude Code 那边主进程放得更宽，这里取几个工具都认的那部分，一个名字才能同时给几个工具用）。
  * existing 是当前工具已经有的连接名：重名时 CLI 只回一句英文报错。
+ * bearerEnv 是网络服务「高级认证设置」里的「登录信息的名称」：Codex 只收环境变量名那样的写法，以前填了中文要到主进程
+ * 才报「Bearer Token 环境变量名无效」，这里先挡住（C4-46「连接表单书面」，yoyo 12-14「这些都要放进0.2.27」）。
  */
 export function customMcpProblem(input: {
   name: string
   transport: string
   source: string
+  bearerEnv?: string
   existing?: readonly string[]
 }): string | null {
   const name = input.name.trim()
   if (!name) return '请为此连接命名'
-  if (!/^[A-Za-z0-9_-]{1,40}$/.test(name)) return '名称只能用字母、数字和 - _，最多 40 位'
+  if (!/^[A-Za-z0-9_-]{1,40}$/.test(name)) return '名称仅限英文字母、数字、短横线和下划线，最多 40 个字符'
   if (input.existing?.includes(name)) return `已存在名为「${name}」的连接，请更换名称`
   const source = input.source.trim()
   if (input.transport === 'stdio') return source ? null : '请填写启动命令'
-  return /^https?:\/\/\S/i.test(source) ? null : '服务地址需以 http:// 或 https:// 开头'
+  if (!/^https?:\/\/\S/i.test(source)) return '服务地址需以 http:// 或 https:// 开头'
+  const bearerEnv = input.bearerEnv?.trim()
+  return bearerEnv && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(bearerEnv) ? '登录信息的名称仅限英文字母、数字和下划线，且不能以数字开头' : null
 }
 // Codex 的 `mcp list --json` 只报 unknown、unsupported、not_logged_in、bearer_token、o_auth 这几个词（0.46.0 到
 // 0.163.0 都一样）。以前认的是 authenticated、logged_in，Codex 从来不报，登录过的、带令牌的也一直挂着「需要登录授权」。
@@ -580,7 +596,7 @@ export function parseEnvironmentVariables(
         /^[A-Za-z_][A-Za-z0-9_]*$/.test(name) && typeof entry === 'string',
     )
   )
-    throw new Error('附加设置请按提供方说明原样粘贴，例如 {"名称": "值"}。')
+    throw new Error('附加设置请按提供方说明原样粘贴，例如 {"TOKEN": "值"}。')
   return result as Record<string, string>
 }
 const headerFormatError = '请求头每行一个，格式为「名称: 值」，例如 Authorization: Bearer 您的密钥。'
@@ -616,23 +632,31 @@ export function parseHttpHeaders(value: string): Record<string, string> {
 }
 
 /**
- * 勾上的别的工具里已经有同名连接的那几个。Codex、Grok 加同名的会把原来那条整条换掉，用户在那边自己配好的
- * 密钥就没了，所以加之前先问一遍各自的列表。读不到列表的工具不拦（和以前一样交给工具自己）。
+ * 勾上的工具里已经有同名连接的那几个。Codex、Grok 加同名的会把原来那条整条换掉，用户在那边自己配好的
+ * 密钥就没了，所以加之前先现问一遍各自的列表。有一个工具的列表没读全（读失败、只读出一部分）就整个不加：
+ * 读不到当成没有，正是要防的那种覆盖。写的那一刻主进程还会再查一次（mcpNameTakenOnWrite）。
  */
 export async function mcpNameTakenIn(
   api: Pick<V2Bridge, 'listProviderExtensions'>,
   targets: readonly Provider[],
   name: string,
   scope: 'user' | 'project',
+  codexViaDesktop = false,
 ): Promise<Provider[]> {
   const snapshots = await Promise.allSettled(targets.map((target) => api.listProviderExtensions(target)))
-  return targets.filter((target, index) => {
+  const lists = targets.map((target, index) => {
     const read = snapshots[index]
-    if (read?.status !== 'fulfilled') return false
+    const capability = read?.status === 'fulfilled' ? read.value.capabilities.mcp : null
+    if (read?.status !== 'fulfilled' || !capability?.list || capability.unreadScopes?.includes(scope))
+      throw new Error(`${extensionToolName(target, codexViaDesktop)} 的连接列表未能完整读取，本次未添加。请重新加载后重试。`)
+    return read.value.items
+  })
+  return targets.filter((target, index) => {
+    const items = lists[index] ?? []
     // Codex 的连接只有全局一层，项目里同名的也会盖住它，所以 Codex 不分层地看。
     const names = target === 'codex'
-      ? read.value.items.filter((item) => item.kind === 'mcp').map((item) => item.id)
-      : mcpNamesInScope(read.value.items, scope)
+      ? items.filter((item) => item.kind === 'mcp').map((item) => item.id)
+      : mcpNamesInScope(items, scope)
     return names.includes(name)
   })
 }
@@ -747,12 +771,12 @@ export function CuratedDetails({ item, hideScope }: { item: CuratedExtension; hi
       <dl className="v2-business-kv v2-curated-kv">
         <dt>提供方</dt>
         <dd>{item.publisher}</dd>
-        <dt>怎么运行</dt>
+        <dt>运行方式</dt>
         <dd>
           {curatedRuntimeLabels[item.runtime]}
           {network ? `，${network}` : ''}
         </dd>
-        <dt>装的是哪一版</dt>
+        <dt>版本</dt>
         <dd>{curatedVersionText(item)}</dd>
         {!hideScope && (
           <>

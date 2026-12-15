@@ -13,6 +13,7 @@
   "dependencies": {
     "@xyflow/react": "^12.11.3",
     "lucide-react": "^0.468.0",
+    "mediabunny": "^1.61.4",
     "react": "19.2.8",
     "react-dom": "19.2.8"
   },

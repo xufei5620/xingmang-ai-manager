@@ -28,6 +28,7 @@ const bridge: VideoStudioBridge & VideoStudioPriceBridge = {
   pickVideoStudioMusic: unused,
   readVideoStudioMusic: unused,
   generateAiImage: unused,
+  retryAiImageDownload: unused,
   cancelAiChat: unused,
 }
 
@@ -37,7 +38,7 @@ function clip(letter: string): AiVideoClip {
 
 // 开着的那一条视频存着的样子；首屏渲染不会写回去。
 function sourceOf(project: VideoStudioProject | null, warning = ''): VideoStudioSource {
-  return { read: () => project ?? createVideoStudioProject(), write: () => { throw new Error('a static render must not save the project') }, warning }
+  return { read: () => project ?? createVideoStudioProject(), write: () => { throw new Error('a static render must not save the project') }, save: () => { throw new Error('a static render must not save the project') }, warning }
 }
 
 function render(access: VideoStudioAccess, project: VideoStudioProject | null = null, warning = '', library?: VideoStudioLibraryPicker, defaultCollapseIdea = false) {

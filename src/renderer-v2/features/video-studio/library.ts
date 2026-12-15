@@ -21,6 +21,11 @@ export interface VideoStudioItem {
   /** 最后一次动它的时间（毫秒），列表按它排、按它分「今天」「昨天」「更早」。 */
   updatedAt: number
   project: VideoStudioProject
+  /**
+   * 「在创作工坊中打开」转过去的那个画布项目（C4-13「工坊开旧份」）：再点就打开它，不再每点一次新建一份同名副本。
+   * 只拿来跟这个账号眼下的画布项目清单比对，清单里没有（归档、删掉了）就当没转过。
+   */
+  canvasProjectId?: string
 }
 
 // 与主进程 electron/video-studio-project-store.ts 的 MAX_VIDEO_STUDIO_PROJECTS 是有意重复：那边不 import src。
@@ -28,6 +33,8 @@ export const maxVideoStudioProjects = 200
 export const maxVideoStudioItemNameLength = 40
 // 与主进程的 KEY_PATTERN 同一个写法：编号就是文件名的一部分。
 const itemIdPattern = /^[A-Za-z0-9_-]{1,64}$/
+// 画布项目编号在主进程是 36 位的小写十六进制加连字符；这里只拿它跟清单比对，读回来时放宽一点，认不出就当没转过。
+const canvasProjectIdPattern = /^[A-Za-z0-9_-]{1,64}$/
 /** 老版本手头那一条抄过来以后用的编号：写死一个，抄到一半重来也还是同一个文件，不会抄出两份。 */
 export const legacyCurrentVideoStudioItemId = 'legacy-current'
 /**
@@ -58,7 +65,7 @@ export function videoStudioProjectContent(project: VideoStudioProject): string {
 export function serializeVideoStudioItem(item: VideoStudioItem): VideoStudioProjectFile {
   return {
     key: item.id,
-    content: JSON.stringify({ version: 1, ...(item.name ? { name: item.name } : {}), updatedAt: item.updatedAt, project: serializeVideoStudioProject(item.project) }),
+    content: JSON.stringify({ version: 1, ...(item.name ? { name: item.name } : {}), updatedAt: item.updatedAt, ...(item.canvasProjectId ? { canvasProjectId: item.canvasProjectId } : {}), project: serializeVideoStudioProject(item.project) }),
   }
 }
 
@@ -72,7 +79,8 @@ export function restoreVideoStudioItem(file: VideoStudioProjectFile): VideoStudi
   if (!project) return null
   const name = cleanVideoStudioItemName(value.name)
   const updatedAt = typeof value.updatedAt === 'number' && Number.isFinite(value.updatedAt) && value.updatedAt > 0 ? value.updatedAt : 0
-  return { id: file.key, ...(name ? { name } : {}), updatedAt, project }
+  const canvasProjectId = typeof value.canvasProjectId === 'string' && canvasProjectIdPattern.test(value.canvasProjectId) ? value.canvasProjectId : undefined
+  return { id: file.key, ...(name ? { name } : {}), updatedAt, ...(canvasProjectId ? { canvasProjectId } : {}), project }
 }
 
 /** 新的在前；同一时刻的按编号排，免得每次读回来先后不一样。 */

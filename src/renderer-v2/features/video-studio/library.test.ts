@@ -122,6 +122,23 @@ describe('video studio library files', () => {
     expect(restoreVideoStudioLibrary(files).map((entry) => entry.id)).toEqual(['newer', 'good'])
   })
 
+  // 0.2.27 发版前复查 C4-13「工坊开旧份」：转进创作工坊的那个画布项目记在这一条的文件里，重开软件再点照样打开那一份。
+  it('keeps the canvas project a film was opened in, and forgets one it cannot recognise', () => {
+    const item: VideoStudioItem = { id: 'film-1', updatedAt: now, project: film('回家的猫'), canvasProjectId: '0f8e2c4a-1b2d-4c3e-9f00-1234567890ab' }
+    const file = serializeVideoStudioItem(item)
+    expect(JSON.parse(file.content)).toMatchObject({ canvasProjectId: '0f8e2c4a-1b2d-4c3e-9f00-1234567890ab' })
+    expect(restoreVideoStudioItem(file)).toEqual(item)
+    // 没转过的不写这一项。
+    expect(JSON.parse(serializeVideoStudioItem({ id: 'film-2', updatedAt: now, project: film('海边') }).content)).not.toHaveProperty('canvasProjectId')
+    // 认不出的编号当没转过，这一条照样列着。
+    const project = JSON.parse(file.content).project
+    for (const canvasProjectId of ['../escape', '', 42, 'x'.repeat(65)]) {
+      const restored = restoreVideoStudioItem({ key: 'odd', content: JSON.stringify({ version: 1, updatedAt: 1, canvasProjectId, project }) })
+      expect(restored).not.toBeNull()
+      expect(restored).not.toHaveProperty('canvasProjectId')
+    }
+  })
+
   it('names a film by what the customer called it, else its title or idea, and keeps a typed name to one short line', () => {
     expect(videoStudioItemName({ name: '我起的名字', project: { ...film('想法'), title: '片名' } })).toBe('我起的名字')
     expect(videoStudioItemName({ project: { ...film('想法'), title: '片名' } })).toBe('片名')

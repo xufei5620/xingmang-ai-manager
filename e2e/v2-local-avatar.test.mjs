@@ -19,7 +19,7 @@ after(async () => {
   await localAvatar.stop()
   localAvatar.assertNoPageErrors()
 })
-// This suite runs in the Windows renderer-v2-e2e shard, and its pages keep a 7s
+// This suite runs in the Windows renderer-v2-e2e-2 shard, and its pages keep a 7s
 // action default for the image work, far shorter than a cold Vite open there.
 // Mount on the shared budget first, spent as up to three navigations so a lost
 // one is retried rather than reported as the button never appearing.

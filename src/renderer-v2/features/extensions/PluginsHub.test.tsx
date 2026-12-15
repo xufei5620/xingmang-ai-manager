@@ -40,7 +40,7 @@ describe('plugins hub', () => {
   it('says why a family cannot be ticked in the approved words', () => {
     expect(hubChoiceNote({ state: 'installed', installs: [] }, 'claude')).toBe('已安装')
     expect(hubChoiceNote({ state: 'tool-missing' }, 'grok')).toBe('本机尚未安装 Grok CLI')
-    expect(hubChoiceNote({ state: 'vendor-only', vendor: 'claude' }, 'codex')).toBe('插件各家格式不通用，这一条只有 Claude 版')
+    expect(hubChoiceNote({ state: 'vendor-only', vendor: 'claude' }, 'codex')).toBe('插件格式因工具而异，此项仅提供 Claude 版本')
     expect(hubChoiceNote({ state: 'addable' }, 'codex')).toBeNull()
   })
 
@@ -62,6 +62,21 @@ describe('plugins hub', () => {
     expect(html).toContain('已安装')
     expect(html).toContain('本机尚未安装 Grok CLI')
     expect(html).toContain('data-testid="picker-grok-home"')
+  })
+
+  // C4-43：装到一半「前往首页安装」跟别的选项一起灰着，不能借它把正在装的框关掉。
+  it('greys the home page shortcut with the rest of the picker while an install is running', () => {
+    const html = renderToStaticMarkup(createElement(HubToolPicker, {
+      entry: { ...browser, installs: [installed('claude')], curated: undefined },
+      context: { tools: ['claude', 'codex'] },
+      selected: ['codex'],
+      onToggle: () => undefined,
+      onOpenHome: () => undefined,
+      disabled: true,
+      testId: 'picker',
+    }))
+    expect(html).toMatch(/aria-pressed="true" disabled="" data-testid="picker-codex"/)
+    expect(html.match(/<button[^>]*data-testid="picker-grok-home"[^>]*>/)?.[0]).toContain('disabled=""')
   })
 
   it('passes busy to the uninstall and marketplace removal confirmation dialogs so Esc and 取消 stay locked mid-operation', () => {

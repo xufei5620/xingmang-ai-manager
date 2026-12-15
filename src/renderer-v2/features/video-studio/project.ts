@@ -2,7 +2,7 @@ import { aiVideoUnconfirmedSubmissionMessage } from '../../../../electron/ai-vid
 import type { ImageSizePolicy } from '../../../../electron/ai-chat-protocol'
 import type { AiChatGroupSummary, AiChatImageInput, AiVideoClip, AiVideoGenerateInput, AiVideoProgressEvent, VideoStudioMusic, VideoStudioPlan } from '../../../../electron/ipc-contract'
 import { videoStudioPlanLimits } from '../../../../electron/video-studio-plan'
-import { buildChatCatalog, DEFAULT_VIDEO_MODELS, isChatImageGroup, pickChatGroup, resolveDefaultChatModel, type ChatCatalogEntry, type ChatGroupContext, type ChatGroupPreparation, type ChatSite } from '../chat/state'
+import { buildChatCatalog, DEFAULT_VIDEO_MODELS, isChatImageGroup, offersImageDownloadRetry, pickChatGroup, resolveDefaultChatModel, type ChatCatalogEntry, type ChatGroupContext, type ChatGroupPreparation, type ChatImageDownloadRetry, type ChatSite } from '../chat/state'
 import { preferredChatModelEntry } from '../chat/model-names'
 import { defaultImageOptions, fitImageOptions, type ImageOptionValues, type SharedImageSettings } from '../chat/image-settings'
 import { inspectModel } from '../chat/api'
@@ -74,11 +74,21 @@ export interface VideoStudioShot {
   drawing?: string
   /** 上一次让 AI 画图没画出来的原因。 */
   drawError?: string
+  /** 上一次画好了、照链接没下下来：「重新下载」那个按钮（同对话页，C4-10）。 */
+  drawDownload?: VideoStudioShotDrawDownload
   status: VideoStudioShotStatus
   stage?: AiVideoProgressEvent['stage']
   progress?: number
   delayed?: boolean
   error?: string
+}
+
+/**
+ * 主进程按请求号留着那张图的链接，拿它再下一次不发生图请求、不扣费。按钮、转圈、没成时换的说明同对话页那份
+ * （ChatImageDownloadRetry）；跟画图那几项一样只在这一次打开页面时有：重开星芒以后链接就不在了。
+ */
+export interface VideoStudioShotDrawDownload extends ChatImageDownloadRetry {
+  requestId: string
 }
 
 export interface VideoStudioSettings {
@@ -461,7 +471,7 @@ export function isVideoStudioShotDrawing(shot: VideoStudioShot): boolean {
 export function startVideoStudioShotDrawing(project: VideoStudioProject, id: string, requestId: string): VideoStudioProject {
   const shot = project.shots.find((item) => item.id === id)
   if (!shot || isVideoStudioShotBusy(shot) || shot.drawing) return project
-  return updateVideoStudioShot(project, id, ({ drawError: _error, ...rest }) => ({ ...rest, drawing: requestId }))
+  return updateVideoStudioShot(project, id, ({ drawError: _error, drawDownload: _download, ...rest }) => ({ ...rest, drawing: requestId }))
 }
 
 /**
@@ -472,11 +482,33 @@ export function finishVideoStudioShotDrawing(project: VideoStudioProject, id: st
   const shot = project.shots.find((item) => item.id === id)
   if (!shot || shot.drawing !== requestId) return project
   const image = typeof result === 'object' && 'assetId' in result ? videoStudioShotImage(result.assetId) : null
-  return updateVideoStudioShot(project, id, ({ drawing: _drawing, drawError: _error, ...rest }) => ({
+  const error = typeof result === 'object' && 'error' in result ? result.error : undefined
+  return updateVideoStudioShot(project, id, ({ drawing: _drawing, drawError: _error, drawDownload: _download, ...rest }) => ({
     ...rest,
     ...(image ? { image } : {}),
-    ...(typeof result === 'object' && 'error' in result ? { drawError: result.error } : {}),
+    ...(error !== undefined ? { drawError: error } : {}),
+    // 画好了、扣过费、只是没下下来：主进程留着链接，红字下面放「重新下载」，不用再画一次再付一次。
+    ...(error !== undefined && offersImageDownloadRetry(error) ? { drawDownload: { requestId, offered: true } } : {}),
   }))
+}
+
+/** 「重新下载」那一下的进展：转圈、没成时换的说明；null 是按钮和说明都不要了。只认还记着同一个请求号的那一镜。 */
+export function setVideoStudioShotDrawDownload(project: VideoStudioProject, id: string, requestId: string, next: ChatImageDownloadRetry | null): VideoStudioProject {
+  const shot = project.shots.find((item) => item.id === id)
+  if (!shot || shot.drawDownload?.requestId !== requestId) return project
+  return updateVideoStudioShot(project, id, ({ drawDownload: _download, ...rest }) => next ? { ...rest, drawDownload: { ...next, requestId } } : rest)
+}
+
+/**
+ * 重新下载成了：跟当时就下成了一样，红字去掉、换上这张图。这一镜这会儿在出视频或在画别的图就不换
+ * （图已经存进作品库），按钮也去掉。
+ */
+export function recoverVideoStudioShotDrawing(project: VideoStudioProject, id: string, requestId: string, assetId: string): VideoStudioProject {
+  const shot = project.shots.find((item) => item.id === id)
+  const image = videoStudioShotImage(assetId)
+  if (!shot || shot.drawDownload?.requestId !== requestId) return project
+  if (!image || isVideoStudioShotBusy(shot) || shot.drawing) return setVideoStudioShotDrawDownload(project, id, requestId, null)
+  return updateVideoStudioShot(project, id, ({ drawError: _error, drawDownload: _download, ...rest }) => ({ ...rest, image }))
 }
 
 /** 作品库里一张图的编号换成这一镜存的样子；编号不对是 null。 */
@@ -663,6 +695,19 @@ export function videoStudioUnconfirmedIndexes(project: VideoStudioProject, ids: 
 export function videoStudioUnconfirmedWarning(indexes: readonly number[], total: number): string {
   const subject = total === 1 ? '这一段' : indexes.length === total ? '这几段' : `其中第 ${indexes.map((index) => index + 1).join('、')} 段`
   return `${subject}上次提交时未收到星芒的响应：费用可能已扣除，但片段无法取回。重新生成将再次计费，可能产生重复扣费。`
+}
+
+/**
+ * 这次要生成的里面，上一单没等到结果就失败了、还记着请求号的那几段：轮到它们时先拿请求号接回（useVideoStudio 的 runShot），
+ * 接得回来不再扣费。结果不明的那几段没有任务号、接不回来，照旧算再付一次（另有「可能多扣一次」那句）。
+ */
+export function videoStudioResumeCount(project: VideoStudioProject, ids: readonly string[]): number {
+  return project.shots.filter((shot) => ids.includes(shot.id) && shot.requestId && !shot.unconfirmed && !isVideoStudioShotBusy(shot)).length
+}
+
+/** 确认框末尾那句：有要先接回的才说。 */
+export function videoStudioResumeNote(count: number): string {
+  return count > 0 ? `其中 ${count} 段将先接回上次已提交的任务，接回成功不再扣费。` : ''
 }
 
 /** 能拼了：至少一个镜头，每个镜头都有片段、没有正在生成的。 */

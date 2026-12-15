@@ -172,11 +172,14 @@ export function useToolbox(bridge: XingmangApi | null, enabled: boolean, scope: 
   }, [bridge, scope])
   // Antigravity 两张卡只看本机：程序在不在、写下的设置是不是当前这条线路的。没读到就留着上次的结果，
   // 一次都没读到就不摆这两张卡，不出红条：它们不是首页必须有的东西。
+  // 回的是这一次读到并摆上了没有：首页「重新检测」要等它读完再比（B08），没读到、读到时已经过时的都不比。
   const refreshAntigravity = useCallback(async () => {
-    if (!bridge || currentScope.current !== scope) return
+    if (!bridge || currentScope.current !== scope) return false
     const id = antigravityRequest.begin()
     const status = await createToolsApi(bridge).inspectAntigravity().catch(() => null)
-    if (status && active.current && currentScope.current === scope && id()) setAntigravity(status)
+    if (!status || !active.current || currentScope.current !== scope || !id()) return false
+    setAntigravity(status)
+    return true
   }, [bridge, scope])
   // 装完时主进程顺手回的那一份：比再查一次早，换了账号的就不要了。
   const noteAntigravityStatus = useCallback((status: AntigravityStatus) => {
@@ -388,6 +391,8 @@ export function useToolbox(bridge: XingmangApi | null, enabled: boolean, scope: 
   // 主进程换账号、换线路以后替 Antigravity 改完了设置（antigravity-service.ts 的 follow）：只重读这两张卡，
   // 外部客户端不跟着重新检测（复查 A 第 2 轮第 2 条）。
   useEffect(() => bridge?.onAntigravitySettingsFollowed?.(() => { void refreshAntigravity() }), [bridge, refreshAntigravity])
+  // 开机核完 Claude Desktop 的型号菜单（0.2.27 复查 L1）：只重读客户端那一栏，不强制重新盘点本机。
+  useEffect(() => bridge?.onExternalClientsChanged?.(() => { void refreshExternal(false, { quiet: true }).catch(() => undefined) }), [bridge, refreshExternal])
   const run = useCallback(async (key: string, label: string, operation: (report: ToolJobReport) => Promise<unknown>, options?: ToolJobOptions) => {
     if (locks.current.has(key)) return false
     locks.current.add(key)

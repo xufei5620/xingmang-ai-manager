@@ -77,6 +77,40 @@ test('bootstrap diagnostics capture failed modules without fixture secrets or fi
   assert.equal(page.listenerCount('response'), 0)
   assert.equal(socket.listenerCount('framereceived'), 0)
 })
+// Windows「对比度主题」（forced colors）会把作者写的 transparent 换成系统字色：底下那个原生输入框的字和占位字
+// 就压在 6 个格子上重影。原生框要退出强制配色保持透明，当前格的金边和光标也得换成系统色画出来。
+test('6-slot OTP keeps the native field invisible under Windows high contrast and still marks the current slot', async () => {
+  const page = await open('scenario=register')
+  try {
+    await page.emulateMedia({ forcedColors: 'active' })
+    const otp = page.getByTestId('register-code-otp')
+    const input = page.getByTestId('register-code')
+    await otp.waitFor()
+    const paint = (pseudo) => input.evaluate((el, which) => getComputedStyle(el, which).color, pseudo)
+    assert.equal(await paint('::placeholder'), 'rgba(0, 0, 0, 0)', 'the placeholder must not draw over the empty slots')
+    await input.click()
+    await page.keyboard.type('3fa')
+    assert.equal(await paint(null), 'rgba(0, 0, 0, 0)', 'typed characters show only in the slots')
+    await input.selectText()
+    assert.equal(await paint('::selection'), 'rgba(0, 0, 0, 0)')
+    await page.keyboard.press('End')
+    const active = await otp.locator('.auth-otp-slot[data-active="true"]').evaluate((el) => {
+      const style = getComputedStyle(el)
+      const caret = el.querySelector('.auth-otp-caret')
+      return { outline: style.outlineStyle, caret: caret ? getComputedStyle(caret).backgroundColor : null }
+    })
+    assert.equal(active.outline, 'solid', 'the current slot is marked without the box-shadow ring forced colors drops')
+    const canvasText = await page.evaluate(() => {
+      const probe = document.createElement('i')
+      probe.style.color = 'CanvasText'
+      document.body.append(probe)
+      const value = getComputedStyle(probe).color
+      probe.remove()
+      return value
+    })
+    assert.equal(active.caret, canvasText, 'the blinking caret stays visible')
+  } finally { await page.close() }
+})
 // 两套包各认一种账号、互不提对方（yoyo 2026-12-04）：历史账号的用例开历史站那套（packageSite=api），登录框里没有账号来源可选。
 async function calls(page) { return page.evaluate(() => JSON.parse(document.documentElement.dataset.calls || '[]')) }
 
@@ -1450,6 +1484,23 @@ test('registration authenticates through a separate login request before reporti
   } finally { await page.close() }
 })
 
+test('registration does not report success when the main process is not signed in after the automatic login', async () => {
+  const page = await open('scenario=register&sessionLost=1')
+  try {
+    await page.getByTestId('register-email').fill('fixture@example.test')
+    await page.getByTestId('register-code').fill('123456')
+    await page.getByTestId('register-user').fill('fixture-member')
+    await page.getByTestId('register-password').fill('fixture-password')
+    await page.getByTestId('auth-agree').check()
+    await page.getByTestId('register-submit').click()
+    await page.getByTestId('login-dialog').waitFor()
+    await page.getByTestId('auth-message').filter({ hasText: '登录状态未能保持' }).waitFor()
+    assert.equal(await page.getByTestId('login-account').inputValue(), 'fixture-member')
+    assert.equal(await page.getByTestId('login-password').inputValue(), 'fixture-password')
+    assert.deepEqual((await calls(page)).map((item) => item.method), ['register', 'login'])
+  } finally { await page.close() }
+})
+
 test('registering without ticking the agreement asks once in a prompt and goes on from 同意并注册', async () => {
   const page = await open('scenario=register')
   try {
@@ -1572,6 +1623,16 @@ test('welcome tells people it does more than code in the third card', async () =
     assert.deepEqual(await cards.allInnerTexts(), ['无需输入命令', '一个账号就够', '不止写代码'])
     assert.equal(await page.locator('.auth-welcome-feature').nth(2).locator('p').innerText(), '聊天、出图、画布、视频剪辑，用的是同一个账号。')
     assert.equal(await page.getByText('用量随时能对账').count(), 0)
+  } finally { await page.close() }
+})
+
+// 0.2.27 发版前复查 C4-39「历史欢迎去视频」（yoyo 12-14「这些都要放进0.2.27」）：历史站那套包的账号不能做视频，
+// 第三张小卡片不提视频剪辑；星芒站那套照旧。
+test('the history package welcome does not promise video editing in the third card', async () => {
+  const page = await open('scenario=welcome&packageSite=api')
+  try {
+    assert.deepEqual(await page.locator('.auth-welcome-feature strong').allInnerTexts(), ['无需输入命令', '一个账号就够', '不止写代码'])
+    assert.equal(await page.locator('.auth-welcome-feature').nth(2).locator('p').innerText(), '聊天、出图、画布，用的是同一个账号。')
   } finally { await page.close() }
 })
 
@@ -2040,8 +2101,16 @@ test('blank registration points out the unticked agreement inline alongside fiel
     await page.getByTestId('register-agree-error').waitFor()
     assert.equal(await page.getByTestId('register-agree-error').innerText(), '请阅读并勾选同意《用户协议》和《隐私政策》')
     assert.equal(await page.getByTestId('register-agree-prompt').count(), 0)
-    await page.getByTestId('auth-agree').check()
+    // C4-36：红字挂在勾选框上，读屏软件 Tab 回勾选框时连同红字一起念；勾上以后两样都撤掉。
+    const agree = page.getByTestId('auth-agree')
+    assert.equal(await agree.getAttribute('aria-invalid'), 'true')
+    const describedBy = await agree.getAttribute('aria-describedby')
+    assert.ok(describedBy)
+    assert.equal(await page.locator(`[id="${describedBy}"]`).getAttribute('data-testid'), 'register-agree-error')
+    await agree.check()
     assert.equal(await page.getByTestId('register-agree-error').count(), 0)
+    assert.equal(await agree.getAttribute('aria-invalid'), null)
+    assert.equal(await agree.getAttribute('aria-describedby'), null)
   } finally { await page.close() }
 })
 
@@ -2085,5 +2154,41 @@ test('alphanumeric 6-slot OTP supports typing, backspace, arrow navigation, past
       await otp.locator('.auth-otp-slot').evaluateAll((nodes) => nodes.map((node) => node.textContent)),
       ['3', 'f', 'a', '9', 'c', '1'],
     )
+  } finally { await page.close() }
+})
+
+test('6-slot OTP overwrites the clicked slot when full and pulls the code out of a pasted sentence', async () => {
+  const page = await open('scenario=register')
+  try {
+    await page.context().grantPermissions(['clipboard-read', 'clipboard-write'], { origin: base })
+    const otp = page.getByTestId('register-code-otp')
+    const input = page.getByTestId('register-code')
+    await otp.waitFor()
+    const slots = () => otp.locator('.auth-otp-slot').evaluateAll((nodes) => nodes.map((node) => node.textContent))
+
+    // 填满以后点第 2 格改字：换掉这一格，最后一位不能被挤掉，光标停到下一格。
+    await input.click()
+    await page.keyboard.type('3fa9c1')
+    const second = await otp.locator('.auth-otp-slot[data-slot-index="1"]').boundingBox()
+    await page.mouse.click(second.x + second.width / 2, second.y + second.height / 2)
+    await page.keyboard.type('e')
+    assert.deepEqual(await slots(), ['3', 'e', 'a', '9', 'c', '1'])
+    assert.equal(await input.inputValue(), '3ea9c1')
+    assert.equal(await otp.locator('.auth-otp-slot[data-active="true"]').getAttribute('data-slot-index'), '2')
+    await page.keyboard.type('b')
+    assert.equal(await input.inputValue(), '3eb9c1')
+
+    // 从邮件里整句复制：只取出那 6 位，原来框里的字整个换掉。
+    await page.evaluate((text) => navigator.clipboard.writeText(text), '验证码：7D2E4F，10 分钟内有效')
+    await input.focus()
+    await page.keyboard.press('ControlOrMeta+V')
+    assert.equal(await input.inputValue(), '7d2e4f')
+    assert.deepEqual(await slots(), ['7', 'd', '2', 'e', '4', 'f'])
+
+    // 不像验证码的一小段照旧逐字放进去。
+    await input.fill('')
+    await page.evaluate((text) => navigator.clipboard.writeText(text), '3fa')
+    await page.keyboard.press('ControlOrMeta+V')
+    assert.equal(await input.inputValue(), '3fa')
   } finally { await page.close() }
 })

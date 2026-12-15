@@ -7,7 +7,7 @@ import { aiImageKeptUnsavedMessage } from './ai-image-service'
 import { computeCanvasGraphRevision } from './canvas-fingerprint'
 import { parseCanvasStartRunInput } from './canvas-request-parser'
 import { canvasRunChargeFirstCheckMs, createCanvasRunChargeChecker } from './canvas-run-charges'
-import { createCanvasRunService } from './canvas-run-service'
+import { createCanvasRunService, type CanvasRunPublication } from './canvas-run-service'
 import type { CanvasNodeExecutionContext } from './canvas-run-engine'
 import { CanvasRunStore } from './canvas-run-store'
 import type { CanvasRunAsset, CanvasRunCacheEntry, CanvasRunGraph, CanvasRunRecord, CanvasRunScope } from './canvas-run-contract'
@@ -840,6 +840,79 @@ describe('canvas run download recovery', () => {
       // Anything else reaches the canvas as it was said.
       heldDownloads.retryDownload.mockRejectedValueOnce(new Error('图片已生成但本地保存失败'))
       await expect(service.recoverImageDownload({ userId: 7, ownerId: 9, projectId, runId: failed.runId, nodeId: 'image' })).rejects.toThrow('图片已生成但本地保存失败')
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  // 发版前复查 C4-28：停止后接着收的那张图没下下来，告诉画布是哪个节点，那个节点也能「重新下载」。
+  it('tells the canvas which stopped node has a picture to download again, and fills it in', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-canvas-recovery-'))
+    try {
+      const owned = new Map<string, CanvasRunAsset>()
+      const store = new CanvasRunStore({
+        rootDirectory: root,
+        assets: {
+          readOwned: async (_userId, assetId) => {
+            const stored = owned.get(assetId)
+            if (!stored) throw new Error('missing')
+            const { kind: _kind, ...rest } = stored
+            return { asset: rest }
+          },
+        },
+      })
+      const held = new Set<string>()
+      const heldDownloads = {
+        hasHeldDownload: vi.fn((userId: number, requestId: string, expectedProjectId?: string) => userId === 7 && expectedProjectId === projectId && held.has(requestId)),
+        retryDownload: vi.fn(async (_userId: number, requestId: string) => {
+          held.delete(requestId)
+          owned.set(pictureId, { kind: 'image', assetId: pictureId, localUrl: `xingmang-asset://image/${pictureId}`, mimeType: 'image/png' })
+          return [{ assetId: pictureId, localUrl: `xingmang-asset://image/${pictureId}`, mimeType: 'image/png' as const, fileName: 'a.png', width: 1024, height: 1024 }]
+        }),
+      }
+      let dispatched!: string
+      const service = createCanvasRunService({
+        store,
+        heldDownloads,
+        executors: {
+          text: async ({ node }) => ({ outputText: node.data.prompt }),
+          image: (context) => new Promise((_resolve, reject) => {
+            dispatched = `canvas-run:${context.attemptId}`
+            context.signal.addEventListener('abort', () => reject(new Error('已停止等待')), { once: true })
+          }),
+          video: async () => ({ assets: [] }),
+        },
+      })
+      const published: CanvasRunPublication[] = []
+      service.subscribe((publication) => { if (publication.event.type === 'run-download-held') published.push(publication) })
+      const graph = pictureWorkflow()
+      const handle = await service.start({ userId: 7, ownerId: 9, projectId, graphRevision: computeCanvasGraphRevision(graph), graph, scope: { kind: 'all' } })
+      await vi.waitFor(() => expect(dispatched).toBeTypeOf('string'))
+      handle.cancel()
+      // The picture came back after the stop but did not download; the link is held.
+      held.add(dispatched)
+      const noted = service.noteHeldImageDownload(7, dispatched)
+      const stopped = await handle.promise
+      await noted
+      expect(stopped.nodes.find((node) => node.nodeId === 'image')).toMatchObject({ state: 'cancelled', attempts: [{ state: 'cancelled' }] })
+      expect(published).toEqual([{
+        userId: 7,
+        ownerId: 9,
+        event: { version: 1, type: 'run-download-held', runId: stopped.runId, graphRevision: stopped.graphRevision, sequence: stopped.events.at(-1)!.sequence + 1, at: expect.any(String), nodeId: 'image' },
+      }])
+      expect((await service.listRuns(7, projectId))[0].nodes.find((node) => node.nodeId === 'image')).toMatchObject({
+        state: 'cancelled', recoverableDownload: true, errorMessage: aiImageDownloadMessages.failed,
+      })
+      // Nothing for a picture this account does not have, or one that is not held any more.
+      await service.noteHeldImageDownload(8, dispatched)
+      await service.noteHeldImageDownload(7, 'canvas-run:missing')
+      expect(published).toHaveLength(1)
+
+      await expect(service.recoverImageDownload({ userId: 7, ownerId: 9, projectId, runId: stopped.runId, nodeId: 'image' })).resolves.toEqual({ outcome: 'recovered' })
+      const recovered = await service.getRun(7, stopped.runId)
+      expect(recovered!.nodes.find((node) => node.nodeId === 'image')).toMatchObject({ state: 'succeeded', attempts: [{ state: 'succeeded', candidates: [{ asset: { assetId: pictureId } }] }] })
+      await service.noteHeldImageDownload(7, dispatched)
+      expect(published).toHaveLength(1)
     } finally {
       fs.rmSync(root, { recursive: true, force: true })
     }
