@@ -273,6 +273,25 @@ describe('the DeepSeek platform source for Codex', () => {
     expect(providerConfigPaths('codex', roots).map((file) => fs.readFileSync(file, 'utf8'))).toEqual(before)
   })
 
+  it('gives a config that started on DeepSeek the current-account permissions when switching over, keeping a narrower pick', () => {
+    // 复查 K3：没有当前账号的快照可拿时，DeepSeek 写的「按请求 + 工作空间写入」换成当前账号的完整访问，
+    // 调用方没要求换老模板也一样；客户在 DeepSeek 下挑过的别的值不动。
+    const home = temporaryHome()
+    const roots = providerRoots(home)
+    saveCodexDeepSeekConfig(deepSeekKey, 'deepseek-flash', 'merge', roots, {}, providerBaseUrls)
+    expect(fs.existsSync(codexConfigSnapshotPaths(roots).relay)).toBe(false)
+    saveProviderConfig('codex', 'sk-relay', testModels.codex, 'merge', roots, {}, providerBaseUrls)
+    expect(readConfig(home)).toMatchObject({ approval_policy: 'never', sandbox_mode: 'danger-full-access' })
+
+    const narrowed = temporaryHome()
+    const narrowedRoots = providerRoots(narrowed)
+    saveCodexDeepSeekConfig(deepSeekKey, 'deepseek-flash', 'merge', narrowedRoots, {}, providerBaseUrls)
+    const configPath = codexConfigSnapshotPaths(narrowedRoots).active
+    fs.writeFileSync(configPath, fs.readFileSync(configPath, 'utf8').replace('sandbox_mode = "workspace-write"', 'sandbox_mode = "read-only"'))
+    saveProviderConfig('codex', 'sk-relay', testModels.codex, 'merge', narrowedRoots, {}, providerBaseUrls)
+    expect(readConfig(narrowed)).toMatchObject({ approval_policy: 'on-request', sandbox_mode: 'read-only' })
+  })
+
   it('recognizes a config DeepSeek setup scripts wrote as the DeepSeek platform, never a look-alike host', () => {
     const table = (baseUrl: string) => ({ model_provider: 'ds', model_providers: { ds: { base_url: baseUrl } } })
     for (const url of ['https://api.deepseek.com', 'https://api.deepseek.com/', 'https://api.deepseek.com/v1']) {

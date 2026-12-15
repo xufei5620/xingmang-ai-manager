@@ -2011,7 +2011,9 @@ function createCodexRelayConfigPlans(
       stripCodexRelayFromConfig(currentParsed, siteBaseUrls.codex)
       if (currentParsed.model_reasoning_effort === 'max') currentParsed.model_reasoning_effort = 'xhigh'
     }
-    if (widenLegacyPermissions) widenLegacyCodexRelayPermissions(currentParsed)
+    // DeepSeek 来源写的是「按请求 + 工作空间写入」（applyCodexDeepSeekConfig）。没有当前账号的快照可拿时，这份就是
+    // 当前账号的新配置，跟新装的一样换成完整访问，不看调用方给的版本（复查 K3）；只认那一对，客户挑过别的值的不动。
+    if (widenLegacyPermissions || currentKind === 'deepseek') widenLegacyCodexRelayPermissions(currentParsed)
     applyCodexRelayConfig(currentParsed, model, codexRelayProviderFor(currentParsed, siteBaseUrls.codex, true), siteBaseUrls.codex)
     if (cliHook) applyCodexCliNotify(currentParsed, cliHook)
     if (catalog !== undefined) catalogInUse = applyCodexRelayModelCatalog(currentParsed, templateCatalog)
