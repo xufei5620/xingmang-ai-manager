@@ -25,10 +25,11 @@ import { createTimeText, type CreateExtraItem, type CreateExtraKind, type Create
 import { useCreateLibrary } from './useCreateLibrary'
 import { canvasIntakeDoneMessage, canvasIntakeErrorMessage, canvasIntakeProjects, sameCanvasIntakeProjects, submitCanvasMediaIntake, type CanvasIntakeMediaType, type CanvasIntakeProject } from './canvas-intake'
 import { newCanvasErrorMessage, newCanvasNotOpenedMessage } from './new-canvas'
+import { loadPage } from '../app/page-load'
 import './create.css'
 
 // 视频工作台连着拼片那一套（WebCodecs、后台线程）比较重，打开第一条视频时才读。
-const VideoStudioPage = lazy(() => import('../video-studio/VideoStudioPage').then((module) => ({ default: module.VideoStudioPage })))
+const VideoStudioPage = lazy(loadPage(() => import('../video-studio/VideoStudioPage').then((module) => ({ default: module.VideoStudioPage }))))
 
 export interface OpenVideoProjectInCanvasPayload {
   projectKey: string

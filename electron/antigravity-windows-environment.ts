@@ -48,7 +48,8 @@ export const antigravityEnvironmentAnnounceTimeoutMs = 120_000
 // 撤、读这两步起不来、被掐断、读完也对不上时上屏的话（同 parse* 里认不出回答时那几句）。PowerShell 的原话
 // 是整条命令行加系统语言的 stderr，不上屏，挂在 cause 上进日志。
 const clearUnconfirmedMessage = '无法确认 Antigravity 的连接设置是否已撤除，请重试'
-const readFailedMessage = '无法读取 Antigravity 的设置'
+// 读的是 0.2.25、0.2.26 写在用户环境变量里的那份，跟读不懂设置文件分开说（yoyo 12-15「反重力设置提示」，复查 A2）。
+const readFailedMessage = '无法读取 Antigravity 以前的设置，请稍后重试；如仍失败，请联系客服。'
 
 // 受限语言模式那一段读、撤、通知系统都要 Microsoft.PowerShell.Management；读的那条还要 Utility 出 JSON
 // （buildPowerShellModuleImportStatement 总会带上 Utility）。普通模式下读的那条同样先导入，理由同 stale-proxy-environment.ts。

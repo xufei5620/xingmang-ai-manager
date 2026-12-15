@@ -75,6 +75,7 @@ import {
   planSubscription,
   planTermText,
   planUsageText,
+  purchaseBalanceGoneNotice,
   purchaseMethodFor,
   purchasePlanNotice,
   rechargeRunwayText,
@@ -307,7 +308,10 @@ export function AccountRecharge({
     quoteRequest.invalidate()
     setQuote(null)
   }
-  const [purchase, setPurchase] = useState<(Plan & { renewing?: boolean }) | null>(null)
+  const [purchase, setPurchase] = useState<Plan | null>(null)
+  // 从「续费」点进来的，框的标题写「续费」。单独记：套餐列表重读后框里换成后台那份（followPlans），
+  // 原来记在套餐上的这一笔跟着丢了，标题变成「购买」（B33，接手 #2375）。
+  const [purchaseRenewing, setPurchaseRenewing] = useState(false)
   const [purchaseMethod, setPurchaseMethod] = useState('balance')
   const rechargeCardRef = useRef<HTMLDivElement>(null)
   // 框开着时后台改了这个套餐（价格、内容）或者下架了：框顶那条说清楚；下架了付款按钮灰着（N3）。
@@ -514,6 +518,9 @@ export function AccountRecharge({
           ? fresh.paymentMethods.find((item) => item.type === paymentMethod.type) ?? null
           : paymentMethod
         if (!activeMethod) throw new Error('当前支付方式暂不可用，请重新选择。')
+        // 页面摆着的这段时间后台可能调高了最低充值额：按刚读到的那份再核一遍，不再按旧额度下单（M4，接手 #2375）。
+        // 上面已经把新的一份换进页面，金额框下面同时写出这一句。
+        if (fresh) validateTopupAmount(value, Math.max(fresh.minTopup ?? 1, activeMethod.minTopup ?? 0))
         const freshOffer = fresh ? { discounts: fresh.discounts, creditMultiplier: fresh.creditMultiplier } : null
         const freshCredited = topupCreditedUsd(next.amount, fresh?.creditMultiplier ?? info.data?.creditMultiplier)
         const freshGift = fresh ? topupGift(next.amount, fresh) : null
@@ -560,11 +567,14 @@ export function AccountRecharge({
       const short = balancePurchaseLine(balanceUsd, plan).short
       setPurchaseMethod((current) => purchaseMethodFor(plan, channels, short, current))
     }
-    const notice = purchasePlanNotice(next.change, seen, plan)
+    // 价格、内容都没变，可后台把它改成不能用余额付了，客户选的正是余额：上面已把支付方式换掉，这次不下单（M2）。
+    // 以前照样按余额下单，被后台拒掉，弹一句后台的原话。
+    const balanceGone = next.change === 'none' && purchaseMethod === 'balance' && !next.plan.allowBalancePay
+    const notice = balanceGone ? purchaseBalanceGoneNotice : purchasePlanNotice(next.change, seen, plan)
     if (notice) setPurchaseNotice({ ...notice, gone: next.change === 'gone' })
     // 又上架了：「已下架」那条和灰着的付款按钮一起收起；价格那条留着，客户还没再点过。
     else setPurchaseNotice((current) => current?.gone ? null : current)
-    return next.change === 'none'
+    return next.change === 'none' && !balanceGone
   }
   // 框开着时列表在后台重读过（窗口回到前台、付款结果回来）：框里跟着换，不再摆着旧价。
   useEffect(() => {
@@ -624,7 +634,8 @@ export function AccountRecharge({
     const short = balancePurchaseLine(balanceUsd, plan).short
     operation.clear()
     setPurchaseNotice(null)
-    setPurchase({ ...plan, renewing })
+    setPurchase(plan)
+    setPurchaseRenewing(renewing)
     setPurchaseMethod(purchaseMethodFor(plan, channels, short))
   }
   // 「去充值差额」只给能用余额买的套餐：历史账号的套餐都不能用余额买（后台不许用余额买的套餐同理），叫客户先充值
@@ -1187,7 +1198,7 @@ export function AccountRecharge({
       </Dialog>
       <Dialog
         open={Boolean(purchase)}
-        title={`${purchase?.renewing ? '续费' : '购买'}${purchase?.title ?? '订阅'}`}
+        title={`${purchaseRenewing ? '续费' : '购买'}${purchase?.title ?? '订阅'}`}
         onClose={() => setPurchase(null)}
         busy={operation.busy === 'subscribe'}
         footer={
