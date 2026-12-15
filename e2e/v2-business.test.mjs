@@ -2605,6 +2605,26 @@ test('a custom connection leaves alone a same-named one another picked tool alre
   }
 })
 
+// #2375 B21「连接读不到不加」（yoyo 12-15 回「全部按照推荐」）：勾上的工具里有一个的连接列表没读全，整个不加，
+// 免得把读不到的那条同名连接换掉。
+test('a custom connection is not added while a picked tool could not read its connection list', async () => {
+  const page = await fixture('page=extensions&installedProviders=claude,codex&extensionOk&claudeMcpUnread')
+  try {
+    await hubCatalogReady(page)
+    await openHubAdd(page, 'mcp')
+    const dialog = page.getByRole('dialog', { name: '自定义连接', exact: true })
+    await dialog.getByTestId('mcp-name').fill('my-db')
+    await dialog.getByTestId('mcp-source').fill('npx')
+    await dialog.getByTestId('mcp-form-tools-codex').click()
+    await dialog.getByTestId('mcp-form-submit').click()
+    await dialog.getByText('Claude Code 的连接列表未能完整读取，本次未添加。请重新加载后重试。', { exact: true }).waitFor()
+    assert.equal((await callsNamed(page, 'extension')).length, 0)
+    assert.equal((await callsNamed(page, 'add-mcp')).length, 0)
+  } finally {
+    await page.close()
+  }
+})
+
 // 同类对比 备选 5：Claude Code 全局里自己加的一条连接，「+」装到别的工具。界面只把名字交给主进程，已经有的不给勾。
 test('a connection added in Claude Code is copied to the tools that do not have it yet', async () => {
   const page = await fixture(`${hubAllTools}&extensionOk&claudeMcp=docs&codexMcp=docs`)

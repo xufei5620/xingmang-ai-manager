@@ -51,15 +51,44 @@ describe('mcpNameTakenIn', () => {
     const listProviderExtensions = vi.fn(async (provider: Snapshot['provider']) => {
       if (provider === 'codex') return snapshot('codex', [{ id: 'github', scope: 'project' }])
       if (provider === 'grok') return snapshot('grok', [{ id: 'github', scope: 'project' }, { id: 'docs', scope: 'user', kind: 'skill' }])
-      throw new Error('列表读不到')
+      return snapshot(provider, [{ id: 'github', scope: 'project' }])
     })
     const api: Pick<V2Bridge, 'listProviderExtensions'> = { listProviderExtensions }
 
-    // Codex 不分层：项目里同名的会盖住全局那条。Grok 只看要装进去的那一层；读不到列表的 Claude Code 不拦。
+    // Codex 不分层：项目里同名的会盖住全局那条。Claude Code、Grok 只看要装进去的那一层。
     expect(await mcpNameTakenIn(api, ['claude', 'codex', 'grok'], 'github', 'user')).toEqual(['codex'])
-    expect(await mcpNameTakenIn(api, ['codex', 'grok'], 'github', 'project')).toEqual(['codex', 'grok'])
+    expect(await mcpNameTakenIn(api, ['claude', 'codex', 'grok'], 'github', 'project')).toEqual(['claude', 'codex', 'grok'])
     expect(await mcpNameTakenIn(api, ['grok'], 'docs', 'user')).toEqual([])
     expect(await mcpNameTakenIn(api, [], 'github', 'user')).toEqual([])
+  })
+
+  it('stops instead of treating a list it could not read as having no such name', async () => {
+    const unreadable = ' 的连接列表未能完整读取，本次未添加。请重新加载后重试。'
+    const failing = (failure: 'rejected' | 'unlisted' | 'user-file') => ({
+      listProviderExtensions: vi.fn(async (provider: Snapshot['provider']): Promise<Snapshot> => {
+        const read = snapshot(provider, [])
+        if (provider !== 'claude') return read
+        if (failure === 'rejected') throw new Error('列表读不到')
+        if (failure === 'unlisted') return { ...read, capabilities: { ...read.capabilities, mcp: { list: false, reason: 'MCP 列表读取失败' } } }
+        // ~/.claude.json 读坏了：读出来的照列，但全局那层说不准有没有同名。
+        return { ...read, capabilities: { ...read.capabilities, mcp: { list: true, reason: null, unreadScopes: ['user', 'local'] } } }
+      }),
+    } satisfies Pick<V2Bridge, 'listProviderExtensions'>)
+
+    for (const failure of ['rejected', 'unlisted', 'user-file'] as const) {
+      await expect(mcpNameTakenIn(failing(failure), ['codex', 'claude'], 'github', 'user')).rejects.toThrow(`Claude Code${unreadable}`)
+    }
+    // 读坏的那份只管全局，往项目里加照常查。
+    expect(await mcpNameTakenIn(failing('user-file'), ['claude'], 'github', 'project')).toEqual([])
+  })
+
+  it('names the Codex desktop app when only the desktop app is installed', async () => {
+    const api: Pick<V2Bridge, 'listProviderExtensions'> = {
+      listProviderExtensions: vi.fn(async () => { throw new Error('列表读不到') }),
+    }
+
+    await expect(mcpNameTakenIn(api, ['codex'], 'github', 'user', true))
+      .rejects.toThrow('Codex 桌面端 的连接列表未能完整读取，本次未添加。请重新加载后重试。')
   })
 })
 
