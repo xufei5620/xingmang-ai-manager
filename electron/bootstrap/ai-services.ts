@@ -15,7 +15,7 @@ import { AiAssetStore } from '../ai-asset-store'
 import { AiAudioAssetStore } from '../ai-audio-asset-store'
 import { createChatAttachmentService, prepareImageReference, type ChatImageCodec } from '../ai-chat-attachments'
 import { AI_CHAT_STREAM_LIMITS, createAiChatService } from '../ai-chat-service'
-import { createAiImageService } from '../ai-image-service'
+import { buildImageDownloadHeldNotice, createAiImageService } from '../ai-image-service'
 import { createAiMediaAssetService, type AiMediaAssetService } from '../ai-media-asset-service'
 import { createAccountWorksTransfer } from '../data-transfer-works'
 import { createCanvasProjectsMigration } from '../data-transfer-canvas'
@@ -577,6 +577,13 @@ export function createRealmBusinesses(options: RealmBusinessesOptions) {
       onFinishedAfterStop: (outcome) => {
         if ('error' in outcome) runtimeLog.log('warn', 'chat', 'image.after-stop.failed', '停止后继续收的图没收到', outcome)
         else runtimeLog.log('info', 'chat', 'image.after-stop.stored', '停止后继续收的图已存入作品库', outcome)
+        // 生成了、扣了费、没下下来：告诉点停止的那个页面，那条回复下面放「重新下载」（C4-28）。页面关了就算了，链接照样记着。
+        const notice = buildImageDownloadHeldNotice(outcome)
+        if (!notice) return
+        BrowserWindow.getAllWindows()
+          .map((window) => window.webContents)
+          .find((contents) => contents.id === notice.senderId && !contents.isDestroyed())
+          ?.send(ipcEventChannels.onAiChatStream, notice.event)
       },
       onRemoteDownloadFailed: (entry) => runtimeLog.log('warn', 'chat', 'image.download.failed', '图片已生成但下载失败', entry),
       // Gemini 带参考图走对话接口，作品库里 4K 的成图也会拿来当参考图，先缩到对话附图那个标准再发。
@@ -610,6 +617,16 @@ export function createRealmBusinesses(options: RealmBusinessesOptions) {
       onFinishedAfterStop: (outcome) => {
         if ('error' in outcome) runtimeLog.log('warn', 'canvas', 'image.after-stop.failed', '停止后继续收的图没收到', outcome)
         else runtimeLog.log('info', 'canvas', 'image.after-stop.stored', '停止后继续收的图已放进素材库', outcome)
+        // 生成了、扣了费、没下下来：告诉画布是哪个节点，那个节点下放「重新下载」（C4-28）。canvasRuns 在下面建，
+        // 这里只在停止以后才会被叫到。
+        if ('error' in outcome && outcome.downloadHeld) {
+          void canvasRuns.noteHeldImageDownload(outcome.downloadHeld.userId, outcome.requestId).catch((error: unknown) => {
+            runtimeLog.log('warn', 'canvas', 'image.after-stop.notice.failed', '没能告诉画布哪张图可以重新下载', {
+              requestId: outcome.requestId,
+              reason: error instanceof Error ? error.message : String(error),
+            })
+          })
+        }
       },
       onRemoteDownloadFailed: (entry) => runtimeLog.log('warn', 'canvas', 'image.download.failed', '图片已生成但下载失败', entry),
       prepareReference: (bytes) => prepareImageReference(bytes, nativeChatImageCodec),

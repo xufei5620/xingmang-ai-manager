@@ -3,7 +3,7 @@ import { platformApi } from '../../platform-api'
 import { chatTextFileFullMessage } from '../../../../electron/ai-chat-protocol'
 import type { AiChatAsset, AiChatGroupSummary, AiVideoClip, AiVideoGenerateInput } from '../../../../electron/ipc-contract'
 import { canEditImages, chatLimits, inspectModel, validateChatRequest, validateImageRequest, type ChatApi } from './api'
-import { activeConversation, addDraftImages, applyStreamEvent, attachmentErrorMessage, chatImageDownloadRetryFailure, offersImageDownloadRetry, recoverImages, type ChatImageDownloadRetry, autoConversationTitle, buildChatCatalog, changeConversation, chatErrorMessage, completeImages, continueInNewConversation, createConversation, createId, isConversationTooLongMessage, isGenerating, offlineSendMessage, pendingChatGroups, pickChatGroup, planTurn, removeDraftImage, renameConversation, saveConversation, setConversationPinned, settleChatModel, updateRequest, type ChatMessage, type ChatMode, type ChatSettings, type ChatSite, type ChatWorkspace, type Conversation, addDraftFiles, draftFileRoom, fileAttachmentErrorMessage, fileTruncationNotice, removeDraftFile, addChatPhrase, removeChatPhrase, pastedNothingMessage, customImageSizeRule, videoStartImageLimitMessage, pickImageEditModel, imageEditModelSwitchedNotice } from './state'
+import { activeConversation, addDraftImages, applyStreamEvent, attachmentErrorMessage, chatImageDownloadRetryFailure, holdStoppedImageDownload, isAwaitingStoppedImage, offersImageDownloadRetry, recoverImages, type ChatImageDownloadRetry, autoConversationTitle, buildChatCatalog, changeConversation, chatErrorMessage, completeImages, continueInNewConversation, createConversation, createId, isConversationTooLongMessage, isGenerating, offlineSendMessage, pendingChatGroups, pickChatGroup, planTurn, removeDraftImage, renameConversation, saveConversation, setConversationPinned, settleChatModel, updateRequest, type ChatMessage, type ChatMode, type ChatSettings, type ChatSite, type ChatWorkspace, type Conversation, addDraftFiles, draftFileRoom, fileAttachmentErrorMessage, fileTruncationNotice, removeDraftFile, addChatPhrase, removeChatPhrase, pastedNothingMessage, customImageSizeRule, videoStartImageLimitMessage, pickImageEditModel, imageEditModelSwitchedNotice } from './state'
 import { autosaveDelay, ChatStorageError, conversationLimitMessage, createHistoryWriter, MAX_CONVERSATIONS, registerHistoryFlusher, unreadableConversationsNotice, type LoadedChatHistory } from './storage'
 import { useLatestRequest } from '../../latest-request'
 import { aiImageDownloadMessages } from '../../../../electron/ai-image-download-messages'
@@ -89,6 +89,12 @@ export function useChatController(api: ChatApi, scope: string, initial: LoadedCh
     const message = chatErrorMessage(reason)
     commit((workspace) => applyStreamEvent(workspace, { requestId, type: 'error', message }))
     if (mode === 'image' && offersImageDownloadRetry(message)) setImageDownload(requestId, { offered: true })
+  }
+  // 停了以后接着收的那张图没下下来（C4-28）：那条回复换成「已生成但下载失败」，跟当场没下下来一样放「重新下载」。
+  const holdStoppedDownload = (requestId: string) => {
+    if (!isAwaitingStoppedImage(stateRef.current, requestId)) return
+    commit((workspace) => holdStoppedImageDownload(workspace, requestId))
+    setImageDownload(requestId, { offered: true })
   }
   // 点了「重新下载」：主进程照留着的链接再下一次，不发生图请求、不扣费。成了那条回复显示图，没成按原因换说明。
   const retryImageDownload = async (requestId: string) => {
@@ -320,7 +326,9 @@ export function useChatController(api: ChatApi, scope: string, initial: LoadedCh
     alive.current = true
     const owner = epoch.begin()
     const unsubscribe = api.subscribe((event) => {
-      if (!alive.current || !owner() || !requests.current.has(event.requestId)) return
+      if (!alive.current || !owner()) return
+      if (event.type === 'image-download-held') { holdStoppedDownload(event.requestId); return }
+      if (!requests.current.has(event.requestId)) return
       commit((current) => applyStreamEvent(current, event))
       if (event.type === 'complete' && !isWindowInFront(typeof document === 'undefined' ? undefined : document)) void platformApi()?.notifyActivity('task', `chat:${event.requestId}`).catch(() => undefined)
       if (event.type === 'complete' || event.type === 'error' || event.type === 'canceled') requests.current.delete(event.requestId)

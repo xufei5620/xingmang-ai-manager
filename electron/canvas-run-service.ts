@@ -1,7 +1,9 @@
 import { randomUUID as nodeRandomUUID } from 'node:crypto'
+import { canvasRunContractVersion } from './canvas-run-contract'
 import type {
   CanvasImagePreparation,
   CanvasRunChargeEvent,
+  CanvasRunDownloadHeldEvent,
   CanvasRunEvent,
   CanvasRunGraph,
   CanvasRunRecord,
@@ -111,7 +113,7 @@ export interface CanvasRunRecoveryInput {
 }
 
 export interface CanvasRunPublication {
-  event: CanvasRunEvent | CanvasRunChargeEvent
+  event: CanvasRunEvent | CanvasRunChargeEvent | CanvasRunDownloadHeldEvent
   userId: number
   ownerId: number
 }
@@ -139,7 +141,7 @@ export function createCanvasRunService(options: CanvasRunServiceOptions) {
     return JSON.stringify([input.userId, input.ownerId, input.projectId ?? null])
   }
 
-  async function publish(event: CanvasRunEvent | CanvasRunChargeEvent, userId: number, ownerId: number): Promise<void> {
+  async function publish(event: CanvasRunPublication['event'], userId: number, ownerId: number): Promise<void> {
     for (const listener of listeners) {
       try {
         await listener({ event: structuredClone(event), userId, ownerId })
@@ -372,6 +374,32 @@ export function createCanvasRunService(options: CanvasRunServiceOptions) {
     if (failure !== undefined) throw failure
   }
 
+  /**
+   * 停止后接着收的那张图没下下来、链接还记着（复查第 4 块 C4-28）：找出它是哪次运行哪个节点的，推一次
+   * run-download-held，页面据此在那个节点下放「重新下载」。照请求号认，跟「重新下载」找链接是同一个。
+   * 停止刚按下时那次运行可能还没写完（停止的那次尝试写完才进记录），先等这个账号已停下、还没写完的运行。
+   * 找不到、已经补回来的都不推，链接照样记着。
+   */
+  async function noteHeldImageDownload(userId: number, requestId: string): Promise<void> {
+    const stopping = [...active.values()].filter((run) => run.userId === userId && run.controller.signal.aborted)
+    await Promise.all(stopping.map((run) => run.handle.promise.catch(() => undefined)))
+    for (const run of await options.store.listRuns(userId)) {
+      const node = run.nodes.find((entry) => entry.attempts.some((attempt) => canvasRunImageRequestId(attempt.attemptId) === requestId))
+      if (!node) continue
+      if (heldImageDownloadAttempts(run, node.nodeId, isHeldFor(userId, run.projectId)).length === 0) return
+      await publish({
+        version: canvasRunContractVersion,
+        type: 'run-download-held',
+        runId: run.runId,
+        graphRevision: run.graphRevision,
+        sequence: (run.events.at(-1)?.sequence ?? 0) + 1,
+        at: (options.now?.() ?? new Date()).toISOString(),
+        nodeId: node.nodeId,
+      }, userId, run.ownerId)
+      return
+    }
+  }
+
   // Only a run still going in this process, under the same account, waits on
   // pictures; whatever a record read from the file says is dropped.
   function withImagePreparations(run: CanvasRunRecord, userId: number): CanvasRunRecord {
@@ -408,6 +436,7 @@ export function createCanvasRunService(options: CanvasRunServiceOptions) {
       await options.preparations.complete(userId, completion)
     },
     recoverImageDownload,
+    noteHeldImageDownload,
     cancel,
     cancelOwner,
     cancelUser,
