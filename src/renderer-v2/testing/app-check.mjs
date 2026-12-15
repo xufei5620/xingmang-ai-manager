@@ -11859,6 +11859,22 @@ test('an unreadable Node version leaves the guide runtime step unfinished where 
   } finally { await page.close() }
 })
 
+// 接手 #2375 的 F3：官方安装器装的 Claude Code 是独立程序，首页照样能打开；引导里以前还按「装它要不要 Node.js」判，
+// 没有能用的 Node.js 就停在「准备工具」，要客户先装一遍运行环境。
+test('the guide lets a Claude Code from the official installer through without asking for Node first', async () => {
+  const page = await open('nodeVersionUnknown=1&guest=1&missingConfig=1&runtimeExternal=1&nativeInstall=1')
+  try {
+    await page.getByTestId('welcome-steps').click()
+    await page.getByTestId('guide-route-claude').check()
+    await page.getByTestId('guide-next').click()
+    const guide = page.getByTestId('start-guide')
+    await guide.getByText('已安装 v1.2.3，可直接使用', { exact: true }).waitFor()
+    assert.equal(await guide.getByText('命令行工具需要运行环境', { exact: true }).count(), 0)
+    assert.equal(await page.getByTestId('guide-node').count(), 0)
+    await clean(page)
+  } finally { await page.close() }
+})
+
 test('a deep link that cannot be read says so and points at the order page (R-B7)', async () => {
   const page = await open('deepLinkFail=1')
   try {

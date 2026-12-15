@@ -506,7 +506,7 @@ test('picks shots that were still generating back up after the page reopens, wit
 
   // 这两单钱已经扣了，点「停止生成」也拿不回来：不去停，接着等，镜头不变回「还没生成」。
   await page.getByTestId('video-generate-stop').click()
-  await page.getByTestId('video-notice').getByText(/其中 2 段已提交至服务端/).waitFor()
+  await page.getByTestId('video-notice').getByText(/其中 2 段仍在补查/).waitFor()
   assert.deepEqual(await studioCalls(page, 'cancel'), [])
   for (const index of [0, 1]) await page.getByTestId(`video-shot-${index}`).getByText('生成中').waitFor()
   assert.equal(await page.getByTestId('video-generate-all').count(), 0)
@@ -551,8 +551,8 @@ test('stops a storyboard and the clips not yet sent, and keeps waiting for the o
   await page.getByTestId('video-shot-0').getByText('生成失败').waitFor()
 
   await page.getByTestId('video-generate-stop').click()
-  await page.getByTestId('video-notice').getByText('已停止。其中 1 段已提交至服务端并完成扣费，无法中止；将继续等待生成完成，完成后自动放回对应镜头。').waitFor()
-  // 提示里没说作品文件夹，旁边就不挂「打开文件夹」。
+  await page.getByTestId('video-notice').getByText('已停止。其中 1 段仍在补查，服务端可能继续生成并计费。请勿重复提交，请在作品库和用量账单核对结果。').waitFor()
+  // 提示只是请客户去作品库核对，片段还没回来，旁边不挂「打开文件夹」。
   assert.equal(await page.getByTestId('video-notice-folder').count(), 0)
   assert.deepEqual((await studioCalls(page, 'cancel')).slice(1).sort(), [second.requestId, third.requestId].sort())
   // 已经交出去的那段拿原来的请求号接着等，镜头上还是「生成中」，卡片上也没有「生成剩下的」。
@@ -566,7 +566,7 @@ test('stops a storyboard and the clips not yet sent, and keeps waiting for the o
   // 再点一次停止：接着等的那段停不下来，不再去停它。
   await page.getByTestId('video-notice').getByRole('button', { name: '关闭' }).click()
   await page.getByTestId('video-generate-stop').click()
-  await page.getByTestId('video-notice').getByText(/其中 1 段已提交至服务端/).waitFor()
+  await page.getByTestId('video-notice').getByText(/其中 1 段仍在补查/).waitFor()
   assert.equal((await studioCalls(page, 'cancel')).length, 3)
 
   await page.evaluate((requestId) => window.videoStudioPage.finishResume(requestId, '#ff8800'), second.requestId)
@@ -605,7 +605,7 @@ test('ignores duplicate stop clicks while cancel is in flight or before generate
   assert.deepEqual((await studioCalls(page, 'cancel')).sort(), [first.requestId, second.requestId].sort())
 
   await page.evaluate(() => window.videoStudioPage.releaseCancel())
-  await page.getByTestId('video-notice').getByText('已停止。其中 2 段已提交至服务端并完成扣费，无法中止；将继续等待生成完成，完成后自动放回对应镜头。').waitFor()
+  await page.getByTestId('video-notice').getByText('已停止。其中 2 段仍在补查，服务端可能继续生成并计费。请勿重复提交，请在作品库和用量账单核对结果。').waitFor()
   await page.waitForFunction(() => document.querySelector('[data-testid=video-generate-stop]')?.disabled === false)
   await page.waitForFunction(() => window.videoStudioPage.pendingResumes().length === 2)
   assert.deepEqual((await studioCalls(page, 'resume')).sort(), [first.requestId, second.requestId].sort())
@@ -623,12 +623,12 @@ test('ignores duplicate stop clicks while cancel is in flight or before generate
   const cancelsBefore = (await studioCalls(page, 'cancel')).length
   await page.evaluate(() => window.videoStudioPage.holdCancel('reject'))
   await page.getByTestId('video-generate-stop').click()
-  await page.getByTestId('video-notice').getByText(/其中 1 段已提交至服务端/).waitFor()
+  await page.getByTestId('video-notice').getByText(/其中 1 段仍在补查/).waitFor()
   assert.equal((await studioCalls(page, 'cancel')).length, cancelsBefore + 1)
 
   await page.getByTestId('video-notice').getByRole('button', { name: '关闭' }).click()
   await page.getByTestId('video-generate-stop').click()
-  await page.getByTestId('video-notice').getByText(/其中 1 段已提交至服务端/).waitFor()
+  await page.getByTestId('video-notice').getByText(/其中 1 段仍在补查/).waitFor()
   assert.equal((await studioCalls(page, 'cancel')).length, cancelsBefore + 1)
 
   await page.evaluate(() => window.videoStudioPage.releaseCancel())
