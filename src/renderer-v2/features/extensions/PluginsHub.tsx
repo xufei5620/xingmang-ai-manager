@@ -363,19 +363,28 @@ export function PluginsHub({
   const [choosingTool, setChoosingTool] = useState(false)
   const [importing, setImporting] = useState(0)
   const [importFrom, setImportFrom] = useState<'folder' | 'archive'>('folder')
-  // 「从所有工具里移除」时哪一家没卸掉：记在那一行下面，别的照卸。
+  // 「从所有工具里移除」时哪一家没卸掉：记在那一行下面，别的照卸。跟页头那条红字一样只说上一次：
+  // 再开始下一件事、打开装或删的对话框就清掉，不然重装好了、在工具里删掉了，那一行底下还挂着旧的那句（C4-42）。
   const [rowErrors, setRowErrors] = useState<Record<string, string>>({})
+  const clearNotices = () => {
+    operation.clear()
+    setRowErrors({})
+  }
+  const execute = <T,>(...args: Parameters<typeof operation.execute<T>>) => {
+    setRowErrors({})
+    return operation.execute(...args)
+  }
   const authCancel = useRef('')
   const [authStopping, setAuthStopping] = useState('')
   const [marketRemoval, setMarketRemoval] = useState<string | null>(null)
   const openInstall = (entry: HubEntry, initial = entryAddableTargets(entry, context)) => {
-    operation.clear()
+    clearNotices()
     setInstalling((current) => ({ entry, initial, key: (current?.key ?? 0) + 1 }))
   }
   const openAdd = (form: ExtensionAddRequest['form'], kind: 'mcp' | 'plugin', provider: Provider) => {
     // 插件要装好的命令行工具；只有 Codex 桌面端时 Codex 能加连接，加不了插件（B25）。
     if (kind === 'plugin' && pluginTools && !pluginTools.includes(provider)) return
-    operation.clear()
+    clearNotices()
     setAddRequest((current) => ({ form, kind, provider, key: (current?.key ?? 0) + 1 }))
   }
   const openDetail = (entry: HubEntry) => {
@@ -386,7 +395,7 @@ export function PluginsHub({
     const state = rowState(install)
     const allowed = action === 'update' ? state.canUpdate : action === 'uninstall' ? state.canUninstall : state.canToggle
     if (!allowed) return
-    void operation.execute(
+    void execute(
       action,
       async () => {
         await runExtensionAction(api, install.item, action, nativeSkill(install))
@@ -396,14 +405,14 @@ export function PluginsHub({
     )
   }
   const updateAll = (entry: HubEntry) =>
-    void operation.execute('update', async () => {
+    void execute('update', async () => {
       for (const install of entry.installs) if (rowState(install).canUpdate) await runExtensionAction(api, install.item, 'update', nativeSkill(install))
       await reload()
     })
   const logout = (install: HubInstall) => {
     const native = nativeMcp(install)
     if (!native) return
-    void operation.execute(`auth:${install.item.id}`, async () => {
+    void execute(`auth:${install.item.id}`, async () => {
       await api.logoutMcpServer(native.name)
       await reload()
     })
@@ -414,7 +423,7 @@ export function PluginsHub({
     const authKey = `auth:${install.item.id}`
     authCancel.current = ''
     setAuthStopping('')
-    void operation.execute(
+    void execute(
       authKey,
       async () => {
         const servers = await api.loginMcpServer(native.name)
@@ -432,7 +441,7 @@ export function PluginsHub({
   }
   const removable = (entry: HubEntry) => entry.installs.filter((install) => rowState(install).canUninstall)
   const removeAll = (entry: HubEntry) =>
-    void operation.execute(
+    void execute(
       'hub-remove',
       async () => {
         const done: Provider[] = []
@@ -459,7 +468,7 @@ export function PluginsHub({
     )
   // Codex 的目录缺了就直接替用户下载（同插件页），每次进到这一页只自动下一次；失败了留着按钮。
   const ensureMarketplace = (provider: Provider, automatic = false) =>
-    void operation.execute(
+    void execute(
       'marketplace-ensure',
       async () => {
         await api.ensureProviderMarketplace(provider)
@@ -475,7 +484,7 @@ export function PluginsHub({
     ensureMarketplace('codex', true)
   })
   const installPython = () =>
-    void operation.execute(
+    void execute(
       'python',
       async () => {
         await api.installPythonRuntime()
@@ -569,7 +578,7 @@ export function PluginsHub({
                   : []
               }),
               ...(removable(entry).length
-                ? [{ label: '从所有工具里移除', icon: Trash2, danger: true, onSelect: () => { operation.clear(); setRemoving(entry) } }]
+                ? [{ label: '从所有工具里移除', icon: Trash2, danger: true, onSelect: () => { clearNotices(); setRemoving(entry) } }]
                 : []),
             ]}
           />
@@ -689,7 +698,7 @@ export function PluginsHub({
                       icon={RefreshCw}
                       disabled={Boolean(operation.busy)}
                       onClick={() =>
-                        void operation.execute('market-update', async () => {
+                        void execute('market-update', async () => {
                           await api.upgradeMarketplace(market.name)
                           await reload()
                         })
@@ -700,7 +709,7 @@ export function PluginsHub({
                     <Menu
                       label={`市场 ${market.name} 的更多操作`}
                       anchor={<MoreHorizontal size={18} />}
-                      items={[{ label: '移除市场', icon: Trash2, danger: true, onSelect: () => { operation.clear(); setMarketRemoval(market.name) } }]}
+                      items={[{ label: '移除市场', icon: Trash2, danger: true, onSelect: () => { clearNotices(); setMarketRemoval(market.name) } }]}
                     />
                   </div>
                 ))}
@@ -895,7 +904,7 @@ export function PluginsHub({
                         icon: Trash2,
                         danger: true,
                         onSelect: () => {
-                          operation.clear()
+                          clearNotices()
                           setDeletion({ entry, install })
                         },
                       }]
@@ -1010,7 +1019,7 @@ export function PluginsHub({
         </section>
         {removable(entry).length > 0 && (
           <div className="v2-hub-remove">
-            <Button icon={Trash2} disabled={Boolean(operation.busy)} onClick={() => { operation.clear(); setRemoving(entry) }} testId="hub-remove-all">
+            <Button icon={Trash2} disabled={Boolean(operation.busy)} onClick={() => { clearNotices(); setRemoving(entry) }} testId="hub-remove-all">
               从所有工具里移除
             </Button>
           </div>
@@ -1020,7 +1029,7 @@ export function PluginsHub({
   }
 
   function openImport(from: 'folder' | 'archive') {
-    operation.clear()
+    clearNotices()
     setImportFrom(from)
     setImporting((current) => current + 1)
   }
@@ -1312,7 +1321,7 @@ export function PluginsHub({
           const open = deletion
           if (!open) return
           const toolName = extensionToolName(open.install.provider, codexViaDesktop)
-          void operation.execute(
+          void execute(
             'delete',
             async () => {
               await runExtensionAction(api, open.install.item, 'uninstall', nativeSkill(open.install))
@@ -1333,7 +1342,7 @@ export function PluginsHub({
         onClose={() => setMarketRemoval(null)}
         onConfirm={() => {
           if (marketRemoval !== null)
-            void operation.execute('market-delete', async () => {
+            void execute('market-delete', async () => {
               await api.removeMarketplace(marketRemoval)
               setMarketRemoval(null)
               await reload()

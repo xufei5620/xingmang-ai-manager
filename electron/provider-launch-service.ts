@@ -793,6 +793,9 @@ export function createProviderLaunchService(context: ServiceContext, dependencie
       installDirectory: desktop.installDirectory,
       running: desktop.running,
       platform,
+      // 只记文件名和大小：完整路径里有用户名（I13）。
+      onAsarHeaderTooLarge: (archive, headerBytes, limit) => runtimeLog?.log('warn', 'config', 'codex-desktop.locale.asar-header-too-large',
+        'Codex 桌面端界面资源的目录头超过读取上限，按没有中文资源处理', { archive: path.basename(archive), version: desktop.version, headerBytes, limit }),
     })
   }
 

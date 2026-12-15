@@ -2607,6 +2607,26 @@ test('a custom connection leaves alone a same-named one another picked tool alre
   }
 })
 
+// #2375 B21「连接读不到不加」（yoyo 12-15 回「全部按照推荐」）：勾上的工具里有一个的连接列表没读全，整个不加，
+// 免得把读不到的那条同名连接换掉。
+test('a custom connection is not added while a picked tool could not read its connection list', async () => {
+  const page = await fixture('page=extensions&installedProviders=claude,codex&extensionOk&claudeMcpUnread')
+  try {
+    await hubCatalogReady(page)
+    await openHubAdd(page, 'mcp')
+    const dialog = page.getByRole('dialog', { name: '自定义连接', exact: true })
+    await dialog.getByTestId('mcp-name').fill('my-db')
+    await dialog.getByTestId('mcp-source').fill('npx')
+    await dialog.getByTestId('mcp-form-tools-codex').click()
+    await dialog.getByTestId('mcp-form-submit').click()
+    await dialog.getByText('Claude Code 的连接列表未能完整读取，本次未添加。请重新加载后重试。', { exact: true }).waitFor()
+    assert.equal((await callsNamed(page, 'extension')).length, 0)
+    assert.equal((await callsNamed(page, 'add-mcp')).length, 0)
+  } finally {
+    await page.close()
+  }
+})
+
 // 同类对比 备选 5：Claude Code 全局里自己加的一条连接，「+」装到别的工具。界面只把名字交给主进程，已经有的不给勾。
 test('a connection added in Claude Code is copied to the tools that do not have it yet', async () => {
   const page = await fixture(`${hubAllTools}&extensionOk&claudeMcp=docs&codexMcp=docs`)
@@ -5172,6 +5192,24 @@ test('installing from the plugins page puts a recommended connection into every 
   }
 })
 
+// 0.2.27 发版前复查 C4-43：装到一半「前往首页安装」跟别的选项一起灰着，不能借它把正在装的框关掉、绕过「忙时不让关」。
+test('the home page shortcut in the install dialog stays greyed until the install finishes', async () => {
+  const page = await fixture(`${hub}&extensionOk&extensionHold`)
+  try {
+    await page.getByTestId('hub-add-mcp-sequential-thinking').click()
+    const dialog = page.getByRole('dialog', { name: '安装「逐步思考」', exact: true })
+    const home = dialog.getByTestId('hub-install-tools-grok-home')
+    await expect(home).toBeEnabled()
+    await dialog.getByTestId('hub-install-submit').click()
+    await page.waitForFunction(() => JSON.parse(document.documentElement.dataset.calls || '[]').some((call) => call.name === 'extension'))
+    await expect(home).toBeDisabled()
+    await page.evaluate(() => window.releaseExtension())
+    await waitForToast(page, '已安装「逐步思考」，给 Claude Code、Codex CLI 使用，下次打开工具时生效')
+  } finally {
+    await page.close()
+  }
+})
+
 test('a GPT official plugin installs only into GPT and the Claude row says why not', async () => {
   const page = await fixture(`${hub}&extensionOk`)
   try {
@@ -5214,6 +5252,34 @@ test('an entry opens to where it is installed and what it does, and comes out of
     assert.equal(await page.getByTestId('hub-installed').getByRole('button', { name: /本地文件/ }).count(), 0)
     await detail.getByTestId('hub-back').click()
     await page.getByTestId('hub-section-common').waitFor()
+  } finally {
+    await page.close()
+  }
+})
+
+// 0.2.27 发版前复查 C4-42：「从所有工具里移除」没卸掉的那一家，原因写在那一行下面；跟页头红字一样只说上一次，
+// 再打开对话框、开始下一件事就清掉，不再一直挂着。
+test('a failed remove-all keeps its reason under that row only until the next action', async () => {
+  const page = await fixture(hub)
+  try {
+    await page.getByTestId('hub-installed').getByRole('button', { name: /本地文件/ }).click()
+    const detail = page.getByTestId('hub-detail')
+    const confirm = page.getByRole('dialog', { name: '从所有工具里移除「本地文件」？', exact: true })
+    const reason = detail.getByTestId('hub-where-claude').locator('.v2-hub-where-error')
+    await detail.getByTestId('hub-remove-all').click()
+    await confirm.getByTestId('hub-remove-confirm').click()
+    await expect(reason).toHaveText('扩展操作失败，已有配置保留')
+    // 再点「从所有工具里移除」又取消：上一次那句已经清掉。
+    await detail.getByTestId('hub-remove-all').click()
+    await confirm.getByRole('button', { name: '取消', exact: true }).click()
+    await confirm.waitFor({ state: 'detached' })
+    assert.equal(await reason.count(), 0)
+    // 再移除失败一次，接着去停用它：这一下一开始，上一次移除留下的那句就撤掉。
+    await detail.getByTestId('hub-remove-all').click()
+    await confirm.getByTestId('hub-remove-confirm').click()
+    await expect(reason).toHaveText('扩展操作失败，已有配置保留')
+    await detail.getByTestId('hub-toggle-claude').getByRole('switch').click()
+    await page.waitForFunction(() => document.querySelector('[data-testid="hub-where-claude"] .v2-hub-where-error') === null)
   } finally {
     await page.close()
   }
