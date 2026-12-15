@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { closedProxyNotice, claudeDesktopRepairedNotice, codexPayloadNotice, toolTemplateFilledNotice, crashReportingNotice, displayCompatNotice, displayRelaunchNotice, settingsSaveNotice, startupCheckFailure, startupCheckLogContext, releaseNoteHeadline, startupDiagnosticsIssues, startupNoticesShown, toolRouteRestartNotice, unexpectedExitNotice, updatedNotice, usageStatsNotice, vaultRecoveredNotice, withStartupNotice, withoutStartupNotice } from './startup-notice'
+import { closedProxyNotice, claudeDesktopRepairedNotice, codexPayloadNotice, toolTemplateFilledNotice, crashReportingNotice, displayCompatNotice, displayRelaunchNotice, settingsSaveNotice, startupCheckFailure, startupCheckLogContext, releaseNoteHeadline, rendererRecoveredNotice, startupDiagnosticsIssues, startupNoticesShown, toolRouteRestartNotice, unexpectedExitNotice, updatedNotice, usageStatsNotice, vaultRecoveredNotice, withStartupNotice, withoutStartupNotice } from './startup-notice'
 
 describe('startup check notices', () => {
   it('keeps the backend sentence as the body so support still sees the original wording', () => {
@@ -279,6 +279,29 @@ describe('usageStatsNotice', () => {
     expect(usageStatsNotice({ ...told, usageStatsNoticeShown: true }, true, true)).toBeNull()
     expect(usageStatsNotice(told, true, false)).toBeNull()
     expect(usageStatsNotice(told, true, null)).toBeNull()
+  })
+})
+
+describe('rendererRecoveredNotice', () => {
+  const at = new Date(2026, 11, 14, 21, 5)
+
+  it('says the interface came back to the same page and offers a copy for support', () => {
+    const notice = rendererRecoveredNotice({ at, reason: 'oom' })
+    expect(notice.id).toBe('renderer-recovered')
+    expect(notice.failure).toBe(false)
+    expect(notice.tone).toBe('warn')
+    expect(notice.title).toBe('界面已自动恢复')
+    expect(notice.body).toBe('星芒界面意外中断，已自动重新加载并返回原页面。已保存的对话和作品不受影响；中断时正在生成的图片完成后将存入作品库。')
+    expect(notice.secondaryAction).toEqual({ label: '知道了', dismiss: true })
+    const action = notice.action
+    if (!action || !('supportFailure' in action)) throw new Error('expected a support copy action')
+    expect(action.label).toBe('复制给客服')
+    expect(action.supportFailure).toEqual({ at, action: '星芒界面意外中断', message: '已自动重新加载并返回原页面', detail: 'oom' })
+  })
+
+  it('uses no technical words in what the customer reads', () => {
+    const notice = rendererRecoveredNotice({ at, reason: 'crashed' })
+    expect(`${notice.title}${notice.body}`).not.toMatch(/主进程|渲染|进程|异常|Electron|崩溃|crashed|exception/i)
   })
 })
 

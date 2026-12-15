@@ -63,6 +63,9 @@ after 18 minutes.`，前面的用例全过。那是机器慢（#873 那三次，
 `XINGMANG_TEST_SHARD` 的分母跟着改、`quality.yml` 的矩阵多派发一片，不是调大上限，也不是重跑了事。
 Linux 的 `linux-renderer-v2-browser` 也是这样拆的（`test:v2:browser:fixture:linux:N`，按 Linux 上的实测耗时分文件），
 它没有单设步骤上限，作业上限 30 分钟；逼近了同样多加一份。
+`renderer-v2-e2e-N` 两片同理（步骤上限 10 分钟，2026-12-15 从一片拆成两片）：`e2e/v2-business.test.mjs`
+按 `XINGMANG_TEST_SHARD` 把用例轮流发给各片，`v2-local-avatar` 整个放在第 2 片；逼近 10 分钟就加
+`test:v2:browser:e2e:3`、分母改成 3、矩阵多派发一片，`scripts/ci-workflow-config.test.cjs` 会核对各片加起来正好是整份。
 
 ### 顺带纠正一条流传已久的说法：CI 上的 Defender 与此无关
 

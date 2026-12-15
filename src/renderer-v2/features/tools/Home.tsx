@@ -125,6 +125,8 @@ export interface HomeProps {
   subscription?: UsableSubscription | null
   /** 订阅还没读到（刚登录、读失败）：不知道有没有，钱的提醒和「余额为零」都先不说（F1）。缺省 = 读到了。 */
   subscriptionUnknown?: boolean
+  /** 扣费顺序是「只用订阅」：没有能扣的订阅时不拿钱包算还能用几天（S5）。缺省 = 不是。 */
+  subscriptionOnly?: boolean
   jobs: Record<string, ToolJob>
   externalClients: ExternalClientStatus[]
   externalLoading: boolean
@@ -853,7 +855,7 @@ export function Home(props: HomeProps) {
   const subscriptionUnknown = props.subscriptionUnknown === true
   const usageDollars = (quota: number) => balance && balance.quotaPerUnit > 0 ? quota / balance.quotaPerUnit : null
   const weekUsd = usage ? usageDollars(usage.weekQuota) : null
-  const runway = account ? buildBalanceRunway({ walletUsd: dollars, subscription, subscriptionUnknown, weekUsageUsd: weekUsd }) : null
+  const runway = account ? buildBalanceRunway({ walletUsd: dollars, subscription, subscriptionUnknown, subscriptionOnly: props.subscriptionOnly, weekUsageUsd: weekUsd }) : null
   const moneyNotice = props.supportsBilling !== false ? homeMoneyNotice(dollars, subscription, runway, subscriptionUnknown) : null
   const walletEmpty = homeWalletEmpty(dollars, subscription, props.supportsBilling !== false, subscriptionUnknown)
   // 拦着时工具卡上「安装」「更新」换的字；不拦是 null，照原来的字。

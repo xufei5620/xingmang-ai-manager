@@ -31,11 +31,13 @@ const fullRunwayDays = 30
 
 const dayMs = 86_400_000
 
-export function buildBalanceRunway({ walletUsd, subscription, subscriptionUnknown = false, weekUsageUsd, now = Date.now() }: {
+export function buildBalanceRunway({ walletUsd, subscription, subscriptionUnknown = false, subscriptionOnly = false, weekUsageUsd, now = Date.now() }: {
   walletUsd: number | null
   subscription: UsableSubscription | null
   /** 订阅还没读到（刚登录、读失败）：subscription 的 null 不代表没有订阅。缺省 = 读到了。 */
   subscriptionUnknown?: boolean
+  /** 扣费顺序是「只用订阅」（不管手上有没有能扣的订阅）；缺省 = 不是。 */
+  subscriptionOnly?: boolean
   /** 最近 7 天花了多少美元；没读到为 null。 */
   weekUsageUsd: number | null
   /** 算订阅还有几天到期用的「现在」；缺省 = 此刻。 */
@@ -45,6 +47,10 @@ export function buildBalanceRunway({ walletUsd, subscription, subscriptionUnknow
   // 不知道有没有订阅，就算不出能花多少：不说还能用几天，也不挂「余额低」「余额为零」（F1）。
   // 钱包 $0、靠订阅用的客户在这段时间里被说成「用完了」，比晚一会儿说更糟。
   if (!subscription && subscriptionUnknown) return { usableUsd: null, days: null, low: false }
+  // 「只用订阅」、手上却没有能扣的订阅（用完了、到期了）：钱包里的钱不会被扣，不能拿它算还能用几天
+  // （S5，接手 #2375：订阅用完那一刻从「不足 1 天」跳成「预计可用 100 天」）。不说天数、不挂「余额低」——
+  // 充钱包也解决不了，要续订阅或改扣费顺序。
+  if (!subscription && subscriptionOnly) return { usableUsd: null, days: null, low: false }
   // 订阅额度会按天、按周或按月恢复（resetsAt）：剩下的只是这一期的，用完到点又回来，不能当一次性的钱
   // 去除日均。每天 $10、每天用 $8 的客户下午剩 $2，按一次性算天天说「不到 1 天就会用完」（F2）。
   // 订阅先扣、钱包兜底时，日均里有多少是订阅包掉的也分不出来，拿钱包单算同样会误报。这时同不限额的订阅：

@@ -213,6 +213,15 @@ export function ExtensionAddDialog({
         : [],
     })
     if (problem) throw new Error(problem)
+    // 高级认证设置只交给 Codex（submitMcpInstall 对别的工具用不上），连同别的工具一起加，那几家那条没有登录信息、
+    // 以后连不上，客户也不知道为什么（#2375 R7）。先拦下，让他分开加。
+    const authOnlyCodex = transport === 'http' && formTargets.includes('codex')
+      && Boolean(bearerEnv.trim() || (!oauthUnavailable && (oauthClient.trim() || oauthResource.trim())))
+    const withoutAuth = authOnlyCodex ? formTargets.filter((target) => target !== 'codex') : []
+    if (withoutAuth.length)
+      throw new Error(
+        `高级认证设置仅适用于 ${extensionToolName('codex', codexViaDesktop)}。如需添加到 ${extensionToolNames(withoutAuth, codexViaDesktop)}，请取消勾选后单独添加，并按提供方说明填写请求头。`,
+      )
     const headerValues = transport === 'http' ? parseHttpHeaders(headers) : {}
     const mcp =
       transport === 'http'
