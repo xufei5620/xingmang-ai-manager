@@ -1477,6 +1477,8 @@ if (!hasSingleInstanceLock) {
       deepSeekFetch: sessionFetch,
       // 同上，Antigravity 桌面端的中文词表也只由主进程读。
       antigravityChinesePackPath: resolveBundledAntigravityChinesePackPath(app.getAppPath()),
+      // 客户自己接的别家 Antigravity 网关，换成当前账号之前存一份，切回官方账号时放回去（yoyo 12-15「外部网关备份」）。
+      antigravityExternalGatewayBackupPath: path.join(managerDataDirectory, 'antigravity-external-gateway.json'),
       ...rootedOptions.system,
       relayFetch: observedRelayFetch,
       relayRoutedFetch: routedRelayFetch,

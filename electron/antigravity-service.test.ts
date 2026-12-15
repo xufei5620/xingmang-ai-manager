@@ -1115,6 +1115,162 @@ describe.runIf(process.platform !== 'win32')('createAntigravityService with real
     await h.service.switchSource('official', resolveKey)
     expect(JSON.parse(fs.readFileSync(configPath, 'utf8'))).toEqual({ userSettings: { theme: 'dark' } })
   })
+
+  it('backs up a gateway the customer set up before taking it over, and puts it back on the switch to the official account', async () => {
+    let source: AccountSourceTarget = 'account'
+    const dataDirectory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-agy-data-')))
+    homes.push(dataDirectory)
+    const backupPath = path.join(dataDirectory, 'antigravity-external-gateway.json')
+    const { h, home } = realFilesHarness({ accountSource: () => source, saveAccountSource: async (next) => { source = next }, externalGatewayBackupPath: backupPath })
+    const configPath = path.join(home, '.gemini', 'config', 'config.json')
+    const theirs = {
+      gateway: { enabled: true, url: 'https://gateway.example.com', apiKey: 'their-own-key', wireProtocol: 'genai', customHeaders: { 'x-team': 'a' } },
+      models: { defaultModelId: 'their-model', list: [{ modelId: 'their-model' }] },
+    }
+    fs.mkdirSync(path.dirname(configPath), { recursive: true })
+    fs.writeFileSync(configPath, JSON.stringify({ userSettings: { theme: 'dark' }, ...theirs }))
+
+    // Opening still uses the current account, as before; the customer's two blocks are kept aside first.
+    await h.service.openDesktop(resolveKey)
+    await expect(readAntigravityConfigFile({ homeDirectory: home })).resolves.toEqual(writtenEnvironment)
+    expect(JSON.parse(fs.readFileSync(backupPath, 'utf8')).blocks).toEqual(theirs)
+    expect(fs.statSync(backupPath).mode & 0o777).toBe(0o600)
+    // A second write of its own settings does not replace what was kept aside.
+    await h.service.configure(resolveKey)
+    expect(JSON.parse(fs.readFileSync(backupPath, 'utf8')).blocks).toEqual(theirs)
+
+    const result = await h.service.switchSource('official', resolveKey)
+    expect(result.message).toBe('已恢复 Antigravity 原来的外部配置。请完全退出命令行和桌面端后从系统重新打开。')
+    expect(JSON.parse(fs.readFileSync(configPath, 'utf8'))).toEqual({ userSettings: { theme: 'dark' }, ...theirs })
+    expect(fs.existsSync(backupPath)).toBe(false)
+    expect(JSON.stringify(h.logs)).not.toContain('their-own-key')
+
+    // Nothing kept aside any more: the next switch back is the usual one.
+    source = 'account'
+    await h.service.configure(resolveKey)
+    expect(JSON.parse(fs.readFileSync(backupPath, 'utf8')).blocks).toEqual(theirs)
+  })
+})
+
+describe('createAntigravityService keeping a gateway the customer set up', () => {
+  const backupPath = '/data/antigravity-external-gateway.json'
+  const theirs = {
+    gateway: { enabled: true, url: 'https://gateway.example.com', apiKey: 'their-own-key', wireProtocol: 'genai' },
+    models: { list: [{ modelId: 'their-model' }] },
+  }
+  const ours = {
+    gateway: { enabled: true, url: writtenEnvironment.AGY_LLM_GATEWAY_URL, apiKey: writtenEnvironment.AGY_LLM_GATEWAY_API_KEY, wireProtocol: 'genai' },
+    models: { list: [{ modelId: 'gemini-4-neon' }] },
+  }
+
+  function backupHarness(options: { blocks?: Record<string, unknown>, backup?: Record<string, unknown> | null, source?: AccountSourceTarget, restore?: 'restored' | 'skipped' | 'fails', backupFails?: 'read' | 'write', stored?: AntigravityEnvironmentValues } = {}) {
+    let source: AccountSourceTarget = options.source ?? 'account'
+    let backup = options.backup ?? null
+    const order: string[] = []
+    const saved: AccountSourceTarget[] = []
+    const restored: unknown[] = []
+    const h = harness({
+      files: [windowsDesktop],
+      stored: options.stored ?? writtenEnvironment,
+      overrides: {
+        externalGatewayBackupPath: backupPath,
+        accountSource: () => source,
+        saveAccountSource: async (next) => { saved.push(next); source = next },
+        readSettingsBlocks: async () => options.blocks ?? {},
+        writeSettingsFile: async (environment) => { order.push('write'); h.writes.push(environment); return 'written' },
+        readGatewayBackup: async (filePath) => {
+          expect(filePath).toBe(backupPath)
+          if (options.backupFails === 'read') throw new Error('Antigravity 原来的外部配置必须是单链接普通文件')
+          return backup
+        },
+        writeGatewayBackup: async (filePath, blocks) => {
+          expect(filePath).toBe(backupPath)
+          if (options.backupFails === 'write') throw new Error('Antigravity 原来的外部配置写入被系统占用，请稍后重试')
+          order.push('backup')
+          backup = blocks as Record<string, unknown>
+        },
+        removeGatewayBackup: async () => { order.push('remove'); backup = null },
+        restoreSettingsBlocks: async (_fileOptions, blocks) => {
+          if (options.restore === 'fails') throw new Error('Antigravity 的设置写入被系统占用，请稍后重试')
+          restored.push(blocks)
+          return options.restore ?? 'restored'
+        },
+      },
+    })
+    return Object.assign(h, { order, saved, restored, backup: () => backup, source: () => source })
+  }
+
+  it('keeps the customer\'s two blocks aside before writing the current account over them', async () => {
+    const h = backupHarness({ blocks: { ...theirs } })
+    await h.service.configure(resolveKey)
+    expect(h.order).toEqual(['backup', 'write'])
+    expect(h.backup()).toEqual(theirs)
+    expect(h.logs.find((entry) => entry.event === 'antigravity.settings.external-backed-up')?.detail).toEqual({ blocks: ['gateway', 'models'] })
+    expect(JSON.stringify(h.logs)).not.toContain('their-own-key')
+  })
+
+  it('also keeps a turned-off gateway, or a model list on its own', async () => {
+    for (const blocks of [{ gateway: { ...theirs.gateway, enabled: false } }, { models: theirs.models }, { gateway: { ...ours.gateway, enabled: false } }]) {
+      const h = backupHarness({ blocks })
+      await h.service.configure(resolveKey)
+      expect(h.backup()).toEqual(blocks)
+    }
+  })
+
+  it('keeps nothing aside when the file holds its own settings or nothing, and leaves an earlier backup alone', async () => {
+    for (const blocks of [ours, {}]) {
+      const h = backupHarness({ blocks, backup: theirs })
+      await h.service.configure(resolveKey)
+      expect(h.order).toEqual(['write'])
+      expect(h.backup()).toEqual(theirs)
+    }
+  })
+
+  it('writes nothing when the backup cannot be saved', async () => {
+    const h = backupHarness({ blocks: { ...theirs }, backupFails: 'write' })
+    await expect(h.service.configure(resolveKey)).rejects.toThrow('写入被系统占用')
+    expect(h.writes).toEqual([])
+  })
+
+  it('puts the customer\'s blocks back on the switch to the official account, says so, and drops the backup', async () => {
+    const h = backupHarness({ backup: theirs })
+    const result = await h.service.switchSource('official', resolveKey)
+    expect(h.restored).toEqual([theirs])
+    expect(h.backup()).toBeNull()
+    expect(result).toEqual({
+      status: { supported: true, cliInstalled: false, desktopInstalled: true, configured: false, official: true },
+      message: '已恢复 Antigravity 原来的外部配置。请完全退出命令行和桌面端后从系统重新打开。',
+    })
+  })
+
+  it('drops the backup without putting it back when the customer has set up something else since', async () => {
+    const h = backupHarness({ backup: theirs, restore: 'skipped' })
+    const result = await h.service.switchSource('official', resolveKey)
+    expect(h.backup()).toBeNull()
+    expect(result.message).toBe('已切回官方账号。下次打开 Antigravity 时请使用您自己的 Google 账号登录；如 Antigravity 正在运行，请完全退出后重新打开。')
+  })
+
+  it('keeps the backup and the earlier choice when it cannot put the blocks back, so the next switch tries again', async () => {
+    const h = backupHarness({ backup: theirs, restore: 'fails' })
+    await expect(h.service.switchSource('official', resolveKey)).rejects.toThrow('写入被系统占用')
+    expect(h.backup()).toEqual(theirs)
+    expect(h.saved).toEqual(['official', 'account'])
+  })
+
+  it('switches back as usual when the backup cannot be read', async () => {
+    const h = backupHarness({ backup: theirs, backupFails: 'read' })
+    const result = await h.service.switchSource('official', resolveKey)
+    expect(result.message).toContain('已切回官方账号')
+    expect(h.restored).toEqual([])
+    expect(h.logs.map((entry) => entry.event)).toContain('antigravity.settings.external-backup-unreadable')
+  })
+
+  it('puts the blocks back when opening on the official account, if an earlier switch could not', async () => {
+    const h = backupHarness({ backup: theirs, source: 'official', stored: {} })
+    await expect(h.service.openDesktop(resolveKey)).resolves.toEqual({ opened: true })
+    expect(h.restored).toEqual([theirs])
+    expect(h.writes).toEqual([])
+  })
 })
 
 describe('createAntigravityService openCli', () => {
