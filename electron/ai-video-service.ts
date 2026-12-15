@@ -37,6 +37,8 @@ const MAXIMUM_MINIMAX_VIDEO_BYTES = 100 * 1024 * 1024
 const MAXIMUM_MINIMAX_AUDIO_BYTES = 50 * 1024 * 1024
 const MAXIMUM_MINIMAX_MEDIA_BYTES = 120 * 1024 * 1024
 const MAXIMUM_ERROR_MESSAGE = 300
+// 带参考素材的提交，按这个最慢的上行速度（1 Mbps）先把正文传上去的时间留出来，再算等回话的那段（见 videoUploadAllowanceMs）。
+const SLOWEST_UPLOAD_BYTES_PER_SECOND = 128 * 1024
 const TASK_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/
 const ASSET_ID_PATTERN = /^[A-Za-z0-9_-]{43}$/
 
@@ -217,6 +219,19 @@ function mediaFileName(kind: 'image' | 'video' | 'audio', index: number, mimeTyp
   const extension = extensionByMime[mimeType]
   if (!extension) throw new Error(`MiniMax 不支持该${kind === 'image' ? '图片' : kind === 'video' ? '视频' : '音频'}格式`)
   return `${kind}-${index + 1}.${extension}`
+}
+
+/**
+ * 提交正文要先传上去，这段时间不该算进等服务端回话的那 60 秒（0.2.27 复查 C4-18）：以前从发起算起，
+ * MiniMax 带 50MB 参考素材、上行 5Mbps 要传 80 多秒，到 60 秒自己掐断报「结果不明」。按 1 Mbps 留出上传的时间，
+ * 只有文字的提交几百字节，等于不加。
+ *
+ * 只能按大小估、不能按「传完了没有」算：Electron 的 net.fetch 先把整个正文读进内存、带着长度一次发出去，
+ * 拿不到上传进度（2026-12-15 在 Electron 45.4.1 里实测：流式正文也一样被整个先读完，也不让用分块传输）。
+ */
+export function videoUploadAllowanceMs(bodyBytes: number): number {
+  if (!Number.isFinite(bodyBytes) || bodyBytes <= 0) return 0
+  return Math.ceil(bodyBytes / SLOWEST_UPLOAD_BYTES_PER_SECOND * 1_000)
 }
 
 function ambiguousVideoSubmission(): Error {
@@ -470,7 +485,9 @@ export function createAiVideoService(options: {
    * server that sends headers and then stalls can no longer outlive either.
    * A consumer that calls touch() (the MP4 download) turns the deadline into
    * an inactivity timeout, because a large clip on a slow line legitimately
-   * takes longer than one request timeout while still making progress.
+   * takes longer than one request timeout while still making progress. A
+   * request with a large body (uploadBytes) gets the time to send it on top
+   * of the first deadline, since nothing can answer before it has arrived.
    */
   async function fetchAndRead<T>(
     url: URL,
@@ -478,6 +495,7 @@ export function createAiVideoService(options: {
     operationSignal: AbortSignal,
     consume: (response: Response, guard: Required<ResponseBodyGuard>) => Promise<T>,
     allowContentRedirect = false,
+    uploadBytes = 0,
   ): Promise<T> {
     let target = url
     let requestInit = init
@@ -487,9 +505,11 @@ export function createAiVideoService(options: {
       const onAbort = () => controller.abort(operationSignal.reason)
       operationSignal.addEventListener('abort', onAbort, { once: true })
       let timer: ReturnType<typeof setTimeout> | undefined
+      let deadlineMs = requestTimeoutMs + videoUploadAllowanceMs(uploadBytes)
       const touch = () => {
         clearTimeout(timer)
-        timer = setTimeout(() => controller.abort(new Error('视频接口请求超时')), requestTimeoutMs)
+        timer = setTimeout(() => controller.abort(new Error('视频接口请求超时')), deadlineMs)
+        deadlineMs = requestTimeoutMs
       }
       touch()
       try {
@@ -790,6 +810,10 @@ export function createAiVideoService(options: {
         })
         : []
       const requestBody: BodyInit = mediaParts.length > 0 ? miniMaxMultipart(body, mediaParts) : JSON.stringify(body)
+      // 表单里另有几行字段和分隔，跟动辄几 MB 的素材比可以不计。
+      const requestBytes = typeof requestBody === 'string'
+        ? Buffer.byteLength(requestBody)
+        : mediaParts.reduce((total, part) => total + part.bytes.byteLength, 0)
       if (operation.controller.signal.aborted) throw operation.controller.signal.reason
       reservationId = await options.tasks.reserve(credential.userId)
       if (operation.controller.signal.aborted) throw operation.controller.signal.reason
@@ -838,7 +862,7 @@ export function createAiVideoService(options: {
             if (operation.controller.signal.aborted) throw error
             return { response }
           }
-        })
+        }, false, requestBytes)
       } catch (error) {
         if (operation.controller.signal.aborted) throw error
         // 断网、解析不出地址、连不上、代理回绝：这一单根本没出去，没扣钱。照网络原因说，也不留「结果不明」

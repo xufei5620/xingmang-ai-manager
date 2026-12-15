@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
-import { awakeVideoPollSpan, createAiVideoService, delayVideoPoll, isAllowedVideoDownloadAddress, type AiVideoAfterStopOutcome } from './ai-video-service'
+import { awakeVideoPollSpan, createAiVideoService, delayVideoPoll, isAllowedVideoDownloadAddress, videoUploadAllowanceMs, type AiVideoAfterStopOutcome, type AiVideoGenerationInput } from './ai-video-service'
 import { aiVideoDiskFullMessage, aiVideoUnconfirmedSubmissionMessage } from './ai-video-submission'
 import { networkFailureMessages } from './network-failure'
 import { AI_VIDEO_TASK_VERSION, AiVideoTaskStore, MAXIMUM_VIDEO_TASKS, type FinishedAiVideoAsset, type FinishedAiVideoTask, type StoredAiVideoTask } from './ai-video-task-store'
@@ -23,6 +23,16 @@ function mp4Response(): Response {
 // documentation-free address unless a test says otherwise.
 async function publicDnsLookup(): Promise<readonly string[]> {
   return ['93.184.216.34']
+}
+
+function delay(milliseconds: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, milliseconds))
+}
+
+function untilAborted(signal: AbortSignal | null | undefined): Promise<never> {
+  return new Promise((_resolve, reject) => {
+    signal?.addEventListener('abort', () => reject(signal.reason), { once: true })
+  })
 }
 
 function stalledBodyResponse(contentType: string, onCancel?: () => void): Response {
@@ -430,6 +440,64 @@ describe('createAiVideoService', () => {
     expect(form.getAll('videos')).toHaveLength(0)
     expect(form.getAll('audios')).toHaveLength(1)
     expect(form.getAll('images').every((entry) => entry instanceof File && entry.type === 'image/png')).toBe(true)
+  })
+
+  // 0.2.27 复查 C4-18：参考素材要先传上去，那段时间不算进等回话的 60 秒。
+  it('allows the time to send a body at 1 Mbps, and nothing extra for a text-only one', () => {
+    expect(videoUploadAllowanceMs(0)).toBe(0)
+    expect(videoUploadAllowanceMs(300)).toBe(3)
+    expect(videoUploadAllowanceMs(128 * 1024)).toBe(1_000)
+    // 50 MB of reference media on a 5 Mbps line takes about 80 s; the allowance covers lines five times slower.
+    expect(videoUploadAllowanceMs(50 * 1024 * 1024)).toBe(400_000)
+    expect(videoUploadAllowanceMs(Number.NaN)).toBe(0)
+  })
+
+  it('waits out the upload of reference media before the request timeout applies', async () => {
+    const fetchImpl = vi.fn(async (input: URL | RequestInfo, init?: RequestInit) => {
+      if (init?.method === 'POST') {
+        // Sending 256 KiB takes 150 ms here: well past the 40 ms request timeout, well within its allowance.
+        await Promise.race([delay(150), untilAborted(init.signal)])
+        return jsonResponse({ id: 'task_slow_upload', status: 'queued' })
+      }
+      return String(input).endsWith('/content') ? mp4Response() : jsonResponse({ id: 'task_slow_upload', status: 'completed' })
+    }) as unknown as typeof fetch
+    const { service, assets, tasks } = setup(fetchImpl, { requestTimeoutMs: 40 })
+    vi.mocked(assets.readOwned).mockResolvedValue({
+      asset: { mimeType: 'audio/mpeg', fileName: 'reference.mp3' }, bytes: Buffer.alloc(256 * 1024, 1),
+    })
+
+    await expect(service.generate(41, {
+      requestId: 'minimax-slow-upload', group: '生图分组', model: 'minimax-h3-fast', prompt: '跟着音乐跳舞',
+      seconds: '6', mode: 'ref2va', resolution: '720p', audioAssetIds: ['m'.repeat(43)],
+    })).resolves.toMatchObject({ taskId: 'task_slow_upload' })
+    expect(tasks.commitReservation).toHaveBeenCalledOnce()
+    // The polls after it get the plain timeout again.
+    expect(vi.mocked(fetchImpl).mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1)
+  })
+
+  it('still gives up, with the may-be-paid warning, once a submission outlasts its allowance', async () => {
+    const cases: Array<{ label: string; input: Partial<AiVideoGenerationInput>; atLeastMs: number; underMs: number }> = [
+      // Text only: the plain 40 ms.
+      { label: 'text', input: { model: 'minimax-h3-base', mode: 't2va' }, atLeastMs: 30, underMs: 1_000 },
+      // 32 KiB of reference media: 250 ms more.
+      { label: 'media', input: { model: 'minimax-h3-fast', mode: 'ref2va', audioAssetIds: ['m'.repeat(43)] }, atLeastMs: 250, underMs: 2_000 },
+    ]
+    for (const { label, input, atLeastMs, underMs } of cases) {
+      const fetchImpl = vi.fn(async (_input: URL | RequestInfo, init?: RequestInit) => untilAborted(init?.signal)) as unknown as typeof fetch
+      const { service, assets, tasks } = setup(fetchImpl, { requestTimeoutMs: 40 })
+      vi.mocked(assets.readOwned).mockResolvedValue({
+        asset: { mimeType: 'audio/mpeg', fileName: 'reference.mp3' }, bytes: Buffer.alloc(32 * 1024, 1),
+      })
+      const startedAt = Date.now()
+      await expect(service.generate(41, {
+        requestId: `stalled-${label}`, group: '生图分组', model: 'minimax-h3-base', prompt: '跟着音乐跳舞', seconds: '6', resolution: '720p', ...input,
+      })).rejects.toThrow(aiVideoUnconfirmedSubmissionMessage)
+      const elapsed = Date.now() - startedAt
+      expect(elapsed).toBeGreaterThanOrEqual(atLeastMs)
+      expect(elapsed).toBeLessThan(underMs)
+      expect(fetchImpl).toHaveBeenCalledOnce()
+      expect(tasks.commitReservation).not.toHaveBeenCalled()
+    }
   })
 
   it('rejects MiniMax per-file and aggregate media limits before paid dispatch', async () => {
