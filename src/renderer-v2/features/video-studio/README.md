@@ -82,6 +82,7 @@
 - `compose-protocol.ts` — 后台线程两头的消息格式，两边都按白名单读。
 - `compose-worker.ts` / `compose-client.ts` — 后台线程本身和页面这一头；取消就直接关掉线程。
 - `errors.ts` — 报错上屏一律中文；浏览器抛的英文错误换成一句能照着做的话。
+- `canvas-timeline/` — 创作工坊（画布内核）时间轴「导出成片」借这里同一套编解码：桌面构建由 `canvas-v2/vite.config.ts` 把内核的 `timeline/composition-binding` 换成 `canvas-timeline/load.ts`，画布只交来字节读取、画布和按位置写入的函数。
 
 ## 验证
 
@@ -90,6 +91,6 @@ npx vitest run src/renderer-v2/features/video-studio --no-file-parallelism
 XINGMANG_E2E_CHROMIUM=/opt/pw-browsers/chromium node --test src/renderer-v2/features/video-studio/browser-check.mjs
 ```
 
-浏览器测试在页面里现做几段纯色片段（不同尺寸、帧率、有无声音），拼完再解出来量颜色、字幕像素和音量，也核对后台线程、取消和读不了的文件。页面那几条（`page-fixture.html`）用假的主进程桥走完写分镜、生成、拼片、刷新后恢复，生成到一半刷新后接回片段，以及停下分镜和正在生成的片段。不碰网络。
+浏览器测试在页面里现做几段纯色片段（不同尺寸、帧率、有无声音），拼完再解出来量颜色、字幕像素和音量，也核对后台线程、取消和读不了的文件；工坊那几条（`e2e/canvas-timeline-export-fixture.html`）用画布内核的合成流程接这里的编解码，剪两段、带字幕和配乐合成一遍再量，并核宿主报错原样上屏、字幕放不下时不开写入。页面那几条（`page-fixture.html`）用假的主进程桥走完写分镜、生成、拼片、刷新后恢复，生成到一半刷新后接回片段，以及停下分镜和正在生成的片段。不碰网络。
 
 Windows / Mac 上能不能编出 AAC 声音要真机看；编不出也会自动换 Opus，照样出 MP4。

@@ -554,7 +554,7 @@ function ModelRow({ snapshot, choices, api, busy, run, navigate }: {
  * 页面本身：拿到快照以后怎么摆。和取数分开，好用 renderToStaticMarkup 按各种快照直接测。
  * 旧的 data-testid（settings-remote-*）照留，自动化脚本和客服说的位置都还认得。
  */
-export function CodexRemotePageView({ snapshot, api, busy, run, error, navigate, onOpenHelp, lowBalance = null, now, isMac = false, modelChoices = { computerModel: '', models: [] }, initialMethod }: {
+export function CodexRemotePageView({ snapshot, api, busy, run, error, navigate, onOpenHelp, lowBalance = null, now, isMac = false, modelChoices = { computerModel: '', models: [] }, initialMethod, onLeaveMethod }: {
   snapshot: CodexRemoteSnapshot
   /** 页上那条红条；没有失败时是空的。 */
   error: ReactNode
@@ -570,8 +570,14 @@ export function CodexRemotePageView({ snapshot, api, busy, run, error, navigate,
   modelChoices?: RemoteModelChoices
   /** 先摆哪一种连接方式；缺省按 initialRemoteMethod。 */
   initialMethod?: RemoteChannelId
+  /** 换到另一种连接方式之前，交出要离开的那一种：它的红条该收起来。 */
+  onLeaveMethod?: (method: RemoteChannelId) => void
 } & Pick<RemoteChannelSectionProps, 'api' | 'busy' | 'run'>) {
   const [method, setMethod] = useState<RemoteChannelId>(() => initialMethod ?? initialRemoteMethod(snapshot))
+  function selectMethod(next: RemoteChannelId) {
+    if (next !== method) onLeaveMethod?.(method)
+    setMethod(next)
+  }
   const persistenceNotice = snapshot.credentialPersistence === 'durable' ? null : codexRemotePersistenceNotices[snapshot.credentialPersistence]
   const anyEnabled = remoteAnyEnabled(snapshot)
   const meta = remoteCardMeta(snapshot)
@@ -655,7 +661,7 @@ export function CodexRemotePageView({ snapshot, api, busy, run, error, navigate,
           </li>
         </ol>
         <Card title={text.methodsTitle} meta={text.methodsMeta} padding="none" testId="remote-methods">
-          <MethodPicker snapshot={snapshot} method={method} onSelect={setMethod} />
+          <MethodPicker snapshot={snapshot} method={method} onSelect={selectMethod} />
           <div role="tabpanel" id="remote-method-panel" aria-labelledby={`remote-method-${method}`}>
             <ChannelBlock
               key={method}
@@ -870,6 +876,10 @@ export function CodexRemotePage({ api, navigate, onOpenHelp, active }: {
       lowBalance={lowBalance}
       isMac={isMac}
       modelChoices={modelChoices}
+      onLeaveMethod={(left) => {
+        // 只收离开的那一种自己的失败（飞书存凭据、微信登录这类，动作名以渠道开头）；文件夹、模型这些跟页签无关，照旧挂着。
+        if (operation.failed.startsWith(`${left}-`)) operation.clear()
+      }}
     />
   )
 }

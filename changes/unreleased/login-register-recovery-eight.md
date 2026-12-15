@@ -1,3 +1,7 @@
+## 用户
+
+- 登录时未勾选协议将弹出确认框，可直接「同意并登录」；验证码发送提示改到验证码输入框下方，找回密码时注明重置邮件发往的邮箱，出错提示显示在对应输入框下方。
+
 ## 开发
 
 - 登录注册找回界面审查 A～H（yoyo 2026-12-13「登录八处全改」），全在 `features/auth/AuthFlow.tsx`、`auth.css`，F 另改 `features/account/AccountSecurity.tsx`：

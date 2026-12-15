@@ -4354,6 +4354,27 @@ test('the phone remote page switches between the two ways to connect and shows o
   }
 })
 
+// 飞书存失败的红条说的是飞书：切到「微信」页签就收起来，不然看着像微信出错（复查第 4 块 C4-07）。
+test('the phone remote page drops a Feishu failure from the banner once the Weixin tab is chosen', async () => {
+  const page = await fixture('page=remote')
+  try {
+    const card = page.getByTestId('settings-remote-card')
+    await card.getByTestId('settings-remote-feishu-app-id').fill('cli_a1b2c3d4e5')
+    await card.getByTestId('settings-remote-feishu-app-secret').fill('wrong-secret')
+    await card.getByTestId('settings-remote-feishu-save').click()
+    const failure = card.getByRole('alert').getByText('飞书应用的 App ID 或 App Secret 不正确，请在飞书开放平台核对后重新填写。')
+    await failure.waitFor()
+    await card.getByTestId('remote-method-weixin').click()
+    await card.getByTestId('settings-remote-weixin').waitFor()
+    assert.equal(await failure.count(), 0)
+    await card.getByTestId('remote-method-feishu').click()
+    await card.getByTestId('settings-remote-feishu').waitFor()
+    assert.equal(await failure.count(), 0)
+  } finally {
+    await page.close()
+  }
+})
+
 // 「手机端使用的模型」：选项跟首页 Codex「配置」里那张单一样，第一项与电脑端相同；选了就交给主进程记下。
 test('the phone remote page picks the model for the phone from the Codex list and can follow the computer again', async () => {
   const page = await fixture('page=remote&remoteReady=1')
