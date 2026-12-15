@@ -331,7 +331,7 @@ window.videoStudioPage = {
 
 // 页面最近一次渲染拿到的那两样，给上面那几个测试用的入口用。
 const host: { library?: VideoStudioLibrary, session?: VideoStudioSession } = {}
-const emptySource: VideoStudioSource = { read: () => createVideoStudioProject(), write: () => undefined, warning: '' }
+const emptySource: VideoStudioSource = { read: () => createVideoStudioProject(), write: () => undefined, save: async () => true, warning: '' }
 
 const access = query.get('access') === 'guest' ? 'guest' : query.get('access') === 'unsupported' ? 'unsupported' : 'ready'
 
