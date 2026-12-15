@@ -201,6 +201,13 @@ export interface NativeConfigSummary extends Omit<NativeConfigInspection, 'apiKe
   /** Exact current-account cache match for display; never grants automatic write consent. */
   configurationAccountMatched?: boolean
   /**
+   * 只给 Claude Code，而且只在它的配置没填密钥、没填地址（用官方账号或还没设置）时读：本机有没有
+   * 它的官方登录（inspectOfficialLogin）。它的邮箱不在读得到的配置里（Mac 上令牌在钥匙串），配置框、
+   * 引导据此写「已登录」；null = 登录记录读不出来，写「登录状态未确认」。缺省 = 没读，照旧不说登没登录。
+   * 只是这一个是非，不带邮箱、令牌。
+   */
+  officialLoginPresent?: boolean | null
+  /**
    * 配置里那把是这家工具以前缓存过、后来换掉的托管 Key（换了分组、失效重签、分组被删）：上一轮换了 Key
    * 没写进配置。开机补写只认这一种（#1153）；客户在密钥页、配置窗口自己选的那把不会是它。缺省 = 不是。
    */
@@ -5327,6 +5334,15 @@ function claudeRootConfigJson(content: string | null): Record<string, unknown> {
   return requireWorkspaceTrustJson(content, '现有 Claude Code ~/.claude.json')
 }
 
+/** 不在、空着都当一份空记录；读不了、不是 JSON 对象的是 null（说不准）。 */
+function readClaudeLoginRecord(filePath: string, label: string, maximumBytes: number): Record<string, unknown> | null {
+  try {
+    return requireWorkspaceTrustJson(requireConfigText(filePath, label, maximumBytes), label)
+  } catch {
+    return null
+  }
+}
+
 function storedClaudeConsoleKey(content: string | null): string {
   if (!content?.trim()) return ''
   try {
@@ -5398,8 +5414,9 @@ export function restoreClaudeConsoleKey(rootsInput: ProviderConfigRoots = defaul
 
 /**
  * 这台电脑上是否已经有这个 CLI 的官方登录。只看文件是否在、字段是否在，不读、
- * 不解码任何令牌。`null` = 看不出来（Codex 把登录放进系统凭据库时文件里没有）。
- * 用途只有一个：切回官方后告诉用户要不要自己再登录一次。
+ * 不解码任何令牌。`null` = 看不出来（Codex 把登录放进系统凭据库时文件里没有；
+ * Claude Code 的登录记录读不出来）。用来在切回官方后告诉用户要不要自己再登录一次，
+ * 以及配置框、引导里官方账号那一栏写不写「已登录」；不能拿它放行写入。
  */
 export function inspectOfficialLogin(
   provider: ProviderId,
@@ -5415,14 +5432,14 @@ export function inspectOfficialLogin(
       const rootConfig = path.join(roots.userHome, '.claude.json')
       assertSafeConfigPath(credentials, providerRoot, 'file')
       assertSafeConfigPath(rootConfig, roots.userHome, 'file')
-      let parsed: Record<string, unknown> | null = null
-      try {
-        parsed = claudeRootConfigJson(requireConfigText(rootConfig, '现有 Claude Code ~/.claude.json', MAX_CLAUDE_ROOT_CONFIG_BYTES))
-      } catch {
-        parsed = null
-      }
+      const parsed = readClaudeLoginRecord(rootConfig, '现有 Claude Code ~/.claude.json', MAX_CLAUDE_ROOT_CONFIG_BYTES)
       if (parsed && (isJsonRecord(parsed.oauthAccount) || (typeof parsed.primaryApiKey === 'string' && parsed.primaryApiKey.trim()))) return true
-      return Boolean(readText(credentials)?.trim())
+      // Windows、Linux 上令牌在 .credentials.json 的 claudeAiOauth 里；同一份文件还放连接（MCP）
+      // 自己的登录令牌，有它不等于登录了 Claude 账号。
+      const local = readClaudeLoginRecord(credentials, 'Claude Code 官方登录记录', MAX_NATIVE_CONFIG_BYTES)
+      if (local && isJsonRecord(local.claudeAiOauth)) return true
+      // 两份里有一份读不出来就说不准，不说成没登录（#2375 B09）。
+      return parsed && local ? false : null
     }
     case 'codex': {
       const auth = readJson(providerConfigPaths('codex', roots)[1])
