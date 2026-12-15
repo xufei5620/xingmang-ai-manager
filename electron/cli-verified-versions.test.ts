@@ -109,9 +109,19 @@ describe('cliVerifiedVersions coverage', () => {
     // non-streaming recovery from a rejected beta header and stop third-party gateways
     // hitting a context length error every turn; 2.1.327-2.1.330 add no gateway
     // regression either (2.1.329 dropped the max_tokens retry and 2.1.330 restored
-    // it); 2.1.330 behaves the same there.
-    expect(cliVerifiedVersions.claude.recommended?.version).toBe('2.1.330')
-    expect(findBlockedCliVersion('claude', '2.1.330')).toBeNull()
+    // it); 2.1.331-2.1.332 only make proxies that cut compressed responses or cap
+    // request size easier to live with; 2.1.333 fixes one more proxy decompression
+    // error and adds no gateway regression; 2.1.334-2.1.337 only resend a request a
+    // gateway rejects with an unknown 400 or 422 and stop /model choking on a null
+    // display_name, and against the same fake endpoint 2.1.337 sends what 2.1.333 does;
+    // 2.1.339-2.1.346 add cc_entrypoint to metadata.user_id behind a gateway and fix
+    // resumed gateway sessions losing their model ID, thinking and cache, and against
+    // the same fake endpoint 2.1.346 sends what 2.1.337 does; 2.1.347 stops telling
+    // people to /login when a relay answers 403, gives up on an unexplained 400 after
+    // fewer resends, and against the same fake endpoint sends what 2.1.346 does.
+    expect(cliVerifiedVersions.claude.recommended?.version).toBe('2.1.347')
+    expect(findBlockedCliVersion('claude', '2.1.347')).toBeNull()
+    expect(findBlockedCliVersion('claude', '2.1.346')).toBeNull()
     expect(findBlockedCliVersion('claude', '2.1.276')?.fixed).toBe('2.1.277')
     expect(findBlockedCliVersion('claude', '2.1.304')?.fixed).toBe('2.1.305')
     expect(findBlockedCliVersion('claude', '2.1.305')).toBeNull()
