@@ -2533,19 +2533,17 @@ export interface CodexDesktopLaunchOptions {
 
 /**
  * 这次打开先记下的中文界面结果：要打补丁的先记成没打上，补丁打上了再改。状态文件关掉了补丁的，新起的这个是
- * 英文界面，说一句；已经开着、只是叫到前面的那个界面没变，不说。
+ * 英文界面，说一句。已经开着、只是叫到前面的那个界面没变，什么都不说：它多半就是星芒上次打过补丁起的、已经是
+ * 中文。以前点过「启用中文界面」的客户每点一次「打开」都被叫去「在配置中启用中文界面以重启」（复查 D3）；
+ * 真要重试，配置里点「启用中文界面」那一下自己会重开它（setCodexDesktopLocale）。
  */
 export function initialCodexDesktopChineseLocale(
   launchOptions: Pick<CodexDesktopLaunchOptions, 'injectChinese' | 'chineseSuspended' | 'chineseByDefault'>,
   needsFreshActivation: boolean,
 ): CodexDesktopLaunchResult['chineseLocale'] {
-  if (launchOptions.injectChinese) {
-    if (needsFreshActivation) return { status: 'failed', message: codexDesktopChineseUnverifiedMessage }
-    return launchOptions.chineseByDefault
-      ? undefined
-      : { status: 'restart-required', message: '中文设置已保存；当前 Codex 已在运行，请在配置中启用中文界面以重启并应用。' }
-  }
-  return launchOptions.chineseSuspended && needsFreshActivation ? { status: 'failed', message: codexDesktopChineseOffMessage } : undefined
+  if (!needsFreshActivation) return undefined
+  if (launchOptions.injectChinese) return { status: 'failed', message: codexDesktopChineseUnverifiedMessage }
+  return launchOptions.chineseSuspended ? { status: 'failed', message: codexDesktopChineseOffMessage } : undefined
 }
 
 /**

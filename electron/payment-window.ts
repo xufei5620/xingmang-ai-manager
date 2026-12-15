@@ -42,14 +42,30 @@ export interface PaymentWindowTerminalEvent {
   confirming?: boolean
 }
 
-/** 窗口自己关掉的原因：到了本地时限（或二维码的到期时间），或者付款页上显示了超时、关闭、失败。 */
-export type PaymentWindowAutoCloseReason = 'time-limit' | 'page-expired' | 'page-failed'
+/**
+ * 窗口自己关掉的原因：到了本地时限（或二维码的到期时间），付款页上显示了超时、关闭、失败，
+ * 或者开始换账号时先关掉、最后账号没换成（account-switch，见 suspend / resume）。
+ */
+export type PaymentWindowAutoCloseReason = 'time-limit' | 'page-expired' | 'page-failed' | 'account-switch'
+
+/** 换账号叫停时手里那一笔：窗口还开着的，或者窗口已经关了、只在后台确认的。owner 是调用方给的「谁的」。 */
+type SuspendedPayment =
+  | { owner: string; kind: 'window'; tradeNo: string | null }
+  | { owner: string; kind: 'follow-up'; tradeNo: string; startedAt: number }
 
 export interface PaymentWindowTerminalContext {
   /** 结果是窗口关掉以后在后台查到的；用户多半已经不在看付款这件事了。 */
   afterClose: boolean
   /** 只出现在 closed 上：窗口不是客户关的，是自己关的。只进运行日志，客服好分清。缺省 = 客户关的。 */
   autoClosed?: PaymentWindowAutoCloseReason
+}
+
+/**
+ * 付款那一笔是谁的：站点加用户号，没登录 = null。换账号前后各算一次（suspend / resume），一样就是没换成。
+ * 同一个人重新输密码登录也算一样：订单本来就是他的，接着确认不会替别人报到账。
+ */
+export function resolvePaymentAccountOwner(siteId: string, state: { authenticated: boolean; account: { userId: number } | null }): string | null {
+  return state.authenticated && state.account ? `${siteId}:${state.account.userId}` : null
 }
 
 /** 关窗后第 elapsedMs 毫秒时，距离下一次查询还要等多久；null = 不再查。 */
@@ -123,6 +139,17 @@ export interface PaymentWindowController {
   openQrCode(input: PaymentQrCodeInput, parent?: BrowserWindow): Promise<void>
   close(): void
   destroy(): void
+  /**
+   * 换账号（登录、切换、退出）开始时叫停：跟 destroy() 一样关窗、停掉后台确认，但记下手里那一笔和它是谁的
+   * （owner 由调用方给，同一个人给同一个值）。做完以后调 resume。
+   */
+  suspend(owner: string | null): void
+  /**
+   * 换账号做完了（成没成都调）。owner 跟 suspend 时一样 = 账号没换成（输错密码、两步验证、切换失败、
+   * 点的就是当前账号）：照客户自己关窗那样补报一次「支付窗口已关闭」，能确认的接着在后台确认；
+   * 叫停时窗口已经关了、只在后台确认的，悄悄接着确认。换了人或退出了：什么也不报（同 destroy()）。
+   */
+  resume(owner: string | null): void
   isOpen(): boolean
 }
 
@@ -461,9 +488,23 @@ export function createPaymentWindowController(
   let openRequestGeneration = 0
   let followUpTimer: NodeJS.Timeout | null = null
   let followUpGeneration = 0
+  // 后台正在确认的那一笔。换账号叫停时记下来，没换成就从原来的起点接着算时限。
+  let followUpOrder: { tradeNo: string; startedAt: number } | null = null
+  // 当前窗口的订单号。没有查询器的也记着：换账号没换成时补报「已关闭」要带上它。
+  let paymentTradeNo: string | null = null
+  let suspended: SuspendedPayment | null = null
   // 当前窗口对应的订单与查询器；窗口被用户关掉时拿它接着在后台问。
   let activeOrder: { window: BrowserWindow; tradeNo: string; reader: PaymentOrderStatusReader } | null = null
   const silentClosures = new WeakSet<BrowserWindow>()
+
+  // 换账号、退出、关主窗口都走这里：后台确认跟着停，不替别的账号报到账。
+  function stopAll(): void {
+    openRequestGeneration += 1
+    stopFollowUp()
+    const window = paymentWindow
+    if (window && !window.isDestroyed()) destroySilently(window)
+    if (window) release(window)
+  }
 
   function emit(event: PaymentWindowTerminalEvent, afterClose = false, autoClosed?: PaymentWindowAutoCloseReason): void {
     options.onTerminalState?.(event, autoClosed ? { afterClose, autoClosed } : { afterClose })
@@ -473,19 +514,21 @@ export function createPaymentWindowController(
     if (followUpTimer) clearTimeout(followUpTimer)
     followUpTimer = null
     followUpGeneration += 1
+    followUpOrder = null
   }
 
   /** Keeps asking the authenticated account backend after the window is gone.
    * Same trust rule as the in-window monitor: only the backend's order status
    * may report success, and STALE ownership ends the follow-up silently. */
-  function startFollowUp(tradeNo: string, reader: PaymentOrderStatusReader): void {
+  function startFollowUp(tradeNo: string, reader: PaymentOrderStatusReader, startedAt = Date.now()): void {
     stopFollowUp()
     const generation = followUpGeneration
-    const startedAt = Date.now()
+    followUpOrder = { tradeNo, startedAt }
     const isCurrent = () => generation === followUpGeneration
     const finish = (status: PaymentWindowTerminalStatus | null) => {
       followUpTimer = null
       followUpGeneration += 1
+      followUpOrder = null
       if (status) emit({ status, tradeNo }, true)
     }
     const schedule = () => {
@@ -522,7 +565,8 @@ export function createPaymentWindowController(
 
   /** 窗口关了，账号后端却还没说这笔订单的结果：订单还在，能确认就接着确认。
    * 客户自己关窗走这里；到了时限、付款页显示结束而自己关窗的也走这里（带 autoClosed）。 */
-  function reportClosed(order: typeof activeOrder, tradeNo: string | null, autoClosed?: PaymentWindowAutoCloseReason): void {
+  function reportClosed(order: { tradeNo: string; reader: PaymentOrderStatusReader } | null, tradeNo: string | null,
+    autoClosed?: PaymentWindowAutoCloseReason): void {
     if (order) {
       startFollowUp(order.tradeNo, order.reader)
       emit({ status: 'closed', tradeNo, confirming: true }, false, autoClosed)
@@ -545,6 +589,7 @@ export function createPaymentWindowController(
     if (paymentWindow !== window) return
     stopMonitoring()
     paymentWindow = null
+    paymentTradeNo = null
     if (activeOrder?.window === window) activeOrder = null
   }
 
@@ -566,6 +611,7 @@ export function createPaymentWindowController(
     stopMonitoring()
     // 一次只跟一笔订单：开了新的付款，上一笔关窗后的后台确认就交给「我的订单」。
     stopFollowUp()
+    suspended = null
     if (paymentWindow && !paymentWindow.isDestroyed()) destroySilently(paymentWindow)
     const orderStatusReader = tradeNo ? options.createOrderStatusReader?.(tradeNo) : undefined
     const generation = monitorGeneration
@@ -599,6 +645,7 @@ export function createPaymentWindowController(
       },
     })
     paymentWindow = window
+    paymentTradeNo = tradeNo
     activeOrder = tradeNo && orderStatusReader ? { window, tradeNo, reader: orderStatusReader } : null
     const isCurrent = () => !window.isDestroyed() && paymentWindow === window && monitorGeneration === generation
 
@@ -798,12 +845,32 @@ export function createPaymentWindowController(
       }
     },
     destroy() {
-      openRequestGeneration += 1
-      // 换账号、退出、关主窗口都走这里：后台确认跟着停，不替别的账号报到账。
-      stopFollowUp()
-      const window = paymentWindow
-      if (window && !window.isDestroyed()) destroySilently(window)
-      if (window) release(window)
+      suspended = null
+      stopAll()
+    },
+    suspend(owner) {
+      const window = paymentWindow && !paymentWindow.isDestroyed() ? paymentWindow : null
+      suspended = owner === null ? null
+        : window ? { owner, kind: 'window', tradeNo: paymentTradeNo }
+        : followUpOrder ? { owner, kind: 'follow-up', ...followUpOrder }
+        : null
+      stopAll()
+    },
+    resume(owner) {
+      const held = suspended
+      suspended = null
+      // 换了人、退出了：上一个人的订单不替新的人确认，也不报（同 destroy()）。
+      if (!held || owner === null || held.owner !== owner) return
+      // 换账号那一下已经让原来的查询器作废（它认的是当时那一次登录），同一个人重新建一个。
+      let reader: PaymentOrderStatusReader | undefined
+      try { reader = held.tradeNo ? options.createOrderStatusReader?.(held.tradeNo) : undefined } catch { reader = undefined }
+      if (held.kind === 'window') {
+        // 界面还停在「等待支付结果」：照客户自己关窗那样补报一次，付过款的照样等到账（0.2.27 发版前复查第 2 块第 7 条）。
+        reportClosed(reader && held.tradeNo ? { tradeNo: held.tradeNo, reader } : null, held.tradeNo, 'account-switch')
+      } else if (reader) {
+        // 界面已经说过「已关闭」、正等着后台的结果：悄悄接着确认，不再报一次。
+        startFollowUp(held.tradeNo, reader, held.startedAt)
+      }
     },
     isOpen() {
       return Boolean(paymentWindow && !paymentWindow.isDestroyed())

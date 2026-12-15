@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { SystemSnapshot } from '../../../../electron/ipc-contract'
 import { platformCapabilitiesFor } from '../../../../electron/platform-capabilities'
-import { cliInstallStageLabel, cliNeedsNodeRuntime, cliRuntimeBlockMessage, nodeRuntimeReady, planCliInstall, prepareSharedRuntime, runtimeStageFailureMessage } from './runtime-readiness'
+import { cliInstallStageLabel, cliNeedsNodeRuntime, cliNeedsNodeToRun, cliRuntimeBlockMessage, nodeRuntimeReady, planCliInstall, prepareSharedRuntime, runtimeStageFailureMessage } from './runtime-readiness'
 
 const base = { installed: true, version: '1.0.0', path: null, installDirectory: null }
 
@@ -85,6 +85,26 @@ describe('cliNeedsNodeRuntime', () => {
     expect(cliNeedsNodeRuntime(platformCapabilitiesFor('darwin', 'arm64'), 'grok')).toBe(true)
     expect(cliNeedsNodeRuntime({}, 'grok')).toBe(true)
     expect(cliNeedsNodeRuntime(null, 'grok')).toBe(true)
+  })
+})
+
+// 接手 #2375 的 F3：官方安装器装好的 Claude Code、Codex CLI 是独立程序，现在用它不用 Node.js；装、更新照旧按平台那张表。
+describe('cliNeedsNodeToRun', () => {
+  const windows = platformCapabilitiesFor('win32', 'x64')
+  it('does not ask for Node to use a Claude Code or Codex CLI from the official installer', () => {
+    expect(cliNeedsNodeToRun(windows, 'claude', { installed: true, installSource: 'native' })).toBe(false)
+    expect(cliNeedsNodeToRun(windows, 'codex', { installed: true, installSource: 'native' })).toBe(false)
+  })
+  it('keeps asking where the install came from npm, from elsewhere, or is not there yet', () => {
+    expect(cliNeedsNodeToRun(windows, 'claude', { installed: true, installSource: 'npm' })).toBe(true)
+    expect(cliNeedsNodeToRun(windows, 'claude', { installed: true, installSource: 'path' })).toBe(true)
+    expect(cliNeedsNodeToRun(windows, 'claude', { installed: true })).toBe(true)
+    expect(cliNeedsNodeToRun(windows, 'codex', { installed: false, installSource: 'native' })).toBe(true)
+    expect(cliNeedsNodeToRun(windows, 'claude', null)).toBe(true)
+  })
+  it('falls back to the platform table for the other tools', () => {
+    expect(cliNeedsNodeToRun(windows, 'grok', { installed: false })).toBe(false)
+    expect(cliNeedsNodeToRun(platformCapabilitiesFor('darwin', 'arm64'), 'grok', { installed: true, installSource: 'native' })).toBe(true)
   })
 })
 

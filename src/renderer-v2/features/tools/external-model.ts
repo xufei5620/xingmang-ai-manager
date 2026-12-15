@@ -93,6 +93,19 @@ export function presentExternalClients(statuses: ExternalClientStatus[], options
   })
 }
 
+/**
+ * 顶部搜索「工具」组里，没装的外接客户端那一条点了做什么：跟首页那张卡的主按钮（Home.tsx 的 externalPrimary）同一个认法。
+ * install 一键安装；tutorial 是 Mac 上星芒装不了的，去教程里那一章；download 是 Windows 上一键装不了、主进程给了官网下载页的。
+ * null 就不列这一条：WorkBuddy 星芒不装（卡上是「重新检测」）、没检测成的、一键装不了又没有去处的。以前这几种也列「安装 X」，
+ * 点了主进程只回一句「当前系统不支持一键安装」（B11）。
+ */
+export function externalPaletteInstall(status: ExternalClientStatus, isMac: boolean): 'install' | 'tutorial' | 'download' | null {
+  if (status.installed || status.detectionError || status.tool === 'workbuddy') return null
+  if (status.installSupported) return 'install'
+  if (isMac) return 'tutorial'
+  return status.officialDownloadUrl ? 'download' : null
+}
+
 /** 这一行连好了没有，和首页卡片同一个认法：配置弹窗的标题靠它分「连接 X」还是「X 配置」。 */
 export function externalClientReady(statuses: ExternalClientStatus[], tool: ExternalToolId): boolean {
   return presentExternalClients(statuses).find((client) => client.id === tool)?.ready ?? false

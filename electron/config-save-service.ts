@@ -1818,7 +1818,10 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
       }
       assertUnchanged()
       const restoreOwnership = configOwnership.remember('codex', before)
-      await configOwnership.write('codex', before, 'manual', owner)
+      // 来源记录上的模板版本说的是当前账号那份有多旧，切到 DeepSeek 时那份正好存成快照。记成「手动」时照抄过去：
+      // 不抄就读成 0，换回当前账号时客户在第 10 版以后自己改回的「按请求」会被当成老模板再换一次（复查 K3）。
+      const templateRevision = configOwnership.templateRevision('codex', before) ?? undefined
+      await configOwnership.write('codex', before, 'manual', owner, templateRevision)
       let result: NativeConfigSaveResult
       try {
         assertUnchanged()
@@ -1836,7 +1839,7 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
         }
         throw error
       }
-      await configOwnership.write('codex', inspectNativeProviderConfig('codex'), 'manual', owner)
+      await configOwnership.write('codex', inspectNativeProviderConfig('codex'), 'manual', owner, templateRevision)
       await noteSeededToolDefaults('codex')
       accountRouteFollowed.delete('codex')
       runtimeLog?.log('info', 'config', 'deepseek.saved', 'Codex 已改用 DeepSeek 开放平台', { model, mode: payload.mode, catalog: typeof codexModelCatalog === 'string' })
