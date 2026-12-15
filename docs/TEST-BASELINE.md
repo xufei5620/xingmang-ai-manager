@@ -361,6 +361,14 @@ click stall evidence, taken 7004ms after the click started (each probe waits at 
 - 修法：改成 `await expect(…locator('li')).toHaveCount(3)`，Playwright 自己等正文画出三行（默认最多 5 秒）；没加固定等待，没调超时。产品代码不动：正文比标题晚一拍是 R9 有意的取舍，框一打开就先读着，客户那边多半看不出来。
 - 写法：断言公告、协议这类走 `MarkdownView` 的正文，别拿标题出来当正文也好了；用会自己等的 `expect(…).toHaveCount` / `toHaveText`，或先 `waitFor` 正文里的某个元素，别用一次性的 `count()`、`allTextContents()` 去数。
 
+## 窄条图标的提示量到在窄条里面：提示还在往右滑（2026-12-16）
+
+`src/renderer-v2/testing/app-check.mjs`「a rail icon names itself beside the rail, so moving down to the next icon clicks that icon」把鼠标放到窄条「首页」上，等提示出来、`toBeVisible` 过了就量提示的左边，要它不压在窄条上。提示停下来的位置是图标右边加 10，左边 62、窄条右边 60。可它是滑进来的：`components.css` 里 `.xm-tooltip-panel[data-placement='right']` 打开时从 `translateX(-4px) scale(.97)` 过渡到原位，150 毫秒（缩放以左边中点为原点，左边只跟着平移动）。`toBeVisible` 只看有没有尺寸、`visibility` 是不是 hidden，透明度 0 也算看得见，所以它过的那一刻过渡多半还在跑；容器里量的时候已经跑了约 50 毫秒，离停下只差半个像素。慢 runner 上头一帧动画还没画出来就量了，量到的正是起点 62 − 4 = 58（指纹：`the tip sits beside the rail (58 / 60)`；12-15 在 #2476、#2495 的 windows-test (renderer-v2-browser-1) 各一次，同一次运行里其余几片都绿）。
+
+- 现场：临时给打开的提示加一条 `transition-delay: 1s`（`page.addStyleTag`），把过渡按在起点上，旧写法连跑 3 次都红在 `58 / 60`，跟 CI 一字不差；把整页 CPU 拖慢 20 倍反倒复现不了，因为别的步骤也跟着慢，量的时候过渡早跑完了。
+- 修法：量之前在同一个 `evaluate` 里等这个元素自己的过渡都跑完（`Promise.all(element.getAnimations().map((animation) => animation.finished))`），量到的就是停下来的位置。按住过渡 1 秒时新写法连跑 3 次都绿；没加固定等待，没调超时，产品代码不动。
+- 写法：弹层、提示、菜单这类带进场过渡的，用例要量它的位置或读它的 `transform`、`opacity`，先等它自己的 `getAnimations()` 都 `finished` 再量；`toBeVisible` 不等过渡。
+
 ## 随机输入测试红了：是真问题，不是偶发红（2026-11-17）
 
 `fast-check` 写的随机输入测试（各测试文件末尾 `… with random inputs` 那几节：打码、外链白名单、会话编号、换线路改配置、粘贴密钥整理、PowerShell 单引号和通配符转义）每次跑用不同的随机种子，同一条这次绿、下次红是可能的。红的那次是库碰巧造出了一个打破规矩的输入，**代码真有这个缺口**：不按「重跑就过」放过，也不许把生成器改窄躲过去。
