@@ -125,7 +125,7 @@ type ManagedKeyAccountService = Pick<RelayBackendClient,
 
 class AccountSessionChangedError extends Error {
   constructor() {
-    super('星芒账号已切换，已停止本次密钥初始化')
+    super('账号已切换，已停止本次密钥初始化')
     this.name = 'AccountSessionChangedError'
   }
 }
@@ -165,7 +165,7 @@ interface AccountSessionCapture {
 function authenticatedSession(accountService: ManagedKeyAccountService): AccountSessionCapture {
   const session = accountService.getSessionState()
   const userId = session.account?.userId
-  if (!session.authenticated || !userId) throw new Error('请先登录星芒账号')
+  if (!session.authenticated || !userId) throw new Error('请先登录账号')
   const revision = accountService.getSessionRevision?.()
   if (revision !== undefined && (!Number.isSafeInteger(revision) || revision < 0)) throw new AccountSessionChangedError()
   return { userId, revision: revision ?? null }
