@@ -424,6 +424,8 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
     keyState: tool.source === 'changed' ? 'changed' : session.authenticated ? foreignKeyKind(toolbox.snapshot!.config.providers[tool.provider], tool.source) ?? undefined : tool.source === 'unknown' ? 'otherSite' : undefined,
     // 装完自动写密钥没写成：引导第 3 步说首页横幅那句、给「重新同步」，不叫客户自己去配（主路卡点 F14）。
     keySyncFailure: resolveToolKeySyncFailure(accountBootstrap?.scope === scope ? accountBootstrap : null, tool.provider, tool.id) ?? undefined,
+    // 客户自己改过的设置跟当前账号冲突（#2375 C3、G1）：首页卡片说「设置冲突」，引导这一步同样不算连好。
+    ...(toolbox.snapshot!.config.providers[tool.provider].configurationConflict ? { configurationConflict: true } : {}),
   })) : []
   // Mac 上客户端那一轮真检测回来之前（还没有、或只有开机先摆的上次结果），「工具有新版本」先不发。
   const shownUpdateClients = visibleExternalClients(os, toolbox.externalClients)

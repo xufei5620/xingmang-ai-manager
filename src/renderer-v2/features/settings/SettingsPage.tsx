@@ -580,8 +580,9 @@ export function SettingsPage({
     overwrite: boolean,
   ) => {
     const videoProjects = preview.videoProjects ?? []
+    const filePhrases = readChatPhrases(preview.phrases)
     const { added, updated, skipped, phrases, videosAdded, videosSkipped } = chatTransfer
-      ? await chatTransfer.importConversations(conversations, readChatPhrases(preview.phrases), videoProjects)
+      ? await chatTransfer.importConversations(conversations, filePhrases, videoProjects)
       : { added: 0, updated: 0, skipped: 0, phrases: undefined, videosAdded: 0, videosSkipped: 0 }
     const patch = overwrite
       ? settingsPatchFrom(preview.settings, preview.conflictingSettings)
@@ -633,6 +634,7 @@ export function SettingsPage({
     if ((works?.kind === 'done' && works.added) || (canvasProjects?.kind === 'done' && canvasProjects.added)) chatTransfer?.reloadCreate()
     return dataTransferImportMessage({
       fileConversations: conversations.length,
+      filePhrases: filePhrases.length,
       fileVideos: videoProjects.length,
       fileWorks: preview.works ? worksCount(preview.works) : 0,
       fileCanvasProjects: preview.canvasProjects?.count ?? 0,
