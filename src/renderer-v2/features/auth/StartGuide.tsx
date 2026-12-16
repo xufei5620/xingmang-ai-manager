@@ -11,6 +11,7 @@ import { installAccountGateLabel, installAccountGateNotice, type InstallAccountG
 import { statuses } from '../../registry/status'
 import { matchNetworkFailureMessage, officialRegistryUnreachableMarker } from '../../../../electron/network-failure'
 import { configLinkRefusalIn } from '../../../../electron/config-link-refusal'
+import { describeConfigurationConflict } from '../../../../electron/configuration-conflict'
 import { classifyOperationError, operationTargetOf, presentOperationError, type OperationAction, type OperationActionId, type OperationErrorKey } from '../../operation-error'
 import { speaksChinese, supportDetailOf, userFacingErrorMessage } from '../../business-common'
 import { useLatestRequest } from '../../latest-request'
@@ -65,6 +66,11 @@ export interface GuideToolState {
    * 替当前账号写过、之后在软件之外被改动过。缺省 = 按 otherSite 处理（旧行为：拦住）。
    */
   keyState?: 'otherSite' | 'otherAccount' | 'changed'
+  /**
+   * 写着当前账号，可客户自己改过的设置跟它冲突（主进程 configurationConflict，#2375 C3、G1）：工具实际不走当前账号，
+   * 这一步不算连好，说「设置冲突」那一句。缺省 = 没发现。
+   */
+  configurationConflict?: boolean
   /**
    * 最近那一轮写账号密钥没给它写成（主路卡点 F14，装完自动写的那一轮最常见）：text 是首页横幅
    * 同一句，retry = 给不给「重新同步」（账号没开通的不给）。缺省 = 没有失败。
@@ -379,7 +385,7 @@ export function guideToolStatus(installed: boolean, update: Pick<ToolUpdateOffer
 export function resolveGuideReadiness(route: GuideRoute | null, state: GuideToolState | undefined, signedIn: boolean) {
   if (!route) return { prepared: false, connected: false }
   if (!isGuideToolRoute(route)) return { prepared: true, connected: signedIn }
-  return { prepared: Boolean(state && state.installed && !state.detectionError && state.supported !== false && state.installMode !== 'unavailable' && (!guideNeedsNodeRuntime(route, state) || state.runtimeReady === true)), connected: Boolean(state && !state.detectionError && state.source !== 'none' && !state.officialLoginRequired
+  return { prepared: Boolean(state && state.installed && !state.detectionError && state.supported !== false && state.installMode !== 'unavailable' && (!guideNeedsNodeRuntime(route, state) || state.runtimeReady === true)), connected: Boolean(state && !state.detectionError && !state.configurationConflict && state.source !== 'none' && !state.officialLoginRequired
     // 来源没确认的只放行 Key 就在当前账号那个站上、确实能用的两种；别的站的 Key 在这里用不了。
     && (state.source !== 'unknown' || state.keyState === 'otherAccount' || state.keyState === 'changed')
     && (state.configured || state.source === 'official')) }
@@ -784,19 +790,22 @@ function ScopedStartGuide({ platform, tools, signedIn, busy = false, progress, o
   const officialName = isGuideToolRoute(route) ? officialAccountNames[route === 'codexDesktop' ? 'codex' : route] ?? '官方账号' : '官方账号'
   const switchLabel = switchAccountLabel(accountName)
   // 来源没确认时按 Key 的归属分三种说法；没接「改用」的调用方仍走旧的「打开配置」那条路。
-  const foreign = tool?.source === 'unknown' && onSwitchAccount ? tool.keyState ?? 'otherSite' : null
+  // 设置冲突排在「被改过」前面：那几项是客户自己改的，改用当前账号也写不进去（主进程照样拦下）。
+  const conflict = isGuideToolRoute(route) && tool?.configurationConflict === true
+  const foreign = !conflict && tool?.source === 'unknown' && onSwitchAccount ? tool.keyState ?? 'otherSite' : null
   const codexShared = route === 'codex' || route === 'codexDesktop' ? 'Codex CLI 与 Codex 桌面端共用此设置，将同步修改。' : ''
   const foreignLead = { otherSite: `${name} 现在用的不是当前账号的密钥。`, otherAccount: `${name} 当前使用的密钥可能不属于当前账号。`, changed: `${name} 的配置在软件之外被改动过。` }
   const switchButton = signedIn ? switchLabel : '登录后改用我的账号'
   // 装完自动写密钥没写成（主路卡点 F14）：先说首页那句，主按钮是「重新同步」，不叫客户自己去选来源、密钥和模型。
   // 别处的 Key 是被跳过、不是没写成，照旧走「改用」那条路。
-  const keySyncFailure = isGuideToolRoute(route) && signedIn && !foreign && !readiness.connected ? tool?.keySyncFailure ?? null : null
+  // 设置冲突时那一轮写不进去的原因就是下面那句，不重复说，也不给「重新同步」（客户改好设置前点了一样）。
+  const keySyncFailure = isGuideToolRoute(route) && signedIn && !foreign && !conflict && !readiness.connected ? tool?.keySyncFailure ?? null : null
   const offerKeySync = Boolean(keySyncFailure?.retry && onBootstrapRetry)
   const foreignCallout = { otherSite: `点击「${switchButton}」继续。修改前将自动备份当前设置。`, otherAccount: `可直接使用，但用量可能计入其他账号。点击「${switchButton}」切换为当前账号，修改前将自动备份。`, changed: `当前仍可使用。如需恢复为当前账号的设置，请点击「${switchButton}」，修改前将自动备份。` }
   // 官方账号本来就能用，「改用」只是旁边一颗次要按钮；没登录时不给，免得点了先弹登录。
   const offerSwitch = Boolean(onSwitchAccount && (foreign || (tool?.source === 'official' && signedIn)))
   const switchedHere = switched && switched.route === route ? switched.result : null
-  const sourceLabel = tool?.source === 'official' ? tool.officialLoginRequired ? `${officialName}（未登录）` : officialName : tool?.source === 'account' ? '当前账号' : tool?.source === 'manual' ? '自己的密钥' : tool?.source === 'unknown' ? '正在使用其他来源的配置' : '尚未选择连接方式'
+  const sourceLabel = tool?.configurationConflict ? statuses.tool.configConflict[0] : tool?.source === 'official' ? tool.officialLoginRequired ? `${officialName}（未登录）` : officialName : tool?.source === 'account' ? '当前账号' : tool?.source === 'manual' ? '自己的密钥' : tool?.source === 'unknown' ? '正在使用其他来源的配置' : '尚未选择连接方式'
   // 切换的回执：失败时原因一定要留着（余额不足、网络不通），只去掉和标题重复的开头；
   // 真有备份编号才说能找回。
   function switchReceipt(result: AccountSourceSwitchResult) {
@@ -810,7 +819,7 @@ function ScopedStartGuide({ platform, tools, signedIn, busy = false, progress, o
   const result = route ? buildGuideSetupResult({ route, tool, signedIn, readiness, name, officialName, accountName, switched: switchedHere, walletEmpty }) : null
   // 第 3 步：没装好、没登录、已用当前账号或官方账号连好、聊天这几种照 v4 一张卡说清；别处的 Key、官方账号还没登录、
   // 手动填的密钥这些要人看一眼的，照旧是说明加按钮，下面再带结果卡。
-  const connectCard = !isGuideToolRoute(route) || foreign || tool?.officialLoginRequired || tool?.officialLoginUnknown || !readiness.prepared ? null
+  const connectCard = !isGuideToolRoute(route) || foreign || conflict || tool?.officialLoginRequired || tool?.officialLoginUnknown || !readiness.prepared ? null
     : tool?.source === 'official' ? <GuideStateCard tone="ok" icon={Check} title={`已用${spaceBefore(officialName)}连好 ${name}`}>费用由官方订阅承担，不扣除当前账号余额。如需改用当前账号，请在首页工具卡片上切换。</GuideStateCard>
       : tool?.source === 'account' && readiness.connected && signedIn ? <GuideStateCard tone="ok" icon={Check} title={`已用当前账号连好 ${name}`}>账号专属密钥已写入，与账号余额共用额度，无需额外填写。</GuideStateCard>
         : !signedIn && !readiness.connected ? <GuideStateCard tone="off" icon={UserRound} title="登录后自动连接">登录后将自动为 {name} 写入专属密钥，无需手动配置。</GuideStateCard>
@@ -882,7 +891,7 @@ function ScopedStartGuide({ platform, tools, signedIn, busy = false, progress, o
         {step === 'connect' && route === 'chat' && <>{signedIn ? <GuideStateCard tone="ok" icon={Check} title="账号已就绪">创作与各工具共用当前账号的余额。</GuideStateCard> : <GuideStateCard tone="off" icon={UserRound} title="登录后即可使用">登录后即可在「创作」中提问，无需任何配置。</GuideStateCard>}{!signedIn && <div className="auth-form-actions"><Button variant="primary" icon={LogIn} onClick={onLogin} testId="guide-login">登录账号</Button></div>}</>}
         {step === 'connect' && isGuideToolRoute(route) && readiness.prepared && <>
           {keySyncFailure && <p className="auth-error" role="alert" data-testid="guide-key-sync-failure">{keySyncFailure.text}</p>}
-          {connectCard ?? <>{foreign ? <p className="auth-guide-lead" data-testid="guide-foreign-key" data-key-state={foreign}>{foreignLead[foreign]}</p> : <p className="auth-guide-lead">{name} 的连接方式：<strong>{sourceLabel}</strong></p>}<p className="auth-guide-callout" data-testid={tool?.officialLoginRequired ? 'guide-official-login' : tool?.officialLoginUnknown ? 'guide-official-login-unknown' : undefined}>{foreign ? `${foreignCallout[foreign]}${codexShared}` : tool?.source === 'unknown' ? '原有配置已保留。请先查看处理步骤，确认需保留的设置后再选择连接方式。' : tool?.officialLoginUnknown ? `登录状态未确认。请在 ${name} 中核对官方账号后重新检测。` : tool?.officialLoginRequired ? `当前选择的是官方账号，但尚未在 ${name} 中登录。请打开 ${name}，并使用 ChatGPT 账号登录后重新检测，或在配置中改用当前账号。` : readiness.connected ? '当前连接已确认。如需更换密钥、模型或工作文件夹，请打开配置。' : '打开配置选择连接来源、密钥、模型和工作文件夹，确认后保存。'}</p></>}
+          {connectCard ?? <>{foreign ? <p className="auth-guide-lead" data-testid="guide-foreign-key" data-key-state={foreign}>{foreignLead[foreign]}</p> : <p className="auth-guide-lead">{name} 的连接方式：<strong>{sourceLabel}</strong></p>}<p className="auth-guide-callout" data-testid={conflict ? 'guide-config-conflict' : tool?.officialLoginRequired ? 'guide-official-login' : tool?.officialLoginUnknown ? 'guide-official-login-unknown' : undefined}>{foreign ? `${foreignCallout[foreign]}${codexShared}` : conflict ? describeConfigurationConflict(name) : tool?.source === 'unknown' ? '原有配置已保留。请先查看处理步骤，确认需保留的设置后再选择连接方式。' : tool?.officialLoginUnknown ? `登录状态未确认。请在 ${name} 中核对官方账号后重新检测。` : tool?.officialLoginRequired ? `当前选择的是官方账号，但尚未在 ${name} 中登录。请打开 ${name}，并使用 ChatGPT 账号登录后重新检测，或在配置中改用当前账号。` : readiness.connected ? '当前连接已确认。如需更换密钥、模型或工作文件夹，请打开配置。' : '打开配置选择连接来源、密钥、模型和工作文件夹，确认后保存。'}</p></>}
           {officialNote && <p className="auth-hint" data-testid="guide-official-note">{officialNote}</p>}{tool?.model && <p className="auth-hint">模型：{tool.model}</p>}{tool?.workspace && <p className="auth-hint">工作文件夹：{tool.workspace}</p>}
           <div className="auth-form-actions">{!signedIn && !foreign && !readiness.connected && <Button variant="primary" icon={LogIn} disabled={locked} onClick={loginFromStep} testId="guide-login">登录账号</Button>}{offerKeySync && <Button variant="primary" icon={KeyRound} disabled={locked} onClick={retryKeySync} testId="guide-key-sync-retry">重新同步</Button>}{offerSwitch && <Button icon={KeyRound} variant={foreign === 'otherSite' ? 'primary' : 'secondary'} loading={pending === '改用当前账号'} disabled={locked} onClick={switchAccount} testId="guide-switch-account">{switchButton}</Button>}{foreign !== 'otherSite' && <><Button icon={Settings} variant={readiness.connected || offerSwitch || offerKeySync || !signedIn ? 'secondary' : 'primary'} disabled={locked} onClick={() => void run('确认连接', () => onConfigure(route))} testId="guide-config">{tool?.source === 'unknown' && !foreign ? '查看已有配置处理步骤' : readiness.connected ? '查看连接配置' : '前往连接'}</Button><Button variant="ghost" icon={RefreshCw} disabled={locked} onClick={() => void run('检测工具', onDetect)} testId="guide-connection-rescan">重新检测</Button></>}</div>
           {!connectCard && result && <GuideResultCard result={result} />}

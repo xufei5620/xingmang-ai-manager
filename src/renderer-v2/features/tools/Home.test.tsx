@@ -6,6 +6,7 @@ import type { ProviderId } from '../../../../electron/ipc-contract'
 import type { ToolboxPartitionFailure, ToolsApi } from './api'
 import type { ToolJob } from './useToolbox'
 import { networkFailureMessages } from '../../../../electron/network-failure'
+import { describeConfigurationConflict } from '../../../../electron/configuration-conflict'
 import { inheritedKeyExpiredMessage } from '../../../../electron/account-key-quota'
 import { configurationFailureMessages, type AccountBootstrapResult } from './account-bootstrap'
 import { buildBalanceRunway } from '../app/balance-runway'
@@ -1603,6 +1604,7 @@ describe('renderer-v2 home missing runtime guidance on macOS', () => {
       expect(markup).not.toContain('data-testid="tool-claude-replace-cc-switch"')
     })
 
+
     // yoyo 2026-12-13「桌面端接管」：以前是绿色「已配置」写着别家的型号名，客户看不出被换过。
     describe('Claude Desktop switched to the profile CC Switch added', () => {
       const desktop = {
@@ -1655,6 +1657,32 @@ describe('renderer-v2 home missing runtime guidance on macOS', () => {
         expect(desktopRow(markup)).not.toContain('已被接管')
         expect(markup).not.toContain('CC Switch')
       })
+    })
+  })
+  // #2375 C3、G1（yoyo 12-15「设置冲突提示」）：写着当前账号，客户自己改过的设置却跟它冲突。卡片说「设置冲突」和那一句，
+  // 出路是那句话里的「打开配置文件夹」，「打开」挪进「…」。
+  describe('a tool whose own settings conflict with the current account', () => {
+    function conflictSnapshot(): ToolboxSnapshot {
+      const base = snapshot({ claude: cliStatus, codex: cliStatus, grok: cliStatus, gemini: cliStatus })
+      return { ...base, config: { ...base.config, providers: { ...base.config.providers, claude: {
+        ...providerConfig, configurationConflict: 'claudeCloudBackend',
+      } } } } as unknown as ToolboxSnapshot
+    }
+
+    it('says the settings conflict and offers the config folder instead of opening', () => {
+      const markup = render({}, undefined, { snapshot: conflictSnapshot(), onOpenConfigDirectory: () => undefined })
+      expect(markup).toContain('>设置冲突<')
+      expect(markup).toContain(describeConfigurationConflict('Claude Code'))
+      expect(markup).toContain('data-testid="tool-claude-conflict-open-config-directory"')
+      expect(markup).not.toContain('data-testid="tool-claude-primary"')
+      expect(markup).not.toContain('已安装的工具均已配置')
+      expect(markup).toContain('Claude Code 设置冲突，请在下方卡片中处理。')
+    })
+
+    it('leaves the other tools as they are', () => {
+      const markup = render({}, undefined, { snapshot: conflictSnapshot(), onOpenConfigDirectory: () => undefined })
+      expect(markup).not.toContain('data-testid="tool-codex-conflict-open-config-directory"')
+      expect(markup).toContain('data-testid="tool-codex-primary"')
     })
   })
 
