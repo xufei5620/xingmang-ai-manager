@@ -198,6 +198,51 @@ describe('planAntigravityConfigClear', () => {
 })
 
 // The file sits under a POSIX home folder here; the Windows half of I8 is safe-local-data's own tests.
+describe('the rest of the file kept as it was written', () => {
+  // #2375, 0.2.27 pre-release review A5: reading the whole file and writing it back changed numbers in keys
+  // that are none of ours (past 2^53, 1e400, 1.0).
+  const tricky = '{\n  "userSettings": {\n    "seed": 12345678901234567890,\n    "limit": 1e400,\n    "scale": 1.0\n  },\n  "sidecars": { "port": 0 }\n}\n'
+  const userSettingsText = '"userSettings": {\n    "seed": 12345678901234567890,\n    "limit": 1e400,\n    "scale": 1.0\n  }'
+
+  it('leaves every other key as it was written when it adds the gateway, and gets back the very same text when it takes it away', () => {
+    const written = planAntigravityConfigWrite(tricky, environment) ?? ''
+    expect(written).toContain(userSettingsText)
+    expect(written).toContain('"sidecars": { "port": 0 }')
+    expect(antigravityConfigGatewayValues(parseAntigravityConfig(written))).toEqual(environment)
+    expect(written).toBe(`${tricky.slice(0, -3)},\n  "gateway": ${JSON.stringify(buildAntigravityConfigBlocks(environment).gateway, null, 2).split('\n').join('\n  ')},\n  "models": ${JSON.stringify(buildAntigravityConfigBlocks(environment).models, null, 2).split('\n').join('\n  ')}\n}\n`)
+    expect(planAntigravityConfigClear(written, managed)).toBe(tricky)
+  })
+
+  it('replaces the gateway where it was and leaves the keys around it as they were written', () => {
+    const before = '{\n    "big": 9007199254740993,\n    "gateway": { "enabled": true, "url": "https://xm.solov.cc", "apiKey": "sk-old", "wireProtocol": "genai" },\n    "after": 1.50\n}'
+    const written = planAntigravityConfigWrite(before, environment) ?? ''
+    expect(written.startsWith('{\n    "big": 9007199254740993,\n    "gateway": {\n      "enabled": true,')).toBe(true)
+    expect(written).toContain('\n    },\n    "after": 1.50,\n    "models": {\n')
+    expect(written.endsWith('\n    }\n}')).toBe(true)
+    expect(parseAntigravityConfig(written)).toMatchObject(buildAntigravityConfigBlocks(environment))
+  })
+
+  it('puts the customer\'s own gateway back without touching the rest', () => {
+    const own = { gateway: { enabled: true, url: 'https://gateway.example.test', apiKey: 'own-key', wireProtocol: 'genai' } }
+    const restored = planAntigravityConfigRestore(tricky, own) ?? ''
+    expect(restored).toContain(userSettingsText)
+    expect(parseAntigravityConfig(restored)).toMatchObject(own)
+  })
+
+  it('takes the gateway away from a one-line file and from a file that holds nothing else', () => {
+    expect(planAntigravityConfigClear(`{"seed":12345678901234567890,"gateway":${JSON.stringify(buildAntigravityConfigBlocks(environment).gateway)}}`, managed)).toBe('{"seed":12345678901234567890}')
+    expect(planAntigravityConfigClear(JSON.stringify(buildAntigravityConfigBlocks(environment), null, 2), managed)).toBe('{}')
+    expect(planAntigravityConfigWrite('{}', environment)).toBe(`${JSON.stringify(buildAntigravityConfigBlocks(environment), null, 2)}`)
+  })
+
+  it('writes the whole file over as before when the same key appears twice, and drops a leading BOM either way', () => {
+    const twice = '{"theme": "dark", "theme": "light"}'
+    expect(JSON.parse(planAntigravityConfigWrite(twice, environment) ?? '')).toEqual({ theme: 'light', ...buildAntigravityConfigBlocks(environment) })
+    const withBom = planAntigravityConfigWrite('\uFEFF{\n  "seed": 12345678901234567890\n}\n', environment) ?? ''
+    expect(withBom.startsWith('{\n  "seed": 12345678901234567890,\n  "gateway": {')).toBe(true)
+  })
+})
+
 describe.runIf(process.platform !== 'win32')('the Antigravity config file on disk', () => {
   function configPath(home: string): string {
     return antigravityConfigFilePath(home, process.platform)
@@ -387,6 +432,21 @@ describe('antigravity-config-file with random inputs', () => {
       const cleared = planAntigravityConfigClear(JSON.stringify(next), managed)
       expect(cleared).not.toBeNull()
       expect(JSON.parse(cleared ?? '')).toEqual(JSON.parse(JSON.stringify(others)))
+    }))
+  })
+
+  it('writes a file laid out the way it writes one exactly as the whole rewrite did before', () => {
+    fc.assert(fc.property(otherKeys, fc.option(jsonValue), fc.option(jsonValue), (others, gateway, models) => {
+      const current: Record<string, unknown> = { ...others }
+      if (gateway !== null) current.gateway = gateway
+      if (models !== null) current.models = models
+      const file = `${JSON.stringify(current, null, 2)}\n`
+      const whole: Record<string, unknown> = JSON.parse(file)
+      const blocks = buildAntigravityConfigBlocks(environment)
+      const same = sameJsonValue(whole.gateway, blocks.gateway) && sameJsonValue(whole.models, blocks.models)
+      whole.gateway = blocks.gateway
+      whole.models = blocks.models
+      expect(planAntigravityConfigWrite(file, environment)).toBe(same ? null : `${JSON.stringify(whole, null, 2)}\n`)
     }))
   })
 

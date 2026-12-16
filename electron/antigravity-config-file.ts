@@ -107,6 +107,138 @@ function serialize(config: Record<string, unknown>): string {
   return `${JSON.stringify(config, null, 2)}\n`
 }
 
+// 改这个文件只动顶层的 gateway、models 两项，别的键一个字都照抄原文（0.2.27 发版前复查 A5）：整份 JSON.parse 再
+// JSON.stringify，别的键里超过 2^53 的整数会丢精度、`1e400` 变成 null、`1.0` 变成 `1`。所以先在原文里找出顶层每一项
+// 从哪到哪，只把那两项换掉、拿掉或接在最后；原文排得跟 serialize 一样时，结果也跟以前整份重写一字不差。
+
+interface TopLevelEntry {
+  key: string
+  /** 键的引号起在哪。 */
+  start: number
+  valueStart: number
+  /** 值后面紧挨着的位置。 */
+  end: number
+}
+
+interface TopLevelLayout {
+  /** `{` 在哪（开头的 BOM 不算在里面）。 */
+  open: number
+  /** 跟它配对的 `}` 在哪。 */
+  close: number
+  entries: TopLevelEntry[]
+}
+
+function skipJsonWhitespace(text: string, index: number): number {
+  let at = index
+  while (at < text.length && (text[at] === ' ' || text[at] === '\t' || text[at] === '\n' || text[at] === '\r')) at += 1
+  return at
+}
+
+/** text[index] 是引号：答这个字符串后面紧挨着的位置，没收尾是 -1。 */
+function jsonStringEnd(text: string, index: number): number {
+  for (let at = index + 1; at < text.length; at += 1) {
+    if (text[at] === '\\') at += 1
+    else if (text[at] === '"') return at + 1
+  }
+  return -1
+}
+
+/** 从 index 起的一个 JSON 值后面紧挨着的位置；认不出是 -1。 */
+function jsonValueEnd(text: string, index: number): number {
+  const first = text[index]
+  if (first === '"') return jsonStringEnd(text, index)
+  if (first === '{' || first === '[') {
+    let depth = 0
+    for (let at = index; at < text.length; at += 1) {
+      const char = text[at]
+      if (char === '"') {
+        const end = jsonStringEnd(text, at)
+        if (end < 0) return -1
+        at = end - 1
+      } else if (char === '{' || char === '[') {
+        depth += 1
+      } else if (char === '}' || char === ']') {
+        depth -= 1
+        if (depth === 0) return at + 1
+      }
+    }
+    return -1
+  }
+  let at = index
+  while (at < text.length && !',}] \t\n\r'.includes(text[at])) at += 1
+  return at > index ? at : -1
+}
+
+/** 原文顶层各项的位置。只认一个对象、键不重复的原文；认不清（重复的键、后面还有别的）是 null。 */
+function topLevelLayout(text: string): TopLevelLayout | null {
+  const open = skipJsonWhitespace(text, text.startsWith('\uFEFF') ? 1 : 0)
+  if (text[open] !== '{') return null
+  const entries: TopLevelEntry[] = []
+  let at = skipJsonWhitespace(text, open + 1)
+  while (text[at] !== '}') {
+    if (text[at] !== '"') return null
+    const keyEnd = jsonStringEnd(text, at)
+    if (keyEnd < 0) return null
+    const key: unknown = JSON.parse(text.slice(at, keyEnd))
+    if (typeof key !== 'string' || entries.some((entry) => entry.key === key)) return null
+    const colon = skipJsonWhitespace(text, keyEnd)
+    if (text[colon] !== ':') return null
+    const valueStart = skipJsonWhitespace(text, colon + 1)
+    const end = jsonValueEnd(text, valueStart)
+    if (end < 0) return null
+    entries.push({ key, start: at, valueStart, end })
+    at = skipJsonWhitespace(text, end)
+    if (text[at] === ',') at = skipJsonWhitespace(text, at + 1)
+    else if (text[at] !== '}') return null
+  }
+  if (skipJsonWhitespace(text, at + 1) !== text.length) return null
+  return { open, close: at, entries }
+}
+
+/** 顶层一项前面的缩进：键另起一行时是行首到它的空白，跟 `{` 挤在一行时照 serialize 用两个空格。 */
+function entryIndent(text: string, start: number): string {
+  const lineStart = text.lastIndexOf('\n', start - 1) + 1
+  const indent = text.slice(lineStart, start)
+  return lineStart > 0 && /^[ \t]*$/.test(indent) ? indent : '  '
+}
+
+/** 顶层一项的值照 serialize 排：两个空格一层，里面的行跟着这一项的缩进。 */
+function formatTopLevelValue(value: unknown, indent: string): string {
+  return JSON.stringify(value, null, 2).split('\n').join(`\n${indent}`)
+}
+
+/**
+ * 把设置换成 config：config 里有 gateway、models 的照它换上（原来没有的接在最后），没有的拿掉；别的键照抄 current
+ * 原文，config 里别的键不看（是从 current 读出来的，只会更不准）。原文认不清、本来是空的时照 serialize 整份写。
+ */
+function replaceConfigBlocks(current: string | null, config: Record<string, unknown>): string {
+  const layout = current === null ? null : topLevelLayout(current)
+  if (current === null || layout === null) return serialize(config)
+  const managedKeys = [gatewayKey, modelsKey]
+  const indent = layout.entries.length ? entryIndent(current, layout.entries[0].start) : '  '
+  const kept: string[] = []
+  for (const entry of layout.entries) {
+    if (!managedKeys.includes(entry.key)) kept.push(current.slice(entry.start, entry.end))
+    else if (Object.prototype.hasOwnProperty.call(config, entry.key)) {
+      kept.push(`${current.slice(entry.start, entry.valueStart)}${formatTopLevelValue(config[entry.key], indent)}`)
+    }
+  }
+  for (const key of managedKeys) {
+    if (Object.prototype.hasOwnProperty.call(config, key) && !layout.entries.some((entry) => entry.key === key)) {
+      kept.push(`${JSON.stringify(key)}: ${formatTopLevelValue(config[key], indent)}`)
+    }
+  }
+  // 开头的 BOM 照以前整份重写时一样去掉（读的时候本来就不认它）。
+  const head = current.slice(current.startsWith('\uFEFF') ? 1 : 0, layout.open + 1)
+  const tail = current.slice(layout.close)
+  if (!kept.length) return `${head}${tail}`
+  if (!layout.entries.length) return `${head}\n${indent}${kept.join(`,\n${indent}`)}\n${tail}`
+  const first = layout.entries[0]
+  const last = layout.entries[layout.entries.length - 1]
+  const separator = layout.entries.length > 1 ? current.slice(first.end, layout.entries[1].start) : `,\n${indent}`
+  return `${head}${current.slice(layout.open + 1, first.start)}${kept.join(separator)}${current.slice(last.end)}`
+}
+
 /** 两份 JSON 值一样不一样，不看对象里键的先后：桌面端自己存这个文件时会把键按字母重排（12-06 Mac 实测）。 */
 export function sameJsonValue(left: unknown, right: unknown): boolean {
   if (Array.isArray(left) || Array.isArray(right)) {
@@ -132,7 +264,7 @@ export function planAntigravityConfigWrite(current: string | null, environment: 
   if (sameJsonValue(config[gatewayKey], blocks.gateway) && sameJsonValue(config[modelsKey], blocks.models)) return null
   config[gatewayKey] = blocks.gateway
   config[modelsKey] = blocks.models
-  return serialize(config)
+  return replaceConfigBlocks(current, config)
 }
 
 /**
@@ -147,7 +279,7 @@ export function planAntigravityConfigClear(
   if (!config || !isManaged(antigravityConfigGatewayValues(config))) return null
   delete config[gatewayKey]
   delete config[modelsKey]
-  return serialize(config)
+  return replaceConfigBlocks(current, config)
 }
 
 export interface AntigravityConfigFileOptions {
@@ -262,7 +394,7 @@ export function planAntigravityConfigRestore(current: string | null, blocks: Ant
   if (Object.prototype.hasOwnProperty.call(config, gatewayKey) || Object.prototype.hasOwnProperty.call(config, modelsKey)) return null
   if ('gateway' in blocks) config[gatewayKey] = blocks.gateway
   if ('models' in blocks) config[modelsKey] = blocks.models
-  return serialize(config)
+  return replaceConfigBlocks(current, config)
 }
 
 /** 读设置文件里那两项（没有文件是空的）。 */
