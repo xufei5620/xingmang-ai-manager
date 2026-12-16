@@ -8,7 +8,7 @@ import {
 } from './antigravity-gateway'
 import { isRecord } from './input-guards'
 import { resolveRelocatedPath } from './relocated-folders'
-import { ensureSafeDataDirectory, findReparseComponent, readSafeUtf8File, removeSafeDataFile, writeAtomicSafeUtf8File } from './safe-local-data'
+import { ensureSafeDataDirectory, findReparseComponent, readSafeUtf8File, readSafeUtf8FileSync, removeSafeDataFile, writeAtomicSafeUtf8File } from './safe-local-data'
 
 // Antigravity 自己的设置文件 ~/.gemini/config/config.json（Windows 是 %USERPROFILE%\.gemini\config\config.json）：
 // 顶层的 gateway、models 两项就是「企业网关」那一套，命令行 agy 和桌面端都读它（CC Switch 4.0.45 先发现的）。
@@ -309,11 +309,37 @@ async function readConfigText(filePath: string): Promise<string | null> {
   return refusingLinks(filePath, () => readSafeUtf8File(filePath, label, maximumConfigBytes))
 }
 
-async function replaceConfigText(filePath: string, content: string): Promise<void> {
+async function replaceConfigText(filePath: string, content: string, beforeReplace?: () => void): Promise<void> {
   await refusingLinks(filePath, async () => {
     ensureSafeDataDirectory(path.dirname(filePath), label)
-    await writeAtomicSafeUtf8File(filePath, content, label)
+    await writeAtomicSafeUtf8File(filePath, content, label, { beforeReplace })
   })
+}
+
+// 读出来、算好、写下去之间，开着的 Antigravity 可能自己存了一次这个文件（加 sidecars、userSettings，见文件头）。
+// 照先前读到的那份算出来的整份一换名，就把它刚存的冲掉（0.2.27 发版前复查 A4）。所以新内容落到旁边以后、换名之前，
+// 再同步读一遍（中间不让出去，别的程序插不进来）：跟算的时候读到的不一样，这次不换，照最新的那份重算再写。
+// 最后一次不再比、照算好的写：它要是一直在存，等下去也没有头，那就跟以前一样。
+const rewriteAttempts = 3
+
+class ConfigChangedBeforeReplace extends Error {}
+
+/** 读、照 plan 算出新的整份、写；plan 答 null 是不用写（答 false）。写了答 true。 */
+async function rewriteConfigText(filePath: string, plan: (current: string | null) => string | null): Promise<boolean> {
+  for (let attempt = 1; ; attempt += 1) {
+    const current = await readConfigText(filePath)
+    const content = plan(current)
+    if (content === null) return false
+    const checked = attempt < rewriteAttempts
+    try {
+      await replaceConfigText(filePath, content, checked ? function assertUnchanged() {
+        if (readSafeUtf8FileSync(filePath, label, maximumConfigBytes) !== current) throw new ConfigChangedBeforeReplace()
+      } : undefined)
+      return true
+    } catch (error) {
+      if (!(error instanceof ConfigChangedBeforeReplace)) throw error
+    }
+  }
 }
 
 /** 文件里的网关设置（见 antigravityConfigGatewayValues）；没有文件、没有网关都是空的。 */
@@ -334,10 +360,7 @@ export async function writeAntigravityConfigFile(
   assertCompleteAntigravityEnvironment(environment)
   const filePath = antigravityConfigFilePath(options.homeDirectory, options.platform)
   await refusingLinks(filePath, async () => ensureSafeDataDirectory(path.dirname(filePath), label))
-  const content = planAntigravityConfigWrite(await readConfigText(filePath), environment)
-  if (content === null) return 'unchanged'
-  await replaceConfigText(filePath, content)
-  return 'written'
+  return await rewriteConfigText(filePath, (current) => planAntigravityConfigWrite(current, environment)) ? 'written' : 'unchanged'
 }
 
 /** 切回官方账号：拿掉星芒写的那份网关（planAntigravityConfigClear），别的不动。没有文件不建。 */
@@ -346,10 +369,7 @@ export async function clearAntigravityConfigFile(
   isManaged: (values: AntigravityEnvironmentValues) => boolean,
 ): Promise<AntigravityEnvironmentClearOutcome> {
   const filePath = antigravityConfigFilePath(options.homeDirectory, options.platform)
-  const content = planAntigravityConfigClear(await readConfigText(filePath), isManaged)
-  if (content === null) return 'unchanged'
-  await replaceConfigText(filePath, content)
-  return 'removed'
+  return await rewriteConfigText(filePath, (current) => planAntigravityConfigClear(current, isManaged)) ? 'removed' : 'unchanged'
 }
 
 // ---------------------------------------------------------------------------
@@ -406,10 +426,7 @@ export async function readAntigravityConfigBlocks(options: AntigravityConfigFile
 /** 把原来那两项放回设置文件（planAntigravityConfigRestore）：放回去了 restored，现在已经有别的了 skipped。 */
 export async function restoreAntigravityConfigBlocks(options: AntigravityConfigFileOptions, blocks: AntigravityConfigBlocks): Promise<'restored' | 'skipped'> {
   const filePath = antigravityConfigFilePath(options.homeDirectory, options.platform)
-  const content = planAntigravityConfigRestore(await readConfigText(filePath), blocks)
-  if (content === null) return 'skipped'
-  await replaceConfigText(filePath, content)
-  return 'restored'
+  return await rewriteConfigText(filePath, (current) => planAntigravityConfigRestore(current, blocks)) ? 'restored' : 'skipped'
 }
 
 /** 备份文件的内容：认不出的（被改坏、别的东西）当没有备份，不替它猜。 */
