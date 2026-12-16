@@ -5,7 +5,7 @@ import type { UpdateInfo } from 'builder-util-runtime'
 import { describe, expect, it, vi } from 'vitest'
 import { updateNetworkFailureMessages } from './network-failure'
 import { parseServiceStatus, type ServiceStatus } from './service-status'
-import { UPDATE_SIGNATURE_FIELD, buildUpdateSignaturePayload, verifyUpdateEntrySignature } from './update-package-signature'
+import { UPDATE_SITE_SIGNATURE_FIELD, buildUpdateSiteSignaturePayload, verifyUpdateEntrySignature } from './update-package-signature'
 import { buildIntelMacUpdateInfo, createSharedDirectRetry, createUpdaterService, decideUpdateOffer, resolveDownloadedPackageBytes, resolveGatedRequiredVersion, downloadRateWindowMs, recordDownloadProgressSample, resolveAverageDownloadRate, resolveDownloadRateAt, resolveDownloadSecondsRemaining, describeUnrecognizedUpdateFailure, isMacUpdateSignatureRejection, isOlderVersion, isTransientDownloadFailure, requiredUpdateDiskBytes, resolveDownloadRetryDelay, rollbackFloorVersion, resolveRequiredVersion, resolveUpdateDiskShortfall, resolveUpdatePackageBytes, updateDiskFallbackBytes, updateDiskMinimumBytes, updateCheckStallMs, updateDownloadCancelWaitMs, updateDownloadRetryStallMs, updateDownloadSettleMs, updateDownloadStallMs, updateDownloadRetryDelaysMs, updateDownloadWatchMs, updateHandoffBlockedCode, updateHandoffBlockedMessage, updateHandoffQuitTimeoutCode, updateInstallCancelledMessage, updateInstallNotQuitMessage, updatePackageChangedMessage, updatePreviousInstallFailedMessage, systemInstallerNotQuitMessage, updateSignatureRejectedCode, type UpdateClient, type UpdateDownloadCancellation, type UpdateDownloadMeasure, type UpdateDownloadRetry, type UpdateDownloadStall, type UpdaterRuntime, type UpdaterService } from './updater'
 
 // What electron-updater's Provider.resolveFiles hands MacUpdater.filterFilesForArch.
@@ -4914,11 +4914,11 @@ describe('downloaded package publisher signature', () => {
   const { privateKey, publicKey } = generateKeyPairSync('ed25519')
   const pinned = [publicKey.export({ format: 'der', type: 'spki' }).toString('base64')]
   const verifyPackageSignature = (version: string, target: Readonly<Record<string, unknown>>) =>
-    verifyUpdateEntrySignature(version, target, pinned)
+    verifyUpdateEntrySignature(version, target, 'xm', pinned)
 
-  function signedEntry(version = '1.1.0', target: { url: string, sha512: string } = entry): Record<string, unknown> {
-    const payload = buildUpdateSignaturePayload(version, target) ?? ''
-    return { ...entry, ...target, [UPDATE_SIGNATURE_FIELD]: sign(null, Buffer.from(payload, 'utf8'), privateKey).toString('base64') }
+  function signedEntry(version = '1.1.0', target: { url: string, sha512: string } = entry, site: 'xm' | 'api' = 'xm'): Record<string, unknown> {
+    const payload = buildUpdateSiteSignaturePayload(site, version, target) ?? ''
+    return { ...entry, ...target, [UPDATE_SITE_SIGNATURE_FIELD]: sign(null, Buffer.from(payload, 'utf8'), privateKey).toString('base64') }
   }
 
   function downloaded(files: Record<string, unknown>[]) {
@@ -4958,6 +4958,16 @@ describe('downloaded package publisher signature', () => {
     client.emit('update-downloaded', downloaded([signedEntry('1.0.5')]))
     await vi.waitFor(() => expect(updater.getState().phase).toBe('error'))
     expect(updater.getState().error).toMatchObject({ code: 'UPDATE_SIGNATURE_INVALID' })
+    updater.dispose()
+  })
+
+  it('refuses the other site\'s package even though the publisher signed it', async () => {
+    const client = new FakeUpdater()
+    const updater = service(client)
+    client.emit('update-downloaded', downloaded([signedEntry('1.1.0', entry, 'api')]))
+    await vi.waitFor(() => expect(updater.getState().phase).toBe('error'))
+    expect(updater.getState()).toMatchObject({ failedStep: 'download', error: { code: 'UPDATE_SIGNATURE_OTHER_SITE' } })
+    expect(() => updater.install()).toThrow('尚未下载')
     updater.dispose()
   })
 

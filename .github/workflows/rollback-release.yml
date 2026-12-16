@@ -152,21 +152,23 @@ jobs:
               # scripts/update-manifest-signature.cjs）；已经带签名的只验签。Linux 从第一次对外
               # 发起清单就带签名，正常只走验签那条。下载失败不在这里判：备份本来就带签名时用不到
               # 它，用得到时脚本会说清楚缺什么。
+              # 0.2.27 起的客户端只认带站名的分站签名：0.2.18～0.2.26 的备份只带老格式签名，老签名验过、
+              # 再同样对过 GitHub Release（那里只放星芒站那套），才补上星芒站的分站签名。
               # 历史站那套的安装包不在 GitHub Release 上，拿什么都对不上，只验签：它的备份从 0.2.27
-              # 起，发布时就签好了。
+              # 起，发布时就带齐两个签名。
               release_assets=''
               case "$site:$manifest" in
                 xm:latest.yml) release_assets='*Setup.exe' ;;
                 xm:latest-linux.yml|xm:latest-linux-arm64.yml) release_assets='*.deb' ;;
                 api:latest.yml|api:latest-linux.yml|api:latest-linux-arm64.yml)
-                  node scripts/update-manifest-signature.cjs verify --manifest "$restore/$manifest" ;;
+                  node scripts/update-manifest-signature.cjs verify --manifest "$restore/$manifest" --site "$site" ;;
               esac
               if [ -n "$release_assets" ]; then
                 mkdir -p "$RUNNER_TEMP/release-assets"
                 gh release download "v$target" --repo "$GITHUB_REPOSITORY" --pattern "$release_assets" \
                   --dir "$RUNNER_TEMP/release-assets" --clobber || echo "::warning::没能从 GitHub Release 下载 v$target 的安装包"
                 node scripts/update-manifest-signature.cjs rollback --manifest "$restore/$manifest" \
-                  --release-dir "$RUNNER_TEMP/release-assets"
+                  --release-dir "$RUNNER_TEMP/release-assets" --site "$site"
               fi
               echo "${label}$manifest：线上 $live → 退回 $target"
               withdrawn="$withdrawn $live"

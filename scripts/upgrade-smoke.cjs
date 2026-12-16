@@ -26,7 +26,7 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 const { signManifestText } = require('./update-manifest-signature.cjs')
-const { compareReleaseVersions, parseLatestMetadata } = require('./update-release-utils.cjs')
+const { compareReleaseVersions, parseLatestMetadata, resolvePackageSite } = require('./update-release-utils.cjs')
 const {
   UPDATE_KEY_MODULE,
   addHostsBlock,
@@ -41,6 +41,7 @@ const {
   findSafeStorageItem,
   findVersionUpdatedEntry,
   generateUpdateSigningKey,
+  packageSiteOf,
   parseRuntimeLog,
   readDownloadedVersion,
   readLastRunVersion,
@@ -253,7 +254,12 @@ const windows = {
     // trust it (patchOld), so the signature check it runs on the download is
     // the real one, against a key nobody else holds.
     const key = generateUpdateSigningKey()
-    fs.writeFileSync(path.join(feed, 'latest.yml'), signManifestText(text, key.privateKey, [key.publicKeyBase64]))
+    // Signed the way publish-release signs it: the old-format signature that
+    // 0.2.26 and earlier check, and the site signature that 0.2.27 on checks.
+    // The site is the one the packages were built as (the same switch the
+    // build reads); upgrade() checks the installed old version is that site.
+    const site = resolvePackageSite(process.env)
+    fs.writeFileSync(path.join(feed, 'latest.yml'), signManifestText(text, key.privateKey, [key.publicKeyBase64], { site }))
     // electron-updater downloads only what changed when it can read the old
     // installer's block map next to the new one; on a customer's machine that
     // is the common path. The map is built here from the very installer that
@@ -261,7 +267,7 @@ const windows = {
     const { buildBlockMap } = require('app-builder-lib/out/targets/blockmap/blockmap.js')
     const primary = metadata.files.find((file) => file.relativePath === metadata.primaryPath)
     await buildBlockMap(oldInstaller, 'gzip', path.join(feed, `${primary.relativePath.split(metadata.version).join(oldVersion)}.blockmap`))
-    return { key }
+    return { key, site }
   },
 
   // The firewall goes up before the installer runs: the rule names the program
@@ -739,6 +745,12 @@ async function upgrade(options) {
     const installedVersion = platform.installedVersion(installed)
     if (installedVersion !== options.oldVersion) throw new Error(`装上的是 ${installedVersion}，不是要测的 ${options.oldVersion}`)
     const packageJson = readPackagedPackageJson(path.join(installed.resources, 'app.asar'))
+    // A 0.2.27-on client only installs an entry signed for its own site; signing
+    // the feed for the other one would fail the run for a reason unrelated to
+    // the update path under test.
+    if (prepared.site && packageSiteOf(packageJson) !== prepared.site) {
+      throw new Error(`装上的旧版本是 ${packageSiteOf(packageJson)} 那套包，假更新源签的是 ${prepared.site}；打包和这一步要用同一个 XINGMANG_PACKAGE_SITE`)
+    }
     // Electron names the data directory after the packaged package.json.
     userData = path.join(installed.userDataRoot, packageJson.productName || packageJson.name)
     const pendingPath = path.join(userData, 'pending-update.json')

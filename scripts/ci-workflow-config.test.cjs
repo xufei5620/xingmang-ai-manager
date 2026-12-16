@@ -1651,6 +1651,7 @@ test('the installer smokes run inside quality on the pull requests that touch th
     'package-lock.json',
     'scripts/upgrade-smoke.cjs',
     'scripts/upgrade-smoke-support.cjs',
+    'scripts/update-manifest-signature.cjs',
     '.github/workflows/upgrade-smoke.yml',
   ]) {
     assert.equal(touchesUpgradeSmoke(['README.md', file]), true, file)

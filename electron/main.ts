@@ -1698,6 +1698,7 @@ if (!hasSingleInstanceLock) {
       releaseGuardAtLaunch,
       updateQuitHandoff: () => updateQuitHandoff,
       setToolRouteRewriteMode: (mode) => { toolRouteRewriteMode = mode },
+      packageSite,
     })
     // 分组对照跟着服务状态文件走：正在读就等这一次读完，不为它另发请求；这次没读到就用上一次读成功的那份。
     async function readAccountGroupHints(): Promise<AccountGroupHints | null> {
