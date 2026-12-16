@@ -136,6 +136,24 @@ export function openCodeConfiguredByEnvironment(env: NodeJS.ProcessEnv): boolean
 // 保存 Claude Desktop 配置时试一个型号最多等多久。试的那几个不通只是菜单里少一个，不值得照自检默认的 20 秒等。
 const claudeDesktopModelProbeTimeoutMs = 8_000
 
+/** 保存 Claude Desktop 配置时刚用这把密钥试通过的型号（选中的那个不在里面，它没单独试）。 */
+export interface ClaudeDesktopAnsweredModels {
+  apiKey: string
+  models: readonly string[]
+}
+
+/**
+ * 保存后的复测还要不要照 Claude Desktop 开机检查挑的那个型号再发一条：读回来的还是保存时试的那把密钥，
+ * 那个型号几秒前又刚试通过，就不用。不是同一把（读回来的不是刚写的）照旧发。
+ */
+export function claudeDesktopStartupCheckAnswered(
+  credential: { apiKey: string; startupCheckModel?: string | null },
+  answered: ClaudeDesktopAnsweredModels | undefined,
+): boolean {
+  const model = credential.startupCheckModel
+  return Boolean(model && answered && credential.apiKey === answered.apiKey && answered.models.includes(model))
+}
+
 /** 外部客户端要用、但归别处管的那一样，由 createSystemService 传进来。 */
 export interface ExternalClientRouteServiceDependencies {
   /** 查这把密钥在当前站能用哪些型号（带缓存；保存配置前要绕过缓存现查）。 */
@@ -415,12 +433,15 @@ export function createExternalClientRouteService(context: ServiceContext, depend
   }
   /**
    * 外部客户端的连接自检。「检查」页与保存后的复测走同一条路，所以两处永远
-   * 给同一句结论。
+   * 给同一句结论。answered 是保存时刚用同一把密钥照 Claude Desktop 开机检查那条请求试通过的型号：
+   * 它开机要挑的正是其中一个时，复测不再给它发一遍（每发一条都是一条扣钱的对话，yoyo 2026-12-14），
+   * 默认那个照旧发，读回来的密钥和地址还是靠它核。
    */
   async function checkExternalClientConnection(
     tool: ExternalToolId,
     knownStatus?: ExternalClientRuntimeStatus | null,
     savedModel?: string,
+    answered?: ClaudeDesktopAnsweredModels,
   ): Promise<ExternalClientCheckResult> {
     const { activeSite, baseUrl, belongsToCurrentAccount } = externalClientContext(tool)
     // 装没装这件事只在 Windows 上要跑一轮 PowerShell 盘点。调用方手里已经有一份
@@ -438,7 +459,7 @@ export function createExternalClientRouteService(context: ServiceContext, depend
       configurationError: described?.configurationError ?? null,
       model: credential?.model ?? described?.model ?? null,
       apiKey: credential?.apiKey ?? null,
-      ...(credential?.startupCheckModel ? { startupCheckModel: credential.startupCheckModel } : {}),
+      ...(credential?.startupCheckModel && !claudeDesktopStartupCheckAnswered(credential, answered) ? { startupCheckModel: credential.startupCheckModel } : {}),
       ...(described?.officialAccount ? { officialAccount: true } : {}),
     }, activeSite.id, { fetch: serviceOptions.relayFetch })
   }
@@ -533,9 +554,10 @@ export function createExternalClientRouteService(context: ServiceContext, depend
     tool: ExternalToolId,
     knownStatus?: ExternalClientRuntimeStatus | null,
     savedModel?: string,
+    answered?: ClaudeDesktopAnsweredModels,
   ): Promise<ExternalClientCheckResult | null> {
     try {
-      return await checkExternalClientConnection(tool, knownStatus, savedModel)
+      return await checkExternalClientConnection(tool, knownStatus, savedModel, answered)
     } catch {
       return null
     }
@@ -604,7 +626,7 @@ export function createExternalClientRouteService(context: ServiceContext, depend
         // 保存那一下候选都看过了：首页「立即同步」那一句收起，这把密钥列着的 Claude 型号记一笔，开机不再当新上的。
         claudeDesktopModelsOutdated = null
         await recordClaudeDesktopModels(gateway, apiKey, models)
-        const connection = await verifySavedExternalClient(tool, status)
+        const connection = await verifySavedExternalClient(tool, status, undefined, { apiKey, models: selection.models.slice(1) })
         return { tool, model, path: result.path, files: result.files, backups: result.backups,
           outcome: 'configured', message: result.warnings.join(' '),
           restartRequired: result.restartRequired,

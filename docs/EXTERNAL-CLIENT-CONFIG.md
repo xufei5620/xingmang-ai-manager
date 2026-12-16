@@ -116,7 +116,7 @@ Claude Desktop 为什么不查清单：它每次启动、每次点「Check again
 
 当前界面使用 `bearer`；底层模块也验证并支持官方的 `x-api-key` 选项。显式选择 `static` 凭据，避免保留的 helper/SSO 配置接管本次 Key。模型列表使用完整 ID；不根据名称推断模型能力。
 
-`inferenceModels` 就是 Claude Desktop 里的型号菜单：3.6556.2 安装包里清单写满完整型号名时不再问 `/v1/models`，菜单只有清单上的几个，第一个是默认。所以保存时选中的排第一，其余是当前 Key 列着的 `claude-*` 型号（版本新的在前，连同选中的最多 8 个），每个先照 Claude Desktop 的启动检查发一个字（同上面那条，8 秒超时，最多同时 3 个），回得了的才写进去，没通的只进运行日志（`claude-desktop-models.ts`）。只有一个时照旧写成字符串，多个时写成 `{ "name": ... }`，后面那段的开机修复就认不出、不会把它改回一个。检查页的连接自检除了默认型号，还会用 Claude Desktop 启动检查挑的那个型号（有 Haiku 先挑 Haiku，再 Sonnet、Opus）各问一次，那个不通就报那个，和它横幅上点名的是同一个。
+`inferenceModels` 就是 Claude Desktop 里的型号菜单：3.6556.2 安装包里清单写满完整型号名时不再问 `/v1/models`，菜单只有清单上的几个，第一个是默认。所以保存时选中的排第一，其余是当前 Key 列着的 `claude-*` 型号里每个系列（Opus、Sonnet、Haiku、Fable……）版本最新的那一个（选中的已是它那个系列最新的，那个系列不另加；版本新的在前，连同选中的最多 8 个。2026-12-14 起，原来按新到旧试满 7 个，星芒账号的 Claude 分组一次就是 7 条扣钱的对话），每个先照 Claude Desktop 的启动检查发一个字（同上面那条，8 秒超时，最多同时 3 个），回得了的才写进去，没通的只进运行日志（`claude-desktop-models.ts`）。只有一个时照旧写成字符串，多个时写成 `{ "name": ... }`，后面那段的开机修复就认不出、不会把它改回一个。检查页的连接自检除了默认型号，还会用 Claude Desktop 启动检查挑的那个型号（有 Haiku 先挑 Haiku，再 Sonnet、Opus）各问一次，那个不通就报那个，和它横幅上点名的是同一个；保存后的那次复测里，那个型号要是刚用同一把 Key 试通过，就不再问第二遍（`claudeDesktopStartupCheckAnswered`）。
 
 ### 开发模式与本地第三方推理
 

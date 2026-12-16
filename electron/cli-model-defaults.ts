@@ -186,6 +186,20 @@ export function sortClaudeModelsNewestFirst(models: readonly string[]): string[]
 }
 
 /**
+ * 每个系列（Opus、Sonnet、Haiku、Fable……）只留版本最新的那一个，先后同 sortClaudeModelsNewestFirst。带日期的快照
+ * （claude-sonnet-4-5-20250929）和不带的算同一个系列。
+ */
+export function newestClaudeModelPerFamily(models: readonly string[]): string[] {
+  const families = new Set<string>()
+  return sortClaudeModelsNewestFirst(models).filter((model) => {
+    const { family } = modelLineage(model)
+    if (families.has(family)) return false
+    families.add(family)
+    return true
+  })
+}
+
+/**
  * 挑默认时先拿掉下架名单上的；拿完一个能对话的都不剩，就退回账号列着的全部（#1154 第 3 条）。账号还列着的型号
  * 就还能用，下架名单写多了（比如把老账号分组里仅有的几个都写了进去）不该让登录自动配置直接失败。
  */
