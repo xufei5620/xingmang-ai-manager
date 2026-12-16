@@ -717,9 +717,10 @@ describe('external client system-service integration', () => {
     ])
     expect(result).toMatchObject({ model: selectedModel, connectionVerified: true })
     expect(result.connection).toMatchObject({ ok: true, model: selectedModel })
-    // 先试三个候选，保存后的复测问默认型号，再照 Claude Desktop 的挑法问它开机检查会挑的 Haiku。
+    // 先试三个候选，保存后的复测只问默认型号：Claude Desktop 开机检查会挑的 Haiku 刚用同一把密钥试通过，
+    // 不再发第二条（yoyo 2026-12-14，每一条都是扣钱的对话）。
     expect(probed.slice(0, 3).sort()).toEqual(['claude-fable-5', 'claude-haiku-4-5', 'claude-opus-5-5'])
-    expect(probed.slice(3)).toEqual([selectedModel, 'claude-haiku-4-5'])
+    expect(probed.slice(3)).toEqual([selectedModel])
     for (const [url, init] of f.relayFetch.mock.calls.filter(([url]) => String(url).endsWith('/v1/messages'))) {
       expect(url).toBe('https://xm.solov.cc/v1/messages')
       expect(JSON.parse(String(init?.body))).toMatchObject({ max_tokens: 1, messages: [{ role: 'user', content: '.' }] })

@@ -67,6 +67,7 @@ CLI 和桌面端使用同一个有效 Codex 配置目录。正式版优先使用
 - 版本变了不等联网核对：Codex 命令行装好 / 更新 / 退回之后（还在安装队列里，排在后面的打开不会先撞上）、星芒装好桌面端之后、每次从星芒打开 Codex 之前、开机那次（没登录也做），都先在本机看一眼：本软件写的名单文件丢了、读不进，或读它的命令行 / 桌面端太旧，就只收回 `config.toml`（和切回星芒用的那份快照）里那一行，其余一个字不动；不看账号、也不管工具开没开。打开前那次最多等 3 秒，名单好好的时候不排在别的写入后面。装好命令行或桌面端之后，当天那次核对的结论作废，版本够了下次打开就按账号补上。
 - 看不到的读者：星芒只认得出 PATH 上的 Codex 命令行和官方桌面端（正式版和 Beta 版同时装着时只按正式版判断）。IDE 插件自带的 Codex、不在 PATH 上的另一份命令行也读同一份 `config.toml`，它们太旧时星芒不知道；遇到起不来，删掉 `model_catalog_json` 那一行即可恢复。
 - 用户自己设了 `model_catalog_json` 的一律不动。切回 ChatGPT 时收回那一行，名单文件留着。
+- 用户自己设的那份 Codex 读不进（文件不在、不是 UTF-8 的 JSON、没有型号，Codex 的 `load_catalog_json` 一读就失败）时，星芒也不替他改：首页和引导说「设置冲突」，合并保存（含改用当前账号）不写（#2375 CX3，`codexOwnModelCatalogUnusable`）。同一套还管两种：顶层写着旧写法的 `profile = "…"`（Codex 0.171 起整份配置不认，`codexLegacyProfileSelected`，CX2）；TOML 1.1 才有的写法（跨行内联表、`\e`、`\xHH`），Codex 读得了、`@iarna/toml` 读不了，原来叫客户重置（`readsAsNewerCodexToml`，CX4）。
 - 桌面端只在启动时读名单，开着的要完全退出再打开才看得到新型号。
 
 随包名单要跟着上游换：抬 Codex 推荐版本时（每周巡检），把同一个 tag 的 `models.json` 整份拷过来，换掉 `bundledCodexModelCatalogSource` 里的 tag 与 sha256，步骤见 `bundled-catalog/codex-models/README.md`；上游只出了加型号的补丁版时也可以单独换（2026-11-18 为 GPT-6.2 换到 `rust-v0.169.1`）。中转开了随包名单里还没有的新 GPT 型号，在下一版带上新名单之前，借同系列的资料进菜单（见上）；认不出系列的照旧看不到。DeepSeek 那份跟 DeepSeek 文档走，怎么换见 `bundled-catalog/deepseek-codex-models/README.md`。

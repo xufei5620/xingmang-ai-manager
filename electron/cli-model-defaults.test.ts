@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { isCliModelName, isNonInteractiveCliModel, isRetiredCliModel, resolveClaudeFallbackModels, resolveCliModelDefault, resolveCliModelUpgrade, resolveDefaultCliModel, resolveListedCliModelDefault, resolveNewestModelOfFamily, resolveOlderSiblingModel, resolveRetiredCliModelReplacement, sortClaudeModelsNewestFirst } from './cli-model-defaults'
+import { isCliModelName, isNonInteractiveCliModel, isRetiredCliModel, resolveClaudeFallbackModels, resolveCliModelDefault, resolveCliModelUpgrade, resolveDefaultCliModel, resolveListedCliModelDefault, resolveNewestModelOfFamily, resolveOlderSiblingModel, resolveRetiredCliModelReplacement, newestClaudeModelPerFamily, sortClaudeModelsNewestFirst } from './cli-model-defaults'
 
 describe('resolveDefaultCliModel', () => {
   it('selects the Codex product default regardless of model endpoint ordering', () => {
@@ -309,6 +309,27 @@ describe('sortClaudeModelsNewestFirst', () => {
     const models = ['claude-haiku-4-5', 'claude-opus-5-5']
     sortClaudeModelsNewestFirst(models)
     expect(models).toEqual(['claude-haiku-4-5', 'claude-opus-5-5'])
+  })
+})
+
+describe('newestClaudeModelPerFamily', () => {
+  it('keeps the newest model of each family in newest-first order', () => {
+    expect(newestClaudeModelPerFamily([
+      'claude-haiku-4-5',
+      'claude-sonnet-5',
+      'claude-3-5-sonnet-20241022',
+      'claude-fable-5-1',
+      'claude-opus-4-8',
+      'claude-haiku-5-5',
+      'claude-fable-5-2',
+      'claude-opus-5-5',
+      'claude-sonnet-5-5',
+    ])).toEqual(['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-fable-5-2'])
+  })
+
+  it('treats a dated snapshot as the same family and keeps the first of two equal versions', () => {
+    expect(newestClaudeModelPerFamily(['claude-haiku-4-5-20251001', 'claude-haiku-4-5'])).toEqual(['claude-haiku-4-5-20251001'])
+    expect(newestClaudeModelPerFamily([])).toEqual([])
   })
 })
 
