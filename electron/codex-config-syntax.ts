@@ -142,6 +142,71 @@ const keyValueStart = /^\s*(?:[A-Za-z0-9_-]+|"(?:[^"\\\n]|\\.)*"|'[^'\n]*')(?:\s
 const tableHeader = /^\s*\[/
 
 /**
+ * 换成 @iarna/toml 认的写法：花括号里、字符串外的换行和注释折叠成空格（TOML 1.1 的内联表可以跨行），基本字符串里
+ * 的 \e、\xHH 换成等价的 \u 转义。别的一个字不动。照 GPT 在 #2375 里的 compatibleToml 改写。
+ */
+function newerTomlAsOlder(text: string): string {
+  const output: string[] = []
+  let depth = 0
+  let start = 0
+  let index = 0
+  while (index < text.length) {
+    const char = text[index]
+    if (char === '"' || char === "'") {
+      const end = stringEnd(text, index)
+      if (char === '"') {
+        const token = text.slice(index, end)
+        const converted = token.replace(/\\(?:x[\da-fA-F]{2}|[\s\S])/g, (escape) => {
+          if (escape === '\\e') return '\\u001B'
+          if (escape.length === 4) return '\\u00' + escape.slice(2)
+          return escape
+        })
+        if (token !== converted) {
+          output.push(text.slice(start, index), converted)
+          start = end
+        }
+      }
+      index = end
+      continue
+    }
+    if (char === '#') {
+      const newline = text.indexOf('\n', index)
+      if (newline === -1) break
+      if (depth > 0) {
+        output.push(text.slice(start, index), ' ')
+        start = newline + 1
+      }
+      index = newline + 1
+      continue
+    }
+    if (char === '{') depth += 1
+    if (char === '}') depth -= 1
+    if (depth > 0 && char === '\n') {
+      output.push(text.slice(start, text[index - 1] === '\r' ? index - 1 : index), ' ')
+      start = index + 1
+    }
+    index += 1
+  }
+  return output.length ? output.join('') + text.slice(start) : text
+}
+
+/**
+ * 这份是不是 Codex 读得了、@iarna/toml 读不了的 TOML 1.1 写法（#2375 CX4）：换成老写法（newerTomlAsOlder）以后读得了。
+ * 只用来判断，换出来的文本不写回。原文本来就读得了、换了也读不了、有 Codex 也不认的控制字符，都是 false。
+ */
+export function readsAsNewerCodexToml(text: string, parse: (text: string) => unknown = TOML.parse): boolean {
+  if (forbiddenCharacters.test(text)) return false
+  const older = newerTomlAsOlder(text)
+  if (older === text) return false
+  try {
+    parse(older)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
  * 「立即修复」碰上 Codex 读不了的 config.toml 时，先试着只去掉读不了的那几行，客户自己的设置（信任过的文件夹、
  * 加的连接、推理强度）照留；以前一律整份换成星芒的模板，这些全没了。原文件照旧先备份。
  *
