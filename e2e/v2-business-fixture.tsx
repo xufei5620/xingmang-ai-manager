@@ -151,6 +151,11 @@ let externalPlanPatch: Partial<AccountSubscriptionPlan> = {
   ...(query.has('planShortfall') ? { currency: 'USD', priceAmount: 20 } : {}),
 }
 let externalPlanRemoved = false
+// billingPreference=wallet_only 这类：账号的扣费顺序（S3）；缺省「优先用订阅」。
+function fixtureBillingPreference() {
+  const value = query.get('billingPreference')
+  return value === 'wallet_first' || value === 'subscription_only' || value === 'wallet_only' ? value : 'subscription_first' as const
+}
 window.subscriptionPlanHarness = {
   set(patch) { externalPlanPatch = { ...externalPlanPatch, ...patch } },
   remove() { externalPlanRemoved = true },
@@ -1245,7 +1250,20 @@ const apiMethods = {
     paymentComplianceConfirmed: true,
     paymentComplianceTermsVersion: '1',
     // noPayment：后台一个支付渠道都没开，只能用充值码兑换。
-    paymentMethods: query.has('noPayment') ? [] : query.has('multiPayment')
+    // Stripe 只给订阅结账用，充值表单只摆易支付的渠道（B30）：默认那份两样都有，充值用支付宝、
+    // 有 Stripe 价格的套餐照旧先摆 Stripe。stripeOnly：后台只开了 Stripe，充值表单没有能用的渠道。
+    paymentMethods: query.has('noPayment') ? [] : query.has('stripeOnly')
+      ? [
+          {
+            name: 'Stripe',
+            type: 'stripe',
+            provider: 'stripe' as const,
+            color: null,
+            icon: null,
+            minTopup: 1,
+          },
+        ]
+      : query.has('multiPayment')
       ? [
           {
             name: 'Stripe',
@@ -1261,6 +1279,14 @@ const apiMethods = {
             provider: 'epay' as const,
             color: null,
             icon: null,
+            minTopup: 1,
+          },
+          {
+            name: '微信支付',
+            type: 'wxpay',
+            provider: 'epay' as const,
+            color: null,
+            icon: null,
             minTopup: 20,
           },
         ]
@@ -1269,6 +1295,14 @@ const apiMethods = {
             name: longName ? `Stripe-${longName}` : 'Stripe',
             type: 'stripe',
             provider: 'stripe' as const,
+            color: null,
+            icon: null,
+            minTopup: 1,
+          },
+          {
+            name: longName ? `支付宝-${longName}` : '支付宝',
+            type: 'alipay',
+            provider: 'epay' as const,
             color: null,
             icon: null,
             minTopup: 1,
@@ -1382,7 +1416,7 @@ const apiMethods = {
       })),
     }
     return {
-    billingPreference: 'subscription_first' as const,
+    billingPreference: fixtureBillingPreference(),
     activeSubscriptions: [],
     allSubscriptions: [],
   } },

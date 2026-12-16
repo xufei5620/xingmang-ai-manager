@@ -1494,6 +1494,8 @@ if (!hasSingleInstanceLock) {
       deepSeekFetch: sessionFetch,
       // 同上，Antigravity 桌面端的中文词表也只由主进程读。
       antigravityChinesePackPath: resolveBundledAntigravityChinesePackPath(app.getAppPath()),
+      // 客户自己接的别家 Antigravity 网关，换成当前账号之前存一份，切回官方账号时放回去（yoyo 12-15「外部网关备份」）。
+      antigravityExternalGatewayBackupPath: path.join(managerDataDirectory, 'antigravity-external-gateway.json'),
       ...rootedOptions.system,
       relayFetch: observedRelayFetch,
       relayRoutedFetch: routedRelayFetch,
@@ -2501,7 +2503,7 @@ if (!hasSingleInstanceLock) {
     // constructed. Seed its ownership record so the first real account
     // transition is delivered to an already-open canvas window exactly once.
     canvasController.setAccountUser(accountService.getSessionState().account?.userId ?? null)
-    cancelPendingCanvasClose = () => canvasController.cancelPendingClose('星芒账号正在切换，已取消画布关闭确认')
+    cancelPendingCanvasClose = () => canvasController.cancelPendingClose('账号正在切换，已取消画布关闭确认')
     // 付款窗口、开票窗口打开前都按它设一次连法。星芒整个改了直连（系统代理指着关掉的代理软件），这两个页面也直连；
     // 只是连星芒站点那一路直连时，付款商、开票中心的页面照旧经代理走，代理软件还开着、只是不转发星芒。
     function externalPageProxyMode(): PaymentWindowProxyMode {

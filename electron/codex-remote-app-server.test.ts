@@ -86,6 +86,20 @@ describe('codex-remote-app-server', () => {
     expect(error).not.toBeInstanceOf(AppServerTimeoutError)
   })
 
+  // #2375 CX5：Codex 报错里 data.type 是哪一种（比如接对话时连接已经没了的 modelProviderNotConfigured）留在错误上。
+  it('keeps the kind Codex names in the error data', async () => {
+    const fake = new FakeProcess()
+    const client = await started(fake)
+    const missing = client.request('thread/resume', {})
+    fake.send({ id: fake.written.at(-1)?.id, error: { code: -32600, message: 'no longer configured', data: { type: 'modelProviderNotConfigured', modelProvider: 'XingmangAI' } } })
+    const error = await missing.catch((cause: unknown) => cause)
+    expect(error).toBeInstanceOf(AppServerRequestError)
+    expect(error).toMatchObject({ code: -32600, kind: 'modelProviderNotConfigured' })
+    const plain = client.request('thread/resume', {})
+    fake.send({ id: fake.written.at(-1)?.id, error: { code: -32600, message: 'bad', data: { type: 42 } } })
+    expect(await plain.catch((cause: unknown) => cause)).toMatchObject({ kind: null })
+  })
+
   it('answers server requests through the handler, including failures', async () => {
     const fake = new FakeProcess()
     const onServerRequest = vi.fn(async (method: string) => {

@@ -63,6 +63,9 @@ function runInstaller(dir, installer, overrides = {}) {
       // folder must stay out of these runs.
       CI_APT_DEB_CACHE_DIR: '',
       GITHUB_OUTPUT: '',
+      // Nor may the step that sets apt sources aside reach this machine's /etc/apt.
+      CI_APT_SOURCES_DIR: path.join(dir, 'no-sources'),
+      CI_APT_SET_ASIDE_DIR: path.join(dir, 'set-aside-sources'),
       ...overrides,
     },
   })
@@ -237,4 +240,37 @@ test('a failed install keeps nothing for the cache and is not cleaned up after i
   assert.equal(fs.readFileSync(repairs, 'utf8').trim().split('\n').length, 2, 'cleaned up between attempts only')
   assert.equal(fs.existsSync(fixture.cache), false)
   assert.doesNotMatch(readOutput(fixture.output), /cache-ready/)
+})
+
+// #2354 and #2472: Playwright's `apt-get update` exited 100 on all three
+// attempts because the runner image's packages.microsoft.com source answered
+// 403. The install never needs that source, so it is out of the way before
+// the first attempt, and Ubuntu's own source stays.
+test('the packages.microsoft.com source is set aside before the first attempt', linuxOnly, (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-ci-apt-sources-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const sources = path.join(dir, 'sources.list.d')
+  fs.mkdirSync(sources)
+  fs.writeFileSync(path.join(sources, 'ubuntu.sources'), 'Types: deb\nURIs: mirror+file:/etc/apt/apt-mirrors.txt\nSuites: resolute\nComponents: main\n')
+  fs.writeFileSync(path.join(sources, 'microsoft-prod.list'),
+    'deb [arch=amd64 signed-by=/usr/share/keyrings/microsoft-prod.gpg] https://packages.microsoft.com/ubuntu/26.04/prod resolute main\n')
+  // Stands in for apt: it fails the way #2472 did while Microsoft's source is
+  // still there to read.
+  const installer = writeScript(path.join(dir, 'install.sh'), `
+echo call >> "${dir}/calls"
+[[ -e "${sources}/microsoft-prod.list" ]] && exit 100
+[[ -e "${sources}/ubuntu.sources" ]] || exit 100
+exit 0
+`)
+
+  const result = runInstaller(dir, installer, {
+    CI_APT_SOURCES_DIR: sources,
+    CI_APT_LOCK_FILES: path.join(dir, 'no-such-lock'),
+    CI_APT_PROCESS_NAMES: 'xmnotrunning',
+  })
+
+  assert.equal(result.status, 0, result.stdout + result.stderr)
+  assert.equal(fs.readFileSync(path.join(dir, 'calls'), 'utf8').trim().split('\n').length, 1, 'the first attempt already succeeds')
+  assert.match(result.stdout, /Set aside 1 apt source file\(s\).*microsoft-prod\.list/)
+  assert.deepEqual(fs.readdirSync(path.join(dir, 'set-aside-sources')), ['microsoft-prod.list'])
 })

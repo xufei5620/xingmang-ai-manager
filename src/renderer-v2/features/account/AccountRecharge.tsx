@@ -88,6 +88,7 @@ import {
   topupAmountError,
   topupCreditedUsd,
   topupGift,
+  topupPaymentMethods,
   validateTopupAmount,
   type PaymentKind,
 } from './recharge'
@@ -319,7 +320,8 @@ export function AccountRecharge({
   const [redeemOpen, setRedeemOpen] = useState(false)
   const [payment, setPayment] = useState<PendingPayment | null>(null)
   const [paymentTerminal, setPaymentTerminal] = useState<PaymentTerminal | null>(null)
-  const [subscriptionTools, setSubscriptionTools] = useState<ReturnType<typeof subscriptionToolsNotice> | null>(null)
+  // 'preference'：星芒账号开通了订阅，那句话按眼下的扣费顺序说，客户在下面改了扣费顺序就跟着换（S3）。
+  const [subscriptionTools, setSubscriptionTools] = useState<ReturnType<typeof subscriptionToolsNotice> | 'preference' | null>(null)
   const paymentChange = useRef(onPaymentChange)
   paymentChange.current = onPaymentChange
   const openTradeNo = payment?.tradeNo ?? null
@@ -332,7 +334,7 @@ export function AccountRecharge({
   function applySubscriptionToTools() {
     subscriptionPurchased?.()
     if (accountSupports(session, 'supportsSubscriptionPreference')) {
-      setSubscriptionTools(subscriptionToolsNotice({ followsPreference: true }))
+      setSubscriptionTools('preference')
       return
     }
     const activate = activated.current
@@ -423,8 +425,10 @@ export function AccountRecharge({
     [api],
   )
   const methods = info.data?.paymentMethods ?? []
+  // 充值表单只摆能按易支付下单的渠道，订阅专用的结账渠道只在买套餐时出现（B30）。
+  const topupMethods = topupPaymentMethods(methods)
   const paymentMethod =
-    methods.find((item) => item.type === method) ?? methods[0]
+    topupMethods.find((item) => item.type === method) ?? topupMethods[0]
   const topupMinimum = Math.max(
     info.data?.minTopup ?? 1,
     paymentMethod?.minTopup ?? 0,
@@ -525,7 +529,7 @@ export function AccountRecharge({
         // 金额在问价途中换了：既不下单也不弹确认框，按钮回到「充值」，客户照新金额再点一次。
         if (!request()) return false
         const activeMethod = fresh
-          ? fresh.paymentMethods.find((item) => item.type === paymentMethod.type) ?? null
+          ? topupPaymentMethods(fresh.paymentMethods).find((item) => item.type === paymentMethod.type) ?? null
           : paymentMethod
         if (!activeMethod) throw new Error('当前支付方式暂不可用，请重新选择。')
         // 页面摆着的这段时间后台可能调高了最低充值额：按刚读到的那份再核一遍，不再按旧额度下单（M4，接手 #2375）。
@@ -712,7 +716,7 @@ export function AccountRecharge({
   }
   // 读不到就说读不到，手上有旧的一份也一样（同各页列表）：付完款再读订阅没成，不能还摆着「还没有订阅」。
   const infoFailed = Boolean(info.error) && !info.loading
-  const noMethods = Boolean(info.data) && methods.length === 0
+  const noMethods = Boolean(info.data) && topupMethods.length === 0
   const subscriptionsFailed = Boolean(subscriptions.error) && !subscriptions.loading
   const plans = subscriptions.data?.plans ?? []
   const ownSubscriptions = subscriptions.data?.subscriptions.allSubscriptions ?? []
@@ -720,6 +724,7 @@ export function AccountRecharge({
   // 扣费顺序只在用得上时摆：手上有订阅，或者已经改过（改成「只用订阅」以后订阅到期了，得改得回来）。
   const showPreference = accountSupports(session, 'supportsSubscriptionPreference') && Boolean(subscriptions.data)
     && (ownSubscriptions.length > 0 || preference !== 'subscription_first')
+  const toolsNotice = subscriptionTools === 'preference' ? subscriptionToolsNotice({ followsPreference: true, preference }) : subscriptionTools
   const canBuy = (plan: Plan) => accountSupports(session, 'supportsSubscriptionPayment') || (plan.allowBalancePay && accountSupports(session, 'supportsSubscriptionBalancePurchase'))
   const terminal = paymentTerminal ? paymentTerminalPresentation(paymentTerminal.status, paymentTerminal.confirming, paymentTerminal.kind) : null
   const TerminalIcon = terminal ? resultIcons[terminal.tone] : Info
@@ -778,14 +783,14 @@ export function AccountRecharge({
           <Button variant="ghost" size="sm" icon={X} aria-label="收起提示" title="收起提示" onClick={() => setPaymentTerminal(null)} />
         </section>
       )}
-      {subscriptionTools && (
+      {toolsNotice && (
         <Notice
-          tone={subscriptionTools.tone}
-          title={subscriptionTools.title}
-          body={subscriptionTools.body}
+          tone={toolsNotice.tone}
+          title={toolsNotice.title}
+          body={toolsNotice.body}
           actions={
             <>
-              {subscriptionTools.action === 'health' && openHealth && (
+              {toolsNotice.action === 'health' && openHealth && (
                 <Button size="sm" onClick={openHealth} testId="account-subscription-health">
                   前往检查页
                 </Button>
@@ -886,16 +891,16 @@ export function AccountRecharge({
                   />
                 </div>
                 {/* 一个渠道都没有时上面那条提示已经说了，这里不留一块空的选择区。 */}
-                {methods.length > 0 && (
+                {topupMethods.length > 0 && (
                   <>
                     <hr className="v2-recharge-divider" />
                     <h3 className="v2-recharge-heading">支付方式</h3>
                     <PayChoices
                       name="account-payment"
-                      choices={methods.map(channelChoice)}
+                      choices={topupMethods.map(channelChoice)}
                       value={paymentMethod?.type ?? ''}
                       onChange={(next) => {
-                        const nextMethod = methods.find((item) => item.type === next)
+                        const nextMethod = topupMethods.find((item) => item.type === next)
                         setMethod(next)
                         dropQuote()
                         if (!nextMethod) return

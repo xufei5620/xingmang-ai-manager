@@ -899,7 +899,7 @@ function assertSafeBaseUrl(rawUrl: string): void {
 function authenticatedUserId(accountService: SkillAccountService): number {
   const session = accountService.getSessionState()
   const userId = session.account?.userId
-  if (!session.authenticated || !userId) throw new Error('请先登录星芒账号')
+  if (!session.authenticated || !userId) throw new Error('请先登录账号')
   return userId
 }
 

@@ -1923,6 +1923,53 @@ describe('codex-remote-service turns', () => {
     expect((await s.store.readSettings()).model).toBe('gpt-6.1-mini')
   })
 
+  // #2375 R5：改回「与电脑端相同」时读不出电脑上的型号，这一句沿用之前的并告诉手机，下一句再读，读到才算改回。
+  it('tells the phone and retries next turn when the computer model cannot be read after switching back', async () => {
+    const s = await setup({ now: () => Date.UTC(2026, 10, 11, 6, 0, 0), configRead: { result: { config: { model: 'gpt-6.2' } } } })
+    await s.service.setModel('gpt-6.3-sol')
+    const channel = await enabledAndPaired(s)
+    const codex = await prompted(s, channel)
+    async function nextTurn(count: number) {
+      codex.notify('turn/completed', { threadId: 'th-1', turn: { id: `tu-${count - 1}`, status: 'completed' } })
+      await vi.waitFor(async () => expect((await s.service.snapshot()).task).toBe('idle'))
+      channel.handlers?.onInbound(text(alice, `第 ${count} 句`))
+      await codex.requestedUntil('turn/start', count)
+      return codex.requests('turn/start')[count - 1].params
+    }
+    await s.service.setModel(null)
+    codex.configRead = { error: { code: -32603, message: 'failed to read configuration layers' } }
+    expect(await nextTurn(2)).not.toHaveProperty('model')
+    expect(channel.texts()).toContain('未能读取电脑端的默认模型，本轮沿用上一轮的模型，下次再尝试同步。')
+    expect(s.logs).toContain('remote.model-follow-unread')
+    codex.configRead = { result: { config: { model: 'gpt-6.2' } } }
+    expect(await nextTurn(3)).toMatchObject({ threadId: 'th-1', model: 'gpt-6.2' })
+    expect(await nextTurn(4)).not.toHaveProperty('model')
+    expect(channel.texts().filter((line) => line.startsWith('未能读取电脑端的默认模型'))).toHaveLength(1)
+    expect(codex.requests('thread/start')).toHaveLength(1)
+  })
+
+  // 读到了但电脑上没写型号（官方账号没设过）：没有可带的，跟以前一样不带、不提示，也不每句再读。
+  it('does not warn the phone when the computer config simply has no model', async () => {
+    const s = await setup({ now: () => Date.UTC(2026, 10, 11, 6, 0, 0), configRead: { result: { config: {} } } })
+    await s.service.setModel('gpt-6.3-sol')
+    const channel = await enabledAndPaired(s)
+    const codex = await prompted(s, channel)
+    async function nextTurn(count: number) {
+      codex.notify('turn/completed', { threadId: 'th-1', turn: { id: `tu-${count - 1}`, status: 'completed' } })
+      await vi.waitFor(async () => expect((await s.service.snapshot()).task).toBe('idle'))
+      channel.handlers?.onInbound(text(alice, `第 ${count} 句`))
+      await codex.requestedUntil('turn/start', count)
+      return codex.requests('turn/start')[count - 1].params
+    }
+    await s.service.setModel(null)
+    const readsBefore = codex.requests('config/read').length
+    expect(await nextTurn(2)).not.toHaveProperty('model')
+    expect(await nextTurn(3)).not.toHaveProperty('model')
+    expect(codex.requests('config/read')).toHaveLength(readsBefore + 1)
+    expect(channel.texts().some((line) => line.startsWith('未能读取电脑端的默认模型'))).toBe(false)
+    expect(s.logs).toContain('remote.model-follow-unset')
+  })
+
   // 权限两档：选了「只读」开对话就是只读；开着的对话中途换档，下一句的 turn/start 带上新沙箱，之后不再重复带。
   it('opens the thread with the chosen permission and switches an open thread on its next message', async () => {
     const s = await setup({ now: () => Date.UTC(2026, 10, 11, 6, 0, 0) })
@@ -4927,6 +4974,8 @@ async function conversationSetup(options: {
   codexVersion?: string | null
   images?: boolean
   currentAccount?: () => string | null
+  /** 起出来的每份 Codex 回 config/read 用的（电脑上 Codex 现在的设置）。 */
+  configRead?: Record<string, unknown>
 } = {}): Promise<ConversationSetup> {
   const root = tempRoot()
   const workspace = path.join(root, 'home', 'projects', 'demo')
@@ -4945,6 +4994,7 @@ async function conversationSetup(options: {
     platform: process.platform,
     ...(options.images ? { images: true } : {}),
     ...(options.currentAccount ? { currentAccount: options.currentAccount } : {}),
+    ...(options.configRead ? { configRead: options.configRead } : {}),
     ...(options.codexVersion === null ? {} : { codexVersion: options.codexVersion ?? '0.169.0' }),
     codexReplies: {
       'thread/list': () => ({ result: { data: list(folders), nextCursor: null, backwardsCursor: null } }),
@@ -5339,6 +5389,56 @@ describe('codex-remote-service choosing the phone conversation on the computer',
     expect(codex.requests('turn/start')[0].params).not.toHaveProperty('collaborationMode')
     expect(turnRules(codex.requests('turn/start')[0].params)).toBe(String(buildThreadStartParams(other).developerInstructions))
     expect(channel.texts()).toContain('已收到，Codex 开始处理。')
+  })
+
+  // #2375 CX5：选的那段是在别的连接下开的（换过账号来源）。Codex 按编号接对话用这段对话自己记着的连接（0.177.3 实测），
+  // 接上就走旧连接；连接表没了就报 modelProviderNotConfigured。两种都不接它：回到新对话，开好以后说一声，这句照常做。
+  for (const [label, resume] of [
+    ['still on its old connection', (params: Record<string, unknown>, folders: { other: string }) => {
+      const reply = resumeReply(String(params.threadId), folders.other) as { result: Record<string, unknown> }
+      return { result: { ...reply.result, modelProvider: 'XingmangAI' } }
+    }],
+    ['whose old connection is gone', () => ({
+      error: { code: -32600, message: 'This chat uses model provider “XingmangAI”, which is no longer configured.', data: { type: 'modelProviderNotConfigured', modelProvider: 'XingmangAI' } },
+    })],
+  ] as const) {
+    it(`starts a new conversation instead of continuing a chosen one ${label}`, async () => {
+      const { s } = await conversationSetup({ configRead: { result: { config: {} } }, resume })
+      const channel = await enabledAndPaired(s)
+      await s.service.listConversations()
+      await s.service.chooseConversation(threadB)
+      channel.handlers?.onInbound(text(alice, '接着做'))
+      const codex = s.codex.at(-1) as FakeCodex
+      await codex.requestedUntil('turn/start', 1)
+      expect(codex.requests('thread/resume')[0].params).toMatchObject({ threadId: threadB })
+      expect(codex.requests('thread/settings/update')).toHaveLength(0)
+      expect(codex.requests('thread/start')).toHaveLength(1)
+      expect(codex.requests('turn/start')[0].params).toMatchObject({ threadId: 'th-1' })
+      await channel.sentUntil(() => channel.texts().includes('当前为新对话，Codex 无法读取此前的对话内容。'))
+      expect(channel.texts()).not.toContain('无法继续该对话，请稍后重试，或发送「新对话」开始新对话。')
+      expect((await s.store.readSettings()).conversation).toBeUndefined()
+      expect((await s.service.snapshot()).conversation).toBeUndefined()
+      expect(s.logs).toContain('remote.conversation-source-changed')
+    })
+  }
+
+  it('continues a chosen conversation that runs on the same connection the computer uses now', async () => {
+    const { s } = await conversationSetup({
+      configRead: { result: { config: { model_provider: 'XingmangAI' } } },
+      resume: (params, folders, rules) => {
+        const reply = resumeReply(String(params.threadId), folders.other, fitsDefault, rules) as { result: Record<string, unknown> }
+        return { result: { ...reply.result, modelProvider: 'XingmangAI' } }
+      },
+    })
+    const channel = await enabledAndPaired(s)
+    await s.service.listConversations()
+    await s.service.chooseConversation(threadB)
+    channel.handlers?.onInbound(text(alice, '接着做'))
+    const codex = s.codex.at(-1) as FakeCodex
+    await codex.requestedUntil('turn/start', 1)
+    expect(codex.requests('thread/start')).toHaveLength(0)
+    expect(codex.requests('turn/start')[0].params).toMatchObject({ threadId: threadB })
+    expect((await s.store.readSettings()).conversation).toMatchObject({ threadId: threadB })
   })
 
   it('adds the folder of a conversation chosen outside the added folders, and refuses one whose folder is gone', async () => {

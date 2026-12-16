@@ -926,6 +926,11 @@ export interface SystemServiceOptions {
    */
   antigravityChinesePackPath?: string
   /**
+   * 客户自己接的别家 Antigravity 网关被换成星芒的之前，原来那两项存在哪（星芒自己的数据文件夹里）。
+   * 缺省 = 不存，与从前一致。
+   */
+  antigravityExternalGatewayBackupPath?: string
+  /**
    * 读型号名单的还有桌面端自带的那份 Codex，写之前要知道桌面端是哪一批。缺省 = Windows
    * 问 Appx 包、Mac 看应用包、其余平台算没装；测试里替换掉。
    */
@@ -1254,6 +1259,7 @@ export function createSystemService(
     launchWindowsTerminal: context.launchCliPowerShellForService,
     launchMacosTerminal: context.launchMacosTerminalForService,
     ...(serviceOptions.antigravityChinesePackPath ? { desktopChinesePackPath: serviceOptions.antigravityChinesePackPath } : {}),
+    ...(serviceOptions.antigravityExternalGatewayBackupPath ? { externalGatewayBackupPath: serviceOptions.antigravityExternalGatewayBackupPath } : {}),
     log: (level, event, message, detail) => runtimeLog?.log(level, antigravityLogSource(event), event, message, detail),
   })
   // Owns the Codex Desktop version-probe caches and the install/uninstall/
