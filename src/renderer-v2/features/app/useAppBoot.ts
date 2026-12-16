@@ -3,7 +3,8 @@ import type { AccountSessionState, AppSettingsV2, PlatformCapabilities, UpdateSn
 import { useLatestRequest } from '../../latest-request'
 import { errorMessage } from '../../business-common'
 import { onboardingPreviewEnabled } from './dev-preview'
-import { claudeDesktopRepairedNotice, displayCompatNotice, settingsSaveNotice, startupCheckFailure, unexpectedExitNotice, updatedNotice, type StartupNotice } from './startup-notice'
+import { takeRendererRecovery } from './renderer-recovery'
+import { claudeDesktopRepairedNotice, displayCompatNotice, rendererRecoveredNotice, settingsSaveNotice, startupCheckFailure, unexpectedExitNotice, updatedNotice, type StartupNotice } from './startup-notice'
 import type { SupportFailure } from './SupportIdentity'
 import type { AppApi } from './runtime-context'
 
@@ -29,7 +30,8 @@ export function useAppBoot({ native, app, noteStartupCheck, showRouteRestartHint
   const [systemLabel, setSystemLabel] = useState<string | undefined>(undefined)
   const [session, setSession] = useState<AccountSessionState>({ authenticated: false, account: null })
   const [update, setUpdate] = useState<UpdateSnapshot | null>(null)
-  // 缩到托盘关掉界面以后重新加载的这一次（electron/renderer-release.ts）：开机那几句、检查更新这次运行里已经做过。
+  // 缩到托盘关掉界面以后重新加载的这一次（electron/renderer-release.ts），或者界面中断后自动重新加载回原页面的
+  // 这一次（renderer-recovery.ts）：开机那几句、检查更新这次运行里已经做过。
   const [restoredBoot, setRestoredBoot] = useState(false)
   // 会话变化事件一来就作废开机读到的那份会话。启动那次读取可能在事件之后才落地（账号恢复超时先放行
   // 时两者会赛跑），那时手上的会话已经比它新，不能再拿它盖回去。
@@ -37,6 +39,7 @@ export function useAppBoot({ native, app, noteStartupCheck, showRouteRestartHint
   useEffect(() => {
     let current = true
     const noSessionEventSince = sessionEvents.capture()
+    const recovery = takeRendererRecovery()
     setBoot('loading'); setBootError('')
     void app.bootstrap().then((result) => {
       if (!current) return
@@ -51,8 +54,14 @@ export function useAppBoot({ native, app, noteStartupCheck, showRouteRestartHint
       // 退出登录后再开软件也找不回账号。没登录就先到欢迎页，登录或看使用步骤由用户点。
       // 工具配置文件原样保留，终端里照常能用。
       setBoot('ready')
-      if (result.capabilities.rendererRestored) {
+      if (result.capabilities.rendererRestored || recovery) {
         setRestoredBoot(true)
+        if (recovery) {
+          const recovered = rendererRecoveredNotice(recovery)
+          noteStartupCheck(recovered)
+          // 同「星芒意外退出」：没点卡片、直接去帮助框找客服时，「最近一次出错」也是这一次。
+          if (recovered.action && 'supportFailure' in recovered.action) setLastFailure(recovered.action.supportFailure)
+        }
         // 换线路的提示是运行中来的，关着的那会儿也可能来了新的；它自己记着哪条说过（useStartupNotices）。
         showRouteRestartHint(result.settings)
         return

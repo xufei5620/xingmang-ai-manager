@@ -302,7 +302,7 @@ describe('asset menu failure presentation', () => {
   it('keeps the Chinese sentences the main process writes itself', () => {
     for (const message of [
       '账号已切换，请重新打开图片菜单',
-      '星芒账号已切换，已停止图片操作',
+      '账号已切换，已停止图片操作',
       '图片另存失败，请检查目标目录写入权限',
       'AI 图片资产文件在读取前发生变化',
     ]) {

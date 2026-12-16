@@ -454,6 +454,14 @@ export interface SafeAtomicWriteOptions {
    * the process umask cannot take bits away (a launcher has to stay executable).
    */
   mode?: number
+  /**
+   * The caller's last look at the target, run right before every replace
+   * attempt (after the new content is on disk next to it). Throwing aborts the
+   * write: the target keeps what it had and the temporary file is removed. A
+   * synchronous check leaves no gap for another program to save in between;
+   * an asynchronous one gives that gap back.
+   */
+  beforeReplace?: () => void | Promise<void>
 }
 
 const replaceAttempts = 5
@@ -535,7 +543,7 @@ async function replaceSafeDataFile(
 ): Promise<void> {
   let lastError: unknown
   try {
-    await renameWithTransientRetry(temporaryPath, filePath)
+    await renameWithTransientRetry(temporaryPath, filePath, options.beforeReplace)
     return
   } catch (error) {
     if (!isTransientReplaceError(error)) throw error
@@ -543,6 +551,7 @@ async function replaceSafeDataFile(
   }
   if (options.allowNonAtomicFallback && assertSafeDataFile(filePath, label)) {
     try {
+      await options.beforeReplace?.()
       const before = fs.lstatSync(filePath, { bigint: true })
       if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1n) {
         throw new Error(`${label}替换前文件身份发生变化`)

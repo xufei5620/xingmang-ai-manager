@@ -57,6 +57,36 @@ function createService(options: SystemServiceOptions = {}) {
 }
 
 describe('config save service', () => {
+  it('tells whether Claude has an official login from its login records, without passing them on', () => {
+    const { service, userHome } = createService({ configReadCacheMs: 3000 })
+    const rootConfig = path.join(userHome, '.claude.json')
+    const credentials = path.join(userHome, '.claude', '.credentials.json')
+    function summary() {
+      return service.buildConfigSummary(false).providers.claude
+    }
+    expect(summary().officialLoginPresent).toBe(false)
+    fs.writeFileSync(rootConfig, JSON.stringify({ oauthAccount: { accountUuid: 'fixture-private-id' } }))
+    expect(summary().officialLoginPresent).toBe(true)
+    expect(JSON.stringify(summary())).not.toContain('fixture-private-id')
+    // 引导预览不读客户的登录记录。
+    expect(service.buildConfigSummary(true).providers.claude.officialLoginPresent).toBeUndefined()
+    fs.writeFileSync(rootConfig, '{')
+    expect(summary().officialLoginPresent).toBeNull()
+    fs.writeFileSync(rootConfig, '{}')
+    expect(summary().officialLoginPresent).toBe(false)
+    fs.writeFileSync(credentials, JSON.stringify({ claudeAiOauth: { accessToken: 'fixture-not-for-ipc' } }))
+    expect(summary().officialLoginPresent).toBe(true)
+    expect(JSON.stringify(summary())).not.toContain('fixture-not-for-ipc')
+    expect(service.buildConfigSummary(false).providers.codex.officialLoginPresent).toBeUndefined()
+  })
+
+  it('does not read the Claude login records while Claude is set to a key', () => {
+    const { root, service, userHome } = createService()
+    saveProviderConfig('claude', 'sk-claude', 'claude-fixture', 'reset', { userHome, codexHome: path.join(root, 'codex') }, {}, providerBaseUrls)
+    fs.writeFileSync(path.join(userHome, '.claude.json'), '{')
+    expect(service.buildConfigSummary(false).providers.claude.officialLoginPresent).toBeUndefined()
+  })
+
   it('saves Claude Code with the shared model list and the official key helper it was given', async () => {
     const { store, userHome, relayFetch, dependencies, service } = createService({ getExternalClientAccountId: () => 'user-1' })
     await store.setOfficialProvider('claude', true)

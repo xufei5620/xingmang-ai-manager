@@ -40,6 +40,7 @@ import {
   cleanupDownloadedGrokBinary,
   type DownloadedGrokBinary,
   downloadLatestGrokBinary,
+  GrokDownloadFailedError,
   installDownloadedGrokBinary,
 } from './grok-installer'
 import {
@@ -1194,9 +1195,20 @@ export function createCliInstallService(context: ServiceContext, dependencies: C
                 )
               },
             })
+          } catch (error) {
+            // 客户只看到「无法下载 Grok 安装包…」那一句（复查第 3 块 G1），各地址为什么没下下来只记在这里。
+            if (error instanceof GrokDownloadFailedError) {
+              runtimeLog?.log('warn', 'install', 'grok-download.failed', 'Grok 安装包没有下载下来', { detail: error.detail })
+            }
+            throw error
           } finally {
             clearInterval(stallTicker)
           }
+          // 下载时点的取消已经回了「已取消」，下载器却可能在同一轮把文件交回来：先认这一下，再封住往下走。
+          cancellation?.throwIfCancelled()
+          // 从换文件到核对装好的这份，一直封着不让取消（B03）：以前换完就放开，核对时点取消，界面说还是旧版，
+          // 这边却接着记成新版装好了。核对不过由安装器退回原来的三个文件。
+          cancellation?.seal(grokBinarySwapSealReason)
           sendInstallProgress(
             target,
             provider,
@@ -1205,25 +1217,27 @@ export function createCliInstallService(context: ServiceContext, dependencies: C
             undefined,
             { stage: 'install' },
           )
-          cancellation?.seal(grokBinarySwapSealReason)
-          const installed = await installDownloadedGrokBinary(downloadedGrokBinary, sameUserInstall
-            ? {
-                managedRoot: path.join(resolveCliUserHomeDirectory(process.env, platform), '.grok', 'bin'),
-                protectInstallDirectory: false,
+          const installed = await installDownloadedGrokBinary(downloadedGrokBinary, {
+            ...(sameUserInstall
+              ? {
+                  managedRoot: path.join(resolveCliUserHomeDirectory(process.env, platform), '.grok', 'bin'),
+                  protectInstallDirectory: false,
+                }
+              : {}),
+            verifyInstalled: async (candidate) => {
+              sendInstallProgress(target, provider, 'output', `${definition.name} 已写入，正在检查安装结果`, undefined, { stage: 'final-check' })
+              const verification = await inspectCliTool(provider, null, null, candidate.executablePath)
+              if (
+                !verification.installation
+                || !verification.status.version
+                || verification.status.version !== candidate.version
+                || path.resolve(verification.installation.commandPath) !== path.resolve(candidate.executablePath)
+              ) {
+                throw new Error('Grok CLI 安装后验证失败：未识别到托管可执行文件或版本不一致')
               }
-            : {})
-          cancellation?.unseal()
+            },
+          })
           invalidateCliUpdateCache(provider)
-          sendInstallProgress(target, provider, 'output', `${definition.name} 已写入，正在检查安装结果`, undefined, { stage: 'final-check' })
-          const verification = await inspectCliTool(provider, null, null, installed.executablePath)
-          if (
-            !verification.installation
-            || !verification.status.version
-            || verification.status.version !== installed.version
-            || path.resolve(verification.installation.commandPath) !== path.resolve(installed.executablePath)
-          ) {
-            throw new Error('Grok CLI 安装后验证失败：未识别到托管可执行文件或版本不一致')
-          }
           await recordCliUpdate(provider, versionBeforeUpdate, installed.version, versionChoice.source === 'requested')
           sendInstallProgress(
             target,

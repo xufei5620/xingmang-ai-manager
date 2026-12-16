@@ -105,6 +105,8 @@ export function ExtensionAddDialog({
   const [pasteText, setPasteText] = useState('')
   const [pasteChoice, setPasteChoice] = useState(0)
   const [pastedName, setPastedName] = useState('')
+  // 下面几项现在是不是粘贴进来的那一条填的：改选到一条加不了的，要把它撤掉（见 fillPasted）。
+  const [pastedFill, setPastedFill] = useState(false)
   // 粘贴填好以后把「更多设置」展开，让他看得见要启动什么、带了哪些设置和请求头；换 key 是为了每次粘贴都重新展开。
   const [moreOpen, setMoreOpen] = useState(false)
   const [moreKey, setMoreKey] = useState(0)
@@ -118,9 +120,28 @@ export function ExtensionAddDialog({
     ? mcpRuntimeNotice(source, runtimes, pythonInstall)
     : null
   // 粘贴进来的那一条照原样填进下面几项。名字只在空着、或者还是上次替他填的那个时才换，他自己起的不动。
+  // 改选到一条加不了的（旧版 SSE、认不出的），上一条填进去的全撤掉，不然点「添加」交的是上一条（#2375 R6）；
+  // 他自己填的、没粘贴过的不动。
   const fillPasted = (server: PastedMcpServer | undefined) => {
     const config = server?.config
-    if (!server || !config) return
+    if (!config) {
+      if (!pastedFill) return
+      setSource('')
+      setArgs('[]')
+      setEnvironment('{}')
+      setHeaders('')
+      setBearerEnv('')
+      setOauthClient('')
+      setOauthResource('')
+      if (formName === pastedName) {
+        setFormName('')
+        setPastedName('')
+      }
+      setMoreOpen(false)
+      setMoreKey((key) => key + 1)
+      setPastedFill(false)
+      return
+    }
     setTransport(config.type)
     if (config.type === 'stdio') {
       setSource(config.command)
@@ -132,8 +153,12 @@ export function ExtensionAddDialog({
       setArgs('[]')
       setEnvironment('{}')
       setHeaders(mcpHeaderLines(config.headers))
-      if (config.bearerTokenEnvVar) setBearerEnv(config.bearerTokenEnvVar)
     }
+    // 登录信息只用这一条自己带的：上一条带来的、为上一条填的都不留，免得一起写进这条连接（#2375 B20）。
+    setBearerEnv(config.type === 'http' ? config.bearerTokenEnvVar ?? '' : '')
+    setOauthClient('')
+    setOauthResource('')
+    setPastedFill(true)
     if (!formName.trim() || formName === pastedName) {
       setFormName(server.name)
       setPastedName(server.name)
@@ -151,7 +176,9 @@ export function ExtensionAddDialog({
     setPasteText(value)
     setPasteChoice(0)
     const result = parseMcpPaste(value)
+    // 换成一段认不出的，跟改选到加不了的一样撤掉上一段填的；清空粘贴框是要自己填，留着。
     if (result.status === 'ok') fillPasted(result.servers[0])
+    else if (result.status === 'failed') fillPasted(undefined)
   }
   const choosePasted = (index: number) => {
     setPasteChoice(index)
@@ -186,6 +213,15 @@ export function ExtensionAddDialog({
         : [],
     })
     if (problem) throw new Error(problem)
+    // 高级认证设置只交给 Codex（submitMcpInstall 对别的工具用不上），连同别的工具一起加，那几家那条没有登录信息、
+    // 以后连不上，客户也不知道为什么（#2375 R7）。先拦下，让他分开加。
+    const authOnlyCodex = transport === 'http' && formTargets.includes('codex')
+      && Boolean(bearerEnv.trim() || (!oauthUnavailable && (oauthClient.trim() || oauthResource.trim())))
+    const withoutAuth = authOnlyCodex ? formTargets.filter((target) => target !== 'codex') : []
+    if (withoutAuth.length)
+      throw new Error(
+        `高级认证设置仅适用于 ${extensionToolName('codex', codexViaDesktop)}。如需添加到 ${extensionToolNames(withoutAuth, codexViaDesktop)}，请取消勾选后单独添加，并按提供方说明填写请求头。`,
+      )
     const headerValues = transport === 'http' ? parseHttpHeaders(headers) : {}
     const mcp =
       transport === 'http'

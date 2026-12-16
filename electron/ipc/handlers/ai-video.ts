@@ -446,7 +446,7 @@ export function registerAiVideoHandlers(ctx: IpcHandlerContext): void {
   const currentUserId = (): number => {
     const session = accountService.getSessionState()
     const userId = session.authenticated ? session.account?.userId : undefined
-    if (!userId) throw new Error('请先登录星芒账号')
+    if (!userId) throw new Error('请先登录账号')
     return userId
   }
   const videoAssets = () => {

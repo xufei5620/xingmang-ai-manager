@@ -208,7 +208,7 @@ describe('chat credential coordinator', () => {
     await vi.waitFor(() => expect(context.modelService.fetchAvailableModels).toHaveBeenCalled())
     context.switchUser(9)
     release()
-    await expect(result).rejects.toThrow('账号已切换')
+    await expect(result).rejects.toThrow('账号已切换，已停止本次 AI 聊天初始化')
     expect(context.store.upsert).not.toHaveBeenCalled()
   })
 

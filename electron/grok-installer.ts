@@ -105,6 +105,11 @@ export interface InstallDownloadedGrokOptions {
   applyWindowsAcl?: ApplyWindowsAcl
   verifyBinary?: typeof verifyOfficialNativeCliFile
   fileOperations?: GrokFileOperations
+  /**
+   * Runs once all three files are in place, inside the same transaction: if it
+   * throws, the previous grok.exe, agent.exe and version.json are put back.
+   */
+  verifyInstalled?: (installed: InstalledGrokBinary) => Promise<void>
 }
 
 export interface GrokFileOperations {
@@ -181,6 +186,20 @@ export function validateGrokArtifactResponseUrl(responseUrl: string, expectedUrl
     throw new Error('Grok 二进制下载地址格式无效')
   }
   if (actual.href !== expected.href) throw new Error('Grok 二进制下载发生了不受信任的重定向')
+}
+
+/**
+ * Grok 从 xAI 下不下来时给客户看的那一句（0.2.27 发版前复查第 3 块 G1，yoyo 回「Grok下载换句」）。以前原样上屏的是
+ * 「Grok 官方二进制下载或签名校验失败：x.ai：返回 HTTP 403；…」这种技术原话；它现在放在 detail 里，由装工具那一侧记进日志。
+ * 签名对不上的那种（xAI 换签名证书才会有）也说这句：客户能做的同样只有重试、找客服，原因在日志里。
+ */
+export const grokDownloadFailedMessage = '无法下载 Grok 安装包，请检查网络后重试。'
+
+export class GrokDownloadFailedError extends Error {
+  constructor(readonly detail: string) {
+    super(grokDownloadFailedMessage)
+    this.name = 'GrokDownloadFailedError'
+  }
 }
 
 function compactError(error: unknown): string {
@@ -352,7 +371,7 @@ async function resolveXaiDownloadVersion(
   } catch (error) {
     options.signal?.throwIfAborted()
     const named = resolveGrokNamedVersion(options.version)
-    if (!named) throw error
+    if (!named) throw new GrokDownloadFailedError(error instanceof Error ? error.message : String(error))
     options.onStableUnavailable?.(`按指定的 ${named} 直接下载；${compactError(error)}`)
     return { version: named }
   }
@@ -406,7 +425,7 @@ async function downloadFromXai(
       if (error instanceof NativeCliPublisherMismatchError) break
     }
   }
-  throw new Error(`Grok 官方二进制下载或签名校验失败：${errors.join('；')}`)
+  throw new GrokDownloadFailedError(`Grok 官方二进制下载或签名校验失败：${errors.join('；')}`)
 }
 
 export async function downloadLatestGrokBinary(
@@ -660,6 +679,7 @@ async function commitManagedReplacements(
   replacements: StagedManagedReplacement[],
   transactionDirectory: string,
   operations: GrokFileOperations,
+  verifyInstalled: () => Promise<void>,
 ): Promise<void> {
   let preserveTransaction = false
   try {
@@ -681,6 +701,8 @@ async function commitManagedReplacements(
       replacement.installed = true
     }
     for (const replacement of replacements) await replacement.validateInstalled()
+    // 装好的这份认不出来、版本对不上，跟写坏了一样退回原来那三个文件，不留一个跑不起来的新版。
+    await verifyInstalled()
   } catch (error) {
     const rollbackErrors: string[] = []
     for (const replacement of [...replacements].reverse()) {
@@ -791,6 +813,9 @@ export async function installDownloadedGrokBinary(
       replacements,
       transactionDirectory,
       options.fileOperations ?? fs.promises,
+      async () => {
+        await options.verifyInstalled?.({ version: download.version, executablePath, agentPath, installDirectory })
+      },
     )
   } catch (error) {
     preserveTransaction = error instanceof GrokRollbackError && error.preserveTransaction

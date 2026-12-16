@@ -428,6 +428,8 @@ export interface ResumedThread {
   threadId: string
   cwd: string
   model: string
+  /** 接上以后这段对话走的连接（Codex 的 model_provider 名）。没带是 null。 */
+  modelProvider: string | null
   reasoningEffort: string | null
   approvalPolicy: unknown
   approvalsReviewer: unknown
@@ -444,6 +446,7 @@ export function readResumedThread(result: unknown): ResumedThread | null {
     threadId,
     cwd,
     model,
+    modelProvider: stringField(result.modelProvider),
     reasoningEffort: stringField(result.reasoningEffort),
     approvalPolicy: result.approvalPolicy,
     approvalsReviewer: result.approvalsReviewer,
@@ -601,6 +604,28 @@ class RemoteConversationError extends Error {
   constructor(readonly reply: string, cause?: unknown) {
     super(reply, cause === undefined ? undefined : { cause })
     this.name = 'RemoteConversationError'
+  }
+}
+
+/**
+ * Codex `config/read` 答回来的生效配置里新开对话会走的连接（model_provider）；没写就是 Codex 自带的 openai（官方账号），
+ * 读不出配置是 null。
+ */
+export function configuredCodexProvider(configRead: unknown): string | null {
+  const config = isRecord(configRead) && isRecord(configRead.config) ? configRead.config : null
+  if (!config) return null
+  return typeof config.model_provider === 'string' && config.model_provider ? config.model_provider : 'openai'
+}
+
+/**
+ * 「手机端的对话」选的那段是在别的连接下开的（#2375 CX5）：Codex 按编号接对话时用的是这段对话自己记着的连接，不是电脑上
+ * 现在用的。Codex 0.177.3 实测：切到别的连接名后接旧对话，答回来的 modelProvider 还是旧的，那张连接表还在就接着走旧连接；
+ * 表没了（切成官方账号）就报 modelProviderNotConfigured。
+ */
+class ConversationSourceChangedError extends Error {
+  constructor() {
+    super('conversation was started on another Codex connection')
+    this.name = 'ConversationSourceChangedError'
   }
 }
 
@@ -1926,11 +1951,16 @@ export class CodexRemoteService {
     }).catch(() => this.options.log('warn', 'remote.conversation-account-unsaved'))
   }
 
-  /** 「手机端的对话」回到新对话（手机上发「新对话」、换了文件夹）。 */
-  private async forgetChosenConversation(): Promise<void> {
+  /**
+   * 「手机端的对话」回到新对话（手机上发「新对话」、换了文件夹、选的那段走的是别的连接）。给了 threadId 只在选的还是它时才清，
+   * 这一会儿电脑上又选了别的就不动。
+   */
+  private async forgetChosenConversation(threadId?: string): Promise<void> {
     const settings = await this.options.store.readSettings()
     if (!settings.conversation) return
-    await this.options.store.updateSettings((next) => { delete next.conversation })
+    await this.options.store.updateSettings((next) => {
+      if (threadId === undefined || next.conversation?.threadId === threadId) delete next.conversation
+    })
   }
 
   /** 换了对话：这份不接着用了，下一句照新选的来；不是意外丢的，不用说「前面的记不得了」。 */
@@ -3533,9 +3563,19 @@ export class CodexRemoteService {
     // 读不出配了哪些外部工具就不接：宁可这一条做不了，也不让手机用上没关掉的工具（同 thread/start）。
     const configRead = await client.request('config/read', { cwd: workspace, includeLayers: true })
     const params = buildThreadResumeParams(threadId, buildRemoteMcpServerOverrides(configRead))
-    const resumed = readResumedThread(await client.request('thread/resume', params))
+    let reply: unknown
+    try {
+      reply = await client.request('thread/resume', params)
+    } catch (error) {
+      if (error instanceof AppServerRequestError && error.kind === 'modelProviderNotConfigured') throw new ConversationSourceChangedError()
+      throw error
+    }
+    const resumed = readResumedThread(reply)
     if (!resumed || resumed.threadId !== threadId) throw new Error('Codex 没有接上这段对话')
     if (!sameRemoteFolder(resumed.cwd, workspace, this.platform)) throw new Error('这段对话不在这个文件夹里')
+    // 这段对话走的连接跟电脑上新开对话会走的不一样（#2375 CX5）：规矩不往里写，这一段不接。读不出任何一边的不拦。
+    const current = configuredCodexProvider(configRead)
+    if (resumed.modelProvider && current && resumed.modelProvider !== current) throw new ConversationSourceChangedError()
     await this.applyRemoteRules(client, params, resumed)
     const fits = resumedPermissionFits(resumed, permission, workspace, this.platform)
     runtime.threadId = threadId
@@ -3852,6 +3892,7 @@ export class CodexRemoteService {
       const wantedModel = settings.model ?? null
       const wantedPermission: RemotePermission = settings.permission ?? 'default'
       const chosen = runtime.threadId ? null : this.chosenConversation(settings)
+      let sourceChanged = false
       if (chosen) {
         // 电脑页上选了接着已有的那段（或 Codex 停过、这份对话丢了）：先接上它，接不上这一条就不做，不悄悄换成新对话。
         if (!this.resumeAvailable(this.codexVersion)) throw new RemoteConversationError(remoteMessages.conversationUnsupported)
@@ -3866,12 +3907,20 @@ export class CodexRemoteService {
         } catch (error) {
           // 规矩套不上：这一版不支持，照实说（applyRemoteRules 已记了日志）。
           if (error instanceof RemoteConversationError) throw error
-          if (runtime.turn === turn) this.options.log('warn', 'remote.conversation-resume-failed', { channel: runtime.id, from: 'message' })
-          throw new RemoteConversationError(remoteMessages.conversationResumeFailed, error)
+          // 选的那段是换账号来源、改 Codex 设置以前开的（#2375 CX5）：接上就是走旧连接（或者根本接不上），
+          // 不再接它，跟换了文件夹一样回到新对话，开好以后说一声。
+          if (!(error instanceof ConversationSourceChangedError)) {
+            if (runtime.turn === turn) this.options.log('warn', 'remote.conversation-resume-failed', { channel: runtime.id, from: 'message' })
+            throw new RemoteConversationError(remoteMessages.conversationResumeFailed, error)
+          }
+          sourceChanged = true
+          this.options.log('warn', 'remote.conversation-source-changed', { channel: runtime.id })
+          await this.forgetChosenConversation(chosen.threadId)
         }
-        if (!chosen.account) await this.stampChosenAccount(chosen.threadId)
+        if (!sourceChanged && !chosen.account) await this.stampChosenAccount(chosen.threadId)
         if (!this.turnStillWanted(runtime, turn)) return
-      } else if (!runtime.threadId) {
+      }
+      if (!runtime.threadId) {
         // 读不出配了哪些外部工具就不开对话：宁可这一条做不了，也不让手机用上没关掉的工具。
         const configRead = await client.request('config/read', { cwd: workspace, includeLayers: true })
         if (!this.turnStillWanted(runtime, turn)) return
@@ -3886,10 +3935,18 @@ export class CodexRemoteService {
         runtime.threadPermission = exceeds ? 'exceeds' : wantedPermission
         runtime.threadResumed = false
         runtime.threadLost = false
+        if (sourceChanged) {
+          await this.sendText(runtime, remoteMessages.threadReset)
+          if (!this.turnStillWanted(runtime, turn)) return
+        }
       }
       const threadId = runtime.threadId
-      const model = await this.turnModel(client, runtime, workspace, wantedModel)
+      const { model, synced } = await this.turnModel(client, runtime, workspace, wantedModel)
       if (!this.turnStillWanted(runtime, turn)) return
+      if (!synced) {
+        await this.sendText(runtime, remoteMessages.modelFollowUnread)
+        if (!this.turnStillWanted(runtime, turn)) return
+      }
       // 开着的对话中途换了「权限」、接着的已有对话原来超出这一档、新开的对话比这一档宽：这一句起照手机这档，Codex 会一直用到这份对话结束。
       const permissionChanged = wantedPermission !== runtime.threadPermission
       awaitingTurnStart = threadId
@@ -3904,7 +3961,8 @@ export class CodexRemoteService {
       })
       awaitingTurnStart = null
       if (runtime.threadId === threadId) {
-        runtime.threadModel = wantedModel
+        // 没读出电脑上的型号：这一句还用着之前单独选的，不记成已经改回，下一句再读（#2375 R5）。
+        if (synced) runtime.threadModel = wantedModel
         runtime.threadPermission = wantedPermission
       }
       const turnId = isRecord(result) && isRecord(result.turn) ? stringField(result.turn.id) : null
@@ -3937,14 +3995,22 @@ export class CodexRemoteService {
   /**
    * 开着的对话中途改了「手机端使用的模型」：这一句的 turn/start 要带的 model；不用改是 null。
    * Codex 把 turn/start 里的 model 一直用到这份对话结束，所以改回「与电脑端相同」时也得明着带上电脑上那个
-   * （config/read 读生效配置），不然还用着之前单独选的。读不出来就先接着用，记一笔，下次开新对话时自然回到电脑上的。
+   * （config/read 读生效配置），不然还用着之前单独选的。
+   * synced 为 false = 读 config/read 失败：这一句先接着用之前的，手机上说一声，下一句再读（#2375 R5）。
+   * 读到了但电脑上没写型号（比如官方账号没设过）没有可带的，跟以前一样不带，算改好，等开新对话时用 Codex 自己的默认；
+   * 这种每句再读也读不出来，不能每句都提示一遍。
    */
-  private async turnModel(client: CodexAppServerClient, runtime: ChannelRuntime, workspace: string, wanted: string | null): Promise<string | null> {
-    if (wanted === runtime.threadModel) return null
-    if (wanted) return wanted
-    const computer = configuredCodexModel(await client.request('config/read', { cwd: workspace }).catch(() => null))
-    if (!computer) this.options.log('warn', 'remote.model-follow-unread', { channel: runtime.id })
-    return computer
+  private async turnModel(client: CodexAppServerClient, runtime: ChannelRuntime, workspace: string, wanted: string | null): Promise<{ model: string | null; synced: boolean }> {
+    if (wanted === runtime.threadModel) return { model: null, synced: true }
+    if (wanted) return { model: wanted, synced: true }
+    const read = await client.request('config/read', { cwd: workspace }).catch(() => null)
+    if (!isRecord(read) || !isRecord(read.config)) {
+      this.options.log('warn', 'remote.model-follow-unread', { channel: runtime.id })
+      return { model: null, synced: false }
+    }
+    const computer = configuredCodexModel(read)
+    if (!computer) this.options.log('warn', 'remote.model-follow-unset', { channel: runtime.id })
+    return { model: computer, synced: true }
   }
 
   /**

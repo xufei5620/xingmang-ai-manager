@@ -7,7 +7,9 @@ import { test as nodeTest } from 'node:test'
 // the suites by file still left one runner holding all of it, and the slow
 // Windows runners #873 drew (about 1.55 times as long as #871's over the same
 // tests) ran that one out of its 18 minutes three times. So the file's tests
-// are dealt to the runners instead.
+// are dealt to the runners instead. e2e/v2-business.test.mjs went the same way
+// on 2026-12-15: 202 of the e2e runner's 208 tests, it had grown that runner to
+// 8.4 of its 10 minutes, and #2449's run out the 10 with every test passing.
 //
 // The deal happens at registration, in declaration order: with
 // XINGMANG_TEST_SHARD=2/3 the second, fifth, eighth... test() calls register

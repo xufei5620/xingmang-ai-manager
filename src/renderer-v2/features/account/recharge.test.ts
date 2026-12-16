@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import type { AccountSubscriptionPlan, AccountSubscriptionSelf } from '../../../../electron/ipc-contract'
+import type { AccountSubscriptionPlan, AccountSubscriptionSelf, AccountTopupInfo } from '../../../../electron/ipc-contract'
 import {
   balancePurchaseLine,
   balancePurchaseShortfallUsd,
@@ -28,6 +28,7 @@ import {
   subscriptionResetSuffix,
   topupBonusIncentiveText,
   topupCreditedUsd,
+  topupPaymentMethods,
   topupGift,
   topupPrincipalUsd,
 } from './recharge'
@@ -282,6 +283,15 @@ describe('recharge', () => {
       body: '套餐的时长或额度已调整，价格不变，请确认后重新支付。',
     })
     expect(purchasePlanNotice('gone', plan(), null)).toEqual({ title: '该套餐已下架', body: '请关闭此窗口，选择其他套餐。' })
+  })
+
+  it('offers only the channels a balance recharge can be ordered through (B30)', () => {
+    const channel = (name: string, type: string, provider: AccountTopupInfo['paymentMethods'][number]['provider']) =>
+      ({ name, type, provider, color: null, icon: null, minTopup: 1 })
+    const methods = [channel('Stripe', 'stripe', 'stripe'), channel('支付宝', 'alipay', 'epay'), channel('Creem', 'creem', 'creem'), channel('微信支付', 'wxpay', 'epay')]
+    // 充值按易支付下单，订阅专用的结账渠道不进充值表单；订阅那边照旧拿全部去挑。
+    expect(topupPaymentMethods(methods).map((method) => method.type)).toEqual(['alipay', 'wxpay'])
+    expect(topupPaymentMethods([channel('Stripe', 'stripe', 'stripe')])).toEqual([])
   })
 
   it('keeps the chosen way to pay while it still works and otherwise picks like a fresh dialog', () => {

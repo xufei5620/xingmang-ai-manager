@@ -101,18 +101,62 @@ describe('resolveAntigravityManagedKey', () => {
     ])
   })
 
-  it('reuses the key an old customer signed for the retired Gemini CLI without asking for groups', async () => {
+  it('reuses the key an old customer signed for the retired Gemini CLI and asks for groups at most once a day', async () => {
     const { service, provisionCliKey, listUsableGroups } = accountService()
     const store = memoryStore([storedKey('gemini')])
     const lister = modelService(async () => models)
 
     const result = await resolveAntigravityManagedKey(service, lister, store)
+    await resolveAntigravityManagedKey(service, lister, store)
 
     expect(result).toEqual({ key: storedKey('gemini').key, group: 'Gemini', models })
     expect(lister.fetchAvailableModels).toHaveBeenCalledWith(storedKey('gemini').key, { bypassCache: true })
     expect(provisionCliKey).not.toHaveBeenCalled()
-    expect(listUsableGroups).not.toHaveBeenCalled()
+    // #2375 S4：缓存那把能用也隔一阵问一次分组（同命令行三家），一天之内不再问。
+    expect(listUsableGroups).toHaveBeenCalledTimes(1)
     expect(store.save).not.toHaveBeenCalled()
+  })
+
+  it('moves a working cached key to the group the account now names for Gemini, as the command-line tools do', async () => {
+    const { service, provisionCliKey, listUsableGroups } = accountService({ siteId: 'solov' })
+    const store = memoryStore([storedKey('claude'), storedKey('gemini', { group: 'Gemini-Legacy' })], 'solov')
+    const lister = modelService(async () => models)
+
+    const result = await resolveAntigravityManagedKey(service, lister, store)
+
+    expect(result).toEqual({ key: 'sk-new-Gemini-secret-123456', group: 'Gemini', models })
+    expect(provisionCliKey).toHaveBeenCalledWith({ name: geminiProfile.keyName, group: 'Gemini' })
+    expect(store.cached).toEqual([
+      storedKey('claude'),
+      { id: 40, provider: 'gemini', group: 'Gemini', name: geminiProfile.keyName, key: 'sk-new-Gemini-secret-123456' },
+    ])
+    await resolveAntigravityManagedKey(service, lister, store)
+    expect(provisionCliKey).toHaveBeenCalledTimes(1)
+    expect(listUsableGroups).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps the working cached key when moving it to the new group does not work out', async () => {
+    const { service, provisionCliKey } = accountService({ siteId: 'solov' })
+    const legacy = storedKey('gemini', { group: 'Gemini-Legacy' })
+    provisionCliKey.mockRejectedValueOnce(new Error('服务返回 500'))
+    const store = memoryStore([legacy], 'solov')
+    expect(await resolveAntigravityManagedKey(service, modelService(async () => models), store)).toEqual({ key: legacy.key, group: 'Gemini-Legacy', models })
+    expect(store.cached).toEqual([legacy])
+
+    const emptyGroup = accountService({ siteId: 'solov' })
+    const quiet = modelService(async (key) => key === legacy.key ? models : [])
+    const another = memoryStore([legacy], 'solov')
+    expect(await resolveAntigravityManagedKey(emptyGroup.service, quiet, another)).toEqual({ key: legacy.key, group: 'Gemini-Legacy', models })
+    expect(emptyGroup.provisionCliKey).toHaveBeenCalledTimes(1)
+    expect(another.cached).toEqual([legacy])
+  })
+
+  it('does not move a working cached key to a group that is only guessed while its own group is still listed', async () => {
+    const { service, provisionCliKey } = accountService({ siteId: 'solov', groups: [{ name: 'default' }, { name: 'Gemini-Legacy' }, { name: 'gemini-pro-new' }] })
+    const legacy = storedKey('gemini', { group: 'Gemini-Legacy' })
+    const store = memoryStore([legacy], 'solov')
+    expect(await resolveAntigravityManagedKey(service, modelService(async () => models), store)).toEqual({ key: legacy.key, group: 'Gemini-Legacy', models })
+    expect(provisionCliKey).not.toHaveBeenCalled()
   })
 
   it('signs a new key in the same group when the cached one is no longer valid, and drops the dead one', async () => {
@@ -296,7 +340,7 @@ describe('resolveAntigravityManagedKey', () => {
     session.authenticated = false
     const lister = modelService(async () => models)
 
-    await expect(resolveAntigravityManagedKey(service, lister, memoryStore())).rejects.toThrow('请先登录星芒账号')
+    await expect(resolveAntigravityManagedKey(service, lister, memoryStore())).rejects.toThrow('请先登录账号')
     expect(provisionCliKey).not.toHaveBeenCalled()
   })
 
@@ -309,7 +353,7 @@ describe('resolveAntigravityManagedKey', () => {
     const store = memoryStore()
     const lister = modelService(async () => models)
 
-    await expect(resolveAntigravityManagedKey(service, lister, store)).rejects.toThrow('星芒账号已切换')
+    await expect(resolveAntigravityManagedKey(service, lister, store)).rejects.toThrow('账号已切换')
     expect(store.save).not.toHaveBeenCalled()
     expect(lister.fetchAvailableModels).not.toHaveBeenCalled()
   })

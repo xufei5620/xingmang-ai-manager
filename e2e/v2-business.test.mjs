@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs/promises'
 import path from 'node:path'
-import { before, after, test } from 'node:test'
+import { before, after } from 'node:test'
+// Windows CI deals this file's tests across runners; see e2e/shard-tests.mjs.
+import { test } from './shard-tests.mjs'
 import { expect } from '@playwright/test'
 import { openFixturePage } from './fixture-readiness.mjs'
 import { actionTimeoutMs, createBrowserFixture, navigationTimeoutMs } from './harness.mjs'
@@ -417,7 +419,7 @@ test('names the server sends too long to break stay inside their card, cut short
     const name = option.locator('.v2-recharge-pay-copy strong')
     assert.equal(await staysInside(name, option), true)
     assert.equal(await cutShort(name), true)
-    assert.match(await option.getAttribute('title'), /^Stripe-SuperLong\w+XYZ$/)
+    assert.match(await option.getAttribute('title'), /^支付宝-SuperLong\w+XYZ$/)
 
     // 调用详情：状态牌照常，模型名牌缩到弹窗放得下。
     const dialog = await openUsageDetails(page)
@@ -600,7 +602,7 @@ test('an unread profile keeps the account pages and only blocks the ones that ne
     assert.equal(await page.locator('.v2-acct-hero p').innerText(), '当前账号资料获取失败')
     assert.equal(await page.getByRole('tab').count(), 6)
     await page.getByRole('tab', { name: '充值订阅', exact: true }).click()
-    await page.getByRole('button', { name: '到账 $10，实付 10.00', exact: true }).waitFor()
+    await page.getByRole('button', { name: '到账 $10，实付 ¥10.00', exact: true }).waitFor()
     await page.getByTestId('account-orders-section').getByText('TEST-ORDER').waitFor()
     // 账号安全什么都不等，照常能进。
     await page.getByRole('tab', { name: '账号安全', exact: true }).click()
@@ -766,7 +768,7 @@ test('recharge stays open when subscriptions fail and says when the top-up detai
   try {
     await page.getByRole('tab', { name: '充值订阅', exact: true }).click()
     const panel = page.getByRole('tabpanel').filter({ visible: true })
-    await panel.getByRole('button', { name: '到账 $10，实付 10.00', exact: true }).waitFor()
+    await panel.getByRole('button', { name: '到账 $10，实付 ¥10.00', exact: true }).waitFor()
     assert.equal(await panel.getByTestId('account-recharge-submit').isDisabled(), false)
     await panel.getByText('订阅信息暂时无法获取', { exact: true }).waitFor()
     await panel.getByTestId('account-subscriptions-retry').waitFor()
@@ -2541,6 +2543,36 @@ test('the custom connection form uses formal examples and stops a login name Cod
   }
 })
 
+// #2375 R7「认证分开加」（yoyo 12-15）：高级认证设置只交给 Codex CLI，同时勾了别的工具先拦下，别让那几家加上一条没有登录信息的连接。
+test('a custom connection with Codex-only login details is not added to other tools at the same time', async () => {
+  const page = await fixture('page=extensions&installedProviders=claude,codex&extensionOk')
+  try {
+    await hubCatalogReady(page)
+    await openHubAdd(page, 'mcp')
+    const dialog = page.getByRole('dialog', { name: '自定义连接', exact: true })
+    await dialog.getByRole('button', { name: '网络服务', exact: true }).click()
+    await dialog.getByTestId('mcp-name').fill('docs')
+    await dialog.getByTestId('mcp-source').fill('https://docs.example.test/mcp')
+    await dialog.getByTestId('mcp-form-tools-codex').click()
+    await dialog.getByText('高级认证设置', { exact: true }).click()
+    await dialog.getByLabel('登录信息的名称', { exact: true }).fill('DOCS_TOKEN')
+    await dialog.getByTestId('mcp-form-submit').click()
+    await dialog.getByText('高级认证设置仅适用于 Codex CLI。如需添加到 Claude Code，请取消勾选后单独添加，并按提供方说明填写请求头。', { exact: true }).waitFor()
+    assert.deepEqual(await callsNamed(page, 'extension'), [])
+    assert.deepEqual(await callsNamed(page, 'add-mcp'), [])
+
+    await dialog.getByTestId('mcp-form-tools-claude').click()
+    await dialog.getByTestId('mcp-form-submit').click()
+    await page.getByText('已添加「docs」，给 Codex CLI 使用，下次打开工具时生效', { exact: true }).waitFor()
+    assert.deepEqual(await callsNamed(page, 'extension'), [])
+    assert.deepEqual((await callsNamed(page, 'add-mcp')).map((call) => call.args), [
+      { name: 'docs', type: 'http', url: 'https://docs.example.test/mcp', bearerTokenEnvVar: 'DOCS_TOKEN' },
+    ])
+  } finally {
+    await page.close()
+  }
+})
+
 // 同类对比第 1 条：提供方给的一整段配置直接粘贴，替他填好表单；带密钥的网络服务连请求头一起给到每个勾上的工具。
 test('a pasted provider config fills the custom connection and carries its headers to every tool', async () => {
   const page = await fixture('page=extensions&installedProviders=claude,codex&extensionOk')
@@ -2582,6 +2614,72 @@ test('a pasted provider config fills the custom connection and carries its heade
     assert.deepEqual((await callsNamed(page, 'add-mcp')).map((call) => call.args), [
       { name: 'my-docs', type: 'http', url: 'https://docs.example.test/mcp', headers },
     ])
+  } finally {
+    await page.close()
+  }
+})
+
+// #2375 B20（yoyo 12-15 回「全部按照推荐」）：粘贴的一段里有几条，先选带登录信息的、再改选不带的，
+// 上一条的登录信息不能跟着写进这一条。
+test('switching to another pasted connection drops the login details the previous one brought', async () => {
+  const page = await fixture('page=extensions&installedProviders=claude,codex&extensionOk')
+  try {
+    await hubCatalogReady(page)
+    await openHubAdd(page, 'mcp')
+    const dialog = page.getByRole('dialog', { name: '自定义连接', exact: true })
+    await dialog.getByTestId('mcp-form-tools-codex').click()
+    await dialog.getByTestId('mcp-paste').fill([
+      '[mcp_servers.docs]', 'url = "https://docs.example.test/mcp"', 'bearer_token_env_var = "DOCS_TOKEN"', '',
+      '[mcp_servers.plain]', 'url = "https://plain.example.test/mcp"', '',
+    ].join('\n'))
+    await dialog.getByText('已识别：网络服务「docs」', { exact: true }).waitFor()
+    await dialog.getByText('高级认证设置', { exact: true }).click()
+    const login = dialog.getByLabel('登录信息的名称', { exact: true })
+    assert.equal(await login.inputValue(), 'DOCS_TOKEN')
+    await dialog.getByTestId('mcp-paste-choice').selectOption('1')
+    await dialog.getByText('已识别：网络服务「plain」', { exact: true }).waitFor()
+    assert.equal(await login.inputValue(), '')
+    await dialog.getByTestId('mcp-form-submit').click()
+    await page.getByText('已添加「plain」，给 Claude Code、Codex CLI 使用，下次打开工具时生效', { exact: true }).waitFor()
+    assert.deepEqual((await callsNamed(page, 'add-mcp')).map((call) => call.args), [
+      { name: 'plain', type: 'http', url: 'https://plain.example.test/mcp' },
+    ])
+  } finally {
+    await page.close()
+  }
+})
+
+// #2375 R6：改选到一条加不了的（旧版 SSE），或者换成一段认不出的，上一条填进去的撤掉，点「添加」不会把上一条加进去。
+test('switching to a pasted connection that cannot be added clears what the previous one filled in', async () => {
+  const page = await fixture('page=extensions&installedProviders=claude,codex&extensionOk')
+  try {
+    await hubCatalogReady(page)
+    await openHubAdd(page, 'mcp')
+    const dialog = page.getByRole('dialog', { name: '自定义连接', exact: true })
+    const paste = dialog.getByTestId('mcp-paste')
+    await paste.fill(JSON.stringify({
+      mcpServers: {
+        docs: { type: 'http', url: 'https://docs.example.test/mcp', headers: { Authorization: 'Bearer sk-docs' } },
+        legacy: { type: 'sse', url: 'https://legacy.example.test/sse' },
+      },
+    }))
+    await dialog.getByText('已识别：网络服务「docs」', { exact: true }).waitFor()
+    await dialog.getByTestId('mcp-paste-choice').selectOption('1')
+    await dialog.getByText('「legacy」无法添加', { exact: true }).waitFor()
+    assert.equal(await dialog.getByTestId('mcp-name').inputValue(), '')
+    assert.equal(await dialog.getByTestId('mcp-source').inputValue(), '')
+    assert.equal(await dialog.getByTestId('mcp-headers').inputValue(), '')
+    await dialog.getByTestId('mcp-form-submit').click()
+    await dialog.getByText('请为此连接命名', { exact: true }).waitFor()
+
+    await dialog.getByTestId('mcp-paste-choice').selectOption('0')
+    assert.equal(await dialog.getByTestId('mcp-source').inputValue(), 'https://docs.example.test/mcp')
+    await paste.fill('随便写的一句话')
+    await dialog.getByTestId('mcp-paste-result').getByText('无法识别此配置', { exact: true }).waitFor()
+    assert.equal(await dialog.getByTestId('mcp-name').inputValue(), '')
+    assert.equal(await dialog.getByTestId('mcp-source').inputValue(), '')
+    assert.equal((await callsNamed(page, 'extension')).length, 0)
+    assert.equal((await callsNamed(page, 'add-mcp')).length, 0)
   } finally {
     await page.close()
   }
@@ -3512,6 +3610,22 @@ test('a purchase dialog left open follows a reread plan list instead of charging
   }
 })
 
+// S3「订阅扣费提示」（yoyo 12-15 回）：开通订阅后那条按扣费顺序说。选了「只用余额」的，订阅一分都不扣，
+// 以前照样说「工具请求将按「扣费顺序」优先使用订阅额度。」
+test('the notice after a new subscription follows the billing order the account uses', async () => {
+  const page = await fixture('page=account&accountTab=recharge&subscriptionExternal=1&planBalancePay=1&billingPreference=wallet_only')
+  try {
+    await page.getByRole('button', { name: '购买', exact: true }).click()
+    await page.getByRole('dialog', { name: '购买外部订阅' }).getByRole('button', { name: '使用余额支付 $5', exact: true }).click()
+    await waitForToast(page, '外部订阅已开通')
+    await page.getByText('订阅额度暂不会使用', { exact: true }).waitFor()
+    await page.getByText('当前扣费顺序为「只用余额」，工具请求不会扣除订阅额度。如需使用订阅，请在下方「扣费顺序」中选择「优先用订阅」或「只用订阅」。', { exact: true }).waitFor()
+    assert.equal(await page.getByText('工具请求将按「扣费顺序」优先使用订阅额度。', { exact: true }).count(), 0)
+  } finally {
+    await page.close()
+  }
+})
+
 // 余额不够买套餐时那句「可先充值至少 $x 后再用余额支付」只给能用余额买的套餐：历史账号的套餐都不能用余额买，
 // 照着充完回来框里照样没有「账号余额」那一项，只能再在线付一次（0.2.27 发版前复查）。
 test('a plan that cannot be paid from the balance never offers to top up the shortfall first', async () => {
@@ -3659,21 +3773,21 @@ test('recharge presets show credited, paid and bonus, and unchanged quotes open 
   const page = await fixture('page=account&topupBonus=1')
   try {
     await page.getByRole('tab', { name: '充值订阅', exact: true }).click()
-    const plain = page.getByRole('button', { name: '到账 $10，实付 10.00', exact: true })
-    const bonus = page.getByRole('button', { name: '到账 $20，实付 16.00，送 25%', exact: true })
+    const plain = page.getByRole('button', { name: '到账 $10，实付 ¥10.00', exact: true })
+    const bonus = page.getByRole('button', { name: '到账 $20，实付 ¥16.00，送 25%', exact: true })
     await plain.waitFor()
     await bonus.click()
     assert.equal(await bonus.getAttribute('aria-pressed'), 'true')
     const summary = page.getByTestId('account-recharge-summary')
     const breakdown = page.getByTestId('account-recharge-breakdown')
     assert.match(await flat(summary), /^本次充值 \$20 到账/)
-    assert.equal(await flat(breakdown), '实付 16.00 其中活动赠送 $4（多送 25%） 充值后余额 $30.00')
+    assert.equal(await flat(breakdown), '实付 ¥16.00 其中活动赠送 $4（多送 25%） 充值后余额 $30.00')
     await plain.click()
-    assert.equal(await flat(breakdown), '实付 10.00 充值后余额 $20.00')
+    assert.equal(await flat(breakdown), '实付 ¥10.00 充值后余额 $20.00')
     // 自定义金额一填，快捷金额就不再选中；清空又回到刚才那一档。
     await page.getByLabel('自定义金额').fill('37')
-    await breakdown.getByText('37.00', { exact: true }).waitFor()
-    assert.equal(await flat(breakdown), '实付 37.00 充值后余额 $47.00')
+    await breakdown.getByText('¥37.00', { exact: true }).waitFor()
+    assert.equal(await flat(breakdown), '实付 ¥37.00 充值后余额 $47.00')
     assert.equal(await plain.getAttribute('aria-pressed'), 'false')
     await page.getByLabel('自定义金额').fill('')
     assert.equal(await plain.getAttribute('aria-pressed'), 'true')
@@ -3684,7 +3798,7 @@ test('recharge presets show credited, paid and bonus, and unchanged quotes open 
     await page.getByText('等待支付结果', { exact: true }).waitFor()
     assert.equal(await page.getByRole('dialog', { name: '确认充值报价' }).count(), 0)
     const notice = page.getByTestId('account-payment-notice')
-    assert.match(await flat(notice), /16\.00.*到账 \$20.*支付方式 Stripe/)
+    assert.match(await flat(notice), /¥16\.00.*到账 \$20.*支付方式 支付宝/)
     assert.deepEqual(await topupPaymentAmounts(page), [20])
   } finally {
     await page.close()
@@ -3694,16 +3808,16 @@ test('recharge presets show credited, paid and bonus, and unchanged quotes open 
 test('the quote dialog asks for the current promotion instead of the one the page loaded with', async () => {
   const page = await fixture('page=account&accountTab=recharge&topupBonus=1')
   try {
-    await page.getByRole('button', { name: '到账 $20，实付 16.00，送 25%', exact: true }).click()
+    await page.getByRole('button', { name: '到账 $20，实付 ¥16.00，送 25%', exact: true }).click()
     await page.evaluate(() => window.endTopupPromotion())
     await page.getByTestId('account-recharge-submit').click()
     const quote = page.getByRole('dialog', { name: '确认充值报价' })
     await quote.getByTestId('account-recharge-quote-changed').waitFor()
-    await quote.getByText('20.00', { exact: true }).waitFor()
-    assert.match(await flat(quote), /应付金额 20\.00/)
+    await quote.getByText('¥20.00', { exact: true }).waitFor()
+    assert.match(await flat(quote), /应付金额 ¥20\.00/)
     assert.equal(await quote.getByTestId('account-recharge-quote-bonus').count(), 0)
     // 卡片也跟着这次读到的换掉，不再挂「送 25%」。
-    await page.getByRole('button', { name: '到账 $20，实付 20.00', exact: true }).waitFor()
+    await page.getByRole('button', { name: '到账 $20，实付 ¥20.00', exact: true }).waitFor()
     assert.equal(await page.getByText('送 25%', { exact: true }).count(), 0)
   } finally {
     await page.close()
@@ -3714,7 +3828,7 @@ test('the recharge page rereads offers when the customer comes back to it, at mo
   const page = await fixture('page=account&accountTab=recharge&topupBonus=1', (next) => next.clock.install())
   try {
     const reads = async () => (await calls(page)).filter((call) => call.name === 'get-topup-info').length
-    await page.getByRole('button', { name: '到账 $20，实付 16.00，送 25%', exact: true }).waitFor()
+    await page.getByRole('button', { name: '到账 $20，实付 ¥16.00，送 25%', exact: true }).waitFor()
     assert.equal(await reads(), 1)
     await page.evaluate(() => window.endTopupPromotion())
     // 分页一切过去，重读（如果要读）就在同一次提交里发出去了：等到分页选中再数。
@@ -3726,12 +3840,12 @@ test('the recharge page rereads offers when the customer comes back to it, at mo
     await open('账号安全')
     await open('充值订阅')
     assert.equal(await reads(), 1)
-    assert.equal(await page.getByRole('button', { name: '到账 $20，实付 16.00，送 25%', exact: true }).count(), 1)
+    assert.equal(await page.getByRole('button', { name: '到账 $20，实付 ¥16.00，送 25%', exact: true }).count(), 1)
 
     await page.clock.fastForward(61_000)
     await open('账号安全')
     await open('充值订阅')
-    await page.getByRole('button', { name: '到账 $20，实付 20.00', exact: true }).waitFor()
+    await page.getByRole('button', { name: '到账 $20，实付 ¥20.00', exact: true }).waitFor()
     assert.equal(await reads(), 2)
     assert.equal(await page.getByText('送 25%', { exact: true }).count(), 0)
 
@@ -3760,12 +3874,12 @@ test('a tier picked on the home activity card arrives preselected on the recharg
   const page = await fixture('page=account&accountTab=recharge&rechargeAmount=20&topupBonus=1')
   try {
     const breakdown = page.getByTestId('account-recharge-breakdown')
-    await breakdown.getByText('16.00', { exact: true }).waitFor()
+    await breakdown.getByText('¥16.00', { exact: true }).waitFor()
     // 是快捷金额里的一档：选中那一档，自定义金额空着。
     assert.equal(await page.getByLabel('自定义金额').inputValue(), '')
-    assert.equal(await flat(breakdown), '实付 16.00 其中活动赠送 $4（多送 25%） 充值后余额 $30.00')
+    assert.equal(await flat(breakdown), '实付 ¥16.00 其中活动赠送 $4（多送 25%） 充值后余额 $30.00')
     assert.equal(
-      await page.getByRole('button', { name: '到账 $20，实付 16.00，送 25%', exact: true }).getAttribute('aria-pressed'),
+      await page.getByRole('button', { name: '到账 $20，实付 ¥16.00，送 25%', exact: true }).getAttribute('aria-pressed'),
       'true',
     )
   } finally {
@@ -3778,9 +3892,9 @@ test('an amount outside the quick tiers is still quoted on the summary', async (
   const page = await fixture('page=account&accountTab=recharge&rechargeAmount=30')
   try {
     const breakdown = page.getByTestId('account-recharge-breakdown')
-    await breakdown.getByText('30.00', { exact: true }).waitFor()
+    await breakdown.getByText('¥30.00', { exact: true }).waitFor()
     assert.equal(await page.getByLabel('自定义金额').inputValue(), '30')
-    assert.equal(await flat(breakdown), '实付 30.00 充值后余额 $40.00')
+    assert.equal(await flat(breakdown), '实付 ¥30.00 充值后余额 $40.00')
   } finally {
     await page.close()
   }
@@ -3791,7 +3905,7 @@ test('a default amount below the minimum says why recharging is unavailable', as
   try {
     await page.getByText('充值金额不能低于 20，请输入整数', { exact: true }).waitFor()
     assert.equal(await page.getByTestId('account-recharge-submit').isDisabled(), true)
-    await page.getByRole('button', { name: /^到账 \$20，实付 20\.00/ }).click()
+    await page.getByRole('button', { name: /^到账 \$20，实付 ¥20\.00/ }).click()
     assert.equal(await page.getByText('充值金额不能低于 20，请输入整数', { exact: true }).count(), 0)
     assert.equal(await page.getByTestId('account-recharge-submit').isDisabled(), false)
   } finally {
@@ -3804,7 +3918,7 @@ test('a default amount below the minimum says why recharging is unavailable', as
 test('a recharge below a minimum raised since the page loaded is stopped before ordering', async () => {
   const page = await fixture('page=account&accountTab=recharge')
   try {
-    await page.getByRole('button', { name: '到账 $10，实付 10.00', exact: true }).waitFor()
+    await page.getByRole('button', { name: '到账 $10，实付 ¥10.00', exact: true }).waitFor()
     await page.evaluate(() => window.raiseTopupMinimum())
     await submitTopupDirectly(page)
     await page.getByText('充值金额不能低于 20，请输入整数', { exact: true }).first().waitFor()
@@ -3817,20 +3931,51 @@ test('a recharge below a minimum raised since the page loaded is stopped before 
   }
 })
 
+// 充值只按易支付下单、按易支付报价：Stripe 只给有 Stripe 价格的套餐结账用，摆进充值表单，客户选了它
+// 就照易支付报价、下一笔对不上的单（B30）。
+test('the recharge form offers only channels it can order through, while plans still offer Stripe', async () => {
+  const page = await fixture('page=account&accountTab=recharge&subscriptionExternal=1')
+  try {
+    const form = page.locator('.v2-recharge-form')
+    await form.getByRole('radio', { name: '支付宝', exact: true }).waitFor()
+    assert.equal(await form.getByRole('radio', { name: 'Stripe', exact: true }).count(), 0)
+    await submitTopupDirectly(page)
+    await page.getByText('等待支付结果', { exact: true }).waitFor()
+    assert.deepEqual(
+      (await calls(page)).filter((call) => call.name === 'create-topup-payment').map((call) => call.args.paymentMethod),
+      ['alipay'],
+    )
+  } finally {
+    await page.close()
+  }
+
+  // 后台只开了 Stripe：充值表单说没有可用的渠道，套餐照旧能用 Stripe 买。
+  const stripeOnly = await fixture('page=account&accountTab=recharge&subscriptionExternal=1&stripeOnly=1')
+  try {
+    await stripeOnly.getByTestId('account-recharge-no-methods').waitFor()
+    assert.equal(await stripeOnly.getByTestId('account-recharge-submit').isDisabled(), true)
+    await stripeOnly.getByRole('button', { name: '购买', exact: true }).click()
+    const purchase = stripeOnly.getByRole('dialog', { name: '购买外部订阅' })
+    await purchase.getByRole('radio', { name: 'Stripe', exact: true }).waitFor()
+  } finally {
+    await stripeOnly.close()
+  }
+})
+
 test('changing the recharge channel invalidates the previous quote', async () => {
   const page = await fixture('page=account&multiPayment=1')
   try {
     await page.getByRole('tab', { name: '充值订阅', exact: true }).click()
-    await page.getByRole('radio', { name: 'Stripe', exact: true }).check()
+    await page.getByRole('radio', { name: '支付宝', exact: true }).check()
     // 刚输入自定义金额、右侧实付尚未算完时点充值，仍由确认框兜底展示实付金额。
     await page.getByLabel('自定义金额').fill('15')
     await page.getByTestId('account-recharge-submit').click()
     const quote = page.getByRole('dialog', { name: '确认充值报价' })
     await quote.waitFor()
     await quote.getByRole('button', { name: '取消', exact: true }).click()
-    await page.getByRole('radio', { name: '支付宝', exact: true }).check()
+    await page.getByRole('radio', { name: '微信支付', exact: true }).check()
     assert.equal(await page.getByRole('dialog', { name: '确认充值报价' }).count(), 0)
-    // 支付宝最低 20：金额跟着挪到 20 那一档。
+    // 微信支付最低 20：金额跟着挪到 20 那一档。
     assert.equal(await page.getByLabel('自定义金额').inputValue(), '')
     assert.equal(await page.getByRole('button', { name: /^到账 \$20/ }).getAttribute('aria-pressed'), 'true')
   } finally {
@@ -3856,14 +4001,14 @@ const topupPaymentAmounts = async (page) =>
 test('the recharge form is locked while the price is being confirmed, so the quote and payment keep the chosen tier', async () => {
   const page = await fixture('page=account&accountTab=recharge&topupBonus=1')
   try {
-    const ten = page.getByRole('button', { name: '到账 $10，实付 10.00', exact: true })
-    const twenty = page.getByRole('button', { name: '到账 $20，实付 16.00，送 25%', exact: true })
+    const ten = page.getByRole('button', { name: '到账 $10，实付 ¥10.00', exact: true })
+    const twenty = page.getByRole('button', { name: '到账 $20，实付 ¥16.00，送 25%', exact: true })
     await ten.waitFor()
     await twenty.click()
     await holdTopupQuote(page)
     assert.equal(await ten.isDisabled(), true)
     assert.equal(await page.getByLabel('自定义金额').isDisabled(), true)
-    assert.equal(await page.getByRole('radio', { name: 'Stripe', exact: true }).isDisabled(), true)
+    assert.equal(await page.getByRole('radio', { name: '支付宝', exact: true }).isDisabled(), true)
     // 算价途中点另一档：点不动，选中的还是 20。
     await ten.click({ force: true })
     assert.equal(await twenty.getAttribute('aria-pressed'), 'true')
@@ -3882,8 +4027,8 @@ test('the recharge form is locked while the price is being confirmed, so the quo
 test('the recharge button says it is confirming the price first, and opening the payment window only once it does', async () => {
   const page = await fixture('page=account&accountTab=recharge&topupBonus=1')
   try {
-    await page.getByRole('button', { name: '到账 $10，实付 10.00', exact: true }).waitFor()
-    await page.getByRole('button', { name: '到账 $20，实付 16.00，送 25%', exact: true }).click()
+    await page.getByRole('button', { name: '到账 $10，实付 ¥10.00', exact: true }).waitFor()
+    await page.getByRole('button', { name: '到账 $20，实付 ¥16.00，送 25%', exact: true }).click()
     const submit = page.getByTestId('account-recharge-submit')
     await page.evaluate(() => window.topupQuoteHarness.holdNextPayment())
     await holdTopupQuote(page)
@@ -3900,15 +4045,52 @@ test('the recharge button says it is confirming the price first, and opening the
   }
 })
 
+// M3（接手 #2375）：关了支付窗口、还在后台确认的上一笔，结果赶在下一笔订单创建的那几秒里回来。以前这一条被吞掉：
+// 下一笔开成了，按「不是手上这一笔」扔掉；下一笔没开成，缓着的结果直接丢了。客户付了钱却看不到到账。
+async function closeSubscriptionPaymentThenHoldTopup(page) {
+  await page.getByRole('button', { name: '购买', exact: true }).click()
+  await page.getByRole('dialog', { name: '购买外部订阅' }).getByRole('button', { name: '打开支付窗口', exact: true }).click()
+  await page.getByTestId('account-payment-notice').getByText('XM-VISUAL-SUBSCRIPTION', { exact: true }).waitFor()
+  await page.getByRole('button', { name: '关闭支付窗口', exact: true }).click()
+  await page.getByText('正在确认订单 XM-VISUAL-SUBSCRIPTION 是否到账…', { exact: true }).waitFor()
+  await page.evaluate(() => window.topupQuoteHarness.holdNextPayment())
+  await submitTopupDirectly(page)
+  await page.waitForFunction(() => JSON.parse(document.documentElement.dataset.calls ?? '[]').some((call) => call.name === 'create-topup-payment'))
+  await page.evaluate(() => window.emitPaymentWindowTerminal({ status: 'success', tradeNo: 'XM-VISUAL-SUBSCRIPTION' }))
+  await page.evaluate(() => window.topupQuoteHarness.releasePayment())
+}
+
+test('a closed order confirmed while the next order is being opened still reports its result', async () => {
+  const page = await fixture('page=account&accountTab=recharge&subscriptionExternal=1')
+  try {
+    await closeSubscriptionPaymentThenHoldTopup(page)
+    await page.getByText('等待支付结果', { exact: true }).waitFor()
+    await page.getByText('订单 XM-VISUAL-SUBSCRIPTION 已付款，外部订阅已开通。', { exact: true }).waitFor()
+  } finally {
+    await page.close()
+  }
+})
+
+test('a closed order confirmed while the next order fails to open still reports its result', async () => {
+  const page = await fixture('page=account&accountTab=recharge&subscriptionExternal=1&fail=topupPayment')
+  try {
+    await closeSubscriptionPaymentThenHoldTopup(page)
+    await page.getByText('订单 XM-VISUAL-SUBSCRIPTION 已付款，外部订阅已开通。', { exact: true }).waitFor()
+    assert.equal(await page.getByText('等待支付结果', { exact: true }).count(), 0)
+  } finally {
+    await page.close()
+  }
+})
+
 test('a tier picked on the home activity card while the price is being confirmed drops the stale quote', async () => {
   const page = await fixture('page=account&accountTab=recharge&topupBonus=1')
   try {
-    await page.getByRole('button', { name: '到账 $10，实付 10.00', exact: true }).waitFor()
-    await page.getByRole('button', { name: '到账 $20，实付 16.00，送 25%', exact: true }).click()
+    await page.getByRole('button', { name: '到账 $10，实付 ¥10.00', exact: true }).waitFor()
+    await page.getByRole('button', { name: '到账 $20，实付 ¥16.00，送 25%', exact: true }).click()
     await holdTopupQuote(page)
     // 停在充值页时从首页活动卡片又点了 10 那一档。
     await page.evaluate(() => window.pickRechargeTier(10))
-    await page.getByRole('button', { name: '到账 $10，实付 10.00', exact: true, pressed: true }).waitFor()
+    await page.getByRole('button', { name: '到账 $10，实付 ¥10.00', exact: true, pressed: true }).waitFor()
 
     // 按 20 问回来的那次不认：不弹确认框、也不按 20 下单，按钮回到「充值」。
     await page.evaluate(() => window.topupQuoteHarness.release())
@@ -3921,6 +4103,60 @@ test('a tier picked on the home activity card while the price is being confirmed
     await page.getByText('等待支付结果', { exact: true }).waitFor()
     assert.equal(await page.getByRole('dialog', { name: '确认充值报价' }).count(), 0)
     assert.deepEqual(await topupPaymentAmounts(page), [10])
+  } finally {
+    await page.close()
+  }
+})
+
+// B31「充值下单锁框」（yoyo 12-15「全部按照推荐」）：报价框里点了「打开支付窗口」，订单就在后台创建了；
+// 这几秒里关掉框，订单照样建好、支付窗口照样弹出来。所以取消、关闭和 Esc 都先锁住，框里说清楚。
+test('the quote dialog cannot be dismissed while its order is being created', async () => {
+  const page = await fixture('page=account&accountTab=recharge&topupBonus=1')
+  try {
+    await page.getByRole('button', { name: '到账 $20，实付 ¥16.00，送 25%', exact: true }).click()
+    await page.evaluate(() => window.endTopupPromotion())
+    await page.getByTestId('account-recharge-submit').click()
+    const quote = page.getByRole('dialog', { name: '确认充值报价' })
+    await quote.getByTestId('account-recharge-quote-changed').waitFor()
+    const committing = quote.getByText('正在创建订单，已提交的订单无法在此撤回。', { exact: true })
+    assert.equal(await committing.count(), 0)
+    assert.equal(await quote.getByRole('button', { name: '取消', exact: true }).isDisabled(), false)
+
+    await page.evaluate(() => window.topupQuoteHarness.holdNextPayment())
+    await quote.getByRole('button', { name: '打开支付窗口', exact: true }).click()
+    await committing.waitFor()
+    assert.equal(await quote.getByRole('button', { name: '取消', exact: true }).isDisabled(), true)
+    assert.equal(await quote.getByRole('button', { name: '关闭', exact: true }).isDisabled(), true)
+    await page.keyboard.press('Escape')
+    assert.equal(await quote.count(), 1)
+
+    await page.evaluate(() => window.topupQuoteHarness.releasePayment())
+    await page.getByText('等待支付结果', { exact: true }).waitFor()
+    await quote.waitFor({ state: 'detached' })
+    assert.deepEqual(await topupPaymentAmounts(page), [20])
+  } finally {
+    await page.close()
+  }
+})
+
+test('the plan purchase dialog says a submitted order cannot be withdrawn while it is placed', async () => {
+  const page = await fixture('page=account&accountTab=recharge&subscriptionExternal=1')
+  try {
+    await page.getByRole('button', { name: '购买', exact: true }).click()
+    const purchase = page.getByRole('dialog', { name: '购买外部订阅' })
+    const submitting = purchase.getByText('正在提交，已提交的订单无法在此撤回。', { exact: true })
+    await purchase.getByRole('button', { name: '打开支付窗口', exact: true }).waitFor()
+    assert.equal(await submitting.count(), 0)
+
+    await page.evaluate(() => window.topupQuoteHarness.holdNextPayment())
+    await purchase.getByRole('button', { name: '打开支付窗口', exact: true }).click()
+    await submitting.waitFor()
+    assert.equal(await purchase.getByRole('button', { name: '取消', exact: true }).isDisabled(), true)
+    assert.equal(await purchase.getByRole('button', { name: '关闭', exact: true }).isDisabled(), true)
+
+    await page.evaluate(() => window.topupQuoteHarness.releasePayment())
+    await page.getByTestId('account-payment-notice').getByText('XM-VISUAL-SUBSCRIPTION', { exact: true }).waitFor()
+    await purchase.waitFor({ state: 'detached' })
   } finally {
     await page.close()
   }
@@ -3957,7 +4193,7 @@ test('each recharge dialog opens without the error left by the previous one', as
 test('a price check that fails while the redeem dialog is open stays out of that dialog', async () => {
   const page = await fixture('page=account&accountTab=recharge')
   try {
-    await page.getByRole('button', { name: '到账 $10，实付 10.00', exact: true }).waitFor()
+    await page.getByRole('button', { name: '到账 $10，实付 ¥10.00', exact: true }).waitFor()
     await holdTopupQuote(page)
     await page.getByTestId('account-recharge-redeem-open').click()
     const redeem = page.getByRole('dialog', { name: '兑换充值码' })
