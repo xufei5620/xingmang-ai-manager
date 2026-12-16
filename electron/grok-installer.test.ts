@@ -7,6 +7,8 @@ import {
   buildGrokArtifactUrls,
   cleanupDownloadedGrokBinary,
   downloadLatestGrokBinary,
+  grokDownloadFailedMessage,
+  GrokDownloadFailedError,
   grokWindowsArchitecture,
   GrokRollbackError,
   installDownloadedGrokBinary,
@@ -32,6 +34,17 @@ function responseWithUrl(body: BodyInit | null, init: ResponseInit, url: string)
   const response = new Response(body, init)
   Object.defineProperty(response, 'url', { value: url })
   return response
+}
+
+/**
+ * 复查第 3 块 G1：下不下来时客户看到的是那一句白话，各地址的原话放在 detail 里（装工具那一侧记进日志）。
+ * 返回 detail，原话怎么写照旧在这里核。
+ */
+async function downloadFailureDetail(work: Promise<unknown>): Promise<string> {
+  const failure = await work.then(() => null, (error: unknown) => error)
+  if (!(failure instanceof GrokDownloadFailedError)) throw new Error(`expected a GrokDownloadFailedError, got ${String(failure)}`)
+  expect(failure.message).toBe(grokDownloadFailedMessage)
+  return failure.detail
 }
 
 async function fakeVerification(_provider: string, filePath: string): Promise<VerifiedNativeCliFile> {
@@ -196,8 +209,8 @@ describe('Grok signed binary installer', () => {
     it('stops after the first download when the signature is valid but from another publisher', async () => {
       const f = xaiSetup()
       f.verifyBinary.mockRejectedValue(new NativeCliPublisherMismatchError())
-      await expect(downloadLatestGrokBinary(f.options))
-        .rejects.toThrow('Grok 官方二进制下载或签名校验失败：x.ai：原生 CLI 数字签名发布者与官方发布者不一致')
+      expect(await downloadFailureDetail(downloadLatestGrokBinary(f.options)))
+        .toBe('Grok 官方二进制下载或签名校验失败：x.ai：原生 CLI 数字签名发布者与官方发布者不一致')
       expect(f.requested).toEqual(['https://x.ai/cli/stable', 'https://x.ai/cli/grok-1.0.62-windows-x86_64.exe'])
       expect(f.verifyBinary).toHaveBeenCalledTimes(1)
     })
@@ -258,8 +271,8 @@ describe('Grok signed binary installer', () => {
     it('still rejects a named version whose file fails the xAI signature check on every address', async () => {
       const f = stableDownSetup()
       f.verifyBinary.mockRejectedValue(new Error('原生 CLI 没有有效的 Authenticode 签名'))
-      await expect(downloadLatestGrokBinary({ ...f.options, version: '1.0.46' }))
-        .rejects.toThrow('Grok 官方二进制下载或签名校验失败')
+      expect(await downloadFailureDetail(downloadLatestGrokBinary({ ...f.options, version: '1.0.46' })))
+        .toMatch(/^Grok 官方二进制下载或签名校验失败：/)
       expect(f.verifyBinary).toHaveBeenCalledTimes(4)
       expect(fs.existsSync(f.directory)).toBe(false)
     })
@@ -267,10 +280,10 @@ describe('Grok signed binary installer', () => {
     it.each([
       ['no version is named', undefined],
       ['the latest is asked for', 'latest'],
-    ])('fails as before when %s, without downloading anything', async (_label, version) => {
+    ])('fails with the plain sentence when %s, keeping the version lookup failure for the log, without downloading anything', async (_label, version) => {
       const f = stableDownSetup()
-      await expect(downloadLatestGrokBinary({ ...f.options, ...(version ? { version } : {}) }))
-        .rejects.toThrow('Grok 官方版本查询失败')
+      expect(await downloadFailureDetail(downloadLatestGrokBinary({ ...f.options, ...(version ? { version } : {}) })))
+        .toMatch(/^Grok 官方版本查询失败：/)
       expect(f.requested).toEqual(stableUrls)
       expect(f.unavailable).toEqual([])
     })
@@ -450,8 +463,8 @@ describe('Grok signed binary installer', () => {
     it('reports a download that keeps going quiet as a timeout, as before', async () => {
       const f = setup(() => binaryResponse(new ReadableStream<Uint8Array>({ pull: () => new Promise<void>(() => undefined) })))
 
-      await expect(downloadLatestGrokBinary(f.options))
-        .rejects.toThrow('Grok 官方二进制下载或签名校验失败：x.ai：连接或下载超时')
+      expect(await downloadFailureDetail(downloadLatestGrokBinary(f.options)))
+        .toMatch(/^Grok 官方二进制下载或签名校验失败：x\.ai：连接或下载超时/)
     })
 
     it('stops without trying the next address when the customer cancels while waiting to resume', async () => {
@@ -538,8 +551,8 @@ describe('Grok signed binary installer', () => {
       const f = slowSetup(server, 2 * 1024 * 1024, 32 * 1024)
       const startedAt = Date.now()
 
-      await expect(server.drive(downloadLatestGrokBinary(f.options)))
-        .rejects.toThrow(/^Grok 官方二进制下载或签名校验失败：x\.ai：下载超时；/)
+      expect(await downloadFailureDetail(server.drive(downloadLatestGrokBinary(f.options))))
+        .toMatch(/^Grok 官方二进制下载或签名校验失败：x\.ai：下载超时；/)
 
       const elapsed = Date.now() - startedAt
       expect(elapsed).toBeGreaterThanOrEqual(downloadCeilingMs)

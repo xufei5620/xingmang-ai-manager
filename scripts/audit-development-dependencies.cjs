@@ -115,6 +115,10 @@ function readAndValidatePackageLock() {
 // 换成不带 glob 的 2.2.8（同样是 (路径, 选项, 回调) 的接口）。rimraf 那条要写成嵌套的
 // "temp": { "rimraf": … }：按版本写的 "rimraf@~2.6.2" 在重算锁文件时不生效，或让 npm ls 报 invalid。
 
+// GHSA-rfgr-cjwv-66j6（semver 范围解析 ReDoS，>=7.0.0 <7.8.6、<5.7.3）没有放行：electron-updater、
+// app-builder-lib 都钉 ~7.7.3，7.7.x 没有修好的版本，overrides 按版本写 "semver@~7.7.3": "7.8.6"；
+// 别改成全局 "semver"，那会把 tiny-async-pool 要的 ^5.5.0 也换成 7。等这两家放开到 7.8 再删这条。
+
 // GHSA-fc5q-39xc-vjpf（picomatch）不再放行：GitHub 2026-11-18 撤回了这条公告，
 // picomatch 维护者在 micromatch/picomatch#235 说 glob 本来就是正则、不收不可信的规则
 // 就不是漏洞；npm audit 从此不再报它。picomatch 没发新版，树里还是 4.0.5。
