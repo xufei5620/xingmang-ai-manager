@@ -19,7 +19,7 @@
 - `window-presentation.ts` — 窗口外观与对用户的几句话：Windows/Linux 标题栏覆盖层高度与配色（legacy 36 高 vs v4 并进 44 高顶栏，`platform/renderer-v2.ts` 切到 v4）、启动失败的中文兜底句、资源右键菜单失败弹框、各平台窗口图标文件名
 - `window-recovery.ts` — 窗口停在已拔掉的显示器上时挪回主屏居中（最大化的先还原再挪再最大化）；只在马上要显示时调，对隐藏窗口 `unmaximize()` 在 Windows 上会把它顺手显示出来；拔屏或改缩放后窗口比所在那块屏的工作区还大、又有一截露在所有工作区外面时，按工作区收小挪进来（`fitOversizedWindow`，不小于窗口最小尺寸，跨两块屏摆的、最大化的不动）
 - `window-responsiveness.ts` — 页面卡死时弹「等待 / 重新加载」，页面自己缓过来就把弹框收回且绝不重载
-- `renderer-crash-recovery.ts` — 页面进程被回收或崩溃后：一分钟内前两次自动重载，第三次改为问用户（画布窗口不问、停在空白等用户重开）；主窗口与 `canvas-window.ts` 共用
+- `renderer-crash-recovery.ts` — 页面进程被回收或崩溃后：一分钟内前两次自动重载，第三次改为问用户（画布窗口不问、停在空白等用户重开）；主窗口与 `canvas-window.ts` 共用。一分钟里第一次自动重载带上退出原因（`reload(restore)`），主窗口据此在地址上加 `recovered=<原因>`，界面回到中断前那一页并提示「界面已自动恢复」；第二次、询问框里点的、重新打开窗口补的照旧回首页
 - `renderer-release.ts` — 主窗口缩在托盘里满 10 分钟就关掉界面进程省内存（`forcefullyCrashRenderer`，窗口本身留着），点托盘或别的入口叫出来时按原地址重新加载。界面没报告过忙闲（legacy 回滚版）、报告手上有事（聊天在生成、视频在做、工具在装、开着对话框）、主进程在退出 / 装东西 / 付款窗口开着时都不关；关着和重新加载那一会儿，托盘、系统通知、深链要的跳页先存着，新界面第一次报告时再发（`platform/renderer-delivery-bridge.ts` 给 platform 那边的「打开某页」用同一条路）。那一声「界面进程没了」由 `main.ts` 的崩溃处理认出来不当崩溃
 - `released-renderer-watch.ts` — 界面关着时替它做两件后台事：每 10 分钟读一次余额（托盘、余额与花费提醒照旧），看缓存的公告，有界面没见过的新公告或者有充值活动（每天一次）就把界面叫醒，让它照旧弹公告
 - `balance-alerts.ts` / `spend-spike.ts` — 「余额低于 5 美元」和「花费突然变多」两个系统通知（原来在界面里，搬到主进程界面关着也照常提醒）：每次读回余额都过一遍，花费突增掉够了再读一次用量核账；同一账号 6 小时内只提醒一次的记录写在 userData 的 `spend-spike-notified.json`
@@ -107,7 +107,7 @@
 ## 更新与发布
 - `updater.ts` — **星芒自身更新的服务层**（包 electron-updater）：更新快照状态机（按检查/下载/安装哪一步失败说话）、强制最低版本与放量/撤回闸门、回退下限版本、下载前磁盘预检与停滞看门狗、改直连重试、失败原因中文化、Linux deb 交系统安装器；`UpdateSnapshot` 经 `ipc-contract.ts` 进渲染层，所以这里不许依赖 node:fs（T9）
 - `windows-update-handoff.ts` — Windows 正式版安装更新时的交接（审查总表 S01）：不再走 electron-updater 的 `quitAndInstall`，由系统 PowerShell 以普通权限跑 `resources\\update-handoff\\verified-install.ps1 -Relaunch`（不 detached：CI 上 detached 起的 PowerShell 不跑脚本就以 0 退出；`runHiddenWindowsProcess` 隐藏窗口起、等它退出），脚本自己请 Windows 以管理员身份再起一份自己（授权窗口点「否」退出 1223；不用 electron-builder 带的 `resources\\elevate.exe`，它丢引号、参数长了不启动）（源文件 `build/update-handoff/`，`win.extraResources` 打包，`verify-packaged-hardening.cjs` 核对与仓库一致），把下载时核对用的 SHA-512 交过去，由脚本自己复制、核对、执行；本模块只拼命令（每个值单独一个参数，I1）、按交接编号读脚本写在 Windows Temp 下的状态（只当提示）、记下这次交接供下次打开时认出「安装程序报了失败」。脚本真跑一遍在 Windows 打包作业的 `e2e/windows-update-handoff-smoke.mjs`
-- `update-package-signature.ts` — Windows 安装包没有 Authenticode，`latest.yml` 又和安装包同桶，拿到桶上传凭据就能连 SHA-512 一起换；所以每个清单条目再带发布者 Ed25519 签名（版本号也进签名，防旧包冒充新版），公钥钉在本文件、私钥只在 GitHub `release` 环境；发布脚本按两个标记读这张公钥表。只在未签名通道的 Windows 上启用（Linux deb 清单还没签）
+- `update-package-signature.ts` — Windows 安装包没有 Authenticode，`latest.yml` 又和安装包同桶，拿到桶上传凭据就能连 SHA-512 一起换；所以每个清单条目再带发布者 Ed25519 签名（版本号也进签名，防旧包冒充新版），公钥钉在本文件、私钥只在 GitHub `release` 环境；发布脚本按两个标记读这张公钥表。只在未签名通道的 Windows 和 Linux 上启用。0.2.27 起两套包同钥同名，客户端只认签着本包那一站（`package-site.ts`）的分站签名 `xingmangSiteSignature`；老格式 `xingmangSignature` 发布时照签，只给 0.2.26 及更早的客户端用
 - `update-signature.ts` — Windows 上替换 electron-updater 的签名校验：用固定路径的 PowerShell（I14）和 `trustedCommandEnvironment`（I2）严格比对 Authenticode 发布者 DN，只靠 CN 对上时记警告；`main.ts` 只在 win32 安装
 - `update-package-digest.ts` — 下载完的更新包重算 SHA-512 与清单比对（base64 / hex 都认），同一个文件描述符读完、限大小；任何没法比对的情况都抛错，绝不把没验过的当成验过
 - `update-feed-route.ts` — 更新源的线路：标准 Windows 正式版在账号走直连线路时改用直连镜像（同一批文件、同一份撤回清单），自定义源与通道不动，不从账号 URL 派生、不带凭据；配置文件读取限大小

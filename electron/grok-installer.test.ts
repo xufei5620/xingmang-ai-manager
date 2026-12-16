@@ -7,6 +7,8 @@ import {
   buildGrokArtifactUrls,
   cleanupDownloadedGrokBinary,
   downloadLatestGrokBinary,
+  grokDownloadFailedMessage,
+  GrokDownloadFailedError,
   grokWindowsArchitecture,
   GrokRollbackError,
   installDownloadedGrokBinary,
@@ -15,6 +17,8 @@ import {
   type DownloadedGrokBinary,
 } from './grok-installer'
 import { desktopPackageBucketOrigin } from './desktop-package-bucket'
+import { downloadCeilingMs } from './download-retry'
+import { createSlowPackageServer, slowChunkEveryMs, type SlowPackageServer } from './slow-download.test-support'
 import type { GrokVersionFetch } from './grok-update'
 import { NativeCliPublisherMismatchError, type VerifiedNativeCliFile } from './trusted-native-cli'
 
@@ -30,6 +34,17 @@ function responseWithUrl(body: BodyInit | null, init: ResponseInit, url: string)
   const response = new Response(body, init)
   Object.defineProperty(response, 'url', { value: url })
   return response
+}
+
+/**
+ * 复查第 3 块 G1：下不下来时客户看到的是那一句白话，各地址的原话放在 detail 里（装工具那一侧记进日志）。
+ * 返回 detail，原话怎么写照旧在这里核。
+ */
+async function downloadFailureDetail(work: Promise<unknown>): Promise<string> {
+  const failure = await work.then(() => null, (error: unknown) => error)
+  if (!(failure instanceof GrokDownloadFailedError)) throw new Error(`expected a GrokDownloadFailedError, got ${String(failure)}`)
+  expect(failure.message).toBe(grokDownloadFailedMessage)
+  return failure.detail
 }
 
 async function fakeVerification(_provider: string, filePath: string): Promise<VerifiedNativeCliFile> {
@@ -194,8 +209,8 @@ describe('Grok signed binary installer', () => {
     it('stops after the first download when the signature is valid but from another publisher', async () => {
       const f = xaiSetup()
       f.verifyBinary.mockRejectedValue(new NativeCliPublisherMismatchError())
-      await expect(downloadLatestGrokBinary(f.options))
-        .rejects.toThrow('Grok 官方二进制下载或签名校验失败：x.ai：原生 CLI 数字签名发布者与官方发布者不一致')
+      expect(await downloadFailureDetail(downloadLatestGrokBinary(f.options)))
+        .toBe('Grok 官方二进制下载或签名校验失败：x.ai：原生 CLI 数字签名发布者与官方发布者不一致')
       expect(f.requested).toEqual(['https://x.ai/cli/stable', 'https://x.ai/cli/grok-1.0.62-windows-x86_64.exe'])
       expect(f.verifyBinary).toHaveBeenCalledTimes(1)
     })
@@ -256,8 +271,8 @@ describe('Grok signed binary installer', () => {
     it('still rejects a named version whose file fails the xAI signature check on every address', async () => {
       const f = stableDownSetup()
       f.verifyBinary.mockRejectedValue(new Error('原生 CLI 没有有效的 Authenticode 签名'))
-      await expect(downloadLatestGrokBinary({ ...f.options, version: '1.0.46' }))
-        .rejects.toThrow('Grok 官方二进制下载或签名校验失败')
+      expect(await downloadFailureDetail(downloadLatestGrokBinary({ ...f.options, version: '1.0.46' })))
+        .toMatch(/^Grok 官方二进制下载或签名校验失败：/)
       expect(f.verifyBinary).toHaveBeenCalledTimes(4)
       expect(fs.existsSync(f.directory)).toBe(false)
     })
@@ -265,10 +280,10 @@ describe('Grok signed binary installer', () => {
     it.each([
       ['no version is named', undefined],
       ['the latest is asked for', 'latest'],
-    ])('fails as before when %s, without downloading anything', async (_label, version) => {
+    ])('fails with the plain sentence when %s, keeping the version lookup failure for the log, without downloading anything', async (_label, version) => {
       const f = stableDownSetup()
-      await expect(downloadLatestGrokBinary({ ...f.options, ...(version ? { version } : {}) }))
-        .rejects.toThrow('Grok 官方版本查询失败')
+      expect(await downloadFailureDetail(downloadLatestGrokBinary({ ...f.options, ...(version ? { version } : {}) })))
+        .toMatch(/^Grok 官方版本查询失败：/)
       expect(f.requested).toEqual(stableUrls)
       expect(f.unavailable).toEqual([])
     })
@@ -448,8 +463,8 @@ describe('Grok signed binary installer', () => {
     it('reports a download that keeps going quiet as a timeout, as before', async () => {
       const f = setup(() => binaryResponse(new ReadableStream<Uint8Array>({ pull: () => new Promise<void>(() => undefined) })))
 
-      await expect(downloadLatestGrokBinary(f.options))
-        .rejects.toThrow('Grok 官方二进制下载或签名校验失败：x.ai：连接或下载超时')
+      expect(await downloadFailureDetail(downloadLatestGrokBinary(f.options)))
+        .toMatch(/^Grok 官方二进制下载或签名校验失败：x\.ai：连接或下载超时/)
     })
 
     it('stops without trying the next address when the customer cancels while waiting to resume', async () => {
@@ -472,6 +487,80 @@ describe('Grok signed binary installer', () => {
 
       expect(failure).toBe(reason)
       expect(f.requests.map((request) => request.url)).toEqual([firstUrl])
+    })
+  })
+
+  // 复查第 3 块 G2：以前从 xAI 下只有「20 秒没响应、45 秒没数据」和续传次数，网很慢但一直有数据时会一直下。
+  // 现在跟 Node.js、Git、Python 一样，3 分钟没进展才停，每个地址 30 分钟兜底。
+  describe('when the xAI download is slow', () => {
+    const firstUrl = 'https://x.ai/cli/grok-1.0.62-windows-x86_64.exe'
+
+    afterEach(() => {
+      vi.useRealTimers()
+    })
+
+    // Every chunk moves the percent on (each is over 1% of the file), so the customer-facing
+    // progress callback fires once per chunk and the driver can tell when it is safe to move the clock.
+    function slowSetup(server: SlowPackageServer, size: number, chunkBytes: number) {
+      const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-grok-slow-'))
+      temporaryDirectories.push(directory)
+      const requested: string[] = []
+      const fetchImpl = vi.fn<GrokVersionFetch>(async (input) => {
+        const url = String(input)
+        if (url === 'https://x.ai/cli/stable') return new Response('1.0.62\n', { status: 200, headers: { 'Content-Type': 'text/plain' } })
+        requested.push(url)
+        if (url !== firstUrl) return new Response('missing', { status: 404, headers: { 'Content-Type': 'text/plain' } })
+        const slow = server.respond(url, size, 0x5b, chunkBytes)
+        const response = new Response(slow.body, {
+          status: 200,
+          headers: { 'Content-Type': 'application/octet-stream', 'Content-Length': String(size) },
+        })
+        Object.defineProperty(response, 'url', { value: url })
+        return response
+      })
+      return {
+        requested,
+        options: {
+          fetchImpl,
+          architecture: 'x64' as const,
+          createTemporaryDirectory: async () => directory,
+          verifyBinary: fakeVerification,
+          onProgress: () => server.reported(),
+        },
+      }
+    }
+
+    it('finishes a slow but steady download that takes longer than the three-minute stall window', async () => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date', 'performance'] })
+      const server = createSlowPackageServer()
+      // 8 chunks of 128 KiB, one every 40 seconds: over five minutes.
+      const f = slowSetup(server, 1024 * 1024, 128 * 1024)
+      const startedAt = Date.now()
+
+      const result = await server.drive(downloadLatestGrokBinary(f.options))
+
+      expect(Date.now() - startedAt).toBeGreaterThan(3 * 60_000)
+      expect(result).toMatchObject({ sourceUrl: firstUrl, size: 1024 * 1024 })
+      expect(f.requested).toEqual([firstUrl])
+    })
+
+    it('gives up on an address at the ceiling and moves on, instead of trickling forever', async () => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date', 'performance'] })
+      const server = createSlowPackageServer()
+      // 64 chunks of 32 KiB, one every 40 seconds, would take about 43 minutes.
+      const f = slowSetup(server, 2 * 1024 * 1024, 32 * 1024)
+      const startedAt = Date.now()
+
+      expect(await downloadFailureDetail(server.drive(downloadLatestGrokBinary(f.options))))
+        .toMatch(/^Grok 官方二进制下载或签名校验失败：x\.ai：下载超时；/)
+
+      const elapsed = Date.now() - startedAt
+      expect(elapsed).toBeGreaterThanOrEqual(downloadCeilingMs)
+      expect(elapsed).toBeLessThan(downloadCeilingMs + slowChunkEveryMs)
+      expect(server.downloads).toHaveLength(1)
+      expect(server.downloads[0].reported).toBeGreaterThan(0)
+      expect(f.requested[0]).toBe(firstUrl)
+      expect(f.requested.length).toBeGreaterThan(1)
     })
   })
 

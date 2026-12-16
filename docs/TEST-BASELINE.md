@@ -63,6 +63,9 @@ after 18 minutes.`，前面的用例全过。那是机器慢（#873 那三次，
 `XINGMANG_TEST_SHARD` 的分母跟着改、`quality.yml` 的矩阵多派发一片，不是调大上限，也不是重跑了事。
 Linux 的 `linux-renderer-v2-browser` 也是这样拆的（`test:v2:browser:fixture:linux:N`，按 Linux 上的实测耗时分文件），
 它没有单设步骤上限，作业上限 30 分钟；逼近了同样多加一份。
+`renderer-v2-e2e-N` 两片同理（步骤上限 10 分钟，2026-12-15 从一片拆成两片）：`e2e/v2-business.test.mjs`
+按 `XINGMANG_TEST_SHARD` 把用例轮流发给各片，`v2-local-avatar` 整个放在第 2 片；逼近 10 分钟就加
+`test:v2:browser:e2e:3`、分母改成 3、矩阵多派发一片，`scripts/ci-workflow-config.test.cjs` 会核对各片加起来正好是整份。
 
 ### 顺带纠正一条流传已久的说法：CI 上的 Defender 与此无关
 
@@ -358,6 +361,14 @@ click stall evidence, taken 7004ms after the click started (each probe waits at 
 - 修法：改成 `await expect(…locator('li')).toHaveCount(3)`，Playwright 自己等正文画出三行（默认最多 5 秒）；没加固定等待，没调超时。产品代码不动：正文比标题晚一拍是 R9 有意的取舍，框一打开就先读着，客户那边多半看不出来。
 - 写法：断言公告、协议这类走 `MarkdownView` 的正文，别拿标题出来当正文也好了；用会自己等的 `expect(…).toHaveCount` / `toHaveText`，或先 `waitFor` 正文里的某个元素，别用一次性的 `count()`、`allTextContents()` 去数。
 
+## 窄条图标的提示量到在窄条里面：提示还在往右滑（2026-12-16）
+
+`src/renderer-v2/testing/app-check.mjs`「a rail icon names itself beside the rail, so moving down to the next icon clicks that icon」把鼠标放到窄条「首页」上，等提示出来、`toBeVisible` 过了就量提示的左边，要它不压在窄条上。提示停下来的位置是图标右边加 10，左边 62、窄条右边 60。可它是滑进来的：`components.css` 里 `.xm-tooltip-panel[data-placement='right']` 打开时从 `translateX(-4px) scale(.97)` 过渡到原位，150 毫秒（缩放以左边中点为原点，左边只跟着平移动）。`toBeVisible` 只看有没有尺寸、`visibility` 是不是 hidden，透明度 0 也算看得见，所以它过的那一刻过渡多半还在跑；容器里量的时候已经跑了约 50 毫秒，离停下只差半个像素。慢 runner 上头一帧动画还没画出来就量了，量到的正是起点 62 − 4 = 58（指纹：`the tip sits beside the rail (58 / 60)`；12-15 在 #2476、#2495 的 windows-test (renderer-v2-browser-1) 各一次，同一次运行里其余几片都绿）。
+
+- 现场：临时给打开的提示加一条 `transition-delay: 1s`（`page.addStyleTag`），把过渡按在起点上，旧写法连跑 3 次都红在 `58 / 60`，跟 CI 一字不差；把整页 CPU 拖慢 20 倍反倒复现不了，因为别的步骤也跟着慢，量的时候过渡早跑完了。
+- 修法：量之前在同一个 `evaluate` 里等这个元素自己的过渡都跑完（`Promise.all(element.getAnimations().map((animation) => animation.finished))`），量到的就是停下来的位置。按住过渡 1 秒时新写法连跑 3 次都绿；没加固定等待，没调超时，产品代码不动。
+- 写法：弹层、提示、菜单这类带进场过渡的，用例要量它的位置或读它的 `transform`、`opacity`，先等它自己的 `getAnimations()` 都 `finished` 再量；`toBeVisible` 不等过渡。
+
 ## 随机输入测试红了：是真问题，不是偶发红（2026-11-17）
 
 `fast-check` 写的随机输入测试（各测试文件末尾 `… with random inputs` 那几节：打码、外链白名单、会话编号、换线路改配置、粘贴密钥整理、PowerShell 单引号和通配符转义）每次跑用不同的随机种子，同一条这次绿、下次红是可能的。红的那次是库碰巧造出了一个打破规矩的输入，**代码真有这个缺口**：不按「重跑就过」放过，也不许把生成器改窄躲过去。
@@ -393,6 +404,7 @@ click stall evidence, taken 7004ms after the click started (each probe waits at 
 这两种跟 PR 的改动无关，但照记账规矩第 6 条一样要记：同一步两周内第二次，就该查缓存或重试是不是坏了。
 
 - **Linux 作业的「Install Chromium's system libraries」**，报 `apt could not install Chromium's system libraries after 3 bounded attempts`（沿用 10-26、11-20）。两种原因都见过：那台 runner 下包只有几十 KB/s；那台 runner 的 apt 没刷到 Ubuntu 的源（`E: Unable to locate package …`）。#1448 起这些 .deb 存在 Actions 缓存里，日志里看四句就知道缓存起没起作用：`Cache restored from key: chromium-apt-…`、`Seeded apt's download folder with N of M cached .deb files`、apt 自己的 `Need to get …`、`Kept N .deb files`（缓存键和 `Seeded…`、`Kept…` 两句 12-01 对过 `quality.yml` 和 `scripts/ci-install-chromium-deps.sh`，还在）。没命中多半是 runner 镜像或 Playwright 刚升级、main 还没存上新的一份：只有推到 main 的那一轮 linux-test 才存，PR 只读。脚本三次尝试各限 360、240、180 秒。
+  第三种已经修掉（12-15）：`E: Failed to fetch https://packages.microsoft.com/ubuntu/26.04/prod/dists/resolute/InRelease  403  Forbidden` 加 `… is no longer signed`，三次一样（#2354 run 48810085600、#2472 run 49558631745）。Ubuntu 的源都通，是镜像自带的微软源在部分出口回 403，apt 只要一个源取不下来就整个退出。现在开装前 `scripts/ci-apt-set-aside-microsoft-sources.sh` 先把它挪进 `/etc/apt/ci-set-aside-sources`，日志里有一句 `Set aside N apt source file(s) …`；三份工作流里像客户那样装 deb 的那一步也是。再见到微软源的报错，先看这句在不在。
 - **`linux-package` 打包那一步**，报 `Response code 504 (Gateway Time-out) for https://github.com/electron/electron/releases/download/…/electron-…-linux-<arch>.zip`（沿用 11-09，#1587 两个架构各一次）。electron-builder 从 GitHub 下 Electron 的压缩包没下到，还没碰到改动的代码。
 
 ### 记账以前修掉的：指纹 → 修在哪
@@ -422,7 +434,7 @@ Playwright 的 `ElectronApplication.evaluate` 报这句（V8 原话 `Promise was
 
 - 根因（沿用 10-08，当时查过 V8 源码、在容器里复现过）：V8 15.1 及以前，调试口对「等这个 promise」只挂弱引用；主进程正在跑启动的 JS 时来一次垃圾回收，就把它收走了。函数体其实跑了，丢的只是回答。跟 Defender、跟「主进程卡死」都无关。
 - 两种扛法都在 `e2e/fixture-readiness.mjs`（12-01 对过代码）：`mainProcessCallInOwnTask` 另起一轮任务跑函数体，是根治，`realm-account-smoke`、`canvas-kernel-smoke`、`verify-app` 在用；`replayCollectedPromise` 是丢了重放，`electron-ci-smoke`、`onboarding-smoke`、`renderer-v2-native`、`renderer-v2-native-close-race` 在用。
-- 仓库现在的 Electron 45.4.1 带的是 V8 15.6（12-01 验：`ELECTRON_RUN_AS_NODE=1` 下读 `process.versions.v8`）。照当时的结论，15.2 起改成了强引用，这个红应该不会再有。**这一句是推测**，12-01 没有重新去撞它。再见到就不是老原因，重新查，不要加重放次数。
+- 仓库现在的 Electron 45.7.0 带的是 V8 15.6（`ELECTRON_RUN_AS_NODE=1` 下读 `process.versions.v8`；45.4.1 时 12-01 验过一次，升到 45.7.0 后 12-16 再验，还是 15.6）。照当时的结论，15.2 起改成了强引用，这个红应该不会再有。**这一句是推测**，12-01 没有重新去撞它。再见到就不是老原因，重新查，不要加重放次数。
 
 ### 红过一次、没查清的一条
 

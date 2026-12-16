@@ -384,6 +384,27 @@ describe('createCodexDesktopStartupRouteCoordinator', () => {
     await expect(proxied.coordinator.prepare(context)).resolves.toEqual({ kind: 'none' })
   })
 
+  it('does not wait on a direct handshake when the runtime patch already gives Chinese and the tunnel is out', async () => {
+    // 复查 D2: the probe waited up to 5 s on every launch for customers who
+    // cannot reach the gate, only so a system-wide VPN could remember it.
+    const noTicket = vi.fn(async () => { throw new Error('请先登录账号') })
+    const skipped = vi.fn(async (): Promise<CodexDesktopAccelerationOutcome> => ({ status: 'skipped', reason: 'no-account' }))
+    const probeDirect = vi.fn(() => new Promise<boolean>(() => undefined))
+    const f = coordinatorFixture({ issueTicket: noTicket, ensureAccelerated: skipped, probeDirect })
+
+    const route = await f.coordinator.prepare({ launchArgumentsUsable: true, chineseByRuntimePatch: true, startupGateSafe: true })
+
+    expect(route).toEqual({ kind: 'fast-fail', hostResolverRules: 'MAP ab.chatgpt.com 127.0.0.1:1' })
+    expect(probeDirect).not.toHaveBeenCalled()
+    expect(f.log).toHaveBeenCalledWith('info', 'codex-desktop.startup-route.fast-fail', expect.any(String), { probed: false })
+
+    // Without the patch the probe still decides: a reachable gate must not be failed.
+    const reachable = vi.fn(async () => true)
+    const unpatched = coordinatorFixture({ issueTicket: noTicket, ensureAccelerated: skipped, probeDirect: reachable })
+    await expect(unpatched.coordinator.prepare({ launchArgumentsUsable: true })).resolves.toEqual({ kind: 'none' })
+    expect(reachable).toHaveBeenCalledTimes(1)
+  })
+
   it('treats only Codex 26.1201 and later as reading the startup gate safely', () => {
     for (const version of ['26.1201.5006.0', '26.1209.5187.0', '26.1201.41126', '26.1209.41427', ' 26.1204.51411 ', '27.105.1.0', '26.1201']) {
       expect(codexDesktopReadsStartupGateSafely(version)).toBe(true)

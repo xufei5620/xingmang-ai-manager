@@ -1124,7 +1124,7 @@ describe('relay-site-specific managed CLI key groups', () => {
         saveConfig,
       } as unknown as ConfigurationService,
       ['codex'], {}, false, store,
-    )).rejects.toThrow('星芒账号已切换')
+    )).rejects.toThrow(/^账号已切换，已停止本次密钥初始化$/)
     expect(store.save).not.toHaveBeenCalled()
     expect(saveConfig).not.toHaveBeenCalled()
   })

@@ -197,6 +197,8 @@ for (const provider of Object.keys(config.providers) as ProviderId[]) if (query.
 if (query.has('codexAuthBroken')) { config.providers.codex.codexAuthBroken = true; config.providers.codex.hasApiKey = false }
 // ?claudeBroken：Claude Code 读不了 settings.json，星芒也读不出 Key，来源会被认成官方账号（已知44）。
 if (query.has('claudeBroken')) config.providers.claude = { ...config.providers.claude, configBroken: true, hasApiKey: false, matchesRelay: false, actualBaseUrl: '', model: '', configurationOwnership: 'missing' }
+// ?claudeLogin=present|unknown|absent：Claude Code 在用官方账号，主进程读它的登录记录读出登录了、读不出来、没登录（#2375 B09）。
+if (query.has('claudeLogin')) config.providers.claude = { ...config.providers.claude, exists: true, hasApiKey: false, matchesRelay: false, actualBaseUrl: '', apiKeyPreview: null, officialAccountEmail: null, officialLoginPresent: query.get('claudeLogin') === 'unknown' ? null : query.get('claudeLogin') === 'present' }
 // ?claudeUnconfigured：Claude Code 装好了、还没写上当前账号的密钥（刚装完，开机那一轮同步还没做完）。
 if (query.has('claudeUnconfigured')) config.providers.claude = { ...config.providers.claude, exists: false, hasApiKey: false, matchesRelay: false, actualBaseUrl: '', model: '', configurationOwnership: 'missing' }
 // ?notEnabled=grok：这个工具装好了还没写密钥，开机那一轮给它签密钥时服务端说账号没开通它（分组不可用）。
@@ -356,6 +358,8 @@ let releaseUninstall: () => void = () => undefined
 let leftoverCleanups = 0
 let nextInstallHeld = false
 let releaseInstall: (error?: string) => void = () => undefined
+// ?finalScanFail=1：装好以后收尾那一轮检测（强制重扫）失败一次，之后照常（接手 #2375 的 B02）。
+let failNextForcedScan = false
 // 同主进程：Node.js 按 runtime:node 一个键排队，没装完时再要一次拿到的是同一次（installation-queue.ts）。
 let nodeInstallInFlight: ReturnType<XingmangApi['installNodeRuntime']> | null = null
 let imageSkillUpdated = false
@@ -693,6 +697,7 @@ const methods = {
       detail: null, status: 200, durationMs: 15, checkedAt: new Date().toISOString() }
   },
   scanSystem: async (_force, options) => {
+    if (_force && failNextForcedScan) { failNextForcedScan = false; throw new Error('本地探针暂时不可用') }
     // 同主进程：开机首屏先拿上次落盘的结果（Grok 那时还没装），真扫描随后才回来。
     if (options?.acceptCached && query.has('cachedScan')) {
       const cached = structuredClone(system)
@@ -964,6 +969,7 @@ const methods = {
     }
     if (query.has('installPermissionDenied')) throw new Error(`Grok CLI 安装失败：npm 官方源：EPERM: operation not permitted, mkdir`)
     system.clis[provider] = { ...system.clis[provider], installed: true, version: '2.0.0', latestVersion: '2.0.0', updateAvailable: false }
+    if (query.has('finalScanFail')) failNextForcedScan = true
   },
   // 同主进程：取消只是递个话，那次安装自己报错结束（测试里用 releaseInstall 放行）。
   cancelCliInstall: async () => ({ cancelled: true, reason: null }),
@@ -1344,8 +1350,10 @@ const methods = {
     // ?transferInstructions：文件里带了「给 AI 的长期嘱咐」，这台电脑上没写过；=conflict 时这台写过另一段，要先问。
     const instructions = query.get('transferInstructions')
     const conflictLabels = instructions === 'conflict' ? ['给 AI 的长期嘱咐'] : []
+    // ?transferPhrasesOnly：文件里没有对话，只有常用语，设置跟本机一样（#2375 B29）。
+    const conversations = query.has('transferPhrasesOnly') ? [] : [conversation]
     return {
-      conversations: exportableConversations({ ...createWorkspace('old-computer'), conversations: [conversation] }, { withWorks: query.has('transferWorks') }), phrases: ['旧电脑上存的一句'], settings: { version: 2 }, conflictingSettings: { version: 2 }, conflictLabels,
+      conversations: exportableConversations({ ...createWorkspace('old-computer'), conversations }, { withWorks: query.has('transferWorks') }), phrases: ['旧电脑上存的一句'], settings: { version: 2 }, conflictingSettings: { version: 2 }, conflictLabels,
       ...(query.has('transferWorks') ? { works } : {}),
       ...(query.has('transferWorks') && query.has('transferCanvasProjects') ? { canvasProjects } : {}),
       ...(instructions === null ? {} : instructions === 'conflict' ? { conflictingStandingInstructions: '回答请尽量简洁。' } : { standingInstructions: '回答请尽量简洁。' }),

@@ -10,6 +10,7 @@ import { createCliModelHintsStore } from '../cli-model-hints-store'
 import { runWithTrustedWindowsProcessEnvironment, trustedCommandEnvironment } from '../command-runner'
 import { readDiskSpace, tightestDiskSpace, updateDownloadProbeTargets } from '../disk-space'
 import type { InstalledRelease } from '../installed-release'
+import type { PackageSite } from '../package-site'
 import { platformCapabilitiesFor } from '../platform-capabilities'
 import { openWithSystemInstaller, readLinuxPackageType, resolveLinuxInstallMethod, resolveRootControlledExecutable, resolveSystemPackageOpener, systemInstallerEnvironment } from '../linux-deb-update'
 import { launchLinuxTerminal } from '../linux-terminal'
@@ -52,6 +53,8 @@ export interface UpdaterWiringOptions {
   updateQuitHandoff: () => { prepare(): Promise<void> | undefined; abort(): void } | null
   /** 换线路时工具配置怎么改跟着服务状态文件走（R6），记在 main.ts 交给系统服务的那个开关上。 */
   setToolRouteRewriteMode: (mode: 'targeted' | 'merge') => void
+  /** 这一包是哪个站的：更新包的分站签名只认这一站的（update-package-signature.ts）。 */
+  packageSite: PackageSite
 }
 
 // Windows 正式版的更新安装交接（S01）：脚本在安装目录的 resources 里（只有管理员能改），PowerShell 和
@@ -132,7 +135,7 @@ export function createUpdateFeed(options: UpdateFeedOptions) {
   function createUpdater(wiring: UpdaterWiringOptions) {
     const {
       managerDataDirectory, systemService, chromiumSessionFetch, installedRelease, unsignedChannel, pendingUpdateAtLaunch,
-      releaseGuardStore, releaseGuardAtLaunch, updateQuitHandoff, setToolRouteRewriteMode,
+      releaseGuardStore, releaseGuardAtLaunch, updateQuitHandoff, setToolRouteRewriteMode, packageSite,
     } = wiring
     let previousAutoInstallFailureReported = false
     const windowsHandoffRecords = process.platform === 'win32' && app.isPackaged
@@ -265,7 +268,10 @@ export function createUpdateFeed(options: UpdateFeedOptions) {
       // 未签名通道里 Windows 和 Linux 的清单由发布者 Ed25519 签过（update-package-signature.ts），
       // 两边的包自己都没有装前能核的签名，只认它。Mac 的包由 Squirrel.Mac 按钉住的发布证书验签。
       // Linux 从第一次对外发的那一版起清单就带签名，没有不认签名的老客户端要照顾。
-      ...(unsignedChannel && shouldVerifyUpdateSignature(process.platform) ? { verifyPackageSignature: verifyUpdateEntrySignature } : {}),
+      // 两套包同钥同名（0.2.27 起），只认签了本包这一站的那份签名，另一站的包换进来也装不上。
+      ...(unsignedChannel && shouldVerifyUpdateSignature(process.platform)
+        ? { verifyPackageSignature: (version: string, entry: Readonly<Record<string, unknown>>) => verifyUpdateEntrySignature(version, entry, packageSite) }
+        : {}),
       // 盘快满的电脑上别每 3 小时下一次注定失败的安装包（第二十二批 2）。
       readFreeDiskBytes: async () => {
         const targets = updateDownloadProbeTargets(process.platform, {

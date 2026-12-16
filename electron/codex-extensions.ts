@@ -2,7 +2,6 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
-import { isDeepStrictEqual } from 'node:util'
 import * as TOML from '@iarna/toml'
 import { parse as parseYaml } from 'yaml'
 import { mapWithConcurrency } from './async-map'
@@ -59,6 +58,11 @@ import { isRecord } from './input-guards'
 import { mcpHttpHeaderEntries } from './mcp-http-headers'
 
 const NAME_PATTERN = /^[A-Za-z0-9_-]+$/
+/**
+ * 加连接时，真正写之前那一刻配置里已经有这个名字了。Codex、Grok 加同名的会把原来那条整条换掉，客户在那边配好的
+ * 密钥就没了；界面加之前查过一遍，但那份列表可能是旧的、或者这中间又有人加了，所以写的那一刻主进程再查一次，有就不写。
+ */
+export const mcpNameTakenOnWrite = '已有同名连接，未覆盖。请重新加载后核对。'
 const ENV_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/
 const SELECTOR_PART_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
 const SKILL_DIRECTORY_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
@@ -214,6 +218,12 @@ export interface CodexExtensionServiceOptions {
    * `codex mcp`，直接读写 config.toml：桌面端和 CLI 读的是同一份。缺省 = 按装了算，照旧跑命令。
    */
   cliInstalled?: () => Promise<boolean>
+  /**
+   * 每条 `codex …` 命令先排进安装队列（main.ts 接的是 SystemService.enqueueExtensionCommand，I11）：首页正在装、卸
+   * Codex CLI 时等它做完（C4-41）。signal 是这条命令自己的停止标记：排队时点了取消就直接出队。只改 config.toml、
+   * 复制技能文件夹这些不跑命令的不排。缺省 = 不排队，直接跑（旧行为）。
+   */
+  queueCliCommand?: <T>(run: () => Promise<T>, signal?: AbortSignal) => Promise<T>
 }
 
 interface SkillRoot {
@@ -1238,7 +1248,12 @@ export class CodexExtensionService {
       options.trashDirectory ?? path.join(this.userHome, '.xingmang-ai-manager', 'trash', 'skills'),
     )
     this.configPath = path.resolve(options.configPath ?? path.join(this.codexHome, 'config.toml'))
-    this.invoke = options.invoke ?? defaultInvoker(options)
+    const invoke = options.invoke ?? defaultInvoker(options)
+    const queueCliCommand = options.queueCliCommand
+    // 所有 `codex …` 都从这一处起，在这里排队就一条不漏；找 Codex CLI 也在排到以后做，刚更新完用的是新装好的那份。
+    this.invoke = queueCliCommand
+      ? (argv, invocation) => queueCliCommand(() => invoke(argv, invocation), invocation?.signal)
+      : invoke
     this.serializeConfigWrite = options.serializeConfigWrite ?? ((operation) => operation())
     this.cliInstalled = options.cliInstalled ?? (async () => true)
   }
@@ -1395,6 +1410,8 @@ export class CodexExtensionService {
       if (oauthRequested) throw new Error('未安装 Codex CLI 时无法填写 OAuth Client ID 和 OAuth Resource，请先安装 Codex CLI。')
       return this.addConfiguredMcpServer(name, entry)
     }
+    // `codex mcp add` 只改用户那份 config.toml，同名的整条换掉；命令自己写文件，排不进星芒的写入队列，就在跑之前现读一遍。
+    if (readCodexMcpServerEntries(this.configPath).has(name)) throw new Error(mcpNameTakenOnWrite)
     try {
       await this.invoke(argv, { sensitiveValues, timeoutMs: 120_000 })
     } catch (error) {
@@ -1410,23 +1427,19 @@ export class CodexExtensionService {
   }
 
   /**
-   * 同名的整条换掉，和 `codex mcp add` 一样。原来那条单占表头时先整段拿掉、新的接在末尾，别的注释和排版不动；
-   * 只能整份重写时备份照留，这条通道回的是列表，带不出「注释可能丢失」那句。
+   * 新的一条接在末尾，别的注释和排版不动；只能整份重写时备份照留，这条通道回的是列表，带不出「注释可能丢失」那句。
+   * 已有同名的不写（mcpNameTakenOnWrite）：查和写在同一次排队里，中间插不进别的写入。
    */
   private async addConfiguredMcpServer(name: string, entry: Record<string, unknown>): Promise<McpServerDto[]> {
     await this.writeConfigToml({
       mutate: (config) => {
+        if (isRecord(config.mcp_servers) && Object.hasOwn(config.mcp_servers, name)) throw new Error(mcpNameTakenOnWrite)
         if (!isRecord(config.mcp_servers)) config.mcp_servers = {}
         const servers = config.mcp_servers as Record<string, unknown>
-        if (isDeepStrictEqual(servers[name], entry)) return false
         servers[name] = entry
         return true
       },
-      editText: (source, before) => {
-        const existing = isRecord(before.mcp_servers) && name in before.mcp_servers
-        const base = existing ? removeTomlTableText(source, ['mcp_servers', name]) : source
-        return base === null ? null : appendTomlText(base, { mcp_servers: { [name]: entry } })
-      },
+      editText: (source) => appendTomlText(source, { mcp_servers: { [name]: entry } }),
     })
     const reconciled = this.listConfiguredMcpServers()
     if (!reconciled.some((server) => server.name === name)) throw new Error('MCP 配置写入后未通过 Codex 对账')

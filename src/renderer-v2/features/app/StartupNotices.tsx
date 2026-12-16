@@ -23,6 +23,8 @@ const startupNoticeRank: Record<StartupCheckId, number> = {
   'crash-reporting': 4,
   'usage-stats': 4,
   'unexpected-exit': 1,
+  // 界面刚中断过、自动回到原页面：跟「星芒意外退出」同一档，先告诉他东西没丢。
+  'renderer-recovered': 1,
   'vault-recovered': 1,
   'settings-save': 1,
   // Codex 有个对话一直发不出去：客户这会儿正卡着，先说。

@@ -13,6 +13,7 @@ import { cliCatalog, providerIds, type ProviderId } from './catalog'
 import {
   copySkillImport,
   discardSkillImportLeftovers,
+  mcpNameTakenOnWrite,
   moveSkillToTrash,
   readCodexMcpServerEntries,
   readCodexSkillEnablement,
@@ -163,6 +164,11 @@ export interface ProviderExtensionItem {
 export interface ProviderExtensionCategoryCapability {
   list: boolean
   reason: string | null
+  /**
+   * 列表照样给、但这几层的配置文件没读出来（只有 Claude Code 的连接会这样：一个文件读坏不拖垮别的文件）。
+   * 加连接前查同名时，这几层不能当成没有。缺省 = 都读到了（旧行为）。
+   */
+  unreadScopes?: ProviderExtensionScope[]
   /**
    * 技能能不能在星芒里从文件夹导入。Claude Code、Grok CLI 才会带（见 ownSkillRoot）；
    * 缺省 = 照旧按工具认（Codex 走它自己的导入）。
@@ -341,6 +347,12 @@ export interface ProviderExtensionServiceOptions {
    * 从文件夹导入、移除；缺省 = 只能看（旧行为）。
    */
   skillTrashDirectory?: string
+  /**
+   * 每条命令行命令先排进安装队列（main.ts 接的是 SystemService.enqueueExtensionCommand，I11）：首页正在装、卸
+   * 这个工具时等它做完，命令不从换了一半的目录起，也不在换的时候占着程序文件（C4-41）。读文件、复制技能
+   * 文件夹这些不跑命令的不排。缺省 = 不排队，直接跑（旧行为）。
+   */
+  queueCliCommand?: <T>(provider: ProviderId, run: () => Promise<T>) => Promise<T>
 }
 
 interface MutableExtensionItem extends ProviderExtensionItem {
@@ -699,6 +711,8 @@ function equivalentProjectPath(left: string, right: string): boolean {
 interface ConfiguredMcpServers {
   servers: RawMcpServer[]
   warnings: string[]
+  /** 读不出来的那几个文件各管哪一层，见 ProviderExtensionCategoryCapability.unreadScopes。 */
+  unreadScopes: ProviderExtensionScope[]
 }
 
 async function readConfiguredMcpServers(
@@ -728,8 +742,10 @@ async function readConfiguredMcpServers(
   const result = new Map<string, RawMcpServer>()
   const warnings: string[] = []
   const failedFiles = new Set<string>()
-  const recordFailure = (filePath: string, error: unknown) => {
+  const unreadScopes = new Set<ProviderExtensionScope>()
+  const recordFailure = (filePath: string, error: unknown, scopes: readonly ProviderExtensionScope[]) => {
     failedFiles.add(filePath)
+    for (const scope of scopes) unreadScopes.add(scope)
     warnings.push(`MCP 配置读取失败（${filePath}）：${errorDetail(error)}`)
   }
   // 同名连接在不同层各列一条，同一层里后读的覆盖先读的。
@@ -740,7 +756,8 @@ async function readConfiguredMcpServers(
     try {
       for (const server of configMcpEntries(await readJsonFile(file.path, limitFor(file.path)), file.scope)) record(server)
     } catch (error) {
-      recordFailure(file.path, error)
+      // ~/.claude.json 同时管全局和本机这个项目（local）两层。
+      recordFailure(file.path, error, file.path === claudeRootConfig ? ['user', 'local'] : [file.scope])
     }
   }
   if (provider === 'claude' && repositoryRoot && !failedFiles.has(claudeRootConfig)) {
@@ -753,10 +770,10 @@ async function readConfiguredMcpServers(
       const project = isRecord(projectValue) ? projectValue : null
       for (const server of configMcpEntries(project, 'local')) record(server)
     } catch (error) {
-      recordFailure(claudeRootConfig, error)
+      recordFailure(claudeRootConfig, error, ['local'])
     }
   }
-  return { servers: [...result.values()], warnings }
+  return { servers: [...result.values()], warnings, unreadScopes: [...unreadScopes] }
 }
 
 /** toggleable = false：这个工具这回不给启停（Codex 没接上改 config.toml 的那一手时）。 */
@@ -2166,13 +2183,19 @@ export class ProviderExtensionService {
     const env = options.env ?? process.env
     const codexEnv = options.codexEnv ?? env
     const windowsExecutionMode = options.windowsExecutionMode ?? 'trusted-only'
-    this.invoke = options.invoke ?? defaultProviderInvoker(
+    const invoke = options.invoke ?? defaultProviderInvoker(
       env,
       codexEnv,
       windowsExecutionMode,
       options.resolveCommand,
       options.runCommand,
     )
+    const queueCliCommand = options.queueCliCommand
+    // 列表、添加、装插件、加市场、查连接状态都从这一处起命令，在这里排队就一条不漏。命令解析也在排到以后做，
+    // 刚更新完的工具用的是新装好的那份。
+    this.invoke = queueCliCommand
+      ? (provider, argv, invocation) => queueCliCommand(provider, () => invoke(provider, argv, invocation))
+      : invoke
     this.inspectSource = options.inspectSource ?? createProviderSourceUpdateInspector(
       env,
       windowsExecutionMode,
@@ -2384,6 +2407,7 @@ export class ProviderExtensionService {
         const configured = await readConfiguredMcpServers(provider as 'claude' | 'gemini', this.homeDirectory, this.repositoryRoot)
         servers = configured.servers
         warnings.push(...configured.warnings.map((warning) => `${cliCatalog[provider].name} ${warning}`))
+        if (configured.unreadScopes.length) capabilities.mcp = { ...capabilities.mcp, unreadScopes: configured.unreadScopes }
       }
       const toggleable = provider !== 'codex' || this.setCodexMcpServerEnabled !== null
       items.push(...servers.map((server) => mcpItem(provider, server, toggleable)))
@@ -2791,6 +2815,25 @@ export class ProviderExtensionService {
     throw new Error('星芒无法完整读取该工具的连接，请在目标工具中手动添加。')
   }
 
+  /**
+   * 跟添加那条命令在同一个目录里问 `grok mcp list --json`，要装进去的那一层已经有这个名字就不写。
+   * 问不出来也不写：读不到当成没有，正是要防的那种覆盖。
+   */
+  private async assertGrokMcpNameFree(name: string, scope: string, repositoryRoot: string | null): Promise<void> {
+    let listed: RawMcpServer[]
+    try {
+      listed = parseMcpJson(await this.invoke('grok', ['mcp', 'list', '--json'], {
+        cwd: repositoryRoot ?? undefined,
+        maxOutputBytes: MAX_OUTPUT_BYTES,
+      }))
+    } catch {
+      throw new Error(`${cliCatalog.grok.name} 的连接列表未能完整读取，本次未添加。请重新加载后重试。`)
+    }
+    if (listed.some((server) => server.name === name && (server.scope ?? 'user') === scope)) {
+      throw new Error(mcpNameTakenOnWrite)
+    }
+  }
+
   async mutate(input: ProviderExtensionMutation): Promise<ProviderExtensionsSnapshot> {
     if (!providerIds.includes(input.provider)) throw new Error('未知的 Provider')
     if (input.provider === 'codex' && input.kind === 'mcp' && (input.action === 'enable' || input.action === 'disable')) {
@@ -2813,6 +2856,11 @@ export class ProviderExtensionService {
     // 命令所在目录的 .grok/config.toml，以前不带目录，就写进了星芒自己的启动目录（#1092）。
     if (projectBound && scope && scope !== 'user' && !repositoryRoot) {
       throw new Error('该项属于某个项目，请先选择该项目的文件夹后再操作。')
+    }
+    // Grok 加同名的连接会把那一层原来那条整条换掉，写之前再问它一遍（同 mcpNameTakenOnWrite）。Claude Code 遇到
+    // 同名自己就拒绝（「MCP server … already exists in … config」）；Codex 的连接不走这里，在 codex-extensions.ts 里查。
+    if (input.provider === 'grok' && input.kind === 'mcp' && input.action === 'install') {
+      await this.assertGrokMcpNameFree(safeIdentifier(input.id, 'MCP 名称'), normalizeScope('grok', scope, 'mcp'), repositoryRoot)
     }
     try {
       if (input.provider === 'claude' && input.kind === 'plugin' && input.action === 'install') {

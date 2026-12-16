@@ -2055,9 +2055,14 @@ test('the Windows manifest is signed before anything is checked or uploaded, and
   assert.ok(live > manifest, '线上清单的签名复核必须排在清单发布之后')
   const step = publishJob.steps[sign]
   assert.equal(step.if, "${{ needs.windows-build.result == 'success' }}")
-  // 两个站的 latest.yml 都签（两套包内置同一把公钥）。
-  assert.match(String(step.run), /^\s*for directory in release-artifacts release-artifacts-api; do$/m)
-  assert.match(String(step.run), /update-manifest-signature\.cjs sign --manifest "\$directory\/latest\.yml"$/m)
+  // 两个站的 latest.yml 都签（两套包内置同一把公钥），各按各的站签分站签名：0.2.27 起的客户端只认
+  // 签着自己那一站的，写反了那一站的新客户端全体拒装。
+  assert.match(String(step.run), /^\s*node scripts\/update-manifest-signature\.cjs sign --manifest "release-artifacts\/latest\.yml" --site xm$/m)
+  assert.match(String(step.run), /^\s*node scripts\/update-manifest-signature\.cjs sign --manifest "release-artifacts-api\/latest\.yml" --site api$/m)
+  assert.equal(String(step.run).match(/update-manifest-signature\.cjs sign /g).length, 2)
+  const liveWindows = String(publishJob.steps[stepIndex(publishJob, /Re-verify the publisher signature on the live Windows manifest/)].run)
+  assert.match(liveWindows, /update-manifest-signature\.cjs verify --manifest "\$RUNNER_TEMP\/live-signed-latest\.yml" --site xm$/m)
+  assert.match(liveWindows, /update-manifest-signature\.cjs verify --manifest "\$RUNNER_TEMP\/live-signed-api-latest\.yml" --site api$/m)
   // macOS 不签：由 Squirrel.Mac 按钉住的发布证书验签。
   assert.doesNotMatch(String(step.run), /latest-mac/)
   assert.deepEqual(Object.keys(step.env), ['XINGMANG_UPDATE_SIGNING_KEY'])
@@ -2086,12 +2091,13 @@ test('both Linux manifests are signed before anything is checked or uploaded, an
   assert.deepEqual(Object.keys(step.env), ['XINGMANG_UPDATE_SIGNING_KEY'])
   const script = String(step.run)
   assert.match(script, /for manifest in latest-linux\.yml latest-linux-arm64\.yml; do/)
-  assert.match(script, /update-manifest-signature\.cjs sign --manifest "release-artifacts\/\$manifest"/)
+  // Linux 只出星芒站那套。
+  assert.match(script, /update-manifest-signature\.cjs sign --manifest "release-artifacts\/\$manifest" --site xm$/m)
   assert.doesNotMatch(script, /latest-mac/)
   const check = publishJob.steps[live]
   assert.equal(check.if, "${{ vars.XINGMANG_PUBLISH_LINUX == 'true' && needs.linux-build.result == 'success' }}")
   assert.match(String(check.run), /for manifest in latest-linux\.yml latest-linux-arm64\.yml; do/)
-  assert.match(String(check.run), /update-manifest-signature\.cjs verify --manifest "\$RUNNER_TEMP\/live-signed-\$manifest"/)
+  assert.match(String(check.run), /update-manifest-signature\.cjs verify --manifest "\$RUNNER_TEMP\/live-signed-\$manifest" --site xm$/m)
 })
 
 test('the Linux signing step signs whichever Linux manifests arrived and leaves the pair check to the guard', posixOnly, () => {
@@ -2119,11 +2125,11 @@ test('the Linux signing step signs whichever Linux manifests arrived and leaves 
     fs.writeFileSync(path.join(artifacts, 'latest-linux.yml'), 'x64')
     fs.writeFileSync(path.join(artifacts, 'latest-linux-arm64.yml'), 'arm64')
     assert.deepEqual(run(), [
-      'sign --manifest release-artifacts/latest-linux.yml',
-      'sign --manifest release-artifacts/latest-linux-arm64.yml',
+      'sign --manifest release-artifacts/latest-linux.yml --site xm',
+      'sign --manifest release-artifacts/latest-linux-arm64.yml --site xm',
     ])
     fs.rmSync(path.join(artifacts, 'latest-linux-arm64.yml'))
-    assert.deepEqual(run(), ['sign --manifest release-artifacts/latest-linux.yml'])
+    assert.deepEqual(run(), ['sign --manifest release-artifacts/latest-linux.yml --site xm'])
   } finally {
     fs.rmSync(workspace, { recursive: true, force: true })
   }

@@ -74,6 +74,13 @@ describe('bringing an older account config up to the current template', () => {
     filled.analytics = { enabled: false, note: 'mine' }
     fs.writeFileSync(configPath, TOML.stringify(filled as Parameters<typeof TOML.stringify>[0]), 'utf8')
     expect(relayTemplateDefaultsPending('codex', roots, providerBaseUrls)).toBe(false)
+
+    // So does one who writes exactly the old table after the move: metrics are already off, so it is theirs.
+    filled.analytics = { enabled: false }
+    fs.writeFileSync(configPath, TOML.stringify(filled as Parameters<typeof TOML.stringify>[0]), 'utf8')
+    expect(relayTemplateDefaultsPending('codex', roots, providerBaseUrls)).toBe(false)
+    fillRelayTemplateDefaults('codex', roots, providerBaseUrls, {})
+    expect(TOML.parse(fs.readFileSync(configPath, 'utf8')).analytics).toEqual({ enabled: false })
   })
 
   it('fills only the Codex keys an older template never wrote and keeps what the user set', () => {
@@ -857,6 +864,8 @@ describe('the Codex model catalog Xingmang writes', () => {
     const [configPath] = providerConfigPaths('codex', roots)
     fs.mkdirSync(roots.codexHome, { recursive: true })
     fs.writeFileSync(configPath, 'model_catalog_json = "my-models.json"\n', 'utf8')
+    // 名单文件得在、Codex 读得进：读不进的那种星芒不写，说「设置冲突」（config-files.conflict.test.ts，#2375 CX3）。
+    fs.writeFileSync(path.join(roots.codexHome, 'my-models.json'), '{"models": [{"slug": "mine"}]}', 'utf8')
 
     saveCodex(roots, 'merge', catalog)
     expect(readConfig(roots).model_catalog_json).toBe('my-models.json')

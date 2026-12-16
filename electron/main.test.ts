@@ -178,6 +178,11 @@ describe('main process Claude Desktop startup', () => {
     expect(wiring).not.toMatch(/\btopUpClaudeDesktopModels\b/)
     expect(wiring).toMatch(/\bseedClaudeDesktopWorkspace\b/)
   })
+
+  // 0.2.27 复查 L1：开机只读型号列表核一次（核的那一步不发消息，见 external-client-service.test.ts），首页才知道该不该提示。
+  it('checks the Claude Desktop model menu against the model list on startup', () => {
+    expect(readMainWiringSource()).toMatch(/\bcheckClaudeDesktopModels\b/)
+  })
 })
 
 describe('main process config rewrite log', () => {

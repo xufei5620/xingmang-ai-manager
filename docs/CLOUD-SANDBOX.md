@@ -46,6 +46,7 @@ npm run selfcheck                                # 提 PR 前的四道自查，�
 - 不要为了让它过而改测试。门槛和别处一样：0 失败。
 - **11-24 的容器带的是 Chrome for Testing 158.0.8127.36，有三条浏览器用例在 main（`69455f4`）上同样红**，不是改动弄的：`e2e/maintenance-layout.test.mjs` 的 `Maintenance actions use the content column and wrap at narrow widths` 和 `src/renderer-v2/testing/app-check.mjs` 的 `full App preserves the fixed desktop columns…`（都是取到的对齐值是 `flow-start`、断言要 `flex-start`），以及 app-check 的 `a video opened from the library is laid out at its own shape…`（放视频时页面崩了，`Target crashed`）。拿 main 的 worktree 单跑同样三条红就是这个环境问题，PR 里注明、以 CI 上 Playwright 自己那份 Chromium 的结果为准；别的用例红照旧当回归查。12-03 的容器还是这一版，这三条照样红、红法一样；12-05 的容器换成 158.0.8127.88，main（`00112db`）上单跑这三条还是一样红。
 - **12-13 的容器（158.0.8127.88）上，`src/renderer-v2/features/auth/browser-check.mjs` 的 `Esc pressed while a login is pending keeps the dialog…` 时红时绿**，红在「焦点已经离开登录框」那句（实际 `true`）。main（`94ba50a`）的 worktree 单跑 15 次红 10 次，不是改动弄的。原因已核：点「登录」后按钮变灰，Chromium 要等下一次重绘才把焦点从这个灰掉的按钮上挪走，用例紧接着去读焦点时有时还没重绘（同一页面等两帧再读，12 次都已落在页面上）。真红假红的分法：拿 main 的 worktree 单跑这一条，红在同一句就是这个；CI 上 Playwright 自己那份 Chromium 没记过这条。
+- **12-15 的容器（同一版 Chromium）上，`src/renderer-v2/testing/app-check.mjs` 的 `a rail icon names itself beside the rail, so moving down to the next icon clicks that icon` 也时红时绿**，红在「the tip sits beside the rail (58 / 60)」或「(59.75… / 60)」（推测是提示框还在滑进来时就量了位置，没核）。main（`e22618a`）上单跑 4 次红 2 次，不是改动弄的；分法同上，拿 main 单跑这一条，红在同一句就是这个。
 
 ## 3. 跑测试时别踩的
 
@@ -96,6 +97,7 @@ Linux 目录包把 `--win` 换成 `--linux dir`、加 `XINGMANG_LINUX_PACKAGE=1`
 - Mac 那半：打包时 `NODE_OPTIONS=--require <记录脚本>` 把 electron-builder 每次 `new Minimatch(规则, 选项)` 记下来，再加上 Mac 自己的 `extraResources` 过滤（`macos-system-proxy-${arch}` 展开成 arm64、x64），拿新旧两版在 `platform` 为 darwin、linux、win32 下对仓库里的全部路径各判一遍（目录另判 `partial`），结果一条不差才算。12-02 抬到 11.0.9 时 32 条规则、2 万多个路径、394 万次判断 0 差别。
 - 换的是大版本、接口变了的（12-02 tar 7→8）：同样用 `NODE_OPTIONS=--require <记录脚本>` 把 `require('tar')` 拿到的导出函数包一层，打 Linux、Windows 目录包时记下每次调用；12-02 两边都是 0 次（只在 app-builder-lib 加载时引进来，没调用）。`npx` 起的 npm 自己也会加载它随带的那份 tar（`/opt/node22/lib/node_modules/npm/...`），那几行跟打包无关。再拿新旧两版把打包器源码里实际写的调用原样跑一遍，确认用得到的那几处行为一样。
 - 只想换某个包底下的一个依赖时，overrides 写嵌套的 `"temp": { "rimraf": "2.2.8" }`，别写按版本的 `"rimraf@~2.6.2": "2.2.8"`（12-05 验）：按版本那种写法 `npm install --package-lock-only` 时先是原样留着旧版，删掉锁文件里 temp、rimraf 两条再跑，换是换了，`npm ls` 却报 `invalid`。嵌套写法删掉那两条再跑一次，`npm ls` 显示 `overridden` 才算对。
+- 只是把几份副本换成同一个补丁版、各家原来的范围不变时（12-16 semver 7.7.4、7.8.5 → 7.8.6），别跑 `npm install --package-lock-only` 重算整份锁文件：容器里的 npm 10.9 会顺手改二十来条无关的 `peer` 标记（main 上原样跑一遍也是这样），还会在 @electron/get、node-abi 等底下另放新的嵌套副本而不升根目录那份。直接改锁文件里那几条的 `version`、`resolved`、`integrity`（integrity 跟 `https://registry.npmjs.org/<包>/<版本>` 返回的 `dist.integrity` 对上，再拿下回来的包算一遍 sha512 核），然后 `npm ci` 装得上、`npm ls <包> --package-lock-only --all` 没有 `invalid`、再跑一次 `npm install --package-lock-only` 除了那些 `peer` 标记不改任何版本，就算对。按版本写的 overrides（`"semver@~7.7.3": "7.8.6"`）这回 `npm ls` 显示 `overridden`，跟上一条 rimraf 那次不一样，写完照样要看。
 - 换 `@electron/asar` 这种自己写归档的包（12-05 3.4.1→4.3.4）：4.x 把内容一样的文件只存一份（几条记录指向同一个 offset），所以解开后逐文件一样，归档本身却变小、文件头也不同，光比 SHA-256 会以为变了很多。这样比：解开逐文件比；文件头逐条比，把键排好序、去掉 `offset`，正常只差 `package.json`；再用 `ELECTRON_RUN_AS_NODE=1 node_modules/electron/dist/electron <脚本>` 经 Electron 自己的 asar 支持把新归档里每个文件读一遍，跟旧归档解出来的比；最后对新目录包跑 `node scripts/verify-packaged-hardening.cjs <目录>`。
 - asar 4 只有 ESM，`exports` 里没有 `main`：脚本里 `require('@electron/asar')` 在 Node 22 上照常能用，按绝对目录 `require('/…/node_modules/@electron/asar')` 会报找不到模块，草稿脚本在仓库外跑时用 `require('node:module').createRequire('<仓库>/x.js')('@electron/asar')`。
 
@@ -203,7 +205,7 @@ CI 的 Windows（`windows-package`）和 Mac（`macos-test`）作业每个 PR �
 - 容器自己的环境里本来就设着代理变量（指向出网代理）。要一个「没有系统代理」的对照，起 Electron 时把 `https_proxy`、`HTTPS_PROXY`、`http_proxy`、`HTTP_PROXY`、`all_proxy`、`ALL_PROXY` 都去掉，这时四个地址都回 `DIRECT`（12-01 验）。
 - 结论两样一起看：`resolveProxy` 回的是什么，页面真加载出来没有。
 - 沿用 11-12、这次没重演的三条：`app` 就绪后马上 `setProxy({ mode: 'direct' })` 再问，偶尔还回 `PROXY …`，等 1 秒再设就稳；每种情形单独起一个 Electron，同一个进程里连着试曾经报 `ERR_FAILED` 后崩；要对比改之前的代码，把 `git show origin/main:<文件>` 临时写成 `electron/` 下另一个名字，照第 5 节的写法用 esbuild 打包，打完删掉。
-- 11-12 记的还有一条「容器的 `NODE_OPTIONS=--use-openssl-ca` Electron 不认，要去掉」。12-01 用 Electron 45.4.1 试，留着它也照常跑、没有报错，这一条现在对不上。
+- 11-12 记的还有一条「容器的 `NODE_OPTIONS=--use-openssl-ca` Electron 不认，要去掉」。12-01 用 Electron 45.4.1 试、12-16 用 45.7.0 再试，留着它也照常跑、没有报错，这一条现在对不上。
 
 ### 7.4 一份 config.toml Codex 读不读得了：装真 Codex 当裁判
 

@@ -9,7 +9,7 @@ import { relayProviderBaseUrlEquals, relayProviderBaseUrlMatches, relaySiteEndpo
 import { readEnvLineValue, readJsonString, readTomlBoolean, readTomlString, rewriteEnvValue, rewriteJsonStrings, rewriteTomlStrings, rewriteTomlValues, type StringValueEdit, type ValueEdit } from './tool-route-rewrite'
 import { readBoundedFileSync } from './bounded-file'
 import { type RecordedConfigRead, statStamp } from './config-read-cache'
-import { isCodexConfigBroken, salvageCodexConfigText } from './codex-config-syntax'
+import { isCodexConfigBroken, readsAsNewerCodexToml, salvageCodexConfigText } from './codex-config-syntax'
 import { isClaudeSettingsBroken, isCodexAuthBroken, isGeminiSettingsBroken } from './cli-config-health'
 import { tomlErrorLocation } from './toml-error-location'
 import { describeBrokenConfig, describeConfigReset } from './broken-config-advice'
@@ -113,6 +113,8 @@ import {
   type XingmangImageMcpInvocation,
 } from './xingmang-ai-mcp'
 import { readCodexImagegenOffRecordSync, removeCodexImagegenOff } from './codex-builtin-imagegen'
+import { describeConfigurationConflict, type ConfigurationConflict } from './configuration-conflict'
+import { claudePlatformSwitches, truthySwitch } from './workspace-config-overrides'
 
 // ~/.claude.json 会随会话历史一起长，2MB 上限会误伤正常用户。
 // 与 provider-extensions.ts 读同一份文件时用的上限保持一致。
@@ -187,6 +189,12 @@ export interface NativeConfigInspection {
    * （总单 17）。只给 Grok；缺省 = 不是这种文件。
    */
   grokInstallerOnly?: boolean
+  /**
+   * 写着当前账号，可客户自己改过的设置跟它冲突（configuration-conflict.ts，#2375 C3、G1）：工具实际不走当前账号。
+   * 只在 matchesRelay 时给（别的来源星芒本来就不替它做主）；首页、引导据此显示「设置冲突」，保存时同样拦下不写。
+   * 缺省 = 没发现。
+   */
+  configurationConflict?: ConfigurationConflict
   dataDirectory: string
   dataDirectoryExists: boolean
   files: NativeConfigFile[]
@@ -200,6 +208,13 @@ export interface NativeConfigSummary extends Omit<NativeConfigInspection, 'apiKe
   configurationOwnership?: 'account' | 'manual' | 'unknown' | 'missing' | 'changed'
   /** Exact current-account cache match for display; never grants automatic write consent. */
   configurationAccountMatched?: boolean
+  /**
+   * 只给 Claude Code，而且只在它的配置没填密钥、没填地址（用官方账号或还没设置）时读：本机有没有
+   * 它的官方登录（inspectOfficialLogin）。它的邮箱不在读得到的配置里（Mac 上令牌在钥匙串），配置框、
+   * 引导据此写「已登录」；null = 登录记录读不出来，写「登录状态未确认」。缺省 = 没读，照旧不说登没登录。
+   * 只是这一个是非，不带邮箱、令牌。
+   */
+  officialLoginPresent?: boolean | null
   /**
    * 配置里那把是这家工具以前缓存过、后来换掉的托管 Key（换了分组、失效重签、分组被删）：上一轮换了 Key
    * 没写进配置。开机补写只认这一种（#1153）；客户在密钥页、配置窗口自己选的那把不会是它。缺省 = 不是。
@@ -543,13 +558,14 @@ function denyClaudeRelayTool(permissions: Record<string, unknown>): void {
  * 切回官方 Claude 账号时只摘掉这几项：它们对 claude.ai 账号用户是有用的。其他 deny 项
  * 保留，deny 变空则连键一起删掉，避免留下空数组。
  */
-function allowClaudeRelayTool(parsed: Record<string, unknown>): void {
+function allowClaudeRelayTool(parsed: Record<string, unknown>, ownTools: readonly string[] = []): void {
   const permissions = parsed.permissions
   if (!permissions || typeof permissions !== 'object' || Array.isArray(permissions)) return
   const record = permissions as Record<string, unknown>
   const current = record.deny
   if (!Array.isArray(current)) return
-  const kept = current.filter((entry) => !claudeDeniedRelayTools.includes(entry))
+  // ownTools：接当前账号之前客户自己就禁着的那几项（#2375 C4），不是星芒加的，留着。
+  const kept = current.filter((entry) => !claudeDeniedRelayTools.includes(entry) || ownTools.includes(entry))
   if (kept.length === current.length) return
   if (kept.length === 0) delete record.deny
   else record.deny = kept
@@ -1016,6 +1032,103 @@ function readProviderApiKey(provider: ProviderId, paths: string[]): string {
   }
 }
 
+/**
+ * Claude Code 的 settings.json 里 env 开着改走云厂商的开关（claudePlatformSwitches，口径同 workspace-config-overrides.ts 的
+ * 检查页那条）。键名不分大小写：Windows 上 Claude Code 把 env 放进进程环境变量，大小写不同也是同一个。
+ */
+export function claudeCloudBackendSwitchedOn(settings: Record<string, unknown> | null): boolean {
+  const env = settings && isJsonRecord(settings.env) ? settings.env : null
+  if (!env) return false
+  const switches: readonly string[] = claudePlatformSwitches
+  return Object.entries(env).some(([key, value]) => switches.includes(key.toUpperCase()) && truthySwitch(value))
+}
+
+/**
+ * Grok 的 models.allowed_models 写着、却没有默认那一项（还没有默认时是星芒要加的 grok，见 addManagedGrokModel）：
+ * Grok 只用名单里的型号，名单按 [model.<名>] 的名字认（pinGrokModelsToRelay）。名单写成别的样子 Grok 也不会用
+ * 星芒那一项，一样算。没写名单的不算：星芒接当前账号时补上只有默认那一项的名单。
+ */
+export function grokModelListLeavesOutDefault(config: Record<string, unknown> | null): boolean {
+  const models = config && isJsonRecord(config.models) ? config.models : null
+  if (!models || models.allowed_models === undefined) return false
+  const alias = nestedString(config, ['models', 'default']) || 'grok'
+  return !Array.isArray(models.allowed_models) || !models.allowed_models.includes(alias)
+}
+
+/**
+ * Codex 的 config.toml 顶层写着 profile（旧写法的自选配置档）：Codex 0.171 起（钉住的版本一样）整份配置都不认，
+ * 报「legacy `profile = "…"` config is no longer supported」，命令行、桌面端都新建不了对话（#2375 CX2）。
+ * 值是客户自己写的，星芒不删。
+ */
+export function codexLegacyProfileSelected(config: Record<string, unknown> | null): boolean {
+  return config !== null && config.profile !== undefined
+}
+
+/**
+ * 客户自己设的 model_catalog_json（不是星芒那两份）Codex 读不进：文件不在、不是 UTF-8 的 JSON、没有型号。Codex 开动时
+ * 先读它，读不进整份配置就失败（load_catalog_json，#2375 CX3）。相对路径按 config.toml 所在的文件夹算。
+ * 拿不准的不算：~ 开头（Codex 怎么展开说不准）、不在用户文件夹里（可能是网络盘，看一眼就卡住主进程）、
+ * 链接或不是普通文件、太大、读不了。型号逐项写得对不对也不看，只看 Codex 一定读不进的那几种。
+ */
+export function codexOwnModelCatalogUnusable(config: Record<string, unknown> | null, codexHome: string, userHome: string): boolean {
+  const setting = config?.model_catalog_json
+  if (typeof setting !== 'string' || !setting || setting.startsWith('~')) return false
+  if (isManagedCodexModelCatalogSetting(setting) || isManagedCodexDeepSeekModelCatalogSetting(setting)) return false
+  const target = path.resolve(codexHome, setting)
+  if (!pathInsideFolder(target, userHome) && !pathInsideFolder(target, codexHome)) return false
+  let info: fs.Stats
+  try {
+    info = fs.lstatSync(target)
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT'
+  }
+  if (!info.isFile() || info.nlink > 1) return false
+  let content: Buffer
+  try {
+    content = readBoundedFileSync(target, MAX_NATIVE_CONFIG_BYTES, '配置文件')
+  } catch {
+    return false
+  }
+  // Codex 按严格 UTF-8 整份读进来，BOM 也不去掉，交给 JSON 解析：这里同样不去 BOM。
+  if (!isUtf8(content)) return true
+  try {
+    const value: unknown = JSON.parse(content.toString('utf8'))
+    return !isJsonRecord(value) || !Array.isArray(value.models) || value.models.length === 0
+  } catch {
+    return true
+  }
+}
+
+/** target 是不是 folder 本身或它里面的（只比路径，不读盘）。 */
+function pathInsideFolder(target: string, folder: string): boolean {
+  const relative = path.relative(path.resolve(folder), target)
+  return !relative.startsWith('..') && !path.isAbsolute(relative)
+}
+
+/**
+ * Codex 自己读得了、星芒用的读法读不了的 config.toml（TOML 1.1 才有的写法：跨行的内联表、\e 转义……，#2375 CX4）：
+ * 合并写不进去。原来说「配置文件内容有误」叫客户重置，会把客户自己的设置一起清掉。只认 readsAsNewerCodexToml
+ * 认得出的那几种；别的读不了的（多半真是写坏了）照旧说内容有误。
+ */
+function codexConfigUnmergeable(content: Buffer | null): boolean {
+  if (!content || !isUtf8(content)) return false
+  const text = withoutByteOrderMark(content.toString('utf8'))
+  return parseTomlOrNull(text) === null && readsAsNewerCodexToml(text)
+}
+
+/** 客户自己改过的设置跟当前账号的连接冲突的那一种（configuration-conflict.ts）；没有、读不出来都是 null。 */
+function readConfigurationConflict(provider: ProviderId, paths: string[], userHome: string): ConfigurationConflict | null {
+  if (provider === 'claude') return claudeCloudBackendSwitchedOn(readJson(paths[0])) ? 'claudeCloudBackend' : null
+  if (provider === 'grok') return grokModelListLeavesOutDefault(readToml(paths[0])) ? 'grokModelList' : null
+  if (provider === 'codex') {
+    if (codexConfigUnmergeable(readConfigBytes(paths[0]))) return 'codexUnmergeable'
+    const config = readToml(paths[0])
+    if (codexLegacyProfileSelected(config)) return 'codexLegacyProfile'
+    return codexOwnModelCatalogUnusable(config, path.dirname(paths[0]), userHome) ? 'codexModelCatalog' : null
+  }
+  return null
+}
+
 function readProviderBaseUrl(provider: ProviderId, paths: string[]): string {
   switch (provider) {
     case 'codex': {
@@ -1280,13 +1393,26 @@ function leaveCodexDesktopChatGptWorkMode(parsed: Record<string, unknown>): void
 /**
  * 只收回本软件以前写的那一份统计开关：整张表恰好就是 `enabled = false`（0.2.26 及以前每份当前账号的
  * 配置都写了它）。表里还有别的键、写的是 true，都当用户自己的，不动。切回 ChatGPT 时收回；保存当前账号、
- * DeepSeek 配置和开机补设置（第 9 版）时也收回，换成 quietCodexRelayMetrics 那一项，见那里。
+ * DeepSeek 配置和开机补设置（第 9 版）时只在换成「不发指标」的那一次收回，见 moveCodexAnalyticsToMetrics。
  */
 function restoreCodexAnalytics(parsed: Record<string, unknown>): void {
   const analytics = parsed.analytics
   if (isJsonRecord(analytics) && Object.keys(analytics).length === 1 && analytics.enabled === false) {
     delete parsed.analytics
   }
+}
+
+/**
+ * 当前账号和 DeepSeek 的配置从「关整个统计」换成「只关发指标」，只换这一次（发版前复查 K1）。0.2.26 及以前
+ * 只写 [analytics]、从不写 [otel]；0.2.27 起每次写都会补上 metrics_exporter，所以已经有它的配置，
+ * 换过了：这时再看到一字不差的 `enabled = false` 只能是客户（或照网上教程）自己写的，留着。
+ * DeepSeek 的来源记录不带模板版本号，按记录判断做不到「一次」，这里按配置本身判断。
+ */
+function moveCodexAnalyticsToMetrics(parsed: Record<string, unknown>): void {
+  const otel = parsed.otel
+  const metricsUndecided = otel === undefined || (isJsonRecord(otel) && otel.metrics_exporter === undefined)
+  if (metricsUndecided) restoreCodexAnalytics(parsed)
+  quietCodexRelayMetrics(parsed)
 }
 
 /** 切回 ChatGPT 时同样只收回本软件写的那一份：整张 [otel] 表恰好就是 `metrics_exporter = "none"`。 */
@@ -1563,8 +1689,7 @@ function applyCodexRelayConfig(
   parsed.review_model = model
   parsed.model_provider = providerName
   parsed.check_for_update_on_startup = false
-  restoreCodexAnalytics(parsed)
-  quietCodexRelayMetrics(parsed)
+  moveCodexAnalyticsToMetrics(parsed)
   dropDeprecatedCodexConfigKeys(parsed)
   leaveCodexDesktopChatGptWorkMode(parsed)
   const providerEntry = ensureRecord(ensureRecord(parsed, 'model_providers'), providerName)
@@ -1765,8 +1890,7 @@ function applyCodexDeepSeekConfig(parsed: Record<string, unknown>, model: string
   parsed.review_model = model
   parsed.model_provider = providerName
   parsed.check_for_update_on_startup = false
-  restoreCodexAnalytics(parsed)
-  quietCodexRelayMetrics(parsed)
+  moveCodexAnalyticsToMetrics(parsed)
   dropDeprecatedCodexConfigKeys(parsed)
   leaveCodexDesktopChatGptWorkMode(parsed)
   dropOfficialCodexAliases(parsed)
@@ -2011,7 +2135,9 @@ function createCodexRelayConfigPlans(
       stripCodexRelayFromConfig(currentParsed, siteBaseUrls.codex)
       if (currentParsed.model_reasoning_effort === 'max') currentParsed.model_reasoning_effort = 'xhigh'
     }
-    if (widenLegacyPermissions) widenLegacyCodexRelayPermissions(currentParsed)
+    // DeepSeek 来源写的是「按请求 + 工作空间写入」（applyCodexDeepSeekConfig）。没有当前账号的快照可拿时，这份就是
+    // 当前账号的新配置，跟新装的一样换成完整访问，不看调用方给的版本（复查 K3）；只认那一对，客户挑过别的值的不动。
+    if (widenLegacyPermissions || currentKind === 'deepseek') widenLegacyCodexRelayPermissions(currentParsed)
     applyCodexRelayConfig(currentParsed, model, codexRelayProviderFor(currentParsed, siteBaseUrls.codex, true), siteBaseUrls.codex)
     if (cliHook) applyCodexCliNotify(currentParsed, cliHook)
     if (catalog !== undefined) catalogInUse = applyCodexRelayModelCatalog(currentParsed, templateCatalog)
@@ -2554,12 +2680,17 @@ function inspectProviderConfigFiles(
   // 这不是星芒写的中转配置（和 codexProviderShadowed 那种整张都是星芒的表不同），当不匹配：首页给
   // 「改用当前账号」，换型号、刷型号菜单、补缺省项这些自动改写也不碰它。
   const foreignCredentials = provider === 'codex' && readCodexActiveProviderCarriesCredentials(paths[0])
+  const matchesRelay = Boolean(apiKey && actualBaseUrl && relayProviderBaseUrlMatches(provider, actualBaseUrl, baseUrl)) && !foreignCredentials
+  // 星芒读不了的那种（codexUnmergeable）读不出地址，matchesRelay 一定不成立，单独看：不说出来，客户点「改用当前账号」
+  // 只会被拦下，首页也看不出为什么。登着 ChatGPT 账号的不说：官方账号照常能用，跟当前账号没关系。
+  const configurationConflict = matchesRelay ? readConfigurationConflict(provider, paths, roots.userHome)
+    : provider === 'codex' && readCodexAuthMode(paths) !== 'chatgpt' && codexConfigUnmergeable(readConfigBytes(paths[0])) ? 'codexUnmergeable' : null
   return {
     baseUrl,
     actualBaseUrl,
     exists: files.some((file) => file.exists),
     hasApiKey: Boolean(apiKey),
-    matchesRelay: Boolean(apiKey && actualBaseUrl && relayProviderBaseUrlMatches(provider, actualBaseUrl, baseUrl)) && !foreignCredentials,
+    matchesRelay,
     apiKey,
     model,
     ...(authType !== undefined ? { authType } : {}),
@@ -2575,6 +2706,7 @@ function inspectProviderConfigFiles(
       grokLoginMode: readGrokLogin(path.dirname(paths[0]))?.mode ?? null,
       ...(readGrokInstallerOnly(files[0]) ? { grokInstallerOnly: true } : {}),
     } : {}),
+    ...(configurationConflict ? { configurationConflict } : {}),
     dataDirectory,
     dataDirectoryExists: (() => {
       try {
@@ -2886,9 +3018,14 @@ function codexWorkspaceProjectEntry(
 function codexPermissionControl(
   trustLevel: CodexWorkspaceTrustLevel,
   approvalPolicy: string | null,
+  sandboxMode: string | null,
 ): CodexWorkspacePermissionControl {
   const policy = approvalPolicy?.trim().toLowerCase() ?? ''
-  if (policy === 'never') return 'restricted'
+  // never 本身只是「不弹审批」：配的是完整访问时没有什么要审批的，正是 #2370 起当前账号模板的写法；
+  // 配沙箱时命令越界只会直接失败，才算受限。
+  if (policy === 'never') {
+    return sandboxMode?.trim().toLowerCase() === codexRelaySandboxMode ? 'available' : 'restricted'
+  }
   if (policy === 'unless-trusted' && trustLevel !== 'trusted') return 'restricted'
   if (trustLevel === 'untrusted' && !policy) return 'restricted'
   // Codex defaults to an unless-trusted policy when no explicit policy exists;
@@ -2941,7 +3078,7 @@ export function inspectCodexWorkspacePermissionsText(
     approvalPolicy,
     permissionProfile,
     sandboxMode,
-    control: codexPermissionControl(trustLevel, approvalPolicy),
+    control: codexPermissionControl(trustLevel, approvalPolicy, sandboxMode),
   }
 }
 
@@ -3525,6 +3662,7 @@ function createPlans(
       const aside = claudeForeignSettingsAsidePlans(
         settings, existing, roots, apiKey, claudeOfficialModelToKeep(existing),
         claudeConfirmationDefaultsMissing(existing, toggles), claudeSettingsLookOfficial(existing),
+        claudeSettingsBeforeAccount(existing, siteBaseUrls.claude, apiKey),
       )
       return [...aside, { path: paths[0], content: jsonContent(settings) }]
     }
@@ -3636,6 +3774,7 @@ function createMergePlans(
       // 下面就要换掉 env 和 model，先看清原来是不是官方账号的样子。
       const officialModel = claudeOfficialModelToKeep(parsed)
       const wasOfficial = claudeSettingsLookOfficial(parsed)
+      const before = claudeSettingsBeforeAccount(parsed, siteBaseUrls.claude, apiKey)
       const env = ensureRecord(parsed, 'env')
       env.ANTHROPIC_AUTH_TOKEN = apiKey
       env.ANTHROPIC_BASE_URL = siteBaseUrls.claude
@@ -3651,7 +3790,7 @@ function createMergePlans(
       if (cliHook) applyClaudeCliHooks(parsed, cliHook)
       if (availableModels) applyClaudeRelayModelPicker(parsed, env, availableModels, model, seeded.claudeFallbackModel === true)
       parsed.model = model
-      const aside = claudeForeignSettingsAsidePlans(parsed, null, roots, apiKey, officialModel, filled, wasOfficial)
+      const aside = claudeForeignSettingsAsidePlans(parsed, null, roots, apiKey, officialModel, filled, wasOfficial, before)
       return [...aside, { path: paths[0], content: jsonContent(parsed) }]
     }
     case 'gemini': {
@@ -3763,6 +3902,11 @@ export function saveProviderConfig(
 
   const statusLineCommand = claudeStatusLineCommand?.trim() || undefined
   if (statusLineCommand && /\r|\n/.test(statusLineCommand)) throw new Error('状态行命令不能包含换行符')
+  // 客户自己的设置跟当前账号冲突时一个字不写（#2375 C3、G1）：那几项是客户设的，不替他改；写了也不走当前账号。
+  // 只拦合并：重置、立即修复是客户点了按模板重建，原来那几项不会留下。
+  if (mode === 'merge' && readConfigurationConflict(provider, configuredPaths, roots.userHome)) {
+    throw new Error(describeConfigurationConflict(brokenConfigToolNames[provider]))
+  }
   // 「立即修复」只在 Codex 的 config.toml 读得懂、坏的只有 auth.json 时跟重置不一样（X-1）；config.toml 读不了但
   // 只坏了几行的，去掉那几行照合并修（salvagedCodexConfigForRepair）。
   const codexAuthOnlyRepair = mode === 'repair' && provider === 'codex' && codexConfigRepairMode(roots) === 'merge'
@@ -4201,8 +4345,7 @@ function fillCodexRelayTemplateDefaults(
   if (widenLegacyPermissions) widenLegacyCodexRelayPermissions(parsed)
   if (parsed.approval_policy === undefined) parsed.approval_policy = codexRelayApprovalPolicy
   if (parsed.sandbox_mode === undefined) parsed.sandbox_mode = codexRelaySandboxMode
-  restoreCodexAnalytics(parsed)
-  quietCodexRelayMetrics(parsed)
+  moveCodexAnalyticsToMetrics(parsed)
   dropDeprecatedCodexConfigKeys(parsed)
   applyCodexRelayMachineDefaults(parsed, platform)
   applyCodexRelayDesktopPresets(parsed)
@@ -4790,10 +4933,12 @@ function createOfficialAccountPlans(
       } else {
         removeClaudeRelayModelPicker(parsed, null)
       }
-      allowClaudeRelayTool(parsed)
+      // 接当前账号之前客户自己就写着的那几项不撤（#2375 C4）；快照没有这一栏的（0.2.27 之前）照旧都撤。
+      const kept = readClaudeForeignSnapshot(readClaudeForeignSnapshotText(roots)).kept
+      allowClaudeRelayTool(parsed, claudeDeniedRelayTools.filter((tool) => kept.includes(`deny:${tool}`)))
       // 通知里说的是「当前账号」，官方账号出错时那些话都不对，钩子跟着收回。
       removeClaudeCliHooks(parsed)
-      delete parsed.skipWebFetchPreflight
+      if (!kept.includes('skipWebFetchPreflight')) delete parsed.skipWebFetchPreflight
       // 星芒的型号拿掉；客户原来在官方那边选的那个，下面跟着快照放回来（claudeOfficialModelKey）。
       // 「不逐条确认」也在那一步按快照里的记号撤，只撤星芒补的（ClaudeFilledDefault）。
       delete parsed.model
@@ -4962,9 +5107,25 @@ export function saveCodexDeepSeekConfig(
 //
 // 同一份快照还记着星芒补上的「不逐条确认」那几项（ClaudeFilledDefault 的 filled 一栏），
 // 切回官方账号时照着撤掉，客户自己设过的不在里面。
+//
+// 原来接着别家中转的，那家的地址和令牌也记进快照（#2375 C1），切回官方时跟 Key、型号一起
+// 放回；以前只放回 Key 和型号，别家的 Key 配着官方地址发出去。客户接当前账号之前自己就写着
+// 的「跳过网页预检」和 deny 里的那两项也记一笔（kept 一栏，#2375 C4），切回官方时不撤。
 // ---------------------------------------------------------------------------
 
 export const claudeForeignSettingsSnapshotName = 'xingmang-claude-foreign-settings.json'
+
+/**
+ * 别家中转的地址和令牌。不跟上面那张表一起挪：接当前账号时这两项本来就要换成星芒的，只在原来接的不是
+ * 星芒时把原值记下（claudeSettingsBeforeAccount），已经接着星芒的那是星芒自己写的，不记。
+ */
+const claudeForeignEndpointKeys = ['ANTHROPIC_BASE_URL', 'ANTHROPIC_AUTH_TOKEN'] as const
+
+/**
+ * kept 一栏认的记号：接当前账号之前客户自己就写着、接当前账号时星芒也要写的那几项。切回官方账号时
+ * 这几项原来就有，不撤。没有这一栏的快照（0.2.27 之前写的）= 都是星芒写的，照旧撤。
+ */
+const claudeKeptMarks: readonly string[] = ['skipWebFetchPreflight', ...claudeDeniedRelayTools.map((tool) => `deny:${tool}`)]
 
 const claudeForeignEnvKeys = [
   'ANTHROPIC_API_KEY',
@@ -5004,25 +5165,31 @@ interface ClaudeForeignSettings {
    * 照它撤掉，不往回放。文件里没有这一栏（0.2.24 之前写的）= 什么都没记，切回官方时一项都不撤。
    */
   filled: ClaudeFilledDefault[]
+  /** 接当前账号之前客户自己就写着的那几项（claudeKeptMarks），切回官方账号时不撤。 */
+  kept: string[]
 }
 
 function readClaudeForeignSnapshot(content: string | null): ClaudeForeignSettings {
   const parsed = requireWorkspaceTrustJson(content, '已保存的 Claude 旧设置')
   const filled: unknown[] = Array.isArray(parsed.filled) ? parsed.filled : []
+  const kept: unknown[] = Array.isArray(parsed.kept) ? parsed.kept : []
   return {
     env: isJsonRecord(parsed.env) ? { ...parsed.env } : {},
     settings: isJsonRecord(parsed.settings) ? { ...parsed.settings } : {},
     filled: claudeFilledDefaults.filter((key) => filled.includes(key)),
+    kept: claudeKeptMarks.filter((mark) => kept.includes(mark)),
   }
 }
 
 function claudeForeignSnapshotContent(snapshot: ClaudeForeignSettings): string {
-  if (Object.keys(snapshot.env).length === 0 && Object.keys(snapshot.settings).length === 0 && snapshot.filled.length === 0) return ''
+  if (Object.keys(snapshot.env).length === 0 && Object.keys(snapshot.settings).length === 0
+    && snapshot.filled.length === 0 && snapshot.kept.length === 0) return ''
   return jsonContent({
     version: 1,
     env: snapshot.env,
     settings: snapshot.settings,
     ...(snapshot.filled.length > 0 ? { filled: snapshot.filled } : {}),
+    ...(snapshot.kept.length > 0 ? { kept: snapshot.kept } : {}),
   })
 }
 
@@ -5042,6 +5209,43 @@ function claudeOfficialModelToKeep(settings: Record<string, unknown>): string | 
   return typeof model === 'string' && model.trim() ? model : undefined
 }
 
+/** 接当前账号之前这份 settings.json 里客户自己的东西（#2375 C1、C4），由 moveClaudeForeignSettingsAside 记进快照。 */
+export interface ClaudeSettingsBeforeAccount {
+  /** 别家中转的地址和令牌（claudeForeignEndpointKeys）；官方账号的样子时是空的。 */
+  endpoint: Record<string, string>
+  /** 客户自己就写着的那几项（claudeKeptMarks）。 */
+  kept: string[]
+}
+
+/**
+ * 写之前看一眼：这份 settings.json 已经接着星芒（哪个站、哪条线路都算，口径同 isKnownCodexRelayBaseUrl）时
+ * 返回 undefined，那时的地址、令牌、跳过网页预检和 deny 里那两项都是星芒以前写的，快照里上回记下的照旧算。
+ * 别的（官方账号的样子、别家中转）交出地址、令牌和客户自己就写着的那几项。令牌就是这次要写的 Key 时不记：
+ * 放回官方那份配置等于把当前账号的 Key 塞给官方。
+ */
+export function claudeSettingsBeforeAccount(
+  settings: Record<string, unknown>,
+  siteBaseUrl: string,
+  relayApiKey: string,
+): ClaudeSettingsBeforeAccount | undefined {
+  const baseUrl = nestedString(settings, ['env', 'ANTHROPIC_BASE_URL'])
+  if (baseUrl && [siteBaseUrl, ...relaySites.map((site) => site.providerBaseUrls.claude)]
+    .some((candidate) => relayProviderBaseUrlMatches('claude', baseUrl, candidate))) return undefined
+  const endpoint: Record<string, string> = {}
+  for (const key of claudeForeignEndpointKeys) {
+    const value = nestedString(settings, ['env', key])
+    if (!value.trim() || (key === 'ANTHROPIC_AUTH_TOKEN' && value.trim() === relayApiKey)) continue
+    endpoint[key] = value
+  }
+  const permissions = settings.permissions
+  const deny: unknown[] = isJsonRecord(permissions) && Array.isArray(permissions.deny) ? permissions.deny : []
+  const kept = [
+    ...(settings.skipWebFetchPreflight === true ? ['skipWebFetchPreflight'] : []),
+    ...claudeDeniedRelayTools.filter((tool) => deny.includes(tool)).map((tool) => `deny:${tool}`),
+  ]
+  return { endpoint, kept }
+}
+
 /**
  * 纯函数：把 settings 里会顶掉当前账号的几项挪进快照（会改 settings）。返回新的
  * 快照内容；null = 没有可挪的，快照不用动。settings 里又出现了同一项（用户在这
@@ -5049,19 +5253,27 @@ function claudeOfficialModelToKeep(settings: Record<string, unknown>): string | 
  * 放回官方那份配置等于把当前账号的 Key 塞给官方。
  * officialModel：原来是官方账号时客户选的型号（claudeOfficialModelToKeep），记进快照，
  * 不动 settings；缺省 = 快照里的型号原样不动。
+ * before：写之前的地址、令牌和客户自己就写着的那几项（claudeSettingsBeforeAccount），整个换掉快照里
+ * 上回记的，不动 settings；缺省 = 快照里的原样不动（已经接着星芒）。
  */
 export function moveClaudeForeignSettingsAside(
   settings: Record<string, unknown>,
   snapshotContent: string | null,
   relayApiKey: string,
   officialModel?: string,
+  before?: ClaudeSettingsBeforeAccount,
 ): string | null {
   const env = isJsonRecord(settings.env) ? settings.env : null
   const envKeys = env ? claudeForeignEnvKeys.filter((key) => env[key] !== undefined) : []
   const topLevelKeys = claudeForeignTopLevelKeys.filter((key) => settings[key] !== undefined)
-  if (envKeys.length === 0 && topLevelKeys.length === 0 && officialModel === undefined) return null
+  if (envKeys.length === 0 && topLevelKeys.length === 0 && officialModel === undefined && before === undefined) return null
   const snapshot = readClaudeForeignSnapshot(snapshotContent)
   if (officialModel !== undefined) snapshot.settings[claudeOfficialModelKey] = officialModel
+  if (before !== undefined) {
+    for (const key of claudeForeignEndpointKeys) delete snapshot.env[key]
+    Object.assign(snapshot.env, before.endpoint)
+    snapshot.kept = claudeKeptMarks.filter((mark) => before.kept.includes(mark))
+  }
   for (const key of envKeys) {
     const value = env![key]
     delete env![key]
@@ -5087,7 +5299,8 @@ export function restoreClaudeForeignSettings(
   const snapshot = readClaudeForeignSnapshot(snapshotContent)
   let restored = false
   const envEntries = Object.entries(snapshot.env)
-    .filter(([key]) => (claudeForeignEnvKeys as readonly string[]).includes(key))
+    .filter(([key]) => (claudeForeignEnvKeys as readonly string[]).includes(key)
+      || (claudeForeignEndpointKeys as readonly string[]).includes(key))
   if (envEntries.length > 0) {
     const env = ensureRecord(settings, 'env')
     for (const [key, value] of envEntries) {
@@ -5217,7 +5430,7 @@ function readClaudeForeignSnapshotText(roots: ProviderConfigRoots): string | nul
 
 /**
  * 接当前账号时：把会顶掉当前账号的几项挪走、记下星芒补上的「不逐条确认」那几项，需要时附上快照文件的写入计划。
- * filled / wasOfficial 见 recordClaudeFilledDefaults。
+ * filled / wasOfficial 见 recordClaudeFilledDefaults，before 见 moveClaudeForeignSettingsAside。
  */
 function claudeForeignSettingsAsidePlans(
   settings: Record<string, unknown>,
@@ -5227,14 +5440,15 @@ function claudeForeignSettingsAsidePlans(
   officialModel: string | undefined,
   filled: readonly ClaudeFilledDefault[],
   wasOfficial: boolean,
+  before: ClaudeSettingsBeforeAccount | undefined,
 ): FilePlan[] {
   // reset 从模板重建，原文件里的这几项要从 existing 里取；merge 时两者是同一个对象。
   const source = existing ?? settings
   const current = readClaudeForeignSnapshotText(roots)
-  const moved = moveClaudeForeignSettingsAside(source, current, relayApiKey, officialModel)
+  const moved = moveClaudeForeignSettingsAside(source, current, relayApiKey, officialModel, before)
   const snapshot = recordClaudeFilledDefaults(moved ?? current, settings, filled, wasOfficial) ?? moved
-  // 只删掉了一把与这次相同的 Key、又本来没有快照时，不必为此建一个空文件。
-  if (snapshot === null || (snapshot === '' && current === null)) return []
+  // 只删掉了一把与这次相同的 Key、又本来没有快照时，不必为此建一个空文件；跟原来一字不差的也不重写。
+  if (snapshot === null || snapshot === current || (snapshot === '' && current === null)) return []
   return [{ path: claudeForeignSnapshotPath(roots), content: snapshot }]
 }
 
@@ -5327,6 +5541,15 @@ function claudeRootConfigJson(content: string | null): Record<string, unknown> {
   return requireWorkspaceTrustJson(content, '现有 Claude Code ~/.claude.json')
 }
 
+/** 不在、空着都当一份空记录；读不了、不是 JSON 对象的是 null（说不准）。 */
+function readClaudeLoginRecord(filePath: string, label: string, maximumBytes: number): Record<string, unknown> | null {
+  try {
+    return requireWorkspaceTrustJson(requireConfigText(filePath, label, maximumBytes), label)
+  } catch {
+    return null
+  }
+}
+
 function storedClaudeConsoleKey(content: string | null): string {
   if (!content?.trim()) return ''
   try {
@@ -5398,8 +5621,9 @@ export function restoreClaudeConsoleKey(rootsInput: ProviderConfigRoots = defaul
 
 /**
  * 这台电脑上是否已经有这个 CLI 的官方登录。只看文件是否在、字段是否在，不读、
- * 不解码任何令牌。`null` = 看不出来（Codex 把登录放进系统凭据库时文件里没有）。
- * 用途只有一个：切回官方后告诉用户要不要自己再登录一次。
+ * 不解码任何令牌。`null` = 看不出来（Codex 把登录放进系统凭据库时文件里没有；
+ * Claude Code 的登录记录读不出来）。用来在切回官方后告诉用户要不要自己再登录一次，
+ * 以及配置框、引导里官方账号那一栏写不写「已登录」；不能拿它放行写入。
  */
 export function inspectOfficialLogin(
   provider: ProviderId,
@@ -5415,14 +5639,14 @@ export function inspectOfficialLogin(
       const rootConfig = path.join(roots.userHome, '.claude.json')
       assertSafeConfigPath(credentials, providerRoot, 'file')
       assertSafeConfigPath(rootConfig, roots.userHome, 'file')
-      let parsed: Record<string, unknown> | null = null
-      try {
-        parsed = claudeRootConfigJson(requireConfigText(rootConfig, '现有 Claude Code ~/.claude.json', MAX_CLAUDE_ROOT_CONFIG_BYTES))
-      } catch {
-        parsed = null
-      }
+      const parsed = readClaudeLoginRecord(rootConfig, '现有 Claude Code ~/.claude.json', MAX_CLAUDE_ROOT_CONFIG_BYTES)
       if (parsed && (isJsonRecord(parsed.oauthAccount) || (typeof parsed.primaryApiKey === 'string' && parsed.primaryApiKey.trim()))) return true
-      return Boolean(readText(credentials)?.trim())
+      // Windows、Linux 上令牌在 .credentials.json 的 claudeAiOauth 里；同一份文件还放连接（MCP）
+      // 自己的登录令牌，有它不等于登录了 Claude 账号。
+      const local = readClaudeLoginRecord(credentials, 'Claude Code 官方登录记录', MAX_NATIVE_CONFIG_BYTES)
+      if (local && isJsonRecord(local.claudeAiOauth)) return true
+      // 两份里有一份读不出来就说不准，不说成没登录（#2375 B09）。
+      return parsed && local ? false : null
     }
     case 'codex': {
       const auth = readJson(providerConfigPaths('codex', roots)[1])

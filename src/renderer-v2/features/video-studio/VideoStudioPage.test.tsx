@@ -38,7 +38,7 @@ function clip(letter: string): AiVideoClip {
 
 // 开着的那一条视频存着的样子；首屏渲染不会写回去。
 function sourceOf(project: VideoStudioProject | null, warning = ''): VideoStudioSource {
-  return { read: () => project ?? createVideoStudioProject(), write: () => { throw new Error('a static render must not save the project') }, warning }
+  return { read: () => project ?? createVideoStudioProject(), write: () => { throw new Error('a static render must not save the project') }, save: () => { throw new Error('a static render must not save the project') }, warning }
 }
 
 function render(access: VideoStudioAccess, project: VideoStudioProject | null = null, warning = '', library?: VideoStudioLibraryPicker, defaultCollapseIdea = false) {
@@ -63,6 +63,8 @@ describe('VideoStudioPage', () => {
     expect(markup).toContain('data-testid="page-video"')
     expect(markup).toContain('data-testid="video-guest"')
     expect(markup).toContain('登录后可用')
+    // 两套包共用这一句，不写站名（J-1，yoyo 12-15「切换提示去站名」）。
+    expect(markup).toContain('生成视频将使用账号额度，请先登录。')
     expect(markup).toContain('data-testid="video-login"')
     expect(markup).not.toContain('data-testid="video-idea-input"')
   })

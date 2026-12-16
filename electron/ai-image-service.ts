@@ -37,8 +37,9 @@ const AI_ASSET_DOWNLOAD_ERROR_CODE = 'AI_IMAGE_DOWNLOAD_FAILED'
 // 一单只是一两条链接，记 32 单足够，再多丢最早的。只在内存里：链接带签名，不写盘、不交给页面。
 const HELD_DOWNLOAD_TTL_MS = 24 * 60 * 60 * 1000
 const MAXIMUM_HELD_DOWNLOADS = 32
-// 「重新下载」时对方回这两个，链接就是没了：出图那一刻已经隔着 2、5、10、20 秒等过一轮，不会再是「图还没放好」。
-const EXPIRED_DOWNLOAD_STATUSES = new Set([404, 410])
+// 「重新下载」时对方回这几个，链接就是没了：出图那一刻已经隔着 2、5、10、20 秒等过一轮，不会再是「图还没放好」。
+// 带签名的对象存储链接过了期回的是 403（拒绝签名），不是 404：以前当网络问题留着按钮，怎么点都是 403（复查 C4-25）。
+const EXPIRED_DOWNLOAD_STATUSES = new Set([403, 404, 410])
 /** 停止以后才收到的图，钱已经扣了，存好后在素材栏里带着这个标签（#1394 第 6 条）。素材标签最多 32 字。 */
 export const chargedAfterStopAssetTag = '已停止，但已扣费'
 
@@ -762,7 +763,7 @@ export function createAiImageService(options: {
 
   /**
    * 客户点「重新下载」：照记着的链接再下一次，存进出图时那个账号、那个项目。不发生图请求，不扣费。
-   * 对方说链接没了（404、410）就不再记着；连不上、超时这类留着，还能再点。
+   * 对方说链接没了（403 签名过期、404、410）就不再记着；连不上、超时这类留着，还能再点。
    */
   async function retryDownload(userId: number, requestIdInput: string, expectedProjectId?: string): Promise<GeneratedAiAsset[]> {
     const requestId = requiredRequestId(requestIdInput)

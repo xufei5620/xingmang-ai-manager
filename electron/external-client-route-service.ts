@@ -18,7 +18,7 @@ import { inspectClaudeDesktopStoreVirtualization } from './claude-desktop-manife
 import { resolveClaudeDesktopPaths } from './claude-desktop-paths'
 import { assertClaudeDesktopUnmanaged } from './claude-desktop-policy'
 import { resolveClaudeDesktopModels } from './claude-desktop-models'
-import { runClaudeDesktopModelTopUp } from './claude-desktop-model-topup'
+import { planClaudeDesktopModelCheck, readClaudeDesktopModelRecord, writeClaudeDesktopModelRecord } from './claude-desktop-model-check'
 import { trustedCommandEnvironment } from './command-runner'
 import { buildGatewayMessagesProbe, runConnectionProbe } from './connection-check'
 import { type ExternalClientCheckResult, runExternalClientCheck } from './external-client-connection'
@@ -135,6 +135,24 @@ export function openCodeConfiguredByEnvironment(env: NodeJS.ProcessEnv): boolean
 
 // 保存 Claude Desktop 配置时试一个型号最多等多久。试的那几个不通只是菜单里少一个，不值得照自检默认的 20 秒等。
 const claudeDesktopModelProbeTimeoutMs = 8_000
+
+/** 保存 Claude Desktop 配置时刚用这把密钥试通过的型号（选中的那个不在里面，它没单独试）。 */
+export interface ClaudeDesktopAnsweredModels {
+  apiKey: string
+  models: readonly string[]
+}
+
+/**
+ * 保存后的复测还要不要照 Claude Desktop 开机检查挑的那个型号再发一条：读回来的还是保存时试的那把密钥，
+ * 那个型号几秒前又刚试通过，就不用。不是同一把（读回来的不是刚写的）照旧发。
+ */
+export function claudeDesktopStartupCheckAnswered(
+  credential: { apiKey: string; startupCheckModel?: string | null },
+  answered: ClaudeDesktopAnsweredModels | undefined,
+): boolean {
+  const model = credential.startupCheckModel
+  return Boolean(model && answered && credential.apiKey === answered.apiKey && answered.models.includes(model))
+}
 
 /** 外部客户端要用、但归别处管的那一样，由 createSystemService 传进来。 */
 export interface ExternalClientRouteServiceDependencies {
@@ -305,6 +323,9 @@ export function createExternalClientRouteService(context: ServiceContext, depend
   // 换完又回到原来那份（推测是客户端退出时把旧配置写了回去），要能在日志里说出来。
   const externalRoutesFollowed = new Map<string, { from: RelayEndpointId; baseUrl: string; apiKey: string }>()
   const managerDataDirectory = serviceOptions.managerDataDirectory ?? path.join(providerRoots.userHome, '.xingmang-ai-manager')
+  // 开机核型号（checkClaudeDesktopModels）核出 Claude Desktop 要客户保存一次：是哪个账号、哪个站核出来的。只在内存里，
+  // 下次开机重核；客户保存一次就清掉。
+  let claudeDesktopModelsOutdated: { owner: string; site: string } | null = null
   /**
    * 读写 WorkBuddy、OpenCode 配置用的目录。WorkBuddy 按这次认出来的是哪几版，每版各一份 models.json（国内版、海外版
    * 文件夹不同）；没认出来时照旧只有国内版那份。OpenCode 跟着 XDG_CONFIG_HOME，不是完整路径的由调用方先拦下。
@@ -368,7 +389,8 @@ export function createExternalClientRouteService(context: ServiceContext, depend
     const { baseUrl, belongsToCurrentAccount } = externalClientContext(status.tool)
     if (status.tool === 'claudeDesktop') {
       try {
-        return { ...status, ...await (await claudeDesktopConfig(status)).inspectConnection(baseUrl, belongsToCurrentAccount) }
+        const connection = await (await claudeDesktopConfig(status)).inspectConnection(baseUrl, belongsToCurrentAccount)
+        return { ...status, ...connection, ...(claudeDesktopModelsOutdatedFor(connection) ? { modelsOutdated: true } : {}) }
       } catch {
         return { ...status, configured: false, model: null, configurationSource: 'unknown',
           configurationError: 'Claude Desktop 本地配置目录无法确认，请重新检测。' }
@@ -393,6 +415,7 @@ export function createExternalClientRouteService(context: ServiceContext, depend
     status: ExternalClientRuntimeStatus,
     baseUrl: string,
     belongsToCurrentAccount: (apiKey: string) => boolean,
+    savedModel?: string,
   ): Promise<ExternalToolProbeCredential | null> {
     try {
       if (status.tool === 'claudeDesktop') {
@@ -401,7 +424,7 @@ export function createExternalClientRouteService(context: ServiceContext, depend
       const xdgConfig = providerRoots.userHome === os.homedir() ? process.env.XDG_CONFIG_HOME : undefined
       if (xdgConfig && !path.isAbsolute(xdgConfig)) return null
       const externalPlatform = platform === 'win32' || platform === 'darwin' ? platform : 'linux'
-      return resolveExternalToolProbeCredential(status.tool, externalPlatform, externalToolRoots(status), baseUrl, belongsToCurrentAccount)
+      return resolveExternalToolProbeCredential(status.tool, externalPlatform, externalToolRoots(status), baseUrl, belongsToCurrentAccount, savedModel)
     } catch {
       // 读不出来不是自检失败，是「本地配置」层的结论，由 describeExternalClient
       // 那一份已经算出来的 configurationSource 去说。
@@ -410,11 +433,15 @@ export function createExternalClientRouteService(context: ServiceContext, depend
   }
   /**
    * 外部客户端的连接自检。「检查」页与保存后的复测走同一条路，所以两处永远
-   * 给同一句结论。
+   * 给同一句结论。answered 是保存时刚用同一把密钥照 Claude Desktop 开机检查那条请求试通过的型号：
+   * 它开机要挑的正是其中一个时，复测不再给它发一遍（每发一条都是一条扣钱的对话，yoyo 2026-12-14），
+   * 默认那个照旧发，读回来的密钥和地址还是靠它核。
    */
   async function checkExternalClientConnection(
     tool: ExternalToolId,
     knownStatus?: ExternalClientRuntimeStatus | null,
+    savedModel?: string,
+    answered?: ClaudeDesktopAnsweredModels,
   ): Promise<ExternalClientCheckResult> {
     const { activeSite, baseUrl, belongsToCurrentAccount } = externalClientContext(tool)
     // 装没装这件事只在 Windows 上要跑一轮 PowerShell 盘点。调用方手里已经有一份
@@ -422,7 +449,7 @@ export function createExternalClientRouteService(context: ServiceContext, depend
     const status = knownStatus ?? (await externalClientRuntime.scan()).find((entry) => entry.tool === tool) ?? null
     const described = status ? await describeExternalClient(status) : null
     const credential = status && described?.configurationSource === 'xingmang'
-      ? await externalClientProbeCredential(status, baseUrl, belongsToCurrentAccount)
+      ? await externalClientProbeCredential(status, baseUrl, belongsToCurrentAccount, savedModel)
       : null
     return runExternalClientCheck({
       tool,
@@ -432,7 +459,7 @@ export function createExternalClientRouteService(context: ServiceContext, depend
       configurationError: described?.configurationError ?? null,
       model: credential?.model ?? described?.model ?? null,
       apiKey: credential?.apiKey ?? null,
-      ...(credential?.startupCheckModel ? { startupCheckModel: credential.startupCheckModel } : {}),
+      ...(credential?.startupCheckModel && !claudeDesktopStartupCheckAnswered(credential, answered) ? { startupCheckModel: credential.startupCheckModel } : {}),
       ...(described?.officialAccount ? { officialAccount: true } : {}),
     }, activeSite.id, { fetch: serviceOptions.relayFetch })
   }
@@ -526,9 +553,11 @@ export function createExternalClientRouteService(context: ServiceContext, depend
   async function verifySavedExternalClient(
     tool: ExternalToolId,
     knownStatus?: ExternalClientRuntimeStatus | null,
+    savedModel?: string,
+    answered?: ClaudeDesktopAnsweredModels,
   ): Promise<ExternalClientCheckResult | null> {
     try {
-      return await checkExternalClientConnection(tool, knownStatus)
+      return await checkExternalClientConnection(tool, knownStatus, savedModel, answered)
     } catch {
       return null
     }
@@ -572,10 +601,15 @@ export function createExternalClientRouteService(context: ServiceContext, depend
         // 请求各发一个字，试通了才放进去（claude-desktop-models.ts）：0.2.12 把列着的全写进去（#685），里面有发不
         // 通的，客户那边就型号被拒、发消息没回复；#746 起只写一个，客户又在 Claude Desktop 里换不了型号。
         const baseUrl = activeSite.providerBaseUrls.claude
-        const selection = await resolveClaudeDesktopModels(model, models, async (candidate) => (await runConnectionProbe(
-          buildGatewayMessagesProbe(externalClientNames.claudeDesktop, baseUrl, candidate, apiKey),
-          { fetch: serviceOptions.relayFetch, timeoutMs: claudeDesktopModelProbeTimeoutMs },
-        )).ok)
+        const selection = await resolveClaudeDesktopModels(model, models, async (candidate) => {
+          // 试到一半换了账号：还没派出去的型号不再拿上一个账号的密钥去试（#2375 C2）。这里抛错算没通，
+          // 试完紧跟着那次 assertContext 照旧把整次保存停下。
+          assertContext()
+          return (await runConnectionProbe(
+            buildGatewayMessagesProbe(externalClientNames.claudeDesktop, baseUrl, candidate, apiKey),
+            { fetch: serviceOptions.relayFetch, timeoutMs: claudeDesktopModelProbeTimeoutMs },
+          )).ok
+        })
         assertContext()
         runtimeLog?.log('info', 'config', 'external-client.claude-desktop.models', 'Claude Desktop 型号菜单只放试通了的型号', {
           models: selection.models.length, rejected: selection.rejected,
@@ -589,7 +623,10 @@ export function createExternalClientRouteService(context: ServiceContext, depend
         const result = await gateway.saveGateway(input)
         assertContext()
         if (owner) await externalOwnership.write(tool, owner, baseUrl, apiKey, keySource)
-        const connection = await verifySavedExternalClient(tool, status)
+        // 保存那一下候选都看过了：首页「立即同步」那一句收起，这把密钥列着的 Claude 型号记一笔，开机不再当新上的。
+        claudeDesktopModelsOutdated = null
+        await recordClaudeDesktopModels(gateway, apiKey, models)
+        const connection = await verifySavedExternalClient(tool, status, undefined, { apiKey, models: selection.models.slice(1) })
         return { tool, model, path: result.path, files: result.files, backups: result.backups,
           outcome: 'configured', message: result.warnings.join(' '),
           restartRequired: result.restartRequired,
@@ -612,7 +649,8 @@ export function createExternalClientRouteService(context: ServiceContext, depend
       }, { beforeReplace: assertContext })
       assertContext()
       if (owner) await externalOwnership.write(tool, owner, activeSite.providerBaseUrls.codex, apiKey, keySource)
-      const connection = await verifySavedExternalClient(tool, latestExternalClients?.find((entry) => entry.tool === tool))
+      // WorkBuddy 里星芒的模型可以有好几条：测刚保存的这一条，不测以前存的第一条（#2375 O3）。
+      const connection = await verifySavedExternalClient(tool, latestExternalClients?.find((entry) => entry.tool === tool), tool === 'workbuddy' ? model : undefined)
       return { tool, model, path: result.path, files: result.files, backups: result.backups, outcome: 'configured',
         message: tool === 'workbuddy' ? '配置已写入 WorkBuddy 桌面端。请重新进入「设置 → 模型」选择该模型；如列表未刷新，请重启 WorkBuddy。'
           : '已连接完成。请关闭 OpenCode 后重新打开即可使用；如您在某个项目中单独为 OpenCode 配置过模型，该项目以您自己的配置为准。',
@@ -639,73 +677,93 @@ export function createExternalClientRouteService(context: ServiceContext, depend
       })
     }
   }
-  // 开机补型号正在跑的那一次：main.ts 开机只叫一次，这里再挡一下同时叫两次。
-  let toppingUpClaudeDesktopModels: Promise<void> | null = null
+  // 开机核型号正在跑的那一次：main.ts 开机只叫一次，这里再挡一下同时叫两次。
+  let checkingClaudeDesktopModels: Promise<void> | null = null
   /**
-   * 开机替 Claude Desktop 把当前账号新上的 Claude 型号补进菜单（claude-desktop-model-topup.ts，yoyo 2026-11-12「1 2 3 做」
-   * 第 1 条）。只补星芒替当前账号写的、正在用的、地址在当前线路上的那一份，菜单里原来的一个不删、默认那个不动；
-   * Claude Desktop 开着（或者看不出开没开）这次就不补，也不回头等它退出，下次开机再看。查型号、逐个试都在队外做，
-   * 只有最后那一笔写排进写配置的队，写之前再盘点一次它关着。从不抛错，出了岔子只记运行日志，界面上什么都不说。
+   * 开机核一次 Claude Desktop 的型号菜单（0.2.27 复查 L1，claude-desktop-model-check.ts）：只读这把密钥列着的型号，一条
+   * 消息都不发。只看星芒替当前账号写的、正在用的、地址在当前线路上的那一份。菜单里有、列表里没有的，Claude Desktop 关着
+   * 才拿掉（排进写配置的队，写之前再盘点一次它关着），开着就这次不动、下次开机再看；有新上的或者一个都对不上了，记在
+   * claudeDesktopModelsOutdated，首页那张卡提示客户保存一次。核完有要说的、或者拿掉了型号，叫一声界面重读客户端那一栏。
+   * 从不抛错，出了岔子只记运行日志。
    */
-  function topUpClaudeDesktopModels(): Promise<void> {
-    toppingUpClaudeDesktopModels ??= topUpClaudeDesktopModelsOnce().finally(() => { toppingUpClaudeDesktopModels = null })
-    return toppingUpClaudeDesktopModels
+  function checkClaudeDesktopModels(): Promise<void> {
+    checkingClaudeDesktopModels ??= checkClaudeDesktopModelsOnce().finally(() => { checkingClaudeDesktopModels = null })
+    return checkingClaudeDesktopModels
   }
-  async function topUpClaudeDesktopModelsOnce(): Promise<void> {
+  async function checkClaudeDesktopModelsOnce(): Promise<void> {
     const tool = 'claudeDesktop'
     const name = externalClientNames[tool]
     const { activeSite, owner, baseUrl, belongsToCurrentAccount } = externalClientContext(tool)
     if (owner === null) return
     const assertContext = () => {
       if (activeRelaySite().id !== activeSite.id || (serviceOptions.getExternalClientAccountId?.() ?? null) !== owner) {
-        throw new Error('账号已变化，这次不补型号')
+        throw new Error('账号已变化，这次不核型号')
       }
     }
+    let changed = false
     try {
       const status = (await externalClientRuntime.scan()).find((entry) => entry.tool === tool)
       if (!status?.installed || status.detectionError) return
-      if (status.running) {
-        runtimeLog?.log('info', 'config', 'external-client.claude-desktop.models.top-up-skipped', `${name} 开着，这次不补型号`, { reason: 'running' })
-        return
-      }
       const menu = await (await claudeDesktopConfig(status)).inspectOwnedModelMenu()
       // 不是星芒替当前账号写的、不在当前线路上（换线路那边会先换过去）、没写清单（Claude Desktop 自己问网关要）、
-      // 还是 0.2.12 那串写法（留给开机修复）的，都不补。
+      // 还是 0.2.12 那串写法（留给开机修复）的，都不核。
       if (!menu || !sameRouteUrl(menu.baseUrl, baseUrl) || !belongsToCurrentAccount(menu.apiKey) || !menu.models.length || menu.legacy) return
       const offered = await fetchAvailableModels(menu.apiKey, { site: activeSite })
       assertContext()
-      const report = await runClaudeDesktopModelTopUp({
-        dataDirectory: managerDataDirectory,
-        menu,
-        offered,
-        // 和保存配置时一样，照 Claude Desktop 的开机检查发一个字。
-        probe: async (model) => (await runConnectionProbe(
-          buildGatewayMessagesProbe(name, baseUrl, model, menu.apiKey),
-          { fetch: serviceOptions.relayFetch, timeoutMs: claudeDesktopModelProbeTimeoutMs },
-        )).ok,
-        // 试到一半换了账号、退出了：剩下的不再拿上一个账号的密钥试（总单 #67）。
-        assertCurrent: assertContext,
-        add: (models) => queueExternalConfigWork(async () => {
+      const plan = planClaudeDesktopModelCheck(menu.models, offered, await readClaudeDesktopModelRecord(managerDataDirectory, menu))
+      assertContext()
+      if (plan.outdated) {
+        claudeDesktopModelsOutdated = { owner, site: activeSite.id }
+        changed = true
+      }
+      let removed: string[] = []
+      if (plan.stale.length && status.running) {
+        runtimeLog?.log('info', 'config', 'external-client.claude-desktop.models.prune-skipped', `${name} 开着，这次不拿掉停用的型号`, { reason: 'running', stale: plan.stale })
+      } else if (plan.stale.length) {
+        removed = await queueExternalConfigWork(async () => {
           assertContext()
-          // 动文件之前再盘点一次开没开（同换线路）：客户可能是在试型号那几秒里打开的。
+          // 动文件之前再盘点一次开没开（同换线路）：客户可能是在读型号那几秒里打开的。
           const recheck = async () => {
             const latest = (await externalClientRuntime.scan({ fresh: true })).find((entry) => entry.tool === tool)
-            if (latest?.running) throw new Error(`${name} 已经打开了，这次不补型号`)
-            if (!latest?.installed || latest.detectionError) throw new Error(`${name} 这次没认出来开没开，这次不补型号`)
+            if (latest?.running) throw new Error(`${name} 已经打开了，这次不拿掉型号`)
+            if (!latest?.installed || latest.detectionError) throw new Error(`${name} 这次没认出来开没开，这次不拿掉型号`)
             assertContext()
           }
-          const saved = await (await claudeDesktopConfig(status, assertContext)).addModels({ baseUrl: menu.baseUrl, apiKey: menu.apiKey }, models, recheck)
-          return saved.added
-        }),
-      })
-      if (report.added.length || report.rejected.length || report.overflow.length) {
-        runtimeLog?.log('info', 'config', 'external-client.claude-desktop.models.topped-up', report.added.length
-          ? `已把当前账号新上的型号补进 ${name} 的型号菜单` : `${name} 的型号菜单这次没有补进新型号`, {
-          added: report.added, rejected: report.rejected, overflow: report.overflow,
+          const saved = await (await claudeDesktopConfig(status, assertContext)).removeModels({ baseUrl: menu.baseUrl, apiKey: menu.apiKey }, plan.stale, recheck)
+          return saved.removed
+        })
+        if (removed.length) changed = true
+      }
+      if (plan.outdated || removed.length) {
+        runtimeLog?.log('info', 'config', 'external-client.claude-desktop.models.checked', removed.length
+          ? `已从 ${name} 的型号菜单拿掉服务端停用的型号` : `${name} 的型号菜单需要重新保存一次`, {
+          removed, fresh: plan.fresh, outdated: plan.outdated,
         })
       }
     } catch (error) {
-      runtimeLog?.log('warn', 'config', 'external-client.claude-desktop.models.top-up-failed', `${name} 的型号菜单这次没补成，下次开机再看`, {
+      runtimeLog?.log('warn', 'config', 'external-client.claude-desktop.models.check-failed', `${name} 的型号菜单这次没核成，下次开机再看`, {
+        reason: credentialFailureReason(error),
+      })
+    } finally {
+      if (changed) serviceOptions.onExternalClientsChanged?.()
+    }
+  }
+  /**
+   * 首页 Claude Desktop 卡上那句「可用模型已更新」挂不挂：开机核出来要客户保存一次、还是同一个账号同一个站，而且正在用的
+   * 就是当前账号那份（官方登录、被 CC Switch 接管的那会儿另有说法）。客户保存一次就收起（configureExternalTool）。
+   */
+  function claudeDesktopModelsOutdatedFor(connection: Pick<ExternalClientStatus, 'configured' | 'officialAccount' | 'ccSwitchProfile'>): boolean {
+    const flagged = claudeDesktopModelsOutdated
+    return flagged !== null && connection.configured && connection.officialAccount !== true && connection.ccSwitchProfile !== true
+      && flagged.site === activeRelaySite().id && flagged.owner === (serviceOptions.getExternalClientAccountId?.() ?? null)
+  }
+  /** 保存成了以后记下这把密钥列着的 Claude 型号（claude-desktop-model-check.ts）。记不下只进运行日志，保存照样算成。 */
+  async function recordClaudeDesktopModels(gateway: Awaited<ReturnType<typeof claudeDesktopConfig>>, apiKey: string, offered: readonly string[]): Promise<void> {
+    try {
+      const menu = await gateway.inspectOwnedModelMenu()
+      if (menu?.apiKey === apiKey) await writeClaudeDesktopModelRecord(managerDataDirectory, menu, offered)
+    } catch (error) {
+      runtimeLog?.log('warn', 'config', 'external-client.claude-desktop.models.record-failed', 'Claude Desktop 的型号记录这次没写成，下次开机按没有记录核', {
         reason: credentialFailureReason(error),
       })
     }
@@ -1272,7 +1330,7 @@ export function createExternalClientRouteService(context: ServiceContext, depend
     recheckPendingExternalRoutes,
     followManagedKeysNow,
     cancelPendingExternalRouteRecheck,
-    topUpClaudeDesktopModels,
+    checkClaudeDesktopModels,
     seedClaudeDesktopWorkspace,
   }
 }

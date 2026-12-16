@@ -94,14 +94,28 @@ function claimsConflict(left: InstallationQueueClaims, right: InstallationQueueC
 const runtimeInstallKeys = new Set(['runtime:node', 'runtime:python', 'runtime:git'])
 const codexDesktopChangeKeys = new Set(['desktop:codex:install', 'desktop:codex:uninstall', 'desktop:codex:reset'])
 const leftoverCleanupKeys = new Set(['maintenance:install-leftovers', 'maintenance:install-leftovers-manual'])
+const extensionCommandKeyPattern = /^extension:([^:]+):\d+$/
+
+/**
+ * 插件页替某个命令行工具跑的一条命令在队列里的 key。每条带一个不重复的序号：队列把同 key 的合成一次，
+ * 插件页先后两条不同的命令（装插件 A、再装插件 B）不能被当成同一件事。
+ */
+export function extensionCommandQueueKey(provider: string, sequence: number): string {
+  return `extension:${provider}:${sequence}`
+}
 
 /**
  * 星芒自己那条安装队列里每一项要占的东西（I11）。以前所有装、卸、打开排成一条队：Codex 桌面端
  * 下十几分钟，别的工具既打不开也装不了（yoyo 2026-12-04 真机）。现在只让真会撞上的排队：
  *
  * - `tool:<工具>`：同一个工具的装、卸、打开一次只做一件，打开不会从换了一半的目录起。
- * - `runtime`：命令行工具跑在上面的 Node.js、Git、Python。单独装它们时谁都不能用；装、卸命令行工具和
- *   打开命令行工具只是在用它（shared）。
+ * - `program:<工具>`：这个命令行工具装好的那份程序。装、卸、清理它时独占；插件页替它跑的命令（列连接和插件、
+ *   装卸插件和连接、加插件市场、登录连接）只是在用，几条可以同时跑，也不挡首页打开它。以前这些命令不进队列：
+ *   首页正在更新 Claude Code 时插件页起一条 `claude …`，Windows 上程序文件开着就换不掉，更新可能失败；命令也
+ *   可能从换了一半的目录起（C4-41）。它们不占 `npm`，理由同下面「打开」：管理员模式下整个托管目录一起换，
+ *   别的工具装到换目录那一下也可能碰上，但插件页的命令只跑几秒，占 `npm` 就得等别的工具整个装完。
+ * - `runtime`：命令行工具跑在上面的 Node.js、Git、Python。单独装它们时谁都不能用；装、卸命令行工具、
+ *   打开命令行工具和插件页替它们跑的命令只是在用它（shared）。
  * - `npm`：星芒替命令行工具管的那份全局目录和缓存，外加装工具时可能顺手装、换 Node.js（同一个
  *   nodeRuntimeInstall 标记）。装、卸命令行工具和装运行环境一次只做一件：托管目录是整份复制、装好再
  *   整体改名换上，两边同时做后换的会把先换的冲掉。打开命令行工具不占它：只读，读到的是换之前或换之后
@@ -121,8 +135,12 @@ export function resolveInstallationQueueClaims(key: string): InstallationQueueCl
   }
   const cliChange = /^cli:(?:install|uninstall|clean-leftovers):([^:]+)$/.exec(key)
   if (cliChange) {
-    return { claims: [exclusive(`tool:${cliChange[1]}`), exclusive('npm'), shared('runtime'), shared('downloads')] }
+    return {
+      claims: [exclusive(`tool:${cliChange[1]}`), exclusive(`program:${cliChange[1]}`), exclusive('npm'), shared('runtime'), shared('downloads')],
+    }
   }
+  const extensionCommand = extensionCommandKeyPattern.exec(key)
+  if (extensionCommand) return { claims: [shared(`program:${extensionCommand[1]}`), shared('runtime')] }
   // 各家命令行工具、手机遥控起的 Codex、Antigravity 命令行的「打开」都是 cli:launch:<工具>:…。
   const cliLaunch = /^cli:launch:([^:]+)(?::|$)/.exec(key)
   if (cliLaunch) return { claims: [exclusive(`tool:${cliLaunch[1]}`), shared('runtime')] }

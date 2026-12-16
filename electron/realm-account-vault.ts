@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
 import {
-  isRealmRecord, parseRealmSavedAccount, realmAccountSummary, realmOwnerKey, RealmAccountError,
+  accountRealms, isRealmRecord, parseRealmSavedAccount, realmAccountSummary, realmOwnerKey, RealmAccountError,
   requireAccountRealm, requireRealmUserId,
   type AccountRealmId, type RealmAccountOwner, type RealmAccountSummary, type RealmCredential, type RealmSavedAccount,
 } from './realm-account'
@@ -8,8 +8,19 @@ import { classifyStorageFailure } from './startup-failure'
 
 const maxFileBytes = 512 * 1024
 const maxPlaintextBytes = 320 * 1024
+// 每一种账号各自最多存这么多。两套包（星芒站、历史站）共用本机这一份账号库，切换列表只列本套那一种
+// （#2290）：以前合起来算 16 个，满了报「已满」，占名额的另一种账号在列表里看不到、照提示删不掉
+// （0.2.27 发版前复查第 2 块第 8 条）。注意 0.2.27 以前的版本只认合计 16 个以内的库：两种合起来存过
+// 16 个以上，再回到旧版（撤回某一版时会退回去）会当成读不出、要重新登录一次，库留一份 .unreadable 备份。
 const maxAccounts = 16
+const maxStoredAccounts = maxAccounts * Object.keys(accountRealms).length
 const maxLoginHints = 64
+
+function exceedsRealmLimit(accounts: readonly RealmAccountOwner[]): boolean {
+  const counts = new Map<AccountRealmId, number>()
+  for (const account of accounts) counts.set(account.realmId, (counts.get(account.realmId) ?? 0) + 1)
+  return [...counts.values()].some((count) => count > maxAccounts)
+}
 
 /** Inject safeStorage and safe-local-data here; never supply unbounded raw fs writes. */
 export interface RealmVaultStorage {
@@ -202,8 +213,9 @@ export function createRealmAccountVault(storage: RealmVaultStorage): RealmAccoun
     try { data = JSON.parse(plaintext) } catch { throw new RealmVaultStorageError('parse') }
     if (!isRealmRecord(data)) throw new RealmVaultStorageError('parse')
     try {
-      if (data.version !== 2 || !Array.isArray(data.accounts) || data.accounts.length > maxAccounts) throw new Error()
+      if (data.version !== 2 || !Array.isArray(data.accounts) || data.accounts.length > maxStoredAccounts) throw new Error()
       const accounts = data.accounts.map(parseRealmSavedAccount)
+      if (exceedsRealmLimit(accounts)) throw new Error()
       const ids = new Set(accounts.map(realmOwnerKey))
       if (ids.size !== accounts.length || (data.activeId !== null && (typeof data.activeId !== 'string' || !ids.has(data.activeId)))) throw new Error()
       if (data.legacyMigrated !== undefined && typeof data.legacyMigrated !== 'boolean') throw new Error()
@@ -286,7 +298,7 @@ export function createRealmAccountVault(storage: RealmVaultStorage): RealmAccoun
       const before = entries.size
       for (const entry of captured) if (!entries.has(realmOwnerKey(entry))) entries.set(realmOwnerKey(entry), entry)
       if (selected && !entries.has(realmOwnerKey(selected))) entries.set(realmOwnerKey(selected), selected)
-      if (entries.size > maxAccounts) throw new RealmAccountError('STORAGE')
+      if (exceedsRealmLimit([...entries.values()])) throw new RealmAccountError('STORAGE')
       await write({ ...data, legacyMigrated: true, accounts: [...entries.values()],
         activeId: data.activeId ?? (selected ? realmOwnerKey(selected) : null) })
       return entries.size - before
@@ -337,7 +349,7 @@ export function createRealmAccountVault(storage: RealmVaultStorage): RealmAccoun
         const data = await read()
         const id = realmOwnerKey(captured)
         const accounts = data.accounts.filter((entry) => realmOwnerKey(entry) !== id)
-        if (accounts.length >= maxAccounts) throw new RealmAccountError('ACCOUNT_LIMIT')
+        if (accounts.filter((entry) => entry.realmId === captured.realmId).length >= maxAccounts) throw new RealmAccountError('ACCOUNT_LIMIT')
         const loginHints = normalized === undefined ? data.loginHints : [
           ...(data.loginHints ?? []).filter((hint) => hint.identifier !== normalized),
           { identifier: normalized, realmId: captured.realmId, userId: captured.userId },

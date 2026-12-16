@@ -6,6 +6,7 @@ import type { ProviderId } from '../../../../electron/ipc-contract'
 import type { ToolboxPartitionFailure, ToolsApi } from './api'
 import type { ToolJob } from './useToolbox'
 import { networkFailureMessages } from '../../../../electron/network-failure'
+import { describeConfigurationConflict } from '../../../../electron/configuration-conflict'
 import { inheritedKeyExpiredMessage } from '../../../../electron/account-key-quota'
 import { configurationFailureMessages, type AccountBootstrapResult } from './account-bootstrap'
 import { buildBalanceRunway } from '../app/balance-runway'
@@ -1603,6 +1604,7 @@ describe('renderer-v2 home missing runtime guidance on macOS', () => {
       expect(markup).not.toContain('data-testid="tool-claude-replace-cc-switch"')
     })
 
+
     // yoyo 2026-12-13「桌面端接管」：以前是绿色「已配置」写着别家的型号名，客户看不出被换过。
     describe('Claude Desktop switched to the profile CC Switch added', () => {
       const desktop = {
@@ -1637,12 +1639,60 @@ describe('renderer-v2 home missing runtime guidance on macOS', () => {
         expect(markup).not.toContain('Claude Desktop 已被 CC Switch 接管')
       })
 
+      // 0.2.27 复查 L1：开机核出型号菜单该重新保存一次，卡下面给「立即同步」。
+      it('offers a sync link when the model list is out of date', () => {
+        const owned = { ...desktop, configured: true, configurationSource: 'xingmang', ccSwitchProfile: undefined, modelsOutdated: true } as typeof desktop
+        const row = desktopRow(render({}, undefined, { externalClients: [owned], onSyncExternalModels: () => undefined }))
+        expect(row).toContain('可用模型已更新，模型列表尚未同步')
+        expect(buttonTag(row, 'tool-claudeDesktop-sync-models')).toContain('class="xm-tool-card-link"')
+        expect(row).toContain('>立即同步<')
+        expect(desktopRow(render({}, undefined, { externalClients: [owned] }))).not.toContain('立即同步')
+        const current = { ...owned, modelsOutdated: undefined } as typeof desktop
+        expect(desktopRow(render({}, undefined, { externalClients: [current], onSyncExternalModels: () => undefined }))).not.toContain('立即同步')
+      })
+
       it('does not call a profile the current account owns taken over', () => {
         const owned = { ...desktop, configured: true, configurationSource: 'xingmang' } as typeof desktop
         const markup = render({}, undefined, { externalClients: [owned], onSwitchExternalSource: () => undefined })
         expect(desktopRow(markup)).not.toContain('已被接管')
         expect(markup).not.toContain('CC Switch')
       })
+    })
+  })
+  // #2375 C3、G1（yoyo 12-15「设置冲突提示」）：写着当前账号，客户自己改过的设置却跟它冲突。卡片说「设置冲突」和那一句，
+  // 出路是那句话里的「打开配置文件夹」，「打开」挪进「…」。
+  describe('a tool whose own settings conflict with the current account', () => {
+    function conflictSnapshot(): ToolboxSnapshot {
+      const base = snapshot({ claude: cliStatus, codex: cliStatus, grok: cliStatus, gemini: cliStatus })
+      return { ...base, config: { ...base.config, providers: { ...base.config.providers, claude: {
+        ...providerConfig, configurationConflict: 'claudeCloudBackend',
+      } } } } as unknown as ToolboxSnapshot
+    }
+
+    it('says the settings conflict and offers the config folder instead of opening', () => {
+      const markup = render({}, undefined, { snapshot: conflictSnapshot(), onOpenConfigDirectory: () => undefined })
+      expect(markup).toContain('>设置冲突<')
+      expect(markup).toContain(describeConfigurationConflict('Claude Code'))
+      expect(markup).toContain('data-testid="tool-claude-conflict-open-config-directory"')
+      expect(markup).not.toContain('data-testid="tool-claude-primary"')
+      expect(markup).not.toContain('已安装的工具均已配置')
+      expect(markup).toContain('Claude Code 设置冲突，请在下方卡片中处理。')
+    })
+
+    it('says the same for Codex settings the user wrote that Xingmang cannot take over', () => {
+      const base = snapshot({ claude: cliStatus, codex: cliStatus, grok: cliStatus, gemini: cliStatus })
+      const codexConflict = { ...base, config: { ...base.config, providers: { ...base.config.providers, codex: {
+        ...providerConfig, configurationConflict: 'codexLegacyProfile',
+      } } } } as unknown as ToolboxSnapshot
+      const markup = render({}, undefined, { snapshot: codexConflict, onOpenConfigDirectory: () => undefined })
+      expect(markup).toContain(describeConfigurationConflict('Codex CLI'))
+      expect(markup).toContain('Codex 设置冲突，请在下方卡片中处理。')
+    })
+
+    it('leaves the other tools as they are', () => {
+      const markup = render({}, undefined, { snapshot: conflictSnapshot(), onOpenConfigDirectory: () => undefined })
+      expect(markup).not.toContain('data-testid="tool-codex-conflict-open-config-directory"')
+      expect(markup).toContain('data-testid="tool-codex-primary"')
     })
   })
 
@@ -2382,6 +2432,13 @@ describe('renderer-v2 home v4 top cards', () => {
     expect(markup).toContain('最多的一天 $4.00，今天到现在 $2.00')
     expect(markup).toContain('<span>今天</span>')
     expect(markup).not.toContain('data-testid="home-low-balance"')
+  })
+
+  it('draws no day count from the balance for an account that only spends a subscription it no longer has (S5)', () => {
+    const markup = render({}, undefined, { account, accountScope: scope, balance: balance(21), api: api(14), subscriptionOnly: true })
+    expect(markup).toContain('data-testid="home-balance"><span class="xm-tabular-nums">$21.00</span></strong>')
+    expect(markup).not.toContain('data-testid="home-balance-days"')
+    expect(markup).not.toContain('预计可用 10 天')
   })
 
   it('keeps the week total but draws no bars for an account that cannot read daily spend', () => {

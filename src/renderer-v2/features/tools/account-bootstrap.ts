@@ -653,9 +653,11 @@ export async function bootstrapAccountTools(
   // 只看「这次为什么没写成」的那几条：syncError（整次同步都没发出去）、逐个工具的
   // Key 签发失败、逐个工具的配置失败。加密缓存警告、来源标记警告和图片技能提示
   // 不在其列——它们换个网络也一样，拿来当断网证据会让补跑白跑。
+  // 没装的工具也不算（S2）：它签不下 Key 跟这次补不补得上已装的那几个无关。它那条要是网络以外的原因，
+  // 会让已装工具的断网失败等不来联网补写；要是网络原因，已装的都写好了还会白白再补一轮。
   const failureSignals = [
     ...(syncError ? [syncError] : []),
-    ...syncFailed.map((entry) => entry.message),
+    ...syncFailed.filter((entry) => !notInstalled.has(entry.provider)).map((entry) => entry.message),
     ...failed.map((entry) => entry.message),
   ]
 

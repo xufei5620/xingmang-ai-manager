@@ -9,7 +9,7 @@ const { createHash, generateKeyPairSync } = require('node:crypto')
 const YAML = require('yaml')
 const { spawnSync } = require('node:child_process')
 const { RollbackInputError, inspectBackup, manifestVersion, planPlatform, requirePlainVersion, verifyBackup } = require('./rollback-release.cjs')
-const { signManifestText, verifyManifestText } = require('./update-manifest-signature.cjs')
+const { SITE_SIGNATURE_FIELD, signManifestText, verifyManifestText } = require('./update-manifest-signature.cjs')
 const { SIGNATURE_FIELD } = require('./service-status-signature.cjs')
 
 const root = path.resolve(__dirname, '..')
@@ -167,6 +167,9 @@ test('the rollback workflow fully verifies every backup before it writes anythin
   const signAt = script.indexOf('update-manifest-signature.cjs rollback --manifest "$restore/$manifest"')
   assert.ok(verifyAt >= 0 && signAt > verifyAt)
   assert.match(script, /gh release download "v\$target"/)
+  // 分站签名（0.2.27 起的客户端只认它）按这一站签、按这一站验：两次调用都带着当前这一站。
+  assert.match(script, /--release-dir "\$RUNNER_TEMP\/release-assets" --site "\$site"$/m)
+  assert.match(script, /update-manifest-signature\.cjs verify --manifest "\$restore\/\$manifest" --site "\$site" ;;$/m)
 })
 
 // #547：两个平台分开判断。
@@ -181,6 +184,7 @@ test('a platform already on the target version is skipped instead of blocking th
 
 // 星芒站那套在 xingmang-manager/，历史站那套在 xingmang-manager-api/（0.2.27 起，yoyo 2026-12-03 选「两包」）。
 // 缺省只退星芒站，跟加站以前的用例一样；history* 是历史站那边的线上清单和备份，它的备份缺省带签名。
+// signedBackups 为 true 是 0.2.27 起发的备份（两个签名都有），'legacy' 是 0.2.18～0.2.26 发的（只有老格式签名）。
 function runPlanStep({ live = {}, backups = {}, releaseAssets, signedBackups = false, sites = 'xm', historyLive = {}, historyBackups = {}, historySignedBackups = true }) {
   const workflow = YAML.parse(fs.readFileSync(path.join(root, '.github', 'workflows', 'rollback-release.yml'), 'utf8'))
   const step = workflow.jobs.rollback.steps.find((entry) => /Check the backups/.test(String(entry.name)))
@@ -230,14 +234,14 @@ if (args[0] === 'verify') { console.log('VERIFY ' + args[args.indexOf('--name') 
 const result = spawnSync(process.execPath, [real, ...args], { stdio: 'inherit' })
 process.exit(result.status ?? 1)
 `)
-  for (const [directory, liveSet, backupSet, signed] of [[feed, live, backups, signedBackups], [historyFeed, historyLive, historyBackups, historySignedBackups]]) {
+  for (const [directory, liveSet, backupSet, signed, site] of [[feed, live, backups, signedBackups, 'xm'], [historyFeed, historyLive, historyBackups, historySignedBackups, 'api']]) {
     for (const [name, version] of Object.entries(liveSet)) fs.writeFileSync(path.join(directory, name), fs.readFileSync(writeManifestFile(workspace, version, name)))
     for (const [name, version] of Object.entries(backupSet)) {
       fs.mkdirSync(path.join(directory, 'manifests', version), { recursive: true })
       const text = fs.readFileSync(writeManifestFile(workspace, version, name), 'utf8')
       // 接上签名以后发的版本，备份里存的就是发布时签过名的那一份。
-      const stored = signed && name !== 'latest-mac.yml' ? signManifestText(text, privateKey, [pinned], name) : text
-      fs.writeFileSync(path.join(directory, 'manifests', version, name), stored)
+      const stored = signed && name !== 'latest-mac.yml' ? signManifestText(text, privateKey, [pinned], { name, site }) : text
+      fs.writeFileSync(path.join(directory, 'manifests', version, name), signed === 'legacy' ? withoutSiteSignature(stored) : stored)
     }
   }
   // 最后一个参数是地址，去掉主机后在 served 里按目录找，没有就是 404；每个地址记一笔。
@@ -283,6 +287,13 @@ if [ -f "$file" ]; then cp "$file" "$output"; printf 200; else printf 404; fi
   const ghCalls = fs.existsSync(ghLog) ? fs.readFileSync(ghLog, 'utf8').trim().split('\n').filter(Boolean) : []
   fs.rmSync(workspace, { recursive: true, force: true })
   return { status: result.status, log: result.stdout + result.stderr, outputs, restored: restoredFiles['latest.yml'] ?? null, restoredFiles, historyRestoredFiles, requests, ghCalls, pinned }
+}
+
+// 0.2.18～0.2.26 发布时签出来的样子：只有老格式签名。
+function withoutSiteSignature(text) {
+  const document = YAML.parseDocument(text)
+  for (const item of document.get('files').items) item.delete(SITE_SIGNATURE_FIELD)
+  return document.toString()
 }
 
 const FIXTURE_INSTALLERS = {
@@ -403,7 +414,40 @@ test('a Windows rollback to a pre-signature version is re-signed once GitHub Rel
   assert.match(run.log, /老版本备份已核对 GitHub Release 并补签/)
   assert.match(run.outputs, /^platforms= latest\.yml$/m)
   // 写回去的正是补过签名、客户端内置公钥认得的那一份。
-  assert.equal(verifyManifestText(run.restored, [run.pinned]), 1)
+  assert.equal(verifyManifestText(run.restored, [run.pinned], { site: 'xm' }), 1)
+})
+
+test('a Windows rollback to an old-format signed version gets the site signature once GitHub Release has the same installer', posixOnly, () => {
+  // 0.2.18～0.2.26 的备份只带老格式签名：0.2.27 起的客户端不认它，退回去之前要补上星芒站的分站签名。
+  const run = runPlanStep({
+    live: { 'latest.yml': '0.2.11' },
+    backups: { 'latest.yml': '0.2.10' },
+    signedBackups: 'legacy',
+  })
+  assert.equal(run.status, 0, run.log)
+  assert.match(run.log, /老版本备份的老格式签名校验通过，已核对 GitHub Release 并补上分站签名/)
+  assert.equal(run.ghCalls.length, 1)
+  assert.equal(verifyManifestText(run.restored, [run.pinned], { site: 'xm' }), 1)
+  // GitHub Release 上没有这个包：原样退回，提醒 0.2.27 起的客户端会停在被撤回的版本上。
+  const absent = runPlanStep({
+    live: { 'latest.yml': '0.2.11' },
+    backups: { 'latest.yml': '0.2.10' },
+    signedBackups: 'legacy',
+    releaseAssets: {},
+  })
+  assert.equal(absent.status, 0, absent.log)
+  assert.match(absent.log, /::warning::GitHub Release 上找不到 XingMang-AI-Manager-0\.2\.10-Setup\.exe，这份只带老格式签名的备份没法补上分站签名/)
+  assert.match(absent.outputs, /^platforms= latest\.yml$/m)
+  // GitHub Release 上是另一个包（比如桶里这份其实是历史站那套）：停下，什么也不改。
+  const swapped = runPlanStep({
+    live: { 'latest.yml': '0.2.11' },
+    backups: { 'latest.yml': '0.2.10' },
+    signedBackups: 'legacy',
+    releaseAssets: { 'XingMang-AI-Manager-0.2.10-Setup.exe': 'the genuine installer' },
+  })
+  assert.notEqual(swapped.status, 0)
+  assert.match(swapped.log, /SHA-512 不一致/)
+  assert.equal(swapped.outputs, '')
 })
 
 test('a Linux rollback only verifies backups that already carry the publisher signature', posixOnly, () => {
@@ -417,7 +461,7 @@ test('a Linux rollback only verifies backups that already carry the publisher si
   assert.equal(run.log.match(/备份本来就带签名，校验通过/g).length, 2)
   assert.match(run.outputs, /^platforms= latest-linux\.yml latest-linux-arm64\.yml$/m)
   for (const name of ['latest-linux.yml', 'latest-linux-arm64.yml']) {
-    assert.equal(verifyManifestText(run.restoredFiles[name], [run.pinned], name), 1)
+    assert.equal(verifyManifestText(run.restoredFiles[name], [run.pinned], { name, site: 'xm' }), 1)
   }
 })
 
@@ -430,7 +474,7 @@ test('a Linux rollback re-signs an unsigned backup only against the same deb on 
   assert.equal(run.log.match(/老版本备份已核对 GitHub Release 并补签/g).length, 2)
   // 认签名的 Linux 客户端拿到的必须是补过签名的那一份。
   for (const name of ['latest-linux.yml', 'latest-linux-arm64.yml']) {
-    assert.equal(verifyManifestText(run.restoredFiles[name], [run.pinned], name), 1)
+    assert.equal(verifyManifestText(run.restoredFiles[name], [run.pinned], { name, site: 'xm' }), 1)
   }
   const swapped = runPlanStep({
     live: { 'latest-linux.yml': '0.2.11', 'latest-linux-arm64.yml': '0.2.11' },
@@ -485,7 +529,8 @@ test('each site is rolled back from its own backups and reported separately', po
   assert.match(run.outputs, /^api_withdrawn=0\.2\.11 $/m)
   assert.match(run.requests, /^https:\/\/updates\.example\.test\/xingmang-manager-api\/manifests\/0\.2\.10\/latest\.yml$/m)
   // 写回历史站的是它自己那份签过名的备份，不是星芒站的。
-  assert.equal(verifyManifestText(run.historyRestoredFiles['latest.yml'], [run.pinned]), 1)
+  assert.equal(verifyManifestText(run.historyRestoredFiles['latest.yml'], [run.pinned], { site: 'api' }), 1)
+  assert.throws(() => verifyManifestText(run.historyRestoredFiles['latest.yml'], [run.pinned], { site: 'xm' }), /签的是历史站那套包/)
   assert.equal(run.historyRestoredFiles['latest-mac.yml'], undefined)
 })
 

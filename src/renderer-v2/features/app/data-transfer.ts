@@ -1,6 +1,7 @@
 import type { AppSettingsV2Update, DataTransferExportResult, DataTransferImportPreview, DataTransferWorksSummary } from '../../../../electron/ipc-contract'
 import { formatDownloadBytes } from '../../registry/business'
-import { MAX_CONVERSATIONS } from '../chat/storage'
+import { MAX_CHAT_PHRASES } from '../chat/state'
+import { MAX_CONVERSATIONS, type PhraseImportCounts } from '../chat/storage'
 import { maxVideoStudioProjects } from '../video-studio/library'
 
 // 设置页「迁移到新电脑」的说法。放在这里是为了能单测，页面只管调用。
@@ -131,6 +132,10 @@ export interface DataTransferImportOutcome {
   fileVideos?: number
   fileWorks?: number
   fileCanvasProjects?: number
+  /** 文件里有几条常用语（没登录时那句话要报）。旧文件没有，当 0。 */
+  filePhrases?: number
+  /** 常用语导进来几条、本机已有几条、存满了放不下几条：文件里带了常用语、而且登录了才有。 */
+  phrases?: PhraseImportCounts
   /** 视频导进来几条（另存的也算）、这台电脑存满了放不下几条。 */
   videosAdded?: number
   videosSkipped?: number
@@ -151,6 +156,17 @@ export interface DataTransferImportOutcome {
 }
 
 const deleteThenRetry = '请在「创作」中删除部分不需要的记录，再次点击「导入」。'
+
+// B29「迁移常用语计数」（yoyo 2026-12-15 批的字，批的是「只导常用语时」）：文件里没有对话时才说导了几条、是不是都已有。
+// 带着对话的文件照旧只说对话，只有存满了放不下的那句接在后面（「常用语满了也说」）。
+function phrasesImportMessage(phrases: PhraseImportCounts | undefined, withConversations: boolean): string {
+  if (!phrases) return ''
+  const { added, existing, skipped } = phrases
+  const notFitting = skipped ? `另有 ${skipped} 条常用语未导入，本机最多保存 ${MAX_CHAT_PHRASES} 条。请在聊天页整理后重试。` : ''
+  if (withConversations) return notFitting
+  const allHere = existing && !added && !skipped ? '文件中的常用语均已存在于本机。' : ''
+  return `${added ? `已导入 ${added} 条常用语。` : ''}${notFitting}${allHere}`
+}
 
 function videosImportMessage(added: number, skipped: number): string {
   return `${added ? `已导入 ${added} 条视频。` : ''}${skipped ? `另有 ${skipped} 条视频未导入：本机最多保存 ${maxVideoStudioProjects} 条视频，请在「创作」中删除部分不需要的视频，再次点击「导入」。` : ''}`
@@ -197,11 +213,13 @@ function canvasProjectsImportMessage(projects: DataTransferCanvasProjectsOutcome
 }
 
 export function dataTransferImportMessage(outcome: DataTransferImportOutcome): string {
-  const { fileConversations, fileVideos = 0, fileWorks = 0, fileCanvasProjects = 0, signedIn, settingsChanged } = outcome
+  const { fileConversations, filePhrases = 0, fileVideos = 0, fileWorks = 0, fileCanvasProjects = 0, signedIn, settingsChanged } = outcome
   const instructionsNote = outcome.standingInstructionsMissed ? standingInstructionsMissedText : ''
-  if (!signedIn && (fileConversations || fileVideos || fileWorks || fileCanvasProjects)) {
+  // 常用语跟聊天记录一起按账号存，没登录时也没导（「登录再导常用语」）。
+  if (!signedIn && (fileConversations || filePhrases || fileVideos || fileWorks || fileCanvasProjects)) {
     const parts = [
       fileConversations ? `${fileConversations} 个对话` : '',
+      filePhrases ? `${filePhrases} 条常用语` : '',
       fileVideos ? `${fileVideos} 条视频` : '',
       fileWorks ? `${fileWorks} 件作品` : '',
       fileCanvasProjects ? `${fileCanvasProjects} 个画布项目` : '',
@@ -209,12 +227,13 @@ export function dataTransferImportMessage(outcome: DataTransferImportOutcome): s
     return `${settingsChanged ? '设置已导入。' : ''}${instructionsNote}文件中的 ${joinWithAnd(parts)}需登录后再次点击「导入」。`
   }
   const rest = [
+    phrasesImportMessage(outcome.phrases, fileConversations > 0),
     videosImportMessage(outcome.videosAdded ?? 0, outcome.videosSkipped ?? 0),
     worksImportMessage(outcome.works, outcome.canvasProjects),
     canvasProjectsImportMessage(outcome.canvasProjects, outcome.works),
   ].join('')
-  // 文件里只有视频、作品、画布项目，设置又跟本机一样：不说「无需修改」，只说它们怎么样了。
-  if (!fileConversations && !settingsChanged && (fileVideos || outcome.works || outcome.canvasProjects)) return rest || '文件中的设置与本机一致，无需修改。'
+  // 文件里只有常用语、视频、作品、画布项目，设置又跟本机一样：不说「无需修改」，只说它们怎么样了。
+  if (!fileConversations && !settingsChanged && (outcome.phrases || fileVideos || outcome.works || outcome.canvasProjects)) return rest || '文件中的设置与本机一致，无需修改。'
   return `${conversationsImportMessage(outcome)}${instructionsNote}${rest}`
 }
 

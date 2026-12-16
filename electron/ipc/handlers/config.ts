@@ -111,7 +111,7 @@ export function registerConfigHandlers(ctx: IpcHandlerContext): () => void {
     let apiKey: string
     if (parsed.credential.kind === 'account') {
       const userId = accountService.getSessionState().account?.userId
-      if (!userId) throw new Error('请先登录星芒账号')
+      if (!userId) throw new Error('请先登录账号')
       apiKey = await revealAccountKeySecret(parsed.credential.keyId, userId)
       assertAccountSessionUser(userId)
     } else if (parsed.credential.kind === 'configured') {

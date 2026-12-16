@@ -4,7 +4,7 @@ import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AppSettingsStore } from './app-settings'
 import type { ClaudeDesktopLaunchContext } from './claude-desktop-acceleration'
-import { buildExternalClientRejectionLogDetail, createExternalClientRouteService, openCodeConfiguredByEnvironment, workBuddyConfiguredByEnvironment } from './external-client-route-service'
+import { buildExternalClientRejectionLogDetail, claudeDesktopStartupCheckAnswered, createExternalClientRouteService, openCodeConfiguredByEnvironment, workBuddyConfiguredByEnvironment } from './external-client-route-service'
 import type { SystemServiceOptions } from './system-service'
 import { createServiceContext } from './system-service-context'
 
@@ -126,5 +126,21 @@ describe('WorkBuddy found but not taken (2026-11-18)', () => {
     expect(buildExternalClientRejectionLogDetail([{ tool: 'workbuddy', path: `${home}\\AppData\\Local\\WorkBuddy\\WorkBuddy.exe`, reason: 'reparse' }], home)).toEqual({
       rejected: [{ tool: 'workbuddy', path: '%USERPROFILE%\\AppData\\Local\\WorkBuddy\\WorkBuddy.exe', reason: 'reparse' }],
     })
+  })
+})
+
+// yoyo 2026-12-14：保存 Claude Desktop 时刚试通过的型号，保存后的复测不再给它发第二条。
+describe('claudeDesktopStartupCheckAnswered', () => {
+  const answered = { apiKey: 'sk-saved', models: ['claude-sonnet-5-5', 'claude-haiku-5-5'] }
+
+  it('skips the launch-check model only when the same key just answered with it', () => {
+    expect(claudeDesktopStartupCheckAnswered({ apiKey: 'sk-saved', startupCheckModel: 'claude-haiku-5-5' }, answered)).toBe(true)
+  })
+
+  it('still asks when the key read back is another one, the model was not tried, or nothing was tried', () => {
+    expect(claudeDesktopStartupCheckAnswered({ apiKey: 'sk-other', startupCheckModel: 'claude-haiku-5-5' }, answered)).toBe(false)
+    expect(claudeDesktopStartupCheckAnswered({ apiKey: 'sk-saved', startupCheckModel: 'claude-haiku-4-5' }, answered)).toBe(false)
+    expect(claudeDesktopStartupCheckAnswered({ apiKey: 'sk-saved', startupCheckModel: 'claude-haiku-5-5' }, undefined)).toBe(false)
+    expect(claudeDesktopStartupCheckAnswered({ apiKey: 'sk-saved', startupCheckModel: null }, answered)).toBe(false)
   })
 })

@@ -274,6 +274,15 @@ function readWindowsAsarIntegrity(executable) {
   return record ? String(record.value) : null
 }
 
+/**
+ * Which set of packages an installed version is, read from its packed
+ * package.json the way the app reads it (electron/package-site.ts): only an
+ * exact 'api' is the history site, anything else is the 星芒 site.
+ */
+function packageSiteOf(packageJson) {
+  return isRecord(packageJson) && packageJson.xingmangPackageSite === 'api' ? 'api' : 'xm'
+}
+
 function generateUpdateSigningKey() {
   const { privateKey, publicKey } = crypto.generateKeyPairSync('ed25519')
   return { privateKey, publicKeyBase64: publicKey.export({ type: 'spki', format: 'der' }).toString('base64') }
@@ -603,6 +612,7 @@ module.exports = {
   findSafeStorageItem,
   findVersionUpdatedEntry,
   generateUpdateSigningKey,
+  packageSiteOf,
   parseRuntimeLog,
   readAsarLayout,
   readDownloadedVersion,
