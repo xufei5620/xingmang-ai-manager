@@ -42,8 +42,24 @@ describe('data transfer wording', () => {
       dataTransferImportMessage({ fileConversations: 3, added: 3, updated: 0, skipped: 0, signedIn: true, settingsChanged: false, phrases })
     expect(withConversations({ added: 2, existing: 0, skipped: 0 })).toBe('已导入 3 个对话。')
     expect(withConversations({ added: 0, existing: 2, skipped: 0 })).toBe('已导入 3 个对话。')
+    // 「常用语满了也说」：放不下的常用语带着对话时以前不提，接在对话那句后面。
+    expect(withConversations({ added: 1, existing: 0, skipped: 2 })).toBe('已导入 3 个对话。另有 2 条常用语未导入，本机最多保存 30 条。请在聊天页整理后重试。')
+    expect(dataTransferImportMessage({ fileConversations: 3, added: 0, updated: 0, skipped: 0, signedIn: true, settingsChanged: true, phrases: { added: 0, existing: 0, skipped: 1 } }))
+      .toBe('文件中的对话均已存在于本机，设置已导入。另有 1 条常用语未导入，本机最多保存 30 条。请在聊天页整理后重试。')
     // 没登录时常用语没导（聊天记录按账号存），照旧只说设置。
     expect(dataTransferImportMessage({ fileConversations: 0, added: 0, updated: 0, skipped: 0, signedIn: false, settingsChanged: false })).toBe('文件中的设置与本机一致，无需修改。')
+  })
+
+  // 「登录再导常用语」：没登录时常用语没导，以前不提，只说设置。跟对话、视频那句并成一句。
+  it('says the saved phrases also wait for sign-in', () => {
+    const signedOut = (fileConversations: number, filePhrases: number, settingsChanged: boolean, fileVideos = 0) =>
+      dataTransferImportMessage({ fileConversations, filePhrases, fileVideos, added: 0, updated: 0, skipped: 0, signedIn: false, settingsChanged })
+    expect(signedOut(0, 2, false)).toBe('文件中的 2 条常用语需登录后再次点击「导入」。')
+    expect(signedOut(0, 2, true)).toBe('设置已导入。文件中的 2 条常用语需登录后再次点击「导入」。')
+    expect(signedOut(3, 2, true)).toBe('设置已导入。文件中的 3 个对话和 2 条常用语需登录后再次点击「导入」。')
+    expect(signedOut(3, 2, false, 1)).toBe('文件中的 3 个对话、2 条常用语和 1 条视频需登录后再次点击「导入」。')
+    // 登录了的照旧按导进来的数说。
+    expect(dataTransferImportMessage({ fileConversations: 0, filePhrases: 2, added: 0, updated: 0, skipped: 0, signedIn: true, settingsChanged: false, phrases: { added: 2, existing: 0, skipped: 0 } })).toBe('已导入 2 条常用语。')
   })
 
   it('says how many conversations did not fit instead of claiming they are all here', () => {
