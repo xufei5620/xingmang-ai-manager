@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { createRendererCrashRecovery, type RendererCrashChoice, type RendererCrashEvent } from './renderer-crash-recovery'
+import { createRendererCrashRecovery, rendererRecoveryReason, type RendererCrashChoice, type RendererCrashEvent } from './renderer-crash-recovery'
 
 function deferred<T>() {
   let resolve!: (value: T) => void
@@ -33,6 +33,44 @@ describe('renderer crash recovery', () => {
     expect(reload).toHaveBeenCalledOnce()
     expect(prompt).not.toHaveBeenCalled()
     expect(logged).toEqual(['reload.auto'])
+  })
+
+  it('returns to the page only on the first automatic reload within a minute', async () => {
+    const { recovery, reload, answer, advance } = fixture()
+    recovery.handleGone('oom')
+    expect(reload).toHaveBeenLastCalledWith({ reason: 'oom' })
+    advance(10_000)
+    // A second crash right after coming back may be the page itself: go home.
+    recovery.handleGone('crashed')
+    expect(reload).toHaveBeenLastCalledWith(undefined)
+    recovery.handleGone('crashed')
+    answer.resolve('reload')
+    await settle()
+    // The reload the user asked for starts from home as well.
+    expect(reload).toHaveBeenCalledTimes(3)
+    expect(reload).toHaveBeenLastCalledWith(undefined)
+    advance(60_000)
+    recovery.handleGone('killed')
+    expect(reload).toHaveBeenLastCalledWith({ reason: 'killed' })
+  })
+
+  it('does not return to the page on a reload the user asked for by reopening the window', () => {
+    const { recovery, reload } = fixture(false)
+    recovery.handleGone('oom')
+    recovery.handleGone('oom')
+    recovery.handleGone('oom')
+    recovery.handleReopen(true)
+    expect(reload).toHaveBeenCalledTimes(3)
+    expect(reload).toHaveBeenLastCalledWith(undefined)
+  })
+
+  it('passes only plain Electron reasons on to the page address', () => {
+    for (const reason of ['oom', 'crashed', 'killed', 'abnormal-exit', 'launch-failed', 'integrity-failure', 'memory-eviction']) {
+      expect(rendererRecoveryReason(reason)).toBe(reason)
+    }
+    for (const reason of ['', 'OOM', 'oom&x=1', '-oom', 'crashed\n', 'a'.repeat(33), '内存']) {
+      expect(rendererRecoveryReason(reason)).toBe('crashed')
+    }
   })
 
   it('ignores an orderly teardown', () => {

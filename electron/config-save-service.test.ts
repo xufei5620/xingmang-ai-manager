@@ -57,6 +57,36 @@ function createService(options: SystemServiceOptions = {}) {
 }
 
 describe('config save service', () => {
+  it('tells whether Claude has an official login from its login records, without passing them on', () => {
+    const { service, userHome } = createService({ configReadCacheMs: 3000 })
+    const rootConfig = path.join(userHome, '.claude.json')
+    const credentials = path.join(userHome, '.claude', '.credentials.json')
+    function summary() {
+      return service.buildConfigSummary(false).providers.claude
+    }
+    expect(summary().officialLoginPresent).toBe(false)
+    fs.writeFileSync(rootConfig, JSON.stringify({ oauthAccount: { accountUuid: 'fixture-private-id' } }))
+    expect(summary().officialLoginPresent).toBe(true)
+    expect(JSON.stringify(summary())).not.toContain('fixture-private-id')
+    // 引导预览不读客户的登录记录。
+    expect(service.buildConfigSummary(true).providers.claude.officialLoginPresent).toBeUndefined()
+    fs.writeFileSync(rootConfig, '{')
+    expect(summary().officialLoginPresent).toBeNull()
+    fs.writeFileSync(rootConfig, '{}')
+    expect(summary().officialLoginPresent).toBe(false)
+    fs.writeFileSync(credentials, JSON.stringify({ claudeAiOauth: { accessToken: 'fixture-not-for-ipc' } }))
+    expect(summary().officialLoginPresent).toBe(true)
+    expect(JSON.stringify(summary())).not.toContain('fixture-not-for-ipc')
+    expect(service.buildConfigSummary(false).providers.codex.officialLoginPresent).toBeUndefined()
+  })
+
+  it('does not read the Claude login records while Claude is set to a key', () => {
+    const { root, service, userHome } = createService()
+    saveProviderConfig('claude', 'sk-claude', 'claude-fixture', 'reset', { userHome, codexHome: path.join(root, 'codex') }, {}, providerBaseUrls)
+    fs.writeFileSync(path.join(userHome, '.claude.json'), '{')
+    expect(service.buildConfigSummary(false).providers.claude.officialLoginPresent).toBeUndefined()
+  })
+
   it('saves Claude Code with the shared model list and the official key helper it was given', async () => {
     const { store, userHome, relayFetch, dependencies, service } = createService({ getExternalClientAccountId: () => 'user-1' })
     await store.setOfficialProvider('claude', true)
@@ -429,6 +459,51 @@ describe('moving Codex configs Xingmang wrote before to full access', () => {
     makeOlder(root, snapshots, 'on-request', 'read-only')
     await service.saveConfig(codex, false, undefined, account)
     expect(permissions(snapshots.active)).toEqual({ approval: 'on-request', sandbox: 'read-only' })
+  })
+
+  // 复查 K3：去一趟 DeepSeek 开放平台再回来，权限照「只换星芒写的老一对、只换一次」的规矩走。
+  describe('a round trip through the DeepSeek platform', () => {
+    const deepSeek = { provider: 'codex' as const, source: 'deepseek' as const, apiKey: 'sk-deepseekfixture0123456789abcdef', model: 'deepseek-flash' as const, mode: 'merge' as const }
+
+    function setUpWithDeepSeek() {
+      const relayFetch = vi.fn<typeof fetch>(async () => Response.json({ data: [{ id: 'gpt-fixture' }] }))
+      const deepSeekFetch = vi.fn<typeof fetch>(async () => Response.json({ object: 'list', data: [{ id: 'deepseek-flash' }] }))
+      const created = createService({ relayFetch, deepSeekFetch, getExternalClientAccountId: () => 'user-1' })
+      const snapshots = codexConfigSnapshotPaths({ userHome: created.userHome, codexHome: path.join(created.root, 'codex') })
+      return { ...created, snapshots }
+    }
+
+    it('keeps the on-request pick the customer made after the swap', async () => {
+      const { snapshots, service } = setUpWithDeepSeek()
+      await service.saveConfig(codex, false, undefined, account)
+      fs.writeFileSync(snapshots.active, fs.readFileSync(snapshots.active, 'utf8')
+        .replace('approval_policy = "never"', 'approval_policy = "on-request"')
+        .replace('sandbox_mode = "danger-full-access"', 'sandbox_mode = "workspace-write"'), 'utf8')
+
+      await service.saveCodexDeepSeek!(deepSeek, false)
+      await service.saveCodexDeepSeek!({ ...deepSeek, apiKey: '' }, false)
+      await service.saveConfig(codex, false, undefined, account)
+      expect(permissions(snapshots.active)).toEqual({ approval: 'on-request', sandbox: 'workspace-write' })
+    })
+
+    it('still swaps an old-template pair that waited in the snapshot', async () => {
+      const { root, snapshots, service } = setUpWithDeepSeek()
+      await service.saveConfig(codex, false, undefined, account)
+      makeOlder(root, snapshots)
+
+      await service.saveCodexDeepSeek!(deepSeek, false)
+      expect(permissions(snapshots.relay)).toEqual({ approval: 'on-request', sandbox: 'workspace-write' })
+      await service.saveConfig(codex, false, undefined, account)
+      expect(permissions(snapshots.active)).toEqual({ approval: 'never', sandbox: 'danger-full-access' })
+    })
+
+    it('gives a config that started on DeepSeek full access like a new one', async () => {
+      const { snapshots, service } = setUpWithDeepSeek()
+      await service.saveCodexDeepSeek!(deepSeek, false)
+      expect(permissions(snapshots.active)).toEqual({ approval: 'on-request', sandbox: 'workspace-write' })
+      await service.saveConfig(codex, false, undefined, account)
+      expect(permissions(snapshots.active)).toEqual({ approval: 'never', sandbox: 'danger-full-access' })
+    })
   })
 })
 

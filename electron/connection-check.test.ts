@@ -189,6 +189,8 @@ describe('buildConnectionProbe', () => {
     if (build.kind !== 'blocked') return
     expect(build.outcome.layer).toBe('unconfigured')
     expect(build.outcome.summary).toContain('尚无密钥')
+    // 两套包共用这一句，不写站名（J-1，yoyo 12-15「切换提示去站名」）。
+    expect(build.outcome.nextStep).toBe('请先在首页登录账号并写入密钥，再进行自检')
   })
 
   it('keeps a config that exists but points elsewhere on the config layer, not the unconfigured one', () => {

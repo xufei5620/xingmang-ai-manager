@@ -632,23 +632,31 @@ export function parseHttpHeaders(value: string): Record<string, string> {
 }
 
 /**
- * 勾上的别的工具里已经有同名连接的那几个。Codex、Grok 加同名的会把原来那条整条换掉，用户在那边自己配好的
- * 密钥就没了，所以加之前先问一遍各自的列表。读不到列表的工具不拦（和以前一样交给工具自己）。
+ * 勾上的工具里已经有同名连接的那几个。Codex、Grok 加同名的会把原来那条整条换掉，用户在那边自己配好的
+ * 密钥就没了，所以加之前先现问一遍各自的列表。有一个工具的列表没读全（读失败、只读出一部分）就整个不加：
+ * 读不到当成没有，正是要防的那种覆盖。写的那一刻主进程还会再查一次（mcpNameTakenOnWrite）。
  */
 export async function mcpNameTakenIn(
   api: Pick<V2Bridge, 'listProviderExtensions'>,
   targets: readonly Provider[],
   name: string,
   scope: 'user' | 'project',
+  codexViaDesktop = false,
 ): Promise<Provider[]> {
   const snapshots = await Promise.allSettled(targets.map((target) => api.listProviderExtensions(target)))
-  return targets.filter((target, index) => {
+  const lists = targets.map((target, index) => {
     const read = snapshots[index]
-    if (read?.status !== 'fulfilled') return false
+    const capability = read?.status === 'fulfilled' ? read.value.capabilities.mcp : null
+    if (read?.status !== 'fulfilled' || !capability?.list || capability.unreadScopes?.includes(scope))
+      throw new Error(`${extensionToolName(target, codexViaDesktop)} 的连接列表未能完整读取，本次未添加。请重新加载后重试。`)
+    return read.value.items
+  })
+  return targets.filter((target, index) => {
+    const items = lists[index] ?? []
     // Codex 的连接只有全局一层，项目里同名的也会盖住它，所以 Codex 不分层地看。
     const names = target === 'codex'
-      ? read.value.items.filter((item) => item.kind === 'mcp').map((item) => item.id)
-      : mcpNamesInScope(read.value.items, scope)
+      ? items.filter((item) => item.kind === 'mcp').map((item) => item.id)
+      : mcpNamesInScope(items, scope)
     return names.includes(name)
   })
 }

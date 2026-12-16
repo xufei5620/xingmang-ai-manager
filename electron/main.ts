@@ -67,7 +67,7 @@ import { buildChatReplyQuitPrompt, buildUnfinishedRestartWorkPrompt, confirmQuit
 import { createUpdateInstallPrompter } from './update-install-prompt'
 import { LAUNCH_INSTALL_NOTICE_MS, QUIT_INSTALL_NOTICE_MS, buildAutoInstallNotice, canInstallUnattended, createPendingUpdateStore, decideLaunchInstall, decideQuitInstall, isBackgroundInstallFailed, isRelaunchAfterBackgroundInstall, memoizeUnattendedInstall, quitInstallPrompt, resolveDownloadedVersionToRecord, resolveLaunchInstallMode, resolveRecordToWriteAtLaunch, shouldStillInstallAtLaunch, undoLaunchInstallAttempt, undoQuitInstallAttempt, type LaunchInstallAttempt, type LaunchInstallMode, type QuitInstallAttempt } from './auto-update-install'
 import { createWindowResponsivenessGuard } from './window-responsiveness'
-import { createRendererCrashRecovery, type RendererCrashRecovery } from './renderer-crash-recovery'
+import { createRendererCrashRecovery, rendererRecoveryReason, type RendererCrashRecovery } from './renderer-crash-recovery'
 import { createRendererRelease, type RendererRelease, type RendererReleaseLogEvent } from './renderer-release'
 import { createReleasedRendererWatch, noticeFingerprint } from './released-renderer-watch'
 import { createBalanceAlerts, createSpendSpikeRecordStore, readSpendBaseline } from './balance-alerts'
@@ -118,7 +118,7 @@ import { createCanvasWindowController } from './canvas-window'
 import { resolveCodexHomeContext } from './codex-home'
 import { runCodexContextLimitsMigration } from './codex-config-migration'
 import { runClaudeDesktopModelRepair } from './claude-desktop-model-repair'
-import { claudeDesktopModelTopUpStartupDelayMs } from './claude-desktop-model-topup'
+import { claudeDesktopStartupWorkDelayMs } from './claude-desktop-model-check'
 import { findExecutable, isTrustedHighIntegrityExecutable, trustedCommandEnvironment } from './command-runner'
 import { CodexExtensionService, isCodexCliInstalled, sumSkillImportLeftoverSweeps } from './codex-extensions'
 import { CodexSessionsService } from './codex-sessions'
@@ -166,7 +166,7 @@ import {
 } from './macos-install-location'
 import { privacyPolicyUrl, relaySiteExternalUrls, relaySites, sub2ApiSupportServiceUrl, supportServiceUrl, userAgreementUrl } from './relay-sites'
 import { createManualRedirectFetch } from './manual-redirect-fetch'
-import { createPaymentWindowController, resolvePaymentAppLaunchScheme, type PaymentWindowProxyMode } from './payment-window'
+import { createPaymentWindowController, resolvePaymentAccountOwner, resolvePaymentAppLaunchScheme, type PaymentWindowProxyMode } from './payment-window'
 import { createInvoicePortalWindowController, type InvoicePortalIdentity } from './invoice-portal-window'
 import { createPaymentOrderStatusReader } from './payment-status-reader'
 import { registerIpcHandlers, type AppWindowMode, type IpcRegistrationOptions } from './ipc'
@@ -526,13 +526,20 @@ function createWindow(
   })
   // 重新加载也按此刻存的深浅色拼地址：webContents.reload() 带的是开窗那一刻的 ?theme=，
   // 中途换过深浅色的，重新加载出来第一帧又是旧的那套。缩到托盘后重新加载早就这么做了。
-  const reloadPage = () => {
-    void window.loadURL(resolveMainWindowUrl(systemService.readStoredConfig().theme)).catch((error) => {
+  const reloadPage = (recovered?: string) => {
+    void window.loadURL(resolveMainWindowUrl(systemService.readStoredConfig().theme, recovered)).catch((error) => {
       runtimeLog.exception('renderer', 'page.load.failed', error)
     })
   }
   const crashRecovery = createRendererCrashRecovery({
-    reload: reloadPage,
+    // 一分钟里第一次中断：带上原因重新加载，界面据此回到中断前那一页、说一句「界面已自动恢复」
+    // （以前回首页、开机那几句再来一遍，客户以为聊天记录没了）。
+    reload: (restore) => {
+      if (!restore) { reloadPage(); return }
+      const reason = rendererRecoveryReason(restore.reason)
+      runtimeLog.log('info', 'renderer', 'process.gone.restore-page', '重新加载后回到中断前的页面', { reason })
+      reloadPage(reason)
+    },
     prompt: async () => {
       const result = await dialog.showMessageBox(window, {
         type: 'warning', title: '界面异常', message: '星芒AI管理工具的界面多次出错，自动重新加载未能恢复。',
@@ -594,7 +601,7 @@ function createWindow(
       })
       return result.response === 1 ? 'reload' : 'wait'
     },
-    reload: reloadPage,
+    reload: () => { reloadPage() },
     log: (event) => {
       if (event === 'prompt.shown') { runtimeLog.log('warn', 'renderer', 'window.unresponsive.prompted', '已提示用户界面无响应'); return }
       if (event === 'prompt.reload') { runtimeLog.log('warn', 'renderer', 'window.unresponsive.reload', '用户选择重新加载界面'); return }
@@ -649,7 +656,9 @@ const rendererReleaseLogMessages: Record<RendererReleaseLogEvent, string> = {
 
 // 主窗口界面的地址：开发时连 Vite，打包后走 xingmang://。缩到托盘关掉界面以后重新加载也用它，
 // 主题按那一刻的设置，免得先闪一下旧主题。
-function resolveMainWindowUrl(theme: AppTheme): string {
+// recovered：界面进程中断后自动重新加载的这一次，值是退出原因（已过 rendererRecoveryReason）。
+// 界面读到就回到中断前那一页并说一句，读完从地址里去掉（renderer-v2 features/app/renderer-recovery.ts）。
+function resolveMainWindowUrl(theme: AppTheme, recovered?: string): string {
   const previewOnboarding = !app.isPackaged && process.env.XINGMANG_ONBOARDING_PREVIEW === '1'
   const previewDashboard = !app.isPackaged && process.env.XINGMANG_DASHBOARD_PREVIEW === '1'
   const devServerUrl = !app.isPackaged ? process.env.VITE_DEV_SERVER_URL : undefined
@@ -661,6 +670,7 @@ function resolveMainWindowUrl(theme: AppTheme): string {
   if (initial.reducedMotion) url.searchParams.set('reducedMotion', '1')
   if (previewOnboarding) url.searchParams.set('onboardingPreview', '1')
   if (previewDashboard) url.searchParams.set('dashboardPreview', '1')
+  if (recovered) url.searchParams.set('recovered', recovered)
   return url.toString()
 }
 
@@ -1372,6 +1382,12 @@ if (!hasSingleInstanceLock) {
       if (!main || main.isDestroyed() || main.webContents.isDestroyed()) return
       main.webContents.send(ipcEventChannels.onAntigravitySettingsFollowed, undefined)
     }
+    // 开机核完 Claude Desktop 的型号菜单有话要说、或者拿掉了停用的型号：界面只重读客户端那一栏（不强制重新盘点）。
+    function notifyExternalClientsChanged(): void {
+      const main = managedMainWindow
+      if (!main || main.isDestroyed() || main.webContents.isDestroyed()) return
+      main.webContents.send(ipcEventChannels.onExternalClientsChanged, undefined)
+    }
     let readCurrentManagedCliKeys: () => Promise<readonly StoredManagedCliKey[]> = async () => []
     let readOtherManagedCliKeyAccounts: () => Promise<readonly { owner: string; keys: readonly StoredManagedCliKey[] }[]> = async () => []
     let readBillingAccountScope: () => string = () => 'xm-account:guest'
@@ -1428,6 +1444,7 @@ if (!hasSingleInstanceLock) {
       // 改完界面重读设置和配置：首页的线路标签、重开提示都在那里面。
       onToolRouteFollowed: () => notifyRelayRouteChanged(),
       onAntigravityFollowed: () => notifyAntigravitySettingsFollowed(),
+      onExternalClientsChanged: () => notifyExternalClientsChanged(),
       onCodexPayloadRestart: () => notifyCodexPayload('codexPayloadSwitched', String(Date.now())),
       codexPayloadNotice: () => codexPayloadNotices.current(),
       windowsExecutionMode: windowsCliExecutionMode,
@@ -1477,6 +1494,8 @@ if (!hasSingleInstanceLock) {
       deepSeekFetch: sessionFetch,
       // 同上，Antigravity 桌面端的中文词表也只由主进程读。
       antigravityChinesePackPath: resolveBundledAntigravityChinesePackPath(app.getAppPath()),
+      // 客户自己接的别家 Antigravity 网关，换成当前账号之前存一份，切回官方账号时放回去（yoyo 12-15「外部网关备份」）。
+      antigravityExternalGatewayBackupPath: path.join(managerDataDirectory, 'antigravity-external-gateway.json'),
       ...rootedOptions.system,
       relayFetch: observedRelayFetch,
       relayRoutedFetch: routedRelayFetch,
@@ -2062,6 +2081,9 @@ if (!hasSingleInstanceLock) {
       legacy: credentialPersistence === 'durable' ? { list: () => savedAccounts.list(), getSession: (id, origin) => savedAccounts.getSession(id, origin),
         readActive: () => accountSessionStore.read() } : undefined,
       quiesce: async () => {
+        // 付款窗口最先关：下面等加速停下要是等过了期限，账号这一次已经做完（没换成），窗口却晚一步才关，
+        // 界面又停在「等待支付结果」。记下是谁的，没换成时由 onTransitionSettled 补报一次「已关闭」。
+        paymentWindow.suspend(resolvePaymentAccountOwner(accounts.getSiteId(), accounts.client.getSessionState()))
         // 排在安装后面还没轮到的「打开」当场出队，不陪前面的安装等到超时（#1085）。
         accountWork.abortQueued()
         // 主窗口点开另一个画布项目时，画布在问「要不要关掉当前项目」，这次点击占着账号工作（canvas:open-project）。
@@ -2075,7 +2097,6 @@ if (!hasSingleInstanceLock) {
         previous?.videoService.cancelAll()
         previous?.chatVideoService.cancelAll()
         previous?.canvasRuns.shutdown()
-        paymentWindow.destroy()
         invoicePortalWindow.destroy()
         // 补设置那次还在本机看工具开没开的，不陪它等 PowerShell 跑完；叫停管到下面这段等完，
         // 晚一步才开始的那次也不等（system-service.ts 的 stopTemplateFillWaits）。
@@ -2089,6 +2110,8 @@ if (!hasSingleInstanceLock) {
           resumeTemplateFill?.()
         }
       },
+      // 输错密码、两步验证、切换失败、点的就是当前账号：账号没换成，付款窗口那一笔照客户自己关窗那样报一次（复查第 2 块第 7 条）。
+      onTransitionSettled: () => paymentWindow.resume(resolvePaymentAccountOwner(accounts.getSiteId(), accounts.client.getSessionState())),
       onChanged: (siteId, state) => {
         // 历史账号的线路用上了才开始查（性能体检第 11 条，relay-route-controller.ts 文件头）：登上了，或者开机恢复它
         // 没连上、正等着重试（这时当前的站还是开机时那个没登录的星芒账号）。
@@ -2143,8 +2166,9 @@ if (!hasSingleInstanceLock) {
           }
           // 没登录时双击的画布项目文件，登录好了接着打开。
           openPendingCanvasProjectFile()
-          // Antigravity 的设置写在用户环境变量（Mac 是终端启动文件读的那份）里，客户从开始菜单打开它也用：星芒替
-          // 上一个账号写的那份换成这个账号的（复查 A 第 1 轮第 3 条）。开机恢复登录那一次等安静期过了再看。
+          // Antigravity 的设置写在它自己的设置文件（~/.gemini/config/config.json，0.2.27 起；以前是用户环境变量）里，
+          // 客户从开始菜单、程序坞打开它也读：星芒替上一个账号写的那份换成这个账号的（复查 A 第 1 轮第 3 条）。
+          // 开机恢复登录那一次等安静期过了再看。
           void startupQuiet.whenOver().then(() => systemService.antigravity?.follow('account-changed'))
             .catch((error) => runtimeLog.exception('config', 'antigravity.follow.failed', error))
         } else if (!state.restoring) {
@@ -2479,7 +2503,7 @@ if (!hasSingleInstanceLock) {
     // constructed. Seed its ownership record so the first real account
     // transition is delivered to an already-open canvas window exactly once.
     canvasController.setAccountUser(accountService.getSessionState().account?.userId ?? null)
-    cancelPendingCanvasClose = () => canvasController.cancelPendingClose('星芒账号正在切换，已取消画布关闭确认')
+    cancelPendingCanvasClose = () => canvasController.cancelPendingClose('账号正在切换，已取消画布关闭确认')
     // 付款窗口、开票窗口打开前都按它设一次连法。星芒整个改了直连（系统代理指着关掉的代理软件），这两个页面也直连；
     // 只是连星芒站点那一路直连时，付款商、开票中心的页面照旧经代理走，代理软件还开着、只是不转发星芒。
     function externalPageProxyMode(): PaymentWindowProxyMode {
@@ -2676,14 +2700,15 @@ if (!hasSingleInstanceLock) {
     void startupQuiet.whenOver().then(() => systemService.reclaimRetiredToolIntegrations?.()).catch(() => undefined)
     // 卸了星芒再装回来：卸载时收回的做完提醒、防睡和状态栏，按卸载时留下的记录补回。没登录的也补。
     void startupQuiet.whenOver().then(() => systemService.restoreCliHooksRemovedByUninstall?.()).catch(() => undefined)
-    // Claude Desktop 的型号菜单只在客户保存配置时试过再写。开机不再替他补新型号：那要拿当前账号的密钥一个个发消息试，
-    // 没人点就扣钱（yoyo 2026-12-14「只停开机那条」）。
+    // Claude Desktop 的型号菜单只在客户保存配置时试过再写。开机不再替他试新型号：那要拿当前账号的密钥一个个发消息试，
+    // 没人点就扣钱（yoyo 2026-12-14「只停开机那条」）。开机只读一次当前账号列着的型号（不扣钱）：停用的拿掉，有新上的
+    // 首页提示保存一次（0.2.27 复查 L1，external-client-route-service.ts 的 checkClaudeDesktopModels）。
     // Claude Desktop 的 Cowork 工作区（约 1.3 GB）国内从它官网下不动：开机检测跑完再等一会儿，替已经装着的从星芒
     // 下载站放好（external-client-route-service.ts 的 seedClaudeDesktopWorkspace）。放过的、盘不够的不下；下载站只给
-    // 确认有余额的账号下（yoyo 2026-12-13），所以等登录恢复完再看。
+    // 确认有余额的账号下（yoyo 2026-12-13），所以等登录恢复完再看。两件都要读 Claude Desktop 的配置、联网，排在一起。
     void startupQuiet.whenOver().then(() => accountSessionReady).then(() => new Promise<void>((resolve) => {
-      setTimeout(resolve, claudeDesktopModelTopUpStartupDelayMs).unref()
-    })).then(() => systemService.seedClaudeDesktopWorkspace?.()).catch(() => undefined)
+      setTimeout(resolve, claudeDesktopStartupWorkDelayMs).unref()
+    })).then(() => systemService.checkClaudeDesktopModels?.()).then(() => systemService.seedClaudeDesktopWorkspace?.()).catch(() => undefined)
     // 启动画面最多为账号恢复等 3 秒，明确断网就不等（yoyo 2026-09-22 拍板）。
     const accountStartupGate = createAccountStartupGate({
       settled: accountSessionReady,
@@ -2840,6 +2865,15 @@ if (!hasSingleInstanceLock) {
       // 手机上「状态」里的余额（YF-18）：跟画布余额条同一份，用托盘、余额提醒读过的，太旧了才读一次，读回来时换了账号就不要。
       // 那一次读失败交回的是旧数，手机上不带时间，旧数就不给（M19）。
       readBalanceUsd: async () => freshCanvasBalanceUsd(await readCanvasAccountSummary(), Date.now()),
+      // 「手机端的对话」选的那段只在选它的那个账号下接（#2375 R1）。开机恢复登录、登录卡住重试时按要恢复的那个账号算，
+      // 不然开机那几秒手机上发的话会当成换了账号。
+      currentAccount: () => {
+        const pending = accounts.restoringAccount() ?? accounts.stalledAccount()
+        if (pending) return `${pending.siteId}:${pending.userId}`
+        const state = accounts.client.getSessionState()
+        const siteId = accounts.client.getActiveSiteId?.() ?? 'solov'
+        return state.authenticated && state.account ? `${siteId}:${state.account.userId}` : `${siteId}:guest`
+      },
     })
     // 开机时遥控一个都没开、也还没推过快照：先读一份，托盘才知道该不该出「打开手机遥控」。
     void codexRemote.snapshot().then(followRemoteForTray).catch((cause: unknown) => runtimeLog.exception('codex-remote', 'remote.tray-state.failed', cause))

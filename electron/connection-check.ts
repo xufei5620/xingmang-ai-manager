@@ -321,7 +321,7 @@ export function buildConnectionProbe(
     return blocked({
       layer: 'unconfigured',
       summary: `${name} 的配置中尚无密钥`,
-      nextStep: '请先在首页登录星芒账号并写入密钥，再进行自检',
+      nextStep: '请先在首页登录账号并写入密钥，再进行自检',
     })
   }
   if (!inspection.actualBaseUrl) {

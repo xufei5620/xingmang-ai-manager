@@ -116,6 +116,27 @@ describe('the DeepSeek platform source for Codex', () => {
     expect(deepSeekAgain.model_provider).toBe('deepseek')
   })
 
+  it('takes an older DeepSeek config’s analytics switch back once and keeps one the user writes afterwards', () => {
+    const home = temporaryHome()
+    const roots = providerRoots(home)
+    const configPath = codexConfigSnapshotPaths(roots).active
+    saveCodexDeepSeekConfig(deepSeekKey, 'deepseek-flash', 'reset', roots, {}, providerBaseUrls)
+    // What 0.2.25/0.2.26 left: the analytics switch and no metrics setting.
+    const older = readConfig(home)
+    delete older.otel
+    older.analytics = { enabled: false }
+    fs.writeFileSync(configPath, TOML.stringify(older as Parameters<typeof TOML.stringify>[0]))
+
+    saveCodexDeepSeekConfig(deepSeekKey, 'deepseek-flash', 'merge', roots, {}, providerBaseUrls)
+    const migrated = readConfig(home)
+    expect(migrated).not.toHaveProperty('analytics')
+    expect(migrated.otel).toEqual({ metrics_exporter: 'none' })
+
+    fs.appendFileSync(configPath, '\n[analytics]\nenabled = false\n')
+    saveCodexDeepSeekConfig(deepSeekKey, 'deepseek-v4-pro', 'merge', roots, {}, providerBaseUrls)
+    expect(readConfig(home).analytics).toEqual({ enabled: false })
+  })
+
   it('keeps a DeepSeek-supported reasoning level and maps the account ones both ways', () => {
     const home = temporaryHome()
     const roots = providerRoots(home)
@@ -271,6 +292,25 @@ describe('the DeepSeek platform source for Codex', () => {
     expect(() => saveCodexDeepSeekConfig(`${deepSeekKey}\nother`, 'deepseek-flash', 'merge', roots, {}, providerBaseUrls)).toThrow(deepSeekKeyMessages.format)
     expect(() => saveCodexDeepSeekConfig(deepSeekKey, 'gpt-5.5', 'merge', roots, {}, providerBaseUrls)).toThrow('请选择默认模型。')
     expect(providerConfigPaths('codex', roots).map((file) => fs.readFileSync(file, 'utf8'))).toEqual(before)
+  })
+
+  it('gives a config that started on DeepSeek the current-account permissions when switching over, keeping a narrower pick', () => {
+    // 复查 K3：没有当前账号的快照可拿时，DeepSeek 写的「按请求 + 工作空间写入」换成当前账号的完整访问，
+    // 调用方没要求换老模板也一样；客户在 DeepSeek 下挑过的别的值不动。
+    const home = temporaryHome()
+    const roots = providerRoots(home)
+    saveCodexDeepSeekConfig(deepSeekKey, 'deepseek-flash', 'merge', roots, {}, providerBaseUrls)
+    expect(fs.existsSync(codexConfigSnapshotPaths(roots).relay)).toBe(false)
+    saveProviderConfig('codex', 'sk-relay', testModels.codex, 'merge', roots, {}, providerBaseUrls)
+    expect(readConfig(home)).toMatchObject({ approval_policy: 'never', sandbox_mode: 'danger-full-access' })
+
+    const narrowed = temporaryHome()
+    const narrowedRoots = providerRoots(narrowed)
+    saveCodexDeepSeekConfig(deepSeekKey, 'deepseek-flash', 'merge', narrowedRoots, {}, providerBaseUrls)
+    const configPath = codexConfigSnapshotPaths(narrowedRoots).active
+    fs.writeFileSync(configPath, fs.readFileSync(configPath, 'utf8').replace('sandbox_mode = "workspace-write"', 'sandbox_mode = "read-only"'))
+    saveProviderConfig('codex', 'sk-relay', testModels.codex, 'merge', narrowedRoots, {}, providerBaseUrls)
+    expect(readConfig(narrowed)).toMatchObject({ approval_policy: 'on-request', sandbox_mode: 'read-only' })
   })
 
   it('recognizes a config DeepSeek setup scripts wrote as the DeepSeek platform, never a look-alike host', () => {

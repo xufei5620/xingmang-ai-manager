@@ -238,12 +238,6 @@
   font-size: var(--font-small-compact);
 }
 
-@media (max-width: 760px) {
-  .v2-health-steps {
-    grid-template-columns: minmax(0, 1fr);
-  }
-}
-
 [data-window-idle='true'] .v2-health-shiny-text {
   animation-play-state: paused;
 }

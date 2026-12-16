@@ -25,6 +25,7 @@
   - 扣费上的规矩照视频工作台（`video-studio/useVideoStudio.ts`）：**请求号先存再交**（`submitVideo` 先 `saveNow()` 把带着 `video.requestId` 的那条回复写进文件，再调 `generate`），交完就断电也拿得回这一段；页面打开时 `pendingChatVideos` 里的每一单拿请求号回主进程接（`resumeAiVideo`），不会再交一单。
   - 「停止」：主进程回「还没交出去」的照「已停止」，不花钱、不留请求号；回「可能还会完成」的说 `chatVideoBilledNotice`，接着拿请求号等。提交结果不明的（`unconfirmed`）重新生成时沿用原请求号并先说清可能多扣一次；没等到结果就失败的先拿请求号接回，主进程确实没有这一单才重新交（`chatVideoRetry`）。
   - 一段对话同时只有一条在等的回复；几段对话加起来最多 3 段视频（`maxParallelChatVideos`，同视频工作台）。
+  - 请求号没存下就不交（yoyo 2026-12-15 回「视频存不上不交」）：`submitVideo` 看 `saveNow()` 的结果，没存下这一条照「已停止」收起，横条报 `chatVideoUnsavedMessage`、给「仅重试保存」（`retrySave` 只存一遍，不替客户交），客户存好以后自己再点重新生成；之后自动保存再失败也保持这一句。历史记录整份读不出来（本来就不存盘）时照旧。
   - 等着的那一块和出好的那一段在 `ChatVideo.tsx`。出好的点了才放：`<video>` 的地址是 `xingmang-asset://video/<编号>`（`video-studio/clip.ts` 的 `videoClipPlayUrl`），主进程按当前账号认过才给字节。主窗口的 CSP 只为这个加了一条 `media-src xingmang-asset:`（见 `electron/app-protocol.ts`，产品负责人 2026-11-09「看片放开」，不许再扩大）。读不到就照「文件不在了」说。
   - 「添加到视频」把这一段和它那句描述交给「创作」页（`create.video.addClip`），接成左边某条视频的最后一个镜头；「用此图生成视频」把一张出好的图挂成开头图、切到这一档，不自动发。
   - 记录里只存片段的编号、宽高、时长（缩略图地址每次按编号现拼）和没等到那一单的请求号；导出的文件、迁移到新电脑的对话都不带视频，各留一句说明。

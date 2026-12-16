@@ -2,8 +2,10 @@ import { describe, expect, it } from 'vitest'
 import type { UsableSubscription } from '../../../../electron/subscription-summary'
 import { balanceRunwayMeter, balanceRunwayText, balanceTier, buildBalanceRunway } from './balance-runway'
 
+// 能扣的订阅一定还没到期（resolveUsableSubscription 只挑没过期的），默认的到期日放得足够远；
+// 到期日跟天数有关的用例自己给 endsAt 和 now（F4）。
 function plan(overrides: Partial<UsableSubscription> = {}): UsableSubscription {
-  return { name: '月卡', remainingUsd: 20, endsAt: '2026-11-01T00:00:00Z', expiringSoon: false, lowRemaining: false, subscriptionOnly: false, ...overrides }
+  return { name: '月卡', remainingUsd: 20, endsAt: '2099-01-01T00:00:00Z', expiringSoon: false, lowRemaining: false, subscriptionOnly: false, ...overrides }
 }
 
 describe('balance runway', () => {
@@ -18,6 +20,44 @@ describe('balance runway', () => {
 
   it('leaves the wallet out when the account only spends its subscription', () => {
     expect(buildBalanceRunway({ walletUsd: 100, subscription: plan({ remainingUsd: 3, subscriptionOnly: true }), weekUsageUsd: 7 })).toEqual({ usableUsd: 3, days: 3, low: true })
+  })
+
+  it('stops counting the subscription at its end date when it runs out of time before quota (F4)', () => {
+    const now = Date.parse('2026-12-01T00:00:00Z')
+    const inTenDays = '2026-12-11T00:00:00Z'
+    // 只用订阅：额度够用 56 天，可 10 天后就到期了。
+    expect(buildBalanceRunway({ walletUsd: 100, subscription: plan({ remainingUsd: 56, subscriptionOnly: true, endsAt: inTenDays }), weekUsageUsd: 7, now }))
+      .toEqual({ usableUsd: 56, days: 10, low: false })
+    // 额度赶在到期前用完：照旧按额度算。
+    expect(buildBalanceRunway({ walletUsd: 100, subscription: plan({ remainingUsd: 3, subscriptionOnly: true, endsAt: inTenDays }), weekUsageUsd: 7, now })?.days).toBe(3)
+    // 先扣订阅、钱包兜底：订阅那 10 天过完，钱包再撑 5 天。
+    expect(buildBalanceRunway({ walletUsd: 5, subscription: plan({ remainingUsd: 56, endsAt: inTenDays }), weekUsageUsd: 7, now })?.days).toBe(15)
+    expect(buildBalanceRunway({ walletUsd: 5, subscription: plan({ remainingUsd: 6, endsAt: inTenDays }), weekUsageUsd: 7, now })?.days).toBe(11)
+    // 先扣余额：钱包撑 20 天，订阅等不到就到期了，一天也不加。
+    expect(buildBalanceRunway({ walletUsd: 20, subscription: plan({ remainingUsd: 56, walletFirst: true, endsAt: inTenDays }), weekUsageUsd: 7, now })?.days).toBe(20)
+    // 钱包 3 天用完，订阅从第 4 天扣到第 10 天到期。
+    expect(buildBalanceRunway({ walletUsd: 3, subscription: plan({ remainingUsd: 56, walletFirst: true, endsAt: inTenDays }), weekUsageUsd: 7, now })?.days).toBe(10)
+    expect(buildBalanceRunway({ walletUsd: 3, subscription: plan({ remainingUsd: 4, walletFirst: true, endsAt: inTenDays }), weekUsageUsd: 7, now })?.days).toBe(7)
+    // 还剩半天到期：不到 1 天。钱没少，撑不到是因为到期，不算「余额低」（快到期另有首页的到期提醒）。
+    const halfDay = buildBalanceRunway({ walletUsd: 0, subscription: plan({ remainingUsd: 56, subscriptionOnly: true, endsAt: '2026-12-01T12:00:00Z' }), weekUsageUsd: 7, now })
+    expect(halfDay).toEqual({ usableUsd: 56, days: 0, low: false })
+    expect(balanceRunwayText(halfDay)).toBe('按近期用量，预计不足 1 天')
+    expect(buildBalanceRunway({ walletUsd: 3, subscription: plan({ remainingUsd: 56, walletFirst: true, endsAt: '2026-12-06T00:00:00Z' }), weekUsageUsd: 7, now }))
+      .toEqual({ usableUsd: 59, days: 5, low: false })
+    // 先扣订阅：订阅到期后接着扣的钱包不够 7 天，照旧算「余额低」。
+    expect(buildBalanceRunway({ walletUsd: 1, subscription: plan({ remainingUsd: 56, endsAt: '2026-12-04T00:00:00Z' }), weekUsageUsd: 7, now }))
+      .toEqual({ usableUsd: 57, days: 4, low: true })
+  })
+
+  it('does not fall back to the wallet when the account only spends a subscription it has run out of (S5)', () => {
+    // 「只用订阅」、订阅用完了：钱包 $100 不会被扣，不能说「预计可用 100 天」。
+    const spent = buildBalanceRunway({ walletUsd: 100, subscription: null, subscriptionOnly: true, weekUsageUsd: 7 })
+    expect(spent).toEqual({ usableUsd: null, days: null, low: false })
+    expect(balanceRunwayText(spent)).toBeNull()
+    // 还有能扣的订阅时照旧只算订阅那份。
+    expect(buildBalanceRunway({ walletUsd: 100, subscription: plan({ remainingUsd: 3, subscriptionOnly: true }), subscriptionOnly: true, weekUsageUsd: 7 })?.days).toBe(3)
+    // 别的扣费顺序没有订阅时照旧按钱包算。
+    expect(buildBalanceRunway({ walletUsd: 100, subscription: null, subscriptionOnly: false, weekUsageUsd: 7 })?.days).toBe(100)
   })
 
   it('calls it low below seven days, whatever the amount', () => {

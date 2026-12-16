@@ -95,6 +95,11 @@ export interface ExternalClientConnectionStatus {
    */
   ccSwitchProfile?: boolean
   /**
+   * Claude Desktop 用着当前账号那份，开机只读型号列表核出账号上了今天保存会放进菜单的新型号，或者菜单里的一个都对不上了：
+   * 首页提示客户保存一次（0.2.27 复查 L1）。只在这次运行的内存里，客户保存一次就没有了。缺省 = 不用。只有 Claude Desktop 会有。
+   */
+  modelsOutdated?: boolean
+  /**
    * 这个客户端从没配置过：星芒和客户都没给它写过配置，也没登过别家（决定单 D7）。装好或登录以后只有这样的
    * 才替客户自动连一次。WorkBuddy 是每一版的 models.json 里都没有指向星芒的模型、星芒也没替当前账号配过它
    * （2026-11-18 起：客户自己加的别家模型不算配置过，自动连只加一条、不碰他的）；OpenCode 是全局配置文件一个都

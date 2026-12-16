@@ -59,6 +59,18 @@ describe('guide setup result', () => {
     expect(official.next.value).toBe('请先设置账号')
   })
 
+  it('asks to check an official login whose record could not be read', () => {
+    const claude: GuideToolState = { id: 'claude', installed: true, configured: true, source: 'official', officialLoginUnknown: true }
+    const result = buildGuideSetupResult({ route: 'claude', tool: claude, signedIn: true, readiness: ready, name: 'Claude Code', officialName: 'Claude 账号' })
+    expect(result.connection).toEqual({ value: '登录状态未确认', detail: '请在 Claude Code 中核对官方账号后重新检测。', tone: 'warn' })
+    expect(result.allClear).toBe(false)
+    expect(result.billing).toContain('不扣除当前账号余额')
+    const confirmed = buildGuideSetupResult({ route: 'claude', tool: { ...claude, officialLoginUnknown: false }, signedIn: true, readiness: ready, name: 'Claude Code', officialName: 'Claude 账号' })
+    expect(confirmed.connection.value).toBe('Claude 账号')
+    const toOfficial: AccountSourceSwitchResult = { ...switched, provider: 'claude', target: 'official' }
+    expect(buildGuideSetupResult({ route: 'claude', tool: claude, signedIn: true, readiness: ready, name: 'Claude Code', officialName: 'Claude 账号', switched: toOfficial }).connection.value).toBe('Claude 账号')
+  })
+
   it('does not assign an unknown or manual key to the current account', () => {
     for (const source of ['manual', 'unknown'] as const) {
       const result = buildGuideSetupResult({ route: 'codexDesktop', tool: { ...codex, source }, signedIn: true, readiness: ready, name: 'Codex 桌面端', officialName: 'ChatGPT 账号' })

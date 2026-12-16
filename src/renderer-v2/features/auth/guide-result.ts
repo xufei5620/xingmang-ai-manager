@@ -83,10 +83,13 @@ function connectionResult(input: GuideSetupInput): { row: GuideResultRow; billin
   const source = switched ? switched.target : tool.source
   if (source === 'official') {
     const loginRequired = switched?.target === 'official' ? switched.loginRequired : tool.officialLoginRequired
+    // 登录记录读不出来（Claude Code，#2375 B09）：刚在引导里切过来的以切换回执为准。
+    const loginUnknown = !switched && tool.officialLoginUnknown
     return {
       row: loginRequired
         ? { value: `${officialName}，未登录`, detail: `请打开 ${name}，并使用 ${officialName}登录。`, tone: 'warn' }
-        : { value: officialName, detail: `可用额度请在 ${name} 中查看。`, tone: 'neutral' },
+        : loginUnknown ? { value: '登录状态未确认', detail: `请在 ${name} 中核对官方账号后重新检测。`, tone: 'warn' }
+          : { value: officialName, detail: `可用额度请在 ${name} 中查看。`, tone: 'neutral' },
       billing: `使用 ${officialName}自身的额度，不扣除当前账号余额。`,
     }
   }

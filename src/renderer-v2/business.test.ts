@@ -120,6 +120,24 @@ describe('v2 business boundaries', () => {
     expect(subscriptionToolsNotice({ followsPreference: true }).action).toBeUndefined()
   })
 
+  it('words the notice after a new subscription by the billing order the customer picked (S3)', () => {
+    expect(subscriptionToolsNotice({ followsPreference: true, preference: 'subscription_first' })).toEqual({
+      tone: 'ok', title: '工具无需重新设置', body: '工具请求将按「扣费顺序」优先使用订阅额度。',
+    })
+    expect(subscriptionToolsNotice({ followsPreference: true, preference: 'subscription_only' })).toEqual({
+      tone: 'ok', title: '工具无需重新设置', body: '工具请求将按「扣费顺序」优先使用订阅额度。',
+    })
+    expect(subscriptionToolsNotice({ followsPreference: true, preference: 'wallet_first' })).toEqual({
+      tone: 'ok', title: '工具无需重新设置', body: '工具请求将按「扣费顺序」先扣除余额，余额用尽后使用订阅额度。',
+    })
+    // 「只用余额」时订阅一分都不扣：黄条，告诉客户去哪儿改。
+    expect(subscriptionToolsNotice({ followsPreference: true, preference: 'wallet_only' })).toEqual({
+      tone: 'warn',
+      title: '订阅额度暂不会使用',
+      body: '当前扣费顺序为「只用余额」，工具请求不会扣除订阅额度。如需使用订阅，请在下方「扣费顺序」中选择「优先用订阅」或「只用订阅」。',
+    })
+  })
+
   it('names every subscription state in Chinese and never shows the raw server value', () => {
     expect(subscriptionStateFor('active')).toEqual({ label: '生效中', tone: 'ok' })
     expect(subscriptionStateFor('exhausted')).toEqual({ label: '额度已用完', tone: 'warn' })
