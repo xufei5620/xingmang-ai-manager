@@ -8,7 +8,7 @@ import {
 } from './antigravity-gateway'
 import { isRecord } from './input-guards'
 import { resolveRelocatedPath } from './relocated-folders'
-import { ensureSafeDataDirectory, findReparseComponent, readSafeUtf8File, writeAtomicSafeUtf8File } from './safe-local-data'
+import { ensureSafeDataDirectory, findReparseComponent, readSafeUtf8File, removeSafeDataFile, writeAtomicSafeUtf8File } from './safe-local-data'
 
 // Antigravity 自己的设置文件 ~/.gemini/config/config.json（Windows 是 %USERPROFILE%\.gemini\config\config.json）：
 // 顶层的 gateway、models 两项就是「企业网关」那一套，命令行 agy 和桌面端都读它（CC Switch 4.0.45 先发现的）。
@@ -218,4 +218,96 @@ export async function clearAntigravityConfigFile(
   if (content === null) return 'unchanged'
   await replaceConfigText(filePath, content)
   return 'removed'
+}
+
+// ---------------------------------------------------------------------------
+// 客户自己接的别家网关（yoyo 12-15「外部网关备份」，0.2.27 发版前复查 A3、#2375 O1）：点「打开」照旧换成星芒的，
+// 换之前把原来的 gateway、models 两项原样存一份；切回官方账号时放回去。默认用法不变，只是多存一份、切回时多一步。
+// 备份放在星芒自己的数据文件夹里，不放进 Antigravity 的文件夹（它会不会去读那里的别的文件没核过）。里面有别家的密钥：
+// 跟原来那份一样是明文，文件只有本人能读（同 backups.ts 存工具配置的做法），只在主进程里读写，不进日志、不过 IPC（I3）。
+// ---------------------------------------------------------------------------
+
+/** 设置文件里的那两项，原样（不认的子项也留着）；没有的那一项就不在里面。 */
+export interface AntigravityConfigBlocks {
+  gateway?: unknown
+  models?: unknown
+}
+
+const backupLabel = 'Antigravity 原来的外部配置'
+const backupKind = 'xingmang-antigravity-external-gateway'
+
+/** 整份设置里的那两项。 */
+export function antigravityConfigBlocks(config: Record<string, unknown> | null): AntigravityConfigBlocks {
+  const blocks: AntigravityConfigBlocks = {}
+  if (config && Object.prototype.hasOwnProperty.call(config, gatewayKey)) blocks.gateway = config[gatewayKey]
+  if (config && Object.prototype.hasOwnProperty.call(config, modelsKey)) blocks.models = config[modelsKey]
+  return blocks
+}
+
+/**
+ * 这两项是不是别人写的、换掉之前要存一份：两项里有一项在，可网关认不出是星芒写的（isManaged 看的是地址是不是中转的）。
+ * 停用了的网关、只有型号清单没有网关的，也是客户的东西，一样存。两项都没有的不用存。
+ */
+export function isExternalAntigravityConfig(blocks: AntigravityConfigBlocks, isManaged: (values: AntigravityEnvironmentValues) => boolean): boolean {
+  if (!('gateway' in blocks) && !('models' in blocks)) return false
+  return !isManaged(antigravityConfigGatewayValues({ ...blocks }))
+}
+
+/**
+ * 放回原来那两项要把文件换成什么：文件里现在两项都没有（星芒那份刚撤掉，或者本来就没有）才放回去，别的键原样；
+ * 客户在这期间自己又接了别的（现在有其中一项），以他后来的为准，null（不写）。
+ */
+export function planAntigravityConfigRestore(current: string | null, blocks: AntigravityConfigBlocks): string | null {
+  const config = parseAntigravityConfig(current) ?? {}
+  if (Object.prototype.hasOwnProperty.call(config, gatewayKey) || Object.prototype.hasOwnProperty.call(config, modelsKey)) return null
+  if ('gateway' in blocks) config[gatewayKey] = blocks.gateway
+  if ('models' in blocks) config[modelsKey] = blocks.models
+  return serialize(config)
+}
+
+/** 读设置文件里那两项（没有文件是空的）。 */
+export async function readAntigravityConfigBlocks(options: AntigravityConfigFileOptions): Promise<AntigravityConfigBlocks> {
+  const filePath = antigravityConfigFilePath(options.homeDirectory, options.platform)
+  return antigravityConfigBlocks(parseAntigravityConfig(await readConfigText(filePath)))
+}
+
+/** 把原来那两项放回设置文件（planAntigravityConfigRestore）：放回去了 restored，现在已经有别的了 skipped。 */
+export async function restoreAntigravityConfigBlocks(options: AntigravityConfigFileOptions, blocks: AntigravityConfigBlocks): Promise<'restored' | 'skipped'> {
+  const filePath = antigravityConfigFilePath(options.homeDirectory, options.platform)
+  const content = planAntigravityConfigRestore(await readConfigText(filePath), blocks)
+  if (content === null) return 'skipped'
+  await replaceConfigText(filePath, content)
+  return 'restored'
+}
+
+/** 备份文件的内容：认不出的（被改坏、别的东西）当没有备份，不替它猜。 */
+export function parseAntigravityGatewayBackup(content: string | null): AntigravityConfigBlocks | null {
+  if (content === null) return null
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(content)
+  } catch {
+    return null
+  }
+  if (!isRecord(parsed) || parsed.version !== 1 || parsed.kind !== backupKind || !isRecord(parsed.blocks)) return null
+  const blocks = antigravityConfigBlocks(parsed.blocks)
+  return 'gateway' in blocks || 'models' in blocks ? blocks : null
+}
+
+/** 存原来那两项；两项外面再包一层，文件本身不像 Antigravity 的设置（万一被谁当设置读了，也不会接上那个网关）。 */
+export function serializeAntigravityGatewayBackup(blocks: AntigravityConfigBlocks): string {
+  return serialize({ version: 1, kind: backupKind, blocks: { ...blocks } })
+}
+
+export async function readAntigravityGatewayBackup(backupPath: string): Promise<AntigravityConfigBlocks | null> {
+  return parseAntigravityGatewayBackup(await readSafeUtf8File(backupPath, backupLabel, maximumConfigBytes + 1024))
+}
+
+export async function writeAntigravityGatewayBackup(backupPath: string, blocks: AntigravityConfigBlocks): Promise<void> {
+  ensureSafeDataDirectory(path.dirname(backupPath), backupLabel)
+  await writeAtomicSafeUtf8File(backupPath, serializeAntigravityGatewayBackup(blocks), backupLabel)
+}
+
+export async function removeAntigravityGatewayBackup(backupPath: string): Promise<void> {
+  await removeSafeDataFile(backupPath, backupLabel)
 }

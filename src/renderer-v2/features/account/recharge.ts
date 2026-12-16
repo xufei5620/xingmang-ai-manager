@@ -153,12 +153,21 @@ export function paymentTerminalBody(event: AccountPaymentWindowTerminalEvent, ki
 
 /**
  * 订阅开通后，工具那边换没换过去的一句话。星芒账号的订阅不看 Key 在哪个分组，
- * 请求按「扣费顺序」自动先扣订阅，不用换；历史账号的订阅只对订阅分组里的 Key
- * 生效，要把用得上的工具换一把 Key（switched 就是换好的那几个工具的名字）。
+ * 请求按「扣费顺序」扣，不用换：按客户选的扣费顺序说（S3「订阅扣费提示」，yoyo 12-15 回）——
+ * 选了「只用余额」的，订阅一分都不会扣，不能再说「优先使用订阅额度」。缺省 preference = 优先用订阅。
+ * 历史账号的订阅只对订阅分组里的 Key 生效，要把用得上的工具换一把 Key（switched 就是换好的那几个工具的名字）。
  */
 export function subscriptionToolsNotice(
-  input: { followsPreference: true } | { followsPreference: false; switched: readonly string[] } | { followsPreference: false; error: string },
+  input: { followsPreference: true; preference?: AccountSubscriptionBillingPreference } | { followsPreference: false; switched: readonly string[] } | { followsPreference: false; error: string },
 ): { tone: 'ok' | 'warn'; title: string; body: string; action?: 'health' } {
+  if (input.followsPreference && input.preference === 'wallet_only') return {
+    tone: 'warn',
+    title: '订阅额度暂不会使用',
+    body: '当前扣费顺序为「只用余额」，工具请求不会扣除订阅额度。如需使用订阅，请在下方「扣费顺序」中选择「优先用订阅」或「只用订阅」。',
+  }
+  if (input.followsPreference && input.preference === 'wallet_first') return {
+    tone: 'ok', title: '工具无需重新设置', body: '工具请求将按「扣费顺序」先扣除余额，余额用尽后使用订阅额度。',
+  }
   if (input.followsPreference) return {
     tone: 'ok', title: '工具无需重新设置', body: '工具请求将按「扣费顺序」优先使用订阅额度。',
   }

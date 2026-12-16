@@ -151,6 +151,11 @@ let externalPlanPatch: Partial<AccountSubscriptionPlan> = {
   ...(query.has('planShortfall') ? { currency: 'USD', priceAmount: 20 } : {}),
 }
 let externalPlanRemoved = false
+// billingPreference=wallet_only 这类：账号的扣费顺序（S3）；缺省「优先用订阅」。
+function fixtureBillingPreference() {
+  const value = query.get('billingPreference')
+  return value === 'wallet_first' || value === 'subscription_only' || value === 'wallet_only' ? value : 'subscription_first' as const
+}
 window.subscriptionPlanHarness = {
   set(patch) { externalPlanPatch = { ...externalPlanPatch, ...patch } },
   remove() { externalPlanRemoved = true },
@@ -1411,7 +1416,7 @@ const apiMethods = {
       })),
     }
     return {
-    billingPreference: 'subscription_first' as const,
+    billingPreference: fixtureBillingPreference(),
     activeSubscriptions: [],
     allSubscriptions: [],
   } },
