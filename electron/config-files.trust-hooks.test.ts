@@ -609,6 +609,30 @@ describe('hooks and status line pointing at an old location', () => {
     expect(inspectManagedCliHookTargets('claude', roots)).toEqual([])
   })
 
+  it('looks inside the wrapper Codex desktop puts around notify and keeps that wrapper when rewriting or taking ours back', () => {
+    const roots = providerRoots(temporaryHome())
+    writeAll(roots)
+    const [configPath] = providerConfigPaths('codex', roots)
+    // What Codex desktop's computer-use plugin does to notify at every start (seen on Windows 26.1120 to 26.1212).
+    const wrapperExe = 'C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1212.5555.0_x64__2p2nqsd0c76g0\\app\\resources\\cua_node\\bin\\node_modules\\@oai\\sky\\bin\\windows\\codex-computer-use.exe'
+    const config = TOML.parse(fs.readFileSync(configPath, 'utf8')) as Record<string, unknown>
+    const ours = config.notify as string[]
+    config.notify = [wrapperExe, 'turn-ended', '--previous-notify', JSON.stringify(ours)]
+    fs.writeFileSync(configPath, TOML.stringify(config as TOML.JsonMap), 'utf8')
+
+    expect(inspectManagedCliHookTargets('codex', roots)).toEqual([oldTargets])
+    rewriteManagedCliHooks('codex', roots, { cliHook: moved })
+    const rewritten = TOML.parse(fs.readFileSync(configPath, 'utf8')) as Record<string, unknown>
+    expect(rewritten.notify).toEqual([wrapperExe, 'turn-ended', '--previous-notify', JSON.stringify([moved.nodeExecutable, moved.scriptPath, 'codex', moved.eventsDirectory])])
+    expect(inspectManagedCliHookTargets('codex', roots)).toEqual([{ nodeExecutable: moved.nodeExecutable, scriptPath: moved.scriptPath }])
+
+    removeManagedCliHooks('codex', roots)
+    const takenBack = TOML.parse(fs.readFileSync(configPath, 'utf8')) as Record<string, unknown>
+    expect(takenBack.notify).toEqual([wrapperExe, 'turn-ended'])
+    expect(inspectManagedCliHookTargets('codex', roots)).toEqual([])
+    expect(inspectProviderConfig('codex', roots).apiKey).toBe('sk-relay')
+  })
+
   it('does not add hooks to a config that never had ours and leaves a user status line alone', () => {
     const roots = providerRoots(temporaryHome())
     const [claudePath] = providerConfigPaths('claude', roots)

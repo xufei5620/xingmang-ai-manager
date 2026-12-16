@@ -254,21 +254,89 @@ export function removeGeminiCliHooks(settings: Record<string, unknown>): void {
   removeManagedHooks(settings)
 }
 
-function isManagedCodexNotify(value: unknown): boolean {
+function isOwnCodexNotifyArgv(value: unknown): value is unknown[] {
   return Array.isArray(value) && value.some((arg) => typeof arg === 'string' && arg.includes(CLI_HOOK_SCRIPT_NAME))
+}
+
+// Codex 桌面端的「电脑控制」（computer-use 插件，Windows 26.1120 起在日志里见到）每次启动都把 notify 包一层：
+//   [<…\@oai\sky\bin\windows\codex-computer-use.exe>, 'turn-ended', '--previous-notify', '<原来那条 notify 的 JSON>']
+// 做完一轮先跑它自己的，再照原来那条跑（推测，没在真机上演过）；被拆掉了它下次启动再包回去（日志里的
+// status=repaired）。外面那层归 Codex 管：认星芒那条、看它指向哪、改路径、收回，都只动 JSON 里那一条。
+// 以前把包过的整条当成星芒的，拿 codex-computer-use.exe 和 'turn-ended' 当程序和脚本，首页一直报
+// 「完成通知」指向旧位置，修一次拆一次 Codex 的那层，Codex 下次启动又包回来（yoyo 2026-12-17 无影真机）。
+const codexNotifyWrapperNames = new Set(['codex-computer-use.exe', 'codex-computer-use'])
+const codexPreviousNotifyFlag = '--previous-notify'
+// 正常只有一层；Codex 万一把包过的再包一次，也照样一层层找进去，只是不无限找下去。
+const maxCodexNotifyWrapperDepth = 4
+
+interface CodexNotifyWrapper {
+  outer: readonly unknown[]
+  /** outer 里原来那条 notify 的 JSON 在第几个；它前一个是 --previous-notify。 */
+  previousIndex: number
+  /** JSON 读不出来、不是数组时为 null：包着的是什么看不出来，一律不当星芒的。 */
+  previous: unknown[] | null
+}
+
+/** 不是 Codex 包过的那种返回 null。 */
+function codexNotifyWrapper(value: unknown): CodexNotifyWrapper | null {
+  if (!Array.isArray(value) || typeof value[0] !== 'string') return null
+  // win32 的 basename 两种分隔符都认，Mac 上那份没有 .exe。
+  if (!codexNotifyWrapperNames.has(path.win32.basename(value[0]).toLowerCase())) return null
+  const flag = value.indexOf(codexPreviousNotifyFlag)
+  const encoded = flag > 0 ? value[flag + 1] : undefined
+  if (typeof encoded !== 'string') return { outer: value, previousIndex: -1, previous: null }
+  try {
+    const previous: unknown = JSON.parse(encoded)
+    return { outer: value, previousIndex: flag + 1, previous: Array.isArray(previous) ? previous : null }
+  } catch {
+    return { outer: value, previousIndex: flag + 1, previous: null }
+  }
+}
+
+/** notify 里星芒写的那条（Codex 包过的取包在里面的那条）；没有星芒那条返回 null。 */
+function managedCodexNotifyArgv(value: unknown, depth = 0): unknown[] | null {
+  const wrapper = depth < maxCodexNotifyWrapperDepth ? codexNotifyWrapper(value) : null
+  if (wrapper) return wrapper.previous ? managedCodexNotifyArgv(wrapper.previous, depth + 1) : null
+  return isOwnCodexNotifyArgv(value) ? value : null
+}
+
+/**
+ * 把 notify 里星芒那条换成 next：没包过的整条换掉；Codex 包过的只换 JSON 里那条，外面那层原样留着。
+ * next 缺省是收回：没包过的整条不要了（notify 为 undefined），包过的只摘掉 --previous-notify 那一对，
+ * 剩下的就是 Codex 没有别的 notify 时自己写的样子（推测）。里面没有星芒那条返回 null，调用方什么都不动。
+ */
+function rewriteManagedCodexNotify(value: unknown, next: string[] | undefined, depth = 0): { notify: unknown[] | undefined } | null {
+  const wrapper = depth < maxCodexNotifyWrapperDepth ? codexNotifyWrapper(value) : null
+  if (!wrapper) return isOwnCodexNotifyArgv(value) ? { notify: next } : null
+  if (!wrapper.previous) return null
+  const inner = rewriteManagedCodexNotify(wrapper.previous, next, depth + 1)
+  if (!inner) return null
+  const outer = [...wrapper.outer]
+  if (inner.notify === undefined) outer.splice(wrapper.previousIndex - 1, 2)
+  else outer[wrapper.previousIndex] = JSON.stringify(inner.notify)
+  return { notify: outer }
 }
 
 /**
  * Codex 的 notify 只能有一条。用户自己设过（桌面提醒脚本之类）就不动，这台电脑上 Codex
  * 做完不提醒就是了；是我们写的就换成这次的路径（软件换了安装位置或升级后路径会变）。
+ * Codex 桌面端包过一层的，只换里面那条（见 codexNotifyWrapper 上面的说明）。
  */
 export function applyCodexCliNotify(config: Record<string, unknown>, invocation: CliHookInvocation): void {
-  if (config.notify !== undefined && !isManagedCodexNotify(config.notify)) return
-  config.notify = [invocation.nodeExecutable, invocation.scriptPath, 'codex', invocation.eventsDirectory]
+  const next = [invocation.nodeExecutable, invocation.scriptPath, 'codex', invocation.eventsDirectory]
+  if (config.notify === undefined) {
+    config.notify = next
+    return
+  }
+  const rewritten = rewriteManagedCodexNotify(config.notify, next)
+  if (rewritten) config.notify = rewritten.notify
 }
 
 export function removeCodexCliNotify(config: Record<string, unknown>): void {
-  if (isManagedCodexNotify(config.notify)) delete config.notify
+  const rewritten = rewriteManagedCodexNotify(config.notify, undefined)
+  if (!rewritten) return
+  if (rewritten.notify === undefined) delete config.notify
+  else config.notify = rewritten.notify
 }
 
 /**
@@ -391,7 +459,11 @@ function hookTarget(hook: Record<string, unknown>): ManagedCliHookTarget {
 
 /** 某家配置里本软件那几条钩子（Codex 是 notify）各自指向哪里；用户自己写的不在其内。 */
 export function managedCliHookTargets(tool: CliHookTool, config: Record<string, unknown>): ManagedCliHookTarget[] {
-  if (tool === 'codex') return isManagedCodexNotify(config.notify) ? [targetFromWords(config.notify as unknown[])] : []
+  if (tool === 'codex') {
+    // Codex 桌面端包过一层的看里面那条：外面那层指向 Codex 自己的程序，不归星芒判断新旧。
+    const argv = managedCodexNotifyArgv(config.notify)
+    return argv ? [targetFromWords(argv)] : []
+  }
   const hooks = config.hooks
   if (!isRecord(hooks)) return []
   const targets: ManagedCliHookTarget[] = []
