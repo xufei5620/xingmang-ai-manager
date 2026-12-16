@@ -13781,7 +13781,10 @@ test('a rail icon names itself beside the rail, so moving down to the next icon 
     const tip = page.getByRole('tooltip')
     await expect(tip).toHaveText('首页')
     await expect(tip).toBeVisible()
-    const placed = await tip.evaluate((element) => {
+    // 提示是从左边 4 像素滑进来的（components.css 里 translateX(-4px) 到原位，150 毫秒）。一显示就量，慢 runner 上量到的是
+    // 滑动的头一帧，比停下来的位置靠左 4 像素，正好落进窄条（58 / 60）。等它自己的过渡跑完再量，量到的就是停下来的位置。
+    const placed = await tip.evaluate(async (element) => {
+      await Promise.all(element.getAnimations().map((animation) => animation.finished))
       const { left, top, bottom } = element.getBoundingClientRect()
       return { left, top, bottom, pointerEvents: getComputedStyle(element).pointerEvents }
     })
