@@ -42,6 +42,8 @@ export interface GuideToolState {
   installMode?: 'managed' | 'external' | 'unavailable'
   /** 来源是官方账号，但这个 CLI 里还没完成官方登录（R-G7）。 */
   officialLoginRequired?: boolean
+  /** 来源是官方账号，但它的登录记录读不出来，说不准登没登录（Claude Code，#2375 B09）。缺省 = 不是。 */
+  officialLoginUnknown?: boolean
   /** 装着的版本建议先换掉（旧了，或有已知问题）；缺省 = 不提。只是建议，不挡「下一步」。 */
   update?: ToolUpdateOffer | null
   model?: string
@@ -178,6 +180,15 @@ function spaceBefore(name: string): string {
  */
 export function guideOfficialLoginRequired(provider: ProviderId, source: GuideToolState['source'], summary: Pick<ProviderConfigSummary, 'codexAuthMode'> | null | undefined): boolean {
   return provider === 'codex' && source === 'official' && summary?.codexAuthMode !== 'chatgpt'
+}
+
+/**
+ * Claude Code 的登录记录主进程读不出来（officialLoginPresent 为 null）：不说「已连好」，也不说没登录，
+ * 请人在工具里核对后重新检测（#2375 B09）。别的工具没有这一项。只是提醒，不挡「下一步」：
+ * 读不出来不等于没登录，挡住了反而让登录好的人走不下去。
+ */
+export function guideOfficialLoginUnknown(source: GuideToolState['source'], summary: Pick<ProviderConfigSummary, 'officialLoginPresent'> | null | undefined): boolean {
+  return source === 'official' && summary?.officialLoginPresent === null
 }
 
 const installFailureKeys = new Set<string>(['toolRunning', 'installBlocked', 'downloadTimeout', 'downloadUnreachable', 'downloadSourceError', 'officialRegistryUnreachable', 'diskFull', 'certDate', 'tlsIntercepted', 'toolCertOutdatedNode', 'toolCertElevated', 'elevationDeclined', 'permission'])
@@ -437,9 +448,12 @@ export function resolveGuideInstallPhases(input: {
   let activeIndex = 0
   if (input.activity === 'runtime' || (/运行环境|Node\.js|准备环境/i.test(text) && !/下载|安装.*工具|写入密钥/i.test(text))) {
     activeIndex = 0
-  } else if (/验通|验证|复核|完成|就绪/i.test(text) || (percent !== null && percent >= 96)) {
+  // 只按这句话说的是哪一步分：主进程报的百分比是装这一个工具到了多少，下到 98% 还在第二步；「安装完成，正在…」
+  // 说的是下一步在做什么，不算验通。以前按百分比和「完成」两个字分，游客下载到 98% 就亮「写入密钥」打勾、「验证连接」进行中
+  //（接手 #2375 的 F2）。
+  } else if (/验通|验证|复核|就绪/i.test(text)) {
     activeIndex = 3
-  } else if (/密钥|配置|写入|同步|关联/i.test(text) || (percent !== null && percent >= 84)) {
+  } else if (/密钥|配置|写入|同步|关联/i.test(text)) {
     activeIndex = 2
   } else if (input.activity === 'install' || input.activity === 'update' || percent !== null || /下载|安装|解压|更新|镜像|授权|PowerShell/i.test(text)) {
     const waitingEnv = !input.runtimeNotNeeded && input.runtimeReady === false && /检测|环境/i.test(text) && (percent === null || percent < 15)
@@ -590,7 +604,6 @@ function ScopedStartGuide({ platform, tools, signedIn, busy = false, progress, o
   const [switched, setSwitched] = useState<{ route: GuideRoute; result: AccountSourceSwitchResult } | null>(null)
   // 改用、重新同步成功后替用户点「下一步」；还没登录时先去登录，登好了接着改。
   const advanceAfterSwitch = useRef<GuideRoute | null>(null)
-  const switchAfterLogin = useRef<GuideRoute | null>(null)
   // 「做图、做视频」点「下一步」时还没登录：先去登录，登好了（引导还开着的话）就在这里走完。
   const createAfterLogin = useRef(false)
   const [storageWarning, setStorageWarning] = useState('')
@@ -660,12 +673,6 @@ function ScopedStartGuide({ platform, tools, signedIn, busy = false, progress, o
     advanceAfterSwitch.current = null
     move('ready')
   }, [step, route, locked, readiness.prepared, readiness.connected])
-  useEffect(() => {
-    if (!switchAfterLogin.current || !signedIn || locked) return
-    if (step !== 'connect' || route !== switchAfterLogin.current) { switchAfterLogin.current = null; return }
-    switchAfterLogin.current = null
-    switchAccount()
-  }, [signedIn, locked, step, route])
   const move = (nextStep: GuideStep) => { setStep(nextStep); if (route) saveProgress(route, nextStep) }
   const complete = (chosen: GuideRoute, landing: GuideLanding, options?: { launched?: boolean }) => {
     clearGuideProgress(getGuideStorage(), resumeKey)
@@ -687,6 +694,14 @@ function ScopedStartGuide({ platform, tools, signedIn, busy = false, progress, o
       return
     }
     onFailureAction?.('recharge')
+  }
+  // 游客在后两步点「登录账号」「前往登录」「改用当前账号」：登好以后引导按新账号重开，以前回到第一步、选的工具也丢了。
+  // 记下停在哪个工具、哪一步，回来接着走（接手 #2375 的 F1）。「改用当前账号」不替他接着点：登的是哪个账号登完才看得到，
+  // 回到这一步再点一次。
+  const loginFromStep = () => {
+    if (locked) return
+    if (isGuideToolRoute(route) && step !== 'choose') writeGuideLoginHandoff(getGuideStorage(), { route, step })
+    onLogin()
   }
   const run = async (action: string, work: () => Promise<void>) => {
     if (lock.current || busy) return
@@ -720,7 +735,7 @@ function ScopedStartGuide({ platform, tools, signedIn, busy = false, progress, o
   const switchAccount = () => {
     if (!isGuideToolRoute(route) || !onSwitchAccount || locked) return
     const chosen = route
-    if (!signedIn) { switchAfterLogin.current = chosen; onLogin(); return }
+    if (!signedIn) { loginFromStep(); return }
     const ticket = owner.capture()
     void run('改用当前账号', async () => {
       const result = await onSwitchAccount(chosen)
@@ -804,7 +819,7 @@ function ScopedStartGuide({ platform, tools, signedIn, busy = false, progress, o
   const result = route ? buildGuideSetupResult({ route, tool, signedIn, readiness, name, officialName, accountName, switched: switchedHere, walletEmpty }) : null
   // 第 3 步：没装好、没登录、已用当前账号或官方账号连好、聊天这几种照 v4 一张卡说清；别处的 Key、官方账号还没登录、
   // 手动填的密钥这些要人看一眼的，照旧是说明加按钮，下面再带结果卡。
-  const connectCard = !isGuideToolRoute(route) || foreign || conflict || tool?.officialLoginRequired || !readiness.prepared ? null
+  const connectCard = !isGuideToolRoute(route) || foreign || conflict || tool?.officialLoginRequired || tool?.officialLoginUnknown || !readiness.prepared ? null
     : tool?.source === 'official' ? <GuideStateCard tone="ok" icon={Check} title={`已用${spaceBefore(officialName)}连好 ${name}`}>费用由官方订阅承担，不扣除当前账号余额。如需改用当前账号，请在首页工具卡片上切换。</GuideStateCard>
       : tool?.source === 'account' && readiness.connected && signedIn ? <GuideStateCard tone="ok" icon={Check} title={`已用当前账号连好 ${name}`}>账号专属密钥已写入，与账号余额共用额度，无需额外填写。</GuideStateCard>
         : !signedIn && !readiness.connected ? <GuideStateCard tone="off" icon={UserRound} title="登录后自动连接">登录后将自动为 {name} 写入专属密钥，无需手动配置。</GuideStateCard>
@@ -876,9 +891,9 @@ function ScopedStartGuide({ platform, tools, signedIn, busy = false, progress, o
         {step === 'connect' && route === 'chat' && <>{signedIn ? <GuideStateCard tone="ok" icon={Check} title="账号已就绪">创作与各工具共用当前账号的余额。</GuideStateCard> : <GuideStateCard tone="off" icon={UserRound} title="登录后即可使用">登录后即可在「创作」中提问，无需任何配置。</GuideStateCard>}{!signedIn && <div className="auth-form-actions"><Button variant="primary" icon={LogIn} onClick={onLogin} testId="guide-login">登录账号</Button></div>}</>}
         {step === 'connect' && isGuideToolRoute(route) && readiness.prepared && <>
           {keySyncFailure && <p className="auth-error" role="alert" data-testid="guide-key-sync-failure">{keySyncFailure.text}</p>}
-          {connectCard ?? <>{foreign ? <p className="auth-guide-lead" data-testid="guide-foreign-key" data-key-state={foreign}>{foreignLead[foreign]}</p> : <p className="auth-guide-lead">{name} 的连接方式：<strong>{sourceLabel}</strong></p>}<p className="auth-guide-callout" data-testid={conflict ? 'guide-config-conflict' : tool?.officialLoginRequired ? 'guide-official-login' : undefined}>{foreign ? `${foreignCallout[foreign]}${codexShared}` : conflict ? describeConfigurationConflict(name) : tool?.source === 'unknown' ? '原有配置已保留。请先查看处理步骤，确认需保留的设置后再选择连接方式。' : tool?.officialLoginRequired ? `当前选择的是官方账号，但尚未在 ${name} 中登录。请打开 ${name}，并使用 ChatGPT 账号登录后重新检测，或在配置中改用当前账号。` : readiness.connected ? '当前连接已确认。如需更换密钥、模型或工作文件夹，请打开配置。' : '打开配置选择连接来源、密钥、模型和工作文件夹，确认后保存。'}</p></>}
+          {connectCard ?? <>{foreign ? <p className="auth-guide-lead" data-testid="guide-foreign-key" data-key-state={foreign}>{foreignLead[foreign]}</p> : <p className="auth-guide-lead">{name} 的连接方式：<strong>{sourceLabel}</strong></p>}<p className="auth-guide-callout" data-testid={conflict ? 'guide-config-conflict' : tool?.officialLoginRequired ? 'guide-official-login' : tool?.officialLoginUnknown ? 'guide-official-login-unknown' : undefined}>{foreign ? `${foreignCallout[foreign]}${codexShared}` : conflict ? describeConfigurationConflict(name) : tool?.source === 'unknown' ? '原有配置已保留。请先查看处理步骤，确认需保留的设置后再选择连接方式。' : tool?.officialLoginUnknown ? `登录状态未确认。请在 ${name} 中核对官方账号后重新检测。` : tool?.officialLoginRequired ? `当前选择的是官方账号，但尚未在 ${name} 中登录。请打开 ${name}，并使用 ChatGPT 账号登录后重新检测，或在配置中改用当前账号。` : readiness.connected ? '当前连接已确认。如需更换密钥、模型或工作文件夹，请打开配置。' : '打开配置选择连接来源、密钥、模型和工作文件夹，确认后保存。'}</p></>}
           {officialNote && <p className="auth-hint" data-testid="guide-official-note">{officialNote}</p>}{tool?.model && <p className="auth-hint">模型：{tool.model}</p>}{tool?.workspace && <p className="auth-hint">工作文件夹：{tool.workspace}</p>}
-          <div className="auth-form-actions">{!signedIn && !foreign && !readiness.connected && <Button variant="primary" icon={LogIn} disabled={locked} onClick={onLogin} testId="guide-login">登录账号</Button>}{offerKeySync && <Button variant="primary" icon={KeyRound} disabled={locked} onClick={retryKeySync} testId="guide-key-sync-retry">重新同步</Button>}{offerSwitch && <Button icon={KeyRound} variant={foreign === 'otherSite' ? 'primary' : 'secondary'} loading={pending === '改用当前账号'} disabled={locked} onClick={switchAccount} testId="guide-switch-account">{switchButton}</Button>}{foreign !== 'otherSite' && <><Button icon={Settings} variant={readiness.connected || offerSwitch || offerKeySync || !signedIn ? 'secondary' : 'primary'} disabled={locked} onClick={() => void run('确认连接', () => onConfigure(route))} testId="guide-config">{tool?.source === 'unknown' && !foreign ? '查看已有配置处理步骤' : readiness.connected ? '查看连接配置' : '前往连接'}</Button><Button variant="ghost" icon={RefreshCw} disabled={locked} onClick={() => void run('检测工具', onDetect)} testId="guide-connection-rescan">重新检测</Button></>}</div>
+          <div className="auth-form-actions">{!signedIn && !foreign && !readiness.connected && <Button variant="primary" icon={LogIn} disabled={locked} onClick={loginFromStep} testId="guide-login">登录账号</Button>}{offerKeySync && <Button variant="primary" icon={KeyRound} disabled={locked} onClick={retryKeySync} testId="guide-key-sync-retry">重新同步</Button>}{offerSwitch && <Button icon={KeyRound} variant={foreign === 'otherSite' ? 'primary' : 'secondary'} loading={pending === '改用当前账号'} disabled={locked} onClick={switchAccount} testId="guide-switch-account">{switchButton}</Button>}{foreign !== 'otherSite' && <><Button icon={Settings} variant={readiness.connected || offerSwitch || offerKeySync || !signedIn ? 'secondary' : 'primary'} disabled={locked} onClick={() => void run('确认连接', () => onConfigure(route))} testId="guide-config">{tool?.source === 'unknown' && !foreign ? '查看已有配置处理步骤' : readiness.connected ? '查看连接配置' : '前往连接'}</Button><Button variant="ghost" icon={RefreshCw} disabled={locked} onClick={() => void run('检测工具', onDetect)} testId="guide-connection-rescan">重新检测</Button></>}</div>
           {!connectCard && result && <GuideResultCard result={result} />}
         </>}
         {(step === 'connect' || step === 'ready') && notPrepared}
@@ -892,10 +907,10 @@ function ScopedStartGuide({ platform, tools, signedIn, busy = false, progress, o
           {definition?.firstRun && readyToOpen && <FirstRunSteps key={`${route}:${tool?.freshFolder === true}`} name={name} firstRun={definition.firstRun} testId="guide-first-run" freshFolder={tool?.freshFolder === true} withCommand={false} />}
           {result?.prompt && readyToOpen && <GuideFirstTaskPrompt key={route} prompt={result.prompt} copiedNotice={route === 'chat' ? '已复制，请粘贴到对话中发送' : `已复制，请粘贴到 ${spaceAfter(name)}中发送`} disabled={locked} />}
           <div className="auth-guide-ready-actions">
-            {!signedIn && !readyToOpen && <Button variant="primary" icon={LogIn} disabled={locked} onClick={onLogin} testId="guide-ready-login">前往登录</Button>}
+            {!signedIn && !readyToOpen && <Button variant="primary" icon={LogIn} disabled={locked} onClick={loginFromStep} testId="guide-ready-login">前往登录</Button>}
             {offerOtherFolder && readyToOpen && <Button variant="secondary" icon={FolderOpen} disabled={locked} onClick={() => launch(true)} testId="guide-open-tool-choose-folder">{chooseWorkspaceLabel}</Button>}
             {showRecharge && !walletFirst && route && <span className="auth-guide-recharge" data-testid="guide-recharge"><Button variant="ghost" icon={Zap} disabled={locked} onClick={() => recharge(route)} testId="guide-recharge-button">前往充值</Button></span>}
-            {!signedIn && readyToOpen && <Button variant="secondary" icon={LogIn} disabled={locked} onClick={onLogin} testId="guide-ready-login">前往登录</Button>}
+            {!signedIn && readyToOpen && <Button variant="secondary" icon={LogIn} disabled={locked} onClick={loginFromStep} testId="guide-ready-login">前往登录</Button>}
             {!signedIn && onRegister && <Button variant="secondary" icon={UserPlus} disabled={locked} onClick={onRegister} testId="guide-ready-register">注册新账号</Button>}
             <span className="auth-footer-spacer" />
             <Button variant="ghost" size="sm" icon={RefreshCw} disabled={locked} onClick={() => void run('检测工具', onDetect)} testId="guide-ready-rescan">重新检测</Button>

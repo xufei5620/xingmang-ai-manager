@@ -1503,7 +1503,7 @@ describe('registerIpcHandlers', () => {
 
       const signedOut = videoServiceStub()
       const second = register(serviceStub(), 'C:\\app-data\\logs', undefined, signedIn(null), undefined, undefined, {}, { videoService: signedOut })
-      await expect(electronMocks.handlers.get('video:generate')!(trustedEvent(), input)).rejects.toThrow('请先登录星芒账号')
+      await expect(electronMocks.handlers.get('video:generate')!(trustedEvent(), input)).rejects.toThrow('请先登录账号')
       expect(signedOut.generate).not.toHaveBeenCalled()
       second.dispose()
     })
@@ -1578,7 +1578,7 @@ describe('registerIpcHandlers', () => {
 
       const signedOut = videoServiceStub()
       const second = register(serviceStub(), 'C:\\app-data\\logs', undefined, signedIn(null), undefined, undefined, {}, { videoService: signedOut })
-      await expect(electronMocks.handlers.get('video:resume')!(trustedEvent(), 'shot-1')).rejects.toThrow('请先登录星芒账号')
+      await expect(electronMocks.handlers.get('video:resume')!(trustedEvent(), 'shot-1')).rejects.toThrow('请先登录账号')
       expect(signedOut.resumeRequest).not.toHaveBeenCalled()
       second.dispose()
     })
@@ -1687,7 +1687,7 @@ describe('registerIpcHandlers', () => {
       expect(mediaAssets.listOwnedLibrary).toHaveBeenCalledWith(7, { kind: 'film', search: '橘猫', filmAssetIds: [clipId], matchedAssetIds: [clipId] })
 
       vi.mocked(accountService.getSessionState).mockReturnValue({ authenticated: false } as never)
-      expect(() => list(trustedEvent(), {})).toThrow('请先登录星芒账号')
+      expect(() => list(trustedEvent(), {})).toThrow('请先登录账号')
       expect(mediaAssets.listOwnedLibrary).toHaveBeenCalledOnce()
       dispose()
 
@@ -1767,7 +1767,7 @@ describe('registerIpcHandlers', () => {
       expect(accountAssets.holderOf).toHaveBeenCalledTimes(3)
 
       vi.mocked(accountService.getSessionState).mockReturnValue({ authenticated: false } as never)
-      await expect(electronMocks.handlers.get('video:open')!(trustedEvent(), clipId)).rejects.toThrow('请先登录星芒账号')
+      await expect(electronMocks.handlers.get('video:open')!(trustedEvent(), clipId)).rejects.toThrow('请先登录账号')
       expect(accountAssets.holderOf).toHaveBeenCalledTimes(3)
       dispose()
     })
@@ -1796,7 +1796,7 @@ describe('registerIpcHandlers', () => {
       vi.mocked(accountService.getSessionState).mockReturnValue({ authenticated: true, account: { userId: 8 } } as never)
       expect(() => stillSameAccount()).toThrow('账号已切换，请重新打开图片菜单')
       vi.mocked(accountService.getSessionState).mockReturnValue({ authenticated: false } as never)
-      await expect(electronMocks.handlers.get('chat:save-asset')!(trustedEvent(), imageId)).rejects.toThrow('请先登录星芒账号')
+      await expect(electronMocks.handlers.get('chat:save-asset')!(trustedEvent(), imageId)).rejects.toThrow('请先登录账号')
       expect(accountAssets.holderOf).toHaveBeenCalledTimes(3)
       expect(aiAssets.saveAs).not.toHaveBeenCalled()
       dispose()
@@ -1840,7 +1840,7 @@ describe('registerIpcHandlers', () => {
       await expect(upscale(trustedEvent(), { assetId: '../secret.png', scale: 2 })).rejects.toThrow('变清晰图片格式错误')
       await expect(upscale(trustedEvent(), { assetId: imageId, scale: 3 })).rejects.toThrow('放大倍数格式错误')
       vi.mocked(accountService.getSessionState).mockReturnValue({ authenticated: false } as never)
-      await expect(upscale(trustedEvent(), { assetId: imageId, scale: 2 })).rejects.toThrow('请先登录星芒账号')
+      await expect(upscale(trustedEvent(), { assetId: imageId, scale: 2 })).rejects.toThrow('请先登录账号')
       expect(imageUpscale.upscale).toHaveBeenCalledTimes(3)
       expect(aiAssets.readOwned).not.toHaveBeenCalled()
       dispose()
@@ -1893,8 +1893,8 @@ describe('registerIpcHandlers', () => {
 
       const signedOut = { storeLocalFile: vi.fn(async (_userId: number, _sourcePath: string) => song), readOwned: vi.fn(async (_userId: number, _assetId: string) => ({ asset: song, bytes: Buffer.alloc(0) })) }
       const second = register(serviceStub(), 'C:\\app-data\\logs', undefined, signedIn(null), undefined, undefined, {}, { audioAssets: signedOut })
-      await expect(electronMocks.handlers.get('video-studio:pick-music')!(trustedEvent())).rejects.toThrow('请先登录星芒账号')
-      await expect(electronMocks.handlers.get('video-studio:read-music')!(trustedEvent(), songId)).rejects.toThrow('请先登录星芒账号')
+      await expect(electronMocks.handlers.get('video-studio:pick-music')!(trustedEvent())).rejects.toThrow('请先登录账号')
+      await expect(electronMocks.handlers.get('video-studio:read-music')!(trustedEvent(), songId)).rejects.toThrow('请先登录账号')
       expect(signedOut.storeLocalFile).not.toHaveBeenCalled()
       expect(signedOut.readOwned).not.toHaveBeenCalled()
       second.dispose()
@@ -2208,7 +2208,7 @@ describe('registerIpcHandlers', () => {
 
     it('asks to sign in before exporting works and picks no folder', async () => {
       register(serviceStub(), undefined, undefined, accountServiceStub(), undefined, undefined, {}, { worksTransfer: worksTransferStub() })
-      await expect(electronMocks.handlers.get('data-transfer:export')!(trustedEvent(), { conversations: [], includeWorks: true })).rejects.toThrow('请先登录星芒账号')
+      await expect(electronMocks.handlers.get('data-transfer:export')!(trustedEvent(), { conversations: [], includeWorks: true })).rejects.toThrow('请先登录账号')
       expect(electronMocks.showOpenDialog).not.toHaveBeenCalled()
     })
 
@@ -5725,7 +5725,7 @@ describe('registerIpcHandlers', () => {
       expect(addImageToCanvasProject).toHaveBeenLastCalledWith(7, { assetId, newProjectName: '一只橘猫' })
 
       vi.mocked(accountService.getSessionState).mockReturnValue({ authenticated: false } as never)
-      expect(() => add(trustedEvent(), { assetId, projectId })).toThrow('请先登录星芒账号')
+      expect(() => add(trustedEvent(), { assetId, projectId })).toThrow('请先登录账号')
       expect(addImageToCanvasProject).toHaveBeenCalledTimes(2)
     } finally {
       dispose()
@@ -5769,7 +5769,7 @@ describe('registerIpcHandlers', () => {
       expect(addMediaToCanvasProject).toHaveBeenLastCalledWith(7, { mediaType: 'audio', assetId, newProjectName: '配乐项目' })
 
       vi.mocked(accountService.getSessionState).mockReturnValue({ authenticated: false } as never)
-      expect(() => add(trustedEvent(), { mediaType: 'video', assetId, projectId })).toThrow('请先登录星芒账号')
+      expect(() => add(trustedEvent(), { mediaType: 'video', assetId, projectId })).toThrow('请先登录账号')
       expect(addMediaToCanvasProject).toHaveBeenCalledTimes(2)
     } finally {
       dispose()
@@ -5859,7 +5859,7 @@ describe('registerIpcHandlers', () => {
       expect(openVideoProjectInCanvas).toHaveBeenCalledWith(7, expect.objectContaining({ projectKey: 'p1', name: '咖啡馆' }))
 
       vi.mocked(accountService.getSessionState).mockReturnValue({ authenticated: false } as never)
-      expect(() => open(trustedEvent(), { projectKey: 'p1', name: '咖啡馆', project })).toThrow('请先登录星芒账号')
+      expect(() => open(trustedEvent(), { projectKey: 'p1', name: '咖啡馆', project })).toThrow('请先登录账号')
       expect(openVideoProjectInCanvas).toHaveBeenCalledTimes(1)
     } finally {
       dispose()
@@ -5890,7 +5890,7 @@ describe('registerIpcHandlers', () => {
       expect(createCanvasProject.mock.calls).toEqual([[7], [7]])
 
       vi.mocked(accountService.getSessionState).mockReturnValue({ authenticated: false } as never)
-      expect(() => make(trustedEvent())).toThrow('请先登录星芒账号')
+      expect(() => make(trustedEvent())).toThrow('请先登录账号')
       expect(createCanvasProject).toHaveBeenCalledTimes(2)
     } finally {
       dispose()
@@ -7531,16 +7531,18 @@ describe('hand-written parse validators in ipc.ts (issue #15)', () => {
       expect(service.launchProvider).toHaveBeenCalledWith('codex', nativeFolder('C:\\projects\\demo'), 'resumeLast', '0199a3c2-7b1e-7d40-9f5a-2c3d4e5f6a7b')
     })
 
-    it('falls back to the latest one in the folder when the record is gone or elsewhere', async () => {
+    // #2375 R8：以前核对不上就退回按目录接最近一条，接上的不是点的那条。
+    it('opens nothing instead of the latest one in the folder when the record is gone or elsewhere', async () => {
       const { service, providerSessionsService } = register()
       const handler = electronMocks.handlers.get('cli:launch')!
       providerSessionsService.resolveResumeTarget.mockRejectedValueOnce(new Error('未找到这条记录'))
-      await handler(trustedEvent(), 'codex', nativeFolder('C:\\projects\\demo'), 'resumeLast', 'codex:0199a3c2-7b1e-7d40-9f5a-2c3d4e5f6a7b')
-      expect(service.launchProvider).toHaveBeenLastCalledWith('codex', nativeFolder('C:\\projects\\demo'), 'resumeLast')
+      await expect(handler(trustedEvent(), 'codex', nativeFolder('C:\\projects\\demo'), 'resumeLast', 'codex:0199a3c2-7b1e-7d40-9f5a-2c3d4e5f6a7b'))
+        .rejects.toThrow('未能找到所选对话，请重新加载后重试。')
 
       providerSessionsService.resolveResumeTarget.mockResolvedValueOnce({ workspace: nativeFolder('C:\\projects\\other'), sessionId: '0199a3c2-7b1e-7d40-9f5a-2c3d4e5f6a7b' })
-      await handler(trustedEvent(), 'codex', nativeFolder('C:\\projects\\demo'), 'resumeLast', 'codex:0199a3c2-7b1e-7d40-9f5a-2c3d4e5f6a7b')
-      expect(service.launchProvider).toHaveBeenLastCalledWith('codex', nativeFolder('C:\\projects\\demo'), 'resumeLast')
+      await expect(handler(trustedEvent(), 'codex', nativeFolder('C:\\projects\\demo'), 'resumeLast', 'codex:0199a3c2-7b1e-7d40-9f5a-2c3d4e5f6a7b'))
+        .rejects.toThrow('未能找到所选对话，请重新加载后重试。')
+      expect(service.launchProvider).not.toHaveBeenCalled()
     })
 
     it('rejects a record id for another tool, a new conversation or a malformed id', () => {
@@ -7576,24 +7578,26 @@ describe('hand-written parse validators in ipc.ts (issue #15)', () => {
       expect(service.launchProvider).toHaveBeenLastCalledWith('grok', nativeFolder('C:\\projects\\demo'), 'resumeLast', '0199a3c2-7b1e-7d40-9f5a-2c3d4e5f6a7b')
     })
 
-    it('falls back to the latest one in the folder when the record is gone, elsewhere or has no usable id', async () => {
+    // #2375 R8：读记录的报错（里面可能有本机路径）不交给界面，换成同一句。
+    it('opens nothing instead of the latest one in the folder when the record is gone, elsewhere or has no usable id', async () => {
       const { service, providerSessionsService } = register()
       const handler = electronMocks.handlers.get('cli:launch')!
-      providerSessionsService.resolveResumeTarget.mockRejectedValueOnce(new Error('未找到 claude 会话'))
-      await handler(trustedEvent(), 'claude', nativeFolder('C:\\projects\\demo'), 'resumeLast', claudeRecord)
-      expect(service.launchProvider).toHaveBeenLastCalledWith('claude', nativeFolder('C:\\projects\\demo'), 'resumeLast')
+      providerSessionsService.resolveResumeTarget.mockRejectedValueOnce(new Error('未找到 claude 会话：C:\\Users\\demo\\.claude'))
+      await expect(handler(trustedEvent(), 'claude', nativeFolder('C:\\projects\\demo'), 'resumeLast', claudeRecord))
+        .rejects.toThrow(/^未能找到所选对话，请重新加载后重试。$/)
 
       providerSessionsService.resolveResumeTarget.mockResolvedValueOnce({ workspace: nativeFolder('C:\\projects\\other'), sessionId: '6b1f3c2a-0d4e-4f5a-9b8c-7d6e5f4a3b2c' })
-      await handler(trustedEvent(), 'claude', nativeFolder('C:\\projects\\demo'), 'resumeLast', claudeRecord)
-      expect(service.launchProvider).toHaveBeenLastCalledWith('claude', nativeFolder('C:\\projects\\demo'), 'resumeLast')
+      await expect(handler(trustedEvent(), 'claude', nativeFolder('C:\\projects\\demo'), 'resumeLast', claudeRecord))
+        .rejects.toThrow('未能找到所选对话，请重新加载后重试。')
 
       providerSessionsService.resolveResumeTarget.mockResolvedValueOnce({ workspace: nativeFolder('C:\\projects\\demo'), sessionId: null })
-      await handler(trustedEvent(), 'grok', nativeFolder('C:\\projects\\demo'), 'resumeLast', grokRecord)
-      expect(service.launchProvider).toHaveBeenLastCalledWith('grok', nativeFolder('C:\\projects\\demo'), 'resumeLast')
+      await expect(handler(trustedEvent(), 'grok', nativeFolder('C:\\projects\\demo'), 'resumeLast', grokRecord))
+        .rejects.toThrow('未能找到所选对话，请重新加载后重试。')
 
       providerSessionsService.resolveResumeTarget.mockResolvedValueOnce({ workspace: '', sessionId: '0199a3c2-7b1e-7d40-9f5a-2c3d4e5f6a7b' })
-      await handler(trustedEvent(), 'grok', nativeFolder('C:\\projects\\demo'), 'resumeLast', grokRecord)
-      expect(service.launchProvider).toHaveBeenLastCalledWith('grok', nativeFolder('C:\\projects\\demo'), 'resumeLast')
+      await expect(handler(trustedEvent(), 'grok', nativeFolder('C:\\projects\\demo'), 'resumeLast', grokRecord))
+        .rejects.toThrow('未能找到所选对话，请重新加载后重试。')
+      expect(service.launchProvider).not.toHaveBeenCalled()
     })
 
     it('rejects a record of another tool or a record id that is not the record hash', () => {
@@ -9625,6 +9629,35 @@ describe('hand-written parse validators in ipc.ts (issue #15)', () => {
       expect(chatKeyStore.removeByKeyId).toHaveBeenCalledWith(101, 42)
       expect(chatKeyStore.removeByKeyId).not.toHaveBeenCalledWith(202, 42)
       expect(accountService.getSessionState).toHaveBeenCalledOnce()
+    })
+
+    // KEY-02：只改额度、到期时间时工具用的还是这一把，本机工具密钥记录里那条不能清，不然密钥页的「在用」标记就没了。
+    it.each([
+      ['keeps the tool key record when only the limits change', 'managed-codex-key', 'codex-pro', false],
+      ['drops the tool key record when the group changes', 'managed-codex-key', 'codex-max', true],
+      ['drops the tool key record when the name changes', 'renamed-key', 'codex-pro', true],
+    ] as const)('%s', async (_name, name, group, dropped) => {
+      const accountService = accountServiceStub()
+      vi.mocked(accountService.getSessionState).mockReturnValue({
+        authenticated: true,
+        account: { userId: 42, username: 'tester', group: 'default', role: 1, quota: 1_000, usedQuota: 0 },
+      })
+      vi.mocked(accountService.updateKey).mockResolvedValue(undefined)
+      const managedCliKeys: NonNullable<Parameters<typeof registerIpcHandlers>[0]['managedCliKeys']> = {
+        read: vi.fn(async () => [{ id: 7, provider: 'codex' as const, group: 'codex-pro', name: 'managed-codex-key', key: 'sk-cached-secret' }]),
+        save: vi.fn(async () => undefined),
+        remove: vi.fn(async () => undefined),
+      }
+      const chatKeyStore = { removeByKeyId: vi.fn(async () => undefined) }
+      register(serviceStub(), 'C:\\app-data\\logs', undefined, accountService, undefined, managedCliKeys, { chatKeyStore })
+
+      await expect(electronMocks.handlers.get('account:update-key')!(trustedEvent(), {
+        id: 7, name, group, remainQuota: 500, unlimitedQuota: false, expiredTime: -1,
+      })).resolves.toBeUndefined()
+
+      if (dropped) expect(managedCliKeys.remove).toHaveBeenCalledWith(42, 7)
+      else expect(managedCliKeys.remove).not.toHaveBeenCalled()
+      expect(chatKeyStore.removeByKeyId).toHaveBeenCalledWith(42, 7)
     })
 
     it('keeps a successful remote update successful when one local cache cannot be cleared', async () => {
@@ -12133,6 +12166,62 @@ describe('Antigravity channels', () => {
     expect(antigravity.openCli).toHaveBeenLastCalledWith(service.readStoredConfig().workspace, expect.any(Function), undefined)
     expect(() => electronMocks.handlers.get('antigravity:open-cli')!(trustedEvent(), { path: folder })).toThrow('项目文件夹路径格式错误')
     expect(antigravity.openCli).toHaveBeenCalledTimes(2)
+  })
+
+  // #2375 B05：Antigravity 命令行以前不问这一句，主目录、桌面这一类照开。
+  it('asks before opening agy in the home folder, like the other command line tools', async () => {
+    const { service, antigravity } = withAntigravity()
+    const { runtimeLog } = register(service)
+    const home = os.homedir()
+    electronMocks.showMessageBox.mockResolvedValueOnce({ response: 2 })
+    await electronMocks.handlers.get('antigravity:open-cli')!(trustedEvent(), home)
+    expect(electronMocks.showMessageBox).toHaveBeenCalledTimes(1)
+    expect(electronMocks.showMessageBox).toHaveBeenCalledWith(expect.objectContaining({
+      title: '该文件夹范围过大',
+      buttons: ['新建项目文件夹', '更换文件夹', '仍然打开'],
+    }))
+    expect(antigravity.openCli).toHaveBeenLastCalledWith(home, expect.any(Function), undefined)
+    expect(runtimeLog.log).toHaveBeenCalledWith('warn', 'config', 'workspace.guard.accepted', expect.any(String), { kind: 'home', policy: 'once' })
+
+    // Asked again the next time, and a project folder is opened without asking.
+    electronMocks.showMessageBox.mockResolvedValueOnce({ response: 2 })
+    await electronMocks.handlers.get('antigravity:open-cli')!(trustedEvent(), home)
+    await electronMocks.handlers.get('antigravity:open-cli')!(trustedEvent(), path.join(home, 'project'))
+    expect(electronMocks.showMessageBox).toHaveBeenCalledTimes(2)
+    expect(antigravity.openCli).toHaveBeenCalledTimes(3)
+  })
+
+  it('does not open agy when the home folder question ends without a folder, and opens the one picked instead', async () => {
+    const { service, antigravity } = withAntigravity()
+    const { runtimeLog } = register(service)
+    electronMocks.showMessageBox.mockResolvedValueOnce({ response: 1 })
+    electronMocks.showOpenDialog.mockResolvedValueOnce({ canceled: true, filePaths: [] })
+    await expect(electronMocks.handlers.get('antigravity:open-cli')!(trustedEvent(), os.homedir())).resolves.toBeUndefined()
+    expect(antigravity.openCli).not.toHaveBeenCalled()
+    expect(runtimeLog.log).toHaveBeenCalledWith('info', 'config', 'workspace.guard.declined', expect.any(String), { kind: 'home' })
+
+    const project = path.join(os.homedir(), 'project')
+    electronMocks.showMessageBox.mockResolvedValueOnce({ response: 1 })
+    electronMocks.showOpenDialog.mockResolvedValueOnce({ canceled: false, filePaths: [project] })
+    await electronMocks.handlers.get('antigravity:open-cli')!(trustedEvent(), os.homedir())
+    expect(antigravity.openCli).toHaveBeenCalledWith(project, expect.any(Function), undefined)
+    expect(service.updateStoredConfig).toHaveBeenCalledWith({ version: 2, workspace: project })
+  })
+
+  it('does not ask twice for the folder the picker just confirmed for agy', async () => {
+    const { service, antigravity } = withAntigravity()
+    register(service)
+    const desktop = path.join(os.homedir(), 'Desktop')
+    electronMocks.showOpenDialog.mockResolvedValueOnce({ canceled: false, filePaths: [desktop] })
+    electronMocks.showMessageBox.mockResolvedValueOnce({ response: 2 })
+    await electronMocks.handlers.get('workspace:choose')!(trustedEvent())
+    await electronMocks.handlers.get('antigravity:open-cli')!(trustedEvent(), desktop)
+    expect(electronMocks.showMessageBox).toHaveBeenCalledTimes(1)
+    expect(antigravity.openCli).toHaveBeenCalledWith(desktop, expect.any(Function), undefined)
+    // The confirmation was used up by agy: another tool opened there right after still asks.
+    electronMocks.showMessageBox.mockResolvedValueOnce({ response: 2 })
+    await electronMocks.handlers.get('cli:launch')!(trustedEvent(), 'claude', desktop)
+    expect(electronMocks.showMessageBox).toHaveBeenCalledTimes(2)
   })
 
   it('hands both opens queued account work instead of holding an account change while they wait', async () => {

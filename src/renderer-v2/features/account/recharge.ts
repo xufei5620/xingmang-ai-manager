@@ -26,6 +26,15 @@ type QuotaPeriod = NonNullable<Subscription['quotaPeriods']>[number]
 type Order = AccountTopupOrdersPage['orders'][number]
 export type PaymentKind = 'topup' | 'subscription'
 
+/**
+ * 余额充值这张表单只会按易支付下单、按易支付问「实付」（星芒账号下单走易支付那个接口，历史账号的
+ * 渠道本来都记成易支付）。Stripe、Creem 这些只在订阅里用得上的结账渠道要是摆进来，客户选了它，
+ * 报价和订单都还是易支付那一套，付款页对不上（B30）。所以充值表单只摆易支付的渠道，订阅照旧用全部。
+ */
+export function topupPaymentMethods(methods: readonly PaymentMethod[]): PaymentMethod[] {
+  return methods.filter((method) => method.provider === 'epay')
+}
+
 export function subscriptionPaymentMethods(
   plan: AccountSubscriptionPlan,
   methods: PaymentMethod[],
@@ -144,12 +153,21 @@ export function paymentTerminalBody(event: AccountPaymentWindowTerminalEvent, ki
 
 /**
  * 订阅开通后，工具那边换没换过去的一句话。星芒账号的订阅不看 Key 在哪个分组，
- * 请求按「扣费顺序」自动先扣订阅，不用换；历史账号的订阅只对订阅分组里的 Key
- * 生效，要把用得上的工具换一把 Key（switched 就是换好的那几个工具的名字）。
+ * 请求按「扣费顺序」扣，不用换：按客户选的扣费顺序说（S3「订阅扣费提示」，yoyo 12-15 回）——
+ * 选了「只用余额」的，订阅一分都不会扣，不能再说「优先使用订阅额度」。缺省 preference = 优先用订阅。
+ * 历史账号的订阅只对订阅分组里的 Key 生效，要把用得上的工具换一把 Key（switched 就是换好的那几个工具的名字）。
  */
 export function subscriptionToolsNotice(
-  input: { followsPreference: true } | { followsPreference: false; switched: readonly string[] } | { followsPreference: false; error: string },
+  input: { followsPreference: true; preference?: AccountSubscriptionBillingPreference } | { followsPreference: false; switched: readonly string[] } | { followsPreference: false; error: string },
 ): { tone: 'ok' | 'warn'; title: string; body: string; action?: 'health' } {
+  if (input.followsPreference && input.preference === 'wallet_only') return {
+    tone: 'warn',
+    title: '订阅额度暂不会使用',
+    body: '当前扣费顺序为「只用余额」，工具请求不会扣除订阅额度。如需使用订阅，请在下方「扣费顺序」中选择「优先用订阅」或「只用订阅」。',
+  }
+  if (input.followsPreference && input.preference === 'wallet_first') return {
+    tone: 'ok', title: '工具无需重新设置', body: '工具请求将按「扣费顺序」先扣除余额，余额用尽后使用订阅额度。',
+  }
   if (input.followsPreference) return {
     tone: 'ok', title: '工具无需重新设置', body: '工具请求将按「扣费顺序」优先使用订阅额度。',
   }
@@ -439,6 +457,15 @@ export function purchasePlanNotice(
   if (change === 'gone') return { title: '该套餐已下架', body: '请关闭此窗口，选择其他套餐。' }
   return null
 }
+
+/**
+ * 框开着时后台把这个套餐改成不能用余额付，客户选的正是「账号余额」：这次不下单，框顶这一条（M2「余额支付撤下」，
+ * yoyo 12-15 回）。支付方式同时换到能用的在线渠道（purchaseMethodFor）。
+ */
+export const purchaseBalanceGoneNotice = {
+  title: '支付方式已更新',
+  body: '该套餐已不支持使用余额支付，请选择其他支付方式后重新支付。',
+} as const
 
 /**
  * 买套餐的框里选哪种支付：能用余额、余额也够（或者没有别的渠道）就选余额，不然选第一个在线渠道。

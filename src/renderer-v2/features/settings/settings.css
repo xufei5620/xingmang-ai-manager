@@ -179,13 +179,6 @@
   transform: scale(var(--press-scale));
 }
 
-@media (max-width: 1060px) {
-  [data-page-id='settings'] .v2-business-settings-grid {
-    grid-template-columns: 172px minmax(0, 1fr);
-    gap: 20px;
-  }
-}
-
 :is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) .v2-settings-autosaved {
   animation: none;
 }

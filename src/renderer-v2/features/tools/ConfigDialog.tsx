@@ -5,7 +5,7 @@ import { resolveCliModelDefault, resolveDefaultCliModel } from '../../../../elec
 import { defaultDeepSeekCodexModel, deepSeekKeyIssue, deepSeekKeyMessages, isDeepSeekCodexModel, type DeepSeekCodexModel } from '../../../../electron/deepseek-platform'
 import { BrandIcon, Button, Dialog, Input, Pill, Segment, Select, useToast } from '../../ui'
 import { officialAccountNames, officialAccountNotes, tools } from '../../registry/tools'
-import { brokenConfigDetails, brokenConfigOf, brokenConfigRepairTarget, codexNeedsRepair, foreignKeyKind, isToolId, providerFor, sourceFor, switchAccountLabel, type ToolId } from './model'
+import { brokenConfigDetails, brokenConfigOf, brokenConfigRepairTarget, codexNeedsRepair, foreignKeyKind, isToolId, officialLoginState, providerFor, sourceFor, switchAccountLabel, type ToolId } from './model'
 import { applyManualSourceMarker, getSourceMarkerStorage } from './source-marker'
 import type { ToolsApi } from './api'
 import { accountKeyDescription, AUTOMATIC_KEY, CURRENT_KEY, currentKeyLabel, initialKeyChoice, listedAccountKeys, manualKeyIssue, manualKeyPreview, type ConfigKeyMetadata } from './key-selection'
@@ -512,11 +512,13 @@ function RegisteredToolConfigDialog({ api, tool, config, signedIn, initialSource
   const officialName = officialAccountNames[provider] ?? '官方账号'
   const officialEmail = native.officialAccountEmail
   const officialPlan = native.officialAccountPlan
+  // Claude Code 读不到邮箱，按登录记录说登没登录；读不出来说未确认（#2375 B09）。
+  const officialLogin = officialLoginState(native)
   // 官方来源仍然可选,但它的限制要跟选项一起出现,而不是等用户选完再弹窗。
   const officialNote = definition.sources.includes('official') ? officialAccountNotes[provider] : null
   const sourceCards: RadioCardOption[] = [
     { value: 'account', label: '当前账号', badge: <Pill tone="accent">推荐</Pill>, description: '按用量从当前账号扣费', testId: 'tool-source-account' },
-    ...(definition.sources.includes('official') ? [{ value: 'official', label: officialName, description: officialEmail ? officialPlan ? `已登录 ${officialPlan}` : '已登录' : '使用您的官方订阅', testId: 'tool-source-official' }] : []),
+    ...(definition.sources.includes('official') ? [{ value: 'official', label: officialName, description: officialLogin === 'signedIn' ? officialPlan ? `已登录 ${officialPlan}` : '已登录' : officialLogin === 'unknown' ? '登录状态未确认' : '使用您的官方订阅', testId: 'tool-source-official' }] : []),
     { value: 'manual', label: '手动填写密钥', description: '粘贴星芒创建的密钥', testId: 'tool-manual-key' },
     ...(offersDeepSeek ? [{ value: 'deepseek', label: 'DeepSeek 开放平台', description: '使用您在 DeepSeek 开放平台创建的密钥，费用由 DeepSeek 结算', testId: 'tool-source-deepseek' }] : []),
   ]
@@ -598,7 +600,7 @@ function RegisteredToolConfigDialog({ api, tool, config, signedIn, initialSource
         layout={sourceCards.length > 3 ? 'grid' : 'row'} onChange={(value) => {
           if (value === 'account' || value === 'manual' || value === 'official' || value === 'deepseek') changeSource(value)
         }} />{officialNote && <p data-testid="tool-source-note">{officialNote}</p>}</div>
-      {draft.source === 'unknown' ? null : draft.source === 'official' ? <><div className="v2-official-summary"><BrandIcon tool={tool} /><div><strong>{officialEmail || `使用 ${officialName}`}</strong><p>{officialEmail ? [officialPlan, '不扣当前账号余额'].filter(Boolean).join('，') : `尚未登录。保存后请打开 ${definition.name}，按提示登录官方账号`}</p></div><Pill tone={officialEmail ? 'ok' : 'warn'}>{officialEmail ? '已登录' : '待登录'}</Pill></div>
+      {draft.source === 'unknown' ? null : draft.source === 'official' ? <><div className="v2-official-summary"><BrandIcon tool={tool} /><div><strong>{officialEmail || `使用 ${officialName}`}</strong><p>{officialLogin === 'signedIn' ? [officialPlan, '不扣当前账号余额'].filter(Boolean).join('，') : officialLogin === 'unknown' ? `请在 ${definition.name} 中核对官方账号后重新检测。` : `尚未登录。保存后请打开 ${definition.name}，按提示登录官方账号`}</p></div><Pill tone={officialLogin === 'signedIn' ? 'ok' : 'warn'} testId="tool-official-login">{officialLogin === 'signedIn' ? '已登录' : officialLogin === 'unknown' ? '登录状态未确认' : '待登录'}</Pill></div>
         {provider === 'codex' && officialEmail && onOfficialQuota && <div><DialogExitLink after={onOfficialQuota} testId="tool-official-quota">查看 ChatGPT 账号额度</DialogExitLink></div>}</>
       : draft.source === 'deepseek' ? <>
         <div className="v2-config-key"><Input label="DeepSeek 密钥" password mono autoComplete="off" testId="tool-deepseek-secret" value={draft.secret} error={secretError || undefined}

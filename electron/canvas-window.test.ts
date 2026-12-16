@@ -704,6 +704,16 @@ describe('createCanvasWindowController', () => {
     expect(electronMocks.latestBrowserWindow?.loadURL).toHaveBeenCalledTimes(1)
   })
 
+  // 页面读进来以后标题栏、任务栏显示的是 canvas-v2/index.html 的 <title>（没拦 page-title-updated），
+  // 两处写成同一句，打开过程中窗口名不会从一个变成另一个（复查 J-3，统一叫「创作工坊」）。
+  it('names the window and the canvas page the same', async () => {
+    const controller = createCanvasWindowController(controllerOptions())
+    await controller.open()
+    const page = fs.readFileSync(path.join(process.cwd(), 'canvas-v2', 'index.html'), 'utf8')
+    expect(page.match(/<title>([^<]*)<\/title>/)?.[1]).toBe('创作工坊 - 星芒AI管理工具')
+    expect(electronMocks.browserWindowOptions).toEqual([expect.objectContaining({ title: '创作工坊 - 星芒AI管理工具' })])
+  })
+
   it('defines the dark canvas color used before the renderer becomes visible', () => {
     expect(canvasWindowBackgroundColor).toBe('#1f2023')
   })
@@ -714,7 +724,7 @@ describe('createCanvasWindowController', () => {
     await controller.open()
 
     expect(electronMocks.browserWindowOptions).toEqual([
-      expect.objectContaining({ backgroundColor: canvasWindowBackgroundColor, icon: path.join(process.cwd(), 'assets', 'brand', 'v3', 'app-icon.png') }),
+      expect.objectContaining({ backgroundColor: canvasWindowBackgroundColor, icon: path.join(process.cwd(), 'assets', 'brand', 'v3', 'app-icon.png'), title: '创作工坊 - 星芒AI管理工具' }),
     ])
     expect(electronMocks.latestBrowserWindow?.loadURL).toHaveBeenCalledWith(
       'xingmang-canvas://app/?theme=dark',
@@ -2141,7 +2151,7 @@ describe('createCanvasWindowController', () => {
       })
       const preview = await electronMocks.handlers.get(canvasHostPreviewProjectChannel)!(trustedEvent()) as { previewId: string }
 
-      await expect(electronMocks.handlers.get(canvasHostImportProjectChannel)!(trustedEvent(), preview.previewId)).rejects.toThrow('账号已切换')
+      await expect(electronMocks.handlers.get(canvasHostImportProjectChannel)!(trustedEvent(), preview.previewId)).rejects.toThrow(/^账号已切换，请重新执行画布操作$/)
       expect(contexts[0]!.images.storeBase64).toHaveBeenCalledTimes(1)
       expect(projects.createImported).not.toHaveBeenCalled()
       expect(contexts[0]!.images.removeOwned).toHaveBeenCalledWith(7, newAssetId)
@@ -2266,7 +2276,7 @@ describe('createCanvasWindowController', () => {
         const signedOut = projectController(importsNewProject, {
           accountService: { getSessionState: vi.fn(() => ({ authenticated: false, account: null })) } as never,
         })
-        await expect(signedOut.controller.openProjectFile(packageFile([oldAssetId]))).rejects.toThrow('请先登录星芒账号')
+        await expect(signedOut.controller.openProjectFile(packageFile([oldAssetId]))).rejects.toThrow('请先登录账号')
 
         let userId = 7
         const { controller, projects } = await openedController(importsNewProject, {
@@ -2409,7 +2419,7 @@ describe('createCanvasWindowController', () => {
       const signedOut = listedController({
         accountService: { getSessionState: vi.fn(() => ({ authenticated: false, account: null })) } as never,
       })
-      await expect(signedOut.controller.listProjects()).rejects.toThrow('请先登录星芒账号')
+      await expect(signedOut.controller.listProjects()).rejects.toThrow('请先登录账号')
       expect(signedOut.projects.list).not.toHaveBeenCalled()
 
       let userId = 7
@@ -2420,7 +2430,7 @@ describe('createCanvasWindowController', () => {
         userId = 9
         return [stored(firstId, '上一个账号的项目', '2026-11-18T08:00:00.000Z')]
       })
-      await expect(controller.listProjects()).rejects.toThrow('账号已切换')
+      await expect(controller.listProjects()).rejects.toThrow(/^账号已切换，请重新执行画布操作$/)
     })
 
     it('opens a closed canvas straight on the project the main window named', async () => {
@@ -2506,7 +2516,7 @@ describe('createCanvasWindowController', () => {
 
       const opening = controller.openProject(secondId)
       await vi.waitFor(() => expect(latestCloseRequestId()).toBeDefined())
-      controller.cancelPendingClose('星芒账号正在切换，已取消画布关闭确认')
+      controller.cancelPendingClose('账号正在切换，已取消画布关闭确认')
 
       await expect(opening).resolves.toBe(false)
       expect(firstWindow.close).not.toHaveBeenCalled()
@@ -2517,7 +2527,7 @@ describe('createCanvasWindowController', () => {
       const signedOut = listedController({
         accountService: { getSessionState: vi.fn(() => ({ authenticated: false, account: null })) } as never,
       })
-      await expect(signedOut.controller.openProject(secondId)).rejects.toThrow('请先登录星芒账号')
+      await expect(signedOut.controller.openProject(secondId)).rejects.toThrow('请先登录账号')
 
       let userId = 7
       const { controller } = await showing(firstId, {
@@ -2949,7 +2959,7 @@ describe('a canvas that stops responding', () => {
     expect(electronMocks.showMessageBox).toHaveBeenCalledWith(window, {
       type: 'warning',
       title: '界面无响应',
-      message: '无限画布暂时无响应。',
+      message: '创作工坊暂时无响应。',
       detail: '可稍候片刻，画布通常会自动恢复。重新加载仅会重启画布，正在进行的安装、下载和已保存的设置均不受影响，但画布上尚未保存的改动将丢失。',
       buttons: ['继续等待', '重新加载'],
       defaultId: 0,
@@ -3204,7 +3214,7 @@ describe('canvas close confirmation', () => {
 
     const closing = controller.requestClose()
     const requestId = latestRequestId()
-    controller.cancelPendingClose('星芒账号正在切换，已取消画布关闭确认')
+    controller.cancelPendingClose('账号正在切换，已取消画布关闭确认')
     expect(await closing).toBe(false)
     expect(electronMocks.latestWebContents!.send).toHaveBeenCalledWith(canvasHostChannels.closeCancelled, { requestId })
     expect(electronMocks.latestBrowserWindow!.close).not.toHaveBeenCalled()

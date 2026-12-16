@@ -940,8 +940,8 @@ export function App({ initialTheme = 'dark', draftOwnerId, creationOwnerId, draf
     return host.onAccountChange(({ userId, siteId: nextSiteId }) => {
       if (nextSiteId === 'solov' || nextSiteId === 'solov-api') setSiteId(nextSiteId)
       setAccountChangeNotice(userId === null
-        ? '星芒账号已退出，画布状态已清空。'
-        : '星芒账号已切换，画布已重新加载；未保存编辑未保留。')
+        ? '账号已退出，画布状态已清空。'
+        : '账号已切换，画布已重新加载；未保存编辑未保留。')
       setAccountEpoch((value) => value + 1)
     })
   }, [])
@@ -8812,6 +8812,10 @@ function CanvasWorkspace({
     })
     closeGuardRef.current = guard
     const unsubscribeRequest = host.onCloseRequested(({ requestId }) => {
+      // 工坊里的名称、字幕失焦才交给时间轴（C4-19）。点窗口的关闭按钮、按快捷键关窗都不会让输入框失焦，
+      // 先让它交上来，再判断有没有没存的改动，免得刚改的名字没存就关了。
+      const focused = document.activeElement
+      if (focused instanceof HTMLElement && focused.closest('.tl-dock')) focused.blur()
       timelineExportRef.current?.abort()
       const request = guard.request(requestId)
       closeRequestRef.current = requestId
@@ -9166,7 +9170,7 @@ function CanvasWorkspace({
         <div className="canvas-brand">
           <button type="button" className="canvas-project-back" title={pendingRunProjectionIdsRef.current.size > 0 ? '运行结果尚未回填，请刷新运行历史后再返回' : running || startingRuns > 0 || resumingTaskIds.size > 0 ? '任务结束后可返回项目中心' : '保存并返回项目中心'} aria-label="返回项目中心" disabled={running || startingRuns > 0 || pendingRunProjectionIdsRef.current.size > 0 || projectTransition || resumingTaskIds.size > 0 || projectLoading} onClick={() => void returnToProjectCenter()}><FolderOpen size={15} /></button>
           {storageMode === 'cloud' && <span className="canvas-web-brand">星芒画布 <span aria-hidden="true">/</span></span>}
-          {activeProject ? <CanvasProjectName key={activeProject.id} name={activeProject.name} disabled={!projectCanEdit || projectAccessState?.access?.mode === 'edit' || projectLoading || projectTransition || Boolean(saveConflict) || draftRecovery !== null} onRename={renameActiveProject} /> : <strong>星芒无限画布</strong>}
+          {activeProject ? <CanvasProjectName key={activeProject.id} name={activeProject.name} disabled={!projectCanEdit || projectAccessState?.access?.mode === 'edit' || projectLoading || projectTransition || Boolean(saveConflict) || draftRecovery !== null} onRename={renameActiveProject} /> : <strong>星芒创作工坊</strong>}
         </div>
         <div className="canvas-toolbar-group canvas-toolbar-center">
           <button type="button" className="canvas-icon-command" title="撤销 (⌘/Ctrl+Z)" aria-label="撤销" onClick={undo} disabled={!canUndo}><Undo2 size={15} /></button>

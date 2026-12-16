@@ -242,6 +242,8 @@ describe('renderer-v2 operation error classification', () => {
       'Codex CLI 安装失败：国内 npm 镜像：无法解析下载源地址（错误码 ENOTFOUND）',
       'Claude Code 安装失败：npm 官方源：与下载源的连接已中断（错误码 ECONNRESET）',
       'Node.js 自动安装失败：下载安装包时网络不通（错误码 ECONNREFUSED）。请检查网络后点击「重试」。',
+      // Grok 从 xAI 下不下来时主进程那一句（grok-installer.ts 的 grokDownloadFailedMessage，复查第 3 块 G1）。
+      '无法下载 Grok 安装包，请检查网络后重试。',
     ]) expect([unreachable, classifyOperationError(unreachable)]).toEqual([unreachable, 'downloadUnreachable'])
     expect(presentOperationError('Codex CLI 安装失败：国内 npm 镜像：无法解析下载源地址（错误码 ENOTFOUND）')).toMatchObject({
       title: '无法连接下载源', actions: [{ id: 'retry', label: '重试' }, { id: 'network', label: '检查网络' }],

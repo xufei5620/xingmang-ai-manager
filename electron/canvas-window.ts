@@ -643,7 +643,7 @@ export function createCanvasWindowController(
     generationAdmission.releaseOwner(senderId)
     pendingProjects.delete(senderId)
     activeProjects.delete(senderId)
-    if (pendingClose?.window === window) finishPendingClose(false, '星芒账号已切换，已取消画布关闭确认')
+    if (pendingClose?.window === window) finishPendingClose(false, '账号已切换，已取消画布关闭确认')
     try {
       window.webContents.send(canvasHostAccountChangedChannel, { userId, previousUserId,
         ...(options.accountService.getActiveSiteId ? { siteId: options.accountService.getActiveSiteId() } : {}) })
@@ -792,13 +792,13 @@ export function createCanvasWindowController(
   function authenticatedCanvasUserId(): number {
     const session = options.accountService.getSessionState()
     const userId = session.authenticated ? session.account?.userId : undefined
-    if (!Number.isSafeInteger(userId) || !userId || userId <= 0) throw new Error('请先登录星芒账号')
+    if (!Number.isSafeInteger(userId) || !userId || userId <= 0) throw new Error('请先登录账号')
     return userId
   }
 
   function assertCanvasUserUnchanged(expectedUserId: number): void {
     if (authenticatedCanvasUserId() !== expectedUserId) {
-      throw new Error('星芒账号已切换，请重新执行画布操作')
+      throw new Error('账号已切换，请重新执行画布操作')
     }
   }
 
@@ -1266,7 +1266,7 @@ export function createCanvasWindowController(
     const assetId = parseCanvasAssetId(assetIdInput)
     const context = await activeAssetContext(event.sender.id, userId)
     await (context?.media ?? options.mediaAssets).contextMenu(userId, assetId, () => {
-      if (authenticatedCanvasUserId() !== userId) throw new Error('星芒账号已切换，已停止图片操作')
+      if (authenticatedCanvasUserId() !== userId) throw new Error('账号已切换，已停止图片操作')
     })
   })
 
@@ -1790,7 +1790,7 @@ export function createCanvasWindowController(
     const pending = pendingProjects.get(event.sender.id)
     if (!pending || pending.previewId !== previewId) throw new Error('画布项目预览已失效，请重新选择文件')
     pendingProjects.delete(event.sender.id)
-    if (pending.userId !== userId) throw new Error('星芒账号已切换，请重新选择画布项目')
+    if (pending.userId !== userId) throw new Error('账号已切换，请重新选择画布项目')
     if (pending.createsProject) return importAsNewProject(userId, pending)
     const imported: string[] = []
     const mappings = new Map<string, string>()
@@ -2037,7 +2037,7 @@ export function createCanvasWindowController(
       minHeight: 620,
       backgroundColor: canvasWindowBackgroundForAppearance(currentAppearance),
       show: false,
-      title: '无限画布 - 星芒AI管理工具',
+      title: '创作工坊 - 星芒AI管理工具',
       icon: path.join(app.getAppPath(), 'assets', 'brand', 'v3', 'app-icon.png'),
       webPreferences: {
         preload: path.join(__dirname, 'canvas-preload.js'),
@@ -2075,7 +2075,7 @@ export function createCanvasWindowController(
     const responsiveness = createWindowResponsivenessGuard({
       prompt: async (signal) => {
         const result = await dialog.showMessageBox(window, {
-          type: 'warning', title: '界面无响应', message: '无限画布暂时无响应。',
+          type: 'warning', title: '界面无响应', message: '创作工坊暂时无响应。',
           detail: '可稍候片刻，画布通常会自动恢复。重新加载仅会重启画布，正在进行的安装、下载和已保存的设置均不受影响，但画布上尚未保存的改动将丢失。',
           buttons: ['继续等待', '重新加载'], defaultId: 0, cancelId: 0, signal,
         })
@@ -2340,7 +2340,7 @@ export function createCanvasWindowController(
     setAccountUser,
     requestClose,
     cancelPendingClose(reason) {
-      if (pendingClose) finishPendingClose(false, reason ?? '星芒账号正在切换，已取消画布关闭确认')
+      if (pendingClose) finishPendingClose(false, reason ?? '账号正在切换，已取消画布关闭确认')
     },
     requestCloseForQuit,
     closeIfOpen() {

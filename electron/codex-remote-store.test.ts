@@ -127,6 +127,16 @@ describe('codex-remote-store', () => {
     }
   })
 
+  // #2375 R1：选对话时登着的账号。读回来不像样的当没记（跟 0.2.27 以前选的一样，下次接上时再记）。
+  it('reads back the account a conversation was chosen under and drops one that does not look right', () => {
+    const folder = path.resolve('/w/demo')
+    const conversation = { threadId: '01a20102-19e8-7b23-968d-694964b4899f', title: '修复登录页报错', folder, updatedAt: 1_795_313_244_000 }
+    expect(parseCodexRemoteSettings({ version: 1, conversation: { ...conversation, account: 'solov:42' } }).conversation).toEqual({ ...conversation, account: 'solov:42' })
+    for (const account of ['', 'x'.repeat(81), 42, null, ['solov:42']]) {
+      expect(parseCodexRemoteSettings({ version: 1, conversation: { ...conversation, account } }).conversation).toEqual(conversation)
+    }
+  })
+
   it('reads back read-only permission and treats anything else as the default level', () => {
     expect(parseCodexRemoteSettings({ version: 1, permission: 'readOnly' }).permission).toBe('readOnly')
     for (const value of ['default', 'fullAccess', 'danger-full-access', 'never', '', null, 1, ['readOnly']]) {

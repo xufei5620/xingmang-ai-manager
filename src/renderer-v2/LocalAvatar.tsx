@@ -97,7 +97,8 @@ export function LocalAvatar({
     <span
       className={`v2-local-avatar v2-local-avatar-${size}`}
       role="img"
-      aria-label={`${name || '星芒账号'}的头像`}
+      // 没有用户名时念「账号的头像」：两套包共用这一句，不写站名（R27-14，yoyo 12-15 回「账号的头像」）。
+      aria-label={`${name || '账号'}的头像`}
       data-testid={testId}
     >
       {avatar.dataUrl ? (

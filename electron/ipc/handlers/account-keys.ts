@@ -247,7 +247,7 @@ export function registerAccountKeyHandlers(ctx: IpcHandlerContext): void {
     }
   })
   // 「启用」不动这把密钥的明文、名字和分组，本机记着的工具密钥照旧对得上，所以不清缓存
-  // （update-key 清，是因为改了分组或名字以后缓存里那条就不准了）。
+  // （update-key 只在改了分组或名字时清：那以后缓存里那条就不准了）。
   registerTrustedHandler('account:enable-key', async (_event, id: unknown) => {
     const keyId = parseAccountRevokeKeyId(id)
     if (!accountService.enableKey) throw new Error('当前账号暂不支持在此启用密钥')
@@ -260,7 +260,7 @@ export function registerAccountKeyHandlers(ctx: IpcHandlerContext): void {
   registerTrustedHandler('account:reveal-key', (_event, id: unknown) => revealAccountKeySecret(id))
   registerTrustedHandler('account:list-key-models', async (_event, id: unknown) => {
     const userId = accountService.getSessionState().account?.userId
-    if (!userId) throw new Error('请先登录星芒账号')
+    if (!userId) throw new Error('请先登录账号')
     const keyId = parseAccountRevokeKeyId(id)
     const apiKey = await revealAccountKeySecret(keyId, userId)
     assertAccountSessionUser(userId)
@@ -272,7 +272,7 @@ export function registerAccountKeyHandlers(ctx: IpcHandlerContext): void {
   registerTrustedHandler('account:configure-cli-with-key', async (_event, input: unknown) => {
     const parsed = parseAccountKeyCliConfigurationInput(input)
     const userId = accountService.getSessionState().account?.userId
-    if (!userId) throw new Error('请先登录星芒账号')
+    if (!userId) throw new Error('请先登录账号')
     const apiKey = await revealAccountKeySecret(parsed.keyId, userId)
     // 取明文、查型号、备份都要等一会儿，客户可能在这中间撤销了这把（KEY-03）：每一步之后、真写之前都再看一眼。
     const assertKeyStillUsable = () => {
@@ -301,7 +301,7 @@ export function registerAccountKeyHandlers(ctx: IpcHandlerContext): void {
     const parsed = parseAccountKeyUpdateInput(input, accountService.getActiveSiteId?.() === 'solov-api')
     const userId = accountService.getSessionState().account?.userId
     await accountService.updateKey(parsed)
-    if (userId) await invalidateAccountKeyCaches(userId, parsed.id)
+    if (userId) await invalidateAccountKeyCaches(userId, parsed.id, { name: parsed.name, group: parsed.group })
   })
   registerTrustedHandler('account:get-key-options', (_event, provider: unknown) => {
     // 入参校验必须同步抛出，所以这里不把整个 handler 改成 async。
