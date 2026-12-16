@@ -13,6 +13,7 @@ import {
   type CodexInvocationOptions,
   type CodexInvoker,
 } from './codex-extensions'
+import { extensionCommandQueueKey, InstallationQueue, resolveInstallationQueueClaims } from './installation-queue'
 import { setRelocatedFolderPolicy } from './relocated-folders'
 import { createSkillImportStaging, discardSkillImportStaging, isSkillImportStagingName } from './skill-import-snapshot'
 
@@ -1809,5 +1810,64 @@ describe('Codex MCP on a relocated profile', () => {
     })
 
     await expect(service.listMcpServers()).rejects.toThrow('不能经过符号链接')
+  })
+})
+
+describe('Codex CLI commands and the installation queue', () => {
+  function queuedService(invoke: CodexInvoker) {
+    // 同 SystemService.enqueueExtensionCommand：分道的那条队列，每条命令一个不重复的 key。
+    const queue = new InstallationQueue({ claimsOf: resolveInstallationQueueClaims })
+    let sequence = 0
+    const service = new CodexExtensionService({
+      homeDirectory: temporaryDirectory(),
+      invoke,
+      queueCliCommand: (run, signal) => queue.enqueue(extensionCommandQueueKey('codex', ++sequence), run, { signal }),
+    })
+    let releaseInstall!: () => void
+    const install = queue.enqueue('cli:install:codex', () => new Promise<void>((resolve) => { releaseInstall = resolve }))
+    return { queue, service, install, releaseInstall: () => releaseInstall() }
+  }
+
+  it('runs no codex command while the Codex CLI is being installed, and runs it right after', async () => {
+    // C4-41：首页正在更新 Codex CLI 时，插件页的 `codex …` 等它装完再起。
+    const calls: string[] = []
+    const invoke: CodexInvoker = async (argv) => {
+      calls.push(argv.join(' '))
+      return argv[0] === 'plugin' ? pluginCatalog() : mcpList([httpMcp('remote_server')])
+    }
+    const { queue, service, install, releaseInstall } = queuedService(invoke)
+
+    const listing = service.listMcpServers()
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    expect(calls).toEqual([])
+    expect(queue.snapshot()).toEqual({ activeKeys: ['cli:install:codex'], pendingKeys: ['extension:codex:1'] })
+
+    releaseInstall()
+    await install
+    await expect(listing).resolves.toEqual([expect.objectContaining({ name: 'remote_server' })])
+    expect(calls[0]).toBe('mcp list --json')
+    expect(queue.busy).toBe(false)
+  })
+
+  it('treats a login cancelled while it waits in the queue as cancelled, without ever starting codex mcp login', async () => {
+    const calls: string[] = []
+    const invoke: CodexInvoker = async (argv) => {
+      calls.push(argv.join(' '))
+      return argv[0] === 'plugin' ? pluginCatalog() : mcpList([httpMcp('remote_server')])
+    }
+    const { queue, service, install, releaseInstall } = queuedService(invoke)
+
+    const login = service.loginMcpServer('remote_server')
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    expect(service.cancelMcpLogin('remote_server')).toBe(true)
+    // 排着队时取消就出队，不用等前面装完；回的列表照样排在安装后面。
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    expect(queue.snapshot()).toEqual({ activeKeys: ['cli:install:codex'], pendingKeys: ['extension:codex:2'] })
+
+    releaseInstall()
+    await install
+    await expect(login).resolves.toEqual([expect.objectContaining({ name: 'remote_server' })])
+    expect(calls[0]).toBe('mcp list --json')
+    expect(calls).not.toContain('mcp login remote_server')
   })
 })

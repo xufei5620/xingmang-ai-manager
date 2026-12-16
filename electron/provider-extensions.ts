@@ -347,6 +347,12 @@ export interface ProviderExtensionServiceOptions {
    * 从文件夹导入、移除；缺省 = 只能看（旧行为）。
    */
   skillTrashDirectory?: string
+  /**
+   * 每条命令行命令先排进安装队列（main.ts 接的是 SystemService.enqueueExtensionCommand，I11）：首页正在装、卸
+   * 这个工具时等它做完，命令不从换了一半的目录起，也不在换的时候占着程序文件（C4-41）。读文件、复制技能
+   * 文件夹这些不跑命令的不排。缺省 = 不排队，直接跑（旧行为）。
+   */
+  queueCliCommand?: <T>(provider: ProviderId, run: () => Promise<T>) => Promise<T>
 }
 
 interface MutableExtensionItem extends ProviderExtensionItem {
@@ -2177,13 +2183,19 @@ export class ProviderExtensionService {
     const env = options.env ?? process.env
     const codexEnv = options.codexEnv ?? env
     const windowsExecutionMode = options.windowsExecutionMode ?? 'trusted-only'
-    this.invoke = options.invoke ?? defaultProviderInvoker(
+    const invoke = options.invoke ?? defaultProviderInvoker(
       env,
       codexEnv,
       windowsExecutionMode,
       options.resolveCommand,
       options.runCommand,
     )
+    const queueCliCommand = options.queueCliCommand
+    // 列表、添加、装插件、加市场、查连接状态都从这一处起命令，在这里排队就一条不漏。命令解析也在排到以后做，
+    // 刚更新完的工具用的是新装好的那份。
+    this.invoke = queueCliCommand
+      ? (provider, argv, invocation) => queueCliCommand(provider, () => invoke(provider, argv, invocation))
+      : invoke
     this.inspectSource = options.inspectSource ?? createProviderSourceUpdateInspector(
       env,
       windowsExecutionMode,

@@ -82,7 +82,7 @@ import {
   installGitRuntime as installGitForWindows,
   type GitRuntimeInstallResult,
 } from './git-runtime-install'
-import type { InstallationQueueSnapshot } from './installation-queue'
+import { extensionCommandQueueKey, type InstallationQueueSnapshot } from './installation-queue'
 import type { QueuedAccountWork } from './account-work-gate'
 import type { DownloadAccelerationLease } from './download-acceleration'
 import {
@@ -688,6 +688,12 @@ export interface SystemService {
   /** 手机遥控起 Codex 排进安装队列（I11），排到了才起；起好就让出队列，Codex 进程本身不占着它。 */
   enqueueCodexRemoteLaunch<T>(launch: () => Promise<T>): Promise<T>
   /**
+   * 插件页替某个命令行工具跑一条命令，排进安装队列（I11，C4-41）：这个工具正在装、卸、清理，或者 Node.js、
+   * Git、Python 正在装时等它做完；别的照常同时跑。每次调用是单独一项，不跟前一条合并。signal 在排队时
+   * 中止就直接出队（登录连接时点了取消）。
+   */
+  enqueueExtensionCommand<T>(provider: ProviderId, run: () => Promise<T>, options?: { signal?: AbortSignal }): Promise<T>
+  /**
    * 清掉以前中途被打断的安装留下的临时下载目录（见 install-leftovers.ts）。排在安装
    * 队列里，不会和正在进行的安装撞上；从不抛错。
    */
@@ -1211,6 +1217,8 @@ export function createSystemService(
   } = context
   const providerEnvironment = (provider: ProviderId): NodeJS.ProcessEnv =>
     providerCommandEnvironment(provider, process.env, codexEnv)
+  // 插件页命令在安装队列里的序号（extensionCommandQueueKey），只为让每条命令的 key 不重复。
+  let extensionCommands = 0
   // 三个外部桌面客户端那一段在 external-client-route-service.ts（#1070 第 3 步）。
   const {
     scanExternalClients,
@@ -1597,6 +1605,11 @@ export function createSystemService(
     inspectInstallationQueue: () => installationQueue.snapshot(),
     onInstallationQueueChange: (listener) => installationQueue.onChange(listener),
     enqueueCodexRemoteLaunch: (launch) => installationQueue.enqueue(codexRemoteLaunchQueueKey, launch),
+    enqueueExtensionCommand: (provider, run, options) => installationQueue.enqueue(
+      extensionCommandQueueKey(provider, ++extensionCommands),
+      run,
+      { signal: options?.signal },
+    ),
     cleanupInstallLeftovers,
     measureInstallLeftoversNow,
     cleanInstallLeftoversNow,
