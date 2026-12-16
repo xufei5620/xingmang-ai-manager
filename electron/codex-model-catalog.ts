@@ -94,6 +94,14 @@ const codexModelAliases: ReadonlyMap<string, string> = new Map([
 export const codexModelCatalogMinimumCliVersion = '0.147.0'
 
 /**
+ * 推理档位里带「持续」（persistent）的型号，命令行从这一版起就读得懂、用得了：这个取值 0.155 起就有，选它在请求里
+ * 写成 reasoning.effort = "disabled"。#2359 在沙箱里让 0.155.0-alpha.16.3～0.176.0-alpha.10.1 八个版本读 rust-v0.177.3
+ * 的整份名单，都列出 GPT-6.3 Astra、都拿到回复，选「持续」也有回复。官方给 GPT-6.3 Astra 标的 0.177.0 管的是 0.177
+ * 才加的每轮 24 小时预算和截止时间提醒，不是读不读得懂（用法见 codexModelRequiredCliVersion）。
+ */
+export const codexPersistentLevelMinimumCliVersion = '0.155.0'
+
+/**
  * 桌面端自带的 Codex 跟着 OpenAI 自己的发布批次走，版本号前两段就是批次（26.930 =
  * 2026-09-30 那一批；Windows 包是 26.930.2377.0，Mac 是 26.930.11008 这样）。已知自带版本
  * 的最早一批是 26.917（0.155.0-alpha.16.3，2026-09-23 真机日志），26.930 带的是
@@ -354,6 +362,8 @@ function codexCliVersionOf(cli: { installed: boolean; version: string | null }):
  * 顶上（同 buildCodexRelayModelCatalog 借资料），菜单里照样有它，只是用旧一档的提示词和推理档位。2026-12-12
  * 换上 rust-v0.177.3 的名单，GPT-6.3 Astra 官方标 0.177.0；换名单前没升级命令行的客户看得到借 6.2 Astra 资料
  * 的它，换名单后不该反而看不到，选它当默认型号的更不该连整份名单一起丢掉。
+ *
+ * 带「持续」档的型号不按官方标的版本筛，按 codexModelRequiredCliVersion：命令行 0.155.0 起就照写官方资料，不借。
  */
 export function fitCodexModelCatalogToCli(
   catalog: CodexModelCatalog,
@@ -363,8 +373,8 @@ export function fitCodexModelCatalogToCli(
   const version = cli?.installed ? codexCliVersionOf(cli) : null
   if (!version) return catalog
   const readable = (entry: Record<string, unknown>): boolean => {
-    const required = entry.minimal_client_version
-    return typeof required !== 'string' || !VERSION_PATTERN.test(required) || !isNewerVersion(version, required)
+    const required = codexModelRequiredCliVersion(entry)
+    return required === null || !isNewerVersion(version, required)
   }
   const bases = official?.models.filter((entry) => typeof entry.slug === 'string' && entry.visibility === 'list'
     && entry.supported_in_api === true && readable(entry)) ?? []
@@ -379,7 +389,10 @@ export function fitCodexModelCatalogToCli(
 /** 命令行够不上的 GPT 对话型号，从它读得懂的同系列型号里挑最新的那一项借资料；不是这类型号、或借不到，是 null。 */
 function olderSiblingEntryForCli(bases: ReadonlyArray<Record<string, unknown>>, slug: unknown): Record<string, unknown> | null {
   if (typeof slug !== 'string' || !/^gpt-/i.test(slug) || !isCliModelName(slug) || isNonInteractiveCliModel(slug)) return null
-  const baseSlugs = bases.flatMap((entry) => typeof entry.slug === 'string' && entry.slug !== slug ? [entry.slug] : [])
+  // 只从比它旧的同系列里挑：带「持续」档的新型号旧命令行也读得懂（codexModelRequiredCliVersion），命令行 0.160.0 时
+  // GPT-6.3 Astra 在、GPT-6.2 Astra 够不上，6.2 Astra 照旧借 6 Astra 的，不能因为同系列里有更新的就整项不写。
+  const baseSlugs = bases.flatMap((entry) => typeof entry.slug === 'string' && entry.slug !== slug
+    && resolveOlderSiblingModel([entry.slug], slug) === entry.slug ? [entry.slug] : [])
   const from = resolveOlderSiblingModel(baseSlugs, slug)
   const base = from === null ? undefined : bases.find((entry) => entry.slug === from)
   if (!base) return null
@@ -387,12 +400,33 @@ function olderSiblingEntryForCli(bases: ReadonlyArray<Record<string, unknown>>, 
   return codexModelCatalogEntryProblem(borrowed) === null ? borrowed : null
 }
 
-/** 写这份名单所需的最低 Codex 版本：读得懂它的底线，与每个型号官方标的最低客户端版本，取最高。 */
+function offersPersistentLevel(entry: Record<string, unknown>): boolean {
+  const levels = entry.supported_reasoning_levels
+  return Array.isArray(levels) && levels.some((level) => isRecord(level) && level.effort === 'persistent')
+}
+
+/**
+ * 写这一项要求命令行至少是哪一版；没标或标得不对是 null。一般就是官方标的最低客户端版本。带「持续」档的例外，
+ * 最多要求到 codexPersistentLevelMinimumCliVersion：这份名单命令行和桌面端共用一份，桌面端自带的 Codex 常常比
+ * 客户装的命令行新（26.1212 带 0.178.0-alpha.5），按旧命令行借 6.2 Astra 的资料，桌面端设置里的「Persistent 模式」
+ * 和菜单里的「持续」也跟着没了（2026-12-17 无影云电脑，命令行 0.171.0；yoyo 回「持续赶进」）。代价是旧命令行的
+ * 菜单里也有「持续」：选了照常能用，只是没有 0.177 起的每轮 24 小时预算和截止时间提醒。
+ */
+function codexModelRequiredCliVersion(entry: Record<string, unknown>): string | null {
+  const required = entry.minimal_client_version
+  if (typeof required !== 'string' || !VERSION_PATTERN.test(required)) return null
+  if (offersPersistentLevel(entry) && isNewerVersion(codexPersistentLevelMinimumCliVersion, required)) {
+    return codexPersistentLevelMinimumCliVersion
+  }
+  return required
+}
+
+/** 写这份名单所需的最低 Codex 版本：读得懂它的底线，与每个型号要求的版本（codexModelRequiredCliVersion），取最高。 */
 export function codexModelCatalogRequiredCliVersion(catalog: CodexModelCatalog): string {
   let required = codexModelCatalogMinimumCliVersion
   for (const entry of catalog.models) {
-    const version = entry.minimal_client_version
-    if (typeof version === 'string' && VERSION_PATTERN.test(version) && isNewerVersion(required, version)) required = version
+    const version = codexModelRequiredCliVersion(entry)
+    if (version !== null && isNewerVersion(required, version)) required = version
   }
   return required
 }

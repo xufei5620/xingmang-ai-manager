@@ -80,8 +80,9 @@ describe('bundled Codex model catalog', () => {
     expect(catalog.rejected).toEqual([])
     const sol = catalog.models.find((model) => model.slug === 'gpt-6.1-sol')
     expect(sol).toMatchObject({ visibility: 'list', supported_in_api: true })
-    // GPT-6.3 Astra 官方标 0.177.0；整份名单要求的最低版本不能高过推荐装的那一版。
-    expect(codexModelCatalogRequiredCliVersion(catalog)).toBe('0.177.0')
+    // GPT-6.3 Astra 官方标 0.177.0，带「持续」档的最多要求到 0.155.0，剩下最高的是 GPT-6.2 的 0.166.0；
+    // 整份名单要求的最低版本不能高过推荐装的那一版。
+    expect(codexModelCatalogRequiredCliVersion(catalog)).toBe('0.166.0')
     expect(isNewerVersion(cliVerifiedVersions.codex.recommended?.version ?? '0.0.0', codexModelCatalogRequiredCliVersion(catalog))).toBe(false)
   })
 
@@ -389,19 +390,51 @@ describe('Codex relay model catalog', () => {
     expect(fitCodexModelCatalogToCli(offered, { installed: true, version: '0.171.0' }, official)?.models).toEqual([official.models[1]])
   })
 
-  it('keeps GPT-6.3 Astra in the menu for a CLI older than 0.177.0, on GPT-6.2 Astra data without the persistent level', () => {
+  it('gives a CLI older than 0.177.0 the official GPT-6.3 Astra entry with the persistent level, which the desktop app reads too', () => {
+    // 名单命令行和桌面端共用一份；桌面端自带的 Codex 比命令行新，借 6.2 Astra 的资料会让桌面端也没有「持续」
+    // （2026-12-17 无影云电脑，命令行 0.171.0）。0.155.0 起读得懂、用得了，照写官方那一项。
     const bundled = readBundledCodexModelCatalog(bundledPath)
     const offered = buildCodexRelayModelCatalog(bundled, ['gpt-6.3-astra', 'gpt-6-astra', 'gpt-5.5'])!
     expect(offered.borrowed).toEqual([])
-    const old = fitCodexModelCatalogToCli(offered, { installed: true, version: '0.171.0' }, bundled)!
-    expect(old.models.map((model) => model.slug)).toEqual(['gpt-6.3-astra', 'gpt-6-astra', 'gpt-5.5'])
-    const astra = old.models[0]
-    expect(astra.minimal_client_version).toBe('0.166.0')
-    expect((astra.supported_reasoning_levels as Array<{ effort: string }>).map((level) => level.effort)).not.toContain('persistent')
-    expect(codexCliAcceptsModelCatalog({ installed: true, version: '0.171.0' }, old)).toBe('accepted')
-    expect(parseCodexModelCatalog(codexModelCatalogContent(old)).rejected).toEqual([])
-    const current = fitCodexModelCatalogToCli(offered, { installed: true, version: 'codex-cli 0.177.3' }, bundled)!
-    expect((current.models[0].supported_reasoning_levels as Array<{ effort: string }>).map((level) => level.effort)).toContain('persistent')
+    const levels = (entry: Record<string, unknown>) => (entry.supported_reasoning_levels as Array<{ effort: string }>).map((level) => level.effort)
+    for (const version of ['0.171.0', 'codex-cli 0.156.1', '0.176.0-alpha.10.1', 'codex-cli 0.177.3']) {
+      const fitted = fitCodexModelCatalogToCli(offered, { installed: true, version }, bundled)!
+      expect(fitted.models.map((model) => model.slug)).toEqual(['gpt-6.3-astra', 'gpt-6-astra', 'gpt-5.5'])
+      expect(fitted.models[0]).toBe(offered.models[0])
+      expect(levels(fitted.models[0])).toContain('persistent')
+      expect(codexCliAcceptsModelCatalog({ installed: true, version }, fitted)).toBe('accepted')
+      expect(parseCodexModelCatalog(codexModelCatalogContent(fitted)).rejected).toEqual([])
+    }
+    // 同系列里有更新的 6.3 Astra 照写，够不上的 6.2 Astra 照旧借比它旧的 6 Astra，不整项丢掉。
+    const withSibling = buildCodexRelayModelCatalog(bundled, ['gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6-astra'])!
+    const mid = fitCodexModelCatalogToCli(withSibling, { installed: true, version: '0.160.0' }, bundled)!
+    expect(mid.models.map((model) => model.slug)).toEqual(['gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6-astra'])
+    expect(mid.models[0]).toBe(withSibling.models[0])
+    expect(mid.models[1]).toMatchObject({ slug: 'gpt-6.2-astra', display_name: 'GPT-6.2-Astra', minimal_client_version: '0.153.0' })
+    // 比 0.155.0 还旧的不认得「持续」这个取值，照旧借同系列读得懂的那一项。
+    const older = fitCodexModelCatalogToCli(offered, { installed: true, version: '0.154.2' }, bundled)!
+    expect(older.models[0]).toMatchObject({ slug: 'gpt-6.3-astra', minimal_client_version: '0.153.0' })
+    expect(levels(older.models[0])).not.toContain('persistent')
+    expect(codexCliAcceptsModelCatalog({ installed: true, version: '0.154.2' }, older)).toBe('accepted')
+  })
+
+  it('asks no more than 0.155.0 of a model that offers the persistent level, and the official version of every other model', () => {
+    const persistentLevels = [{ effort: 'high', description: 'h' }, { effort: 'persistent', description: 'p' }]
+    const astra = entry('gpt-6.3-astra', { minimal_client_version: '0.177.0', supported_reasoning_levels: persistentLevels })
+    const sol = entry('gpt-6.2-sol', { minimal_client_version: '0.166.0' })
+    const early = entry('gpt-6-astra', { minimal_client_version: '0.153.0', supported_reasoning_levels: persistentLevels })
+    expect(codexModelCatalogRequiredCliVersion({ models: [astra] })).toBe('0.155.0')
+    expect(codexModelCatalogRequiredCliVersion({ models: [astra, sol] })).toBe('0.166.0')
+    // 官方标得比 0.155.0 低的照官方的来，不往上抬。
+    expect(codexModelCatalogRequiredCliVersion({ models: [early] })).toBe('0.153.0')
+    const slugs = (version: string) => fitCodexModelCatalogToCli({ models: [astra, sol] }, { installed: true, version })?.models.map((model) => model.slug)
+    expect(slugs('0.177.0')).toEqual(['gpt-6.3-astra', 'gpt-6.2-sol'])
+    expect(slugs('0.166.0')).toEqual(['gpt-6.3-astra', 'gpt-6.2-sol'])
+    expect(slugs('0.160.0')).toEqual(['gpt-6.3-astra'])
+    expect(slugs('0.155.0')).toEqual(['gpt-6.3-astra'])
+    expect(slugs('0.155.0-alpha.16.3')).toBeUndefined()
+    expect(codexCliAcceptsModelCatalog({ installed: true, version: '0.160.0' }, { models: [astra] })).toBe('accepted')
+    expect(codexCliAcceptsModelCatalog({ installed: true, version: '0.154.2' }, { models: [astra] })).toBe('too-old')
   })
 
   it('keeps the catalog as it is when there is no Codex CLI or its version cannot be read', () => {
