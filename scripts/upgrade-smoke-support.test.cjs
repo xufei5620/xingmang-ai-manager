@@ -24,6 +24,7 @@ const {
   findSafeStorageItem,
   findVersionUpdatedEntry,
   generateUpdateSigningKey,
+  packageSiteOf,
   parseRuntimeLog,
   readAsarLayout,
   readDownloadedVersion,
@@ -197,9 +198,19 @@ test('setWindowsAsarIntegrity refuses an executable without the integrity record
 test('a manifest signed with the run key verifies against that key only', () => {
   const key = generateUpdateSigningKey()
   const manifest = `version: 0.2.23\nfiles:\n  - url: XingMang-AI-Manager-0.2.23-Setup.exe\n    sha512: ${DIGEST.setup}\n    size: 3\npath: XingMang-AI-Manager-0.2.23-Setup.exe\nsha512: ${DIGEST.setup}\nreleaseDate: '2026-10-28T00:00:00.000Z'\n`
-  const signed = signManifestText(manifest, key.privateKey, [key.publicKeyBase64])
-  assert.doesNotThrow(() => verifyManifestText(signed, [key.publicKeyBase64]))
-  assert.throws(() => verifyManifestText(signed, [PUBLISHER_KEY]))
+  const signed = signManifestText(manifest, key.privateKey, [key.publicKeyBase64], { site: 'xm' })
+  assert.doesNotThrow(() => verifyManifestText(signed, [key.publicKeyBase64], { site: 'xm' }))
+  assert.throws(() => verifyManifestText(signed, [PUBLISHER_KEY], { site: 'xm' }))
+  // 0.2.27 起的客户端只认签着自己那一站的：给星芒站签的，历史站那套不认。
+  assert.throws(() => verifyManifestText(signed, [key.publicKeyBase64], { site: 'api' }), /签的是星芒站那套包/)
+})
+
+test('packageSiteOf reads the installed set the way the app does', () => {
+  assert.equal(packageSiteOf({ name: 'xingmang-ai-manager' }), 'xm')
+  assert.equal(packageSiteOf({ xingmangPackageSite: 'api' }), 'api')
+  // 只认精确的 'api'，跟 electron/package-site.ts 的 resolvePackageSite 一样。
+  assert.equal(packageSiteOf({ xingmangPackageSite: 'API' }), 'xm')
+  assert.equal(packageSiteOf(null), 'xm')
 })
 
 test('resolveUpgradeTestVersion stays above every release under test', () => {

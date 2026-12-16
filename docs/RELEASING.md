@@ -460,13 +460,17 @@ R2 凭据的**权限只给 `xingmang-manager/` 和 `xingmang-manager-api/`（0.2
 
 Windows 安装包没有数字签名，`latest.yml` 又和安装包放在同一个 R2 桶里：只凭清单里的 SHA-512，拿到 R2 上传密钥的人把安装包和清单一起换掉，校验照样通过。Linux 一样：deb 交给系统安装程序以 root 装，dpkg 自己不验签（Debian、Ubuntu 默认 `no-debsig`），`latest-linux.yml`、`latest-linux-arm64.yml` 也和 deb 同放一个桶。所以发布时再加一道我们自己的签名：
 
-- `publish` 作业在上传之前用 `XINGMANG_UPDATE_SIGNING_KEY` 给 `latest.yml` 和 Linux 两份清单的每个文件签名（`scripts/update-manifest-signature.cjs sign`），签的是「版本号 + 文件地址 + SHA-512」，签名写在该文件那一项的 `xingmangSignature` 字段里。签之前先确认这把私钥对应的公钥在客户端内置名单里（`electron/update-package-signature.ts` 的 `updateSigningPublicKeys`），对不上直接失败，免得发出一版全体新客户端都拒装的包。
-- 客户端（Windows 从接上验签的 0.2.18 起，Linux 从第一次对外发的那一版起）下载完先核 SHA-512，再核这个签名；缺签名、签名不对、本机没配公钥，一律拒装。老客户端不认这个字段，照旧能升上来。线上的清单发完后各自再下载验一次签。
+- `publish` 作业在上传之前用 `XINGMANG_UPDATE_SIGNING_KEY` 给 `latest.yml` 和 Linux 两份清单的每个文件签名（`scripts/update-manifest-signature.cjs sign --site xm|api`），每一项签两个：
+  - `xingmangSignature`：签「版本号 + 文件地址 + SHA-512」（v1）。0.2.26 及更早的客户端只认它，所以一直照签，老客户端才升得上来。
+  - `xingmangSiteSignature`（0.2.27 起）：同样几项再加上站（`xm` 星芒站 / `api` 历史站，v2）。0.2.27 起的客户端只认它，而且只认签着自己那一站的（`package-site.ts`）。两套包版本号、文件名一样，又用同一把钥匙：只签 v1 的话，能往桶里写东西的人把一个站的清单连包拷进另一个站的目录，v1 照样验得过。`--site` 由工作流按目录写死（`release-artifacts` 是 `xm`，`release-artifacts-api` 是 `api`，Linux 只有 `xm`），没给或拼错脚本不签。
+
+  签之前先确认这把私钥对应的公钥在客户端内置名单里（`electron/update-package-signature.ts` 的 `updateSigningPublicKeys`），对不上直接失败，免得发出一版全体新客户端都拒装的包。
+- 客户端（Windows 从接上验签的 0.2.18 起，Linux 从第一次对外发的那一版起）下载完先核 SHA-512，再核签名；缺签名、签名不对、本机没配公钥，一律拒装。0.2.27 起只核分站签名：只带 v1 的、签的是另一站的（错误码 `UPDATE_SIGNATURE_OTHER_SITE`，客户看到的字跟签名不对一样）都拒装。线上的清单发完后各自再下载按自己那一站验一次两个签名。
 - 私钥只在 release 环境的 secret 里，从不进桶。所以就算 R2 上传密钥泄露，别人传上去的包也签不出客户端认的签名。
 - macOS 不签：Squirrel.Mac 已经按已装应用钉住的发布证书验苹果签名，那张证书的私钥同样只在 release 环境里，再加一道挡的是同一件事。
 - Linux 的 deb 本身不另签：dpkg 装包时不看包内签名，签了也没人核；更新这条路由上面的清单签名挡住，客户第一次从教程站下载的 deb 和 Windows 安装包一样，没有发布者签名可核。客户端认不认签名由 `update-package-signature.ts` 的 `shouldVerifyUpdateSignature` 决定。
 - 状态文件 `service-status.json` 里的撤回名单、分批放量、最低版本（连同 `updatedAt`）也用这把钥匙签（D85，2026-11-20 起）：撤回名单能让客户端「退回」旧版，拿到 R2 上传密钥的人不用私钥就能把当前版本写进去、再换上一份真签过名的旧清单。写这份文件的三处（`service-status`、`rollback-release`、`publish` 作业写分批放量那一步）上传前都签，0.2.25 起的客户端验不过就当这几项没读到，细节见 `docs/SERVICE-STATUS.md`「发布者签名」。
-- 回退（`rollback-release`）时，Windows 和 Linux 的备份清单本来就带签名的只验签；加签名之前发的老版本备份没有签名，要和 GitHub Release 上同版本的安装包（`*Setup.exe` / `*.deb`）逐字节对上才补签。Linux 从第一次对外发起就带签名，正常只走验签。GitHub Release 上找不到那个安装包时原样退回并给一条黄色提示：老客户端照样退得回去，认签名的新客户端停在被撤回的版本上。
+- 回退（`rollback-release`）时，Windows 和 Linux 的备份清单本来就带两个签名的只验签；加签名之前发的老版本备份没有签名，要和 GitHub Release 上同版本的安装包（`*Setup.exe` / `*.deb`）逐字节对上才补签两个。0.2.18～0.2.26 的星芒站备份只带 v1：v1 先验过，再同样对过 GitHub Release（那里只放星芒站那套，对上了也就证明是星芒站的包）才补上 `xm` 的分站签名，原来的 v1 一个字节不动。Linux 从第一次对外发起就带签名，正常只走验签。GitHub Release 上找不到那个安装包时原样退回并给一条黄色提示：老客户端照样退得回去，认签名（或认分站签名）的新客户端停在被撤回的版本上。历史站的备份从 0.2.27 起发布时就带两个签名，只验签、不补签。
 
 **生成密钥（只做一次，在产品所有者自己的电脑上做）。** 私钥绝不能出现在聊天、工单、邮件或仓库里。
 

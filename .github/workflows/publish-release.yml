@@ -1298,15 +1298,16 @@ jobs:
       # 检查照样认得出是同一批文件。脚本会先确认这把私钥对得上客户端内置的公钥。
       # macOS 不签：Squirrel.Mac 已经按钉住的发布证书验苹果签名，理由见脚本开头。
       # 两个站的 latest.yml 都签：两套包内置的是同一把公钥，历史站那套缺签名一样拒装。
+      # 每一项签两个：老格式的给 0.2.26 及更早的客户端，带站名的给 0.2.27 起的客户端（只认签着
+      # 自己那一站的）。两套包同版本、同文件名、同一把钥匙，--site 不能写反：写反了那一站的新客户端全体拒装。
       - name: Sign the Windows update manifest
         if: ${{ needs.windows-build.result == 'success' }}
         env:
           XINGMANG_UPDATE_SIGNING_KEY: ${{ secrets.XINGMANG_UPDATE_SIGNING_KEY }}
         run: |
           set -euo pipefail
-          for directory in release-artifacts release-artifacts-api; do
-            node scripts/update-manifest-signature.cjs sign --manifest "$directory/latest.yml"
-          done
+          node scripts/update-manifest-signature.cjs sign --manifest "release-artifacts/latest.yml" --site xm
+          node scripts/update-manifest-signature.cjs sign --manifest "release-artifacts-api/latest.yml" --site api
 
       # Linux 的两份清单同理：deb 由系统安装程序以 root 装，dpkg 自己不验签，清单又和 deb
       # 同放在 R2。客户端从第一次对外发的那一版起就缺签名拒装（bootstrap/updates.ts），所以
@@ -1318,9 +1319,10 @@ jobs:
           XINGMANG_UPDATE_SIGNING_KEY: ${{ secrets.XINGMANG_UPDATE_SIGNING_KEY }}
         run: |
           set -euo pipefail
+          # Linux 只出星芒站那套（历史站那套 Linux 暂不出包）。
           for manifest in latest-linux.yml latest-linux-arm64.yml; do
             [ -f "release-artifacts/$manifest" ] || continue
-            node scripts/update-manifest-signature.cjs sign --manifest "release-artifacts/$manifest"
+            node scripts/update-manifest-signature.cjs sign --manifest "release-artifacts/$manifest" --site xm
           done
 
       - name: List what is about to be published
@@ -1769,9 +1771,9 @@ jobs:
         run: |
           set -euo pipefail
           curl --fail --silent --show-error --max-time 60 --output "$RUNNER_TEMP/live-signed-latest.yml" "$PUBLIC_BASE/latest.yml"
-          node scripts/update-manifest-signature.cjs verify --manifest "$RUNNER_TEMP/live-signed-latest.yml"
+          node scripts/update-manifest-signature.cjs verify --manifest "$RUNNER_TEMP/live-signed-latest.yml" --site xm
           curl --fail --silent --show-error --max-time 60 --output "$RUNNER_TEMP/live-signed-api-latest.yml" "$API_PUBLIC_BASE/latest.yml"
-          node scripts/update-manifest-signature.cjs verify --manifest "$RUNNER_TEMP/live-signed-api-latest.yml"
+          node scripts/update-manifest-signature.cjs verify --manifest "$RUNNER_TEMP/live-signed-api-latest.yml" --site api
 
       - name: Re-verify the published macOS update feed end to end
         if: ${{ needs.macos-build.result == 'success' }}
@@ -1796,7 +1798,7 @@ jobs:
           set -euo pipefail
           for manifest in latest-linux.yml latest-linux-arm64.yml; do
             curl --fail --silent --show-error --max-time 60 --output "$RUNNER_TEMP/live-signed-$manifest" "$PUBLIC_BASE/$manifest"
-            node scripts/update-manifest-signature.cjs verify --manifest "$RUNNER_TEMP/live-signed-$manifest"
+            node scripts/update-manifest-signature.cjs verify --manifest "$RUNNER_TEMP/live-signed-$manifest" --site xm
           done
 
       - name: Tag the commit that shipped and create the GitHub Release

@@ -133,6 +133,8 @@ const upgradeSmokeFiles = new Set([
   'package-lock.json',
   'scripts/upgrade-smoke.cjs',
   'scripts/upgrade-smoke-support.cjs',
+  // 冒烟拿它给假更新源的清单签名：签法变了，旧版本和这份包还认不认得要真装一遍才知道。
+  'scripts/update-manifest-signature.cjs',
   '.github/workflows/upgrade-smoke.yml',
 ])
 
