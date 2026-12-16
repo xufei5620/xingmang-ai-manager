@@ -1923,6 +1923,53 @@ describe('codex-remote-service turns', () => {
     expect((await s.store.readSettings()).model).toBe('gpt-6.1-mini')
   })
 
+  // #2375 R5：改回「与电脑端相同」时读不出电脑上的型号，这一句沿用之前的并告诉手机，下一句再读，读到才算改回。
+  it('tells the phone and retries next turn when the computer model cannot be read after switching back', async () => {
+    const s = await setup({ now: () => Date.UTC(2026, 10, 11, 6, 0, 0), configRead: { result: { config: { model: 'gpt-6.2' } } } })
+    await s.service.setModel('gpt-6.3-sol')
+    const channel = await enabledAndPaired(s)
+    const codex = await prompted(s, channel)
+    async function nextTurn(count: number) {
+      codex.notify('turn/completed', { threadId: 'th-1', turn: { id: `tu-${count - 1}`, status: 'completed' } })
+      await vi.waitFor(async () => expect((await s.service.snapshot()).task).toBe('idle'))
+      channel.handlers?.onInbound(text(alice, `第 ${count} 句`))
+      await codex.requestedUntil('turn/start', count)
+      return codex.requests('turn/start')[count - 1].params
+    }
+    await s.service.setModel(null)
+    codex.configRead = { error: { code: -32603, message: 'failed to read configuration layers' } }
+    expect(await nextTurn(2)).not.toHaveProperty('model')
+    expect(channel.texts()).toContain('未能读取电脑端的默认模型，本轮沿用上一轮的模型，下次再尝试同步。')
+    expect(s.logs).toContain('remote.model-follow-unread')
+    codex.configRead = { result: { config: { model: 'gpt-6.2' } } }
+    expect(await nextTurn(3)).toMatchObject({ threadId: 'th-1', model: 'gpt-6.2' })
+    expect(await nextTurn(4)).not.toHaveProperty('model')
+    expect(channel.texts().filter((line) => line.startsWith('未能读取电脑端的默认模型'))).toHaveLength(1)
+    expect(codex.requests('thread/start')).toHaveLength(1)
+  })
+
+  // 读到了但电脑上没写型号（官方账号没设过）：没有可带的，跟以前一样不带、不提示，也不每句再读。
+  it('does not warn the phone when the computer config simply has no model', async () => {
+    const s = await setup({ now: () => Date.UTC(2026, 10, 11, 6, 0, 0), configRead: { result: { config: {} } } })
+    await s.service.setModel('gpt-6.3-sol')
+    const channel = await enabledAndPaired(s)
+    const codex = await prompted(s, channel)
+    async function nextTurn(count: number) {
+      codex.notify('turn/completed', { threadId: 'th-1', turn: { id: `tu-${count - 1}`, status: 'completed' } })
+      await vi.waitFor(async () => expect((await s.service.snapshot()).task).toBe('idle'))
+      channel.handlers?.onInbound(text(alice, `第 ${count} 句`))
+      await codex.requestedUntil('turn/start', count)
+      return codex.requests('turn/start')[count - 1].params
+    }
+    await s.service.setModel(null)
+    const readsBefore = codex.requests('config/read').length
+    expect(await nextTurn(2)).not.toHaveProperty('model')
+    expect(await nextTurn(3)).not.toHaveProperty('model')
+    expect(codex.requests('config/read')).toHaveLength(readsBefore + 1)
+    expect(channel.texts().some((line) => line.startsWith('未能读取电脑端的默认模型'))).toBe(false)
+    expect(s.logs).toContain('remote.model-follow-unset')
+  })
+
   // 权限两档：选了「只读」开对话就是只读；开着的对话中途换档，下一句的 turn/start 带上新沙箱，之后不再重复带。
   it('opens the thread with the chosen permission and switches an open thread on its next message', async () => {
     const s = await setup({ now: () => Date.UTC(2026, 10, 11, 6, 0, 0) })
