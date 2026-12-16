@@ -434,7 +434,7 @@ Playwright 的 `ElectronApplication.evaluate` 报这句（V8 原话 `Promise was
 
 - 根因（沿用 10-08，当时查过 V8 源码、在容器里复现过）：V8 15.1 及以前，调试口对「等这个 promise」只挂弱引用；主进程正在跑启动的 JS 时来一次垃圾回收，就把它收走了。函数体其实跑了，丢的只是回答。跟 Defender、跟「主进程卡死」都无关。
 - 两种扛法都在 `e2e/fixture-readiness.mjs`（12-01 对过代码）：`mainProcessCallInOwnTask` 另起一轮任务跑函数体，是根治，`realm-account-smoke`、`canvas-kernel-smoke`、`verify-app` 在用；`replayCollectedPromise` 是丢了重放，`electron-ci-smoke`、`onboarding-smoke`、`renderer-v2-native`、`renderer-v2-native-close-race` 在用。
-- 仓库现在的 Electron 45.4.1 带的是 V8 15.6（12-01 验：`ELECTRON_RUN_AS_NODE=1` 下读 `process.versions.v8`）。照当时的结论，15.2 起改成了强引用，这个红应该不会再有。**这一句是推测**，12-01 没有重新去撞它。再见到就不是老原因，重新查，不要加重放次数。
+- 仓库现在的 Electron 45.7.0 带的是 V8 15.6（`ELECTRON_RUN_AS_NODE=1` 下读 `process.versions.v8`；45.4.1 时 12-01 验过一次，升到 45.7.0 后 12-16 再验，还是 15.6）。照当时的结论，15.2 起改成了强引用，这个红应该不会再有。**这一句是推测**，12-01 没有重新去撞它。再见到就不是老原因，重新查，不要加重放次数。
 
 ### 红过一次、没查清的一条
 

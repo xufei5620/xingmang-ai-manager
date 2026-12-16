@@ -2,7 +2,7 @@
 // 去掉每个文件和目录的组写、其他人写。
 //
 // Electron 45.1.0's Linux zips stored their entries as 0666/0777 (43 and 44
-// shipped 0644/0755; 45.2.3 through 45.4.1 are back to 0644/0755, but nothing
+// shipped 0644/0755; 45.2.3 through 45.7.0 are back to 0644/0755, but nothing
 // upstream promises it stays that way), and electron-builder copies those modes
 // into linux-unpacked verbatim, umask or not. fpm packs that tree as it stands,
 // so dpkg would install /opt/xingmang-ai-manager writable by every local user:

@@ -205,7 +205,7 @@ CI 的 Windows（`windows-package`）和 Mac（`macos-test`）作业每个 PR �
 - 容器自己的环境里本来就设着代理变量（指向出网代理）。要一个「没有系统代理」的对照，起 Electron 时把 `https_proxy`、`HTTPS_PROXY`、`http_proxy`、`HTTP_PROXY`、`all_proxy`、`ALL_PROXY` 都去掉，这时四个地址都回 `DIRECT`（12-01 验）。
 - 结论两样一起看：`resolveProxy` 回的是什么，页面真加载出来没有。
 - 沿用 11-12、这次没重演的三条：`app` 就绪后马上 `setProxy({ mode: 'direct' })` 再问，偶尔还回 `PROXY …`，等 1 秒再设就稳；每种情形单独起一个 Electron，同一个进程里连着试曾经报 `ERR_FAILED` 后崩；要对比改之前的代码，把 `git show origin/main:<文件>` 临时写成 `electron/` 下另一个名字，照第 5 节的写法用 esbuild 打包，打完删掉。
-- 11-12 记的还有一条「容器的 `NODE_OPTIONS=--use-openssl-ca` Electron 不认，要去掉」。12-01 用 Electron 45.4.1 试，留着它也照常跑、没有报错，这一条现在对不上。
+- 11-12 记的还有一条「容器的 `NODE_OPTIONS=--use-openssl-ca` Electron 不认，要去掉」。12-01 用 Electron 45.4.1 试、12-16 用 45.7.0 再试，留着它也照常跑、没有报错，这一条现在对不上。
 
 ### 7.4 一份 config.toml Codex 读不读得了：装真 Codex 当裁判
 
