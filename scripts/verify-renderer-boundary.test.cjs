@@ -49,6 +49,8 @@ const valueImportable = [
   // 手机遥控的渠道表和状态快照类型，设置页那张卡按渠道摆；文件本身什么都不 import。
   'electron/codex-remote-channel',
   'electron/cli-model-defaults',
+  // 「设置冲突」那一句，主进程拦保存时抛、首页和引导照它显示，一个字不差（#2375 C3、G1）；文件本身什么都不 import。
+  'electron/configuration-conflict',
   // 工具配置文件是个链接时那句话的标志，主进程拼、错误框照它认出来配「配置文件是个链接」（#1100 第 2 条）。
   'electron/config-link-refusal',
   // 写工具配置没权限时主进程查出来的两种情况（设置文件夹归管理员、文件被设成只读），主进程拼、错误框照它认出来配整句（D15）；文件本身什么都不 import。

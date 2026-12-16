@@ -2,6 +2,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { configWriteBlockerMessage } from '../../../../electron/config-write-blocker'
 import { toolCertificateMessages } from '../../../../electron/network-failure'
+import { describeConfigurationConflict } from '../../../../electron/configuration-conflict'
 import { StartGuide, defaultGuideRoute, guideCanSkipConnect, isGuideToolRoute, resolveGuideInstallPhases, resolveGuideReadiness, guideFailureExits, guideInstallFailure, guideInstallExits, guideStepFailure, guideSupportAction, guideToolStatus, type GuideToolState, type StartGuideProps } from './StartGuide'
 
 const resumeKey = 'fixture-scope'
@@ -742,6 +743,40 @@ describe('guide routes that install nothing', () => {
     expect(html).toContain('无需安装，在「创作」中使用画布和视频')
     expect(html).toContain('data-testid="guide-route-create"')
     expect(render([guideTool()], { resumeKey: undefined, createAvailable: false })).not.toContain('guide-route-create')
+  })
+})
+
+// #2375 C3、G1：写着当前账号，可客户自己改过的设置跟它冲突。工具实际不走当前账号，这一步不算连好，
+// 说「设置冲突」那一句，不说「已用当前账号连好」。
+describe('guide connect step when the customer\'s own settings conflict', () => {
+  afterEach(() => { vi.unstubAllGlobals() })
+
+  it('does not count the tool as connected', () => {
+    expect(resolveGuideReadiness('claude', guideTool(), true).connected).toBe(true)
+    expect(resolveGuideReadiness('claude', guideTool({ configurationConflict: true }), true).connected).toBe(false)
+  })
+
+  it('says the settings conflict in the approved words instead of the connected card', () => {
+    stubResumedGuide('claude', 'connect')
+    const markup = render([guideTool({ configurationConflict: true })], { onSwitchAccount: async () => null, accountName: 'peaker' })
+    expect(markup).toContain('data-testid="guide-config-conflict"')
+    expect(markup).toContain(describeConfigurationConflict('Claude Code'))
+    expect(markup).toContain('<strong>设置冲突</strong>')
+    expect(markup).not.toContain('已用当前账号连好')
+    expect(markup).not.toContain('data-testid="guide-switch-account"')
+    expect(markup).toContain('data-testid="guide-connection-rescan"')
+    // 登录那一轮写不进去的原因就是同一句：不说两遍，也不给「重新同步」。
+    const failure = { text: describeConfigurationConflict('Claude Code'), retry: true }
+    const withFailure = render([guideTool({ configurationConflict: true, keySyncFailure: failure })], { onSwitchAccount: async () => null, onBootstrapRetry: async () => true })
+    expect(withFailure).not.toContain('data-testid="guide-key-sync-failure"')
+    expect(withFailure).not.toContain('data-testid="guide-key-sync-retry"')
+  })
+
+  it('puts the conflict ahead of a key changed outside the app', () => {
+    stubResumedGuide('grok', 'connect')
+    const markup = render([guideTool({ id: 'grok', source: 'unknown', keyState: 'changed', configurationConflict: true })], { onSwitchAccount: async () => null, accountName: 'peaker' })
+    expect(markup).toContain(describeConfigurationConflict('Grok CLI'))
+    expect(markup).not.toContain('data-testid="guide-foreign-key"')
   })
 })
 
