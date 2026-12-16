@@ -20,7 +20,17 @@ import {
 } from './antigravity-cli-installer'
 import { verifyDarwinAntigravityCli, type AntigravityCliDarwinProcess } from './antigravity-cli-macos'
 import { resolveAntigravityCliPlatform } from './antigravity-cli-release'
-import { clearAntigravityConfigFile, readAntigravityConfigFile, writeAntigravityConfigFile } from './antigravity-config-file'
+import {
+  clearAntigravityConfigFile,
+  isExternalAntigravityConfig,
+  readAntigravityConfigBlocks,
+  readAntigravityConfigFile,
+  readAntigravityGatewayBackup,
+  removeAntigravityGatewayBackup,
+  restoreAntigravityConfigBlocks,
+  writeAntigravityConfigFile,
+  writeAntigravityGatewayBackup,
+} from './antigravity-config-file'
 import type { InstallationQueueEntryOptions } from './installation-queue'
 import {
   buildAntigravityDesktopDebugArguments,
@@ -213,6 +223,17 @@ export interface AntigravityServiceDependencies {
   readSettingsFile?: typeof readAntigravityConfigFile
   writeSettingsFile?: typeof writeAntigravityConfigFile
   clearSettingsFile?: typeof clearAntigravityConfigFile
+  /**
+   * 客户自己接的别家网关换成星芒的之前，原来那两项存在哪（星芒自己的数据文件夹里，yoyo 12-15「外部网关备份」）。
+   * 缺省 = 不存，换掉就没了（旧行为）。
+   */
+  externalGatewayBackupPath?: string
+  /** 只给测试换掉：读设置文件里原样的那两项、放回去，读、存、删那份备份。 */
+  readSettingsBlocks?: typeof readAntigravityConfigBlocks
+  restoreSettingsBlocks?: typeof restoreAntigravityConfigBlocks
+  readGatewayBackup?: typeof readAntigravityGatewayBackup
+  writeGatewayBackup?: typeof writeAntigravityGatewayBackup
+  removeGatewayBackup?: typeof removeAntigravityGatewayBackup
   /** 只给测试换掉：以前的版本写在 Windows 用户环境变量里的那份，问在不在、读、撤，撤的通知没发完时补发。 */
   hasWindowsEnvironment?: typeof hasWindowsAntigravityEnvironment
   readWindowsEnvironment?: typeof readWindowsAntigravityEnvironment
@@ -268,6 +289,9 @@ const cliNotOfficialMessage = '已安装的 Antigravity 命令行不是 Google �
 // 两句同 Claude Desktop 卡上的切换（external-client-route-service.ts），只换了工具名和账号名。
 const switchedToOfficialMessage = '已切回官方账号。下次打开 Antigravity 时请使用您自己的 Google 账号登录；如 Antigravity 正在运行，请完全退出后重新打开。'
 const switchedToAccountMessage = '已改用当前账号。如 Antigravity 正在运行，请完全退出后重新打开以生效。'
+// 切回官方账号时把客户原来接的别家网关放回去了（yoyo 12-15「外部网关备份」）：Antigravity 这时用的是那个网关，
+// 不是 Google 账号，所以不说上面那句。
+const restoredExternalMessage = '已恢复 Antigravity 原来的外部配置。请完全退出命令行和桌面端后从系统重新打开。'
 // 切回官方账号的那一下和一次还没写完的写设置撞上了（打开、装好、后台跟各自签密钥要几秒）：客户刚选的算数，那一笔不写。
 const officialSelectedMessage = '已切回官方账号，本次未修改 Antigravity 的设置'
 const switchUnavailableMessage = '当前版本不支持切换 Antigravity 的账号'
@@ -656,7 +680,11 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
         let moved = false
         if (!officialSelected() && Object.keys(await readSettings()).length === 0) {
           const environment = legacyEnvironment(values)
-          if (environment) moved = await (deps.writeSettingsFile ?? writeAntigravityConfigFile)(environment, { homeDirectory: userHome, platform }) === 'written'
+          if (environment) {
+            // 设置文件里没有能用的网关，可能还留着客户的型号清单或停用的网关：同写设置，先存一份。
+            await backUpExternalSettings()
+            moved = await (deps.writeSettingsFile ?? writeAntigravityConfigFile)(environment, { homeDirectory: userHome, platform }) === 'written'
+          }
         }
         return { moved, outcome: await clearLegacySettings(values) }
       })
@@ -745,6 +773,7 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
       // 排队时客户切回了官方账号（打开、装好、后台跟各自要先签密钥）：他刚选的算数，这一笔不写。
       if (officialSelected()) throw new Error(officialSelectedMessage)
       options.assertBeforeWrite?.()
+      await backUpExternalSettings()
       const outcome = await (deps.writeSettingsFile ?? writeAntigravityConfigFile)(environment, { homeDirectory: userHome, platform })
       // 哪一步写的都记（安装、打开命令行、后台跟、打开桌面端）：开着的桌面端不重读这个文件，哪一次都拿不到（复查 A 第 3 轮）。
       if (outcome === 'written') noteWindowsSettingsWritten()
@@ -761,14 +790,56 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
    * 删不掉）时照样报错，可设置文件里星芒那份已经撤了，从程序坞、开始菜单打开的不会因为这一步没做而一直连着中转。
    * 以前反过来，旧的一撤不掉就直接报错，设置文件一次都没撤。
    */
-  async function clearManagedSettings(): Promise<AntigravityEnvironmentClearOutcome> {
-    const outcome = await deps.serializeSettingsWrite(async (): Promise<AntigravityEnvironmentClearOutcome> => {
-      const cleared = await (deps.clearSettingsFile ?? clearAntigravityConfigFile)({ homeDirectory: userHome, platform }, (values) => antigravityEnvironmentLine(values) !== null)
-      if (cleared === 'removed') noteWindowsSettingsWritten()
-      return cleared
+  async function clearManagedSettings(): Promise<{ outcome: AntigravityEnvironmentClearOutcome, restored: boolean }> {
+    const cleared = await deps.serializeSettingsWrite(async () => {
+      const outcome = await (deps.clearSettingsFile ?? clearAntigravityConfigFile)({ homeDirectory: userHome, platform }, isManagedSettings)
+      const restored = await restoreExternalSettings()
+      if (outcome === 'removed' || restored) noteWindowsSettingsWritten()
+      return { outcome, restored }
     })
     await retireLegacySettings()
-    return outcome
+    return cleared
+  }
+
+  function isManagedSettings(values: AntigravityEnvironmentValues): boolean {
+    return antigravityEnvironmentLine(values) !== null
+  }
+
+  /**
+   * 写星芒那份之前（已经在写设置那一队里面）：文件里现在是客户自己接的别家网关（或者停用的网关、只有型号清单），
+   * 原样存一份，切回官方账号时放回去（yoyo 12-15「外部网关备份」）。已经是星芒那份的、什么都没有的不存，以前存的照旧留着。
+   * 存不下就不写：宁可这次打开失败，也不把客户的配置盖掉没处找。没给备份放在哪（旧行为、测试）就不存。
+   */
+  async function backUpExternalSettings(): Promise<void> {
+    const backupPath = deps.externalGatewayBackupPath
+    if (!backupPath) return
+    const blocks = await (deps.readSettingsBlocks ?? readAntigravityConfigBlocks)({ homeDirectory: userHome, platform })
+    if (!isExternalAntigravityConfig(blocks, isManagedSettings)) return
+    await (deps.writeGatewayBackup ?? writeAntigravityGatewayBackup)(backupPath, blocks)
+    // 只记有哪两项，不记地址、不记密钥（I13）。
+    log('info', 'antigravity.settings.external-backed-up', '换成当前账号之前，已存下 Antigravity 原来的外部配置', { blocks: Object.keys(blocks) })
+  }
+
+  /**
+   * 星芒那份撤掉以后（同一队里）：存过客户原来的那两项，就放回去，然后删掉备份。客户在这期间自己又接了别的，
+   * 以他后来的为准，备份一样删掉（restoreAntigravityConfigBlocks 答 skipped）。放回去写不进就报错，备份留着，
+   * 切换算没做完（switchSource 退回原来选的），客户再点一次切回官方账号时再放。备份读不懂当没有。
+   */
+  async function restoreExternalSettings(): Promise<boolean> {
+    const backupPath = deps.externalGatewayBackupPath
+    if (!backupPath) return false
+    let blocks: Awaited<ReturnType<typeof readAntigravityGatewayBackup>>
+    try {
+      blocks = await (deps.readGatewayBackup ?? readAntigravityGatewayBackup)(backupPath)
+    } catch (error) {
+      log('warn', 'antigravity.settings.external-backup-unreadable', 'Antigravity 原来的外部配置备份读不出来，这次不放回', { error: errorText(error) })
+      return false
+    }
+    if (!blocks) return false
+    const result = await (deps.restoreSettingsBlocks ?? restoreAntigravityConfigBlocks)({ homeDirectory: userHome, platform }, blocks)
+    await (deps.removeGatewayBackup ?? removeAntigravityGatewayBackup)(backupPath)
+    log('info', 'antigravity.settings.external-restored', result === 'restored' ? '已放回 Antigravity 原来的外部配置' : '客户已另外接了别的，没放回原来的外部配置', { result })
+    return result === 'restored'
   }
 
   /** 签一把密钥、按当时的型号算出设置、写下去。地址只读一次，整次只用这一个（线路「自动」时可能半路换）。 */
@@ -914,9 +985,9 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
     // 先记下再撤：排着队的写设置（打开、装好、后台跟各自要先签密钥）轮到时看到的就是官方账号，不再写。
     await deps.saveAccountSource(target)
     if (target === 'official') {
-      let outcome: AntigravityEnvironmentClearOutcome
+      let cleared: { outcome: AntigravityEnvironmentClearOutcome, restored: boolean }
       try {
-        outcome = await clearManagedSettings()
+        cleared = await clearManagedSettings()
       } catch (error) {
         // 没撤干净（设置文件读不懂、写不进，以前那份撤不掉）：Antigravity 可能还连着中转，卡上不能写「官方账号」
         // （#2375 O2）。退回原来选的，卡片照实显示，客户看到报错再点一次。改用当前账号那一头不退：签不到照样算选好了，
@@ -924,8 +995,8 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
         if (previous !== target) await restoreAccountSource(previous)
         throw error
       }
-      log('info', 'antigravity.settings.official', 'Antigravity 已切回官方账号', { outcome })
-      return { status: await inspect(), message: switchedToOfficialMessage }
+      log('info', 'antigravity.settings.official', 'Antigravity 已切回官方账号', { ...cleared })
+      return { status: await inspect(), message: cleared.restored ? restoredExternalMessage : switchedToOfficialMessage }
     }
     const { outcome } = await configureNow(resolveKey)
     log('info', 'antigravity.settings.account', 'Antigravity 已改用当前账号', { outcome })
@@ -1139,7 +1210,7 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
     let environment: AntigravityGatewayEnvironment | null = null
     let outcome: AntigravityEnvironmentWriteOutcome | AntigravityEnvironmentClearOutcome
     if (official) {
-      outcome = await clearManagedSettings()
+      outcome = (await clearManagedSettings()).outcome
     } else {
       const configured = await configureNow(resolveKey)
       environment = configured.environment

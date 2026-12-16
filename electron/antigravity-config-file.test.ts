@@ -4,18 +4,28 @@ import path from 'node:path'
 import fc from 'fast-check'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
+  antigravityConfigBlocks,
   antigravityConfigFilePath,
   antigravityConfigMalformedMessage,
   antigravityConfigGatewayValues,
   antigravityConfigLinkedMessage,
   buildAntigravityConfigBlocks,
   clearAntigravityConfigFile,
+  isExternalAntigravityConfig,
   parseAntigravityConfig,
+  parseAntigravityGatewayBackup,
   planAntigravityConfigClear,
+  planAntigravityConfigRestore,
   planAntigravityConfigWrite,
+  readAntigravityConfigBlocks,
   readAntigravityConfigFile,
+  readAntigravityGatewayBackup,
+  removeAntigravityGatewayBackup,
+  restoreAntigravityConfigBlocks,
   sameJsonValue,
+  serializeAntigravityGatewayBackup,
   writeAntigravityConfigFile,
+  writeAntigravityGatewayBackup,
 } from './antigravity-config-file'
 import { buildAntigravityGatewayEnvironment, type AntigravityEnvironmentValues } from './antigravity-gateway'
 
@@ -257,7 +267,7 @@ describe.runIf(process.platform !== 'win32')('the Antigravity config file on dis
     expect(fs.readdirSync(target)).toEqual([])
   })
 
-  it('says the folder points elsewhere when reading or clearing through a link, and keeps the original reason for the log', async () => {
+  it('says the folder points elsewhere when reading, clearing or putting the customer\'s gateway back through a link, and keeps the original reason for the log', async () => {
     const linkedHome = homeDirectory()
     const target = path.join(linkedHome, 'dotfiles-gemini')
     fs.mkdirSync(path.join(target, 'config'), { recursive: true })
@@ -267,6 +277,8 @@ describe.runIf(process.platform !== 'win32')('the Antigravity config file on dis
     for (const attempt of [
       () => readAntigravityConfigFile({ homeDirectory: linkedHome }),
       () => clearAntigravityConfigFile({ homeDirectory: linkedHome }, managed),
+      () => readAntigravityConfigBlocks({ homeDirectory: linkedHome }),
+      () => restoreAntigravityConfigBlocks({ homeDirectory: linkedHome }, { gateway: { url: 'https://gateway.example.test' } }),
     ]) {
       const rejection = attempt()
       await expect(rejection).rejects.toThrow(antigravityConfigLinkedMessage)
@@ -288,6 +300,68 @@ describe.runIf(process.platform !== 'win32')('the Antigravity config file on dis
     await expect(writeAntigravityConfigFile({ ...environment, AGY_LLM_GATEWAY_MODELS: '' }, { homeDirectory: home }))
       .rejects.toThrow('Antigravity 的连接设置不完整，未作任何修改')
     expect(fs.readdirSync(home)).toEqual([])
+  })
+})
+
+describe('a gateway the customer set up themselves', () => {
+  const theirs = { gateway: { url: 'https://gateway.example.com', apiKey: 'mine', wireProtocol: 'genai', customHeaders: { a: 'b' } }, models: { list: [{ modelId: 'm' }] } }
+
+  it('takes the two blocks as they are, and only those that are there', () => {
+    expect(antigravityConfigBlocks({ ...desktopOwn, ...theirs })).toEqual(theirs)
+    expect(antigravityConfigBlocks({ ...desktopOwn, models: theirs.models })).toEqual({ models: theirs.models })
+    expect(antigravityConfigBlocks(desktopOwn)).toEqual({})
+    expect(antigravityConfigBlocks(null)).toEqual({})
+  })
+
+  it('counts as someone else\'s anything in the two blocks that is not the app\'s own gateway', () => {
+    expect(isExternalAntigravityConfig(theirs, managed)).toBe(true)
+    expect(isExternalAntigravityConfig({ models: theirs.models }, managed)).toBe(true)
+    expect(isExternalAntigravityConfig({ gateway: { ...buildAntigravityConfigBlocks(environment).gateway, enabled: false } }, managed)).toBe(true)
+    expect(isExternalAntigravityConfig(buildAntigravityConfigBlocks(environment), managed)).toBe(false)
+    expect(isExternalAntigravityConfig({}, managed)).toBe(false)
+  })
+
+  it('puts the blocks back only into a file that has neither of them now, keeping everything else', () => {
+    expect(JSON.parse(planAntigravityConfigRestore(JSON.stringify(desktopOwn), theirs) ?? '')).toEqual({ ...desktopOwn, ...theirs })
+    expect(JSON.parse(planAntigravityConfigRestore(null, { models: theirs.models }) ?? '')).toEqual({ models: theirs.models })
+    expect(planAntigravityConfigRestore(JSON.stringify({ ...desktopOwn, models: { list: [] } }), theirs)).toBeNull()
+    expect(planAntigravityConfigRestore(JSON.stringify(buildAntigravityConfigBlocks(environment)), theirs)).toBeNull()
+  })
+
+  it('reads back only a backup it wrote, and nothing it does not recognise', () => {
+    expect(parseAntigravityGatewayBackup(serializeAntigravityGatewayBackup(theirs))).toEqual(theirs)
+    expect(parseAntigravityGatewayBackup(null)).toBeNull()
+    for (const content of ['', 'not json', '{}', JSON.stringify(theirs), JSON.stringify({ version: 2, kind: 'xingmang-antigravity-external-gateway', blocks: theirs }), JSON.stringify({ version: 1, kind: 'xingmang-antigravity-external-gateway', blocks: {} })]) {
+      expect(parseAntigravityGatewayBackup(content)).toBeNull()
+    }
+    // The file itself does not look like Antigravity's settings.
+    expect(Object.keys(JSON.parse(serializeAntigravityGatewayBackup(theirs)))).not.toContain('gateway')
+  })
+})
+
+describe.runIf(process.platform !== 'win32')('the gateway backup on disk', () => {
+  const theirs = { gateway: { url: 'https://gateway.example.com', apiKey: 'mine', wireProtocol: 'genai' } }
+
+  it('writes the backup for the user alone, reads it back and removes it', async () => {
+    const backupPath = path.join(homeDirectory(), 'data', 'antigravity-external-gateway.json')
+    await expect(readAntigravityGatewayBackup(backupPath)).resolves.toBeNull()
+    await writeAntigravityGatewayBackup(backupPath, theirs)
+    expect(fs.statSync(backupPath).mode & 0o777).toBe(0o600)
+    await expect(readAntigravityGatewayBackup(backupPath)).resolves.toEqual(theirs)
+    await removeAntigravityGatewayBackup(backupPath)
+    expect(fs.existsSync(backupPath)).toBe(false)
+    await expect(removeAntigravityGatewayBackup(backupPath)).resolves.toBeUndefined()
+  })
+
+  it('puts the blocks back into the config file and reads them as they are', async () => {
+    const home = homeDirectory()
+    const configPath = antigravityConfigFilePath(home, process.platform)
+    fs.mkdirSync(path.dirname(configPath), { recursive: true })
+    fs.writeFileSync(configPath, JSON.stringify(desktopOwn))
+    await expect(restoreAntigravityConfigBlocks({ homeDirectory: home }, theirs)).resolves.toBe('restored')
+    await expect(readAntigravityConfigBlocks({ homeDirectory: home })).resolves.toEqual(theirs)
+    expect(JSON.parse(fs.readFileSync(configPath, 'utf8'))).toEqual({ ...desktopOwn, ...theirs })
+    await expect(restoreAntigravityConfigBlocks({ homeDirectory: home }, theirs)).resolves.toBe('skipped')
   })
 })
 
@@ -313,6 +387,23 @@ describe('antigravity-config-file with random inputs', () => {
       const cleared = planAntigravityConfigClear(JSON.stringify(next), managed)
       expect(cleared).not.toBeNull()
       expect(JSON.parse(cleared ?? '')).toEqual(JSON.parse(JSON.stringify(others)))
+    }))
+  })
+
+  it('gets back exactly what the customer had after taking it over, clearing its own and putting theirs back', () => {
+    fc.assert(fc.property(otherKeys, fc.option(jsonValue), fc.option(jsonValue), (others, gateway, models) => {
+      const current: Record<string, unknown> = { ...others }
+      if (gateway !== null) current.gateway = gateway
+      if (models !== null) current.models = models
+      const file = JSON.stringify(current)
+      const before: Record<string, unknown> = JSON.parse(file)
+      const kept = antigravityConfigBlocks(before)
+      const backup = parseAntigravityGatewayBackup(serializeAntigravityGatewayBackup(kept))
+      const written = planAntigravityConfigWrite(file, environment) ?? file
+      const cleared = planAntigravityConfigClear(written, managed) ?? written
+      if (!isExternalAntigravityConfig(kept, managed)) return
+      expect(backup).toEqual(kept)
+      expect(JSON.parse(planAntigravityConfigRestore(cleared, backup ?? {}) ?? '')).toEqual(before)
     }))
   })
 })
