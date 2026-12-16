@@ -12,7 +12,7 @@
 > **0.2.9 及更早的版本在 [`docs/archive/CHANGELOG-0.1-0.2.9.md`](docs/archive/CHANGELOG-0.1-0.2.9.md)**：
 > 2026-10-27 挪出去的，这份文件当时超过 1MB，GitHub 网页上打开很慢。
 
-## 0.2.27 - 2026-12-06
+## 0.2.27 - 2026-12-16
 
 - Antigravity 的连接设置改写进它自己的设置文件 `~/.gemini/config/config.json`（Windows `%USERPROFILE%\.gemini\config\config.json`）顶层的
   `gateway`、`models` 两项（新文件 `electron/antigravity-config-file.ts`），不再写 Windows 用户环境变量、不再写 Mac 产品目录里的 `gateway.sh` /
@@ -136,8 +136,6 @@
   `sync-manager-release-cos.cjs` 加 `--site xm|api`（缺省 xm，星芒站那份一点不变）：历史站那份不收 Linux，两份清单互不收
   对方目录里的文件；`cos-sync-utils.cjs` 的可覆盖指针加上这一份。手动导入只认 GitHub 发布页，所以只补星芒站那份。
   教程站那边读这一份的改动在教程仓库另一个 PR 里。
-- Electron 这版停在 45.4.1 没升：定版（2026-12-06）时比它新的 45.5.0 是 11-24 出的、还不满两周，45.6.0 / 45.6.1 是 12-02、12-03 出的；
-  定版后只进修复，换内核要两边真机重过一遍，照 0.2.24 的做法留到下一版开头先升。发版若拖过 12-09（北京），45.5.0 就满两周，这一句即是记录。
 - `useVideoStudio.ts`：`stopGenerating` 复用 `canceled` 里已有的那次取消，不再对同一请求重复调 `bridge.cancelAiVideo`。主进程第一次取消时已把请求中止，第二次一律回 `canceled: false`，旧代码据此记成 `'finished'` 并覆盖第一次的 `'billed'`，生成请求的报错晚一拍回来时就把已扣费的片段标成失败、不再接回，客户再点生成会重复扣费（0.2.27 外部审查核实第 3 条，接手 #2267）。
 - 同一文件：取消在途时新增 `stopping` 态，「停止生成」按钮在这段时间置灰；回写状态前用 `owner.capture()` 判一次组件还在。`submitShot` 沿用旧请求号重新提交时同时清掉它的取消记录，与 `billed` 对称。
 - `page-fixture.tsx` / `browser-check.mjs`：夹具可以压住取消的应答或把生成的报错压到取消应答之后，新增一条浏览器回归，覆盖「取消在途时连点」和「取消已回、生成报错未回时再点」两种时序；这条在旧代码上会红。
@@ -317,6 +315,848 @@
   一路经 `canvas-project-asset-manager.ts`、`bootstrap/ai-services.ts` 传到 `downloadRemoteImage`，不再按 2、5、10、20 秒自动再要。
   出图那一轮已经这样等过一遍，客户再点时还回 404 多半是链接过期了，原来要对着转圈白等 37 秒以上才报「已过期」，中间停不下来。
   接手别的 AI 提的 #2264 后一半里这一处；它给下载加取消信号、给变清晰加 `cancelAll` 的那些没带：换账号本来就不等这两样，没有卡住的地方。
+- 本机保存的账号改成每一种账号各算各的，各自最多 16 个（`realm-account-vault.ts`）。两套包共用本机这一份账号库，
+  切换列表只列本套那一种（#2290）：以前两种合起来算 16 个，满了报「本机保存的账号已满」，占名额的另一种账号在列表里
+  看不到、照提示删不掉。读库时一种超过 16 个仍当读不出；合计上限随之是 32。0.2.27 以前的版本只认合计 16 个以内的库：
+  两种合起来存过 16 个以上的电脑回到旧版会要重新登录一次（库留 `.unreadable` 备份）。报错那句不改。
+  0.2.27 发版前复查第 2 块第 8 条。
+- Antigravity 命令行从星芒打开前，跟别的命令行工具一样先看文件夹：用户主目录、磁盘根目录、桌面这一类先弹现有的「该文件夹范围过大」，
+  选择器里刚答过「仍然打开」的那个不再问，客户最后没选文件夹就不打开（#2375 B05）。`ipc/handlers/launch.ts` 的 `registerLaunchHandlers`
+  返回 `confirmNewLaunchWorkspace` 交给 `ipc/handlers/antigravity.ts`；以前 Antigravity 不用掉选择器那次确认，紧接着在同一文件夹开别的工具会少问一次。
+- Windows 上装 Antigravity 命令行，程序核过签名放好以后，加进用户 PATH 这一步失败不再让整次安装算失败（B04，接手 #2375）：
+  以前这一步一抛，界面报安装失败，后面替它写设置也跳过了，其实程序已经在了；现在照样算装好、接着写设置，
+  星芒打开它本来就走完整路径。没加上的原因只进运行日志（`antigravity.cli.user-path-failed`），没加新字；
+  客户自己开的终端里敲 `agy` 可能找不到，要不要在界面上另说一句，等定了字再做。
+  `antigravity-cli-installer.ts` 的 `userPath` 多一个 `'failed'`，新加可选 `onUserPathFailed`。
+- Windows 打开 Antigravity 桌面端不再等补发的系统通知（0.2.27 发版前复查第 3 块 A7）：升级后第一次打开时，撤 0.2.25/0.2.26
+  写的用户环境变量那声通知被时限掐断、在后台补发，`openDesktopOnWindows` 以前要等它发完（最长两分钟）才起。设置是直接交给
+  星芒起的那一份的，不靠这声通知，现在照常起。补发完记改写时刻时，补发期间星芒自己起过的，记到那次起之前为止
+  （`noteWindowsSettingsAnnounced`），下次点「打开」不会把它当成旧的、请客户关掉；那之前从开始菜单打开的照旧请关。
+- Antigravity 设置文件里是客户自己接的别家网关（或停用的网关、只有型号清单）时，写当前账号那份之前把原样的 `gateway`、`models`
+  存进星芒数据文件夹的 `antigravity-external-gateway.json`（只有本人能读）；切回官方账号撤掉星芒那份以后放回去、删掉备份，
+  客户这期间另接了别的以他后来的为准；放不回去算切换没做完，备份留着下次再放。存不下备份就不写（0.2.27 发版前复查 A3、#2375 O1，
+  yoyo「外部网关备份」；GPT 那套「先不动、卡片写已保留外部配置」不收）。
+- Antigravity 的内置生图在 0.2.27 照旧走当前账号（yoyo 2026-12-10 选「接上生图」）：Gemini 分组列出 `gemini-3.1-flash-image`、`gemini-3-pro-image` 或 `gemini-2.5-flash-image` 时，`antigravity-gateway.ts` 的 `buildAntigravityModelMenu` 按这个先后挑第一个，放在型号清单最后（`antigravityImageModels`）。走网关时内置生图（image-generator 子代理调 generate_image）只从清单里找它认得的生图型号，清单里没有就报「no image generation models available」、请求都不发。0.2.25、0.2.26 把分组全部型号写进菜单，分组有 `gemini-3.1-flash-image` 就能生图；#2288 把菜单改成官方四行后它没了，不补的话 0.2.27 一升级内置生图就坏。2026-12-10 GitHub 临时机器对本机假接口实测（agy 1.5.27，run 48482605606、48484152854、48492764772）：清单里有这三个之一，它就用同一把密钥发 `POST <地址>/v1beta/models/<型号>:generateContent`（非流式，只带提示词和 `imageConfig.aspectRatio`），图存进对话目录，这三个也不进聊天的模型菜单；旧版那四个环境变量的写法同样能生图；`nano-banana-pro-preview`、`gemini-nano-banana-2.1`、`gemini-nano-banana-3`、`nano-banana-3` 它不拿来生图，还会多出一行聊天型号，所以不收。中转原生接口原样转 `imageConfig`（new-api 源码 `relay/channel/gemini/adaptor.go`）。桌面端 2.39.0 里认的是同一串名字（只搜了字符串），没演过。
+- Antigravity 装好以后写设置那一步，签好密钥、真要写之前换了账号，上一个账号的那把不再写进设置文件，装好的卡片照「账号刚刚切换，请重试」
+  说；客户重试时按新账号签、写（#2375 B01）。同后台跟账号那一步一样，写前核对账号（`assertBeforeWrite`）。
+- Antigravity 用的那把（Gemini 分组）缓存里还能用时，也隔一阵问一次服务端分组（#2375 S4）：规矩照命令行三家
+  （历史账号每次问、星芒账号一天一次、没问成十分钟后再问，订阅、分组对照、出厂名明说的才换，换组照抄旧那把的限制）。
+  新那把列得出型号才换上；问不到、签不出、新组没型号都接着用旧那把。以前缓存那把能列型号就一直用，客户买了订阅、
+  改了分组对照也不换。原来钉住「不问分组」的用例改成「一天最多问一次」。
+- Antigravity「切回官方账号」先撤设置文件里星芒写的那份，再撤 0.2.25/0.2.26 留在 Windows 用户环境变量、Mac gateway.sh 里的旧值；
+  旧值撤不掉照样报错，但设置文件已经不再指向中转（0.2.27 发版前复查 A1）。撤不干净时把客户原来选的账号来源记回去，
+  卡片不再显示「官方账号」（#2375 O2）。`electron/antigravity-service.ts` 的 `clearManagedSettings`、`switchSource`。
+- Antigravity 设置文件 `~/.gemini/config/config.json` 是空文件（或只有空白、只有 BOM）时 `parseAntigravityConfig` 当没有文件，
+  照常写入；读得出但不是 JSON 对象的报「Antigravity 的设置文件格式有误…」；Windows 读旧版写在用户环境变量里的那份失败报
+  「无法读取 Antigravity 以前的设置…」，跟设置文件分开（0.2.27 发版前复查 A2，yoyo「反重力设置提示」）。原来钉住「空文件报错」的用例一并改。
+- Antigravity 设置文件路上有链接（多半是同步配置的工具把 `~/.gemini` 换成了链接）时照 I8 照旧不读不写，
+  报错换成「Antigravity 的设置文件夹指向了其他位置…」，safe-local-data 的原话挂在 cause 上进日志；C 盘搬家认可的联接先换成实际位置再看
+  （`antigravity-config-file.ts` 的 `refusingLinks`，0.2.27 发版前复查 A6，yoyo「反重力链接提示」）。
+- 星芒改 Antigravity 设置文件时，以前是整份解析再整份 `JSON.stringify` 写回：客户或 Antigravity 自己写进去的别的键里，
+  超出双精度的大整数、`1.0` 这类写法会被改掉（大数丢精度），键的排版也全换成星芒那套（0.2.27 发版前复查 A5，#2375 也提过）。
+  现在只在原文里换 `gateway`、`models` 两项那一段，别的键一个字节不动；原来没有这两项的接在最后，用原文里键之间的分隔和缩进；
+  撤掉时连前面那个逗号一起拿掉，写进去再撤掉得回原文。原文读不出顶层结构（同一个键出现两次、末尾有多余的字）时照旧整份重写。
+  开头的 BOM 照旧不留。`antigravity-config-file.ts` 的 `replaceConfigBlocks`。
+  还没管的：「外部网关备份」那份存的是解析过的 `gateway`、`models`，放回去时这两项里的大数照旧可能变样（客户自己的网关
+  这两项里一般没有大数）。没有新字。
+- 星芒改 Antigravity 设置文件（写当前账号那份、切回官方时撤掉、放回客户原来的外部配置）时，读出来、算好、写下去之间，开着的
+  Antigravity 可能自己存了一次这个文件，以前照先前读到的那份整份换名，就把它刚存的（`sidecars`、`userSettings` 这些）冲掉了
+  （0.2.27 发版前复查 A4，#2375 也提过）。现在新内容落到旁边以后、换名之前再同步读一遍：跟算的时候不一样就这次不换，照最新的
+  重算再写，最多三次，第三次不再比（它一直在存，等下去没有头，跟以前一样）。`antigravity-config-file.ts` 的 `rewriteConfigText`；
+  为此 `safe-local-data.ts` 的原子写多一个可选的 `beforeReplace`（每次换名前问一次调用方，抛错就不换、临时文件删掉），缺省跟以前一样。
+  没有新字。
+- 依赖安全审计（`audit:production`、`audit:ci`）因 GHSA-rfgr-cjwv-66j6（node-semver 范围解析 ReDoS，中等，
+  `>=7.0.0 <7.8.6` 与 `<5.7.3`）变红：electron-updater 6.8.9 和 app-builder-lib 26.15.3 都钉 `semver ~7.7.3`，
+  7.7.x 没有修好的版本，`package.json` 的 overrides 加 `"semver@~7.7.3": "7.8.6"`；根目录 7.8.5 和
+  tiny-async-pool 底下的 5.7.2 在原范围内升到 7.8.6、5.7.3。没走 `npm audit fix --force`（会把 electron-updater
+  降到 6.6.8），放行表照旧是空的。7.7.4 到 7.8.6 只改了范围解析、`inc` 和命令行，electron-updater 用的
+  `parse`、`gt`、`lt`、`eq`、`valid`、`prerelease`、`rcompare` 代码没变；锁文件里每一条依赖范围拿新旧两版逐个
+  对已装版本判一遍，3.3 万次判断 0 差别。
+- 发版前复查 R27-14（yoyo 12-15 回「账号的头像」）：头像没有用户名时，读屏软件念的那句从「星芒账号的头像」改成
+  「账号的头像」，两套包共用这一句、不写站名。眼睛看不到。`LocalAvatar.tsx`，用例 `LocalAvatar.test.tsx`。
+- Codex 桌面端和命令行共用一份配置：设置页拿到的已装工具名单在装了桌面端时补上 `codex`（已有就不重复），「全部工具」只备份一次 Codex。
+  接手 #2375（GPT）B10，main 上新加的浏览器用例（只装桌面端）红，改后绿；Claude、Codex 都装的那条照旧绿。
+- 给客户看的那句并进 `fix-v2-request-guards-and-dialog-busy.md` 的「## 用户」（0.2.27 更新说明超 60 句，yoyo 2026-12-14 回「说明并句照办」）。
+- 账号密钥那一轮判断「是不是被网络拦住」时不再算没装的工具（S2，接手 #2375）：以前没装的 Grok 因分组等原因签不下 Key，
+  会让已装 Codex 的断网失败等不来联网补写；没装的那家断网失败、已装的都写好了，也会白白再补一轮。
+  `account-bootstrap.ts` 的 failureSignals 跟 warnings 一样按 not-installed 过滤；原「非网络原因同行」那条用例的 Codex 改成已装（它要钉的是已装工具的非网络失败）。
+- 存储桶临时地址（yoyo 2026-12-13「桶那边也要有凭证」，桶上锁的准备）：下桶里的安装包前，新模块 `electron/desktop-bucket-ticket.ts` 拿当前登录的凭证向教程站上的小服务要这个文件的临时签名地址（星芒站那套包问 `docs-new.solov.cc/api/bucket-ticket`，历史站那套问 `docs-sub.solov.cc/api/bucket-ticket`，约定在项目文件「存储桶上锁/临时地址服务约定.md」）。服务回 401 / 402（没认出登录、余额为 $0）时这次不走桶；服务还没上线（404、503、连不上、超时）时照旧用公开地址、5 分钟内不再问，所以不用等服务和锁桶。`desktop-package-bucket.ts` 多了 `setDesktopBucketObjectSigner` 和 `validateSignedDesktopBucketUrl`（临时地址只认桶 origin + 原 key + 签名查询串），下载途中桶回 403 就重新要，一次最多 2 次；`.json` 清单照旧匿名读。
+- 凭证只在主进程里借：`realm-account-service.ts` 新增 `withServiceAuthorization`（借的途中换了账号、退出了，结果不算数），星芒账号走 `new-api-client.ts` 同名方法（对方说凭证不对先续一次再问，不会因此退出登录），历史账号借 `bootstrap/accounts.ts` 里那份访问令牌、要续时让它自己的查询去续（`sub2api-relay-backend.ts` 没改）。没加 IPC 通道，凭证不过渲染进程、不进日志，只发上面两个写死的地址，拒绝重定向。
+- 存储桶临时地址的有效期按临时地址服务回答里的时间（`Date` 头）核，再折成本机的钟记下（`desktop-bucket-ticket.ts`）。
+  #2374 拿本机的钟比：电脑的钟快过 6 小时（时区手调、主板电池没电）时每一把都当「有效期不对」，改用公开地址，桶上锁以后
+  这些客户就永远下不动；快 5.5～6 小时的每次下载都重新要一把。服务回答没带 `Date` 时照旧按本机的钟。新加三条用例，改之前红。
+  0.2.27 发版前复查第 2 块。
+- 插件页替各家命令行工具跑的命令（列连接、插件和插件市场，装卸插件和连接，加插件市场，登录连接，查连接状态）
+  改排进安装队列（I11，0.2.27 复查 C4-41）。以前首页正在更新、卸载、清理某个工具时，插件页照样起这个工具的命令：
+  Windows 上程序文件开着就换不掉，更新可能失败，命令也可能从换了一半的目录起。现在 `provider-extensions.ts`、
+  `codex-extensions.ts` 起命令的那一处都先经 `SystemService.enqueueExtensionCommand` 排队，每条命令一项
+  （`extension:<工具>:<序号>`，序号保证两条不同的命令不被队列合并）。分道表新登记 `program:<工具>`：
+  装、卸、清理这个工具时独占，插件页的命令只是在用，几条可以同时跑，也不挡首页打开它；它们照样跟运行环境的
+  安装错开（shared `runtime`）。读配置文件、复制技能文件夹这些不跑命令的不排。Codex 登录连接排队时点取消
+  直接出队，按取消处理。
+- 点了「取消」、主进程收下了，安装却照样做完了（取消落在不再中断的那一段之前一点点）：以前先提示「已取消安装…，未残留文件」，
+  接着又替这次安装同步密钥、写进配置。现在等这次安装真结束了再说：装完了就照实提示「… 已安装」、只重新检测、不替它配账号；
+  真停下来了才说已取消（接手 #2375 的 A01）。主进程那边收下取消的时间窗没动。
+- 创作页「添加到画布」上一项还没做完时再点一项，提示「上一项正在添加到画布，请稍候再试。」（`CreatePage.tsx` 的 `addMediaToCanvas`），
+  上一项照常做完。以前直接不接、什么反应都没有，像是坏了。只加这一句提示，入画布在主进程怎么读文件没动。
+  发版前复查第 4 块 C4-31，yoyo 12-14 回「这些都要放进0.2.27」。
+- 同步画布内核 kernel-v0.1.28（xingmang-canvas #71、#72、#73、#74），创作界面走查第 2、5、7、3 条（yoyo 2026-12-11 回「走查五件全做」）：「顶栏一行」顶栏带字的按钮加 `canvas-labeled-command`，宽窗口图标加字、默认 1360 窗口只字、1180 以下只图标，室外创作换 Trees 图标；「空画布引导」非网页版的空画布加标题和说明；「输入行改字」`composerReferenceSummary` 一张参考图都没有时写「已连接的输入」；「画布用词书面」运行前检查、运行进度、项目中心、搜索空结果的字照走查清单的对照表改。带上三个新用例（`editor/canvas-toolbar-labels.test.ts`、`editor/canvas-empty-guide.test.ts`、`nodes/composer-reference-summary.test.ts`）。主进程和模块地图里提到画布「价格未知」的注释跟着改成「价格暂未获取」。桌面 `e2e/canvas-kernel-smoke.mjs` 只认没改的字，不用改。
+- 同步画布内核 kernel-v0.1.39（xingmang-canvas #78～#87，#83 只动那边的桌面构建副本），0.2.27 发版前复查第 4 块画布那几件（yoyo 12-14 回「第四块字全按推荐」「前面节点书面」「这些都要放进0.2.27」）：
+  - C4-01 工坊「保存原片」时长核对放到半帧，生成的视频不再被拦成「时间槽与原片时长不同」（`timeline/local-export-adapter.ts`）。
+  - C4-02「分镜模板」第 2～4 镜接上一镜画面的连线排在本镜画面之前；只收一张图的视频模型不连上一镜；时长低于模型最短时按模型最短整数秒（`timeline/director-storyboard.ts`）。
+  - C4-23 时间轴帧率写「每秒 N 帧」，不再显示 fps（`TimelineDock.tsx`、`TimelineInspector.tsx`）。
+  - C4-21 分镜模板配乐轨写明「配乐占位：…（未选音频）」（`CanvasTimelineDockHost.tsx`）。
+  - C4-11 工坊不能合成时按钮一律叫「保存原片」，存不了置灰并写明原因（`TimelineDock.tsx`、`workshop-readiness`）。
+  - C4-22 运行前检查几句改书面说法、不写「上游」：「已修改的 N 个节点及其前面所需的节点」「选中的 N 个节点及其前面所需的节点」「前面连接的节点已跳过，此节点随之跳过」「生成节点缺少提示词，请填写提示词或连接文字节点」「此节点的视频生成方式与当前来源不一致，请重新检查」「正在计算预计费用」（`run-preflight.ts`、`run-quote.ts`）。
+  - C4-09 关画布确认框：「停止本地任务不会取消已提交的视频，服务端仍会生成并扣费。已提交的视频会自动取回，存入本项目素材库。」（`CanvasCloseDialog.tsx`；「自动取回」由桌面 #2415 兑现，已合）。
+  - C4-33 一句话创意不足四句时，补位描述只进画面提示词，不当字幕（`director-storyboard.ts`）。
+  - C4-28 宿主推 `run-download-held` 时，停止的节点也放「重新下载」（`App.tsx` 的 `offerHeldImageDownload`、`runtime/download-recovery.ts`）；桌面主进程那半在 #2421。
+- 同步画布内核 kernel-v0.1.42（xingmang-canvas #88～#90），0.2.27 发版前复查第 4 块剩下的画布三件（yoyo 12-15 回「全部按照推荐」「都分开做」），都不改字：
+  - C4-19 工坊属性栏的序列名称、音频名称、字幕正文先存草稿，失焦或回车才交给时间轴：空格能打、能删空再写（删空了退回原名），改一次只占一步撤销；交回来没变的不入历史、不丢「最近导出」；关窗请求先让时间轴里的输入框失焦，刚敲的名字照样存下（`TimelineInspector.tsx` 的 `DraftTextField`、`timeline-store.ts`、`App.tsx`）。
+  - C4-34 分镜模板面板不再压住时间轴工具栏右边那排按钮（缩放、分镜模板开关、全屏、保存原片）：共屏时放在时间轴上方，上方不足 240px 或全屏时从工具栏下方开始（`timeline-dock-types.ts` 的 `resolveDirectorPanelInset`、`TimelineDock.tsx`、`AiDirectorBar.tsx`）。
+  - C4-35 图层合并确认的「变化像素」、调色直方图的「N 个采样像素」按中文格式写；新加 `locale-formatting.test.ts` 扫内核里不带语言的数字、日期格式。
+- 同步画布内核 kernel-v0.1.43（xingmang-canvas #91），0.2.27 发版前复查 J-3 画布那一半和补的两句：没开项目时左上角
+  「星芒无限画布」改成「星芒创作工坊」，跟桌面 #2482 统一的名字一样（yoyo 12-15 回「创作工坊」）；换号、退出时顶上那句
+  去掉站名：「账号已退出，画布状态已清空。」「账号已切换，画布已重新加载；未保存编辑未保留。」（yoyo 同日回「画布两句去站名」）。
+  内核新用例 `canvas-v2/src/editor/workshop-name.test.ts` 跟着进来。
+- 画布内核同步到 kernel-v0.1.21（xingmang-canvas #66）：`ProjectCenter.tsx`、`MediaPreview.tsx`、`AssetTray.tsx`（两处）、`RunResultCollectionDialog.tsx` 的 `toLocaleString()` 带上 `'zh-CN', { hour12: false }`，跟运行历史 `RunInspector.runDateTime` 一个格式；中文系统上看不出变化，英文系统原来显示美式日期和上午下午。带上用例 `canvas-v2/src/components/ProjectCenter.date.test.ts`（英文环境的旧代码上红）。创作界面走查第 9 条。
+- 给客户看的那句并进 `canvas-create-ui-review.md` 的「## 用户」（0.2.27 更新说明超 60 句，yoyo 2026-12-14 回「说明并句照办」）。
+- 画布内核同步到 kernel-v0.1.22（xingmang-canvas #67）：`runtime/image-model-family.ts` 的 Gemini 出图规则在 `nano-banana` 前面放开可选的 `gemini-` 前缀，`gemini-nano-banana-3`、`gemini-nano-banana-2.1` 和不带前缀的 `nano-banana-3`、`nano-banana-2.1` 都按 Gemini 出图型号列；跟 `electron/ai-chat-protocol.ts`、画图技能的 `GEMINI_IMAGE_MODEL_PATTERN` 同一条。只出 1K 的规则不动。带上 `canvas-v2/src/models.image-families.test.ts` 的新名字表和 Gemini 分组下拉用例。
+- 给客户看的那句并进 `create-model-menu-vendor-icons.md` 的「## 用户」（0.2.27 更新说明超 60 句，yoyo 2026-12-14 回「说明并句照办」）。
+- 创作页「画布项目读取失败」点「重新读取」还是没读出来时，提示「画布项目仍无法读取，请稍后重试。」（`CreatePage.tsx`：
+  `useCanvasProjects` 多交一个 `read()`，把「没读出来」和「被更新的一次读顶掉」分开；`refresh()` 照旧只回清单或 null）。
+  以前再失败界面没有任何变化，像是没点上。换账号、切走以后回来的那次不报（`owner.capture()`）。
+  发版前复查第 4 块 C4-32，yoyo 12-14 回「这些都要放进0.2.27」。
+- 同步画布内核 kernel-v0.1.29（xingmang-canvas #75）：「画布用词书面」那张对照表漏掉的两句补上（yoyo 2026-12-12 回「画布两句书面」）。`runtime/run-preflight.ts` 的 `keptResultReason` 改成「已有上次结果且未修改，通常沿用上次结果，不会产生扣费；如与上次不一致将重新生成（会产生扣费）」；`warnings` 里联网搜索那句改成「其中 N 个文字节点需联网搜索，每个节点最多搜索一次，可能另行收取搜索费用，价格以所选来源为准。」后接「输入未变的节点沿用上次的搜索结果，不会重新联网」（只运行选中节点时是「选中的节点将重新搜索；之前的节点输入未变时沿用上次的搜索结果，不会重新联网」）。只改字。
+- 给客户看的那句并进 `canvas-create-ui-review.md` 的「## 用户」（0.2.27 更新说明超 60 句，yoyo 2026-12-14 回「说明并句照办」）。
+- 画布里点停止、关画布（关窗框选「停止本地任务并保存」）时，已经交给服务端、拿到任务号的视频不再等下次登录才取回：
+  `ai-video-service.ts` 新增 `finishDispatchedAfterStop`（只给画布那份开），停下的那一单另起一份按账号记的等待
+  （跟开机续查同一个键），等完存进付钱那个账号的本项目素材库，画布素材库跟着刷新；节点仍是「已取消」。换账号、退出照旧停下，
+  任务记录留着，下次登录 `resumeUser` 接着取回。`cancelSender` 加 `{ finishDispatched }`，只有关窗框选停止、窗口关掉两处给 true，切换账号那处不给。
+- 上次退出时还在跑的视频节点（`canvas-run-store.ts`），说明改成「应用上次退出时节点仍在运行，未自动重试付费操作。已提交的视频会在登录后自动取回，
+  存入本项目素材库，请先查看再决定是否重新运行。」，别的节点照旧。关窗框那句在画布仓库改，随内核同步进来。
+  发版前复查第 4 块 C4-09（yoyo 回「第四块字全按推荐」）。
+- 同步画布内核 kernel-v0.1.30（xingmang-canvas #77，接手 GPT 提的 #76；界面字 yoyo 2026-12-14 回「工坊接手改字」）：时间轴的序列算进自动保存（原来只比画布节点和连线，只在时间轴里剪不会存，界面照样显示已保存）；「导出成片」不再只把第一段视频原文件拷进作品库——有桌面编解码绑定时按时间轴合成 MP4，没有时只给单段未剪辑的视频「保存原片」，要合成的序列说明原因并指到创作页「视频」；序列满 16 条时套分镜模板先提示、不改工程；加按帧修剪、切开、滑移、缩略图和预览提示。界面字按清单换成正式说法（MB、每秒 N 帧，不显示编码名，出错提示去掉宿主、编码器、解码这类词），运行范围菜单里「调用模型可能计费」那行没加。
+- 桌面这边的编解码绑定（桌面构建把内核的 `timeline/composition-binding` 解析到用 Mediabunny 的实现，接法见 xingmang-canvas 的 `docs/canvas-timeline-export.md`）同一版里由 `workshop-export-compose.md` 那一条接上，桌面「导出成片」按时间轴合成。
+- `phase4-unified-creation-studio.md` 用户那句去掉「并可在画布中直接导出成片」（现在做不到），换成剪辑自动保存和精剪。
+- 被 CC Switch 改过设置的提示和恢复（yoyo 2026-12-13「CC四件全做」，方案 doc「CC Switch 改掉设置后星芒怎么提示和恢复」，CC Switch 4.0.54 源码核对）：
+  接管页头：首页页头那句除了「配置已被修改」「配置文件已损坏」，再说「〈名称〉已被 CC Switch 接管」和别家地址的「〈名称〉未使用当前账号」（`Home.tsx` 的 `headerIssueText`），Claude Desktop 被接管也进这一句；
+  回到星芒窗口时悄悄重读一次命令行工具的设置（`useToolbox.ts` 的 `shouldRereadConfigOnFocus`，最短间隔 10 秒，检测中、开机先摆的上次结果不读，读失败不出红条），客户在 CC Switch 里切完回来卡片和页头就跟着变。
+  恢复按钮改：「已被接管」卡上的按钮改叫「一键恢复」并带悬停说明，做的事不变；教程「已被接管」那条改字。
+  先退再恢复：转发方式（`ccSwitchLeftover` 为 proxy）点「一键恢复」先弹「请先退出 CC Switch」框，点「继续恢复」才动手（CC Switch 退出时会把它选的那家写回去）；普通方式恢复完的框改成「已恢复为当前账号」，转发方式和刚照框退出过的不再弹（`features/tools/cc-switch-restore.tsx`，`switchToolAccount` 加可选的 `afterCcSwitchExit`）。
+  桌面端接管：Claude Desktop 正在用 CC Switch 固定编号 `00000000-0000-4000-8000-000000157210` 那份、又不是当前账号的，`inspectGateway` 标 `ccSwitchProfile`（`ExternalClientConnectionStatus` 新的可选字段，不进开机快照）；首页写「已被接管」、给「一键恢复」，「…」里有「打开」「保留当前配置」（只记在本机界面，Claude Desktop 换走那份后自动作废）。
+  一键恢复走原来的 `external-clients:switch-source`，`useGatewayLogin` 认出这种情况只把 `_meta.json` 的 `appliedId` 指回星芒那份（星芒那份还登记着、地址是本站线路、密钥归当前账号才做，CC Switch 那份原样留着），否则照旧回 reconnect 打开连接框。没有新增 IPC 通道。
+- 对话出图（含视频剪辑画分镜图）点停止、换账号时，已经发出去的图跟画布一样照样收完（yoyo 2026-12-09 同意「停了也收图」）：`bootstrap/ai-services.ts` 对话页那份 `imageService` 开 `finishDispatchedAfterStop`，收完存进付钱那个账号的作品库、打上「已停止，但已扣费」（`addTag` 写进作品库那份 `AiAssetMetadataStore`），对话里那条回复不回填；还没发出去就停的照旧直接取消、不扣费。退出软件时进程跟着关，照旧收不回来。换账号不再等这几张图（`whenIdle` 只等还在等结果的那些）。三处字跟着改：停止确认框、停下后那条回复下的小字、换号和退出登录那一问（「创作页正在生成图片。切换账号后，已发出的图片仍可能计费，生成完成后将存入原账号的作品库。」）。`ai-services.test.ts` 加一条读源码的接线用例。出自 0.2.25 创作页深查第 1 条。
+- 对话页出图点了停止、请求已经发出去的那张图会在后台接着收（收到了照样扣费），收到了却没下下来时，
+  主进程只记了一行日志：链接其实还留着，页面却一直停在「已停止」，没有「重新下载」，客户只能再花一次钱重新生成。
+  现在没下下来、链接还留着、并且是客户自己点的停止（换账号、关窗停下的不算）时，主进程借原有的对话流事件
+  `chat:stream-event` 发一条新的 `image-download-held` 给发起的那个页面（不加新通道）；页面把那条已停止的回复换成
+  原来那句「图片已生成但下载失败，本次可能已扣费，请勿立即重复提交；请先检查网络，稍后再重新生成」，下面放
+  「重新下载」，点了走原有的 `chat:retry-image-download`。重新下载回来的图跟停止后直接收到的一样记上「已停止，
+  但已扣费」。发版前复查第 4 块 C4-28 对话这一半。
+- 画布那一半：停止后接着收的那张图没下下来、链接还记着时，`canvas-run-service.ts` 的 `noteHeldImageDownload`
+  按请求号找出是哪次运行哪个节点（停止刚按下、记录还没写完的先等它写完），推一次新的运行事件 `run-download-held`
+  （`CanvasRunDownloadHeldEvent`，跟 `run-charge` 一样不进 `events`，老内核收到不认）；`canvas-run-download-recovery.ts`
+  的认法从「失败」放宽到「失败或停止」：停止的节点也标 `recoverableDownload`，自己没报错时读出去的副本配上
+  「已生成但下载失败」那句，补回来按引擎规矩重算（一组几张没补全的照旧停止、不写张数那句）。画布页面那半在
+  xingmang-canvas 内核里，同步新 tag 后生效。没加新的宿主通道。
+- 创作页起始页图片生成、视频生成两档各加六个例句（yoyo 2026-12-11 回「走查五件全做」，即创作界面走查第 4 条「两档例句」，取代 11-30 留下的「出图示例」）：原来那块在这两档只占着地方、空着。`state.ts` 新加 `chatImageExamples`、`chatVideoExamples`，`ChatPage.tsx` 按档位换一组，打了字照旧藏起来、地方照占；视频那一档这个账号用不了时也藏起来。句子写短是有意的：三档都排两行，切换时「进阶创作」那组卡不挪，`app-check.mjs` 那条「切三档卡和输入框不挪」顺带核了两档的例句，`browser-check.mjs` 那条「例句只填进输入框」补了图片那一档。
+- 对话出图时退出软件，提示补上出图和扣费（yoyo 2026-12-09 同意「退出提示补出图」）：`quit-blocking-tasks.ts` 的 `buildChatReplyQuitPrompt` 原来只写「对话仍在回复，现在退出将中断本次回复。」，出字和出图都用这一句，跟重启装更新那一问「对话仍在回复或生成图片」说法不一致，也没提可能已扣费；改成「对话仍在回复或生成图片，现在退出将中断本次生成，生成图片可能已产生扣费。」，按钮不变。出自 0.2.25 创作页深查第 3 条。
+- 给客户看的那句并进 `chat-image-finish-after-stop.md` 的「## 用户」（0.2.27 更新说明超 60 句，yoyo 2026-12-14 回「说明并句照办」）。
+- 「基于此图继续编辑」时当前模型改不了图，自动换成同一分组里能改图的模型并提示（yoyo 2026-12-09 同意「改图换型号」）：原来 `useChatController.ts` 的 `reuseImage` 只换到「生成图片」，当前是 gemini-3.1-flash-image、即梦、seedream 这类不能改图的模型时，输入框马上提示去换模型、发不出去。现在按 `state.ts` 新加的 `pickImageEditModel` 先挑出图默认那几个（gpt-image-2.6-flare / 2.5-flare / 2），再挑同组第一个能改图的，换上后提示「已切换为支持图片编辑的模型：{模型名}」；同组一个都没有就不换，照旧那句提示。对话里和作品库里点都走这一处。出自 0.2.25 创作页深查第 4 条。
+- 给客户看的那句并进 `gemini-image-references.md` 的「## 用户」（0.2.27 更新说明超 60 句，yoyo 2026-12-14 回「说明并句照办」）。
+- B15（接手 #2375（GPT），yoyo 12-15 回「视频重发确认」）：`ChatPage` 的「修改并重发」在视频那一档不再直接 `chat.send({ editId })`，
+  改为打开 `kind: 'video'` 的确认框并带上 `edit`（编辑框先收起，取消回到编辑框，改过的字还在），点「开始生成」才发。
+  视频那一问没有价目时，原来那行末尾什么都不写，现在写「，暂时无法估算费用」（新发、重新生成、改后重发三处同一行）。
+- Linux CI 装 Chromium 系统库、像客户那样装 deb 之前，先把 runner 镜像自带的
+  packages.microsoft.com 软件源挪开（`scripts/ci-apt-set-aside-microsoft-sources.sh`）：它的索引在部分出口
+  回 403，`apt-get update` 跟着整个以 100 退出，#2354、#2472 三次尝试都红、一条测试没跑。只挪每个源地址都在
+  微软的那几份文件，跟 Ubuntu 源写在一起的不动；`quality.yml`、`package-for-testing.yml`、`publish-release.yml`
+  里每一步 `apt-get update` 前都要先挪，`scripts/ci-apt-set-aside-microsoft-sources.test.cjs` 钉住。
+- quality 工作流的 Windows `renderer-v2-e2e` 一片拆成 `renderer-v2-e2e-1` / `-2` 两片（步骤上限仍 10 分钟）：
+  整片在 main 254300b 上已跑 8.4 分钟（208 条），#2449 在慢机器上跑完 200 条时被 10 分钟掐掉、没有一条红。
+  `e2e/v2-business.test.mjs`（202 条、约 492 秒）改从 `e2e/shard-tests.mjs` 取 `test`，按声明顺序轮流发给两片，
+  `v2-local-avatar` 整个放第 2 片；新加 `test:v2:browser:e2e:1` / `:2`，整份 `test:v2:browser:e2e` 照旧给 Linux 和发版门禁整跑。
+  `scripts/ci-workflow-config.test.cjs` 的分片核对改成两套通用：各片编号连续、都被派发、轮发的文件每片都跑、其余文件正好一片。
+- Claude Desktop 被 CC Switch 接管时点「一键恢复」，恢复成了也弹命令行工具那边同一个「已恢复为当前账号」框
+  （0.2.27 复查 L3，原来只有一闪而过的提示）。判断写成 `cc-switch-restore.tsx` 的 `remindsAfterExternalCcSwitchRestore`：
+  点之前用的是 CC Switch 那份（`ccSwitchProfile`）、改用当前账号、主进程回 `switched` 才弹；要重新保存的
+  `reconnect` 那一回不弹。不加「请先退出 CC Switch」那一问：CC Switch 退出时写回的那一套不含 Claude Desktop。
+  没有新字、没有新通道。
+- Claude Desktop 装好自动连（D7）、登录后自动连、每次保存都要逐个试型号，原来按新到旧试满 7 个，加上保存后复测的默认型号和开机检查型号（Haiku 刚试过又问一遍），星芒账号 Claude 分组 16 个型号时一次 9 条 `/v1/messages`，每条都扣钱、进用量记录（yoyo 2026-12-14 问起）。
+  `claude-desktop-models.ts` 的 `claudeDesktopModelCandidates` 改成每个系列只取最新一个（`cli-model-defaults.ts` 新增 `newestClaudeModelPerFamily`，带日期的快照算同一系列）；选的是老版本时同系列最新的照样放进来。
+  保存后的复测遇到开机检查型号刚用同一把 Key 试通过就不再发第二条（`external-client-route-service.ts` 的 `claudeDesktopStartupCheckAnswered`），默认型号照旧发。同一分组现在是 4 条。开机核型号菜单（`claude-desktop-model-check.ts`）算「有没有新上的型号」也跟着按每个系列最新一个算。
+- 0.2.27 发版前复查 L1、L2（yoyo 2026-12-15「全部按照推荐」）：开机替 Claude Desktop 核一次型号菜单，只读型号列表、不发对话、不扣费
+  （`external-client-route-service.ts` 的 `checkClaudeDesktopModels`，`main.ts` 开机接在原来那一步的位置）。只核星芒替当前账号写的、正在用的那一份：
+  菜单里账号已经没有的型号在 Claude Desktop 没开着时拿掉（`claude-desktop-config.ts` 的 `removeModels`，排配置写入队列、写前再核一遍；
+  默认那个被拿掉时下一个顶上，一个不剩时不动、改成提示保存）；保存时会挑进菜单的型号里有菜单和上次保存记录都没有的，
+  首页那张卡提示「可用模型已更新，模型列表尚未同步」并给「立即同步」（打开配置窗口，客户保存一次就是原来那套试过再写）。
+  每次保存把账号当时给的 Claude 型号记进 `claude-desktop-models/<配置编号>.json`，客户保存过以后不再为同一批型号反复提示。
+- 核完有变化时主进程发新的界面事件 `external-clients:changed`（只通知、不带数据，`ipc-contract.ts`、`preload.ts` 同步加），界面静默重读一次外部客户端。
+- L2：开机补型号那套不再有调用方的代码一并清掉：`claude-desktop-model-topup.ts` 改名 `claude-desktop-model-check.ts`（只留上次保存记录的读写和核对计划），
+  删 `topUpClaudeDesktopModels`、`claudeDesktopTopUpCandidates`、`claudeDesktopTopUpMaximumModels`、`addModels`；`main.ts` 里的
+  `claudeDesktopModelTopUpStartupDelayMs` 改叫 `claudeDesktopStartupWorkDelayMs`。
+- `main.ts` 开机不再叫 `topUpClaudeDesktopModels`（yoyo 2026-12-14「只停开机那条」）；`claude-desktop-model-topup.ts` 和服务里的入口留着，眼下没有调用方。
+  Cowork 工作区预放照旧开机后做（不发模型请求）；连接自检照旧给 Claude 发一条测试消息。`main.test.ts` 新加一条读开机接线源码的用例，main 上红、改后绿。
+  接手 #2375（GPT）extension-checks-transfer 里「Claude Desktop 取消开机自动发消息」这一条，同组改自检默认不发、手动保存时单次选择测试候选那几件不收。
+- Claude Desktop 保存第三方推理配置时逐个型号发一个字试通（`external-client-route-service.ts` 的 `configureExternalTool`，`probeClaudeDesktopModels` 一次最多同时试 3 个）：原来只在全部试完后看一眼账号变没变，客户中途换了账号，排在后面还没发的型号照样拿上一个账号的密钥一个个发出去，白白记在上一个账号名下（#2375 C2，GPT 列为待核，读代码核实属实）。现在每个型号发之前先看一眼账号，换了就不再发（抛错算没通，试完那次照旧把整次保存停下、什么都不写），开机补型号 `claude-desktop-model-topup.ts` 早就是这个做法。用例 `stops trying more Claude Desktop models with the old key once the account has changed`：7 个候选型号、第一个探测时就换账号，旧代码 7 个全发出去，现在最多发出已经同时在路上的 3 个。
+- Claude Code 切回官方账号时放回别家中转的地址和令牌（接手 #2375 的 C1）：原来接着别家中转（GLM、Kimi 教程，CC Switch 等）的，
+  接当前账号时那家的 `ANTHROPIC_BASE_URL` 和 `ANTHROPIC_AUTH_TOKEN` 跟 Key、型号一起记进旁边的快照，切回官方时一起放回。
+  以前只放回 Key 和型号，地址和令牌被删，别家的 Key 配着官方地址发出去。做法跟 Codex 切回官方时放回原来那份配置一致。
+- Claude Code 切回官方账号时不撤客户原有的两项设置（接手 #2375 的 C4）：接当前账号之前客户自己就写着的 `skipWebFetchPreflight: true`、
+  `permissions.deny` 里的 `Artifact` / `DesignSync`，记进快照新的 `kept` 一栏，切回官方时不撤。0.2.27 之前写的快照没有这一栏，照旧都撤。
+  已经接着星芒（哪个站、哪条线路都算）的再保存不重记（`config-files.ts` 新加 `claudeSettingsBeforeAccount`）；快照跟原来一字不差时不再重写。
+- Claude Code 用官方账号时，配置框和新手引导不再拿邮箱判断登没登录（它的邮箱不在读得到的配置里，登录好的也一律写「待登录」）：
+  主进程在 Claude 没填密钥、没填地址时按登录记录（`inspectOfficialLogin`，`~/.claude.json` 的 `oauthAccount` / `primaryApiKey`、
+  `.credentials.json` 的 `claudeAiOauth`）给配置摘要加 `officialLoginPresent`，只带是非、不带邮箱和令牌；两份记录有一份读不出来时为
+  null，界面写「登录状态未确认」。`.credentials.json` 里只有连接（MCP）自己的登录令牌时不再算登录了 Claude 账号（#2375 B09，
+  yoyo「Claude登录状态」）。
+- 在 `electron/xingmang-ai-skill.ts`、`electron/ipc/handlers/account-keys.ts`、`electron/ipc/handlers/account.ts` 与 `electron/main.ts` 补齐切到历史账号、切到无可用生图/Codex 分组账号、撤除当前登录会话（含取消进行中的视频生成任务）及会话退出/切换时的 `clearXingmangAiSkillSecrets` 清理闭环。
+- `syncXingmangAiSkill` 在异步请求及落盘写入前复核当前账号会话身份未变，且 `provisionSkillKey` 不再吞掉 `NewApiSessionChangedError` 与 `RealmAccountError` 会话变更错误。
+- 已验证版本名单：Codex 推荐版 0.177.3 → 0.177.4（npm `latest`，补丁版只多 #67501），随包型号名单换成 `rust-v0.177.4`
+  （`models.json` 与 0.177.3 逐字相同，sha256 不变）。沙箱与 0.177.3 对照逐项相同，依据见 `docs/CLI-VERIFIED-VERSIONS.md`。
+- Claude Code 推荐版本抬到 2.1.347（`electron/cli-verified-versions.ts`），是 2026-12-15 的 npm `latest`。
+  11-30 那次（2.1.332）、12-01 改钉的 2.1.333、12-07 巡检改钉的 2.1.337、12-13 改钉的 2.1.346 都核过、没合，一起并进这一次
+  （12-15 要合时 npm `latest` 已从 2.1.346 走到 2.1.347，同一个 PR 改钉）。
+  Codex 不在这次里：#2359、#2376 已经抬到 0.177.3、0.177.4，这个 PR 原先钉的 0.172.0 / 0.174.0 撤掉，取 main 的；那两次的核对记录留在文档里。
+  区间内的变更记录逐条读过，没有网关回归；本地假接口上 2.1.337 对 2.1.346、2.1.346 对 2.1.347 两轮对照重核。依据见 `docs/CLI-VERIFIED-VERSIONS.md`。
+  `cli-relay-probe` 在 `solov` 上 2.1.347 通过、结构化输出也收，`verifiedSites` 填 `['solov']`。
+- 2.1.347 和接当前账号有关的三处：中转回 403（比如余额不够）时不再在前面加「Please run /login」，只显示中转原话；
+  网关回说不清原因的 400 时少重发几次（一直 400 时每个型号从 6 次减到 4 次，报出的原话和退出码不变）；
+  不再信任没标成 CA 的根证书（沙箱里这种根报 `INVALID_PURPOSE`，Node 本来就同样拒，所以只会出现在 npm 本来也连不上的电脑上）。
+- 2.1.346 起 `claude -p /context` 分母从 `1m` 变成自动压缩窗口 `400k`。窗口本身 2.1.334 起就是 400K（经第三方地址时 Claude Code 默认开），
+  2.1.337 只是显示成 1m；已经超过 400K 的对话两版都提到 1M 不压，只是显示变了。文档里补上这一段，改正 2.1.337 那段「`/context` 仍是 1m」的说法。
+- `scripts/probe-cli-relay.cjs`：「中转收不收结构化输出」判定不了时写明原因。钩子 30 秒内没等到回答单独说；别的情形带上最后一行钩子日志，
+  不再一律写「可能是 CLI 改了日志写法」（12-07 那次 2.1.337 报「没测出」，本地核过四种情形 2.1.333、2.1.337 的日志写法逐字相同；2.1.346、2.1.347 上放行、拦下、被 400 拒三种判定也照旧）。
+- `userNote` 沿用这个 PR 先前那句，不加「## 用户」：从现在客户装的 2.1.330 算起，那句说的改善照样在。
+- Codex 配置把 0.2.26 及以前写的 `[analytics] enabled = false` 换成 `[otel] metrics_exporter = "none"` 只做一次（发版前复查 K1，接手 #2375）：
+  `config-files.ts` 新加 `moveCodexAnalyticsToMetrics`，保存当前账号、保存 DeepSeek 配置、开机补设置三处都改调它，
+  只在配置里还没有 `metrics_exporter` 时收回那张表。原来三处每次都收回，客户（或照网上教程）自己写的同一行每次保存、登录、换线路都被删掉。
+  没按来源记录的模板版本判断：DeepSeek 的来源记录不带版本号，按记录做不到「一次」。切回官方账号照旧收回。
+- Codex 从 DeepSeek 开放平台换回当前账号时的权限（0.2.27 发版前复查 K3）：
+  没有当前账号快照可拿时（一开始就用 DeepSeek），`createCodexRelayConfigPlans` 把 DeepSeek 写的「按请求 + 工作空间写入」换成当前账号的完整访问，
+  不再只靠调用方给的「老模板」开关；只认那一对，客户挑过的别的值不动。
+  另修同一条路上的过度放宽：`saveCodexDeepSeek` 记「手动」来源时不带模板版本，换回当前账号时读成第 0 版，客户在第 10 版以后自己改回的「按请求」
+  会被当成老模板再换成完整访问一次（沙箱用服务层用例复现过）。现在 DeepSeek 那两次记录照抄原来记录上的模板版本，快照里的老模板一对照旧换一次。
+- Codex 默认型号 `gpt-6-astra` → `gpt-6.3-astra`（`cli-model-defaults.ts` 的 `DEFAULT_CODEX_MODEL`，yoyo 12-12 要的）。只管新配：
+  登录自动配置、配置窗口预选、「换用别家模型」标的「Codex 默认」。配置里已经是 `gpt-6-astra` 或别的型号的不问不换（他选「默认6.3不问」）。
+- 型号表加一样 `fallback`（只当退路）：默认和上一代都不在账号列表里时排在上一代后面先用它，但不触发打开前「有更新的型号」那一问
+  （`resolveCliModelUpgrade` 只看上一代）。Codex 的 `fallback` 是 `gpt-6-astra`：账号分组还没上 6.3 Astra 时（历史账号站没实测过有没有）
+  新配退回它，不按字母序挑到 `gpt-5.4` 这类。远端型号表换默认、把它写进下架名单时照旧按表走。
+- 「Codex 切换模型服务」里标「Codex 默认」的那一项改按这把密钥列着的挑（新加 `resolveListedCliModelDefault`：默认、上一代、只当退路的里第一个列着的，
+  不往下猜）：没上 6.3 Astra 的密钥标 `gpt-6-astra`，跟登录自动配置给新配的一样，换回 GPT 的那一项不会因为换了默认而消失。
+- 命令行比 0.177.0 旧、桌面端自带的内核比 0.177.0 旧时，6.3 Astra 照样能当默认：命令行那边型号名单借 6.2 Astra 的资料
+  （#2359 的 `fitCodexModelCatalogToCli`）；Codex 内核本身不读 `minimal_client_version`（0.176.0-alpha.10 的 `openai_models.rs` 没这个字段），
+  桌面端老内核读 6.3 官方那一项不会出错。#2359 已在 0.155.0-alpha.16.3～0.177.3 八个版本上核过读名单、`codex exec` 用它拿到回复。
+- Claude Code、Claude 桌面端默认本来就是 `claude-opus-5-5`（12-12 cli-relay-probe 在 solov 用它真请求通过），Antigravity 默认本来就是
+  `gemini-4-neon`（#2288），这两家没改。服务状态文件 12-04 起没写型号表，这次不用动线上。
+- 给客户看的那句并进 `cli-verified-2026-12-14.md` 的「## 用户」（0.2.27 更新说明超 60 句，yoyo 2026-12-14 回「说明并句照办」）。
+- Codex 桌面端认中文多一道兜底（`codex-desktop-locale.ts` 的 `codexDesktopShipsChineseByVersion`）：26.1201 及以后的版本，
+  文件里没认出中文（OpenAI 又挪了中文文件的位置）也照有中文办，默认打补丁、自动设中文照常，配置页不再出「请更新 Codex
+  桌面端」，`chineseResources.inferredFromVersion` 标出是按版本推的，主进程每个版本在运行日志里记一次
+  `codex-desktop.locale.inferred`，看到它就该补认法了。认得出的照旧走文件；26.1201 以前、版本读不到的照旧按文件判。
+  #2437 的目录头超过 8 MB 也算认不出：26.1201 起同样按版本当有，`codex-desktop.locale.asar-header-too-large` 那句日志改成
+  「未能从文件认出中文资源」；它那两条用例分开钉文件这一层（`frontendChunk`）和版本兜底。
+- 起因：yoyo 2026-12-15 截图，Codex 26.1212.2500.0 配置页报「缺少完整中文资源」。在他电脑上拆 26.1212.4238.0：中文还在
+  `webview.asar` 的 `webview/assets/locales/zh-CN.keys.<h>.<h>.json.codex-gzip`、`app.asar` 的 `native-menu-locales/zh-CN.json`、
+  `app/locales/zh-CN.pak`，开关代码 72216192 / enable_i18n / locale_source 都在，main 上的认法（#2307 / #2310）认得出；
+  报错的是只看 `app.asar` 的 0.2.26（推测）。26.1212 的 Windows 版已是 OpenAI 自己的 OWL 运行时（`app/ChatGPT.exe` + `chrome.dll`）。
+- Codex 桌面端默认给的中文补丁（#2268，客户没点过「启用中文界面」）在带调试口那一下起不来、退回普通打开时，
+  不再报「本次未能切换为中文界面…重开 Codex 重试」（`codexDesktopChineseLocaleAfterPlainFallback`）。
+  PowerShell 受限模式的电脑上那段启动脚本必定起不来（RELIABILITY-CHECKLIST R08），0.2.27 起这类客户每次打开都弹这句、
+  重试永远没用；0.2.26 补丁要客户点了才打，他们什么都不弹。客户自己要过中文的照旧报。0.2.27 发版前复查第 3 块 D1。
+- Codex 桌面端认中文资源不再每次在主进程上同步重读压缩包目录头（0.2.27 发版前复查 D6）：`codex-desktop-locale.ts` 按文件大小加修改时间缓存
+  app.asar、webview.asar 里名字带 zh-cn 的成员（26.1201 的 webview.asar 目录头约 3.9 MB，造的 6.4 MB 实测卡 52 毫秒），Codex 更新换了文件才重读；
+  读的时候出 IO 错、没读满的不缓存。目录头超过 8 MB 上限照旧按没有中文算，同一份文件记一次日志 `codex-desktop.locale.asar-header-too-large`（只记文件名和大小）。
+- Codex 桌面端已经开着时点「打开」，不再对点过「启用中文界面」的客户说「请在配置中启用中文界面以重启并应用」（0.2.27 发版前复查 D3）：
+  `initialCodexDesktopChineseLocale` 对不重起的那次一律不报（#2268 只给默认补丁那批去掉了这句，12-03 以前回答过「是」的客户每点一次都看到，而 Codex 多半已经是中文）。
+  要重试中文，配置里点「启用中文界面」那一下会自己重开 Codex（`setCodexDesktopLocale`），那条路的提示不变。没有新字。
+- Codex 桌面端 26.1201 及以后、中文由星芒补丁负责时，中文启动通道走不通（没登录、手动填密钥、通道服务出问题）不再白等直连握手探测（0.2.27 发版前复查 D2）：
+  `codex-desktop-startup-route.ts` 这时只看系统代理，设了代理的照旧交给它、让 Codex 把开关记下来，没设的照 26.1201 以前那样让开关请求立刻失败，
+  省下每次最多 5 秒（`probeCodexStartupHostDirect` 的时限）。没打补丁的打开照旧探测，连得上的不会被弄成英文。
+  代价：开着全局梯子（不设系统代理）的客户在通道走不通的那几次不记开关，从星芒打开照样是中文（补丁），从开始菜单打开要等下次通道走通。
+  快速失败那条日志带 `probed: false` 区分。
+- 当前账号的 Codex 配置替客户预设 yoyo 12-13 选的五项（「上下文显示开」「推理加Max」「记忆开」「网页搜索直接开」「同意Codex默认完整访问」），
+  新函数 `applyCodexRelayDesktopPresets`（`config-files.ts`）：`[desktop] show-context-window-usage = true`、
+  `[desktop] enabled-reasoning-efforts = ["low", "medium", "high", "xhigh", "max", "ultra"]`（比桌面端 26.1209 自己的缺省多 Max；不写「持续」，
+  没登 ChatGPT 时桌面端总会自己补上它）、`[features] memories = true`、顶层 `web_search = "live"`。键名和取值按 Codex 桌面端
+  Windows 26.1209.2770 的设置表与 rust-v0.177.0 核过；没登 ChatGPT 的客户这些都存在 config.toml，桌面端自己改也是写回这里。
+- 权限两项的缺省从「按请求 + 工作空间写入」换成「从不请求审批 + 完整访问权限」（`codexRelayApprovalPolicy` / `codexRelaySandboxMode`，
+  放宽安全，yoyo 亲手打的「同意Codex默认完整访问」）：模板、保存配置时缺的、开机补设置时缺的、打开桌面端前缺的四处一起换。
+  老客户也换（yoyo 12-13「老客户也改」）：来源记录的模板版本低于 9 的当前账号配置，下次开机补设置或保存配置时，
+  权限两项正好是星芒以前写的那一对（「按请求」或没写、「工作空间写入」或没写）就换成新的一对，只换这一次
+  （`widenLegacyCodexRelayPermissions`，调用方按记录传 `codexWidenLegacyPermissions`，`config-save-service.ts` 的
+  `withLegacyPermissionWidening`）；有一项是客户挑的别的值（只读、不信任时才问……）或写了权限配置档的两项都不动。客户自己选的
+  「按请求」跟星芒写的分不开，也会被换掉；换完记录到第 10 版，客户再改回去星芒不再动。没有来源记录的配置不换。
+  DeepSeek 开放平台来源、官方账号重置那份照旧。
+  手机遥控每轮自己带「按请求」，接着桌面端的对话也降回手机那一档，不受影响。
+- 每个键只在缺省时写，客户写过的（哪怕是 false、别的档位、旧写法的 `[features] web_search_request` / `web_search_cached`、
+  `[tools] web_search = true/false`）不动；随机输入测试钉住。`relayTemplateRevision` 9 → 10（第 9 版是 #2371 的统计开关）：老客户下次开机（Codex 没开着时）补一次，先备份。
+- 中转探测（`probe-cli-relay.cjs`）Codex 多跑一轮 Max 档（名单里第一个带 max 的菜单型号，现在是 gpt-6.3-astra，请求里原样发
+  `reasoning.effort = "max"`），探测配置跟模板一样带 `web_search = "live"`。
+- 中转探测另加一节「中转接不接得住 GPT-6.x 的网页搜索」（yoyo「加搜索探测」）：照 0.177.3 发的样子直接发一次
+  `POST {base_url}/alpha/search`（`probeCodexWebSearch`，不跟跳转、密钥不进 summary），按回话分「接得住 / 接不住 / 没测出」。
+  只报不拦，跟结构化输出那一节一样；每跑一次花一次搜索的钱。
+- 主链路冒烟（`cli-config-smoke.cjs`）的型号核对不算 Codex 记忆的整理请求：开了记忆以后第一次启动，Codex 另起一条连接、
+  用它自己写死的 gpt-6.1-terra 整理记忆，请求头带 `x-openai-memgen-request`。密钥照样要是写进去的那把，只有它一条、
+  没有客户那句话的照样算失败。
+- 0.177.3 连本机假中转核过：Codex 正常回答、退出码 0；记忆那一条被中转拒了（503）也不影响回答、不往屏幕上报错；第二次启动
+  没有新对话可整理时不再发。网页搜索两种走法：GPT-5.5 这类在对话请求里带一件 `external_web_access = true` 的
+  `web_search`；GPT-6.x 这一代（Responses Lite）请求里没有它，改由 Codex 自己的 `web.run`（代码模式里的 `tools.web__run`）
+  在模型要搜时另发 `POST {base_url}/alpha/search`，带客户密钥，请求体是 `id`、`model`、`input`（整段对话）、
+  `commands.search_query`、`settings.external_web_access`。中转回错时模型拿到报错照样回答，不中断。
+- 中转探测（CI 的 cli-relay-probe）在 solov 上用 0.177.3 跑了 Max 档 gpt-6.3-astra，请求成功返回。
+- 没演过：中转上真搜（GPT-5.5 的托管搜索、GPT-6.x 的 `/v1/alpha/search`）、记忆那两个型号在历史账号站有没有；
+  老版桌面端（26.1201 及更早）读这份推理档位清单；桌面端里的显示。
+- Codex 配置不再写 `[analytics] enabled = false`，改写 `[otel] metrics_exporter = "none"`（`config-files.ts` 的
+  `quietCodexRelayMetrics`）：命令行照样不卡退出前那 10 秒（0.169.0 / 0.175.0 / 0.177.3 沙箱实测 0.03 秒），桌面端的统计开关
+  回到缺省，Statsig 才肯把读到的中文开关记在本机（26.1209 webview：统计关 → `disableStorage`）。星芒以前写的那一份（整张表
+  恰好是 `enabled = false`）在保存配置、开机补设置（模板第 9 版）时收回；切回 ChatGPT 时两样都只收回星芒写的那一份。
+- Windows 上打中文补丁时，Codex 26.1201 及以后不再让启动那一下读开关的请求立刻失败，照常先走代取
+  （`codex-desktop-startup-route.ts` 的 `startupGateSafe` / `codexDesktopReadsStartupGateSafely`）；更早的版本读到开关会让设置页
+  卡几分钟（#2268），照旧立刻失败。补丁照旧打，读不到开关时中文靠它。yoyo 2026-12-13「Codex记中文做」。
+- Codex 推荐版本 0.171.0 → 0.177.3，随包型号名单换成同一 tag `rust-v0.177.3`（多了 `gpt-6.3-astra`，七档推理含 `persistent`「持续」，官方标最低 0.177.0）。依据、沙箱结果见 `docs/CLI-VERIFIED-VERSIONS.md`。
+- `fitCodexModelCatalogToCli` 对命令行够不上官方资料的 GPT 对话型号不再整项去掉，改为借同系列里这版命令行读得懂的最新一项（`borrowCodexModelEntry`）：命令行没升到 0.177.0 的客户照样在菜单里看到 GPT-6.3 Astra（没有「持续」），0.166.0 以前的也重新看得到 GPT-6.2。借了资料时记一条 `codex-model-catalog.cli-too-old-borrowed`。
+- 中转实测（`scripts/probe-cli-relay.cjs`）给 Codex 另跑一轮「持续」：随包名单里第一个带 `persistent` 的菜单型号，`model_reasoning_effort = "persistent"`，请求里是 `reasoning.effort = "disabled"`；被拒同样让作业变红。
+- 给客户看的那句并进 `cli-verified-2026-12-14.md` 的「## 用户」（0.2.27 更新说明超 60 句，yoyo 2026-12-14 回「说明并句照办」）。
+- Codex 桌面端读中文开关的代取（#977、#2371）历史账号也走：`codex-startup-ticket.ts` 按当前账号的站要通行票，历史账号借它的登录（`withServiceAuthorization`，sub2api-relay-backend.ts 不改）向历史站 `/api/xingmang-tunnel/v1/ticket` 要；票上记着哪个站发的，通道地址只取同一个站的两条线路（`codexStartupTunnelUrlsFor`），两站互不连对方。历史站服务没上线时回网页、404、超时都算没拿到票，照旧走「当场失败」，网页不读、不报给线路（`codexStartupTicketFetch` 带 `unreported`）。要服务端在历史站部署同一套代取服务后才生效（项目文件「Codex中文保持/历史站代取-服务端要求与客户端改法-1214.md」）。yoyo 2026-12-14「历史代取赶进」。
+- Codex 文件夹权限检测（0.2.27 发版前复查 K2）：`config-files.ts` 的 `codexPermissionControl` 以前把 `approval_policy = "never"` 一律判成「受限」，
+  而 #2370 起当前账号模板写的就是「never + 完整访问」，于是每个客户都被判成受限。现在 never 配 `danger-full-access` 判「可用」，
+  配沙箱（工作空间写入、只读）或没写沙箱的照旧判「受限」。新界面没用这个字段，客户看不到变化；冻结的旧界面配置框那一行会跟着显示对。
+- Codex 推荐版 0.177.4 在工具行的那句（`electron/cli-verified-versions.ts` 的 `userNote`）改回 0.177.3 那句「新增 GPT-6.3 Astra 型号，
+  可选用「持续」推理强度处理长时间运行的任务」（yoyo 12-14「Codex推荐句换回」）。0.177.4 只多的 #67501 改的是 ChatGPT 登录那一路，
+  原来那句「修复了部分情况下输入建议无法生成的问题」说的不是星芒客户会碰到的事。0.2.27 发版前复查第 3 块 V1。
+  `cli-verified-2026-12-14.md` 里给客户的那句更新说明没动，留给重新定版时并句一起定。
+- Codex 也认「设置冲突」（#2375 CX2～CX4，接在 settings-conflict 后面）：客户自己写的、星芒不改、Codex 照这样也走不了当前账号的三种，
+  首页卡片和引导说「设置冲突」那一句，合并保存（含改用当前账号）不写。
+- CX2：config.toml 顶层写着旧写法的 `profile = "…"`。Codex 0.171 起（钉住的 0.177.4 一样）整份配置不认，报
+  「legacy `profile` config is no longer supported」，命令行、桌面端都新建不了对话（核过 codex-rs/core/src/config/mod.rs）。
+  没被选中的 `[profiles.*]` 表不算。
+- CX3：客户自己设的 `model_catalog_json` 指的文件不在、不是 UTF-8 的 JSON、没有型号（Codex `load_catalog_json` 一读就失败）。
+  `~` 开头、在用户文件夹和 Codex 配置文件夹以外（可能是网络盘，同步看一眼会卡住主进程）、链接、太大的不看。
+- CX4：Codex 读得了、`@iarna/toml` 读不了的 TOML 1.1 写法（跨行内联表、`\e`、`\xHH`）原来说「配置文件内容有误」叫客户重置，
+  会清掉客户的设置。`codex-config-syntax.ts` 新加 `readsAsNewerCodexToml`（照 GPT 在 #2375 的 compatibleToml，只用来判断，
+  不写回），认得出的说「设置冲突」；认不出的照旧说内容有误。登着 ChatGPT 账号的首页不说（官方账号照常能用）。
+- 存储桶上锁准备：同步作业读桶改成带同步密钥签名（`scripts/cos-sync-utils.cjs` 的 `createCosStore`，上传前查有没有、
+  上传后完整读回、读候选清单都算），只有 `OVERWRITABLE_POINTER_KEYS` 那十份上锁后仍公开的清单照旧不带凭证读。
+  正式发布的 `cos-sync`、`cos-sync-api` 和各个离线包同步都走这一处。桶改私有读以前必须先合；同步密钥要有
+  GetObject、HeadObject（`docs/cos-sync-policy.json` 本来就有，上锁前在腾讯云核一眼，见 `docs/COS-SYNC.md`「读回带凭证」）。
+- 创作页左边一列「画布项目读取失败」后面加「重新读取」（yoyo 2026-12-09 同意「画布重读按钮」）：视频那一行 #2197 已经有这个按钮，画布那一行原来没有，客户只能切走再切回窗口让它自己再读。`CreatePage.tsx` 给画布那条小字接上现成的 `canvas.refresh()`，按钮字沿用「重新读取」，读出来那行字就消失。`app-check.mjs` 那条用例补了画布这一半（还读不出来时字和按钮都留着，读出来后列出项目）。出自 0.2.25 创作页深查第 5 条。
+- 给客户看的那句并进 `chat-image-video-examples.md` 的「## 用户」（0.2.27 更新说明超 60 句，yoyo 2026-12-14 回「说明并句照办」）。
+- 模型菜单一行改成「厂商图标 + 模型名」，去掉「xx分组」小字（yoyo 2026-12-10 截图要求）：创作页输入框、分镜视频的「编写分镜」「生成视频」和镜头出图框四个菜单共用 `features/chat/model-menu.tsx` 的 `chatModelMenuSections`。`ChoiceOption` 加 `icon`、`title`，按字母跳转改按名字比（图标里的 `<title>` 不再挡在名字前面）。`BrandIcon` 加 `unknown="blank"`：认不出的厂商在菜单里留空白、不画问号；补了即梦的标（照 @lobehub/icons 5.18.0 抄 Mono 版，同一份 MIT 许可）。按钮悬停和「重新生成」确认框不再写分组。
+- 谷歌出图型号显示 Nano Banana 系列名（`features/chat/model-names.ts`，对照照 Gemini API 文档 2026-12-10 的型号表）：gemini-nano-banana-3 / nano-banana-3 → Nano Banana 3，gemini-nano-banana-2.1 → Nano Banana 2.1，gemini-3.1-flash-lite-image → Nano Banana 2 Lite，gemini-3.1-flash-image / nano-banana-2 → Nano Banana 2，gemini-3-pro-image / nano-banana-pro → Nano Banana Pro，gemini-2.5-flash-image / nano-banana → Nano Banana；官方型号带 -preview 同样认，别的变体照原名。换了名字的那几行悬停看得到型号原名；Nano Banana 那几行按谷歌型号表的先后排（新的在前），不跟着站上分组的先后走。
+- 同名的几个型号菜单只列一行，先留图片分组里有的、其次 nano-banana-* 名字、再次正式型号、最后 -preview（yoyo 2026-12-10：两个分组都有时选 Nano Banana Pro 要发 nano-banana-pro + 图片模型分组）。出图、出视频挑计费分组时图片分组排在对话正在用的分组前面，正在用别的分组的对话（含记着只在别的分组有的同名型号的）在模型表读完时换到图片分组那个：`pickChatGroup`、`settleChatModel`、出图设置那一份（`applySharedImageSettings`）、分镜视频的 `settleVideoStudioModels` 和 `videoStudioImageModelChoice` 都走这一条。聊天不变。
+- `gemini-nano-banana-3`、`gemini-nano-banana-2.1` 认成 Gemini 出图型号（以前名字里没有 -image 被当成聊天模型）：`ai-chat-protocol.ts`、`xingmang-ai-skill.ts` 和技能的两个画图脚本那一条正则一起加了可选的 `gemini-` 前缀，测试钉住四处一致。画布内核里那份另开处理。
+- 安装包下载（存储桶、谷歌、xAI、OpenAI、Python、Node.js、Git、Mac 桌面端）的取消立刻生效：发请求前、拿到响应后、读正文时、续传等待中都先看取消；
+  等存储桶准入（余额）和临时签名时取消，只结束这一份下载，共用的那次查询照旧给别的下载用。取消或超时以后才到的响应只关掉，不再拿去用；
+  关连接（`body.cancel()`）不再 await，传输层清理卡住时也不挡换源和下一项安装（`bounded-response.ts` 的 `discardResponseBody`、`requestWithAbort`）。
+- 下载失败只删这次用 `wx` 独占建出的那个文件，按 dev/ino/大小等核对身份；目标路径上原来就有的文件、下载中途被换掉的文件都不碰。
+  签名、摘要核对失败的删除改走 `verifyDownloadedFile`，各调用方不再 `rm` 整条路径。签名地址请求的传输错误不再带出完整地址（临时签名不进日志）。
+  签名后 403 若已取消，不再续签。空数据块不算进度，空闲计时照算。换源（镜像转官网）时复用这次已核过的存储桶版本，不再读第二遍清单。
+- 接手 #2375（GPT）里下载这一组，main 上新加的 49 条用例全红，改后全绿；同 PR 里别的改动另行处理。
+- 发版前复查第 4 块 C4-38（yoyo 12-15「全部按照推荐」）：#2349 在首页、设置、反馈、教程、检查、个人中心、视频页加的
+  1120/1080/1060/960/860/760 六档宽度断点全部去掉，回到 v4「只按逻辑宽 1280、逻辑高 660 切」。960 以下那几档在工作区
+  不小于 960 的屏上到不了；1060～1120 那几档只在 970～1120 之间把内边距、侧列、二维码缩一点，去掉后各页在 970、1067、
+  1120、1280 宽下截图对照都不溢出。新加 `src/renderer-v2/styles/breakpoints.test.ts` 钉住页面样式里按窗口宽高切的
+  `@media`：只认 shell 的 659px 和两处老的（`business.css` 的 860px 窄屏兜底、反馈页的 800px 矮屏收紧，这次没动）。
+- Electron 45.4.1 升到 45.7.0（Chromium 156.0.8078.129、Node 24.23.0，V8 仍是 15.6）。0.2.27 原定停在 45.4.1、留到 0.2.28 开头先升（CHANGELOG 0.2.27
+  那节有一句记录），yoyo 2026-12-16 定这一版也升。挑 45.7.0 是因为 `docs/RELEASING.md` 的规矩是不能落后同一大版本最新版两周：
+  45.7.0（12-09 出）是 45 现在的最新版；只挑已经出满两周的 45.6.0（12-02 出），45.6.1（12-03 出）12-17 一满两周就又落后。
+  electron 自己的依赖没变，锁文件只改 electron 一条。
+- 45.5 ~ 45.7 里跟我们有关的上游改动（从 electron 仓库 v45.4.1..v45.7.0 的提交标题里挑的）：两大批 Chromium、V8、ANGLE、Skia 等
+  安全回补（electron/electron#56151 109 处、#56260 84 处）和 Chromium 156.0.8078.109 / .114 / .129 三次跟进；Windows 上星芒自己是被
+  「新进程组」方式起来时，它起的终端和子进程不再继承「忽略 Ctrl+C」（#56198，推测：从星芒打开的命令行工具里按 Ctrl+C 打断不了，
+  可能就有这一种，没在真机核过）；V8 代码缓存的源码哈希改走 BoringSSL（#56248，主窗口和画布的两个自有协议都开着 `codeCache`，大脚本读写缓存更快，
+  推测开机略快）；zstd 回补（#56134）。
+- 升之前照惯例读了 Linux zip 的中央目录：45.7.0 的 x64、arm64 都是 0644/0755。`scripts/linux-payload-modes.cjs` 的收紧照留，只改注释里的版本说明。
+- 沙箱里用 45.7.0 跑了上次升级时的三个探针，结果和 45.4.1 一样：侧栏账号卡真鼠标点得进（把 #1574 的 `no-drag` 撤掉的对照组整张点不进，
+  这条规则仍然需要）；窗口没焦点时页面 `navigator.clipboard.writeText` 被拒、主进程 `clipboard.writeText` 照常；代理指向没在听的端口时
+  `session.fetch`、`net.request` 报的都是只有 `message` 的普通 `Error('net::ERR_PROXY_CONNECTION_FAILED')`。
+- `CodexRemoteService` 新增 `resetCodexSession`，在切换/退出账号或改写 Codex 配置与来源（`saveConfig`、`saveCodexDeepSeek`、`switchToOfficialAccount`、`adoptRestoredConfig`、`setOfficialSourcePreference`、`replaceToolModel`）时停止常驻 `codex app-server`、清理 `threadId` 与进行中轮次并立即作废 60 秒脱敏密钥缓存；`resolveCodexRemoteAvailability` 补齐非 Windows 平台 `getuid() === 0` 的 `root` 拦截；`uninstall-cleanup.ts` 与 macOS 卸载清除登录记录闭环补删 `<userData>/codex-remote` 目录。
+- 接手 #2266（Antigravity 12-03 开），只留三件：
+  - `bundled-skills/xingmang-ai/scripts/generate.mjs`：入口核对改成 `isSameGenerateEntry`，两边都用 `realpathSync.native` 换成实际位置再比，Windows 上不分大小写。以前拿 `import.meta.url` 直接比 `pathToFileURL(argv[1])`：用户目录被「C 盘搬家」换成联接后，Node 给的模块地址是实际位置、argv[1] 是 AI 照说明敲的旧路径，对不上就什么都不做、退出码 0，AI 以为出完了却没有图。新用例经联接真起一次脚本，旧代码上红。
+  - `reference-shrink.mjs`：带 Adobe APP14 段、色彩变换码为 0（三个分量存的是 RGB 不是 YCbCr）的 JPEG，显式传 `colorTransform: false`。`jpeg-js 0.4.4` 判断时把 0 当成「没写」，照 YCbCr 换算，缩出来的参考图整张偏色；随包的 `jpeg-js-decoder.cjs` 原样不动。
+  - `scripts/third-party-notices.cjs`：补登随技能分发的 `jpeg-js 0.4.4`（BSD-3-Clause），许可全文读仓库里的 `jpeg-js-LICENSE.txt`。
+- 原 PR 里缩图进程等 stdout 排空、缩图进程入口也改大小写比较两处没收：缩图进程不调 `process.exit`，Node 会等写完再退；它的 argv[1] 是父进程按自己的实际位置拼的，本来就对得上。
+- 给客户看的那句并进 `clear-image-skill-secrets-on-account-change.md` 的「## 用户」（0.2.27 更新说明超 60 句，yoyo 2026-12-14 回「说明并句照办」）。
+- 接手 #2316（Antigravity 12-06 开）。历史账号改完密码主进程当场退出登录，会话变化的广播比这次调用的返回先到，外壳当成「登录被结束了」，跟改密码成功那句「密码已修改，请用新密码重新登录」一起弹；改完还照常去读资料和余额，那时已经没登着。新增 `src/renderer-v2/features/app/voluntary-logout.ts`：自己点退出（原来 `useAccountSessionSync` 里那个 #1098 记号搬进来）和历史账号改密码期间各记一笔，外壳看到就不弹「当前登录已结束」；广播万一晚到，改完再留一次记号。改密码那段收进 `AccountSecurity.tsx` 的 `runAccountPasswordChange`：星芒账号照旧（本机保持登录、重读资料）；历史账号改完不再调 `onChanged`；没改成而登录又结束了，框跟着页面没了，换成外壳角落的提示（用原来那两句，不加新字）。`pages-account.tsx` 在外壳已经没登着时不再读资料和余额。
+- 测试夹具 `app-fixture.tsx` 的改密码以前不分账号一律退出登录，改成只有历史账号退出（星芒账号改完原地续登，见 docs/RECON-new-api.md）；`app-check.mjs` 补星芒账号改完不退出、不弹那句的用例，历史账号那条改成只见改密码那句。
+- 跟原 PR 的差别：星芒账号改密码不进记号（原 PR 也记，登录真被结束时外壳就不说了，只剩「本机保持登录」那句，说反了）；外壳判断那行拆开写，不用逗号表达式。
+- 客户说明不写这件事：两套包共用一份更新说明，原句写了「历史账号」，星芒站那套的客户也会看到（yoyo 2026-12-14 回「删历史改密句」）。
+- 接手 #2317（Antigravity 12-06 开）。
+- `useToolAccountActions.ts`：首页「改用当前账号 / 切回官方账号」「立即修复」（提醒设置、配置文件坏了）三处在主进程回话前记下账号（`accountEpoch.capture()`）和是否还挂着；回来时换过账号或已卸载就不再弹提示、报错框，不写「手动填写密钥」标记，也不重读首页。
+- `HealthPage.tsx`：连接自检改成只认最后一次（`createConnectionsLoader` + `useLatestRequest`），重新写入密钥后的那次不会被先前那次慢的盖掉；换账号时作废在途的、清掉上一个账号的结果；在途计数管「检测中」，两次叠着跑时不会先跑完的那次就把按钮放开。连接自检和 Codex 干活检查花账上额度，跑的时候登记 `useBackgroundWork`，缩到托盘久了主进程不会把界面关掉省内存。
+- `SettingsPage.tsx`：回到窗口重读「关闭窗口时」（`createCloseBehaviorRefresher`）只认最后一次；在途时客户改了设置并很快存完，慢回来的那份不再把刚存的值盖回去。
+- `App.tsx`、`SavedAccounts.tsx`、`PluginsHub.tsx`：上面四个框在做事期间传 `busy`，底部关闭、取消按钮一起 `disabled`。几个框抽成组件（`AccountSwitcherDialog`、`SavedAccountRemoveDialog`、`HubDeleteConfirmDialog`、`HubMarketRemoveDialog`）好在 `renderToStaticMarkup` 下测，字一个没改。
+- 接手 Antigravity 的 #2342（原 18 个提交照带），删掉两个本地样板页 `studio-lab`、`motion-lab`（约 1.3 万行假数据，不进 dist、无引用）；客户看得见的字照 yoyo 2026-12-11「新界面全按推荐」逐条改成书面口吻，清单在项目文件「全站新界面-改字清单」。按确认词撤回的：充值档位「推荐 / 最划算」角标（`recommendedTopupTier`）、设置「交互动效手感」三档（连同 `data-motion-feel`、本机存储和两套备选弹簧参数，固定用默认那一档）、欢迎页星轨换 Codex 桌面端（照 2026-10-16 摆 Gemini）、教程「返回教程」横条（`navigateFromTutorial` 一并去掉，Alt+← 返回和教程页「返回目录」照留）、记住密码时自动勾协议（注册漏勾协议的红字改为「请阅读并勾选同意《用户协议》和《隐私政策》」）、状态栏「快速体检」、通用兜底报错改句。
+- 引入零 WASM 的 `motion@15.0.2`（按需异步 `LazyMotion` 分包 `motion-features.ts`）与 `@number-flow/react@0.6.2`（SSR 安全 `<AnimatedMoney>`），0 新增 `.wasm`，遵守 `script-src 'self'` CSP 与 `THIRD-PARTY-NOTICES` MIT 许可门禁（`scripts/third-party-notices.test.cjs` 补齐防回归用例）。
+- 外壳与基础控件精修（`styles/{tokens,components,shell,contrast}.css`、`ui/*`、`features/shell/*`）：在守住 D82 3:1 输入框/次要按钮对比度下补齐浅/深立体微高光与浅色主按钮键帽可见性；修复公告浮窗双圆点冲突并升级毛玻璃 + 左侧未读金条；补齐侧栏 `layoutId` 滑块与激活金条、账号卡水印防压字、底部状态栏发丝分隔线、顶部 `Ctrl+K` 命令面板关键词高亮与前缀筛选、左下后台任务胶囊、骨架屏与路由微入场、回退历史栈（`Alt+←`/`⌘[`）、macOS `trafficLightPosition: { x: 16, y: 14 }`（`electron/window-presentation.ts`，要 Mac 真机看）。
+- 业务页精修（`features/{tools,account,auth,create,chat,video-studio,settings,sessions,health,extensions,tutorial,feedback}/*`）：首页 7 日图窄屏标签裁切与每日 Tooltip、Hero 与余额卡等高；个人中心下划线滑行 Tab、用量柱图 Tooltip 压盖柱顶、`nextTopupBonusIncentive` 按实付差额计算、`evaluateTopupCheckout` 报价未变直开支付窗、锁宽 `CopyActionButton`；6 格字母数字混排 `OtpCodeInput`、新手引导 4 步装机进度；创作页三层景深、子视图统一返回与作品库悬停遮罩，视频工作台有分镜后想法卡收起、空白时制作流程与示例想法；记录页按日分组与行点击拦截修复；设置页自动保存胶囊。
+- Gemini 系出图模型（gemini-3.1-flash-image、gemini-3-pro-image、nano-banana 系列等）能带参考图了（yoyo 2026-12-10 截图问「Gemini系列无法上传参考图吗？」）：原来型号表把它们标成不能改图（`supportsEdits: false`），因为带参考图一律走中转的 `/v1/images/edits`，而 new-api 的 Gemini 适配器没有这个模式（rc.52 核过）。Gemini 出图本来就走 `/v1/chat/completions`，现在带参考图时照旧发这条，参考图以 `image_url` 的 data URI 跟在文字后面（`ai-chat-protocol.ts` 的 `buildGeminiImageEditRequest`，new-api 换成 Gemini 的 `inlineData`，relaykit v0.1.0~v0.3.9 核过）；`ai-image-service.ts` 的 `edit` 对 Gemini 改走 `editThroughChat`，照旧按账号 `readOwned` 读图、64 MB 总上限，每张先经 `prepareImageReference`（`ai-chat-attachments.ts`，缩到对话附图那个标准：长边 2048、2 MB 以内，原图上限放到 64 MB，作品库里 4K 的成图也能当参考图），不收蒙版。渲染层不用改：创作页和视频分镜出图框的参考图按钮按 `canEditImages` 自动可点。画布内核另有一张型号表（`canvas-v2/src/models.ts`），这次不动，画布里 Gemini 的图片编辑仍不可选。线上渠道实际照不照着参考图出图还没实测。
+- 已验证版本名单：Grok 推荐版 1.0.92 → 1.0.112（接手 #2318，它原定 1.0.104；npm `latest`、`alpha` 与 xAI stable 现在都是 1.0.112）。
+  本地假接口上与 1.0.92 对照重核出图地址（K1）、型号名单（K3）、标题型号（K4）、视频工具关着（K5）、钩子、装插件 `--trust`、
+  扩展页用到的 plugin / mcp 命令、按编号接着聊，逐条相同；主链路冒烟两版请求一样。1.0.112 的 npm 安装脚本多建一条
+  `~/.grok/bin/gork`，星芒 Linux / macOS 卸载时会留下它。`windows-latest` 上实跑钩子：没有 PowerShell 7 时 Grok 用系统的
+  `powershell.exe` 而不是 Git Bash（1.0.104 起就这样），提醒照常。依据见 `docs/CLI-VERIFIED-VERSIONS.md`；Grok 不在
+  `cli-relay-probe` 范围里，`verifiedSites` 照旧为空。
+- Grok（Windows）从 xAI 下载每个地址加整份下载时限（0.2.27 发版前复查第 3 块 G2）：`grok-installer.ts` 的
+  `downloadArtifact` 接上 `createDownloadDeadline`，跟 Node.js、Git、Python 同一套，3 分钟没进展才停、30 分钟兜底，
+  到点算这个地址失败、照旧换下一个。以前只有单次请求的「20 秒没响应、45 秒没数据」和续传次数，网很慢但一直有数据时会一直下。
+  客户点的取消照旧原样抛出、不试下一个地址。存储桶那一路有自己的「太慢」判断，不在这次范围里。
+- Grok（Windows）从 xAI 下不下来时客户看到的那句换成白话（0.2.27 发版前复查第 3 块 G1）：`grok-installer.ts` 抛
+  `GrokDownloadFailedError`，上屏的是「无法下载 Grok 安装包，请检查网络后重试。」（错误框照现成的「无法连接下载源」配
+  「重试」「检查网络」），以前上屏的「Grok 官方二进制下载或签名校验失败：x.ai：返回 HTTP 403；…」放进 `detail`，由
+  `cli-install-service.ts` 记进运行日志（`grok-download.failed`）。装最新版时两个 xAI 版本地址都查不到的那种也换成这句。
+  签名对不上（xAI 换签名证书才会有）同样说这句，原因只在日志里。
+- Windows 上装、更新 Grok CLI，从换文件到核对装好的那份一直不许取消，核对不过退回原来的三个文件（B03，接手 #2375）：
+  以前换完 grok.exe、agent.exe、version.json 就放开取消，核对时点取消，界面说仍是旧版，安装这边却接着记成新版装好；
+  核对不过时新文件也留在原地。下载时已回了「已取消」、下载器却在同一轮交回文件的，现在也不再往下装。
+  `grok-installer.ts` 的 `installDownloadedGrokBinary` 新加可选 `verifyInstalled`，在同一个替换事务里跑，抛错就走原有的回滚；
+  `cli-install-service.ts` 封住后不再 `unseal`，封之前先 `throwIfCancelled`。点取消时仍是原来那句「正在替换 Grok CLI 可执行文件…请等待完成。」，没加新字。
+- 引导「准备工具」装机时那四格阶段只按进度那句话分（`resolveGuideInstallPhases`）：主进程报的百分比是装这一个工具到了多少，
+  以前到 84% 就亮「写入当前账号密钥」、96% 就亮「验证连接」，游客下载到 98% 看到的是密钥已写、正在验证；
+  「安装完成，正在进行最终检查…」「安装完成，正在同步账号密钥…」也因为带「完成」两个字一律算到了验证那一格。
+  现在下载、装、最终检查都在第二格，同步密钥在第三格，复核、验通才到第四格。字一个没改（接手 #2375 的 F2）。
+- 引导后两步（确认连接、开始使用）上游客点「登录账号」「前往登录」「改用当前账号」：登好以后引导按新账号重开，
+  以前回到第一步、选的工具也丢了；现在跟「登录后安装」一样记下停在哪个工具、哪一步（`writeGuideLoginHandoff` 多认
+  connect、ready 两步），回来接着走。「改用当前账号」不替他接着点，回到这一步再点一次；原来那个登录后自动接着改用的
+  记号（`switchAfterLogin`）在引导按新账号重开后本来就丢了，一并去掉（接手 #2375 的 F1）。
+- 引导「准备工具」这一步，官方安装器装好的 Claude Code、Codex CLI 不再要求先有 Node.js（`cliNeedsNodeToRun`）：
+  它们是独立程序，首页照样能打开，以前引导按「装它要不要 Node.js」那张表判，没有能用的 Node.js 就停在这一步、
+  要客户先装一遍运行环境。装、重装、更新照旧按平台那张表准备（接手 #2375 的 F3）。
+- `electron/windows-elevation.ts`、`electron/cli-uninstall-service.ts`：加固管理员模式（`trusted-only`）委托普通用户命令窗口卸载工具时的跨提权边界防护（I8、I2/T4、I14）。`launchUnelevatedCommandWindow` 写入 `xingmang-uninstall-<uuid>.cmd` 前后及异常清理前通过 `assertNoReparseComponents` 与 `findReparseComponent` 拒绝所有符号链接和目录联接，核验 `explorer.exe` 真实路径未被重定向，固定 `cwd` 为 `SystemRoot` 并以 `trustedCommandEnvironment` 净化传入及继承的环境变量；`cli-uninstall-service` 委托调用侧同步显式传入经 `trustedCommandEnvironment` 净化的环境。
+- `electron/windows-elevation.test.ts`、`electron/cli-uninstall-service.test.ts`：补充跨提权边界为什么安全的英文注释说明，并新增临时目录联接/符号链接拦截、`explorer.exe` 路径重定向拦截、异常分支防联接误删以及环境变量净化的单元测试。
+- 历史账号也能用画图技能 images（yoyo 2026-12-13「查历史出图」后选「先核历史出图」）：以前登录同步时 `account-keys.ts` 对历史账号只清技能密钥、不同步，可开机照样装技能、照样关掉 Codex 自带的 imagegen，客户在 AI 工具里叫它画图，读到的是「请先打开管理工具并登录当前账号」，他明明登着。现在 `syncXingmangAiSkill` 对历史账号走自己那一套：分组按 `selectHistoryImageSkillGroup` 认（先认名单上的 `GPT-image2`，即画布给历史账号默认的出图分组；名单外只认唯一一个接 OpenAI 上游、名字一看就是出图的），只签这一把、不签 Codex 那把（分组开没开出图客户端看不见，用专门出图、画布也用的那个最稳，扣费也只落在一处），地址只写历史站自己的线路，不是历史站线路就不签不写。服务端 2026-12-13 只读核过：线上 Sub2API 0.2.28，`GPT-image2` 开着出图，`gpt-image-2` 生成、改图都通，回的是 `b64_json`，一张约 20 秒。
+- 没有出图分组、或出图分组里没有脚本认得的 OpenAI 图片模型时，各份 `config.json` 换成不带 Key 的 `unsupported: true`，上一个账号的明文一并清掉；首页不提示，只进日志。两个画图脚本见到它说「当前账号暂不支持在 AI 工具中生成图片，如需开通请联系客服。」，Sub2API 回的「Image generation is not enabled for this group」「Images API is not supported for this platform」也换成这一句，不换 Key、不换型号。
+- 画图工具 `mcp-server.mjs` 的地址白名单补上历史站线路2 `https://api-direct.solov.cc`（以前历史账号走线路2 时画图工具会报「服务地址无效」）。
+- 登录、换账号时清技能密钥的规矩不变：换到历史账号照旧先清，同步再写回它自己的。
+- 改密码没改成时不再清画图技能密钥（`ipc/handlers/account.ts` 的 `clearSkillSecretsWhenAccountChanged` 只在换了人、退出时清）。
+  #2350 加了「当前是历史账号就清」，那时历史账号不能画图；#2364 让历史账号也签画图那一把以后，历史账号改密码失败（原密码
+  输错、超时）人还登着，三个工具里的画图密钥被清掉，没人再补，要等重启或重新登录。登录、换号以后的同步照旧按新账号重写；
+  `main.ts` 换人时那次清没动。新加用例 `keeps a history account's own image Skill secret when its password change fails`，改之前红。
+  0.2.27 发版前复查第 2 块。
+- 首页工具卡、外部客户端卡、Antigravity 卡和顶部大卡的主按钮与「取消」只认同一串鼠标点击的第一下（`MouseEvent.detail <= 1`）；
+  键盘、读屏的 detail 为 0 照常执行，下一次单独点击也照常。接手 #2375（GPT）里的这一处，main 上新加的浏览器用例红、改后绿。
+- 首页那一行跳教程时带上文章编号 `start`（Windows、Mac、Linux 和两站的教程都有这一篇）。接手 #2375（GPT）B14 首页那半，
+  main 上新加的浏览器用例红、改后绿；顶部搜索那半跟 WorkBuddy 入口、教程按需加载缠在一起，不收。
+- 首页大卡上命令行工具和 Codex 桌面端那颗安装按钮跟着登录门槛换成「登录后安装」「充值后安装」（`Home.tsx`，`gatedInstallLabel`）。
+  #2368 换了工具卡、引导和大卡上外部客户端、Antigravity 那几颗，漏了这一颗：没登录或余额为 $0 时它仍写「安装 Claude Code」，
+  点了被拦、弹登录或充值，字跟结果对不上。手动安装（安装指南）的照旧。新加用例 `words the big card's install button…`，改之前红。
+  0.2.27 发版前复查第 2 块。
+- `rescanFingerprint` 算上 Antigravity 两张卡（装没装、设没设好、是不是官方账号）；`useToolbox` 的 `refreshAntigravity`
+  回这一次读到并摆上了没有，首页「重新检测」等它读完再比，没读到的这一轮不说「无变化」。接手 #2375（GPT）B08，
+  main 上新加的浏览器用例红、改后绿。GPT 同处把那句改成「安装检查完成…」不收（改字）。
+- 发版前复查第 4 块 C4-43（yoyo 12-15「全部按照推荐」）：插件页安装框里没装那个工具时的「前往首页安装」，装到一半也能点，
+  点了直接把正在装的框关掉，绕过「忙时不让关」。现在它跟别的选项一起灰着（`HubToolPicker` 的 `disabled` 也管它），
+  安装框给它的回调也先看有没有事在做。字不变。`features/extensions/PluginsHubDialogs.tsx`，用例在
+  `features/extensions/PluginsHub.test.tsx`、`e2e/v2-business.test.mjs`。
+- 发版前复查第 4 块 C4-42（yoyo 12-15「全部按照推荐」）：插件页「从所有工具里移除」没卸掉的那一家，原因写在那一行下面，
+  以前写上就一直不清，重装好了、在工具里删掉了还挂着。现在跟页头那条红字一样只说上一次：开始下一件事（`execute`
+  包一层先清）、打开装或删的对话框（`clearNotices`）就清掉。字不变。`features/extensions/PluginsHub.tsx`，用例在
+  `e2e/v2-business.test.mjs`。
+- 出图扣过费、链接没下下来时的「重新下载」：对方回 403 也当链接已失效（`EXPIRED_DOWNLOAD_STATUSES` 加 403），
+  说现成的「下载链接已失效…」那句并去掉按钮。带签名的对象存储链接过期回的是 403 不是 404，以前当网络问题留着按钮、
+  怎么点都失败（0.2.27 发版前复查 C4-25）。不加新字。
+- 画图技能认谷歌的正式型号名（yoyo 2026-12-10 报「Google 除了最新的 nano-banana 模型无法调用」；同日站上在图片模型分组上架 `nano-banana-3`、`nano-banana-2.1`）：原来点名 `gemini-nano-banana-3` / `-2.1` 发请求前就报「不认识图片模型」，点名 `gemini-3-pro-image` 发出去这个名字图片模型分组里没有。现在两个脚本的 `IMAGE_GROUP_MODEL_NAMES` / `imageGroupModelName` 在认型号之前就把这三个名字换成 `nano-banana-3`、`nano-banana-2.1`、`nano-banana-pro`，照旧只用图片模型分组那把 Key（yoyo 定：技能不用 Gemini 分组的密钥）；型号提示、工具说明、`SKILL.md`、`references.md` 补上两款。认型号的正则没动（另一个 PR 改）。脚本等一张图最长 300 秒，4K 要 30 到 96 秒，够用。
+- 给客户看的那句并进 `create-model-menu-vendor-icons.md` 的「## 用户」（0.2.27 更新说明超 60 句，yoyo 2026-12-14 回「说明并句照办」）。
+- 输入框出错时的红边框一直没显示出来：`components.css` 里普通框那条 `.xm-field input:not([type="checkbox"])` 比出错那条 `.xm-field .has-error` 更具体，红边被盖住，框下有红字、框还是灰的（注册框最明显，设置、密钥等页的输入框一样）。出错那条写到同样具体，悬停不变回灰色、聚焦时金色换成红色，跟 v4 原型 `.inwrap.bad` 一致。`ui/browser-check.mjs` 补了计算样式断言（平时、悬停、聚焦三种都是 `--bad`），旧样式上会红。出自登录注册找回界面审查第 1 条。
+- 工具装好了、收尾那一轮检测没成：以前整次安装当失败，首页卡片写「安装失败：…，已还原」、点「重试」又装一遍。
+  现在安装照装好结束，错误框说检测没完成，「重试」只重新检测（`showFinalScanFailure`）；卡片不留安装失败那一句。
+  字没加，用的是现有的错误框（接手 #2375 的 B02）。
+- 没登录、余额为 $0 时不让装（yoyo 2026-12-13 点「不让装」，字回「装前登录字」）。主进程 `install-account-gate.ts` 按当前账号判断：没登录、余额为 $0 且没有能用的订阅（历史账号订阅额度算有余额，同首页 `homeWalletEmpty`）时，`cli:install`、`cli:uninstall` 带 reinstall、`desktop:install-codex`、`external-clients:install`、`antigravity:install` 在交给服务之前抛 `InstallAccountGateError`（日志 `install.account-gate.refused`）；余额一时读不到、开机还在恢复登录时不拦。没加 IPC 通道，`ipc.ts` 只多一个 `installAccountCheck` 选项。
+- 存储桶：`desktop-package-bucket.ts` 的 `fetchDesktopBucketResource` 只在当前账号确认有余额时下安装包（`.json` 清单照旧读），否则抛 `DesktopBucketAccessDeniedError`（是 `DesktopBucketUnavailableError` 的子类，各处照旧改走官方）。Claude Desktop 工作区（1.3 GB）和 Mac Claude Code 程序包没确认有余额时不预放（跳过原因 `account-not-eligible`，不算失败、不进 30 分钟冷却）；开机那次预放先等登录恢复完。
+- 界面：新手引导「准备工具」和首页工具卡的「安装」「更新」换成「登录后安装」「充值后安装」「登录后更新」「充值后更新」，点了弹登录框或打开充值；引导里点「登录后安装」登好以后回到这一步（`guide-progress.ts` 的登录交接，十分钟内有效）。删掉安装过程中「当前账号余额为 $0，安装完成后前往「个人中心」充值即可开始使用。」那句。按钮没拦住、主进程拦下的那一次不报失败、不发系统通知，只说一句再去登录或充值。
+- 密钥页改了某把工具密钥的额度或到期时间后，不再把本机工具密钥记录里那条清掉（KEY-02，接手 #2375）：以前一清，「在用」标记就没了，
+  下次登录还要再认一遍。`invalidateAccountKeyCaches` 带上改后的名字和分组，跟记录里那条一样才留着；改了名字或分组、读不到记录照旧清；聊天那份缓存照旧清。
+- KEY-04（接手 #2375（GPT），yoyo 12-14 回「要确认」「到期确认改」）：撤销时记下的额度设置（`keyReplacements`）遇到已过有效期，
+  以前第一次停下就删掉记录，之后不论「重新更换」、首页「重新同步」还是开机自动同步，都签一把不限额、不设有效期的。现在记录留着，
+  只有 `account:configure-managed-clis` 带 `confirmExpiredReplacement: true`（只认 `intent: 'explicit'`、单个工具、merge）时走
+  `confirmedExpiryProvisioning`：照抄原有额度上限，`expiredTime` 为 -1。`inheritedKeyExpiredMessage` 换成批准的那句；渲染层
+  `AccountBootstrapResult.expiryConfirmations` 记下还在等确认的工具，首页横幅给「前往确认」（不给「重新同步」），密钥页给
+  「确认更换」（`onRewriteKey` 第二个参数），撤销确认框在已过有效期时换成「撤销后需要您确认」那句。没有新增通道。
+- KEY-03：撤销成功后在主进程内存里记下（站点、账号、密钥编号），`account:configure-cli-with-key` 在取明文、查型号、备份之后和写配置
+  那一刻都再核一遍，`account:list-key-models`、取明文（复制、显示）同样拦下，报 `revokedAccountKeyMessage`；分组没了换新后删掉的
+  旧那把也记。GPT 同处的整套账号线路快照（`captureAccountRoute`）、`invalidateAccountKeyCaches` 改动、额度用完的 `replacementId` 不收。
+- `useCreateLibrary` 静默刷新按已展开的条数重读（每批不超过主进程上限 60 条、串行），全部读完再整体替换，任何一批失败都留着原来的列表；
+  对比改用 `sameWork`（名字、提示词、类型、时间、文件、画布归属）。详情只记作品编号（`useOpenedWork`），跟格子读同一份数据，作品移出当前列表就关掉；
+  选择作品框确认时也取列表里最新那份。接手 #2375（GPT）B19，main 上新加的两条浏览器用例（作品库、画布项目里的作品）红，改后绿。
+- 给客户看的那句并进 `phase3-canvas-video-foundation.md` 的「## 用户」（0.2.27 更新说明超 60 句，yoyo 2026-12-14 回「说明并句照办」）。
+- 登录注册找回界面审查 A～H（yoyo 2026-12-13「登录八处全改」），全在 `features/auth/AuthFlow.tsx`、`auth.css`，F 另改 `features/account/AccountSecurity.tsx`：
+  A 登录没勾协议不再报红字，跟注册共用一个 `Confirm`（`agreeFor` 分 login / register，测试号 `login-agree-prompt`、`login-agree-terms`、`login-agree-privacy`），「同意并登录」真把勾打上再登（`submitLogin(agreedNow)`）；
+  B 账号或密码不对时去掉出口排里的 `auth-exit-register`，注册只留底部 `login-register`；
+  C 「验证码已发送至 …」从 `auth-message` 挪成验证码格子下面的 `register-code-sent`（按 `codeSentTo` 显示，改了邮箱就收起）；
+  D 「重新读取」并进 `auth-status-error` 红字同一行，删掉 `register-submit-hint`；
+  E 找回第 2 步输入框上面加 `forgot-sent-lead`（带上邮箱），首发不再出 `auth-message`，重新发送才说「重置邮件已重新发送。」；
+  F 步骤名、确认框标题和灰字、「设置并登录」改正式说法；
+  G 找回第 1、2 步的红字改成 `recoveryErrors` 挂在对应输入框下（框变红），第 2 步发现邮箱无效时退回第 1 步；
+  H 历史站那套找回说明改字，句末「联系客服」接 `onHelp`（`forgot-help`）。
+  用例：`features/auth/browser-check.mjs` 新增登录弹框、找回第 2 步说明和红字归位两条，改了注册连不上、拼错邮箱、记住密码、历史找回几条；`AuthFlow.test.tsx`、`testing/app-check.mjs`、`e2e/v2-business.test.mjs` 跟着改字。
+- Mac 上主进程查到 Codex 桌面端装着就直接返回（`installCodexDesktopOnMac` 回 `unchanged`），首页卡片「…」的「重新安装」是死路。
+  Mac 上这一项换成「检查更新」（`tool-codexDesktop-check-update`，走 `onScan` 强制检测）；已经有新版时不给。Windows 不变。
+  强制检测时 `inspectCodexDesktopUpdate(true)` 另叫存储桶版本缓存 `forget('codexDesktop')`，不然最长 6 小时内点了只重读装着的版本。
+  接手 #2375（GPT）B06，yoyo 12-14 回「Mac检查更新」；main 上新加的单元用例和浏览器用例红、改后绿。
+- 插件页「自定义连接」和「装到别的工具」加连接前，勾上的每个工具（连同当前这个）都现读一遍连接列表：有一个读失败、
+  或只读出一部分（Claude Code 的 `~/.claude.json` / `.mcp.json` 读坏时，`capabilities.mcp.unreadScopes` 标出那几层），
+  就整个不加，写「Claude Code 的连接列表未能完整读取，本次未添加。请重新加载后重试。」（工具名按实际）。以前读不到的
+  当成没有同名，Codex、Grok 会把客户原来那条连同密钥换掉；当前这个工具只拿打开页面时那份（可能是旧的）查。
+- 写的那一刻主进程再查一次：Codex 没装 CLI 或带请求头时在同一次写 config.toml 的排队里查（`mcpNameTakenOnWrite`），
+  装了 CLI 时跑 `codex mcp add` 前现读 config.toml；Grok 在同一个目录里先问 `grok mcp list --json`，要装进去的那一层有同名、
+  或问不出来都不写。有同名写「已有同名连接，未覆盖。请重新加载后核对。」。Claude Code 遇同名自己就拒绝，不另查。
+  Codex 没装 CLI 时以前同名会整条换掉，现在不换了。#2375 B21，yoyo 12-15 回「全部按照推荐」（「连接读不到不加」）。
+- 插件页「自定义连接」：网络服务填了「高级认证设置」（登录信息的名称、OAuth 两项）又同时勾了 Codex 以外的工具时，
+  点「添加」先拦下，写「高级认证设置仅适用于 Codex CLI。如需添加到 Claude Code，请取消勾选后单独添加，并按提供方说明填写请求头。」
+  （工具名按实际，只装了桌面端写 Codex 桌面端）。以前这几项只交给 Codex（`submitMcpInstall` 对别家用不上），Claude Code、
+  Grok CLI 那条加上了却没有登录信息，以后连不上。#2375 R7，yoyo 12-15 回「认证分开加」。GPT 原来那套逐个工具兼容提示不收。
+- 自定义连接表单改成书面说法：「例如：my-database」「例如：提供方说明中的启动命令」，名称提示「仅限英文字母、数字、短横线（-）和下划线（_）」，
+  名称报错「名称仅限英文字母、数字、短横线和下划线，最多 40 个字符」；「附加设置」报错里的例子换成 `{"TOKEN": "值"}`
+  （以前的 `{"名称": "值"}` 自己就过不了校验）。网络服务「高级认证设置」的「登录信息的名称」在表单里先查
+  （`customMcpProblem` 多收一个 `bearerEnv`，跟主进程 `codex-extensions.ts` 的 `ENV_NAME_PATTERN` 同一个规矩），不对时说
+  「登录信息的名称仅限英文字母、数字和下划线，且不能以数字开头」，不再交给工具后报「Bearer Token 环境变量名无效」；主进程那道照旧留着。
+  发版前复查第 4 块 C4-46，yoyo 12-14 回「这些都要放进0.2.27」。
+- 插件页「自定义连接」的粘贴框：一段里有几条时，改选另一条，上一条带来的「登录信息的名称」和为上一条填的 OAuth 两项
+  一并清掉，不再跟着写进这一条（#2375 B20）；改选到一条加不了的（旧版 SSE、认不出的），或者换成一段认不出的内容，
+  上一条填进去的名称、地址、参数、请求头全撤掉，点「添加」不会再把上一条加进去（#2375 R6）。他自己填的、清空粘贴框时都不动。
+  不加字：加不了的原因照旧由粘贴框下面那条提示说。yoyo 12-15 回「全部按照推荐」。
+- 等宽输入框（验证码、两步验证码、重置码、密钥等）的灰色提示字也跟着用等宽字体，中文提示里的数字两边各空出一大块，注册框「邮件里的 6 位验证码」显示成「邮件里的  6  位验证码」，像排版坏了。`components.css` 给 `.xm-mono` 框的 `::placeholder` 换回正常字体，客户输进去的字照旧等宽；不改字。`features/auth/browser-check.mjs` 注册用例补了断言（提示字和旁边普通框同一种字体、输入值仍是等宽），旧样式上会红。出自登录注册找回界面审查第 2 条。
+- 6 格验证码框在 Windows「对比度主题」（forced colors）下：系统把底下原生输入框的 `transparent` 换成系统字色，
+  占位字「邮件里的 6 位验证码」和打进去的字压在 6 个格子上重影；当前格靠阴影画的金圈也被系统丢掉。现在原生框
+  `forced-color-adjust: none` 保持透明，当前格改用系统高亮色描边，光标用系统字色（`auth.css`）。不改任何界面文字。
+  发版前复查第 4 块 C4-04。
+- 6 格验证码框（注册、两步验证共用的 `OtpCodeInput`）：填满 6 位后点中间一格再打字，原生输入框会插入、把最后一位挤掉
+  （填好 3fa9c1 点第 2 格打 e 得到 3efa9c，提交报验证码错误）；现在框满时按「改这一格」处理，光标停到下一格
+  （`mergeOtpInput`）。粘贴邮件里整句「验证码：3fa9c1，10 分钟内有效」时原来只剩「验证码：3f」，现在先从整句里取出
+  正好 6 位的字母数字串、整框替换（`extractPastedOtpCode`，带数字的优先）；取不出时照旧逐字放入。不改任何界面文字。
+  发版前复查第 4 块 C4-03。
+- 6 格验证码输入框把横杠跟空白一样去掉（`OtpCodeInput.tsx` 的 `cleanOtpCharacters`，粘贴整句时 `extractPastedOtpCode` 第二轮也去横杠）。
+  #2349 换成 6 格框以后，从验证器、密码管理器粘贴「123-456」会先截成「123-45」，两步验证再报「请输入验证器里的 6 位数字」；
+  #2393 加的整句取码也认不出「123-456」（按标点切开只剩两段 3 位），照旧落到逐字输入。`parseTwoFactorCode` 本来认这个写法，
+  邮件验证码里也没有横杠。新加用例 `drops the dash an authenticator or password manager copies…`，改之前红。
+  0.2.27 发版前复查第 2 块。
+- 按需加载的那几页（业务页、创作、加速、视频剪辑）这份代码没读进来时：以前出错页点「重新开始」只是再渲染一遍，
+  React.lazy 和浏览器都记着上次没读成，还是同一个失败，只能关掉软件重开。现在读取函数包一层（`loadPage`），
+  认得出是这种失败，「重新开始」就重新加载整个界面，这几份文件会重新读；别的出错照旧只再渲染一遍。
+  出错页的字一个没改，它本来就写着「请重新打开界面，未保存的内容需重新填写」（接手 #2375 第 4 件）。
+- 顶部搜索「工具」组里没装的外接客户端，「安装 X」改成跟首页那张卡的主按钮走同一条路（`externalPaletteInstall`）：
+  一键能装的照旧安装；Mac 上星芒装不了的去教程「Mac 上装桌面端」那一章；Windows 上一键装不了、有官网下载页的打开下载页；
+  没装的 WorkBuddy（星芒不装，卡上是「重新检测」）、没检测成的、一键装不了又没有去处的不再列这一条。
+  以前这几种点了都直接叫主进程安装，只回一句「当前系统不支持一键安装」（接手 #2375 的 B11）。
+- M3（接手 #2375）：关了支付窗口、主进程还在后台确认的上一笔，结果赶在下一笔订单创建的那几秒里到达时被吞掉：
+  下一笔开成了，`paymentOpened` 先清掉 `followUp` 再回放缓下来的事件，上一笔的成功按「不是手上这一笔」扔掉；
+  下一笔没开成，`finally` 直接把缓下来的事件丢了。改为 `acceptPaymentTerminal` 先认 `followUp` 那一笔，
+  `paymentOpened` 回放完再清 `followUp`，下单失败时 `releaseBufferedTerminals` 把缓着的事件照常过一遍。
+  主进程开新窗时本就 `stopFollowUp`，之后不会再有上一笔的结果。两条新浏览器用例在 main 上红、改后绿。
+- 付款窗口开着时去登录别的账号、切换账号，最后没换成（输错密码、要两步验证、切换失败、点的就是当前账号）：
+  以前换账号一开始就把付款窗口关了、后台确认也停了，却不告诉界面，充值页一直停在「等待支付结果」，付完钱也不显示到账。
+  现在换账号开始时先记下这一笔是谁的（`payment-window.ts` 的 `suspend`），做完以后还是同一个人就照客户自己关窗那样补报一次
+  「支付窗口已关闭」、用新的查询器接着在后台确认（`resume`）；窗口早已关了、只在后台确认的，按原来 15 分钟的起点悄悄接着确认。
+  换了人或退出了照旧什么也不报。账号服务加了 `onTransitionSettled`（每次登录、切换、退出做完都叫，被「忙」拒掉的那次不叫），
+  付款窗口挪到 `quiesce` 最前面关，免得等加速停下超时以后窗口才晚一步关。不加新字。0.2.27 发版前复查第 2 块第 7 条。
+- 底座 A（Worker CSP 盲区修复，I15）：`electron/canvas-protocol.ts` 补齐 `worker-src 'self'`、16 项 MIME 映射与 `createCanvasProtocolHandler`（兼容打包 `app.asar` 经 `original-fs` 复核归档本体单链接普通文件，磁盘路径走 `assertNoReparseComponents` + `readBoundedFile`），`electron/canvas-window.ts` 切换为 `protocol.handle` 对 HTML、ES Module、Web Worker 与错误响应统一强制注入安全响应头，`electron/main.ts` 保留 `webRequest.onHeadersReceived` 文档层纵深防御兜底。
+- 底座 B（流式合成与受控分片流读/原子流写，I5/I8/G20）：`electron/ai-audio-asset-store.ts` 新增 `readOwnedRange`；`electron/ai-video-asset-store.ts` 新增 `beginComposedWrite` 独占临时文件分片写入与流式盒结构核验；`src/renderer-v2/features/video-studio/{encoding,compose,compose-protocol,compose-worker,compose-client}.ts` 新增基于 `mediabunny` `CustomSource`/`StreamTarget` 与零拷贝 `Transferable ArrayBuffer` 的流式合成内核（0 处 `fetch(`，900 MB 虚拟源压测峰值缓冲 < 20 MB）。
+- 底座 C（零 Node 图片模型真源、G22 蒙版拦截与视频并发去锁）：新建零 Node 依赖 `electron/ai-image-model-catalog.ts` 收口模型能力与 `Nano Banana` 别名并登记入 `scripts/verify-renderer-boundary.test.cjs`；`electron/ai-chat-protocol.ts`、`electron/canvas-image-mask.ts`、`electron/ai-image-service.ts` 统一按独立 `supportsMask` 位在付费请求前拦截不支持蒙版的模型；`src/renderer-v2/features/video-studio/useVideoStudioLibrary.ts`、`VideoStudioPage.tsx` 与 `CreatePage.tsx` 将全局单锁拆为按项目 ID 隔离的后台保活状态机，并发处理时各项目互不阻塞且独立守卫退出与换号。
+- 底座 D（跨窗多模态入画布、实时推送与四方 IPC 总装，I7/I13/I15/T1）：新建 `electron/canvas-project-media-intake.ts` 支持主窗口单向 `canvas:add-project-media` 将图片/视频/音频加入画布项目（不暴露给 `canvas-host:*`）；新建 `electron/ai-asset-change-notifier.ts` 并接入 `ai-media-asset-service.ts`、`canvas-project-asset-manager.ts`、`bootstrap/ai-services.ts` 与相关处理器，变更后立即失效 5 秒快照并广播脱敏 `ai-assets:changed`，`src/renderer-v2/features/create/useCreateLibrary.ts` 防抖 120 ms 静默刷新；`electron/canvas-contract.ts` 与 `electron/canvas-preload.ts` 预置双仓 2A 开关 `timelineDock: false`、`localCompose: false`；`electron/ipc-contract.ts`、`electron/preload.ts`、`electron/ipc-channel-policy.ts`、`electron/ipc.ts` 与 `electron/ipc/handlers/{ai-library,ai-video}.ts` 四方对齐 `canvas:add-project-media`、`ai-assets:changed` 及底座 B 6 条流式媒体通道。
+- Lane 4C（桌面端持久化、老数据无损迁移与流式导出桥，I5/I7/I8/I15/G17/G20）：`electron/canvas-project-package.ts` 按契约 1 增补顶层 `sequences` 与 `activeSequenceId` 白名单及数值/路径/敏感键校验，并在 `electron/data-transfer-canvas.test.ts` 覆盖整机搬家双向往返；新建 `electron/video-studio-to-canvas-migration.ts` 实现 `video-studio` v1 工程无损转 `PersistedWorkflowV2`（强制保留 `requestId`/`unconfirmed`/`unrecorded`/`borrowed`/`trimStart`/`trimEnd`/`music.assetId`/`exported.assetId`，绝不删改原工程）并四方接通主窗 `canvas:open-video-project`；`electron/canvas-contract.ts`、`electron/canvas-preload.ts` 与 `electron/canvas-window.ts` 点亮 `timelineDock: true`、`localCompose: true`，上线 5 条极窄受控 `canvas-host:*` 本地流式读写/导出通道并接入 G17 `runningRestartWork()` 退出拦截与主窗 `ai-assets:changed` 实时广播。
+- Lane 4D（主窗口统一创作入口、多模态入画布与流式合成接线，决策 5A）：`src/renderer-v2/features/create/{canvas-intake.tsx,CreateLibrary.tsx,CreatePage.tsx}` 与 `features/chat/{ChatVideo.tsx,ChatPage.tsx}` 打通视频/音频添加到画布与视频工程顶栏「在创作工坊中打开」（完整保留 `VideoStudioPage` 1 小版本平滑兜底）；`src/renderer-v2/features/video-studio/useVideoStudio.ts` 优先接入 Phase 3 零拷贝分片流读/原子流写合成管线并在取消/异常/卸载时自动 `abortVideoStudioExport`；同步更新 `src/renderer-v2/testing/{app-fixture.tsx,app-check.mjs}` 覆盖端到端回归。
+- 2A 官方内核同步：`canvas-v2/` 与 `canvas-v2/KERNEL_SOURCE.json` 通过 `sync-canvas-kernel.mjs` 完整同步自上游 `xingmang-canvas` `kernel-v0.1.24`（`81170c5`，xingmang-canvas #70 接手 #69 后合进 main 自动打的标签，1,170 文件 SHA-256 对齐），涵盖契约 1 `sequences` Schema、OpenCut 双 Store（60fps 独立播放头 + 40 步 Undo/Redo + 联动方式与镜次切换 + 低配 L1 LRU）、三态 `TimelineDock` + `TimelineMonitor` + `TimelineInspector` + 分镜模板侧栏 `AiDirectorBar`（受 `timelineDock` 门控）、契约 2 流式导出适配器（0 `fetch(`）与 G22 `supportsMask` 模型真源对齐。
+- 接手（云端，#2346）：#2343、#2344 合成一个 PR；内核里悬浮监视器降到画布顶栏下面一层、空序列不自动弹出，修好 #2344 上 Windows 打包检查 1024×768 下「导出工作流」被盖住；按 yoyo 2026-12-11 回的「分镜模板」「叫创作工坊」「中文专业词」改字；合进 #2349 后 `VideoStudioPage` 的「不在前面就不画」挪到所有 hook 之后，切换视频不再报 hook 个数变了。
+- M2「余额支付撤下」（接手 #2375，yoyo 12-15 回）：买套餐的框开着时后台把套餐改成 `allowBalancePay: false`、价格内容没变，
+  `followPlans` 把支付方式换成在线渠道却回 true，`purchasePlan` 闭包里的支付方式还是 `balance`，照样按余额下单，被后台拒掉。
+  现在价格内容没变、客户选的是余额、套餐已不许余额付时这次不下单，框顶黄条「支付方式已更新」「该套餐已不支持使用余额支付，
+  请选择其他支付方式后重新支付。」（`purchaseBalanceGoneNotice`），换好的在线渠道再点照常开支付窗口。同价改名、改分组不在内
+  （框里不显示分组，服务端按套餐编号扣）。新浏览器用例在 main 上红、改后绿。
+- `PluginsHub` 筛到某一家时，「添加插件」跟「添加插件市场」一样按装好的命令行工具（`pluginTools`）灰掉；`openAdd` 对插件
+  再拦一道，别的入口也打不开没装命令行那家的插件表单。接手 #2375（GPT）B25，main 上新加的浏览器用例红、改后绿；
+  夹具加 `codexDesktop`（装了 Codex 桌面端）。GPT 同处带的焦点交接、「仅连接」提示、主进程 `addPlugin` 拦截（新字）不收。
+- 给客户看的那句并进 `fix-v2-request-guards-and-dialog-busy.md` 的「## 用户」（0.2.27 更新说明超 60 句，yoyo 2026-12-14 回「说明并句照办」）。
+- 插件页「添加插件市场」只加给 Codex CLI（`api.addMarketplace` 走 `marketplaces:add`）：筛到 Claude、Grok 时这一项灰着，
+  跟 #2387 筛到某一家时的「添加插件」同一个做法；表单标题「添加插件市场」→「给 Codex CLI 添加插件市场」；加好后筛选换到 GPT
+  （`PluginsHub.tsx` 的 `reloadAfterMarket`）。以前筛到 Claude 时也能点，提示「已添加，列表已更新」，列表却没变化。
+  发版前复查第 4 块 C4-14，yoyo 12-14 回「第四块字全按推荐」。
+- 插件、技能、连接详情里的「更新状态」按状态显示固定的中文，不再摆主进程的原话（`extensions-common.tsx` 的 `extensionUpdateStatus`）：
+  认不出来源「无法自动检查更新」、不支持（如自己导入的技能）「暂不支持自动检查更新」、已最新「已是最新版本」、
+  查询失败「暂时无法检查更新，请稍后重试」，有新版的照旧。以前几乎每个自己导入的技能都写「本地 Skill 没有可验证的 Git 来源」，
+  连接写「无法从 MCP 启动命令识别 npm、PyPI 或 Git 来源」，查失败带英文原话。主进程没改。
+  发版前复查第 4 块 C4-15，yoyo 12-14 回「第四块字全按推荐」。
+- 插件页改成书面说法（11-20 合并插件页时批过的口语字）：详情两块标题「安装位置」「功能说明」，几行「运行方式」「版本」「官方名称」；
+  装不进的那家「插件格式因工具而异，此项仅提供 X 版本」；技能页「为 AI 提供特定任务的操作说明，各工具通用。」、
+  「随 Codex 一同更新，不可删除」、「OpenAI 官方技能已并入插件，请在「插件」页的「GPT 官方」中查看。」；移除确认里
+  「其他工具中的不受影响。如需使用，可再次「从文件夹导入」。」「其他工具中的不受影响。自定义连接如需使用，需重新填写。」。
+  教程里引到「装在哪里」「它会做什么」的几句和插件页示意图跟着改。发版前复查第 4 块 C4-45，yoyo 12-14 回「这些都要放进0.2.27」。
+- 买套餐框里「当前余额不足，可先充值至少 $x 后再用余额支付 / 去充值差额」只在这个套餐能用余额买（`allowBalancePay`）、
+  账号也支持余额买订阅（`supportsSubscriptionBalancePurchase`）时才摆（`AccountRecharge.tsx`）。#2270 加这句时只比了余额和标价：
+  历史账号的套餐全是 `allowBalancePay: false`，余额低于标价时照样叫客户先充值再用余额付，充完回来框里没有余额那一项，
+  只能再在线付一次。新加浏览器用例 `a plan that cannot be paid from the balance never offers to top up the shortfall first`
+  （夹具加 `planShortfall`），改之前红。0.2.27 发版前复查第 2 块。
+- 个人中心充值：按下「充值」先问价，这时按钮写「正在确认价格…」；价格没变、真开始开支付窗口了才写「正在打开支付窗口…」
+  （`AccountRecharge.tsx` 多记一个 `topupOpening`，每次按下从问价算起）。以前问价时就写「正在打开支付窗口…」，价格有变动时弹的
+  却是确认框。夹具 `topupQuoteHarness` 加 `holdNextPayment` / `releasePayment` 看开窗那一段。
+  发版前复查第 4 块 C4-40，yoyo 12-14 回「这些都要放进0.2.27」。
+- M4（接手 #2375）：点「充值」时已经把充值信息和报价一起重读（`quoteTopup`），却只拿旧的最低额核过金额；
+  现在按重读到的全站最低额和该渠道最低额再 `validateTopupAmount` 一遍，不够就停在原处、沿用现有那句
+  「充值金额不能低于 X，请输入整数」，不下单。夹具加 `raiseTopupMinimum()`；新浏览器用例在 main 上红（照旧按 10 下单）、改后绿。
+- B31「充值下单锁框」（接手 #2375，yoyo 12-15「全部按照推荐」）：报价框在 `operation.busy === 'payment'` 时给 Dialog 传 `busy`、
+  「取消」禁用（右上角关闭和 Esc 一并锁住），多一行「正在创建订单，已提交的订单无法在此撤回。」；买套餐的框本来就锁着，
+  提交期间多一行「正在提交，已提交的订单无法在此撤回。」。原来订单创建中点「取消」，框关了，订单照样建好、支付窗口照样弹出。
+  夹具的 `holdNextPayment` 扩到买套餐的两条下单路径；两条新浏览器用例在 main 上红、改后绿。
+- `electron/update-install-prompt.ts`：`considerIdleInstall` 在异步 `refreshServiceStatus`（最长等待 3 秒）返回后、真正写入 `backgroundInstall` 并触发静默安装前，完整二次复核 `idleVersion` 的全部空闲安装前提（电脑空闲或锁屏、窗口隐藏、无安装队列/CLI 工具/网络加速/视频生成/界面活跃任务、自动更新与免密码后台安装仍开启且未被其他路径抢先尝试）；若等待期间状态已变化则重置 `idleTried` 并重新排入轮询，避免当面关掉重开并在新进程里自隐藏（#1380）。
+- `electron/update-install-prompt.test.ts`：补齐服务状态刷新等待期间打开窗口、唤醒电脑、安装队列/CLI 工具/网络加速/视频/界面变忙以及远程关闭免密码安装或关闭自动更新时的中止与恢复重试单测。
+- 发版前复查第 4 块 C4-36（yoyo 12-15「全部按照推荐」）：注册时没勾协议就点「注册并登录」，勾选框下面那行
+  「请阅读并勾选同意《用户协议》和《隐私政策》」现在挂在勾选框上（`aria-invalid` + `aria-describedby`），读屏软件
+  Tab 回勾选框时连同红字一起念，跟别的输入框说错的办法一样；勾上后两样都撤掉。看得见的字和样子不变。
+  `features/auth/AuthFlow.tsx`，用例在 `features/auth/browser-check.mjs`。
+- 注册后自动登录回了成功、主进程那边却没登着（或登的不是这个号）时，不再提示「注册成功，已自动登录」并进软件开始配置：
+  同登录那条（`sessionMatchesLogin`），回登录框、账号密码填好、提示「登录状态未能保持…」，再点一次「登录」（接手 #2375 的 M1）。
+- 注册时邮箱疑似拼错（如 `@gmial.com`），客户坚持原地址再点「获取验证码」、验证码已经发出去以后，拼写提示后半句「如确认无误，请再次点击「获取验证码」。」还挂着，客户会以为没发成又去点。`AuthFlow.tsx` 记下验证码发到的地址（`codeSentTo`），发到这个地址以后不再显示这半句；前半句「您是否要填写 …？使用此地址」照留，不加新字。`features/auth/browser-check.mjs` 的拼错用例补了断言，旧代码上会红。出自登录注册找回界面审查第 3 条。
+- 本机记的撤回名单和放量（`release-guard.json`）记下是哪一站的，不是本包那一站的当没记过（`release-guard-store.ts`）。两套包
+  各读各站的状态文件，却共用这一个文件：历史账号的客户先被自动升到星芒站那套 0.2.27、再换装历史站那套，开机读到的是
+  星芒站那份；星芒站后来单独放量、单独撤回过时它的时间比历史站的新，`isOlderReleaseGuard` 就一直把历史站自己的状态文件
+  当旧的不用，版本卡、首页按星芒站的撤回名单报「已知问题」。0.2.27 以前写的（没有 `site`）算星芒站的；星芒站那套照旧不写
+  这一项，文件逐字不变。新加两条用例，改之前红。0.2.27 发版前复查第 2 块。
+- 手机遥控「手机端的对话」选了电脑上已有的那段以后切换或退出账号：`resetCodexSession('account-changed')` 只丢了内存里的
+  对话编号，设置里选的那段还在，手机下一句照旧 `thread/resume` 接回原账号的对话，跟本版已写的「不再沿用原账号的对话」对不上。
+  现在选的那段记下选它时登着的账号（`CodexRemoteChosenConversation.account`，`站点:用户编号`，没登录是 `站点:guest`，
+  由 main.ts 的 `currentAccount` 给；开机恢复登录、登录卡住重试时按要恢复的那个账号算），换了账号 `resolveChosenConversation`
+  不认它：回到新对话，原来开着对话的先说现有的「当前为新对话，Codex 无法读取此前的对话内容。」，电脑页显示新对话；换回原账号又接得上。
+  0.2.27 以前选的没记账号，头一次在登着的账号下接上时补记。不加新字。接手 #2375（GPT）R1；GPT 那套「重启、换号都要重选、
+  确认前不收任务」带一批新字，不收。
+- 手机遥控「手机端的对话」选了电脑上已有的那段以后，客户把 Codex 换了账号来源（当前账号 ⇄ 官方账号、DeepSeek，或连接名变了）：
+  Codex 按编号接对话时用的是这段对话自己记着的连接（model_provider），不是电脑上现在用的。Codex 0.177.3 沙箱实测：
+  切到别的连接名后 `thread/resume` 答回来的 `modelProvider` 还是旧的，旧连接表还在就接着走旧连接；表没了（切成官方账号）
+  就报 `modelProviderNotConfigured`，手机每句都回「无法继续该对话，请稍后重试…」。现在接之前比 `config/read` 的
+  `model_provider`（没写是 openai）和接上答回来的那个，不一样或报 `modelProviderNotConfigured` 就不接它：清掉选的那段，
+  回到新对话，开好以后发现有的「当前为新对话，Codex 无法读取此前的对话内容。」，这句照常交给 Codex。
+  `AppServerRequestError` 另带 Codex 报错 `data.type`（`kind`）。不加新字。接手 #2375（GPT）CX5 的遥控那半；
+  记录页、首页按编号续接那半（GPT 加了新提示句）不收。
+- 手机遥控开着的对话把「手机端使用的模型」改回「与电脑端相同」时，`turnModel` 读 `config/read` 失败原来返回 null，
+  这一句没带型号、`threadModel` 却照样记成已改回，之后每句都不再去读，Codex 一直用着之前单独选的型号。现在读失败时
+  这一句沿用之前的型号，给手机发「未能读取电脑端的默认模型，本轮沿用上一轮的模型，下次再尝试同步。」（`remoteMessages.modelFollowUnread`），
+  `threadModel` 不动，下一句再读，读到并带上才算改回。读到了但电脑上没写型号（官方账号没设过）跟以前一样不带、不提示，
+  另记 `remote.model-follow-unset`。接手 #2375（GPT）R5，yoyo 2026-12-15「全部按照推荐」（确认词「遥控型号沿用提示」）。
+- 「遥控」页离开时不卸载，「手机端使用的模型」那张单原来只在第一次进来时读一次电脑上的 Codex 模型。现在外壳传进
+  `active`，藏着再显示时经 `useReloadWhenShown` 重读（`useLatestRequest` 守住先后，重读时不清空）。接手 #2375（GPT）B24，
+  main 上新加的浏览器用例红、改后绿；GPT 同处带的 `ConversationRow` 换 key 不收。
+- 给客户看的那句并进 `home-click-burst.md` 的「## 用户」（0.2.27 更新说明超 60 句，yoyo 2026-12-14 回「说明并句照办」）。
+- 手机遥控一轮做完、回答头一次还在发（平台那头慢、在重发）时手机发「重试」：原来 `runtime.turn` 已清、`undeliveredAnswer`
+  还没留，看不出上一句已经做完，`runPrompt` 又把它交给 Codex，同一件事做两遍、扣两次钱。现在 `sendAnswer` 把头一次发送记在
+  `runtime.answerSend` 上，手机来的话（没有正在做的一轮时）先等它有了结果：送到了，「重试」跟补发一样回「上一条消息已处理完成，
+  回复即为上方内容…」、不重做；没送到的照 M03 补发那一套走。不加新字。接手 #2375（GPT）R4。
+- 手机遥控飞书、微信都开着、「手机端的对话」选的是电脑上已有的同一段时，两个渠道各自接上后都记着同一个对话编号，
+  Codex 的回执、审批按编号找渠道（`runtimeByThread`）只会送到先列的飞书：在飞书做完一轮再换到微信接着说，
+  回答和「完成」都送不到微信，微信一直停在「正在处理」。现在一份对话同一时间只归一个渠道：发话接选的那段时，
+  闲着的另一个渠道让出来（`startOverThread`），它下次发话再接回去；另一个渠道正在这段对话里做（或正在接它）时，
+  这一句回现有的「Codex 正在处理上一条消息…」、不交给 Codex。`runtimeByThread` 另外优先找正在做事的那个渠道兜底。
+  不加新字。接手 #2375（GPT）R3。
+- 遥控页飞书填错 App Secret 存失败，红条挂在页上；切到「微信」页签红条还在，看着像微信出错。现在换页签时，离开的那一种
+  自己的失败（动作名以渠道开头：飞书存凭据、微信登录、配对、开关这些）从红条收起；文件夹、模型这类跟页签无关的失败照旧挂着
+  （`CodexRemotePage.tsx` 的 `onLeaveMethod`）。不改任何界面文字。发版前复查第 4 块 C4-07。
+- 主窗口界面进程中断（`render-process-gone`）后自动重新加载，一分钟里第一次带 `recovered=<退出原因>` 回原页面：
+  `renderer-crash-recovery.ts` 的 `reload(restore)` 只在一分钟里第一次自动重载时给出原因（经 `rendererRecoveryReason` 只留小写单词），
+  第二次、询问框里点的、重新打开窗口补的照旧回首页，免得反复崩在同一页；`main.ts` 的 `resolveMainWindowUrl` 拼进地址并记一行
+  `renderer/process.gone.restore-page`。界面 `features/app/renderer-recovery.ts` 读一次后从地址里去掉，按托盘省内存重开那套
+  `restoredBoot` 走：回到 sessionStorage 记的那一页、开机提示和开机检查不再来一遍，角落挂「界面已自动恢复」
+  （「复制给客服」带中断原因，同时记成帮助框的「最近一次出错」）。以前回首页、什么都不说，客户以为聊天记录没了
+  （12-14 客户「对话框突然消失」，yoyo 12-15「崩溃回原页」赶进 0.2.27）。画布窗口、「界面无响应」里点「重新加载」不变。
+- B33（接手 #2375）：买套餐的框一打开、或套餐列表在后台重读，`followPlans` 就把框里那份换成后台列表里的同一个套餐，
+  原来记在套餐对象上的 `renewing` 跟着丢了，标题从「续费…」变成「购买…」。改成单独一个 `purchaseRenewing` 状态，
+  只在 `openPurchase` 时设。新浏览器用例在 main 上红（框一打开标题就成了「购买」）、改后绿。
+- 记录页每条的「继续对话」、首页 Codex 卡的「继续对话」带着记录 id 打开时，主进程先在记录里核对这一条
+  （`electron/ipc/handlers/launch.ts` 的 `verifiedResumeSessionId`）。以前核对不上（记录刚被删、读不出来、
+  文件夹对不上、认不出编号）就退回按文件夹接最近一条，客户以为接的是自己点的那条，实际是同一文件夹里的另一段；
+  现在不打开，报「未能找到所选对话，请重新加载后重试。」（yoyo 2026-12-15「续接找不到改」），读记录的原始报错
+  （可能带本机路径）不交给界面。接手 #2375（GPT）R8。
+- 清掉写死的 GPT Image 1、1.5（站上 2026-12-10 连同「图片模型-官方API直连」分组一起下架，星芒账号、历史账号两边都下了，yoyo 定「全清」）：
+  `ai-chat-protocol.ts` 删掉 `gpt-image-1` 的固定三种尺寸和两个型号的预设、1.5 及其快照「不可用且不列」那条规则；
+  画布声明（`canvas-contract.ts` 和 `canvas-preload.ts` 那份副本）的清晰度表不再点名 `gpt-image-1`；蒙版名单只剩 GPT Image 2 和它的快照；
+  画图技能两个脚本不再在本地拒 `gpt-image-1*`，`SKILL.md`、`references.md` 删掉「已经下线」那句。
+  账号里要是又列出这两个名字，照别的 gpt-image 型号处理，站上调不通时技能照旧按默认那串换。
+- 画布内核同步到 kernel-v0.1.23（xingmang-canvas #68）：内核那边同样删了 GPT Image 1 预设、固定尺寸、1.5 不列和蒙版名单里的两个旧名。
+- Grok 分组新上的 Grok 图片型号按名字认（`grok-imagine-image*`），本来就会出现在出图菜单里，没改。
+- 测试：原来专测这两个型号的用例改成测 GPT Image 2、即梦、Grok 或隐藏的快照名；只把 `gpt-image-1` 当随便一个型号名用的夹具没换。
+- F4（接手 #2375）：`buildBalanceRunway` 以前把订阅剩下的额度当成一直能扣，只用订阅、还剩 10 天到期却说「预计可用 56 天」。
+  改为订阅那一段最多算到到期日：先扣订阅时订阅那几天在前、钱包接着；先扣余额时钱包在前，订阅只剩到期前没过完的那段
+  （`UsableSubscription` 新加可选的 `walletFirst`，扣费顺序是「优先用余额」时为 true）；订阅赶在到期前用得完的，算法同以前。
+  撑不到的原因是到期、不是钱不够时（只用订阅，或先扣余额后订阅到期）不算「余额低」：首页「仅剩 $x……用尽后工具将暂停使用」
+  和侧栏「余额不足，」说的都是钱，快到期另由首页订阅到期提醒说。`balance-runway.test.ts` 的 `plan()` 默认到期日从
+  2026-11-01 挪到 2099 年：能扣的订阅一定没过期，原来那个日子在今天看已经过了，跟到期日有关的用例各自给 `endsAt` 和 `now`。
+- S5（接手 #2375）：扣费顺序是「只用订阅」、订阅额度用完或过期以后，`resolveUsableSubscription` 读不到能扣的订阅，
+  `buildBalanceRunway` 就退回按钱包余额算天数，首页、余额提醒、个人中心照余额说「预计可用 N 天」，可这类账号的工具请求
+  根本不扣余额。`buildBalanceRunway` 加可选的 `subscriptionOnly`：没有能扣的订阅时不算天数、不报「余额低」；
+  `useUsableSubscription` 按账号快照的 `billingPreference` 给出它，经 `App` 传到首页、`AccountMoneyProvider`
+  （余额提醒）和个人中心那份摘要。没订阅时余额卡、余额本身照旧显示，只是不推算天数。
+- 接手 #2314（Antigravity 12-06 开），只留恢复排队那一半：新增 `SystemService.restoreConfigBackup`（`electron/official-credential-service.ts`），把写回磁盘（`ConfigBackupStore.restore`）、登记来源（`adoptRestoredConfig`）、对齐官方记号和 Codex 技能（`alignRestoredAccountSource`）放进同一次 `serializeConfigWrite`。以前写回磁盘不排队、后两步各排各的，线路跟随、开机补设置、画图工具登记能插在中间改同一份配置。里面两步传 `alreadyLocked` 不再自己排队（这条队不可重入）。`backups:restore` 和 `config:switch-account-source` 失败回滚都改走它；`ConfigBackupStore.restore` 前后各调一次 `noteToolConfigWrite`，首页 3 秒读缓存当场作废（T10）。
+- 原 PR 另一半没收：把 `backups:list/create/inspect/restore` 和 `diagnostics:run`、`diagnostics:check-connection`、`diagnostics:check-external-connection` 改成 `account: 'scoped'`。scoped 的通道换账号时要等它跑完，跑完发现账号换了就报「账号刚刚切换，请重试」：检查页的检测和连接自检在登录、换号那一下会卡住或报这句，已经写回磁盘的恢复也会被说成失败。
+- 给客户看的那句并进 `fix-v2-request-guards-and-dialog-busy.md` 的「## 用户」（0.2.27 更新说明超 60 句，yoyo 2026-12-14 回「说明并句照办」）。
+- 记录页表格的操作列写死 126px，有「继续对话」的那一行两个按钮要约 145px（开「大字」更宽），最右边的「…」被切掉一截，
+  表格底下一直多出约 9px 的横向滚动条。操作列宽度改成跟着小字字号算（`business.css`），默认和「大字」下都整个露出来。
+  不改任何界面文字。发版前复查第 4 块 C4-05。
+- 记录页详情改成书面说法：「修改过的文件」「执行过的命令（仅显示名称）」「查看全部」；对话截断的提示「仅显示部分对话」
+  「如需查看完整对话，请点击「导出对话」。」；复制编号的提示「对话编号已复制」（按钮本来就叫「复制对话编号」）；
+  导出保存框标题「导出对话」（`electron/ipc/handlers/sessions.ts`，跟按钮同一个叫法）。
+  发版前复查第 4 块 C4-44，yoyo 12-14 回「这些都要放进0.2.27」。
+- 主进程按剩余页数把页码退回上一页（`provider-sessions.ts` 的 `Math.min`），记录页这一次读取的页码跟着校正，翻页器显示读回来的页码；
+  读回来前已经翻页的不动。接手 #2375（GPT）B23，main 上新加的浏览器用例红、改后绿。
+- 给客户看的那句并进 `home-click-burst.md` 的「## 用户」（0.2.27 更新说明超 60 句，yoyo 2026-12-14 回「说明并句照办」）。
+- `provider-sessions.ts`：发现记录文件时，一时读不了的（`EBUSY`、`EMFILE`、`ENFILE`、`EAGAIN`）等 100、400 毫秒各再读一次；
+  读的时候被删掉的（`ENOENT`、`ENOTDIR`）不算出错；条目或文件超过上限不再整个工具抛错，停在上限、交出已经找到的（上限不放宽）；
+  记录目录在但系统不让看，不再当成「没有记录目录」。读不全时 `ProviderSessionCapability.readFailed` 为真（Codex 记录库读不了、
+  格式认不出来时也是），这样的一轮不留给 `reuseRecentScan`，也不按它清探测缓存。记录页有 `readFailed` 时显示一行
+  「部分记录未能读取」+「重新读取」（`sessionsReadFailed`，下线的 Gemini 不算）。接手 #2375（GPT）B22，yoyo 12-14 回
+  「那不是应该修复这些原因吗」「记录短提示」；main 上新加的用例红、改后绿。GPT 同文件的 `resumeTarget`（R8）不收。
+- 设置冲突（#2375 C3、G1，yoyo 12-15「全部按照推荐」里的「设置冲突提示」）：Claude Code 的设置里客户自己打开了云平台开关
+  （CLAUDE_CODE_USE_BEDROCK / VERTEX / FOUNDRY 等，打开后它不走 ANTHROPIC_BASE_URL），或 Grok CLI 的 allowed_models
+  没收星芒写的默认型号时，`inspectProviderConfig` 回 `configurationConflict`，合并保存（含改用当前账号）不再写、直接说那一句；
+  重置和切回官方照旧。首页卡片和页头显示「设置冲突」，给「打开配置文件夹」；新手引导第 3 步不算连好。
+  那句话在 `electron/configuration-conflict.ts`（渲染层可值导入），GPT 原句里的技术词不用。
+- 发版前复查 J-1（yoyo 12-15「登录提示去站名」「切换提示去站名」）：两套包共用的提示不再写「星芒账号」。主进程没登录时
+  抛的 15 处「请先登录星芒账号」改成「请先登录账号」（画布、画图技能、聊天取密钥、登录后自动配密钥，`ipc/handlers/` 下
+  作品库四处、窗口、导入导出、打开配置文件夹、视频、对话、密钥两处）；`new-api-client.ts` 那句只在星芒账号那一路，不动。
+  画布切账号时的 5 句（含 `main.ts` 换账号时那句）、`account-cli-provisioner.ts`「已停止本次密钥初始化」、
+  `chat-credential-coordinator.ts`「已停止本次 AI 聊天初始化」（顺手补了空格）开头的「星芒账号」改成「账号」；检查页自检
+  没写密钥时那句改成「请先在首页登录账号并写入密钥，再进行自检」；视频页没登录时那句改成「生成视频将使用账号额度，请先登录。」。
+  界面按「请先登录」比对的地方（`chat/state.ts`、`app/account-read-error.ts`）照旧对得上。
+- S3「订阅扣费提示」（接手 #2375，yoyo 12-15 回）：星芒账号开通订阅后那条不管扣费顺序都写「工具请求将按「扣费顺序」
+  优先使用订阅额度。」，选了「只用余额」的订阅一分都不扣。`subscriptionToolsNotice` 加可选 `preference`：「优先用余额」
+  写「工具请求将按「扣费顺序」先扣除余额，余额用尽后使用订阅额度。」；「只用余额」黄条「订阅额度暂不会使用」并说明去
+  「扣费顺序」改；另两种照旧。充值页记一个 `'preference'` 标记、渲染时按眼下的扣费顺序取那句，客户在下面改了就跟着换。
+  夹具加 `billingPreference=` 参数；新浏览器用例在 main 上红、改后绿。
+- 检查页「带着检查结果找客服」交给反馈页的草稿，只列这一页上算问题的：「需要处理」那一组、出了问题和没测完的连接。
+  以前「可选」那组（没装的可选工具，比如没装的 Grok CLI、Python）和「未配置」的连接也列成「异常或待处理检查项」
+  「连接自检异常」，只用一个工具的客户一点，草稿里一串没装的工具。草稿的字一句没改，逻辑抽成 `HealthPage.tsx`
+  顶层的 `healthSupportDraft` 好单测。GPT 大合集 #2375 的 B28，yoyo 12-15 回「全部按照推荐」（不加字，直接修）。
+- 官方安装器装的 Claude Code 改用星芒安装时，官方那份已经卸掉、星芒那份装到一半点「取消」：以前提示
+  「已取消，Claude Code 仍为 v…」（按卸之前的检测结果说），卡片刷新后却是「未安装」；现在照没装过时那句
+  「已取消安装 Claude Code，未残留文件」说（接手 #2375 的 L1）。先下载核对再卸官方那份的顺序调整没做，
+  卸完到装上之间取消仍会留下「未安装」，再点一次「安装」即可。
+- 工具线路探测给每条线路一个总时限：读系统代理（PAC）、读环境变量代理、设代理会话这几步不接受取消，以前卡住时整轮探测一直不回，
+  线路切换跟着停住；现在都算进同一个时限，过了时限按超时算，迟到的结果不影响下一轮，下一轮重新设代理。
+- 直连探测：请求、发送时同步抛错也记成这个地址的结果；时限到了主动结算每个已发出的地址，不再发还没轮到的地址；
+  不理会取消的连接也在时限内收尾，取消后迟到的错误只丢掉。证书没过时另读的那次证书诊断同样受时限，读不到不改结论。
+  经代理的探测在拿到响应前、读正文时都受时限（`raceAbort`）。
+- 接手 #2375（GPT）startup-probes 里线路探测这一组，main 上新加的 13 条用例红，改后绿。同组里工具线路换成「只刷新状态」的通知、
+  重查合并、三线全挂每轮都更新、蒙版压缩、账号恢复续期、卷检查复用另行处理。
+- B30（接手 #2375）：充值表单以前把后台给的支付渠道全摆出来，可余额充值只会按易支付下单（星芒账号走
+  `/api/user/pay`，历史账号的渠道本来都记成易支付），「实付」也是按易支付问的价；后台开着 Stripe 时客户选它充值，
+  报价和订单都对不上。`recharge.ts` 加 `topupPaymentMethods`，充值表单（渠道单选、默认渠道、下单前复核那次、
+  「没有可用的支付渠道」空态和买套餐框里「去充值差额」）只认易支付的渠道，订阅照旧用全部。生产上有没有开 Stripe 没核。
+  `e2e/v2-business-fixture.tsx` 默认渠道从只有 Stripe 改成 Stripe + 支付宝（充值用支付宝，所以充值那几条用例的
+  「实付」带上 ¥），`multiPayment` 加一个最低 20 的微信支付替掉原来最低 20 的支付宝，新加 `stripeOnly`。
+- 设置页「迁移到新电脑」导入时，常用语按实际写进去的数说话：导进来写「已导入 N 条常用语。」，全都已有写
+  「文件中的常用语均已存在于本机。」，存满了写「另有 N 条常用语未导入，本机最多保存 30 条。请在聊天页整理后重试。」。
+  以前只导常用语时写进去了，却提示「文件中的设置与本机一致，无需修改。」。批的是「只导常用语时」，所以只在文件里没有对话时说；
+  带着对话的文件照旧只说对话（存满了放不下的常用语这时也不另说）。`mergeImportedPhrases` 改回传
+  added / existing / skipped（文件里重复的一句只算一次，按存盘时遮掉密钥后的样子比，带密钥的一句不会每导一次多存一条），
+  `ChatImportResult.phrases` 只在文件里带了常用语时有。没登录时常用语照旧不导，提示不变。
+  GPT 大合集 #2375 的 B29，yoyo 12-15 回「全部按照推荐」（确认词「迁移常用语计数」）。
+- 设置页「迁移到新电脑」导入带着对话的文件时，本机常用语存满、放不下的那几条也接在对话那句后面说
+  （例如「已导入 3 个对话。另有 2 条常用语未导入，本机最多保存 30 条。请在聊天页整理后重试。」）。以前带对话时常用语一概不提，
+  放不下的悄悄丢了。导进来几条、都已有照旧只在文件里没有对话时说，带对话的提示其余一字不变。
+  #2466（B29）留下的缺口，确认词「常用语满了也说」。
+- 设置页「迁移到新电脑」没登录时导入，文件里的常用语也跟对话、视频并进那一句「文件中的 … 需登录后再次点击「导入」。」
+  （例如「文件中的 3 个对话和 2 条常用语需登录后再次点击「导入」。」）。常用语跟聊天记录一起按账号存，没登录时本来就没导，
+  以前不提，只有常用语时还说「无需修改」。`DataTransferImportOutcome.filePhrases` 由设置页按文件里能用的常用语数交来。
+  #2466（B29）留下的缺口，确认词「登录再导常用语」。
+- 设置页「迁移到新电脑」导入前，分镜页在合成视频或出分镜图时先拦下：写「视频正在合成，请待合成结束后再导入。」
+  「正在生成分镜图片，请待生成结束后再导入。」。以前只看聊天在不在回复（D41），导入照样卸下「创作」页，后台那次合成
+  被掐断、出分镜图那几张可能照样扣了费。`transfer.ts` 的 `importBlocker` 跟退出提示共用 `activeRestartWork` 的登记
+  （'video-compose'、'video-image'、'chat'），选文件前、两道导入队排完卸页前各看一次，作品导完重挂「创作」时同样不动；
+  只带作品的文件也先看。GPT 大合集 #2375 的 B26，yoyo 12-15 回「全部按照推荐」（确认词「合成时不导入」）。
+- 外壳几页共用一个滚动区：切走后别的页恢复滚动位置、窗口大小变化、内容重排都会触发教程页的滚动监听，原来每次量都记进度，切走就被记成读到底。
+  现在只在教程页是当前页（`active`）、窗口可见、文章确实显示在滚动区里、且这次是往下滚（滚动区高度没变）时才记；点步骤跳转直接记那一步。
+  接手 #2375（GPT）B13，main 上新加的浏览器用例红（切走后进度记成 4），改后绿。
+- 给客户看的那句并进 `home-click-burst.md` 的「## 用户」（0.2.27 更新说明超 60 句，yoyo 2026-12-14 回「说明并句照办」）。
+- 更新包签名分站（0.2.27 发版前复查第 2 块第 9 条）：两套包（星芒站、历史站）版本号、文件名一样，又用同一把钥匙签，老签名只签「版本号 + 文件地址 + SHA-512」，能往桶里写东西的人把一个站的清单连包拷进另一个站的目录照样验得过。现在 `publish-release` 给每一项签两个：老格式的 `xingmangSignature` 照签，0.2.26 及更早的客户端照旧能升；新加的 `xingmangSiteSignature` 签的内容多一行站名（`xingmang-update-signature/v2`）。0.2.27 起的客户端（`update-package-signature.ts` 的 `verifyUpdateEntrySignature`，按 `package-site.ts` 定的本包那一站）只认分站签名：只带老签名的当没签名拒装，签的是另一站的报 `UPDATE_SIGNATURE_OTHER_SITE`（客户看到的字跟签名不对一样，没有新字）。
+- `scripts/update-manifest-signature.cjs` 的 `sign` / `verify` / `rollback` 都要带 `--site xm|api`，没给、拼错不签不验；`publish-release.yml` 按目录写死站（Linux 只有 `xm`），发完按各自的站再验一遍线上清单。`rollback-release` 退回 0.2.18～0.2.26 只带老签名的星芒站备份时，老签名先验过、再跟 GitHub Release 上同版本的安装包逐字节对上，才补上 `xm` 的分站签名，老签名原样留着；GitHub Release 上没有那个包就原样退回并给黄色提示。历史站备份从 0.2.27 起发布时就带齐两个签名，只验不补。
+- 升级冒烟（`upgrade-smoke.cjs`）照发布的签法给假更新源签两个签名，站按打包用的 `XINGMANG_PACKAGE_SITE` 取，装上旧版本后核对它就是这一站的包；`scripts/update-manifest-signature.cjs` 进了 `ci-change-scope.cjs` 的升级冒烟名单。
+- `AccountCalls` 拼查询时把默认时间段放到 `filter` 后面：筛选框起止时间空着时 `accountTimeRange` 给的是两个 `undefined`，
+  原来会把默认那段盖掉。默认那段只在 `filter` 没有起止时间时才有，客户自己填的不受影响。接手 #2375（GPT）M5，
+  main 上新加的浏览器用例红、改后绿；GPT 同处的看板共用快照、明细为空的新提示、计费算式不收。
+- 创作页视频顶栏「在创作工坊中打开」在这条视频编写分镜、生成或合成时灰着，悬停写「视频正在生成或合成，完成后可在创作工坊中打开」，
+  `openVideoInCanvas` 再按 `session.isBusy` 拦一道（`CreatePage.tsx`）。以前忙时也能转：还在出的镜头只带着请求号过去，工坊不会去取，
+  那几格是空的，片子出完只回原视频工程。跟删除按钮忙时灰着同一个判断。发版前复查第 4 块 C4-12，yoyo 12-14 回「第四块字全按推荐」。
+- 创作页视频顶栏「在创作工坊中打开」转过一次的再点，打开上次转过去的那个画布项目，不再每点一次新建一份同名副本；
+  那一份归档、删掉了（重读后的画布项目清单里没有）才再转一份。转到哪个项目记在这条视频自己的文件里
+  （`VideoStudioItem.canvasProjectId`，`useVideoStudioLibrary` 的 `rememberCanvasProject`，不动时间、不换版本号），
+  只拿来跟当前账号的画布项目清单比对，打开走原来的「打开画布」那条通道，主进程和通道都没改。
+  发版前复查第 4 块 C4-13，yoyo 12-14 回「第四块字全按推荐」（按 A「工坊开旧份」，不用新字）。
+- 视频合成（分镜视频「合成」、工坊导出）写到一半界面重新加载（崩溃后自动重载、客户点「重新加载」）时，窗口还是那个，
+  主进程那边的导出写入会话和临时文件却只在窗口销毁时清，新页面永远不会再结束或放弃它们；漏两次后这个窗口再合成就一直报
+  「同时进行的视频导出任务过多，请等待完成后重试」，只能重启星芒。现在页面换了新文档（`did-navigate`）或渲染进程没了
+  （`render-process-gone`）时也收掉这个窗口的导出会话和临时文件，跟画布窗口的 `abortLocalExportsForSender` 一样；
+  在途的付费视频生成不动，新页面照旧接着等（`ipc/handlers/ai-video.ts`）。不改任何界面文字。发版前复查第 4 块 C4-08。
+- 视频库里的视频文件（`ai-video-asset-store.ts`）读的时候碰上几种极少见的情况：文件或它所在的文件夹成了链接、多出一个硬链接、
+  大小不对、读之前或读到一半被换掉，原来把「AI 视频资产不能经过符号链接或目录联接」「AI 视频资产必须是单链接普通文件」
+  「AI 视频资产文件在读取过程中发生变化」这类句子原样交给界面。现在界面统一显示「视频文件读取失败，请重试」，具体是哪道检查没过
+  放在报错的 `cause` 里（日志、用例照样看得到）。检查一道没少、顺序不变，只换了给客户看的那句。发版前复查第 4 块 C4-47。
+- 视频页收起的「想法」原来在 effect 里补 `inert`：还在生成的那条视频切到别的视频再切回来时，这一块是重新挂上的，
+  `collapsed` 没变、effect 不再跑，新挂上的那块没有 `inert`，用键盘的人能 Tab 进看不见的输入框，读屏也会读到它。
+  改成直接写 JSX 属性 `inert={collapsed}`（`VideoStudioPage.tsx`）。不改任何界面文字。发版前复查第 4 块 C4-06。
+- 视频页重新生成时，上一单没等到结果就失败了、还记着请求号的那几段，轮到时会先拿请求号接回（接得回来不再扣费），
+  确认框却只说「将再次扣费」「每段单独计费」。现在这种情况在确认框最后加一句「其中 N 段将先接回上次已提交的任务，
+  接回成功不再扣费。」（`videoStudioResumeCount` 和 `runShot` 判法一致：有请求号、不是结果不明、不在生成中）。
+  对话页重新生成这样一条视频回复时，第一句从「重新生成会发起新的付费请求，并替换此条及之后的回复。」换成
+  「将先查询上次已提交的任务，查到即取回、不再扣费；查不到才会发起新的付费请求。此条及之后的回复将被替换。」
+  （按 `chatVideoRetry` 判为 resume 时）；结果不明、全新的照旧。发版前复查第 4 块 C4-30。
+- 视频剪辑给分镜画图时，跟对话出图一样先问再停（yoyo 2026-12-09 同意「分镜图也问」）：画分镜图走的是对话页那份出图服务，换账号、退出登录、退出软件、重启装更新都会把它停下，图不收、钱可能已经扣了，原来四处都不问。`useVideoStudio.ts` 画图时登记进 `chat-image-work.ts`（换号、退出登录那一问，字用「停了也收图」那句）和重启点名（`RendererRestartWork` 加 `'video-image'`，`ipc-contract.ts` 只加类型值、不加通道，解析器 `parsers/system.ts` 同步放行）；`quit-blocking-tasks.ts` 重启清单多一行「视频剪辑仍在生成分镜图片」，退出软件问「视频剪辑仍在生成分镜图片，现在退出将中止生成，可能已产生扣费。」（对话也在回复时只问对话那句）。出自 0.2.25 创作页深查第 2 条。
+- 给客户看的那句并进 `chat-image-finish-after-stop.md` 的「## 用户」（0.2.27 更新说明超 60 句，yoyo 2026-12-14 回「说明并句照办」）。
+- 视频工作台镜头卡对齐（创作界面走查第 8 条，不改字）：`.video-studio-shot` 右边那一列从 `auto` 改成 `minmax(208px, auto)`，按最宽的「重新生成」加三个小按钮留宽度，已生成、没生成、用现成片段的几张卡输入框一样宽；时长、开头剪掉、结尾剪掉三个下拉 `min-width` 112 → 100、间距 16 → 12，1280、1100 宽的窗口都排得下一行（原来「结尾剪掉」单独掉到下一行）。窄到一列时照旧。
+- 视频出好后签名下载地址下不动（存储那边拒绝、连不上、超时、交来的不是视频或校验对不上）时，当场改从中转自己的下载口
+  `/v1/videos/{id}/content` 再取一次（带密钥，签名地址那次照旧不带），中转那边也没下下来才报它的原因、任务记录留着下次启动再取。
+  以前签名地址一失败就报错，已付费的片段要等下次启动（0.2.27 发版前复查 C4-29，出现频率是推测）。客户点了停止就不再退。不加新字。
+- B17（接手 #2375（GPT），yoyo 12-15 回「视频停止补查」）：主进程回 `mayStillComplete`（或取消报错）时并不知道扣没扣费，以前对话页
+  `chatVideoBilledNotice`、分镜页 `stopGenerating` 的提示都写「已提交至服务端并完成扣费」。两处换成批准的原句（常量名没改，
+  只改注释说明）；对话页确认框的 `videoWaitNote` 一并改。分镜页「打开文件夹」改成只认「保存至作品库」「AI 作品文件夹」，
+  新那句提到作品库只是请客户核对，不挂按钮。只改字，停下后照旧按原请求号接回（`resumeVideo` / `resumeClip`）。
+  出图停止那几句、分镜页确认框里「如中途停止，已提交至服务端的片段仍将生成并扣费」和教程里同义那句没给他看过，这次不动。
+- 视频页分镜「AI 生成图片」出图扣过费、照链接没下下来时，那一镜的红字下面放「重新下载」（下载中「正在重新下载…」），
+  旁边小字「图片仍可重新下载，不会再次产生扣费」，字全用对话页现成的。点了走 `chat:retry-image-download`，拿画图那一次的请求号
+  让主进程照留着的链接再下一次，不发生图请求、不扣费；下成了跟当时就下成一样换上这张图，没成按原因换说明（链接失效、换过账号时按钮去掉）。
+  `project.ts` 新增 `drawDownload`（只在这一次打开页面时有、不存）、`setVideoStudioShotDrawDownload`、`recoverVideoStudioShotDrawing`。
+  发版前复查第 4 块 C4-10（yoyo 回「第四块字全按推荐」）。
+- 视频任务记录（`ai-video-task-store.ts`）读不出来时不再改名清空：文件系统这一层打不开（被杀毒、备份程序占着，
+  没权限，盘出错）原样留着、照实报错，被占着、没权限这几种先隔 100、400 毫秒再读两次；只有读全了却解析不了、
+  或被安全检查拒绝的才照旧挪到 `.corrupt-…bak`。以前读失败一次就改名、按空列表往下走，下一次写入把空的写回去，
+  还没取回的已付费视频全丢（0.2.27 发版前复查 C4-27）。不加新字。
+- 服务端已经收下视频、本机任务记录写不进去（磁盘满、文件被杀毒软件占着）时，主进程不再当场报「视频任务已创建但本地恢复记录
+  保存失败」放弃，而是照常查进度、下载；只有等不下去（客户点停止、查不到进度、盘满存不下）要说「下次启动时将继续查询」之前
+  再写一次记录，还写不进去才照实报记录丢了那句。片段存进去以后任务记录改不过来也照样交出片段，不再报失败让客户再点一次
+  （`ai-video-service.ts`，0.2.27 发版前复查 C4-26）。不加新字。
+- B16（接手 #2375（GPT），yoyo 12-15 回「视频存不上不交」）：对话页 `submitVideo` 以前 `saveNow` 吞掉保存失败照交，现在
+  `saveNow` 回 `boolean`，没存下就照「已停止」收起这一条、不交，横条换成 `chatVideoUnsavedMessage` 配「仅重试保存」
+  （`retrySave` 只存一遍，成功报 `chatSavedOnlyNotice`）；之后自动保存再失败也保持这一句。历史记录整份读不出来（本来就不存盘）时照旧。
+- 分镜页：`VideoStudioSource` 加 `save()`（`useVideoStudioLibrary` 记每条最新存下的版本号），`submitShot` 等这一笔存下了才
+  `generateAiVideo`；没存下就把这一镜和排着队的放回去、报 `videoStudioUnsavedMessage`；存的这一小会儿点了「停止生成」也不交。
+  「无法保存此分镜」那条提示加「仅重试保存」（`retrySave`，成功报 `videoStudioSavedOnlyNotice`）。
+- GPT 同处的「撤回到发送前、把字放回输入框」（`restoreBeforeDispatch`）、编辑框里的保存提示、创作页列表的重试按钮不收。
+- 视频提交的 60 秒时限另加上传正文的时间：按 1 Mbps 上行估（`ai-video-service.ts` 的 `videoUploadAllowanceMs`，正文字节数
+  ÷ 128 KiB/s），只有文字的提交几百字节等于不加。以前从发起算起，MiniMax 带 50MB 参考素材、上行 5Mbps 要传 80 多秒，
+  到 60 秒自己掐断报「视频提交结果不明确」（0.2.27 发版前复查 C4-18）。没做成复查建议的「传完再开始算」：Electron 45.4.1 的
+  `net.fetch` 先把整个正文读进内存、带长度一次发出，流式正文也一样，又不让用分块传输，拿不到上传进度（12-15 实测）。
+  正文照旧整段交给 fetch，线路那层换线路重发不受影响。不加新字。
+- 历史站那套包的欢迎页第三张小卡片写「聊天、出图、画布，用的是同一个账号。」，不再提视频剪辑（历史账号没有视频模型，
+  创作页对它是不支持）；星芒站那套照旧。`package-accounts.ts` 的 `packageAccountCopy` 多给一个 `video`，`Welcome` 收 `packageSite`。
+  发版前复查第 4 块 C4-39，yoyo 12-14 回「这些都要放进0.2.27」。
+- Windows CI 的 vitest 从四片切成五片（`test:vitest:1~5` 改用 `--shard=i/5`，`quality.yml` 的矩阵加一个 `vitest-5`，上限仍是 15 分钟）。
+  12-15 那天四片一起贴着 15 分钟：最近十二次全绿的运行里四片各跑 6.5~14.2 分钟、每一片都有过 12 分钟以上，#2503 的第四片 14.5 分钟，
+  #2506 的第二片跑到第 315 个文件被 15 分钟掐掉（没有用例红）。整个 vitest 已到约 41 个机器分钟。
+- `scripts/vitest-shards.mjs` 的用时表按这十二次运行（当天 main 每次推送都把上一轮取消了，没有跑完的，所以取 PR 的运行）逐文件中位数重量，
+  收 4.5 秒以上的 77 个文件；按新表发五片，每片计划 8.4 分钟，同样十二次的实际用时折算下来每片 6.5~10.6 分钟。
+- `electron/system-service.test.ts` 在这十二次里一个文件占 98~225 秒（中位 147），几乎全在 `describe('createSystemService')` 那一段的 123 条用例上。
+  这一段按主题搬成三个文件：`system-service.test.ts`（设置读写、Console 密钥与官方账号、查工具与 Git、验密钥，以及后面其余的 describe）、
+  `system-service.route-follow.test.ts`（线路偏好、按选中的线路写配置、自动换线路跟着写）、`system-service.model-catalog.test.ts`
+  （保存进注入的目录、Codex 型号目录、开机换下架型号、Claude Code 备用型号和 /model 菜单）。三个文件都包在同名 describe 里，
+  346 条用例的完整名字一条不差；共用的 `createService`、临时目录和每条之后的复原挪进 `system-service.test-support.ts`。
+- WorkBuddy 里已经有星芒的一条模型、再新增一条时，保存后的自检测的是刚加的那条，不再拿以前存的第一条顶替（#2375 O3）。
+  `resolveExternalToolProbeCredential` 多一个可选的 `savedModel`，只看 WorkBuddy；那条读不到时不交密钥，自检照「配置中未读取到可用的密钥或模型」说。
+  首页那一行照旧取第一条。
+- 桌面构建把画布内核的 `timeline/composition-binding` 换成 `src/renderer-v2/features/video-studio/canvas-timeline/load.ts`（`canvas-v2/vite.config.ts` 只替换时间轴宿主这一处固定导入，内核同步副本不改），按需加载的 `codecs.ts` 复用创作页「视频」拼片的 mediabunny、字幕排版和挑编码（`compose.ts` 导出 `readableFormats`、`musicFormats`、`mediabunnyEncodeProbe`）。浏览器解码、编码的英文报错换成中文一句；画布读写函数自己的报错（换了账号、已取消）原样交回。
+- `canvas-v2/package.json` 登记 mediabunny（与根目录同为 `^1.61.4`，锁文件由 `trim-canvas-lockfile.cjs` 裁出），`docs/canvas-third-party.json`、`docs/CANVAS-THIRD-PARTY.md` 补记 MPL-2.0；网络和凭据两道画布边界门禁把这个目录一起扫，渲染边界门禁另核替换只对时间轴宿主生效、并拿内核接口类型检查加载入口。
+- 真浏览器用例（`video-studio/browser-check.mjs` 的 workshop 三条）走内核合成加桌面编解码：剪两段、带字幕和配乐合成后量颜色、字幕和声音，另核宿主报错原样上屏并释放保存、字幕放不下时不开写入。接手 GPT #2375 的 canvas-timeline-export 一组；它按构建标记藏时间轴那套不收（kernel-v0.1.30 起没接合成时只给「保存原片」，不再假装导出）。
+- 发版前复查 J-3（yoyo 12-15 回「创作工坊」，即「卡片叫工坊」）：画布窗口统一叫「创作工坊」，跟视频页「在创作工坊中打开」
+  同一个名字。创作页起始卡片、画布窗口标题（`canvas-window.ts` 的 BrowserWindow 和 `canvas-v2/index.html` 的 `<title>`，
+  页面读进来后标题栏用的是后者，两处写成同一句「创作工坊 - 星芒AI管理工具」）、卡住时「创作工坊暂时无响应。」、画布教程
+  「左侧创作 › 创作工坊 › 项目中心」都改了；顶部搜索加「创作工坊」「工坊」两个词，搜旧名「无限画布」照样找得到。
+  「画布项目」「添加到画布」「打开画布窗口」照旧，指的是工坊里的项目。`phase4-unified-creation-studio.md` 客户那句的
+  「无限画布」跟着换成「创作工坊」。画布里没开项目时左上角那句由内核下一个 tag 带进来。
 
 ## 0.2.26 - 2026-12-04
 
