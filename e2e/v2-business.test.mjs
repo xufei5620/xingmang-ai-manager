@@ -3610,6 +3610,22 @@ test('a purchase dialog left open follows a reread plan list instead of charging
   }
 })
 
+// S3「订阅扣费提示」（yoyo 12-15 回）：开通订阅后那条按扣费顺序说。选了「只用余额」的，订阅一分都不扣，
+// 以前照样说「工具请求将按「扣费顺序」优先使用订阅额度。」
+test('the notice after a new subscription follows the billing order the account uses', async () => {
+  const page = await fixture('page=account&accountTab=recharge&subscriptionExternal=1&planBalancePay=1&billingPreference=wallet_only')
+  try {
+    await page.getByRole('button', { name: '购买', exact: true }).click()
+    await page.getByRole('dialog', { name: '购买外部订阅' }).getByRole('button', { name: '使用余额支付 $5', exact: true }).click()
+    await waitForToast(page, '外部订阅已开通')
+    await page.getByText('订阅额度暂不会使用', { exact: true }).waitFor()
+    await page.getByText('当前扣费顺序为「只用余额」，工具请求不会扣除订阅额度。如需使用订阅，请在下方「扣费顺序」中选择「优先用订阅」或「只用订阅」。', { exact: true }).waitFor()
+    assert.equal(await page.getByText('工具请求将按「扣费顺序」优先使用订阅额度。', { exact: true }).count(), 0)
+  } finally {
+    await page.close()
+  }
+})
+
 // 余额不够买套餐时那句「可先充值至少 $x 后再用余额支付」只给能用余额买的套餐：历史账号的套餐都不能用余额买，
 // 照着充完回来框里照样没有「账号余额」那一项，只能再在线付一次（0.2.27 发版前复查）。
 test('a plan that cannot be paid from the balance never offers to top up the shortfall first', async () => {

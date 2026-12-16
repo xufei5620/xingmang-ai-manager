@@ -320,7 +320,8 @@ export function AccountRecharge({
   const [redeemOpen, setRedeemOpen] = useState(false)
   const [payment, setPayment] = useState<PendingPayment | null>(null)
   const [paymentTerminal, setPaymentTerminal] = useState<PaymentTerminal | null>(null)
-  const [subscriptionTools, setSubscriptionTools] = useState<ReturnType<typeof subscriptionToolsNotice> | null>(null)
+  // 'preference'：星芒账号开通了订阅，那句话按眼下的扣费顺序说，客户在下面改了扣费顺序就跟着换（S3）。
+  const [subscriptionTools, setSubscriptionTools] = useState<ReturnType<typeof subscriptionToolsNotice> | 'preference' | null>(null)
   const paymentChange = useRef(onPaymentChange)
   paymentChange.current = onPaymentChange
   const openTradeNo = payment?.tradeNo ?? null
@@ -333,7 +334,7 @@ export function AccountRecharge({
   function applySubscriptionToTools() {
     subscriptionPurchased?.()
     if (accountSupports(session, 'supportsSubscriptionPreference')) {
-      setSubscriptionTools(subscriptionToolsNotice({ followsPreference: true }))
+      setSubscriptionTools('preference')
       return
     }
     const activate = activated.current
@@ -723,6 +724,7 @@ export function AccountRecharge({
   // 扣费顺序只在用得上时摆：手上有订阅，或者已经改过（改成「只用订阅」以后订阅到期了，得改得回来）。
   const showPreference = accountSupports(session, 'supportsSubscriptionPreference') && Boolean(subscriptions.data)
     && (ownSubscriptions.length > 0 || preference !== 'subscription_first')
+  const toolsNotice = subscriptionTools === 'preference' ? subscriptionToolsNotice({ followsPreference: true, preference }) : subscriptionTools
   const canBuy = (plan: Plan) => accountSupports(session, 'supportsSubscriptionPayment') || (plan.allowBalancePay && accountSupports(session, 'supportsSubscriptionBalancePurchase'))
   const terminal = paymentTerminal ? paymentTerminalPresentation(paymentTerminal.status, paymentTerminal.confirming, paymentTerminal.kind) : null
   const TerminalIcon = terminal ? resultIcons[terminal.tone] : Info
@@ -781,14 +783,14 @@ export function AccountRecharge({
           <Button variant="ghost" size="sm" icon={X} aria-label="收起提示" title="收起提示" onClick={() => setPaymentTerminal(null)} />
         </section>
       )}
-      {subscriptionTools && (
+      {toolsNotice && (
         <Notice
-          tone={subscriptionTools.tone}
-          title={subscriptionTools.title}
-          body={subscriptionTools.body}
+          tone={toolsNotice.tone}
+          title={toolsNotice.title}
+          body={toolsNotice.body}
           actions={
             <>
-              {subscriptionTools.action === 'health' && openHealth && (
+              {toolsNotice.action === 'health' && openHealth && (
                 <Button size="sm" onClick={openHealth} testId="account-subscription-health">
                   前往检查页
                 </Button>
