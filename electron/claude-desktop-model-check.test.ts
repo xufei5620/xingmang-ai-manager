@@ -48,11 +48,9 @@ describe('Claude Desktop startup model check plan', () => {
   })
 
   it('never calls the default new and leaves models outside the newest picks a save would try alone', () => {
-    const many = ['claude-opus-5-5', ...Array.from({ length: 9 }, (_value, index) => `claude-sonnet-4-${index}`)]
-    const plan = planClaudeDesktopModelCheck(['claude-opus-5-5'], many, null)
-    expect(plan.fresh).toHaveLength(7)
-    expect(plan.fresh).not.toContain('claude-opus-5-5')
-    expect(plan.fresh).not.toContain('claude-sonnet-4-0')
+    // 保存时每个系列只试最新一个（yoyo 2026-12-14），所以老版本的 Sonnet 也不算新上的。
+    const many = ['claude-opus-5-5', 'claude-opus-5', ...Array.from({ length: 9 }, (_value, index) => `claude-sonnet-4-${index}`)]
+    expect(planClaudeDesktopModelCheck(['claude-opus-5-5'], many, null).fresh).toEqual(['claude-sonnet-4-8'])
   })
 
   it('takes out the models the account no longer lists, the default included, without asking', () => {
