@@ -579,10 +579,15 @@ export function createExternalClientRouteService(context: ServiceContext, depend
         // 请求各发一个字，试通了才放进去（claude-desktop-models.ts）：0.2.12 把列着的全写进去（#685），里面有发不
         // 通的，客户那边就型号被拒、发消息没回复；#746 起只写一个，客户又在 Claude Desktop 里换不了型号。
         const baseUrl = activeSite.providerBaseUrls.claude
-        const selection = await resolveClaudeDesktopModels(model, models, async (candidate) => (await runConnectionProbe(
-          buildGatewayMessagesProbe(externalClientNames.claudeDesktop, baseUrl, candidate, apiKey),
-          { fetch: serviceOptions.relayFetch, timeoutMs: claudeDesktopModelProbeTimeoutMs },
-        )).ok)
+        const selection = await resolveClaudeDesktopModels(model, models, async (candidate) => {
+          // 试到一半换了账号：还没派出去的型号不再拿上一个账号的密钥去试（#2375 C2）。这里抛错算没通，
+          // 试完紧跟着那次 assertContext 照旧把整次保存停下。
+          assertContext()
+          return (await runConnectionProbe(
+            buildGatewayMessagesProbe(externalClientNames.claudeDesktop, baseUrl, candidate, apiKey),
+            { fetch: serviceOptions.relayFetch, timeoutMs: claudeDesktopModelProbeTimeoutMs },
+          )).ok
+        })
         assertContext()
         runtimeLog?.log('info', 'config', 'external-client.claude-desktop.models', 'Claude Desktop 型号菜单只放试通了的型号', {
           models: selection.models.length, rejected: selection.rejected,
