@@ -60,6 +60,7 @@ import {
   processExistsFromSignalError,
   buildCodexDesktopSessionProcessProbeScript,
   parseCodexDesktopSessionProcessIds,
+  isCodexDesktopAppExecutable,
   codexDesktopRunningFromProbeOutput,
   buildCodexDesktopStoreInstallCommand,
   describeCodexDesktopOfficialDownload,
@@ -1223,6 +1224,34 @@ describe('Codex Desktop Appx probe script', () => {
     expect(parseCodexDesktopSessionProcessIds(JSON.stringify({ ProcessId: 101, ExecutablePath: stable }), null)).toEqual([101])
     expect(parseCodexDesktopSessionProcessIds('', null)).toEqual([])
     expect(parseCodexDesktopSessionProcessIds('WARNING: not json', null)).toEqual([])
+  })
+
+  it('does not take the helpers Codex leaves behind for an open desktop app', () => {
+    // 2026-12-17 无影云电脑：Codex 窗口早关了，沙盒服务和上一版包里的 node_repl 还挂着，「打开」以为 Codex
+    // 开着，没带中文补丁也没走代取，新起的 Codex 是英文。
+    const root = String.raw`C:\Program Files\WindowsApps\OpenAI.Codex_26.1212.5555.0_x64__2p2nqsd0c76g0`
+    const previous = String.raw`C:\Program Files\WindowsApps\OpenAI.Codex_26.1209.5187.0_x64__2p2nqsd0c76g0`
+    const helpers = [
+      { ProcessId: 14860, ExecutablePath: String.raw`${root}\app\resources\codex-windows-sandbox-service.exe` },
+      { ProcessId: 2964, ExecutablePath: String.raw`${previous}\app\resources\cua_node\bin\node_repl.exe` },
+      { ProcessId: 5656, ExecutablePath: String.raw`${root}\app\resources\cua_node\bin\node.exe` },
+      { ProcessId: 12576, ExecutablePath: String.raw`${root}\app\resources\codex.exe` },
+      { ProcessId: 12577, ExecutablePath: String.raw`${root}\app\resources\rg.exe` },
+    ]
+    expect(parseCodexDesktopSessionProcessIds(JSON.stringify(helpers), 'OpenAI.Codex_2p2nqsd0c76g0')).toEqual([])
+    expect(parseCodexDesktopSessionProcessIds(JSON.stringify(helpers), null)).toEqual([])
+    expect(codexDesktopRunningFromProbeOutput(JSON.stringify(helpers))).toBe(false)
+
+    // The app itself still counts, under either of the names OpenAI has used,
+    // and whichever spelling of the path separators WMI hands back.
+    const withApp = [...helpers, { ProcessId: 14904, ExecutablePath: String.raw`${root}\app\ChatGPT.exe` }]
+    expect(parseCodexDesktopSessionProcessIds(JSON.stringify(withApp), 'OpenAI.Codex_2p2nqsd0c76g0')).toEqual([14904])
+    expect(codexDesktopRunningFromProbeOutput(JSON.stringify(withApp))).toBe(true)
+    expect(isCodexDesktopAppExecutable(String.raw`${root}\app\ChatGPT.exe`)).toBe(true)
+    expect(isCodexDesktopAppExecutable(String.raw`${previous}\app\Codex.exe`)).toBe(true)
+    expect(isCodexDesktopAppExecutable(`${root.replace(/\\/g, '/')}/app/ChatGPT.exe`)).toBe(true)
+    expect(isCodexDesktopAppExecutable(String.raw`${root}\app\resources\codex.exe`)).toBe(false)
+    expect(isCodexDesktopAppExecutable(String.raw`C:\Tools\ChatGPT.exe`)).toBe(false)
   })
 
   it('tells an unreadable exit probe apart from a closed desktop app', () => {
