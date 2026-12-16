@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { InstallationQueue, resolveInstallationQueueClaims, type InstallationQueueClaims } from './installation-queue'
+import { extensionCommandQueueKey, InstallationQueue, resolveInstallationQueueClaims, type InstallationQueueClaims } from './installation-queue'
 
 describe('InstallationQueue', () => {
   it('serializes different writes and deduplicates the same write', async () => {
@@ -224,6 +224,68 @@ describe('InstallationQueue lanes', () => {
     expect(events.slice(2)).toEqual(['node', 'open-claude', 'open-antigravity-cli'])
   })
 
+  it('runs a plugin-page command only when its own tool is not being installed, removed or cleaned up', async () => {
+    // C4-41：首页正在更新 Claude Code 时，插件页的 `claude …` 不能同时跑，也不能从换了一半的目录起。
+    for (const action of ['install', 'uninstall', 'clean-leftovers']) {
+      const queue = lanes()
+      const events: string[] = []
+      const change = gate()
+      const changing = queue.enqueue(`cli:${action}:claude`, async () => { await change.opened; events.push(`claude-${action}`) })
+      const claudeCommand = queue.enqueue(extensionCommandQueueKey('claude', 1), async () => { events.push('claude-plugins') })
+      const codexCommand = queue.enqueue(extensionCommandQueueKey('codex', 2), async () => { events.push('codex-plugins') })
+      const openClaude = queue.enqueue('cli:launch:claude:new:/work', async () => { events.push('open-claude') })
+
+      await codexCommand
+      expect(events).toEqual(['codex-plugins'])
+      expect(queue.snapshot()).toEqual({
+        activeKeys: [`cli:${action}:claude`],
+        pendingKeys: ['extension:claude:1', 'cli:launch:claude:new:/work'],
+      })
+      change.release()
+      await Promise.all([changing, claudeCommand, openClaude])
+      expect(events).toEqual(['codex-plugins', `claude-${action}`, 'claude-plugins', 'open-claude'])
+    }
+  })
+
+  it('makes a later install of the tool wait for a plugin-page command already running, and later commands wait behind that install', async () => {
+    const queue = lanes()
+    const events: string[] = []
+    const command = gate()
+    const listing = queue.enqueue(extensionCommandQueueKey('claude', 1), async () => { await command.opened; events.push('claude-plugins') })
+    const update = queue.enqueue('cli:install:claude', async () => { events.push('claude-updated') })
+    // 排在更新后面的那条照先后等，更新不会被一串插件页的命令饿着。
+    const nextListing = queue.enqueue(extensionCommandQueueKey('claude', 2), async () => { events.push('claude-plugins-again') })
+
+    await settle()
+    expect(queue.snapshot()).toEqual({ activeKeys: ['extension:claude:1'], pendingKeys: ['cli:install:claude', 'extension:claude:2'] })
+    command.release()
+    await Promise.all([listing, update, nextListing])
+    expect(events).toEqual(['claude-plugins', 'claude-updated', 'claude-plugins-again'])
+  })
+
+  it('lets plugin-page commands run together and beside launches, installs of other tools and desktop installs, but not a runtime install', async () => {
+    const queue = lanes()
+    const events: string[] = []
+    const first = gate()
+    const listing = queue.enqueue(extensionCommandQueueKey('claude', 1), async () => { await first.opened; events.push('claude-list') })
+    const health = queue.enqueue(extensionCommandQueueKey('claude', 2), async () => { events.push('claude-health') })
+    const openClaude = queue.enqueue('cli:launch:claude:new:/work', async () => { events.push('open-claude') })
+    const installCodex = queue.enqueue('cli:install:codex', async () => { events.push('install-codex') })
+    const installDesktop = queue.enqueue('desktop:codex:install', async () => { events.push('install-codex-desktop') })
+
+    await Promise.all([health, openClaude, installCodex, installDesktop])
+    expect(events).toEqual(['claude-health', 'open-claude', 'install-codex', 'install-codex-desktop'])
+
+    // Node.js、Git、Python 换着的时候命令跑不起来：等正在跑的那条做完再装，之后的命令等它装完。
+    const node = queue.enqueue('runtime:node', async () => { events.push('node') })
+    const grokCommand = queue.enqueue(extensionCommandQueueKey('grok', 3), async () => { events.push('grok-plugins') })
+    await settle()
+    expect(queue.snapshot()).toEqual({ activeKeys: ['extension:claude:1'], pendingKeys: ['runtime:node', 'extension:grok:3'] })
+    first.release()
+    await Promise.all([listing, node, grokCommand])
+    expect(events.slice(4)).toEqual(['claude-list', 'node', 'grok-plugins'])
+  })
+
   it('does not let a later shared entry jump ahead of an earlier exclusive one', async () => {
     const queue = lanes()
     const events: string[] = []
@@ -399,8 +461,10 @@ describe('resolveInstallationQueueClaims', () => {
     expect(shape(resolveInstallationQueueClaims('runtime:python'))).toEqual(['S:downloads', 'X:npm', 'X:runtime', 'X:setup'])
     expect(shape(resolveInstallationQueueClaims('runtime:git'))).toEqual(['S:downloads', 'X:npm', 'X:runtime', 'X:setup'])
     for (const action of ['install', 'uninstall', 'clean-leftovers']) {
-      expect(shape(resolveInstallationQueueClaims(`cli:${action}:claude`))).toEqual(['S:downloads', 'S:runtime', 'X:npm', 'X:tool:claude'])
+      expect(shape(resolveInstallationQueueClaims(`cli:${action}:claude`))).toEqual(['S:downloads', 'S:runtime', 'X:npm', 'X:program:claude', 'X:tool:claude'])
     }
+    expect(shape(resolveInstallationQueueClaims(extensionCommandQueueKey('claude', 7)))).toEqual(['S:program:claude', 'S:runtime'])
+    expect(shape(resolveInstallationQueueClaims(extensionCommandQueueKey('codex', 12)))).toEqual(['S:program:codex', 'S:runtime'])
     expect(shape(resolveInstallationQueueClaims('cli:launch:codex:resumeLast=abc:/work/a:b'))).toEqual(['S:runtime', 'X:tool:codex'])
     expect(shape(resolveInstallationQueueClaims('cli:launch:codex:remote'))).toEqual(['S:runtime', 'X:tool:codex'])
     expect(shape(resolveInstallationQueueClaims('cli:launch:antigravity:c:\\work'))).toEqual(['S:runtime', 'X:tool:antigravity'])
@@ -418,7 +482,7 @@ describe('resolveInstallationQueueClaims', () => {
   })
 
   it('falls back to conflicting with everything for keys it does not know', () => {
-    for (const key of ['something:new', 'cli:install:', 'cli:install:claude:extra', 'external-client:install:', 'antigravity:install:', 'antigravity:install:other', 'desktop:codex:repair']) {
+    for (const key of ['something:new', 'cli:install:', 'cli:install:claude:extra', 'external-client:install:', 'antigravity:install:', 'antigravity:install:other', 'desktop:codex:repair', 'extension:claude', 'extension::1', 'extension:claude:x', 'extension:claude:1:extra']) {
       expect(resolveInstallationQueueClaims(key)).toEqual({ claims: [{ resource: '*', mode: 'exclusive' }] })
     }
   })

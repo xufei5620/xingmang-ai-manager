@@ -1577,6 +1577,8 @@ if (!hasSingleInstanceLock) {
       windowsExecutionMode: windowsCliExecutionMode,
       serializeConfigWrite: systemService.serializeToolConfigWrite,
       cliInstalled: codexCliInstalled,
+      // 插件页跑的 `codex …` 跟首页装、卸 Codex CLI 排同一个安装队列（I11，C4-41）。
+      queueCliCommand: (run, signal) => systemService.enqueueExtensionCommand('codex', run, { signal }),
     })
     const providerExtensionService = new ProviderExtensionService({
       ...rootedOptions.providerExtensions,
@@ -1584,6 +1586,8 @@ if (!hasSingleInstanceLock) {
       windowsExecutionMode: windowsCliExecutionMode,
       codexCliInstalled,
       skillTrashDirectory,
+      // 插件页跑的各家命令跟首页装、卸这个工具排同一个安装队列（I11，C4-41）。
+      queueCliCommand: (provider, run) => systemService.enqueueExtensionCommand(provider, run),
       // Codex 的外接工具启停没有命令，跟加、删同一边改 config.toml（备份、排队、对账）。
       setCodexMcpServerEnabled: (name, enabled) => extensionService.setMcpServerEnabled(name, enabled),
       // 装插件和加官方市场都要出网（市场是一次 git clone），而 CLI 子进程不读

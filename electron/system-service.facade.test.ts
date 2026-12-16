@@ -406,6 +406,36 @@ describe('installation queue lanes', () => {
     await cleanup
   })
 
+  it('runs each plugin-page command as its own queue entry under its tool, and passes its cancel to the queue', async () => {
+    // C4-41：插件页的命令进的是同一条安装队列；两条不同的命令不能被当成一次（同 key 会合并）。清理残留只占下载目录，不挡它们。
+    const leftovers = heldLeftoverSweep()
+    const { service } = createFixture({ sweepInstallLeftovers: leftovers.sweep })
+    const cleanup = service.cleanupInstallLeftovers()
+    await leftovers.started
+
+    const first = hold()
+    const running = service.enqueueExtensionCommand('claude', async () => { await first.held; return 'first' })
+    const second = service.enqueueExtensionCommand('claude', async () => 'second')
+    await expect(second).resolves.toBe('second')
+    expect(service.inspectInstallationQueue()).toEqual({
+      activeKeys: ['maintenance:install-leftovers', expect.stringMatching(/^extension:claude:\d+$/)],
+      pendingKeys: [],
+    })
+    first.release()
+    await expect(running).resolves.toBe('first')
+
+    // 停止标记交给队列：已经取消的（登录连接时点了取消）不进队，命令一行都不跑。
+    let ran = false
+    const controller = new AbortController()
+    const reason = new Error('已取消')
+    controller.abort(reason)
+    await expect(service.enqueueExtensionCommand('codex', async () => { ran = true }, { signal: controller.signal })).rejects.toBe(reason)
+    expect(ran).toBe(false)
+
+    leftovers.release()
+    await cleanup
+  })
+
   it('writes the queued sentence on every install card that has to wait, and nothing more once cancelled', async () => {
     // yoyo 2026-12-04「排队字改」：排着队的那张卡以前照旧写「正在安装」，看不出是在等。
     const leftovers = heldLeftoverSweep()

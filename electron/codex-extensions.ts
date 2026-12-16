@@ -218,6 +218,12 @@ export interface CodexExtensionServiceOptions {
    * `codex mcp`，直接读写 config.toml：桌面端和 CLI 读的是同一份。缺省 = 按装了算，照旧跑命令。
    */
   cliInstalled?: () => Promise<boolean>
+  /**
+   * 每条 `codex …` 命令先排进安装队列（main.ts 接的是 SystemService.enqueueExtensionCommand，I11）：首页正在装、卸
+   * Codex CLI 时等它做完（C4-41）。signal 是这条命令自己的停止标记：排队时点了取消就直接出队。只改 config.toml、
+   * 复制技能文件夹这些不跑命令的不排。缺省 = 不排队，直接跑（旧行为）。
+   */
+  queueCliCommand?: <T>(run: () => Promise<T>, signal?: AbortSignal) => Promise<T>
 }
 
 interface SkillRoot {
@@ -1242,7 +1248,12 @@ export class CodexExtensionService {
       options.trashDirectory ?? path.join(this.userHome, '.xingmang-ai-manager', 'trash', 'skills'),
     )
     this.configPath = path.resolve(options.configPath ?? path.join(this.codexHome, 'config.toml'))
-    this.invoke = options.invoke ?? defaultInvoker(options)
+    const invoke = options.invoke ?? defaultInvoker(options)
+    const queueCliCommand = options.queueCliCommand
+    // 所有 `codex …` 都从这一处起，在这里排队就一条不漏；找 Codex CLI 也在排到以后做，刚更新完用的是新装好的那份。
+    this.invoke = queueCliCommand
+      ? (argv, invocation) => queueCliCommand(() => invoke(argv, invocation), invocation?.signal)
+      : invoke
     this.serializeConfigWrite = options.serializeConfigWrite ?? ((operation) => operation())
     this.cliInstalled = options.cliInstalled ?? (async () => true)
   }

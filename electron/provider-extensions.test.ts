@@ -7,6 +7,7 @@ import { codexPluginCatalogNetworkMessage } from './codex-plugin-catalog'
 import { codexPluginCatalogBucketIndexUrl } from './codex-plugin-catalog-bucket'
 import { activeProviderIds, providerIds } from './catalog'
 import { gitLinuxInstallCommand } from './git-runtime'
+import { extensionCommandQueueKey, InstallationQueue, resolveInstallationQueueClaims } from './installation-queue'
 import type { ProviderId } from './catalog'
 import {
   claudeMarketplaceGitMissingMessage,
@@ -3261,5 +3262,110 @@ describe('Claude Code plugin catalog', () => {
     await expect(service.mutate({ provider: 'claude', kind: 'plugin', action: 'install', id: 'cc-plugin-privacy@builtin' }))
       .rejects.toThrow('当前 Provider 不支持该原生操作')
     expect(invoke).not.toHaveBeenCalled()
+  })
+})
+
+describe('provider CLI commands and the installation queue', () => {
+  function queuedService(home: string, invoke: ProviderCliInvoker) {
+    // 同 SystemService.enqueueExtensionCommand：分道的那条队列，每条命令一个不重复的 key。
+    const queue = new InstallationQueue({ claimsOf: resolveInstallationQueueClaims })
+    let sequence = 0
+    const queued: ProviderId[] = []
+    const service = new ProviderExtensionService({
+      homeDirectory: home,
+      invoke,
+      queueCliCommand: (provider, run) => {
+        queued.push(provider)
+        return queue.enqueue(extensionCommandQueueKey(provider, ++sequence), run)
+      },
+    })
+    return { queue, queued, service }
+  }
+
+  it('waits for an install of that tool before running any of its commands, while other tools carry on', async () => {
+    // C4-41：首页正在更新 Claude Code 时，插件页读 Claude Code 的列表不能同时起 `claude …`。
+    const invoked: Array<{ provider: ProviderId; argv: string }> = []
+    const invoke: ProviderCliInvoker = vi.fn(async (provider, argv) => {
+      invoked.push({ provider, argv: argv.join(' ') })
+      return '[]'
+    })
+    const { queue, service } = queuedService(temporaryDirectory(), invoke)
+    let releaseUpdate!: () => void
+    const update = queue.enqueue('cli:install:claude', () => new Promise<void>((resolve) => { releaseUpdate = resolve }))
+
+    const claudeList = service.list('claude')
+    const claudeHealth = service.checkMcpHealth('claude')
+    await service.list('grok')
+    expect(invoked.length).toBeGreaterThan(0)
+    expect(invoked.every((call) => call.provider === 'grok')).toBe(true)
+    expect(queue.snapshot().activeKeys).toEqual(['cli:install:claude'])
+
+    releaseUpdate()
+    await update
+    await expect(claudeList).resolves.toMatchObject({ provider: 'claude' })
+    await expect(claudeHealth).resolves.toMatchObject({ provider: 'claude', supported: true })
+    expect(invoked.filter((call) => call.provider === 'claude').map((call) => call.argv)).toEqual(expect.arrayContaining([
+      'plugin marketplace list --json',
+      'mcp list',
+    ]))
+    expect(queue.busy).toBe(false)
+  })
+
+  it('queues every command a change runs, each as its own entry under the tool it runs', async () => {
+    let inQueue = 0
+    const invoked: string[] = []
+    const invoke: ProviderCliInvoker = vi.fn(async (provider, argv) => {
+      // 一条命令都不许绕过队列直接跑。
+      expect(inQueue).toBeGreaterThan(0)
+      invoked.push(`${provider} ${argv.join(' ')}`)
+      return argv[0] === 'plugin' && argv[1] === 'marketplace' ? registeredMarketplaceList : '[]'
+    })
+    const queued: ProviderId[] = []
+    const service = new ProviderExtensionService({
+      homeDirectory: temporaryDirectory(),
+      invoke,
+      queueCliCommand: async (provider, run) => {
+        queued.push(provider)
+        inQueue++
+        try {
+          return await run()
+        } finally {
+          inQueue--
+        }
+      },
+    })
+
+    await service.mutate({ provider: 'claude', kind: 'plugin', action: 'install', source: 'docs@claude-plugins-official', scope: 'user' })
+    await service.mutate({ provider: 'grok', kind: 'mcp', action: 'install', id: 'docs', scope: 'user', mcp: { type: 'http', url: 'https://example.com/mcp' } })
+
+    expect(invoked).toEqual(expect.arrayContaining([
+      'claude plugin install docs@claude-plugins-official --scope user',
+      'grok mcp list --json',
+      'grok mcp add --transport http --scope user docs https://example.com/mcp',
+    ]))
+    // 改完回的那份列表也是一条条排进来的，每条命令一项。
+    expect(queued).toHaveLength(invoked.length)
+    expect(queued).toEqual(invoked.map((call) => call.split(' ')[0]))
+  })
+
+  it('runs a queued change once its turn comes, from a mutation started while the tool was being installed', async () => {
+    const invoked: string[] = []
+    const invoke: ProviderCliInvoker = vi.fn(async (provider, argv) => {
+      invoked.push(`${provider} ${argv.join(' ')}`)
+      return '[]'
+    })
+    const { queue, service } = queuedService(temporaryDirectory(), invoke)
+    let releaseUninstall!: () => void
+    const uninstall = queue.enqueue('cli:uninstall:grok', () => new Promise<void>((resolve) => { releaseUninstall = resolve }))
+
+    const adding = service.mutate({ provider: 'grok', kind: 'mcp', action: 'install', id: 'docs', scope: 'user', mcp: { type: 'http', url: 'https://example.com/mcp' } })
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    expect(invoked).toEqual([])
+    expect(queue.snapshot()).toEqual({ activeKeys: ['cli:uninstall:grok'], pendingKeys: ['extension:grok:1'] })
+
+    releaseUninstall()
+    await uninstall
+    await adding
+    expect(invoked.slice(0, 2)).toEqual(['grok mcp list --json', 'grok mcp add --transport http --scope user docs https://example.com/mcp'])
   })
 })
