@@ -210,6 +210,23 @@ describe('createSystemService', () => {
     expect(written.models[2]).toMatchObject({ slug: 'gpt-6.1-sol', display_name: 'GPT-6.1-Sol', minimal_client_version: '0.153.0' })
   })
 
+  // 名单命令行和桌面端共用一份。命令行 0.171.0 时以前给 GPT-6.3 Astra 借 6.2 Astra 的资料，桌面端自带的 Codex
+  // 明明认得「持续」，设置里也没有「Persistent 模式」（2026-12-17 无影云电脑）。现在照写官方那一项。
+  it('writes the official GPT-6.3 Astra entry with the persistent level for a Codex CLI older than 0.177.0', async () => {
+    const f = codexCatalogFixture()
+    f.account.models = ['gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6-astra']
+    f.installCodexCli('0.171.0')
+
+    await f.save('gpt-6.3-astra')
+
+    expect(f.catalogSetting()).toBe('xingmang-models.json')
+    expect(f.catalogSlugs()).toEqual(['gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6-astra'])
+    const written = JSON.parse(fs.readFileSync(f.catalogPath, 'utf8')) as { models: Array<Record<string, unknown>> }
+    expect(written.models[0]).toMatchObject({ slug: 'gpt-6.3-astra', minimal_client_version: '0.177.0' })
+    const levels = (written.models[0].supported_reasoning_levels as Array<{ effort: string }>).map((level) => level.effort)
+    expect(levels).toContain('persistent')
+  })
+
   it('writes the catalog when only a Codex desktop app from a release that reads it is on this computer', async () => {
     const f = codexCatalogFixture()
     f.desktop.probe = { installed: true, version: '26.930.2377.0' }

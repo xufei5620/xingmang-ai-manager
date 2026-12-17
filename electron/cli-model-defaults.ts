@@ -28,8 +28,8 @@ interface CliModelTable {
 /**
  * 程序自带的那份。服务状态文件里写了 cliModels（service-status.ts）就和它合并，读不到、写错了照旧用它。
  * gpt-5.5：OpenAI 2026-10-14 起拒绝服务，xm 和 api 的模型列表都不再列它（服务端 10-16 通知）。
- * Codex 默认 2026-12-12 由 gpt-6-astra 换成 gpt-6.3-astra（yoyo 要的）：命令行比 0.177.0 旧时型号名单借 6.2 Astra 的
- * 资料（codex-model-catalog.ts 的 fitCodexModelCatalogToCli），照样能用。gpt-6-astra 只当退路、不进上一代：分组还没上
+ * Codex 默认 2026-12-12 由 gpt-6-astra 换成 gpt-6.3-astra（yoyo 要的）：命令行比 0.177.0 旧时照写官方资料（12-17 起，带「持续」
+ * 档的型号 0.155.0 起就照写），比 0.155.0 还旧的借同系列旧一档的资料（codex-model-catalog.ts 的 fitCodexModelCatalogToCli），照样能用。gpt-6-astra 只当退路、不进上一代：分组还没上
  * 6.3 Astra 的账号（历史账号站没实测过）新配时退回它，不按字母序挑到别的；配置里已经是它的不问不换（他选「默认6.3不问」）。
  */
 const bundledCliModels: Readonly<Record<ProviderId, CliModelTable>> = {

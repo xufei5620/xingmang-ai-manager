@@ -1229,6 +1229,15 @@ GPT-6.3 Astra 12-11 发布，中转的 GPT 分组当天就上了（公开价目�
 网关地址允许本机 HTTP（#66319）；0.174 起 HTTPS 自定义服务商启动时探 `{base_url}/models`，格式不认就退回随包名单（#63807，星芒写的
 `model_catalog_json` 照样生效）；0.177.2、0.177.3 把 GPT-6.3 Astra 设成默认、在 Bedrock / Vertex 上藏起「持续」（#67276）。
 
+**2026-12-17 改：带「持续」档的型号命令行 0.155.0 起就照写官方资料。** 这份名单命令行和桌面端共用一份，桌面端自带的 Codex
+常常比客户装的命令行新（26.1212 带 0.178.0-alpha.5）。无影云电脑上命令行停在 0.171.0，星芒给 GPT-6.3 Astra 借了 6.2 Astra 的资料，
+桌面端设置里的「Persistent 模式」和菜单里的「持续」也跟着没了。yoyo 回「持续赶进」：推理档位里带 `persistent` 的型号，要求的命令行版本
+最多到 `codexPersistentLevelMinimumCliVersion`（0.155.0，`persistent` 这个取值从这一版起认得；下面八个版本读整份名单那一条就是依据），
+不再按官方标的 0.177.0 借旧一档（`codexModelRequiredCliVersion`，`fitCodexModelCatalogToCli` 和 `codexModelCatalogRequiredCliVersion`
+都用它）。代价：0.155.0～0.176 的命令行菜单里也有「持续」，选了照常能用，只是没有 0.177 起的 24 小时预算和截止时间提醒。别的型号照旧按
+官方标的版本筛；借资料只从比它旧的同系列里挑（命令行 0.160.0 时 6.3 Astra 照写，6.2 Astra 照旧借 6 Astra）。以后换名单、出现新的
+带「持续」档的型号，先核 0.155～0.176 读它会不会报错，会就把这个下限抬上去。
+
 沙箱（本机假接口，0.171.0 一起重跑当对照，只测 HTTP 一路）：
 
 - `npm run smoke:cli-config -- --compare-with origin/main`：三家双站都过，Codex 两版只差两个新请求头 `x-codex-exclude`、`x-codex-exclude-stream-fields`。
