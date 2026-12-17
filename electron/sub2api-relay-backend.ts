@@ -143,7 +143,9 @@ function creditMultiplier(value: unknown): number {
 }
 // 充值和订阅走同一张下单接口，回来的也是同一种支付信息。
 function orderCheckout(payload: Record<string, unknown>, requestedAmount: number): Extract<NewApiSubscriptionCheckout, { kind: 'url' | 'qrcode' }> {
-  const tradeNo = str(payload.out_trade_no) || null
+  const rawTradeNo = str(payload.out_trade_no)
+  if (rawTradeNo.length > 255) throw new RealmAccountError('PROTOCOL')
+  const tradeNo = rawTradeNo || null
   const expiresAt = iso(payload.expires_at) || null
   const payUrl = str(payload.pay_url)
   if (payUrl) return { kind: 'url', url: payUrl, tradeNo, expiresAt }

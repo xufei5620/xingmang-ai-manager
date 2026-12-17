@@ -22,6 +22,14 @@ import {
 } from '../parsers/account-billing'
 import type { IpcHandlerContext } from './context'
 
+function validateCheckoutMetadata(tradeNo: unknown, expiresAt: unknown): void {
+  if (typeof tradeNo !== 'string' && tradeNo !== null) throw new PaymentCheckoutRejected('支付订单号格式异常')
+  if (tradeNo && tradeNo.length > 255) throw new PaymentCheckoutRejected('支付订单号格式异常')
+  if (expiresAt !== null && (typeof expiresAt !== 'string' || expiresAt.length > 64 || Number.isNaN(Date.parse(expiresAt)))) {
+    throw new PaymentCheckoutRejected('支付到期时间格式异常')
+  }
+}
+
 export function registerAccountBillingHandlers(ctx: IpcHandlerContext): void {
   const { options, registerTrustedHandler, accountService } = ctx
   // 状态文件读不到只是不藏，充值照常。
@@ -59,9 +67,7 @@ export function registerAccountBillingHandlers(ctx: IpcHandlerContext): void {
       if (checkout && typeof checkout === 'object' && 'kind' in checkout) {
         if (checkout.kind === 'url') {
           const validated = validatePaymentUrl(checkout.url)
-          if (typeof checkout.tradeNo !== 'string' && checkout.tradeNo !== null) throw new PaymentCheckoutRejected('支付订单号格式异常')
-          if (checkout.tradeNo && checkout.tradeNo.length > 255) throw new PaymentCheckoutRejected('支付订单号格式异常')
-          if (checkout.expiresAt !== null && (typeof checkout.expiresAt !== 'string' || checkout.expiresAt.length > 64 || Number.isNaN(Date.parse(checkout.expiresAt)))) throw new PaymentCheckoutRejected('支付到期时间格式异常')
+          validateCheckoutMetadata(checkout.tradeNo, checkout.expiresAt)
           await options.paymentWindow.openUrl(validated.url, parent, checkout.tradeNo)
           return { opened: true as const, tradeNo: checkout.tradeNo }
         }
@@ -119,6 +125,7 @@ export function registerAccountBillingHandlers(ctx: IpcHandlerContext): void {
     }).then(async (checkout) => {
       // 同充值那条：下单期间换了账号，这张订单是上一个账号的，不弹付款页，免得客户替别的账号付钱。
       if (accountService.getSessionRevision?.() !== revision) throw new Error('账号刚刚切换，请重试')
+      validateCheckoutMetadata(checkout.tradeNo, checkout.expiresAt)
       if (checkout.kind === 'form') await options.paymentWindow.open(checkout.form, parent)
       else if (checkout.kind === 'qrcode') {
         // 同充值那条：二维码内容先按白名单校验，再交给支付窗口。

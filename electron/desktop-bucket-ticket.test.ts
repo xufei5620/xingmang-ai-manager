@@ -299,4 +299,18 @@ describe('desktop bucket ticket signer', () => {
     expect(harness.unavailable[0]).toContain('正在切换账号')
     expect(harness.fetch).not.toHaveBeenCalled()
   })
+
+  it('prunes expired and stale-scope entries and bounds the issued cache size', async () => {
+    const harness = signerHarness((keys) => issued(keys))
+    for (let i = 0; i < 270; i += 1) {
+      const targetKey = `packages/pkg-${i}.exe`
+      await expect(harness.signer.signedUrlFor(targetKey, { renew: false })).resolves.toContain(`pkg-${i}.exe`)
+    }
+    const callsBefore = harness.fetch.mock.calls.length
+    // The earliest key (pkg-0) was evicted by the 256-entry LRU cap, while the newest (pkg-269) is still cached.
+    await harness.signer.signedUrlFor('packages/pkg-269.exe', { renew: false })
+    expect(harness.fetch).toHaveBeenCalledTimes(callsBefore)
+    await harness.signer.signedUrlFor('packages/pkg-0.exe', { renew: false })
+    expect(harness.fetch).toHaveBeenCalledTimes(callsBefore + 1)
+  })
 })

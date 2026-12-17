@@ -26,6 +26,8 @@ const maximumTicketResponseBytes = 64 * 1024
 const ticketRenewMarginMs = 30 * 60_000
 /** 服务没上线时多久再问一次：不上线的那段时间里，每个文件、每次续传都去问一遍没有意义。 */
 const unavailableRetryMs = 5 * 60_000
+/** 临时地址缓存条数上限，避免长时间运行和切换账号时无限增长。 */
+const maxIssuedTicketCacheEntries = 256
 const redirectStatuses = new Set([301, 302, 303, 307, 308])
 
 /** 服务明说这个账号不能从桶里下（没登录、余额为 $0）：这次不走桶，跟本机查出来的那种同一个处理。 */
@@ -139,6 +141,20 @@ export function createDesktopBucketTicketSigner(options: DesktopBucketTicketSign
   const pending = new Map<string, Promise<string | null>>()
   let unavailableUntil: { scope: string; until: number } | null = null
 
+  function pruneIssuedCache(currentScope: string): void {
+    const currentNow = now()
+    for (const [key, entry] of issued) {
+      if (entry.scope !== currentScope || entry.expiresAt - currentNow <= ticketRenewMarginMs) {
+        issued.delete(key)
+      }
+    }
+    while (issued.size >= maxIssuedTicketCacheEntries) {
+      const oldest = issued.keys().next().value
+      if (oldest === undefined) break
+      issued.delete(oldest)
+    }
+  }
+
   // 同一个文件同时来的几问共用这一次，所以这一次不跟着哪一个下载的「停止」走（只受 10 秒上限管）；
   // 各自的停止在 signedUrlFor 里各等各的。
   async function ask(scope: string, key: string): Promise<string | null> {
@@ -161,7 +177,10 @@ export function createDesktopBucketTicketSigner(options: DesktopBucketTicketSign
     }
     const url = reply.urls.get(key)
     if (!url) return null
-    issued.set(`${scope}\n${key}`, { scope, url, expiresAt: reply.expiresAt })
+    const cacheKey = `${scope}\n${key}`
+    issued.delete(cacheKey)
+    pruneIssuedCache(scope)
+    issued.set(cacheKey, { scope, url, expiresAt: reply.expiresAt })
     return url
   }
 
@@ -173,7 +192,12 @@ export function createDesktopBucketTicketSigner(options: DesktopBucketTicketSign
       const cacheKey = `${scope}\n${key}`
       if (renew) issued.delete(cacheKey)
       const cached = issued.get(cacheKey)
-      if (cached && cached.expiresAt - now() > ticketRenewMarginMs) return cached.url
+      if (cached && cached.expiresAt - now() > ticketRenewMarginMs) {
+        issued.delete(cacheKey)
+        issued.set(cacheKey, cached)
+        return cached.url
+      }
+      if (cached) issued.delete(cacheKey)
       if (!renew && unavailableUntil?.scope === scope && now() < unavailableUntil.until) return null
       let asked = pending.get(cacheKey)
       if (!asked) {

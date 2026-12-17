@@ -382,7 +382,7 @@ export interface UpdaterRuntime {
    * electron-updater 的 quitAndInstall。返回脚本核对的结果；verified 之后由 quitForInstall 退出，
    * 安装程序等星芒退出了才开始装。不传＝旧行为。
    */
-  windowsInstallHandoff?: (updatePackage: WindowsUpdateHandoffPackage) => Promise<WindowsUpdateHandoffOutcome>
+  windowsInstallHandoff?: (updatePackage: WindowsUpdateHandoffPackage, signal?: AbortSignal) => Promise<WindowsUpdateHandoffOutcome>
   /** 交接核对完以后把软件关掉。 */
   quitForInstall?: () => void
   /**
@@ -1591,6 +1591,13 @@ export function createUpdaterService(
   // Windows（S01）：先按下载时核对用的校验值在本进程里再核一次，对不上就回到重新下载、不弹授权窗口；
   // 对得上再交给提权脚本，由它在只有管理员能改的位置复制、核对、执行。本进程这一次复核只是提前拦下，
   // 把核对和执行绑在一起的是脚本。
+  let windowsHandoffAbort: AbortController | null = null
+
+  const abortWindowsHandoff = (): void => {
+    windowsHandoffAbort?.abort()
+    windowsHandoffAbort = null
+  }
+
   const launchWindowsHandoff = (handoff: NonNullable<UpdaterRuntime['windowsInstallHandoff']>): boolean => {
     const updatePackage = verifiedPackage
     if (!updatePackage || !verifyPackageDigest) {
@@ -1627,10 +1634,15 @@ export function createUpdaterService(
         return
       }
       let outcome: WindowsUpdateHandoffOutcome
+      abortWindowsHandoff()
+      const controller = new AbortController()
+      windowsHandoffAbort = controller
       try {
-        outcome = await handoff({ ...updatePackage })
+        outcome = await handoff({ ...updatePackage }, controller.signal)
       } catch (error) {
         outcome = { kind: 'failed', reason: digestFailureDetail(error) }
+      } finally {
+        if (windowsHandoffAbort === controller) windowsHandoffAbort = null
       }
       if (disposed || !installRequested) return
       if (outcome.kind === 'verified') {
@@ -2564,6 +2576,7 @@ export function createUpdaterService(
     },
     dispose() {
       disposed = true
+      abortWindowsHandoff()
       listeners.clear()
       clearInstallWatchdog()
       clearDownloadRetry()

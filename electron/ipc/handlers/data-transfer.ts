@@ -55,8 +55,22 @@ export function registerDataTransferHandlers(ctx: IpcHandlerContext): void {
     return options.worksTransfer
   }
   // 最近一次「导入」选的那份文件旁边的作品和画布项目：路径只留在这里，渲染层拿 token 来导，交不进别的位置。
-  // 只认最近一次，导一次就作废。
-  let pendingWorks: { token: string; folder: string; manifest: ParsedWorksManifest; canvas?: CanvasProjectsImportSource } | null = null
+  // 只认最近一次，导一次或超过 10 分钟未确认就作废，避免常驻持有 manifest 内存。
+  const pendingWorksTtlMs = 10 * 60_000
+  let pendingWorks: { token: string; folder: string; manifest: ParsedWorksManifest; canvas?: CanvasProjectsImportSource; timer: ReturnType<typeof setTimeout> } | null = null
+  const clearPendingWorks = (): void => {
+    if (!pendingWorks) return
+    clearTimeout(pendingWorks.timer)
+    pendingWorks = null
+  }
+  const setPendingWorks = (next: { token: string; folder: string; manifest: ParsedWorksManifest; canvas?: CanvasProjectsImportSource }): void => {
+    clearPendingWorks()
+    const timer = setTimeout(() => {
+      if (pendingWorks?.token === next.token) pendingWorks = null
+    }, pendingWorksTtlMs)
+    timer.unref?.()
+    pendingWorks = { ...next, timer }
+  }
   registerTrustedHandler('chat-history:export-text', async (_event, input: unknown) => {
     const { title, text } = parseChatConversationExport(input)
     const result = await dialog.showSaveDialog({
@@ -151,8 +165,9 @@ export function registerDataTransferHandlers(ctx: IpcHandlerContext): void {
       if (inspection.state === 'ready') {
         const projects = expectedProjects ? await inspectCanvasProjectsFolder(filePath) : undefined
         const canvas = projects?.state === 'ready' ? { folder: projects.folder, manifest: projects.manifest } : undefined
-        pendingWorks = { token: randomUUID(), folder: inspection.folder, manifest: inspection.manifest, ...(canvas ? { canvas } : {}) }
-        works = { ...summarizeAccountWorks(inspection.manifest.files), state: 'ready', token: pendingWorks.token }
+        const token = randomUUID()
+        setPendingWorks({ token, folder: inspection.folder, manifest: inspection.manifest, ...(canvas ? { canvas } : {}) })
+        works = { ...summarizeAccountWorks(inspection.manifest.files), state: 'ready', token }
         if (canvas) canvasProjects = { count: canvas.manifest.projects.length, state: 'ready' }
         else if (projects && projects.state !== 'ready') canvasProjects = { count: expectedProjects, state: projects.state }
       } else {
@@ -178,7 +193,7 @@ export function registerDataTransferHandlers(ctx: IpcHandlerContext): void {
     const pending = pendingWorks
     if (typeof token !== 'string' || !pending || pending.token !== token) throw new Error('请再次点击「导入」。')
     const userId = currentUserId()
-    pendingWorks = null
+    clearPendingWorks()
     const result = await worksTransfer().importFrom(userId, pending.folder, pending.manifest, pending.canvas)
     // 画布项目几个没进来、为什么，客户那句只说个数，客服看日志知道是哪一类。
     if (result.canvasProjects && (result.canvasProjects.full || result.canvasProjects.failed)) {

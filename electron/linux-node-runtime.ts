@@ -4,20 +4,23 @@ import {
   runCommand,
   type CommandResult,
 } from './command-runner'
-import { managedNodeRuntimeRoot, managedProductRoot } from './managed-cli-paths'
 import {
-  downloadNodeRuntimePackage,
-  nodeRuntimeDownloadSources,
-  nodeRuntimeSourceUrl,
-  resolveNodeRuntimeNetworkRegion,
   type InstallNodeRuntimeOptions,
   type NodeRuntimeArchitecture,
-  type NodeRuntimeDownloadSource,
-  type NodeRuntimeInstallProgress,
   type NodeRuntimeInstallResult,
 } from './node-runtime'
-import { assertPlainDirectory, ensureTrustedDirectory } from './trusted-temp'
-import { nodeVersionStatus } from './versions'
+import {
+  installPosixNodeRuntime,
+  posixNodeErrorText,
+  posixNodeExtractTimeoutMs,
+  posixNodeRuntimeFailureMessage,
+  replacePosixNodeRuntime,
+  reportPosixNodeProgress,
+  throwIfPosixNodeAborted,
+  type PosixNodeRuntimeFailureStage,
+  type PosixNodeRuntimeProcess,
+  type PosixNodeRuntimeRelease,
+} from './posix-node-runtime-shared'
 
 /**
  * Linux 上缺 Node.js（或只有发行版自带、装不了工具的旧版）时由本软件代为准备（Linux 版
@@ -58,10 +61,7 @@ const linuxNodeRuntimeSha256: Readonly<Record<NodeRuntimeArchitecture, string>> 
   arm64: '33c37be234ba8bee041961047b19160f4d7d0f164e8e246f78bdd10feff148b3',
 }
 
-export interface LinuxNodeRuntimeRelease {
-  version: string
-  sha256: string
-}
+export type LinuxNodeRuntimeRelease = PosixNodeRuntimeRelease
 
 export function linuxNodeRuntimePinnedRelease(architecture: NodeRuntimeArchitecture): LinuxNodeRuntimeRelease {
   return { version: linuxNodeRuntimeVersion, sha256: linuxNodeRuntimeSha256[architecture] }
@@ -73,15 +73,7 @@ export const linuxTarCandidates = ['/usr/bin/tar', '/bin/tar'] as const
 /** Fixed PATH for the extraction, so `tar -z` finds the system gzip and nothing else. */
 export const linuxExtractPath = '/usr/bin:/bin'
 
-const stagingPrefix = 'node-staging-'
-const extractTimeoutMs = 5 * 60_000
-const probeTimeoutMs = 60_000
-
-export interface LinuxNodeRuntimeProcess {
-  executable: string
-  argv: readonly string[]
-  timeoutMs: number
-}
+export type LinuxNodeRuntimeProcess = PosixNodeRuntimeProcess
 
 export interface LinuxNodeRuntimeDependencies {
   runProcess(plan: LinuxNodeRuntimeProcess, signal?: AbortSignal): Promise<CommandResult>
@@ -146,20 +138,6 @@ const defaultDependencies: LinuxNodeRuntimeDependencies = {
   pinnedRelease: linuxNodeRuntimePinnedRelease,
 }
 
-function report(options: InstallNodeRuntimeOptions, progress: NodeRuntimeInstallProgress): void {
-  options.onProgress?.(progress)
-}
-
-function throwIfAborted(signal?: AbortSignal): void {
-  if (signal?.aborted) throw signal.reason ?? new Error('操作已取消')
-}
-
-function errorText(reason: unknown): string {
-  if (reason instanceof Error && reason.message.trim()) return reason.message.trim()
-  if (typeof reason === 'string' && reason.trim()) return reason.trim()
-  return '未知错误'
-}
-
 /** 官方 Node.js 只出 Intel/AMD 和 ARM 两种 Linux 版本；龙芯、MIPS 这类电脑说清楚用不了。 */
 export function linuxNodeRuntimeArchitecture(architecture: string): NodeRuntimeArchitecture {
   if (architecture === 'x64' || architecture === 'arm64') return architecture
@@ -190,29 +168,7 @@ export function buildLinuxNodeExtractPlan(
     executable: tarExecutable,
     // --no-same-owner keeps every file owned by whoever extracts it, even if that is root.
     argv: ['-x', '-z', '--no-same-owner', '-f', archivePath, '-C', destination],
-    timeoutMs: extractTimeoutMs,
-  }
-}
-
-async function lstatOrNull(target: string): Promise<fs.Stats | null> {
-  try {
-    return await fs.promises.lstat(target)
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
-    throw error
-  }
-}
-
-async function assertRegularFile(target: string, message: string): Promise<void> {
-  const stats = await lstatOrNull(target)
-  if (!stats || !stats.isFile() || stats.isSymbolicLink()) throw new Error(message)
-}
-
-/** 上次被打断（关机、强退）留下的暂存目录，下次准备前清掉，免得一直占着几十 MB。 */
-async function removeStaleStagingDirectories(runtimeParent: string): Promise<void> {
-  for (const entry of await fs.promises.readdir(runtimeParent, { withFileTypes: true })) {
-    if (!entry.name.startsWith(stagingPrefix) || !entry.isDirectory()) continue
-    await fs.promises.rm(path.join(runtimeParent, entry.name), { recursive: true, force: true })
+    timeoutMs: posixNodeExtractTimeoutMs,
   }
 }
 
@@ -223,84 +179,7 @@ async function removeStaleStagingDirectories(runtimeParent: string): Promise<voi
  * Node.js」会重新下载。这是代下的官方包，丢了重下即可，不像 CLI 那样要保住现场。
  */
 export async function replaceLinuxNodeRuntime(extracted: string, target: string, staging: string): Promise<void> {
-  const previous = path.join(staging, 'previous')
-  const existing = await lstatOrNull(target)
-  if (existing) {
-    assertPlainDirectory(target, 'linux')
-    await fs.promises.rename(target, previous)
-  }
-  try {
-    await fs.promises.rename(extracted, target)
-  } catch (error) {
-    if (existing) await fs.promises.rename(previous, target).catch(() => undefined)
-    throw error
-  }
-}
-
-type FailureStage = 'network' | 'verify'
-
-async function installFromSource(
-  source: NodeRuntimeDownloadSource,
-  architecture: NodeRuntimeArchitecture,
-  release: LinuxNodeRuntimeRelease,
-  tarExecutable: string,
-  staging: string,
-  target: string,
-  options: InstallLinuxNodeRuntimeOptions,
-  fetchImplementation: typeof globalThis.fetch,
-  runProcess: LinuxNodeRuntimeDependencies['runProcess'],
-  stage: { current: FailureStage },
-): Promise<void> {
-  stage.current = 'network'
-  const fileName = linuxNodeArchiveFileName(release.version, architecture)
-  // 每个下载源一个子目录：前一个源失败留下的半截文件不会和这一次混在一起。
-  const sourceDirectory = path.join(staging, source.id)
-  await fs.promises.mkdir(sourceDirectory, { mode: 0o700 })
-  const archivePath = path.join(sourceDirectory, fileName)
-  report(options, {
-    phase: 'downloading',
-    source: source.id,
-    message: `正在从${source.label}下载 Node.js ${release.version}`,
-    percent: 0,
-  })
-  const download = await downloadNodeRuntimePackage(
-    fetchImplementation,
-    nodeRuntimeSourceUrl(source.baseUrl, `${release.version}/${fileName}`),
-    archivePath,
-    options,
-    source,
-  )
-
-  stage.current = 'verify'
-  report(options, { phase: 'verifying', source: source.id, message: '正在核对文件', percent: null })
-  if (download.sha256 !== release.sha256) throw new Error('下载的 Node.js 压缩包与官方校验值不一致')
-
-  report(options, { phase: 'installing', source: source.id, message: '正在解压 Node.js', percent: null })
-  const extractDirectory = path.join(sourceDirectory, 'extract')
-  await fs.promises.mkdir(extractDirectory, { mode: 0o700 })
-  await runProcess(buildLinuxNodeExtractPlan(tarExecutable, archivePath, extractDirectory), options.signal)
-  const topName = linuxNodeArchiveTopDirectory(release.version, architecture)
-  const entries = await fs.promises.readdir(extractDirectory)
-  if (entries.length !== 1 || entries[0] !== topName) throw new Error('Node.js 压缩包的内容与预期不一致')
-  const extracted = path.join(extractDirectory, topName)
-  assertPlainDirectory(extracted, 'linux')
-  const nodeExecutable = path.join(extracted, 'bin', 'node')
-  await assertRegularFile(nodeExecutable, 'Node.js 压缩包里没有可用的 node 程序')
-  await assertRegularFile(
-    path.join(extracted, 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js'),
-    'Node.js 压缩包里没有自带的 npm',
-  )
-
-  const versionResult = await runProcess(
-    { executable: nodeExecutable, argv: ['--version'], timeoutMs: probeTimeoutMs },
-    options.signal,
-  )
-  const version = versionResult.stdout.trim()
-  if (version !== release.version || nodeVersionStatus(version) !== 'supported') {
-    throw new Error('解压出的 Node.js 版本与下载版本不一致')
-  }
-
-  await replaceLinuxNodeRuntime(extracted, target, staging)
+  return replacePosixNodeRuntime(extracted, target, staging, 'linux')
 }
 
 /**
@@ -308,13 +187,9 @@ async function installFromSource(
  * 问题；文件对不上、解压失败属于另一类，不能说成网不好。
  */
 export function linuxNodeRuntimeFailureMessage(
-  failures: ReadonlyArray<{ stage: FailureStage; detail: string }>,
+  failures: ReadonlyArray<{ stage: PosixNodeRuntimeFailureStage; detail: string }>,
 ): string {
-  const details = failures.map((failure) => failure.detail).join('；')
-  const headline = failures.length > 0 && failures.every((failure) => failure.stage === 'network')
-    ? 'Node.js 下载失败，可能是网络不稳定，请再次点击「准备 Node.js」。'
-    : 'Node.js 准备失败，请再次点击「准备 Node.js」；如仍失败，请联系客服。'
-  return details ? `${headline}（${details}）` : headline
+  return posixNodeRuntimeFailureMessage(failures)
 }
 
 export async function installLinuxNodeRuntime(
@@ -326,80 +201,31 @@ export async function installLinuxNodeRuntime(
     architecture = linuxNodeRuntimeArchitecture(options.architecture ?? process.arch)
   } catch (error) {
     // 进度条要收到 error 这一步才会停下并显示原因，和下面每条失败路径一样。
-    report(options, { phase: 'error', source: null, message: errorText(error), percent: null })
+    reportPosixNodeProgress(options, { phase: 'error', source: null, message: posixNodeErrorText(error), percent: null })
     throw error
   }
   const release = dependencies.pinnedRelease(architecture)
   const environment = options.environment ?? process.env
   const fetchImplementation = options.dependencies?.fetch ?? globalThis.fetch
-  throwIfAborted(options.signal)
+  throwIfPosixNodeAborted(options.signal)
   const tarExecutable = dependencies.resolveTar()
   if (!tarExecutable) {
     const message = '本机未找到系统自带的解压工具，无法准备 Node.js。请联系客服。'
-    report(options, { phase: 'error', source: null, message, percent: null })
+    reportPosixNodeProgress(options, { phase: 'error', source: null, message, percent: null })
     throw new Error(message)
   }
 
-  const target = managedNodeRuntimeRoot(environment, 'linux')
-  const runtimeParent = path.posix.dirname(target)
-  const directoryOptions = { platform: 'linux' as const, env: environment }
-  await ensureTrustedDirectory(managedProductRoot(environment, 'linux'), directoryOptions)
-  await ensureTrustedDirectory(runtimeParent, directoryOptions)
-  await removeStaleStagingDirectories(runtimeParent)
-  // 暂存在产品目录里而不是 /tmp：有的电脑把 /tmp 设成不能运行程序，或者只给几百 MB。
-  const staging = await fs.promises.mkdtemp(path.join(runtimeParent, stagingPrefix))
-  await fs.promises.chmod(staging, 0o700)
-
-  const failures: Array<{ stage: FailureStage; detail: string }> = []
-  try {
-    for (const source of nodeRuntimeDownloadSources(await resolveNodeRuntimeNetworkRegion(options.networkRegion))) {
-      throwIfAborted(options.signal)
-      const stage: { current: FailureStage } = { current: 'network' }
-      try {
-        await installFromSource(
-          source,
-          architecture,
-          release,
-          tarExecutable,
-          staging,
-          target,
-          options,
-          fetchImplementation,
-          dependencies.runProcess,
-          stage,
-        )
-        report(options, {
-          phase: 'complete',
-          source: source.id,
-          message: `Node.js ${release.version} 已准备就绪`,
-          percent: 100,
-        })
-        return {
-          installed: true,
-          action: 'installed',
-          method: 'archive',
-          source: source.id,
-          version: release.version,
-          architecture,
-          // 这份 Node.js 的目录本软件自己补进 PATH，不改系统设置，也就没有要重开的东西。
-          pathRefreshRequired: false,
-          systemRestartRequired: false,
-        }
-      } catch (error) {
-        if (options.signal?.aborted) throw error
-        failures.push({ stage: stage.current, detail: `${source.label}：${errorText(error)}` })
-        report(options, {
-          phase: 'resolving',
-          source: source.id,
-          message: `${source.label}下载失败，正在更换下载地址`,
-          percent: null,
-        })
-      }
-    }
-  } finally {
-    await fs.promises.rm(staging, { recursive: true, force: true }).catch(() => undefined)
-  }
-  const message = linuxNodeRuntimeFailureMessage(failures)
-  report(options, { phase: 'error', source: null, message, percent: null })
-  throw new Error(message)
+  return installPosixNodeRuntime({
+    platform: 'linux',
+    architecture,
+    release,
+    environment,
+    options,
+    fetchImplementation,
+    runProcess: dependencies.runProcess,
+    archiveFileName: linuxNodeArchiveFileName,
+    archiveTopDirectory: linuxNodeArchiveTopDirectory,
+    buildExtractPlan: (archivePath, destination) => buildLinuxNodeExtractPlan(tarExecutable, archivePath, destination),
+    downloadingMessage: (source, currentRelease) => `正在从${source.label}下载 Node.js ${currentRelease.version}`,
+  })
 }

@@ -205,4 +205,19 @@ describe('withRecordedConfigReads', () => {
     inspectProviderConfig('codex', roots)
     expect(withRecordedConfigReads(() => 2).stamps.size).toBe(0)
   })
+
+  it('records custom Codex model_catalog_json paths in stamps so cache invalidates on edit', () => {
+    const root = temporaryDirectory()
+    const roots = { userHome: root, codexHome: path.join(root, '.codex') }
+    fs.mkdirSync(roots.codexHome)
+    const customCatalog = path.join(roots.codexHome, 'my-models.json')
+    fs.writeFileSync(customCatalog, JSON.stringify({ models: [{ slug: 'x' }] }))
+    fs.writeFileSync(path.join(roots.codexHome, 'auth.json'), JSON.stringify({ OPENAI_API_KEY: 'sk-test-key' }))
+    fs.writeFileSync(
+      path.join(roots.codexHome, 'config.toml'),
+      'model_provider = "xingmang"\nmodel_catalog_json = "my-models.json"\n\n[model_providers.xingmang]\nbase_url = "https://xm.solov.cc/v1"\n',
+    )
+    const { stamps } = withRecordedConfigReads(() => inspectProviderConfig('codex', roots))
+    expect(stamps.get(customCatalog)).toBe(configPathStamp(customCatalog))
+  })
 })

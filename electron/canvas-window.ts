@@ -227,7 +227,10 @@ interface PendingCanvasProjectImport {
   /** Imported as a new project in the default folder, leaving the open one alone. */
   createsProject: boolean
   projectName: string
+  timer: ReturnType<typeof setTimeout>
 }
+
+const pendingCanvasProjectTtlMs = 10 * 60_000
 
 /**
  * The folder deleting a project may move to the trash: only a project's own
@@ -560,6 +563,24 @@ export function createCanvasWindowController(
     promise: Promise<boolean>; resolve(result: boolean): void; timer: ReturnType<typeof setTimeout>
   } | null = null
   const pendingProjects = new Map<number, PendingCanvasProjectImport>()
+  const clearPendingProject = (senderId: number): void => {
+    const existing = pendingProjects.get(senderId)
+    if (!existing) return
+    clearTimeout(existing.timer)
+    pendingProjects.delete(senderId)
+  }
+  const clearAllPendingProjects = (): void => {
+    for (const existing of pendingProjects.values()) clearTimeout(existing.timer)
+    pendingProjects.clear()
+  }
+  const setPendingProject = (senderId: number, entry: Omit<PendingCanvasProjectImport, 'timer'>): void => {
+    clearPendingProject(senderId)
+    const timer = setTimeout(() => {
+      if (pendingProjects.get(senderId)?.previewId === entry.previewId) pendingProjects.delete(senderId)
+    }, pendingCanvasProjectTtlMs)
+    timer.unref?.()
+    pendingProjects.set(senderId, { ...entry, timer })
+  }
   const activeProjects = new Map<number, { userId: number; projectId: string }>()
   const localExportSessions = new Map<string, ActiveCanvasLocalExport>()
   const pendingLocalExports = new Map<number, number>()
@@ -641,7 +662,7 @@ export function createCanvasWindowController(
     try { options.canvasRuns.cancelOwner(senderId) } catch { /* best effort */ }
     abortLocalExportsForSender(senderId)
     generationAdmission.releaseOwner(senderId)
-    pendingProjects.delete(senderId)
+    clearPendingProject(senderId)
     activeProjects.delete(senderId)
     if (pendingClose?.window === window) finishPendingClose(false, '账号已切换，已取消画布关闭确认')
     try {
@@ -1773,7 +1794,7 @@ export function createCanvasWindowController(
     const previewId = createCanvasProjectPreviewId()
     // 有默认项目文件夹时导入成一个新项目（画布完善第 16 条），现在打开的项目不动；没有时照旧换掉当前画布。
     const createsProject = Boolean(options.projects && options.projectAssets && options.defaultProjectsDirectory)
-    pendingProjects.set(event.sender.id, { previewId, userId, parsed, createsProject, projectName: importedCanvasProjectName(parsed.workflow.name, filePath) })
+    setPendingProject(event.sender.id, { previewId, userId, parsed, createsProject, projectName: importedCanvasProjectName(parsed.workflow.name, filePath) })
     return {
       previewId, name: path.basename(filePath), workflowName: String(parsed.workflow.name),
       nodeCount: (parsed.workflow.nodes as unknown[]).length,
@@ -1789,7 +1810,7 @@ export function createCanvasWindowController(
     const previewId = requiredCanvasString(previewIdInput, '画布项目预览标识', 128)
     const pending = pendingProjects.get(event.sender.id)
     if (!pending || pending.previewId !== previewId) throw new Error('画布项目预览已失效，请重新选择文件')
-    pendingProjects.delete(event.sender.id)
+    clearPendingProject(event.sender.id)
     if (pending.userId !== userId) throw new Error('账号已切换，请重新选择画布项目')
     if (pending.createsProject) return importAsNewProject(userId, pending)
     const imported: string[] = []
@@ -2152,7 +2173,7 @@ export function createCanvasWindowController(
       abortLocalExportsForSender(senderId)
       generationAdmission.releaseOwner(senderId)
       byteUploadAdmission.releaseOwner(senderId)
-      pendingProjects.delete(senderId)
+      clearPendingProject(senderId)
       activeProjects.delete(senderId)
       crashRecovery.dispose()
       responsiveness.dispose()
@@ -2367,6 +2388,7 @@ export function createCanvasWindowController(
       disposed = true
       finishPendingClose(false)
       abortAllLocalExports()
+      clearAllPendingProjects()
       if (canvasWindow && !canvasWindow.isDestroyed()) canvasWindow.destroy()
       canvasWindow = null
       for (const channel of handleChannels) ipcMain.removeHandler(channel)

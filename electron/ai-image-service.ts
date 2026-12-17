@@ -887,7 +887,7 @@ export function createAiImageService(options: {
   function cancelUser(userId: number): number {
     let canceled = 0
     for (const operation of active.values()) {
-      if (operation.userId !== userId) continue
+      if ((operation.userId ?? operation.expectedUserId) !== userId) continue
       if (cancelOperation(operation, 'account', '账号已切换').canceled) canceled += 1
     }
     return canceled

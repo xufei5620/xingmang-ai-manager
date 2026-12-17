@@ -200,17 +200,26 @@ export interface WindowsUpdateHandoffDependencies {
 }
 
 export interface WindowsUpdateHandoff {
-  start(updatePackage: WindowsUpdateHandoffPackage): Promise<WindowsUpdateHandoffOutcome>
+  start(updatePackage: WindowsUpdateHandoffPackage, signal?: AbortSignal): Promise<WindowsUpdateHandoffOutcome>
 }
 
 function createNonce(): string {
   return randomBytes(16).toString('hex')
 }
 
-function sleep(ms: number): Promise<void> {
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.resolve()
   return new Promise((resolve) => {
-    const timer = setTimeout(resolve, ms)
+    const onAbort = () => {
+      clearTimeout(timer)
+      resolve()
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
     timer.unref?.()
+    signal?.addEventListener('abort', onAbort, { once: true })
   })
 }
 
@@ -223,9 +232,22 @@ export function createWindowsUpdateHandoff(dependencies: WindowsUpdateHandoffDep
   const verifiedTimeoutMs = dependencies.verifiedTimeoutMs ?? 180_000
   const pollIntervalMs = dependencies.pollIntervalMs ?? 250
   const now = dependencies.now ?? Date.now
-  const wait = dependencies.sleep ?? sleep
+  const wait = (ms: number, signal?: AbortSignal): Promise<void> => {
+    if (!dependencies.sleep) return sleep(ms, signal)
+    if (!signal) return dependencies.sleep(ms)
+    if (signal.aborted) return Promise.resolve()
+    return new Promise((resolve, reject) => {
+      const onAbort = () => resolve()
+      signal.addEventListener('abort', onAbort, { once: true })
+      dependencies.sleep!(ms).then(
+        () => { signal.removeEventListener('abort', onAbort); resolve() },
+        (error) => { signal.removeEventListener('abort', onAbort); reject(error) },
+      )
+    })
+  }
   return {
-    async start(updatePackage) {
+    async start(updatePackage, signal) {
+      if (signal?.aborted) return { kind: 'cancelled' }
       const nonce = (dependencies.createNonce ?? createNonce)()
       let command: WindowsUpdateHandoffCommand
       let statusPath: string
@@ -268,12 +290,14 @@ export function createWindowsUpdateHandoff(dependencies: WindowsUpdateHandoffDep
       const startedAt = now()
       let started = false
       for (;;) {
+        if (signal?.aborted) return { kind: 'cancelled' }
         let content: string | null = null
         try {
           content = await dependencies.readStatus(statusPath)
         } catch {
           content = null
         }
+        if (signal?.aborted) return { kind: 'cancelled' }
         // 脚本正在改写时读到的半截内容当没读到，下一轮再读。
         const status = parseWindowsUpdateHandoffStatus(content, nonce)
         if (status) {
@@ -285,7 +309,7 @@ export function createWindowsUpdateHandoff(dependencies: WindowsUpdateHandoffDep
         const elapsed = now() - startedAt
         if (!started && elapsed >= startedTimeoutMs) return { kind: 'failed', reason: '安装脚本没有启动' }
         if (elapsed >= verifiedTimeoutMs) return { kind: 'failed', reason: '安装脚本没有核对完' }
-        await wait(pollIntervalMs)
+        await wait(pollIntervalMs, signal)
       }
     },
   }

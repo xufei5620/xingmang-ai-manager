@@ -186,6 +186,18 @@ describe('windows update handoff', () => {
     expect(dependencies.readStatus).not.toHaveBeenCalled()
   })
 
+  it('aborts the status polling loop cleanly when the caller signal aborts', async () => {
+    const controller = new AbortController()
+    const { handoff } = harness([status('started')], {
+      sleep: async () => new Promise<void>(() => undefined),
+    })
+    const pending = handoff.start(updatePackage, controller.signal)
+    await Promise.resolve()
+    await Promise.resolve()
+    controller.abort()
+    await expect(pending).resolves.toEqual({ kind: 'cancelled' })
+  })
+
   it('reports a relaunch PowerShell refused to run as blocked, remembers that for next launch, and waits for no status', async () => {
     const { dependencies, handoff } = harness([null], { launch: vi.fn(async () => 1) })
     await expect(handoff.start(updatePackage)).resolves.toEqual({ kind: 'blocked', reason: 'PowerShell 未运行安装脚本（退出码 1）' })

@@ -5649,7 +5649,7 @@ describe('Windows install handoff (S01)', () => {
     expect(service.install()).toEqual({ accepted: true })
     await vi.waitFor(() => expect(runtime.quitForInstall).toHaveBeenCalledOnce())
     expect(runtime.verifyPackageDigest).toHaveBeenNthCalledWith(2, setupFile, digest)
-    expect(runtime.windowsInstallHandoff).toHaveBeenCalledWith({ path: setupFile, sha512: digest, size: 4242, version: '1.1.0' })
+    expect(runtime.windowsInstallHandoff).toHaveBeenCalledWith({ path: setupFile, sha512: digest, size: 4242, version: '1.1.0' }, expect.any(AbortSignal))
     expect(client.quitAndInstall).not.toHaveBeenCalled()
     expect(runtime.installQuitAborted).not.toHaveBeenCalled()
     expect(service.getState()).toMatchObject({ phase: 'downloaded', error: null })

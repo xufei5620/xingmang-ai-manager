@@ -44,7 +44,13 @@ export function registerAiChatHandlers(ctx: IpcHandlerContext): void {
     if (!options.chatService) throw new Error('AI聊天服务未就绪')
     observeChatSender(event.sender)
     const parsed = parseAiChatStartInput(input)
-    return options.chatService.start({ senderId: event.sender.id, ...parsed })
+    const session = accountService.getSessionState()
+    const expectedUserId = session.authenticated ? session.account?.userId : undefined
+    return options.chatService.start({
+      senderId: event.sender.id,
+      ...parsed,
+      ...(expectedUserId !== undefined ? { expectedUserId } : {}),
+    })
   })
   registerTrustedHandler('chat:generate-image', (event, input: unknown) => {
     if (!options.imageService) throw new Error('生图服务未就绪')

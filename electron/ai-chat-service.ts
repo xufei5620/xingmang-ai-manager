@@ -112,6 +112,7 @@ export type StartAiChatStreamInput = {
   model: string
   messages: readonly AiChatMessage[]
   parameters?: AiChatParameters
+  expectedUserId?: number
 }
 
 export type StartAiChatStreamResult = {
@@ -179,6 +180,7 @@ type ActiveRequest = {
   senderId: number
   requestId: string
   userId: number | null
+  expectedUserId: number | null
   body: ChatCompletionsRequestBody
   group: string
   controller: AbortController
@@ -1176,6 +1178,7 @@ export function createAiChatService(options: AiChatServiceOptions): AiChatServic
       senderId,
       requestId,
       userId: null,
+      expectedUserId: input.expectedUserId ?? null,
       body,
       group: input.group,
       controller,
@@ -1244,7 +1247,7 @@ export function createAiChatService(options: AiChatServiceOptions): AiChatServic
 
   function cancelUser(userId: number): number {
     requirePositiveSafeInteger(userId, '用户标识')
-    return cancelWhere((request) => request.userId === userId)
+    return cancelWhere((request) => (request.userId ?? request.expectedUserId) === userId)
   }
 
   function cancelAll(): number {

@@ -9,6 +9,8 @@ import { relayProviderBaseUrlEquals, relayProviderBaseUrlMatches, relaySiteEndpo
 import { readEnvLineValue, readJsonString, readTomlBoolean, readTomlString, rewriteEnvValue, rewriteJsonStrings, rewriteTomlStrings, rewriteTomlValues, type StringValueEdit, type ValueEdit } from './tool-route-rewrite'
 import { readBoundedFileSync } from './bounded-file'
 import { type RecordedConfigRead, statStamp } from './config-read-cache'
+import { resolveRelocatedPath } from './relocated-folders'
+import { findReparseComponent } from './safe-local-data'
 import { isCodexConfigBroken, readsAsNewerCodexToml, salvageCodexConfigText } from './codex-config-syntax'
 import { isClaudeSettingsBroken, isCodexAuthBroken, isGeminiSettingsBroken } from './cli-config-health'
 import { tomlErrorLocation } from './toml-error-location'
@@ -1076,16 +1078,25 @@ export function codexOwnModelCatalogUnusable(config: Record<string, unknown> | n
   if (isManagedCodexModelCatalogSetting(setting) || isManagedCodexDeepSeekModelCatalogSetting(setting)) return false
   const target = path.resolve(codexHome, setting)
   if (!pathInsideFolder(target, userHome) && !pathInsideFolder(target, codexHome)) return false
+  const checkedTarget = resolveRelocatedPath(target)
+  const reads = inspectionReads
+  if (findReparseComponent(checkedTarget) !== null) {
+    reads?.stamps.set(target, null)
+    return false
+  }
   let info: fs.Stats
   try {
-    info = fs.lstatSync(target)
+    info = fs.lstatSync(checkedTarget)
+    reads?.stamps.set(target, statStamp(info))
   } catch (error) {
-    return (error as NodeJS.ErrnoException).code === 'ENOENT'
+    const missing = (error as NodeJS.ErrnoException).code === 'ENOENT'
+    reads?.stamps.set(target, missing ? 'missing' : null)
+    return missing
   }
   if (!info.isFile() || info.nlink > 1) return false
   let content: Buffer
   try {
-    content = readBoundedFileSync(target, MAX_NATIVE_CONFIG_BYTES, '配置文件')
+    content = readBoundedFileSync(checkedTarget, MAX_NATIVE_CONFIG_BYTES, '配置文件')
   } catch {
     return false
   }

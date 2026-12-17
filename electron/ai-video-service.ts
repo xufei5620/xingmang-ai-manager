@@ -1307,7 +1307,7 @@ export function createAiVideoService(options: {
     cancel,
     /** finishDispatched：客户关画布、在关窗框里选停止时给 true，已付钱的那几单接着取回（见 finishAfterStop）；切换账号不给。 */
     cancelSender: (senderId: number, stop: { finishDispatched?: boolean } = {}) => cancelMatching((operation) => operation.senderId === senderId, stop.finishDispatched === true),
-    cancelUser: (userId: number) => cancelMatching((operation) => operation.userId === userId),
+    cancelUser: (userId: number) => cancelMatching((operation) => (operation.userId ?? operation.expectedUserId) === userId),
     cancelAll: () => cancelMatching(() => true),
     /** 还有视频在出或在取回（闲时自动装更新要等它们做完）。 */
     hasActiveRequests: () => active.size > 0,
