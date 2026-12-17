@@ -337,6 +337,17 @@ export class AiAudioAssetStore {
     if (!stats.isFile() || stats.isSymbolicLink() || stats.nlink !== 1) {
       throw new Error('AI 音频资产必须是单链接普通文件')
     }
+    // Same final check as the video store: callers hand this path to the OS
+    // (trash, reveal, canvas import), and the trash does not read the file first.
+    let canonical: string
+    try {
+      canonical = await fs.promises.realpath(filePath)
+    } catch (error) {
+      throw this.missingIfGone(assetId, error)
+    }
+    if (!sameLocalPathIdentity(canonical, resolveRelocatedPath(filePath))) {
+      throw new Error(`${FILE_LABEL}不能经过符号链接或目录联接`)
+    }
     return filePath
   }
 
