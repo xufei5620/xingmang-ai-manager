@@ -581,7 +581,9 @@ export function SettingsPage({
   ) => {
     const videoProjects = preview.videoProjects ?? []
     const filePhrases = readChatPhrases(preview.phrases)
-    const { added, updated, skipped, phrases, videosAdded, videosSkipped } = chatTransfer
+    // 只有设置的文件不会卸下创作页，不必为它催存聊天和分镜。
+    const touchesCreate = conversations.length || filePhrases.length || videoProjects.length || preview.works?.state === 'ready'
+    const { added, updated, skipped, phrases, videosAdded, videosSkipped } = chatTransfer && touchesCreate
       ? await chatTransfer.importConversations(conversations, filePhrases, videoProjects)
       : { added: 0, updated: 0, skipped: 0, phrases: undefined, videosAdded: 0, videosSkipped: 0 }
     const patch = overwrite
@@ -631,8 +633,9 @@ export function SettingsPage({
     }
     const { works, canvasProjects } = chatTransfer ? await importWorks(preview) : {}
     // 导进来的画布项目里生成的作品也进了作品库，创作页同样要重读。
-    if ((works?.kind === 'done' && works.added) || (canvasProjects?.kind === 'done' && canvasProjects.added)) chatTransfer?.reloadCreate()
-    return dataTransferImportMessage({
+    const needsReload = (works?.kind === 'done' && works.added) || (canvasProjects?.kind === 'done' && canvasProjects.added)
+    const deferred = needsReload && await chatTransfer?.reloadCreate() === false
+    const message = dataTransferImportMessage({
       fileConversations: conversations.length,
       filePhrases: filePhrases.length,
       fileVideos: videoProjects.length,
@@ -650,6 +653,7 @@ export function SettingsPage({
       settingsChanged: Boolean(patch) || anonymousUsage !== undefined || instructions !== undefined,
       ...(instructionsMissed ? { standingInstructionsMissed: true } : {}),
     })
+    return deferred ? `${message}创作页仍有任务或内容尚未保存，暂未刷新。` : message
   }
   // 画布项目跟作品走同一次导入：要从「作品」里拿回项目生成的作品，空间也是一起估的。
   const importWorks = async (

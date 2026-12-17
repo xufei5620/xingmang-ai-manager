@@ -7,7 +7,7 @@ import type { AiChatGroupSummary, AiVideoClip, XingmangApi } from '../../../../e
 import { matchRelayQuotaFailureMessage, relayQuotaFailureMessages } from '../../../../electron/relay-quota-failure'
 import { redactSecretPatterns } from '../../../../electron/redaction-patterns'
 import { speaksChinese, userFacingErrorMessage } from '../../business-common'
-import { useBackgroundWork } from '../../background-work'
+import { markBackgroundWork, useBackgroundWork } from '../../background-work'
 import { useChatImageWork } from '../../chat-image-work'
 import { useLatestRequest } from '../../latest-request'
 import { platformApi } from '../../platform-api'
@@ -512,10 +512,14 @@ export function useVideoStudio(bridge: VideoStudioBridge, source: VideoStudioSou
   const [catalogLoading, setCatalogLoading] = useState(false)
   const [catalogError, setCatalogError] = useState('')
   const [planning, setPlanning] = useState<string | null>(null)
+  const planningWork = useRef<symbol | null>(null)
   const [stopping, setStopping] = useState(false)
   const [composeState, setComposeState] = useState<VideoStudioComposeState>({ phase: 'idle' })
   const [error, setError] = useState('')
-  const [notice, setNotice] = useState('')
+  // 停止后只跟踪那一批的请求号。补查陆续结束或比取消回执先结束时，按镜头的当前状态算剩余数量。
+  const [noticeState, setNotice] = useState<string | ReadonlySet<string>>('')
+  const checking = typeof noticeState === 'string' ? 0 : project.shots.filter((shot) => shot.status === 'generating' && shot.requestId && noticeState.has(shot.requestId)).length
+  const notice = typeof noticeState === 'string' ? noticeState : checking ? `已停止。其中 ${checking} 段仍在补查，服务端可能继续生成并计费。请勿重复提交，请在作品库和用量账单核对结果。` : ''
   const [retryingSave, setRetryingSave] = useState(false)
   const retryingSaveRef = useRef(false)
   const owner = useLatestRequest()
@@ -612,7 +616,10 @@ export function useVideoStudio(bridge: VideoStudioBridge, source: VideoStudioSou
   }), [bridge])
 
   // 关掉页面（换账号时整页重挂）就停下拼片；正在生成的片段主进程换账号时自己会停。
-  useEffect(() => () => composeAbort.current?.abort(), [])
+  useEffect(() => () => {
+    composeAbort.current?.abort()
+    if (planningWork.current) markBackgroundWork(planningWork.current, false)
+  }, [])
 
   // 上次关掉软件（或刷新页面）时还在生成、没等到结果的那几段：拿记着的请求号回主进程接回来。主进程只查不提交，
   // 同一个请求号问两遍（开发版 StrictMode 会把这里跑两遍）接的也是同一份。
@@ -634,8 +641,12 @@ export function useVideoStudio(bridge: VideoStudioBridge, source: VideoStudioSou
     if (!settings.textModel || !settings.textGroup) { setError('暂无可编写分镜的文字模型，请点击「刷新模型」'); return }
     // 拼片读的是现在这份分镜，写新分镜会把它换掉，两件事不能同时做。
     // 画着图的镜头也一样：新分镜换掉镜头以后，画好的图找不到它那一镜。
-    if (planning || running.current.size || queue.current.length || composeAbort.current || projectRef.current.shots.some(isVideoStudioShotDrawing)) return
+    if (planningWork.current || running.current.size || queue.current.length || composeAbort.current || projectRef.current.shots.some(isVideoStudioShotDrawing)) return
     const requestId = createVideoStudioId(), alive = owner.capture()
+    // 请求一交出去就不能卸页，不能等到下一次渲染才拦住已经在等保存的导入。
+    const work = Symbol('video-plan')
+    planningWork.current = work
+    markBackgroundWork(work, true, 'video-plan')
     setPlanning(requestId); setError(''); setNotice('')
     try {
       const plan = await bridge.planVideoStudio({
@@ -651,6 +662,8 @@ export function useVideoStudio(bridge: VideoStudioBridge, source: VideoStudioSou
       // 客户自己点了停：主进程那句不上屏。11-22 由「已停止写分镜」改成「已停止生成分镜」（界面文案正式化第 17 批），两种都认。
       if (message !== '已停止生成分镜' && message !== '已停止写分镜') setError(message)
     } finally {
+      markBackgroundWork(work, false)
+      planningWork.current = null
       if (alive()) setPlanning(null)
     }
   }
@@ -814,7 +827,7 @@ export function useVideoStudio(bridge: VideoStudioBridge, source: VideoStudioSou
     commit((current) => queued.reduce((next, { id }) => updateVideoStudioShot(next, id, (shot) => shot.status === 'queued' ? unqueueShot(shot) : shot), current))
     const requests = [...running.current.values()]
     const toCancel = requests.filter((requestId) => !billed.current.has(requestId))
-    let stillRunning = requests.length - toCancel.length
+    const stillRunning = new Set(requests.filter((requestId) => billed.current.has(requestId)))
     if (toCancel.length) {
       stoppingCount.current += 1
       setStopping(true)
@@ -828,7 +841,7 @@ export function useVideoStudio(bridge: VideoStudioBridge, source: VideoStudioSou
             )
             canceled.current.set(requestId, stop)
           }
-          if (await stop === 'billed') stillRunning += 1
+          if (await stop === 'billed') stillRunning.add(requestId)
         }))
       } finally {
         stoppingCount.current = Math.max(0, stoppingCount.current - 1)
@@ -836,7 +849,7 @@ export function useVideoStudio(bridge: VideoStudioBridge, source: VideoStudioSou
       }
     }
     // 停不下来的那几段：扣没扣钱这时并不知道，只说还在按原请求号补查（resumeClip），回来了照样放回原来的镜头。
-    if (alive() && stillRunning) setNotice(`已停止。其中 ${stillRunning} 段仍在补查，服务端可能继续生成并计费。请勿重复提交，请在作品库和用量账单核对结果。`)
+    if (alive() && stillRunning.size) setNotice(stillRunning)
   }
 
   const compose = async () => {

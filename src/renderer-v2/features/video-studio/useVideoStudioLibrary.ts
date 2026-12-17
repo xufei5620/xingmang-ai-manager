@@ -107,18 +107,20 @@ export function useVideoStudioLibrary(bridge: VideoStudioLibraryBridge, scope: s
     const remove = [...removed.current]
     dirty.current.clear(); removed.current.clear()
     if (!put.length && !remove.length) return Promise.resolve()
-    const request = bridge.writeVideoStudioProjects({ scope, put: put.map(({ file }) => file), remove }).then(
-      () => {
+    // 必须当场交出去（pagehide、付费前那一笔），桥在交出时同步抛错也要把这几条放回待重试列表。
+    async function write() {
+      try {
+        await bridge.writeVideoStudioProjects({ scope, put: put.map(({ file }) => file), remove })
         for (const { id, version } of put) savedVersions.current.set(id, Math.max(savedVersions.current.get(id) ?? 0, version))
-        if (mounted.current && !dirty.current.size) setWarning('')
-      },
-      () => {
+        if (mounted.current && !dirty.current.size && !removed.current.size) setWarning('')
+      } catch {
         // 没存下：这几条还算没存，下一次改动、或者退出前那一次再试。之后又改过的那一条不用补，新的那一笔自己会管。
         for (const { id, version } of put) if (entries.current.has(id) && (versions.current.get(id) ?? 0) === version) dirty.current.add(id)
         for (const id of remove) removed.current.add(id)
         if (mounted.current) setWarning(storageWarning)
-      },
-    )
+      }
+    }
+    const request = write()
     inFlight.current.add(request)
     void request.then(() => { inFlight.current.delete(request) })
     return request
@@ -159,7 +161,11 @@ export function useVideoStudioLibrary(bridge: VideoStudioLibraryBridge, scope: s
     const onHide = () => { void sendRef.current() }
     mounted.current = true
     window.addEventListener('pagehide', onHide)
-    const unregister = registerHistoryFlusher(flush)
+    // flush 也供退出用，失败时不抛错。导入要卸页，连失败待重试的删除和等待期间新来的写入也得核对。
+    const unregister = registerHistoryFlusher(flush, {
+      scope,
+      isSaved: () => !dirty.current.size && !removed.current.size && !inFlight.current.size,
+    })
     return () => {
       mounted.current = false
       window.removeEventListener('pagehide', onHide)

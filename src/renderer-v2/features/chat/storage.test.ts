@@ -1384,6 +1384,79 @@ describe('reading an unreadable record again', () => {
     expect(merged.draftConversation.draft).toBe('half a question')
   })
 
+  it('keeps a file-only draft when the older history becomes readable', async () => {
+    const loaded = workspace(scope, 1)
+    loaded.activeId = 'conversation-0'
+    const current = session([], null)
+    const file = { name: 'test.txt', text: 'hello', size: 5, truncated: false }
+    current.draftConversation.draftFiles = [file]
+    const merged = mergeSessionIntoHistory(loaded, current)
+    expect(merged.activeId).toBeNull()
+    expect(merged.draftConversation.draftFiles).toEqual([file])
+    expect((await saveAndReopen(merged)).state.draftConversation.draftFiles).toEqual([file])
+  })
+
+  it('keeps the older draft as a separate conversation when a different file was picked meanwhile', async () => {
+    const files = memoryFiles(), storage = memoryStorage()
+    const previous = session([], null, '原来的草稿')
+    previous.draftConversation.settings.systemPrompt = '原来的参数'
+    previous.draftConversation.draftFiles = [{ name: 'test.txt', text: 'old', size: 3, truncated: false }]
+    const loaded = await saveAndReopen(previous, files, storage)
+    const current = session([], null)
+    current.draftConversation.id = previous.draftConversation.id
+    current.draftConversation.draftFiles = [{ name: 'test.txt', text: 'new', size: 3, truncated: false }]
+    const merged = mergeSessionIntoHistory(loaded.state, current)
+    expect(merged.conversations).toHaveLength(1)
+    expect(merged.draftConversation.id).not.toBe(merged.conversations[0].id)
+    await createHistoryWriter(files.api, loaded.saved).save(merged)
+    const reopened = await loadChatHistory(files.api, storage, scope)
+    expect(reopened.warning).toBeUndefined()
+    expect(reopened.state.activeId).toBeNull()
+    expect(reopened.state.draftConversation).toMatchObject({ draft: '', draftFiles: current.draftConversation.draftFiles, settings: current.draftConversation.settings })
+    expect(reopened.state.conversations[0]).toEqual({ ...previous.draftConversation, title: '原来的草稿' })
+  })
+
+  it('compares draft contents instead of ids, file names alone or transient image URLs', () => {
+    const older = session([], null)
+    const picked = { name: 'notes.txt', text: 'old', size: 3, truncated: false }
+    const image = { assetId: 'a'.repeat(43), fileName: 'picture.png', mimeType: 'image/png' as const, localUrl: 'before' }
+    older.draftConversation.draftFiles = [picked]
+    older.draftConversation.draftImages = [image]
+    const current = session([], null)
+    current.draftConversation.draftFiles = [{ ...picked }]
+    current.draftConversation.draftImages = [{ ...image, localUrl: 'after' }]
+    expect(mergeSessionIntoHistory(older, current).conversations).toHaveLength(0)
+    current.draftConversation.draftFiles = [{ ...picked, text: 'new' }]
+    expect(mergeSessionIntoHistory(older, current).conversations[0]).toMatchObject({ title: 'notes.txt', draftFiles: [picked] })
+    current.draftConversation.draftFiles = [picked]
+    current.draftConversation.draftImages = [{ ...image, assetId: 'b'.repeat(43) }]
+    expect(mergeSessionIntoHistory(older, current).conversations[0].draftImages).toEqual([image])
+  })
+
+  it('keeps both drafts in memory at the limit and leaves the original files intact until there is room', async () => {
+    const files = memoryFiles(), storage = memoryStorage()
+    const previous = workspace(scope, MAX_CONVERSATIONS)
+    previous.draftConversation.draft = '先前的草稿'
+    const loaded = await saveAndReopen(previous, files, storage)
+    const before = files.raw()
+    const merged = mergeSessionIntoHistory(loaded.state, session([], null, '新草稿'))
+    const writer = createHistoryWriter(files.api, loaded.saved)
+    await expect(writer.save(merged)).rejects.toThrow('聊天记录超过 200 个')
+    expect(files.raw()).toBe(before)
+    expect(merged.conversations).toHaveLength(MAX_CONVERSATIONS + 1)
+    expect(merged.conversations[0].draft).toBe('先前的草稿')
+    expect(merged.draftConversation.draft).toBe('新草稿')
+    await writer.save({ ...merged, conversations: merged.conversations.slice(0, MAX_CONVERSATIONS) })
+    const { state } = await loadChatHistory(files.api, storage, scope)
+    expect(state.conversations[0].draft).toBe('先前的草稿')
+    expect(state.draftConversation.draft).toBe('新草稿')
+  })
+
+  it('refuses to merge a draft from the other account realm with the same user number', () => {
+    const other = { ...session([], null, '另一个账号的草稿'), owner: 'api-account:7' }
+    expect(() => mergeSessionIntoHistory(session([], null, '之前的草稿'), other)).toThrow(ChatStorageError)
+  })
+
   it('renames a clashing id so the saved record stays readable', () => {
     const loaded = workspace(scope, 1)
     const merged = mergeSessionIntoHistory(loaded, session(['conversation-0'], 'conversation-0'))

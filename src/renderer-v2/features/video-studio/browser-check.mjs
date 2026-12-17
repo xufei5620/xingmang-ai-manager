@@ -513,9 +513,11 @@ test('picks shots that were still generating back up after the page reopens, wit
 
   await page.evaluate((requestId) => window.videoStudioPage.finishResume(requestId, '#ff0000'), requests[0])
   await page.getByTestId('video-shot-0').getByText('已生成').waitFor()
+  assert.match(await page.getByTestId('video-notice').textContent(), /其中 1 段仍在补查/)
   // 主进程那边没有这一单（没交出去，或者服务端说失败了）：回到「还没生成」，可以再点生成。
   await page.evaluate((requestId) => window.videoStudioPage.dropResume(requestId), requests[1])
   await page.getByTestId('video-shot-1').getByText('尚未生成').waitFor()
+  assert.equal(await page.getByTestId('video-notice').filter({ hasText: '仍在补查' }).count(), 0)
   assert.equal(await page.getByTestId('video-generate-all').textContent(), '生成剩下的 1 段')
   assert.deepEqual(await studioCalls(page, 'generate'), [])
   assert.equal(await page.getByTestId('video-error').count(), 0)
@@ -541,6 +543,7 @@ test('stops a storyboard and the clips not yet sent, and keeps waiting for the o
 
   await writeStoryboard(page, '海边日落', { title: '日落', shots: [{ prompt: '海浪' }, { prompt: '夕阳' }, { prompt: '礁石' }] })
   await page.getByTestId('video-generate-all').click()
+  assert.match(await page.getByTestId('video-confirm').textContent(), /仍可能继续生成并计费/)
   await page.getByTestId('video-confirm').getByRole('button', { name: '开始生成' }).click()
   await page.waitForFunction(() => window.videoStudioPage.pendingClips().length === 3)
   const [first, second, third] = await page.evaluate(() => window.videoStudioPage.pendingClips())
@@ -571,6 +574,7 @@ test('stops a storyboard and the clips not yet sent, and keeps waiting for the o
 
   await page.evaluate((requestId) => window.videoStudioPage.finishResume(requestId, '#ff8800'), second.requestId)
   await page.getByTestId('video-shot-1').getByText('已生成').waitFor()
+  assert.equal(await page.getByTestId('video-notice').filter({ hasText: '仍在补查' }).count(), 0)
   assert.equal(await page.getByTestId('video-generate-all').textContent(), '生成剩下的 2 段')
   assert.equal((await studioCalls(page, 'generate')).length, 3)
   assert.equal(await page.getByTestId('video-error').count(), 0)
@@ -1714,6 +1718,48 @@ test('lets you open another film or start a new one while film A generates in th
   )
   assert.equal((await studioCalls(page, 'generate')).length, 2)
   assert.equal(await page.getByTestId('video-error').count(), 0)
+  assert.deepEqual(errors, [])
+  await page.close()
+})
+
+test('blocks imports while writing a storyboard and until the film has been saved', async () => {
+  const { page, errors } = await openStudio()
+  await page.getByTestId('video-idea-input').fill('海边')
+  await page.getByTestId('video-plan').click()
+  await page.getByTestId('video-plan-stop').waitFor()
+  assert.match(await page.evaluate(() => window.videoStudioPage.tryImport()), /正在编写分镜/)
+  assert.deepEqual(await page.evaluate(() => window.videoStudioPage.askFirst()), { restartWork: [], imageWork: false })
+  await page.evaluate(() => {
+    window.videoStudioPage.failProjectWrites(true)
+    window.videoStudioPage.finishPlan({ title: '海边', shots: [{ prompt: '海边日落' }] })
+  })
+  await page.getByTestId('video-shot-0').waitFor()
+  assert.match(await page.evaluate(() => window.videoStudioPage.tryImport()), /未保存/)
+  assert.deepEqual(await studioCalls(page, 'unmount'), [])
+  assert.equal(await page.getByTestId('video-shot-prompt-0').inputValue(), '海边日落')
+  // 这一次写入连请求都没交出去，仍要保留待重试的那份。
+  await page.evaluate(() => window.videoStudioPage.failProjectWrites('throw'))
+  assert.match(await page.evaluate(() => window.videoStudioPage.tryImport()), /未保存/)
+  const writes = await page.evaluate(() => window.videoStudioPage.projectWrites())
+  await page.evaluate(() => window.videoStudioPage.failProjectWrites(false))
+  assert.equal(await page.evaluate(() => window.videoStudioPage.tryImport()), 'ok')
+  assert.equal(await page.evaluate(() => window.videoStudioPage.projectWrites()), writes + 1)
+  assert.equal((await studioCalls(page, 'unmount')).length, 1)
+  await page.reload()
+  await page.getByTestId('video-shot-0').waitFor()
+  assert.equal(await page.getByTestId('video-shot-prompt-0').inputValue(), '海边日落')
+  // 只剩一笔删除没存下，也不能卸页后把旧的那一条又读回来。
+  await page.evaluate(() => {
+    const studio = window.videoStudioPage
+    studio.failProjectWrites(true)
+    studio.removeFilm(studio.films()[0].id)
+  })
+  assert.match(await page.evaluate(() => window.videoStudioPage.tryImport()), /未保存/)
+  await page.evaluate(() => window.videoStudioPage.failProjectWrites(false))
+  assert.equal(await page.evaluate(() => window.videoStudioPage.tryImport()), 'ok')
+  await page.reload()
+  await page.getByTestId('video-idea-input').waitFor()
+  assert.deepEqual(await page.evaluate(() => window.videoStudioPage.films()), [])
   assert.deepEqual(errors, [])
   await page.close()
 })
