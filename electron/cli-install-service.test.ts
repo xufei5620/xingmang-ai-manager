@@ -4,11 +4,17 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AppSettingsStore } from './app-settings'
+import { cliCatalog } from './catalog'
+import * as nativePackage from './cli-native-package'
 import { createCliInstallService, type CliInstallServiceDependencies } from './cli-install-service'
 import * as grokInstaller from './grok-installer'
+import { InstallCancelledError } from './install-cancellation'
 import type { InstallProgress } from './ipc-contract'
+import * as linuxGrok from './linux-grok'
+import * as darwinGrok from './macos-grok'
+import * as managedCli from './managed-cli'
 import type { RendererMessageTarget, SystemServiceOptions, ToolStatus } from './system-service'
-import { createServiceContext } from './system-service-context'
+import { createServiceContext, type ServiceContext } from './system-service-context'
 
 // #1070 第 2 步把装命令行工具那一整段搬成了 createCliInstallService。装的全过程仍由 system-service 的测试经
 // createSystemService 覆盖；这里钉住搬家新接上的那几处：传进来的 inspectCliTool 真的被用来挡住官方安装器
@@ -17,6 +23,7 @@ import { createServiceContext } from './system-service-context'
 const temporaryDirectories: string[] = []
 
 afterEach(() => {
+  vi.restoreAllMocks()
   for (const directory of temporaryDirectories.splice(0)) fs.rmSync(directory, { recursive: true, force: true })
 })
 
@@ -27,7 +34,7 @@ function nativeClaude(): { status: ToolStatus; installation: null } {
   }
 }
 
-function createService(dependencies: Partial<CliInstallServiceDependencies> = {}, options: SystemServiceOptions = {}) {
+function createService(dependencies: Partial<CliInstallServiceDependencies> = {}, options: SystemServiceOptions = {}, prepare?: (context: ServiceContext) => void) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-cli-install-service-'))
   temporaryDirectories.push(root)
   const store = new AppSettingsStore(path.join(root, 'settings.json'), root)
@@ -39,6 +46,7 @@ function createService(dependencies: Partial<CliInstallServiceDependencies> = {}
     findExecutable: async () => null,
     ...options,
   })
+  prepare?.(context)
   const takeBackUnreadableCodexModelCatalog = vi.fn(async () => undefined)
   const service = createCliInstallService(context, {
     inspectNetworkRegion: async () => 'unknown',
@@ -119,6 +127,129 @@ describe('cli install service', () => {
 
     expect(service.cancelCliInstall('codex')).toMatchObject({ cancelled: false })
   })
+})
+
+// P1-12：在 Windows 上也能让最后一次异步核对带着已接受的取消回来。用临时目录跑真实的
+// 托管目录替换和 Grok 链接事务，npm、签名/版本探针和终端配置都不碰本机。
+describe('npm install commit', () => {
+  function startInstall(provider: 'codex' | 'grok', platform: 'darwin' | 'linux', cancelAt: 'verify' | 'finish', blockRollback = false) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-npm-commit-'))
+    temporaryDirectories.push(root)
+    const prefix = path.join(root, 'active')
+    fs.mkdirSync(prefix)
+    vi.spyOn(os, 'homedir').mockReturnValue(root)
+    vi.spyOn(managedCli, 'ensureManagedNpmLayout').mockResolvedValue({ prefix, cacheRoot: root, userConfig: path.join(root, 'npmrc') })
+    const name = cliCatalog[provider].packageName
+    const version = '0.2.112'
+    const integrity = `sha512-${Buffer.alloc(64, 0x31).toString('base64')}`
+    const installedManifest = path.join(prefix, 'lib', 'node_modules', ...name.split('/'), 'package.json')
+    // 在支持这套链接布局的主机上，除了检查返回值，也核对两个真实链接最终指向哪一版。
+    const bin = path.join(root, '.grok', 'bin')
+    const links = provider === 'grok' && process.platform !== 'win32' && !blockRollback
+      ? [path.join(bin, 'grok'), path.join(bin, 'agent')] : []
+    function pointLinksTo(release: string) {
+      if (!links.length) return
+      fs.mkdirSync(bin, { recursive: true })
+      fs.writeFileSync(path.join(bin, `grok-${release}`), 'fixture', { mode: 0o755 })
+      for (const link of links) {
+        fs.rmSync(link, { force: true })
+        fs.symlinkSync(`grok-${release}`, link)
+      }
+    }
+    pointLinksTo('0.2.111')
+    const cancelAnswers: boolean[] = []
+    function cancel() {
+      cancelAnswers.push(service.cancelCliInstall(provider).cancelled)
+      // 回滚只能动链接。让普通文件恰好占住入口，事务就必须报「回滚失败」。
+      if (blockRollback) {
+        fs.mkdirSync(bin, { recursive: true })
+        fs.writeFileSync(path.join(bin, 'grok'), 'do not touch')
+      }
+    }
+    const finish = vi.fn(async () => { if (cancelAt === 'finish') cancel() })
+    const { service } = createService({
+      inspectCliTool: async () => ({
+        status: { installed: true, version, path: prefix, installDirectory: prefix },
+        installation: { commandPath: prefix, installDirectory: prefix, packageRoot: null, npmPrefix: prefix, source: 'npm' },
+      }),
+    }, {
+      platform,
+      findExecutable: async (command) => command === 'npm' ? path.join(root, 'npm') : null,
+      registryFetch: async () => new Response(JSON.stringify({ name, version, dist: { integrity } })),
+      runCommand: async (spec, options) => {
+        if (spec.argv.includes('--offline')) pointLinksTo(version)
+        if (spec.argv.includes('--package-lock-only') && options?.cwd) {
+          const packages = { '': { dependencies: { [name]: version } }, [`node_modules/${name}`]: { version, integrity } }
+          fs.writeFileSync(path.join(options.cwd, 'package-lock.json'), JSON.stringify({ lockfileVersion: 3, packages }))
+        }
+        const staged = spec.argv.find((arg) => arg.startsWith('--prefix='))?.slice('--prefix='.length)
+        if (staged && spec.argv.includes('--global')) {
+          const dir = path.join(staged, 'lib', 'node_modules', ...name.split('/'))
+          fs.mkdirSync(dir, { recursive: true })
+          fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name, version }))
+        }
+        return { executable: spec.executable, argv: [...spec.argv], exitCode: 0, signal: null, stdout: '', stderr: '', outputBytes: 0, durationMs: 1 }
+      },
+    }, (context) => {
+      context.preferredNodeDirectories = async () => []
+      context.resolveServiceNpmGlobalRoot = async () => null
+      context.createInstallTemporaryDirectory = () => fs.promises.mkdtemp(path.join(root, 'transaction-'))
+      context.isManagedNpmInstallation = (installation) => installation.npmPrefix === prefix
+      context.cliTerminalAccess.prepare = finish
+    })
+    if (provider === 'codex') {
+      const read = nativePackage.readPackageManifestVersion
+      vi.spyOn(nativePackage, 'readPackageManifestVersion').mockImplementation(async (file, label) => {
+        const result = await read(file, label)
+        if (cancelAt === 'verify' && file.includes('staged-prefix')) cancel()
+        return result
+      })
+    } else {
+      const stats = fs.statSync(root, { bigint: true })
+      const selection = { canonicalLinkPath: path.join(root, 'grok'), executablePath: path.join(root, 'grok-program'), linkIdentity: stats, fileIdentity: stats, linkTarget: 'grok-program', version }
+      vi.spyOn(linuxGrok, 'verifyLinuxGrokPostInstall').mockImplementation(async () => {
+        if (cancelAt === 'verify') cancel()
+        return selection
+      })
+      vi.spyOn(darwinGrok, 'resolveDarwinGrokCanonicalSelection').mockReturnValue(selection)
+      vi.spyOn(darwinGrok, 'ensureDarwinGrokAgentLink').mockResolvedValue(undefined)
+      vi.spyOn(darwinGrok, 'inspectDarwinGrokVerifiedSelection').mockImplementation(async () => {
+        if (cancelAt === 'verify') cancel()
+        return { status: { version }, installation: { commandPath: selection.canonicalLinkPath } }
+      })
+    }
+    const { target, sent } = rendererTarget()
+    return { job: service.installCli(provider, target, version), cancelAnswers, finish, installedManifest, links, sent }
+  }
+
+  it('reports a failed Grok rollback even after accepting a cancel, without trying another registry', async () => {
+    const run = startInstall('grok', 'linux', 'verify', true)
+    await expect(run.job).rejects.toThrow('旧版本回滚失败')
+    expect(run.cancelAnswers).toEqual([true])
+    expect(run.sent).toContainEqual(expect.objectContaining({ state: 'error', message: expect.stringContaining('旧版本回滚失败') }))
+    expect(run.sent).not.toContainEqual(expect.objectContaining({ stage: 'switch-route' }))
+  })
+
+  for (const [provider, platform] of [['codex', 'linux'], ['grok', 'darwin'], ['grok', 'linux']] as const) {
+    it(`honours a cancel accepted during the last ${provider} check on ${platform}`, async () => {
+      const run = startInstall(provider, platform, 'verify')
+      await expect(run.job).rejects.toBeInstanceOf(InstallCancelledError)
+      expect(run.cancelAnswers).toEqual([true])
+      if (provider === 'codex') expect(fs.existsSync(run.installedManifest)).toBe(false)
+      for (const link of run.links) expect(fs.readlinkSync(link)).toBe('grok-0.2.111')
+      expect(run.finish).not.toHaveBeenCalled()
+      expect(run.sent).not.toContainEqual(expect.objectContaining({ state: 'success' }))
+    })
+
+    it(`refuses cancellation after committing ${provider} on ${platform}`, async () => {
+      const run = startInstall(provider, platform, 'finish')
+      await run.job
+      expect(run.cancelAnswers).toEqual([false])
+      if (provider === 'codex') expect(fs.existsSync(run.installedManifest)).toBe(true)
+      for (const link of run.links) expect(fs.readlinkSync(link)).toBe('grok-0.2.112')
+      expect(run.sent).toContainEqual(expect.objectContaining({ state: 'success' }))
+    })
+  }
 })
 
 // B03：Windows 上 Grok 是换三个文件（grok.exe、agent.exe、version.json）再核对装好的那份。换文件到核对完一直不许取消，
