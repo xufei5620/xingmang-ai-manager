@@ -49,8 +49,21 @@ const GUARDS = [
   },
   {
     id: 'verify',
-    title: '边界门禁 scripts/verify-*.test.cjs（画布边界、渲染层边界、代码风格等）',
+    title: '边界门禁 scripts/verify-*.test.cjs（画布边界、渲染层边界、样式与文案门禁）',
     pattern: /^scripts\/verify-[^/]+\.test\.cjs$/,
+  },
+  {
+    id: 'packaging-verify',
+    title: '打包与发布加固门禁（安装包硬校验、macOS/Linux 产物校验、分站包校验）',
+    paths: [
+      'scripts/verify-packaged-hardening.cjs',
+      'scripts/verify-macos-free-artifacts.cjs',
+      'scripts/verify-macos-free-signing.cjs',
+      'scripts/verify-linux-deb.cjs',
+      'scripts/verify-package-site.cjs',
+      'scripts/verify-release-artifacts.cjs',
+      'scripts/verify-release-environment.cjs',
+    ],
   },
   {
     id: 'trusted-env',

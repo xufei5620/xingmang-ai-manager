@@ -767,6 +767,7 @@ export function AccountPage({
                 aria-labelledby={`v2-account-tab-${panel}`}
                 key={`${origin}:${accountId}-${panel}`}
                 hidden={panel !== activeTab}
+                inert={panel !== activeTab}
               >
                 {panelContent(panel)}
               </div>

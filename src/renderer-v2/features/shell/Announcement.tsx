@@ -169,7 +169,9 @@ const nativeCssPropertyPattern = /^(?:--[-_a-z0-9]{1,80}|-?[_a-z][-_a-z0-9]{0,10
 const nativeCssUnsafeValuePattern = /(?:url\s*\(|image-set\s*\(|cross-fade\s*\(|(?:java|vb)script\s*:|data\s*:|https?\s*:|file\s*:|blob\s*:|@import|expression\s*\(|-moz-binding|behavior\s*:|<|>)/i
 const nativeCssDataPngPattern = /url\(\s*(?:(["'])(data:image\/png;base64,[a-z0-9+/]+={0,2})\1|(data:image\/png;base64,[a-z0-9+/]+={0,2}))\s*\)/gi
 const nativeSvgLocalReferencePattern = /url\(\s*#[a-z_][-_:.a-z0-9]*\s*\)/gi
-const nativeIframeCsp = "default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src 'none'; connect-src 'none'; media-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; worker-src 'none'"
+export const nativeAnnouncementIframeSandbox = 'allow-same-origin'
+export const nativeAnnouncementIframeCsp = "default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src 'none'; connect-src 'none'; media-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; worker-src 'none'"
+const nativeIframeCsp = nativeAnnouncementIframeCsp
 const svgNamespace = 'http://www.w3.org/2000/svg'
 
 interface NativeSanitizerBudget {
@@ -867,7 +869,7 @@ function NativeAnnouncementFrame({
     ref={frameRef}
     className="v2-announcement-native-frame"
     data-testid="announcement-native-frame"
-    sandbox="allow-same-origin"
+    sandbox={nativeAnnouncementIframeSandbox}
     referrerPolicy="no-referrer"
     srcDoc={srcDoc}
     tabIndex={0}

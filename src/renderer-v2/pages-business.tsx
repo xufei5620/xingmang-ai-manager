@@ -1,3 +1,4 @@
+import { lazy } from 'react'
 import { AccountPage } from './pages-account'
 import { CodexRemotePage } from './features/settings/codex-remote/CodexRemotePage'
 import { SessionsPage } from './pages-management'
@@ -7,12 +8,14 @@ import {
   FeedbackPage,
   HealthPage,
   SettingsPage,
-  TutorialPage,
   type BusinessActions,
 } from './pages-maintenance'
+import type { TutorialPageProps } from './features/tutorial/TutorialPage'
 import { PluginsHub } from './features/extensions/PluginsHub'
 import type { V2Bridge, V2Page, V2SystemState } from './types'
 import './business.css'
+
+const LazyTutorialPage = lazy(() => import('./features/tutorial/TutorialPage').then((module) => ({ default: module.TutorialPage })))
 
 export type BusinessPageProps = Omit<BusinessActions, 'navigate'> & {
   /** 第二个参数是要落的分页（个人中心、设置），只有教程页会传；其他页照旧只传页面。 */
@@ -37,9 +40,9 @@ export type BusinessPageProps = Omit<BusinessActions, 'navigate'> & {
    */
   accountSession?: Parameters<typeof AccountPage>[0]['accountSession']
   /** 教程页要停在哪一章；缺省 = 从第一章开始（旧行为）。 */
-  tutorialTopic?: Parameters<typeof TutorialPage>[0]['topic']
+  tutorialTopic?: TutorialPageProps['topic']
   /** 哪一套包，教程页按它讲登录那一步；缺省 = 星芒站那套。 */
-  packageSite?: Parameters<typeof TutorialPage>[0]['packageSite']
+  packageSite?: TutorialPageProps['packageSite']
   paymentReturn?: { sequence: number; order: string | null }
   /** 记录页「继续对话」成功、归档或恢复后回调，用来作废并重读首页那份「最近」缓存。 */
   onSessionsChanged?: () => void
@@ -139,7 +142,7 @@ export function BusinessPage({
     const backups = codexDesktopInstalled && installedProviders && !installedProviders.includes('codex') ? [...installedProviders, 'codex'] : installedProviders
     return <SettingsPage api={api} {...actions} onBackupRestored={onBackupRestored} installedProviders={backups} />
   }
-  if (page === 'tutorial') return <TutorialPage {...actions} topic={tutorialTopic} packageSite={packageSite} />
+  if (page === 'tutorial') return <LazyTutorialPage {...actions} topic={tutorialTopic} packageSite={packageSite} />
   // 聊天、画布、视频剪辑合成了「创作」（融合第 1 步）：视频工作台在 features/create 里，跟对话同一页，不在这里画。
   return null
 }
@@ -150,6 +153,5 @@ export {
   FeedbackPage,
   HealthPage,
   SettingsPage,
-  TutorialPage,
 }
 export { SavedAccounts } from './SavedAccounts'

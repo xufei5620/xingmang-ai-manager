@@ -47,6 +47,7 @@
   - Codex 启动通行票（`/api/xingmang-tunnel/`，#977）
 
   端点事实以 `docs/RECON-new-api.md` 为准（T12），测试一律注入 mock fetch
+- `new-api-types.ts` — `new-api-client.ts` 与宿主共用的纯 DTO 与服务接口（从 `new-api-client.ts` 拆出，经 `new-api-client.ts` 完整转出）
 - `new-api-messages.ts` — new-api 从 rc.43 起服务端只回英文加 `message_key`。这里照上游 zh.json 抄了一张中文对照表，只收 rc.40 时本来就回中文的那些句子；认不出的照旧交出英文原话。只有 `new-api-client.ts` 用
 - `usage-pricing-parser.ts` — 解析 new-api 用量记录 `other` 字段里的计价和分档表达式（每百万 token 的美元价，未乘分组倍率），表达式长度、档数、条件数都有上限。只有 `new-api-client.ts` 用，类型经它转导出
 - `usage-date-range.ts` — 用量查询的日期范围：按时区算「今天」，缺省是近 7 天，校验日期和时区格式。主进程（`ipc.ts`、Sub2API 后端）和渲染层共用
@@ -99,6 +100,9 @@
 - `payment-status-reader.ts` — 查订单状态前，先把订单绑到下单时的站点、用户和会话代数上；任何一样变了就报 STALE，不再问
 - `subscription-summary.ts` — 回答「当前账号有没有一份现在就能扣的订阅、还剩多少、哪天到期」。买了订阅的客户钱包常常是 0，所以首页、低余额通知和托盘读的是这同一个判断。它进渲染包，不许依赖 node 或 electron（I6）
 - `announcement-read-store.ts` — 公告已读标记的本地存储，只认 `xm-account:<userId>` 这个范围。IPC 传进来的参数先校验格式和条数（I5）；文件坏了就报错并保留原件，不拿空数组覆盖
+- `announcement-image.ts` — 公告里放的官网图片下载与核验（D89）：主窗口 CSP 只放行本地与 `data:`，这里由主进程按 I10 下载限大、核对图片格式后转成 `data:` URL 给公告渲染
+- `account-price-list.ts` — 个人中心「用量账单」里的模型价格表整理（`buildAccountPriceList`，将 new-api `/api/pricing` 转为前端展示行）
+- `password-change-unconfirmed.ts` — 改密请求结果未确认时的统一中文提示文案（零依赖，渲染层值导入，I6）
 
 ## 服务状态文件与发版安全网
 - `service-status.ts` — 读更新目录上的 `service-status.json`，地址从安装包里的 `app-update.yml` 推出来。里面有维护提示、撤回版本、分批放量、最低版本、换线路的改写方式、xm 分组对照、型号表、已知问题提示、充值方式开关、远程关功能。这份文件只能让客户端少做事或多说一句；读不到就当没有，绝不拖慢启动。平时 15 分钟读一次，维护期间 5 分钟一次（I10：超时 + 16KB 上限）

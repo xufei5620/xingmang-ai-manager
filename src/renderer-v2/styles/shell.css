@@ -211,7 +211,7 @@ html[data-theme-switching='true'] *::after { transition: none !important; }
    容器不吃指针事件，只有卡片那一摞和「还有 N 条」才吃，否则这条「不挡路」的提示会挡住它上面那一片界面。
    卡片区有高度上限、超出就在区内滚：小屏或「大字」下展开全部时，最后一张的按钮也够得着。
    层级低于浮出侧栏（--z-drawer: 15），避免窄窗点开侧栏时挡住底部账号卡与充值设置入口。 */
-.v2-startup-notices { position: fixed; left: calc(var(--v2-content-left, var(--sidebar-expanded)) + 20px); bottom: calc(var(--statusbar-height) + 12px); width: 380px; max-width: calc(100vw - var(--v2-content-left, var(--sidebar-expanded)) - 40px); max-height: calc(100vh - var(--topbar-height) - var(--statusbar-height) - 40px); z-index: 12; display: grid; grid-template-rows: minmax(0, 1fr) auto; gap: 8px; pointer-events: none; }
+.v2-startup-notices { position: fixed; left: calc(var(--v2-content-left, var(--sidebar-expanded)) + 20px); bottom: calc(var(--statusbar-height) + 12px); width: 380px; max-width: calc(100vw - var(--v2-content-left, var(--sidebar-expanded)) - 40px); max-height: calc(100vh - var(--topbar-height) - var(--statusbar-height) - 40px); z-index: var(--z-startup-notice); display: grid; grid-template-rows: minmax(0, 1fr) auto; gap: 8px; pointer-events: none; }
 /* 滚动区往外多留一圈再用负边距抵回去，给卡片的投影留地方。投影只用卡片那一档：
    弹框那一档（24px 偏移、64px 模糊）比这一圈大得多，会被滚动区裁成卡片后面一整块半透明方块。 */
 .v2-startup-notices-list { display: grid; gap: 8px; align-content: start; min-height: 0; margin: -4px -12px -14px; padding: 4px 12px 14px; overflow-y: auto; overscroll-behavior: contain; pointer-events: auto; }
@@ -253,7 +253,7 @@ html[data-theme-switching='true'] *::after { transition: none !important; }
 [data-testid='command-palette'] > .xm-modal-content > .xm-dialog-body > p[role] { margin: 0; padding: 8px 18px; font-size: var(--font-small-compact); }
 .v2-root :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 /* 「跳到正文」平时不占位也看不见，只有按 Tab 聚焦到它时才浮在侧栏顶上。 */
-.v2-skip-link { position: absolute; top: 8px; left: 10px; right: 10px; z-index: 40; padding: 8px 12px; border: 1px solid var(--accent); border-radius: var(--radius-input); color: var(--text); background: var(--panel-solid); font-size: var(--font-body); text-decoration: none; }
+.v2-skip-link { position: absolute; top: 8px; left: 10px; right: 10px; z-index: var(--z-skip-link); padding: 8px 12px; border: 1px solid var(--accent); border-radius: var(--radius-input); color: var(--text); background: var(--panel-solid); font-size: var(--font-body); text-decoration: none; }
 .v2-skip-link:not(:focus), .v2-visually-hidden { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
 /* 正文区只是焦点落点，不是可操作的控件；给整块内容画一圈焦点框只会让人以为选中了什么。 */
 .v2-content:focus { outline: none; }

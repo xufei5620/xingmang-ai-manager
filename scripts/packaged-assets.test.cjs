@@ -48,10 +48,18 @@ function iconNamesTheMainProcessLoads() {
   return [...names].sort()
 }
 
-test('packaging still takes the whole assets directory', () => {
-  // The next case only means something while this glob decides what reaches the
-  // installer: a loose file at the root of assets/ ships to every customer.
-  assert.ok(loadPackagingConfig().files.includes('assets/**/*'))
+test('packaging only includes runtime PNG/ICO icons from assets/brand/v3 without duplicating extraResources', () => {
+  const { files } = loadPackagingConfig()
+  assert.ok(files.includes('assets/brand/v3/*.{png,ico}'))
+  assert.equal(files.includes('assets/**/*'), false)
+  for (const duplicated of [
+    'bundled-skills/xingmang-ai/**/*',
+    'bundled-catalog/project-instructions/**/*',
+    'bundled-catalog/cli-status-line/**/*',
+    'bundled-catalog/cli-hooks/**/*',
+  ]) {
+    assert.equal(files.includes(duplicated), false, `${duplicated} already ships in extraResources`)
+  }
 })
 
 test('the root of assets holds no loose files', () => {

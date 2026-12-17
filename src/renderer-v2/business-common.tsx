@@ -342,6 +342,15 @@ export function useOperation() {
   // 红条上那次失败是哪个动作的（execute 的 name）：页面据此判断它写的是不是配置文件。
   const [failed, setFailed] = useState('')
   const lock = useRef(false)
+  const epoch = useRef(0)
+  const mounted = useRef(true)
+  useEffect(() => {
+    mounted.current = true
+    return () => {
+      mounted.current = false
+      epoch.current += 1
+    }
+  }, [])
   const execute = async <T,>(
     name: string,
     action: () => Promise<T>,
@@ -351,6 +360,8 @@ export function useOperation() {
   ) => {
     if (lock.current) return false
     lock.current = true
+    const runEpoch = ++epoch.current
+    const isCurrent = () => mounted.current && epoch.current === runEpoch
     const finish = beginBusinessOperation(name)
     setBusy(name)
     setError('')
@@ -360,6 +371,7 @@ export function useOperation() {
     setRevealPath('')
     try {
       const result = await action()
+      if (!isCurrent()) return true
       // A native save dialog the user dismisses resolves with null instead of
       // throwing, so a resolver may decline the success line rather than let the
       // page claim an export that never happened.
@@ -372,6 +384,7 @@ export function useOperation() {
       }
       return true
     } catch (cause) {
+      if (!isCurrent()) return false
       const failure = failureWithDetail(cause)
       setError(failure.message)
       setDetail(failure.detail ?? '')
@@ -380,7 +393,7 @@ export function useOperation() {
     } finally {
       finish()
       lock.current = false
-      setBusy('')
+      if (mounted.current) setBusy('')
     }
   }
   return {
@@ -392,6 +405,7 @@ export function useOperation() {
     failed,
     execute,
     clear: () => {
+      epoch.current += 1
       setMessage('')
       setRevealPath('')
       setError('')

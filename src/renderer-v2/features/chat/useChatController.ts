@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { platformApi } from '../../platform-api'
 import { chatTextFileFullMessage } from '../../../../electron/ai-chat-protocol'
-import type { AiChatAsset, AiChatGroupSummary, AiVideoClip, AiVideoGenerateInput } from '../../../../electron/ipc-contract'
+import type { AiChatAsset, AiChatGroupSummary, AiChatStreamEvent, AiVideoClip, AiVideoGenerateInput } from '../../../../electron/ipc-contract'
 import { canEditImages, chatLimits, inspectModel, validateChatRequest, validateImageRequest, type ChatApi } from './api'
 import { activeConversation, addDraftImages, applyStreamEvent, attachmentErrorMessage, chatImageDownloadRetryFailure, holdStoppedImageDownload, isAwaitingStoppedImage, offersImageDownloadRetry, recoverImages, type ChatImageDownloadRetry, autoConversationTitle, buildChatCatalog, changeConversation, chatErrorMessage, completeImages, continueInNewConversation, createConversation, createId, isConversationTooLongMessage, isGenerating, offlineSendMessage, pendingChatGroups, pickChatGroup, planTurn, removeDraftImage, renameConversation, saveConversation, setConversationPinned, settleChatModel, updateRequest, type ChatMessage, type ChatMode, type ChatSettings, type ChatSite, type ChatWorkspace, type Conversation, addDraftFiles, draftFileRoom, fileAttachmentErrorMessage, fileTruncationNotice, removeDraftFile, addChatPhrase, removeChatPhrase, pastedNothingMessage, customImageSizeRule, videoStartImageLimitMessage, pickImageEditModel, imageEditModelSwitchedNotice } from './state'
 import { autosaveDelay, ChatStorageError, conversationLimitMessage, createHistoryWriter, MAX_CONVERSATIONS, registerHistoryFlusher, unreadableConversationsNotice, type LoadedChatHistory } from './storage'
@@ -356,13 +356,44 @@ export function useChatController(api: ChatApi, scope: string, initial: LoadedCh
   useEffect(() => {
     alive.current = true
     const owner = epoch.begin()
+    let queuedEvents: AiChatStreamEvent[] = []
+    let streamFrame: number | null = null
+    const flushQueuedEvents = () => {
+      streamFrame = null
+      if (!queuedEvents.length || !alive.current || !owner()) {
+        queuedEvents = []
+        return
+      }
+      const batch = queuedEvents
+      queuedEvents = []
+      commit((current) => batch.reduce(applyStreamEvent, current))
+    }
+    const cancelStreamFrame = () => {
+      if (streamFrame !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(streamFrame)
+      }
+      streamFrame = null
+      queuedEvents = []
+    }
     const unsubscribe = api.subscribe((event) => {
       if (!alive.current || !owner()) return
       if (event.type === 'image-download-held') { holdStoppedDownload(event.requestId); return }
       if (!requests.current.has(event.requestId)) return
-      commit((current) => applyStreamEvent(current, event))
+      const terminal = event.type === 'complete' || event.type === 'error' || event.type === 'canceled'
+      if (!terminal && typeof requestAnimationFrame === 'function') {
+        queuedEvents.push(event)
+        if (streamFrame === null) streamFrame = requestAnimationFrame(flushQueuedEvents)
+        return
+      }
+      if (queuedEvents.length) {
+        const batch = [...queuedEvents, event]
+        cancelStreamFrame()
+        commit((current) => batch.reduce(applyStreamEvent, current))
+      } else {
+        commit((current) => applyStreamEvent(current, event))
+      }
       if (event.type === 'complete' && !isWindowInFront(typeof document === 'undefined' ? undefined : document)) void platformApi()?.notifyActivity('task', `chat:${event.requestId}`).catch(() => undefined)
-      if (event.type === 'complete' || event.type === 'error' || event.type === 'canceled') requests.current.delete(event.requestId)
+      if (terminal) requests.current.delete(event.requestId)
     })
     const unsubscribeVideo = api.video?.subscribeProgress((event) => {
       if (!alive.current || !owner() || !videoRuns.current.has(event.requestId)) return
@@ -383,7 +414,7 @@ export function useChatController(api: ChatApi, scope: string, initial: LoadedCh
     // 同一个请求号问两遍（开发版 StrictMode 会把这里跑两遍）接的也是同一份。
     for (const pending of pendingChatVideos(stateRef.current)) resumeVideo(pending.requestId)
     return () => {
-      alive.current = false; epoch.invalidate(); groupAttempt.invalidate(); unsubscribe(); unsubscribeVideo?.()
+      alive.current = false; epoch.invalidate(); groupAttempt.invalidate(); cancelStreamFrame(); unsubscribe(); unsubscribeVideo?.()
       window.clearTimeout(interactionTimer.current); interactionTimer.current = undefined
       for (const requestId of requests.current.keys()) void api.cancel(requestId).catch(() => undefined)
       requests.current.clear()

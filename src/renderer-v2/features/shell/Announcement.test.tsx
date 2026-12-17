@@ -9,10 +9,13 @@ import {
   announcementBellUnread,
   announcementErrorOffersSite,
   announcementTextPreview,
+  buildNativeAnnouncementSrcDoc,
   formatAnnouncementError,
   formatAnnouncementLoadError,
   isSafeNativeAnnouncementCssValue,
   isSafeNativeAnnouncementSelector,
+  nativeAnnouncementIframeCsp,
+  nativeAnnouncementIframeSandbox,
   remindablePromos,
   safeAnnouncementHref,
   safeAnnouncementImage,
@@ -239,5 +242,17 @@ describe('renderer-v2 activity bar', () => {
     expect(remindablePromos(active, [], { 'promo-1': '20261209' }, '20261210').map((item) => item.id)).toEqual(['promo-1', 'promo-2'])
     expect(announcementBellUnread(true)).toBe(true)
     expect(announcementBellUnread(false)).toBe(false)
+  })
+
+  it('locks native announcement iframe sandbox and CSP against script execution', () => {
+    const tokens = nativeAnnouncementIframeSandbox.split(/\s+/).filter(Boolean)
+    expect(tokens).toEqual(['allow-same-origin'])
+    for (const dangerous of ['allow-scripts', 'allow-top-navigation', 'allow-forms', 'allow-popups', 'allow-modals']) {
+      expect(tokens).not.toContain(dangerous)
+    }
+    for (const directive of ["default-src 'none'", "script-src 'none'", "connect-src 'none'", "object-src 'none'", "form-action 'none'", "base-uri 'none'"]) {
+      expect(nativeAnnouncementIframeCsp).toContain(directive)
+    }
+    expect(buildNativeAnnouncementSrcDoc('<div class="notice"><script>alert(1)</script><p>重要通知</p></div>', false)).toBeNull()
   })
 })

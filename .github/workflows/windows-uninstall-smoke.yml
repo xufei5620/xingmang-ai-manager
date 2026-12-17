@@ -56,6 +56,11 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci --registry=https://registry.npmjs.org/
+      - name: Restore the Electron download for this version
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/AppData/Local/electron/Cache
+          key: electron-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('node_modules/electron/package.json') }}
       - run: npm run compile
       - name: Build unsigned NSIS installer (never publishes)
         run: npx --no-install electron-builder --config electron-builder.config.cjs --win --x64 --publish never

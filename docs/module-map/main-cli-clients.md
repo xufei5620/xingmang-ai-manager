@@ -85,6 +85,8 @@
 - `codex-desktop-service.ts` — **桌面端的服务层（全仓最大的文件之一）**：探测、安装、更新、打开、重置、卸载。Windows 上安装顺序是星芒存储桶 → 微软商店 → OpenAI 官网离线安装包 → 清单过期的存储桶（2026-11-24 拿掉了第三方国内镜像），首页「可更新」只看桶里那一版，每一路的地址与重定向都钉死、包身份与签名都核；Mac 上交给 `macos-desktop-app-installer.ts` 与 `macos-codex-app.ts`。从 `system-service.ts` 拆出
 - `codex-desktop.ts` — 桌面端清单、包信息、开始菜单与进程列表解析的纯函数层，外加按包结束进程
 - `codex-desktop-appx.ts` — Windows 上装 MSIX 的共用一步（Codex 和 Claude Desktop 都用）：先按当前用户 `Add-AppxPackage`，Windows 说带服务要管理员时再走一次 UAC 授权；产品标识只收字母，免得拼进提权脚本变成代码
+- `appx-volume-link.ts` — 检查 Windows MSIX/Appx 卷联接状态（只读 `lstat` 核对），辅助判断安装包所在卷
+- `codex-desktop-probe-failure.ts` — Codex 桌面端状态和包探测失败的识别与常量（零依赖，渲染层值导入，I6）
 - `codex-desktop-cdp.ts` — 打开桌面端时经本机回环端口的 CDP，把官方已经带着的中文资源显示出来（只打机制层的补丁，不替换 Codex 的资源）；端口只认回环、核对端口归属，防别的进程冒充
 - `codex-desktop-locale.ts` — 读写 `config.toml` 里 `[desktop] localeOverride`（中文 / 跟随系统），并检查本机桌面端带没带全官方中文资源；客户自己设过的语言从不覆盖
 - `codex-desktop-startup-route.ts` — 桌面端冷启动要向 `ab.chatgpt.com` 读一次界面开关，国内读不到就是英文加白屏半分钟（#977）：按「星芒服务器代取（两分钟通行票 + 本机端口 + 只改这一个主机的解析）→ 退回加速 → 当场失败不白屏」依次试；票只在主进程换、不交给 Codex、不进日志（I3、I13、I15）
@@ -182,12 +184,14 @@ OpenCode 下架后代码没删：`external-client-contract.ts` 的 `retiredExter
 - `macos-claude.ts` / `macos-codex.ts` — 起原生安装的 `claude`（Anthropic Team ID）和 Codex 官方独立安装布局（`CODEX_HOME/packages/standalone/releases/…`，OpenAI Team ID）之前先核签名，Codex 再经私有暂存执行
 - `macos-codex-app.ts` / `macos-executable-architectures.ts` — Mac 上探测、核对、打开 Codex 桌面端（钉 bundle id 与 OpenAI Team ID；深度签名核验另给更宽的时限并缓存一阵，超时降级成可重试而不是「没装」）；后者读 Mach-O / fat 头，认出可执行文件带哪几种架构
 - `macos-grok.ts` — Grok 在 Mac 上的安装核对与卸载：npm 装完由它的 postinstall 把二进制解到 `~/.grok/bin`，这里核 xAI 签名、做规范链接与 `agent` 链接的快照和回滚；Linux 版直接复用这一套
-- `macos-node-runtime.ts` — Mac 上代下 Node.js：和 Linux 钉同一版与每个架构的 SHA-256（S02），官方 tar 包再核 Node 的 Developer ID，解进产品目录 `Runtime/node`，不提权、不开终端；客户自己的 Node 太旧时，本软件自己干活才改用这一份
+- `macos-node-runtime.ts` — Mac 上代下 Node.js：和 Linux 钉同一版与每个架构的 SHA-256（S02），官方 tar 包再核 Node 的 Developer ID，解进产品目录 `Runtime/node`，不提权、不开终端；客户自己的 Node 太旧时，本软件自己干活才改用这一份（下载、校验、解压与原子替换共用 `posix-node-runtime-shared.ts`）
+- `posix-node-runtime-shared.ts` — macOS 与 Linux 代下托管 Node.js 共用的下载、SHA-256 校验、解压、版本核对与原子替换流水线，由两端分别注入签名校验与系统解压实现
 - `macos-command-line-tools.ts` — `/usr/bin/git`、`/usr/bin/python3` 在没装命令行开发者工具时只是空壳，一跑就弹苹果的安装框；探测前先问 `xcode-select` 背后那份在不在，免得每次开机弹两次
 - `macos-git-install.ts` — 「安装 Git」在 Mac 上就是跑一次 `xcode-select --install`，下载与授权全交给苹果的窗口；之后定时看 Git 能不能用、安装程序还在不在，推断装好、取消还是超时
 - `macos-shell-profile.ts` — 让客户自己开的终端也能直接敲 claude / codex / grok：往 `~/.zprofile`（或 bash 登录文件、fish 的 conf.d）末尾追加标记段，只追加不前置，客户自己装的照旧优先；客户删了那几行，开机不再补
 - `shell-startup-exports.ts` — 认 `~/.zshrc` 这类终端设置文件导出了哪些变量（zsh、bash、fish 的写法），只解析、不执行、不跟 `source`；检查页在 Mac 上用它找会让工具绕开当前账号的那几个（已知45）
 - `macos-desktop-app-installer.ts` / `macos-desktop-install-failure.ts` — Mac 上一键装桌面端（OpenCode、Claude Desktop、Antigravity，以及 Codex 桌面端的官方包 ChatGPT）：先从星芒存储桶（`desktop-package-bucket.ts`）下同一个官方包，没走通才问官方 feed（逐跳限定的重定向，feed 只能指向本模块自己会拼出的那个地址）；codesign 钉 Team ID 与 bundle id、spctl 核对公证，全过才放进「应用程序」（不是管理员就放 `~/Applications`）；失败的那几句话主进程与渲染层共用（I6）
+- `macos-desktop-app-update.ts` — macOS 桌面端（Codex / Claude Desktop 等）最新版查询（按时间预算查星芒存储桶或官方源）与系统「应用管理」设置链接
 - `macos-launch-guard.ts` — 拒绝以 root 运行（D18；Mac 上本软件从不提权，没有「管理员模式」可退），字和 Linux 那句一样；零 import，`platform/entry.ts` 里跟 `linux-launch-guard.ts` 一起最先判。打开桌面客户端那处的 root 检查只剩兜底
 - `macos-install-location.ts` — 认出是不是直接从磁盘映像或系统的随机隔离副本（App Translocation）里运行：那样加速内核一推出就被杀，提示搬进「应用程序」；纯路径判断，不用挂盘就能单测
 - `macos-uninstall.ts` — 设置里「卸载星芒」的 Mac 版：先收回工具配置里指向 .app 的钩子与状态行，删开机项、托管工具和更新缓存，再把自己移进废纸篓并退出；安装队列有活时不卸（I11），Key 和工具设置照 Windows 的口径保留

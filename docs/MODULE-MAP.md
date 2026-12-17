@@ -54,8 +54,8 @@
 加了新模块就在对应分册补一行。下面这条命令列出还没出现在任何分册里的主进程模块和 renderer-v2 文件（不含测试）：
 
 ```bash
-for f in $(git ls-files 'electron/*.ts' 'electron/platform/*.ts' 'src/renderer-v2/**' | grep -v '\.test\.' | grep -v '/README.md$'); do
-  case "$f" in electron/platform/*) key="platform/${f#electron/platform/}" ;; electron/*) key="${f#electron/}" ;; *) key="${f#src/renderer-v2/}" ;; esac
+for f in $(git ls-files 'electron/' 'src/renderer-v2/' | grep -E '^(electron/.*\.ts|src/renderer-v2/)' | grep -v '\.test\.' | grep -v '\.test-support\.' | grep -v '\.d\.ts$' | grep -v '/README\.md$' | grep -v -E '^electron/(test-)?fixtures/'); do
+  case "$f" in electron/*) key="${f#electron/}" ;; *) key="${f#src/renderer-v2/}" ;; esac
   grep -qF "\`$key\`" docs/module-map/*.md || echo "$f"
 done
 ```

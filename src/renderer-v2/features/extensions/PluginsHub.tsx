@@ -477,12 +477,14 @@ export function PluginsHub({
       automatic ? () => null : provider === 'codex' ? '插件目录已下载，下方为可安装的插件。' : '官方插件市场已添加，下方为可安装的插件。',
     )
   const codexCatalogAutoTried = useRef(false)
+  const ensureMarketplaceRef = useRef(ensureMarketplace)
+  ensureMarketplaceRef.current = ensureMarketplace
   const codexCatalogMissing = (!pluginTools || pluginTools.includes('codex')) && snapshots.codex?.marketplace?.registered === false
   useEffect(() => {
     if (!codexCatalogMissing || codexCatalogAutoTried.current || operation.busy) return
     codexCatalogAutoTried.current = true
-    ensureMarketplace('codex', true)
-  })
+    ensureMarketplaceRef.current('codex', true)
+  }, [codexCatalogMissing, operation.busy])
   const installPython = () =>
     void execute(
       'python',

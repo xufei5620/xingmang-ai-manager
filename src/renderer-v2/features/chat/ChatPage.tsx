@@ -241,7 +241,13 @@ function ChatView({ api, scope, active, onOpenAccount, openParameters, onParamet
     })
     return () => cancelAnimationFrame(frame)
   }, [conversation.id, active])
-  useEffect(() => { if (active && stickToBottom.current && list.current) list.current.scrollTop = conversation.messages.length ? list.current.scrollHeight : 0 }, [conversation.messages, active])
+  useEffect(() => {
+    if (!active || !stickToBottom.current || !list.current) return
+    const frame = requestAnimationFrame(() => {
+      if (stickToBottom.current && list.current) list.current.scrollTop = conversation.messages.length ? list.current.scrollHeight : 0
+    })
+    return () => cancelAnimationFrame(frame)
+  }, [conversation.messages, active])
   useEffect(() => { setCustomSize(false); setEditing(null); setConfirmation(null); setParametersOpen(false); setPhrasesOpen(false) }, [conversation.id])
   // 参数对话框跟着页面走：切走就关掉（没应用的改动不留），跟原来的弹出层一样。
   useEffect(() => { if (!active) { setParametersOpen(false); setPhrasesOpen(false) } }, [active])
@@ -251,7 +257,7 @@ function ChatView({ api, scope, active, onOpenAccount, openParameters, onParamet
   const preparation = preparations[conversation.settings.group]
   // 菜单里列的是全部分组的模型（yoyo 10-25：只选厂商和模型），选了哪个就用有它的分组计费。
   const catalog = useMemo(() => buildChatCatalog(chat.groups, preparations, conversation.settings.mode), [chat.groups, preparations, conversation.settings.mode])
-  const models = catalog.map((entry) => entry.model)
+  const models = useMemo(() => catalog.map((entry) => entry.model), [catalog])
   const pendingGroups = pendingChatGroups(chat.groups, preparations)
   const preparing = chat.groups.some((group) => preparations[group.name]?.phase === 'loading')
   const failedGroups = chat.groups.filter((group) => preparations[group.name]?.phase === 'error')
@@ -540,9 +546,22 @@ function ChatView({ api, scope, active, onOpenAccount, openParameters, onParamet
   // 原来的分组没了时照旧写着那个模型：下面那句「当前模型已不可用」说的就是它。
   const modelLabel = !chat.groupsLoaded && chat.groupLoading ? '正在读取模型' : conversation.settings.model && (!selectedModelMissing || selectedGroupMissing) ? chatModelDisplayName(conversation.settings.model) : pendingGroups.size ? '正在准备模型' : !models.length ? '暂无可用模型' : '请选择模型'
   const modelsEmpty = !chat.groupsLoaded && chat.groupLoading ? '正在读取模型' : pendingGroups.size ? '正在准备模型' : allGroupsFailed ? '未获取到模型，请点击「刷新模型」' : !chat.groups.length ? '暂无可用模型' : `暂无可用的${modelKind}模型`
+  const selectModelRef = useRef(chat.selectModel)
+  selectModelRef.current = chat.selectModel
   // 一行是厂商的标加模型名，不写分组（yoyo 2026-12-10）：选了哪个照旧用有它的分组计费（chat.selectModel 里挑）。
-  const vendorSections = chatModelMenuSections(catalog, { value: conversation.settings.model, onChange: (model) => { chat.selectModel(model); setCustomSize(false) }, inImageGroup: textMode ? undefined : (group) => isChatImageGroup(group, chat.groups), testIdPrefix: 'chat-model-vendor' })
-  const modelSections = vendorSections.length ? vendorSections : [{ label: '模型', value: '', options: [], empty: modelsEmpty, onChange: () => undefined, testId: 'chat-model-options' }]
+  const vendorSections = useMemo(
+    () => chatModelMenuSections(catalog, {
+      value: conversation.settings.model,
+      onChange: (model) => { selectModelRef.current(model); setCustomSize(false) },
+      inImageGroup: textMode ? undefined : (group) => isChatImageGroup(group, chat.groups),
+      testIdPrefix: 'chat-model-vendor',
+    }),
+    [catalog, conversation.settings.model, textMode, chat.groups],
+  )
+  const modelSections = useMemo(
+    () => vendorSections.length ? vendorSections : [{ label: '模型', value: '', options: [], empty: modelsEmpty, onChange: () => undefined, testId: 'chat-model-options' }],
+    [vendorSections, modelsEmpty],
+  )
   const refreshModels = async () => {
     const ticket = owner.capture()
     const prepared = await chat.refreshModels()
@@ -730,7 +749,7 @@ const ChatMessageItem = memo(function ChatMessageItem({ message, model, pending,
     {message.role === 'assistant' && <span className="chat-avatar"><BrandIcon model={model} size={18} /></span>}
     <div className="chat-message-main">
       {message.reasoning && <details className="chat-reasoning"><summary>思考过程 <ChevronDown size={13} aria-hidden="true" /></summary><div>{message.reasoning}</div><Button icon={Copy} size="xs" variant="ghost" aria-label="复制思考过程" title="复制思考过程" onClick={() => actions.copyText(message.reasoning)} /></details>}
-      {(message.content || message.assets?.length || message.files?.length || clip || waiting) && <div className="chat-bubble">{message.files?.length ? <div className="chat-files" data-testid="chat-message-files">{message.files.map((file, index) => <ChatFileCard key={`${index}:${file.name}`} file={file} />)}</div> : null}{message.content ? message.role === 'assistant' ? <ReactMarkdown remarkPlugins={remarkPlugins} components={replyComponents}>{prepareChatMath(message.content)}</ReactMarkdown> : <ReactMarkdown remarkPlugins={remarkPlugins} components={markdownComponents}>{message.content}</ReactMarkdown> : waiting && (message.video ? <ChatVideoPending progress={videoProgress} stopping={videoStopping} onStop={actions.stopVideo} /> : <span className="chat-generating" role="status"><RefreshCw size={15} aria-hidden="true" /><span className="chat-shiny-text">{message.settings?.mode === 'image' ? '正在生成图片' : message.reasoning ? '正在思考' : '正在生成'}</span></span>)}
+      {(message.content || message.assets?.length || message.files?.length || clip || waiting) && <div className="chat-bubble">{message.files?.length ? <div className="chat-files" data-testid="chat-message-files">{message.files.map((file, index) => <ChatFileCard key={`${index}:${file.name}`} file={file} />)}</div> : null}{message.content ? message.role === 'assistant' ? <ChatAssistantMarkdown content={message.content} streaming={waiting} components={replyComponents} /> : <ReactMarkdown remarkPlugins={remarkPlugins} components={markdownComponents}>{message.content}</ReactMarkdown> : waiting && (message.video ? <ChatVideoPending progress={videoProgress} stopping={videoStopping} onStop={actions.stopVideo} /> : <span className="chat-generating" role="status"><RefreshCw size={15} aria-hidden="true" /><span className="chat-shiny-text">{message.settings?.mode === 'image' ? '正在生成图片' : message.reasoning ? '正在思考' : '正在生成'}</span></span>)}
         {message.assets?.map((asset, assetIndex, assets) => <div className="chat-asset" key={asset.assetId}><button type="button" className="chat-asset-preview" aria-label={message.role === 'user' ? '查看图片' : '查看生成图片'} onClick={() => actions.preview(asset, message.role === 'user')} onContextMenu={(event) => { event.preventDefault(); actions.assetMenu(asset.assetId) }}><ChatImage asset={asset} alt={message.role === 'user' ? '您发送的图片' : asset.revisedPrompt || '生成的图片'} missingAlt={missingAiAssetMessages.image} /></button><div className="chat-asset-actions">{message.role === 'assistant' && <Button size="xs" icon={Brush} variant="ghost" aria-label="基于此图继续编辑" title="基于此图继续编辑" disabled={pending} onClick={() => actions.reuseImage(asset)} testId="chat-asset-reuse" />}{message.role === 'assistant' && canAnimate && <Button size="xs" icon={Clapperboard} variant="ghost" title={`以此图为开头生成视频，将切换至「${chatModeNames.video}」`} disabled={pending} onClick={() => actions.animateImage(message.id, asset)} testId="chat-asset-animate">用此图生成视频</Button>}{message.role === 'assistant' && canvasProjects && <AddToCanvasMenu compact projects={canvasProjects} onPick={(projectId) => actions.addToCanvas(message.id, asset.assetId, projectId)} testId="chat-asset-canvas" />}<ImageUpscaleMenu compact assetId={asset.assetId} control={{ busy: upscaling, run: (assetId, scale) => actions.upscaleAsset(message.id, assetId, scale) }} testId="chat-asset-upscale" /><Button size="xs" icon={Copy} variant="ghost" aria-label="复制图片" title="复制图片" onClick={() => actions.copyAsset(asset.assetId)} testId="chat-asset-copy" /><Button size="xs" icon={Download} variant="ghost" aria-label="另存图片" title="另存图片" onClick={() => actions.saveAsset(asset.assetId)} testId="chat-asset-save" /><Button size="xs" icon={MoreHorizontal} variant="ghost" aria-label="图片更多操作" title="图片更多操作" onClick={() => actions.assetMenu(asset.assetId)} testId="chat-asset-menu" />{imageReply && assetIndex === assets.length - 1 && <><span className="chat-asset-divider" aria-hidden="true" />{retryButton}{deleteButton}</>}{asset.width && asset.height && <small>{asset.width} × {asset.height}</small>}</div></div>)}
         {clip && <ChatVideoClip clip={clip} films={videoFilms} canvasProjects={canvasProjects} onCompose={(filmId) => actions.composeVideo(message.id, filmId)} onAddToCanvas={canvasProjects ? (projectId) => actions.addToCanvas(message.id, clip.assetId, projectId, 'video') : undefined} onSave={() => actions.saveVideo(message.id)} onOpen={() => actions.openVideo(clip.assetId)} />}
       </div>}
@@ -742,6 +761,51 @@ const ChatMessageItem = memo(function ChatMessageItem({ message, model, pending,
         {!imageReply && deleteButton}</div>}
     </div>
   </div>
+})
+
+// Split streaming assistant replies into independent top-level markdown blocks
+// at blank lines outside fenced code blocks / display math blocks so earlier
+// completed paragraphs stay memoized while new tokens stream into the tail.
+function splitStreamingMarkdownBlocks(text: string): string[] {
+  const lines = text.split('\n')
+  const blocks: string[] = []
+  let current: string[] = []
+  let fence: string | null = null
+  let inDisplayMath = false
+  for (const line of lines) {
+    const trimmed = line.trimStart()
+    if (!inDisplayMath) {
+      const fenceMatch = /^(`{3,}|~{3,})/.exec(trimmed)
+      if (fenceMatch) {
+        const marker = fenceMatch[1]
+        if (fence === null) fence = marker[0].repeat(marker.length)
+        else if (trimmed.startsWith(fence) && trimmed.slice(fence.length).trim() === '') fence = null
+      }
+    }
+    if (fence === null && trimmed === '$$') inDisplayMath = !inDisplayMath
+    if (fence === null && !inDisplayMath && trimmed === '' && current.length > 0) {
+      blocks.push(current.join('\n'))
+      current = []
+    } else {
+      current.push(line)
+    }
+  }
+  if (current.length > 0) blocks.push(current.join('\n'))
+  return blocks
+}
+
+const ChatMarkdownBlock = memo(function ChatMarkdownBlock({ block, components }: { block: string; components: Components }) {
+  const prepared = useMemo(() => prepareChatMath(block), [block])
+  return <ReactMarkdown remarkPlugins={remarkPlugins} components={components}>{prepared}</ReactMarkdown>
+})
+
+const ChatAssistantMarkdown = memo(function ChatAssistantMarkdown({ content, streaming, components }: { content: string; streaming: boolean; components: Components }) {
+  const blocks = useMemo(() => (streaming ? splitStreamingMarkdownBlocks(content) : null), [content, streaming])
+  const preparedFull = useMemo(() => (streaming ? '' : prepareChatMath(content)), [content, streaming])
+  if (!blocks || blocks.length <= 1) {
+    return <ReactMarkdown remarkPlugins={remarkPlugins} components={components}>{streaming ? prepareChatMath(content) : preparedFull}</ReactMarkdown>
+  }
+  return <>{blocks.map((block, index) => <ChatMarkdownBlock key={index} block={block} components={components} />)}</>
 })
 
 // Commands arrive wrapped in explanation, and pasting the whole reply into a

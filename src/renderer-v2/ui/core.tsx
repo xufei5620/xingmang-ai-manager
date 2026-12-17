@@ -113,7 +113,7 @@ export function Empty({ icon: Icon, title, description, action, testId }: BasePr
 }
 export function Progress({ value, tone = 'accent', label, testId }: BaseProps & { value: number; tone?: Tone; label?: ReactNode }) {
   const safeValue = Number.isFinite(value) ? Math.min(100, Math.max(0, value)) : 0; const labelId = useId(); const t = useUiText();
-  return <div className="xm-progress" data-testid={testId}><div className="xm-progress-track" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={safeValue} aria-labelledby={label ? labelId : undefined} aria-label={label ? undefined : t('progress')}><div className={'xm-progress-bar xm-tone-' + tone} style={{ width: safeValue + '%' }} /></div>{label && <span id={labelId}>{label}</span>}</div>;
+  return <div className="xm-progress" data-testid={testId}><div className="xm-progress-track" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={safeValue} aria-labelledby={label ? labelId : undefined} aria-label={label ? undefined : t('progress')}><div className={'xm-progress-bar xm-tone-' + tone} style={{ transform: `scaleX(${safeValue / 100})` }} /></div>{label && <span id={labelId}>{label}</span>}</div>;
 }
 export function Skeleton({ rows = 3, testId }: BaseProps & { rows?: number }) {
   const t = useUiText();

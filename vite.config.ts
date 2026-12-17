@@ -69,11 +69,27 @@ export default defineConfig({
     strictPort: true,
   },
   build: {
+    target: 'chrome134',
     outDir: 'dist',
     emptyOutDir: true,
     // Maps for Sentry only (G06): 'hidden' writes them without a reference in
     // the code, and scripts/stash-renderer-sourcemaps.cjs moves them out of dist/
     // before anything can package them.
     sourcemap: 'hidden',
+    ...(renderer === 'v2' ? {
+      rollupOptions: {
+        output: {
+          manualChunks(id) {
+            const normalized = id.replaceAll('\\', '/')
+            if (!normalized.includes('/node_modules/')) return undefined
+            if (/\/node_modules\/(?:react|react-dom|scheduler)\//.test(normalized)) return 'vendor-react'
+            if (/\/node_modules\/lucide-react\//.test(normalized)) return 'vendor-icons'
+            if (/\/node_modules\/(?:framer-motion|motion-dom|motion-utils)\//.test(normalized)) return 'vendor-motion'
+            if (/\/node_modules\/(?:react-markdown|remark-|micromark|mdast-|hast-|unist-|vfile|katex|property-information|comma-separated-tokens|space-separated-tokens|devlop|decode-named-character-reference|character-entities|ccount|escape-string-regexp|markdown-table|trim-lines|zwitch|longest-streak|html-url-attributes|style-to-js|inline-style-parser|estree-util-)/.test(normalized)) return 'vendor-markdown'
+            return undefined
+          },
+        },
+      },
+    } : {}),
   },
 })

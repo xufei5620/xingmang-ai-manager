@@ -34,6 +34,7 @@ export default defineConfig({
   // 内核只用它藏起只属于别的宿主的入口，不承担安全判断（内核 host-kind.ts）；没定义时内核也按桌面处理，这里写明。
   define: { __XINGMANG_CANVAS_HOST__: JSON.stringify('desktop') },
   build: {
+    target: 'chrome134',
     // Vite 默认往入口里塞一段 modulepreload 兼容代码，它用 fetch 预取 <link> 指的模块。
     // 画布只跑在 Electron 自带的 Chromium 里，原生就支持 modulepreload，这段代码永远不会走到；
     // 留着它，产物出网门禁（verify-canvas-network-boundary）就得给一处不属于画布的 fetch 开口子。

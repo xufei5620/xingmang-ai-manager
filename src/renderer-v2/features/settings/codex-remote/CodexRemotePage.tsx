@@ -366,15 +366,16 @@ function useTicking(active: boolean): number {
   return now
 }
 
-function LastRequestRow({ snapshot, api, busy, run, navigate, now }: {
+function LastRequestRow({ snapshot, api, busy, run, navigate, now, active = true }: {
   snapshot: CodexRemoteSnapshot
   navigate?: (page: V2Page, section?: string) => void
   /** 测试用的钟；缺省跟着真实时间走。 */
   now?: number
+  active?: boolean
 } & Pick<RemoteChannelSectionProps, 'api' | 'busy' | 'run'>) {
   const request = snapshot.lastRequest
   const running = request?.state === 'running'
-  const ticking = useTicking(running && now === undefined)
+  const ticking = useTicking(running && active && now === undefined)
   if (!request) return null
   const waiting = pendingApprovalsText(snapshot.pendingApprovals)
   return (
@@ -554,7 +555,7 @@ function ModelRow({ snapshot, choices, api, busy, run, navigate }: {
  * 页面本身：拿到快照以后怎么摆。和取数分开，好用 renderToStaticMarkup 按各种快照直接测。
  * 旧的 data-testid（settings-remote-*）照留，自动化脚本和客服说的位置都还认得。
  */
-export function CodexRemotePageView({ snapshot, api, busy, run, error, navigate, onOpenHelp, lowBalance = null, now, isMac = false, modelChoices = { computerModel: '', models: [] }, initialMethod, onLeaveMethod }: {
+export function CodexRemotePageView({ snapshot, api, busy, run, error, navigate, onOpenHelp, lowBalance = null, now, isMac = false, modelChoices = { computerModel: '', models: [] }, initialMethod, onLeaveMethod, active }: {
   snapshot: CodexRemoteSnapshot
   /** 页上那条红条；没有失败时是空的。 */
   error: ReactNode
@@ -572,6 +573,7 @@ export function CodexRemotePageView({ snapshot, api, busy, run, error, navigate,
   initialMethod?: RemoteChannelId
   /** 换到另一种连接方式之前，交出要离开的那一种：它的红条该收起来。 */
   onLeaveMethod?: (method: RemoteChannelId) => void
+  active?: boolean
 } & Pick<RemoteChannelSectionProps, 'api' | 'busy' | 'run'>) {
   const [method, setMethod] = useState<RemoteChannelId>(() => initialMethod ?? initialRemoteMethod(snapshot))
   function selectMethod(next: RemoteChannelId) {
@@ -623,7 +625,7 @@ export function CodexRemotePageView({ snapshot, api, busy, run, error, navigate,
         </div>
         {anyEnabled && snapshot.lastRequest && (
           <Card padding="none">
-            <LastRequestRow snapshot={snapshot} api={api} busy={busy} run={run} navigate={navigate} now={now} />
+            <LastRequestRow snapshot={snapshot} api={api} busy={busy} run={run} navigate={navigate} now={now} active={active !== false} />
           </Card>
         )}
         <ol className="v2-remote-steps" data-testid="remote-quick-steps">
@@ -876,6 +878,7 @@ export function CodexRemotePage({ api, navigate, onOpenHelp, active }: {
       lowBalance={lowBalance}
       isMac={isMac}
       modelChoices={modelChoices}
+      active={active}
       onLeaveMethod={(left) => {
         // 只收离开的那一种自己的失败（飞书存凭据、微信登录这类，动作名以渠道开头）；文件夹、模型这些跟页签无关，照旧挂着。
         if (operation.failed.startsWith(`${left}-`)) operation.clear()

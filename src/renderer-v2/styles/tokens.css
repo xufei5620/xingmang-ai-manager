@@ -79,6 +79,8 @@
   --hover-lift: -1px;
   --overlay-blur: blur(18px) saturate(1.18);
   --backdrop-blur: blur(4px);
+  --z-startup-notice: 12;
+  --z-skip-link: 40;
 }
 
 

@@ -158,7 +158,7 @@ export function AccountOverview({
   useEffect(() => {
     if (active && !wasActive.current) void keys.reload()
     wasActive.current = active
-  }, [active])
+  }, [active, keys.reload])
   const devicesLoad = useCallback(async () => supportsDevices ? (await api.getAccountLoginSessions()).length : null, [api, supportsDevices])
   const devices = useResource(devicesLoad)
   useRefreshRequest(refreshRequest, () => {

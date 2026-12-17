@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react'
+import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { Button, Dialog, Input, Notice, SettingRow } from '../../../ui'
 import { errorMessage } from '../../../business-common'
 import { useLatestRequest } from '../../../latest-request'
@@ -135,6 +135,16 @@ export function WeixinRemoteSection({ snapshot, api, disabled, busy, run }: Remo
   const latest = useLatestRequest()
   const [view, setView] = useState<WeixinLoginSnapshot | null>(null)
   const [code, setCode] = useState('')
+  const viewRef = useRef<WeixinLoginSnapshot | null>(null)
+  viewRef.current = view
+
+  useEffect(() => () => {
+    latest.invalidate()
+    const active = viewRef.current
+    if (active && !weixinLoginFinished(active.phase)) {
+      void api.cancelWeixinRemoteLogin(active.loginId).catch(() => undefined)
+    }
+  }, [api, latest])
 
   async function pollUntilSettled(loginId: string, current: () => boolean, verifyCode?: string) {
     let pendingCode = verifyCode
@@ -156,11 +166,16 @@ export function WeixinRemoteSection({ snapshot, api, disabled, busy, run }: Remo
   }
 
   async function start() {
-    const current = latest.begin()
-    setCode('')
     await run('weixin-login', async () => {
+      const current = latest.begin()
+      setCode('')
       const first = await api.startWeixinRemoteLogin()
-      if (!current()) return
+      if (!current()) {
+        if (!weixinLoginFinished(first.phase)) {
+          void api.cancelWeixinRemoteLogin(first.loginId).catch(() => undefined)
+        }
+        return
+      }
       setView(first)
       if (weixinLoginKeepsPolling(first.phase)) void pollUntilSettled(first.loginId, current)
     })

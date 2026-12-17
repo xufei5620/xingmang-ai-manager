@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { MessagesSquare, RefreshCw } from 'lucide-react'
 import { Button, Dialog, SettingRow } from '../../../ui'
 import { errorMessage } from '../../../business-common'
@@ -113,6 +113,11 @@ function ConversationDialog({ snapshot, api, busy, run, onClose }: { snapshot: C
   }, [loadList])
   const [selected, setSelected] = useState(snapshot.conversation?.id ?? newConversation)
   const [failure, setFailure] = useState('')
+  const mounted = useRef(true)
+  useEffect(() => {
+    mounted.current = true
+    return () => { mounted.current = false }
+  }, [])
   const choosing = busy === 'conversation'
   const status = conversationListStatus(state)
   function confirm() {
@@ -125,10 +130,10 @@ function ConversationDialog({ snapshot, api, busy, run, onClose }: { snapshot: C
     void run('conversation', async () => {
       try {
         const next = await api.chooseCodexRemoteConversation(target)
-        onClose()
+        if (mounted.current) onClose()
         return next
       } catch (error) {
-        setFailure(errorMessage(error))
+        if (mounted.current) setFailure(errorMessage(error))
         return undefined
       }
     })

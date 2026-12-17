@@ -11,9 +11,14 @@ export function failureBoundaryStateFor(error: unknown): FailureBoundaryState {
   return { failed: true, reload: error instanceof PageLoadError }
 }
 
-export class FailureBoundary extends Component<{ native: XingmangApi; children: ReactNode }, FailureBoundaryState> {
+export class FailureBoundary extends Component<{ native: XingmangApi; children: ReactNode; resetKey?: string }, FailureBoundaryState> {
   state = { failed: false, reload: false }
   static getDerivedStateFromError(error: unknown) { return failureBoundaryStateFor(error) }
+  componentDidUpdate(prevProps: { resetKey?: string }) {
+    if (this.state.failed && prevProps.resetKey !== this.props.resetKey) {
+      this.setState({ failed: false, reload: false })
+    }
+  }
   componentDidCatch(error: Error, info: ErrorInfo) {
     void this.props.native.reportRendererError(buildFailureBoundaryReport(error, info.componentStack)).catch(() => undefined)
   }

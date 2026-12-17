@@ -16,13 +16,7 @@ const REAL_IMAGE_UPSCALE_MANIFEST = readImageUpscaleManifest()
 const REAL_IMAGE_UPSCALE_MODEL_BYTES = fs.readFileSync(
   path.resolve(__dirname, '..', 'bundled-catalog', 'image-upscale', REAL_IMAGE_UPSCALE_MANIFEST.onnx.file),
 )
-const VALID_LAUNCH_BOUNDARY = [
-  'WindowsPowerShell',
-  'v1.0',
-  'powershell.exe',
-  'pwsh.exe',
-  '系统 PowerShell 路径必须是绝对路径',
-].join(' ')
+const VALID_LAUNCH_BOUNDARY = 'WindowsPowerShell v1.0 powershell.exe pwsh.exe 系统 PowerShell 路径必须是绝对路径'
 
 // 夹具直接用仓库登记的那张已发布证书，好让跨版本连续性核对在每条用例里都真的跑
 // 一遍；换证书的拒绝路径由下面那条专门的用例覆盖。

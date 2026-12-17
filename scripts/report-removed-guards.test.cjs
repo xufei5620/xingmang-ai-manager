@@ -431,6 +431,8 @@ test('every guard still names a file on this branch', () => {
     }
   }
   assert.equal(guardFor('scripts/verify-renderer-boundary.test.cjs').id, 'verify')
+  assert.equal(guardFor('scripts/verify-packaged-hardening.cjs').id, 'packaging-verify')
+  assert.equal(guardFor('scripts/verify-macos-free-artifacts.cjs').id, 'packaging-verify')
   assert.equal(guardFor('scripts/verify-update-feed.cjs'), null)
   assert.equal(guardFor('electron/command-runner.ts').id, 'trusted-env')
 })

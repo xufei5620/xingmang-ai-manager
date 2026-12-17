@@ -311,17 +311,10 @@ module.exports = {
     'dist-electron/**/*',
     // Generated canvas-v2 build (scripts/copy-canvas-assets.mjs).
     'dist-canvas/**/*',
-    'assets/**/*',
-    // Default-installed 星芒AI skill template. Contains no API keys; the
-    // main process copies it to the user skill roots and writes config.json.
-    'bundled-skills/xingmang-ai/**/*',
-    // Shared 中文 AGENTS.md template the main process copies into a project
-    // directory that has no instruction file yet. Contains no secrets.
-    'bundled-catalog/project-instructions/**/*',
-    // Claude Code 状态行脚本。只读 CLI 从 stdin 递来的会话信息，不出网、不读 Key。
-    'bundled-catalog/cli-status-line/**/*',
-    // Claude Code / Gemini CLI 钩子脚本。只把事件类型写进星芒数据目录，不出网、不读 Key。
-    'bundled-catalog/cli-hooks/**/*',
+    // 仅打入主进程运行时读取的 PNG / ICO 图标；渲染层 SVG 已由 Vite 内联，.icns 仅打包期使用，README.md 无需随包。
+    'assets/brand/v3/*.{png,ico}',
+    // bundled-skills/xingmang-ai、project-instructions、cli-status-line、cli-hooks 均由下方 extraResources
+    // 放置在 resources/ 下（外部 node 和技能复制均直接读取 resourcesPath），不再重复打入 app.asar。
     // 官方 Codex 型号名单（原样拷自 openai/codex，Apache-2.0，LICENSE / NOTICE 同目录）。
     // 主进程按账号挑出能用的型号写给 Codex，见 electron/codex-model-catalog.ts。
     'bundled-catalog/codex-models/**/*',
