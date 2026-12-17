@@ -55,6 +55,8 @@ export interface WindowLifecycleOptions {
    */
   needsShutdownCleanup?(): boolean
   prepareToQuit(): Promise<void>
+  /** 只有安装器发起的退出真撤回时，才重新启用退出准备暂停的后台任务。 */
+  onUpdateQuitAborted?(): void
   flushWindowState(): Promise<void>
   show(): void
   hide(): void
@@ -245,14 +247,14 @@ export function createWindowLifecycle(options: WindowLifecycleOptions): WindowLi
       return true
     }
   }
-  const confirmedQuit = async (): Promise<WindowCloseResult> => {
+  const confirmedQuit = async (confirmedByDialog = false): Promise<WindowCloseResult> => {
     // 关机 / 重启 / 注销时不问也不装：Windows 只给几秒钟，拦住它只会让系统强杀这个进程；
     // Mac 的确认框没人回答就拦住了关机，安装器在本进程里准备，也会被关机一起结束。
     // 下好的更新留到下次打开再装。
     if (systemShuttingDown()) return performQuit()
     if (!await canvasClosed()) return 'cancelled'
     if (disposed) return 'cancelled'
-    if (systemShuttingDown() || !options.confirmQuit) return performQuit()
+    if (systemShuttingDown() || confirmedByDialog || !options.confirmQuit) return performQuit()
     let confirmation: QuitConfirmation
     try {
       confirmation = await answerUnlessPowerOff(options.confirmQuit(), 'quit')
@@ -281,19 +283,19 @@ export function createWindowLifecycle(options: WindowLifecycleOptions): WindowLi
       : Promise.resolve()
     if (explicitQuit || decision === 'quit') {
       await rememberChoice
-      if (!await canvasClosed()) return 'cancelled'
       if (disposed) return 'cancelled'
-      return performQuit()
+      // 只有在「每次询问」里确实选了退出才算答过。菜单退出插进来仍要走任务确认。
+      return confirmedQuit(decision === 'quit')
     }
     if (decision === 'cancel') return cancelled()
-    if (!options.trayAvailable()) { await rememberChoice; show(); return 'kept-visible' }
-    await Promise.all([cleanup(options.flushWindowState), rememberChoice])
+    const canHide = options.trayAvailable()
+    await Promise.all([canHide ? cleanup(options.flushWindowState) : undefined, rememberChoice])
     if (disposed) return 'cancelled'
-    // A menu Quit arriving during the dialog or flush must not become Hide.
-    if (explicitQuit) return performQuit()
-    if (!options.trayAvailable()) { show(); return 'kept-visible' }
+    // 保存位置或隐藏窗口时点的菜单退出，也要先让画布存盘、确认还在跑的任务。
+    if (explicitQuit) return confirmedQuit()
+    if (!canHide || !options.trayAvailable()) { show(); return 'kept-visible' }
     options.hide()
-    if (explicitQuit) return performQuit()
+    if (explicitQuit) return confirmedQuit()
     try { options.onHiddenToTray?.() } catch (error) { reportError(error) }
     return 'hidden'
   }
@@ -329,6 +331,7 @@ export function createWindowLifecycle(options: WindowLifecycleOptions): WindowLi
       if (!updateQuit || disposed) return false
       updateQuit = false
       quitting = false
+      try { options.onUpdateQuitAborted?.() } catch (error) { reportError(error) }
       return true
     },
     noteSystemPowerOff() {

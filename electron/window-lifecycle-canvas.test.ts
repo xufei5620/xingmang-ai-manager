@@ -76,6 +76,63 @@ describe('quitting with the canvas open', () => {
     expect(options.closeCanvas).not.toHaveBeenCalled()
   })
 
+  it('lets the canvas veto a menu quit that arrives during the tray flush', async () => {
+    const flush = deferred<void>()
+    const closeCanvas = vi.fn(async () => false)
+    const { options, lifecycle } = fixture({ readPreference: () => 'tray', flushWindowState: () => flush.promise, closeCanvas })
+    const close = lifecycle.requestClose()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(lifecycle.requestQuit()).toBe(close)
+    flush.resolve()
+    expect(await close).toBe('cancelled')
+    expect(closeCanvas).toHaveBeenCalledOnce()
+    expect(options.confirmQuit).not.toHaveBeenCalled()
+    expect(options.prepareToQuit).not.toHaveBeenCalled()
+    expect(options.hide).not.toHaveBeenCalled()
+    expect(options.quit).not.toHaveBeenCalled()
+    expect(lifecycle.isQuitting).toBe(false)
+  })
+
+  it.each(['dialog', 'flush', 'hide'] as const)('checks active work after the canvas for a menu quit during %s', async (phase) => {
+    const answer = deferred<'hide'>()
+    const flush = deferred<void>()
+    const confirmQuit = vi.fn(() => 'cancel' as const)
+    const { options, lifecycle } = fixture({
+      readPreference: () => phase === 'dialog' ? 'ask' : 'tray',
+      requestCloseDecision: () => answer.promise,
+      flushWindowState: () => flush.promise,
+      hide: () => { if (phase === 'hide') void lifecycle.requestQuit() },
+      confirmQuit,
+    })
+    const close = lifecycle.requestClose()
+    await vi.advanceTimersByTimeAsync(0)
+    if (phase !== 'hide') expect(lifecycle.requestQuit()).toBe(close)
+    answer.resolve('hide')
+    flush.resolve()
+    expect(await close).toBe('cancelled')
+    expect(options.closeCanvas).toHaveBeenCalledOnce()
+    expect(options.closeCanvas).toHaveBeenCalledBefore(confirmQuit)
+    expect(confirmQuit).toHaveBeenCalledOnce()
+    expect(options.show).toHaveBeenCalledOnce()
+    expect(options.prepareToQuit).not.toHaveBeenCalled()
+    expect(options.quit).not.toHaveBeenCalled()
+  })
+
+  it('still skips both confirmations if the system quits during the tray flush', async () => {
+    const flush = deferred<void>()
+    const { options, lifecycle } = fixture({ readPreference: () => 'tray', flushWindowState: () => flush.promise })
+    const close = lifecycle.requestClose()
+    await vi.advanceTimersByTimeAsync(0)
+    lifecycle.noteSystemPowerOff()
+    expect(lifecycle.requestQuit()).toBe(close)
+    flush.resolve()
+    expect(await close).toBe('quit-requested')
+    expect(options.closeCanvas).not.toHaveBeenCalled()
+    expect(options.confirmQuit).not.toHaveBeenCalled()
+    expect(options.quit).toHaveBeenCalledOnce()
+    lifecycle.dispose()
+  })
+
   it('still quits when the canvas fails to close', async () => {
     const failure = new Error('画布窗口未能关闭')
     const { options, lifecycle } = fixture({ closeCanvas: vi.fn(async () => { throw failure }) })

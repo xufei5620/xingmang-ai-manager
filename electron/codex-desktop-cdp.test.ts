@@ -143,12 +143,15 @@ const readyProbe = {
   navigatorLocale: 'zh-CN',
 }
 
+type CdpListener = (event: unknown) => void
+
 function mockCdpSocket(
   probe: () => Record<string, unknown> = () => readyProbe,
-  onCommand?: (message: { method: string; params: Record<string, unknown> }) => void,
+  onCommand?: (message: { method: string; params: Record<string, unknown> }, receive: CdpListener) => void,
 ) {
   const sent: Array<{ method: string; params: Record<string, unknown> }> = []
-  const listeners = new Map<string, Set<(event: any) => void>>()
+  const listeners = new Map<string, Set<CdpListener>>()
+  const receive: CdpListener = (event) => listeners.get('message')?.forEach((listener) => listener(event))
   let closed = false
   const socket = {
     readyState: 1,
@@ -156,20 +159,19 @@ function mockCdpSocket(
       if (closed) throw new Error('socket already closed')
       const message = JSON.parse(payload) as { id: number; method: string; params: Record<string, unknown> }
       sent.push({ method: message.method, params: message.params })
-      onCommand?.(message)
+      onCommand?.(message, receive)
       const result = message.method === 'Runtime.evaluate' && String(message.params.expression).includes('codexRendererProbe')
         ? { result: { value: JSON.stringify(probe()) } }
         : {}
-      const event = { data: JSON.stringify({ id: message.id, result }) }
-      listeners.get('message')?.forEach((listener) => listener(event))
+      receive({ data: JSON.stringify({ id: message.id, result }) })
     },
     close() { closed = true; socket.readyState = 3 },
-    addEventListener(type: string, listener: (event: any) => void) {
-      const values = listeners.get(type) ?? new Set()
+    addEventListener(type: string, listener: CdpListener) {
+      const values = listeners.get(type) ?? new Set<CdpListener>()
       values.add(listener)
       listeners.set(type, values)
     },
-    removeEventListener(type: string, listener: (event: any) => void) {
+    removeEventListener(type: string, listener: CdpListener) {
       listeners.get(type)?.delete(listener)
     },
   }
@@ -506,6 +508,24 @@ describe('Codex Desktop Chinese CDP injection', () => {
     expect(isClosed()).toBe(true)
   })
 
+  it('ignores malformed events and unrelated replies until the matching CDP reply arrives', async () => {
+    const createWebSocket = () => mockCdpSocket(undefined, (_, receive) => {
+      receive(null)
+      receive({})
+      receive({ data: 42 })
+      receive({ data: 'invalid JSON' })
+      receive({ data: 'null' })
+      receive({ data: '{"id":-1,"error":"unrelated"}' })
+    }).socket
+    const result = await injectCodexDesktopChineseLocale(9222, {
+      ...codexPortOwner,
+      fetch: async () => new Response(JSON.stringify([target()])),
+      createWebSocket,
+      delay: async () => undefined,
+    })
+    expect(result).toEqual({ injectedTargets: 1, attempts: 1 })
+  })
+
   it('waits for late Statsig and document readiness, then verifies actual locale reads after one reload on the same session', async () => {
     let probes = 0
     let connections = 0
@@ -532,7 +552,7 @@ describe('Codex Desktop Chinese CDP injection', () => {
     let page = runtimeHarness({ getLayer: () => ({ value: {}, get: (_key: string, fallback: unknown) => fallback }) })
     let registeredScript = ''
     let reloaded = 0
-    const listeners = new Map<string, Set<(event: any) => void>>()
+    const listeners = new Map<string, Set<CdpListener>>()
     const prepareDocument = () => {
       Object.assign(page.context, {
         document: { readyState: 'complete', body: { innerText: 'Codex desktop is ready' }, querySelector: () => ({}) },
@@ -563,12 +583,12 @@ describe('Codex Desktop Chinese CDP injection', () => {
         listeners.get('message')?.forEach((listener) => listener({ data: JSON.stringify({ id: request.id, result }) }))
       },
       close() { socket.readyState = 3 },
-      addEventListener(type: string, listener: (event: any) => void) {
-        const values = listeners.get(type) ?? new Set()
+      addEventListener(type: string, listener: CdpListener) {
+        const values = listeners.get(type) ?? new Set<CdpListener>()
         values.add(listener)
         listeners.set(type, values)
       },
-      removeEventListener(type: string, listener: (event: any) => void) { listeners.get(type)?.delete(listener) },
+      removeEventListener(type: string, listener: CdpListener) { listeners.get(type)?.delete(listener) },
     }
     const result = await injectCodexDesktopChineseLocale(9222, {
       ...codexPortOwner,

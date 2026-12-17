@@ -68,12 +68,51 @@ describe('account restore retry', () => {
     expect(timer.pending()).toEqual([])
   })
 
+  it('resumes a stalled login once at the existing backoff when the installer never starts', async () => {
+    const timer = manualTimer()
+    let stalled = true
+    const restore = vi.fn(async () => { throw new Error('offline') })
+    const retry = createAccountRestoreRetry({ restore, stalled: () => stalled, setTimer: timer.setTimer, clearTimer: timer.clearTimer })
+    retry.schedule()
+    await timer.fire()
+    retry.suspendForQuit()
+    retry.schedule()
+    await timer.fire()
+    expect(restore).toHaveBeenCalledOnce()
+    retry.resumeAfterAbortedQuit()
+    retry.resumeAfterAbortedQuit()
+    expect(timer.pending().map((entry) => entry.ms)).toEqual([120_000])
+    await timer.fire()
+    expect(restore).toHaveBeenCalledTimes(2)
+    retry.suspendForQuit()
+    stalled = false
+    retry.resumeAfterAbortedQuit()
+    expect(timer.pending()).toEqual([])
+  })
+
+  it('waits for a running restore to finish before retrying a cancelled quit', async () => {
+    const timer = manualTimer()
+    let finish!: (result: boolean) => void
+    const restore = vi.fn(() => new Promise<boolean>((resolve) => { finish = resolve }))
+    const retry = createAccountRestoreRetry({ restore, stalled: () => true, setTimer: timer.setTimer, clearTimer: timer.clearTimer })
+    retry.schedule()
+    await timer.fire()
+    retry.suspendForQuit()
+    retry.resumeAfterAbortedQuit()
+    expect(timer.pending()).toEqual([])
+    finish(false)
+    await timer.fire()
+    expect(restore).toHaveBeenCalledOnce()
+    expect(timer.pending().map((entry) => entry.ms)).toEqual([120_000])
+  })
+
   it('never touches the account again after quitting starts', async () => {
     const timer = manualTimer()
     const restore = vi.fn(async () => true)
     const retry = createAccountRestoreRetry({ restore, stalled: () => true, setTimer: timer.setTimer, clearTimer: timer.clearTimer })
     retry.schedule()
     retry.dispose()
+    retry.resumeAfterAbortedQuit()
     await timer.fire()
     retry.schedule()
     expect(restore).not.toHaveBeenCalled()

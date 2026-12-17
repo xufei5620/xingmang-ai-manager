@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import type { RendererActivity, XingmangApi } from '../../../../electron/ipc-contract'
 import { activeRestartWork, backgroundWorkActive, subscribeBackgroundWork } from '../../background-work'
+import { createLatestRequest } from '../../latest-request'
 import { pages, type PageId } from '../../registry/pages'
 import { readWindowSession, writeWindowSession } from '../../window-session'
 
@@ -91,21 +92,53 @@ export function rendererActivity(): RendererActivity {
 // 事情做完到界面画好（例如装失败弹出的错误框）要等一下，再看一眼才准。
 const settleDelayMs = 1_000
 
+/** 首次报告也是恢复就绪信号。失败后即使忙闲未变也要补报，重试时重新读取当前工作。 */
+export function createRendererActivityReporter(native: Pick<XingmangApi, 'reportWindowActivity'>) {
+  const latest = createLatestRequest()
+  let last: string | null = null
+  let retry: ReturnType<typeof setTimeout> | undefined
+  let retryDelayMs = 1_000
+  let disposed = false
+
+  async function report() {
+    if (disposed) return
+    const activity = rendererActivity()
+    // 对话框开着时聊天开始回复，忙闲没变，点名的那几样变了，也要再报一次。
+    const key = `${activity.busy}:${activity.work?.join(',') ?? ''}`
+    if (key === last) return
+    clearTimeout(retry)
+    const current = latest.begin()
+    last = key
+    try {
+      await native.reportWindowActivity(activity)
+      if (current()) retryDelayMs = 1_000
+    } catch {
+      if (!current()) return
+      last = null
+      retry = setTimeout(report, retryDelayMs)
+      retryDelayMs = Math.min(30_000, retryDelayMs * 2)
+    }
+  }
+  return {
+    report,
+    dispose() {
+      disposed = true
+      latest.invalidate()
+      clearTimeout(retry)
+    },
+  }
+}
+
 /** 准备好了就报告一次，之后有变化再报。对话框一开一关也算变化：开着就别关。 */
 export function useRendererActivityReport(native: XingmangApi, ready: boolean): void {
   useEffect(() => {
     if (!ready) return
-    let last: string | null = null
+    const reporter = createRendererActivityReporter(native)
     let timer: ReturnType<typeof setTimeout> | undefined
     function report() {
       if (timer !== undefined) clearTimeout(timer)
       timer = undefined
-      const activity = rendererActivity()
-      // 对话框开着时聊天开始回复，忙闲没变，点名的那几样变了，也要再报一次。
-      const key = `${activity.busy}:${activity.work?.join(',') ?? ''}`
-      if (key === last) return
-      last = key
-      void native.reportWindowActivity(activity).catch(() => undefined)
+      void reporter.report()
     }
     // 有事了马上说；没事了等界面画好再说。
     function changed() {
@@ -125,6 +158,7 @@ export function useRendererActivityReport(native: XingmangApi, ready: boolean): 
       dialogs.disconnect()
       document.removeEventListener('visibilitychange', report)
       if (timer !== undefined) clearTimeout(timer)
+      reporter.dispose()
     }
   }, [native, ready])
 }

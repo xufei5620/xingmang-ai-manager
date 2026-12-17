@@ -1,4 +1,5 @@
-import type { ProgressInfo, UpdateFileInfo, UpdateInfo } from 'builder-util-runtime'
+import type { UpdateFileInfo, UpdateInfo } from 'builder-util-runtime'
+import type { autoUpdater } from 'electron-updater'
 import { isChineseSentence } from './chinese-sentence'
 import { classifyNetworkFailure, isProxyConnectionFailure, isServiceUnavailableResponse, updateNetworkFailureMessages } from './network-failure'
 import { redactSecretQueryParameters, redactSecretShapes } from './redaction-patterns'
@@ -198,6 +199,11 @@ type UpdateEventName =
   | 'update-cancelled'
   | 'error'
 
+// 只订阅服务需要的事件，每个回调的参数跟着 electron-updater 的公开声明走。
+type UpdateEventHandlers = {
+  [E in UpdateEventName]: Parameters<typeof autoUpdater.on<E>>[1]
+}
+
 /**
  * The one member of builder-util-runtime's CancellationToken the stall watchdog
  * uses. The host creates the token from electron-updater's own export: the
@@ -265,8 +271,8 @@ export interface UpdateClient {
    */
   disableDifferentialDownload?: boolean
   logger: unknown
-  on(event: UpdateEventName, listener: (...args: any[]) => void): this
-  off(event: UpdateEventName, listener: (...args: any[]) => void): this
+  on<E extends UpdateEventName>(event: E, listener: UpdateEventHandlers[E]): this
+  off<E extends UpdateEventName>(event: E, listener: UpdateEventHandlers[E]): this
   checkForUpdates(): Promise<unknown>
   downloadUpdate(cancellationToken?: UpdateDownloadCancellation): Promise<unknown>
   quitAndInstall(isSilent?: boolean, isForceRunAfter?: boolean): void
@@ -1797,17 +1803,17 @@ export function createUpdaterService(
     acceptDownloadedUpdate(event)
   }
 
-  const eventHandlers: Record<UpdateEventName, (...args: any[]) => void> = {
+  const eventHandlers: UpdateEventHandlers = {
     // 拿手里那一版对比的那一趟，「正在检查」「没有新版本」都不进快照：手里那份照样摆着等装。
     'checking-for-update': () => {
       if (probingDownloaded() || feedRecheck) return
       emit({ phase: 'checking', progress: null, error: null })
     },
-    'update-not-available': (info: UpdateInfo) => {
+    'update-not-available': (info) => {
       if (probingDownloaded()) return
       applyInfo('not-available', info)
     },
-    'update-available': (info: UpdateInfo) => {
+    'update-available': (info) => {
       if (probingDownloaded()) {
         // 一样新（多半就是手里这份）、比它旧的都不换。比它新的顶掉它：旧的那份不再装，下面照找到新版本那样落进快照。
         if (!mayReplaceDownloaded() || !isOlderVersion(snapshot.availableVersion ?? '', info.version)) return
@@ -1836,7 +1842,7 @@ export function createUpdaterService(
       // 自动更新都会当成还没开始下，再起一次下载。
       applyInfo(feedRecheck ? 'downloading' : 'available', info, { diskShortfall: null })
     },
-    'update-downloaded': (event: DownloadedUpdateEvent) => {
+    'update-downloaded': (event) => {
       if (disposed) return
       downloadedPackageBytes = resolveDownloadedPackageBytes(intelMac ? buildIntelMacUpdateInfo(event) : event, event.downloadedFile)
       if (!verifyPackageDigest && !verifyPackageSignature) {
@@ -1845,7 +1851,7 @@ export function createUpdaterService(
       }
       void verifyDownloadedUpdate(event)
     },
-    'update-cancelled': (info: UpdateInfo) => {
+    'update-cancelled': (info) => {
       // 取消下载的只有看门狗（autoDownload 关着，electron-updater 不会自己起一次带令牌的
       // 下载），接下来重下还是报错由它定。把它的回声落成「已取消」，会盖掉它要发的状态；
       // 放弃的那次过了很久才收尾的话，盖掉的就是界面上早已报出的失败。
@@ -1854,7 +1860,7 @@ export function createUpdaterService(
       installRequested = false
       applyInfo('cancelled', info)
     },
-    'download-progress': (progress: ProgressInfo) => {
+    'download-progress': (progress) => {
       const timestamp = Date.now()
       const percent = Math.max(0, Math.min(100, Number(progress.percent) || 0))
       const transferred = Math.max(0, Number(progress.transferred) || 0)
@@ -1925,9 +1931,8 @@ export function createUpdaterService(
     },
   }
 
-  for (const [event, handler] of Object.entries(eventHandlers)) {
-    client.on(event as UpdateEventName, handler)
-  }
+  const eventNames = Object.keys(eventHandlers) as UpdateEventName[]
+  for (const event of eventNames) client.on(event, eventHandlers[event])
 
   // A function call is not narrowed by an earlier comparison on snapshot.phase,
   // which event handlers may have changed while an await was pending.
@@ -2569,9 +2574,7 @@ export function createUpdaterService(
       clearDownloadRetry()
       downloadWatch?.stop()
       checkWatch?.stop()
-      for (const [event, handler] of Object.entries(eventHandlers)) {
-        client.off(event as UpdateEventName, handler)
-      }
+      for (const event of eventNames) client.off(event, eventHandlers[event])
     },
   }
 }
