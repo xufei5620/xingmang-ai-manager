@@ -1392,7 +1392,25 @@ export function buildCodexDesktopSessionProcessProbeScript(): string {
   ].join('; ')
 }
 
-/** PIDs of this package's processes in the current session; see the query above. */
+/**
+ * 这个程序是不是 Codex 自己（包里 app 文件夹下、或包根上的那个 exe），而不是它带的小工具。小工具都在
+ * app\resources 下面：沙盒服务、电脑控制用的 node_repl、命令行 codex.exe、rg。Codex 窗口关了它们还会留在
+ * 后台，有的还是上一个版本的包留下的。以前「打开」把它们也算成「Codex 已经开着」，就只叫窗口、不带中文补丁
+ * 也不走代取，新起的 Codex 是英文（2026-12-17 无影云电脑上 0.2.27 测试包，沙盒服务和 node_repl 挂了几个钟头）。
+ * 只看所在位置、不看程序名：OpenAI 已经把 Codex.exe 改成过 ChatGPT.exe。
+ */
+export function isCodexDesktopAppExecutable(executablePath: string): boolean {
+  const entry = parseCodexDesktopPackagePath(executablePath)
+  if (!entry) return false
+  const relative = executablePath.replace(/\//g, '\\').slice(entry.installLocation.length)
+  return /^\\(?:app\\)?[^\\]+\.exe$/i.test(relative)
+}
+
+/**
+ * PIDs of this package's own application processes in the current session;
+ * see the query above. Helpers under app\resources are left out, see
+ * isCodexDesktopAppExecutable.
+ */
 export function parseCodexDesktopSessionProcessIds(
   output: string,
   packageFamilyName: string | null,
@@ -1413,6 +1431,7 @@ export function parseCodexDesktopSessionProcessIds(
     const entry = parseCodexDesktopPackagePath(executablePath)
     if (!entry) continue
     if (packageFamilyName !== null && entry.packageFamilyName.toLowerCase() !== packageFamilyName.toLowerCase()) continue
+    if (!isCodexDesktopAppExecutable(executablePath)) continue
     processIds.push(processId)
   }
   return processIds
