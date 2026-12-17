@@ -1277,3 +1277,33 @@ describe('CodexSessionsService on a relocated profile', () => {
     await expect(sessions.detail('session-1')).rejects.toThrow('不在 CODEX_HOME 内')
   })
 })
+
+describe('CodexSessionsService journal compaction', () => {
+  it('compacts the operation journal past threshold while preserving restore paths for archived sessions', async () => {
+    const data = fixture()
+    const database = createThreadsDatabase(data.databasePath, true)
+    insertThread(database, { id: 'session-1', rolloutPath: data.rolloutPath })
+    database.close()
+    const sessions = new CodexSessionsService({
+      codexHome: data.codexHome,
+      managerDataDirectory: data.managerData,
+      databasePath: data.databasePath,
+      journalCompactBytes: 128,
+    })
+
+    const originalPath = data.rolloutPath
+    await sessions.archive('session-1')
+    await sessions.restore('session-1')
+    const archivedAgain = await sessions.archive('session-1')
+    const afterCompactionSize = fs.statSync(sessions.operationJournalPath).size
+    const lines = fs.readFileSync(sessions.operationJournalPath, 'utf8').trim().split('\n')
+    expect(lines).toHaveLength(1)
+    expect(afterCompactionSize).toBeLessThan(1_024)
+
+    const restored = await sessions.restore('session-1')
+    expect(restored.archived).toBe(false)
+    expect(restored.rolloutPath).toBe(originalPath)
+    expect(fs.existsSync(archivedAgain.rolloutPath)).toBe(false)
+    expect(fs.readFileSync(sessions.operationJournalPath, 'utf8')).toBe('')
+  })
+})

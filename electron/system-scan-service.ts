@@ -438,7 +438,7 @@ export async function detectNetworkLocation(
           signal: fallbackController.signal,
         })
         if (!fallbackResponse.ok) continue
-        const fallbackBody = await readBoundedResponseText(fallbackResponse, 256, '备用网络位置')
+        const fallbackBody = await readBoundedResponseText(fallbackResponse, 8 * 1024, '备用网络位置')
         const location = parseFallbackNetworkLocation(fallbackBody, fallbackUrl)
         if (!location) continue
         return {

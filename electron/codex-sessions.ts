@@ -11,8 +11,12 @@ import { resolveRelocatedPath } from './relocated-folders'
 import {
   appendSafeUtf8File,
   appendSafeUtf8FileSync,
+  assertNoReparseComponents,
   assertSafeDataFile,
   ensureSafeDataDirectory,
+  removeSafeDataFileSync,
+  renameWithTransientRetrySync,
+  writeAtomicSafeUtf8File,
 } from './safe-local-data'
 import {
   createSessionActivityTracker,
@@ -25,6 +29,8 @@ import { exportSessionMarkdown, sessionMarkdownFileName } from './session-markdo
 // stream is torn down by the for-await loop that is unwound by it.
 const contentFound = new Error('content found')
 const MAX_OPERATION_JOURNAL_BYTES = 64 * 1024 * 1024
+const DEFAULT_JOURNAL_COMPACT_BYTES = 8 * 1024 * 1024
+const MAX_RETAINED_COMMITTED_ARCHIVE_ENTRIES = 10_000
 const OPERATION_JOURNAL_LABEL = 'Codex 会话操作日志'
 const MAX_RECOVERY_WARNING_DETAILS = 32
 const MAX_RETAINED_BACKUPS = 20
@@ -136,6 +142,8 @@ export interface CodexSessionsCapabilities {
 export type CodexSessionRecoveryWarningCode =
   | 'journal-read-failed'
   | 'journal-invalid-line'
+  | 'journal-compaction-failed'
+  | 'backup-cleanup-failed'
   | 'database-unavailable'
   | 'operation-recovery-failed'
   | 'recovery-warnings-suppressed'
@@ -158,6 +166,7 @@ export interface CodexSessionsOptions {
   databasePath?: string
   now?: () => number
   maxJsonLineBytes?: number
+  journalCompactBytes?: number
   onRecoveryWarning?: (warning: CodexSessionRecoveryWarning) => void
   hooks?: {
     afterMoveBeforeCommit?: (sourcePath: string, targetPath: string) => void | Promise<void>
@@ -851,6 +860,7 @@ export class CodexSessionsService {
   readonly operationJournalPath: string
   private readonly now: () => number
   private readonly maxJsonLineBytes: number
+  private readonly journalCompactBytes: number
   private readonly onRecoveryWarning: NonNullable<CodexSessionsOptions['onRecoveryWarning']>
   private readonly hooks: NonNullable<CodexSessionsOptions['hooks']>
   private mutationQueue: Promise<unknown> = Promise.resolve()
@@ -874,6 +884,11 @@ export class CodexSessionsService {
       options.maxJsonLineBytes,
       DEFAULT_MAX_JSON_LINE_BYTES,
       64 * 1024 * 1024,
+    )
+    this.journalCompactBytes = positiveInteger(
+      options.journalCompactBytes,
+      DEFAULT_JOURNAL_COMPACT_BYTES,
+      MAX_OPERATION_JOURNAL_BYTES,
     )
     this.onRecoveryWarning = options.onRecoveryWarning ?? (() => undefined)
     this.hooks = options.hooks ?? {}
@@ -1097,8 +1112,13 @@ export class CodexSessionsService {
     }
     try {
       this.cleanupBackups(targetPath)
-    } catch {
-      // Cleanup is best-effort; an unreadable journal must never delete backups.
+    } catch (error) {
+      // Cleanup is best-effort; an unreadable journal must never delete backups,
+      // but record the failure so repeated cleanup errors remain visible.
+      this.warnRecovery('backup-cleanup-failed', 'Codex 会话旧备份清理失败，已保留现有备份', {
+        errorCode: recoveryErrorCode(error),
+      })
+      this.flushSuppressedRecoveryWarnings()
     }
     return targetPath
   }
@@ -1182,6 +1202,52 @@ export class CodexSessionsService {
     }
   }
 
+  private parseJournal(contents: string, emitWarnings: boolean): {
+    interrupted: RecoveryJournalEntry[]
+    compactedArchiveEntries: JournalEntry[]
+  } {
+    const latest = new Map<string, JournalEntry>()
+    const latestCommittedArchiveBySession = new Map<string, JournalEntry>()
+    const lines = contents.split(/\r?\n/)
+    const partialLastLine = !/\r?\n$/.test(contents) ? lines.length - 1 : -1
+    for (const [index, line] of lines.entries()) {
+      if (!line.trim()) continue
+      try {
+        const entry = JSON.parse(line) as unknown
+        if (isJournalEntry(entry)) {
+          latest.set(entry.operationId, entry)
+          if (entry.state === 'committed') {
+            if (entry.operation === 'archive') {
+              latestCommittedArchiveBySession.delete(entry.sessionId)
+              latestCommittedArchiveBySession.set(entry.sessionId, entry)
+            } else if (entry.operation === 'restore') {
+              latestCommittedArchiveBySession.delete(entry.sessionId)
+            }
+          }
+        } else if (emitWarnings) {
+          this.warnRecovery('journal-invalid-line', 'Codex 会话操作日志包含结构无效的记录', {
+            lineNumber: index + 1,
+            errorCode: 'INVALID_RECORD',
+          })
+        }
+      } catch (error) {
+        if (index === partialLastLine && isExplicitlyTruncatedJson(line, error)) continue
+        if (emitWarnings) {
+          this.warnRecovery('journal-invalid-line', 'Codex 会话操作日志包含无法解析的记录', {
+            lineNumber: index + 1,
+            errorCode: recoveryErrorCode(error),
+          })
+        }
+      }
+    }
+    const interrupted = [...latest.values()].filter(
+      (entry): entry is RecoveryJournalEntry => entry.state === 'pending' || entry.state === 'ready',
+    )
+    const compactedArchiveEntries = [...latestCommittedArchiveBySession.values()]
+      .slice(-MAX_RETAINED_COMMITTED_ARCHIVE_ENTRIES)
+    return { interrupted, compactedArchiveEntries }
+  }
+
   private interruptedOperations(): RecoveryJournalEntry[] {
     let contents: string
     try {
@@ -1194,32 +1260,85 @@ export class CodexSessionsService {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []
       throw error
     }
-    const latest = new Map<string, JournalEntry>()
-    const lines = contents.split(/\r?\n/)
-    const partialLastLine = !/\r?\n$/.test(contents) ? lines.length - 1 : -1
-    for (const [index, line] of lines.entries()) {
-      if (!line.trim()) continue
-      try {
-        const entry = JSON.parse(line) as unknown
-        if (isJournalEntry(entry)) {
-          latest.set(entry.operationId, entry)
-        } else {
-          this.warnRecovery('journal-invalid-line', 'Codex 会话操作日志包含结构无效的记录', {
-            lineNumber: index + 1,
-            errorCode: 'INVALID_RECORD',
-          })
-        }
-      } catch (error) {
-        if (index === partialLastLine && isExplicitlyTruncatedJson(line, error)) continue
-        this.warnRecovery('journal-invalid-line', 'Codex 会话操作日志包含无法解析的记录', {
-          lineNumber: index + 1,
-          errorCode: recoveryErrorCode(error),
-        })
+    return this.parseJournal(contents, true).interrupted
+  }
+
+  private writeCompactedJournalSync(entries: readonly JournalEntry[]): void {
+    ensureSafeDataDirectory(this.managerDataDirectory, OPERATION_JOURNAL_LABEL)
+    const filePath = resolveRelocatedPath(this.operationJournalPath)
+    const directory = path.dirname(filePath)
+    assertNoReparseComponents(directory, OPERATION_JOURNAL_LABEL)
+    assertSafeDataFile(filePath, OPERATION_JOURNAL_LABEL)
+    const content = entries.length > 0 ? `${entries.map((entry) => JSON.stringify(entry)).join('\n')}\n` : ''
+    const temporaryPath = path.join(directory, `.${path.basename(filePath)}.${randomUUID()}.tmp`)
+    let descriptor: number | null = null
+    try {
+      descriptor = fs.openSync(temporaryPath, 'wx', 0o600)
+      fs.writeFileSync(descriptor, content, 'utf8')
+      fs.fsyncSync(descriptor)
+      fs.closeSync(descriptor)
+      descriptor = null
+      renameWithTransientRetrySync(temporaryPath, filePath, () => {
+        assertSafeDataFile(filePath, OPERATION_JOURNAL_LABEL)
+      })
+    } finally {
+      if (descriptor !== null) {
+        try { fs.closeSync(descriptor) } catch { /* Best-effort descriptor cleanup. */ }
       }
+      try { removeSafeDataFileSync(temporaryPath, `${OPERATION_JOURNAL_LABEL}临时文件`) } catch { /* Best-effort temp cleanup. */ }
     }
-    return [...latest.values()].filter(
-      (entry): entry is RecoveryJournalEntry => entry.state === 'pending' || entry.state === 'ready',
-    )
+  }
+
+  private compactJournalSync(): void {
+    let stats: fs.Stats
+    try {
+      stats = fs.lstatSync(this.operationJournalPath)
+    } catch {
+      return
+    }
+    if (!stats.isFile() || stats.isSymbolicLink() || stats.nlink !== 1 || stats.size < this.journalCompactBytes) return
+    try {
+      const contents = readBoundedUtf8FileSync(
+        this.operationJournalPath,
+        MAX_OPERATION_JOURNAL_BYTES,
+        OPERATION_JOURNAL_LABEL,
+      )
+      const { interrupted, compactedArchiveEntries } = this.parseJournal(contents, false)
+      if (interrupted.length > 0) return
+      this.writeCompactedJournalSync(compactedArchiveEntries)
+    } catch (error) {
+      this.warnRecovery('journal-compaction-failed', 'Codex 会话操作日志压缩失败，已保留原日志', {
+        errorCode: recoveryErrorCode(error),
+      })
+    }
+  }
+
+  private async compactJournalIfNeeded(): Promise<void> {
+    let stats: fs.Stats
+    try {
+      stats = await fsPromises.lstat(this.operationJournalPath)
+    } catch {
+      return
+    }
+    if (!stats.isFile() || stats.isSymbolicLink() || stats.nlink !== 1 || stats.size < this.journalCompactBytes) return
+    try {
+      const contents = readBoundedUtf8FileSync(
+        this.operationJournalPath,
+        MAX_OPERATION_JOURNAL_BYTES,
+        OPERATION_JOURNAL_LABEL,
+      )
+      const { interrupted, compactedArchiveEntries } = this.parseJournal(contents, false)
+      if (interrupted.length > 0) return
+      const serialized = compactedArchiveEntries.length > 0
+        ? `${compactedArchiveEntries.map((entry) => JSON.stringify(entry)).join('\n')}\n`
+        : ''
+      await writeAtomicSafeUtf8File(this.operationJournalPath, serialized, OPERATION_JOURNAL_LABEL)
+    } catch (error) {
+      this.warnRecovery('journal-compaction-failed', 'Codex 会话操作日志压缩失败，已保留原日志', {
+        errorCode: recoveryErrorCode(error),
+      })
+      this.flushSuppressedRecoveryWarnings()
+    }
   }
 
   private warnRecovery(
@@ -1278,7 +1397,10 @@ export class CodexSessionsService {
       })
       return
     }
-    if (interrupted.length === 0) return
+    if (interrupted.length === 0) {
+      this.compactJournalSync()
+      return
+    }
     if (!databaseExists(this.databasePath)) {
       this.warnRecovery('database-unavailable', 'Codex 会话数据库不可用，未能执行启动恢复', {
         pendingOperations: interrupted.length,
@@ -1350,6 +1472,7 @@ export class CodexSessionsService {
         database?.close()
       }
     }
+    this.compactJournalSync()
   }
 
   private async originalActivePath(sessionId: string, currentPath: string): Promise<string | null> {
@@ -1555,6 +1678,7 @@ export class CodexSessionsService {
       // The durable "ready" record is written before COMMIT. A final journal
       // append failure must not move the JSONL back after SQLite has committed.
       await this.appendJournal({ ...journalBase, state: 'committed' }).catch(() => undefined)
+      await this.compactJournalIfNeeded()
       return {
         sessionId: row.id,
         archived,

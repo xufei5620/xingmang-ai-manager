@@ -809,5 +809,8 @@ export function createRealmBusinesses(options: RealmBusinessesOptions) {
       for (const unsubscribe of subscription.removers.values()) unsubscribe()
     }
   }
-  return { businesses, ensureBusiness, subscribeCanvasRuns }
+  async function flushCanvasRuns(): Promise<void> {
+    await Promise.allSettled([...businesses.values()].map((business) => business.canvasRuns.flush()))
+  }
+  return { businesses, ensureBusiness, subscribeCanvasRuns, flushCanvasRuns }
 }

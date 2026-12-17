@@ -1,7 +1,8 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { randomBytes as nodeRandomBytes } from 'node:crypto'
-import { assertNoReparseComponents, ensureSafeDataDirectory, removeSafeDataFile, writeAtomicSafeBinaryFile } from './safe-local-data'
+import { assertNoReparseComponents, ensureSafeDataDirectory, removeSafeDataFile } from './safe-local-data'
+import { assertOwnedPlainFilePath, saveOwnedAssetBytesToPath } from './ai-asset-safe-ops'
 import { sameLocalPathIdentity } from './path-identity'
 import { resolveRelocatedPath } from './relocated-folders'
 import { scopedLocalAssetId } from './content-addressed-asset'
@@ -655,19 +656,19 @@ export class AiVideoAssetStore {
     assertUserId(userId)
     assertAssetId(assetId)
     const filePath = await this.locateOwned(userId, assetId)
-    let stats: fs.Stats
-    try {
-      assertPlainVideoPath(path.dirname(filePath))
-      stats = await fs.promises.lstat(filePath)
-    } catch (error) {
-      throw this.missingIfGone(assetId, error)
-    }
-    if (!stats.isFile() || stats.isSymbolicLink() || stats.nlink !== 1) {
-      throw videoReadFailed('AI 视频资产必须是单链接普通文件')
-    }
-    if (!sameLocalPathIdentity(await fs.promises.realpath(filePath), resolveRelocatedPath(filePath))) {
-      throw videoReadFailed('AI 视频资产不能经过符号链接或目录联接')
-    }
+    await assertOwnedPlainFilePath(
+      filePath,
+      FILE_LABEL,
+      {
+        notSingleLink: 'AI 视频资产必须是单链接普通文件',
+        reparse: 'AI 视频资产不能经过符号链接或目录联接',
+        wrapError: videoReadFailed,
+      },
+      (error) => {
+        const missing = this.missingIfGone(assetId, error)
+        return missing === error ? videoReadFailed(error) : missing
+      },
+    )
     return filePath
   }
 
@@ -764,9 +765,10 @@ export class AiVideoAssetStore {
     const target = await this.nativeOperations.selectSavePath(suggestedFileName ?? owned.asset.fileName)
     if (!target) return false
     await authorize?.()
-    if (!path.isAbsolute(target) || target.includes('\0')) throw new Error('视频另存地址无效')
-    await writeAtomicSafeBinaryFile(target, owned.bytes, '视频另存文件', { mode: SAVED_COPY_FILE_MODE })
-      .catch((error: unknown) => { throw new Error('视频另存失败，请检查目标目录写入权限', { cause: error }) })
+    await saveOwnedAssetBytesToPath(target, owned.bytes, '视频另存文件', SAVED_COPY_FILE_MODE, {
+      invalidPath: '视频另存地址无效',
+      writeFailed: '视频另存失败，请检查目标目录写入权限',
+    })
     return true
   }
 

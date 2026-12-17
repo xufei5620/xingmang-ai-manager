@@ -10,6 +10,19 @@ const { createSettledPackage } = require('./asar-fixture.test-support.cjs')
 const { publishedSigningCertificateSha256 } = require('./macos-published-signing-identity.cjs')
 const { NOTICES_HEADING } = require('./third-party-notices.cjs')
 const { applicationsLinkName } = require('./macos-dmg-layout.cjs')
+const { SYSTEM_SERVICE_FILES, readImageUpscaleManifest } = require('./verify-packaged-hardening.cjs')
+
+const REAL_IMAGE_UPSCALE_MANIFEST = readImageUpscaleManifest()
+const REAL_IMAGE_UPSCALE_MODEL_BYTES = fs.readFileSync(
+  path.resolve(__dirname, '..', 'bundled-catalog', 'image-upscale', REAL_IMAGE_UPSCALE_MANIFEST.onnx.file),
+)
+const VALID_LAUNCH_BOUNDARY = [
+  'WindowsPowerShell',
+  'v1.0',
+  'powershell.exe',
+  'pwsh.exe',
+  '系统 PowerShell 路径必须是绝对路径',
+].join(' ')
 
 // 夹具直接用仓库登记的那张已发布证书，好让跨版本连续性核对在每条用例里都真的跑
 // 一遍；换证书的拒绝路径由下面那条专门的用例覆盖。
@@ -184,6 +197,12 @@ async function createInspectableZipFixture(t, {
   fuseStates = hardenedFuseStates(),
   frameworkVersions = ['A'],
   omitLicenseFile = null,
+  includeDefaultAppFallback = false,
+  omitReleaseNotes = false,
+  releaseNotesVersion = packageVersion,
+  corruptImageUpscaleModel = false,
+  omitImageUpscaleRuntime = false,
+  legacyLaunchChain = false,
 } = {}) {
   const root = temporaryDirectory(t)
   const sourceApp = path.join(root, 'Fixture.app')
@@ -235,8 +254,47 @@ async function createInspectableZipFixture(t, {
   for (const [name, contents] of Object.entries(licenseFiles)) {
     if (name !== omitLicenseFile) fs.writeFileSync(path.join(resourcesDirectory, name), contents)
   }
+  if (includeDefaultAppFallback) {
+    fs.writeFileSync(path.join(resourcesDirectory, 'default_app.asar'), 'default app fallback')
+  }
   const asarSource = path.join(root, 'asar-source')
-  fs.mkdirSync(asarSource)
+  fs.mkdirSync(path.join(asarSource, 'dist-electron'), { recursive: true })
+  for (const name of SYSTEM_SERVICE_FILES) {
+    fs.writeFileSync(path.join(asarSource, 'dist-electron', name), '')
+  }
+  fs.writeFileSync(
+    path.join(asarSource, 'dist-electron', 'provider-launch-service.js'),
+    legacyLaunchChain ? 'launchElevatedCliPowerShell()' : 'launchCliPowerShell()',
+  )
+  fs.writeFileSync(path.join(asarSource, 'dist-electron', 'windows-elevation.js'), VALID_LAUNCH_BOUNDARY)
+  if (!omitReleaseNotes) {
+    fs.writeFileSync(
+      path.join(asarSource, 'dist-electron', 'release-notes.json'),
+      JSON.stringify({ version: releaseNotesVersion, notes: null }),
+    )
+  }
+  const modelDir = path.join(asarSource, 'bundled-catalog', 'image-upscale')
+  fs.mkdirSync(modelDir, { recursive: true })
+  fs.writeFileSync(
+    path.join(modelDir, REAL_IMAGE_UPSCALE_MANIFEST.onnx.file),
+    corruptImageUpscaleModel ? Buffer.from('corrupt model') : REAL_IMAGE_UPSCALE_MODEL_BYTES,
+  )
+  if (!omitImageUpscaleRuntime) {
+    const runtimeFiles = {
+      'dist-image-upscale/node_modules/onnxruntime-web/package.json': '{"name":"onnxruntime-web","version":"1.31.1"}',
+      'dist-image-upscale/node_modules/onnxruntime-web/dist/ort.node.min.js': 'module.exports = {}',
+      'dist-image-upscale/node_modules/onnxruntime-web/dist/ort-wasm-simd-threaded.mjs': 'export default {}',
+      'dist-image-upscale/node_modules/onnxruntime-web/dist/ort-wasm-simd-threaded.wasm': 'wasm',
+      'dist-image-upscale/node_modules/onnxruntime-common/package.json': '{"name":"onnxruntime-common","version":"1.31.1","type":"module"}',
+      'dist-image-upscale/node_modules/onnxruntime-common/dist/cjs/package.json': '{"type":"commonjs"}',
+      'dist-image-upscale/node_modules/onnxruntime-common/dist/cjs/index.js': 'module.exports = {}',
+    }
+    for (const [relative, contents] of Object.entries(runtimeFiles)) {
+      const target = path.join(asarSource, relative)
+      fs.mkdirSync(path.dirname(target), { recursive: true })
+      fs.writeFileSync(target, contents)
+    }
+  }
   fs.writeFileSync(path.join(asarSource, 'package.json'), JSON.stringify({
     name: 'fixture',
     version: packageVersion,
@@ -1623,4 +1681,29 @@ test('refuses a release whose signing certificate is not the published one', asy
     // 所以这里换来的是那条错误，而不是「与已发布签名证书不一致」。
     (error) => /叶证书 SHA-256 与预期签名证书不匹配/.test(error.message),
   )
+})
+
+test('rejects macOS bundles that carry default_app.asar, legacy launch chains, missing release notes, or missing image-upscale assets', async (t) => {
+  const cases = [
+    { name: 'default_app.asar', overrides: { includeDefaultAppFallback: true }, pattern: /默认应用/ },
+    { name: 'legacy launch chain', overrides: { legacyLaunchChain: true }, pattern: /管理员提权启动链/ },
+    { name: 'missing release notes', overrides: { omitReleaseNotes: true }, pattern: /随包更新说明/ },
+    { name: 'stale release notes', overrides: { releaseNotesVersion: '0.0.1' }, pattern: /随包更新说明版本与应用版本/ },
+    { name: 'corrupt upscale model', overrides: { corruptImageUpscaleModel: true }, pattern: /sha256 不一致/ },
+    { name: 'missing upscale runtime', overrides: { omitImageUpscaleRuntime: true }, pattern: /本机放大运行库/ },
+  ]
+  for (const entry of cases) {
+    const fixture = await createInspectableZipFixture(t, entry.overrides)
+    const certificateSha256 = crypto.createHash('sha256').update(fixture.certificate).digest('hex')
+    await assert.rejects(
+      () => verifyZipApplication(fixture.zipPath, 'arm64', {
+        expectedCertificateSha256: certificateSha256,
+        expectedUpdateUrl: 'https://updates.shenfengwl.fun/xingmang-manager/',
+        expectedVersion: '1.2.3',
+        commandRunner: inspectableZipCommandRunner(fixture.sourceApp, fixture.certificate, fixture.infoPlist),
+      }),
+      entry.pattern,
+      entry.name,
+    )
+  }
 })

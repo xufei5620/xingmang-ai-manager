@@ -2376,7 +2376,7 @@ if (!hasSingleInstanceLock) {
     const accountWork = createAccountWorkGate({ assertReady: accounts.assertReady, revision: () => accountService.getSessionRevision!() })
     // 新建画布项目默认放这里（Mac 的访达里叫「文稿」）；读到 Documents 要的系统授权说明在 electron-builder 的 NSDocumentsFolderUsageDescription。
     const defaultCanvasProjectsDirectory = () => path.join(app.getPath('documents'), '星芒画布')
-    const { businesses, ensureBusiness, subscribeCanvasRuns } = createRealmBusinesses({
+    const { businesses, ensureBusiness, subscribeCanvasRuns, flushCanvasRuns } = createRealmBusinesses({
       managerDataDirectory,
       projectRoot: path.join(__dirname, '..'),
       accounts,
@@ -3673,7 +3673,8 @@ if (!hasSingleInstanceLock) {
         // 视频的分镜同理：界面听到同一声「要退出了」就把还没发出去的那一次保存发出来（useVideoStudioLibrary.ts），这里等它写完。
         // 开着手机遥控的跟手机说一句「星芒关了」，最多等 1.5 秒（打磨 B8，比 prepareToQuit 那 2 秒的清理预算短）；will-quit 里的 dispose 来不及等网络。
         // 刚复制的密钥还没到 60 秒也现在清掉：剪贴板要异步读回来比对，will-quit 里来不及。
-        await Promise.all([acceleration?.stopAll(), chatHistoryFlush.request().then(() => Promise.all([chatHistoryStore.idle(), videoStudioProjectStore.idle()])), codexRemote.farewell(), sensitiveClipboard.flush()])
+        // 画布运行进度有 2 秒合并延迟写盘（.unref 定时器），退出前显式刷盘避免丢最后 2 秒进度。
+        await Promise.all([acceleration?.stopAll(), chatHistoryFlush.request().then(() => Promise.all([chatHistoryStore.idle(), videoStudioProjectStore.idle()])), flushCanvasRuns(), codexRemote.farewell(), sensitiveClipboard.flush()])
       },
       flushWindowState: () => windowPreferenceFlushers.get(mainWindow.webContents)?.() ?? Promise.resolve(),
       show: showMainWindow,

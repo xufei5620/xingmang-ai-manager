@@ -734,4 +734,27 @@ describe('CanvasRunStore', () => {
     await expect(reopened.resolveCache(7, 'd'.repeat(64))).resolves.toMatchObject({ nodeKind: 'text-generate', outputText: '生成好的文案' })
     expect(fs.readdirSync(path.join(root, 'user-7')).some((entry) => entry.includes('.corrupt-'))).toBe(false)
   })
+
+  it('throws on transient read locks without backing up or wiping run history', async () => {
+    const { root, store } = fixture()
+    await store.saveRun(7, record('kept'))
+    const reopened = new CanvasRunStore({ rootDirectory: root, assets: { readOwned: async () => { throw new Error('missing') } } })
+    const target = path.join(root, 'user-7', 'canvas-runtime.json')
+    const originalOpen = fs.promises.open.bind(fs.promises)
+    const openSpy = vi.spyOn(fs.promises, 'open').mockImplementation(async (filePath, flags, mode) => {
+      if (String(filePath) === target && flags === 'r') {
+        const error = new Error('resource busy') as NodeJS.ErrnoException
+        error.code = 'EBUSY'
+        throw error
+      }
+      return originalOpen(filePath, flags, mode)
+    })
+    try {
+      await expect(reopened.listRuns(7)).rejects.toMatchObject({ code: 'EBUSY' })
+    } finally {
+      openSpy.mockRestore()
+    }
+    expect(fs.readdirSync(path.join(root, 'user-7')).some((entry) => entry.includes('.corrupt-'))).toBe(false)
+    expect((await reopened.listRuns(7)).map((run) => run.runId)).toEqual(['kept'])
+  })
 })

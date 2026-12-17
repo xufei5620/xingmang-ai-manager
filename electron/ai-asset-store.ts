@@ -9,8 +9,8 @@ import {
   assertNoReparseComponents,
   ensureSafeDataDirectory,
   removeSafeDataFile,
-  writeAtomicSafeBinaryFile,
 } from './safe-local-data'
+import { saveOwnedAssetBytesToPath } from './ai-asset-safe-ops'
 import { sameLocalPathIdentity } from './path-identity'
 import { resolveRelocatedPath } from './relocated-folders'
 import { scopedLocalAssetId } from './content-addressed-asset'
@@ -994,12 +994,10 @@ export class AiAssetStore {
     const target = await this.nativeOperations.selectSavePath(owned.asset.fileName)
     if (!target) return false
     await authorize?.()
-    if (!path.isAbsolute(target) || target.includes('\0')) throw new Error('图片另存地址无效')
-    try {
-      await writeAtomicSafeBinaryFile(target, owned.bytes, '图片另存文件', { mode: SAVED_COPY_FILE_MODE })
-    } catch (error) {
-      throw new Error('图片另存失败，请检查目标目录写入权限', { cause: error })
-    }
+    await saveOwnedAssetBytesToPath(target, owned.bytes, '图片另存文件', SAVED_COPY_FILE_MODE, {
+      invalidPath: '图片另存地址无效',
+      writeFailed: '图片另存失败，请检查目标目录写入权限',
+    })
     return true
   }
 

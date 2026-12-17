@@ -1,7 +1,8 @@
 import path from 'node:path'
 import fs from 'node:fs'
 import { randomBytes as nodeRandomBytes } from 'node:crypto'
-import { assertNoReparseComponents, ensureSafeDataDirectory, removeSafeDataFile, writeAtomicSafeBinaryFile } from './safe-local-data'
+import { assertNoReparseComponents, ensureSafeDataDirectory, removeSafeDataFile } from './safe-local-data'
+import { assertOwnedPlainFilePath, saveOwnedAssetBytesToPath } from './ai-asset-safe-ops'
 import { sameLocalPathIdentity } from './path-identity'
 import { resolveRelocatedPath } from './relocated-folders'
 import { scopedLocalAssetId } from './content-addressed-asset'
@@ -327,16 +328,15 @@ export class AiAudioAssetStore {
     assertUserId(userId)
     assertAssetId(assetId)
     const filePath = await this.locateOwned(userId, assetId)
-    let stats: fs.Stats
-    try {
-      assertNoReparseComponents(path.dirname(filePath), FILE_LABEL)
-      stats = await fs.promises.lstat(filePath)
-    } catch (error) {
-      throw this.missingIfGone(assetId, error)
-    }
-    if (!stats.isFile() || stats.isSymbolicLink() || stats.nlink !== 1) {
-      throw new Error('AI 音频资产必须是单链接普通文件')
-    }
+    await assertOwnedPlainFilePath(
+      filePath,
+      FILE_LABEL,
+      {
+        notSingleLink: 'AI 音频资产必须是单链接普通文件',
+        reparse: 'AI 音频资产不能经过符号链接或目录联接',
+      },
+      (error) => this.missingIfGone(assetId, error),
+    )
     return filePath
   }
 
@@ -433,9 +433,10 @@ export class AiAudioAssetStore {
     const target = await this.nativeOperations.selectSavePath(owned.asset.fileName)
     if (!target) return false
     await authorize?.()
-    if (!path.isAbsolute(target) || target.includes('\0')) throw new Error('音频另存地址无效')
-    await writeAtomicSafeBinaryFile(target, owned.bytes, '音频另存文件', { mode: SAVED_COPY_FILE_MODE })
-      .catch((error: unknown) => { throw new Error('音频另存失败，请检查目标目录写入权限', { cause: error }) })
+    await saveOwnedAssetBytesToPath(target, owned.bytes, '音频另存文件', SAVED_COPY_FILE_MODE, {
+      invalidPath: '音频另存地址无效',
+      writeFailed: '音频另存失败，请检查目标目录写入权限',
+    })
     return true
   }
 

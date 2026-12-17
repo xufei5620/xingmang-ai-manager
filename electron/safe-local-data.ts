@@ -541,9 +541,13 @@ async function replaceSafeDataFile(
   label: string,
   options: SafeAtomicWriteOptions,
 ): Promise<void> {
+  const beforeAttempt = (): void | Promise<void> => {
+    assertSafeDataFile(filePath, label)
+    return options.beforeReplace?.()
+  }
   let lastError: unknown
   try {
-    await renameWithTransientRetry(temporaryPath, filePath, options.beforeReplace)
+    await renameWithTransientRetry(temporaryPath, filePath, beforeAttempt)
     return
   } catch (error) {
     if (!isTransientReplaceError(error)) throw error
@@ -551,7 +555,7 @@ async function replaceSafeDataFile(
   }
   if (options.allowNonAtomicFallback && assertSafeDataFile(filePath, label)) {
     try {
-      await options.beforeReplace?.()
+      await beforeAttempt()
       const before = fs.lstatSync(filePath, { bigint: true })
       if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1n) {
         throw new Error(`${label}替换前文件身份发生变化`)

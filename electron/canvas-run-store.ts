@@ -328,6 +328,10 @@ export class CanvasRunStore {
   private readonly cached = new Map<number, CachedRunState>()
   private readonly deferredWrites = new Map<number, ReturnType<typeof setTimeout>>()
   private readonly idleReleases = new Map<number, ReturnType<typeof setTimeout>>()
+  // Entries that already passed secret/path scanning and have not been replaced;
+  // every saveRun/updateRun clones its record, so modified records are always new
+  // references and get scanned again.
+  private readonly verifiedCleanEntries = new WeakSet<object>()
 
   constructor(options: CanvasRunStoreOptions) {
     this.rootDirectory = path.resolve(options.rootDirectory)
@@ -353,6 +357,7 @@ export class CanvasRunStore {
       const recoveredAt = this.now()
       for (const run of state.runs) {
         if (run.status !== 'running') continue
+        this.verifiedCleanEntries.delete(run)
         run.status = 'interrupted'
         // Nothing waits on these frames any more; the page must not decode them.
         delete run.framePreparations
@@ -522,6 +527,7 @@ export class CanvasRunStore {
       }
       if (cached.candidate && cached.candidates) cached.candidate = cached.candidates[0]
       cached.lastUsedAt = this.now().toISOString()
+      this.verifiedCleanEntries.delete(cached)
       state.cache.splice(index, 1)
       state.cache.unshift(cached)
       await this.writeState(userId, state)
@@ -669,14 +675,60 @@ export class CanvasRunStore {
     let content: string | null
     try {
       content = await readSafeUtf8File(filePath, FILE_LABEL, this.maximumBytes)
-      const state = content === null ? emptyState(userId) : parseState(content, userId)
-      if (content !== null && stateContainsSecretOrPath(stateScanSubject(state))) throw new Error('画布运行记录包含密钥、远程地址或本地路径')
+    } catch (error) {
+      // Only a file larger than our write ceiling is permanently unreadable.
+      // Transient locks (antivirus / indexer EBUSY/EPERM/EACCES) or refused
+      // links must bubble up untouched instead of backing up and wiping history.
+      if (!await this.exceedsFileCeiling(filePath)) throw error
+      await this.backupCorruptState(filePath)
+      return emptyState(userId)
+    }
+    if (content === null) {
+      const state = emptyState(userId)
+      if (identity !== undefined) this.cached.set(userId, { state, identity, dirty: false })
+      return state
+    }
+    try {
+      const state = parseState(content, userId)
+      if (stateContainsSecretOrPath(stateScanSubject(state))) throw new Error('画布运行记录包含密钥、远程地址或本地路径')
+      this.markStateVerifiedClean(state)
       if (identity !== undefined) this.cached.set(userId, { state, identity, dirty: false })
       return state
     } catch {
       await this.backupCorruptState(filePath)
       return emptyState(userId)
     }
+  }
+
+  private async exceedsFileCeiling(filePath: string): Promise<boolean> {
+    try {
+      const stats = await fs.promises.lstat(filePath)
+      return stats.isFile() && !stats.isSymbolicLink() && stats.nlink === 1 && stats.size > this.maximumBytes
+    } catch {
+      return false
+    }
+  }
+
+  private markStateVerifiedClean(state: CanvasRunStateFile): void {
+    for (const run of state.runs) {
+      if (run.status !== 'running') this.verifiedCleanEntries.add(run)
+    }
+    for (const entry of state.cache) this.verifiedCleanEntries.add(entry)
+    for (const asset of state.assets) this.verifiedCleanEntries.add(asset)
+  }
+
+  private assertStateClean(state: CanvasRunStateFile): void {
+    const unchecked: CanvasRunStateFile = {
+      version: state.version,
+      userId: state.userId,
+      runs: state.runs.filter((run) => !this.verifiedCleanEntries.has(run)),
+      cache: state.cache.filter((entry) => !this.verifiedCleanEntries.has(entry)),
+      assets: state.assets.filter((asset) => !this.verifiedCleanEntries.has(asset)),
+    }
+    if (stateContainsSecretOrPath(stateScanSubject(unchecked))) {
+      throw new Error('画布运行记录包含密钥、远程地址或本地路径')
+    }
+    this.markStateVerifiedClean(unchecked)
   }
 
   private async backupCorruptState(filePath: string): Promise<void> {
@@ -706,7 +758,7 @@ export class CanvasRunStore {
       assets: state.assets.slice(0, this.assetRetention),
     }
     const content = serializeStateWithinBudget(normalized, this.maximumBytes)
-    if (stateContainsSecretOrPath(stateScanSubject(normalized))) throw new Error('画布运行记录包含密钥、远程地址或本地路径')
+    this.assertStateClean(normalized)
     await writeAtomicSafeUtf8File(this.filePath(userId), content, FILE_LABEL)
     // What was just written, history evicted for the byte budget included, is
     // exactly what reading the file back would give.

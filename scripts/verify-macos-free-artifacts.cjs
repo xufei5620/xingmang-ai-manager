@@ -23,6 +23,12 @@ const {
   NOTICES_FILE_NAME,
   assertPackagedThirdPartyNotices,
 } = require('./third-party-notices.cjs')
+const {
+  assertNoDefaultAppFallback,
+  inspectPackagedImageUpscale,
+  inspectPackagedLaunchBoundary,
+  inspectPackagedReleaseNotes,
+} = require('./verify-packaged-hardening.cjs')
 
 const runFile = promisify(execFile)
 const APP_IDENTIFIER = 'com.xingmang.ai.manager'
@@ -883,6 +889,11 @@ async function inspectPackagedApplication(
       throw new Error(`packaged package.json version 必须精确匹配预期版本 ${expectedVersion}`)
     }
     if (packagedPackage.xingmangLocalBuild !== false) throw new Error('packaged package.json 必须显式设置 xingmangLocalBuild 为 false')
+    const resourcesDirectory = path.join(appPath, 'Contents', 'Resources')
+    assertNoDefaultAppFallback(resourcesDirectory)
+    inspectPackagedLaunchBoundary(asarPath)
+    const releaseNotes = inspectPackagedReleaseNotes(asarPath)
+    const imageUpscale = inspectPackagedImageUpscale(asarPath)
     const notices = verifyPackagedThirdPartyNotices(appPath, asarPath)
     assertBundleIdentity()
     return {
@@ -892,6 +903,8 @@ async function inspectPackagedApplication(
       fuseCount,
       teamIdentifier,
       thirdPartyNoticeCount: notices.listedCount,
+      releaseNotesCount: releaseNotes.count,
+      imageUpscaleRuntimeFiles: imageUpscale.runtimeFiles,
       entitlementKeys: mainEntitlements,
       helperEntitlements,
       ...requirement,

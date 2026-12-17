@@ -499,4 +499,28 @@ describe('renames that wait out a transient lock', () => {
     expect(thrown).toBe(errors[4])
     expect(fs.readFileSync(target, 'utf8')).toBe('old')
   })
+
+  it('re-checks target safety before retrying writeAtomicSafeUtf8File even without beforeReplace', async () => {
+    const dir = temporaryDirectory()
+    const target = path.join(dir, 'state.json')
+    const extraLink = path.join(dir, 'extra-link.json')
+    fs.writeFileSync(target, '{"ok":1}', 'utf8')
+    const originalRename = fs.promises.rename.bind(fs.promises)
+    let firstAttempt = true
+    const renameSpy = vi.spyOn(fs.promises, 'rename').mockImplementation(async (from, to) => {
+      if (firstAttempt) {
+        firstAttempt = false
+        fs.linkSync(target, extraLink)
+        throw lockedRenameError('EBUSY')
+      }
+      return originalRename(from, to)
+    })
+    try {
+      await expect(writeAtomicSafeUtf8File(target, '{"ok":2}', '测试状态')).rejects.toThrow(/单链接普通文件/)
+      expect(renameSpy).toHaveBeenCalledTimes(1)
+      expect(fs.readFileSync(target, 'utf8')).toBe('{"ok":1}')
+    } finally {
+      renameSpy.mockRestore()
+    }
+  })
 })
