@@ -941,3 +941,19 @@ export class AppSettingsStore {
     return normalizeAppSettings(this.filePath, this.homeDirectory)
   }
 }
+
+const sharedAppSettingsStores = new Map<string, AppSettingsStore>()
+
+/** Returns one process-wide AppSettingsStore per normalized settings path so main and platform layers share a single instance. */
+export function getSharedAppSettingsStore(filePath: string, homeDirectory = os.homedir()): AppSettingsStore {
+  const normalized = path.resolve(filePath)
+  const key = process.platform === 'win32' || process.platform === 'darwin'
+    ? `${normalized.toLowerCase()}\0${path.resolve(homeDirectory).toLowerCase()}`
+    : `${normalized}\0${path.resolve(homeDirectory)}`
+  let store = sharedAppSettingsStores.get(key)
+  if (!store) {
+    store = new AppSettingsStore(filePath, homeDirectory)
+    sharedAppSettingsStores.set(key, store)
+  }
+  return store
+}

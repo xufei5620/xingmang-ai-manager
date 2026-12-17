@@ -416,6 +416,53 @@ describe('codex rollout watcher', () => {
     expect(run.scheduled).toEqual([])
   })
 
+  it('backs off and degrades to polling after repeated persistent watch errors', () => {
+    const root = temporaryDirectory()
+    const sessionsDirectory = path.join(root, 'sessions')
+    fs.mkdirSync(sessionsDirectory, { recursive: true })
+    const scheduled: Array<{ callback: () => void; delayMs: number }> = []
+    const logs: string[] = []
+    const watcher = createCodexRolloutWatcher({
+      sessionsDirectory,
+      onPayloadTooLarge: () => undefined,
+      log: (_level, event) => { logs.push(event) },
+      watch() {
+        const error = Object.assign(new Error('permission denied'), { code: 'EACCES' })
+        throw error
+      },
+      schedule(callback, delayMs) {
+        const entry = { callback, delayMs }
+        scheduled.push(entry)
+        return () => {
+          const index = scheduled.indexOf(entry)
+          if (index >= 0) scheduled.splice(index, 1)
+        }
+      },
+    })
+    watcher.start()
+    expect(logs).toEqual(['codex-payload.watch-retry'])
+    expect(scheduled.map((s) => s.delayMs)).toContain(60_000)
+
+    const fire = (delayMs: number) => {
+      const idx = scheduled.findIndex((s) => s.delayMs === delayMs)
+      expect(idx).toBeGreaterThanOrEqual(0)
+      const [entry] = scheduled.splice(idx, 1)
+      entry.callback()
+    }
+    fire(60_000)
+    expect(scheduled.map((s) => s.delayMs)).toContain(300_000)
+    fire(300_000)
+    expect(scheduled.map((s) => s.delayMs)).toContain(900_000)
+    fire(900_000)
+    expect(logs).toEqual([
+      'codex-payload.watch-retry',
+      'codex-payload.watch-retry',
+      'codex-payload.watch-retry',
+      'codex-payload.watch-degraded',
+    ])
+    watcher.dispose()
+  })
+
   it('picks up a refusal written just before the watch started, once', async () => {
     const run = watcherHarness()
     writeRollout(run.filePath(sessionA), `${otherLine()}\n${turnFailedLine(lineOneUrl)}\n`, now - minuteMs)

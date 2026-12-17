@@ -606,6 +606,20 @@ describe('development acceleration worker host', () => {
     expect(vi.getTimerCount()).toBe(0)
   })
 
+  it('disconnects without hanging indefinitely when dispose is called while init never settles', async () => {
+    const worker = new FakeWorker()
+    worker.autoInit = false
+    const { host } = setup(worker)
+    const pending = host.getAccelerationState('xm-account:1')
+    const settled = expect(pending).rejects.toThrow()
+    const disposal = host.dispose()
+    await vi.advanceTimersByTimeAsync(1_500)
+    await disposal
+    expect(worker.disconnect).toHaveBeenCalledOnce()
+    worker.emit('disconnect')
+    await settled
+  })
+
   it('disconnects after a failed dispose response to trigger independent worker recovery retries', async () => {
     const { worker, host } = setup()
     const initial = host.getAccelerationState('xm-account:1')

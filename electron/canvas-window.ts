@@ -1800,7 +1800,9 @@ export function createCanvasWindowController(
     try {
       for (const entry of pending.parsed.assets) {
         assertCanvasUserUnchanged(userId)
-        const asset = await imageStore.storeBase64(userId, `data:${entry.mimeType};base64,${entry.bytes.toString('base64')}`)
+        const asset = typeof imageStore.storeLocalBytes === 'function'
+          ? await imageStore.storeLocalBytes(userId, entry.bytes)
+          : await imageStore.storeBase64(userId, `data:${entry.mimeType};base64,${entry.bytes.toString('base64')}`)
         imported.push(asset.assetId)
         await media.setSource(userId, asset.assetId, 'imported').catch((error) => {
           options.runtimeLog.log('warn', 'canvas', 'asset.source.persist.failed', '项目素材已导入，但来源信息保存失败', {
@@ -1844,7 +1846,9 @@ export function createCanvasWindowController(
       context = projectAssets.forNewWorkspace(directory)
       for (const entry of pending.parsed.assets) {
         assertCanvasUserUnchanged(userId)
-        const asset = await context.images.storeBase64(userId, `data:${entry.mimeType};base64,${entry.bytes.toString('base64')}`)
+        const asset = typeof context.images.storeLocalBytes === 'function'
+          ? await context.images.storeLocalBytes(userId, entry.bytes)
+          : await context.images.storeBase64(userId, `data:${entry.mimeType};base64,${entry.bytes.toString('base64')}`)
         imported.push(asset.assetId)
         await context.media.setSource(userId, asset.assetId, 'imported').catch((error) => {
           options.runtimeLog.log('warn', 'canvas', 'asset.source.persist.failed', '项目素材已导入，但来源信息保存失败', {

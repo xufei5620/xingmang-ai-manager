@@ -10,7 +10,7 @@ import {
   ensureSafeDataDirectory,
   removeSafeDataFile,
 } from './safe-local-data'
-import { saveOwnedAssetBytesToPath } from './ai-asset-safe-ops'
+import { assertOwnedPlainFilePath, saveOwnedAssetBytesToPath } from './ai-asset-safe-ops'
 import { sameLocalPathIdentity } from './path-identity'
 import { resolveRelocatedPath } from './relocated-folders'
 import { scopedLocalAssetId } from './content-addressed-asset'
@@ -825,6 +825,61 @@ export class AiAssetStore {
     return this.persist(userId, bytes, null, undefined, scopedLocalAssetId(this.outputRoot, userId, bytes))
   }
 
+  /**
+   * Verifies ownership, reparse/single-link invariants and image header without
+   * buffering a full 64 MB image into RAM when metadata or existence suffices.
+   */
+  async readOwnedMetadata(userId: number, assetId: string): Promise<AiStoredAsset> {
+    const record = await this.resolveOwned(userId, assetId)
+    const stats = await assertOwnedPlainFilePath(
+      record.filePath,
+      FILE_LABEL,
+      {
+        notSingleLink: 'AI 图片资产必须是单链接普通文件',
+        reparse: 'AI 图片资产不能经过符号链接或目录联接',
+      },
+      (error) => {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+          this.forgetOwned(assetId)
+          return new Error(MISSING_ASSET_MESSAGE)
+        }
+        return error
+      },
+    )
+    if (stats.size < 1 || stats.size > this.maximumImageBytes) {
+      throw new Error('AI 图片资产大小超出安全范围')
+    }
+    if (record.asset.width && record.asset.height) {
+      return { ...record.asset }
+    }
+    const prefixLength = Math.min(64 * 1024, stats.size)
+    const handle = await fs.promises.open(record.filePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0))
+    let prefix: Buffer
+    try {
+      prefix = Buffer.alloc(prefixLength)
+      let filled = 0
+      while (filled < prefixLength) {
+        const { bytesRead } = await handle.read(prefix, filled, prefixLength - filled, filled)
+        if (bytesRead === 0) break
+        filled += bytesRead
+      }
+      prefix = prefix.subarray(0, filled)
+    } finally {
+      await handle.close()
+    }
+    const inspection = inspectAiImage(prefix, record.asset.mimeType)
+    const updated: AiStoredAsset = {
+      ...record.asset,
+      mimeType: inspection.mimeType,
+      ...(inspection.width ? { width: inspection.width } : {}),
+      ...(inspection.height ? { height: inspection.height } : {}),
+    }
+    if (inspection.width && inspection.height) {
+      this.cacheRecord(assetId, { ...record, asset: updated })
+    }
+    return updated
+  }
+
   async readOwned(userId: number, assetId: string): Promise<AiOwnedAssetRead> {
     const record = await this.resolveOwned(userId, assetId)
     const bytes = await this.readRecordedFile(assetId, record.filePath)
@@ -975,7 +1030,7 @@ export class AiAssetStore {
 
   async removeOwned(userId: number, assetId: string): Promise<void> {
     const record = await this.resolveOwned(userId, assetId)
-    await readBoundedOwnedFile(record.filePath, this.maximumImageBytes)
+    await this.readOwnedMetadata(userId, assetId)
     await removeSafeDataFile(record.filePath, FILE_LABEL)
     if (this.records.get(assetId) === record) this.records.delete(assetId)
     this.locator.forget(assetId)
@@ -1004,7 +1059,7 @@ export class AiAssetStore {
   async revealInFolder(userId: number, assetId: string, authorize?: () => void | Promise<void>): Promise<void> {
     if (!this.nativeOperations.revealInFolder) throw new Error('当前环境不支持在文件夹中定位')
     const record = await this.resolveOwned(userId, assetId)
-    await readBoundedOwnedFile(record.filePath, this.maximumImageBytes)
+    await this.readOwnedMetadata(userId, assetId)
     await authorize?.()
     await this.nativeOperations.revealInFolder(record.filePath)
   }

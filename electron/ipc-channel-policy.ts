@@ -75,6 +75,7 @@ export const ipcChannelPolicies: Readonly<Record<IpcInvokeChannel, IpcChannelPol
   'antigravity:inspect': { label: 'Antigravity 检测', log: 'quiet-success', account: 'scoped' },
   // 同外部客户端安装：下载要好几分钟，不占着账号工作；装好以后签密钥那一步按那时的账号核对（resolveAntigravityManagedKey）。
   'antigravity:install': { label: 'Antigravity 安装', log: 'normal', account: 'none' },
+  'antigravity:cancel-install': { label: 'Antigravity 安装取消', log: 'normal', account: 'none' },
   'antigravity:open-desktop': { label: 'Antigravity 桌面端打开', log: 'normal', account: 'scoped-queued' },
   'antigravity:open-cli': { label: 'Antigravity 命令行打开', log: 'normal', account: 'scoped-queued' },
   // 同 Claude Desktop 卡上的切换（external-clients:switch-source）：改用当前账号要签密钥，跑完时账号换了就作废。

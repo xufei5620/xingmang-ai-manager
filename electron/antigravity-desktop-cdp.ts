@@ -338,6 +338,8 @@ export interface AntigravityDesktopChineseOptions {
   createWebSocket?(url: string): AntigravityCdpSocket
   delay?(milliseconds: number): Promise<void>
   now?(): number
+  /** 可选：检查刚启动的进程是否仍在运行；若已退出（例如转交焦点给已有实例后退出），立刻结束端口轮询。 */
+  isProcessAlive?(): boolean
   /** 只给测试换掉：哪些页面放脚本（测试页不是 Antigravity 的地址）。缺省 isAntigravityInterfacePage。 */
   acceptsPage?(info: AntigravityCdpTargetInfo): boolean
 }
@@ -378,7 +380,10 @@ function defaultWebSocket(url: string): AntigravityCdpSocket {
 }
 
 function defaultDelay(milliseconds: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, milliseconds))
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, milliseconds)
+    timer.unref?.()
+  })
 }
 
 function messageText(data: unknown): string | null {
@@ -416,6 +421,7 @@ function waitForOpen(socket: AntigravityCdpSocket): Promise<void> {
       cleanup()
       reject(new Error('调试连接超时'))
     }, socketOpenTimeoutMs)
+    timer.unref?.()
     function cleanup(): void {
       clearTimeout(timer)
       socket.removeEventListener('open', onOpen)
@@ -483,6 +489,7 @@ function connectCdp(
           pending.delete(id)
           reject(new Error(`调试命令 ${method} 超时`))
         }, commandTimeoutMs)
+        timer.unref?.()
         pending.set(id, { resolve, reject, timer })
         try {
           socket.send(JSON.stringify(sessionId ? { id, method, params, sessionId } : { id, method, params }))
@@ -552,6 +559,9 @@ export function watchAntigravityDesktopChinese(options: AntigravityDesktopChines
     const deadline = now() + portDeadlineMs
     let failedLookups = 0
     while (!stopped) {
+      if (options.isProcessAlive && !options.isProcessAlive()) {
+        return { status: 'skipped', reason: 'not-ready' }
+      }
       let listeners: AntigravityDebugPortListener[] | null = null
       try {
         // 没人在听就是还没开（同 resolveListeners 答空），不必去问是谁。

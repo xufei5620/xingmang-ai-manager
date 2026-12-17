@@ -243,8 +243,11 @@ function tagFacets(rows: readonly AiMediaAssetRow[]): AiMediaAssetFacets['tags']
 
 export function createAiMediaAssetService(options: {
   images: Pick<AiAssetStore, 'readOwned' | 'listOwnedIndex' | 'copy' | 'saveAs' | 'contextMenu' | 'resolveOwnedFilePath' | 'forgetOwned'>
+    & Partial<Pick<AiAssetStore, 'readOwnedMetadata'>>
   videos: Pick<AiVideoAssetStore, 'readOwned' | 'listOwnedIndex' | 'saveAs' | 'contextMenu' | 'resolveOwnedFilePath'>
+    & Partial<Pick<AiVideoAssetStore, 'readOwnedMetadata'>>
   audios?: Pick<AiAudioAssetStore, 'readOwned' | 'listOwnedIndex' | 'saveAs' | 'contextMenu' | 'resolveOwnedFilePath'>
+    & Partial<Pick<AiAudioAssetStore, 'readOwnedMetadata'>>
   metadata: Pick<AiAssetMetadataStore, 'getAll' | 'rename' | 'updatePreferences' | 'markUsed' | 'setSource' | 'softDelete' | 'restore' | 'forget'>
   /**
    * Hands the file to the OS recycle bin. Injected so tests never delete
@@ -282,6 +285,41 @@ export function createAiMediaAssetService(options: {
   function searchOrder(hinted: AiMediaAssetKind | undefined): AiMediaAssetKind[] {
     // Images, then video, then audio, as always; a hinted store just goes first.
     return hinted ? [hinted, ...SEARCH_ORDER.filter((kind) => kind !== hinted)] : [...SEARCH_ORDER]
+  }
+
+  async function probeKindMeta(userId: number, assetId: string, kind: AiMediaAssetKind): Promise<void> {
+    if (kind === 'image') {
+      if (typeof options.images.readOwnedMetadata === 'function') await options.images.readOwnedMetadata(userId, assetId)
+      else await options.images.readOwned(userId, assetId)
+      return
+    }
+    if (kind === 'video') {
+      if (typeof options.videos.readOwnedMetadata === 'function') await options.videos.readOwnedMetadata(userId, assetId)
+      else await options.videos.readOwned(userId, assetId)
+      return
+    }
+    if (!options.audios) throw new Error('音频素材能力不可用')
+    if (typeof options.audios.readOwnedMetadata === 'function') await options.audios.readOwnedMetadata(userId, assetId)
+    else await options.audios.readOwned(userId, assetId)
+  }
+
+  async function probeAnyKind(userId: number, assetId: string): Promise<AiMediaAssetKind> {
+    const hinted = kindHints.get(kindHintKey(userId, assetId))
+    const failures: unknown[] = []
+    for (const kind of searchOrder(hinted)) {
+      if (kind === 'audio' && !options.audios) continue
+      try {
+        await probeKindMeta(userId, assetId, kind)
+        rememberKind(userId, assetId, kind)
+        return kind
+      } catch (error) {
+        failures.push(error)
+      }
+    }
+    const found = failures.find((error) => !(error instanceof Error && resolveMissingAiAssetMessage(error.message)))
+    if (found !== undefined) throw found
+    if (hinted) throw new Error(missingAiAssetMessages[hinted])
+    throw new Error('AI 素材不存在或无权访问')
   }
 
   async function readAnyKind(userId: number, assetId: string): Promise<{ kind: AiMediaAssetKind; owned: AiMediaOwnedRead }> {
@@ -491,13 +529,19 @@ export function createAiMediaAssetService(options: {
         // megabytes of full resolution bitmaps for previews a few hundred
         // pixels wide.
         if (row.entry.mediaType === 'image') {
-          const { asset } = await options.images.readOwned(userId, row.entry.assetId)
+          const asset = typeof options.images.readOwnedMetadata === 'function'
+            ? await options.images.readOwnedMetadata(userId, row.entry.assetId)
+            : (await options.images.readOwned(userId, row.entry.assetId)).asset
           items.push({ ...asset, createdAt: row.entry.createdAt, mediaType: 'image', thumbnailUrl: assetThumbnailUrl(row.entry.assetId, 'image'), ...organization })
         } else if (row.entry.mediaType === 'video') {
-          const { asset } = await options.videos.readOwned(userId, row.entry.assetId)
+          const asset = typeof options.videos.readOwnedMetadata === 'function'
+            ? await options.videos.readOwnedMetadata(userId, row.entry.assetId)
+            : (await options.videos.readOwned(userId, row.entry.assetId)).asset
           items.push({ ...asset, createdAt: row.entry.createdAt, mediaType: 'video', thumbnailUrl: assetThumbnailUrl(row.entry.assetId, 'video'), ...organization })
         } else if (options.audios) {
-          const { asset } = await options.audios.readOwned(userId, row.entry.assetId)
+          const asset = typeof options.audios.readOwnedMetadata === 'function'
+            ? await options.audios.readOwnedMetadata(userId, row.entry.assetId)
+            : (await options.audios.readOwned(userId, row.entry.assetId)).asset
           items.push({ ...asset, createdAt: row.entry.createdAt, mediaType: 'audio', thumbnailUrl: asset.localUrl, ...organization })
         }
       } catch {
@@ -508,7 +552,7 @@ export function createAiMediaAssetService(options: {
   }
 
   async function assetKind(userId: number, assetId: string): Promise<AiMediaAssetKind> {
-    return (await readAnyKind(userId, assetId)).kind
+    return probeAnyKind(userId, assetId)
   }
 
   async function copy(userId: number, assetId: string, authorize?: () => void | Promise<void>): Promise<void> {

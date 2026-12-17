@@ -114,4 +114,24 @@ describe('isolated platform-settings.json', () => {
       expect(fs.readFileSync(file, 'utf8')).toBe(content)
     }
   })
+
+  it('returns cached snapshots when file identity is unchanged and refreshes on external write', async () => {
+    const file = target()
+    const store = new PlatformSettingsStore(file, 'dark')
+    await store.update({ themePreference: 'light' })
+    const first = store.read()
+    const second = store.read()
+    expect(second).toEqual(first)
+    expect(second).not.toBe(first)
+    fs.writeFileSync(
+      file,
+      JSON.stringify({ version: 1, themePreference: 'system', highContrast: true }),
+      'utf8',
+    )
+    expect(store.read()).toEqual({
+      version: 1,
+      themePreference: 'system',
+      highContrast: true,
+    })
+  })
 })

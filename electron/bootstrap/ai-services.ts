@@ -21,7 +21,7 @@ import { createAccountWorksTransfer } from '../data-transfer-works'
 import { createCanvasProjectsMigration } from '../data-transfer-canvas'
 import { chooseAiOutputRoot, migrateLegacyAiOutput, resolveLegacyAiOutputRoot } from '../ai-output-location'
 import { AiUnsavedImageStash, unsavedImageLogEntry, type AiUnsavedImagePlace } from '../ai-unsaved-image-stash'
-import { AiVideoAssetStore } from '../ai-video-asset-store'
+import { AiVideoAssetStore, type AiStoredVideoAsset } from '../ai-video-asset-store'
 import { createAiVideoService, type AiVideoAssetWriter } from '../ai-video-service'
 import { AiVideoTaskStore } from '../ai-video-task-store'
 import { assetThumbnailMaxEdge, assetThumbnailSize } from '../asset-thumbnail'
@@ -69,27 +69,42 @@ import { assetMenuFailureDialog, type AssetMenuMediaType } from '../window-prese
  */
 export function createGlobalVideoAssetWriter(options: {
   images: Pick<AiAssetStore, 'assertWritable'>
-  videos: Pick<AiVideoAssetStore, 'storeMp4'>
+  videos: Pick<AiVideoAssetStore, 'storeMp4'> & Partial<Pick<AiVideoAssetStore, 'beginMp4Write'>>
   media: Pick<AiMediaAssetService, 'setSource'>
   references: Pick<CanvasProjectAssetManager, 'readImageDataUri' | 'readMediaOwned'>
   log: Pick<RuntimeLogStore, 'log'>
   onChanged?: (event: AiAssetsChangedEvent) => void
 }): AiVideoAssetWriter {
+  async function finalizeStoredVideo(userId: number, asset: AiStoredVideoAsset, prompt?: string): Promise<AiStoredVideoAsset> {
+    // 来源只影响作品库里的筛选和提示词显示；片段已经存下了，记不上也不该让这次出片算失败。
+    const persistSource = options.onChanged
+      ? options.media.setSource(userId, asset.assetId, 'generated', prompt, { notify: false })
+      : options.media.setSource(userId, asset.assetId, 'generated', prompt)
+    await persistSource.catch((error: unknown) => options.log.log(
+      'warn', 'ai-chat', 'asset.source.persist.failed', '生成素材已保存，但来源信息保存失败',
+      { userId, assetId: asset.assetId, source: 'generated', reason: error instanceof Error ? error.message : String(error) },
+    ))
+    options.onChanged?.({ mediaType: 'video', reason: 'created', assetId: asset.assetId })
+    return asset
+  }
   return {
     assertWritable: (userId) => options.images.assertWritable(userId),
     async storeMp4(userId, bytes, metadata) {
       const asset = await options.videos.storeMp4(userId, bytes, { taskId: metadata.taskId })
-      // 来源只影响作品库里的筛选和提示词显示；片段已经存下了，记不上也不该让这次出片算失败。
-      const persistSource = options.onChanged
-        ? options.media.setSource(userId, asset.assetId, 'generated', metadata.prompt, { notify: false })
-        : options.media.setSource(userId, asset.assetId, 'generated', metadata.prompt)
-      await persistSource.catch((error: unknown) => options.log.log(
-        'warn', 'ai-chat', 'asset.source.persist.failed', '生成素材已保存，但来源信息保存失败',
-        { userId, assetId: asset.assetId, source: 'generated', reason: error instanceof Error ? error.message : String(error) },
-      ))
-      options.onChanged?.({ mediaType: 'video', reason: 'created', assetId: asset.assetId })
-      return asset
+      return finalizeStoredVideo(userId, asset, metadata.prompt)
     },
+    ...(options.videos.beginMp4Write ? {
+      async beginMp4Write(userId: number, metadata: { taskId: string; projectId?: string; prompt?: string }) {
+        const session = await options.videos.beginMp4Write!(userId, { taskId: metadata.taskId })
+        return {
+          ...session,
+          async finish() {
+            const asset = await session.finish()
+            return finalizeStoredVideo(userId, asset, metadata.prompt)
+          },
+        }
+      },
+    } : {}),
     readImageDataUri: (userId, assetId) => options.references.readImageDataUri(userId, assetId),
     readOwned: (userId, assetId, kind) => options.references.readMediaOwned(userId, assetId, kind),
   }
@@ -156,6 +171,9 @@ export interface RealmBusinessesOptions {
   accounts: Pick<RealmAccountService, 'client' | 'getSiteId' | 'assertReady'>
   /** 主窗口建得比这里晚，用到时再取。 */
   mainWindow: () => BrowserWindow | null
+  /** 统一经主窗口事件门发送（含托盘释放态与可信 URL 校验）。 */
+  sendAccountUsageChanged?: (event: Parameters<NonNullable<Parameters<typeof createAccountUsageTracker>[0]['emit']>>[0]) => void
+  isTrustedSenderUrl?: (url: string) => boolean
   credentialPersistence: CredentialPersistence
   systemService: Pick<SystemService, 'fetchAvailableModels'>
   readAccountGroupHints: () => Promise<AccountGroupHints | null>
@@ -211,6 +229,10 @@ export function createRealmBusinesses(options: RealmBusinessesOptions) {
       }),
       assertReady: accounts.assertReady,
       emit: (event) => {
+        if (options.sendAccountUsageChanged) {
+          options.sendAccountUsageChanged(event)
+          return
+        }
         const managedMainWindow = mainWindow()
         if (!managedMainWindow || managedMainWindow.isDestroyed()) return
         if (managedMainWindow.webContents.isDestroyed()) return
@@ -580,10 +602,12 @@ export function createRealmBusinesses(options: RealmBusinessesOptions) {
         // 生成了、扣了费、没下下来：告诉点停止的那个页面，那条回复下面放「重新下载」（C4-28）。页面关了就算了，链接照样记着。
         const notice = buildImageDownloadHeldNotice(outcome)
         if (!notice) return
-        BrowserWindow.getAllWindows()
+        const target = BrowserWindow.getAllWindows()
           .map((window) => window.webContents)
           .find((contents) => contents.id === notice.senderId && !contents.isDestroyed())
-          ?.send(ipcEventChannels.onAiChatStream, notice.event)
+        if (!target) return
+        if (options.isTrustedSenderUrl && !options.isTrustedSenderUrl(target.getURL())) return
+        target.send(ipcEventChannels.onAiChatStream, notice.event)
       },
       onRemoteDownloadFailed: (entry) => runtimeLog.log('warn', 'chat', 'image.download.failed', '图片已生成但下载失败', entry),
       // Gemini 带参考图走对话接口，作品库里 4K 的成图也会拿来当参考图，先缩到对话附图那个标准再发。
@@ -659,6 +683,7 @@ export function createRealmBusinesses(options: RealmBusinessesOptions) {
         prepareProject: (userId, projectId) => canvasProjectAssets.prepareProject(userId, projectId),
         assertWritable: (userId, projectId) => canvasProjectAssets.assertWritable(userId, projectId),
         storeMp4: (userId, bytes, metadata) => canvasProjectAssets.storeMp4(userId, bytes, metadata),
+        beginMp4Write: (userId, metadata) => canvasProjectAssets.beginMp4Write(userId, metadata),
         readImageDataUri: (userId, assetId, projectId) => canvasProjectAssets.readImageDataUri(userId, assetId, projectId),
         readOwned: (userId, assetId, kind, projectId) => canvasProjectAssets.readMediaOwned(userId, assetId, kind, projectId),
       },

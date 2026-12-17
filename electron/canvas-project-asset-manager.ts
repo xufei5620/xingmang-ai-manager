@@ -258,6 +258,23 @@ export class CanvasProjectAssetManager {
     return asset
   }
 
+  async beginMp4Write(userId: number, metadata: { taskId: string; projectId?: string; prompt?: string }) {
+    const projectId = this.requiredMetadataProjectId(metadata)
+    const context = await this.forProject(userId, projectId)
+    const session = await context.videos.beginMp4Write(userId, { taskId: metadata.taskId })
+    return {
+      ...session,
+      finish: async () => {
+        const asset = await session.finish()
+        await this.markGenerated(context, userId, asset.assetId, metadata.prompt)
+        this.libraryFolderSnapshots.delete(`${userId}:${projectId}`)
+        this.remember(userId, 'video', asset.assetId, projectId, context)
+        this.emitAssetChanged({ mediaType: 'video', reason: 'created', assetId: asset.assetId })
+        return asset
+      },
+    }
+  }
+
   async readImageDataUri(userId: number, assetId: string, projectId?: string): Promise<string> {
     const owned = await this.readImageOwned(userId, assetId, projectId)
     if (owned.bytes.byteLength > 8 * 1024 * 1024) throw new Error('视频参考图片超过 8 MB 安全上限，请压缩后重试')

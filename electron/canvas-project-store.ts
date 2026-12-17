@@ -760,18 +760,24 @@ export class CanvasProjectStore {
   async findAssetReferences(userId: number, assetId: string): Promise<CanvasProjectAssetReference[]> {
     safeUserId(userId)
     if (!assetIdPattern.test(assetId)) throw new Error('画布资产标识格式错误')
-    const references: CanvasProjectAssetReference[] = []
-    for (const project of await this.list(userId)) {
-      const stored = await this.readProject(userId, project.id)
+    const found = await this.readEach(userId, (stored) => {
       const nodeIds = findCanvasWorkflowAssetReferenceNodeIds(stored.workflow, assetId)
-      if (nodeIds.length > 0) references.push({
-        projectId: stored.id,
-        projectName: String(stored.workflow.name),
-        nodeIds,
-        archived: Boolean(stored.archivedAt),
-      })
-    }
-    return references
+      if (nodeIds.length === 0) return null
+      return {
+        lastOpenedAt: stored.lastOpenedAt,
+        updatedAt: stored.updatedAt,
+        reference: {
+          projectId: stored.id,
+          projectName: String(stored.workflow.name),
+          nodeIds,
+          archived: Boolean(stored.archivedAt),
+        } satisfies CanvasProjectAssetReference,
+      }
+    })
+    return found
+      .filter((entry): entry is NonNullable<typeof entry> => entry !== null)
+      .sort((left, right) => right.lastOpenedAt.localeCompare(left.lastOpenedAt) || right.updatedAt.localeCompare(left.updatedAt))
+      .map((entry) => entry.reference)
   }
 
   async getWorkspaceDirectory(userId: number, projectId: string): Promise<string | null> {

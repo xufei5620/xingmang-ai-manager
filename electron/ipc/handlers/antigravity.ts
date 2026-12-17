@@ -70,6 +70,10 @@ export function registerAntigravityHandlers(ctx: IpcHandlerContext, workspaceGua
     })
   })
 
+  registerTrustedHandler('antigravity:cancel-install', (_event, target: unknown) => (
+    antigravity().cancelInstall(parseAntigravityTarget(target))
+  ))
+
   registerTrustedHandler('antigravity:open-desktop', () => forClickedAccount(async (accountWork) => (
     runWhenOn(options.remoteFeatures, 'launch:antigravityDesktop', toolLaunchOffMessage(antigravityNames.desktop), () => antigravity().openDesktop(resolveKey, accountWork))
   )))

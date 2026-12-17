@@ -1315,6 +1315,8 @@ export interface XingmangInvokeContract {
   inspectAntigravity: IpcInvokeDefinition<'antigravity:inspect', [], AntigravityStatus>
   /** 一键装命令行或桌面端，装好接着按需签密钥写设置；进度走 antigravity:install-progress。 */
   installAntigravity: IpcInvokeDefinition<'antigravity:install', [target: AntigravityTarget], AntigravityInstallResult>
+  /** 中止正在进行的 Antigravity 安装。 */
+  cancelAntigravityInstall: IpcInvokeDefinition<'antigravity:cancel-install', [target: AntigravityTarget], InstallCancelResult>
   /** 写好设置再打开桌面端；开着的那一份拿不到这次的设置时不打开，回 closeFirst 请客户先关掉。 */
   openAntigravityDesktop: IpcInvokeDefinition<'antigravity:open-desktop', [], AntigravityDesktopLaunchResult>
   /** 写好设置，在选的文件夹里开一个终端跑 agy；workspace 缺省用记住的那个工作目录。 */
@@ -2113,6 +2115,7 @@ export const ipcInvokeChannels = {
   launchExternalClient: 'external-clients:launch',
   inspectAntigravity: 'antigravity:inspect',
   installAntigravity: 'antigravity:install',
+  cancelAntigravityInstall: 'antigravity:cancel-install',
   openAntigravityDesktop: 'antigravity:open-desktop',
   openAntigravityCli: 'antigravity:open-cli',
   switchAntigravitySource: 'antigravity:switch-source',

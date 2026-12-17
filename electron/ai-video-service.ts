@@ -10,10 +10,11 @@ import {
 import { createHash } from 'node:crypto'
 import { lookup as nodeLookup } from 'node:dns/promises'
 import { BlockList, isIP } from 'node:net'
+import { mapWithConcurrency } from './async-map'
 import { isPublicAiAssetAddress } from './ai-asset-store'
 import { raceAbort, readBoundedResponseBytes, type ResponseBodyGuard } from './bounded-response'
 import type { ChatCredentialCoordinator } from './chat-credential-coordinator'
-import type { AiStoredVideoAsset } from './ai-video-asset-store'
+import type { AiStoredVideoAsset, AiVideoComposedWriteSession } from './ai-video-asset-store'
 import { AI_VIDEO_TASK_VERSION, normalizeAiVideoTaskPrompt } from './ai-video-task-store'
 import type { AiVideoTaskStore, FinishedAiVideoAsset, StoredAiVideoTask } from './ai-video-task-store'
 import { observeAiOperation, type AiOperationStartedObserver } from './ai-operation-lifecycle'
@@ -88,6 +89,8 @@ export interface AiVideoAssetWriter {
    */
   assertWritable?(userId: number, projectId?: string): Promise<void>
   storeMp4(userId: number, bytes: Buffer, metadata: { taskId: string; projectId?: string; prompt?: string }): Promise<AiStoredVideoAsset>
+  /** Optional streaming writer that writes MP4 chunks directly to disk without buffering up to 512 MB in memory. */
+  beginMp4Write?(userId: number, metadata: { taskId: string; projectId?: string; prompt?: string }): Promise<AiVideoComposedWriteSession>
   readImageDataUri(userId: number, assetId: string, projectId?: string): Promise<string>
   readOwned?(
     userId: number,
@@ -703,6 +706,122 @@ export function createAiVideoService(options: {
         return fetchVerified(relayContentUrl, false)
       }
     }
+    async function fetchAndStoreStream(downloadUrl: URL, signed: boolean, beginMp4Write: NonNullable<AiVideoAssetWriter['beginMp4Write']>): Promise<AiStoredVideoAsset> {
+      const metadata = {
+        taskId: task.taskId,
+        ...(task.projectId ? { projectId: task.projectId } : {}),
+        ...(task.prompt ? { prompt: task.prompt } : {}),
+      }
+      if (descriptor.contentType) {
+        const expectedType = descriptor.contentType.split(';', 1)[0].trim().toLowerCase()
+        if (expectedType !== 'video/mp4' && expectedType !== 'application/octet-stream') throw new Error('视频文件类型不受支持')
+      }
+      if (descriptor.sizeBytes !== undefined && (!Number.isSafeInteger(descriptor.sizeBytes) || descriptor.sizeBytes < 1)) {
+        throw new Error('视频文件大小校验失败')
+      }
+      if (descriptor.sha256 !== undefined && !/^[a-f0-9]{64}$/i.test(descriptor.sha256)) {
+        throw new Error('视频文件完整性校验失败')
+      }
+      const sessionBox: { current: AiVideoComposedWriteSession | null } = { current: null }
+      try {
+        const result = await fetchAndRead(downloadUrl, {
+          method: 'GET',
+          headers: {
+            Accept: 'video/mp4',
+            ...(signed ? {} : { Authorization: `Bearer ${apiKey}` }),
+          },
+        }, signal, async (response, guard) => {
+          if (!response.ok) {
+            const payload = await responseJson(response, { signal: guard.signal }).catch((error: unknown) => {
+              if (guard.signal.aborted) throw error
+              return {}
+            })
+            throw videoRequestFailure(response.status, errorDetail(payload), response.headers.get('retry-after'))
+          }
+          const declaredType = response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase()
+          if (declaredType && declaredType !== 'video/mp4' && declaredType !== 'application/octet-stream') {
+            await response.body?.cancel().catch(() => undefined)
+            throw new Error('视频下载响应类型不受支持')
+          }
+          if (descriptor.contentType) {
+            const expectedType = descriptor.contentType.split(';', 1)[0].trim().toLowerCase()
+            if (declaredType && declaredType !== expectedType) {
+              await response.body?.cancel().catch(() => undefined)
+              throw new Error('视频下载响应类型与任务不匹配')
+            }
+          }
+          const contentLength = Number(response.headers.get('content-length') ?? '')
+          if (Number.isFinite(contentLength) && contentLength > MAXIMUM_VIDEO_BYTES) {
+            await response.body?.cancel().catch(() => undefined)
+            throw new Error('视频文件超过大小上限')
+          }
+          const opened = await beginMp4Write(task.userId, metadata)
+          sessionBox.current = opened
+          const hash = descriptor.sha256 !== undefined ? createHash('sha256') : null
+          const maxChunk = opened.maximumChunkBytes
+          let written = 0
+          const writeChunked = async (bytes: Uint8Array) => {
+            let offset = 0
+            while (offset < bytes.byteLength) {
+              const slice = bytes.subarray(offset, Math.min(bytes.byteLength, offset + maxChunk))
+              if (written + slice.byteLength > MAXIMUM_VIDEO_BYTES) throw new Error('视频文件超过大小上限')
+              hash?.update(slice)
+              await opened.writeChunk(written, slice)
+              written += slice.byteLength
+              offset += slice.byteLength
+            }
+          }
+          if (response.body) {
+            const reader = response.body.getReader()
+            try {
+              for (;;) {
+                const next = await raceAbort(reader.read(), guard.signal)
+                if (next.done) break
+                if (next.value && next.value.byteLength > 0) await writeChunked(next.value)
+              }
+            } finally {
+              await reader.cancel().catch(() => undefined)
+              reader.releaseLock()
+            }
+          } else {
+            const buffer = Buffer.from(await raceAbort(response.arrayBuffer(), guard.signal))
+            if (buffer.byteLength > 0) await writeChunked(buffer)
+          }
+          return { totalBytes: written, sha256: hash ? hash.digest('hex').toLowerCase() : null }
+        }, downloadUrl.origin === baseUrl.origin && !signed)
+        if (descriptor.sizeBytes !== undefined && result.totalBytes !== descriptor.sizeBytes) {
+          throw new Error('视频文件大小校验失败')
+        }
+        if (descriptor.sha256 !== undefined && result.sha256 !== descriptor.sha256.toLowerCase()) {
+          throw new Error('视频文件完整性校验失败')
+        }
+        await progress?.onStage('saving')
+        const activeSession = sessionBox.current
+        if (!activeSession) throw new Error('视频文件写入会话未建立')
+        const finished = await activeSession.finish()
+        sessionBox.current = null
+        return finished
+      } catch (error) {
+        if (sessionBox.current) await sessionBox.current.abort().catch(() => undefined)
+        throw error
+      }
+    }
+    const streamWriter = options.assets.beginMp4Write
+    if (streamWriter) {
+      let asset: AiStoredVideoAsset
+      try {
+        asset = urlUsable && signedUrl
+          ? await fetchAndStoreStream(signedUrl, true, streamWriter).catch((error) => {
+            if (signal.aborted) throw error
+            return fetchAndStoreStream(relayContentUrl, false, streamWriter)
+          })
+          : await fetchAndStoreStream(relayContentUrl, false, streamWriter)
+      } catch (error) {
+        if (classifyStorageFailure(error) === 'disk-full') throw new Error(aiVideoDiskFullMessage, { cause: error })
+        throw error
+      }
+      return { ...asset, taskId: task.taskId }
+    }
     const bytes = urlUsable && signedUrl ? await fetchFromSignedThenRelay(signedUrl) : await fetchVerified(relayContentUrl, false)
     await progress?.onStage('saving')
     let asset: AiStoredVideoAsset
@@ -1065,9 +1184,9 @@ export function createAiVideoService(options: {
 
   async function resumeUser(userId: number): Promise<GeneratedAiVideoAsset[]> {
     const tasks = await options.tasks.list(userId)
-    const results = await Promise.allSettled(tasks.map(async (task) => {
+    const results = await mapWithConcurrency(tasks, 2, async (task) => {
       const key = requestKey(-userId, task.taskId)
-      if (active.has(key)) throw new Error('视频任务正在恢复查询')
+      if (active.has(key)) return null
       const operation: ActiveVideoRequest = {
         senderId: -userId, requestId: task.taskId, userId, taskId: task.taskId,
         controller: new AbortController(), dispatched: true,
@@ -1076,12 +1195,14 @@ export function createAiVideoService(options: {
       const settled = observeAiOperation(options.onRequestStarted)
       try {
         return await raceAbort(finishOnce(task, () => finishExisting(task, operation.controller.signal)), operation.controller.signal)
+      } catch {
+        return null
       } finally {
         if (active.get(key) === operation) active.delete(key)
         settled()
       }
-    }))
-    return results.flatMap((result) => result.status === 'fulfilled' ? [result.value] : [])
+    })
+    return results.filter((result): result is GeneratedAiVideoAsset => result !== null)
   }
 
   /**

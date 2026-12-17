@@ -6,13 +6,13 @@ import tls from 'node:tls'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { trustedCommandEnvironment } from './command-runner'
-import { copyBoundedFileExclusive, readBoundedFile } from './bounded-file'
+import { copyBoundedFileExclusive } from './bounded-file'
 import { readDirectoryEntries } from './bounded-directory'
 import { assertNoReparseComponents, assertSafeDataFile, ensureSafeDataDirectory, removeSafeDataFile, writeAtomicSafeUtf8File } from './safe-local-data'
 import { buildIsolatedMihomoConfig, type AccelerationClashProfile } from './acceleration-clash-config'
 import { relayDirectHosts, relayDirectIps } from './relay-sites'
 import type { AccelerationLine } from './acceleration-contract'
-import { assertMacosAccelerationBinary } from './acceleration-binary'
+import { assertMacosAccelerationBinary, macosAccelerationBinaryHeaderBytes } from './acceleration-binary'
 
 const PROBE_HOST = 'www.gstatic.com'
 const PROBE_URL = `https://${PROBE_HOST}/generate_204`
@@ -76,6 +76,57 @@ function assertNotAborted(signal: AbortSignal): void {
 
 function abortError(signal: AbortSignal): Error {
   return new Error(signal.reason instanceof Error && signal.reason.message === '加速内核意外退出' ? '加速内核意外退出' : '加速连接已取消')
+}
+
+async function verifyCopiedCoreFile(
+  filePath: string,
+  maxBytes: number,
+  expectedSha256: string,
+  macosArch: string | null,
+): Promise<void> {
+  assertNoReparseComponents(path.dirname(filePath), '加速内核')
+  const before = await fs.promises.lstat(filePath, { bigint: true })
+  if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1n) {
+    throw new Error('加速内核校验失败')
+  }
+  if (before.size > BigInt(maxBytes)) throw new Error('加速内核校验失败')
+  const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0)
+  const handle = await fs.promises.open(filePath, openFlags)
+  try {
+    const opened = await handle.stat({ bigint: true })
+    if (
+      !opened.isFile()
+      || opened.nlink !== 1n
+      || opened.dev !== before.dev
+      || opened.ino !== before.ino
+      || opened.size > BigInt(maxBytes)
+    ) {
+      throw new Error('加速内核校验失败')
+    }
+    const hash = createHash('sha256')
+    const chunk = Buffer.allocUnsafe(64 * 1024)
+    const header = macosArch ? Buffer.alloc(macosAccelerationBinaryHeaderBytes) : null
+    let headerFilled = 0
+    let totalBytes = 0
+    for (;;) {
+      const { bytesRead } = await handle.read(chunk, 0, chunk.length, null)
+      if (bytesRead === 0) break
+      totalBytes += bytesRead
+      if (totalBytes > maxBytes) throw new Error('加速内核校验失败')
+      const slice = chunk.subarray(0, bytesRead)
+      hash.update(slice)
+      if (header && headerFilled < header.length) {
+        const take = Math.min(bytesRead, header.length - headerFilled)
+        slice.copy(header, headerFilled, 0, take)
+        headerFilled += take
+      }
+    }
+    if (BigInt(totalBytes) !== opened.size) throw new Error('加速内核校验失败')
+    if (hash.digest('hex') !== expectedSha256.toLowerCase()) throw new Error('加速内核校验失败')
+    if (macosArch && header) assertMacosAccelerationBinary(header.subarray(0, headerFilled), macosArch, totalBytes)
+  } finally {
+    await handle.close().catch(() => undefined)
+  }
 }
 
 function waitDelay(milliseconds: number, signal: AbortSignal): Promise<void> {
@@ -476,9 +527,12 @@ export function createMihomoRuntime(options: MihomoRuntimeOptions): MihomoRuntim
       liveSessionDirectories.add(directory)
       assertNoReparseComponents(directory, '加速运行目录')
       await copyBoundedFileExclusive(options.corePath, session.executablePath, MAX_CORE_BYTES, '加速内核')
-      const copiedCore = await readBoundedFile(session.executablePath, MAX_CORE_BYTES, '加速内核')
-      if (createHash('sha256').update(copiedCore).digest('hex') !== options.coreSha256.toLowerCase()) throw new Error('加速内核校验失败')
-      if (process.platform === 'darwin') assertMacosAccelerationBinary(copiedCore, process.arch)
+      await verifyCopiedCoreFile(
+        session.executablePath,
+        MAX_CORE_BYTES,
+        options.coreSha256,
+        process.platform === 'darwin' ? process.arch : null,
+      )
       if (process.platform !== 'win32') await fs.promises.chmod(session.executablePath, 0o700)
       await writeAtomicSafeUtf8File(session.configPath, yaml, '加速连接配置')
       assertNotAborted(abort.signal)
@@ -520,9 +574,14 @@ export function createMihomoRuntime(options: MihomoRuntimeOptions): MihomoRuntim
       session.result = { line, proxyPort: session.proxyPort }
       return { ...session.result, line: { ...line } }
     } catch (error) {
-      await reservation.release()
-      await stopSession(session)
-      if (current === session) current = null
+      await reservation.release().catch(() => undefined)
+      try {
+        await stopSession(session)
+      } catch {
+        // Preserve the original startup failure while still clearing session state.
+      } finally {
+        if (current === session) current = null
+      }
       // Both of these surface as an abort of the session signal, which reads
       // like a cancellation; the flag says what really happened to the child.
       if (session.spawnFailed) throw new Error('加速内核未能运行')

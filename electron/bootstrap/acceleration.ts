@@ -357,6 +357,8 @@ export interface AccelerationServicesOptions {
   runtimeLog: RuntimeLogStore
   /** 主窗口和托盘都建得比这里晚，用到时再取。 */
   mainWindow: () => BrowserWindow | null
+  /** 经 deliverToMainWindow 走主窗口释放态排队投递与可信 URL 校验。 */
+  deliverNavigate?: (page: 'acceleration') => void
   applicationTray: () => ApplicationTrayController | null
   /** 状态文件关掉了网络加速（remote-features.ts）：加速页、托盘、替桌面端连的那次都不连新的。缺省 = 不关。 */
   accelerationSuspended?: () => boolean
@@ -379,8 +381,12 @@ export function createAccelerationServices(options: AccelerationServicesOptions)
   let accelerationInterruption: AccelerationInterruptionNotice | null = null
   let acceleration: ReturnType<typeof createAccelerationService> | undefined
   function showAccelerationPage() {
+    if (options.deliverNavigate) {
+      options.deliverNavigate('acceleration')
+      return
+    }
     const managedMainWindow = mainWindow()
-    if (managedMainWindow && !managedMainWindow.isDestroyed()) {
+    if (managedMainWindow && !managedMainWindow.isDestroyed() && !managedMainWindow.webContents.isDestroyed()) {
       managedMainWindow.webContents.send(ipcEventChannels.onNavigate, 'acceleration')
     }
   }

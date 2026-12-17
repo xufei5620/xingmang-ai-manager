@@ -531,6 +531,18 @@ export class AiVideoAssetStore {
     }
   }
 
+  async beginMp4Write(userId: number, metadata: { taskId: string }): Promise<AiVideoComposedWriteSession> {
+    const taskId = typeof metadata.taskId === 'string' && metadata.taskId.trim() ? metadata.taskId.trim() : undefined
+    const session = await this.beginComposedWrite(userId)
+    return {
+      ...session,
+      async finish() {
+        const asset = await session.finish()
+        return taskId ? { ...asset, taskId } : asset
+      },
+    }
+  }
+
   async storeLocalFile(userId: number, sourcePath: string): Promise<AiStoredVideoAsset> {
     assertUserId(userId)
     if (!path.isAbsolute(sourcePath) || sourcePath.includes('\0')) throw new Error('本地视频路径无效')
@@ -603,6 +615,30 @@ export class AiVideoAssetStore {
     } catch (error) {
       if (error instanceof Error && error.message === MISSING_ASSET_MESSAGE) return null
       throw error
+    }
+  }
+
+  /**
+   * Verifies ownership, reparse/single-link invariants and MP4 metadata via the
+   * file handle without buffering up to 512 MB into RAM.
+   */
+  async readOwnedMetadata(userId: number, assetId: string): Promise<AiStoredVideoAsset> {
+    assertUserId(userId)
+    assertAssetId(assetId)
+    const filePath = await this.locateOwned(userId, assetId)
+    try {
+      const metadata = await withVerifiedVideo(filePath, this.maximumVideoBytes, (handle, totalBytes) => (
+        inspectMp4VideoMetadataFromHandle(handle, totalBytes)
+      ))
+      return {
+        assetId,
+        localUrl: `xingmang-asset://video/${assetId}`,
+        mimeType: 'video/mp4',
+        fileName: path.basename(filePath),
+        ...metadata,
+      }
+    } catch (error) {
+      throw this.missingIfGone(assetId, error)
     }
   }
 
@@ -688,7 +724,7 @@ export class AiVideoAssetStore {
 
   async removeOwned(userId: number, assetId: string): Promise<void> {
     const filePath = await this.resolveOwnedFilePath(userId, assetId)
-    await readBoundedVideo(filePath, this.maximumVideoBytes)
+    await this.readOwnedMetadata(userId, assetId)
     await removeSafeDataFile(filePath, FILE_LABEL)
     this.locator.forget(assetId)
   }
@@ -774,7 +810,7 @@ export class AiVideoAssetStore {
 
   async revealInFolder(userId: number, assetId: string, authorize?: () => void | Promise<void>): Promise<void> {
     if (!this.nativeOperations) throw new Error('当前环境不支持在文件夹中定位')
-    await this.readOwned(userId, assetId)
+    await this.readOwnedMetadata(userId, assetId)
     // The path handed to the OS gets the same checks as every other one,
     // instead of a second pass over the date folders with a synchronous
     // exists check in each.
@@ -785,7 +821,7 @@ export class AiVideoAssetStore {
 
   async contextMenu(userId: number, assetId: string, authorize?: () => void | Promise<void>): Promise<void> {
     if (!this.nativeOperations) throw new Error('当前环境不支持视频右键菜单')
-    await this.readOwned(userId, assetId)
+    await this.readOwnedMetadata(userId, assetId)
     await this.nativeOperations.showContextMenu([
       { id: 'save-as', label: '视频另存为', run: async () => { await this.saveAs(userId, assetId, authorize) } },
       { id: 'reveal-in-folder', label: '在文件夹中显示', run: () => this.revealInFolder(userId, assetId, authorize) },

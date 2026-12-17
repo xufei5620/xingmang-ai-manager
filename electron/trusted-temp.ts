@@ -296,7 +296,13 @@ async function currentProcessIsAdministrator(
   env: NodeJS.ProcessEnv,
   machinePaths: WindowsMachinePaths,
 ): Promise<boolean> {
-  administratorCheck ??= inspectCurrentWindowsProcessAdministrator({ env, machinePaths }).catch(() => false)
+  if (!administratorCheck) {
+    const probe = inspectCurrentWindowsProcessAdministrator({ env, machinePaths }).catch(() => {
+      if (administratorCheck === probe) administratorCheck = null
+      return false
+    })
+    administratorCheck = probe
+  }
   return administratorCheck
 }
 
@@ -461,7 +467,11 @@ export function ensureTrustedDirectory(
   const run = previous
     .catch(() => undefined)
     .then(() => ensureTrustedDirectoryExclusive(directory, options))
-  trustedDirectoryQueue.set(key, run.catch(() => undefined))
+  const tracked = run.catch(() => undefined)
+  trustedDirectoryQueue.set(key, tracked)
+  void tracked.finally(() => {
+    if (trustedDirectoryQueue.get(key) === tracked) trustedDirectoryQueue.delete(key)
+  })
   return run
 }
 

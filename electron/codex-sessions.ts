@@ -5,6 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import readline from 'node:readline'
 import { backup, DatabaseSync, type SQLOutputValue } from 'node:sqlite'
+import { mapWithConcurrency } from './async-map'
 import { readBoundedUtf8FileSync } from './bounded-file'
 import { sameLocalPathIdentity } from './path-identity'
 import { resolveRelocatedPath } from './relocated-folders'
@@ -987,7 +988,57 @@ export class CodexSessionsService {
     const { rows, ...summary } = snapshot
     return {
       ...summary,
-      items: await Promise.all(rows.map((row) => toSummary(row, this.codexHome))),
+      items: await mapWithConcurrency(rows, 16, (row) => toSummary(row, this.codexHome)),
+    }
+  }
+
+  /**
+   * Single-row primary key lookup for workspace/resume resolution so clicking
+   * one Codex session does not scan every page of `threads`.
+   */
+  async getSummaryById(sessionId: string): Promise<CodexSessionSummary | null> {
+    if (!sessionId || !databaseExists(this.databasePath)) return null
+    let row: ThreadRow | null = null
+    const database = openReadOnly(this.databasePath)
+    try {
+      const schema = inspectSchema(database)
+      if (!schema.status.readable) return null
+      try {
+        row = getThread(database, schema, sessionId)
+      } catch {
+        return null
+      }
+    } finally {
+      database.close()
+    }
+    return toSummary(row, this.codexHome)
+  }
+
+  /**
+   * Reads every Codex thread in one read-only SQLite connection instead of
+   * reopening the database once per 100-row page.
+   */
+  async listAll(): Promise<{ items: CodexSessionSummary[]; mutationsAllowed: boolean }> {
+    if (!databaseExists(this.databasePath)) return { items: [], mutationsAllowed: false }
+    let rows: ThreadRow[] = []
+    let mutationsAllowed = false
+    const database = openReadOnly(this.databasePath)
+    try {
+      const schema = inspectSchema(database)
+      if (!schema.status.readable) return { items: [], mutationsAllowed: false }
+      mutationsAllowed = schema.status.mutationsAllowed
+      const order = timestampExpression(schema.columns, 'updated_at_ms', 'updated_at')
+      const statement = database.prepare(
+        `SELECT ${threadSelect(schema.columns)} FROM threads
+         ORDER BY COALESCE(${order}, 0) DESC, id DESC`,
+      )
+      rows = statement.all().map((row) => mapThreadRow(row as Record<string, SQLOutputValue>))
+    } finally {
+      database.close()
+    }
+    return {
+      items: await mapWithConcurrency(rows, 16, (row) => toSummary(row, this.codexHome)),
+      mutationsAllowed,
     }
   }
 

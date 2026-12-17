@@ -37,7 +37,8 @@ import { readBoundedFilePrefix } from './bounded-file'
 import { createChatHistoryFlush } from './chat-history-flush'
 import { createManagedKeyReplacementStore } from './managed-key-replacement-store'
 import type { StoredManagedCliKey } from './managed-cli-key-store'
-import { AppSettingsStore, readAppSettings, type AppTheme } from './app-settings'
+import { getSharedAppSettingsStore, readAppSettings, type AppTheme } from './app-settings'
+import { primeWindowsMachinePathsAsync } from './windows-machine-paths'
 import { calculateUiZoom, resolveWindowPlacement, shouldDefaultToLargeText, shouldFollowSystemTextSize } from './window-preferences'
 import { attachEditContextMenu } from './context-menu'
 import { createSensitiveClipboard } from './sensitive-clipboard'
@@ -194,6 +195,7 @@ import {
 } from './manual-uninstall-visual-fixture'
 import {
   isAllowedAppNavigationUrl,
+  isTrustedIpcSenderUrl,
   resolvePackagedApplicationFile,
   type ApplicationUrlPolicy,
 } from './security'
@@ -1262,26 +1264,56 @@ if (!hasSingleInstanceLock) {
     let systemTextScale: number | null | undefined
     if (process.platform === 'win32') void readWindowsTextScaleFactor().then((factor) => { systemTextScale = factor })
 
+    // Prewarm Windows machine paths asynchronously so later synchronous
+    // resolveWindowsMachinePaths() callers hit memory instead of blocking on reg.exe / powershell.exe.
+    if (process.platform === 'win32') void primeWindowsMachinePathsAsync().catch(() => undefined)
+
     // Overlap the migration's asynchronous marker write with the Windows probe.
-    // Both operations still complete before services and the window are created.
     const migrationPromise = runCodexContextLimitsMigration(managerDataDirectory, rootedOptions.system.providerRoots)
+      .then((migration) => {
+        if (!migration.skipped) {
+          runtimeLog.log('info', 'config', 'codex.context-limits.migrated', 'Codex 上下文限制一次性检查已完成', {
+            changedFiles: migration.files.length,
+            backups: migration.backups.length,
+          })
+        }
+      })
+      .catch((error) => {
+        // A damaged or locked config must not prevent the toolbox from opening.
+        runtimeLog.exception('config', 'codex.context-limits.migration.failed', error)
+      })
     const windowsCliExecutionModePromise = resolveWindowsCliExecutionModeDetailed({
       isPackaged: app.isPackaged,
     })
-    try {
-      const migration = await migrationPromise
-      if (!migration.skipped) {
-        runtimeLog.log('info', 'config', 'codex.context-limits.migrated', 'Codex 上下文限制一次性检查已完成', {
-          changedFiles: migration.files.length,
-          backups: migration.backups.length,
-        })
-      }
-    } catch (error) {
-      // A damaged or locked config must not prevent the toolbox from opening.
-      runtimeLog.exception('config', 'codex.context-limits.migration.failed', error)
+
+    const urlPolicy = applicationUrlPolicy()
+    let managedMainWindow: BrowserWindow | null = null
+    // 主窗口这一页的界面报告过手上有没有事，也就是准备好了，主进程发过去的它接得住。换页、重新加载、界面进程没了都放下，
+    // 等新的那一页再报一次。退出前问聊天页要存盘看这个（chat-history-flush.ts）。
+    let mainRendererAnswering = false
+    // 缩到托盘久了关掉界面省内存（renderer-release.ts）；主窗口建好以后接上。
+    let mainRendererRelease: RendererRelease | null = null
+    // 界面最后一次读到的公告：界面关着时主进程拿它比对有没有新公告（released-renderer-watch.ts）。
+    let lastRendererNotice: string | null = null
+    // 账号状态、付款结果（带订单号）、更新状态只发给主窗口（#1069）。画布跑第三方前端代码，
+    // 支付窗口装的是支付商的网页，两边都不靠这几条：画布换账号听自己的 canvas-host:account-changed，
+    // 支付窗口没挂 preload，付完由主进程判断、自己关。挨个窗口发只是把订单号和账号送到它们手边。
+    const sendToMainWindow = <Event extends keyof XingmangEventContract>(event: Event, payload: IpcEventPayload<XingmangEventContract[Event]>) => {
+      const window = managedMainWindow
+      if (!window || window.isDestroyed() || window.webContents.isDestroyed()) return
+      // 界面关着没人接；重新加载好了它会自己把这些状态读一遍。
+      if (mainRendererRelease?.state === 'released') return
+      if (!isTrustedIpcSenderUrl(window.webContents.getURL(), urlPolicy)) return
+      window.webContents.send(ipcEventChannels[event], payload)
+    }
+    // 跳页、打开工具、外部链接要界面接住才算数：界面关着、正在重新加载时先存着，好了再发。
+    const deliverToMainWindow = <Event extends 'onNavigate' | 'onLaunchTool' | 'onExternalDeepLink'>(event: Event, payload: IpcEventPayload<XingmangEventContract[Event]>) => {
+      const send = () => sendToMainWindow(event, payload)
+      if (mainRendererRelease) mainRendererRelease.deliver(event, send)
+      else send()
     }
 
-    const settingsStore = new AppSettingsStore(path.join(managerDataDirectory, 'settings.json'))
+    const settingsStore = getSharedAppSettingsStore(path.join(managerDataDirectory, 'settings.json'))
     let settingsSaveIssue: SettingsSaveIssue | undefined
     // 加速页上选过的线路与模式单独落一份，不进 settings.json：它是按账号分的
     // 记录，而 settings.json 会整份交给渲染层，没必要把机器上每个账号的记录都
@@ -1297,6 +1329,7 @@ if (!hasSingleInstanceLock) {
       readStoredConfig: () => systemService.readStoredConfig(),
       accelerationRunning,
       mainWindow: () => managedMainWindow,
+      sendToMainWindow: (event, payload) => sendToMainWindow(event, payload),
       readAccountSiteId: () => readAccountSiteId(),
     })
     const {
@@ -1306,8 +1339,8 @@ if (!hasSingleInstanceLock) {
     // R6：换线路时工具配置怎么改，跟着服务状态文件（下面 serviceStatusMonitor 读到才改）；缺省定点只改地址。
     let toolRouteRewriteMode: 'targeted' | 'merge' = 'targeted'
     // Resolved before the service is built because it also decides whether an
-    // unmanaged npm uninstall can run in-app.
-    const windowsCliExecution = await windowsCliExecutionModePromise
+    // unmanaged npm uninstall can run in-app. Both probes ran in parallel above.
+    const [, windowsCliExecution] = await Promise.all([migrationPromise, windowsCliExecutionModePromise])
     const windowsCliExecutionMode = windowsCliExecution.mode
     // 只有确认是普通权限运行时，才跟着「C 盘搬家」留下的联接去写 Key、设置和日志；
     // 按管理员身份处理（trusted-only）时照旧一律拒绝。
@@ -1331,15 +1364,13 @@ if (!hasSingleInstanceLock) {
       })
     }
     // 0.2.12 给 Claude Desktop 写进了一串型号，客户那边发消息没有回复；改回只剩选中的那一个，
-    // 只做一次（claude-desktop-model-repair.ts）。放在联接策略定下之后，和「保存配置」认同一套
-    // 目录规则；只读写几个小文件、不起进程，开窗前做完，界面才赶得上说一句。
+    // 只做一次（claude-desktop-model-repair.ts）。不阻塞建窗，在渲染层首屏查 getWindowCapabilities 前收口。
     let claudeDesktopRepaired = false
-    try {
-      const repair = await runClaudeDesktopModelRepair(managerDataDirectory, {
-        platform: process.platform,
-        userHome: rootedOptions.system.providerRoots.userHome,
-        relayBaseUrls: relaySites.map((site) => site.providerBaseUrls.claude),
-      })
+    const claudeDesktopRepairPromise = runClaudeDesktopModelRepair(managerDataDirectory, {
+      platform: process.platform,
+      userHome: rootedOptions.system.providerRoots.userHome,
+      relayBaseUrls: relaySites.map((site) => site.providerBaseUrls.claude),
+    }).then((repair) => {
       claudeDesktopRepaired = repair.repaired > 0
       if (repair.repaired) {
         runtimeLog.log('info', 'config', 'claude-desktop.models.repaired', '已把 Claude Desktop 配置里 0.2.12 写进去的一串型号改回选中的那一个', {
@@ -1357,10 +1388,11 @@ if (!hasSingleInstanceLock) {
           failures: repair.failures,
         })
       }
-    } catch (error) {
+    }).catch((error) => {
       // 修不成也不能挡住软件打开；记录读不出来时一个字不改。
       runtimeLog.exception('config', 'claude-desktop.models.repair-failed', error)
-    }
+    })
+    void claudeDesktopRepairPromise
     let readAccountSiteId: () => string = () => 'solov'
     let readExternalClientAccountId: () => string | null = () => null
     // Codex 有个对话太大、要客户新开对话的那条提示（codex-payload-limit.ts）：系统服务放进设置快照，下面开始盯会话记录。
@@ -1378,15 +1410,11 @@ if (!hasSingleInstanceLock) {
     // 替 Antigravity 跟上了账号、线路：界面只重读那两张卡。主窗口建得比这里晚，用到时才读；没有窗口时不用叫，
     // 首屏读那两张卡时读到的就是新设置。
     function notifyAntigravitySettingsFollowed(): void {
-      const main = managedMainWindow
-      if (!main || main.isDestroyed() || main.webContents.isDestroyed()) return
-      main.webContents.send(ipcEventChannels.onAntigravitySettingsFollowed, undefined)
+      sendToMainWindow('onAntigravitySettingsFollowed', undefined)
     }
     // 开机核完 Claude Desktop 的型号菜单有话要说、或者拿掉了停用的型号：界面只重读客户端那一栏（不强制重新盘点）。
     function notifyExternalClientsChanged(): void {
-      const main = managedMainWindow
-      if (!main || main.isDestroyed() || main.webContents.isDestroyed()) return
-      main.webContents.send(ipcEventChannels.onExternalClientsChanged, undefined)
+      sendToMainWindow('onExternalClientsChanged', undefined)
     }
     let readCurrentManagedCliKeys: () => Promise<readonly StoredManagedCliKey[]> = async () => []
     let readOtherManagedCliKeyAccounts: () => Promise<readonly { owner: string; keys: readonly StoredManagedCliKey[] }[]> = async () => []
@@ -1765,30 +1793,6 @@ if (!hasSingleInstanceLock) {
     // 画布最近一次运行结束的时间：这之前读到的余额不算新，画布余额条要再读一次（canvas-account-summary.ts）。
     let canvasRunEndedAt: number | null = null
     let latestTraySubscription: AccountSubscriptionSelf | null = null
-    let managedMainWindow: BrowserWindow | null = null
-    // 主窗口这一页的界面报告过手上有没有事，也就是准备好了，主进程发过去的它接得住。换页、重新加载、界面进程没了都放下，
-    // 等新的那一页再报一次。退出前问聊天页要存盘看这个（chat-history-flush.ts）。
-    let mainRendererAnswering = false
-    // 缩到托盘久了关掉界面省内存（renderer-release.ts）；主窗口建好以后接上。
-    let mainRendererRelease: RendererRelease | null = null
-    // 界面最后一次读到的公告：界面关着时主进程拿它比对有没有新公告（released-renderer-watch.ts）。
-    let lastRendererNotice: string | null = null
-    // 账号状态、付款结果（带订单号）、更新状态只发给主窗口（#1069）。画布跑第三方前端代码，
-    // 支付窗口装的是支付商的网页，两边都不靠这几条：画布换账号听自己的 canvas-host:account-changed，
-    // 支付窗口没挂 preload，付完由主进程判断、自己关。挨个窗口发只是把订单号和账号送到它们手边。
-    const sendToMainWindow = <Event extends keyof XingmangEventContract>(event: Event, payload: IpcEventPayload<XingmangEventContract[Event]>) => {
-      const window = managedMainWindow
-      if (!window || window.isDestroyed() || window.webContents.isDestroyed()) return
-      // 界面关着没人接；重新加载好了它会自己把这些状态读一遍。
-      if (mainRendererRelease?.state === 'released') return
-      window.webContents.send(ipcEventChannels[event], payload)
-    }
-    // 跳页、打开工具、外部链接要界面接住才算数：界面关着、正在重新加载时先存着，好了再发。
-    const deliverToMainWindow = <Event extends 'onNavigate' | 'onLaunchTool' | 'onExternalDeepLink'>(event: Event, payload: IpcEventPayload<XingmangEventContract[Event]>) => {
-      const send = () => sendToMainWindow(event, payload)
-      if (mainRendererRelease) mainRendererRelease.deliver(event, send)
-      else send()
-    }
     // 匿名使用统计的开关是设置「隐私数据」里的「匿名使用统计」，存在系统界面设置那份文件里；读不出来按关算，
     // 同崩溃上报。放在这里是因为反馈报告「匿名使用统计：开/关」那一行（D61）也问它，报告接上时它得已经在。
     const platformPreferencesPath = path.join(app.getPath('userData'), 'platform-settings.json')
@@ -2047,7 +2051,6 @@ if (!hasSingleInstanceLock) {
     }).catch((cause: unknown) => {
       runtimeLog.exception('updater', 'install.account-check-failed', cause)
     })
-    const urlPolicy = applicationUrlPolicy()
     registerApplicationProtocol(urlPolicy)
     const previewOnboarding = !app.isPackaged && process.env.XINGMANG_ONBOARDING_PREVIEW === '1'
 
@@ -2056,6 +2059,7 @@ if (!hasSingleInstanceLock) {
       runtimeLog,
       linuxPasswordStore,
       mainWindow: () => managedMainWindow,
+      sendVaultRecovered: () => sendToMainWindow('onAccountVaultRecovered', undefined),
     })
     const accountIdentity = createAccountIdentityTracker()
     let acceleration: ReturnType<typeof createAccelerationService> | undefined
@@ -2381,6 +2385,8 @@ if (!hasSingleInstanceLock) {
       projectRoot: path.join(__dirname, '..'),
       accounts,
       mainWindow: () => managedMainWindow,
+      sendAccountUsageChanged: (event) => sendToMainWindow('onAccountUsageChanged', event),
+      isTrustedSenderUrl: (url) => isTrustedIpcSenderUrl(url, urlPolicy),
       credentialPersistence,
       systemService,
       readAccountGroupHints,
@@ -2762,6 +2768,7 @@ if (!hasSingleInstanceLock) {
       readAccelerationAccountScope: () => readAccelerationAccountScope(),
       runtimeLog,
       mainWindow: () => managedMainWindow,
+      deliverNavigate: (page) => deliverToMainWindow('onNavigate', page),
       applicationTray: () => applicationTray,
       accelerationSuspended: () => remoteFeatures.isOff('acceleration'),
       accelerationOffered,
@@ -3216,6 +3223,7 @@ if (!hasSingleInstanceLock) {
       codexRemote.dispose()
     })
     quitCleanup.add('business-services', () => {
+      systemService.antigravity?.dispose()
       for (const business of businesses.values()) {
         business.chatService.dispose()
         business.imageService.cancelAll()
@@ -3977,17 +3985,18 @@ if (!hasSingleInstanceLock) {
       onError: (cause) => runtimeLog.exception('window', 'tray.failed', cause),
     })
     quitCleanup.add('window-lifecycle-and-tray', () => { lifecycle.dispose(); applicationTray?.dispose() })
+    let trayIconRefresh: NodeJS.Timeout | null = null
     if (process.platform === 'win32') {
       // 客户换了任务栏深浅，托盘图标跟着换（D94）。换深浅时 Windows 给所有顶层窗口广播这条消息，
       // 窗口缩到托盘时也收得到；nativeTheme 的 'updated' 靠不住（windows-taskbar-theme.ts）。
       // 一次换深浅会连着来好几条，等它停下来再读，也不在窗口消息里起进程。
-      let trayIconRefresh: NodeJS.Timeout | null = null
       mainWindow.hookWindowMessage(WINDOWS_SETTING_CHANGE_MESSAGE, () => {
         if (trayIconRefresh) clearTimeout(trayIconRefresh)
         trayIconRefresh = setTimeout(() => {
           trayIconRefresh = null
           applicationTray?.refreshWindowsIcon()
         }, 300)
+        trayIconRefresh.unref?.()
       })
     }
     // The canvas window is a secondary, opt-in surface -- it must not
@@ -3995,6 +4004,10 @@ if (!hasSingleInstanceLock) {
     // in the background with no way back to the dashboard on Windows/Linux,
     // since window-all-closed only quits when every window is gone).
     mainWindow.on('closed', () => {
+      if (trayIconRefresh) {
+        clearTimeout(trayIconRefresh)
+        trayIconRefresh = null
+      }
       paymentWindow.destroy()
       invoicePortalWindow.destroy()
       canvasController.dispose()

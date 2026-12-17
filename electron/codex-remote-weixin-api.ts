@@ -552,6 +552,7 @@ export async function downloadWeixinImage(
   fetchImpl: typeof fetch,
   ref: WeixinImageRef,
   maxBytes: number,
+  signal?: AbortSignal,
 ): Promise<RemoteImageFetchResult & { failure?: string }> {
   if (!ref.encryptQueryParam) return { ok: false, reason: 'failed', failure: 'no-location' }
   let response
@@ -564,6 +565,7 @@ export async function downloadWeixinImage(
       timeoutMs: imageTimeoutMs,
       maxResponseBytes: maxBytes + 16,
       label: '微信',
+      ...(signal ? { signal } : {}),
     })
   } catch (error) {
     if (error instanceof RemoteHttpError && error.reason === 'oversize') return { ok: false, reason: 'too-large' }

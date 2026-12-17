@@ -168,6 +168,7 @@ export function createMacosSystemProxy(options: MacosSystemProxyOptions) {
   let tail: Promise<void> = Promise.resolve()
   let pending: { id: number; resolve: () => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> } | undefined
   let disposed = false
+  let disposal: Promise<void> | null = null
 
   function disconnect(error: Error): void {
     if (pending) { clearTimeout(pending.timer); pending.reject(error); pending = undefined }
@@ -267,12 +268,18 @@ export function createMacosSystemProxy(options: MacosSystemProxyOptions) {
       tail = task.catch(() => {})
       return task
     },
-    async dispose(): Promise<void> {
-      if (disposed) return
-      await request('stop')
-      disposed = true
-      child?.stdin.end()
-      child = undefined
+    dispose(): Promise<void> {
+      if (disposal) return disposal
+      disposal = (async () => {
+        try {
+          await request('stop')
+        } finally {
+          disposed = true
+          try { child?.stdin.end() } catch { /* Already closed. */ }
+          child = undefined
+        }
+      })()
+      return disposal
     },
   }
 }

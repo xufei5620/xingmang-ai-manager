@@ -104,13 +104,31 @@ export function registerAiChatHandlers(ctx: IpcHandlerContext): void {
   })
   // 「变清晰」：按编号读出这个账号的图（对话、作品库、画布项目文件夹里的都认），在本机后台线程里放大，
   // 清晰版另存进 AI 作品文件夹，原图一个字节不动。渲染层只给编号、倍数和描述，路径和字节都不出主进程。
-  registerTrustedHandler('chat:upscale-asset', async (_event, input: unknown) => {
+  registerTrustedHandler('chat:upscale-asset', async (event, input: unknown) => {
     if (!options.aiAssets || !options.imageUpscale) throw new Error('图片变清晰服务未就绪')
     const userId = currentChatUserId()
     const { assetId, scale, prompt } = parseAiChatUpscaleInput(input)
     const holder = options.accountAssets ? (await options.accountAssets.holderOf(userId, 'image', assetId)).images : options.aiAssets
     const source = await holder.readOwned(userId, assetId)
-    const upscaled = await options.imageUpscale.upscale({ bytes: source.bytes, width: source.asset.width, height: source.asset.height, scale })
+    const controller = new AbortController()
+    const sender = event.sender
+    const onDestroyed = () => controller.abort(new Error('窗口已关闭'))
+    sender.once?.('destroyed', onDestroyed)
+    let upscaled: Awaited<ReturnType<NonNullable<typeof options.imageUpscale>['upscale']>>
+    try {
+      upscaled = await options.imageUpscale.upscale({
+        bytes: source.bytes,
+        width: source.asset.width,
+        height: source.asset.height,
+        scale,
+        signal: controller.signal,
+      })
+    } finally {
+      sender.removeListener?.('destroyed', onDestroyed)
+    }
+    if (currentChatUserId() !== userId) {
+      throw new Error('账号已切换，已取消保存清晰版图片')
+    }
     let stored: AiStoredAsset
     try {
       stored = await options.aiAssets.storeLocalBytes(userId, upscaled.png)

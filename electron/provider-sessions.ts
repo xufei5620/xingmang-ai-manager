@@ -8,6 +8,7 @@ import {
   type CodexSessionDeleteResult,
   type CodexSessionDetail,
   type CodexSessionPage,
+  type CodexSessionSummary,
   type CodexSessionsCapabilities,
 } from './codex-sessions'
 import { mapWithConcurrency } from './async-map'
@@ -173,6 +174,10 @@ export interface CodexSessionReader {
   delete(sessionId: string): Promise<CodexSessionDeleteResult>
   /** 缺省 = 这份读取器不会翻内容，Codex 的记录就只按标题搜（旧行为）。 */
   contentMatches?(sessionId: string, needle: string, maxBytes: number): Promise<boolean>
+  /** 单条摘要查询（避免点击单条记录时整库翻页）。 */
+  getSummaryById?(sessionId: string): Promise<CodexSessionSummary | null>
+  /** 单次 SQLite 连接读取全量摘要。 */
+  listAll?(): Promise<{ items: CodexSessionSummary[]; mutationsAllowed: boolean }>
 }
 
 export interface ProviderSessionsOptions {
@@ -1291,6 +1296,12 @@ export class ProviderSessionsService {
   async resolveWorkspace(id: string): Promise<string> {
     const provider = providerFromId(id)
     if (provider === 'codex') {
+      const nativeId = id.slice('codex:'.length)
+      if (typeof this.codexService.getSummaryById === 'function') {
+        const direct = await this.codexService.getSummaryById(nativeId)
+        if (!direct) throw new Error('未找到这条记录')
+        return direct.cwd
+      }
       const session = (await this.listCodexSessions()).find((item) => item.id === id)
       if (!session) throw new Error('未找到这条记录')
       return session.cwd
@@ -1308,6 +1319,12 @@ export class ProviderSessionsService {
   async resolveResumeTarget(id: string): Promise<ProviderSessionResumeTarget> {
     const provider = providerFromId(id)
     if (provider === 'codex') {
+      const nativeId = id.slice('codex:'.length)
+      if (typeof this.codexService.getSummaryById === 'function') {
+        const direct = await this.codexService.getSummaryById(nativeId)
+        if (!direct) throw new Error('未找到这条记录')
+        return { workspace: direct.cwd, sessionId: resumableSessionId([direct.id]) }
+      }
       const session = (await this.listCodexSessions()).find((item) => item.id === id)
       if (!session) throw new Error('未找到这条记录')
       return { workspace: session.cwd, sessionId: resumableSessionId([session.nativeId]) }
@@ -1485,6 +1502,11 @@ export class ProviderSessionsService {
   }
 
   private async listCodexSessions(): Promise<ProviderSessionSummary[]> {
+    if (typeof this.codexService.listAll === 'function') {
+      const { items, mutationsAllowed } = await this.codexService.listAll()
+      const readonly = !mutationsAllowed
+      return items.map((item) => codexSummary(item, readonly))
+    }
     let stable = new Map<string, CodexSessionPage['items'][number]>()
     for (let attempt = 0; attempt < 3; attempt += 1) {
       const first = await this.codexService.list({ archive: 'all', page: 1, pageSize: 100 })

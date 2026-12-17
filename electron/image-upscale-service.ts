@@ -19,6 +19,7 @@ export const imageUpscaleMessages = {
   outputTooLargeFor4x: '该图片放大 4 倍后超出尺寸上限，请改用放大 2 倍。',
   tooLarge: '该图片尺寸已较大，无法继续放大。',
   unreadable: '无法读取该图片，请更换图片后重试。',
+  canceled: '已取消图片变清晰。',
   failed: '提升清晰度失败，请稍后重试；如持续失败，请联系客服。',
   saveFailed: '清晰版保存失败，请检查磁盘空间后重试。',
 } as const
@@ -89,6 +90,7 @@ export interface ImageUpscaleRequest {
   width?: number
   height?: number
   scale: ImageUpscaleScale
+  signal?: AbortSignal
 }
 
 export interface ImageUpscaleResult {
@@ -128,7 +130,8 @@ function ownArrayBuffer(bytes: Uint8Array): ArrayBuffer {
 }
 
 export function createImageUpscaleService(options: ImageUpscaleServiceOptions): ImageUpscaleService {
-  const readFile = options.readFile ?? ((filePath: string) => fs.promises.readFile(filePath))
+  const customReadFile = options.readFile
+  const readFile = customReadFile ?? ((filePath: string) => fs.promises.readFile(filePath))
   const createWorker = options.createWorker ?? startImageUpscaleWorker
   const threads = options.threads ?? resolveImageUpscaleThreads(os.availableParallelism())
   const stallTimeoutMs = options.stallTimeoutMs ?? 120_000
@@ -137,8 +140,19 @@ export function createImageUpscaleService(options: ImageUpscaleServiceOptions): 
   // One picture at a time: two at once would only split the same cores and
   // double the memory, and the second person-visible result would come no sooner.
   let queue: Promise<unknown> = Promise.resolve()
+  let cachedModel: { identity: string; bytes: Buffer } | null = null
 
   async function readVerifiedModel(): Promise<Buffer> {
+    let identity: string | null = null
+    if (!customReadFile) {
+      try {
+        const stats = await fs.promises.stat(options.modelPath, { bigint: true })
+        identity = `${stats.dev}:${stats.ino}:${stats.size}:${stats.mtimeNs}`
+        if (cachedModel && cachedModel.identity === identity) return cachedModel.bytes
+      } catch {
+        cachedModel = null
+      }
+    }
     let bytes: Buffer
     try {
       bytes = await readFile(options.modelPath)
@@ -149,27 +163,38 @@ export function createImageUpscaleService(options: ImageUpscaleServiceOptions): 
     // the hash still turns a damaged or swapped file into a clear failure
     // instead of a garbage picture saved into the customer's library.
     if (bytes.byteLength === 0 || bytes.byteLength > imageUpscaleModelMaximumBytes || createHash('sha256').update(bytes).digest('hex') !== imageUpscaleModelSha256) {
+      cachedModel = null
       throw failure(imageUpscaleMessages.failed, new Error('本机模型文件校验失败'))
     }
+    if (identity !== null) cachedModel = { identity, bytes }
     return bytes
   }
 
-  function runWorker(job: ImageUpscaleJob): Promise<ImageUpscaleResult> {
+  function runWorker(job: ImageUpscaleJob, signal?: AbortSignal): Promise<ImageUpscaleResult> {
+    if (signal?.aborted) {
+      return Promise.reject(failure(imageUpscaleMessages.canceled, signal.reason))
+    }
     return new Promise((resolve, reject) => {
       let settled = false
       let timer: NodeJS.Timeout | undefined
       const worker = createWorker({ kind: 'xingmang-image-upscale', ortModuleDirectory: options.ortModuleDirectory, threads })
+      const onAbort = () => {
+        finish(() => reject(failure(imageUpscaleMessages.canceled, signal?.reason)))
+      }
       const finish = (outcome: () => void) => {
         if (settled) return
         settled = true
         if (timer) clearTimeout(timer)
+        signal?.removeEventListener('abort', onAbort)
         void worker.terminate().catch(() => undefined)
         outcome()
       }
       const arm = () => {
         if (timer) clearTimeout(timer)
         timer = setTimeout(() => finish(() => reject(failure(imageUpscaleMessages.failed, new Error('后台线程长时间没有进展')))), stallTimeoutMs)
+        timer.unref?.()
       }
+      signal?.addEventListener('abort', onAbort, { once: true })
       worker.on('message', (value: unknown) => {
         if (!isImageUpscaleWorkerMessage(value)) return
         const message = value
@@ -186,13 +211,19 @@ export function createImageUpscaleService(options: ImageUpscaleServiceOptions): 
       worker.on('error', (error) => finish(() => reject(failure(imageUpscaleMessages.failed, error))))
       worker.on('exit', (code) => finish(() => reject(failure(imageUpscaleMessages.failed, new Error(`后台线程提前退出（${code}）`)))))
       arm()
-      worker.postMessage(job, [job.model, job.bgra])
+      try {
+        worker.postMessage(job, [job.model, job.bgra])
+      } catch (error) {
+        finish(() => reject(failure(imageUpscaleMessages.failed, error)))
+      }
     })
   }
 
   async function run(request: ImageUpscaleRequest): Promise<ImageUpscaleResult> {
+    if (request.signal?.aborted) throw failure(imageUpscaleMessages.canceled, request.signal.reason)
     const startedAt = now()
     const model = await readVerifiedModel()
+    if (request.signal?.aborted) throw failure(imageUpscaleMessages.canceled, request.signal.reason)
     let decoded: ImageUpscaleDecoded | null
     try {
       decoded = options.decode(request.bytes)
@@ -212,7 +243,7 @@ export function createImageUpscaleService(options: ImageUpscaleServiceOptions): 
         height: decoded.height,
         bgra: ownArrayBuffer(decoded.bgra),
         scale: request.scale,
-      })
+      }, request.signal)
       log('info', 'image-upscale.done', '图片已在本机变清晰', {
         width: decoded.width, height: decoded.height, scale: request.scale, threads, durationMs: now() - startedAt, bytes: result.png.byteLength,
       })
@@ -228,6 +259,7 @@ export function createImageUpscaleService(options: ImageUpscaleServiceOptions): 
 
   return {
     upscale(request) {
+      if (request.signal?.aborted) return Promise.reject(failure(imageUpscaleMessages.canceled, request.signal.reason))
       if (!Buffer.isBuffer(request.bytes) || request.bytes.byteLength === 0) return Promise.reject(failure(imageUpscaleMessages.unreadable))
       if (!isImageUpscaleScale(request.scale)) return Promise.reject(new Error('放大倍数无效'))
       if (request.width && request.height) {

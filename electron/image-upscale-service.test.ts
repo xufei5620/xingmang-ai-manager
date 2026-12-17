@@ -209,4 +209,36 @@ describe('image upscale service', () => {
     worker.emit('message', { type: 'done', png: png(), width: 8, height: 6 })
     await expect(pending).resolves.toMatchObject({ width: 8 })
   })
+
+  it('terminates the worker immediately when the caller AbortSignal aborts', async () => {
+    const { service, workers } = createService()
+    const controller = new AbortController()
+    const pending = service.upscale({ bytes: Buffer.from('picture'), scale: 2, signal: controller.signal })
+    const worker = await nextWorker(workers)
+    controller.abort(new Error('窗口已关闭'))
+    await expect(pending).rejects.toThrow('已取消图片变清晰。')
+    expect(worker.terminated).toBe(1)
+  })
+
+  it('settles cleanly and terminates the worker if postMessage throws synchronously', async () => {
+    const { service, workers } = createService()
+    const pending = service.upscale({ bytes: Buffer.from('picture'), scale: 2 })
+    await vi.waitFor(() => expect(workers.length).toBe(1))
+    // Simulate a failing postMessage on a fresh service instance
+    const broken = createService({
+      createWorker: () => {
+        const fake = workers[0]
+        const throwing = Object.assign(Object.create(Object.getPrototypeOf(fake)), fake, {
+          terminated: false,
+          postMessage: () => { throw new Error('DataCloneError') },
+          terminate: async () => { throwing.terminated = true; return 0 },
+        })
+        return throwing
+      },
+    })
+    const failed = broken.service.upscale({ bytes: Buffer.from('picture'), scale: 2 })
+    await expect(failed).rejects.toThrow(imageUpscaleMessages.failed)
+    workers[0].emit('message', { type: 'done', png: png(), width: 8, height: 6 })
+    await expect(pending).resolves.toMatchObject({ width: 8 })
+  })
 })

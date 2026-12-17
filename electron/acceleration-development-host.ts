@@ -678,8 +678,24 @@ export function createAccelerationDevelopmentHost(options: {
         if (!child) return
         const worker = child
         try {
-          await ready
-          await rpc('dispose')
+          if (ready) {
+            let readyTimer: ReturnType<typeof setTimeout> | undefined
+            const readyOutcome = await Promise.race([
+              ready.then(
+                () => ({ state: 'ready' as const }),
+                (error: unknown) => ({ state: 'rejected' as const, error }),
+              ),
+              new Promise<{ state: 'timeout' }>((resolve) => {
+                readyTimer = setTimeout(() => resolve({ state: 'timeout' }), 1_500)
+                readyTimer.unref?.()
+              }),
+            ])
+            if (readyTimer) clearTimeout(readyTimer)
+            if (readyOutcome.state === 'rejected') throw readyOutcome.error
+            if (readyOutcome.state === 'ready' && worker.connected) {
+              await rpc('dispose')
+            }
+          }
         } finally { disconnectWorker(worker) }
       })()
       void disposal.catch(() => { disposal = null })

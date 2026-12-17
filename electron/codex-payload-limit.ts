@@ -39,8 +39,10 @@ const sweepDebounceMs = 1_000
 const activePollMs = 30_000
 /** 多久没动静的会话记录不再回头看。 */
 const activeWindowMs = 10 * 60_000
-/** 会话记录目录还没有（没用过 Codex）、或者盯不上时，隔这么久再试一次。 */
+/** 会话记录目录还没有（没用过 Codex）时，隔这么久再试一次。 */
 const watchRetryMs = 60_000
+/** 目录监听发生非 ENOENT 的持久错误（如 ENOSPC / EMFILE / 权限受限）时的指数退避；连续超限后降级纯轮询。 */
+const persistentWatchBackoffMs = [60_000, 300_000, 900_000] as const
 /** 同时记着读到哪的会话记录最多这么多个。 */
 const maxTrackedFiles = 32
 /**
@@ -122,7 +124,7 @@ export interface CodexRolloutWatcherOptions {
   now?: () => number
   log?: (level: 'info' | 'warn', event: string, message: string, detail?: Record<string, unknown>) => void
   /** 测试注入；缺省用 fs.watch 递归盯着目录。onChange 收到的是相对目录的文件路径，拿不到就是 null。 */
-  watch?: (directory: string, onChange: (fileName: string | null) => void, onError: () => void) => { close(): void }
+  watch?: (directory: string, onChange: (fileName: string | null) => void, onError: (error?: unknown) => void) => { close(): void }
   /** 测试注入；缺省 setTimeout / setInterval（unref）。 */
   schedule?: (callback: () => void, delayMs: number) => () => void
 }
@@ -144,11 +146,11 @@ function defaultSchedule(callback: () => void, delayMs: number): () => void {
   return () => clearTimeout(timer)
 }
 
-function defaultWatch(directory: string, onChange: (fileName: string | null) => void, onError: () => void): { close(): void } {
+function defaultWatch(directory: string, onChange: (fileName: string | null) => void, onError: (error?: unknown) => void): { close(): void } {
   const watcher = fs.watch(directory, { recursive: true, persistent: false }, (_event, fileName) => {
     onChange(typeof fileName === 'string' ? fileName : null)
   })
-  watcher.on('error', onError)
+  watcher.on('error', (error) => onError(error))
   return watcher
 }
 
@@ -253,6 +255,7 @@ export function createCodexRolloutWatcher(options: CodexRolloutWatcherOptions) {
   let cancelRetry: (() => void) | null = null
   let running: Promise<void> = Promise.resolve()
   let catchingUp: Promise<void> = Promise.resolve()
+  let consecutivePersistentWatchErrors = 0
   let disposed = false
 
   function log(level: 'info' | 'warn', event: string, message: string, detail?: Record<string, unknown>): void {
@@ -313,6 +316,7 @@ export function createCodexRolloutWatcher(options: CodexRolloutWatcherOptions) {
 
   function queue(fileName: string | null): void {
     if (disposed || !fileName) return
+    consecutivePersistentWatchErrors = 0
     const rollout = rolloutRelativePath(fileName)
     if (!rollout) return
     pending.add(rollout.relative)
@@ -347,26 +351,51 @@ export function createCodexRolloutWatcher(options: CodexRolloutWatcherOptions) {
     }).catch(() => undefined)
   }
 
-  function retryLater(): void {
+  function retryLater(error?: unknown): void {
     if (disposed || cancelRetry) return
+    const code = (error as NodeJS.ErrnoException | undefined)?.code
+    const message = error instanceof Error ? error.message : ''
+    if (code === 'ENOENT' || code === 'ENOTDIR' || (!code && (message === 'ENOENT' || message === 'ENOTDIR'))) {
+      consecutivePersistentWatchErrors = 0
+      cancelRetry = schedule(() => {
+        cancelRetry = null
+        begin()
+      }, watchRetryMs)
+      return
+    }
+    const index = consecutivePersistentWatchErrors
+    consecutivePersistentWatchErrors += 1
+    if (index >= persistentWatchBackoffMs.length) {
+      log('warn', 'codex-payload.watch-degraded', 'Codex 会话目录监听多次失败，已改为定时检查', {
+        code: typeof code === 'string' ? code : 'UNKNOWN',
+        attempts: consecutivePersistentWatchErrors,
+      })
+      return
+    }
+    const delayMs = persistentWatchBackoffMs[index]
+    log('warn', 'codex-payload.watch-retry', 'Codex 会话目录监听出错，稍后重试', {
+      code: typeof code === 'string' ? code : 'UNKNOWN',
+      attempt: consecutivePersistentWatchErrors,
+      retryInMs: delayMs,
+    })
     cancelRetry = schedule(() => {
       cancelRetry = null
       begin()
-    }, watchRetryMs)
+    }, delayMs)
   }
 
   function begin(): void {
     if (disposed || watcher) return
     try {
-      watcher = watchDirectory(options.sessionsDirectory, queue, () => {
+      watcher = watchDirectory(options.sessionsDirectory, queue, (error) => {
         watcher?.close()
         watcher = null
-        retryLater()
+        retryLater(error)
       })
-    } catch {
-      // 还没用过 Codex（目录还没有），或者这个目录盯不上：过一会儿再试，不扫目录。
+    } catch (error) {
+      // 还没用过 Codex（目录还没有），或者这个目录盯不上：区分目录未创建与持久系统错误。
       watcher = null
-      retryLater()
+      retryLater(error)
       return
     }
     log('info', 'codex-payload.watch-started', '开始看 Codex 的对话记录，对话太大发不出去时帮客户换线路')

@@ -1827,7 +1827,7 @@ describe('registerIpcHandlers', () => {
 
       await expect(upscale(trustedEvent(), { assetId: imageId, scale: 4, prompt: '一只猫' })).resolves.toEqual(stored)
       expect(accountAssets.holderOf).toHaveBeenCalledWith(7, 'image', imageId)
-      expect(imageUpscale.upscale).toHaveBeenCalledWith({ bytes: Buffer.from('original-bytes'), width: 320, height: 200, scale: 4 })
+      expect(imageUpscale.upscale).toHaveBeenCalledWith({ bytes: Buffer.from('original-bytes'), width: 320, height: 200, scale: 4, signal: expect.any(AbortSignal) })
       expect(aiAssets.storeLocalBytes).toHaveBeenCalledWith(7, Buffer.from('upscaled-png'))
       expect(mediaAssets.setSource).toHaveBeenCalledWith(7, stored.assetId, 'generated', '一只猫')
 
@@ -12037,12 +12037,14 @@ describe('Antigravity channels', () => {
     const stub: AntigravityService = {
       inspect: vi.fn(async () => ({ supported: true, cliInstalled: false, desktopInstalled: true, configured: false })),
       install: vi.fn(async () => ({ status: { supported: true, cliInstalled: true, desktopInstalled: false, configured: true } })),
+      cancelInstall: vi.fn(() => ({ cancelled: true, reason: null })),
       configure: vi.fn(async () => ({ supported: true, cliInstalled: true, desktopInstalled: false, configured: true })),
       switchSource: vi.fn(async () => ({ status: { supported: true, cliInstalled: true, desktopInstalled: true, configured: false, official: true as const }, message: '已切回官方账号。' })),
       openDesktop: vi.fn(async () => ({ opened: true })),
       openCli: vi.fn(async () => undefined),
       bindFollowKey: vi.fn(),
       follow: vi.fn(async () => undefined),
+      dispose: vi.fn(),
     }
     return stub
   }
@@ -12066,14 +12068,17 @@ describe('Antigravity channels', () => {
     register(service)
     expect(() => electronMocks.handlers.get('antigravity:install')!(trustedEvent(), 'gemini')).toThrow('未知的 Antigravity 安装项')
     expect(antigravity.install).not.toHaveBeenCalled()
+    expect(() => electronMocks.handlers.get('antigravity:cancel-install')!(trustedEvent(), 'gemini')).toThrow('未知的 Antigravity 安装项')
+    expect(antigravity.cancelInstall).not.toHaveBeenCalled()
   })
 
-  it.each(['antigravity:inspect', 'antigravity:install', 'antigravity:open-desktop', 'antigravity:open-cli', 'antigravity:switch-source'])('rejects an untrusted sender for %s', (channel) => {
+  it.each(['antigravity:inspect', 'antigravity:install', 'antigravity:cancel-install', 'antigravity:open-desktop', 'antigravity:open-cli', 'antigravity:switch-source'])('rejects an untrusted sender for %s', (channel) => {
     const { service, antigravity } = withAntigravity()
     register(service)
     expect(() => electronMocks.handlers.get(channel)!(trustedEvent('https://untrusted.example/'), 'cli')).toThrow('已拒绝')
     expect(antigravity.inspect).not.toHaveBeenCalled()
     expect(antigravity.install).not.toHaveBeenCalled()
+    expect(antigravity.cancelInstall).not.toHaveBeenCalled()
     expect(antigravity.openDesktop).not.toHaveBeenCalled()
     expect(antigravity.openCli).not.toHaveBeenCalled()
     expect(antigravity.switchSource).not.toHaveBeenCalled()

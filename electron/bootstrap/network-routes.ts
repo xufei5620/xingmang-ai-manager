@@ -30,6 +30,8 @@ export interface NetworkRoutesOptions {
   accelerationRunning: () => Promise<boolean>
   /** 主窗口建得比这里晚，用到时再取。 */
   mainWindow: () => BrowserWindow | null
+  /** 统一经主窗口事件门发送（含托盘释放态与可信 URL 校验）。 */
+  sendToMainWindow?: (event: 'onProxyBypassEnded' | 'onRelayRouteChanged', payload: undefined) => void
   readAccountSiteId: () => string
 }
 
@@ -118,6 +120,10 @@ export function createNetworkRoutes(options: NetworkRoutesOptions) {
     // 代理软件好了、改回跟随系统代理：界面上「已经改为直接联网」那条提示跟着收起。
     // 窗口是后面才建的，改回最早也在改直连 5 分钟以后，那时早就建好了。
     directEnded: () => {
+      if (options.sendToMainWindow) {
+        options.sendToMainWindow('onProxyBypassEnded', undefined)
+        return
+      }
       const managedMainWindow = mainWindow()
       if (!managedMainWindow || managedMainWindow.isDestroyed()) return
       if (managedMainWindow.webContents.isDestroyed()) return
@@ -248,6 +254,10 @@ export function createNetworkRoutes(options: NetworkRoutesOptions) {
   // 「自动」换了线路：界面重读设置、把工具迁过去（App.tsx，开着的也迁）。窗口还没建好时不用叫，
   // 首屏读设置时读到的就是新线路。
   function notifyRelayRouteChanged(): void {
+    if (options.sendToMainWindow) {
+      options.sendToMainWindow('onRelayRouteChanged', undefined)
+      return
+    }
     const managedMainWindow = mainWindow()
     if (!managedMainWindow || managedMainWindow.isDestroyed()) return
     if (managedMainWindow.webContents.isDestroyed()) return

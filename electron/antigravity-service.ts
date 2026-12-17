@@ -32,6 +32,7 @@ import {
   writeAntigravityGatewayBackup,
 } from './antigravity-config-file'
 import type { InstallationQueueEntryOptions } from './installation-queue'
+import { InstallCancellationRegistry, type InstallCancellationOutcome } from './install-cancellation'
 import {
   buildAntigravityDesktopDebugArguments,
   pickAntigravityDebugPort,
@@ -521,6 +522,8 @@ function defaultIsPlainDirectory(directoryPath: string): boolean {
   }
 }
 
+const exitedLaunchedPids = new Set<number>()
+
 function defaultLaunchProcess(plan: AntigravityDetachedLaunchPlan): Promise<number | null> {
   return new Promise((resolve, reject) => {
     const child = spawn(plan.executable, [...plan.argv], {
@@ -528,11 +531,28 @@ function defaultLaunchProcess(plan: AntigravityDetachedLaunchPlan): Promise<numb
       stdio: 'ignore', windowsHide: plan.windowsHide,
     })
     child.once('error', reject)
+    child.once('exit', () => {
+      if (child.pid !== undefined) {
+        exitedLaunchedPids.add(child.pid)
+        if (exitedLaunchedPids.size > 64) exitedLaunchedPids.delete(exitedLaunchedPids.values().next().value!)
+      }
+    })
     child.once('spawn', () => {
+      if (child.pid !== undefined) exitedLaunchedPids.delete(child.pid)
       child.unref()
       resolve(child.pid ?? null)
     })
   })
+}
+
+function isRealProcessAlive(pid: number): boolean {
+  if (exitedLaunchedPids.has(pid)) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM'
+  }
 }
 
 // codesign 退出码 1 是核对没过，3 是签名完好但不满足钉住的要求（团队、包名）；别的（没跑起来、超时）原样往上抛。
@@ -546,6 +566,8 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
   const isPlainFile = deps.isPlainFile ?? defaultIsPlainFile
   const isPlainDirectory = deps.isPlainDirectory ?? defaultIsPlainDirectory
   const launchProcess = deps.launchProcess ?? defaultLaunchProcess
+  const useRealProcessLiveness = deps.launchProcess === undefined
+  const installCancellations = new InstallCancellationRegistry()
   const pickDebugPort = deps.pickDebugPort ?? pickAntigravityDebugPort
   const watchDesktopChinese = deps.watchDesktopChinese ?? watchAntigravityDesktopChinese
   const isPortOpen = deps.isDebugPortOpen ?? isAntigravityDebugPortOpen
@@ -860,7 +882,7 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
     return { environment, outcome }
   }
 
-  async function installCliNow(onProgress?: (progress: AntigravityProgress) => void): Promise<void> {
+  async function installCliNow(onProgress?: (progress: AntigravityProgress) => void, signal?: AbortSignal): Promise<void> {
     const installed = await (deps.installCli ?? installAntigravityCli)({
       executionMode: deps.executionMode,
       platform,
@@ -868,6 +890,7 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
       env,
       homeDirectory: userHome,
       fetchImpl: deps.fetch,
+      ...(signal ? { signal } : {}),
       onProgress: (progress) => onProgress?.({ target: 'cli', phase: 'downloading', percent: progress.percent }),
       bucket: { onFallback: (reason) => log('warn', 'antigravity.cli.bucket-fallback', 'Antigravity 命令行存储桶这一路没走通，改去谷歌下载', { reason }) },
       onUserPathFailed: (error) => log('warn', 'antigravity.cli.user-path-failed', 'Antigravity 命令行已装好，没能加进用户 PATH，客户自己开的终端可能找不到 agy', { error }),
@@ -880,7 +903,7 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
     })
   }
 
-  async function installDesktopNow(onProgress?: (progress: AntigravityProgress) => void): Promise<void> {
+  async function installDesktopNow(onProgress?: (progress: AntigravityProgress) => void, signal?: AbortSignal): Promise<void> {
     // 两个平台都先从存储桶下；为什么没走通只进运行日志（detail 开头是桶里那个包的名字）。
     const bucket = { onFallback: (detail: string) => log('warn', 'antigravity.desktop.bucket-fallback', 'Antigravity 桌面端存储桶这一路没走通，改去谷歌下载', { detail }) }
     if (platform === 'win32') {
@@ -891,6 +914,7 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
         env,
         homeDirectory: userHome,
         fetchImpl: deps.fetch,
+        ...(signal ? { signal } : {}),
         onProgress: (progress) => onProgress?.({ target: 'desktop', phase: progress.phase, percent: progress.percent }),
         bucket,
         ...(deps.withVendorDownloadRoute ? { withVendorDownloadRoute: deps.withVendorDownloadRoute } : {}),
@@ -904,6 +928,7 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
       userHome,
       environment: env,
       fetch: deps.fetch,
+      ...(signal ? { signal } : {}),
       runProcess: (plan) => execute({ executable: plan.executable, argv: [...plan.argv] }, {
         env: commandEnvironment(env), trustedOnly: false, timeoutMs: plan.timeoutMs, maxOutputBytes: 8 * 1024 * 1024,
       }),
@@ -930,14 +955,24 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
   ): Promise<AntigravityInstallResult> {
     if (target !== 'cli' && target !== 'desktop') throw new Error('未知的 Antigravity 安装项')
     assertSupported()
-    // 桌面端要跑谷歌的安装程序，同一时刻只能有一个系统安装程序在跑：排在别的安装后面时卡片写「排队中」，
-    // 轮到了先换回点下去时那句。
-    await deps.enqueue(antigravityInstallQueueKey(target), () => target === 'cli' ? installCliNow(onProgress) : installDesktopNow(onProgress), {
-      waitNotice: {
-        waiting: () => onProgress?.({ target, phase: 'queued', percent: null }),
-        started: () => onProgress?.({ target, phase: 'preparing', percent: null }),
-      },
-    })
+    const key = antigravityInstallQueueKey(target)
+    const cancellation = installCancellations.has(key) ? null : installCancellations.begin(key)
+    try {
+      // 桌面端要跑谷歌的安装程序，同一时刻只能有一个系统安装程序在跑：排在别的安装后面时卡片写「排队中」，
+      // 轮到了先换回点下去时那句。
+      await deps.enqueue(key, () => {
+        cancellation?.throwIfCancelled()
+        const signal = cancellation?.signal
+        return target === 'cli' ? installCliNow(onProgress, signal) : installDesktopNow(onProgress, signal)
+      }, {
+        waitNotice: {
+          waiting: () => onProgress?.({ target, phase: 'queued', percent: null }),
+          started: () => onProgress?.({ target, phase: 'preparing', percent: null }),
+        },
+      })
+    } finally {
+      cancellation?.release()
+    }
     // Mac 上命令行装好了，让客户自己开的终端能直接敲 agy（同以前，只是那一段不再读设置）。
     if (target === 'cli') await ensureCliOnPath()
     // 选了官方账号：装好就完，不签密钥、不写设置，打开后客户用自己的 Google 账号登录。
@@ -1306,6 +1341,7 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
       injection: chinese.injection,
       resolveListeners,
       ...(portOpen ? { portOpen } : {}),
+      ...(useRealProcessLiveness ? { isProcessAlive: () => isRealProcessAlive(pid) } : {}),
       log,
     })
   }
@@ -1434,7 +1470,18 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
     return enqueueForAccount(antigravityCliLaunchQueueKey(workspace, platform), () => openCliNow(workspace, resolveKey), accountWork)
   }
 
-  return { inspect, install, configure, switchSource, openDesktop, openCli, bindFollowKey, follow }
+  function cancelInstall(target: AntigravityTarget): InstallCancellationOutcome {
+    if (target !== 'cli' && target !== 'desktop') throw new Error('未知的 Antigravity 安装项')
+    return installCancellations.cancel(antigravityInstallQueueKey(target))
+  }
+
+  function dispose(): void {
+    stopChinese()
+    installCancellations.cancel(antigravityInstallQueueKey('cli'))
+    installCancellations.cancel(antigravityInstallQueueKey('desktop'))
+  }
+
+  return { inspect, install, cancelInstall, configure, switchSource, openDesktop, openCli, bindFollowKey, follow, dispose }
 }
 
 export type AntigravityService = ReturnType<typeof createAntigravityService>

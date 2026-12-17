@@ -1,3 +1,4 @@
+import fs from 'node:fs'
 import path from 'node:path'
 import {
   ensureSafeDataDirectory,
@@ -79,26 +80,47 @@ export interface PlatformPreferenceStore {
 
 export class PlatformSettingsStore implements PlatformPreferenceStore {
   private tail: Promise<unknown> = Promise.resolve()
+  private cached: { identity: string | null; value: PlatformPreferences } | null = null
   constructor(
     private readonly filename: string,
     private readonly fallbackTheme: PlatformThemePreference = 'system',
   ) {}
 
+  private statIdentity(): string | null | undefined {
+    try {
+      const stats = fs.lstatSync(this.filename, { bigint: true })
+      if (!stats.isFile() || stats.isSymbolicLink() || stats.nlink !== 1n) return undefined
+      return `${stats.dev}:${stats.ino}:${stats.size}:${stats.mtimeNs}`
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code === 'ENOENT' ? null : undefined
+    }
+  }
+
   read(): PlatformPreferences {
+    const identity = this.statIdentity()
+    if (this.cached && identity !== undefined && this.cached.identity === identity) {
+      return { ...this.cached.value }
+    }
     const source = readSafeUtf8FileSync(
       this.filename,
       '系统界面设置',
       16 * 1024,
     )
-    if (source === null)
-      return {
+    if (source === null) {
+      const value: PlatformPreferences = {
         version: 1,
         themePreference: this.fallbackTheme,
         highContrast: false,
       }
+      if (identity === null) this.cached = { identity: null, value }
+      return { ...value }
+    }
     try {
-      return parsePlatformPreferences(JSON.parse(source))
+      const value = parsePlatformPreferences(JSON.parse(source))
+      if (identity !== undefined) this.cached = { identity, value }
+      return { ...value }
     } catch (error) {
+      this.cached = null
       throw new Error(
         error instanceof SyntaxError
           ? '系统界面设置无法读取，原文件已保留。'
@@ -113,6 +135,7 @@ export class PlatformSettingsStore implements PlatformPreferenceStore {
     const task = this.tail
       .catch(() => undefined)
       .then(async () => {
+        this.cached = null
         const next = parsePlatformPreferences({ ...this.read(), ...patch })
         ensureSafeDataDirectory(path.dirname(this.filename), '系统界面设置目录')
         await writeAtomicSafeUtf8File(
@@ -120,7 +143,9 @@ export class PlatformSettingsStore implements PlatformPreferenceStore {
           JSON.stringify(next, null, 2) + '\n',
           '系统界面设置',
         )
-        return next
+        const identity = this.statIdentity()
+        this.cached = identity !== undefined ? { identity, value: next } : null
+        return { ...next }
       })
     this.tail = task
     return task

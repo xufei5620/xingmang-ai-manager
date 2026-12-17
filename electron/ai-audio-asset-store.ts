@@ -275,6 +275,37 @@ export class AiAudioAssetStore {
     }
   }
 
+  /**
+   * Verifies ownership, reparse/single-link invariants and audio header/metadata
+   * from the leading bytes without buffering up to 128 MB into RAM.
+   */
+  async readOwnedMetadata(userId: number, assetId: string): Promise<AiStoredAudioAsset> {
+    assertUserId(userId)
+    assertAssetId(assetId)
+    const filePath = await this.locateOwned(userId, assetId)
+    try {
+      const parsed = await withVerifiedAudio(filePath, this.maximumAudioBytes, async (handle, totalBytes) => {
+        const prefixLength = Math.min(64 * 1024, totalBytes)
+        const prefix = await readExactly(handle, 0, prefixLength)
+        const inspection = inspectAudio(prefix)
+        let metadata = inspectAudioMetadata(prefix, inspection.mimeType)
+        if (metadata.durationSeconds === undefined && inspection.mimeType === 'audio/mp4' && totalBytes > prefixLength && totalBytes <= 4 * 1024 * 1024) {
+          metadata = inspectAudioMetadata(await handle.readFile(), inspection.mimeType)
+        }
+        return { mimeType: inspection.mimeType, metadata }
+      })
+      return {
+        assetId,
+        localUrl: `xingmang-asset://audio/${assetId}`,
+        mimeType: parsed.mimeType,
+        fileName: path.basename(filePath),
+        ...parsed.metadata,
+      }
+    } catch (error) {
+      throw this.missingIfGone(assetId, error)
+    }
+  }
+
   async readOwned(userId: number, assetId: string): Promise<AiAudioOwnedAssetRead> {
     assertUserId(userId)
     assertAssetId(assetId)
@@ -356,7 +387,7 @@ export class AiAudioAssetStore {
 
   async removeOwned(userId: number, assetId: string): Promise<void> {
     const filePath = await this.resolveOwnedFilePath(userId, assetId)
-    await readBoundedAudio(filePath, this.maximumAudioBytes)
+    await this.readOwnedMetadata(userId, assetId)
     await removeSafeDataFile(filePath, FILE_LABEL)
     this.locator.forget(assetId)
   }
@@ -442,7 +473,7 @@ export class AiAudioAssetStore {
 
   async revealInFolder(userId: number, assetId: string, authorize?: () => void | Promise<void>): Promise<void> {
     if (!this.nativeOperations) throw new Error('当前环境不支持在文件夹中定位')
-    await this.readOwned(userId, assetId)
+    await this.readOwnedMetadata(userId, assetId)
     // The path handed to the OS gets the same checks as every other one,
     // instead of a second pass over the date folders with a synchronous
     // exists check in each.
@@ -453,7 +484,7 @@ export class AiAudioAssetStore {
 
   async contextMenu(userId: number, assetId: string, authorize?: () => void | Promise<void>): Promise<void> {
     if (!this.nativeOperations) throw new Error('当前环境不支持音频右键菜单')
-    await this.readOwned(userId, assetId)
+    await this.readOwnedMetadata(userId, assetId)
     await this.nativeOperations.showContextMenu([
       { id: 'save-as', label: '音频另存为', run: async () => { await this.saveAs(userId, assetId, authorize) } },
       { id: 'reveal-in-folder', label: '在文件夹中显示', run: () => this.revealInFolder(userId, assetId, authorize) },

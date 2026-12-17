@@ -409,7 +409,13 @@ export function parseFeishuEvent(payload: unknown, context: FeishuEventContext):
     if (sender.sender_type !== 'user' || !openId || !messageId) return { eventId, inbound: null }
     const direct = message.chat_type === 'p2p'
     const chatId = stringField(message.chat_id)
-    if (direct && chatId) context.p2pChats.set(openId, chatId)
+    if (direct && chatId) {
+      context.p2pChats.delete(openId)
+      context.p2pChats.set(openId, chatId)
+      while (context.p2pChats.size > 1_024) {
+        context.p2pChats.delete(context.p2pChats.keys().next().value!)
+      }
+    }
     const peer: RemotePeer = { channel: 'feishu', userId: openId }
     const sentAt = parseMillis(message.create_time)
     const base = { peer, direct, replyContext: messageId, ...(sentAt ? { sentAt } : {}) }
@@ -639,10 +645,21 @@ function defaultCreateSocket(url: string): FeishuSocket {
   return new WebSocket(url)
 }
 
-function defaultSleep(milliseconds: number): Promise<void> {
+function defaultSleep(milliseconds: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve()
+      return
+    }
+    const timer = setTimeout(done, milliseconds)
     // 退出时不为了一次重发拖着进程；道别那句另有自己的时限。
-    setTimeout(resolve, milliseconds).unref?.()
+    timer.unref?.()
+    function done(): void {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', done)
+      resolve()
+    }
+    signal?.addEventListener('abort', done, { once: true })
   })
 }
 
@@ -671,6 +688,8 @@ class FeishuRemoteChannel implements RemoteChannelAdapter {
   private reconnectTimer: NodeJS.Timeout | null = null
   private handshakeTimer: NodeJS.Timeout | null = null
   private abort: AbortController | null = null
+  private lifecycleAbort: AbortController | null = null
+  private sendAbort = new AbortController()
   /** cancelPendingSends 一次加一（M14）：发消息时记下，等完重发回来变了，就是关遥控时让停的，不再发。 */
   private sendEpoch = 0
   private readonly fragments = new FeishuFragmentCache()
@@ -689,6 +708,7 @@ class FeishuRemoteChannel implements RemoteChannelAdapter {
     await this.stop()
     this.handlers = handlers
     this.running = true
+    this.lifecycleAbort = new AbortController()
     let stored: string | null
     try {
       stored = await this.deps.readCredential()
@@ -716,6 +736,8 @@ class FeishuRemoteChannel implements RemoteChannelAdapter {
     this.generation += 1
     this.abort?.abort()
     this.abort = null
+    this.lifecycleAbort?.abort()
+    this.lifecycleAbort = null
     this.clearTimers()
     const socket = this.socket
     this.socket = null
@@ -734,6 +756,8 @@ class FeishuRemoteChannel implements RemoteChannelAdapter {
 
   cancelPendingSends(): void {
     this.sendEpoch += 1
+    this.sendAbort.abort()
+    this.sendAbort = new AbortController()
   }
 
   async send(peer: RemotePeer, message: RemoteOutbound): Promise<void> {
@@ -782,6 +806,7 @@ class FeishuRemoteChannel implements RemoteChannelAdapter {
           timeoutMs: imageRequestTimeoutMs,
           maxResponseBytes: maxBytes,
           label,
+          ...(this.lifecycleAbort ? { signal: this.lifecycleAbort.signal } : {}),
         })
       } catch (error) {
         if (error instanceof RemoteHttpError && error.reason === 'oversize') return { ok: false, reason: 'too-large' }
@@ -827,6 +852,7 @@ class FeishuRemoteChannel implements RemoteChannelAdapter {
         timeoutMs: requestTimeoutMs,
         maxResponseBytes,
         label,
+        ...(this.lifecycleAbort ? { signal: this.lifecycleAbort.signal } : {}),
       })
       this.noteServerTime(response.serverTime)
       const payload = isRecord(response.payload) ? response.payload : {}
@@ -849,11 +875,15 @@ class FeishuRemoteChannel implements RemoteChannelAdapter {
     // 只认一次，手机上不会出现两条一样的（尤其是审批卡，两张卡同一个编号会让人以为要点两次）。
     const body = { ...message, uuid: randomUUID() }
     const epoch = this.sendEpoch
+    const sendSignal = this.sendAbort.signal
+    const requestSignal = this.lifecycleAbort
+      ? AbortSignal.any([this.lifecycleAbort.signal, sendSignal])
+      : sendSignal
     let tokenRefreshed = false
     let retries = 0
     for (;;) {
       // 电脑上关了遥控（M14）：等着重发、换完令牌要再发的这一条不再发。不然手机上先收到「已关闭」，过几秒又冒出一条。
-      if (epoch !== this.sendEpoch) {
+      if (epoch !== this.sendEpoch || sendSignal.aborted) {
         this.deps.log('info', 'feishu.send-cancelled', { retry: retries })
         throw new Error('飞书遥控已关闭，这条消息不再发送')
       }
@@ -870,8 +900,13 @@ class FeishuRemoteChannel implements RemoteChannelAdapter {
           timeoutMs: requestTimeoutMs,
           maxResponseBytes,
           label,
+          signal: requestSignal,
         })
       } catch (error) {
+        if (epoch !== this.sendEpoch || sendSignal.aborted) {
+          this.deps.log('info', 'feishu.send-cancelled', { retry: retries })
+          throw new Error('飞书遥控已关闭，这条消息不再发送')
+        }
         const reason = transientFeishuRequestFailure(error)
         if (!reason) throw error
         if (retries >= sendRetryDelaysMs.length) {
@@ -879,7 +914,7 @@ class FeishuRemoteChannel implements RemoteChannelAdapter {
           throw error
         }
         this.deps.log('warn', 'feishu.send-retry', { reason, retry: retries + 1 })
-        await this.sleep(sendRetryDelaysMs[retries])
+        await this.sleep(sendRetryDelaysMs[retries], requestSignal)
         retries += 1
         continue
       }
@@ -895,7 +930,7 @@ class FeishuRemoteChannel implements RemoteChannelAdapter {
       }
       if (outcome === 'retry' && retries < sendRetryDelaysMs.length) {
         this.deps.log('warn', 'feishu.send-retry', { status: response.status, code, retry: retries + 1 })
-        await this.sleep(sendRetryDelaysMs[retries])
+        await this.sleep(sendRetryDelaysMs[retries], requestSignal)
         retries += 1
         continue
       }
@@ -904,8 +939,9 @@ class FeishuRemoteChannel implements RemoteChannelAdapter {
     }
   }
 
-  private sleep(milliseconds: number): Promise<void> {
-    return (this.options.sleep ?? defaultSleep)(milliseconds)
+  private sleep(milliseconds: number, signal?: AbortSignal): Promise<void> {
+    if (this.options.sleep) return this.options.sleep(milliseconds)
+    return defaultSleep(milliseconds, signal)
   }
 
   private noteServerTime(serverTime: number | undefined): void {

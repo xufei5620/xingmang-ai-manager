@@ -7,7 +7,7 @@ import type {
   Session,
   WebContents,
 } from 'electron'
-import { AppSettingsStore } from '../app-settings'
+import { getSharedAppSettingsStore } from '../app-settings'
 import { ipcEventChannels, type RendererNavigationTarget } from '../ipc-contract'
 import { isTrustedIpcSenderUrl, type ApplicationUrlPolicy } from '../security'
 import { platformChannels } from './contract'
@@ -117,7 +117,7 @@ export function installPlatformSystemApi(
           }),
         )
       if (!service) {
-        const existing = new AppSettingsStore(
+        const existing = getSharedAppSettingsStore(
           path.join(options.app.getPath('userData'), 'settings.json'),
         )
         const store = new PlatformSettingsStore(

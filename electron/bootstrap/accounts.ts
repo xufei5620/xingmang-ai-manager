@@ -26,6 +26,8 @@ export interface AccountStorageOptions {
   linuxPasswordStore: string | null
   /** 主窗口建得比这里晚，用到时再取。 */
   mainWindow: () => BrowserWindow | null
+  /** 统一经主窗口事件门发送（含托盘释放态与可信 URL 校验）。 */
+  sendVaultRecovered?: () => void
 }
 
 export function createAccountStorage(options: AccountStorageOptions) {
@@ -64,6 +66,10 @@ export function createAccountStorage(options: AccountStorageOptions) {
         reason === 'decrypt' ? '本地登录记录无法解密，已保留原密文备份并重建账号存储'
           : '本地登录记录文件已损坏，已保留原文件备份并重建账号存储', { reason, backupFileName }),
       emit: () => {
+        if (options.sendVaultRecovered) {
+          options.sendVaultRecovered()
+          return
+        }
         const managedMainWindow = mainWindow()
         if (!managedMainWindow || managedMainWindow.isDestroyed()) return
         if (managedMainWindow.webContents.isDestroyed()) return

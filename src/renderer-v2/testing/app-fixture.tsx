@@ -764,6 +764,7 @@ const methods = {
     antigravityStatus.configured = true
     return { status: structuredClone(antigravityStatus) }
   },
+  cancelAntigravityInstall: async () => ({ cancelled: false, reason: '该工具当前没有正在进行的安装。' }),
   openAntigravityDesktop: async () => {
     if (!antigravityStatus.official) antigravityStatus.configured = true
     return antigravityMode === 'closeFirst' ? { opened: false, closeFirst: true as const } : { opened: true }

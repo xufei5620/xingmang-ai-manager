@@ -1,8 +1,12 @@
-import { execFileSync, spawn } from 'node:child_process'
+import { execFile, execFileSync, spawn } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
+import { promisify } from 'node:util'
 import { buildPowerShellModuleImportStatement } from './powershell-module-imports'
 import { absoluteWindowsDirectory, pathWithinWindowsRoot, resolveWindowsSystemRoot } from './windows-system-root'
+
+const execFileAsync = promisify(execFile)
+const MAX_PROGRAM_FILES_ACL_CACHE_ENTRIES = 512
 
 export { deriveWindowsSystemRoot, pathWithinWindowsRoot } from './windows-system-root'
 
@@ -74,7 +78,11 @@ export function createProgramFilesAclCache(ttlMs: number = programFilesAclCacheT
       return entry.trusted
     },
     write(key, trusted, now) {
+      entries.delete(key)
       entries.set(key, { trusted, checkedAt: now })
+      while (entries.size > MAX_PROGRAM_FILES_ACL_CACHE_ENTRIES) {
+        entries.delete(entries.keys().next().value!)
+      }
     },
   }
 }
@@ -287,6 +295,118 @@ export function resolveWindowsMachinePaths(
 
 export const windowsMachinePaths = resolveWindowsMachinePaths
 
+async function registryValueAsync(systemRoot: string, key: string, name: string): Promise<string | null> {
+  const executable = path.win32.join(systemRoot, 'System32', 'reg.exe')
+  try {
+    const { stdout } = await execFileAsync(executable, ['query', key, '/v', name, '/reg:64'], {
+      encoding: 'utf8',
+      env: {
+        SystemRoot: systemRoot,
+        WINDIR: systemRoot,
+        PATH: path.win32.join(systemRoot, 'System32'),
+      },
+      windowsHide: true,
+      timeout: 5_000,
+      maxBuffer: 64 * 1024,
+    })
+    const escapedName = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    return stdout.match(new RegExp(
+      `^\\s*${escapedName}\\s+REG_(?:EXPAND_)?SZ\\s+(.+?)\\s*$`,
+      'im',
+    ))?.[1] ?? null
+  } catch {
+    return null
+  }
+}
+
+async function knownFoldersFromWindowsAsync(systemRoot: string): Promise<WindowsKnownFolders> {
+  const system32 = path.win32.join(systemRoot, 'System32')
+  const powershell = path.win32.join(system32, 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+  if (!fs.existsSync(powershell)) return {}
+  const script = [
+    "$ProgressPreference = 'SilentlyContinue'",
+    '$OutputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)',
+    '[pscustomobject]@{',
+    '  programFiles = [Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFiles)',
+    '  programFilesX86 = [Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFilesX86)',
+    '  programData = [Environment]::GetFolderPath([Environment+SpecialFolder]::CommonApplicationData)',
+    '} | ConvertTo-Json -Compress',
+  ].join('\n')
+  try {
+    const { stdout } = await execFileAsync(powershell, [
+      '-NoLogo',
+      '-NoProfile',
+      '-NonInteractive',
+      '-EncodedCommand',
+      Buffer.from(script, 'utf16le').toString('base64'),
+    ], {
+      encoding: 'utf8',
+      env: {
+        SystemRoot: systemRoot,
+        WINDIR: systemRoot,
+        PATH: system32,
+        PSModulePath: '',
+      },
+      windowsHide: true,
+      timeout: 5_000,
+      maxBuffer: 64 * 1024,
+    })
+    return parseKnownFolders(stdout)
+  } catch {
+    return {}
+  }
+}
+
+let primeMachinePathsPromise: Promise<WindowsMachinePaths> | null = null
+
+/**
+ * Prewarms the cached WindowsMachinePaths asynchronously during cold start so
+ * later synchronous `resolveWindowsMachinePaths()` callers hit memory instead
+ * of spawning blocking `reg.exe` / `powershell.exe` subprocesses.
+ */
+export function primeWindowsMachinePathsAsync(): Promise<WindowsMachinePaths> {
+  if (process.platform !== 'win32') return Promise.reject(new Error('Windows 机器目录解析仅支持 Windows'))
+  if (cachedMachinePaths) return Promise.resolve(cachedMachinePaths)
+  primeMachinePathsPromise ??= (async () => {
+    const systemRoot = resolveWindowsSystemRoot()
+    const systemDrive = path.win32.parse(systemRoot).root
+    const currentVersion = 'HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion'
+    const [pfRaw, pf86Raw, pdRaw] = await Promise.all([
+      registryValueAsync(systemRoot, currentVersion, 'ProgramFilesDir'),
+      registryValueAsync(systemRoot, currentVersion, 'ProgramFilesDir (x86)'),
+      registryValueAsync(systemRoot, `${currentVersion}\\Explorer\\Shell Folders`, 'Common AppData'),
+    ])
+    const registry: WindowsKnownFolders = {
+      programFiles: validatedRegistryFolder(pfRaw),
+      programFilesX86: validatedRegistryFolder(pf86Raw),
+      programData: validatedRegistryFolder(pdRaw),
+    }
+    const powershell = registry.programFiles && registry.programFilesX86 && registry.programData
+      ? {}
+      : await knownFoldersFromWindowsAsync(systemRoot)
+    const result: WindowsMachinePaths = {
+      systemRoot,
+      system32: path.win32.join(systemRoot, 'System32'),
+      programFiles: absoluteWindowsDirectory(
+        registry.programFiles ?? powershell.programFiles ?? path.win32.join(systemDrive, 'Program Files'),
+        'Program Files',
+      ),
+      programFilesX86: (registry.programFilesX86 ?? powershell.programFilesX86)?.trim()
+        ? absoluteWindowsDirectory((registry.programFilesX86 ?? powershell.programFilesX86)!, 'Program Files (x86)')
+        : null,
+      programData: absoluteWindowsDirectory(
+        registry.programData ?? powershell.programData ?? path.win32.join(systemDrive, 'ProgramData'),
+        'ProgramData',
+      ),
+    }
+    cachedMachinePaths = result
+    return result
+  })().finally(() => {
+    primeMachinePathsPromise = null
+  })
+  return primeMachinePathsPromise
+}
+
 function stringArray(value: unknown): string[] | null {
   if (!Array.isArray(value) || value.length > 256) return null
   const result = value.filter((entry): entry is string => typeof entry === 'string' && entry.length <= 256)
@@ -459,6 +579,7 @@ export function inspectProgramFilesAclAsync(
       settled = true
       clearTimeout(timer)
       if (error) {
+        child.stdout?.destroy()
         child.kill()
         reject(error)
         return

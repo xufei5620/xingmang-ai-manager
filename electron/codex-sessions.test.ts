@@ -1306,4 +1306,22 @@ describe('CodexSessionsService journal compaction', () => {
     expect(fs.existsSync(archivedAgain.rolloutPath)).toBe(false)
     expect(fs.readFileSync(sessions.operationJournalPath, 'utf8')).toBe('')
   })
+
+  it('supports O(1) getSummaryById and single-connection listAll', async () => {
+    const data = fixture('session-a')
+    const database = createThreadsDatabase(data.databasePath, true)
+    insertThread(database, { id: 'session-a', rolloutPath: data.rolloutPath, cwd: '/workspace/a', updatedAt: 2000 })
+    insertThread(database, { id: 'session-b', rolloutPath: data.rolloutPath, cwd: '/workspace/b', updatedAt: 1000 })
+    database.close()
+    const sessions = service(data)
+
+    const summary = await sessions.getSummaryById('session-a')
+    expect(summary?.id).toBe('session-a')
+    expect(summary?.cwd).toBe('/workspace/a')
+    expect(await sessions.getSummaryById('missing-id')).toBeNull()
+
+    const all = await sessions.listAll()
+    expect(all.mutationsAllowed).toBe(true)
+    expect(all.items.map((item) => item.id)).toEqual(['session-a', 'session-b'])
+  })
 })
