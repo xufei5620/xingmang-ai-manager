@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { createRequire } from 'node:module'
+import fc from 'fast-check'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   CLI_HOOK_SCRIPT_NAME,
@@ -335,6 +336,80 @@ describe('Codex notify', () => {
     expect(user.notify).toEqual(['notify-send', 'Codex'])
     removeCodexCliNotify(fresh)
     expect('notify' in fresh).toBe(false)
+  })
+
+  // What Codex desktop 26.1212 on Windows left in a real config.toml around a user's own notify (yoyo's PC,
+  // 2026-12-17); around ours it is the same shape with our argv in the JSON.
+  const wrapperExe = 'C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1212.4238.0_x64__2p2nqsd0c76g0\\app\\resources\\cua_node\\bin\\node_modules\\@oai\\sky\\bin\\windows\\codex-computer-use.exe'
+  const windowsInvocation: CliHookInvocation = {
+    nodeExecutable: 'C:\\Program Files\\nodejs\\node.exe',
+    scriptPath: 'C:\\Program Files\\星芒AI管理工具\\resources\\bundled-catalog\\cli-hooks\\xingmang-hook.cjs',
+    eventsDirectory: 'C:\\Users\\me\\AppData\\Roaming\\xingmang-ai-manager\\cli-events',
+    platform: 'win32',
+  }
+  const argvOf = (invocation: CliHookInvocation) => [invocation.nodeExecutable, invocation.scriptPath, 'codex', invocation.eventsDirectory]
+  const wrapped = (previous: unknown[]) => [wrapperExe, 'turn-ended', '--previous-notify', JSON.stringify(previous)]
+  const oldOurs = ['C:\\Program Files\\nodejs\\node.exe', 'D:\\旧位置\\resources\\bundled-catalog\\cli-hooks\\xingmang-hook.cjs', 'codex', windowsInvocation.eventsDirectory]
+
+  it('reads our argv from inside the computer-use wrapper Codex desktop puts around notify', () => {
+    const config = { notify: wrapped(argvOf(windowsInvocation)) }
+    const targets = managedCliHookTargets('codex', config)
+    expect(targets).toEqual([{ nodeExecutable: windowsInvocation.nodeExecutable, scriptPath: windowsInvocation.scriptPath }])
+    // The wrapper itself is Codex's: it is neither our program nor our script, so it is not "an old location".
+    expect(cliHookTargetsStale(targets, [windowsInvocation.scriptPath], { exists: () => true, platform: 'win32' })).toBe(false)
+    // Inside the wrapper our own entry is still judged as before.
+    const old = managedCliHookTargets('codex', { notify: wrapped(oldOurs) })
+    expect(cliHookTargetsStale(old, [windowsInvocation.scriptPath], { exists: () => true, platform: 'win32' })).toBe(true)
+  })
+
+  it('rewrites only our argv inside the wrapper and keeps the wrapper', () => {
+    const config: Record<string, unknown> = { notify: wrapped(oldOurs) }
+    applyCodexCliNotify(config, windowsInvocation)
+    expect(config.notify).toEqual(wrapped(argvOf(windowsInvocation)))
+    // Codex on a Mac ships the same helper without .exe; a forward-slash path is recognised the same way.
+    const mac: Record<string, unknown> = { notify: ['/Applications/Codex.app/Contents/Resources/cua_node/bin/node_modules/@oai/sky/bin/darwin/codex-computer-use', 'turn-ended', '--previous-notify', JSON.stringify(['/old/node', '/old/bundled-catalog/cli-hooks/xingmang-hook.cjs', 'codex', '/old/events'])] }
+    applyCodexCliNotify(mac, posixInvocation)
+    expect(mac.notify).toEqual([(mac.notify as string[])[0], 'turn-ended', '--previous-notify', JSON.stringify(argvOf(posixInvocation))])
+  })
+
+  it('takes back only our argv from the wrapper and leaves the wrapper for Codex', () => {
+    const config: Record<string, unknown> = { notify: wrapped(argvOf(windowsInvocation)) }
+    removeCodexCliNotify(config)
+    expect(config.notify).toEqual([wrapperExe, 'turn-ended'])
+    // Nothing of ours left: a second take-back and a rewrite both leave it alone.
+    removeCodexCliNotify(config)
+    applyCodexCliNotify(config, windowsInvocation)
+    expect(config.notify).toEqual([wrapperExe, 'turn-ended'])
+  })
+
+  it('leaves a wrapper around a user command, an unreadable one and a doubly wrapped one as Codex wrote them', () => {
+    const user = wrapped(['powershell', '-NoProfile', '-File', 'C:/Users/me/.claude/scripts/voice-stop.ps1'])
+    const unreadable = [wrapperExe, 'turn-ended', '--previous-notify', `["${windowsInvocation.scriptPath}"`]
+    for (const notify of [user, unreadable, [wrapperExe, 'turn-ended']]) {
+      const config: Record<string, unknown> = { notify: [...notify] }
+      expect(managedCliHookTargets('codex', config)).toEqual([])
+      applyCodexCliNotify(config, windowsInvocation)
+      removeCodexCliNotify(config)
+      expect(config.notify).toEqual(notify)
+    }
+    const twice: Record<string, unknown> = { notify: wrapped(wrapped(oldOurs)) }
+    expect(managedCliHookTargets('codex', twice)).toEqual([{ nodeExecutable: oldOurs[0], scriptPath: oldOurs[1] }])
+    applyCodexCliNotify(twice, windowsInvocation)
+    expect(twice.notify).toEqual(wrapped(wrapped(argvOf(windowsInvocation))))
+  })
+
+  it('never touches the wrapper part, whatever Codex wraps (with random inputs)', () => {
+    const arg = fc.string({ maxLength: 40 })
+    fc.assert(fc.property(fc.array(arg, { maxLength: 4 }), fc.array(arg, { maxLength: 4 }), fc.boolean(), (extra, previous, ours) => {
+      const inner = ours ? [...previous, windowsInvocation.scriptPath] : previous
+      const original = [wrapperExe, 'turn-ended', ...extra.filter((value) => value !== '--previous-notify'), '--previous-notify', JSON.stringify(inner)]
+      const config: Record<string, unknown> = { notify: [...original] }
+      applyCodexCliNotify(config, windowsInvocation)
+      const notify = config.notify as unknown[]
+      // Everything before the JSON stays exactly as Codex wrote it.
+      expect(notify.slice(0, -1)).toEqual(original.slice(0, -1))
+      expect(notify.at(-1)).toBe(ours || previous.some((value) => value.includes(CLI_HOOK_SCRIPT_NAME)) ? JSON.stringify(argvOf(windowsInvocation)) : original.at(-1))
+    }))
   })
 })
 
