@@ -11,7 +11,7 @@ import {
   managedKeyQuotaExhaustedMessage,
   revokedAccountKeyMessage,
 } from '../../account-key-quota'
-import { createMemoryManagedKeyReplacementStore, type ManagedKeyReplacementStore } from '../../managed-key-replacement-store'
+import { createMemoryManagedKeyReplacementStore, type ManagedKeyReplacementStore, type PendingKeyLimit } from '../../managed-key-replacement-store'
 import { configureManagedClis, type ManagedCliConfigurationOutcome, type ManagedCliKeyStoreLike } from '../../account-cli-provisioner'
 import { InstallAccountGateError } from '../../install-account-gate'
 import { requestDiagnosticsOf } from '../../request-diagnostics'
@@ -72,8 +72,8 @@ export interface IpcHandlerContext {
   automaticProvisioning: ManagedCliProvisioningService
   /** 用户亲手点的「重新写入密钥」：读坏的额度记录可以清掉再签。 */
   explicitProvisioning: ManagedCliProvisioningService
-  /** 客户在密钥页点「确认更换」：撤销时已过有效期的那把，照抄额度上限、去掉有效期换新（KEY-04）。 */
-  confirmedExpiryProvisioning: ManagedCliProvisioningService
+  /** 切号后等勾选工具写好再恢复已安装的画图技能。identity 含站点、账号和本次登录的版本号。 */
+  switchedSkillAccount?: { identity: string; siteId: 'solov' | 'solov-api'; userId: number }
   currentBackupAccountId(): string | null
   readBackupAccountContext(): Promise<ConfigBackupAccountContext | null>
   backupBeforeReset(provider: ProviderId): Promise<void>
@@ -155,9 +155,16 @@ export function createIpcHandlerContext(
   // 撤销一把工具正在用、又设了限制的 Key 时把限制落盘，换上的新 Key 照抄（见
   // inheritedKeySettings）；换新成功再删。读不到这份记录就停下，不签不限额的。
   const keyReplacements = options.keyReplacements ?? createMemoryManagedKeyReplacementStore()
+  const keySiteId = () => accountService.getActiveSiteId?.() ?? options.realmAccounts?.getSiteId() ?? 'solov'
   const replacementSlot = (userId: number, provider: ProviderId): string => (
-    `${accountService.getActiveSiteId?.() ?? 'solov'}:${userId}:${provider}`
+    `${keySiteId()}:${userId}:${provider}`
   )
+  // 换好以后，清记录和查型号都可能失败。只记这一轮签到的编号，不另存明文；清记录失败才保留原限制供重试核对。
+  const confirmedReplacements = new Map<string, {
+    revision: number | undefined
+    replacementId: number
+    pending: PendingKeyLimit | null
+  }>()
   // 写 Key（account:configure-managed-clis，以及切到当前账号）时没配上的工具是当结果交回界面的，写 Key
   // 的通道成功时又不记日志，所以以前一个字都不进日志：客户说「Key 配不上」，客服只看得到首页那句兜底话
   // （0.2.18 真机 19 号第 6 条）。这里每个没配上的工具记一条：哪家、原话、走的线路、服务器回的状态码和
@@ -176,11 +183,10 @@ export function createIpcHandlerContext(
     }
   }
   // explicit：用户亲手点的「重新写入密钥」「再换一次」。只有这一种能越过读坏的记录。
-  // confirmExpired：密钥页的「确认更换」。只有这一种能去掉撤销时那把已经过了的有效期（KEY-04）。
-  const provisioningAccountService = (explicit: boolean, confirmExpired = false): Parameters<typeof configureManagedClis>[0] => ({
+  const provisioningAccountService = (explicit: boolean): ManagedCliProvisioningService => ({
     getSessionState: accountService.getSessionState.bind(accountService),
     getSessionRevision: accountService.getSessionRevision?.bind(accountService),
-    getActiveSiteId: accountService.getActiveSiteId?.bind(accountService),
+    getActiveSiteId: keySiteId,
     listUsableGroups: accountService.listUsableGroups.bind(accountService),
     getSubscriptionSelf: accountService.getSubscriptionSelf.bind(accountService),
     listKeys: accountService.listKeys.bind(accountService),
@@ -201,11 +207,12 @@ export function createIpcHandlerContext(
       options.runtimeLog.log('info', 'account', 'managed-cli.old-key-revoked', '分组没了，换上新密钥后删掉了星芒签的旧那把', { keyId: id })
       if (userId) await invalidateAccountKeyCaches(userId, id)
     },
-    provisionCliKey: async (input = {}) => {
+    provisionCliKey: async (input = {}, confirmation) => {
       const userId = accountService.getSessionState().account?.userId
-      const siteId = accountService.getActiveSiteId?.()
+      const siteId = keySiteId()
       const profiles = resolveManagedCliKeyProfiles(siteId)
       const provider = providerIds.find((entry) => profiles[entry].keyName === input.name)
+      if (confirmation && (!explicit || confirmation.provider !== provider)) throw new Error('CLI 配置意图无效')
       if (!userId || !provider) return accountService.provisionCliKey(input)
       const slot = replacementSlot(userId, provider)
       let pending: Awaited<ReturnType<ManagedKeyReplacementStore['get']>>
@@ -214,11 +221,30 @@ export function createIpcHandlerContext(
       } catch {
         // 分不清原来有没有上限：自动签发一律停下说清楚；用户看过密钥页、亲手再点一次，
         // 才清掉坏记录照常签，免得以后每次都卡在这里。
-        if (!explicit) {
+        if (!explicit || confirmation) {
           throw new Error('未能读取该工具原有的额度设置，本次未自动签发新密钥。请前往「个人中心 › 密钥管理」确认其额度，再点击「重新写入密钥」完成更换。')
         }
         await keyReplacements.reset().catch(() => undefined)
         pending = null
+      }
+      confirmation?.assertSession()
+      const issued = confirmation && confirmedReplacements.get(slot)
+      const retryCleanup = pending && issued?.pending && pending.expiredAt === issued.pending.expiredAt
+        && pending.remainQuota === issued.pending.remainQuota && pending.unlimitedQuota === issued.pending.unlimitedQuota
+      if (confirmation && (!pending || retryCleanup)) {
+        // 只有同一次确认换好的那把能重试。撤销前的残留缓存也可能同名同组，必须核对编号。
+        const changed = '该工具的密钥换新记录已变化，请刷新后重试。'
+        if (!issued || issued.revision !== accountService.getSessionRevision?.()) throw new Error(changed)
+        const keys = await options.managedCliKeys?.read(userId).catch(() => [])
+        confirmation.assertSession()
+        const cached = keys?.find((entry) => entry.provider === provider && entry.group === input.group && entry.id === issued.replacementId)
+        if (!cached) throw new Error(changed)
+        assertKeyNotRevoked(userId, cached.id)
+        if (retryCleanup) {
+          await keyReplacements.remove(slot).then(() => { issued.pending = null }, () => undefined)
+          confirmation.assertSession()
+        }
+        return { id: cached.id, name: cached.name, key: cached.key }
       }
       if (!pending) return accountService.provisionCliKey(input)
       // Sub2API 的额度是金额、new-api 的是整数额度单位，各取后端允许的最小正数。
@@ -230,15 +256,22 @@ export function createIpcHandlerContext(
         // 过了有效期的：记下的额度设置留着。以前这里删掉记录，客户再点一次「重新更换」、首页「重新同步」，
         // 甚至开机那一轮自动同步，都会悄悄签一把不限额、不设有效期的（KEY-04）。现在只有「确认更换」
         // 才换，而且照抄原有额度上限，只去掉有效期。
-        if (!confirmExpired || !(error instanceof Error) || error.message !== inheritedKeyExpiredMessage) throw error
+        if (!confirmation || !(error instanceof Error) || error.message !== inheritedKeyExpiredMessage) throw error
+        // 只设了有效期的那把去掉有效期就没有限制了，也要等签发成功后再删记录。
         settings = inheritedKeySettings({ ...pending, expiredAt: null }, minimumQuota)
+          ?? { remainQuota: 0, unlimitedQuota: true, expiredTime: -1 }
       }
       if (!settings) {
         await keyReplacements.remove(slot).catch(() => undefined)
         return accountService.provisionCliKey(input)
       }
       const replacement = await accountService.provisionCliKey({ ...input, ...settings, fresh: true })
-      await keyReplacements.remove(slot).catch(() => undefined)
+      confirmation?.assertSession()
+      const revision = accountService.getSessionRevision?.()
+      const removed = await keyReplacements.remove(slot).then(() => true, () => false)
+      if (confirmation) confirmedReplacements.set(slot, {
+        revision, replacementId: replacement.id, pending: removed ? null : { ...pending },
+      })
       // 上限原本就用完了：新 Key 签了（这样「按工具分账」里有一把可以调高的），但额度
       // 只有最小值，这里照直说，不当成换好了。
       if (isUsedUpKeyLimit(pending)) throw new Error(managedKeyQuotaExhaustedMessage)
@@ -247,7 +280,6 @@ export function createIpcHandlerContext(
   })
   const automaticProvisioning = provisioningAccountService(false)
   const explicitProvisioning = provisioningAccountService(true)
-  const confirmedExpiryProvisioning = provisioningAccountService(true, true)
   // 原话里常带着配置文件的绝对路径（I13）：进日志前把主目录换掉，同 config.ts 里切换来源那条日志。
   const logDetectionFailures = (lines: DetectionFailureLogLine[]) => {
     const home = options.providerRoots?.userHome ?? os.homedir()
@@ -362,7 +394,6 @@ export function createIpcHandlerContext(
     logManagedCliFailures,
     automaticProvisioning,
     explicitProvisioning,
-    confirmedExpiryProvisioning,
     logDetectionFailures,
     currentBackupAccountId,
     readBackupAccountContext,

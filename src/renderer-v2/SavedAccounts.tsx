@@ -13,6 +13,7 @@ import {
   accountSwitchRestartHint,
   accountSyncAccountReason,
   accountSyncCandidates,
+  accountSyncToolId,
   preserveAccountSwitchResult,
   previousAccountSwitchResult,
   readAccountSyncContext,
@@ -33,12 +34,15 @@ import './saved-accounts.css'
 
 export function SavedAccounts({
   api,
+  onSwitchStart,
   onAccountChanged,
   onLogin,
   onBusyChange,
   variant = 'dialog',
 }: {
   api: V2Bridge
+  /** 切换前登记目标账号；返回的函数只撤回这一次失败的切换。 */
+  onSwitchStart?: (target: SavedAccount) => () => void
   onAccountChanged?: (result?: AccountSwitchSyncResult) => void
   onLogin?: (target?: LoginTarget) => void
   onBusyChange?: (busy: boolean) => void
@@ -104,6 +108,7 @@ export function SavedAccounts({
       account.id,
       async () => {
         setExpired(null)
+        const cancelSwitch = onSwitchStart?.(account)
         const outcome = await switchAccountWithOptionalSync(
           api,
           account,
@@ -111,6 +116,7 @@ export function SavedAccounts({
           sync.data,
           resource.data?.origin ?? '',
         ).catch((error: unknown) => {
+          cancelSwitch?.()
           if (savedAccountExpired(error)) setExpired(account.id)
           throw error
         })
@@ -158,12 +164,12 @@ export function SavedAccounts({
           body={
             <>
               {result.configured.length
-                ? `已同步：${result.configured.map((id) => tools.find((tool) => tool.id === id)?.name ?? id).join('、')}`
+                ? `已同步：${result.configured.map((id) => candidates.find((item) => item.provider === id)?.name ?? tools.find((tool) => tool.id === id)?.name ?? id).join('、')}`
                 : '未勾选的工具配置保持不变。'}
               {[...result.failed, ...result.skipped].map((entry) => (
                 <span key={entry.provider}>
                   <br />
-                  {keySyncFailureText(entry.provider, entry.message)}
+                  {keySyncFailureText(accountSyncToolId(sync.data, entry.provider), entry.message)}
                 </span>
               ))}
               {restartHint && (

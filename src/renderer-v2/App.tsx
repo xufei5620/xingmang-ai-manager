@@ -1,7 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { BookOpen, Download, ListChecks, MessageSquare, RotateCcw, Zap } from 'lucide-react'
 import { flushSync } from 'react-dom'
-import type { AccountSessionState, AccountSourceSwitchResult, AccountSourceTarget, ExternalToolId, LegalDocumentKind, XingmangApi } from '../../electron/ipc-contract'
+import type { AccountSourceSwitchResult, AccountSourceTarget, ExternalToolId, LegalDocumentKind, XingmangApi } from '../../electron/ipc-contract'
 import { resolveRelaySite } from '../../electron/relay-sites'
 import { appReleaseDownloadUrlFor } from '../../electron/app-download-page'
 import type { RemoteFeatureId } from '../../electron/remote-features'
@@ -72,7 +72,7 @@ import { readLocalPreference, writeLocalPreference } from './features/app/prefer
 import { currentWindowOs, windowOsFor } from './features/app/window-os'
 import { rememberTourPending, rememberTourSeen, tourReplayPending } from './features/shell/tour-state'
 import { SupportIdentity, buildSupportBundle, type SupportFailure } from './features/app/SupportIdentity'
-import { accountOrigin, accountScope, accountSiteId, accountSupports, featureSiteId, sessionRestoreRetrying, sessionRestoring, sessionScope, siteIdForOrigin, visibleAccountTab } from './account-context'
+import { accountOrigin, accountScope, accountSiteId, accountSupports, featureSiteId, sessionRestoreRetrying, sessionRestoring, sessionScope, visibleAccountTab } from './account-context'
 import { accountReadErrorAction } from './features/app/account-read-error'
 import { AccountBalanceContext, AccountBalanceSelect, useAccountBalanceSelector, useAccountBalanceStore, useUsableSubscription } from './features/app/balance-context'
 import { AccountMoneyProvider, AccountMoneyView } from './features/app/account-money'
@@ -260,7 +260,7 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
   const siteId = accountSiteId(session)
   const relaySite = resolveRelaySite(siteId)
   const avatarIdentity = session.account ? { origin: accountOrigin(session), userId: session.account.userId } : undefined
-  const { accountBootstrap, accountBootstrapRef, runAccountBootstrap, rewriteAccountKeys, applySubscriptionToTools, followSessionChange, abandonAccountBootstrap, suppressRestore, settleToolKeyFailure } = useAccountBootstrap({
+  const { accountBootstrap, accountBootstrapRef, runAccountBootstrap, rewriteAccountKeys, applySubscriptionToTools, followSessionChange, beginAccountSwitch, finishAccountSwitch, expiredKeyTools, suppressRestore, settleToolKeyFailure } = useAccountBootstrap({
     native, settings, toast, toolbox, session, scope, siteId, boot, auth, offline, noteStartupCheck, mounted, accountEpoch, setAuth, setWorkspaceEntered, restoredBoot,
   })
   const { toolConfigConfirmed, keepCurrentToolConfig, switchToolAccount, repairToolHooks, repairBrokenToolConfig, confirmToolKeyWritten, finishConfigSave, commandConfirmation, answerCommandConfirmation } = useToolAccountActions({
@@ -575,7 +575,7 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
       : null}
     {(Object.keys(visitedPages) as PageId[]).filter((id) => visitedPages[id] === scope || id === page).map((id) => <div key={id === 'settings' ? `settings:${settingsRequest}` : id === 'health' ? `health:${healthRequest}` : id} hidden={page !== id} inert={page !== id}>
       <Suspense fallback={pageLoading}>
-        <BusinessPage api={native} page={id} active={page === id} onLogout={logoutVoluntarily} logoutNote={logoutJobsNote(toolbox.jobs, jobToolName)} onAccountBack={goBackFromAccount} accountBackLabel={accountBackLabel} accountTab={accountTab.value} accountTabRequest={accountTab.sequence} onAccountTabChange={setShownAccountTab} accountRechargeAmount={accountTab.rechargeAmount} accountSession={session} accountKeyTools={accountKeyTools} accountExpiredKeyTools={accountBootstrap?.scope === scope ? accountBootstrap.result?.expiryConfirmations : undefined} tutorialTopic={tutorialTopic ?? undefined} packageSite={platform?.packageSite} paymentReturn={paymentReturn} navigate={navigate} openLogin={(target) => { setAuthTarget(target ?? null); setAuth('login') }} openHelp={() => setHelp(true)} openLegal={setLegal}
+        <BusinessPage api={native} page={id} active={page === id} onLogout={logoutVoluntarily} logoutNote={logoutJobsNote(toolbox.jobs, jobToolName)} onAccountBack={goBackFromAccount} accountBackLabel={accountBackLabel} accountTab={accountTab.value} accountTabRequest={accountTab.sequence} onAccountTabChange={setShownAccountTab} accountRechargeAmount={accountTab.rechargeAmount} accountSession={session} accountKeyTools={accountKeyTools} accountExpiredKeyTools={expiredKeyTools} tutorialTopic={tutorialTopic ?? undefined} packageSite={platform?.packageSite} paymentReturn={paymentReturn} navigate={navigate} openLogin={(target) => { setAuthTarget(target ?? null); setAuth('login') }} openHelp={() => setHelp(true)} openLegal={setLegal}
           switchAccount={() => setSwitcher(true)} appSettings={settings ?? undefined}
           updateAvailable={Boolean(update && !update.error && (update.phase === 'available' || update.phase === 'downloading' || update.phase === 'downloaded'))}
           accelerating={acceleration.snapshot.state?.phase === 'active'}
@@ -704,7 +704,14 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
       if (options?.rememberError) toast.show(options.rememberError, 'warn')
     }} />}
     {legal && <LegalDocument api={authApi} kind={legal} onClose={() => setLegal(null)} />}
-    {switcher && <AccountSwitcherDialog open busy={switcherBusy} onClose={() => setSwitcher(false)}><SavedAccounts api={native} onBusyChange={setSwitcherBusy} onAccountChanged={(result) => { abandonAccountBootstrap(); if (result) suppressRestore(accountScope({ siteId: siteIdForOrigin(result.origin) ?? undefined, account: { userId: result.userId } as AccountSessionState['account'] })); if (!result || !accountSwitchNeedsAttention(result)) setSwitcher(false); setPaymentReturn(undefined); void perform('刷新账号', reloadAccount) }} onLogin={(target) => { setSwitcher(false); setAuthTarget(target ?? null); setAuth('login') }} /></AccountSwitcherDialog>}
+    {switcher && <AccountSwitcherDialog open busy={switcherBusy} onClose={() => setSwitcher(false)}>
+      <SavedAccounts api={native} onBusyChange={setSwitcherBusy} onSwitchStart={beginAccountSwitch} onAccountChanged={(result) => {
+        if (result) finishAccountSwitch(result)
+        if (!result || !accountSwitchNeedsAttention(result)) setSwitcher(false)
+        setPaymentReturn(undefined)
+        void perform('刷新账号', reloadAccount)
+      }} onLogin={(target) => { setSwitcher(false); setAuthTarget(target ?? null); setAuth('login') }} />
+    </AccountSwitcherDialog>}
     {externalClient && <ExternalClientDialog key={`${scope}:${externalClient}`} api={native} tool={externalClient} signedIn={session.authenticated} strictKeyFormat={siteId === 'solov'}
       liveConfig={toolbox.failures.some((failure) => failure.partition === 'config') ? null : toolbox.snapshot?.config ?? null}
       ready={externalClientReady(toolbox.externalClients, externalClient)} version={toolbox.externalClients.find((client) => client.tool === externalClient)?.version ?? null}

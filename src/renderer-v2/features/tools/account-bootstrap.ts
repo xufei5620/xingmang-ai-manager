@@ -235,16 +235,17 @@ export function sessionChangeKeepsBootstrap(
   return Boolean(inFlightScope && next.authenticated && next.account && accountScope(next) === inFlightScope)
 }
 
-function installedState(system: SystemSnapshot, provider: ProviderId) {
-  if (provider !== 'codex') {
-    const status = system.clis[provider]
-    return {
-      installed: status.installed,
-      detectionFailed: status.detectionFailed === true,
-    }
-  }
-  const cli = system.clis.codex
-  const desktop = system.desktopApps.codex
+type InstallationStatus = Pick<SystemSnapshot['clis'][ProviderId], 'installed' | 'detectionFailed'>
+export interface AccountToolInstallations {
+  clis: Record<ProviderId, InstallationStatus>
+  desktopApps?: { codex: InstallationStatus }
+}
+
+/** Codex 两个入口共用一份配置，开机恢复和切换账号都只要有一端装着就算。 */
+export function accountToolInstalledState(system: AccountToolInstallations, provider: ProviderId) {
+  const cli = system.clis[provider]
+  const desktop = provider === 'codex' ? system.desktopApps?.codex : undefined
+  if (!desktop) return { installed: cli.installed, detectionFailed: cli.detectionFailed === true }
   return {
     installed: cli.installed || desktop.installed,
     detectionFailed:
@@ -347,7 +348,7 @@ export function accountBootstrapPlan(
 
   // 已下线的工具（Gemini）配置里还留着，这里一概不碰：不签 Key、不写配置、不算「没装」。
   for (const provider of activeProviderIds) {
-    const local = installedState(system, provider)
+    const local = accountToolInstalledState(system, provider)
     const current = config.providers[provider]
     if (local.detectionFailed) {
       skipped.push({
@@ -516,8 +517,10 @@ export async function bootstrapAccountTools(
   storage: SourceMarkerStorage | null = getSourceMarkerStorage(),
   /** 密钥页的「确认更换」（KEY-04）：只在点名重写一个工具时才带给主进程。缺省 = 不确认。 */
   confirmExpiredReplacement = false,
+  /** 第一条会话查询回来之前也可能已切到另一个站的同号账号。老调用方未指定时仍按首次查询锁定站点。 */
+  expectedSite?: AccountSiteId,
 ): Promise<AccountBootstrapResult> {
-  const expectedSiteId = await assertAccount(api, expectedUserId)
+  const expectedSiteId = await assertAccount(api, expectedUserId, expectedSite)
   // Key sync may issue server tokens and update the bundled Skill. If the
   // existing config cannot be read, stop before either side effect; discard
   // this preview and read again after sync when planning local writes.

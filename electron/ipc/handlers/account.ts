@@ -6,7 +6,7 @@ import { resolveRelaySite } from '../../relay-sites'
 import { validateLoginSessionId, NewApiTwoFactorExpiredError, type NewApiPasswordChangeOutcome } from '../../new-api-client'
 import type { RelayBackendClient } from '../../relay-backend'
 import { normalizeRealmLoginIdentifier } from '../../realm-account-vault'
-import { realmForExplicitSite } from '../../realm-account'
+import { accountRealms, realmForExplicitSite } from '../../realm-account'
 import { clearXingmangAiSkillSecrets } from '../../xingmang-ai-skill'
 import { passwordChangeUnconfirmedMessage } from '../../password-change-unconfirmed'
 import type { AccountSessionState } from '../../ipc-contract'
@@ -50,12 +50,23 @@ export function registerAccountHandlers(ctx: IpcHandlerContext): void {
     return `${siteId}:${state.account.userId}`
   }
   // 只在换了人、退出时清：历史账号也能在 AI 工具里画图（#2364）以后，它的技能密钥是这个账号自己的，人没变（比如改密码
-  // 没改成）就不清；清了没有人再补，要等重启或重新登录。登录、换号以后的那一轮同步照旧按新账号重写。
+  // 没改成）就不清；清了没有人再补，要等重启或重新登录。登录后整轮同步，切号后只在勾选的工具写好时补。
   const clearSkillSecretsWhenAccountChanged = async (previousOwner: string | null): Promise<void> => {
     const nextOwner = currentSkillOwner()
     if (previousOwner !== null && previousOwner !== nextOwner) {
       await clearSkillSecrets()
     }
+  }
+  async function finishSavedSwitch(id: string, previousOwner: string | null, next: AccountSessionState): Promise<void> {
+    const identity = ctx.currentBackupAccountId()
+    const siteId = next.siteId ?? accountService.getActiveSiteId?.() ?? options.realmAccounts?.getSiteId() ?? 'solov'
+    const userId = next.authenticated ? next.account?.userId : undefined
+    await clearSkillSecretsWhenAccountChanged(previousOwner)
+    if (!options.xingmangAiSkill || !identity || !userId || identity !== ctx.currentBackupAccountId()) return
+    const owner = `${siteId}:${userId}`
+    if (owner === previousOwner || owner !== currentSkillOwner()) return
+    if (id !== savedAccountId(accountRealms[realmForExplicitSite(siteId)].origin, userId)) return
+    ctx.switchedSkillAccount = { identity, siteId, userId }
   }
   registerTrustedHandler('account:get-status', (_event, siteId: unknown) => (
     options.realmAccounts && siteId !== undefined
@@ -161,11 +172,12 @@ export function registerAccountHandlers(ctx: IpcHandlerContext): void {
   registerTrustedHandler('account:switch-saved', (_event, idInput: unknown) => {
     const id = requiredString(idInput, '已保存账号标识', 64)
     if (!/^[a-f0-9]{64}$/.test(id)) throw new Error('已保存账号标识无效')
+    ctx.switchedSkillAccount = undefined
     if (options.realmAccounts) {
       return accountSessionReady.then(async () => {
         const previousOwner = currentSkillOwner()
         const next = await options.realmAccounts!.switchSavedAccount(id)
-        await clearSkillSecretsWhenAccountChanged(previousOwner)
+        await finishSavedSwitch(id, previousOwner, next)
         return next
       })
     }
@@ -196,7 +208,7 @@ export function registerAccountHandlers(ctx: IpcHandlerContext): void {
         options.imageService?.cancelUser(previous.account.userId)
       }
       options.paymentWindow.destroy()
-      await clearSkillSecretsWhenAccountChanged(previousOwner)
+      await finishSavedSwitch(id, previousOwner, accountService.getSessionState())
       return accountService.getSessionState()
     })().finally(() => { switchingSavedAccount = null; switchingSavedAccountId = null })
     return switchingSavedAccount
