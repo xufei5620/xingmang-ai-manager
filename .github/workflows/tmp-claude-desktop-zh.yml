@@ -40,7 +40,8 @@ jobs:
           PY
       - name: Run Claude Desktop three times and look
         run: |
-          set -u
+          set +e
+          export DISPLAY=:99
           BIN=$(dpkg -L claude-desktop | grep -E '/usr/bin/' | head -1)
           echo "bin=$BIN"
           cat > /tmp/gw.js <<'JS'
@@ -94,7 +95,10 @@ jobs:
             (cd /tmp && env -i HOME="$H" PATH=/usr/bin:/bin DISPLAY=:99 XDG_CONFIG_HOME="$H/.config" "$@" "$BIN" > "/tmp/$NAME.out" 2>&1 &)
             sleep 50
             shot "$NAME-main"
-            xdotool key alt; sleep 2; shot "$NAME-alt"
+            xdotool mousemove 126 71 click 1; sleep 3; shot "$NAME-appmenu"
+            xdotool mousemove 200 112; sleep 3; shot "$NAME-appmenu-sub"
+            xdotool key Escape; sleep 1; xdotool key Escape; sleep 1
+            xdotool mousemove 150 828 click 1; sleep 3; shot "$NAME-account"
             xdotool key Escape; sleep 1
             pkill -f /usr/lib/claude-desktop || pkill -f claude-desktop || true
             sleep 6
