@@ -25,8 +25,11 @@ function createTestSigner() {
 /** 建好临时目录：scripts、node_modules 指回仓库，electron/update-package-signature.ts 只钉 pinnedKeys。 */
 function createPinnedWorkspace(prefix, pinnedKeys) {
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), prefix))
-  fs.symlinkSync(path.join(ROOT, 'scripts'), path.join(workspace, 'scripts'))
-  fs.symlinkSync(path.join(ROOT, 'node_modules'), path.join(workspace, 'node_modules'))
+  // Both targets are directories. A junction keeps the temporary __dirname
+  // with --preserve-symlinks on Windows without requiring Developer Mode.
+  const linkType = process.platform === 'win32' ? 'junction' : 'dir'
+  fs.symlinkSync(path.join(ROOT, 'scripts'), path.join(workspace, 'scripts'), linkType)
+  fs.symlinkSync(path.join(ROOT, 'node_modules'), path.join(workspace, 'node_modules'), linkType)
   fs.mkdirSync(path.join(workspace, 'electron'))
   const lines = pinnedKeys.map((key) => `  '${key}',`).join('\n')
   fs.writeFileSync(
