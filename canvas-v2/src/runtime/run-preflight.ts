@@ -1,4 +1,5 @@
 import { builtinNodeRegistry } from '../domain/builtin-node-definitions'
+import { dramaParseMaximumRequestCount } from '../library/drama-parse'
 import { resolveStoryboardImageRequest } from '../storyboard/storyboard-task'
 import { resolveExteriorImageRequest } from '../exterior/exterior-task'
 import { resolveInteriorImageRequest } from '../interior/interior-task'
@@ -33,7 +34,7 @@ const assetInputKinds = new Set(['image-input', 'video-input', 'audio-input'])
  * （桌面 electron/canvas-node-executors.ts），一次解析最多两个文字请求；网页宿主只问一次。
  * 确认框给的是上限，按两个宿主里多的那个算。
  */
-export const dramaParseMaximumRequestCount = 2
+export { dramaParseMaximumRequestCount }
 
 /** 运行前检查里，上次的结果还在、之后没改过的付费节点那一行。 */
 export const keptResultReason = '已有上次结果且未修改，通常沿用上次结果，不会产生扣费；如与上次不一致将重新生成（会产生扣费）'

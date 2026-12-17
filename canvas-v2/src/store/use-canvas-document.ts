@@ -102,8 +102,64 @@ function persistentEdge(edge: Edge): EditorEdgeRecord {
   }
 }
 
-function documentFromCanvas(base: CanvasDocumentState, nodes: CanvasNode[], edges: Edge[]): CanvasDocumentState {
-  return { ...base, nodes: nodes.map(canvasNodeDocumentRecord), edges: edges.map(persistentEdge) }
+interface ProjectedGraph {
+  nodes: CanvasNode[]
+  edges: Edge[]
+}
+
+// The last projection is aligned with history.present. Uploads, runtime events,
+// selection and measurements can also replace live items between commands.
+// Fold only those replacements into the next undo snapshot, in live order.
+function historyFromCanvas(history: CanvasHistoryState, projected: ProjectedGraph, nodes: CanvasNode[], edges: Edge[]): CanvasHistoryState {
+  if (nodes === projected.nodes && edges === projected.edges) return history
+  const { present } = history
+  return {
+    ...history,
+    present: {
+      ...present,
+      nodes: nodes === projected.nodes ? present.nodes : nodes.map((node, index) => (
+        node === projected.nodes[index] ? present.nodes[index] : canvasNodeDocumentRecord(node)
+      )),
+      edges: edges === projected.edges ? present.edges : edges.map((edge, index) => (
+        edge === projected.edges[index] ? present.edges[index] : persistentEdge(edge)
+      )),
+    },
+  }
+}
+
+// Reducers retain unchanged records. A drag normally changes just one slot;
+// only structural edits need an ID lookup to carry over transient view state.
+function projectRecords<RecordType extends { id: string }, View extends { id: string }>(
+  records: RecordType[],
+  previousRecords: RecordType[],
+  live: View[],
+  projected: View[],
+  render: (record: RecordType, previous?: View) => View,
+  persist: (item: View) => RecordType,
+): { items: View[]; records: RecordType[] } {
+  if (records === previousRecords && live === projected) return { items: live, records }
+  let items = live.length === records.length ? live : live.slice(0, records.length)
+  let normalized = records
+  let byId: Map<string, View> | undefined
+  for (let index = 0; index < records.length; index++) {
+    const record = records[index]
+    if (record === previousRecords[index] && live[index] === projected[index]) continue
+    let previous: View | undefined = live[index]
+    if (previous?.id !== record.id) {
+      byId ??= new Map(live.map((item) => [item.id, item]))
+      previous = byId.get(record.id)
+    }
+    const item = render(record, previous)
+    if (item !== live[index]) {
+      if (items === live) items = live.slice()
+      items[index] = item
+    }
+    // Loading and projection may normalize data and geometry. The next command
+    // must see precisely what the editor would persist, never raw runtime data.
+    if (normalized === records) normalized = records.slice()
+    normalized[index] = persist(item)
+  }
+  return { items, records: normalized }
 }
 
 function shallowValuesEqual(left: object, right: object): boolean {
@@ -188,6 +244,7 @@ export function useCanvasDocument(
   const [edges, publishEdges] = useState<Edge[]>([])
   const nodesRef = useRef(nodes)
   const edgesRef = useRef(edges)
+  const projectedRef = useRef<ProjectedGraph>({ nodes, edges })
 
   // Upload completions and consecutive commands can arrive before React has
   // committed its batched render. Publish the live graph to refs first so an
@@ -221,12 +278,11 @@ export function useCanvasDocument(
 
   const getGraphSnapshot = useCallback(() => ({ nodes: nodesRef.current, edges: edgesRef.current }), [])
 
-  const renderDocument = useCallback((document: CanvasDocumentState, previousNodes: CanvasNode[], previousEdges: Edge[]) => {
-    const previousNodeById = new Map(previousNodes.map((node) => [node.id, node]))
-    const previousEdgeById = new Map(previousEdges.map((edge) => [edge.id, edge]))
-    const renderedNodes = document.nodes.map((node) => {
+  const updateHistory = useCallback((next: CanvasHistoryState, previousNodes: CanvasNode[], previousEdges: Edge[]) => {
+    const previous = historyRef.current.present
+    const projected = projectedRef.current
+    const viewNodes = projectRecords(next.present.nodes, previous.nodes, previousNodes, projected.nodes, (node, previous) => {
       const canvas = toCanvasNode(node)
-      const previous = previousNodeById.get(node.id)
       if (!previous) return canvas
       return reuseCanvasNodeReferences({
         ...canvas,
@@ -234,21 +290,18 @@ export function useCanvasDocument(
         ...(previous.measured ? { measured: previous.measured } : {}),
         data: { ...canvas.data, ...canvasNodeRuntimePatch(previous, node) },
       }, previous)
-    })
-    const renderedEdges = document.edges.map((edge) => {
-      const previous = previousEdgeById.get(edge.id)
+    }, canvasNodeDocumentRecord)
+    const viewEdges = projectRecords(next.present.edges, previous.edges, previousEdges, projected.edges, (edge, previous) => {
       const next = { ...edge, selected: previous?.selected }
       return previous && shallowValuesEqual(next, previous) ? previous : next
-    })
-    publishDocumentNodes(renderedNodes.length === previousNodes.length && renderedNodes.every((node, index) => node === previousNodes[index]) ? previousNodes : renderedNodes)
-    publishDocumentEdges(renderedEdges.length === previousEdges.length && renderedEdges.every((edge, index) => edge === previousEdges[index]) ? previousEdges : renderedEdges)
+    }, persistentEdge)
+    const normalized = { ...next, present: { ...next.present, nodes: viewNodes.records, edges: viewEdges.records } }
+    historyRef.current = normalized
+    projectedRef.current = { nodes: viewNodes.items, edges: viewEdges.items }
+    publishDocumentNodes(viewNodes.items)
+    publishDocumentEdges(viewEdges.items)
+    publishHistory(normalized)
   }, [toCanvasNode, publishDocumentNodes, publishDocumentEdges])
-
-  const updateHistory = useCallback((next: CanvasHistoryState, previousNodes: CanvasNode[], previousEdges: Edge[]) => {
-    historyRef.current = next
-    renderDocument(next.present, previousNodes, previousEdges)
-    publishHistory(next)
-  }, [renderDocument])
 
   const applyRemoteDocument = useCallback((document: CanvasDocumentState) => {
     const currentNodes = nodesRef.current
@@ -285,10 +338,7 @@ export function useCanvasDocument(
     if (command.type === 'resize-nodes') measurementsRef.current?.discard(Object.keys(command.dimensions))
     const currentNodes = nodesRef.current
     const currentEdges = edgesRef.current
-    const seeded = {
-      ...historyRef.current,
-      present: documentFromCanvas(historyRef.current.present, currentNodes, currentEdges),
-    }
+    const seeded = historyFromCanvas(historyRef.current, projectedRef.current, currentNodes, currentEdges)
     const next = applyCanvasCommand(seeded, command)
     const token = next !== seeded && command.type !== 'set-viewport'
       ? insertionViewportsRef.current.record(next.past !== seeded.past, next.past.length, options && command.type === 'add-nodes' ? { viewport: options.insertionViewport, nodeIds: command.nodes.map((node) => node.id) } : undefined)
@@ -302,7 +352,7 @@ export function useCanvasDocument(
     if (accessRef.current?.canEdit() === false) return null
     const currentNodes = nodesRef.current
     const currentEdges = edgesRef.current
-    const seeded = { ...historyRef.current, present: documentFromCanvas(historyRef.current.present, currentNodes, currentEdges) }
+    const seeded = historyFromCanvas(historyRef.current, projectedRef.current, currentNodes, currentEdges)
     let next = undoCanvasHistory(seeded)
     const navigation = next === seeded ? null : insertionViewportsRef.current.undo()
     if (navigation?.kind === 'restore') next = updateCanvasHistoryViewport(next, navigation.viewport)
@@ -315,7 +365,7 @@ export function useCanvasDocument(
     if (accessRef.current?.canEdit() === false) return null
     const currentNodes = nodesRef.current
     const currentEdges = edgesRef.current
-    const seeded = { ...historyRef.current, present: documentFromCanvas(historyRef.current.present, currentNodes, currentEdges) }
+    const seeded = historyFromCanvas(historyRef.current, projectedRef.current, currentNodes, currentEdges)
     const next = redoCanvasHistory(seeded)
     const navigation = next === seeded ? null : insertionViewportsRef.current.redo()
     if (next !== seeded) accessRef.current?.onMutation?.()

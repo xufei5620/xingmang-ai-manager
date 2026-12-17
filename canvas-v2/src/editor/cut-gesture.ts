@@ -49,8 +49,12 @@ export function edgesCrossedByStroke(
   return [...cut]
 }
 
-/** Screen-space polyline for rendering the stroke. */
-export function strokePath(stroke: readonly Point[]): string {
-  if (stroke.length === 0) return ''
-  return stroke.map((point, index) => `${index === 0 ? 'M' : 'L'}${point.x} ${point.y}`).join(' ')
+/** Append just the samples not yet drawn to an SVG path in flow coordinates. */
+export function strokePath(stroke: readonly Point[], from = 0): string {
+  let path = ''
+  for (let index = from; index < stroke.length; index++) {
+    const point = stroke[index]
+    path += `${index === 0 ? 'M' : ' L'}${point.x} ${point.y}`
+  }
+  return path
 }

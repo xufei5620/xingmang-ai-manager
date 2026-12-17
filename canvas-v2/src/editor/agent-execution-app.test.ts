@@ -15,7 +15,7 @@ import { fixedCanvasNodeSourceNames, prepareCanvasNodeSources, type CanvasNodeSo
 import type { CanvasNode } from '../nodes/WorkflowNodes'
 import { RunPreflight } from '../components/RunPreflight'
 import { buildAgentExecutionResumePreflight } from '../runtime/agent-execution-preflight'
-import { cachedNodeIdsForPreflight } from '../runtime/pinned-reuse'
+import { prepareCanvasEditorRun } from '../runtime/prepare-editor-run'
 import { parseImageCandidateCount } from '../runtime/image-candidate-count'
 import { buildCanvasRunPreflight, sameCanvasRunGraphSnapshot, selectCanvasRunNodeIds, type CanvasRunPreflight } from '../runtime/run-preflight'
 import { parseTextWebSearch } from '../runtime/text-web-search'
@@ -83,7 +83,7 @@ function fixture() {
   const readCanvasAssetDetail = vi.fn<(_id: string, _signal?: AbortSignal) => Promise<CanvasAssetSummary>>().mockResolvedValue(asset)
   const env: Record<string, unknown> = {
     builtinNodeRegistry, parseImageCandidateCount, parseVideoCandidateCount, parseTextWebSearch, parseVideoGenerateAudio, parseVideoReferenceOrder, isImageTransformNodeKind, imageTransformRecipeForNode,
-    buildCanvasRunPreflight, buildAgentExecutionResumePreflight, canvasCapabilities: () => fullCanvasCapabilityProfile, canvasRunInputForHost, sameCanvasRunGraphSnapshot, selectCanvasRunNodeIds, fixedCanvasNodeSourceNames, prepareCanvasNodeSources, cachedNodeIdsForPreflight, dramaPreflightBlockReasons, layerEditorScopeToken, assertBatchAssetAvailable, readGroupCatalog,
+    buildCanvasRunPreflight, buildAgentExecutionResumePreflight, canvasCapabilities: () => fullCanvasCapabilityProfile, canvasRunInputForHost, sameCanvasRunGraphSnapshot, selectCanvasRunNodeIds, fixedCanvasNodeSourceNames, prepareCanvasNodeSources, prepareCanvasEditorRun, dramaPreflightBlockReasons, layerEditorScopeToken, assertBatchAssetAvailable, readGroupCatalog,
     activeProjectIdRef, projectEpochRef, layerEditorOwnerRef, draftActionsEnabledRef, projectCanRunRef, projectTransitionRef, saveConflictRef, draftRecoveryPendingRef, agentMountedRef, startingRunsRef, activeRunsRef, nodeSourceCatalogRef, saveBeforeRunRef, latestBrowserSnapshotRef, autoSaveRevisionRef, queueProjectSave,
     agentScope: { projectId, active: () => agentMountedRef.current && activeProjectIdRef.current === projectId && layerEditorOwnerRef.current.accountId === 'owner-a' },
     imageGroup: 'image-source', videoGroup: undefined, textGroup: undefined, videoProtocol: undefined, mediaGroups: {}, mediaModelsRef: { current: { image: ['gpt-image-1'], video: [], text: [] } }, imageAssetDimensions: {},
@@ -94,6 +94,7 @@ function fixture() {
   }
   Object.defineProperties(env, { nodes: { enumerable: true, get: () => document.getGraphSnapshot().nodes }, edges: { enumerable: true, get: () => document.getGraphSnapshot().edges }, pendingCanvasRun: { enumerable: true, get: () => state.pending } })
   for (const name of ['isCanvasGraphNode', 'isCanvasRunnableTarget', 'toWorkflowEdge', 'toCanvasRunGraph', 'currentWorkshopSetupScope']) env[name] = actual(name, env)
+  env.prepareCurrentRun = (scope: unknown) => actual<(scope: unknown) => unknown>('prepareCurrentRun', env)(scope)
   env.inspectPendingAgentExecution = (pending: Pending) => actual<(value: Pending) => CanvasAgentExecutionOrigin | undefined>('inspectPendingAgentExecution', env)(pending)
   env.confirmedRunGroups = () => ({ image: 'image-source', video: '', text: '' })
   saveBeforeRunRef.current = actual('saveBeforeRun', env)

@@ -5,7 +5,7 @@ import { toCanvasNode, toCanvasRunGraph, workflowNodeData } from '../App'
 import { canvasCapabilities } from '../host-capabilities'
 import { fullCanvasCapabilityProfile } from '../host-capabilities.test-fixture'
 import type { NodeKind, WorkflowEdge, WorkflowNode } from '../model'
-import { cachedNodeIdsForPreflight } from './pinned-reuse'
+import { prepareCanvasEditorRun } from './prepare-editor-run'
 import { canvasRunInputForHost } from './host-run-compatibility'
 import { buildCanvasRunPreflight, sameCanvasRunGraphSnapshot, type CanvasRunPreflight } from './run-preflight'
 
@@ -36,14 +36,14 @@ function confirm(nodes: WorkflowNode[], hostCapabilities: () => ReturnType<typeo
   const env = {
     projectCanRunRef: { current: true }, pendingCanvasRun: { graph, scope: { kind: 'all' } }, projectTransitionRef: { current: false }, startingRunsRef: { current: 0 }, nodes: canvasNodes, edges,
     imageGroup: groups.image, videoGroup: groups.video, textGroup: groups.text, videoProtocol: undefined, mediaGroups: groups, imageAssetDimensions: {}, nodeSourceCatalogRef: { current: {} },
-    mediaModelsRef: { current: { image: ['gpt-image-2'], video: [], text: ['gpt-4.1'] } }, toCanvasRunGraph, buildCanvasRunPreflight, cachedNodeIdsForPreflight, sameCanvasRunGraphSnapshot,
+    mediaModelsRef: { current: { image: ['gpt-image-2'], video: [], text: ['gpt-4.1'] } }, toCanvasRunGraph, buildCanvasRunPreflight, prepareCanvasEditorRun, sameCanvasRunGraphSnapshot,
     canvasCapabilities: hostCapabilities, canvasRunInputForHost, dramaPreflightBlockReasons: () => ({}), rejectPendingMedia: () => false, rejectUnavailableGroups: () => false,
     setPendingCanvasRun: vi.fn(), setRunPreflight: (value: CanvasRunPreflight | null) => { preflights.push(value) }, setBanner: (value: string | null) => { banners.push(value) }, setStartingRuns: vi.fn(),
     saveBeforeRunRef: { current: save }, hostBridge: () => ({ startRun }), rememberActiveRun: vi.fn(), activeProjectIdRef: { current: 'project' }, openInspectorTab: vi.fn(),
     activeRunsRef: { current: new Map() }, refreshRuns: vi.fn(), outputPlacementCoordinator: { cancel: vi.fn() }, outputPlacementAdapterRef: { current: null },
   }
   const inspectPendingAgentExecution = vi.fn(() => undefined)
-  return { run: actual<() => Promise<void>>('confirmCanvasRun', { ...env, inspectPendingAgentExecution }), startRun, save, preflights, banners }
+  return { run: actual<() => Promise<void>>('confirmCanvasRun', { ...env, prepareCurrentRun: actual('prepareCurrentRun', env), inspectPendingAgentExecution }), startRun, save, preflights, banners }
 }
 
 describe('actual App run confirmation against the host profile', () => {

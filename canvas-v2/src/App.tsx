@@ -77,7 +77,7 @@ import { BatchImageRelatedDialog } from './components/BatchImageRelatedDialog'
 import { buildLayerPsdGraph } from './image-tools/layer-psd-apply'
 import { assertLayerEditorScope, layerEditorScopeToken } from './image-tools/layer-editor-scope'
 import { collectGalleryCandidateAssetIds, currentNodeCandidates } from './runtime/current-batch-candidates'
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { AccountBalanceChip } from './components/AccountBalanceChip'
 import { parsePromptReferences, type PromptReference } from './library/prompt-references'
 import { applyCanvasPromptDraft } from './editor/prompt-draft'
@@ -149,7 +149,8 @@ import { bridgeEdgesForRemoval } from './editor/bridge-edges'
 import { type SnapBox, type SnapGuide } from './editor/snap-guides'
 import { snapDragPositionChanges } from './editor/drag-snap'
 import { findEdgeDropTarget } from './editor/edge-drop'
-import { edgesCrossedByStroke, strokePath, type Point } from './editor/cut-gesture'
+import { edgesCrossedByStroke } from './editor/cut-gesture'
+import { CutStrokePreview, useCutStroke } from './editor/use-cut-stroke'
 
 function snapBoxOfCanvasNode(node: { id: string; position: { x: number; y: number }; measured?: { width?: number; height?: number }; width?: number | null; height?: number | null; type?: string }): SnapBox {
   const fallback = builtinNodeRegistry.resolve(node.type ?? 'unknown')?.dimensions
@@ -316,6 +317,7 @@ import { parseDramaTablesJson } from './library/drama-parse'
 import { dramaAssetKindForType, isDramaAssetNodeType, readDramaAsset, readDramaBible, readDramaShot, dramaAssetSettings, dramaShotSettings } from './library/drama-settings'
 import { promptPresetMime } from './library/prompt-presets'
 import { cachedNodeIdsForPreflight } from './runtime/pinned-reuse'
+import { prepareCanvasEditorRun } from './runtime/prepare-editor-run'
 import { QuickInsert, type QuickInsertCommand } from './components/QuickInsert'
 import { TemplateCatalog } from './components/TemplateCatalog'
 import { clipPromptEditorValue } from './components/prompt-mentions'
@@ -345,8 +347,9 @@ import {
   type CanvasRightPanel,
   type CanvasUiPreferences,
 } from './persistence/canvas-ui-preferences'
-import { canvasAutosaveErrorMessage, canvasAutosaveGraphSignature, canvasAutosaveSignature } from './persistence/canvas-autosave'
-import { canvasWorkflowSnapshotNeedsSave, inspectCanvasWorkflowSnapshot, type CanvasWorkflowSnapshot } from './persistence/workflow-snapshot'
+import { canvasAutosaveErrorMessage, canvasAutosaveSignatures } from './persistence/canvas-autosave'
+import { useCanvasSaveMotion } from './persistence/use-canvas-save-motion'
+import { canvasWorkflowSnapshotNeedsSave, createCanvasSaveRevision, inspectCanvasWorkflowSnapshot, type CanvasWorkflowSnapshot } from './persistence/workflow-snapshot'
 import { assertCanvasBrowserDraftStored, buildCanvasBrowserDraftWriterRotation, clearCanvasBrowserDraft, confirmRemoveCanvasBrowserDraft, createCanvasBrowserDraft, isSameCanvasBrowserDraftIdentity, listCanvasBrowserDrafts, selectCanvasBrowserDraft, writeCanvasBrowserDraft, type CanvasBrowserDraft, type CanvasBrowserDraftSelection } from './persistence/browser-draft'
 import { buildCanvasDraftConfirmation, canvasDraftConfirmationCurrent, confirmCanvasDraftActionRemoval, createCanvasDraftActionGuard, isSameCanvasDraftActionScope, reserveCanvasDraftRevision, resolveCanvasDraftProtectionAfterWriteFailure, type CanvasDraftActionScope, type CanvasDraftConfirmation } from './persistence/browser-draft-actions'
 
@@ -611,7 +614,7 @@ export function editorNodeToCanvasNode(node: EditorNodeRecord): CanvasNode {
   const prompt = typeof raw.prompt === 'string' ? clipPromptEditorValue(raw.prompt).value : ''
   const promptReferences = parsePromptReferences(prompt, raw.promptReferences)
   const data: WorkflowNodeData = {
-    // Keep loaded projects within the editor's 10,000-character limit. Older
+    // Keep loaded projects within the current prompt editor limit. Older
     // projects may contain repeated upstream text from the previous
     // run-commit behavior; the upstream service remains the final authority.
     prompt,
@@ -1629,7 +1632,6 @@ function CanvasWorkspace({
   const [snapGuides, setSnapGuides] = useState<readonly SnapGuide[]>([])
   const [nodeSearchOpen, setNodeSearchOpen] = useState(false)
   const [edgeDropTargetId, setEdgeDropTargetId] = useState<string | null>(null)
-  const [cutStroke, setCutStroke] = useState<readonly Point[]>([])
   const abortRef = useRef<AbortController | null>(null)
   const resumingTaskIdsRef = useRef<Set<string>>(new Set())
   const activeRunsRef = useRef(new Map<string, { graphRevision: string; projectId?: string; scope?: CanvasRunScope }>())
@@ -2875,6 +2877,17 @@ function CanvasWorkspace({
     createHostExecutors({ imageGroup: imageGroup ?? '', videoGroup: videoGroup ?? '', host: hostBridge(), capabilities: canvasCapabilities() })
   ), [imageGroup, videoGroup])
 
+  const prepareCurrentRun = useCallback((scope: CanvasRunScope) => prepareCanvasEditorRun({
+    nodes, edges, scope, imageAssetDimensions,
+    groups: {
+      image: imageGroup ?? '', video: videoGroup ?? '', videoProtocol, text: textGroup ?? '',
+      imageModel: mediaGroups.imageModel, videoModel: mediaGroups.videoModel, textModel: mediaGroups.textModel,
+    },
+    models: mediaModelsRef.current,
+    sourceCatalog: nodeSourceCatalogRef.current,
+    capabilities: canvasCapabilities(),
+  }, toCanvasRunGraph), [nodes, edges, imageAssetDimensions, imageGroup, videoGroup, videoProtocol, textGroup, mediaGroups.imageModel, mediaGroups.videoModel, mediaGroups.textModel])
+
   const requestNodeScopeRun = useCallback((nodeId: string, kind: 'to-node' | 'from-node', placeOutput = false): boolean => {
     if (!projectCanRunRef.current) { setBanner('协作项目暂不开放运行；当前内容可按权限查看、编辑和导出'); return false }
     if (projectTransitionRef.current || startingRunsRef.current > 0) {
@@ -2902,22 +2915,8 @@ function CanvasWorkspace({
       return false
     }
     try {
-      const graph = toCanvasRunGraph(nodes, edges, { image: imageGroup ?? '', video: videoGroup ?? '', videoProtocol, text: textGroup ?? '', imageModel: mediaGroups.imageModel, videoModel: mediaGroups.videoModel, textModel: mediaGroups.textModel }, nodeSourceCatalogRef.current)
       const scope: CanvasRunScope = { kind, nodeId }
-      const preflight = buildCanvasRunPreflight({ capabilities: canvasCapabilities(), sourceCatalog: nodeSourceCatalogRef.current,
-        imageAssetDimensions,
-        graph,
-        scope,
-        cachedNodeIds: cachedNodeIdsForPreflight(nodes, scope),
-        imageGroup: imageGroup ?? undefined,
-        videoGroup: videoGroup ?? undefined,
-        videoProtocol,
-        imageModels: mediaModelsRef.current.image,
-        videoModels: mediaModelsRef.current.video,
-        textGroup: textGroup ?? undefined,
-        textModels: mediaModelsRef.current.text,
-        nodeBlockReasons: dramaPreflightBlockReasons(nodes, edges),
-      })
+      const { graph, preflight } = prepareCurrentRun(scope)
       if (rejectPendingMedia(preflight) || rejectUnavailableGroups(preflight)) return false
       setRunPreflight(preflight)
       if (!preflight.canStart) {
@@ -2931,7 +2930,7 @@ function CanvasWorkspace({
       setBanner(error instanceof Error ? error.message : String(error))
       return false
     }
-  }, [imageAssetDimensions, nodes, edges, imageGroup, videoGroup, videoProtocol, textGroup, mediaGroups.imageModel, mediaGroups.videoModel, mediaGroups.textModel, rejectPendingMedia, rejectUnavailableGroups, layerEditorScope, outputPlacementCoordinator])
+  }, [nodes, prepareCurrentRun, rejectPendingMedia, rejectUnavailableGroups, layerEditorScope, outputPlacementCoordinator])
 
   // 浏览器预览保留轻量单节点执行；桌面端始终经主进程预检和运行服务。
   const rerunNode = useCallback(async (nodeId: string) => {
@@ -5241,15 +5240,17 @@ function CanvasWorkspace({
     })
   }, [execute])
 
+  const { deferMotionSave, trackSaveMotion, finishSaveMotion } = useCanvasSaveMotion(projectEpochRef.current)
   const onCanvasNodesChange = useCallback((changes: NodeChange<CanvasNode>[]) => {
+    trackSaveMotion(changes)
     // ResizeObserver deliveries must not synchronously publish unrelated UI
     // state. The document controller schedules measurements and keeps explicit
     // resize gestures synchronous without going through drag snapping.
-    if (changes.length > 0 && changes.every((change) => change.type === 'dimensions')) {
+    if (!changes.some((change) => change.type === 'position')) {
       onNodesChange(changes)
       return
     }
-    if (altDragSessionRef.current && changes.some((change) => change.type === 'position')) {
+    if (altDragSessionRef.current) {
       // Preview the copied gesture without recording movement for the originals.
       // The final frame is committed as one add-nodes history entry on drag stop.
       setNodes((current) => applyNodeChanges(changes, current))
@@ -5258,15 +5259,16 @@ function CanvasWorkspace({
     if (uiPreferences.snapEnabled === false) { setSnapGuides([]); onNodesChange(changes); return }
     // Snapping happens here rather than in onNodeDrag because this is the frame
     // the document records. Adjusting the view afterwards only moved the pixels.
-    const boxes = reactFlow.getNodes().map(snapBoxOfCanvasNode)
-    const groupIds = new Set(reactFlow.getNodes().filter((entry) => entry.type === 'group').map((entry) => entry.id))
-    const snapped = snapDragPositionChanges(changes, {
-      all: boxes,
-      candidates: boxes.filter((entry) => !groupIds.has(entry.id)),
-    })
+    const all: SnapBox[] = [], candidates: SnapBox[] = []
+    for (const node of reactFlow.getNodes()) {
+      const box = snapBoxOfCanvasNode(node)
+      all.push(box)
+      if (node.type !== 'group') candidates.push(box)
+    }
+    const snapped = snapDragPositionChanges(changes, { all, candidates })
     setSnapGuides(snapped.guides)
     onNodesChange(snapped.changes)
-  }, [onNodesChange, reactFlow, setNodes, uiPreferences.snapEnabled])
+  }, [onNodesChange, reactFlow, setNodes, trackSaveMotion, uiPreferences.snapEnabled])
 
   const onCanvasNodeDragStart = useCallback((event: MouseEvent | TouchEvent, node: CanvasNode, draggedNodes: CanvasNode[]) => {
     createdNodeFocusRef.current?.cancel()
@@ -5309,33 +5311,17 @@ function CanvasWorkspace({
     })
   }, [edges, reactFlow, uiPreferences.connectionsHidden])
 
-  // Ctrl-drag across wires to cut them. Tracked in flow coordinates so the
-  // stroke stays aligned with the edges even if the canvas pans mid-gesture.
-  const beginCutStroke = useCallback((event: ReactMouseEvent<HTMLDivElement>) => {
-    if (!event.ctrlKey && !event.metaKey) return
-    if (event.button !== 0) return
-    if (!(event.target instanceof Element) || !event.target.classList.contains('react-flow__pane')) return
-    event.preventDefault()
-    event.stopPropagation()
-    let stroke: Point[] = [reactFlow.screenToFlowPosition({ x: event.clientX, y: event.clientY })]
-    setCutStroke(stroke)
-
-    const onMove = (moveEvent: PointerEvent) => {
-      stroke = [...stroke, reactFlow.screenToFlowPosition({ x: moveEvent.clientX, y: moveEvent.clientY })]
-      setCutStroke(stroke)
-    }
-    const onUp = () => {
-      window.removeEventListener('pointermove', onMove)
-      window.removeEventListener('pointerup', onUp)
-      setCutStroke([])
+  const { beginCutStroke, cutPreviewRef } = useCutStroke({
+    scope: projectCanEdit && !projectTransition && !closePhase ? layerEditorScope : null,
+    current: () => projectCanEditRef.current && !projectTransitionRef.current && !closeBusyRef.current && projectEpochRef.current === viewportInitProjectEpoch,
+    toFlow: reactFlow.screenToFlowPosition,
+    finish(stroke) {
       const cut = edgesCrossedByStroke(stroke, edgeEndpoints())
       if (cut.length === 0) return
       execute({ type: 'disconnect', edgeIds: cut })
       setBanner(`已剪断 ${cut.length} 条连线`)
-    }
-    window.addEventListener('pointermove', onMove)
-    window.addEventListener('pointerup', onUp)
-  }, [edgeEndpoints, execute, reactFlow])
+    },
+  })
 
   const spliceNodeOntoEdge = useCallback((nodeId: string, edgeId: string) => {
     const original = edges.find((entry) => entry.id === edgeId)
@@ -5377,6 +5363,7 @@ function CanvasWorkspace({
   }, [edgeDropTargetId, edgeEndpoints, reactFlow])
 
   const onCanvasNodeDragStop = useCallback((_event: MouseEvent | TouchEvent, node: CanvasNode, draggedNodes: CanvasNode[]) => {
+    finishSaveMotion()
     setSnapGuides([])
     const dropTargetId = edgeDropTargetId
     setEdgeDropTargetId(null)
@@ -5420,7 +5407,7 @@ function CanvasWorkspace({
     setBanner(session.preserveInputConnections
       ? `已复制 ${duplicated.nodes.length} 个节点并保留输入连接`
       : `已复制 ${duplicated.nodes.length} 个节点`)
-  }, [edges, execute, nodes, reactFlow, setNodes])
+  }, [edges, execute, finishSaveMotion, nodes, reactFlow, setNodes])
 
   const arrangeNodes = useCallback((mode: CanvasArrangeMode) => {
     if (!nodes.length || projectTransitionRef.current) return
@@ -6716,21 +6703,7 @@ function CanvasWorkspace({
       if (pending.outputPlacement && pending.outputPlacement.editorScope !== outputPlacementAdapterRef.current?.scope()) {
         setPendingCanvasRun(null); setRunPreflight(null); setBanner('工程会话已变化，请重新选择处理并放置'); return
       }
-      const currentGraph = toCanvasRunGraph(nodes, edges, { image: imageGroup ?? '', video: videoGroup ?? '', videoProtocol, text: textGroup ?? '', imageModel: mediaGroups.imageModel, videoModel: mediaGroups.videoModel, textModel: mediaGroups.textModel }, nodeSourceCatalogRef.current)
-      const currentPreflight = buildCanvasRunPreflight({ capabilities: canvasCapabilities(), sourceCatalog: nodeSourceCatalogRef.current,
-        imageAssetDimensions,
-        graph: currentGraph,
-        scope: pending.scope,
-        cachedNodeIds: cachedNodeIdsForPreflight(nodes, pending.scope),
-        imageGroup: imageGroup ?? undefined,
-        videoGroup: videoGroup ?? undefined,
-        videoProtocol,
-        imageModels: mediaModelsRef.current.image,
-        videoModels: mediaModelsRef.current.video,
-        textGroup: textGroup ?? undefined,
-        textModels: mediaModelsRef.current.text,
-        nodeBlockReasons: dramaPreflightBlockReasons(nodes, edges),
-      })
+      const { graph: currentGraph, preflight: currentPreflight } = prepareCurrentRun(pending.scope)
       if (rejectPendingMedia(currentPreflight) || rejectUnavailableGroups(currentPreflight)) { setPendingCanvasRun(null); setRunPreflight(null); return }
       if (!sameCanvasRunGraphSnapshot(pending.graph, currentGraph)) {
         setRunPreflight(currentPreflight)
@@ -6779,7 +6752,7 @@ function CanvasWorkspace({
         setStartingRuns(startingRunsRef.current)
       }
     }
-  }, [imageAssetDimensions, edges, imageGroup, nodes, openInspectorTab, pendingCanvasRun, refreshRuns, rememberActiveRun, videoGroup, textGroup, mediaGroups.imageModel, mediaGroups.videoModel, mediaGroups.textModel, rejectPendingMedia, rejectUnavailableGroups, outputPlacementCoordinator, inspectPendingAgentExecution, currentWorkshopSetupScope])
+  }, [prepareCurrentRun, openInspectorTab, pendingCanvasRun, refreshRuns, rememberActiveRun, rejectPendingMedia, rejectUnavailableGroups, outputPlacementCoordinator, inspectPendingAgentExecution, currentWorkshopSetupScope])
 
   const run = async (requestedScope?: CanvasRunScope, agentExecution?: NonNullable<typeof pendingCanvasRun>['agentExecution']) => {
     if (!projectCanRunRef.current) { setBanner('协作项目当前仅支持查看、编辑与导出；共享执行及本人模型来源接入尚未开放'); return }
@@ -6794,22 +6767,8 @@ function CanvasWorkspace({
     setBanner(null)
     if (window.xingmangCanvasHost) {
       try {
-        const graph = toCanvasRunGraph(nodes, edges, { image: imageGroup ?? '', video: videoGroup ?? '', videoProtocol, text: textGroup ?? '', imageModel: mediaGroups.imageModel, videoModel: mediaGroups.videoModel, textModel: mediaGroups.textModel }, nodeSourceCatalogRef.current)
         const scope = requestedScope ?? currentRunScope()
-        const preflight = buildCanvasRunPreflight({ capabilities: canvasCapabilities(), sourceCatalog: nodeSourceCatalogRef.current,
-          imageAssetDimensions,
-          graph,
-          scope,
-          cachedNodeIds: cachedNodeIdsForPreflight(nodes, scope),
-          imageGroup: imageGroup ?? undefined,
-          videoGroup: videoGroup ?? undefined,
-          videoProtocol,
-          imageModels: mediaModelsRef.current.image,
-          videoModels: mediaModelsRef.current.video,
-          textGroup: textGroup ?? undefined,
-          textModels: mediaModelsRef.current.text,
-          nodeBlockReasons: dramaPreflightBlockReasons(nodes, edges),
-        })
+        const { graph, preflight } = prepareCurrentRun(scope)
         if (rejectPendingMedia(preflight) || rejectUnavailableGroups(preflight)) return
         setRunPreflight(preflight)
         if (!preflight.canStart) {
@@ -7135,10 +7094,10 @@ function CanvasWorkspace({
     ...timelinePersisted,
   })
 
-  const workflowSerialization = useMemo(() => inspectCanvasWorkflowSnapshot(workflowSnapshot(), canvasCapabilities().project), [activeProject?.id, activeProject?.name, nodes, edges, viewport, mediaGroups, timelinePersisted])
+  const workflowSerialization = useMemo(() => createCanvasSaveRevision(workflowSnapshot, canvasCapabilities().project), [activeProject?.id, activeProject?.name, nodes, edges, viewport, mediaGroups, timelinePersisted])
   const serializationErrorRef = useRef<string | null>(null)
-  const latestBrowserSnapshotRef = useRef<({ project: CanvasStoredProjectSummary } & CanvasWorkflowSnapshot) | null>(null)
-  latestBrowserSnapshotRef.current = activeProject ? { project: activeProject, ...workflowSerialization } : null
+  const latestBrowserSnapshotRef = useRef<({ project: CanvasStoredProjectSummary } & Pick<CanvasWorkflowSnapshot, 'content' | 'errorMessage'>) | null>(null)
+  latestBrowserSnapshotRef.current = activeProject ? workflowSerialization.forProject(activeProject) : null
 
   const collaboration = useProjectCollaboration({
     ownerId: creationOwnerId, projectId: activeProject?.id, scopeKey: collaborationScopeKey, shared: collaborationShared,
@@ -7193,6 +7152,12 @@ function CanvasWorkspace({
   useLayoutEffect(() => {
     const snapshot = latestBrowserSnapshotRef.current
     if (!snapshot || draftRecoveryPendingRef.current || !projectPermissionCanEdit) return
+    if (deferMotionSave && !projectHydrationRef.current) {
+      // Keep pagehide/close guards live without serializing every drag frame.
+      if (draftOwnerId) browserUnsavedRef.current = true
+      autoSaveRevisionRef.current += 1
+      return
+    }
     if (snapshot.content === null) {
       browserUnsavedRef.current = true
       autoSaveRevisionRef.current += 1
@@ -7220,7 +7185,7 @@ function CanvasWorkspace({
         browserDraftRef.current = null
       } catch (error) { setDraftStorageError(error instanceof Error ? error.message : '本地草稿清理失败，已保留原草稿') }
     }
-  }, [activeProject, draftOwnerId, workflowSerialization, persistBrowserDraft, draftRecovery, saveConflict, projectPermissionCanEdit])
+  }, [activeProject, draftOwnerId, workflowSerialization, deferMotionSave, persistBrowserDraft, draftRecovery, saveConflict, projectPermissionCanEdit])
 
   const previousProjectCanEditRef = useRef(projectPermissionCanEdit)
   useEffect(() => {
@@ -7381,9 +7346,9 @@ function CanvasWorkspace({
     }
     if (!agentScope.active() || !Number.isSafeInteger(draftBaseVersionRef.current) || draftBaseVersionRef.current < 1) throw new Error('工程版本尚未确认，请保存后重试')
     if (latestBrowserSnapshotRef.current?.content === content) {
-      const parts = workflow
-      lastAutosaveSignatureRef.current = JSON.stringify([canvasAutosaveSignature(parts), workflow.viewport])
-      lastAutosaveGraphSignatureRef.current = canvasAutosaveGraphSignature(parts)
+      const { signature, graphSignature } = canvasAutosaveSignatures(workflow)
+      lastAutosaveSignatureRef.current = signature
+      lastAutosaveGraphSignatureRef.current = graphSignature
       setAutoSaveState('saved')
     }
     return draftBaseVersionRef.current
@@ -7637,8 +7602,9 @@ function CanvasWorkspace({
           if (!snapshot || snapshot.project.id !== projectId || snapshot.content === null) throw new Error(snapshot?.errorMessage ?? '当前工程无法保存，请先处理画布格式问题')
           const graph = getGraphSnapshot()
           const parts = { ...timelinePersistedRef.current, mediaGroups: { ...mediaGroupsRef.current }, nodes: graph.nodes.map(toWorkflowNode), edges: graph.edges.map(toWorkflowEdge) }
-          const savedViewport = parseWorkflowFile(snapshot.content)?.viewport
-          return { project: snapshot.project, content: snapshot.content, signature: JSON.stringify([canvasAutosaveSignature(parts), savedViewport]), graphSignature: canvasAutosaveGraphSignature(parts) }
+          const saved = parseWorkflowFile(snapshot.content)
+          if (!saved) throw new Error('当前工程快照无法核对，请重新打开项目确认名称')
+          return { project: snapshot.project, content: snapshot.content, ...canvasAutosaveSignatures({ ...parts, viewport: saved.viewport }) }
         },
         save: async (snapshot) => { await queueProjectSave(snapshot.project, snapshot.content, ++autoSaveRevisionRef.current) },
         rename: () => {
@@ -8341,7 +8307,7 @@ function CanvasWorkspace({
 
   function retainCurrentImportDraft(): void {
     const snapshot = latestBrowserSnapshotRef.current
-    if (snapshot?.content === null) throw new Error(snapshot.errorMessage)
+    if (snapshot?.content === null) throw new Error(snapshot.errorMessage ?? '当前工程无法保存，请先处理画布格式问题')
     if (!snapshot || (snapshot.content === lastConfirmedContentRef.current && !saveConflictRef.current)) return
     if (desktopFiles && !draftOwnerId) throw new Error('当前编辑还未保存。请先退出文件选择，等自动保存完成后再选文件。保存失败时，请先导出工作流备份。当前画布仍保留。')
     if (!draftOwnerId || !persistBrowserDraft(snapshot.project, snapshot.content)) throw new Error('当前编辑还未保存在本地，请先导出当前工作流，再导入文件；当前画布仍保留')
@@ -8618,14 +8584,7 @@ function CanvasWorkspace({
   const runPendingMediaKinds = currentPendingMediaKinds()
   if (serverBacked && !activeRunOption.disabled && runPendingMediaKinds.length > 0) {
     try {
-      const scope = currentRunScope()
-      const preflight = buildCanvasRunPreflight({ capabilities: canvasCapabilities(), sourceCatalog: nodeSourceCatalogRef.current,
-        imageAssetDimensions,
-        graph: toCanvasRunGraph(nodes, edges, { image: imageGroup ?? '', video: videoGroup ?? '', videoProtocol, text: textGroup ?? '', imageModel: mediaGroups.imageModel, videoModel: mediaGroups.videoModel, textModel: mediaGroups.textModel }, nodeSourceCatalogRef.current),
-        scope, cachedNodeIds: cachedNodeIdsForPreflight(nodes, scope), imageGroup: imageGroup ?? undefined, videoGroup: videoGroup ?? undefined, textGroup: textGroup ?? undefined,
-        imageModels: mediaModelsRef.current.image, videoModels: mediaModelsRef.current.video, textModels: mediaModelsRef.current.text,
-        nodeBlockReasons: dramaPreflightBlockReasons(nodes, edges),
-      })
+      const { preflight } = prepareCurrentRun(currentRunScope())
       activeRunHasPendingMedia = pendingCanvasMediaRunKinds(preflight, runPendingMediaKinds, mediaGroupsRef.current).length > 0
     } catch { /* The normal run preflight presents graph validation errors. */ }
   }
@@ -8691,16 +8650,13 @@ function CanvasWorkspace({
   useEffect(() => {
     if (!projectCanEdit || !window.xingmangCanvasHost || !activeProject || closeBusyRef.current || projectTransitionRef.current || saveConflictRef.current || draftRecoveryPendingRef.current) return
     if (collaborationState?.phase === 'busy' && collaborationRef.current?.needsOperationSave()) return
-    if (workflowSerialization.content === null) return
-    const content = workflowSerialization.content
-    const parts = {
-      ...timelinePersisted,
-      mediaGroups: { ...mediaGroups },
-      nodes: nodes.map(toWorkflowNode),
-      edges: edges.map(toWorkflowEdge),
+    if (deferMotionSave && !projectHydrationRef.current) {
+      setAutoSaveState((current) => current === 'saved' ? 'pending' : current)
+      return
     }
-    const signature = JSON.stringify([canvasAutosaveSignature(parts), viewport])
-    const graphSignature = canvasAutosaveGraphSignature(parts)
+    const content = workflowSerialization.content
+    if (content === null) return
+    const { signature, graphSignature } = workflowSerialization.signatures
     if (projectHydrationRef.current) {
       projectHydrationRef.current = false
       lastAutosaveSignatureRef.current = signature
@@ -8724,6 +8680,7 @@ function CanvasWorkspace({
     const revision = autoSaveRevisionRef.current + 1
     autoSaveRevisionRef.current = revision
     const showProgress = graphSignature !== lastAutosaveGraphSignatureRef.current
+    if (showProgress) setAutoSaveState((current) => current === 'saved' ? 'pending' : current)
     const timeout = window.setTimeout(() => {
       autosaveTimerRef.current = null
       if (closeBusyRef.current || projectTransitionRef.current) return
@@ -8750,7 +8707,7 @@ function CanvasWorkspace({
       window.clearTimeout(timeout)
       if (autosaveTimerRef.current === timeout) autosaveTimerRef.current = null
     }
-  }, [projectCanEdit, collaborationState?.phase, activeProject?.id, activeProject?.name, nodes, edges, viewport, mediaGroups, timelinePersisted, workflowSerialization, queueProjectSave, closePhase, projectTransition, draftRecovery, saveConflict])
+  }, [projectCanEdit, collaborationState?.phase, activeProject?.id, activeProject?.name, deferMotionSave, workflowSerialization, queueProjectSave, closePhase, projectTransition, draftRecovery, saveConflict])
 
   const closeOperationsRef = useRef<{ hasPendingWork(): boolean; saveLatest(): Promise<void> }>({
     hasPendingWork: () => false,
@@ -9368,7 +9325,7 @@ function CanvasWorkspace({
       />
       <div
         className={`canvas-flow${!focusMode && (assetTrayOpen || runInspectorOpen) ? ' has-right-panel' : ''}`}
-        onMouseDownCapture={beginCutStroke}
+        onPointerDownCapture={beginCutStroke}
         onDoubleClick={(event) => {
           if (!projectCanEdit) return
           if (!(event.target instanceof Element) || !event.target.classList.contains('react-flow__pane')) return
@@ -9487,13 +9444,7 @@ function CanvasWorkspace({
           }}
         >
           <Background id="canvas-grid" variant={BackgroundVariant.Dots} gap={22} size={1.35} />
-          {cutStroke.length > 1 && (
-            <ViewportPortal>
-              <svg className="canvas-cut-stroke" aria-hidden="true">
-                <path d={strokePath(cutStroke)} />
-              </svg>
-            </ViewportPortal>
-          )}
+          <ViewportPortal><CutStrokePreview drawRef={cutPreviewRef} /></ViewportPortal>
           {snapGuides.length > 0 && (
             <ViewportPortal>
               {snapGuides.map((guide) => (

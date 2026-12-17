@@ -12,7 +12,7 @@ import { defaultImageTransformRecipe, imageTransformRecipeForNode, isImageTransf
 import { parseImageCollageInputOrder } from '../image-tools/collage-input-order'
 import type { CanvasNode } from '../nodes/WorkflowNodes'
 import { createOutputImagePlacementCoordinator } from '../runtime/output-image-placement'
-import { cachedNodeIdsForPreflight } from '../runtime/pinned-reuse'
+import { prepareCanvasEditorRun } from '../runtime/prepare-editor-run'
 import { buildCanvasRunPreflight, sameCanvasRunGraphSnapshot, type CanvasRunPreflight } from '../runtime/run-preflight'
 import type { CanvasCommand } from '../store/canvas-command'
 import { createCanvasDocument } from '../store/canvas-state'
@@ -67,7 +67,7 @@ function fixture(kind: 'image-collage' | 'image-grid-split' = 'image-collage', p
     createdNodeFocusRef: { current: { start: vi.fn((_id: string, _size: unknown, callback: (value: unknown) => void) => { frames.push(() => callback({ x: 0, y: 0, width: 280, height: 210 })) }) } },
     currentReactFlowRef: { current: { setCenter: vi.fn(), getViewport: () => ({ zoom: 1 }) } }, createdNodeFocusZoom,
     nodes: current, edges: history.present.edges, imageGroup: groups.image, videoGroup: groups.video, videoProtocol: groups.videoProtocol, textGroup: groups.text, mediaGroups: {}, mediaModelsRef: { current: { image: ['gpt-image-1'], video: [], text: [] } },
-    canvasCapabilities: () => fullCanvasCapabilityProfile, canvasNodeKindAvailable, canvasRunInputForHost, withoutHostDisabledDefaults, startingRunsRef: { current: 0 }, resumingTaskIdsRef: { current: new Set() }, buildCanvasRunPreflight, cachedNodeIdsForPreflight, dramaPreflightBlockReasons: () => ({}), rejectPendingMedia: () => false, rejectUnavailableGroups: () => false,
+    canvasCapabilities: () => fullCanvasCapabilityProfile, canvasNodeKindAvailable, canvasRunInputForHost, withoutHostDisabledDefaults, startingRunsRef: { current: 0 }, resumingTaskIdsRef: { current: new Set() }, buildCanvasRunPreflight, prepareCanvasEditorRun, dramaPreflightBlockReasons: () => ({}), rejectPendingMedia: () => false, rejectUnavailableGroups: () => false,
     layerEditorScope: layerEditorScopeToken({ ...owner, projectEpoch: 1, projectId: 'project', enabled: true }),
     imageAssetDimensions: {}, nodeSourceCatalogRef: { current: {} },
     pendingCanvasRun: null as Pending | null, preflight: null as CanvasRunPreflight | null,
@@ -76,7 +76,10 @@ function fixture(kind: 'image-collage' | 'image-grid-split' = 'image-collage', p
   }
   outputPlacementAdapterRef.current = actual<Adapter>('outputPlacementAdapterRef.current', env)
   const outputPlacementCoordinator = createOutputImagePlacementCoordinator(outputPlacementAdapterRef.current)
-  function currentEnvironment() { return { ...env, nodes: current, edges: history.present.edges, outputPlacementCoordinator, inspectPendingAgentExecution: actual<(pending: Pending) => unknown>('inspectPendingAgentExecution', env) } }
+  function currentEnvironment() {
+    const latest = { ...env, nodes: current, edges: history.present.edges, outputPlacementCoordinator }
+    return { ...latest, prepareCurrentRun: actual('prepareCurrentRun', latest), inspectPendingAgentExecution: actual<(pending: Pending) => unknown>('inspectPendingAgentExecution', env) }
+  }
   vi.stubGlobal('window', { xingmangCanvasHost: {} }); vi.stubGlobal('document', { querySelector: () => ({ getBoundingClientRect: () => ({ width: 1280, height: 800 }) }) })
   return { env, outputPlacementCoordinator, frames, current: () => current, history: () => history, getAssetDetail, verifyOutputImageReadable, startRun, execute,
     place: actual<(id: string, selection: 'current' | 'all') => void>('placeNodeOutput', currentEnvironment()),
