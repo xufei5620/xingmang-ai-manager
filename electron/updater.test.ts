@@ -33,6 +33,16 @@ class FakeUpdater extends EventEmitter implements UpdateClient {
   isUserWithinRollout?: UpdateClient['isUserWithinRollout']
 }
 
+if (false) {
+  const client: UpdateClient = new FakeUpdater()
+  const readVersion = (info: UpdateInfo) => info.version
+  client.on('update-available', readVersion).off('update-available', readVersion)
+  // @ts-expect-error Download progress does not include release metadata.
+  client.on('download-progress', readVersion)
+  // @ts-expect-error Checking has no payload, even when removing the listener.
+  client.off('checking-for-update', readVersion)
+}
+
 class FakeMacUpdater extends FakeUpdater {
   readonly nativeUpdater = new EventEmitter()
   readonly nativeCheckForUpdates = vi.fn()

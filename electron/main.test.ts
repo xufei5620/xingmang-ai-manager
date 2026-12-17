@@ -302,6 +302,7 @@ describe('main process quit cleanup', () => {
       ipc: ['unregisterIpcHandlers()'],
       'codex-remote': ['unsubscribeRemoteFeatureFollowers()', 'codexRemote.dispose()'],
       'business-services': [
+        'accountRestoreRetry.dispose()',
         'business.chatService.dispose()',
         'business.imageService.cancelAll()',
         'business.canvasImageService.cancelAll()',
@@ -496,6 +497,14 @@ describe('main process update install handoff', () => {
     expect(handoff.prepare).toContain('canvasController.suspendForQuit()')
     expect(handoff.prepare).not.toContain('canvasController.dispose()')
     expect(handoff.abort).toContain('canvasController.resumeAfterAbortedQuit()')
+  })
+
+  it('suspends account retries until an installer quit is either aborted or final', () => {
+    const { sourceText } = mainSource()
+    const lifecycle = sourceText.slice(sourceText.indexOf('const lifecycle = createWindowLifecycle('), sourceText.indexOf('lifecycle.attach(mainWindow, app)'))
+    expect(lifecycle).toContain('accountRestoreRetry.suspendForQuit()')
+    expect(lifecycle).toContain('onUpdateQuitAborted: () => accountRestoreRetry.resumeAfterAbortedQuit()')
+    expect(lifecycle).not.toContain('accountRestoreRetry.dispose()')
   })
 })
 
