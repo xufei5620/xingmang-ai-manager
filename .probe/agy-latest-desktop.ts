@@ -17,6 +17,7 @@ import {
 import {
   buildAntigravityDesktopDebugArguments,
   isAntigravityDebugPortOpen,
+  isAntigravityInterfacePage,
   pickAntigravityDebugPort,
   resolveWindowsAntigravityDebugPortListeners,
   watchAntigravityDesktopChinese,
@@ -141,6 +142,17 @@ async function sendPrompt(page: PwPage, text: string, waitMs: number, done: () =
   await sleep(4000)
 }
 
+function acceptsLoopbackHttp(info: { targetId: string, type: string, url: string }): boolean {
+  if (isAntigravityInterfacePage(info)) return true
+  if (info.type !== 'page') return false
+  try {
+    const url = new URL(info.url)
+    return url.protocol === 'http:' && url.hostname === '127.0.0.1' && url.port !== '' && !url.username && !url.password
+  } catch {
+    return false
+  }
+}
+
 async function main(): Promise<void> {
   if (process.platform !== 'win32') throw new Error('Windows only')
   const fake = startFakeGateway(gatewayPort)
@@ -186,6 +198,9 @@ async function main(): Promise<void> {
     injection,
     resolveListeners: (listenPort) => resolveWindowsAntigravityDebugPortListeners(listenPort, { env: process.env, netstatExecutable: 'C:\\Windows\\System32\\netstat.exe' }),
     portOpen: isAntigravityDebugPortOpen,
+    // 第一轮（run 50017141782）2.41.1 的主界面是 http://127.0.0.1:口/，0.2.27 只认 https，一页都没送。
+    // 这一轮按「本机 http 页面也认」试一次，看换上以后还剩多少英文。
+    ...(process.env.PROBE_ACCEPT_HTTP === '1' ? { acceptsPage: acceptsLoopbackHttp } : {}),
     log: (level, event, message, detail) => console.log(`[chinese] ${level} ${event} ${message} ${detail ? JSON.stringify(detail) : ''}`),
   })
   const outcome = await Promise.race([watch.settled, sleep(180_000).then(() => 'timeout')])
@@ -202,7 +217,7 @@ async function main(): Promise<void> {
   await sleep(10_000)
   const pages = browser.contexts().flatMap((context) => context.pages())
   console.log('pages', JSON.stringify(pages.map((page) => page.url().replace(/#.*/, '').slice(0, 100))))
-  const page = pages.find((candidate) => candidate.url().startsWith('https://127.0.0.1')) ?? pages.find((candidate) => /workbench/.test(candidate.url())) ?? pages[0]
+  const page = pages.find((candidate) => /^https?:\/\/127\.0\.0\.1:/.test(candidate.url())) ?? pages.find((candidate) => /workbench/.test(candidate.url())) ?? pages[0]
   if (!page) throw new Error('no page')
   await show(page, 'first screen')
   const editor = await reachEditor(page)
