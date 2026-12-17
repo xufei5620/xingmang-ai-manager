@@ -34,7 +34,7 @@ import {
 
 export interface CanvasRunServiceOptions {
   store: Pick<CanvasRunStore, 'initializeUser' | 'listRuns' | 'getRun' | 'getAssetLineage' | 'listAssetIdsByLineage' | 'saveRun' | 'resolveCache' | 'storeCache' | 'resolveAssetOrigin' | 'reconcileAssets'>
-    & Partial<Pick<CanvasRunStore, 'updateRun'>>
+    & Partial<Pick<CanvasRunStore, 'updateRun' | 'flushDeferredWrites'>>
   /**
    * The canvas image service's held links (重新下载). Without it no node is
    * marked recoverable and a request to download again is refused.
@@ -441,6 +441,8 @@ export function createCanvasRunService(options: CanvasRunServiceOptions) {
     cancelOwner,
     cancelUser,
     shutdown,
+    // Progress saves wait up to two seconds on an unref'd timer; quitting writes them now.
+    flush: async () => { await options.store.flushDeferredWrites?.() },
     whenIdle: async () => { await Promise.allSettled([...active.values()].map((run) => run.handle.promise)) },
     hasActiveRuns: () => active.size > 0,
     subscribe,
