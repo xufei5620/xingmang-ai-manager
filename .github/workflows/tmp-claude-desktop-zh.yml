@@ -1,0 +1,129 @@
+# 临时：核对 Claude Desktop 最新官方安装包现在带不带中文界面、能不能从外面挂调试口，核完就删，不进 main。
+name: tmp-claude-desktop-zh
+on:
+  push:
+    branches: [claude/project-thread-pf9md7]
+permissions:
+  contents: read
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Download and unpack official MSIX
+        run: |
+          set -euo pipefail
+          mkdir -p work && cd work
+          curl -sS -o /dev/null -w '%{redirect_url}\n' https://claude.ai/api/desktop/win32/x64/msix/latest/redirect | tee url.txt
+          curl -sSfL --retry 3 -o claude.msix "$(cat url.txt)"
+          ls -l claude.msix
+          mkdir msix && (cd msix && unzip -q ../claude.msix || true)
+          grep -o 'Version="[^"]*"' msix/AppxManifest.xml | head -2
+          find msix -maxdepth 3 -type d | head -60 || true
+          find msix \( -name '*.asar' -o -name '*.exe' \) -printf '%s %p\n' | head -20 || true
+          ASAR=$(find msix -name app.asar | head -1)
+          echo "asar=$ASAR"
+          npx --yes @electron/asar@3.2.10 extract "$ASAR" asar || true
+          du -sh asar || true
+          EXE=$(find msix -iname 'claude.exe' | head -1)
+          echo "exe=$EXE"
+          npx --yes @electron/fuses@1.8.0 read --app "$EXE" || true
+      - name: Search for languages
+        run: |
+          cd work
+          python3 - <<'PY'
+          import os, re
+          files = []
+          for root in ['asar', 'msix']:
+              for d, _, fs in os.walk(root):
+                  for f in fs:
+                      files.append(os.path.join(d, f))
+          print('total files', len(files))
+          print('== i18n / locale-like paths ==')
+          for p in files:
+              low = p.lower()
+              b = os.path.basename(low)
+              if '/i18n/' in low or re.search(r'(^|[^a-z])(zh|zh-cn|zh-tw|zh_cn|zh-hans|zh-hant)([^a-z]|$)', b) or (low.endswith('.json') and os.path.dirname(low).endswith('/resources')):
+                  print(os.path.getsize(p), p)
+          def read(p):
+              try:
+                  if os.path.getsize(p) > 80 * 1024 * 1024: return b''
+                  return open(p, 'rb').read()
+              except Exception:
+                  return b''
+          print('== hard-coded language arrays ==')
+          seen = set()
+          arr = re.compile(rb'\[\s*"en-US"\s*,[^\]]{0,600}\]')
+          for p in files:
+              if not p.endswith('.js'): continue
+              for m in arr.finditer(read(p)):
+                  s = m.group(0)
+                  if s in seen: continue
+                  seen.add(s)
+                  print(p, s.decode('utf-8', 'replace'))
+          pats = {
+              'zh-CN': rb'zh-CN', 'zh-TW': rb'zh-TW', 'zh-Hans': rb'zh-Hans', 'zh-Hant': rb'zh-Hant',
+              'cn-name': '简体中文|繁體中文|中文'.encode(),
+              'remote-debugging': rb'remote-debugging', 'hasSwitch': rb'hasSwitch\(',
+              'getLocale': rb'getLocale\(|getPreferredSystemLanguages|getSystemLocale',
+              'inferenceProvider': rb'inferenceProvider',
+              'locale-key': rb'"locale"|locale:|languagePreference|preferredLanguage|spa:locale',
+          }
+          hits = {k: [] for k in pats}
+          for p in files:
+              data = read(p)
+              if not data: continue
+              for k, rx in pats.items():
+                  n = len(re.findall(rx, data))
+                  if n: hits[k].append((p, n))
+          for k, v in hits.items():
+              print(f'== {k}: {len(v)} files ==')
+              for p, n in sorted(v, key=lambda x: -x[1])[:30]:
+                  print('  ', n, p)
+          def ctx(k, limit, width, only=None):
+              rx = re.compile(pats[k])
+              shown = 0
+              for p, _ in hits[k]:
+                  if only and only not in p: continue
+                  if p.endswith('.json') and k.startswith('zh'): continue
+                  data = read(p)
+                  for m in rx.finditer(data):
+                      s = max(0, m.start() - width); e = min(len(data), m.end() + width)
+                      print(f'--- {k} in {p} @{m.start()}')
+                      print(data[s:e].decode('utf-8', 'replace'))
+                      shown += 1
+                      if shown >= limit: return
+          ctx('zh-CN', 10, 500)
+          ctx('zh-Hans', 4, 400)
+          ctx('zh-TW', 4, 300)
+          ctx('remote-debugging', 6, 500)
+          ctx('hasSwitch', 8, 300)
+          ctx('getLocale', 6, 500, only='asar/')
+          ctx('inferenceProvider', 3, 1500, only='asar/')
+          PY
+      - name: Count Chinese strings in any zh locale file
+        run: |
+          cd work
+          python3 - <<'PY'
+          import os, json, re
+          for root in ['asar', 'msix']:
+              for d, _, fs in os.walk(root):
+                  for f in fs:
+                      p = os.path.join(d, f)
+                      if not f.endswith('.json'): continue
+                      if not re.search(r'zh|en-US|ja-JP', f): continue
+                      try:
+                          obj = json.load(open(p, encoding='utf-8'))
+                      except Exception as e:
+                          print('unreadable', p, e); continue
+                      def walk(o):
+                          if isinstance(o, dict):
+                              for v in o.values(): yield from walk(v)
+                          elif isinstance(o, list):
+                              for v in o: yield from walk(v)
+                          elif isinstance(o, str):
+                              yield o
+                      vals = list(walk(obj))
+                      cjk = sum(1 for v in vals if re.search(r'[\u4e00-\u9fff]', v))
+                      print(p, 'strings', len(vals), 'with-CJK', cjk, 'sample', [v for v in vals if re.search(r'[\u4e00-\u9fff]', v)][:5])
+          PY
