@@ -13,6 +13,9 @@ import {
   type DramaParseTables,
 } from './drama-model'
 
+// The run budget reserves the same number of attempts the executor permits.
+export const dramaParseMaximumRequestCount = 2
+
 export interface DramaParseResult {
   tables: DramaParseTables
   warnings: string[]

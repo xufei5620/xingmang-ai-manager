@@ -38,7 +38,7 @@ function fixture(snapEnabled = true) {
   vi.stubGlobal('cancelAnimationFrame', (handle: number) => { frames.delete(handle) })
   const onNodesChange = vi.fn(target.onNodesChange), setSnapGuides = vi.fn(), getNodes = vi.fn(() => target.getGraphSnapshot().nodes)
   const snapDragPositionChanges = vi.fn((changes: NodeChange<CanvasNode>[]) => ({ changes, guides: [{ axis: 'x', position: 50, start: 0, end: 100 }] }))
-  const environment = { altDragSessionRef: { current: null }, setNodes: target.setNodes, applyNodeChanges, uiPreferences: { snapEnabled }, setSnapGuides, onNodesChange, reactFlow: { getNodes }, snapBoxOfCanvasNode: (node: CanvasNode) => ({ id: node.id }), snapDragPositionChanges }
+  const environment = { trackSaveMotion: vi.fn(), altDragSessionRef: { current: null }, setNodes: target.setNodes, applyNodeChanges, uiPreferences: { snapEnabled }, setSnapGuides, onNodesChange, reactFlow: { getNodes }, snapBoxOfCanvasNode: (node: CanvasNode) => ({ id: node.id }), snapDragPositionChanges }
   return { target, ...environment, run: actualNodeChanges(environment), frames, tick() { const pending = [...frames.values()]; frames.clear(); pending.forEach((callback) => callback(0)) } }
 }
 
@@ -82,11 +82,24 @@ describe('actual App node measurement routing', () => {
     ]
     f.run(changes)
     expect(f.snapDragPositionChanges).toHaveBeenCalledTimes(1)
+    expect(f.reactFlow.getNodes).toHaveBeenCalledTimes(1)
+    expect(f.trackSaveMotion).toHaveBeenCalledExactlyOnceWith(changes)
     expect(f.setSnapGuides).toHaveBeenCalledExactlyOnceWith([{ axis: 'x', position: 50, start: 0, end: 100 }])
     expect(f.onNodesChange).toHaveBeenCalledExactlyOnceWith(changes)
     expect(f.target.getGraphSnapshot().nodes[0].position).toEqual({ x: 40, y: 60 })
     expect(f.target.getGraphSnapshot().nodes[0].measured).toBeUndefined()
     f.tick()
     expect(f.target.getGraphSnapshot().nodes[0].measured).toEqual({ width: 320, height: 500 })
+  })
+
+  it('skips snap geometry on selection changes and records motion even without snapping', () => {
+    const f = fixture()
+    f.run([{ type: 'select', id: 'layer', selected: true }])
+    expect(f.reactFlow.getNodes).not.toHaveBeenCalled()
+    const unsnapped = fixture(false)
+    const changes: NodeChange<CanvasNode>[] = [{ id: 'layer', type: 'position', position: { x: 7, y: 1 }, dragging: true }]
+    unsnapped.run(changes)
+    expect(unsnapped.trackSaveMotion).toHaveBeenCalledExactlyOnceWith(changes)
+    expect(unsnapped.target.getGraphSnapshot().nodes[0].position).toEqual({ x: 7, y: 1 })
   })
 })

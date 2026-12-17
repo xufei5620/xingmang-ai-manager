@@ -1,9 +1,10 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
+import { useEffect, useMemo, useRef, useState, type FormEvent, type MouseEvent } from 'react'
 import { Archive, ArchiveRestore, Cloud, Copy, FolderOpen, HardDrive, Music2, Pencil, Plus, Trash2, TriangleAlert, X } from 'lucide-react'
 import type { CanvasProjectPage, CanvasStoredProjectSummary } from '../host'
 import { canvasProjectPageRange, canvasProjectStorageCopy, type CanvasProjectListQuery } from '../project-pagination'
 import { SafeImage, ViewportVideo } from './MediaPreview'
 import type { BlankProjectCreationState } from '../lib/blank-project-creation-model'
+import { canvasModalSelector } from '../editor/shortcuts'
 
 type ProjectAction = 'rename' | 'duplicate' | 'archive'
 
@@ -41,6 +42,40 @@ interface ProjectCenterProps {
 
 // 只在宿主能删已归档项目时接在归档说明后面：那样的宿主（桌面）也只数没归档的项目。
 const archivedProjectDeleteHint = '已归档的不占项目名额，不要了可以在「已归档」里删掉。'
+
+function frontModal(doc: Document) {
+  return [...doc.querySelectorAll<HTMLElement>(canvasModalSelector)]
+    .filter((element) => !element.closest('[hidden], [inert], [aria-hidden="true"]') && element.getClientRects().length > 0).at(-1)
+}
+
+// 提交时按钮可能全部禁用，焦点会落到 body。此时仍要拦住 Tab，但要把宿主关闭确认框留在最前面。
+function keepProjectDialogFocus(form: HTMLFormElement, dismiss: (() => void) | null) {
+  const doc = form.ownerDocument
+  function focusInside() {
+    if (form.contains(doc.activeElement) || frontModal(doc) !== form) return
+    const target = form.querySelector<HTMLInputElement>('input:enabled') ?? form
+    target.focus({ preventScroll: true })
+  }
+  function onKeyDown(event: KeyboardEvent) {
+    if (event.key !== 'Tab' && event.key !== 'Escape') return
+    if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || frontModal(doc) !== form) return
+    event.preventDefault()
+    event.stopPropagation()
+    if (event.key === 'Escape') { dismiss?.(); return }
+    const controls = [...form.querySelectorAll<HTMLElement>('button:enabled, input:enabled')]
+      .filter((control) => control.getClientRects().length > 0)
+    const index = controls.findIndex((control) => control === doc.activeElement)
+    const next = event.shiftKey ? controls[index <= 0 ? controls.length - 1 : index - 1] : controls[index + 1] ?? controls[0]
+    ;(next ?? form).focus()
+  }
+  focusInside()
+  doc.addEventListener('focusin', focusInside)
+  doc.addEventListener('keydown', onKeyDown)
+  return () => {
+    doc.removeEventListener('focusin', focusInside)
+    doc.removeEventListener('keydown', onKeyDown)
+  }
+}
 
 function recentTimestamp(project: CanvasStoredProjectSummary): number {
   const value = Date.parse(project.lastOpenedAt || project.updatedAt)
@@ -87,6 +122,8 @@ export function ProjectCenter({ projects, page, query, storageMode = 'local', on
   const [actionError, setActionError] = useState<string | null>(null)
   const [actionSaving, setActionSaving] = useState(false)
   const actionConfirmRef = useRef<HTMLButtonElement>(null)
+  const dialogRef = useRef<HTMLFormElement>(null)
+  const dialogTrigger = useRef<HTMLButtonElement>(null)
   const hasDraft = (creating && createName.trim().length > 0) || action !== null
   useEffect(() => { onDraftChange?.(hasDraft); return () => onDraftChange?.(false) }, [hasDraft, onDraftChange])
   // 归档框里没有输入框，焦点不挪的话还留在背后那个「归档项目」图标上，按回车按的是它，框不动（桌面 Mac 验收 R16）。
@@ -99,6 +136,19 @@ export function ProjectCenter({ projects, page, query, storageMode = 'local', on
   const currentView = paged ? query!.view === 'archived' ? 'archived' : 'recent' : view
   const visibleProjects = paged ? loading || error ? [] : projects : view === 'recent' ? activeProjects : archivedProjects
   const actionBusy = createSaving || actionSaving || restoringId !== null || relinkingId !== null || deletingId !== null || Boolean(blankCreation?.busy)
+
+  useEffect(() => {
+    if (!creating && !action) {
+      const trigger = dialogTrigger.current
+      dialogTrigger.current = null
+      if (trigger?.isConnected && !frontModal(trigger.ownerDocument)) trigger.focus({ preventScroll: true })
+      return
+    }
+    const form = dialogRef.current
+    if (!form) return
+    const busy = creating ? actionBusy : actionSaving
+    return keepProjectDialogFocus(form, busy ? null : () => { if (creating) setCreating(false); else setAction(null) })
+  }, [creating, action, actionBusy, actionSaving])
 
   useEffect(() => {
     if (!searchPendingRef.current) setSearch(query?.q ?? '')
@@ -128,8 +178,9 @@ export function ProjectCenter({ projects, page, query, storageMode = 'local', on
     finally { setRestoringId(null) }
   }
 
-  const beginCreate = () => {
+  const beginCreate = (event: MouseEvent<HTMLButtonElement>) => {
     if (loading || actionBusy) return
+    dialogTrigger.current = event.currentTarget
     setAction(null)
     setCreating(true)
     if (!blankCreation) setCreateName('')
@@ -177,7 +228,8 @@ export function ProjectCenter({ projects, page, query, storageMode = 'local', on
     }
   }
 
-  const beginAction = (project: CanvasStoredProjectSummary, kind: ProjectAction) => {
+  const beginAction = (project: CanvasStoredProjectSummary, kind: ProjectAction, trigger: HTMLButtonElement) => {
+    dialogTrigger.current = trigger
     setCreating(false)
     setAction({ project, kind })
     setActionName(kind === 'duplicate' ? `${project.name} 副本` : project.name)
@@ -268,11 +320,11 @@ export function ProjectCenter({ projects, page, query, storageMode = 'local', on
                 </span>
               </button>
               <span className="canvas-project-actions" aria-label={`${project.name} 项目操作`}>
-                <button type="button" title="重命名项目" aria-label={`重命名项目：${project.name}`} disabled={loading} onClick={() => beginAction(project, 'rename')}><Pencil size={14} /></button>
-                {!project.archivedAt && <button type="button" title={project.workspaceStatus === 'ready' ? '复制项目' : '项目文件夹不可用，无法复制'} aria-label={`复制项目：${project.name}`} disabled={loading || project.workspaceStatus !== 'ready'} onClick={() => beginAction(project, 'duplicate')}><Copy size={14} /></button>}
+                <button type="button" title="重命名项目" aria-label={`重命名项目：${project.name}`} disabled={loading} onClick={(event) => beginAction(project, 'rename', event.currentTarget)}><Pencil size={14} /></button>
+                {!project.archivedAt && <button type="button" title={project.workspaceStatus === 'ready' ? '复制项目' : '项目文件夹不可用，无法复制'} aria-label={`复制项目：${project.name}`} disabled={loading || project.workspaceStatus !== 'ready'} onClick={(event) => beginAction(project, 'duplicate', event.currentTarget)}><Copy size={14} /></button>}
                 {project.archivedAt
                   ? <button type="button" title="恢复项目" aria-label={`恢复项目：${project.name}`} disabled={loading || actionBusy} onClick={() => { void restoreProject(project.id) }}><ArchiveRestore size={14} /></button>
-                  : <button type="button" title="归档项目" aria-label={`归档项目：${project.name}`} disabled={loading} onClick={() => beginAction(project, 'archive')}><Archive size={14} /></button>}
+                  : <button type="button" title="归档项目" aria-label={`归档项目：${project.name}`} disabled={loading} onClick={(event) => beginAction(project, 'archive', event.currentTarget)}><Archive size={14} /></button>}
                 {deleteProject && project.archivedAt && <button type="button" className="is-danger" title={deletingId === project.id ? '处理中…' : '删除项目'} aria-label={`删除项目：${project.name}`} disabled={loading || actionBusy} onClick={() => { void removeProject(project.id) }}><Trash2 size={14} /></button>}
               </span>
               {onRelinkFolder && storageMode === 'local' && !project.archivedAt && project.workspaceStatus === 'missing' && <span className="canvas-project-relink">
@@ -295,7 +347,7 @@ export function ProjectCenter({ projects, page, query, storageMode = 'local', on
         <div className="canvas-project-dialog-backdrop" role="presentation" onMouseDown={(event) => {
           if (event.target === event.currentTarget && !actionBusy) setCreating(false)
         }}>
-          <form className="canvas-project-dialog" role="dialog" aria-modal="true" aria-label="新建项目" onSubmit={(event) => void submitCreate(event)}>
+          <form ref={dialogRef} tabIndex={-1} className="canvas-project-dialog" role="dialog" aria-modal="true" aria-label="新建项目" onSubmit={(event) => void submitCreate(event)}>
             <header>
               <span>
                 <Plus size={16} />
@@ -329,7 +381,7 @@ export function ProjectCenter({ projects, page, query, storageMode = 'local', on
         <div className="canvas-project-dialog-backdrop" role="presentation" onMouseDown={(event) => {
           if (event.target === event.currentTarget && !actionSaving) setAction(null)
         }}>
-          <form className="canvas-project-dialog" role="dialog" aria-modal="true" aria-label={action.kind === 'rename' ? '重命名项目' : action.kind === 'duplicate' ? '复制项目' : '归档项目'} onSubmit={(event) => void submitAction(event)}>
+          <form ref={dialogRef} tabIndex={-1} className="canvas-project-dialog" role="dialog" aria-modal="true" aria-label={action.kind === 'rename' ? '重命名项目' : action.kind === 'duplicate' ? '复制项目' : '归档项目'} onSubmit={(event) => void submitAction(event)}>
             <header>
               <span>
                 {action.kind === 'rename' ? <Pencil size={16} /> : action.kind === 'duplicate' ? <Copy size={16} /> : <Archive size={16} />}

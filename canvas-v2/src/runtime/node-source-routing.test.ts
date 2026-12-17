@@ -6,7 +6,7 @@ import type { WorkflowNode } from '../model'
 import { createEmptyWorkflow } from '../model'
 import { parseWorkflowFile, serializeWorkflow } from '../persistence/workflow-serializer'
 import { buildCanvasRunPreflight, sameCanvasRunGraphSnapshot } from './run-preflight'
-import { cachedNodeIdsForPreflight } from './pinned-reuse'
+import { prepareCanvasEditorRun } from './prepare-editor-run'
 import { inspectSelectedNodeRun } from '../components/node-run-actions'
 import { canvasNodeMediaKind, prepareCanvasNodeSources, type CanvasNodeSourceCatalog } from '../library/node-model-availability'
 import { pendingCanvasMediaRunKinds } from '../library/media-progress-scope'
@@ -91,11 +91,11 @@ describe('actual fixed media source projections and preflight', () => {
   })
   it('submits exactly the source-specific graph through the actual App confirmation callback', async () => {
     const nodes = [toCanvasNode(workflowNode())], graph = toCanvasRunGraph(nodes, [], defaults, catalog), startRun = vi.fn(async () => ({ runId: 'run', graphRevision: 'revision' })), save = vi.fn(async () => undefined)
-    const env = { projectCanRunRef: { current: true }, pendingCanvasRun: { graph, scope: { kind: 'all' } }, projectTransitionRef: { current: false }, startingRunsRef: { current: 0 }, nodes, edges: [], imageGroup: defaults.image, videoGroup: defaults.video, textGroup: defaults.text, videoProtocol: defaults.videoProtocol, mediaGroups: defaults, imageAssetDimensions: {}, nodeSourceCatalogRef: { current: catalog }, mediaModelsRef: { current: { image: ['gpt-image-2'], video: [defaults.videoModel], text: ['gpt-4.1'] } }, toCanvasRunGraph, buildCanvasRunPreflight, canvasCapabilities: () => fullCanvasCapabilityProfile, canvasRunInputForHost, cachedNodeIdsForPreflight, sameCanvasRunGraphSnapshot, dramaPreflightBlockReasons: () => ({}), rejectPendingMedia: () => false, rejectUnavailableGroups: () => false, setPendingCanvasRun: vi.fn(), setRunPreflight: vi.fn(), setBanner: vi.fn(), setStartingRuns: vi.fn(), saveBeforeRunRef: { current: save }, hostBridge: () => ({ startRun }), rememberActiveRun: vi.fn(), activeProjectIdRef: { current: 'project' }, openInspectorTab: vi.fn(), activeRunsRef: { current: new Map() }, refreshRuns: vi.fn(), outputPlacementCoordinator: { cancel: vi.fn() } }
+    const env = { projectCanRunRef: { current: true }, pendingCanvasRun: { graph, scope: { kind: 'all' } }, projectTransitionRef: { current: false }, startingRunsRef: { current: 0 }, nodes, edges: [], imageGroup: defaults.image, videoGroup: defaults.video, textGroup: defaults.text, videoProtocol: defaults.videoProtocol, mediaGroups: defaults, imageAssetDimensions: {}, nodeSourceCatalogRef: { current: catalog }, mediaModelsRef: { current: { image: ['gpt-image-2'], video: [defaults.videoModel], text: ['gpt-4.1'] } }, toCanvasRunGraph, buildCanvasRunPreflight, canvasCapabilities: () => fullCanvasCapabilityProfile, canvasRunInputForHost, prepareCanvasEditorRun, sameCanvasRunGraphSnapshot, dramaPreflightBlockReasons: () => ({}), rejectPendingMedia: () => false, rejectUnavailableGroups: () => false, setPendingCanvasRun: vi.fn(), setRunPreflight: vi.fn(), setBanner: vi.fn(), setStartingRuns: vi.fn(), saveBeforeRunRef: { current: save }, hostBridge: () => ({ startRun }), rememberActiveRun: vi.fn(), activeProjectIdRef: { current: 'project' }, openInspectorTab: vi.fn(), activeRunsRef: { current: new Map() }, refreshRuns: vi.fn(), outputPlacementCoordinator: { cancel: vi.fn() } }
     const inspectPendingAgentExecution = actual<(pending: typeof env.pendingCanvasRun) => unknown>('inspectPendingAgentExecution', env)
-    await actual<() => Promise<void>>('confirmCanvasRun', { ...env, inspectPendingAgentExecution })()
+    await actual<() => Promise<void>>('confirmCanvasRun', { ...env, prepareCurrentRun: actual('prepareCurrentRun', env), inspectPendingAgentExecution })()
     expect(save).toHaveBeenCalledExactlyOnceWith(graph); expect(startRun).toHaveBeenCalledExactlyOnceWith({ graph, scope: { kind: 'all' } })
-    env.nodeSourceCatalogRef.current = {}; await actual<() => Promise<void>>('confirmCanvasRun', { ...env, inspectPendingAgentExecution })(); expect(startRun).toHaveBeenCalledTimes(1)
+    env.nodeSourceCatalogRef.current = {}; await actual<() => Promise<void>>('confirmCanvasRun', { ...env, prepareCurrentRun: actual('prepareCurrentRun', env), inspectPendingAgentExecution })(); expect(startRun).toHaveBeenCalledTimes(1)
   })
   it('changes or clears a pin only through the actual guarded source handler while retaining model and results', () => {
     const node = toCanvasNode(workflowNode()), markDirtyFrom = vi.fn(), setBanner = vi.fn()

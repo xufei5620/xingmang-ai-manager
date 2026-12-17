@@ -10,11 +10,18 @@ export function canvasAutosaveGraphSignature(workflow: AutosaveGraph): string {
   return JSON.stringify(graphParts(workflow))
 }
 
-export function canvasAutosaveSignature(workflow: AutosaveGraph & Pick<WorkflowFile, 'mediaGroups'>): string {
-  return JSON.stringify({
-    mediaGroups: workflow.mediaGroups ?? {},
-    ...graphParts(workflow),
-  })
+type AutosaveDocument = AutosaveGraph & Pick<WorkflowFile, 'mediaGroups'>
+
+// These are in-memory equality keys, never persisted. JSON escapes literal
+// newlines, so the separator cannot occur inside a component.
+export function canvasAutosaveSignature(workflow: AutosaveDocument, graph = canvasAutosaveGraphSignature(workflow)): string {
+  return JSON.stringify(workflow.mediaGroups ?? {}) + '\n' + graph
+}
+
+export function canvasAutosaveSignatures(workflow: AutosaveDocument & Pick<WorkflowFile, 'viewport'>) {
+  const graphSignature = canvasAutosaveGraphSignature(workflow)
+  const signature = JSON.stringify(workflow.viewport) + '\n' + canvasAutosaveSignature(workflow, graphSignature)
+  return { signature, graphSignature }
 }
 
 export function canvasAutosaveErrorMessage(error: unknown): string {

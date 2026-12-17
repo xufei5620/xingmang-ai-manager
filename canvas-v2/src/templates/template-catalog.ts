@@ -1,3 +1,4 @@
+import { dramaParseMaximumRequestCount } from '../library/drama-parse'
 import { templateImageModelCompatibility } from './template-catalog-image-options'
 import type { CanvasTemplate, CanvasTemplateIndustry } from './template-types'
 
@@ -26,7 +27,10 @@ export interface CanvasTemplateCompatibility {
 export function estimateCanvasTemplate(template: CanvasTemplate): CanvasTemplateEstimate {
   const imageRequests = template.workflow.nodes.filter((node) => ['image-generate', 'image-edit'].includes(node.type)).length
   const videoRequests = template.workflow.nodes.filter((node) => node.type === 'video-generate').length
-  const textRequests = template.workflow.nodes.filter((node) => ['text-generate', 'drama-parse'].includes(node.type)).length
+  const textRequests = template.workflow.nodes.reduce((total, node) => {
+    if (node.type === 'drama-parse') return total + dramaParseMaximumRequestCount
+    return node.type === 'text-generate' ? total + 1 : total
+  }, 0)
   return { imageRequests, videoRequests, textRequests, paidRequests: imageRequests + videoRequests + textRequests }
 }
 

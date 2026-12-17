@@ -41,8 +41,27 @@ const active: CanvasStoredProjectSummary = { id: 'now', name: '在做的海报',
 
 function harness(onSetArchived: (projectId: string, archived: boolean) => Promise<boolean>) {
   runtime.cursor = 0; runtime.slots = []; runtime.effects = []
-  // 「确认归档」按钮在页面上的样子：一次渲染接一次 ref，跟 React 一样在 effect 之前。
-  const confirmButton = { focus: vi.fn() }
+  const listeners = new Map<string, (event: unknown) => void>()
+  const modals: unknown[] = []
+  const doc = {
+    activeElement: null as unknown,
+    querySelectorAll: () => modals,
+    addEventListener: (type: string, callback: (event: unknown) => void) => listeners.set(type, callback),
+    removeEventListener: (type: string) => listeners.delete(type),
+  }
+  function control() {
+    return {
+      isConnected: true, ownerDocument: doc, closest: () => null, getClientRects: () => [{}],
+      focus: vi.fn(function (this: unknown) { doc.activeElement = this }),
+    }
+  }
+  const trigger = control(), close = control(), input = control(), cancel = control(), confirmButton = control()
+  let enabled: unknown[] = []
+  const form = {
+    ...control(), contains: (target: unknown) => [form, close, input, cancel, confirmButton].includes(target as typeof close),
+    querySelectorAll: () => enabled,
+    querySelector: () => enabled.includes(input) ? input : null,
+  }
   const props: Parameters<typeof ProjectCenter>[0] = {
     projects: [active], loading: false, error: null, onCreate: async () => true, onOpen: () => undefined,
     onRename: async () => true, onDuplicate: async () => true, onSetArchived,
@@ -51,6 +70,18 @@ function harness(onSetArchived: (projectId: string, archived: boolean) => Promis
   function render() {
     runtime.cursor = 0
     tree = expand(ProjectCenter(props))
+    const current = dialog()
+    if (current) {
+      const ref = current.props.ref as { current: unknown } | undefined
+      if (ref) ref.current = form
+      const buttons = elements(current, 'button')
+      const hasName = elements(current, 'input').length > 0
+      enabled = [!buttons[0].props.disabled && close, hasName && input, !buttons[1].props.disabled && cancel, !buttons[2].props.disabled && confirmButton].filter(Boolean)
+      if (!modals.length) {
+        modals.push(form)
+        if (hasName) input.focus()
+      }
+    } else modals.length = 0
     for (const button of elements(tree, 'button')) {
       const ref = button.props.ref as { current: unknown } | undefined
       if (ref && typeof ref === 'object') ref.current = button.props.type === 'submit' ? confirmButton : { focus: vi.fn() }
@@ -59,14 +90,69 @@ function harness(onSetArchived: (projectId: string, archived: boolean) => Promis
     return tree
   }
   function click(label: string) {
-    const button = elements(tree, 'button').find((item) => item.props['aria-label'] === label)
+    const button = elements(tree, 'button').find((item) => item.props['aria-label'] === label || textOf(item.props.children) === label)
     expect(button, label).toBeDefined()
-    ;(button!.props.onClick as () => void)()
+    doc.activeElement = trigger
+    ;(button!.props.onClick as (event: unknown) => void)({ currentTarget: trigger })
   }
-  function dialog() { return elements(tree, 'form').find((item) => item.props['aria-label'] !== '新建项目') }
+  function dialog() { return elements(tree, 'form')[0] }
+  function key(key: string, options: object = {}) {
+    const event = { key, target: doc.activeElement, preventDefault: vi.fn(), stopPropagation: vi.fn(), ...options }
+    listeners.get('keydown')?.(event)
+    return event
+  }
   function submit() { (dialog()!.props.onSubmit as (event: unknown) => void)({ preventDefault: vi.fn() }) }
-  return { render, click, dialog, submit, confirmButton }
+  return { render, click, dialog, submit, confirmButton, key, doc, trigger, input, close, cancel, modals, listeners, control }
 }
+
+describe('project dialog keyboard ownership', () => {
+  it('wraps reverse and forward Tab around the enabled controls, then restores the opener on Escape', () => {
+    const ui = harness(async () => true)
+    ui.render(); ui.click('新建项目'); ui.render()
+    expect(ui.doc.activeElement).toBe(ui.input)
+    ui.key('Tab', { shiftKey: true })
+    expect(ui.doc.activeElement).toBe(ui.close)
+    expect(ui.key('Tab', { shiftKey: true }).preventDefault).toHaveBeenCalled()
+    expect(ui.doc.activeElement).toBe(ui.cancel) // 提交仍禁用
+    ui.key('Tab')
+    expect(ui.doc.activeElement).toBe(ui.close)
+    ui.doc.activeElement = ui.trigger
+    ui.listeners.get('focusin')?.({ target: ui.trigger })
+    expect(ui.doc.activeElement).toBe(ui.input)
+    expect(ui.key('Escape').stopPropagation).toHaveBeenCalled()
+    ui.render()
+    expect(ui.dialog()).toBeUndefined()
+    expect(ui.doc.activeElement).toBe(ui.trigger)
+    expect(ui.listeners.size).toBe(0)
+  })
+
+  it('leaves IME and a nested dialog in control', () => {
+    const ui = harness(async () => true)
+    ui.render(); ui.click('新建项目'); ui.render()
+    for (const options of [{ isComposing: true }, { keyCode: 229 }, { defaultPrevented: true }]) {
+      expect(ui.key('Escape', options).preventDefault).not.toHaveBeenCalled()
+    }
+    const nested = ui.control()
+    ui.modals.push(nested); nested.focus()
+    ui.listeners.get('focusin')?.({ target: nested })
+    expect(ui.key('Tab').preventDefault).not.toHaveBeenCalled()
+    expect(ui.key('Escape').preventDefault).not.toHaveBeenCalled()
+    ui.render()
+    expect(ui.dialog()).toBeDefined()
+    expect(ui.doc.activeElement).toBe(nested)
+  })
+
+  it('keeps a pending archive open on Escape and permits dismissal after a failure', async () => {
+    const pending = deferred<boolean>(), ui = harness(() => pending.promise)
+    ui.render(); ui.click('归档项目：在做的海报'); ui.render()
+    ui.submit(); ui.render(); ui.key('Escape'); ui.render()
+    expect(ui.dialog()).toBeDefined()
+    pending.resolve(false); await settle(); ui.render()
+    ui.key('Escape'); ui.render()
+    expect(ui.dialog()).toBeUndefined()
+    expect(ui.doc.activeElement).toBe(ui.trigger)
+  })
+})
 
 
 describe('archive project dialog focus', () => {

@@ -110,10 +110,10 @@ describe('template actual request configuration', () => {
     expect(() => normalizeTemplateVideoConfiguration({ size: '720x1280', videoAspectRatio: 'invalid' })).toThrow('模板视频比例')
   })
 
-  it('counts script parsing as a real paid text request and requires a configured text model', () => {
+  it('reserves a second paid text request for a script parse retry and requires a configured text model', () => {
     const template = templateById('xingmang-drama-script-parse')
     expect(template.requirements).toEqual([{ media: 'text', operation: 'generate' }])
-    expect(estimateCanvasTemplate(template)).toEqual({ imageRequests: 0, videoRequests: 0, textRequests: 1, paidRequests: 1 })
+    expect(estimateCanvasTemplate(template)).toEqual({ imageRequests: 0, videoRequests: 0, textRequests: 2, paidRequests: 2 })
     expect(canvasTemplateCompatibility(template, [], [])).toEqual({ available: false, reasons: ['当前文字来源没有可用模型'] })
     expect(canvasTemplateCompatibility(template, ['gpt-image-2'], ['grok-imagine-video'], []).available).toBe(false)
     expect(canvasTemplateCompatibility(template, [], [], ['owned-text-model'])).toEqual({ available: true, reasons: [] })
@@ -124,10 +124,10 @@ describe('template actual request configuration', () => {
     const template = templateById('xingmang-drama-script-parse')
     const props = { open: true, templates: [template], assets: emptyCanvasAssetPage(), imageModels: [], videoModels: [], onClose() {}, async onPickAsset() { return null }, onInsert() {} }
     const unavailable = renderToStaticMarkup(createElement(TemplateCatalog, props))
-    expect(unavailable).toContain('1 文字')
+    expect(unavailable).toContain('2 文字')
     expect(unavailable).toContain('当前模型未就绪')
     const ready = renderToStaticMarkup(createElement(TemplateCatalog, { ...props, textModels: ['owned-text-model'] }))
-    expect(ready).toContain('1 文字')
+    expect(ready).toContain('2 文字')
     expect(ready).not.toContain('当前模型未就绪')
   })
 
@@ -135,6 +135,9 @@ describe('template actual request configuration', () => {
     const template = structuredClone(templateById('xingmang-quick-image'))
     template.workflow.nodes = [...template.workflow.nodes, { id: 'text', type: 'text-generate', definitionVersion: 1, position: { x: 1400, y: 0 }, config: {} }]
     expect(estimateCanvasTemplate(template)).toEqual({ imageRequests: 1, videoRequests: 0, textRequests: 1, paidRequests: 2 })
+    const script = templateById('xingmang-drama-script-parse')
+    template.workflow.nodes = [...template.workflow.nodes, ...script.workflow.nodes]
+    expect(estimateCanvasTemplate(template)).toEqual({ imageRequests: 1, videoRequests: 0, textRequests: 3, paidRequests: 4 })
     expect(estimateCanvasTemplate(templateById('xingmang-drama-episode-6'))).toEqual({ imageRequests: 24, videoRequests: 6, textRequests: 0, paidRequests: 30 })
     expect(canvasTemplateCompatibility(templateById('xingmang-quick-image'), ['gpt-image-2'], []).available).toBe(true)
   })

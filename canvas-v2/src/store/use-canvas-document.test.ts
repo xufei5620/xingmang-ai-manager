@@ -23,10 +23,10 @@ function canvasNode(record: EditorNodeRecord): CanvasNode {
   }
 }
 
-function controller(onMutation?: () => void): CanvasDocumentController {
+function controller(onMutation?: () => void, project = canvasNode): CanvasDocumentController {
   let captured: CanvasDocumentController | undefined
   function Capture() {
-    captured = useCanvasDocument(canvasNode, { canEdit: () => true, onMutation })
+    captured = useCanvasDocument(project, { canEdit: () => true, onMutation })
     return null
   }
   renderToStaticMarkup(createElement(Capture))
@@ -127,6 +127,70 @@ describe('canvas document render stability', () => {
     expect(groups[1]).toBe(groups[0])
     expect(groups[2]).not.toBe(groups[1])
     expect(groups[2]).toEqual({ image: 'source-a' })
+  })
+
+  it('does not enumerate or project stationary data on the first or subsequent drag and resize frames', () => {
+    const enumerate = vi.fn((data: CanvasNode['data']) => Reflect.ownKeys(data))
+    const project = vi.fn((record: EditorNodeRecord) => {
+      const next = canvasNode(record)
+      if (record.id !== 'moving') next.data = new Proxy(next.data, { ownKeys: enumerate })
+      return next
+    })
+    const target = controller(undefined, project)
+    const stationary = Array.from({ length: 256 }, (_, index) => node(`fixed-${index}`))
+    target.execute({ type: 'replace-document', resetHistory: true, document: {
+      ...createCanvasDocument(), nodes: [node('moving'), ...stationary],
+      edges: stationary.map(({ id }) => ({ id, source: 'moving', sourceHandle: 'out', target: id, targetHandle: 'in' })),
+    } })
+    const before = target.getGraphSnapshot()
+    enumerate.mockClear()
+    project.mockClear()
+    for (const x of [10, 20, 30]) {
+      target.onNodesChange([{ type: 'position', id: 'moving', position: { x, y: 10 }, dragging: x !== 30 }])
+      expect(target.getGraphSnapshot().nodes[0].position.x).toBe(x)
+    }
+    for (const width of [300, 400]) {
+      target.onNodesChange([{ type: 'dimensions', id: 'moving', dimensions: { width, height: 200 }, resizing: width !== 400 }])
+      expect(target.getGraphSnapshot().nodes[0].style?.width).toBe(width)
+    }
+    expect(enumerate.mock.calls.length).toBe(0)
+    expect(project.mock.calls.filter(([record]) => record.id !== 'moving')).toHaveLength(0)
+    expect(project.mock.calls.length).toBeLessThanOrEqual(5)
+    expect(target.getGraphSnapshot().edges).toBe(before.edges)
+    expect(target.getGraphSnapshot().nodes[256]).toBe(before.nodes[256])
+    target.undo()
+    expect(target.getGraphSnapshot().nodes[0]).toMatchObject({ position: { x: 30, y: 10 }, width: undefined })
+    target.undo()
+    expect(target.getGraphSnapshot().nodes[0].position).toEqual({ x: 0, y: 0 })
+    target.redo()
+    expect(target.getGraphSnapshot().nodes[0].position).toEqual({ x: 30, y: 10 })
+  })
+
+  it('seeds a gesture from the live graph and retains mid-drag runtime changes without overwriting history', () => {
+    const changed = vi.fn(), target = controller(changed)
+    target.setNodes(([moving, stationary]) => [
+      { ...stationary, data: { ...stationary.data, prompt: 'edited', dirty: true } },
+      { ...moving, selected: true },
+    ])
+    target.setEdges(([edge]) => [{ ...edge, sourceHandle: 'reconnected', selected: true }])
+    const before = target.getGraphSnapshot()
+    changed.mockClear()
+    target.onNodesChange([{ type: 'position', id: 'moving', position: { x: 10, y: 10 }, dragging: true }])
+    target.setNodes(([stationary, moving]) => [
+      { ...stationary, data: { ...stationary.data, status: 'running', runProgress: 0.4 } },
+      { ...moving, measured: { width: 300, height: 200 } },
+    ])
+    target.onNodesChange([{ type: 'position', id: 'moving', position: { x: 80, y: 50 }, dragging: false }])
+    target.execute({ type: 'move-nodes', positions: { moving: { x: 80, y: 50 } } })
+    expect(changed).toHaveBeenCalledTimes(2)
+    expect(before.nodes[1].position).toEqual({ x: 0, y: 0 })
+    target.undo()
+    const undone = target.getGraphSnapshot()
+    expect(undone.nodes[0]).toMatchObject({ id: 'stationary', data: { prompt: 'edited', dirty: true, status: 'running', runProgress: 0.4 } })
+    expect(undone.nodes[1]).toMatchObject({ id: 'moving', selected: true, measured: { width: 300, height: 200 }, position: { x: 0, y: 0 } })
+    expect(undone.edges[0]).toMatchObject({ sourceHandle: 'reconnected', selected: true })
+    target.redo()
+    expect(target.getGraphSnapshot().nodes[1].position).toEqual({ x: 80, y: 50 })
   })
 
   it('does not rebuild stationary nodes, model data or wires while moving another node', () => {
