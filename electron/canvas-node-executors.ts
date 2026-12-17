@@ -31,7 +31,7 @@ import type {
 } from './canvas-run-engine'
 import type { AiOperationProgressObserver, AiOperationProgressUpdate, AiRelayBillingObserver } from './ai-operation-progress'
 import { AiAnswerCutOffError } from './ai-answer-cut-off'
-import { parseDramaTablesJson } from './drama-parse'
+import { dramaParseMaximumRequestCount, parseDramaTablesJson } from './drama-parse'
 import { dramaParseSystemPrompt } from './drama-parse-prompt'
 
 /**
@@ -289,6 +289,7 @@ export function createCanvasNodeExecutors(options: {
           : {}),
       }
       const observer = requestObserver(reportStage, billing)
+      context.reserveRemoteGeneration?.()
       const assets = observer
         ? await options.imageService.generate(ownerId, input, observer)
         : await options.imageService.generate(ownerId, input)
@@ -351,6 +352,7 @@ export function createCanvasNodeExecutors(options: {
           : {}),
       }
       const observer = requestObserver(reportStage, billing)
+      context.reserveRemoteGeneration?.()
       const assets = observer
         ? await options.imageService.edit(ownerId, input, observer)
         : await options.imageService.edit(ownerId, input)
@@ -410,7 +412,7 @@ export function createCanvasNodeExecutors(options: {
     const owned = await options.assets.readOwned(userId, assetId, 'audio')
     return { assets: [{ kind: 'audio', ...owned.asset }] }
   }
-  const video: CanvasNodeExecutors['video'] = async ({ runId, graphRevision, ownerId, userId, projectId, attemptId, node, inputs, signal, reportStage, billing }) => {
+  const video: CanvasNodeExecutors['video'] = async ({ runId, graphRevision, ownerId, userId, projectId, attemptId, node, inputs, signal, reportStage, billing, reserveRemoteGeneration }) => {
     if (!options.videoService) throw new Error('视频生成能力尚未接入，当前不会提交付费请求')
     const prompt = promptForNode(node.data.prompt, inputs.text)
     if (!prompt) throw new Error('请输入视频提示词或连接上游文本节点')
@@ -455,6 +457,7 @@ export function createCanvasNodeExecutors(options: {
         }),
       }
       const observer = requestObserver(reportStage, billing, true)
+      reserveRemoteGeneration?.()
       const asset = observer
         ? await options.videoService.generate(ownerId, input, observer)
         : await options.videoService.generate(ownerId, input)
@@ -555,7 +558,7 @@ export function createCanvasNodeExecutors(options: {
     if (images.length === 0) throw new Error('请连接可读取的图片来源')
     return { assets: images.map((asset) => structuredClone(asset)) }
   }
-  const dramaParse: CanvasNodeExecutors['drama-parse'] = async ({ node, inputs, signal, billing }) => {
+  const dramaParse: CanvasNodeExecutors['drama-parse'] = async ({ node, inputs, signal, billing, reserveRemoteGeneration }) => {
     const script = [inputs.text, node.data.prompt].filter((part) => part && part.trim()).join('\n').trim()
     if (!script) throw new Error('请先连接或粘贴剧本文本')
     if (!options.completeText) throw new Error('剧本解析服务未就绪')
@@ -568,6 +571,7 @@ export function createCanvasNodeExecutors(options: {
       return new Error(detail.includes('剧本') ? detail : `剧本解析失败：${detail.slice(0, 300)}`)
     }
     async function requestOnce(): Promise<string> {
+      reserveRemoteGeneration?.()
       try {
         return await options.completeText!.completeOnce({
           group,
@@ -586,17 +590,15 @@ export function createCanvasNodeExecutors(options: {
     }
     // 只有模型答了、但答出来的表格读不懂时才再问一次。请求本身失败（断网、超时、
     // 余额不足）再发一次只会多扣一次钱，结果还是一样。
-    const raw = await requestOnce()
-    try {
-      return { outputText: JSON.stringify(parseDramaTablesJson(raw).tables), group, model }
-    } catch (error) {
-      if (signal.aborted) throw error
-    }
-    const retried = await requestOnce()
-    try {
-      return { outputText: JSON.stringify(parseDramaTablesJson(retried).tables), group, model }
-    } catch (error) {
-      throw failure(error)
+    for (let attempt = 1; ; attempt += 1) {
+      throwIfCancelled(signal)
+      const raw = await requestOnce()
+      try {
+        return { outputText: JSON.stringify(parseDramaTablesJson(raw).tables), group, model }
+      } catch (error) {
+        if (signal.aborted) throw error
+        if (attempt >= dramaParseMaximumRequestCount) throw failure(error)
+      }
     }
   }
   // 画布完善第 6 条：文字生成节点。跟网页版服务端同一个做法（xingmang-canvas
@@ -617,6 +619,7 @@ export function createCanvasNodeExecutors(options: {
     assertCanvasTextImageInput(model, images.length)
     // The text node that writes an exterior or storyboard prompt reads the same pictures.
     if (context.sceneSourceChecks?.length) await checkSceneSources(context, images.map((asset) => asset.assetId))
+    context.reserveRemoteGeneration?.()
     const outputText = await options.completeText.completeOnce({
       group,
       model,

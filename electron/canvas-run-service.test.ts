@@ -533,6 +533,29 @@ describe('createCanvasRunService', () => {
     expect(image).not.toHaveBeenCalled()
   })
 
+  it('reserves the possible table repair request for every script before admitting a run', async () => {
+    const scripts = (count: number): CanvasRunGraph => ({
+      nodes: Array.from({ length: count }, (_, i) => ({
+        id: 'script-' + i, kind: 'drama-parse', definitionVersion: 1,
+        data: { prompt: 'scene ' + i, model: 'text-model', group: '文字分组' },
+      })),
+      edges: [],
+    })
+    const text = vi.fn(async () => ({ outputText: 'ok' }))
+    const service = createCanvasRunService({
+      store: memoryStore(),
+      executors: { text, 'drama-parse': text, image: async () => ({ assets: [] }), video: async () => ({ assets: [] }) },
+    })
+    const start = (graph: CanvasRunGraph) => service.start({
+      userId: 7, ownerId: 9, graphRevision: computeCanvasGraphRevision(graph), graph, scope: { kind: 'all' },
+    })
+    await expect(start(scripts(33))).rejects.toThrow('最多需生成 66 次，单次运行上限为 64 次')
+    expect(text).not.toHaveBeenCalled()
+    const handle = await start(scripts(32))
+    await handle.promise
+    expect(text).toHaveBeenCalledTimes(32)
+  })
+
   it('counts every image of a multi-image node toward the per-run limit', async () => {
     function single(count?: 2 | 3 | 4): CanvasRunGraph {
       return {

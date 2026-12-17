@@ -26,6 +26,7 @@ import {
 } from './canvas-run-contract'
 import { canvasImageCandidateCacheKey, computeCanvasNodeFingerprint } from './canvas-fingerprint'
 import { canvasImageTransformKindForNode, type CanvasImageToolSource } from './canvas-image-tools'
+import { dramaParseMaximumRequestCount } from './drama-parse'
 import {
   assertCanvasImageReferenceRunConfiguration,
   assertCanvasVideoReferenceSlots,
@@ -145,6 +146,8 @@ export interface CanvasNodeExecutionContext {
   signal: AbortSignal
   /** Hand to every paid request this attempt makes; the run's 实扣 is matched by what it records. */
   billing?: AiRelayBillingObserver
+  /** Reserve synchronously, once per dispatch, including a parse retry or one candidate of a batch. */
+  reserveRemoteGeneration?(): void
   /**
    * The scene tasks whose pictures must differ by their bytes (画布完善第 8
    * 条第二步): the executor reads and compares them before the paid request.
@@ -227,6 +230,8 @@ export interface CanvasRunEngineOptions {
   executors: CanvasNodeExecutors
   signal: AbortSignal
   maxConcurrency?: number
+  /** Upper bound admitted by the run service, shared by all concurrent executors. */
+  remoteGenerationLimit?: number
   now?: () => Date
   randomUUID?: () => string
   resolveCache?: (fingerprint: string, node: CanvasRunGraphNode) => Promise<CanvasRunCacheEntry | null>
@@ -368,8 +373,12 @@ function validateGraph(graph: CanvasRunGraph): GraphIndex {
       throw new Error(`连线引用了不存在的节点：${edge.id}`)
     }
     if (edge.source === edge.target) throw new Error(`工作流包含自连接：${edge.id}`)
-    incoming.set(edge.target, [...(incoming.get(edge.target) ?? []), edge])
-    outgoing.set(edge.source, [...(outgoing.get(edge.source) ?? []), edge])
+    const inputs = incoming.get(edge.target)
+    if (inputs) inputs.push(edge)
+    else incoming.set(edge.target, [edge])
+    const outputs = outgoing.get(edge.source)
+    if (outputs) outputs.push(edge)
+    else outgoing.set(edge.source, [edge])
   }
   const inDegree = new Map(graph.nodes.map((node) => [node.id, incoming.get(node.id)?.length ?? 0]))
   const ready = graph.nodes.filter((node) => inDegree.get(node.id) === 0).map((node) => node.id)
@@ -384,6 +393,23 @@ function validateGraph(graph: CanvasRunGraph): GraphIndex {
     }
   }
   if (topological.length !== graph.nodes.length) throw new Error('工作流中存在循环连接，请先断开成环的连线')
+
+  // Validate the entire submitted graph above, including unused wires. A tile's
+  // other pictures are choices, not dependencies. Keep both directions in sync
+  // for scope expansion, admission, node locks, input collection and caching.
+  const unused = new Set<string>()
+  for (const [target, edges] of incoming) {
+    const node = nodesById.get(target)!
+    if (node.kind !== 'image-tile') continue
+    const choice = node.data.tileInput
+    const selected = choice === undefined ? edges[0]
+      : 'missing' in choice ? undefined : edges.find((edge) => edge.id === choice.edgeId)
+    for (const edge of edges) if (edge !== selected) unused.add(edge.id)
+    incoming.set(target, selected ? [selected] : [])
+  }
+  if (unused.size) {
+    for (const [source, edges] of outgoing) outgoing.set(source, edges.filter((edge) => !unused.has(edge.id)))
+  }
   return { nodesById, incoming, outgoing, topological }
 }
 
@@ -572,7 +598,10 @@ export function canvasRunExclusiveNodeIds(graph: CanvasRunGraph, scope: CanvasRu
 
 export function canvasRunRemoteGenerationUpperBound(graph: CanvasRunGraph, scope: CanvasRunScope): number {
   const index = validateGraph(graph)
-  const selected = selectScope(index, scope)
+  return countRemoteGenerations(index, selectScope(index, scope))
+}
+
+function countRemoteGenerations(index: GraphIndex, selected: ReadonlySet<string>): number {
   const skipped = new Set<string>()
   let remoteCount = 0
   for (const nodeId of index.topological) {
@@ -585,7 +614,8 @@ export function canvasRunRemoteGenerationUpperBound(graph: CanvasRunGraph, scope
       continue
     }
     // A multi-image node sends one paid request per image.
-    if (usesRemoteGeneration(node.kind)) remoteCount += canvasRunImageCandidateCount(node)
+    if (node.kind === 'drama-parse') remoteCount += dramaParseMaximumRequestCount
+    else if (usesRemoteGeneration(node.kind)) remoteCount += canvasRunImageCandidateCount(node)
   }
   return remoteCount
 }
@@ -613,6 +643,9 @@ export function canvasRunDesktopUnsupportedReason(graph: CanvasRunGraph, scope: 
       continue
     }
     if (node.desktopUnsupported) return node.desktopUnsupported
+    if (node.kind === 'image-tile' && node.data.tileInput && !index.incoming.get(nodeId)?.length) {
+      return '已选平铺贴图的连线已移除，请重新选择贴图'
+    }
     try {
       assertCanvasSceneRunConfiguration(node, graph.edges, index.nodesById)
       assertCanvasImageReferenceRunConfiguration(node, graph.edges, index.nodesById)
@@ -812,6 +845,14 @@ export async function executeCanvasRun(options: CanvasRunEngineOptions): Promise
   requireIdentifier(options.graphRevision, '工作流版本')
   const index = validateGraph(options.graph)
   const selected = selectScope(index, options.scope)
+  let remaining = options.remoteGenerationLimit ?? countRemoteGenerations(index, selected)
+  if (!Number.isSafeInteger(remaining) || remaining < 0) throw new Error('本次运行的生成次数上限无效')
+  function reserveRemoteGeneration() {
+    if (options.signal.aborted) throw options.signal.reason ?? new Error('运行已取消')
+    if (remaining === 0) throw new Error('本次运行的生成次数已达上限，请重新确认运行范围')
+    // A failed request may still have reached the server. Never refund its slot.
+    remaining -= 1
+  }
   const admitted = index.topological.filter((nodeId) => selected.has(nodeId))
   const now = options.now ?? (() => new Date())
   const randomUUID = options.randomUUID ?? nodeRandomUUID
@@ -1211,6 +1252,7 @@ export async function executeCanvasRun(options: CanvasRunEngineOptions): Promise
           inputs,
           signal: options.signal,
           billing: billing.observer,
+          reserveRemoteGeneration,
           ...sceneContext,
           reportStage: async (stage, progress) => {
             await stageReportingReady
@@ -1467,6 +1509,7 @@ export async function executeCanvasRun(options: CanvasRunEngineOptions): Promise
           node,
           inputs: collected.inputs,
           signal: options.signal,
+          reserveRemoteGeneration,
           ...(billing ? { billing: billing.observer } : {}),
           ...sceneSourceContext(node, index),
           reportStage: async (stage, progress) => {
