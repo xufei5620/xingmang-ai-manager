@@ -12,7 +12,7 @@
 > **0.2.9 及更早的版本在 [`docs/archive/CHANGELOG-0.1-0.2.9.md`](docs/archive/CHANGELOG-0.1-0.2.9.md)**：
 > 2026-10-27 挪出去的，这份文件当时超过 1MB，GitHub 网页上打开很慢。
 
-## 0.2.27 - 2026-12-16
+## 0.2.27 - 2026-12-17
 
 - Antigravity 的连接设置改写进它自己的设置文件 `~/.gemini/config/config.json`（Windows `%USERPROFILE%\.gemini\config\config.json`）顶层的
   `gateway`、`models` 两项（新文件 `electron/antigravity-config-file.ts`），不再写 Windows 用户环境变量、不再写 Mac 产品目录里的 `gateway.sh` /
@@ -1157,6 +1157,28 @@
   「左侧创作 › 创作工坊 › 项目中心」都改了；顶部搜索加「创作工坊」「工坊」两个词，搜旧名「无限画布」照样找得到。
   「画布项目」「添加到画布」「打开画布窗口」照旧，指的是工坊里的项目。`phase4-unified-creation-studio.md` 客户那句的
   「无限画布」跟着换成「创作工坊」。画布里没开项目时左上角那句由内核下一个 tag 带进来。
+- 依赖安全审计（`audit:ci`）因 GHSA-p4f5-76q4-ffq7（vite 开发服务器对外监听时可远程执行代码，严重，
+  `>=8.0.0 <8.1.7`）变红：锁文件里 vite 8.1.6 升到 8.1.7，`package.json` 的 `^8.1.6` 不动；8.1.7 要
+  `rolldown ~1.1.7`，rolldown 和 15 个 `@rolldown/binding-*` 一起从 1.1.5 升到 1.1.7。从根目录锁文件裁出来的
+  `canvas-v2/package-lock.json` 同样那几条跟着改。放行表照旧是空的。8.1.7 只换了 rolldown，rolldown 1.1.6、1.1.7
+  只改了出错占位模块名的转义、钉住 wasm 运行时和 Rust 依赖；`npm run compile` 新旧各出一遍，`dist`、`dist-canvas`、
+  `dist-electron` 逐字节一样。vite 只在开发和构建时用，客户端里没有它。
+- Windows 从星芒「打开」Codex 桌面端前判断它开没开着，只认包里 `app` 下 Codex 自己的程序，不再把 `app\resources`
+  下留在后台的小工具（沙盒服务、电脑控制的 `node_repl`、命令行 `codex.exe`、`rg`，有的还是上一版包留下的）算成
+  「已经开着」。以前碰到这些就只叫窗口、不带中文补丁也不走代取，新起的 Codex 是英文（2026-12-17 无影云电脑上 0.2.27 测试包，Codex 26.1212.5555.0）。等窗口出来那一步同样只等 Codex 自己。
+  `codex-desktop-service.ts` 的 `isCodexDesktopAppExecutable` / `parseCodexDesktopSessionProcessIds`。0.2.26 起就是
+  这样判断的，不是 0.2.27 新出的。
+- Codex 两张卡不再反复报「「完成通知」设置指向旧位置」：Codex 桌面端的电脑控制（computer-use 插件，Windows 26.1120 起见到）
+  每次启动都把 config.toml 的 notify 包成 `[codex-computer-use.exe, "turn-ended", "--previous-notify", "<原 notify 的 JSON>"]`，
+  星芒把包过的整条当成自己的，拿 Codex 的程序和 `turn-ended` 当 node 和脚本，判成旧位置；开机自动修、「立即修复」又把 Codex 那层拆掉，
+  Codex 下次启动再包回去，两边一直来回改，每次还多一份备份。`cli-hooks.ts` 现在认出这层：判断、改路径、收回都只动 JSON 里星芒那条，
+  外面那层归 Codex（yoyo 12-17 无影真机，0.2.26 同样）。
+- Codex 型号名单里带「持续」档的型号（今天只有 GPT-6.3 Astra），这台电脑上的命令行 0.155.0 起就照写官方资料，不再按官方标的
+  0.177.0 借 6.2 Astra 的。名单命令行和桌面端共用一份，桌面端自带的 Codex 常常比命令行新（26.1212 带 0.178.0-alpha.5）：以前命令行
+  停在 0.171.0 时，桌面端设置里的「Persistent 模式」和菜单里的「持续」也跟着没了（2026-12-17 无影云电脑；yoyo「持续赶进」）。
+  旧命令行读官方资料照常能用，选「持续」也有回复，只是没有 0.177 起的 24 小时预算（#2359 沙箱核过 0.155～0.176）。别的型号照旧按
+  官方标的版本筛；借资料只从比它旧的同系列里挑。`codex-model-catalog.ts` 的 `codexPersistentLevelMinimumCliVersion` /
+  `codexModelRequiredCliVersion`。
 
 ## 0.2.26 - 2026-12-04
 
