@@ -22,87 +22,31 @@ jobs:
           npx --yes @electron/asar@3.2.10 extract msix/app/resources/ion-dist.asar ion 2>&1 | tail -3 || true
           du -sh asar ion || true
           find ion -maxdepth 2 -type d | head -40 || true
-      - name: Inspect bundled web UI languages
+      - name: Inspect debug-switch gate and locale preference
         run: |
           cd work
           python3 - <<'PY'
-          import os, re, json
-          def files(root):
-              for d, _, fs in os.walk(root):
-                  for f in fs:
-                      yield os.path.join(d, f)
+          import re
           def read(p):
-              try:
-                  return open(p, 'rb').read() if os.path.getsize(p) < 80 * 1024 * 1024 else b''
-              except Exception:
-                  return b''
-          ion = list(files('ion'))
-          print('ion files', len(ion))
-          print('== ion i18n paths ==')
-          for p in ion:
-              if '/i18n' in p.lower():
-                  print(os.path.getsize(p), p)
-          print('== language lists (split form and array form) ==')
-          seen = set()
-          rx1 = re.compile(rb'"en-US\.[A-Za-z0-9.\-]{10,400}"\.split\("\."\)')
-          rx2 = re.compile(rb'\[\s*"en-US"\s*,\s*"[a-z]{2}[^\]]{0,600}\]')
-          for p in ion + list(files('asar/.vite')):
-              if not p.endswith(('.js', '.mjs', '.html')): continue
-              data = read(p)
-              for rx in (rx1, rx2):
-                  for m in rx.finditer(data):
-                      s = m.group(0)
-                      if s in seen: continue
-                      seen.add(s)
-                      print(p, s.decode('utf-8', 'replace'))
-          print('== zh mentions in ion js (counts) ==')
-          for p in ion:
-              if not p.endswith('.js'): continue
-              data = read(p)
-              n = len(re.findall(rb'zh-Hans|zh-Hant|zh-CN|zh-TW', data))
-              if n: print(n, p)
-          def walk(o):
-              if isinstance(o, dict):
-                  for v in o.values(): yield from walk(v)
-              elif isinstance(o, list):
-                  for v in o: yield from walk(v)
-              elif isinstance(o, str):
-                  yield o
-          print('== json locale files: string counts ==')
-          for p in ion + [x for x in files('asar/resources/i18n')]:
-              b = os.path.basename(p)
-              if not b.endswith('.json'): continue
-              if not re.match(r'(en-US|zh|ja-JP)', b): continue
-              try:
-                  obj = json.load(open(p, encoding='utf-8'))
-              except Exception as e:
-                  print('unreadable', p, e); continue
-              vals = list(walk(obj))
-              cjk = sum(1 for v in vals if re.search(r'[\u4e00-\u9fff]', v))
-              print(p, 'keys', len(obj) if isinstance(obj, dict) else '-', 'strings', len(vals), 'CJK', cjk, [v for v in vals if re.search(r'[\u4e00-\u9fff]', v)][:4])
-          def ctx(paths, pattern, limit, width):
-              rx = re.compile(pattern); shown = 0
-              for p in paths:
-                  data = read(p)
-                  for m in rx.finditer(data):
-                      s = max(0, m.start() - width); e = min(len(data), m.end() + width)
-                      print(f'--- {pattern!r} in {p} @{m.start()}')
-                      print(data[s:e].decode('utf-8', 'replace'))
-                      shown += 1
-                      if shown >= limit: return
-          ionjs = [p for p in ion if p.endswith('.js')]
-          print('== how the bundled UI picks its language ==')
-          ctx(ionjs, rb'i18n/', 6, 400)
-          ctx(ionjs, rb'zh-Hans', 6, 400)
-          ctx(ionjs, rb'Choose your language|chooseLanguage|languagePicker', 3, 500)
-          pre = ['asar/.vite/build/index.pre.js']
-          print('== what the app does when a debugging switch is present ==')
-          ctx(pre, rb'[^A-Za-z0-9_$]Ge\(', 6, 600)
-          ctx(pre, rb'[^A-Za-z0-9_$]Ke\(', 6, 600)
-          ctx(pre, rb'localPairingDisabledReason', 3, 400)
-          main = ['asar/.vite/build/index.chunk-ChZLEha3.js']
-          print('== locale preference in main process ==')
-          ctx(main, rb'locale:\s*[A-Za-z]', 8, 300)
-          ctx(main, rb'"zh-Hans"|zh-Hans', 6, 300)
-          ctx(['asar/.vite/build/managedConfigSchemas.js'], rb'(?i)locale|language', 6, 300)
+              return open(p, 'rb').read()
+          def ctx(p, pattern, limit, width):
+              data = read(p); shown = 0
+              for m in re.finditer(pattern, data):
+                  s = max(0, m.start() - width); e = min(len(data), m.end() + width)
+                  print(f'--- {pattern!r} in {p} @{m.start()}')
+                  print(data[s:e].decode('utf-8', 'replace'))
+                  shown += 1
+                  if shown >= limit: return
+          pre = 'asar/.vite/build/index.pre.js'
+          main = 'asar/.vite/build/index.chunk-ChZLEha3.js'
+          shell = 'asar/.vite/build/index.chunk-BAcBb4Uo.js'
+          print('== the exception to the debug-switch refusal ==')
+          ctx(pre, rb'function tt\(', 2, 700)
+          ctx(pre, rb'(?:var|let|const) tt=', 2, 700)
+          print('== where the shell language comes from ==')
+          ctx(shell, rb'zh-Hans\.zh-Hant"\.split', 1, 2500)
+          print('== K().locale in main ==')
+          ctx(main, rb'\(\)\.locale', 10, 350)
+          ctx(main, rb'locale:[a-zA-Z_$]{1,3}\.(?:string|enum)', 4, 500)
+          ctx(main, rb'"locale"', 6, 350)
           PY
