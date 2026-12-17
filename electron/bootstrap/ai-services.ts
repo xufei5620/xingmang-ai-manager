@@ -809,5 +809,9 @@ export function createRealmBusinesses(options: RealmBusinessesOptions) {
       for (const unsubscribe of subscription.removers.values()) unsubscribe()
     }
   }
-  return { businesses, ensureBusiness, subscribeCanvasRuns }
+  // 每个站点的画布运行进度都写完；一个站点写不成不拦别的，也不拦退出。
+  async function flushCanvasRuns(): Promise<void> {
+    await Promise.allSettled([...businesses.values()].map((business) => business.canvasRuns.flush()))
+  }
+  return { businesses, ensureBusiness, subscribeCanvasRuns, flushCanvasRuns }
 }

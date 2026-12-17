@@ -26,6 +26,7 @@ vi.mock('../canvas-run-service', () => ({
   createCanvasRunService: vi.fn(() => ({
     subscribe: vi.fn(() => vi.fn()),
     shutdown: vi.fn(),
+    flush: vi.fn(async () => undefined),
   })),
 }))
 
@@ -193,6 +194,18 @@ describe('realm businesses', () => {
       mockedApp.isPackaged = false
       homedir.mockRestore()
     }
+  })
+
+  // 退出前写完每个站点还攒着的画布进度；一个站点写不成，别的照写，退出也不卡住。
+  it('flushes canvas run progress on every site it built, even when one of them fails', async () => {
+    const { ensureBusiness, flushCanvasRuns } = create()
+    const solov = ensureBusiness('solov')
+    const history = ensureBusiness('solov-api')
+    vi.mocked(solov.canvasRuns.flush).mockRejectedValueOnce(new Error('磁盘满了'))
+
+    await expect(flushCanvasRuns()).resolves.toBeUndefined()
+    expect(solov.canvasRuns.flush).toHaveBeenCalledOnce()
+    expect(history.canvasRuns.flush).toHaveBeenCalledOnce()
   })
 
   it('stops attaching a listener to new sites once it unsubscribed', () => {

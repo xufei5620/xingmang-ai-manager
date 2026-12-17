@@ -235,6 +235,66 @@ describe('createCanvasRunService', () => {
     }
   })
 
+  // 退出时还没到 2 秒的那一段进度：定时器不挡退出，不刷就丢，重开画布进度往回跳。
+  it('writes progress still waiting for its timer when asked to flush, as quitting does', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-canvas-service-'))
+    try {
+      const store = new CanvasRunStore({
+        rootDirectory: root,
+        assets: {
+          readOwned: async (_userId, assetId) => ({ asset: { assetId, localUrl: `xingmang-asset://image/${assetId}`, mimeType: 'image/png' } }),
+        },
+        deferredWriteDelayMs: 60_000,
+      })
+      let release!: () => void
+      const gate = new Promise<void>((resolve) => { release = resolve })
+      const assetId = 'q'.repeat(43)
+      const service = createCanvasRunService({
+        store,
+        randomUUID: () => 'run-quit',
+        executors: {
+          text: async ({ node }) => ({ outputText: node.data.prompt }),
+          image: async ({ reportStage }) => {
+            await reportStage?.('processing', { value: 45, mode: 'determinate', health: 'normal' })
+            await gate
+            return { assets: [{ kind: 'image', assetId, localUrl: `xingmang-asset://image/${assetId}`, mimeType: 'image/png' }] }
+          },
+          video: async () => ({ assets: [] }),
+        },
+      })
+      const graph: CanvasRunGraph = {
+        nodes: [{ id: 'image', kind: 'image-generate', definitionVersion: 1, data: { prompt: '一只狗', model: 'gpt-image-2', group: '生图分组' } }],
+        edges: [],
+      }
+      const handle = await service.start({
+        userId: 7, ownerId: 9, graphRevision: computeCanvasGraphRevision(graph), graph, scope: { kind: 'all' },
+      })
+      function progressOnDisk(): number | undefined {
+        const state = JSON.parse(fs.readFileSync(path.join(root, 'user-7', 'canvas-runtime.json'), 'utf8')) as { runs: CanvasRunRecord[] }
+        return state.runs.find((run) => run.runId === 'run-quit')?.nodes[0].latestProgress
+      }
+
+      await vi.waitFor(async () => expect((await service.getRun(7, 'run-quit'))?.nodes[0].latestProgress).toBe(45))
+      expect(progressOnDisk()).toBeUndefined()
+
+      await service.flush()
+      expect(progressOnDisk()).toBe(45)
+
+      release()
+      await expect(handle.promise).resolves.toMatchObject({ status: 'succeeded' })
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('flushes nothing and does not fail when the store writes every save at once', async () => {
+    const service = createCanvasRunService({
+      store: memoryStore(),
+      executors: { text: async () => ({ outputText: '' }), image: async () => ({ assets: [] }), video: async () => ({ assets: [] }) },
+    })
+    await expect(service.flush()).resolves.toBeUndefined()
+  })
+
   it('rejects stale graph revisions before creating paid work', async () => {
     const graph = workflow()
     const text = vi.fn(async () => ({ outputText: 'hello' }))
