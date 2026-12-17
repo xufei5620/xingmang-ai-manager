@@ -95,11 +95,11 @@ jobs:
             (cd /tmp && env -i HOME="$H" PATH=/usr/bin:/bin DISPLAY=:99 XDG_CONFIG_HOME="$H/.config" "$@" "$BIN" > "/tmp/$NAME.out" 2>&1 &)
             sleep 50
             shot "$NAME-main"
-            xdotool mousemove 126 71 click 1; sleep 3; shot "$NAME-appmenu"
-            xdotool mousemove 200 112; sleep 3; shot "$NAME-appmenu-sub"
-            xdotool key Escape; sleep 1; xdotool key Escape; sleep 1
-            xdotool mousemove 150 828 click 1; sleep 3; shot "$NAME-account"
+            xdotool mousemove 817 464 click 1; sleep 1; xdotool click 3; sleep 3; shot "$NAME-context"
             xdotool key Escape; sleep 1
+            xdotool mousemove 126 71 click 1; sleep 2; xdotool mousemove 148 230; sleep 3; shot "$NAME-help"
+            xdotool mousemove 303 230 click 1; sleep 5; shot "$NAME-help-first"
+            xdotool key Escape; sleep 1; xdotool key Escape; sleep 1
             pkill -f /usr/lib/claude-desktop || pkill -f claude-desktop || true
             sleep 6
             echo "--- stdout/stderr tail"; tail -15 "/tmp/$NAME.out"
@@ -119,5 +119,4 @@ jobs:
           print('locale set in', p)
           PY
           run zh /tmp/h1 LANG=en_US.UTF-8
-          setup /tmp/h3; run syszh /tmp/h3 LANG=zh_CN.UTF-8 LANGUAGE=zh_CN:zh LC_ALL=zh_CN.UTF-8
           echo "--- gateway requests"; sort /tmp/gw.log | uniq -c
