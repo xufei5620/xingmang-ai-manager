@@ -13,6 +13,8 @@ import {
   appendSafeUtf8FileSync,
   assertSafeDataFile,
   ensureSafeDataDirectory,
+  readSafeUtf8File,
+  writeAtomicSafeUtf8File,
 } from './safe-local-data'
 import {
   createSessionActivityTracker,
@@ -25,6 +27,15 @@ import { exportSessionMarkdown, sessionMarkdownFileName } from './session-markdo
 // stream is torn down by the for-await loop that is unwound by it.
 const contentFound = new Error('content found')
 const MAX_OPERATION_JOURNAL_BYTES = 64 * 1024 * 1024
+// The journal is append-only, so a heavy user would eventually reach the 64 MB
+// read ceiling, after which every archive and restore is refused for good. Once
+// it passes this size and nothing is in flight, it is rewritten down to what a
+// later restore still reads: the latest committed archive of each session.
+const DEFAULT_JOURNAL_COMPACT_BYTES = 8 * 1024 * 1024
+// About 4 MB of entries, so a compacted journal always lands below the threshold.
+// A session archived longer ago than the newest 10 000 is restored into
+// sessions/recovered, the same place used when its original folder is gone.
+const MAX_RETAINED_COMMITTED_ARCHIVE_ENTRIES = 10_000
 const OPERATION_JOURNAL_LABEL = 'Codex 会话操作日志'
 const MAX_RECOVERY_WARNING_DETAILS = 32
 const MAX_RETAINED_BACKUPS = 20
@@ -136,6 +147,8 @@ export interface CodexSessionsCapabilities {
 export type CodexSessionRecoveryWarningCode =
   | 'journal-read-failed'
   | 'journal-invalid-line'
+  | 'journal-compaction-failed'
+  | 'backup-cleanup-failed'
   | 'database-unavailable'
   | 'operation-recovery-failed'
   | 'recovery-warnings-suppressed'
@@ -158,6 +171,8 @@ export interface CodexSessionsOptions {
   databasePath?: string
   now?: () => number
   maxJsonLineBytes?: number
+  /** Journal size that triggers compaction; tests lower it. */
+  journalCompactBytes?: number
   onRecoveryWarning?: (warning: CodexSessionRecoveryWarning) => void
   hooks?: {
     afterMoveBeforeCommit?: (sourcePath: string, targetPath: string) => void | Promise<void>
@@ -851,6 +866,7 @@ export class CodexSessionsService {
   readonly operationJournalPath: string
   private readonly now: () => number
   private readonly maxJsonLineBytes: number
+  private readonly journalCompactBytes: number
   private readonly onRecoveryWarning: NonNullable<CodexSessionsOptions['onRecoveryWarning']>
   private readonly hooks: NonNullable<CodexSessionsOptions['hooks']>
   private mutationQueue: Promise<unknown> = Promise.resolve()
@@ -875,6 +891,11 @@ export class CodexSessionsService {
       DEFAULT_MAX_JSON_LINE_BYTES,
       64 * 1024 * 1024,
     )
+    this.journalCompactBytes = positiveInteger(
+      options.journalCompactBytes,
+      DEFAULT_JOURNAL_COMPACT_BYTES,
+      MAX_OPERATION_JOURNAL_BYTES,
+    )
     this.onRecoveryWarning = options.onRecoveryWarning ?? (() => undefined)
     this.hooks = options.hooks ?? {}
     try {
@@ -882,6 +903,9 @@ export class CodexSessionsService {
     } finally {
       this.flushSuppressedRecoveryWarnings()
     }
+    // A journal that grew past the threshold before this version shrinks once
+    // at startup, off the synchronous constructor and ahead of any mutation.
+    void this.enqueueMutation(() => this.compactJournalIfNeeded())
   }
 
   capabilities(): CodexSessionsCapabilities {
@@ -1097,8 +1121,13 @@ export class CodexSessionsService {
     }
     try {
       this.cleanupBackups(targetPath)
-    } catch {
+    } catch (error) {
       // Cleanup is best-effort; an unreadable journal must never delete backups.
+      // Logged so that backups piling up for that reason can be traced.
+      this.warnRecovery('backup-cleanup-failed', 'Codex 会话旧备份清理失败，已保留现有备份', {
+        errorCode: recoveryErrorCode(error),
+      })
+      this.flushSuppressedRecoveryWarnings()
     }
     return targetPath
   }
@@ -1194,7 +1223,18 @@ export class CodexSessionsService {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []
       throw error
     }
+    return this.parseJournal(contents, true).interrupted
+  }
+
+  private parseJournal(contents: string, reportInvalidLines: boolean): {
+    interrupted: RecoveryJournalEntry[]
+    committedArchives: JournalEntry[]
+  } {
     const latest = new Map<string, JournalEntry>()
+    // What originalActivePath() reads back: per session, the last committed
+    // archive that a later committed restore has not undone. Re-inserting keeps
+    // the map in journal order, so the newest archives are the ones kept.
+    const committedArchives = new Map<string, JournalEntry>()
     const lines = contents.split(/\r?\n/)
     const partialLastLine = !/\r?\n$/.test(contents) ? lines.length - 1 : -1
     for (const [index, line] of lines.entries()) {
@@ -1203,7 +1243,11 @@ export class CodexSessionsService {
         const entry = JSON.parse(line) as unknown
         if (isJournalEntry(entry)) {
           latest.set(entry.operationId, entry)
-        } else {
+          if (entry.state === 'committed') {
+            committedArchives.delete(entry.sessionId)
+            if (entry.operation === 'archive') committedArchives.set(entry.sessionId, entry)
+          }
+        } else if (reportInvalidLines) {
           this.warnRecovery('journal-invalid-line', 'Codex 会话操作日志包含结构无效的记录', {
             lineNumber: index + 1,
             errorCode: 'INVALID_RECORD',
@@ -1211,15 +1255,45 @@ export class CodexSessionsService {
         }
       } catch (error) {
         if (index === partialLastLine && isExplicitlyTruncatedJson(line, error)) continue
+        if (!reportInvalidLines) continue
         this.warnRecovery('journal-invalid-line', 'Codex 会话操作日志包含无法解析的记录', {
           lineNumber: index + 1,
           errorCode: recoveryErrorCode(error),
         })
       }
     }
-    return [...latest.values()].filter(
-      (entry): entry is RecoveryJournalEntry => entry.state === 'pending' || entry.state === 'ready',
-    )
+    return {
+      interrupted: [...latest.values()].filter(
+        (entry): entry is RecoveryJournalEntry => entry.state === 'pending' || entry.state === 'ready',
+      ),
+      committedArchives: [...committedArchives.values()].slice(-MAX_RETAINED_COMMITTED_ARCHIVE_ENTRIES),
+    }
+  }
+
+  // Always runs on the mutation queue, so no archive or restore appends to the
+  // journal while it is being rewritten.
+  private async compactJournalIfNeeded(): Promise<void> {
+    let size: number
+    try {
+      size = (await fsPromises.lstat(this.operationJournalPath)).size
+    } catch {
+      return
+    }
+    if (size < this.journalCompactBytes) return
+    try {
+      const contents = await readSafeUtf8File(this.operationJournalPath, OPERATION_JOURNAL_LABEL, MAX_OPERATION_JOURNAL_BYTES)
+      if (contents === null) return
+      const { interrupted, committedArchives } = this.parseJournal(contents, false)
+      // Startup recovery still needs every record of an operation left pending or ready.
+      if (interrupted.length > 0) return
+      const compacted = committedArchives.map((entry) => `${JSON.stringify(entry)}\n`).join('')
+      await writeAtomicSafeUtf8File(this.operationJournalPath, compacted, OPERATION_JOURNAL_LABEL)
+    } catch (error) {
+      this.warnRecovery('journal-compaction-failed', 'Codex 会话操作日志压缩失败，已保留原日志', {
+        errorCode: recoveryErrorCode(error),
+      })
+      this.flushSuppressedRecoveryWarnings()
+    }
   }
 
   private warnRecovery(
@@ -1555,6 +1629,7 @@ export class CodexSessionsService {
       // The durable "ready" record is written before COMMIT. A final journal
       // append failure must not move the JSONL back after SQLite has committed.
       await this.appendJournal({ ...journalBase, state: 'committed' }).catch(() => undefined)
+      await this.compactJournalIfNeeded()
       return {
         sessionId: row.id,
         archived,
