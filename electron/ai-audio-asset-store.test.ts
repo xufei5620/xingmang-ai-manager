@@ -349,6 +349,41 @@ describe('AiAudioAssetStore lookup by identifier', () => {
     await expect(store.readOwned(7, asset.assetId)).rejects.toThrow(/^该音频已不在本机，可能已被移动或删除。$/)
     await expect(store.resolveOwnedFilePath(7, asset.assetId)).rejects.toThrow(/^该音频已不在本机，可能已被移动或删除。$/)
   })
+
+  // 删到回收站、在文件夹中显示、导入画布项目都只拿这条路径交给系统，没有再读一遍的那道核对。
+  it('does not hand out a path that really leads somewhere else, like the video store', async () => {
+    const fixtures = audioFixtureRoot()
+    const store = new AiAudioAssetStore({ outputRoot: accountWithDays(1) })
+    const asset = await store.storeLocalFile(7, path.join(fixtures, '8月14日.wav'))
+    const filePath = await store.resolveOwnedFilePath(7, asset.assetId)
+    const elsewhere = path.join(path.dirname(path.dirname(filePath)), 'elsewhere.wav')
+    const realpath = fs.promises.realpath
+    const redirected = vi.spyOn(fs.promises, 'realpath').mockImplementation(async (target, options) => (
+      target === filePath ? elsewhere : realpath(target, options)
+    ))
+    try {
+      await expect(store.resolveOwnedFilePath(7, asset.assetId)).rejects.toThrow('AI 音频资产不能经过符号链接或目录联接')
+    } finally {
+      redirected.mockRestore()
+    }
+  })
+
+  it('reads audio that vanished right before its real location was checked as missing', async () => {
+    const fixtures = audioFixtureRoot()
+    const store = new AiAudioAssetStore({ outputRoot: accountWithDays(1) })
+    const asset = await store.storeLocalFile(7, path.join(fixtures, '8月14日.wav'))
+    const filePath = await store.resolveOwnedFilePath(7, asset.assetId)
+    const realpath = fs.promises.realpath
+    const vanished = vi.spyOn(fs.promises, 'realpath').mockImplementation(async (target, options) => {
+      if (target !== filePath) return realpath(target, options)
+      throw Object.assign(new Error('gone'), { code: 'ENOENT' })
+    })
+    try {
+      await expect(store.resolveOwnedFilePath(7, asset.assetId)).rejects.toThrow(/^该音频已不在本机，可能已被移动或删除。$/)
+    } finally {
+      vanished.mockRestore()
+    }
+  })
 })
 
 describe('AiAudioAssetStore on a relocated documents folder', () => {
@@ -367,6 +402,7 @@ describe('AiAudioAssetStore on a relocated documents folder', () => {
     const restarted = new AiAudioAssetStore({ outputRoot })
 
     await expect(restarted.readOwned(36, stored.assetId)).resolves.toMatchObject({ bytes: mp3() })
+    await expect(restarted.resolveOwnedFilePath(36, stored.assetId)).resolves.toContain(`xingmang-${stored.assetId}`)
     await restarted.removeOwned(36, stored.assetId)
     await expect(restarted.readOwned(36, stored.assetId)).rejects.toThrow()
   })
