@@ -1277,3 +1277,112 @@ describe('CodexSessionsService on a relocated profile', () => {
     await expect(sessions.detail('session-1')).rejects.toThrow('不在 CODEX_HOME 内')
   })
 })
+
+describe('CodexSessionsService operation journal compaction', () => {
+  function compactingService(data: Fixture, journalCompactBytes: number, databasePath = data.databasePath): CodexSessionsService {
+    return new CodexSessionsService({
+      codexHome: data.codexHome,
+      databasePath,
+      managerDataDirectory: data.managerData,
+      now: () => 1_721_800_000_123,
+      journalCompactBytes,
+    })
+  }
+
+  function journalLines(journalPath: string): Record<string, unknown>[] {
+    return fs.readFileSync(journalPath, 'utf8').split(/\r?\n/).filter((line) => line.trim())
+      .map((line) => JSON.parse(line) as Record<string, unknown>)
+  }
+
+  it('shrinks the journal past the threshold to the archive a later restore reads back', async () => {
+    const data = fixture()
+    const database = createThreadsDatabase(data.databasePath, true)
+    insertThread(database, { id: 'session-1', rolloutPath: data.rolloutPath })
+    database.close()
+    const sessions = compactingService(data, 128)
+
+    await sessions.archive('session-1')
+    await sessions.restore('session-1')
+    const archived = await sessions.archive('session-1')
+
+    const kept = journalLines(sessions.operationJournalPath)
+    expect(kept).toEqual([expect.objectContaining({
+      sessionId: 'session-1',
+      operation: 'archive',
+      state: 'committed',
+      sourcePath: data.rolloutPath,
+      targetPath: archived.rolloutPath,
+    })])
+
+    const restored = await sessions.restore('session-1')
+    expect(restored.rolloutPath).toBe(data.rolloutPath)
+    expect(fs.existsSync(data.rolloutPath)).toBe(true)
+    // The restore undid the only archive left, so nothing needs keeping.
+    expect(fs.readFileSync(sessions.operationJournalPath, 'utf8')).toBe('')
+  })
+
+  it('shrinks a journal that was already past the threshold at startup', async () => {
+    const data = fixture()
+    const database = createThreadsDatabase(data.databasePath, true)
+    insertThread(database, { id: 'session-1', rolloutPath: data.rolloutPath })
+    database.close()
+    const first = service(data)
+    const archived = await first.archive('session-1')
+    const journalPath = first.operationJournalPath
+    const history = fs.readFileSync(journalPath, 'utf8')
+    const filler = Array.from({ length: 200 }, (_, index) => JSON.stringify({
+      operationId: `old-${index}`,
+      sessionId: `old-session-${index}`,
+      operation: index % 2 === 0 ? 'archive' : 'restore',
+      state: 'rolled-back',
+      sourcePath: path.join(data.codexHome, 'sessions', `old-${index}.jsonl`),
+      targetPath: path.join(data.codexHome, 'archived_sessions', `old-${index}.jsonl`),
+      backupPath: path.join(data.managerData, `old-${index}.sqlite`),
+      timestamp: '2026-07-24T00:00:00.000Z',
+    })).join('\n')
+    fs.writeFileSync(journalPath, `${filler}\n${history}`)
+    const before = fs.statSync(journalPath).size
+
+    const reopened = compactingService(data, 4096)
+    const restored = await reopened.restore('session-1')
+
+    expect(before).toBeGreaterThan(4096)
+    expect(restored.rolloutPath).toBe(data.rolloutPath)
+    expect(fs.existsSync(archived.rolloutPath)).toBe(false)
+    expect(journalLines(journalPath).some((entry) => String(entry.operationId).startsWith('old-'))).toBe(false)
+  })
+
+  it('keeps every record while an interrupted operation still waits for recovery', async () => {
+    const data = fixture()
+    const journalPath = path.join(data.managerData, 'operations.jsonl')
+    fs.mkdirSync(data.managerData, { recursive: true })
+    const pending = {
+      operationId: 'interrupted-1',
+      sessionId: 'session-1',
+      operation: 'archive',
+      state: 'ready',
+      sourcePath: data.rolloutPath,
+      targetPath: path.join(data.codexHome, 'archived_sessions', path.basename(data.rolloutPath)),
+      backupPath: path.join(data.managerData, 'backups', 'state.sqlite'),
+      timestamp: '2026-07-24T00:00:00.000Z',
+    }
+    const content = `${Array.from({ length: 40 }, () => JSON.stringify(pending)).join('\n')}\n`
+    fs.writeFileSync(journalPath, content)
+    const warnings: string[] = []
+
+    const sessions = new CodexSessionsService({
+      codexHome: data.codexHome,
+      databasePath: path.join(data.root, 'missing.sqlite'),
+      managerDataDirectory: data.managerData,
+      journalCompactBytes: 128,
+      onRecoveryWarning: (warning) => warnings.push(warning.code),
+    })
+
+    // Queued behind the startup compaction, so awaiting it means that pass is done.
+    await sessions.archive('session-1').catch(() => undefined)
+
+    expect(sessions.operationJournalPath).toBe(journalPath)
+    expect(warnings).toContain('database-unavailable')
+    expect(fs.readFileSync(journalPath, 'utf8')).toBe(content)
+  })
+})
