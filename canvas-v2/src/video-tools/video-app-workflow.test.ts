@@ -101,7 +101,7 @@ describe('actual App video reference and parameter workflow', () => {
     const f = fixture(), before = f.history().present
     f.order('video', reverse)
     expect(f.e.execute).toHaveBeenCalledOnce()
-    expect(f.e.execute.mock.calls[0][0]).toMatchObject({ type: 'replace-nodes', mergeKey: undefined })
+    expect(f.e.execute.mock.calls[0][0]).toMatchObject({ type: 'patch-node-data', mergeKey: undefined })
     const after = f.history().present
     expect(after.nodes.find((n) => n.id === 'video')?.data.settings).toMatchObject({ videoReferenceOrder: reverse, title: '演示' })
     for (const id of ['video', 'frame']) { expect(after.nodes.find((n) => n.id === id)?.data.dirty).toBe(true); expect(after.nodes.find((n) => n.id === id)?.data.result).toEqual(before.nodes.find((n) => n.id === id)?.data.result) }
@@ -186,7 +186,7 @@ describe('actual App video quantity history', () => {
     const before = structuredClone(f.history().present)
     f.count('video', 4)
     const after = f.history().present, video = after.nodes.find((node) => node.id === 'video')!
-    expect(f.e.execute).toHaveBeenCalledOnce(); expect(f.e.execute.mock.calls[0][0]).toMatchObject({ type: 'replace-nodes', mergeKey: undefined })
+    expect(f.e.execute).toHaveBeenCalledOnce(); expect(f.e.execute.mock.calls[0][0]).toMatchObject({ type: 'patch-node-data', mergeKey: undefined })
     expect(video.data.videoCandidateCount).toBe(4); expect(video.data.candidateAssetIds).toEqual(['v'.repeat(43), 'w'.repeat(43)])
     expect(video.data.result).toEqual(before.nodes.find((node) => node.id === 'video')!.data.result)
     expect(video.data.settings).toEqual(before.nodes.find((node) => node.id === 'video')!.data.settings)

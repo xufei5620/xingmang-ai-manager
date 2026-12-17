@@ -2,6 +2,7 @@ import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
 import { ReactFlowProvider } from '@xyflow/react'
 import { App } from './App'
+import { CanvasErrorBoundary } from './components/CanvasErrorBoundary'
 import '../shared/ui-tokens.css'
 // Load the shared v2 semantic tokens first, then let the canvas theme restore
 // its own dense `--space-*` and `--text-*` scale. Canvas controls were authored
@@ -23,7 +24,9 @@ if (container) {
       {/* The provider must sit above App so descendants can use React Flow
           hooks; the instance is no longer captured from onInit. */}
       <ReactFlowProvider>
-        <App initialTheme={initialTheme} />
+        <CanvasErrorBoundary scope="app">
+          <App initialTheme={initialTheme} />
+        </CanvasErrorBoundary>
       </ReactFlowProvider>
     </StrictMode>,
   )

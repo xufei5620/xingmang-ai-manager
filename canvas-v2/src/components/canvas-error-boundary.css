@@ -1,0 +1,81 @@
+.canvas-error-boundary {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 24px;
+  text-align: center;
+  color: var(--text-primary, #eef3fa);
+  background: var(--surface-panel, #171d27);
+  border: 1px solid var(--border-subtle, #343e4c);
+  border-radius: 8px;
+  box-sizing: border-box;
+}
+
+.canvas-error-boundary.is-app {
+  min-height: 100vh;
+  min-height: 100dvh;
+  width: 100%;
+  border: 0;
+  border-radius: 0;
+}
+
+.canvas-error-boundary.is-overlay {
+  min-height: 160px;
+  width: 100%;
+}
+
+.canvas-error-boundary-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  height: 40px;
+  border-radius: 8px;
+  color: var(--status-warning, #f59e0b);
+  background: var(--surface-elevated, #222936);
+}
+
+.canvas-error-boundary-title {
+  margin: 0;
+  font-size: var(--text-md, 15px);
+  font-weight: 600;
+}
+
+.canvas-error-boundary-detail {
+  margin: 0;
+  max-width: 420px;
+  font-size: var(--text-sm, 13px);
+  color: var(--text-secondary, #a4adbc);
+  line-height: 1.5;
+}
+
+.canvas-error-boundary-actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.canvas-error-boundary-actions button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 14px;
+  border: 1px solid var(--border-subtle, #39465a);
+  border-radius: 6px;
+  background: var(--surface-elevated, #222831);
+  color: var(--text-primary, #eef3fa);
+  font: inherit;
+  font-size: var(--text-sm, 13px);
+  cursor: pointer;
+}
+
+.canvas-error-boundary-actions button.is-primary {
+  background: var(--accent-primary, #3b82f6);
+  border-color: var(--accent-primary, #3b82f6);
+  color: #ffffff;
+}

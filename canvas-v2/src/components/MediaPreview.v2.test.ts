@@ -1,5 +1,6 @@
+import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
-import { canvasAssetIsPreviewable, downsampleWaveform, formatMediaTime, isCanvasImagePreviewUrl, isLocalCanvasAssetUrl, safeImageSource, waveformAreaPath } from './MediaPreview'
+import { canvasAssetIsPreviewable, downsampleWaveform, formatMediaTime, isCanvasImagePreviewUrl, isLocalCanvasAssetUrl, isOfficialAssetImagePath, safeImageSource, waveformAreaPath } from './MediaPreview'
 
 describe('canvas media preview protocol', () => {
   it('accepts owned image, video, and audio asset URLs', () => {
@@ -72,6 +73,26 @@ describe('safe image source', () => {
     expect(safeImageSource(thumbnail, 'https://example.com/a.png', [thumbnail])).toBeUndefined()
     expect(safeImageSource(original, original, [original])).toBeUndefined()
     expect(safeImageSource('', original, [])).toBe(original)
+  })
+
+  it('allows validated official asset paths only when explicitly opted in', () => {
+    const official = '/official-assets/v1/original-one.png'
+    expect(isOfficialAssetImagePath(official)).toBe(true)
+    expect(isOfficialAssetImagePath('/official-assets/v1/../secret.png')).toBe(false)
+    expect(isOfficialAssetImagePath('https://example.com/official-assets/v1/a.png')).toBe(false)
+    expect(isOfficialAssetImagePath('/official-assets/v1/bad.svg')).toBe(false)
+    expect(safeImageSource(official, undefined, [])).toBeUndefined()
+    expect(safeImageSource(official, undefined, [], { allowOfficialAssetPath: true })).toBe(official)
+    expect(safeImageSource(official, undefined, [official], { allowOfficialAssetPath: true })).toBeUndefined()
+    expect(safeImageSource('https://example.com/a.png', undefined, [], { allowOfficialAssetPath: true })).toBeUndefined()
+  })
+
+  it('uses SafeImage instead of raw img tags in WorkflowNodes and OfficialAssetBrowser', () => {
+    const workflowNodes = readFileSync(new URL('../nodes/WorkflowNodes.tsx', import.meta.url), 'utf8')
+    const officialBrowser = readFileSync(new URL('./OfficialAssetBrowser.tsx', import.meta.url), 'utf8')
+    expect(workflowNodes).not.toMatch(/<img\b/)
+    expect(officialBrowser).not.toMatch(/<img\b/)
+    expect(officialBrowser).toContain('<SafeImage')
   })
 })
 

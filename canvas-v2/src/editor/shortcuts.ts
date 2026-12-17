@@ -13,8 +13,25 @@ export interface CanvasShortcutEvent {
   defaultPrevented?: boolean
   target?: unknown
 }
-export interface CanvasShortcutContext { modalOpen?: boolean }
+export interface CanvasShortcutContext {
+  modalOpen?: boolean
+  /** True when the canvas workspace is not active (for example, while ProjectCenter is displayed). */
+  canvasInactive?: boolean
+  /** True when the user currently has a non-empty native text selection. */
+  hasTextSelection?: boolean
+}
 export const canvasModalSelector = '[role="dialog"][aria-modal="true"], [role="alertdialog"][aria-modal="true"]'
+
+export function hasActiveWindowTextSelection(
+  getSelection?: () => { isCollapsed?: boolean; toString?: () => string } | null,
+): boolean {
+  const reader = getSelection ?? (typeof window !== 'undefined' ? () => window.getSelection?.() ?? null : undefined)
+  const selection = reader?.()
+  if (!selection) return false
+  const hasCustomToString = typeof selection.toString === 'function' && selection.toString !== Object.prototype.toString
+  if (hasCustomToString) return selection.toString!().length > 0
+  return selection.isCollapsed === false
+}
 
 function isModalTarget(target: unknown): boolean {
   if (!target || typeof target !== 'object') return false
@@ -30,7 +47,7 @@ function isEditableTarget(target: unknown): boolean {
 }
 
 export function canvasKeyboardEventBlocked(event: CanvasShortcutEvent, context: CanvasShortcutContext = {}): boolean {
-  return Boolean(event.defaultPrevented || context.modalOpen || isModalTarget(event.target))
+  return Boolean(event.defaultPrevented || context.canvasInactive || context.modalOpen || isModalTarget(event.target))
 }
 
 export function resolveCanvasShortcut(event: CanvasShortcutEvent, context: CanvasShortcutContext = {}): CanvasShortcut | null {
@@ -47,7 +64,7 @@ export function resolveCanvasShortcut(event: CanvasShortcutEvent, context: Canva
   if (key === 'z') return event.shiftKey ? 'redo' : 'undo'
   if (key === 'y') return 'redo'
   if (key === 'a') return 'select-all'
-  if (key === 'c') return 'copy'
+  if (key === 'c') return context.hasTextSelection ? null : 'copy'
   if (key === 'v') return 'paste'
   if (key === 'd') return 'duplicate'
   if (key === 's') return 'save'

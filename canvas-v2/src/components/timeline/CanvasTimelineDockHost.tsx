@@ -20,6 +20,7 @@ import {
   projectNodeTakesForSequence,
   type CanvasTimelineNodeLike,
 } from './canvas-timeline-bridge'
+import { CanvasErrorBoundary } from '../CanvasErrorBoundary'
 import { TimelineDock } from './TimelineDock'
 import {
   adaptPlaybackStoreToController,
@@ -67,7 +68,11 @@ export interface CanvasTimelineDockHostProps {
 export function CanvasTimelineDockHost(props: CanvasTimelineDockHostProps) {
   // Hydrate before painting. A replacement project may reuse every sequence
   // and clip ID, but never its predecessor's selection, decoder or undo stack.
-  return <TimelineSession key={JSON.stringify([props.projectKey, props.hydrationRevision])} {...props} />
+  return (
+    <CanvasErrorBoundary scope="overlay" label="时间轴" resetKey={`${props.projectKey}:${props.hydrationRevision}`}>
+      <TimelineSession key={JSON.stringify([props.projectKey, props.hydrationRevision])} {...props} />
+    </CanvasErrorBoundary>
+  )
 }
 
 function TimelineSession({

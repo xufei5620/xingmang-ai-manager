@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { Check, ChevronLeft, ChevronRight, ImageIcon, Info, LoaderCircle, Search, X } from 'lucide-react'
 import type { CanvasImageAssetSummary, OfficialAssetItem, OfficialAssetPage, OfficialAssetQuery } from '../host'
+import { SafeImage } from './MediaPreview'
 import { acquireOfficialSelection, acquiredOfficialImage, officialAssetCategories, officialAssetKey, orderedOfficialSelection, type OfficialAssetAccess } from './official-asset-browser-model'
 import './official-asset-browser.css'
 
@@ -15,8 +16,7 @@ interface OfficialAssetBrowserProps {
   onAcquired?(): void
 }
 function OfficialCover({ item }: { item: OfficialAssetItem }) {
-  const [failed, setFailed] = useState(false)
-  return failed ? <span className="official-asset-unavailable"><ImageIcon size={24} />预览暂不可读取</span> : <img src={item.path} alt={item.title} loading="lazy" onError={() => setFailed(true)} />
+  return <SafeImage src={item.path} alt={item.title} loading="lazy" allowOfficialAssetPath fallbackLabel="预览暂不可读取" />
 }
 export function OfficialAssetBrowser({ access, scopeKey, initialSearch = '', onUse, useLabel = '加入画布', single = false, readOnly = false, onAcquired }: OfficialAssetBrowserProps) {
   const [search, setSearch] = useState(initialSearch), [category, setCategory] = useState<NonNullable<OfficialAssetQuery['category']>>('all'), [offset, setOffset] = useState(0)

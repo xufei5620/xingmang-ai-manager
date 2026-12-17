@@ -1195,5 +1195,40 @@
     "src/video-tools/video-reference-order.ts": "a1bd8b0fe2ca91e4224066ca62bf97f46bdca6ecfb4998cab0a41c3060408cd3",
     "src/video-tools/video-reference-panel.css": "e5fbf2772873cfda9f3708df4cfa408a7c97dbaad556ffd521484e9bb1d18875"
   },
-  "localPatches": []
+  "localPatches": [
+    {
+      "files": [
+        "src/App.tsx",
+        "src/components/CanvasErrorBoundary.test.ts",
+        "src/components/CanvasErrorBoundary.tsx",
+        "src/components/DramaParseConfirm.test.ts",
+        "src/components/DramaParseConfirm.tsx",
+        "src/components/MediaPreview.tsx",
+        "src/components/MediaPreview.v2.test.ts",
+        "src/components/OfficialAssetBrowser.tsx",
+        "src/components/canvas-error-boundary.css",
+        "src/components/official-asset-browser.css",
+        "src/components/timeline/CanvasTimelineDockHost.tsx",
+        "src/edges/workflow-edge-model.test.ts",
+        "src/editor/prompt-draft.ts",
+        "src/editor/shortcuts.ts",
+        "src/hooks/useCanvasGlobalHotkeys.test.ts",
+        "src/hooks/useCanvasGlobalHotkeys.ts",
+        "src/image-tools/ImageToolControls.tsx",
+        "src/library/asset-catalog-lru.test.ts",
+        "src/library/asset-catalog-lru.ts",
+        "src/main.tsx",
+        "src/nodes/WorkflowNodes.tsx",
+        "src/store/canvas-command.ts",
+        "src/store/canvas-reducer.ts",
+        "src/store/patch-node-data.test.ts",
+        "src/store/use-canvas-document.ts",
+        "src/video-tools/video-app-workflow.test.ts"
+      ],
+      "reason": "0.2.27 全面审计画布内核修复（P1-14 错误边界/热键隔离/拖拽闭包/Escape、P1-15 懒加载/patch-node-data 轻量更新/防重绑、P2-8 assetCatalog LRU、P2-9 SafeImage 统一），已在上游提交 PR #94，待合并打 tag 后全量同步",
+      "upstream": "https://github.com/xufei5620/xingmang-canvas/pull/94",
+      "registeredAt": "2026-12-18",
+      "expiresAt": "2027-01-01"
+    }
+  ]
 }

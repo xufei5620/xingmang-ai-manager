@@ -21,6 +21,14 @@ interface SafeImageProps extends Omit<ImgHTMLAttributes<HTMLImageElement>, 'src'
    *  still on disk. The grid used to treat a thumb:// URL as "no file". */
   fallbackSrc?: string
   fallbackLabel?: string
+  /** Allow validated `/official-assets/v1/<id>.png` catalog paths (used only by OfficialAssetBrowser). */
+  allowOfficialAssetPath?: boolean
+}
+
+const OFFICIAL_ASSET_PATH_PATTERN = /^\/official-assets\/v1\/[a-z][a-z0-9]*(?:-[a-z0-9]+)*\.png$/
+
+export function isOfficialAssetImagePath(value: string | undefined): value is string {
+  return typeof value === 'string' && OFFICIAL_ASSET_PATH_PATTERN.test(value)
 }
 
 /**
@@ -29,19 +37,35 @@ interface SafeImageProps extends Omit<ImgHTMLAttributes<HTMLImageElement>, 'src'
  * thumbnail and original both fail stops on the placeholder instead of going
  * back to the thumbnail and retrying the pair forever.
  */
-export function safeImageSource(src: string, fallbackSrc: string | undefined, failed: readonly string[]): string | undefined {
-  const primary = isCanvasImagePreviewUrl(src) ? src : undefined
-  const fallback = isCanvasImagePreviewUrl(fallbackSrc) && fallbackSrc !== src ? fallbackSrc : undefined
+export function safeImageSource(
+  src: string,
+  fallbackSrc: string | undefined,
+  failed: readonly string[],
+  options: { allowOfficialAssetPath?: boolean } = {},
+): string | undefined {
+  const accepted = (value: string | undefined): value is string => (
+    isCanvasImagePreviewUrl(value)
+    || (options.allowOfficialAssetPath === true && isOfficialAssetImagePath(value))
+  )
+  const primary = accepted(src) ? src : undefined
+  const fallback = accepted(fallbackSrc) && fallbackSrc !== src ? fallbackSrc : undefined
   return [primary, fallback].find((candidate) => candidate !== undefined && !failed.includes(candidate))
 }
 
-export function SafeImage({ src, fallbackSrc, fallbackLabel = '素材不可用', className, ...props }: SafeImageProps) {
+export function SafeImage({
+  src,
+  fallbackSrc,
+  fallbackLabel = '素材不可用',
+  allowOfficialAssetPath = false,
+  className,
+  ...props
+}: SafeImageProps) {
   const [failedSources, setFailedSources] = useState<readonly string[]>([])
   const { onError, ...imageProps } = props
 
   useEffect(() => setFailedSources([]), [src, fallbackSrc])
 
-  const activeSrc = safeImageSource(src, fallbackSrc, failedSources)
+  const activeSrc = safeImageSource(src, fallbackSrc, failedSources, { allowOfficialAssetPath })
 
   if (!activeSrc) {
     return (
@@ -51,7 +75,10 @@ export function SafeImage({ src, fallbackSrc, fallbackLabel = '素材不可用',
       </span>
     )
   }
-  return <img {...imageProps} className={className} src={resolveCanvasAssetDisplayUrl(activeSrc)} onError={(event) => { setFailedSources((current) => current.includes(activeSrc) ? current : [...current, activeSrc]); onError?.(event) }} />
+  const resolvedSrc = allowOfficialAssetPath && isOfficialAssetImagePath(activeSrc)
+    ? activeSrc
+    : resolveCanvasAssetDisplayUrl(activeSrc)
+  return <img {...imageProps} className={className} src={resolvedSrc} onError={(event) => { setFailedSources((current) => current.includes(activeSrc) ? current : [...current, activeSrc]); onError?.(event) }} />
 }
 
 interface VideoCoverImageProps extends Omit<ImgHTMLAttributes<HTMLImageElement>, 'src'> {

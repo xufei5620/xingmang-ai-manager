@@ -3,9 +3,10 @@ import { tileEditorInputScope } from './tile-preview-state'
 import { TileViewport } from './TileViewport'
 import { CollageInputSorter, type CollageSortableImage } from './CollageInputSorter'
 import { parseImageCollageInputOrder, orderCollageInputs, resolveCollageInputSlots, type ImageCollageInputOrder } from './collage-input-order'
-import { useEffect, useId, useRef, useState, type CSSProperties, type ReactNode } from 'react'
+import { Suspense, lazy, useEffect, useId, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { ChevronLeft, ChevronRight, Expand, RotateCcw, RotateCw, SlidersHorizontal, X } from 'lucide-react'
+import { CanvasErrorBoundary } from '../components/CanvasErrorBoundary'
 import { SafeImage } from '../components/MediaPreview'
 import { resolveCanvasAssetDisplayUrl } from '../asset-display-url'
 import type { UpstreamMediaReference } from '../components/upstream-references'
@@ -19,7 +20,7 @@ import { ImageGridPreview } from './ImageGridPreview'
 import { CollageLayoutControls, CollageStyleControls } from './CollageStyleControls'
 import { resolveCollageOutputSize } from './collage-layout'
 import { validateImageToolDraft } from './editor-validation'
-import { LayerEditor, LayerRecipePreview } from './LayerEditor'
+import { LayerRecipePreview } from './layerpreview'
 import type { LayerPsdApplyInput } from './layer-psd-apply'
 import { cropOutputRatio, cropPixelRatio, fitCropRatio, moveCrop, resizeCrop, resizeCropOutput, rotateCrop, syncCropOutput } from './crop-editor-state'
 import { defaultImageTransformRecipe, imageTransformKindForNode, imageTransformRecipeForNode, type ImageCollageRecipe, type ImageCropRecipe, type ImageTransformRecipe } from './recipe'
@@ -29,6 +30,8 @@ import { CropPresetPanel } from './CropPresetPanel'
 import { cropRatioModes, defaultImageCropEditorPreferences, parseImageCropEditorPreferences, reconcileUnlockedCropOutputRatio, type ImageCropEditorPreferences } from './crop-editor-preferences'
 import { adaptCropPresetToSource, type CropPresetConfiguration } from './crop-presets'
 import './image-tools.css'
+
+const LayerEditor = lazy(() => import('./LayerEditor').then((module) => ({ default: module.LayerEditor })))
 
 interface ToolImage { key: string; label: string; asset: AssetRef; dimensions: ImageTransformSize; dimensionsReady: boolean; onLoad(image: HTMLImageElement): void }
 interface CollageToolImage extends ToolImage, CollageSortableImage {}
@@ -371,6 +374,6 @@ export function ImageToolControls({ kind, data, references, disabled, onChange, 
     {waitingForImages && kind !== 'image-tile' && <p className="image-tool-waiting" role="status">上游图片还未就绪，输入顺序保持不变。</p>}
     {operation && <small className="image-tool-no-model">本地图像处理 · 无需选择 AI 模型</small>}
     {tilePreviewOpen && kind === 'image-tile' && <ToolDialog title="无限平铺预览" fullScreen onClose={() => setTilePreviewOpen(false)}><div className="tile-preview-selector">{tileSelector()}{tileActionError && <p className="image-tool-error" role="alert">{tileActionError}</p>}</div><TileViewport image={tileSource} message={tileMessage} onDownload={tileSource && tileInputs.selected?.edgeId && onDownloadTileSource ? () => onDownloadTileSource({ edgeId: tileInputs.selected!.edgeId!, outputIndex: tileInputs.selected!.outputIndex }, tileScope) : undefined} /></ToolDialog>}
-    {open && <ToolDialog title={title} busy={presetBusy} fullScreen={kind === 'image-compare'} onClose={() => { setOpen(false); setCompareDraft(null); setPanoramaDraft(null) }}>{recipe?.kind === 'layer' ? <LayerEditor initial={recipe} images={images} allowDownload={allowPageDownload} onApply={(imageTransform) => onChange({ imageTransform })} onApplyWithImports={onApplyWithImports} onClose={() => setOpen(false)} /> : operation ? <RecipeEditor initial={recipe || defaultImageTransformRecipe(operation)} initialPreferences={data.settings?.imageCropEditor} images={images} initialOrder={collageOrder} collageInputs={collageInputs} collageScope={collageScope} onPresetBusyChange={setPresetBusy} onApply={(imageTransform, imageCropEditor, imageCollageInputOrder) => { const patch = { imageTransform, ...(imageCropEditor ? { imageCropEditor } : {}), ...(imageCollageInputOrder ? { imageCollageInputOrder } : {}) }; if (kind === 'image-tile') applyTileSettings(patch); else onChange(patch) }} onClose={() => setOpen(false)} /> : <div className="image-tool-large-preview">{kind === 'image-compare' && compareModes()}{preview(true)}</div>}</ToolDialog>}
+    {open && <ToolDialog title={title} busy={presetBusy} fullScreen={kind === 'image-compare'} onClose={() => { setOpen(false); setCompareDraft(null); setPanoramaDraft(null) }}>{recipe?.kind === 'layer' ? <CanvasErrorBoundary scope="overlay" label="图层编辑器" resetKey={open ? 'open' : 'closed'} onClose={() => setOpen(false)}><Suspense fallback={null}><LayerEditor initial={recipe} images={images} allowDownload={allowPageDownload} onApply={(imageTransform) => onChange({ imageTransform })} onApplyWithImports={onApplyWithImports} onClose={() => setOpen(false)} /></Suspense></CanvasErrorBoundary> : operation ? <RecipeEditor initial={recipe || defaultImageTransformRecipe(operation)} initialPreferences={data.settings?.imageCropEditor} images={images} initialOrder={collageOrder} collageInputs={collageInputs} collageScope={collageScope} onPresetBusyChange={setPresetBusy} onApply={(imageTransform, imageCropEditor, imageCollageInputOrder) => { const patch = { imageTransform, ...(imageCropEditor ? { imageCropEditor } : {}), ...(imageCollageInputOrder ? { imageCollageInputOrder } : {}) }; if (kind === 'image-tile') applyTileSettings(patch); else onChange(patch) }} onClose={() => setOpen(false)} /> : <div className="image-tool-large-preview">{kind === 'image-compare' && compareModes()}{preview(true)}</div>}</ToolDialog>}
   </section>
 }

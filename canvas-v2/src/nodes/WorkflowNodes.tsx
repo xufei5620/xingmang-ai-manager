@@ -25,7 +25,6 @@ import { ImageToolControls } from '../image-tools/ImageToolControls'
 import type { LayerPsdApplyInput } from '../image-tools/layer-psd-apply'
 import { isImageTransformNodeKind } from '../image-tools/recipe'
 import type { OutputImageSelection } from '../editor/output-image-nodes'
-import { resolveCanvasAssetDisplayUrl } from '../asset-display-url'
 import { createContext, memo, useContext, useEffect, useMemo, useState, type CSSProperties, type DragEvent, type ReactNode } from 'react'
 import { Handle, NodeResizer, NodeToolbar, Position, useConnection, useNodeConnections, type Connection, type Edge, type Node, type NodeProps } from '@xyflow/react'
 import '../theme/editor-nodes.css'
@@ -1033,7 +1032,7 @@ function NodeSettings({ id, data, kind, readOnly }: { id: string; data: Workflow
     const preview = data.result?.localUrl
     return (
       <div className="wf-drama-asset nodrag">
-        {preview ? <img className="wf-drama-thumb" src={resolveCanvasAssetDisplayUrl(preview)} alt="" /> : <div className="wf-drama-thumb is-empty">待定妆</div>}
+        {preview ? <SafeImage className="wf-drama-thumb" src={preview} alt="" fallbackLabel="待定妆" /> : <div className="wf-drama-thumb is-empty">待定妆</div>}
         <input className="wf-model" aria-label="名称" value={textSetting(data, 'name')} onChange={(event) => handlers.onSettingsChange(id, { name: event.target.value })} />
         <textarea className="wf-note" aria-label="外貌或形态" rows={3} value={textSetting(data, 'appearance')} placeholder={kind === 'drama-scene' ? '环境与色调' : kind === 'drama-prop' ? '形态命门' : '脸发服一句'} onChange={(event) => handlers.onSettingsChange(id, { appearance: event.target.value })} />
         <label className="wf-video-toggle">

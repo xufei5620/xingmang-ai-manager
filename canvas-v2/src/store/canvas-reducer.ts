@@ -43,6 +43,30 @@ export function reduceCanvasDocument(document: CanvasDocumentState, command: Can
       })
       return changed ? { ...document, nodes, revision: nextRevision(document) } : document
     }
+    case 'patch-node-data': {
+      // Shallow-clone only the target node (and newly dirtied descendants) instead
+      // of deep-cloning the entire graph on every keystroke in NodeSettings/PromptEditor.
+      if (!document.nodes.some((node) => node.id === command.nodeId)) return document
+      const dirtySet = command.dirtyNodeIds?.length ? new Set(command.dirtyNodeIds) : null
+      const clonedPatch = structuredClone(command.patch)
+      const nodes = document.nodes.map((node) => {
+        if (node.id === command.nodeId) {
+          return {
+            ...node,
+            data: {
+              ...node.data,
+              ...clonedPatch,
+              ...(dirtySet?.has(node.id) ? { dirty: true } : {}),
+            },
+          }
+        }
+        if (dirtySet?.has(node.id) && node.data.dirty !== true) {
+          return { ...node, data: { ...node.data, dirty: true } }
+        }
+        return node
+      })
+      return { ...document, nodes, revision: nextRevision(document) }
+    }
     case 'move-nodes': {
       let changed = false
       const nodes = document.nodes.map((node) => {

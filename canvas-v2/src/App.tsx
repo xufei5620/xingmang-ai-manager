@@ -9,7 +9,6 @@ import './components/project-collaboration.css'
 import { buildStoryboardWorkflow } from './storyboard/storyboard-workflow'
 import { collectWorkflowColorLutSources } from './lib/workflow-color-lut-resources'
 import { assertStoryboardNodeEditable, buildStoryboardNodeEdit, buildStoryboardPromptEdit } from './storyboard/storyboard-edit-application'
-import { StoryboardTaskDialog } from './components/StoryboardTaskDialog'
 import { storyboardTaskFromRoute, type StoryboardTaskDialogDraft, type StoryboardTaskReferenceDraft } from './components/storyboard-task-ui'
 import type { VideoProtocol } from './lib/video-request-protocol'
 import { parseNodeTileInput, parseTileInput, resolveTileInputSlots, type TileInputSelection } from './image-tools/tile-input'
@@ -17,17 +16,14 @@ import { defaultCommerceTask, parseNodeCommerceTask, type CommerceTask } from '.
 import { parseNodeImageReferenceOrder } from './commerce/image-reference-order'
 import { buildCommerceWorkflow } from './commerce/commerce-workflow'
 import { assertCommerceNodeEditable, buildCommerceCandidateComparison, buildCommerceNodeEdit } from './commerce/commerce-edit-application'
-import { CommerceTaskDialog } from './components/CommerceTaskDialog'
 import { commerceTaskKindFromRoute, commerceTaskRoles, type CommerceTaskDialogDraft, type CommerceTaskReferenceDraft } from './components/commerce-task-ui'
 import { defaultInteriorTask, parseNodeInteriorTask, type InteriorTask } from './interior/interior-task'
 import { buildInteriorWorkflow } from './interior/interior-workflow'
 import { assertInteriorNodeEditable, buildInteriorNodeEdit } from './interior/interior-edit-application'
-import { InteriorTaskDialog } from './components/InteriorTaskDialog'
 import { interiorTaskFromRoute, type InteriorTaskDialogDraft, type InteriorTaskSourceDraft } from './components/interior-task-ui'
 import { defaultExteriorTask, exteriorTaskRoles, exteriorTaskUsesAnalysis, parseNodeExteriorTask, type ExteriorTask } from './exterior/exterior-task'
 import { buildExteriorWorkflow } from './exterior/exterior-workflow'
 import { assertExteriorNodeEditable, buildExteriorNodeEdit } from './exterior/exterior-edit-application'
-import { ExteriorTaskDialog } from './components/ExteriorTaskDialog'
 import { exteriorTaskFromRoute, type ExteriorTaskDialogDraft, type ExteriorTaskReferenceDraft } from './components/exterior-task-ui'
 import { textImageInputModelSupported, validateTextImageInputConfiguration } from './runtime/text-image-input'
 import { tileEditorInputScope } from './image-tools/tile-preview-state'
@@ -37,8 +33,7 @@ import { assetBatchDragMime } from './components/asset-batch-selection'
 import { runCanvasAssetMutationBatch, type CanvasAssetMutationAction, type CanvasAssetMutationResult } from './components/asset-mutation-batch'
 import type { AssetCategoryDirectory, AssetCategoryInput, AssetCategoryResult, AssetCategoryUploadTarget } from './lib/asset-category-contract'
 import { assertAssetCategoryPageFilter } from './lib/asset-category-contract'
-import { AssetCategoryManagerDialog } from './components/AssetCategoryManagerDialog'
-import { AssetCategoryMoveDialog, type AssetCategoryMoveAsset } from './components/AssetCategoryMoveDialog'
+import type { AssetCategoryMoveAsset } from './components/AssetCategoryMoveDialog'
 import { useAssetCategoryRecovery } from './lib/asset-category-recovery-hook'
 import { useAssetMutationRecovery } from './lib/asset-mutation-recovery-hook'
 import { AssetMutationRecoveryPanel } from './components/asset-mutation-recovery-panel'
@@ -51,16 +46,12 @@ import { assertEditableVideoNode, buildVideoParameterPatch, inspectVideoNodePara
 import { assertCanvasVideoInputCardinality, inspectCanvasVideoInputs } from './video-tools/video-inputs'
 import { parseVideoReferenceOrder, videoReferenceIdentityKey, type VideoReferenceOrder } from './video-tools/video-reference-order'
 import { buildCanvasUpstreamReferences } from './components/upstream-references'
-import { CanvasTextEditor } from './text-tools/CanvasTextEditor'
-import { VideoFrameEditor } from './video-tools/VideoFrameEditor'
 import { assertFrameSequenceSource, buildFrameSequenceGraph, captureFrameSequenceSource, type FrameSequenceSnapshot } from './video-tools/frame-sequence'
 import type { FrameEditorMetadata } from './video-tools/frame-editor-state'
 import { assertFrameSelection, captureFrameSelection, type FrameSelectionSnapshot } from './editor/frame-selection-session'
 import { parseTextWebSearch, validateTextWebSearchConfiguration } from './runtime/text-web-search'
 import { assertTextDraft, assertTextSessionNode, downloadCanvasText, type CanvasTextSession } from './editor/text-session'
 import { buildOutputTextNode, inspectNodeTextOutput, textOutputPresetInput, type TextOutputSelection } from './editor/output-text-nodes'
-import { ImageMaskEditor } from './image-tools/ImageMaskEditor'
-import { ImageAnnotationEditor } from './image-tools/ImageAnnotationEditor'
 import { assertAnnotationTarget, downloadAnnotationPng, replaceAnnotatedImage } from './image-tools/annotation-workflow'
 import type { ImageLayerRecipe } from './image-tools/recipe'
 import type { CanvasImageAssetSummary, CanvasVideoAssetSummary } from './host'
@@ -73,11 +64,10 @@ import { parseVideoCandidateCount, type VideoCandidateCount } from './runtime/vi
 import { imageTransformRecipeForNode, isImageTransformNodeKind } from './image-tools/recipe'
 import { parseImageCollageInputOrder } from './image-tools/collage-input-order'
 import { analyzeBatchImageRelatedSources, batchImageRelatedConfig, batchImageRelatedCenter, buildBatchImageRelatedCommand, type BatchImageRelatedSource, type BatchImageRelatedTarget } from './editor/batch-image-related'
-import { BatchImageRelatedDialog } from './components/BatchImageRelatedDialog'
 import { buildLayerPsdGraph } from './image-tools/layer-psd-apply'
 import { assertLayerEditorScope, layerEditorScopeToken } from './image-tools/layer-editor-scope'
 import { collectGalleryCandidateAssetIds, currentNodeCandidates } from './runtime/current-batch-candidates'
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react'
+import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type SetStateAction } from 'react'
 import { AccountBalanceChip } from './components/AccountBalanceChip'
 import { parsePromptReferences, type PromptReference } from './library/prompt-references'
 import { applyCanvasPromptDraft } from './editor/prompt-draft'
@@ -116,7 +106,7 @@ import {
 } from './model'
 import type { TimelineStore } from './timeline/timeline-store'
 import { validateDirectorAppend } from './timeline/director-storyboard'
-import { CanvasTimelineDockHost, type PersistedTimelineSlice } from './components/timeline/CanvasTimelineDockHost'
+import type { PersistedTimelineSlice } from './components/timeline/CanvasTimelineDockHost'
 import { runWorkflow, type NodeInputs } from './engine/engine'
 import { createHostExecutors } from './engine/executors'
 import { hostBridge } from './host'
@@ -131,11 +121,8 @@ import { CanvasContextMenu, type CanvasContextMenuState } from './components/Can
 import { CanvasShortcutHelp } from './components/CanvasShortcutHelp'
 import { canvasContextNodeIds } from './editor/context-menu-scope'
 import { BrowserDraftRecovery } from './persistence/BrowserDraftRecovery'
-import { CanvasProjectImportDialog } from './components/ProjectImportDialog'
-import ProjectImportRecoveryDialog from './components/project-import-recovery-dialog'
 import { buildProjectImportPresentation, createProjectImportGuard, desktopImportedProjectName, desktopProjectImportBanner, projectImportAccountChanged, projectImportFailureMessage, type ProjectImportPreview, type ProjectImportProgress } from './lib/project-import-model'
 import { canvasHostKind } from './host-kind'
-import { CanvasProjectExportDialog } from './components/ProjectExportDialog'
 import { buildProjectExportPresentation, projectExportAccountChanged, projectExportFailureMessage } from './lib/project-export-model'
 import { createProjectExportGuard, type ProjectExportToken } from './lib/project-export-guard'
 import type { ProjectExportPreview, ProjectExportProgress, ProjectExportResult } from './lib/project-export-contract'
@@ -207,7 +194,7 @@ import { CanvasNodeRenameDialog } from './components/CanvasNodeRenameDialog'
 import { noCanvasSlots, type CanvasKernelSlots } from './slots'
 import { bindWorkshopEditProject, clearWorkshopEditTarget, readWorkshopEditTarget } from './components/workshop-save-model'
 import { builtinPromptWorkflowItem, promptPresetWorkflowItem } from './components/canvas-workshop-library'
-import { canvasKeyboardEventBlocked, canvasModalSelector, resolveCanvasShortcut } from './editor/shortcuts'
+import { canvasKeyboardEventBlocked, canvasModalSelector } from './editor/shortcuts'
 import { duplicateCanvasNodesForAltDrag } from './editor/alt-drag'
 import { builtinCanvasTemplates } from './templates/builtin-templates'
 import { instantiateTemplate, placeTemplateInstance } from './templates/instantiate-template'
@@ -250,7 +237,6 @@ import { canvasAgentApprovedContinuationOperationId, canvasAgentApprovedExecutio
 import { isTemplateImageAsset } from './components/template-asset-picker-model'
 import { isWorkshopLibraryAsset } from './components/workshop-media-picker-model'
 import { runProjectRenameTransaction } from './editor/project-rename-transaction'
-import { ProjectHistoryDialog } from './components/ProjectHistoryDialog'
 import { isDefiniteProjectHistoryRejection, runProjectHistoryRestore } from './editor/project-history-restore'
 import { assertProjectHistoryRecoveryStored, clearProjectHistoryRecovery, projectHistoryRecoveryEvent, projectHistoryRecoveryKey, readProjectHistoryRecovery, withProjectHistoryRecoveryLock, writeProjectHistoryRecovery, type ProjectHistoryRecoveryRecord } from './editor/project-history-recovery'
 import type { CanvasProjectRevisionDetail, CanvasProjectRestoreInput, CanvasProjectRestoreResult } from './lib/project-history-contract'
@@ -259,7 +245,6 @@ import { CanvasInspector, type CanvasInspectorNode, type CanvasInspectorTab } fr
 import { projectCanvasInspectorNodes } from './components/canvas-inspector-model'
 import { RunPreflight } from './components/RunPreflight'
 import { useCanvasRunQuote } from './components/run-quote'
-import { DramaParseConfirm } from './components/DramaParseConfirm'
 import type { DramaParseTables } from './library/drama-model'
 import type { DramaConfirmSelection } from './library/drama-layout'
 import { SelectionToolbar } from './components/SelectionToolbar'
@@ -277,10 +262,8 @@ import { buildCanvasClipboardTransfer, canvasClipboardCopiedHere, canvasClipboar
 import { maximumProjectContentBytes, maximumProjectEdges, maximumProjectNodes, utf8ByteLength } from './lib/canvas-limits'
 import { groupCanvasNodes, ungroupCanvasNode, validateParentGraph } from './editor/grouping'
 import { RunInspector } from './components/RunInspector'
-import { RunResultCollectionDialog } from './components/RunResultCollectionDialog'
 import type { CanvasRunSummaryQuery } from './lib/run-summary-contract'
 import { ProjectCenter } from './components/ProjectCenter'
-import { AccountAssetLibrary } from './components/AccountAssetLibrary'
 import { accountAssetLibraryInProjectNotice, accountAssetLibraryRequested, withoutAccountAssetLibraryRoute } from './components/account-asset-library-model'
 import { createBlankProjectCreation, readSavedBlankProjectDraft, writeSavedBlankProjectDraft, type BlankProjectCreationState } from './lib/blank-project-creation-model'
 import { CanvasCloseDialog } from './components/CanvasCloseDialog'
@@ -349,6 +332,31 @@ import { canvasAutosaveErrorMessage, canvasAutosaveGraphSignature, canvasAutosav
 import { canvasWorkflowSnapshotNeedsSave, inspectCanvasWorkflowSnapshot, type CanvasWorkflowSnapshot } from './persistence/workflow-snapshot'
 import { assertCanvasBrowserDraftStored, buildCanvasBrowserDraftWriterRotation, clearCanvasBrowserDraft, confirmRemoveCanvasBrowserDraft, createCanvasBrowserDraft, isSameCanvasBrowserDraftIdentity, listCanvasBrowserDrafts, selectCanvasBrowserDraft, writeCanvasBrowserDraft, type CanvasBrowserDraft, type CanvasBrowserDraftSelection } from './persistence/browser-draft'
 import { buildCanvasDraftConfirmation, canvasDraftConfirmationCurrent, confirmCanvasDraftActionRemoval, createCanvasDraftActionGuard, isSameCanvasDraftActionScope, reserveCanvasDraftRevision, resolveCanvasDraftProtectionAfterWriteFailure, type CanvasDraftActionScope, type CanvasDraftConfirmation } from './persistence/browser-draft-actions'
+import { CanvasErrorBoundary } from './components/CanvasErrorBoundary'
+import { capAssetCatalog } from './library/asset-catalog-lru'
+import { useCanvasGlobalHotkeys } from './hooks/useCanvasGlobalHotkeys'
+
+// Lazy-loaded heavy overlays and conditional modal wizards so startup parses
+// only the active canvas workspace.
+const CanvasTimelineDockHost = lazy(() => import('./components/timeline/CanvasTimelineDockHost').then((module) => ({ default: module.CanvasTimelineDockHost })))
+const VideoFrameEditor = lazy(() => import('./video-tools/VideoFrameEditor').then((module) => ({ default: module.VideoFrameEditor })))
+const CanvasTextEditor = lazy(() => import('./text-tools/CanvasTextEditor').then((module) => ({ default: module.CanvasTextEditor })))
+const ImageMaskEditor = lazy(() => import('./image-tools/ImageMaskEditor').then((module) => ({ default: module.ImageMaskEditor })))
+const ImageAnnotationEditor = lazy(() => import('./image-tools/ImageAnnotationEditor').then((module) => ({ default: module.ImageAnnotationEditor })))
+const CommerceTaskDialog = lazy(() => import('./components/CommerceTaskDialog').then((module) => ({ default: module.CommerceTaskDialog })))
+const InteriorTaskDialog = lazy(() => import('./components/InteriorTaskDialog').then((module) => ({ default: module.InteriorTaskDialog })))
+const ExteriorTaskDialog = lazy(() => import('./components/ExteriorTaskDialog').then((module) => ({ default: module.ExteriorTaskDialog })))
+const StoryboardTaskDialog = lazy(() => import('./components/StoryboardTaskDialog').then((module) => ({ default: module.StoryboardTaskDialog })))
+const BatchImageRelatedDialog = lazy(() => import('./components/BatchImageRelatedDialog').then((module) => ({ default: module.BatchImageRelatedDialog })))
+const RunResultCollectionDialog = lazy(() => import('./components/RunResultCollectionDialog').then((module) => ({ default: module.RunResultCollectionDialog })))
+const ProjectHistoryDialog = lazy(() => import('./components/ProjectHistoryDialog').then((module) => ({ default: module.ProjectHistoryDialog })))
+const CanvasProjectImportDialog = lazy(() => import('./components/ProjectImportDialog').then((module) => ({ default: module.CanvasProjectImportDialog })))
+const ProjectImportRecoveryDialog = lazy(() => import('./components/project-import-recovery-dialog'))
+const CanvasProjectExportDialog = lazy(() => import('./components/ProjectExportDialog').then((module) => ({ default: module.CanvasProjectExportDialog })))
+const AssetCategoryManagerDialog = lazy(() => import('./components/AssetCategoryManagerDialog').then((module) => ({ default: module.AssetCategoryManagerDialog })))
+const AssetCategoryMoveDialog = lazy(() => import('./components/AssetCategoryMoveDialog').then((module) => ({ default: module.AssetCategoryMoveDialog })))
+const AccountAssetLibrary = lazy(() => import('./components/AccountAssetLibrary').then((module) => ({ default: module.AccountAssetLibrary })))
+const DramaParseConfirm = lazy(() => import('./components/DramaParseConfirm').then((module) => ({ default: module.DramaParseConfirm })))
 
 // 画布装配层:@xyflow/react 的 Node/Edge 与领域模型互相映射,引擎与
 // 持久化只见领域模型。M0 执行走 mock 执行器(不出网);M1 把 executors
@@ -1399,7 +1407,13 @@ function CanvasWorkspace({
   const [assetTrayOpen, setAssetTrayOpen] = useState(false)
   const [assetsLoading, setAssetsLoading] = useState(false)
   const [assetPage, setAssetPage] = useState<CanvasAssetPage>(emptyCanvasAssetPage())
-  const [assetCatalog, setAssetCatalog] = useState<CanvasAssetSummary[]>([])
+  const [assetCatalog, setAssetCatalogState] = useState<CanvasAssetSummary[]>([])
+  const setAssetCatalog = useCallback((update: SetStateAction<CanvasAssetSummary[]>) => {
+    setAssetCatalogState((current) => {
+      const next = typeof update === 'function' ? update(current) : update
+      return capAssetCatalog(next, getGraphSnapshot().nodes)
+    })
+  }, [getGraphSnapshot])
   const imageAssetDimensions = useMemo(() => ({ ...(commerceDimensions.scope === layerEditorScope ? commerceDimensions.values : {}), ...Object.fromEntries(assetCatalog.flatMap((asset) => asset.mediaType === 'image' && !asset.deletedAt && Number.isSafeInteger(asset.width) && Number.isSafeInteger(asset.height) && asset.width! > 0 && asset.height! > 0 ? [[asset.assetId, { width: asset.width!, height: asset.height! }]] : [])) }), [assetCatalog, commerceDimensions, layerEditorScope])
   const { catalog: promptCatalog, snapshot: promptCatalogSnapshot } = useWorkspacePromptCatalog(() => hostBridge().listPromptPresets(), draftActionsEnabled)
   const userPromptPresets = promptCatalogSnapshot.items
@@ -1630,6 +1644,11 @@ function CanvasWorkspace({
   const [nodeSearchOpen, setNodeSearchOpen] = useState(false)
   const [edgeDropTargetId, setEdgeDropTargetId] = useState<string | null>(null)
   const [cutStroke, setCutStroke] = useState<readonly Point[]>([])
+  const edgeDropTargetIdRef = useRef<string | null>(null)
+  const updateEdgeDropTarget = useCallback((next: string | null) => {
+    edgeDropTargetIdRef.current = next
+    setEdgeDropTargetId(next)
+  }, [])
   const abortRef = useRef<AbortController | null>(null)
   const resumingTaskIdsRef = useRef<Set<string>>(new Set())
   const activeRunsRef = useRef(new Map<string, { graphRevision: string; projectId?: string; scope?: CanvasRunScope }>())
@@ -2779,12 +2798,12 @@ function CanvasWorkspace({
   // Declared this early because the node handler registration below lists it as
   // a dependency, and a dependency array is read while rendering.
   const deleteNodesBridging = useCallback((nodeIds: readonly string[]) => {
-    const bridges = bridgeEdgesForRemoval(edges, nodeIds).map((draft) => ({ id: nextNodeId(), ...draft }))
+    const bridges = bridgeEdgesForRemoval(graphRef.current.edges, nodeIds).map((draft) => ({ id: nextNodeId(), ...draft }))
     execute({ type: 'delete-elements', nodeIds: [...nodeIds], ...(bridges.length > 0 ? { bridges } : {}) })
     setBanner(bridges.length > 0
       ? `已删除 ${nodeIds.length} 个节点，并接通 ${bridges.length} 条连线`
       : `已删除 ${nodeIds.length} 个节点`)
-  }, [edges, execute])
+  }, [execute])
 
   const patchNodeData = useCallback((nodeId: string, patch: Partial<CanvasNode['data']>) => {
     setNodes((current) => current.map((node) => (
@@ -2806,7 +2825,13 @@ function CanvasWorkspace({
     }
     const updated = markNodeAndDescendantsDirty(currentNodes, currentEdges, nodeId, patch)
     graphRef.current = { nodes: updated, edges: currentEdges }
-    execute({ type: 'replace-nodes', nodes: updated.map(canvasNodeDocumentRecord), mergeKey: discrete ? undefined : `data:${nodeId}` })
+    execute({
+      type: 'patch-node-data',
+      nodeId,
+      patch: { ...patch, dirty: true },
+      dirtyNodeIds: [...dirty],
+      mergeKey: discrete ? undefined : `data:${nodeId}`,
+    })
     setDirtyNodeIds((current) => new Set([...current, ...dirty]))
   }, [execute])
 
@@ -2881,7 +2906,8 @@ function CanvasWorkspace({
       setBanner('正在保存工程或提交任务，请稍候再运行节点')
       return false
     }
-    const target = nodes.find((entry) => entry.id === nodeId)
+    const { nodes: currentNodes, edges: currentEdges } = getGraphSnapshot()
+    const target = currentNodes.find((entry) => entry.id === nodeId)
     if (!target) return false
     if (placeOutput && (!['image-collage', 'image-layer', 'image-crop', 'image-tile'].includes(target.type ?? '') || outputPlacementCoordinator.pending(nodeId))) return false
     if (target.data.status === 'running' || target.data.status === 'queued') {
@@ -2902,13 +2928,13 @@ function CanvasWorkspace({
       return false
     }
     try {
-      const graph = toCanvasRunGraph(nodes, edges, { image: imageGroup ?? '', video: videoGroup ?? '', videoProtocol, text: textGroup ?? '', imageModel: mediaGroups.imageModel, videoModel: mediaGroups.videoModel, textModel: mediaGroups.textModel }, nodeSourceCatalogRef.current)
+      const graph = toCanvasRunGraph(currentNodes, currentEdges, { image: imageGroup ?? '', video: videoGroup ?? '', videoProtocol, text: textGroup ?? '', imageModel: mediaGroups.imageModel, videoModel: mediaGroups.videoModel, textModel: mediaGroups.textModel }, nodeSourceCatalogRef.current)
       const scope: CanvasRunScope = { kind, nodeId }
       const preflight = buildCanvasRunPreflight({ capabilities: canvasCapabilities(), sourceCatalog: nodeSourceCatalogRef.current,
         imageAssetDimensions,
         graph,
         scope,
-        cachedNodeIds: cachedNodeIdsForPreflight(nodes, scope),
+        cachedNodeIds: cachedNodeIdsForPreflight(currentNodes, scope),
         imageGroup: imageGroup ?? undefined,
         videoGroup: videoGroup ?? undefined,
         videoProtocol,
@@ -2916,7 +2942,7 @@ function CanvasWorkspace({
         videoModels: mediaModelsRef.current.video,
         textGroup: textGroup ?? undefined,
         textModels: mediaModelsRef.current.text,
-        nodeBlockReasons: dramaPreflightBlockReasons(nodes, edges),
+        nodeBlockReasons: dramaPreflightBlockReasons(currentNodes, currentEdges),
       })
       if (rejectPendingMedia(preflight) || rejectUnavailableGroups(preflight)) return false
       setRunPreflight(preflight)
@@ -2931,7 +2957,7 @@ function CanvasWorkspace({
       setBanner(error instanceof Error ? error.message : String(error))
       return false
     }
-  }, [imageAssetDimensions, nodes, edges, imageGroup, videoGroup, videoProtocol, textGroup, mediaGroups.imageModel, mediaGroups.videoModel, mediaGroups.textModel, rejectPendingMedia, rejectUnavailableGroups, layerEditorScope, outputPlacementCoordinator])
+  }, [getGraphSnapshot, imageAssetDimensions, imageGroup, videoGroup, videoProtocol, textGroup, mediaGroups.imageModel, mediaGroups.videoModel, mediaGroups.textModel, rejectPendingMedia, rejectUnavailableGroups, layerEditorScope, outputPlacementCoordinator])
 
   // 浏览器预览保留轻量单节点执行；桌面端始终经主进程预检和运行服务。
   const rerunNode = useCallback(async (nodeId: string) => {
@@ -2941,12 +2967,13 @@ function CanvasWorkspace({
       return
     }
     if (running || resumingTaskIdsRef.current.size > 0) return
-    const target = nodes.find((entry) => entry.id === nodeId)
+    const { nodes: currentNodes, edges: currentEdges } = graphRef.current
+    const target = currentNodes.find((entry) => entry.id === nodeId)
     if (!target || target.disabled || target.type === 'unknown') return
     const inputs: NodeInputs = {}
-    for (const edge of edges) {
+    for (const edge of currentEdges) {
       if (edge.target !== nodeId) continue
-      const source = nodes.find((entry) => entry.id === edge.source)
+      const source = currentNodes.find((entry) => entry.id === edge.source)
       if (!source) continue
       if (rerunTextSourceKinds.has(source.type ?? '')) {
         inputs.text = inputs.text === undefined ? source.data.prompt : `${inputs.text}\n${source.data.prompt}`
@@ -2990,7 +3017,7 @@ function CanvasWorkspace({
       abortRef.current = null
       setRunning(false)
     }
-  }, [running, nodes, edges, patchNodeData, buildExecutors, requestNodeScopeRun])
+  }, [running, patchNodeData, buildExecutors, requestNodeScopeRun])
 
   const runFromNode = useCallback((nodeId: string) => {
     requestNodeScopeRun(nodeId, 'from-node')
@@ -3017,9 +3044,9 @@ function CanvasWorkspace({
   }, [])
 
   const showNodeAssetMenu = useCallback((nodeId: string) => {
-    const assetId = nodes.find((entry) => entry.id === nodeId)?.data.result?.assetId
+    const assetId = graphRef.current.nodes.find((entry) => entry.id === nodeId)?.data.result?.assetId
     if (assetId) showAssetMenu(assetId)
-  }, [nodes, showAssetMenu])
+  }, [showAssetMenu])
 
   const currentAssetLibraryScope = useCallback(() => JSON.stringify([layerEditorOwnerRef.current.ownerId, layerEditorOwnerRef.current.accountId, activeProjectIdRef.current, projectEpochRef.current]), [])
 
@@ -3034,7 +3061,10 @@ function CanvasWorkspace({
       setAssetPage(page)
       setAssetCatalog((current) => {
         const merged = new Map(current.map((asset) => [asset.assetId, asset]))
-        for (const asset of page.items) merged.set(asset.assetId, asset)
+        for (const asset of page.items) {
+          merged.delete(asset.assetId)
+          merged.set(asset.assetId, asset)
+        }
         return [...merged.values()]
       })
       setNodes((current) => applyCatalogClipDurationToNodes(current, page.items))
@@ -3215,7 +3245,7 @@ function CanvasWorkspace({
   }, [draftActionsEnabled, promptCatalog])
 
   const savePromptPreset = useCallback(async (nodeId: string) => {
-    const prompt = nodes.find((node) => node.id === nodeId)?.data.prompt
+    const prompt = graphRef.current.nodes.find((node) => node.id === nodeId)?.data.prompt
     if (!prompt?.trim()) return
     if (prompt.length > maximumPromptPresetLength) { setBanner(`提示词预设最多 ${maximumPromptPresetLength} 字，当前画布正文已保留，请缩短后再保存为预设。`); return }
     const firstLine = prompt.split(/\r?\n/, 1)[0].trim()
@@ -3223,7 +3253,7 @@ function CanvasWorkspace({
       await createPromptPreset({ name: firstLine.slice(0, 60) || '未命名提示词', prompt })
       setBanner('已保存到「创作库 / 提示词」')
     } catch (error) { setBanner(error instanceof Error ? error.message : String(error)) }
-  }, [nodes, createPromptPreset])
+  }, [createPromptPreset])
 
   const captureTextSession = useCallback((nodeId: string, selection: TextOutputSelection): CanvasTextSession => {
     if (!mediaPreparationMountedRef.current || !draftActionsEnabledRef.current || projectTransitionRef.current) throw new Error('工程正在切换，请稍后打开文字')
@@ -3865,7 +3895,7 @@ function CanvasWorkspace({
   // 打开工作流文件即可续查,不重新扣费提交任务)。
   const resumeTask = useCallback(async (nodeId: string) => {
     if (projectTransitionRef.current) return
-    const node = nodes.find((entry) => entry.id === nodeId)
+    const node = graphRef.current.nodes.find((entry) => entry.id === nodeId)
     const taskId = node?.data.result?.taskId
     if (!taskId || resumingTaskIdsRef.current.has(taskId)) return
     const projectEpoch = projectEpochRef.current
@@ -3902,7 +3932,7 @@ function CanvasWorkspace({
       resumingTaskIdsRef.current.delete(taskId)
       if (isCurrent()) setResumingTaskIds(new Set(resumingTaskIdsRef.current))
     }
-  }, [nodes, setNodes, refreshAssets, assetQuery])
+  }, [setNodes, refreshAssets])
 
   /**
    * 切换到某个候选。2026-08-20 起选择与采纳合并为一个动作：被选中的候选立刻
@@ -3910,13 +3940,14 @@ function CanvasWorkspace({
    */
   const useCandidate = useCallback((nodeId: string, candidate: string | WorkflowCandidateRef) => {
     const candidateId = typeof candidate === 'string' ? candidate : candidate.candidateId
-    const owner = nodes.find((node) => node.id === nodeId)
+    const { nodes: currentNodes, edges: currentEdges } = getGraphSnapshot()
+    const owner = currentNodes.find((node) => node.id === nodeId)
     if (owner?.type === 'video' || owner?.type === 'video-generate') {
       try {
         if (!draftActionsEnabledRef.current || projectTransitionRef.current || activeRunsRef.current.size || startingRunsRef.current || pendingRunProjectionIdsRef.current.size) {
           throw new Error('请等待当前运行或项目加载结束后再采用候选视频')
         }
-        assertEditableVideoNode(getGraphSnapshot().nodes, nodeId)
+        assertEditableVideoNode(currentNodes, nodeId)
       } catch (cause) {
         setBanner(cause instanceof Error ? cause.message : '暂时无法采用候选视频')
         return
@@ -3933,14 +3964,14 @@ function CanvasWorkspace({
       setBanner('这就是该节点当前的产物')
       return
     }
-    const restored = nodes.map((node) => node.id === nodeId ? { ...node, data: { ...node.data, candidates: currentNodeCandidates(node.id, node.type, node.data, assetCatalog) } } : node)
-    const updated = selectNodeCandidate(restored, edges, nodeId, target)
+    const restored = currentNodes.map((node) => node.id === nodeId ? { ...node, data: { ...node.data, candidates: currentNodeCandidates(node.id, node.type, node.data, assetCatalog) } } : node)
+    const updated = selectNodeCandidate(restored, currentEdges, nodeId, target)
     execute({ type: 'replace-nodes', nodes: updated.map(canvasNodeDocumentRecord) })
     setNodes(updated)
     const descendants = updated.filter((node) => node.id !== nodeId && node.data.dirty).map((node) => node.id)
     setDirtyNodeIds((current) => new Set([...current].filter((id) => id !== nodeId).concat(descendants)))
     setBanner('已切换节点产物；下游节点等待重新运行')
-  }, [nodes, edges, assetCatalog, execute, setNodes, getGraphSnapshot])
+  }, [assetCatalog, execute, setNodes, getGraphSnapshot])
 
   const bindAssetToNode = useCallback((nodeId: string, asset: CanvasAssetSummary) => {
     const current = documentController.getGraphSnapshot()
@@ -4227,7 +4258,7 @@ function CanvasWorkspace({
     try {
       if (isCurrent && !isCurrent()) return
       const projectEpoch = projectEpochRef.current
-      const target = nodes.find((node) => node.id === nodeId)
+      const target = getGraphSnapshot().nodes.find((node) => node.id === nodeId)
       if (!target) return
       const mediaType = target.type === 'video-input' ? 'video' : target.type === 'audio-input' ? 'audio' : 'image'
       const completed = await completeCanvasMediaImport(hostBridge().pickAsset({ mediaType }), projectEpoch, () => isCurrent && !isCurrent() ? -1 : projectEpochRef.current, (asset) => {
@@ -4239,7 +4270,7 @@ function CanvasWorkspace({
     } catch (error) {
       if (!isCurrent || isCurrent()) setBanner(error instanceof Error ? error.message : String(error))
     }
-  }, [nodes, bindAssetToNode, refreshAssets, assetQuery])
+  }, [getGraphSnapshot, bindAssetToNode, refreshAssets])
 
   const pickAssetForTemplate = useCallback(async (): Promise<CanvasAssetSummary | null> => {
     const asset = await hostBridge().pickAsset({ mediaType: 'image' })
@@ -4268,7 +4299,7 @@ function CanvasWorkspace({
   const importAssetForNode = useCallback(async (nodeId: string, file: File) => {
     try {
       const projectEpoch = projectEpochRef.current
-      const target = nodes.find((node) => node.id === nodeId)
+      const target = getGraphSnapshot().nodes.find((node) => node.id === nodeId)
       if (!target) return
       const mediaType = target.type === 'video-input' ? 'video' : target.type === 'audio-input' ? 'audio' : 'image'
       const completed = await completeCanvasMediaImport(hostBridge().importAssetFile(file, { mediaType }), projectEpoch, () => projectEpochRef.current, (asset) => {
@@ -4279,7 +4310,7 @@ function CanvasWorkspace({
     } catch (error) {
       setBanner(error instanceof Error ? error.message : String(error))
     }
-  }, [nodes, bindAssetToNode, refreshAssets, assetQuery])
+  }, [getGraphSnapshot, bindAssetToNode, refreshAssets])
 
   const importAssetToCanvas = useCallback(async (file: File, position: XYPosition) => {
     const scope = captureAssetImportScope()
@@ -4651,6 +4682,11 @@ function CanvasWorkspace({
     finally { commerceCompareBusyRef.current = false }
   }, [assertCommerceCurrent, currentWorkshopSetupScope, getGraphSnapshot, assetCatalog, execute, reactFlow])
 
+  const nodeRunHandlersRef = useRef({ rerunNode, runFromNode, requestNodeScopeRun })
+  useLayoutEffect(() => {
+    nodeRunHandlersRef.current = { rerunNode, runFromNode, requestNodeScopeRun }
+  }, [rerunNode, runFromNode, requestNodeScopeRun])
+
   useEffect(() => {
     registerNodeChangeHandlers(withoutUnavailableNodeEntries({
       onEditStoryboardTask: (nodeId, scope) => { void openStoryboardEdit(nodeId, scope) },
@@ -4710,8 +4746,12 @@ function CanvasWorkspace({
         // A note never runs and has no ports, so editing it leaves nothing waiting for a rerun.
         if (viewerOnly || builtinNodeRegistry.resolve(node.type ?? 'unknown')?.executable === false) {
           // Viewing an existing image must not invalidate results or dirty downstream AI nodes.
-          const updated = current.nodes.map((entry) => entry.id === nodeId ? { ...entry, data: { ...entry.data, settings: { ...entry.data.settings, ...patch } } } : entry)
-          execute({ type: 'replace-nodes', nodes: updated.map(canvasNodeDocumentRecord) })
+          execute({
+            type: 'patch-node-data',
+            nodeId,
+            patch: { settings: { ...node.data.settings, ...patch } },
+            ...(viewerOnly ? {} : { mergeKey: `data:${nodeId}` }),
+          })
           graphRef.current = getGraphSnapshot()
           return
         }
@@ -4719,7 +4759,7 @@ function CanvasWorkspace({
         // An editor's Apply action is one transaction, even beside a recent keystroke.
         markDirtyFrom(nodeId, { settings: { ...node?.data.settings, ...patch } }, Object.hasOwn(patch, 'imageTransform') || Object.hasOwn(patch, 'imageEditMask'))
         if (staleAppearance) {
-          setNodes((current) => markDownstreamShotsStale(current, edges, nodeId) as typeof current)
+          setNodes((current) => markDownstreamShotsStale(current, graphRef.current.edges, nodeId) as typeof current)
         }
       },
       onAnnotateImage: (nodeId) => {
@@ -4774,7 +4814,8 @@ function CanvasWorkspace({
         setBanner(applied.importedCount ? `已应用图层并接入 ${applied.importedCount} 张图片素材，可一步撤销` : '已应用图层；撤销掉的导入图层未接入画布')
       },
       onDramaAction: (nodeId, action) => {
-        const node = nodes.find((entry) => entry.id === nodeId)
+        const { nodes: currentNodes, edges: currentEdges } = graphRef.current
+        const node = currentNodes.find((entry) => entry.id === nodeId)
         if (!node) return
         if (action === 'toggle-lock') {
           const locked = node.data.settings?.locked !== true
@@ -4782,7 +4823,7 @@ function CanvasWorkspace({
           return
         }
         if (action === 'compile-sheet' && isDramaAssetNodeType(node.type)) {
-          const bible = nodes.find((entry) => entry.type === 'drama-bible')
+          const bible = currentNodes.find((entry) => entry.type === 'drama-bible')
           const asset = readDramaAsset(node.data.settings, dramaAssetKindForType(node.type), node.data.prompt)
           const sheetPrompt = compileAssetSheetPrompt(asset, bible ? readDramaBible(bible.data.settings, bible.data.prompt) : undefined)
           markDirtyFrom(nodeId, { prompt: sheetPrompt, settings: { ...dramaAssetSettings({ ...asset, sheetPrompt }), locked: asset.locked === true } })
@@ -4808,8 +4849,8 @@ function CanvasWorkspace({
           return
         }
         if (action === 'compile-shot' && node.type === 'drama-shot') {
-          const compiled = compileConnectedShotPrompt(nodes, edges, node)
-          const resolved = resolveDramaShotGate(nodes, edges, node.id)
+          const compiled = compileConnectedShotPrompt(currentNodes, currentEdges, node)
+          const resolved = resolveDramaShotGate(currentNodes, currentEdges, node.id)
           markDirtyFrom(nodeId, {
             prompt: compiled,
             settings: {
@@ -4820,10 +4861,10 @@ function CanvasWorkspace({
       },
       onTextAction: textNodeAction,
       onSavePromptPreset: (nodeId) => void savePromptPreset(nodeId),
-      onRunToNode: (nodeId) => void rerunNode(nodeId),
+      onRunToNode: (nodeId) => void nodeRunHandlersRef.current.rerunNode(nodeId),
       onPlaceOutput: placeNodeOutput,
-      onProcessAndPlaceOutput: (nodeId) => { requestNodeScopeRun(nodeId, 'to-node', true) },
-      onRunFromNode: runFromNode,
+      onProcessAndPlaceOutput: (nodeId) => { nodeRunHandlersRef.current.requestNodeScopeRun(nodeId, 'to-node', true) },
+      onRunFromNode: (nodeId) => nodeRunHandlersRef.current.runFromNode(nodeId),
       onDeleteNode: (nodeId) => deleteNodesBridging([nodeId]),
       onDownloadAsset: (nodeId) => void downloadNodeAsset(nodeId),
       onShowAssetMenu: showNodeAssetMenu,
@@ -4877,11 +4918,11 @@ function CanvasWorkspace({
         })
       },
       isPortCompatible: (connection) => isValidWorkflowConnection(connection, {
-        nodeKindOf: (id) => (nodes.find((entry) => entry.id === id)?.type as NodeKind | undefined) ?? null,
-        edges,
+        nodeKindOf: (id) => (graphRef.current.nodes.find((entry) => entry.id === id)?.type as NodeKind | undefined) ?? null,
+        edges: graphRef.current.edges,
       }),
     }, hostEntryPoints))
-  }, [nodes, edges, execute, getGraphSnapshot, running, refreshAssets, assetQuery, applyPromptDraft, markDirtyFrom, retryImageDownload, savePromptPreset, textNodeAction, rerunNode, runFromNode, deleteNodesBridging, downloadNodeAsset, showNodeAssetMenu, showAssetMenu, resumeTask, useCandidate, assetPage.items, bindAssetToNode, pickAssetForNode, importAssetForNode, changeTileSettings, downloadTileSource, placeNodeOutput, placeVideoCandidate, requestNodeScopeRun, openFrameSelection, changeNodeModelSource, changeVideoParameters, changeVideoCandidateCount, changeVideoReferenceOrder, removeVideoReference, openCommerceEdit, openInteriorEdit, openExteriorEdit, openStoryboardEdit, compareCommerceCandidates, hostEntryPoints.imageAnnotation, hostEntryPoints.videoFrames])
+  }, [execute, getGraphSnapshot, running, refreshAssets, applyPromptDraft, markDirtyFrom, retryImageDownload, savePromptPreset, textNodeAction, deleteNodesBridging, downloadNodeAsset, showNodeAssetMenu, showAssetMenu, resumeTask, useCandidate, assetPage.items, bindAssetToNode, pickAssetForNode, importAssetForNode, changeTileSettings, downloadTileSource, placeNodeOutput, placeVideoCandidate, openFrameSelection, changeNodeModelSource, changeVideoParameters, changeVideoCandidateCount, changeVideoReferenceOrder, removeVideoReference, openCommerceEdit, openInteriorEdit, openExteriorEdit, openStoryboardEdit, compareCommerceCandidates, hostEntryPoints.imageAnnotation, hostEntryPoints.videoFrames])
 
   const createNode = (type: string, position?: XYPosition, config: Record<string, unknown> = {}): CanvasNode | null => {
     const kind = type as NodeKind
@@ -5368,18 +5409,19 @@ function CanvasWorkspace({
   // raw pointer one and the highlight agrees with where the node will land.
   const onCanvasNodeDrag = useCallback((_event: MouseEvent | TouchEvent, node: CanvasNode, draggedNodes: CanvasNode[]) => {
     if (draggedNodes.length > 1 || altDragSessionRef.current) {
-      if (edgeDropTargetId) setEdgeDropTargetId(null)
+      if (edgeDropTargetIdRef.current) updateEdgeDropTarget(null)
       return
     }
     const live = reactFlow.getNodes().find((entry) => entry.id === node.id) ?? node
     const target = findEdgeDropTarget(snapBoxOfCanvasNode(live), edgeEndpoints())
-    setEdgeDropTargetId(target?.id ?? null)
-  }, [edgeDropTargetId, edgeEndpoints, reactFlow])
+    const nextId = target?.id ?? null
+    if (edgeDropTargetIdRef.current !== nextId) updateEdgeDropTarget(nextId)
+  }, [edgeEndpoints, reactFlow, updateEdgeDropTarget])
 
   const onCanvasNodeDragStop = useCallback((_event: MouseEvent | TouchEvent, node: CanvasNode, draggedNodes: CanvasNode[]) => {
     setSnapGuides([])
-    const dropTargetId = edgeDropTargetId
-    setEdgeDropTargetId(null)
+    const dropTargetId = edgeDropTargetIdRef.current
+    updateEdgeDropTarget(null)
     if (dropTargetId && draggedNodes.length <= 1 && !altDragSessionRef.current) {
       spliceNodeOntoEdge(node.id, dropTargetId)
     }
@@ -5420,7 +5462,7 @@ function CanvasWorkspace({
     setBanner(session.preserveInputConnections
       ? `已复制 ${duplicated.nodes.length} 个节点并保留输入连接`
       : `已复制 ${duplicated.nodes.length} 个节点`)
-  }, [edges, execute, nodes, reactFlow, setNodes])
+  }, [edges, execute, nodes, reactFlow, setNodes, spliceNodeOntoEdge, updateEdgeDropTarget])
 
   const arrangeNodes = useCallback((mode: CanvasArrangeMode) => {
     if (!nodes.length || projectTransitionRef.current) return
@@ -6291,7 +6333,12 @@ function CanvasWorkspace({
       return Boolean(currentClipboardScope() && !runPreflight && !closeBusyRef.current && !draftActionBusy && canvasClipboardEventAllowed(event, canvasModalOpen()))
     }
     function onCopy(event: ClipboardEvent) {
-      if (!available(event) || window.getSelection()?.isCollapsed === false) return
+      const selection = window.getSelection?.()
+      const hasTextSelection = Boolean(selection && (
+        selection.isCollapsed === false
+        || (selection.isCollapsed !== true && typeof selection.toString === 'function' && selection.toString !== Object.prototype.toString && selection.toString().length > 0)
+      ))
+      if ((window.xingmangCanvasHost && !activeProjectIdRef.current) || !available(event) || hasTextSelection) return
       void copySelection(event)
     }
     function onPaste(event: ClipboardEvent) {
@@ -8539,22 +8586,23 @@ function CanvasWorkspace({
     finally { projectImportGuard.current.finish(token); if (projectImportGuard.current.current(token) && !pendingProjectImportRef.current) { projectTransitionRef.current = false; setProjectTransition(false) } }
   }
 
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (runPreflight || closeBusyRef.current || projectTransitionRef.current || draftRecoveryPendingRef.current || draftActionBusy) return
-      const shortcut = resolveCanvasShortcut(event, { modalOpen: canvasModalOpen() })
-      if (!shortcut) return
-      if (!projectCanEditRef.current && !['save', 'copy', 'find-node', 'select-all', 'toggle-overview', 'toggle-assets'].includes(shortcut)) { event.preventDefault(); return }
-      if (shortcut === 'undo') { event.preventDefault(); undo() }
-      else if (shortcut === 'redo') { event.preventDefault(); redo() }
-      else if (shortcut === 'save') { event.preventDefault(); void save() }
-      else if (shortcut === 'open') { event.preventDefault(); void load() }
-      else if (shortcut === 'run') { event.preventDefault(); void run() }
-      else if (shortcut === 'layout') { event.preventDefault(); autoLayout() }
-      else if (shortcut === 'toggle-assets') { event.preventDefault(); toggleAssetTray() }
-      else if (shortcut === 'toggle-overview') { event.preventDefault(); toggleCanvasOverview() }
-      else if (shortcut === 'quick-insert') {
-        event.preventDefault()
+  const canvasWorkspaceActive = !(window.xingmangCanvasHost && !activeProject)
+  useCanvasGlobalHotkeys({
+    active: canvasWorkspaceActive,
+    blocked: Boolean(runPreflight || draftActionBusy),
+    isBusy: () => Boolean(closeBusyRef.current || projectTransitionRef.current || draftRecoveryPendingRef.current),
+    canEdit: () => projectCanEditRef.current,
+    isModalOpen: canvasModalOpen,
+    actions: {
+      undo,
+      redo,
+      save: () => { void save() },
+      load: () => { void load() },
+      run: () => { void run() },
+      autoLayout,
+      toggleAssetTray,
+      toggleCanvasOverview,
+      toggleQuickInsert: () => {
         if (quickInsert) {
           setQuickInsert(null)
           return
@@ -8570,33 +8618,32 @@ function CanvasWorkspace({
           anchor: { x: Math.max(12, Math.min(bounds.width - 372, client.x - bounds.left - 180)), y: Math.max(12, Math.min(bounds.height - 430, client.y - bounds.top - 70)) },
           flowPosition: reactFlow.screenToFlowPosition(client),
         })
-      }
-      // Native copy/paste events provide synchronous clipboard access under the
-      // keyboard gesture. Preventing keydown would suppress those events.
-      else if (shortcut === 'copy' || shortcut === 'paste') return
-      else if (shortcut === 'duplicate') { event.preventDefault(); duplicateNodes(nodes.filter((node) => node.selected).map((node) => node.id)) }
-      else if (shortcut === 'group') { event.preventDefault(); groupSelection() }
-      else if (shortcut === 'ungroup') { event.preventDefault(); ungroupSelection() }
-      else if (shortcut === 'find-node') {
-        event.preventDefault()
+      },
+      duplicateSelected: () => {
+        const current = getGraphSnapshot()
+        duplicateNodes(current.nodes.filter((node) => node.selected).map((node) => node.id))
+      },
+      groupSelection,
+      ungroupSelection,
+      openNodeSearch: () => {
         setQuickInsert(null)
         setMoreActionsOpen(false)
         setRunMenuOpen(false)
         setMediaConfigOpen(false)
         setNodeSearchOpen(true)
-      }
-      else if (shortcut === 'select-all') {
-        event.preventDefault()
+      },
+      selectAll: () => {
         setNodes((current) => current.map((node) => ({ ...node, selected: true })))
-      } else if (shortcut === 'delete') {
-        const selectedNodes = nodes.filter((node) => node.selected).map((node) => node.id)
-        const selectedEdges = edges.filter((edge) => edge.selected).map((edge) => edge.id)
-        if (!selectedNodes.length && !selectedEdges.length) return
-        event.preventDefault()
+      },
+      deleteSelected: () => {
+        const current = getGraphSnapshot()
+        const selectedNodes = current.nodes.filter((node) => node.selected).map((node) => node.id)
+        const selectedEdges = current.edges.filter((edge) => edge.selected).map((edge) => edge.id)
+        if (!selectedNodes.length && !selectedEdges.length) return false
         // Only bridge when nodes alone are removed. Deleting an edge on purpose
         // must not be undone by a bridge that puts an equivalent one back.
         const bridges = selectedEdges.length === 0
-          ? bridgeEdgesForRemoval(edges, selectedNodes).map((draft) => ({ id: nextNodeId(), ...draft }))
+          ? bridgeEdgesForRemoval(current.edges, selectedNodes).map((draft) => ({ id: nextNodeId(), ...draft }))
           : []
         execute({
           type: 'delete-elements',
@@ -8604,19 +8651,19 @@ function CanvasWorkspace({
           edgeIds: selectedEdges,
           ...(bridges.length > 0 ? { bridges } : {}),
         })
-      }
-    }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [undo, redo, save, load, run, autoLayout, toggleAssetTray, toggleCanvasOverview, duplicateNodes, groupSelection, ungroupSelection, nodes, edges, execute, setNodes, quickInsert, reactFlow, runPreflight, draftActionBusy])
+        return true
+      },
+    },
+  })
 
   const serverBacked = Boolean(window.xingmangCanvasHost)
-  const visiblePendingMediaKinds = [...new Set([...pendingMediaKinds, ...currentPendingMediaKinds()])]
-  let activeRunHasPendingMedia = false
-  // Only a source still being read can make this true, and the preflight walks
-  // the whole graph on every render, drag frames included (#1368 item 5).
   const runPendingMediaKinds = currentPendingMediaKinds()
-  if (serverBacked && !activeRunOption.disabled && runPendingMediaKinds.length > 0) {
+  const runPendingMediaKindsKey = runPendingMediaKinds.join(',')
+  const visiblePendingMediaKinds = [...new Set([...pendingMediaKinds, ...runPendingMediaKinds])]
+  // Only a source still being read can make this true, and the preflight walks
+  // the whole graph; memoize so drag frames and unrelated renders skip it (#1368 item 5).
+  const activeRunHasPendingMedia = useMemo(() => {
+    if (!serverBacked || activeRunOption.disabled || runPendingMediaKindsKey.length === 0) return false
     try {
       const scope = currentRunScope()
       const preflight = buildCanvasRunPreflight({ capabilities: canvasCapabilities(), sourceCatalog: nodeSourceCatalogRef.current,
@@ -8626,9 +8673,33 @@ function CanvasWorkspace({
         imageModels: mediaModelsRef.current.image, videoModels: mediaModelsRef.current.video, textModels: mediaModelsRef.current.text,
         nodeBlockReasons: dramaPreflightBlockReasons(nodes, edges),
       })
-      activeRunHasPendingMedia = pendingCanvasMediaRunKinds(preflight, runPendingMediaKinds, mediaGroupsRef.current).length > 0
-    } catch { /* The normal run preflight presents graph validation errors. */ }
-  }
+      return pendingCanvasMediaRunKinds(
+        preflight,
+        runPendingMediaKindsKey.split(',') as MediaCapabilityKind[],
+        mediaGroups,
+      ).length > 0
+    } catch {
+      /* The normal run preflight presents graph validation errors. */
+      return false
+    }
+  }, [
+    serverBacked,
+    activeRunOption.disabled,
+    runPendingMediaKindsKey,
+    currentRunScope,
+    nodes,
+    edges,
+    imageAssetDimensions,
+    imageGroup,
+    videoGroup,
+    videoProtocol,
+    textGroup,
+    mediaGroups,
+    imageModels,
+    videoModels,
+    textModels,
+    nodeSourceCatalog,
+  ])
   const mediaConnectionLabel = projectAccessState?.denied ? '项目权限已撤销；已停止来源读取' : projectAccessState?.access?.canRun === false
     ? `${projectAccessState.access.canEdit ? '协作编辑' : '协作查看'}；生成由项目所有者运行`
     : visiblePendingMediaKinds.length > 0
@@ -9122,7 +9193,7 @@ function CanvasWorkspace({
 
   if (window.xingmangCanvasHost && !activeProject) {
     return (
-      <>{closeDialog}{templateDialog}{commerceDialog}{interiorDialog}{exteriorDialog}{storyboardDialog}{workshopDialog}{templateRecoveryDialog}{projectImportRecoveryDialog}{accountAssetLibraryDialog}
+      <>{closeDialog}{templateDialog}<Suspense fallback={null}>{commerceDialog}{interiorDialog}{exteriorDialog}{storyboardDialog}{workshopDialog}{templateRecoveryDialog}{projectImportRecoveryDialog}{accountAssetLibraryDialog}</Suspense>
       {WorkshopCreationRecoveryNotice && <WorkshopCreationRecoveryNotice key={`creation:${layerEditorScope}`} scopeKey={layerEditorScope} active={() => agentMountedRef.current && draftActionsEnabledRef.current && currentWorkshopSetupScope() === layerEditorScope} onSaved={(item) => setBanner(item.deletedAt ? `已核对原保存：「${item.name}」目前在回收站，请到我的工坊恢复。` : `已核对原保存：「${item.name}」当前为 v${item.version}，不会另建一份。`)} />}
       <ProjectCenter
         projects={projects}
@@ -9159,13 +9230,15 @@ function CanvasWorkspace({
   return (
     <div className="canvas-app" ref={(element) => { element?.toggleAttribute('inert', projectTransition || projectImportRecoveryEpoch !== null || historyCurrent || (draftRecovery !== null && draftDialogCurrent) || draftActionBusy || draftLocalActionBusy) }} aria-busy={projectTransition || draftActionBusy || draftLocalActionBusy || undefined}>
       {closeDialog}
-      {historyDialog}
-      {recoveryDialog}
-      {projectImportDialog}
-      {projectImportRecoveryDialog}
-      {projectExportDialog}
-      {assetCategoryDialogElement}
-      {templateRecoveryDialog}
+      <Suspense fallback={null}>
+        {historyDialog}
+        {recoveryDialog}
+        {projectImportDialog}
+        {projectImportRecoveryDialog}
+        {projectExportDialog}
+        {assetCategoryDialogElement}
+        {templateRecoveryDialog}
+      </Suspense>
       <header className="canvas-toolbar canvas-toolbar-editor">
         <div className="canvas-brand">
           <button type="button" className="canvas-project-back" title={pendingRunProjectionIdsRef.current.size > 0 ? '运行结果尚未回填，请刷新运行历史后再返回' : running || startingRuns > 0 || resumingTaskIds.size > 0 ? '任务结束后可返回项目中心' : '保存并返回项目中心'} aria-label="返回项目中心" disabled={running || startingRuns > 0 || pendingRunProjectionIdsRef.current.size > 0 || projectTransition || resumingTaskIds.size > 0 || projectLoading} onClick={() => void returnToProjectCenter()}><FolderOpen size={15} /></button>
@@ -9673,11 +9746,13 @@ function CanvasWorkspace({
           </section>}
         </div>}
         {templateDialog}
-        {commerceDialog}
-        {interiorDialog}
-        {exteriorDialog}
-        {storyboardDialog}
-        {batchImageRelated && batchImageRelated.scope === layerEditorScope && draftActionsEnabled && <BatchImageRelatedDialog sources={batchImageRelated.sources} error={batchImageRelatedError} onConfirm={confirmBatchImageRelated} onClose={() => { batchImageRelatedRef.current = null; setBatchImageRelated(null); setBatchImageRelatedError(undefined) }} />}
+        <Suspense fallback={null}>
+          {commerceDialog}
+          {interiorDialog}
+          {exteriorDialog}
+          {storyboardDialog}
+          {batchImageRelated && batchImageRelated.scope === layerEditorScope && draftActionsEnabled && <BatchImageRelatedDialog sources={batchImageRelated.sources} error={batchImageRelatedError} onConfirm={confirmBatchImageRelated} onClose={() => { batchImageRelatedRef.current = null; setBatchImageRelated(null); setBatchImageRelatedError(undefined) }} />}
+        </Suspense>
         {projectCanEdit && workshopSelection && workshopSelection.scopeKey === layerEditorScope && SaveCanvasWorkshopDialog && <SaveCanvasWorkshopDialog key={workshopSelection.scopeKey} workflow={workshopSelection.workflow} scopeKey={workshopSelection.scopeKey} initialTargetId={workshopSelection.targetId} isCurrent={() => agentMountedRef.current && draftActionsEnabledRef.current && projectCanEditRef.current && !projectTransitionRef.current && currentWorkshopSetupScope() === workshopSelection.scopeKey} onClose={() => setWorkshopSelection(null)} onSaved={(item) => { setWorkshopSelection(null); setBanner(`已保存「${item.name}」到我的创意工坊`) }} onUpdated={(receipt) => { setWorkshopSelection(null); setBanner(`工坊配置已提交为 v${receipt.committedVersion}；已插入画布、社区发布和已有分享保持独立。`) }} />}
         {workshopDialog}
         {workshopAssetPicker && workshopAssetPicker.scopeKey === layerEditorScope && WorkshopAssetPickerDialog && <WorkshopAssetPickerDialog key={`${layerEditorScope}:${workshopAssetPicker.nodeId}:${workshopAssetPicker.mediaType}`} label={workshopAssetPicker.title} mediaType={workshopAssetPicker.mediaType} scopeKey={layerEditorScope} fallbackPage={assetPage} onListAssets={listAssetsForTemplate} officialAccess={officialAssetAccess} onChoose={chooseWorkshopAsset} onClose={closeWorkshopAssetPicker} onAcquired={() => void refreshAssets()} />}
@@ -9837,51 +9912,55 @@ function CanvasWorkspace({
       )}
       </div>
       {canvasCapabilities().features.timelineDock && (
-        <CanvasTimelineDockHost
-          projectKey={layerEditorScope}
-          exportController={timelineExportRef}
-          exportBlocked={Boolean(closePhase || projectTransition || !projectCanEdit || !draftActionsEnabled || draftRecovery || saveConflict)}
-          isProjectCurrent={() => Boolean(activeProject && activeProjectIdRef.current === activeProject.id
-            && projectEpochRef.current === currentDraftProjectEpoch && draftActionsEnabledRef.current && projectCanEditRef.current
-            && layerEditorOwnerRef.current.accountId === (creationOwnerId ?? null) && layerEditorOwnerRef.current.ownerId === (draftOwnerId ?? null)
-            && !closeBusyRef.current && !projectTransitionRef.current && !draftRecoveryPendingRef.current && !saveConflictRef.current)}
-          persisted={timelinePersisted}
-          hydrationRevision={timelineHydrationRevision}
-          nodes={nodes}
-          selectedNodeIds={selectedNodeIds}
-          imageModel={mediaGroups.imageModel}
-          videoModel={mediaGroups.videoModel}
-          onPersistedChange={handleTimelinePersistedChange}
-          onLocateNode={locateNode}
-          edgeIds={edges.map((edge) => edge.id)}
-          onAppendDirectorGraph={(directorNodes, directorEdges, next, store) => {
-            if (!projectCanEditRef.current || projectTransitionRef.current || closeBusyRef.current || collaborationRef.current?.needsOperationSave()) {
-              throw new Error('当前工程暂时不能添加分镜')
-            }
-            const graph = getGraphSnapshot()
-            validateDirectorAppend({ ...workflowSnapshot(), nodes: graph.nodes.map(toWorkflowNode), edges: graph.edges.map(toWorkflowEdge) }, directorNodes, directorEdges, next)
-            const navigation = execute({
-              type: 'add-nodes',
-              nodes: directorNodes.map((entry) => canvasNodeDocumentRecord(toCanvasNode(entry))),
-              edges: directorEdges,
-            }, { insertionViewport: reactFlow.getViewport() })
-            if (!navigation) throw new Error('当前工程无法添加分镜')
-            directorTimelineRef.current = store
-            focusInsertedNodes(navigation, directorNodes.map((entry) => entry.id))
-            return navigation
-          }}
-          onLinkedHistory={(direction, token) => {
-            // Pair only the very same insertion. Never undo an unrelated graph edit.
-            if (pendingInsertion(direction) !== token) return false
-            if (direction === 'undo') undo()
-            else redo()
-            return true
-          }}
-          onBanner={setBanner}
-        />
+        <CanvasErrorBoundary scope="overlay" label="时间轴" resetKey={`${layerEditorScope}:${timelineHydrationRevision}`}>
+          <Suspense fallback={null}>
+            <CanvasTimelineDockHost
+              projectKey={layerEditorScope}
+              exportController={timelineExportRef}
+              exportBlocked={Boolean(closePhase || projectTransition || !projectCanEdit || !draftActionsEnabled || draftRecovery || saveConflict)}
+              isProjectCurrent={() => Boolean(activeProject && activeProjectIdRef.current === activeProject.id
+                && projectEpochRef.current === currentDraftProjectEpoch && draftActionsEnabledRef.current && projectCanEditRef.current
+                && layerEditorOwnerRef.current.accountId === (creationOwnerId ?? null) && layerEditorOwnerRef.current.ownerId === (draftOwnerId ?? null)
+                && !closeBusyRef.current && !projectTransitionRef.current && !draftRecoveryPendingRef.current && !saveConflictRef.current)}
+              persisted={timelinePersisted}
+              hydrationRevision={timelineHydrationRevision}
+              nodes={nodes}
+              selectedNodeIds={selectedNodeIds}
+              imageModel={mediaGroups.imageModel}
+              videoModel={mediaGroups.videoModel}
+              onPersistedChange={handleTimelinePersistedChange}
+              onLocateNode={locateNode}
+              edgeIds={edges.map((edge) => edge.id)}
+              onAppendDirectorGraph={(directorNodes, directorEdges, next, store) => {
+                if (!projectCanEditRef.current || projectTransitionRef.current || closeBusyRef.current || collaborationRef.current?.needsOperationSave()) {
+                  throw new Error('当前工程暂时不能添加分镜')
+                }
+                const graph = getGraphSnapshot()
+                validateDirectorAppend({ ...workflowSnapshot(), nodes: graph.nodes.map(toWorkflowNode), edges: graph.edges.map(toWorkflowEdge) }, directorNodes, directorEdges, next)
+                const navigation = execute({
+                  type: 'add-nodes',
+                  nodes: directorNodes.map((entry) => canvasNodeDocumentRecord(toCanvasNode(entry))),
+                  edges: directorEdges,
+                }, { insertionViewport: reactFlow.getViewport() })
+                if (!navigation) throw new Error('当前工程无法添加分镜')
+                directorTimelineRef.current = store
+                focusInsertedNodes(navigation, directorNodes.map((entry) => entry.id))
+                return navigation
+              }}
+              onLinkedHistory={(direction, token) => {
+                // Pair only the very same insertion. Never undo an unrelated graph edit.
+                if (pendingInsertion(direction) !== token) return false
+                if (direction === 'undo') undo()
+                else redo()
+                return true
+              }}
+              onBanner={setBanner}
+            />
+          </Suspense>
+        </CanvasErrorBoundary>
       )}
       <ModelSuggestions />
-      {runResultCollectionSession && runResultCollectionSession.runtimeScope === layerEditorScope && projectCanRun && <RunResultCollectionDialog
+      {runResultCollectionSession && runResultCollectionSession.runtimeScope === layerEditorScope && projectCanRun && <Suspense fallback={null}><RunResultCollectionDialog
         key={runResultCollectionSession.runtimeScope}
         scope={runResultCollectionSession.scope}
         runtimeScope={runResultCollectionSession.runtimeScope}
@@ -9893,10 +9972,10 @@ function CanvasWorkspace({
         onDownloadMany={(ids) => applyRunResultCollection(runResultCollectionSession, 'download', ids)}
         onPreviewAsset={(asset) => { assertRunResultCollectionCurrent(runResultCollectionSession); setPreviewAsset({ ...asset }) }}
         onClose={() => closeRunResultCollection(runResultCollectionSession)}
-      />}
-      {frameSequenceSession && frameSequenceSession.scope === layerEditorScope && projectCanEdit && <VideoFrameEditor key={`sequence:${frameSequenceSession.scope}:${frameSequenceSession.snapshot.sourceNodeId}:${frameSequenceSession.asset.assetId}`} asset={frameSequenceSession.asset} initialTimestampSeconds={0} title="创建视频分镜" loadVideo={loadFrameSequenceVideo} onApply={async () => { throw new Error('请通过创建分镜按钮保存序列') }} onApplySequence={applyFrameSequence} onClose={() => { frameSequenceSessionRef.current = null; setFrameSequenceSession(null) }} />}
-      {frameSession && frameSession.scope === layerEditorScope && draftActionsEnabled && <VideoFrameEditor key={`${frameSession.scope}:${frameSession.snapshot.nodeId}:${frameSession.asset.assetId}`} asset={frameSession.asset} initialTimestampSeconds={frameSession.snapshot.timestampSeconds} loadVideo={loadFrameVideo} onApply={applyFrameSelection} onClose={() => { frameSessionRef.current = null; setFrameSession(null) }} />}
-      {textSession && textSession.scope === layerEditorScope && draftActionsEnabled && <CanvasTextEditor
+      /></Suspense>}
+      {frameSequenceSession && frameSequenceSession.scope === layerEditorScope && projectCanEdit && <CanvasErrorBoundary scope="overlay" label="视频帧编辑器" resetKey={`sequence:${frameSequenceSession.scope}:${frameSequenceSession.snapshot.sourceNodeId}:${frameSequenceSession.asset.assetId}`} onClose={() => { frameSequenceSessionRef.current = null; setFrameSequenceSession(null) }}><Suspense fallback={null}><VideoFrameEditor key={`sequence:${frameSequenceSession.scope}:${frameSequenceSession.snapshot.sourceNodeId}:${frameSequenceSession.asset.assetId}`} asset={frameSequenceSession.asset} initialTimestampSeconds={0} title="创建视频分镜" loadVideo={loadFrameSequenceVideo} onApply={async () => { throw new Error('请通过创建分镜按钮保存序列') }} onApplySequence={applyFrameSequence} onClose={() => { frameSequenceSessionRef.current = null; setFrameSequenceSession(null) }} /></Suspense></CanvasErrorBoundary>}
+      {frameSession && frameSession.scope === layerEditorScope && draftActionsEnabled && <CanvasErrorBoundary scope="overlay" label="视频帧编辑器" resetKey={`${frameSession.scope}:${frameSession.snapshot.nodeId}:${frameSession.asset.assetId}`} onClose={() => { frameSessionRef.current = null; setFrameSession(null) }}><Suspense fallback={null}><VideoFrameEditor key={`${frameSession.scope}:${frameSession.snapshot.nodeId}:${frameSession.asset.assetId}`} asset={frameSession.asset} initialTimestampSeconds={frameSession.snapshot.timestampSeconds} loadVideo={loadFrameVideo} onApply={applyFrameSelection} onClose={() => { frameSessionRef.current = null; setFrameSession(null) }} /></Suspense></CanvasErrorBoundary>}
+      {textSession && textSession.scope === layerEditorScope && draftActionsEnabled && <CanvasErrorBoundary scope="overlay" label="文本编辑器" resetKey={textSession.id} onClose={() => setTextSession(null)}><Suspense fallback={null}><CanvasTextEditor
         key={textSession.id} title={textSession.title} value={textSession.value} readOnly={textSession.selection === 'result'} maxLength={100_000} notice={textSession.notice}
         onSave={textSession.selection === 'input' ? (text, signal) => performTextAction(textSession, 'save', text, signal) : undefined}
         onCopy={(text, signal) => performTextAction(textSession, 'copy', text, signal)}
@@ -9906,32 +9985,34 @@ function CanvasWorkspace({
         createTextDisabledReason={running ? '请等待当前运行结束' : undefined}
         savePresetDisabledReason={running ? '请等待当前运行结束' : undefined}
         onClose={() => setTextSession(null)}
-      />}
-      {annotationSession && annotationSession.scope === layerEditorScope && draftActionsEnabled && <ImageAnnotationEditor key={`${annotationSession.scope}:${annotationSession.nodeId}:${annotationSession.asset.assetId}`} asset={annotationSession.asset} onSave={(recipe, mode, signal) => saveImageAnnotation(recipe, mode, signal)} onDownload={hostEntryPoints.pageDownload ? (recipe, signal) => saveImageAnnotation(recipe, 'download', signal) : undefined} onClose={() => { annotationSessionRef.current = null; setAnnotationSession(null) }} />}
-      {imageMaskSession && imageMaskSession.scope === layerEditorScope && draftActionsEnabled && <ImageMaskEditor key={`${imageMaskSession.scope}:${imageMaskSession.nodeId}:${imageMaskSession.source.asset.assetId}`} asset={imageMaskSession.source.asset} initial={imageMaskSession.initial} saveLabel={imageMaskSession.from === 'output' ? '创建 AI 局部修改节点' : '保存 AI 局部修改蒙版'} onApply={applyImageMask} onSaveAsset={hostEntryPoints.maskAssetSave ? saveImageMaskAsset : undefined} allowDownload={hostEntryPoints.pageDownload} allowLinkedAsset allowReplaceAsset={imageMaskSession.from === 'output'} onClose={() => { imageMaskSessionRef.current = null; setImageMaskSession(null) }} />}
+      /></Suspense></CanvasErrorBoundary>}
+      {annotationSession && annotationSession.scope === layerEditorScope && draftActionsEnabled && <CanvasErrorBoundary scope="overlay" label="图片标注编辑器" resetKey={`${annotationSession.scope}:${annotationSession.nodeId}:${annotationSession.asset.assetId}`} onClose={() => { annotationSessionRef.current = null; setAnnotationSession(null) }}><Suspense fallback={null}><ImageAnnotationEditor key={`${annotationSession.scope}:${annotationSession.nodeId}:${annotationSession.asset.assetId}`} asset={annotationSession.asset} onSave={(recipe, mode, signal) => saveImageAnnotation(recipe, mode, signal)} onDownload={hostEntryPoints.pageDownload ? (recipe, signal) => saveImageAnnotation(recipe, 'download', signal) : undefined} onClose={() => { annotationSessionRef.current = null; setAnnotationSession(null) }} /></Suspense></CanvasErrorBoundary>}
+      {imageMaskSession && imageMaskSession.scope === layerEditorScope && draftActionsEnabled && <CanvasErrorBoundary scope="overlay" label="蒙版编辑器" resetKey={`${imageMaskSession.scope}:${imageMaskSession.nodeId}:${imageMaskSession.source.asset.assetId}`} onClose={() => { imageMaskSessionRef.current = null; setImageMaskSession(null) }}><Suspense fallback={null}><ImageMaskEditor key={`${imageMaskSession.scope}:${imageMaskSession.nodeId}:${imageMaskSession.source.asset.assetId}`} asset={imageMaskSession.source.asset} initial={imageMaskSession.initial} saveLabel={imageMaskSession.from === 'output' ? '创建 AI 局部修改节点' : '保存 AI 局部修改蒙版'} onApply={applyImageMask} onSaveAsset={hostEntryPoints.maskAssetSave ? saveImageMaskAsset : undefined} allowDownload={hostEntryPoints.pageDownload} allowLinkedAsset allowReplaceAsset={imageMaskSession.from === 'output'} onClose={() => { imageMaskSessionRef.current = null; setImageMaskSession(null) }} /></Suspense></CanvasErrorBoundary>}
       <MediaLightbox
         asset={previewAsset}
         onClose={() => setPreviewAsset(null)}
         onAssetMenu={showAssetMenu}
       />
       {dramaParseConfirm && (
-        <DramaParseConfirm
-          tables={dramaParseConfirm.tables}
-          onCancel={() => setDramaParseConfirm(null)}
-          onConfirm={(selection: DramaConfirmSelection) => {
-            const bible = nodes.find((entry) => entry.type === 'drama-bible')
-            const laid = buildDramaNodesFromTables(dramaParseConfirm.tables, {
-              createId: nextNodeId,
-              origin: { x: 80, y: 80 },
-              includeBible: !bible,
-              bibleId: bible?.id,
-              selection,
-            })
-            execute({ type: 'add-nodes', nodes: laid.nodes, edges: laid.edges })
-            setDramaParseConfirm(null)
-            setBanner('已落成资产与分镜，未创建出图节点')
-          }}
-        />
+        <Suspense fallback={null}>
+          <DramaParseConfirm
+            tables={dramaParseConfirm.tables}
+            onCancel={() => setDramaParseConfirm(null)}
+            onConfirm={(selection: DramaConfirmSelection) => {
+              const bible = nodes.find((entry) => entry.type === 'drama-bible')
+              const laid = buildDramaNodesFromTables(dramaParseConfirm.tables, {
+                createId: nextNodeId,
+                origin: { x: 80, y: 80 },
+                includeBible: !bible,
+                bibleId: bible?.id,
+                selection,
+              })
+              execute({ type: 'add-nodes', nodes: laid.nodes, edges: laid.edges })
+              setDramaParseConfirm(null)
+              setBanner('已落成资产与分镜，未创建出图节点')
+            }}
+          />
+        </Suspense>
       )}
       {runPreflight && (
         <RunPreflight

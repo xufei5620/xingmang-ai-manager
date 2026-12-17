@@ -56,11 +56,13 @@ describe('edges handed to React Flow', () => {
   })
 })
 
-// 同一条：运行按钮旁边那次预检只为看「有没有还在读的生成来源」，没有在读的就不必每帧把整张图走一遍。
+// 同一条：运行按钮旁边那次预检只为看「有没有还在读的生成来源」，没有在读的就不必每帧把整张图走一遍，
+// 并且包在 useMemo 里，拖动和无关界面重画也不反复同步跑预检。
 describe('the idle run preflight', () => {
-  it('runs only while a generation source is still being read', () => {
+  it('runs only while a generation source is still being read and is memoized', () => {
     const app = readFileSync(new URL('../App.tsx', import.meta.url), 'utf8')
-    expect(app).toContain('if (serverBacked && !activeRunOption.disabled && runPendingMediaKinds.length > 0) {')
-    expect(app).toContain('activeRunHasPendingMedia = pendingCanvasMediaRunKinds(preflight, runPendingMediaKinds, mediaGroupsRef.current).length > 0')
+    expect(app).toContain('const activeRunHasPendingMedia = useMemo(() => {')
+    expect(app).toContain('if (!serverBacked || activeRunOption.disabled || runPendingMediaKindsKey.length === 0) return false')
+    expect(app).toContain('return pendingCanvasMediaRunKinds(')
   })
 })
