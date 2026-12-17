@@ -1,0 +1,89 @@
+# 临时：用谷歌眼下最新的 Antigravity（命令行 agy、桌面端）核 0.2.27 的接法和中文还管不管用，核完就删。
+# 只连本机假网关，不碰中转，不读 secret（docs/COLLABORATION.md「一次性探测工作流」）。
+name: tmp-agy-latest-probe
+
+on:
+  push:
+    branches: [claude/project-thread-keq81q]
+    paths:
+      - '.probe/**'
+      - '.github/workflows/tmp-agy-latest-probe.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  cli-and-packages:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+      - name: Install dependencies without scripts
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Bundle the probe from this branch's sources
+        run: npx esbuild .probe/agy-latest-cli.ts --bundle --platform=node --format=cjs --external:electron --external:original-fs --outfile=.probe/cli.cjs
+      - name: Download the newest agy
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/agy" && cd "$RUNNER_TEMP/agy"
+          curl -sSf -o manifest.json "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json"
+          node -e "const m=require('./manifest.json');console.log('agy manifest', m.version, m.url)"
+          url=$(node -e "process.stdout.write(require('./manifest.json').url)")
+          sha=$(node -e "process.stdout.write(require('./manifest.json').sha512.toLowerCase())")
+          curl -sSfL -o artifact "$url"
+          got=$(sha512sum artifact | cut -d' ' -f1)
+          [ "$got" = "$sha" ] || { echo "sha512 mismatch"; exit 1; }
+          case "$url" in
+            *.tar.gz) tar -xzf artifact; f=$(ls | grep -v -E '^(artifact|manifest.json)$' | head -1); mv "$f" agy ;;
+            *) mv artifact agy ;;
+          esac
+          chmod +x agy
+      - name: agy against the fake gateway with the 0.2.27 settings file
+        timeout-minutes: 12
+        run: node .probe/cli.cjs "$RUNNER_TEMP/agy/agy"
+      - name: Look inside agy
+        run: |
+          python3 -I .probe/scan-strings.py "$RUNNER_TEMP/agy" agy
+          strings -n 6 "$RUNNER_TEMP/agy/agy" | grep -o -E '.{0,60}(admin_settings|"tiers"|flashLite|GOOGLE_GEMINI_BASE_URL|modelProvider|config/config\.json|\.antigravity/settings).{0,60}' | sort -u | head -40 || true
+          strings -n 6 "$RUNNER_TEMP/agy/agy" | grep -o -E 'json:"[A-Za-z_]*(tier|Tier|displayName|wireProtocol|customHeaders|defaultModel|flashLite)[A-Za-z_]*(,omitempty)?"' | sort | uniq -c | head -40 || true
+      - name: Look inside the newest desktop app (Mac x64 zip, only unpacked and searched)
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/desk" && cd "$RUNNER_TEMP/desk"
+          curl -sSf -o feed.yml "https://antigravity-hub-auto-updater-974169037036.us-central1.run.app/manifest/latest-x64-mac.yml"
+          grep -v sha512 feed.yml
+          url=$(grep -o -E 'https://storage\.googleapis\.com/antigravity-public/antigravity-hub/[^ "]+' feed.yml | head -1)
+          curl -sSfL -o app.zip "$url"
+          mkdir app && cd app && unzip -q ../app.zip
+          plist=$(find . -maxdepth 3 -path '*Contents/Info.plist' | head -1)
+          grep -A1 CFBundleShortVersionString "$plist"
+          echo '--- locale folders and language files'
+          find . -iname '*.lproj' -maxdepth 5 | head -20
+          find . \( -iname '*zh*' -o -iname '*nls*' -o -iname '*i18n*' -o -iname '*locale*' \) -not -path '*/locales/*.pak' | head -40
+          cd ..
+          python3 -I "$GITHUB_WORKSPACE/.probe/scan-strings.py" app desktop
+          ls=$(find app -type f -iname 'language_server*' | head -1)
+          echo "language server: $ls"
+          if [ -n "$ls" ]; then
+            strings -n 6 "$ls" | grep -o -E '.{0,60}(admin_settings|"tiers"|flashLite|displayLanguage|config/config\.json|\.antigravity/settings).{0,60}' | sort -u | head -40 || true
+            strings -n 6 "$ls" | grep -o -E '[A-Za-z0-9._-]*(flash-image|pro-image|banana)[A-Za-z0-9._-]*' | sort | uniq -c | sort -rn | head -20 || true
+          fi
+
+  desktop-windows:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+      - name: Install dependencies without scripts
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Bundle the probe from this branch's sources
+        run: npx esbuild .probe/agy-latest-desktop.ts --bundle --platform=node --format=cjs --external:electron --external:original-fs --outfile=.probe/desktop.cjs
+      - name: Install the newest desktop app, open it like Xingmang, look at it
+        timeout-minutes: 25
+        run: node .probe/desktop.cjs
