@@ -170,24 +170,14 @@ function codexReader(items = [codexSummary()], writable = true): CodexSessionRea
       operationJournalPath: 'C:/operations.jsonl',
       permanentDeleteAllowed: false as const,
     })),
-    list: vi.fn(async (query = {}) => {
-      const pageSize = query.pageSize ?? 20
-      const page = query.page ?? 1
-      return {
-        items: items.slice((page - 1) * pageSize, page * pageSize),
-        total: items.length,
-        page,
-        pageSize,
-        pages: items.length === 0 ? 0 : Math.ceil(items.length / pageSize),
-        stats: { total: items.length, active: items.length, archived: 0, projects: 1, tokensUsed: 20 },
-        schema: {
-          kind: 'codex-threads' as const,
-          readable: true,
-          mutationsAllowed: writable,
-          reason: 'Codex SQLite ready',
-          columns: ['id', 'rollout_path'],
-        },
-      }
+    findById: vi.fn(async (id: string) => {
+      const item = items.find((row) => row.id === id)
+      if (!item) throw new Error('未找到这条记录')
+      return { id, cwd: item.cwd }
+    }),
+    listMetadata: vi.fn(async () => items.map(({ rolloutAvailable: _, ...row }) => row)),
+    availableRollouts: vi.fn(async (ids: readonly string[]) => {
+      return new Set(items.filter((item) => item.rolloutAvailable && ids.includes(item.id)).map((item) => item.id))
     }),
     detail: vi.fn(async (sessionId: string) => ({
       session: items.find((item) => item.id === sessionId) ?? codexSummary(sessionId),
@@ -307,6 +297,21 @@ describe('annotateWorkspaceExistence', () => {
 })
 
 describe('ProviderSessionsService.resolveWorkspace', () => {
+  it('looks up just the requested Codex row for opening a folder and resuming, even with a large history', async () => {
+    const id = '019a0000-0000-7000-8000-000000000001'
+    const codex = {
+      ...codexReader([...Array.from({ length: 1_000 }, (_, i) => codexSummary(String(i))), codexSummary(id)]),
+      findById: vi.fn(async (nativeId: string) => ({ id: nativeId, cwd: 'C:/fresh' })),
+    }
+    const sessions = service(fixture(), codex)
+    await expect(sessions.resolveWorkspace(`codex:${id}`)).resolves.toBe('C:/fresh')
+    await expect(sessions.resolveResumeTarget(`codex:${id}`)).resolves.toEqual({ workspace: 'C:/fresh', sessionId: id })
+    expect(codex.findById.mock.calls).toEqual([[id], [id]])
+    expect(codex.listMetadata).not.toHaveBeenCalled()
+    expect(codex.availableRollouts).not.toHaveBeenCalled()
+    expect(codex.detail).not.toHaveBeenCalled()
+  })
+
   it('gives each provider the folder its record was made in, without reading the transcript', async () => {
     const data = fixture()
     seedExternalSessions(data)
@@ -364,6 +369,28 @@ describe('ProviderSessionsService.resolveResumeTarget', () => {
     return Object.fromEntries(page.items.map((item) => [item.cwd, item.id]))
   }
 
+  it('shows, copies and exports the resumable Claude id, with the earlier id still searchable', async () => {
+    const data = fixture()
+    seedResumable(data)
+    const sessions = service(data)
+    const first = await sessions.list({ provider: 'claude' })
+    const record = first.items.find((item) => item.cwd === 'C:/claude')!
+    expect(record.nativeId).toBe(claudeUuid)
+    expect(first.items.find((item) => item.cwd === 'C:/claude-b')?.nativeId).toBe(claudeUuid.replace('6b1f', '7c2e'))
+    for (const search of [claudeUuid.toUpperCase(), olderClaudeUuid]) {
+      const page = await sessions.list({ provider: 'claude', search, reuseRecentScan: true })
+      expect(page.items.map((item) => item.id)).toEqual([record.id])
+      expect(page.items[0].nativeId).toBe(claudeUuid)
+    }
+    expect((await sessions.detail(record.id)).session.nativeId).toBe(claudeUuid)
+    expect((await sessions.resolveResumeTarget(record.id)).sessionId).toBe(claudeUuid)
+    const exported = await sessions.exportMarkdown(record.id, data.root)
+    expect(path.basename(exported.outputPath)).toContain(claudeUuid.slice(0, 8))
+    const markdown = fs.readFileSync(exported.outputPath, 'utf8')
+    expect(markdown).toContain(`会话 ID：\`${claudeUuid}\``)
+    expect(markdown).not.toContain(olderClaudeUuid)
+  })
+
   it('gives the folder and the id each tool resumes by, taking the Claude Code file name first', async () => {
     const data = fixture()
     seedResumable(data)
@@ -398,6 +425,148 @@ describe('ProviderSessionsService.resolveResumeTarget', () => {
 })
 
 describe('ProviderSessionsService', () => {
+  it('checks Codex transcripts only after filtering and pagination, and reloads their availability', async () => {
+    const rows = Array.from({ length: 1_030 }, (_, i) => ({ ...codexSummary(`row-${i}`), updatedAt: 10_000 - i }))
+    const codex = {
+      ...codexReader(rows),
+      availableRollouts: vi.fn(async (ids: readonly string[]) => new Set(ids.filter((id) => id !== 'row-23'))),
+    }
+    const sessions = service(fixture(), codex)
+    const first = await sessions.list({ provider: 'codex', page: 2, pageSize: 20 })
+    expect(first).toMatchObject({ page: 2, total: 1_030, pages: 52, stats: { byProvider: { codex: 1_030 } } })
+    expect(codex.availableRollouts.mock.calls.map(([ids]) => ids)).toEqual([rows.slice(20, 40).map((row) => row.id)])
+    expect(first.items.filter((item) => !item.detailAvailable).map((item) => item.nativeId)).toEqual(['row-23'])
+    const filtered = await sessions.list({ provider: 'codex', search: 'row-1029', page: 7, reuseRecentScan: true })
+    expect(filtered).toMatchObject({ page: 1, total: 1, items: [{ nativeId: 'row-1029', detailAvailable: true }] })
+    expect(codex.availableRollouts.mock.calls[1][0]).toEqual(['row-1029'])
+    expect(codex.listMetadata).toHaveBeenCalledTimes(1)
+    codex.availableRollouts.mockImplementationOnce(async (ids) => new Set(ids))
+    const refreshed = await sessions.list({ provider: 'codex', search: 'row-23', pageSize: 1 })
+    expect(refreshed.items[0]).toMatchObject({ nativeId: 'row-23', detailAvailable: true })
+    expect(codex.listMetadata).toHaveBeenCalledTimes(2)
+    expect(codex.findById).not.toHaveBeenCalled()
+    expect(codex.detail).not.toHaveBeenCalled()
+  })
+
+  it('searches the latest hundred available transcripts without losing one to a missing rollout', async () => {
+    const rows = Array.from({ length: 500 }, (_, i) => ({ ...codexSummary(String(i)), updatedAt: 10_000 - i }))
+    const codex = {
+      ...codexReader(rows),
+      availableRollouts: vi.fn(async (ids: readonly string[]) => new Set(ids.filter((id) => id !== '0'))),
+      contentMatches: vi.fn(async (id: string) => id === '100' || id === '101'),
+    }
+    const page = await service(fixture(), codex).list({ provider: 'codex', search: 'needle', searchContent: true })
+    expect(page.items.map((item) => item.nativeId)).toEqual(['100'])
+    expect(page.items[0].detailAvailable).toBe(true)
+    expect(codex.contentMatches).toHaveBeenCalledTimes(100)
+    expect(codex.availableRollouts.mock.calls.flatMap(([ids]) => ids)).toEqual(rows.slice(0, 101).map((item) => item.id))
+  })
+
+  it('isolates an unreadable Codex database from the other tools and retries it on the next list', async () => {
+    const data = fixture()
+    seedExternalSessions(data)
+    const codex = codexReader()
+    const ready = codex.capabilities()
+    vi.mocked(codex.capabilities).mockClear().mockImplementation(() => { throw new Error('数据库正忙') })
+    const sessions = service(data, codex)
+    for (const provider of ['claude', 'grok'] as const) {
+      const page = await sessions.list({ provider })
+      expect(page.items.map((item) => item.provider)).toEqual([provider])
+      expect(page.capabilities.codex.readFailed).toBeFalsy()
+    }
+    expect(codex.capabilities).not.toHaveBeenCalled()
+    const partial = await sessions.list()
+    expect(partial.items.map((item) => item.provider).sort()).toEqual(['claude', 'grok'])
+    expect(partial.capabilities.codex).toMatchObject({
+      readFailed: true, readable: false, readonly: true,
+      operations: { list: false, detail: false, exportMarkdown: false, archive: false, restore: false, delete: false },
+    })
+    expect((await sessions.capabilities()).codex.readFailed).toBe(true)
+    vi.mocked(codex.capabilities).mockReturnValue(ready)
+    const recovered = await sessions.list({ reuseRecentScan: true })
+    expect(recovered.stats.byProvider).toMatchObject({ claude: 1, grok: 1, codex: 1 })
+    expect(recovered.capabilities.codex.readFailed).toBeFalsy()
+  })
+
+  it('batches a long run of missing rollouts near the end of the search budget', async () => {
+    const rows = Array.from({ length: 1_000 }, (_, i) => ({ ...codexSummary(String(i)), updatedAt: 10_000 - i }))
+    const codex = {
+      ...codexReader(rows),
+      availableRollouts: vi.fn(async (ids: readonly string[]) => new Set(ids.filter((id) => Number(id) < 99 || id === '999'))),
+      contentMatches: vi.fn(async (id: string) => id === '999'),
+    }
+    const page = await service(fixture(), codex).list({ provider: 'codex', search: 'needle', searchContent: true })
+    expect(page.items.map((item) => item.nativeId)).toEqual(['999'])
+    expect(codex.contentMatches).toHaveBeenCalledTimes(100)
+    expect(codex.availableRollouts.mock.calls.length).toBeLessThan(20)
+  })
+
+  it('distinguishes blocked Codex rollouts from absent ones without hiding unaffected records', async () => {
+    const codex = codexReader([codexSummary('ok'), codexSummary('denied'), codexSummary('gone')])
+    vi.mocked(codex.availableRollouts).mockImplementationOnce(async (_ids, onReadFailure) => {
+      onReadFailure?.('denied')
+      return new Set(['ok'])
+    })
+    const sessions = service(fixture(), codex)
+    const partial = await sessions.list({ provider: 'codex' })
+    expect(partial.capabilities.codex.readFailed).toBe(true)
+    expect(partial.items.find((item) => item.nativeId === 'denied')).toMatchObject({
+      detailAvailable: false, detailReadFailed: true,
+    })
+    const gone = partial.items.find((item) => item.nativeId === 'gone')
+    expect(gone?.detailAvailable).toBe(false)
+    expect(gone?.detailReadFailed).toBeFalsy()
+    expect(partial.items.find((item) => item.nativeId === 'ok')?.detailAvailable).toBe(true)
+    const next = await sessions.list({ provider: 'codex', reuseRecentScan: true })
+    expect(next.capabilities.codex.readFailed).toBeFalsy()
+    expect(next.items.find((item) => item.nativeId === 'denied')?.detailAvailable).toBe(true)
+  })
+
+  it('keeps metadata and treats unavailable status checks as retryable when the Codex database becomes busy', async () => {
+    const codex = codexReader()
+    vi.mocked(codex.availableRollouts).mockRejectedValueOnce(new Error('数据库忙'))
+    const sessions = service(fixture(), codex)
+    const page = await sessions.list({ provider: 'codex' })
+    expect(page.items).toMatchObject([{ detailAvailable: false, detailReadFailed: true }])
+    expect(page.capabilities.codex.readFailed).toBe(true)
+    const recovered = await sessions.list({ provider: 'codex', reuseRecentScan: true })
+    expect(recovered.items[0].detailAvailable).toBe(true)
+    expect(recovered.capabilities.codex.readFailed).toBeFalsy()
+  })
+
+  it('retries failed content reads even when reusing the same listing and preserves other hits', async () => {
+    const data = fixture()
+    seedExternalSessions(data)
+    const codex = {
+      ...codexReader(),
+      contentMatches: vi.fn(async () => true).mockRejectedValueOnce(new Error('文件被占用')),
+    }
+    const sessions = service(data, codex)
+    const query = { search: '已完成', searchContent: true, reuseRecentScan: true }
+    const partial = await sessions.list(query)
+    expect(partial.items.map((item) => item.provider)).toEqual(['claude'])
+    expect(partial.capabilities.codex.readFailed).toBe(true)
+    expect(partial.capabilities.claude.readFailed).toBeFalsy()
+    const recovered = await sessions.list(query)
+    expect(recovered.items.map((item) => item.provider).sort()).toEqual(['claude', 'codex'])
+    expect(recovered.capabilities.codex.readFailed).toBeFalsy()
+    expect(codex.contentMatches).toHaveBeenCalledTimes(2)
+  })
+
+  it('reuses a successful content search only for that sweep, including a successful miss', async () => {
+    const codex = { ...codexReader(), contentMatches: vi.fn(async () => true).mockResolvedValueOnce(false) }
+    const sessions = service(fixture(), codex)
+    const query = { provider: 'codex' as const, search: 'needle', searchContent: true }
+    expect((await sessions.list(query)).total).toBe(0)
+    expect((await sessions.list({ ...query, reuseRecentScan: true })).total).toBe(0)
+    expect(codex.contentMatches).toHaveBeenCalledTimes(1)
+    expect((await sessions.list(query)).total).toBe(1)
+    expect(codex.contentMatches).toHaveBeenCalledTimes(2)
+    sessions.invalidateListCache()
+    expect((await sessions.list({ ...query, reuseRecentScan: true })).total).toBe(1)
+    expect(codex.contentMatches).toHaveBeenCalledTimes(3)
+  })
+
   it('passes the Codex export incompleteness through the unified result, defaulting to complete (#491)', async () => {
     const data = fixture()
     const codex = codexReader([codexSummary('codex-native')])
@@ -1093,6 +1262,112 @@ describe('ProviderSessionsService.list when a records folder cannot be read', ()
 
   afterEach(() => { vi.restoreAllMocks() })
 
+  it.each(['ENOENT', 'EACCES', 'EBUSY'])('keeps Grok history searchable when its separate summary fails with %s', async (code) => {
+    const data = fixture()
+    seedExternalSessions(data)
+    const sessions = service(data)
+    const stat = fsPromises.lstat.bind(fsPromises)
+    const open = fsPromises.open.bind(fsPromises)
+    let summaryStats = 0
+    let summaryOpens = 0
+    vi.spyOn(fsPromises, 'lstat').mockImplementation(async (target, options) => {
+      // 发现文件时还在，探测指纹时被轮换掉。
+      if (code === 'ENOENT' && path.basename(String(target)) === 'summary.json' && ++summaryStats > 1) throw errnoError(code)
+      return stat(target, options)
+    })
+    vi.spyOn(fsPromises, 'open').mockImplementation(async (target, flags, mode) => {
+      if (path.basename(String(target)) === 'summary.json') {
+        summaryOpens += 1
+        throw errnoError(code)
+      }
+      return open(target, flags, mode)
+    })
+    const result = await sessions.list({ provider: 'grok', search: 'Grok 回答', searchContent: true })
+    expect(result.items).toMatchObject([{ title: 'Grok 问题', detailAvailable: true, messageCount: 2 }])
+    expect(Boolean(result.capabilities.grok.readFailed)).toBe(code !== 'ENOENT')
+    expect(summaryOpens).toBe(code === 'EBUSY' ? 3 : code === 'EACCES' ? 1 : 0)
+    const detail = await sessions.detail(result.items[0].id)
+    expect(detail.messages.map((message) => message.text)).toEqual(['Grok 问题', 'Grok 回答'])
+
+    vi.restoreAllMocks()
+    const recovered = await sessions.list({ provider: 'grok', reuseRecentScan: true })
+    expect(recovered.items).toMatchObject([{ id: result.items[0].id, title: 'Grok 摘要标题', cwd: 'C:/grok' }])
+    expect(recovered.capabilities.grok.readFailed).toBeFalsy()
+  })
+
+  it('still skips a vanished Grok summary when it was the only file', async () => {
+    const data = fixture()
+    writeJsonLines(path.join(data.grok, 'summary-only', 'summary.json'), [{ generated_title: '只有摘要' }])
+    vi.spyOn(fsPromises, 'open').mockRejectedValueOnce(errnoError('ENOENT'))
+    const result = await service(data).list({ provider: 'grok' })
+    expect(result.items).toEqual([])
+    expect(result.capabilities.grok.readFailed).toBeFalsy()
+  })
+
+  it('retries a busy transcript instead of treating its filename as the whole record', async () => {
+    const data = fixture()
+    seedClaudeProjects(data)
+    const open = vi.spyOn(fsPromises, 'open').mockRejectedValueOnce(errnoError('EBUSY'))
+    const page = await service(data).list({ provider: 'claude' })
+    expect(page.items.map((item) => item.nativeId).sort()).toEqual(['project-a', 'project-b'])
+    expect(page.capabilities.claude.readFailed).toBeFalsy()
+    expect(open).toHaveBeenCalledTimes(3)
+  })
+
+  it('marks just the blocked transcript unavailable and never keeps the failed scan', async () => {
+    const data = fixture()
+    seedClaudeProjects(data)
+    const original = fsPromises.open.bind(fsPromises)
+    const open = vi.spyOn(fsPromises, 'open').mockImplementation(async (target, flags, mode) => {
+      if (String(target).endsWith('project-b-session.jsonl')) throw errnoError('EACCES')
+      return original(target, flags, mode)
+    })
+    const sessions = service(data)
+    const first = await sessions.list({ provider: 'claude' })
+    expect(first.capabilities.claude).toMatchObject({ readable: true, readFailed: true })
+    expect(first.items.find((item) => item.nativeId === 'project-a')?.detailAvailable).toBe(true)
+    expect(first.items.find((item) => item.sourcePath.endsWith('project-b-session.jsonl'))).toMatchObject({
+      detailAvailable: false, detailReadFailed: true,
+    })
+    open.mockRestore()
+    const next = await sessions.list({ provider: 'claude', reuseRecentScan: true })
+    expect(next.items.map((item) => item.nativeId).sort()).toEqual(['project-a', 'project-b'])
+    expect(next.items.every((item) => item.detailAvailable)).toBe(true)
+    expect(next.capabilities.claude.readFailed).toBeFalsy()
+  })
+
+  it('distinguishes a denied file stat from a transcript removed during discovery', async () => {
+    const data = fixture()
+    seedClaudeProjects(data)
+    const original = fsPromises.lstat.bind(fsPromises)
+    let code: string | null = 'EPERM'
+    vi.spyOn(fsPromises, 'lstat').mockImplementation(async (target, options) => {
+      if (code && String(target).endsWith('project-b-session.jsonl')) throw errnoError(code)
+      return original(target, options)
+    })
+    const sessions = service(data)
+    const partial = await sessions.list({ provider: 'claude' })
+    expect(partial.items.map((item) => item.nativeId)).toEqual(['project-a'])
+    expect(partial.capabilities.claude.readFailed).toBe(true)
+    code = null
+    const recovered = await sessions.list({ provider: 'claude', reuseRecentScan: true })
+    expect(recovered.items).toHaveLength(2)
+    expect(recovered.capabilities.claude.readFailed).toBeFalsy()
+    code = 'ENOENT'
+    const removed = await sessions.list({ provider: 'claude' })
+    expect(removed.items).toHaveLength(1)
+    expect(removed.capabilities.claude.readFailed).toBeFalsy()
+  })
+
+  it('skips a transcript that vanished between discovery and probing without a phantom filename row', async () => {
+    const data = fixture()
+    seedClaudeProjects(data)
+    vi.spyOn(fsPromises, 'open').mockRejectedValueOnce(errnoError('ENOENT'))
+    const page = await service(data).list({ provider: 'claude' })
+    expect(page.items.map((item) => item.nativeId)).toEqual(['project-b'])
+    expect(page.capabilities.claude.readFailed).toBeFalsy()
+  })
+
   it('reads a folder again when it was busy for a moment instead of leaving its records out', async () => {
     const data = fixture()
     seedClaudeProjects(data)
@@ -1171,24 +1446,21 @@ describe('ProviderSessionsService.list when a records folder cannot be read', ()
   it('marks Codex records unreadable when its record list fails or its format is not understood', async () => {
     const data = fixture()
     const failing = codexReader()
-    vi.mocked(failing.list).mockRejectedValue(new Error('数据库已损坏'))
+    vi.mocked(failing.listMetadata).mockRejectedValue(new Error('数据库已损坏'))
     expect((await service(data, failing).list({ provider: 'codex' })).capabilities.codex.readFailed).toBe(true)
 
     const unknown = codexReader()
     const schema = { kind: 'codex-threads' as const, readable: false, mutationsAllowed: false, reason: '无法识别的记录格式', columns: [] }
     vi.mocked(unknown.capabilities).mockReturnValue({ ...unknown.capabilities(), schema })
-    vi.mocked(unknown.list).mockImplementation(async () => ({
-      items: [], total: 0, page: 1, pageSize: 100, pages: 0,
-      stats: { total: 0, active: 0, archived: 0, projects: 0, tokensUsed: 0 }, schema,
-    }))
     const page = await service(data, unknown).list({ provider: 'codex' })
     expect(page.capabilities.codex).toMatchObject({ available: true, readable: false, readFailed: true })
+    expect(unknown.listMetadata).not.toHaveBeenCalled()
   })
 })
 
 describe('ProviderSessionsService.list recent-scan reuse (R-3)', () => {
-  // One Codex sweep of up to 100 threads reads page 1 and then the total once more.
-  const codexListCallsPerSweep = 2
+  // One metadata snapshot per sweep, independent of the total number of threads.
+  const codexListCallsPerSweep = 1
 
   function clockedService(data: Fixture, codex: CodexSessionReader) {
     let now = 1_000_000
@@ -1209,10 +1481,10 @@ describe('ProviderSessionsService.list recent-scan reuse (R-3)', () => {
     // Hold the sweep open so the second request really arrives while it runs.
     let release: () => void = () => undefined
     const gate = new Promise<void>((resolve) => { release = resolve })
-    const listPage = codex.list
-    codex.list = vi.fn(async (query) => {
+    const listMetadata = codex.listMetadata
+    codex.listMetadata = vi.fn(async () => {
       await gate
-      return listPage(query)
+      return listMetadata()
     })
     const sessions = service(data, codex)
 
@@ -1220,11 +1492,11 @@ describe('ProviderSessionsService.list recent-scan reuse (R-3)', () => {
       sessions.list({ provider: 'codex', search: '登录', page: 1, pageSize: 20 }),
       sessions.list({ provider: 'codex', page: 1, pageSize: 100 }),
     ])
-    await vi.waitFor(() => expect(codex.list).toHaveBeenCalledTimes(1))
+    await vi.waitFor(() => expect(codex.listMetadata).toHaveBeenCalledTimes(1))
     release()
     const [filtered, latest] = await pending
 
-    expect(codex.list).toHaveBeenCalledTimes(codexListCallsPerSweep)
+    expect(codex.listMetadata).toHaveBeenCalledTimes(codexListCallsPerSweep)
     expect(filtered.items.map((item) => item.nativeId)).toEqual(['codex-b'])
     expect(latest.total).toBe(2)
   })
@@ -1239,7 +1511,7 @@ describe('ProviderSessionsService.list recent-scan reuse (R-3)', () => {
     const searched = await sessions.list({ provider: 'codex', search: '登录', reuseRecentScan: true })
     const paged = await sessions.list({ provider: 'codex', page: 2, pageSize: 1, reuseRecentScan: true })
 
-    expect(codex.list).toHaveBeenCalledTimes(codexListCallsPerSweep)
+    expect(codex.listMetadata).toHaveBeenCalledTimes(codexListCallsPerSweep)
     expect(searched.items.map((item) => item.nativeId)).toEqual(['codex-b'])
     expect(paged).toMatchObject({ page: 2, pages: 2, total: 2 })
   })
@@ -1253,7 +1525,7 @@ describe('ProviderSessionsService.list recent-scan reuse (R-3)', () => {
     advance(10_000)
     await sessions.list({ provider: 'codex', search: 'x', reuseRecentScan: true })
 
-    expect(codex.list).toHaveBeenCalledTimes(codexListCallsPerSweep * 2)
+    expect(codex.listMetadata).toHaveBeenCalledTimes(codexListCallsPerSweep * 2)
   })
 
   it('always rescans a request that does not ask to reuse, so a reload sees new sessions', async () => {
@@ -1288,7 +1560,7 @@ describe('ProviderSessionsService.list recent-scan reuse (R-3)', () => {
     } finally {
       realpath.mockRestore()
     }
-    expect(codex.list).toHaveBeenCalledTimes(codexListCallsPerSweep)
+    expect(codex.listMetadata).toHaveBeenCalledTimes(codexListCallsPerSweep)
   })
 
   it('rescans after a record is deleted, even for a request that asks to reuse', async () => {
@@ -1310,11 +1582,11 @@ describe('ProviderSessionsService.list recent-scan reuse (R-3)', () => {
     const data = fixture()
     let release: () => void = () => undefined
     const codex = codexReader([codexSummary('before')])
-    const firstPage = codex.list
+    const listMetadata = codex.listMetadata
     const gate = new Promise<void>((resolve) => { release = resolve })
-    codex.list = vi.fn(async (query) => {
+    codex.listMetadata = vi.fn(async () => {
       await gate
-      return firstPage(query)
+      return listMetadata()
     })
     const sessions = service(data, codex)
 
@@ -1325,13 +1597,13 @@ describe('ProviderSessionsService.list recent-scan reuse (R-3)', () => {
     await Promise.all([stale, fresh])
 
     // Two sweeps, not one shared: the second request did not join the first.
-    expect(codex.list).toHaveBeenCalledTimes(codexListCallsPerSweep * 2)
+    expect(codex.listMetadata).toHaveBeenCalledTimes(codexListCallsPerSweep * 2)
   })
 
   it('does not keep a failed sweep for the next request', async () => {
     const data = fixture()
     const codex = codexReader()
-    vi.mocked(codex.list).mockRejectedValueOnce(new Error('数据库正忙'))
+    vi.mocked(codex.listMetadata).mockRejectedValueOnce(new Error('数据库正忙'))
     const { sessions } = clockedService(data, codex)
 
     const failed = await sessions.list({ provider: 'codex' })

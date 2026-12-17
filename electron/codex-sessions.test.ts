@@ -131,6 +131,17 @@ function lastJournalEntry(journalPath: string): Record<string, unknown> {
   return JSON.parse(lines[lines.length - 1]) as Record<string, unknown>
 }
 
+// Startup compaction stats the journal on the mutation queue. Let that one
+// real call through without counting it as a rollout or consuming a busy error.
+function trackRolloutProbes(sessions: CodexSessionsService) {
+  const lstat = fsPromises.lstat
+  const probe = vi.fn(lstat)
+  const spy = vi.spyOn(fsPromises, 'lstat').mockImplementation(((...args: Parameters<typeof lstat>) => (
+    args[0] === sessions.operationJournalPath ? lstat(...args) : probe(...args)
+  )) as typeof lstat)
+  return { probe, restore: () => spy.mockRestore() }
+}
+
 function sameInode(left: string, right: string): boolean {
   const leftInfo = fs.lstatSync(left, { bigint: true })
   const rightInfo = fs.lstatSync(right, { bigint: true })
@@ -270,6 +281,37 @@ describe('CodexSessionsService', () => {
     })
   })
 
+  it.each(['capabilities', 'list', 'listMetadata', 'availableRollouts'] as const)(
+    'does not mistake a transient database permission error for missing data in %s',
+    async (method) => {
+      const data = fixture()
+      const database = createThreadsDatabase(data.databasePath)
+      insertThread(database, { id: 'session-1', rolloutPath: data.rolloutPath })
+      database.close()
+      const sessions = service(data)
+      const lstat = fs.lstatSync
+      let attempts = 0
+      const spy = vi.spyOn(fs, 'lstatSync').mockImplementation(((file: fs.PathLike, options?: fs.StatSyncOptions) => {
+        if (String(file) === data.databasePath && ++attempts === 1) {
+          throw Object.assign(new Error('busy'), { code: 'EPERM' })
+        }
+        return lstat(file, options)
+      }) as typeof fs.lstatSync)
+      const read = async () => {
+        if (method === 'capabilities') return sessions.capabilities().schema.readable
+        if (method === 'list') return (await sessions.list()).total === 1
+        if (method === 'listMetadata') return (await sessions.listMetadata()).length === 1
+        return (await sessions.availableRollouts(['session-1'])).has('session-1')
+      }
+      try {
+        await expect(read()).rejects.toMatchObject({ code: 'EPERM' })
+        await expect(read()).resolves.toBe(true)
+      } finally {
+        spy.mockRestore()
+      }
+    },
+  )
+
   it('falls back to second timestamps when nullable millisecond columns are empty', async () => {
     const data = fixture('session-1')
     const database = createThreadsDatabase(data.databasePath)
@@ -302,6 +344,85 @@ describe('CodexSessionsService', () => {
 
     expect(yielded).toBe(true)
     expect(page.items).toMatchObject([{ id: 'session-1', rolloutAvailable: true }])
+  })
+
+  it('looks up the recorded workspace by id without listing or probing any rollouts', async () => {
+    const data = fixture()
+    const database = createThreadsDatabase(data.databasePath, true)
+    openDatabases.push(database)
+    insertThread(database, { id: 'session-1', rolloutPath: data.rolloutPath })
+    insertThread(database, { id: 'archived', rolloutPath: '', cwd: 'C:/old', archived: true })
+    const sessions = service(data)
+    const { probe, restore } = trackRolloutProbes(sessions)
+    const list = vi.spyOn(sessions, 'list')
+    try {
+      await expect(sessions.findById('archived')).resolves.toEqual({ id: 'archived', cwd: 'C:/old' })
+      database.prepare('UPDATE threads SET cwd = ? WHERE id = ?').run('D:/moved', 'archived')
+      await expect(sessions.findById('archived')).resolves.toEqual({ id: 'archived', cwd: 'D:/moved' })
+      await expect(sessions.findById('missing')).rejects.toThrow('未找到这条记录')
+      expect(list).not.toHaveBeenCalled()
+      expect(probe).not.toHaveBeenCalled()
+    } finally {
+      restore()
+      list.mockRestore()
+    }
+  })
+
+  it('reads ordered metadata in one snapshot and probes only the requested rollout ids', async () => {
+    const data = fixture()
+    const database = createThreadsDatabase(data.databasePath)
+    insertThread(database, { id: 'session-1', rolloutPath: data.rolloutPath, updatedAt: 20, title: '' })
+    const linked = path.join(data.codexHome, 'sessions', 'linked.jsonl')
+    writeRollout(linked, 'linked')
+    fs.linkSync(linked, `${linked}.second`)
+    insertThread(database, { id: 'linked', rolloutPath: linked, updatedAt: 10 })
+    insertThread(database, { id: 'outside', rolloutPath: path.join(data.root, 'outside.jsonl'), updatedAt: 10 })
+    insertThread(database, { id: 'archived', rolloutPath: '', updatedAt: 30, archived: true })
+    database.close()
+    const sessions = service(data)
+    const { probe, restore } = trackRolloutProbes(sessions)
+    try {
+      const rows = await sessions.listMetadata()
+      expect(rows.map((row) => row.id)).toEqual(['archived', 'session-1', 'outside', 'linked'])
+      expect(rows[0]).toMatchObject({ archived: true, updatedAt: 30_000 })
+      expect(rows[1]).toMatchObject({ title: 'session-1', cwd: 'C:/project' })
+      expect(rows[1]).not.toHaveProperty('rolloutPath')
+      expect(rows[1]).not.toHaveProperty('rolloutAvailable')
+      expect(probe).not.toHaveBeenCalled()
+      await expect(sessions.availableRollouts(['session-1', 'session-1', 'missing']))
+        .resolves.toEqual(new Set(['session-1']))
+      expect(probe).toHaveBeenCalledTimes(1)
+      expect(probe).toHaveBeenCalledWith(data.rolloutPath)
+      await expect(sessions.availableRollouts(['linked', 'outside', 'archived'])).resolves.toEqual(new Set())
+      expect(probe).toHaveBeenCalledTimes(2)
+      expect(probe).toHaveBeenLastCalledWith(linked)
+    } finally {
+      restore()
+    }
+  })
+
+  it('retries busy rollouts and distinguishes an unreadable file from a missing one', async () => {
+    const data = fixture()
+    const database = createThreadsDatabase(data.databasePath)
+    insertThread(database, { id: 'session-1', rolloutPath: data.rolloutPath })
+    insertThread(database, { id: 'missing', rolloutPath: path.join(data.codexHome, 'missing.jsonl') })
+    database.close()
+    const sessions = service(data)
+    const failed = vi.fn()
+    const { probe, restore } = trackRolloutProbes(sessions)
+    probe.mockRejectedValueOnce(Object.assign(new Error('busy'), { code: 'EBUSY' }))
+    try {
+      await expect(sessions.availableRollouts(['session-1'], failed)).resolves.toEqual(new Set(['session-1']))
+      expect(probe).toHaveBeenCalledTimes(2)
+      expect(probe.mock.calls.map(([file]) => file)).toEqual([data.rolloutPath, data.rolloutPath])
+      await expect(sessions.availableRollouts(['missing'], failed)).resolves.toEqual(new Set())
+      expect(failed).not.toHaveBeenCalled()
+      probe.mockRejectedValueOnce(Object.assign(new Error('denied'), { code: 'EACCES' }))
+      await expect(sessions.availableRollouts(['session-1'], failed)).resolves.toEqual(new Set())
+      expect(failed).toHaveBeenCalledExactlyOnceWith('session-1')
+    } finally {
+      restore()
+    }
   })
 
   it('accepts Codex Windows namespace rollout paths as paths inside CODEX_HOME', async () => {
@@ -670,6 +791,97 @@ describe('CodexSessionsService', () => {
 
     expect(archived.rolloutPath).not.toBe(directTarget)
     expect(fs.readFileSync(directTarget, 'utf8')).toBe('existing archive')
+  })
+
+  it.each(['archive', 'restore'] as const)('preserves a competing %s completed during backup and continues the queue', async (operation) => {
+    const data = fixture()
+    const database = createThreadsDatabase(data.databasePath, true)
+    openDatabases.push(database)
+    insertThread(database, { id: 'session-1', rolloutPath: data.rolloutPath })
+    const secondPath = path.join(path.dirname(data.rolloutPath), 'second.jsonl')
+    writeRollout(secondPath, 'second')
+    insertThread(database, { id: 'second', rolloutPath: secondPath })
+    const sessions = service(data)
+    const archiving = operation === 'archive'
+    const source = archiving ? data.rolloutPath : (await sessions.archive('session-1')).rolloutPath
+    const target = archiving
+      ? path.join(data.codexHome, 'archived_sessions', path.basename(source))
+      : data.rolloutPath
+
+    // A separate SQLite connection wins after this operation chose both paths,
+    // while the online backup is about to be synced, before BEGIN IMMEDIATE.
+    const open = fsPromises.open
+    const spy = vi.spyOn(fsPromises, 'open').mockImplementation((file, flags, mode) => {
+      if (path.dirname(String(file)) === sessions.backupDirectory) {
+        spy.mockRestore()
+        fs.renameSync(source, target)
+        database.prepare('UPDATE threads SET archived = ?, rollout_path = ? WHERE id = ?')
+          .run(archiving ? 1 : 0, target, 'session-1')
+      }
+      return open(file, flags, mode)
+    })
+    try {
+      const lost = sessions[operation]('session-1')
+      const next = sessions.archive('second')
+      await expect(lost).rejects.toThrow('备份期间已被 Codex 修改')
+      await expect(next).resolves.toMatchObject({ sessionId: 'second', archived: true })
+    } finally {
+      spy.mockRestore()
+    }
+    expect(database.prepare('SELECT archived, rollout_path FROM threads WHERE id = ?').get('session-1'))
+      .toMatchObject({ archived: archiving ? 1 : 0, rollout_path: target })
+    expect(fs.existsSync(source)).toBe(false)
+    expect(fs.existsSync(target)).toBe(true)
+    await expect(service(data).detail('session-1')).resolves.toMatchObject({
+      session: { archived: archiving, rolloutAvailable: true },
+    })
+  })
+
+  it('does not unlink a hard link created by a competing writer before the reservation', async () => {
+    const data = fixture()
+    const database = createThreadsDatabase(data.databasePath)
+    insertThread(database, { id: 'session-1', rolloutPath: data.rolloutPath })
+    database.close()
+    const sessions = service(data)
+    const target = path.join(data.codexHome, 'archived_sessions', path.basename(data.rolloutPath))
+    const link = fsPromises.link
+    const spy = vi.spyOn(fsPromises, 'link').mockImplementationOnce((from, to) => {
+      fs.linkSync(from, to)
+      return link(from, to)
+    })
+    try {
+      await expect(sessions.archive('session-1')).rejects.toMatchObject({ code: 'EEXIST' })
+    } finally {
+      spy.mockRestore()
+    }
+    expect(lastJournalEntry(sessions.operationJournalPath).state).toBe('rolled-back')
+    service(data)
+    expect(fs.existsSync(target)).toBe(true)
+    expect(sameInode(data.rolloutPath, target)).toBe(true)
+  })
+
+  it('keeps the source when another writer replaces the reserved hard link before sync', async () => {
+    const data = fixture()
+    const database = createThreadsDatabase(data.databasePath)
+    insertThread(database, { id: 'session-1', rolloutPath: data.rolloutPath })
+    database.close()
+    const sessions = service(data)
+    const target = path.join(data.codexHome, 'archived_sessions', path.basename(data.rolloutPath))
+    const link = fsPromises.link
+    const spy = vi.spyOn(fsPromises, 'link').mockImplementationOnce(async (from, to) => {
+      await link(from, to)
+      fs.unlinkSync(to)
+      writeRollout(target, 'other')
+    })
+    try {
+      await expect(sessions.archive('session-1')).rejects.toThrow('自动回滚未完成')
+    } finally {
+      spy.mockRestore()
+    }
+    await expect(service(data).detail('session-1')).resolves.toMatchObject({
+      session: { archived: false, rolloutAvailable: true },
+    })
+    expect(fs.readFileSync(target, 'utf8')).toContain('"other"')
   })
 
   // D13: reads only accept a rollout that really lives inside CODEX_HOME, so a
@@ -1146,6 +1358,29 @@ describe('CodexSessionsService', () => {
     expect(fs.readFileSync(sessions.operationJournalPath, 'utf8')).toContain('rolled-back')
   })
 
+  it('leaves a replacement at the target untouched during rollback and on restart', async () => {
+    const data = fixture()
+    const database = createThreadsDatabase(data.databasePath)
+    insertThread(database, { id: 'session-1', rolloutPath: data.rolloutPath })
+    database.close()
+    const target = path.join(data.codexHome, 'archived_sessions', path.basename(data.rolloutPath))
+    const sessions = service(data, {
+      afterMoveBeforeCommit: () => {
+        fs.renameSync(target, `${target}.original`)
+        // Even the same session id is not proof that this is the file we moved.
+        writeRollout(target, 'session-1', ['{"replacement":true}'])
+        throw new Error('interrupted')
+      },
+    })
+    await expect(sessions.archive('session-1')).rejects.toThrow('自动回滚未完成')
+    expect(lastJournalEntry(sessions.operationJournalPath).state).toBe('ready')
+    service(data)
+    expect(fs.existsSync(data.rolloutPath)).toBe(false)
+    expect(fs.readFileSync(target, 'utf8')).toContain('replacement')
+    expect(fs.readFileSync(`${target}.original`, 'utf8')).not.toContain('replacement')
+    expect(lastJournalEntry(sessions.operationJournalPath).state).toBe('ready')
+  })
+
   it('keeps the operation recoverable when a locked rollout leaves both hard links behind', async () => {
     const data = fixture('session-1')
     const database = createThreadsDatabase(data.databasePath)
@@ -1164,6 +1399,124 @@ describe('CodexSessionsService', () => {
     expect(fs.existsSync(targetPath)).toBe(true)
     expect(sameInode(data.rolloutPath, targetPath)).toBe(true)
     expect(lastJournalEntry(sessions.operationJournalPath).state).toBe('pending')
+  })
+
+  it.each(['EXDEV', 'EPERM'])('keeps a locked independent copy after %s without promising a restart repair', async (code) => {
+    const data = fixture()
+    const database = createThreadsDatabase(data.databasePath)
+    insertThread(database, { id: 'session-1', rolloutPath: data.rolloutPath })
+    database.close()
+    const sessions = service(data)
+    const target = path.join(data.codexHome, 'archived_sessions', path.basename(data.rolloutPath))
+    const link = vi.spyOn(fsPromises, 'link').mockRejectedValueOnce(Object.assign(new Error(code), { code }))
+    const release = refuseUnlink([data.rolloutPath, target])
+    let failure: unknown
+    try {
+      await sessions.archive('session-1')
+    } catch (error) {
+      failure = error
+    } finally {
+      release()
+      link.mockRestore()
+    }
+    const entry = lastJournalEntry(sessions.operationJournalPath)
+    const warnings: CodexSessionRecoveryWarning[] = []
+    const recovered = new CodexSessionsService({
+      codexHome: data.codexHome, managerDataDirectory: data.managerData,
+      // Force compaction both at startup and after the next successful move.
+      journalCompactBytes: 128,
+      onRecoveryWarning: (warning) => warnings.push(warning),
+    })
+    expect(sameInode(data.rolloutPath, target)).toBe(false)
+    expect({ message: String(failure), state: entry.state, warnings }).toEqual({
+      message: expect.stringContaining('手动核对'), state: 'rolled-back', warnings: [],
+    })
+    expect(String(failure)).not.toContain('自动修复')
+    expect(String(entry.error)).not.toContain('自动清理')
+    expect((await recovered.detail('session-1')).session.archived).toBe(false)
+    const backup = String(entry.backupPath)
+    fs.utimesSync(backup, new Date(0), new Date(0))
+    await expect(recovered.archive('session-1')).resolves.toMatchObject({ archived: true })
+    expect(fs.existsSync(backup)).toBe(true)
+    expect(fs.existsSync(target)).toBe(true)
+    await expect(recovered.restore('session-1')).resolves.toMatchObject({ rolloutPath: data.rolloutPath })
+    // The successful round trip no longer needs a journal record. The
+    // independent copy still needs manual review, including its own backup.
+    expect(JSON.parse(fs.readFileSync(recovered.operationJournalPath, 'utf8'))).toEqual(entry)
+    expect(fs.existsSync(backup)).toBe(true)
+    expect(fs.existsSync(target)).toBe(true)
+  })
+
+  it('does not adopt a replacement at the path of an independent copy', async () => {
+    const data = fixture()
+    const database = createThreadsDatabase(data.databasePath)
+    insertThread(database, { id: 'session-1', rolloutPath: data.rolloutPath })
+    database.close()
+    const sessions = service(data)
+    const target = path.join(data.codexHome, 'archived_sessions', path.basename(data.rolloutPath))
+    const replace = () => {
+      fs.renameSync(target, `${target}.ours`)
+      writeRollout(target, 'another-writer')
+    }
+    const link = vi.spyOn(fsPromises, 'link').mockRejectedValueOnce(Object.assign(new Error('busy'), { code: 'EPERM' }))
+    const open = fsPromises.open
+    const spy = vi.spyOn(fsPromises, 'open').mockImplementation(async (file, flags, mode) => {
+      if (file === target && flags === 'r+') replace()
+      const handle = await open(file, flags, mode)
+      if (file === target && flags === 'wx') replace()
+      return handle
+    })
+    try {
+      await expect(sessions.archive('session-1')).rejects.toThrow()
+    } finally {
+      spy.mockRestore()
+      link.mockRestore()
+    }
+    expect((await service(data).detail('session-1')).session.archived).toBe(false)
+    expect(fs.readFileSync(target, 'utf8')).toContain('another-writer')
+    expect(fs.existsSync(`${target}.ours`)).toBe(true)
+  })
+
+  it('retains both files if the source grows during an independent copy', async () => {
+    const data = fixture()
+    const database = createThreadsDatabase(data.databasePath)
+    insertThread(database, { id: 'session-1', rolloutPath: data.rolloutPath })
+    database.close()
+    const sessions = service(data)
+    const target = path.join(data.codexHome, 'archived_sessions', path.basename(data.rolloutPath))
+    const before = fs.readFileSync(data.rolloutPath, 'utf8')
+    const link = vi.spyOn(fsPromises, 'link').mockRejectedValueOnce(Object.assign(new Error('busy'), { code: 'EPERM' }))
+    const open = fsPromises.open
+    const spy = vi.spyOn(fsPromises, 'open').mockImplementation(async (file, flags, mode) => {
+      const handle = await open(file, flags, mode)
+      if (file === target) fs.appendFileSync(data.rolloutPath, '{"next":true}\n')
+      return handle
+    })
+    try {
+      await expect(sessions.archive('session-1')).rejects.toThrow('手动核对')
+    } finally {
+      spy.mockRestore()
+      link.mockRestore()
+    }
+    expect(fs.readFileSync(data.rolloutPath, 'utf8')).toContain('"next"')
+    expect(fs.readFileSync(target, 'utf8')).toBe(before)
+  })
+
+  it('copies an unchanged rollout across multiple chunks when hard links are unavailable', async () => {
+    const data = fixture()
+    const database = createThreadsDatabase(data.databasePath)
+    insertThread(database, { id: 'session-1', rolloutPath: data.rolloutPath })
+    database.close()
+    fs.appendFileSync(data.rolloutPath, 'x'.repeat(1024 * 1024 + 15))
+    const before = fs.readFileSync(data.rolloutPath)
+    const link = vi.spyOn(fsPromises, 'link').mockRejectedValueOnce(Object.assign(new Error('busy'), { code: 'EXDEV' }))
+    try {
+      const archived = await service(data).archive('session-1')
+      expect(fs.existsSync(data.rolloutPath)).toBe(false)
+      expect(fs.readFileSync(archived.rolloutPath).equals(before)).toBe(true)
+    } finally {
+      link.mockRestore()
+    }
   })
 
   it('repairs the leftover hard link on the next start and makes the session usable again', async () => {
@@ -1306,12 +1659,14 @@ describe('CodexSessionsService operation journal compaction', () => {
     const archived = await sessions.archive('session-1')
 
     const kept = journalLines(sessions.operationJournalPath)
+    const moved = fs.lstatSync(archived.rolloutPath, { bigint: true })
     expect(kept).toEqual([expect.objectContaining({
       sessionId: 'session-1',
       operation: 'archive',
       state: 'committed',
       sourcePath: data.rolloutPath,
       targetPath: archived.rolloutPath,
+      targetIdentity: `${moved.dev}:${moved.ino}`,
     })])
 
     const restored = await sessions.restore('session-1')

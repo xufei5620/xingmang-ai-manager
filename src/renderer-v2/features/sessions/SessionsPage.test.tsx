@@ -2,9 +2,21 @@ import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import type { V2Bridge } from '../../types'
-import { groupSessionsByDay, isRowInteractiveTarget, sessionDayBucket, sessionRoleLabel, SessionsPage, sessionsReadFailed, shouldShowSessionsFilterBar } from './SessionsPage'
+import { groupSessionsByDay, isRowInteractiveTarget, sessionDayBucket, sessionRoleLabel, SessionsPage, sessionsReadFailed, shouldLoadSessionDetail, shouldShowSessionsFilterBar } from './SessionsPage'
 
 describe('SessionsPage refinements', () => {
+  it('keeps the tool filter when an unreadable source could explain an empty page', () => {
+    expect(shouldShowSessionsFilterBar({
+      loading: false, error: '', hasData: true, itemCount: 0, totalCount: 0, provider: 'all', query: '', keyword: '', readFailed: true,
+    })).toBe(true)
+  })
+
+  it('retries a blocked transcript on opening it and skips only genuine summary-only records', () => {
+    expect(shouldLoadSessionDetail({ detailAvailable: false, detailReadFailed: true })).toBe(true)
+    expect(shouldLoadSessionDetail({ detailAvailable: false })).toBe(false)
+    expect(shouldLoadSessionDetail({ detailAvailable: true })).toBe(true)
+  })
+
   it('uses the shared .xm-checkbox class on the search-content toggle', () => {
     const html = renderToStaticMarkup(createElement(SessionsPage, { api: {} as V2Bridge }))
     expect(html).toMatch(/<input type="checkbox" class="xm-checkbox"[^>]*data-testid="sessions-search-content"/)
