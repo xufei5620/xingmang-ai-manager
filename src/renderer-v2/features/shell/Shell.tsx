@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type FocusEvent, type MouseEvent, type ReactNode } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FocusEvent, type MouseEvent, type ReactNode } from 'react'
 import { ArrowRight, ArrowUpRight, Bell, CircleHelp, CreditCard, Download, Gauge, Images, LogOut, Moon, PanelLeft, Play, RefreshCw, Search, SlidersHorizontal, Sparkles, Sun, Zap, type LucideIcon } from 'lucide-react'
 import { AnimatedMoney, AnimatePresence, Button, Coachmark, Dialog, Input, Logo, ShinyText, Tooltip, focusable, m, resolveMotionSpring } from '../../ui'
 import { shellNavigation, shellTour, type ShellNavigationEntry } from '../../registry/shell'
@@ -23,7 +23,6 @@ import { OfflineBanner } from './OfflineBanner'
 import { offlineActionMessage } from './online-status'
 import { useOnlineStatus } from './useOnlineStatus'
 import { commandGroupLabels, searchCommands, type CommandAction, type CommandResult, type CommandTool } from './command-search'
-import { tutorialTopicsFor } from '../../registry/tutorials'
 import { shortcutTools } from '../../registry/tools'
 import { accelerationBonusSeconds, isAccelerationBonusCode, type AccelerationRedemptionResult } from '../../../../electron/acceleration-contract'
 
@@ -380,6 +379,8 @@ export function Shell({ activePage, accountTab, account, platform, packageSite, 
   const [bonusBusy, setBonusBusy] = useState(false)
   const [bonusFeedback, setBonusFeedback] = useState<{ error: boolean; text: string } | null>(null)
   const commandEpoch = useLatestRequest()
+  const [tutorials, setTutorials] = useState<typeof import('../../registry/tutorials') | null>()
+  const pendingEnter = useRef<(() => boolean) | null>(null)
   const bonusFlight = useRef<object | null>(null)
   const searchRef = useRef<HTMLInputElement>(null)
   const resultsRef = useRef<HTMLDivElement>(null)
@@ -416,12 +417,36 @@ export function Shell({ activePage, accountTab, account, platform, packageSite, 
     }
   }, [notification])
   const commandPrefix = parseCommandPrefix(query)
-  const rawResults = searchCommands(commandPrefix.term, {
-    accountTabVisible: adapter.accountTabVisible, pageVisible: adapter.pageVisible, settingsItemVisible: adapter.settingsItemVisible,
-    theme: adapter.toggleTheme ? theme : undefined, signedIn: account.signedIn && Boolean(adapter.logout), tools: adapter.tools,
-  }, tutorialTopicsFor(platform, packageSite))
-  const results = prepareCommandPaletteResults(rawResults, query, recentPagesRef.current)
-  const bonusAction = Boolean(commandPrefix.mode === 'all' && adapter.redeemAccelerationCode && isAccelerationBonusCode(query))
+  const bonusAction = Boolean(command && commandPrefix.mode === 'all' && adapter.redeemAccelerationCode && isAccelerationBonusCode(query))
+  // 仅全文查询需要教程。模块还在读时页面、操作和工具都可以直接选，教程排在它们之后。
+  const searchTutorials = Boolean(command && !bonusAction && commandPrefix.mode === 'all' && commandPrefix.term)
+  const loadingTutorials = searchTutorials && tutorials === undefined
+  useEffect(() => {
+    if (!loadingTutorials) return
+    let current = true
+    void import('../../registry/tutorials').then(
+      (registry) => { if (current) setTutorials(registry) },
+      () => { if (current) setTutorials(null) },
+    )
+    return () => { current = false }
+  }, [loadingTutorials])
+  const topics = searchTutorials ? tutorials?.tutorialTopicsFor(platform, packageSite) : undefined
+  const results = useMemo(() => {
+    if (!command || bonusAction) return []
+    const raw = searchCommands(commandPrefix.term, {
+      accountTabVisible: adapter.accountTabVisible, pageVisible: adapter.pageVisible, settingsItemVisible: adapter.settingsItemVisible,
+      theme: adapter.toggleTheme ? theme : undefined, signedIn: account.signedIn && Boolean(adapter.logout), tools: adapter.tools,
+    }, topics)
+    return prepareCommandPaletteResults(raw, query, recentPagesRef.current)
+  }, [command, bonusAction, commandPrefix.term, adapter.accountTabVisible, adapter.pageVisible, adapter.settingsItemVisible,
+    adapter.toggleTheme, theme, account.signedIn, adapter.logout, adapter.tools, topics, query])
+  useEffect(() => {
+    if (loadingTutorials || !pendingEnter.current) return
+    // 先按了回车的首个查询也能打开教程。改词、换模式或关面板后，旧回车不能再跳页。
+    const current = pendingEnter.current
+    pendingEnter.current = null
+    if (current() && results[0]?.group === 'tutorial') openResult(results[0])
+  }, [loadingTutorials, results])
   const resultCount = bonusAction ? 1 : results.length
   useEffect(() => () => { bonusFlight.current = null }, [])
   // 结果比列表高时，用方向键选到下面的项或搜索词改变时同步滚动到当前选中项。
@@ -430,6 +455,7 @@ export function Shell({ activePage, accountTab, account, platform, packageSite, 
   }, [selection, query])
   function openCommand() {
     commandEpoch.invalidate()
+    setTutorials((loaded) => loaded ?? undefined)
     setCommand(true); setQuery(''); setSelection(0); setBonusFeedback(null)
   }
   function closeCommand() { commandEpoch.invalidate(); setCommand(false) }
@@ -801,6 +827,7 @@ export function Shell({ activePage, accountTab, account, platform, packageSite, 
           else if (event.key === 'End' && resultCount) { event.preventDefault(); setSelection(resultCount - 1) }
           else if (event.key === 'Enter' && bonusAction) { event.preventDefault(); void redeemBonus() }
           else if (event.key === 'Enter' && results[selection]) { event.preventDefault(); openResult(results[selection]) }
+          else if (event.key === 'Enter' && loadingTutorials && !resultCount) { event.preventDefault(); pendingEnter.current = commandEpoch.capture() }
         }} />
         <kbd className="v2-command-esc" aria-hidden="true">Esc</kbd>
       </div>
@@ -817,6 +844,7 @@ export function Shell({ activePage, accountTab, account, platform, packageSite, 
             data-testid={`command-mode-${chip.mode}`}
             onClick={() => {
               const nextQuery = chip.prefix ? `${chip.prefix}${commandPrefix.term}` : commandPrefix.term
+              commandEpoch.invalidate()
               setQuery(nextQuery)
               setSelection(0)
               searchRef.current?.focus()
@@ -826,7 +854,7 @@ export function Shell({ activePage, accountTab, account, platform, packageSite, 
           </button>
         ))}
       </div>
-      <div ref={resultsRef} className="v2-command-results" role="listbox" aria-label="页面与操作">{bonusAction
+      <div ref={resultsRef} className="v2-command-results" role="listbox" aria-label="页面与操作" aria-busy={loadingTutorials || undefined}>{bonusAction
         ? <button role="option" aria-selected={selection === 0} aria-busy={bonusBusy} disabled={bonusBusy} type="button" data-testid="command-acceleration-bonus" onClick={() => { void redeemBonus() }}>
           {bonusBusy ? <RefreshCw size={15} className="xm-spin" aria-hidden="true" /> : <Zap size={15} aria-hidden="true" />}<span>{bonusBusy ? '正在领取…' : `领取 ${accelerationBonusSeconds / 60} 分钟加速时长`}</span><ArrowRight size={14} aria-hidden="true" />
           {selection === 0 && <m.span className="v2-cmd-active-pill" layoutId="v2-cmd-active" transition={resolveMotionSpring('sidebar')} style={{ borderRadius: 8 }} aria-hidden="true" />}
@@ -850,7 +878,7 @@ export function Shell({ activePage, accountTab, account, platform, packageSite, 
           </div>
         })}</div>
       {bonusFeedback && <p role={bonusFeedback.error ? 'alert' : 'status'} data-testid="command-acceleration-feedback">{bonusFeedback.text}</p>}
-      {!resultCount && <div className="v2-command-empty">
+      {!resultCount && !loadingTutorials && <div className="v2-command-empty">
         <p role="status">{`未找到与「${(commandPrefix.term || query.trim()).slice(0, 40)}」相关的内容`}</p>
         {adapter.searchTutorial && (commandPrefix.term || query.trim()) && <Button size="sm" icon={Search} onClick={searchTutorial} testId="command-search-tutorial">{`在教程中搜索「${(commandPrefix.term || query.trim()).slice(0, 40)}」`}</Button>}
       </div>}

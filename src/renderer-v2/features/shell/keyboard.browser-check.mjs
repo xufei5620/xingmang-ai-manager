@@ -13,9 +13,10 @@ before(async () => {
 })
 after(async () => { await browser?.close(); await server?.close() })
 
-async function open(query = '') {
+async function open(query = '', beforeNavigation) {
   const page = await browser.newPage({ viewport: { width: 1280, height: 820 } })
   await page.route('**/*', (route) => route.request().url().startsWith(origin + '/') ? route.continue() : route.abort())
+  await beforeNavigation?.(page)
   await openFixturePage(page, `${origin}/src/renderer-v2/testing/app.html${query ? `?${query}` : ''}`,
     (timeout) => waitForFixtureMount(page, { timeout, what: 'the keyboard fixture', ready: () => Boolean(window.v2Test) && Boolean(document.querySelector('.v2-nav-item')) }),
     { label: 'keyboard fixture' })
@@ -86,6 +87,62 @@ test('a page chosen from the command palette also receives focus once the palett
     assert.equal(await page.getByTestId('shell-page-announcement').textContent(), '已切换到设置')
     await clean(page)
   } finally { await page.close() }
+})
+
+test('the first full-text query loads tutorials on demand and accepts Enter while the text is arriving', async () => {
+  let release, delay = false, requests = 0
+  const blocked = new Promise((resolve) => { release = resolve })
+  const page = await open('', (fixture) => fixture.route(origin + '/src/renderer-v2/registry/tutorials.ts*', async (route) => {
+    requests++
+    if (delay) await blocked
+    await route.continue()
+  }))
+  try {
+    await page.keyboard.press('Control+k')
+    const search = page.getByRole('searchbox', { name: '搜索或跳转' })
+    await search.fill('/ 设置')
+    await page.getByTestId('command-result-page:settings').waitFor()
+    await search.fill('> 检查')
+    await page.getByTestId('command-result-action:check').waitFor()
+    assert.equal(requests, 0, 'the home page, empty palette and filtered commands do not need tutorial bodies')
+    delay = true
+    await search.fill('请勿合盖')
+    await page.locator('[role=listbox][aria-busy=true]').waitFor({ state: 'attached' })
+    await page.keyboard.press('Enter')
+    assert.equal(await page.getByTestId('command-search-tutorial').count(), 0, 'do not report no matches before checking the text')
+    release()
+    await page.getByTestId('tutorial-article').waitFor()
+    assert.equal(requests, 1)
+    assert.equal(await page.getByTestId('command-palette').count(), 0)
+    await clean(page)
+  } finally { release(); await page.close() }
+})
+
+test('a pending tutorial Enter cannot navigate after the query changes or the palette closes', async () => {
+  const page = await open()
+  let release
+  const blocked = new Promise((resolve) => { release = resolve })
+  try {
+    await page.route(origin + '/src/renderer-v2/registry/tutorials.ts*', async (route) => { await blocked; await route.continue() })
+    const search = page.getByRole('searchbox', { name: '搜索或跳转' })
+    for (const close of [true, false]) {
+      await page.keyboard.press('Control+k')
+      await search.fill('请勿合盖')
+      await page.locator('[role=listbox][aria-busy=true]').waitFor({ state: 'attached' })
+      await page.keyboard.press('Enter')
+      if (close) {
+        await page.keyboard.press('Escape')
+        await page.getByTestId('command-palette').waitFor({ state: 'detached' })
+      }
+    }
+    await search.fill('设置')
+    release()
+    await page.getByTestId('command-group-tutorial').waitFor()
+    assert.equal(await page.getByTestId('command-result-page:settings').isVisible(), true)
+    assert.equal(await page.getByTestId('page-home').isVisible(), true)
+    await page.keyboard.press('Escape')
+    await clean(page)
+  } finally { release(); await page.close() }
 })
 
 test('the command palette finds tutorials by the problem and hands unmatched text to the tutorial search', async () => {

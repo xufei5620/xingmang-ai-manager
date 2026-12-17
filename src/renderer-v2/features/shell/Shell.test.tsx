@@ -65,6 +65,15 @@ describe('renderer-v2 sidebar update entry and settings dot', () => {
 })
 
 describe('renderer-v2 shell keyboard landmarks', () => {
+  it('does not build command results while the palette is closed', () => {
+    const requestedTabs: string[] = []
+    renderToStaticMarkup(createElement(Shell, {
+      activePage: 'home', platform: 'win', account: { signedIn: true }, children: null,
+      adapter: { accountTabVisible: (tab) => { requestedTabs.push(tab); return true } },
+    }))
+    expect(requestedTabs).toEqual([])
+  })
+
   it('offers a skip link to a focusable main region and a polite page announcement', () => {
     const markup = render()
     expect(markup).toMatch(/<aside[^>]*data-testid="sidebar"[^>]*><a class="v2-skip-link" href="#v2-main"[^>]*>跳到正文<\/a>/)

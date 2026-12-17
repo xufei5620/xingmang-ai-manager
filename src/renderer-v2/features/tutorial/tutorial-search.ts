@@ -1,11 +1,18 @@
 import type { TutorialTopic } from '../../registry/tutorials'
 
+// tutorialTopicsFor 为各系统、各站点返回稳定的条目。相同 id 在不同版本里的正文可能不同。
+const searchTexts = new WeakMap<TutorialTopic, string>()
+
 /** 把一篇教程能被搜到的文字拼起来：标题、导语、关键词和每一步的全部说明。 */
 export function tutorialSearchText(topic: TutorialTopic) {
-  return [topic.title, topic.lead, ...topic.keywords, ...(topic.reminders ?? []), ...topic.steps.flatMap(step => [
+  const cached = searchTexts.get(topic)
+  if (cached !== undefined) return cached
+  const text = [topic.title, topic.lead, ...topic.keywords, ...(topic.reminders ?? []), ...topic.steps.flatMap(step => [
     step.title, step.detail, step.where ?? '', step.expected ?? '', step.tip ?? '', step.example ?? '', ...(step.bullets ?? []),
     ...(step.extra ?? []).flatMap(note => [note.title, note.detail]),
   ])].join(' ').toLocaleLowerCase()
+  searchTexts.set(topic, text)
+  return text
 }
 
 export function searchWords(query: string) {
@@ -13,9 +20,10 @@ export function searchWords(query: string) {
 }
 
 /** 教程页和顶部搜索共用：输入的每个词都要在这篇教程里出现。 */
-export function tutorialMatchesSearch(topic: TutorialTopic, query: string) {
+export function tutorialMatchesSearch(topic: TutorialTopic, words: readonly string[]) {
+  if (!words.length) return true
   const text = tutorialSearchText(topic)
-  return searchWords(query).every(word => text.includes(word))
+  return words.every(word => text.includes(word))
 }
 
 /** 一段文字里有没有任何一个搜索词：补充说明只展开含词的那几条。 */
