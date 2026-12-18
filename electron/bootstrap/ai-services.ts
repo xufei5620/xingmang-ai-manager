@@ -4,7 +4,7 @@
 
 import os from 'node:os'
 import path from 'node:path'
-import { app, BrowserWindow, clipboard, ClipboardItem, dialog, Menu, nativeImage, safeStorage, shell } from 'electron'
+import { app, type BrowserWindow, clipboard, ClipboardItem, dialog, Menu, nativeImage, safeStorage, shell } from 'electron'
 import { AccountCredentialStore } from '../account-credential-store'
 import { createAccountUsageTracker } from '../account-usage-tracker'
 import { createActiveIdentityReader } from '../active-identity'
@@ -39,7 +39,7 @@ import { readCanvasTextImages } from '../canvas-text-image-input'
 import { createChatCredentialCoordinator } from '../chat-credential-coordinator'
 import { ChatKeyStore } from '../chat-key-store'
 import { readClipboardFilePaths, readClipboardPng, writeClipboardPng } from '../clipboard-image'
-import { ipcEventChannels, type AiAssetsChangedEvent } from '../ipc-contract'
+import type { AccountUsageChangedEvent, AiAssetsChangedEvent, AiChatStreamEvent } from '../ipc-contract'
 import type { AccountGroupHints } from '../managed-cli-groups'
 import { ManagedCliKeyStore } from '../managed-cli-key-store'
 import type { RealmAccountService, RealmAccountSiteId } from '../realm-account-service'
@@ -154,8 +154,10 @@ export interface RealmBusinessesOptions {
   /** 开发版的 AI 作品默认存在项目目录下（chooseAiOutputRoot），由 main.ts 按它自己所在的位置给。 */
   projectRoot: string
   accounts: Pick<RealmAccountService, 'client' | 'getSiteId' | 'assertReady'>
-  /** 主窗口建得比这里晚，用到时再取。 */
+  /** 作品库通知每次发送时才取仍在显示可信页面的主窗口。 */
   mainWindow: () => BrowserWindow | null
+  onAccountUsageChanged: (event: AccountUsageChangedEvent) => void
+  sendChatStream: (senderId: number, event: AiChatStreamEvent) => boolean
   credentialPersistence: CredentialPersistence
   systemService: Pick<SystemService, 'fetchAvailableModels'>
   readAccountGroupHints: () => Promise<AccountGroupHints | null>
@@ -210,12 +212,7 @@ export function createRealmBusinesses(options: RealmBusinessesOptions) {
         getSessionRevision: () => accountService.getSessionRevision!(),
       }),
       assertReady: accounts.assertReady,
-      emit: (event) => {
-        const managedMainWindow = mainWindow()
-        if (!managedMainWindow || managedMainWindow.isDestroyed()) return
-        if (managedMainWindow.webContents.isDestroyed()) return
-        managedMainWindow.webContents.send(ipcEventChannels.onAccountUsageChanged, event)
-      },
+      emit: options.onAccountUsageChanged,
     })
     const accountCredentialStore = new AccountCredentialStore(path.join(roots.rootDirectory, 'account-credentials.dat'), safeStorage)
     const managedCliKeyStore = new ManagedCliKeyStore(roots.managedCliKeysFile, safeStorage, siteId, credentialPersistence)
@@ -520,35 +517,34 @@ export function createRealmBusinesses(options: RealmBusinessesOptions) {
       credentialCoordinator: chatCredentials,
       fetchImpl: routedRelayFetch,
       emit: (senderId, event) => {
-        const sender = BrowserWindow.getAllWindows()
-          .map((window) => window.webContents)
-          .find((contents) => contents.id === senderId && !contents.isDestroyed())
-        if (!sender) throw new Error('AI聊天窗口已关闭')
+        function send(payload: AiChatStreamEvent): void {
+          if (!options.sendChatStream(senderId, payload)) throw new Error('AI聊天窗口已关闭')
+        }
         if (event.type === 'delta') {
-          if (event.content) sender.send(ipcEventChannels.onAiChatStream, {
+          if (event.content) send({
             requestId: event.requestId,
             type: 'content',
             content: event.content,
           })
-          if (event.reasoning) sender.send(ipcEventChannels.onAiChatStream, {
+          if (event.reasoning) send({
             requestId: event.requestId,
             type: 'reasoning',
             content: event.reasoning,
           })
           return
         }
-        if (event.type === 'error') sender.send(ipcEventChannels.onAiChatStream, {
+        if (event.type === 'error') send({
           requestId: event.requestId,
           type: 'error',
           code: event.code,
           message: event.message,
         })
-        else if (event.type === 'complete') sender.send(ipcEventChannels.onAiChatStream, {
+        else if (event.type === 'complete') send({
           requestId: event.requestId,
           type: 'complete',
           ...(event.cutOff ? { cutOff: event.cutOff } : {}),
         })
-        else sender.send(ipcEventChannels.onAiChatStream, {
+        else send({
           requestId: event.requestId,
           type: event.type,
         })
@@ -580,10 +576,7 @@ export function createRealmBusinesses(options: RealmBusinessesOptions) {
         // 生成了、扣了费、没下下来：告诉点停止的那个页面，那条回复下面放「重新下载」（C4-28）。页面关了就算了，链接照样记着。
         const notice = buildImageDownloadHeldNotice(outcome)
         if (!notice) return
-        BrowserWindow.getAllWindows()
-          .map((window) => window.webContents)
-          .find((contents) => contents.id === notice.senderId && !contents.isDestroyed())
-          ?.send(ipcEventChannels.onAiChatStream, notice.event)
+        options.sendChatStream(notice.senderId, notice.event)
       },
       onRemoteDownloadFailed: (entry) => runtimeLog.log('warn', 'chat', 'image.download.failed', '图片已生成但下载失败', entry),
       // Gemini 带参考图走对话接口，作品库里 4K 的成图也会拿来当参考图，先缩到对话附图那个标准再发。

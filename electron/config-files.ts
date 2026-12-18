@@ -9,6 +9,7 @@ import { relayProviderBaseUrlEquals, relayProviderBaseUrlMatches, relaySiteEndpo
 import { readEnvLineValue, readJsonString, readTomlBoolean, readTomlString, rewriteEnvValue, rewriteJsonStrings, rewriteTomlStrings, rewriteTomlValues, type StringValueEdit, type ValueEdit } from './tool-route-rewrite'
 import { readBoundedFileSync } from './bounded-file'
 import { type RecordedConfigRead, statStamp } from './config-read-cache'
+import { resolveRelocatedPath } from './relocated-folders'
 import { isCodexConfigBroken, readsAsNewerCodexToml, salvageCodexConfigText } from './codex-config-syntax'
 import { isClaudeSettingsBroken, isCodexAuthBroken, isGeminiSettingsBroken } from './cli-config-health'
 import { tomlErrorLocation } from './toml-error-location'
@@ -101,6 +102,7 @@ import { deepSeekKeyMessages, deepSeekPlatformBaseUrl, isDeepSeekCodexModel, isD
 import {
   assertNoReparseComponents,
   ensureSafeDataDirectory,
+  findReparseComponent,
   readSafeUtf8FileSync,
 } from './safe-local-data'
 import {
@@ -1076,17 +1078,29 @@ export function codexOwnModelCatalogUnusable(config: Record<string, unknown> | n
   if (isManagedCodexModelCatalogSetting(setting) || isManagedCodexDeepSeekModelCatalogSetting(setting)) return false
   const target = path.resolve(codexHome, setting)
   if (!pathInsideFolder(target, userHome) && !pathInsideFolder(target, codexHome)) return false
+  const checkedTarget = resolveRelocatedPath(target)
+  const stamps = inspectionReads?.stamps
+  // A missing file below an unapproved link is not evidence of a broken
+  // catalog. Don't cache that uncertain result or probe it on cache hits.
+  if (findReparseComponent(checkedTarget)) {
+    stamps?.set(target, null)
+    return false
+  }
   let info: fs.Stats
   try {
-    info = fs.lstatSync(target)
+    info = fs.lstatSync(checkedTarget)
+    stamps?.set(target, statStamp(info))
   } catch (error) {
-    return (error as NodeJS.ErrnoException).code === 'ENOENT'
+    const missing = (error as NodeJS.ErrnoException).code === 'ENOENT'
+    stamps?.set(target, missing ? 'missing' : null)
+    return missing
   }
-  if (!info.isFile() || info.nlink > 1) return false
+  if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1) return false
   let content: Buffer
   try {
-    content = readBoundedFileSync(target, MAX_NATIVE_CONFIG_BYTES, '配置文件')
+    content = readBoundedFileSync(checkedTarget, MAX_NATIVE_CONFIG_BYTES, '配置文件')
   } catch {
+    stamps?.set(target, null)
     return false
   }
   // Codex 按严格 UTF-8 整份读进来，BOM 也不去掉，交给 JSON 解析：这里同样不去 BOM。

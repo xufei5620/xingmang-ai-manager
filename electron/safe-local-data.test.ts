@@ -161,6 +161,34 @@ describe('safe local data files', () => {
     expect(fs.readFileSync(filePath, 'utf8')).toBe('second')
   })
 
+  it('rechecks the destination after a transient lock even without a caller check', async () => {
+    const directory = temporaryDirectory()
+    const target = path.join(directory, 'state.json')
+    fs.writeFileSync(target, 'first')
+    const rename = vi.spyOn(fs.promises, 'rename').mockImplementationOnce(async () => {
+      fs.linkSync(target, path.join(directory, 'link.json'))
+      throw Object.assign(new Error('locked'), { code: 'EBUSY' })
+    })
+
+    await expect(writeAtomicSafeUtf8File(target, 'second', '测试导出')).rejects.toThrow('单链接普通文件')
+    expect(rename).toHaveBeenCalledTimes(1)
+    expect(fs.readFileSync(target, 'utf8')).toBe('first')
+    expect(fs.readdirSync(directory).sort()).toEqual(['link.json', 'state.json'])
+  })
+
+  it('rechecks the destination after an asynchronous caller check', async () => {
+    const directory = temporaryDirectory()
+    const target = path.join(directory, 'state.json')
+    fs.writeFileSync(target, 'first')
+    const rename = vi.spyOn(fs.promises, 'rename')
+
+    await expect(writeAtomicSafeUtf8File(target, 'second', '测试导出', {
+      beforeReplace: () => fs.promises.link(target, path.join(directory, 'link.json')),
+    })).rejects.toThrow('单链接普通文件')
+    expect(rename).not.toHaveBeenCalled()
+    expect(fs.readFileSync(target, 'utf8')).toBe('first')
+  })
+
   it('asks the caller right before the replace, with the new content already next to the file, and keeps the file when it says no', async () => {
     const directory = temporaryDirectory()
     const filePath = path.join(directory, 'report.txt')

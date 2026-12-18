@@ -2,11 +2,10 @@
 // 请求）、工具线路（写进各 AI 工具配置的那条）、代理软件不转发时改走的直连会话。启动时先建这些、先开始查，
 // 系统服务和账号、AI 工作区才拿得到线路；建好的东西都交回 main.ts，退出清理也照旧在 main.ts 里登记。
 import path from 'node:path'
-import { app, type BrowserWindow, net, powerMonitor, session } from 'electron'
+import { app, net, powerMonitor, session } from 'electron'
 import type { AppSettings, AppSettingsStore } from '../app-settings'
 import { relaySiteStatusProbeUrls, relayStatusProbeUrl } from '../relay-status-probe'
 import { parseChromiumProxyResult } from '../download-proxy'
-import { ipcEventChannels } from '../ipc-contract'
 import { createSiteRouting } from '../proxy-bypass'
 import { createRelayLineFetch, createRelayObservedFetch } from '../relay-line-fetch'
 import { createRelayRouteConclusionStore, createRelayRouteController, probeRelayLineHealth } from '../relay-route-controller'
@@ -28,15 +27,15 @@ export interface NetworkRoutesOptions {
   /** 系统服务建得比这里晚；探测地址出了事才去读站点设置。 */
   readStoredConfig: () => Pick<AppSettings, 'relaySiteId'>
   accelerationRunning: () => Promise<boolean>
-  /** 主窗口建得比这里晚，用到时再取。 */
-  mainWindow: () => BrowserWindow | null
+  onProxyBypassEnded: () => void
+  onRelayRouteChanged: () => void
   readAccountSiteId: () => string
 }
 
 export function createNetworkRoutes(options: NetworkRoutesOptions) {
   const {
     managerDataDirectory, settingsStore, runtimeLog, chromiumSessionFetch, readStoredConfig, accelerationRunning,
-    mainWindow, readAccountSiteId,
+    readAccountSiteId, onRelayRouteChanged: notifyRelayRouteChanged,
   } = options
   // 线路选项开机时定下，这次运行里不再变（设置里改了要重启才生效）。选「自动」的站这次运行里会
   // 换线路：先用上次存下的结论，开机后在后台查一次，先走的那条连不上改走备用那条，好了再切回来
@@ -116,13 +115,7 @@ export function createNetworkRoutes(options: NetworkRoutesOptions) {
     siteDirectFetch,
     systemProxyFetch,
     // 代理软件好了、改回跟随系统代理：界面上「已经改为直接联网」那条提示跟着收起。
-    // 窗口是后面才建的，改回最早也在改直连 5 分钟以后，那时早就建好了。
-    directEnded: () => {
-      const managedMainWindow = mainWindow()
-      if (!managedMainWindow || managedMainWindow.isDestroyed()) return
-      if (managedMainWindow.webContents.isDestroyed()) return
-      managedMainWindow.webContents.send(ipcEventChannels.onProxyBypassEnded, undefined)
-    },
+    directEnded: options.onProxyBypassEnded,
   })
   // 星芒自己的请求（账号、AI 工作区、AI 工作区查模型）按线路走：认得出的星芒地址换到这个站这会儿
   // 的线路，「自动」时先走的那条没走通当场改走备用那条（relay-line-fetch.ts）。报给线路那边的只是叫它查一轮
@@ -245,14 +238,6 @@ export function createNetworkRoutes(options: NetworkRoutesOptions) {
       reportFailure: (trigger) => toolRouteController.reportFailure(trigger),
     },
   })
-  // 「自动」换了线路：界面重读设置、把工具迁过去（App.tsx，开着的也迁）。窗口还没建好时不用叫，
-  // 首屏读设置时读到的就是新线路。
-  function notifyRelayRouteChanged(): void {
-    const managedMainWindow = mainWindow()
-    if (!managedMainWindow || managedMainWindow.isDestroyed()) return
-    if (managedMainWindow.webContents.isDestroyed()) return
-    managedMainWindow.webContents.send(ipcEventChannels.onRelayRouteChanged, undefined)
-  }
   // 只有当前账号那个站换了线路才叫（0.2.22 性能体检第 11 条）：界面跟着线路改的工具配置、标签都只认当前账号的站，
   // 另一个站换了也叫的话，白白重读一轮设置、配置，再检测一遍外部客户端。
   const unsubscribeRelayRoute = relayRouteController.subscribe((siteId) => {

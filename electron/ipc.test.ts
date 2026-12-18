@@ -9986,6 +9986,36 @@ describe('hand-written parse validators in ipc.ts (issue #15)', () => {
       expect(paymentWindow.open).not.toHaveBeenCalled()
     })
 
+    it.each([
+      { tradeNo: 'x'.repeat(256), expiresAt: null, reason: '支付订单号格式异常' },
+      { tradeNo: null, expiresAt: 'bad-date', reason: '支付到期时间格式异常' },
+    ])('rejects invalid subscription metadata before opening the window ($reason)', async ({ tradeNo, expiresAt, reason }) => {
+      const accountService = accountServiceStub()
+      const { paymentWindow } = register(serviceStub(), 'C:\\app-data\\logs', undefined, accountService)
+      vi.mocked(accountService.createSubscriptionPayment).mockResolvedValue({
+        kind: 'url', url: 'https://checkout.example.com/session', tradeNo, expiresAt,
+      })
+      await expect(electronMocks.handlers.get('account:create-subscription-payment')!(trustedEvent(), {
+        planId: 3, provider: 'stripe',
+      })).rejects.toMatchObject({
+        message: '支付通道暂时异常，未产生扣款，请联系客服。',
+        cause: { message: reason },
+      })
+      expect(paymentWindow.openUrl).not.toHaveBeenCalled()
+    })
+
+    it.each([null, 'x'.repeat(255)])('keeps a nullable or maximum-length subscription order number intact (case %#)', async (tradeNo) => {
+      const accountService = accountServiceStub()
+      const { paymentWindow } = register(serviceStub(), 'C:\\app-data\\logs', undefined, accountService)
+      vi.mocked(accountService.createSubscriptionPayment).mockResolvedValue({
+        kind: 'url', url: 'https://checkout.example.com/session', tradeNo, expiresAt: null,
+      })
+      await expect(electronMocks.handlers.get('account:create-subscription-payment')!(trustedEvent(), {
+        planId: 3, provider: 'stripe',
+      })).resolves.toEqual({ opened: true, tradeNo, expiresAt: null })
+      expect(paymentWindow.openUrl).toHaveBeenCalledTimes(1)
+    })
+
     it('words a rejected subscription checkout the same way but leaves other payment failures as they are', async () => {
       const accountService = accountServiceStub()
       const { paymentWindow } = register(serviceStub(), 'C:\\app-data\\logs', undefined, accountService)
