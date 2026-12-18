@@ -23,7 +23,7 @@ import { inspectCanvasProjectsFolder, type CanvasProjectsImportSource } from '..
 import type { DataTransferCanvasProjectsPreview, DataTransferWorksImportResult, DataTransferWorksPreview } from '../../ipc-contract'
 import type { IpcHandlerContext } from './context'
 
-export function registerDataTransferHandlers(ctx: IpcHandlerContext): void {
+export function registerDataTransferHandlers(ctx: IpcHandlerContext): () => void {
   const { options, registerTrustedHandler, service, rememberExportedFile, accountService } = ctx
   // 默认存到「下载」，不存桌面（D16）：Windows「受控文件夹访问」默认保护桌面、不保护下载。
   // 星芒没签名，开着它的电脑上多半不在放行名单里（推测），往桌面导出会被拦。
@@ -55,8 +55,14 @@ export function registerDataTransferHandlers(ctx: IpcHandlerContext): void {
     return options.worksTransfer
   }
   // 最近一次「导入」选的那份文件旁边的作品和画布项目：路径只留在这里，渲染层拿 token 来导，交不进别的位置。
-  // 只认最近一次，导一次就作废。
-  let pendingWorks: { token: string; folder: string; manifest: ParsedWorksManifest; canvas?: CanvasProjectsImportSource } | null = null
+  // 只认最近一次，导一次就作废。放弃导入时十分钟后释放清单，注销或重选时也作废仍在读取的那份。
+  let previewRevision = 0
+  let pendingWorks: { token: string; folder: string; manifest: ParsedWorksManifest; canvas?: CanvasProjectsImportSource; timer: ReturnType<typeof setTimeout> } | null = null
+  function clearPendingWorks(): void {
+    previewRevision++
+    if (pendingWorks) clearTimeout(pendingWorks.timer)
+    pendingWorks = null
+  }
   registerTrustedHandler('chat-history:export-text', async (_event, input: unknown) => {
     const { title, text } = parseChatConversationExport(input)
     const result = await dialog.showSaveDialog({
@@ -126,7 +132,8 @@ export function registerDataTransferHandlers(ctx: IpcHandlerContext): void {
   // 走系统界面设置那条，长期嘱咐走保存嘱咐那条），改过的那几项先问用户。作品在这里只看旁边有没有「作品」文件夹、清单读不读得出来，
   // 导不导等渲染层把对话和设置弄完再走 data-transfer:import-works。
   registerTrustedHandler('data-transfer:import', async () => {
-    pendingWorks = null
+    clearPendingWorks()
+    const revision = previewRevision
     const result = await dialog.showOpenDialog({
       title: '选择导出的聊天记录和设置',
       properties: ['openFile'],
@@ -151,7 +158,10 @@ export function registerDataTransferHandlers(ctx: IpcHandlerContext): void {
       if (inspection.state === 'ready') {
         const projects = expectedProjects ? await inspectCanvasProjectsFolder(filePath) : undefined
         const canvas = projects?.state === 'ready' ? { folder: projects.folder, manifest: projects.manifest } : undefined
-        pendingWorks = { token: randomUUID(), folder: inspection.folder, manifest: inspection.manifest, ...(canvas ? { canvas } : {}) }
+        if (revision !== previewRevision) return null
+        const timer = setTimeout(clearPendingWorks, 10 * 60_000)
+        timer.unref()
+        pendingWorks = { token: randomUUID(), folder: inspection.folder, manifest: inspection.manifest, ...(canvas ? { canvas } : {}), timer }
         works = { ...summarizeAccountWorks(inspection.manifest.files), state: 'ready', token: pendingWorks.token }
         if (canvas) canvasProjects = { count: canvas.manifest.projects.length, state: 'ready' }
         else if (projects && projects.state !== 'ready') canvasProjects = { count: expectedProjects, state: projects.state }
@@ -178,7 +188,7 @@ export function registerDataTransferHandlers(ctx: IpcHandlerContext): void {
     const pending = pendingWorks
     if (typeof token !== 'string' || !pending || pending.token !== token) throw new Error('请再次点击「导入」。')
     const userId = currentUserId()
-    pendingWorks = null
+    clearPendingWorks()
     const result = await worksTransfer().importFrom(userId, pending.folder, pending.manifest, pending.canvas)
     // 画布项目几个没进来、为什么，客户那句只说个数，客服看日志知道是哪一类。
     if (result.canvasProjects && (result.canvasProjects.full || result.canvasProjects.failed)) {
@@ -197,4 +207,5 @@ export function registerDataTransferHandlers(ctx: IpcHandlerContext): void {
       ...(result.canvasProjects ? { canvasProjects: result.canvasProjects } : {}),
     }
   })
+  return clearPendingWorks
 }

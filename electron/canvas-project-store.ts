@@ -52,6 +52,12 @@ interface StoredCanvasProject {
   workflow: Record<string, unknown>
 }
 
+type ProjectTimes = Pick<StoredCanvasProject, 'lastOpenedAt' | 'updatedAt'>
+
+function mostRecentlyOpenedFirst(left: ProjectTimes, right: ProjectTimes): number {
+  return right.lastOpenedAt.localeCompare(left.lastOpenedAt) || right.updatedAt.localeCompare(left.updatedAt)
+}
+
 export interface CanvasProjectAssetReference {
   projectId: string
   projectName: string
@@ -402,16 +408,18 @@ export class CanvasProjectStore {
       .filter((name) => name.endsWith('.json') && projectIdPattern.test(path.basename(name, '.json')))
       .slice(0, maximumStoredProjects)
       .map(async (name) => {
+        let stored: StoredCanvasProject
         try {
-          return { listed: project(await this.readProject(userId, path.basename(name, '.json'))) }
+          stored = await this.readProject(userId, path.basename(name, '.json'))
         } catch { return null }
+        // Skip unreadable files only. A failed reference scan must not look like an unused asset.
+        return { listed: project(stored) }
       }))
     return projects.flatMap((entry) => entry ? [entry.listed] : [])
   }
 
   async list(userId: number): Promise<CanvasStoredProjectSummary[]> {
-    return (await this.readEach(userId, (stored) => this.summary(stored)))
-      .sort((left, right) => right.lastOpenedAt.localeCompare(left.lastOpenedAt) || right.updatedAt.localeCompare(left.updatedAt))
+    return (await this.readEach(userId, (stored) => this.summary(stored))).sort(mostRecentlyOpenedFirst)
   }
 
   /**
@@ -431,7 +439,7 @@ export class CanvasProjectStore {
       },
     })))
       .filter((entry) => !entry.archived)
-      .sort((left, right) => right.lastOpenedAt.localeCompare(left.lastOpenedAt) || right.updatedAt.localeCompare(left.updatedAt))
+      .sort(mostRecentlyOpenedFirst)
       .slice(0, maximumActiveProjects)
       .map((entry) => entry.source)
   }
@@ -760,18 +768,21 @@ export class CanvasProjectStore {
   async findAssetReferences(userId: number, assetId: string): Promise<CanvasProjectAssetReference[]> {
     safeUserId(userId)
     if (!assetIdPattern.test(assetId)) throw new Error('画布资产标识格式错误')
-    const references: CanvasProjectAssetReference[] = []
-    for (const project of await this.list(userId)) {
-      const stored = await this.readProject(userId, project.id)
+    const matches = await this.readEach(userId, (stored) => {
       const nodeIds = findCanvasWorkflowAssetReferenceNodeIds(stored.workflow, assetId)
-      if (nodeIds.length > 0) references.push({
-        projectId: stored.id,
-        projectName: String(stored.workflow.name),
-        nodeIds,
-        archived: Boolean(stored.archivedAt),
-      })
-    }
-    return references
+      if (!nodeIds.length) return null
+      return {
+        lastOpenedAt: stored.lastOpenedAt,
+        updatedAt: stored.updatedAt,
+        reference: {
+          projectId: stored.id,
+          projectName: String(stored.workflow.name),
+          nodeIds,
+          archived: Boolean(stored.archivedAt),
+        },
+      }
+    })
+    return matches.filter((match) => match !== null).sort(mostRecentlyOpenedFirst).map((match) => match.reference)
   }
 
   async getWorkspaceDirectory(userId: number, projectId: string): Promise<string | null> {

@@ -518,7 +518,7 @@ export function registerIpcHandlers(options: IpcRegistrationOptions): () => void
   registerAiChatHandlers(ctx)
   registerAiVideoHandlers(ctx)
   registerAiLibraryHandlers(ctx)
-  registerDataTransferHandlers(ctx)
+  const disposeDataTransfer = registerDataTransferHandlers(ctx)
   registerCodexRemoteHandlers(ctx)
   registerCodexRemoteWeixinHandlers(ctx)
 
@@ -526,6 +526,7 @@ export function registerIpcHandlers(options: IpcRegistrationOptions): () => void
     disposeConfig()
     disposeAntigravity()
     disposeRuntimeLog()
+    disposeDataTransfer()
     ctx.sensitiveClipboard.dispose()
     unsubscribeUpdates()
     options.chatService?.dispose()

@@ -818,6 +818,13 @@ export class AiAssetStore {
     return readBoundedOwnedFile(filePath, maximumBytes)
   }
 
+  /** Imported project assets need fresh ids: on rollback the importer removes every id it received. */
+  async storeProjectImage(userId: number, bytes: Buffer, declaredMime: string): Promise<AiStoredAsset> {
+    assertUserId(userId)
+    if (!Buffer.isBuffer(bytes) || bytes.length === 0) throw new Error('图片内容无效')
+    return this.persist(userId, bytes, declaredMime)
+  }
+
   /** Stores bytes the main process prepared itself, content-addressed like storeLocalFile. */
   async storeLocalBytes(userId: number, bytes: Buffer): Promise<AiStoredAsset> {
     assertUserId(userId)

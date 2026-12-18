@@ -268,6 +268,7 @@ function trustedEvent(url = 'http://localhost:5173/', senderId = 101) {
       send: vi.fn(),
       once: vi.fn(),
       on: vi.fn(),
+      removeListener: vi.fn(),
     },
   }
 }
@@ -1810,6 +1811,44 @@ describe('registerIpcHandlers', () => {
       plain.dispose()
     })
 
+    it.each(['window', 'account', 'revision'] as const)('discards an upscale after a %s change even when a late worker replies', async (change) => {
+      const accountService = signedIn()
+      let revision = 1
+      const accountWork = createAccountWorkGate({ assertReady: () => undefined, revision: () => revision })
+      const event = trustedEvent()
+      const aiAssets = {
+        readOwned: vi.fn(async () => ({ bytes: Buffer.from('original'), asset: { width: 4, height: 3 } })),
+        storeLocalBytes: vi.fn(),
+      }
+      let signal: AbortSignal | undefined
+      const imageUpscale = {
+        upscale: vi.fn(async (request: { signal?: AbortSignal }) => {
+          signal = request.signal
+          if (change === 'window') {
+            const listener = event.sender.once.mock.calls.find(([name]) => name === 'destroyed')?.[1]
+            listener?.()
+          } else if (change === 'account') {
+            accountWork.abortQueued()
+          } else {
+            revision += 1
+          }
+          return { png: Buffer.from('late'), width: 8, height: 6 }
+        }),
+      }
+      const { dispose } = register(serviceStub(), undefined, undefined, accountService, undefined, undefined,
+        { accountWork, aiAssets: aiAssets as never }, { imageUpscale })
+      try {
+        const upscale = electronMocks.handlers.get('chat:upscale-asset')!
+        await expect(upscale(event, { assetId: imageId, scale: 2 })).rejects.toThrow(change === 'window' ? '窗口已关闭' : '账号刚刚切换')
+        if (change !== 'revision') expect(signal?.aborted).toBe(true)
+        expect(aiAssets.storeLocalBytes).not.toHaveBeenCalled()
+        expect(event.sender.removeListener).toHaveBeenCalledWith('destroyed', expect.any(Function))
+        await accountWork.whenIdle()
+      } finally {
+        dispose()
+      }
+    })
+
     it('upscales a picture from the folder that holds it into a new work and leaves the original alone', async () => {
       const original = { assetId: imageId, mimeType: 'image/png' as const, width: 320, height: 200, localUrl: 'xingmang-asset://original', fileName: 'original.png' }
       const stored = { assetId: 'U'.repeat(43), mimeType: 'image/png' as const, width: 1280, height: 800, localUrl: 'xingmang-asset://upscaled', fileName: 'upscaled.png' }
@@ -1827,7 +1866,7 @@ describe('registerIpcHandlers', () => {
 
       await expect(upscale(trustedEvent(), { assetId: imageId, scale: 4, prompt: '一只猫' })).resolves.toEqual(stored)
       expect(accountAssets.holderOf).toHaveBeenCalledWith(7, 'image', imageId)
-      expect(imageUpscale.upscale).toHaveBeenCalledWith({ bytes: Buffer.from('original-bytes'), width: 320, height: 200, scale: 4 })
+      expect(imageUpscale.upscale).toHaveBeenCalledWith({ bytes: Buffer.from('original-bytes'), width: 320, height: 200, scale: 4, signal: expect.any(AbortSignal) })
       expect(aiAssets.storeLocalBytes).toHaveBeenCalledWith(7, Buffer.from('upscaled-png'))
       expect(mediaAssets.setSource).toHaveBeenCalledWith(7, stored.assetId, 'generated', '一只猫')
 
@@ -2211,6 +2250,41 @@ describe('registerIpcHandlers', () => {
       register(serviceStub(), undefined, undefined, accountServiceStub(), undefined, undefined, {}, { worksTransfer: worksTransferStub() })
       await expect(electronMocks.handlers.get('data-transfer:export')!(trustedEvent(), { conversations: [], includeWorks: true })).rejects.toThrow('请先登录账号')
       expect(electronMocks.showOpenDialog).not.toHaveBeenCalled()
+    })
+
+    it('expires unused works previews after ten minutes and releases replaced, consumed and disposed timers', async () => {
+      const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-transfer-expiry-'))
+      const worksTransfer = worksTransferStub()
+      const { dispose } = register(serviceStub(), undefined, undefined, signedInAccount(), undefined, undefined, {}, { worksTransfer })
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      try {
+        const file = path.join(directory, '星芒聊天记录与设置.json')
+        fs.writeFileSync(file, JSON.stringify({ format: 'xingmang-data-transfer', version: 1, settings: {}, conversations: [], works: { folder: '作品', ...summary } }))
+        fs.mkdirSync(path.join(directory, '作品'))
+        fs.writeFileSync(path.join(directory, '作品', 'xingmang-works.json'), JSON.stringify({ format: 'xingmang-works', version: 1, files: [], metadata: [] }))
+        electronMocks.showOpenDialog.mockResolvedValue({ canceled: false, filePaths: [file] })
+        const preview = () => electronMocks.handlers.get('data-transfer:import')!(trustedEvent()) as Promise<{ works: { token: string } }>
+        const importWorks = electronMocks.handlers.get('data-transfer:import-works')!
+
+        const first = await preview()
+        vi.advanceTimersByTime(10 * 60_000)
+        await expect(importWorks(trustedEvent(), first.works.token)).rejects.toThrow('请再次点击「导入」。')
+        expect(worksTransfer.importFrom).not.toHaveBeenCalled()
+        await preview()
+        vi.advanceTimersByTime(60_000)
+        const replacement = await preview()
+        expect(vi.getTimerCount()).toBe(1)
+        vi.advanceTimersByTime(9 * 60_000)
+        await importWorks(trustedEvent(), replacement.works.token)
+        expect(worksTransfer.importFrom).toHaveBeenCalledTimes(1)
+        expect(vi.getTimerCount()).toBe(0)
+        await preview()
+        dispose()
+        expect(vi.getTimerCount()).toBe(0)
+      } finally {
+        vi.useRealTimers()
+        fs.rmSync(directory, { recursive: true, force: true })
+      }
     })
 
     it('imports the works beside the chosen file only with the token of that import, once', async () => {

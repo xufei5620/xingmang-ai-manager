@@ -133,6 +133,61 @@ describe('image upscale service', () => {
     expect(log).toHaveBeenCalledWith('info', 'image-upscale.done', '图片已在本机变清晰', expect.objectContaining({ width: 4, height: 3, scale: 4, threads: 3 }))
   })
 
+  it('terminates an interrupted worker once and never starts a cancelled queued request', async () => {
+    const { service, workers } = createService()
+    const active = new AbortController()
+    const queued = new AbortController()
+    const first = service.upscale({ bytes: Buffer.from('one'), scale: 2, signal: active.signal })
+    const worker = await nextWorker(workers)
+    const second = service.upscale({ bytes: Buffer.from('two'), scale: 2, signal: queued.signal })
+    queued.abort(new Error('queued cancelled'))
+    const observed = vi.fn()
+    void second.catch(observed)
+    try {
+      await vi.waitFor(() => expect(observed).toHaveBeenCalledWith(queued.signal.reason))
+    } finally {
+      active.abort(new Error('window gone'))
+      worker.emit('message', { type: 'done', png: png(), width: 8, height: 6 })
+    }
+    await expect(first).rejects.toBe(active.signal.reason)
+    await expect(second).rejects.toBe(queued.signal.reason)
+    expect(worker.terminated).toBe(1)
+    const third = service.upscale({ bytes: Buffer.from('three'), scale: 2 })
+    const next = await nextWorker(workers, 1)
+    next.emit('message', { type: 'done', png: png(), width: 8, height: 6 })
+    await expect(third).resolves.toMatchObject({ width: 8, height: 6 })
+    expect(workers).toHaveLength(2)
+  })
+
+  it('does not decode or start a worker after cancellation while loading the model', async () => {
+    const controller = new AbortController()
+    const decode = vi.fn(() => decoded())
+    const { service, workers } = createService({
+      decode,
+      readFile: async () => {
+        controller.abort(new Error('account switched'))
+        return model
+      },
+    })
+    const pending = service.upscale({ bytes: Buffer.from('one'), scale: 2, signal: controller.signal })
+    await expect(pending).rejects.toThrow('account switched')
+    expect(decode).not.toHaveBeenCalled()
+    expect(workers).toHaveLength(0)
+  })
+
+  it('terminates the worker and disarms its timer when postMessage throws', async () => {
+    vi.useFakeTimers()
+    const worker = new FakeWorker()
+    const cause = new Error('post failed')
+    vi.spyOn(worker, 'postMessage').mockImplementation(() => { throw cause })
+    const { service } = createService({ createWorker: () => worker })
+    await expect(service.upscale({ bytes: Buffer.from('one'), scale: 2 }))
+      .rejects.toMatchObject({ message: imageUpscaleMessages.failed, cause })
+    expect(worker.terminated).toBe(1)
+    worker.emit('message', { type: 'progress', done: 1, total: 2 })
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
   it('runs one picture at a time', async () => {
     const { service, workers } = createService()
     const first = service.upscale({ bytes: Buffer.from('one'), scale: 2 })

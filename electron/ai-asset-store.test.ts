@@ -149,6 +149,19 @@ describe('AiAssetStore base64 and ownership', () => {
     await expect(store.listOwned(42)).resolves.toEqual([expect.objectContaining({ assetId: first.assetId })])
   })
 
+  it('imports project bytes as a fresh validated asset so rollback cannot remove an earlier local image', async () => {
+    const store = new AiAssetStore(storeOptions())
+    const bytes = png()
+    const existing = await store.storeLocalBytes(42, bytes)
+    const imported = await store.storeProjectImage(42, bytes, 'image/png')
+    expect(imported.assetId).not.toBe(existing.assetId)
+    expect(imported).toMatchObject({ width: 2, height: 3, mimeType: 'image/png' })
+    await store.removeOwned(42, imported.assetId)
+    await expect(store.readOwned(42, existing.assetId)).resolves.toMatchObject({ bytes })
+    await expect(store.storeProjectImage(42, bytes, 'image/jpeg')).rejects.toThrow('图片响应 MIME 与实际内容不一致')
+    await expect(store.storeProjectImage(42, Buffer.alloc(0), 'image/png')).rejects.toThrow('图片内容无效')
+  })
+
   it('reads a picked file within a caller limit and stores prepared bytes content-addressed', async () => {
     const sourceRoot = temporaryDirectory()
     const sourcePath = path.join(sourceRoot, 'screenshot.png')

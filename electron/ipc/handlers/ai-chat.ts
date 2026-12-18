@@ -7,6 +7,7 @@ import { parseAiChatHistoryScope, parseAiChatHistoryWrite } from '../../ai-chat-
 import { requiredString } from '../parsers/common'
 import { parseAiChatImageInput, parseAiChatStartInput, parseAiChatUpscaleInput } from '../parsers/ai-chat'
 import { imageUpscaleMessages } from '../../image-upscale-service'
+import { staleAccountMessage } from '../../account-work-gate'
 import type { AiStoredAsset } from '../../ai-asset-store'
 import type { IpcHandlerContext } from './context'
 
@@ -104,13 +105,36 @@ export function registerAiChatHandlers(ctx: IpcHandlerContext): void {
   })
   // 「变清晰」：按编号读出这个账号的图（对话、作品库、画布项目文件夹里的都认），在本机后台线程里放大，
   // 清晰版另存进 AI 作品文件夹，原图一个字节不动。渲染层只给编号、倍数和描述，路径和字节都不出主进程。
-  registerTrustedHandler('chat:upscale-asset', async (_event, input: unknown) => {
+  registerTrustedHandler('chat:upscale-asset', async (event, input: unknown) => {
     if (!options.aiAssets || !options.imageUpscale) throw new Error('图片变清晰服务未就绪')
     const userId = currentChatUserId()
     const { assetId, scale, prompt } = parseAiChatUpscaleInput(input)
-    const holder = options.accountAssets ? (await options.accountAssets.holderOf(userId, 'image', assetId)).images : options.aiAssets
-    const source = await holder.readOwned(userId, assetId)
-    const upscaled = await options.imageUpscale.upscale({ bytes: source.bytes, width: source.asset.width, height: source.asset.height, scale })
+    // 外层的 scoped 仍跟踪最后的保存。取图、排队和本机计算这段先接上换号时的停止信号，
+    // 否则换号要等到整张图算完，事后才核对账号也来不及阻止写盘。
+    const sender = event.sender
+    if (sender.isDestroyed()) throw new Error('窗口已关闭')
+    const account = options.accountWork?.queue()
+    const windowClosed = new AbortController()
+    const onDestroyed = () => windowClosed.abort(new Error('窗口已关闭'))
+    const signal = account ? AbortSignal.any([account.signal, windowClosed.signal]) : windowClosed.signal
+    const assertCurrent = () => {
+      signal.throwIfAborted()
+      if (account && !account.isCurrent()) throw new Error(staleAccountMessage)
+      ctx.assertAccountSessionUser(userId)
+    }
+    sender.once('destroyed', onDestroyed)
+    let upscaled: Awaited<ReturnType<typeof options.imageUpscale.upscale>>
+    try {
+      const holder = await imageStoreOf(userId, assetId)
+      assertCurrent()
+      const source = await holder.readOwned(userId, assetId)
+      assertCurrent()
+      upscaled = await options.imageUpscale.upscale({ bytes: source.bytes, width: source.asset.width, height: source.asset.height, scale, signal })
+      assertCurrent()
+    } finally {
+      account?.release()
+      sender.removeListener('destroyed', onDestroyed)
+    }
     let stored: AiStoredAsset
     try {
       stored = await options.aiAssets.storeLocalBytes(userId, upscaled.png)

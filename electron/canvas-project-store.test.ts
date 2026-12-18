@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import os from 'node:os'
 import path from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { CanvasProjectStore, displayCanvasProjectName, listCanvasProjectAssetDirectories } from './canvas-project-store'
 import { setRelocatedFolderPolicy } from './relocated-folders'
 
@@ -349,6 +349,36 @@ describe('CanvasProjectStore', () => {
     roots.push(emptyTarget)
     await expect(store.duplicate(36, legacyId, '旧项目副本', emptyTarget)).rejects.toThrow('没有独立的工作文件夹')
     expect(fs.readdirSync(emptyTarget)).toEqual([])
+  })
+
+  it('reads each project once and keeps recent and archived references in list order', async () => {
+    const { root, store } = createFixture('references-once')
+    const directory = path.join(root, 'user-36')
+    fs.mkdirSync(directory)
+    const ids = [randomUUID(), randomUUID(), randomUUID()]
+    ids.forEach((id, index) => {
+      const now = new Date(Date.UTC(2026, 10, 9, 0, 0, index)).toISOString()
+      fs.writeFileSync(path.join(directory, `${id}.json`), JSON.stringify({
+        version: 1, id, createdAt: now, updatedAt: now, lastOpenedAt: now, ...(index === 1 ? { archivedAt: now } : {}),
+        workflow: JSON.parse(workflow(`引用项目 ${index}`, `node-${index}`)),
+      }))
+    })
+    const open = vi.spyOn(fs.promises, 'open')
+    try {
+      await expect(store.findAssetReferences(36, 'A'.repeat(43))).resolves.toEqual([2, 1, 0].map((index) => ({
+        projectId: ids[index], projectName: `引用项目 ${index}`, nodeIds: [`node-${index}`], archived: index === 1,
+      })))
+      expect(open.mock.calls.map(([file]) => path.basename(String(file))).sort()).toEqual(ids.map((id) => `${id}.json`).sort())
+    } finally { open.mockRestore() }
+  })
+
+  it('reports a reference scan that exceeded its budget instead of treating it as no references', async () => {
+    const { workspace, store } = createFixture('reference-budget')
+    const created = await store.create(36, '大量数据', workspace)
+    const content = JSON.parse(workflow('大量数据'))
+    content.nodes[0].data.settings = { samples: Array.from({ length: 64 }, () => Array(4_000).fill(0)) }
+    await store.save(36, created.project.id, JSON.stringify(content))
+    await expect(store.findAssetReferences(36, 'B'.repeat(43))).rejects.toThrow('画布项目资产引用数据超过扫描上限')
   })
 
   it('finds exact asset references without matching prompt substrings or other accounts', async () => {

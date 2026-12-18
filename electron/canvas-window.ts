@@ -559,7 +559,13 @@ export function createCanvasWindowController(
     window: BrowserWindow; requestId: string; authorized: boolean
     promise: Promise<boolean>; resolve(result: boolean): void; timer: ReturnType<typeof setTimeout>
   } | null = null
-  const pendingProjects = new Map<number, PendingCanvasProjectImport>()
+  const pendingProjects = new Map<number, PendingCanvasProjectImport & { timer: ReturnType<typeof setTimeout> }>()
+  function clearPendingProject(senderId: number): void {
+    const pending = pendingProjects.get(senderId)
+    if (!pending) return
+    clearTimeout(pending.timer)
+    pendingProjects.delete(senderId)
+  }
   const activeProjects = new Map<number, { userId: number; projectId: string }>()
   const localExportSessions = new Map<string, ActiveCanvasLocalExport>()
   const pendingLocalExports = new Map<number, number>()
@@ -641,7 +647,7 @@ export function createCanvasWindowController(
     try { options.canvasRuns.cancelOwner(senderId) } catch { /* best effort */ }
     abortLocalExportsForSender(senderId)
     generationAdmission.releaseOwner(senderId)
-    pendingProjects.delete(senderId)
+    clearPendingProject(senderId)
     activeProjects.delete(senderId)
     if (pendingClose?.window === window) finishPendingClose(false, '账号已切换，已取消画布关闭确认')
     try {
@@ -1773,7 +1779,13 @@ export function createCanvasWindowController(
     const previewId = createCanvasProjectPreviewId()
     // 有默认项目文件夹时导入成一个新项目（画布完善第 16 条），现在打开的项目不动；没有时照旧换掉当前画布。
     const createsProject = Boolean(options.projects && options.projectAssets && options.defaultProjectsDirectory)
-    pendingProjects.set(event.sender.id, { previewId, userId, parsed, createsProject, projectName: importedCanvasProjectName(parsed.workflow.name, filePath) })
+    // 关窗后才读完的项目不再留存。只留一份，用户没确认时十分钟后释放整个项目包。
+    if (hostClosed() || canvasWindow?.webContents !== event.sender) return null
+    const senderId = event.sender.id
+    clearPendingProject(senderId)
+    const timer = setTimeout(clearPendingProject, 10 * 60_000, senderId)
+    timer.unref()
+    pendingProjects.set(senderId, { previewId, userId, parsed, createsProject, projectName: importedCanvasProjectName(parsed.workflow.name, filePath), timer })
     return {
       previewId, name: path.basename(filePath), workflowName: String(parsed.workflow.name),
       nodeCount: (parsed.workflow.nodes as unknown[]).length,
@@ -1789,7 +1801,7 @@ export function createCanvasWindowController(
     const previewId = requiredCanvasString(previewIdInput, '画布项目预览标识', 128)
     const pending = pendingProjects.get(event.sender.id)
     if (!pending || pending.previewId !== previewId) throw new Error('画布项目预览已失效，请重新选择文件')
-    pendingProjects.delete(event.sender.id)
+    clearPendingProject(event.sender.id)
     if (pending.userId !== userId) throw new Error('账号已切换，请重新选择画布项目')
     if (pending.createsProject) return importAsNewProject(userId, pending)
     const imported: string[] = []
@@ -1800,7 +1812,7 @@ export function createCanvasWindowController(
     try {
       for (const entry of pending.parsed.assets) {
         assertCanvasUserUnchanged(userId)
-        const asset = await imageStore.storeBase64(userId, `data:${entry.mimeType};base64,${entry.bytes.toString('base64')}`)
+        const asset = await imageStore.storeProjectImage(userId, entry.bytes, entry.mimeType)
         imported.push(asset.assetId)
         await media.setSource(userId, asset.assetId, 'imported').catch((error) => {
           options.runtimeLog.log('warn', 'canvas', 'asset.source.persist.failed', '项目素材已导入，但来源信息保存失败', {
@@ -1844,7 +1856,7 @@ export function createCanvasWindowController(
       context = projectAssets.forNewWorkspace(directory)
       for (const entry of pending.parsed.assets) {
         assertCanvasUserUnchanged(userId)
-        const asset = await context.images.storeBase64(userId, `data:${entry.mimeType};base64,${entry.bytes.toString('base64')}`)
+        const asset = await context.images.storeProjectImage(userId, entry.bytes, entry.mimeType)
         imported.push(asset.assetId)
         await context.media.setSource(userId, asset.assetId, 'imported').catch((error) => {
           options.runtimeLog.log('warn', 'canvas', 'asset.source.persist.failed', '项目素材已导入，但来源信息保存失败', {
@@ -2148,7 +2160,7 @@ export function createCanvasWindowController(
       abortLocalExportsForSender(senderId)
       generationAdmission.releaseOwner(senderId)
       byteUploadAdmission.releaseOwner(senderId)
-      pendingProjects.delete(senderId)
+      clearPendingProject(senderId)
       activeProjects.delete(senderId)
       crashRecovery.dispose()
       responsiveness.dispose()
@@ -2361,6 +2373,7 @@ export function createCanvasWindowController(
     dispose() {
       const wasDisposed = disposed
       disposed = true
+      for (const senderId of pendingProjects.keys()) clearPendingProject(senderId)
       finishPendingClose(false)
       abortAllLocalExports()
       if (canvasWindow && !canvasWindow.isDestroyed()) canvasWindow.destroy()
