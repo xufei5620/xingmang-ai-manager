@@ -193,6 +193,7 @@ export function createCanvasRunService(options: CanvasRunServiceOptions) {
       executors: options.executors,
       signal: controller.signal,
       maxConcurrency: options.maxConcurrency,
+      remoteGenerationLimit: remoteGenerations,
       now: options.now,
       randomUUID,
       resolveCache: (fingerprint) => options.store.resolveCache(input.userId, fingerprint),

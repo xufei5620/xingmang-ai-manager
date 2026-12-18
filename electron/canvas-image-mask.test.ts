@@ -1,5 +1,5 @@
-import { inflateSync } from 'node:zlib'
-import { describe, expect, it } from 'vitest'
+import { createDeflate, inflateSync } from 'node:zlib'
+import { describe, expect, it, vi } from 'vitest'
 import {
   imageEditMaskModelSupported,
   parseImageEditMask,
@@ -14,6 +14,11 @@ import {
   rasterizeCanvasImageEditMask,
 } from './canvas-image-mask'
 import type { CanvasImageEditMask, CanvasImageEditMaskStroke } from './canvas-run-contract'
+
+vi.mock('node:zlib', async (original) => {
+  const zlib = await original<typeof import('node:zlib')>()
+  return { ...zlib, createDeflate: vi.fn(zlib.createDeflate) }
+})
 
 const sourceAssetId = 'a'.repeat(43)
 
@@ -177,6 +182,29 @@ describe('canvas image edit mask', () => {
     }
     expect(transparent).toBe(raster.editedPixels)
     expect(transparent).toBeGreaterThan(0)
+  })
+
+  it('keeps only the current close waiter while compressing a mask across many drains', async () => {
+    const stream = createDeflate()
+    vi.mocked(createDeflate).mockReturnValueOnce(stream)
+    const initial = stream.listenerCount('close')
+    const counts: number[] = []
+    stream.on('drain', () => counts.push(stream.listenerCount('close')))
+    const png = await buildCanvasImageMaskPng(mask(1024, 256, [{ tool: 'brush', size: 0.1, points: [{ x: 0.5, y: 0.5 }] }]))
+    expect(decodePng(png)).toMatchObject({ width: 1024, height: 256 })
+    expect(counts.length).toBeGreaterThan(1)
+    expect(Math.max(...counts)).toBeLessThanOrEqual(initial + 1)
+  })
+
+  it('releases the pending drain waiter when compression closes with an error', async () => {
+    const stream = createDeflate()
+    vi.mocked(createDeflate).mockReturnValueOnce(stream)
+    stream.on('newListener', (event) => {
+      if (event === 'drain') queueMicrotask(() => stream.destroy(new Error('compression stopped')))
+    })
+    const entry = mask(1024, 256, [{ tool: 'brush', size: 0.1, points: [{ x: 0.5, y: 0.5 }] }])
+    await expect(buildCanvasImageMaskPng(entry)).rejects.toThrow('compression stopped')
+    expect(stream.listenerCount('drain')).toBe(0)
   })
 
   it('keeps a 4096 x 4096 mask well under the 4 MB the edits endpoint accepts', async () => {

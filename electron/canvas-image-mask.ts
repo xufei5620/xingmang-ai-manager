@@ -248,10 +248,16 @@ async function deflateRows(width: number, height: number, raster: CanvasImageEdi
         if (raster.bits[index >> 3] & (1 << (index & 7))) row[1 + x * 4 + 3] = 0
       }
       if (!deflater.write(row)) {
-        // close covers a destroy while waiting, which never drains.
+        // A destroyed stream may close without draining. Remove the other
+        // listener too, so each pause retains just one pending row.
         await new Promise<void>((resolve) => {
-          deflater.once('drain', resolve)
-          deflater.once('close', resolve)
+          const resume = () => {
+            deflater.off('drain', resume)
+            deflater.off('close', resume)
+            resolve()
+          }
+          deflater.once('drain', resume)
+          deflater.once('close', resume)
         })
       }
     }
