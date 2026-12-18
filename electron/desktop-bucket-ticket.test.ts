@@ -184,6 +184,29 @@ describe('desktop bucket ticket signer', () => {
     expect(harness.fetch).toHaveBeenCalledTimes(2)
   })
 
+  it('forgets the old account URLs when another account requests a file', async () => {
+    const harness = signerHarness((keys, call) => issued(keys, `sig-${call}`))
+    await harness.signer.signedUrlFor(key, { renew: false })
+    harness.scope.current = 'xm:43'
+    await harness.signer.signedUrlFor(otherKey, { renew: false })
+    harness.scope.current = 'xm:42'
+
+    await expect(harness.signer.signedUrlFor(key, { renew: false })).resolves.toBe(signedUrl(key, 'sig-3'))
+    expect(harness.fetch).toHaveBeenCalledTimes(3)
+  })
+
+  it('evicts the least recently used URL after 256 distinct files', async () => {
+    const harness = signerHarness((keys, call) => issued(keys, `sig-${call}`))
+    const read = (index: number) => harness.signer.signedUrlFor(`${key}-${index}`, { renew: false })
+    for (let index = 0; index < 256; index++) await read(index)
+    await read(0)
+    await read(256)
+
+    await expect(read(0)).resolves.toBe(signedUrl(`${key}-0`, 'sig-1'))
+    await expect(read(1)).resolves.toBe(signedUrl(`${key}-1`, 'sig-258'))
+    expect(harness.fetch).toHaveBeenCalledTimes(258)
+  })
+
   it('keeps using the bucket on a computer whose clock runs hours ahead', async () => {
     // 服务的钟是 now，客户电脑的钟快了 8 小时；服务发的是 6 小时的地址。
     const harness = signerHarness((keys) => {

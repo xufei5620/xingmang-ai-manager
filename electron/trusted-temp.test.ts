@@ -33,6 +33,27 @@ afterEach(() => {
 })
 
 describe('trusted installer cache', () => {
+  it('retries a failed administrator probe and still refuses an unprivileged process', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-trusted-temp-test-'))
+    temporaryDirectories.push(root)
+    // 每次只模拟进程身份。探测失败和明确的普通用户都不得开始改目录权限。
+    vi.resetModules()
+    const elevation = await import('./windows-elevation')
+    const probe = vi.spyOn(elevation, 'inspectCurrentWindowsProcessAdministrator')
+      .mockRejectedValueOnce(new Error('probe timed out'))
+      .mockResolvedValue(false)
+    try {
+      const { protectWindowsDirectory } = await import('./trusted-temp')
+      for (let attempt = 0; attempt < 3; attempt++) {
+        await expect(protectWindowsDirectory(root, {}, testMachinePaths)).rejects.toThrow('管理员权限')
+      }
+      expect(probe).toHaveBeenCalledTimes(2)
+    } finally {
+      probe.mockRestore()
+      vi.resetModules()
+    }
+  })
+
   it('uses ProgramData instead of a user-writable temporary directory on Windows', () => {
     expect(trustedInstallerCacheRoot({ ProgramData: 'E:\\attacker' }, 'win32', testMachinePaths)).toBe(
       'D:\\ProgramData\\XingMangAI\\InstallerCache',

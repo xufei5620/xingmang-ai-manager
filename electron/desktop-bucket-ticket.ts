@@ -24,6 +24,7 @@ const ticketTimeoutMs = 10_000
 const maximumTicketResponseBytes = 64 * 1024
 /** 临时地址还剩不到这么久就重新要：一个大包在慢网下要下好一阵，别用快过期的那个开头。 */
 const ticketRenewMarginMs = 30 * 60_000
+const maximumIssuedTickets = 256
 /** 服务没上线时多久再问一次：不上线的那段时间里，每个文件、每次续传都去问一遍没有意义。 */
 const unavailableRetryMs = 5 * 60_000
 const redirectStatuses = new Set([301, 302, 303, 307, 308])
@@ -161,7 +162,16 @@ export function createDesktopBucketTicketSigner(options: DesktopBucketTicketSign
     }
     const url = reply.urls.get(key)
     if (!url) return null
+    // 只在拿到新地址时清理，续传命中仍只需查一个文件。上个账号的地址也不再保留。
+    const issuedAt = now()
+    for (const [cacheKey, ticket] of issued) {
+      if (ticket.scope !== scope || ticket.expiresAt - issuedAt <= ticketRenewMarginMs) issued.delete(cacheKey)
+    }
     issued.set(`${scope}\n${key}`, { scope, url, expiresAt: reply.expiresAt })
+    if (issued.size > maximumIssuedTickets) {
+      const oldest = issued.keys().next().value
+      if (oldest !== undefined) issued.delete(oldest)
+    }
     return url
   }
 
@@ -173,7 +183,13 @@ export function createDesktopBucketTicketSigner(options: DesktopBucketTicketSign
       const cacheKey = `${scope}\n${key}`
       if (renew) issued.delete(cacheKey)
       const cached = issued.get(cacheKey)
-      if (cached && cached.expiresAt - now() > ticketRenewMarginMs) return cached.url
+      if (cached) {
+        issued.delete(cacheKey)
+        if (cached.expiresAt - now() > ticketRenewMarginMs) {
+          issued.set(cacheKey, cached)
+          return cached.url
+        }
+      }
       if (!renew && unavailableUntil?.scope === scope && now() < unavailableUntil.until) return null
       let asked = pending.get(cacheKey)
       if (!asked) {

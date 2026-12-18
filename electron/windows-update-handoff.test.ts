@@ -175,6 +175,48 @@ describe('windows update handoff', () => {
     expect(new Set(reads)).toEqual(new Set([`C:\\Windows\\Temp\\xingmang-update-status-${nonce}.json`]))
   })
 
+  it('does not start an installer if the request ends while recording the attempt', async () => {
+    const controller = new AbortController()
+    const { handoff, dependencies } = harness([status('verified')], {
+      rememberAttempt: async () => { controller.abort() },
+    })
+
+    await expect(handoff.start(updatePackage, controller.signal)).resolves.toEqual({ kind: 'cancelled' })
+    expect(dependencies.launch).not.toHaveBeenCalled()
+    expect(dependencies.readStatus).not.toHaveBeenCalled()
+  })
+
+  it('stops waiting between status reads immediately when the request ends', async () => {
+    vi.useFakeTimers()
+    try {
+      const controller = new AbortController()
+      const { handoff, reads } = harness([status('started'), status('verified')], { sleep: undefined })
+      const outcome = handoff.start(updatePackage, controller.signal)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(reads).toHaveLength(1)
+      expect(vi.getTimerCount()).toBe(1)
+      controller.abort()
+
+      expect(vi.getTimerCount()).toBe(0)
+      await expect(outcome).resolves.toEqual({ kind: 'cancelled' })
+      expect(reads).toHaveLength(1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('discards the final status if the request ends while it is being read', async () => {
+    const controller = new AbortController()
+    const { handoff } = harness([], {
+      readStatus: async () => {
+        controller.abort()
+        return status('verified')
+      },
+    })
+
+    await expect(handoff.start(updatePackage, controller.signal)).resolves.toEqual({ kind: 'cancelled' })
+  })
+
   it('reports a mismatch from the script', async () => {
     const { handoff } = harness([status('started'), status('mismatch')])
     await expect(handoff.start(updatePackage)).resolves.toEqual({ kind: 'mismatch' })

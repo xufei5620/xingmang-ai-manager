@@ -1,7 +1,11 @@
-import { describe, expect, it } from 'vitest'
+import { spawn } from 'node:child_process'
+import { EventEmitter } from 'node:events'
+import { PassThrough } from 'node:stream'
+import { describe, expect, it, vi } from 'vitest'
 import {
   createProgramFilesAclCache,
   deriveWindowsSystemRoot,
+  inspectProgramFilesAclAsync,
   isTrustedWindowsMachinePath,
   pathWithinWindowsRoot,
   primeTrustedWindowsMachinePath,
@@ -10,6 +14,11 @@ import {
   resolveWindowsMachinePaths,
   validateWindowsMachineAclSnapshot,
 } from './windows-machine-paths'
+
+vi.mock('node:child_process', async (importOriginal) => ({
+  ...await importOriginal<typeof import('node:child_process')>(),
+  spawn: vi.fn(),
+}))
 
 const sharedObjects = [
   'D:\\Windows\\SYSTEM32\\ntdll.dll',
@@ -233,6 +242,30 @@ describe('Program Files ACL cache', () => {
     cache.write('D:\\Program Files\\Vendor', false, 0)
 
     expect(cache.read('D:\\Program Files\\Vendor', 10)).toBe(false)
+  })
+
+  it('evicts the least recently used verdict without renewing the trust lifetime', () => {
+    const cache = createProgramFilesAclCache(60_000)
+    for (let index = 0; index < 512; index++) cache.write(String(index), true, 0)
+    expect(cache.read('0', 59_990)).toBe(true)
+    cache.write('512', false, 59_991)
+    expect(cache.read('1', 59_992)).toBeNull()
+    expect(cache.read('0', 59_993)).toBe(true)
+    expect(cache.read('512', 59_994)).toBe(false)
+    expect(cache.read('0', 60_000)).toBeNull()
+  })
+
+  it('closes the probe output pipe when the ACL response is too large', async () => {
+    const stdout = new PassThrough()
+    const child = Object.assign(new EventEmitter(), { stdout, kill: vi.fn() })
+    vi.mocked(spawn).mockReturnValueOnce(child as unknown as ReturnType<typeof spawn>)
+    const roots = resolveWindowsMachinePaths({ platform: 'win32', sharedObjects, resolveKnownFolders: () => ({}) })
+    const result = inspectProgramFilesAclAsync(roots.programFiles, roots.programFiles, roots)
+    stdout.write(Buffer.alloc(512 * 1024 + 1))
+
+    await expect(result).rejects.toThrow('output exceeded its bound')
+    expect(child.kill).toHaveBeenCalledOnce()
+    expect(stdout.destroyed).toBe(true)
   })
 
   it('returns nothing for a key that was never probed', () => {

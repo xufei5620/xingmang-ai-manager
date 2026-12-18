@@ -80,9 +80,10 @@ function createWindowsInstallHandoff(
       throw cause
     }),
   })
-  return async (updatePackage) => {
+  return async (updatePackage, signal) => {
     runtimeLog.log('info', 'updater', 'install.handoff.start', `把 ${updatePackage.version} 交给安装程序，等授权和核对`)
-    const outcome = await handoff.start(updatePackage)
+    const outcome = await handoff.start(updatePackage, signal)
+    if (signal.aborted) return outcome
     if (outcome.kind === 'failed') {
       runtimeLog.log('warn', 'updater', 'install.handoff.failed', `${updatePackage.version} 没有交给安装程序`, { reason: outcome.reason })
     } else if (outcome.kind === 'blocked') {

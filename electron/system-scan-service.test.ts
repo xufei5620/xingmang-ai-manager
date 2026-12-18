@@ -3,7 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AppSettingsStore } from './app-settings'
-import { createSystemScanService } from './system-scan-service'
+import { createSystemScanService, detectNetworkLocation } from './system-scan-service'
 import type { DesktopAppStatus, SystemServiceOptions } from './system-service'
 import { createServiceContext } from './system-service-context'
 
@@ -69,6 +69,38 @@ describe('system scan service', () => {
     await expect(service.inspectNetworkRegion()).resolves.toBe('mainland-china')
     await expect(service.inspectNetworkRegion()).resolves.toBe('mainland-china')
     expect(networkLocationFetch).toHaveBeenCalledTimes(1)
+  })
+
+  it('reads a full JSON location reply when the primary and text probes fail', async () => {
+    const body = JSON.stringify({
+      ip: '203.0.113.8', country_code: 'US', country_name: 'United States', region: 'California',
+      city: 'San Francisco', timezone: 'America/Los_Angeles', utc_offset: '-0800', currency: 'USD',
+      languages: 'en-US,es-US', country_calling_code: '+1', continent_code: 'NA', network: '203.0.113.0/24',
+    })
+    expect(Buffer.byteLength(body)).toBeGreaterThan(256)
+    const probe = vi.fn<typeof fetch>(async (url) => String(url).includes('ipapi.co')
+      ? new Response(body)
+      : new Response('', { status: 503 }))
+
+    await expect(detectNetworkLocation(probe)).resolves.toMatchObject({
+      publicIp: '203.0.113.8', countryCode: 'US', region: 'outside-mainland-china', error: null,
+    })
+    expect(probe).toHaveBeenCalledTimes(3)
+  })
+
+  it('skips an oversized JSON location reply and uses the next provider', async () => {
+    const probe = vi.fn<typeof fetch>(async (url) => {
+      if (String(url).includes('ipapi.co')) {
+        return new Response(JSON.stringify({ ip: '203.0.113.8', country_code: 'US', extra: 'x'.repeat(8 * 1024) }))
+      }
+      if (String(url).includes('ipinfo.io')) return new Response(JSON.stringify({ ip: '192.0.2.1', country: 'CN' }))
+      return new Response('', { status: 503 })
+    })
+
+    await expect(detectNetworkLocation(probe)).resolves.toMatchObject({
+      publicIp: '192.0.2.1', countryCode: 'CN', region: 'mainland-china', error: null,
+    })
+    expect(probe).toHaveBeenCalledTimes(4)
   })
 
   it('reports a tool as missing when its command is not found', async () => {

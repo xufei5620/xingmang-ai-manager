@@ -47,7 +47,7 @@ async function installWithMainWindow(contentWidth: number) {
   const main = fakeMainWindow(contentWidth)
   app.emit('browser-window-created', {}, main.window)
   await Promise.resolve()
-  return { ...main, settingsFile, userData }
+  return { ...main, settingsFile, userData, app }
 }
 
 describe('renderer-v2 platform zoom (0.2.24 性能深查 R5)', () => {
@@ -61,6 +61,21 @@ describe('renderer-v2 platform zoom (0.2.24 性能深查 R5)', () => {
     expect(setZoomFactor).toHaveBeenLastCalledWith(calculatePlatformZoom(1600, '90'))
     expect(watchFile).not.toHaveBeenCalled()
     emitter.emit('closed')
+  })
+
+  it.each(['closed', 'will-quit'])('removes the window and web contents listeners on %s', async (event) => {
+    const { app, emitter, window } = await installWithMainWindow(1600)
+    const contents = window.webContents
+    expect(emitter.listenerCount('resize')).toBe(1)
+    expect(contents.listenerCount('did-finish-load')).toBe(1)
+    expect(contents.listenerCount('before-input-event')).toBe(1)
+
+    if (event === 'closed') emitter.emit('closed')
+    else app.emit('will-quit')
+
+    expect(emitter.listenerCount('resize')).toBe(0)
+    expect(contents.listenerCount('did-finish-load')).toBe(0)
+    expect(contents.listenerCount('before-input-event')).toBe(0)
   })
 
   it('stops following settings once the main window is closed', async () => {

@@ -296,7 +296,11 @@ async function currentProcessIsAdministrator(
   env: NodeJS.ProcessEnv,
   machinePaths: WindowsMachinePaths,
 ): Promise<boolean> {
-  administratorCheck ??= inspectCurrentWindowsProcessAdministrator({ env, machinePaths }).catch(() => false)
+  // 超时或输出异常时这一次仍拒绝加固，下次重试。只有明确的进程身份能复用。
+  administratorCheck ??= inspectCurrentWindowsProcessAdministrator({ env, machinePaths }).catch(() => {
+    administratorCheck = null
+    return false
+  })
   return administratorCheck
 }
 
@@ -450,7 +454,7 @@ async function createWindowsDirectoryLevels(
 /** 同一个受保护根的加固必须串行。加固先收紧根（根全程只给 SYSTEM/Administrators），
  * 再重置根里面的内容、改属主，整棵树的这几步并发跑会互相看到对方改了一半的 ACL。
  * MCP、Plugins、环境扫描都会各自触发 ensure，并发是常态而非例外。 */
-const trustedDirectoryQueue = new Map<string, Promise<unknown>>()
+const trustedDirectoryQueue = new Map<string, Promise<void>>()
 
 export function ensureTrustedDirectory(
   directory: string,
@@ -458,10 +462,13 @@ export function ensureTrustedDirectory(
 ): Promise<void> {
   const key = path.resolve(directory).toLowerCase()
   const previous = trustedDirectoryQueue.get(key) ?? Promise.resolve()
-  const run = previous
-    .catch(() => undefined)
-    .then(() => ensureTrustedDirectoryExclusive(directory, options))
-  trustedDirectoryQueue.set(key, run.catch(() => undefined))
+  const run = previous.then(() => ensureTrustedDirectoryExclusive(directory, options))
+  const tail = run.catch(() => undefined)
+  trustedDirectoryQueue.set(key, tail)
+  // 每次安装都可能有新临时目录。只允许最后排入的那次收掉同一路径的队列。
+  void tail.then(() => {
+    if (trustedDirectoryQueue.get(key) === tail) trustedDirectoryQueue.delete(key)
+  })
   return run
 }
 
