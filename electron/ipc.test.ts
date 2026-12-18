@@ -17,10 +17,11 @@ import { resolveRelaySite, sub2ApiSupportServiceUrl, supportServiceUrl } from '.
 import { savedAccountId } from './saved-accounts'
 import { createAccountWorkGate, type QueuedAccountWork } from './account-work-gate'
 import { accelerationBonusCode } from './acceleration-contract'
-import { managedCliKeyProfiles, providerIds } from './catalog'
+import { managedCliKeyProfiles, providerIds, resolveManagedCliKeyProfiles } from './catalog'
 import { inheritedKeyExpiredMessage, managedKeyQuotaExhaustedMessage, revokedAccountKeyMessage } from './account-key-quota'
 import { DEFAULT_CODEX_MODEL } from './cli-model-defaults'
-import { createManagedKeyReplacementStore, managedKeyReplacementUnreadableRevokeMessage, type ManagedKeyReplacementStore } from './managed-key-replacement-store'
+import { createManagedKeyReplacementStore, createMemoryManagedKeyReplacementStore, managedKeyReplacementUnreadableRevokeMessage, type ManagedKeyReplacementStore } from './managed-key-replacement-store'
+import type { StoredManagedCliKey } from './managed-cli-key-store'
 import { externalUrlBlockedErrorName, isExternalUrlBlockedError } from './external-url-blocked'
 import { XINGMANG_AI_SKILL_KEY_NAME, XINGMANG_IMAGE_MCP_NO_NODE_WARNING, resolveXingmangAiBundledSkillRoot } from './xingmang-ai-skill'
 import { noteRequestDiagnostics, requestDiagnosticsOf } from './request-diagnostics'
@@ -9077,9 +9078,9 @@ describe('hand-written parse validators in ipc.ts (issue #15)', () => {
         keyReplacements?: ManagedKeyReplacementStore,
         cached = true,
         extraOptions: Partial<Parameters<typeof registerIpcHandlers>[0]> = {},
+        accountService = accountServiceStub(),
       ) {
         const service = serviceStub()
-        const accountService = accountServiceStub()
         vi.mocked(accountService.getSessionState).mockReturnValue({ authenticated: true, account })
         vi.mocked(accountService.revokeKey).mockResolvedValue(undefined)
         if (key instanceof Error) vi.mocked(accountService.listKeys).mockRejectedValue(key)
@@ -9256,6 +9257,170 @@ describe('hand-written parse validators in ipc.ts (issue #15)', () => {
         vi.mocked(accountService.provisionCliKey).mockClear()
         await expect(configureCodex()).resolves.toEqual({ configured: ['codex'], failed: [] })
         expect(accountService.provisionCliKey).toHaveBeenCalledWith({ name: codex.keyName, group: codex.group })
+      })
+
+      // KEY-04：一次确认只换点名的工具。另一把到期的要一直等，登录同步也不能顺手帮它确认。
+      async function twoExpiredTools(siteId: 'solov' | 'solov-api') {
+        const replacements = createMemoryManagedKeyReplacementStore()
+        const expired = { remainQuota: siteId === 'solov' ? 5000 : 1.25, unlimitedQuota: false, expiredAt: '2020-01-01T00:00:00.000Z' }
+        const other = { ...expired, remainQuota: 17 }
+        await replacements.set(`${siteId}:42:codex`, expired)
+        await replacements.set(`${siteId}:42:claude`, other)
+        const profiles = resolveManagedCliKeyProfiles(siteId)
+        const accountService = Object.assign(accountServiceStub(), { getActiveSiteId: vi.fn(() => siteId) })
+        const { service, managedCliKeys } = setup(accountKey({}), replacements, false, {}, accountService)
+        vi.mocked(accountService.listUsableGroups).mockResolvedValue(Object.values(profiles).map(({ group }) => ({ name: group, description: '', ratio: 1 })))
+        vi.mocked(accountService.getSubscriptionSelf).mockResolvedValue({ billingPreference: null, activeSubscriptions: [], allSubscriptions: [] })
+        vi.mocked(service.fetchAvailableModels).mockResolvedValue([DEFAULT_CODEX_MODEL, 'claude-opus-5-5'])
+        let cached: StoredManagedCliKey[] = []
+        managedCliKeys.getSiteId = accountService.getActiveSiteId
+        vi.mocked(managedCliKeys.read).mockImplementation(async () => [...cached])
+        vi.mocked(managedCliKeys.save).mockImplementation(async (_id, keys) => { cached = [...keys] })
+        const confirm = (provider: 'codex' | 'claude') => electronMocks.handlers.get('account:configure-managed-clis')!(trustedEvent(), {
+          providers: [provider], preferredModels: {}, intent: 'explicit', mode: 'merge', confirmExpiredReplacement: true,
+        })
+        return { confirm, accountService, service, managedCliKeys, replacements, expired, other, profiles }
+      }
+
+      it.each(['solov', 'solov-api'] as const)('honours only the named expiry confirmation on %s and leaves the other tool waiting', async (siteId) => {
+        const { confirm, accountService, service, replacements, expired, other, profiles } = await twoExpiredTools(siteId)
+        const otherSite = siteId === 'solov' ? 'solov-api' : 'solov'
+        await replacements.set(`${otherSite}:42:codex`, other)
+        await replacements.set(`${siteId}:43:codex`, other)
+
+        await expect(confirm('codex')).resolves.toEqual({ configured: ['codex'], failed: [] })
+
+        expect(accountService.provisionCliKey).toHaveBeenCalledExactlyOnceWith({
+          name: profiles.codex.keyName, group: profiles.codex.group, remainQuota: expired.remainQuota, unlimitedQuota: false, expiredTime: -1, fresh: true,
+        })
+        expect(service.saveConfig).toHaveBeenCalledTimes(1)
+        expect(await replacements.get(`${siteId}:42:codex`)).toBeNull()
+        expect(await replacements.get(`${otherSite}:42:codex`)).toEqual(other)
+        expect(await replacements.get(`${siteId}:43:codex`)).toEqual(other)
+        await expect(electronMocks.handlers.get('account:sync-managed-cli-keys')!(trustedEvent())).resolves.toMatchObject({
+          failed: [expect.objectContaining({ provider: 'claude', message: inheritedKeyExpiredMessage })],
+        })
+        expect(await replacements.get(`${siteId}:42:claude`)).toEqual(other)
+        expect(accountService.provisionCliKey).not.toHaveBeenCalledWith(expect.objectContaining({ name: profiles.claude.keyName }))
+        expect(accountService.provisionCliKey).toHaveBeenCalledWith({ name: profiles.grok.keyName, group: profiles.grok.group })
+        await expect(confirm('claude')).resolves.toEqual({ configured: ['claude'], failed: [] })
+        expect(accountService.provisionCliKey).toHaveBeenCalledWith(expect.objectContaining({
+          name: profiles.claude.keyName, remainQuota: other.remainQuota, expiredTime: -1, fresh: true,
+        }))
+        expect(await replacements.get(`${siteId}:42:claude`)).toBeNull()
+      })
+
+      it('separates concurrent confirmations and preserves unrelated cache entries even if their groups moved', async () => {
+        const { confirm, accountService, managedCliKeys, profiles } = await twoExpiredTools('solov')
+        const untouched: StoredManagedCliKey[] = [
+          { provider: 'grok', id: 3, group: 'Grok-Old', name: profiles.grok.keyName, key: 'sk-grok-old' },
+          { provider: 'gemini', id: 4, group: 'Gemini-Old', name: profiles.gemini.keyName, key: 'sk-gemini-old' },
+        ]
+        await managedCliKeys.save(42, untouched)
+        vi.mocked(managedCliKeys.save).mockClear()
+        await expect(Promise.all([confirm('codex'), confirm('claude')])).resolves.toEqual([
+          { configured: ['codex'], failed: [] }, { configured: ['claude'], failed: [] },
+        ])
+        expect(vi.mocked(accountService.provisionCliKey).mock.calls.map(([input]) => input?.name)).toEqual([profiles.codex.keyName, profiles.claude.keyName])
+        expect(managedCliKeys.save).toHaveBeenCalledTimes(2)
+        expect(await managedCliKeys.read(42)).toEqual([
+          expect.objectContaining({ provider: 'claude', key: `sk-new-${profiles.claude.keyName}` }),
+          expect.objectContaining({ provider: 'codex', key: `sk-new-${profiles.codex.keyName}` }),
+          ...untouched,
+        ])
+      })
+
+      it('does not apply a confirmation to another site with the same user id while the saved limits are being read', async () => {
+        const { confirm, accountService, service, replacements, expired } = await twoExpiredTools('solov')
+        const read = replacements.get
+        vi.spyOn(replacements, 'get').mockImplementation(async (slot) => {
+          const limit = await read(slot)
+          if (slot === 'solov:42:codex') accountService.getActiveSiteId.mockReturnValue('solov-api')
+          return limit
+        })
+
+        await expect(confirm('codex')).rejects.toThrow('账号已切换')
+        expect(accountService.provisionCliKey).not.toHaveBeenCalled()
+        expect(service.saveConfig).not.toHaveBeenCalled()
+        expect(await read('solov:42:codex')).toEqual(expired)
+      })
+
+      it('keeps a concurrent plain retry separate but shares the same confirmed issuance on a double click', async () => {
+        const { confirm, accountService, profiles, replacements, other } = await twoExpiredTools('solov')
+        await expect(Promise.all([configureCodex(), confirm('codex'), confirm('codex')])).resolves.toEqual([
+          { configured: [], failed: [{ provider: 'codex', message: inheritedKeyExpiredMessage }] },
+          { configured: ['codex'], failed: [] },
+          { configured: ['codex'], failed: [] },
+        ])
+        const issues = vi.mocked(accountService.provisionCliKey).mock.calls.filter(([input]) => input?.name === profiles.codex.keyName)
+        expect(issues).toHaveLength(1)
+        expect(issues[0][0]).toMatchObject({ remainQuota: 5000, expiredTime: -1, fresh: true })
+        expect(await replacements.get('solov:42:claude')).toEqual(other)
+      })
+
+      it.each([false, true])('reuses the confirmed capped key after a model check failed (cleanup failed: %s)', async (cleanupFailed) => {
+        const { confirm, accountService, service, replacements, expired, other } = await twoExpiredTools('solov')
+        if (cleanupFailed) vi.spyOn(replacements, 'remove').mockRejectedValueOnce(new Error('未能保存换新记录'))
+        vi.mocked(service.fetchAvailableModels).mockRejectedValueOnce(new Error('模型查询失败，服务返回 401'))
+
+        await expect(confirm('codex')).resolves.toMatchObject({ configured: [], failed: [{ provider: 'codex' }] })
+        expect(await replacements.get('solov:42:codex')).toEqual(cleanupFailed ? expired : null)
+        await expect(confirm('codex')).resolves.toEqual({ configured: ['codex'], failed: [] })
+        expect(accountService.provisionCliKey).toHaveBeenCalledTimes(1)
+        expect(await replacements.get('solov:42:codex')).toBeNull()
+        expect(await replacements.get('solov:42:claude')).toEqual(other)
+        expect(service.saveConfig).toHaveBeenCalledWith(
+          expect.objectContaining({ provider: 'codex', apiKey: `sk-new-${codex.keyName}` }), false, expect.any(Function), expect.any(Object),
+        )
+      })
+
+      it.each([false, true])('never reuses a pre-revocation cache entry in place of the confirmed key (cleanup failed: %s)', async (cleanupFailed) => {
+        const { confirm, accountService, service, managedCliKeys, replacements } = await twoExpiredTools('solov')
+        if (cleanupFailed) vi.spyOn(replacements, 'remove').mockRejectedValueOnce(new Error('未能保存换新记录'))
+        const old: StoredManagedCliKey = { id: 7, provider: 'codex', group: codex.group, name: codex.keyName, key: 'sk-old' }
+        await managedCliKeys.save(42, [old])
+        vi.mocked(service.fetchAvailableModels).mockRejectedValueOnce(new Error('查询失败'))
+        await expect(confirm('codex')).resolves.toMatchObject({ configured: [] })
+        expect(service.fetchAvailableModels).toHaveBeenCalledWith(`sk-new-${codex.keyName}`, { bypassCache: true })
+        await managedCliKeys.save(42, [old])
+
+        await expect(confirm('codex')).resolves.toMatchObject({ configured: [], failed: [{ provider: 'codex' }] })
+        expect(accountService.provisionCliKey).toHaveBeenCalledTimes(1)
+        expect(service.fetchAvailableModels).toHaveBeenCalledTimes(1)
+        expect(service.saveConfig).not.toHaveBeenCalled()
+      })
+
+      it('does not reuse an earlier confirmation when the pending cap has changed', async () => {
+        const { confirm, accountService, service, replacements, expired } = await twoExpiredTools('solov')
+        vi.spyOn(replacements, 'remove').mockRejectedValueOnce(new Error('未能保存换新记录'))
+        vi.mocked(service.fetchAvailableModels).mockRejectedValueOnce(new Error('查询失败'))
+        await expect(confirm('codex')).resolves.toMatchObject({ configured: [] })
+        await replacements.set('solov:42:codex', { ...expired, remainQuota: 24 })
+
+        await expect(confirm('codex')).resolves.toEqual({ configured: ['codex'], failed: [] })
+        expect(accountService.provisionCliKey).toHaveBeenLastCalledWith(expect.objectContaining({ remainQuota: 24, fresh: true }))
+      })
+
+      it('does not issue a default key for a stale confirmation or reset other limits on a read error', async () => {
+        const { confirm, accountService, replacements, other, service } = await twoExpiredTools('solov')
+        await replacements.remove('solov:42:codex')
+        await expect(confirm('codex')).resolves.toMatchObject({ configured: [], failed: [{ provider: 'codex' }] })
+        vi.spyOn(replacements, 'get').mockRejectedValueOnce(new Error('读取失败'))
+        await expect(confirm('codex')).resolves.toMatchObject({ configured: [], failed: [{ provider: 'codex' }] })
+        expect(await replacements.get('solov:42:claude')).toEqual(other)
+        expect(accountService.provisionCliKey).not.toHaveBeenCalled()
+        expect(service.saveConfig).not.toHaveBeenCalled()
+      })
+
+      it('keeps even an expiry-only record if the confirmed replacement fails', async () => {
+        const { confirm, accountService, replacements, expired, other } = await twoExpiredTools('solov')
+        const expiryOnly = { ...expired, unlimitedQuota: true, remainQuota: 0 }
+        await replacements.set('solov:42:codex', expiryOnly)
+        vi.mocked(accountService.provisionCliKey).mockRejectedValue(new Error('签发失败'))
+
+        await expect(confirm('codex')).resolves.toEqual({ configured: [], failed: [{ provider: 'codex', message: '签发失败' }] })
+        expect(await replacements.get('solov:42:codex')).toEqual(expiryOnly)
+        expect(await replacements.get('solov:42:claude')).toEqual(other)
       })
 
       it('accepts the expiry confirmation only for one explicitly named tool in merge mode', async () => {
@@ -10255,6 +10420,157 @@ describe('hand-written parse validators in ipc.ts (issue #15)', () => {
       } finally {
         fs.rmSync(userHome, { recursive: true, force: true })
       }
+    })
+
+    async function switchedSkillFixture(siteId: 'solov' | 'solov-api', run: (fixture: {
+      switchAccount: (failure?: 'rejected' | 'wrong-target') => Promise<unknown>
+      write: (provider: 'codex' | 'claude') => Promise<unknown>
+      config: () => Record<string, unknown>
+      accountService: NewApiClientService
+      service: SystemService
+      cache: NonNullable<Parameters<typeof registerIpcHandlers>[0]['managedCliKeys']>
+      syncImageMcp: ReturnType<typeof vi.fn>
+      setUser: (userId: number) => void
+      userHome: string
+    }) => Promise<void>) {
+      const userHome = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-switch-picked-skill-'))
+      try {
+        const directory = path.join(userHome, '.agents', 'skills', 'images')
+        fs.mkdirSync(directory, { recursive: true })
+        fs.writeFileSync(path.join(directory, '.xingmang-managed.json'), '{"version":1,"files":{}}\n')
+        fs.writeFileSync(path.join(directory, 'SKILL.md'), '---\nname: images\n---\n')
+        const file = path.join(directory, 'config.json')
+        fs.writeFileSync(file, JSON.stringify({ baseUrl: 'https://xm.solov.cc', group: '图片模型', apiKey: 'sk-previous-account' }))
+        const origin = siteId === 'solov' ? 'https://xm.solov.cc' : 'https://api.solov.cc'
+        const imageGroup = siteId === 'solov' ? '图片模型' : 'GPT-image2'
+        const accountService = accountServiceStub()
+        const service = serviceStub()
+        const setUser = (userId: number) => {
+          vi.mocked(accountService.getSessionState).mockReturnValue({ authenticated: true, siteId, account: { userId } } as never)
+        }
+        setUser(8)
+        vi.mocked(accountService.listUsableGroups).mockResolvedValue([{ name: imageGroup, description: '', ratio: 1 }])
+        vi.mocked(accountService.getSubscriptionSelf).mockResolvedValue({ billingPreference: null, activeSubscriptions: [], allSubscriptions: [] })
+        vi.mocked(accountService.provisionCliKey).mockImplementation(async (input) => ({ id: 23, name: input?.name ?? 'tool', key: 'sk-target-tool' }))
+        vi.mocked(service.revealApiKey).mockReturnValue('sk-target-tool')
+        vi.mocked(service.fetchAvailableModels).mockResolvedValue(['claude-opus-5-5', DEFAULT_CODEX_MODEL])
+        vi.mocked(service.getConfig).mockReturnValue({ providers: { codex: { baseUrl: `${origin}/v1` } } } as never)
+        const realmAccounts = {
+          switchSavedAccount: vi.fn(async () => {
+            setUser(9)
+            return accountService.getSessionState()
+          }),
+          getSiteId: () => siteId,
+        }
+        let stored: StoredManagedCliKey[] = []
+        const cache = {
+          getSiteId: () => siteId,
+          read: vi.fn(async () => stored),
+          save: vi.fn(async (_userId: number, keys: readonly StoredManagedCliKey[]) => { stored = [...keys] }),
+          remove: vi.fn(),
+          readSkillKeys: vi.fn(async (userId: number) => userId === 9 ? {
+            image: { id: 72, group: imageGroup, name: XINGMANG_AI_SKILL_KEY_NAME, key: 'sk-target-image' },
+            codex: { id: 73, group: 'GPT', name: managedCliKeyProfiles.codex.keyName, key: 'sk-target-skill-codex' },
+          } : undefined),
+        }
+        const syncImageMcp = vi.fn(async () => [])
+        register(service, 'C:\\app-data\\logs', undefined, accountService, undefined, cache, {
+          realmAccounts: realmAccounts as never,
+          xingmangAiSkill: { bundledRoot: path.join(userHome, 'must-not-install'), userHome, syncImageMcp },
+        })
+        await run({
+          switchAccount: async (failure) => {
+            if (failure === 'rejected') realmAccounts.switchSavedAccount.mockRejectedValueOnce(new Error('切换失败'))
+            return electronMocks.handlers.get('account:switch-saved')!(trustedEvent(), savedAccountId(origin, failure === 'wrong-target' ? 10 : 9))
+          },
+          write: async (provider) => electronMocks.handlers.get('account:configure-managed-clis')!(trustedEvent(), {
+            providers: [provider], preferredModels: {}, intent: 'explicit',
+          }),
+          config: () => JSON.parse(fs.readFileSync(file, 'utf8')),
+          service, accountService, cache, syncImageMcp, setUser, userHome,
+        })
+      } finally {
+        fs.rmSync(userHome, { recursive: true, force: true })
+      }
+    }
+
+    it.each(['solov', 'solov-api'] as const)('restores only an installed image Skill from the switched account cache after a picked tool succeeds on %s', async (siteId) => {
+      await switchedSkillFixture(siteId, async ({ switchAccount, config, write, accountService, cache, service, syncImageMcp, userHome }) => {
+        await switchAccount()
+        expect(config()).not.toHaveProperty('apiKey')
+        expect(cache.readSkillKeys).not.toHaveBeenCalled()
+        expect(accountService.provisionCliKey).not.toHaveBeenCalled()
+        await expect(write('claude')).resolves.toEqual({ configured: ['claude'], failed: [] })
+        expect(config()).toMatchObject({ apiKey: 'sk-target-image', baseUrl: siteId === 'solov' ? 'https://xm.solov.cc' : 'https://api.solov.cc' })
+        if (siteId === 'solov-api') expect(config()).not.toHaveProperty('codexApiKey')
+        else expect(config()).toHaveProperty('codexApiKey', 'sk-target-skill-codex')
+        expect(cache.readSkillKeys).toHaveBeenCalledWith(9)
+        expect(accountService.provisionCliKey).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ name: managedCliKeyProfiles.claude.keyName }))
+        expect(service.saveConfig).toHaveBeenCalledTimes(1)
+        expect(syncImageMcp).not.toHaveBeenCalled()
+        expect(fs.readdirSync(userHome)).toEqual(['.agents'])
+      })
+    })
+
+    it('preserves the current skill on a failed switch and never restores for a different target', async () => {
+      await switchedSkillFixture('solov', async ({ switchAccount, config, write, accountService, cache }) => {
+        await expect(switchAccount('rejected')).rejects.toThrow('切换失败')
+        expect(config()).toHaveProperty('apiKey', 'sk-previous-account')
+        expect(accountService.provisionCliKey).not.toHaveBeenCalled()
+        await switchAccount('wrong-target')
+        await write('claude')
+        expect(cache.readSkillKeys).not.toHaveBeenCalled()
+        expect(config()).not.toHaveProperty('apiKey')
+      })
+    })
+
+    it.each(['foreign-route', 'no-managed-install', 'new-session'] as const)('skips the switched skill without the original owner and destination: %s', async (condition) => {
+      await switchedSkillFixture('solov-api', async ({ switchAccount, config, write, service, cache, accountService, userHome }) => {
+        await switchAccount()
+        if (condition === 'foreign-route') {
+          vi.mocked(service.getConfig).mockReturnValue({ providers: { codex: { baseUrl: 'https://xm.solov.cc/v1' } } } as never)
+        } else if (condition === 'new-session') {
+          vi.mocked(accountService.getSessionRevision).mockReturnValue(1)
+        } else {
+          fs.unlinkSync(path.join(userHome, '.agents', 'skills', 'images', '.xingmang-managed.json'))
+        }
+        await write('claude')
+        expect(cache.readSkillKeys).not.toHaveBeenCalled()
+        expect(config()).not.toHaveProperty('apiKey')
+      })
+    })
+
+    it('does not issue skill keys without cached credentials and reuses a later explicitly configured Codex key', async () => {
+      await switchedSkillFixture('solov', async ({ switchAccount, config, write, accountService, cache }) => {
+        vi.mocked(cache.readSkillKeys!).mockResolvedValue(undefined)
+        await switchAccount()
+        await write('claude')
+        expect(config()).not.toHaveProperty('apiKey')
+        expect(config()).not.toHaveProperty('codexApiKey')
+        expect(accountService.provisionCliKey).toHaveBeenCalledTimes(1)
+        await write('codex')
+        expect(config()).toHaveProperty('codexApiKey', 'sk-target-tool')
+        expect(accountService.provisionCliKey).toHaveBeenCalledTimes(2)
+      })
+    })
+
+    it('does not restore a skill after a failed tool write or when the account changes during the cache read', async () => {
+      await switchedSkillFixture('solov', async ({ switchAccount, config, write, service, cache, setUser }) => {
+        await switchAccount()
+        vi.mocked(service.saveConfig).mockRejectedValueOnce(new Error('配置写入失败'))
+        await expect(write('claude')).resolves.toMatchObject({ configured: [] })
+        expect(cache.readSkillKeys).not.toHaveBeenCalled()
+        const read = cache.readSkillKeys!
+        cache.readSkillKeys = async (userId) => {
+          const result = await read(userId)
+          setUser(10)
+          return result
+        }
+        await write('claude')
+        expect(read).toHaveBeenCalledWith(9)
+        expect(config()).not.toHaveProperty('apiKey')
+        expect(config()).not.toHaveProperty('codexApiKey')
+      })
     })
 
     it('clears previous account image Skill secrets immediately when switching saved accounts', async () => {

@@ -1999,10 +1999,14 @@ test('waiting for a connection to be authorized in the browser can be cancelled 
     assert.equal(await cancel.textContent(), '取消')
     await cancel.click()
     await row.getByText('正在停止', { exact: true }).waitFor()
-    await waitForToast(page, '已取消，测试连接 尚未授权')
+    // 安装仍挡着 mcp list，取消的回执到了就能再操作。拿到列表才知道授权有没有抢先完成。
+    await page.evaluate(() => window.mcpLoginHarness.acknowledge(true))
+    await expect(row.getByTestId('hub-auth-codex')).toBeEnabled()
     await row.getByText('登录授权', { exact: true }).waitFor()
     assert.equal(await cancel.count(), 0)
-    assert.equal(await row.getByTestId('hub-auth-codex').isEnabled(), true)
+    await assertNoToast(page, '已取消，测试连接 尚未授权')
+    await page.evaluate(() => window.mcpLoginHarness.finish('not_logged_in'))
+    await waitForToast(page, '已取消，测试连接 尚未授权')
     // 取消是正常结束：不弹红条，也不说「已授权」。
     assert.equal(await page.getByText('未完成', { exact: false }).count(), 0)
     assert.equal(
@@ -2012,6 +2016,80 @@ test('waiting for a connection to be authorized in the browser can be cancelled 
     const recorded = await calls(page)
     assert.deepEqual(recorded.filter((call) => call.name === 'mcp-login').map((call) => call.args), ['test-extension'])
     assert.deepEqual(recorded.filter((call) => call.name === 'mcp-cancel-login').map((call) => call.args), ['test-extension'])
+  } finally {
+    await page.close()
+  }
+})
+
+test('a login that finished just before cancellation is reconciled after the queue clears', async () => {
+  const page = await fixture('page=extensions&installedProviders=codex&mcpAuth')
+  try {
+    await hubCatalogReady(page)
+    const row = (await openInstalled(page, '测试连接')).getByTestId('hub-where-codex')
+    const login = row.getByTestId('hub-auth-codex')
+    await login.click()
+    await row.getByRole('button', { name: '停止等待 测试连接 授权' }).click()
+    // 登录命令已经结束，取消回 false，列表还在等安装。
+    await page.evaluate(() => window.mcpLoginHarness.acknowledge(false))
+    await expect(login).toBeEnabled()
+    await page.evaluate(() => window.mcpLoginHarness.finish('o_auth'))
+    await waitForToast(page, '测试连接 已授权')
+    await expect(login).toHaveCount(0)
+    assert.equal(await page.evaluate(() => window.__v2Toasts.entries.some((entry) => entry.text.includes('尚未授权'))), false)
+  } finally {
+    await page.close()
+  }
+})
+
+test('a failed cancellation is retryable and refreshing supersedes the late authorization result', async () => {
+  const page = await fixture('page=extensions&installedProviders=codex&mcpAuth')
+  try {
+    await hubCatalogReady(page)
+    const detail = await openInstalled(page, '测试连接')
+    const login = detail.getByTestId('hub-auth-codex')
+    const cancel = detail.getByRole('button', { name: '停止等待 测试连接 授权' })
+    await login.click()
+    await cancel.click()
+    await page.evaluate(() => window.mcpLoginHarness.acknowledge('error'))
+    await waitForToast(page, '停止授权失败，请重试')
+    await expect(login).toBeDisabled()
+    await cancel.click()
+    await page.evaluate(() => window.mcpLoginHarness.acknowledge(true))
+    await expect(login).toBeEnabled()
+    await detail.getByTestId('hub-back').click()
+    const reload = page.getByTestId('hub-reload')
+    await reload.click()
+    await expect(reload).toBeEnabled()
+    await page.evaluate(() => window.mcpLoginHarness.finish('o_auth'))
+    await openInstalled(page, '测试连接')
+    await expect(login).toBeEnabled()
+    await assertNoToast(page, '测试连接 已授权')
+  } finally {
+    await page.close()
+  }
+})
+
+test('a cancelled login cannot overwrite a retry for the same connection', async () => {
+  const page = await fixture('page=extensions&installedProviders=codex&mcpAuth')
+  try {
+    await hubCatalogReady(page)
+    const row = (await openInstalled(page, '测试连接')).getByTestId('hub-where-codex')
+    const login = row.getByTestId('hub-auth-codex')
+    const cancel = row.getByRole('button', { name: '停止等待 测试连接 授权' })
+    await login.click()
+    await cancel.click()
+    await page.evaluate(() => window.mcpLoginHarness.acknowledge(true))
+    await expect(login).toBeEnabled()
+    await login.click()
+    await page.evaluate(() => window.mcpLoginHarness.finish('o_auth'))
+    await expect(cancel).toBeEnabled()
+    await cancel.click()
+    await page.evaluate(() => window.mcpLoginHarness.acknowledge(true))
+    await page.evaluate(() => window.mcpLoginHarness.finish('not_logged_in'))
+    await waitForToast(page, '已取消，测试连接 尚未授权')
+    await expect(login).toBeEnabled()
+    assert.equal(await page.evaluate(() => window.__v2Toasts.entries.some((entry) => entry.text === '测试连接 已授权')), false)
+    assert.equal((await callsNamed(page, 'mcp-login')).length, 2)
   } finally {
     await page.close()
   }

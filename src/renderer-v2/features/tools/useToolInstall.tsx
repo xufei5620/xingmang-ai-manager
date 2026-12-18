@@ -27,7 +27,7 @@ import { uninstallHandOffNotice } from './uninstall-handoff'
 import { clientLaunchWaitLabel, externalLaunchWarning } from './launch-notice'
 import { externalAutoConnectAttemptKey, externalAutoConnectEligible, externalDetectedAutoConnectTarget, type ExternalAutoConnectOutcome } from './external-client-auto-connect'
 import { externalClientConnectedText } from './external-client-notice'
-import { installedToolSyncLabel } from './useToolbox'
+import { grokRollbackFailed, installedToolSyncLabel } from './useToolbox'
 import { installAccountGateOf, type InstallAccountGate } from './install-gate'
 
 interface ToolInstallOptions {
@@ -265,7 +265,7 @@ export function useToolInstall(options: ToolInstallOptions) {
    * 装好了、最后那一轮检测没成：以前整次安装当失败，卡片写「安装失败：检测未完成…，已还原」，点「重试」又装一遍。
    * 现在错误框说检测没完成，「重试」只重新检测；卡片不留安装失败那一句（接手 #2375 的 B02）。
    */
-  function showFinalScanFailure(id: ToolId, cause: unknown) {
+  function showFinalScanFailure(id: ToolId | undefined, cause: unknown) {
     const action = '检测工具'
     setOperationError({ ...operationFailureFrom(cause, action), action, tool: id,
       retry: () => { void toolbox.refresh(true).catch((next: unknown) => { if (mounted.current) showFinalScanFailure(id, next) }) } })
@@ -283,6 +283,24 @@ export function useToolInstall(options: ToolInstallOptions) {
     refreshRecent()
     await toolbox.refresh(true).catch((cause: unknown) => { scan.failed = true; scan.cause = cause })
     return keyWritten
+  }
+  // 运行环境已经装好。终检失败只能重试检测，不能让外层 perform 再跑一次安装器（N07）。
+  // 3010 先弹重启框，检测失败留在首页「重新检测」那一行，别再叠一个错误框。
+  async function finishRuntimeInstall(outcome?: RuntimeInstallOutcome, retry?: () => void) {
+    if (!outcome || !mounted.current) return
+    if (outcome.restartRequired) setRuntimeRestart(true)
+    else if (!retry) toast.show(outcome.message, outcome.tone)
+    try {
+      await toolbox.refresh(true)
+    } catch (cause) {
+      if (mounted.current && !outcome.restartRequired) showFinalScanFailure(undefined, cause)
+      return
+    }
+    // 从证书错误框换新版时，只有检测成功且无需重启，才能接着重试原来的工具操作。
+    if (retry && !outcome.restartRequired && mounted.current) {
+      toast.show(outcome.message, outcome.tone)
+      retry()
+    }
   }
   async function installRuntime(runtime: 'node' | 'python' | 'git') {
     if (offline) { toast.show(offlineActionMessage, 'warn'); return }
@@ -306,10 +324,7 @@ export function useToolInstall(options: ToolInstallOptions) {
     await toolbox.run(runtime, '正在准备运行环境', async () => {
       done.outcome = describeRuntimeInstallOutcome(runtime, await toolsApi.prepareRuntime(runtime))
     }, { notice: { unfinished: () => Boolean(done.outcome?.restartRequired) } })
-    await toolbox.refresh(true)
-    if (!done.outcome || !mounted.current) return
-    if (done.outcome.restartRequired) setRuntimeRestart(true)
-    else toast.show(done.outcome.message, done.outcome.tone)
+    await finishRuntimeInstall(done.outcome)
   }
   async function replaceNode(retry?: () => void) {
     if (offline) { toast.show(offlineActionMessage, 'warn'); return }
@@ -317,11 +332,7 @@ export function useToolInstall(options: ToolInstallOptions) {
     await toolbox.run('node', '正在更新 Node.js', async () => {
       done.outcome = describeNodeReplaceOutcome(await toolsApi.replaceNode(), Boolean(retry))
     }, { notice: { unfinished: () => Boolean(done.outcome?.restartRequired) } })
-    await toolbox.refresh(true)
-    if (!done.outcome || !mounted.current) return
-    if (done.outcome.restartRequired) { setRuntimeRestart(true); return }
-    toast.show(done.outcome.message, done.outcome.tone)
-    retry?.()
+    await finishRuntimeInstall(done.outcome, retry)
   }
   async function installExternal(id: ExternalToolId) {
     if (installGate) { onInstallGate(installGate); return }
@@ -559,7 +570,7 @@ export function useToolInstall(options: ToolInstallOptions) {
       setOperationError(failure)
       // 第一次装没装上：卡片上留一句原因和「看原因」。Codex 桌面端装不上时错误框里有自己的出路（去商店），卡片照旧。
       // 状态文件关掉了安装的（remote-features.ts）不留：根本没开始装，「已撤回」说的不是这回事。
-      if (!wasInstalled && id !== 'codexDesktop' && !isRemoteFeatureOffMessage(failure.message)) {
+      if (!wasInstalled && id !== 'codexDesktop' && !isRemoteFeatureOffMessage(failure.message) && !grokRollbackFailed(id, cause)) {
         const reason = presentOperationFailure(failure)?.title ?? failure.message.replace(/[。.\s]+$/, '')
         setInstallFailures((current) => ({ ...current, [id]: { reason, failure } }))
       }
@@ -576,8 +587,8 @@ export function useToolInstall(options: ToolInstallOptions) {
     const running = installRuns.current.get(id)
     const outcome = await toolbox.cancel(id)
     if (!outcome.cancelled) { if (outcome.reason) toast.show(outcome.reason, 'warn'); return }
-    // 取消收下了，安装却照样做完了（接手 #2375 的 A01）：不说「已取消」，由安装那头照实说装好了。
-    if (running && await running.then((completed) => completed, () => false)) return
+    // 安装照样做完（A01）、或 Grok 的旧版本回滚失败，都由安装那头说结果，不再说「已取消」。
+    if (running && await running.then((completed) => completed, (cause: unknown) => grokRollbackFailed(id, cause))) return
     if (!mounted.current) return
     if (switched || !current?.status.installed) toast.show(`已取消安装 ${name}，未残留文件`, 'neutral')
     else if (current.currentVersion) toast.show(`已取消，${spacedName(name)}仍为 v${current.currentVersion.replace(/^v/, '')}`, 'neutral')

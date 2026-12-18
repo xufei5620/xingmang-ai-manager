@@ -22,7 +22,8 @@
   /* A disabled control at 40% opacity drops below any useful contrast; keep it
      legible and mark it with a dashed edge instead of fading it out. */
   :root:is(.hc, [data-contrast="high"]) :is(.xm-btn, .xm-icon-btn):disabled { opacity: .6; border-style: dashed; border-color: currentColor; }
-  :root:is(.hc, [data-contrast="high"]) :is(.xm-segment, .xm-tabs, .xm-menu-pop) button:disabled { opacity: .6; }
+  :root:is(.hc, [data-contrast="high"]) :is(.xm-segment, .xm-tabs, .xm-menu-pop) button:disabled,
+  :root:is(.hc, [data-contrast="high"]) .xm-choice-menu button[aria-disabled="true"] { opacity: .6; }
   :root:is(.hc, [data-contrast="high"]) :focus-visible { outline-width: 3px; }
   :root:is(.hc, [data-contrast="high"]) .xm-field :is(input:not([type="checkbox"]), textarea, select):focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
   :root:is(.hc, [data-contrast="high"]) .xm-field :is(input:not([type="checkbox"]), textarea, select):is(.has-error, [aria-invalid="true"]):focus-visible { outline-color: var(--bad); }
@@ -75,7 +76,8 @@
      gradient fill is gone. */
   :root :is(.xm-btn, .xm-icon-btn) { border-color: ButtonText; }
   :root :is(.xm-btn-primary, .xm-btn-accent) { border: 2px solid ButtonText; }
-  :root :is(.xm-btn, .xm-icon-btn, .xm-segment button, .xm-tabs button, .xm-menu-pop button):disabled { opacity: 1; color: GrayText; border-color: GrayText; }
+  :root :is(.xm-btn, .xm-icon-btn, .xm-segment button, .xm-tabs button, .xm-menu-pop button):disabled,
+  :root .xm-choice-menu button[aria-disabled="true"] { opacity: 1; color: GrayText; border-color: GrayText; }
   :root :focus-visible { outline-color: Highlight; }
   :root .xm-field :is(input:not([type="checkbox"]), textarea, select):focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
   :root details:not(.collection-entry, .chat-reasoning, .v2-transcript-activity, .v2-config-disclosure) > summary::before { border-color: CanvasText; }

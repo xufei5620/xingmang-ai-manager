@@ -128,7 +128,12 @@ export function ChoiceMenu({ anchor, label, sections, actions = [], onOpen, alig
     (float.panel.current.querySelector<HTMLElement>('[aria-checked="true"]:not(:disabled)') ?? focusable(float.panel.current)[0])?.focus();
   }, [open, float.position.visibility]);
   const pick = (section: ChoiceSection, value: string) => { if (!section.keepOpen) close(); section.onChange(value); };
-  const run = (action: ChoiceAction) => { if (!action.keepOpen) close(); action.onSelect(); };
+  const run = (action: ChoiceAction) => {
+    // 保持打开的操作进入忙碌状态时仍须接收方向键和 Esc。原生 disabled 会把焦点丢到 body。
+    if (action.disabled || action.loading) return;
+    if (!action.keepOpen) close();
+    action.onSelect();
+  };
   return <span className="xm-menu" data-testid={testId} ref={float.anchor}><Trigger anchor={anchor} open={open} id={id} kind="menu" label={label} toggle={() => { if (!open) onOpen?.(); setOpen(value => !value); }} />{float.mounted && <div id={id} ref={float.panel} className="xm-menu-pop xm-choice-menu" data-side={float.side} data-align={float.align} data-exiting={float.exiting ? 'true' : undefined} aria-hidden={float.exiting ? 'true' : undefined} style={float.position} role={float.exiting ? undefined : 'menu'} aria-label={label} onKeyDown={event => menuKeys(event, close, search.current)}>
     {sections.map((section, index) => <div key={index} role="group" aria-label={section.label} data-testid={section.testId}>
       {index > 0 && <hr role="separator" />}
@@ -143,7 +148,7 @@ export function ChoiceMenu({ anchor, label, sections, actions = [], onOpen, alig
       }) : section.empty && <p className="xm-menu-empty">{section.empty}</p>}
     </div>)}
     {actions.length > 0 && <hr role="separator" />}
-    {actions.map((action, index) => <button key={index} type="button" role="menuitem" disabled={action.disabled || action.loading} aria-busy={action.loading || undefined} data-testid={action.testId} onClick={() => run(action)}>{action.loading ? <RefreshCw className="xm-spin" size={16} aria-hidden="true" /> : action.icon && <action.icon size={16} aria-hidden="true" />}{action.label}</button>)}
+    {actions.map((action, index) => <button key={index} type="button" role="menuitem" disabled={action.disabled || (action.loading && !action.keepOpen)} aria-disabled={(action.loading && action.keepOpen) || undefined} aria-busy={action.loading || undefined} data-testid={action.testId} onClick={() => run(action)}>{action.loading ? <RefreshCw className="xm-spin" size={16} aria-hidden="true" /> : action.icon && <action.icon size={16} aria-hidden="true" />}{action.label}</button>)}
   </div>}</span>;
 }
 // 按字母跳到哪一项按名字比：图标里的 <title>（OpenAI、Gemini）也算在 textContent 里，不能让它排在名字前面。

@@ -3,8 +3,10 @@ import {
   accountSwitchNeedsAttention,
   accountSwitchRestartHint,
   accountSyncCandidates,
+  confirmSwitchedAccountKey,
   preserveAccountSwitchResult,
   previousAccountSwitchResult,
+  readAccountSyncContext,
   switchAccountWithOptionalSync,
   type AccountSwitchBridge,
   type AccountSyncContext,
@@ -15,6 +17,7 @@ import {
   type SourceMarkerStorage,
 } from './features/tools/source-marker'
 import { relayProviderBaseUrls } from '../../electron/relay-sites'
+import { inheritedKeyExpiredMessage } from '../../electron/account-key-quota'
 import type { AccountSiteId } from './account-context'
 
 function memoryStorage(): SourceMarkerStorage {
@@ -79,7 +82,7 @@ function setup() {
     }),
     scanSystem: vi.fn(async (_refresh?: boolean) => {
       calls.push('scan')
-      return { clis: fresh.clis }
+      return { clis: fresh.clis, desktopApps: fresh.desktopApps }
     }),
     getSettings: vi.fn(async () => ({
       officialProviders: [...fresh.officialProviders],
@@ -102,6 +105,44 @@ function setup() {
 }
 
 describe('saved account explicit CLI key sync', () => {
+  for (const configurationOwnership of ['changed', 'unknown'] as const) it(`keeps ${configurationOwnership} keys selectable but unconfirmed until matched`, () => {
+    const h = setup()
+    const config = h.context.configs.claude
+    config.configurationOwnership = configurationOwnership
+    config.configurationAccountMatched = false
+    const candidate = () => accountSyncCandidates(h.context).find((item) => item.provider === 'claude')
+    expect(candidate()).toMatchObject({ eligible: true, reason: '密钥待确认' })
+    config.configurationAccountMatched = true
+    expect(candidate()).toMatchObject({ eligible: true, reason: '当前账号' })
+  })
+  it('confirms one switched tool at a time and does not retain confirmation data in switch history', async () => {
+    const h = setup()
+    for (const provider of ['claude', 'grok'] as const)
+      h.api.configureManagedCliKeys.mockResolvedValueOnce({ configured: [], failed: [{ provider, message: inheritedKeyExpiredMessage }] })
+    const result = await switchAccountWithOptionalSync(h.api, h.target, ['claude', 'grok'], h.context, h.context.origin)
+    expect(result.expiryConfirmations?.map((entry) => entry.provider)).toEqual(['claude', 'grok'])
+    const updated = await confirmSwitchedAccountKey(h.api, result, 'claude', () => true)
+    expect(updated.configured).toEqual(['claude'])
+    expect(updated.expiryConfirmations?.map((entry) => entry.provider)).toEqual(['grok'])
+    expect(h.api.configureManagedCliKeys).toHaveBeenLastCalledWith({
+      providers: ['claude'], preferredModels: { claude: 'original-model' }, intent: 'explicit', confirmExpiredReplacement: true,
+    })
+    preserveAccountSwitchResult(updated)
+    expect(previousAccountSwitchResult(h.target.origin, 8)?.expiryConfirmations).toBeUndefined()
+  })
+  for (const change of ['account', 'site', 'config', 'official', 'installation', 'session', 'provider'] as const) it(`rejects a stale switch key confirmation after a change of ${change}`, async () => {
+    const h = setup()
+    h.api.configureManagedCliKeys.mockResolvedValueOnce({ configured: [], failed: [{ provider: 'claude', message: inheritedKeyExpiredMessage }] })
+    const result = await switchAccountWithOptionalSync(h.api, h.target, ['claude'], h.context, h.context.origin)
+    const session = await h.api.getAccountSession()
+    if (change === 'account') h.api.getAccountSession.mockResolvedValue({ ...session, account: { ...session.account!, userId: 9 } })
+    if (change === 'site') h.api.getAccountSession.mockResolvedValue({ ...session, siteId: 'solov-api' })
+    if (change === 'config') h.fresh.configs.claude.updatedAt = '2026-12-17'
+    if (change === 'official') h.fresh.officialProviders = ['claude']
+    if (change === 'installation') h.fresh.clis.claude = { installed: false }
+    await expect(confirmSwitchedAccountKey(h.api, result, change === 'provider' ? 'grok' : 'claude', () => change !== 'session')).rejects.toThrow()
+    expect(h.api.configureManagedCliKeys).toHaveBeenCalledTimes(1)
+  })
   for (const change of ['none', 'key', 'auth', 'timestamp'] as const) it(`preserves explicit cross-platform sync only for unchanged relay config (${change})`, async () => {
     const h = setup()
     const oldConfig = { ...h.context.configs.claude, baseUrl: 'https://xm.solov.cc', actualBaseUrl: 'https://xm.solov.cc', apiKeyPreview: 'sk-ab••••1234', updatedAt: '2026-09-09T00:00:00Z' }
@@ -129,9 +170,13 @@ describe('saved account explicit CLI key sync', () => {
     }
     // before = 切换前主进程按上一个账号生效线路报的地址，actual = 工具配置里实际写着的，
     // after = 切过去以后主进程按新账号生效线路报的地址。
-    async function switchAcross(from: AccountSiteId, to: AccountSiteId, addresses: { before: Addresses; actual: Addresses; after: Addresses }) {
+    async function switchAcross(from: AccountSiteId, to: AccountSiteId, addresses: { before: Addresses; actual: Addresses; after: Addresses; desktopOnly?: boolean }) {
       const h = setup()
       h.context.origin = siteOrigins[from]
+      if (addresses.desktopOnly) for (const state of [h.context, h.fresh]) {
+        state.clis.codex = { installed: false }
+        state.desktopApps = { codex: { installed: true } }
+      }
       for (const provider of ['claude', 'codex'] as const) {
         h.context.configs[provider] = { ...h.context.configs[provider], codexAuthMode: provider === 'codex' ? 'apikey' : undefined,
           baseUrl: addresses.before[provider], actualBaseUrl: addresses.actual[provider], apiKeyPreview: 'sk-ab••••1234', updatedAt: '2026-09-09T00:00:00Z' }
@@ -159,6 +204,15 @@ describe('saved account explicit CLI key sync', () => {
     it('rewrites selected tools from a historical account to an xm account on the backup route', async () => {
       const historical = routeUrls('solov-api', 'primary')
       const { result } = await switchAcross('solov-api', 'solov', { before: historical, actual: historical, after: routeUrls('solov', 'direct') })
+      expect(result.configured).toEqual(['claude', 'codex'])
+      expect(result.skipped).toEqual([])
+    })
+
+    it('recognises an unchanged previous relay for a desktop-only Codex install after switching sites', async () => {
+      const direct = routeUrls('solov', 'direct')
+      const { result } = await switchAcross('solov', 'solov-api', {
+        before: direct, actual: direct, after: routeUrls('solov-api', 'primary'), desktopOnly: true,
+      })
       expect(result.configured).toEqual(['claude', 'codex'])
       expect(result.skipped).toEqual([])
     })
@@ -233,6 +287,32 @@ describe('saved account explicit CLI key sync', () => {
     expect(accountSyncCandidates(h.context).some((item) => item.eligible)).toBe(
       false,
     )
+  })
+  it('offers the shared Codex config once for a desktop-only install and rechecks it before writing', async () => {
+    const h = setup()
+    h.fresh.clis.codex = { installed: false, detectionFailed: true }
+    h.fresh.configs.codex.codexAuthMode = 'apikey'
+    const desktop = { installed: true, detectionFailed: false }
+    const api = { ...h.api, scanSystem: async () => ({ clis: h.fresh.clis, desktopApps: { codex: { ...desktop } } }) }
+    const context = await readAccountSyncContext(api)
+    const candidates = accountSyncCandidates(context).filter((candidate) => candidate.provider === 'codex')
+    expect(candidates).toMatchObject([{ name: 'Codex 桌面端', eligible: true, reason: '当前账号' }])
+    const result = await switchAccountWithOptionalSync(api, h.target, ['codex'], context, context.origin)
+    expect(result.configured).toEqual(['codex'])
+    expect(h.api.configureManagedCliKeys).toHaveBeenCalledTimes(1)
+    expect(h.api.configureManagedCliKeys).toHaveBeenCalledWith({
+      providers: ['codex'], preferredModels: { codex: 'original-model' }, intent: 'explicit',
+    })
+    desktop.installed = false
+    const skipped = await switchAccountWithOptionalSync(api, h.target, ['codex'], context, context.origin)
+    expect(skipped.skipped).toEqual([{ provider: 'codex', message: '尚未完成检测，保持原配置' }])
+    expect(h.api.configureManagedCliKeys).toHaveBeenCalledTimes(1)
+  })
+  it('keeps official Codex auth out of the switch even with the desktop installed', async () => {
+    const h = setup()
+    h.fresh.clis.codex.installed = false
+    const context = await readAccountSyncContext({ ...h.api, scanSystem: async () => ({ clis: h.fresh.clis, desktopApps: { codex: { installed: true } } }) })
+    expect(accountSyncCandidates(context)).toContainEqual(expect.objectContaining({ provider: 'codex', eligible: false, reason: '官方账号' }))
   })
   // Gemini CLI 下线（yoyo 2026-10-14）：它的配置里就算还是星芒密钥，切换账号时也不列、不写。
   it('never offers or rewrites the retired Gemini CLI', async () => {

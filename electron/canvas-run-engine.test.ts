@@ -70,6 +70,113 @@ function runOptions(workflow: CanvasRunGraph, overrides: Partial<Parameters<type
 }
 
 describe('executeCanvasRun', () => {
+  it('enforces the admitted generation budget at dispatch across concurrent candidates and other nodes', async () => {
+    const batch = node('batch', 'image')
+    batch.data.imageCandidateCount = 4
+    const generate = vi.fn(async () => [{ assetId: 'a'.repeat(43), fileName: 'batch.png', mimeType: 'image/png' as const, localUrl: 'xingmang-asset://image/batch' }])
+    const actual = createCanvasNodeExecutors({
+      imageService: { generate, cancel: vi.fn(() => ({ canceled: false, mayStillComplete: false })) },
+    })
+    const result = await executeCanvasRun(runOptions(graph([batch, node('single', 'image')]), {
+      executors: actual, maxConcurrency: 5, remoteGenerationLimit: 3,
+    }))
+    expect(generate).toHaveBeenCalledTimes(3)
+    const attempts = result.nodes.flatMap((entry) => entry.attempts)
+    expect(attempts.filter((attempt) => attempt.state === 'succeeded')).toHaveLength(3)
+    expect(attempts.filter((attempt) => attempt.errorMessage?.includes('本次运行的生成次数已达上限'))).toHaveLength(2)
+  })
+
+  it('checks the remaining generation budget before retrying a malformed drama reply', async () => {
+    const parse = node('script', 'drama-parse')
+    parse.data = { ...parse.data, group: '文字', model: 'gpt-4.1' }
+    const completeOnce = vi.fn(async () => '格式不完整')
+    const actual = createCanvasNodeExecutors({
+      imageService: { generate: vi.fn(), cancel: vi.fn(() => ({ canceled: false, mayStillComplete: false })) },
+      completeText: { completeOnce },
+    })
+    const result = await executeCanvasRun(runOptions(graph([parse]), { executors: actual, remoteGenerationLimit: 1 }))
+    expect(completeOnce).toHaveBeenCalledOnce()
+    expect(result.nodes[0].errorMessage).toContain('本次运行的生成次数已达上限')
+  })
+
+  function tileGraph(): CanvasRunGraph {
+    const paid = node('paid', 'image-generate')
+    paid.data.imageCandidateCount = 4
+    const tile = node('tile', 'image-tile')
+    tile.data.tileInput = { edgeId: 'chosen', outputIndex: 0 }
+    return graph([paid, node('local', 'image-input'), tile], [
+      { ...edge('paid', 'tile', 'image'), id: 'unused' },
+      { ...edge('local', 'tile', 'image'), id: 'chosen' },
+    ])
+  }
+
+  it.each([
+    { kind: 'selection', nodeIds: ['tile'] }, { kind: 'to-node', nodeId: 'tile' },
+    { kind: 'dirty', nodeIds: ['tile'] }, { kind: 'from-node', nodeId: 'local' },
+  ] satisfies CanvasRunScope[])('does not submit unselected paid tile inputs for $kind', async (scope) => {
+    const workflow = tileGraph()
+    const image = vi.fn(async () => ({ assets: [asset()] }))
+    const result = await executeCanvasRun(runOptions(workflow, {
+      scope,
+      executors: executors({
+        image,
+        'image-input': async () => ({ assets: [asset()] }),
+        'image-tile': async ({ inputs }) => {
+          expect(inputs.imageSources?.map((source) => source.edgeId)).toEqual(['chosen'])
+          return { assets: [asset()] }
+        },
+      }),
+    }))
+    expect(image).not.toHaveBeenCalled()
+    expect(result.status).toBe('succeeded')
+    expect(result.nodes.map((entry) => entry.nodeId)).toEqual(['local', 'tile'])
+    expect(canvasRunRemoteGenerationUpperBound(workflow, scope)).toBe(0)
+    expect(canvasRunExclusiveNodeIds(workflow, scope)).not.toContain('paid')
+    expect(canvasRunDescendants(workflow, ['paid'])).not.toContain('tile')
+    expect(canvasRunDescendants(workflow, ['local'])).toContain('tile')
+  })
+
+  it('keeps explicit work, first-edge defaults and shared branches while discarding unused tile dependencies', async () => {
+    const workflow = tileGraph()
+    const scope = { kind: 'to-node', nodeId: 'tile' } as const
+    expect(canvasRunRemoteGenerationUpperBound(workflow, { kind: 'all' })).toBe(4)
+    expect(canvasRunRemoteGenerationUpperBound(workflow, { kind: 'selection', nodeIds: ['paid', 'tile'] })).toBe(4)
+    workflow.nodes[0].desktopUnsupported = '未选择的来源没有准备好'
+    expect(canvasRunDesktopUnsupportedReason(workflow, scope)).toBeUndefined()
+    expect(canvasRunDesktopUnsupportedReason(workflow, { kind: 'all' })).toBe('未选择的来源没有准备好')
+    delete workflow.nodes[0].desktopUnsupported
+    delete workflow.nodes[2].data.tileInput
+    expect(canvasRunRemoteGenerationUpperBound(workflow, scope)).toBe(4)
+    workflow.nodes[2].data.tileInput = { edgeId: 'chosen', outputIndex: 0 }
+    workflow.nodes.push(node('other', 'output'))
+    workflow.edges.push(edge('paid', 'other', 'image'))
+    expect(canvasRunRemoteGenerationUpperBound(workflow, { kind: 'selection', nodeIds: ['tile', 'other'] })).toBe(4)
+    const image = vi.fn(async () => ({ assets: [asset()] }))
+    const result = await executeCanvasRun(runOptions(workflow, {
+      executors: executors({
+        image,
+        'image-input': async () => ({ assets: [asset()] }),
+        'image-tile': async ({ inputs }) => {
+          expect(inputs.imageSources?.map((source) => source.edgeId)).toEqual(['chosen'])
+          return { assets: [asset()] }
+        },
+      }),
+    }))
+    expect(image).toHaveBeenCalledTimes(4)
+    expect(result.nodes.find((entry) => entry.nodeId === 'tile')?.state).toBe('succeeded')
+  })
+
+  it('never falls back to a paid edge for a missing tile choice, and ignores unrelated broken tiles', () => {
+    const workflow = tileGraph()
+    for (const selection of [{ missing: true as const }, { edgeId: 'deleted', outputIndex: 0 }]) {
+      workflow.nodes[2].data.tileInput = selection
+      const scope = { kind: 'to-node', nodeId: 'tile' } as const
+      expect(canvasRunRemoteGenerationUpperBound(workflow, scope)).toBe(0)
+      expect(canvasRunDesktopUnsupportedReason(workflow, scope)).toContain('重新选择')
+      expect(canvasRunDesktopUnsupportedReason(workflow, { kind: 'from-node', nodeId: 'paid' })).toBeUndefined()
+    }
+  })
+
   it('runs a downstream closure and adds only the upstream dependencies required by that closure', async () => {
     const executed: string[] = []
     const text = vi.fn(async ({ node }: { node: CanvasRunGraphNode }) => {

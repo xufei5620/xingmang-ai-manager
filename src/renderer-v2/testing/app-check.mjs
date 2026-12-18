@@ -2374,11 +2374,16 @@ test('home re-reads the recent list when the window is shown again, so the open 
   } finally { await page.close() }
 })
 
-// 第四十二批 B：记录页读两份，列表本身（pageSize 20）和定「继续对话」挂在哪条上的最新 100 条；首页那份是 60，不混着数。
+// 记录页读两份，列表本身（pageSize 20）和只要工具总数的最小页；首页那份是 60，不混着数。
 // 开发模式挂两遍会让第一次进来读几次不固定，所以只数「多了几次」。
 async function recordsReads(page) {
-  return page.evaluate(() => [20, 100].map((size) => window.v2Test.calls
-    .filter((entry) => entry.method === 'listProviderSessions' && entry.args[0]?.pageSize === size).length))
+  const reads = await page.evaluate(() => window.v2Test.calls
+    .filter((entry) => entry.method === 'listProviderSessions').map((entry) => entry.args[0]))
+  const counts = reads.filter((query) => query?.pageSize === 1)
+  assert.ok(counts.length > 0)
+  for (const query of counts) assert.deepEqual(query, { provider: 'all', page: 1, pageSize: 1 })
+  assert.equal(reads.some((query) => query?.provider === 'all' && query.pageSize === 100), false)
+  return [reads.filter((query) => query?.pageSize === 20).length, counts.length]
 }
 
 // 记录页去过一次以后，在终端里聊完再回来还是第一次进来时那份：刚聊的那条不在。再显示时两份都重读。
@@ -3961,6 +3966,24 @@ test('an install that finished although its cancel was accepted is reported as i
     await row.getByText('v2.0.0', { exact: false }).waitFor()
     await assertNoToast(page, '已取消安装 Grok CLI，未残留文件')
     assert.equal(await page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'configureManagedCliKeys').length), writesBefore)
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('a failed Grok rollback after an accepted cancel is still reported as a failure', async () => {
+  const page = await open()
+  try {
+    const row = page.getByTestId('tool-row-grok')
+    await row.getByText('未安装').waitFor()
+    await page.evaluate(() => window.v2Test.holdNextInstall())
+    await page.getByTestId('tool-grok-primary').click()
+    await page.waitForFunction(() => window.v2Test.calls.some((entry) => entry.method === 'installCli'))
+    await row.getByTestId('tool-grok-cancel').click()
+    await page.waitForFunction(() => window.v2Test.calls.some((entry) => entry.method === 'cancelCliInstall'))
+    await page.evaluate(() => window.v2Test.releaseInstall('Grok CLI 旧版本回滚失败，工具当前可能无法打开。请在首页重新安装；如仍失败，请联系客服。'))
+    await expect(page.getByTestId('operation-error')).toContainText('旧版本回滚失败')
+    await assertNoToast(page, '已取消安装 Grok CLI，未残留文件')
+    await expect(row).not.toContainText('已还原')
     await clean(page)
   } finally { await page.close() }
 })
@@ -11941,6 +11964,40 @@ test('a runtime stage that needs a Windows restart stops before the CLI install 
   } finally { await page.close() }
 })
 
+// N07：安装器已经成功，单独装 Node.js 和换新版以后，检测失败都不能让「重试」再跑一次安装器。
+for (const replacing of [false, true]) {
+  for (const restart of [false, true]) {
+    test(`a standalone Node.js ${replacing ? 'update' : 'install'} keeps its ${restart ? 'restart prompt' : 'success'} when the final scan fails`, async () => {
+      const page = await open(`finalScanFail=1${replacing ? '' : '&desktopOnly=1'}${restart ? '&nodeRestart=1' : ''}`)
+      try {
+        if (replacing) {
+          await stubHealthReport(page, [{ code: 'RUNTIME_NODE', title: 'Node.js', state: 'warn', summary: '版本较旧', details: { installed: true } }])
+          await page.getByTestId('nav-health').click()
+          await page.getByTestId('maintenance-runtime-action-node').click()
+          await page.getByTestId('node-replace-confirm').click()
+        } else await page.getByTestId('home-runtime-node').click()
+        const failure = page.getByTestId('operation-error')
+        if (restart) {
+          await expect(page.getByTestId('runtime-restart-dialog')).toBeVisible()
+          await page.keyboard.press('Escape')
+          await expect(page.getByTestId('restart-reminder')).toBeVisible()
+          if (replacing) await page.getByTestId('nav-home').click()
+          await page.getByTestId('home-scan-error').getByRole('button', { name: '重新检测' }).click()
+        } else {
+          await waitForToast(page, replacing ? 'Node.js 已更新至 v24.0.0，请再次点击工具的「安装」。' : 'Node.js 已安装。')
+          await expect(page.getByTestId('operation-error-detail')).toHaveText('本地探针暂时不可用')
+          await failure.getByRole('button', { name: '重试', exact: true }).click()
+        }
+        await page.waitForFunction(() => window.v2Test.calls.filter((entry) => entry.method === 'scanSystem' && entry.args[0]).length >= 2)
+        await expect(failure).toHaveCount(0)
+        const installs = await page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'installNodeRuntime').map((entry) => entry.args))
+        assert.deepEqual(installs, [replacing ? [{ reason: 'certificate' }] : []])
+        await clean(page)
+      } finally { await page.close() }
+    })
+  }
+}
+
 test('an unreadable Node version still blocks the CLI install where the app cannot install Node (R-G6)', async () => {
   const page = await open('nodeVersionUnknown=1&runtimeExternal=1')
   try {
@@ -14471,6 +14528,179 @@ test('remote records keep the search and tool after deleting the last row of pag
     await expect(sessions.getByTestId('sessions-row-claude:41')).toBeVisible()
     const last = await page.evaluate(() => window.v2Test.calls.filter((call) => call.method === 'listProviderSessions' && call.args[0]?.pageSize === 20).at(-1).args[0])
     assert.deepEqual([last.page, last.search, last.provider], [1, '会话', 'claude'])
+    await clean(page)
+  } finally { await page.close() }
+})
+
+// 个人中心要读密钥列表统计数量（AccountOverview），切换时不能额外签发、取明文或改写工具配置。
+async function assertNoSavedAccountKeyWrites(page, start) {
+  const operations = await page.evaluate((start) => window.v2Test.calls.slice(start).filter((entry) =>
+    ['syncManagedCliKeys', 'configureManagedCliKeys', 'createAccountKey', 'saveConfig', 'saveConfigWithAccountKey', 'switchToOfficialAccount', 'revealApiKey', 'revealAccountKey'].includes(entry.method)), start)
+  assert.deepEqual(operations, [])
+}
+
+// 主进程切换成功时可以先广播会话，再等旧账号的清理工作结束才答复切换请求。
+// 把答复扣到侧栏认出新账号，保证这次真的走过「通知先到」的渲染，不能靠两个 Promise 恰好合批。
+async function holdSwitchAfterSessionEvent(page, holdScan = false) {
+  await page.evaluate((holdScan) => {
+    const original = Object.getOwnPropertyDescriptor(window.xingmang, 'switchSavedAccount').value
+    window.xingmang.switchSavedAccount = async (id) => {
+      const next = await original(id)
+      if (holdScan) window.v2Test.holdNextScan()
+      window.v2Test.emit('onAccountSessionChanged', next)
+      await new Promise((resolve) => { window.v2Test.releaseSwitch = resolve })
+      return next
+    }
+  }, holdScan)
+}
+
+for (const timing of ['early', 'late', 'absent']) test(`saved account switch honours unchecked tools (${timing} session event)`, async () => {
+  const page = await open('allInstalled=1&savedAccount=1')
+  try {
+    await settleMatchedBootstrap(page)
+    const switcher = await openAccountSwitcher(page)
+    for (const provider of ['claude', 'codex', 'grok']) {
+      const checkbox = switcher.getByTestId(`account-sync-${provider}`)
+      await expect(checkbox).toBeChecked()
+      await checkbox.uncheck()
+    }
+    if (timing === 'early') await holdSwitchAfterSessionEvent(page)
+    const start = await page.evaluate(() => window.v2Test.calls.length)
+    await switcher.getByRole('button', { name: '切换', exact: true }).click()
+    await expect(page.getByTestId('sidebar-account-open')).toContainText('saved-user')
+    if (timing === 'early') await page.evaluate(() => window.v2Test.releaseSwitch())
+    await switcher.waitFor({ state: 'hidden' })
+    if (timing === 'late') await page.evaluate(async () => window.v2Test.emit('onAccountSessionChanged', await window.xingmang.getAccountSession()))
+    await assertNoSavedAccountKeyWrites(page, start)
+    // 重新读设置也会让开机恢复的 effect 再判一次，不能在第二次把用户去掉的勾选补回来。
+    await page.evaluate(() => window.v2Test.emit('onRelayRouteChanged', {}))
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+    await assertNoSavedAccountKeyWrites(page, start)
+    // 另一个站的同号账号和同站的另一个账号不能沿用刚才的勾选，应正常恢复。
+    if (timing !== 'absent') {
+      await page.evaluate(async (otherSite) => {
+        const current = await window.xingmang.getAccountSession()
+        window.v2Test.emit('onAccountSessionChanged', {
+          authenticated: true, siteId: otherSite ? 'solov-api' : 'solov',
+          account: { ...current.account, userId: otherSite ? 18 : 19, username: 'another-user' },
+        })
+      }, timing === 'early')
+      await page.waitForFunction((start) => window.v2Test.calls.slice(start).some((entry) => entry.method === 'syncManagedCliKeys'), start)
+    }
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('an expired saved account switch does not suppress a later restore of that account', async () => {
+  const page = await open('savedAccount=1')
+  try {
+    await settleMatchedBootstrap(page)
+    const switcher = await openAccountSwitcher(page)
+    await page.evaluate(() => { window.v2Test.fail = 'switchSavedAccount'; window.v2Test.failMessage = '保存的账号登录已失效，请重新登录' })
+    await switcher.getByRole('button', { name: '切换', exact: true }).click()
+    await switcher.getByTestId('saved-account-relogin-saved-18').waitFor()
+    await switcher.getByTestId('account-switcher-done').click()
+    const start = await page.evaluate(async () => {
+      window.v2Test.fail = ''
+      const current = await window.xingmang.getAccountSession()
+      const start = window.v2Test.calls.length
+      window.v2Test.emit('onAccountSessionChanged', { authenticated: true, account: { ...current.account, userId: 18, username: 'saved-user' } })
+      return start
+    })
+    await page.waitForFunction((start) => window.v2Test.calls.slice(start).some((entry) => entry.method === 'syncManagedCliKeys'), start)
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('a desktop-only Codex install switches the shared account key once', async () => {
+  const page = await open('savedAccount=1&desktopOnly=1&readOnlyAccountMatch=1')
+  try {
+    await settleMatchedBootstrap(page)
+    const switcher = await openAccountSwitcher(page)
+    await expect(switcher.getByRole('checkbox', { name: 'Codex 桌面端' })).toBeChecked()
+    await expect(switcher.getByTestId('account-sync-claude')).toBeDisabled()
+    await expect(switcher.getByTestId('account-sync-grok')).toBeDisabled()
+    await switcher.getByRole('button', { name: '切换', exact: true }).click()
+    await switcher.waitFor({ state: 'hidden' })
+    const writes = await page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'configureManagedCliKeys').map((entry) => entry.args[0]))
+    assert.deepEqual(writes, [{ providers: ['codex'], preferredModels: { codex: 'fixture-model' }, intent: 'explicit' }])
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('a desktop-only Codex switch refreshes the home badge even if the new account scan started before the write', async () => {
+  const page = await open('savedAccount=1&desktopOnly=1&readOnlyAccountMatch=1&diagnostics=1')
+  try {
+    await settleMatchedBootstrap(page)
+    const environment = page.getByTestId('statusbar-environment')
+    await expect(environment).toHaveText('环境正常')
+    const switcher = await openAccountSwitcher(page)
+    await expect(switcher.getByTestId('account-sync-codex')).toBeChecked()
+    await holdSwitchAfterSessionEvent(page, true)
+    const start = await page.evaluate(() => window.v2Test.calls.length)
+    await switcher.getByRole('button', { name: '切换', exact: true }).click()
+    await page.waitForFunction((start) => window.v2Test.calls.slice(start).some((entry) => entry.method === 'scanSystem' && entry.args[1]?.acceptCached), start)
+    await page.evaluate(() => window.v2Test.releaseSwitch())
+    await switcher.waitFor({ state: 'hidden' })
+    await page.evaluate(() => window.v2Test.releaseScan())
+    await page.getByTestId('nav-home').click()
+    await expect(page.getByTestId('tool-codexDesktop-source')).toHaveText('当前账号')
+    await expect(environment).toHaveText('环境待检测')
+    const writes = await page.evaluate((start) => window.v2Test.calls.slice(start).filter((entry) => entry.method === 'configureManagedCliKeys').map((entry) => entry.args[0]), start)
+    assert.deepEqual(writes, [{ providers: ['codex'], preferredModels: { codex: 'fixture-model' }, intent: 'explicit' }])
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('only a selected tool with an expired key can be confirmed from the new account after switching', async () => {
+  const page = await open('savedAccount=1&allInstalled=1&readOnlyAccountMatch=1')
+  try {
+    await settleMatchedBootstrap(page)
+    const switcher = await openAccountSwitcher(page)
+    await expect(switcher.getByTestId('account-sync-codex')).toBeChecked()
+    await switcher.getByTestId('account-sync-claude').uncheck()
+    await switcher.getByTestId('account-sync-grok').uncheck()
+    const start = await page.evaluate(async () => {
+      const { inheritedKeyExpiredMessage } = await import('/electron/account-key-quota.ts')
+      const original = Object.getOwnPropertyDescriptor(window.xingmang, 'configureManagedCliKeys').value
+      window.xingmang.configureManagedCliKeys = async (input) => input.confirmExpiredReplacement
+        ? original(input)
+        : { configured: [], failed: input.providers.map((provider) => ({ provider, message: inheritedKeyExpiredMessage })) }
+      return window.v2Test.calls.length
+    })
+    await switcher.getByRole('button', { name: '切换', exact: true }).click()
+    await expect(switcher.getByTestId('account-sync-result')).toContainText('原密钥已过有效期')
+    await switcher.getByTestId('account-switcher-done').click()
+    await expect(page.getByTestId('sidebar-account-open')).toContainText('saved-user')
+    await page.getByTestId('account-tabs').getByRole('tab', { name: '密钥管理', exact: true }).click()
+    const confirm = page.getByTestId('account-key-expiry-confirm-codex-button')
+    await expect(confirm).toBeVisible()
+    await expect(page.getByRole('button', { name: '确认更换', exact: true })).toHaveCount(1)
+    await confirm.click()
+    await expect(confirm).toHaveCount(0)
+    const calls = await page.evaluate((start) => window.v2Test.calls.slice(start).filter((entry) => ['configureManagedCliKeys', 'syncManagedCliKeys'].includes(entry.method)).map((entry) => entry.args[0]), start)
+    const request = { providers: ['codex'], preferredModels: { codex: 'fixture-model' }, intent: 'explicit' }
+    assert.deepEqual(calls, [request, { ...request, confirmExpiredReplacement: true }])
+    await page.getByTestId('nav-home').click()
+    await expect(page.getByTestId('tool-codexDesktop-source')).toHaveText('当前账号')
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('desktop-only Codex with unconfirmed ownership requires a tick before switching', async () => {
+  const page = await open('savedAccount=1&desktopOnly=1&readOnlyAccountMatch=1&matchedUnavailable=1')
+  try {
+    await settleMatchedBootstrap(page)
+    const switcher = await openAccountSwitcher(page)
+    const checkbox = switcher.getByTestId('account-sync-codex')
+    await expect(checkbox).toBeEnabled()
+    await expect(checkbox).not.toBeChecked()
+    await expect(switcher).toContainText('密钥待确认')
+    await checkbox.check()
+    await switcher.getByRole('button', { name: '切换', exact: true }).click()
+    await switcher.waitFor({ state: 'hidden' })
+    const writes = await page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'configureManagedCliKeys').map((entry) => entry.args[0]))
+    assert.deepEqual(writes, [{ providers: ['codex'], preferredModels: { codex: 'fixture-model' }, intent: 'explicit' }])
     await clean(page)
   } finally { await page.close() }
 })

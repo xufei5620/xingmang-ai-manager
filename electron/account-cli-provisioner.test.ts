@@ -369,6 +369,18 @@ describe('syncManagedCliKeySummary', () => {
 })
 
 describe('configureManagedClis', () => {
+  it('rejects an expiry confirmation for a retired tool before issuing or writing a key', async () => {
+    const provisionCliKey = vi.fn(async () => managedKey('gemini'))
+    const saveConfig = vi.fn()
+    await expect(configureManagedClis(
+      loggedInAccountService(provisionCliKey),
+      { fetchAvailableModels: vi.fn(async () => ['gemini-3.8-flash-high']), saveConfig },
+      ['gemini'], {}, false, undefined, 'merge', 'explicit', [], true,
+    )).rejects.toThrow('配置意图无效')
+    expect(provisionCliKey).not.toHaveBeenCalled()
+    expect(saveConfig).not.toHaveBeenCalled()
+  })
+
   it.each([
     { provider: 'codex', models: ['codex-auto-review', 'gpt-5.6-sol', 'gpt-6-astra'], preferred: undefined, expected: 'gpt-6-astra' },
     { provider: 'codex', models: ['codex-auto-review', 'gpt-5.6-sol', 'gpt-6-astra'], preferred: 'gpt-5.6-sol', expected: 'gpt-5.6-sol' },

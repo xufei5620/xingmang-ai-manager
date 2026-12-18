@@ -847,6 +847,20 @@ describe('account managed Key bootstrap', () => {
     // 参数为空（而不是 true）才不会清掉主进程的 npm 最新版与网络位置缓存。
     expect(scanSystem.mock.calls[0]).toEqual([])
   })
+  it('rejects the same user id on another site before the first bootstrap read can start key sync', async () => {
+    const api: AccountBootstrapBridge = {
+      getAccountSession: vi.fn(async () => ({ authenticated: true, siteId: 'solov-api' as const, account: { userId: 17, username: 'member', quota: 0, usedQuota: 0, group: 'default', role: 1 } })),
+      syncManagedCliKeys: vi.fn(async () => ({ ready: [], failed: [] })),
+      scanSystem: vi.fn(async () => system(['codex'])),
+      getSettings: vi.fn(async () => settings),
+      getConfig: vi.fn(async () => config()),
+      configureManagedCliKeys: vi.fn(async () => ({ configured: [], failed: [] })),
+    }
+    await expect(bootstrapAccountTools(api, 17, undefined, 'restore', undefined, null, false, 'solov')).rejects.toThrow('账号已变化')
+    expect(api.getConfig).not.toHaveBeenCalled()
+    expect(api.syncManagedCliKeys).not.toHaveBeenCalled()
+    expect(api.configureManagedCliKeys).not.toHaveBeenCalled()
+  })
   it('rejects the same numeric user id when its platform changes during Key preparation', async () => {
     let reads = 0
     const configure = vi.fn()
