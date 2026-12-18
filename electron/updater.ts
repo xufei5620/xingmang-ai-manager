@@ -388,7 +388,7 @@ export interface UpdaterRuntime {
    * electron-updater 的 quitAndInstall。返回脚本核对的结果；verified 之后由 quitForInstall 退出，
    * 安装程序等星芒退出了才开始装。不传＝旧行为。
    */
-  windowsInstallHandoff?: (updatePackage: WindowsUpdateHandoffPackage) => Promise<WindowsUpdateHandoffOutcome>
+  windowsInstallHandoff?: (updatePackage: WindowsUpdateHandoffPackage, signal: AbortSignal) => Promise<WindowsUpdateHandoffOutcome>
   /** 交接核对完以后把软件关掉。 */
   quitForInstall?: () => void
   /**
@@ -1166,7 +1166,8 @@ export function createUpdaterService(
   const releasePlatforms = resolveReleasePlatforms({ platform, arch: runtime.arch ?? process.arch, macRunsArm64: runtime.macRunsArm64 })
   let installWatchdogTimer: NodeJS.Timeout | null = null
   let startupPromise: Promise<UpdateSnapshot> | null = null
-  let installRequested = false
+  // 重试的安装包可以是同一份。上次的退出准备、复核或授权结果只能处理上次的请求。
+  let installRequest: AbortController | null = null
   let macInstallHandoffRegistered = false
   let disposed = false
   let lastProgressAt = 0
@@ -1340,7 +1341,7 @@ export function createUpdaterService(
   // 装过一次的也不换：Squirrel 可能已经取走了这一份，之后再装还是它，界面和自动更新记录却会当成装的是新的。
   // 自动更新关着时换了还得客户自己点下载，手里这份却已经能装，不换；它够不上最低版本时照样换。
   const mayReplaceDownloaded = () => snapshot.phase === 'downloaded'
-    && !installRequested
+    && !installRequest
     && !snapshot.launchInstallNotice
     && !macInstallHandoffRegistered
     && (autoDownload() || downloadedBelowMinimum())
@@ -1432,7 +1433,7 @@ export function createUpdaterService(
       && downloadedBelowMinimum()
     ) void scheduledCheck().catch(() => undefined)
     if (
-      !installRequested
+      !installRequest
       && isWithdrawn(snapshot.availableVersion)
       && (snapshot.phase === 'available' || snapshot.phase === 'downloaded' || snapshot.phase === 'cancelled')
     ) withdrawOffer()
@@ -1445,6 +1446,12 @@ export function createUpdaterService(
     } catch {
       // 状态文件读不到只是少一份信息，检查照常进行。
     }
+  }
+
+  const endInstallRequest = () => {
+    const previous = installRequest
+    installRequest = null
+    previous?.abort()
   }
 
   const clearInstallWatchdog = () => {
@@ -1492,7 +1499,7 @@ export function createUpdaterService(
   // 已经是给客户看的那句（中文、带 code），原样上屏，detail 只进日志。
   const failInstall = (error: { code: string; message: string; detail?: string }) => {
     clearInstallWatchdog()
-    installRequested = false
+    endInstallRequest()
     try { runtime.installQuitAborted?.() } catch { /* The failure below is what the user needs to see. */ }
     emit({
       // The verified package remains available for a retry. Keeping the phase
@@ -1507,9 +1514,10 @@ export function createUpdaterService(
   const reportInstallFailure = (error: unknown) => failInstall(safeError(error, platform))
 
   const requestInstall = (): boolean => {
-    if (development || disposed || installRequested) return false
+    if (development || disposed || installRequest) return false
     clearInstallWatchdog()
-    installRequested = true
+    installRequest = new AbortController()
+    const { signal } = installRequest
     emit({ error: null })
     let preparation: Promise<void> | void
     try {
@@ -1518,18 +1526,19 @@ export function createUpdaterService(
       reportInstallFailure(error)
       return false
     }
-    if (!preparation) return launchInstaller()
+    if (!preparation) return launchInstaller(signal)
     void preparation.then(() => {
-      if (disposed || !installRequested) return
-      launchInstaller()
-    }, reportInstallFailure)
+      launchInstaller(signal)
+    }, (error: unknown) => {
+      if (!signal.aborted) reportInstallFailure(error)
+    })
     return true
   }
 
   const startInstallWatchdog = (message: string, timeoutMs = installLaunchTimeoutMs, code = updateInstallLaunchTimeoutCode) => {
     installWatchdogTimer = setTimeout(() => {
       installWatchdogTimer = null
-      if (!installRequested || disposed) return
+      if (!installRequest || disposed) return
       failInstall({ code, message })
     }, timeoutMs)
     installWatchdogTimer.unref?.()
@@ -1540,7 +1549,7 @@ export function createUpdaterService(
   // back to a root `apt-get install -f -y` (摸底明细 U4). The verified package is
   // handed to the desktop's own package installer instead, which owns the
   // password prompt and the privilege boundary; this process stays unprivileged.
-  const launchSystemInstaller = (): boolean => {
+  const launchSystemInstaller = (signal: AbortSignal): boolean => {
     const updatePackage = verifiedPackage
     // 安装包没了要重来的是下载：停在「已下载」只会让「重新安装」一遍遍撞同一堵墙。
     const packageMissing = () => {
@@ -1578,11 +1587,11 @@ export function createUpdaterService(
       return false
     }
     void opening.then(() => {
-      if (disposed || !installRequested) return
+      if (signal.aborted) return
       startInstallWatchdog(systemInstallerNotQuitMessage)
       runtime.quitAfterSystemInstaller?.()
     }, (error: unknown) => {
-      if (disposed || !installRequested) return
+      if (signal.aborted) return
       failed(error)
     })
     return true
@@ -1590,14 +1599,14 @@ export function createUpdaterService(
 
   // 交接没走下去、软件照常开着：放回退出前收起的东西。安装包要重下的由 rejectDownloadedUpdate 报。
   const abortInstallQuit = () => {
-    installRequested = false
+    endInstallRequest()
     try { runtime.installQuitAborted?.() } catch { /* The rejection that follows is what the user needs to see. */ }
   }
 
   // Windows（S01）：先按下载时核对用的校验值在本进程里再核一次，对不上就回到重新下载、不弹授权窗口；
   // 对得上再交给提权脚本，由它在只有管理员能改的位置复制、核对、执行。本进程这一次复核只是提前拦下，
   // 把核对和执行绑在一起的是脚本。
-  const launchWindowsHandoff = (handoff: NonNullable<UpdaterRuntime['windowsInstallHandoff']>): boolean => {
+  const launchWindowsHandoff = (handoff: NonNullable<UpdaterRuntime['windowsInstallHandoff']>, signal: AbortSignal): boolean => {
     const updatePackage = verifiedPackage
     if (!updatePackage || !verifyPackageDigest) {
       abortInstallQuit()
@@ -1605,16 +1614,18 @@ export function createUpdaterService(
       return false
     }
     // 等的这段时间里这一版被撤回、被顶掉，或者安装请求已经被别处收尾：不再往下交。
-    const superseded = () => disposed || !installRequested || verifiedPackage !== updatePackage
+    const superseded = () => {
+      if (signal.aborted) return true
+      if (verifiedPackage === updatePackage) return false
+      abortInstallQuit()
+      return true
+    }
     void (async () => {
       let unchanged: boolean
       try {
         unchanged = await verifyPackageDigest(updatePackage.path, updatePackage.sha512)
       } catch (error) {
-        if (superseded()) {
-          if (!disposed && installRequested) abortInstallQuit()
-          return
-        }
+        if (superseded()) return
         abortInstallQuit()
         if ((error as { code?: unknown } | null)?.code === 'ENOENT') {
           rejectDownloadedUpdate('UPDATE_PACKAGE_PATH_MISSING', updatePackageMissingMessage)
@@ -1623,10 +1634,7 @@ export function createUpdaterService(
         }
         return
       }
-      if (superseded()) {
-        if (!disposed && installRequested) abortInstallQuit()
-        return
-      }
+      if (superseded()) return
       if (!unchanged) {
         abortInstallQuit()
         rejectDownloadedUpdate('UPDATE_PACKAGE_CHANGED', updatePackageChangedMessage, '安装前复核时安装包与下载时核对的 SHA-512 不一致')
@@ -1634,11 +1642,11 @@ export function createUpdaterService(
       }
       let outcome: WindowsUpdateHandoffOutcome
       try {
-        outcome = await handoff({ ...updatePackage })
+        outcome = await handoff({ ...updatePackage }, signal)
       } catch (error) {
         outcome = { kind: 'failed', reason: digestFailureDetail(error) }
       }
-      if (disposed || !installRequested) return
+      if (signal.aborted) return
       if (outcome.kind === 'verified') {
         // 跟「安装器迟迟没接手」的超时不是一个码：报出这句时脚本已经放弃了这一次，之后不会再装。
         startInstallWatchdog(updateInstallNotQuitMessage, windowsHandoffQuitTimeoutMs, updateHandoffQuitTimeoutCode)
@@ -1668,9 +1676,10 @@ export function createUpdaterService(
     return true
   }
 
-  const launchInstaller = (): boolean => {
-    if (systemInstaller) return launchSystemInstaller()
-    if (windowsInstallHandoff) return launchWindowsHandoff(windowsInstallHandoff)
+  const launchInstaller = (signal: AbortSignal): boolean => {
+    if (signal.aborted) return false
+    if (systemInstaller) return launchSystemInstaller(signal)
+    if (windowsInstallHandoff) return launchWindowsHandoff(windowsInstallHandoff, signal)
     try {
       installEnvironmentGuard(() => {
         if (macInstallHandoffRegistered && macInstallHandoff) {
@@ -1720,7 +1729,7 @@ export function createUpdaterService(
   // 安装包校验不过时要重来的是下载，不是安装：本地这一份已经不可信了。
   const rejectDownloadedUpdate = (code: string, message: string, detail?: string) => {
     clearInstallWatchdog()
-    installRequested = false
+    endInstallRequest()
     verifiedPackage = null
     // 核对不过不是网络的事，排着的补试也不再跑：同一次运行里再下多半拿回的还是这一份。
     clearDownloadRetry()
@@ -1857,7 +1866,7 @@ export function createUpdaterService(
       // 放弃的那次过了很久才收尾的话，盖掉的就是界面上早已报出的失败。
       if (abandonedDownloads.size > 0) return
       clearInstallWatchdog()
-      installRequested = false
+      endInstallRequest()
       applyInfo('cancelled', info)
     },
     'download-progress': (progress) => {
@@ -1901,7 +1910,7 @@ export function createUpdaterService(
       if (
         snapshot.phase === 'downloaded'
         && (
-          installRequested
+          installRequest
           || (macInstallHandoffRegistered && snapshot.error !== null)
         )
       ) {
@@ -1911,7 +1920,7 @@ export function createUpdaterService(
       // 拿手里那一版对比时没查成：手里那份照样能装，不能报成「检查更新失败」把它丢了。错误由 refreshDownloaded 抛给调用方记日志。
       if (probingDownloaded()) return
       clearInstallWatchdog()
-      installRequested = false
+      endInstallRequest()
       // electron-updater 的 error 事件不说自己来自哪一步，只能按当前阶段倒推。
       // 这里永远不标 'install'：这条分支会把阶段推到 error，安装包不再可用，界面
       // 给出的「重新安装」会当场被主进程以「更新尚未下载并校验完成」顶回来。真正
@@ -2535,7 +2544,7 @@ export function createUpdaterService(
       if (development) throw new Error('开发环境禁止执行安装更新')
       if (snapshot.phase !== 'downloaded') throw new Error('更新尚未下载并校验完成')
       if (isWithdrawn(snapshot.availableVersion)) throw new Error('该版本已被撤回，请重新检查更新')
-      if (!installRequested && !requestInstall()) {
+      if (!installRequest && !requestInstall()) {
         throw new Error(snapshot.error?.message || '更新程序未能启动')
       }
       return { accepted: true }
@@ -2569,6 +2578,7 @@ export function createUpdaterService(
     },
     dispose() {
       disposed = true
+      endInstallRequest()
       listeners.clear()
       clearInstallWatchdog()
       clearDownloadRetry()

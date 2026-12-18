@@ -190,7 +190,7 @@ export interface WindowsUpdateHandoffDependencies {
   /** 记下这次交接，下次打开时认得出「上次没装完」。写不进去不影响这次安装。 */
   rememberAttempt?(attempt: WindowsUpdateHandoffAttempt): Promise<void>
   createNonce?(): string
-  sleep?(ms: number): Promise<void>
+  sleep?(ms: number, signal?: AbortSignal): Promise<void>
   now?(): number
   /** 那一份脚本返回以后多久内要看到 started。 */
   startedTimeoutMs?: number
@@ -200,17 +200,24 @@ export interface WindowsUpdateHandoffDependencies {
 }
 
 export interface WindowsUpdateHandoff {
-  start(updatePackage: WindowsUpdateHandoffPackage): Promise<WindowsUpdateHandoffOutcome>
+  start(updatePackage: WindowsUpdateHandoffPackage, signal?: AbortSignal): Promise<WindowsUpdateHandoffOutcome>
 }
 
 function createNonce(): string {
   return randomBytes(16).toString('hex')
 }
 
-function sleep(ms: number): Promise<void> {
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.resolve()
   return new Promise((resolve) => {
-    const timer = setTimeout(resolve, ms)
+    function finish() {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', finish)
+      resolve()
+    }
+    const timer = setTimeout(finish, ms)
     timer.unref?.()
+    signal?.addEventListener('abort', finish, { once: true })
   })
 }
 
@@ -225,7 +232,8 @@ export function createWindowsUpdateHandoff(dependencies: WindowsUpdateHandoffDep
   const now = dependencies.now ?? Date.now
   const wait = dependencies.sleep ?? sleep
   return {
-    async start(updatePackage) {
+    async start(updatePackage, signal) {
+      if (signal?.aborted) return { kind: 'cancelled' }
       const nonce = (dependencies.createNonce ?? createNonce)()
       let command: WindowsUpdateHandoffCommand
       let statusPath: string
@@ -248,12 +256,15 @@ export function createWindowsUpdateHandoff(dependencies: WindowsUpdateHandoffDep
       } catch {
         // 只影响下次打开时那句「上次未能安装完成」，这次照装。
       }
+      // 还没发起时不要再弹授权框。已交给系统的脚本独立运行，只停止本进程里的等待。
+      if (signal?.aborted) return { kind: 'cancelled' }
       let exitCode: number | null
       try {
         exitCode = await dependencies.launch(command.file, command.args)
       } catch (error) {
         return { kind: 'failed', reason: `提权请求未能启动：${failureReason(error)}` }
       }
+      if (signal?.aborted) return { kind: 'cancelled' }
       const exit = classifyWindowsHandoffLaunchExit(exitCode)
       if (exit === 'cancelled') return { kind: 'cancelled' }
       if (exit === 'blocked') {
@@ -268,12 +279,14 @@ export function createWindowsUpdateHandoff(dependencies: WindowsUpdateHandoffDep
       const startedAt = now()
       let started = false
       for (;;) {
+        if (signal?.aborted) return { kind: 'cancelled' }
         let content: string | null = null
         try {
           content = await dependencies.readStatus(statusPath)
         } catch {
           content = null
         }
+        if (signal?.aborted) return { kind: 'cancelled' }
         // 脚本正在改写时读到的半截内容当没读到，下一轮再读。
         const status = parseWindowsUpdateHandoffStatus(content, nonce)
         if (status) {
@@ -285,7 +298,7 @@ export function createWindowsUpdateHandoff(dependencies: WindowsUpdateHandoffDep
         const elapsed = now() - startedAt
         if (!started && elapsed >= startedTimeoutMs) return { kind: 'failed', reason: '安装脚本没有启动' }
         if (elapsed >= verifiedTimeoutMs) return { kind: 'failed', reason: '安装脚本没有核对完' }
-        await wait(pollIntervalMs)
+        await wait(pollIntervalMs, signal)
       }
     },
   }

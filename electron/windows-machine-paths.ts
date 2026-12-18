@@ -51,6 +51,7 @@ let cachedMachinePaths: WindowsMachinePaths | null = null
  * opens is still narrow.
  */
 export const programFilesAclCacheTtlMs = 5 * 60_000
+const maximumProgramFilesAclEntries = 512
 
 export interface ProgramFilesAclCache {
   read: (key: string, now: number) => boolean | null
@@ -71,10 +72,18 @@ export function createProgramFilesAclCache(ttlMs: number = programFilesAclCacheT
         entries.delete(key)
         return null
       }
+      // 命中只调整淘汰顺序。权限可能已变，绝不能把上次检查的时间也往后推。
+      entries.delete(key)
+      entries.set(key, entry)
       return entry.trusted
     },
     write(key, trusted, now) {
+      entries.delete(key)
       entries.set(key, { trusted, checkedAt: now })
+      if (entries.size > maximumProgramFilesAclEntries) {
+        const oldest = entries.keys().next().value
+        if (oldest !== undefined) entries.delete(oldest)
+      }
     },
   }
 }
@@ -459,6 +468,7 @@ export function inspectProgramFilesAclAsync(
       settled = true
       clearTimeout(timer)
       if (error) {
+        child.stdout?.destroy()
         child.kill()
         reject(error)
         return

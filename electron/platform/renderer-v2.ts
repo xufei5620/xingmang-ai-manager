@@ -14,26 +14,33 @@ export function installRendererV2Platform(app: App): void {
       if (window.getTitle() !== '星芒AI管理工具' || window.getParentWindow()) return
       const settingsFile = path.join(app.getPath('userData'), 'settings.json')
       const store = new AppSettingsStore(settingsFile)
+      const contents = window.webContents
       function apply() {
-        if (window.isDestroyed() || window.webContents.isDestroyed()) return
+        if (window.isDestroyed() || contents.isDestroyed()) return
         const preference = store.read().uiScale ?? 'auto'
         const factor = calculatePlatformZoom(window.getContentBounds().width, preference)
-        if (Math.abs(window.webContents.getZoomFactor() - factor) > 0.0001) window.webContents.setZoomFactor(factor)
+        if (Math.abs(contents.getZoomFactor() - factor) > 0.0001) contents.setZoomFactor(factor)
         if (process.platform === 'win32') window.setTitleBarOverlay({ height: titleBarOverlayHeight(factor) })
       }
-      window.on('resize', apply)
-      window.webContents.on('did-finish-load', apply)
-      window.webContents.on('before-input-event', (event, input) => {
+      function onBeforeInput(event: Electron.Event, input: Electron.Input) {
         if (input.type !== 'keyDown') return
         const fullscreen = process.platform === 'darwin' ? input.meta && input.control && input.key.toLowerCase() === 'f' : input.key === 'F11'
         if (fullscreen) { event.preventDefault(); window.setFullScreen(!window.isFullScreen()) }
-      })
+      }
+      window.on('resize', apply)
+      contents.on('did-finish-load', apply)
+      contents.on('before-input-event', onBeforeInput)
       // 设置文件只有本进程写，写完 app-settings.ts 直接通知，不再每 0.5 秒 stat 一次（0.2.24 性能深查 R5）。
       // 手改 settings.json 里的缩放，下次拖动窗口或重开时生效。
       const stopFollowingSettings = onAppSettingsWritten(settingsFile, apply)
       function cleanup() {
         stopFollowingSettings()
         window.removeListener('resize', apply)
+        window.removeListener('closed', cleanup)
+        if (!contents.isDestroyed()) {
+          contents.removeListener('did-finish-load', apply)
+          contents.removeListener('before-input-event', onBeforeInput)
+        }
         dispose.delete(cleanup)
       }
       window.once('closed', cleanup)

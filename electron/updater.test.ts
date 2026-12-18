@@ -4800,6 +4800,31 @@ describe('system installer channel (Linux .deb)', () => {
     service.dispose()
   })
 
+  it('ignores a late system installer callback from the previous attempt', async () => {
+    const client = new FakeUpdater()
+    const quitAfterSystemInstaller = vi.fn()
+    const installQuitAborted = vi.fn()
+    const finish: Array<() => void> = []
+    const openSystemInstaller = () => new Promise<void>((resolve) => { finish.push(resolve) })
+    const service = createUpdaterService(client, linuxRuntime({ openSystemInstaller, quitAfterSystemInstaller, installQuitAborted }))
+    try {
+      client.emit('update-downloaded', debInfo())
+      await vi.waitFor(() => expect(service.getState().phase).toBe('downloaded'))
+      service.install()
+      client.emit('error', new Error('first install failed'))
+      service.install()
+
+      finish[0]()
+      await Promise.resolve()
+      expect(quitAfterSystemInstaller).not.toHaveBeenCalled()
+      expect(installQuitAborted).toHaveBeenCalledOnce()
+      finish[1]()
+      await vi.waitFor(() => expect(quitAfterSystemInstaller).toHaveBeenCalledOnce())
+    } finally {
+      service.dispose()
+    }
+  })
+
   it('opens the installer before returning when the host is already quitting', () => {
     const client = new FakeUpdater()
     const openSystemInstaller = vi.fn(() => new Promise<void>(() => undefined))
@@ -5659,7 +5684,10 @@ describe('Windows install handoff (S01)', () => {
     expect(service.install()).toEqual({ accepted: true })
     await vi.waitFor(() => expect(runtime.quitForInstall).toHaveBeenCalledOnce())
     expect(runtime.verifyPackageDigest).toHaveBeenNthCalledWith(2, setupFile, digest)
-    expect(runtime.windowsInstallHandoff).toHaveBeenCalledWith({ path: setupFile, sha512: digest, size: 4242, version: '1.1.0' })
+    expect(runtime.windowsInstallHandoff).toHaveBeenCalledWith(
+      { path: setupFile, sha512: digest, size: 4242, version: '1.1.0' },
+      expect.any(AbortSignal),
+    )
     expect(client.quitAndInstall).not.toHaveBeenCalled()
     expect(runtime.installQuitAborted).not.toHaveBeenCalled()
     expect(service.getState()).toMatchObject({ phase: 'downloaded', error: null })
@@ -5775,6 +5803,95 @@ describe('Windows install handoff (S01)', () => {
     expect(runtime.quitForInstall).toHaveBeenCalledOnce()
     expect(runtime.installQuitAborted).toHaveBeenCalledOnce()
     service.dispose()
+  })
+
+  it('stops the active Windows handoff on disposal without resuming the closing app', async () => {
+    let finish: () => void = () => undefined
+    const handoff = vi.fn<Handoff>(() => new Promise((resolve) => { finish = () => resolve({ kind: 'verified' }) }))
+    const runtime = windowsRuntime({ windowsInstallHandoff: handoff })
+    const { service } = await downloaded(runtime)
+    clickInstall(service)
+    await vi.waitFor(() => expect(handoff).toHaveBeenCalledOnce())
+    const signal = handoff.mock.calls[0][1]
+    service.dispose()
+    finish()
+    await Promise.resolve()
+
+    expect(signal?.aborted).toBe(true)
+    expect(runtime.quitForInstall).not.toHaveBeenCalled()
+    expect(runtime.installQuitAborted).not.toHaveBeenCalled()
+  })
+
+  it('ignores an obsolete install preparation that resolves after a retry', async () => {
+    let finish: () => void = () => undefined
+    const prepare = vi.fn<NonNullable<UpdaterRuntime['prepareInstallQuit']>>()
+      .mockImplementationOnce(() => new Promise<void>((resolve) => { finish = resolve }))
+      .mockResolvedValueOnce(undefined)
+    const runtime = windowsRuntime({ prepareInstallQuit: prepare })
+    const { client, service } = await downloaded(runtime)
+    try {
+      clickInstall(service)
+      client.emit('error', new Error('first install failed'))
+      clickInstall(service)
+      await vi.waitFor(() => expect(runtime.quitForInstall).toHaveBeenCalledOnce())
+      finish()
+      await new Promise((resolve) => setImmediate(resolve))
+
+      expect(runtime.installQuitAborted).toHaveBeenCalledOnce()
+      expect(runtime.windowsInstallHandoff).toHaveBeenCalledOnce()
+      expect(runtime.quitForInstall).toHaveBeenCalledOnce()
+    } finally {
+      service.dispose()
+    }
+  })
+
+  it('ignores an obsolete digest result without undoing the new install', async () => {
+    let finish: (unchanged: boolean) => void = () => undefined
+    const runtime = windowsRuntime()
+    const { client, service } = await downloaded(runtime)
+    runtime.verifyPackageDigest.mockImplementationOnce(() => new Promise<boolean>((resolve) => { finish = resolve }))
+    try {
+      clickInstall(service)
+      client.emit('error', new Error('first install failed'))
+      clickInstall(service)
+      await vi.waitFor(() => expect(runtime.quitForInstall).toHaveBeenCalledOnce())
+      finish(false)
+      await new Promise((resolve) => setImmediate(resolve))
+
+      expect(service.getState()).toMatchObject({ phase: 'downloaded', error: null })
+      expect(runtime.installQuitAborted).toHaveBeenCalledOnce()
+      expect(runtime.windowsInstallHandoff).toHaveBeenCalledOnce()
+    } finally {
+      service.dispose()
+    }
+  })
+
+  it('ignores a late Windows handoff result after an install failure and retry', async () => {
+    const finish: Array<() => void> = []
+    const handoff = vi.fn<Handoff>(() => new Promise((resolve) => {
+      finish.push(() => resolve({ kind: 'verified' }))
+    }))
+    const runtime = windowsRuntime({ windowsInstallHandoff: handoff })
+    const { client, service } = await downloaded(runtime)
+    try {
+      clickInstall(service)
+      await vi.waitFor(() => expect(handoff).toHaveBeenCalledOnce())
+      client.emit('error', new Error('first install failed'))
+      expect(runtime.installQuitAborted).toHaveBeenCalledOnce()
+      clickInstall(service)
+      await vi.waitFor(() => expect(handoff).toHaveBeenCalledTimes(2))
+
+      finish[0]()
+      await Promise.resolve()
+      expect(runtime.quitForInstall).not.toHaveBeenCalled()
+      expect(runtime.installQuitAborted).toHaveBeenCalledOnce()
+      expect(handoff.mock.calls[0][1].aborted).toBe(true)
+      expect(handoff.mock.calls[1][1].aborted).toBe(false)
+      finish[1]()
+      await vi.waitFor(() => expect(runtime.quitForInstall).toHaveBeenCalledOnce())
+    } finally {
+      service.dispose()
+    }
   })
 
   it('hands nothing over once the app is shutting down while the package is being checked', async () => {

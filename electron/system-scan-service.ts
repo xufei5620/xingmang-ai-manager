@@ -438,7 +438,9 @@ export async function detectNetworkLocation(
           signal: fallbackController.signal,
         })
         if (!fallbackResponse.ok) continue
-        const fallbackBody = await readBoundedResponseText(fallbackResponse, 256, '备用网络位置')
+        // IPIP 只回一行文字，另两家还带城市、时区等 JSON 字段，正常回复也会超过 256 字节。
+        const maximumBytes = fallbackUrl === networkLocationFallbackUrls[0] ? 256 : 8 * 1024
+        const fallbackBody = await readBoundedResponseText(fallbackResponse, maximumBytes, '备用网络位置')
         const location = parseFallbackNetworkLocation(fallbackBody, fallbackUrl)
         if (!location) continue
         return {
