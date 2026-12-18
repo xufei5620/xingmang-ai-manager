@@ -153,9 +153,12 @@ function validateReadLimit(maximumBytes: number | undefined, label: string): voi
   }
 }
 
+/** 只有核过已打开文件的实际大小，调用方才能按超限恢复，不能把读取失败当损坏。 */
+export class SafeDataReadLimitError extends Error {}
+
 function assertWithinReadLimit(size: number, maximumBytes: number | undefined, label: string): void {
   if (maximumBytes !== undefined && size > maximumBytes) {
-    throw new Error(`${label}超过 ${Math.floor(maximumBytes / 1024)} KB 安全上限`)
+    throw new SafeDataReadLimitError(`${label}超过 ${Math.floor(maximumBytes / 1024)} KB 安全上限`)
   }
 }
 
