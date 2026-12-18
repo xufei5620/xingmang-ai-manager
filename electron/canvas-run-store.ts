@@ -3,6 +3,7 @@ import path from 'node:path'
 import { randomUUID as nodeRandomUUID } from 'node:crypto'
 import {
   assertSafeDataFile,
+  SafeDataReadLimitError,
   ensureSafeDataDirectory,
   readSafeUtf8File,
   writeAtomicSafeUtf8File,
@@ -669,25 +670,30 @@ export class CanvasRunStore {
     let content: string | null
     try {
       content = await readSafeUtf8File(filePath, FILE_LABEL, this.maximumBytes)
-      const state = content === null ? emptyState(userId) : parseState(content, userId)
-      if (content !== null && stateContainsSecretOrPath(stateScanSubject(state))) throw new Error('画布运行记录包含密钥、远程地址或本地路径')
-      if (identity !== undefined) this.cached.set(userId, { state, identity, dirty: false })
-      return state
-    } catch {
-      await this.backupCorruptState(filePath)
+    } catch (error) {
+      // 读不到不等于坏了。尤其不能把被占用的付费记录当空历史，再让下一次保存覆盖它。
+      // 读取阶段只有原文件确实超过写盘上限时才走损坏恢复。
+      if (!(error instanceof SafeDataReadLimitError)) throw error
+      await this.backupCorruptState(filePath, identity, error)
       return emptyState(userId)
     }
+    let state: CanvasRunStateFile
+    try {
+      state = content === null ? emptyState(userId) : parseState(content, userId)
+      if (content !== null && stateContainsSecretOrPath(stateScanSubject(state))) throw new Error('画布运行记录包含密钥、远程地址或本地路径')
+    } catch (error) {
+      await this.backupCorruptState(filePath, identity, error)
+      return emptyState(userId)
+    }
+    if (identity !== undefined) this.cached.set(userId, { state, identity, dirty: false })
+    return state
   }
 
-  private async backupCorruptState(filePath: string): Promise<void> {
-    try {
-      if (!assertSafeDataFile(filePath, FILE_LABEL)) return
-      const backupPath = `${filePath}.corrupt-${this.now().getTime()}-${this.randomUUID()}.bak`
-      await fs.promises.rename(filePath, backupPath)
-    } catch {
-      // Unsafe paths are deliberately left untouched. Recovery still degrades
-      // to an empty in-memory state instead of following attacker-controlled links.
-    }
+  private async backupCorruptState(filePath: string, identity: string | null | undefined, error: unknown): Promise<void> {
+    // 读完后被换过的记录，或没能成功备份的原件，都不能让本次保存从空列表接着写。
+    if (!identity || await runFileIdentity(filePath) !== identity || !assertSafeDataFile(filePath, FILE_LABEL)) throw error
+    const backupPath = `${filePath}.corrupt-${this.now().getTime()}-${this.randomUUID()}.bak`
+    await fs.promises.rename(filePath, backupPath)
   }
 
   private async writeState(userId: number, state: CanvasRunStateFile): Promise<void> {

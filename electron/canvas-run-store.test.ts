@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import * as localData from './safe-local-data'
 import { CanvasRunStore } from './canvas-run-store'
 import type {
   CanvasRunAsset,
@@ -230,6 +231,99 @@ describe('CanvasRunStore', () => {
       expect(await store.listRuns(7), JSON.stringify(wrong)).toEqual([])
       fs.writeFileSync(filePath, valid, 'utf8')
     }
+  })
+
+  it.each(['EBUSY', 'EPERM', 'EACCES', 'EIO'])('keeps paid runs in place when a read fails with %s', async (code) => {
+    const { root, store } = fixture()
+    const paid = record('paid')
+    paid.charge = { state: 'unmatched', usd: 0.06, unmatchedAttempts: 1, checkedAt: '2026-08-13T00:00:07.000Z' }
+    await store.saveRun(7, paid)
+    const reopened = new CanvasRunStore({ rootDirectory: root, assets: { readOwned: vi.fn() } })
+    const file = path.join(root, 'user-7', 'canvas-runtime.json')
+    const before = fs.readFileSync(file, 'utf8')
+    const error = Object.assign(new Error('read failed'), { code })
+    const open = vi.spyOn(fs.promises, 'open')
+    try {
+      open.mockRejectedValueOnce(error)
+      await expect(reopened.listRuns(7)).rejects.toBe(error)
+      open.mockRejectedValueOnce(error)
+      await expect(reopened.saveRun(7, record('blocked'))).rejects.toBe(error)
+    } finally {
+      open.mockRestore()
+    }
+    expect(fs.readdirSync(path.dirname(file))).toEqual(['canvas-runtime.json'])
+    expect(fs.readFileSync(file, 'utf8')).toBe(before)
+    await reopened.saveRun(7, record('later'))
+    await expect(reopened.listRuns(7)).resolves.toEqual([record('later'), paid])
+  })
+
+  it('never quarantines an unclassified read error, even if the file is large', async () => {
+    const { root, store } = fixture()
+    await store.saveRun(7, record('old'))
+    const file = path.join(root, 'user-7', 'canvas-runtime.json')
+    const original = 'x'.repeat(4097)
+    fs.writeFileSync(file, original)
+    const reopened = new CanvasRunStore({ rootDirectory: root, maximumBytes: 4096, assets: { readOwned: vi.fn() } })
+    const error = new Error('reading interrupted')
+    const read = vi.spyOn(localData, 'readSafeUtf8File').mockRejectedValueOnce(error)
+    try {
+      await expect(reopened.saveRun(7, record('blocked'))).rejects.toBe(error)
+    } finally {
+      read.mockRestore()
+    }
+    expect(fs.readdirSync(path.dirname(file))).toEqual(['canvas-runtime.json'])
+    expect(fs.readFileSync(file, 'utf8')).toBe(original)
+  })
+
+  it('keeps a newer history that arrived after reading a broken file', async () => {
+    const { root, store } = fixture()
+    await store.saveRun(7, record('paid'))
+    const file = path.join(root, 'user-7', 'canvas-runtime.json')
+    const valid = fs.readFileSync(file, 'utf8')
+    fs.writeFileSync(file, '{invalid')
+    const originalRead = localData.readSafeUtf8File
+    const read = vi.spyOn(localData, 'readSafeUtf8File').mockImplementationOnce(async (...args) => {
+      const broken = await originalRead(...args)
+      fs.writeFileSync(file, valid)
+      return broken
+    })
+    try {
+      await expect(store.saveRun(7, record('blocked'))).rejects.toThrow()
+    } finally {
+      read.mockRestore()
+    }
+    expect(fs.readdirSync(path.dirname(file))).toEqual(['canvas-runtime.json'])
+    expect(fs.readFileSync(file, 'utf8')).toBe(valid)
+    await expect(store.listRuns(7)).resolves.toEqual([record('paid')])
+  })
+
+  it('backs up an oversized run file before accepting new runs', async () => {
+    const { root, store } = fixture()
+    await store.saveRun(7, record('old'))
+    const file = path.join(root, 'user-7', 'canvas-runtime.json')
+    const oversized = 'x'.repeat(4097)
+    fs.writeFileSync(file, oversized)
+    const reopened = new CanvasRunStore({ rootDirectory: root, maximumBytes: 4096, assets: { readOwned: vi.fn() } })
+    await reopened.saveRun(7, record('new'))
+    const backup = fs.readdirSync(path.dirname(file)).find((entry) => entry.includes('.corrupt-'))
+    expect(backup).toBeDefined()
+    expect(fs.readFileSync(path.join(path.dirname(file), backup!), 'utf8')).toBe(oversized)
+    await expect(reopened.listRuns(7)).resolves.toEqual([record('new')])
+  })
+
+  it('leaves an unreadable history untouched if it cannot be moved aside', async () => {
+    const { root, store } = fixture()
+    await store.saveRun(7, record('old'))
+    const file = path.join(root, 'user-7', 'canvas-runtime.json')
+    fs.writeFileSync(file, '{invalid')
+    const error = Object.assign(new Error('locked'), { code: 'EBUSY' })
+    const rename = vi.spyOn(fs.promises, 'rename').mockRejectedValueOnce(error)
+    try {
+      await expect(store.saveRun(7, record('blocked'))).rejects.toBe(error)
+    } finally {
+      rename.mockRestore()
+    }
+    expect(fs.readFileSync(file, 'utf8')).toBe('{invalid')
   })
 
   it('backs up corrupt state and degrades to an empty history', async () => {
