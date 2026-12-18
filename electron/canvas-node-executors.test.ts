@@ -942,6 +942,24 @@ describe('canvas node executors relay billing', () => {
     expect(generate.mock.calls.at(-1)).toHaveLength(2)
   })
 
+  it('does not submit a paid image, video or text request after its generation budget is exhausted', async () => {
+    const generate = vi.fn(), edit = vi.fn(), video = vi.fn(), completeOnce = vi.fn()
+    const cancel = vi.fn(() => ({ canceled: false, mayStillComplete: false }))
+    const actual = createCanvasNodeExecutors({ imageService: { generate, edit, cancel }, videoService: { generate: video, cancel }, completeText: { completeOnce } })
+    const reserveRemoteGeneration = vi.fn(() => { throw new Error('预算已用完') })
+    await expect(actual.image({ ...context('image'), reserveRemoteGeneration })).rejects.toThrow('预算已用完')
+    const image = context('image')
+    await expect(actual['image-edit']!({
+      ...image, node: { ...image.node, kind: 'image-edit' },
+      inputs: { image: { kind: 'image', ...imageAsset } }, reserveRemoteGeneration,
+    })).rejects.toThrow('预算已用完')
+    await expect(actual.video({ ...context('video'), reserveRemoteGeneration })).rejects.toThrow('预算已用完')
+    const text = context('drama-parse')
+    await expect(actual['text-generate']!({ ...text, node: { ...text.node, kind: 'text-generate' }, reserveRemoteGeneration })).rejects.toThrow('预算已用完')
+    expect(reserveRemoteGeneration).toHaveBeenCalledTimes(4)
+    for (const send of [generate, edit, video, completeOnce]) expect(send).not.toHaveBeenCalled()
+  })
+
   it('hands the attempt billing to each drama parse request', async () => {
     const { danyinTwoShotFixture } = await import('./drama-parse')
     const completeOnce = vi.fn().mockResolvedValueOnce('这不是表格').mockResolvedValueOnce(JSON.stringify(danyinTwoShotFixture))

@@ -593,6 +593,60 @@ describe('createCanvasRunService', () => {
     expect(image).not.toHaveBeenCalled()
   })
 
+  it.each(['single', 'grid'] as const)('rejects a stale %s tile output before dispatching the paid source', async (kind) => {
+    const graph: CanvasRunGraph = {
+      nodes: [
+        { id: 'paid', kind: 'image-generate', definitionVersion: 1, data: { prompt: 'sky', model: 'image', group: '图片' } },
+        { id: 'tile', kind: 'image-tile', definitionVersion: 1, data: {
+          prompt: '', model: '', tileInput: { edgeId: 'chosen', outputIndex: kind === 'grid' ? 4 : 1 },
+        } },
+      ],
+      edges: [{ id: 'chosen', source: 'paid', sourceHandle: 'out:image', target: 'tile', targetHandle: 'in:image' }],
+    }
+    if (kind === 'grid') {
+      graph.nodes.push({
+        id: 'split', kind: 'image-grid-split', definitionVersion: 1,
+        data: { prompt: '', model: '', imageTransform: { kind: 'grid-split', rows: 2, columns: 2, gap: 0, padding: 0 } },
+      })
+      graph.edges[0].source = 'split'
+      graph.edges[0].sourceHandle = 'out:images'
+      graph.edges.push({ id: 'input', source: 'paid', sourceHandle: 'out:image', target: 'split', targetHandle: 'in:image' })
+    }
+    const image = vi.fn(async () => ({ assets: [] }))
+    const service = createCanvasRunService({
+      store: memoryStore(),
+      executors: { text: async () => ({ outputText: 'ok' }), image, video: async () => ({ assets: [] }) },
+    })
+    await expect(service.start({
+      userId: 7, ownerId: 9, graphRevision: computeCanvasGraphRevision(graph), graph,
+      scope: { kind: 'to-node', nodeId: 'tile' },
+    })).rejects.toThrow('平铺贴图的连线或批次位置无效')
+    expect(image).not.toHaveBeenCalled()
+  })
+
+  it('reserves the possible table repair request for every script before admitting a run', async () => {
+    const scripts = (count: number): CanvasRunGraph => ({
+      nodes: Array.from({ length: count }, (_, i) => ({
+        id: 'script-' + i, kind: 'drama-parse', definitionVersion: 1,
+        data: { prompt: 'scene ' + i, model: 'text-model', group: '文字分组' },
+      })),
+      edges: [],
+    })
+    const text = vi.fn(async () => ({ outputText: 'ok' }))
+    const service = createCanvasRunService({
+      store: memoryStore(),
+      executors: { text, 'drama-parse': text, image: async () => ({ assets: [] }), video: async () => ({ assets: [] }) },
+    })
+    const start = (graph: CanvasRunGraph) => service.start({
+      userId: 7, ownerId: 9, graphRevision: computeCanvasGraphRevision(graph), graph, scope: { kind: 'all' },
+    })
+    await expect(start(scripts(33))).rejects.toThrow('最多需生成 66 次，单次运行上限为 64 次')
+    expect(text).not.toHaveBeenCalled()
+    const handle = await start(scripts(32))
+    await handle.promise
+    expect(text).toHaveBeenCalledTimes(32)
+  })
+
   it('counts every image of a multi-image node toward the per-run limit', async () => {
     function single(count?: 2 | 3 | 4): CanvasRunGraph {
       return {
