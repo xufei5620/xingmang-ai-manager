@@ -4,7 +4,7 @@
 //   （createAccelerationHost：辅助进程、内核、系统代理都归它管）去改回；没有就等真用到加速时再读。建窗口不等它；
 // - createAccelerationServices：加速服务和挂在它上面的系统通知、加速页、托盘。
 // 睡眠唤醒那一段（没有宿主时什么都不做）和退出清理留在 main.ts。
-import { app, type BrowserWindow, net, session } from 'electron'
+import { app, net, session } from 'electron'
 import { accelerationConflictDescriptions, accelerationFailureMessages, accelerationProxyFailureCause, type AccelerationBundleCheck, type AccelerationMode, type AccelerationState } from '../acceleration-contract'
 import { accelerationStartFailureDescriptions, createAccelerationDevelopmentHost, hasAccelerationProxyRecoveryRecords, type AccelerationDevelopmentConfig, type AccelerationDevelopmentHost } from '../acceleration-development-host'
 import { createAccelerationExpiryNotice, type AccelerationExpiryNotice } from '../acceleration-expiry-notice'
@@ -20,7 +20,6 @@ import { codexStartupTunnelUrlsFor, createCodexDesktopStartupRouteCoordinator, t
 import { inspectProviderConfig } from '../config-files'
 import { createDownloadAccelerationCoordinator } from '../download-acceleration'
 import type { DownloadProxyEndpoint } from '../download-proxy'
-import { ipcEventChannels } from '../ipc-contract'
 import type { RootedMainServiceOptions } from '../main-service-options'
 import { createManualRedirectFetch } from '../manual-redirect-fetch'
 import { platformCapabilitiesFor } from '../platform-capabilities'
@@ -355,8 +354,7 @@ export interface AccelerationServicesOptions {
   routing: Pick<AccelerationRouting, 'codexDesktopAcceleration' | 'claudeDesktopAcceleration' | 'accelerationStartArguments'>
   readAccelerationAccountScope: () => string | null
   runtimeLog: RuntimeLogStore
-  /** 主窗口和托盘都建得比这里晚，用到时再取。 */
-  mainWindow: () => BrowserWindow | null
+  showAccelerationPage: () => void
   applicationTray: () => ApplicationTrayController | null
   /** 状态文件关掉了网络加速（remote-features.ts）：加速页、托盘、替桌面端连的那次都不连新的。缺省 = 不关。 */
   accelerationSuspended?: () => boolean
@@ -368,7 +366,7 @@ export interface AccelerationServicesOptions {
 // main.ts 照旧各有一份同名的变量，拿到这里的结果马上填上；睡眠唤醒那一段和退出清理留在 main.ts。
 export function createAccelerationServices(options: AccelerationServicesOptions) {
   const { host, accelerationPreferences, recheckAccelerationBundle, runtimeLog } = options
-  const { routing: { codexDesktopAcceleration, claudeDesktopAcceleration, accelerationStartArguments }, readAccelerationAccountScope, mainWindow, applicationTray } = options
+  const { routing: { codexDesktopAcceleration, claudeDesktopAcceleration, accelerationStartArguments }, readAccelerationAccountScope, showAccelerationPage, applicationTray } = options
   const accelerationOffered = options.accelerationOffered ?? platformCapabilitiesFor().acceleration !== false
   // 网络加速下线以后（2026-10-30）界面上没有入口了，冻结的旧回滚界面还有：从那里点也不连新的。
   // 连着的照常能停，上次留在半路的系统代理照常改回去（停用只挡开启）。
@@ -378,12 +376,6 @@ export function createAccelerationServices(options: AccelerationServicesOptions)
   let accelerationExpiry: AccelerationExpiryNotice | null = null
   let accelerationInterruption: AccelerationInterruptionNotice | null = null
   let acceleration: ReturnType<typeof createAccelerationService> | undefined
-  function showAccelerationPage() {
-    const managedMainWindow = mainWindow()
-    if (managedMainWindow && !managedMainWindow.isDestroyed()) {
-      managedMainWindow.webContents.send(ipcEventChannels.onNavigate, 'acceleration')
-    }
-  }
   // 时长快用完、以及用完自动断开的那一刻各发一条系统通知。放在主进程是因为
   // 窗口缩到托盘之后渲染层的计时与轮询都停着，而那正是用户在打游戏的时候。
   accelerationExpiry = createAccelerationExpiryNotice({

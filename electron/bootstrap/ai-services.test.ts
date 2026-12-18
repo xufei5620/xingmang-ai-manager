@@ -55,6 +55,8 @@ function create(overrides: Partial<RealmBusinessesOptions> = {}) {
     projectRoot: root,
     accounts,
     mainWindow: () => null,
+    onAccountUsageChanged: vi.fn(),
+    sendChatStream: vi.fn(() => false),
     credentialPersistence: 'durable',
     systemService: { fetchAvailableModels: vi.fn(async () => []) },
     readAccountGroupHints: async () => null,

@@ -326,7 +326,7 @@ describe('acceleration services', () => {
       },
       readAccelerationAccountScope: () => 'xm-account:1',
       runtimeLog: log as unknown as RuntimeLogStore,
-      mainWindow: () => null,
+      showAccelerationPage: vi.fn(),
       applicationTray,
       ...overrides,
     })

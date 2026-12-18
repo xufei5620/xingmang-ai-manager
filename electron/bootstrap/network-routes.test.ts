@@ -3,7 +3,6 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { net, powerMonitor, session } from 'electron'
-import { ipcEventChannels } from '../ipc-contract'
 import { relayEndpointForUrl } from '../relay-sites'
 import type { RuntimeLogStore } from '../runtime-log'
 import { createNetworkRoutes, startToolRouteFollowing, type NetworkRoutes, type NetworkRoutesOptions } from './network-routes'
@@ -58,7 +57,8 @@ function create(overrides: Partial<NetworkRoutesOptions> = {}, answer: typeof fe
     chromiumSessionFetch,
     readStoredConfig: () => ({ relaySiteId: 'solov' }),
     accelerationRunning: async () => false,
-    mainWindow: () => null,
+    onProxyBypassEnded: vi.fn(),
+    onRelayRouteChanged: vi.fn(),
     readAccountSiteId: () => 'solov',
     ...overrides,
   })
@@ -98,15 +98,13 @@ describe('network routes', () => {
     expect(globalFetch).not.toHaveBeenCalled()
   })
 
-  it('tells the main window about a route change only once there is one', () => {
-    const send = vi.fn()
-    let window: { isDestroyed: () => boolean, webContents: { isDestroyed: () => boolean, send: typeof send } } | null = null
-    const { routes } = create({ mainWindow: () => window as never })
+  it('hands a route change to the main window event handler only', () => {
+    const onRelayRouteChanged = vi.fn()
+    const onProxyBypassEnded = vi.fn()
+    const { routes } = create({ onRelayRouteChanged, onProxyBypassEnded })
     routes.notifyRelayRouteChanged()
-    window = { isDestroyed: () => false, webContents: { isDestroyed: () => false, send } }
-    routes.notifyRelayRouteChanged()
-    expect(send).toHaveBeenCalledTimes(1)
-    expect(send).toHaveBeenCalledWith(ipcEventChannels.onRelayRouteChanged, undefined)
+    expect(onRelayRouteChanged).toHaveBeenCalledTimes(1)
+    expect(onProxyBypassEnded).not.toHaveBeenCalled()
   })
 
   // 0.2.22 性能体检第 11 条：只用星芒账号时不查历史账号的站。
@@ -125,15 +123,11 @@ describe('network routes', () => {
   it('tells the main window about a route change only on the site of the current account', async () => {
     const answer: typeof fetch = async () => new Response('{"success":true}', { headers: { 'content-type': 'application/json' } })
     for (const accountSiteId of ['solov', 'solov-api']) {
-      const send = vi.fn()
-      const window = { isDestroyed: () => false, webContents: { isDestroyed: () => false, send } }
-      const { routes } = create({ mainWindow: () => window as never, readAccountSiteId: () => accountSiteId }, answer)
+      const onRelayRouteChanged = vi.fn()
+      const { routes } = create({ onRelayRouteChanged, readAccountSiteId: () => accountSiteId }, answer)
       routes.relayRouteController.ensureWatching('solov-api')
       await vi.waitFor(() => expect(routes.relayRouteController.lines()['solov-api']).toEqual({ line: 'primary', settled: true }))
-      expect({ accountSiteId, sent: send.mock.calls }).toEqual({
-        accountSiteId,
-        sent: accountSiteId === 'solov-api' ? [[ipcEventChannels.onRelayRouteChanged, undefined]] : [],
-      })
+      expect(onRelayRouteChanged).toHaveBeenCalledTimes(accountSiteId === 'solov-api' ? 1 : 0)
     }
   })
 

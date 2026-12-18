@@ -45,7 +45,7 @@ describe('account storage', () => {
       managerDataDirectory: root,
       runtimeLog: log as unknown as RuntimeLogStore,
       linuxPasswordStore: null,
-      mainWindow: () => null,
+      onVaultRecovered: vi.fn(),
     })
     return { root, log, storage }
   }

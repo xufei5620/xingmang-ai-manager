@@ -11,7 +11,8 @@ import {
   type RecordedConfigRead,
   trackToolConfigWrite,
 } from './config-read-cache'
-import { inspectProviderConfig, withRecordedConfigReads } from './config-files'
+import { codexOwnModelCatalogUnusable, inspectProviderConfig, withRecordedConfigReads } from './config-files'
+import { setRelocatedFolderPolicy } from './relocated-folders'
 
 const temporaryDirectories: string[] = []
 
@@ -185,6 +186,54 @@ describe('configPathStamp', () => {
 })
 
 describe('withRecordedConfigReads', () => {
+  it('invalidates the Codex conflict check when a custom model catalog appears, changes or disappears', () => {
+    const root = temporaryDirectory()
+    const roots = { userHome: root, codexHome: path.join(root, '.codex') }
+    fs.mkdirSync(roots.codexHome)
+    const catalog = path.join(roots.codexHome, 'my-models.json')
+    fs.writeFileSync(path.join(roots.codexHome, 'auth.json'), '{"OPENAI_API_KEY":"test-only"}')
+    fs.writeFileSync(path.join(roots.codexHome, 'config.toml'), [
+      'model_provider = "xingmang"',
+      'model_catalog_json = "my-models.json"',
+      '[model_providers.xingmang]',
+      'base_url = "https://xm.solov.cc/v1"',
+    ].join('\n'))
+    const cache = createConfigReadCache<string | undefined>({ now: () => 0 })
+    const read = () => cache.read('codex', [], () => withRecordedConfigReads(
+      () => inspectProviderConfig('codex', roots).configurationConflict,
+    ))
+    expect(read()).toBe('codexModelCatalog')
+    fs.writeFileSync(catalog, '{"models":[{"slug":"mine"}]}')
+    expect(read()).toBeUndefined()
+    fs.writeFileSync(catalog, '{"models":[]}')
+    expect(read()).toBe('codexModelCatalog')
+    fs.writeFileSync(catalog, '{"models":[{"slug":"mine"}]}')
+    expect(read()).toBeUndefined()
+    fs.unlinkSync(catalog)
+    expect(read()).toBe('codexModelCatalog')
+  })
+
+  it('skips a redirected catalog path unless it is a permitted relocated folder', () => {
+    const root = fs.realpathSync(temporaryDirectory())
+    const real = path.join(root, 'real')
+    const linked = path.join(root, 'linked')
+    fs.mkdirSync(real)
+    fs.symlinkSync(real, linked, process.platform === 'win32' ? 'junction' : 'dir')
+    const setting = { model_catalog_json: 'linked/models.json' }
+    const inspect = () => withRecordedConfigReads(() => codexOwnModelCatalogUnusable(setting, root, root))
+    const blocked = inspect()
+    expect(blocked.value).toBe(false)
+    expect(blocked.stamps.get(path.join(linked, 'models.json'))).toBeNull()
+    try {
+      setRelocatedFolderPolicy({ homeDirectories: [root], acceptsTarget: () => true })
+      expect(inspect().value).toBe(true)
+      fs.writeFileSync(path.join(real, 'models.json'), '{"models":[{"slug":"mine"}]}')
+      expect(inspect().value).toBe(false)
+    } finally {
+      setRelocatedFolderPolicy(null)
+    }
+  })
+
   it('hands back how every file looked before it was read', () => {
     const root = temporaryDirectory()
     const roots = { userHome: root, codexHome: path.join(root, '.codex') }

@@ -58,6 +58,21 @@ describe('main process window events', () => {
     }
   })
 
+  it('routes startup and stream events through the same checked main window and queues navigation', () => {
+    const source = readMainWiringSource()
+    for (const event of [
+      'onAntigravitySettingsFollowed', 'onExternalClientsChanged', 'onAccountVaultRecovered',
+      'onAccountUsageChanged', 'onProxyBypassEnded', 'onRelayRouteChanged', 'onAiChatStream',
+    ] as const) {
+      expect(source).not.toContain(`ipcEventChannels.${event}`)
+      expect(source).toContain(`sendToMainWindow('${event}',`)
+    }
+    expect(source).not.toContain('ipcEventChannels.onNavigate')
+    expect(source).toContain("deliverToMainWindow('onNavigate', 'acceleration')")
+    expect(source).toContain("sendToMainWindow('onAiChatStream', event, senderId)")
+    expect(source).toContain("resolveTrustedMainWindow(managedMainWindow, urlPolicy, mainRendererRelease?.state === 'released', senderId)")
+  })
+
   it('opens the macOS Settings menu command in the main window, brought to the front', () => {
     // 画布、付款窗口在前时按 ⌘, 以前发给了在前的那个窗口，没人接（#1210）。
     const { source } = mainSource()

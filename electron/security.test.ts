@@ -9,6 +9,7 @@ import {
   isTrustedIpcSenderUrl,
   resolveAllowedExternalUrl,
   resolvePackagedApplicationFile,
+  resolveTrustedMainWindow,
   resolvePackagedLaunchArguments,
   type ApplicationUrlPolicy,
 } from './security'
@@ -25,6 +26,31 @@ const windowsPolicy: ApplicationUrlPolicy = {
 }
 
 describe('application URL security', () => {
+  it('checks the current main window URL, lifetime and stream recipient at delivery time', () => {
+    let url = 'xingmang://app/index.html'
+    let closed = false
+    let destroyed = false
+    const target = {
+      isDestroyed: () => closed,
+      webContents: { id: 42, isDestroyed: () => destroyed, getURL: () => url },
+    }
+    expect(resolveTrustedMainWindow(null, windowsPolicy, false)).toBeNull()
+    expect(resolveTrustedMainWindow(target, windowsPolicy, false)).toBe(target)
+    expect(resolveTrustedMainWindow(target, windowsPolicy, false, 42)).toBe(target)
+    expect(resolveTrustedMainWindow(target, windowsPolicy, false, 43)).toBeNull()
+    expect(resolveTrustedMainWindow(target, windowsPolicy, true)).toBeNull()
+    for (url of ['', 'about:blank', 'xingmang-canvas://app/index.html', 'https://payment.example.test']) {
+      expect(resolveTrustedMainWindow(target, windowsPolicy, false, 42)).toBeNull()
+    }
+    url = 'http://localhost:5173/'
+    expect(resolveTrustedMainWindow(target, windowsPolicy, false)).toBe(target)
+    destroyed = true
+    expect(resolveTrustedMainWindow(target, windowsPolicy, false)).toBeNull()
+    destroyed = false
+    closed = true
+    expect(resolveTrustedMainWindow(target, windowsPolicy, false)).toBeNull()
+  })
+
   it('accepts only the configured development server origin', () => {
     expect(isTrustedIpcSenderUrl('http://localhost:5173/', windowsPolicy)).toBe(true)
     expect(isTrustedIpcSenderUrl('http://localhost:5173/settings?tab=general#theme', windowsPolicy)).toBe(true)

@@ -140,6 +140,25 @@ export function isTrustedIpcSenderUrl(senderUrl: string, policy: ApplicationUrlP
   return isAllowedApplicationUrl(senderUrl, policy)
 }
 
+interface MainWindowTarget {
+  isDestroyed(): boolean
+  webContents: { id: number; isDestroyed(): boolean; getURL(): string }
+}
+
+// Recheck the current page at delivery time. A stream also belongs to
+// the WebContents that requested it, never its replacement.
+export function resolveTrustedMainWindow<T extends MainWindowTarget>(
+  window: T | null,
+  policy: ApplicationUrlPolicy,
+  released: boolean,
+  senderId?: number,
+): T | null {
+  if (released || !window || window.isDestroyed()) return null
+  const contents = window.webContents
+  if (contents.isDestroyed() || (senderId !== undefined && contents.id !== senderId)) return null
+  return isTrustedIpcSenderUrl(contents.getURL(), policy) ? window : null
+}
+
 export function isAllowedAppNavigationUrl(targetUrl: string, policy: ApplicationUrlPolicy): boolean {
   return isAllowedApplicationUrl(targetUrl, policy)
 }

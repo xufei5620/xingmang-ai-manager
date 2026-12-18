@@ -195,6 +195,7 @@ import {
 import {
   isAllowedAppNavigationUrl,
   resolvePackagedApplicationFile,
+  resolveTrustedMainWindow,
   type ApplicationUrlPolicy,
 } from './security'
 import {
@@ -1289,6 +1290,19 @@ if (!hasSingleInstanceLock) {
     const accelerationPreferences = createAccelerationPreferenceStore({
       filePath: path.join(managerDataDirectory, 'acceleration-preferences.json'),
     })
+    // 线路探测可能先于主窗口完成。每次发送时再取窗口，缩到托盘释放后由新页面自己读状态。
+    const urlPolicy = applicationUrlPolicy()
+    let managedMainWindow: BrowserWindow | null = null
+    let mainRendererRelease: RendererRelease | null = null
+    // 账号、订单、更新只发主窗口（#1069），聊天回复还得是发起请求的那一个。
+    const sendToMainWindow = <Event extends keyof XingmangEventContract>(
+      event: Event, payload: IpcEventPayload<XingmangEventContract[Event]>, senderId?: number,
+    ): boolean => {
+      const window = resolveTrustedMainWindow(managedMainWindow, urlPolicy, mainRendererRelease?.state === 'released', senderId)
+      if (!window) return false
+      window.webContents.send(ipcEventChannels[event], payload)
+      return true
+    }
     const networkRoutes = createNetworkRoutes({
       managerDataDirectory,
       settingsStore,
@@ -1296,7 +1310,8 @@ if (!hasSingleInstanceLock) {
       chromiumSessionFetch,
       readStoredConfig: () => systemService.readStoredConfig(),
       accelerationRunning,
-      mainWindow: () => managedMainWindow,
+      onProxyBypassEnded: () => sendToMainWindow('onProxyBypassEnded', undefined),
+      onRelayRouteChanged: () => sendToMainWindow('onRelayRouteChanged', undefined),
       readAccountSiteId: () => readAccountSiteId(),
     })
     const {
@@ -1378,15 +1393,11 @@ if (!hasSingleInstanceLock) {
     // 替 Antigravity 跟上了账号、线路：界面只重读那两张卡。主窗口建得比这里晚，用到时才读；没有窗口时不用叫，
     // 首屏读那两张卡时读到的就是新设置。
     function notifyAntigravitySettingsFollowed(): void {
-      const main = managedMainWindow
-      if (!main || main.isDestroyed() || main.webContents.isDestroyed()) return
-      main.webContents.send(ipcEventChannels.onAntigravitySettingsFollowed, undefined)
+      sendToMainWindow('onAntigravitySettingsFollowed', undefined)
     }
     // 开机核完 Claude Desktop 的型号菜单有话要说、或者拿掉了停用的型号：界面只重读客户端那一栏（不强制重新盘点）。
     function notifyExternalClientsChanged(): void {
-      const main = managedMainWindow
-      if (!main || main.isDestroyed() || main.webContents.isDestroyed()) return
-      main.webContents.send(ipcEventChannels.onExternalClientsChanged, undefined)
+      sendToMainWindow('onExternalClientsChanged', undefined)
     }
     let readCurrentManagedCliKeys: () => Promise<readonly StoredManagedCliKey[]> = async () => []
     let readOtherManagedCliKeyAccounts: () => Promise<readonly { owner: string; keys: readonly StoredManagedCliKey[] }[]> = async () => []
@@ -1765,24 +1776,11 @@ if (!hasSingleInstanceLock) {
     // 画布最近一次运行结束的时间：这之前读到的余额不算新，画布余额条要再读一次（canvas-account-summary.ts）。
     let canvasRunEndedAt: number | null = null
     let latestTraySubscription: AccountSubscriptionSelf | null = null
-    let managedMainWindow: BrowserWindow | null = null
     // 主窗口这一页的界面报告过手上有没有事，也就是准备好了，主进程发过去的它接得住。换页、重新加载、界面进程没了都放下，
     // 等新的那一页再报一次。退出前问聊天页要存盘看这个（chat-history-flush.ts）。
     let mainRendererAnswering = false
-    // 缩到托盘久了关掉界面省内存（renderer-release.ts）；主窗口建好以后接上。
-    let mainRendererRelease: RendererRelease | null = null
     // 界面最后一次读到的公告：界面关着时主进程拿它比对有没有新公告（released-renderer-watch.ts）。
     let lastRendererNotice: string | null = null
-    // 账号状态、付款结果（带订单号）、更新状态只发给主窗口（#1069）。画布跑第三方前端代码，
-    // 支付窗口装的是支付商的网页，两边都不靠这几条：画布换账号听自己的 canvas-host:account-changed，
-    // 支付窗口没挂 preload，付完由主进程判断、自己关。挨个窗口发只是把订单号和账号送到它们手边。
-    const sendToMainWindow = <Event extends keyof XingmangEventContract>(event: Event, payload: IpcEventPayload<XingmangEventContract[Event]>) => {
-      const window = managedMainWindow
-      if (!window || window.isDestroyed() || window.webContents.isDestroyed()) return
-      // 界面关着没人接；重新加载好了它会自己把这些状态读一遍。
-      if (mainRendererRelease?.state === 'released') return
-      window.webContents.send(ipcEventChannels[event], payload)
-    }
     // 跳页、打开工具、外部链接要界面接住才算数：界面关着、正在重新加载时先存着，好了再发。
     const deliverToMainWindow = <Event extends 'onNavigate' | 'onLaunchTool' | 'onExternalDeepLink'>(event: Event, payload: IpcEventPayload<XingmangEventContract[Event]>) => {
       const send = () => sendToMainWindow(event, payload)
@@ -2047,7 +2045,6 @@ if (!hasSingleInstanceLock) {
     }).catch((cause: unknown) => {
       runtimeLog.exception('updater', 'install.account-check-failed', cause)
     })
-    const urlPolicy = applicationUrlPolicy()
     registerApplicationProtocol(urlPolicy)
     const previewOnboarding = !app.isPackaged && process.env.XINGMANG_ONBOARDING_PREVIEW === '1'
 
@@ -2055,7 +2052,7 @@ if (!hasSingleInstanceLock) {
       managerDataDirectory,
       runtimeLog,
       linuxPasswordStore,
-      mainWindow: () => managedMainWindow,
+      onVaultRecovered: () => sendToMainWindow('onAccountVaultRecovered', undefined),
     })
     const accountIdentity = createAccountIdentityTracker()
     let acceleration: ReturnType<typeof createAccelerationService> | undefined
@@ -2380,7 +2377,9 @@ if (!hasSingleInstanceLock) {
       managerDataDirectory,
       projectRoot: path.join(__dirname, '..'),
       accounts,
-      mainWindow: () => managedMainWindow,
+      mainWindow: () => resolveTrustedMainWindow(managedMainWindow, urlPolicy, mainRendererRelease?.state === 'released'),
+      onAccountUsageChanged: (event) => sendToMainWindow('onAccountUsageChanged', event),
+      sendChatStream: (senderId, event) => sendToMainWindow('onAiChatStream', event, senderId),
       credentialPersistence,
       systemService,
       readAccountGroupHints,
@@ -2761,7 +2760,7 @@ if (!hasSingleInstanceLock) {
       routing: accelerationRouting,
       readAccelerationAccountScope: () => readAccelerationAccountScope(),
       runtimeLog,
-      mainWindow: () => managedMainWindow,
+      showAccelerationPage: () => deliverToMainWindow('onNavigate', 'acceleration'),
       applicationTray: () => applicationTray,
       accelerationSuspended: () => remoteFeatures.isOff('acceleration'),
       accelerationOffered,

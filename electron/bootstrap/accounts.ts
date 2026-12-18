@@ -2,10 +2,9 @@
 // 登录记录放在系统加密的保管里，账号请求按线路走、经系统代理没走通时改直连重发。换账号、退出时
 // 各个服务怎么收拾（quiesce、onChanged）牵着整个应用，留在 main.ts。
 import path from 'node:path'
-import { type BrowserWindow, safeStorage } from 'electron'
+import { safeStorage } from 'electron'
 import { AccountSessionStore } from '../account-session-store'
 import { relayStatusProbeUrl } from '../relay-status-probe'
-import { ipcEventChannels } from '../ipc-contract'
 import { createNewApiClient, type NewApiRetryOffProxyFailure } from '../new-api-client'
 import { parseRealmSavedAccount, type RealmAccountOwner, type RealmCredential, type RealmSavedAccount } from '../realm-account'
 import type { RealmAccountClientHandle, RealmAccountSiteId } from '../realm-account-service'
@@ -24,12 +23,11 @@ export interface AccountStorageOptions {
   runtimeLog: RuntimeLogStore
   /** Linux 上 ready 之前改用的系统密码保管（linux-password-store.ts），没改是 null。 */
   linuxPasswordStore: string | null
-  /** 主窗口建得比这里晚，用到时再取。 */
-  mainWindow: () => BrowserWindow | null
+  onVaultRecovered: () => void
 }
 
 export function createAccountStorage(options: AccountStorageOptions) {
-  const { managerDataDirectory, runtimeLog, linuxPasswordStore, mainWindow } = options
+  const { managerDataDirectory, runtimeLog, linuxPasswordStore } = options
   // Both realms commit accounts through the OS-backed encrypted vault. When
   // encryption is unavailable, Windows and macOS reject login; Linux signs in
   // for this run only (resolveCredentialPersistence). Existing files are never
@@ -63,12 +61,7 @@ export function createAccountStorage(options: AccountStorageOptions) {
       log: (backupFileName, reason) => runtimeLog.log('warn', 'account', 'vault.recovered',
         reason === 'decrypt' ? '本地登录记录无法解密，已保留原密文备份并重建账号存储'
           : '本地登录记录文件已损坏，已保留原文件备份并重建账号存储', { reason, backupFileName }),
-      emit: () => {
-        const managedMainWindow = mainWindow()
-        if (!managedMainWindow || managedMainWindow.isDestroyed()) return
-        if (managedMainWindow.webContents.isDestroyed()) return
-        managedMainWindow.webContents.send(ipcEventChannels.onAccountVaultRecovered, undefined)
-      },
+      emit: options.onVaultRecovered,
     }),
   })
   return { credentialPersistence, accountSessionStore, savedAccounts, vault }
