@@ -16,6 +16,7 @@ import {
   type ClaudeDesktopWorkspaceSeederOptions,
 } from './claude-desktop-workspace-seed'
 import { desktopPackageBucketOrigin, setDesktopBucketObjectAccess } from './desktop-package-bucket'
+import { canCreateSymbolicLink, symlinkCoverageRequired } from './symlink-capability.test-support'
 
 // The VM version Claude Desktop 4.4212.0 pins (probe run 41623510171, 2026-11-03).
 const sha = '072b6cbfe74f428a98bd86035f83b322b369d1f1'
@@ -342,11 +343,17 @@ describe('claude desktop workspace seed: putting it in place', () => {
     expect(fs.readdirSync(f.bundleDirectory).some((name) => name.startsWith('xingmang-'))).toBe(false)
   })
 
-  it('refuses to write through a link planted as the cache file', async () => {
+  // Exercise the hard-link guard even on an ordinary Windows account. The
+  // symbolic-link case is mandatory in CI, including the Windows runner.
+  const cacheLinks = process.platform === 'win32' && !symlinkCoverageRequired && !canCreateSymbolicLink
+    ? ['hard link'] : ['symbolic link', 'hard link']
+  it.each(cacheLinks)('refuses to write through a %s planted as the cache file', async (kind) => {
     const f = workspaceFixture()
     const elsewhere = path.join(f.root, 'elsewhere')
     fs.writeFileSync(elsewhere, 'keep')
-    fs.symlinkSync(elsewhere, path.join(f.bundleDirectory, 'rootfs.img.zst'))
+    const cached = path.join(f.bundleDirectory, 'rootfs.img.zst')
+    if (kind === 'symbolic link') fs.symlinkSync(elsewhere, cached)
+    else fs.linkSync(elsewhere, cached)
     expect(await f.seeder.seed('/Applications/Claude.app')).toEqual({ status: 'skipped', reason: 'write-failed' })
     expect(fs.readFileSync(elsewhere, 'utf8')).toBe('keep')
     expect(fs.readdirSync(f.bundleDirectory).some((name) => name.startsWith('xingmang-'))).toBe(false)

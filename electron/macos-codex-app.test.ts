@@ -1193,6 +1193,29 @@ describe('inspectMacosCodexApp', () => {
     expect(codesignCalls).toBe(2)
   })
 
+  // Four plutil calls only establish that both scans identified the app.
+  // The second scan still has to read the executable, architectures and the
+  // two fingerprint stats before it can join the pending signature check.
+  function nextFingerprintRead(infoPath: string): Promise<void> {
+    const bundle = path.dirname(path.dirname(infoPath))
+    const executable = path.join(bundle, 'Contents', 'MacOS', 'ChatGPT')
+    const pending = new Set([bundle, infoPath])
+    let inspectingExecutable = false
+    return new Promise<void>((resolve) => {
+      vi.spyOn(fs.promises, 'lstat').mockImplementation((async (...args: Parameters<typeof nativeLstat>) => {
+        const stats = await (process.platform === 'win32' ? fixtureLstat(...args) : nativeLstat(...args))
+        const file = String(args[0])
+        // Ignore the initial Info.plist size check during candidate discovery.
+        if (file === executable) inspectingExecutable = true
+        if (inspectingExecutable && pending.delete(file) && pending.size === 0) {
+          // Let the detector resume from Promise.all and join the in-flight walk.
+          setImmediate(resolve)
+        }
+        return stats
+      }) as typeof nativeLstat)
+    })
+  }
+
   // The home page scan, the model-catalog check and a launch can all reach the
   // same bundle at startup. On a slow Mac a second walk would compete for the
   // same disk and push both past the budget.
@@ -1226,12 +1249,11 @@ describe('inspectMacosCodexApp', () => {
 
     const first = scan()
     await codesignStarted
+    const fingerprintRead = nextFingerprintRead(infoPath)
     const second = scan()
-    await vi.waitFor(() => {
-      const plutilCalls = runSystemCommand.mock.calls.filter(([executable]) => executable === '/usr/bin/plutil')
-      // Two identity reads from each scan: the second one has reached the signature step.
-      expect(plutilCalls.length).toBeGreaterThanOrEqual(4)
-    })
+    await fingerprintRead
+    const plutilCalls = runSystemCommand.mock.calls.filter(([executable]) => executable === '/usr/bin/plutil')
+    expect(plutilCalls.length).toBeGreaterThanOrEqual(4)
     finishCodesign()
 
     await expect(first).resolves.toMatchObject({ app: { version: '26.727.51351' } })
@@ -1273,11 +1295,11 @@ describe('inspectMacosCodexApp', () => {
 
     const first = scan()
     await codesignStarted
+    const fingerprintRead = nextFingerprintRead(infoPath)
     const second = scan()
-    await vi.waitFor(() => {
-      const plutilCalls = runSystemCommand.mock.calls.filter(([executable]) => executable === '/usr/bin/plutil')
-      expect(plutilCalls.length).toBeGreaterThanOrEqual(4)
-    })
+    await fingerprintRead
+    const plutilCalls = runSystemCommand.mock.calls.filter(([executable]) => executable === '/usr/bin/plutil')
+    expect(plutilCalls.length).toBeGreaterThanOrEqual(4)
     failCodesign()
 
     const unfinished = { app: null, detectionFailed: true, detectionError: '命令执行时间过长，已中止：codesign' }
