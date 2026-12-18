@@ -15,7 +15,7 @@ import type { RendererRestartWork } from './ipc-contract'
  * 要靠界面那套已读记录来判断）。重新加载那段时间要发给界面的跳转（托盘跳页、托盘打开工具、系统通知
  * 点进来）先存着，界面第一次报告手上有没有事，就算它准备好了，再一并发过去。
  *
- * 重新加载没成（本地页面一时读不出来、加载到一半界面进程没了）：还算「正在重新加载」，存着的跳转也留着，
+ * 重新加载没成（本地页面一时读不出来、加载到一半界面进程没了、迟迟没报告准备好）：还算「正在重新加载」，存着的跳转也留着，
  * 只是下次窗口出来时再加载一次（11-18 复核 U05：原先停在这里，要重启整个程序）。
  * 失败了不自己接着重试，免得一直读不出来时每隔一会儿就拉起一个界面进程；也不退回「关着」，崩溃恢复
  * 那边自己重载成功时，界面报告上来还要有人接。
@@ -25,6 +25,7 @@ import type { RendererRestartWork } from './ipc-contract'
 
 export const rendererReleaseDelayMs = 10 * 60_000
 export const rendererReleaseRecheckMs = 60_000
+export const rendererRestoreTimeoutMs = 30_000
 
 export type RendererReleaseState = 'live' | 'released' | 'restoring'
 export type RendererRestoreReason = 'show' | 'wake'
@@ -175,9 +176,10 @@ export function createRendererRelease(options: RendererReleaseOptions): Renderer
     write('release.done')
     try { options.onReleased?.() } catch (error) { report(error) }
   }
-  const failRestore = (attempt: number, cause: 'load' | 'renderer-gone', error?: unknown) => {
+  const failRestore = (attempt: number, cause: 'load' | 'renderer-gone' | 'timeout', error?: unknown) => {
     // 已经准备好了、又重新加载了一次、已经报过没成，或者窗口没了：这个结果过期了。
     if (disposed || state !== 'restoring' || attempt !== restoreAttempt || restoreFailed) return
+    cancel()
     restoreFailed = true
     write('restore.failed', { cause })
     if (error !== undefined) report(error)
@@ -199,6 +201,9 @@ export function createRendererRelease(options: RendererReleaseOptions): Renderer
     if (!retry) {
       try { options.onRestoring?.() } catch (error) { report(error) }
     }
+    // loadURL 可能一直没结果，也可能已成功但界面一直没报到。等到首次活动报告才撤掉计时，
+    // 超时只放行下一次唤起，不主动重载；用户还没再点时，迟到的报告仍能接走积压的跳转。
+    timer = setTimer(() => failRestore(attempt, 'timeout'), rendererRestoreTimeoutMs)
     let loading: Promise<unknown> | void
     try {
       loading = options.reload()
@@ -229,7 +234,8 @@ export function createRendererRelease(options: RendererReleaseOptions): Renderer
     },
     noteShown() {
       if (disposed) return
-      cancel()
+      // show、focus、restore 可能连着来，只取消缩托盘的倒计时，别撤掉刚开始的恢复超时。
+      if (state === 'live') cancel()
       // 先按「这之前出来过没有」重新加载，再记下这一次。
       restore('show')
       shownOnce = true
@@ -240,6 +246,7 @@ export function createRendererRelease(options: RendererReleaseOptions): Renderer
       rendererWork = [...work]
       reporting = true
       if (state !== 'restoring') return
+      cancel()
       state = 'live'
       restoreFailed = false
       // 关掉时那一声「界面进程没了」早该到了；万一没到，别让它把以后真的崩溃吞掉。

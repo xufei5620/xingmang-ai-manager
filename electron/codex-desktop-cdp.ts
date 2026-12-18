@@ -3,6 +3,7 @@ import net from 'node:net'
 import { promisify } from 'node:util'
 import { readBoundedResponseText } from './bounded-response'
 import { trustedCommandEnvironment, windowsSystemExecutable } from './command-runner'
+import { isRecord } from './input-guards'
 import { buildPowerShellModuleImportStatement } from './powershell-module-imports'
 import { resolveWindowsPowerShellExecutable } from './windows-elevation'
 import type { WindowsMachinePaths } from './windows-machine-paths'
@@ -259,22 +260,16 @@ export interface CodexDesktopCdpInjectionResult {
 }
 
 interface CdpResponse {
-  id?: unknown
-  error?: unknown
-  result?: {
-    exceptionDetails?: unknown
-    result?: {
-      value?: unknown
-    }
-  }
+  error: unknown
+  result: unknown
 }
 
 interface CdpSocket {
   readonly readyState: number
   send(data: string): void
   close(code?: number, reason?: string): void
-  addEventListener(type: 'open' | 'message' | 'error' | 'close', listener: (event: any) => void): void
-  removeEventListener(type: 'open' | 'message' | 'error' | 'close', listener: (event: any) => void): void
+  addEventListener(type: 'open' | 'message' | 'error' | 'close', listener: (event: unknown) => void): void
+  removeEventListener(type: 'open' | 'message' | 'error' | 'close', listener: (event: unknown) => void): void
 }
 
 export interface CodexDesktopCdpDependencies {
@@ -725,9 +720,7 @@ export async function activateCodexDesktop(
 }
 
 function defaultWebSocket(url: string): CdpSocket {
-  const Constructor = (globalThis as unknown as {
-    WebSocket?: new (endpoint: string) => CdpSocket
-  }).WebSocket
+  const Constructor = globalThis.WebSocket
   if (!Constructor) throw new Error('当前运行时不支持 CDP WebSocket')
   return new Constructor(url)
 }
@@ -758,14 +751,15 @@ async function sendCdpCommand(
       socket.removeEventListener('error', onError)
       socket.removeEventListener('close', onClose)
     }
-    const onMessage = (event: any) => {
-      const text = cdpMessageText(event?.data)
+    const onMessage = (event: unknown) => {
+      if (!isRecord(event)) return
+      const text = cdpMessageText(event.data)
       if (!text || text.length > maximumCdpResponseBytes) return
-      let value: CdpResponse
-      try { value = JSON.parse(text) as CdpResponse } catch { return }
-      if (value.id !== id) return
+      let value: unknown
+      try { value = JSON.parse(text) } catch { return }
+      if (!isRecord(value) || value.id !== id) return
       cleanup()
-      resolve(value)
+      resolve({ error: value.error, result: value.result })
     }
     const onError = () => {
       cleanup()
@@ -835,7 +829,7 @@ async function injectTarget(
         userGesture: true,
         allowUnsafeEvalBlockedByCSP: true,
       })
-      if (evaluation.error || evaluation.result?.exceptionDetails) {
+      if (evaluation.error || (isRecord(evaluation.result) && evaluation.result.exceptionDetails)) {
         throw new Error('CDP 中文脚本执行失败')
       }
     }
@@ -945,8 +939,8 @@ const codexInterfaceTextLength = 40
 
 function readRendererProbeResult(response: CdpResponse): CdpRendererProbe {
   const unavailable = { ready: false, rendererReady: false, documentReady: false, patchReady: false, patchInstalled: false, documentIdentity: null, interfaceShown: false, localeReadObserved: false, nativeLocaleEnabled: false }
-  if (response.error || response.result?.exceptionDetails) return unavailable
-  const value = response.result?.result?.value
+  if (response.error || !isRecord(response.result) || response.result.exceptionDetails) return unavailable
+  const value = isRecord(response.result.result) ? response.result.result.value : undefined
   if (typeof value !== 'string') return unavailable
   try {
     const parsed = JSON.parse(value) as Record<string, unknown>

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { createRendererRelease, rendererReleaseDelayMs, rendererReleaseRecheckMs, type RendererReleaseLogEvent } from './renderer-release'
+import { createRendererRelease, rendererReleaseDelayMs, rendererReleaseRecheckMs, rendererRestoreTimeoutMs, type RendererReleaseLogEvent } from './renderer-release'
 
 function fixture(options: { hidden?: boolean; blocker?: string | null; releases?: boolean } = {}) {
   let clock = 1_000_000
@@ -198,6 +198,61 @@ describe('renderer release', () => {
     expect(h.reload).toHaveBeenCalledOnce()
   })
 
+  it.each(['pending', 'loaded'] as const)('retries a %s page that never reported ready only on the next show', async (load) => {
+    const h = fixture()
+    h.controller.reportActivity(false)
+    h.controller.noteHidden()
+    h.fire()
+    let rejectFirst!: (error: Error) => void
+    const pending = new Promise<void>((_resolve, reject) => { rejectFirst = reject })
+    h.reload.mockReturnValueOnce(load === 'pending' ? pending : Promise.resolve())
+    h.controller.restore('wake')
+    const navigate = vi.fn()
+    h.controller.deliver('onNavigate', navigate)
+    await Promise.resolve()
+    h.setHidden(false)
+    // Focus and show while loading must neither restart the load nor cancel the timeout.
+    const firstTimer = h.timers[0]
+    h.controller.noteShown()
+    expect(h.timers).toEqual([firstTimer])
+    expect(h.fire()).toBe(rendererRestoreTimeoutMs)
+    expect(h.logged).toContainEqual({ event: 'restore.failed', detail: { cause: 'timeout' } })
+    expect(h.reload).toHaveBeenCalledOnce()
+    expect(h.timers).toEqual([])
+    expect(navigate).not.toHaveBeenCalled()
+    h.controller.noteShown()
+    // A queued timer and a late rejection from attempt one cannot invalidate attempt two.
+    firstTimer.callback()
+    if (load === 'pending') rejectFirst(new Error('ERR_ABORTED'))
+    await Promise.resolve()
+    h.controller.noteShown()
+    expect(h.reload).toHaveBeenCalledTimes(2)
+    expect(h.timers).toHaveLength(1)
+    expect(h.onError).not.toHaveBeenCalled()
+    h.controller.reportActivity(false)
+    h.controller.reportActivity(false)
+    expect(navigate).toHaveBeenCalledOnce()
+    expect(h.timers).toEqual([])
+    expect(h.controller.state).toBe('live')
+  })
+
+  it('accepts a late ready report after the timeout if no retry has started', () => {
+    const h = fixture()
+    h.controller.reportActivity(false)
+    h.controller.noteHidden()
+    h.fire()
+    h.setHidden(false)
+    h.controller.noteShown()
+    const send = vi.fn()
+    h.controller.deliver('onLaunchTool', send)
+    h.fire()
+    h.controller.reportActivity(false)
+    h.controller.noteShown()
+    expect(h.reload).toHaveBeenCalledOnce()
+    expect(send).toHaveBeenCalledOnce()
+    expect(h.timers).toEqual([])
+  })
+
   it('loads again on the next show after a restore load fails, and delivers what waited exactly once', async () => {
     // 11-18 复核 U05：重新加载那一下失败了，状态一直停在「正在重新加载」，再怎么叫出窗口都不再加载。
     const h = fixture()
@@ -317,6 +372,7 @@ describe('renderer release', () => {
     const send = vi.fn()
     h.controller.deliver('onNavigate', send)
     h.controller.dispose()
+    expect(h.timers).toEqual([])
     rejectLoad(new Error('late'))
     await Promise.resolve()
     await Promise.resolve()

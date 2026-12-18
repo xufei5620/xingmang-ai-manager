@@ -872,7 +872,8 @@ describe('window close coordination', () => {
   it('intercepts closes again when the installer never started', async () => {
     const window = new EventEmitter()
     const application = new EventEmitter()
-    const { lifecycle } = fixture()
+    const onUpdateQuitAborted = vi.fn()
+    const { lifecycle } = fixture({ onUpdateQuitAborted })
     lifecycle.attach(window, application)
     await lifecycle.prepareUpdateQuit()
     expect(lifecycle.abortUpdateQuit()).toBe(true)
@@ -882,6 +883,7 @@ describe('window close coordination', () => {
     expect(close.preventDefault).toHaveBeenCalledOnce()
     // A second report of the same failed install has nothing left to undo.
     expect(lifecycle.abortUpdateQuit()).toBe(false)
+    expect(onUpdateQuitAborted).toHaveBeenCalledOnce()
   })
 
   it('does not undo a quit the user chose when an aborted install is reported late', async () => {

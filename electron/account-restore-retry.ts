@@ -23,7 +23,10 @@ export interface AccountRestoreRetryOptions {
 export interface AccountRestoreRetry {
   /** 恢复没成且登录还留着时调用；已经排着一次就不再重复排。 */
   schedule(): void
-  /** 退出软件时调用：退出过程中不能再去动账号。 */
+  /** 退出准备期间不再动账号。安装器未能启动时，程序会撤回这次退出。 */
+  suspendForQuit(): void
+  resumeAfterAbortedQuit(): void
+  /** 确定要退出时永久停下。 */
   dispose(): void
 }
 
@@ -33,15 +36,15 @@ export function createAccountRestoreRetry(options: AccountRestoreRetryOptions): 
   let attempt = 0
   let timer: unknown = null
   let running = false
-  let disposed = false
+  let state: 'active' | 'suspended' | 'disposed' = 'active'
 
   function schedule(): void {
-    if (disposed || running || timer !== null || !options.stalled()) return
+    if (state !== 'active' || running || timer !== null || !options.stalled()) return
     timer = setTimer(run, resolveAccountRestoreRetryDelay(attempt))
   }
   function run(): void {
     timer = null
-    if (disposed || !options.stalled()) return
+    if (state !== 'active' || !options.stalled()) return
     running = true
     const current = attempt
     attempt += 1
@@ -53,12 +56,24 @@ export function createAccountRestoreRetry(options: AccountRestoreRetryOptions): 
       schedule()
     })
   }
+  function suspendForQuit(): void {
+    if (state === 'disposed') return
+    state = 'suspended'
+    if (timer !== null) clearTimer(timer)
+    timer = null
+  }
   return {
     schedule,
-    dispose: () => {
-      disposed = true
-      if (timer !== null) clearTimer(timer)
-      timer = null
+    suspendForQuit,
+    resumeAfterAbortedQuit() {
+      if (state !== 'suspended') return
+      state = 'active'
+      // 中途已登录或退出就不再重试；还有一次在跑时由它结束后接着排，沿用先前的退避间隔。
+      schedule()
+    },
+    dispose() {
+      suspendForQuit()
+      state = 'disposed'
     },
   }
 }
