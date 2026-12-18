@@ -1934,7 +1934,7 @@ describe('createCanvasWindowController', () => {
     electronMocks.showOpenDialog.mockResolvedValue({ canceled: false, filePaths: [projectPath] })
     const aiAssets = {
       copy: vi.fn(), saveAs: vi.fn(), contextMenu: vi.fn(), listOwned: vi.fn(async () => []), readOwned: vi.fn(),
-      storeBase64: vi.fn(async () => ({ assetId: newAssetId, localUrl: `xingmang-asset://image/${newAssetId}`, mimeType: 'image/png', fileName: `xingmang-${newAssetId}.png` })),
+      storeProjectImage: vi.fn(async () => ({ assetId: newAssetId, localUrl: `xingmang-asset://image/${newAssetId}`, mimeType: 'image/png', fileName: `xingmang-${newAssetId}.png` })),
       removeOwned: vi.fn(async () => undefined),
     }
     const controller = createCanvasWindowController(controllerOptions({ aiAssets: aiAssets as never }))
@@ -1950,7 +1950,7 @@ describe('createCanvasWindowController', () => {
     expect(imported.importedAssetCount).toBe(1)
     expect(imported.content).not.toContain(oldAssetId)
     expect(imported.content).toContain(newAssetId)
-    expect(aiAssets.storeBase64).toHaveBeenCalledWith(7, expect.stringMatching(/^data:image\/png;base64,/))
+    expect(aiAssets.storeProjectImage).toHaveBeenCalledWith(7, projectPng, 'image/png')
     await expect(electronMocks.handlers.get(canvasHostImportProjectChannel)!(trustedEvent(), preview.previewId))
       .rejects.toThrow('预览已失效')
   })
@@ -1966,11 +1966,11 @@ describe('createCanvasWindowController', () => {
     }))), 'utf8')
     electronMocks.showOpenDialog.mockResolvedValue({ canceled: false, filePaths: [projectPath] })
     const removeOwned = vi.fn(async () => undefined)
-    const storeBase64 = vi.fn()
+    const storeProjectImage = vi.fn()
       .mockResolvedValueOnce({ assetId: importedAssetId, localUrl: `xingmang-asset://image/${importedAssetId}`, mimeType: 'image/png', fileName: 'first.png' })
       .mockRejectedValueOnce(new Error('磁盘写入失败'))
     const controller = createCanvasWindowController(controllerOptions({
-      aiAssets: { copy: vi.fn(), saveAs: vi.fn(), contextMenu: vi.fn(), listOwned: vi.fn(), readOwned: vi.fn(), storeBase64, removeOwned } as never,
+      aiAssets: { copy: vi.fn(), saveAs: vi.fn(), contextMenu: vi.fn(), listOwned: vi.fn(), readOwned: vi.fn(), storeProjectImage, removeOwned } as never,
     }))
     await controller.open()
     const preview = await electronMocks.handlers.get(canvasHostPreviewProjectChannel)!(trustedEvent()) as { previewId: string }
@@ -1992,20 +1992,20 @@ describe('createCanvasWindowController', () => {
     let userId = 7
     const getSessionState = vi.fn(() => ({ authenticated: true, account: { userId } }))
     const removeOwned = vi.fn(async () => undefined)
-    const storeBase64 = vi.fn(async () => {
+    const storeProjectImage = vi.fn(async () => {
       userId = 9
       return { assetId: importedAssetId, localUrl: `xingmang-asset://image/${importedAssetId}`, mimeType: 'image/png', fileName: 'first.png' }
     })
     const controller = createCanvasWindowController(controllerOptions({
       accountService: { getSessionState } as never,
-      aiAssets: { copy: vi.fn(), saveAs: vi.fn(), contextMenu: vi.fn(), listOwned: vi.fn(), readOwned: vi.fn(), storeBase64, removeOwned } as never,
+      aiAssets: { copy: vi.fn(), saveAs: vi.fn(), contextMenu: vi.fn(), listOwned: vi.fn(), readOwned: vi.fn(), storeProjectImage, removeOwned } as never,
     }))
     await controller.open()
     const preview = await electronMocks.handlers.get(canvasHostPreviewProjectChannel)!(trustedEvent()) as { previewId: string }
 
     await expect(electronMocks.handlers.get(canvasHostImportProjectChannel)!(trustedEvent(), preview.previewId))
       .rejects.toThrow('账号已切换')
-    expect(storeBase64).toHaveBeenCalledTimes(1)
+    expect(storeProjectImage).toHaveBeenCalledTimes(1)
     expect(removeOwned).toHaveBeenCalledWith(7, importedAssetId)
   })
 
@@ -2042,10 +2042,10 @@ describe('createCanvasWindowController', () => {
     }
 
     /** A folder's asset store that writes real files, so a rollback can be seen on disk. */
-    function folderAssets(directory: string, storeBase64?: (userId: number, dataUrl: string) => Promise<unknown>) {
+    function folderAssets(directory: string, storeProjectImage?: (userId: number, bytes: Buffer, mimeType: string) => Promise<unknown>) {
       const images = {
         ensureOutputDirectory: vi.fn(),
-        storeBase64: vi.fn(storeBase64 ?? (async () => {
+        storeProjectImage: vi.fn(storeProjectImage ?? (async () => {
           fs.mkdirSync(path.join(directory, 'assets', 'user-7'), { recursive: true })
           fs.writeFileSync(path.join(directory, 'assets', 'user-7', `${newAssetId}.png`), projectPng)
           return { assetId: newAssetId, localUrl: `xingmang-asset://image/${newAssetId}`, mimeType: 'image/png', fileName: `xingmang-${newAssetId}.png` }
@@ -2060,9 +2060,9 @@ describe('createCanvasWindowController', () => {
     async function openedController(
       createImported: (...args: unknown[]) => Promise<unknown>,
       overrides: Partial<CanvasWindowControllerOptions> = {},
-      storeBase64?: (directory: string) => (userId: number, dataUrl: string) => Promise<unknown>,
+      storeProjectImage?: (directory: string) => (userId: number, bytes: Buffer, mimeType: string) => Promise<unknown>,
     ) {
-      const created = projectController(createImported, overrides, storeBase64)
+      const created = projectController(createImported, overrides, storeProjectImage)
       await created.controller.open()
       await electronMocks.handlers.get(canvasHostOpenProjectChannel)!(trustedEvent(), openProjectId)
       return created
@@ -2071,12 +2071,12 @@ describe('createCanvasWindowController', () => {
     function projectController(
       createImported: (...args: unknown[]) => Promise<unknown>,
       overrides: Partial<CanvasWindowControllerOptions> = {},
-      storeBase64?: (directory: string) => (userId: number, dataUrl: string) => Promise<unknown>,
+      storeProjectImage?: (directory: string) => (userId: number, bytes: Buffer, mimeType: string) => Promise<unknown>,
     ) {
       const root = path.join(temporaryDirectory(), '星芒画布')
       const contexts: ReturnType<typeof folderAssets>[] = []
       const forNewWorkspace = vi.fn((directory: string) => {
-        const context = folderAssets(directory, storeBase64?.(directory))
+        const context = folderAssets(directory, storeProjectImage?.(directory))
         contexts.push(context)
         return context
       })
@@ -2085,7 +2085,7 @@ describe('createCanvasWindowController', () => {
         open: vi.fn(async (_userId: number, id: string) => ({ project: summary(id, id === newProjectId ? '可移植项目' : '在开的项目'), content: projectWorkflow([]) })),
         save: vi.fn(async (_userId: number, id: string) => summary(id, '在开的项目')),
       }
-      const aiAssets = { copy: vi.fn(), saveAs: vi.fn(), contextMenu: vi.fn(), listOwned: vi.fn(), readOwned: vi.fn(), storeBase64: vi.fn(), removeOwned: vi.fn() }
+      const aiAssets = { copy: vi.fn(), saveAs: vi.fn(), contextMenu: vi.fn(), listOwned: vi.fn(), readOwned: vi.fn(), storeProjectImage: vi.fn(), removeOwned: vi.fn() }
       const controller = createCanvasWindowController(controllerOptions({
         projects: projects as never,
         projectAssets: { forNewWorkspace, forProject: vi.fn(async () => folderAssets(temporaryDirectory())), forgetProject: vi.fn() } as never,
@@ -2095,6 +2095,27 @@ describe('createCanvasWindowController', () => {
       }))
       return { controller, root, projects, forNewWorkspace, contexts, aiAssets }
     }
+
+    it('expires unused project previews after ten minutes and releases replaced and disposed timers', async () => {
+      electronMocks.showOpenDialog.mockResolvedValue({ canceled: false, filePaths: [packageFile([oldAssetId])] })
+      const { controller, forNewWorkspace } = await openedController(async () => { throw new Error('should not register') })
+      const preview = () => electronMocks.handlers.get(canvasHostPreviewProjectChannel)!(trustedEvent()) as Promise<{ previewId: string }>
+      const importProject = electronMocks.handlers.get(canvasHostImportProjectChannel)!
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      try {
+        const first = await preview()
+        vi.advanceTimersByTime(10 * 60_000)
+        await expect(importProject(trustedEvent(), first.previewId)).rejects.toThrow('预览已失效')
+        expect(forNewWorkspace).not.toHaveBeenCalled()
+        await preview()
+        vi.advanceTimersByTime(60_000)
+        await preview()
+        vi.advanceTimersByTime(9 * 60_000)
+        expect(vi.getTimerCount()).toBe(1)
+        controller.dispose()
+        expect(vi.getTimerCount()).toBe(0)
+      } finally { vi.useRealTimers() }
+    })
 
     it('puts the package into a new project in the default folder and leaves the open project alone', async () => {
       electronMocks.showOpenDialog.mockResolvedValue({ canceled: false, filePaths: [packageFile([oldAssetId])] })
@@ -2111,9 +2132,9 @@ describe('createCanvasWindowController', () => {
       const imported = await electronMocks.handlers.get(canvasHostImportProjectChannel)!(trustedEvent(), preview.previewId) as { projectId: string; content: string; importedAssetCount: number }
       const folder = path.join(root, '可移植项目')
       expect(forNewWorkspace).toHaveBeenCalledWith(folder)
-      expect(contexts[0]!.images.storeBase64).toHaveBeenCalledWith(7, expect.stringMatching(/^data:image\/png;base64,/))
+      expect(contexts[0]!.images.storeProjectImage).toHaveBeenCalledWith(7, projectPng, 'image/png')
       expect(contexts[0]!.media.setSource).toHaveBeenCalledWith(7, newAssetId, 'imported')
-      expect(aiAssets.storeBase64).not.toHaveBeenCalled()
+      expect(aiAssets.storeProjectImage).not.toHaveBeenCalled()
       expect(projects.createImported).toHaveBeenCalledWith(7, '可移植项目', folder, expect.stringContaining(newAssetId))
       expect(projects.createImported.mock.calls[0]![3]).not.toContain(oldAssetId)
       expect(imported).toMatchObject({ projectId: newProjectId, importedAssetCount: 1 })
@@ -2152,7 +2173,7 @@ describe('createCanvasWindowController', () => {
       const preview = await electronMocks.handlers.get(canvasHostPreviewProjectChannel)!(trustedEvent()) as { previewId: string }
 
       await expect(electronMocks.handlers.get(canvasHostImportProjectChannel)!(trustedEvent(), preview.previewId)).rejects.toThrow(/^账号已切换，请重新执行画布操作$/)
-      expect(contexts[0]!.images.storeBase64).toHaveBeenCalledTimes(1)
+      expect(contexts[0]!.images.storeProjectImage).toHaveBeenCalledTimes(1)
       expect(projects.createImported).not.toHaveBeenCalled()
       expect(contexts[0]!.images.removeOwned).toHaveBeenCalledWith(7, newAssetId)
       expect(fs.readdirSync(root)).toEqual([])

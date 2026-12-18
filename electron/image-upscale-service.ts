@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { Worker } from 'node:worker_threads'
+import { raceAbort } from './bounded-response'
 import { inspectImageUpscalePlan, isImageUpscaleScale, type ImageUpscaleRefusal, type ImageUpscaleScale } from './image-upscale'
 import type { ImageUpscaleJob, ImageUpscaleWorkerData, ImageUpscaleWorkerMessage } from './image-upscale-worker'
 
@@ -89,6 +90,7 @@ export interface ImageUpscaleRequest {
   width?: number
   height?: number
   scale: ImageUpscaleScale
+  signal?: AbortSignal
 }
 
 export interface ImageUpscaleResult {
@@ -154,7 +156,8 @@ export function createImageUpscaleService(options: ImageUpscaleServiceOptions): 
     return bytes
   }
 
-  function runWorker(job: ImageUpscaleJob): Promise<ImageUpscaleResult> {
+  function runWorker(job: ImageUpscaleJob, signal?: AbortSignal): Promise<ImageUpscaleResult> {
+    signal?.throwIfAborted()
     return new Promise((resolve, reject) => {
       let settled = false
       let timer: NodeJS.Timeout | undefined
@@ -163,15 +166,18 @@ export function createImageUpscaleService(options: ImageUpscaleServiceOptions): 
         if (settled) return
         settled = true
         if (timer) clearTimeout(timer)
+        signal?.removeEventListener('abort', onAbort)
         void worker.terminate().catch(() => undefined)
         outcome()
       }
+      const onAbort = () => finish(() => reject(signal?.reason))
+      signal?.addEventListener('abort', onAbort, { once: true })
       const arm = () => {
         if (timer) clearTimeout(timer)
         timer = setTimeout(() => finish(() => reject(failure(imageUpscaleMessages.failed, new Error('后台线程长时间没有进展')))), stallTimeoutMs)
       }
       worker.on('message', (value: unknown) => {
-        if (!isImageUpscaleWorkerMessage(value)) return
+        if (settled || !isImageUpscaleWorkerMessage(value)) return
         const message = value
         if (message.type === 'progress') {
           arm()
@@ -186,13 +192,19 @@ export function createImageUpscaleService(options: ImageUpscaleServiceOptions): 
       worker.on('error', (error) => finish(() => reject(failure(imageUpscaleMessages.failed, error))))
       worker.on('exit', (code) => finish(() => reject(failure(imageUpscaleMessages.failed, new Error(`后台线程提前退出（${code}）`)))))
       arm()
-      worker.postMessage(job, [job.model, job.bgra])
+      try {
+        worker.postMessage(job, [job.model, job.bgra])
+      } catch (error) {
+        finish(() => reject(failure(imageUpscaleMessages.failed, error)))
+      }
     })
   }
 
   async function run(request: ImageUpscaleRequest): Promise<ImageUpscaleResult> {
+    request.signal?.throwIfAborted()
     const startedAt = now()
     const model = await readVerifiedModel()
+    request.signal?.throwIfAborted()
     let decoded: ImageUpscaleDecoded | null
     try {
       decoded = options.decode(request.bytes)
@@ -212,12 +224,14 @@ export function createImageUpscaleService(options: ImageUpscaleServiceOptions): 
         height: decoded.height,
         bgra: ownArrayBuffer(decoded.bgra),
         scale: request.scale,
-      })
+      }, request.signal)
+      request.signal?.throwIfAborted()
       log('info', 'image-upscale.done', '图片已在本机变清晰', {
         width: decoded.width, height: decoded.height, scale: request.scale, threads, durationMs: now() - startedAt, bytes: result.png.byteLength,
       })
       return result
     } catch (error) {
+      if (request.signal?.aborted) throw request.signal.reason
       log('error', 'image-upscale.failed', '图片本机变清晰失败', {
         width: decoded.width, height: decoded.height, scale: request.scale, threads, durationMs: now() - startedAt,
         reason: error instanceof Error && error.cause instanceof Error ? error.cause.message : String(error),
@@ -236,7 +250,8 @@ export function createImageUpscaleService(options: ImageUpscaleServiceOptions): 
       }
       const next = queue.then(() => run(request))
       queue = next.catch(() => undefined)
-      return next
+      // 还在上一张后面排队，也要马上让出账号切换。轮到这一张时 run 会在读模型前退出。
+      return request.signal ? raceAbort(next, request.signal) : next
     },
   }
 }
