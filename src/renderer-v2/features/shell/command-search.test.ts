@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { createPageAlias, extensionPageAlias, pageRegistry, retiredPageAlias, settingsPageAlias } from '../../registry/pages'
 import { tutorialTopics, tutorialTopicsFor } from '../../registry/tutorials'
+import { tutorialSearchText } from '../tutorial/tutorial-search'
 import { chatParametersSection, createLibrarySection, maximumTutorialResults, searchCommands } from './command-search'
 
 // 游戏加速、备份、更新并进了设置（v4 批09），「安装卸载」拆掉了（批10），画布、视频剪辑并进了「创作」（融合第 1 步）：
@@ -10,6 +11,32 @@ const searchablePages = pageRegistry.filter((page) => settingsPageAlias(page.id)
   && (extensionPageAlias(page.id) === null || page.id === 'skills'))
 
 describe('searchCommands', () => {
+  it('reads a tutorial body only once across searches, including the tutorial page', () => {
+    let reads = 0
+    const first = tutorialTopics[0]
+    const topic = { ...first, get steps() { reads++; return first.steps } }
+    const topics = [topic]
+    searchCommands('   ', {}, topics)
+    expect(reads).toBe(0)
+    for (const query of ['请勿合盖', '合上笔记本盖子']) {
+      expect(searchCommands(query, {}, topics)[0]).toMatchObject({ group: 'tutorial', section: first.id })
+    }
+    expect(tutorialSearchText(topic)).toContain('请勿合盖')
+    expect(reads).toBe(1)
+  })
+
+  it('keeps searches for the same chapter isolated across platforms and package sites', () => {
+    for (const os of ['win', 'linux', 'mac'] as const) {
+      for (const site of ['xm', 'api', 'xm'] as const) {
+        const topics = tutorialTopicsFor(os, site)
+        const findsStart = (query: string) => searchCommands(query, {}, topics).some((entry) => entry.key === 'tutorial:start')
+        expect(findsStart('使用您的历史账号登录')).toBe(site === 'api')
+        expect(findsStart('使用您的星芒账号登录')).toBe(site === 'xm')
+        expect(findsStart('请勿合盖')).toBe(os !== 'linux')
+      }
+    }
+  })
+
   it('lists the everyday actions, then every page, when nothing is typed', () => {
     const empty = searchCommands('   ')
     expect(empty.filter((item) => item.group === 'page').map((item) => item.page)).toEqual(searchablePages.map((page) => page.id))
@@ -170,7 +197,7 @@ describe('searchCommands', () => {
   })
 
   it('finds tutorial topics by the problem the customer describes', () => {
-    const hits = searchCommands('打不开')
+    const hits = searchCommands('打不开', {}, tutorialTopics)
     expect(hits.length).toBeGreaterThan(0)
     expect(hits.every((item) => item.group === 'tutorial' && item.page === 'tutorial')).toBe(true)
     for (const item of hits) expect(tutorialTopics.some((topic) => topic.id === item.section)).toBe(true)
@@ -179,17 +206,17 @@ describe('searchCommands', () => {
   it('groups results as pages, actions, account center, settings, then tutorials', () => {
     const order = ['page', 'action', 'account', 'settings', 'tutorial']
     for (const word of ['账号', '密码', '版本', '更新']) {
-      const groups = searchCommands(word).map((item) => order.indexOf(item.group))
+      const groups = searchCommands(word, {}, tutorialTopics).map((item) => order.indexOf(item.group))
       expect(groups).toEqual([...groups].sort((left, right) => left - right))
     }
   })
 
   it('keeps only the most relevant tutorials so common words do not flood the list', () => {
-    expect(searchCommands('codex').filter((item) => item.group === 'tutorial').length).toBeLessThanOrEqual(maximumTutorialResults)
+    expect(searchCommands('codex', {}, tutorialTopics).filter((item) => item.group === 'tutorial')).toHaveLength(maximumTutorialResults)
   })
 
   it('puts a tutorial whose title matches ahead of one that only mentions the word', () => {
-    const tutorials = searchCommands('记录').filter((item) => item.group === 'tutorial')
+    const tutorials = searchCommands('记录', {}, tutorialTopics).filter((item) => item.group === 'tutorial')
     expect(tutorials[0]).toMatchObject({ section: 'sessions' })
   })
 
@@ -250,7 +277,7 @@ describe('searchCommands', () => {
   })
 
   it('returns nothing for text no page, setting or tutorial mentions', () => {
-    expect(searchCommands('qqqqzzzz')).toEqual([])
+    expect(searchCommands('qqqqzzzz', {}, tutorialTopics)).toEqual([])
   })
 })
 

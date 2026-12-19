@@ -4,7 +4,7 @@ import type { UpdateDownloadOptions, UpdateSnapshot } from '../../../../electron
 import { macKeychainUpdateHint } from '../../../../electron/mac-keychain-update-copy'
 import { userFacingErrorMessage } from '../../business-common'
 import { updateDiskShortfallText } from '../../registry/business'
-import { updateDiskCleanupStepsFor } from '../../registry/tutorials'
+import { updateDiskCleanupStepsFor } from '../../registry/update-disk-cleanup'
 import { Button, Progress } from '../../ui'
 import { requiredUpdateFollowUp, requiredUpdateGate, type RequiredUpdateAction } from './required-update'
 

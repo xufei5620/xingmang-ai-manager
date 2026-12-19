@@ -152,6 +152,7 @@ describe('tutorial wording that follows the current app', () => {
     expect(video?.category).toBe('tools');
     for (const entry of video?.steps ?? []) expect(entry.page, entry.action).toBe('video');
     const text = JSON.stringify(video);
+    expect(text).toContain('已提交至服务端的片段仍可能继续生成并计费。');
     for (const name of [videoStudioTransitionNames.fade, ...Object.values(videoStudioClipSoundNames), ...Object.values(videoStudioAspectNames).map((label) => label.split(' ')[0])]) expect(text).toContain(name);
     for (const os of ['win', 'mac', 'linux'] as const) expect(tutorialTopicsFor(os).map((topic) => topic.id)).toContain('video');
   });

@@ -1,6 +1,6 @@
 import { accountSections, accountTabs, settingsGroups, settingsItems, type SettingsItem } from '../../registry/business'
 import { pageRegistry, pageSearchKeywords, type PageId } from '../../registry/pages'
-import { tutorialTopics, type TutorialTopic } from '../../registry/tutorials'
+import type { TutorialTopic } from '../../registry/tutorials'
 import { searchWords, tutorialSearchText } from '../tutorial/tutorial-search'
 
 export type CommandGroup = 'page' | 'tool' | 'action' | 'account' | 'settings' | 'tutorial'
@@ -161,15 +161,21 @@ function settingsEntries(options: CommandSearchOptions): Entry[] {
   return [...groups, ...items]
 }
 
-function tutorialEntries(topics: readonly TutorialTopic[]): Entry[] {
-  return topics.map(topic => ({ result: { key: `tutorial:${topic.id}`, group: 'tutorial', label: topic.title, page: 'tutorial', section: topic.id }, label: topic.title, keywords: topic.keywords, body: tutorialSearchText(topic) }))
+const tutorialIndexes = new WeakMap<readonly TutorialTopic[], Entry[]>()
+function tutorialEntries(topics?: readonly TutorialTopic[]): Entry[] {
+  if (!topics) return []
+  const previous = tutorialIndexes.get(topics)
+  if (previous) return previous
+  const entries = topics.map<Entry>(topic => ({ result: { key: `tutorial:${topic.id}`, group: 'tutorial', label: topic.title, page: 'tutorial', section: topic.id }, label: topic.title, keywords: topic.keywords, body: tutorialSearchText(topic) }))
+  tutorialIndexes.set(topics, entries)
+  return entries
 }
 
 /**
  * 顶部搜索的结果：页面、工具、操作、个人中心、设置（分组和每一行）、教程主题六组，组内按命中程度排。
- * 什么都没输入时先列操作、再列页面。
+ * 什么都没输入时先列操作、再列页面；教程由外壳按系统和站点传入，未载入时其他结果照常可用。
  */
-export function searchCommands(query: string, options: CommandSearchOptions = {}, topics: readonly TutorialTopic[] = tutorialTopics): CommandResult[] {
+export function searchCommands(query: string, options: CommandSearchOptions = {}, topics?: readonly TutorialTopic[]): CommandResult[] {
   const words = searchWords(query)
   if (!words.length) return [...actionEntries(options), ...pageEntries(options)].map(entry => entry.result)
   const entries = [...pageEntries(options), ...toolEntries(options), ...actionEntries(options), ...accountEntries(options), ...settingsEntries(options), ...tutorialEntries(topics)]
