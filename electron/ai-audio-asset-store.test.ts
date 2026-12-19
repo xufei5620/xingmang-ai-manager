@@ -99,6 +99,51 @@ describe('AiAudioAssetStore', () => {
     expect(inspectAudioMetadata(fs.readFileSync(path.join(fixtureRoot, '音频素材.mp3')))).toEqual({})
   })
 
+  it('reads audio metadata without loading large payloads, including a trailing M4A moov', async () => {
+    const outputRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-audio-metadata-'))
+    const sourceRoot = audioFixtureRoot()
+    roots.push(outputRoot)
+    const store = new AiAudioAssetStore({ outputRoot })
+    const sample = m4a()
+    const headerLength = sample.readUInt32BE(0)
+    const movieEnd = headerLength + sample.readUInt32BE(headerLength)
+    const tailMoov = Buffer.concat([sample.subarray(0, headerLength), box('mdat', Buffer.alloc(512 * 1024)), sample.subarray(headerLength, movieEnd)])
+    // Track duration and movie duration disagree. Prefer audio, as a full read does.
+    tailMoov.writeUInt32BE(4_500, tailMoov.indexOf('mdhd') + 20)
+    fs.writeFileSync(path.join(sourceRoot, 'large.m4a'), tailMoov)
+    fs.writeFileSync(path.join(sourceRoot, 'large.wav'), pcmWav(20))
+    fs.writeFileSync(path.join(sourceRoot, 'large.mp3'), Buffer.concat([mp3(), Buffer.alloc(512 * 1024)]))
+    const assets = await Promise.all(['large.m4a', 'large.wav', 'large.mp3'].map((name) => store.storeLocalFile(7, path.join(sourceRoot, name))))
+    expect(assets.map((asset) => asset.durationSeconds)).toEqual([4.5, 20, undefined])
+    const originalOpen = fs.promises.open
+    const wholeRead = vi.fn()
+    vi.spyOn(fs.promises, 'open').mockImplementation(async (...args) => {
+      const handle = await originalOpen(...args)
+      vi.spyOn(handle, 'readFile').mockImplementation(wholeRead)
+      return handle
+    })
+    for (const asset of assets) await expect(store.readOwnedMetadata(7, asset.assetId)).resolves.toEqual(asset)
+    expect(wholeRead).not.toHaveBeenCalled()
+    await expect(store.readOwnedMetadata(8, assets[0].assetId)).rejects.toThrow('该音频已不在本机')
+  })
+
+  it('keeps the WAV duration when an ancillary chunk pushes the layout beyond the prefix', async () => {
+    const outputRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-audio-ancillary-'))
+    const sourceRoot = audioFixtureRoot()
+    roots.push(outputRoot)
+    const store = new AiAudioAssetStore({ outputRoot })
+    const sample = pcmWav(2)
+    const junk = Buffer.alloc(8 + 128 * 1024)
+    junk.write('JUNK')
+    junk.writeUInt32LE(junk.length - 8, 4)
+    const bytes = Buffer.concat([sample.subarray(0, 12), junk, sample.subarray(12)])
+    bytes.writeUInt32LE(bytes.length - 8, 4)
+    const source = path.join(sourceRoot, 'ancillary.wav')
+    fs.writeFileSync(source, bytes)
+    const asset = await store.storeLocalFile(7, source)
+    await expect(store.readOwnedMetadata(7, asset.assetId)).resolves.toMatchObject({ durationSeconds: 2 })
+  })
+
   it('returns a provable WAV duration after import and restart', async () => {
     const outputRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-audio-duration-'))
     const sourceRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-audio-duration-source-'))

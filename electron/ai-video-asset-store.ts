@@ -5,7 +5,7 @@ import { assertNoReparseComponents, ensureSafeDataDirectory, removeSafeDataFile,
 import { sameLocalPathIdentity } from './path-identity'
 import { resolveRelocatedPath } from './relocated-folders'
 import { scopedLocalAssetId } from './content-addressed-asset'
-import { inspectIsoBmffMediaMetadata } from './media-container-metadata'
+import { inspectIsoBmffMediaMetadata, readIsoBmffMetadataBoxes, readTopLevelBoxHeader } from './media-container-metadata'
 import { indexOwnedAssetFiles, type AiAssetIndexEntry } from './ai-asset-index'
 import { OwnedAssetLocator } from './ai-asset-locator'
 import { missingAiAssetMessages } from './ai-asset-missing'
@@ -35,10 +35,6 @@ function assertPlainVideoPath(targetPath: string): void {
 const SAVED_COPY_FILE_MODE = 0o644
 export const DEFAULT_MAXIMUM_VIDEO_BYTES = 512 * 1024 * 1024
 export const MAXIMUM_VIDEO_STREAM_CHUNK_BYTES = 4 * 1024 * 1024
-const MAXIMUM_STREAM_METADATA_BOX_BYTES = 16 * 1024 * 1024
-const MAXIMUM_STREAM_TOP_LEVEL_BOXES = 10_000
-const MAXIMUM_STREAM_FRAGMENT_SCAN_BYTES = 4 * 1024 * 1024
-const MAXIMUM_STREAM_FRAGMENT_BOX_BYTES = 256 * 1024
 const ASSET_ID_PATTERN = /^[A-Za-z0-9_-]{43}$/
 const DATE_DIRECTORY_PATTERN = /^\d{4}-\d{2}-\d{2}$/
 const TASK_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/
@@ -138,32 +134,6 @@ export function inspectMp4VideoMetadata(bytes: Buffer): Pick<AiStoredVideoAsset,
   }
 }
 
-interface TopLevelIsoBoxHeader {
-  type: string
-  offset: number
-  headerBytes: number
-  size: number
-}
-
-function readTopLevelBoxHeader(headerBytes: Buffer, offset: number, totalBytes: number): TopLevelIsoBoxHeader {
-  if (headerBytes.length < 8) throw new Error('媒体容器头不完整')
-  const size32 = headerBytes.readUInt32BE(0)
-  const type = headerBytes.toString('ascii', 4, 8)
-  let headerLength = 8
-  let size = size32
-  if (size32 === 1) {
-    if (headerBytes.length < 16) throw new Error('媒体容器 extended size 不完整')
-    const largeSize = headerBytes.readBigUInt64BE(8)
-    if (largeSize > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error('媒体容器 box 过大')
-    size = Number(largeSize)
-    headerLength = 16
-  } else if (size32 === 0) {
-    size = totalBytes - offset
-  }
-  if (size < headerLength || offset + size > totalBytes) throw new Error('媒体容器 box 边界无效')
-  return { type, offset, headerBytes: headerLength, size }
-}
-
 function readMeHdDurationSeconds(moovBytes: Buffer): number | undefined {
   // Fragmented MP4s often leave mvhd.duration = 0 and store total duration in moov/mvex/mehd.
   try {
@@ -249,46 +219,16 @@ export async function inspectMp4VideoMetadataFromHandle(
   if (!Number.isSafeInteger(totalBytes) || totalBytes < 16) throw new Error('视频内容无效，仅支持 MP4')
   const opening = await readExactly(handle, 0, Math.min(16, totalBytes))
   inspectMp4Video(opening)
-  try {
-    let offset = 0
-    let boxCount = 0
-    let ftypBuffer: Buffer | null = null
-    let moovBuffer: Buffer | null = null
-    let sidxDurationSeconds = 0
-    let sidxBytesRead = 0
-    while (offset + 8 <= totalBytes) {
-      boxCount += 1
-      if (boxCount > MAXIMUM_STREAM_TOP_LEVEL_BOXES) break
-      const headerSlice = await readExactly(handle, offset, Math.min(16, totalBytes - offset))
-      const box = readTopLevelBoxHeader(headerSlice, offset, totalBytes)
-      if (box.type === 'ftyp' && !ftypBuffer && box.size <= 64 * 1024) {
-        ftypBuffer = await readExactly(handle, box.offset, box.size)
-      } else if (box.type === 'moov' && !moovBuffer && box.size <= MAXIMUM_STREAM_METADATA_BOX_BYTES) {
-        moovBuffer = await readExactly(handle, box.offset, box.size)
-      } else if (
-        box.type === 'sidx'
-        && box.size <= MAXIMUM_STREAM_FRAGMENT_BOX_BYTES
-        && sidxBytesRead + box.size <= MAXIMUM_STREAM_FRAGMENT_SCAN_BYTES
-      ) {
-        const sidxBuffer = await readExactly(handle, box.offset, box.size)
-        sidxBytesRead += box.size
-        const segmentDuration = readSidxDurationSeconds(sidxBuffer)
-        if (segmentDuration) sidxDurationSeconds += segmentDuration
-      }
-      offset += box.size
-    }
-    if (!ftypBuffer || !moovBuffer) return {}
-    const base = inspectMp4VideoMetadata(Buffer.concat([ftypBuffer, moovBuffer]))
-    if (base.durationSeconds) return base
-    const fallbackDuration = readMeHdDurationSeconds(moovBuffer)
-      ?? (sidxDurationSeconds > 0 ? Math.round(sidxDurationSeconds * 1_000) / 1_000 : undefined)
-    return {
-      ...base,
-      ...(fallbackDuration ? { durationSeconds: fallbackDuration } : {}),
-    }
-  } catch {
-    return {}
-  }
+  let sidxDurationSeconds = 0
+  const boxes = await readIsoBmffMetadataBoxes(totalBytes, (offset, size) => readExactly(handle, offset, size), (segment) => {
+    sidxDurationSeconds += readSidxDurationSeconds(segment) ?? 0
+  })
+  if (!boxes) return {}
+  const base = inspectMp4VideoMetadata(Buffer.concat([boxes.ftyp, boxes.moov]))
+  if (base.durationSeconds) return base
+  const fallbackDuration = readMeHdDurationSeconds(boxes.moov)
+    ?? (sidxDurationSeconds > 0 ? Math.round(sidxDurationSeconds * 1_000) / 1_000 : undefined)
+  return { ...base, ...(fallbackDuration ? { durationSeconds: fallbackDuration } : {}) }
 }
 
 async function writeExactly(handle: fs.promises.FileHandle, position: number, buffer: Buffer): Promise<void> {
@@ -389,6 +329,20 @@ export class AiVideoAssetStore {
     inspectMp4Video(bytes)
     if (!TASK_ID_PATTERN.test(metadata.taskId)) throw new Error('AI 视频任务标识格式错误')
     return this.storeBytes(userId, bytes, metadata)
+  }
+
+  /** Paid downloads share the atomic stream writer. Only a committed clip may enter the library. */
+  async beginGeneratedWrite(userId: number, taskId: string, onStored: (assetId: string) => Promise<void>): Promise<AiVideoComposedWriteSession> {
+    if (!TASK_ID_PATTERN.test(taskId)) throw new Error('AI 视频任务标识格式错误')
+    const session = await this.beginComposedWrite(userId)
+    return {
+      ...session,
+      async finish() {
+        const asset = await session.finish()
+        await onStored(asset.assetId)
+        return { ...asset, taskId }
+      },
+    }
   }
 
   /** 视频剪辑页在本机拼好的成片：没有服务端任务，存法和出的片段一样。 */
@@ -605,6 +559,18 @@ export class AiVideoAssetStore {
     }
   }
 
+  async readOwnedMetadata(userId: number, assetId: string): Promise<AiStoredVideoAsset> {
+    assertUserId(userId)
+    assertAssetId(assetId)
+    const filePath = await this.locateOwned(userId, assetId)
+    try {
+      const metadata = await withVerifiedVideo(filePath, this.maximumVideoBytes, inspectMp4VideoMetadataFromHandle)
+      return { assetId, localUrl: `xingmang-asset://video/${assetId}`, mimeType: 'video/mp4', fileName: path.basename(filePath), ...metadata }
+    } catch (error) {
+      throw this.missingIfGone(assetId, error)
+    }
+  }
+
   async readOwned(userId: number, assetId: string): Promise<AiVideoOwnedAssetRead> {
     assertUserId(userId)
     assertAssetId(assetId)
@@ -772,7 +738,7 @@ export class AiVideoAssetStore {
 
   async revealInFolder(userId: number, assetId: string, authorize?: () => void | Promise<void>): Promise<void> {
     if (!this.nativeOperations) throw new Error('当前环境不支持在文件夹中定位')
-    await this.readOwned(userId, assetId)
+    await this.readOwnedMetadata(userId, assetId)
     // The path handed to the OS gets the same checks as every other one,
     // instead of a second pass over the date folders with a synchronous
     // exists check in each.
@@ -783,7 +749,7 @@ export class AiVideoAssetStore {
 
   async contextMenu(userId: number, assetId: string, authorize?: () => void | Promise<void>): Promise<void> {
     if (!this.nativeOperations) throw new Error('当前环境不支持视频右键菜单')
-    await this.readOwned(userId, assetId)
+    await this.readOwnedMetadata(userId, assetId)
     await this.nativeOperations.showContextMenu([
       { id: 'save-as', label: '视频另存为', run: async () => { await this.saveAs(userId, assetId, authorize) } },
       { id: 'reveal-in-folder', label: '在文件夹中显示', run: () => this.revealInFolder(userId, assetId, authorize) },

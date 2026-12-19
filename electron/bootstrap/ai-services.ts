@@ -69,27 +69,32 @@ import { assetMenuFailureDialog, type AssetMenuMediaType } from '../window-prese
  */
 export function createGlobalVideoAssetWriter(options: {
   images: Pick<AiAssetStore, 'assertWritable'>
-  videos: Pick<AiVideoAssetStore, 'storeMp4'>
+  videos: Pick<AiVideoAssetStore, 'storeMp4' | 'beginGeneratedWrite'>
   media: Pick<AiMediaAssetService, 'setSource'>
   references: Pick<CanvasProjectAssetManager, 'readImageDataUri' | 'readMediaOwned'>
   log: Pick<RuntimeLogStore, 'log'>
   onChanged?: (event: AiAssetsChangedEvent) => void
 }): AiVideoAssetWriter {
+  async function recordClip(userId: number, assetId: string, prompt?: string): Promise<void> {
+    // 来源只影响作品库里的筛选和提示词显示；片段已经存下了，记不上也不该让这次出片算失败。
+    const persistSource = options.onChanged
+      ? options.media.setSource(userId, assetId, 'generated', prompt, { notify: false })
+      : options.media.setSource(userId, assetId, 'generated', prompt)
+    await persistSource.catch((error: unknown) => options.log.log(
+      'warn', 'ai-chat', 'asset.source.persist.failed', '生成素材已保存，但来源信息保存失败',
+      { userId, assetId, source: 'generated', reason: error instanceof Error ? error.message : String(error) },
+    ))
+    try { options.onChanged?.({ mediaType: 'video', reason: 'created', assetId }) } catch { /* already stored */ }
+  }
   return {
     assertWritable: (userId) => options.images.assertWritable(userId),
     async storeMp4(userId, bytes, metadata) {
       const asset = await options.videos.storeMp4(userId, bytes, { taskId: metadata.taskId })
-      // 来源只影响作品库里的筛选和提示词显示；片段已经存下了，记不上也不该让这次出片算失败。
-      const persistSource = options.onChanged
-        ? options.media.setSource(userId, asset.assetId, 'generated', metadata.prompt, { notify: false })
-        : options.media.setSource(userId, asset.assetId, 'generated', metadata.prompt)
-      await persistSource.catch((error: unknown) => options.log.log(
-        'warn', 'ai-chat', 'asset.source.persist.failed', '生成素材已保存，但来源信息保存失败',
-        { userId, assetId: asset.assetId, source: 'generated', reason: error instanceof Error ? error.message : String(error) },
-      ))
-      options.onChanged?.({ mediaType: 'video', reason: 'created', assetId: asset.assetId })
+      await recordClip(userId, asset.assetId, metadata.prompt)
       return asset
     },
+    beginMp4: (userId, metadata) => options.videos.beginGeneratedWrite(userId, metadata.taskId,
+      (assetId) => recordClip(userId, assetId, metadata.prompt)),
     readImageDataUri: (userId, assetId) => options.references.readImageDataUri(userId, assetId),
     readOwned: (userId, assetId, kind) => options.references.readMediaOwned(userId, assetId, kind),
   }
@@ -652,6 +657,7 @@ export function createRealmBusinesses(options: RealmBusinessesOptions) {
         prepareProject: (userId, projectId) => canvasProjectAssets.prepareProject(userId, projectId),
         assertWritable: (userId, projectId) => canvasProjectAssets.assertWritable(userId, projectId),
         storeMp4: (userId, bytes, metadata) => canvasProjectAssets.storeMp4(userId, bytes, metadata),
+        beginMp4: (userId, metadata) => canvasProjectAssets.beginMp4(userId, metadata),
         readImageDataUri: (userId, assetId, projectId) => canvasProjectAssets.readImageDataUri(userId, assetId, projectId),
         readOwned: (userId, assetId, kind, projectId) => canvasProjectAssets.readMediaOwned(userId, assetId, kind, projectId),
       },

@@ -1,7 +1,47 @@
 import { describe, expect, it } from 'vitest'
-import { readBoundedResponseBytes, readBoundedResponseText } from './bounded-response'
+import { readBoundedResponseBytes, readBoundedResponseChunks, readBoundedResponseText } from './bounded-response'
 
 describe('bounded HTTP response reader', () => {
+  it('waits for each sink write before reading another chunk and returns the exact byte count', async () => {
+    const chunks = [Buffer.from('ab'), Buffer.alloc(0), Buffer.from('c')]
+    let pulls = 0
+    const response = new Response(new ReadableStream<Uint8Array>({
+      pull(controller) {
+        const chunk = chunks[pulls++]
+        if (chunk) controller.enqueue(chunk)
+        else controller.close()
+      },
+    }, { highWaterMark: 0 }))
+    const written: string[] = []
+    const total = await readBoundedResponseChunks(response, 3, '测试接口', async (chunk) => {
+      const before = pulls
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      expect(pulls).toBe(before)
+      written.push(Buffer.from(chunk).toString())
+    })
+    expect(written).toEqual(['ab', 'c'])
+    expect(total).toBe(3)
+    expect(response.body?.locked).toBe(false)
+  })
+
+  it('cancels and releases a stream after a sink failure or an abort during the final write', async () => {
+    for (const abort of [false, true]) {
+      const controller = new AbortController()
+      let cancelled = false
+      const response = new Response(new ReadableStream<Uint8Array>({
+        pull(stream) { stream.enqueue(Buffer.from('ab')) },
+        cancel() { cancelled = true },
+      }, { highWaterMark: 0 }))
+      const error = new Error('write failed')
+      await expect(readBoundedResponseChunks(response, 3, '测试接口', async () => {
+        if (abort) controller.abort(error)
+        else throw error
+      }, { guard: { signal: controller.signal } })).rejects.toBe(error)
+      expect(cancelled).toBe(true)
+      expect(response.body?.locked).toBe(false)
+    }
+  })
+
   it('returns a response that fits the byte limit', async () => {
     const response = new Response('中文内容', {
       headers: { 'content-length': String(Buffer.byteLength('中文内容')) },

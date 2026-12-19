@@ -86,6 +86,21 @@ export async function readBoundedResponseBytes(
   label: string,
   options: BoundedResponseOptions = {},
 ): Promise<Buffer> {
+  const chunks: Buffer[] = []
+  const received = await readBoundedResponseChunks(response, maximumBytes, label, (chunk) => {
+    chunks.push(Buffer.from(chunk))
+  }, options)
+  return Buffer.concat(chunks, received)
+}
+
+/** Deliver one bounded chunk at a time. Wait for the sink before asking the transport for more. */
+export async function readBoundedResponseChunks(
+  response: Response,
+  maximumBytes: number,
+  label: string,
+  write: (chunk: Uint8Array) => void | Promise<void>,
+  options: BoundedResponseOptions = {},
+): Promise<number> {
   if (!Number.isSafeInteger(maximumBytes) || maximumBytes <= 0) {
     throw new Error(`${label}响应读取上限无效`)
   }
@@ -102,12 +117,11 @@ export async function readBoundedResponseBytes(
   }
   if (!response.body) {
     if (options.requireNonEmpty) throw new Error(options.requireNonEmpty.missingBodyMessage)
-    return Buffer.alloc(0)
+    return 0
   }
 
   const guard = options.guard
   const reader = response.body.getReader()
-  const chunks: Buffer[] = []
   let received = 0
   try {
     while (true) {
@@ -119,7 +133,8 @@ export async function readBoundedResponseBytes(
       if (!chunk.value?.byteLength) continue
       received += chunk.value.byteLength
       if (received > maximumBytes) throw oversize()
-      chunks.push(Buffer.from(chunk.value))
+      const writing = write(chunk.value)
+      if (writing) await writing
     }
   } catch (error) {
     discardResponseBody(reader)
@@ -128,5 +143,5 @@ export async function readBoundedResponseBytes(
     reader.releaseLock()
   }
   if (received === 0 && options.requireNonEmpty) throw new Error(options.requireNonEmpty.emptyMessage)
-  return Buffer.concat(chunks, received)
+  return received
 }

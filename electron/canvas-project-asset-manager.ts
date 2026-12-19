@@ -247,14 +247,25 @@ export class CanvasProjectAssetManager {
       : this.readOwned(userId, assetId, 'image') as Promise<AiOwnedAssetRead>
   }
 
+  private async recordClip(context: CanvasProjectAssetContext, userId: number, projectId: string, assetId: string, prompt?: string): Promise<void> {
+    await this.markGenerated(context, userId, assetId, prompt)
+    this.libraryFolderSnapshots.delete(`${userId}:${projectId}`)
+    this.remember(userId, 'video', assetId, projectId, context)
+    this.emitAssetChanged({ mediaType: 'video', reason: 'created', assetId })
+  }
+
+  async beginMp4(userId: number, metadata: { taskId: string; projectId?: string; prompt?: string }) {
+    const projectId = this.requiredMetadataProjectId(metadata)
+    const context = await this.forProject(userId, projectId)
+    return context.videos.beginGeneratedWrite(userId, metadata.taskId,
+      (assetId) => this.recordClip(context, userId, projectId, assetId, metadata.prompt))
+  }
+
   async storeMp4(userId: number, bytes: Buffer, metadata: { taskId: string; projectId?: string; prompt?: string }): Promise<AiStoredVideoAsset> {
     const projectId = this.requiredMetadataProjectId(metadata)
     const context = await this.forProject(userId, projectId)
     const asset = await context.videos.storeMp4(userId, bytes, { taskId: metadata.taskId })
-    await this.markGenerated(context, userId, asset.assetId, metadata.prompt)
-    this.libraryFolderSnapshots.delete(`${userId}:${projectId}`)
-    this.remember(userId, 'video', asset.assetId, projectId, context)
-    this.emitAssetChanged({ mediaType: 'video', reason: 'created', assetId: asset.assetId })
+    await this.recordClip(context, userId, projectId, asset.assetId, metadata.prompt)
     return asset
   }
 
