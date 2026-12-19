@@ -46,6 +46,11 @@ describe('saved account switch sync defaults', () => {
   it('leaves a hand-entered key alone by default but honours an explicit tick', () => {
     expect(defaultSyncSelection(candidates, { codex: true })).toEqual(['claude', 'codex', 'grok'])
   })
+  it('requires an explicit tick for an unmatched account key', () => {
+    const pending = [candidate('codex', '密钥待确认', true)]
+    expect(defaultSyncSelection(pending, {})).toEqual([])
+    expect(defaultSyncSelection(pending, { codex: true })).toEqual(['codex'])
+  })
   it('never selects a tool that cannot be switched, whatever the stored choice says', () => {
     const withOfficial = [candidate('claude', '当前账号'), candidate('codex', '官方账号'), candidate('grok', '尚未安装')]
     expect(defaultSyncSelection(withOfficial, { codex: true, grok: true })).toEqual(['claude'])

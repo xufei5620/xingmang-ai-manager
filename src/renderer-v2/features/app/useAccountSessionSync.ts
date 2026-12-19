@@ -59,11 +59,12 @@ export function useAccountSessionSync(options: AccountSessionSyncOptions) {
       return
     }
     if (!mounted.current || !thisReload()) return
+    followSessionChange(next)
     setSession(next); closeAccountDialogs(); setAccountReadError(null)
     balanceStore.setScope(next.authenticated ? accountScope(next) : null)
     if (next.authenticated) await balanceStore.refresh('foreground')
     else leaveWorkspace()
-  }, [app, balanceStore, scope, accountEpoch, cancelPendingLaunchDialogs, closeAccountDialogs, leaveWorkspace, mounted, setSession])
+  }, [app, balanceStore, scope, accountEpoch, cancelPendingLaunchDialogs, closeAccountDialogs, followSessionChange, leaveWorkspace, mounted, setSession])
   const logoutVoluntarily = useCallback(function logout(): Promise<void> {
     return logoutTracker.runLogout(() => app.logout())
   }, [app, logoutTracker])

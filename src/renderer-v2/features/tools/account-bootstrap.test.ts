@@ -28,6 +28,7 @@ import {
 } from './account-bootstrap'
 import { networkFailureMessages } from '../../../../electron/network-failure'
 import { inheritedKeyExpiredMessage } from '../../../../electron/account-key-quota'
+import { keySyncFailureText } from './key-sync-failure'
 import { relayProviderBaseUrls } from '../../../../electron/relay-sites'
 import type { ActiveProviderId } from '../../../../electron/catalog'
 import type { RunningToolsReport } from '../../../../electron/running-tools'
@@ -183,7 +184,9 @@ describe('account managed Key bootstrap', () => {
     expect(login.expiryConfirmations).toEqual(['claude'])
     expect(configure.mock.calls.every(([input]) => input.confirmExpiredReplacement === undefined)).toBe(true)
 
+    vi.mocked(api.syncManagedCliKeys).mockClear()
     const confirmed = await bootstrapAccountTools(api, 17, () => undefined, 'rewrite', ['claude'], storage, true)
+    expect(api.syncManagedCliKeys).not.toHaveBeenCalled()
     expect(configure).toHaveBeenLastCalledWith(expect.objectContaining({ providers: ['claude'], intent: 'explicit', confirmExpiredReplacement: true }))
     expect(confirmed.configured).toEqual(['claude'])
     expect(confirmed).not.toHaveProperty('expiryConfirmations')
@@ -846,6 +849,20 @@ describe('account managed Key bootstrap', () => {
     expect(scanSystem).toHaveBeenCalledTimes(1)
     // 参数为空（而不是 true）才不会清掉主进程的 npm 最新版与网络位置缓存。
     expect(scanSystem.mock.calls[0]).toEqual([])
+  })
+  it('rejects the same user id on another site before the first bootstrap read can start key sync', async () => {
+    const api: AccountBootstrapBridge = {
+      getAccountSession: vi.fn(async () => ({ authenticated: true, siteId: 'solov-api' as const, account: { userId: 17, username: 'member', quota: 0, usedQuota: 0, group: 'default', role: 1 } })),
+      syncManagedCliKeys: vi.fn(async () => ({ ready: [], failed: [] })),
+      scanSystem: vi.fn(async () => system(['codex'])),
+      getSettings: vi.fn(async () => settings),
+      getConfig: vi.fn(async () => config()),
+      configureManagedCliKeys: vi.fn(async () => ({ configured: [], failed: [] })),
+    }
+    await expect(bootstrapAccountTools(api, 17, undefined, 'restore', undefined, null, false, 'solov')).rejects.toThrow('账号已变化')
+    expect(api.getConfig).not.toHaveBeenCalled()
+    expect(api.syncManagedCliKeys).not.toHaveBeenCalled()
+    expect(api.configureManagedCliKeys).not.toHaveBeenCalled()
   })
   it('rejects the same numeric user id when its platform changes during Key preparation', async () => {
     let reads = 0
@@ -1629,6 +1646,19 @@ describe('settling a tool the customer connected by hand', () => {
     expect(settled.configured).toEqual(['codex'])
     expect(settled.warnings).toEqual(['本机加密缓存：暂时不可用'])
     expect(result.failed).toHaveLength(2)
+  })
+
+  it('clears only the confirmed tool even if the expiry was reported by key sync alone', () => {
+    const other = keySyncFailureText('codex', inheritedKeyExpiredMessage)
+    const result = finished({
+      expiryConfirmations: ['claude', 'codex'],
+      warnings: [keySyncFailureText('claude', inheritedKeyExpiredMessage), other],
+    })
+    const settled = settleBootstrapToolFailure(result, 'claude')
+    expect(settled.expiryConfirmations).toEqual(['codex'])
+    expect(settled.warnings).toEqual([other])
+    expect(settleBootstrapToolFailure(settled, 'codex')).not.toHaveProperty('expiryConfirmations')
+    expect(result.expiryConfirmations).toEqual(['claude', 'codex'])
   })
 
   it('hands the same result back when the tool had nothing pending, so nothing redraws', () => {

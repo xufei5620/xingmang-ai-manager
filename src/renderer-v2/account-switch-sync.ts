@@ -1,9 +1,11 @@
 import { accountOrigin, siteIdForOrigin, type AccountSiteId } from './account-context'
 import { relaySiteEndpointIdForBaseUrl } from '../../electron/relay-sites'
-import { isActiveProviderId } from '../../electron/catalog'
+import { isActiveProviderId, type ActiveProviderId } from '../../electron/catalog'
 import { describeRunningTools, type RunningToolsReport } from '../../electron/running-tools'
 import { tools } from './registry/tools'
 import { errorMessage } from './business-common'
+import { accountToolInstalledState, type AccountToolInstallations } from './features/tools/account-bootstrap'
+import { isKeyExpiryConfirmationFailure } from './features/tools/key-sync-failure'
 import {
   getSourceMarkerStorage,
   readManualSourceMarker,
@@ -21,13 +23,13 @@ export type AccountSwitchBridge = Pick<
   'switchSavedAccount' | 'getAccountSession' | 'configureManagedCliKeys'
 > & Partial<Pick<V2Bridge, 'inspectRunningTools'>> & {
   getConfig(): Promise<{ providers: AccountSyncContext['configs'] }>
-  scanSystem(refresh?: boolean): Promise<{ clis: AccountSyncContext['clis'] }>
+  scanSystem(refresh?: boolean): Promise<AccountToolInstallations>
   getSettings(): Promise<{
     officialProviders?: Provider[]
     relaySiteId?: string
   }>
 }
-export interface AccountSyncContext {
+export interface AccountSyncContext extends AccountToolInstallations {
   userId?: number
   configs: Record<
     Provider,
@@ -38,9 +40,8 @@ export interface AccountSyncContext {
       | 'matchesRelay'
       | 'model'
       | 'codexAuthMode'
-    > & Partial<Pick<Config, 'actualBaseUrl' | 'apiKeyPreview' | 'updatedAt' | 'officialAccountEmail' | 'configurationOwnership'>>
+    > & Partial<Pick<Config, 'actualBaseUrl' | 'apiKeyPreview' | 'updatedAt' | 'officialAccountEmail' | 'configurationOwnership' | 'configurationAccountMatched'>>
   >
-  clis: Record<Provider, { installed: boolean; detectionFailed?: boolean }>
   officialProviders: readonly Provider[]
   origin: string
 }
@@ -61,7 +62,8 @@ function unchangedPreviousRelay(
   if (!previousSiteId || !currentSiteId) return false
   const before = previous.configs[provider]
   const after = current.configs[provider]
-  if (!current.clis[provider].installed || current.clis[provider].detectionFailed || current.officialProviders.includes(provider)
+  const status = accountToolInstalledState(current, provider)
+  if (!status.installed || status.detectionFailed || current.officialProviders.includes(provider)
     || after.codexAuthMode === 'chatgpt') return false
   // Only selected, previously known relay configs qualify. The new site's
   // expected URL changes; the actual on-disk address must still be one of the
@@ -78,6 +80,7 @@ function unchangedPreviousRelay(
 // defaultSyncSelection），所以收成常量，改字时两边一起变。
 export const accountSyncAccountReason = '当前账号'
 export const accountSyncManualReason = '自己的密钥'
+export const accountSyncUnconfirmedReason = '密钥待确认'
 export interface AccountSyncCandidate {
   provider: Provider
   name: string
@@ -92,6 +95,8 @@ export interface AccountSwitchSyncResult {
   configured: Provider[]
   failed: Array<{ provider: Provider; message: string }>
   skipped: Array<{ provider: Provider; message: string }>
+  /** 只记这次勾选且确实遇到过期密钥的工具，供密钥页单独确认。 */
+  expiryConfirmations?: Array<{ provider: ActiveProviderId; signature: string }>
   /** 写好 Key 的工具里哪些还开着；没写任何工具或检测不可用时缺省。 */
   runningTools?: RunningToolsReport
 }
@@ -112,6 +117,9 @@ export function sameAccountOrigin(actual: string, expected: string): boolean {
     return false
   }
 }
+export function accountSyncToolId(context: AccountToolInstallations | null, provider: Provider): Provider | 'codexDesktop' {
+  return provider === 'codex' && context?.desktopApps?.codex.installed && !context.clis.codex.installed ? 'codexDesktop' : provider
+}
 export function accountSyncCandidates(
   context: AccountSyncContext,
   storage: SourceMarkerStorage | null = getSourceMarkerStorage(),
@@ -124,7 +132,8 @@ export function accountSyncCandidates(
       if (tool.kind !== 'cli' || !isActiveProviderId(tool.id)) return []
       const provider = tool.id
       const config = context.configs[provider]
-      const status = context.clis[provider]
+      const status = accountToolInstalledState(context, provider)
+      const toolId = accountSyncToolId(context, provider)
       const official =
         context.officialProviders.includes(provider) ||
         (provider === 'codex' && config.codexAuthMode === 'chatgpt')
@@ -133,6 +142,8 @@ export function accountSyncCandidates(
         config.matchesRelay &&
         (config.configurationOwnership === 'manual'
           || (config.configurationOwnership !== 'account' && readManualSourceMarker(storage, config.baseUrl, provider)))
+      const unconfirmed = (config.configurationOwnership === 'unknown' || config.configurationOwnership === 'changed')
+        && config.configurationAccountMatched !== true
       const reason = status.detectionFailed
         ? '尚未完成检测'
         : !status.installed
@@ -141,16 +152,16 @@ export function accountSyncCandidates(
             ? '官方账号'
             : manual
               ? accountSyncManualReason
-            : !config.hasApiKey
-              ? '尚未配置密钥'
-              : !config.matchesRelay
-                ? '正在使用其他来源的配置'
-                : accountSyncAccountReason
+              : !config.hasApiKey
+                ? '尚未配置密钥'
+                : !config.matchesRelay
+                  ? '正在使用其他来源的配置'
+                  : unconfirmed ? accountSyncUnconfirmedReason : accountSyncAccountReason
       return [
         {
           provider,
-          name: tool.name,
-          eligible: reason === accountSyncAccountReason || reason === accountSyncManualReason,
+          name: tools.find((entry) => entry.id === toolId)?.name ?? tool.name,
+          eligible: reason === accountSyncAccountReason || reason === accountSyncManualReason || reason === accountSyncUnconfirmedReason,
           reason,
           model: config.model,
         },
@@ -171,8 +182,64 @@ export async function readAccountSyncContext(
     userId: session.account?.userId,
     configs: config.providers,
     clis: system.clis,
+    desktopApps: system.desktopApps,
     officialProviders: settings.officialProviders ?? [],
     origin: accountOrigin(session),
+  }
+}
+
+async function verifiedSwitchContext(api: AccountSwitchBridge, target: Pick<AccountSwitchSyncResult, 'userId' | 'origin'>) {
+  const fresh = await readAccountSyncContext(api, true)
+  const active = await api.getAccountSession()
+  if (!active.authenticated || active.account?.userId !== target.userId || !sameAccountOrigin(accountOrigin(active), target.origin)
+    || fresh.userId !== target.userId || !sameAccountOrigin(fresh.origin, target.origin))
+    throw new Error('账号状态已变化，已停止同步工具密钥。')
+  return fresh
+}
+
+// 跨站切换时原工具可能仍指向上一个站。只允许继续刚才那次明确勾选，不能覆盖等待期间换上的配置。
+function switchConfigSignature(context: AccountSyncContext, provider: Provider, storage: SourceMarkerStorage | null) {
+  const config = context.configs[provider]
+  return JSON.stringify([
+    config.baseUrl, config.actualBaseUrl, config.hasApiKey, config.matchesRelay, config.apiKeyPreview, config.updatedAt,
+    config.model, config.codexAuthMode, config.officialAccountEmail, config.configurationOwnership,
+    config.configurationAccountMatched, readManualSourceMarker(storage, config.baseUrl, provider),
+  ])
+}
+
+async function configureSelectedTool(
+  api: AccountSwitchBridge, fresh: AccountSyncContext, provider: Provider, storage: SourceMarkerStorage | null,
+  confirmExpiredReplacement = false,
+) {
+  const model = fresh.configs[provider].model.trim()
+  const outcome = await api.configureManagedCliKeys({
+    providers: [provider],
+    preferredModels: model ? { [provider]: model } : {},
+    intent: 'explicit',
+    ...(confirmExpiredReplacement ? { confirmExpiredReplacement } : {}),
+  })
+  if (!outcome.configured.includes(provider))
+    throw new Error(outcome.failed.find((entry) => entry.provider === provider)?.message ?? '未收到配置完成结果，请重新检测')
+  writeManualSourceMarker(storage, fresh.configs[provider].baseUrl, provider, false)
+}
+
+export async function confirmSwitchedAccountKey(
+  api: AccountSwitchBridge, result: AccountSwitchSyncResult, provider: Provider, current: () => boolean,
+  storage: SourceMarkerStorage | null = getSourceMarkerStorage(),
+): Promise<AccountSwitchSyncResult> {
+  const pending = result.expiryConfirmations?.find((item) => item.provider === provider)
+  if (!pending) throw new Error('这个工具没有待确认的密钥。')
+  const fresh = await verifiedSwitchContext(api, result)
+  const status = accountToolInstalledState(fresh, provider)
+  if (!current() || !status.installed || status.detectionFailed || fresh.officialProviders.includes(provider)
+    || fresh.configs[provider].codexAuthMode === 'chatgpt' || switchConfigSignature(fresh, provider, storage) !== pending.signature)
+    throw new Error('账号或工具配置已变化，请重新检测后再确认。')
+  await configureSelectedTool(api, fresh, provider, storage, true)
+  return {
+    ...result,
+    configured: [...result.configured, provider],
+    failed: result.failed.filter((entry) => entry.provider !== provider),
+    expiryConfirmations: result.expiryConfirmations?.filter((entry) => entry.provider !== provider),
   }
 }
 
@@ -216,16 +283,7 @@ export async function switchAccountWithOptionalSync(
   }
   if (!approved.length) return result
   try {
-    const fresh = await readAccountSyncContext(api, true)
-    const active = await api.getAccountSession()
-    if (
-      !active.authenticated ||
-      active.account?.userId !== target.userId ||
-      !sameAccountOrigin(accountOrigin(active), target.origin) ||
-      fresh.userId !== target.userId ||
-      !sameAccountOrigin(fresh.origin, target.origin)
-    )
-      throw new Error('账号状态已变化，已停止同步工具密钥。')
+    const fresh = await verifiedSwitchContext(api, target)
     const candidates = accountSyncCandidates(fresh, storage)
     const allowed = approved.filter((id) =>
       candidates.some((item) => item.provider === id && item.eligible)
@@ -244,22 +302,15 @@ export async function switchAccountWithOptionalSync(
         || !sameAccountOrigin(accountOrigin(active), target.origin)) {
         throw new Error('账号状态已变化，已停止同步工具密钥。')
       }
-      const model = fresh.configs[provider].model.trim()
+      const signature = switchConfigSignature(fresh, provider, storage)
       try {
-        const outcome = await api.configureManagedCliKeys({
-          providers: [provider],
-          preferredModels: model ? { [provider]: model } : {},
-          intent: 'explicit',
-        })
-        if (outcome.configured.includes(provider)) {
-          result.configured.push(provider)
-          writeManualSourceMarker(storage, fresh.configs[provider].baseUrl, provider, false)
-        } else {
-          result.failed.push(outcome.failed.find((entry) => entry.provider === provider)
-            ?? { provider, message: '未收到配置完成结果，请重新检测' })
-        }
+        await configureSelectedTool(api, fresh, provider, storage)
+        result.configured.push(provider)
       } catch (error) {
-        result.failed.push({ provider, message: errorMessage(error) })
+        const message = errorMessage(error)
+        result.failed.push({ provider, message })
+        if (isActiveProviderId(provider) && isKeyExpiryConfirmationFailure(message))
+          (result.expiryConfirmations ??= []).push({ provider, signature })
       }
     }
   } catch (error) {
@@ -309,7 +360,10 @@ function resultKey(origin: string, userId: number) {
   return `${origin}:${userId}`
 }
 export function preserveAccountSwitchResult(result: AccountSwitchSyncResult) {
-  previousResults.set(resultKey(result.origin, result.userId), result)
+  // 历史只供切换框显示。确认时用的配置摘要和勾选依据只留在当前会话。
+  const summary = { ...result }
+  delete summary.expiryConfirmations
+  previousResults.set(resultKey(result.origin, result.userId), summary)
   if (previousResults.size > 16)
     previousResults.delete(previousResults.keys().next().value!)
 }

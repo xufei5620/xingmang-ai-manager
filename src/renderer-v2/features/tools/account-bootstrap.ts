@@ -9,6 +9,7 @@ import {
   type SystemSnapshot,
   type XingmangApi,
 } from '../../../../electron/ipc-contract'
+import { inheritedKeyExpiredMessage } from '../../../../electron/account-key-quota'
 import { tools } from '../../registry/tools'
 import { codexNeedsRepair, connectionReady, sourceFor } from './model'
 import { userFacingErrorMessage } from '../../business-common'
@@ -118,9 +119,15 @@ export function subscriptionSwitchResult(result: Pick<AccountBootstrapResult, 'r
 export function settleBootstrapToolFailure(result: AccountBootstrapResult, provider: ProviderId): AccountBootstrapResult {
   const failed = result.failed.filter((entry) => entry.provider !== provider)
   const keyChangeFailed = result.keyChangeFailed?.filter((entry) => entry.provider !== provider)
-  if (failed.length === result.failed.length && keyChangeFailed?.length === result.keyChangeFailed?.length) return result
-  const networkBlocked = result.networkBlocked && (failed.length > 0 || result.warnings.length > 0)
-  const settled: AccountBootstrapResult = { ...result, failed, networkBlocked }
+  const expiryConfirmations = result.expiryConfirmations?.filter((id) => id !== provider)
+  const confirmed = expiryConfirmations?.length !== result.expiryConfirmations?.length
+  if (!confirmed && failed.length === result.failed.length && keyChangeFailed?.length === result.keyChangeFailed?.length) return result
+  // 已连好的工具可能只在同步阶段报过期，首页的那条在 warnings 里。
+  const warnings = confirmed ? result.warnings.filter((line) => line !== keySyncFailureText(provider, inheritedKeyExpiredMessage)) : result.warnings
+  const networkBlocked = result.networkBlocked && (failed.length > 0 || warnings.length > 0)
+  const settled: AccountBootstrapResult = { ...result, failed, warnings, networkBlocked }
+  if (expiryConfirmations?.length) settled.expiryConfirmations = expiryConfirmations
+  else delete settled.expiryConfirmations
   if (keyChangeFailed?.length) settled.keyChangeFailed = keyChangeFailed
   else delete settled.keyChangeFailed
   if (!networkBlocked) delete settled.networkBlockedByCertificate
@@ -235,16 +242,17 @@ export function sessionChangeKeepsBootstrap(
   return Boolean(inFlightScope && next.authenticated && next.account && accountScope(next) === inFlightScope)
 }
 
-function installedState(system: SystemSnapshot, provider: ProviderId) {
-  if (provider !== 'codex') {
-    const status = system.clis[provider]
-    return {
-      installed: status.installed,
-      detectionFailed: status.detectionFailed === true,
-    }
-  }
-  const cli = system.clis.codex
-  const desktop = system.desktopApps.codex
+type InstallationStatus = Pick<SystemSnapshot['clis'][ProviderId], 'installed' | 'detectionFailed'>
+export interface AccountToolInstallations {
+  clis: Record<ProviderId, InstallationStatus>
+  desktopApps?: { codex: InstallationStatus }
+}
+
+/** Codex 两个入口共用一份配置，开机恢复和切换账号都只要有一端装着就算。 */
+export function accountToolInstalledState(system: AccountToolInstallations, provider: ProviderId) {
+  const cli = system.clis[provider]
+  const desktop = provider === 'codex' ? system.desktopApps?.codex : undefined
+  if (!desktop) return { installed: cli.installed, detectionFailed: cli.detectionFailed === true }
   return {
     installed: cli.installed || desktop.installed,
     detectionFailed:
@@ -347,7 +355,7 @@ export function accountBootstrapPlan(
 
   // 已下线的工具（Gemini）配置里还留着，这里一概不碰：不签 Key、不写配置、不算「没装」。
   for (const provider of activeProviderIds) {
-    const local = installedState(system, provider)
+    const local = accountToolInstalledState(system, provider)
     const current = config.providers[provider]
     if (local.detectionFailed) {
       skipped.push({
@@ -516,8 +524,11 @@ export async function bootstrapAccountTools(
   storage: SourceMarkerStorage | null = getSourceMarkerStorage(),
   /** 密钥页的「确认更换」（KEY-04）：只在点名重写一个工具时才带给主进程。缺省 = 不确认。 */
   confirmExpiredReplacement = false,
+  /** 第一条会话查询回来之前也可能已切到另一个站的同号账号。老调用方未指定时仍按首次查询锁定站点。 */
+  expectedSite?: AccountSiteId,
 ): Promise<AccountBootstrapResult> {
-  const expectedSiteId = await assertAccount(api, expectedUserId)
+  const confirming = mode === 'rewrite' && confirmExpiredReplacement && onlyProviders?.length === 1
+  const expectedSiteId = await assertAccount(api, expectedUserId, expectedSite)
   // Key sync may issue server tokens and update the bundled Skill. If the
   // existing config cannot be read, stop before either side effect; discard
   // this preview and read again after sync when planning local writes.
@@ -528,7 +539,8 @@ export async function bootstrapAccountTools(
   let synchronized: Awaited<ReturnType<AccountBootstrapBridge['syncManagedCliKeys']>> | null = null
   let syncError = ''
   try {
-    synchronized = await api.syncManagedCliKeys()
+    // 密钥管理里单独确认一把时，主进程会为它签发。整轮同步会替其他工具签发，还会更新画图技能。
+    if (!confirming) synchronized = await api.syncManagedCliKeys()
   } catch (error) {
     // 这条不是给用户的主提示，而是拼进 warnings 的诊断行（「密钥同步阶段：…」已交代
     // 了场景），所以只脱敏、保留原文，不替换成一句通用文案。
@@ -577,7 +589,7 @@ export async function bootstrapAccountTools(
       // 被改动过的配置在主进程那一侧也受「来源未确认就不自动改写」拦着，
       // 用户点名的这一次要说清楚是他自己要求的，才能穿过那道闸。
       ...(mode === 'rewrite' ? { intent: 'explicit' as const } : {}),
-      ...(mode === 'rewrite' && confirmExpiredReplacement ? { confirmExpiredReplacement: true as const } : {}),
+      ...(confirming ? { confirmExpiredReplacement: true as const } : {}),
       ...keepKeys,
     })
   }
