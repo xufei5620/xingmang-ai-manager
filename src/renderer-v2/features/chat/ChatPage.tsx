@@ -440,11 +440,9 @@ function ChatView({ api, scope, active, onOpenAccount, openParameters, onParamet
     } finally { if (ticket()) setReloading(false) }
   }
   const fillExample = (example: string) => {
-    const text = chatExampleDraft(example)
-    chat.setDraft(text)
-    const input = surface.current?.querySelector<HTMLTextAreaElement>('#chatIn')
-    input?.focus()
-    requestAnimationFrame(() => input?.setSelectionRange(text.length, text.length))
+    chat.setDraft(chatExampleDraft(example))
+    // 填入新值时光标已在末尾。下一帧再定位会撤销用户刚做的全选或移动。
+    surface.current?.querySelector<HTMLTextAreaElement>('#chatIn')?.focus()
   }
   const fillPhrase = (phrase: string) => {
     const text = draftWithPhrase(conversation.draft, phrase)
