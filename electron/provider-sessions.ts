@@ -7,7 +7,7 @@ import {
   CodexSessionsService,
   type CodexSessionDeleteResult,
   type CodexSessionDetail,
-  type CodexSessionPage,
+  type CodexSessionSummary,
   type CodexSessionsCapabilities,
 } from './codex-sessions'
 import { mapWithConcurrency } from './async-map'
@@ -24,6 +24,7 @@ import {
   type SessionTurnActivity,
 } from './session-activity'
 import { exportSessionMarkdown, sessionMarkdownFileName } from './session-markdown-export'
+import { goneReadErrorCodes, readErrorCode, retryTransientRead } from './session-read-retry'
 
 export const providerSessionProviders = ['codex', 'claude', 'gemini', 'grok'] as const
 
@@ -72,6 +73,8 @@ export interface ProviderSessionSummary {
   messageCount: number | null
   sourcePath: string
   detailAvailable: boolean
+  /** 列表读取原文时出错，打开详情时可以再试。缺省时仍按 detailAvailable 判断有没有原文。 */
+  detailReadFailed?: boolean
   /**
    * 这条记录的工作目录现在还在不在。只有 `list()` 会填，而且只填当前这一页；
    * 缺省（未记录文件夹的老记录、或别的入口拿到的摘要）表示没查过，界面按
@@ -160,9 +163,8 @@ export interface ProviderSessionDeleteResult {
   deletedFiles: number
 }
 
-export interface CodexSessionReader {
+export interface CodexSessionReader extends Pick<CodexSessionsService, 'findById' | 'listMetadata' | 'availableRollouts'> {
   capabilities(): CodexSessionsCapabilities
-  list(query?: { archive?: 'all' | 'active' | 'archived'; page?: number; pageSize?: number }): Promise<CodexSessionPage>
   detail(sessionId: string): Promise<CodexSessionDetail>
   exportMarkdown(sessionId: string, destinationPath: string): Promise<{
     sessionId: string
@@ -217,14 +219,24 @@ interface DiscoveryResult {
 interface ProviderSweep {
   items: ProviderSessionSummary[]
   available: boolean
+  codexCapability?: ProviderSessionCapability
   /** 有记录没读出来（见 ProviderSessionCapability.readFailed）。这样的一轮不留给下一次请求。 */
   incomplete?: boolean
+  /** 探测时另存的摘要恰好被移走。没有丢对话，不提示失败，但下一次要重新找摘要。 */
+  summaryChanged?: boolean
 }
 
 interface ProviderSweepEntry {
   promise: Promise<ProviderSweep>
   /** 扫完的时刻；还在扫时是 null。 */
   settledAt: number | null
+}
+
+/** 只活在这一次查询内。同一条正文搜索查过，分页就不重查；下次查时文件可能已经变了。 */
+interface RolloutChecks {
+  known: Map<string, boolean>
+  blocked: Set<string>
+  failed: boolean
 }
 
 interface JsonLineScanResult {
@@ -376,28 +388,6 @@ function normalizeRole(role: string, provider: ProviderSessionProvider): string 
 function statTimestamp(stat: fs.Stats, kind: 'created' | 'updated'): number | null {
   const value = kind === 'created' ? stat.birthtimeMs : stat.mtimeMs
   return Number.isFinite(value) && value > 0 ? value : null
-}
-
-// 一时读不了：文件夹正被别的程序占着、一下子打开的文件太多。等一下再读多半就好了。
-const transientReadErrorCodes = new Set(['EBUSY', 'EMFILE', 'ENFILE', 'EAGAIN'])
-const transientReadRetryDelaysMs = [100, 400]
-// 读的时候正好被删掉了（工具自己清理旧记录、客户删了一个项目文件夹）：本来就不该列，不算没读出来。
-const goneReadErrorCodes = new Set(['ENOENT', 'ENOTDIR'])
-
-function readErrorCode(error: unknown): string {
-  return error instanceof Error ? String((error as NodeJS.ErrnoException).code ?? '') : ''
-}
-
-async function retryTransientRead<T>(read: () => Promise<T>): Promise<T> {
-  for (const delay of transientReadRetryDelaysMs) {
-    try {
-      return await read()
-    } catch (error) {
-      if (!transientReadErrorCodes.has(readErrorCode(error))) throw error
-      await new Promise((resolve) => setTimeout(resolve, delay))
-    }
-  }
-  return read()
 }
 
 /**
@@ -586,14 +576,15 @@ async function discoverFiles(
       }
       if (!entry.isFile() || !accept(candidate)) continue
       let realPath: string
+      let fileInfo: fs.Stats
       try {
         realPath = await retryTransientRead(() => fsPromises.realpath(candidate))
+        fileInfo = await retryTransientRead(() => fsPromises.lstat(candidate))
       } catch (error) {
         if (!goneReadErrorCodes.has(readErrorCode(error))) errors += 1
         continue
       }
-      const fileInfo = await fsPromises.lstat(candidate).catch(() => null)
-      if (!fileInfo?.isFile() || fileInfo.isSymbolicLink() || fileInfo.nlink > 1) {
+      if (!fileInfo.isFile() || fileInfo.isSymbolicLink() || fileInfo.nlink > 1) {
         skipped += 1
         continue
       }
@@ -830,14 +821,18 @@ function newProbeState(stat: fs.Stats): ProbeState {
   }
 }
 
+// 老版本续聊后，记录开头可能还是上一段的编号。只用于主进程搜索，不把别名随摘要送给界面。
+const previousClaudeIds = new WeakMap<ProviderSessionSummary, string>()
+
 function finalizeExternalSummary(
   candidate: SourceCandidate,
   root: string,
   state: ProbeState,
 ): ProviderSessionSummary {
   const fallbackId = path.basename(candidate.keyPath, path.extname(candidate.keyPath))
-  const nativeId = state.nativeId || fallbackId
-  return {
+  const nativeId = candidate.provider === 'claude' && cliSessionIdPattern.test(fallbackId)
+    ? fallbackId : state.nativeId || fallbackId
+  const summary: ProviderSessionSummary = {
     id: stableSessionId(candidate.provider, root, candidate.keyPath),
     provider: candidate.provider,
     nativeId,
@@ -852,6 +847,10 @@ function finalizeExternalSummary(
     sourcePath: candidate.sourcePath,
     detailAvailable: candidate.provider !== 'grok' || path.basename(candidate.sourcePath).toLowerCase() === 'chat_history.jsonl',
   }
+  if (candidate.provider === 'claude' && state.nativeId && state.nativeId !== nativeId) {
+    previousClaudeIds.set(summary, state.nativeId)
+  }
+  return summary
 }
 
 // Codex surfaces (the desktop app's attachments, the IDE extension's editor
@@ -896,7 +895,11 @@ export function codexSessionTitle(title: string, sessionId: string): string {
   return request || codexMentionedFileNames(title) || cleanText(title) || sessionId
 }
 
-function codexSummary(summary: CodexSessionPage['items'][number], readonly: boolean): ProviderSessionSummary {
+function codexSummary(
+  summary: Omit<CodexSessionSummary, 'rolloutAvailable'>,
+  readonly: boolean,
+  detailAvailable: boolean,
+): ProviderSessionSummary {
   return {
     id: `codex:${summary.id}`,
     provider: 'codex',
@@ -910,15 +913,38 @@ function codexSummary(summary: CodexSessionPage['items'][number], readonly: bool
     updatedAt: summary.updatedAt,
     messageCount: null,
     sourcePath: '',
-    detailAvailable: summary.rolloutAvailable,
+    detailAvailable,
+  }
+}
+
+function codexCapability(schema?: CodexSessionsCapabilities['schema']): ProviderSessionCapability {
+  const available = !!schema && schema.kind !== 'missing'
+  const readable = schema?.readable === true
+  const writable = readable && schema.mutationsAllowed
+  return {
+    provider: 'codex',
+    available,
+    readable,
+    ...(available && !readable ? { readFailed: true } : {}),
+    readonly: !writable,
+    source: 'sqlite-jsonl',
+    reason: schema?.reason ?? '',
+    operations: {
+      list: readable,
+      detail: readable,
+      exportMarkdown: readable,
+      archive: writable,
+      restore: writable,
+      delete: writable,
+    },
   }
 }
 
 const cliSessionIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
-/** 挑第一个像命令行对话编号的；argv 那边（tool-installation.ts 的 cliResumeArgv）还会再核一次。 */
-function resumableSessionId(candidates: readonly string[]): string | null {
-  return candidates.find((candidate) => cliSessionIdPattern.test(candidate)) ?? null
+/** 只用命令行认得的编号；argv 那边（tool-installation.ts 的 cliResumeArgv）还会再核一次。 */
+function resumableSessionId(candidate: string): string | null {
+  return cliSessionIdPattern.test(candidate) ? candidate : null
 }
 
 function providerFromId(id: string): ProviderSessionProvider {
@@ -1074,7 +1100,7 @@ export class ProviderSessionsService {
   private readonly maxFilesPerProvider: number
   private readonly probeCache: ProviderSessionProbeCache
   private readonly candidateIndex = new Map<string, SourceCandidate>()
-  private readonly contentSearchCache = new Map<string, boolean>()
+  private readonly contentSearchCache = new Map<string, { item: ProviderSessionSummary; found: boolean }>()
   private readonly sweeps = new Map<ProviderSessionProvider, ProviderSweepEntry>()
   private readonly now: () => number
 
@@ -1107,26 +1133,20 @@ export class ProviderSessionsService {
   }
 
   async capabilities(): Promise<Record<ProviderSessionProvider, ProviderSessionCapability>> {
-    const codex = this.codexService.capabilities()
-    const codexReadable = codex.schema.readable
-    const codexWritable = codex.schema.mutationsAllowed
+    return this.collectCapabilities(this.inspectCodexCapability())
+  }
+
+  private inspectCodexCapability(): ProviderSessionCapability {
+    try {
+      return codexCapability(this.codexService.capabilities().schema)
+    } catch {
+      return { ...codexCapability(), readFailed: true, reason: '无法读取 Codex 会话数据库' }
+    }
+  }
+
+  private async collectCapabilities(codex: ProviderSessionCapability): Promise<ProviderSessionPage['capabilities']> {
     return {
-      codex: {
-        provider: 'codex',
-        available: codex.schema.kind !== 'missing',
-        readable: codexReadable,
-        readonly: !codexWritable,
-        source: 'sqlite-jsonl',
-        reason: codex.schema.reason,
-        operations: {
-          list: codexReadable,
-          detail: codexReadable,
-          exportMarkdown: codexReadable,
-          archive: codexWritable,
-          restore: codexWritable,
-          delete: codexWritable,
-        },
-      },
+      codex,
       claude: await this.externalCapability('claude', 'jsonl'),
       gemini: await this.externalCapability('gemini', 'json-jsonl'),
       grok: await this.externalCapability('grok', 'json-jsonl'),
@@ -1137,19 +1157,19 @@ export class ProviderSessionsService {
     const provider = query.provider ?? 'all'
     const selected = provider === 'all' ? [...listedProviderSessionProviders] : [provider]
     // Claimed before the first await, so a request sent alongside this one
-    // (the records page reads its page and the latest 100 together) joins the
+    // (the records page reads its page and the counts together) joins the
     // same sweeps instead of racing them.
     const claimed = this.claimSweeps(selected, query.reuseRecentScan === true)
-    const capabilities = await this.capabilities()
+    // Codex 打开数据库也可能失败。只在这一轮选中了它时探测，和元数据一起复用。
+    const capabilities = await this.collectCapabilities(codexCapability())
     const items: ProviderSessionSummary[] = []
     for (const [index, current] of selected.entries()) {
       try {
         const sweep = await claimed[index]
         const providerItems = sweep.items
-        items.push(...providerItems)
-        if (current === 'codex') {
-          // 记录库在、但这一版的格式认不出来：Codex 的记录一条都列不出，跟读不了一样要说。
-          if (capabilities.codex.available && !capabilities.codex.readable) capabilities.codex.readFailed = true
+        for (const item of providerItems) items.push(item)
+        if (sweep.codexCapability) {
+          capabilities.codex = { ...sweep.codexCapability }
         } else {
           const capability = capabilities[current]
           if (sweep.incomplete) capability.readFailed = true
@@ -1176,12 +1196,16 @@ export class ProviderSessionsService {
     }
 
     const search = query.search?.trim().toLocaleLowerCase() ?? ''
-    const metadataMatches = (item: ProviderSessionSummary) => [item.title, item.cwd, item.model, item.nativeId, item.provider]
-      .some((value) => value.toLocaleLowerCase().includes(search))
+    const checks: RolloutChecks = { known: new Map(), blocked: new Set(), failed: false }
+    const metadataMatches = (item: ProviderSessionSummary) => [
+      item.title, item.cwd, item.model, item.nativeId, item.provider, previousClaudeIds.get(item) ?? '',
+    ].some((value) => value.toLocaleLowerCase().includes(search))
     let filtered = search ? items.filter(metadataMatches) : items
     if (search && query.searchContent) {
-      const contentHits = await this.searchContent(items.filter((item) => !metadataMatches(item)), search)
-      filtered = items.filter((item) => metadataMatches(item) || contentHits.has(item.id))
+      const matches = new Set(filtered)
+      const candidates = items.filter((item) => !matches.has(item))
+      const contentHits = await this.searchContent(candidates, search, checks, capabilities)
+      filtered.push(...contentHits)
     }
     filtered.sort((left, right) => (
       (right.updatedAt ?? right.createdAt ?? 0) - (left.updatedAt ?? left.createdAt ?? 0)
@@ -1197,9 +1221,15 @@ export class ProviderSessionsService {
     // Deliberately not awaited: the page is already complete, and the user
     // should not wait on a cache write to see the list.
     void this.probeCache.persist()
-    const pageItems = await annotateWorkspaceExistence(
-      filtered.slice((page - 1) * pageSize, page * pageSize),
-    )
+    const visible = filtered.slice((page - 1) * pageSize, page * pageSize)
+    await this.checkRollouts(visible, checks)
+    if (checks.failed || checks.blocked.size) capabilities.codex.readFailed = true
+    const pageItems = await annotateWorkspaceExistence(visible.map((item) => {
+      if (item.provider !== 'codex') return item
+      const available = checks.known.get(item.nativeId)
+      if (available === undefined || checks.blocked.has(item.nativeId)) return { ...item, detailReadFailed: true }
+      return { ...item, detailAvailable: available }
+    }))
     return {
       items: pageItems,
       total: filtered.length,
@@ -1217,9 +1247,8 @@ export class ProviderSessionsService {
       const nativeId = id.slice('codex:'.length)
       if (!nativeId) throw new Error('会话 ID 为空')
       const detail = await this.codexService.detail(nativeId)
-      const readonly = !this.codexService.capabilities().schema.mutationsAllowed
       return {
-        session: codexSummary(detail.session, readonly),
+        session: codexSummary(detail.session, this.inspectCodexCapability().readonly, detail.session.rolloutAvailable),
         messages: detail.messages,
         messageStats: detail.messageStats,
         messagesTruncated: detail.messagesTruncated,
@@ -1240,32 +1269,66 @@ export class ProviderSessionsService {
     }
   }
 
-  /**
-   * 最近 CONTENT_SEARCH_SESSION_LIMIT 条里，对话内容说过 `needle` 的那几条的 id。一条读不了
-   * （被占用、被删、格式不认识）就当没说过，不让整页搜索报错。
-   */
-  private async searchContent(candidates: readonly ProviderSessionSummary[], needle: string): Promise<Set<string>> {
-    const recent = [...candidates]
-      .filter((item) => item.detailAvailable)
+  private async checkRollouts(items: readonly ProviderSessionSummary[], checks: RolloutChecks): Promise<void> {
+    if (checks.failed) return
+    const ids = items.filter((item) => item.provider === 'codex' && !checks.known.has(item.nativeId))
+      .map((item) => item.nativeId)
+    if (!ids.length) return
+    try {
+      const available = await this.codexService.availableRollouts(ids, (id) => checks.blocked.add(id))
+      for (const id of ids) checks.known.set(id, available.has(id))
+    } catch {
+      checks.failed = true
+    }
+  }
+
+  /** 只翻最近一批读得到的对话。原文丢了的不占名额，读失败的也不当成「没有说过」缓存。 */
+  private async searchContent(
+    candidates: readonly ProviderSessionSummary[],
+    needle: string,
+    checks: RolloutChecks,
+    capabilities: ProviderSessionPage['capabilities'],
+  ): Promise<ProviderSessionSummary[]> {
+    const ordered = candidates
+      .filter((item) => item.provider === 'codex' ? !!this.codexService.contentMatches : item.detailAvailable)
       .sort((left, right) => (right.updatedAt ?? right.createdAt ?? 0) - (left.updatedAt ?? left.createdAt ?? 0))
-      .slice(0, CONTENT_SEARCH_SESSION_LIMIT)
-    const verdicts = await mapWithConcurrency(recent, CONTENT_SEARCH_CONCURRENCY, async (item) => {
-      const key = `${item.id}\u0000${item.updatedAt ?? ''}\u0000${item.messageCount ?? ''}\u0000${needle}`
-      const cached = this.contentSearchCache.get(key)
-      if (cached !== undefined) return cached
-      let found = false
-      try {
-        found = await this.sessionContentMatches(item, needle)
-      } catch {
-        found = false
+    const recent: ProviderSessionSummary[] = []
+    let offset = 0
+    let batchSize = CONTENT_SEARCH_SESSION_LIMIT
+    while (offset < ordered.length && recent.length < CONTENT_SEARCH_SESSION_LIMIT) {
+      const batch = ordered.slice(offset, offset + batchSize)
+      offset += batch.length
+      await this.checkRollouts(batch, checks)
+      const before = recent.length
+      for (const item of batch) {
+        if (item.provider !== 'codex' || checks.known.get(item.nativeId)) recent.push(item)
+        if (recent.length === CONTENT_SEARCH_SESSION_LIMIT) break
       }
-      this.contentSearchCache.set(key, found)
+      // 通常只差一两条，只补查缺的数量。连续缺失时扩大一批，免得一条重开一次数据库。
+      batchSize = before === recent.length
+        ? Math.min(batchSize * 2, CONTENT_SEARCH_SESSION_LIMIT)
+        : CONTENT_SEARCH_SESSION_LIMIT - recent.length
+    }
+    const verdicts = await mapWithConcurrency(recent, CONTENT_SEARCH_CONCURRENCY, async (item) => {
+      // 只有复用同一次扫描才会拿到同一个摘要对象。重新读取时即使时间戳、消息数都没变，
+      // 也不能信任旧结论，尤其是上一次搜索可能还在跑。
+      const key = `${item.id}\u0000${needle}`
+      const cached = this.contentSearchCache.get(key)
+      if (cached?.item === item) return cached.found
+      let found: boolean
+      try {
+        found = await retryTransientRead(() => this.sessionContentMatches(item, needle))
+      } catch (error) {
+        if (!goneReadErrorCodes.has(readErrorCode(error))) capabilities[item.provider].readFailed = true
+        return false
+      }
+      this.contentSearchCache.set(key, { item, found })
       while (this.contentSearchCache.size > MAX_CONTENT_SEARCH_CACHE_ENTRIES) {
         this.contentSearchCache.delete(this.contentSearchCache.keys().next().value as string)
       }
       return found
     })
-    return new Set(recent.filter((_, index) => verdicts[index]).map((item) => item.id))
+    return recent.filter((_, index) => verdicts[index])
   }
 
   private async sessionContentMatches(item: ProviderSessionSummary, needle: string): Promise<boolean> {
@@ -1291,9 +1354,7 @@ export class ProviderSessionsService {
   async resolveWorkspace(id: string): Promise<string> {
     const provider = providerFromId(id)
     if (provider === 'codex') {
-      const session = (await this.listCodexSessions()).find((item) => item.id === id)
-      if (!session) throw new Error('未找到这条记录')
-      return session.cwd
+      return (await this.codexService.findById(id.slice('codex:'.length))).cwd
     }
     return (await this.resolveExternalSummary(provider, id)).cwd
   }
@@ -1308,16 +1369,13 @@ export class ProviderSessionsService {
   async resolveResumeTarget(id: string): Promise<ProviderSessionResumeTarget> {
     const provider = providerFromId(id)
     if (provider === 'codex') {
-      const session = (await this.listCodexSessions()).find((item) => item.id === id)
-      if (!session) throw new Error('未找到这条记录')
-      return { workspace: session.cwd, sessionId: resumableSessionId([session.nativeId]) }
+      const session = await this.codexService.findById(id.slice('codex:'.length))
+      return { workspace: session.cwd, sessionId: resumableSessionId(session.id) }
     }
     const session = await this.resolveExternalSummary(provider, id)
-    if (provider === 'claude') {
-      const fileName = path.basename(session.sourcePath, path.extname(session.sourcePath))
-      return { workspace: session.cwd, sessionId: resumableSessionId([fileName, session.nativeId]) }
+    if (provider === 'claude' || provider === 'grok') {
+      return { workspace: session.cwd, sessionId: resumableSessionId(session.nativeId) }
     }
-    if (provider === 'grok') return { workspace: session.cwd, sessionId: resumableSessionId([session.nativeId]) }
     return { workspace: session.cwd, sessionId: null }
   }
 
@@ -1428,6 +1486,7 @@ export class ProviderSessionsService {
    */
   invalidateListCache(): void {
     this.sweeps.clear()
+    this.contentSearchCache.clear()
   }
 
   /**
@@ -1467,7 +1526,7 @@ export class ProviderSessionsService {
     entry.promise.then(
       (sweep) => {
         // 没读全的一轮跟失败的一样不留：客户点「重新读取」时要真的再读一遍。
-        if (!sweep.incomplete) entry.settledAt = this.now()
+        if (!sweep.incomplete && !sweep.summaryChanged) entry.settledAt = this.now()
         else if (this.sweeps.get(provider) === entry) this.sweeps.delete(provider)
       },
       () => {
@@ -1479,27 +1538,18 @@ export class ProviderSessionsService {
   }
 
   private async sweepProvider(provider: ProviderSessionProvider): Promise<ProviderSweep> {
-    if (provider === 'codex') return { items: await this.listCodexSessions(), available: true }
-    const { items, incomplete } = await this.listExternalSessions(provider)
-    return { items, available: await existingDirectory(this.roots[provider]), incomplete }
-  }
-
-  private async listCodexSessions(): Promise<ProviderSessionSummary[]> {
-    let stable = new Map<string, CodexSessionPage['items'][number]>()
-    for (let attempt = 0; attempt < 3; attempt += 1) {
-      const first = await this.codexService.list({ archive: 'all', page: 1, pageSize: 100 })
-      const items = new Map(first.items.map((item) => [item.id, item]))
-      for (let page = 2; page <= first.pages; page += 1) {
-        for (const item of (await this.codexService.list({ archive: 'all', page, pageSize: 100 })).items) {
-          items.set(item.id, item)
-        }
+    if (provider === 'codex') {
+      const capability = this.inspectCodexCapability()
+      const rows = capability.readable ? await this.codexService.listMetadata() : []
+      return {
+        items: rows.map((row) => codexSummary(row, capability.readonly, false)),
+        available: capability.available,
+        incomplete: capability.readFailed,
+        codexCapability: capability,
       }
-      stable = items
-      const finalTotal = (await this.codexService.list({ archive: 'all', page: 1, pageSize: 1 })).total
-      if (items.size === finalTotal) break
     }
-    const readonly = !this.codexService.capabilities().schema.mutationsAllowed
-    return [...stable.values()].map((item) => codexSummary(item, readonly))
+    const listing = await this.listExternalSessions(provider)
+    return { ...listing, available: await existingDirectory(this.roots[provider]) }
   }
 
   private async sourceCandidates(
@@ -1567,20 +1617,32 @@ export class ProviderSessionsService {
 
   private async listExternalSessions(
     provider: Exclude<ProviderSessionProvider, 'codex'>,
-  ): Promise<{ items: ProviderSessionSummary[]; incomplete: boolean }> {
-    const { candidates, incomplete } = await this.sourceCandidates(provider)
+  ): Promise<Pick<ProviderSweep, 'items' | 'incomplete' | 'summaryChanged'>> {
+    const discovery = await this.sourceCandidates(provider)
+    let incomplete = discovery.incomplete
+    let summaryChanged = false
+    const onSummaryUnavailable = (error: unknown) => {
+      if (goneReadErrorCodes.has(readErrorCode(error))) summaryChanged = true
+      else incomplete = true
+    }
     const items: ProviderSessionSummary[] = []
     const seen = new Set<string>()
-    for (const candidate of candidates) {
-      seen.add(normalizePath(candidate.sourcePath))
+    for (const candidate of discovery.candidates) {
+      const key = normalizePath(candidate.sourcePath)
       try {
-        items.push(await this.probeExternalSession(candidate))
-      } catch {
+        items.push(await retryTransientRead(() => this.probeExternalSession(candidate, onSummaryUnavailable)))
+        seen.add(key)
+      } catch (error) {
+        if (goneReadErrorCodes.has(readErrorCode(error))) continue
+        incomplete = true
+        this.probeCache.delete(key)
+        // 仍能确认是普通文件时保留记录入口，不能假装已经读出了它的内容。
         try {
           const stat = await safeRegularFileStat(candidate.sourcePath)
-          items.push(finalizeExternalSummary(candidate, this.roots[provider], newProbeState(stat)))
+          const summary = finalizeExternalSummary(candidate, this.roots[provider], newProbeState(stat))
+          items.push({ ...summary, detailAvailable: false, detailReadFailed: true })
         } catch {
-          // The file disappeared after discovery; it is not a stable local session anymore.
+          // 没有通过文件校验，不能仅凭路径列出来。
         }
       }
     }
@@ -1590,28 +1652,45 @@ export class ProviderSessionsService {
     // A sweep that left some folders out cannot tell a deleted session from
     // one it did not reach, so nothing is pruned then.
     if (!incomplete) this.probeCache.pruneScope(provider, seen)
-    return { items, incomplete }
+    return { items, incomplete, summaryChanged }
   }
 
-  private async probeFingerprint(candidate: SourceCandidate, stat: fs.Stats): Promise<string> {
+  private async probeMetadata(candidate: SourceCandidate, stat: fs.Stats, cacheKey: string) {
     // The inode guards against a rewrite that lands in the same millisecond
     // with the same size; the summary file participates for grok candidates.
     let fingerprint = `${stat.size}:${stat.mtimeMs}:${stat.ino}`
     if (candidate.summaryPath) {
-      const summaryStat = await fsPromises.lstat(candidate.summaryPath).catch(() => null)
-      fingerprint += summaryStat ? `|${summaryStat.size}:${summaryStat.mtimeMs}:${summaryStat.ino}` : '|missing'
+      const summaryStat = candidate.summaryPath === candidate.sourcePath
+        ? stat : await safeRegularFileStat(candidate.summaryPath)
+      fingerprint += `|${summaryStat.size}:${summaryStat.mtimeMs}:${summaryStat.ino}`
     }
-    return fingerprint
+    const cached = this.probeCache.get(cacheKey)
+    if (cached?.fingerprint === fingerprint) return { fingerprint, cached: cached.state }
+    const summary = candidate.summaryPath
+      ? await readJsonBounded(candidate.summaryPath, Math.min(this.maxTranscriptBytes, 16 * 1024 * 1024))
+      : null
+    return { fingerprint, summary: summary?.value }
   }
 
-  private async probeExternalSession(candidate: SourceCandidate): Promise<ProviderSessionSummary> {
+  private async probeExternalSession(
+    candidate: SourceCandidate,
+    onSummaryUnavailable?: (error: unknown) => void,
+  ): Promise<ProviderSessionSummary> {
     await this.probeCache.ready()
     const stat = await safeRegularFileStat(candidate.sourcePath)
     const cacheKey = normalizePath(candidate.sourcePath)
-    const fingerprint = await this.probeFingerprint(candidate, stat)
-    const cached = this.probeCache.get(cacheKey)
-    if (cached && cached.fingerprint === fingerprint) {
-      return finalizeExternalSummary(candidate, this.roots[candidate.provider], { ...cached.state })
+    // Grok 的聊天正文是独立文件。可选的摘要被轮换或占用时仍然可以读正文；
+    // 真正只有摘要的记录则照旧按源文件的失败处理。
+    const readMetadata = () => this.probeMetadata(candidate, stat, cacheKey)
+    const metadata = candidate.summaryPath && candidate.summaryPath !== candidate.sourcePath
+      ? await retryTransientRead(readMetadata).catch((error) => {
+        this.probeCache.delete(cacheKey)
+        onSummaryUnavailable?.(error)
+        return null
+      })
+      : await readMetadata()
+    if (metadata?.cached) {
+      return finalizeExternalSummary(candidate, this.roots[candidate.provider], { ...metadata.cached })
     }
     const state = newProbeState(stat)
     if (candidate.provider === 'claude') {
@@ -1634,10 +1713,7 @@ export class ProviderSessionsService {
         if (document.value) applyGeminiDocument(state, document.value)
       }
     } else {
-      if (candidate.summaryPath) {
-        const summary = await readJsonBounded(candidate.summaryPath, Math.min(this.maxTranscriptBytes, 16 * 1024 * 1024))
-        if (summary.value) applyGrokSummary(state, summary.value)
-      }
+      if (metadata?.summary) applyGrokSummary(state, metadata.summary)
       if (path.basename(candidate.sourcePath).toLowerCase() === 'chat_history.jsonl') {
         let count = 0
         const scan = await scanJsonLines(candidate.sourcePath, this.listProbeBytes, this.maxJsonLineBytes, (value) => {
@@ -1651,7 +1727,7 @@ export class ProviderSessionsService {
         if (!scan.sourceTruncated && state.messageCount === null) state.messageCount = count
       }
     }
-    this.probeCache.set(cacheKey, { scope: candidate.provider, fingerprint, state: { ...state } })
+    if (metadata) this.probeCache.set(cacheKey, { scope: candidate.provider, fingerprint: metadata.fingerprint, state: { ...state } })
     return finalizeExternalSummary(candidate, this.roots[candidate.provider], state)
   }
 

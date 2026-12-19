@@ -1963,6 +1963,63 @@ test('the records page opens the folder a record was made in (第七批 8)', asy
   } finally { await page.close() }
 })
 
+test('a partially readable records page keeps existing filters and recovers a blocked detail on open', async () => {
+  const page = await open('allInstalled=1&codexMissing=1&recentWorkspaces=1')
+  try {
+    await page.evaluate(async () => {
+      const base = await window.xingmang.listProviderSessions()
+      const blocked = { ...base.items[1], detailAvailable: false, detailReadFailed: true }
+      const partial = { ...base, capabilities: { ...base.capabilities, claude: { ...base.capabilities.claude, readFailed: true } } }
+      window.xingmang.listProviderSessions = async () => ({ ...partial, items: [blocked, base.items[3]] })
+      window.xingmang.getProviderSessionDetail = async () => ({
+        session: { ...base.items[1], nativeId: 'restored-id', cwdExists: undefined },
+        messages: [{ role: 'user', text: '重新读取成功' }],
+        messageStats: { total: 1, user: 1, assistant: 0, system: 0, other: 0, invalidLines: 0 },
+        messagesTruncated: false, sourceTruncated: false,
+      })
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true, value: { writeText: async (text) => { window.copiedSessionId = text } },
+      })
+    })
+    await page.getByTestId('nav-sessions').click()
+    const sessions = page.getByTestId('page-sessions')
+    await sessions.getByTestId('sessions-read-failed').waitFor()
+    assert.equal(await sessions.locator('.xm-chip-count').count(), 0)
+    await sessions.getByTestId('sessions-view-claude:2').click()
+    const drawer = page.getByTestId('session-detail-drawer')
+    await drawer.getByText('重新读取成功').waitFor()
+    assert.equal(await drawer.getByTestId('session-detail-summary-only').count(), 0)
+    assert.equal(await drawer.getByTestId('session-detail-export').isDisabled(), false)
+    assert.equal(await drawer.getByTestId('session-detail-resume').isDisabled(), true)
+    await drawer.getByTestId('session-detail-copy-id').click()
+    assert.equal(await page.evaluate(() => window.copiedSessionId), 'restored-id')
+    await page.keyboard.press('Escape')
+    // Codex 已卸载，但有记录。另一个工具读不完整只该隐藏统计数字，不能把这颗筛选按钮也收走。
+    assert.equal(await sessions.getByTestId('sessions-tool-codex').count(), 1)
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('an unreadable records page offers a retry without presenting an empty history', async () => {
+  const page = await open('allInstalled=1&recentWorkspaces=1')
+  try {
+    await page.evaluate(async () => {
+      const base = await window.xingmang.listProviderSessions()
+      window.xingmang.listProviderSessions = async () => ({
+        ...base, items: [], total: 0, stats: { total: 0, byProvider: {} },
+        capabilities: { ...base.capabilities, codex: { ...base.capabilities.codex, readFailed: true } },
+      })
+    })
+    await page.getByTestId('nav-sessions').click()
+    const sessions = page.getByTestId('page-sessions')
+    await sessions.getByTestId('sessions-read-failed-retry').waitFor()
+    assert.equal(await sessions.getByTestId('sessions-filter-bar').count(), 1)
+    assert.equal(await sessions.getByText('通过首页打开工具后，对话记录将显示在此处。').count(), 0)
+    assert.equal(await sessions.locator('.xm-chip-count').count(), 0)
+    await clean(page)
+  } finally { await page.close() }
+})
+
 // 第八批 5 原来把只有摘要的那行「查看记录」置灰；整行能点开以后，详情里照样看工具、文件夹、模型，正文位置说明只有摘要。
 test('a summary-only record still opens, says only the summary is left and offers no export', async () => {
   const page = await open('allInstalled=1&recentWorkspaces=1')
@@ -2374,11 +2431,16 @@ test('home re-reads the recent list when the window is shown again, so the open 
   } finally { await page.close() }
 })
 
-// 第四十二批 B：记录页读两份，列表本身（pageSize 20）和定「继续对话」挂在哪条上的最新 100 条；首页那份是 60，不混着数。
+// 记录页读两份，列表本身（pageSize 20）和只要工具总数的最小页；首页那份是 60，不混着数。
 // 开发模式挂两遍会让第一次进来读几次不固定，所以只数「多了几次」。
 async function recordsReads(page) {
-  return page.evaluate(() => [20, 100].map((size) => window.v2Test.calls
-    .filter((entry) => entry.method === 'listProviderSessions' && entry.args[0]?.pageSize === size).length))
+  const reads = await page.evaluate(() => window.v2Test.calls
+    .filter((entry) => entry.method === 'listProviderSessions').map((entry) => entry.args[0]))
+  const counts = reads.filter((query) => query?.pageSize === 1)
+  assert.ok(counts.length > 0)
+  for (const query of counts) assert.deepEqual(query, { provider: 'all', page: 1, pageSize: 1 })
+  assert.equal(reads.some((query) => query?.provider === 'all' && query.pageSize === 100), false)
+  return [reads.filter((query) => query?.pageSize === 20).length, counts.length]
 }
 
 // 记录页去过一次以后，在终端里聊完再回来还是第一次进来时那份：刚聊的那条不在。再显示时两份都重读。

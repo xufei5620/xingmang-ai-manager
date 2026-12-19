@@ -63,7 +63,7 @@ const transcriptPreviewCount = 2
 type SessionToolFilter = Provider | 'all'
 /**
  * 工具按钮上的数。列表那一份已经按工具筛过、按搜索词滤过，数不出别的工具有几条，
- * 所以用不带筛选的那份（定「继续对话」用的最新 100 条）的统计。已下线的工具不算进「全部」。
+ * 所以用不带筛选的那份统计。已下线的工具不算进「全部」。
  * 还没读到（或读不到）时返回 null，按钮上就不写数，免得像是真的一条没有。
  */
 export function sessionToolCounts(
@@ -103,7 +103,6 @@ export function sessionRowMeta(session: Pick<Session, 'model' | 'messageCount' |
     session.archived ? '已归档' : '',
   ].filter(Boolean).join(' · ')
 }
-/** 列表已加载完成且确认本机一条记录也没有（未在搜索、未按工具筛选）时，收起无意义的筛选栏，避免空态显得空旷。 */
 /**
  * 这一页列的工具里有没有记录没读出来（#2375 B22）。一时读不了的主进程已经自己再读过，到这里的是安全软件、
  * 权限挡着，超过上限没列全，或者 Codex 的记录格式认不出来。已下线的工具不算，跟列表一样。
@@ -112,9 +111,16 @@ export function sessionsReadFailed(capabilities: SessionCapabilities | undefined
   return Object.values(capabilities ?? {}).some((capability) => capability.readFailed === true && isActiveProviderId(capability.provider))
 }
 
+/** 一时读不了的原文，点进详情再试一次；确认只有摘要的才跳过。 */
+export function shouldLoadSessionDetail(session: Pick<Session, 'detailAvailable' | 'detailReadFailed'>): boolean {
+  return session.detailAvailable || session.detailReadFailed === true
+}
+
+/** 列表已加载完成且确认本机一条记录也没有（未在搜索、未按工具筛选）时，收起无意义的筛选栏，避免空态显得空旷。 */
 export function shouldShowSessionsFilterBar(state: {
   loading: boolean
   error: string
+  readFailed?: boolean
   hasData: boolean
   itemCount: number
   totalCount: number | null
@@ -125,6 +131,7 @@ export function shouldShowSessionsFilterBar(state: {
   const emptyUnfiltered =
     !state.loading
     && !state.error
+    && !state.readFailed
     && state.hasData
     && state.itemCount === 0
     && (state.totalCount === null || state.totalCount === 0)
@@ -311,28 +318,32 @@ export function SessionsPage({
     return resource.reload()
   }
   // 上面那排工具按钮的数量按全部记录算，不跟着当前的筛选和翻页走，所以另取一份不带过滤的。
-  // （0.2.25 S1 以前它还用来挑每个文件夹最近的那条挂「继续对话」，现在每条都能接，不用挑了。）
+  // 数量在分页之前算好。只取最小的一页，省下另外 99 条的原文和工作目录检查。
   const latestLoad = useCallback(
-    () => api.listProviderSessions({ provider: 'all', page: 1, pageSize: 100 }).then(withoutRetiredSessions),
+    () => api.listProviderSessions({ provider: 'all', page: 1, pageSize: 1 }).then(withoutRetiredSessions),
     [api],
   )
   const latestResource = useResource(latestLoad)
-  const counts = sessionToolCounts(latestResource.error ? undefined : latestResource.data?.stats.byProvider)
+  // 没读全时不能报总数，但已找到的记录仍能证明某个卸载了的工具需要保留筛选入口。
+  const knownCounts = sessionToolCounts(latestResource.error ? undefined : latestResource.data?.stats.byProvider)
+  const counts = sessionsReadFailed(latestResource.data?.capabilities) ? null : knownCounts
+  const readFailed = sessionsReadFailed(resource.data?.capabilities)
+  const showReadWarningOnly = readFailed && !resource.error && resource.data?.items.length === 0
   const operation = useOperation()
   // 导出存不进去时按「换个位置再存」说，不说安装目录（D16）。
   const exportTarget = operation.failed === 'export' ? 'export' : undefined
-  const [selected, setSelected] = useState<Session | null>(null)
+  const [opened, setOpened] = useState<Session | null>(null)
   const [showAllMessages, setShowAllMessages] = useState(false)
-  // 只有摘要的记录原文已经不在这台电脑上，不去读；详情里照样看工具、文件夹和模型。
+  const detailId = opened && shouldLoadSessionDetail(opened) ? opened.id : null
   const detailLoad = useCallback(
-    () =>
-      selected?.detailAvailable
-        ? api.getProviderSessionDetail(selected.id)
-        : Promise.resolve(null),
-    [api, selected?.id, selected?.detailAvailable],
+    () => detailId ? api.getProviderSessionDetail(detailId) : Promise.resolve(null),
+    [api, detailId],
   )
   const detailResource = useResource(detailLoad)
-  const detail = detailResource.data
+  const detail = detailResource.data?.session.id === detailId ? detailResource.data : null
+  const selected = opened?.detailReadFailed && detail
+    ? { ...detail.session, cwdExists: opened.cwd === detail.session.cwd ? opened.cwdExists : detail.session.cwdExists }
+    : opened
   // 去过的页面只藏不卸：在终端里聊完回来，这一页还是第一次进来时那份，刚聊的那条不在，「继续对话」还挂在
   // 同一文件夹更早那条上；Claude Code、Grok CLI 按文件夹接最近一条（#292），点下去接上的是刚聊的
   // 那条。所以再显示时、显示着窗口又回到前面时，两份列表连同开着的详情一起重读，先摆着旧的、读回来再换。
@@ -362,7 +373,7 @@ export function SessionsPage({
   }, [active])
   const view = (session: Session) => {
     setShowAllMessages(false)
-    setSelected(session)
+    setOpened(session)
   }
   const capabilityOf = (session: Session) => resource.data?.capabilities[session.provider]
   const capability = selected ? capabilityOf(selected) : undefined
@@ -381,7 +392,7 @@ export function SessionsPage({
       async () => {
         if (session.archived) await api.restoreSession(session.nativeId)
         else await api.archiveSession(session.nativeId)
-        setSelected(null)
+        setOpened(null)
         // 归档会把记录移出 CLI 自己的目录,那个文件夹的「最近一条」也就变了,
         // 所以按钮的判断依据要跟着一起重读。首页「最近」缓存着同一份列表，
         // 不通知它的话一分钟内回首页还看得到刚归档的那条（#544）。
@@ -407,7 +418,7 @@ export function SessionsPage({
         } finally {
           setDeleting(null)
         }
-        setSelected(null)
+        setOpened(null)
         onSessionsChanged?.()
         await Promise.all([reloadList(), latestResource.reload()])
       },
@@ -536,6 +547,7 @@ export function SessionsPage({
   const showFilterBar = shouldShowSessionsFilterBar({
     loading: resource.loading,
     error: resource.error,
+    readFailed,
     hasData: resource.data !== null,
     itemCount: resource.data?.items.length ?? 0,
     totalCount: counts ? counts.all : null,
@@ -576,7 +588,7 @@ export function SessionsPage({
             value={provider}
             options={[
               { value: 'all', label: '全部', count: counts?.all, testId: 'sessions-tool-all' },
-              ...visibleSessionToolOptions(providerOptions, installedProviders, counts, provider).map((option) => ({
+              ...visibleSessionToolOptions(providerOptions, installedProviders, knownCounts, provider).map((option) => ({
                 value: option.value,
                 label: option.label,
                 count: counts && isProvider(option.value) ? counts[option.value] : undefined,
@@ -625,7 +637,7 @@ export function SessionsPage({
         onReveal={(path) => api.revealExportedFile(path)}
         target={exportTarget}
       />
-      {sessionsReadFailed(resource.data?.capabilities) && (
+      {readFailed && (
         <Notice
           tone="warn"
           title="部分记录未能读取"
@@ -644,7 +656,7 @@ export function SessionsPage({
           }
         />
       )}
-      <Card padding="none">
+      {!showReadWarningOnly && <Card padding="none">
         <ListState
           page="sessions"
           noun="记录"
@@ -765,7 +777,7 @@ export function SessionsPage({
           </table>
           </div>
         </ListState>
-      </Card>
+      </Card>}
       <Pagination
         page={resource.data?.page ?? page}
         total={resource.data?.total ?? 0}
@@ -777,7 +789,7 @@ export function SessionsPage({
         title={selected?.title || '记录详情'}
         width={640}
         onClose={() => {
-          setSelected(null)
+          setOpened(null)
         }}
         testId="session-detail-drawer"
         footer={
@@ -811,7 +823,7 @@ export function SessionsPage({
                   归档
                 </Button>
               )}
-              <Button onClick={() => setSelected(null)}>关闭</Button>
+              <Button onClick={() => setOpened(null)}>关闭</Button>
               {selected.archived
                 ? capability?.operations.restore && (
                     <Button variant="primary" disabled={busy} onClick={() => archive(selected)} testId="session-detail-restore">
@@ -886,7 +898,7 @@ export function SessionsPage({
             </dl>
           </>
         )}
-        {selected && !selected.detailAvailable && (
+        {selected && !shouldLoadSessionDetail(selected) && (
           <p className="v2-transcript-missing" data-testid="session-detail-summary-only">
             该记录仅有摘要，对话原文已不在本机
           </p>
