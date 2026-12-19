@@ -1992,6 +1992,18 @@ describe('initialCodexDesktopChineseLocale', () => {
 })
 
 describe('codexDesktopChineseLocaleAfterPlainFallback', () => {
+  it('explains the Windows restriction only to someone who requested the Chinese patch', () => {
+    const pending = initialCodexDesktopChineseLocale({ injectChinese: true }, true)
+    expect(codexDesktopChineseLocaleAfterPlainFallback({ injectChinese: true }, pending, true)).toEqual({
+      status: 'failed',
+      message: 'Codex 已打开。受这台电脑的系统策略限制，星芒无法为 Codex 切换中文界面。',
+    })
+    expect(codexDesktopChineseLocaleAfterPlainFallback({ injectChinese: true, chineseByDefault: true }, pending, true)).toBeUndefined()
+    const off = initialCodexDesktopChineseLocale({ chineseSuspended: true }, true)
+    expect(codexDesktopChineseLocaleAfterPlainFallback({}, off, true)).toBe(off)
+    expect(codexDesktopChineseLocaleAfterPlainFallback({}, undefined, true)).toBeUndefined()
+  })
+
   it('stays quiet when a default patch could not start Codex with the debugging port and it opened plainly instead', () => {
     // A PowerShell held to ConstrainedLanguage refuses the activation script every time, so 「重开 Codex 重试」
     // can never help; 0.2.26 showed these customers nothing because the patch was opt-in.

@@ -100,6 +100,7 @@ import {
   injectCodexDesktopChineseLocale as injectCodexDesktopChineseLocaleDefault,
   isCodexDesktopActivationNetworkFailure,
   isCodexDesktopActivationNotRegistered,
+  isCodexDesktopActivationRestricted,
   isCodexDesktopActivationTimeout,
 } from './codex-desktop-cdp'
 import type {
@@ -2569,13 +2570,18 @@ export function initialCodexDesktopChineseLocale(
  * 带调试口那一下没起来、退回普通打开以后，这次的中文界面结果怎么说。补丁是默认给的（客户没点过「启用中文界面」）就
  * 不说「未能切换为中文界面…重开 Codex 重试」：起不来多半是电脑本身的原因（PowerShell 受限模式下那段启动脚本必定
  * 起不来、应用注册坏了），重开一百次也一样，0.2.26 这类客户本来什么都不弹（同 #2268 状态文件关掉补丁时悄悄回到
- * 以前的做法）。客户自己要过中文的照旧说，他是要中文的。
+ * 以前的做法）。客户自己要过中文的照旧说；确认是系统策略限制时，重开也没用，不再叫客户反复重试。
  */
 export function codexDesktopChineseLocaleAfterPlainFallback(
-  launchOptions: Pick<CodexDesktopLaunchOptions, 'chineseByDefault'>,
+  launchOptions: Pick<CodexDesktopLaunchOptions, 'chineseByDefault' | 'injectChinese'>,
   current: CodexDesktopLaunchResult['chineseLocale'],
+  activationRestricted = false,
 ): CodexDesktopLaunchResult['chineseLocale'] {
-  return launchOptions.chineseByDefault ? undefined : current
+  if (launchOptions.chineseByDefault) return undefined
+  if (activationRestricted && launchOptions.injectChinese) {
+    return { status: 'failed', message: 'Codex 已打开。受这台电脑的系统策略限制，星芒无法为 Codex 切换中文界面。' }
+  }
+  return current
 }
 
 export interface CodexDesktopService {
@@ -3930,12 +3936,15 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
         console.warn(`[codex-launch] 增强启动不可用，回退普通启动：${message}`)
         cdpPort = null
         cdpActivationProcessId = null
-        chineseLocale = codexDesktopChineseLocaleAfterPlainFallback(launchOptions, chineseLocale)
+        const activationRestricted = isCodexDesktopActivationRestricted(error)
+        chineseLocale = codexDesktopChineseLocaleAfterPlainFallback(launchOptions, chineseLocale, activationRestricted)
         // 下面的普通打开带不上启动参数：补连加速，中文不因为这一下丢掉（报错之前进程可能已经带着参数
         // 起来了，所以通道留着，到期自己关）。
         if (startupRoute.kind === 'tunnel') await startupRoute.fallback(error)
         try {
-          await launchFresh()
+          // 工作区链接也走同一个 AppModel 脚本。确认受限后直接按开始菜单那样打开，不再重复启动脚本。
+          if (activationRestricted) await launchWithExplorer()
+          else await launchFresh()
         } catch (fallbackError) {
           const fallbackMessage = fallbackError instanceof Error ? fallbackError.message : String(fallbackError)
           throw new Error(`无法发送 Codex 桌面端启动请求：${fallbackMessage}`)
