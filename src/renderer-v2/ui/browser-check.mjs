@@ -351,6 +351,35 @@ test('Toast pauses under the mouse and keeps warnings until closed', async () =>
     await warning.waitFor({ state: 'detached', timeout: 2000 });
   } finally { await page.close(); }
 });
+test('a warning stays under a held pointer while the temporary toast above it expires', async () => {
+  const page = await gallery();
+  try {
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await page.waitForFunction(() => document.documentElement.dataset.systemReducedMotion === 'true');
+    await page.clock.install();
+    await page.getByRole('button', { name: '长提示' }).click();
+    const toasts = page.getByTestId('gallery-toasts');
+    const close = toasts.getByRole('button', { name: '关闭' });
+    const temporary = toasts.getByText(/兼容方式显示/);
+    await temporary.waitFor();
+    await close.hover();
+    await close.focus();
+    const target = await close.boundingBox();
+    assert.ok(target);
+    await page.mouse.down();
+    try {
+      // 按住原位置跨过临时提示的退场。退场开始就会移除 role，必须等文字真的离开。
+      await page.clock.fastForward(11_000);
+      await temporary.waitFor({ state: 'detached', timeout: 2000 });
+      assert.equal(await focused(close), true);
+      assert.equal(await close.evaluate((button, { x, y, width, height }) =>
+        document.elementFromPoint(x + width / 2, y + height / 2)?.closest('button') === button, target), true);
+    } finally {
+      await page.mouse.up();
+    }
+    await close.waitFor({ state: 'detached', timeout: 2000 });
+  } finally { await page.close(); }
+});
 test('ToolRow uses six fixed columns, real brands and exact theme tokens across Win/Mac light/dark', async () => {
   await fs.mkdir('artifacts/renderer-v2-components', { recursive: true });
   for (const os of ['win', 'mac']) for (const theme of ['light', 'dark']) {
