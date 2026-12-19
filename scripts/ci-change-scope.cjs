@@ -68,6 +68,8 @@ const macPackagingFiles = new Set([
   'scripts/third-party-notices.cjs',
   'scripts/prepare-acceleration-bundle.cjs',
   'scripts/stage-acceleration-bundle.cjs',
+  'scripts/stage-image-upscale-runtime.cjs',
+  'scripts/verify-packaged-hardening.cjs',
   'electron/acceleration-binary.ts',
   'electron/acceleration-clash-config.ts',
   'electron/bounded-file.ts',

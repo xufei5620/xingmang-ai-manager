@@ -23,6 +23,7 @@ function loadPackagingConfig() {
     const config = require(${JSON.stringify(configPath)})
     process.stdout.write(JSON.stringify({
       files: config.files,
+      extraResources: config.extraResources,
       icons: [config.win.icon, config.mac.icon, config.linux.icon],
     }))
   `], { cwd: root, encoding: 'utf8', env: cleanBuildEnvironment() })
@@ -48,10 +49,21 @@ function iconNamesTheMainProcessLoads() {
   return [...names].sort()
 }
 
-test('packaging still takes the whole assets directory', () => {
-  // The next case only means something while this glob decides what reaches the
-  // installer: a loose file at the root of assets/ ships to every customer.
-  assert.ok(loadPackagingConfig().files.includes('assets/**/*'))
+test('packaging only includes runtime PNG/ICO icons from assets/brand/v3 without duplicating extraResources', () => {
+  const { files, extraResources } = loadPackagingConfig()
+  assert.ok(files.includes('assets/brand/v3/*.{png,ico}'))
+  assert.equal(files.includes('assets/**/*'), false)
+  for (const directory of [
+    'bundled-skills/xingmang-ai',
+    'bundled-catalog/project-instructions',
+    'bundled-catalog/cli-status-line',
+    'bundled-catalog/cli-hooks',
+  ]) {
+    assert.equal(files.includes(`${directory}/**/*`), false, directory)
+    assert.deepEqual(extraResources.filter((entry) => entry.from === directory), [
+      { from: directory, to: directory, filter: ['**/*'] },
+    ])
+  }
 })
 
 test('the root of assets holds no loose files', () => {
@@ -72,7 +84,7 @@ test('every icon the main process loads is in assets/brand/v3', () => {
   for (const expected of ['app-icon.png', 'favicon.ico', 'tray-16.png', 'tray.ico', 'trayTemplate-16.png']) {
     assert.ok(names.includes(expected), `scan no longer finds ${expected}`)
   }
-  const missing = names.filter((name) => !fs.existsSync(path.join(brandRoot, name)))
+  const missing = names.filter((name) => !/\.(?:png|ico)$/.test(name) || !fs.existsSync(path.join(brandRoot, name)))
   assert.deepEqual(missing, [])
 })
 

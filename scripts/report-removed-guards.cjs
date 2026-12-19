@@ -53,6 +53,19 @@ const GUARDS = [
     pattern: /^scripts\/verify-[^/]+\.test\.cjs$/,
   },
   {
+    id: 'packaging-verify',
+    title: '打包与发布加固门禁（安装包硬校验、macOS/Linux 产物校验、分站包校验）',
+    paths: [
+      'scripts/verify-packaged-hardening.cjs',
+      'scripts/verify-macos-free-artifacts.cjs',
+      'scripts/verify-macos-free-signing.cjs',
+      'scripts/verify-linux-deb.cjs',
+      'scripts/verify-package-site.cjs',
+      'scripts/verify-release-artifacts.cjs',
+      'scripts/verify-release-environment.cjs',
+    ],
+  },
+  {
     id: 'trusted-env',
     title: '提权子进程的禁用变量表 trustedCommandEnvironment（AGENTS.md I2、T4：只许收紧）',
     paths: ['electron/command-runner.ts'],

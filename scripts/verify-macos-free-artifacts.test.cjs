@@ -10,6 +10,15 @@ const { createSettledPackage } = require('./asar-fixture.test-support.cjs')
 const { publishedSigningCertificateSha256 } = require('./macos-published-signing-identity.cjs')
 const { NOTICES_HEADING } = require('./third-party-notices.cjs')
 const { applicationsLinkName } = require('./macos-dmg-layout.cjs')
+const { OUTPUT_DIRECTORY_NAME, RUNTIME_FILES } = require('./stage-image-upscale-runtime.cjs')
+const { SYSTEM_SERVICE_FILES, readImageUpscaleManifest } = require('./verify-packaged-hardening.cjs')
+
+const REAL_IMAGE_UPSCALE_MANIFEST = readImageUpscaleManifest()
+const REAL_IMAGE_UPSCALE_MODEL_BYTES = fs.readFileSync(
+  path.resolve(__dirname, '..', 'bundled-catalog', 'image-upscale', REAL_IMAGE_UPSCALE_MANIFEST.onnx.file),
+)
+const FIXTURE_RUNTIME_VERSION = '1.0.0'
+const VALID_LAUNCH_BOUNDARY = 'WindowsPowerShell v1.0 powershell.exe pwsh.exe 系统 PowerShell 路径必须是绝对路径'
 
 // 夹具直接用仓库登记的那张已发布证书，好让跨版本连续性核对在每条用例里都真的跑
 // 一遍；换证书的拒绝路径由下面那条专门的用例覆盖。
@@ -184,6 +193,14 @@ async function createInspectableZipFixture(t, {
   fuseStates = hardenedFuseStates(),
   frameworkVersions = ['A'],
   omitLicenseFile = null,
+  omitRuntimeNotices = false,
+  linkFramework = true,
+  includeDefaultAppFallback = false,
+  omitReleaseNotes = false,
+  releaseNotesVersion = packageVersion,
+  corruptImageUpscaleModel = false,
+  omitImageUpscaleRuntime = false,
+  legacyLaunchChain = false,
 } = {}) {
   const root = temporaryDirectory(t)
   const sourceApp = path.join(root, 'Fixture.app')
@@ -212,7 +229,7 @@ async function createInspectableZipFixture(t, {
     fs.mkdirSync(path.join(frameworkDirectory, 'Versions', version), { recursive: true })
     fs.writeFileSync(path.join(frameworkDirectory, 'Versions', version, 'Electron Framework'), fuseWireBinary(fuseStates))
   }
-  if (frameworkVersions.length > 0) {
+  if (linkFramework && frameworkVersions.length > 0) {
     // Real bundles reach the framework through this link; the verifier must
     // resolve the version directory itself rather than follow it.
     fs.symlinkSync(frameworkVersions[0], path.join(frameworkDirectory, 'Versions', 'Current'))
@@ -227,16 +244,51 @@ async function createInspectableZipFixture(t, {
     '',
   ].join('\n'))
   // The real bundle carries these in Contents/Resources (electron-builder.config.cjs afterExtract and extraResources).
+  const runtimeNotices = omitRuntimeNotices ? [] : Object.keys(RUNTIME_FILES).map((name) =>
+    ['='.repeat(80), name + ' ' + FIXTURE_RUNTIME_VERSION, 'License: MIT'].join('\n'))
   const licenseFiles = {
-    'THIRD-PARTY-NOTICES.txt': `${NOTICES_HEADING}\n`,
+    'THIRD-PARTY-NOTICES.txt': [NOTICES_HEADING, ...runtimeNotices, ''].join('\n'),
     'LICENSE.electron.txt': 'Copyright (c) Electron contributors\n',
     'LICENSES.chromium.html': '<pre>GNU LESSER GENERAL PUBLIC LICENSE\nVersion 2.1, February 1999</pre>\n',
   }
   for (const [name, contents] of Object.entries(licenseFiles)) {
     if (name !== omitLicenseFile) fs.writeFileSync(path.join(resourcesDirectory, name), contents)
   }
+  if (includeDefaultAppFallback) {
+    fs.writeFileSync(path.join(resourcesDirectory, 'default_app.asar'), 'default app fallback')
+  }
   const asarSource = path.join(root, 'asar-source')
-  fs.mkdirSync(asarSource)
+  fs.mkdirSync(path.join(asarSource, 'dist-electron'), { recursive: true })
+  for (const name of SYSTEM_SERVICE_FILES) {
+    fs.writeFileSync(path.join(asarSource, 'dist-electron', name), '')
+  }
+  fs.writeFileSync(
+    path.join(asarSource, 'dist-electron', 'provider-launch-service.js'),
+    legacyLaunchChain ? 'launchElevatedCliPowerShell()' : 'launchCliPowerShell()',
+  )
+  fs.writeFileSync(path.join(asarSource, 'dist-electron', 'windows-elevation.js'), VALID_LAUNCH_BOUNDARY)
+  if (!omitReleaseNotes) {
+    fs.writeFileSync(
+      path.join(asarSource, 'dist-electron', 'release-notes.json'),
+      JSON.stringify({ version: releaseNotesVersion, notes: null }),
+    )
+  }
+  const modelDir = path.join(asarSource, 'bundled-catalog', 'image-upscale')
+  fs.mkdirSync(modelDir, { recursive: true })
+  fs.writeFileSync(
+    path.join(modelDir, REAL_IMAGE_UPSCALE_MANIFEST.onnx.file),
+    corruptImageUpscaleModel ? Buffer.from('corrupt model') : REAL_IMAGE_UPSCALE_MODEL_BYTES,
+  )
+  if (!omitImageUpscaleRuntime) {
+    for (const [name, entries] of Object.entries(RUNTIME_FILES)) {
+      for (const entry of entries) {
+        const relative = typeof entry === 'string' ? entry : path.join(entry.directory, 'index' + entry.extension)
+        const target = path.join(asarSource, OUTPUT_DIRECTORY_NAME, 'node_modules', name, relative)
+        fs.mkdirSync(path.dirname(target), { recursive: true })
+        fs.writeFileSync(target, relative === 'package.json' ? JSON.stringify({ name, version: FIXTURE_RUNTIME_VERSION }) : '{}')
+      }
+    }
+  }
   fs.writeFileSync(path.join(asarSource, 'package.json'), JSON.stringify({
     name: 'fixture',
     version: packageVersion,
@@ -1211,7 +1263,7 @@ test('accepts a macOS bundle that carries the third-party notices and the Electr
     expectedVersion: '1.2.3',
     commandRunner: inspectableZipCommandRunner(fixture.sourceApp, fixture.certificate, fixture.infoPlist),
   })
-  assert.equal(result.thirdPartyNoticeCount, 0)
+  assert.equal(result.thirdPartyNoticeCount, Object.keys(RUNTIME_FILES).length)
 })
 
 // electron-builder deletes the last two from every macOS bundle on its own
@@ -1624,3 +1676,30 @@ test('refuses a release whose signing certificate is not the published one', asy
     (error) => /叶证书 SHA-256 与预期签名证书不匹配/.test(error.message),
   )
 })
+
+// 资源检查只用框架的真实版本目录，让没有创建符号链接权限的 Windows 也能单跑这组。
+// 上面的框架、签名和许可用例照常使用与 Mac 包一致的链接布局。
+for (const [label, overrides, expected] of [
+  ['a valid application archive', {}, null],
+  ['default_app.asar', { includeDefaultAppFallback: true }, /默认应用/],
+  ['the old launch chain', { legacyLaunchChain: true }, /管理员提权启动链/],
+  ['missing release notes', { omitReleaseNotes: true }, /随包更新说明/],
+  ['stale release notes', { releaseNotesVersion: '0.0.1' }, /随包更新说明版本与应用版本/],
+  ['a corrupt upscale model', { corruptImageUpscaleModel: true }, /sha256 不一致/],
+  ['a missing upscale runtime', { omitImageUpscaleRuntime: true }, /本机放大运行库/],
+  ['unlisted runtime packages', { omitRuntimeNotices: true }, /不在第三方许可清单上.*onnxruntime-web/],
+]) {
+  test('macOS packaged resources ' + (expected ? 'reject ' : 'accept ') + label, async (t) => {
+    const fixture = await createInspectableZipFixture(t, { ...overrides, linkFramework: false })
+    const check = verifyZipApplication(fixture.zipPath, 'arm64', {
+      expectedCertificateSha256: crypto.createHash('sha256').update(fixture.certificate).digest('hex'),
+      expectedVersion: '1.2.3',
+      commandRunner: inspectableZipCommandRunner(fixture.sourceApp, fixture.certificate, fixture.infoPlist),
+    })
+    if (expected) return assert.rejects(check, expected)
+    const result = await check
+    assert.equal(result.thirdPartyNoticeCount, Object.keys(RUNTIME_FILES).length)
+    assert.equal(result.releaseNotesCount, 0)
+    assert.ok(result.imageUpscaleRuntimeFiles > 0)
+  })
+}

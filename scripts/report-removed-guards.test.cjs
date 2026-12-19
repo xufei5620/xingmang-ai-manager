@@ -431,6 +431,13 @@ test('every guard still names a file on this branch', () => {
     }
   }
   assert.equal(guardFor('scripts/verify-renderer-boundary.test.cjs').id, 'verify')
+  for (const name of [
+    'packaged-hardening', 'macos-free-artifacts', 'macos-free-signing', 'linux-deb',
+    'package-site', 'release-artifacts', 'release-environment',
+  ]) {
+    const file = 'scripts/verify-' + name + '.cjs'
+    assert.equal(guardFor(file)?.id, 'packaging-verify', file)
+  }
   assert.equal(guardFor('scripts/verify-update-feed.cjs'), null)
   assert.equal(guardFor('electron/command-runner.ts').id, 'trusted-env')
 })

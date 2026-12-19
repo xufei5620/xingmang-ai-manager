@@ -266,7 +266,7 @@ test('quality restores the download by Electron version and only a push to main 
 })
 
 // CI-1: the packaging jobs that never load the binary still unpack Electron's
-// zip. They read the entry their OS's install job keeps (linux-test,
+// zip. They read the entry their OS's install job keeps (windows-package, linux-test,
 // macos-test), which holds every architecture they package, and write
 // nothing: only the install jobs, on a push to main, populate it.
 // electron-builder checks whatever it finds against the locked checksums.json
@@ -276,12 +276,16 @@ test('quality restores the download by Electron version and only a push to main 
 // minutes.
 test('the packaging-only jobs read the Electron download the install jobs keep, and never write it', () => {
   const quality = workflows.get('quality.yml')
-  for (const [name, packagingCommand, keeper, packagedArchs] of [
-    ['linux-package', /^npm run build:linux:ci$/, 'linux-test', ['x64', 'arm64']],
-    ['macos-release-rehearsal', /^npm run test:mac:release-path$/, 'macos-test', ['arm64', 'x64']],
-    ['macos-intel', /^node scripts\/run-macos-free-build\.cjs\b/, 'macos-test', ['arm64', 'x64']],
+  for (const [workflow, name, packagingCommand, keeper, packagedArchs] of [
+    ['quality.yml', 'linux-package', /^npm run build:linux:ci$/, 'linux-test', ['x64', 'arm64']],
+    ['quality.yml', 'macos-release-rehearsal', /^npm run test:mac:release-path$/, 'macos-test', ['arm64', 'x64']],
+    ['quality.yml', 'macos-intel', /^node scripts\/run-macos-free-build\.cjs\b/, 'macos-test', ['arm64', 'x64']],
+    ['test-build.yml', 'windows-installer', /^npx --no-install electron-builder\b/, 'windows-package', ['x64']],
+    ['windows-uninstall-smoke.yml', 'uninstall-cleanup', /^npx --no-install electron-builder\b/, 'windows-package', ['x64']],
+    ['upgrade-smoke.yml', 'windows-package', /^node node_modules\/electron-builder\/cli\.js\b/, 'windows-package', ['x64']],
+    ['upgrade-smoke.yml', 'macos-package', /^node scripts\/run-macos-free-build\.cjs\b/, 'macos-test', ['arm64', 'x64']],
   ]) {
-    const job = quality.jobs[name]
+    const job = workflows.get(workflow).jobs[name]
     const steps = job.steps
     const runners = String(job['runs-on']).includes('matrix.runner')
       ? job.strategy.matrix.include.map((entry) => entry.runner)
@@ -306,6 +310,7 @@ test('the packaging-only jobs read the Electron download the install jobs keep, 
     const keeperJob = quality.jobs[keeper]
     const keeperInstall = installIndex(keeperJob.steps)
     assert.equal(defaultElectronCache(keeperJob['runs-on']), cachePath)
+    assert.equal(restore.uses, keeperJob.steps[keeperInstall - 1].uses, `${workflow}: ${name} must use the same pinned cache action as ${keeper}`)
     assert.equal(restore.with.key, keeperJob.steps[keeperInstall - 1].with.key, `${name}: the key must be the one ${keeper} saves`)
     const held = new Set([runnerArch.get(keeperJob['runs-on']), ...keeperJob.steps.map(zipArch).filter(Boolean)])
     for (const arch of packagedArchs) assert.ok(held.has(arch), `${keeper}'s entry must hold the ${arch} zip ${name} packages`)
