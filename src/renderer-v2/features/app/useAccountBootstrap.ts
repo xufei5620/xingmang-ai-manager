@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type RefObject, type SetStateAction } from 'react'
-import type { AccountSessionState, AppSettingsV2, ProviderId, XingmangApi } from '../../../../electron/ipc-contract'
+import type { AccountSessionState, AppSettingsV2, ProviderId, SavedAccount, XingmangApi } from '../../../../electron/ipc-contract'
 import type { ActiveProviderId } from '../../../../electron/catalog'
 import { useLatestRequest, type LatestRequest } from '../../latest-request'
 import { errorMessage } from '../../business-common'
-import { accountScope, type AccountSiteId } from '../../account-context'
+import { accountOrigin, accountScope, siteIdForOrigin, type AccountSiteId } from '../../account-context'
+import { confirmSwitchedAccountKey, preserveAccountSwitchResult, type AccountSwitchSyncResult } from '../../account-switch-sync'
 import type { AuthMode } from '../auth'
 import { KeyRewriteSkippedError, bootstrapAccountTools, describeAccountBootstrapFailure, describeAccountBootstrapResult, sessionChangeKeepsBootstrap, settleBootstrapToolFailure, skippedNamedProviders, subscriptionSwitchResult, type AccountBootstrapLogLine, type AccountBootstrapMode, type AccountBootstrapProgress, type AccountBootstrapResult } from '../tools/account-bootstrap'
 import { idleOnlineResync, noteBootstrapOutcome, planOnlineResync } from '../tools/online-resync'
@@ -74,10 +75,17 @@ export function useAccountBootstrap(options: AccountBootstrapOptions) {
   const bootstrapRequest = useLatestRequest()
   const bootstrapInFlight = useRef<{ scope: string; promise: Promise<void> } | null>(null)
   const bootstrapAttempts = useRef(new Set<string>())
-  const suppressedRestores = useRef(new Set<string>())
+  const pendingSwitch = useRef<{ fromScope: string; userId: number; origin: string } | null>(null)
+  const suppressedRestore = useRef<string | null>(null)
   const onlineResync = useRef(idleOnlineResync())
   const resumeOnline = useRef<(() => void) | null>(null)
   const [accountBootstrap, setAccountBootstrap] = useState<AccountBootstrapView | null>(null)
+  const [switchKeys, setSwitchKeys] = useState<{ scope: string; result: AccountSwitchSyncResult } | null>(null)
+  const pendingKeys = session.authenticated && switchKeys?.scope === scope ? switchKeys.result : null
+  const expiredKeyTools = [
+    ...(accountBootstrap?.scope === scope ? accountBootstrap.result?.expiryConfirmations ?? [] : []),
+    ...(pendingKeys?.expiryConfirmations?.map((entry) => entry.provider) ?? []),
+  ]
   const accountBootstrapRef = useRef(accountBootstrap)
   accountBootstrapRef.current = accountBootstrap
   const runAccountBootstrap = useCallback(async (userId: number, mode: AccountBootstrapMode = 'restore', force = false, onlyProviders?: readonly ProviderId[], accountSite: AccountSiteId = siteId, quiet = false, confirmExpiredReplacement = false) => {
@@ -89,8 +97,10 @@ export function useAccountBootstrap(options: AccountBootstrapOptions) {
     if (existing) await existing
     bootstrapAttempts.current.add(attemptKey)
     const thisRound = bootstrapRequest.begin()
+    // 单独确认时由密钥页的按钮显示进度。保留上一轮的其他待确认项，成功才收起这一条。
+    const confirming = mode === 'rewrite' && confirmExpiredReplacement && onlyProviders?.length === 1 ? onlyProviders[0] : undefined
     const updateProgress = (progress: AccountBootstrapProgress) => {
-      if (!mounted.current || !thisRound()) return
+      if (confirming || !mounted.current || !thisRound()) return
       setAccountBootstrap({ ...progress, scope: bootstrapScope, ...(quiet ? { quiet } : {}) })
     }
     updateProgress({ phase: 'syncing', label: '正在同步账号专属密钥', percent: 5 })
@@ -105,7 +115,7 @@ export function useAccountBootstrap(options: AccountBootstrapOptions) {
     }
     const promise = (async () => {
       try {
-        const result = await bootstrapAccountTools(native, userId, updateProgress, mode, onlyProviders, undefined, confirmExpiredReplacement)
+        const result = await bootstrapAccountTools(native, userId, updateProgress, mode, onlyProviders, undefined, confirmExpiredReplacement, accountSite)
         outcome.result = result
         // 真往工具配置里写了（或顺手修了 Codex 认不出的老配置），状态栏那份检查结果就说不准了（已知6）。
         // 换了账号也照样算：文件已经改了。
@@ -124,9 +134,13 @@ export function useAccountBootstrap(options: AccountBootstrapOptions) {
           }).catch(() => undefined)
         }
         if (!mounted.current || !thisRound()) return
-        setAccountBootstrap((current) => current && current.scope === bootstrapScope
-          ? { ...current, phase: 'verifying', label: result.failed.length ? '密钥同步完成，部分工具待处理' : '密钥已写入，正在刷新工具状态', percent: 100, result, finishedAt: Date.now() }
-          : current)
+        setAccountBootstrap((current) => {
+          if (!current || current.scope !== bootstrapScope) return current
+          if (confirming) return current.result && result.configured.some((id) => id === confirming)
+            ? { ...current, result: settleBootstrapToolFailure(current.result, confirming) }
+            : current
+          return { ...current, phase: 'verifying', label: result.failed.length ? '密钥同步完成，部分工具待处理' : '密钥已写入，正在刷新工具状态', percent: 100, result, finishedAt: Date.now() }
+        })
         setWorkspaceEntered(true)
         // 只重读配置，不再把整轮环境探测走第二遍：跟着 Key 变的只有配置状态，
         // 已装/版本/桌面端是首屏那遍刚探完的（见 useToolbox.refreshConfig）。
@@ -137,7 +151,7 @@ export function useAccountBootstrap(options: AccountBootstrapOptions) {
       } catch (cause) {
         outcome.error = errorMessage(cause, '账号密钥配置失败')
         logAccountBootstrap(describeAccountBootstrapFailure(mode, outcome.error))
-        if (!mounted.current || !thisRound()) return
+        if (confirming || !mounted.current || !thisRound()) return
         setWorkspaceEntered(true)
         setAccountBootstrap((current) => ({
           ...(current ?? { phase: 'verifying', label: '密钥配置失败', percent: 100, scope: bootstrapScope }),
@@ -150,7 +164,7 @@ export function useAccountBootstrap(options: AccountBootstrapOptions) {
     try { await promise } finally {
       if (bootstrapInFlight.current?.promise === promise) bootstrapInFlight.current = null
     }
-    onlineResync.current = noteBootstrapOutcome(onlineResync.current, bootstrapScope, outcome)
+    if (!confirming && thisRound()) onlineResync.current = noteBootstrapOutcome(onlineResync.current, bootstrapScope, outcome)
     return outcome
   }, [native, settings, toast.show, toolbox.refreshConfig, siteId, noteStartupCheck, templateFillRetry, accountEpoch, bootstrapRequest, mounted, setWorkspaceEntered])
   /**
@@ -166,6 +180,18 @@ export function useAccountBootstrap(options: AccountBootstrapOptions) {
     // 不点名的整轮修复照旧只碰来源确认过的那些，免得顺手改掉别的工具。
     // 「确认更换」（KEY-04）只认点名的那一个工具。
     const confirm = Boolean(options.confirmExpiredReplacement && providers?.length === 1)
+    const provider = providers?.[0]
+    if (confirm && provider && pendingKeys?.expiryConfirmations?.some((item) => item.provider === provider)) {
+      // 这把仍可能指向上一个账号，普通恢复不能接管它。复核原来的勾选，只改点名的这一个。
+      const current = accountEpoch.capture()
+      const result = await confirmSwitchedAccountKey(native, pendingKeys, provider, current)
+      markDiagnosticsStale()
+      if (!current() || !mounted.current) return false
+      preserveAccountSwitchResult(result)
+      setSwitchKeys(result.expiryConfirmations?.length ? { scope, result } : null)
+      await toolbox.refreshConfig().catch(() => undefined)
+      return current()
+    }
     const outcome = await runAccountBootstrap(session.account.userId, providers ? 'rewrite' : 'login', true, providers, siteId, false, confirm)
     if (outcome?.error) throw new Error(outcome.error)
     const failed = outcome?.result?.failed ?? []
@@ -175,7 +201,7 @@ export function useAccountBootstrap(options: AccountBootstrapOptions) {
     const skipped = skippedNamedProviders(outcome?.result, providers)
     if (skipped.length) throw new KeyRewriteSkippedError(skipped)
     return true
-  }, [runAccountBootstrap, session.account, session.authenticated, setAuth, siteId])
+  }, [runAccountBootstrap, session.account, session.authenticated, setAuth, siteId, pendingKeys, accountEpoch, native, mounted, scope, toolbox.refreshConfig])
   /**
    * 订阅开通之后把用得上它的工具换过去。走的是开机恢复那一档：主进程这一轮发现哪家
    * 工具的 Key 换进了订阅分组，就只改写那几家，其余已连好的工具不碰。
@@ -189,7 +215,8 @@ export function useAccountBootstrap(options: AccountBootstrapOptions) {
   useEffect(() => {
     if (boot === 'ready' && !auth && session.authenticated && session.account) {
       const restoredScope = accountScope(session)
-      if (!suppressedRestores.current.delete(restoredScope)) void runAccountBootstrap(session.account.userId, 'restore', false, undefined, siteId, restoredBoot)
+      // 设置重读也会让这个 effect 重跑。换号时只同步用户勾选的工具，不能下次重跑又替他全写一遍。
+      if (suppressedRestore.current !== restoredScope) void runAccountBootstrap(session.account.userId, 'restore', false, undefined, siteId, restoredBoot)
     }
     if (!session.authenticated) {
       bootstrapRequest.invalidate()
@@ -235,35 +262,68 @@ export function useAccountBootstrap(options: AccountBootstrapOptions) {
     if (wasOffline.current && !offline) resumeOnline.current?.()
     wasOffline.current = offline
   }, [offline])
-  /** 会话事件来了：换到的不是在跑那一轮的账号，就让那一轮停下（sessionChangeKeepsBootstrap）。 */
+  /** 主进程可能在 switchSavedAccount 答复前就广播新会话，必须在发请求前登记。 */
+  const beginAccountSwitch = useCallback(({ userId, origin }: SavedAccount) => {
+    const attempt = { fromScope: scope, userId, origin }
+    pendingSwitch.current = attempt
+    return () => { if (pendingSwitch.current === attempt) pendingSwitch.current = null }
+  }, [scope])
+  const finishAccountSwitch = useCallback((result: AccountSwitchSyncResult) => {
+    if (result.configured.length) markDiagnosticsStale()
+    const siteId = siteIdForOrigin(result.origin)
+    if (!mounted.current || !siteId) return
+    const target = accountScope({ siteId, account: { userId: result.userId } as AccountSessionState['account'] })
+    if (suppressedRestore.current === target) {
+      // 广播先到，首页那轮扫描可能已经读了写入前的配置。补读会让旧扫描沿用最新配置。
+      if (result.configured.length) void toolbox.refreshConfig().catch(() => undefined)
+    } else if (pendingSwitch.current?.userId !== result.userId || pendingSwitch.current.origin !== result.origin) {
+      return // 又切了别的账号，不能把之前的确认按钮带过去。
+    }
+    // 广播没来时，随后的 reloadAccount 会触发新账号自己的首页扫描。
+    setSwitchKeys(result.expiryConfirmations?.length ? { scope: target, result } : null)
+  }, [mounted, toolbox.refreshConfig])
+  /** 会话广播和主动重读都先经过这里，再把新账号交给开机恢复的 effect。 */
   const followSessionChange = useCallback((next: AccountSessionState) => {
+    const nextScope = next.authenticated && next.account ? accountScope(next) : null
+    setSwitchKeys((keys) => keys?.scope === nextScope ? keys : null)
+    if (nextScope !== suppressedRestore.current) suppressedRestore.current = null
+    const pending = pendingSwitch.current
+    if (pending && nextScope !== pending.fromScope) {
+      pendingSwitch.current = null
+      if (nextScope && next.account?.userId === pending.userId && accountOrigin(next) === pending.origin) {
+        suppressedRestore.current = nextScope
+        onlineResync.current = idleOnlineResync()
+        setAccountBootstrap(null)
+      }
+    }
     if (!sessionChangeKeepsBootstrap(bootstrapInFlight.current?.scope, next)) {
       bootstrapRequest.invalidate()
       bootstrapInFlight.current = null
     }
   }, [bootstrapRequest])
-  /** 「切换账号」里换了号：在跑的那一轮作废，首页那条进度收起。 */
-  const abandonAccountBootstrap = useCallback(() => {
-    bootstrapRequest.invalidate()
-    bootstrapInFlight.current = null
-    setAccountBootstrap(null)
-  }, [bootstrapRequest])
-  /** 刚登录、刚换号的账号由调用方自己跑一轮，开机恢复那一轮就不再跟着跑一次。 */
+  /** 登录成功由调用方自己跑一轮，开机恢复那一轮就不再跟着跑一次。 */
   const suppressRestore = useCallback((restoredScope: string) => {
-    suppressedRestores.current.add(restoredScope)
+    pendingSwitch.current = null
+    setSwitchKeys(null)
+    suppressedRestore.current = restoredScope
   }, [])
   /**
    * 客户自己把这个工具连好了：上一轮替它写密钥没写成的那一条从首页横幅、引导里收起（settleBootstrapToolFailure）。
    * 还在跑、没有结论的那一轮不动。
    */
   const settleToolKeyFailure = useCallback((provider: ProviderId) => {
+    setSwitchKeys((keys) => {
+      if (!keys?.result.expiryConfirmations?.some((entry) => entry.provider === provider)) return keys
+      const expiryConfirmations = keys.result.expiryConfirmations.filter((entry) => entry.provider !== provider)
+      return expiryConfirmations.length ? { ...keys, result: { ...keys.result, expiryConfirmations } } : null
+    })
     setAccountBootstrap((current) => {
       if (!current?.result) return current
       const result = settleBootstrapToolFailure(current.result, provider)
       return result === current.result ? current : { ...current, result }
     })
   }, [])
-  return { accountBootstrap, accountBootstrapRef, runAccountBootstrap, rewriteAccountKeys, applySubscriptionToTools, followSessionChange, abandonAccountBootstrap, suppressRestore, settleToolKeyFailure }
+  return { accountBootstrap, accountBootstrapRef, runAccountBootstrap, rewriteAccountKeys, applySubscriptionToTools, followSessionChange, beginAccountSwitch, finishAccountSwitch, expiredKeyTools, suppressRestore, settleToolKeyFailure }
 }
 
 export type AccountBootstrap = ReturnType<typeof useAccountBootstrap>

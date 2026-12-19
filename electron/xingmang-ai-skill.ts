@@ -1799,6 +1799,60 @@ async function followXingmangAiSkillRouteInDirectories(options: XingmangAiSkillR
   return rewritten
 }
 
+// 切换账号后用户只勾选了个别工具。完整同步还会安装、登记 MCP、签没选的 Codex 密钥，不能拿它补这一步。
+// 只给已经安装、清过凭据的受管副本回填。没有这个账号的缓存就保持空白，等下次正常登录同步。
+export async function restoreSwitchedImageSkill(options: {
+  userHome: string
+  siteId: 'solov' | 'solov-api'
+  userId: number
+  baseUrl: string
+  clientVersion?: string
+  keyStore: XingmangAiSkillKeyStore
+  matchesWrittenCodex?: (key: string) => boolean
+  current(): boolean
+  assertKeyNotRevoked(userId: number, keyId: number): void
+}): Promise<number> {
+  const { keyStore, siteId, userId, baseUrl } = options
+  const current = () => options.current() && keyStore.getSiteId?.() === siteId
+  if (!current() || relaySiteEndpointIdForBaseUrl(siteId, 'claude', baseUrl) === null) return 0
+  return serializeSkillDirectoryWork(async () => {
+    if (!current()) return 0
+    const installed = skillDirectoriesForConfig(options.userHome).filter((directory) =>
+      isOwnedSkillDirectory(directory) && bundledSkillFileExists(path.join(directory, 'SKILL.md')))
+    if (!installed.length) return 0
+    const cached = await keyStore.readSkillKeys?.(userId)
+    if (!current()) return 0
+    const image = cached?.image
+    let codex = siteId === 'solov' ? cached?.codex : undefined
+    if (siteId === 'solov' && options.matchesWrittenCodex) {
+      const written = (await keyStore.read(userId)).find((entry) => entry.provider === 'codex')
+      if (!current()) return 0
+      if (written && options.matchesWrittenCodex(written.key)) codex = written
+    }
+    const group = image?.group ?? codex?.group
+    if (!group) return 0
+    const content = buildXingmangAiSkillConfig({
+      baseUrl, group, clientVersion: options.clientVersion,
+      ...(image ? { keyId: image.id, keyName: image.name, apiKey: image.key } : {}),
+      ...(codex ? { codexGroup: codex.group, codexKeyId: codex.id, codexKeyName: codex.name, codexApiKey: codex.key } : {}),
+    })
+    let restored = 0
+    for (const directory of installed) {
+      const file = path.join(directory, XINGMANG_AI_CONFIG_FILE)
+      const raw = await readSafeUtf8File(file, '星芒AI Skill 配置', MAX_SKILL_CONFIG_BYTES)
+      if (!raw) continue
+      const previous = parseXingmangAiSkillConfig(JSON.parse(raw))
+      if (previous.apiKey || previous.codexApiKey || previous.unsupported) continue
+      if (!current()) return 0
+      if (codex) options.assertKeyNotRevoked(userId, codex.id)
+      if (image) options.assertKeyNotRevoked(userId, image.id)
+      await writeAtomicSafeUtf8File(file, content, '星芒AI Skill 配置')
+      restored += 1
+    }
+    return restored
+  })
+}
+
 export interface ClearXingmangAiSkillSecretsOptions {
   /** 排到队头真正动文件前再确认一次：切走或退出后若已经登上了新的星芒账号，不顶掉新账号的密钥。 */
   shouldClear?: () => boolean

@@ -11,6 +11,7 @@ import {
   describeImageMcpWarnings,
   describeXingmangAiSkillStaleCopy,
   isXingmangAiSkillSessionChangedError,
+  restoreSwitchedImageSkill,
   syncXingmangAiSkill,
   updateStaleXingmangAiSkillCopies,
   xingmangAiSkillStaleFingerprint,
@@ -53,7 +54,7 @@ export function registerAccountKeyHandlers(ctx: IpcHandlerContext): void {
   const {
     options, registerTrustedHandler, service, accountService, sensitiveClipboard, invalidateAccountKeyCaches,
     keyReplacements, replacementSlot, logManagedCliFailures, automaticProvisioning, explicitProvisioning,
-    confirmedExpiryProvisioning, backupBeforeReset, assertAccountSessionUser, revealAccountKeySecret,
+    backupBeforeReset, assertAccountSessionUser, revealAccountKeySecret,
     noteKeyRevoked, assertKeyNotRevoked,
   } = ctx
   // 撤销前先认出这是不是某个工具在用、又设了上限或到期时间的 Key。读不到就先不撤：
@@ -84,6 +85,7 @@ export function registerAccountKeyHandlers(ctx: IpcHandlerContext): void {
     return { provider: cached.provider, key }
   }
   registerTrustedHandler('account:sync-managed-cli-keys', async () => {
+    ctx.switchedSkillAccount = undefined
     await options.startupQuiet?.whenOver()
     const summary = await syncManagedCliKeySummary(automaticProvisioning, options.managedCliKeys)
     if (!options.xingmangAiSkill) return summary
@@ -153,9 +155,9 @@ export function registerAccountKeyHandlers(ctx: IpcHandlerContext): void {
   })
   registerTrustedHandler('account:configure-managed-clis', (_event, input: unknown) => {
     const parsed = parseManagedCliConfigurationInput(input)
+    const switched = parsed.intent === 'explicit' && (!parsed.mode || parsed.mode === 'merge') ? ctx.switchedSkillAccount : undefined
     const configure = () => configureManagedClis(
-      parsed.confirmExpiredReplacement ? confirmedExpiryProvisioning
-        : parsed.intent === 'explicit' ? explicitProvisioning : automaticProvisioning,
+      parsed.intent === 'explicit' ? explicitProvisioning : automaticProvisioning,
       service,
       parsed.providers,
       parsed.preferredModels,
@@ -164,8 +166,26 @@ export function registerAccountKeyHandlers(ctx: IpcHandlerContext): void {
       parsed.mode,
       parsed.intent,
       parsed.keepKeys,
-    ).then((outcome) => {
+      parsed.confirmExpiredReplacement,
+    ).then(async (outcome) => {
       logManagedCliFailures(outcome)
+      const skill = options.xingmangAiSkill
+      const keyStore = options.managedCliKeys
+      if (switched && skill && keyStore && outcome.configured.includes(parsed.providers[0])) {
+        const current = () => ctx.switchedSkillAccount === switched && ctx.currentBackupAccountId() === switched.identity
+        if (!current()) return outcome
+        try {
+          const restored = await restoreSwitchedImageSkill({
+            siteId: switched.siteId, userId: switched.userId, userHome: skill.userHome, clientVersion: skill.clientVersion,
+            baseUrl: new URL(service.getConfig(false).providers.codex.baseUrl).origin,
+            keyStore, current, assertKeyNotRevoked,
+            matchesWrittenCodex: parsed.providers[0] === 'codex' ? (key) => service.revealApiKey('codex', false) === key : undefined,
+          })
+          if (restored && current()) ctx.switchedSkillAccount = undefined
+        } catch {
+          options.runtimeLog.log('warn', 'account', 'xingmang-ai-skill.restore', '切换账号后未能恢复画图技能，已保留工具的配置。')
+        }
+      }
       return outcome
     })
     // 「立即修复」（repair）也是先备份再动手，跟重置一样。
