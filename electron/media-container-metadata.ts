@@ -18,6 +18,69 @@ const MAXIMUM_BOXES = 10_000
 const MAXIMUM_DURATION_SECONDS = 365 * 24 * 60 * 60
 const MAXIMUM_DIMENSION = 65_535
 
+const MAXIMUM_STREAM_METADATA_BOX_BYTES = 16 * 1024 * 1024
+const MAXIMUM_STREAM_FRAGMENT_SCAN_BYTES = 4 * 1024 * 1024
+const MAXIMUM_STREAM_FRAGMENT_BOX_BYTES = 256 * 1024
+
+interface TopLevelIsoBoxHeader {
+  type: string
+  offset: number
+  headerBytes: number
+  size: number
+}
+
+export function readTopLevelBoxHeader(headerBytes: Buffer, offset: number, totalBytes: number): TopLevelIsoBoxHeader {
+  if (headerBytes.length < 8) throw new Error('媒体容器头不完整')
+  const size32 = headerBytes.readUInt32BE(0)
+  const type = headerBytes.toString('ascii', 4, 8)
+  let headerLength = 8
+  let size = size32
+  if (size32 === 1) {
+    if (headerBytes.length < 16) throw new Error('媒体容器 extended size 不完整')
+    const largeSize = headerBytes.readBigUInt64BE(8)
+    if (largeSize > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error('媒体容器 box 过大')
+    size = Number(largeSize)
+    headerLength = 16
+  } else if (size32 === 0) {
+    size = totalBytes - offset
+  }
+  if (size < headerLength || offset + size > totalBytes) throw new Error('媒体容器 box 边界无效')
+  return { type, offset, headerBytes: headerLength, size }
+}
+
+/** Skip media payloads and read only bounded metadata boxes from an already verified handle. */
+export async function readIsoBmffMetadataBoxes(
+  totalBytes: number,
+  read: (offset: number, length: number) => Promise<Buffer>,
+  onSegment?: (segment: Buffer) => void,
+): Promise<{ ftyp: Buffer; moov: Buffer } | null> {
+  let offset = 0
+  let ftyp: Buffer | undefined
+  let moov: Buffer | undefined
+  let segmentBytes = 0
+  for (let count = 0; offset + 8 <= totalBytes && count < MAXIMUM_BOXES; count++) {
+    const header = await read(offset, Math.min(16, totalBytes - offset))
+    let box: TopLevelIsoBoxHeader
+    try {
+      box = readTopLevelBoxHeader(header, offset, totalBytes)
+    } catch {
+      // Broken container metadata is optional. A file read failure must still reach the caller.
+      return null
+    }
+    if (box.type === 'ftyp' && !ftyp && box.size <= 64 * 1024) {
+      ftyp = await read(offset, box.size)
+    } else if (box.type === 'moov' && !moov && box.size <= MAXIMUM_STREAM_METADATA_BOX_BYTES) {
+      moov = await read(offset, box.size)
+    } else if (box.type === 'sidx' && onSegment && box.size <= MAXIMUM_STREAM_FRAGMENT_BOX_BYTES
+      && segmentBytes + box.size <= MAXIMUM_STREAM_FRAGMENT_SCAN_BYTES) {
+      onSegment(await read(offset, box.size))
+      segmentBytes += box.size
+    }
+    offset += box.size
+  }
+  return ftyp && moov ? { ftyp, moov } : null
+}
+
 function boxes(bytes: Buffer, start: number, end: number, budget: { count: number }): IsoBox[] {
   const result: IsoBox[] = []
   let offset = start
@@ -151,23 +214,26 @@ export function inspectIsoBmffMediaMetadata(bytes: Buffer): IsoBmffMediaMetadata
   }
 }
 
-export function inspectWaveDurationSeconds(bytes: Buffer): number | undefined {
+/** A prefix suffices when it contains all chunk headers. Never count data beyond the verified file. */
+export function inspectWaveDurationSeconds(bytes: Buffer, totalBytes = bytes.length): number | undefined {
   if (bytes.length < 12 || bytes.toString('ascii', 0, 4) !== 'RIFF' || bytes.toString('ascii', 8, 12) !== 'WAVE') {
     return undefined
   }
   const riffEnd = bytes.readUInt32LE(4) + 8
-  if (riffEnd < 12 || riffEnd > bytes.length) return undefined
+  if (riffEnd < 12 || riffEnd > totalBytes) return undefined
   let sampleRate: number | undefined
   let blockAlign: number | undefined
   let dataBytes: number | undefined
   let offset = 12
   while (offset + 8 <= riffEnd) {
+    if (offset + 8 > bytes.length) return undefined
     const type = bytes.toString('ascii', offset, offset + 4)
     const size = bytes.readUInt32LE(offset + 4)
     const payloadStart = offset + 8
     const payloadEnd = payloadStart + size
     if (payloadEnd > riffEnd) return undefined
     if (type === 'fmt ' && size >= 16) {
+      if (payloadStart + 16 > bytes.length) return undefined
       const format = bytes.readUInt16LE(payloadStart)
       if (![1, 3, 0xfffe].includes(format)) return undefined
       sampleRate = bytes.readUInt32LE(payloadStart + 4)

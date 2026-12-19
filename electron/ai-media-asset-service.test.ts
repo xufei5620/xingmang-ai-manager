@@ -31,6 +31,35 @@ function emptyVideos() {
 }
 
 describe('createAiMediaAssetService', () => {
+  it('uses verified metadata for listing and tagging audio and video, and fetches bytes only on request', async () => {
+    const videoId = 'v'.repeat(43)
+    const audioId = 'a'.repeat(43)
+    function store(kind: 'video' | 'audio', assetId: string, fileName: string) {
+      const asset = { assetId, localUrl: `xingmang-asset://${kind}/${assetId}`, fileName, mimeType: kind === 'audio' ? 'audio/wav' : 'video/mp4', durationSeconds: 42 }
+      return {
+        listOwnedIndex: async () => [indexEntry(assetId, fileName, '2026-08-14T00:00:00.000Z', kind)],
+        readOwned: vi.fn(async () => ({ asset, bytes: Buffer.from('media') })),
+        readOwnedMetadata: vi.fn(async () => asset),
+      }
+    }
+    const videos = store('video', videoId, 'movie.mp4')
+    const audios = store('audio', audioId, 'sound.wav')
+    const images = { listOwnedIndex: async () => [], readOwned: async () => { throw new Error(missingAiAssetMessages.image) } }
+    const metadata = metadataStore({ setSource: vi.fn(async (_userId, assetId, source) => ({ assetId, source })) })
+    const service = createAiMediaAssetService({ images: images as never, videos: videos as never, audios: audios as never, metadata, trashItem })
+    expect((await service.listOwnedPage(7)).items).toMatchObject([{ durationSeconds: 42 }, { durationSeconds: 42 }])
+    for (const [id, files] of [[videoId, videos], [audioId, audios]] as const) {
+      await service.setSource(7, id, 'imported')
+      expect(files.readOwnedMetadata).toHaveBeenCalledTimes(2)
+      expect(files.readOwned).not.toHaveBeenCalled()
+      await expect(service.readOwned(7, id)).resolves.toMatchObject({ bytes: Buffer.from('media') })
+      expect(files.readOwned).toHaveBeenCalledExactlyOnceWith(7, id)
+    }
+    videos.readOwnedMetadata.mockRejectedValueOnce(new Error('文件损坏'))
+    await expect(service.readOwnedDetail(7, videoId)).rejects.toThrow('AI 素材不存在或无权访问')
+    expect(videos.readOwned).toHaveBeenCalledTimes(1)
+  })
+
   it('combines images, videos and audio while preserving media filters and ownership resolution', async () => {
     const imageId = 'a'.repeat(43)
     const videoId = 'b'.repeat(43)

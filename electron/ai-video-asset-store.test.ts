@@ -101,6 +101,24 @@ describe('AiVideoAssetStore', () => {
     ])
   })
 
+  it('reads metadata from a trailing moov without loading the video and checks ownership', async () => {
+    const outputRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-video-metadata-'))
+    roots.push(outputRoot)
+    const store = new AiVideoAssetStore({ outputRoot })
+    const asset = await store.storeMp4(7, mp4TailMoov(2 * 1024 * 1024), { taskId: 'video_metadata' })
+    const expected = (await store.readOwned(7, asset.assetId)).asset
+    const originalOpen = fs.promises.open
+    const wholeRead = vi.fn()
+    vi.spyOn(fs.promises, 'open').mockImplementation(async (...args) => {
+      const handle = await originalOpen(...args)
+      vi.spyOn(handle, 'readFile').mockImplementation(wholeRead)
+      return handle
+    })
+    await expect(store.readOwnedMetadata(7, asset.assetId)).resolves.toEqual(expected)
+    expect(wholeRead).not.toHaveBeenCalled()
+    await expect(store.readOwnedMetadata(8, asset.assetId)).rejects.toThrow('该视频已不在本机')
+  })
+
   it('reads only the asked-for range of an owned video, under the same checks as a whole read', async () => {
     const outputRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-video-range-'))
     roots.push(outputRoot)

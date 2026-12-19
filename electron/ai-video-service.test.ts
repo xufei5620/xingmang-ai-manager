@@ -1,7 +1,9 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { createHash } from 'node:crypto'
+import { AiVideoAssetStore } from './ai-video-asset-store'
 import { awakeVideoPollSpan, createAiVideoService, delayVideoPoll, isAllowedVideoDownloadAddress, videoUploadAllowanceMs, type AiVideoAfterStopOutcome, type AiVideoGenerationInput } from './ai-video-service'
 import { aiVideoDiskFullMessage, aiVideoUnconfirmedSubmissionMessage } from './ai-video-submission'
 import { networkFailureMessages } from './network-failure'
@@ -391,6 +393,157 @@ describe('createAiVideoService', () => {
     expect(contentCall?.[1]?.headers).toMatchObject({ Authorization: 'Bearer sk-secret-never-return' })
     expect(storageCall?.[1]?.headers).not.toHaveProperty('Authorization')
     expect(assets.storeMp4).toHaveBeenCalled()
+  })
+
+  describe('streamed video downloads', () => {
+    const request = { requestId: 'video-stream', group: '生图分组', model: 'grok-imagine-video', prompt: '海浪', seconds: '5' as const }
+    const signedUrl = 'https://storage.example.com/videos/stream.mp4?sig=test'
+    const roots: string[] = []
+    afterEach(() => {
+      for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true })
+    })
+
+    function streamingSetup(
+      response: (signed: boolean) => Response,
+      descriptor: Record<string, unknown> = {},
+      beforeWrite?: () => Promise<void>,
+    ) {
+      const outputRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-streamed-download-'))
+      roots.push(outputRoot)
+      const store = new AiVideoAssetStore({ outputRoot })
+      const fetchImpl = vi.fn(async (input: URL | RequestInfo, init?: RequestInit) => {
+        if (init?.method === 'POST') return jsonResponse({ id: 'video_stream', status: 'queued' })
+        const url = String(input)
+        if (url === signedUrl || url.endsWith('/content')) return response(url === signedUrl)
+        return jsonResponse({ id: 'video_stream', status: 'completed', ...descriptor })
+      }) as unknown as typeof fetch
+      const fixture = setup(fetchImpl)
+      const writes: number[] = []
+      const beginMp4 = vi.fn(async (userId: number, metadata: { taskId: string }) => {
+        const session = await store.beginComposedWrite(userId)
+        return {
+          ...session,
+          async writeChunk(position: number, chunk: Uint8Array) {
+            writes.push(chunk.byteLength)
+            await beforeWrite?.()
+            return session.writeChunk(position, chunk)
+          },
+          async finish() { return { ...await session.finish(), taskId: metadata.taskId } },
+        }
+      })
+      Object.assign(fixture.assets, { beginMp4 })
+      const files = () => fs.readdirSync(outputRoot, { recursive: true, encoding: 'utf8' }).filter((file) => /\.(tmp|mp4)$/.test(file))
+      return { ...fixture, store, fetchImpl, writes, beginMp4, files }
+    }
+
+    it('restarts a bad signed transfer with a fresh file, hashes each chunk and splits large chunks', async () => {
+      const bytes = Buffer.concat([Buffer.from([0, 0, 0, 24]), Buffer.from('ftypisom'), Buffer.alloc(4 * 1024 * 1024 + 128)])
+      const sha256 = createHash('sha256').update(bytes).digest('hex')
+      const fixture = streamingSetup((signed) => {
+        const body = Buffer.from(bytes)
+        if (signed) body[body.length - 1] = 1
+        return new Response(body, { headers: { 'Content-Type': 'video/mp4' } })
+      }, { url: signedUrl, content_type: 'video/mp4', size_bytes: bytes.length, sha256 })
+      const result = await fixture.service.generate(41, request)
+      expect(fixture.beginMp4).toHaveBeenCalledTimes(2)
+      expect(fixture.beginMp4).toHaveBeenCalledWith(7, { taskId: 'video_stream', prompt: request.prompt })
+      expect(fixture.assets.storeMp4).not.toHaveBeenCalled()
+      expect(fixture.writes).toEqual([4 * 1024 * 1024, 140, 4 * 1024 * 1024, 140])
+      expect((await fixture.store.readOwned(7, result.assetId)).bytes.equals(bytes)).toBe(true)
+      expect(fixture.files()).toHaveLength(1)
+      expect(fixture.tasks.finish).toHaveBeenCalledOnce()
+      const calls = vi.mocked(fixture.fetchImpl).mock.calls
+      expect(calls.find(([input]) => String(input) === signedUrl)?.[1]?.headers).not.toHaveProperty('Authorization')
+      expect(calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1)
+    })
+
+    it.each([
+      ['missing body', () => new Response(null), {}, '视频文件没有内容'],
+      ['empty body', () => new Response(new Uint8Array(0)), {}, '视频文件为空'],
+      ['oversized body', () => new Response(Buffer.from('abc'), { headers: { 'Content-Length': String(512 * 1024 * 1024 + 1) } }), {}, '视频文件超过安全上限'],
+      ['invalid MP4', () => new Response(Buffer.from('not mp4')), {}, '视频内容无效'],
+      ['wrong size', mp4Response, { size_bytes: 1 }, '视频文件大小校验失败'],
+      ['wrong hash', mp4Response, { sha256: 'f'.repeat(64) }, '视频文件完整性校验失败'],
+      ['wrong type', mp4Response, { content_type: 'application/octet-stream' }, '视频下载响应类型与任务不匹配'],
+    ] as const)('keeps the task and removes any partial file on %s', async (_label, response, descriptor, message) => {
+      const fixture = streamingSetup(response, descriptor)
+      await expect(fixture.service.generate(41, request)).rejects.toThrow(message)
+      await fixture.service.whenIdle()
+      expect(fixture.files()).toEqual([])
+      expect(fixture.tasks.finish).not.toHaveBeenCalled()
+      expect(fixture.tasks.remove).not.toHaveBeenCalled()
+    })
+
+    it('does not redownload from the relay on a local write failure and preserves D38', async () => {
+      const fixture = streamingSetup(mp4Response, { url: signedUrl }, async () => {
+        throw Object.assign(new Error('ENOSPC'), { code: 'ENOSPC' })
+      })
+      await expect(fixture.service.generate(41, request)).rejects.toThrow(aiVideoDiskFullMessage)
+      expect(fixture.files()).toEqual([])
+      expect(fixture.tasks.finish).not.toHaveBeenCalled()
+      expect(vi.mocked(fixture.fetchImpl).mock.calls.some(([input]) => String(input).endsWith('/content'))).toBe(false)
+    })
+
+    it('does not count disk backpressure against network inactivity', async () => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      try {
+        const fixture = streamingSetup(mp4Response, {}, async () => { await vi.advanceTimersByTimeAsync(61_000) })
+        await expect(fixture.service.generate(41, request)).resolves.toMatchObject({ taskId: 'video_stream' })
+        expect(fixture.files()).toHaveLength(1)
+        expect(fixture.tasks.finish).toHaveBeenCalledOnce()
+        expect(vi.getTimerCount()).toBe(0)
+      } finally { vi.useRealTimers() }
+    })
+
+    it('removes the temporary file if the transport fails after a partial write', async () => {
+      let first = true
+      const fixture = streamingSetup(() => new Response(new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (!first) throw new Error('connection closed')
+          first = false
+          controller.enqueue(Buffer.alloc(24))
+        },
+      }, { highWaterMark: 0 })))
+      await expect(fixture.service.generate(41, request)).rejects.toThrow('connection closed')
+      expect(fixture.writes).toEqual([24])
+      expect(fixture.files()).toEqual([])
+      expect(fixture.tasks.finish).not.toHaveBeenCalled()
+    })
+
+    it('waits for the last in-flight write before cleaning up a canceled transfer', async () => {
+      let release!: () => void
+      const gate = new Promise<void>((resolve) => { release = resolve })
+      const fixture = streamingSetup(mp4Response, {}, () => gate)
+      const generating = fixture.service.generate(41, request)
+      await vi.waitFor(() => expect(fixture.writes.length).toBe(1))
+      fixture.service.cancelAll()
+      try {
+        await expect(generating).rejects.toThrow()
+        const idle = fixture.service.whenIdle().then(() => 'idle')
+        expect(await Promise.race([idle, new Promise<string>((resolve) => setImmediate(() => resolve('writing')))])).toBe('writing')
+      } finally {
+        release()
+        await fixture.service.whenIdle()
+      }
+      expect(fixture.files()).toEqual([])
+      expect(fixture.tasks.finish).not.toHaveBeenCalled()
+    })
+
+    it('cleans up a stalled response on cancellation before the service reports idle', async () => {
+      const cancel = vi.fn()
+      const fixture = streamingSetup(() => stalledBodyResponse('video/mp4', cancel))
+      const generating = fixture.service.generate(41, request)
+      try {
+        await vi.waitFor(() => expect(fixture.writes).toEqual([4]))
+      } finally {
+        fixture.service.cancelAll()
+        await expect(generating).rejects.toThrow()
+        await fixture.service.whenIdle()
+      }
+      expect(cancel).toHaveBeenCalledOnce()
+      expect(fixture.files()).toEqual([])
+      expect(fixture.tasks.finish).not.toHaveBeenCalled()
+    })
   })
 
   it('checks the completed download size and sha256 metadata', async () => {
@@ -1430,6 +1583,111 @@ describe('createAiVideoService', () => {
     await service.whenIdle()
     expect(outcomes).toEqual([{ taskId: 'video_then_switch', error: expect.any(String) }])
     expect(assets.storeMp4).not.toHaveBeenCalled()
+    expect(tasks.remove).not.toHaveBeenCalled()
+    expect(service.hasActiveRequests()).toBe(false)
+  })
+
+  function recoveryTasks(count: number): StoredAiVideoTask[] {
+    return Array.from({ length: count }, (_, index) => ({
+      version: AI_VIDEO_TASK_VERSION, userId: 7, taskId: `video_restore_${index}`, group: '生图分组', model: 'grok-imagine-video',
+      requestId: `request-${index}`, createdAt: '2026-08-14T00:00:00.000Z',
+    }))
+  }
+
+  it('limits recovery to two concurrent transfers and returns successful tasks in their original order', async () => {
+    const pending = recoveryTasks(5)
+    let active = 0
+    let peak = 0
+    const fetchImpl = vi.fn(async (input: URL | RequestInfo) => {
+      active++
+      peak = Math.max(peak, active)
+      try {
+        await new Promise<void>((resolve) => setImmediate(resolve))
+        const url = String(input)
+        if (url.endsWith('/content')) return mp4Response()
+        const id = url.split('/').at(-1)
+        return jsonResponse({ id, status: id === pending[1].taskId ? 'failed' : 'completed' })
+      } finally { active-- }
+    }) as unknown as typeof fetch
+    const { service, tasks } = setup(fetchImpl, { pending })
+    const results = await service.resumeUser(7)
+    expect(results.map((asset) => asset.taskId)).toEqual(pending.filter((_, index) => index !== 1).map((task) => task.taskId))
+    expect(peak).toBe(2)
+    expect(tasks.finish).toHaveBeenCalledTimes(4)
+    expect(service.hasActiveRequests()).toBe(false)
+  })
+
+  it('cancels queued recovery work before it can contact the relay and keeps all unfinished records', async () => {
+    const pending = recoveryTasks(5)
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const fetchImpl = vi.fn(async (input: URL | RequestInfo) => {
+      await gate
+      return jsonResponse({ id: String(input).split('/').at(-1), status: 'completed' })
+    }) as unknown as typeof fetch
+    const { service, tasks, assets } = setup(fetchImpl, { pending })
+    const recovery = service.resumeUser(7)
+    await vi.waitFor(() => expect(vi.mocked(fetchImpl).mock.calls.length).toBeGreaterThanOrEqual(2))
+    expect(service.cancelUser(7)).toBe(pending.length)
+    release()
+    await expect(recovery).resolves.toEqual([])
+    await service.whenIdle()
+    expect(fetchImpl).toHaveBeenCalledTimes(2)
+    expect(assets.storeMp4).not.toHaveBeenCalled()
+    expect(tasks.remove).not.toHaveBeenCalled()
+    expect(service.hasActiveRequests()).toBe(false)
+  })
+
+  it('lets a ready clip pass two other tasks that are waiting for a later poll', async () => {
+    const pending = recoveryTasks(3)
+    const fetchImpl = vi.fn(async (input: URL | RequestInfo) => {
+      const url = String(input)
+      if (url.endsWith('/content')) return mp4Response()
+      const id = url.split('/').at(-1)
+      return jsonResponse({ id, status: id === pending[2].taskId ? 'completed' : 'processing' })
+    }) as unknown as typeof fetch
+    const { service, tasks } = setup(fetchImpl, { pending })
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const recovery = service.resumeUser(7)
+    try {
+      // Let all immediately available I/O finish without advancing the first two poll timers.
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      expect(tasks.finish).toHaveBeenCalledWith(pending[2], expect.anything())
+    } finally {
+      service.cancelAll()
+      vi.useRealTimers()
+      await recovery
+    }
+  })
+
+  it('stops a recovery batch even when a pending credential lookup ignores cancellation', async () => {
+    const { service, credentials } = setup(vi.fn(), { pending: recoveryTasks(4) })
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const original = credentials.resolveCredential.getMockImplementation()!
+    credentials.resolveCredential.mockImplementation(async (group) => {
+      await gate
+      return original(group)
+    })
+    const recovery = service.resumeUser(7)
+    await vi.waitFor(() => expect(credentials.resolveCredential).toHaveBeenCalledTimes(2))
+    service.cancelAll()
+    try {
+      await expect(Promise.race([recovery, new Promise<null>((resolve) => setImmediate(() => resolve(null)))])).resolves.toEqual([])
+    } finally {
+      release()
+      await service.whenIdle()
+    }
+  })
+
+  it('does not start recovery if the account changed while reading the task list', async () => {
+    const fetchImpl = vi.fn(async () => jsonResponse({ id: 'video_restore_0', status: 'failed' })) as unknown as typeof fetch
+    const { service, credentials, tasks } = setup(fetchImpl, { pending: recoveryTasks(1) })
+    const recovery = service.resumeUser(7)
+    service.cancelAll()
+    await expect(recovery).resolves.toEqual([])
+    expect(credentials.resolveCredential).not.toHaveBeenCalled()
+    expect(fetchImpl).not.toHaveBeenCalled()
     expect(tasks.remove).not.toHaveBeenCalled()
     expect(service.hasActiveRequests()).toBe(false)
   })

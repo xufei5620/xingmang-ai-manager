@@ -81,6 +81,31 @@ describe('CanvasProjectAssetManager', () => {
     await expect(manager.resolveOwnedFilePath(7, 'z'.repeat(43), 'image')).rejects.toThrow('不存在或无权访问')
   })
 
+  it('publishes streamed clips in the selected project and never announces an abandoned stream', async () => {
+    const projects = new CanvasProjectStore(temporaryRoot('xingmang-stream-projects-'))
+    const project = (await projects.create(7, '项目', temporaryRoot('xingmang-stream-workspace-'))).project
+    const global = context(temporaryRoot('xingmang-stream-global-'))
+    const onAssetChanged = vi.fn()
+    const manager = new CanvasProjectAssetManager({ projects, global, create: context, onAssetChanged })
+    const metadata = { projectId: project.id, taskId: 'video_stream', prompt: '海边日落' }
+    await expect(manager.beginMp4(7, { taskId: 'video_stream' })).rejects.toThrow('画布项目尚未选择')
+    const discarded = await manager.beginMp4(7, metadata)
+    await discarded.writeChunk(0, mp4())
+    await discarded.abort()
+    expect(onAssetChanged).not.toHaveBeenCalled()
+    const session = await manager.beginMp4(7, metadata)
+    await session.writeChunk(0, mp4())
+    expect(onAssetChanged).not.toHaveBeenCalled()
+    const asset = await session.finish()
+    expect(asset.taskId).toBe(metadata.taskId)
+    expect(onAssetChanged).toHaveBeenCalledExactlyOnceWith({ mediaType: 'video', reason: 'created', assetId: asset.assetId })
+    const holder = await manager.holderOf(7, 'video', asset.assetId)
+    expect(holder).not.toBe(global)
+    await expect(holder.videos.readOwned(7, asset.assetId)).resolves.toMatchObject({ bytes: mp4() })
+    expect((await holder.metadata.getAll(7))[asset.assetId]).toMatchObject({ source: 'generated', prompt: '海边日落' })
+    expect((await holder.videos.listOwnedIndex(7)).map((item) => item.assetId)).toEqual([asset.assetId])
+  })
+
   it('finds the copy in a duplicated project once the remembered original is gone', async () => {
     // O14: a copied project keeps its assets' ids, so the place remembered for
     // the original must not hide the copy once the original's files move.

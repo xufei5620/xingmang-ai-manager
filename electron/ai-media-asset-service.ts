@@ -241,10 +241,19 @@ function tagFacets(rows: readonly AiMediaAssetRow[]): AiMediaAssetFacets['tags']
     .slice(0, MAXIMUM_TAG_FACETS)
 }
 
+/** An older or embedded store can still provide the same verified description with its whole-file reader. */
+async function describeOwned<T>(store: {
+  readOwned(userId: number, assetId: string): Promise<{ asset: T }>
+  readOwnedMetadata?(userId: number, assetId: string): Promise<T>
+}, userId: number, assetId: string): Promise<T> {
+  if (store.readOwnedMetadata) return store.readOwnedMetadata(userId, assetId)
+  return (await store.readOwned(userId, assetId)).asset
+}
+
 export function createAiMediaAssetService(options: {
   images: Pick<AiAssetStore, 'readOwned' | 'listOwnedIndex' | 'copy' | 'saveAs' | 'contextMenu' | 'resolveOwnedFilePath' | 'forgetOwned'>
-  videos: Pick<AiVideoAssetStore, 'readOwned' | 'listOwnedIndex' | 'saveAs' | 'contextMenu' | 'resolveOwnedFilePath'>
-  audios?: Pick<AiAudioAssetStore, 'readOwned' | 'listOwnedIndex' | 'saveAs' | 'contextMenu' | 'resolveOwnedFilePath'>
+  videos: Pick<AiVideoAssetStore, 'readOwned' | 'listOwnedIndex' | 'saveAs' | 'contextMenu' | 'resolveOwnedFilePath'> & Partial<Pick<AiVideoAssetStore, 'readOwnedMetadata'>>
+  audios?: Pick<AiAudioAssetStore, 'readOwned' | 'listOwnedIndex' | 'saveAs' | 'contextMenu' | 'resolveOwnedFilePath'> & Partial<Pick<AiAudioAssetStore, 'readOwnedMetadata'>>
   metadata: Pick<AiAssetMetadataStore, 'getAll' | 'rename' | 'updatePreferences' | 'markUsed' | 'setSource' | 'softDelete' | 'restore' | 'forget'>
   /**
    * Hands the file to the OS recycle bin. Injected so tests never delete
@@ -284,15 +293,15 @@ export function createAiMediaAssetService(options: {
     return hinted ? [hinted, ...SEARCH_ORDER.filter((kind) => kind !== hinted)] : [...SEARCH_ORDER]
   }
 
-  async function readAnyKind(userId: number, assetId: string): Promise<{ kind: AiMediaAssetKind; owned: AiMediaOwnedRead }> {
+  async function readAnyKind<T>(userId: number, assetId: string, read: (kind: AiMediaAssetKind) => Promise<T>): Promise<T> {
     const hinted = kindHints.get(kindHintKey(userId, assetId))
     const failures: unknown[] = []
     for (const kind of searchOrder(hinted)) {
       if (kind === 'audio' && !options.audios) continue
       try {
-        const owned = await readOfKind(userId, assetId, kind)
+        const result = await read(kind)
         rememberKind(userId, assetId, kind)
-        return { kind, owned }
+        return result
       } catch (error) {
         failures.push(error)
       }
@@ -309,7 +318,7 @@ export function createAiMediaAssetService(options: {
 
   async function readOwned(userId: number, assetId: string, kind?: AiMediaAssetKind): Promise<AiMediaOwnedRead> {
     if (kind) return readOfKind(userId, assetId, kind)
-    return (await readAnyKind(userId, assetId)).owned
+    return readAnyKind(userId, assetId, (mediaType) => readOfKind(userId, assetId, mediaType))
   }
 
   function libraryRow(entry: AiAssetIndexEntry, logical: AiAssetLogicalMetadata | undefined): AiMediaAssetRow {
@@ -494,10 +503,10 @@ export function createAiMediaAssetService(options: {
           const { asset } = await options.images.readOwned(userId, row.entry.assetId)
           items.push({ ...asset, createdAt: row.entry.createdAt, mediaType: 'image', thumbnailUrl: assetThumbnailUrl(row.entry.assetId, 'image'), ...organization })
         } else if (row.entry.mediaType === 'video') {
-          const { asset } = await options.videos.readOwned(userId, row.entry.assetId)
+          const asset = await describeOwned(options.videos, userId, row.entry.assetId)
           items.push({ ...asset, createdAt: row.entry.createdAt, mediaType: 'video', thumbnailUrl: assetThumbnailUrl(row.entry.assetId, 'video'), ...organization })
         } else if (options.audios) {
-          const { asset } = await options.audios.readOwned(userId, row.entry.assetId)
+          const asset = await describeOwned(options.audios, userId, row.entry.assetId)
           items.push({ ...asset, createdAt: row.entry.createdAt, mediaType: 'audio', thumbnailUrl: asset.localUrl, ...organization })
         }
       } catch {
@@ -508,7 +517,12 @@ export function createAiMediaAssetService(options: {
   }
 
   async function assetKind(userId: number, assetId: string): Promise<AiMediaAssetKind> {
-    return (await readAnyKind(userId, assetId)).kind
+    return readAnyKind(userId, assetId, async (kind) => {
+      if (kind === 'video') await describeOwned(options.videos, userId, assetId)
+      else if (kind === 'audio' && options.audios) await describeOwned(options.audios, userId, assetId)
+      else await readOfKind(userId, assetId, kind)
+      return kind
+    })
   }
 
   async function copy(userId: number, assetId: string, authorize?: () => void | Promise<void>): Promise<void> {
@@ -541,14 +555,14 @@ export function createAiMediaAssetService(options: {
   }
 
   async function rename(userId: number, assetId: string, displayName: string) {
-    const { kind } = await readAnyKind(userId, assetId)
+    const kind = await assetKind(userId, assetId)
     const renamed = await options.metadata.rename(userId, assetId, displayName)
     emitChanged({ mediaType: kind, reason: 'updated', assetId: renamed.assetId })
     return { assetId: renamed.assetId, displayName: renamed.displayName }
   }
 
   async function updateMetadata(userId: number, assetId: string, input: { favorite?: boolean; tags?: string[] }) {
-    const { kind } = await readAnyKind(userId, assetId)
+    const kind = await assetKind(userId, assetId)
     const updated = await options.metadata.updatePreferences(userId, assetId, input)
     emitChanged({ mediaType: kind, reason: 'updated', assetId: updated.assetId })
     return {
@@ -560,7 +574,7 @@ export function createAiMediaAssetService(options: {
   }
 
   async function markUsed(userId: number, assetId: string) {
-    await readOwned(userId, assetId)
+    await assetKind(userId, assetId)
     const updated = await options.metadata.markUsed(userId, assetId)
     return { assetId: updated.assetId, lastUsedAt: updated.lastUsedAt as string }
   }
@@ -572,7 +586,7 @@ export function createAiMediaAssetService(options: {
     prompt?: string,
     changeOptions?: { notify?: boolean },
   ) {
-    const { kind } = await readAnyKind(userId, assetId)
+    const kind = await assetKind(userId, assetId)
     const updated = await options.metadata.setSource(userId, assetId, source, prompt)
     if (changeOptions?.notify !== false) {
       emitChanged({ mediaType: kind, reason: source === 'imported' ? 'imported' : 'created', assetId: updated.assetId })
@@ -585,14 +599,14 @@ export function createAiMediaAssetService(options: {
    * file, so this is cheap to undo and cannot lose bytes.
    */
   async function softDelete(userId: number, assetId: string) {
-    const { kind } = await readAnyKind(userId, assetId)
+    const kind = await assetKind(userId, assetId)
     const deleted = await options.metadata.softDelete(userId, assetId)
     emitChanged({ mediaType: kind, reason: 'deleted', assetId: deleted.assetId })
     return { assetId: deleted.assetId, deletedAt: deleted.deletedAt as string }
   }
 
   async function restore(userId: number, assetId: string, changeOptions?: { notify?: boolean }) {
-    const { kind } = await readAnyKind(userId, assetId)
+    const kind = await assetKind(userId, assetId)
     const restored = await options.metadata.restore(userId, assetId)
     if (changeOptions?.notify !== false) {
       emitChanged({ mediaType: kind, reason: 'restored', assetId: restored.assetId })

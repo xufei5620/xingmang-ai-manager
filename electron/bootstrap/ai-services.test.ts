@@ -5,6 +5,7 @@ import ts from 'typescript'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { app } from 'electron'
 import { AiAssetStore } from '../ai-asset-store'
+import { AiVideoAssetStore } from '../ai-video-asset-store'
 import { aiOutputFolderName } from '../ai-output-location'
 import type { RuntimeLogStore } from '../runtime-log'
 import { createGlobalVideoAssetWriter, createRealmBusinesses, type RealmBusinessesOptions } from './ai-services'
@@ -99,6 +100,29 @@ describe('realm businesses', () => {
     const { ensureBusiness } = create()
     const solov = ensureBusiness('solov')
     expect(solov.chatVideoService).not.toBe(solov.videoService)
+  })
+
+  it('publishes a streamed main-window clip only after a successful finish and keeps its source', async () => {
+    const outputRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-global-video-stream-'))
+    directories.push(outputRoot)
+    const videos = new AiVideoAssetStore({ outputRoot })
+    const setSource = vi.fn(async () => { throw new Error('磁盘满了') })
+    const onChanged = vi.fn()
+    const log = { log: vi.fn() }
+    const writer = createGlobalVideoAssetWriter({
+      images: {} as never, videos, references: {} as never, media: { setSource }, log, onChanged,
+    })
+    const session = await writer.beginMp4!(7, { taskId: 'video_global', prompt: '雨夜的猫' })
+    const bytes = Buffer.concat([Buffer.from([0, 0, 0, 24]), Buffer.from('ftypisom'), Buffer.alloc(16)])
+    await session.writeChunk(0, bytes)
+    expect(onChanged).not.toHaveBeenCalled()
+    expect(setSource).not.toHaveBeenCalled()
+    const stored = await session.finish()
+    expect(stored.taskId).toBe('video_global')
+    await expect(videos.readOwned(7, stored.assetId)).resolves.toMatchObject({ bytes })
+    expect(setSource).toHaveBeenCalledWith(7, stored.assetId, 'generated', '雨夜的猫', { notify: false })
+    expect(onChanged).toHaveBeenCalledExactlyOnceWith({ mediaType: 'video', reason: 'created', assetId: stored.assetId })
+    expect(log.log).toHaveBeenCalledWith('warn', 'ai-chat', 'asset.source.persist.failed', expect.any(String), expect.anything())
   })
 
   it('stores main-window clips in the global library and keeps a clip whose source note fails', async () => {
