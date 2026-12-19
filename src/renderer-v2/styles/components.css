@@ -346,7 +346,7 @@
 .xm-notice-actions { margin-top: 8px; display: flex; flex-wrap: wrap; gap: 8px; }
 .xm-progress { min-width: 80px; }
 .xm-progress-track { height: 5px; background: var(--line); border-radius: 99px; overflow: hidden; }
-.xm-progress-bar { height: 100%; border-radius: 99px; background: currentColor; transition: width var(--duration-progress); }
+.xm-progress-bar { width: 100%; height: 100%; border-radius: 99px; background: currentColor; transform-origin: left center; transition: transform var(--duration-progress); }
 .xm-progress-bar.xm-tone-accent { background: var(--fill); }
 .xm-progress > span { display: block; font-size: var(--font-small); margin-top: 4px; color: var(--text-2); }
 /* v4：轻提示在右下角，压在状态栏上面一点，最新的在最下面；走原生 popover="manual" 进入 Top Layer，弹窗打开时也不被遮罩压灰。 */

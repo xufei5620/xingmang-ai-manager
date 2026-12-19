@@ -121,16 +121,20 @@ function PasswordDialog({
             onClick={() =>
               void operation.execute(
                 'password',
-                () => runAccountPasswordChange({
-                  historical,
-                  form: { originalPassword, password, confirmPassword },
-                  changePassword: (input) => api.changeAccountPassword(input),
-                  onClose,
-                  onChanged,
-                  onLoggedOut,
-                  warn: (message) => toast.show(message, 'warn'),
-                }),
-                copy.done,
+                async () => {
+                  await runAccountPasswordChange({
+                    historical,
+                    form: { originalPassword, password, confirmPassword },
+                    changePassword: (input) => api.changeAccountPassword(input),
+                    onClose,
+                    onChanged,
+                    onLoggedOut,
+                    warn: (message) => toast.show(message, 'warn'),
+                  })
+                  // 历史账号可能已先收到退出广播。成功提示交给外壳，不能依赖改密框仍在。
+                  toast.show(copy.done, 'ok')
+                },
+                '',
               )
             }
           >

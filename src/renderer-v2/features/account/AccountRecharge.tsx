@@ -646,7 +646,7 @@ export function AccountRecharge({
   function openPurchase(plan: Plan, renewing = false) {
     const channels = subscriptionPaymentMethods(plan, methods, info.data ?? undefined)
     const short = balancePurchaseLine(balanceUsd, plan).short
-    operation.clear()
+    operation.clearDisplayed()
     setPurchaseNotice(null)
     setPurchase(plan)
     setPurchaseRenewing(renewing)
@@ -671,7 +671,7 @@ export function AccountRecharge({
   }
   function openRedeem() {
     setCodeError('')
-    operation.clear()
+    operation.clearDisplayed()
     setRedeemOpen(true)
   }
   const redeem = () => {

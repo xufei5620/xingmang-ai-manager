@@ -342,6 +342,15 @@ export function useOperation() {
   // 红条上那次失败是哪个动作的（execute 的 name）：页面据此判断它写的是不是配置文件。
   const [failed, setFailed] = useState('')
   const lock = useRef(false)
+  const notices = useLatestRequest()
+  // 同页另开一扇窗，只抹掉已经显示的结果。原操作还没结束，失败时仍要在页头说明。
+  function clearDisplayed() {
+    setError('')
+    setDetail('')
+    setFailed('')
+    setMessage('')
+    setRevealPath('')
+  }
   const execute = async <T,>(
     name: string,
     action: () => Promise<T>,
@@ -351,15 +360,13 @@ export function useOperation() {
   ) => {
     if (lock.current) return false
     lock.current = true
+    const current = notices.begin()
     const finish = beginBusinessOperation(name)
     setBusy(name)
-    setError('')
-    setDetail('')
-    setFailed('')
-    setMessage('')
-    setRevealPath('')
+    clearDisplayed()
     try {
       const result = await action()
+      if (!current()) return true
       // A native save dialog the user dismisses resolves with null instead of
       // throwing, so a resolver may decline the success line rather than let the
       // page claim an export that never happened.
@@ -372,6 +379,7 @@ export function useOperation() {
       }
       return true
     } catch (cause) {
+      if (!current()) return false
       const failure = failureWithDetail(cause)
       setError(failure.message)
       setDetail(failure.detail ?? '')
@@ -391,12 +399,11 @@ export function useOperation() {
     detail,
     failed,
     execute,
+    clearDisplayed,
     clear: () => {
-      setMessage('')
-      setRevealPath('')
-      setError('')
-      setDetail('')
-      setFailed('')
+      // 离开原来的页签后，尚未回来的提示也要清掉。操作本身仍等 finally 解锁。
+      notices.invalidate()
+      clearDisplayed()
     },
   }
 }

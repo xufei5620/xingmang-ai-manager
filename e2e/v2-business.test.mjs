@@ -4302,6 +4302,28 @@ test('a price check that fails while the redeem dialog is open stays out of that
   }
 })
 
+test('a late price check stays above the purchase dialog and clears when a fresh dialog opens', async () => {
+  const page = await fixture('page=account&accountTab=recharge&subscriptionExternal=1')
+  try {
+    await page.getByRole('button', { name: '到账 $10，实付 ¥10.00', exact: true }).waitFor()
+    await holdTopupQuote(page)
+    await page.getByRole('button', { name: '购买', exact: true }).click()
+    const purchase = page.getByRole('dialog', { name: '购买外部订阅' })
+    await purchase.waitFor()
+    const reason = '报价服务暂时不可用'
+    await page.evaluate((message) => window.topupQuoteHarness.fail(message), reason)
+    const failure = page.getByText(reason, { exact: true })
+    await failure.waitFor()
+    assert.equal(await purchase.getByText(reason, { exact: true }).count(), 0)
+    await purchase.getByRole('button', { name: '取消', exact: true }).click()
+    await page.getByTestId('account-recharge-redeem-open').click()
+    await page.getByRole('dialog', { name: '兑换充值码' }).waitFor()
+    await failure.waitFor({ state: 'detached' })
+  } finally {
+    await page.close()
+  }
+})
+
 test('confirmed topup completion refreshes balance and cached orders and clears waiting state', async () => {
   for (const fast of [false, true]) {
     const page = await fixture(`page=account${fast ? '&fastPayment=1' : ''}`)
@@ -4942,6 +4964,25 @@ test('the phone remote page picks the default or read-only permission level', as
   } finally {
     await page.close()
   }
+})
+
+test('the phone remote elapsed timer pauses while hidden and catches up on return', async () => {
+  const page = await fixture('page=remote&remoteReady=1&remotePaired=1')
+  try {
+    await page.getByTestId('remote-method-feishu').waitFor()
+    await page.clock.install({ time: new Date('2026-09-12T04:00:00Z') })
+    await page.clock.pauseAt(new Date('2026-09-12T04:00:01Z'))
+    await page.evaluate(() => window.remoteHarness.phoneRequest({ minutesAgo: 3, state: 'running' }))
+    const elapsed = page.getByTestId('settings-remote-last-request-text')
+    await expect(elapsed).toHaveText(/已用时 3 分钟$/)
+    await page.evaluate(() => window.setPageActive(false))
+    await page.clock.runFor(120_000)
+    assert.match(await elapsed.textContent(), /已用时 3 分钟$/)
+    await page.evaluate(() => window.setPageActive(true))
+    await expect(elapsed).toHaveText(/已用时 5 分钟$/)
+    await page.clock.runFor(60_000)
+    await expect(elapsed).toHaveText(/已用时 6 分钟$/)
+  } finally { await page.close() }
 })
 
 // YF-13：「最近一次」只说几点发来的、做到哪儿了，不摆手机上的原话；「全部拒绝」「停止本轮」交给主进程，「查看记录」去记录页。

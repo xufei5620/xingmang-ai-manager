@@ -29,7 +29,7 @@ import {
   Switch,
   useToast,
 } from '../../ui'
-import { errorMessage, ResultNotice, useOperation, useResource } from '../../business-common'
+import { errorMessage, ResultNotice, useOperation, useReloadWhenShown, useResource } from '../../business-common'
 import {
   autoUpdateSettingDescription,
   buildSettingsBlocks,
@@ -500,7 +500,10 @@ export function SettingsPage({
       }),
     [api, closeBehaviorRequest, resource.setData],
   )
+  // 在其他页时不用跟着窗口反复查；返回这里再补读一次托盘里可能记下的新选择。
+  useReloadWhenShown(active, () => void closeBehaviorRefresher.refresh())
   useEffect(() => {
+    if (active === false) return
     function refreshCloseBehavior() {
       void closeBehaviorRefresher.refresh()
     }
@@ -509,8 +512,9 @@ export function SettingsPage({
     return () => {
       window.removeEventListener('focus', refreshCloseBehavior)
       document.removeEventListener('visibilitychange', refreshCloseBehavior)
+      closeBehaviorRefresher.invalidate()
     }
-  }, [closeBehaviorRefresher])
+  }, [active, closeBehaviorRefresher])
   const [saveError, setSaveError] = useState('')
   const [shortcuts, setShortcuts] = useState(false)
   // 显示方式要重开软件才生效：改完就在这一行下面给「现在重开」「稍后」。

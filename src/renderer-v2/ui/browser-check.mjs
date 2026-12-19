@@ -283,6 +283,23 @@ test('Menu keyboard, typeahead, disabled item, outside close and nested drawer e
     await drawer.waitFor({ state: 'detached' });
   } finally { await page.close(); }
 });
+test('Popover closes when Tab leaves in either direction and keeps the next focus', async () => {
+  const page = await gallery();
+  try {
+    const trigger = page.getByRole('button', { name: '配置提示', exact: true });
+    const popover = page.getByRole('dialog', { name: '配置提示', exact: true });
+    await trigger.click();
+    await popover.getByRole('button', { name: '关闭', exact: true }).press('Shift+Tab');
+    assert.equal(await focused(trigger), true);
+    assert.equal(await trigger.getAttribute('aria-expanded'), 'false');
+    await trigger.click();
+    await popover.getByRole('button', { name: '关闭', exact: true }).press('Tab');
+    assert.equal(await focused(popover.getByRole('button', { name: '查看备份', exact: true })), true);
+    await page.keyboard.press('Tab');
+    assert.equal(await trigger.getAttribute('aria-expanded'), 'false');
+    assert.equal(await focused(page.getByRole('tab', { name: '全部任务' })), true);
+  } finally { await page.close(); }
+});
 test('Popover remains inside modal focus ownership and restores its trigger', async () => {
   const page = await gallery();
   try {
@@ -314,6 +331,23 @@ test('Confirm acknowledgement and Table keyboard preserve independent inner acti
     await confirm.getByRole('checkbox').check();
     await confirm.getByRole('button', { name: '删除配置' }).click();
     assert.equal(await page.getByTestId('gallery-result').innerText(), '确认删除完成');
+  } finally { await page.close(); }
+});
+test('Progress matches its accessible value without changing the bar layout width', async () => {
+  const page = await gallery();
+  try {
+    const result = await page.getByRole('progressbar', { name: '下载 62%' }).evaluate(track => {
+      const bar = track.querySelector('.xm-progress-bar');
+      const bounds = track.getBoundingClientRect();
+      const fill = bar.getBoundingClientRect();
+      return {
+        value: track.getAttribute('aria-valuenow'),
+        fixedLayout: bar.offsetWidth === track.clientWidth,
+        left: Math.round(fill.left - bounds.left),
+        percent: Math.round(100 * fill.width / bounds.width),
+      };
+    });
+    assert.deepEqual(result, { value: '62', fixedLayout: true, left: 0, percent: 62 });
   } finally { await page.close(); }
 });
 test('Toast keeps three unique items and expires; reduced motion disables animation', async () => {

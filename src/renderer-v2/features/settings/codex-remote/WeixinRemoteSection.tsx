@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { Button, Dialog, Input, Notice, SettingRow } from '../../../ui'
 import { errorMessage } from '../../../business-common'
 import { useLatestRequest } from '../../../latest-request'
@@ -135,6 +135,14 @@ export function WeixinRemoteSection({ snapshot, api, disabled, busy, run }: Remo
   const latest = useLatestRequest()
   const [view, setView] = useState<WeixinLoginSnapshot | null>(null)
   const [code, setCode] = useState('')
+  // 只取消这一页发起且还未结束的扫码。换账号、换连接方式也会卸载这块，不一定经过关闭按钮。
+  const pendingLogin = useRef<string | null>(null)
+  const cancelPending = useCallback(() => {
+    const loginId = pendingLogin.current
+    pendingLogin.current = null
+    if (loginId) void api.cancelWeixinRemoteLogin(loginId).catch(() => undefined)
+  }, [api])
+  useEffect(() => cancelPending, [cancelPending])
 
   async function pollUntilSettled(loginId: string, current: () => boolean, verifyCode?: string) {
     let pendingCode = verifyCode
@@ -144,11 +152,13 @@ export function WeixinRemoteSection({ snapshot, api, disabled, busy, run }: Remo
         next = await api.pollWeixinRemoteLogin(pendingCode ? { loginId, verifyCode: pendingCode } : { loginId })
       } catch (error) {
         if (!current()) return
+        cancelPending()
         setView((previous) => previous ? { ...previous, phase: 'failed', message: errorMessage(error) } : previous)
         return
       }
       pendingCode = undefined
       if (!current()) return
+      if (weixinLoginFinished(next.phase)) pendingLogin.current = null
       setView((previous) => mergeWeixinLoginView(previous, next))
       if (!weixinLoginPollsAgain(next)) return
       if (next.retryAfterMs > 0) await wait(next.retryAfterMs)
@@ -156,11 +166,15 @@ export function WeixinRemoteSection({ snapshot, api, disabled, busy, run }: Remo
   }
 
   async function start() {
-    const current = latest.begin()
-    setCode('')
     await run('weixin-login', async () => {
+      const current = latest.begin()
+      setCode('')
       const first = await api.startWeixinRemoteLogin()
-      if (!current()) return
+      if (!current()) {
+        if (!weixinLoginFinished(first.phase)) void api.cancelWeixinRemoteLogin(first.loginId).catch(() => undefined)
+        return
+      }
+      if (!weixinLoginFinished(first.phase)) pendingLogin.current = first.loginId
       setView(first)
       if (weixinLoginKeepsPolling(first.phase)) void pollUntilSettled(first.loginId, current)
     })
@@ -176,9 +190,7 @@ export function WeixinRemoteSection({ snapshot, api, disabled, busy, run }: Remo
 
   function close() {
     latest.invalidate()
-    if (view && !weixinLoginFinished(view.phase)) {
-      void api.cancelWeixinRemoteLogin(view.loginId).catch(() => undefined)
-    }
+    cancelPending()
     setView(null)
     setCode('')
   }
