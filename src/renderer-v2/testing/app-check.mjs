@@ -1459,6 +1459,127 @@ test('the home Codex CLI menu leads to the phone remote page', async () => {
   } finally { await page.close() }
 })
 
+test('a broken remote page can retry without losing the shell or a feedback draft', async () => {
+  const page = await open()
+  try {
+    await page.evaluate(() => {
+      window.xingmang.getRuntimeLogs = async () => ({ generatedAt: new Date().toISOString(), directory: 'C:/logs', filePath: 'C:/logs/runtime.log', sizeBytes: 0,
+        total: 0, truncated: false, counts: { debug: 0, info: 0, warn: 0, error: 0 }, sources: [], currentProcessId: 4242, startedAt: '2026-10-06T00:00:00.000Z', entries: [] })
+    })
+    await page.getByTestId('nav-feedback').click()
+    const draft = page.getByTestId('feedback-description')
+    await draft.fill('保留这份反馈草稿')
+    await page.evaluate(async () => {
+      const snapshot = await window.xingmang.getCodexRemoteState()
+      // 只让遥控页首次挂载时拿到不完整的快照，模拟子树渲染抛错。
+      window.fixtureBrokenRemote = true
+      window.xingmang.getCodexRemoteState = async () => window.fixtureBrokenRemote ? { ...snapshot, channels: {} } : snapshot
+    })
+    await page.getByTestId('nav-remote').click()
+    await page.getByRole('alert').filter({ hasText: '界面加载失败' }).waitFor()
+    assert.equal(await page.getByTestId('nav-feedback').isVisible(), true)
+    assert.equal(await page.getByTestId('window-titlebar').count(), 1)
+    await page.getByTestId('nav-feedback').click()
+    await expect(draft).toHaveValue('保留这份反馈草稿')
+    await page.getByTestId('nav-remote').click()
+    await page.waitForFunction(() => {
+      const tab = document.querySelector('[data-testid="nav-remote"]')
+      const pill = tab?.querySelector('.v2-nav-active-pill')
+      return !pill || Math.abs(pill.getBoundingClientRect().top - tab.getBoundingClientRect().top) < 1
+    })
+    for (const theme of ['light', 'dark']) {
+      await page.evaluate((theme) => { document.documentElement.dataset.theme = theme }, theme)
+      await page.screenshot({ path: path.join(artifacts, `remote-page-failure-${theme}.png`), animations: 'disabled' })
+    }
+    await page.evaluate(() => { window.fixtureBrokenRemote = false })
+    await page.getByTestId('page-failure-retry').click()
+    await expect(page.getByTestId('remote-method-weixin')).toBeVisible()
+    assert.equal(await page.evaluate(() => window.v2Test.calls.filter((call) =>
+      call.method === 'reportRendererError' && call.args[0].context.startsWith('renderer-v2 error-boundary')).length), 1)
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('leaving Weixin cancels a late QR code and discards late failures from that method only', async () => {
+  const page = await open()
+  try {
+    await page.evaluate(() => {
+      window.xingmang.startWeixinRemoteLogin = () => new Promise((resolve, reject) => {
+        window.finishRemoteStart = (fail) => fail ? reject(new Error('扫码登录已失效')) : resolve({
+          loginId: 'fixture-login', phase: 'waiting-scan', retryAfterMs: 0,
+        })
+      })
+      window.xingmang.cancelWeixinRemoteLogin = async () => {}
+    })
+    await page.getByTestId('nav-remote').click()
+    const card = page.getByTestId('settings-remote-card')
+    for (const fail of [false, true]) {
+      await card.getByTestId('remote-method-weixin').click()
+      await card.getByTestId('settings-remote-weixin-login-start').click()
+      await card.getByTestId('remote-method-feishu').click()
+      await card.getByTestId('settings-remote-feishu').waitFor()
+      await page.evaluate((fail) => window.finishRemoteStart(fail), fail)
+      await expect(card.getByTestId('settings-remote-workspace')).toBeEnabled()
+      assert.equal(await card.getByText('扫码登录已失效').count(), 0)
+    }
+    const calls = await page.evaluate(() => window.v2Test.calls.filter((call) => call.method.endsWith('WeixinRemoteLogin')))
+    assert.deepEqual(calls.map((call) => [call.method, call.args]), [
+      ['startWeixinRemoteLogin', []], ['cancelWeixinRemoteLogin', ['fixture-login']], ['startWeixinRemoteLogin', []],
+    ])
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('changing accounts cancels the in-progress Weixin QR poll once', async () => {
+  const page = await open()
+  try {
+    await page.evaluate(() => {
+      window.xingmang.startWeixinRemoteLogin = async () => ({ loginId: 'fixture-poll', phase: 'waiting-scan', retryAfterMs: 0 })
+      window.xingmang.pollWeixinRemoteLogin = () => new Promise((resolve) => { window.finishRemotePoll = resolve })
+      window.xingmang.cancelWeixinRemoteLogin = async () => {}
+    })
+    await page.getByTestId('nav-remote').click()
+    await page.getByTestId('remote-method-weixin').click()
+    await page.getByTestId('settings-remote-weixin-login-start').click()
+    const dialog = page.getByTestId('settings-remote-weixin-dialog')
+    await dialog.waitFor()
+    await page.evaluate(() => window.v2Test.emit('onAccountSessionChanged', { authenticated: false, account: null }))
+    await expect(dialog).toHaveCount(0)
+    await page.evaluate(() => window.finishRemotePoll({ loginId: 'fixture-poll', phase: 'scanned', retryAfterMs: 0 }))
+    const calls = await page.evaluate(() => window.v2Test.calls.filter((call) => call.method.endsWith('WeixinRemoteLogin')))
+    assert.deepEqual(calls.map((call) => [call.method, call.args]), [
+      ['startWeixinRemoteLogin', []],
+      ['pollWeixinRemoteLogin', [{ loginId: 'fixture-poll' }]],
+      ['cancelWeixinRemoteLogin', ['fixture-poll']],
+    ])
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('settings reads the latest close action on return without reading on every hidden window focus', async () => {
+  const page = await open()
+  try {
+    const settings = await openSettingsGroup(page, '启动关闭')
+    const quit = settings.getByRole('button', { name: '直接退出', exact: true })
+    await expect(quit).toHaveAttribute('aria-pressed', 'false')
+    await page.getByTestId('nav-home').click()
+    await page.getByTestId('page-home').waitFor()
+    const hiddenReads = await page.evaluate(async () => {
+      const settings = await window.xingmang.getSettings()
+      window.xingmang.getSettings = async () => ({ ...settings, closeBehavior: 'quit' })
+      const count = () => window.v2Test.calls.filter((call) => call.method === 'getSettings').length
+      const before = count()
+      window.dispatchEvent(new Event('focus'))
+      document.dispatchEvent(new Event('visibilitychange'))
+      return count() - before
+    })
+    assert.equal(hiddenReads, 0)
+    await page.getByTestId('nav-settings').click()
+    await expect(quit).toHaveAttribute('aria-pressed', 'true')
+    await clean(page)
+  } finally { await page.close() }
+})
+
 // B24：遥控页离开时不卸载，「与电脑端相同（…）」里的型号只在第一次进来时读过。在别处改了 Codex 的默认模型
 // 再回来，要显示改过的那个，不能还是旧的。
 test('the phone remote page shows the computer Codex model changed while it was hidden', async () => {
@@ -9289,6 +9410,7 @@ test('native announcement envelope stays styled and inert inside its sandbox', a
       const logo = document.querySelector('.logo')
       const qr = document.querySelector('.qr')
       return {
+        policy: document.querySelector('meta[http-equiv="Content-Security-Policy"]')?.content.split(';').map((entry) => entry.trim()),
         scope: root?.className,
         state: [...document.querySelectorAll('[data-xm-state]')].map((element) => element.getAttribute('data-xm-state')),
         hidden: document.querySelectorAll('[hidden]').length,
@@ -9306,6 +9428,9 @@ test('native announcement envelope stays styled and inert inside its sandbox', a
         xss: Boolean(window.nativeXss),
       }
     })
+    for (const directive of ['default-src', 'script-src', 'connect-src', 'object-src', 'base-uri', 'form-action']) {
+      assert.deepEqual(snapshot.policy?.filter((entry) => entry.startsWith(directive + ' ')), [directive + " 'none'"])
+    }
     assert.match(snapshot.scope, /^xm-native-/)
     assert.deepEqual(snapshot.state, ['zh-light'])
     assert.equal(snapshot.hidden, 0)
@@ -12417,6 +12542,9 @@ test('a page whose code failed to load opens after a restart from the failure sc
     await page.route(/pages-business/, (route) => blocked ? route.abort() : route.continue())
     await page.getByTestId('nav-settings').click()
     await page.getByTestId('startup-splash-retry').waitFor()
+    await expect(page.getByTestId('page-failure')).toContainText('未保存的内容需重新填写')
+    await expect(page.getByTestId('nav-settings')).toBeVisible()
+    assert.equal(await page.getByTestId('page-failure-retry').count(), 0)
     blocked = false
     await page.getByTestId('startup-splash-retry').click()
     await page.getByTestId('nav-settings').click()

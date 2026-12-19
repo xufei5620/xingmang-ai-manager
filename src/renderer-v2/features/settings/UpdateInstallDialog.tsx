@@ -67,14 +67,13 @@ export function UpdateInstallDialog({ api, update, open, onClose, operation }: U
             onClick={() =>
               void operation.execute(
                 'install',
-                async () => {
-                  // 有工具在装或排着队时主进程先问一句再重启（已知31）。
-                  const result = await api.installUpdate({ askIfInstalling: true })
+                // 有工具在装或排着队时主进程先问一句再重启（已知31）。
+                () => api.installUpdate({ askIfInstalling: true }),
+                (result) => {
                   onClose()
-                  return result
+                  // 选择「继续安装」或「等待完成」时这次不重启，也不报已提交（已知31、D10）。
+                  return result.postponed ? null : '安装请求已提交'
                 },
-                // 还有工具在装、或者聊天视频剪辑画布还在做，客户在问的那一句里点了「继续安装」「等待完成」：这次不装，回到原来的样子（已知31、D10）。
-                (result) => (result.postponed ? null : '安装请求已提交'),
               )
             }
           >

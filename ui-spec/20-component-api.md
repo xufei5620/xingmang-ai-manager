@@ -39,10 +39,10 @@
 | `Notice` | `tone` · `icon` · `title` · `body` · `actions` · `onDismiss` · `progress?` | 同时只显示一张；`tone='bad'` 一律红圈 ×、`'warn'` 一律橙色三角，`icon` 只对一般说明生效；嵌在页面里只留细边框，浮在角上的（开机提示、更新通知）由外壳加阴影 |
 | `Toast` | 通过 `useToast().show(text, tone?, action?)` 调用；`action: {label, onSelect(dismiss)}` | 2.4s，≤ 3 条；做成了的结果一律走它，不挂在页顶（带「打开所在位置」的导出结果除外，要给人点）。`action` 是这一条里唯一要点的那颗按钮（已登录时点开邀请链接的「复制邀请码」），带按钮的不自动消失、带 ×；`onSelect` 拿到自己的 `dismiss`，做成了再关。自动消失的提示排在需要手动关闭的提示上方，避免退场时移动操作按钮。同类按到达顺序显示，仍按到达顺序淘汰。 |
 | `Menu` | `items: {label,hint?,icon?,danger?,disabled?,testId?,onSelect}[] \| 'divider'` · `anchor` · `label` · `heading?` | `label` 是触发键和菜单的读屏名，必填；`heading` 是菜单最上面一行小灰字，说点一项会做什么（密钥行「配置到工具」写「把这把密钥写进」），不能聚焦；`hint` 是一项后面的小灰字（「在用」「未安装」「官方账号」），跟着这一项一起读出来 |
-| `Popover` | `anchor` · `title?` · `children` · `onClose` | 帮助 / 公告 / 账号切换 |
+| `Popover` | `anchor` · `title?` · `children` · `onClose` | Esc 收起并返回触发器。Tab 和 Shift+Tab 在面板内正常移动，移出时收起并保留新的焦点 |
 | `ChoiceMenu` | `label` · `anchor` · `sections: {label,value,options:{value,label,hint?,disabled?}[],onChange,keepOpen?,empty?,testId?}[]` · `actions?: {label,icon?,loading?,disabled?,keepOpen?,onSelect}[]` · `onOpen?` · `align?: 'start'\|'end'` | 带小标题的单选菜单，底部可放操作；`keepOpen` 的那组选完菜单不关（聊天先选分组、接着在下面选模型）；`hint` 是灰色第二行，读作说明、不并进名字；`align='start'` 让菜单和按钮左边对齐（输入框底部那排）。打开时焦点落在选中的那一项 |
 | `Empty` | `icon` · `title` · `description` · `action?` | `action` 里有两颗按钮时一样大、间距 8 |
-| `Progress` | `value` · `tone?` · `label?` | |
+| `Progress` | `value` · `tone?` · `label?` | 填充从左向右缩放，和读屏数值共用 0 到 100 的范围。开启减少动态效果时直接显示新进度 |
 | `Skeleton` | `rows?: number` | 列表加载 |
 | `Tabs` | `items` · `value` · `onChange` | 弹窗页签 / 账号页签 |
 | `Table` | `columns` · `rows` · `rowKey` · `rowLabel?` · `onRowClick?` · `empty` | 卡片内自动横向滚动；行能点时读屏念 `rowLabel`，不传就念第一格（第一格不是纯文字时念 `rowKey`） |

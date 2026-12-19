@@ -75,7 +75,14 @@ describe('renderer-v2 component contract', () => {
   it('renders status and bounded progress', () => {
     const html = renderToStaticMarkup(<><Pill tone="ok" dot>已配好</Pill><Progress testId="progress" value={160} /></>);
     expect(html).toContain('已配好');
-    expect(html).toContain('width:100%');
+    expect(html).toContain('aria-valuenow="100"');
+    expect(html).toContain('transform:scaleX(1)');
+    for (const value of [Number.NaN, -1, 0, 12.5, 100]) {
+      const safe = value > 0 ? value : 0;
+      const bar = renderToStaticMarkup(<Progress value={value} />);
+      expect(bar).toContain(`aria-valuenow="${safe}"`);
+      expect(bar).toContain(`transform:scaleX(${safe / 100})`);
+    }
   });
   it('puts the route first in a tool row subtitle so a long version cannot push it out of view', () => {
     const html = renderToStaticMarkup(<ToolRow tool="claude" status="ready" version="2.1.200（推荐 2.1.296）" route="线路2" model="claude-model" modelHint="说明" primaryAction={null} />);

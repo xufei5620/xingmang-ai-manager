@@ -109,7 +109,14 @@ export function Popover({ anchor, title, children, onClose, testId, label }: Bas
   if (open) frozen.current = body;
   else if (!float.mounted) frozen.current = null;
   useEffect(() => { if (open && float.position.visibility === 'visible' && float.panel.current) (focusable(float.panel.current)[0] ?? float.panel.current).focus(); }, [open, float.position.visibility]);
-  return <span className="xm-popover" ref={float.anchor} data-testid={testId}><Trigger anchor={anchor} open={open} id={id} kind="dialog" label={label ?? t('popover')} toggle={() => { if (open) close(); else setOpen(true); }} />{float.mounted && <div id={id} tabIndex={-1} ref={float.panel} className="xm-popover-panel" data-side={float.side} data-align={float.align} data-exiting={float.exiting ? 'true' : undefined} aria-hidden={float.exiting ? 'true' : undefined} style={float.position} role={float.exiting ? undefined : 'dialog'} aria-label={typeof title === 'string' ? title : label ?? t('popover')} onKeyDown={event => { if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); close(); } }}>{float.exiting ? frozen.current : body}</div>}</span>;
+  return <span className="xm-popover" ref={float.anchor} data-testid={testId}><Trigger anchor={anchor} open={open} id={id} kind="dialog" label={label ?? t('popover')} toggle={() => { if (open) close(); else setOpen(true); }} />{float.mounted && <div id={id} tabIndex={-1} ref={float.panel} className="xm-popover-panel" data-side={float.side} data-align={float.align} data-exiting={float.exiting ? 'true' : undefined} aria-hidden={float.exiting ? 'true' : undefined} style={float.position} role={float.exiting ? undefined : 'dialog'} aria-label={typeof title === 'string' ? title : label ?? t('popover')} onKeyDown={event => {
+    if (event.defaultPrevented || event.nativeEvent.isComposing) return;
+    if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); close(); }
+    if (event.key === 'Tab') {
+      const items = focusable(event.currentTarget);
+      if (!items.length || document.activeElement === (event.shiftKey ? items[0] : items[items.length - 1])) close(false);
+    }
+  }}>{float.exiting ? frozen.current : body}</div>}</span>;
 }
 // icon：名字前面的小图标（模型菜单里各家的标）。title：鼠标停上去看到的字，缺省用 hint。
 export type ChoiceOption = { value: string; label: string; hint?: string; icon?: ReactNode; title?: string; disabled?: boolean };
