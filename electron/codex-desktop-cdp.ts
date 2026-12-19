@@ -4,8 +4,9 @@ import { promisify } from 'node:util'
 import { readBoundedResponseText } from './bounded-response'
 import { trustedCommandEnvironment, windowsSystemExecutable } from './command-runner'
 import { isRecord } from './input-guards'
+import { buildPowerShellConstrainedLanguageBranch } from './powershell-constrained-language'
 import { buildPowerShellModuleImportStatement } from './powershell-module-imports'
-import { resolveWindowsPowerShellExecutable } from './windows-elevation'
+import { powerShellLiteral, resolveWindowsPowerShellExecutable } from './windows-elevation'
 import type { WindowsMachinePaths } from './windows-machine-paths'
 
 const execFileAsync = promisify(execFile)
@@ -516,7 +517,16 @@ function encodePowerShellCommand(script: string): string {
   return Buffer.from(script, 'utf16le').toString('base64')
 }
 
-export const codexDesktopActivationScript = String.raw`$ErrorActionPreference = 'Stop'
+// The AppModel call needs Add-Type. A restricted session must stop before
+// even the UTF-8 setup and tell the caller to use plain AppsFolder activation.
+// Empty output would mean an activation with an unknown PID, not a refusal.
+const activationRestricted = 'XINGMANG_CODEX_ACTIVATION_RESTRICTED'
+export const codexDesktopActivationGuard = buildPowerShellConstrainedLanguageBranch([
+  powerShellLiteral(activationRestricted),
+]).join('\n')
+
+export const codexDesktopActivationScript = String.raw`${codexDesktopActivationGuard}
+$ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $OutputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 ${buildPowerShellModuleImportStatement(codexDesktopActivationModules)}
@@ -614,8 +624,18 @@ export function isCodexDesktopActivationTimeout(error: unknown): boolean {
   return activationFailureCarries(error, codexDesktopActivationTimeoutPattern)
 }
 
+class CodexDesktopActivationRestrictedError extends Error {}
+
+// activateCodexDesktopWithCdp wraps an AppModel error once. Never infer a
+// restriction from a localised PowerShell error or an arbitrary command line.
+export function isCodexDesktopActivationRestricted(error: unknown): boolean {
+  return error instanceof CodexDesktopActivationRestrictedError
+    || (error instanceof Error && error.cause instanceof CodexDesktopActivationRestrictedError)
+}
+
 export function parseCodexDesktopActivationProcessId(output: string): number | null {
   const normalized = output.trim()
+  if (normalized === activationRestricted) throw new CodexDesktopActivationRestrictedError('Windows 脚本语言受限，无法带参数打开 Codex 桌面端')
   if (!/^\d+$/.test(normalized)) return null
   const processId = Number(normalized)
   return Number.isInteger(processId) && processId > 0 ? processId : null
@@ -712,6 +732,7 @@ export async function activateCodexDesktop(
     })
     return parseCodexDesktopActivationProcessId(stdout)
   } catch (error) {
+    if (error instanceof CodexDesktopActivationRestrictedError) throw error
     const failure = error as { stderr?: unknown; message?: unknown }
     const stderr = typeof failure.stderr === 'string' ? failure.stderr.trim() : ''
     const message = stderr || (typeof failure.message === 'string' ? failure.message.trim() : '')

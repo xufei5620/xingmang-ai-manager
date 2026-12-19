@@ -5,10 +5,12 @@ import {
   buildCodexDesktopCdpArguments,
   classifyCodexDesktopCdpPortOwnership,
   codexChineseRuntimeScript,
+  codexDesktopActivationScript,
   codexDesktopCdpPortOwnerArguments,
   filterCodexDesktopCdpTargets,
   injectCodexDesktopChineseLocale,
   isCodexDesktopActivationNetworkFailure,
+  isCodexDesktopActivationRestricted,
   isCodexDesktopActivationTimeout,
   isCodexDesktopActivationNotRegistered,
   parseCodexDesktopCdpPortOwners,
@@ -21,6 +23,7 @@ import {
   withCodexDesktopLocaleFailureReport,
   type CodexDesktopCdpTarget,
 } from './codex-desktop-cdp'
+import { splitConstrainedLanguageBranch } from './powershell-constrained-language.test-support'
 
 const codexProcessId = 4321
 // What execFile puts in the message when it stops the owner lookup at its limit.
@@ -221,6 +224,27 @@ describe('Codex Desktop CDP trust boundary', () => {
 })
 
 describe('Codex Desktop CDP activation failures', () => {
+  it('stops before any activation work when Windows restricts the PowerShell language', () => {
+    const script = splitConstrainedLanguageBranch(codexDesktopActivationScript)
+    expect(script.head).toBe('')
+    expect(script.branch.trim()).toBe("'XINGMANG_CODEX_ACTIVATION_RESTRICTED'")
+    expect(script.fullLanguage).toContain('Add-Type')
+    expect(script.fullLanguage).toContain('[XingMangCodexAppActivation]::Activate(')
+  })
+
+  it('distinguishes a restricted activation from an unknown PID or a failure mentioning the marker', () => {
+    const read = () => parseCodexDesktopActivationProcessId('XINGMANG_CODEX_ACTIVATION_RESTRICTED\r\n')
+    expect(read).toThrow('受限')
+    try {
+      read()
+    } catch (error) {
+      expect(isCodexDesktopActivationRestricted(error)).toBe(true)
+      expect(isCodexDesktopActivationRestricted(new Error('中文增强启动失败', { cause: error }))).toBe(true)
+    }
+    expect(parseCodexDesktopActivationProcessId('XINGMANG_CODEX_ACTIVATION_RESTRICTED extra')).toBeNull()
+    expect(isCodexDesktopActivationRestricted(new Error('XINGMANG_CODEX_ACTIVATION_RESTRICTED'))).toBe(false)
+  })
+
   it('keeps the activation failure as the cause of the Chinese launch error', async () => {
     // Off Windows the activation refuses the platform, on Windows it refuses
     // this identity; both happen before PowerShell would be started.

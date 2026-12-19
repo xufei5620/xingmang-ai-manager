@@ -425,6 +425,17 @@ function Get-AppxPackage {
   }],
 ]
 
+// Only the production language guard runs here. A literal PID takes the
+// place of the entire AppModel body, so even a broken guard can never launch
+// a package or open a port. This is a session simulation, not a policy change.
+checks.push(['Codex activation stops before the stand-in PID in ConstrainedLanguage', async () => {
+  const probe = `${codexDesktopActivationGuard}\n18420`
+  const full = await runPowerShell(['-Command', probe], trustedCommandEnvironment())
+  assert.equal(parseCodexDesktopActivationProcessId(full), 18420)
+  const constrained = await runConstrained(probe)
+  assert.throws(() => parseCodexDesktopActivationProcessId(constrained), isCodexDesktopActivationRestricted)
+}])
+
 checks.push(['store availability probe answers without throwing', async () => {
   // A runner image may or may not carry the Store; the probe must still reach a
   // reading its parser accepts, and "could not tell" (null) is a legal answer.
@@ -503,7 +514,13 @@ async function reportCodexSingleProbesWithoutAutoloading() {
 // result is printed with its time so a slow runner shows up by name.
 const { probeRunningCliProcesses, cliProcessProbeTimeoutMs } = compiled('cli-process-probe')
 const { buildDiagnosticsCodexDesktopProbeScript, diagnosticsCodexDesktopProbeTimeoutMs } = compiled('diagnostics')
-const { resolveCodexDesktopCdpPortOwners, codexDesktopCdpCommandTimeoutMs } = compiled('codex-desktop-cdp')
+const {
+  codexDesktopActivationGuard,
+  codexDesktopCdpCommandTimeoutMs,
+  isCodexDesktopActivationRestricted,
+  parseCodexDesktopActivationProcessId,
+  resolveCodexDesktopCdpPortOwners,
+} = compiled('codex-desktop-cdp')
 const { externalClientSystemCommandTimeoutMs } = compiled('external-client-runtime')
 const { uninstallAccountProbeScript } = compiled('uninstall-cleanup')
 const { buildClaudeDesktopManifestInspectionScript, claudeDesktopPowerShellTimeoutMs } = compiled('claude-desktop-manifest')
