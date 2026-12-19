@@ -13,7 +13,7 @@ import {
   updateStatusLabel,
   withdrawnVersionAdvice,
 } from '../../registry/business'
-import { updateDiskCleanupDetailFor } from '../../registry/tutorials'
+import { updateDiskCleanupDetailFor } from '../../registry/update-disk-cleanup'
 import { releaseNotesSection } from '../app/release-notes'
 import { currentWindowOs } from '../app/window-os'
 import { redownloadUpdate, retryFailedUpdateStep, updateNeedsManualReinstall, updateOffersDownloadPage } from '../app/update-retry'

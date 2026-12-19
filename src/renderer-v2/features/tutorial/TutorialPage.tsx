@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from 'react'
+import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { AppWindow, Archive, ArrowLeft, ArrowLeftRight, ArrowRight, BookOpen, Braces, CheckCircle2, ChevronLeft, Clapperboard, Clock, Clock3, Code2, Compass, Copy, CreditCard, Download, InfinityIcon, Laptop, LifeBuoy, MessageSquare, MessageSquareWarning, Package, Plug, Rocket, Search, SlidersHorizontal, Smartphone, Sparkles, Terminal, Undo2, type LucideIcon } from 'lucide-react'
 import { Button, Card, Chips, Empty, PageHead, Pill, SearchInput } from '../../ui'
 import type { BusinessActions } from '../../pages-maintenance'
@@ -137,11 +137,11 @@ export function TutorialPage({ active = true, navigate, openGuide, openHelp, top
   const [progress, setProgress] = useState(() => readTutorialProgress(getTutorialProgressStorage(), tutorialTopics))
   // Native details can be closed manually; a new search must reveal its matches again.
   const searchKey = view.query.trim().toLocaleLowerCase()
-  const words = searchWords(view.query)
+  const words = useMemo(() => searchWords(view.query), [view.query])
   const page = useRef<HTMLElement>(null)
   const article = useRef<HTMLElement>(null)
   const head = useRef<HTMLElement>(null)
-  const matching = tutorialTopics.filter(entry => tutorialMatchesSearch(entry, view.query))
+  const matching = useMemo(() => words.length ? tutorialTopics.filter(entry => tutorialMatchesSearch(entry, words)) : tutorialTopics, [tutorialTopics, words])
   const topics = view.category === 'all' ? matching : matching.filter(entry => entry.category === view.category)
   const current = view.open === null ? undefined : tutorialTopics.find(entry => entry.id === view.open)
   // 上一篇、下一篇在点进来的那一组里走；从别处直接打开的、或者这一篇不在当前筛选里，就在全部教程里走。
