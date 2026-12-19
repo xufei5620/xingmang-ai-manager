@@ -1594,6 +1594,39 @@ test('an empty chat says where conversations go, and its examples only fill the 
   } finally { await page.close() }
 })
 
+for (const selectAll of [true, false]) {
+  test(`a chat example keeps the user's immediate ${selectAll ? 'select all' : 'move to the start'}`, async () => {
+    const page = await open()
+    try {
+      await ready(page)
+      // 一次页面调用把选区改在下一帧之前，分开两次操作可能刚好错过这个时机。
+      const selection = await page.getByTestId('chat-example-3').evaluate(async (button, selectAll) => {
+        button.click()
+        await Promise.resolve()
+        const input = document.querySelector('#chatIn')
+        if (!(input instanceof HTMLTextAreaElement) || !input.value || input !== document.activeElement) throw new Error('example did not fill the focused composer')
+        if (selectAll) input.select()
+        else input.setSelectionRange(0, 0)
+        await new Promise((resolve) => requestAnimationFrame(resolve))
+        return [input.selectionStart, input.selectionEnd]
+      }, selectAll)
+      const text = '帮我写一条朋友圈文案，卖的是'
+      assert.deepEqual(selection, [0, selectAll ? text.length : 0])
+      const input = page.getByTestId('chat-composer-input')
+      if (selectAll) {
+        await page.keyboard.press('Delete')
+        assert.equal(await input.inputValue(), '')
+        await page.getByTestId('chat-mode').getByRole('button', { name: '图片生成', exact: true }).click()
+        assert.equal(await page.getByTestId('chat-empty').locator('.chat-empty-examples').getByRole('button').count(), 6)
+      } else {
+        await page.keyboard.insertText('请')
+        assert.equal(await input.inputValue(), '请' + text)
+      }
+      assert.equal((await calls(page, 'start')).length, 0)
+    } finally { await page.close() }
+  })
+}
+
 async function assertKeepsChatMounted(page) {
   assert.match(await page.evaluate(() => window.chatHarness.tryWorksImport()), /未保存/)
   assert.equal(await page.evaluate(() => window.chatHarness.reloadCreate()), false)
