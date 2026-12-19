@@ -155,7 +155,7 @@ interface WatcherHarness {
   breakWatch(): void
   filePath(sessionId: string): string
   relative(sessionId: string): string
-  watchFails: { current: boolean }
+  watchFails: { current: boolean | Error }
 }
 
 function watcherHarness(options: { onPayloadTooLarge?: (event: CodexPayloadTooLargeEvent) => void; clock?: { current: number } } = {}): WatcherHarness {
@@ -168,7 +168,7 @@ function watcherHarness(options: { onPayloadTooLarge?: (event: CodexPayloadTooLa
   const scheduled: Array<{ callback: () => void; delayMs: number }> = []
   const delays: number[] = []
   const logs: string[] = []
-  const watchFails = { current: false }
+  const watchFails: WatcherHarness['watchFails'] = { current: false }
   let onChange: ((fileName: string | null) => void) | null = null
   let onError: (() => void) | null = null
   const watcher = createCodexRolloutWatcher({
@@ -181,7 +181,8 @@ function watcherHarness(options: { onPayloadTooLarge?: (event: CodexPayloadTooLa
     now: () => options.clock?.current ?? now,
     log: (_level, event) => { logs.push(event) },
     watch(directory, change, error) {
-      if (watchFails.current) throw new Error('ENOENT')
+      if (watchFails.current instanceof Error) throw watchFails.current
+      if (watchFails.current) throw Object.assign(new Error('missing'), { code: 'ENOENT' })
       expect(directory).toBe(sessionsDirectory)
       onChange = change
       onError = error
@@ -413,6 +414,41 @@ describe('codex rollout watcher', () => {
     run.touch(run.relative(sessionA))
     await run.watcher.flush()
     expect(run.found).toEqual([])
+    expect(run.scheduled).toEqual([])
+  })
+
+  it('backs off on persistent errors, discovers new records without notifications and restores the watch', async () => {
+    const run = watcherHarness()
+    run.watchFails.current = Object.assign(new Error('permission denied'), { code: 'EACCES' })
+    run.watcher.start()
+    expect(run.logs).toEqual(['codex-payload.watch-retry'])
+    run.fire(60_000)
+    run.fire(300_000)
+    run.fire(900_000)
+    expect(run.logs).toEqual([
+      'codex-payload.watch-retry',
+      'codex-payload.watch-retry',
+      'codex-payload.watch-retry',
+      'codex-payload.watch-degraded',
+    ])
+    // 正常的轮询只认识收到过通知的文件。监听坏了以后开始的新对话也得找得到。
+    writeRollout(run.filePath(sessionA), `${turnFailedLine(lineOneUrl)}\n`, now)
+    run.fire(30_000)
+    await run.watcher.flush()
+    expect(run.found.map((event) => event.sessionId)).toEqual([sessionA])
+    run.fire(900_000)
+    expect(run.logs).toHaveLength(4)
+    run.watchFails.current = false
+    run.fire(900_000)
+    await run.watcher.flush()
+    expect(run.logs.at(-1)).toBe('codex-payload.watch-started')
+    writeRollout(run.filePath(sessionB), `${turnFailedLine(lineTwoUrl)}\n`, now)
+    run.touch(run.relative(sessionB))
+    await run.watcher.flush()
+    expect(run.found.map((event) => event.sessionId)).toEqual([sessionA, sessionB])
+    run.breakWatch()
+    expect(run.scheduled.filter((entry) => entry.delayMs === 60_000)).toHaveLength(1)
+    run.watcher.dispose()
     expect(run.scheduled).toEqual([])
   })
 

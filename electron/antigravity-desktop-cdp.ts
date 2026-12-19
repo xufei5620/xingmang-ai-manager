@@ -378,7 +378,10 @@ function defaultWebSocket(url: string): AntigravityCdpSocket {
 }
 
 function defaultDelay(milliseconds: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, milliseconds))
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, milliseconds)
+    timer.unref?.()
+  })
 }
 
 function messageText(data: unknown): string | null {
@@ -416,6 +419,7 @@ function waitForOpen(socket: AntigravityCdpSocket): Promise<void> {
       cleanup()
       reject(new Error('调试连接超时'))
     }, socketOpenTimeoutMs)
+    timer.unref?.()
     function cleanup(): void {
       clearTimeout(timer)
       socket.removeEventListener('open', onOpen)
@@ -483,6 +487,7 @@ function connectCdp(
           pending.delete(id)
           reject(new Error(`调试命令 ${method} 超时`))
         }, commandTimeoutMs)
+        timer.unref?.()
         pending.set(id, { resolve, reject, timer })
         try {
           socket.send(JSON.stringify(sessionId ? { id, method, params, sessionId } : { id, method, params }))

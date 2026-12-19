@@ -562,6 +562,9 @@ export async function restoreDarwinGrokAgentLink(snapshot: DarwinGrokAgentLinkSn
   await replaceGrokBinLink(snapshot.agentLinkPath, snapshot.linkTarget, '.agent-rollback-')
 }
 
+// 取消也会触发回滚。旧链接没能恢复时，安装服务必须优先报告这件事，不能接着换源或只说已取消。
+export class GrokLinkRollbackError extends Error {}
+
 /** Keeps rollback active until lifecycle work and every caller-supplied service verification succeed. */
 export async function runDarwinGrokPostInstallTransaction<T>(
   options: DarwinGrokPostInstallTransactionOptions<T>,
@@ -577,7 +580,10 @@ export async function runDarwinGrokPostInstallTransaction<T>(
       await restoreDarwinGrokAgentLink(agentSnapshot)
     } catch (rollbackError) {
       const detail = rollbackError instanceof Error ? rollbackError.message : String(rollbackError)
-      throw new Error(`Grok CLI 安装后验证失败，且旧版本回滚失败：${detail}`, { cause: error })
+      throw new GrokLinkRollbackError(
+        'Grok CLI 旧版本回滚失败，工具当前可能无法打开。请在首页重新安装；如仍失败，请联系客服。',
+        { cause: new Error(detail, { cause: error }) },
+      )
     }
     throw error
   }

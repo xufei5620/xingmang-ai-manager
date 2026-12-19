@@ -3215,6 +3215,7 @@ if (!hasSingleInstanceLock) {
       codexRemote.dispose()
     })
     quitCleanup.add('business-services', () => {
+      systemService.antigravity?.dispose()
       accountRestoreRetry.dispose()
       for (const business of businesses.values()) {
         business.chatService.dispose()

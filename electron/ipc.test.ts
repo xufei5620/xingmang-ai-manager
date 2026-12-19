@@ -12469,6 +12469,7 @@ describe('parseRunningToolsProviders', () => {
 describe('Antigravity channels', () => {
   function antigravityStub() {
     const stub: AntigravityService = {
+      dispose: vi.fn(),
       inspect: vi.fn(async () => ({ supported: true, cliInstalled: false, desktopInstalled: true, configured: false })),
       install: vi.fn(async () => ({ status: { supported: true, cliInstalled: true, desktopInstalled: false, configured: true } })),
       configure: vi.fn(async () => ({ supported: true, cliInstalled: true, desktopInstalled: false, configured: true })),

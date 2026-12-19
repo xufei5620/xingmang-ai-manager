@@ -10,6 +10,11 @@ import { installProgressLabel } from './install-stage-text'
 import { clientLaunchProgressLabel } from './launch-notice'
 import { antigravityJobKey, antigravityProgressLabel } from './antigravity'
 
+// IPC 只保留错误消息。Grok 取消时如果旧链接没能恢复，不能把这次失败说成「已取消」或「已还原」。
+export function grokRollbackFailed(key: string, cause: unknown): boolean {
+  return key === 'grok' && errorMessage(cause).includes('旧版本回滚失败')
+}
+
 export interface ToolJob {
   label: string
   percent?: number
@@ -421,7 +426,7 @@ export function useToolbox(bridge: XingmangApi | null, enabled: boolean, scope: 
     } catch (cause) {
       // 用户自己点的取消不是失败：吞掉这次拒绝，调用方按「没做完」处理，
       // 界面就不会再弹一条红色的「安装工具没有完成」，也不发「没装上」的通知。
-      if (cancelRequests.current.has(key)) return false
+      if (cancelRequests.current.has(key) && !grokRollbackFailed(key, cause)) return false
       notify(false)
       throw cause
     } finally {

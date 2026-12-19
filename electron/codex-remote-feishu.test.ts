@@ -139,7 +139,7 @@ interface Harness {
   logs: string[]
 }
 
-function harness(credential: string | null, respond: (url: string, init: RequestInit) => Response): Harness {
+function harness(credential: string | null, respond: (url: string, init: RequestInit) => Response | Promise<Response>): Harness {
   const logs: string[] = []
   const fetchMock = vi.fn(async (input: URL | RequestInfo, init?: RequestInit) => respond(String(input), init ?? {}))
   return {
@@ -683,6 +683,64 @@ describe('codex-remote-feishu send retries', () => {
       .filter(([url]) => String(url).includes('/im/v1/messages'))
       .map(([, init]) => JSON.parse(String((init as RequestInit).body)) as Record<string, unknown>)
   }
+
+  it('aborts a Feishu post already in flight on disable but lets the farewell through', async () => {
+    const signals: AbortSignal[] = []
+    const h = harness(serializeFeishuCredential({ appId, appSecret }), (url, init) => {
+      if (url.includes('/im/v1/messages') && init.signal) {
+        signals.push(init.signal)
+        if (signals.length === 1) return new Promise<Response>(() => undefined)
+      }
+      return defaultRespond(url)
+    })
+    const channel = await startChannel(h)
+    const pending = channel.send(peer, { kind: 'text', text: '做完了' })
+    await vi.waitFor(() => expect(signals).toHaveLength(1))
+    channel.cancelPendingSends?.()
+    expect(signals[0].aborted).toBe(true)
+    await expect(pending).rejects.toThrow('飞书遥控已关闭')
+    await channel.send(peer, { kind: 'text', text: '已关闭' })
+    expect(signals.map((signal) => signal.aborted)).toEqual([true, false])
+    expect(h.logs).not.toContain('feishu.send-retry')
+    await channel.stop()
+  })
+
+  it('aborts a Feishu token lookup on stop before it can post through a later run', async () => {
+    const signals: AbortSignal[] = []
+    const h = harness(serializeFeishuCredential({ appId, appSecret }), (url, init) => {
+      if (url.endsWith('/tenant_access_token/internal') && init.signal) {
+        signals.push(init.signal)
+        return new Promise<Response>(() => undefined)
+      }
+      return defaultRespond(url)
+    })
+    const channel = await startChannel(h)
+    const pending = channel.send(peer, { kind: 'text', text: '做完了' })
+    await vi.waitFor(() => expect(signals).toHaveLength(1))
+    await channel.stop()
+    expect(signals[0].aborted).toBe(true)
+    await expect(pending).rejects.toThrow()
+    expect(sendBodies(h)).toEqual([])
+  })
+
+  it('aborts a Feishu image and a card update on stop', async () => {
+    const signals: AbortSignal[] = []
+    const h = harness(serializeFeishuCredential({ appId, appSecret }), (url, init) => {
+      if (url.includes('/im/v1/messages') && init.signal) {
+        signals.push(init.signal)
+        return new Promise<Response>(() => undefined)
+      }
+      return defaultRespond(url)
+    })
+    const channel = await startChannel(h)
+    const image = channel.fetchImage?.('om_1/img_v3_test', 1024)
+    const card = channel.updateProgress?.('om_progress_1', { state: 'done', steps: [] })
+    await vi.waitFor(() => expect(signals).toHaveLength(2))
+    await channel.stop()
+    expect(signals.every((signal) => signal.aborted)).toBe(true)
+    await expect(image).resolves.toEqual({ ok: false, reason: 'failed' })
+    await expect(card).rejects.toThrow()
+  })
 
   it('sends again after the network drops, with the same uuid so Feishu delivers it once', async () => {
     let sends = 0

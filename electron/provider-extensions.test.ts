@@ -687,6 +687,37 @@ describe('ProviderExtensionService list facade', () => {
     expect(snapshot.items.some((item) => item.kind === 'skill')).toBe(false)
   })
 
+  it('checks up to four distinct sources at once and shares a failed lookup without delaying other items', async () => {
+    const home = temporaryDirectory()
+    const packages = ['bad', 'bad', 'bad', 'bad', 'one', 'two', 'three', 'four', 'five']
+    write(path.join(home, '.claude.json'), JSON.stringify({
+      mcpServers: Object.fromEntries(packages.map((name, index) => [
+        `server${index}`, { command: 'npx', args: ['-y', `@acme/${name}@1.0.0`] },
+      ])),
+    }))
+    let active = 0
+    let peak = 0
+    const calls: string[] = []
+    const service = new ProviderExtensionService({
+      homeDirectory: home,
+      invoke: async () => '[]',
+      inspectSource: async (input) => {
+        calls.push(input.locator)
+        active += 1
+        peak = Math.max(peak, active)
+        await new Promise<void>((resolve) => setImmediate(resolve))
+        active -= 1
+        if (input.locator === '@acme/bad') throw new Error('offline')
+        return { currentVersion: input.currentVersion, latestVersion: '2.0.0' }
+      },
+    })
+    const snapshot = await service.list('claude')
+    expect(peak).toBe(4)
+    expect(calls.sort()).toEqual([...new Set(packages)].map((name) => `@acme/${name}`).sort())
+    expect(snapshot.items.filter((item) => item.update.state === 'check-failed')).toHaveLength(4)
+    expect(snapshot.items.filter((item) => item.update.state === 'update-available')).toHaveLength(5)
+  })
+
   it('deduplicates identical remote source checks within one snapshot', async () => {
     const home = temporaryDirectory()
     write(path.join(home, '.claude.json'), JSON.stringify({

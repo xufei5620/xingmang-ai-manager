@@ -1863,11 +1863,41 @@ describe('Codex CLI commands and the installation queue', () => {
     // 排着队时取消就出队，不用等前面装完；回的列表照样排在安装后面。
     await new Promise<void>((resolve) => setImmediate(resolve))
     expect(queue.snapshot()).toEqual({ activeKeys: ['cli:install:codex'], pendingKeys: ['extension:codex:2'] })
+    expect(calls).toEqual([])
+    expect(service.cancelMcpLogin('remote_server')).toBe(false)
 
     releaseInstall()
     await install
     await expect(login).resolves.toEqual([expect.objectContaining({ name: 'remote_server' })])
     expect(calls[0]).toBe('mcp list --json')
     expect(calls).not.toContain('mcp login remote_server')
+  })
+
+  it('acknowledges cancellation before a queued list confirms the browser already authorized the connection', async () => {
+    const queue = new InstallationQueue({ claimsOf: resolveInstallationQueueClaims })
+    let sequence = 0
+    const calls: string[] = []
+    const service = new CodexExtensionService({
+      homeDirectory: temporaryDirectory(),
+      queueCliCommand: (run, signal) => queue.enqueue(extensionCommandQueueKey('codex', ++sequence), run, { signal }),
+      invoke: async (argv, options) => {
+        calls.push(argv.join(' '))
+        if (argv[1] === 'login') return new Promise<string>((_, reject) => {
+          options?.signal?.addEventListener('abort', () => reject(new Error('cancelled')), { once: true })
+        })
+        return argv[0] === 'plugin' ? pluginCatalog() : mcpList([{ ...httpMcp('remote_server'), auth_status: 'o_auth' }])
+      },
+    })
+    const login = service.loginMcpServer('remote_server')
+    let releaseInstall!: () => void
+    const install = queue.enqueue('cli:install:codex', () => new Promise<void>((resolve) => { releaseInstall = resolve }))
+    expect(service.cancelMcpLogin('remote_server')).toBe(true)
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    expect(queue.snapshot()).toEqual({ activeKeys: ['cli:install:codex'], pendingKeys: ['extension:codex:2'] })
+    expect(calls).toEqual(['mcp login remote_server'])
+    releaseInstall()
+    await install
+    await expect(login).resolves.toEqual([expect.objectContaining({ name: 'remote_server', authStatus: 'o_auth' })])
+    expect(calls[1]).toBe('mcp list --json')
   })
 })

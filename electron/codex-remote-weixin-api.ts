@@ -552,6 +552,7 @@ export async function downloadWeixinImage(
   fetchImpl: typeof fetch,
   ref: WeixinImageRef,
   maxBytes: number,
+  signal?: AbortSignal,
 ): Promise<RemoteImageFetchResult & { failure?: string }> {
   if (!ref.encryptQueryParam) return { ok: false, reason: 'failed', failure: 'no-location' }
   let response
@@ -564,6 +565,7 @@ export async function downloadWeixinImage(
       timeoutMs: imageTimeoutMs,
       maxResponseBytes: maxBytes + 16,
       label: '微信',
+      ...(signal ? { signal } : {}),
     })
   } catch (error) {
     if (error instanceof RemoteHttpError && error.reason === 'oversize') return { ok: false, reason: 'too-large' }
@@ -626,7 +628,8 @@ export async function notifyWeixinLifecycle(context: WeixinIlinkContext, token: 
     method: 'POST',
     headers: botHeaders(token),
     body: { base_info: baseInfo(context.botAgent) },
-    timeoutMs: notifyTimeoutMs,
+    // 停用通知不延用已取消的轮询信号，单独给三秒收尾。
+    timeoutMs: phase === 'stop' ? 3_000 : notifyTimeoutMs,
     maxResponseBytes: smallResponseBytes,
     label: '微信',
     signal: context.signal,
