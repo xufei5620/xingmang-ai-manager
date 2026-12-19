@@ -925,6 +925,49 @@ test('group fetch failure can be retried without clearing the user draft', async
   } finally { await page.close() }
 })
 
+test('keyboard refresh keeps the model menu focused, navigable and dismissible while busy and after it settles', async () => {
+  const page = await open('deferPreparation=1')
+  try {
+    await page.waitForFunction(() => window.chatHarness.calls.some((entry) => entry.method === 'prepare' && entry.input === 'group-a'))
+    await page.evaluate(() => window.chatHarness.finishPreparation())
+    await ready(page)
+    await allPrepared(page)
+    const trigger = page.getByTestId('chat-model')
+    const menu = await modelMenu(page)
+    const refresh = menu.getByTestId('chat-group-prepare')
+    await menu.locator('[role=menuitemradio]:focus').waitFor()
+    for (const closeWhileBusy of [false, true]) {
+      await page.keyboard.press('End')
+      assert.equal(await refresh.evaluate((button) => button === document.activeElement), true)
+      await page.keyboard.press('Enter')
+      await menu.locator('[aria-busy=true]').waitFor()
+      assert.equal(await refresh.evaluate((button) => button === document.activeElement), true, 'busy refresh keeps keyboard focus')
+      const before = (await calls(page, 'groups')).length
+      await page.keyboard.press('Enter')
+      assert.equal((await calls(page, 'groups')).length, before, 'busy refresh cannot run twice')
+      await page.keyboard.press('ArrowUp')
+      assert.equal(await menu.locator('[role=menuitemradio]:focus').count(), 1)
+      await page.keyboard.press('End')
+      if (!closeWhileBusy) {
+        await page.evaluate(() => window.chatHarness.finishPreparation())
+        await allPrepared(page)
+        assert.equal(await refresh.evaluate((button) => button === document.activeElement), true, 'the completed refresh stays focused')
+      }
+      await page.keyboard.press('Escape')
+      await menu.waitFor({ state: 'detached' })
+      assert.equal(await trigger.evaluate((button) => button === document.activeElement), true)
+      if (closeWhileBusy) {
+        await page.evaluate(() => window.chatHarness.finishPreparation())
+        await allPrepared(page)
+        assert.equal(await trigger.evaluate((button) => button === document.activeElement), true)
+      } else {
+        await page.keyboard.press('Enter')
+        await menu.locator('[role=menuitemradio]:focus').waitFor()
+      }
+    }
+  } finally { await page.close() }
+})
+
 test('opening the model menu refreshes the group list, reads only a newly added group and keeps the draft and model; 刷新模型 reads every group again', async () => {
   const page = await open('preferredGroup=1')
   try {
@@ -1551,6 +1594,87 @@ test('an empty chat says where conversations go, and its examples only fill the 
   } finally { await page.close() }
 })
 
+async function assertKeepsChatMounted(page) {
+  assert.match(await page.evaluate(() => window.chatHarness.tryWorksImport()), /未保存/)
+  assert.equal(await page.evaluate(() => window.chatHarness.reloadCreate()), false)
+  assert.equal((await calls(page, 'unmount')).length, 0)
+}
+
+test('a pending attachment blocks import and reload until the picker or paste returns', async () => {
+  const page = await open('holdAttachments=1')
+  try {
+    await ready(page)
+    await pickModel(page, 'claude-test')
+    await page.getByTestId('chat-attach-image').click()
+    await assertKeepsChatMounted(page)
+    await page.evaluate(() => window.chatHarness.releaseAttachment())
+    await page.locator('.chat-draft-image').waitFor()
+    await page.getByTestId('chat-composer-input').evaluate((element) => {
+      const data = new DataTransfer()
+      data.items.add(new File(['image'], 'shot.png', { type: 'image/png' }))
+      element.dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }))
+    })
+    await assertKeepsChatMounted(page)
+    await page.evaluate(() => window.chatHarness.releaseAttachment())
+    await page.locator('.chat-draft-image').nth(1).waitFor()
+    await page.evaluate(() => window.chatHarness.queueTextFiles([{ name: 'test.txt', size: 5, text: 'hello', truncated: false }]))
+    await page.getByTestId('chat-attach-file').click()
+    await assertKeepsChatMounted(page)
+    await page.evaluate(() => window.chatHarness.releaseAttachment())
+    await page.getByTestId('chat-draft-files').waitFor()
+    assert.equal(await page.evaluate(() => window.chatHarness.reloadCreate()), true)
+    assert.equal((await calls(page, 'unmount')).length, 1)
+    const draft = (await saved(page)).draftConversation
+    assert.equal(draft.draftImages.length, 2)
+    assert.equal(draft.draftFiles[0].name, 'test.txt')
+  } finally { await page.close() }
+})
+
+test('an unsaved phrase blocks import and reload even while chat is hidden, until saved', async () => {
+  const page = await open('strict=1')
+  try {
+    await ready(page)
+    await page.getByTestId('chat-phrases-open').click()
+    const input = page.getByTestId('chat-phrase-input')
+    await input.fill('还没存的新常用语')
+    await assertKeepsChatMounted(page)
+    await page.evaluate(() => window.chatHarness.setActive(false))
+    await page.getByTestId('page-chat').waitFor({ state: 'hidden' })
+    await assertKeepsChatMounted(page)
+    await page.evaluate(() => window.chatHarness.setActive(true))
+    assert.equal(await input.inputValue(), '还没存的新常用语')
+    await page.getByTestId('chat-phrase-save').click()
+    assert.equal(await page.evaluate(() => window.chatHarness.reloadCreate()), true)
+    assert.equal((await saved(page)).phrases[0], '还没存的新常用语')
+  } finally { await page.close() }
+})
+
+test('closing the phrases dialog from its footer protects unsaved text', async () => {
+  const page = await open()
+  try {
+    await ready(page)
+    await page.getByTestId('chat-phrases-open').click()
+    const dialog = page.getByTestId('chat-phrases-dialog')
+    const input = dialog.getByTestId('chat-phrase-input')
+    await input.fill('这句还没存')
+    await dialog.getByTestId('chat-phrases-close').click()
+    assert.equal(await dialog.getByRole('alert').count(), 1)
+    await dialog.getByRole('button', { name: '继续编辑' }).click()
+    assert.equal(await input.inputValue(), '这句还没存')
+    await dialog.getByTestId('chat-phrases-close').click()
+    await dialog.getByRole('button', { name: '不保存' }).click()
+    await dialog.waitFor({ state: 'detached' })
+    await page.getByTestId('chat-phrases-open').click()
+    await input.fill('已保存的话')
+    await dialog.getByTestId('chat-phrase-save').click()
+    await input.fill('未保存的新句子')
+    await dialog.getByTestId('chat-phrase-use').click()
+    await dialog.getByRole('button', { name: '继续编辑' }).click()
+    assert.equal(await input.inputValue(), '未保存的新句子')
+    assert.equal(await page.getByTestId('chat-composer-input').inputValue(), '')
+  } finally { await page.close() }
+})
+
 test('saved phrases fill the composer without sending, survive a reload and can be deleted', async () => {
   const page = await open()
   try {
@@ -1588,6 +1712,59 @@ test('saved phrases fill the composer without sending, survive a reload and can 
     await waitSaved(page, (workspace) => !workspace.phrases)
     await reopened.getByTestId('chat-phrases-close').click()
     await reopened.waitFor({ state: 'detached' })
+  } finally { await page.close() }
+})
+
+test('re-reading history while attaching a file waits for the new file before replacing the page', async () => {
+  const page = await open('historyReadFail=1&holdAttachments=1')
+  try {
+    await ready(page)
+    await allPrepared(page)
+    const read = page.getByTestId('chat-history-reload')
+    await page.evaluate(() => {
+      window.chatHarness.failHistoryReads(false)
+      window.chatHarness.queueTextFiles([{ name: '新附件.txt', text: 'hello', size: 5, truncated: false }])
+    })
+    await page.getByTestId('chat-attach-file').click()
+    assert.equal(await read.isDisabled(), true)
+    await page.evaluate(() => window.chatHarness.releaseAttachment())
+    await page.getByTestId('chat-draft-files').waitFor()
+    await read.click()
+    await read.waitFor({ state: 'detached' })
+    await page.getByTestId('chat-draft-files').waitFor()
+    assert.match(await page.getByTestId('chat-draft-files').textContent(), /新附件\.txt/)
+    await waitSaved(page, (workspace) => workspace.draftConversation?.draftFiles?.[0]?.text === 'hello')
+  } finally { await page.close() }
+})
+
+test('keeps a file-only draft through an attempted works import, reload and failed save', async () => {
+  const page = await open()
+  try {
+    await ready(page)
+    await page.getByTestId('chat-composer-input').fill('原来没写完的文字')
+    await waitSaved(page, (workspace) => workspace.draftConversation?.draft === '原来没写完的文字')
+    const previousId = (await saved(page)).draftConversation.id
+    await page.goto(`${base}/src/renderer-v2/features/chat/browser-fixture.html?historyReadFail=1`)
+    await ready(page)
+    await page.evaluate(() => window.chatHarness.queueTextFiles([{ name: 'test.txt', size: 5, text: 'hello', truncated: false }]))
+    await page.getByTestId('chat-attach-file').click()
+    await page.getByTestId('chat-draft-files').waitFor()
+    await page.evaluate(() => window.chatHarness.failHistoryReads(false))
+    assert.match(await page.evaluate(() => window.chatHarness.tryWorksImport()), /重新读取/)
+    await page.evaluate(() => window.chatHarness.failHistoryWrites(true))
+    await page.getByTestId('chat-history-reload').click()
+    await page.getByTestId('chat-history-reload').waitFor({ state: 'detached' })
+    await allPrepared(page)
+    assert.match(await page.getByTestId('chat-draft-files').textContent(), /test\.txt/)
+    assert.match(await page.evaluate(() => window.chatHarness.tryWorksImport()), /未保存/)
+    await page.evaluate(() => window.chatHarness.failHistoryWrites(false))
+    assert.equal(await page.evaluate(() => window.chatHarness.tryWorksImport()), 'ok')
+    assert.equal((await saved(page)).draftConversation.draftFiles[0].name, 'test.txt')
+    await page.goto(`${base}/src/renderer-v2/features/chat/browser-fixture.html`)
+    await page.getByTestId('chat-draft-files').waitFor()
+    await page.getByTestId(`chat-conversation-${previousId}`).click()
+    assert.equal(await page.getByTestId('chat-composer-input').inputValue(), '原来没写完的文字')
+    assert.equal(await page.getByTestId('chat-draft-files').count(), 0)
   } finally { await page.close() }
 })
 
@@ -1716,6 +1893,37 @@ test('the composer starts one line high, grows with the text and scrolls inside 
     assert.ok(Math.abs(full.height - (8 * one.line + 6)) <= 1, `stops at eight lines (${full.height})`)
     assert.equal(full.scrolls, true)
   } finally { await page.close() }
+})
+
+test('a reference image and nine lines leave the send button reachable in short windows', async () => {
+  for (const [width, height, sidebar, theme] of [[1280, 448, 224, 'light'], [1164, 407, 60, 'dark']]) {
+    const page = await open(`video=1&theme=${theme}`)
+    try {
+      await ready(page)
+      await allPrepared(page)
+      // 夹具没有外壳，扣掉侧栏、顶栏和状态栏，和主窗口一样裁掉创作页之外的内容。
+      await page.setViewportSize({ width, height })
+      await page.locator('#root').evaluate((root, sidebar) => {
+        Object.assign(root.style, { width: `calc(100% - ${sidebar}px)`, height: 'calc(100% - 72px)', overflow: 'hidden' })
+      }, sidebar)
+      await page.getByTestId('chat-mode').getByRole('button', { name: '图片生成' }).click()
+      await page.getByTestId('chat-attach-image').click()
+      await page.getByTestId('chat-draft-images').waitFor()
+      const prompt = Array.from({ length: 9 }, (_, index) => `第 ${index + 1} 行`).join('\n')
+      await page.getByTestId('chat-composer-input').fill(prompt)
+      const sendButton = page.getByTestId('chat-send')
+      const geometry = await sendButton.evaluate((button) => {
+        const frame = document.querySelector('#root').getBoundingClientRect()
+        const send = button.getBoundingClientRect()
+        return { bottom: send.bottom, limit: frame.bottom, hit: button.contains(document.elementFromPoint(send.x + send.width / 2, send.y + send.height / 2)) }
+      })
+      assert.ok(geometry.bottom <= geometry.limit && geometry.hit, `${width}×${height} ${JSON.stringify(geometry)}`)
+      await sendButton.click()
+      const image = await nextCall(page, 'image', 0)
+      assert.equal(image.prompt, prompt)
+      assert.equal(image.sourceAssetIds.length, 1)
+    } finally { await page.close() }
+  }
 })
 
 test('the conversation list groups by day, finds by title and clears everything after one confirmation', async () => {
@@ -1863,6 +2071,129 @@ test('a message typed while offline stays in the composer and goes out from the 
     await page.waitForFunction(() => window.chatHarness.calls.some((item) => item.method === 'start'))
     assert.deepEqual((await calls(page, 'start'))[0].input.messages.at(-1), { role: 'user', content: 'sent after reconnecting' })
     assert.equal(await page.getByTestId('chat-send-retry').count(), 0)
+  } finally { await page.close() }
+})
+
+test('an offline message edit stays in its dialog and can be resent after reconnecting without replacing a separate draft', async () => {
+  const page = await open()
+  try {
+    const first = await send(page, '第一版')
+    await emit(page, { type: 'complete', requestId: first.requestId })
+    await page.getByTestId('chat-composer-input').fill('下一条的草稿')
+    await page.getByRole('button', { name: '编辑后重新发送' }).click()
+    await page.getByTestId('chat-edit-input').fill('第二版')
+    await page.context().setOffline(true)
+    const resend = page.getByTestId('chat-edit-send')
+    await resend.click({ force: true })
+    assert.equal(await page.getByTestId('chat-edit-dialog').count(), 1)
+    assert.match(await page.getByTestId('chat-edit-dialog').getByRole('alert').textContent(), /网络未连接/)
+    assert.equal(await page.getByTestId('chat-edit-input').inputValue(), '第二版')
+    assert.equal(await page.getByTestId('chat-send-retry').count(), 0)
+    assert.equal((await calls(page, 'start')).length, 1)
+    await assertKeepsChatMounted(page)
+    await page.context().setOffline(false)
+    await resend.click()
+    const edited = await nextCall(page, 'start', 1)
+    assert.deepEqual(edited.messages, [{ role: 'user', content: '第二版' }])
+    assert.equal(await page.getByTestId('chat-composer-input').inputValue(), '下一条的草稿')
+    assert.equal(await page.locator('.chat-message[data-role=user]').count(), 1)
+    await emit(page, { type: 'complete', requestId: edited.requestId })
+    await page.getByTestId('chat-send').waitFor()
+    assert.equal(await page.evaluate(() => window.chatHarness.reloadCreate()), true)
+  } finally { await page.close() }
+})
+
+test('an offline video edit returns from the price dialog to the same edit and asks again after reconnecting', async () => {
+  const page = await open('video=1')
+  try {
+    await enterVideoMode(page)
+    const first = await startVideo(page, '雨天')
+    await page.evaluate((id) => window.chatHarness.completeVideo(id), first.requestId)
+    await page.locator('[data-testid=chat-video][data-state=done]').waitFor()
+    await page.getByRole('button', { name: '编辑后重新发送' }).click()
+    await page.getByTestId('chat-edit-input').fill('雪天')
+    await page.getByTestId('chat-edit-send').click()
+    const confirm = page.getByTestId('chat-confirm').getByRole('button', { name: '开始生成' })
+    await confirm.waitFor()
+    await page.context().setOffline(true)
+    await confirm.click()
+    assert.equal(await page.getByTestId('chat-edit-dialog').count(), 1)
+    assert.equal(await page.getByTestId('chat-edit-input').inputValue(), '雪天')
+    await assertKeepsChatMounted(page)
+    await page.context().setOffline(false)
+    await page.getByTestId('chat-edit-send').click()
+    await confirm.waitFor()
+    assert.match(await page.getByTestId('chat-confirm').textContent(), /预计约 \$0\.25/)
+    assert.equal((await calls(page, 'video')).length, 1)
+    await confirm.click()
+    assert.equal((await nextCall(page, 'video', 1)).prompt, '雪天')
+  } finally { await page.close() }
+})
+
+test('an offline retry expires when the draft, model or mode changes and cannot submit an unpriced video', async () => {
+  const page = await open('video=1')
+  try {
+    await ready(page)
+    await allPrepared(page)
+    const input = page.getByTestId('chat-composer-input')
+    const retry = page.getByTestId('chat-send-retry')
+    await input.fill('离线时的问题')
+    for (const change of [() => enterVideoMode(page), () => input.fill('问题已修改'), () => pickModel(page, 'claude-test')]) {
+      await page.context().setOffline(true)
+      await page.getByTestId('chat-send').click()
+      await retry.waitFor()
+      await page.context().setOffline(false)
+      await change()
+      assert.equal(await retry.count(), 0)
+      if ((await picked(page)).model === 'grok-imagine-video-1.5') {
+        await page.getByTestId('chat-send').click()
+        const dialog = page.getByTestId('chat-confirm')
+        assert.match(await dialog.textContent(), /预计约 \$0\.25/)
+        await dialog.getByRole('button', { name: '取消', exact: true }).click()
+        await page.getByTestId('chat-mode').getByRole('button', { name: '智能对话' }).click()
+      }
+    }
+    assert.equal((await calls(page, 'video')).length + (await calls(page, 'start')).length, 0)
+    assert.equal(await input.inputValue(), '问题已修改')
+  } finally { await page.close() }
+})
+
+test('adding a text file after an offline send invalidates the retry without replacing the draft', async () => {
+  const page = await open()
+  try {
+    await ready(page)
+    const input = page.getByTestId('chat-composer-input')
+    await input.fill('原始问题')
+    await page.context().setOffline(true)
+    await page.getByTestId('chat-send').click()
+    const retry = page.getByTestId('chat-send-retry')
+    await retry.waitFor()
+    await page.context().setOffline(false)
+    await page.evaluate(() => window.chatHarness.queueTextFiles([{ name: '附件.txt', text: 'new', size: 3, truncated: false }]))
+    await page.getByTestId('chat-attach-file').click()
+    await page.getByTestId('chat-draft-files').waitFor()
+    assert.equal(await retry.count(), 0)
+    assert.equal(await input.inputValue(), '原始问题')
+    assert.equal((await calls(page, 'start')).length, 0)
+  } finally { await page.close() }
+})
+
+test('an unchanged offline video retry asks for a new price confirmation', async () => {
+  const page = await open('video=1')
+  try {
+    await enterVideoMode(page)
+    const dialog = await askVideo(page, '确认后断网')
+    await page.context().setOffline(true)
+    await dialog.getByRole('button', { name: '开始生成' }).click()
+    await page.getByTestId('chat-send-retry').waitFor()
+    await page.context().setOffline(false)
+    await page.getByTestId('chat-send-retry').click()
+    assert.equal(await dialog.count(), 1)
+    assert.match(await dialog.textContent(), /预计约 \$0\.25/)
+    assert.equal((await calls(page, 'video')).length, 0)
+    await dialog.getByRole('button', { name: '开始生成' }).click()
+    assert.equal((await nextCall(page, 'video', 0)).prompt, '确认后断网')
+    assert.equal((await calls(page, 'video')).length, 1)
   } finally { await page.close() }
 })
 
@@ -2056,6 +2387,9 @@ test('a video is priced before it is sent, shows how far it is and ends as a cli
     // 带按钮的提示不会自己消失，直接看页面上那一条就行；点「查看」打开那条视频，提示跟着收起。
     const added = page.getByTestId('chat-toasts').getByRole('status')
     await added.getByText('已添加为「橘猫回家」的最后一个镜头', { exact: true }).waitFor()
+    const toast = await added.boundingBox()
+    const send = await page.getByTestId('chat-send').boundingBox()
+    assert.ok(toast && send && toast.y + toast.height <= send.y, 'an actionable toast must leave the send row accessible')
     await added.getByRole('button', { name: '查看', exact: true }).click()
     assert.equal(await nextCall(page, 'video-open-film', 0), 'film-cat')
     await added.waitFor({ state: 'detached' })
@@ -2109,6 +2443,7 @@ test('stopping a video before it reaches the server costs nothing, and after tha
     assert.equal((await calls(page, 'video-cancel')).length, 2)
     await page.evaluate((id) => window.chatHarness.finishVideoResume(id, 'clip'), sent.requestId)
     await page.locator('[data-testid=chat-video][data-state=done]').waitFor()
+    assert.equal(await page.getByText(videoCheckingText, { exact: true }).count(), 0)
     assert.equal((await calls(page, 'video')).length, 2)
 
     // 停下以后主进程说没有这一单（提交到一半就停了）：照没成功留着，不悄悄变回「已停止」。
@@ -2119,6 +2454,31 @@ test('stopping a video before it reaches the server costs nothing, and after tha
     const failed = page.locator('.chat-message[data-role=assistant][data-status=error]')
     await failed.waitFor()
     assert.match(await failed.locator('.chat-message-error').textContent(), /已停止等待；服务端可能仍在生成视频/)
+    assert.equal(await page.getByText(videoCheckingText, { exact: true }).count(), 0)
+  } finally { await page.close() }
+})
+
+test('video checks in different conversations keep independent notices', async () => {
+  const page = await open('video=1')
+  try {
+    await enterVideoMode(page)
+    const first = await startVideo(page, '第一段')
+    await page.getByTestId('chat-stop').click()
+    assert.equal(await nextCall(page, 'video-resume', 0), first.requestId)
+    await page.getByText(videoCheckingText, { exact: true }).waitFor()
+    await page.getByTestId('chat-conversation-new').click()
+    await page.getByTestId('chat-empty').waitFor()
+    assert.equal(await page.getByText(videoCheckingText, { exact: true }).count(), 0)
+    const second = await startVideo(page, '第二段')
+    await page.getByTestId('chat-stop').click()
+    assert.equal(await nextCall(page, 'video-resume', 1), second.requestId)
+    await page.getByText(videoCheckingText, { exact: true }).waitFor()
+    await page.evaluate((id) => window.chatHarness.finishVideoResume(id, 'clip'), first.requestId)
+    await waitSaved(page, (workspace) => workspace.conversations.some((item) => item.messages.at(-1)?.video?.clip))
+    assert.equal(await page.getByText(videoCheckingText, { exact: true }).count(), 1)
+    await page.evaluate((id) => window.chatHarness.finishVideoResume(id, 'clip'), second.requestId)
+    await page.locator('[data-testid=chat-video][data-state=done]').waitFor()
+    assert.equal(await page.getByText(videoCheckingText, { exact: true }).count(), 0)
   } finally { await page.close() }
 })
 
@@ -2267,6 +2627,14 @@ test('editing a sent video prompt asks the same priced question before paying ag
     await clip.waitFor()
     const from = (await calls(page, 'video')).length
     await page.getByRole('button', { name: '编辑后重新发送', exact: true }).click()
+    const edit = page.getByTestId('chat-edit-input')
+    await edit.fill('猫'.repeat(1501))
+    assert.equal(await page.getByTestId('chat-edit-send').isDisabled(), true)
+    assert.equal(await page.getByTestId('chat-edit-dialog').getByRole('alert').textContent(), '视频描述最多 1500 字，当前 1501 字，请删减后再发送。')
+    assert.equal(await edit.inputValue(), '猫'.repeat(1501))
+    assert.equal(await page.getByTestId('chat-confirm').count(), 0)
+    await edit.fill('猫'.repeat(1500))
+    assert.equal(await page.getByTestId('chat-edit-send').isDisabled(), false)
     await page.getByTestId('chat-edit-input').fill('一只橘猫在雪里慢慢走')
     await page.getByTestId('chat-edit-send').click()
     // 改了旧消息再发也是新的一段、单独计费：跟新发一样先问价，编辑框收起，什么都还没交。

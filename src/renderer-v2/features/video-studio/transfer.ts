@@ -85,9 +85,11 @@ export async function importVideoStudioProjects(
   bridge: Pick<VideoStudioLibraryBridge, 'readVideoStudioProjects' | 'writeVideoStudioProjects'>,
   scope: string,
   incoming: readonly VideoStudioProjectFile[],
+  assertCurrent?: () => void,
 ): Promise<{ added: number; skipped: number }> {
   if (!incoming.length) return { added: 0, skipped: 0 }
   const snapshot = await bridge.readVideoStudioProjects(scope)
+  assertCurrent?.()
   const plan = planVideoStudioImport(snapshot.projects, incoming)
   if (plan.put.length) await bridge.writeVideoStudioProjects({ scope, put: plan.put, remove: [] })
   return { added: plan.added, skipped: plan.skipped }

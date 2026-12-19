@@ -14328,6 +14328,150 @@ test('the chat page on screen when an import lands reads it again instead of sav
   } finally { await page.close() }
 })
 
+// #2534 P1-06：最后一笔可能正在自动保存，也可能由导入催存。写失败时不能卸页去读旧文件。
+test('an import waits for the last chat draft and leaves the page intact if it cannot save', async () => {
+  const page = await open('chatImport&transferWorks')
+  try {
+    await page.getByTestId('nav-chat').click()
+    const input = page.getByTestId('chat-composer-input')
+    await input.waitFor()
+    await page.evaluate(() => { window.v2Test.fail = 'writeAiChatHistory' })
+    await input.fill('本机未保存的草稿')
+    const settings = await openSettingsGroup(page, '备份迁移')
+    const before = await chatHistoryCalls(page, 'readAiChatHistory')
+    await settings.getByTestId('settings-transfer-import').click()
+    await expect(settings.locator('.v2-business-notice.is-error')).toContainText('本次未导入')
+    assert.equal(await chatHistoryCalls(page, 'readAiChatHistory'), before)
+    assert.equal(await chatHistoryCalls(page, 'importAppWorks'), 0)
+    await expect(input).toHaveValue('本机未保存的草稿')
+    await page.evaluate(() => { window.v2Test.fail = '' })
+    await settings.getByTestId('settings-transfer-import').click()
+    await waitForToast(page, '已导入 1 个对话。已导入 120 件作品，另有 8 件已存在于本机。')
+    await page.getByTestId('nav-chat').click()
+    await page.getByTestId('chat-conversation-from-old-computer').waitFor()
+    await expect(input).toHaveValue('本机未保存的草稿')
+    assert.equal(await chatHistoryCalls(page, 'importAppWorks'), 1)
+    await clean(page)
+  } finally { await page.close() }
+})
+
+// 复制作品可能要几分钟，期间又在创作页写了字：作品已经导入，只跳过最后那次刷新。
+test('a new unsaved draft during a works import defers only the refresh', async () => {
+  const page = await open('chatImport&transferWorks')
+  try {
+    await page.evaluate(() => {
+      const original = Object.getOwnPropertyDescriptor(window.xingmang, 'importAppWorks').value
+      window.xingmang.importAppWorks = async (token) => {
+        await new Promise((resolve) => { window.v2Test.releaseWorks = resolve })
+        return original(token)
+      }
+    })
+    const settings = await openSettingsGroup(page, '备份迁移')
+    await settings.getByTestId('settings-transfer-import').click()
+    await page.waitForFunction(() => Boolean(window.v2Test.releaseWorks))
+    await page.getByTestId('nav-chat').click()
+    await page.getByTestId('chat-conversation-from-old-computer').waitFor()
+    await page.evaluate(() => { window.v2Test.fail = 'writeAiChatHistory' })
+    const input = page.getByTestId('chat-composer-input')
+    await input.fill('复制作品时新写的字')
+    await page.evaluate(() => window.v2Test.releaseWorks())
+    await waitForToast(page, '已导入 1 个对话。已导入 120 件作品，另有 8 件已存在于本机。创作页仍有任务或内容尚未保存，暂未刷新。')
+    await expect(input).toHaveValue('复制作品时新写的字')
+    assert.equal(await chatHistoryCalls(page, 'importAppWorks'), 1)
+    await page.evaluate(() => { window.v2Test.fail = '' })
+    await input.fill('复制作品时新写的字，继续编辑')
+    await expect.poll(() => page.evaluate(() => window.v2Test.chatHistory().index)).toContain('复制作品时新写的字，继续编辑')
+    await clean(page)
+  } finally { await page.close() }
+})
+
+// 没打开过创作页时没有页面登记，选文件或读本机历史期间换号也不能沿用旧的导入。
+for (const stage of ['file picker', 'history read']) test(`a late import ${stage} cannot continue after the account changed without a chat page`, async () => {
+  const page = await open('chatImport&transferWorks')
+  try {
+    const settings = await openSettingsGroup(page, '备份迁移')
+    const picking = stage === 'file picker'
+    await page.evaluate((picking) => picking ? window.v2Test.holdNextImport() : window.v2Test.holdNextChatHistoryRead(), picking)
+    await settings.getByTestId('settings-transfer-import').click()
+    await expect.poll(() => chatHistoryCalls(page, picking ? 'importAppData' : 'readAiChatHistory')).toBe(1)
+    await page.evaluate(async () => {
+      const session = await window.xingmang.getAccountSession()
+      window.v2Test.emit('onAccountSessionChanged', { ...session, account: { ...session.account, userId: 18, username: 'another-user' } })
+    })
+    await expect(page.getByTestId('sidebar-account-open')).toContainText('another-user')
+    await page.evaluate((picking) => {
+      if (picking) window.v2Test.releaseImport()
+      else window.v2Test.releaseChatHistoryRead()
+      return new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+    }, picking)
+    assert.equal(await chatHistoryCalls(page, 'readAiChatHistory'), picking ? 0 : 1)
+    for (const method of ['writeAiChatHistory', 'importAppWorks']) assert.equal(await chatHistoryCalls(page, method), 0, method)
+    await clean(page)
+  } finally { await page.close() }
+})
+
+// #2534 P1-15：用真实外壳叠上更新通知和模型刷新的短提示，既查位置，也查鼠标实际命中的元素。
+test('the create composer stays usable under an update and three toasts in a short window', async () => {
+  const page = await openCreate('chatImage=1&theme=dark')
+  try {
+    await page.evaluate(() => {
+      window.xingmang.pickAiChatImages = async () => [{ assetId: 'a'.repeat(43), localUrl: '/assets/brand/v3/symbol-standard.svg', mimeType: 'image/png', fileName: '参考图.png', width: 288, height: 256 }]
+    })
+    await page.getByTestId('nav-chat').click()
+    await page.getByTestId('chat-mode').getByRole('button', { name: '图片生成', exact: true }).click()
+    await page.getByTestId('chat-attach-image').click()
+    await page.getByTestId('chat-draft-images').waitFor()
+    await page.setViewportSize({ width: 1164, height: 407 })
+    const input = page.getByTestId('chat-composer-input')
+    await input.fill(Array.from({ length: 9 }, (_, index) => '第 ' + (index + 1) + ' 行').join('\n'))
+    await page.evaluate(() => window.v2Test.emit('onUpdateState', {
+      phase: 'downloaded', currentVersion: '0.1.31', availableVersion: '0.1.32', releaseName: null, releaseNotesText: null,
+      checkedAt: new Date().toISOString(), progress: null, failedStep: null, error: null, development: true, autoUpdateSupported: true,
+    }))
+    const bubble = page.locator('.v2-notification')
+    await bubble.getByTestId('update-bubble-install').waitFor()
+    // 三条不同的提示才不会合并。矮窗里通知已占去一大块，最早的两条也不能挤出屏幕。
+    await page.getByTestId('chat-model').click()
+    const toasts = page.locator('.xm-toasts .xm-toast').filter({ hasText: '已刷新' })
+    for (const count of [1, 2, 3]) {
+      await page.evaluate((count) => {
+        const models = ['gpt-image-2', 'gpt-image-1', 'gpt-image-1.5'].slice(0, count)
+        window.xingmang.prepareAiChatGroup = async group => ({ group, models, keyCreated: false })
+      }, count)
+      await page.getByTestId('chat-group-prepare').click()
+      await toasts.filter({ hasText: '有 ' + count + ' 个模型' }).waitFor()
+    }
+    await page.keyboard.press('Escape')
+    await page.getByRole('menu', { name: '模型', exact: true }).waitFor({ state: 'hidden' })
+    const send = page.getByTestId('chat-send')
+    await expect.poll(() => send.evaluate((button) => {
+      const box = button.getBoundingClientRect()
+      const update = document.querySelector('.v2-notification').getBoundingClientRect()
+      const host = document.querySelector('.xm-toasts').getBoundingClientRect()
+      const toasts = [...document.querySelectorAll('.xm-toasts .xm-toast')].map((item) => item.getBoundingClientRect())
+      const entry = document.querySelector('[data-testid=chat-composer-input]')
+      return {
+        scrollable: entry.scrollHeight > entry.clientHeight,
+        updateClear: update.bottom <= box.top,
+        toastClear: host.top >= 0 && host.bottom <= update.top && toasts.length === 3 && toasts.every((toast) => toast.left >= 0 && toast.right <= innerWidth && toast.top >= 0 && toast.bottom <= update.top),
+        sendReachable: button.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2)),
+      }
+    })).toEqual({ scrollable: true, updateClear: true, toastClear: true, sendReachable: true })
+    await send.click()
+    await page.getByTestId('chat-stop').waitFor()
+    await expect.poll(() => page.getByTestId('chat-stop').evaluate((button) => {
+      const box = button.getBoundingClientRect()
+      return button.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2))
+    })).toBe(true)
+    assert.equal((await fixtureCalls(page, 'generateAiImage')).length, 1)
+    await page.evaluate(() => window.v2Test.releaseChatImage())
+    await page.getByRole('button', { name: '查看生成图片' }).waitFor()
+    await page.getByTestId('nav-home').click()
+    await expect.poll(() => bubble.evaluate((element) => Math.round(innerHeight - element.getBoundingClientRect().bottom))).toBe(40)
+    await clean(page)
+  } finally { await page.close() }
+})
+
 // #2375 B29：文件里只有常用语时，以前写进去了却说「文件中的设置与本机一致，无需修改。」。
 test('importing a file with only saved phrases says how many came over, then that they are all here', async () => {
   const page = await open('chatImport&transferPhrasesOnly')
