@@ -175,7 +175,7 @@ renderer-v2 还直接从一批 `electron/*` 模块导入运行时值。真正守
 
 v2 渲染层同样已收口，且**只有一套展示顺序**（v3.1.1 起，以 `registry/tools.ts` 的 `tools` 数组次序为准，`registry/tools.test.ts` 钉住；上面那两套顺序只服务已冻结的 legacy 树）：`src/renderer-v2/registry/tools.ts` 的 `ToolDef.id` 是 `ActiveProviderId | 'codexDesktop'`，`officialAccountNames` 是无 default 的 `Record<ActiveProviderId, string | null>`（下线的 Gemini 不在里面），npm 包名与配置目录名从 `catalog.ts` 派生，漏键是编译错，`registry/tools.test.ts` 另有覆盖断言（R-S11）。
 
-历史包袱：这里曾有 5 处编译器沉默点（各页面自写 provider 联合类型/字面量数组），已随 #32 全部收口进 registry。**新的展示顺序数组只能定义在 registry 里，不要在页面里写字面量**。遗留手工点：概览页 `Dashboard.tsx` 的「N/5 个工具已安装」分母仍是硬编码。
+历史包袱：这里曾有 5 处编译器沉默点（各页面自写 provider 联合类型/字面量数组），已随 #32 全部收口进 registry。**新的展示顺序数组只能定义在 registry 里，不要在页面里写字面量**。已冻结的旧界面 `src/components/dashboard/Dashboard.tsx` 把工具总数写成了 5。当前界面 `src/renderer-v2/features/tools/Home.tsx` 用 `installedToolCount` 显示已安装数量（含正在安装的工具），不显示总数。
 
 **T3. 改系统服务 → 先找对文件，再确认改的是纯函数区还是闭包区。**
 `createSystemService`（`system-service.ts`）已按 #1070 收成门面，只把各簇接起来；逻辑在各簇自己的 `*-service.ts`（装和更新 CLI、卸载、运行环境、首页检测、打开工具、外部客户端、线路跟随、官方账号、保存配置各一个，清单见 `docs/module-map/main-core-canvas.md` 的 `system-service.ts` 条），各簇共用的那份在 `system-service-context.ts`。每个文件里工厂函数之前是纯函数库（全部 export、测试直接调用），之内是闭包（内部函数不导出）。**新逻辑优先写成顶层纯函数**再在闭包里调用，否则无法单测。一簇要用另一簇的东西，由门面显式传进去（各自的 `*ServiceDependencies`），簇与簇之间不互相 import 值；服务文件只 import `system-service.ts` 的类型，搬走的导出名由 `system-service.ts` 照旧转出。共用的上下文是最容易撞车的地方。

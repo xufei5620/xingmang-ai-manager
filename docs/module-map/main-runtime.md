@@ -36,6 +36,7 @@
 - `hang-report.ts` / `main-hang-watchdog.ts` / `main-hang-watchdog-worker.ts` — 卡住时上报卡在哪段代码（2026-11-20 yoyo「卡顿做」）。走崩溃上报同一套（同一个开关、打码、帧地址改写），级别是 `warning`，只在抽中的两成打开里报，一次打开主进程、界面各最多一回（护住 Sentry 免费版每月 5000 条，别让崩溃被挤掉）。主进程那半：匿名统计的卡住计时器这次打开第一次报卡住 2 秒以上才起后台线程（约 10 MB），窗口在前台时每秒收一次心跳，5 秒没心跳就用进程内调试会话（`Session.connectToMainThread`，**不开端口**）让主线程停一下、抄下调用栈立刻放行，抓一次就关线程；worker 只许依赖 Node 自带模块（要能单独从 app.asar 里加载），由测试钉住。界面那半：窗口「没响应」时问 `collectJavaScriptCallStack`，要 `--enable-features=DocumentPolicyIncludeJSCallStacksInCrashReports` 加上协议回包里的 `Document-Policy` 头（`app-protocol.ts` 的 `applicationResponseHeaders`），最多等 3 秒
 - `usage-stats.ts` / `usage-stats-reporter.ts` — 匿名使用统计（每天打卡，2026-10-26 yoyo 选的推荐档）。前者是纯函数：一天那条地址的每一段都从固定缩写表或版本号样式来，报错原文只在内存里归成五类之一，开关判定、计数文件的解析；后者负责本机计数文件（`safe-local-data` 原子写）和发送（两个固定地址、一天最多成功一次最多试三次、不带 cookie、拒绝重定向、超时、读回包限量，I10），另有主进程卡顿计时。开关是系统界面设置里的 `privacy.anonymousUsage`，没碰过 = 开；工作流解码在 `scripts/update-feed-stats.cjs`
 - `client-version-report.ts` / `client-version-reporter.ts` — 客户端版本上报（2026-11-20 yoyo 选的「软件主动报给控制台」）：登录着才报，每天最多一次，同一天换账号或升版本再报一次，一天最多试三次。前者是纯函数：正文只有站点、这个站的用户编号、版本、系统大类、芯片五样，每样都从固定取值或版本号样式来，对不上整份不报；本机记录只存发过那份的摘要（不存用户编号）。后者 POST 到固定地址 `https://console.solov.cc/api/public/client-versions`（xingmang-console 的接收口），只认 2xx、不带 cookie、拒绝重定向、超时、读回包限量（I10），登录态变了只往前提、不往后推。跟匿名使用统计是两路，不受那个开关管；开发版、本机编的版本、CI 不报，`XINGMANG_DISABLE_CLIENT_VERSION_REPORT=1` 临时关
+- `ci-user-agent.ts` — CI 运行 Electron 时给 `userAgentFallback` 加 `ci` 标记，便于区分测试流量
 
 ## 诊断、日志与反馈
 - `diagnostics.ts` — **「检查」页的总入口**：`runDiagnostics` 先建一份共用上下文（`diagnostics-context.ts`），再按固定次序把下面几类检查排起来同时跑（每项单独限时，超时或出错只算这一项，报告里的文字一律再脱敏一遍），收尾时做两处跨项调和（证书那项跟着网络那项、Node.js 那两项跟着有没有装命令行工具），再数各档多少项。报告的类型、`DiagnosticsDependencies`（缺省实现和测试替身的注入口）、检查页「打开文件夹」的名字也在这里。#1070 第 9 步把各类检查按类别拆进了下面几个 `diagnostics-*.ts`，它们只 import 这里的类型；原来从这里导出的名字照旧从这里转出，调用方不用改
@@ -45,6 +46,9 @@
 - `diagnostics-tool-checks.ts` — 一键检测里「运行环境与工具」那几项（#1070 第 9 步从 `runDiagnostics` 原样搬出，`buildToolChecks`）：Node.js、它自带的安装组件、Python、Git、各家命令行工具和 Codex 桌面端装没装、是哪一版（Codex 桌面端单独探时用的 PowerShell 脚本先按名字导入模块），各家工具连接设置是不是连到当前账号（导出的报告里另写工具配置走的是哪条线路、Codex 后台常驻开没开）；一个命令行工具都没装时 Node.js 那两项降成「需留意」（`reconcileNodeRuntimeWithClis`）
 - `diagnostics-network-checks.ts` — 一键检测里「网络与代理」那几项（#1070 第 9 步从 `runDiagnostics` 原样搬出）。`buildNetworkChecks`：星芒 AI 网络（向当前站点本来就回 JSON 的公开状态接口 `relayStatusProbeUrl` 发一次请求，认出断网、超时、门户拦截、服务端出错；「自动」先走的那条没查通就改查备用那条并报给线路那边；顺带拿 Date 头比一次系统时间）、安全证书（用跑工具的那个 Node.js 握手两次，见 `certificate-trust-probe.ts`）。`buildProxyChecks`：Clash Verge Rev 的全局接管模式（读配置限大小、YAML 限别名展开）、电脑中的代理设置（三个系统都看本机端口开没开，Windows 上另看能不能一键清掉，另问 Chromium 星芒自己走不走系统代理）、Claude Code 自身设置中的代理（D35：读 `~/.claude/settings.json` 的 env 段，照同一套规则试连，指向本机又没开的才出一行黄灯，不给按钮）。两段分开是因为它们在报告里不挨着
 - `relay-status-probe.ts` — 探线路通不通、检查页「星芒 AI 网络」那一项用的公开状态接口地址（`relayStatusProbeUrl`，按站点的账号后端选 `/api/status` 或 `/api/v1/settings/public`）和一个地址所在站点各条线路的探测地址（`relaySiteStatusProbeUrls`）。开机时线路探测和账号就要用，所以从 `diagnostics-network-checks.ts` 单拿出来、只靠站点表；检查页那一套（`diagnostics.ts` 起）开机不加载，由 `bootstrap/diagnostics.ts` 跑检查时再 `import()`
+- `diagnostics-dns-check.ts` — 一键检测中对比本地和两家公共 DNS 对线路域名的解析结果，提示解析异常
+- `diagnostics-proxy-software-check.ts` — 一键检测中比较经系统代理和直接访问站点的结果，帮助判断是否受其他代理软件影响
+- `powershell-profile-exports.ts` — 只读解析 Windows PowerShell 启动脚本（`$PROFILE`）里导出的环境变量名（不执行脚本），给诊断页检查覆盖设置用
 - `diagnostics-storage-checks.ts` — 一键检测里「磁盘与文件夹」那几项（#1070 第 9 步从 `runDiagnostics` 原样搬出，`buildStorageChecks`）：磁盘空间（工具安装目录、软件数据目录所在的盘还剩多少，同一块盘只说一次）、「文档」文件夹是否可写入（只在 Windows 上查，写不进时新项目和 AI 作品改放个人文件夹）、AI 作品保存位置、加速用的文件是否完好、文件夹位置（「C 盘搬家」留下的联接：普通权限运行时跟过去读写、只报一句搬到了哪块盘；管理员身份运行或搬到网络盘、共享位置的照 I8 不写，标红）
 - `diagnostics-override-checks.ts` — 一键检测里「电脑里另外设过的设置」那几项（#1070 第 9 步从 `runDiagnostics` 原样搬出，`buildOverrideChecks`）：环境变量里另外设的工具地址和密钥（哪些会盖过当前账号、哪些指的就是当前账号用 `environmentAccountBaseUrls` 判；Mac 上连终端设置文件一起看，Windows 上用户级的能一键清掉，名单 `environmentOverrideNames` / `clearableEnvironmentOverrides` 给 `diagnostic-fixes.ts` 对照；写错被忽略的 `CODEX_HOME` 单独说）、项目文件夹中的设置（`workspace-config-overrides.ts`）、Codex 文件夹里的 `.env`、Claude Code 跑命令前问不问、个人文件夹里早先留下的项目说明和信任设置
 - `runtime-log.ts` — 运行日志 `RuntimeLogStore`：`logs/runtime.jsonl` 带归档轮转、写入排队、写失败先缓存；每条按 key 名脱敏（apiKey/token/cookie…）+ `redactCommandText` + 截长（I13）；反馈报告头部的环境、自检、主机、账号几段由宿主注入描述函数拼进来；启动时把 `startup-log.ts` 攒下的失败并进来
@@ -55,12 +59,16 @@
 - `feedback-environment.ts` — 反馈报告里「工具与配置」那段的纯函数：每个 CLI、外部客户端、运行时装没装、什么版本、怎么装的、配置是否指向当前账号、走哪条线路；只读已有快照、不触发扫描，不写 Key、地址和站点名（I13）
 - `feedback-self-check.ts` — 反馈报告里「最近一次自检」那段的纯函数：只读内存里上一次「检查」页结果和连接自检，不重跑、不发请求，刻意不带 endpoint / siteId（I13）；三个状态词与检查页一致
 - `broken-config-advice.ts` — 读不懂原配置、星芒没敢改时给客户的那句（哪里坏了、星芒没改、去配置窗口「高级」点「重置为初始状态」，会先备份）；`config-files.ts` 与 `codex-extensions.ts` 用
+- `failure-wording.ts` — 工具安装与启动失败的统一中文文案拼装、错误码提取与下一步建议（配合 `chinese-sentence.ts` 与 `npm-failure-reasons.ts`）
 - `toml-error-location.ts` — TOML 解析错误只留「第 N 行附近」：`@iarna/toml` 的原文会引用 `api_key = "…"` 那几行，而错误会上屏、进日志和反馈导出（I13）；写 Key 与管 Codex 技能/MCP 两处共用这一条规则
 - `cc-switch-leftover.ts` — 认出 CC Switch 留在 CLI 配置里的痕迹（密钥占位 `PROXY_MANAGED` 的本地代理接管，或装过它且配置里有来源未确认的 Key），只判断不改，改不改由用户在首页点；只看 `~/.cc-switch` 在不在，链接不算（I8）；`config-save-service.ts` 读配置时用它给每家标 `ccSwitchLeftover`。另记着 CC Switch 给 Claude Desktop 那份配置的固定编号：`claude-desktop-config.ts` 据此标 `ccSwitchProfile`，一键恢复时把 appliedId 指回星芒那份。
 
 ## Windows 提权与可信路径（本项目真正的复杂度所在，见 AGENTS.md 第 4 节）
 - `windows-elevation.ts` — **提权边界的核心之一**（I2、I14）：判定执行模式 `trusted-only` / `same-user`（完整性级别低于 High 直接 same-user；探测失败且标签也读不出时按 same-user，是 2026-09-23 的产品取舍）；由固定解析器给出 PowerShell 绝对路径（不查 PATH、不读 COMSPEC）；PowerShell 字面量转义（连弯单引号一起转，防路径提前闭合字面量）与 `-EncodedCommand` 编码；终端里启动 CLI 的启动计划、错误翻译、以普通权限开命令窗口。被二十多个模块引用
 - `windows-machine-paths.ts` — **I14 的根**：从已加载的 ntdll/kernel32 路径与 `\\?\GLOBALROOT\SystemRoot` 推出真实 SystemRoot（不信环境变量），Program Files / ProgramData 从注册表读、读不到再问 PowerShell；`isTrustedWindowsMachinePath` 用 ACL 快照判定「低于 Administrator 的主体写不进来」，结论短时缓存并可异步预热（避免每次 trusted-only 执行都同步起 PowerShell）；`command-runner.ts` 重建机器级 PATH、`trusted-temp.ts` 等都靠它
+- `windows-system-root.ts` — 判定真实 Windows `SystemRoot` 路径的叶子模块（不信环境变量），供 `windows-machine-paths.ts` 与 `windows-text-scale.ts` 等复用
+- `windows-text-scale.ts` — 异步只读查询 Windows 系统「文字大小」缩放因子（注册表），供主窗口缩放适配使用
+- `powershell-constrained-language.ts` — Windows 受限语言模式（ConstrainedLanguage）下 PowerShell 探针的 UTF-8 输出、JSON 构造与降级分支辅助叶子模块
 - `relocated-folders.ts` — **I8 唯一登记的例外**「C 盘搬家」：只在 `same-user` 下跟随用户主目录本身、其上级或其内部、指向本机盘符目录（Mac/Linux 是只有 root 与本人能改的目录）的联接，换成实际位置后再照原样严查；`trusted-only` 和执行模式还没定时一律不跟。safe-local-data、bounded-file 等十多处读写都经它
 - `path-identity.ts` — `sameLocalPathIdentity`：跨平台判断两个路径是不是同一个东西（Windows 逐级比 dev/ino/mode 且不分大小写，Mac 认 /var、/tmp、/etc 的 /private 别名）；可信路径、卸载、资产存储等二十多处用它而不是字符串比较
 - `windows-cli-shell-access.ts` — 让客户自己的终端能直接敲 `claude`：删掉 npm 生成的 `.ps1` 启动文件（Windows 默认执行策略会拦它，删了 PowerShell 就落到 `.cmd`，不用放宽执行策略），只认 cmd-shim 指向本包的那份；装完把 npm 目录加进用户 PATH、卸空后撤掉。提权令牌下只碰管理员所有的托管目录，用户可写目录一律不动（I8）；Mac/Linux 的对应动作由宿主注入
@@ -115,6 +123,7 @@
 - `auto-update-install.ts` — 「自动更新」下好的版本什么时候装：只在用户自己退出时、或下次刚打开时，每个版本各只自动试一次（先落盘「试过了」再装，防安装器起不来造成一开就关的死循环）；Windows 非管理员账号不自动装；记录读坏就当没有，最多少装一次
 - `update-install-prompt.ts` — 这次运行里在后台下好的新版本先跳框问要不要现在装（默认按钮「稍后再说」，等几秒没人打字再弹，每个版本每次运行最多问一次）；没装的 Mac 在装的时候不弹窗口时，等电脑 10 分钟没人碰或锁屏、窗口都缩着、没在装工具、工具没在干活、加速没开时自己装，借打开时装那条「试过了」记录每版只试一次；不含 Electron 依赖
 - `installed-release.ts` — 「这次启动是不是刚更新完 / 这一版改了什么」：记住上次运行的版本，升了就带一次性标记，更新说明读打包时写进的 `dist-electron/release-notes.json`（断网也能显示）；装回旧版不算更新
+- `mac-keychain-update-copy.ts` — Mac 自签包更新后登录钥匙串再次请求放行时的提示文案（零依赖，渲染层值导入，I6）
 - `update-state-log.ts` — 更新状态那条日志只在阶段、版本、错误变了或下载进度跨过 10% 一档时才记，免得一次下载刷掉反馈报告里的几百条（第二十六批 B）
 - `app-download-page.ts` — 星芒安装包手动下载页的唯一常量，自动更新走不通时给的退路；主进程外链白名单与渲染层都读它（I12 全等匹配），所以零运行时依赖。历史站那套包去 docs-sub 的同一节（`appReleaseDownloadUrlFor`）
 - `package-site.ts` — 这一包是哪个站的（`XINGMANG_PACKAGE_SITE` 打包时写进 package.json 的 `xingmangPackageSite`，只有历史站那套写）：认包里那一项、登录框默认的账号来源；主进程读它换外链白名单里的两条教程页，经 `platform:get-capabilities` 的 `packageSite` 告诉界面。零运行时依赖
@@ -127,6 +136,7 @@
 - `documents-fallback.ts` — 「文档」写不进去（受控文件夹访问、安全软件、Mac 上点了「不允许」，只认 EACCES/EPERM）时，新项目与 AI 作品改放到用户主目录；可写性靠真建一个随机名文件 `wx` 打开再删来判断，不跟预置的链接（I8）
 - `starter-workspace.ts` — 替新手建工作文件夹：Windows 建在「文档/XingmangProjects/my-project」，文档被云盘同步或在 Mac 上时退到主目录；名字刻意用英文无空格，避免下游 CLI/npm/MCP 在中文或带括号的路径下出问题
 - `disk-space.ts` / `disk-space-copy.ts` — 磁盘空间：前者 statfs 量剩余空间（目录不存在就往上退、同盘合并），定安装前门槛与检查页提醒线；后者是空间文案（无 Node 依赖，渲染层更新页与主进程系统通知读同一份说法）
+- `storage-usage.ts` / `storage-usage-service.ts` — 统计「设置 › 备份迁移 › 星芒占用空间」各项用量。清理范围由主进程限定为缩略图、工具下载文件与旧备份，保留最近的备份
 
 ## 工具库
 - `running-tools.ts` — 换账号后哪几个 CLI / Codex 桌面端还开着（还拿着旧 Key 扣旧账号的钱），只对它们说「关掉重开」；渲染层直接用这里的文案函数，所以只许值引用 catalog 这类零依赖模块，真正的进程检测由调用方注入（I6）

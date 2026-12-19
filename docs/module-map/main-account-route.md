@@ -99,6 +99,9 @@
 - `payment-status-reader.ts` — 查订单状态前，先把订单绑到下单时的站点、用户和会话代数上；任何一样变了就报 STALE，不再问
 - `subscription-summary.ts` — 回答「当前账号有没有一份现在就能扣的订阅、还剩多少、哪天到期」。买了订阅的客户钱包常常是 0，所以首页、低余额通知和托盘读的是这同一个判断。它进渲染包，不许依赖 node 或 electron（I6）
 - `announcement-read-store.ts` — 公告已读标记的本地存储，只认 `xm-account:<userId>` 这个范围。IPC 传进来的参数先校验格式和条数（I5）；文件坏了就报错并保留原件，不拿空数组覆盖
+- `announcement-image.ts` — 公告里放的官网图片下载与核验（D89）：主窗口 CSP 只放行本地与 `data:`，这里由主进程按 I10 下载限大、核对图片格式后转成 `data:` URL 给公告渲染
+- `account-price-list.ts` — `buildAccountPriceList` 把 new-api 的计价信息和分组倍率换算成个人中心的模型价格表
+- `password-change-unconfirmed.ts` — 改密请求结果未确认时的统一中文提示文案（零依赖，渲染层值导入，I6）
 
 ## 服务状态文件与发版安全网
 - `service-status.ts` — 读更新目录上的 `service-status.json`，地址从安装包里的 `app-update.yml` 推出来。里面有维护提示、撤回版本、分批放量、最低版本、换线路的改写方式、xm 分组对照、型号表、已知问题提示、充值方式开关、远程关功能。这份文件只能让客户端少做事或多说一句；读不到就当没有，绝不拖慢启动。平时 15 分钟读一次，维护期间 5 分钟一次（I10：超时 + 16KB 上限）

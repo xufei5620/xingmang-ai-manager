@@ -1,16 +1,23 @@
-# 测试基线：Windows 是否全绿取决于机器环境
+# 测试基线
 
-> 从 `AGENTS.md` 第 2 节搬出（2026-09-18）。行号引用已换成符号名，其余内容未改。
+Windows、macOS、Linux 的目标都是 **0 失败**（#40）。出现失败时，先保留报错和运行条件，再用相同命令复查。怀疑是原有问题时，在同一环境对比改动前后的结果。跳过的用例应单独列出。
 
-**只有在 Windows 上、且怀疑基线不稳时**，才需要改动前先跑一遍记下失败数，改完对比；Linux / CI 直接跑改后的即可。已知失败全部与环境相关，**不是你弄坏的**：
-
-| 平台 | 已知失败 | 原因 | Issue |
+| 平台 | 已知失败 | 复核要点 | Issue |
 |---|---|---|---|
-| **Windows** | **0** | 需要 `SeCreateSymbolicLinkPrivilege` 的 12 条（`safe-local-data` ×5、`runtime-log` ×2、`startup-log` ×2、`backups`、`path-identity`、`relocated-folders`）已按能力门控，没有该特权时跳过而非 EPERM 失败；原先那 5 条 5s 超时已随 `test:vitest` 的 `--testTimeout=30000` 消失 | **#40** |
+| **Windows** | 0 | `electron/symlink-capability.test-support.ts` 探测符号链接创建能力。普通账户缺少权限时，受此检测保护的用例会跳过。开启开发人员模式或使用管理员权限后可复查。 | #40 已关闭 |
 | **macOS** | 0 | — | — |
-| **Linux** | 0 | 原 `samePathIdentity` 误删缺陷已修复：launcher 文件清理现走 `terminal-launcher-files.ts` 的 `sameFileIdentity`（追加 size/nlink/mtime/ctime 比对，macOS 与 Linux 共用） | #2 已关闭 |
+| **Linux** | 0 | 原 `samePathIdentity` 误删缺陷已修复。启动器文件清理现走 `terminal-launcher-files.ts` 的 `sameFileIdentity`，追加 size、nlink、mtime、ctime 比对，macOS 与 Linux 共用。 | #2 已关闭 |
 
-遇到超时类失败先原样复跑一遍 `npm test`（它已经是串行 + 30s 超时）。符号链接那 12 条默认跳过；想在本机真跑，开启 Windows 开发人员模式或以管理员身份运行即可，`electron/symlink-capability.test-support.ts` 会自动探测到。#40 已关闭；基线与上表不符请新开一个 issue（标 `area:test` 和对应的 `env:*`）。
+与上表不符请新开 issue，标 `area:test` 和对应的 `env:*`。CI 重跑参见 [CI 重跑记录](./CI-RERUN-LEDGER.md)。
+
+## 0.2.28 试合时复核的测试条件（2026-12-19）
+
+本节记录从脚本和用例核对的运行条件。各平台的实际通过数和跳过数以对应测试报告为准。
+
+- **Windows 链接权限**。遇到 `EPERM`，先看失败是否发生在准备临时文件时。`scripts/service-status-signature.test-support.cjs` 的 `createPinnedWorkspace` 在 Windows 上用目录联接引入已有的 `scripts` 和 `node_modules`。`electron/claude-desktop-workspace-seed.test.ts` 的缓存测试在所有环境都检查文件硬链接，能创建符号链接的机器和 CI 还要检查文件符号链接。两种文件链接都应拒绝写入，保留目标内容且不留下临时文件。
+- **脚本测试并发**。`npm test` 中 `test:vitest` 关闭文件并行，单条用例超时为 30 秒。复查脚本测试用 `npm run test:scripts`，它用 `--test-concurrency=1` 逐个执行首组文件，随后由 npm 执行 `posttest:scripts`。直接把首组文件交给 `node --test` 会采用默认并发，且不会执行后续脚本。
+- **Mac 上的并发扫描**。`electron/macos-codex-app.test.ts` 模拟两次扫描同一个应用。读完名称和版本时，第二次扫描可能还没有读完应用指纹。用 `nextFingerprintRead` 等到应用目录和 `Info.plist` 的文件信息都读完，再放行第一次模拟签名校验。核对两次扫描共享同一次校验的成功或失败结果，并确认失败后再扫描会重新校验。
+- **Mac 镜像卸载**。[#2552 首轮升级作业](https://github.com/xufei5620/xingmang-ai-manager/actions/runs/50458089963/job/155691261963)在检查 DMG 后报 `hdiutil` 的 `Resource busy`。`verifyDmgApplication` 先报应用检查错误，检查通过但卸载失败时也要报错并保留挂载目录。同一提交的 `macos-test` 和 `macos-intel` 均通过整包检查。另在 Windows 统计新增 ASAR 校验的正常、缓存和读取异常路径，打开与关闭各 186 次。未定位到失败的 Mac 上哪个进程占用镜像。再遇到时保留挂载点和占用进程信息，按 [CI 重跑记录](./CI-RERUN-LEDGER.md) 核对同一步骤。
 
 ## Node 版本：本机必须跟 CI 一致（22）
 
@@ -30,7 +37,7 @@ Caused by: Error: Worker exited unexpectedly
 
 - 触发条件要三样同时满足：中文名、目录非空、`recursive: true`。`café` 不崩，空的中文目录不崩，
   `unlink` + `rmdirSync` 不崩；三个盘都崩，不是盘的问题。
-- **产品不受影响**：客户端跑在 Electron 43.6.0 自带的 Node **24.20.0** 上，同一个探测在它上面正常。
+- 当时还用 Electron 43.6.0 自带的 Node **24.20.0** 验证了同一个探测，结果正常。
 - **CI 不受影响**：固定 Node 22。
 - 解法就是把本机 Node 换成 22。不要去改那条用例——它测的是「工作目录被删掉后还显不显示『接着聊』」，
   中文目录名正是客户的真实场景。
