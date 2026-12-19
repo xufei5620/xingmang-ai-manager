@@ -564,6 +564,8 @@ export function SettingsPage({
     }
   }
   // 「迁移到新电脑」导入：先整份校验，再在这台电脑上改过的设置要被换掉时问一句。
+  // 设置页随账号重挂。未打开「创作」时没有页面可核对归属，文件选择或读取结束后也要核对这次导入。
+  const importOwner = useLatestRequest()
   const [importAsk, setImportAsk] = useState<{
     preview: DataTransferImportPreview
     conversations: Conversation[]
@@ -579,11 +581,15 @@ export function SettingsPage({
     conversations: Conversation[],
     overwrite: boolean,
   ) => {
+    const current = importOwner.capture()
     const videoProjects = preview.videoProjects ?? []
     const filePhrases = readChatPhrases(preview.phrases)
-    const { added, updated, skipped, phrases, videosAdded, videosSkipped } = chatTransfer
-      ? await chatTransfer.importConversations(conversations, filePhrases, videoProjects)
+    // 只有设置的文件不会卸下创作页，不必为它催存聊天和分镜。
+    const touchesCreate = conversations.length || filePhrases.length || videoProjects.length || preview.works?.state === 'ready'
+    const { added, updated, skipped, phrases, videosAdded, videosSkipped } = chatTransfer && touchesCreate
+      ? await chatTransfer.importConversations(conversations, filePhrases, videoProjects, current)
       : { added: 0, updated: 0, skipped: 0, phrases: undefined, videosAdded: 0, videosSkipped: 0 }
+    if (!current()) return null
     const patch = overwrite
       ? settingsPatchFrom(preview.settings, preview.conflictingSettings)
       : settingsPatchFrom(preview.settings)
@@ -596,13 +602,16 @@ export function SettingsPage({
           : '设置保存失败，请再次点击「导入」',
       )
     if (patch && !(await update(patch, { quiet: true }))) throw settingsFailed()
+    if (!current()) return null
     // 主题：有系统界面设置时，开机用哪套颜色看的是那边的主题偏好（platform-api.ts 的 bindPlatformAppearance），
     // settings.json 里那一项只是跟着它；只写设置文件的话当下变了色，重开又变回原来的（D24）。再走一遍主题卡片那条路。
     const theme = systemApi ? patch?.theme : undefined
     if (systemApi && (theme || anonymousUsage !== undefined)) {
       try {
         if (theme) setSystemState(await systemApi.setThemePreference(theme))
+        if (!current()) return null
         if (anonymousUsage !== undefined) setSystemState(await systemApi.setPrivacyPreference('anonymousUsage', anonymousUsage))
+        if (!current()) return null
       } catch (error) {
         // 和上面 update 一样：页顶红条说哪儿坏了，导入那句说设置没存上。
         setSaveError(errorMessage(error))
@@ -617,6 +626,7 @@ export function SettingsPage({
         setSaveError(errorMessage(error))
         throw settingsFailed()
       })
+      if (!current()) return null
       const missed = standingInstructionsMissedLines(saved)
       // 三家都没写上时这段话没记下：跟设置没存上一样说，页顶红条说是哪家、为什么。
       if (!saved.tools.some((tool) => tool.outcome !== 'skipped' && tool.outcome !== 'failed')) {
@@ -630,9 +640,12 @@ export function SettingsPage({
       setStandingInstructionsMissed(instructionsMissed ? { lines: missed } : null)
     }
     const { works, canvasProjects } = chatTransfer ? await importWorks(preview) : {}
+    if (!current()) return null
     // 导进来的画布项目里生成的作品也进了作品库，创作页同样要重读。
-    if ((works?.kind === 'done' && works.added) || (canvasProjects?.kind === 'done' && canvasProjects.added)) chatTransfer?.reloadCreate()
-    return dataTransferImportMessage({
+    const needsReload = (works?.kind === 'done' && works.added) || (canvasProjects?.kind === 'done' && canvasProjects.added)
+    const deferred = needsReload && await chatTransfer?.reloadCreate(current) === false
+    if (!current()) return null
+    const message = dataTransferImportMessage({
       fileConversations: conversations.length,
       filePhrases: filePhrases.length,
       fileVideos: videoProjects.length,
@@ -650,6 +663,7 @@ export function SettingsPage({
       settingsChanged: Boolean(patch) || anonymousUsage !== undefined || instructions !== undefined,
       ...(instructionsMissed ? { standingInstructionsMissed: true } : {}),
     })
+    return deferred ? `${message}创作页仍有任务或内容尚未保存，暂未刷新。` : message
   }
   // 画布项目跟作品走同一次导入：要从「作品」里拿回项目生成的作品，空间也是一起估的。
   const importWorks = async (
@@ -689,8 +703,9 @@ export function SettingsPage({
       async () => {
         // 聊天在回复或出图就先不动，连文件也不让选（D41）。
         chatTransfer?.assertChatIdle()
+        const current = importOwner.capture()
         const preview = await api.importAppData()
-        if (!preview) return null
+        if (!current() || !preview) return null
         // 作品这次能一起导进来，对话里的图片、视频才原样留着；否则换成一句说明，不留打不开的空格。
         const conversations = parseImportedConversations(preview.conversations, { withWorks: preview.works?.state === 'ready' })
         if (preview.conflictLabels.length) {

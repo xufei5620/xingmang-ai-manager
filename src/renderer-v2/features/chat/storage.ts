@@ -4,7 +4,7 @@ import { AI_CHAT_LIMITS, AI_CHAT_TEXT_FILE_LIMITS } from '../../../../electron/a
 import { aiVideoUnconfirmedSubmissionMessage } from '../../../../electron/ai-video-submission'
 import type { AiChatAsset, AiChatHistorySnapshot, AiChatHistoryWrite, AiChatTextFile, ChatConversationExportInput, XingmangApi } from '../../../../electron/ipc-contract'
 import { readVideoClip, readVideoRequestId } from '../video-studio/clip'
-import { addChatPhrase, createConversation, createId, createWorkspace, defaultChatSettings, MAX_CHAT_PHRASE_LENGTH, MAX_CHAT_PHRASES, type ChatMessage, type ChatSettings, type ChatVideo, type ChatWorkspace, type Conversation } from './state'
+import { addChatPhrase, autoConversationTitle, createConversation, createId, createWorkspace, defaultChatSettings, MAX_CHAT_PHRASE_LENGTH, MAX_CHAT_PHRASES, type ChatMessage, type ChatSettings, type ChatVideo, type ChatWorkspace, type Conversation } from './state'
 
 // 读不出来时那条红条的前半句；后半句「现在聊的内容不会保存……」在 useChatController 里接上。
 // 下面各处 ChatStorageError 的原文是给排查看的，只写进日志，上屏一律说这一句（W24）。
@@ -507,20 +507,35 @@ export function autosaveDelay(firstChangeAt: number, now: number): number {
   return Math.max(0, Math.min(autosaveQuietMs, firstChangeAt + autosaveMaxWaitMs - now))
 }
 
-// 退出前主进程来要一次（electron/chat-history-flush.ts）：开着的聊天页各自把手上的那一份交出来存一次。
-const historyFlushers = new Set<() => Promise<void>>()
-/** 聊天页挂上时登记它的「马上存一次」，卸下时撤掉。 */
-export function registerHistoryFlusher(flush: () => Promise<void>): () => void {
-  historyFlushers.add(flush)
-  return () => { historyFlushers.delete(flush) }
+// 退出时尽力存一次就回话。导入会把页面卸下，还得核对这一刻手上的内容确实已经存下了。
+interface HistoryPage { scope: string; isSaved(): boolean }
+interface HistoryFlusher { flush(): Promise<void>; page?: HistoryPage }
+const historyFlushers = new Set<HistoryFlusher>()
+export function registerHistoryFlusher(flush: () => Promise<void>, page?: HistoryPage): () => void {
+  const entry = { flush, page }
+  historyFlushers.add(entry)
+  return () => { historyFlushers.delete(entry) }
+}
+
+function flushHistoryPages(entries: readonly HistoryFlusher[]) {
+  // One page throwing synchronously must not keep the others from saving.
+  return Promise.allSettled([...entries.map(async (entry) => entry.flush()), ...inFlightSaves])
 }
 /** 开着的聊天页都马上存一次，连同刚卸下的那页还在路上的最后一次，写完或失败了才交回；不抛错。 */
 export async function flushChatHistory(): Promise<void> {
-  const saves: Promise<void>[] = []
-  for (const flush of [...historyFlushers]) {
-    try { saves.push(flush()) } catch { /* One page failing must not keep the others from saving. */ }
-  }
-  await Promise.allSettled([...saves, ...inFlightSaves])
+  await flushHistoryPages([...historyFlushers])
+}
+/**
+ * 只等写入，不等页面重读（它在等导入队列）。返回的检查要紧挨着卸页调用：等另一页写完时，
+ * 先写完的那一页可能又有改动，或有人换了账号、打开了新的创作页。
+ */
+export async function prepareHistoryForImport(scope: string): Promise<() => boolean> {
+  const entries = [...historyFlushers]
+  if (entries.some(({ page }) => page && page.scope !== scope)) return () => false
+  const results = await flushHistoryPages(entries)
+  return () => results.every((result) => result.status === 'fulfilled')
+    && !inFlightSaves.size && historyFlushers.size === entries.length
+    && entries.every((entry) => historyFlushers.has(entry) && (!entry.page || entry.page.isSaved()))
 }
 /**
  * 接住主进程退出前的那一声：存完回话，主进程这才去等写盘。存失败也照样回话，原来的文件没动，
@@ -560,6 +575,7 @@ async function settleHistoryImports(scope: string): Promise<void> {
 // pending snapshot, so bursts of edits collapse into the newest one.
 export function createHistoryWriter(api: { writeHistory: (input: AiChatHistoryWrite) => Promise<void> }, saved: SavedHistory | null, afterFirstSave?: () => void) {
   let committed = saved
+  let savedState: ChatWorkspace | null = null
   let firstSaved = afterFirstSave
   let pending: ChatWorkspace | null = null
   let running: Promise<void> | null = null
@@ -569,16 +585,19 @@ export function createHistoryWriter(api: { writeHistory: (input: AiChatHistoryWr
         const state = pending
         pending = null
         const plan = planHistoryWrite(state, committed)
-        if (!plan) continue
-        await api.writeHistory(plan.write)
-        committed = plan.saved
-        const run = firstSaved
-        firstSaved = undefined
-        run?.()
+        if (plan) {
+          await api.writeHistory(plan.write)
+          committed = plan.saved
+          const run = firstSaved
+          firstSaved = undefined
+          run?.()
+        }
+        savedState = state
       }
     } finally { running = null }
   }
   return {
+    isSaved(state: ChatWorkspace): boolean { return !running && !pending && savedState === state },
     save(state: ChatWorkspace): Promise<void> {
       pending = state
       // Start on a microtask so `running` is assigned before drain can clear it.
@@ -783,11 +802,23 @@ function importedCopy(conversation: Conversation, id: string): Conversation {
   return { ...conversation, id, title }
 }
 
+function hasDraft(conversation: Conversation): boolean {
+  return Boolean(conversation.draft.trim() || conversation.draftImages?.length || conversation.draftFiles?.length)
+}
+
+// 两次打开的空白页编号和时间不同，图片地址也可能变；同名文件却未必是同一份。
+function draftFingerprint(conversation: Conversation): string {
+  return JSON.stringify([
+    conversation.draft, conversation.settings.systemPrompt,
+    (conversation.draftImages ?? []).map((image) => image.assetId),
+    (conversation.draftFiles ?? []).map((file) => [file.name, file.size, file.text, file.truncated]),
+  ])
+}
+
 // 换成文件里接着聊过的那份时，这台电脑上做过、文件里没有的不丢：输入框里打了没发的、自己起的名字、置顶。
 function updatedFromFile(local: Conversation, incoming: Conversation): Conversation {
   const { draft, draftImages, draftFiles, pinned: _filePinned, ...rest } = incoming
-  const typed = Boolean(local.draft.trim() || local.draftImages?.length || local.draftFiles?.length)
-  const kept = typed ? local : { draft, draftImages, draftFiles }
+  const kept = hasDraft(local) ? local : { draft, draftImages, draftFiles }
   return {
     ...rest,
     draft: kept.draft,
@@ -801,7 +832,7 @@ function updatedFromFile(local: Conversation, incoming: Conversation): Conversat
 // 消息两边一样、只是旧电脑导出前又在输入框里打了几句没发：这台电脑上的输入框空着就补进来，
 // 两边都打了留这台电脑上的。以前消息一样就算「已经有了」，草稿过不来（A09）。图片只在本机，导入时已经去掉。
 function draftFromFile(local: Conversation, incoming: Conversation): Conversation | null {
-  if (local.draft.trim() || local.draftImages?.length || local.draftFiles?.length) return null
+  if (hasDraft(local)) return null
   if (!incoming.draft.trim() && !incoming.draftFiles?.length) return null
   return { ...local, draft: incoming.draft, ...(incoming.draftFiles?.length ? { draftFiles: incoming.draftFiles } : {}) }
 }
@@ -855,9 +886,10 @@ export function mergeImportedConversations(state: ChatWorkspace, imported: Conve
 /**
  * 「重新读取」读出了以前的记录：这一回在窗口里聊的对话还没存过，一个不丢地排在读出来的
  * 前面。合起来超过上限时照常存不进去、提示先删掉一些，不替用户删。这一回什么都没动过
- * 就停在上次看的那段，动过就停在正在看的那段；输入框里这一回打了字就留这一回的。
+ * 就停在上次看的那段，动过就停在正在看的那段；输入框里这一回打了字或加了附件就留这一回的。
  */
 export function mergeSessionIntoHistory(loaded: ChatWorkspace, session: ChatWorkspace): ChatWorkspace {
+  if (loaded.owner !== session.owner) throw new ChatStorageError('聊天记录归属不一致，原始记录已保留')
   // Ids are random, so a clash is not expected; a duplicate would make the saved record unreadable, though.
   const used = new Set([loaded.draftConversation.id, ...loaded.conversations.map((conversation) => conversation.id)])
   function unused(id: string): string {
@@ -872,7 +904,14 @@ export function mergeSessionIntoHistory(loaded: ChatWorkspace, session: ChatWork
     ids.set(conversation.id, id)
     return id === conversation.id ? conversation : { ...conversation, id }
   })
-  const typed = Boolean(session.draftConversation.draft.trim() || session.draftConversation.draftImages?.length)
+  const typed = hasDraft(session.draftConversation)
+  // 空白输入框只有一个。两边都写过且内容不同，跟点「新建」一样把旧草稿单独列出来，保留它自己的设置和附件。
+  const previous = loaded.draftConversation
+  if (typed && hasDraft(previous) && draftFingerprint(previous) !== draftFingerprint(session.draftConversation)) {
+    const title = previous.renamed || previous.title !== '新对话' ? previous.title
+      : autoConversationTitle(previous.draft.trim() || previous.draftFiles?.[0]?.name || previous.draftImages?.[0]?.fileName || previous.title)
+    added.push({ ...previous, title })
+  }
   const draftId = typed ? unused(session.draftConversation.id) : ''
   const draftConversation = !typed ? loaded.draftConversation : draftId === session.draftConversation.id ? session.draftConversation : { ...session.draftConversation, id: draftId }
   const activeId = session.activeId ? ids.get(session.activeId) ?? null : typed || added.length ? null : loaded.activeId
@@ -893,9 +932,11 @@ export async function importConversationsIntoHistory(
   scope: string,
   imported: Conversation[],
   importedPhrases: readonly string[] = [],
+  assertCurrent?: () => void,
 ): Promise<ChatImportResult> {
   // Not loadChatHistory: inside runHistoryImport that would wait on itself.
   const loaded = await readChatHistory(api, storage, scope)
+  assertCurrent?.()
   if (loaded.warning) throw new ChatStorageError('本机聊天记录当前无法读取，为避免数据丢失，本次未导入对话')
   const { state: merged, added, updated, skipped } = mergeImportedConversations(loaded.state, imported)
   const { phrases, ...phraseCounts } = mergeImportedPhrases(merged.phrases, importedPhrases)

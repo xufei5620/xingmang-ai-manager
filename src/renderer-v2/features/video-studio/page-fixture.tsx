@@ -7,6 +7,7 @@ import { chatImageWorkActive } from '../../chat-image-work'
 import { ToastProvider } from '../../ui'
 import { AccountBalanceContext } from '../app/balance-context'
 import { createAccountBalanceStore } from '../app/balance-store'
+import { createChatTransfer } from '../chat/transfer'
 import '../../app.css'
 import './browser-fixture'
 import type { VideoStudioPriceBridge } from './prices'
@@ -98,7 +99,7 @@ function storedProjects(scope: string): { index: string | null, projects: Record
 }
 // 存视频草稿的那条通道一共应答了几次、下一次要不要报错（这台电脑上存不下）。
 let projectWrites = 0
-let projectWritesFail = false
+let projectWritesFail: boolean | 'throw' = false
 const bridge: VideoStudioBridge & VideoStudioPriceBridge & VideoStudioLibraryBridge = {
   readVideoStudioProjects: async (scope) => {
     const stored = storedProjects(scope)
@@ -107,6 +108,7 @@ const bridge: VideoStudioBridge & VideoStudioPriceBridge & VideoStudioLibraryBri
   // 当场写完再回：关页面那一下（pagehide）交出来的最后一笔，真应用里主进程接着写完，这里页面一走就没人写了。
   writeVideoStudioProjects: (input) => {
     projectWrites += 1
+    if (projectWritesFail === 'throw') throw new Error('视频草稿没有存下来')
     if (projectWritesFail) return Promise.reject(new Error("Error invoking remote method 'video-studio:write-projects': Error: 视频草稿没有存下来"))
     const stored = storedProjects(input.scope)
     for (const file of input.put) stored.projects[file.key] = file.content
@@ -251,6 +253,7 @@ declare global {
       failRedownload(requestId: string, message: string): void
       /** 重启、退出前主进程会点名的那几样，和换账号、退出登录前要不要问一句（画分镜图时都要）。 */
       askFirst(): { restartWork: string[], imageWork: boolean }
+      tryImport(): Promise<string>
       balance(): number | null
       /** 左边那一列里会列出来的视频，新的在前；open 是现在开着的那一条。 */
       films(): Array<{ id: string, name: string, progress: string, open: boolean, busy: boolean }>
@@ -264,7 +267,7 @@ declare global {
       /** 手上攒着没存的马上存，存完才回。 */
       flush(): Promise<void>
       projectWrites(): number
-      failProjectWrites(value: boolean): void
+      failProjectWrites(value: boolean | 'throw'): void
     }
   }
 }
@@ -316,6 +319,14 @@ window.videoStudioPage = {
     redownload?.reject(new Error(`Error invoking remote method 'chat:retry-image-download': Error: ${message}`))
   },
   askFirst: () => ({ restartWork: activeRestartWork(), imageWork: chatImageWorkActive() }),
+  tryImport: async () => {
+    const transfer = createChatTransfer({
+      ...bridge,
+      readAiChatHistory: async () => ({ index: null, conversations: [] }),
+      writeAiChatHistory: async () => undefined,
+    }, localStorage, accountScope, () => record('unmount'))
+    try { await transfer.importConversations([], ['一句话']); return 'ok' } catch (error) { return String(error) }
+  },
   balance: () => balanceStore?.getSnapshot().balance?.displayAmount ?? null,
   films: () => host.library?.items.map((item) => ({ id: item.id, name: videoStudioItemName(item), progress: videoStudioDraftProgress(item.project), open: item.id === host.session?.openId, busy: host.session?.isBusy(item.id) ?? false })) ?? [],
   busyIds: () => [...(host.session?.busyIds ?? [])],
