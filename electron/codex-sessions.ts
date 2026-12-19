@@ -5,6 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import readline from 'node:readline'
 import { backup, DatabaseSync, type SQLOutputValue } from 'node:sqlite'
+import { mapWithConcurrency } from './async-map'
 import { readBoundedUtf8FileSync } from './bounded-file'
 import { sameLocalPathIdentity } from './path-identity'
 import { resolveRelocatedPath } from './relocated-folders'
@@ -22,6 +23,7 @@ import {
   type SessionTurnActivity,
 } from './session-activity'
 import { exportSessionMarkdown, sessionMarkdownFileName } from './session-markdown-export'
+import { goneReadErrorCodes, readErrorCode, retryTransientRead } from './session-read-retry'
 
 // Thrown out of the message callback to stop reading at the first match; the
 // stream is torn down by the for-await loop that is unwound by it.
@@ -29,10 +31,10 @@ const contentFound = new Error('content found')
 const MAX_OPERATION_JOURNAL_BYTES = 64 * 1024 * 1024
 // The journal is append-only, so a heavy user would eventually reach the 64 MB
 // read ceiling, after which every archive and restore is refused for good. Once
-// it passes this size and nothing is in flight, it is rewritten down to what a
-// later restore still reads: the latest committed archive of each session.
+// it passes this size and nothing is in flight, keep the last active archive
+// per session and the backups of independent copies left for manual review.
 const DEFAULT_JOURNAL_COMPACT_BYTES = 8 * 1024 * 1024
-// About 4 MB of entries, so a compacted journal always lands below the threshold.
+// This cap only applies to successful archives, never to copies awaiting review.
 // A session archived longer ago than the newest 10 000 is restored into
 // sessions/recovered, the same place used when its original folder is gone.
 const MAX_RETAINED_COMMITTED_ARCHIVE_ENTRIES = 10_000
@@ -204,6 +206,9 @@ interface JournalEntry {
   state: 'pending' | 'ready' | 'committed' | 'rolled-back'
   sourcePath: string
   targetPath: string
+  /** 旧日志没有这一项，仍按数据库状态和首行会话编号恢复。 */
+  targetIdentity?: string
+  retainedCopy?: boolean
   backupPath: string
   timestamp: string
   error?: string
@@ -213,8 +218,16 @@ interface RecoveryJournalEntry extends JournalEntry {
   state: 'pending' | 'ready'
 }
 
+interface ParsedJournal {
+  interrupted: RecoveryJournalEntry[]
+  retainedCopies: JournalEntry[]
+  committedArchives: JournalEntry[]
+}
+
 const DEFAULT_PAGE_SIZE = 20
 const MAX_PAGE_SIZE = 100
+// SQL 的一批可以取 100 条，磁盘检查另限并发，避免同一轮触发整页的文件扫描。
+const ROLLOUT_PROBE_CONCURRENCY = 16
 const DETAIL_MESSAGE_LIMIT = 250
 const DETAIL_TEXT_LIMIT = 24_000
 const MAX_ROLLOUT_METADATA_BYTES = 1024 * 1024
@@ -345,13 +358,16 @@ async function isReadableRolloutDirectory(codexHome: string, directory: string):
   }
 }
 
-function databaseExists(databasePath: string): boolean {
+function databaseExists(databasePath: string, mode: 'quiet' | 'report-errors' = 'quiet'): boolean {
   try {
     const info = fs.lstatSync(databasePath)
     // The session database is an application-owned file. Following a link here
     // could make a malformed CODEX_HOME expose an unrelated SQLite database.
     return info.isFile() && info.nlink <= 1 && !info.isSymbolicLink()
-  } catch {
+  } catch (error) {
+    // A failed list must not be cached as an empty one. Startup recovery and
+    // mutations keep their existing "database unavailable" handling.
+    if (mode === 'report-errors' && !goneReadErrorCodes.has(readErrorCode(error))) throw error
     return false
   }
 }
@@ -415,10 +431,9 @@ function missingSchemaStatus(): CodexSessionSchemaStatus {
   }
 }
 
-function threadSelect(columns: Set<string>): string {
+function metadataSelect(columns: Set<string>): string {
   return [
     'id AS id',
-    `${optionalColumn(columns, 'rollout_path', "''")} AS rollout_path`,
     `${optionalColumn(columns, 'title', "''")} AS title`,
     `${optionalColumn(columns, 'cwd', "''")} AS cwd`,
     `${optionalColumn(columns, 'model', "''")} AS model`,
@@ -428,6 +443,10 @@ function threadSelect(columns: Set<string>): string {
     `${timestampExpression(columns, 'updated_at_ms', 'updated_at')} AS updated_at_ms`,
     `${optionalColumn(columns, 'tokens_used', '0')} AS tokens_used`,
   ].join(', ')
+}
+
+function threadSelect(columns: Set<string>): string {
+  return `${metadataSelect(columns)}, ${optionalColumn(columns, 'rollout_path', "''")} AS rollout_path`
 }
 
 function mapThreadRow(row: Record<string, SQLOutputValue>): ThreadRow {
@@ -445,19 +464,7 @@ function mapThreadRow(row: Record<string, SQLOutputValue>): ThreadRow {
   }
 }
 
-// One lstat per listed thread. It runs asynchronously because the Records page
-// reads every Codex thread, and on Windows a few hundred synchronous stats
-// (each one inspected by antivirus) would freeze the whole window.
-async function toSummary(row: ThreadRow, codexHome: string): Promise<CodexSessionSummary> {
-  let rolloutAvailable = false
-  if (row.rolloutPath && isInside(codexHome, row.rolloutPath)) {
-    try {
-      const info = await fs.promises.lstat(row.rolloutPath)
-      rolloutAvailable = info.isFile() && info.nlink <= 1 && !info.isSymbolicLink()
-    } catch {
-      rolloutAvailable = false
-    }
-  }
+function toMetadata(row: ThreadRow): Omit<CodexSessionSummary, 'rolloutAvailable'> {
   return {
     id: row.id,
     title: row.title || row.id,
@@ -468,8 +475,20 @@ async function toSummary(row: ThreadRow, codexHome: string): Promise<CodexSessio
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
     tokensUsed: row.tokensUsed,
-    rolloutAvailable,
   }
+}
+
+// On Windows even a page of synchronous stats can block the window while a
+// scanner inspects each file. Only probe the rollouts the caller will use.
+async function rolloutAvailable(rolloutPath: string, codexHome: string): Promise<boolean> {
+  if (!rolloutPath || !isInside(codexHome, rolloutPath)) return false
+  const info = await fsPromises.lstat(rolloutPath)
+  return info.isFile() && info.nlink === 1 && !info.isSymbolicLink()
+}
+
+async function toSummary(row: ThreadRow, codexHome: string): Promise<CodexSessionSummary> {
+  const available = await rolloutAvailable(row.rolloutPath, codexHome).catch(() => false)
+  return { ...toMetadata(row), rolloutAvailable: available }
 }
 
 function searchClause(columns: Set<string>, search: string): { sql: string; values: string[] } {
@@ -542,11 +561,15 @@ function extractMessage(value: unknown): CodexSessionMessage | null {
   }
 }
 
-async function validateRollout(
+async function validateRollout(codexHome: string, rolloutPath: string, sessionId: string): Promise<string> {
+  return (await inspectRollout(codexHome, rolloutPath, sessionId)).filePath
+}
+
+async function inspectRollout(
   codexHome: string,
   rolloutPath: string,
   sessionId: string,
-): Promise<string> {
+): Promise<{ filePath: string; identity: string }> {
   if (!rolloutPath) throw new Error('会话缺少 rollout_path，已拒绝操作')
   const safePath = ensureInside(codexHome, rolloutPath, 'rollout_path')
   const info = await fsPromises.lstat(safePath)
@@ -559,11 +582,11 @@ async function validateRollout(
     throw new Error('rollout_path 经由符号链接越出 CODEX_HOME，已拒绝操作')
   }
 
-  const firstLine = (await readFirstLineBounded(
+  const { firstLine, identity } = await readFirstLineBounded(
     rolloutRealPath,
     MAX_ROLLOUT_METADATA_BYTES,
     'rollout 首条元数据',
-  )).trim()
+  )
   if (!firstLine) throw new Error('rollout 文件为空，已拒绝操作')
   let first: unknown
   try {
@@ -576,15 +599,20 @@ async function validateRollout(
   if (record?.type !== 'session_meta' || asString(payload?.id) !== sessionId) {
     throw new Error('rollout 首条 session_meta.id 与 SQLite 会话 ID 不匹配')
   }
-  return sameLocalPathIdentity(safePath, rolloutRealPath) ? safePath : rolloutRealPath
+  return { filePath: sameLocalPathIdentity(safePath, rolloutRealPath) ? safePath : rolloutRealPath, identity }
 }
 
-async function readFirstLineBounded(filePath: string, maximumBytes: number, label: string): Promise<string> {
+async function readFirstLineBounded(filePath: string, maximumBytes: number, label: string): Promise<{
+  firstLine: string
+  identity: string
+}> {
   const handle = await fsPromises.open(filePath, 'r')
   try {
-    const before = await handle.stat()
-    if (!before.isFile() || before.nlink !== 1) throw new Error(`${label}不是单链接普通文件`)
-    const length = Math.min(before.size, maximumBytes + 1)
+    // Capture the identity from the very handle whose session id we validate.
+    // A later lookup by path could refer to a replacement installed during backup.
+    const before = await handle.stat({ bigint: true })
+    if (!before.isFile() || before.nlink !== 1n) throw new Error(`${label}不是单链接普通文件`)
+    const length = Math.min(Number(before.size), maximumBytes + 1)
     const buffer = Buffer.allocUnsafe(length)
     let offset = 0
     while (offset < length) {
@@ -594,9 +622,12 @@ async function readFirstLineBounded(filePath: string, maximumBytes: number, labe
     }
     const newline = buffer.subarray(0, offset).indexOf(0x0a)
     if (newline < 0 && before.size > maximumBytes) throw new Error(`${label}超过 1024 KB 安全上限`)
-    const after = await handle.stat()
+    const after = await handle.stat({ bigint: true })
     if (after.size !== before.size || after.nlink !== before.nlink) throw new Error(`${label}在读取过程中发生变化`)
-    return buffer.subarray(0, newline >= 0 ? newline : offset).toString('utf8').replace(/\r$/, '')
+    return {
+      firstLine: buffer.subarray(0, newline >= 0 ? newline : offset).toString('utf8').trim(),
+      identity: fileIdentity(before),
+    }
   } finally {
     await handle.close()
   }
@@ -726,65 +757,217 @@ async function streamMessages(
 function isSameInodeLinkPair(sourceInfo: fs.BigIntStats, targetInfo: fs.BigIntStats): boolean {
   return sourceInfo.isFile() && !sourceInfo.isSymbolicLink()
     && targetInfo.isFile() && !targetInfo.isSymbolicLink()
+    && sourceInfo.nlink === 2n && targetInfo.nlink === 2n
     && sourceInfo.dev === targetInfo.dev
     && sourceInfo.ino === targetInfo.ino
 }
 
-async function moveFileDurably(sourcePath: string, targetPath: string): Promise<void> {
+interface MoveProgress {
+  sourceIdentity: string
+  reservation?: 'link' | 'copy'
+  targetIdentity?: string
+  copiedFrom?: fs.BigIntStats
+  copiedTo?: fs.BigIntStats
+  moved?: boolean
+}
+
+function fileIdentity(info: fs.BigIntStats): string {
+  return `${info.dev}:${info.ino}`
+}
+
+function assertMoveTarget(info: fs.BigIntStats, identity: string | undefined, links: bigint): void {
+  if (!info.isFile() || info.isSymbolicLink() || info.nlink !== links
+    || (identity !== undefined && fileIdentity(info) !== identity)) {
+    throw new Error('会话目标文件已变化，已保留现状和备份')
+  }
+}
+
+// A failed link/copy never grants ownership of an existing target. Even if
+// our reservation succeeded, check both names again before dropping either.
+async function assertReservation(sourcePath: string, targetPath: string, move: MoveProgress): Promise<void> {
+  const [source, target] = await Promise.all([
+    fsPromises.lstat(sourcePath, { bigint: true }),
+    fsPromises.lstat(targetPath, { bigint: true }),
+  ])
+  assertReservationFiles(source, target, move)
+}
+
+function assertReservationFiles(source: fs.BigIntStats, target: fs.BigIntStats, move: MoveProgress): void {
+  assertMoveTarget(source, move.sourceIdentity, move.reservation === 'link' ? 2n : 1n)
+  if (move.reservation === 'link') {
+    assertMoveTarget(target, move.targetIdentity, 2n)
+    if (!isSameInodeLinkPair(source, target)) throw new Error('会话文件已变化，无法自动清理副本')
+  } else {
+    if (!move.targetIdentity) throw new Error('无法确认会话副本，已保留现状和备份')
+    assertMoveTarget(target, move.targetIdentity, 1n)
+    const before = move.copiedFrom
+    const after = move.copiedTo
+    if (!before || !after || source.size !== before.size || target.size !== before.size
+      || source.mtimeNs !== before.mtimeNs || source.ctimeNs !== before.ctimeNs
+      || target.mtimeNs !== after.mtimeNs || target.ctimeNs !== after.ctimeNs) {
+      throw new Error('会话原文在复制期间发生变化，已保留现状和备份')
+    }
+  }
+}
+
+async function removeReservation(sourcePath: string, targetPath: string, move: MoveProgress): Promise<boolean> {
+  await assertReservation(sourcePath, targetPath, move)
+  return fsPromises.rm(targetPath).then(() => true, () => false)
+}
+
+function copySize(before: fs.BigIntStats, move: MoveProgress): number {
+  assertMoveTarget(before, move.sourceIdentity, 1n)
+  const size = Number(before.size)
+  if (!Number.isSafeInteger(size)) throw new Error('会话原文过大，无法安全复制')
+  return size
+}
+
+// copyFile followed by open would let a sync client substitute its own file
+// before we record the identity. Keep both handles and copy only the bytes
+// present at the start, even if Codex is still appending to the transcript.
+async function copyRolloutExclusive(sourcePath: string, targetPath: string, move: MoveProgress): Promise<void> {
+  const source = await fsPromises.open(sourcePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0))
+  try {
+    const before = await source.stat({ bigint: true })
+    const size = copySize(before, move)
+    const target = await fsPromises.open(targetPath, 'wx', 0o600)
+    move.reservation = 'copy'
+    try {
+      move.targetIdentity = fileIdentity(await target.stat({ bigint: true }))
+      const buffer = Buffer.allocUnsafe(Math.min(size, 1024 * 1024))
+      let offset = 0
+      while (offset < size) {
+        const { bytesRead } = await source.read(buffer, 0, Math.min(buffer.length, size - offset), offset)
+        if (!bytesRead) throw new Error('会话原文在复制期间发生变化')
+        let written = 0
+        while (written < bytesRead) {
+          const { bytesWritten } = await target.write(buffer, written, bytesRead - written, offset + written)
+          if (!bytesWritten) throw new Error('会话副本写入失败')
+          written += bytesWritten
+        }
+        offset += bytesRead
+      }
+      await target.sync()
+      move.copiedFrom = before
+      move.copiedTo = await target.stat({ bigint: true })
+    } finally {
+      await target.close()
+    }
+  } finally {
+    await source.close()
+  }
+}
+
+async function moveFileDurably(
+  sourcePath: string,
+  targetPath: string,
+  move: MoveProgress,
+  recordCopy?: (identity: string) => Promise<void>,
+): Promise<void> {
   await fsPromises.mkdir(path.dirname(targetPath), { recursive: true })
   // A hard-link gives us an atomic, no-overwrite target reservation on the
-  // same volume. Falling back to COPYFILE_EXCL keeps the same no-overwrite
+  // same volume. Falling back to an exclusive open keeps the same no-overwrite
   // guarantee across volumes and on filesystems that do not support links.
-  let targetCreated = false
   try {
     try {
       await fsPromises.link(sourcePath, targetPath)
-      targetCreated = true
+      move.reservation = 'link'
+      move.targetIdentity = move.sourceIdentity
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code
       if (code !== 'EXDEV' && code !== 'EPERM' && code !== 'EOPNOTSUPP') throw error
-      await fsPromises.copyFile(sourcePath, targetPath, fs.constants.COPYFILE_EXCL)
-      targetCreated = true
+      await copyRolloutExclusive(sourcePath, targetPath, move)
+      if (move.targetIdentity) await recordCopy?.(move.targetIdentity)
     }
-    const targetHandle = await fsPromises.open(targetPath, 'r+')
-    try {
-      await targetHandle.sync()
-    } finally {
-      await targetHandle.close()
+    if (move.reservation === 'link') {
+      const targetHandle = await fsPromises.open(targetPath, 'r+')
+      try {
+        assertMoveTarget(await targetHandle.stat({ bigint: true }), move.targetIdentity, 2n)
+        await targetHandle.sync()
+      } finally {
+        await targetHandle.close()
+      }
     }
+    await assertReservation(sourcePath, targetPath, move)
     await fsPromises.rm(sourcePath)
+    move.moved = true
   } catch (error) {
-    if (targetCreated) await fsPromises.rm(targetPath, { force: true }).catch(() => undefined)
+    if (move.reservation && await removeReservation(sourcePath, targetPath, move).catch(() => false)) {
+      delete move.reservation
+    }
     throw error
   }
 }
 
-function moveFileDurablySync(sourcePath: string, targetPath: string): void {
+// Startup recovery runs before the service accepts reads. Keep the same
+// exclusive handles and ownership checks as the asynchronous archive path.
+function copyRolloutExclusiveSync(sourcePath: string, targetPath: string, move: MoveProgress): void {
+  const source = fs.openSync(sourcePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0))
+  try {
+    const before = fs.fstatSync(source, { bigint: true })
+    const size = copySize(before, move)
+    const target = fs.openSync(targetPath, 'wx', 0o600)
+    move.reservation = 'copy'
+    try {
+      move.targetIdentity = fileIdentity(fs.fstatSync(target, { bigint: true }))
+      const buffer = Buffer.allocUnsafe(Math.min(size, 1024 * 1024))
+      let offset = 0
+      while (offset < size) {
+        const bytes = fs.readSync(source, buffer, 0, Math.min(buffer.length, size - offset), offset)
+        if (!bytes) throw new Error('会话原文在复制期间发生变化')
+        let written = 0
+        while (written < bytes) {
+          const count = fs.writeSync(target, buffer, written, bytes - written, offset + written)
+          if (!count) throw new Error('会话副本写入失败')
+          written += count
+        }
+        offset += bytes
+      }
+      fs.fsyncSync(target)
+      move.copiedFrom = before
+      move.copiedTo = fs.fstatSync(target, { bigint: true })
+    } finally {
+      fs.closeSync(target)
+    }
+  } finally {
+    fs.closeSync(source)
+  }
+}
+
+function moveFileDurablySync(sourcePath: string, targetPath: string, sourceIdentity: string): void {
   fs.mkdirSync(path.dirname(targetPath), { recursive: true })
-  let targetCreated = false
+  const move: MoveProgress = { sourceIdentity }
+  function checkReservation(): void {
+    assertReservationFiles(fs.lstatSync(sourcePath, { bigint: true }), fs.lstatSync(targetPath, { bigint: true }), move)
+  }
   try {
     try {
       fs.linkSync(sourcePath, targetPath)
-      targetCreated = true
+      move.reservation = 'link'
+      move.targetIdentity = sourceIdentity
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code
       if (code !== 'EXDEV' && code !== 'EPERM' && code !== 'EOPNOTSUPP') throw error
-      fs.copyFileSync(sourcePath, targetPath, fs.constants.COPYFILE_EXCL)
-      targetCreated = true
+      copyRolloutExclusiveSync(sourcePath, targetPath, move)
     }
-    const descriptor = fs.openSync(targetPath, 'r+')
-    try {
-      fs.fsyncSync(descriptor)
-    } finally {
-      fs.closeSync(descriptor)
+    if (move.reservation === 'link') {
+      const descriptor = fs.openSync(targetPath, 'r+')
+      try {
+        assertMoveTarget(fs.fstatSync(descriptor, { bigint: true }), sourceIdentity, 2n)
+        fs.fsyncSync(descriptor)
+      } finally {
+        fs.closeSync(descriptor)
+      }
     }
+    checkReservation()
     fs.rmSync(sourcePath)
   } catch (error) {
-    if (targetCreated) {
+    if (move.reservation) {
       try {
-        fs.rmSync(targetPath, { force: true })
+        checkReservation()
+        fs.rmSync(targetPath)
       } catch {
-        // Preserve the original durability failure; recovery will still see the journal entry.
+        // A changed file belongs to another writer. Leave both names and the journal intact.
       }
     }
     throw error
@@ -832,6 +1015,8 @@ function isJournalEntry(value: unknown): value is JournalEntry {
     && (entry.state === 'pending' || entry.state === 'ready' || entry.state === 'committed' || entry.state === 'rolled-back')
     && typeof entry.sourcePath === 'string'
     && typeof entry.targetPath === 'string'
+    && (entry.targetIdentity === undefined || typeof entry.targetIdentity === 'string')
+    && (entry.retainedCopy === undefined || typeof entry.retainedCopy === 'boolean')
     && typeof entry.backupPath === 'string'
     && typeof entry.timestamp === 'string',
   )
@@ -921,7 +1106,7 @@ export class CodexSessionsService {
   }
 
   schemaStatus(): CodexSessionSchemaStatus {
-    if (!databaseExists(this.databasePath)) return missingSchemaStatus()
+    if (!databaseExists(this.databasePath, 'report-errors')) return missingSchemaStatus()
     const database = openReadOnly(this.databasePath)
     try {
       return inspectSchema(database).status
@@ -930,10 +1115,73 @@ export class CodexSessionsService {
     }
   }
 
+  async findById(sessionId: string): Promise<Pick<CodexSessionSummary, 'id' | 'cwd'>> {
+    if (!databaseExists(this.databasePath, 'report-errors')) throw new Error('未找到这条记录')
+    const database = openReadOnly(this.databasePath)
+    try {
+      const schema = inspectSchema(database)
+      if (!schema.status.readable) throw new Error(schema.status.reason)
+      const row = database.prepare(
+        `SELECT id, ${optionalColumn(schema.columns, 'cwd', "''")} AS cwd FROM threads WHERE id = ? LIMIT 1`,
+      ).get(sessionId)
+      if (!row) throw new Error('未找到这条记录')
+      return { id: asString(row.id), cwd: asString(row.cwd) }
+    } finally {
+      database.close()
+    }
+  }
+
+  // 跨工具记录页先按元数据合并、筛选，再决定要看哪些正文。一次查询拿同一份
+  // 快照，避免翻页期间 Codex 新增记录造成重复或漏项，也不反复算整库统计。
+  async listMetadata(): Promise<Omit<CodexSessionSummary, 'rolloutAvailable'>[]> {
+    if (!databaseExists(this.databasePath, 'report-errors')) return []
+    const database = openReadOnly(this.databasePath)
+    try {
+      const schema = inspectSchema(database)
+      if (!schema.status.readable) return []
+      const order = timestampExpression(schema.columns, 'updated_at_ms', 'updated_at')
+      return database.prepare(
+        `SELECT ${metadataSelect(schema.columns)} FROM threads ORDER BY COALESCE(${order}, 0) DESC, id DESC`,
+      ).all().map((row) => toMetadata(mapThreadRow(row)))
+    } finally {
+      database.close()
+    }
+  }
+
+  async availableRollouts(sessionIds: readonly string[], onReadFailure?: (id: string) => void): Promise<Set<string>> {
+    const available = new Set<string>()
+    const ids = [...new Set(sessionIds)]
+    if (!ids.length || !databaseExists(this.databasePath, 'report-errors')) return available
+    const rows: Array<{ id: string; rolloutPath: string }> = []
+    const database = openReadOnly(this.databasePath)
+    try {
+      const schema = inspectSchema(database)
+      if (!schema.status.readable || !schema.columns.has('rollout_path')) return available
+      for (let offset = 0; offset < ids.length; offset += MAX_PAGE_SIZE) {
+        const batch = ids.slice(offset, offset + MAX_PAGE_SIZE)
+        const placeholders = batch.map(() => '?').join(', ')
+        const statement = database.prepare(`SELECT id, rollout_path FROM threads WHERE id IN (${placeholders})`)
+        for (const row of statement.all(...batch)) {
+          rows.push({ id: asString(row.id), rolloutPath: asString(row.rollout_path) })
+        }
+      }
+    } finally {
+      database.close()
+    }
+    await mapWithConcurrency(rows, ROLLOUT_PROBE_CONCURRENCY, async (row) => {
+      try {
+        if (await retryTransientRead(() => rolloutAvailable(row.rolloutPath, this.codexHome))) available.add(row.id)
+      } catch (error) {
+        if (!goneReadErrorCodes.has(readErrorCode(error))) onReadFailure?.(row.id)
+      }
+    })
+    return available
+  }
+
   async list(query: CodexSessionListQuery = {}): Promise<CodexSessionPage> {
     const page = positiveInteger(query.page, 1)
     const pageSize = positiveInteger(query.pageSize, DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE)
-    if (!databaseExists(this.databasePath)) {
+    if (!databaseExists(this.databasePath, 'report-errors')) {
       return {
         items: [], total: 0, page, pageSize, pages: 0,
         stats: { total: 0, active: 0, archived: 0, projects: 0, tokensUsed: 0 },
@@ -996,7 +1244,7 @@ export class CodexSessionsService {
     const { rows, ...summary } = snapshot
     return {
       ...summary,
-      items: await Promise.all(rows.map((row) => toSummary(row, this.codexHome))),
+      items: await mapWithConcurrency(rows, ROLLOUT_PROBE_CONCURRENCY, (row) => toSummary(row, this.codexHome)),
     }
   }
 
@@ -1135,8 +1383,9 @@ export class CodexSessionsService {
   private cleanupBackups(currentBackupPath: string): void {
     // Journal-referenced backups are the last line of defense for interrupted
     // operations, so the protected set is resolved before anything is deleted.
+    const { interrupted, retainedCopies } = this.readJournal()
     const protectedPaths = new Set(
-      this.interruptedOperations().map((entry) => normalizeForComparison(entry.backupPath)),
+      [...interrupted, ...retainedCopies].map((entry) => normalizeForComparison(entry.backupPath)),
     )
     protectedPaths.add(normalizeForComparison(currentBackupPath))
     const candidates: Array<{ filePath: string; mtimeMs: number }> = []
@@ -1211,7 +1460,7 @@ export class CodexSessionsService {
     }
   }
 
-  private interruptedOperations(): RecoveryJournalEntry[] {
+  private readJournal(): ParsedJournal {
     let contents: string
     try {
       contents = readBoundedUtf8FileSync(
@@ -1220,16 +1469,15 @@ export class CodexSessionsService {
         'Codex 会话操作日志',
       )
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        return { interrupted: [], retainedCopies: [], committedArchives: [] }
+      }
       throw error
     }
-    return this.parseJournal(contents, true).interrupted
+    return this.parseJournal(contents, true)
   }
 
-  private parseJournal(contents: string, reportInvalidLines: boolean): {
-    interrupted: RecoveryJournalEntry[]
-    committedArchives: JournalEntry[]
-  } {
+  private parseJournal(contents: string, reportInvalidLines: boolean): ParsedJournal {
     const latest = new Map<string, JournalEntry>()
     // What originalActivePath() reads back: per session, the last committed
     // archive that a later committed restore has not undone. Re-inserting keeps
@@ -1262,10 +1510,12 @@ export class CodexSessionsService {
         })
       }
     }
+    const entries = [...latest.values()]
     return {
-      interrupted: [...latest.values()].filter(
+      interrupted: entries.filter(
         (entry): entry is RecoveryJournalEntry => entry.state === 'pending' || entry.state === 'ready',
       ),
+      retainedCopies: entries.filter((entry) => entry.state === 'rolled-back' && entry.retainedCopy),
       committedArchives: [...committedArchives.values()].slice(-MAX_RETAINED_COMMITTED_ARCHIVE_ENTRIES),
     }
   }
@@ -1283,10 +1533,13 @@ export class CodexSessionsService {
     try {
       const contents = await readSafeUtf8File(this.operationJournalPath, OPERATION_JOURNAL_LABEL, MAX_OPERATION_JOURNAL_BYTES)
       if (contents === null) return
-      const { interrupted, committedArchives } = this.parseJournal(contents, false)
+      const { interrupted, retainedCopies, committedArchives } = this.parseJournal(contents, false)
       // Startup recovery still needs every record of an operation left pending or ready.
       if (interrupted.length > 0) return
-      const compacted = committedArchives.map((entry) => `${JSON.stringify(entry)}\n`).join('')
+      // A later successful archive does not resolve an earlier divergent copy.
+      // Keep those records by operation, independently of the per-session cap.
+      const compacted = [...retainedCopies, ...committedArchives].map((entry) => `${JSON.stringify(entry)}\n`).join('')
+      if (compacted === contents) return
       await writeAtomicSafeUtf8File(this.operationJournalPath, compacted, OPERATION_JOURNAL_LABEL)
     } catch (error) {
       this.warnRecovery('journal-compaction-failed', 'Codex 会话操作日志压缩失败，已保留原日志', {
@@ -1343,7 +1596,7 @@ export class CodexSessionsService {
   private recoverInterruptedOperations(): void {
     let interrupted: RecoveryJournalEntry[]
     try {
-      interrupted = this.interruptedOperations()
+      interrupted = this.readJournal().interrupted
       this.journalUnreadable = false
     } catch (error) {
       this.journalUnreadable = true
@@ -1380,6 +1633,7 @@ export class CodexSessionsService {
           && normalizeForComparison(row.rolloutPath) === normalizeForComparison(sourcePath)
 
         if (databaseCommitted && fs.existsSync(targetPath)) {
+          assertMoveTarget(fs.lstatSync(targetPath, { bigint: true }), entry.targetIdentity, 1n)
           validateRolloutIdentitySync(targetPath, entry.sessionId)
           database.exec('COMMIT')
           transaction = false
@@ -1390,8 +1644,10 @@ export class CodexSessionsService {
           const sourceExists = fs.existsSync(sourcePath)
           const targetExists = fs.existsSync(targetPath)
           if (!sourceExists && targetExists) {
+            const moved = fs.lstatSync(targetPath, { bigint: true })
+            assertMoveTarget(moved, entry.targetIdentity, 1n)
             validateRolloutIdentitySync(targetPath, entry.sessionId)
-            moveFileDurablySync(targetPath, sourcePath)
+            moveFileDurablySync(targetPath, sourcePath, fileIdentity(moved))
           } else if (sourceExists && targetExists) {
             // A crash between link and rm leaves source and target as hard links
             // to the same inode; deleting the target completes the rollback.
@@ -1399,9 +1655,11 @@ export class CodexSessionsService {
             // kept it from dropping the extra name in-process.
             const sourceInfo = fs.lstatSync(sourcePath, { bigint: true })
             const targetInfo = fs.lstatSync(targetPath, { bigint: true })
+            assertMoveTarget(targetInfo, entry.targetIdentity, 2n)
             if (!isSameInodeLinkPair(sourceInfo, targetInfo)) {
               throw new Error('中断操作的 JSONL 文件状态不唯一，已保留现状和备份')
             }
+            validateRolloutIdentitySync(targetPath, entry.sessionId)
             fs.rmSync(targetPath)
           } else if (!sourceExists) {
             throw new Error('中断操作的 JSONL 文件状态不唯一，已保留现状和备份')
@@ -1506,7 +1764,7 @@ export class CodexSessionsService {
     // recoverable state into a permanent recovery warning.
     let interrupted: RecoveryJournalEntry[]
     try {
-      interrupted = this.interruptedOperations()
+      interrupted = this.readJournal().interrupted
     } catch {
       throw new Error('Codex 会话操作日志无法安全读取，已暂停删除，请重启本工具后重试')
     }
@@ -1581,7 +1839,8 @@ export class CodexSessionsService {
     if (row.archived === archived) {
       throw new Error(archived ? '会话已归档' : '会话已处于活动状态')
     }
-    const sourcePath = await validateRollout(this.codexHome, row.rolloutPath, row.id)
+    const { filePath: sourcePath, identity: sourceIdentity } = await inspectRollout(this.codexHome, row.rolloutPath, row.id)
+    const move: MoveProgress = { sourceIdentity }
     const targetPath = ensureInside(
       this.codexHome,
       await this.archiveTarget(row, sourcePath, archived),
@@ -1599,13 +1858,10 @@ export class CodexSessionsService {
       backupPath,
       timestamp: new Date(this.now()).toISOString(),
     } as const
-    await this.appendJournal({ ...journalBase, state: 'pending' })
-
     const database = new DatabaseSync(this.databasePath, { allowExtension: false })
     database.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;')
-    let moved = false
     let transaction = false
-    let committed = false
+    let journaled = false
     try {
       database.exec('BEGIN IMMEDIATE')
       transaction = true
@@ -1615,20 +1871,29 @@ export class CodexSessionsService {
       if (liveRow.archived !== row.archived || normalizeForComparison(liveRow.rolloutPath) !== normalizeForComparison(row.rolloutPath)) {
         throw new Error('会话在备份期间已被 Codex 修改，请刷新后重试')
       }
+      assertMoveTarget(await fsPromises.lstat(sourcePath, { bigint: true }), sourceIdentity, 1n)
       const update = database.prepare(mutationUpdateSql(liveSchema.columns)).run(
         ...mutationUpdateValues(liveSchema.columns, archived, targetPath, this.now(), row.id),
       )
       if (Number(update.changes) !== 1) throw new Error('会话索引更新失败')
-      await moveFileDurably(sourcePath, targetPath)
-      moved = true
+      // Another writer may have completed the same move during backup. Only
+      // journal a recoverable intent after rechecking the row under the lock.
+      // Hard links keep the original identity. An independent copy gets its own
+      // durable intent before unlink, closing the gap before the ready record.
+      const recordPending = (targetIdentity: string) => this.appendJournal({ ...journalBase, state: 'pending', targetIdentity })
+      await recordPending(sourceIdentity)
+      journaled = true
+      await moveFileDurably(sourcePath, targetPath, move, recordPending)
+      const movedEntry = { ...journalBase, targetIdentity: move.targetIdentity }
       await this.hooks.afterMoveBeforeCommit?.(sourcePath, targetPath)
-      await this.appendJournal({ ...journalBase, state: 'ready' })
+      await this.appendJournal({ ...movedEntry, state: 'ready' })
+      // A sync tool may have replaced the file while the journal was flushing.
+      assertMoveTarget(await fsPromises.lstat(targetPath, { bigint: true }), move.targetIdentity, 1n)
       database.exec('COMMIT')
       transaction = false
-      committed = true
       // The durable "ready" record is written before COMMIT. A final journal
       // append failure must not move the JSONL back after SQLite has committed.
-      await this.appendJournal({ ...journalBase, state: 'committed' }).catch(() => undefined)
+      await this.appendJournal({ ...movedEntry, state: 'committed' }).catch(() => undefined)
       await this.compactJournalIfNeeded()
       return {
         sessionId: row.id,
@@ -1638,56 +1903,59 @@ export class CodexSessionsService {
         operationId,
       }
     } catch (error) {
-      if (transaction) {
-        try { database.exec('ROLLBACK') } catch { /* The online backup remains available. */ }
-      }
       let rollbackError: unknown = null
-      let unresolvedLinkPair = false
-      if (!committed) {
+      let unresolvedReservation = false
+      let retainedCopy = false
+      if (transaction) {
+        // Keep the write lock until the file is back. Missing source + existing
+        // target is not evidence of a move by this operation.
         try {
-          const sourceExists = await fsPromises.access(sourcePath).then(() => true, () => false)
-          const targetExists = await fsPromises.access(targetPath).then(() => true, () => false)
-          if (moved || (!sourceExists && targetExists)) {
-            await moveFileDurably(targetPath, sourcePath)
-          } else if (sourceExists && targetExists) {
-            // moveFileDurably linked the target, then failed to unlink the
-            // source *and* failed to drop the target again. A Windows scanner
-            // holding both names without FILE_SHARE_DELETE produces exactly
-            // this. The rollout is now nlink=2, which validateRollout refuses,
-            // so leaving it here would make the session permanently unusable —
-            // including the "archive again to heal it" path.
-            const sourceInfo = await fsPromises.lstat(sourcePath, { bigint: true })
-            const targetInfo = await fsPromises.lstat(targetPath, { bigint: true })
-            if (isSameInodeLinkPair(sourceInfo, targetInfo)) {
-              // Dropping the extra name completes the rollback. While it stays
-              // locked the operation must remain recoverable: recording
-              // 'rolled-back' would hide it from startup recovery, which is
-              // the only code that can still repair the link pair.
-              unresolvedLinkPair = await fsPromises.rm(targetPath).then(() => false, () => true)
-            }
+          if (move.moved) {
+            const target = await fsPromises.lstat(targetPath, { bigint: true })
+            assertMoveTarget(target, move.targetIdentity, 1n)
+            await moveFileDurably(targetPath, sourcePath, { sourceIdentity: fileIdentity(target) })
+          } else if (move.reservation === 'copy') {
+            // A separate copy can diverge after restart. Never schedule
+            // deletion of one of two independent files by pathname.
+            retainedCopy = !await removeReservation(sourcePath, targetPath, move).catch(() => false)
+          } else if (move.reservation === 'link') {
+            // A scanner on Windows can keep both hard links locked. Retry
+            // once and leave the intent pending for startup if still locked.
+            unresolvedReservation = !await removeReservation(sourcePath, targetPath, move)
           }
         } catch (moveError) {
           rollbackError = moveError
         }
+        try { database.exec('ROLLBACK') } catch { /* The online backup remains available. */ }
       }
+      if (!journaled) throw error
       const failureMessage = error instanceof Error ? error.message : String(error)
+      if (retainedCopy) {
+        const message = '会话操作未完成，已保留原文、副本和备份，请手动核对副本后再处理'
+        await this.appendJournal({
+          ...journalBase, state: 'rolled-back', retainedCopy: true,
+          targetIdentity: move.targetIdentity, error: `${failureMessage}；${message}`,
+        }).catch(() => undefined)
+        throw new Error(`${message}。副本：${targetPath}，备份：${backupPath}`)
+      }
       await this.appendJournal({
         ...journalBase,
+        targetIdentity: move.targetIdentity,
         state: rollbackError
           ? 'ready'
-          : unresolvedLinkPair
+          : unresolvedReservation
             ? 'pending'
             : 'rolled-back',
         error: rollbackError
           ? `${failureMessage}；JSONL 自动回滚失败：${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}`
-          : unresolvedLinkPair
+          : unresolvedReservation
             ? `${failureMessage}；JSONL 目标副本仍被占用，将在下次启动时自动清理`
             : failureMessage,
       }).catch(() => undefined)
       if (rollbackError) {
         throw new Error(`会话操作失败，JSONL 自动回滚未完成；已保留 SQLite 备份和恢复日志：${backupPath}`)
       }
-      if (unresolvedLinkPair) {
+      if (unresolvedReservation) {
         throw new Error(`会话操作失败，会话文件正被其他程序占用；请关闭占用它的程序（如杀毒或备份软件）后重启本工具，将自动修复：${backupPath}`)
       }
       throw error
