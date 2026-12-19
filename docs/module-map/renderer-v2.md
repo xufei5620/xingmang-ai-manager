@@ -6,17 +6,18 @@
 
 ## 入口与外壳
 - `main.tsx` — **渲染进程入口**：根目录 `index.html` 写的是旧界面的 `/src/main.tsx`，`vite.config.ts` 在没指定 legacy 时换成这里。按固定顺序引五份全局样式（tokens → components → shell → app → contrast 最后），第一帧先定浅色和平台（Mac 顶栏第一帧就要给红黄绿让位），挂上错误上报和「窗口在后台」标记；App 准备好之前替它回答主进程的关窗询问，免得关窗干等 15 秒超时。
-- `App.tsx` — **新界面的总装配，持有全局状态**（默认导出 `RendererV2App`）：启动、登录态与账号作用域、登录后签 Key 写进工具、工具扫描、更新、开机提示、各种弹窗都由它编排。业务页（`pages-business`）、聊天、游戏加速三块用 `React.lazy` 按需加载，首页直接打包；去过的页只藏不卸（`hidden` + `inert`），切页不丢筛选和滚动。防迟到回包靠 `accountEpoch`、`bootstrapEpoch` 这类 useRef 计数器（T6）。
+- `App.tsx` — **新界面的总装配，持有全局状态**（默认导出 `RendererV2App`）：启动、登录态与账号作用域、登录后签 Key 写进工具、工具扫描、更新、开机提示、各种弹窗都由它编排。业务页（`pages-business`）和创作页用 `React.lazy` 按需加载，首页直接打包；去过的页只藏不卸（`hidden` + `inert`），切页不丢筛选和滚动。`accountEpoch` 用 `useLatestRequest()` 跟踪当前账号下的请求（T6）。
 - `bridge.ts` — 取 `window.xingmang`（preload 暴露的主进程桥，类型是 ipc-contract 的 `XingmangApi`）；不在 Electron 里时返回 null，浏览器夹具据此换成假桥。
 - `platform-api.ts` — 取第二座桥 `window.xingmangPlatform`（`electron/platform/contract`，只 `import type`），把系统深浅色、高对比度同步到根节点；用 revision 计数丢掉比推送更晚回来的初次读取。
 - `types.ts` — 新界面自己的几个类型别名（`V2Bridge` 就是 `XingmangApi`、`V2Page`、主题、平台），全部从 ipc-contract 与 registry 只取类型。
 
 ## 跨页面共用的底座
-- `business-common.tsx` — **各页共用的错误话术与数据钩子**：剥掉 Electron 包在 IPC 拒绝外面的「Error invoking remote method '通道名'」前缀和类名、路径换成占位词、Key 过 `electron/redaction-patterns` 打码再上屏（I13）；`useResource` 用 useRef 序号丢弃迟到的读取（T6），另有 `useOperation`、`ResultNotice`、相对时间与金额格式。和 legacy 的 `src/error-message.ts` 是两棵树各一份，有意重复（I6/I7 同理）。
+- `business-common.tsx` / `ipc-error-prefix.ts` — **各页共用的错误话术与数据钩子**：剥掉 Electron 包在 IPC 拒绝外面的「Error invoking remote method '通道名'」前缀和类名（`ipc-error-prefix.ts`）、路径换成占位词、Key 过 `electron/redaction-patterns` 打码再上屏（I13）；`useResource` 用 `useLatestRequest()` 丢弃迟到的读取（T6），另有 `useOperation`、`ResultNotice`、相对时间与金额格式。和 legacy 的 `src/error-message.ts` 是两棵树各一份，有意重复（I6/I7 同理）。
+- `chat-image-work.ts` — 登记对话和视频分镜中正在生成的图片，在切换账号或退出登录前提示用户。
 - `operation-error.ts` — 把主进程一长句失败原话（npm/系统错误码、主进程自己写的句子）按先后规则认成 `registry/errors.ts` 里的一类，并配好下一步按钮（重试、看日志、找客服、重新登录、复制路径、去备份……）；同一句 EPERM 写配置和写安装目录出口不同，要调用方告诉它在写什么。
 - `account-context.ts` — 账号作用域与站点判定：哪个账号算当前作用域（开机恢复中按正在恢复的那个算，恢复成功不用整页重来）、session 属于星芒账号还是历史账号、当前账号能不能用个人中心某个页签或落点。
 - `account-switch-sync.ts` — 切换账号时「顺手把工具也换过去」：只挑原本连着旧账号、磁盘上地址仍是旧站某条已登记线路且凭据没被改过的工具，切完回报哪些工具还开着要重开。App 与 `SavedAccounts.tsx` 共用。
-- `SavedAccounts.tsx` — 「切换账号」框：保存过的账号、切换时默认一起换走在用账号密钥的工具（自己填的密钥默认不动）、切过去才发现登录失效的给「重新登录这个账号」。文件里的 `card` 样式按它自己的注释眼下没有页面用。
+- `SavedAccounts.tsx` / `saved-accounts.css` — 「切换账号」框与矮屏粘底样式：保存过的账号、切换时默认一起换走在用账号密钥的工具（自己填的密钥默认不动）、切过去才发现登录失效的给「重新登录这个账号」。文件里的 `card` 样式按它自己的注释眼下没有页面用。
 - `external-link-fallback.tsx` — 公告、协议里的链接被主进程外链白名单拦下时的出路（I12，白名单不放宽）：只认 http(s) 且不带账号密码段的地址，复制给用户自己去浏览器打开；只看主进程给的错误码，不比对文案。
 - `markdown-view.tsx` / `markdown-renderer.tsx` — 公告、用户协议和隐私政策的 Markdown 排版（总单 77，R9）：react-markdown 连带 remark / micromark 约 150KB 不进首屏包，`MarkdownView` 打开那个框时才用 `import()` 读 `markdown-renderer.tsx`（框一开就 `preloadMarkdown()`，跟读内容并着走）；读不进来时退成原文照排，不让整个界面掉进出错页。`markdown-renderer.tsx` 别处不许静态引，`first-screen-imports.test.ts` 钉住 react-markdown、remark-gfm 只能由按需加载的那几块静态引；客服二维码库 qrcode 留在首屏（欢迎页首屏就要那张图，改成按需加载拖慢过 Mac 开发版开机，见 `features/app/useSupportContact.ts`）。聊天页自己用 react-markdown，它整页本来就懒加载，不走这里。
 - `LocalAvatar.tsx` / `local-avatar.ts` — 本机头像：选图、裁剪、压成 256 见方的 PNG 按账号存进 localStorage；保存前比对的是最后一次真正上屏的账号，并发渲染被丢弃时也不会存到别的账号上。
@@ -29,14 +30,14 @@
 ## pages-\*.tsx 业务页（全部经 `pages-business.tsx` 懒加载）
 - `pages-business.tsx` — **业务页的懒加载入口**：App 用 `React.lazy` 只引它，它按页面 id 分发到下面几个文件，并把个人中心页签、教程主题、付款回跳这些跨页参数接下去。
 - `pages-maintenance.tsx` — 只做转出（#1070 第 11 步拆开）：检查、反馈与客服、设置三页和它们共用的两个文件都搬了出去（下面五条），原来从这里 import 的地方不用改；`TutorialPage` 也从这里转出。
-- `features/health/HealthPage.tsx` — 检查页（`HealthPage`：诊断分组、一键修复、连接检查，运行环境那几行的安装与换新版 Node.js）。
-- `features/feedback/FeedbackPage.tsx` — 反馈与客服（`FeedbackPage`：留言反馈、运行日志、复制/导出反馈报告，右边的「找客服」卡）。
-- `features/settings/SettingsPage.tsx` — 设置页（`SettingsPage`：外观显示、启动关闭、工具管理、网络加速、消息通知、备份迁移、隐私数据、版本更新八组，左栏搜索设置和快捷键弹窗）。
+- `features/health/HealthPage.tsx` / `features/health/health.css` — 检查页（`HealthPage`：诊断分组、一键修复、连接检查，运行环境那几行的安装与换新版 Node.js）与体检样式。
+- `features/feedback/FeedbackPage.tsx` / `features/feedback/feedback.css` — 反馈与客服（`FeedbackPage`：留言反馈、运行日志、复制/导出反馈报告，右边的「找客服」卡）与样式。
+- `features/settings/SettingsPage.tsx` / `features/settings/settings.css` — 设置页的分组、搜索、快捷键弹窗与卡片样式，含外观显示、工具管理、备份迁移和版本更新等。
 - `business-actions.ts` — 各业务页共用的 `BusinessActions` 参数类型，连同装工具的结果、「找客服」卡、点名要落的反馈页签几个类型（只有类型）。
 - `features/tools/install-result.ts` — 装工具那几句结果、首页那份任务算不算这一行在装、「安装指南」落教程哪一章；检查页用（`pages-maintenance` 照旧转出）。
 - `pages-management.tsx` — 只做转出（#1070 第 11 步拆开）：现在只转出记录页。原来还转出扩展三页和它们共用的那一份，0.2.25 合成「插件」页以后旧页删了，共用的直接从 `features/extensions/extensions-common.tsx` 拿。
-- `features/sessions/SessionsPage.tsx` — 记录页（`SessionsPage`：各工具会话、接着聊、归档）。
-- `features/extensions/PluginsHub.tsx` — 「插件」页（0.2.25 精选、外接工具、技能、插件合成一页，侧栏「插件」）：左边「插件」「技能」和「已安装」清单，右边「推荐」「自己加的」，点开一条看每家装没装、开关、移除；Codex 插件目录由星芒代下。装、卸、启停全走主进程既有通道，没有新通道。老页面名（featured / mcp / skills / plugins）是它的别名，落哪一栏经 `features/app/extension-tool-intent.ts` 带过来。
+- `features/sessions/SessionsPage.tsx` / `features/sessions/turn-activity.ts` / `features/sessions/sessions.css` — 记录页（`SessionsPage`：各工具会话、接着聊、归档）、每轮命令与文件改动摘要（`turn-activity.ts`）与按日时间线样式。
+- `features/extensions/PluginsHub.tsx` / `features/extensions/extensions-polish.css` — 「插件」页（0.2.25 精选、外接工具、技能、插件合成一页，侧栏「插件」）：左边「插件」「技能」和「已安装」清单，右边「推荐」「自己加的」，点开一条看每家装没装、开关、移除；Codex 插件目录由星芒代下。装、卸、启停全走主进程既有通道，没有新通道。老页面名（featured / mcp / skills / plugins）是它的别名，落哪一栏经 `features/app/extension-tool-intent.ts` 带过来。
 - `features/extensions/PluginsHubDialogs.tsx` — 「插件」页的安装框（一次装进勾上的几家）、技能「从文件夹导入」、「添加插件」先问装进哪一家。
 - `features/extensions/plugins-hub-model.ts` — 「插件」页的纯函数：三家列表按「种类 + 名字」合成一条、分组（常用、写代码、Claude 官方、GPT 官方、自己加的）、每家是装了 / 能装 / 没装工具 / 只有别家版。
 - `features/extensions/ExtensionAddDialog.tsx` — 自定义连接、添加插件、添加插件市场那张表（名称检查、粘贴整段配置、Grok 插件先问信任）。
@@ -48,8 +49,13 @@
 ## features/tools/ 首页、工具卡片与写 Key 链
 
 首页本体与弹窗：
-- `features/tools/Home.tsx` — **首页**：工具卡片、余额卡（近 7 天花费、还能用几天）、提示条、运行环境、最近对话、「试试第一条命令」。由 App 直接渲染，不懒加载。
-- `features/tools/useToolbox.ts` — **首页数据与任务的总钩子**：扫描系统、读配置和外接客户端、安装/更新/卸载任务的进度与取消、装完发系统通知；用 `request`、`configRevision`、`desktopRevision` 等 useRef 计数器丢掉迟到回包（T6）。
+- `features/tools/Home.tsx` / `features/tools/tools.css` — **首页**：工具卡片、余额卡（近 7 天花费、还能用几天）、提示条、运行环境、最近对话、「试试第一条命令」，以及工具区专属样式。
+- `features/tools/useToolbox.ts` — 首页数据和任务管理，包括系统扫描、读取配置与外部客户端、跟踪安装进度和取消任务。`request`、`configRevision`、`desktopRevision` 等用 `useLatestRequest` 防止慢响应覆盖新数据（T6）。
+- `features/tools/useToolInstall.tsx` / `features/tools/useToolLaunch.ts` / `features/tools/useToolAccountActions.ts` / `features/tools/useDesktopAppUpdate.ts` — 由 `App.tsx` 分别接入安装、更新与卸载，打开工具前的检查，账号来源切换与配置修复，以及桌面端更新。
+- `features/tools/installed-count.ts` / `features/tools/tool-jobs.ts` — 首页和状态栏共用的已安装工具计数（含正在安装的工具），以及按任务编号查出正在等待的工具名称。
+- `features/tools/SourceMenu.tsx` / `features/tools/CommandConfirmationDialog.tsx` — 工具卡片来源下拉菜单，以及切回官方账号后询问 Claude Code 命令确认策略的弹窗。
+- `features/tools/broken-config-launch.ts` / `features/tools/launch-wait.ts` / `features/tools/install-gate.ts` / `features/tools/key-group-rejection.tsx` — 打开前配置文件损坏提示、等待密钥同步完成后自动打开、安装或更新前的登录与余额提示，以及密钥分组拒收与模型校验失败文案。
+- `features/tools/desktop-update.ts` / `features/tools/external-client-auto-connect.ts` — 桌面端可更新目标判定，以及安装/检测外部桌面客户端后的自动接入编排。
 - `features/tools/api.ts` — 首页的 IPC 封装：一次读取拆成 system / config / platform 三块，config 读失败只降级、不连坐整页；「最近对话」和余额用量按 60 秒缓存。
 - `features/tools/model.ts` — 工具的展示模型：哪些工具上界面（注册表里的，不含下线的 Gemini）、装没装、来源是当前账号/官方/手填/被改过/未确认、能不能卸、能不能换成星芒装的；首页、配置框、引导的判定都从这里出。
 - `features/tools/ConfigDialog.tsx` — 工具配置弹窗（v4 第 5 批）：三张来源卡、带说明的密钥下拉、模型行、两段折叠与行内重置；保存失败先说认得出的原因、原话跟在后面。
@@ -105,7 +111,9 @@
 - `features/tools/ttl-cache.ts` — 带有效期的单飞缓存：同一趟请求不重复发，作废时让还在飞的那趟结果不再写回（防迟到覆盖）。
 
 ## features/account/ 个人中心
-- `features/account/AccountRecharge.tsx` — 充值订阅页与订单列表：充值档位、付款方式单选卡、等待支付结果、买套餐弹窗、付款结果提示。
+- `features/account/AccountRecharge.tsx` / `features/account/account.css` — 充值订阅页与订单列表：充值档位、付款方式单选卡、等待支付结果、买套餐弹窗、付款结果提示，以及个人中心与充值转化页专属样式。
+- `features/account/CopyActionButton.tsx` — 个人中心统一带「已复制 ✓」短暂回弹的复制按钮。
+- `features/account/OtherApps.tsx` / `features/account/other-apps.ts` — 密钥管理页「在其他软件中使用」卡片与各站点接入地址文案。
 - `features/account/recharge.ts` — 充值订阅页上由数据拼的话和算的数（付款结果文案、到账额度、套餐价格与期限、订阅开通后工具要不要换 Key）；纯函数，字以字表批07为准。
 - `features/account/topup-tier.ts` / `features/account/topup-bonus.ts` — 充值档位卡：实付由服务端试算、客户端不自己乘比例（价格活动都在后台改）；「充 100 送 10」式的赠送换算（首页活动卡也用）。
 - `features/account/payment-method-label.ts` — 后台没填渠道显示名时，把渠道代码（如 alipay）换成中文。
@@ -129,6 +137,13 @@
 - `features/app/balance-runway.ts` — 「余额还能用多久」：按近 7 天用量算、订阅剩余也算进去；侧栏账号卡、侧栏「余额低」、首页、账号概览读同一个判断。
 - 「余额低」「花费突然变多」两个系统通知已搬到主进程（`electron/balance-alerts.ts`、`electron/spend-spike.ts`），界面关着也照常提醒；界面这边只剩设置里的开关。
 - `features/app/account-read-error.ts` — 读账号失败时的说法与按钮：登录失效给「重新登录」（和错误框同一份规则），维护中不说成没网，过时的读取直接丢掉。
+- `features/app/useAppBoot.ts` / `features/app/useAccountBootstrap.ts` / `features/app/useAccountSessionSync.ts` / `features/app/useRelayRouteSync.ts` — 应用启动、登录后为工具配置密钥与恢复联网后的重试、同步主进程的账号会话事件和线路变更。
+- `features/app/useAppNavigation.ts` / `features/app/useAppEntryPoints.ts` / `features/app/useDeepLinks.ts` — 页签导航与返回、托盘和通知等外部入口跳转，以及邀请码和支付回跳链接的处理。
+- `features/app/useAppearance.ts` / `features/app/initial-theme.ts` — 主题与高对比度同步、换主题无闪烁锁、半透明减弱绑定与首帧主题/meta 初始化。
+- `features/app/useAppOnlineStatus.ts` / `features/app/useActivityNotices.ts` / `features/app/useStartupNotices.ts` / `features/app/useUpdateBubble.ts` / `features/app/update-dismissal.ts` — 全局在线状态聚合、工具更新与余额通知监听、开机检查与角落通知编排、更新气泡与 24 小时延迟重显记录。
+- `features/app/useFailureActions.ts` / `features/app/failure-report.ts` / `features/app/voluntary-logout.ts` — 错误弹窗出口动作（含微软商店打开兜底）、崩溃报告有界裁剪构造，以及主动退出/改密登出期间抑制「掉线」误报的追踪器。
+- `features/app/KnownIssueNotice.tsx` / `features/app/network-settings-fix.ts` / `features/app/feedback-draft-intent.ts` — 展示已知问题提示、打开系统网络设置、把检查页的问题摘要带到反馈页预填草稿。
+- `features/app/PageLoading.tsx` / `features/app/page-load.ts` / `features/app/runtime-context.ts` — 页面加载占位、用 `PageLoadError` 标记按需加载失败以便出错页判断是否需要重载，以及应用共享的运行时类型。
 
 开机提示与更新：
 - `features/app/useRendererRelease.ts` — 窗口缩托盘久了界面被关掉、再叫出来重新加载时界面这边的三件事：向主进程报告忙闲（登记的事加上开着的对话框，对话框一开就报，不等窗口藏起来），记下停在哪一页并在重新加载后回去（要登录的页账号没恢复就不回），重新加载这一次开机提示和开机检查不再来一遍（`useAppBoot` 给出 `restoredBoot`）。
@@ -175,7 +190,7 @@
 
 ## features/auth/ 登录、注册与新手引导
 - `features/auth/README.md` — 本目录约定：只有 `api.ts` 碰 `window.xingmang`；AuthFlow 只管认证、不碰 Key 明文，签 Key 写工具由父级 App 协调；记住密码只走专用 IPC（I3 登记的例外），不写 localStorage。
-- `features/auth/AuthFlow.tsx` — 登录 / 注册 / 找回密码 / 两步验证的模态流程：星芒账号与历史账号两个来源（历史账号入口默认收起）、失败按类别在红字下给出口、没网时等网络回来只换提示。
+- `features/auth/AuthFlow.tsx` / `features/auth/OtpCodeInput.tsx` / `features/auth/package-accounts.ts` — 登录、注册、找回密码和两步验证流程，支持粘贴的六位验证码输入框，以及各安装包对应的账号站点和可用功能。每套包只展示自己的账号入口，历史站包不开放注册。
 - `features/auth/state.ts` — 认证表单的纯逻辑：全角＠与常见邮箱拼写纠正、找回码解析（邮件链接必须属于所选来源）、注册校验、失败分类与中文话术。
 - `features/auth/account-errors.ts` — new-api 服务端报错的中文对照表（按内容子串匹配）；与 legacy 树里那份有意各留一份，服务端改了文案两边都要同步。
 - `features/auth/api.ts` — 认证相关 IPC 的封装；找回密码给的临时密码经主进程写剪贴板，主进程 60 秒后清掉（渲染层做不到）。
@@ -191,7 +206,7 @@
 
 ## features/chat/ 桌面聊天（App 懒加载）
 - `features/chat/README.md` — 聊天页约定：同账号内只藏不卸、换账号按 scope 重建并取消旧请求；记录存主进程文件，localStorage 只作旧版迁移来源；写盘前剥掉凭据与运行时负载。
-- `features/chat/ChatPage.tsx` — 「创作」里对话那一半（原聊天页，根节点还是 `page-chat`）：左边一列（带了 `create` 时对话、视频、画布项目混排，上面一排按类筛选）、消息区、输入框（模式、按厂商列全部分组模型的模型菜单、画图选项、加图片）；等主进程把记录读回来才显示，避免空状态抢先自动保存覆盖记录。
+- `features/chat/ChatPage.tsx` / `features/chat/ChatImage.tsx` / `features/chat/model-menu.tsx` / `features/chat/model-names.ts` — 「创作」里对话那一半（原聊天页，根节点还是 `page-chat`）：左边一列（带了 `create` 时对话、视频、画布项目混排，上面一排按类筛选）、消息区、优先加载缩略图的 `ChatImage.tsx`、输入框（模式、按厂商列全部分组模型的模型菜单 `model-menu.tsx` 与显示名/去重 `model-names.ts`、画图选项、加图片）；等主进程把记录读回来才显示，避免空状态抢先自动保存覆盖记录。
 - `features/chat/useChatController.ts` — 聊天控制器：打开时准备账号的全部分组（一次三个）、按模型落定计费分组、发送/停止/重试、编辑重发、图片生成与取消、「生成视频」那一档的交单、接回、停止（请求号先存再交，同时最多 3 段）、断网后重发；后台刷新只重读分组列表、只准备新冒出来的分组，不换用户的模型和草稿，模型哪儿都没有了也不悄悄换。
 - `features/chat/state.ts` — 会话与消息的数据结构和纯操作：全部分组的模型表与厂商分节（`buildChatCatalog` / `chatModelVendor`）、同一模型几个分组都有时挑哪个计费（`pickChatGroup`）、记着的模型怎么落定（`settleChatModel`）、推荐分组 `GPT`、默认对话与生图模型、每轮请求快照、失败话术（过打码表，I13）。
 - `features/chat/storage.ts` — 聊天记录读写：经主进程按对话分文件写盘、每次只重写改过的；写盘前剥掉 `sk-`、`Bearer`、`api_key=` 与 `blob:`、内联 base64（I13）；旧 localStorage 记录只读迁移，文件里有了才删旧副本。
@@ -206,19 +221,19 @@
 - `features/chat/chat.css` — 聊天页样式（消息最宽 684、输入框最宽 740，悬停才露出的按钮）。
 
 ## features/create/ 「创作」（聊天、画布、视频剪辑合成的一页，App 懒加载）
-- `features/create/CreatePage.tsx` / `create.css` — 「创作」页（侧栏 `chat` 那一项，融合第 1 步）：对话那一半仍是 `ChatPage`，这里管视频和画布项目那一半，经 `ChatPage` 的可选属性 `create` 把多出来的行、右边的面板、起始页的几张卡、只出现一次的提示和左下角的作品库（第 3 步）交给它。右边点开视频是 `VideoStudioPage`（懒加载，按视频编号 `key`，看别的东西时只藏不卸），点开画布项目是一张卡（封面、名字、时间、「打开画布」）加下面那块「此项目中的作品」（第 5 步，`CreateLibrary.tsx` 的 `CanvasProjectWorks`；项目卡在 `library.render` 里画，好拿到作品库那套按钮）；视频的改名框和删除确认也在这里。画布项目的名字、时间和封面的作品编号经 `canvas:list-projects` 读，页面每次露面、窗口每次回到前台重读一遍。作品库里点「查看画布项目」走 `showCanvasProject`：只在这一页里把右边换成那个项目；先重读一遍项目清单，项目已经不在了就提示一句、留在作品库。
+- `features/create/CreatePage.tsx` / `features/create/create.css` / `features/create/new-canvas.ts` — 「创作」页（侧栏 `chat` 那一项，融合第 1 步）：对话那一半仍是 `ChatPage`，这里管视频和画布项目那一半，经 `ChatPage` 的可选属性 `create` 把多出来的行、右边的面板、起始页的几张卡、只出现一次的提示和左下角的作品库（第 3 步）交给它。右边点开视频是 `VideoStudioPage`（懒加载，按视频编号 `key`，看别的东西时只藏不卸），点开画布项目是一张卡（封面、名字、时间、「打开画布」）加下面那块「此项目中的作品」（第 5 步，`CreateLibrary.tsx` 的 `CanvasProjectWorks`；项目卡在 `library.render` 里画，好拿到作品库那套按钮）；视频的改名框和删除确认也在这里；新建画布的失败脱敏文案在 `new-canvas.ts`。画布项目的名字、时间和封面的作品编号经 `canvas:list-projects` 读，页面每次露面、窗口每次回到前台重读一遍。作品库里点「查看画布项目」走 `showCanvasProject`：只在这一页里把右边换成那个项目；先重读一遍项目清单，项目已经不在了就提示一句、留在作品库。
 - `features/create/list.ts` — 纯函数：左边那一列怎么排（置顶的对话单独一段，其余按今天 / 昨天 / 更早，对话保持聊天页的先后、视频和画布项目按最后动过的时间插进去）、筛选那一排列哪几类、视频和画布项目按名字搜、时间怎么写。
-- `features/create/CreateLibrary.tsx` / `useCreateLibrary.ts` / `library.ts` — 主窗口的作品库（融合第 3 步）。`CreateLibrary.tsx` 是右边那一块（筛选、搜索、一格一格、「加载更多」）、点开一件的小框（大图或页面里直接放的视频）、和从别处叫出来的选择框 `LibraryPicker`（镜头上的「从作品库选图」「使用已有片段」、起始页第三张卡）；`useCreateLibrary.ts` 经 `library:list` 分页读当前账号的作品（主进程只列编号和时间、不读文件），页面露面、窗口回到前台、刚出完东西时再读第一页；第 5 步起主进程连画布项目里生成的一起列（每条带 `canvas`：哪个项目、是做出来的还是只是用过），`useCreateLibrary` 多传一个项目编号就只列那个项目的，`CanvasProjectWorks` / `CanvasProjectWorksView` 是项目卡下面那一块（同一套格子和点开的小框，不出「查看画布项目」）；`library.ts` 是纯函数：每件作品是哪段对话、哪条视频、哪个画布项目做出来的（`libraryEntryOrigin`：做出来的优先于只是用过的，对话和视频优先于画布）、哪些算成片、搜索时页面这边对得上的编号、标题和那行小字怎么写、作品怎么换成对话和视频工作台各自用的样子。
+- `features/create/CreateLibrary.tsx` / `features/create/useCreateLibrary.ts` / `features/create/library.ts` — 主窗口的作品库（融合第 3 步）。`CreateLibrary.tsx` 是右边那一块（筛选、搜索、一格一格、「加载更多」）、点开一件的小框（大图或页面里直接放的视频）、和从别处叫出来的选择框 `LibraryPicker`（镜头上的「从作品库选图」「使用已有片段」、起始页第三张卡）；`useCreateLibrary.ts` 经 `library:list` 分页读当前账号的作品（主进程只列编号和时间、不读文件），页面露面、窗口回到前台、刚出完东西时再读第一页；第 5 步起主进程连画布项目里生成的一起列（每条带 `canvas`：哪个项目、是做出来的还是只是用过），`useCreateLibrary` 多传一个项目编号就只列那个项目的，`CanvasProjectWorks` / `CanvasProjectWorksView` 是项目卡下面那一块（同一套格子和点开的小框，不出「查看画布项目」）；`library.ts` 是纯函数：每件作品是哪段对话、哪条视频、哪个画布项目做出来的（`libraryEntryOrigin`：做出来的优先于只是用过的，对话和视频优先于画布）、哪些算成片、搜索时页面这边对得上的编号、标题和那行小字怎么写、作品怎么换成对话和视频工作台各自用的样子。
 - `features/create/canvas-intake.tsx` — 「添加到画布」（融合第 5 步）：对话里生成的图和作品库里的图共用的那颗按钮和选项目的小菜单 `AddToCanvasMenu`，加几个纯函数（菜单里列哪些项目、新项目叫什么、交给主进程的那一份、添加完和没添加成时说的话）。抄图在主进程（`canvas:add-project-image`），这里只交图片编号和选的项目；`CreatePage.tsx` 的 `addImageToCanvas` 一次只发一张，成了以后右下角带「打开画布」。
 - `features/create/image-upscale.tsx` — 「变清晰」（全面方案第 26 件）：对话里的图和作品库点开的图共用的那颗按钮和菜单 `ImageUpscaleMenu`（放大 2 倍、放大 4 倍、一句提醒），加 `useImageUpscale`：点了以后说「正在提升清晰度…」，做完说已另存并重读作品库，没成把主进程给的中文原因说出来；交出去的对象只在「正在做的那几张」变了时才换，对话里 memo 过的消息不跟着重画。界面上的字逐字照方案，放大本身在主进程（`chat:upscale-asset`）。
 - `features/create/index.ts` — 本目录出口，App 懒加载时从这里取 `CreatePage`。
 
 ## features/video-studio/ 视频剪辑（「创作」里一条视频的工作台和它的拼片引擎）
 - `features/video-studio/README.md` — 页面的流程和工程怎么存；拼片引擎的约定：输入输出、编码先后、字节转移给后台线程、上限。
-- `features/video-studio/VideoStudioPage.tsx` / `video-studio.css` — 一条视频的工作台（由 `features/create/CreatePage.tsx` 懒加载、挂在「创作」右边）：想法、分镜、拼成一条视频三张卡，自己没有页面标题和草稿箱；没登录、历史账号、临时停用各一个空状态；要花钱的先弹确认（让 AI 画镜头图弹的是 `ShotImageDialog.tsx`）。片段用缩略图代表，点了交给系统播放器（页面里直接放的只有对话里出好的那一段，见 `features/chat/ChatVideo.tsx`）。
+- `features/video-studio/VideoStudioPage.tsx` / `features/video-studio/video-studio.css` / `features/video-studio/index.ts` — 一条视频的工作台（由 `features/create/CreatePage.tsx` 懒加载、挂在「创作」右边）：想法、分镜、拼成一条视频三张卡，自己没有页面标题和草稿箱；没登录、历史账号、临时停用各一个空状态；要花钱的先弹确认（让 AI 画镜头图弹的是 `ShotImageDialog.tsx`）。片段用缩略图代表，点了交给系统播放器（页面里直接放的只有对话里出好的那一段，见 `features/chat/ChatVideo.tsx`）。
 - `features/video-studio/ShotImageDialog.tsx` — 「AI 生成图片」点了以后的出图框（融合第 4 步）：跟对话里「生成图片」那一档共用同一排选项（`features/chat/ImageOptions.tsx`）和同一份设置（`features/chat/image-settings.ts`），画面描述、参考图、报价和余额；点「生成图片」才把框里选的交给 `useVideoStudio` 的 `drawShotImage`。
-- `features/video-studio/useVideoStudio.ts` — 页面的状态：读各分组的模型、写分镜、同时最多 3 段的出片队列和进度、让 AI 画镜头图（走对话页出图那条 `chat:generate-image`，停下走 `chat:cancel`）、拼片；工程从外面交来的 `source` 读、往它写（开哪一条归 `useVideoStudioLibrary.ts`），点开的那一条里没等到的片段照重开页面那样接回；停下时说清哪几段已经交给服务端、照样扣费。
-- `features/video-studio/library.ts` / `useVideoStudioLibrary.ts` — 这个账号做过的视频，一条一个文件（主进程 `video-studio-project-store.ts`）：前者是纯函数（文件内容、名字、排序、0.2.24 留在 localStorage 里的草稿怎么抄成文件、抄完怎么核对），后者是读、攒 400 毫秒一批写、紧急时立刻写、改名、删、从工作台外面整份换掉（`replace`：对话里的一段视频「添加到视频」时用，换版本号让开着的工作台重新读、旧的那份不再能写），和「现在开着哪一条、它手上有事时不换」。
+- `features/video-studio/useVideoStudio.ts` / `features/video-studio/catalog-cache.ts` / `features/video-studio/prices.ts` — 页面的状态、切换视频时复用的分组/模型目录缓存与单次出片报价读取：读各分组的模型、写分镜、同时最多 3 段的出片队列和进度、让 AI 画镜头图（走对话页出图那条 `chat:generate-image`，停下走 `chat:cancel`）、拼片；工程从外面交来的 `source` 读、往它写（开哪一条归 `useVideoStudioLibrary.ts`），点开的那一条里没等到的片段照重开页面那样接回；停下时说清哪几段已经交给服务端、照样扣费。
+- `features/video-studio/library.ts` / `features/video-studio/useVideoStudioLibrary.ts` — 这个账号做过的视频，一条一个文件（主进程 `video-studio-project-store.ts`）：前者是纯函数（文件内容、名字、排序、0.2.24 留在 localStorage 里的草稿怎么抄成文件、抄完怎么核对），后者是读、攒 400 毫秒一批写、紧急时立刻写、改名、删、从工作台外面整份换掉（`replace`：对话里的一段视频「添加到视频」时用，换版本号让开着的工作台重新读、旧的那份不再能写），和「现在开着哪一条、它手上有事时不换」。
 - `features/video-studio/transfer.ts` — 设置页「迁移到新电脑」里的视频那一半：导出带哪几条（读得出来的，文件原样），导入时编号相同、内容一样的跳过，内容不同的另存一份、名称加「（导入）」，本机的不改；最多 200 条，放不下的报数。`library.ts` 的 `runVideoStudioImport` 让导入期间重新挂上的「创作」等它写完再读。
 - `features/video-studio/clip.ts` — 纯函数：存着的一段视频怎么读回来（镜头和对话里出的视频共用，缩略图按编号换成现在的版本）、页面里直接放用的地址。
 - `features/video-studio/project.ts` — 纯函数：工程的形状与默认值、分镜落成镜头、排序增删、出片段的请求（Grok 给宽高、MiniMax 给画面比例；镜头选了图就带上，Grok 当第一帧、MiniMax 换成图生视频）、镜头图的多选分配、AI 画镜头图的请求（写法同对话里出图；出图框打开时用哪个型号、尺寸怎么跟画面比例走、哪些往共用的那一份里记）和迟到结果的认领、每段剪头剪尾的可选几档（剪完至少留 1 秒）、每镜单独定的时长（换视频模型时一起挪到能出的一档）、配乐和片段原声的两路音量、序列化与逐字段校验（缩略图只认作品库的地址）、0.2.24 那两格 `localStorage`（手头一条、草稿箱最多 20 份）的只读读法；镜头上挂一段作品库里现成的片段（`borrowed`：不用生成、总时长按片段自己的长度算，`assignVideoStudioShotClip` / `removeVideoStudioShotClip`），拿几段现成片段新开一条视频（`createVideoStudioProjectFromClips`）。
@@ -232,7 +247,8 @@
 - `features/video-studio/music.ts` — 配乐：顺着声音块往下解一首歌、放完从头接、结尾淡出，按音量混进原声并截到 [-1, 1]。
 - `features/video-studio/encoding.ts` — 挑编码器：画面 H.264 → VP9 → AV1，声音 AAC → Opus。
 - `features/video-studio/errors.ts` — 报错上屏一律中文，浏览器的英文错误换成能照着做的话。
-- `features/video-studio/canvas-timeline/load.ts` / `codecs.ts` — 创作工坊（画布内核）时间轴「导出成片」的解码、编码和字幕：桌面构建由 `canvas-v2/vite.config.ts` 把内核的 `timeline/composition-binding` 换成 `load.ts`，按需加载 `codecs.ts`。复用这里的 mediabunny、字幕排版和挑编码；画布读写函数自己的报错原样交回，浏览器的英文报错换成中文一句。
+- `features/video-studio/canvas-timeline/load.ts` / `features/video-studio/canvas-timeline/codecs.ts` — 创作工坊（画布内核）时间轴「导出成片」的解码、编码和字幕：桌面构建由 `canvas-v2/vite.config.ts` 把内核的 `timeline/composition-binding` 换成 `load.ts`，按需加载 `codecs.ts`。复用这里的 mediabunny、字幕排版和挑编码；画布读写函数自己的报错原样交回，浏览器的英文报错换成中文一句。
+- `features/video-studio/page-fixture.tsx` / `features/video-studio/page-fixture.html` — 视频剪辑整页交互夹具（浏览器回归与离线验收用）。
 
 ## features/shell/ 外壳：侧栏、顶栏、状态栏、公告与断网
 - `features/shell/Shell.tsx` — **外壳**：侧栏（账号卡、余额与还能用几天、导航）、顶栏（面包屑、顶部搜索、铃铛）、状态栏（环境、网络、余额、版本）、侧栏收起。
@@ -246,7 +262,7 @@
 - `features/shell/network-controller.ts` / `features/shell/useNetworkLocation.ts` / `features/shell/network.ts` — 状态栏网络那一项：加速连上/断开这类真实路由变化时才重测出口国家与 IP，没确认恢复直连前保留旧结果；挂在外壳上，换页不丢；慢的全量扫描不覆盖新探测。
 - `features/shell/tour-state.ts` — 首页三步界面导览的本机状态：只有引导完成或用户点「重看」才播，老用户升级不被拦。
 
-## features/acceleration/ 游戏加速（设置 › 网络加速）
+## features/acceleration/ 网络加速（原游戏加速，入口已下线）
 - `features/acceleration/useAcceleration.ts` — 加速连接的钩子，**挂在整个应用最外层**（托盘、到期提醒连着它，离开页面不断连）；外层只订阅不带走表的快照，秒数由卡片自己订阅，免得整个界面每秒重画。
 - `features/acceleration/controller.ts` — 加速状态控制器：余额与连接时长以主进程为准、不累计本地时钟；给 `useSyncExternalStore` 的读法只在走表以外的字段变了才换快照。
 - `features/acceleration/lines-controller.ts` — 线路名单与测速：同一时间只测一条、旧名单不覆盖新测速，记住的线路下线了退回智能分配并清掉记录；按账号 epoch 隔离。
@@ -255,9 +271,9 @@
 - `features/acceleration/acceleration.css` — 游戏加速卡样式。
 
 ## features/settings/ 与 features/tutorial/
-- `features/settings/VersionCard.tsx` — 设置 › 版本更新最上面的版本卡：当前版本、更新内容、下载进度与主按钮，撤回、要管理员密码、磁盘不够、失败几种提示；Windows 授权窗、Mac 钥匙串、Linux 系统安装窗口各有提前说明。
-- `features/settings/BackupCard.tsx` — 设置 › 备份迁移的备份列表、预览与恢复，恢复后提醒回首页看或重开工具；下线的 Gemini 不列。
-- `features/settings/codex-remote/CodexRemotePage.tsx` — 侧栏「手机遥控」一页（0.2.25 起；以前是设置 › 工具管理的整卡，目录名没改）：页头写 Codex 在干什么；「连接方式」两张可选的小卡（页签，`MethodPicker`，先选哪种按 `initialRemoteMethod`），下面只摆选中那一种的那一块（凭据、打开遥控、配对码与绑定的人）；「通用设置」卡里是干活的文件夹（YF-19 起能加几个，`WorkspaceRow`）、手机端的对话（`ConversationRow.tsx`：新对话或接着本机 Codex 已有的哪一段，「选择对话」弹出列表）、手机端使用的模型（`ModelRow`，列表跟首页 Codex「默认模型」同一份 `codexModelChoices`，第一项「与电脑端相同」）、自动打开、无消息自动关闭时间。登录的 Windows 账号本身是管理员时页头下面一条黄底提醒（`codexRemoteAdminAccountNotice`）。`CodexRemotePageView` 只管按快照摆，取数和操作在外层 `CodexRemotePage`。连接方式上面的「最近一次」（YF-13，停下这一轮 / 都拒绝）、余额不到 $1 的黄条（YF-12，余额在外层 `useRemoteLowBalance` 读）；飞书还差几步那块的打开机器人对话二维码在 `FeishuRemoteSection.tsx`（YF-3），「怎么建飞书机器人」六步下面的「打开飞书开放平台」「看教程」也在那里（YF-4）。
+- `features/settings/VersionCard.tsx` / `features/settings/UpdateInstallDialog.tsx` — 设置 › 版本更新最上面的版本卡与重启安装确认框：当前版本、更新内容、下载进度与主按钮，撤回、要管理员密码、磁盘不够、失败几种提示；Windows 授权窗、Mac 钥匙串、Linux 系统安装窗口各有提前说明。
+- `features/settings/BackupCard.tsx` / `features/settings/StorageCard.tsx` / `features/settings/StandingInstructions.tsx` — 设置 › 备份迁移的备份列表/恢复与「星芒占用空间」统计清理卡，以及设置 › 工具管理里「给 AI 的长期嘱咐」编辑卡。
+- `features/settings/codex-remote/CodexRemotePage.tsx` / `features/settings/codex-remote/ConversationRow.tsx` / `features/settings/codex-remote/codex-remote.css` — 侧栏「手机遥控」一页（0.2.25 起；以前是设置 › 工具管理的整卡，目录名没改）：页头写 Codex 在干什么；「连接方式」两张可选的小卡（页签，`MethodPicker`，先选哪种按 `initialRemoteMethod`），下面只摆选中那一种的那一块（凭据、打开遥控、配对码与绑定的人）；「通用设置」卡里是干活的文件夹（YF-19 起能加几个，`WorkspaceRow`）、手机端的对话（`ConversationRow.tsx`：新对话或接着本机 Codex 已有的哪一段，「选择对话」弹出列表）、手机端使用的模型（`ModelRow`，列表跟首页 Codex「默认模型」同一份 `codexModelChoices`，第一项「与电脑端相同」）、自动打开、无消息自动关闭时间。登录的 Windows 账号本身是管理员时页头下面一条黄底提醒（`codexRemoteAdminAccountNotice`）。`CodexRemotePageView` 只管按快照摆，取数和操作在外层 `CodexRemotePage`。连接方式上面的「最近一次」（YF-13，停下这一轮 / 都拒绝）、余额不到 $1 的黄条（YF-12，余额在外层 `useRemoteLowBalance` 读）；飞书还差几步那块的打开机器人对话二维码在 `FeishuRemoteSection.tsx`（YF-3），「怎么建飞书机器人」六步下面的「打开飞书开放平台」「看教程」也在那里（YF-4）。
 - `features/settings/codex-remote/channel-sections.tsx` — 各渠道那一块的登记表（`Record<RemoteChannelId, …>`，主进程加渠道这里漏了是编译错）：标题、提示句和填凭据的组件。
 - `features/settings/codex-remote/FeishuRemoteSection.tsx` — 飞书那一块：填 App ID / App Secret（附怎么建机器人的六步，只写字不放链接），填过了只显示 App ID。
 - `features/settings/codex-remote/WeixinRemoteSection.tsx` — 微信那一块（实验功能）：黄色提醒、扫码登录 / 重新扫码，扫码弹窗（二维码图由主进程给、手机上要输数字时换成输入框）；拿二维码走卡片的 `run`，弹窗里的轮询自己管（`useLatestRequest`），登录好了靠主进程推的快照变成「已登录」。
@@ -274,13 +290,14 @@
 - `registry/shell.ts` — 侧栏分组与次序、首页三步导览。
 - `registry/business.ts` — 业务页的页签与分组：个人中心页签和落点、反馈页签、设置分组与可搜索的设置项、更新状态与失败文案、订单/订阅/密钥/任务状态、筛选字段、跨页共用的教程章节 id（不许再写成字面量）。
 - `registry/tutorials.ts` — 全部教程内容（篇目、分类、步骤、按钮落点，按平台筛）；落点按页收窄类型，写错编译不过。
+- `registry/update-disk-cleanup.ts` — 教程、强制更新和设置页的版本卡共用的磁盘空间不足提示。Linux 与 Windows、Mac 分别提供清理步骤。
 - `registry/errors.ts` — 错误目录：每类失败的标题、正文和按钮字，`operation-error.ts` 认出类别后从这里取。
 - `registry/connection-routes.ts` — 连接线路的选项与保存补丁：只叫线路1/线路2，星芒账号「自动」先走线路2、历史账号先走线路1，按账号分开存，存下的值（direct / primary）不变。
 - `registry/curated-extensions.ts` — 「星芒精选」：把随包 `bundled-catalog/curated-extensions.json`（构建期内联，不要服务端、不加 IPC）收窄成类型并按页面、工具筛；安装不另开通道，免得绕过主进程对命令与参数的校验。
 - `registry/extensions.ts` — 扩展三页与精选页共用的字：这一类叫什么、各家官方怎么叫、已装列表按范围分组。
 - `registry/clients.ts` — 外接客户端的种类标签与能借用哪个工具的 Key（不含下线的 Gemini）；另有首页 Antigravity 两张卡的定义 `antigravityTools`。
 - `registry/status.ts` — 各类状态牌的字和语气色（工具、运行环境、密钥、订单、任务）。
-- `registry/icons.ts` — 常用动作（打开、安装、刷新、配置……）的图标映射。
+- `registry/icons.ts` / `registry/plugin-icons.ts` — 常用动作（打开、安装、刷新、配置……）的图标映射，以及插件与外接工具的品牌图标映射。
 
 ## ui/ 组件层（照 ui-spec 原型抄的，通篇带分号）
 - `ui/README.md` — 组件层约定：按职责分文件、不做一个组件一个文件夹（R-B3）、组件拒收 className / style、Dialog 用原生 showModal、Menu/Popover 用原生 popover、Toast 时长规则；附浏览器检查命令。
@@ -291,7 +308,8 @@
 - `ui/floating.tsx` — Menu、Popover、ChoiceMenu（原生 manual popover，保留所属 Dialog 的 DOM 与焦点链）。
 - `ui/feedback.tsx` — Notice 与 Toast：错误和警告固定图标，Toast 按字数算时长、警告与错误不自动消失。
 - `ui/guidance.tsx` — Tooltip 与 Coachmark（导览气泡：箭头指着目标并描边，目标看不见时找下一个）。
-- `ui/brand.tsx` — 工具与模型品牌图标、Logo、快捷键 Kbd。
+- `ui/brand.tsx` / `ui/vendor-icons.tsx` — 工具与模型品牌图标、Logo、快捷键 Kbd，以及内联的厂商 SVG 图标。
+- `ui/motion.tsx` / `ui/motion-features.ts` — 基于 `motion/react` 的动效组件与减动效设置。`LazyMotion` 按需加载 `domAnimation` 和 `domMax.layout`。
 - `ui/shared.tsx` — 组件层共用的类型（Tone、Size、BaseProps）、`cx`、文案与余额档位上下文、`useReducedMotion`、可聚焦元素查找。
 
 ## styles/ 全局样式
@@ -323,7 +341,7 @@
 
 - **入口链路**：根目录 `index.html` → `vite.config.ts` 的 `transformIndexHtml` 把 `/src/main.tsx` 换成 `/src/renderer-v2/main.tsx`（`XINGMANG_RENDERER` 不是 legacy 时）→ `main.tsx` 以 StrictMode 挂 `App.tsx` 的 `RendererV2App`。依据：`vite.config.ts`、`main.tsx`。
 - **守这条边界的门禁**是 `scripts/verify-renderer-boundary.test.cjs`（随 `npm test` 的 test:scripts 跑）：`valueImportable` / `typeImportableOnly` 两张清单，清单外的 electron 模块、node 内置模块、`electron` 包一律红；renderer-v2 引 `src/` 下 legacy 文件也红；还会顺着清单里每个模块的值依赖一路查到底，确认没有 Node 依赖、走到的主进程模块也都在清单上（I6）；清单上的模块第一行都是同一句 `@renderer-importable` 标记，`electron/` 下有标记的和清单上的必须完全一致。它补的是 `vite.config.ts` 里 `generateBundle` 那道只在 `vite build` 时、只看 Rollup 留下的模块的检查。依据：两份文件的注释。
-- **渲染层防竞态的写法**：v2 一处都没用 legacy 的 `src/scan-coordinator.ts`、`src/latest-request.ts`、`src/provider-extension-coordinator.ts`（门禁本来也禁止 v2 引 legacy 树）。实际用的是：① useRef 计数器——`business-common.tsx` 的 `useResource`（`sequence` 序号）、`App.tsx` 的 `accountEpoch` / `bootstrapEpoch` / `sessionEvents`、`features/tools/useToolbox.ts` 的 `request` / `externalRequest` / `configRevision` / `desktopRevision`；② effect 里的 `let current = true` 取消标记（如 `features/auth/LegalDocument.tsx`）；③ 纯控制器里的 revision / epoch（`platform-api.ts`、`features/acceleration/lines-controller.ts`、`features/shell/network-controller.ts`）；④ `features/tools/ttl-cache.ts` 作废时让在飞请求不写回；⑤ 账号作用域变了就按 scope 重建（聊天控制器）。回归由 `features/tools/account-bound-launch.browser-check.mjs` 钉住。AGENTS.md T6 点名的三个工具只适用于冻结的 legacy 树，总述里该改成指向这些写法。依据：上述文件。
+- **渲染层防竞态的写法**见 AGENTS.md T6。当前界面用 `latest-request.ts` 的 `useLatestRequest()`，例如 `business-common.tsx` 的 `useResource`、`App.tsx` 的 `accountEpoch` 和 `features/tools/useToolbox.ts`。只在一次 effect 内生效的请求也可在清理时取消。纯控制器可用 `createLatestRequest()`。换账号后旧请求不能启动工具或弹框，由 `features/tools/account-bound-launch.browser-check.mjs` 回归检查。冻结旧界面的 `src/scan-coordinator.ts`、`src/latest-request.ts` 和 `src/provider-extension-coordinator.ts` 不供当前界面导入。
 - **两座桥、各功能自己包一层 api**：`window.xingmang`（`bridge.ts`，ipc-contract 的 `XingmangApi`）和 `window.xingmangPlatform`（`platform-api.ts`，平台层契约，只取类型）；IPC 调用按功能封在 `features/app/api.ts`、`features/auth/api.ts`、`features/chat/api.ts`、`features/tools/api.ts`、`features/acceleration/api.ts` 里，页面里另有直接用 bridge 的。依据：这几个 api.ts 与 `features/auth/README.md`。
 - **账号 → 写 Key 是一条链**：`App.tsx` 调度 → `features/tools/account-bootstrap.ts`（登录/恢复/点名重写三档）→ `features/tools/source-marker.ts`（手选来源标记）、`features/tools/key-sync-failure.ts`（失败话术）、`features/tools/online-resync.ts`（网回来补跑）；切账号时另走 `account-switch-sync.ts` + `SavedAccounts.tsx`。AuthFlow 只管认证、不碰 Key。依据：各文件头注释与 `features/auth/README.md`。
 - **余额是唯一的定时拉取**，公告轮询、订阅缓存都搭它的车（花费突增在主进程，跟着每次读回的余额走），断网判断也部分靠它：`features/app/balance-store.ts` → `balance-context.tsx` / `subscription-cache.ts` / `features/shell/Announcement.tsx` / `features/shell/online-status.ts`。依据：`balance-store.ts`、`subscription-cache.ts`、`Announcement.tsx` 注释。

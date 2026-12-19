@@ -1,6 +1,6 @@
 # 模块地图
 
-> 从 `AGENTS.md` 第 3 节搬出，目的：让每个会话的固定上下文只装「改代码前必须知道的事」，模块清单按需再读。
+> `AGENTS.md` 第 2 节保留改代码前需要了解的约定，模块清单按需查阅。
 > 2026-10-17 按子系统重写（#1072）：本页是总述和索引，每个模块一句话的清单分在 `docs/module-map/` 下的分册里，找文件时只读相关的那一册。
 > **一律以代码为准。** 这里不写行数、文件数和行号，它们会过期；要看大小用 `wc -l`。
 
@@ -9,9 +9,9 @@
 | 分册 | 管什么 |
 |---|---|
 | [`module-map/main-account-route.md`](./module-map/main-account-route.md) | 主进程：两个账号站与线路、账号后端对接、双账号域与凭据落盘、密钥签发、计费充值、服务状态文件、星芒技能 |
-| [`module-map/main-runtime.md`](./module-map/main-runtime.md) | 主进程：生命周期与窗口、启动失败与崩溃、诊断与日志、Windows 提权与可信路径、游戏加速、网络与代理、托盘、更新与发布、设置 |
+| [`module-map/main-runtime.md`](./module-map/main-runtime.md) | 主进程：生命周期与窗口、启动失败与崩溃、诊断与日志、Windows 提权与可信路径、已下线的网络加速与残留代理恢复、网络与代理、托盘、更新与发布、设置 |
 | [`module-map/main-core-canvas.md`](./module-map/main-core-canvas.md) | 主进程：IPC 边界、命令执行、本地文件与有界读写、首页扫描、配置与备份、会话、扩展、无限画布与 AI 工作区，以及 `electron/platform/` 平台层 |
-| [`module-map/main-cli-clients.md`](./module-map/main-cli-clients.md) | 主进程：CLI 安装与运行环境、卸载、Grok、Codex 与 Codex 桌面端、外部桌面客户端（WorkBuddy / Claude Desktop / OpenCode）、macOS 与 Linux 平台模块 |
+| [`module-map/main-cli-clients.md`](./module-map/main-cli-clients.md) | 主进程：CLI 安装与运行环境、卸载、Grok、Codex 与 Codex 桌面端、Antigravity、外部桌面客户端（WorkBuddy / Claude Desktop，OpenCode 已下架）、macOS 与 Linux 平台模块 |
 | [`module-map/renderer-v2.md`](./module-map/renderer-v2.md) | 当前界面 `src/renderer-v2/`：入口与外壳、各页面、`features/`、`registry/`、`ui/`、样式与浏览器回归 |
 | [`module-map/legacy-renderer.md`](./module-map/legacy-renderer.md) | 已冻结的 legacy 回滚界面（`src/` 下除 renderer-v2 以外），存量地图 |
 
@@ -38,7 +38,7 @@
 **几条跨多个文件的链路**：
 
 - 星芒自身更新：`update-feed-route.ts` 选源 → `update-request-guard.ts` 管请求 → `update-package-digest.ts`（SHA-512）→ Windows 上 `update-signature.ts`（Authenticode）或无签名通道的 `update-package-signature.ts`（Ed25519）→ `auto-update-install.ts` 决定何时装（`update-install-prompt.ts` 下好后跳框问、Mac 闲时装）→ `installed-release.ts` 下次启动说「已更新」，由 `main.ts` 接进 `updater.ts`。
-- 游戏加速：`acceleration-service.ts`（主进程门面）→ `acceleration-development-host.ts`（拉起辅助进程；文件名里的 development 是历史名字，正式包也走它）→ 辅助进程 `acceleration-development-worker.ts` → `acceleration-development-backend.ts` + `acceleration-mihomo-runtime.ts` + `platform/windows-system-proxy.ts` / `platform/macos-system-proxy.ts`。只在 Windows 和 macOS 上有。
+- 网络加速（原游戏加速，已下线）：`acceleration-service.ts`（主进程门面）→ `acceleration-development-host.ts`（拉起辅助进程；文件名里的 development 是历史名字，正式包也走它）→ 辅助进程 `acceleration-development-worker.ts` → `acceleration-development-backend.ts` + `acceleration-mihomo-runtime.ts` + `platform/windows-system-proxy.ts` / `platform/macos-system-proxy.ts`。`platform-capabilities.ts` 在三平台都关闭了加速入口。`bootstrap/acceleration.ts` 保留启动时恢复残留系统代理的逻辑。
 - AI 对话与生成：画布或聊天的请求 → `canvas-request-parser.ts` 或 `ipc.ts` 校验 → `ai-chat-service.ts` / `ai-image-service.ts` / `ai-video-service.ts` → 密钥只在主进程由 `chat-credential-coordinator.ts` 给出（I15）→ 产物进 `ai-asset-store.ts` 等 → 经 `xingmang-asset://` 显示。
 - 画布运行：`canvas-window.ts` → `canvas-run-service.ts` → `canvas-run-engine.ts` → `canvas-node-executors.ts` → 上面的 AI 服务，记录落在 `canvas-run-store.ts`。
 - 登录后写工具：`account-cli-provisioner.ts` 按分组签密钥 → `config-files.ts` 两阶段写入（I9）→ `xingmang-ai-skill.ts` 写星芒技能配置。
@@ -51,11 +51,21 @@
 
 ## 自查：有没有模块没进地图
 
-加了新模块就在对应分册补一行。下面这条命令列出还没出现在任何分册里的主进程模块和 renderer-v2 文件（不含测试）：
+加了新模块就在对应分册补上相对路径，用反引号括起来。例如主进程的 `ipc/handlers/tools.ts` 和当前界面的 `features/tools/Home.tsx`。在仓库根目录执行以下命令，列出尚未出现在任何分册中的文件。
 
-```bash
-for f in $(git ls-files 'electron/*.ts' 'electron/platform/*.ts' 'src/renderer-v2/**' | grep -v '\.test\.' | grep -v '/README.md$'); do
-  case "$f" in electron/platform/*) key="platform/${f#electron/platform/}" ;; electron/*) key="${f#electron/}" ;; *) key="${f#src/renderer-v2/}" ;; esac
-  grep -qF "\`$key\`" docs/module-map/*.md || echo "$f"
-done
+范围包括 Git 跟踪的 `electron/` 下的 `.ts` 文件和 `src/renderer-v2/` 下的文件。排除 `.test.`、`.test-support.`、`.d.ts`、`README.md` 以及 `electron/fixtures/` 和 `electron/test-fixtures/`。没有输出只表示路径齐全，内容仍需对照实现。
+
+```sh
+node -e '
+const { execFileSync } = require("node:child_process")
+const { readdirSync, readFileSync } = require("node:fs")
+const files = execFileSync("git", ["ls-files", "-z", "--", "electron/", "src/renderer-v2/"], { encoding: "utf8" })
+const dir = "docs/module-map/"
+const map = readdirSync(dir).filter(name => name.endsWith(".md")).map(name => readFileSync(dir + name, "utf8")).join("\n")
+for (const file of files.split("\0")) {
+  if (!/^(electron\/.*\.ts$|src\/renderer-v2\/)/.test(file)) continue
+  if (/\.test\.|\.test-support\.|\.d\.ts$|\/README\.md$|^electron\/(test-)?fixtures\//.test(file)) continue
+  const key = file.replace(/^(electron|src\/renderer-v2)\//, "")
+  if (!map.includes("`" + key + "`")) console.log(file)
+}'
 ```
