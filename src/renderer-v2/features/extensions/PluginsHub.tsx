@@ -265,7 +265,10 @@ export function PluginsHub({
     return subscribeExtensionsView(take)
   }, [])
   const usableKey = usable?.join(',')
+  const latestLogin = useLatestRequest()
   const load = useCallback(async () => {
+    // 重新加载会读一份更新的授权状态，之前在后台等的那一份连提示也不再显示。
+    latestLogin.invalidate()
     const targets = activeProviderIds.filter((id) => usableKey === undefined || usableKey.split(',').includes(id))
     const [results, platform, codex] = await Promise.all([
       Promise.allSettled(targets.map((id) => api.listProviderExtensions(id))),
@@ -280,7 +283,7 @@ export function PluginsHub({
       else if (result) failures.push(errorMessage(result.reason))
     })
     return { snapshots, failures, platform, codex }
-  }, [api, usableKey])
+  }, [api, usableKey, latestLogin])
   const resource = useResource(load)
   useReloadWhenShown(active, () => {
     if (!resource.loading) void resource.reload()
@@ -374,7 +377,7 @@ export function PluginsHub({
     setRowErrors({})
     return operation.execute(...args)
   }
-  const authCancel = useRef('')
+  const cancelLogin = useRef<(() => Promise<void>) | null>(null)
   const [authStopping, setAuthStopping] = useState('')
   const [marketRemoval, setMarketRemoval] = useState<string | null>(null)
   const openInstall = (entry: HubEntry, initial = entryAddableTargets(entry, context)) => {
@@ -413,6 +416,7 @@ export function PluginsHub({
     const native = nativeMcp(install)
     if (!native) return
     void execute(`auth:${install.item.id}`, async () => {
+      latestLogin.invalidate()
       await api.logoutMcpServer(native.name)
       await reload()
     })
@@ -421,23 +425,51 @@ export function PluginsHub({
     const native = nativeMcp(install)
     if (!native) return
     const authKey = `auth:${install.item.id}`
-    authCancel.current = ''
-    setAuthStopping('')
-    void execute(
-      authKey,
-      async () => {
+    void execute(authKey, async () => {
+      const current = latestLogin.begin()
+      let stopping = false
+      // 登录命令已经停了（或刚好结束，取消回 false），核对授权的列表还可能在等首页装完。
+      // 回执一到就放开整页，列表仍在后台等；取消请求失败则保留原来的等待和重试入口。
+      const acknowledged = new Promise<void>((release) => {
+        const cancel = async () => {
+          if (stopping) return
+          stopping = true
+          setAuthStopping(authKey)
+          try {
+            await api.cancelMcpLogin(native.name)
+            release()
+          } catch (cause) {
+            if (cancelLogin.current !== cancel) return
+            stopping = false
+            setAuthStopping('')
+            if (current()) toast.show(errorMessage(cause), 'bad')
+          }
+        }
+        cancelLogin.current = cancel
+      })
+      const reconcile = async () => {
         const servers = await api.loginMcpServer(native.name)
-        await reload()
-        return servers
-      },
-      (servers) => {
-        if (authCancel.current !== authKey) return `${install.item.name} 已授权`
+        if (!current()) return
+        // 登录已经回了最新的连接列表，不再排一次整页刷新。刷新过的快照和同名重试都不能被旧结果盖掉。
+        resource.setData((previous) => previous === data && previous?.codex
+          ? { ...previous, codex: { ...previous.codex, mcp: servers } }
+          : previous)
         const server = servers.find((entry) => entry.name === native.name)
-        if (server && mcpAuthorized(server.authStatus)) return `${install.item.name} 已授权`
-        toast.show(`已取消，${install.item.name} 尚未授权`, 'neutral')
-        return null
-      },
-    )
+        if (server && mcpAuthorized(server.authStatus)) {
+          toast.show(`${install.item.name} 已授权`, 'ok')
+        } else if (server && mcpNeedsLogin(server.authStatus)) {
+          toast.show(`${stopping ? '已取消，' : ''}${install.item.name} 尚未授权`, 'neutral')
+        } else {
+          toast.show(`未能确认 ${install.item.name} 的授权状态，请重新加载。`, 'warn')
+        }
+      }
+      try {
+        await Promise.race([reconcile(), acknowledged])
+      } finally {
+        cancelLogin.current = null
+        setAuthStopping('')
+      }
+    }, '')
   }
   const removable = (entry: HubEntry) => entry.installs.filter((install) => rowState(install).canUninstall)
   const removeAll = (entry: HubEntry) =>
@@ -866,15 +898,7 @@ export function PluginsHub({
                     icon={X}
                     loading={authStopping === authKey}
                     aria-label={`停止等待 ${install.item.name} 授权`}
-                    onClick={() => {
-                      authCancel.current = authKey
-                      setAuthStopping(authKey)
-                      void api.cancelMcpLogin(native.name).catch((cause: unknown) => {
-                        authCancel.current = ''
-                        setAuthStopping('')
-                        toast.show(errorMessage(cause), 'bad')
-                      })
-                    }}
+                    onClick={() => { void cancelLogin.current?.() }}
                   >
                     {authStopping === authKey ? '正在停止' : '取消'}
                   </Button>

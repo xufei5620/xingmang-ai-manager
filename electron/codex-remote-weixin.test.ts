@@ -378,6 +378,78 @@ describe('createWeixinRemoteChannel', () => {
     expect(logs).toContain('weixin-send-cancelled')
   })
 
+  it('aborts a Weixin post already in flight on disable but lets the farewell through', async () => {
+    const { dependencies } = harness(credentialText(), () => jsonResponse({ ret: 0 }))
+    const signals: AbortSignal[] = []
+    dependencies.fetch = async (_input, init) => {
+      if (init?.signal) signals.push(init.signal)
+      return signals.length === 1 ? blockUntilAborted() : jsonResponse({ ret: 0 })
+    }
+    const channel = createWeixinRemoteChannel(dependencies, { botAgent: 'XingmangAI/test' })
+    const peer = { channel: 'weixin' as const, userId: owner }
+    const pending = channel.send(peer, { kind: 'text', text: '做完了' })
+    await vi.waitFor(() => expect(signals).toHaveLength(1))
+    channel.cancelPendingSends?.()
+    expect(signals[0].aborted).toBe(true)
+    await expect(pending).rejects.toThrow('微信遥控已关闭')
+    await channel.send(peer, { kind: 'text', text: '已关闭' })
+    expect(signals.map((signal) => signal.aborted)).toEqual([true, false])
+  })
+
+  it('aborts a Weixin image and an active post on stop but still sends the lifecycle notice', async () => {
+    const { dependencies } = harness(credentialText(), () => jsonResponse({ ret: 0 }))
+    const signals: AbortSignal[] = []
+    const notices: string[] = []
+    dependencies.fetch = async (input, init) => {
+      const url = String(input)
+      if (url.endsWith('/notifystart') || url.endsWith('/notifystop')) {
+        notices.push(url.slice(url.lastIndexOf('/') + 1))
+        return jsonResponse({ ret: 0 })
+      }
+      if (!url.endsWith('/getupdates') && init?.signal) signals.push(init.signal)
+      return blockUntilAborted()
+    }
+    const channel = createWeixinRemoteChannel(dependencies, { botAgent: 'XingmangAI/test' })
+    await channel.start({ onInbound: () => undefined, onStatus: () => undefined })
+    const inbound = toWeixinRemoteInbound(message({ text: null, images: [{ encryptQueryParam: 'q1', aesKeyHex: null }] }), owner)
+    const image = channel.fetchImage?.(inbound?.kind === 'image' ? inbound.images[0] : '', 1024)
+    const messageResult = channel.send({ channel: 'weixin', userId: owner }, { kind: 'text', text: '做完了' })
+    await vi.waitFor(() => expect(signals).toHaveLength(2))
+    const rejected = expect(messageResult).rejects.toThrow()
+    await channel.stop()
+    expect(signals.every((signal) => signal.aborted)).toBe(true)
+    await rejected
+    await expect(image).resolves.toEqual({ ok: false, reason: 'failed' })
+    expect(notices).toEqual(['notifystart', 'notifystop'])
+  })
+
+  it('aborts a Weixin send on stop even when the polling loop has already ended', async () => {
+    const { dependencies } = harness(credentialText(), () => blockUntilAborted())
+    const signals: AbortSignal[] = []
+    dependencies.fetch = async (_input, init) => {
+      if (init?.signal) signals.push(init.signal)
+      return blockUntilAborted()
+    }
+    const channel = createWeixinRemoteChannel(dependencies, { botAgent: 'XingmangAI/test' })
+    const pending = channel.send({ channel: 'weixin', userId: owner }, { kind: 'text', text: '做完了' })
+    await vi.waitFor(() => expect(signals).toHaveLength(1))
+    await channel.stop()
+    expect(signals[0].aborted).toBe(true)
+    await expect(pending).rejects.toThrow('微信遥控已关闭')
+  })
+
+  it('does not start a Weixin poll after stop while reading the saved login', async () => {
+    const { dependencies, requests } = harness(credentialText(), () => blockUntilAborted())
+    let release!: (stored: string) => void
+    dependencies.readCredential = () => new Promise((resolve) => { release = resolve })
+    const channel = createWeixinRemoteChannel(dependencies, { botAgent: 'XingmangAI/test' })
+    const pending = channel.start({ onInbound: () => undefined, onStatus: () => undefined })
+    await channel.stop()
+    release(credentialText())
+    await pending
+    expect(requests).toHaveLength(0)
+  })
+
   it('can be stopped repeatedly and before it ever started', async () => {
     const { dependencies } = harness(credentialText(), () => jsonResponse({ ret: 0 }))
     const channel = createWeixinRemoteChannel(dependencies, { botAgent: 'XingmangAI/test' })

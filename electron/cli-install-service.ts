@@ -64,6 +64,7 @@ import {
 } from './linux-grok'
 import {
   ensureDarwinGrokAgentLink,
+  GrokLinkRollbackError,
   inspectDarwinGrokVerifiedSelection,
   assertDarwinGrokCanonicalLinkReplaceable,
   resolveDarwinGrokCanonicalSelection,
@@ -1124,6 +1125,12 @@ export function createCliInstallService(context: ServiceContext, dependencies: C
     let occupancyProbeRoot: string | null = null
     let updatingExistingInstall = false
     let versionBeforeUpdate: string | null = null
+    // 最后一项异步检查期间仍可取消。检查回来先兑现已经接受的取消，再同步封住提交到收尾这一段。
+    // Grok 必须在 verify 里做这一步：此时抛错，postinstall 事务还能把 grok、agent 两个链接一起还原。
+    function sealCommit(reason: string) {
+      cancellation?.throwIfCancelled()
+      cancellation?.seal(reason)
+    }
     try {
       // 装哪个版本由主进程决定:调用方点名(回滚)优先,其次看设置里的
       // 「总是安装最新版」,再次才是名单里的推荐版本。名单为空的工具落回
@@ -1708,6 +1715,7 @@ export function createCliInstallService(context: ServiceContext, dependencies: C
                 if (!inspected.installation || inspected.status.version !== trustedRelease.version) {
                   throw new Error(`${definition.name} 安装后服务验证失败，已恢复更新前版本`)
                 }
+                sealCommit(grokBinarySwapSealReason)
                 return inspected
               },
             })
@@ -1716,23 +1724,24 @@ export function createCliInstallService(context: ServiceContext, dependencies: C
             verification = await runLinuxGrokPostInstallTransaction({
               homeDirectory: os.homedir(),
               lifecycle,
-              verify: () => inspectVerifiedLinuxGrokPostInstall({
-                homeDirectory: os.homedir(),
-                expectedVersion: trustedRelease.version,
-                resolutionDirectory: resolution,
-                architecture: process.arch,
-                runCommand: buildDarwinTrustedVerificationRunner(executeCommand),
-              }),
+              verify: async () => {
+                const inspected = await inspectVerifiedLinuxGrokPostInstall({
+                  homeDirectory: os.homedir(),
+                  expectedVersion: trustedRelease.version,
+                  resolutionDirectory: resolution,
+                  architecture: process.arch,
+                  runCommand: buildDarwinTrustedVerificationRunner(executeCommand),
+                })
+                sealCommit(grokBinarySwapSealReason)
+                return inspected
+              },
             })
           } else {
             // 普通权限这条路没有暂存目录：npm 在正在用的目录里先挪开旧版、再解新包、跑安装脚本，取消是
             // 强行结束整棵进程树，它来不及挪回去，新旧两份都用不了。所以从这里起和暂存那条路换进去
             // 以后一样不让取消，前面下载、对账照样能取消（第二十八批 B）。
             const writesInPlace = !attemptPrefix
-            if (writesInPlace) {
-              cancellation?.throwIfCancelled()
-              cancellation?.seal(managedPrefixSwapSealReason)
-            }
+            if (writesInPlace) sealCommit(managedPrefixSwapSealReason)
             try {
               writingFolderInUse = writesInPlace
               await lifecycle()
@@ -1756,7 +1765,7 @@ export function createCliInstallService(context: ServiceContext, dependencies: C
           installed = true
           break
         } catch (error) {
-          if (isInstallCancelledError(error)) throw error
+          if (error instanceof GrokLinkRollbackError || isInstallCancelledError(error)) throw error
           cancellation?.throwIfCancelled()
           const detail = describeNpmCommandFailure(error)
           const label = registry === npmMirrorRegistry ? '国内 npm 镜像' : 'npm 官方源'
@@ -1815,7 +1824,7 @@ export function createCliInstallService(context: ServiceContext, dependencies: C
       const grokPostInstallVerified = provider === 'grok'
         && (grokInstallStrategy === 'darwin-official-npm' || grokInstallStrategy === 'linux-official-npm')
       if (managedNpmLayout && managedNpmTransaction && installPrefix) {
-        cancellation?.seal(managedPrefixSwapSealReason)
+        sealCommit(managedPrefixSwapSealReason)
         let promotion: ManagedNpmReplaceResult | null = null
         try {
           promotion = await replaceManagedNpmPrefixAtomically(
@@ -1896,7 +1905,7 @@ export function createCliInstallService(context: ServiceContext, dependencies: C
       }
       // 取消是用户自己按的,不是安装失败:换成统一的中文文案,并且把底层
       // 「命令被中止」这类实现细节挡在外面,否则界面会像出了故障。
-      if (isInstallCancelledError(error) || cancellation?.cancelled === true) {
+      if (!(error instanceof GrokLinkRollbackError) && (isInstallCancelledError(error) || cancellation?.cancelled === true)) {
         const cancelled = new InstallCancelledError(`${definition.name} 安装已取消`)
         sendInstallProgress(target, provider, 'error', cancelled.message)
         throw cancelled

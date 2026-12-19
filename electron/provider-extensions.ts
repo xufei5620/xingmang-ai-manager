@@ -71,6 +71,8 @@ const MAX_SKILL_DIRECTORY_ENTRIES = 10_000
 const SKILL_SCAN_CONCURRENCY = 16
 const MAX_PROVIDER_VERSION_RESPONSE_BYTES = 512 * 1024
 const PROVIDER_VERSION_TIMEOUT_MS = 12_000
+// 一份快照内相同来源只查一次，限制不同来源同时打开的网络请求和 Git 进程。
+const SOURCE_UPDATE_CONCURRENCY = 4
 const MAX_GIT_POINTER_BYTES = 4 * 1024
 const MAX_GIT_CONFIG_BYTES = 2 * 1024 * 1024
 const MAX_GIT_PACKED_REFS_BYTES = 8 * 1024 * 1024
@@ -2326,7 +2328,7 @@ export class ProviderExtensionService {
   }
 
   private async enrichUpdates(items: MutableExtensionItem[], checkedAt: string): Promise<void> {
-    const inspections = new Map<string, Promise<SourceUpdateInspectionResult>>()
+    const groups = new Map<string, { input: SourceUpdateInspectionInput; items: MutableExtensionItem[] }>()
     for (const item of items) {
       if (item.kind === 'plugin' || !['npm', 'pypi', 'git'].includes(item.source.kind)) continue
       if ((item.source.kind === 'npm' || item.source.kind === 'pypi') && !item.currentVersion) {
@@ -2337,38 +2339,41 @@ export class ProviderExtensionService {
         }
         continue
       }
+      const input: SourceUpdateInspectionInput = {
+        kind: item.source.kind as 'npm' | 'pypi' | 'git',
+        locator: item.source.locator ?? item.sourceLocalPath ?? '',
+        currentVersion: item.currentVersion,
+        localPath: item.sourceLocalPath,
+      }
+      const key = JSON.stringify([input.kind, input.locator, input.currentVersion, input.localPath ?? ''])
+      const existing = groups.get(key)
+      if (existing) existing.items.push(item)
+      else groups.set(key, { input, items: [item] })
+    }
+    await mapWithConcurrency([...groups.values()], SOURCE_UPDATE_CONCURRENCY, async (group) => {
       try {
-        const input: SourceUpdateInspectionInput = {
-          kind: item.source.kind as 'npm' | 'pypi' | 'git',
-          locator: item.source.locator ?? item.sourceLocalPath ?? '',
-          currentVersion: item.currentVersion,
-          localPath: item.sourceLocalPath,
+        const inspection = await this.inspectSource(group.input)
+        for (const item of group.items) {
+          item.currentVersion = inspection.currentVersion
+          item.latestVersion = inspection.latestVersion
+          item.source.reference = inspection.currentVersion
+          if (inspection.locator) item.source.locator = inspection.locator
+          item.update = versionUpdate(
+            inspection.currentVersion,
+            inspection.latestVersion,
+            checkedAt,
+            item.source.kind,
+          )
         }
-        const key = JSON.stringify([input.kind, input.locator, input.currentVersion, input.localPath ?? ''])
-        let pending = inspections.get(key)
-        if (!pending) {
-          pending = this.inspectSource(input)
-          inspections.set(key, pending)
-        }
-        const inspection = await pending
-        item.currentVersion = inspection.currentVersion
-        item.latestVersion = inspection.latestVersion
-        item.source.reference = inspection.currentVersion
-        if (inspection.locator) item.source.locator = inspection.locator
-        item.update = versionUpdate(
-          inspection.currentVersion,
-          inspection.latestVersion,
-          checkedAt,
-          item.source.kind,
-        )
       } catch (error) {
-        item.update = {
-          state: error instanceof UnsupportedSourceInspectionError ? 'unsupported' : 'check-failed',
+        const update = {
+          state: error instanceof UnsupportedSourceInspectionError ? 'unsupported' as const : 'check-failed' as const,
           reason: `远端版本查询失败：${errorDetail(error)}`,
           checkedAt,
         }
+        for (const item of group.items) item.update = update
       }
-    }
+    })
   }
 
   async list(provider: ProviderId): Promise<ProviderExtensionsSnapshot> {

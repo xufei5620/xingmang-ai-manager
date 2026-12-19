@@ -33,6 +33,7 @@ import {
   type AntigravityProgress,
   type AntigravityServiceDependencies,
 } from './antigravity-service'
+import { InstallationQueue, resolveInstallationQueueClaims } from './installation-queue'
 import { CommandRunnerError, type CommandResult, type CommandSpec, type RunCommandOptions } from './command-runner'
 import { buildPowerShellJsonOutputStatements, powerShellUtf8OutputStatement } from './powershell-constrained-language'
 import type { WindowsCliLaunchRequest } from './windows-elevation'
@@ -390,6 +391,56 @@ describe('createAntigravityService inspect', () => {
 })
 
 describe('createAntigravityService install', () => {
+  for (const platform of ['win32', 'darwin'] as const) {
+    it(`aborts Antigravity downloads and skips configuration at shutdown on ${platform}`, async () => {
+      const signals: Array<AbortSignal | undefined> = []
+      const resolve = vi.fn(resolveKey)
+      const h = harness({
+        platform,
+        overrides: {
+          installCli: async ({ signal }) => {
+            signals.push(signal)
+            return { version: '1', executablePath: windowsCli, source: 'bucket' }
+          },
+          installDesktopWindows: async ({ signal }) => {
+            signals.push(signal)
+            return { version: '1', executablePath: windowsDesktop }
+          },
+          installDesktopMac: async ({ signal }) => {
+            signals.push(signal)
+            return { version: '1', path: macBundle }
+          },
+        },
+      })
+      const cli = h.service.install('cli', resolve)
+      const desktop = h.service.install('desktop', resolve)
+      expect(signals).toHaveLength(2)
+      h.service.dispose()
+      expect(signals.map((signal) => signal?.aborted)).toEqual([true, true])
+      await expect(cli).rejects.toThrow('正在退出')
+      await expect(desktop).rejects.toThrow('正在退出')
+      await expect(h.service.install('cli', resolve)).rejects.toThrow('正在退出')
+      expect(signals).toHaveLength(2)
+      expect(resolve).not.toHaveBeenCalled()
+      expect(h.writes).toEqual([])
+    })
+  }
+
+  it('removes an Antigravity install waiting behind a system installer on shutdown', async () => {
+    const queue = new InstallationQueue({ claimsOf: resolveInstallationQueueClaims })
+    let release!: () => void
+    const blocker = queue.enqueue('runtime:node', () => new Promise<void>((resolve) => { release = resolve }))
+    const h = harness({ overrides: { enqueue: (key, task, options) => queue.enqueue(key, task, options) } })
+    const install = h.service.install('desktop', resolveKey)
+    expect(queue.snapshot().pendingKeys).toEqual([antigravityInstallQueueKey('desktop')])
+    h.service.dispose()
+    expect(queue.snapshot().pendingKeys).toEqual([])
+    release()
+    await blocker
+    await expect(install).rejects.toThrow('正在退出')
+    expect(h.deps.installDesktopWindows).not.toHaveBeenCalled()
+  })
+
   it('installs agy in the install queue, then writes settings from the resolved key', async () => {
     const progress: AntigravityProgress[] = []
     const h = harness({ files: [windowsCli], stored: writtenEnvironment })
@@ -947,6 +998,33 @@ describe('createAntigravityService opening the desktop app in Chinese on Windows
     }
     return Object.assign(h, { watches, pickDebugPort, isDebugPortOpen, setRunning })
   }
+
+  it('releases only the watch owned by the exiting desktop process, including on app shutdown', async () => {
+    const exits: Array<() => void> = []
+    const h = windowsChineseHarness({ overrides: {
+      launchProcess: async (_plan, onExit) => { exits.push(onExit); return 4242 },
+    } })
+    await h.service.openDesktop(resolveKey)
+    await h.service.openDesktop(resolveKey)
+    expect(h.watches[0].stop).toHaveBeenCalledOnce()
+    exits[0]()
+    expect(h.watches[1].stop).not.toHaveBeenCalled()
+    exits[1]()
+    expect(h.watches[1].stop).toHaveBeenCalledOnce()
+    await h.service.openDesktop(resolveKey)
+    h.service.dispose()
+    h.service.dispose()
+    exits[2]()
+    expect(h.watches[2].stop).toHaveBeenCalledOnce()
+  })
+
+  it('does not start polling after the new desktop process hands off and exits before spawn resolves', async () => {
+    const h = windowsChineseHarness({ overrides: {
+      launchProcess: async (_plan, onExit) => { onExit(); return 4242 },
+    } })
+    await h.service.openDesktop(resolveKey)
+    expect(h.watches).toHaveLength(0)
+  })
 
   it('starts the app itself with a loopback debugging port and watches the process it started', async () => {
     const h = windowsChineseHarness({

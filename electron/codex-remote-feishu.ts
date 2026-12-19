@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { raceAbort } from './bounded-response'
 import { requestRemoteBytes, requestRemoteJson, RemoteHttpError, type RemoteBytesResponse, type RemoteJsonResponse } from './codex-remote-http'
 import {
   decodeFeishuFrame,
@@ -628,7 +629,7 @@ export interface FeishuChannelOptions {
   createSocket?(url: string): FeishuSocket
   random?(): number
   /** 发消息重发前的等待；测试里换成立即返回的。 */
-  sleep?(milliseconds: number): Promise<void>
+  sleep?(milliseconds: number, signal: AbortSignal): Promise<void>
 }
 
 const socketOpen = 1
@@ -639,10 +640,21 @@ function defaultCreateSocket(url: string): FeishuSocket {
   return new WebSocket(url)
 }
 
-function defaultSleep(milliseconds: number): Promise<void> {
+function defaultSleep(milliseconds: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
+    if (signal.aborted) {
+      resolve()
+      return
+    }
+    const timer = setTimeout(done, milliseconds)
     // 退出时不为了一次重发拖着进程；道别那句另有自己的时限。
-    setTimeout(resolve, milliseconds).unref?.()
+    timer.unref?.()
+    function done(): void {
+      clearTimeout(timer)
+      signal.removeEventListener('abort', done)
+      resolve()
+    }
+    signal.addEventListener('abort', done, { once: true })
   })
 }
 
@@ -670,9 +682,10 @@ class FeishuRemoteChannel implements RemoteChannelAdapter {
   private pongTimer: NodeJS.Timeout | null = null
   private reconnectTimer: NodeJS.Timeout | null = null
   private handshakeTimer: NodeJS.Timeout | null = null
-  private abort: AbortController | null = null
-  /** cancelPendingSends 一次加一（M14）：发消息时记下，等完重发回来变了，就是关遥控时让停的，不再发。 */
-  private sendEpoch = 0
+  // 长连接断开会重连，不应打断发送。停整个渠道才取消取令牌、取图和卡片请求。
+  private lifecycle = new AbortController()
+  // M14：先停正在发的消息，给道别那条一份新的信号。
+  private pendingSends = new AbortController()
   private readonly fragments = new FeishuFragmentCache()
   private readonly seenEvents = new Set<string>()
   private readonly eventContext: FeishuEventContext = { p2pChats: new Map() }
@@ -686,7 +699,10 @@ class FeishuRemoteChannel implements RemoteChannelAdapter {
   ) {}
 
   async start(handlers: RemoteChannelHandlers): Promise<void> {
-    await this.stop()
+    // stop 的清理都在本轮同步完成。开始读之前就登记这一轮，以便紧跟着来的关闭作废它。
+    this.stopNow()
+    const current = new AbortController()
+    this.lifecycle = current
     this.handlers = handlers
     this.running = true
     let stored: string | null
@@ -694,14 +710,14 @@ class FeishuRemoteChannel implements RemoteChannelAdapter {
       stored = await this.deps.readCredential()
     } catch {
       // 不往外抛：抛出去底座会把读凭据的原话（系统钥匙串的英文报错这类）摆上卡片。这里只说「其余」那句。
-      if (!this.running) return
+      if (current.signal.aborted) return
       this.running = false
       this.deps.log('warn', 'feishu.credential-read-failed')
       this.setStatus({ state: 'error', message: feishuProblemMessages.other, problem: 'other', halted: true })
       return
     }
+    if (current.signal.aborted) return
     this.credential = parseFeishuCredential(stored)
-    if (!this.running) return
     if (!this.credential) {
       this.running = false
       this.setStatus({ state: 'needs-login', message: '尚未填写飞书应用的 App ID 和 App Secret。' })
@@ -712,10 +728,14 @@ class FeishuRemoteChannel implements RemoteChannelAdapter {
   }
 
   async stop(): Promise<void> {
+    this.stopNow()
+  }
+
+  private stopNow(): void {
     this.running = false
     this.generation += 1
-    this.abort?.abort()
-    this.abort = null
+    this.lifecycle.abort()
+    this.credential = null
     this.clearTimers()
     const socket = this.socket
     this.socket = null
@@ -733,7 +753,8 @@ class FeishuRemoteChannel implements RemoteChannelAdapter {
   }
 
   cancelPendingSends(): void {
-    this.sendEpoch += 1
+    this.pendingSends.abort()
+    this.pendingSends = new AbortController()
   }
 
   async send(peer: RemotePeer, message: RemoteOutbound): Promise<void> {
@@ -769,10 +790,12 @@ class FeishuRemoteChannel implements RemoteChannelAdapter {
   async fetchImage(ref: string, maxBytes: number): Promise<RemoteImageFetchResult> {
     const parsed = parseFeishuImageRef(ref)
     if (!parsed || !this.credential) return { ok: false, reason: 'failed' }
+    const signal = this.lifecycle.signal
     for (let attempt = 0; ; attempt += 1) {
       let response: RemoteBytesResponse
       try {
         const token = await this.tenantToken()
+        signal.throwIfAborted()
         response = await requestRemoteBytes({
           fetch: this.deps.fetch,
           url: `${feishuOpenOrigin}/open-apis/im/v1/messages/${parsed.messageId}/resources/${parsed.imageKey}?type=image`,
@@ -782,6 +805,7 @@ class FeishuRemoteChannel implements RemoteChannelAdapter {
           timeoutMs: imageRequestTimeoutMs,
           maxResponseBytes: maxBytes,
           label,
+          signal,
         })
       } catch (error) {
         if (error instanceof RemoteHttpError && error.reason === 'oversize') return { ok: false, reason: 'too-large' }
@@ -815,8 +839,10 @@ class FeishuRemoteChannel implements RemoteChannelAdapter {
     if (!this.credential) throw new Error('飞书渠道未运行')
     if (!feishuMessageIdPattern.test(handle)) throw new Error('飞书卡片编号无效')
     const body = { content: JSON.stringify(card) }
+    const signal = this.lifecycle.signal
     for (let attempt = 0; ; attempt += 1) {
       const token = await this.tenantToken()
+      signal.throwIfAborted()
       const response = await requestRemoteJson({
         fetch: this.deps.fetch,
         url: `${feishuOpenOrigin}/open-apis/im/v1/messages/${handle}`,
@@ -827,6 +853,7 @@ class FeishuRemoteChannel implements RemoteChannelAdapter {
         timeoutMs: requestTimeoutMs,
         maxResponseBytes,
         label,
+        signal,
       })
       this.noteServerTime(response.serverTime)
       const payload = isRecord(response.payload) ? response.payload : {}
@@ -848,18 +875,21 @@ class FeishuRemoteChannel implements RemoteChannelAdapter {
     // 一条消息不管重发几次都带同一个 uuid：第一次其实已经发到了、只是回应在路上断了时，飞书一小时内
     // 只认一次，手机上不会出现两条一样的（尤其是审批卡，两张卡同一个编号会让人以为要点两次）。
     const body = { ...message, uuid: randomUUID() }
-    const epoch = this.sendEpoch
+    const cancelled = this.pendingSends.signal
+    const signal = AbortSignal.any([this.lifecycle.signal, cancelled])
     let tokenRefreshed = false
     let retries = 0
     for (;;) {
       // 电脑上关了遥控（M14）：等着重发、换完令牌要再发的这一条不再发。不然手机上先收到「已关闭」，过几秒又冒出一条。
-      if (epoch !== this.sendEpoch) {
+      if (signal.aborted) {
         this.deps.log('info', 'feishu.send-cancelled', { retry: retries })
         throw new Error('飞书遥控已关闭，这条消息不再发送')
       }
       let response: RemoteJsonResponse
       try {
-        const token = await this.tenantToken()
+        // 令牌查询也供取图等操作复用。取消一条消息只停止等待，不打断其他使用方。
+        const token = await raceAbort(this.tenantToken(), cancelled)
+        signal.throwIfAborted()
         response = await requestRemoteJson({
           fetch: this.deps.fetch,
           url: `${feishuOpenOrigin}/open-apis/im/v1/messages?receive_id_type=open_id`,
@@ -870,8 +900,13 @@ class FeishuRemoteChannel implements RemoteChannelAdapter {
           timeoutMs: requestTimeoutMs,
           maxResponseBytes,
           label,
+          signal,
         })
       } catch (error) {
+        if (signal.aborted && !(error instanceof FeishuAuthError)) {
+          this.deps.log('info', 'feishu.send-cancelled', { retry: retries })
+          throw new Error('飞书遥控已关闭，这条消息不再发送')
+        }
         const reason = transientFeishuRequestFailure(error)
         if (!reason) throw error
         if (retries >= sendRetryDelaysMs.length) {
@@ -879,7 +914,7 @@ class FeishuRemoteChannel implements RemoteChannelAdapter {
           throw error
         }
         this.deps.log('warn', 'feishu.send-retry', { reason, retry: retries + 1 })
-        await this.sleep(sendRetryDelaysMs[retries])
+        await this.sleep(sendRetryDelaysMs[retries], signal)
         retries += 1
         continue
       }
@@ -895,7 +930,7 @@ class FeishuRemoteChannel implements RemoteChannelAdapter {
       }
       if (outcome === 'retry' && retries < sendRetryDelaysMs.length) {
         this.deps.log('warn', 'feishu.send-retry', { status: response.status, code, retry: retries + 1 })
-        await this.sleep(sendRetryDelaysMs[retries])
+        await this.sleep(sendRetryDelaysMs[retries], signal)
         retries += 1
         continue
       }
@@ -904,8 +939,8 @@ class FeishuRemoteChannel implements RemoteChannelAdapter {
     }
   }
 
-  private sleep(milliseconds: number): Promise<void> {
-    return (this.options.sleep ?? defaultSleep)(milliseconds)
+  private sleep(milliseconds: number, signal: AbortSignal): Promise<void> {
+    return (this.options.sleep ?? defaultSleep)(milliseconds, signal)
   }
 
   private noteServerTime(serverTime: number | undefined): void {
@@ -924,7 +959,7 @@ class FeishuRemoteChannel implements RemoteChannelAdapter {
     if (!credential) return Promise.reject(new Error('飞书渠道未运行'))
     if (this.token && this.token.expiresAt > this.deps.now()) return Promise.resolve(this.token.token)
     if (!this.tokenRequest) {
-      const request = requestFeishuTenantToken(this.deps.fetch, credential, this.deps.now())
+      const request = requestFeishuTenantToken(this.deps.fetch, credential, this.deps.now(), this.lifecycle.signal)
       this.tokenRequest = request
       request.then(
         (token) => {
@@ -939,7 +974,7 @@ class FeishuRemoteChannel implements RemoteChannelAdapter {
       })
     }
     return this.tokenRequest.then((token) => token.token).catch((error: unknown) => {
-      if (error instanceof FeishuAuthError) this.failAuth()
+      if (error instanceof FeishuAuthError && this.credential === credential) this.failAuth()
       throw error
     })
   }
@@ -966,8 +1001,6 @@ class FeishuRemoteChannel implements RemoteChannelAdapter {
     this.setStatus(this.lastStatus.state === 'connected' || this.lastStatus.message
       ? { state: 'connecting', message: '无法连接飞书，正在重试。' }
       : { state: 'connecting' })
-    const controller = new AbortController()
-    this.abort = controller
     let result: FeishuEndpointResult
     try {
       const response = await requestRemoteJson({
@@ -980,7 +1013,7 @@ class FeishuRemoteChannel implements RemoteChannelAdapter {
         timeoutMs: requestTimeoutMs,
         maxResponseBytes,
         label,
-        signal: controller.signal,
+        signal: this.lifecycle.signal,
       })
       this.noteServerTime(response.serverTime)
       result = parseFeishuEndpointResponse(response.payload)

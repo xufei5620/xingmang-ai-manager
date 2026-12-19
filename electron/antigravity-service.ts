@@ -249,7 +249,7 @@ export interface AntigravityServiceDependencies {
   launchWindowsTerminal?(request: WindowsCliLaunchRequest): Promise<void>
   launchMacosTerminal?(plan: MacosTerminalLaunchPlan): Promise<void>
   /** 起一个和星芒脱开的进程，答回它的进程号（Mac 上靠它认出开着的那一份是不是星芒带着设置起的）。 */
-  launchProcess?(plan: AntigravityDetachedLaunchPlan): Promise<number | null>
+  launchProcess?(plan: AntigravityDetachedLaunchPlan, onExit: () => void): Promise<number | null>
   /**
    * 随包的中文词表（antigravity-desktop-chinese.ts）。给了它，从星芒打开桌面端时带一个只在本机的调试口，
    * 起来以后把界面换成中文（yoyo 11-26「反重力调试口同意」「反重力默认中文」，深度；Windows 12-04「反重力Windows中文」）。
@@ -521,13 +521,14 @@ function defaultIsPlainDirectory(directoryPath: string): boolean {
   }
 }
 
-function defaultLaunchProcess(plan: AntigravityDetachedLaunchPlan): Promise<number | null> {
+function defaultLaunchProcess(plan: AntigravityDetachedLaunchPlan, onExit: () => void): Promise<number | null> {
   return new Promise((resolve, reject) => {
     const child = spawn(plan.executable, [...plan.argv], {
       cwd: plan.cwd, env: plan.env, shell: false, detached: true,
       stdio: 'ignore', windowsHide: plan.windowsHide,
     })
     child.once('error', reject)
+    child.once('exit', onExit)
     child.once('spawn', () => {
       child.unref()
       resolve(child.pid ?? null)
@@ -546,6 +547,7 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
   const isPlainFile = deps.isPlainFile ?? defaultIsPlainFile
   const isPlainDirectory = deps.isPlainDirectory ?? defaultIsPlainDirectory
   const launchProcess = deps.launchProcess ?? defaultLaunchProcess
+  const shutdown = new AbortController()
   const pickDebugPort = deps.pickDebugPort ?? pickAntigravityDebugPort
   const watchDesktopChinese = deps.watchDesktopChinese ?? watchAntigravityDesktopChinese
   const isPortOpen = deps.isDebugPortOpen ?? isAntigravityDebugPortOpen
@@ -868,6 +870,7 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
       env,
       homeDirectory: userHome,
       fetchImpl: deps.fetch,
+      signal: shutdown.signal,
       onProgress: (progress) => onProgress?.({ target: 'cli', phase: 'downloading', percent: progress.percent }),
       bucket: { onFallback: (reason) => log('warn', 'antigravity.cli.bucket-fallback', 'Antigravity 命令行存储桶这一路没走通，改去谷歌下载', { reason }) },
       onUserPathFailed: (error) => log('warn', 'antigravity.cli.user-path-failed', 'Antigravity 命令行已装好，没能加进用户 PATH，客户自己开的终端可能找不到 agy', { error }),
@@ -891,6 +894,7 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
         env,
         homeDirectory: userHome,
         fetchImpl: deps.fetch,
+        signal: shutdown.signal,
         onProgress: (progress) => onProgress?.({ target: 'desktop', phase: progress.phase, percent: progress.percent }),
         bucket,
         ...(deps.withVendorDownloadRoute ? { withVendorDownloadRoute: deps.withVendorDownloadRoute } : {}),
@@ -904,6 +908,7 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
       userHome,
       environment: env,
       fetch: deps.fetch,
+      signal: shutdown.signal,
       runProcess: (plan) => execute({ executable: plan.executable, argv: [...plan.argv] }, {
         env: commandEnvironment(env), trustedOnly: false, timeoutMs: plan.timeoutMs, maxOutputBytes: 8 * 1024 * 1024,
       }),
@@ -932,14 +937,19 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
     assertSupported()
     // 桌面端要跑谷歌的安装程序，同一时刻只能有一个系统安装程序在跑：排在别的安装后面时卡片写「排队中」，
     // 轮到了先换回点下去时那句。
+    shutdown.signal.throwIfAborted()
     await deps.enqueue(antigravityInstallQueueKey(target), () => target === 'cli' ? installCliNow(onProgress) : installDesktopNow(onProgress), {
+      signal: shutdown.signal,
       waitNotice: {
         waiting: () => onProgress?.({ target, phase: 'queued', percent: null }),
         started: () => onProgress?.({ target, phase: 'preparing', percent: null }),
       },
     })
+    // 系统安装器已经开始时不打断它，等它回来也不再替已退出的应用签密钥、改配置。
+    shutdown.signal.throwIfAborted()
     // Mac 上命令行装好了，让客户自己开的终端能直接敲 agy（同以前，只是那一段不再读设置）。
     if (target === 'cli') await ensureCliOnPath()
+    shutdown.signal.throwIfAborted()
     // 选了官方账号：装好就完，不签密钥、不写设置，打开后客户用自己的 Google 账号登录。
     if (officialSelected()) return { status: await inspect() }
     onProgress?.({ target, phase: 'configuring', percent: null })
@@ -947,6 +957,7 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
     // 签密钥要等网络，写又要排在别的写后面：这中间换了账号，上一个账号的那把不写（#2375 B01），同后台跟的那一步。
     const owner = deps.accountOwner?.() ?? null
     const assertOwner = () => {
+      shutdown.signal.throwIfAborted()
       if ((deps.accountOwner?.() ?? null) !== owner) throw new Error(staleAccountMessage)
     }
     try {
@@ -1238,19 +1249,16 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
     // 送脚本的连接还挂着，照旧是中文；客户自己开的那个照旧英文，关掉再从星芒打开才换。
     const chinese = running === true ? null : await prepareDesktopChinese()
     const launchedAt = (deps.now ?? Date.now)()
-    const pid = await launchProcess({
+    await launchDesktop({
       executable,
       argv: chinese ? buildAntigravityDesktopDebugArguments(chinese.port) : [],
       cwd: userHome,
       env: environment ? withAntigravityEnvironment(commandEnvironment(env), environment) : withoutManagedAntigravityEnvironment(commandEnvironment(env)),
       windowsHide: false,
-    })
+    }, chinese, (port) => resolveWindowsAntigravityDebugPortListeners(port, { env, netstatExecutable: windowsNetstat(), run: execute }), isPortOpen)
     if (processes !== null) windowsSettingsWrittenAt = null
     if (windowsAnnouncement) windowsLaunchedWhileAnnouncing ??= launchedAt
     log('info', 'antigravity.desktop.opened', '已打开 Antigravity', { running, outcome, official, chinese: chinese !== null })
-    if (chinese) {
-      watchChinese(chinese, pid, (port) => resolveWindowsAntigravityDebugPortListeners(port, { env, netstatExecutable: windowsNetstat(), run: execute }), isPortOpen)
-    }
     return { opened: true }
   }
 
@@ -1289,18 +1297,28 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
    * 新起了一份带口的 Antigravity：上一份的连接撤掉（它要么已经退了，要么是这次被关掉重开的），等这一份把口开起来、
    * 核对过是它在听，再送换字脚本。不知道起来的是哪个进程，就没法核对口上听的是不是它，什么都不送。
    */
-  function watchChinese(
-    chinese: { port: number, injection: string },
-    pid: number | null,
+  async function launchDesktop(
+    plan: AntigravityDetachedLaunchPlan,
+    chinese: { port: number, injection: string } | null,
     resolveListeners: (port: number) => Promise<AntigravityDebugPortListener[]>,
     portOpen?: (port: number) => Promise<boolean>,
-  ): void {
+  ): Promise<number | null> {
+    shutdown.signal.throwIfAborted()
+    // 进程可能把焦点交给已有实例就退出。按这次启动自己的连接释放，不靠可能被复用的进程号。
+    let exited = false
+    let owned: AntigravityDesktopChineseWatch | null = null
+    const pid = await launchProcess(plan, () => {
+      exited = true
+      if (owned && desktopChinese === owned) stopChinese()
+    })
+    if (exited || shutdown.signal.aborted) return null
+    if (!chinese) return pid
     stopChinese()
     if (pid === null) {
       log('warn', 'antigravity.desktop.chinese.skipped', 'Antigravity 没换成中文，照旧英文', { reason: 'no-process-id' })
-      return
+      return null
     }
-    desktopChinese = watchDesktopChinese({
+    owned = watchDesktopChinese({
       port: chinese.port,
       processId: pid,
       injection: chinese.injection,
@@ -1308,6 +1326,8 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
       ...(portOpen ? { portOpen } : {}),
       log,
     })
+    desktopChinese = owned
+    return pid
   }
 
   async function openDesktopOnMac(resolveKey: AntigravityKeyResolver): Promise<AntigravityDesktopLaunchResult> {
@@ -1336,17 +1356,16 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
     // 直接起主程序，设置文件它自己会读，同一份另外放在环境里交给它（密钥不进命令行参数）。从程序坞、访达打开的
     // 也读设置文件，可带不上调试口，所以上面认得出自己起的那一个。
     const chinese = await prepareDesktopChinese()
-    const pid = await launchProcess({
+    const pid = await launchDesktop({
       executable,
       argv: chinese ? buildAntigravityDesktopDebugArguments(chinese.port) : [],
       cwd: userHome,
       env: environment ? withAntigravityEnvironment(commandEnvironment(env), environment) : withoutManagedAntigravityEnvironment(commandEnvironment(env)),
       windowsHide: false,
-    })
+    }, chinese, (port) => resolveMacAntigravityDebugPortListeners(port, { env, run: execute }))
     macSpawn = pid === null ? null : { bundle, pid, fingerprint }
     log('info', 'antigravity.desktop.opened', '已打开 Antigravity', { chinese: chinese !== null, official })
-    if (chinese) watchChinese(chinese, pid, (port) => resolveMacAntigravityDebugPortListeners(port, { env, run: execute }))
-    else stopChinese()
+    if (!chinese) stopChinese()
     return { opened: true }
   }
 
@@ -1434,7 +1453,12 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
     return enqueueForAccount(antigravityCliLaunchQueueKey(workspace, platform), () => openCliNow(workspace, resolveKey), accountWork)
   }
 
-  return { inspect, install, configure, switchSource, openDesktop, openCli, bindFollowKey, follow }
+  function dispose(): void {
+    shutdown.abort(new Error('星芒正在退出'))
+    stopChinese()
+  }
+
+  return { inspect, install, configure, switchSource, openDesktop, openCli, bindFollowKey, follow, dispose }
 }
 
 export type AntigravityService = ReturnType<typeof createAntigravityService>

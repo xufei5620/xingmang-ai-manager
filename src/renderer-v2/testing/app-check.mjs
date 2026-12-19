@@ -4027,6 +4027,24 @@ test('an install that finished although its cancel was accepted is reported as i
   } finally { await page.close() }
 })
 
+test('a failed Grok rollback after an accepted cancel is still reported as a failure', async () => {
+  const page = await open()
+  try {
+    const row = page.getByTestId('tool-row-grok')
+    await row.getByText('未安装').waitFor()
+    await page.evaluate(() => window.v2Test.holdNextInstall())
+    await page.getByTestId('tool-grok-primary').click()
+    await page.waitForFunction(() => window.v2Test.calls.some((entry) => entry.method === 'installCli'))
+    await row.getByTestId('tool-grok-cancel').click()
+    await page.waitForFunction(() => window.v2Test.calls.some((entry) => entry.method === 'cancelCliInstall'))
+    await page.evaluate(() => window.v2Test.releaseInstall('Grok CLI 旧版本回滚失败，工具当前可能无法打开。请在首页重新安装；如仍失败，请联系客服。'))
+    await expect(page.getByTestId('operation-error')).toContainText('旧版本回滚失败')
+    await assertNoToast(page, '已取消安装 Grok CLI，未残留文件')
+    await expect(row).not.toContainText('已还原')
+    await clean(page)
+  } finally { await page.close() }
+})
+
 test('the uninstall step of a switch to the app cannot be cancelled, and asking again while it runs does not ask twice', async () => {
   const page = await open('cliUpdate=1&nativeInstall=1')
   try {
@@ -12002,6 +12020,40 @@ test('a runtime stage that needs a Windows restart stops before the CLI install 
     await clean(page)
   } finally { await page.close() }
 })
+
+// N07：安装器已经成功，单独装 Node.js 和换新版以后，检测失败都不能让「重试」再跑一次安装器。
+for (const replacing of [false, true]) {
+  for (const restart of [false, true]) {
+    test(`a standalone Node.js ${replacing ? 'update' : 'install'} keeps its ${restart ? 'restart prompt' : 'success'} when the final scan fails`, async () => {
+      const page = await open(`finalScanFail=1${replacing ? '' : '&desktopOnly=1'}${restart ? '&nodeRestart=1' : ''}`)
+      try {
+        if (replacing) {
+          await stubHealthReport(page, [{ code: 'RUNTIME_NODE', title: 'Node.js', state: 'warn', summary: '版本较旧', details: { installed: true } }])
+          await page.getByTestId('nav-health').click()
+          await page.getByTestId('maintenance-runtime-action-node').click()
+          await page.getByTestId('node-replace-confirm').click()
+        } else await page.getByTestId('home-runtime-node').click()
+        const failure = page.getByTestId('operation-error')
+        if (restart) {
+          await expect(page.getByTestId('runtime-restart-dialog')).toBeVisible()
+          await page.keyboard.press('Escape')
+          await expect(page.getByTestId('restart-reminder')).toBeVisible()
+          if (replacing) await page.getByTestId('nav-home').click()
+          await page.getByTestId('home-scan-error').getByRole('button', { name: '重新检测' }).click()
+        } else {
+          await waitForToast(page, replacing ? 'Node.js 已更新至 v24.0.0，请再次点击工具的「安装」。' : 'Node.js 已安装。')
+          await expect(page.getByTestId('operation-error-detail')).toHaveText('本地探针暂时不可用')
+          await failure.getByRole('button', { name: '重试', exact: true }).click()
+        }
+        await page.waitForFunction(() => window.v2Test.calls.filter((entry) => entry.method === 'scanSystem' && entry.args[0]).length >= 2)
+        await expect(failure).toHaveCount(0)
+        const installs = await page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'installNodeRuntime').map((entry) => entry.args))
+        assert.deepEqual(installs, [replacing ? [{ reason: 'certificate' }] : []])
+        await clean(page)
+      } finally { await page.close() }
+    })
+  }
+}
 
 test('an unreadable Node version still blocks the CLI install where the app cannot install Node (R-G6)', async () => {
   const page = await open('nodeVersionUnknown=1&runtimeExternal=1')

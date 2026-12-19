@@ -39,8 +39,10 @@ const sweepDebounceMs = 1_000
 const activePollMs = 30_000
 /** 多久没动静的会话记录不再回头看。 */
 const activeWindowMs = 10 * 60_000
-/** 会话记录目录还没有（没用过 Codex）、或者盯不上时，隔这么久再试一次。 */
+/** 会话记录目录还没有（没用过 Codex）时，隔这么久再试一次。 */
 const watchRetryMs = 60_000
+// 权限不足、句柄用尽时少打扰系统，恢复后仍能接回目录监听。
+const watchBackoffMs = [watchRetryMs, 5 * 60_000, 15 * 60_000]
 /** 同时记着读到哪的会话记录最多这么多个。 */
 const maxTrackedFiles = 32
 /**
@@ -122,7 +124,7 @@ export interface CodexRolloutWatcherOptions {
   now?: () => number
   log?: (level: 'info' | 'warn', event: string, message: string, detail?: Record<string, unknown>) => void
   /** 测试注入；缺省用 fs.watch 递归盯着目录。onChange 收到的是相对目录的文件路径，拿不到就是 null。 */
-  watch?: (directory: string, onChange: (fileName: string | null) => void, onError: () => void) => { close(): void }
+  watch?: (directory: string, onChange: (fileName: string | null) => void, onError: (error?: unknown) => void) => { close(): void }
   /** 测试注入；缺省 setTimeout / setInterval（unref）。 */
   schedule?: (callback: () => void, delayMs: number) => () => void
 }
@@ -144,7 +146,7 @@ function defaultSchedule(callback: () => void, delayMs: number): () => void {
   return () => clearTimeout(timer)
 }
 
-function defaultWatch(directory: string, onChange: (fileName: string | null) => void, onError: () => void): { close(): void } {
+function defaultWatch(directory: string, onChange: (fileName: string | null) => void, onError: (error?: unknown) => void): { close(): void } {
   const watcher = fs.watch(directory, { recursive: true, persistent: false }, (_event, fileName) => {
     onChange(typeof fileName === 'string' ? fileName : null)
   })
@@ -251,6 +253,7 @@ export function createCodexRolloutWatcher(options: CodexRolloutWatcherOptions) {
   let cancelSweep: (() => void) | null = null
   let cancelPoll: (() => void) | null = null
   let cancelRetry: (() => void) | null = null
+  let watchFailures = 0
   let running: Promise<void> = Promise.resolve()
   let catchingUp: Promise<void> = Promise.resolve()
   let disposed = false
@@ -332,7 +335,10 @@ export function createCodexRolloutWatcher(options: CodexRolloutWatcherOptions) {
       for (const [relative, entry] of tracked) {
         if (at - entry.touchedAt >= 0 && at - entry.touchedAt < activeWindowMs) pending.add(relative)
       }
-      void sweep().then(() => { if (!disposed) poll() })
+      // 活动列表只认识收到过通知的文件。监听不可用时沿用启动补查的上限，找回新会话；
+      // 等本轮目录检查也结束才排下次，慢盘上不能把检查越攒越多。
+      if (!watcher && watchFailures > 0) catchUp()
+      void Promise.all([sweep(), catchingUp]).then(() => { if (!disposed) poll() })
     }, activePollMs)
   }
 
@@ -347,26 +353,46 @@ export function createCodexRolloutWatcher(options: CodexRolloutWatcherOptions) {
     }).catch(() => undefined)
   }
 
-  function retryLater(): void {
+  function retryLater(error: unknown): void {
     if (disposed || cancelRetry) return
+    const code = error instanceof Error && 'code' in error ? error.code : undefined
+    let delay = watchRetryMs
+    if (code === 'ENOENT' || code === 'ENOTDIR') {
+      // 还没用过 Codex，目录不存在。照旧只等一分钟，不扫目录、不报警。
+      watchFailures = 0
+    } else {
+      const index = watchFailures++
+      delay = watchBackoffMs[Math.min(index, watchBackoffMs.length - 1)]
+      if (index < watchBackoffMs.length) {
+        log('warn', 'codex-payload.watch-retry', 'Codex 会话目录监听出错，稍后重试', {
+          code: typeof code === 'string' ? code : 'UNKNOWN', retryInMs: delay,
+        })
+      } else if (index === watchBackoffMs.length) {
+        log('warn', 'codex-payload.watch-degraded', 'Codex 会话目录监听多次失败，改为定时检查并继续尝试恢复监听')
+      }
+    }
     cancelRetry = schedule(() => {
       cancelRetry = null
       begin()
-    }, watchRetryMs)
+    }, delay)
   }
 
   function begin(): void {
-    if (disposed || watcher) return
+    if (disposed || watcher || cancelRetry) return
     try {
-      watcher = watchDirectory(options.sessionsDirectory, queue, () => {
-        watcher?.close()
+      const active = watchDirectory(options.sessionsDirectory, (fileName) => {
+        // 只认系统真正发来的通知。补查发现文件不能说明监听已经恢复。
+        watchFailures = 0
+        queue(fileName)
+      }, (error) => {
+        if (watcher !== active) return
         watcher = null
-        retryLater()
+        active.close()
+        retryLater(error)
       })
-    } catch {
-      // 还没用过 Codex（目录还没有），或者这个目录盯不上：过一会儿再试，不扫目录。
-      watcher = null
-      retryLater()
+      watcher = active
+    } catch (error) {
+      retryLater(error)
       return
     }
     log('info', 'codex-payload.watch-started', '开始看 Codex 的对话记录，对话太大发不出去时帮客户换线路')

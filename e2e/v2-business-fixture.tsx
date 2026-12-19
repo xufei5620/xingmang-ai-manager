@@ -57,6 +57,10 @@ declare global {
     failNextRead: (read: 'profile' | 'subscriptions' | 'toolKeyLimits') => void
     // extensionHold：除卸载以外的扩展改动（开关、更新）挂着，等这里放开才回。
     releaseExtension: () => void
+    mcpLoginHarness: {
+      acknowledge(stopped: boolean | 'error'): void
+      finish(status: 'not_logged_in' | 'o_auth'): void
+    }
     // revokeHold：撤销密钥挂着，等这里放开才回。
     releaseRevoke: () => void
     // 先发后到：下一次读资料按发出去那一刻的资料回，等 release() 才回。
@@ -190,8 +194,20 @@ let codexCatalogReady = false
 let codexCatalogAttempts = 0
 // mcpHealthFail 让第一次连接检测没跑完，验证「这次没检测成」和「重新检测」。
 let mcpHealthAttempts = 0
-// mcpAuth：Codex 那条连接要登录授权；点了「登录授权」就一直等，直到点「取消」（#1099 第 1 条）。
-let finishMcpLogin: (() => void) | null = null
+// 取消回执和登录后的列表分开交回。安装可能一直占着队列，重试时上一份列表也可能还没回来。
+const mcpLogins: ((status: string) => void)[] = []
+let acknowledgeMcpCancel: ((stopped: boolean | 'error') => void) | undefined
+let mcpAuthStatus = 'not_logged_in'
+window.mcpLoginHarness = {
+  acknowledge(stopped) {
+    acknowledgeMcpCancel?.(stopped)
+    acknowledgeMcpCancel = undefined
+  },
+  finish(status) {
+    mcpAuthStatus = status
+    mcpLogins.shift()?.(status)
+  },
+}
 function codexMcpServers(authStatus: string) {
   return [
     {
@@ -531,19 +547,17 @@ const codexRemoteMethods = {
   },
 } satisfies Partial<V2Bridge>
 const mcpAuthMethods = {
-  listMcpServers: async () => codexMcpServers('not_logged_in'),
+  listMcpServers: async () => codexMcpServers(mcpAuthStatus),
   loginMcpServer: async (name: string) => {
     record('mcp-login', name)
-    await new Promise<void>((resolve) => {
-      finishMcpLogin = resolve
-    })
-    return codexMcpServers('not_logged_in')
+    const status = await new Promise<string>((resolve) => { mcpLogins.push(resolve) })
+    return codexMcpServers(status)
   },
   cancelMcpLogin: async (name: string) => {
     record('mcp-cancel-login', name)
-    // 主进程停掉登录命令、再读一遍列表要一会儿：留出「正在停止」看得见的那一下。
-    setTimeout(() => finishMcpLogin?.(), 400)
-    return true
+    const stopped = await new Promise<boolean | 'error'>((resolve) => { acknowledgeMcpCancel = resolve })
+    if (stopped === 'error') throw new Error('停止授权失败，请重试')
+    return stopped
   },
 } satisfies Partial<V2Bridge>
 // customMarket：Codex 下有一个客户自己加的插件市场，用来看「移除市场」先问一句（D67）。

@@ -317,6 +317,7 @@ describe('main process quit cleanup', () => {
       ipc: ['unregisterIpcHandlers()'],
       'codex-remote': ['unsubscribeRemoteFeatureFollowers()', 'codexRemote.dispose()'],
       'business-services': [
+        'systemService.antigravity?.dispose()',
         'accountRestoreRetry.dispose()',
         'business.chatService.dispose()',
         'business.imageService.cancelAll()',

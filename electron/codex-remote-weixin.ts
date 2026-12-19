@@ -219,18 +219,25 @@ export function createWeixinRemoteChannel(dependencies: RemoteChannelDependencie
     }
   }
 
-  async function loadCredential(): Promise<WeixinCredential | null> {
-    credential = decodeWeixinCredential(await dependencies.readCredential())
-    return credential
+  async function loadCredential(signal: AbortSignal): Promise<WeixinCredential | null> {
+    const active = decodeWeixinCredential(await dependencies.readCredential())
+    if (signal.aborted) return null
+    credential = active
+    return active
   }
 
-  async function sendOnce(active: WeixinCredential, peer: RemotePeer, text: string, contextToken: string | null): Promise<void> {
-    const signal = new AbortController().signal
+  async function sendOnce(
+    active: WeixinCredential,
+    peer: RemotePeer,
+    text: string,
+    contextToken: string | null,
+    signal: AbortSignal,
+  ): Promise<void> {
     try {
       await sendWeixinText(context(signal, active.origin), active.token, peer.userId, text, contextToken)
     } catch (error) {
       // 对方很久没说话，context_token 过期了：去掉它再发一次，腾讯插件也是不带它照发。
-      if (error instanceof WeixinIlinkError && error.reason === 'stale-context' && contextToken) {
+      if (!signal.aborted && error instanceof WeixinIlinkError && error.reason === 'stale-context' && contextToken) {
         await sendWeixinText(context(signal, active.origin), active.token, peer.userId, text, null)
         return
       }
@@ -244,33 +251,49 @@ export function createWeixinRemoteChannel(dependencies: RemoteChannelDependencie
 
     async start(nextHandlers) {
       if (controller) return
+      if (pendingSends.signal.aborted) pendingSends = new AbortController()
       handlers = nextHandlers
       lastStatus = null
-      const active = await loadCredential()
+      // 先登记这一轮。读登录信息时关掉渠道，迟到的结果不得重启轮询。
+      const current = new AbortController()
+      controller = current
+      let active: WeixinCredential | null
+      try {
+        active = await loadCredential(current.signal)
+      } catch (error) {
+        if (current.signal.aborted) return
+        controller = null
+        throw error
+      }
+      if (current.signal.aborted) return
       if (!active) {
+        controller = null
         report({ state: 'needs-login', message: '尚未使用微信扫码登录' })
         return
       }
-      const current = new AbortController()
-      controller = current
       report({ state: 'connecting' })
       loop = run(active, current.signal).finally(() => {
-        if (controller === current) controller = null
-        loop = null
+        if (controller === current) {
+          controller = null
+          loop = null
+        }
       })
     },
 
     async stop() {
       const current = controller
       const running = loop
+      const active = credential
       controller = null
+      loop = null
+      credential = null
+      // 尚未开始轮询或轮询已经结束时，仍可能有独立发送在等网络。
+      pendingSends.abort()
       if (!current) return
       current.abort()
       await running?.catch(() => undefined)
-      const active = credential
-      if (active) {
-        const farewell = new AbortController()
-        await notifyWeixinLifecycle(context(farewell.signal, active.origin), active.token, 'stop').catch((error: unknown) => {
+      if (running && active) {
+        await notifyWeixinLifecycle({ fetch: dependencies.fetch, origin: active.origin, botAgent: options.botAgent }, active.token, 'stop').catch((error: unknown) => {
           dependencies.log('warn', 'weixin-notify-stop-failed', { reason: failureReason(error) })
         })
       }
@@ -278,7 +301,9 @@ export function createWeixinRemoteChannel(dependencies: RemoteChannelDependencie
 
     async fetchImage(ref: string, maxBytes: number): Promise<RemoteImageFetchResult> {
       const decoded = decodeWeixinImageRef(ref)
-      const result = decoded ? await downloadWeixinImage(dependencies.fetch, decoded, maxBytes) : { ok: false as const, reason: 'failed' as const, failure: 'bad-ref' }
+      const result = decoded
+        ? await downloadWeixinImage(dependencies.fetch, decoded, maxBytes, controller?.signal ?? pendingSends.signal)
+        : { ok: false as const, reason: 'failed' as const, failure: 'bad-ref' }
       if (result.ok) return { ok: true, bytes: result.bytes }
       dependencies.log('warn', 'weixin-image-fetch-failed', { reason: result.reason, ...('failure' in result && result.failure ? { failure: result.failure } : {}) })
       return { ok: false, reason: result.reason }
@@ -290,19 +315,25 @@ export function createWeixinRemoteChannel(dependencies: RemoteChannelDependencie
     },
 
     async send(peer: RemotePeer, message: RemoteOutbound, replyContext?: string) {
-      const cancelled = pendingSends.signal
-      const active = credential ?? await loadCredential()
+      const cancelled = controller ? AbortSignal.any([controller.signal, pendingSends.signal]) : pendingSends.signal
+      if (cancelled.aborted) throw new Error('微信遥控已关闭，这条消息不再发送')
+      const active = credential ?? await loadCredential(cancelled)
+      if (cancelled.aborted) throw new Error('微信遥控已关闭，这条消息不再发送')
       if (!active) throw new Error('尚未使用微信扫码登录')
       if (peer.channel !== 'weixin') throw new Error('该联系人不属于微信渠道')
       // 底座只往绑定的人发；这里再挡一道，令牌只给扫码的那个人发消息。
       if (active.ownerUserId && peer.userId !== active.ownerUserId) throw new Error('仅可发送给扫码登录的微信账号')
       const contextToken = replyContext ?? null
       try {
-        await sendOnce(active, peer, message.text, contextToken)
+        await sendOnce(active, peer, message.text, contextToken, cancelled)
       } catch (error) {
         if (error instanceof WeixinIlinkError && (error.reason === 'session-expired' || error.reason === 'refused')) {
           report({ state: 'needs-login', message: '微信登录已失效，请在电脑端重新扫码' })
           throw error
+        }
+        if (cancelled.aborted) {
+          dependencies.log('info', 'weixin-send-cancelled')
+          throw new Error('微信遥控已关闭，这条消息不再发送')
         }
         if (!isTransientSendFailure(error)) throw error
         await sleep(sendRetryDelayMs, cancelled)
@@ -311,7 +342,7 @@ export function createWeixinRemoteChannel(dependencies: RemoteChannelDependencie
           dependencies.log('info', 'weixin-send-cancelled')
           throw error
         }
-        await sendOnce(active, peer, message.text, contextToken)
+        await sendOnce(active, peer, message.text, contextToken, cancelled)
       }
     },
   }
