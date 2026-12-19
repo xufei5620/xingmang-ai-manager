@@ -32,11 +32,14 @@ const toastBaseMs = 2400;
 const toastBaseCharacters = 12;
 const toastPerCharacterMs = 200;
 const toastMaxMs = 10000;
+function requiresManualDismissal(tone: Tone, withAction: boolean): boolean {
+  return tone === 'warn' || tone === 'bad' || withAction;
+}
 // Warnings and errors usually tell the user what to do next, so they stay until
 // dismissed (null) instead of racing the reader. So does a toast with a button:
 // the reading time leaves nothing over for reaching the button.
 export function toastDurationMs(text: string, tone: Tone = 'neutral', withAction = false): number | null {
-  if (tone === 'warn' || tone === 'bad' || withAction) return null;
+  if (requiresManualDismissal(tone, withAction)) return null;
   const characters = Array.from(text.replace(/\s+/g, '')).length;
   return Math.min(toastMaxMs, toastBaseMs + Math.max(0, characters - toastBaseCharacters) * toastPerCharacterMs);
 }
@@ -66,7 +69,7 @@ export function ToastProvider({ children, testId }: BaseProps & { children: Reac
     if (!element) return;
     if (typeof element.showPopover !== 'function' || typeof element.hidePopover !== 'function') return;
     const newestId = items.length > 0 ? items[items.length - 1].id : null;
-    const added = newestId !== null && newestId !== latestIdRef.current;
+    const added = newestId !== null && (latestIdRef.current === null || newestId > latestIdRef.current);
     latestIdRef.current = newestId;
     if (items.length > 0) {
       element.setAttribute('popover', 'manual');
@@ -86,12 +89,19 @@ export function ToastProvider({ children, testId }: BaseProps & { children: Reac
     const element = hostRef.current;
     if (element && typeof element.hidePopover === 'function' && element.matches(':popover-open')) element.hidePopover();
   }, []);
+  // 右下角的按钮不能在按下和松开之间被到期的短提示挪走。只分组显示，去重和淘汰仍按到达顺序。
+  const temporary: ToastItem[] = [];
+  const persistent: ToastItem[] = [];
+  for (const item of items) {
+    if (requiresManualDismissal(item.tone, Boolean(item.action))) persistent.push(item);
+    else temporary.push(item);
+  }
   const content = (
     <ToastContext.Provider value={{ show }}>
       {children}
       <div ref={hostRef} className="xm-toasts" data-testid={testId} aria-live="polite" aria-atomic="false">
         <AnimatePresence initial={false} onExitComplete={hidePopoverIfEmpty}>
-          {items.map(item => (
+          {temporary.concat(persistent).map(item => (
             <TimedToast
               key={item.id}
               id={item.id}
