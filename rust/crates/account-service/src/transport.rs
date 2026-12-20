@@ -1,6 +1,6 @@
 //! Fixed operations only. None of the destinations, paths or headers come
 //! from a project, a CLI configuration or a server-supplied URL.
-use super::{Bearer, Legal, provision::Op, reports::ReportKind};
+use super::{Bearer, Legal, provision::Op, recovery::Operation, reports::ReportKind};
 use std::borrow::Cow;
 use xingmang_account_core::{Failure, Realm};
 use xingmang_route_policy::Line;
@@ -35,7 +35,11 @@ pub(super) enum Call<'a> {
     Status,
     Mail(&'a str),
     Register(Body),
+    Recovery(Operation<'a>),
     Tool(&'a Bearer, Op),
+    Keys(&'a Bearer, crate::keys::Operation),
+    Personal(&'a Bearer, crate::personal::Operation<'a>),
+    GroupModels(&'a Bearer, &'a str),
     /// API key for the model directory only. Never substitute an account login.
     Models(Realm, &'a str),
 }
@@ -52,7 +56,13 @@ impl Call<'_> {
             return Err(Failure::WrongRealm);
         }
         Ok(Cow::Borrowed(match (realm, self) {
+            (_, Self::Keys(auth, op)) => return op.path(realm, auth.account),
+            (_, Self::Personal(auth, op)) => return op.path(realm, auth.account),
             (_, Self::Tool(_, op)) => return op.path(realm),
+            (Xingmang, Self::GroupModels(auth, _)) if auth.account.realm() == realm => {
+                "/api/user/models"
+            }
+            (_, Self::GroupModels(..)) => return Err(Failure::WrongRealm),
             (_, Self::Models(owner, _)) if *owner == realm => "/v1/models",
             (_, Self::Models(..)) => return Err(Failure::WrongRealm),
             (_, Self::Report(_, kind)) => kind.path(realm)?,
@@ -63,6 +73,7 @@ impl Call<'_> {
             (Xingmang, Self::Status) => "/api/status",
             (Xingmang, Self::Mail(_)) => "/api/verification",
             (Xingmang, Self::Register(_)) => "/api/user/register",
+            (Xingmang, Self::Recovery(op)) => op.path()?,
             (Xingmang, Self::Legal(Legal::Terms)) => "/api/user-agreement",
             (Xingmang, Self::Legal(Legal::Privacy)) => "/api/privacy-policy",
             (Legacy, Self::Login(_)) => "/api/v1/auth/login",
@@ -72,8 +83,10 @@ impl Call<'_> {
     }
 
     pub(super) fn limit(&self) -> usize {
-        if matches!(self, Self::Logout(_)) {
+        if matches!(self, Self::Logout(_) | Self::Recovery(_)) {
             16 * 1024
+        } else if matches!(self, Self::Personal(..)) {
+            128 * 1024
         } else {
             512 * 1024
         }
@@ -85,6 +98,17 @@ impl Call<'_> {
             return Err(Failure::WrongRealm);
         }
         match self {
+            Self::Recovery(op) => op.validate(),
+            Self::Personal(auth, _)
+                if auth.expires_at_ms.is_some_and(|end| end <= crate::now()) =>
+            {
+                Err(Failure::SessionLost)
+            }
+            Self::GroupModels(_, group)
+                if group.trim() != *group || !crate::provision::decode::label(group, 128) =>
+            {
+                Err(Failure::InvalidIdentifier)
+            }
             Self::Login(b) | Self::Verify(b) | Self::Register(b)
                 if b.is_empty() || b.len() > 64 * 1024 =>
             {
@@ -101,7 +125,13 @@ impl Call<'_> {
             {
                 Err(Failure::InvalidIdentifier)
             }
-            Self::User(v) | Self::Logout(v) | Self::Report(v, _) | Self::Tool(v, _)
+            Self::User(v)
+            | Self::Logout(v)
+            | Self::Report(v, _)
+            | Self::Tool(v, _)
+            | Self::GroupModels(v, _)
+            | Self::Personal(v, _)
+            | Self::Keys(v, _)
                 if v.token.is_empty()
                     || v.token.len() > 8192
                     || !v.token.bytes().all(|b| b.is_ascii_graphic()) =>
@@ -119,6 +149,22 @@ pub(super) struct Response {
 }
 
 pub(super) trait Exchange: Send + Sync {
+    fn practice_keys(&self) -> bool {
+        false
+    }
+    #[cfg(any(feature = "sample", test))]
+    fn chat_example(&self) -> bool {
+        false
+    }
+    fn chat(
+        &self,
+        _route: Route,
+        _key: &str,
+        _body: Body,
+        _flow: &mut crate::chat::Flow<'_>,
+    ) -> Result<(), Failure> {
+        Err(Failure::Offline)
+    }
     fn online(&self) -> bool {
         false
     }
@@ -156,9 +202,13 @@ mod tls {
         let mut url =
             Url::parse(&format!("https://{}{path}", route.host())).map_err(|_| Failure::Network)?;
         let pairs = match call {
-            Call::Mail(email) => vec![("email", (*email).to_owned())],
+            Call::Mail(email) | Call::Recovery(Operation::Mail(email)) => {
+                vec![("email", (*email).to_owned())]
+            }
             Call::Report(_, kind) => kind.pairs(),
+            Call::GroupModels(_, group) => vec![("group", (*group).to_owned())],
             Call::Tool(_, op) => op.query(route.realm),
+            Call::Keys(_, op) => op.query(),
             _ => Vec::new(),
         };
         if !pairs.is_empty() {
@@ -234,6 +284,15 @@ mod tls {
     }
 
     impl Exchange for Https {
+        fn chat(
+            &self,
+            route: Route,
+            key: &str,
+            body: Body,
+            flow: &mut crate::chat::Flow<'_>,
+        ) -> Result<(), Failure> {
+            crate::chat::execute(route, key, body, flow)
+        }
         fn online(&self) -> bool {
             true
         }
@@ -265,11 +324,16 @@ mod tls {
                 .map_err(network)?;
             let method = match &call {
                 Call::Tool(_, op) => op.method(route.realm),
+                Call::Keys(_, op) => op.method(),
+                Call::Personal(_, op) => op.method(),
+                Call::Recovery(Operation::Change(..)) => reqwest::Method::PUT,
                 Call::User(_)
                 | Call::Legal(_)
                 | Call::Mail(_)
+                | Call::Recovery(Operation::Mail(_))
                 | Call::Status
                 | Call::Report(..)
+                | Call::GroupModels(..)
                 | Call::Models(..) => reqwest::Method::GET,
                 _ => reqwest::Method::POST,
             };
@@ -281,6 +345,10 @@ mod tls {
                 Call::User(auth)
                 | Call::Logout(auth)
                 | Call::Report(auth, _)
+                | Call::GroupModels(auth, _)
+                | Call::Recovery(Operation::Proof(auth, _) | Operation::Change(auth, ..))
+                | Call::Keys(auth, _)
+                | Call::Personal(auth, _)
                 | Call::Tool(auth, _) => {
                     if route.realm == Realm::Xingmang {
                         request =
@@ -298,9 +366,22 @@ mod tls {
                 h.set_sensitive(true);
                 request = request.header(AUTHORIZATION, h);
             }
+            if let Call::Recovery(Operation::Change(_, _, proof)) = &call {
+                let mut proof = HeaderValue::from_bytes(proof.as_bytes())
+                    .map_err(|_| Failure::InvalidIdentifier)?;
+                proof.set_sensitive(true);
+                request = request.header("X-Security-Proof", proof);
+            }
             let upload = match call {
                 Call::Login(body) | Call::Verify(body) | Call::Register(body) => Some(body),
+                Call::Recovery(
+                    Operation::Reset(body)
+                    | Operation::Proof(_, body)
+                    | Operation::Change(_, body, _),
+                ) => Some(body),
                 Call::Tool(_, op) => op.body(),
+                Call::Keys(_, op) => op.body(),
+                Call::Personal(_, op) => op.body(),
                 _ => None,
             };
             if let Some(body) = upload {
@@ -321,6 +402,41 @@ mod tls {
             let status = response.status().as_u16();
             let body = bounded(response, limit, deadline)?;
             Ok(Response { status, body })
+        }
+    }
+
+    #[test]
+    fn chat_group_query_is_one_value_and_never_follows_a_login_across_sites() {
+        let login = |realm| Bearer {
+            account: crate::AccountId::new(realm, 71).unwrap(),
+            token: Zeroizing::new("synthetic-login".to_owned()),
+            expires_at_ms: None,
+        };
+        let current = login(Realm::Xingmang);
+        let legacy = login(Realm::Legacy);
+        let group = "图片模型 + &other=changed#fragment";
+        for line in [Line::Primary, Line::Direct] {
+            let route = Route {
+                realm: Realm::Xingmang,
+                line,
+            };
+            let call = Call::GroupModels(&current, group);
+            let url = destination(route, &call).unwrap();
+            assert_eq!(url.host_str(), Some(route.host()));
+            assert_eq!(url.path(), "/api/user/models");
+            assert_eq!(
+                url.query_pairs().collect::<Vec<_>>(),
+                [("group".into(), group.into())]
+            );
+            assert!(url.fragment().is_none());
+            assert!(destination(route, &Call::GroupModels(&legacy, group)).is_err());
+            assert!(destination(route, &Call::GroupModels(&current, "bad\nname")).is_err());
+            let old = Route {
+                realm: Realm::Legacy,
+                line,
+            };
+            assert!(destination(old, &call).is_err());
+            assert!(destination(old, &Call::GroupModels(&legacy, group)).is_err());
         }
     }
 

@@ -5,13 +5,16 @@
 
 #![forbid(unsafe_code)]
 
+pub mod asset_library;
 mod backup;
 pub mod drafts;
 mod local;
 pub mod profile_tx;
+pub mod project_center;
 pub mod project_write;
 mod projects;
 pub mod tools;
+pub mod workspace_state;
 
 pub use projects::{
     MAX_DIRECTORY_ENTRIES, ProjectEntry, ProjectKind, ProjectListing, list_projects,
@@ -35,6 +38,7 @@ pub enum StorageError {
     WrongExtension,
     ImageExtension,
     TranscriptExtension,
+    TextExtension,
     Empty,
     TooLarge(usize),
     AlreadyExists,
@@ -50,6 +54,7 @@ impl fmt::Display for StorageError {
             Self::InvalidPath => write!(f, "请选择本地文件或文件夹，路径中不能有链接或重定向。"),
             Self::WrongExtension => write!(f, "请另存为 .xmcanvas 文件，原工程只能导入。"),
             Self::TranscriptExtension => write!(f, "请选择新的 .md 文件名。"),
+            Self::TextExtension => write!(f, "请选择新的 .txt 文件名。"),
             Self::ImageExtension => write!(f, "扩展名与实际图片格式不符。"),
             Self::DraftCapacity => write!(f, "本地恢复草稿已满，请先清理不再需要的草稿。"),
             Self::Empty => write!(f, "文件内容为空。"),
@@ -93,6 +98,13 @@ pub fn read(path: &Path) -> Result<Vec<u8>> {
 /// Legacy imports may request a larger bound, up to 96 MiB. No save uses this limit.
 pub fn read_limited(path: &Path, limit: usize) -> Result<Vec<u8>> {
     local::contents(&local::open(path, false)?, limit.min(IMPORT_MAX_BYTES))
+}
+
+/// Read up to the requested number of bytes (at most 96 MiB). The flag is
+/// true only for a complete file, including an exact fit. Decoding a possibly
+/// incomplete final character is the caller's responsibility.
+pub fn read_prefix(path: &Path, limit: usize) -> Result<(Vec<u8>, bool)> {
+    local::prefix(path, limit.min(IMPORT_MAX_BYTES))
 }
 
 fn append(path: &Path, suffix: &str) -> PathBuf {
@@ -154,6 +166,15 @@ fn compare(path: &Path, expected: &[u8]) -> Result<()> {
 /// Only a picture validated by the media library can be exported. Its
 /// original bytes, MIME type and file suffix always describe the same format.
 pub fn create_picture(path: &Path, picture: &xingmang_media::Picture) -> Result<()> {
+    create_picture_checked(path, picture, || true)
+}
+
+/// Recheck the authenticated selection immediately before publishing a new image.
+pub fn create_picture_checked(
+    path: &Path,
+    picture: &xingmang_media::Picture,
+    current: impl FnOnce() -> bool,
+) -> Result<()> {
     let ext = picture.extension();
     if !path.extension().is_some_and(|s| {
         s.eq_ignore_ascii_case(ext) || (ext == "jpg" && s.eq_ignore_ascii_case("jpeg"))
@@ -161,7 +182,7 @@ pub fn create_picture(path: &Path, picture: &xingmang_media::Picture) -> Result<
         return Err(StorageError::ImageExtension);
     }
     local::parent(path)?;
-    create(path, picture.original())
+    create_checked(path, picture.original(), current)
 }
 
 /// A conversation export can only create a new Markdown file. It can never
@@ -176,13 +197,32 @@ pub fn create_markdown_checked(
     content: &str,
     current: impl FnOnce() -> bool,
 ) -> Result<()> {
-    const LIMIT: usize = 16 * 1024 * 1024;
     if !path
         .extension()
         .is_some_and(|s| s.eq_ignore_ascii_case("md"))
     {
         return Err(StorageError::TranscriptExtension);
     }
+    create_transcript(path, content, current)
+}
+
+/// Export plain text to a new user-selected file in the current session.
+pub fn create_text_checked(
+    path: &Path,
+    content: &str,
+    current: impl FnOnce() -> bool,
+) -> Result<()> {
+    if !path
+        .extension()
+        .is_some_and(|s| s.eq_ignore_ascii_case("txt"))
+    {
+        return Err(StorageError::TextExtension);
+    }
+    create_transcript(path, content, current)
+}
+
+fn create_transcript(path: &Path, content: &str, current: impl FnOnce() -> bool) -> Result<()> {
+    const LIMIT: usize = 16 * 1024 * 1024;
     if content.is_empty() {
         return Err(StorageError::Empty);
     }
@@ -242,4 +282,33 @@ pub fn save(path: &Path, bytes: &[u8], expected: Option<&[u8]>) -> Result<()> {
     compare(path, previous)?;
     install(next, path, true)?;
     Ok(())
+}
+
+#[test]
+fn plain_text_export_rechecks_the_session_and_never_replaces_a_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("history.TXT");
+    assert!(matches!(
+        create_text_checked(&file.with_extension("md"), "聊天", || true),
+        Err(StorageError::TextExtension)
+    ));
+    assert!(matches!(
+        create_text_checked(&file, "", || true),
+        Err(StorageError::Empty)
+    ));
+    assert!(matches!(
+        create_text_checked(&file, &"a".repeat(16 * 1024 * 1024 + 1), || true),
+        Err(StorageError::TooLarge(_))
+    ));
+    assert!(matches!(
+        create_text_checked(&file, "聊天", || false),
+        Err(StorageError::Conflict)
+    ));
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    create_text_checked(&file, "你好", || true).unwrap();
+    assert!(matches!(
+        create_text_checked(&file, "修改", || true),
+        Err(StorageError::AlreadyExists)
+    ));
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "你好");
 }

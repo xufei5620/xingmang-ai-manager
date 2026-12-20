@@ -1,3 +1,4 @@
+use super::theme::{ButtonKind, Tone, ToolsTheme};
 use super::*;
 
 const STEP_LABELS: [&str; 3] = ["步骤 1", "步骤 2", "步骤 3"];
@@ -105,43 +106,37 @@ struct Guide {
     after: &'static str,
 }
 
-fn render(tool: Tool, bundle: Option<(&'static str, bool)>) -> Option<Div> {
-    let guide = guide_for(Os::current(), tool, bundle)?;
+fn render(guide: Guide, theme: ToolsTheme) -> Div {
     let tone = match guide.tone {
-        GuideTone::Neutral => GREY,
-        GuideTone::Verified => MINT,
-        GuideTone::Caution => GOLD,
+        GuideTone::Neutral => Tone::Neutral,
+        GuideTone::Verified => Tone::Ok,
+        GuideTone::Caution => Tone::Warn,
     };
-    let header = wrap_row(8.0)
+    let header = ToolsTheme::wrap_row(8.0)
         .w_full()
         .min_w_0()
         .justify_between()
-        .child(heading(guide.title))
-        .child(badge(guide.tag, tone));
+        .child(theme.title(guide.title))
+        .child(theme.badge(guide.tag, tone));
     let steps = stack().w_full().min_w_0().gap(px(4.0)).children(
         guide.steps.iter().copied().enumerate().map(|(idx, step)| {
             let label = STEP_LABELS.get(idx).copied().unwrap_or("步骤");
-            wrap_row(6.0)
+            ToolsTheme::wrap_row(6.0)
                 .w_full()
                 .min_w_0()
-                .child(badge(label, GREY))
-                .child(small(step))
+                .child(theme.badge(label, Tone::Neutral))
+                .child(theme.note(step))
         }),
     );
-    Some(
-        stack()
-            .w_full()
-            .min_w_0()
-            .gap(px(6.0))
-            .child(header)
-            .child(small(guide.lead))
-            .child(steps)
-            .child(small(guide.after)),
-    )
-}
 
-fn wrap_row(space: f32) -> Div {
-    row().flex_wrap().items_center().gap(px(space))
+    stack()
+        .w_full()
+        .min_w_0()
+        .gap(px(6.0))
+        .child(header)
+        .child(theme.note(guide.lead))
+        .child(steps)
+        .child(theme.note(guide.after))
 }
 
 fn guide_for(os: Os, tool: Tool, bundle: Option<(&'static str, bool)>) -> Option<Guide> {
@@ -280,7 +275,7 @@ fn mac_codex_guide(bundle: Option<(&'static str, bool)>) -> Guide {
 }
 
 impl Desk {
-    pub(super) fn uninstall_help(&self, cx: &Context<Self>) -> Option<Div> {
+    pub(super) fn uninstall_help(&self, theme: ToolsTheme, cx: &Context<Self>) -> Option<Div> {
         let m = &self.manager;
         let bundle = match &m.installed_desktop {
             Some((tool, inventory::Installed::Bundle(info))) if *tool == m.tool => {
@@ -289,7 +284,7 @@ impl Desk {
             _ => None,
         };
         let guide = guide_for(Os::current(), m.tool, bundle)?;
-        let toggle = interactive(
+        let toggle = theme.control(
             "desktop-removal-info",
             |s, _, c| {
                 let m = &mut s.manager;
@@ -298,22 +293,21 @@ impl Desk {
                     c.notify();
                 }
             },
+            None,
+            if m.guide {
+                "收起卸载指引"
+            } else {
+                guide.title
+            },
+            ButtonKind::Link,
             cx,
-        )
-        .h(px(27.))
-        .text_size(px(13.))
-        .text_color(rgb(BLUE))
-        .child(if m.guide {
-            "收起卸载指引"
-        } else {
-            guide.title
-        });
+        );
         Some(
             stack()
                 .gap(px(8.))
-                .child(rule())
+                .child(theme.divider())
                 .child(row().child(toggle))
-                .when(m.guide, |d| d.children(render(m.tool, bundle))),
+                .when(m.guide, |d| d.child(render(guide, theme))),
         )
     }
 }

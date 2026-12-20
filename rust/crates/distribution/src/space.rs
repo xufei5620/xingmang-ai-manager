@@ -43,42 +43,9 @@ fn enough(bytes: u64, spec: &Spec) -> Result<()> {
     }
 }
 
-#[cfg(windows)]
-#[allow(unsafe_code)]
-fn available(root: &Path) -> Result<u64> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
-    xingmang_storage::tools::check_directory(root)?;
-    let path: Vec<u16> = root.as_os_str().encode_wide().chain([0]).collect();
-    let mut free = 0;
-    // SAFETY: the input is a live, NUL-terminated wide path. Only the
-    // caller-specific writable byte count is requested. Other outputs are optional.
-    let ok = unsafe {
-        GetDiskFreeSpaceExW(
-            path.as_ptr(),
-            &mut free,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-        )
-    };
-    if ok == 0 { Err(UNKNOWN) } else { Ok(free) }
-}
-
-#[cfg(unix)]
 fn available(root: &Path) -> Result<u64> {
     xingmang_storage::tools::check_directory(root)?;
-    let fs = rustix::fs::statvfs(root).map_err(|_| UNKNOWN)?;
-    let size = if fs.f_frsize == 0 {
-        fs.f_bsize
-    } else {
-        fs.f_frsize
-    };
-    fs.f_bavail.checked_mul(size).ok_or(UNKNOWN)
-}
-
-#[cfg(not(any(windows, unix)))]
-fn available(_: &Path) -> Result<u64> {
-    Err(UNKNOWN)
+    xingmang_volume::available(root).map_err(|_| UNKNOWN)
 }
 
 #[cfg(test)]

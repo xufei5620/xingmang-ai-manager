@@ -1,4 +1,5 @@
 use super::policy::npm_cli;
+use super::runtime::{Action, Completion, Local, Preparation, Purpose, Step, Workflow};
 use super::transaction::{Advance, Transaction};
 use super::*;
 use xingmang_tool_planner::{StepKind, plan};
@@ -19,8 +20,13 @@ impl Job {
         Notice::Run(self.token, phase)
     }
 
-    fn preparing(&self, node: Node) -> bool {
-        self.needs_node && !node.ready() && matches!(self.operation, Operation::Install { .. })
+    fn needs_preparation(&self) -> bool {
+        // Keep the original tool until its replacement can actually start.
+        self.needs_node
+            && matches!(
+                self.operation,
+                Operation::Install { .. } | Operation::Uninstall { reinstall: true }
+            )
     }
 
     fn cli(&self) -> bool {
@@ -37,23 +43,32 @@ impl Job {
 
     // 先来的冲突任务即使还在排队也有优先权。桌面打开只等同工具；
     // agy 安装不占 npm 或系统安装器，但它的打开也要等运行环境。
-    fn conflicts(&self, other: &Self, node: Node) -> bool {
+    fn conflicts(&self, other: &Self, prepare: bool) -> bool {
         if self.tool == other.tool {
             return true;
         }
         let uses_runtime =
             |job: &Job| job.cli() && !(job.tool == Tool::AntigravityCli && job.changes());
-        (self.preparing(node) && (uses_runtime(other) || other.uses_setup()))
-            || (other.preparing(node) && (uses_runtime(self) || self.uses_setup()))
+        (prepare && self.needs_preparation() && (uses_runtime(other) || other.uses_setup()))
+            || (prepare && other.needs_preparation() && (uses_runtime(self) || self.uses_setup()))
             || (self.uses_setup() && other.uses_setup())
             || (npm_cli(self.tool) && npm_cli(other.tool) && self.changes() && other.changes())
     }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum RuntimeState {
+    Normal,
+    Refresh,
+    RetryNextBatch,
+    RestartPending,
 }
 
 pub struct Queue {
     platform: Platform,
     arch: String,
     node: Node,
+    runtime: RuntimeState,
     last_id: u64,
     jobs: Vec<Job>,
 }
@@ -64,9 +79,28 @@ impl Queue {
             platform,
             arch: arch.to_owned(),
             node,
+            runtime: RuntimeState::Normal,
             last_id: 0,
             jobs: Vec::new(),
         }
+    }
+
+    /// Use a trusted probe to include optional managed refresh in the same
+    /// queue claim as missing Node. Ordinary launches can use the old copy.
+    pub fn with_runtime(platform: Platform, arch: &str, local: Local<'_>) -> Self {
+        let mut queue = Self::new(platform, arch, local.node());
+        if local.action(platform, Purpose::InstallTool) == Ok(Action::RefreshIfPossible) {
+            queue.runtime = RuntimeState::Refresh;
+        }
+        queue
+    }
+
+    pub fn busy(&self) -> bool {
+        !self.jobs.is_empty()
+    }
+
+    pub(crate) fn platform(&self) -> Platform {
+        self.platform
     }
 
     pub fn submit(
@@ -127,8 +161,6 @@ impl Queue {
                 return Err(Block::ConflictingInstall);
             }
         }
-        self.last_id += 1;
-        let id = JobId(self.last_id);
         let native_launch = matches!(operation, Operation::Launch { native: true })
             && matches!(tool, Tool::Claude | Tool::Codex);
         let isolated = matches!(
@@ -138,6 +170,24 @@ impl Queue {
                 ..
             }
         );
+        let needs_node = npm && !native_launch && !isolated;
+        // A 3010 ends this batch. Only a new, post-restart probe may
+        // establish readiness. Never start another MSI while waiting.
+        if self.runtime == RuntimeState::RestartPending
+            && needs_node
+            && !matches!(operation, Operation::Uninstall { reinstall: false })
+        {
+            return Err(Block::NodeRequired);
+        }
+        // All tools already waiting share the copy we just rechecked. Try
+        // the optional refresh again only after that batch has drained.
+        if self.runtime == RuntimeState::RetryNextBatch
+            && !self.jobs.iter().any(Job::needs_preparation)
+        {
+            self.runtime = RuntimeState::Refresh;
+        }
+        self.last_id += 1;
+        let id = JobId(self.last_id);
         self.jobs.push(Job {
             token: Token {
                 job: id,
@@ -145,7 +195,7 @@ impl Queue {
             },
             tool,
             operation,
-            needs_node: npm && !native_launch && !isolated,
+            needs_node,
             phase: Phase::Queued,
             transaction: Transaction::default(),
         });
@@ -172,10 +222,11 @@ impl Queue {
 
     /// 每次返回一条可执行指令或一次终态。返回 None 时等状态变化再调。
     pub fn dispatch(&mut self, mut policy: impl FnMut(Tool) -> Policy) -> Option<Notice> {
+        let prepare = !self.node.ready() || self.runtime == RuntimeState::Refresh;
         for (index, job) in self.jobs.iter().enumerate() {
             if job.phase != Phase::Queued
                 || self.jobs.iter().enumerate().any(|(i, other)| {
-                    (i < index || other.phase != Phase::Queued) && job.conflicts(other, self.node)
+                    (i < index || other.phase != Phase::Queued) && job.conflicts(other, prepare)
                 })
             {
                 continue;
@@ -186,7 +237,7 @@ impl Queue {
                 Ok(()) => {}
             }
             let phase = match job.operation {
-                Operation::Install { .. } if job.preparing(self.node) => Phase::PrepareNode,
+                _ if prepare && job.needs_preparation() => Phase::PrepareNode,
                 Operation::Install { .. } => Phase::Resolve,
                 Operation::Uninstall { .. } => Phase::Uninstall,
                 Operation::Launch { .. } if job.needs_node && !self.node.ready() => {
@@ -219,21 +270,74 @@ impl Queue {
         let reason = match result {
             Ok(node) if node.ready() => {
                 self.node = node;
+                self.runtime = RuntimeState::Normal;
                 self.jobs[index].phase = Phase::Queued;
                 return Ok(Vec::new());
             }
             Ok(_) => Failure::NodeUnusable,
             Err(reason) => reason,
         };
-        let mut notices = Vec::new();
+        // An earlier successful snapshot cannot outlive a failed recheck.
+        self.node = Node::default();
+        Ok(self
+            .drain_preparing()
+            .into_iter()
+            .map(|id| Notice::Finished(id, Outcome::NodeFailed(reason)))
+            .collect())
+    }
+
+    fn drain_preparing(&mut self) -> Vec<JobId> {
+        let mut waiting = Vec::new();
         self.jobs.retain(|job| {
-            if job.preparing(self.node) {
-                notices.push(Notice::Finished(job.token.job, Outcome::NodeFailed(reason)));
+            if job.needs_preparation() {
+                waiting.push(job.token.job);
                 return false;
             }
             true
         });
-        Ok(notices)
+        waiting
+    }
+
+    /// Accept only a finished CLI preparation for this platform and token.
+    /// Standalone updates, intermediate probes and delayed reports cannot
+    /// unblock a tool waiting on a different preparation.
+    pub fn runtime_finished(
+        &mut self,
+        token: Token,
+        workflow: &Workflow,
+    ) -> Result<Preparation, Error> {
+        let index = self.active(token)?;
+        if self.jobs[index].phase != Phase::PrepareNode
+            || workflow.platform != self.platform
+            || workflow.purpose != Purpose::InstallTool
+        {
+            return Err(Error::UnexpectedEvent);
+        }
+        let (_, Step::Done(completion)) = workflow.current() else {
+            return Err(Error::UnexpectedEvent);
+        };
+        let result = match completion {
+            Completion::Ready { node, .. } => Ok(node),
+            Completion::RestartRequired => {
+                self.runtime = RuntimeState::RestartPending;
+                return Ok(Preparation::RestartRequired(self.drain_preparing()));
+            }
+            Completion::Cancelled => {
+                return Ok(Preparation::Finished(
+                    self.drain_preparing()
+                        .into_iter()
+                        .map(|id| Notice::Finished(id, Outcome::Cancelled))
+                        .collect(),
+                ));
+            }
+            Completion::Failed(reason) => Err(reason),
+            _ => Err(Failure::NodeUnusable),
+        };
+        let notices = self.node_finished(token, result)?;
+        if workflow.kept_previous() {
+            self.runtime = RuntimeState::RetryNextBatch;
+        }
+        Ok(Preparation::Finished(notices))
     }
 
     pub fn cancel(&mut self, id: JobId) -> Result<Notice, Error> {

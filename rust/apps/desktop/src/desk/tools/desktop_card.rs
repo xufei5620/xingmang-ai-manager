@@ -1,3 +1,4 @@
+use super::theme::{ButtonKind, Tone, ToolsTheme};
 use super::*;
 use xingmang_desktop_install::inventory::Installed;
 use xingmang_desktop_install::official::Receipt;
@@ -11,27 +12,44 @@ pub(super) fn render(
     info: Option<&Info>,
     local: Option<&Installed>,
     verified: Option<&Receipt>,
+    theme: ToolsTheme,
     cx: &Context<Desk>,
 ) -> Div {
     let (summary, cli) = tool_spec(tool);
-    let header = wrap_row(8.0)
-        .justify_between()
-        .child(heading(tool.title()))
-        .child(badge("桌面应用", GREY));
-    let intro = stack().gap(px(4.0)).child(header).child(small(summary));
-    home::frame()
-        .gap(px(10.))
-        .child(intro)
-        .child(rule())
-        .child(local_section(local, cx))
-        .child(rule())
-        .child(routes_section(&plan.routes))
-        .child(rule())
-        .child(official_section(plan.can_query, info, verified, cli, cx))
-}
+    let logo_size = 34.;
+    let title_line = ToolsTheme::wrap_row(8.0)
+        .child(theme.heading(tool.title()))
+        .child(theme.badge(home::symbol(tool).2, Tone::Neutral));
 
-fn wrap_row(space: f32) -> Div {
-    row().flex_wrap().items_center().gap(px(space))
+    let header = row()
+        .w_full()
+        .min_w_0()
+        .items_start()
+        .gap(px(10.))
+        .child(theme.tool_logo(tool, logo_size))
+        .child(
+            stack()
+                .flex_1()
+                .min_w_0()
+                .gap(px(4.0))
+                .child(title_line)
+                .child(theme.detail_text(summary)),
+        );
+
+    theme
+        .card()
+        .child(header)
+        .child(theme.divider())
+        .child(local_section(tool, local, theme, cx))
+        .child(routes_section(&plan.routes, theme))
+        .child(official_section(
+            plan.can_query,
+            info,
+            verified,
+            cli,
+            theme,
+            cx,
+        ))
 }
 
 fn tool_spec(tool: Tool) -> (&'static str, Option<Tool>) {
@@ -49,26 +67,49 @@ fn tool_spec(tool: Tool) -> (&'static str, Option<Tool>) {
     }
 }
 
-fn local_section(local: Option<&Installed>, cx: &Context<Desk>) -> Div {
-    let (status, detail, hint) = format_local(local);
-    let color = match local {
-        Some(Installed::Verified(_) | Installed::Bundle(_)) => MINT,
-        Some(Installed::Registered(_)) => BLUE,
-        Some(Installed::Unsigned(_)) => GOLD,
-        Some(Installed::Missing) | None => GREY,
-    };
-    let mut tags = wrap_row(6.0).child(badge(status, color));
-    if let Some(value) = detail {
-        tags = tags.child(badge(value, GREY));
+fn local_tone(local: Option<&Installed>) -> Tone {
+    match local {
+        Some(Installed::Verified(_) | Installed::Bundle(_)) => Tone::Ok,
+        Some(Installed::Registered(_)) => Tone::Info,
+        Some(Installed::Unsigned(_)) => Tone::Warn,
+        Some(Installed::Missing) | None => Tone::Neutral,
     }
-    let probe = interactive("desktop-local", Desk::probe_desktop, cx);
-    let top = wrap_row(8.0).justify_between().child(tags).child(control(
-        probe,
-        I::Monitor,
-        local_button_label(local),
-        false,
-    ));
-    stack().gap(px(4.0)).child(top).child(small(hint))
+}
+
+fn local_section(
+    tool: Tool,
+    local: Option<&Installed>,
+    theme: ToolsTheme,
+    cx: &Context<Desk>,
+) -> Div {
+    let (status, detail, hint) = format_local(local);
+    let tone = local_tone(local);
+    let mut tags = ToolsTheme::inline_wrap(6.0).child(theme.badge(status, tone));
+    if let Some(value) = detail {
+        tags = tags.child(theme.badge(value, Tone::Neutral));
+    }
+
+    let actions = ToolsTheme::inline_wrap(8.0)
+        .children(desktop_open::button(tool, local, theme, cx))
+        .child(theme.control(
+            "desktop-local",
+            Desk::probe_desktop,
+            Some(I::Monitor),
+            local_button_label(local),
+            ButtonKind::Secondary,
+            cx,
+        ));
+
+    let top = ToolsTheme::wrap_row(8.0)
+        .justify_between()
+        .child(tags)
+        .child(actions);
+
+    theme
+        .subcard()
+        .gap(px(6.0))
+        .child(top)
+        .child(theme.note(hint))
 }
 
 fn local_button_label(local: Option<&Installed>) -> &'static str {
@@ -89,7 +130,7 @@ fn format_local(local: Option<&Installed>) -> (&'static str, Option<String>, &'s
         Some(Installed::Registered(detail)) => (
             "本机 MSIX 已注册",
             non_empty(detail),
-            "当前用户已注册此程序，尚未验证能否启动。",
+            "检测只确认当前用户已注册此程序，尚未验证能否启动。",
         ),
         Some(
             Installed::Verified(detail)
@@ -99,7 +140,7 @@ fn format_local(local: Option<&Installed>) -> (&'static str, Option<String>, &'s
         ) => (
             "本机 签名已核对",
             non_empty(detail),
-            "当前所选应用和签名已核对，未启动应用。",
+            "本次检测只核对应用和签名，不判断窗口是否已打开。",
         ),
         Some(Installed::Unsigned(detail)) => (
             "本机 未核实签名",
@@ -123,22 +164,27 @@ fn non_empty(value: &str) -> Option<String> {
     }
 }
 
-fn routes_section(routes: &[Route]) -> Div {
-    let header = wrap_row(8.0)
-        .child(badge("下载来源", GREY))
-        .child(small("按安装优先级排列，验证只用官方直连。"));
-    let body = stack().gap(px(4.0)).child(header);
+fn route_tone(route: &Route) -> Tone {
+    match route {
+        Route::Bucket => Tone::Accent,
+        Route::Store | Route::Winget => Tone::Info,
+        Route::Official => Tone::Ok,
+    }
+}
+
+fn routes_section(routes: &[Route], theme: ToolsTheme) -> Div {
+    let header = ToolsTheme::wrap_row(8.0)
+        .child(theme.badge("下载来源", Tone::Neutral))
+        .child(theme.note("按安装优先级排列，验证只用官方直连。"));
+    let body = theme.subcard().gap(px(6.0)).child(header);
     if routes.is_empty() {
-        return body.child(small("当前暂无候选安装来源。"));
+        return body.child(theme.note("当前暂无候选安装来源。"));
     }
     body.children(routes.iter().enumerate().map(|(idx, route)| {
         let (label, hint) = route_entry(idx, route);
-        let color = match route {
-            Route::Bucket => GOLD,
-            Route::Store | Route::Winget => BLUE,
-            Route::Official => MINT,
-        };
-        wrap_row(8.0).child(badge(label, color)).child(small(hint))
+        ToolsTheme::wrap_row(8.0)
+            .child(theme.badge(label, route_tone(route)))
+            .child(theme.detail_text(hint))
     }))
 }
 
@@ -158,6 +204,7 @@ fn official_section(
     info: Option<&Info>,
     verified: Option<&Receipt>,
     cli: Option<Tool>,
+    theme: ToolsTheme,
     cx: &Context<Desk>,
 ) -> Div {
     let queried = if can_query { info } else { None };
@@ -167,52 +214,73 @@ fn official_section(
         "安装包验证"
     };
     let tone = if verified.is_some() {
-        MINT
+        Tone::Ok
     } else if can_query {
-        BLUE
+        Tone::Info
     } else {
-        GREY
+        Tone::Neutral
     };
     let hint = if can_query {
         "查询只读版本信息，验证会临时下载完整安装包。"
     } else {
         "厂商未提供独立版本清单，可下载并核对安装包。"
     };
-    let mut body = stack()
-        .gap(px(6.0))
-        .child(wrap_row(8.0).child(badge(title, tone)).child(small(hint)));
+    let mut body = theme.subcard().gap(px(8.0)).child(
+        ToolsTheme::wrap_row(8.0)
+            .child(theme.badge(title, tone))
+            .child(theme.note(hint)),
+    );
 
     if let Some(info) = queried {
         let (ver, size, min) = format_info(&info.version, info.bytes, info.minimum.as_deref());
-        let tags = wrap_row(6.0).child(badge(ver, BLUE)).children(
-            [size, min]
-                .into_iter()
-                .flatten()
-                .map(|tag| badge(tag, GREY)),
-        );
-        body = body.child(tags);
+        let tags = ToolsTheme::wrap_row(6.0)
+            .child(theme.badge(ver, Tone::Info))
+            .children(
+                [size, min]
+                    .into_iter()
+                    .flatten()
+                    .map(|tag| theme.badge(tag, Tone::Neutral)),
+            );
+        body = body.child(theme.code_box().child(tags));
     }
 
     if let Some(receipt) = verified {
         let queried_meta = queried.map(|item| (item.version.as_str(), item.bytes));
         let (ver, size, notice) = format_receipt(&receipt.version, receipt.bytes, queried_meta);
-        let mut tags = wrap_row(6.0).child(badge(ver, MINT));
+        let mut tags = ToolsTheme::wrap_row(6.0).child(theme.badge(ver, Tone::Ok));
         if let Some(size) = size {
-            tags = tags.child(badge(size, GREY));
+            tags = tags.child(theme.badge(size, Tone::Neutral));
         }
-        body = body.child(tags.child(badge(notice, GOLD)));
+        tags = tags.child(theme.badge(notice, Tone::Warn));
+        body = body.child(theme.code_box().child(tags));
     }
 
-    let mut actions = wrap_row(8.0);
+    let mut actions = ToolsTheme::wrap_row(8.0);
     if can_query {
-        let query = interactive("desktop-query", Desk::query_desktop_version, cx);
-        actions = actions.child(control(query, I::Monitor, "查询官方版本", false));
+        actions = actions.child(theme.control(
+            "desktop-query",
+            Desk::query_desktop_version,
+            Some(I::Monitor),
+            "查询官方版本",
+            ButtonKind::Secondary,
+            cx,
+        ));
     }
-    let verify = interactive("verify-package", Desk::request_package, cx);
-    actions = actions.child(control(verify, I::ShieldCheck, "验证官方安装包", false));
+    actions = actions.child(theme.control(
+        "verify-package",
+        Desk::request_package,
+        Some(I::ShieldCheck),
+        "验证官方安装包",
+        ButtonKind::Secondary,
+        cx,
+    ));
     if let Some(target) = cli {
-        let link = go("related-cli", Target::Manage(target), cx);
-        actions = actions.child(control(link, I::ArrowRight, "查看命令行工具", false));
+        actions = actions.child(theme.button(
+            go("related-cli", Target::Manage(target), cx),
+            Some(I::ArrowRight),
+            "查看命令行工具",
+            ButtonKind::Ghost,
+        ));
     }
     body.child(actions)
 }

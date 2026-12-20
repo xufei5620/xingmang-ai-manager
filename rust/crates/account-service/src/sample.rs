@@ -8,6 +8,12 @@ pub(super) struct Offline;
 const HISTORY: &str = r#"{"id":71,"username":"归航计划","email":"preview@example.test","status":"active","balance":12.5}"#;
 
 impl Exchange for Offline {
+    fn practice_keys(&self) -> bool {
+        true
+    }
+    fn chat_example(&self) -> bool {
+        true
+    }
     fn deepseek_models(&self, key: &str) -> Result<Response, Failure> {
         // Synthetic demo only. No real platform key can appear to have been
         // authenticated by the offline client.
@@ -31,10 +37,13 @@ impl Exchange for Offline {
                 format!(r#"{{"success":true,"data":{{"access_token":"local-example","user":{user}}}}}"#),
             (Xingmang,Call::Login(_))=>r#"{"success":true,"data":{"require_2fa":true,"flow_token":"offline-only"}}"#.to_owned(),
             (Xingmang,Call::Verify(_))=>format!(r#"{{"success":true,"data":{{"access_token":"local-example","user":{user}}}}}"#),
+            (Xingmang,Call::Recovery(op))=>super::recovery::sample(op)?,
             (Xingmang,Call::User(_))=>format!(r#"{{"success":true,"data":{user}}}"#),
             (Legacy,Call::Login(_))=>format!(r#"{{"code":0,"data":{{"access_token":"example-legacy","token_type":"Bearer","user":{HISTORY}}}}}"#),
             (Legacy,Call::User(_))=>format!(r#"{{"code":0,"data":{HISTORY}}}"#),
             (_,Call::Tool(auth,op)) if auth.account.user_id()==71=>tool_reply(route.realm,op)?,
+            (_,Call::Keys(auth,op)) if auth.account.user_id()==71=>super::keys::sample(auth,op)?,
+            (_,Call::Personal(auth,op)) if auth.account.user_id()==71=>super::personal::sample(auth,op)?,
             (_,Call::Models(owner,key)) if owner==route.realm=>sample_models(owner,key)?,
             (_,Call::Report(_,kind))=>super::reports::sample(kind,route.realm)?,
             (Xingmang,Call::Status)=>r#"{"success":true,"data":{"quota_per_unit":500000,"register_enabled":true,"password_register_enabled":true,"email_verification":true}}"#.to_owned(),
@@ -57,7 +66,7 @@ impl Exchange for Offline {
 
 // Deterministic managed keys are different on the two sites. The synthetic
 // account always owns one key per supported CLI, so no mutation is required.
-fn tool_reply(site: Realm, op: crate::provision::Op) -> Result<String, Failure> {
+pub(super) fn tool_reply(site: Realm, op: crate::provision::Op) -> Result<String, Failure> {
     use crate::provision::Op;
     use serde_json::{Value, json};
     use xingmang_cli_config::groups::managed_cli_profile;
@@ -121,7 +130,15 @@ fn sample_models(site: Realm, key: &str) -> Result<String, Failure> {
     if key == "preview-manual" {
         return Ok(serde_json::json!({"data":["claude-opus-5-5","claude-sonnet-5","gpt-6.3-astra","gpt-6-astra","grok-4.6","gemini-4-neon","gemini-4-hydrogen"]}).to_string());
     }
-    let ids = match key.strip_prefix(prefix) {
+    // Additional practice records carry their own ID after the group.
+    let role = key
+        .strip_prefix(prefix)
+        .and_then(|s| match s.split_once('-') {
+            Some((group, id)) if id.parse::<u64>().is_ok_and(|n| n >= 105) => Some(group),
+            Some(_) => None,
+            None => Some(s),
+        });
+    let ids = match role {
         Some("100") => vec!["claude-opus-5-5", "claude-sonnet-5"],
         Some("101") => vec!["gpt-6.3-astra", "gpt-6-astra"],
         Some("102") => vec!["grok-4.6"],

@@ -16,10 +16,14 @@ impl Desk {
         // Ignore stale clicks on a hidden page, including behind the agreement prompt.
         let allowed = match a.page {
             Screen::Legal(_) => matches!(cmd, Do::Return | Do::DocPage(_) | Do::RetryDoc),
-            _ if a.ask => matches!(cmd, Do::Confirm | Do::Decline | Do::Legal(_)),
+            Screen::Login | Screen::Register if a.ask => {
+                matches!(cmd, Do::Confirm | Do::Decline | Do::Legal(_))
+            }
             Screen::Login => {
-                matches!(cmd, Do::Login | Do::Agree | Do::Legal(_))
-                    || (a.realm.supports_registration() && cmd == Do::OpenRegister)
+                matches!(
+                    cmd,
+                    Do::Login | Do::Agree | Do::Legal(_) | Do::Recovery(recovery::Action::Open)
+                ) || (a.realm.supports_registration() && cmd == Do::OpenRegister)
             }
             Screen::Register => matches!(
                 cmd,
@@ -30,12 +34,27 @@ impl Desk {
                     | Do::OpenLogin
                     | Do::ReloadPolicy
             ),
+            Screen::Recovery => {
+                matches!(cmd, Do::Recovery(_))
+                    || (matches!(cmd, Do::Agree | Do::Legal(_))
+                        && matches!(
+                            a.recovery.stage,
+                            recovery::Stage::Password | recovery::Stage::Temporary
+                        ))
+            }
             Screen::Factor => matches!(cmd, Do::Backup | Do::Verify | Do::OpenLogin),
             Screen::Profile => matches!(
                 cmd,
-                Do::Logout | Do::Refresh | Do::Billing(billing::Action::Open)
+                Do::Logout
+                    | Do::Refresh
+                    | Do::Billing(billing::Action::Open)
+                    | Do::Keys(keys::Action::Open)
+                    | Do::Personal(personal::Action::Open | personal::Action::Security)
+                    | Do::Legal(_)
             ),
             Screen::Billing => matches!(cmd, Do::Billing(_) | Do::CopyRequest | Do::Logout),
+            Screen::Keys => matches!(cmd, Do::Keys(_) | Do::Logout),
+            Screen::Personal => matches!(cmd, Do::Personal(_)),
         };
         if !allowed
             || (self.account.billing.loading()
@@ -49,7 +68,9 @@ impl Desk {
         if let Err(e) = self.account_action_inner(cmd, w, cx) {
             self.account.notice = Some(e.message());
         }
-        if !matches!(cmd, Do::Agree | Do::Backup) {
+        if !matches!(cmd, Do::Agree | Do::Backup)
+            && !matches!(cmd, Do::Keys(action) if action.keep_scroll())
+        {
             self.scrolls[Page::Account as usize].scroll_to_item(0);
         }
         cx.notify();
@@ -65,6 +86,7 @@ impl Desk {
         let now = a.now();
         match cmd {
             Do::OpenLogin => a.reset_form(Screen::Login, w, cx),
+            Do::Recovery(action) => self.recovery_action(action, w, cx)?,
             Do::OpenRegister | Do::ReloadPolicy => {
                 if cmd == Do::OpenRegister {
                     a.reset_form(Screen::Register, w, cx);
@@ -74,23 +96,24 @@ impl Desk {
                 self.run_account(Job::Policy(ticket), w, cx);
             }
             Do::Legal(kind) => {
+                a.recovery.display = None;
                 a.previous = a.page;
                 a.page = Screen::Legal(kind);
+                a.check_document_session(w, cx)?;
                 a.doc_page = 0;
                 a.document.clear();
                 self.run_account(Job::Document(kind), w, cx);
             }
             Do::DocPage(page) => {
+                a.check_document_session(w, cx)?;
                 if page < a.document.len() {
                     a.doc_page = page
                 }
             }
-            Do::Return => {
-                a.page = a.previous;
-                a.document.clear();
-            }
+            Do::Return => a.close_document(false, w, cx),
             Do::RetryDoc => {
                 if let Screen::Legal(kind) = a.page {
+                    a.check_document_session(w, cx)?;
                     a.doc_page = 0;
                     self.run_account(Job::Document(kind), w, cx);
                 }
@@ -205,6 +228,8 @@ impl Desk {
                 self.run_account(Job::Refresh(session), w, cx);
             }
             Do::Billing(act) => self.billing_action(act, w, cx)?,
+            Do::Keys(action) => self.keys_action(action, w, cx)?,
+            Do::Personal(action) => self.personal_action(action, w, cx)?,
             Do::CopyRequest => self.copy_request(cx),
             Do::Logout => self.start_logout(w, cx),
         }
@@ -273,9 +298,12 @@ impl Desk {
 
     pub(super) fn start_logout(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if let Some(session) = self.account.session.take() {
+            self.account.keys.exit();
+            self.account.identity = None;
             self.account.billing = billing::Billing::default();
             self.account.page = Screen::Profile;
             self.account.flow.sign_out();
+            self.sync_conversation(w, cx);
             self.run_account(Job::Logout(session), w, cx);
         }
     }

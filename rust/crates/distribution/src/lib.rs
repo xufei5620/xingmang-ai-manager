@@ -10,7 +10,8 @@ mod msix_info;
 mod publisher;
 #[cfg(windows)]
 pub use publisher::{
-    GoogleDesktopProbe, WindowsPayload, inspect_windows_package, probe_google_desktop,
+    Edition as WorkBuddyEdition, GoogleDesktopProbe, WindowsPayload, WindowsWorkBuddy,
+    inspect_windows_package, probe_google_desktop, probe_workbuddy_windows,
 };
 mod spec;
 mod unpack;

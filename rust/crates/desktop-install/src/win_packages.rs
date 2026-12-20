@@ -5,6 +5,8 @@ use xingmang_tool_planner::Tool;
 pub(crate) mod google_add;
 #[cfg(any(windows, test))]
 pub(crate) mod msix_add;
+#[cfg(any(windows, test))]
+pub mod open;
 
 /// Only a complete, empty query of every applicable family means absence.
 /// Callers must keep independent evidence if this probe returns an error.
@@ -40,6 +42,7 @@ mod policy {
     pub(super) const UNKNOWN: &str = "无法确认当前 Windows 用户的应用包信息，请稍后重新检测。";
     const UNSUPPORTED: &str = "此工具或系统架构不支持 Windows 应用包检测。";
 
+    #[derive(Clone, Eq, PartialEq)]
     pub(super) struct Registration {
         pub name: String,
         pub family: String,
@@ -184,10 +187,14 @@ mod native {
         core::{Error, HSTRING, Result},
     };
 
-    #[allow(unsafe_code)]
     pub(super) fn with_runtime(
         f: impl FnOnce() -> std::result::Result<Option<String>, &'static str>,
     ) -> std::result::Result<Option<String>, &'static str> {
+        in_apartment(f)?
+    }
+
+    #[allow(unsafe_code)]
+    pub(super) fn in_apartment<T>(f: impl FnOnce() -> T) -> std::result::Result<T, &'static str> {
         use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
         struct Apartment;
         impl Drop for Apartment {
@@ -201,10 +208,10 @@ mod native {
         // its entire WinRT lifetime. All projected interfaces drop inside f.
         unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.map_err(|_| super::policy::UNKNOWN)?;
         let _apartment = Apartment;
-        f()
+        Ok(f())
     }
 
-    fn registration(package: Package) -> Result<Registration> {
+    pub(super) fn registration(package: &Package) -> Result<Registration> {
         let id = package.Id()?;
         let version = id.Version()?;
         let status = package.Status()?;
@@ -244,6 +251,15 @@ mod native {
     }
 
     pub(super) fn query(family: &str) -> Result<Vec<Registration>> {
+        query_with(family, |registration, _| registration)
+    }
+
+    // Keep the OS object paired with its evidence for activation. A second
+    // lookup by name or version alone could select a different registration.
+    pub(super) fn query_with<T>(
+        family: &str,
+        mut map: impl FnMut(Registration, Package) -> T,
+    ) -> Result<Vec<T>> {
         // The empty SID on this overload always means the current user.
         // Main excludes resource packs, bundles, frameworks and optionals.
         let packages = PackageManager::new()?
@@ -260,7 +276,8 @@ mod native {
             if entries.len() == 64 {
                 return Err(Error::from_hresult(E_UNEXPECTED));
             }
-            entries.push(registration(iter.Current()?)?);
+            let package = iter.Current()?;
+            entries.push(map(registration(&package)?, package));
             iter.MoveNext()?;
         }
         Ok(entries)
@@ -272,16 +289,16 @@ mod tests {
     use super::Tool::{ClaudeDesktop, CodexDesktop};
     use super::policy::{Registration, UNKNOWN, select};
 
-    const STABLE: &str = "OpenAI.Codex_2p2nqsd0c76g0";
-    const BETA: &str = "OpenAI.CodexBeta_2p2nqsd0c76g0";
-    const CLAUDE: &str = "Claude_pzs8sxrjxfjjc";
+    pub(super) const STABLE: &str = "OpenAI.Codex_2p2nqsd0c76g0";
+    pub(super) const BETA: &str = "OpenAI.CodexBeta_2p2nqsd0c76g0";
+    pub(super) const CLAUDE: &str = "Claude_pzs8sxrjxfjjc";
     const ANTHROPIC: &str = concat!(
         "CN=\"Anthropic, PBC\", O=\"Anthropic, PBC\", L=San Francisco, S=California, C=US, ",
         "SERIALNUMBER=4860621, OID.2.5.4.15=Private Organization, ",
         "OID.1.3.6.1.4.1.311.60.2.1.2=Delaware, OID.1.3.6.1.4.1.311.60.2.1.3=US"
     );
 
-    fn app(family: &str, architecture: &'static str, build: u16) -> Registration {
+    pub(super) fn app(family: &str, architecture: &'static str, build: u16) -> Registration {
         let (name, id) = family.split_once('_').unwrap();
         let full_name = format!("{name}_26.9.{build}.0_{architecture}__{id}");
         let publisher = if family == CLAUDE {

@@ -13,6 +13,10 @@ pub fn probe(_: Tool) -> Result<Option<String>, &'static str> {
 #[cfg(target_os = "macos")]
 pub use native::detect;
 #[cfg(target_os = "macos")]
+pub(crate) use native::{directory_id, locate};
+#[cfg(any(target_os = "macos", test))]
+pub(crate) use policy::{Root, personal};
+#[cfg(target_os = "macos")]
 pub fn probe(tool: Tool) -> Result<Option<String>, &'static str> {
     Ok(detect(tool)?.map(|app| app.version))
 }
@@ -35,14 +39,14 @@ mod policy {
     pub(super) const INVALID: &str = "无法核实应用的身份、签名、版本或系统兼容性。";
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    pub(super) enum Root<'a> {
+    pub(crate) enum Root<'a> {
         System,
         Personal(&'a str),
     }
 
     // Match tool-planner's local home convention. HOME is only a hint: the
     // native walk also requires the home directory to belong to the caller.
-    fn personal(home: Option<&str>) -> Result<Root<'_>, &'static str> {
+    pub(crate) fn personal(home: Option<&str>) -> Result<Root<'_>, &'static str> {
         let name = home.and_then(|h| h.strip_prefix("/Users/")).ok_or(PATH)?;
         if name.is_empty()
             || name.len() > 255
@@ -138,14 +142,14 @@ mod native {
 
     // tools::identity requires a single-link regular file. For an open
     // application directory use the same volume/inode pair as mac_swap.
-    fn directory_id(dir: &File) -> Result<(u64, u64), &'static str> {
+    pub(crate) fn directory_id(dir: &File) -> Result<(u64, u64), &'static str> {
         let meta = dir.metadata().map_err(|_| PATH)?;
         Ok((meta.dev(), meta.ino()))
     }
 
     // Each openat takes one validated component, relative to a pinned parent.
     // ENOENT is a negative lookup only below a confirmed system or user root.
-    fn locate(
+    pub(crate) fn locate(
         root: Root<'_>,
         name: &str,
         uid: u32,

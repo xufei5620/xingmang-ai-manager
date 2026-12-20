@@ -11,6 +11,8 @@ use std::collections::HashSet;
 use xingmang_account_core::{AccountId, Realm};
 use xingmang_tool_planner::Tool;
 
+pub mod replacement;
+
 /// Change the revision even on a sign-out followed by a sign-in as the same user.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ManagedSession {

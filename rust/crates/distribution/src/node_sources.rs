@@ -1,4 +1,5 @@
-//! Offline Node.js / npm policy. No filesystem, command or network access.
+//! Node.js / npm policy. Only explicit preparation methods touch the filesystem.
+//! Only Target::prepare_node can make requests. Both paths stop before installation.
 //! Use the direct region for winget and re-evaluate the download region after
 //! a route change. Start each fallback from its own index and a fresh file.
 //! Never treat a matching digest as proof of an Authenticode or Developer ID
@@ -11,7 +12,12 @@ use serde::{
 };
 use sha2::{Digest, Sha256};
 use std::time::Duration;
+pub use xingmang_install_core::runtime::{Action, Local, PINNED_VERSION, Purpose, Workflow};
+use xingmang_install_core::runtime::{MAC_TEAM, Version, WINDOWS_PUBLISHERS, release_version};
 pub use xingmang_tool_planner::Platform;
+
+mod preparation;
+pub use preparation::{NodeProgress, PreparedNode};
 
 const MIB: usize = 1024 * 1024;
 const INDEX_LIMIT: usize = 4 * MIB;
@@ -23,7 +29,6 @@ const CDN: &str = "https://cdn.npmmirror.com/binaries/node/";
 const BAD_INDEX: &str = "未找到适用于此处理器的有效 Node.js LTS 安装包。";
 const BAD_SUM: &str = "无法从 Node.js 校验清单确定唯一的安装包摘要。";
 const BAD_SIZE: &str = "Node.js 安装包大小无效或下载不完整。";
-pub const PINNED_VERSION: &str = "v24.22.1";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Arch {
@@ -45,31 +50,6 @@ impl Arch {
 pub struct Target {
     platform: Platform,
     arch: Arch,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Purpose {
-    Prepare,
-    InstallTool,
-    UpdateForCertificates,
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Local<'a> {
-    /// Trusted probe output. None means missing or unknown, not a failed probe.
-    pub node_version: Option<&'a str>,
-    pub npm_usable: bool,
-    pub detection_failed: bool,
-    /// Only true if the selected executable is the verified managed bin/node.
-    pub using_managed_node: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Action {
-    Keep,
-    Install,
-    /// Keep using the previous working installation if this refresh fails.
-    RefreshIfPossible,
 }
 
 /// Resolve the base via the host's trusted path provider. Never join values
@@ -143,30 +123,25 @@ impl Target {
     }
 
     pub fn action(self, local: Local<'_>, purpose: Purpose) -> Result<Action> {
-        if local.detection_failed {
-            return Err("Node.js 或 npm 检测失败，请重新检测后再试。");
-        }
-        let Some(version @ [major, minor, _]) = local.node_version.and_then(local_version) else {
-            return Ok(Action::Install);
-        };
-        if major < 20 || !local.npm_usable {
-            return Ok(Action::Install);
-        }
-        let system_certs = matches!((major, minor), (22, 19..) | (24, 6..) | (25.., _));
-        if purpose == Purpose::UpdateForCertificates
-            && self.platform != Platform::Mac
-            && !system_certs
-        {
-            return Ok(Action::Install);
-        }
-        if purpose == Purpose::InstallTool
-            && self.platform != Platform::Windows
-            && local.using_managed_node
-            && release_version(PINNED_VERSION).is_some_and(|pin| version < pin)
-        {
-            return Ok(Action::RefreshIfPossible);
-        }
-        Ok(Action::Keep)
+        local.action(self.platform, purpose)
+    }
+
+    /// The direct order is None if winget is disabled. Resolve the download
+    /// order independently on the first Stage, then use slot.select(self.downloads(order)).
+    pub fn workflow(
+        self,
+        local: Local<'_>,
+        purpose: Purpose,
+        trusted_only: bool,
+        direct: Option<Order>,
+    ) -> Workflow {
+        Workflow::start(
+            self.platform,
+            local,
+            purpose,
+            trusted_only,
+            direct.and_then(|order| self.winget(order)).is_some(),
+        )
     }
 
     pub fn layout(self) -> Layout {
@@ -178,14 +153,14 @@ impl Target {
                     node: "node.exe",
                     npm_cli: "node_modules/npm/bin/npm-cli.js",
                     publisher: Publisher::Authenticode {
-                        common_names: ["OpenJS Foundation", "Node.js Foundation"],
+                        common_names: WINDOWS_PUBLISHERS,
                     },
                 };
             }
             Platform::Mac => (
                 Base::Home,
                 "Library/Application Support/XingMangAI/Runtime/node",
-                Publisher::DeveloperId { team: "HX7739G8FX" },
+                Publisher::DeveloperId { team: MAC_TEAM },
             ),
             Platform::Linux => (
                 Base::LinuxDataHome,
@@ -397,41 +372,6 @@ impl Package {
         }
         Ok(())
     }
-}
-
-type Version = [u64; 3];
-
-fn numbers(text: &str, canonical: bool) -> Option<Version> {
-    let mut parts = text.split('.');
-    let mut version = [0; 3];
-    for out in &mut version {
-        let part = parts.next()?;
-        if part.is_empty()
-            || part.len() > 16
-            || (canonical && part.len() > 1 && part.starts_with('0'))
-            || !part.bytes().all(|b| b.is_ascii_digit())
-        {
-            return None;
-        }
-        *out = part.parse().ok()?;
-        // Same upper bound as Number.isSafeInteger in the original index.
-        if *out > 9_007_199_254_740_991 {
-            return None;
-        }
-    }
-    parts.next().is_none().then_some(version)
-}
-
-fn release_version(text: &str) -> Option<Version> {
-    numbers(text.strip_prefix('v')?, true)
-}
-
-fn local_version(text: &str) -> Option<Version> {
-    if text.len() > 64 * 1024 || text.contains('\0') {
-        return None;
-    }
-    text.split_whitespace()
-        .find_map(|part| numbers(part.strip_prefix('v').unwrap_or(part), false))
 }
 
 // The real index mixes lts:false with named LTS rows. Ignore malformed
@@ -656,6 +596,140 @@ mod tests {
         for version in [PINNED_VERSION, "v25.0.0"] {
             local.node_version = Some(version);
             assert_eq!(target(Linux).action(local, InstallTool), Ok(Keep));
+        }
+    }
+
+    #[test]
+    fn runtime_workflow_uses_the_same_policy_and_reselects_download_order_after_winget() {
+        use xingmang_install_core::runtime::{Event, Slot, Step};
+        let windows = target(Windows);
+        let local = Local::default();
+        let mut flow = windows.workflow(
+            local,
+            Purpose::InstallTool,
+            false,
+            Some(Order::OfficialFirst),
+        );
+        assert_eq!(flow.current(), (0, Step::ResolveSystemWinget));
+        let Step::Stage(slot) = flow
+            .report(
+                0,
+                Event::SourceFailed(xingmang_install_core::Failure::NoSource),
+            )
+            .unwrap()
+        else {
+            panic!("expected MSI fallback");
+        };
+        assert_eq!(
+            slot.select(windows.downloads(Order::MirrorFirst)),
+            windows.downloads(Order::Auto)[0]
+        );
+        for direct in [None, Some(Order::Auto), Some(Order::MirrorFirst)] {
+            assert_eq!(
+                windows
+                    .workflow(local, Purpose::InstallTool, false, direct)
+                    .current()
+                    .1,
+                Step::Stage(Slot::First)
+            );
+        }
+        for platform in [Mac, Linux] {
+            let runtime = target(platform).workflow(
+                local,
+                Purpose::Prepare,
+                false,
+                Some(Order::OfficialFirst),
+            );
+            assert_eq!(runtime.current().1, Step::Stage(Slot::First));
+        }
+    }
+
+    #[test]
+    fn managed_refresh_drives_the_real_cli_queue_through_the_pinned_release_and_recheck() {
+        use xingmang_install_core::{
+            Eligibility, Mode, Notice, Operation, Phase, Policy, Queue, Tool,
+            runtime::{
+                Completion, Event, Location, Method, Preparation, Publisher as Verified, Slot, Step,
+            },
+        };
+        let policy = Policy {
+            install_enabled: true,
+            launch_enabled: true,
+            eligibility: Eligibility::Allowed,
+        };
+        let old = Local {
+            node_version: Some("v22.18.0"),
+            npm_usable: true,
+            using_managed_node: true,
+            detection_failed: false,
+        };
+        for (platform, publisher) in [
+            (Mac, Verified::DeveloperId("HX7739G8FX")),
+            (Linux, Verified::PinnedArchive),
+        ] {
+            let target = Target::new(platform, "aarch64").unwrap();
+            let mut queue = Queue::with_runtime(platform, "aarch64", old);
+            let job = queue
+                .submit(
+                    Tool::Grok,
+                    Operation::Install {
+                        requested: None,
+                        mode: Mode::Managed,
+                    },
+                    policy,
+                )
+                .unwrap();
+            let Some(Notice::Run(token, Phase::PrepareNode)) = queue.dispatch(|_| policy) else {
+                panic!("managed runtime refresh should precede Grok");
+            };
+            let mut flow = target.workflow(old, Purpose::InstallTool, false, None);
+            let (revision, Step::Stage(slot)) = flow.current() else {
+                panic!("expected the pinned archive");
+            };
+            let release = slot
+                .select(target.downloads(Order::Auto))
+                .release(None)
+                .unwrap();
+            let method = Method::Archive(Slot::First);
+            assert_eq!(
+                flow.report(
+                    revision,
+                    Event::Checked {
+                        publisher,
+                        version: release.version()
+                    }
+                ),
+                Ok(Step::Install(method))
+            );
+            assert_eq!(
+                flow.report(flow.current().0, Event::Exit(0)),
+                Ok(Step::Recheck(method))
+            );
+            let active = Local {
+                node_version: Some(release.version()),
+                ..old
+            };
+            let inspected = Event::Inspected {
+                location: Location::Managed,
+                publisher,
+                installed_version: release.version(),
+                active,
+            };
+            assert_eq!(
+                flow.report(flow.current().0, inspected),
+                Ok(Step::Done(Completion::Ready {
+                    node: active.node(),
+                    installed_by: Some(method),
+                    retry_original: false
+                }))
+            );
+            assert_eq!(
+                queue.runtime_finished(token, &flow),
+                Ok(Preparation::Finished(vec![]))
+            );
+            assert!(
+                matches!(queue.dispatch(|_| policy), Some(Notice::Run(next, Phase::Resolve)) if next.job() == job)
+            );
         }
     }
 

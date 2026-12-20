@@ -260,7 +260,7 @@
 | TLS-200 | Claude Desktop 官方登录 | electron/claude-desktop-config.test.ts:1070 | 切回 Claude 账号只改变登录方式并保留星芒配置，再切回当前账号时复用原配置并应用现线路。原密钥已失效或配置缺失则打开连接窗口重新保存。 | 待迁移 |
 | TLS-201 | Claude Desktop 外部接管 | electron/claude-desktop-config.test.ts:1199 | 当前使用 CC Switch 配置时提示一键恢复或保留。恢复重新指向自己的有效配置且不删除他人配置，已归当前账号或用户选择保留后不反复提示。 | 待迁移 |
 | TLS-202 | WorkBuddy 自行安装 | src/renderer-v2/features/tools/Home.tsx:1330 | 未安装时说明需自行安装，仅提供重新检测，无代装或下载按钮。安装后回到窗口可单独检测并自动关联，安装动作不被误记为由星芒完成。 | 部分实现 |
-| TLS-203 | WorkBuddy 两种版本 | electron/external-client-runtime.test.ts:850 | 识别国内版及海外 WorkBuddy AI，包括双版本、非系统盘或用户应用程序目录。核对各自的程序及发布者，显示实际安装版本和运行状态。 | 待迁移 |
+| TLS-203 | WorkBuddy 两种版本 | electron/external-client-runtime.test.ts:850 | 识别国内版及海外 WorkBuddy AI，包括双版本、非系统盘或用户应用程序目录。核对各自的程序及发布者，显示实际安装版本和运行状态。 | 部分实现 |
 | TLS-204 | WorkBuddy 自动连接 | src/renderer-v2/features/tools/external-client-auto-connect.test.ts:83 | 账号密钥同步完成后每账号每次识别的安装仅尝试一次。已启动或只含用户自建模型也可追加，用户已删除本账号配置时不反复补回，无可靠选项时留给手动连接。 | 待迁移 |
 | TLS-205 | WorkBuddy 写入 | electron/external-tool-config.test.ts:471 | 分别备份并写入已装版本对应的 models.json，保留用户模型、顺序、能力和可见列表。双版本均已关联才报全部连接，不迁移无关的 CodeBuddy 配置。 | 部分实现 |
 | TLS-206 | WorkBuddy 协议 | electron/external-tool-config.test.ts:195 | 使用完整 Chat Completions 地址，按模型标识合并或追加条目。拒绝不支持的 Responses 选项，目标文件异常或提交前已变化时保留原件。 | 部分实现 |

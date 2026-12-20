@@ -1,5 +1,10 @@
 use super::{TOOLS, Tool};
 
+mod cache;
+mod npm;
+mod tracker;
+pub use cache::{CachedDetection, DETECTION_CACHE_LIMIT};
+pub use tracker::{ScanDecision, ScanTicket, ScanTracker};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod unix;
 #[cfg(windows)]
@@ -45,11 +50,59 @@ impl Evidence {
     }
 }
 
+/// 线索描述的是入口所在位置或配套清单，不能证明发布者、可用性或卸载权限。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InstallSource {
+    ManagedNpm,
+    Npm,
+    ManagedNative,
+    NativeDirectory,
+    SearchPath,
+}
+
+impl InstallSource {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ManagedNpm => "星芒目录中的 npm 包",
+            Self::Npm => "npm 包",
+            Self::ManagedNative => "星芒目录中的独立程序",
+            Self::NativeDirectory => "本地安装目录",
+            Self::SearchPath => "命令搜索路径",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InstallHint {
+    source: InstallSource,
+    version: Option<String>,
+}
+
+impl InstallHint {
+    fn location(source: InstallSource) -> Self {
+        Self {
+            source,
+            version: None,
+        }
+    }
+
+    pub fn source(&self) -> InstallSource {
+        self.source
+    }
+
+    /// 只展示与入口相符的包清单里声明的版本。不能用它跳过启动或安装前的复核。
+    pub fn version(&self) -> Option<&str> {
+        self.version.as_deref()
+    }
+}
+
 /// 快照不持有文件句柄、路径、环境变量或错误原文。
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Detection {
+    cached: bool,
     tools: [Evidence; TOOLS.len()],
     runtimes: [Evidence; RUNTIMES.len()],
+    tool_hints: [Option<InstallHint>; TOOLS.len()],
 }
 
 impl Detection {
@@ -59,6 +112,11 @@ impl Detection {
 
     pub fn runtime(&self, runtime: Runtime) -> Evidence {
         self.runtimes[runtime as usize]
+    }
+
+    /// 只找到一个同名文件时，仍可由 tool() 报告入口，不能据此推断 npm 包或版本。
+    pub fn tool_hint(&self, tool: Tool) -> Option<&InstallHint> {
+        self.tool_hints[tool as usize].as_ref()
     }
 }
 
@@ -88,6 +146,7 @@ mod tests {
         let empty = Detection::default();
         for tool in TOOLS {
             assert_eq!(empty.tool(tool), Evidence::Unconfirmed);
+            assert!(empty.tool_hint(tool).is_none());
         }
         for runtime in RUNTIMES {
             assert_eq!(empty.runtime(runtime), Evidence::Unconfirmed);

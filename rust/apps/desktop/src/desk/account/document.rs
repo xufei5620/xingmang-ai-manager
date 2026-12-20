@@ -1,9 +1,20 @@
 //! Read-only text for the agreement viewer. Never create a link or an image resource.
 
+use super::Screen;
 use std::collections::HashSet;
 
 const PAGE_SIZE: usize = 1_000;
 const DISABLED: &str = "（链接已停用）";
+
+/// Only an explicit return may resume an in-progress account form.
+/// Leaving the account page discards form state while retaining a live profile.
+pub(super) fn return_page(origin: Screen, leaving: bool) -> Option<Screen> {
+    match origin {
+        Screen::Profile => Some(Screen::Profile),
+        Screen::Login | Screen::Register | Screen::Recovery if !leaving => Some(origin),
+        _ => None,
+    }
+}
 
 pub(super) fn pages(source: &str) -> Vec<String> {
     // Keep labels only, so adjacent legal citations such as [1][2] are not
@@ -249,6 +260,20 @@ fn inline(mut input: &str, references: &HashSet<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile_survives_both_exits_but_anonymous_forms_only_resume_on_return() {
+        for leaving in [true, false] {
+            assert!(return_page(Screen::Profile, leaving) == Some(Screen::Profile));
+            assert!(return_page(Screen::Factor, leaving).is_none());
+            assert!(return_page(Screen::Billing, leaving).is_none());
+            assert!(return_page(Screen::Keys, leaving).is_none());
+        }
+        for origin in [Screen::Login, Screen::Register, Screen::Recovery] {
+            assert!(return_page(origin, false) == Some(origin));
+            assert!(return_page(origin, true).is_none());
+        }
+    }
 
     #[test]
     fn preserves_text_and_hides_destinations() {

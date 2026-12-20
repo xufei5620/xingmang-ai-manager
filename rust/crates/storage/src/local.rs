@@ -195,18 +195,35 @@ pub(super) fn exists(path: &Path) -> Result<bool> {
 }
 
 pub(super) fn contents(file: &File, limit: usize) -> Result<Vec<u8>> {
+    bounded_contents(file, limit, false).map(|(bytes, _)| bytes)
+}
+
+pub(super) fn prefix(path: &Path, limit: usize) -> Result<(Vec<u8>, bool)> {
+    let file = open(path, false)?;
+    let result = bounded_contents(&file, limit, true)?;
+    if identity(&file)? != identity(&open(path, false)?)? {
+        return Err(StorageError::Conflict);
+    }
+    Ok(result)
+}
+
+fn bounded_contents(file: &File, limit: usize, allow_prefix: bool) -> Result<(Vec<u8>, bool)> {
     let before = file.metadata()?;
-    if before.len() > limit as u64 {
+    let complete = before.len() <= limit as u64;
+    if !complete && (!allow_prefix || limit == 0) {
         return Err(StorageError::TooLarge(limit));
     }
-    let mut bytes = Vec::with_capacity(before.len() as usize);
-    // A writer can extend a file between the metadata check and the final read.
-    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    let expected = before.len().min(limit as u64);
+    let mut bytes = Vec::with_capacity(expected as usize);
+    // Keep the full reader's growth probe. A partial read needs no extra
+    // byte: the handle length is checked again even when we stop at the cap.
+    file.take(limit as u64 + u64::from(complete))
+        .read_to_end(&mut bytes)?;
     if bytes.len() > limit {
         return Err(StorageError::TooLarge(limit));
     }
     let after = file.metadata()?;
-    if bytes.len() as u64 != before.len()
+    if bytes.len() as u64 != expected
         || after.len() != before.len()
         || after.modified().ok() != before.modified().ok()
     {
@@ -215,5 +232,5 @@ pub(super) fn contents(file: &File, limit: usize) -> Result<Vec<u8>> {
     if bytes.is_empty() {
         return Err(StorageError::Empty);
     }
-    Ok(bytes)
+    Ok((bytes, complete))
 }

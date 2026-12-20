@@ -8,12 +8,21 @@ use crate::{
 use ::image::RgbaImage;
 use gpui::*;
 use std::{
+    cell::Cell,
     env,
     fs::{self, File},
     io::{BufWriter, Error, Write},
     path::{Path, PathBuf},
-    time::Instant,
+    rc::Rc,
+    time::{Duration, Instant},
 };
+
+#[derive(Clone, Copy)]
+enum Outcome {
+    Running,
+    Failed,
+    Passed,
+}
 
 pub struct Job {
     kind: String,
@@ -21,6 +30,7 @@ pub struct Job {
     scale: usize,
     preset: String,
     pub size: (f32, f32),
+    outcome: Cell<Outcome>,
 }
 fn require(ok: bool, msg: &str) -> gpui::Result<()> {
     if !ok {
@@ -73,13 +83,20 @@ fn change(s: &Entity<Studio>, cmd: Cmd, w: &mut Window, cx: &mut App) {
 }
 impl Job {
     pub fn parse() -> Option<Self> {
-        let args: Vec<_> = env::args_os().skip(1).collect();
+        Self::from_args(&env::args_os().skip(1).collect::<Vec<_>>())
+    }
+    fn from_args(args: &[std::ffi::OsString]) -> Option<Self> {
         let kind = args.first()?.to_str()?;
         if !matches!(
             kind,
             "--snapshot" | "--measure" | "--exercise" | "--present" | "--desk"
         ) {
             return None;
+        }
+        // A malformed automatic command must not open the interactive workbench.
+        if args.len() == 1 && kind != "--present" {
+            eprintln!("{kind} 需要指定输出路径");
+            std::process::exit(1);
         }
         let get = |i: usize| args.get(i).and_then(|v| v.to_str());
         let scale = get(2).and_then(|a| a.parse().ok()).unwrap_or(0);
@@ -97,30 +114,83 @@ impl Job {
             scale,
             preset: get(3).unwrap_or("fit").to_string(),
             size: (width as f32, height as f32),
+            outcome: Cell::new(Outcome::Running),
         })
     }
     pub fn is_desk(&self) -> bool {
         self.kind == "--desk"
     }
-    pub fn run_desk(&self, ok: std::rc::Rc<std::cell::Cell<bool>>, cx: &mut App) {
-        let output = self.output.clone();
-        let dims = self.size;
-        cx.spawn(async move |cx| {
-            if let Err(e) = fs::create_dir(&output) {
-                eprintln!("无法创建新的工作台检查目录 {e}");
-            } else {
-                match crate::desk::checks::run(&output, dims, cx).await {
-                    Ok(()) => ok.set(true),
-                    Err(e) => {
-                        if let Ok(mut out) = File::create_new(output.join("error.txt")) {
-                            let _ = writeln!(out, "{e:?}");
-                        }
-                    }
-                }
-            }
-            cx.update(|c| c.quit());
+    pub fn prepare_output(&self) -> std::io::Result<()> {
+        if self.kind != "--snapshot" {
+            fs::create_dir(&self.output)?;
+        }
+        Ok(())
+    }
+    pub fn watch_exit(self: &Rc<Self>, cx: &App) {
+        // AppKit's terminate: can finish the process without returning from run().
+        // GPUI polls the returned future after releasing its windows and flushing effects.
+        let job = self.clone();
+        cx.on_app_quit(move |_| {
+            let job = job.clone();
+            async move { job.ensure_success() }
         })
         .detach();
+    }
+    pub fn ensure_success(&self) {
+        match self.outcome.get() {
+            Outcome::Passed => return,
+            Outcome::Running => self.report_error("原生窗口检查提前退出"),
+            Outcome::Failed => {}
+        }
+        std::process::exit(1);
+    }
+    fn report_error(&self, message: &str) {
+        eprintln!("原生窗口测试失败 {message}");
+        if self.kind != "--snapshot"
+            && let Err(e) = File::create_new(self.output.join("error.txt"))
+                .and_then(|mut file| writeln!(file, "{message}"))
+        {
+            eprintln!("无法保存检查错误 {e}");
+        }
+    }
+    pub fn finish(&self, result: gpui::Result<()>, cx: &mut AsyncApp) {
+        match result {
+            Ok(()) => self.outcome.set(Outcome::Passed),
+            Err(e) => {
+                self.report_error(&format!("{e:?}"));
+                self.outcome.set(Outcome::Failed);
+            }
+        }
+        cx.update(|c| c.quit());
+    }
+    pub fn run_desk(self: &Rc<Self>, cx: &mut App) {
+        let job = self.clone();
+        cx.spawn(async move |cx| {
+            let result = crate::desk::checks::run(&job.output, job.size, cx).await;
+            job.finish(result, cx);
+        })
+        .detach();
+    }
+    pub async fn run_canvas(
+        &self,
+        window: AnyWindowHandle,
+        studio: &Entity<Studio>,
+        target: Size<Pixels>,
+        cx: &mut AsyncApp,
+    ) -> gpui::Result<()> {
+        window.update(cx, |_, w, _| w.resize(target))?;
+        for _ in 0..80 {
+            cx.background_executor()
+                .timer(Duration::from_millis(10))
+                .await;
+            if window
+                .update(cx, |_, w, _| w.viewport_size() == target)
+                .unwrap_or(false)
+            {
+                break;
+            }
+        }
+        window.update(cx, |_, w, cx| self.run(w, cx, studio))?
     }
     pub fn display_test(&self) -> bool {
         self.kind == "--present"
@@ -178,7 +248,7 @@ impl Job {
         write_png(&self.output.join("window-results.png"), &pixels(w)?)?;
         Ok(())
     }
-    pub fn run(&self, w: &mut Window, cx: &mut App, s: &Entity<Studio>) -> gpui::Result<()> {
+    fn run(&self, w: &mut Window, cx: &mut App, s: &Entity<Studio>) -> gpui::Result<()> {
         require(
             w.viewport_size() == size(px(self.size.0), px(self.size.1)),
             "viewport resize timed out",
@@ -242,17 +312,12 @@ impl Job {
         if self.kind == "--snapshot" {
             return write_png(&self.output, &image);
         }
-        fs::create_dir(&self.output)?;
         write_png(&self.output.join("start.png"), &image)?;
-        let result = if self.kind == "--measure" {
+        if self.kind == "--measure" {
             self.measure(w, cx, s)
         } else {
             self.exercise(w, cx, s)
-        };
-        if let Err(e) = &result {
-            writeln!(File::create_new(self.output.join("error.txt"))?, "{e:?}")?;
         }
-        result
     }
     fn measure(&self, w: &mut Window, cx: &mut App, s: &Entity<Studio>) -> gpui::Result<()> {
         let mut csv = BufWriter::new(File::create_new(self.output.join("frames.csv"))?);
@@ -2036,5 +2101,75 @@ impl Job {
             "undo reenables the inner group without changing the dormant sibling",
         )?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod exit_tests {
+    use super::Job;
+    use gpui::TestAppContext;
+    use std::{env, fs, io::Error, path::PathBuf, process::Command, rc::Rc};
+
+    #[test]
+    fn automatic_exit_status() {
+        const CHILD: &str = "XINGMANG_TEST_PROBE_OUTPUT";
+        if let Some(output) = env::var_os(CHILD) {
+            let output = PathBuf::from(output);
+            let case = output.file_name().unwrap().to_str().unwrap();
+            if case == "missing" {
+                Job::from_args(&["--desk".into()]);
+                panic!("missing output must stop the automatic command");
+            }
+            let kind = if case == "interrupted" {
+                "--desk"
+            } else {
+                case
+            };
+            let job = Rc::new(Job::from_args(&[kind.into(), output.clone().into()]).unwrap());
+            job.prepare_output().unwrap();
+            let cx = TestAppContext::single();
+            cx.update(|cx| job.watch_exit(cx));
+            match case {
+                "--measure" => job.finish(Ok(()), &mut cx.to_async()),
+                "interrupted" => {}
+                _ => {
+                    let error = Error::other("fixture failure");
+                    job.finish(Err(error.into()), &mut cx.to_async());
+                }
+            }
+            // AppKit termination may never reach the fallback after Application::run.
+            cx.quit();
+            return;
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        for (case, code) in [
+            ("--desk", 1),
+            ("--exercise", 1),
+            ("--snapshot", 1),
+            ("interrupted", 1),
+            ("missing", 1),
+            ("--measure", 0),
+        ] {
+            let output = root.path().join(case);
+            let result = Command::new(env::current_exe().unwrap())
+                .args(["--exact", "probe::exit_tests::automatic_exit_status"])
+                .env(CHILD, &output)
+                .output()
+                .unwrap();
+            assert_eq!(result.status.code(), Some(code), "{case}: {result:?}");
+            if matches!(case, "--snapshot" | "missing") {
+                assert!(!output.exists());
+            } else if code == 0 {
+                assert!(output.is_dir() && !output.join("error.txt").exists());
+            } else {
+                let message = fs::read_to_string(output.join("error.txt")).unwrap();
+                assert!(message.contains(if case == "interrupted" {
+                    "提前退出"
+                } else {
+                    "fixture failure"
+                }));
+            }
+        }
     }
 }

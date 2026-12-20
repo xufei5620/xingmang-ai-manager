@@ -1,3 +1,4 @@
+use super::theme::{ButtonKind, LayoutSize, StepState, Tone, ToolsTheme};
 use super::*;
 use std::cmp::Ordering;
 use xingmang_desktop_install::preview::Info;
@@ -5,16 +6,15 @@ use xingmang_desktop_install::preview::Info;
 const MIB: f64 = 1024.0 * 1024.0;
 const STEPS: [&str; 4] = ["检查版本", "下载", "核验", "清理"];
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum StepState {
-    Done,
-    Active,
-    Pending,
-    Cancelling,
-}
-
-pub(super) fn confirm(t: Tool, info: Option<&Info>, cx: &Context<Desk>) -> Div {
-    let title = t.title();
+pub(super) fn confirm(
+    tool: Tool,
+    info: Option<&Info>,
+    width: f32,
+    theme: ToolsTheme,
+    cx: &Context<Desk>,
+) -> Div {
+    let compact = LayoutSize::from_width(width).is_compact();
+    let title = tool.title();
     let detail = if cfg!(target_os = "macos") {
         "将访问厂商并下载完整安装包到临时目录，解压后核对发布者与版本，完成后清理临时文件。"
     } else {
@@ -25,83 +25,150 @@ pub(super) fn confirm(t: Tool, info: Option<&Info>, cx: &Context<Desk>) -> Div {
         .filter(|&bytes| bytes > 0)
         .map(|bytes| {
             let size = format_mib(bytes);
-            wrap_row(6.0).child(badge(format!("最近查询大小 {size}"), BLUE))
+            ToolsTheme::wrap_row(6.0)
+                .child(theme.badge("仅下载核验", Tone::Info))
+                .child(theme.badge(format!("最近查询大小 {size}"), Tone::Neutral))
         });
-    let notes = stack()
-        .gap(px(4.0))
-        .child(small("不会执行或安装该软件，也不会读写其他软件的配置。"))
-        .child(small("安装包可能有几百 MB，请留意网络流量和剩余磁盘空间。"));
-    let actions = wrap_row(9.0)
-        .child(control(
-            interactive("tool-confirm", Desk::approve_tool, cx),
-            I::Check,
+
+    let header = row()
+        .w_full()
+        .min_w_0()
+        .items_center()
+        .gap(px(10.0))
+        .child(theme.tool_logo(tool, if compact { 32.0 } else { 38.0 }))
+        .child(
+            stack()
+                .flex_1()
+                .min_w_0()
+                .gap(px(3.0))
+                .child(theme.heading(format!("验证 {title} 官方安装包")))
+                .child(theme.detail_text(detail)),
+        );
+
+    let notes = theme
+        .subcard()
+        .gap(px(6.0))
+        .child(theme.detail_text("不会执行或安装该软件，也不会读写其他软件的配置。"))
+        .child(theme.note("安装包可能有几百 MB，请留意网络流量和剩余磁盘空间。"));
+
+    let actions = ToolsTheme::wrap_row(9.0)
+        .child(theme.control(
+            "tool-confirm",
+            Desk::approve_tool,
+            Some(I::Check),
             "下载并验证",
-            true,
+            ButtonKind::Primary,
+            cx,
         ))
-        .child(control(
-            interactive("tool-dismiss", Desk::dismiss_tool, cx),
-            I::X,
+        .child(theme.control(
+            "tool-dismiss",
+            Desk::dismiss_tool,
+            Some(I::X),
             "取消",
-            false,
+            ButtonKind::Secondary,
+            cx,
         ));
-    home::frame()
-        .gap(px(15.0))
-        .child(heading(format!("验证 {title} 官方安装包")))
-        .child(div().child(detail))
+
+    theme
+        .card_for(width)
+        .child(header)
         .children(size_row)
         .child(notes)
-        .child(rule())
+        .child(theme.divider())
         .child(actions)
 }
 
-pub(super) fn progress(stage: official::Stage, cancelled: bool, cx: &Context<Desk>) -> Div {
+pub(super) fn progress(
+    tool: Tool,
+    stage: official::Stage,
+    cancelled: bool,
+    width: f32,
+    theme: ToolsTheme,
+    cx: &Context<Desk>,
+) -> Div {
+    let compact = LayoutSize::from_width(width).is_compact();
     let idx = step_index(&stage);
     let states = step_states(idx, cancelled);
     let (badge_text, badge_tone) = status_badge(&stage, cancelled);
     let (stage_label, note, note_tone) = stage_copy(&stage, cancelled);
 
-    let header = wrap_row(8.0)
-        .child(badge(badge_text, badge_tone))
-        .child(small(stage_label));
-    let steps = row().flex_wrap().gap(px(8.0)).children(
-        STEPS
-            .into_iter()
-            .zip(states)
-            .map(|(label, state)| step_cell(label, state)),
-    );
+    let header = row()
+        .w_full()
+        .min_w_0()
+        .items_center()
+        .gap(px(10.0))
+        .child(theme.tool_logo(tool, if compact { 30.0 } else { 36.0 }))
+        .child(
+            stack()
+                .flex_1()
+                .min_w_0()
+                .gap(px(4.0))
+                .child(
+                    ToolsTheme::wrap_row(8.0)
+                        .child(theme.heading(tool.title()))
+                        .child(theme.badge(badge_text, badge_tone)),
+                )
+                .child(theme.detail_text(stage_label)),
+        );
+
     let transfer = match stage {
-        official::Stage::Downloading(done, total) => Some(download_bar(done, total, cancelled)),
+        official::Stage::Downloading(done, total) => {
+            Some(download_bar(done, total, cancelled, theme))
+        }
         official::Stage::CheckingVersion
         | official::Stage::Extracting
         | official::Stage::Outdated { .. }
         | official::Stage::Verifying
         | official::Stage::Cleaning => None,
     };
+
+    let note_icon = match note_tone {
+        Tone::Warn => I::TriangleAlert,
+        Tone::Info => I::Info,
+        _ => I::ShieldCheck,
+    };
+
     let can_cancel = !cancelled
         && !matches!(
             stage,
             official::Stage::Cleaning | official::Stage::Outdated { .. }
         );
     let cancel_row = can_cancel.then(|| {
-        let cancel = interactive("cancel-package", Desk::cancel_package, cx);
-        wrap_row(8.0)
-            .child(control(cancel, I::X, "取消验证", false))
-            .child(small("取消后会在当前步骤可中断时停止，并清理临时文件。"))
+        stack()
+            .w_full()
+            .min_w_0()
+            .gap(px(8.0))
+            .child(theme.divider())
+            .child(
+                ToolsTheme::wrap_row(8.0)
+                    .child(theme.control(
+                        "cancel-package",
+                        Desk::cancel_package,
+                        Some(I::X),
+                        "取消验证",
+                        ButtonKind::Secondary,
+                        cx,
+                    ))
+                    .child(
+                        theme
+                            .note("取消后会在当前步骤可中断时停止，并清理临时文件。")
+                            .flex_1(),
+                    ),
+            )
     });
 
-    stack()
-        .gap(px(10.0))
+    theme
+        .card_for(width)
         .child(header)
-        .child(steps)
+        .child(
+            theme
+                .subcard()
+                .child(theme.step_bar(STEPS.into_iter().zip(states))),
+        )
         .children(transfer)
-        .child(small(note).text_color(rgb(note_tone)))
+        .child(theme.banner(note_icon, note_tone, note))
         .children(cancel_row)
 }
-
-pub(super) fn wrap_row(space: f32) -> Div {
-    row().flex_wrap().items_center().gap(px(space))
-}
-
 pub(super) fn format_mib(bytes: u64) -> String {
     let mib = bytes as f64 / MIB;
     if bytes > 0 && mib < 0.1 {
@@ -131,17 +198,17 @@ fn step_states(idx: usize, cancelled: bool) -> [StepState; 4] {
     })
 }
 
-fn status_badge(stage: &official::Stage, cancelled: bool) -> (&'static str, u32) {
+fn status_badge(stage: &official::Stage, cancelled: bool) -> (&'static str, Tone) {
     if cancelled {
-        ("正在取消", GOLD)
+        ("正在取消", Tone::Warn)
     } else if matches!(stage, official::Stage::Cleaning) {
-        ("收尾中", BLUE)
+        ("收尾中", Tone::Info)
     } else {
-        ("验证中", BLUE)
+        ("验证中", Tone::Info)
     }
 }
 
-fn stage_copy(stage: &official::Stage, cancelled: bool) -> (&'static str, &'static str, u32) {
+fn stage_copy(stage: &official::Stage, cancelled: bool) -> (&'static str, &'static str, Tone) {
     let label = match stage {
         official::Stage::CheckingVersion => "检查官方版本",
         official::Stage::Downloading(_, _) => "下载安装包",
@@ -151,45 +218,43 @@ fn stage_copy(stage: &official::Stage, cancelled: bool) -> (&'static str, &'stat
         official::Stage::Cleaning => "清理临时文件",
     };
     let (note, tone) = match (stage, cancelled) {
-        (official::Stage::Cleaning, true) => ("已停止验证，正在清理临时目录中的文件。", GOLD),
-        (_, true) => ("已请求取消，将在当前步骤可中断时停止并清理临时文件。", GOLD),
-        (official::Stage::CheckingVersion, false) => ("正在向厂商确认安装包地址与版本信息。", GREY),
+        (official::Stage::Cleaning, true) => ("已停止验证，正在清理临时目录中的文件。", Tone::Warn),
+        (_, true) => (
+            "已请求取消，将在当前步骤可中断时停止并清理临时文件。",
+            Tone::Warn,
+        ),
+        (official::Stage::CheckingVersion, false) => {
+            ("正在向厂商确认安装包地址与版本信息。", Tone::Neutral)
+        }
         (official::Stage::Downloading(done, total), false) => {
             if *total > 0 && *done >= *total {
-                ("安装包已下载完成，即将进入核对阶段。", BLUE)
+                ("安装包已下载完成，即将进入核对阶段。", Tone::Info)
             } else {
-                ("正在下载到临时目录，核对完成后会清理，不会安装。", GREY)
+                (
+                    "正在下载到临时目录，核对完成后会清理，不会安装。",
+                    Tone::Neutral,
+                )
             }
         }
-        (official::Stage::Extracting, false) => {
-            ("正在临时目录解压安装包，准备核对发布者与版本。", GREY)
-        }
+        (official::Stage::Extracting, false) => (
+            "正在临时目录解压安装包，准备核对发布者与版本。",
+            Tone::Neutral,
+        ),
         (official::Stage::Outdated { .. }, false) => {
-            ("安装包版本低于厂商公布的版本，正在停止验证。", GOLD)
+            ("安装包版本低于厂商公布的版本，正在停止验证。", Tone::Warn)
         }
-        (official::Stage::Verifying, false) => ("正在核对发布者签名与版本，不会执行软件。", GREY),
-        (official::Stage::Cleaning, false) => ("核对已结束，正在清理临时目录中的文件。", BLUE),
+        (official::Stage::Verifying, false) => {
+            ("正在核对发布者签名与版本，不会执行软件。", Tone::Neutral)
+        }
+        (official::Stage::Cleaning, false) => {
+            ("核对已结束，正在清理临时目录中的文件。", Tone::Info)
+        }
     };
     (label, note, tone)
 }
 
-pub(super) fn step_cell(label: &'static str, state: StepState) -> Div {
-    let (bar, text) = match state {
-        StepState::Done => (rgb(MINT), rgb(MINT)),
-        StepState::Active => (rgb(BLUE), rgb(TEXT)),
-        StepState::Pending => (tint(GREY, 0.24), rgb(GREY)),
-        StepState::Cancelling => (rgb(GOLD), rgb(GOLD)),
-    };
-    stack()
-        .flex_1()
-        .min_w(px(64.0))
-        .gap(px(4.0))
-        .child(div().w_full().h(px(4.0)).rounded(px(2.0)).bg(bar))
-        .child(small(label).text_color(text))
-}
-
-pub(super) fn download_bar(done: u64, total: u64, cancelled: bool) -> Div {
-    let fill = if cancelled { GOLD } else { BLUE };
+pub(super) fn download_bar(done: u64, total: u64, cancelled: bool, theme: ToolsTheme) -> Div {
+    let tone = if cancelled { Tone::Warn } else { Tone::Info };
     if total == 0 {
         let downloaded = if done == 0 {
             "正在等待厂商数据".to_string()
@@ -197,51 +262,34 @@ pub(super) fn download_bar(done: u64, total: u64, cancelled: bool) -> Div {
             let size = format_mib(done);
             format!("已下载 {size}")
         };
-        return stack()
-            .gap(px(6.0))
+        return theme
+            .subcard()
             .child(
-                wrap_row(8.0)
+                ToolsTheme::wrap_row(8.)
                     .justify_between()
-                    .child(small(downloaded).text_color(rgb(TEXT)))
-                    .child(small("总大小未知").text_color(rgb(GREY))),
+                    .child(theme.detail_text(downloaded))
+                    .child(theme.note("总大小未知")),
             )
-            .child(
-                div()
-                    .w_full()
-                    .h(px(6.0))
-                    .rounded(px(3.0))
-                    .bg(tint(GREY, 0.22)),
-            );
+            .child(theme.progress_indeterminate(tone));
     }
     let ratio = download_ratio(done, total);
     let percent = download_percent(done, total);
     let done_mib = done as f64 / MIB;
     let total_mib = total as f64 / MIB;
     let summary = format!("{done_mib:.1} / {total_mib:.1} MiB");
-    let track = div()
-        .w_full()
-        .h(px(6.0))
-        .rounded(px(3.0))
-        .overflow_hidden()
-        .bg(tint(GREY, 0.22))
-        .when(ratio > 0.0, |bar| {
-            bar.child(
-                div()
-                    .h(px(6.0))
-                    .w(gpui::relative(ratio))
-                    .rounded(px(3.0))
-                    .bg(rgb(fill)),
-            )
-        });
-    stack()
-        .gap(px(6.0))
+    theme
+        .subcard()
         .child(
-            wrap_row(8.0)
+            ToolsTheme::wrap_row(8.)
                 .justify_between()
-                .child(small(summary).text_color(rgb(TEXT)))
-                .child(small(format!("{percent}%")).text_color(rgb(fill))),
+                .child(theme.detail_text(summary).font_weight(FontWeight::MEDIUM))
+                .child(
+                    theme
+                        .note(format!("{percent}%"))
+                        .text_color(rgb(theme.tone_colors(tone).0)),
+                ),
         )
-        .child(track)
+        .child(theme.progress_bar(ratio, tone))
 }
 
 fn download_ratio(done: u64, total: u64) -> f32 {
@@ -260,10 +308,6 @@ fn download_percent(done: u64, total: u64) -> u8 {
     }
     let pct = u128::from(done) * 100 / u128::from(total);
     pct.min(99) as u8
-}
-
-fn tint(hex: u32, alpha: f32) -> Rgba {
-    rgba(hex << 8 | (alpha * 255.0).round() as u32)
 }
 
 #[cfg(test)]

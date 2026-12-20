@@ -1,3 +1,4 @@
+use super::theme::{ButtonKind, LayoutSize, Tone, ToolsTheme};
 use super::*;
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -205,78 +206,114 @@ fn build(tool: Tool, mode: ProfileMode, connected: bool) -> MenuSpec {
     }
 }
 
-fn choice_row(tool_key: usize, choice: Choice, cx: &Context<Desk>) -> Div {
+fn action_icon(action: Action) -> I {
+    match action {
+        Action::Account => I::CircleUserRound,
+        Action::Official => I::ShieldCheck,
+        Action::Manual => I::KeyRound,
+        Action::DeepSeek => I::Sparkles,
+        Action::More => I::SlidersHorizontal,
+    }
+}
+
+fn choice_row(
+    tool_key: usize,
+    choice: Choice,
+    compact: bool,
+    theme: ToolsTheme,
+    cx: &Context<Desk>,
+) -> Div {
+    let label_row = ToolsTheme::wrap_row(6.).child(
+        div()
+            .text_size(px(13.5))
+            .line_height(px(19.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(if choice.disabled {
+                theme.muted
+            } else {
+                theme.text
+            }))
+            .child(choice.label),
+    );
+
     let text = stack()
         .flex_1()
         .min_w_0()
         .gap(px(2.))
+        .child(label_row)
         .child(
-            div()
+            theme
+                .detail_text(choice.description)
                 .w_full()
-                .text_size(px(14.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(choice.label),
-        )
-        .child(
-            small(choice.description)
-                .w_full()
-                .text_color(rgb(if choice.disabled { GREY } else { SUBTLE })),
+                .text_color(rgb(if choice.disabled {
+                    theme.muted
+                } else {
+                    theme.detail
+                })),
         );
+
     if choice.disabled {
-        return row()
-            .w_full()
-            .min_w_0()
-            .gap(px(8.))
-            .px(px(12.))
-            .py(px(10.))
-            .rounded(px(8.))
-            .border_1()
-            .bg(rgb(NIGHT))
-            .border_color(rgba(GREY << 8 | 0x22))
-            .text_color(rgb(GREY))
+        return theme
+            .disabled_row()
+            .flex_shrink_0()
+            .py(px(if compact { 8. } else { 10. }))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .child(glyph(I::Circle, 15.).text_color(rgb(theme.muted))),
+            )
             .child(text)
             .when(choice.checked, |d| {
-                d.child(div().flex_shrink_0().child(glyph(I::Check, 15.)))
+                d.child(
+                    div()
+                        .flex_shrink_0()
+                        .child(glyph(I::Check, 15.).text_color(rgb(theme.muted))),
+                )
             })
-            .child(badge("未开放", GREY));
+            .child(theme.badge("未开放", Tone::Neutral));
     }
+
     let action = choice.action;
-    let btn = interactive(
-        ("source-menu", tool_key * 8 + action as usize),
-        move |s, w, c| s.source_action(action, w, c),
-        cx,
-    )
-    .aria_label(choice.label)
-    .w_full()
-    .px(px(12.))
-    .py(px(10.))
-    .border_1()
-    .text_color(rgb(TEXT))
-    .when(choice.checked, |d| {
-        d.bg(rgb(ACTIVE)).border_color(rgba(GOLD << 8 | 0x66))
-    })
-    .when(!choice.checked, |d| {
-        d.bg(rgb(NIGHT)).border_color(rgba(GREY << 8 | 0x33))
-    })
-    .child(text)
-    .when(choice.checked, |d| {
-        d.child(
-            row()
-                .flex_shrink_0()
-                .gap(px(6.))
-                .child(badge("编辑中", GOLD))
-                .child(div().text_color(rgb(GOLD)).child(glyph(I::Check, 15.))),
+    let lead = if choice.checked {
+        glyph(I::CircleCheck, 16.).text_color(rgb(theme.accent))
+    } else {
+        glyph(action_icon(action), 15.).text_color(rgb(theme.detail))
+    };
+    let btn = theme
+        .choice_row(
+            theme.action(
+                ("source-menu", tool_key * 8 + action as usize),
+                move |s, w, c| s.source_action(action, w, c),
+                cx,
+            ),
+            choice.checked,
         )
-    })
-    .when(!choice.checked, |d| {
-        d.child(
-            div()
-                .flex_shrink_0()
-                .text_color(rgb(SUBTLE))
-                .child(glyph(I::ArrowRight, 14.)),
-        )
-    });
-    div().w_full().min_w_0().child(btn)
+        .aria_label(choice.label)
+        .py(px(if compact { 8. } else { 10. }))
+        .child(div().flex_shrink_0().child(lead))
+        .child(text)
+        .when(choice.checked, |d| {
+            d.child(
+                row()
+                    .flex_shrink_0()
+                    .gap(px(6.))
+                    .child(theme.badge("编辑中", Tone::Accent))
+                    .child(
+                        div()
+                            .text_color(rgb(theme.accent))
+                            .child(glyph(I::Check, 15.)),
+                    ),
+            )
+        })
+        .when(!choice.checked, |d| {
+            d.child(
+                div()
+                    .flex_shrink_0()
+                    .text_color(rgb(theme.muted))
+                    .child(glyph(I::ArrowRight, 14.)),
+            )
+        });
+    div().w_full().min_w_0().flex_shrink_0().child(btn)
 }
 
 pub(super) fn allowed(tool: Tool, action: Action) -> bool {
@@ -288,87 +325,108 @@ pub(super) fn allowed(tool: Tool, action: Action) -> bool {
             .any(|ch| !ch.disabled && ch.action == action)
 }
 
-pub(super) fn render(tool: Tool, mode: ProfileMode, connected: bool, cx: &Context<Desk>) -> Div {
+pub(super) fn render(
+    tool: Tool,
+    mode: ProfileMode,
+    connected: bool,
+    width: f32,
+    theme: ToolsTheme,
+    cx: &Context<Desk>,
+) -> Div {
     let spec = build(tool, mode, connected);
-    let cancel = control(
-        interactive("source-menu-cancel", Desk::dismiss_tool, cx),
-        I::X,
+    let size = LayoutSize::from_width(width);
+    let compact = size.is_compact();
+    let cancel = theme.control(
+        "source-menu-cancel",
+        Desk::dismiss_tool,
+        Some(I::X),
         "取消",
-        false,
+        ButtonKind::Ghost,
+        cx,
     );
-    let header = row()
-        .w_full()
-        .gap(px(8.))
+    let header = ToolsTheme::wrap_row(8.)
         .child(
-            heading("用哪个账号使用 AI")
-                .flex_1()
-                .min_w_0()
-                .text_color(rgb(TEXT)),
+            row()
+                .size(px(28.))
+                .flex_shrink_0()
+                .justify_center()
+                .rounded(px(8.))
+                .bg(rgb(theme.accent_soft))
+                .border_1()
+                .border_color(rgb(theme.accent_border))
+                .child(glyph(I::SlidersHorizontal, 15.).text_color(rgb(theme.accent))),
         )
+        .child(theme.heading("用哪个账号使用 AI").flex_1().min_w_0())
         .child(cancel);
+
     let active = spec.choices.iter().any(|choice| choice.checked);
-    let meta = row()
+    let meta = ToolsTheme::wrap_row(6.)
+        .child(theme.badge(spec.tool_name, Tone::Neutral))
+        .when(active, |d| d.child(theme.badge(chip(mode), Tone::Accent)))
+        .when(!connected, |d| d.child(theme.badge("示例模式", Tone::Info)));
+
+    let status = if connected {
+        theme.detail_text(status_hint(true)).w_full()
+    } else {
+        theme
+            .banner(I::Info, Tone::Info, status_hint(false))
+            .py(px(if compact { 7. } else { 9. }))
+    };
+
+    let list = stack()
         .w_full()
-        .flex_wrap()
-        .gap(px(8.))
-        .child(badge(spec.tool_name, SUBTLE))
-        .when(active, |d| d.child(badge(chip(mode), GOLD)))
-        .when(!connected, |d| d.child(badge("示例模式", BLUE)));
-    let list = stack().w_full().gap(px(8.)).children(
-        spec.choices
-            .into_iter()
-            .map(|c| choice_row(spec.tool_key, c, cx)),
-    );
-    home::frame()
-        .w_full()
-        .min_w_0()
+        .gap(px(if compact { 6. } else { 8. }))
+        .children(
+            spec.choices
+                .into_iter()
+                .map(|c| choice_row(spec.tool_key, c, compact, theme, cx)),
+        );
+
+    theme
+        .card_for(width)
         .child(header)
         .child(meta)
-        .child(
-            small(status_hint(connected))
-                .w_full()
-                .text_color(rgb(SUBTLE)),
-        )
+        .child(status)
         .child(list)
         .when_some(spec.note, |d, note| {
             d.child(
-                div()
-                    .w_full()
-                    .px(px(10.))
-                    .py(px(8.))
-                    .rounded(px(8.))
-                    .bg(rgba(MINT << 8 | 0x17))
-                    .child(small(note).w_full().text_color(rgb(MINT))),
+                theme
+                    .banner(I::Info, Tone::Ok, note)
+                    .py(px(if compact { 7. } else { 9. })),
             )
         })
         .when(spec.more, |d| {
-            let more = interactive(
-                ("source-menu", spec.tool_key * 8 + Action::More as usize),
-                |s, w, c| s.source_action(Action::More, w, c),
-                cx,
-            )
-            .w_full()
-            .px(px(12.))
-            .py(px(10.))
-            .border_1()
-            .bg(rgb(NIGHT))
-            .border_color(rgba(GREY << 8 | 0x33))
-            .text_color(rgb(TEXT))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(px(13.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("更多配置…"),
-            )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .text_color(rgb(SUBTLE))
-                    .child(glyph(I::ArrowRight, 14.)),
-            );
-            d.child(rule()).child(more)
+            let more = theme
+                .choice_row(
+                    theme.action(
+                        ("source-menu", spec.tool_key * 8 + Action::More as usize),
+                        |s, w, c| s.source_action(Action::More, w, c),
+                        cx,
+                    ),
+                    false,
+                )
+                .py(px(if compact { 8. } else { 10. }))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .child(glyph(I::SlidersHorizontal, 15.).text_color(rgb(theme.info))),
+                )
+                .child(
+                    stack().flex_1().min_w_0().gap(px(1.)).child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme.text))
+                            .child("更多配置…"),
+                    ),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_color(rgb(theme.muted))
+                        .child(glyph(I::ArrowRight, 14.)),
+                );
+            d.child(theme.divider()).child(more)
         })
 }
 

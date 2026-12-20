@@ -1,3 +1,4 @@
+use super::super::view::AccountTheme;
 use super::*;
 
 struct Field {
@@ -114,6 +115,7 @@ impl Editor {
     }
 
     pub fn render(&self, desk: &Desk, cx: &Context<Desk>) -> Div {
+        let style = AccountTheme::new(desk.light);
         let primary = desk.account.realm == Realm::Xingmang;
         let b = &desk.account.billing;
         let tip = if primary {
@@ -121,10 +123,10 @@ impl Editor {
         } else {
             "日期含结束日，留空时自动查询最近七天。筛选只适用于当前账号。"
         };
-        let mut body = panel()
+        let mut body = panel(style)
             .p(px(18.))
             .gap(px(14.))
-            .child(small(tip).line_height(px(20.)));
+            .child(style.note(tip).line_height(px(20.)));
         for pair in self.fields.chunks(2) {
             let mut line = row().gap(px(16.));
             for f in pair {
@@ -139,13 +141,16 @@ impl Editor {
                 .font_family(FONT)
                 .text_size(px(13.))
                 .rounded(px(7.))
-                .bg(rgb(NIGHT));
+                .text_color(rgb(style.text))
+                .border_1()
+                .border_color(rgb(style.border))
+                .bg(rgb(style.pick(0xffffff, 0x101116)));
                 line = line.child(
                     stack()
                         .flex_1()
                         .min_w_0()
                         .gap(px(5.))
-                        .child(small(f.label))
+                        .child(style.note(f.label))
                         .child(input),
                 );
             }
@@ -156,18 +161,18 @@ impl Editor {
         } else {
             "密钥和分组请填写数字编号。"
         };
-        body.child(rule()).child(
+        body.child(style.divider()).child(
             row()
                 .gap(px(10.))
-                .child(small(hint))
+                .child(style.note(hint))
                 .child(gap())
-                .child(control(
+                .child(style.button(
                     desk.account_action("usage-reset", Do::Billing(Action::Reset), cx),
                     I::RotateCcw,
                     "重置",
                     false,
                 ))
-                .child(control(
+                .child(style.button(
                     desk.account_action("usage-apply", Do::Billing(Action::Apply), cx),
                     I::Search,
                     "应用筛选",

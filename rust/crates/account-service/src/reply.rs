@@ -122,7 +122,7 @@ fn data<T: DeserializeOwned>(
     })
 }
 
-struct PrivateText(Zeroizing<String>);
+pub(super) struct PrivateText(Zeroizing<String>);
 
 impl<'de> Deserialize<'de> for PrivateText {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -131,7 +131,7 @@ impl<'de> Deserialize<'de> for PrivateText {
 }
 
 impl PrivateText {
-    fn opaque(self, max: usize) -> Option<Zeroizing<String>> {
+    pub(super) fn opaque(self, max: usize) -> Option<Zeroizing<String>> {
         (!self.0.is_empty() && self.0.len() <= max && self.0.bytes().all(|b| b.is_ascii_graphic()))
             .then_some(self.0)
     }
@@ -139,13 +139,13 @@ impl PrivateText {
 
 #[derive(Deserialize)]
 #[serde(untagged)]
-enum Expiry {
+pub(super) enum Expiry {
     Seconds(u64),
     Timestamp(String),
 }
 
 impl Expiry {
-    fn millis(self) -> Result<u64, Failure> {
+    pub(super) fn millis(self) -> Result<u64, Failure> {
         match self {
             Self::Seconds(seconds) => seconds.checked_mul(1000).ok_or(Failure::Network),
             Self::Timestamp(value) => OffsetDateTime::parse(&value, &Rfc3339)

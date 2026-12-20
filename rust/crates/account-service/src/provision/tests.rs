@@ -681,6 +681,93 @@ fn manual_model_check_has_no_account_key_operations_and_cannot_be_reused_after_c
 }
 
 #[test]
+fn codex_locale_is_local_and_preserves_the_session_and_key_for_new_launch_reviews() {
+    struct NoRequests;
+    impl Exchange for NoRequests {
+        fn send(&self, _: Route, _: Call<'_>) -> std::result::Result<Response, Failure> {
+            panic!("locale preferences must not contact the account service")
+        }
+    }
+
+    for site in [Xingmang, Legacy] {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        let session = sample(site);
+        let mut permit = session.installation().unwrap();
+        let stop = AtomicBool::new(false);
+        let tool = Tool::Codex;
+        let request = request(&permit, tool);
+        assert!(
+            permit
+                .link(base, request, Line::Direct, &stop)
+                .outcome
+                .report
+                .linked()
+        );
+        let review = || {
+            session
+                .installation()
+                .unwrap()
+                .review_launch(base, tool, 1)
+                .unwrap()
+        };
+        let pending = review();
+        permit.owner.wire = Arc::new(NoRequests);
+        assert_eq!(permit.read_codex_locale(base), Ok(ConfiguredLocale::Unset));
+        let save = || permit.apply_codex_locale(base, 1, Locale::Chinese, &stop);
+        stop.store(true, Ordering::Release);
+        assert!(save().is_err());
+        stop.store(false, Ordering::Release);
+        assert!(
+            permit
+                .apply_codex_locale(base, 2, Locale::Chinese, &stop)
+                .is_err()
+        );
+        assert_eq!(permit.read_codex_locale(base), Ok(ConfiguredLocale::Unset));
+        assert_eq!(save(), Ok(true));
+        assert_eq!(
+            permit.read_codex_locale(base),
+            Ok(ConfiguredLocale::Explicit(Locale::Chinese))
+        );
+        assert!(pending.verify(&stop).is_err());
+        let confirmed = review();
+        assert_eq!(save(), Ok(false));
+        assert!(confirmed.verify(&stop).unwrap().check().is_ok());
+    }
+}
+
+#[test]
+fn codex_locale_never_initializes_a_profile_or_reuses_a_signed_out_permit() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path();
+    let session = sample(Xingmang);
+    let permit = session.installation().unwrap();
+    let stop = AtomicBool::new(false);
+    let save = || permit.apply_codex_locale(base, 1, Locale::System, &stop);
+    assert!(permit.read_codex_locale(base).is_err());
+    assert!(save().is_err());
+    assert!(!base.join("profiles").exists());
+    let tool = Tool::Codex;
+    assert!(
+        permit
+            .link(base, request(&permit, tool), Line::Direct, &stop)
+            .outcome
+            .report
+            .linked()
+    );
+    let before = auto_apply::Selection::start(base, tool).unwrap();
+    drop(session);
+    let later = sample(Xingmang);
+    assert_eq!(permit.read_codex_locale(base), Err(STALE_LOCALE));
+    assert_eq!(save(), Err(STALE_LOCALE));
+    assert_eq!(
+        later.installation().unwrap().read_codex_locale(base),
+        Ok(ConfiguredLocale::Unset)
+    );
+    before.current().unwrap();
+}
+
+#[test]
 fn launch_revalidates_every_linked_tool_and_revokes_old_logins() {
     for site in [Xingmang, Legacy] {
         for tool in [Tool::Claude, Tool::Codex, Tool::Grok, Tool::AntigravityCli] {

@@ -17,26 +17,66 @@ use std::{
 };
 use xingmang_cli_config::{
     auto_apply::{self, Material},
+    codex_prefs::{ConfiguredLocale, Locale, isolated},
     groups::{GroupListing, managed_cli_profile, managed_key_name, resolve_group_listing},
     managed::{
         CachedManaged, ManagedCreation, ManagedDecision, ManagedError, ManagedOwner, ManagedRecord,
-        ManagedResolver, ManagedSession, ManagedSnapshot,
+        ManagedResolver, ManagedSession, ManagedSnapshot, replacement::Pending as Replacement,
     },
     model_choices::{self, ModelChoices},
     post_install::Request,
 };
 use xingmang_install_core::Tool;
 
-mod decode;
+pub(crate) mod decode;
 mod picker;
-mod protocol;
+pub(crate) mod protocol;
+mod replacement;
 pub use picker::{KeyMenu, LaunchReview, ModelMenu, VerifiedLaunch};
 pub(crate) use protocol::Op;
+pub(crate) use replacement::KeyWrite;
 #[cfg(test)]
 mod tests;
 
 #[derive(Default)]
-pub(crate) struct AccountWork(Mutex<Ledger>, auto_apply::Ownership);
+pub(crate) struct AccountWork(
+    Mutex<Ledger>,
+    auto_apply::Ownership,
+    pub(crate) crate::keys::State,
+    pub(crate) crate::chat::State,
+);
+
+impl AccountWork {
+    // Hold the same lock as automatic provisioning while changing a key.
+    // A busy worker is never a reason to retry a paid-account write.
+    pub(crate) fn key_write(&self) -> std::result::Result<KeyWrite<'_>, Failure> {
+        self.0.try_lock().map(KeyWrite).map_err(|_| Failure::Busy)
+    }
+
+    pub(crate) fn managed_id(
+        &self,
+        root: &Path,
+        scope: xingmang_cli_config::post_install::Scope,
+        tool: Tool,
+    ) -> Option<u64> {
+        let (source, Some(id)) = self.key_source(root, scope, tool).ok()? else {
+            return None;
+        };
+        if source != xingmang_cli_config::post_install::Source::Managed(scope.account) {
+            return None;
+        }
+        if !self.key_current(id) {
+            return None;
+        }
+        self.0
+            .try_lock()
+            .ok()?
+            .cache
+            .iter()
+            .any(|r| r.tool == tool && r.id == id)
+            .then_some(id)
+    }
+}
 
 #[derive(Default)]
 struct Ledger {
@@ -74,6 +114,7 @@ pub enum Problem {
     Selection(ManagedError),
     Models,
     Unconfirmed,
+    Replacement,
 }
 
 impl Problem {
@@ -81,6 +122,7 @@ impl Problem {
         match self {
             Self::Models => "未能核对这把密钥的可用型号，未写入配置。请检查线路和分组。",
             Self::Unconfirmed => "密钥创建结果待核对，请稍后重新检查。不会再提交一次创建。",
+            Self::Replacement => "无法核对密钥换新进度或原额度，请到个人中心核对。",
             Self::Selection(err) => err.message(realm),
             Self::Account(Failure::SessionLost | Failure::Stale | Failure::WrongRealm) => {
                 "登录已改变，请重新确认当前账号。"
@@ -108,7 +150,55 @@ pub struct LinkResult {
     pub problem: Option<Problem>,
 }
 
+const STALE_LOCALE: &str = "登录已改变，请重新确认当前账号。";
+
 impl Installation {
+    /// Read only the language choice from the shared trial profile. A permit
+    /// can expire during local I/O, including while waiting for a writer.
+    pub fn read_codex_locale(
+        &self,
+        root: &Path,
+    ) -> std::result::Result<ConfiguredLocale, &'static str> {
+        if !self.current() {
+            return Err(STALE_LOCALE);
+        }
+        let locale = isolated::read_locale(root);
+        if !self.current() {
+            return Err(STALE_LOCALE);
+        }
+        locale
+    }
+
+    /// Change only the Desktop locale in the preview area. Reuse this
+    /// session's ownership registry without requesting account material.
+    pub fn apply_codex_locale(
+        &self,
+        root: &Path,
+        generation: u64,
+        choice: Locale,
+        stop: &AtomicBool,
+    ) -> std::result::Result<bool, &'static str> {
+        if !self.current() {
+            return Err(STALE_LOCALE);
+        }
+        if stop.load(Ordering::Acquire) {
+            return Err("已取消保存 Codex 桌面端语言设置。");
+        }
+        let scope = xingmang_cli_config::post_install::Scope {
+            account: self.account(),
+            generation,
+        };
+        let current = || self.current() && !stop.load(Ordering::Acquire);
+        let changed = self
+            .provisioning
+            .1
+            .apply_codex_locale(root, scope, choice, current)?;
+        if !current() {
+            return Err("任务或登录状态已变化，请重新读取 Codex 桌面端语言设置。");
+        }
+        Ok(changed)
+    }
+
     /// Change only a verified tool's route, without any account API writes.
     pub fn follow_profile(
         &self,
@@ -125,15 +215,40 @@ impl Installation {
         } else {
             line
         };
+        if !current() {
+            return Err(STALE_LOCALE);
+        }
+        if xingmang_cli_config::TOOLS.contains(&tool)
+            && xingmang_cli_config::managed::replacement::get(root, scope.account, tool)?.is_some()
+        {
+            return Ok(None);
+        }
         self.provisioning.1.follow(root, scope, tool, line, current)
     }
 
     /// Only call after an explicit confirmation for this account and tool.
     /// A pre-existing, unowned profile stops the operation before any network I/O.
     pub fn link(&self, root: &Path, request: Request, line: Line, stop: &AtomicBool) -> LinkResult {
+        self.link_checked(root, request, line, stop, None)
+    }
+
+    pub(crate) fn link_checked(
+        &self,
+        root: &Path,
+        request: Request,
+        line: Line,
+        stop: &AtomicBool,
+        expected: Option<Replacement>,
+    ) -> LinkResult {
         let mut problem = None;
-        let current =
-            || request.scope.is_some_and(|s| s.account == self.account()) && self.current();
+        let selected = std::cell::Cell::new(None::<u64>);
+        let current = || {
+            request.scope.is_some_and(|s| s.account == self.account())
+                && self.current()
+                && selected
+                    .get()
+                    .is_none_or(|id| self.provisioning.key_current(id))
+        };
         let line = if self.account().realm() == Realm::Legacy {
             self.line()
         } else {
@@ -155,11 +270,23 @@ impl Installation {
                     stop,
                     start: Instant::now(),
                 };
-                attempt.material().map_err(|e| {
-                    problem = Some(e);
-                    e.message(self.account().realm())
-                })
+                attempt
+                    .material(root, expected)
+                    .inspect(|m| selected.set(m.key_id))
+                    .map_err(|e| {
+                        problem = Some(e);
+                        e.message(self.account().realm())
+                    })
             });
+        if outcome.report.linked()
+            && current()
+            && let (Some(scope), Some(id)) = (request.scope, selected.get())
+            && let Err(e) = self
+                .provisioning
+                .complete_replacement(root, scope, request.tool, id)
+        {
+            problem = Some(e);
+        }
         LinkResult { outcome, problem }
     }
 }
@@ -200,6 +327,14 @@ impl Attempt<'_> {
     }
     fn op(&self, operation: Op) -> Result<Body> {
         let auth = self.permit.authorized()?;
+        if self.client().wire.practice_keys() {
+            let op = crate::keys::Operation::new(
+                auth.account,
+                crate::keys::Action::Common(operation),
+                &self.permit.provisioning.2,
+            );
+            return self.send(self.client(), Call::Keys(&auth, op));
+        }
         self.send(self.client(), Call::Tool(&auth, operation))
     }
 
@@ -341,7 +476,7 @@ impl Attempt<'_> {
                 issued: None,
             });
             let slot = ledger.pending.last_mut().ok_or(Problem::Unconfirmed)?;
-            self.issue(op, request, inv, slot)
+            self.issue(op, request, inv, &mut slot.issued)
                 .map_err(|_| Problem::Unconfirmed)?;
         }
         Ok(decision)
@@ -352,7 +487,7 @@ impl Attempt<'_> {
         op: Op,
         request: &ManagedCreation,
         inv: &Inventory,
-        slot: &mut Pending,
+        issued: &mut Option<u64>,
     ) -> Result<()> {
         let raw = self.op(op)?;
         if self.realm() == Realm::Xingmang {
@@ -367,7 +502,7 @@ impl Attempt<'_> {
         {
             return Err(ManagedError::Conflict.into());
         }
-        slot.issued = Some(row.id);
+        *issued = Some(row.id);
         if let Some(op) = protocol::end_time(&row, request, now() / 1000)? {
             let updated = protocol::legacy_receipt(self.account(), &inv.groups, &self.op(op)?)?;
             if updated.id != row.id
@@ -381,7 +516,7 @@ impl Attempt<'_> {
         }
         Ok(())
     }
-    fn material(&self) -> Result<Material> {
+    fn material(&self, root: &Path, expected: Option<Replacement>) -> Result<Material> {
         self.check()?;
         let mut ledger = self
             .permit
@@ -396,7 +531,11 @@ impl Attempt<'_> {
             return Err(Failure::Stale.into());
         }
         let mut inv = self.list()?;
-        let mut decision = self.select(&inv, &profile.name, &mut ledger)?;
+        let mut decision =
+            match self.replacing(root, &mut inv, &profile.name, &mut ledger, expected)? {
+                Some(decision) => decision,
+                None => self.select(&inv, &profile.name, &mut ledger)?,
+            };
         if matches!(decision, ManagedDecision::Create(_)) {
             inv = self.list()?;
             decision = self.select(&inv, &profile.name, &mut ledger)?;
@@ -409,6 +548,9 @@ impl Attempt<'_> {
             .iter()
             .find(|r| r.id == id && r.group == group)
             .ok_or(ManagedError::Incomplete)?;
+        if !self.permit.provisioning.key_current(id) {
+            return Err(Failure::Stale.into());
+        }
         let raw = self.op(Op::Detail(id))?;
         let key = protocol::credential(&inv.groups, row, &raw, now() / 1000)?;
         // Never use a login bearer as a model credential, even if repeated
@@ -442,6 +584,9 @@ impl Attempt<'_> {
             return Err(Problem::Models);
         }
         self.check()?;
+        if !self.permit.provisioning.key_current(id) {
+            return Err(Failure::Stale.into());
+        }
         Ok(Material {
             key_id: Some(id),
             key,

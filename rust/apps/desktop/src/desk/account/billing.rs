@@ -40,6 +40,11 @@ enum Tab {
 
 pub(super) struct Billing {
     task: Option<ReadHandle>,
+    // A manual home refresh must not replace a user's selected billing
+    // period, search filters or list page.
+    home_task: Option<(u64, ReadHandle)>,
+    home_overview: Option<Box<Overview>>,
+    overview_profile: std::sync::Weak<()>,
     tab: Tab,
     detail: Option<usize>,
     form: Option<form::Editor>,
@@ -53,6 +58,9 @@ impl Default for Billing {
     fn default() -> Self {
         Self {
             task: None,
+            home_task: None,
+            home_overview: None,
+            overview_profile: std::sync::Weak::new(),
             tab: Tab::Overview,
             detail: None,
             form: None,
@@ -61,6 +69,76 @@ impl Default for Billing {
             overview: None,
             entries: None,
         }
+    }
+}
+
+impl Panel {
+    pub(in crate::desk) fn home_overview(&self) -> Option<&Overview> {
+        let owner = self.profile()?.account;
+        let b = &self.billing;
+        if !b.overview_profile.ptr_eq(&self.profile_stamp()) {
+            return None;
+        }
+        b.home_overview
+            .as_deref()
+            .or(b.overview.as_deref())
+            .filter(|data| data.owner == owner)
+    }
+
+    pub(in crate::desk) fn begin_home_read(&mut self) -> Result<Option<(u64, Reader)>, Failure> {
+        if self.page != Screen::Profile || self.busy || self.billing.loading() {
+            return Err(Failure::Stale);
+        }
+        if self
+            .billing
+            .home_task
+            .as_ref()
+            .is_some_and(|(g, _)| *g == self.generation)
+        {
+            return Ok(None);
+        }
+        let (handle, reader) = self
+            .session
+            .as_ref()
+            .ok_or(Failure::SessionLost)?
+            .reports()?;
+        self.generation = self.generation.wrapping_add(1);
+        self.billing.home_task = Some((self.generation, handle));
+        Ok(Some((self.generation, reader)))
+    }
+
+    pub(in crate::desk) fn finish_home_read(
+        &mut self,
+        generation: u64,
+        result: Result<Overview, Failure>,
+        w: &mut Window,
+        cx: &mut Context<Desk>,
+    ) -> Option<Result<(), Failure>> {
+        if generation != self.generation || self.billing.home_task.as_ref()?.0 != generation {
+            return None;
+        }
+        self.billing.home_task = None;
+        // Legal reading retains the login generation. Release its completed
+        // home request even when the result cannot be shown on this screen.
+        if self.page != Screen::Profile {
+            return None;
+        }
+        Some(match result {
+            Ok(report) if self.profile().is_some_and(|p| p.account == report.owner) => {
+                self.billing.overview_profile = self.profile_stamp();
+                self.billing.home_overview = Some(Box::new(report));
+                Ok(())
+            }
+            Err(Failure::SessionLost) => {
+                self.session = None;
+                self.flow.sign_out();
+                self.reset_form(Screen::Login, w, cx);
+                self.notice = Some(Failure::SessionLost.message());
+                Err(Failure::SessionLost)
+            }
+            Err(e) => Err(e),
+            _ => Err(Failure::Stale),
+        })
     }
 }
 
@@ -239,6 +317,7 @@ impl Desk {
             }
         };
         let (handle, reader) = a.session.as_ref().ok_or(Failure::SessionLost)?.reports()?;
+        b.home_task = None;
         b.task = Some(handle);
         a.generation = a.generation.wrapping_add(1);
         let generation = a.generation;
@@ -273,6 +352,7 @@ impl Desk {
             return;
         }
         let owner = a.profile().map(|p| p.account);
+        let stamp = a.profile_stamp();
         let b = &mut a.billing;
         match result {
             Ok(Ready::Overview(range, info)) if Some(info.owner) == owner => {
@@ -281,6 +361,8 @@ impl Desk {
                 }
                 b.tab = Tab::Overview;
                 b.range = range;
+                b.overview_profile = stamp;
+                b.home_overview = None;
                 b.overview = Some(info);
             }
             Ok(Ready::List(range, size, entries)) if Some(entries.owner) == owner => {
@@ -299,6 +381,7 @@ impl Desk {
                 a.flow.sign_out();
                 a.reset_form(Screen::Login, w, cx);
                 a.notice = Some(Failure::SessionLost.message());
+                self.sync_conversation(w, cx);
             }
             Err(e) => a.notice = Some(e.message()),
             _ => a.notice = Some(Failure::Stale.message()),
@@ -319,7 +402,7 @@ fn digits(value: u64) -> String {
     }
     out
 }
-fn wallet(micros: Option<i64>) -> String {
+pub(in crate::desk) fn wallet(micros: Option<i64>) -> String {
     let Some(n) = micros else { return "—".into() };
     let cents = (n.unsigned_abs() + 5_000) / 10_000;
     let sign = if n < 0 && cents != 0 { "-" } else { "" };

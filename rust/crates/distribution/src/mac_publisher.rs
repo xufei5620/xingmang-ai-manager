@@ -29,12 +29,16 @@ fn requirement(tool: Tool) -> Result<String> {
         Tool::AntigravityCli => ("EQHXZ8M8AV", "identifier \"cli\" and "),
         _ => return Err(UNSUPPORTED),
     };
-    Ok(format!(
+    Ok(developer_id(team, identifier))
+}
+
+fn developer_id(team: &str, identifier: &str) -> String {
+    format!(
         "-R={identifier}anchor apple generic and \
          certificate 1[field.1.2.840.113635.100.6.2.6] exists and \
          certificate leaf[field.1.2.840.113635.100.6.1.13] exists and \
          certificate leaf[subject.OU] = \"{team}\""
-    ))
+    )
 }
 
 // Only thin, little-endian mach_header_64 / MH_EXECUTE is in this catalog.
@@ -68,6 +72,10 @@ fn check_header(mut input: impl Read, size: u64, arch: &str) -> Result<()> {
 }
 
 fn codesign(path: &Path, tool: Tool) -> Result<Command> {
+    signature_command(path, requirement(tool)?)
+}
+
+fn signature_command(path: &Path, requirement: String) -> Result<Command> {
     if !path.is_absolute() {
         return Err(INVALID);
     }
@@ -76,7 +84,7 @@ fn codesign(path: &Path, tool: Tool) -> Result<Command> {
     let mut command = Command::new("/usr/bin/codesign");
     command
         .args(["--verify", "--strict"])
-        .arg(requirement(tool)?)
+        .arg(requirement)
         .arg(path)
         .current_dir("/")
         .env_clear()
@@ -126,10 +134,19 @@ fn run(mut command: Command) -> Result<()> {
 }
 
 pub(crate) fn verify(path: &Path, tool: Tool) -> Result<()> {
+    verify_command(path, codesign(path, tool)?)
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn verify_node(path: &Path) -> Result<()> {
+    let rule = developer_id(xingmang_install_core::runtime::MAC_TEAM, "");
+    verify_command(path, signature_command(path, rule)?)
+}
+
+fn verify_command(path: &Path, command: Command) -> Result<()> {
     if !cfg!(target_os = "macos") {
         return Err("当前系统不支持 Mac 签名校验。");
     }
-    let command = codesign(path, tool)?;
     let file = tools::open_source(path)?;
     let before = file.metadata().map_err(|_| INVALID)?;
     #[cfg(unix)]
@@ -236,6 +253,13 @@ mod tests {
                 tool == Tool::AntigravityCli
             );
         }
+    }
+
+    #[test]
+    fn node_keeps_the_developer_id_chain_and_pins_the_foundation() {
+        let rule = developer_id(xingmang_install_core::runtime::MAC_TEAM, "");
+        assert!(rule.starts_with("-R=anchor apple generic and "));
+        assert!(rule.ends_with("certificate leaf[subject.OU] = \"HX7739G8FX\""));
     }
 
     #[test]

@@ -91,17 +91,66 @@ fn ignores_file_aliases_and_sockets_and_refuses_redirected_folders() {
 
 #[cfg(unix)]
 #[test]
-fn preserves_non_utf8_filenames_for_the_host() {
+fn preserves_non_utf8_filenames_for_the_host() -> std::io::Result<()> {
     use std::ffi::OsString;
+    use std::io::Write;
     use std::os::unix::ffi::OsStringExt;
 
-    let dir = tempdir().unwrap();
+    let dir = tempdir()?;
     let path = dir
         .path()
         .join(OsString::from_vec(b"\xff.xmcanvas".to_vec()));
-    fs::write(&path, []).unwrap();
+    let mut file = match File::create(&path) {
+        Ok(file) => file,
+        // Some volumes reject this name before there is a file to enumerate.
+        Err(error) if error.raw_os_error() == Some(libc::EILSEQ) => {
+            return preserves_native_unicode_filenames_for_the_host();
+        }
+        Err(error) => return Err(error),
+    };
+    file.write_all(b"raw filename")?;
+    drop(file);
     let listing = list_projects(dir.path()).unwrap();
+    assert!(!listing.truncated);
+    assert_eq!(listing.entries.len(), 1);
     assert_eq!(listing.entries[0].path, path);
+    assert_eq!(
+        xingmang_storage::read(&listing.entries[0].path).unwrap(),
+        b"raw filename"
+    );
+    Ok(())
+}
+
+#[cfg_attr(windows, test)]
+fn preserves_native_unicode_filenames_for_the_host() -> std::io::Result<()> {
+    let dir = tempdir()?;
+    // Distinct stems keep both accents on volumes that normalize names.
+    let names = [
+        "山海.xmcanvas",
+        "原稿-caf\u{e9}.xmcanvas",
+        "副本-cafe\u{301}.xmcanvas",
+    ];
+    for name in names {
+        fs::write(dir.path().join(name), name.as_bytes())?;
+    }
+    // The native directory entries, not our input spelling, define the paths.
+    let mut native = std::collections::BTreeMap::new();
+    for item in fs::read_dir(dir.path())? {
+        let item = item?;
+        native.insert(item.path(), fs::read(item.path())?);
+    }
+    assert_eq!(native.len(), names.len());
+    let listing = list_projects(dir.path()).unwrap();
+    assert!(!listing.truncated);
+    assert_eq!(listing.entries.len(), native.len());
+    for entry in listing.entries {
+        let expected = native
+            .remove(&entry.path)
+            .expect("expected a native directory entry");
+        assert_eq!(xingmang_storage::read(&entry.path).unwrap(), expected);
+    }
+    assert!(native.is_empty());
+    Ok(())
 }
 
 #[cfg(windows)]

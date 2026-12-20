@@ -826,8 +826,10 @@ impl From<Failure> for Install {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::cell::Cell;
     use std::collections::VecDeque;
     use std::io::{Cursor, repeat, sink};
+    use std::rc::Rc;
     use xingmang_account_core::{AccountId, Realm};
     use xingmang_install_core::Eligibility;
     use xingmang_tool_planner::Tool::{AntigravityDesktop, ClaudeDesktop, CodexDesktop};
@@ -896,6 +898,7 @@ mod tests {
         snapshot: post::Snapshot,
         elevated: bool,
         cancelled: bool,
+        stop_after_write: Option<Rc<Cell<u64>>>,
         queue: VecDeque<Response>,
         requests: Vec<Resource>,
         attempts: Vec<PathBuf>,
@@ -973,6 +976,7 @@ mod tests {
                 snapshot,
                 elevated: false,
                 cancelled: false,
+                stop_after_write: None,
                 queue: VecDeque::new(),
                 requests: vec![],
                 attempts: vec![],
@@ -1113,7 +1117,7 @@ mod tests {
         }
 
         fn cancelled(&self) -> bool {
-            self.cancelled
+            self.cancelled || self.stop_after_write.as_ref().is_some_and(|n| n.get() > 0)
         }
 
         fn now_ms(&self) -> i64 {
@@ -1142,6 +1146,12 @@ mod tests {
             assert_eq!(attempt.parent(), Some(self.root.path()));
             assert!(attempt.is_dir() && !self.attempts.iter().any(|p| p == attempt));
             self.attempts.push(attempt.into());
+            if let Some(total) = &self.stop_after_write {
+                return Ok(Box::new(StopAfterWrite {
+                    file: std::fs::File::create_new(path).unwrap(),
+                    total: Rc::clone(total),
+                }));
+            }
             Ok(Box::new(sink()))
         }
 
@@ -1260,6 +1270,78 @@ mod tests {
             assert_eq!(h.refreshes, [tool]);
             assert_eq!(h.deployed, 1);
         }
+    }
+
+    // Exercise the actual staging file and cancel after the first successful
+    // write, not before opening it or after inspecting the whole package.
+    struct StopAfterWrite {
+        file: std::fs::File,
+        total: Rc<Cell<u64>>,
+    }
+
+    impl Write for StopAfterWrite {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let written = self.file.write(buf)?;
+            self.total.set(self.total.get() + written as u64);
+            Ok(written)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.file.flush()
+        }
+    }
+
+    #[test]
+    fn cancelling_a_partially_written_archive_removes_only_the_attempt() {
+        let mut h = Fake::new(CodexDesktop);
+        h.official();
+        let total = Rc::new(Cell::new(0));
+        h.stop_after_write = Some(Rc::clone(&total));
+        h.on_inspect = Some(|_| panic!("a partial archive must never reach inspection"));
+        let other = h.root.path().join("previous");
+        std::fs::write(&other, b"untouched").unwrap();
+        assert_eq!(h.run(false).install, Install::Cancelled);
+        assert!((1..MSIX_SIZE).contains(&total.get()));
+        assert_eq!(h.attempts.len(), 1);
+        assert_eq!(std::fs::read(&other).unwrap(), b"untouched");
+        assert_eq!(h.root.path().read_dir().unwrap().count(), 1);
+        assert_eq!(h.deployed, 0);
+        assert!(h.writes.is_empty());
+    }
+
+    #[test]
+    fn outdated_official_package_is_never_deployed_and_a_deferred_source_is_rechecked() {
+        let mut h = Fake::new(CodexDesktop);
+        h.official();
+        h.proof = codex(OLD);
+        h.winget = Some((0, false));
+        assert_eq!(
+            h.run(false).install,
+            Install::Failed(Failure::InvalidSignature)
+        );
+        assert_eq!(h.invoked, [Winget::MicrosoftStore]);
+        assert_eq!(h.attempts.len(), 1);
+        assert_eq!(h.deployed, 0);
+        assert!(h.writes.is_empty());
+
+        let mut h = Fake::new(CodexDesktop);
+        h.bucket(VERSION, true);
+        h.official();
+        h.proof = codex(OLD);
+        h.on_inspect = Some(|host| {
+            if host.attempts.len() == 2 {
+                assert_eq!(host.deployed, 0);
+                host.proof = codex(VERSION);
+            }
+        });
+        h.bucket(VERSION, false);
+        let report = h.run(false);
+        assert!(h.queue.is_empty());
+        assert_eq!(h.attempts.len(), 2);
+        assert_eq!(report.source, Some(Source::StaleBucket));
+        assert_eq!(report.install, Install::Installed);
+        assert_eq!(report.version.as_deref(), Some(VERSION));
+        assert_eq!(h.deployed, 1);
     }
 
     #[test]

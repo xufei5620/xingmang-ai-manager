@@ -75,6 +75,44 @@ pub struct Outcome {
     pub cleanup_pending: bool,
 }
 
+#[cfg(windows)]
+enum WindowsResult {
+    Exe(std::result::Result<String, crate::win_packages::google_add::Failure>),
+    Msix(std::result::Result<String, crate::win_packages::msix_add::Failure>),
+}
+
+#[cfg(windows)]
+impl WindowsResult {
+    // Both native workers report InstalledNeedsCleanup only after reading the
+    // verified version back from the OS. A retry at that point would reinstall.
+    fn outcome(self, expected: &str, seal_error: Option<&'static str>) -> Result<Outcome> {
+        use crate::win_packages::{google_add::Failure as Exe, msix_add::Failure as Msix};
+        if let Some(reason) = seal_error {
+            return Err(reason);
+        }
+        let (installed, cleanup_pending) = match self {
+            Self::Exe(Ok(v)) if v == expected => (Installed::Verified(v), false),
+            Self::Msix(Ok(v)) if v == expected => (Installed::Registered(v), false),
+            Self::Exe(Ok(_)) | Self::Msix(Ok(_)) => return Err(UNCONFIRMED),
+            Self::Exe(Err(Exe::InstalledNeedsCleanup)) => {
+                (Installed::Verified(expected.to_owned()), true)
+            }
+            Self::Msix(Err(Msix::InstalledNeedsCleanup)) => {
+                (Installed::Registered(expected.to_owned()), true)
+            }
+            Self::Exe(Err(Exe::Cancelled)) | Self::Msix(Err(Msix::Cancelled)) => {
+                return Err(CANCELLED);
+            }
+            Self::Exe(Err(err)) => return Err(err.message()),
+            Self::Msix(Err(err)) => return Err(err.message()),
+        };
+        Ok(Outcome {
+            installed,
+            cleanup_pending,
+        })
+    }
+}
+
 pub fn supported(tool: Tool) -> bool {
     cfg!(any(windows, target_os = "macos"))
         && matches!(
@@ -185,38 +223,12 @@ impl Request<'_> {
             }
         };
         let expected = &self.verified.version;
-        let google = self.tool == Tool::AntigravityDesktop;
-        let final_state = if google {
-            match google_add::add(self.tool, file, expected, self.stop, seal) {
-                Ok(version) => Ok((version, false)),
-                Err(google_add::Failure::InstalledNeedsCleanup) => Ok((expected.clone(), true)),
-                Err(google_add::Failure::Cancelled) => Err(CANCELLED),
-                Err(error) => Err(error.message()),
-            }
+        let result = if self.tool == Tool::AntigravityDesktop {
+            WindowsResult::Exe(google_add::add(self.tool, file, expected, self.stop, seal))
         } else {
-            match msix_add::add(self.tool, file, expected, self.stop, seal) {
-                Ok(version) => Ok((version, false)),
-                Err(msix_add::Failure::InstalledNeedsCleanup) => Ok((expected.clone(), true)),
-                Err(msix_add::Failure::Cancelled) => Err(CANCELLED),
-                Err(error) => Err(error.message()),
-            }
+            WindowsResult::Msix(msix_add::add(self.tool, file, expected, self.stop, seal))
         };
-        if let Some(reason) = reason {
-            return Err(reason);
-        }
-        let (version, cleanup_pending) = final_state?;
-        if &version != expected {
-            return Err(UNCONFIRMED);
-        }
-        let installed = if google {
-            Installed::Verified(version)
-        } else {
-            Installed::Registered(version)
-        };
-        Ok(Outcome {
-            installed,
-            cleanup_pending,
-        })
+        result.outcome(expected, reason)
     }
 
     #[cfg(target_os = "macos")]
@@ -350,6 +362,60 @@ fn mac_idle(identifier: &str, allowed: Option<&Path>) -> crate::desktop_macos::R
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn cleanup_warning_never_offers_a_second_install_or_overrules_the_gate() {
+        use crate::win_packages::{google_add::Failure as Exe, msix_add::Failure as Msix};
+        for (result, installed) in [
+            (
+                WindowsResult::Exe(Err(Exe::InstalledNeedsCleanup)),
+                Installed::Verified("2".into()),
+            ),
+            (
+                WindowsResult::Msix(Err(Msix::InstalledNeedsCleanup)),
+                Installed::Registered("2".into()),
+            ),
+        ] {
+            assert_eq!(
+                result.outcome("2", None),
+                Ok(Outcome {
+                    installed,
+                    cleanup_pending: true
+                })
+            );
+        }
+        assert_eq!(
+            WindowsResult::Msix(Err(Msix::InstalledNeedsCleanup)).outcome("2", Some(CHANGED)),
+            Err(CHANGED)
+        );
+        for result in [
+            WindowsResult::Exe(Ok("1".into())),
+            WindowsResult::Msix(Ok("1".into())),
+        ] {
+            assert_eq!(result.outcome("2", None), Err(UNCONFIRMED));
+        }
+        for result in [
+            WindowsResult::Exe(Err(Exe::Cancelled)),
+            WindowsResult::Msix(Err(Msix::Cancelled)),
+        ] {
+            assert_eq!(result.outcome("2", None), Err(CANCELLED));
+        }
+        assert_eq!(
+            WindowsResult::Msix(Ok("2".into())).outcome("2", None),
+            Ok(Outcome {
+                installed: Installed::Registered("2".into()),
+                cleanup_pending: false
+            })
+        );
+        assert_eq!(
+            WindowsResult::Exe(Ok("2".into())).outcome("2", None),
+            Ok(Outcome {
+                installed: Installed::Verified("2".into()),
+                cleanup_pending: false
+            })
+        );
+    }
+
     #[test]
     fn confirmation_rejects_changed_downloads_and_occupied_destinations() {
         let r = Receipt {

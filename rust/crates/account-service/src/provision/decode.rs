@@ -24,35 +24,35 @@ const PAGE_SIZE: usize = 100;
 const MAX_TOTAL: usize = 100_000;
 const MAX_SECONDS: u64 = 253_402_300_799;
 
-pub(super) struct Groups {
+pub(crate) struct Groups {
     account: AccountId,
-    pub(super) candidates: Vec<GroupCandidate>,
+    pub(crate) candidates: Vec<GroupCandidate>,
     legacy_names: HashMap<u64, String>,
 }
 
 impl Groups {
-    pub(super) fn legacy_id(&self, name: &str) -> Option<u64> {
+    pub(crate) fn legacy_id(&self, name: &str) -> Option<u64> {
         self.legacy_names
             .iter()
             .find_map(|(&id, n)| (n == name).then_some(id))
     }
 }
 
-pub(super) struct Page {
-    pub(super) total: usize,
-    pub(super) rows: Vec<Row>,
+pub(crate) struct Page {
+    pub(crate) total: usize,
+    pub(crate) rows: Vec<Row>,
 }
 
-pub(super) struct Row {
-    pub(super) account: AccountId,
-    pub(super) id: u64,
-    pub(super) name: String,
-    pub(super) suffix: String,
-    pub(super) group: String,
-    pub(super) group_id: Option<u64>,
-    pub(super) status: KeyStatus,
-    pub(super) limits: ManagedLimits,
-    pub(super) restricted: bool,
+pub(crate) struct Row {
+    pub(crate) account: AccountId,
+    pub(crate) id: u64,
+    pub(crate) name: String,
+    pub(crate) suffix: String,
+    pub(crate) group: String,
+    pub(crate) group_id: Option<u64>,
+    pub(crate) status: KeyStatus,
+    pub(crate) limits: ManagedLimits,
+    pub(crate) restricted: bool,
 }
 
 impl Row {
@@ -89,7 +89,7 @@ fn owner(account: AccountId, user_id: u64) -> Result<(), Failure> {
     }
 }
 
-fn label(value: &str, max: usize) -> bool {
+pub(crate) fn label(value: &str, max: usize) -> bool {
     !value.trim().is_empty()
         && value.encode_utf16().take(max + 1).count() <= max
         && !value.chars().any(|c| {
@@ -114,7 +114,7 @@ fn object<'a, T: Deserialize<'a>>(raw: &'a RawValue) -> Result<T, Failure> {
 
 // Some wire formats omit fields. When present, an explicit null must not
 // bypass an identity check, or turn an invalid page header into an absent one.
-fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+pub(crate) fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: Deserializer<'de>,
     T: Deserialize<'de>,
@@ -122,7 +122,7 @@ where
     T::deserialize(deserializer).map(Some)
 }
 
-pub(super) fn payload(account: AccountId, bytes: &[u8]) -> Result<&RawValue, Failure> {
+pub(crate) fn payload(account: AccountId, bytes: &[u8]) -> Result<&RawValue, Failure> {
     #[derive(Deserialize)]
     struct Envelope<'a> {
         success: Option<bool>,
@@ -184,7 +184,7 @@ impl<'de> Deserialize<'de> for NamedGroups {
     }
 }
 
-pub(super) fn groups(account: AccountId, bytes: &[u8]) -> Result<Groups, Failure> {
+pub(crate) fn groups(account: AccountId, bytes: &[u8]) -> Result<Groups, Failure> {
     #[derive(Deserialize)]
     struct LegacyGroup {
         id: u64,
@@ -247,7 +247,7 @@ pub(super) fn groups(account: AccountId, bytes: &[u8]) -> Result<Groups, Failure
     })
 }
 
-fn timestamp(raw: &str) -> Result<u64, Failure> {
+pub(crate) fn timestamp(raw: &str) -> Result<u64, Failure> {
     let when = OffsetDateTime::parse(raw, &Rfc3339).map_err(|_| Failure::Network)?;
     let seconds = u64::try_from(when.unix_timestamp()).map_err(|_| Failure::Network)?;
     require(seconds <= MAX_SECONDS)?;
@@ -411,7 +411,7 @@ fn masked_suffix(raw: Option<&RawValue>) -> String {
     }
     suffix.to_owned()
 }
-fn current_row(account: AccountId, raw: &RawValue) -> Result<Row, Failure> {
+pub(crate) fn current_row(account: AccountId, raw: &RawValue) -> Result<Row, Failure> {
     #[derive(Deserialize)]
     struct CurrentRow<'a> {
         #[serde(borrow)]
@@ -477,7 +477,7 @@ fn current_row(account: AccountId, raw: &RawValue) -> Result<Row, Failure> {
 // Work from the JSON number, never a binary float. Round caps down and usage
 // up so a sub-microdollar fraction can never add spendable quota. Only a
 // literal zero cap means unlimited, including when the cap rounds down to zero.
-fn micros(raw: &RawValue, usage: bool) -> Result<(u64, bool), Failure> {
+pub(crate) fn micros(raw: &RawValue, usage: bool) -> Result<(u64, bool), Failure> {
     let text = raw.get();
     require(text.len() <= 64)?;
     let (base, exponent) = match text.split_once(['e', 'E']) {
@@ -518,7 +518,7 @@ fn micros(raw: &RawValue, usage: bool) -> Result<(u64, bool), Failure> {
     Ok((u64::try_from(amount).map_err(|_| Failure::Network)?, false))
 }
 
-pub(super) fn legacy_row(
+pub(crate) fn legacy_row(
     account: AccountId,
     groups: &Groups,
     raw: &RawValue,
@@ -583,7 +583,7 @@ pub(super) fn legacy_row(
 }
 
 /// The caller must still verify a constant total and distinct IDs across pages.
-pub(super) fn page(
+pub(crate) fn page(
     account: AccountId,
     groups: &Groups,
     expected_page: usize,

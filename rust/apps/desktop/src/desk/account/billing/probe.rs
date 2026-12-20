@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    desk::checks::{Report, click, key},
+    desk::checks::{Report, hit, key},
     probe::draw,
 };
 
@@ -15,12 +15,7 @@ pub(in crate::desk::account) fn exercise(
         draw(w, c);
     };
     let primary = desk.read(c).account.realm == Realm::Xingmang;
-    let narrow = w.viewport_size().width < px(1010.);
-    let at = |wide: (f32, f32), compact: (f32, f32), w: &mut Window, c: &mut App| {
-        let (x, y) = if narrow { compact } else { wide };
-        click(x, y, w, c);
-    };
-    at((901., 172.), (435., 159.), w, c);
+    hit("account-usage", w, c)?;
     report.capture("overview", w, c)?;
     let a = &desk.read(c).account;
     let state = &a.billing;
@@ -60,7 +55,7 @@ pub(in crate::desk::account) fn exercise(
             "legacy stays in all-time view",
         )?;
     }
-    at((458., 149.), (333., 137.), w, c);
+    hit("usage-list", w, c)?;
     report.capture("calls", w, c)?;
     let b = &desk.read(c).account.billing;
     report.test(
@@ -90,7 +85,7 @@ pub(in crate::desk::account) fn exercise(
         "read the full active week",
     )?;
     go(Action::Size(20), w, c);
-    at((477., 435.), (281., 420.), w, c);
+    hit(("usage-log", 0usize), w, c)?;
     report.capture("receipt", w, c)?;
     let b = &desk.read(c).account.billing;
     report.test(

@@ -87,7 +87,11 @@ fn url_for_request(raw: &str) -> Result<reqwest::Url> {
 
 /// Inputs are private to the installer: fixed origin, validated ticket or a
 /// pinned registry URL. Never return a service error or URL to a log or user.
-async fn get(raw: &str, budget: Duration, accept: &'static str) -> Result<reqwest::Response> {
+pub(super) async fn get(
+    raw: &str,
+    budget: Duration,
+    accept: &'static str,
+) -> Result<reqwest::Response> {
     let url = url_for_request(raw)?;
     let client = Client::builder()
         .redirect(reqwest::redirect::Policy::none())

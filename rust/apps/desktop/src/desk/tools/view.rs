@@ -1,30 +1,74 @@
+use super::theme::{ButtonKind, LayoutSize, Tone, ToolsTheme};
 use super::*;
+
+const DESKTOP_TOOLS: [Tool; 4] = [
+    Tool::CodexDesktop,
+    Tool::ClaudeDesktop,
+    Tool::AntigravityDesktop,
+    Tool::WorkBuddy,
+];
+const COLUMN_GAP: f32 = 14.0;
+
+fn inner_content_width(width: f32) -> (f32, f32) {
+    let pad = match LayoutSize::from_width(width) {
+        LayoutSize::Compact => 12.,
+        LayoutSize::Medium => 14.,
+        LayoutSize::Wide => 16.,
+    };
+    (pad, (width - pad * 2.0).max(240.0))
+}
+
+fn card_column_widths(inner_width: f32) -> Option<(f32, f32)> {
+    if !LayoutSize::two_columns(inner_width) {
+        return None;
+    }
+    let left = (inner_width * 0.46).max(380.0);
+    let right = inner_width - left - COLUMN_GAP;
+    Some((left, right))
+}
+
+fn page_shell(theme: ToolsTheme, pad: f32) -> Div {
+    stack()
+        .w_full()
+        .min_w_0()
+        .p(px(pad))
+        .rounded(px(14.))
+        .bg(rgb(theme.surface))
+        .text_color(rgb(theme.text))
+}
 
 fn line_picker(
     label: &'static str,
     value: Line,
     current: Line,
+    theme: ToolsTheme,
     cx: &Context<Desk>,
 ) -> Stateful<Div> {
     let active = value == current;
-    interactive(
-        ("profile-line", value as usize),
-        move |desk, _, c| {
-            if !desk.manager.busy() && !desk.manager.composing(c) {
-                desk.manager.line = value;
-                desk.manager.status = None;
-                c.notify();
-            }
-        },
-        cx,
-    )
-    .px(px(12.))
-    .h(px(30.))
-    .flex_1()
-    .justify_center()
-    .text_color(rgb(if active { GOLD } else { GREY }))
-    .bg(rgb(if active { ACTIVE } else { NIGHT }))
-    .child(label)
+    theme
+        .segment(
+            theme.action(
+                ("profile-line", value as usize),
+                move |desk, _, c| {
+                    if desk.nav.page() == Page::Manage
+                        && !desk.manager.busy()
+                        && !desk.manager.confirming()
+                        && !desk.composing(c)
+                        && !desk.drawer
+                        && desk.command.active.is_none()
+                    {
+                        desk.manager.line = value;
+                        desk.manager.status = None;
+                        c.notify();
+                    }
+                },
+                cx,
+            ),
+            active,
+        )
+        .flex_1()
+        .min_w(px(64.))
+        .child(label)
 }
 
 fn profile_file(t: Tool, international: bool) -> &'static str {
@@ -39,24 +83,26 @@ fn profile_file(t: Tool, international: bool) -> &'static str {
     }
 }
 
-fn input(label: &'static str, f: &Entity<InputState>) -> Div {
-    let component = Styled::h(Input::new(f).aria_label(label), px(35.))
-        .w_full()
-        .bg(rgb(NIGHT))
-        .font_family(FONT)
-        .text_size(px(13.))
-        .rounded(px(8.));
-    stack().gap(px(6.)).child(small(label)).child(component)
+fn profile_hint(summary: Option<Summary>) -> (&'static str, Tone) {
+    match summary {
+        Some(s) if s.has_main && s.has_backup => ("已有配置和备份", Tone::Ok),
+        Some(s) if s.has_main => ("已有配置", Tone::Info),
+        Some(s) if s.has_backup => ("空配置，有备份", Tone::Warn),
+        Some(_) => ("尚未写入", Tone::Neutral),
+        None => ("待检查", Tone::Neutral),
+    }
 }
 
-fn card_header(icon: I, title: &'static str, label: &'static str) -> Div {
-    row()
-        .gap(px(10.))
-        .child(glyph(icon, 18.).text_color(rgb(GOLD)))
-        .child(heading(title))
-        .child(gap())
-        .child(badge(label, BLUE))
+fn tile_status(tested: bool, installable: bool) -> (&'static str, Tone) {
+    if tested {
+        ("本次复检通过", Tone::Ok)
+    } else if installable {
+        ("可独立试装", Tone::Info)
+    } else {
+        ("可试用配置", Tone::Neutral)
+    }
 }
+
 fn stage_label(stage: Stage, local: bool) -> &'static str {
     match stage {
         Stage::Preparing => "准备安装",
@@ -78,223 +124,314 @@ fn stage_label(stage: Stage, local: bool) -> &'static str {
         Stage::Reverting => "正在回到之前的状态",
     }
 }
+
 impl Desk {
     pub(in crate::desk) fn manage_page(&self, width: f32, cx: &Context<Self>) -> Div {
+        let theme = ToolsTheme::new(self.light);
+        let (page_pad, inner_width) = inner_content_width(width);
+        let size = LayoutSize::from_width(inner_width);
         let m = &self.manager;
         let t = m.tool;
         let locked = m.busy() || m.confirming();
-        if let Some(choice @ (Pending::Location(_) | Pending::Starter(_))) = &m.pending {
-            return stack()
-                .gap(px(12.))
-                .child(self.tool_confirmation(choice, cx));
-        }
-        // Never put a real system install below the isolated CLI banner.
-        if let Some(job) = &m.active
-            && job.status == Activity::AddDesktop
+
+        if let Some(
+            choice @ (Pending::Runtime(_)
+            | Pending::RuntimeResult(_)
+            | Pending::Location(_)
+            | Pending::Starter(_)),
+        ) = &m.pending
         {
-            return stack().child(self.tool_progress(job, cx));
+            return page_shell(theme, page_pad)
+                .gap(px(size.section_gap()))
+                .child(self.tool_confirmation(choice, inner_width, theme, cx));
         }
-        if let Some(choice @ Pending::AddDesktop(_)) = &m.pending {
-            return stack().child(self.tool_confirmation(choice, cx));
+        // Keep native system actions separate from the isolated CLI banner.
+        if let Some(job) = &m.active
+            && matches!(
+                job.status,
+                Activity::Runtime | Activity::AddDesktop | Activity::OpenDesktop
+            )
+        {
+            return page_shell(theme, page_pad).child(self.tool_progress(
+                job,
+                inner_width,
+                theme,
+                cx,
+            ));
         }
-        let tiles = TOOLS_MANAGED
+        if let Some(choice @ (Pending::AddDesktop(_) | Pending::OpenDesktop(_))) = &m.pending {
+            return page_shell(theme, page_pad).child(self.tool_confirmation(
+                choice,
+                inner_width,
+                theme,
+                cx,
+            ));
+        }
+
+        let cli_tools: Vec<Tool> = TOOLS_MANAGED
             .iter()
             .copied()
-            .filter(|t| self.tools.contains(t))
-            .map(|tool| {
-                let on = tool == t;
-                let (icon, tint, _) = home::symbol(tool);
-                let tested = m.finished.iter().any(|(item, _)| *item == tool);
-                let label = if tested {
-                    "本次复检通过"
-                } else if distribution::package(tool).is_ok() {
-                    "可独立试装"
-                } else {
-                    "可试用配置"
-                };
-                let core = row()
-                    .gap(px(11.))
-                    .flex_1()
-                    .min_w_0()
-                    .child(
-                        row()
-                            .size(px(if width < 765. { 23. } else { 33. }))
-                            .rounded(px(9.))
-                            .justify_center()
-                            .bg(rgba(tint << 8 | 0x1f))
-                            .child(
-                                glyph(icon, if width < 765. { 16. } else { 21. })
-                                    .text_color(rgb(tint)),
-                            ),
-                    )
-                    .child(
-                        stack()
-                            .gap(px(3.))
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .truncate()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_size(px(if width < 785. { 13. } else { 15. }))
-                                    .child(if tool == Tool::AntigravityCli {
-                                        "Antigravity"
-                                    } else {
-                                        tool.title()
-                                    }),
-                            )
-                            .child(small(label).text_color(rgb(if tested { MINT } else { GREY }))),
-                    )
-                    .when(width >= 800., |d| {
-                        d.child(gap()).child(
-                            glyph(if on { I::CircleCheck } else { I::Circle }, 15.)
-                                .text_color(rgb(if on { GOLD } else { SUBTLE })),
-                        )
-                    });
-                let container = row()
-                    .flex_1()
-                    .min_w_0()
-                    .h(px(74.))
-                    .rounded(px(12.))
-                    .border_1()
-                    .border_color(rgb(if on { GOLD } else { BORDER }))
-                    .bg(rgb(if on { ACTIVE } else { RAIL }));
-                if locked {
-                    container.child(div().px(px(14.)).child(core))
-                } else {
-                    container.child(
-                        interactive(
-                            ("managed-tool", tool as usize),
-                            move |s, w, c| s.choose_manager_tool(tool, w, c),
+            .filter(|tool| self.tools.contains(tool))
+            .collect();
+        let tile_cols = LayoutSize::tile_columns(inner_width, cli_tools.len());
+        let tile_rows =
+            stack()
+                .w_full()
+                .min_w_0()
+                .gap(px(10.))
+                .children(cli_tools.chunks(tile_cols).map(|chunk| {
+                    let mut line = row().w_full().min_w_0().gap(px(10.));
+                    for &tool in chunk {
+                        line = line.child(self.cli_tool_tile(
+                            tool,
+                            tool == t,
+                            locked,
+                            size,
+                            theme,
                             cx,
-                        )
-                        .aria_label(tool.title())
-                        .size_full()
-                        .px(px(if width < 765. { 8. } else { 14. }))
-                        .child(core),
-                    )
-                }
-            });
-        let mut page = stack()
-            .gap(px(17.))
+                        ));
+                    }
+                    for _ in chunk.len()..tile_cols {
+                        line = line.child(div().flex_1().min_w_0());
+                    }
+                    line
+                }));
+
+        let header = ToolsTheme::wrap_row(8.)
             .child(
                 row()
-                    .gap(px(9.))
-                    .child(heading("命令行工具"))
-                    .child(badge("独立预览区", MINT))
-                    .child(gap())
-                    .when(!m.busy() && !m.confirming(), |r| {
-                        r.child(
-                            interactive(
-                                "tool-notes",
-                                |s, w, c| s.work_on_tool(Work::OpenNotes, w, c),
-                                cx,
-                            )
-                            .px(px(8.))
-                            .h(px(28.))
-                            .text_color(rgb(BLUE))
-                            .child("长期嘱咐"),
-                        )
-                    })
-                    .child(
-                        interactive(
-                            "tool-path",
-                            |s, _, c| {
-                                if let Some(p) = &s.manager.root {
-                                    c.write_to_clipboard(ClipboardItem::new_string(
-                                        p.to_string_lossy().into_owned(),
-                                    ));
-                                    s.notice = Some("已复制独立预览目录路径");
-                                } else {
-                                    s.notice = Some(ROOT_ERROR);
-                                }
-                                c.notify();
-                            },
-                            cx,
-                        )
-                        .px(px(8.))
-                        .h(px(28.))
-                        .text_color(rgb(GREY))
-                        .child(glyph(I::Copy, 14.))
-                        .child("复制目录路径"),
-                    ),
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(theme.page_title("命令行工具"))
+                    .child(theme.badge("独立预览区", Tone::Ok)),
             )
-            .child(row().gap(px(12.)).children(tiles));
+            .child(gap())
+            .child(
+                row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.))
+                    .when(
+                        !locked && runtime::Review::current(m.order).is_some(),
+                        |r| {
+                            r.child(theme.control(
+                                "runtime-review",
+                                Self::request_runtime,
+                                Some(I::Box),
+                                "运行环境",
+                                ButtonKind::Secondary,
+                                cx,
+                            ))
+                        },
+                    )
+                    .when(!locked, |r| {
+                        r.child(theme.control(
+                            "tool-notes",
+                            |s, w, c| s.work_on_tool(Work::OpenNotes, w, c),
+                            Some(I::FileText),
+                            "长期嘱咐",
+                            ButtonKind::Secondary,
+                            cx,
+                        ))
+                    })
+                    .child(theme.control(
+                        "tool-path",
+                        |s, _, c| {
+                            if let Some(p) = &s.manager.root {
+                                c.write_to_clipboard(ClipboardItem::new_string(
+                                    p.to_string_lossy().into_owned(),
+                                ));
+                                s.notice = Some("已复制独立预览目录路径");
+                            } else {
+                                s.notice = Some(ROOT_ERROR);
+                            }
+                            c.notify();
+                        },
+                        Some(I::Copy),
+                        "复制目录路径",
+                        ButtonKind::Ghost,
+                        cx,
+                    )),
+            );
+
+        let mut page = page_shell(theme, page_pad)
+            .gap(px(size.section_gap()))
+            .child(header)
+            .child(tile_rows);
+
         if let Some(job) = &m.active {
-            return page.child(self.tool_progress(job, cx));
+            return page.child(self.tool_progress(job, inner_width, theme, cx));
         }
         if let Some(choice) = &m.pending {
-            return page.child(self.tool_confirmation(choice, cx));
+            return page.child(self.tool_confirmation(choice, inner_width, theme, cx));
         }
         if self.tools.contains(&Tool::WorkBuddy) {
-            page = page.child(self.other_profiles(cx));
+            page = page.child(self.other_profiles(theme, cx));
         }
         if let Some((message, warning)) = m.status {
-            let color = if warning { GOLD } else { MINT };
-            page = page.child(
-                row()
-                    .gap(px(9.))
-                    .px(px(15.))
-                    .py(px(11.))
-                    .rounded(px(9.))
-                    .bg(rgba(color << 8 | 0x15))
-                    .text_color(rgb(color))
-                    .child(glyph(
-                        if warning {
-                            I::CircleAlert
-                        } else {
-                            I::CircleCheck
-                        },
-                        16.,
-                    ))
-                    .child(div().flex_1().min_w_0().child(message))
-                    .child(
-                        interactive(
-                            "tool-result-close",
-                            |s, _, c| {
-                                s.manager.status = None;
-                                c.notify()
-                            },
-                            cx,
-                        )
-                        .aria_label("收起工具结果")
-                        .child(glyph(I::Close, 16.)),
-                    ),
-            );
+            let tone = if warning { Tone::Warn } else { Tone::Ok };
+            let (fg, _, _) = theme.tone_colors(tone);
+            let icon = if warning {
+                I::CircleAlert
+            } else {
+                I::CircleCheck
+            };
+            let close = theme
+                .action(
+                    "tool-result-close",
+                    |s, _, c| {
+                        s.manager.status = None;
+                        c.notify()
+                    },
+                    cx,
+                )
+                .aria_label("收起工具结果")
+                .size(px(26.))
+                .justify_center()
+                .rounded(px(6.))
+                .text_color(rgb(fg))
+                .child(glyph(I::Close, 15.));
+            page = page.child(theme.banner(icon, tone, message).child(close));
         }
-        let download = self.package_card(cx);
-        let preferences = self.profile_card(cx);
-        let cards = if width >= 837. {
+
+        let cards = if let Some((left, right)) = card_column_widths(inner_width) {
+            let download = self.package_card(left, theme, cx);
+            let preferences = self.profile_card(right, theme, cx);
             row()
+                .w_full()
+                .min_w_0()
                 .items_start()
-                .gap(px(15.))
-                .child(download.w(px((width * 0.455).max(389.))).flex_shrink_0())
+                .gap(px(COLUMN_GAP))
+                .child(download.w(px(left)).flex_shrink_0())
                 .child(preferences.flex_1().min_w_0())
         } else {
-            stack().gap(px(13.)).child(download).child(preferences)
+            stack()
+                .w_full()
+                .min_w_0()
+                .gap(px(12.))
+                .child(self.package_card(inner_width, theme, cx))
+                .child(self.profile_card(inner_width, theme, cx))
         };
-        page.child(cards).children(self.first_card(cx)).child(
-            row()
-                .gap(px(8.))
-                .items_start()
-                .child(glyph(I::ShieldCheck, 16.).text_color(rgb(SUBTLE)))
-                .child(
-                    small(
-                        "预览区与原工具分开保存。不会修改系统 PATH、全局 Node.js 或原有账号配置。",
-                    )
+
+        page.child(cards)
+            .children(self.first_card(cx))
+            .child(theme.banner(
+                I::ShieldCheck,
+                Tone::Neutral,
+                "预览区与原工具分开保存。不会修改系统 PATH、全局 Node.js 或原有账号配置。",
+            ))
+    }
+
+    fn cli_tool_tile(
+        &self,
+        tool: Tool,
+        selected: bool,
+        locked: bool,
+        size: LayoutSize,
+        theme: ToolsTheme,
+        cx: &Context<Self>,
+    ) -> Div {
+        let tested = self.manager.finished.iter().any(|(item, _)| *item == tool);
+        let installable = distribution::package(tool).is_ok();
+        let (status_label, status_tone) = tile_status(tested, installable);
+        let (status_fg, _, _) = theme.tone_colors(status_tone);
+        let name = if tool == Tool::AntigravityCli {
+            "Antigravity"
+        } else {
+            tool.title()
+        };
+        let logo_size = if size.is_compact() { 30. } else { 34. };
+        let core = row()
+            .w_full()
+            .min_w_0()
+            .gap(px(10.))
+            .child(theme.tool_logo(tool, logo_size))
+            .child(
+                stack()
                     .flex_1()
-                    .min_w_0(),
-                ),
+                    .min_w_0()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .truncate()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(14.))
+                            .line_height(px(19.))
+                            .text_color(rgb(theme.text))
+                            .child(name),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(11.5))
+                            .line_height(px(16.))
+                            .text_color(rgb(if tested { status_fg } else { theme.muted }))
+                            .child(status_label),
+                    ),
+            )
+            .child(
+                glyph(if selected { I::CircleCheck } else { I::Circle }, 15.)
+                    .flex_shrink_0()
+                    .text_color(rgb(if selected { theme.gold } else { theme.muted })),
+            );
+
+        let bg = if selected { theme.active } else { theme.panel };
+        let border = if selected { theme.gold } else { theme.line };
+        let hover_bg = if selected { theme.active } else { theme.hover };
+        let hover_border = if selected { theme.gold } else { theme.border };
+
+        if locked {
+            return row()
+                .flex_1()
+                .min_w_0()
+                .min_h(px(66.))
+                .px(px(12.))
+                .py(px(10.))
+                .rounded(px(11.))
+                .border_1()
+                .border_color(rgb(border))
+                .bg(rgb(bg))
+                .opacity(0.75)
+                .child(core);
+        }
+
+        div().flex_1().min_w_0().child(
+            theme
+                .action(
+                    ("managed-tool", tool as usize),
+                    move |s, w, c| s.choose_manager_tool(tool, w, c),
+                    cx,
+                )
+                .aria_label(tool.title())
+                .aria_selected(selected)
+                .w_full()
+                .min_w_0()
+                .min_h(px(66.))
+                .px(px(12.))
+                .py(px(10.))
+                .rounded(px(11.))
+                .border_1()
+                .border_color(rgb(border))
+                .bg(rgb(bg))
+                .shadow(theme.card_shadow())
+                .hover(move |s| {
+                    s.bg(rgb(hover_bg))
+                        .border_color(rgb(hover_border))
+                        .text_color(rgb(theme.text))
+                })
+                .focus_visible(move |s| {
+                    s.bg(rgb(hover_bg))
+                        .border_color(rgb(theme.focus))
+                        .shadow(theme.focus_ring())
+                })
+                .child(core),
         )
     }
 
-    fn other_profiles(&self, cx: &Context<Self>) -> Div {
-        let mut profiles = row().gap(px(10.)).flex_wrap().child(small("桌面工具"));
-        for tool in [
-            Tool::CodexDesktop,
-            Tool::ClaudeDesktop,
-            Tool::AntigravityDesktop,
-            Tool::WorkBuddy,
-        ] {
+    fn other_profiles(&self, theme: ToolsTheme, cx: &Context<Self>) -> Div {
+        let mut pills = row().flex_1().min_w_0().flex_wrap().gap(px(6.));
+        for tool in DESKTOP_TOOLS {
             if self.tools.contains(&tool) {
                 let active = self.manager.tool == tool;
                 let label = if tool == Tool::AntigravityDesktop {
@@ -302,25 +439,69 @@ impl Desk {
                 } else {
                     tool.title()
                 };
-                profiles = profiles.child(
-                    interactive(
-                        ("desktop-profile", tool as usize),
-                        move |s, w, c| s.choose_manager_tool(tool, w, c),
-                        cx,
-                    )
-                    .text_size(px(13.))
-                    .h(px(30.))
-                    .px(px(10.))
-                    .bg(rgb(if active { ACTIVE } else { RAIL }))
-                    .text_color(rgb(if active { GOLD } else { TEXT }))
-                    .child(label),
+                let bg = if active { theme.active } else { theme.panel };
+                let border = if active {
+                    theme.accent_border
+                } else {
+                    theme.line
+                };
+                let hover_bg = if active { theme.active } else { theme.hover };
+                pills = pills.child(
+                    theme
+                        .action(
+                            ("desktop-profile", tool as usize),
+                            move |s, w, c| s.choose_manager_tool(tool, w, c),
+                            cx,
+                        )
+                        .aria_label(label)
+                        .aria_selected(active)
+                        .h(px(30.))
+                        .px(px(10.))
+                        .gap(px(6.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(rgb(border))
+                        .bg(rgb(bg))
+                        .text_size(px(12.5))
+                        .font_weight(if active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(rgb(if active { theme.accent } else { theme.text }))
+                        .hover(move |s| {
+                            s.bg(rgb(hover_bg))
+                                .border_color(rgb(if active { theme.gold } else { theme.border }))
+                                .text_color(rgb(if active { theme.accent } else { theme.text }))
+                        })
+                        .focus_visible(move |s| {
+                            s.bg(rgb(hover_bg))
+                                .border_color(rgb(theme.focus))
+                                .shadow(theme.focus_ring())
+                        })
+                        .child(theme.tool_logo(tool, 18.))
+                        .child(label),
                 );
             }
         }
-        profiles
+        theme.subcard().py(px(9.)).px(px(12.)).child(
+            ToolsTheme::wrap_row(8.)
+                .child(
+                    row()
+                        .gap(px(6.))
+                        .flex_shrink_0()
+                        .child(glyph(I::Monitor, 14.).text_color(rgb(theme.detail)))
+                        .child(
+                            theme
+                                .detail_text("桌面工具")
+                                .font_weight(FontWeight::MEDIUM),
+                        ),
+                )
+                .child(pills),
+        )
     }
 
-    fn linked_desktop(&self, cx: &Context<Self>) -> Option<Div> {
+    fn linked_desktop(&self, width: f32, theme: ToolsTheme, cx: &Context<Self>) -> Option<Div> {
         let tool = self.manager.tool;
         if let Some(plan) = desktop::current(tool) {
             let info = self
@@ -342,45 +523,67 @@ impl Desk {
                 .filter(|(t, _)| *t == tool)
                 .map(|(_, r)| r);
             return Some(
-                desktop_card::render(tool, &plan, info, local, receipt, cx)
-                    .child(rule())
-                    .child(first_install::action(self.add_mode(), cx))
-                    .children(self.uninstall_help(cx)),
+                desktop_card::render(tool, &plan, info, local, receipt, theme, cx)
+                    .child(theme.divider())
+                    .child(first_install::action(self.add_mode(), width, theme, cx))
+                    .children(self.codex_preferences(theme, cx))
+                    .children(self.uninstall_help(theme, cx)),
             );
         }
         if tool != Tool::WorkBuddy {
             return None;
         }
-        let mut card = home::frame()
-            .child(card_header(I::Monitor, "桌面配置", "仅配置"))
-            .child(heading(tool.title()))
-            .child(small("可分别配置 WorkBuddy 国内版和海外版。两版都使用 Chat Completions，需自行安装客户端。"));
-        {
-            let edition = [("国内版", false), ("海外版", true)];
-            card = card.child(row().gap(px(10.)).children(edition.map(|(title, intl)| {
+        let editions = theme
+            .segment_group()
+            .children([("国内版", false), ("海外版", true)].map(|(title, intl)| {
                 let active = self.manager.international == intl;
-                interactive(
-                    ("wb-edition", intl as usize),
-                    move |s, w, c| {
-                        if s.manager.composing(c) {
-                            return;
-                        }
-                        s.manager.leave(w, c);
-                        s.manager.international = intl;
-                        s.manager.summary = None;
-                        s.manager.status = None;
-                        c.notify();
-                    },
-                    cx,
-                )
-                .px(px(12.))
-                .h(px(32.))
-                .bg(rgb(if active { ACTIVE } else { ROLL }))
-                .text_color(rgb(if active { GOLD } else { TEXT }))
-                .child(title)
-            })));
+                theme
+                    .segment(
+                        theme.action(
+                            ("wb-edition", intl as usize),
+                            move |s, w, c| {
+                                if s.manager.composing(c) {
+                                    return;
+                                }
+                                let checked = s.manager.buddy.take();
+                                s.manager.leave(w, c);
+                                s.manager.buddy = checked;
+                                s.manager.international = intl;
+                                s.manager.summary = None;
+                                s.manager.status = None;
+                                c.notify();
+                            },
+                            cx,
+                        ),
+                        active,
+                    )
+                    .child(title)
+            }));
+
+        let mut card = theme
+            .card_for(width)
+            .child(theme.section_header(I::Monitor, "桌面配置", Some(("仅配置", Tone::Info))))
+            .child(
+                row()
+                    .gap(px(10.))
+                    .child(theme.tool_logo(tool, 30.))
+                    .child(theme.title(tool.title())),
+            )
+            .child(theme.detail_text(
+                "可分别配置 WorkBuddy 国内版和海外版。两版都使用 Chat Completions，需自行安装客户端。",
+            ))
+            .child(row().flex_wrap().gap(px(8.)).child(editions));
+
+        if cfg!(any(windows, target_os = "macos")) {
+            card = card.child(theme.divider()).child(buddy_card::render(
+                self.manager.buddy.as_deref(),
+                self.manager.international,
+                width,
+                theme,
+                cx,
+            ));
         }
-        Some(card.children(self.uninstall_help(cx)))
+        Some(card.children(self.uninstall_help(theme, cx)))
     }
 
     fn sources_label(&self, pkg: &distribution::Package) -> &'static str {
@@ -398,20 +601,21 @@ impl Desk {
         }
     }
 
-    fn package_card(&self, cx: &Context<Self>) -> Div {
-        if let Some(card) = self.linked_desktop(cx) {
+    fn package_card(&self, width: f32, theme: ToolsTheme, cx: &Context<Self>) -> Div {
+        if let Some(card) = self.linked_desktop(width, theme, cx) {
             return card;
         }
         let t = self.manager.tool;
         let m = &self.manager;
-        let mut card = home::frame().child(card_header(
+        let (channel_tag, channel_tone) = if m.channel == Channel::Recommended {
+            ("推荐版本", Tone::Ok)
+        } else {
+            ("其他已验证版本", Tone::Info)
+        };
+        let mut card = theme.card_for(width).child(theme.section_header(
             I::Download,
             "试装程序",
-            if m.channel == Channel::Recommended {
-                "推荐版本"
-            } else {
-                "其他已验证版本"
-            },
+            Some((channel_tag, channel_tone)),
         ));
         match distribution::package_for(t, self.manager.channel) {
             Ok(pkg) => {
@@ -437,226 +641,237 @@ impl Desk {
                         .into(),
                     ),
                 ];
-                card = card
-                    .child(
-                        row()
-                            .gap(px(10.))
-                            .child(heading(t.title()))
-                            .child(badge(format!("v{}", pkg.version), MINT))
-                            .child(gap())
-                            .when(
-                                distribution::package_for(t, Channel::Alternate).is_ok(),
-                                |d| {
-                                    d.child(
-                                        interactive(
-                                            "version-choice",
-                                            |s, _, c| {
-                                                if s.manager.composing(c) {
-                                                    return;
-                                                }
-                                                let m = &mut s.manager;
-                                                m.channel = if m.channel == Channel::Recommended {
-                                                    Channel::Alternate
-                                                } else {
-                                                    Channel::Recommended
-                                                };
-                                                m.status = None;
-                                                m.last_source = None;
-                                                c.notify();
-                                            },
-                                            cx,
-                                        )
-                                        .aria_label("切换已验证的安装版本")
-                                        .px(px(5.))
-                                        .h(px(24.))
-                                        .text_size(px(13.))
-                                        .text_color(rgb(BLUE))
-                                        .child(
-                                            if m.channel == Channel::Recommended {
-                                                "其他版本"
+                let version_row = ToolsTheme::wrap_row(8.)
+                    .child(theme.tool_logo(t, 30.))
+                    .child(theme.title(t.title()))
+                    .child(theme.badge(format!("v{}", pkg.version), Tone::Ok))
+                    .child(gap())
+                    .when(
+                        distribution::package_for(t, Channel::Alternate).is_ok(),
+                        |d| {
+                            d.child(
+                                theme
+                                    .control(
+                                        "version-choice",
+                                        |s, _, c| {
+                                            if s.manager.composing(c) {
+                                                return;
+                                            }
+                                            let m = &mut s.manager;
+                                            m.channel = if m.channel == Channel::Recommended {
+                                                Channel::Alternate
                                             } else {
-                                                "用推荐版"
-                                            },
-                                        ),
+                                                Channel::Recommended
+                                            };
+                                            m.status = None;
+                                            m.last_source = None;
+                                            c.notify();
+                                        },
+                                        Some(I::RefreshCw),
+                                        if m.channel == Channel::Recommended {
+                                            "其他版本"
+                                        } else {
+                                            "用推荐版"
+                                        },
+                                        ButtonKind::Link,
+                                        cx,
                                     )
-                                },
-                            ),
-                    )
-                    .children(hints.into_iter().map(|(i, k, v)| {
-                        row()
-                            .gap(px(8.))
-                            .child(glyph(i, 15.).text_color(rgb(GREY)))
-                            .child(small(k))
-                            .child(gap())
-                            .child(div().text_size(px(13.)).child(v))
-                    }))
-                    .child(rule())
-                    .child(
-                        stack()
-                            .gap(px(6.))
+                                    .aria_label("切换已验证的安装版本"),
+                            )
+                        },
+                    );
+
+                let meta_box = theme
+                    .subcard()
+                    .gap(px(6.))
+                    .children(hints.into_iter().map(|(icon, key, val)| {
+                        ToolsTheme::wrap_row(8.)
                             .child(
                                 row()
-                                    .gap(px(8.))
-                                    .when(pkg.managed_npm, |d| {
-                                        d.child(
-                                            interactive(
-                                                "npm-mode",
-                                                |s, _, c| {
-                                                    if !s.manager.busy()
-                                                        && !s.manager.composing(c)
-                                                        && !s.manager.confirming()
-                                                    {
-                                                        s.manager.managed_npm =
-                                                            !s.manager.managed_npm;
-                                                        s.manager.status = None;
-                                                        c.notify();
-                                                    }
-                                                },
-                                                cx,
-                                            )
-                                            .h(px(22.))
-                                            .px(px(5.))
-                                            .text_size(px(13.))
-                                            .text_color(rgb(BLUE))
-                                            .aria_label("切换独立包安装和托管 npm 安装")
-                                            .child(
-                                                if m.managed_npm {
-                                                    "托管 npm 安装 ↻"
-                                                } else {
-                                                    "独立包安装 ↻"
-                                                },
-                                            ),
-                                        )
-                                    })
-                                    .when(!pkg.managed_npm, |d| {
-                                        d.child(small("也可选择同版本本地包"))
-                                    })
-                                    .child(gap())
-                                    .when(pkg.npm_sources, |d| {
-                                        d.child(
-                                            interactive(
-                                                "source-choice",
-                                                |s, _, c| {
-                                                    if s.manager.composing(c) {
-                                                        return;
-                                                    }
-                                                    s.manager.order = s.manager.order.next();
-                                                    s.manager.status = None;
-                                                    c.notify()
-                                                },
-                                                cx,
-                                            )
-                                            .h(px(22.))
-                                            .px(px(6.))
-                                            .text_size(px(13.))
-                                            .text_color(rgb(BLUE))
-                                            .aria_label("切换下载源顺序")
-                                            .child(format!("下载源 · {} ↻", m.order.label())),
-                                        )
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .text_color(rgb(BLUE))
-                                    .child(pkg.archive),
-                            ),
-                    )
-                    .child(
-                        row()
-                            .gap(px(9.))
-                            .child(control(
-                                interactive("cli-download", Self::request_official, cx),
-                                I::ArrowDownToLine,
-                                "下载安装",
-                                true,
-                            ))
-                            .child(control(
-                                interactive("cli-pick", Self::pick_tool_archive, cx),
-                                I::FolderOpen,
-                                "选择安装包",
-                                false,
-                            )),
-                    )
-                    .child(
-                        row()
-                            .gap(px(10.))
-                            .child(
-                                interactive(
-                                    "cli-recheck",
-                                    |s, w, c| s.work_on_tool(Work::Check, w, c),
-                                    cx,
-                                )
-                                .h(px(31.))
-                                .px(px(7.))
-                                .text_color(rgb(BLUE))
-                                .child(glyph(I::RefreshCw, 15.))
-                                .child("复检已装版本"),
+                                    .gap(px(6.))
+                                    .flex_shrink_0()
+                                    .child(glyph(icon, 14.).text_color(rgb(theme.muted)))
+                                    .child(theme.note(key)),
                             )
                             .child(gap())
                             .child(
-                                interactive(
-                                    "cli-remove",
-                                    |s, w, c| s.work_on_tool(Work::ReviewRemoval, w, c),
-                                    cx,
+                                div()
+                                    .min_w_0()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(theme.text))
+                                    .child(val),
+                            )
+                    }))
+                    .child(theme.divider())
+                    .child(
+                        ToolsTheme::wrap_row(8.)
+                            .when(pkg.managed_npm, |d| {
+                                d.child(
+                                    theme
+                                        .control(
+                                            "npm-mode",
+                                            |s, _, c| {
+                                                if !s.manager.busy()
+                                                    && !s.manager.composing(c)
+                                                    && !s.manager.confirming()
+                                                {
+                                                    s.manager.managed_npm = !s.manager.managed_npm;
+                                                    s.manager.status = None;
+                                                    c.notify();
+                                                }
+                                            },
+                                            None,
+                                            if m.managed_npm {
+                                                "托管 npm 安装 ↻"
+                                            } else {
+                                                "独立包安装 ↻"
+                                            },
+                                            ButtonKind::Link,
+                                            cx,
+                                        )
+                                        .aria_label("切换独立包安装和托管 npm 安装"),
                                 )
-                                .h(px(31.))
-                                .px(px(7.))
-                                .text_color(rgb(GREY))
-                                .text_size(px(13.))
-                                .child("移除预览程序"),
-                            ),
+                            })
+                            .when(!pkg.managed_npm, |d| {
+                                d.child(theme.note("也可选择同版本本地包"))
+                            })
+                            .child(gap())
+                            .when(pkg.npm_sources, |d| {
+                                d.child(
+                                    theme
+                                        .control(
+                                            "source-choice",
+                                            |s, w, c| {
+                                                if s.nav.page() == Page::Manage
+                                                    && s.set_download_order(
+                                                        s.manager.order.next(),
+                                                        w,
+                                                        c,
+                                                    )
+                                                {
+                                                    s.manager.status = None;
+                                                }
+                                            },
+                                            None,
+                                            format!("下载源 · {} ↻", m.order.label()),
+                                            ButtonKind::Link,
+                                            cx,
+                                        )
+                                        .aria_label("切换下载源顺序"),
+                                )
+                            }),
                     )
+                    .child(
+                        theme.code_box().py(px(6.)).px(px(10.)).child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .text_size(px(12.))
+                                .line_height(px(17.))
+                                .text_color(rgb(theme.info))
+                                .child(pkg.archive),
+                        ),
+                    );
+
+                let install_actions = ToolsTheme::wrap_row(8.)
+                    .child(theme.control(
+                        "cli-download",
+                        Self::request_official,
+                        Some(I::ArrowDownToLine),
+                        "下载安装",
+                        ButtonKind::Primary,
+                        cx,
+                    ))
+                    .child(theme.control(
+                        "cli-pick",
+                        Self::pick_tool_archive,
+                        Some(I::FolderOpen),
+                        "选择安装包",
+                        ButtonKind::Secondary,
+                        cx,
+                    ));
+
+                let maintain_actions = ToolsTheme::wrap_row(8.)
+                    .child(theme.control(
+                        "cli-recheck",
+                        |s, w, c| s.work_on_tool(Work::Check, w, c),
+                        Some(I::RefreshCw),
+                        "复检已装版本",
+                        ButtonKind::Link,
+                        cx,
+                    ))
+                    .child(gap())
+                    .child(theme.control(
+                        "cli-remove",
+                        |s, w, c| s.work_on_tool(Work::ReviewRemoval, w, c),
+                        Some(I::Trash),
+                        "移除预览程序",
+                        ButtonKind::Ghost,
+                        cx,
+                    ));
+
+                card = card
+                    .child(version_row)
+                    .child(meta_box)
+                    .child(install_actions)
+                    .child(maintain_actions)
                     .when(m.default_mode() != ProfileMode::Original, |d| {
                         d.child(
-                            row()
-                                .gap(px(9.))
-                                .child(control(
-                                    interactive("cli-launch", Self::request_cli, cx),
-                                    I::ArrowRight,
-                                    if m.running_cli() {
-                                        "终端运行中"
-                                    } else if self.account.connected() {
-                                        "打开终端"
-                                    } else {
-                                        "本机试运行"
-                                    },
-                                    false,
-                                ))
-                                .child(
-                                    small(if self.account.connected() {
-                                        "选择项目后确认打开"
-                                    } else {
-                                        "用本机模拟回答检查配置"
-                                    })
-                                    .flex_1()
-                                    .min_w_0(),
-                                ),
+                            theme.subcard().py(px(10.)).child(
+                                ToolsTheme::wrap_row(8.)
+                                    .child(theme.control(
+                                        "cli-launch",
+                                        Self::request_cli,
+                                        Some(I::ArrowRight),
+                                        if m.running_cli() {
+                                            "终端运行中"
+                                        } else if self.account.connected() {
+                                            "打开终端"
+                                        } else {
+                                            "本机试运行"
+                                        },
+                                        ButtonKind::Secondary,
+                                        cx,
+                                    ))
+                                    .child(
+                                        theme
+                                            .note(if self.account.connected() {
+                                                "选择项目后确认打开"
+                                            } else {
+                                                "用本机模拟回答检查配置"
+                                            })
+                                            .flex_1()
+                                            .min_w_0(),
+                                    ),
+                            ),
                         )
                     });
+
                 if let Some((from, to)) = m.reversion
-                    && let Some(action) = revert::action(t, from, to, cx)
+                    && let Some(action) = revert::action(t, from, to, theme, cx)
                 {
-                    card = card.child(rule()).child(action);
+                    card = card.child(theme.divider()).child(action);
                 }
-                card = card.child(rule()).child(cli_update::render(
+                card = card.child(theme.divider()).child(cli_update::render(
                     m.cli_version.as_ref().filter(|r| r.tool == t),
+                    theme,
                     cx,
                 ));
                 if let Some(origin) = m.last_source {
-                    card = card.child(
-                        small(format!("本次安装来源 · {}", origin.label())).text_color(rgb(MINT)),
-                    );
+                    card = card.child(row().flex_wrap().child(
+                        theme.badge(format!("本次安装来源 · {}", origin.label()), Tone::Ok),
+                    ));
                 }
             }
             Err(e) => {
-                card = card.child(small(e));
+                card = card.child(theme.banner(I::Info, Tone::Neutral, e));
             }
         }
         card
     }
 
-    fn profile_card(&self, cx: &Context<Self>) -> Div {
+    fn profile_card(&self, width: f32, theme: ToolsTheme, cx: &Context<Self>) -> Div {
         let m = &self.manager;
         let t = m.tool;
         if m.mode == ProfileMode::Original {
@@ -665,15 +880,39 @@ impl Desk {
             } else {
                 "上次操作已恢复原配置或默认设置。是否已登录，请到对应工具中查看。"
             };
-            return home::frame().gap(px(12.))
-                .child(card_header(I::SlidersHorizontal,"配置来源","已撤回"))
-                .child(small(message))
-                .child(small("本次使用期间，重新安装不会自动关联。要接回中转，请先选择来源，再预览并确认新的设置。"))
-                .child(row().flex_wrap().gap(px(8.))
-                    .child(control(interactive("profile-source",Self::open_sources,cx),I::SlidersHorizontal,"切换来源",true))
-                    .child(control(interactive("profile-restore",|s,w,c|s.work_on_tool(Work::Undo,w,c),cx),I::RotateCcw,"恢复配置",false)))
-                .child(small(profile_file(t,m.international)));
+            return theme
+                .card_for(width)
+                .child(theme.section_header(
+                    I::SlidersHorizontal,
+                    "配置来源",
+                    Some(("已撤回", Tone::Warn)),
+                ))
+                .child(theme.banner(I::Info, Tone::Info, message))
+                .child(theme.note(
+                    "本次使用期间，重新安装不会自动关联。要接回中转，请先选择来源，再预览并确认新的设置。",
+                ))
+                .child(
+                    ToolsTheme::wrap_row(8.)
+                        .child(theme.control(
+                            "profile-source",
+                            Self::open_sources,
+                            Some(I::SlidersHorizontal),
+                            "切换来源",
+                            ButtonKind::Primary,
+                            cx,
+                        ))
+                        .child(theme.control(
+                            "profile-restore",
+                            |s, w, c| s.work_on_tool(Work::Undo, w, c),
+                            Some(I::RotateCcw),
+                            "恢复配置",
+                            ButtonKind::Secondary,
+                            cx,
+                        )),
+                )
+                .child(theme.path_preview(profile_file(t, m.international)));
         }
+
         let online = self.account.connected() && TOOLS_MANAGED.contains(&t);
         let from_account = online && !m.mode.manual();
         let verify_manual =
@@ -690,51 +929,73 @@ impl Desk {
         } else {
             "星芒账号"
         };
-        let hint = match m.summary {
-            Some(s) if s.has_main && s.has_backup => "已有配置和备份",
-            Some(s) if s.has_main => "已有配置",
-            Some(s) if s.has_backup => "空配置，有备份",
-            Some(_) => "尚未写入",
-            None => "待检查",
-        };
-        let mut card = home::frame()
-            .gap(px(12.))
+        let (hint, hint_tone) = profile_hint(m.summary);
+
+        let header = theme
+            .section_header(I::SlidersHorizontal, "试用配置", Some((hint, hint_tone)))
             .child(
-                card_header(I::SlidersHorizontal, "试用配置", hint).child(
-                    interactive("profile-source", Self::open_sources, cx)
-                        .aria_label("选择账号和密钥来源")
-                        .px(px(5.))
-                        .text_size(px(13.))
-                        .text_color(rgb(BLUE))
-                        .child("切换来源")
-                        .child(glyph(I::ArrowRight, 13.)),
-                ),
-            )
+                theme
+                    .button(
+                        theme.action("profile-source", Self::open_sources, cx),
+                        None,
+                        row()
+                            .gap(px(4.))
+                            .child("切换来源")
+                            .child(glyph(I::ArrowRight, 13.)),
+                        ButtonKind::Link,
+                    )
+                    .aria_label("选择账号和密钥来源"),
+            );
+
+        let route_section = theme
+            .subcard()
+            .gap(px(8.))
             .child(
-                row()
-                    .gap(px(10.))
-                    .child(small(if deep.is_some() {
-                        "DeepSeek 开放平台"
-                    } else {
-                        zone
-                    }))
+                ToolsTheme::wrap_row(8.)
+                    .child(
+                        theme
+                            .detail_text(if deep.is_some() {
+                                "DeepSeek 开放平台"
+                            } else {
+                                zone
+                            })
+                            .font_weight(FontWeight::MEDIUM),
+                    )
                     .child(gap())
-                    .when(deep.is_some(), |d| d.child(small("独立配置").h(px(30.))))
+                    .when(deep.is_some(), |d| {
+                        d.child(theme.badge("独立配置", Tone::Neutral))
+                    })
                     .when(deep.is_none() && realm() == Realm::Legacy, |d| {
-                        d.child(small("跟随历史账号线路").h(px(30.)))
+                        d.child(theme.badge("跟随历史账号线路", Tone::Neutral))
                     })
                     .when(deep.is_none() && realm() != Realm::Legacy, |d| {
-                        d.child(line_picker("线路 1", Line::Primary, m.line, cx))
-                            .child(line_picker("线路 2", Line::Direct, m.line, cx))
+                        d.child(
+                            theme
+                                .segment_group()
+                                .child(line_picker("线路 1", Line::Primary, m.line, theme, cx))
+                                .child(line_picker("线路 2", Line::Direct, m.line, theme, cx)),
+                        )
                     }),
             )
-            .child(small(site).text_color(rgb(BLUE)))
-            .child(rule())
+            .child(
+                theme.code_box().py(px(6.)).px(px(10.)).child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .text_size(px(12.))
+                        .line_height(px(17.))
+                        .text_color(rgb(theme.info))
+                        .child(site),
+                ),
+            );
+
+        let key_header = ToolsTheme::wrap_row(8.)
             .child(
                 row()
-                    .gap(px(9.))
-                    .child(glyph(I::KeyRound, 16.).text_color(rgb(GREY)))
-                    .child(if deep.is_some() {
+                    .gap(px(7.))
+                    .flex_shrink_0()
+                    .child(glyph(I::KeyRound, 15.).text_color(rgb(theme.detail)))
+                    .child(theme.title(if deep.is_some() {
                         "独立密钥"
                     } else if m.mode.manual() {
                         "手动密钥"
@@ -744,66 +1005,69 @@ impl Desk {
                         "请手动填写"
                     } else {
                         "练习用示例密钥"
-                    })
-                    .child(gap())
-                    .when(matches!(t, Tool::Codex | Tool::CodexDesktop), |row| {
-                        row.child(
-                            interactive(
-                                "deepseek-mode",
-                                |s, w, c| {
-                                    let mode = if s.manager.mode.platform().is_some() {
-                                        ProfileMode::Manual
-                                    } else {
-                                        ProfileMode::DeepSeek(profiles::deepseek::DEFAULT_MODEL)
-                                    };
-                                    s.select_profile_mode(mode, w, c)
-                                },
-                                cx,
-                            )
-                            .h(px(26.))
-                            .text_size(px(13.))
-                            .px(px(4.))
-                            .text_color(rgb(if deep.is_some() { GOLD } else { BLUE }))
-                            .aria_label("切换 Codex 的 DeepSeek 开放平台配置")
-                            .child(if deep.is_some() {
-                                "星芒密钥"
+                    })),
+            )
+            .child(gap())
+            .when(matches!(t, Tool::Codex | Tool::CodexDesktop), |r| {
+                let btn = theme
+                    .control(
+                        "deepseek-mode",
+                        |s, w, c| {
+                            let mode = if s.manager.mode.platform().is_some() {
+                                ProfileMode::Manual
                             } else {
-                                "DeepSeek"
-                            }),
-                        )
-                    })
-                    .child(
-                        interactive(
-                            "toggle-manual",
-                            |s, w, c| {
-                                let mode = if s.manager.mode.manual() {
-                                    ProfileMode::Account
-                                } else {
-                                    ProfileMode::Manual
-                                };
-                                s.select_profile_mode(mode, w, c);
-                            },
-                            cx,
-                        )
-                        .text_color(rgb(BLUE))
-                        .h(px(26.))
-                        .px(px(6.))
-                        .child(if m.mode.manual() {
-                            if online {
-                                "用当前账号"
-                            } else if self.account.connected() {
-                                "收起"
-                            } else {
-                                "用示例"
-                            }
+                                ProfileMode::DeepSeek(profiles::deepseek::DEFAULT_MODEL)
+                            };
+                            s.select_profile_mode(mode, w, c)
+                        },
+                        None,
+                        if deep.is_some() {
+                            "星芒密钥"
                         } else {
-                            "手动填写"
-                        }),
-                    ),
-            );
+                            "DeepSeek"
+                        },
+                        ButtonKind::Link,
+                        cx,
+                    )
+                    .aria_label("切换 Codex 的 DeepSeek 开放平台配置")
+                    .when(deep.is_some(), |d| d.text_color(rgb(theme.accent)));
+                r.child(btn)
+            })
+            .child(theme.control(
+                "toggle-manual",
+                |s, w, c| {
+                    let mode = if s.manager.mode.manual() {
+                        ProfileMode::Account
+                    } else {
+                        ProfileMode::Manual
+                    };
+                    s.select_profile_mode(mode, w, c);
+                },
+                None,
+                if m.mode.manual() {
+                    if online {
+                        "用当前账号"
+                    } else if self.account.connected() {
+                        "收起"
+                    } else {
+                        "用示例"
+                    }
+                } else {
+                    "手动填写"
+                },
+                ButtonKind::Link,
+                cx,
+            ));
+
+        let mut card = theme
+            .card_for(width)
+            .child(header)
+            .child(route_section)
+            .child(key_header);
+
         if m.mode.manual() {
             card = card
-                .child(input(
+                .child(theme.input_field(
                     if deep.is_some() {
                         "DeepSeek 密钥"
                     } else {
@@ -811,12 +1075,13 @@ impl Desk {
                     },
                     &m.fields.key,
                 ))
-                .child(
-                    small("工具会将密钥以明文写入配置及备份。请仅使用专门的测试密钥。")
-                        .text_color(rgb(GOLD)),
-                );
+                .child(theme.banner(
+                    I::TriangleAlert,
+                    Tone::Warn,
+                    "工具会将密钥以明文写入配置及备份。请仅使用专门的测试密钥。",
+                ));
         } else {
-            card = card.child(small(if online {
+            card = card.child(theme.note(if online {
                 "自动匹配分组，复用或签发工具密钥，核对可用型号。"
             } else if self.account.connected() {
                 "此客户端目前仅支持手动配置。"
@@ -824,91 +1089,86 @@ impl Desk {
                 "可直接练习保存和恢复，示例密钥不能用于真实请求。"
             }));
         }
+
         if let Some(current) = deep {
-            card = card
-                .child(
-                    row().gap(px(8.)).flex_wrap().children(
-                        profiles::deepseek::MODELS
-                            .into_iter()
-                            .enumerate()
-                            .map(|(i, model)| {
-                                let selected = current == model;
-                                interactive(
+            let variants = theme.segment_group().children(
+                profiles::deepseek::MODELS
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, model)| {
+                        let selected = current == model;
+                        theme
+                            .segment(
+                                theme.action(
                                     ("deepseek-variant", i),
                                     move |s, w, c| {
                                         s.select_profile_mode(ProfileMode::DeepSeek(model), w, c)
                                     },
                                     cx,
-                                )
-                                .h(px(30.))
-                                .px(px(10.))
-                                .rounded(px(5.))
-                                .text_size(px(13.))
-                                .bg(rgb(if selected { ACTIVE } else { ROLL }))
-                                .text_color(rgb(if selected { GOLD } else { TEXT }))
-                                .child(model)
-                            }),
-                    ),
-                )
-                .child(small(if self.account.connected() {
+                                ),
+                                selected,
+                            )
+                            .child(model)
+                    }),
+            );
+            card = card
+                .child(row().flex_wrap().gap(px(8.)).child(variants))
+                .child(theme.note(if self.account.connected() {
                     "由 DeepSeek 单独计费。验证和确认保存时会向 api.deepseek.com 查询型号。"
                 } else {
                     "由 DeepSeek 单独计费。这里是离线演练，保存时不联系平台。"
                 }))
                 .child(
-                    row()
-                        .gap(px(9.))
-                        .flex_wrap()
-                        .child(
-                            interactive("verify-platform", Self::check_platform, cx)
-                                .text_color(rgb(BLUE))
-                                .h(px(25.))
-                                .child(if self.account.connected() {
-                                    "验证密钥"
-                                } else {
-                                    "演练验证"
-                                }),
-                        )
+                    ToolsTheme::wrap_row(8.)
+                        .child(theme.control(
+                            "verify-platform",
+                            Self::check_platform,
+                            Some(I::ShieldCheck),
+                            if self.account.connected() {
+                                "验证密钥"
+                            } else {
+                                "演练验证"
+                            },
+                            ButtonKind::Link,
+                            cx,
+                        ))
                         .when(!self.account.connected(), |r| {
-                            r.child(
-                                interactive(
-                                    "platform-example",
-                                    |s, w, c| {
-                                        if !s.manager.composing(c)
-                                            && s.manager.mode.platform().is_some()
-                                            && !s.account.connected()
-                                        {
-                                            s.manager.fields.key.update(c, |f, c| {
-                                                f.set_value(
-                                                    format!("sk-{}", "trial-only-".repeat(3)),
-                                                    w,
-                                                    c,
-                                                )
-                                            });
-                                            s.manager.status = None;
-                                            c.notify();
-                                        }
-                                    },
-                                    cx,
-                                )
-                                .text_color(rgb(BLUE))
-                                .h(px(25.))
-                                .child("填入示例"),
-                            )
+                            r.child(theme.control(
+                                "platform-example",
+                                |s, w, c| {
+                                    if !s.manager.composing(c)
+                                        && s.manager.mode.platform().is_some()
+                                        && !s.account.connected()
+                                    {
+                                        s.manager.fields.key.update(c, |f, c| {
+                                            f.set_value(
+                                                format!("sk-{}", "trial-only-".repeat(3)),
+                                                w,
+                                                c,
+                                            )
+                                        });
+                                        s.manager.status = None;
+                                        c.notify();
+                                    }
+                                },
+                                None,
+                                "填入示例",
+                                ButtonKind::Link,
+                                cx,
+                            ))
                         })
                         .when(self.account.connected(), |r| {
-                            r.child(small("已配置此来源时可留空沿用原密钥"))
+                            r.child(theme.note("已配置此来源时可留空沿用原密钥"))
                         }),
                 );
         } else if verify_manual {
-            card = card.child(small("先向上方站点查询可用型号。确认写入时会重新检查。"));
+            card = card.child(theme.note("先向上方站点查询可用型号。确认写入时会重新检查。"));
         } else if from_account {
-            card = card.child(small(
-                "仅更新空白配置或本次登录已核对的配置，明文保存在预览目录。",
-            ));
+            card = card
+                .child(theme.note("仅更新空白配置或本次登录已核对的配置，明文保存在预览目录。"));
         } else {
             card = card
-                .child(input(
+                .child(theme.input_field(
                     if matches!(t, Tool::AntigravityCli | Tool::AntigravityDesktop)
                         && m.mode.manual()
                     {
@@ -918,7 +1178,7 @@ impl Desk {
                     },
                     &m.fields.model,
                 ))
-                .child(small(
+                .child(theme.note(
                     if matches!(t, Tool::AntigravityCli | Tool::AntigravityDesktop)
                         && m.mode.manual()
                     {
@@ -928,33 +1188,34 @@ impl Desk {
                     },
                 ));
         }
+
         if picker::supported(t) && deep.is_none() && !verify_manual {
             card = card.child(
-                row()
-                    .gap(px(8.))
-                    .flex_wrap()
-                    .child(
-                        interactive("picker-start", Self::open_choices, cx)
-                            .h(px(27.))
-                            .text_color(rgb(BLUE))
-                            .text_size(px(13.))
-                            .child(if m.mode.manual() {
-                                "检测可用型号"
-                            } else {
-                                "选择已有密钥和型号"
-                            }),
-                    )
+                ToolsTheme::wrap_row(8.)
+                    .child(theme.control(
+                        "picker-start",
+                        Self::open_choices,
+                        Some(I::ListFilter),
+                        if m.mode.manual() {
+                            "检测可用型号"
+                        } else {
+                            "选择已有密钥和型号"
+                        },
+                        ButtonKind::Link,
+                        cx,
+                    ))
                     .when(m.mode.manual() && !self.account.connected(), |d| {
-                        d.child(small("练习请填 preview-manual"))
+                        d.child(theme.note("练习请填 preview-manual"))
                     }),
             );
         }
+
         card.child(
-            row()
-                .gap(px(9.))
-                .child(control(
-                    interactive("profile-review", Self::preview_profile, cx),
-                    I::Settings2,
+            ToolsTheme::wrap_row(8.)
+                .child(theme.control(
+                    "profile-review",
+                    Self::preview_profile,
+                    Some(I::Settings2),
                     if verify_manual {
                         "检测可用型号"
                     } else if from_account {
@@ -962,75 +1223,79 @@ impl Desk {
                     } else {
                         "预览变更"
                     },
-                    true,
+                    ButtonKind::Primary,
+                    cx,
                 ))
-                .child(control(
-                    interactive(
-                        "profile-restore",
-                        |s, w, c| s.work_on_tool(Work::Undo, w, c),
-                        cx,
-                    ),
-                    I::RotateCcw,
+                .child(theme.control(
+                    "profile-restore",
+                    |s, w, c| s.work_on_tool(Work::Undo, w, c),
+                    Some(I::RotateCcw),
                     "恢复配置",
-                    false,
+                    ButtonKind::Secondary,
+                    cx,
                 )),
         )
-        .child(rule())
+        .child(theme.divider())
         .child(
-            row()
-                .gap(px(6.))
-                .child(small(profile_file(t, m.international)).min_w_0())
+            ToolsTheme::wrap_row(8.)
+                .child(theme.note(profile_file(t, m.international)).min_w_0())
                 .when(
                     !online && TOOLS_MANAGED.contains(&t) && !m.mode.manual(),
-                    |row| {
-                        row.child(
-                            interactive("associate-preview", Self::request_association, cx)
-                                .text_size(px(13.))
-                                .h(px(23.))
-                                .text_color(rgb(BLUE))
-                                .child("关联示例账号"),
-                        )
+                    |r| {
+                        r.child(theme.control(
+                            "associate-preview",
+                            Self::request_association,
+                            None,
+                            "关联示例账号",
+                            ButtonKind::Link,
+                            cx,
+                        ))
                     },
                 )
                 .child(gap())
-                .child(
-                    interactive(
-                        "profile-refresh",
-                        |s, w, c| s.work_on_tool(Work::Inspect, w, c),
-                        cx,
-                    )
-                    .h(px(23.))
-                    .text_color(rgb(BLUE))
-                    .px(px(6.))
-                    .child("检查"),
-                ),
+                .child(theme.control(
+                    "profile-refresh",
+                    |s, w, c| s.work_on_tool(Work::Inspect, w, c),
+                    Some(I::RefreshCw),
+                    "检查",
+                    ButtonKind::Link,
+                    cx,
+                )),
         )
         .when(profiles::official::supported(t), |d| {
             d.child(
-                row()
-                    .gap(px(8.))
-                    .child(
-                        interactive(
-                            "source-official",
-                            |s, w, c| s.work_on_tool(Work::PreviewOfficial, w, c),
-                            cx,
-                        )
-                        .text_size(px(13.))
-                        .text_color(rgb(BLUE))
-                        .h(px(26.))
-                        .child("切回官方或原配置"),
-                    )
-                    .child(small("先检查，再确认")),
+                ToolsTheme::wrap_row(8.)
+                    .child(theme.control(
+                        "source-official",
+                        |s, w, c| s.work_on_tool(Work::PreviewOfficial, w, c),
+                        None,
+                        "切回官方或原配置",
+                        ButtonKind::Link,
+                        cx,
+                    ))
+                    .child(theme.note("先检查，再确认")),
             )
         })
     }
 
-    fn tool_confirmation(&self, choice: &Pending, cx: &Context<Self>) -> Div {
+    fn tool_confirmation(
+        &self,
+        choice: &Pending,
+        width: f32,
+        theme: ToolsTheme,
+        cx: &Context<Self>,
+    ) -> Div {
         let m = &self.manager;
         let t = m.tool;
         let (label, detail, note, button) = match choice {
+            Pending::Runtime(review) => return self.runtime_review(*review, width, theme, cx),
+            Pending::RuntimeResult(report) => {
+                return runtime_view::result(report, width, theme, cx);
+            }
+            Pending::CodexLocale(review) => review.copy(),
+            Pending::OpenDesktop(review) => review.copy(),
             Pending::AddDesktop(confirm) => {
-                return first_install::confirm(confirm.tool, &confirm.verified, cx);
+                return first_install::confirm(confirm.tool, &confirm.verified, width, theme, cx);
             }
             Pending::CheckPackage(requested) => {
                 let info = m
@@ -1038,17 +1303,25 @@ impl Desk {
                     .as_ref()
                     .filter(|(x, _)| x == requested)
                     .map(|(_, info)| info);
-                return package_check::confirm(*requested, info, cx);
+                return package_check::confirm(*requested, info, width, theme, cx);
             }
-            Pending::Source => return source_menu::render(t, m.mode, self.account.connected(), cx),
-            Pending::Location(query) => return location::render(t, query.probe(), cx),
-            Pending::Starter(starter) => return location::confirm(t, starter.uses_documents(), cx),
-            Pending::Launch(review) => return review.render(t, cx),
-            Pending::Answer(result) => return launch::answer(t, result, cx),
-            Pending::Notes(form) => return form.render(cx),
-            Pending::NoteReview(plan) => return instructions::preview(plan, cx),
-            Pending::NoteResults(results) => return instructions::results(results, cx),
-            Pending::Picker(dialog) => return dialog.render(t, cx),
+            Pending::Source => {
+                return source_menu::render(t, m.mode, self.account.connected(), width, theme, cx);
+            }
+            Pending::Location(query) => {
+                return location::render(t, query.probe(), width, theme, cx);
+            }
+            Pending::Starter(starter) => {
+                return location::confirm(t, starter.uses_documents(), width, theme, cx);
+            }
+            Pending::Launch(review) => return review.render(t, width, theme, cx),
+            Pending::Answer(result) => return launch::answer(t, result, width, theme, cx),
+            Pending::Notes(form) => return form.render(width, theme, cx),
+            Pending::NoteReview(plan) => return instructions::preview(plan, width, theme, cx),
+            Pending::NoteResults(results) => {
+                return instructions::results(results, width, theme, cx);
+            }
+            Pending::Picker(dialog) => return dialog.render(t, width, theme, cx),
             Pending::Return(plan) => {
                 let detail = if plan.shared_gateway() {
                     "只撤回两张卡共用的预览网关和型号。不会改动系统环境或登录 Google。"
@@ -1091,7 +1364,11 @@ impl Desk {
             }
             Pending::Install(source) => {
                 let Ok(pkg) = distribution::package_for(t, self.manager.channel) else {
-                    return home::frame().child("未找到对应的安装包。");
+                    return theme.card_for(width).child(theme.banner(
+                        I::CircleAlert,
+                        Tone::Warn,
+                        "未找到对应的安装包。",
+                    ));
                 };
                 let managed = source.is_none() && m.managed_npm && pkg.managed_npm;
                 let text = if let Some(path) = source {
@@ -1147,14 +1424,18 @@ impl Desk {
                 },
                 "确认关联",
             ),
-            Pending::Revert(from, to) => return revert::confirm(t, *from, *to, cx),
+            Pending::Revert(from, to) => return revert::confirm(t, *from, *to, theme, cx),
             Pending::Switch(job) => {
                 let Some((old, new)) = job
                     .previous
                     .and_then(|ch| distribution::package_for(t, ch).ok())
                     .zip(distribution::package_for(t, job.channel).ok())
                 else {
-                    return home::frame().child("请重新检查当前版本。");
+                    return theme.card_for(width).child(theme.banner(
+                        I::CircleAlert,
+                        Tone::Warn,
+                        "请重新检查当前版本。",
+                    ));
                 };
                 (
                     "切换已安装版本",
@@ -1218,10 +1499,22 @@ impl Desk {
                 "确认恢复",
             ),
         };
-        home::frame()
-            .gap(px(15.))
-            .child(heading(label))
-            .child(div().child(detail))
+
+        let destructive = matches!(choice, Pending::Remove(_));
+        let notice_tone = if matches!(choice, Pending::Remove(_) | Pending::Return(_)) {
+            Tone::Warn
+        } else {
+            Tone::Info
+        };
+        let confirm_kind = if destructive {
+            ButtonKind::Danger
+        } else {
+            ButtonKind::Primary
+        };
+
+        let details = stack()
+            .gap(px(10.))
+            .child(theme.subcard().child(theme.body(detail)))
             .when(
                 matches!(
                     choice,
@@ -1230,31 +1523,60 @@ impl Desk {
                         | Pending::Write(_)
                         | Pending::Restore(_)
                 ),
-                |d| d.child(small(profile_file(t, m.international)).text_color(rgb(BLUE))),
+                |d| d.child(theme.path_preview(profile_file(t, m.international))),
             )
-            .child(small(note))
-            .child(rule())
+            .child(theme.banner(
+                if notice_tone == Tone::Warn {
+                    I::TriangleAlert
+                } else {
+                    I::Info
+                },
+                notice_tone,
+                note,
+            ));
+
+        theme
+            .card_for(width)
             .child(
-                row()
-                    .gap(px(9.))
-                    .child(control(
-                        interactive("tool-confirm", Self::approve_tool, cx),
-                        I::Check,
+                ToolsTheme::wrap_row(8.)
+                    .child(theme.heading(label))
+                    .child(theme.badge(t.title(), Tone::Info)),
+            )
+            .child(details)
+            .child(theme.divider())
+            .child(
+                ToolsTheme::wrap_row(9.)
+                    .child(theme.control(
+                        "tool-confirm",
+                        Self::approve_tool,
+                        Some(I::Check),
                         button,
-                        true,
+                        confirm_kind,
+                        cx,
                     ))
-                    .child(control(
-                        interactive("tool-dismiss", Self::dismiss_tool, cx),
-                        I::X,
+                    .child(theme.control(
+                        "tool-dismiss",
+                        Self::dismiss_tool,
+                        Some(I::X),
                         "取消",
-                        false,
+                        ButtonKind::Secondary,
+                        cx,
                     )),
             )
     }
 
-    fn tool_progress(&self, job: &Active, cx: &Context<Self>) -> Div {
+    fn tool_progress(
+        &self,
+        job: &Active,
+        width: f32,
+        theme: ToolsTheme,
+        cx: &Context<Self>,
+    ) -> Div {
         let stage = job.progress.lock().map(|s| *s).unwrap_or(Stage::Preparing);
         let caption = match job.status {
+            Activity::Runtime => return runtime_view::progress(job, width, theme, cx),
+            Activity::Backups => "正在处理预览区配置备份",
+            Activity::CodexLocale => "正在核对 Codex 桌面端语言偏好",
             Activity::Package | Activity::AddDesktop => {
                 let progress = job
                     .package
@@ -1267,18 +1589,22 @@ impl Desk {
                         progress,
                         job.handoff.sealed(),
                         job.cancel.load(Ordering::Acquire),
+                        width,
+                        theme,
                         cx,
                     );
                 }
-                return home::frame()
-                    .child(heading(self.manager.tool.title()))
-                    .child(package_check::progress(
-                        progress,
-                        job.cancel.load(Ordering::Acquire),
-                        cx,
-                    ));
+                return package_check::progress(
+                    self.manager.tool,
+                    progress,
+                    job.cancel.load(Ordering::Acquire),
+                    width,
+                    theme,
+                    cx,
+                );
             }
             Activity::LocalDesktop => "正在核对所选应用的本机安装信息",
+            Activity::OpenDesktop => "正在复检应用并请求系统打开",
             Activity::DesktopVersion => "正在查询厂商公布的版本",
             Activity::Query => "核对密钥和可用型号",
             Activity::Pick => "等待选择文件或项目",
@@ -1303,22 +1629,29 @@ impl Desk {
         };
         let t = self.manager.tool;
         let cancelling = job.cancel.load(Ordering::Relaxed);
-        let mut card = home::frame().child(
-            row()
-                .gap(px(12.))
-                .child(heading(t.title()))
-                .child(badge(if cancelling { "正在取消" } else { caption }, BLUE)),
+        let badge_tone = if cancelling || stage == Stage::Reverting {
+            Tone::Warn
+        } else {
+            Tone::Info
+        };
+        let mut card = theme.card_for(width).child(
+            ToolsTheme::wrap_row(10.)
+                .child(theme.tool_logo(t, 28.))
+                .child(theme.heading(t.title()))
+                .child(theme.badge(if cancelling { "正在取消" } else { caption }, badge_tone)),
         );
         if job.status == Activity::Install {
             let total = distribution::package_for(t, self.manager.channel)
                 .ok()
                 .map(|p| p.bytes);
-            card = card.child(progress::render(stage, job.local, total, cancelling));
+            card = card.child(progress::render(stage, job.local, total, cancelling, theme));
         }
         if matches!(
             job.status,
             Activity::DesktopVersion
+                | Activity::CodexLocale
                 | Activity::LocalDesktop
+                | Activity::OpenDesktop
                 | Activity::Query
                 | Activity::Project
                 | Activity::Launch
@@ -1329,22 +1662,106 @@ impl Desk {
         ) && !cancelling
             && !matches!(stage, Stage::Activating | Stage::Testing | Stage::Reverting)
         {
-            card = card.child(row().child(control(
-                interactive(
-                    "cli-cancel",
-                    |s, _, c| {
-                        if let Some(j) = &s.manager.active {
-                            j.cancel.store(true, Ordering::Relaxed);
-                        }
-                        c.notify();
-                    },
-                    cx,
-                ),
-                I::X,
-                "取消操作",
-                false,
+            card = card.child(ToolsTheme::wrap_row(8.).child(theme.control(
+                "cli-cancel",
+                |s, _, c| {
+                    if let Some(j) = &s.manager.active {
+                        j.cancel.store(true, Ordering::Relaxed);
+                    }
+                    c.notify();
+                },
+                Some(I::X),
+                if job.status == Activity::OpenDesktop {
+                    "取消复检"
+                } else {
+                    "取消操作"
+                },
+                ButtonKind::Secondary,
+                cx,
             )));
         }
+        if job.status == Activity::OpenDesktop {
+            card = card.child(theme.note("交给系统后无法撤回打开请求。"));
+        }
         card
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        COLUMN_GAP, LayoutSize, Summary, Tone, Tool, card_column_widths, inner_content_width,
+        profile_file, profile_hint, tile_status,
+    };
+
+    #[test]
+    fn inner_width_adapts_across_compact_standard_and_wide_windows() {
+        let (pad_narrow, inner_narrow) = inner_content_width(668.0);
+        assert_eq!(pad_narrow, 12.0);
+        assert_eq!(inner_narrow, 644.0);
+        assert_eq!(card_column_widths(inner_narrow), None);
+        assert_eq!(LayoutSize::tile_columns(inner_narrow, 4), 2);
+
+        let (pad_medium, inner_medium) = inner_content_width(844.0);
+        assert_eq!(pad_medium, 14.0);
+        assert_eq!(inner_medium, 816.0);
+        assert_eq!(card_column_widths(inner_medium), None);
+        assert_eq!(LayoutSize::tile_columns(inner_medium, 4), 2);
+        let (pad_wide, inner_wide) = inner_content_width(1000.0);
+        assert_eq!(pad_wide, 16.0);
+        assert_eq!(inner_wide, 968.0);
+        let (left, right) = card_column_widths(inner_wide).expect("wide uses two columns");
+        assert!((left + COLUMN_GAP + right - inner_wide).abs() < 1e-3);
+        assert!(LayoutSize::from_width(left).is_compact());
+        assert!(LayoutSize::from_width(right).is_compact());
+        assert_eq!(LayoutSize::tile_columns(inner_wide, 4), 4);
+
+        let (_, min_inner) = inner_content_width(100.0);
+        assert_eq!(min_inner, 240.0);
+    }
+
+    #[test]
+    fn profile_files_and_summary_hints_cover_all_tools_and_states() {
+        assert_eq!(profile_file(Tool::Claude, false), "claude / settings.json");
+        assert_eq!(
+            profile_file(Tool::Codex, false),
+            profile_file(Tool::CodexDesktop, false)
+        );
+        assert_eq!(
+            profile_file(Tool::AntigravityCli, false),
+            profile_file(Tool::AntigravityDesktop, false)
+        );
+        assert_ne!(
+            profile_file(Tool::WorkBuddy, false),
+            profile_file(Tool::WorkBuddy, true)
+        );
+        assert_eq!(profile_hint(None), ("待检查", Tone::Neutral));
+        assert_eq!(
+            profile_hint(Some(Summary {
+                has_main: true,
+                has_auth: false,
+                has_backup: true,
+            })),
+            ("已有配置和备份", Tone::Ok)
+        );
+        assert_eq!(
+            profile_hint(Some(Summary {
+                has_main: true,
+                has_auth: false,
+                has_backup: false,
+            })),
+            ("已有配置", Tone::Info)
+        );
+        assert_eq!(
+            profile_hint(Some(Summary {
+                has_main: false,
+                has_auth: false,
+                has_backup: true,
+            })),
+            ("空配置，有备份", Tone::Warn)
+        );
+        assert_eq!(tile_status(true, true), ("本次复检通过", Tone::Ok));
+        assert_eq!(tile_status(false, true), ("可独立试装", Tone::Info));
+        assert_eq!(tile_status(false, false), ("可试用配置", Tone::Neutral));
     }
 }

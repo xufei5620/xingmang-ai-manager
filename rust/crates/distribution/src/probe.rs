@@ -29,6 +29,36 @@ pub(super) fn probe(
         Tool::Claude | Tool::Codex | Tool::Grok | Tool::AntigravityCli => {}
         _ => return Err("此工具不支持命令行版本检查"),
     }
+    let bytes = probe_output(exe, temp_root, cancel)?;
+    if !matches_version(tool, version, &bytes) {
+        return Err("工具报告的版本与安装版本不一致");
+    }
+    Ok(())
+}
+
+#[cfg(any(test, target_os = "linux", target_os = "macos"))]
+fn pinned_node_version(bytes: &[u8]) -> bool {
+    bytes.trim_ascii() == xingmang_install_core::runtime::PINNED_VERSION.as_bytes()
+}
+
+/// Only after verification of the pinned archive and platform publisher.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn probe_node(
+    exe: &Path,
+    temp_root: &Path,
+    cancel: &AtomicBool,
+) -> Result<(), &'static str> {
+    if !exe.ends_with("bin/node") || !pinned_node_version(&probe_output(exe, temp_root, cancel)?) {
+        return Err("解压出的 Node.js 版本与下载版本不一致。");
+    }
+    Ok(())
+}
+
+fn probe_output(
+    exe: &Path,
+    temp_root: &Path,
+    cancel: &AtomicBool,
+) -> Result<Vec<u8>, &'static str> {
     if cancel.load(Ordering::Acquire) {
         return Err(CANCELLED);
     }
@@ -83,10 +113,7 @@ pub(super) fn probe(
     if cancel.load(Ordering::Acquire) {
         return Err(CANCELLED);
     }
-    if !matches_version(tool, version, &bytes) {
-        return Err("工具报告的版本与安装版本不一致");
-    }
-    Ok(())
+    Ok(bytes)
 }
 
 fn isolated_command(exe: &Path, root: &Path) -> Result<Command, &'static str> {
@@ -253,6 +280,21 @@ pub(super) fn matches_version(tool: Tool, expected: &str, bytes: &[u8]) -> bool 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn node_version_probe_requires_the_pinned_exact_banner() {
+        let version = xingmang_install_core::runtime::PINNED_VERSION;
+        assert!(pinned_node_version(format!("{version}\n").as_bytes()));
+        for other in [
+            "20.1.1",
+            "v0.0.0",
+            "v24.22.1-beta",
+            "node v24.22.1",
+            "v24.22.1\nextra",
+        ] {
+            assert!(!pinned_node_version(other.as_bytes()));
+        }
+    }
 
     #[test]
     fn accepts_known_native_banners_and_line_endings() {

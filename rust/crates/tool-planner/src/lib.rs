@@ -3,7 +3,10 @@
 #![deny(unsafe_code)]
 
 mod detection;
-pub use detection::{Detection, Evidence, RUNTIMES, Runtime, detect_local};
+pub use detection::{
+    CachedDetection, DETECTION_CACHE_LIMIT, Detection, Evidence, InstallHint, InstallSource,
+    RUNTIMES, Runtime, ScanDecision, ScanTicket, ScanTracker, detect_local,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Platform {

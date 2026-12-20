@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use std::borrow::Cow;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
-use xingmang_cli_config::managed::{ManagedCreation, ManagedQuota};
+use xingmang_cli_config::managed::{ManagedCreation, ManagedLimits, ManagedQuota};
 use zeroize::Zeroizing;
 
 const MAX_ID: u64 = 9_007_199_254_740_991;
@@ -72,8 +72,8 @@ impl Op {
     }
 }
 
-fn remaining(request: &ManagedCreation) -> Result<u64, Failure> {
-    match request.limits.quota {
+fn remaining(quota: ManagedQuota) -> Result<u64, Failure> {
+    match quota {
         ManagedQuota::Unlimited => Ok(0),
         ManagedQuota::Remaining(n) if (1..=MAX_ID).contains(&n) => Ok(n),
         _ => Err(Failure::Restricted),
@@ -82,8 +82,8 @@ fn remaining(request: &ManagedCreation) -> Result<u64, Failure> {
 
 // Historical balances are microdollars inside this service. Emit an exact
 // decimal JSON number. Never round a customer's cap upward via a float.
-fn dollars(request: &ManagedCreation) -> Result<Box<RawValue>, Failure> {
-    let n = remaining(request)?;
+pub(crate) fn dollars(quota: ManagedQuota) -> Result<Box<RawValue>, Failure> {
+    let n = remaining(quota)?;
     let value = if n == 0 {
         "0".to_owned()
     } else {
@@ -98,16 +98,34 @@ pub(super) fn create(
     request: &ManagedCreation,
     now: u64,
 ) -> Result<Op, Failure> {
-    if request.name.trim().is_empty()
-        || request.name.chars().any(char::is_control)
-        || request.name.encode_utf16().count() > if site == Realm::Legacy { 100 } else { 50 }
-        || request.group.is_empty()
-        || request.group.encode_utf16().count() > 128
-        || !groups.candidates.iter().any(|c| c.name == request.group)
+    create_key(
+        site,
+        groups,
+        &request.name,
+        &request.group,
+        request.limits,
+        now,
+    )
+}
+
+pub(crate) fn create_key(
+    site: Realm,
+    groups: &Groups,
+    name: &str,
+    group: &str,
+    limits: ManagedLimits,
+    now: u64,
+) -> Result<Op, Failure> {
+    if name.trim().is_empty()
+        || name.chars().any(char::is_control)
+        || name.encode_utf16().count() > if site == Realm::Legacy { 100 } else { 50 }
+        || group.is_empty()
+        || group.encode_utf16().count() > 128
+        || !groups.candidates.iter().any(|c| c.name == group)
     {
         return Err(Failure::InvalidIdentifier);
     }
-    let end = request.limits.expires_at;
+    let end = limits.expires_at;
     if end.is_some_and(|end| end <= now || end > 253_402_300_799) {
         return Err(Failure::Restricted);
     }
@@ -122,10 +140,10 @@ pub(super) fn create(
                 expired_time: i64,
             }
             encode(&New {
-                name: &request.name,
-                group: &request.group,
-                remain_quota: remaining(request)?,
-                unlimited_quota: request.limits.quota == ManagedQuota::Unlimited,
+                name,
+                group,
+                remain_quota: remaining(limits.quota)?,
+                unlimited_quota: limits.quota == ManagedQuota::Unlimited,
                 expired_time: end.map_or(-1, |n| n as i64),
             })?
         }
@@ -143,11 +161,9 @@ pub(super) fn create(
                 return Err(Failure::Restricted);
             }
             encode(&Legacy {
-                name: &request.name,
-                group_id: groups
-                    .legacy_id(&request.group)
-                    .ok_or(Failure::WrongRealm)?,
-                quota: dollars(request)?,
+                name,
+                group_id: groups.legacy_id(group).ok_or(Failure::WrongRealm)?,
+                quota: dollars(limits.quota)?,
                 expires_in_days: days,
             })?
         }
@@ -162,13 +178,29 @@ pub(super) fn end_time(
     requested: &ManagedCreation,
     now: u64,
 ) -> Result<Option<Op>, Failure> {
-    let Some(end) = requested.limits.expires_at else {
+    precise_expiry(
+        row,
+        &requested.name,
+        &requested.group,
+        requested.limits,
+        now,
+    )
+}
+
+pub(crate) fn precise_expiry(
+    row: &Row,
+    name: &str,
+    group: &str,
+    limits: ManagedLimits,
+    now: u64,
+) -> Result<Option<Op>, Failure> {
+    let Some(end) = limits.expires_at else {
         return Ok(None);
     };
     if row.account.realm() != Realm::Legacy
-        || row.name != requested.name
-        || row.group != requested.group
-        || row.limits.quota != requested.limits.quota
+        || row.name != name
+        || row.group != group
+        || row.limits.quota != limits.quota
         || end <= now
         || end > 253_402_300_799
     {
@@ -188,13 +220,13 @@ pub(super) fn end_time(
     let body = encode(&Adjust {
         name: &row.name,
         group_id: row.group_id.ok_or(Failure::InvalidIdentifier)?,
-        quota: dollars(requested)?,
+        quota: dollars(limits.quota)?,
         expires_at,
     })?;
     Ok(Some(Op::EndTime(row.id, body)))
 }
 
-pub(super) fn new_receipt(account: AccountId, raw: &[u8]) -> Result<(), Failure> {
+pub(crate) fn new_receipt(account: AccountId, raw: &[u8]) -> Result<(), Failure> {
     #[derive(Deserialize)]
     struct Receipt {
         success: bool,
@@ -212,7 +244,7 @@ pub(super) fn new_receipt(account: AccountId, raw: &[u8]) -> Result<(), Failure>
     Ok(())
 }
 
-pub(super) fn legacy_receipt(
+pub(crate) fn legacy_receipt(
     account: AccountId,
     groups: &Groups,
     raw: &[u8],
@@ -223,7 +255,7 @@ pub(super) fn legacy_receipt(
     decode::legacy_row(account, groups, decode::payload(account, raw)?)
 }
 
-pub(super) fn credential(
+pub(crate) fn credential(
     groups: &Groups,
     checked: &Row,
     raw: &[u8],
@@ -249,6 +281,15 @@ pub(super) fn credential(
             return Err(Failure::Restricted);
         }
     }
+    selected_secret(checked.account, checked.id, data)
+}
+
+pub(crate) fn selected_secret(
+    account: AccountId,
+    id: u64,
+    data: &RawValue,
+) -> Result<Zeroizing<String>, Failure> {
+    let legacy = account.realm() == Realm::Legacy;
     #[derive(Deserialize)]
     struct Detail<'a> {
         key: &'a str,
@@ -259,10 +300,8 @@ pub(super) fn credential(
         serde_json::from_str::<&str>(data.get()).map_err(|_| Failure::Network)?
     } else {
         let item: Detail<'_> = serde_json::from_str(data.get()).map_err(|_| Failure::Network)?;
-        if item.id.is_some_and(|id| id != checked.id)
-            || item
-                .user_id
-                .is_some_and(|id| id != checked.account.user_id())
+        if item.id.is_some_and(|given| given != id)
+            || item.user_id.is_some_and(|uid| uid != account.user_id())
         {
             return Err(Failure::Stale);
         }

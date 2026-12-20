@@ -6,14 +6,17 @@ publish = false
 
 [features]
 default = []
-https = ["dep:reqwest", "dep:xingmang-distribution"]
+https = ["dep:reqwest", "dep:xingmang-distribution", "dep:tokio"]
 sample = []
 
 [dependencies]
 base64 = "=0.22.1"
+tokio = { version = "=1.54.2", optional = true, features = ["rt", "time", "net"] }
 xingmang-account-core.workspace = true
 xingmang-install-core.workspace = true
 xingmang-cli-config.workspace = true
+xingmang-media.workspace = true
+image = { workspace = true, features = ["png", "jpeg", "webp"] }
 xingmang-distribution = { workspace = true, optional = true }
 xingmang-billing-core.workspace = true
 xingmang-route-policy.workspace = true

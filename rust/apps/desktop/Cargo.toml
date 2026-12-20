@@ -8,12 +8,14 @@ publish = false
 default = []
 online-account = ["xingmang-account-service/https"]
 legacy-account = []
-ui-tests = ["dep:tempfile", "dep:png", "dep:image", "gpui/test-support", "gpui-kit/test-support"]
+ui-tests = ["dep:png", "dep:image", "gpui/test-support", "gpui-kit/test-support"]
 
 [dependencies]
+serde_json.workspace = true
 dirs = "6.0.0"
+jiff = "0.2.46"
 xingmang-cli-trial = {path = "../../tools/cli-trial"}
-tempfile = { workspace = true, optional = true }
+tempfile.workspace = true
 xingmang-cli-config.workspace = true
 xingmang-distribution.workspace = true
 xingmang-desktop-install.workspace = true
@@ -38,6 +40,5 @@ image = { workspace = true, optional = true }
 png = { version = "=0.17.16", optional = true }
 
 [dev-dependencies]
-tempfile.workspace = true
 gpui = { workspace = true, features = ["test-support"] }
 gpui-kit = { workspace = true, features = ["test-support"] }

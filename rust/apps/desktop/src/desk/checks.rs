@@ -57,6 +57,77 @@ pub(super) fn click(x: f32, y: f32, w: &mut Window, cx: &mut App) {
     }
 }
 
+// Record only layout from the current hidden desk frame. The actual clicks still
+// go through window dispatch, hit testing, occlusion and the normal handlers.
+thread_local! {
+    static TARGETS: std::cell::RefCell<std::collections::HashMap<ElementId, Point<Pixels>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+pub(super) fn begin_frame() {
+    TARGETS.with_borrow_mut(|map| map.clear());
+}
+
+pub(super) fn tracked(row: Div, id: ElementId) -> Div {
+    row.on_children_prepainted(move |bounds, _, _| {
+        let target = bounds
+            .iter()
+            .filter(|b| b.size.width > px(0.) && b.size.height > px(0.))
+            .max_by(|a, b| f32::from(a.size.width).total_cmp(&f32::from(b.size.width)));
+        if let Some(b) = target {
+            TARGETS.with_borrow_mut(|map| {
+                map.insert(id.clone(), b.center());
+            });
+        }
+    })
+}
+
+pub(super) fn hit(id: impl Into<ElementId>, w: &mut Window, cx: &mut App) -> gpui::Result<()> {
+    let id = id.into();
+    draw(w, cx);
+    let viewport = w.viewport_size();
+    let mut previous = None;
+    for _ in 0..12 {
+        let Some(p) = TARGETS.with_borrow(|map| map.get(&id).copied()) else {
+            return Err(Error::other(format!("control not painted: {id}")).into());
+        };
+        let y = f32::from(p.y);
+        let height = f32::from(viewport.height);
+        if p.x < px(0.) || p.x >= viewport.width {
+            return Err(Error::other(format!("control outside window: {id} at {p:?}")).into());
+        }
+        if (0.0..height).contains(&y)
+            && (p.x < px(60.)
+                || y >= 46. && y < height - 28.
+                || id == ElementId::from("desk-appearance")
+                || id == ElementId::from("desk-global")
+                || id == ElementId::from("account-close"))
+        {
+            click(f32::from(p.x), y, w, cx);
+            return Ok(());
+        }
+        if previous == Some(p) {
+            return Err(Error::other(format!("control off screen: {id} at {p:?}")).into());
+        }
+        previous = Some(p);
+        let position = point(p.x, px(height * 0.5));
+        w.dispatch_event(
+            PlatformInput::Scroll(ScrollEvent {
+                position,
+                delta: ScrollDelta::Pixels(point(
+                    px(0.),
+                    px((height * 0.5 - y).clamp(-320., 320.)),
+                )),
+                ..Default::default()
+            }),
+            cx,
+        );
+        draw(w, cx);
+        draw(w, cx);
+    }
+    Err(Error::other(format!("scroll limit for control: {id}")).into())
+}
+
 async fn retry<T>(
     cx: &mut AsyncApp,
     mut read: impl FnMut(&mut App) -> Option<T>,
@@ -90,13 +161,52 @@ pub(crate) async fn run(root: &Path, dims: (f32, f32), cx: &mut AsyncApp) -> gpu
     })
     .await?;
     main.update(cx, |_, w, c| -> gpui::Result<()> {
+        report.capture("welcome", w, c)?;
+        report.test(
+            desk.read(c).entry == Entry::Welcome && desk.read(c).scan.is_none(),
+            "welcome is first without a scan",
+        )?;
+        hit("desk-appearance", w, c)?;
+        report.test(!desk.read(c).light, "welcome theme changes by pointer")?;
+        report.capture("welcome-dark", w, c)?;
+        hit("desk-appearance", w, c)?;
+        hit("welcome-login", w, c)?;
+        report.test(desk.read(c).entry == Entry::Auth, "welcome opens sign in")?;
+        report.capture("auth-login", w, c)?;
+        key("escape", w, c);
+        report.test(
+            desk.read(c).entry == Entry::Welcome,
+            "escape returns to welcome",
+        )?;
+        if !cfg!(feature = "legacy-account") {
+            hit("welcome-register", w, c)?;
+            report.test(
+                desk.read(c).account.page == account::Screen::Register,
+                "welcome opens registration",
+            )?;
+            report.capture("auth-register", w, c)?;
+            key("escape", w, c);
+            key("escape", w, c);
+            report.test(
+                desk.read(c).entry == Entry::Welcome,
+                "leave registration without data",
+            )?;
+        }
+        hit("welcome-preview", w, c)?;
+        report.test(
+            desk.read(c).entry == Entry::Workspace,
+            "preview opens desktop without login",
+        )?;
         report.capture("home", w, c)?;
+        hit("desk-appearance", w, c)?;
+        report.capture("home-dark", w, c)?;
+        hit("desk-appearance", w, c)?;
         report.test(
             desk.read(c).nav.page() == Page::Home && desk.read(c).scan.is_none(),
             "start without a file scan",
         )?;
         report.test(!w.is_visible(), "native desk is not presented")?;
-        click(34., 146., w, c);
+        hit(("desk-tab", Page::Create as usize), w, c)?;
         report.test(
             desk.read(c).nav.page() == Page::Create,
             "sidebar opens creation",
@@ -180,6 +290,22 @@ pub(crate) async fn run(root: &Path, dims: (f32, f32), cx: &mut AsyncApp) -> gpu
         )?;
         desk.update(c, |s, c| s.visit(Page::Guide, w, c));
         report.capture("guide", w, c)?;
+        guide::verify_guide(&desk, w, c)?;
+        for (page, name) in [
+            (Page::Extensions, "extensions"),
+            (Page::Remote, "remote"),
+            (Page::Help, "help"),
+            (Page::Settings, "settings"),
+        ] {
+            desk.update(c, |s, c| s.visit(page, w, c));
+            report.capture(name, w, c)?;
+            report.test(desk.read(c).nav.page() == page, name)?;
+            if page == Page::Extensions {
+                extensions::verify_extensions(&desk, w, c)?;
+            } else if page == Page::Settings {
+                settings::exercise_network(&desk, &mut report, w, c)?;
+            }
+        }
         for t in [Tool::Claude, Tool::Codex, Tool::Codex] {
             desk.update(c, |s, c| s.run(Target::Tool(t), w, c));
         }
@@ -191,19 +317,20 @@ pub(crate) async fn run(root: &Path, dims: (f32, f32), cx: &mut AsyncApp) -> gpu
         account::probe::exercise(&desk, &mut report, w, c)
     })??;
     account::probe::registration(main, &desk, &mut report, cx)?;
+    chat::exercise(main, &desk, &mut report, cx).await?;
     tools::proof::exercise(main, &desk, &mut report, root, cx).await?;
     main.update(cx, |_, w, c| -> gpui::Result<()> {
         desk.update(c, |s, c| s.visit(Page::Home, w, c));
         draw(w, c);
-        click(dims.0 - 222., 31., w, c);
+        hit("desk-global", w, c)?;
         report.test(
             desk.read(c).command.active.is_some(),
             "search button accepts pointer",
         )?;
         key("escape", w, c);
         report.test(desk.read(c).command.active.is_none(), "cancel search")?;
-        if dims.0 < 1010. {
-            click(110., 31., w, c);
+        if dims.0 < 1272. {
+            hit("toggle-navigation", w, c)?;
             report.test(
                 desk.read(c).drawer && !desk.read(c).compact_sidebar,
                 "narrow drawer is transient",

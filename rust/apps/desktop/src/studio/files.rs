@@ -16,6 +16,7 @@ pub enum Intent {
     Open,
     Import,
     Project(usize),
+    Account,
     Draft(usize),
     Initial,
     Close,
@@ -151,6 +152,9 @@ impl Studio {
     }
 
     pub fn should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if let Some(allow) = self.project_close_guard(cx) {
+            return allow;
+        }
         if matches!(
             self.files.dialog,
             Dialog::Confirm(_) | Dialog::Recovery(Some(_))
@@ -191,6 +195,10 @@ impl Studio {
 
     pub fn file_cmd(&mut self, cmd: FileCmd, w: &mut Window, cx: &mut Context<Self>) {
         use FileCmd::*;
+        // Account switches must have a reviewed selection, never a naked command.
+        if cmd == Replace(Intent::Account) || !self.allow_project_command(cmd, w, cx) {
+            return;
+        }
         if matches!(self.files.dialog, Dialog::Busy(_)) || self.live.is_some() || self.composing(cx)
         {
             return;
@@ -323,6 +331,7 @@ impl Studio {
                 self.files.dialog = Dialog::Outline;
                 self.open_outline(w, cx);
             }
+            Projects if self.project_hub.signed_in() => self.open_account_projects(w, cx),
             Projects => {
                 if let Some((path, _)) = &self.files.folder {
                     self.load_folder(path.clone(), w, cx)
@@ -459,6 +468,12 @@ impl Studio {
         self.request_switch(if legacy { Intent::Import } else { Intent::Open }, w, cx);
         cx.notify();
     }
+    pub(crate) fn request_account_project(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.project_hub.signed_in() {
+            self.request_switch(Intent::Account, w, cx);
+        }
+    }
+
     fn request_switch(&mut self, action: Intent, w: &mut Window, cx: &mut Context<Self>) {
         let slot = if action == Intent::Close {
             self.board.scale
@@ -514,6 +529,7 @@ impl Studio {
                     self.load_path(path, action == Intent::Import, w, cx);
                 }
             }
+            Intent::Account => self.load_account_project(w, cx),
             Intent::Project(i) => self.load_list_item(i, w, cx),
         }
     }
@@ -681,6 +697,10 @@ impl Studio {
         cx: &mut Context<Self>,
     ) {
         let project = self.project();
+        if !copy && project.account.is_some() {
+            self.save_account_project(after, w, cx);
+            return;
+        }
         if !copy && project.path().is_some() {
             self.write_document(None, after, w, cx);
             return;

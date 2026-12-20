@@ -7,6 +7,7 @@ pub mod auto_apply;
 mod claude;
 mod claude_desktop;
 mod codex;
+pub mod codex_prefs;
 pub mod deepseek;
 mod grok;
 pub mod groups;

@@ -120,7 +120,7 @@ fn active(cancel: &AtomicBool) -> Checked<()> {
 }
 
 // 即使压缩流长时间不产出数据，也在下一次读取压缩块时响应取消。
-struct Source<'a, R>(R, &'a AtomicBool);
+pub(super) struct Source<'a, R>(pub(super) R, pub(super) &'a AtomicBool);
 
 impl<R: Read> Read for Source<'_, R> {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
@@ -129,7 +129,7 @@ impl<R: Read> Read for Source<'_, R> {
     }
 }
 
-fn valid_component(part: &str) -> bool {
+pub(super) fn valid_component(part: &str) -> bool {
     if part.is_empty()
         || part.len() > 128
         || part.starts_with(' ')
@@ -153,7 +153,7 @@ fn valid_component(part: &str) -> bool {
         )
 }
 
-fn invalid_path_field(field: &[u8]) -> bool {
+pub(super) fn invalid_path_field(field: &[u8]) -> bool {
     field.contains(&b'\\') || field.iter().skip_while(|b| **b != 0).any(|b| *b != 0)
 }
 
@@ -186,7 +186,7 @@ fn relative_name(header: &tar::Header, directory: bool) -> Checked<String> {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Kind {
+pub(super) enum Kind {
     Parent,
     Directory,
     File,
@@ -195,10 +195,10 @@ enum Kind {
 // 同时登记隐式父目录，避免 A/x 和 a/y 在不同系统中指向不同的树。
 // 目录允许在子文件之后显式出现一次。只新建本次记录过的路径，从不复用已有文件或目录。
 #[derive(Default)]
-struct Names(BTreeMap<String, (String, Kind)>);
+pub(super) struct Names(BTreeMap<String, (String, Kind)>);
 
 impl Names {
-    fn reserve(&mut self, root: &Path, name: &str, kind: Kind) -> Checked<()> {
+    pub(super) fn reserve(&mut self, root: &Path, name: &str, kind: Kind) -> Checked<()> {
         let mut path = String::new();
         for part in name.split('/') {
             if !path.is_empty() {
@@ -236,7 +236,7 @@ impl Names {
         Ok(())
     }
 
-    fn contains(&self, name: &str, file: bool) -> bool {
+    pub(super) fn contains(&self, name: &str, file: bool) -> bool {
         self.0
             .get(&name.to_ascii_lowercase())
             .is_some_and(|(spelling, kind)| spelling == name && (*kind == Kind::File) == file)

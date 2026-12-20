@@ -1,5 +1,8 @@
 //! Session-only ownership. Nothing can reconstruct a permission from an
 //! arbitrary file on disk. Sign-out drops this registry with the session.
+#[path = "../codex_prefs/ownership.rs"]
+mod locale;
+
 use crate::{
     PreparedFiles, Result, Summary,
     post_install::{Scope, Source},
@@ -34,6 +37,19 @@ struct Entry {
 }
 
 impl Ownership {
+    /// A display name alone never authorizes automatic replacement. Existing
+    /// unrecognized files and manually selected keys remain unowned.
+    pub fn replacement_source(
+        &self,
+        base: &Path,
+        scope: Scope,
+        tool: Tool,
+    ) -> Result<(Source, Option<u64>)> {
+        let files = store(base, tool)?.snapshot()?;
+        let (source, _, id) = self.classification(scope, tool, &files);
+        Ok((source, id))
+    }
+
     pub(super) fn lookup(
         &self,
         scope: Scope,
@@ -51,18 +67,28 @@ impl Ownership {
     }
 
     pub(super) fn classify(&self, scope: Scope, tool: Tool, files: &Snapshot) -> (Source, u64) {
+        let (source, revision, _) = self.classification(scope, tool, files);
+        (source, revision)
+    }
+
+    // Source, version and key ID must come from one ownership lookup.
+    fn classification(
+        &self,
+        scope: Scope,
+        tool: Tool,
+        files: &Snapshot,
+    ) -> (Source, u64, Option<u64>) {
         if Summary::from(files) == Summary::default() {
-            return (Source::Missing, 0);
+            return (Source::Missing, 0, None);
         }
         self.lookup(scope, tool, files)
-            .map_or((Source::Unknown, 0), |(serial, _, origin)| {
+            .map_or((Source::Unknown, 0, None), |(serial, _, origin)| {
                 // A hand-picked key may follow a line change. It must never be
                 // replaced as part of an automatic installation or repair.
-                let source = match origin {
-                    Origin::Automatic(_) => Source::Managed(scope.account),
-                    Origin::Selected(_) => Source::Matched(scope.account),
-                };
-                (source, serial)
+                match origin {
+                    Origin::Automatic(id) => (Source::Managed(scope.account), serial, id),
+                    Origin::Selected(id) => (Source::Matched(scope.account), serial, Some(id)),
+                }
             })
     }
 

@@ -16,6 +16,65 @@ type Result<T> = std::result::Result<T, &'static str>;
 pub const CANCELLED: &str = "已取消本机应用检测。";
 const UNSUPPORTED: &str = "当前系统不支持检测该桌面应用。";
 
+pub use crate::buddy_mac::Edition;
+
+/// Display evidence only. Does not grant permission to run or modify a copy.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BuddyApp {
+    pub edition: Edition,
+    pub version: String,
+    pub running: Option<bool>,
+}
+
+pub fn workbuddy(cancel: &AtomicBool) -> Result<Vec<BuddyApp>> {
+    with_cancel(cancel, buddy_copies)
+}
+
+#[cfg(windows)]
+fn buddy_copies() -> Result<Vec<BuddyApp>> {
+    use xingmang_distribution::{WorkBuddyEdition as Kind, probe_workbuddy_windows};
+    let apps = probe_workbuddy_windows(crate::win_packages::hardware_arch()?)?;
+    Ok(apps
+        .into_iter()
+        .map(|app| BuddyApp {
+            edition: match app.edition {
+                Kind::Domestic => Edition::Domestic,
+                Kind::International => Edition::International,
+            },
+            version: app.version,
+            running: app.running,
+        })
+        .collect())
+}
+
+#[cfg(target_os = "macos")]
+fn buddy_copies() -> Result<Vec<BuddyApp>> {
+    Ok(crate::buddy_mac::detect()?
+        .into_iter()
+        .map(|app| BuddyApp {
+            edition: app.edition,
+            version: app.version,
+            running: app.running,
+        })
+        .collect())
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn buddy_copies() -> Result<Vec<BuddyApp>> {
+    Err(UNSUPPORTED)
+}
+
+fn with_cancel<T>(cancel: &AtomicBool, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(CANCELLED);
+    }
+    let result = f();
+    if cancel.load(Ordering::Acquire) {
+        return Err(CANCELLED);
+    }
+    result
+}
+
 pub fn probe(tool: Tool, cancel: &AtomicBool) -> Result<Installed> {
     run(tool, cancel, platform)
 }
@@ -25,20 +84,15 @@ fn run(
     cancel: &AtomicBool,
     detect: impl FnOnce(Tool) -> Result<Installed>,
 ) -> Result<Installed> {
-    if cancel.load(Ordering::Acquire) {
-        return Err(CANCELLED);
-    }
-    if !matches!(
-        tool,
-        Tool::CodexDesktop | Tool::ClaudeDesktop | Tool::AntigravityDesktop
-    ) {
-        return Err(UNSUPPORTED);
-    }
-    let result = detect(tool);
-    if cancel.load(Ordering::Acquire) {
-        return Err(CANCELLED);
-    }
-    result
+    with_cancel(cancel, || {
+        if !matches!(
+            tool,
+            Tool::CodexDesktop | Tool::ClaudeDesktop | Tool::AntigravityDesktop
+        ) {
+            return Err(UNSUPPORTED);
+        }
+        detect(tool)
+    })
 }
 
 #[cfg(windows)]
@@ -67,6 +121,21 @@ fn platform(_: Tool) -> Result<Installed> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn buddy_cancellation_discards_late_result_without_real_probes() {
+        let stop = AtomicBool::new(true);
+        assert_eq!(workbuddy(&stop), Err(CANCELLED));
+        stop.store(false, Ordering::Release);
+        let late = with_cancel(&stop, || {
+            stop.store(true, Ordering::Release);
+            Ok(vec![BuddyApp {
+                edition: Edition::Domestic,
+                version: "1.2".into(),
+                running: None,
+            }])
+        });
+        assert_eq!(late, Err(CANCELLED));
+    }
     #[test]
     fn cancel_and_unknown_tools_never_request_inventory() {
         let stop = AtomicBool::new(true);

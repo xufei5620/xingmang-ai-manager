@@ -9,7 +9,7 @@ use xingmang_distribution::desktop_sources::Failure;
 use xingmang_tool_planner::Tool;
 
 #[cfg(target_os = "macos")]
-pub(crate) use native::directory_acl;
+pub(crate) use native::{directory_acl, running_executables};
 #[cfg(target_os = "macos")]
 pub use native::{inspect, inspect_installed, machine, pkg_chain};
 
@@ -57,6 +57,16 @@ mod checks {
     }
 
     pub(super) fn publisher_for(tool: Tool, path: &Path, installed: bool) -> Result<Publisher> {
+        if installed && tool == Tool::WorkBuddy {
+            check_path(path)?;
+            let name = path.file_name().and_then(|n| n.to_str()).ok_or(INVALID)?;
+            let (bundle, identifier, team) = crate::buddy_mac::publisher(name).ok_or(INVALID)?;
+            return Ok(Publisher {
+                bundle,
+                identifier,
+                team,
+            });
+        }
         let Identity::MacBundle {
             bundle,
             identifier,
@@ -129,6 +139,10 @@ mod checks {
             Self::new("/usr/bin/id", &["-u"], 32, 5)
         }
 
+        #[cfg(target_os = "macos")]
+        pub fn processes() -> Self {
+            Self::new("/bin/ps", &["-axww", "-o", "comm="], 4 * 1024 * 1024, 10)
+        }
         pub fn plist(path: &Path) -> Self {
             let mut probe = Self::new(
                 "/usr/bin/plutil",
@@ -310,7 +324,11 @@ mod checks {
             return Err(INVALID);
         }
         let release = get("CFBundleShortVersionString")?;
-        if release.split('.').count() != 3 || version(release, 9)? == [0; 3] {
+        if crate::buddy_mac::publisher(pin.bundle) == Some((pin.bundle, pin.identifier, pin.team)) {
+            if !crate::buddy_mac::valid_version(release) {
+                return Err(INVALID);
+            }
+        } else if release.split('.').count() != 3 || version(release, 9)? == [0; 3] {
             return Err(INVALID);
         }
         let system = version(macos.trim(), 3)?;
@@ -504,6 +522,10 @@ mod native {
     use xingmang_storage::tools;
 
     const MAX_FILE: u64 = 2 * 1024 * 1024 * 1024;
+    // Names only. No process arguments, environment, persistence or logs.
+    pub(crate) fn running_executables() -> Result<Vec<u8>> {
+        run(Probe::processes())
+    }
 
     // Keep the read end nonblocking. A full pipe cannot deadlock wait(), and
     // the deadline still applies if the child or an inherited writer stalls.
@@ -857,6 +879,29 @@ mod tests {
         assert!(checks::machine_with("x86_64", |_| Ok(b"15.0".to_vec())).is_err());
     }
 
+    #[test]
+    fn workbuddy_is_a_pinned_installed_app_only() {
+        for (name, id) in [
+            ("WorkBuddy.app", "com.tencent.workbuddy.mac"),
+            ("WorkBuddy AI.app", "com.workbuddy.workbuddy-ai"),
+        ] {
+            let path = path(name);
+            assert!(checks::publisher(Tool::WorkBuddy, &path).is_err());
+            let pin = checks::publisher_for(Tool::WorkBuddy, &path, true).unwrap();
+            assert_eq!(
+                (pin.bundle, pin.identifier, pin.team),
+                (name, id, "FN2V63AD2J")
+            );
+            let mut doc = metadata();
+            doc["CFBundleIdentifier"] = json!(id);
+            doc["CFBundleShortVersionString"] = json!("3.10.2.888");
+            let bytes = serde_json::to_vec(&doc).unwrap();
+            assert!(checks::plist(&bytes, &pin, "15.0").is_ok());
+            doc["CFBundleIdentifier"] = json!("unrelated");
+            assert!(checks::plist(&serde_json::to_vec(&doc).unwrap(), &pin, "15.0").is_err());
+        }
+        assert!(checks::publisher_for(Tool::WorkBuddy, &path("CodeBuddy.app"), true).is_err());
+    }
     fn metadata() -> serde_json::Value {
         json!({
             "CFBundleIdentifier": "com.openai.codex",

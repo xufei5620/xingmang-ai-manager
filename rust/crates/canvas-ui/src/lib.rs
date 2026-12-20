@@ -66,6 +66,17 @@ fn line(win: &mut Window, cx: &mut App, p: [f32; 2], text: &str, sz: f32, color:
         cx,
     );
 }
+/// Use the bounded, orientation-corrected preview for all native views.
+/// GPUI expects BGRA, while Picture retains its original RGBA preview.
+pub fn preview_image(picture: &xingmang_media::Picture) -> Arc<RenderImage> {
+    let (rgba, w, h) = picture.preview();
+    let mut bytes = rgba.to_vec();
+    for pixel in bytes.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    image_from_bgra(bytes, w, h)
+}
+
 fn image_from_bgra(buf: Vec<u8>, width: u32, height: u32) -> Arc<RenderImage> {
     let frame = ::image::Frame::new(
         ::image::RgbaImage::from_raw(width, height, buf).expect("invalid BGRA length"),
@@ -214,14 +225,10 @@ impl Brush {
             if self.pictures.contains_key(pic.id()) {
                 continue;
             }
-            let (rgba, w, h) = pic.preview();
-            let mut bytes = rgba.to_vec();
-            for px in bytes.as_chunks_mut::<4>().0 {
-                px.swap(0, 2)
-            }
+            let (_, w, h) = pic.preview();
             self.pictures.insert(
                 pic.id().to_owned(),
-                (image_from_bgra(bytes, w, h), w as f32 / h as f32),
+                (preview_image(pic), w as f32 / h as f32),
             );
         }
     }

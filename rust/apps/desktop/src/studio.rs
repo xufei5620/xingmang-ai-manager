@@ -29,6 +29,7 @@ pub struct Studio {
     pub editor: Entity<InputState>,
     pub body: Entity<TextareaState>,
     pub files: Files,
+    pub(crate) project_hub: crate::ui::projects::ProjectHub,
     pub(crate) recovery: recovery::Recovery,
     pub finder: crate::ui::find::Finder,
     pub outline: crate::ui::outline::Outline,
@@ -157,6 +158,7 @@ impl Studio {
             editor,
             body,
             files: Files::new(),
+            project_hub: crate::ui::projects::ProjectHub::new(cx),
             recovery: recovery::Recovery::new(),
             finder: crate::ui::find::Finder::new(window, cx),
             outline: crate::ui::outline::Outline::new(window, cx),
@@ -191,7 +193,9 @@ impl Studio {
         }
     }
     pub fn composing(&self, cx: &App) -> bool {
-        self.editor.read(cx).is_composing() || self.body.read(cx).is_composing()
+        self.editor.read(cx).is_composing()
+            || self.body.read(cx).is_composing()
+            || self.project_hub.composing(cx)
     }
     pub fn editing(&self, w: &Window, cx: &App) -> bool {
         self.inline
@@ -266,6 +270,9 @@ impl Studio {
     }
     pub fn exec(&mut self, cmd: Cmd, window: &mut Window, cx: &mut Context<Self>) {
         use Cmd::*;
+        if self.project_locked() {
+            return;
+        }
         if self.live.is_some() {
             if matches!(cmd, Benchmark | Dismiss) {
                 self.stop_test(false, window, cx);
@@ -495,7 +502,7 @@ impl Studio {
             cx.on_next_frame(win, move |s, w, c| s.tick(epoch, w, c));
         }
     }
-    fn stop_test(&mut self, success: bool, win: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn stop_test(&mut self, success: bool, win: &mut Window, cx: &mut Context<Self>) {
         if let Some(live) = self.live.take() {
             self.board = live.previous;
             self.brush.clear_map(win);
@@ -520,7 +527,8 @@ impl Studio {
         ]
     }
     pub fn locked(&self) -> bool {
-        self.help
+        self.project_locked()
+            || self.help
             || self.results.is_some()
             || self.live.is_some()
             || !matches!(self.files.dialog, Dialog::None)
@@ -529,6 +537,35 @@ impl Studio {
         self.board
             .selection
             .is_some_and(|id| self.board.is_locked(id))
+    }
+
+    // The current work document stays in slot zero while a benchmark or
+    // example is visible. Never take a project snapshot from that example.
+    pub(crate) fn work_project(&self) -> &crate::project::Project {
+        &self.files.projects[0]
+    }
+
+    pub(crate) fn project_board(&self) -> Option<&Board> {
+        if self.board.scale == 0 {
+            Some(&self.board)
+        } else {
+            self.others[0].as_ref()
+        }
+    }
+
+    pub(crate) fn update_work_project(&mut self, project: crate::project::Project) {
+        self.files.projects[0] = project;
+    }
+
+    pub(crate) fn close_archived_work(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let blank = crate::project::Loaded::blank();
+        if self.board.scale == 0 {
+            self.replace_document(blank, w, cx);
+        } else {
+            self.others[0] = Some(blank.board);
+            self.files.projects[0] = blank.project;
+            self.files.initial = None;
+        }
     }
 
     pub fn down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -739,6 +776,14 @@ impl Studio {
     }
 
     pub fn capture(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
+        if self.project_locked() {
+            cx.stop_propagation();
+            return;
+        }
+        if matches!(self.files.dialog, Dialog::Projects { .. }) {
+            self.project_key(e, w, cx);
+            return;
+        }
         if let Dialog::Photo(editor) = &self.files.dialog {
             if !editor.composing(cx) {
                 match e.keystroke.key.as_str() {
@@ -816,8 +861,9 @@ impl Studio {
         let mods = e.keystroke.modifiers;
         if matches!(
             self.files.dialog,
-            Dialog::Find | Dialog::Outline | Dialog::Photo(_)
-        ) || self.editing(window, cx)
+            Dialog::Find | Dialog::Outline | Dialog::Photo(_) | Dialog::Projects { .. }
+        ) || self.project_locked()
+            || self.editing(window, cx)
             || self.composing(cx)
         {
             return;

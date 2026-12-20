@@ -1,23 +1,26 @@
+use super::theme::{ButtonKind, Tone, ToolsTheme};
 use super::*;
 use distribution::cli_versions::{Report, Source, State};
 
-pub(super) fn render(result: Option<&Report>, cx: &Context<Desk>) -> Div {
-    let button = interactive("cli-update-query", Desk::request_cli_version, cx)
-        .h(px(28.))
-        .px(px(7.))
-        .text_color(rgb(BLUE))
-        .text_size(px(13.))
-        .child(glyph(I::RefreshCw, 14.))
-        .child(action_label(result.map(|r| r.state)));
-    let top = wrap_row(8.0).justify_between();
+pub(super) fn render(result: Option<&Report>, theme: ToolsTheme, cx: &Context<Desk>) -> Div {
+    let button = theme.control(
+        "cli-update-query",
+        Desk::request_cli_version,
+        Some(I::RefreshCw),
+        action_label(result.map(|r| r.state)),
+        ButtonKind::Link,
+        cx,
+    );
+    let top = ToolsTheme::wrap_row(8.).justify_between();
     let Some(report) = result else {
-        let line = top.child(button).child(small("查询厂商清单，不自动更新"));
-        return line;
+        return top
+            .child(button)
+            .child(theme.note("查询厂商清单，不自动更新"));
     };
     let (status, color) = status_meta(report.state);
-    let mut header = wrap_row(6.0).child(badge(status, color));
+    let mut header = ToolsTheme::inline_wrap(6.0).child(theme.badge(status, color));
     if let Some(source) = report.source {
-        header = header.child(badge(source_label(source), GREY));
+        header = header.child(theme.badge(source_label(source), Tone::Neutral));
     }
     let versions = version_tags(
         report.state,
@@ -28,16 +31,14 @@ pub(super) fn render(result: Option<&Report>, cx: &Context<Desk>) -> Div {
         (report.recommended.as_deref(), report.alternate.as_deref()),
     )
     .into_iter()
-    .fold(wrap_row(6.0), |line, tag| line.child(badge(tag, GREY)));
+    .fold(ToolsTheme::inline_wrap(6.0), |line, tag| {
+        line.child(theme.badge(tag, Tone::Neutral))
+    });
     stack()
         .gap(px(4.0))
         .child(top.child(button).child(header))
         .child(versions)
-        .child(small(report.message()))
-}
-
-fn wrap_row(space: f32) -> Div {
-    row().flex_wrap().items_center().gap(px(space))
+        .child(theme.note(report.message()))
 }
 
 fn action_label(state: Option<State>) -> &'static str {
@@ -48,17 +49,17 @@ fn action_label(state: Option<State>) -> &'static str {
     }
 }
 
-fn status_meta(state: State) -> (&'static str, u32) {
+fn status_meta(state: State) -> (&'static str, Tone) {
     match state {
-        State::Skipped => ("已跳过", GREY),
-        State::Unsupported => ("暂不支持", GREY),
-        State::Cancelled => ("已取消", GREY),
-        State::Unchecked => ("未查新", GOLD),
-        State::Failed(_) => ("查新失败", GOLD),
-        State::UnknownInstalled => ("版本未核实", GOLD),
-        State::InstalledAhead => ("本机高于上游", GOLD),
-        State::Current => ("与上游一致", MINT),
-        State::Newer => ("厂商有新版", BLUE),
+        State::Skipped => ("已跳过", Tone::Neutral),
+        State::Unsupported => ("暂不支持", Tone::Neutral),
+        State::Cancelled => ("已取消", Tone::Neutral),
+        State::Unchecked => ("未查新", Tone::Warn),
+        State::Failed(_) => ("查新失败", Tone::Warn),
+        State::UnknownInstalled => ("版本未核实", Tone::Warn),
+        State::InstalledAhead => ("本机高于上游", Tone::Warn),
+        State::Current => ("与上游一致", Tone::Ok),
+        State::Newer => ("厂商有新版", Tone::Info),
     }
 }
 

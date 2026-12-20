@@ -68,7 +68,7 @@ impl Studio {
             Dialog::Find => self.find_dialog(height, cx),
             Dialog::Outline => self.outline_dialog(height, cx),
             Dialog::Photo(editor) => self.photo_dialog(editor, width, height, cx),
-            Dialog::Projects { page } => self.projects_dialog(*page, height, cx),
+            Dialog::Projects { page } => self.projects_dialog(*page, width, height, cx),
             Dialog::Inspection {
                 scope,
                 report,
@@ -303,7 +303,9 @@ impl Studio {
                             .text_color(rgb(GOLD))
                             .text_size(px(13.))
                             .child(glyph(I::FolderOpen, 15.))
-                            .child(if self.files.folder.is_some() {
+                            .child(if self.project_hub.signed_in() {
+                                "画布项目"
+                            } else if self.files.folder.is_some() {
                                 "浏览项目文件夹"
                             } else {
                                 "选择项目文件夹"

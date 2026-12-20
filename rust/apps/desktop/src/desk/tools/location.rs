@@ -1,3 +1,4 @@
+use super::theme::{ButtonKind, Tone, ToolsTheme};
 use super::*;
 
 const PROBE_LABEL: &str = "检查文件夹是否可写";
@@ -12,13 +13,12 @@ struct ProbeCopy {
     badge: &'static str,
     action: &'static str,
     icon: I,
-    color: u32,
-    border: u32,
+    tone: Tone,
 }
 
 struct ConfirmCopy {
     badge: &'static str,
-    color: u32,
+    tone: Tone,
     location: &'static str,
 }
 
@@ -32,16 +32,14 @@ fn probe_copy(probe: bool) -> ProbeCopy {
             badge: "已开启",
             action: "关闭",
             icon: I::X,
-            color: MINT,
-            border: MINT,
+            tone: Tone::Ok,
         }
     } else {
         ProbeCopy {
             badge: "已关闭",
             action: "开启",
             icon: I::Check,
-            color: GREY,
-            border: SUBTLE,
+            tone: Tone::Neutral,
         }
     }
 }
@@ -50,142 +48,189 @@ fn confirm_copy(documents: bool) -> ConfirmCopy {
     if documents {
         ConfirmCopy {
             badge: "文档目录",
-            color: MINT,
+            tone: Tone::Ok,
             location: "优先使用文档目录下的 XingmangProjects。若系统明确拒绝写入，会改用主目录。",
         }
     } else {
         ConfirmCopy {
             badge: "主目录",
-            color: GOLD,
+            tone: Tone::Warn,
             location: "将在主目录下的 XingmangProjects 中创建。",
         }
     }
 }
 
-fn split() -> Div {
-    row()
-        .justify_between()
-        .items_center()
-        .flex_wrap()
-        .gap(px(10.0))
-}
+pub(super) fn render(
+    tool: Tool,
+    probe: bool,
+    width: f32,
+    theme: ToolsTheme,
+    cx: &Context<Desk>,
+) -> Div {
+    let header = theme.section_header(
+        I::FolderOpen,
+        "选择项目文件夹",
+        Some((tool.title(), Tone::Info)),
+    );
 
-fn card(title: &'static str, tool: Tool) -> Div {
-    home::frame().gap(px(14.0)).child(
-        split()
-            .child(heading(title))
-            .child(badge(tool.title(), BLUE)),
-    )
-}
+    let mut existing = theme.subcard().flex_shrink_0().child(
+        ToolsTheme::wrap_row(10.)
+            .justify_between()
+            .child(
+                stack()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(3.))
+                    .child(theme.title("已有项目"))
+                    .child(theme.detail_text(EXISTING_DESC).w_full()),
+            )
+            .child(theme.control(
+                "choose-existing",
+                Desk::choose_existing,
+                Some(I::FolderOpen),
+                "选择已有项目",
+                ButtonKind::Primary,
+                cx,
+            )),
+    );
 
-fn panel(bg: u32, border: u32) -> Div {
-    stack()
-        .gap(px(8.0))
-        .p(px(12.0))
-        .rounded(px(10.0))
-        .bg(rgb(bg))
-        .border_1()
-        .border_color(rgb(border))
-}
-
-fn label_text(label: &'static str) -> Div {
-    div().text_color(rgb(TEXT)).child(label)
-}
-
-fn labeled_badge(label: &'static str, tag: &'static str, color: u32) -> Div {
-    row()
-        .items_center()
-        .gap(px(8.0))
-        .child(label_text(label))
-        .child(badge(tag, color))
-}
-
-pub(super) fn render(tool: Tool, probe: bool, cx: &Context<Desk>) -> Div {
-    let mut existing = panel(ROLL, SUBTLE)
-        .child(split().child(label_text("已有项目")).child(control(
-            interactive("choose-existing", Desk::choose_existing, cx),
-            I::FolderOpen,
-            "选择已有项目",
-            true,
-        )))
-        .child(small(EXISTING_DESC).text_color(rgb(GREY)));
     if shows_probe(tool) {
         let ui = probe_copy(probe);
-        let switch = panel(NIGHT, ui.border)
-            .child(
-                split()
-                    .child(labeled_badge(PROBE_LABEL, ui.badge, ui.color))
-                    .child(control(
-                        interactive("location-probe", Desk::toggle_probe, cx),
-                        ui.icon,
-                        ui.action,
-                        false,
-                    )),
-            )
-            .child(small(PROBE_DESC).text_color(rgb(GREY)));
-        existing = existing.child(rule()).child(switch);
-    }
-    let starter = panel(ROLL, SUBTLE)
-        .child(split().child(label_text("空白项目")).child(control(
-            interactive("prepare-starter", Desk::prepare_starter, cx),
-            I::ArrowRight,
-            "新建项目文件夹",
-            false,
-        )))
-        .child(small(STARTER_DESC).text_color(rgb(GREY)));
-    let cancel = row().gap(px(10.0)).child(control(
-        interactive("location-cancel", Desk::dismiss_tool, cx),
-        I::X,
-        "取消",
-        false,
-    ));
-    home::frame()
-        .gap(px(12.))
-        .child(
-            split()
+        let probe_border = theme.tone_colors(ui.tone).2;
+        let switch = theme.code_box().border_color(rgb(probe_border)).child(
+            ToolsTheme::wrap_row(8.)
+                .justify_between()
                 .child(
-                    row()
-                        .gap(px(8.))
-                        .child(heading("选择项目文件夹"))
-                        .child(badge(tool.title(), BLUE)),
+                    stack()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(4.))
+                        .child(
+                            row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(theme.body(PROBE_LABEL).font_weight(FontWeight::MEDIUM))
+                                .child(theme.badge(ui.badge, ui.tone)),
+                        )
+                        .child(theme.note(PROBE_DESC).w_full()),
                 )
-                .child(cancel),
-        )
+                .child(
+                    theme
+                        .control(
+                            "location-probe",
+                            Desk::toggle_probe,
+                            Some(ui.icon),
+                            ui.action,
+                            ButtonKind::Secondary,
+                            cx,
+                        )
+                        .aria_toggled(if probe { Toggled::True } else { Toggled::False }),
+                ),
+        );
+        existing = existing.child(theme.divider()).child(switch);
+    }
+
+    let starter = theme.subcard().flex_shrink_0().child(
+        ToolsTheme::wrap_row(10.)
+            .justify_between()
+            .child(
+                stack()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(3.))
+                    .child(theme.title("空白项目"))
+                    .child(theme.detail_text(STARTER_DESC).w_full()),
+            )
+            .child(theme.control(
+                "prepare-starter",
+                Desk::prepare_starter,
+                Some(I::ArrowRight),
+                "新建项目文件夹",
+                ButtonKind::Secondary,
+                cx,
+            )),
+    );
+    let footer = ToolsTheme::wrap_row(10.)
+        .justify_between()
+        .child(theme.control(
+            "location-cancel",
+            Desk::dismiss_tool,
+            Some(I::X),
+            "取消",
+            ButtonKind::Secondary,
+            cx,
+        ));
+
+    theme
+        .card_for(width)
+        .child(header)
+        .child(theme.divider())
         .child(existing)
         .child(starter)
+        .child(theme.divider())
+        .child(footer)
 }
 
-pub(super) fn confirm(tool: Tool, documents: bool, cx: &Context<Desk>) -> Div {
+pub(super) fn confirm(
+    tool: Tool,
+    documents: bool,
+    width: f32,
+    theme: ToolsTheme,
+    cx: &Context<Desk>,
+) -> Div {
     let copy = confirm_copy(documents);
-    let summary = panel(ROLL, SUBTLE)
-        .child(labeled_badge("目标位置", copy.badge, copy.color))
-        .child(small(copy.location).text_color(rgb(TEXT)))
-        .child(small(CONFIRM_RULES).text_color(rgb(GREY)));
-    let actions = row()
-        .gap(px(10.0))
-        .child(control(
-            interactive("starter-approve", Desk::approve_tool, cx),
-            I::Check,
+    let header = theme.section_header(
+        I::FolderOpen,
+        "确认新建项目文件夹",
+        Some((tool.title(), Tone::Info)),
+    );
+    let summary = theme
+        .subcard()
+        .flex_shrink_0()
+        .child(
+            ToolsTheme::wrap_row(8.)
+                .justify_between()
+                .child(theme.title("目标位置"))
+                .child(theme.badge(copy.badge, copy.tone)),
+        )
+        .child(theme.body(copy.location).w_full())
+        .child(theme.note(CONFIRM_RULES).w_full());
+    let launch_note = theme
+        .banner(I::Info, Tone::Warn, CONFIRM_LAUNCH)
+        .flex_shrink_0();
+    let actions = ToolsTheme::wrap_row(10.)
+        .child(theme.control(
+            "starter-approve",
+            Desk::approve_tool,
+            Some(I::Check),
             "确认新建",
-            true,
+            ButtonKind::Primary,
+            cx,
         ))
-        .child(control(
-            interactive("starter-cancel", Desk::dismiss_tool, cx),
-            I::X,
+        .child(theme.control(
+            "starter-cancel",
+            Desk::dismiss_tool,
+            Some(I::X),
             "取消",
-            false,
+            ButtonKind::Secondary,
+            cx,
         ));
-    card("确认新建项目文件夹", tool)
+
+    theme
+        .card_for(width)
+        .child(header)
+        .child(theme.divider())
         .child(summary)
-        .child(small(CONFIRM_LAUNCH).text_color(rgb(GOLD)))
-        .child(rule())
+        .child(launch_note)
+        .child(theme.divider())
         .child(actions)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        CONFIRM_LAUNCH, CONFIRM_RULES, GOLD, GREY, I, MINT, PROBE_DESC, STARTER_DESC, SUBTLE, Tool,
+        CONFIRM_LAUNCH, CONFIRM_RULES, I, PROBE_DESC, STARTER_DESC, Tone, Tool, ToolsTheme,
         confirm_copy, probe_copy, shows_probe,
     };
 
@@ -194,13 +239,14 @@ mod tests {
         assert!(!shows_probe(Tool::AntigravityCli));
         let (off, on) = (probe_copy(false), probe_copy(true));
         assert_eq!(
-            (off.badge, off.action, off.color, off.border),
-            ("已关闭", "开启", GREY, SUBTLE)
+            (off.badge, off.action, off.tone),
+            ("已关闭", "开启", Tone::Neutral)
         );
-        assert_eq!(
-            (on.badge, on.action, on.color, on.border),
-            ("已开启", "关闭", MINT, MINT)
-        );
+        assert_eq!((on.badge, on.action, on.tone), ("已开启", "关闭", Tone::Ok));
+        for theme in [ToolsTheme::new(true), ToolsTheme::new(false)] {
+            assert_eq!(theme.tone_colors(off.tone).2, theme.line);
+            assert_ne!(theme.tone_colors(on.tone).2, theme.line);
+        }
         assert!(matches!(off.icon, I::Check) && matches!(on.icon, I::X));
         assert_eq!(PROBE_DESC, "在可检查的文件夹短暂创建测试文件，随后删除。");
         assert!(STARTER_DESC.contains("不会自动打开") && STARTER_DESC.contains("确认"));
@@ -210,8 +256,8 @@ mod tests {
     fn confirm_rules_hide_personal_paths() {
         let (docs, home) = (confirm_copy(true), confirm_copy(false));
         assert_eq!(
-            (docs.badge, docs.color, home.badge, home.color),
-            ("文档目录", MINT, "主目录", GOLD)
+            (docs.badge, docs.tone, home.badge, home.tone),
+            ("文档目录", Tone::Ok, "主目录", Tone::Warn)
         );
         assert!(
             docs.location.contains("文档目录")

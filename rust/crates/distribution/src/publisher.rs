@@ -70,6 +70,19 @@ pub(super) fn verify_node(path: &Path) -> Result<(), &'static str> {
     }
 }
 
+// MSI releases also include the legacy Node.js Foundation. The isolated
+// runtime ZIP above keeps its existing, narrower publisher requirement.
+fn node_msi_publisher(signer: &Signer) -> Option<&'static str> {
+    xingmang_install_core::runtime::WINDOWS_PUBLISHERS
+        .into_iter()
+        .find(|name| signer.cn == *name && signer.organization == *name)
+}
+
+pub(super) fn verify_node_msi(path: &Path) -> Result<&'static str, &'static str> {
+    let signer = authenticode::verified_signer(path).ok_or("Node.js 安装包未通过系统签名校验。")?;
+    node_msi_publisher(&signer).ok_or("Node.js 安装包发布者与官方不一致。")
+}
+
 pub(super) fn verify(path: &Path, tool: Tool) -> Result<(), &'static str> {
     let signer = authenticode::verified_signer(path).ok_or(INVALID_SIGNATURE)?;
     if signer.matches(tool) {
@@ -79,8 +92,10 @@ pub(super) fn verify(path: &Path, tool: Tool) -> Result<(), &'static str> {
     }
 }
 
+mod buddy_win;
 mod desktop;
 mod win_google;
+pub use buddy_win::{Edition, WindowsWorkBuddy, probe_workbuddy_windows};
 pub use desktop::{WindowsPayload, inspect_windows_package};
 pub use win_google::{GoogleDesktopProbe, probe_google_desktop};
 
@@ -287,6 +302,20 @@ mod authenticode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn node_msi_requires_a_matching_legal_name_and_organization() {
+        for name in ["OpenJS Foundation", "Node.js Foundation"] {
+            let mut signer = Signer {
+                cn: name.into(),
+                organization: name.into(),
+                ..Default::default()
+            };
+            assert_eq!(node_msi_publisher(&signer), Some(name));
+            signer.organization.push_str(" Labs");
+            assert_eq!(node_msi_publisher(&signer), None);
+        }
+    }
 
     #[test]
     fn claude_and_codex_require_an_exact_cn_or_organization() {

@@ -1,5 +1,6 @@
 //! Explicit, single-use project selection for a signed-in CLI. The local
 //! trial never acquires a path, creates a project or opens a terminal.
+use super::theme::{ButtonKind, Tone, ToolsTheme};
 use super::*;
 use distribution::launch::{self as terminal, Session};
 use profiles::{
@@ -422,6 +423,19 @@ impl Starter {
     }
 }
 
+fn writability_status(access: Writability) -> (I, Tone, &'static str) {
+    match access {
+        Writability::Writable => (I::CircleCheck, Tone::Ok, "已通过临时文件写入检查。"),
+        Writability::Denied => (I::TriangleAlert, Tone::Warn, "当前账号无权写入这个项目。"),
+        Writability::ReadOnly => (
+            I::TriangleAlert,
+            Tone::Warn,
+            "项目所在磁盘只读，工具无法保存改动。",
+        ),
+        Writability::Unknown => (I::Info, Tone::Neutral, "尚未确认此项目能否写入。"),
+    }
+}
+
 impl Review {
     fn pending(
         tool: Tool,
@@ -488,51 +502,72 @@ impl Review {
         }
     }
 
-    pub(super) fn render(&self, tool: Tool, cx: &Context<Desk>) -> Div {
+    pub(super) fn render(
+        &self,
+        tool: Tool,
+        width: f32,
+        theme: ToolsTheme,
+        cx: &Context<Desk>,
+    ) -> Div {
         if let Some(question) = self.question() {
-            return home::frame()
-                .gap(px(14.))
-                .child(heading(match question {
+            let project = self.project.as_ref().unwrap();
+            let header = theme.section_header(
+                I::TriangleAlert,
+                match question {
                     plan::Prompt::Sensitive(_) => "确认项目范围",
                     plan::Prompt::WriteDenied => "文件夹无法写入",
-                }))
-                .child(div().child(self.project.as_ref().unwrap().display.name.clone()))
-                .child(small(question.message()).text_color(rgb(GOLD)))
-                .child(rule())
-                .child(
-                    row()
-                        .gap(px(10.))
-                        .child(control(
-                            interactive(
-                                "project-another",
-                                |s, w, c| {
-                                    s.dismiss_tool(w, c);
-                                    s.request_cli(w, c);
-                                },
-                                cx,
-                            ),
-                            I::FolderOpen,
-                            "重新选择",
-                            true,
-                        ))
-                        .child(control(
-                            interactive(
-                                "project-continue",
-                                move |s, w, c| s.confirm_directory(question, w, c),
-                                cx,
-                            ),
-                            I::Check,
-                            "继续检查",
-                            false,
-                        ))
-                        .child(control(
-                            interactive("project-cancel", Desk::dismiss_tool, cx),
-                            I::X,
-                            "取消",
-                            false,
-                        )),
-                );
+                },
+                Some((tool.title(), Tone::Warn)),
+            );
+            let target = theme.subcard().child(
+                ToolsTheme::wrap_row(8.)
+                    .child(glyph(I::FolderOpen, 15.).text_color(rgb(theme.info)))
+                    .child(theme.title(project.display.name.clone()).flex_1().min_w_0()),
+            );
+            let body = stack().gap(px(8.)).child(target).child(
+                theme
+                    .banner(I::TriangleAlert, Tone::Warn, question.message())
+                    .id("launch-question-alert")
+                    .role(Role::Alert)
+                    .flex_shrink_0(),
+            );
+            let actions = ToolsTheme::wrap_row(10.)
+                .child(theme.control(
+                    "project-another",
+                    |s, w, c| {
+                        s.dismiss_tool(w, c);
+                        s.request_cli(w, c);
+                    },
+                    Some(I::FolderOpen),
+                    "重新选择",
+                    ButtonKind::Primary,
+                    cx,
+                ))
+                .child(theme.control(
+                    "project-continue",
+                    move |s, w, c| s.confirm_directory(question, w, c),
+                    Some(I::Check),
+                    "继续检查",
+                    ButtonKind::Secondary,
+                    cx,
+                ))
+                .child(theme.control(
+                    "project-cancel",
+                    Desk::dismiss_tool,
+                    Some(I::X),
+                    "取消",
+                    ButtonKind::Ghost,
+                    cx,
+                ));
+            return theme
+                .card_for(width)
+                .child(header)
+                .child(theme.divider())
+                .child(body)
+                .child(theme.divider())
+                .child(actions);
         }
+
         let line = match self.account.line() {
             Line::Direct => "线路 2",
             Line::Primary => "线路 1",
@@ -542,152 +577,272 @@ impl Review {
             Realm::Legacy => "历史账号",
         };
         let online = self.project.is_some();
-        let mut frame = home::frame()
-            .gap(px(13.))
-            .child(
-                row()
-                    .gap(px(10.))
-                    .child(heading(if online {
-                        "打开独立终端"
-                    } else {
-                        "本机试运行"
-                    }))
-                    .child(badge(
-                        if online {
-                            "当前账号"
-                        } else {
-                            "示例账号 · 不扣费"
-                        },
-                        MINT,
-                    )),
-            )
-            .child(div().child(format!(
-                "{}  v{}    ·    {}",
-                tool.title(),
-                self.version,
-                self.account.model()
-            )))
-            .child(small(format!(
-                "{site}    /    {line}    ·    {}",
+        let header = ToolsTheme::wrap_row(10.)
+            .child(theme.tool_logo(tool, 30.))
+            .child(theme.heading(if online {
+                "打开独立终端"
+            } else {
+                "本机试运行"
+            }))
+            .child(theme.badge(
                 if online {
-                    "按当前关联的密钥连接中转"
+                    "当前账号"
                 } else {
-                    "临时副本将改连本机模拟服务"
-                }
-            )));
+                    "示例账号 · 不扣费"
+                },
+                if online { Tone::Info } else { Tone::Ok },
+            ));
+
+        let connection = theme
+            .subcard()
+            .flex_shrink_0()
+            .child(
+                ToolsTheme::wrap_row(8.)
+                    .child(theme.title(tool.title()))
+                    .child(theme.badge(format!("v{}", self.version), Tone::Neutral))
+                    .child(theme.badge(self.account.model().to_owned(), Tone::Accent)),
+            )
+            .child(
+                theme
+                    .detail_text(format!(
+                        "{site}  ·  {line}  ·  {}",
+                        if online {
+                            "按当前关联的密钥连接中转"
+                        } else {
+                            "临时副本将改连本机模拟服务"
+                        }
+                    ))
+                    .w_full(),
+            );
+        let mut body = stack().gap(px(10.)).child(connection);
         if let Some(p) = &self.project {
-            frame = frame
-                .child(small(format!("项目    {}", p.display.name)).text_color(rgb(BLUE)))
-                .child(small(
-                    if p.note.is_none() && p.display.instructions == Instructions::Missing {
-                        "项目内暂无说明，本次保留原状。"
-                    } else {
-                        p.display.instructions.message()
-                    },
-                ));
-            if let Some(location) = p.placement() {
-                frame = frame.child(small(location).text_color(rgb(BLUE)));
+            let mut project_card = theme.subcard().flex_shrink_0().child(
+                ToolsTheme::wrap_row(8.).justify_between().child(
+                    row()
+                        .flex_1()
+                        .min_w_0()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(glyph(I::FolderOpen, 15.).text_color(rgb(theme.info)))
+                        .child(theme.title(format!("项目    {}", p.display.name)).min_w_0()),
+                ),
+            );
+            if let Some(placement) = p.placement() {
+                project_card = project_card.child(
+                    theme
+                        .detail_text(placement)
+                        .w_full()
+                        .text_color(rgb(theme.info)),
+                );
             }
             if let Some(access) = p.access {
-                let (label, color) = match access {
-                    Writability::Writable => ("已通过临时文件写入检查。", MINT),
-                    Writability::Denied => ("当前账号无权写入这个项目。", GOLD),
-                    Writability::ReadOnly => ("项目所在磁盘只读，工具无法保存改动。", GOLD),
-                    Writability::Unknown => ("尚未确认此项目能否写入。", GREY),
-                };
-                frame = frame.child(small(label).text_color(rgb(color)));
+                let (icon, tone, label) = writability_status(access);
+                let (fg, _, _) = theme.tone_colors(tone);
+                project_card = project_card.child(
+                    row()
+                        .w_full()
+                        .min_w_0()
+                        .items_start()
+                        .gap(px(7.))
+                        .child(
+                            div()
+                                .pt(px(2.))
+                                .flex_shrink_0()
+                                .child(glyph(icon, 14.).text_color(rgb(fg))),
+                        )
+                        .child(
+                            theme
+                                .detail_text(label)
+                                .flex_1()
+                                .min_w_0()
+                                .text_color(rgb(fg)),
+                        ),
+                );
             }
+            project_card = project_card.child(
+                theme
+                    .note(
+                        if p.note.is_none() && p.display.instructions == Instructions::Missing {
+                            "项目内暂无说明，本次保留原状。"
+                        } else {
+                            p.display.instructions.message()
+                        },
+                    )
+                    .w_full(),
+            );
             if p.note.is_some() {
-                frame = frame.child(
-                    interactive("project-note", Desk::toggle_project_note, cx)
+                project_card = project_card.child(
+                    theme
+                        .choice_row(
+                            theme.action("project-note", Desk::toggle_project_note, cx),
+                            p.add_note,
+                        )
+                        .role(Role::CheckBox)
+                        .aria_toggled(if p.add_note {
+                            Toggled::True
+                        } else {
+                            Toggled::False
+                        })
                         .aria_label("新建 AGENTS.md 项目说明")
-                        .h(px(28.))
-                        .text_size(px(13.))
-                        .text_color(rgb(if p.add_note { MINT } else { BLUE }))
-                        .child(glyph(
-                            if p.add_note {
-                                I::CircleCheck
-                            } else {
-                                I::Circle
-                            },
-                            16.,
-                        ))
-                        .child("确认打开时新建 AGENTS.md（中文模板，不覆盖已有文件）"),
+                        .items_start()
+                        .child(
+                            div().pt(px(2.)).flex_shrink_0().child(
+                                glyph(
+                                    if p.add_note {
+                                        I::CircleCheck
+                                    } else {
+                                        I::Circle
+                                    },
+                                    16.,
+                                )
+                                .text_color(rgb(if p.add_note {
+                                    theme.ok
+                                } else {
+                                    theme.info
+                                })),
+                            ),
+                        )
+                        .child(
+                            theme
+                                .detail_text("确认打开时新建 AGENTS.md（中文模板，不覆盖已有文件）")
+                                .flex_1()
+                                .min_w_0()
+                                .text_color(rgb(theme.text)),
+                        ),
                 );
             }
             if self.account.has_instructions() {
-                frame = frame.child(small("会带入星芒管理的语言设置或长期嘱咐。"));
+                project_card =
+                    project_card.child(theme.note("会带入星芒管理的语言设置或长期嘱咐。").w_full());
             }
+            body = body.child(project_card);
+
             if matches!(
                 p.display.claude_settings,
                 Presence::Present | Presence::Unknown
             ) {
-                frame = frame
-                    .child(small("请在 Claude 内核对项目设置和信任提示。").text_color(rgb(GOLD)));
-            }
-            for n in &p.display.notices {
-                frame = frame.child(
-                    small(format!("{}    {}", n.label(), n.source.advice())).text_color(rgb(GOLD)),
+                body = body.child(
+                    theme
+                        .banner(
+                            I::TriangleAlert,
+                            Tone::Warn,
+                            "请在 Claude 内核对项目设置和信任提示。",
+                        )
+                        .flex_shrink_0(),
                 );
             }
-            frame=frame.child(small("只选择可信项目。工具可读取或修改项目文件，请求可能消耗账号额度。密钥会明文保存在此账号的独立终端配置和备份中。已启动的工具不会随账号退出而关闭。"));
+            for n in &p.display.notices {
+                body = body.child(theme.banner(
+                    I::TriangleAlert,
+                    Tone::Warn,
+                    format!("{}    {}", n.label(), n.source.advice()),
+                ));
+            }
+            body = body.child(
+                theme
+                    .note("只选择可信项目。工具可读取或修改项目文件，请求可能消耗账号额度。密钥会明文保存在此账号的独立终端配置和备份中。已启动的工具不会随账号退出而关闭。")
+                    .w_full()
+                    .flex_shrink_0(),
+            );
         } else {
-            frame=frame.child(small("将核对安装文件和示例配置，请已安装的工具在临时目录回答一个固定问题。不会发送你自己的文件，也不会向星芒发起模型请求。"));
+            body = body.child(
+                theme
+                    .banner(
+                        I::ShieldCheck,
+                        Tone::Info,
+                        "将核对安装文件和示例配置，请已安装的工具在临时目录回答一个固定问题。不会发送你自己的文件，也不会向星芒发起模型请求。",
+                    )
+                    .flex_shrink_0(),
+            );
         }
-        frame.child(rule()).child(
-            row()
-                .gap(px(10.))
-                .child(control(
-                    interactive("run-approved", Desk::approve_tool, cx),
-                    I::Check,
-                    if self.project.as_ref().is_some_and(|p| p.add_note) {
-                        "新建说明并打开"
-                    } else if online {
-                        "确认打开"
-                    } else {
-                        "开始试运行"
-                    },
-                    true,
-                ))
-                .child(control(
-                    interactive("run-cancel", Desk::dismiss_tool, cx),
-                    I::X,
-                    "取消",
-                    false,
-                )),
-        )
+
+        let actions = ToolsTheme::wrap_row(10.)
+            .child(theme.control(
+                "run-approved",
+                Desk::approve_tool,
+                Some(I::Check),
+                if self.project.as_ref().is_some_and(|p| p.add_note) {
+                    "新建说明并打开"
+                } else if online {
+                    "确认打开"
+                } else {
+                    "开始试运行"
+                },
+                ButtonKind::Primary,
+                cx,
+            ))
+            .child(theme.control(
+                "run-cancel",
+                Desk::dismiss_tool,
+                Some(I::X),
+                "取消",
+                ButtonKind::Secondary,
+                cx,
+            ));
+
+        theme
+            .card_for(width)
+            .child(header)
+            .child(theme.divider())
+            .child(body)
+            .child(theme.divider())
+            .child(actions)
     }
 }
 
-pub(super) fn answer(tool: Tool, result: &xingmang_cli_trial::Receipt, cx: &Context<Desk>) -> Div {
-    home::frame()
-        .gap(px(14.))
+pub(super) fn answer(
+    tool: Tool,
+    result: &xingmang_cli_trial::Receipt,
+    width: f32,
+    theme: ToolsTheme,
+    cx: &Context<Desk>,
+) -> Div {
+    let header = theme.section_header(
+        I::CircleCheck,
+        "本机试运行通过",
+        Some(("已收到模拟回答", Tone::Ok)),
+    );
+    let summary = theme
+        .subcard()
+        .flex_shrink_0()
         .child(
-            row()
-                .gap(px(10.))
-                .child(heading("本机试运行通过"))
-                .child(badge("已收到模拟回答", MINT)),
+            ToolsTheme::wrap_row(8.)
+                .child(theme.tool_logo(tool, 24.))
+                .child(theme.title(tool.title()))
+                .child(theme.badge(format!("v{}", result.version), Tone::Ok))
+                .child(theme.badge(result.model.to_owned(), Tone::Accent)),
         )
-        .child(div().child(format!(
-            "{}  v{}    ·    {}",
-            tool.title(),
-            result.version,
-            result.model
-        )))
-        .child(small(format!(
-            "请求已匹配示例密钥和型号    ·    HTTP {} 次    ·    WebSocket {} 次",
-            result.http, result.websocket
-        )))
-        .child(small(
+        .child(
+            ToolsTheme::wrap_row(8.)
+                .child(theme.badge(format!("HTTP {} 次", result.http), Tone::Info))
+                .child(theme.badge(format!("WebSocket {} 次", result.websocket), Tone::Info)),
+        )
+        .child(theme.detail_text("请求已匹配示例密钥和型号").w_full());
+    let note = theme
+        .banner(
+            I::Info,
+            Tone::Neutral,
             "工具读取了这次安装的配置副本，临时目录已清理。线上连通性和余额扣费需另行验证。",
-        ))
-        .child(rule())
-        .child(row().child(control(
-            interactive("run-done", Desk::dismiss_tool, cx),
-            I::Check,
-            "完成",
-            true,
-        )))
+        )
+        .flex_shrink_0();
+    let body = stack().gap(px(8.)).child(summary).child(note);
+    let footer = ToolsTheme::wrap_row(10.).child(theme.control(
+        "run-done",
+        Desk::dismiss_tool,
+        Some(I::Check),
+        "完成",
+        ButtonKind::Primary,
+        cx,
+    ));
+
+    theme
+        .card_for(width)
+        .child(header)
+        .child(theme.divider())
+        .child(body)
+        .child(theme.divider())
+        .child(footer)
 }
 
 impl Manager {

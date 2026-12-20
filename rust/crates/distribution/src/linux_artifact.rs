@@ -133,29 +133,46 @@ pub(super) fn verify(path: &Path, spec: &Spec) -> Result<()> {
     }
     #[cfg(target_os = "linux")]
     {
-        use std::os::unix::fs::MetadataExt;
-        use xingmang_storage::tools;
-
-        let machine = expected_machine(path, spec, std::env::consts::ARCH)?;
-        let mut status = Vec::new();
-        std::fs::File::open("/proc/self/status")
-            .and_then(|file| file.take(4096).read_to_end(&mut status))
-            .map_err(|_| PERMISSION)?;
-        let uid = user_id(&status)?;
-        let file = tools::open_source(path)?;
-        let before = file.metadata().map_err(|_| INVALID)?;
-        check_permissions(before.uid(), uid, before.mode())?;
-        check_header(&file, before.len(), machine)?;
-        tools::same_file(path, &file)?;
-        let after = file.metadata().map_err(|_| INVALID)?;
-        if before.len() != after.len()
-            || before.ctime() != after.ctime()
-            || before.ctime_nsec() != after.ctime_nsec()
-        {
-            return Err("校验期间命令行工具已被修改。");
-        }
-        check_permissions(after.uid(), uid, after.mode())
+        verify_native(path, expected_machine(path, spec, std::env::consts::ARCH)?)
     }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn verify_node(path: &Path) -> Result<()> {
+    let machine = match std::env::consts::ARCH {
+        "x86_64" => X86_64,
+        "aarch64" => AARCH64,
+        _ => return Err(WRONG_CPU),
+    };
+    if !path.is_absolute() || !path.ends_with("bin/node") {
+        return Err(WRONG_ENTRY);
+    }
+    verify_native(path, machine)
+}
+
+#[cfg(target_os = "linux")]
+fn verify_native(path: &Path, machine: u16) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    use xingmang_storage::tools;
+
+    let mut status = Vec::new();
+    std::fs::File::open("/proc/self/status")
+        .and_then(|file| file.take(4096).read_to_end(&mut status))
+        .map_err(|_| PERMISSION)?;
+    let uid = user_id(&status)?;
+    let file = tools::open_source(path)?;
+    let before = file.metadata().map_err(|_| INVALID)?;
+    check_permissions(before.uid(), uid, before.mode())?;
+    check_header(&file, before.len(), machine)?;
+    tools::same_file(path, &file)?;
+    let after = file.metadata().map_err(|_| INVALID)?;
+    if before.len() != after.len()
+        || before.ctime() != after.ctime()
+        || before.ctime_nsec() != after.ctime_nsec()
+    {
+        return Err("校验期间命令行工具已被修改。");
+    }
+    check_permissions(after.uid(), uid, after.mode())
 }
 
 #[cfg(test)]

@@ -11,15 +11,23 @@ pub(super) enum Page {
     Inspect,
     Account,
     Manage,
+    Remote,
+    Extensions,
+    Help,
+    Settings,
 }
 
 impl Page {
-    pub(super) const ALL: [Self; 7] = [
+    pub(super) const ALL: [Self; 11] = [
         Self::Home,
         Self::Create,
         Self::History,
+        Self::Remote,
+        Self::Extensions,
         Self::Guide,
         Self::Inspect,
+        Self::Help,
+        Self::Settings,
         Self::Account,
         Self::Manage,
     ];
@@ -31,7 +39,11 @@ impl Page {
             Self::History => "记录",
             Self::Guide => "教程",
             Self::Inspect => "检查",
-            Self::Account => "账号",
+            Self::Account => "个人中心",
+            Self::Remote => "遥控",
+            Self::Extensions => "插件",
+            Self::Help => "反馈与客服",
+            Self::Settings => "设置",
             Self::Manage => "安装与配置",
         }
     }
@@ -42,11 +54,15 @@ impl Page {
             Self::Create => "工作区 无限画布 作品库 项目 create studio canvas",
             Self::History => "历史记录 最近访问 history recent",
             Self::Guide => "帮助中心 使用指南 新手入门 guide tutorial help",
+            Self::Remote => "远程控制 飞书 微信 Codex remote",
+            Self::Extensions => "扩展 技能 插件 工具 skills plugins mcp",
+            Self::Help => "问题 求助 客服 反馈 诊断 support feedback",
+            Self::Settings => "外观 主题 通知 备份 恢复 偏好 settings",
             Self::Account if cfg!(feature = "legacy-account") => {
-                "账户 个人中心 登录 隐私政策 用户协议 余额 account sign in"
+                "账号 账户 个人中心 登录 隐私政策 用户协议 余额 account sign in"
             }
             Self::Account => {
-                "账户 个人中心 登录 注册 隐私政策 用户协议 验证器 余额 account sign in register"
+                "账号 账户 个人中心 登录 注册 隐私政策 用户协议 验证器 余额 account sign in register"
             }
             Self::Manage => "管理工具 密钥 线路 备份 恢复 安装包 install config cli",
             Self::Inspect => "环境检测 健康检查 诊断 自检 inspect health diagnostics check",

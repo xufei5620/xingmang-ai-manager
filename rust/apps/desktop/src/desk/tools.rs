@@ -1,9 +1,15 @@
 //! Isolated native CLI preview. All file and network work is explicit.
+#[path = "backups/bridge.rs"]
+mod backup_bridge;
+mod buddy_card;
 mod cli_update;
+mod codex_preferences;
 mod desktop_add;
 mod desktop_card;
+pub(super) mod desktop_open;
 mod first_install;
 mod first_run;
+mod home_bridge;
 mod install;
 mod instructions;
 mod launch;
@@ -14,7 +20,10 @@ mod progress;
 #[cfg(feature = "ui-tests")]
 pub(super) mod proof;
 mod revert;
+mod runtime;
+mod runtime_view;
 mod source_menu;
+mod theme;
 mod uninstall_guide;
 mod view;
 
@@ -47,7 +56,7 @@ pub(super) fn managed(tool: Tool) -> bool {
         )
 }
 
-fn realm() -> Realm {
+pub(super) fn realm() -> Realm {
     if cfg!(feature = "legacy-account") {
         Realm::Legacy
     } else {
@@ -116,8 +125,12 @@ fn default_path() -> Option<PathBuf> {
 }
 
 enum Pending {
+    Runtime(runtime::Review),
+    RuntimeResult(runtime::Report),
+    CodexLocale(codex_preferences::Review),
     CheckPackage(Tool),
     AddDesktop(Box<desktop_add::Confirmation>),
+    OpenDesktop(Box<desktop_open::Review>),
     Source,
     Location(Box<launch::Query>),
     Starter(Box<launch::Starter>),
@@ -139,7 +152,11 @@ enum Pending {
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Activity {
+    Runtime,
+    Backups,
+    CodexLocale,
     AddDesktop,
+    OpenDesktop,
     LocalDesktop,
     Package,
     DesktopVersion,
@@ -157,7 +174,15 @@ enum Activity {
     Commit,
     Inspect,
 }
+impl Activity {
+    fn changes_inventory(self) -> bool {
+        matches!(self, Self::AddDesktop | Self::Install | Self::Remove)
+    }
+}
+
 struct Active {
+    runtime: Option<runtime::Job>,
+    home: Option<home_bridge::FollowUp>,
     handoff: Arc<xingmang_desktop_install::first_install::Gate>,
     stamp: std::sync::Weak<()>,
     local: bool,
@@ -226,8 +251,8 @@ pub(super) struct Manager {
     tool: Tool,
     root: Option<PathBuf>,
     fields: Fields,
-    line: Line,
-    order: Order,
+    pub(super) line: Line,
+    pub(super) order: Order,
     managed_npm: bool,
     channel: Channel,
     last_source: Option<distribution::Origin>,
@@ -236,14 +261,17 @@ pub(super) struct Manager {
     returned: Vec<profiles::Destination>,
     international: bool,
     finished: Vec<(Tool, Completion)>,
+    home_desktops: [bool; TOOLS.len()],
     first: first_run::State,
     sessions: Vec<(Tool, distribution::launch::Session)>,
     summary: Option<Summary>,
+    codex_locale: Option<codex_preferences::Readout>,
     desktop_version: Option<(Tool, desktop::Info)>,
     cli_version: Option<distribution::cli_versions::Report>,
     verified: Option<(Tool, official::Receipt)>,
     guide: bool,
     installed_desktop: Option<(Tool, inventory::Installed)>,
+    buddy: Option<Vec<inventory::BuddyApp>>,
     active: Option<Active>,
     pending: Option<Pending>,
     status: Option<(&'static str, bool)>,
@@ -251,6 +279,14 @@ pub(super) struct Manager {
 }
 
 impl Manager {
+    // Always use the preview root selected by the host, never an imported path.
+    pub(super) fn state_directory(&self) -> Option<PathBuf> {
+        if cfg!(any(test, feature = "ui-tests")) {
+            return None;
+        }
+        self.root.clone()
+    }
+
     pub(super) fn new(w: &mut Window, cx: &mut Context<Desk>) -> Self {
         Self {
             tool: Tool::Claude,
@@ -266,14 +302,17 @@ impl Manager {
             returned: Vec::new(),
             international: false,
             finished: Vec::new(),
+            home_desktops: [false; TOOLS.len()],
             first: first_run::State::default(),
             sessions: Vec::new(),
             summary: None,
+            codex_locale: None,
             desktop_version: None,
             cli_version: None,
             verified: None,
             guide: false,
             installed_desktop: None,
+            buddy: None,
             active: None,
             pending: None,
             status: None,
@@ -308,18 +347,23 @@ impl Manager {
     }
     pub(super) fn leave(&mut self, w: &mut Window, cx: &mut Context<Desk>) {
         self.fields = Fields::new(w, cx);
+        self.codex_locale = None;
         self.mode = self.default_mode();
         self.desktop_version = None;
         self.cli_version = None;
         self.verified = None;
         self.guide = false;
         self.installed_desktop = None;
+        self.buddy = None;
         self.reversion = None;
         self.pending = None;
         if let Some(job) = self.active.as_ref()
             && matches!(
                 job.status,
                 Activity::LocalDesktop
+                    | Activity::Runtime
+                    | Activity::OpenDesktop
+                    | Activity::CodexLocale
                     | Activity::Package
                     | Activity::DesktopVersion
                     | Activity::Query
@@ -354,11 +398,19 @@ impl Manager {
         self.serial += 1;
         if matches!(
             activity,
+            Activity::Backups | Activity::CodexLocale | Activity::Commit
+        ) {
+            self.codex_locale = None;
+        }
+        if matches!(
+            activity,
             Activity::Check | Activity::Remove | Activity::Install
         ) {
             self.cli_version = None;
         }
         self.active = Some(Active {
+            runtime: None,
+            home: None,
             handoff: Arc::default(),
             stamp: std::sync::Weak::new(),
             local: false,
@@ -374,7 +426,11 @@ impl Manager {
 }
 
 enum Work {
+    Runtime(runtime::Job),
+    Backups(Box<backups::Job>),
+    CodexLocale(Box<codex_preferences::Job>),
     AddDesktop(Box<desktop_add::Job>),
+    OpenDesktop(Box<desktop_open::Review>),
     CliVersion,
     LocalDesktop,
     Package,
@@ -414,9 +470,14 @@ enum Work {
 }
 
 enum Receipt {
+    Runtime(runtime::Report),
+    Backups(Box<backups::Response>),
+    CodexLocale(codex_preferences::Response),
     AddedDesktop(Tool, xingmang_desktop_install::first_install::Outcome),
+    OpenedDesktop(Tool, &'static str),
     CliVersion(distribution::cli_versions::Report),
     LocalDesktop(Tool, inventory::Installed),
+    Buddy(Vec<inventory::BuddyApp>),
     Package(Tool, official::Receipt),
     Version(Tool, desktop::Info),
     Running(distribution::launch::Session, bool),
@@ -433,12 +494,16 @@ enum Receipt {
 impl Work {
     fn activity(&self) -> Activity {
         match self {
+            Work::Runtime(_) => Activity::Runtime,
+            Work::Backups(_) => Activity::Backups,
+            Work::CodexLocale(_) => Activity::CodexLocale,
             Work::ReviewLaunch(_) | Work::PrepareStarter(_) => Activity::Project,
             Work::ConfirmStarter(_) => Activity::CreateProject,
             Work::Launch(_) => Activity::Launch,
             Work::LocalDesktop => Activity::LocalDesktop,
             Work::Package => Activity::Package,
             Work::AddDesktop(_) => Activity::AddDesktop,
+            Work::OpenDesktop(_) => Activity::OpenDesktop,
             Work::CliVersion | Work::DesktopVersion => Activity::DesktopVersion,
             Work::OpenNotes | Work::ReviewNotes(..) | Work::PreviewOfficial => Activity::Preview,
             Work::SaveNotes(..) => Activity::Commit,
@@ -461,11 +526,17 @@ impl Work {
         root: &Path,
         tool: Tool,
         international: bool,
-        stop: &AtomicBool,
+        stop: &Arc<AtomicBool>,
         stats: &Mutex<Stage>,
         package: &Mutex<official::Stage>,
     ) -> Result<Receipt> {
         if stop.load(Ordering::Relaxed) {
+            if matches!(self, Work::Runtime(_)) {
+                return Err(runtime::CANCELLED);
+            }
+            if matches!(self, Work::OpenDesktop(_)) {
+                return Err(desktop_open::CANCELLED);
+            }
             return Err("操作已取消。");
         }
         if matches!(self, Self::Package) && cfg!(feature = "ui-tests") {
@@ -488,7 +559,14 @@ impl Work {
                 .map_err(|_| "请先在独立预览区安装工具。")?;
         } else if !matches!(
             self,
-            Work::CliVersion | Work::LocalDesktop | Work::DesktopVersion | Work::PlatformCheck(..)
+            Work::CliVersion
+                | Work::Runtime(_)
+                | Work::LocalDesktop
+                | Work::OpenDesktop(_)
+                | Work::DesktopVersion
+                | Work::PlatformCheck(..)
+                | Work::Backups(_)
+                | Work::CodexLocale(_)
         ) {
             xingmang_storage::tools::ensure_private(root)?;
         }
@@ -498,6 +576,12 @@ impl Work {
             tool.into()
         };
         match self {
+            Work::Runtime(job) => job.run(root, stop).map(Receipt::Runtime),
+            Work::Backups(job) => job
+                .run(root, realm(), stop)
+                .map(Box::new)
+                .map(Receipt::Backups),
+            Work::CodexLocale(job) => job.run(root, tool, stop).map(Receipt::CodexLocale),
             Work::CliVersion => {
                 if cfg!(feature = "ui-tests") {
                     return Err("界面演练不访问厂商服务。");
@@ -505,12 +589,22 @@ impl Work {
                 distribution::cli_versions::check_preview(root, tool, stop).map(Receipt::CliVersion)
             }
             Work::LocalDesktop => {
-                if cfg!(feature = "ui-tests") {
-                    return Err("界面测试不会查询本机应用。");
+                if tool == Tool::WorkBuddy {
+                    #[cfg(any(test, feature = "ui-tests"))]
+                    let copies = Err("界面测试不会查询本机应用。");
+                    #[cfg(not(any(test, feature = "ui-tests")))]
+                    let copies = inventory::workbuddy(stop);
+                    copies.map(Receipt::Buddy)
+                } else {
+                    #[cfg(any(test, feature = "ui-tests"))]
+                    let local = desktop_open::sample(tool);
+                    #[cfg(not(any(test, feature = "ui-tests")))]
+                    let local = inventory::probe(tool, stop);
+                    local.map(|r| Receipt::LocalDesktop(tool, r))
                 }
-                inventory::probe(tool, stop).map(|r| Receipt::LocalDesktop(tool, r))
             }
             Work::AddDesktop(job) => job.run(root, tool, stop, package),
+            Work::OpenDesktop(review) => review.run(root, tool, stop),
             Work::Package => official::verify(tool, root, stop, |next| {
                 if let Ok(mut current) = package.lock() {
                     *current = next;
@@ -651,6 +745,9 @@ impl Work {
 
 impl Desk {
     fn desktop_action(&self, cx: &App) -> Option<desktop::Overview> {
+        self.desktop_selected(cx).and_then(desktop::current)
+    }
+    fn desktop_selected(&self, cx: &App) -> Option<Tool> {
         let m = &self.manager;
         if m.busy()
             || m.confirming()
@@ -660,11 +757,19 @@ impl Desk {
         {
             return None;
         }
-        desktop::current(m.tool)
+        Some(m.tool)
     }
 
     fn probe_desktop(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.desktop_action(cx).is_none() {
+        let Some(tool) = self.desktop_selected(cx) else {
+            return;
+        };
+        if tool == Tool::WorkBuddy {
+            if !cfg!(any(windows, target_os = "macos")) {
+                return;
+            }
+            self.manager.buddy = None;
+        } else if desktop::current(tool).is_none() {
             return;
         }
         self.manager.installed_desktop = None;
@@ -746,7 +851,7 @@ impl Desk {
         self.manager.international = false;
         self.manager.summary = None;
         self.manager.status = None;
-        self.manager.line = Line::preferred(realm());
+        self.manager.line = self.settings.active_route.line;
         self.scrolls[Page::Manage as usize].scroll_to_item(0);
         w.focus(&self.focus, cx);
         cx.notify();
@@ -771,12 +876,34 @@ impl Desk {
             return;
         }
         let job = m.active.take().expect("active work");
+        if job.status.changes_inventory() {
+            self.invalidate_detection();
+        }
+        let m = &mut self.manager;
+        // Keep the queue occupied until the OS call settles, even if the
+        // user navigates away. Never display a past account's result.
+        if job.status == Activity::OpenDesktop
+            && (self.nav.page() != Page::Manage
+                || !job.stamp.ptr_eq(&self.account.profile_stamp())
+                || !matches!(m.installed_desktop, Some((t, _)) if t == m.tool))
+        {
+            cx.notify();
+            return;
+        }
         if job.status == Activity::AddDesktop {
             m.installed_desktop = None;
             m.verified = None;
             m.desktop_version = None;
         }
         match out {
+            Err(error) if job.status == Activity::Backups => {
+                self.backup_result(&job, Err(error), cx);
+                return;
+            }
+            Ok(Receipt::Backups(response)) => {
+                self.backup_result(&job, Ok(*response), cx);
+                return;
+            }
             Err(error) => {
                 if matches!(
                     job.status,
@@ -785,23 +912,50 @@ impl Desk {
                     m.reversion = None;
                     m.finished.retain(|(tool, _)| *tool != m.tool);
                 }
-                if job.status == Activity::Commit {
+                if matches!(job.status, Activity::Commit | Activity::CodexLocale) {
                     m.summary = None;
                 }
                 let cancelled = matches!(
                     (job.status, error),
-                    (Activity::Package, official::CANCELLED)
+                    (Activity::Runtime, runtime::CANCELLED)
+                        | (Activity::Package, official::CANCELLED)
                         | (
                             Activity::AddDesktop,
                             xingmang_desktop_install::first_install::CANCELLED
                         )
                         | (Activity::LocalDesktop, inventory::CANCELLED)
+                        | (Activity::OpenDesktop, desktop_open::CANCELLED)
                 );
+                if job.status == Activity::OpenDesktop && !cancelled {
+                    // An activation error is not evidence of uninstallation.
+                    // Require a new probe without offering an install instead.
+                    m.installed_desktop = None;
+                }
                 m.mark(error, !cancelled);
             }
+            Ok(Receipt::Runtime(report)) => {
+                if job.status == Activity::Runtime
+                    && self.nav.page() == Page::Manage
+                    && job
+                        .runtime
+                        .as_ref()
+                        .is_some_and(|check| check.review == report.review)
+                    && !job.cancel.load(Ordering::Acquire)
+                {
+                    m.pending = Some(Pending::RuntimeResult(report));
+                } else {
+                    m.mark(runtime::CANCELLED, false);
+                }
+            }
+            Ok(Receipt::OpenedDesktop(tool, message)) => {
+                if job.status == Activity::OpenDesktop && tool == m.tool {
+                    m.mark(message, false);
+                }
+            }
+            Ok(Receipt::CodexLocale(response)) => self.finish_codex_locale(&job, response),
             Ok(Receipt::AddedDesktop(tool, outcome)) => {
                 if job.status == Activity::AddDesktop && tool == m.tool && job.handoff.sealed() {
-                    m.installed_desktop = Some((tool, outcome.installed));
+                    m.record_desktop(tool, outcome.installed);
                     if outcome.cleanup_pending {
                         m.mark("安装已完成，临时文件未清理完。无需重复安装。", true);
                     } else {
@@ -831,12 +985,23 @@ impl Desk {
                     m.mark("已取消本次查新。", false);
                 }
             }
+            Ok(Receipt::Buddy(apps)) => {
+                if job.status == Activity::LocalDesktop
+                    && m.tool == Tool::WorkBuddy
+                    && !job.cancel.load(Ordering::Acquire)
+                {
+                    m.home_desktops[Tool::WorkBuddy as usize] = !apps.is_empty();
+                    m.buddy = Some(apps);
+                } else {
+                    m.mark(inventory::CANCELLED, false);
+                }
+            }
             Ok(Receipt::LocalDesktop(tool, result)) => {
                 if job.status == Activity::LocalDesktop
                     && tool == m.tool
                     && !job.cancel.load(Ordering::Acquire)
                 {
-                    m.installed_desktop = Some((tool, result));
+                    m.record_desktop(tool, result);
                 } else {
                     m.mark(inventory::CANCELLED, false);
                 }
@@ -960,6 +1125,9 @@ impl Desk {
                 m.mark(note, false);
             }
         }
+        if let Some(next) = job.home {
+            self.finish_home_action(next, &job, w, cx);
+        }
         if self.nav.page() == Page::Manage {
             self.scrolls[Page::Manage as usize].scroll_to_item(0);
         } else {
@@ -969,7 +1137,12 @@ impl Desk {
     }
 
     fn work_on_tool(&mut self, job: Work, w: &mut Window, cx: &mut Context<Self>) {
-        if self.manager.busy() || self.manager.composing(cx) || self.nav.page() != Page::Manage {
+        let page = if matches!(job, Work::Backups(_)) {
+            Page::Settings
+        } else {
+            Page::Manage
+        };
+        if self.manager.busy() || self.manager.composing(cx) || self.nav.page() != page {
             return;
         }
         let Some(root) = self.manager.root.clone() else {
@@ -983,11 +1156,17 @@ impl Desk {
             cx.notify();
             return;
         }
+        if activity.changes_inventory() {
+            self.invalidate_detection();
+        }
         let tag = self.manager.start(activity);
         let live = self.manager.active.as_mut().unwrap();
         live.stamp = self.account.profile_stamp();
         if let Work::AddDesktop(item) = &job {
             live.handoff = Arc::clone(&item.gate);
+        }
+        if let Work::Runtime(check) = &job {
+            live.runtime = Some(check.clone());
         }
         live.local = matches!(&job, Work::Install(job) if job.path.is_some());
         let cancel = Arc::clone(&live.cancel);
@@ -996,10 +1175,12 @@ impl Desk {
         let tool = self.manager.tool;
         let international = self.manager.international;
         w.focus(&self.focus, cx);
-        self.scrolls[Page::Manage as usize].scroll_to_item(0);
+        if page == Page::Manage {
+            self.scrolls[Page::Manage as usize].scroll_to_item(0);
+        }
         if matches!(
             activity,
-            Activity::Install | Activity::Package | Activity::AddDesktop
+            Activity::Install | Activity::Package | Activity::AddDesktop | Activity::Runtime
         ) {
             cx.spawn_in(w, async move |this, cx| {
                 loop {
@@ -1207,6 +1388,20 @@ impl Desk {
             return;
         };
         let job = match choice {
+            Pending::CodexLocale(review) => {
+                let Some(job) = self.approve_codex_locale(review, cx) else {
+                    return;
+                };
+                job
+            }
+            Pending::OpenDesktop(review) => {
+                let Some(job) = self.approve_desktop_open(review, cx) else {
+                    self.manager.mark(desktop_open::CHANGED, true);
+                    cx.notify();
+                    return;
+                };
+                job
+            }
             Pending::AddDesktop(item) => {
                 let Some(job) = self.prepare_desktop_add(*item, cx) else {
                     self.manager
@@ -1225,7 +1420,7 @@ impl Desk {
                 Work::Package
             }
             Pending::Starter(item) => Work::ConfirmStarter(item),
-            item @ (Pending::Source | Pending::Location(_)) => {
+            item @ (Pending::Runtime(_) | Pending::Source | Pending::Location(_)) => {
                 self.manager.pending = Some(item);
                 return;
             }
@@ -1240,7 +1435,7 @@ impl Desk {
             },
             Pending::NoteReview(plan) => Work::SaveNotes(plan),
             Pending::Launch(item) => Work::Launch(item),
-            Pending::Answer(_) | Pending::NoteResults(_) => {
+            Pending::RuntimeResult(_) | Pending::Answer(_) | Pending::NoteResults(_) => {
                 self.dismiss_tool(w, cx);
                 return;
             }

@@ -1,10 +1,12 @@
-//! Document identity and storage transactions without window or account state.
+//! Document identity and storage transactions without window or login credentials.
 //! The desktop chooses a path. An import never inherits a writable destination.
 use crate::board::{Board, SCALES};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
+use store::project_center::ProjectSummary;
+use xingmang_account_core::AccountId;
 use xingmang_legacy_import as legacy;
 use xingmang_storage as store;
 
@@ -32,6 +34,7 @@ impl Initial {
         let board = Board::decode(&self.bytes).map_err(|e| e.to_string())?;
         let project = Project {
             label: format!("{} 初始副本", self.label),
+            account: None,
             document: None,
             clean_id: None,
         };
@@ -49,12 +52,24 @@ impl Initial {
 #[derive(Clone)]
 pub struct Project {
     pub label: String,
+    // Account records never inherit a writable file path. Save As deliberately
+    // produces a separate, file-backed document, with no account write grant.
+    pub(crate) account: Option<(AccountId, ProjectSummary)>,
     // Keep the path and comparison bytes inseparable. Without both we only create.
     document: Option<(PathBuf, Arc<[u8]>)>,
     clean_id: Option<u64>,
 }
 
 impl Project {
+    pub(crate) fn account(owner: AccountId, summary: ProjectSummary, content: u64) -> Self {
+        Self {
+            label: summary.name.clone(),
+            account: Some((owner, summary)),
+            document: None,
+            clean_id: Some(content),
+        }
+    }
+
     pub fn example(index: usize) -> Self {
         let label = if index == 0 {
             "山海来信".into()
@@ -63,6 +78,7 @@ impl Project {
         };
         Self {
             label,
+            account: None,
             document: None,
             clean_id: Some(1),
         }
@@ -93,6 +109,22 @@ impl Project {
     }
 
     pub fn suggestion(&self, copy: bool) -> String {
+        if self.account.is_some() {
+            // A project title is free text, never a path for the native picker.
+            let stem: String = self
+                .label
+                .chars()
+                .take(60)
+                .map(|ch| {
+                    if ch.is_control() || r#"<>:"/\|?*"#.contains(ch) {
+                        '_'
+                    } else {
+                        ch
+                    }
+                })
+                .collect();
+            return format!("画布-{}.xmcanvas", stem.trim_matches([' ', '.']));
+        }
         let suffix = if copy && self.document.is_some() {
             " 副本"
         } else {
@@ -116,6 +148,7 @@ impl Project {
         store::save(&path, &bytes, expected).map_err(|e| e.to_string())?;
         Ok(Self {
             label: title(&path),
+            account: None,
             document: Some((path, bytes.into())),
             clean_id: Some(board.content_id()),
         })
@@ -164,6 +197,7 @@ impl Loaded {
             board,
             project: Project {
                 label: "已恢复的画布".into(),
+                account: None,
                 document: None,
                 clean_id: None,
             },
@@ -174,6 +208,7 @@ impl Loaded {
         let board = Board::blank();
         let project = Project {
             label: "未命名画布".into(),
+            account: None,
             document: None,
             clean_id: Some(board.content_id()),
         };
@@ -235,6 +270,7 @@ impl Loaded {
         let clean_id = document.as_ref().map(|_| board.content_id());
         let project = Project {
             label,
+            account: None,
             document,
             clean_id,
         };

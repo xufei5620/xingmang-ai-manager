@@ -12,9 +12,13 @@ fn node(id: &str, kind: &str) -> Value {
 }
 
 fn edge(id: &str, source: &str, target: &str) -> Value {
+    typed_edge(id, source, "out:text", target, "in:text")
+}
+
+fn typed_edge(id: &str, source: &str, output: &str, target: &str, input: &str) -> Value {
     json!({
-        "id":id, "source":source, "sourceHandle":"out:text",
-        "target":target, "targetHandle":"in:text"
+        "id":id, "source":source, "sourceHandle":output,
+        "target":target, "targetHandle":input
     })
 }
 
@@ -311,17 +315,234 @@ fn known_specialized_tools_keep_flags_and_links_even_as_placeholders() {
 #[test]
 fn parallel_links_collapse_without_flipping_direction_or_leaving_self_links() {
     let mut graph = workflow();
-    let mut parallel = edge("e2", "c", "b");
-    parallel["targetHandle"] = json!("reference");
+    graph["nodes"][2]["kind"] = json!("text-generate");
     graph["edges"].as_array_mut().unwrap().extend([
-        parallel,
+        edge("e2", "c", "b"),
         edge("e3", "b", "c"),
         edge("e4", "c", "c"),
     ]);
     let result = load(&graph).unwrap();
-    assert_eq!(result.board.links, vec![(2, 1), (1, 2)]);
-    assert!(result.warnings.join("").contains("2 条"));
+    assert_eq!(result.board.links, vec![(2, 1)]);
+    let warnings = result.warnings.join("");
+    assert!(warnings.contains("2 条自连线或方向相同的重复连线"));
+    assert!(warnings.contains("1 条会形成循环"));
     result.board.encode().unwrap();
+}
+
+#[test]
+fn dangling_endpoints_are_repaired_but_duplicate_ids_are_fatal_even_on_discarded_edges() {
+    let mut graph = workflow();
+    graph["edges"] = json!([
+        edge("gone", "missing", "b"),
+        edge("also-gone", "c", "missing"),
+        edge("keep", "c", "b")
+    ]);
+    let result = load(&graph).unwrap();
+    assert_eq!(result.board.links, [(2, 1)]);
+    assert!(result.warnings.join("").contains("2 条指向不存在节点"));
+    graph["edges"][2]["id"] = json!("gone");
+    assert!(load(&graph).err().unwrap().to_string().contains("重复"));
+}
+
+#[test]
+fn unknown_nodes_disconnect_both_ways_but_known_disabled_nodes_keep_valid_edges() {
+    let mut unknown = node("future", "future-super-node");
+    unknown["definitionVersion"] = json!(7);
+    unknown["position"] = json!({"x":600,"y":40});
+    unknown["disabled"] = json!(false);
+    unknown["data"]["prompt"] = json!("保留文字");
+    let mut image = node("art", "image");
+    image["disabled"] = json!(true);
+    image["locked"] = json!(true);
+    let graph = json!({
+        "schemaVersion":2, "name":"混合节点",
+        "nodes":[node("words","text"), image, unknown, node("end","output")],
+        "edges":[
+            edge("bad-in", "words", "future"),
+            typed_edge("bad-out", "future", "out:image", "end", "in:image"),
+            edge("prompt", "words", "art"),
+            typed_edge("image", "art", "out:image", "end", "in:image")
+        ]
+    });
+    let result = load(&graph).unwrap();
+    let board = round_trip(&result.board, 3);
+    assert_eq!(board.links, [(0, 1), (1, 3)]);
+    assert!(board.nodes[1].locked && board.nodes[1].disabled);
+    let placeholder = &board.nodes[2];
+    assert!(placeholder.disabled && !placeholder.locked);
+    assert_eq!(placeholder.name, "future-super-node");
+    assert_eq!(placeholder.text, "保留文字");
+    assert_eq!((placeholder.x, placeholder.y), (600., 40.));
+    assert!(result.warnings.join("").contains("未知节点关联的 2 条连线"));
+}
+
+#[test]
+fn old_and_new_image_inputs_coexist_on_exactly_the_five_legacy_generation_targets() {
+    for kind in [
+        "image-edit",
+        "image-generate",
+        "image",
+        "video-generate",
+        "video",
+    ] {
+        for version in [1, 2] {
+            let graph = json!({
+                "schemaVersion":version, "name":"多张参考图",
+                "nodes":[node("a","image-input"), node("b","image-input"), node("job",kind)],
+                "edges":[
+                    typed_edge("old", "b", "out:image", "job", "in:image"),
+                    typed_edge("new", "a", "out:image", "job", "in:images")
+                ]
+            });
+            let result = load(&graph).unwrap();
+            assert_eq!(result.board.links, [(1, 2), (0, 2)], "{kind} v{version}");
+            assert!(result.warnings.join("").contains("1 条旧单图连线"));
+        }
+    }
+}
+
+#[test]
+fn legacy_serializer_fixture_drops_invalid_edges_in_file_order_across_containers() {
+    let graph = json!({
+        "schemaVersion":2, "name":"旧版异常工作流",
+        "nodes":[node("words","text"), node("first","image"), node("second","image"),
+                 node("clip","video"), node("output","output")],
+        "edges":[
+            edge("prompt", "words", "first"),
+            edge("missing-do-not-echo", "missing", "first"),
+            typed_edge("type", "first", "out:image", "second", "in:text"),
+            typed_edge("old-1", "first", "out:image", "clip", "in:image"),
+            typed_edge("old-2", "second", "out:image", "clip", "in:image"),
+            typed_edge("self", "clip", "out:video", "clip", "in:video"),
+            typed_edge("winner", "second", "out:image", "output", "in:image"),
+            typed_edge("full", "first", "out:image", "output", "in:image")
+        ]
+    });
+    let mut desktop = package();
+    desktop["workflow"] = graph.clone();
+    let local = json!({
+        "version":3, "id":"87654321-1234-7890-a123-123456789012", "workflow":graph
+    });
+    for file in [graph, desktop, local] {
+        let first = load(&file).unwrap();
+        let second = load(&file).unwrap();
+        assert_eq!(first.board.links, [(0, 1), (1, 3), (2, 3), (2, 4)]);
+        assert_eq!(
+            first.board.encode().unwrap(),
+            second.board.encode().unwrap()
+        );
+        assert_eq!(first.warnings, second.warnings);
+        let warnings = first.warnings.join("");
+        for category in ["不存在节点", "端口类型不匹配", "单值端口容量", "自连线"]
+        {
+            assert!(warnings.contains(category), "{category}");
+        }
+        assert!(!warnings.contains("missing-do-not-echo"));
+    }
+}
+
+#[test]
+fn rejected_ports_and_longer_cycles_do_not_consume_a_scalar_input() {
+    let graph = json!({
+        "schemaVersion":2, "name":"环与容量",
+        "nodes":[node("a","image-crop"), node("b","image-crop"), node("c","image-crop"),
+                 node("d","image-input"), node("e","image-input")],
+        "edges":[
+            typed_edge("ab", "a", "out:image", "b", "in:image"),
+            typed_edge("bc", "b", "out:image", "c", "in:image"),
+            typed_edge("cycle", "c", "out:image", "a", "in:image"),
+            typed_edge("invalid-output", "e", "out:images", "a", "in:image"),
+            typed_edge("invalid-input", "e", "out:image", "a", "in:images"),
+            typed_edge("winner", "d", "out:image", "a", "in:image"),
+            typed_edge("full", "e", "out:image", "a", "in:image")
+        ]
+    });
+    let result = load(&graph).unwrap();
+    assert_eq!(result.board.links, [(0, 1), (1, 2), (3, 0)]);
+    let warnings = result.warnings.join("");
+    assert!(warnings.contains("1 条会形成循环"));
+    assert!(warnings.contains("2 条端口类型不匹配"));
+    assert!(warnings.contains("1 条超出单值端口容量"));
+    assert!(!warnings.contains("旧单图连线"));
+}
+
+#[test]
+fn mixed_media_fan_in_and_per_port_limits_survive_native_pair_collapsing() {
+    let graph = json!({
+        "schemaVersion":2, "name":"多种输入",
+        "nodes":[node("router","router"), node("pic","image-input"), node("clip","video-input"),
+                 node("music","audio-input"), node("job","video-generate"), node("end","output")],
+        "edges":[
+            typed_edge("pic", "pic", "out:image", "job", "in:images"),
+            typed_edge("video", "clip", "out:video", "job", "in:videos"),
+            typed_edge("sound", "music", "out:audio", "job", "in:audios"),
+            typed_edge("sound2", "router", "out:audio", "job", "in:audios"),
+            typed_edge("image-end", "router", "out:image", "end", "in:image"),
+            typed_edge("audio-end", "router", "out:audio", "end", "in:audio"),
+            typed_edge("overflow", "music", "out:audio", "end", "in:audio"),
+            typed_edge("video-end", "job", "out:video", "end", "in:video")
+        ]
+    });
+    let result = load(&graph).unwrap();
+    assert_eq!(
+        result.board.links,
+        [(1, 4), (2, 4), (3, 4), (0, 4), (0, 5), (4, 5)]
+    );
+    let warnings = result.warnings.join("");
+    assert!(warnings.contains("1 条超出单值端口容量"));
+    assert!(warnings.contains("1 条自连线或方向相同的重复连线"));
+    assert!(!warnings.contains("端口类型不匹配"));
+}
+
+#[test]
+fn structural_and_specialized_handles_follow_the_original_registry() {
+    let graph = json!({
+        "schemaVersion":2, "name":"特殊端口",
+        "nodes":[node("grid","image-grid-split"), node("pic","image-input"),
+                 node("tile","image-tile"), node("gallery","gallery"), node("note","note"),
+                 node("script","drama-script"), node("shot","drama-shot")],
+        "edges":[
+            typed_edge("tiles", "grid", "out:images", "tile", "in:image"),
+            typed_edge("another", "pic", "out:image", "tile", "in:image"),
+            typed_edge("wrong", "pic", "out:image", "gallery", "in:image"),
+            typed_edge("correct", "tile", "out:image", "gallery", "in:images"),
+            edge("note", "note", "shot"),
+            edge("script", "script", "shot"),
+            typed_edge("frame", "gallery", "out:image", "shot", "in:images"),
+            typed_edge("reverse", "shot", "in:images", "grid", "out:image")
+        ]
+    });
+    let result = load(&graph).unwrap();
+    assert_eq!(result.board.links, [(0, 2), (1, 2), (2, 3), (5, 6), (3, 6)]);
+    assert!(result.board.nodes.iter().all(|n| !n.disabled));
+    let warnings = result.warnings.join("");
+    assert!(warnings.contains("3 条端口类型不匹配"));
+    assert!(!warnings.contains("旧单图连线"));
+}
+
+#[test]
+fn maximum_depth_and_edge_count_keep_graph_search_iterative_and_warnings_bounded() {
+    let mut nodes = Vec::with_capacity(5_000);
+    let mut edges = Vec::with_capacity(20_000);
+    for i in 0..5_000 {
+        let id = i.to_string();
+        nodes.push(node(&id, "text-generate"));
+        if i > 0 {
+            edges.push(edge(&id, &(i - 1).to_string(), &id));
+        }
+    }
+    edges.push(edge("closing", "4999", "0"));
+    for i in 5_000..20_000 {
+        edges.push(edge(&i.to_string(), "0", "1"));
+    }
+    let graph = json!({"schemaVersion":2, "name":"长链", "nodes":nodes, "edges":edges});
+    let result = load(&graph).unwrap();
+    assert_eq!(result.board.links.len(), 4_999);
+    assert_eq!(result.board.links.last(), Some(&(4_998, 4_999)));
+    let warnings = result.warnings.join("");
+    assert!(warnings.contains("1 条会形成循环"));
+    assert!(warnings.contains("15000 条自连线或方向相同的重复连线"));
+    assert!(warnings.len() < 1024);
 }
 
 #[test]
@@ -573,7 +794,9 @@ fn invalid_geometry_references_and_ambiguous_ids_fail_the_whole_import() {
         ("/nodes/0/width", json!(-1)),
         ("/nodes/0/id", json!("b")),
         ("/nodes/0/data/prompt", json!("bad\0prompt")),
-        ("/edges/0/source", json!("unknown")),
+        ("/edges/0/source", json!("")),
+        ("/edges/0/target", json!("x".repeat(257))),
+        ("/edges/0/sourceHandle", json!("bad\0port")),
         ("/edges/0/targetHandle", json!("")),
     ] {
         let mut graph = workflow();

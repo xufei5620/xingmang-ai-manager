@@ -17,6 +17,7 @@ members = [
     "crates/legacy-import",
     "crates/media",
     "crates/storage",
+    "crates/volume",
     "crates/tool-planner",
     "tools/parity",
     "tools/cli-trial",
@@ -44,6 +45,7 @@ xingmang-flow = { path = "crates/flow" }
 xingmang-legacy-import = { path = "crates/legacy-import" }
 xingmang-media = { path = "crates/media" }
 xingmang-storage = { path = "crates/storage" }
+xingmang-volume = { path = "crates/volume" }
 xingmang-tool-planner = { path = "crates/tool-planner" }
 gpui = "=0.3.0"
 gpui-kit = { version = "=1.0.0", default-features = false, features = ["gpui-pre", "component", "assets", "x11"] }

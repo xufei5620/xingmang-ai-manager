@@ -15,11 +15,16 @@ use zeroize::Zeroizing;
 
 mod actions;
 mod billing;
+pub(super) use billing::{Action as BillingAction, wallet};
 mod document;
 mod jobs;
+mod keys;
+pub(super) use keys::Action as KeysAction;
+mod personal;
 #[cfg(feature = "ui-tests")]
 pub(super) mod probe;
 mod receipt;
+pub(in crate::desk) mod recovery;
 mod view;
 use jobs::Job;
 
@@ -27,9 +32,12 @@ use jobs::Job;
 pub(super) enum Screen {
     Login,
     Register,
+    Recovery,
     Factor,
     Profile,
+    Personal,
     Billing,
+    Keys,
     Legal(Legal),
 }
 
@@ -39,6 +47,8 @@ pub(super) enum Do {
     Register,
     OpenLogin,
     OpenRegister,
+    Recovery(recovery::Action),
+    Personal(personal::Action),
     SendCode,
     ReloadPolicy,
     Agree,
@@ -53,6 +63,7 @@ pub(super) enum Do {
     Refresh,
     RetryDoc,
     Billing(billing::Action),
+    Keys(keys::Action),
     CopyRequest,
 }
 
@@ -165,6 +176,8 @@ pub(super) struct Panel {
     expiry_timer: Option<Task<()>>,
     realm: Realm,
     fields: Fields,
+    recovery: recovery::State,
+    personal: personal::State,
     pub(super) agreed: bool,
     pub(super) ask: bool,
     consent: Option<Ticket>,
@@ -181,12 +194,16 @@ pub(super) struct Panel {
     flow: LoginFlow,
     signup: RegistrationFlow,
     session: Option<Session>,
+    // This marker only identifies a workbench login. It never grants
+    // permission to use a credential, and survives a profile refresh.
+    identity: Option<(xingmang_account_service::ProfileWatch, Arc<()>)>,
     step: Option<SecondStep>,
     login_rev: u64,
     email_rev: u64,
     generation: u64,
     profile_stamp: Arc<()>,
     billing: billing::Billing,
+    keys: keys::State,
 }
 
 impl Panel {
@@ -213,6 +230,8 @@ impl Panel {
             client,
             online,
             fields: Fields::new(w, cx),
+            recovery: recovery::State::new(w, cx),
+            personal: personal::State::default(),
             page: Screen::Login,
             previous: Screen::Login,
             agreed: false,
@@ -231,12 +250,14 @@ impl Panel {
             flow: LoginFlow::new(package, Storage::SessionOnly),
             signup: RegistrationFlow::new(package),
             session: None,
+            identity: None,
             step: None,
             login_rev: 0,
             email_rev: 0,
             generation: 0,
             profile_stamp: Arc::new(()),
             billing: billing::Billing::default(),
+            keys: keys::State::default(),
         }
     }
 
@@ -252,6 +273,9 @@ impl Panel {
     }
     pub(super) fn composing(&self, cx: &App) -> bool {
         self.billing.composing(cx)
+            || self.keys.composing(cx)
+            || self.personal.composing(cx)
+            || (self.page == Screen::Recovery && self.recovery.composing(cx))
             || (self.editable()
                 && self
                     .fields
@@ -261,6 +285,9 @@ impl Panel {
     }
     pub(super) fn editing(&self, w: &Window, cx: &App) -> bool {
         self.billing.editing(w, cx)
+            || self.keys.editing(w, cx)
+            || self.personal.editing(w, cx)
+            || (self.page == Screen::Recovery && self.recovery.editing(w, cx))
             || (self.editable()
                 && self
                     .fields
@@ -295,6 +322,34 @@ impl Panel {
         self.client.clone()
     }
 
+    pub(super) fn set_idle_line(&mut self, line: xingmang_route_policy::Line) -> bool {
+        if self.busy
+            || self.session.is_some()
+            || self.step.is_some()
+            || self.page != Screen::Login
+            || self.ask
+            || self.closing
+        {
+            return false;
+        }
+        #[cfg(all(feature = "online-account", not(any(feature = "ui-tests", test))))]
+        {
+            self.client = Client::connected(self.realm, line);
+        }
+        #[cfg(not(all(feature = "online-account", not(any(feature = "ui-tests", test)))))]
+        {
+            self.client = Client::sample_on_line(self.realm, line);
+        }
+        true
+    }
+
+    pub(super) fn chat_service(&self) -> Option<xingmang_account_service::chat::Chat> {
+        if !self.connected() || self.closing || self.busy {
+            return None;
+        }
+        self.session.as_ref()?.chat().ok()
+    }
+
     pub(super) fn connected(&self) -> bool {
         self.online
     }
@@ -316,15 +371,54 @@ impl Panel {
         Secret::new(self.field(&self.fields.password, "sample-only", cx))
     }
 
+    fn clear_document(&mut self) {
+        self.previous = Screen::Login;
+        self.document.clear();
+        self.doc_page = 0;
+    }
+
+    fn check_document_session(
+        &mut self,
+        w: &mut Window,
+        cx: &mut Context<Desk>,
+    ) -> Result<(), Failure> {
+        if self.previous == Screen::Profile && self.profile().is_none() {
+            // A document can finish after expiry, before the timer wakes up.
+            self.session = None;
+            self.flow.sign_out();
+            self.reset_form(Screen::Login, w, cx);
+            return Err(Failure::SessionLost);
+        }
+        Ok(())
+    }
+
+    fn close_document(&mut self, leaving: bool, w: &mut Window, cx: &mut Context<Desk>) {
+        if let Err(error) = self.check_document_session(w, cx) {
+            self.notice = Some(error.message());
+        } else if let Some(page) = document::return_page(self.previous, leaving) {
+            self.page = page;
+            self.clear_document();
+            self.notice = None;
+        } else {
+            // Leaving an anonymous form must also discard its input undo buffers.
+            self.reset_form(Screen::Login, w, cx);
+        }
+    }
+
     fn reset_form(&mut self, page: Screen, w: &mut Window, cx: &mut Context<Desk>) {
         // New input entities also discard their undo buffers. A set_value("")
         // alone must not leave a previous user's secret recoverable via Undo.
         self.fields = Fields::new(w, cx);
+        self.recovery = recovery::State::new(w, cx);
+        self.personal.exit();
+        self.mail.restart_recovery();
         self.page = page;
         self.generation = self.generation.wrapping_add(1);
         self.profile_stamp = Arc::new(());
         self.expiry_timer = None;
+        self.identity = None;
         self.billing = billing::Billing::default();
+        self.keys = keys::State::default();
         self.step = None;
         self.backup = false;
         self.ask = false;
@@ -332,7 +426,7 @@ impl Panel {
         self.consent = None;
         self.notice = None;
         self.policy = None;
-        self.document.clear();
+        self.clear_document();
         self.spelling = SpellingCheck::default();
         self.flow.cancel();
         self.signup = RegistrationFlow::new(Package::Bound(self.realm));
@@ -349,10 +443,23 @@ impl Panel {
 }
 
 impl Desk {
+    pub(crate) fn canvas_session(
+        &self,
+    ) -> Option<(xingmang_account_core::AccountId, std::sync::Weak<()>)> {
+        if !self.account.connected() || self.account.closing {
+            return None;
+        }
+        let (watch, marker) = self.account.identity.as_ref()?;
+        Some((watch.current()?, Arc::downgrade(marker)))
+    }
+
     pub(super) fn account_close(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.account.busy {
             self.notice = Some("账号操作完成后再关闭工作台");
             cx.notify();
+            return false;
+        }
+        if self.account.guard_recovery_exit(cx) || self.account.guard_personal_exit(cx) {
             return false;
         }
         if self.account.session.is_some() && self.account.online {
@@ -369,13 +476,28 @@ impl Desk {
             cx.notify();
             return false;
         }
-        if self.account.page == Screen::Billing {
-            self.account.billing.exit();
-            self.account.page = Screen::Profile;
-            self.account.notice = None;
+        if self.account.guard_recovery_exit(cx) || self.account.guard_personal_exit(cx) {
+            return false;
         }
-        if self.account.page != Screen::Profile {
-            self.account.reset_form(Screen::Login, w, cx);
+        match self.account.page {
+            Screen::Legal(_) => self.account.close_document(true, w, cx),
+            Screen::Personal => {
+                self.account.personal.exit();
+                self.account.page = Screen::Profile;
+                self.account.notice = None;
+            }
+            Screen::Keys => {
+                self.account.keys.exit();
+                self.account.page = Screen::Profile;
+                self.account.notice = None;
+            }
+            Screen::Billing => {
+                self.account.billing.exit();
+                self.account.page = Screen::Profile;
+                self.account.notice = None;
+            }
+            Screen::Profile => {}
+            _ => self.account.reset_form(Screen::Login, w, cx),
         }
         true
     }
@@ -384,6 +506,9 @@ impl Desk {
         let do_it = match self.account.page {
             Screen::Legal(_) => Do::Return,
             Screen::Billing => Do::Billing(billing::Action::Back),
+            Screen::Keys => Do::Keys(keys::Action::Back),
+            Screen::Personal => Do::Personal(personal::Action::Back),
+            Screen::Recovery => Do::Recovery(recovery::Action::Back),
             _ if self.account.ask => Do::Decline,
             Screen::Register | Screen::Factor => Do::OpenLogin,
             _ => return false,

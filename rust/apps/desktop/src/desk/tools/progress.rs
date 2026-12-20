@@ -1,14 +1,7 @@
+use super::theme::{StepState, Tone, ToolsTheme};
 use super::*;
-const ROLLBACK_WARNING: u32 = 0xffaaa0;
+const ROLLBACK_WARNING: Tone = Tone::Bad;
 const MIB: f64 = 1024.0 * 1024.0;
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum StepState {
-    Done,
-    Active,
-    Pending,
-    Cancelling,
-    Reverting,
-}
 #[derive(Clone, Copy, Debug)]
 struct Transfer {
     done: u64,
@@ -21,7 +14,7 @@ struct Model {
     transfer: Option<Transfer>,
     source: Option<&'static str>,
     note: &'static str,
-    tone: u32,
+    tone: Tone,
 }
 
 fn step_index(stage: Stage) -> Option<usize> {
@@ -75,30 +68,30 @@ fn build_model(stage: Stage, local: bool, total: Option<u64>, cancelling: bool) 
     };
     let (note, tone) = match stage {
         Stage::Reverting => ("这次安装没有完成，正在恢复之前的版本。", ROLLBACK_WARNING),
-        _ if cancelling => ("当前步骤结束后将停止安装。", GOLD),
+        _ if cancelling => ("当前步骤结束后将停止安装。", Tone::Warn),
         Stage::Preparing | Stage::NodeRuntime | Stage::NpmReference => {
-            ("正在核对运行环境和依赖。", GREY)
+            ("正在核对运行环境和依赖。", Tone::Neutral)
         }
-        Stage::NpmResolve(_) => ("正在从选定的来源获取依赖。", GREY),
+        Stage::NpmResolve(_) => ("正在从选定的来源获取依赖。", Tone::Neutral),
         Stage::Copying(_) | Stage::Downloading(_, _) => match transfer {
-            Some(t) if t.done >= t.total => ("安装包已就绪，接下来会校验文件。", BLUE),
+            Some(t) if t.done >= t.total => ("安装包已就绪，接下来会校验文件。", Tone::Info),
             Some(_) => (
                 if local {
                     "文件读完后会自动校验。"
                 } else {
                     "下载完成后会自动校验文件。"
                 },
-                GREY,
+                Tone::Neutral,
             ),
-            None => ("正在获取安装文件。", GREY),
+            None => ("正在获取安装文件。", Tone::Neutral),
         },
         Stage::NpmVerify
         | Stage::NpmOffline
         | Stage::NpmStage
         | Stage::Extracting
-        | Stage::Checking => ("正在校验文件和依赖。", GREY),
-        Stage::Activating => ("校验通过，正在切换到新版本。", BLUE),
-        Stage::Testing => ("正在启动工具，核对安装后的版本。", BLUE),
+        | Stage::Checking => ("正在校验文件和依赖。", Tone::Neutral),
+        Stage::Activating => ("校验通过，正在切换到新版本。", Tone::Info),
+        Stage::Testing => ("正在启动工具，核对安装后的版本。", Tone::Info),
     };
     let labels = [
         "准备",
@@ -123,94 +116,48 @@ fn format_mib(t: Transfer) -> String {
         t.total as f64 / MIB
     )
 }
-fn tint(hex: u32, a: f32) -> Rgba {
-    let mut c = rgb(hex);
-    c.a = a;
-    c
-}
 
-fn step_cell(label: &'static str, state: StepState) -> Div {
-    let (bar, text) = match state {
-        StepState::Done => (rgb(MINT), rgb(MINT)),
-        StepState::Active => (rgb(BLUE), rgb(TEXT)),
-        StepState::Pending => (tint(GREY, 0.24), rgb(GREY)),
-        StepState::Cancelling => (rgb(GOLD), rgb(GOLD)),
-        StepState::Reverting => (tint(ROLLBACK_WARNING, 0.65), rgb(ROLLBACK_WARNING)),
-    };
-    let mut cap = small(label).text_size(px(12.)).text_color(text);
-    if matches!(
-        state,
-        StepState::Active | StepState::Cancelling | StepState::Reverting
-    ) {
-        cap = cap.font_weight(FontWeight::SEMIBOLD);
-    }
-    stack()
-        .flex_1()
-        .min_w(px(0.))
-        .gap(px(4.))
-        .child(div().w_full().h(px(4.)).rounded_full().bg(bar))
-        .child(cap)
-}
-
-pub(super) fn render(stage: Stage, local: bool, total: Option<u64>, cancelling: bool) -> Div {
+pub(super) fn render(
+    stage: Stage,
+    local: bool,
+    total: Option<u64>,
+    cancelling: bool,
+    theme: ToolsTheme,
+) -> Div {
     let m = build_model(stage, local, total, cancelling);
-    let steps = row().w_full().gap(px(4.)).children(
-        m.labels
-            .into_iter()
-            .zip(m.states)
-            .map(|(l, s)| step_cell(l, s)),
-    );
-    let mut root = stack()
-        .w_full()
-        .gap(px(8.))
-        .p(px(8.))
-        .rounded(px(8.))
-        .bg(tint(TEXT, 0.04))
-        .border_1()
-        .border_color(tint(SUBTLE, 0.4))
-        .child(steps);
+    let steps = theme.step_bar(m.labels.into_iter().zip(m.states));
+    let mut root = theme.subcard().child(steps);
     if let Some(t) = m.transfer {
-        let fill = rgb(if cancelling { GOLD } else { BLUE });
-        let mut meta = row()
-            .w_full()
-            .items_center()
+        let tone = if cancelling { Tone::Warn } else { Tone::Info };
+        let meta = ToolsTheme::wrap_row(8.)
             .justify_between()
-            .gap(px(8.))
-            .flex_wrap();
-        if let Some(src) = m.source {
-            meta = meta.child(small(src).text_size(px(12.)).text_color(rgb(GREY)));
-        }
-        meta = meta.child(
-            small(format_mib(t))
-                .text_size(px(13.))
-                .text_color(rgb(TEXT))
-                .font_weight(FontWeight::MEDIUM)
-                .whitespace_nowrap(),
-        );
-        let bar = div()
-            .w_full()
-            .h(px(6.))
-            .rounded_full()
-            .overflow_hidden()
-            .bg(tint(GREY, 0.24))
-            .child(div().h_full().w(relative(t.ratio)).rounded_full().bg(fill));
-        root = root.child(meta).child(bar);
+            .when_some(m.source, |d, source| d.child(theme.note(source)))
+            .child(
+                theme
+                    .detail_text(format_mib(t))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(theme.text)),
+            );
+        root = root.child(meta).child(theme.progress_bar(t.ratio, tone));
     }
-    let mut foot = row()
-        .w_full()
-        .items_center()
+    let foot = ToolsTheme::wrap_row(8.)
         .justify_between()
-        .gap(px(8.))
-        .flex_wrap();
-    if let (None, Some(src)) = (m.transfer, m.source) {
-        foot = foot.child(small(src).text_size(px(12.)).text_color(rgb(TEXT)));
-    }
-    root.child(foot.child(small(m.note).text_size(px(12.)).text_color(rgb(m.tone))))
+        .when(m.transfer.is_none(), |d| {
+            d.when_some(m.source, |r, source| {
+                r.child(theme.detail_text(source).font_weight(FontWeight::MEDIUM))
+            })
+        })
+        .child(
+            theme
+                .note(m.note)
+                .text_color(rgb(theme.tone_colors(m.tone).0)),
+        );
+    root.child(foot)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{GOLD, ROLLBACK_WARNING, Stage, StepState, build_model, format_mib, step_index};
+    use super::{ROLLBACK_WARNING, Stage, StepState, Tone, build_model, format_mib, step_index};
     const MIB: u64 = 1024 * 1024;
     #[test]
     fn stage_order_and_mode_labels() {
@@ -277,7 +224,7 @@ mod tests {
         assert!(
             !m.states.contains(&StepState::Done)
                 && m.states[3] == StepState::Cancelling
-                && m.tone == GOLD
+                && m.tone == Tone::Warn
         );
         assert!(
             !c.states.contains(&StepState::Done)

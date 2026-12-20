@@ -6,6 +6,7 @@
 //! comparison and rename. A journal reconciles interrupted replacements on
 //! reopen. The operating system still exposes each individual rename.
 
+pub mod backups;
 pub mod preferences;
 mod recovery;
 pub mod standing_io;
@@ -123,6 +124,12 @@ struct Version {
 pub struct Snapshot {
     owner: ConfigStore,
     files: [Option<Version>; COUNT],
+}
+
+enum SnapshotMode {
+    Current,
+    Previous,
+    Both,
 }
 
 type FilePin = (Identity, Zeroizing<[u8; 32]>);
@@ -271,19 +278,26 @@ pub(super) fn directory(path: &Path, create: bool) -> Result<bool> {
 }
 
 fn read(path: &Path) -> Result<Option<Version>> {
+    let value = read_version(path, LIMIT)?;
+    if let Some(version) = &value {
+        std::str::from_utf8(&version.data).map_err(|_| "试用配置文件必须使用 UTF-8 编码。")?;
+    }
+    Ok(value)
+}
+
+fn read_version(path: &Path, limit: usize) -> Result<Option<Version>> {
     local::parent(path).map_err(storage)?;
     if !local::exists(path).map_err(storage)? {
         return Ok(None);
     }
     let file = local::open(path, false).map_err(storage)?;
     let id = local::identity(&file).map_err(storage)?;
-    let data = Zeroizing::new(match local::contents(&file, LIMIT) {
+    let data = Zeroizing::new(match local::contents(&file, limit) {
         Ok(bytes) => bytes,
         // Empty is a valid UTF-8 file and differs from an absent file.
         Err(StorageError::Empty) => Vec::new(),
         Err(e) => return Err(storage(e)),
     });
-    std::str::from_utf8(&data).map_err(|_| "试用配置文件必须使用 UTF-8 编码。")?;
     if id != local::identity(&local::open(path, false).map_err(storage)?).map_err(storage)? {
         return Err(CONFLICT);
     }
@@ -506,12 +520,11 @@ impl ConfigStore {
     }
 
     pub fn snapshot(&self) -> Result<Snapshot> {
-        let mut snapshot = Snapshot {
-            owner: self.clone(),
-            files: std::array::from_fn(|_| None),
-        };
         if !self.prepare_folders(false)? {
-            return Ok(snapshot);
+            return Ok(Snapshot {
+                owner: self.clone(),
+                files: std::array::from_fn(|_| None),
+            });
         }
         let previous = self.folder().join(HISTORY);
         let history = directory(&previous, false)?;
@@ -524,15 +537,12 @@ impl ConfigStore {
         if history {
             recovery::recover(self, guard.as_ref())?;
         }
-        for (index, path) in self
-            .available_paths(history, false)?
-            .into_iter()
-            .enumerate()
-        {
-            if let Some(path) = path {
-                snapshot.files[index] = read(&path)?;
-            }
-        }
+        let mode = if history {
+            SnapshotMode::Both
+        } else {
+            SnapshotMode::Current
+        };
+        let snapshot = self.read_snapshot(mode)?;
         if let Some(guard) = guard {
             guard.check()?;
         } else if directory(&previous, false)? && local::exists(&lock).map_err(storage)? {
@@ -540,6 +550,26 @@ impl ConfigStore {
             return Err(CONFLICT);
         } else if snapshot.has_backup() {
             return Err(BAD_BACKUP);
+        }
+        Ok(snapshot)
+    }
+
+    // The backup browser uses this same validator under the existing lock.
+    // Reading a list must never reconcile an interrupted transaction.
+    fn read_snapshot(&self, mode: SnapshotMode) -> Result<Snapshot> {
+        let mut snapshot = Snapshot {
+            owner: self.clone(),
+            files: std::array::from_fn(|_| None),
+        };
+        let history = !matches!(mode, SnapshotMode::Current);
+        let mut paths = self.available_paths(history, false)?;
+        if matches!(mode, SnapshotMode::Previous) {
+            paths[MAIN..].fill(None);
+        }
+        for (index, path) in paths.into_iter().enumerate() {
+            if let Some(path) = path {
+                snapshot.files[index] = read(&path)?;
+            }
         }
         let backup = snapshot.group(OLD_MAIN);
         if !self.terminal {
@@ -651,7 +681,7 @@ impl ConfigStore {
         &self,
         expected: &Snapshot,
         next: Contents<'_>,
-        mut before_write: impl FnMut(usize) -> Result<()>,
+        before_write: impl FnMut(usize) -> Result<()>,
     ) -> Result<()> {
         if next.iter().flatten().any(|value| value.len() > LIMIT) {
             return Err(SIZE);
@@ -668,6 +698,20 @@ impl ConfigStore {
         directory(&previous, true)?;
         let guard = Guard::acquire(previous.join(LOCK), true)?.ok_or(BUSY)?;
         recovery::recover(self, Some(&guard))?;
+        self.transact_locked(&guard, expected, next, before_write, || Ok(()))
+    }
+
+    // An immutable manual backup can be checked under the *same* lock as the
+    // pre-restore snapshot and the final readback, without a second writer.
+    fn transact_locked(
+        &self,
+        guard: &Guard,
+        expected: &Snapshot,
+        next: Contents<'_>,
+        mut before_write: impl FnMut(usize) -> Result<()>,
+        before_finish: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let current = expected.group(MAIN);
         let record = manifest(self.kind, current);
         let mut target = [None; COUNT];
         target[..MANIFEST].copy_from_slice(&current);
@@ -687,7 +731,7 @@ impl ConfigStore {
         for change in &changes {
             verify(&change.path, change.from)?;
         }
-        let journal = recovery::begin(self, &guard, &changes)?;
+        let journal = recovery::begin(self, guard, &changes)?;
         let result = (|| {
             for change in &mut changes {
                 if change.from != change.to {
@@ -697,6 +741,7 @@ impl ConfigStore {
                     change.applied = true;
                 }
             }
+            before_finish()?;
             guard.check()?;
             for change in &changes {
                 verify(&change.path, change.to)?;
@@ -722,11 +767,11 @@ impl ConfigStore {
                 }
             }
             drop(changes);
-            journal.finish(&guard)?;
+            journal.finish(guard)?;
             return Err(error);
         }
         drop(changes);
-        journal.finish(&guard)
+        journal.finish(guard)
     }
 }
 

@@ -133,6 +133,10 @@ impl Exchange for Script {
                 panic!("tool requests require an explicit install or configuration")
             }
             Call::Report(..) => panic!("a dashboard request must be explicitly initiated"),
+            Call::GroupModels(..) => panic!("chat models require an explicit chat action"),
+            Call::Keys(..) => panic!("key management requires an explicit user action"),
+            Call::Personal(..) => panic!("personal changes require an explicit user action"),
+            Call::Recovery(_) => panic!("recovery must be explicitly initiated"),
             Call::Status => {
                 assert_eq!(path, "/api/status");
                 Status
@@ -462,12 +466,17 @@ fn only_transient_refresh_failures_leave_the_session_usable() {
             ],
             |client| {
                 let mut session = signed_in(&client);
+                let observer = session.watch_profile().unwrap();
                 assert_eq!(session.refresh_profile(), Err(Failure::Timeout));
+                assert_eq!(observer.current(), Some(session.profile().account));
                 assert!(!session.expired());
                 assert_eq!(session.profile().name, "checked");
                 session.refresh_profile().unwrap();
                 assert_eq!(session.profile().name, "updated");
+                assert_eq!(observer.current(), Some(session.profile().account));
                 assert_eq!(session.refresh_profile(), Err(expected));
+                assert_eq!(observer.current(), None);
+                assert!(session.watch_profile().is_none());
                 assert_eq!(session.profile().name, "updated");
                 assert!(session.expired());
                 assert_eq!(session.refresh_profile(), Err(Failure::SessionLost));

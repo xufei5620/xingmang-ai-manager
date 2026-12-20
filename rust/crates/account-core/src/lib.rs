@@ -2,6 +2,7 @@
 //! The host owns credentials, network requests and persistence.
 #![forbid(unsafe_code)]
 
+pub mod chat_models;
 mod codes;
 mod failure;
 mod input;

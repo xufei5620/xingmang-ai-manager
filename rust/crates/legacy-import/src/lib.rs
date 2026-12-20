@@ -1,12 +1,13 @@
 //! Read-only import of graph and text from earlier desktop canvas files.
 //! The caller selects and reads the file. Nothing here resolves a URI,
 //! starts a workflow, follows a path, or writes a project.
+mod edges;
 mod format;
 mod groups;
 mod pictures;
 
-use format::{OldNode, valid_id, valid_string};
-use std::collections::{HashMap, HashSet};
+use format::{OldNode, valid_string};
+use std::collections::HashMap;
 use std::fmt;
 use xingmang_canvas_core::{Board, DocumentError, Kind, MAX_NAME_BYTES, MAX_TEXT_BYTES, Node};
 
@@ -44,7 +45,6 @@ pub fn import(bytes: &[u8]) -> Result<Imported, ImportError> {
     let mut board = Board::blank();
     let mut groups = 0;
     let mut unsupported = 0;
-    let mut unknown = HashSet::new();
     let mut transforms = 0;
     for (index, old) in graph.nodes.iter().enumerate() {
         // Old saves omit dimensions for cards that were never resized.
@@ -69,25 +69,6 @@ pub fn import(bytes: &[u8]) -> Result<Imported, ImportError> {
             }
             other => {
                 unsupported += 1;
-                // The old registry knows these tools even though the native
-                // editor can only show their text. Keep their links and flags.
-                if !matches!(
-                    other,
-                    "video-input"
-                        | "audio-input"
-                        | "video-generate"
-                        | "video"
-                        | "router"
-                        | "drama-bible"
-                        | "drama-script"
-                        | "drama-parse"
-                        | "drama-character"
-                        | "drama-scene"
-                        | "drama-prop"
-                        | "drama-shot"
-                ) {
-                    unknown.insert(index);
-                }
                 (Kind::Prompt, other, 224., 148.)
             }
         };
@@ -128,35 +109,7 @@ pub fn import(bytes: &[u8]) -> Result<Imported, ImportError> {
     }
     let shifted = groups::restore(&mut board.nodes, &graph.nodes, &indices)?;
 
-    let mut edge_ids = HashSet::with_capacity(graph.edges.len());
-    let mut pairs = HashSet::with_capacity(graph.edges.len());
-    let mut skipped = 0;
-    let mut disconnected = 0;
-    for edge in &graph.edges {
-        if !valid_id(&edge.id)
-            || !edge_ids.insert(&edge.id)
-            || !valid_id(&edge.source_handle)
-            || !valid_id(&edge.target_handle)
-        {
-            return Err(ImportError("旧画布的连线标识重复或端口无效"));
-        }
-        let (Some(&from), Some(&to)) = (
-            indices.get(edge.source.as_str()),
-            indices.get(edge.target.as_str()),
-        ) else {
-            return Err(ImportError("旧画布的连线指向不存在的节点"));
-        };
-        if board.nodes[from].group_id.is_some() || board.nodes[to].group_id.is_some() {
-            return Err(ImportError("旧画布的分组标题没有端口，不能直接连接"));
-        }
-        if unknown.contains(&from) || unknown.contains(&to) {
-            disconnected += 1;
-        } else if from == to || !pairs.insert((from, to)) {
-            skipped += 1;
-        } else {
-            board.links.push((from, to));
-        }
-    }
+    let edge_report = edges::restore(&graph, &indices, &mut board.links)?;
     board.selection = graph.nodes.iter().position(|n| n.kind != "group");
     board.fit();
 
@@ -184,7 +137,7 @@ pub fn import(bytes: &[u8]) -> Result<Imported, ImportError> {
     // Keep only each node's own flags so unlocking a group can release children.
     for (index, (node, old)) in board.nodes.iter_mut().zip(&graph.nodes).enumerate() {
         node.locked = old.locked;
-        node.disabled = old.disabled || unknown.contains(&index);
+        node.disabled = old.disabled || edge_report.unknown.contains(&index);
     }
     if transforms > 0 {
         warnings.push(format!(
@@ -216,15 +169,7 @@ pub fn import(bytes: &[u8]) -> Result<Imported, ImportError> {
             "{unsupported} 个暂不支持的节点已转成文字占位，专用设置未保留。"
         ));
     }
-    if !unknown.is_empty() {
-        warnings.push(format!("已禁用 {} 个未知类型的占位节点。", unknown.len()));
-    }
-    if disconnected > 0 {
-        warnings.push(format!("已略过未知节点关联的 {disconnected} 条连线。"));
-    }
-    if skipped > 0 {
-        warnings.push(format!("已略过 {skipped} 条自连线或方向相同的重复连线。"));
-    }
+    edge_report.append_warnings(&mut warnings);
     // A valid graph and 20 MiB of originals may together exceed the native
     // 32 MiB document budget after Base64 encoding. Fail before handing off.
     board.encode().map_err(|error| match error {

@@ -1,10 +1,11 @@
-//! 仅核对固定目录和入口的元数据。结果不代表版本、来源可信度或启动权限。
+//! 仅检查固定目录、入口元数据和与既有 npm 链接相符的包清单。不会启动程序。
+use std::io::Read;
 use std::os::fd::OwnedFd;
 
 use rustix::fs::{self, AtFlags, FileType, Mode, OFlags, Stat};
 use rustix::io::Errno;
 
-use super::{Detection, Evidence, RUNTIMES, Runtime, TOOLS, Tool};
+use super::{Detection, Evidence, InstallHint, InstallSource, RUNTIMES, Runtime, TOOLS, Tool, npm};
 use crate::Platform;
 
 use Evidence::{Found, NotDetected, Unconfirmed};
@@ -117,9 +118,89 @@ fn version(text: &str, count: usize) -> bool {
         })
 }
 
+fn manifest(dir: &OwnedFd, before: &Stat) -> Option<Vec<u8>> {
+    if !FileType::from_raw_mode(before.st_mode).is_file()
+        || before.st_nlink != 1
+        || !(1..=npm::MANIFEST_LIMIT).contains(&(before.st_size as u64))
+    {
+        return None;
+    }
+    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOFOLLOW;
+    let fd = fs::openat(dir, "package.json", flags, Mode::empty()).ok()?;
+    let same = |s: &Stat| {
+        FileType::from_raw_mode(s.st_mode).is_file()
+            && s.st_nlink == 1
+            && s.st_dev == before.st_dev
+            && s.st_ino == before.st_ino
+            && s.st_size == before.st_size
+    };
+    if !same(&fs::fstat(&fd).ok()?) {
+        return None;
+    }
+    let file = std::fs::File::from(fd);
+    let mut bytes = Vec::with_capacity(before.st_size as usize);
+    (&file)
+        .take(npm::MANIFEST_LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() == before.st_size as usize && same(&metadata(dir, "package.json").ok()?))
+        .then_some(bytes)
+}
+
+// Neither the symlink string nor a path read from JSON is passed to the OS.
+// Both must match the same fixed entry below this exact pinned package.
+fn package_link(
+    prefix: &OwnedFd,
+    name: &str,
+    target: &str,
+    managed: bool,
+) -> Option<(Stat, Option<InstallHint>)> {
+    let tool = match name {
+        "claude" => Claude,
+        "codex" => Codex,
+        "grok" => Grok,
+        _ => return None,
+    };
+    let root = format!("lib/node_modules/{}", npm::package(tool)?);
+    let path = target.strip_prefix(&format!("../{root}/"))?;
+    let dir = directory(prefix, &root).ok()?;
+    let (relative, hint) = match metadata(&dir, "package.json") {
+        Ok(meta) => {
+            let entry = npm::parse(tool, &manifest(&dir, &meta)?, managed)?;
+            if entry.relative != path {
+                return None;
+            }
+            (entry.relative, Some(entry.hint))
+        }
+        // Preserve the original file-only evidence for previously recognized
+        // links when there is no manifest. Do not infer a package or version.
+        Err(NotDetected) => match (tool, path) {
+            (Codex, "bin/codex.js") => ("bin/codex.js", None),
+            (Claude, "cli.js") => ("cli.js", None),
+            (Claude, "bin/claude") => ("bin/claude", None),
+            _ => return None,
+        },
+        Err(_) => return None,
+    };
+    let target = match relative.split_once('/') {
+        Some(("bin", leaf)) => metadata(&directory(&dir, "bin").ok()?, leaf).ok()?,
+        Some(_) => return None,
+        None => metadata(&dir, relative).ok()?,
+    };
+    if hint.is_some() && target.st_size <= 0 {
+        return None;
+    }
+    Some((target, hint))
+}
+
 // A single hop can name a versioned sibling or a fixed file under this prefix.
 // Never pass a path containing ".." to the OS, even for an npm-managed link.
-fn linked_command(prefix: &OwnedFd, bin: &OwnedFd, name: &str) -> Option<Stat> {
+fn linked_command(
+    prefix: &OwnedFd,
+    bin: &OwnedFd,
+    name: &str,
+    managed: bool,
+) -> Option<(Stat, Option<InstallHint>)> {
     let mut bytes = [0_u8; 256];
     let count = fs::readlinkat_raw(bin, name, &mut bytes[..]).ok()?;
     if count == bytes.len() {
@@ -128,38 +209,36 @@ fn linked_command(prefix: &OwnedFd, bin: &OwnedFd, name: &str) -> Option<Stat> {
     let target = std::str::from_utf8(&bytes[..count]).ok()?;
     let (folder, leaf) = match (name, target) {
         ("grok", t) if t.strip_prefix("grok-").is_some_and(|v| version(v, 3)) => {
-            return metadata(bin, t).ok();
+            return Some((metadata(bin, t).ok()?, None));
         }
         ("python3", t) if t.strip_prefix("python3.").is_some_and(|v| version(v, 1)) => {
-            return metadata(bin, t).ok();
+            return Some((metadata(bin, t).ok()?, None));
         }
         ("npm", "../lib/node_modules/npm/bin/npm-cli.js") => {
             ("lib/node_modules/npm/bin", "npm-cli.js")
         }
         ("npm", "../share/nodejs/npm/bin/npm-cli.js") => ("share/nodejs/npm/bin", "npm-cli.js"),
-        ("codex", "../lib/node_modules/@openai/codex/bin/codex.js") => {
-            ("lib/node_modules/@openai/codex/bin", "codex.js")
-        }
-        ("claude", "../lib/node_modules/@anthropic-ai/claude-code/cli.js") => {
-            ("lib/node_modules/@anthropic-ai/claude-code", "cli.js")
-        }
-        ("claude", "../lib/node_modules/@anthropic-ai/claude-code/bin/claude") => {
-            ("lib/node_modules/@anthropic-ai/claude-code/bin", "claude")
-        }
-        _ => return None,
+        _ => return package_link(prefix, name, target, managed),
     };
-    metadata(&directory(prefix, folder).ok()?, leaf).ok()
+    Some((metadata(&directory(prefix, folder).ok()?, leaf).ok()?, None))
 }
 
-fn command(prefix: &OwnedFd, bin: &OwnedFd, name: &str) -> Evidence {
-    match metadata(bin, name) {
-        Ok(meta) if FileType::from_raw_mode(meta.st_mode).is_symlink() => {
-            linked_command(prefix, bin, name)
-                .as_ref()
-                .map_or(Unconfirmed, executable)
-        }
-        Ok(meta) => executable(&meta),
-        Err(reason) => reason,
+fn command(
+    prefix: &OwnedFd,
+    bin: &OwnedFd,
+    name: &str,
+    source: InstallSource,
+) -> Result<Option<InstallHint>, Evidence> {
+    let meta = metadata(bin, name)?;
+    let managed = source == InstallSource::ManagedNpm;
+    let (target, hint) = if FileType::from_raw_mode(meta.st_mode).is_symlink() {
+        linked_command(prefix, bin, name, managed).ok_or(Unconfirmed)?
+    } else {
+        (meta, (!managed).then(|| InstallHint::location(source)))
+    };
+    match executable(&target) {
+        Found => Ok(hint),
+        e => Err(e),
     }
 }
 
@@ -195,6 +274,11 @@ fn scan(root: &OwnedFd, platform: Platform, arch: &str, home: Option<&str>) -> D
     }
 
     let mut check = |base: &OwnedFd, path: &str, commands: &[Entry]| {
+        let source = match path {
+            ".local" | ".grok" => InstallSource::NativeDirectory,
+            p if p.ends_with("/Cli/npm") => InstallSource::ManagedNpm,
+            _ => InstallSource::SearchPath,
+        };
         let dirs = directory(base, path).and_then(|prefix| {
             let bin = directory(&prefix, "bin")?;
             Ok((prefix, bin))
@@ -207,10 +291,18 @@ fn scan(root: &OwnedFd, platform: Platform, arch: &str, home: Option<&str>) -> D
             };
             if *slot != Found {
                 let result = match &dirs {
-                    Ok((prefix, bin)) => command(prefix, bin, name),
-                    Err(reason) => *reason,
+                    Ok((prefix, bin)) => command(prefix, bin, name, source),
+                    Err(reason) => Err(*reason),
                 };
-                merge(slot, result);
+                match result {
+                    Ok(hint) => {
+                        *slot = Found;
+                        if let App(tool) = target {
+                            snapshot.tool_hints[tool as usize] = hint;
+                        }
+                    }
+                    Err(reason) => merge(slot, reason),
+                }
             }
         }
     };
@@ -389,6 +481,77 @@ mod tests {
     }
 
     #[test]
+    fn linked_npm_versions_require_a_matching_manifest_and_are_rechecked() {
+        let temp = tempdir().unwrap();
+        let root = temp.path();
+        let prefix = root.join("home/test/.local/share/XingMangAI/Cli/npm");
+        let command = prefix.join("bin/codex");
+        let package = prefix.join("lib/node_modules/@openai/codex");
+        let manifest = package.join("package.json");
+        fixture::create_dir_all(prefix.join("bin")).unwrap();
+        program(&package, "bin/codex.js");
+        symlink("../lib/node_modules/@openai/codex/bin/codex.js", &command).unwrap();
+        let no_version = linux(root);
+        assert_eq!(no_version.tool(Codex), Found);
+        assert!(no_version.tool_hint(Codex).is_none());
+        let valid =
+            br#"{"name":"@openai/codex","version":"0.179.0","bin":{"codex":"bin/codex.js"}}"#;
+        fixture::write(&manifest, valid).unwrap();
+        let snapshot = linux(root);
+        let hint = snapshot.tool_hint(Codex).unwrap();
+        assert_eq!(hint.source(), InstallSource::ManagedNpm);
+        assert_eq!(hint.version(), Some("0.179.0"));
+        fixture::write(
+            &manifest,
+            br#"{"name":"@openai/codex","bin":"../other.js"}"#,
+        )
+        .unwrap();
+        assert_eq!(linux(root).tool(Codex), Unconfirmed);
+        fixture::write(&manifest, valid).unwrap();
+        fixture::hard_link(&manifest, prefix.join("alias")).unwrap();
+        assert_eq!(linux(root).tool(Codex), Unconfirmed);
+        fixture::remove_file(&manifest).unwrap();
+        symlink(prefix.join("alias"), &manifest).unwrap();
+        assert_eq!(linux(root).tool(Codex), Unconfirmed);
+        fixture::remove_file(command).unwrap();
+        assert_eq!(linux(root).tool(Codex), NotDetected);
+    }
+
+    #[test]
+    fn mac_claude_links_must_name_the_exact_declared_executable() {
+        let temp = tempdir().unwrap();
+        let root = temp.path();
+        let prefix = root.join("Users/test/.npm-global");
+        let package = prefix.join("lib/node_modules/@anthropic-ai/claude-code");
+        fixture::create_dir_all(prefix.join("bin")).unwrap();
+        program(&package, "bin/claude.exe");
+        program(&package, "cli.js");
+        fixture::write(
+            package.join("package.json"),
+            br#"{"name":"@anthropic-ai/claude-code","bin":"./bin/claude.exe","version":"2.1.353"}"#,
+        )
+        .unwrap();
+        let command = prefix.join("bin/claude");
+        let mac = || inspect(root, Platform::Mac, "aarch64", Some("/Users/test"));
+        symlink(
+            "../lib/node_modules/@anthropic-ai/claude-code/cli.js",
+            &command,
+        )
+        .unwrap();
+        assert_eq!(mac().tool(Claude), Unconfirmed);
+        fixture::remove_file(&command).unwrap();
+        symlink(
+            "../lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe",
+            &command,
+        )
+        .unwrap();
+        let result = mac();
+        let hint = result.tool_hint(Claude).unwrap();
+        assert_eq!(hint.source(), InstallSource::Npm);
+        assert_eq!(hint.version(), Some("2.1.353"));
+    }
+
+    #[test]
     fn directory_replacement_cannot_redirect_an_open_probe() {
         let temp = tempdir().unwrap();
         let root = temp.path();
@@ -399,8 +562,11 @@ mod tests {
         fixture::rename(root.join("usr"), root.join("original")).unwrap();
         symlink("other", root.join("usr")).unwrap();
         let bin = directory(&pinned, "bin").unwrap();
-        assert_eq!(command(&pinned, &bin, "git"), Found);
-        assert_eq!(command(&pinned, &bin, "node"), NotDetected);
+        assert!(command(&pinned, &bin, "git", InstallSource::SearchPath).is_ok());
+        assert_eq!(
+            command(&pinned, &bin, "node", InstallSource::SearchPath),
+            Err(NotDetected)
+        );
         assert!(matches!(directory(&base, "usr/bin"), Err(Unconfirmed)));
     }
 

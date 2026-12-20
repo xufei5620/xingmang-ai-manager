@@ -1,6 +1,7 @@
 //! Offline previews and Markdown exports of explicitly selected conversation
 //! backups. The caller supplies bounded bytes and owns all file I/O.
 
+pub mod conversations;
 mod demo;
 mod export;
 mod parser;

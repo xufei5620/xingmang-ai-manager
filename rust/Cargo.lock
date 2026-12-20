@@ -8842,16 +8842,19 @@ name = "xingmang-account-service"
 version = "0.1.0-dev.1"
 dependencies = [
  "base64 0.22.1",
+ "image",
  "reqwest",
  "serde",
  "serde_json",
  "tempfile",
  "time",
+ "tokio",
  "xingmang-account-core",
  "xingmang-billing-core",
  "xingmang-cli-config",
  "xingmang-distribution",
  "xingmang-install-core",
+ "xingmang-media",
  "xingmang-route-policy",
  "zeroize",
 ]
@@ -8879,6 +8882,7 @@ dependencies = [
  "gpui",
  "image",
  "xingmang-canvas-core",
+ "xingmang-media",
 ]
 
 [[package]]
@@ -8923,7 +8927,9 @@ dependencies = [
  "gpui-component",
  "gpui-kit",
  "image",
+ "jiff 0.2.46",
  "png 0.17.16",
+ "serde_json",
  "tempfile",
  "xingmang-account-core",
  "xingmang-account-service",
@@ -8988,6 +8994,7 @@ dependencies = [
  "xingmang-install-core",
  "xingmang-storage",
  "xingmang-tool-planner",
+ "xingmang-volume",
  "zip",
 ]
 
@@ -9035,6 +9042,7 @@ version = "0.1.0-dev.1"
 name = "xingmang-records"
 version = "0.1.0-dev.1"
 dependencies = [
+ "encoding_rs",
  "serde",
  "serde_json",
  "sha2",
@@ -9053,16 +9061,33 @@ dependencies = [
 name = "xingmang-storage"
 version = "0.1.0-dev.1"
 dependencies = [
+ "base64 0.22.1",
  "libc",
+ "serde",
+ "serde_json",
  "sha2",
  "tempfile",
  "winapi-util",
+ "xingmang-account-core",
+ "xingmang-canvas-core",
  "xingmang-media",
+ "xingmang-volume",
  "zeroize",
 ]
 
 [[package]]
 name = "xingmang-tool-planner"
+version = "0.1.0-dev.1"
+dependencies = [
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "xingmang-volume"
 version = "0.1.0-dev.1"
 dependencies = [
  "rustix",

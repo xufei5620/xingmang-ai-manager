@@ -22,6 +22,8 @@ pub(super) enum Job {
     Register(Ticket, NewUser),
     Refresh(Session),
     Logout(Session),
+    Recovery(Box<recovery::Job>),
+    Personal(Box<personal::Job>),
 }
 
 pub(super) enum Completion {
@@ -33,11 +35,19 @@ pub(super) enum Completion {
     Register(Ticket, Result<(String, Secret), Failure>),
     Refresh(Session, Result<(), Failure>),
     Logout(bool),
+    Recovery(Box<recovery::Completion>),
+    Personal(Box<personal::Completion>),
 }
 
 impl Job {
+    fn reads_profile_document(&self, page: Screen, previous: Screen) -> bool {
+        matches!(self, Self::Document(kind) if page == Screen::Legal(*kind) && previous == Screen::Profile)
+    }
+
     fn perform(self, client: &Client) -> Completion {
         match self {
+            Self::Recovery(job) => Completion::Recovery(job.perform(client)),
+            Self::Personal(job) => Completion::Personal(job.perform()),
             Self::Policy(t) => Completion::Policy(t, client.registration_status()),
             Self::Document(kind) => {
                 Completion::Document(kind, client.legal(kind).map(|s| document::pages(&s)))
@@ -75,8 +85,12 @@ impl Desk {
             return;
         }
         self.account.busy = true;
-        self.account.generation = self.account.generation.wrapping_add(1);
-        self.account.profile_stamp = Arc::new(());
+        // Reading public text does not change the login bound to CLI profiles.
+        // Busy serializes account jobs and completion checks the document kind.
+        if !job.reads_profile_document(self.account.page, self.account.previous) {
+            self.account.generation = self.account.generation.wrapping_add(1);
+            self.account.profile_stamp = Arc::new(());
+        }
         let generation = self.account.generation;
         let client = self.account.client.clone();
         cx.notify();
@@ -112,6 +126,7 @@ impl Desk {
         if let Err(e) = self.apply_completion(result, w, cx) {
             self.account.notice = Some(e.message());
         }
+        self.sync_conversation(w, cx);
         self.scrolls[Page::Account as usize].scroll_to_item(0);
         cx.notify();
     }
@@ -125,6 +140,8 @@ impl Desk {
         let a = &mut self.account;
         let now = a.now();
         match result {
+            Completion::Recovery(result) => self.finish_recovery(*result, w, cx)?,
+            Completion::Personal(result) => self.finish_personal(*result, w, cx)?,
             Completion::Policy(t, r) => {
                 a.signup.status_reply(t, r, now)?;
                 match a.signup.status() {
@@ -162,6 +179,7 @@ impl Desk {
                 if a.page != Screen::Legal(kind) {
                     return Err(Failure::Stale);
                 }
+                a.check_document_session(w, cx)?;
                 a.document = r?;
                 if a.document.is_empty() {
                     a.notice = Some("文档暂时没有正文，可以稍后重新读取。");
@@ -290,6 +308,33 @@ impl Desk {
     }
 }
 impl Panel {
+    pub(super) fn accept_recovered(
+        &mut self,
+        session: Session,
+        w: &mut Window,
+        cx: &mut Context<Desk>,
+    ) -> Result<(), Failure> {
+        // A verified recovery never updates the remembered password or login alias.
+        let account = session.profile().account;
+        if self.page != Screen::Recovery
+            || self.session.is_some()
+            || self.realm != Realm::Xingmang
+            || account.realm() != self.realm
+            || session.expired()
+        {
+            return Err(Failure::SessionLost);
+        }
+        self.flow.add_saved(account)?;
+        let LoginAction::CheckSession(ticket, expected) = self.flow.begin_saved(account)? else {
+            return Err(Failure::SessionLost);
+        };
+        if expected != account {
+            self.flow.cancel();
+            return Err(Failure::SessionLost);
+        }
+        self.accept(ticket, session, w, cx)
+    }
+
     fn accept(
         &mut self,
         ticket: Ticket,
@@ -297,11 +342,32 @@ impl Panel {
         w: &mut Window,
         cx: &mut Context<Desk>,
     ) -> Result<(), Failure> {
-        let live = (!session.expired()).then_some(session.profile().account);
+        let live = session.watch_profile().and_then(|watch| watch.current());
         let LoginAction::Authenticated { .. } = self.flow.session_reply(ticket, live)? else {
             return Err(Failure::SessionLost);
         };
+        self.install_personal_session(session, w, cx)
+    }
+
+    // Both a fresh login and credential renewal replace the whole login epoch.
+    // Prior account jobs, canvas bindings and reports must not survive rotation.
+    pub(super) fn install_personal_session(
+        &mut self,
+        session: Session,
+        w: &mut Window,
+        cx: &mut Context<Desk>,
+    ) -> Result<(), Failure> {
+        let Some(watch) = session.watch_profile().filter(|watch| {
+            session.profile().account.realm() == self.realm
+                && watch.current() == Some(session.profile().account)
+        }) else {
+            self.session = None;
+            self.flow.sign_out();
+            self.reset_form(Screen::Login, w, cx);
+            return Err(Failure::SessionLost);
+        };
         self.reset_form(Screen::Profile, w, cx);
+        self.identity = Some((watch, Arc::new(())));
         if let Some(mut remaining) = session.remaining() {
             self.expiry_timer = Some(cx.spawn_in(w, async move |this, cx| {
                 // Recheck wall time on wake from sleep or after clock changes.
@@ -313,6 +379,14 @@ impl Panel {
                     let next = this.update_in(cx, |desk, w, c| {
                         let a = &mut desk.account;
                         if a.busy {
+                            if a.identity
+                                .as_ref()
+                                .is_some_and(|(watch, _)| watch.current().is_none())
+                            {
+                                a.identity = None;
+                                desk.sync_conversation(w, c);
+                                c.notify();
+                            }
                             return Some(Duration::from_secs(1));
                         }
                         let live = a.session.as_ref()?;
@@ -323,6 +397,7 @@ impl Panel {
                         a.flow.sign_out();
                         a.reset_form(Screen::Login, w, c);
                         a.notice = Some(Failure::SessionLost.message());
+                        desk.sync_conversation(w, c);
                         c.notify();
                         None
                     });
@@ -333,5 +408,35 @@ impl Panel {
         }
         self.session = Some(session);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Job, Legal, Screen};
+
+    #[test]
+    fn only_the_matching_profile_document_retains_the_login_generation() {
+        for kind in [Legal::Terms, Legal::Privacy] {
+            let job = Job::Document(kind);
+            let page = Screen::Legal(kind);
+            assert!(job.reads_profile_document(page, Screen::Profile));
+            for origin in [
+                Screen::Login,
+                Screen::Register,
+                Screen::Factor,
+                Screen::Billing,
+                Screen::Keys,
+                Screen::Personal,
+                Screen::Recovery,
+            ] {
+                assert!(!job.reads_profile_document(page, origin));
+            }
+            assert!(!job.reads_profile_document(Screen::Profile, Screen::Profile));
+        }
+        assert!(
+            !Job::Document(Legal::Privacy)
+                .reads_profile_document(Screen::Legal(Legal::Terms), Screen::Profile)
+        );
     }
 }

@@ -22,6 +22,13 @@ impl State {
         if !permit.current() || permit.account() != self.account.scope.account {
             return Err(STALE);
         }
+        if !self
+            .identity
+            .key_id()
+            .is_some_and(|id| permit.provisioning.key_current(id))
+        {
+            return Err(UNAVAILABLE);
+        }
         if let Some(home) = &self.home {
             home.check()?;
         }
@@ -41,7 +48,9 @@ impl Installation {
             generation,
         };
         let identity = launch::capture(base, tool, scope, &self.provisioning.1)?;
-        if identity.key_id().is_none()
+        if identity
+            .key_id()
+            .is_none_or(|id| !self.provisioning.key_current(id))
             || identity.realm() != scope.account.realm()
             || (identity.realm() == Realm::Legacy && self.line() != identity.line())
         {
@@ -145,7 +154,13 @@ impl VerifiedLaunch {
         self.0.check()
     }
     pub fn session_current(&self) -> bool {
-        self.0.account.permit.current()
+        let permit = &self.0.account.permit;
+        permit.current()
+            && self
+                .0
+                .identity
+                .key_id()
+                .is_some_and(|id| permit.provisioning.key_current(id))
     }
     pub fn tool(&self) -> Tool {
         self.0.identity.tool()

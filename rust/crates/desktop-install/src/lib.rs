@@ -2,6 +2,7 @@
 //! the common post-install policy for account, generation and profile checks.
 #![deny(unsafe_code)]
 
+mod buddy_mac;
 pub mod desktop_macos;
 pub mod desktop_windows;
 pub mod first_install;
@@ -10,6 +11,8 @@ pub mod inventory;
 mod mac_add;
 pub mod mac_bundle;
 pub mod mac_inventory;
+#[cfg(any(target_os = "macos", test))]
+pub mod mac_open;
 pub mod mac_swap;
 pub mod mac_zip;
 pub mod official;

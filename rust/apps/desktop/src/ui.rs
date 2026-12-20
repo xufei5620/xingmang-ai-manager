@@ -19,7 +19,7 @@ pub(crate) mod find;
 mod group;
 mod inspect;
 pub(crate) mod outline;
-mod projects;
+pub(crate) mod projects;
 mod recovery;
 mod tools;
 
@@ -1257,6 +1257,18 @@ impl Studio {
 }
 impl Render for Studio {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.project_locked() {
+            return self.locked_project_screen(cx);
+        }
+        // The local file picker and pagination return focus to the editor.
+        // Move it inside the newly mounted project list before keyboard travel.
+        if self.hub_interactive() && self.focus.is_focused(window) {
+            cx.on_next_frame(window, |s, w, c| {
+                if s.hub_interactive() && s.focus.is_focused(w) {
+                    w.focus(&s.project_hub.trap, c);
+                }
+            });
+        }
         self.watch_draft(window, cx);
         if self.live.is_none() {
             self.brush.sync_pictures(&self.board, window);

@@ -52,6 +52,7 @@ impl Account {
     }
 }
 struct Target {
+    base: std::path::PathBuf,
     profile: Selection,
     tool: Tool,
     realm: Realm,
@@ -65,6 +66,7 @@ impl Target {
             other => other,
         };
         Ok(Self {
+            base: base.to_owned(),
             profile: Selection::start(base, tool)?,
             tool,
             realm,
@@ -235,7 +237,9 @@ impl Client {
 impl Source {
     fn active(&self) -> bool {
         match self {
-            Self::Chosen(a, _) => a.permit.current(),
+            Self::Chosen(a, row) => {
+                a.permit.current() && a.permit.provisioning.key_current(row.id())
+            }
             Self::Manual(..) => true,
         }
     }
@@ -250,7 +254,7 @@ impl Source {
             Self::Chosen(a, summary) => {
                 let op = a.attempt(target, stop);
                 let auth = a.permit.authorized().map_err(|_| STALE)?;
-                if !summary.available(now() / 1000) {
+                if !summary.available(now() / 1000) || !self.active() {
                     return Err(UNAVAILABLE);
                 }
                 let info = op.client().get_profile(&auth).map_err(|_| STALE)?;
@@ -362,18 +366,48 @@ impl ModelMenu {
             Source::Chosen(account, _) => Some((&account.permit.provisioning.1, account.scope)),
             Source::Manual(..) => None,
         };
+        let replacement = if let Source::Chosen(account, selected) = &self.source
+            && xingmang_cli_config::TOOLS.contains(&self.target.tool)
+        {
+            let pending = xingmang_cli_config::managed::replacement::get(
+                &self.target.base,
+                account.scope.account,
+                self.target.tool,
+            )?;
+            if pending.is_some_and(|item| item.old_id == selected.id()) {
+                return Err(UNAVAILABLE);
+            }
+            pending
+        } else {
+            None
+        };
         let material = Material {
             key: checked.key,
             key_id: self.chosen().map(KeySummary::id),
             model: Some(model.to_owned()),
             menu: checked.agy,
         };
-        self.target.profile.apply(
+        let summary = self.target.profile.apply(
             identity,
             self.target.realm,
             self.target.line,
             material,
             || !stop.load(Ordering::Acquire) && self.source.active(),
-        )
+        )?;
+        // An explicit, confirmed selection supersedes automatic replacement.
+        // Opening or cancelling the menu, and unrelated manual text input,
+        // never dismiss a pending warning.
+        if let (Some(record), Source::Chosen(account, selected)) = (replacement, &self.source)
+            && !stop.load(Ordering::Acquire)
+            && self.source.active()
+        {
+            account.permit.provisioning.complete_selection(
+                &self.target.base,
+                account.scope,
+                record,
+                selected.id(),
+            )?;
+        }
+        Ok(summary)
     }
 }

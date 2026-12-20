@@ -1,3 +1,4 @@
+use super::theme::{ButtonKind, Tone, ToolsTheme};
 use super::*;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -41,33 +42,44 @@ pub(super) fn text(t: Tool, fresh: bool, part: Part) -> Option<&'static str> {
     })
 }
 
-pub(super) fn render(hint: Hint, cx: &Context<Desk>) -> Option<Div> {
+pub(super) fn render(hint: Hint, theme: ToolsTheme, cx: &Context<Desk>) -> Option<Div> {
     let t = hint.tool;
     let command = text(t, hint.fresh, Part::Command)?;
     let prompt = text(t, hint.fresh, Part::Prompt)?;
-    let mut title = wrap_row(6.)
+    let title = row()
         .flex_1()
         .min_w_0()
-        .child(heading(t.title()))
-        .child(badge("首次使用", GOLD));
-    if hint.fresh {
-        title = title.child(badge("新目录", TEXT));
-    }
-    let close = ghost_button(
-        interactive("first-run-close", move |s, _, c| s.hide_first(t, c), cx),
+        .flex_wrap()
+        .items_center()
+        .gap(px(8.))
+        .child(theme.tool_logo(t, 28.))
+        .child(theme.heading(t.title()))
+        .child(theme.badge("首次使用", Tone::Accent))
+        .when(hint.fresh, |d| d.child(theme.badge("新目录", Tone::Ok)));
+    let close = theme.control(
+        "first-run-close",
+        move |s, _, c| s.hide_first(t, c),
+        Some(I::X),
         "关闭",
+        ButtonKind::Ghost,
+        cx,
     );
-    let header = wrap_row(8.)
-        .w_full()
+    let header = ToolsTheme::wrap_row(8.)
         .justify_between()
         .child(title)
         .child(close);
-    let mut card = home::frame().w_full().min_w_0().child(header).child(rule());
+    let mut card = theme
+        .card()
+        .border_color(rgb(theme.accent_border))
+        .child(header)
+        .child(theme.divider());
     if hint.show_command {
         card = card.child(command_section(
             t,
+            "这是系统终端使用的命令名。预览安装不会修改 PATH，单独安装过命令行工具时才可直接使用。",
             command,
             hint.copied == Some(Part::Command),
+            theme,
             cx,
         ));
     }
@@ -84,6 +96,7 @@ pub(super) fn render(hint: Hint, cx: &Context<Desk>) -> Option<Div> {
         lead,
         prompt,
         hint.copied == Some(Part::Prompt),
+        theme,
         cx,
     ));
     let feedback = match hint.copied {
@@ -94,44 +107,50 @@ pub(super) fn render(hint: Hint, cx: &Context<Desk>) -> Option<Div> {
         _ => None,
     };
     if let Some(note) = feedback {
-        card = card.child(status_note(note));
+        card = card.child(
+            theme
+                .banner(I::CircleCheck, Tone::Ok, note)
+                .id("first-run-feedback")
+                .role(Role::Status),
+        );
     }
     Some(card)
 }
 
-fn command_section(t: Tool, command: &'static str, copied: bool, cx: &Context<Desk>) -> Div {
-    let copy = action_button(
-        interactive(
-            "first-run-copy-command",
-            move |s, _, c| s.copy_first(t, Part::Command, c),
-            cx,
-        ),
+fn command_section(
+    t: Tool,
+    lead: &'static str,
+    command: &'static str,
+    copied: bool,
+    theme: ToolsTheme,
+    cx: &Context<Desk>,
+) -> Div {
+    let copy = copy_button(
+        "first-run-copy-command",
+        move |s, _, c| s.copy_first(t, Part::Command, c),
         if copied { "已复制" } else { "复制命令" },
         false,
         copied,
+        theme,
+        cx,
     );
-    let line = code_box().py(px(8.)).child(
-        wrap_row(8.)
-            .w_full()
+    let line = theme.code_box().py(px(8.)).child(
+        ToolsTheme::wrap_row(8.)
             .justify_between()
             .child(
                 div()
+                    .flex_1()
                     .min_w_0()
                     .text_size(px(13.))
+                    .line_height(px(18.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(TEXT))
+                    .text_color(rgb(theme.text))
                     .child(command),
             )
             .child(copy),
     );
     section()
-        .child(
-            small(
-                "这是系统终端使用的命令名。预览安装不会修改 PATH，单独安装过命令行工具时才可直接使用。",
-            )
-            .w_full()
-            .min_w_0(),
-        )
+        .child(theme.detail_text(lead).w_full())
         .child(line)
 }
 
@@ -140,14 +159,12 @@ fn prompt_section(
     lead: String,
     prompt: &'static str,
     copied: bool,
+    theme: ToolsTheme,
     cx: &Context<Desk>,
 ) -> Div {
-    let copy = action_button(
-        interactive(
-            "first-run-copy-prompt",
-            move |s, _, c| s.copy_first(t, Part::Prompt, c),
-            cx,
-        ),
+    let copy = copy_button(
+        "first-run-copy-prompt",
+        move |s, _, c| s.copy_first(t, Part::Prompt, c),
         if copied {
             "已复制"
         } else {
@@ -155,96 +172,91 @@ fn prompt_section(
         },
         true,
         copied,
+        theme,
+        cx,
     );
-    let dismiss = ghost_button(
-        interactive("first-run-dismiss", move |s, _, c| s.hide_first(t, c), cx),
+    let dismiss = theme.control(
+        "first-run-dismiss",
+        move |s, _, c| s.hide_first(t, c),
+        None,
         "本次不再提示",
+        ButtonKind::Ghost,
+        cx,
     );
-    let body = code_box().py(px(10.)).child(
+    let body = theme.code_box().py(px(10.)).child(
         div()
             .w_full()
             .min_w_0()
             .text_size(px(13.))
-            .text_color(rgb(TEXT))
+            .line_height(px(20.))
+            .text_color(rgb(theme.text))
             .child(prompt),
     );
-    let actions = wrap_row(8.)
-        .w_full()
+    let actions = ToolsTheme::wrap_row(8.)
         .justify_between()
         .child(copy)
         .child(dismiss);
     section()
-        .child(small(lead).w_full().min_w_0())
+        .child(theme.detail_text(lead).w_full())
         .child(body)
         .child(actions)
 }
 
 fn section() -> Div {
-    div().flex().flex_col().w_full().min_w_0().gap(px(8.))
+    stack().w_full().min_w_0().gap(px(8.))
 }
 
-fn wrap_row(space: f32) -> Div {
-    row().flex_wrap().items_center().gap(px(space))
-}
-
-fn code_box() -> Div {
-    div()
-        .w_full()
-        .min_w_0()
-        .px(px(12.))
-        .rounded(px(8.))
-        .bg(rgb(NIGHT))
-        .border_1()
-        .border_color(rgba((TEXT << 8) | 0x16))
-}
-
-fn status_note(note: &'static str) -> Div {
-    div()
-        .w_full()
-        .min_w_0()
-        .px(px(10.))
-        .py(px(7.))
-        .rounded(px(6.))
-        .text_size(px(12.))
-        .bg(rgb(ACTIVE))
-        .text_color(rgb(TEXT))
-        .child(note)
-}
-
-fn action_button(
-    view: Stateful<Div>,
+fn copy_button(
+    id: &'static str,
+    handler: impl Fn(&mut Desk, &mut Window, &mut Context<Desk>) + Copy + 'static,
     caption: &'static str,
-    accent: bool,
+    primary: bool,
     copied: bool,
+    theme: ToolsTheme,
+    cx: &Context<Desk>,
 ) -> Stateful<Div> {
-    view.px(px(12.))
-        .h(px(30.))
-        .justify_center()
-        .text_size(px(12.))
-        .font_weight(FontWeight::SEMIBOLD)
-        .when(copied, |d| {
-            d.bg(rgb(ACTIVE))
-                .text_color(rgb(GOLD))
-                .hover(|s| s.bg(rgb(ROLL)).text_color(rgb(GOLD)))
-        })
-        .when(!copied && accent, |d| {
-            d.bg(rgb(GOLD))
-                .text_color(rgb(0x261e11))
-                .hover(|s| s.bg(rgb(0xf8d599)).text_color(rgb(0x261e11)))
-        })
-        .when(!copied && !accent, |d| {
-            d.bg(rgb(0x253044)).text_color(rgb(TEXT))
-        })
-        .child(caption)
-}
-
-fn ghost_button(view: Stateful<Div>, caption: &'static str) -> Stateful<Div> {
-    view.px(px(10.))
-        .h(px(28.))
-        .justify_center()
-        .text_size(px(12.))
-        .text_color(rgb(GREY))
-        .child(caption)
+    if copied {
+        let (fg, bg, border) = theme.tone_colors(Tone::Ok);
+        let hover_bg = theme.pick(0xd8efe3, 0x223d33);
+        return theme
+            .action(id, handler, cx)
+            .h(px(32.))
+            .px(px(12.))
+            .gap(px(6.))
+            .justify_center()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(rgb(border))
+            .bg(rgb(bg))
+            .text_size(px(12.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(fg))
+            .hover(move |s| s.bg(rgb(hover_bg)).text_color(rgb(fg)))
+            .focus_visible(move |s| {
+                s.bg(rgb(hover_bg))
+                    .border_color(rgb(theme.focus))
+                    .text_color(rgb(fg))
+                    .shadow(theme.focus_ring())
+            })
+            .child(glyph(I::Check, 14.))
+            .child(caption);
+    }
+    theme
+        .control(
+            id,
+            handler,
+            Some(I::Copy),
+            caption,
+            if primary {
+                ButtonKind::Primary
+            } else {
+                ButtonKind::Secondary
+            },
+            cx,
+        )
+        .h(px(32.))
+        .px(px(12.))
+        .text_size(px(12.5))
 }
 
 // A hint is evidence of a fresh, linked installation in one sign-in. Never
@@ -329,7 +341,7 @@ impl Desk {
     }
 
     pub(in crate::desk) fn first_card(&self, cx: &Context<Self>) -> Option<Div> {
-        render(self.current_first()?, cx)
+        render(self.current_first()?, ToolsTheme::new(self.light), cx)
     }
 
     pub(super) fn hide_first(&mut self, tool: Tool, cx: &mut Context<Self>) {

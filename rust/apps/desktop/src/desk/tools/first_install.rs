@@ -1,4 +1,5 @@
-use super::package_check::{StepState, download_bar, format_mib, step_cell, wrap_row};
+use super::package_check::{download_bar, format_mib};
+use super::theme::{ButtonKind, LayoutSize, StepState, Tone, ToolsTheme};
 use super::*;
 use std::cmp::Ordering;
 use xingmang_desktop_install::official::{Receipt as Verified, Stage as Phase};
@@ -15,51 +16,106 @@ pub(super) enum Mode {
     NeedAccount,
     Ready,
 }
-pub(super) fn action(mode: Mode, cx: &Context<Desk>) -> Div {
+pub(super) fn action(mode: Mode, width: f32, theme: ToolsTheme, cx: &Context<Desk>) -> Div {
+    let compact = LayoutSize::from_width(width).is_compact();
     let (status, tone, hint) = mode_copy(mode, cfg!(target_os = "macos"));
-    let mut top = wrap_row(8.0).justify_between().child(badge(status, tone));
+    let mut top = ToolsTheme::wrap_row(8.0).justify_between().child(
+        ToolsTheme::inline_wrap(6.)
+            .child(theme.title("本机安装"))
+            .child(theme.badge(status, tone)),
+    );
     if can_request_install(mode) {
-        let install = interactive("first-install-request", Desk::request_desktop_add, cx);
-        top = top.child(control(install, I::Check, "安装到本机", true));
+        top = top.child(theme.control(
+            "first-install-request",
+            Desk::request_desktop_add,
+            Some(I::Check),
+            "安装到本机",
+            ButtonKind::Primary,
+            cx,
+        ));
     }
-    stack().gap(px(4.0)).child(top).child(small(hint))
+    theme
+        .subcard()
+        .p(px(if compact { 10.0 } else { 12.0 }))
+        .gap(px(6.0))
+        .child(top)
+        .child(theme.note(hint))
 }
 
-pub(super) fn confirm(tool: Tool, receipt: &Verified, cx: &Context<Desk>) -> Div {
+pub(super) fn confirm(
+    tool: Tool,
+    receipt: &Verified,
+    width: f32,
+    theme: ToolsTheme,
+    cx: &Context<Desk>,
+) -> Div {
+    let size = LayoutSize::from_width(width);
+    let compact = size.is_compact();
     let title = tool.title();
     let is_macos = cfg!(target_os = "macos");
-    let heading_row = heading(format!("安装 {title} 到本机"));
-    let meta = wrap_row(6.0)
-        .child(badge("真实安装", MINT))
-        .child(badge(format!("版本 {}", receipt.version), BLUE))
-        .child(badge(
+
+    let header = row()
+        .w_full()
+        .min_w_0()
+        .items_center()
+        .gap(px(10.0))
+        .child(theme.tool_logo(tool, if compact { 32.0 } else { 38.0 }))
+        .child(
+            stack()
+                .flex_1()
+                .min_w_0()
+                .gap(px(3.0))
+                .child(theme.heading(format!("安装 {title} 到本机")))
+                .child(theme.note(confirm_detail(is_macos))),
+        );
+
+    let meta = ToolsTheme::wrap_row(6.0)
+        .child(theme.badge("真实安装", Tone::Ok))
+        .child(theme.badge(format!("版本 {}", receipt.version), Tone::Info))
+        .child(theme.badge(
             format!("重新下载 {}", format_mib(receipt.bytes)),
-            GREY,
+            Tone::Neutral,
         ));
-    let detail = div().child(confirm_detail(is_macos));
-    let notes = stack()
-        .gap(px(5.0))
-        .children(install_notes(is_macos, tool).into_iter().map(small));
-    let actions = wrap_row(9.0)
-        .child(control(
-            interactive("first-install-confirm", Desk::approve_tool, cx),
-            I::Check,
+
+    let notes = theme.subcard().gap(px(6.0)).children(
+        install_notes(is_macos, tool)
+            .into_iter()
+            .enumerate()
+            .map(|(idx, note)| {
+                row()
+                    .w_full()
+                    .min_w_0()
+                    .items_start()
+                    .gap(px(8.0))
+                    .child(theme.badge((idx + 1).to_string(), Tone::Neutral))
+                    .child(theme.detail_text(note).flex_1())
+            }),
+    );
+
+    let actions = ToolsTheme::wrap_row(9.0)
+        .child(theme.control(
+            "first-install-confirm",
+            Desk::approve_tool,
+            Some(I::Check),
             "确认安装到本机",
-            true,
+            ButtonKind::Primary,
+            cx,
         ))
-        .child(control(
-            interactive("first-install-dismiss", Desk::dismiss_tool, cx),
-            I::X,
+        .child(theme.control(
+            "first-install-dismiss",
+            Desk::dismiss_tool,
+            Some(I::X),
             "取消",
-            false,
+            ButtonKind::Secondary,
+            cx,
         ));
-    home::frame()
-        .gap(px(14.0))
-        .child(heading_row)
+
+    theme
+        .card_for(width)
+        .child(header)
         .child(meta)
-        .child(detail)
         .child(notes)
-        .child(rule())
+        .child(theme.divider())
         .child(actions)
 }
 
@@ -68,45 +124,82 @@ pub(super) fn progress(
     phase: Phase,
     sealed: bool,
     cancelling: bool,
+    width: f32,
+    theme: ToolsTheme,
     cx: &Context<Desk>,
 ) -> Div {
+    let compact = LayoutSize::from_width(width).is_compact();
     let title = tool.title();
     let states = step_states(phase, sealed, cancelling);
     let (badge_text, badge_tone) = status_badge(phase, sealed, cancelling);
     let (stage_label, note, note_tone) = stage_copy(phase, sealed, cancelling);
 
-    let title_row = heading(format!("安装 {title}"));
-    let status_row = wrap_row(8.0)
-        .child(badge(badge_text, badge_tone))
-        .child(small(stage_label));
-    let steps = row().flex_wrap().gap(px(6.0)).children(
-        STEPS
-            .into_iter()
-            .zip(states)
-            .map(|(label, state)| step_cell(label, state)),
-    );
+    let header = row()
+        .w_full()
+        .min_w_0()
+        .items_center()
+        .gap(px(10.0))
+        .child(theme.tool_logo(tool, if compact { 30.0 } else { 36.0 }))
+        .child(
+            stack()
+                .flex_1()
+                .min_w_0()
+                .gap(px(4.0))
+                .child(
+                    ToolsTheme::wrap_row(8.0)
+                        .child(theme.heading(format!("安装 {title}")))
+                        .child(theme.badge(badge_text, badge_tone)),
+                )
+                .child(theme.detail_text(stage_label)),
+        );
+
     let transfer = match (sealed, phase) {
-        (false, Phase::Downloading(done, total)) => Some(download_bar(done, total, cancelling)),
+        (false, Phase::Downloading(done, total)) => {
+            Some(download_bar(done, total, cancelling, theme))
+        }
         _ => None,
     };
+
+    let note_icon = match note_tone {
+        Tone::Warn => I::TriangleAlert,
+        Tone::Info => I::Info,
+        _ => I::ShieldCheck,
+    };
+
     let cancel_row = can_cancel(phase, sealed, cancelling).then(|| {
-        let cancel = interactive("first-install-cancel", Desk::cancel_package, cx);
         stack()
-            .gap(px(6.0))
-            .child(rule())
-            .child(wrap_row(8.0).child(control(cancel, I::X, "取消安装", false)))
-            .child(small(
-                "检查、下载、解包与验签阶段可随时取消，取消后会清理临时文件。",
-            ))
+            .w_full()
+            .min_w_0()
+            .gap(px(8.0))
+            .child(theme.divider())
+            .child(
+                ToolsTheme::wrap_row(8.0)
+                    .child(theme.control(
+                        "first-install-cancel",
+                        Desk::cancel_package,
+                        Some(I::X),
+                        "取消安装",
+                        ButtonKind::Secondary,
+                        cx,
+                    ))
+                    .child(
+                        theme
+                            .note("检查、下载、解包与验签阶段可随时取消，取消后会清理临时文件。")
+                            .flex_1(),
+                    ),
+            )
     });
 
-    home::frame()
-        .gap(px(12.0))
-        .child(title_row)
-        .child(status_row)
-        .child(steps)
+    theme
+        .card_for(width)
+        .child(header)
+        .child(
+            theme
+                .subcard()
+                .child(theme.step_bar(STEPS.into_iter().zip(states))),
+        )
         .children(transfer)
-        .child(small(note).text_color(rgb(note_tone)))
+        .child(theme.banner(note_icon, note_tone, note))
         .children(cancel_row)
 }
 fn can_request_install(mode: Mode) -> bool {
@@ -125,33 +218,41 @@ fn can_cancel(phase: Phase, sealed: bool, cancelling: bool) -> bool {
         )
 }
 
-fn mode_copy(mode: Mode, is_macos: bool) -> (&'static str, u32, &'static str) {
+fn mode_copy(mode: Mode, is_macos: bool) -> (&'static str, Tone, &'static str) {
     match mode {
-        Mode::Unavailable => ("仅验证", GREY, "当前系统暂不提供此应用的首次安装。"),
+        Mode::Unavailable => (
+            "仅验证",
+            Tone::Neutral,
+            "当前系统暂不提供此应用的首次安装。",
+        ),
         Mode::Preview => (
             "练习模式",
-            GREY,
+            Tone::Neutral,
             "可检测应用并验证官方安装包。本预览不会安装桌面应用。",
         ),
         Mode::NeedAccount => (
             "需要登录",
-            GOLD,
+            Tone::Warn,
             "请先登录星芒账号，安装前会检查余额或订阅。",
         ),
         Mode::NeedProbe => (
             "首次安装",
-            BLUE,
+            Tone::Info,
             "请先点「检测本机」，确认这台电脑尚未安装该应用。",
         ),
-        Mode::Occupied => ("已检测到应用", GREY, "保留当前程序，不执行覆盖安装。"),
+        Mode::Occupied => (
+            "已检测到应用",
+            Tone::Neutral,
+            "保留当前程序，不执行覆盖安装。",
+        ),
         Mode::NeedPackage => (
             "需验证安装包",
-            BLUE,
+            Tone::Info,
             "请先验证官方安装包，再核对要安装的版本。",
         ),
         Mode::Ready => (
             "可全新安装",
-            MINT,
+            Tone::Ok,
             if is_macos {
                 "确认后安装到个人应用程序目录。"
             } else {
@@ -216,35 +317,43 @@ fn step_states(phase: Phase, sealed: bool, cancelling: bool) -> [StepState; 5] {
     }
 }
 
-fn status_badge(phase: Phase, sealed: bool, cancelling: bool) -> (&'static str, u32) {
+fn status_badge(phase: Phase, sealed: bool, cancelling: bool) -> (&'static str, Tone) {
     match phase {
-        Phase::Outdated { .. } => ("版本不符", GOLD),
-        Phase::Cleaning if sealed => ("收尾中", BLUE),
-        Phase::Cleaning if cancelling => ("正在取消", GOLD),
-        Phase::Cleaning => ("正在清理", GOLD),
-        _ if sealed => ("系统安装中", BLUE),
-        _ if cancelling => ("正在取消", GOLD),
+        Phase::Outdated { .. } => ("版本不符", Tone::Warn),
+        Phase::Cleaning if sealed => ("收尾中", Tone::Info),
+        Phase::Cleaning if cancelling => ("正在取消", Tone::Warn),
+        Phase::Cleaning => ("正在清理", Tone::Warn),
+        _ if sealed => ("系统安装中", Tone::Info),
+        _ if cancelling => ("正在取消", Tone::Warn),
         Phase::CheckingVersion
         | Phase::Downloading(_, _)
         | Phase::Extracting
-        | Phase::Verifying => ("准备安装", BLUE),
+        | Phase::Verifying => ("准备安装", Tone::Info),
     }
 }
 
-fn stage_copy(phase: Phase, sealed: bool, cancelling: bool) -> (&'static str, &'static str, u32) {
+fn stage_copy(phase: Phase, sealed: bool, cancelling: bool) -> (&'static str, &'static str, Tone) {
     match phase {
-        Phase::Cleaning => ("清理临时文件", "请等待系统返回结果。", GREY),
-        Phase::Outdated { .. } => ("已停止", "安装包版本低于厂商清单要求。", GOLD),
+        Phase::Cleaning => ("清理临时文件", "请等待系统返回结果。", Tone::Neutral),
+        Phase::Outdated { .. } => ("已停止", "安装包版本低于厂商清单要求。", Tone::Warn),
         _ if sealed => (
             "正在安装并复检",
             "已交给系统安装，无法取消。请不要重复安装。",
-            GOLD,
+            Tone::Warn,
         ),
-        _ if cancelling => ("正在停止", "正在清理本次下载的临时文件。", GOLD),
-        Phase::CheckingVersion => ("准备安装", "复核当前账号、安装位置和官方版本。", GREY),
-        Phase::Downloading(_, _) => ("重新下载", "下载完成后会对照已验证的文件摘要。", GREY),
-        Phase::Extracting => ("解压安装包", "应用仍在临时目录中。", GREY),
-        Phase::Verifying => ("核对安装包", "检查发行者、版本和文件内容。", GREY),
+        _ if cancelling => ("正在停止", "正在清理本次下载的临时文件。", Tone::Warn),
+        Phase::CheckingVersion => (
+            "准备安装",
+            "复核当前账号、安装位置和官方版本。",
+            Tone::Neutral,
+        ),
+        Phase::Downloading(_, _) => (
+            "重新下载",
+            "下载完成后会对照已验证的文件摘要。",
+            Tone::Neutral,
+        ),
+        Phase::Extracting => ("解压安装包", "应用仍在临时目录中。", Tone::Neutral),
+        Phase::Verifying => ("核对安装包", "检查发行者、版本和文件内容。", Tone::Neutral),
     }
 }
 

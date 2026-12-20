@@ -15,6 +15,8 @@ struct Registry {
     opening_canvas: bool,
     desk: Option<View<Desk>>,
     canvas: Option<View<Studio>>,
+    _account_observer: Option<Subscription>,
+    canvas_session: Option<crate::ui::projects::CanvasSession>,
 }
 impl Global for Registry {}
 
@@ -25,13 +27,18 @@ pub fn init(hidden: bool, cx: &mut App) {
     });
     cx.on_window_closed(|cx, id| {
         let r = cx.global_mut::<Registry>();
-        if r.desk.as_ref().is_some_and(|(w, _)| w.window_id() == id) {
+        let desk_closed = r.desk.as_ref().is_some_and(|(w, _)| w.window_id() == id);
+        if desk_closed {
             r.desk = None;
+            r._account_observer = None;
         }
         if r.canvas.as_ref().is_some_and(|(w, _)| w.window_id() == id) {
             r.canvas = None;
         }
         let pending = r.opening_canvas || r.opening_desk;
+        if desk_closed {
+            sync_canvas_session(None, cx);
+        }
         if !pending && cx.windows().is_empty() {
             cx.quit()
         }
@@ -90,6 +97,11 @@ pub fn show_desk(cx: &mut App) {
             match result {
                 Ok((window, desk)) if c.windows().contains(&window) => {
                     c.global_mut::<Registry>().desk = Some((window, desk.downgrade()));
+                    let observer = c.observe(&desk, |desk, cx| {
+                        sync_canvas_session(desk.read(cx).canvas_session(), cx);
+                    });
+                    c.global_mut::<Registry>()._account_observer = Some(observer);
+                    sync_canvas_session(desk.read(c).canvas_session(), c);
                 }
                 _ if c.windows().is_empty() => {
                     eprintln!("工作台窗口未能打开");
@@ -111,6 +123,23 @@ pub fn show_desk(cx: &mut App) {
 
 pub fn register_canvas(handle: AnyWindowHandle, studio: &Entity<Studio>, cx: &mut App) {
     cx.global_mut::<Registry>().canvas = Some((handle, studio.downgrade()));
+    let session = cx.global::<Registry>().canvas_session.clone();
+    sync_canvas_session(session, cx);
+}
+
+// Desk can call show_canvas while it is being updated. Observing account
+// transitions avoids reading that entity recursively from the canvas window.
+fn sync_canvas_session(session: Option<crate::ui::projects::CanvasSession>, cx: &mut App) {
+    let registry = cx.global_mut::<Registry>();
+    registry.canvas_session = session.clone();
+    if let Some((handle, editor)) = registry.canvas.clone()
+        && let Some(studio) = editor.upgrade()
+        && !studio.read(cx).project_hub.has_session(session.as_ref())
+    {
+        let _ = handle.update(cx, |_, w, c| {
+            studio.update(c, |s, c| s.bind_project_session(session, w, c))
+        });
+    }
 }
 
 fn deliver(

@@ -18,11 +18,17 @@ mod sample;
 mod transport;
 use zeroize::Zeroizing;
 
+pub mod chat;
+pub mod chat_stream;
 mod deepseek;
 pub mod details;
 pub mod filters;
+pub mod image;
 pub mod installation;
+pub mod keys;
+pub mod personal;
 pub mod provision;
+pub mod recovery;
 mod registration;
 mod reply;
 pub mod reports;
@@ -106,6 +112,7 @@ pub struct Session {
     active: Option<Arc<()>>,
     provisioning: Arc<provision::AccountWork>,
     approved_install: Arc<std::sync::Mutex<Option<Instant>>>,
+    personal: personal::State,
     profile: Profile,
 }
 
@@ -126,11 +133,13 @@ impl Client {
 
     #[cfg(any(feature = "sample", test))]
     pub fn sample(realm: Realm) -> Self {
+        Self::sample_on_line(realm, Line::preferred(realm))
+    }
+
+    #[cfg(any(feature = "sample", test))]
+    pub fn sample_on_line(realm: Realm, line: Line) -> Self {
         Self {
-            route: Route {
-                realm,
-                line: Line::preferred(realm),
-            },
+            route: Route { realm, line },
             wire: Arc::new(sample::Offline),
         }
     }
@@ -262,6 +271,10 @@ impl Client {
     }
 
     fn get_profile(&self, auth: &Bearer) -> Result<Profile, Failure> {
+        self.get_personal_profile(auth).map(|(profile, _)| profile)
+    }
+
+    fn get_personal_profile(&self, auth: &Bearer) -> Result<(Profile, Option<String>), Failure> {
         if auth.account.realm() != self.realm() || auth.expires_at_ms.is_some_and(|n| n <= now()) {
             return Err(Failure::SessionLost);
         }
@@ -270,11 +283,12 @@ impl Client {
         if profile.account != auth.account || auth.expires_at_ms.is_some_and(|n| n <= now()) {
             return Err(Failure::SessionLost);
         }
-        Ok(profile)
+        let display = personal::display_name(&profile, auth, &res);
+        Ok((profile, display))
     }
 
     fn check(&self, auth: Bearer) -> Result<Session, Failure> {
-        let profile = match self.get_profile(&auth) {
+        let (profile, display) = match self.get_personal_profile(&auth) {
             Ok(profile) => profile,
             Err(e) => {
                 self.close(&auth);
@@ -287,6 +301,7 @@ impl Client {
             active: Some(Arc::new(())),
             provisioning: Default::default(),
             approved_install: Default::default(),
+            personal: personal::State::new(display),
             profile,
         })
     }
@@ -371,7 +386,34 @@ impl SecondStep {
     }
 }
 
+/// A read-only identity check for workbench jobs while a profile refresh
+/// owns the session. It cannot authorize requests or extend a login.
+pub struct ProfileWatch {
+    id: AccountId,
+    until: Option<u64>,
+    active: std::sync::Weak<()>,
+}
+
+impl ProfileWatch {
+    pub fn current(&self) -> Option<AccountId> {
+        (self.active.strong_count() != 0 && self.until.is_none_or(|limit| now() < limit))
+            .then_some(self.id)
+    }
+}
+
 impl Session {
+    pub fn watch_profile(&self) -> Option<ProfileWatch> {
+        let auth = self.auth.as_ref()?;
+        if self.expired() || auth.account != self.profile.account {
+            return None;
+        }
+        Some(ProfileWatch {
+            id: auth.account,
+            until: auth.expires_at_ms,
+            active: Arc::downgrade(self.active.as_ref()?),
+        })
+    }
+
     pub fn profile(&self) -> &Profile {
         &self.profile
     }
@@ -392,9 +434,12 @@ impl Session {
     }
     pub fn refresh_profile(&mut self) -> Result<(), Failure> {
         let auth = self.auth.as_ref().ok_or(Failure::SessionLost)?;
-        match self.owner.get_profile(auth) {
-            Ok(profile) => {
+        match self.owner.get_personal_profile(auth) {
+            Ok((profile, display)) => {
                 self.profile = profile;
+                self.personal.display = display;
+                #[cfg(any(test, feature = "sample"))]
+                self.apply_personal_example();
                 Ok(())
             }
             Err(e @ (Failure::SessionLost | Failure::Restricted)) => {

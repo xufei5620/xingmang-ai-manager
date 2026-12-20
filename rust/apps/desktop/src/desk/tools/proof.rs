@@ -1,7 +1,7 @@
 //! Events are dispatched to the application's own hidden window. No real home,
 //! personal keys, network requests, OS-wide clicks or shared preferences.
 use super::*;
-use crate::desk::checks::{Report, click, key};
+use crate::desk::checks::{Report, hit, key};
 use crate::probe::draw;
 use std::io::Error;
 
@@ -11,7 +11,7 @@ pub(super) fn rollback_fixture(tool: Tool, channel: Channel) -> Option<PathBuf> 
     folder.is_absolute().then(|| folder.join(pkg.archive))
 }
 
-async fn settled(desk: &Entity<Desk>, cx: &mut AsyncApp) -> gpui::Result<()> {
+pub(super) async fn settled(desk: &Entity<Desk>, cx: &mut AsyncApp) -> gpui::Result<()> {
     for _ in 0..5000 {
         if !cx.update(|c| desk.read(c).manager.busy()) {
             return Ok(());
@@ -32,19 +32,17 @@ pub(in crate::desk) async fn exercise(
 ) -> gpui::Result<()> {
     let temp = distribution::Trial::new(root)?;
     let private = temp.path();
-    let wide = main.update(cx, |_, w, c| -> gpui::Result<bool> {
-        let wide = w.viewport_size().width >= px(1010.);
+    main.update(cx, |_, w, c| -> gpui::Result<()> {
         desk.update(c, |s, c| {
             s.manager.root = Some(private.clone());
             s.visit(Page::Home, w, c);
         });
-        draw(w, c);
-        click(36., 383., w, c);
+        hit(("home-tool-more", Tool::Claude as usize), w, c)?;
         report.test(
             desk.read(c).nav.page() == Page::Manage,
             "pointer opens install page",
         )?;
-        click(if wide { 560. } else { 318. }, 160., w, c);
+        hit(("managed-tool", Tool::Codex as usize), w, c)?;
         report.capture("tools", w, c)?;
         report.test(
             desk.read(c).manager.tool == Tool::Codex,
@@ -54,7 +52,11 @@ pub(in crate::desk) async fn exercise(
             !private.exists(),
             "visiting install page does not touch disk",
         )?;
-        desk.update(c, |s, c| s.request_official(w, c));
+        Ok(())
+    })??;
+    runtime_check(main, desk, report, &private, cx).await?;
+    main.update(cx, |_, w, c| -> gpui::Result<()> {
+        hit("cli-download", w, c)?;
         report.test(
             desk.read(c).nav.page() == Page::Account && !private.exists(),
             "signed-out install opens account before touching disk",
@@ -73,15 +75,14 @@ pub(in crate::desk) async fn exercise(
             desk.read(c).account.profile().is_some() && !desk.read(c).account.connected(),
             "installer bound to the offline sample account",
         )?;
-        draw(w, c);
-        if wide && distribution::package(Tool::Codex).is_ok_and(|package| package.managed_npm) {
-            click(312., 508., w, c);
+        if distribution::package(Tool::Codex).is_ok_and(|package| package.managed_npm) {
+            hit("npm-mode", w, c)?;
             report.test(
                 desk.read(c).manager.managed_npm && !private.exists(),
                 "managed npm selection never starts a download",
             )?;
             report.capture("tools-npm", w, c)?;
-            click(312., 508., w, c);
+            hit("npm-mode", w, c)?;
             report.test(
                 !desk.read(c).manager.managed_npm,
                 "restore standalone installation mode",
@@ -91,24 +92,22 @@ pub(in crate::desk) async fn exercise(
                 (Order::OfficialFirst, "download selector favors npm"),
                 (Order::Auto, "download selector restores automatic order"),
             ] {
-                click(575., 508., w, c);
+                hit("source-choice", w, c)?;
                 report.test(desk.read(c).manager.order == target, check)?;
             }
-            click(604., 348., w, c);
+            hit("version-choice", w, c)?;
             report.test(
                 desk.read(c).manager.channel == Channel::Alternate,
                 "pointer previews other verified version",
             )?;
             report.capture("tools-alternate", w, c)?;
-            click(604., 348., w, c);
+            hit("version-choice", w, c)?;
             report.test(
                 desk.read(c).manager.channel == Channel::Recommended && !private.exists(),
                 "recommended version restored without downloading",
             )?;
-            click(289., 576., w, c);
-        } else {
-            desk.update(c, |s, c| s.request_official(w, c));
         }
+        hit("cli-download", w, c)?;
         report.capture("install", w, c)?;
         report.test(
             desk.read(c).manager.confirming() && !desk.read(c).manager.busy(),
@@ -162,38 +161,35 @@ pub(in crate::desk) async fn exercise(
         report.test(matches!(desk.read(c).manager.pending.as_ref(),Some(Pending::Location(_))) && !private.exists(),"example cannot invoke a system picker or write a project")?;
         key("escape", w, c);
         report.test(!desk.read(c).manager.confirming() && !private.exists(), "escape closes folder choice without I/O")?;
-        draw(w,c);
-        if wide {
-            click(1121., 431., w, c);
-            report.test(
-                desk.read(c).manager.mode.manual(),
-                "pointer selects manual credential mode",
-            )?;
-            desk.update(c, |s, c| {
-                s.manager
-                    .fields
-                    .key
-                    .update(c, |f, c| f.set_value("synthetic-profile-test", w, c))
-            });
-            report.capture("tools-manual", w, c)?;
-            click(311., 166., w, c);
-            report.test(
-                !desk.read(c).manager.mode.manual()
-                    && desk.read(c).manager.fields.key.read(c).value().is_empty(),
-                "switching tools releases the previous key field",
-            )?;
-            click(550., 166., w, c);
-            click(958., 345., w, c);
-            report.test(
-                desk.read(c).manager.line == Line::Primary,
-                "account line selected",
-            )?;
-            click(748., 647., w, c);
-        } else {
-            desk.update(c, |s, c| s.preview_profile(w, c));
+        hit("toggle-manual", w, c)?;
+        report.test(
+            desk.read(c).manager.mode.manual(),
+            "pointer selects manual credential mode",
+        )?;
+        desk.update(c, |s, c| {
+            s.manager
+                .fields
+                .key
+                .update(c, |f, c| f.set_value("synthetic-profile-test", w, c))
+        });
+        report.capture("tools-manual", w, c)?;
+        hit(("managed-tool", Tool::Claude as usize), w, c)?;
+        report.test(
+            !desk.read(c).manager.mode.manual()
+                && desk.read(c).manager.fields.key.read(c).value().is_empty(),
+            "switching tools releases the previous key field",
+        )?;
+        hit(("managed-tool", Tool::Codex as usize), w, c)?;
+        if realm() == Realm::Xingmang {
+            hit(("profile-line", Line::Primary as usize), w, c)?;
         }
+        report.test(
+            desk.read(c).manager.line == Line::Primary,
+            "account line selected",
+        )?;
+        hit("profile-review", w, c)?;
         report.test(desk.read(c).manager.busy(), "review runs off the UI thread")?;
-        Ok(wide)
+        Ok(())
     })??;
 
     settled(desk, cx).await?;
@@ -209,18 +205,11 @@ pub(in crate::desk) async fn exercise(
             !desk.read(c).manager.confirming() && !private.join("profiles").exists(),
             "cancel profile edit",
         )?;
-        desk.update(c, |s, c| s.preview_profile(w, c));
+        hit("profile-review", w, c)?;
         Ok(())
     })??;
     settled(desk, cx).await?;
-    main.update(cx, |_, w, c| {
-        draw(w, c);
-        if wide {
-            click(281., 417., w, c);
-        } else {
-            desk.update(c, |s, c| s.approve_tool(w, c));
-        }
-    })?;
+    main.update(cx, |_, w, c| hit("tool-confirm", w, c))??;
     settled(desk, cx).await?;
     main.update(cx, |_, w, c| -> gpui::Result<()> {
         let m = &desk.read(c).manager;
@@ -328,7 +317,43 @@ pub(in crate::desk) async fn exercise(
             "undoing withdrawal restores previous source selection",
         )?;
     }
+    if cfg!(any(windows, target_os = "macos"))
+        && cx.update(|c| desk.read(c).tools.contains(&Tool::WorkBuddy))
+    {
+        main.update(cx, |_, w, c| -> gpui::Result<()> {
+            use inventory::{BuddyApp, Edition};
+            desk.update(c, |s,c| {
+                s.choose_manager_tool(Tool::WorkBuddy,w,c);
+                let tag = s.manager.start(Activity::LocalDesktop);
+                s.finish_tool(tag,Ok(Receipt::Buddy(vec![])),w,c);
+            });
+            report.test(desk.read(c).manager.buddy.as_ref().is_some_and(Vec::is_empty)
+                && desktop::current(Tool::WorkBuddy).is_none() && !desk.read(c).manager.confirming(),
+                "a completed empty WorkBuddy result is distinct from an unrequested probe and never enables install")?;
+            report.capture("tools-workbuddy-absent", w, c)?;
+            let copies = || Receipt::Buddy(vec![
+                BuddyApp { edition:Edition::Domestic, version:"3.11.6".into(), running:Some(true) },
+                BuddyApp { edition:Edition::International, version:"3.10.2".into(), running:None },
+            ]);
+            desk.update(c, |s,c| {
+                let tag = s.manager.start(Activity::LocalDesktop);
+                s.finish_tool(tag,Ok(copies()),w,c);
+            });
+            report.test(desk.read(c).manager.buddy.as_ref().is_some_and(|v|v.len()==2 && v[1].running.is_none()),
+              "both editions and an unknown running state stay visible")?;
+            report.capture("tools-workbuddy", w, c)?;
+            desk.update(c,|s,c| {
+                let tag=s.manager.start(Activity::LocalDesktop);
+                s.manager.leave(w,c);
+                s.finish_tool(tag,Ok(copies()),w,c);
+            });
+            report.test(desk.read(c).manager.buddy.is_none(),
+                "leaving the selected tool discards a delayed WorkBuddy probe")?;
+            Ok(())
+        })??;
+    }
     if cx.update(|c| desk.read(c).tools.contains(&Tool::CodexDesktop)) {
+        codex_preferences::exercise(main, desk, report, &private, cx).await?;
         main.update(cx, |_, w, c| -> gpui::Result<()> {
             let tag = desk.update(c, |s, c| {
                 s.choose_manager_tool(Tool::CodexDesktop, w, c);
@@ -349,7 +374,7 @@ pub(in crate::desk) async fn exercise(
                 desk.read(c).manager.desktop_version.is_some(),
                 "version result is scoped to the requested desktop tool",
             )?;
-            verify_package_card(desk, w, c, report, wide)?;
+            verify_package_card(desk, w, c, report)?;
             desk.update(c, |s, c| {
                 let token = s.manager.start(Activity::DesktopVersion);
                 s.manager.leave(w, c);
@@ -377,6 +402,7 @@ pub(in crate::desk) async fn exercise(
             )?;
             Ok(())
         })??;
+        desktop_open::exercise(main, desk, report, cx).await?;
     }
 
     main.update(cx, |_, w, c| -> gpui::Result<()> {
@@ -404,25 +430,21 @@ pub(in crate::desk) async fn exercise(
             "upstream and catalog versions are separate",
         )?;
         report.capture("tools-upstream", w, c)?;
-        if wide {
-            click(278., 729., w, c);
-            report.test(
-                desk.read(c).manager.busy() && desk.read(c).manager.cli_version.is_none(),
-                "starting a new query clears previous CLI evidence",
-            )?;
-        }
+        hit("cli-update-query", w, c)?;
+        report.test(
+            desk.read(c).manager.busy() && desk.read(c).manager.cli_version.is_none(),
+            "starting a new query clears previous CLI evidence",
+        )?;
         Ok(())
     })??;
     settled(desk, cx).await?;
     main.update(cx, |_, w, c| -> gpui::Result<()> {
-        if wide {
-            let model = &desk.read(c).manager;
-            report.test(
-                matches!(model.status, Some(("界面演练不访问厂商服务。", true)))
-                    && model.cli_version.is_none(),
-                "an unavailable service never preserves a stale release",
-            )?;
-        }
+        let model = &desk.read(c).manager;
+        report.test(
+            matches!(model.status, Some(("界面演练不访问厂商服务。", true)))
+                && model.cli_version.is_none(),
+            "an unavailable service never preserves a stale release",
+        )?;
         desk.update(c, |s, c| s.choose_manager_tool(Tool::Grok, w, c));
         report.test(
             desk.read(c).manager.cli_version.is_none(),
@@ -509,13 +531,8 @@ pub(in crate::desk) async fn exercise(
         desk.update(c, |s, c| {
             s.choose_manager_tool(Tool::Codex, w, c);
         });
-        if wide {
-            draw(w, c);
-            click(741., 604., w, c);
-        } else {
-            desk.update(c, |s, c| s.open_choices(w, c));
-        }
-    })?;
+        hit("picker-start", w, c)
+    })??;
     settled(desk, cx).await?;
     main.update(cx, |_, w, c| -> gpui::Result<()> {
         report.capture("tools-keys", w, c)?;
@@ -529,12 +546,8 @@ pub(in crate::desk) async fn exercise(
             selected.is_some(),
             "read the account key catalog with no write",
         )?;
-        click(
-            if wide { 460. } else { 380. },
-            if wide { 409. } else { 401. },
-            w,
-            c,
-        );
+        let index = selected.ok_or_else(|| Error::other("missing sample key"))?;
+        hit(("key-choice", index), w, c)?;
         Ok(())
     })??;
     settled(desk, cx).await?;
@@ -545,7 +558,8 @@ pub(in crate::desk) async fn exercise(
             _=>None,
         };
         report.test(selected.is_some(),"read the second Codex model before changing any files")?;
-        click(if wide {460.}else{380.},if wide{409.}else{401.},w,c);
+        let index = selected.ok_or_else(|| Error::other("missing sample model"))?;
+        hit(("key-choice", index), w, c)?;
         report.test(matches!(&desk.read(c).manager.pending,Some(Pending::Choose(choice)) if choice.id=="gpt-6-astra" && choice.menu.chosen().is_some_and(|k|k.id()==101)),
             "confirmation preserves chosen key and model")?;
         report.capture("tools-selected",w,c)?;
@@ -629,15 +643,7 @@ pub(in crate::desk) async fn exercise(
     let grok_doc = private.join("profiles/grok/AGENTS.md");
     const NOTE: &str = "先说明这次修改的目的。\n保留原文件中的说明。";
     for clear in [false, true] {
-        main.update(cx, |_, w, c| {
-            draw(w, c);
-            click(
-                if wide { 1020. } else { 571. },
-                if wide { 101. } else { 94. },
-                w,
-                c,
-            );
-        })?;
+        main.update(cx, |_, w, c| hit("tool-notes", w, c))??;
         settled(desk, cx).await?;
         main.update(cx,|_,w,c|->gpui::Result<()>{
             let Some(Pending::Notes(form))=&desk.read(c).manager.pending else {
@@ -664,7 +670,7 @@ pub(in crate::desk) async fn exercise(
             report.capture(if clear{"tools-notes-clear"}else{"tools-notes-save"},w,c)?;
             report.test(claude_doc.exists()==clear && grok_doc.exists()==clear,
                 "review changes no instruction files")?;
-            click(if wide{288.}else{170.},if wide{469.}else{460.},w,c);
+            hit("notes-next", w, c)?;
             Ok(())
         })??;
         settled(desk, cx).await?;
@@ -695,7 +701,6 @@ pub(in crate::desk) async fn exercise(
 
     // Rehearse onboarding with inert state. No clipboard writes in this build.
     main.update(cx, |_, w, c| -> gpui::Result<()> {
-        use first_run::Part;
         let prior = desk.update(c, |s, c| {
             let prior = std::mem::take(&mut s.manager.first);
             let stamp = s.account.profile_stamp();
@@ -709,23 +714,13 @@ pub(in crate::desk) async fn exercise(
             "onboarding appears after a freshly linked installation",
         )?;
         report.capture("tools-first-command", w, c)?;
-        if wide {
-            click(275., 613., w, c);
-        } else {
-            desk.update(c, |s, c| s.copy_first(Tool::Claude, Part::Prompt, c));
-        }
+        hit("first-run-copy-prompt", w, c)?;
         report.test(
             desk.read(c).first_state_for_test() == Some((Tool::Claude, false, true)),
             "copy action only changes feedback in UI tests",
         )?;
-        if wide {
-            draw(w, c);
-            click(1145., 389., w, c);
-        }
-        desk.update(c, |s, c| {
-            if !wide {
-                s.hide_first(Tool::Claude, c);
-            }
+        hit("first-run-close", w, c)?;
+        desk.update(c, |s, _| {
             let stamp = s.account.profile_stamp();
             s.manager.first.opened(Tool::Codex, true, &stamp);
         });
@@ -765,13 +760,8 @@ pub(in crate::desk) async fn exercise(
                     s.manager.pending =
                         Some(Pending::Install(Some(directory.join(package.archive))));
                 });
-                draw(w, c);
-                if wide {
-                    click(284., 392., w, c);
-                } else {
-                    desk.update(c, |s, c| s.approve_tool(w, c));
-                }
-            })?;
+                hit("tool-confirm", w, c)
+            })??;
             settled(desk, cx).await?;
             main.update(cx, |_, w, c| -> gpui::Result<()> {
                 let m = &desk.read(c).manager;
@@ -797,11 +787,7 @@ pub(in crate::desk) async fn exercise(
                     "first command is reserved for a new linked CLI",
                 )?;
                 report.capture(&format!("tools-installed-{tool:?}"), w, c)?;
-                if wide {
-                    click(285., 730., w, c);
-                } else {
-                    desk.update(c, |s, c| s.request_cli(w, c));
-                }
+                hit("cli-launch", w, c)?;
                 Ok(())
             })??;
             settled(desk, cx).await?;
@@ -815,11 +801,7 @@ pub(in crate::desk) async fn exercise(
                     &format!("{tool:?} prompts before reading models or running the installed CLI"),
                 )?;
                 report.capture(&format!("tools-run-{tool:?}"), w, c)?;
-                if wide {
-                    click(285., 418., w, c);
-                } else {
-                    desk.update(c, |s, c| s.approve_tool(w, c));
-                }
+                hit("run-approved", w, c)?;
                 Ok(())
             })??;
             settled(desk, cx).await?;
@@ -842,11 +824,7 @@ pub(in crate::desk) async fn exercise(
                     ),
                 )?;
                 report.capture(&format!("tools-answer-{tool:?}"), w, c)?;
-                if wide {
-                    click(268., 422., w, c);
-                } else {
-                    desk.update(c, |s, c| s.dismiss_tool(w, c));
-                }
+                hit("run-done", w, c)?;
                 desk.update(c, |s, c| s.request_association(w, c));
                 report.test(
                     matches!(desk.read(c).manager.pending, Some(Pending::Associate(_))),
@@ -931,6 +909,7 @@ pub(in crate::desk) async fn exercise(
             )?;
         }
     }
+    crate::desk::backups::exercise(main, desk, report, cx).await?;
     main.update(cx, |_, w, c| {
         desk.update(c, |s, c| {
             s.visit(Page::Account, w, c);
@@ -1020,13 +999,7 @@ async fn revert_version(
             desk.read(c).manager.reversion == Some((Alternate, Recommended)),
             "recheck restores the persistent previous version",
         )?;
-        let wide = w.viewport_size().width >= px(1010.);
-        draw(w, c);
-        if wide {
-            click(577., 789., w, c);
-        } else {
-            desk.update(c, |s, c| s.request_rollback(Alternate, Recommended, w, c));
-        }
+        hit("rollback-previous", w, c)?;
         report.test(
             matches!(
                 desk.read(c).manager.pending,
@@ -1046,12 +1019,7 @@ async fn revert_version(
             s.manager.mode = ProfileMode::Account;
             s.request_rollback(Alternate, Recommended, w, c);
         });
-        draw(w, c);
-        if wide {
-            click(293., 457., w, c);
-        } else {
-            desk.update(c, |s, c| s.approve_tool(w, c));
-        }
+        hit("tool-confirm", w, c)?;
         report.test(
             desk.read(c).manager.busy(),
             "approved rollback starts the shared installer",
@@ -1153,19 +1121,134 @@ async fn changed_model(
     Ok(())
 }
 
+async fn runtime_check(
+    main: AnyWindowHandle,
+    desk: &Entity<Desk>,
+    report: &mut Report<'_>,
+    private: &Path,
+    cx: &mut AsyncApp,
+) -> gpui::Result<()> {
+    use distribution::node_sources::NodeProgress;
+    use runtime::{Job, Phase, Review, Source};
+    let order = cx.update(|c| desk.read(c).manager.order);
+    let Some(review) = Review::current(order) else {
+        return Ok(());
+    };
+    main.update(cx, |_, w, c| -> gpui::Result<()> {
+        hit("runtime-review", w, c)?;
+        report.test(
+            matches!(desk.read(c).manager.pending, Some(Pending::Runtime(active)) if active == review)
+                && !desk.read(c).manager.busy() && !private.exists(),
+            "runtime card requires explicit consent before touching disk",
+        )?;
+        report.capture("tools-runtime-review", w, c)?;
+        let (id, other) = match review.source {
+            Source::Official => ("runtime-mirror", Source::Mirror),
+            Source::Mirror => ("runtime-official", Source::Official),
+        };
+        hit(id, w, c)?;
+        desk.update(c, |s, c| s.approve_runtime(review, w, c));
+        let manager = &desk.read(c).manager;
+        report.test(
+            matches!(manager.pending, Some(Pending::Runtime(active)) if active.source == other)
+                && manager.order == order
+                && !manager.busy(),
+            "stale consent cannot launch the new source or change CLI settings",
+        )?;
+        key("escape", w, c);
+        report.test(
+            !desk.read(c).manager.confirming() && !private.exists(),
+            "escape dismisses the runtime check before any request",
+        )?;
+        hit("runtime-review", w, c)?;
+        hit("runtime-confirm", w, c)?;
+        report.test(
+            desk.read(c).manager.active.as_ref().is_some_and(|a| a.status == Activity::Runtime),
+            "runtime check uses the tool worker",
+        )?;
+        Ok(())
+    })??;
+    settled(desk, cx).await?;
+    main.update(cx, |_, w, c| -> gpui::Result<()> {
+        report.test(
+            !private.exists() && desk.read(c).manager.status == Some((runtime::OFFLINE, true)),
+            "hidden window refuses network, staging and version probes",
+        )?;
+        let fake = || {
+            Receipt::Runtime(runtime::Report {
+                review,
+                version: "v24.0.0".into(),
+                bytes: 16 * 1024 * 1024,
+            })
+        };
+        let tag = desk.update(c, |s, c| {
+            let tag = s.manager.start(Activity::Runtime);
+            let job = Job::new(review);
+            job.publish(Phase::Preparing(NodeProgress::Downloading {
+                bytes: 4096,
+                total: None,
+            }));
+            s.manager.active.as_mut().unwrap().runtime = Some(job);
+            s.request_runtime(w, c);
+            s.request_official(w, c);
+            c.notify();
+            tag
+        });
+        report.test(
+            desk.read(c).manager.serial == tag
+                && !desk.read(c).manager.confirming()
+                && desk.read(c).nav.page() == Page::Manage,
+            "a runtime check blocks duplicate checks and installation",
+        )?;
+        report.capture("tools-runtime-progress", w, c)?;
+        hit("runtime-cancel", w, c)?;
+        report.test(
+            desk.read(c)
+                .manager
+                .active
+                .as_ref()
+                .is_some_and(|a| a.cancel.load(Ordering::Acquire)),
+            "runtime cancellation retains the active task until cleanup",
+        )?;
+        desk.update(c, |s, c| s.finish_tool(tag, Ok(fake()), w, c));
+        report.test(
+            !desk.read(c).manager.confirming()
+                && desk.read(c).manager.status == Some((runtime::CANCELLED, false)),
+            "late runtime completion cannot override cancellation",
+        )?;
+        desk.update(c, |s, c| {
+            let tag = s.manager.start(Activity::Runtime);
+            let job = Job::new(review);
+            job.publish(Phase::Cleaning);
+            s.manager.active.as_mut().unwrap().runtime = Some(job);
+            s.finish_tool(tag, Ok(fake()), w, c);
+        });
+        report.test(
+            matches!(
+                desk.read(c).manager.pending,
+                Some(Pending::RuntimeResult(_))
+            ) && desk.read(c).manager.verified.is_none()
+                && desk.read(c).manager.finished.is_empty(),
+            "package verification does not mark a tool or runtime installed",
+        )?;
+        report.capture("tools-runtime-verified", w, c)?;
+        hit("runtime-done", w, c)?;
+        report.test(
+            !desk.read(c).manager.confirming() && !private.exists(),
+            "runtime checks leave profile and program files alone",
+        )
+    })??;
+    Ok(())
+}
+
 fn verify_package_card(
     desk: &Entity<Desk>,
     w: &mut Window,
     c: &mut App,
     report: &mut Report<'_>,
-    wide: bool,
 ) -> gpui::Result<()> {
     report.capture("tools-desktop", w, c)?;
-    if wide {
-        click(438., 655., w, c);
-    } else {
-        desk.update(c, |s, c| s.request_package(w, c));
-    }
+    hit("verify-package", w, c)?;
     report.test(
         matches!(
             desk.read(c).manager.pending,
@@ -1174,11 +1257,7 @@ fn verify_package_card(
         "downloading a desktop package requires another explicit action",
     )?;
     report.capture("tools-package-ask", w, c)?;
-    if wide {
-        click(402., 455., w, c);
-    } else {
-        desk.update(c, |s, c| s.dismiss_tool(w, c));
-    }
+    hit("tool-dismiss", w, c)?;
     report.test(
         !desk.read(c).manager.busy() && desk.read(c).manager.verified.is_none(),
         "dismiss does not start a download",
@@ -1201,11 +1280,7 @@ fn verify_package_card(
         tag
     });
     report.capture("tools-package-download", w, c)?;
-    if wide {
-        click(284., 444., w, c);
-    } else {
-        desk.update(c, |s, c| s.cancel_package(w, c));
-    }
+    hit("cancel-package", w, c)?;
     report.test(
         desk.read(c)
             .manager
@@ -1255,12 +1330,7 @@ fn verify_package_card(
         c.notify();
     });
     report.capture("tools-desktop-add-review", w, c)?;
-    click(
-        if wide { 284. } else { 171. },
-        if wide { 363. } else { 356. },
-        w,
-        c,
-    );
+    hit("first-install-confirm", w, c)?;
     report.test(
         !desk.read(c).manager.confirming()
             && !desk.read(c).manager.busy()
@@ -1275,12 +1345,7 @@ fn verify_package_card(
         tag
     });
     report.capture("tools-desktop-add-progress", w, c)?;
-    click(
-        if wide { 268. } else { 150. },
-        if wide { 322. } else { 315. },
-        w,
-        c,
-    );
+    hit("first-install-cancel", w, c)?;
     report.test(
         desk.read(c)
             .manager

@@ -95,6 +95,7 @@ fn setup(
         active: Some(Arc::new(())),
         provisioning: Default::default(),
         approved_install: Default::default(),
+        personal: Default::default(),
     };
     (session, service)
 }

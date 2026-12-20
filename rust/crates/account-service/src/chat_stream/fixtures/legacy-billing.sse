@@ -1,0 +1,4 @@
+:
+
+event: error
+data: {"error":{"message":"insufficient balance","type":"billing_error"}}

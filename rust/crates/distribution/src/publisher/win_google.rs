@@ -59,19 +59,17 @@ pub fn probe_google_desktop(arch: &str) -> Result<Option<GoogleDesktopProbe>> {
 }
 
 fn local_app_data() -> Result<PathBuf> {
+    known_folder(&FOLDERID_LocalAppData)
+}
+
+pub(super) fn known_folder(id: &windows_sys::core::GUID) -> Result<PathBuf> {
     // Ask the shell for the current user's actual folder without creating or
     // traversing it. Ignore inherited LOCALAPPDATA, PATH and registry commands.
     let mut raw = ptr::null_mut();
     // SAFETY: the Shell supplies a CoTaskMem-allocated, NUL-terminated path on
     // success. Release the output on both success and failure, per the API.
-    let status = unsafe {
-        SHGetKnownFolderPath(
-            &FOLDERID_LocalAppData,
-            KF_FLAG_DONT_VERIFY as u32,
-            ptr::null_mut(),
-            &mut raw,
-        )
-    };
+    let status =
+        unsafe { SHGetKnownFolderPath(id, KF_FLAG_DONT_VERIFY as u32, ptr::null_mut(), &mut raw) };
     let mut result = Err(PATH);
     if status == 0 && !raw.is_null() {
         // SAFETY: read only through the first terminator of the returned path.
@@ -111,7 +109,7 @@ fn local_root(root: &Path) -> Result<()> {
     tools::check_directory(root).map_err(|_| PATH)
 }
 
-fn directory(path: &Path) -> Result<Option<File>> {
+pub(super) fn directory(path: &Path) -> Result<Option<File>> {
     let mut options = OpenOptions::new();
     options
         .access_mode(FILE_READ_ATTRIBUTES)
@@ -190,7 +188,11 @@ fn probe_at(
 /// Only an explicitly empty security directory permits unverified inventory.
 /// A missing, malformed or unverifiable certificate entry must not fall back
 /// to the unsigned branch because WinVerifyTrust itself returned an error.
-fn embedded_certificate(file: &mut (impl Read + Seek), bytes: u64, arch: &str) -> Result<bool> {
+pub(super) fn embedded_certificate(
+    file: &mut (impl Read + Seek),
+    bytes: u64,
+    arch: &str,
+) -> Result<bool> {
     let expected = match arch {
         "x64" => IMAGE_FILE_MACHINE_AMD64,
         "arm64" => IMAGE_FILE_MACHINE_ARM64,
@@ -237,7 +239,7 @@ fn embedded_certificate(file: &mut (impl Read + Seek), bytes: u64, arch: &str) -
 /// Return a bounded view into the version block, never a slice constructed
 /// from an unchecked resource pointer. Binary lengths are bytes, strings
 /// use UTF-16 code units including the terminator.
-fn query<'a>(block: &'a [u8], name: &str, width: usize) -> Result<&'a [u8]> {
+pub(super) fn query<'a>(block: &'a [u8], name: &str, width: usize) -> Result<&'a [u8]> {
     let key: Vec<u16> = name.encode_utf16().chain([0]).collect();
     let mut value = ptr::null_mut();
     let mut count = 0;
@@ -257,7 +259,7 @@ fn query<'a>(block: &'a [u8], name: &str, width: usize) -> Result<&'a [u8]> {
         .ok_or(VERSION)
 }
 
-fn version_string(block: &[u8], table: &str, key: &str) -> Result<String> {
+pub(super) fn version_string(block: &[u8], table: &str, key: &str) -> Result<String> {
     let text = query(block, &format!(r"\StringFileInfo\{table}\{key}"), 2)?;
     if !(4..=512).contains(&text.len()) || !text.ends_with(&[0, 0]) {
         return Err(VERSION);
@@ -271,7 +273,7 @@ fn version_string(block: &[u8], table: &str, key: &str) -> Result<String> {
     String::from_utf16(&units).map_err(|_| VERSION)
 }
 
-fn release(info: VS_FIXEDFILEINFO) -> Result<String> {
+pub(super) fn release(info: VS_FIXEDFILEINFO) -> Result<String> {
     if info.dwSignature != VS_FFI_SIGNATURE as u32
         || info.dwFileType != VFT_APP as u32
         || (info.dwProductVersionMS == 0 && info.dwProductVersionLS == 0)

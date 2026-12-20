@@ -1,16 +1,23 @@
 //! 只接受本机硬盘上的普通目录，在每层目录处停止重解析。
 use std::fs::{File, OpenOptions};
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
+use std::os::windows::ffi::OsStringExt;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_DEVICE, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
-    FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
-    QueryDosDeviceW,
+    BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DEVICE, FILE_ATTRIBUTE_OFFLINE,
+    FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+    GetFileInformationByHandle, QueryDosDeviceW,
+};
+use windows_sys::Win32::System::Com::CoTaskMemFree;
+use windows_sys::Win32::UI::Shell::{
+    FOLDERID_ProgramData, KF_FLAG_DONT_VERIFY, SHGetKnownFolderPath,
 };
 
-use super::Evidence;
+use super::{Evidence, npm::MANIFEST_LIMIT};
 
 const SKIP: u32 = FILE_ATTRIBUTE_DEVICE
     | FILE_ATTRIBUTE_REPARSE_POINT
@@ -37,6 +44,37 @@ fn local_volume(device: &str) -> bool {
     device
         .strip_prefix(r"\Device\HarddiskVolume")
         .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+// The inherited ProgramData variable cannot identify an installation as
+// managed. Ask the shell for the location without creating or traversing it.
+#[allow(unsafe_code)]
+pub(super) fn program_data() -> Option<std::ffi::OsString> {
+    let mut raw = std::ptr::null_mut();
+    // SAFETY: SHGetKnownFolderPath returns a CoTaskMem allocation on success.
+    // Read only up to its terminator and release the output even on failure.
+    unsafe {
+        let status = SHGetKnownFolderPath(
+            &FOLDERID_ProgramData,
+            KF_FLAG_DONT_VERIFY as u32,
+            std::ptr::null_mut(),
+            &mut raw,
+        );
+        let mut result = None;
+        if status == 0 && !raw.is_null() {
+            let mut n = 0;
+            while n < 768 && *raw.add(n) != 0 {
+                n += 1;
+            }
+            if (1..768).contains(&n) {
+                result = Some(std::ffi::OsString::from_wide(std::slice::from_raw_parts(
+                    raw, n,
+                )));
+            }
+        }
+        CoTaskMemFree(raw.cast());
+        result
+    }
 }
 
 fn valid_part(name: &str) -> bool {
@@ -112,7 +150,19 @@ fn check_attributes(attributes: u32) -> Result<(), Evidence> {
     Ok(())
 }
 
-// 只申请属性权限。禁止离线内容召回，打开重解析点本身，绝不读目标内容。
+#[allow(unsafe_code)]
+fn single_link(file: &File) -> Result<(), Evidence> {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: file keeps the handle alive and info is a writable local value.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0
+        || info.nNumberOfLinks != 1
+    {
+        return Err(Evidence::Unconfirmed);
+    }
+    Ok(())
+}
+
+// 入口只申请属性权限，禁止离线内容召回，打开重解析点本身。
 fn inspect(path: &Path, directory: bool) -> Result<File, Evidence> {
     let file = OpenOptions::new()
         .access_mode(FILE_READ_ATTRIBUTES)
@@ -127,11 +177,12 @@ fn inspect(path: &Path, directory: bool) -> Result<File, Evidence> {
         })?;
     let meta = file.metadata().map_err(|_| Evidence::Unconfirmed)?;
     check_attributes(meta.file_attributes())?;
-    if (directory && meta.is_dir()) || (!directory && meta.is_file()) {
-        Ok(file)
-    } else {
-        Err(Evidence::NotDetected)
+    if !directory && meta.is_file() {
+        single_link(&file)?;
+    } else if !directory || !meta.is_dir() {
+        return Err(Evidence::NotDetected);
     }
+    Ok(file)
 }
 
 pub(super) struct Directory {
@@ -161,14 +212,57 @@ impl Directory {
         })
     }
 
-    pub(super) fn entry(&self, name: &'static str) -> Evidence {
+    pub(super) fn entry(&self, name: &'static str) -> Result<File, Evidence> {
         if !valid_part(name) {
-            return Evidence::Unconfirmed;
+            return Err(Evidence::Unconfirmed);
         }
-        match inspect(&self.root.join(name), false) {
-            Ok(_) => Evidence::Found,
-            Err(state) => state,
+        inspect(&self.root.join(name), false)
+    }
+
+    pub(super) fn package_entry(&self, relative: &'static str) -> Result<(), Evidence> {
+        let entry = match relative.split_once('/') {
+            Some(("bin", name)) => Self::open(&self.root.join("bin"))?.entry(name)?,
+            Some(_) => return Err(Evidence::Unconfirmed),
+            None => self.entry(relative)?,
+        };
+        if entry.metadata().map_err(|_| Evidence::Unconfirmed)?.len() == 0 {
+            return Err(Evidence::Unconfirmed);
         }
+        Ok(())
+    }
+
+    // Only this fixed name is opened for data. Hold the attribute-only handle
+    // and all parent handles throughout. Neither handle shares delete or write.
+    pub(super) fn manifest(&self) -> Result<Vec<u8>, Evidence> {
+        let guard = self
+            .entry("package.json")
+            .map_err(|_| Evidence::Unconfirmed)?;
+        let len = guard.metadata().map_err(|_| Evidence::Unconfirmed)?.len();
+        if !(1..=MANIFEST_LIMIT).contains(&len) {
+            return Err(Evidence::Unconfirmed);
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_NO_RECALL | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(self.root.join("package.json"))
+            .map_err(|_| Evidence::Unconfirmed)?;
+        let meta = file.metadata().map_err(|_| Evidence::Unconfirmed)?;
+        check_attributes(meta.file_attributes())?;
+        if !meta.is_file() || meta.len() != len {
+            return Err(Evidence::Unconfirmed);
+        }
+        single_link(&file)?;
+        let mut bytes = Vec::with_capacity(len as usize);
+        (&file)
+            .take(MANIFEST_LIMIT + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| Evidence::Unconfirmed)?;
+        if bytes.len() as u64 != len {
+            return Err(Evidence::Unconfirmed);
+        }
+        single_link(&file)?;
+        Ok(bytes)
     }
 }
 

@@ -1,17 +1,17 @@
 //! Render only the customer-visible fields of a single usage snapshot.
 use super::billing::cost;
-use super::view::panel;
+use super::view::{AccountTheme, panel};
 use super::*;
 use xingmang_account_service::details::*;
 
-fn fact(label: &'static str, value: impl Into<String>) -> Div {
+fn fact(style: AccountTheme, label: &'static str, value: impl Into<String>) -> Div {
     let value: String = value.into();
     row()
         .items_start()
         .min_w_0()
         .gap(px(10.))
         .line_height(px(20.))
-        .child(small(label).w(px(102.)).flex_shrink_0())
+        .child(style.note(label).w(px(102.)).flex_shrink_0())
         .child(div().flex_1().min_w_0().text_size(px(14.)).child(value))
 }
 
@@ -29,15 +29,16 @@ fn wrapped(text: &str, width: f32) -> String {
     out
 }
 
-fn section(title: &'static str) -> Div {
-    panel()
+fn section(style: AccountTheme, title: &'static str) -> Div {
+    panel(style)
         .p(px(16.))
         .gap(px(10.))
-        .child(heading(title))
-        .child(rule())
+        .child(style.title(title))
+        .child(style.divider())
 }
 
 fn figures<T, const N: usize>(
+    style: AccountTheme,
     values: [(&'static str, Option<T>); N],
     display: impl Fn(T) -> String,
 ) -> Option<Div> {
@@ -52,12 +53,12 @@ fn figures<T, const N: usize>(
         let mut line = row()
             .items_start()
             .gap(px(16.))
-            .child(fact(name, value.clone()).flex_1());
+            .child(fact(style, name, value.clone()).flex_1());
         if value.len() <= 16
             && items.peek().is_some_and(|(_, v)| v.len() <= 16)
             && let Some((name, value)) = items.next()
         {
-            line = line.child(fact(name, value).flex_1());
+            line = line.child(fact(style, name, value).flex_1());
         }
         grid = grid.child(line);
     }
@@ -68,8 +69,9 @@ fn usd(value: f64) -> String {
     cost(Some(value))
 }
 
-fn rates(p: &UsageUnitPrices) -> Option<Div> {
+fn rates(style: AccountTheme, p: &UsageUnitPrices) -> Option<Div> {
     figures(
+        style,
         [
             ("输入", p.input),
             ("输出", p.output),
@@ -86,7 +88,7 @@ fn rates(p: &UsageUnitPrices) -> Option<Div> {
     )
 }
 
-fn tier_view(tier: &UsageTier, width: f32) -> Div {
+fn tier_view(style: AccountTheme, tier: &UsageTier, width: f32) -> Div {
     let conditions = tier.conditions.iter().map(|condition| {
         let name = match condition.variable {
             "input" => "输入",
@@ -101,11 +103,15 @@ fn tier_view(tier: &UsageTier, width: f32) -> Div {
         .gap(px(8.))
         .p(px(12.))
         .rounded(px(9.))
-        .bg(rgb(if tier.matched { ACTIVE } else { NIGHT }))
+        .bg(rgb(if tier.matched {
+            style.pick(0xe8f5ef, 0x1d342c)
+        } else {
+            style.well
+        }))
         .child(
             row()
                 .gap(px(10.))
-                .when(tier.matched, |d| d.child(badge("本次命中", GOLD)))
+                .when(tier.matched, |d| d.child(badge("本次命中", style.ok)))
                 .child(
                     div()
                         .min_w_0()
@@ -120,12 +126,16 @@ fn tier_view(tier: &UsageTier, width: f32) -> Div {
                 ),
         )
         .when(!tier.conditions.is_empty(), |d| {
-            d.child(small(conditions.collect::<Vec<_>>().join(" 且 ")).line_height(px(20.)))
+            d.child(
+                style
+                    .note(conditions.collect::<Vec<_>>().join(" 且 "))
+                    .line_height(px(20.)),
+            )
         })
-        .when_some(rates(&tier.prices), |d, rates| d.child(rates))
+        .when_some(rates(style, &tier.prices), |d, rates| d.child(rates))
 }
 
-fn pricing(details: &UsageDetails, width: f32) -> Option<Div> {
+fn pricing(style: AccountTheme, details: &UsageDetails, width: f32) -> Option<Div> {
     let p = &details.pricing;
     let mode = match p.mode {
         UsageBillingMode::Token => Some("按 Token"),
@@ -154,30 +164,31 @@ fn pricing(details: &UsageDetails, width: f32) -> Option<Div> {
                 .map(|v| if v { "已应用" } else { "未应用" }.to_owned()),
         ),
     ];
-    let meta = figures(meta, |value| value);
-    let prices = p.unit_prices.as_ref().and_then(rates);
+    let meta = figures(style, meta, |value| value);
+    let prices = p.unit_prices.as_ref().and_then(|v| rates(style, v));
     if meta.is_none() && prices.is_none() && p.tiers.is_empty() && p.matched_tier.is_none() {
         return None;
     }
-    let mut view = section("计费明细").when_some(meta, |d, meta| d.child(meta));
+    let mut view = section(style, "计费明细").when_some(meta, |d, meta| d.child(meta));
     if let Some(name) = &p.matched_tier {
-        view = view.child(fact("服务返回档位", wrapped(name, width)));
+        view = view.child(fact(style, "服务返回档位", wrapped(name, width)));
     }
     if !p.tiers.is_empty() {
         view = view
-            .child(small("各档单价按每百万 Token 计，未计入倍率。"))
-            .children(p.tiers.iter().map(|tier| tier_view(tier, width)));
+            .child(style.note("各档单价按每百万 Token 计，未计入倍率。"))
+            .children(p.tiers.iter().map(|tier| tier_view(style, tier, width)));
     } else if let Some(prices) = prices {
         view = view
-            .child(small("每百万 Token 单价，未计入倍率。"))
+            .child(style.note("每百万 Token 单价，未计入倍率。"))
             .child(prices);
     }
     Some(view)
 }
 
-fn usage(record: &UsageRecord) -> Option<Div> {
+fn usage(style: AccountTheme, record: &UsageRecord) -> Option<Div> {
     let d = &record.details;
     let tokens = figures(
+        style,
         [
             ("输入", record.prompt_tokens),
             ("输出", record.completion_tokens),
@@ -190,11 +201,12 @@ fn usage(record: &UsageRecord) -> Option<Div> {
         ],
         |n| n.to_string(),
     )?;
-    Some(section("Token 用量").child(tokens))
+    Some(section(style, "Token 用量").child(tokens))
 }
 
-fn breakdown(c: &UsageCosts) -> Option<Div> {
+fn breakdown(style: AccountTheme, c: &UsageCosts) -> Option<Div> {
     let parts = figures(
+        style,
         [
             ("输入费用", c.input),
             ("输出费用", c.output),
@@ -211,18 +223,18 @@ fn breakdown(c: &UsageCosts) -> Option<Div> {
         return None;
     }
     Some(
-        section("费用构成")
+        section(style, "费用构成")
             .when_some(parts, |d, parts| d.child(parts))
             .when(c.image_input.is_some() || c.image_output.is_some(), |d| {
-                d.child(small(
-                    "图像费用可能已包含在输入或输出费用中，合计以服务返回值为准。",
-                ))
+                d.child(style.note("图像费用可能已包含在输入或输出费用中，合计以服务返回值为准。"))
             })
-            .when_some(before, |d, total| d.child(fact("总费用", usd(total)))),
+            .when_some(before, |d, total| {
+                d.child(fact(style, "总费用", usd(total)))
+            }),
     )
 }
 
-fn stream_view(stream: &UsageStreamStatus) -> Option<Div> {
+fn stream_view(style: AccountTheme, stream: &UsageStreamStatus) -> Option<Div> {
     let fields = [
         ("流状态", stream.status.map(str::to_owned)),
         ("结束原因", stream.end_reason.map(str::to_owned)),
@@ -233,18 +245,18 @@ fn stream_view(stream: &UsageStreamStatus) -> Option<Div> {
         return None;
     }
     Some(
-        section("流式响应")
+        section(style, "流式响应")
             .children(
                 fields
                     .into_iter()
-                    .filter_map(|(k, v)| v.map(|v| fact(k, v))),
+                    .filter_map(|(k, v)| v.map(|v| fact(style, k, v))),
             )
             .children(
                 stream
                     .errors
                     .iter()
                     .enumerate()
-                    .map(|(i, error)| fact("错误详情", format!("{}. {error}", i + 1))),
+                    .map(|(i, error)| fact(style, "错误详情", format!("{}. {error}", i + 1))),
             ),
     )
 }
@@ -257,19 +269,14 @@ impl Desk {
         width: f32,
         cx: &Context<Self>,
     ) -> Div {
+        let style = AccountTheme::new(self.light);
         let d = &record.details;
         let request = record.request_id.as_deref().filter(|id| !id.is_empty());
-        let color = match record.status {
-            UsageStatus::Success => MINT,
-            UsageStatus::FailedCharged | UsageStatus::FailedFree | UsageStatus::FailedUnknown => {
-                GOLD
-            }
-            _ => BLUE,
-        };
+        let color = style.status(record.status);
         let title = row()
             .gap(px(12.))
             .child(badge(record.status.label(), color))
-            .child(small(when.to_owned()))
+            .child(style.note(when.to_owned()))
             .child(gap())
             .when(request.is_some(), |d| {
                 d.child(
@@ -278,11 +285,15 @@ impl Desk {
                         .h(px(30.))
                         .px(px(9.))
                         .text_size(px(13.))
-                        .text_color(rgb(BLUE))
+                        .text_color(rgb(style.info))
                         .child("复制请求编号"),
                 )
             });
-        let mut summary = panel().p(px(16.)).gap(px(9.)).child(title).child(rule());
+        let mut summary = panel(style)
+            .p(px(16.))
+            .gap(px(9.))
+            .child(title)
+            .child(style.divider());
         if matches!(
             record.status,
             UsageStatus::Success | UsageStatus::FailedCharged
@@ -292,6 +303,7 @@ impl Desk {
                 _ => "实际费用",
             };
             summary = summary.child(fact(
+                style,
                 label,
                 record.cost_usd.map_or_else(|| "未提供".into(), usd),
             ));
@@ -309,6 +321,7 @@ impl Desk {
             ("图像尺寸", d.image_size.as_deref()),
         ];
         let times = figures(
+            style,
             [
                 ("耗时", record.duration_ms),
                 ("首次响应", d.first_response_time_ms),
@@ -319,13 +332,17 @@ impl Desk {
             .children(
                 fields
                     .into_iter()
-                    .filter_map(|(k, v)| v.map(|v| fact(k, wrapped(v, width)))),
+                    .filter_map(|(k, v)| v.map(|v| fact(style, k, wrapped(v, width)))),
             )
             .when_some(d.image_count, |d, count| {
-                d.child(fact("图像数量", format!("{count} 张")))
+                d.child(fact(style, "图像数量", format!("{count} 张")))
             })
             .when_some(record.is_stream, |d, stream| {
-                d.child(fact("响应方式", if stream { "流式" } else { "非流式" }))
+                d.child(fact(
+                    style,
+                    "响应方式",
+                    if stream { "流式" } else { "非流式" },
+                ))
             })
             .when_some(times, |d, times| d.child(times));
         stack()
@@ -333,11 +350,15 @@ impl Desk {
             .min_w_0()
             .gap(px(if width < 740. { 12. } else { 16. }))
             .child(summary)
-            .when_some(d.stream_status.as_ref().and_then(stream_view), |d, v| {
-                d.child(v)
-            })
-            .when_some(usage(record), |d, v| d.child(v))
-            .when_some(d.costs.as_ref().and_then(breakdown), |d, v| d.child(v))
-            .when_some(pricing(d, width), |d, v| d.child(v))
+            .when_some(
+                d.stream_status.as_ref().and_then(|v| stream_view(style, v)),
+                |d, v| d.child(v),
+            )
+            .when_some(usage(style, record), |d, v| d.child(v))
+            .when_some(
+                d.costs.as_ref().and_then(|v| breakdown(style, v)),
+                |d, v| d.child(v),
+            )
+            .when_some(pricing(style, d, width), |d, v| d.child(v))
     }
 }

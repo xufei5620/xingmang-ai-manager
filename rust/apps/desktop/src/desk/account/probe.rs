@@ -1,8 +1,11 @@
 //! Hidden-window checks use the same controls and transitions as the application.
 //! "ui-tests" makes the HTTPS client unavailable to the controller.
 use super::*;
+mod keys;
+mod personal;
+mod recovery;
 use crate::{
-    desk::checks::{Report, click, key},
+    desk::checks::{Report, hit, key},
     probe::draw,
 };
 
@@ -16,12 +19,11 @@ pub(in crate::desk) fn exercise(
         desk.update(c, |s, c| s.account_do(cmd, w, c));
         draw(w, c);
     };
-    click(34., 335., w, c);
+    hit("sidebar-user", w, c)?;
     report.test(
         desk.read(c).nav.page() == Page::Account,
         "pointer reaches account page",
     )?;
-    let narrow = w.viewport_size().width < px(1010.);
     report.capture("login", w, c)?;
     let a = &desk.read(c).account;
     report.test(
@@ -29,13 +31,13 @@ pub(in crate::desk) fn exercise(
         "offline account opens without real inputs",
     )?;
     let legacy = a.realm == Realm::Legacy;
+    recovery::exercise(desk, report, w, c)?;
     go(Do::Verify, w, c);
     report.test(
         desk.read(c).account.notice.is_none(),
         "hidden factor action ignored",
     )?;
-    let (x, y) = if narrow { (510., 293.) } else { (840., 328.) };
-    click(x, y, w, c);
+    hit("account-login", w, c)?;
     report.test(
         desk.read(c).account.ask && !desk.read(c).account.agreed,
         "login asks before continuing",
@@ -85,6 +87,8 @@ pub(in crate::desk) fn exercise(
         "profile checked against correct account realm",
     )?;
     report.capture("profile", w, c)?;
+    personal::exercise(desk, report, w, c)?;
+    keys::exercise(desk, report, w, c)?;
     billing::probe::exercise(desk, report, w, c)?;
     go(Do::Refresh, w, c);
     report.test(

@@ -46,6 +46,7 @@ impl LogQuery {
         self.page_size
     }
 
+    #[cfg(any(test, feature = "https", feature = "sample"))]
     pub(crate) fn pairs(&self, stats: bool) -> Vec<(&'static str, String)> {
         // 历史站列表与统计共用完整参数。星芒站统计不接收分页及两个请求编号。
         if self.realm == Realm::Xingmang && stats {

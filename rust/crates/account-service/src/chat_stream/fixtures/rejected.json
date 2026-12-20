@@ -1,0 +1,1 @@
+{"error":{"message":"Authorization: Bearer sample-redacted at https://private.example.invalid/path","type":"forbidden"}}

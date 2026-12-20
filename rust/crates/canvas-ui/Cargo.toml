@@ -6,5 +6,6 @@ publish = false
 
 [dependencies]
 xingmang-canvas-core.workspace = true
+xingmang-media.workspace = true
 gpui.workspace = true
 image = { workspace = true, features = ["png"] }

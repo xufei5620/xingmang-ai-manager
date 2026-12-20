@@ -55,7 +55,7 @@ pub(super) fn node_runtime(root: &Path, cancel: &AtomicBool) -> Result<()> {
     running(cancel)
 }
 
-fn digest_with(root: &Path, cancel: &AtomicBool, limit: usize) -> Result<String> {
+pub(super) fn digest_with(root: &Path, cancel: &AtomicBool, limit: usize) -> Result<String> {
     let mut files = Vec::new();
     collect(root, 0, &mut files, limit)?;
     files.sort_unstable();

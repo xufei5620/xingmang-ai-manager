@@ -33,6 +33,12 @@ fn log_path(store: &ConfigStore) -> PathBuf {
     store.folder().join(HISTORY).join(LOG)
 }
 
+pub(super) fn pending(store: &ConfigStore) -> Result<bool> {
+    let path = log_path(store);
+    local::parent(&path).map_err(storage)?;
+    local::exists(&path).map_err(|_| DAMAGED)
+}
+
 fn sync_parent(path: &Path) {
     // Match install's best-effort directory durability on supported filesystems.
     #[cfg(unix)]
@@ -396,13 +402,11 @@ fn decode(store: &ConfigStore, guard: &Guard, journal: &Journal) -> Result<Vec<E
 // a prefix of changed destinations in the new state. A reverse rename has
 // the original bytes but its own recorded file ID, never an arbitrary ID.
 pub(super) fn recover(store: &ConfigStore, guard: Option<&Guard>) -> Result<()> {
-    let path = log_path(store);
-    local::parent(&path).map_err(storage)?;
-    if !local::exists(&path).map_err(|_| DAMAGED)? {
+    if !pending(store)? {
         return Ok(());
     }
     let guard = guard.ok_or(DAMAGED)?;
-    let journal = Journal::load(path)?;
+    let journal = Journal::load(log_path(store))?;
     journal.check(guard)?;
     // A transaction prepares all private subdirectories before it creates
     // the journal. Never recreate a missing hierarchy during recovery.
