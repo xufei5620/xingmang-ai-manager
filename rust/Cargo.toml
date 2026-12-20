@@ -1,0 +1,59 @@
+[workspace]
+resolver = "3"
+members = [
+    "apps/desktop",
+    "crates/account-core",
+    "crates/billing-core",
+    "crates/account-service",
+    "crates/route-policy",
+    "crates/records",
+    "crates/install-core",
+    "crates/cli-config",
+    "crates/distribution",
+    "crates/desktop-install",
+    "crates/canvas-core",
+    "crates/canvas-ui",
+    "crates/flow",
+    "crates/legacy-import",
+    "crates/media",
+    "crates/storage",
+    "crates/tool-planner",
+    "tools/parity",
+    "tools/cli-trial",
+]
+default-members = ["apps/desktop"]
+
+[workspace.package]
+version = "0.1.0-dev.1"
+edition = "2024"
+
+[workspace.dependencies]
+xingmang-install-core = { path = "crates/install-core" }
+xingmang-cli-config = { path = "crates/cli-config" }
+xingmang-distribution = { path = "crates/distribution" }
+xingmang-desktop-install = { path = "crates/desktop-install" }
+zeroize = "1.9"
+xingmang-account-service = { path = "crates/account-service" }
+xingmang-billing-core = { path = "crates/billing-core" }
+xingmang-account-core = { path = "crates/account-core" }
+xingmang-route-policy = { path = "crates/route-policy" }
+xingmang-records = { path = "crates/records" }
+xingmang-canvas-core = { path = "crates/canvas-core" }
+xingmang-canvas-ui = { path = "crates/canvas-ui" }
+xingmang-flow = { path = "crates/flow" }
+xingmang-legacy-import = { path = "crates/legacy-import" }
+xingmang-media = { path = "crates/media" }
+xingmang-storage = { path = "crates/storage" }
+xingmang-tool-planner = { path = "crates/tool-planner" }
+gpui = "=0.3.0"
+gpui-kit = { version = "=1.0.0", default-features = false, features = ["gpui-pre", "component", "assets", "x11"] }
+gpui-component = "=1.0.0"
+image = { version = "=0.25.10", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+
+[profile.release]
+debug = false
+opt-level = 2
+strip = "debuginfo"

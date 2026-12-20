@@ -1,0 +1,33 @@
+[package]
+name = "xingmang-distribution"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+xingmang-storage.workspace = true
+xingmang-install-core.workspace = true
+xingmang-tool-planner.workspace = true
+sha2 = "0.11"
+base64 = "=0.22.1"
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+reqwest = { version = "=0.12.28", default-features = false, features = ["rustls-tls-webpki-roots"] }
+tokio = { version = "1", features = ["rt","time","net"] }
+jiff = "0.2"
+flate2 = "1"
+brotli = "8"
+tar = { version = "0.4", default-features = false }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.6", features = ["fs"] }
+
+[dev-dependencies]
+roxmltree = "=0.21.3"
+zip = { version = "=9.10.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[target.'cfg(windows)'.dependencies]
+roxmltree = "=0.21.3"
+zip = { version = "=9.10.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation","Win32_Storage_FileSystem", "Win32_Security_Cryptography", "Win32_Security_WinTrust", "Win32_Security_Cryptography_Catalog", "Win32_Security_Cryptography_Sip", "Win32_System_Threading", "Win32_System_SystemInformation", "Win32_Security", "Win32_UI_Shell", "Win32_System_Com","Win32_System_WindowsProgramming"] }

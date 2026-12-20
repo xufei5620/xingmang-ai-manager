@@ -1,0 +1,43 @@
+[package]
+name = "xingmang-desktop"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[features]
+default = []
+online-account = ["xingmang-account-service/https"]
+legacy-account = []
+ui-tests = ["dep:tempfile", "dep:png", "dep:image", "gpui/test-support", "gpui-kit/test-support"]
+
+[dependencies]
+dirs = "6.0.0"
+xingmang-cli-trial = {path = "../../tools/cli-trial"}
+tempfile = { workspace = true, optional = true }
+xingmang-cli-config.workspace = true
+xingmang-distribution.workspace = true
+xingmang-desktop-install.workspace = true
+xingmang-install-core.workspace = true
+xingmang-account-core.workspace = true
+xingmang-billing-core.workspace = true
+xingmang-account-service = { workspace = true, features = ["sample"] }
+zeroize.workspace = true
+xingmang-route-policy.workspace = true
+xingmang-records.workspace = true
+xingmang-canvas-core.workspace = true
+xingmang-canvas-ui.workspace = true
+xingmang-flow.workspace = true
+xingmang-legacy-import.workspace = true
+xingmang-storage.workspace = true
+xingmang-media.workspace = true
+xingmang-tool-planner.workspace = true
+gpui.workspace = true
+gpui-kit.workspace = true
+gpui-component.workspace = true
+image = { workspace = true, optional = true }
+png = { version = "=0.17.16", optional = true }
+
+[dev-dependencies]
+tempfile.workspace = true
+gpui = { workspace = true, features = ["test-support"] }
+gpui-kit = { workspace = true, features = ["test-support"] }
