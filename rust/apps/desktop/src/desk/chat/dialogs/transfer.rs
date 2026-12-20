@@ -69,7 +69,7 @@ impl Desk {
         if !changed {
             return body.child(actions);
         }
-        let confirm = p.action(
+        let confirm = p.primary().action(
             "chat-confirm-import",
             "确认导入",
             move |s, w, c| {
@@ -94,7 +94,7 @@ impl Desk {
                 .bg(rgb(p.soft))
                 .rounded(px(8.)),
         )
-        .child(actions.child(p.primary(confirm).child("确认导入")))
+        .child(actions.child(confirm.child("确认导入")))
     }
 
     pub(super) fn transfer_sheet(&self, kind: Transfer, p: Palette, cx: &Context<Self>) -> Div {
@@ -141,13 +141,14 @@ impl Desk {
                     .child(Self::cancel_button(p, cx))
                     .when(self.can_transfer(kind), |r| {
                         r.child(
-                            p.primary(p.action(
-                                "chat-transfer-confirm",
-                                proceed,
-                                Self::confirm_transfer,
-                                cx,
-                            ))
-                            .child(proceed),
+                            p.primary()
+                                .action(
+                                    "chat-transfer-confirm",
+                                    proceed,
+                                    Self::confirm_transfer,
+                                    cx,
+                                )
+                                .child(proceed),
                         )
                     }),
             )

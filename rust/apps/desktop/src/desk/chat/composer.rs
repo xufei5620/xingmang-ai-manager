@@ -291,21 +291,23 @@ impl Desk {
             );
         let toolbar = if chat.is_busy() {
             toolbar.child(
-                p.danger(p.action(
-                    "chat-stop",
-                    "停止回复",
-                    |s, w, c| {
-                        s.chat_action(Action::Stop, w, c);
-                        s.focus_composer(w, c);
-                    },
-                    cx,
-                ))
-                .child(glyph(I::Square, 13.))
-                .child("停止"),
+                p.danger()
+                    .action(
+                        "chat-stop",
+                        "停止回复",
+                        |s, w, c| {
+                            s.chat_action(Action::Stop, w, c);
+                            s.focus_composer(w, c);
+                        },
+                        cx,
+                    )
+                    .child(glyph(I::Square, 13.))
+                    .child("停止"),
             )
         } else if can_send {
             toolbar.child(
-                p.primary(p.action("chat-send", "发送消息", Self::send_chat, cx))
+                p.primary()
+                    .action("chat-send", "发送消息", Self::send_chat, cx)
                     .child(glyph(I::ArrowUpRight, 15.))
                     .child("发送"),
             )

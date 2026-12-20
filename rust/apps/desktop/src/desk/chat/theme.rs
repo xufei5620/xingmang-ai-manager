@@ -2,7 +2,15 @@
 use super::*;
 
 #[derive(Clone, Copy)]
+enum ButtonTone {
+    Neutral,
+    Primary,
+    Danger,
+}
+
+#[derive(Clone, Copy)]
 pub(in crate::desk) struct Palette {
+    tone: ButtonTone,
     pub light: bool,
     pub bg: u32,
     pub rail: u32,
@@ -31,6 +39,7 @@ impl Palette {
         let pick = |day, night| if light { day } else { night };
         Self {
             light,
+            tone: ButtonTone::Neutral,
             bg: pick(0xfbf9f6, 0x101116),
             rail: pick(0xf4f0e8, 0x15161c),
             panel: pick(0xffffff, 0x16181e),
@@ -76,7 +85,8 @@ impl Palette {
         handler: impl Fn(&mut Desk, &mut Window, &mut Context<Desk>) + Copy + 'static,
         cx: &Context<Desk>,
     ) -> Stateful<Div> {
-        bare_action(id, handler, cx)
+        // GPUI requires each interaction style to be registered only once.
+        let button = bare_action(id, handler, cx)
             .role(Role::Button)
             .aria_label(label)
             .gap(px(5.))
@@ -84,9 +94,33 @@ impl Palette {
             .px(px(8.))
             .text_size(px(12.5))
             .justify_center()
-            .text_color(rgb(self.detail))
-            .hover(move |v| v.bg(rgb(self.hover)).text_color(rgb(self.text)))
-            .focus_visible(move |v| v.border_1().border_color(rgb(self.focus)))
+            .text_color(rgb(self.detail));
+        let (button, bg, text, focus) = match self.tone {
+            ButtonTone::Neutral => (button, self.hover, self.text, self.focus),
+            ButtonTone::Primary => (
+                button
+                    .bg(rgb(self.primary))
+                    .text_color(rgb(self.ink))
+                    .px(px(13.))
+                    .font_weight(FontWeight::SEMIBOLD),
+                if self.light { 0x203d69 } else { 0xf0d7a1 },
+                self.ink,
+                self.ink,
+            ),
+            ButtonTone::Danger => (
+                button
+                    .bg(rgb(0xae2727))
+                    .text_color(rgb(0xffffff))
+                    .px(px(13.))
+                    .font_weight(FontWeight::SEMIBOLD),
+                0x8c1919,
+                0xffffff,
+                0xffffff,
+            ),
+        };
+        button
+            .hover(move |v| v.bg(rgb(bg)).text_color(rgb(text)))
+            .focus_visible(move |v| v.border_1().border_color(rgb(focus)))
     }
 
     pub(super) fn action(
@@ -123,24 +157,18 @@ impl Palette {
             .child(glyph(icon, 16.))
     }
 
-    pub fn primary(self, v: Stateful<Div>) -> Stateful<Div> {
-        v.bg(rgb(self.primary))
-            .text_color(rgb(self.ink))
-            .px(px(13.))
-            .font_weight(FontWeight::SEMIBOLD)
-            .hover(move |s| {
-                s.bg(rgb(if self.light { 0x203d69 } else { 0xf0d7a1 }))
-                    .text_color(rgb(self.ink))
-            })
-            .focus_visible(move |s| s.border_1().border_color(rgb(self.ink)))
+    pub fn primary(self) -> Self {
+        Self {
+            tone: ButtonTone::Primary,
+            ..self
+        }
     }
 
-    pub fn danger(self, v: Stateful<Div>) -> Stateful<Div> {
-        v.bg(rgb(0xae2727))
-            .text_color(rgb(0xffffff))
-            .px(px(13.))
-            .font_weight(FontWeight::SEMIBOLD)
-            .hover(|s| s.bg(rgb(0x8c1919)).text_color(rgb(0xffffff)))
+    pub fn danger(self) -> Self {
+        Self {
+            tone: ButtonTone::Danger,
+            ..self
+        }
     }
 }
 

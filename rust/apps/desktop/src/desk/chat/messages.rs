@@ -458,17 +458,18 @@ impl Desk {
             .when(!near_bottom && !chat.messages.is_empty(), |v| {
                 v.child(
                     div().absolute().bottom(px(7.)).right(px(l.pad)).child(
-                        p.primary(p.action(
-                            "chat-end",
-                            "回到最新消息",
-                            |s, _, c| {
-                                s.chat.scroll.scroll_to_bottom();
-                                c.notify();
-                            },
-                            cx,
-                        ))
-                        .child(glyph(I::ChevronDown, 13.))
-                        .child("最新消息"),
+                        p.primary()
+                            .action(
+                                "chat-end",
+                                "回到最新消息",
+                                |s, _, c| {
+                                    s.chat.scroll.scroll_to_bottom();
+                                    c.notify();
+                                },
+                                cx,
+                            )
+                            .child(glyph(I::ChevronDown, 13.))
+                            .child("最新消息"),
                     ),
                 )
             })

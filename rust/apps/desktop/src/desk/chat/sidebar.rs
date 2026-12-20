@@ -286,14 +286,15 @@ impl Desk {
                             .child(gap())
                             .when(writable, |v| {
                                 v.child(
-                                    p.primary(p.action(
-                                        "chat-new",
-                                        "新建对话",
-                                        |s, w, c| s.select_chat(None, w, c),
-                                        cx,
-                                    ))
-                                    .child(glyph(I::Plus, 14.))
-                                    .child("新建"),
+                                    p.primary()
+                                        .action(
+                                            "chat-new",
+                                            "新建对话",
+                                            |s, w, c| s.select_chat(None, w, c),
+                                            cx,
+                                        )
+                                        .child(glyph(I::Plus, 14.))
+                                        .child("新建"),
                                 )
                             })
                             .when(self.chat.drawer, |v| {

@@ -26,6 +26,10 @@ mod tools;
 use crate::chrome::*;
 const LABELS: [&str; 5] = ["山海来信", "1,000", "2,000", "5,000", "10,000"];
 fn flat(id: &'static str, cmd: Cmd, cx: &Context<Studio>) -> Stateful<Div> {
+    command_button(id, cmd, cx).hover(|s| s.bg(rgb(ROLL)).text_color(rgb(TEXT)))
+}
+
+fn command_button(id: &'static str, cmd: Cmd, cx: &Context<Studio>) -> Stateful<Div> {
     row()
         .id(id)
         .gap(px(7.))
@@ -34,7 +38,6 @@ fn flat(id: &'static str, cmd: Cmd, cx: &Context<Studio>) -> Stateful<Div> {
         .rounded(px(7.))
         .cursor_pointer()
         .text_color(rgb(0xbccadc))
-        .hover(|s| s.bg(rgb(ROLL)).text_color(rgb(TEXT)))
         .active(|s| s.bg(rgb(0x34435b)))
         .on_click(cx.listener(move |s, _, w, c| s.exec(cmd, w, c)))
 }
@@ -59,7 +62,7 @@ fn action(
     asset: I,
     cx: &Context<Studio>,
 ) -> Stateful<Div> {
-    flat(id, cmd, cx)
+    command_button(id, cmd, cx)
         .px(px(13.))
         .h(px(35.))
         .bg(rgb(GOLD))

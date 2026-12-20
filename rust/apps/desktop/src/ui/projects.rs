@@ -103,6 +103,17 @@ fn control(
     handler: impl Fn(&mut Studio, &mut Window, &mut Context<Studio>) + 'static,
     cx: &Context<Studio>,
 ) -> Stateful<Div> {
+    project_action(id, text, handler, cx)
+        .hover(|s| s.bg(rgb(ROLL)).text_color(rgb(GOLD)))
+        .active(|s| s.bg(rgb(ACTIVE)))
+}
+
+fn project_action(
+    id: impl Into<ElementId>,
+    text: impl Into<SharedString>,
+    handler: impl Fn(&mut Studio, &mut Window, &mut Context<Studio>) + 'static,
+    cx: &Context<Studio>,
+) -> Stateful<Div> {
     // GPUI dispatches Enter and Space as clicks on key-up while this
     // element still owns focus. Also handling key-down would submit twice.
     row()
@@ -117,9 +128,7 @@ fn control(
         .text_size(px(13.))
         .text_color(rgb(TEXT))
         .cursor_pointer()
-        .hover(|s| s.bg(rgb(ROLL)).text_color(rgb(GOLD)))
         .focus_visible(|s| s.bg(rgb(ACTIVE)).text_color(rgb(GOLD)))
-        .active(|s| s.bg(rgb(ACTIVE)))
         .on_click(cx.listener(move |s, _, w, c| handler(s, w, c)))
 }
 
@@ -204,7 +213,7 @@ fn project_card(
         .into_owned();
     let label = format!("{verb}项目「{name}」");
     let expected = entry.clone();
-    control(
+    project_action(
         ("file", index),
         label.clone(),
         move |s, w, c| {

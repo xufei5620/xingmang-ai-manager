@@ -213,22 +213,23 @@ impl Desk {
             .when((1..=MAX_PHRASE_LENGTH).contains(&length), |v| {
                 v.child(
                     row().child(
-                        p.primary(p.action(
-                            "chat-phrase-save",
-                            "保存当前草稿为常用语",
-                            |s, w, c| {
-                                let Some(ws) = s.conversation.workspace() else {
-                                    return;
-                                };
-                                let text = ws.active().draft.trim().to_owned();
-                                if text.encode_utf16().count() <= MAX_PHRASE_LENGTH {
-                                    s.chat_action(Action::SavePhrase(text), w, c);
-                                }
-                            },
-                            cx,
-                        ))
-                        .child(glyph(I::Plus, 14.))
-                        .child("保存当前草稿"),
+                        p.primary()
+                            .action(
+                                "chat-phrase-save",
+                                "保存当前草稿为常用语",
+                                |s, w, c| {
+                                    let Some(ws) = s.conversation.workspace() else {
+                                        return;
+                                    };
+                                    let text = ws.active().draft.trim().to_owned();
+                                    if text.encode_utf16().count() <= MAX_PHRASE_LENGTH {
+                                        s.chat_action(Action::SavePhrase(text), w, c);
+                                    }
+                                },
+                                cx,
+                            )
+                            .child(glyph(I::Plus, 14.))
+                            .child("保存当前草稿"),
                     ),
                 )
             })
@@ -296,19 +297,20 @@ impl Desk {
                         .gap(px(9.))
                         .child(Self::cancel_button(p, cx))
                         .child(
-                            p.danger(p.action(
-                                "chat-confirm-delete",
-                                "确认删除",
-                                move |s, w, c| {
-                                    if s.conversation.delete_target() == Some(target) {
-                                        s.chat_action(Action::ConfirmDelete, w, c);
-                                        s.chat.drawer = false;
-                                        s.focus_composer(w, c);
-                                    }
-                                },
-                                cx,
-                            ))
-                            .child("确认删除"),
+                            p.danger()
+                                .action(
+                                    "chat-confirm-delete",
+                                    "确认删除",
+                                    move |s, w, c| {
+                                        if s.conversation.delete_target() == Some(target) {
+                                            s.chat_action(Action::ConfirmDelete, w, c);
+                                            s.chat.drawer = false;
+                                            s.focus_composer(w, c);
+                                        }
+                                    },
+                                    cx,
+                                )
+                                .child("确认删除"),
                         ),
                 )
         } else {
@@ -326,12 +328,12 @@ impl Desk {
                             .gap(px(9.))
                             .child(Self::cancel_button(p, cx))
                             .child(
-                                p.primary(p.action(
+                                p.primary().action(
                                     "chat-rename-save",
                                     "保存标题",
                                     Self::rename_chat,
                                     cx,
-                                ))
+                                )
                                 .child("保存"),
                             ),
                     ),
@@ -351,12 +353,12 @@ impl Desk {
                                 .gap(px(9.))
                                 .child(Self::cancel_button(p, cx))
                                 .child(
-                                    p.primary(p.action(
+                                    p.primary().action(
                                         "chat-confirm-retry",
                                         "确认重试",
                                         Self::retry_chat,
                                         cx,
-                                    ))
+                                    )
                                     .child("确认重试"),
                                 ),
                         )
@@ -365,12 +367,12 @@ impl Desk {
                     .child(heading("重新读取当前记录？"))
                     .child(p.note("读取成功后，尚未保存的本机修改将被放弃，无法撤销。如果读取失败，仍会保留当前内容。"))
                     .child(row().justify_end().gap(px(9.)).child(Self::cancel_button(p,cx))
-                        .child(p.danger(p.action("chat-confirm-reload","重新读取",|s,w,c| {
+                        .child(p.danger().action("chat-confirm-reload","重新读取",|s,w,c| {
                             if matches!(s.chat.sheet,Some(Sheet::Reload)) && s.conversation.can_reload() {
                                 s.chat_action(Action::Reload,w,c);
                             }
                             s.close_sheet(w,c);
-                        },cx)).child("重新读取"))),
+                        },cx).child("重新读取"))),
                 Some(Sheet::Phrases) => self.phrase_sheet(p, cx),
                 Some(Sheet::RemovePhrase(i)) => {
                     let index = *i;
@@ -384,7 +386,7 @@ impl Desk {
                                 .gap(px(9.))
                                 .child(Self::cancel_button(p, cx))
                                 .child(
-                                    p.danger(p.action(
+                                    p.danger().action(
                                         "chat-confirm-phrase-delete",
                                         "确认删除常用语",
                                         move |s, w, c| {
@@ -392,7 +394,7 @@ impl Desk {
                                             s.show_sheet(Sheet::Phrases, w, c);
                                         },
                                         cx,
-                                    ))
+                                    )
                                     .child("确认删除"),
                                 ),
                         )

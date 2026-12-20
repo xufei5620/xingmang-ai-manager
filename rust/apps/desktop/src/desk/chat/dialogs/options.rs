@@ -128,7 +128,8 @@ impl Options {
                     .child(gap())
                     .child(Desk::cancel_button(p, cx))
                     .child(
-                        p.primary(p.action("chat-apply", "应用参数", Desk::apply_options, cx))
+                        p.primary()
+                            .action("chat-apply", "应用参数", Desk::apply_options, cx)
                             .child("应用"),
                     ),
             )

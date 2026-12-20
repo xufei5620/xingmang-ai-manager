@@ -11,7 +11,15 @@ pub(in crate::desk) async fn exercise(
     report: &mut Report<'_>,
     cx: &mut AsyncApp,
 ) -> gpui::Result<()> {
-    let temp = tempfile::tempdir()?;
+    // Profile writes require a private root even on hosts with umask 022.
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("xm-backup-rehearsal-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    let temp = builder.tempdir()?;
     let store = ConfigStore::new(temp.path().to_owned(), Profile::Codex);
     let previous = main.update(cx, |_, w, c| -> gpui::Result<_> {
         let desk_state = desk.read(c);
@@ -98,7 +106,13 @@ async fn exercise_profile(
                 .find(|r| r.reason == BackupReason::Manual && r.valid)
                 .copied()
         })
-        .ok_or_else(|| Error::other("missing manual backup receipt"))?;
+        .ok_or_else(|| {
+            let detail = cx.update(|c| match desk.read(c).backups.notice {
+                Some((message, true)) => message,
+                _ => "no valid manual entry in the refreshed list",
+            });
+            Error::other(format!("missing manual backup receipt: {detail}"))
+        })?;
     store
         .commit(&snapshot()?, "model = 'fixture-two'", Some("{ }"))
         .map_err(Error::other)?;
