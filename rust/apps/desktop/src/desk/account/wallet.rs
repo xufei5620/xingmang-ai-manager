@@ -27,6 +27,7 @@ impl Panel {
             Do::Topup(topup::Action::Open) => self.wallet_tab != WalletTab::Topup,
             Do::Orders(orders::Action::Open) => self.wallet_tab != WalletTab::Orders,
             Do::Plans(plans::Action::Open) => self.wallet_tab != WalletTab::Plans,
+            Do::Topup(topup::Action::Promotion(_)) => false,
             Do::Topup(topup::Action::Shortfall(amount)) => {
                 amount > 0
                     && self.realm == Realm::Xingmang
@@ -79,6 +80,50 @@ impl Panel {
 }
 
 impl Desk {
+    pub(in crate::desk) fn can_prefill_announcement(&self) -> bool {
+        let a = &self.account;
+        self.entry == Entry::Workspace
+            && !a.busy
+            && a.realm == Realm::Xingmang
+            && a.announcement_session()
+                .is_some_and(|s| s.profile().account.realm() == a.realm)
+            && !a.checkout.active()
+            && (a.page == Screen::Profile || (a.page == Screen::Wallet && !a.wallet_nested()))
+    }
+
+    pub(in crate::desk) fn prefill_announcement(
+        &mut self,
+        amount: u64,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if amount == 0 || !self.can_prefill_announcement() || self.composing(cx) {
+            return;
+        }
+        self.run(Target::Page(Page::Account), w, cx);
+        if self.nav.page() != Page::Account || !self.can_prefill_announcement() {
+            return;
+        }
+        self.account.page = Screen::Wallet;
+        self.switch_wallet_tab(WalletTab::Topup);
+        if let Err(e) = self.topup_action(topup::Action::Promotion(amount), w, cx) {
+            self.account.notice = Some(e.message());
+        }
+        self.scrolls[Page::Account as usize].scroll_to_item(0);
+        cx.notify();
+    }
+
+    #[cfg(feature = "ui-tests")]
+    pub(in crate::desk) fn announcement_prefill_matches(&self, amount: u64, cx: &App) -> bool {
+        let a = &self.account;
+        self.nav.page() == Page::Account
+            && a.page == Screen::Wallet
+            && a.wallet_tab == WalletTab::Topup
+            && !a.checkout.active()
+            && !a.wallet_nested()
+            && a.topup.selected_amount(cx) == Some(amount)
+    }
+
     pub(super) fn open_wallet(
         &mut self,
         w: &mut Window,

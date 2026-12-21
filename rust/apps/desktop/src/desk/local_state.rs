@@ -185,6 +185,9 @@ fn merge(mut current: Appearance, loaded: Appearance, changed: u8) -> Appearance
 }
 
 impl Desk {
+    pub(in crate::desk) fn announcement_root(&self) -> Option<PathBuf> {
+        self.local.root.clone()
+    }
     pub(super) fn scanning(&self) -> bool {
         self.local.scans.is_scanning()
     }

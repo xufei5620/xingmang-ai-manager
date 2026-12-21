@@ -5,7 +5,7 @@ use distribution::{BucketAccess, Channel, Order, Origin, Setup, tickets};
 use profiles::post_install::{self as pi, Link, Skip};
 use xingmang_account_service::installation::Installation;
 
-struct Broker<'a>(&'a Installation);
+pub(super) struct Broker<'a>(pub(super) &'a Installation);
 
 impl BucketAccess for Broker<'_> {
     fn issue(&self, key: &str, _renew: bool, cancel: &AtomicBool) -> Result<tickets::Reply> {

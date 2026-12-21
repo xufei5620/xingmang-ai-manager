@@ -7,6 +7,7 @@ mod codex_preferences;
 mod desktop_add;
 mod desktop_card;
 pub(super) mod desktop_open;
+mod desktop_source;
 mod first_install;
 mod first_run;
 mod home_bridge;
@@ -128,7 +129,7 @@ enum Pending {
     Runtime(runtime::Review),
     RuntimeResult(runtime::Report),
     CodexLocale(codex_preferences::Review),
-    CheckPackage(Tool),
+    CheckPackage(desktop_source::Review),
     AddDesktop(Box<desktop_add::Confirmation>),
     OpenDesktop(Box<desktop_open::Review>),
     Source,
@@ -190,6 +191,7 @@ struct Active {
     cancel: Arc<AtomicBool>,
     progress: Arc<Mutex<Stage>>,
     package: Arc<Mutex<official::Stage>>,
+    desktop_source: &'static str,
 }
 
 struct Fields {
@@ -268,7 +270,7 @@ pub(super) struct Manager {
     codex_locale: Option<codex_preferences::Readout>,
     desktop_version: Option<(Tool, desktop::Info)>,
     cli_version: Option<distribution::cli_versions::Report>,
-    verified: Option<(Tool, official::Receipt)>,
+    verified: Option<Box<desktop_add::Confirmation>>,
     guide: bool,
     installed_desktop: Option<(Tool, inventory::Installed)>,
     buddy: Option<Vec<inventory::BuddyApp>>,
@@ -418,6 +420,7 @@ impl Manager {
             cancel: Arc::new(AtomicBool::new(false)),
             progress: Arc::new(Mutex::new(Stage::Preparing)),
             package: Arc::new(Mutex::new(official::Stage::CheckingVersion)),
+            desktop_source: "官方直连",
         });
         self.pending = None;
         self.status = None;
@@ -433,7 +436,7 @@ enum Work {
     OpenDesktop(Box<desktop_open::Review>),
     CliVersion,
     LocalDesktop,
-    Package,
+    Package(Box<desktop_source::Job>),
     DesktopVersion,
     PrepareStarter(Box<launch::Query>),
     ConfirmStarter(Box<launch::Starter>),
@@ -473,12 +476,16 @@ enum Receipt {
     Runtime(runtime::Report),
     Backups(Box<backups::Response>),
     CodexLocale(codex_preferences::Response),
-    AddedDesktop(Tool, xingmang_desktop_install::first_install::Outcome),
+    AddedDesktop(
+        Tool,
+        distribution::desktop_sources::Source,
+        xingmang_desktop_install::first_install::Outcome,
+    ),
     OpenedDesktop(Tool, &'static str),
     CliVersion(distribution::cli_versions::Report),
     LocalDesktop(Tool, inventory::Installed),
     Buddy(Vec<inventory::BuddyApp>),
-    Package(Tool, official::Receipt),
+    Package(Box<desktop_add::Confirmation>),
     Version(Tool, desktop::Info),
     Running(distribution::launch::Session, bool),
     Verified(&'static str),
@@ -501,7 +508,7 @@ impl Work {
             Work::ConfirmStarter(_) => Activity::CreateProject,
             Work::Launch(_) => Activity::Launch,
             Work::LocalDesktop => Activity::LocalDesktop,
-            Work::Package => Activity::Package,
+            Work::Package(_) => Activity::Package,
             Work::AddDesktop(_) => Activity::AddDesktop,
             Work::OpenDesktop(_) => Activity::OpenDesktop,
             Work::CliVersion | Work::DesktopVersion => Activity::DesktopVersion,
@@ -531,6 +538,12 @@ impl Work {
         package: &Mutex<official::Stage>,
     ) -> Result<Receipt> {
         if stop.load(Ordering::Relaxed) {
+            if matches!(self, Work::Package(_)) {
+                return Err(official::CANCELLED);
+            }
+            if matches!(self, Work::AddDesktop(_)) {
+                return Err(xingmang_desktop_install::first_install::CANCELLED);
+            }
             if matches!(self, Work::Runtime(_)) {
                 return Err(runtime::CANCELLED);
             }
@@ -539,7 +552,7 @@ impl Work {
             }
             return Err("操作已取消。");
         }
-        if matches!(self, Self::Package) && cfg!(feature = "ui-tests") {
+        if matches!(self, Self::Package(_)) && cfg!(any(test, feature = "ui-tests")) {
             return Err("界面测试不会下载桌面安装包。");
         }
         if matches!(self, Self::Inspect) && !root.try_exists().map_err(|_| ROOT_ERROR)? {
@@ -605,12 +618,7 @@ impl Work {
             }
             Work::AddDesktop(job) => job.run(root, tool, stop, package),
             Work::OpenDesktop(review) => review.run(root, tool, stop),
-            Work::Package => official::verify(tool, root, stop, |next| {
-                if let Ok(mut current) = package.lock() {
-                    *current = next;
-                }
-            })
-            .map(|r| Receipt::Package(tool, r)),
+            Work::Package(job) => job.run(root, tool, stop, package),
             Work::DesktopVersion => {
                 if cfg!(feature = "ui-tests") {
                     return Err("界面测试不查询厂商服务。");
@@ -780,8 +788,7 @@ impl Desk {
         if self.desktop_action(cx).is_none() {
             return;
         }
-        let m = &mut self.manager;
-        m.pending = Some(Pending::CheckPackage(m.tool));
+        self.manager.pending = Some(Pending::CheckPackage(self.package_review()));
         self.scrolls[Page::Manage as usize].scroll_to_item(0);
         w.focus(&self.focus, cx);
         cx.notify();
@@ -797,11 +804,7 @@ impl Desk {
                 )
             })
         {
-            if job.status == Activity::AddDesktop {
-                job.handoff.cancel(&job.cancel);
-            } else {
-                job.cancel.store(true, Ordering::Release);
-            }
+            job.cancel_desktop();
             cx.notify();
         }
     }
@@ -879,6 +882,8 @@ impl Desk {
         if job.status.changes_inventory() {
             self.invalidate_detection();
         }
+        let current_package = matches!(&out, Ok(Receipt::Package(item))
+            if item.review.current(self) && item.review.accepts(&item.verified));
         let m = &mut self.manager;
         // Keep the queue occupied until the OS call settles, even if the
         // user navigates away. Never display a past account's result.
@@ -953,16 +958,13 @@ impl Desk {
                 }
             }
             Ok(Receipt::CodexLocale(response)) => self.finish_codex_locale(&job, response),
-            Ok(Receipt::AddedDesktop(tool, outcome)) => {
+            Ok(Receipt::AddedDesktop(tool, source, outcome)) => {
                 if job.status == Activity::AddDesktop && tool == m.tool && job.handoff.sealed() {
                     m.record_desktop(tool, outcome.installed);
                     if outcome.cleanup_pending {
                         m.mark("安装已完成，临时文件未清理完。无需重复安装。", true);
                     } else {
-                        m.mark(
-                            "安装完成，已复检本机版本。尚未向桌面应用写入账号配置。",
-                            false,
-                        );
+                        m.mark(desktop_add::completion(source), false);
                     }
                 } else {
                     m.mark("无法确认安装结果，请重新检测本机。", true);
@@ -1006,18 +1008,18 @@ impl Desk {
                     m.mark(inventory::CANCELLED, false);
                 }
             }
-            Ok(Receipt::Package(tool, receipt)) => {
+            Ok(Receipt::Package(item)) => {
                 if job.status == Activity::Package
-                    && tool == m.tool
+                    && current_package
+                    && self.nav.page() == Page::Manage
                     && !job.cancel.load(Ordering::Acquire)
                 {
-                    if m.desktop_version
-                        .as_ref()
-                        .is_some_and(|(t, v)| *t == tool && v.version != receipt.version)
-                    {
+                    if m.desktop_version.as_ref().is_some_and(|(t, v)| {
+                        *t == item.review.tool && v.version != item.verified.version
+                    }) {
                         m.desktop_version = None;
                     }
-                    m.verified = Some((tool, receipt));
+                    m.verified = Some(item);
                 } else {
                     m.mark(official::CANCELLED, false);
                 }
@@ -1162,8 +1164,12 @@ impl Desk {
         let tag = self.manager.start(activity);
         let live = self.manager.active.as_mut().unwrap();
         live.stamp = self.account.profile_stamp();
+        if let Work::Package(item) = &job {
+            live.desktop_source = item.review.selection.label();
+        }
         if let Work::AddDesktop(item) = &job {
             live.handoff = Arc::clone(&item.gate);
+            live.desktop_source = item.source_label();
         }
         if let Work::Runtime(check) = &job {
             live.runtime = Some(check.clone());
@@ -1189,6 +1195,9 @@ impl Desk {
                         .await;
                     let refresh = this.update_in(cx, |s, _, c| {
                         let active = s.manager.serial == tag && s.manager.busy();
+                        if active && matches!(activity, Activity::Package | Activity::AddDesktop) {
+                            s.cancel_stale_desktop();
+                        }
                         if active && s.nav.page() == Page::Manage {
                             c.notify();
                         }
@@ -1411,13 +1420,15 @@ impl Desk {
                 };
                 job
             }
-            Pending::CheckPackage(t) => {
-                if t != self.manager.tool || self.desktop_action(cx).is_none() {
-                    self.dismiss_tool(w, cx);
+            Pending::CheckPackage(review) => {
+                let Some(job) = self.prepare_package(review, cx) else {
+                    self.manager.verified = None;
+                    self.manager.mark(desktop_source::CHANGED, true);
+                    cx.notify();
                     return;
-                }
+                };
                 self.manager.verified = None;
-                Work::Package
+                job
             }
             Pending::Starter(item) => Work::ConfirmStarter(item),
             item @ (Pending::Runtime(_) | Pending::Source | Pending::Location(_)) => {

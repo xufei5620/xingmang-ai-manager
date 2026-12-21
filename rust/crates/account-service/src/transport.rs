@@ -42,6 +42,8 @@ pub(super) enum Call<'a> {
     Topup(&'a Bearer, crate::topup::Operation<'a>),
     Plans(&'a Bearer, crate::plans::Operation<'a>),
     Orders(&'a Bearer, crate::orders::Operation<'a>),
+    Invite(&'a Bearer, crate::invite::Operation<'a>),
+    Notices(&'a Bearer, crate::announcements::Operation),
     Personal(&'a Bearer, crate::personal::Operation<'a>),
     GroupModels(&'a Bearer, &'a str),
     Pricing(&'a Bearer),
@@ -60,7 +62,9 @@ impl Call<'_> {
         | Self::Tool(auth, _)
         | Self::Topup(auth, _)
         | Self::Plans(auth, _)
-        | Self::Orders(auth, _) = self
+        | Self::Orders(auth, _)
+        | Self::Invite(auth, _)
+        | Self::Notices(auth, _) = self
             && auth.account.realm() != realm
         {
             return Err(Failure::WrongRealm);
@@ -70,6 +74,8 @@ impl Call<'_> {
             (_, Self::Topup(auth, op)) => return op.path(realm, auth.account),
             (_, Self::Plans(auth, op)) => return op.path(realm, auth.account),
             (_, Self::Orders(auth, op)) => return op.path(realm, auth.account),
+            (_, Self::Invite(auth, op)) => return op.path(realm, auth.account),
+            (_, Self::Notices(auth, op)) => return op.path(realm, auth.account),
             (_, Self::Personal(auth, op)) => return op.path(realm, auth.account),
             (_, Self::Generation(auth, query)) => query.path(realm, auth.account)?,
             (_, Self::Tool(_, op)) => return op.path(realm),
@@ -103,6 +109,8 @@ impl Call<'_> {
             16 * 1024
         } else if matches!(self, Self::Personal(..)) {
             128 * 1024
+        } else if let Self::Notices(_, op) = self {
+            op.limit()
         } else if matches!(self, Self::Pricing(_)) {
             crate::pricing::MAX_BYTES
         } else {
@@ -122,6 +130,8 @@ impl Call<'_> {
             | Self::Topup(auth, _)
             | Self::Plans(auth, _)
             | Self::Orders(auth, _)
+            | Self::Invite(auth, _)
+            | Self::Notices(auth, _)
                 if auth.expires_at_ms.is_some_and(|end| end <= crate::now()) =>
             {
                 Err(Failure::SessionLost)
@@ -158,6 +168,8 @@ impl Call<'_> {
             | Self::Topup(v, _)
             | Self::Plans(v, _)
             | Self::Orders(v, _)
+            | Self::Invite(v, _)
+            | Self::Notices(v, _)
             | Self::Keys(v, _)
                 if v.token.is_empty()
                     || v.token.len() > 8192
@@ -346,10 +358,10 @@ mod tls {
         fn send(&self, route: Route, call: Call<'_>) -> Result<Response, Failure> {
             let url = destination(route, &call)?;
             let limit = call.limit();
-            let timeout = Duration::from_secs(if matches!(call, Call::Logout(_)) {
-                3
-            } else {
-                10
+            let timeout = Duration::from_secs(match &call {
+                Call::Logout(_) => 3,
+                Call::Notices(_, op) => op.timeout_secs(),
+                _ => 10,
             });
             let deadline = Instant::now() + timeout;
             // No cookie jar, implicit proxy, alternate line, or retry of a mutation.
@@ -369,6 +381,8 @@ mod tls {
                 Call::Topup(_, op) => op.method(),
                 Call::Plans(_, op) => op.method(),
                 Call::Orders(_, op) => op.method(),
+                Call::Invite(_, op) => op.method(),
+                Call::Notices(_, op) => op.method(),
                 Call::Personal(_, op) => op.method(),
                 Call::Recovery(Operation::Change(..)) => reqwest::Method::PUT,
                 Call::User(_)
@@ -399,6 +413,7 @@ mod tls {
                 | Call::Topup(auth, _)
                 | Call::Plans(auth, _)
                 | Call::Orders(auth, _)
+                | Call::Invite(auth, _)
                 | Call::Personal(auth, _)
                 | Call::Tool(auth, _) => {
                     if route.realm == Realm::Xingmang {
@@ -408,6 +423,9 @@ mod tls {
                     Some(auth.token.as_str())
                 }
                 Call::Models(_, key) => Some(*key),
+                Call::Notices(auth, op) if op.authenticated() && route.realm == Realm::Legacy => {
+                    Some(auth.token.as_str())
+                }
                 _ => None,
             };
             if let Some(value) = credentials {
@@ -424,7 +442,14 @@ mod tls {
                 request = request.header("X-Security-Proof", proof);
             }
             let requires_json = route.realm == Realm::Legacy
-                && matches!(call, Call::Topup(..) | Call::Plans(..) | Call::Orders(..));
+                && matches!(
+                    call,
+                    Call::Topup(..)
+                        | Call::Plans(..)
+                        | Call::Orders(..)
+                        | Call::Invite(..)
+                        | Call::Notices(..)
+                );
             let upload = match call {
                 Call::Login(body) | Call::Verify(body) | Call::Register(body) => Some(body),
                 Call::Recovery(
@@ -437,6 +462,7 @@ mod tls {
                 Call::Topup(_, op) => op.body(),
                 Call::Plans(_, op) => op.body(),
                 Call::Orders(_, op) => op.body(),
+                Call::Invite(_, op) => op.body(),
                 Call::Personal(_, op) => op.body(),
                 _ => None,
             };

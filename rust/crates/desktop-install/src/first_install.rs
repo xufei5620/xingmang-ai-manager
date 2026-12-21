@@ -2,14 +2,17 @@
 //! Verification never authorizes an update, launch, shutdown or configuration change.
 use crate::{
     inventory::{self, Installed},
-    official::{Receipt, Stage},
+    official::{self, Receipt, Stage},
     preview,
 };
 use std::{
     path::Path,
     sync::atomic::{AtomicBool, AtomicU8, Ordering},
 };
-use xingmang_distribution::DesktopArchive;
+use xingmang_distribution::{
+    BucketAccess, DesktopArchive, DesktopBucket,
+    desktop_sources::{Plan, Source, Target},
+};
 use xingmang_storage::tools::Lock;
 use xingmang_tool_planner::Tool;
 
@@ -130,8 +133,41 @@ pub struct Request<'a> {
     pub gate: &'a Gate,
 }
 
-fn exact(expected: &Receipt, bytes: u64, sha256: [u8; 32]) -> Result<()> {
+fn approved_plan(expected: &Receipt, target: Target, has_broker: bool) -> Result<&Plan> {
+    let plan = expected.plan.as_ref().ok_or(CHANGED)?;
+    if expected.target != target
+        || plan.target() != target
+        || plan.current() != Some(expected.source)
+        || expected.version.is_empty()
+        || expected.bytes == 0
+    {
+        return Err(CHANGED);
+    }
+    match expected.source {
+        Source::Official => Ok(plan),
+        Source::Bucket | Source::StaleBucket
+            if has_broker
+                && preview::accepts_bucket(target)
+                && expected.advertised.as_deref() == Some(expected.version.as_str()) =>
+        {
+            Ok(plan)
+        }
+        _ => Err(CHANGED),
+    }
+}
+
+fn exact(
+    expected: &Receipt,
+    target: Target,
+    source: Source,
+    advertised: Option<&str>,
+    bytes: u64,
+    sha256: [u8; 32],
+) -> Result<()> {
     if expected.version.is_empty()
+        || expected.target != target
+        || expected.source != source
+        || expected.advertised.as_deref() != advertised
         || expected.bytes == 0
         || expected.bytes != bytes
         || expected.sha256 != sha256
@@ -155,6 +191,26 @@ impl Request<'_> {
     pub fn run(
         &self,
         authorize: impl Fn() -> Result<()>,
+        progress: impl FnMut(Stage),
+    ) -> Result<Outcome> {
+        self.run_from(None, authorize, progress)
+    }
+
+    /// Having a broker does not enable fallback. Reuse exactly the plan that
+    /// produced the receipt and reauthorize it against the confirming session.
+    pub fn run_with_bucket(
+        &self,
+        broker: &dyn BucketAccess,
+        authorize: impl Fn() -> Result<()>,
+        progress: impl FnMut(Stage),
+    ) -> Result<Outcome> {
+        self.run_from(Some(broker), authorize, progress)
+    }
+
+    fn run_from(
+        &self,
+        broker: Option<&dyn BucketAccess>,
+        authorize: impl Fn() -> Result<()>,
         mut progress: impl FnMut(Stage),
     ) -> Result<Outcome> {
         self.gate.begin()?;
@@ -163,6 +219,8 @@ impl Request<'_> {
             return Err(UNAVAILABLE);
         }
         authorize()?;
+        self.gate.check(self.stop)?;
+        let plan = approved_plan(self.verified, self.verified.target, broker.is_some())?;
         preflight()?;
         let lock = Lock::acquire(self.root)?;
         let check = || {
@@ -175,24 +233,52 @@ impl Request<'_> {
         progress(Stage::CheckingVersion);
         vacant(inventory::probe(self.tool, self.stop)?)?;
         let ctx = preview::context(self.tool)?;
-        check()?;
-        let download = xingmang_distribution::download_desktop(
-            ctx.target,
-            ctx.version.as_deref(),
-            ctx.request_id.as_deref(),
-            self.root,
-            self.stop,
-            |done, total| progress(Stage::Downloading(done, total)),
-        );
-        self.gate.check(self.stop)?;
-        let file = download?;
-        progress(Stage::Verifying);
-        if file.target() != ctx.target {
+        if ctx.target != plan.target() {
             return Err(CHANGED);
         }
-        exact(self.verified, file.bytes, file.sha256)?;
         check()?;
-        vacant(inventory::probe(self.tool, self.stop)?)?;
+        let authorized = || check().is_ok();
+        let bucket = broker.map(|broker| DesktopBucket {
+            target: ctx.target,
+            broker,
+            authorized: &authorized,
+            cancel: self.stop,
+        });
+        let download = official::download(
+            &ctx,
+            plan,
+            self.root,
+            self.stop,
+            bucket.as_ref(),
+            &mut progress,
+        );
+        let file = match download {
+            Ok(file) => file,
+            Err(error) => {
+                self.gate.check(self.stop)?;
+                return Err(error.message);
+            }
+        };
+        let ready = self.gate.check(self.stop).and_then(|()| {
+            progress(Stage::Verifying);
+            self.gate.check(self.stop)?;
+            exact(
+                self.verified,
+                file.target(),
+                file.source(),
+                file.version.as_deref(),
+                file.bytes,
+                file.sha256,
+            )?;
+            check()?;
+            preflight()?;
+            vacant(inventory::probe(self.tool, self.stop)?)
+        });
+        if let Err(error) = ready {
+            progress(Stage::Cleaning);
+            file.close()?;
+            return Err(error);
+        }
         let approve = || {
             check()?;
             self.gate.seal(self.stop)
@@ -362,6 +448,72 @@ fn mac_idle(identifier: &str, allowed: Option<&Path>) -> crate::desktop_macos::R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sample() -> Receipt {
+        Receipt::from_official(
+            Target::new(Tool::ClaudeDesktop, "windows", "x64").unwrap(),
+            "1.2.3".into(),
+            127,
+            [17; 32],
+        )
+    }
+
+    #[test]
+    fn only_the_completed_target_and_source_can_be_reused_for_installation() {
+        let mut r = sample();
+        let t = Target::new(Tool::CodexDesktop, "windows", "arm64").unwrap();
+        let other = r.target;
+        assert_eq!(approved_plan(&r, other, true), Err(CHANGED));
+        r.package.target = t;
+        r.package.version = "1.2.3.0".into();
+        r.advertised = Some(r.version.clone());
+        let mut plan = t.plan(true, false);
+        for source in [Source::Bucket, Source::Official, Source::StaleBucket] {
+            assert_eq!(plan.current(), Some(source));
+            r.package.source = source;
+            r.plan = Some(plan.clone());
+            assert_eq!(approved_plan(&r, t, true).unwrap(), &plan);
+            assert_eq!(
+                approved_plan(&r, t, false).is_ok(),
+                source == Source::Official
+            );
+            assert_eq!(approved_plan(&r, other, true), Err(CHANGED));
+            let check =
+                |target, source, advertised| exact(&r, target, source, advertised, 127, [17; 32]);
+            assert_eq!(check(t, source, Some("1.2.3.0")), Ok(()));
+            assert_eq!(check(other, source, Some("1.2.3.0")), Err(CHANGED));
+            assert_eq!(check(t, source, Some("1.2.4.0")), Err(CHANGED));
+            assert_eq!(check(t, source, None), Err(CHANGED));
+            let different = if source == Source::Bucket {
+                Source::Official
+            } else {
+                Source::Bucket
+            };
+            assert_eq!(check(t, different, Some("1.2.3.0")), Err(CHANGED));
+            r.package.source = different;
+            assert_eq!(approved_plan(&r, t, true), Err(CHANGED));
+            plan.failed(if source == Source::Bucket {
+                xingmang_distribution::desktop_sources::Failure::StaleIndex
+            } else {
+                xingmang_distribution::desktop_sources::Failure::Unavailable
+            });
+        }
+    }
+
+    #[test]
+    fn confirmation_cannot_enable_a_system_installer_or_unhandled_mac_pkg() {
+        let mut r = sample();
+        let w = r.target;
+        r.plan = Some(w.plan(false, true));
+        r.package.source = Source::Winget(w.winget().unwrap());
+        assert_eq!(approved_plan(&r, w, true), Err(CHANGED));
+        let mac = Target::new(Tool::ClaudeDesktop, "macos", "arm64").unwrap();
+        r.package.target = mac;
+        r.plan = Some(mac.plan(true, false));
+        r.package.source = Source::Bucket;
+        assert_eq!(approved_plan(&r, mac, true), Err(CHANGED));
+    }
+
     #[cfg(windows)]
     #[test]
     fn cleanup_warning_never_offers_a_second_install_or_overrules_the_gate() {
@@ -418,14 +570,11 @@ mod tests {
 
     #[test]
     fn confirmation_rejects_changed_downloads_and_occupied_destinations() {
-        let r = Receipt {
-            version: "1.2.3".into(),
-            bytes: 127,
-            sha256: [17; 32],
-        };
-        assert_eq!(exact(&r, 127, [17; 32]), Ok(()));
-        assert_eq!(exact(&r, 128, [17; 32]), Err(CHANGED));
-        assert_eq!(exact(&r, 127, [18; 32]), Err(CHANGED));
+        let r = sample();
+        let check = |n, hash| exact(&r, r.target, r.source, None, n, hash);
+        assert_eq!(check(127, [17; 32]), Ok(()));
+        assert_eq!(check(128, [17; 32]), Err(CHANGED));
+        assert_eq!(check(127, [18; 32]), Err(CHANGED));
         assert_eq!(vacant(Installed::Missing), Ok(()));
         for state in [
             Installed::Unsigned("1".into()),
@@ -440,11 +589,7 @@ mod tests {
         let gate = Gate::default();
         let stop = AtomicBool::new(false);
         assert!(gate.cancel(&stop));
-        let r = Receipt {
-            version: "1.2.3".into(),
-            bytes: 127,
-            sha256: [17; 32],
-        };
+        let r = sample();
         let req = Request {
             tool: Tool::ClaudeDesktop,
             root: Path::new("not-a-profile"),
@@ -461,11 +606,7 @@ mod tests {
         for tool in [Tool::Claude, Tool::WorkBuddy, Tool::ClaudeDesktop] {
             let gate = Gate::default();
             let stop = AtomicBool::new(false);
-            let r = Receipt {
-                version: "1.2.3".into(),
-                bytes: 127,
-                sha256: [17; 32],
-            };
+            let r = sample();
             let req = Request {
                 tool,
                 root: temp.path(),

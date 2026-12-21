@@ -7,27 +7,26 @@ const MIB: f64 = 1024.0 * 1024.0;
 const STEPS: [&str; 4] = ["检查版本", "下载", "核验", "清理"];
 
 pub(super) fn confirm(
-    tool: Tool,
+    review: &desktop_source::Review,
     info: Option<&Info>,
     width: f32,
     theme: ToolsTheme,
     cx: &Context<Desk>,
 ) -> Div {
     let compact = LayoutSize::from_width(width).is_compact();
+    let tool = review.tool;
     let title = tool.title();
     let detail = if cfg!(target_os = "macos") {
-        "将访问厂商并下载完整安装包到临时目录，解压后核对发布者与版本，完成后清理临时文件。"
+        "将完整安装包下载到临时目录，解压后核对发布者与版本，完成后清理临时文件。"
     } else {
-        "从厂商下载完整安装包到临时目录，核对发布者与版本后清理文件。"
+        "将完整安装包下载到临时目录，核对发布者与版本后清理文件。"
     };
     let size_row = info
         .and_then(|item| item.bytes)
         .filter(|&bytes| bytes > 0)
         .map(|bytes| {
             let size = format_mib(bytes);
-            ToolsTheme::wrap_row(6.0)
-                .child(theme.badge("仅下载核验", Tone::Info))
-                .child(theme.badge(format!("最近查询大小 {size}"), Tone::Neutral))
+            theme.badge(format!("官网查询大小 {size}"), Tone::Neutral)
         });
 
     let header = row()
@@ -41,14 +40,17 @@ pub(super) fn confirm(
                 .flex_1()
                 .min_w_0()
                 .gap(px(3.0))
-                .child(theme.heading(format!("验证 {title} 官方安装包")))
+                .child(theme.heading(format!("验证 {title} 安装包")))
                 .child(theme.detail_text(detail)),
         );
 
     let notes = theme
         .subcard()
         .gap(px(6.0))
-        .child(theme.detail_text("不会执行或安装该软件，也不会读写其他软件的配置。"))
+        .child(theme.detail_text(review.selection.detail()))
+        .child(theme.detail_text(
+            "核验后不会启动或安装。首次安装需要单独确认，届时会从核验通过的来源重新下载。",
+        ))
         .child(theme.note("安装包可能有几百 MB，请留意网络流量和剩余磁盘空间。"));
 
     let actions = ToolsTheme::wrap_row(9.0)
@@ -72,7 +74,12 @@ pub(super) fn confirm(
     theme
         .card_for(width)
         .child(header)
-        .children(size_row)
+        .child(
+            ToolsTheme::wrap_row(6.0)
+                .child(theme.badge("仅下载核验", Tone::Info))
+                .child(theme.badge(review.selection.label(), Tone::Accent))
+                .children(size_row),
+        )
         .child(notes)
         .child(theme.divider())
         .child(actions)
@@ -81,12 +88,13 @@ pub(super) fn confirm(
 pub(super) fn progress(
     tool: Tool,
     stage: official::Stage,
-    cancelled: bool,
+    job: &Active,
     width: f32,
     theme: ToolsTheme,
     cx: &Context<Desk>,
 ) -> Div {
     let compact = LayoutSize::from_width(width).is_compact();
+    let cancelled = job.cancel.load(std::sync::atomic::Ordering::Acquire);
     let idx = step_index(&stage);
     let states = step_states(idx, cancelled);
     let (badge_text, badge_tone) = status_badge(&stage, cancelled);
@@ -106,6 +114,7 @@ pub(super) fn progress(
                 .child(
                     ToolsTheme::wrap_row(8.0)
                         .child(theme.heading(tool.title()))
+                        .child(theme.badge(job.desktop_source, Tone::Neutral))
                         .child(theme.badge(badge_text, badge_tone)),
                 )
                 .child(theme.detail_text(stage_label)),
@@ -210,7 +219,7 @@ fn status_badge(stage: &official::Stage, cancelled: bool) -> (&'static str, Tone
 
 fn stage_copy(stage: &official::Stage, cancelled: bool) -> (&'static str, &'static str, Tone) {
     let label = match stage {
-        official::Stage::CheckingVersion => "检查官方版本",
+        official::Stage::CheckingVersion => "核对下载来源和版本",
         official::Stage::Downloading(_, _) => "下载安装包",
         official::Stage::Extracting => "解压安装包",
         official::Stage::Verifying => "核对发布者与版本",
@@ -224,7 +233,7 @@ fn stage_copy(stage: &official::Stage, cancelled: bool) -> (&'static str, &'stat
             Tone::Warn,
         ),
         (official::Stage::CheckingVersion, false) => {
-            ("正在向厂商确认安装包地址与版本信息。", Tone::Neutral)
+            ("正在核对可用的安装包与版本信息。", Tone::Neutral)
         }
         (official::Stage::Downloading(done, total), false) => {
             if *total > 0 && *done >= *total {
@@ -257,7 +266,7 @@ pub(super) fn download_bar(done: u64, total: u64, cancelled: bool, theme: ToolsT
     let tone = if cancelled { Tone::Warn } else { Tone::Info };
     if total == 0 {
         let downloaded = if done == 0 {
-            "正在等待厂商数据".to_string()
+            "正在等待下载数据".to_string()
         } else {
             let size = format_mib(done);
             format!("已下载 {size}")

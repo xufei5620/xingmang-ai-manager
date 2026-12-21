@@ -18,6 +18,7 @@ mod billing;
 pub(super) use billing::{Action as BillingAction, wallet};
 pub(in crate::desk) mod checkout;
 mod document;
+pub(in crate::desk) mod invite;
 mod jobs;
 mod keys;
 pub(super) use keys::Action as KeysAction;
@@ -44,6 +45,7 @@ pub(super) enum Screen {
     Recovery,
     Factor,
     Profile,
+    Invite,
     Wallet,
     Personal,
     Switcher,
@@ -79,6 +81,7 @@ pub(super) enum Do {
     Tasks(tasks::Action),
     Wallet,
     WalletBack,
+    Invite(invite::Action),
     Topup(topup::Action),
     Plans(plans::Action),
     Orders(orders::Action),
@@ -227,6 +230,7 @@ pub(super) struct Panel {
     prices: prices::State,
     tasks: tasks::State,
     wallet_tab: WalletTab,
+    invite: invite::State,
     topup: topup::State,
     plans: plans::State,
     orders: orders::State,
@@ -289,6 +293,7 @@ impl Panel {
             prices: Default::default(),
             tasks: Default::default(),
             wallet_tab: Default::default(),
+            invite: Default::default(),
             topup: Default::default(),
             plans: Default::default(),
             orders: Default::default(),
@@ -311,6 +316,7 @@ impl Panel {
         self.billing.composing(cx)
             || self.prices.composing(cx)
             || self.tasks.composing(cx)
+            || (self.page == Screen::Invite && self.invite.composing(cx))
             || (self.page == Screen::Wallet && self.wallet_composing(cx))
             || self.keys.composing(cx)
             || self.personal.composing(cx)
@@ -326,6 +332,7 @@ impl Panel {
         self.billing.editing(w, cx)
             || self.prices.editing(w, cx)
             || self.tasks.editing(w, cx)
+            || (self.page == Screen::Invite && self.invite.editing(w, cx))
             || (self.page == Screen::Wallet && self.wallet_editing(w, cx))
             || self.keys.editing(w, cx)
             || self.personal.editing(w, cx)
@@ -394,6 +401,16 @@ impl Panel {
 
     pub(super) fn connected(&self) -> bool {
         self.online
+    }
+
+    pub(super) fn announcement_session(&self) -> Option<&Session> {
+        self.session
+            .as_ref()
+            .filter(|s| !self.closing && !s.expired())
+    }
+
+    pub(super) fn reset_invite(&mut self) {
+        self.invite.exit();
     }
 
     pub(super) fn profile(&self) -> Option<&Profile> {
@@ -473,6 +490,7 @@ impl Panel {
         self.identity = None;
         self.reset_usage();
         self.reset_wallet();
+        self.reset_invite();
         self.keys = keys::State::default();
         self.step = None;
         self.backup = false;
@@ -555,6 +573,11 @@ impl Desk {
                 self.account.notice = None;
             }
             Screen::Wallet => self.leave_wallet(w, cx),
+            Screen::Invite => {
+                self.account.reset_invite();
+                self.account.page = Screen::Profile;
+                self.account.notice = None;
+            }
             Screen::Profile => {}
             _ => self.account.reset_form(Screen::Login, w, cx),
         }
@@ -573,6 +596,7 @@ impl Desk {
                 Do::Prices(prices::Action::Groups)
             }
             Screen::Billing => Do::Billing(billing::Action::Back),
+            Screen::Invite => Do::Invite(invite::Action::Back),
             Screen::Keys => Do::Keys(keys::Action::Back),
             Screen::Personal => Do::Personal(personal::Action::Back),
             Screen::Switcher => Do::Switch(switcher::Action::Back),

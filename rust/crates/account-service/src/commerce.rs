@@ -4,7 +4,10 @@ use crate::{Call, Failure, installation::Installation};
 
 pub(crate) fn request(permit: &Installation, call: Call<'_>) -> Result<String, Failure> {
     let issued = match &call {
-        Call::Topup(auth, _) | Call::Plans(auth, _) | Call::Orders(auth, _) => *auth,
+        Call::Topup(auth, _)
+        | Call::Plans(auth, _)
+        | Call::Orders(auth, _)
+        | Call::Invite(auth, _) => *auth,
         _ => return Err(Failure::WrongRealm),
     };
     let current = permit.authorized()?;

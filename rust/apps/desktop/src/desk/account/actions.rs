@@ -49,12 +49,14 @@ impl Desk {
                     | Do::Refresh
                     | Do::Wallet
                     | Do::Billing(billing::Action::Open)
+                    | Do::Invite(invite::Action::Open)
                     | Do::Keys(keys::Action::Open)
                     | Do::Personal(personal::Action::Open | personal::Action::Security)
                     | Do::Switch(switcher::Action::Open)
                     | Do::Legal(_)
             ),
             Screen::Wallet => a.wallet_allows(cmd),
+            Screen::Invite => matches!(cmd, Do::Invite(_) | Do::Logout),
             Screen::Billing => match cmd {
                 Do::Billing(_) | Do::Logout => true,
                 Do::Prices(_) | Do::Tasks(_) => a.realm == Realm::Xingmang,
@@ -79,6 +81,7 @@ impl Desk {
         }
         if !matches!(cmd, Do::Agree | Do::Backup)
             && !matches!(cmd, Do::Keys(action) if action.keep_scroll())
+            && !matches!(cmd, Do::Invite(action) if action.keep_scroll())
             && !matches!(cmd, Do::Plans(action) if action.keep_scroll())
             && !matches!(cmd, Do::Topup(action) if action.keep_scroll())
             && !matches!(cmd, Do::Switch(switcher::Action::Toggle(..)))
@@ -243,6 +246,7 @@ impl Desk {
             Do::Prices(act) => self.prices_action(act, w, cx)?,
             Do::Tasks(act) => self.tasks_action(act, w, cx)?,
             Do::Wallet => self.open_wallet(w, cx)?,
+            Do::Invite(action) => self.invite_action(action, w, cx)?,
             Do::WalletBack => self.wallet_back(w, cx),
             Do::Topup(action) => {
                 self.switch_wallet_tab(WalletTab::Topup);

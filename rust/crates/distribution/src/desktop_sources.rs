@@ -195,7 +195,7 @@ pub enum Failure {
     FirewallOff,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Plan {
     target: Target,
     winget: Option<Winget>,
@@ -204,6 +204,10 @@ pub struct Plan {
 }
 
 impl Plan {
+    pub fn target(&self) -> Target {
+        self.target
+    }
+
     pub fn current(&self) -> Option<Source> {
         self.next
     }
@@ -325,18 +329,32 @@ impl BucketEntry {
     /// Replacements must advance the installed version. Windows Antigravity
     /// has no separate update comparison in the desktop installer.
     pub fn eligible(&self, plan: &Plan, installed: Option<&str>) -> bool {
+        self.check_eligibility(plan, installed).is_ok()
+    }
+
+    /// StaleIndex is reserved for an otherwise eligible package. In particular,
+    /// a wrong target or a downgrade must never schedule the last-resort route.
+    pub(crate) fn check_eligibility(
+        &self,
+        plan: &Plan,
+        installed: Option<&str>,
+    ) -> std::result::Result<(), Failure> {
         let t = self.target;
-        if plan.target != t
-            || !matches!(plan.current(), Some(Source::Bucket | Source::StaleBucket))
-            || (self.stale && plan.current() != Some(Source::StaleBucket))
+        if plan.target != t || !matches!(plan.current(), Some(Source::Bucket | Source::StaleBucket))
         {
-            return false;
+            return Err(Failure::Unavailable);
         }
-        installed.is_none_or(|old| match (t.product, t.os) {
+        if !installed.is_none_or(|old| match (t.product, t.os) {
             (Antigravity, Windows) => true,
             (Claude, Windows) => false,
             _ => t.newer(&self.artifact.version, old),
-        })
+        }) {
+            return Err(Failure::NotNewer);
+        }
+        if self.stale && plan.current() != Some(Source::StaleBucket) {
+            return Err(Failure::StaleIndex);
+        }
+        Ok(())
     }
 }
 

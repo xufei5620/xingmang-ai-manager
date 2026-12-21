@@ -2,13 +2,15 @@
 //! second user action bound to the same account and the same visible bytes.
 use super::first_install::Mode;
 use super::*;
+use desktop_source::production_enabled;
+use distribution::desktop_sources::Source;
 use xingmang_account_service::installation::Installation;
 use xingmang_desktop_install::first_install as native;
 
+#[derive(Clone)]
 pub(super) struct Confirmation {
-    pub tool: Tool,
+    pub review: desktop_source::Review,
     pub verified: official::Receipt,
-    pub owner: std::sync::Weak<()>,
 }
 
 pub(super) struct Job {
@@ -17,14 +19,21 @@ pub(super) struct Job {
     pub gate: Arc<native::Gate>,
 }
 
-fn production_enabled() -> bool {
-    cfg!(all(
-        feature = "online-account",
-        not(any(feature = "ui-tests", test))
-    ))
+pub(super) fn completion(source: Source) -> &'static str {
+    match source {
+        Source::Official => "已从官网安装并复检本机版本。未写入中转地址或密钥。",
+        Source::Bucket => "已从星芒下载源安装并复检本机版本。未写入中转地址或密钥。",
+        Source::StaleBucket => "已从星芒备用清单安装并复检本机版本。未写入中转地址或密钥。",
+        Source::Winget(_) => "来源无法确认，请重新检测本机。",
+    }
 }
 
 impl Desk {
+    pub(super) fn current_desktop_package(&self) -> Option<&official::Receipt> {
+        let item = self.manager.verified.as_ref()?;
+        (item.review.current(self) && item.review.accepts(&item.verified)).then_some(&item.verified)
+    }
+
     pub(super) fn add_mode(&self) -> Mode {
         let m = &self.manager;
         if !native::supported(m.tool) {
@@ -45,7 +54,7 @@ impl Desk {
         if !matches!(m.installed_desktop,Some((t,inventory::Installed::Missing)) if t==m.tool) {
             return Mode::NeedProbe;
         }
-        if !matches!(&m.verified,Some((t,r)) if *t==m.tool && !r.version.is_empty() && r.bytes>0) {
+        if self.current_desktop_package().is_none() {
             return Mode::NeedPackage;
         }
         Mode::Ready
@@ -55,14 +64,10 @@ impl Desk {
         if self.desktop_action(cx).is_none() || self.add_mode() != Mode::Ready {
             return;
         }
-        let Some((tool, verified)) = self.manager.verified.clone() else {
+        let Some(item) = self.manager.verified.clone() else {
             return;
         };
-        self.manager.pending = Some(Pending::AddDesktop(Box::new(Confirmation {
-            tool,
-            verified,
-            owner: self.account.profile_stamp(),
-        })));
+        self.manager.pending = Some(Pending::AddDesktop(item));
         self.scrolls[Page::Manage as usize].scroll_to_item(0);
         w.focus(&self.focus, cx);
         cx.notify();
@@ -70,13 +75,8 @@ impl Desk {
     pub(super) fn prepare_desktop_add(&self, item: Confirmation, cx: &App) -> Option<Work> {
         if self.desktop_action(cx).is_none()
             || self.add_mode() != Mode::Ready
-            || self.manager.tool != item.tool
-            || !item.owner.ptr_eq(&self.account.profile_stamp())
-            || !self
-                .manager
-                .verified
-                .as_ref()
-                .is_some_and(|(tool, r)| *tool == item.tool && *r == item.verified)
+            || !item.review.current(self)
+            || self.current_desktop_package() != Some(&item.verified)
         {
             return None;
         }
@@ -92,6 +92,10 @@ impl Desk {
 }
 
 impl Job {
+    pub(super) fn source_label(&self) -> &'static str {
+        desktop_source::source_label(self.confirmation.verified.source)
+    }
+
     pub(super) fn run(
         &self,
         root: &Path,
@@ -99,15 +103,27 @@ impl Job {
         stop: &AtomicBool,
         package: &Mutex<official::Stage>,
     ) -> Result<Receipt> {
-        if !production_enabled() || tool != self.confirmation.tool {
+        if !production_enabled() || tool != self.confirmation.review.tool {
             return Err("预览模式不会安装桌面应用。");
         }
+        if !self
+            .confirmation
+            .review
+            .accepts(&self.confirmation.verified)
+        {
+            return Err(desktop_source::CHANGED);
+        }
+        let live = || self.confirmation.review.owner.strong_count() != 0 && self.session.current();
         let authorize = || {
-            if self.confirmation.owner.upgrade().is_none() || !self.session.current() {
+            if stop.load(Ordering::Acquire) {
+                return Err(native::CANCELLED);
+            }
+            if !live() {
                 return Err("账号已变化，请重新登录并确认安装。");
             }
             match self.session.eligibility() {
-                Eligibility::Allowed if self.session.current() => Ok(()),
+                _ if stop.load(Ordering::Acquire) => Err(native::CANCELLED),
+                Eligibility::Allowed if live() => Ok(()),
                 Eligibility::Empty => Err("当前账号没有可用余额或有效订阅，请充值后再安装。"),
                 _ => Err("暂时无法确认当前账号的安装资格，请稍后重试。"),
             }
@@ -119,12 +135,22 @@ impl Job {
             gate: &self.gate,
             stop,
         };
-        request
-            .run(authorize, |stage| {
-                if let Ok(mut current) = package.lock() {
-                    *current = stage;
-                }
-            })
-            .map(|outcome| Receipt::AddedDesktop(tool, outcome))
+        let progress = |stage| {
+            if let Ok(mut current) = package.lock() {
+                *current = stage;
+            }
+        };
+        let outcome = match self.confirmation.verified.source {
+            Source::Official => request.run(authorize, progress),
+            Source::Bucket | Source::StaleBucket if desktop::bucket_supported(tool) => {
+                request.run_with_bucket(&install::Broker(&self.session), authorize, progress)
+            }
+            _ => Err(desktop_source::CHANGED),
+        }?;
+        Ok(Receipt::AddedDesktop(
+            tool,
+            self.confirmation.verified.source,
+            outcome,
+        ))
     }
 }

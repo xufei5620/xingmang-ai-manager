@@ -19,6 +19,7 @@ const PRESET_LIMIT: usize = 16;
 pub(in crate::desk) enum Action {
     Open,
     Shortfall(u64),
+    Promotion(u64),
     Refresh,
     Method(usize),
     Preset(u64),
@@ -29,6 +30,23 @@ pub(in crate::desk) enum Action {
     Cancel,
     OpenRedeem,
     Redeem(u64, u64),
+}
+
+/// A subscription deficit may need the channel minimum. An advertised
+/// promotion is an exact choice, even on channels that cannot accept it.
+#[derive(Clone, Copy)]
+enum Prefill {
+    Shortfall(u64),
+    Promotion(u64),
+}
+
+impl Prefill {
+    fn amount(self, minimum: u64) -> u64 {
+        match self {
+            Self::Shortfall(amount) => amount.max(minimum),
+            Self::Promotion(amount) => amount,
+        }
+    }
 }
 
 impl Action {
@@ -120,7 +138,7 @@ pub(super) struct State {
     method: Option<String>,
     preset: Option<u64>,
     committed_amount: SharedString,
-    shortfall: Option<u64>,
+    prefill: Option<Prefill>,
     // Cache a failed estimate as unknown, never as a zero payment.
     quotes: Vec<(Selection, Option<Quote>)>,
     message: Option<(bool, String)>,
@@ -161,7 +179,7 @@ impl State {
         self.cancel();
         self.active = false;
         self.checkout = None;
-        self.shortfall = None;
+        self.prefill = None;
         self.message = None;
     }
 
@@ -282,17 +300,26 @@ impl State {
             self.preset = info.presets().first().copied();
         }
         self.info = Some(info);
-        self.apply_shortfall(w, cx);
+        self.apply_prefill(w, cx);
     }
 
-    fn apply_shortfall(&mut self, w: &mut Window, cx: &mut Context<Desk>) {
-        if let Some(amount) = self.shortfall
+    fn apply_prefill(&mut self, w: &mut Window, cx: &mut Context<Desk>) {
+        if let Some(prefill) = self.prefill
             && let Some(info) = &self.info
             && let Some(method) = &self.method
             && let Ok(minimum) = info.minimum(method)
         {
-            self.shortfall = None;
-            self.set_amount(amount.max(minimum), w, cx);
+            let amount = prefill.amount(minimum);
+            if matches!(prefill, Prefill::Shortfall(_)) {
+                self.prefill = None;
+            }
+            self.set_amount(amount, w, cx);
+            if amount < minimum {
+                self.message = Some((
+                    false,
+                    "所选活动金额低于当前渠道的最低充值额，请换个渠道或自行调整金额。".into(),
+                ));
+            }
         }
     }
 }
@@ -346,6 +373,14 @@ mod tests {
         assert_eq!(normalize_amount("０５0".into()).as_ref(), "050");
         assert_eq!(normalize_amount(" １.２ ".into()).as_ref(), " 1.2 ");
         assert_eq!(normalize_amount("　".into()).as_ref(), "　");
+    }
+
+    #[test]
+    fn promotions_never_round_up_to_a_channel_minimum() {
+        assert_eq!(Prefill::Promotion(5).amount(50), 5);
+        assert_eq!(Prefill::Promotion(50).amount(5), 50);
+        assert_eq!(Prefill::Shortfall(5).amount(50), 50);
+        assert_eq!(Prefill::Shortfall(50).amount(5), 50);
     }
 
     #[test]

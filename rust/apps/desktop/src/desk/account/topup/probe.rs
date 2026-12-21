@@ -234,6 +234,16 @@ pub(in crate::desk::account) fn exercise(
     )?;
     checkout::probe::follow_order(desk, report, w, c)?;
     if star {
+        desk.update(c, |s, c| s.topup_action(Action::Promotion(1), w, c))?;
+        let a = &desk.read(c).account;
+        report.test(
+            a.topup.custom(c).as_ref() == "1"
+                && a.topup.selected_amount(c).is_none()
+                && a.topup.message.as_ref().is_some_and(|(ok, _)| !ok)
+                && !a.topup.nested()
+                && !a.checkout.active(),
+            "a promotion below the minimum preserves the exact amount and cannot pay",
+        )?;
         desk.update(c, |s, c| s.topup_action(Action::Shortfall(1), w, c))?;
         let a = &desk.read(c).account;
         report.test(

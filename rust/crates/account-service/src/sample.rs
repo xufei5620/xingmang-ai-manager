@@ -52,6 +52,8 @@ impl Exchange for Offline {
             (_,Call::Topup(auth,op)) if first_login(route.realm,auth)=>super::topup::sample(auth,op)?,
             (_,Call::Plans(auth,op)) if first_login(route.realm,auth)=>super::plans::sample(auth,op)?,
             (_,Call::Orders(auth,op)) if first_login(route.realm,auth)=>super::orders::sample(auth,op)?,
+            (_,Call::Invite(auth,op)) if first_login(route.realm,auth)=>super::invite::sample(auth,op)?,
+            (_,Call::Notices(auth,op)) if first_login(route.realm,auth)=>super::announcements::sample(auth,op)?,
             (_,Call::Personal(auth,op)) if auth.account.user_id()==71=>super::personal::sample(auth,op)?,
             (_,Call::Models(owner,key)) if owner==route.realm=>sample_models(owner,key)?,
             (_,Call::Report(auth,kind)) if auth.account.user_id()==71=>super::reports::sample(kind,route.realm)?,

@@ -1,6 +1,6 @@
 //! First install of the official per-user Antigravity NSIS release only.
 //! The queue supplies explicit consent, a fresh inventory and the exact
-//! archive from download_desktop. No shell, fallback, upgrade or app launch.
+//! archive bound to the vendor feed. No shell, fallback, upgrade or app launch.
 use super::Tool;
 use crate::desktop_windows::{self, Evidence, Nsis};
 use sha2::{Digest, Sha512};
@@ -148,6 +148,7 @@ fn verify_release_hash(
 
 fn signer(
     target: Target,
+    source: Source,
     version: &str,
     subject: [String; 5],
     issuer: [String; 2],
@@ -161,12 +162,13 @@ fn signer(
         arch: target.architecture().into(),
         version: version.into(),
     });
-    if expected != sha256
+    if matches!(source, Source::Winget(_))
+        || expected != sha256
         || !desktop_windows::accepts(
             target,
             target.architecture(),
             &evidence,
-            Some(Source::Official),
+            Some(source),
             Some(version),
         )
     {
@@ -1005,6 +1007,7 @@ mod host {
         };
         signer(
             target,
+            archive.source(),
             expected_version,
             subject,
             issuer,
@@ -1130,12 +1133,42 @@ mod tests {
         };
         let valid = subject.map(str::to_owned);
         let ca = issuer.map(str::to_owned);
+        for source in [Source::Official, Source::Bucket, Source::StaleBucket] {
+            assert_eq!(
+                signer(
+                    t,
+                    source,
+                    VERSION,
+                    valid.clone(),
+                    ca.clone(),
+                    [1; 32],
+                    [1; 32]
+                ),
+                Ok(())
+            );
+            assert_eq!(
+                signer(
+                    t,
+                    source,
+                    VERSION,
+                    valid.clone(),
+                    ca.clone(),
+                    [1; 32],
+                    [0; 32]
+                ),
+                Err(BAD)
+            );
+        }
         assert_eq!(
-            signer(t, VERSION, valid.clone(), ca.clone(), [1; 32], [1; 32]),
-            Ok(())
-        );
-        assert_eq!(
-            signer(t, VERSION, valid.clone(), ca.clone(), [1; 32], [0; 32]),
+            signer(
+                t,
+                Source::Winget(xingmang_distribution::desktop_sources::Winget::MicrosoftStore),
+                VERSION,
+                valid.clone(),
+                ca.clone(),
+                [1; 32],
+                [1; 32]
+            ),
             Err(BAD)
         );
         for field in 0..7 {
@@ -1147,7 +1180,15 @@ mod tests {
                 .unwrap()
                 .push('!');
             assert_eq!(
-                signer(t, VERSION, subject, issuer, [1; 32], [1; 32]),
+                signer(
+                    t,
+                    Source::Official,
+                    VERSION,
+                    subject,
+                    issuer,
+                    [1; 32],
+                    [1; 32]
+                ),
                 Err(BAD)
             );
         }

@@ -100,6 +100,7 @@ pub(super) fn hit(id: impl Into<ElementId>, w: &mut Window, cx: &mut App) -> gpu
             && (p.x < px(60.)
                 || y >= 46. && y < height - 28.
                 || id == ElementId::from("desk-appearance")
+                || id == ElementId::from("desk-announcements")
                 || id == ElementId::from("desk-global")
                 || id == ElementId::from("account-close"))
         {

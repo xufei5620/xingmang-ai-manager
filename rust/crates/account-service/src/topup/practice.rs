@@ -19,10 +19,9 @@ const PLAN: u8 = 2;
 const CONCURRENCY: u8 = 4;
 
 impl super::State {
-    // Only redeemed codes affect the demo ledger. Creating a checkout ticket
-    // leaves a pending order and must never be counted as a payment.
+    // Checkout tickets are pending orders, never evidence of a payment.
     pub(crate) fn credited_micro_usd(&self) -> i64 {
-        if self
+        let redeemed: i64 = if self
             .example
             .redeemed
             .lock()
@@ -31,7 +30,8 @@ impl super::State {
             5_000_000
         } else {
             0
-        }
+        };
+        redeemed.saturating_add(self.invite.credited_micro_usd())
     }
 
     pub(crate) fn activated_plan(&self) -> bool {

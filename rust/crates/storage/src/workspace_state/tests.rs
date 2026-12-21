@@ -6,6 +6,31 @@ fn chat(realm: Realm, id: u64) -> Slot {
     Slot::Conversation(AccountId::new(realm, id).unwrap())
 }
 
+#[test]
+fn announcements_are_small_login_scoped_records_with_independent_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let x = AccountId::new(Realm::Xingmang, 7).unwrap();
+    let active = Slot::Announcements(x);
+    let legacy = Slot::Announcements(AccountId::new(Realm::Legacy, 7).unwrap());
+    let other = Slot::Announcements(AccountId::new(Realm::Xingmang, 8).unwrap());
+    let max = vec![0x26; 64 * 1024];
+    replace(root, active, &max, None).unwrap();
+    for different in [
+        legacy,
+        other,
+        Slot::Conversation(x),
+        Slot::KeyReplacement(x),
+    ] {
+        assert!(load(root, different).unwrap().is_none());
+    }
+    assert!(replace(root, active, b"old", None).is_err());
+    assert!(replace(root, active, &vec![0; max.len() + 1], Some(&max)).is_err());
+    assert_eq!(load(root, active).unwrap(), Some(max.clone()));
+    replace(root, active, b"read", Some(&max)).unwrap();
+    assert_eq!(load(root, active).unwrap().as_deref(), Some(&b"read"[..]));
+}
+
 fn conversation() -> Slot {
     chat(Realm::Xingmang, 7)
 }

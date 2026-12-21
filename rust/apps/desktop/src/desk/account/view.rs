@@ -41,6 +41,7 @@ impl Desk {
             Screen::Profile => self.profile_page(width, cx),
             Screen::Billing => self.billing_page(width, cx),
             Screen::Wallet => self.wallet_page(width, cx),
+            Screen::Invite => self.invite_page(width, cx),
             Screen::Keys => self.keys_page(width, cx),
             Screen::Personal => self.personal_page(width, cx),
             Screen::Switcher => self.switch_view(width, cx),
@@ -212,6 +213,16 @@ impl Desk {
                         self.account_action("account-wallet", Do::Wallet, cx),
                         I::CreditCard,
                         "充值与订单",
+                        false,
+                    )
+                    .min_w(button_width),
+            )
+            .child(
+                style
+                    .button(
+                        self.account_action("account-invite", Do::Invite(invite::Action::Open), cx),
+                        I::Gift,
+                        "邀请好友",
                         false,
                     )
                     .min_w(button_width),

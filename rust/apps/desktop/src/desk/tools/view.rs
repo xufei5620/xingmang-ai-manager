@@ -510,12 +510,7 @@ impl Desk {
                 .as_ref()
                 .filter(|(t, _)| *t == tool)
                 .map(|(_, info)| info);
-            let receipt = self
-                .manager
-                .verified
-                .as_ref()
-                .filter(|(t, _)| *t == tool)
-                .map(|(_, r)| r);
+            let receipt = self.current_desktop_package();
             let local = self
                 .manager
                 .installed_desktop
@@ -523,11 +518,19 @@ impl Desk {
                 .filter(|(t, _)| *t == tool)
                 .map(|(_, r)| r);
             return Some(
-                desktop_card::render(tool, &plan, info, local, receipt, theme, cx)
-                    .child(theme.divider())
-                    .child(first_install::action(self.add_mode(), width, theme, cx))
-                    .children(self.codex_preferences(theme, cx))
-                    .children(self.uninstall_help(theme, cx)),
+                desktop_card::render(
+                    tool,
+                    (plan.can_query, self.desktop_selection()),
+                    info,
+                    local,
+                    receipt,
+                    theme,
+                    cx,
+                )
+                .child(theme.divider())
+                .child(first_install::action(self.add_mode(), width, theme, cx))
+                .children(self.codex_preferences(theme, cx))
+                .children(self.uninstall_help(theme, cx)),
             );
         }
         if tool != Tool::WorkBuddy {
@@ -1295,15 +1298,21 @@ impl Desk {
             Pending::CodexLocale(review) => review.copy(),
             Pending::OpenDesktop(review) => review.copy(),
             Pending::AddDesktop(confirm) => {
-                return first_install::confirm(confirm.tool, &confirm.verified, width, theme, cx);
+                return first_install::confirm(
+                    confirm.review.tool,
+                    &confirm.verified,
+                    width,
+                    theme,
+                    cx,
+                );
             }
             Pending::CheckPackage(requested) => {
                 let info = m
                     .desktop_version
                     .as_ref()
-                    .filter(|(x, _)| x == requested)
+                    .filter(|(x, _)| *x == requested.tool)
                     .map(|(_, info)| info);
-                return package_check::confirm(*requested, info, width, theme, cx);
+                return package_check::confirm(requested, info, width, theme, cx);
             }
             Pending::Source => {
                 return source_menu::render(t, m.mode, self.account.connected(), width, theme, cx);
@@ -1587,21 +1596,13 @@ impl Desk {
                     return first_install::progress(
                         self.manager.tool,
                         progress,
-                        job.handoff.sealed(),
-                        job.cancel.load(Ordering::Acquire),
+                        job,
                         width,
                         theme,
                         cx,
                     );
                 }
-                return package_check::progress(
-                    self.manager.tool,
-                    progress,
-                    job.cancel.load(Ordering::Acquire),
-                    width,
-                    theme,
-                    cx,
-                );
+                return package_check::progress(self.manager.tool, progress, job, width, theme, cx);
             }
             Activity::LocalDesktop => "正在核对所选应用的本机安装信息",
             Activity::OpenDesktop => "正在复检应用并请求系统打开",

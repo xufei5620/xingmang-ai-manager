@@ -187,6 +187,7 @@ impl Desk {
             Screen::Factor => ("两步验证", 460.),
             Screen::Personal | Screen::Switcher => unreachable!(),
             Screen::Wallet
+            | Screen::Invite
             | Screen::Keys
             | Screen::Recovery
             | Screen::Profile
@@ -204,6 +205,7 @@ impl Desk {
             Screen::Factor => self.factor_form(dialog, cx),
             Screen::Personal | Screen::Switcher => unreachable!(),
             Screen::Wallet
+            | Screen::Invite
             | Screen::Keys
             | Screen::Recovery
             | Screen::Profile

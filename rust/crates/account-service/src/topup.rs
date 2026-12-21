@@ -133,6 +133,7 @@ impl Cache {
 
 #[derive(Default)]
 pub(crate) struct State {
+    pub(crate) invite: Arc<crate::invite::State>,
     // Never keep the cache lock across HTTP. Selection changes and cancellation
     // must remain available even while the worker is waiting for a quote.
     cache: Mutex<Cache>,

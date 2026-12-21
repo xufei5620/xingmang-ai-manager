@@ -313,7 +313,6 @@ impl Desk {
 
     pub(super) fn bar(&self, width: f32, p: Colors, cx: &Context<Self>) -> Div {
         let search_width = (width - 366.).clamp(128., 300.);
-        let profile = self.account.profile().is_some();
         row()
             .h(px(44.))
             .px(px(18.))
@@ -368,23 +367,7 @@ impl Desk {
                     }))
                     .gap(px(2.))
                     .child(self.appearance_button(p, cx))
-                    .when(profile, |d| {
-                        d.child(
-                            p.quiet(bare_action(
-                                "desk-news",
-                                |s, _, c| {
-                                    s.notice = Some("此预览未连接公告服务。");
-                                    c.notify();
-                                },
-                                cx,
-                            ))
-                            .aria_label("公告")
-                            .justify_center()
-                            .size(px(30.))
-                            .tooltip(|w, c| Tooltip::new("公告").build(w, c))
-                            .child(glyph(I::Bell, 16.)),
-                        )
-                    })
+                    .when_some(self.announcement_bell(cx), |d, bell| d.child(bell))
                     .child(
                         p.quiet(bare_action(
                             "desk-support",

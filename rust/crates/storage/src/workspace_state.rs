@@ -34,6 +34,7 @@ pub enum Slot {
     Network,
     Conversation(AccountId),
     KeyReplacement(AccountId),
+    Announcements(AccountId),
 }
 
 impl Slot {
@@ -43,6 +44,13 @@ impl Slot {
             Self::Detection => "detection".into(),
             Self::Tutorial => "tutorial".into(),
             Self::Network => "network".into(),
+            Self::Announcements(account) => {
+                let realm = match account.realm() {
+                    Realm::Xingmang => "xm-account",
+                    Realm::Legacy => "api-account",
+                };
+                format!("announcements-{realm}-{}", account.user_id())
+            }
             Self::KeyReplacement(account) => {
                 let realm = match account.realm() {
                     Realm::Xingmang => "xm-account",
@@ -67,6 +75,7 @@ impl Slot {
             Self::Tutorial => 16 * 1024,
             Self::Network => 128,
             Self::KeyReplacement(_) => 4096,
+            Self::Announcements(_) => 64 * 1024,
             Self::Conversation(_) => 32 * 1024 * 1024,
         }
     }

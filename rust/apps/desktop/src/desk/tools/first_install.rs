@@ -1,6 +1,7 @@
 use super::package_check::{download_bar, format_mib};
 use super::theme::{ButtonKind, LayoutSize, StepState, Tone, ToolsTheme};
 use super::*;
+use distribution::desktop_sources::Source;
 use std::cmp::Ordering;
 use xingmang_desktop_install::official::{Receipt as Verified, Stage as Phase};
 
@@ -71,6 +72,7 @@ pub(super) fn confirm(
 
     let meta = ToolsTheme::wrap_row(6.0)
         .child(theme.badge("真实安装", Tone::Ok))
+        .child(theme.badge(desktop_source::source_label(receipt.source), Tone::Accent))
         .child(theme.badge(format!("版本 {}", receipt.version), Tone::Info))
         .child(theme.badge(
             format!("重新下载 {}", format_mib(receipt.bytes)),
@@ -114,6 +116,9 @@ pub(super) fn confirm(
         .card_for(width)
         .child(header)
         .child(meta)
+        .when(receipt.source == Source::StaleBucket, |view| {
+            view.child(theme.banner(I::TriangleAlert, Tone::Warn, desktop_source::STALE_WARNING))
+        })
         .child(notes)
         .child(theme.divider())
         .child(actions)
@@ -122,13 +127,14 @@ pub(super) fn confirm(
 pub(super) fn progress(
     tool: Tool,
     phase: Phase,
-    sealed: bool,
-    cancelling: bool,
+    job: &Active,
     width: f32,
     theme: ToolsTheme,
     cx: &Context<Desk>,
 ) -> Div {
     let compact = LayoutSize::from_width(width).is_compact();
+    let sealed = job.handoff.sealed();
+    let cancelling = job.cancel.load(std::sync::atomic::Ordering::Acquire);
     let title = tool.title();
     let states = step_states(phase, sealed, cancelling);
     let (badge_text, badge_tone) = status_badge(phase, sealed, cancelling);
@@ -148,6 +154,7 @@ pub(super) fn progress(
                 .child(
                     ToolsTheme::wrap_row(8.0)
                         .child(theme.heading(format!("安装 {title}")))
+                        .child(theme.badge(job.desktop_source, Tone::Neutral))
                         .child(theme.badge(badge_text, badge_tone)),
                 )
                 .child(theme.detail_text(stage_label)),
@@ -248,7 +255,7 @@ fn mode_copy(mode: Mode, is_macos: bool) -> (&'static str, Tone, &'static str) {
         Mode::NeedPackage => (
             "需验证安装包",
             Tone::Info,
-            "请先验证官方安装包，再核对要安装的版本。",
+            "请先验证安装包，再核对下载来源和版本。",
         ),
         Mode::Ready => (
             "可全新安装",
@@ -270,9 +277,9 @@ fn confirm_detail(macos: bool) -> &'static str {
     }
 }
 const NOTES: [&str; 4] = [
-    "将重新下载同一份官方安装包，占用流量和磁盘空间。版本、签名或文件内容有变化时会停止。",
+    "只从上方已核验的来源重新下载。来源不可用、版本、签名或文件内容有变化时会停止。",
     "不会覆盖已安装的应用。星芒不会关闭其他程序，也不会自动打开新应用。",
-    "这一步只安装程序，不会写入星芒密钥或切换现有账号。",
+    "只安装程序，不会写入中转地址、密钥或切换账号。预览区配置不会自动应用到本机。",
     "交给系统安装前可取消。开始安装后请等待系统确认结果。",
 ];
 

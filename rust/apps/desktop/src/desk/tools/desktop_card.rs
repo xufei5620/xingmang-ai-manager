@@ -1,14 +1,15 @@
 use super::theme::{ButtonKind, Tone, ToolsTheme};
 use super::*;
+use distribution::desktop_sources::Source;
 use xingmang_desktop_install::inventory::Installed;
 use xingmang_desktop_install::official::Receipt;
-use xingmang_desktop_install::preview::{Info, Overview, Route};
+use xingmang_desktop_install::preview::Info;
 
 const MIB: f64 = 1024.0 * 1024.0;
 
 pub(super) fn render(
     tool: Tool,
-    plan: &Overview,
+    (can_query, selection): (bool, desktop_source::Selection),
     info: Option<&Info>,
     local: Option<&Installed>,
     verified: Option<&Receipt>,
@@ -41,15 +42,8 @@ pub(super) fn render(
         .child(header)
         .child(theme.divider())
         .child(local_section(tool, local, theme, cx))
-        .child(routes_section(&plan.routes, theme))
-        .child(official_section(
-            plan.can_query,
-            info,
-            verified,
-            cli,
-            theme,
-            cx,
-        ))
+        .child(routes_section(selection, theme))
+        .child(official_section(can_query, info, verified, cli, theme, cx))
 }
 
 fn tool_spec(tool: Tool) -> (&'static str, Option<Tool>) {
@@ -164,39 +158,15 @@ fn non_empty(value: &str) -> Option<String> {
     }
 }
 
-fn route_tone(route: &Route) -> Tone {
-    match route {
-        Route::Bucket => Tone::Accent,
-        Route::Store | Route::Winget => Tone::Info,
-        Route::Official => Tone::Ok,
-    }
-}
-
-fn routes_section(routes: &[Route], theme: ToolsTheme) -> Div {
+fn routes_section(selection: desktop_source::Selection, theme: ToolsTheme) -> Div {
     let header = ToolsTheme::wrap_row(8.0)
         .child(theme.badge("下载来源", Tone::Neutral))
-        .child(theme.note("按安装优先级排列，验证只用官方直连。"));
-    let body = theme.subcard().gap(px(6.0)).child(header);
-    if routes.is_empty() {
-        return body.child(theme.note("当前暂无候选安装来源。"));
-    }
-    body.children(routes.iter().enumerate().map(|(idx, route)| {
-        let (label, hint) = route_entry(idx, route);
-        ToolsTheme::wrap_row(8.0)
-            .child(theme.badge(label, route_tone(route)))
-            .child(theme.detail_text(hint))
-    }))
-}
-
-fn route_entry(index: usize, route: &Route) -> (String, &'static str) {
-    let step = index + 1;
-    let (name, hint) = match route {
-        Route::Bucket => ("星芒下载源", "需具备下载资格和可用安装包"),
-        Route::Store => ("Microsoft Store", "依赖系统安装组件"),
-        Route::Winget => ("winget", "依赖系统安装组件"),
-        Route::Official => ("官方直连", "使用厂商提供的安装包"),
-    };
-    (format!("{step}. {name}"), hint)
+        .child(theme.badge(selection.label(), Tone::Accent));
+    theme
+        .subcard()
+        .gap(px(6.0))
+        .child(header)
+        .child(theme.note(selection.detail()))
 }
 
 fn official_section(
@@ -247,12 +217,21 @@ fn official_section(
     if let Some(receipt) = verified {
         let queried_meta = queried.map(|item| (item.version.as_str(), item.bytes));
         let (ver, size, notice) = format_receipt(&receipt.version, receipt.bytes, queried_meta);
-        let mut tags = ToolsTheme::wrap_row(6.0).child(theme.badge(ver, Tone::Ok));
+        let mut tags = ToolsTheme::wrap_row(6.0)
+            .child(theme.badge(desktop_source::source_label(receipt.source), Tone::Accent))
+            .child(theme.badge(ver, Tone::Ok));
         if let Some(size) = size {
             tags = tags.child(theme.badge(size, Tone::Neutral));
         }
         tags = tags.child(theme.badge(notice, Tone::Warn));
         body = body.child(theme.code_box().child(tags));
+        if receipt.source == Source::StaleBucket {
+            body = body.child(theme.banner(
+                I::TriangleAlert,
+                Tone::Warn,
+                desktop_source::STALE_WARNING,
+            ));
+        }
     }
 
     let mut actions = ToolsTheme::wrap_row(8.0);
@@ -270,7 +249,7 @@ fn official_section(
         "verify-package",
         Desk::request_package,
         Some(I::ShieldCheck),
-        "验证官方安装包",
+        "验证安装包",
         ButtonKind::Secondary,
         cx,
     ));
@@ -345,36 +324,12 @@ fn format_mib(bytes: u64) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_info, format_local, format_receipt, local_button_label, route_entry};
+    use super::{format_info, format_local, format_receipt, local_button_label};
     use xingmang_desktop_install::inventory::Installed;
-    use xingmang_desktop_install::preview::Route;
 
     fn assert_plain_copy(text: &str) {
         assert!(!text.contains([':', '：', ';', '；']));
         assert!(!text.contains("已安装"));
-    }
-
-    #[test]
-    fn route_entries_keep_order_and_conditions() {
-        let routes = [Route::Bucket, Route::Store, Route::Winget, Route::Official];
-        let items: Vec<_> = routes
-            .iter()
-            .enumerate()
-            .map(|(i, r)| route_entry(i, r))
-            .collect();
-        assert_eq!(
-            items[0],
-            ("1. 星芒下载源".to_string(), "需具备下载资格和可用安装包")
-        );
-        assert_eq!(
-            items[1],
-            ("2. Microsoft Store".to_string(), "依赖系统安装组件")
-        );
-        assert_eq!(items[2], ("3. winget".to_string(), "依赖系统安装组件"));
-        assert_eq!(
-            items[3],
-            ("4. 官方直连".to_string(), "使用厂商提供的安装包")
-        );
     }
 
     #[test]

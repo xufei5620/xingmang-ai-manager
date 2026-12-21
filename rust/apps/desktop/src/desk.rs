@@ -1,5 +1,6 @@
 //! Native desktop front door. No implicit disk scan and no session restoration.
 mod account;
+mod announcements;
 mod assets;
 mod backups;
 mod branding;
@@ -69,6 +70,7 @@ pub(crate) struct Desk {
     drawer: bool,
     scrolls: [ScrollHandle; Page::ALL.len()],
     account: account::Panel,
+    announcements: announcements::Panel,
     chat: chat::Chat,
     conversation: conversation::Session,
     image_panel: images::Panel,
@@ -167,7 +169,10 @@ impl Desk {
         let weak = cx.weak_entity();
         w.on_window_should_close(cx, move |window, c| {
             weak.update(c, |s, c| {
-                if s.local.saving_appearance() || s.local.saving_network() || s.local.saving_guide()
+                if s.announcements.saving()
+                    || s.local.saving_appearance()
+                    || s.local.saving_network()
+                    || s.local.saving_guide()
                 {
                     s.notice = Some("正在保存设置或阅读进度，请稍后再关闭。");
                     c.notify();
@@ -246,6 +251,7 @@ impl Desk {
             assets: assets::Assets::new(w, cx),
             guide: guide::Guide::new(w, cx),
             account,
+            announcements: Default::default(),
             notice: None,
         };
         desktop.restore_local_state(w, cx);
@@ -253,6 +259,8 @@ impl Desk {
     }
     fn sync_after_account_switch(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.account.reset_wallet();
+        self.account.reset_invite();
+        self.sync_announcements(w, cx);
         self.sync_conversation(w, cx);
         self.sync_assets(w, cx);
         self.sync_images(w, cx);
@@ -349,6 +357,9 @@ impl Desk {
     }
 
     fn key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
+        if self.announcement_key(e, w, cx) {
+            return;
+        }
         let k = e.keystroke.key.as_str();
         let m = e.keystroke.modifiers;
         if self.composing(cx) {

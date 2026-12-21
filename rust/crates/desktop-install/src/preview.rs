@@ -4,7 +4,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use xingmang_distribution::{
     desktop_release,
-    desktop_sources::{Failure, Source, Target, Winget},
+    desktop_sources::{Failure, Identity, Source, Target, Winget},
 };
 use xingmang_tool_planner::Tool;
 
@@ -32,11 +32,31 @@ const NOT_SUPPORTED: &str = "当前系统不支持查询此工具的官方版本
 const NO_FEED: &str = "厂商未提供可单独查询的版本清单。";
 const CANCELLED: &str = "已取消查询。";
 
+/// The native Mac installer verifies ZIP bundles. Claude's bucket contains
+/// an installer PKG, which requires a separate trust and extraction path.
+pub(crate) fn accepts_bucket(target: Target) -> bool {
+    !matches!(
+        target.identity(),
+        Identity::MacBundle {
+            bucket_installer_signer: Some(_),
+            ..
+        }
+    )
+}
+
+pub fn bucket_supported_for(tool: Tool, os: &str, arch: &str) -> bool {
+    Target::new(tool, os, arch).is_some_and(accepts_bucket)
+}
+
+pub fn bucket_supported(tool: Tool) -> bool {
+    bucket_supported_for(tool, std::env::consts::OS, std::env::consts::ARCH)
+}
+
 /// Show potential routes in the same order used by the installer. Eligibility
 /// is checked later and the stale-index retry is not an extra download source.
 pub fn overview(tool: Tool, os: &str, arch: &str) -> Option<Overview> {
     let target = Target::new(tool, os, arch)?;
-    let mut plan = target.plan(true, true);
+    let mut plan = target.plan(accepts_bucket(target), false);
     let mut routes = Vec::with_capacity(3);
     while let Some(route) = plan.current() {
         routes.push(match route {
@@ -124,18 +144,28 @@ mod tests {
     use Tool::*;
 
     #[test]
-    fn routes_are_the_actual_install_order_not_retries() {
+    fn routes_exclude_system_installers_and_unhandled_package_formats() {
         for arch in ["aarch64", "x86_64"] {
             let win = |t| overview(t, "windows", arch).unwrap();
-            assert_eq!(win(CodexDesktop).routes, [Bucket, Store, Official]);
-            assert_eq!(win(ClaudeDesktop).routes, [Bucket, Winget, Official]);
+            assert_eq!(win(CodexDesktop).routes, [Bucket, Official]);
+            assert_eq!(win(ClaudeDesktop).routes, [Bucket, Official]);
             assert!(!win(ClaudeDesktop).can_query);
             assert!(win(CodexDesktop).can_query);
             assert_eq!(win(AntigravityDesktop).routes, [Bucket, Official]);
             for tool in [CodexDesktop, ClaudeDesktop, AntigravityDesktop] {
                 let mac = overview(tool, "macos", arch).unwrap();
                 assert!(mac.can_query);
-                assert_eq!(mac.routes, [Bucket, Official]);
+                if tool == ClaudeDesktop {
+                    assert_eq!(mac.routes, [Official]);
+                } else {
+                    assert_eq!(mac.routes, [Bucket, Official]);
+                }
+                assert_eq!(
+                    bucket_supported_for(tool, "darwin", arch),
+                    tool != ClaudeDesktop
+                );
+                assert!(bucket_supported_for(tool, "windows", arch));
+                assert!(!bucket_supported_for(tool, "linux", arch));
                 assert!(overview(tool, "linux", arch).is_none());
             }
         }

@@ -141,7 +141,7 @@ impl Desk {
                 ));
         } else {
             view = view.child(
-                colors.note("适用于支持多种下载来源的命令行工具，从下次下载开始按所选顺序尝试。"),
+                colors.note("支持多种来源的命令行工具和桌面应用会从下次下载开始按所选顺序尝试。"),
             );
         }
         let edits = self.settings.network_edits;

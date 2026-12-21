@@ -136,7 +136,11 @@ impl Exchange for Script {
             Call::Pricing(_) => panic!("prices require an explicit directory request"),
             Call::GroupModels(..) => panic!("chat models require an explicit chat action"),
             Call::Keys(..) => panic!("key management requires an explicit user action"),
-            Call::Topup(..) | Call::Plans(..) | Call::Orders(..) => {
+            Call::Topup(..)
+            | Call::Plans(..)
+            | Call::Orders(..)
+            | Call::Invite(..)
+            | Call::Notices(..) => {
                 panic!("commerce requires an explicit user action")
             }
             Call::Personal(..) => panic!("personal changes require an explicit user action"),

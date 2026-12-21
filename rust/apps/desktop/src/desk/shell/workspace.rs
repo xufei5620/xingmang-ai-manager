@@ -157,6 +157,9 @@ impl Desk {
                     ),
             );
         }
+        if self.announcements.open() {
+            return base.child(self.announcement_overlay(width, height, cx));
+        }
         let narrow = width < COMPACT_AT;
         let slim = narrow || self.compact_sidebar;
         if !narrow {
@@ -169,6 +172,7 @@ impl Desk {
             .min_w_0()
             .h_full()
             .child(self.bar(body_width, p, cx))
+            .when_some(self.announcement_bar(body_width, cx), |d, b| d.child(b))
             .when_some(self.notice, |d, n| d.child(self.notice_banner(n, p, cx)))
             .child(self.viewport(page, body_width, height, cx))
             .child(self.footer(body_width, p, cx));

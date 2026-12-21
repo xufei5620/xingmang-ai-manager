@@ -1251,10 +1251,11 @@ fn verify_package_card(
     hit("verify-package", w, c)?;
     report.test(
         matches!(
-            desk.read(c).manager.pending,
-            Some(Pending::CheckPackage(Tool::CodexDesktop))
+            &desk.read(c).manager.pending,
+            Some(Pending::CheckPackage(review))
+                if review.tool == Tool::CodexDesktop && !review.selection.bucket_first()
         ) && !desk.read(c).manager.busy(),
-        "downloading a desktop package requires another explicit action",
+        "a practice account sees only the vendor route and downloading requires another explicit action",
     )?;
     report.capture("tools-package-ask", w, c)?;
     hit("tool-dismiss", w, c)?;
@@ -1262,15 +1263,37 @@ fn verify_package_card(
         !desk.read(c).manager.busy() && desk.read(c).manager.verified.is_none(),
         "dismiss does not start a download",
     )?;
+    let order = desk.read(c).manager.order;
+    hit("verify-package", w, c)?;
+    desk.update(c, |s, _| s.manager.order = order.next());
+    hit("tool-confirm", w, c)?;
+    report.test(
+        !desk.read(c).manager.busy()
+            && !desk.read(c).manager.confirming()
+            && desk.read(c).manager.status == Some((desktop_source::CHANGED, true)),
+        "a changed download preference invalidates the displayed review before dispatch",
+    )?;
+    desk.update(c, |s, c| {
+        s.manager.order = order;
+        s.dismiss_tool(w, c);
+    });
+    let review = desk.read(c).package_review();
+    let target = distribution::desktop_sources::Target::new(
+        review.tool,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    )
+    .expect("desktop card requires a supported target");
     let make_package = || {
-        Receipt::Package(
-            Tool::CodexDesktop,
-            official::Receipt {
-                sha256: [42; 32],
-                version: "1.2.3.4".into(),
-                bytes: 128 * 1024 * 1024,
-            },
-        )
+        Receipt::Package(Box::new(desktop_add::Confirmation {
+            review: review.clone(),
+            verified: official::Receipt::from_official(
+                target,
+                "1.2.3.4".into(),
+                128 * 1024 * 1024,
+                [42; 32],
+            ),
+        }))
     };
     let package = desk.update(c, |s, c| {
         let tag = s.manager.start(Activity::Package);
@@ -1298,17 +1321,31 @@ fn verify_package_card(
     )?;
     desk.update(c, |s, c| {
         let tag = s.manager.start(Activity::Package);
+        let previous = Arc::new(());
+        s.manager.active.as_mut().unwrap().stamp = Arc::downgrade(&previous);
+        s.cancel_stale_desktop();
         s.finish_tool(tag, Ok(make_package()), w, c);
     });
     report.test(
-        desk.read(c).manager.verified.is_some()
+        desk.read(c).manager.verified.is_none()
+            && desk.read(c).manager.status == Some((official::CANCELLED, false)),
+        "a changed login cancels an in-flight verification and discards its late receipt",
+    )?;
+    desk.update(c, |s, c| {
+        let tag = s.manager.start(Activity::Package);
+        s.finish_tool(tag, Ok(make_package()), w, c);
+    });
+    report.test(
+        desk.read(c)
+            .current_desktop_package()
+            .is_some_and(|r| r.source == distribution::desktop_sources::Source::Official)
             && !desk
                 .read(c)
                 .manager
                 .finished
                 .iter()
                 .any(|(t, _)| *t == Tool::CodexDesktop),
-        "package verification does not imply deployment",
+        "the receipt records the actual official source and does not imply deployment",
     )?;
     report.capture("tools-package-verified", w, c)?;
     desk.update(c, |s, c| {
@@ -1321,12 +1358,8 @@ fn verify_package_card(
     )?;
     // These are inert presentation fixtures. They never construct a live job.
     desk.update(c, |s, c| {
-        let verified = s.manager.verified.as_ref().unwrap().1.clone();
-        s.manager.pending = Some(Pending::AddDesktop(Box::new(desktop_add::Confirmation {
-            tool: Tool::CodexDesktop,
-            verified,
-            owner: s.account.profile_stamp(),
-        })));
+        let item = s.manager.verified.clone().unwrap();
+        s.manager.pending = Some(Pending::AddDesktop(item));
         c.notify();
     });
     report.capture("tools-desktop-add-review", w, c)?;

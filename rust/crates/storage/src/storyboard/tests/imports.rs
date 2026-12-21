@@ -31,12 +31,29 @@ fn preview_writes_nothing_and_commits_only_the_selected_snapshot() {
     assert!(db.commit_import(&preview).is_err());
     let empty = tempfile::tempdir().unwrap();
     let path = folder(empty.path());
-    fs::create_dir_all(&path).unwrap();
+    // Match the private root and account directories created on first save.
+    // A recursive mkdir inherits the host umask, often producing 0755 on Unix.
+    crate::profile_tx::directory(&empty.path().join(ROOT), true).unwrap();
+    crate::profile_tx::directory(&path, true).unwrap();
     let db = store(empty.path());
     db.preview_import(&input).unwrap();
     assert_eq!(fs::read_dir(&path).unwrap().count(), 0);
     let preview = db.preview_import(&[]).unwrap();
     assert_eq!(db.commit_import(&preview).unwrap(), ImportReport::default());
+    assert_eq!(fs::read_dir(path).unwrap().count(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn preview_rejects_a_shared_account_directory_without_creating_a_lock() {
+    use std::os::unix::fs::PermissionsExt;
+    let empty = tempfile::tempdir().unwrap();
+    let path = folder(empty.path());
+    crate::profile_tx::directory(&empty.path().join(ROOT), true).unwrap();
+    crate::profile_tx::directory(&path, true).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o750)).unwrap();
+    let db = store(empty.path());
+    assert!(db.preview_import(&[transfer("key", "预览", 1)]).is_err());
     assert_eq!(fs::read_dir(path).unwrap().count(), 0);
 }
 

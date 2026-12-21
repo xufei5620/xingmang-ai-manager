@@ -87,11 +87,13 @@ pub(in crate::desk) fn exercise(
         "profile checked against correct account realm",
     )?;
     report.capture("profile", w, c)?;
+    crate::desk::announcements::probe::exercise(desk, report, w, c)?;
     super::switcher::exercise(desk, report, w, c)?;
     personal::exercise(desk, report, w, c)?;
     keys::exercise(desk, report, w, c)?;
     billing::probe::exercise(desk, report, w, c)?;
     wallet::probe::exercise(desk, report, w, c)?;
+    invite::probe::exercise(desk, report, w, c)?;
     go(Do::Refresh, w, c);
     report.test(
         desk.read(c).account.profile().is_some(),
@@ -100,7 +102,10 @@ pub(in crate::desk) fn exercise(
     go(Do::Logout, w, c);
     let a = &desk.read(c).account;
     report.test(
-        a.profile().is_none() && !a.agreed && a.page == Screen::Login,
+        a.profile().is_none()
+            && !a.agreed
+            && a.page == Screen::Login
+            && desk.read(c).announcements.signed_out(),
         "logout clears session and agreement",
     )?;
     go(Do::OpenRegister, w, c);

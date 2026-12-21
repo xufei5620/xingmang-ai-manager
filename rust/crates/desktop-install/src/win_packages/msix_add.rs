@@ -93,6 +93,7 @@ fn version(value: &str) -> Option<[u16; 4]> {
 fn bind(
     tool: Tool,
     target: Target,
+    source: Source,
     advertised: Option<&str>,
     confirmed: &str,
     info: &Msix,
@@ -100,7 +101,7 @@ fn bind(
     let bad = Failure::InvalidArchive;
     if Target::new(tool, "windows", target.architecture()) != Some(target)
         || !info.auth
-        || !target.accepts_msix(Source::Official, advertised, &info.evidence())
+        || !target.accepts_msix(source, advertised, &info.evidence())
     {
         return Err(bad);
     }
@@ -486,6 +487,7 @@ mod host {
         let expected = bind(
             tool,
             target,
+            archive.source(),
             archive.version.as_deref(),
             expected_version,
             &info,
@@ -559,7 +561,15 @@ mod tests {
 
     fn expected(tool: Tool) -> Expected {
         let advertised = (tool == CodexDesktop).then_some(VERSION);
-        bind(tool, target(tool), advertised, VERSION, &package(tool)).unwrap()
+        bind(
+            tool,
+            target(tool),
+            Source::Official,
+            advertised,
+            VERSION,
+            &package(tool),
+        )
+        .unwrap()
     }
 
     fn installed() -> policy::Registration {
@@ -585,7 +595,14 @@ mod tests {
         for tool in [ClaudeDesktop, CodexDesktop] {
             let rejected = |info: &Msix, confirmed| {
                 matches!(
-                    bind(tool, target(tool), Some(VERSION), confirmed, info),
+                    bind(
+                        tool,
+                        target(tool),
+                        Source::Official,
+                        Some(VERSION),
+                        confirmed,
+                        info
+                    ),
                     Err(Failure::InvalidArchive)
                 )
             };
@@ -606,6 +623,51 @@ mod tests {
         for text in ["0.0.0.0", "1.2.3", "1.2.3.4.5", "1.+2.3.4", "1.65536.3.4"] {
             assert!(version(text).is_none());
         }
+    }
+
+    #[test]
+    fn bucket_msix_must_match_the_index_exactly_and_cannot_claim_a_store_source() {
+        let codex = package(CodexDesktop);
+        let check = |source, advertised| {
+            bind(
+                CodexDesktop,
+                target(CodexDesktop),
+                source,
+                advertised,
+                VERSION,
+                &codex,
+            )
+        };
+        let lower = Some("26.9.9.0");
+        assert!(check(Source::Official, lower).is_ok());
+        for source in [Source::Bucket, Source::StaleBucket] {
+            assert!(check(source, Some(VERSION)).is_ok());
+            for advertised in [None, lower] {
+                assert!(matches!(
+                    check(source, advertised),
+                    Err(Failure::InvalidArchive)
+                ));
+            }
+        }
+        assert!(matches!(
+            check(
+                Source::Winget(target(CodexDesktop).winget().unwrap()),
+                Some(VERSION)
+            ),
+            Err(Failure::InvalidArchive)
+        ));
+        let claude = package(ClaudeDesktop);
+        assert!(matches!(
+            bind(
+                ClaudeDesktop,
+                target(ClaudeDesktop),
+                Source::StaleBucket,
+                Some(VERSION),
+                VERSION,
+                &claude
+            ),
+            Err(Failure::InvalidArchive)
+        ));
     }
 
     #[test]

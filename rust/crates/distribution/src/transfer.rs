@@ -5,7 +5,9 @@ mod desktop;
 use crate::{Result, Spec, running};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-pub use desktop::{DesktopArchive, download_desktop};
+pub use desktop::{
+    DesktopArchive, DesktopBucket, DesktopBucketError, download_desktop, download_desktop_checked,
+};
 use reqwest::Client;
 use sha2::{Digest, Sha256, Sha512};
 use std::fs::File;
@@ -92,6 +94,15 @@ pub(super) async fn get(
     budget: Duration,
     accept: &'static str,
 ) -> Result<reqwest::Response> {
+    get_range(raw, budget, accept, None).await
+}
+
+async fn get_range(
+    raw: &str,
+    budget: Duration,
+    accept: &'static str,
+    range: Option<(u64, Option<&str>)>,
+) -> Result<reqwest::Response> {
     let url = url_for_request(raw)?;
     let client = Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -100,14 +111,18 @@ pub(super) async fn get(
         .timeout(budget)
         .build()
         .map_err(|_| OFFLINE)?;
-    let response = client
+    let mut request = client
         .get(url.clone())
         .header(reqwest::header::ACCEPT, accept)
         .header(reqwest::header::CACHE_CONTROL, "no-cache")
-        .header(reqwest::header::ACCEPT_ENCODING, "identity")
-        .send()
-        .await
-        .map_err(|_| OFFLINE)?;
+        .header(reqwest::header::ACCEPT_ENCODING, "identity");
+    if let Some((offset, validator)) = range {
+        request = request.header(reqwest::header::RANGE, format!("bytes={offset}-"));
+        if let Some(value) = validator {
+            request = request.header(reqwest::header::IF_RANGE, value);
+        }
+    }
+    let response = request.send().await.map_err(|_| OFFLINE)?;
     if response.url() != &url {
         return Err(NO_TRUST);
     }

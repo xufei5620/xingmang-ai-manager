@@ -27,12 +27,18 @@ impl Desk {
             self.topup_expired(w, cx);
             return Ok(());
         };
-        if matches!(action, Action::Open | Action::Shortfall(_)) {
-            let shortfall = match action {
+        if matches!(
+            action,
+            Action::Open | Action::Shortfall(_) | Action::Promotion(_)
+        ) {
+            let prefill = match action {
                 Action::Shortfall(amount) if a.realm == Realm::Xingmang && amount > 0 => {
-                    Some(amount)
+                    Some(Prefill::Shortfall(amount))
                 }
-                Action::Shortfall(_) => return Ok(()),
+                Action::Promotion(amount) if a.realm == Realm::Xingmang && amount > 0 => {
+                    Some(Prefill::Promotion(amount))
+                }
+                Action::Shortfall(_) | Action::Promotion(_) => return Ok(()),
                 _ => None,
             };
             if a.topup.owner != Some(owner) || !a.topup.service.as_ref().is_some_and(Topup::current)
@@ -49,24 +55,26 @@ impl Desk {
             if state.active && state.loading() {
                 // A campaign can open an amount while the wallet is loading.
                 // Use the latest requested amount when that read completes.
-                if shortfall.is_some() {
-                    state.shortfall = shortfall;
+                if prefill.is_some() {
+                    state.prefill = prefill;
                 }
                 return Ok(());
             }
-            if state.active && shortfall.is_none() && state.nested() {
+            if state.active && prefill.is_none() && state.nested() {
                 return Ok(());
             }
             state.active = true;
-            if shortfall.is_some() {
+            if prefill.is_some() {
                 state.cancel();
-                state.shortfall = shortfall;
+                state.message = None;
+                state.checkout = None;
+                state.prefill = prefill;
             }
-            if state.stale() || (shortfall.is_some() && state.info.is_none()) {
+            if state.stale() || (prefill.is_some() && state.info.is_none()) {
                 state.message = None;
                 self.topup_reload(false, w, cx);
             } else {
-                state.apply_shortfall(w, cx);
+                state.apply_prefill(w, cx);
                 self.next_topup_quote(w, cx);
             }
             return Ok(());
@@ -119,7 +127,9 @@ impl Desk {
                 state.method = Some(method.id.clone());
                 state.cancel();
                 state.message = None;
-                if state.selection(cx).is_none() {
+                if matches!(state.prefill, Some(Prefill::Promotion(_))) {
+                    state.apply_prefill(w, cx);
+                } else if state.selection(cx).is_none() {
                     state.set_amount(minimum, w, cx);
                 }
             }
@@ -139,6 +149,7 @@ impl Desk {
                 }
                 state.cancel();
                 state.message = None;
+                state.prefill = None;
                 state.set_amount(value, w, cx);
             }
             Action::RetryQuote if !state.checking() => {
@@ -206,6 +217,7 @@ impl Desk {
             return;
         }
         state.committed_amount = current;
+        state.prefill = None;
         state.cancel();
         state.message = None;
         state.checkout = None;

@@ -18,6 +18,7 @@ mod sample;
 mod transport;
 use zeroize::Zeroizing;
 
+pub mod announcements;
 pub mod chat;
 pub mod chat_stream;
 pub mod checkout;
@@ -28,6 +29,7 @@ pub mod filters;
 pub mod generation_tasks;
 pub mod image;
 pub mod installation;
+pub mod invite;
 pub mod keys;
 pub mod orders;
 pub mod personal;
@@ -457,6 +459,8 @@ impl Session {
                 self.personal.display = display;
                 #[cfg(any(test, feature = "sample"))]
                 self.apply_personal_example();
+                #[cfg(any(test, feature = "sample"))]
+                self.apply_invite_example();
                 Ok(())
             }
             Err(e @ (Failure::SessionLost | Failure::Restricted)) => {

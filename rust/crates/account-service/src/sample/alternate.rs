@@ -166,6 +166,8 @@ impl Exchange for Alternate {
             Call::Topup(auth, op) if self.owns(auth) => crate::topup::sample(auth, op)?,
             Call::Plans(auth, op) if self.owns(auth) => crate::plans::sample(auth, op)?,
             Call::Orders(auth, op) if self.owns(auth) => crate::orders::sample(auth, op)?,
+            Call::Invite(auth, op) if self.owns(auth) => crate::invite::sample(auth, op)?,
+            Call::Notices(auth, op) if self.owns(auth) => crate::announcements::sample(auth, op)?,
             Call::Personal(auth, op) if self.owns(auth) => crate::personal::sample(auth, op)?,
             Call::Models(site, key) if site == realm => sample_models_for(realm, ID, key)?,
             Call::Recovery(Operation::Proof(auth, _)) if self.owns(auth) => envelope(

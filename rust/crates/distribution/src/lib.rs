@@ -57,7 +57,10 @@ pub mod tickets;
 mod transfer;
 pub use regions::Order;
 pub use sources::{BucketAccess, Origin};
-pub use transfer::{DesktopArchive, desktop_release, download_desktop};
+pub use transfer::{
+    DesktopArchive, DesktopBucket, DesktopBucketError, desktop_release, download_desktop,
+    download_desktop_checked,
+};
 mod trial;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
