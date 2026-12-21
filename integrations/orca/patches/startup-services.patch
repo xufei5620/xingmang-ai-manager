@@ -1,0 +1,866 @@
+diff --git a/src/main/core-desktop/desktop-core-composition.ts b/src/main/core-desktop/desktop-core-composition.ts
+--- a/src/main/core-desktop/desktop-core-composition.ts
++++ b/src/main/core-desktop/desktop-core-composition.ts
+@@ -14,11 +14,6 @@
+ } from '../runtime/rpc/callers/rpc-caller-identity'
+ import { BrowserExpectedUrlMismatch } from '../../shared/browser/client-hosting/browser-expected-url'
+ import { BrowserClientPageCommandError } from '../browser/client-pages/execution/browser-client-page-command-failure'
+-import { startCodexHooks } from '../codex/hooks/reconciliation/codex-hook-reconcile'
+-import { hydrateAgentCliShellPath } from '../agent-hooks/installation/local-agent-cli-presence'
+-import { isAgentStatusHooksEnabledForAgent } from '../../shared/agent-hook-listener/configuration/agent-status-hooks-setting'
+-import { reconcileStartupManagedAgentHooks } from '../agent-hooks/installation/managed-agent-hook-startup'
+-import { shouldInstallManagedHooks } from '../startup/configure-process'
+ import { installFirstWorkRenameHookSubscription } from '../agent-hooks/first-work/first-work-rename-hook-subscription'
+ import { installAgentTurnWorktreeActivity } from '../agent-hooks/runtime/agent-turn-worktree-activity'
+ import { firstWorkRenameDeps } from '../agent-hooks/first-work/first-work-rename-runtime'
+@@ -291,29 +286,9 @@
+   scheduleDeferredMaintenance(runtime, store, deps, () => releaseProviderMaintenance())
+   native.startThemeAndSpeech(WORKTREE_TRASH_SWEEP_FALLBACK_MS)
+   startDeferredProviderSync(providerMaintenanceReady, deps)
+-  // Register launch reconciliation now; defer background probes and scratch cleanup until first paint.
+-  startCodexHooks({
+-    startAfter: providerMaintenanceReady,
+-    pathReady: paths.isPackaged ? hydrateAgentCliShellPath() : Promise.resolve(),
+-    isEnabled: () => isAgentStatusHooksEnabledForAgent(store.getSettings(), 'codex'),
+-    resolveLaunchHome: () => {
+-      if (!core.codexRuntimeHome) {
+-        throw new Error('Codex runtime home service is not initialized')
+-      }
+-      return core.codexRuntimeHome.resolveHostCodexHomePathForLaunchReadOnly()
+-    }
+-  })
+-  if (shouldInstallManagedHooks(!paths.isPackaged)) {
+-    reconcileStartupManagedAgentHooks({
+-      getSettings: () => store.getSettings(),
+-      isQuitting: native.isQuitting,
+-      shouldHydrateShellPath: paths.isPackaged
+-    })
+-  }
+   native.startCrashObservers()
+   // Await duplicate-pane repair behind queued writes; all later phases must read the repaired tree.
+   await repairDuplicatePtyPanesOnStart(store, runtime)
+   registerAgentCliConsent(runtime, store)
+-  runtime.agentCliAutoUpdate().activate()
+   logStartupMilestone('services-initialized')
+ }
+diff --git a/src/main/core-desktop/desktop-core-deferred-maintenance.ts b/src/main/core-desktop/desktop-core-deferred-maintenance.ts
+--- a/src/main/core-desktop/desktop-core-deferred-maintenance.ts
++++ b/src/main/core-desktop/desktop-core-deferred-maintenance.ts
+@@ -112,21 +112,6 @@
+       console.warn('[worktrees] Failed to collect stale worktree metadata:', error)
+     })
+   })
+-  // Defer noncritical plugin-file refresh past first paint.
+-  afterFirstWindow(() => {
+-    void import('../opencode/status-hooks/opencode-status-plugin-startup-refresh')
+-      .then(({ refreshInstalledOpenCodeStatusPlugins }) =>
+-        refreshInstalledOpenCodeStatusPlugins(store.getSettings())
+-      )
+-      .catch((error) => console.warn('[opencode] Failed to refresh status plugins:', error))
+-  })
+-  if (process.platform === 'win32') {
+-    afterFirstWindow(() => {
+-      void import('../telemetry/wsl-usage-reporter')
+-        .then(({ WslUsageReporter }) => new WslUsageReporter(store, paths.userData).start())
+-        .catch((error) => console.warn('[telemetry] Failed to start WSL usage reporter:', error))
+-    })
+-  }
+   // Suspended permission probes left by older builds hold LaunchServices slots until every app launch hangs.
+   if (process.platform === 'darwin') {
+     afterFirstWindow(() => {
+@@ -171,19 +156,6 @@
+   }
+ ): void {
+   const { store, paths, native, registerCleanup } = deps
+-  void providerMaintenanceReady.then(async () => {
+-    const [
+-      { startCodexStateDbBackfillRecoveryInBackground },
+-      { getOrcaManagedCodexHomePath },
+-      { startMcpAgentFileSync }
+-    ] = await Promise.all([
+-      import('../codex/history/index/codex-state-db-backfill-recovery'),
+-      import('../codex/configuration/homes/codex-home-paths'),
+-      import('../mcp-servers/agent-files/mcp-agent-file-sync')
+-    ])
+-    startCodexStateDbBackfillRecoveryInBackground(getOrcaManagedCodexHomePath())
+-    registerCleanup(startMcpAgentFileSync())
+-  })
+   if (process.platform === 'linux') {
+     void providerMaintenanceReady
+       .then(() => (native.isQuitting() ? null : import('../theme/external-palette-watcher')))
+diff --git a/src/main/ipc/bun-aot-runtime.ts b/src/main/ipc/bun-aot-runtime.ts
+--- a/src/main/ipc/bun-aot-runtime.ts
++++ b/src/main/ipc/bun-aot-runtime.ts
+@@ -60,7 +60,7 @@
+   return getOrCreateBootState(store).preparePromise
+ }
+
+-/** Starts pruning, update pre-staging, boot self-heal, and boot telemetry once telemetry is ready. */
++/** Keep the installed binary and explicit runtime controls in sync without boot self-heal. */
+ export async function startBunAotRuntimeLifecycle(store: Store): Promise<BunAotRuntimeManager> {
+   const state = getOrCreateBootState(store)
+   const binaryPresent = await state.preparePromise
+@@ -107,7 +107,6 @@
+       setBunAotRuntimePrestageHandler(null)
+       lifecycle.dispose()
+     })
+-    lifecycle.onBootInitialized(binaryPresent)
+   }
+   return manager
+ }
+diff --git a/src/main/ipc/cli.ts b/src/main/ipc/cli.ts
+--- a/src/main/ipc/cli.ts
++++ b/src/main/ipc/cli.ts
+@@ -27,31 +27,11 @@
+   runAsWslExecUserAct
+ } from '../wsl/discovery/wsl-background-exec-gate'
+ import { isWslDistroNotFoundFailure } from '../wsl/discovery/wsl-distro-unsupported'
+-import { openAppImageRuntimeIdentity } from '../updater/linux-package/appimage-runtime-identity'
+
+-const APPIMAGE_REPAIR_RETRY_MS = 30_000
+ const localCliRegistrationQueues = new Map<string, Promise<void>>()
+
+ function runLocalCliRegistrationOperation<T>(operation: () => Promise<T>): Promise<T> {
+   return runKeyedSerializedOperation(localCliRegistrationQueues, 'local', operation)
+-}
+-
+-function resolveStaleAppImageRepairKey(status: CliInstallStatus): string | null {
+-  if (status.state !== 'stale') {
+-    return null
+-  }
+-  const runtimeIdentity = openAppImageRuntimeIdentity()
+-  if (!runtimeIdentity) {
+-    return null
+-  }
+-  try {
+-    const cacheKey = runtimeIdentity.descriptor.cacheKey
+-    return [status.commandPath, status.launcherPath, runtimeIdentity.appImagePath, cacheKey].join(
+-      '\0'
+-    )
+-  } finally {
+-    runtimeIdentity.descriptor.close()
+-  }
+ }
+
+ function normalizeWslCliDistro(args?: { distro?: string | null }): string | undefined {
+@@ -107,48 +87,8 @@
+ }
+
+ export function registerCliHandlers(ipc: IpcHandleRegistrar = ipcMain): void {
+-  let staleAppImageRepairAttempt: {
+-    promise: Promise<CliInstallStatus | null>
+-    retryAfter: number
+-  } | null = null
+-
+-  ipc.handle('cli:getInstallStatus', async (): Promise<CliInstallStatus> => {
+-    await hydrateLocalShellPathForCli()
+-    const installer = new CliInstaller()
+-    const status = await installer.getStatus()
+-    // AppImage updates replace the outer file while managed links can retain the old extracted payload.
+-    const repairKey = resolveStaleAppImageRepairKey(status)
+-    if (!repairKey || installer.isAppImageRegistrationOwnedBySibling(status)) {
+-      return status
+-    }
+-
+-    if (!staleAppImageRepairAttempt || Date.now() >= staleAppImageRepairAttempt.retryAfter) {
+-      const promise = runLocalCliRegistrationOperation(async () => {
+-        const currentInstaller = new CliInstaller()
+-        const currentStatus = await currentInstaller.getStatus()
+-        return resolveStaleAppImageRepairKey(currentStatus) === repairKey &&
+-          !currentInstaller.isAppImageRegistrationOwnedBySibling(currentStatus)
+-          ? currentInstaller.install()
+-          : currentStatus
+-      }).catch((error) => {
+-        console.warn(
+-          '[cli] Failed to repair stale AppImage registration:',
+-          error instanceof Error ? error.message : String(error)
+-        )
+-        return null
+-      })
+-      staleAppImageRepairAttempt = { promise, retryAfter: Number.POSITIVE_INFINITY }
+-      void promise.then((result) => {
+-        if (staleAppImageRepairAttempt?.promise !== promise) {
+-          return
+-        }
+-        staleAppImageRepairAttempt = result
+-          ? null
+-          : { ...staleAppImageRepairAttempt, retryAfter: Date.now() + APPIMAGE_REPAIR_RETRY_MS }
+-      })
+-    }
+-    return (await staleAppImageRepairAttempt.promise) ?? status
+-  })
++  // Startup asks for status even when the user has not requested CLI installation.
++  ipc.handle('cli:getInstallStatus', readLocalCliInstallStatus)
+
+   ipc.handle('cli:install', async (): Promise<CliInstallStatus> => {
+     await hydrateLocalShellPathForCli(true)
+diff --git a/src/main/providers/accounts/provider-account-services.ts b/src/main/providers/accounts/provider-account-services.ts
+--- a/src/main/providers/accounts/provider-account-services.ts
++++ b/src/main/providers/accounts/provider-account-services.ts
+@@ -46,10 +46,13 @@
+     setClaudeStatusLineListener: (listener: (event: ClaudeStatusLineRateLimits) => void) => void
+     statusBarVisibility?: ProviderAccountStatusBarVisibilitySource
+     readingsFilePath?: string
++    startBackgroundServices?: boolean
+   }
+ ): ProviderAccountServices {
+-  const agentView = getClaudeAgentViewService()
+-  void agentView.reconcile(store.getSettings())
++  const backgroundServices = options.startBackgroundServices !== false
++  if (backgroundServices) {
++    void getClaudeAgentViewService().reconcile(store.getSettings())
++  }
+   const rateLimits = new RateLimitService()
+   if (options.readingsFilePath) {
+     rateLimits.setReadingsStore(new UsageReadingsStore(options.readingsFilePath))
+@@ -129,7 +132,13 @@
+     store.getSettings()
+   )
+   store.onSettingsChanged((updates, settings) => {
+-    void agentView.reconcile(settings)
++    if (
++      backgroundServices ||
++      'claudeSubagentNavigationEnabled' in updates ||
++      'agentStatusHooksEnabled' in updates
++    ) {
++      void getClaudeAgentViewService().reconcile(settings)
++    }
+     if (
+       'disabledTuiAgents' in updates ||
+       'claudeManagedAccounts' in updates ||
+@@ -272,7 +281,8 @@
+       codexRuntimeHome.resolveCodexManagedAccountHomeForInactiveFetch(account)
+     )
+   )
+-  // Every host runs the poll timer; ticks fetch only while a window or remote reader watches.
+-  rateLimits.start({ fetchImmediately: false })
++  if (backgroundServices) {
++    rateLimits.start({ fetchImmediately: false })
++  }
+   return { rateLimits, codexRuntimeHome, codexAccounts, claudeRuntimeAuth, claudeAccounts }
+ }
+diff --git a/src/main/startup/agent-accounts/main-process-account-services.ts b/src/main/startup/agent-accounts/main-process-account-services.ts
+--- a/src/main/startup/agent-accounts/main-process-account-services.ts
++++ b/src/main/startup/agent-accounts/main-process-account-services.ts
+@@ -1,15 +1,9 @@
+ import { join } from 'node:path'
+ import { getCanonicalUserDataPath } from '../../persistence/loading-store/user-data-path'
+-import { installProviderAccountCatalogWarmup } from '../../providers/accounts/provider-account-catalog-warmup'
+ import { createDesktopCodexSessionMigration } from '../../codex/history/backfill/desktop-codex-session-migration'
+ import { KeybindingService } from '../../keybindings/keybinding-service'
+ import { getUnavailableKeybindingActionIds } from '../../../shared/keybindings/keybinding-feature-gates'
+ import { createProviderAccountServices } from '../../providers/accounts/provider-account-services'
+-import {
+-  hasOpenCodeGoApiKey,
+-  readOpenCodeGoApiKey,
+-  saveOpenCodeGoApiKey
+-} from '../../opencode/accounts/opencode-go-api-key-store'
+ import { agentHookServer } from '../../agent-hooks/server/agent-hook-server'
+ import { setAgentBrowserUseEnabledResolver } from '../../browser/browser-team-policy'
+ import { setGiteaApiBaseUrlResolver } from '../../gitea/auth-config'
+@@ -43,6 +37,7 @@
+     isQuitting
+   )
+   const services = createProviderAccountServices(store, {
++    startBackgroundServices: false,
+     codexAccountLifecycle: { onHostSystemDefaultSelected: core.codexSessionMigration.requestRun },
+     setClaudeStatusLineListener: (listener) =>
+       agentHookServer.setClaudeStatusLineListener(listener),
+@@ -77,14 +72,6 @@
+     return new GoogleConnect({ openBrowser: openExternal })
+   })
+   setBotToolSignInBrowser(openExternal)
+-  // Defer shared-home migration; compatibility launches re-arm non-destructive scans for new rollouts (#4444, #8612, #12480).
+-  core.codexSessionMigration.scheduleInitialRun()
+-  installProviderAccountCatalogWarmup(store)
+-  await store.migrateLegacyOpenCodeGoApiKey({
+-    has: hasOpenCodeGoApiKey,
+-    read: readOpenCodeGoApiKey,
+-    save: saveOpenCodeGoApiKey
+-  })
+   core.keybindings = new KeybindingService({
+     homePath,
+     getLegacyOverrides: () => store.getSettings().keybindings,
+diff --git a/src/main/startup/main-process-observers.ts b/src/main/startup/main-process-observers.ts
+--- a/src/main/startup/main-process-observers.ts
++++ b/src/main/startup/main-process-observers.ts
+@@ -16,11 +16,6 @@
+ import { isKeepAwakeBlockedByTeam } from '../power/keep-awake-team-policy'
+ import { ORCA_CLOUD_TEAM_POLICY_FLAGS } from '../../shared/orca-profiles/orca-cloud-team-policy'
+ import { onTeamFeatureBlockChanged } from '../orca-profiles/cloud-auth/active-team-capabilities'
+-import { readDesktopAwayState } from '../notifications/desktop-away-state'
+-import {
+-  listCapableSharedControlSockets,
+-  startDesktopPresenceReporter
+-} from '../notifications/desktop-presence-reporter'
+ import { agentHookServer } from '../agent-hooks/server/agent-hook-server'
+ import { initTelemetry, isTelemetryEnabled, track } from '../telemetry/client'
+ import { setBunAotRuntimeHealthSink } from '../runtime/bun-aot-runtime-health'
+@@ -76,22 +71,6 @@
+       ? holdWindowsAwakeWithFallback('An Orca bot is working')
+       : holdPowerSaveBlocker('prevent-app-suspension')
+   })
+-  state.stopDesktopPresenceReporter = startDesktopPresenceReporter({
+-    readAway: () => readDesktopAwayState(powerMonitor),
+-    listTargets: listCapableSharedControlSockets,
+-    subscribePowerEvents: ({ away, back }) => {
+-      powerMonitor.on('suspend', away)
+-      powerMonitor.on('lock-screen', away)
+-      powerMonitor.on('resume', back)
+-      powerMonitor.on('unlock-screen', back)
+-      return () => {
+-        powerMonitor.off('suspend', away)
+-        powerMonitor.off('lock-screen', away)
+-        powerMonitor.off('resume', back)
+-        powerMonitor.off('unlock-screen', back)
+-      }
+-    }
+-  })
+   if (process.platform === 'linux') {
+     // Chromium 156 lazily sends ext_idle_notifier_v1.get_idle_notification(5000) without calling
+     // connection_->Flush(); warming up before window creation lets first-window Wayland traffic flush it.
+diff --git a/src/main/startup/main-process-preflight.ts b/src/main/startup/main-process-preflight.ts
+--- a/src/main/startup/main-process-preflight.ts
++++ b/src/main/startup/main-process-preflight.ts
+@@ -5,7 +5,8 @@
+ import { join } from 'node:path'
+ import { maybeRedirectCliLaunch } from './cli-launch/cli-launch-redirect'
+ import { runProfileStateRecoveryPreflight } from './profile-startup/profile-state-recovery-preflight'
+-import { argvRequestsServeMode, normalizeServeModeArgv } from './serve-launch/serve-mode-argv'
++import { argvRequestsServeMode } from './serve-launch/serve-mode-argv'
++import { ORCA_DESKTOP_CORE_OWNER_IS_BACKEND } from '../../shared/backend/desktop-core-owner-switch'
+ import {
+   configureDevUserDataPath,
+   configureDisabledChromiumFeatures,
+@@ -111,6 +112,13 @@
+ }
+
+ function initializeMainProcessPreflight(options: MainProcessPreflightOptions): boolean {
++  // This distribution ships only the local desktop. Reject alternate hosts before CLI re-exec.
++  if (argvRequestsServeMode(process.argv) || ORCA_DESKTOP_CORE_OWNER_IS_BACKEND) {
++    console.error('[startup] This build only supports the local desktop.')
++    app.exit(1)
++    return false
++  }
++  process.env.ORCA_TELEMETRY_DISABLED = '1'
+   const isDev = !app.isPackaged
+   // Resolve Windows appData before recovery/instance-lock steps can read userData.
+   ensureWindowsAppDataPath(app)
+@@ -126,11 +134,7 @@
+   if (cliLaunchRedirect.redirected) {
+     app.exit(cliLaunchRedirect.status)
+   }
+-  // #12677: extracted binaries can receive CLI-form serve argv without CLI normalization; preserve ordinary GUI argv identity.
+-  if (argvRequestsServeMode(process.argv)) {
+-    process.argv = normalizeServeModeArgv(process.argv)
+-  }
+-  state.isServeMode = process.argv.includes('--serve')
++  state.isServeMode = false
+   // Reject missing display before Chromium teardown can segfault (#13719).
+   if (app.isPackaged && !state.isServeMode && !hasUsableLinuxDisplay()) {
+     process.stderr.write(`${missingLinuxDisplayMessage(false)}\n`)
+diff --git a/src/main/startup/main-process-ready-foundation.ts b/src/main/startup/main-process-ready-foundation.ts
+--- a/src/main/startup/main-process-ready-foundation.ts
++++ b/src/main/startup/main-process-ready-foundation.ts
+@@ -113,37 +113,7 @@
+       usesMockKeychain: app.commandLine.hasSwitch('use-mock-keychain')
+     })
+   }
+-  // Managed WSL launchers live outside the bundle; reconcile launcher/bridge compatibility after app updates.
+-  if (process.platform === 'win32' && app.isPackaged) {
+-    state.managedWslCliReconciliationStatus = 'pending'
+-    state.managedWslCliReconciliationReady =
+-      import('../cli/wsl/wsl-cli-registration-reconciliation')
+-        .then(async ({ logWslCliReconciliationResults, reconcileManagedWslCliRegistrations }) => {
+-          const results = await reconcileManagedWslCliRegistrations({
+-            isPackaged: app.isPackaged,
+-            userDataPath: canonicalUserDataPath,
+-            appVersion: app.getVersion()
+-          })
+-          logWslCliReconciliationResults(results)
+-          state.managedWslCliReconciliationStatus = 'settled'
+-        })
+-        .catch((error) => {
+-          state.managedWslCliReconciliationStatus = 'failed'
+-          console.warn(
+-            '[wsl-cli] Managed registration reconciliation discovery failed:',
+-            error instanceof Error ? error.message : String(error)
+-          )
+-        })
+-    const { createWslCliReconciliationStartupBarrier } =
+-      await import('./wsl-startup/wsl-cli-reconciliation-startup-barrier')
+-    state.managedWslCliStartupBarrierReady = createWslCliReconciliationStartupBarrier(
+-      state.managedWslCliReconciliationReady
+-    )
+-  } else {
+-    state.managedWslCliReconciliationStatus = 'settled'
+-    state.managedWslCliReconciliationReady = Promise.resolve()
+-    state.managedWslCliStartupBarrierReady = Promise.resolve()
+-  }
++  // The desktop does not own WSL CLI launchers. Keep the default settled startup barriers.
+   const profile = ensureActiveOrcaProfile()
+   state.activeOrcaProfile = profile
+   await initializeTeamCapabilities(getProfileUserDataPath(), profile.profile)
+diff --git a/src/main/startup/main-process-ready-runtime.ts b/src/main/startup/main-process-ready-runtime.ts
+--- a/src/main/startup/main-process-ready-runtime.ts
++++ b/src/main/startup/main-process-ready-runtime.ts
+@@ -124,22 +124,6 @@
+     })
+     startWarmupOnce()
+   }, fallbackMs)
+-  runAfterFirstWindowShown(() => {
+-    void import('../claude/theme-sync/claude-code-theme-sync-schedule')
+-      .then(({ startClaudeCodeThemeSync }) => {
+-        startClaudeCodeThemeSync({
+-          getSettings: () => store.getSettings(),
+-          onSettingsChanged: (listener) => store.onSettingsChanged(listener),
+-          systemPrefersDark: () => nativeTheme.shouldUseDarkColors,
+-          onSystemThemeChanged: (listener) => nativeTheme.on('updated', listener),
+-          onAppFocused: (listener) => app.on('browser-window-focus', listener),
+-          userDataPath: app.getPath('userData')
+-        })
+-      })
+-      .catch((error: unknown) =>
+-        console.warn('[claude] Could not load Claude Code theme sync:', error)
+-      )
+-  }, fallbackMs)
+   nativeTheme.themeSource = store.getSettings().theme ?? 'system'
+ }
+
+@@ -264,7 +248,7 @@
+     awaitLocalPtyProviderStartup: () => state.localPtyProviderStartupReady,
+     registerCleanup: (cleanup) => app.once('will-quit', cleanup)
+   })
+-  // Start Bun AOT boot telemetry, pruning, update pre-staging, and self-heal on both desktop and serve.
++  // The installed Bun runtime can still be used and managed manually.
+   await startBunAotRuntimeLifecycle(store)
+   // Offer a restart once the bundle on disk stops matching this process, before a lazy chunk fails.
+   startInstalledBundleReplacedWatch(WORKTREE_TRASH_SWEEP_FALLBACK_MS)
+diff --git a/src/main/startup/main-process-ready.ts b/src/main/startup/main-process-ready.ts
+--- a/src/main/startup/main-process-ready.ts
++++ b/src/main/startup/main-process-ready.ts
+@@ -36,28 +36,6 @@
+     ])
+     await initializeReadyFoundation()
+     await state.wslMoveStartupRewriteReady
+-    // COMPAT(win-onehop-bridge): remove once SignPath->Azure switch completes and bridge release B is retired.
+-    // Note: ORCA_DESKTOP_CORE_OWNER=backend returns above; mirror this hook there if backend mode becomes default before B.
+-    if (process.platform === 'win32' && !state.isServeMode) {
+-      try {
+-        const { app } = await import('electron')
+-        const { isWindowsBridgeOneHopEnabled, readPreBridgeUpdateOrigin } =
+-          await import('../updater/windows-bridge-onehop/config')
+-        const originVersion =
+-          app.isPackaged && isWindowsBridgeOneHopEnabled()
+-            ? await readPreBridgeUpdateOrigin(process.resourcesPath)
+-            : null
+-        if (originVersion) {
+-          const { runWindowsBridgeOneHopStartup } =
+-            await import('../updater/windows-bridge-onehop/startup')
+-          if ((await runWindowsBridgeOneHopStartup(originVersion)) === 'installing') {
+-            return
+-          }
+-        }
+-      } catch (error) {
+-        console.warn('[updater] Windows bridge one-hop startup failed open:', error)
+-      }
+-    }
+     await initializeReadyRuntimeServices()
+     // Window creation can proceed while translations and the native menu initialize.
+     const i18nAndMenuReady = initializeMainProcessI18nAndMenu()
+diff --git a/src/main/startup/main-window/main-window-core-services.ts b/src/main/startup/main-window/main-window-core-services.ts
+--- a/src/main/startup/main-window/main-window-core-services.ts
++++ b/src/main/startup/main-window/main-window-core-services.ts
+@@ -5,7 +5,6 @@
+ import { fenceMainProcessCloudOnQuit } from '../cloud-startup/cloud-lifecycle'
+ import { mainProcessState as state } from '../main-process-state'
+ import { isFullTrustWindowSender, mainWindow } from '../../window/app-window-registry'
+-import { sendToAllFullWindows } from '../../window/app-window-routing'
+ import {
+   emitPluginWorktreeLifecycle,
+   handleCodexHomePtySpawned,
+@@ -200,7 +199,4 @@
+   }
+   // Attach durable diagnostic pulls now, defer process launch past first paint.
+   initTccPromptNotice(window, { deferWatchUntilReadyToShow: true })
+-  rateLimits.attach(window, (rateLimitState) => {
+-    sendToAllFullWindows('rateLimits:update', rateLimitState)
+-  })
+ }
+diff --git a/src/main/startup/plugin-startup/main-process-plugins.ts b/src/main/startup/plugin-startup/main-process-plugins.ts
+--- a/src/main/startup/plugin-startup/main-process-plugins.ts
++++ b/src/main/startup/plugin-startup/main-process-plugins.ts
+@@ -2,7 +2,7 @@
+ import { PluginImageCache } from '../../plugins/media/plugin-image-cache'
+ import { getPluginDesktopFrameServices } from '../../plugins/panels/desktop-actions/plugin-frame-desktop-services'
+ import { pluginHostVersion } from '../../../shared/plugins/installation/plugin-host-version'
+-import { app, BrowserWindow, net } from 'electron'
++import { app, BrowserWindow } from 'electron'
+ import { performance } from 'node:perf_hooks'
+ import { PluginService } from '../../plugins/plugin-service'
+ import { PluginKillListService } from '../../plugins/catalog/plugin-kill-list-service'
+@@ -253,11 +253,15 @@
+           durationMs: Number((performance.now() - pluginSystemStartupStartedAt).toFixed(2)),
+           installedPlugins: core.pluginService?.getDiscovered().length ?? 0
+         })
+-        autoUpdateStartup.onInitialDiscoverySettled(activatedAtRuntime)
++        if (activatedAtRuntime) {
++          autoUpdateStartup.onInitialDiscoverySettled(true)
++        }
+       })
+       .catch((error) => {
+         console.warn('[plugins] failed to initialize plugin service:', error)
+-        autoUpdateStartup.onInitialDiscoveryFailed()
++        if (activatedAtRuntime) {
++          autoUpdateStartup.onInitialDiscoveryFailed()
++        }
+       })
+     core.stopTeamPluginPolicy?.()
+     const stopTeamPluginPolicy = watchTeamPluginPolicy(
+@@ -285,15 +289,9 @@
+       void killListService.refresh().catch(warnSafetyListRefresh)
+       killListService.syncPeriodicRefresh(true)
+     }
+-    requestBundledPluginBootstrap()
+     if (activatedAtRuntime) {
++      requestBundledPluginBootstrap()
+       requestOfficialMarketplaceSeed()
+-    } else if (effectivelyEnabled) {
+-      setTimeout(() => {
+-        if (net.isOnline()) {
+-          requestOfficialMarketplaceSeed()
+-        }
+-      }, PLUGIN_MARKETPLACE_SEED_STARTUP_DELAY_MS).unref?.()
+     }
+   } catch (error) {
+     runRollbacks()
+diff --git a/src/main/startup/pty-startup/main-process-pty-startup.ts b/src/main/startup/pty-startup/main-process-pty-startup.ts
+--- a/src/main/startup/pty-startup/main-process-pty-startup.ts
++++ b/src/main/startup/pty-startup/main-process-pty-startup.ts
+@@ -29,10 +29,7 @@
+ import { reconcileCodexPaneAccountsWithLivePtys } from '../../codex/configuration/homes/codex-pane-account-registry'
+ import { inspectRecordedRetainedCodexPanes } from '../../codex/configuration/homes/codex-retained-pane-inspection'
+ import type { CodexPaneHomeRoute } from '../../codex/configuration/homes/codex-pane-account-registry-types'
+-import {
+-  isAgentStatusHooksEnabled,
+-  isAgentStatusHooksEnabledForAgent
+-} from '../../../shared/agent-hook-listener/configuration/agent-status-hooks-setting'
++import { isAgentStatusHooksEnabled } from '../../../shared/agent-hook-listener/configuration/agent-status-hooks-setting'
+ import { agentHookServer } from '../../agent-hooks/server/agent-hook-server'
+ import { createLocalTmuxManagedPtyResolver } from '../../agent-hooks/observations/local-tmux-managed-pty'
+ import { installLocalHookRootEvidence } from '../../agent-hooks/observations/local-hook-root-evidence'
+@@ -170,36 +167,13 @@
+       options.onCommitted?.()
+     }
+     // Retained shells keep their launch-time Codex home despite routing changes.
+-    const { hasRetainedManagedHostPane, hasAnyRetainedCodexPane } =
+-      await inspectRecordedRetainedCodexPanes()
++    const { hasAnyRetainedCodexPane } = await inspectRecordedRetainedCodexPanes()
+     if (state.core.codexRuntimeHome && hasAnyRetainedCodexPane) {
+       const livePtyIds = await listLiveDaemonPtyIds()
+       if (livePtyIds) {
+         reconcileCodexPaneAccountsWithLivePtys(livePtyIds)
+-        const settings = state.store?.getSettings()
+-        // #16441: retained homes may each need an app-server grant; awaiting N sessions delays first paint, while shells cannot invoke Codex before provider readiness.
+-        if (hasRetainedManagedHostPane) {
+-          const runtimeHomePaths =
+-            state.core.codexRuntimeHome.getRetainedHostCodexHookHomePaths(livePtyIds)
+-          void Promise.all([
+-            import('../../codex/hooks/installation/retained-codex-hook-state'),
+-            import('../../codex/hooks/installation/hook-service')
+-          ])
+-            .then(([{ reconcileRetainedCodexHookHomes }, { codexHookService }]) =>
+-              reconcileRetainedCodexHookHomes({
+-                hookService: codexHookService,
+-                hooksEnabled: isAgentStatusHooksEnabledForAgent(settings, 'codex'),
+-                runtimeHomePaths
+-              })
+-            )
+-            .catch((error) =>
+-              console.warn('[codex-hook-service] retained Codex home reconcile failed:', error)
+-            )
+-        }
+-      }
+-    }
+-    // Retained shells may invoke Codex as soon as the startup gate opens.
+-    state.core.codexRuntimeHome?.reconcileLegacySharedHomeForRetainedPanes()
++      }
++    }
+     logStartupMilestone('startup-service-done', {
+       service: 'daemon-pty-provider',
+       ...(lazy ? { lazy: true } : {})
+diff --git a/src/main/startup/runtime-startup/chat-journal-startup.ts b/src/main/startup/runtime-startup/chat-journal-startup.ts
+--- a/src/main/startup/runtime-startup/chat-journal-startup.ts
++++ b/src/main/startup/runtime-startup/chat-journal-startup.ts
+@@ -23,7 +23,6 @@
+   >,
+   serveMode: boolean
+ ): void {
+-  // Detection counts Orca's copies from launch, before the release reclaim in chatJournalHostServing.
+   provideManagedAgentDetection()
+   if (serveMode) {
+     bindOrcadStopTerminalAdmission(runtime.terminalUpdateAdmission)
+@@ -50,23 +49,16 @@
+   )
+ }
+
+-/** Serving milestone: maintenance, CI-line watches and runtime release reclaim start after the bounded first-window fence, never the renderer. */
++/** Journal maintenance waits for the bounded first-window fence. */
+ export function chatJournalHostServing(): void {
+   serving.resolve()
+   void windowFence
+     .catch(() => {})
+-    .then(async () => {
++    .then(() => {
+       const runtime = state.core.runtime
+       if (!runtime || isHostShuttingDown()) {
+         return
+       }
+       agentSessionRecordStoreHostServing(runtime)
+-      const { reclaimManagedRuntimeReleasesAtLaunch, startManagedRuntimeAutoUpdates } =
+-        await import('../../runtime/rpc/methods/host-management/managed-runtime-install')
+-      if (isHostShuttingDown()) {
+-        return
+-      }
+-      reclaimManagedRuntimeReleasesAtLaunch(runtime)
+-      startManagedRuntimeAutoUpdates()
+     })
+ }
+diff --git a/src/main/startup/runtime-startup/main-process-runtime-launch.ts b/src/main/startup/runtime-startup/main-process-runtime-launch.ts
+--- a/src/main/startup/runtime-startup/main-process-runtime-launch.ts
++++ b/src/main/startup/runtime-startup/main-process-runtime-launch.ts
+@@ -1,17 +1,9 @@
+ import { app, type BrowserWindow } from 'electron'
+-import { findBundledWebClientRoot } from '../../../shared/web-client/bundled-web-client-root'
+-import {
+-  getCanonicalUserDataPath,
+-  migrateMobilePairingDataToCanonicalUserDataPath
+-} from '../../persistence/loading-store/user-data-path'
++import { getCanonicalUserDataPath } from '../../persistence/loading-store/user-data-path'
+ import { OrcaRuntimeRpcServer } from '../../runtime/rpc/server/runtime-rpc'
+-import { resolveServePinnedBindHost } from '../serve-launch/serve-pinned-bind-host'
+-import { isOrcadSidecarLaunch } from '../../window/activation/foreground-activation-policy'
+ import type { MainWindowOpenOptions } from '../../window/main-window/main-window-contracts'
+ import { registerLazyMobileHandlers } from '../../ipc/register-lazy-mobile-handlers'
+-import { createRuntimeEnvironmentMobileRelayHosts } from '../../ipc/runtime-environments/mobile-relay/runtime-environment-mobile-relay-hosts'
+ import { getDesktopRelayStatus } from '../cloud-startup/main-process-relay-status'
+-import { startMainProcessRelayService } from '../cloud-startup/main-process-relay-startup'
+ import type { ServeOptions } from '../serve-launch/serve-options'
+ import {
+   bindTerminalRuntimeStartupServices,
+@@ -19,11 +11,6 @@
+ } from '../pty-startup/main-process-pty-startup'
+ import { installCloudSessionShutdownFlush } from '../cloud-startup/cloud-session-shutdown-flush'
+ import { triggerStartupNotificationRegistration } from '../../ipc/notifications/startup-notification-registration'
+-import { startDesktopPushService } from '../cloud-startup/main-process-push-startup'
+-import {
+-  connectMainProcessConnectorCloud,
+-  installMainProcessConnectorCloud
+-} from '../cloud-startup/main-process-connector-startup'
+ import { mainProcessState as state } from '../main-process-state'
+ import { abortMainProcessQuit } from '../quit/main-process-quit'
+ import { mainWindowWebContents } from '../../window/app-window-registry'
+@@ -31,7 +18,6 @@
+ import { appWindowList } from '../../window/window-list/app-window-list-coordinator'
+ import { installDesktopWindowOwnershipAdapter } from '../../window/ownership/desktop-window-ownership-adapter'
+ import { logStartupMilestone } from '../diagnostics/startup-diagnostics'
+-import { scheduleAgentLaunchRecordWarmup } from '../agent-accounts/agent-launch-record-warmup'
+ import { beginChatJournalStartup, chatJournalHostServing } from './chat-journal-startup'
+
+ type RuntimeService = NonNullable<typeof state.core.runtime>
+@@ -41,66 +27,16 @@
+   handleMacAppActivation: () => void
+ }
+
+-/** Construct the runtime RPC server with serve-specific bind and port exposure settings. */
+-function installRuntimeRpc(
+-  runtime: RuntimeService,
+-  serveOptions: ServeOptions | null
+-): OrcaRuntimeRpcServer {
+-  // Migrate pairing credentials from late-resolved userData before switching to the canonical path.
+-  migrateMobilePairingDataToCanonicalUserDataPath(app.getPath('userData'))
+-  // Use OS-assigned ports for concurrent E2E Electron instances to avoid EADDRINUSE.
+-  const isE2E = Boolean(process.env.ORCA_E2E_USER_DATA_DIR)
+-  const requestedE2EWsPort = process.env.ORCA_E2E_RUNTIME_WS_PORT
+-  const e2eWsPort = requestedE2EWsPort === undefined ? 0 : Number(requestedE2EWsPort)
+-  if (isE2E && (!Number.isInteger(e2eWsPort) || e2eWsPort < 0 || e2eWsPort > 65_535)) {
+-    throw new Error(`Invalid ORCA_E2E_RUNTIME_WS_PORT value: ${requestedE2EWsPort}`)
+-  }
+-  // STA-1511: separate dev port from packaged Orca so pairing/repro URLs do not fall back unpredictably.
+-  const devWsPort = !app.isPackaged && !isE2E ? 6769 : undefined
+-  const pinnedBindHost = resolveServePinnedBindHost({
+-    orcadSidecar: isOrcadSidecarLaunch(),
+-    serveOptions
+-  })
+-  const installRemoteHooks = state.core.installRemoteManagedAgentHooks
++// Keep the authenticated local socket / named pipe without exposing a network listener.
++function installRuntimeRpc(runtime: RuntimeService): OrcaRuntimeRpcServer {
+   const runtimeRpc = new OrcaRuntimeRpcServer({
+     runtime,
+-    // Pairing must use pre-setName canonical userData or restarts can lose devices.
+     userDataPath: getCanonicalUserDataPath(),
+-    enableWebSocket: true,
+-    // STA-2370: desktop stays loopback until pairing; serve explicitly opts into remote access and E2E needs harness-wide bind.
+-    exposeNetworkByDefault: Boolean(serveOptions) || isE2E,
+-    onRemoteRuntimeClientReady: installRemoteHooks && {
+-      notify: installRemoteHooks,
+-      // A default serve link is also used by local browsers. A configured address can front a tunnel.
+-      includeForwardedPairings: serveOptions === null || Boolean(serveOptions.pairingAddress)
+-    },
+-    ...(pinnedBindHost !== undefined ? { pinnedBindHost } : {}),
+-    ...(serveOptions
+-      ? {
+-          serveNetworkSources: {
+-            allowPublic: serveOptions.allowPublic,
+-            refusePublic: serveOptions.refusePublic,
+-            pairingAddress: serveOptions.pairingAddress
+-          }
+-        }
+-      : {}),
+-    ...(isE2E ? { wsPort: e2eWsPort } : {}),
+-    ...(devWsPort !== undefined ? { wsPort: devWsPort } : {}),
+-    ...(serveOptions?.wsPort !== undefined
+-      ? {
+-          wsPort: serveOptions.wsPort,
+-          // Explicit serve --port replaces stale fallback (#8535); defaults retain fallback-first pairing stability.
+-          preferPinnedWsPort: true,
+-          requirePinnedWsPort: true
+-        }
+-      : {}),
+-    webClientRoot: findBundledWebClientRoot(app.getAppPath())
++    enableWebSocket: false,
++    exposeNetworkByDefault: false
+   })
+   state.core.runtimeRpc = runtimeRpc
+   runtime.setAgentSenderPeerKey(() => runtimeRpc.getE2EEPublicKey())
+-  runtimeRpc.setMobileDesktopRelayHosts(
+-    createRuntimeEnvironmentMobileRelayHosts(() => state.nativeSettings ?? state.store)
+-  )
+   registerLazyMobileHandlers(runtimeRpc, {
+     getRelayStatus: getDesktopRelayStatus,
+     consumePendingUnpairedDeviceAuthFailure: (webContentsId) => {
+@@ -127,21 +63,6 @@
+   runtimeRpc.setOnPairedDevicesChanged(() => {
+     sendToAllFullWindows('mobile:devicesChanged')
+   })
+-  // Surface CLI-minted pairing offers and first-time device connections on desktop.
+-  if (!serveOptions) {
+-    runtimeRpc.setOnDesktopPairingNotification((notification) => {
+-      const queue = state.core.pendingDesktopPairingNotifications
+-      const existingIndex = queue.findIndex((item) => item.deviceId === notification.deviceId)
+-      if (existingIndex !== -1) {
+-        queue.splice(existingIndex, 1)
+-      }
+-      queue.push(notification)
+-      if (queue.length > 8) {
+-        queue.splice(0, queue.length - 8)
+-      }
+-      sendToMainWindow('mobile:pairingNotification')
+-    })
+-  }
+   // Repeated direct-auth failures need a re-pairing explanation rather than silent nonconnection.
+   runtimeRpc.setOnUnpairedDeviceAuthFailure(() => {
+     // Retain the one-shot across the runtime-start/renderer-mount race.
+@@ -176,7 +97,6 @@
+         }
+       )
+   ])
+-  scheduleAgentLaunchRecordWarmup(win)
+   // Restore filters and secondary openers were registered before launch; drop claims for any window that did not open.
+   void appWindowList
+     .restoreSecondaryWindowsAfterPrimary(win, {
+@@ -198,13 +118,7 @@
+       showRuntimeRpcStartupFailureDialog(win, runtimeRpcStartResult.error)
+     })
+   }
+-  // Register before proxy await so concurrent token mints wait rather than fail provider_missing; installer requests are already guarded.
+-  startMainProcessRelayService(runtimeRpc)
+-  connectMainProcessConnectorCloud()
+-  // Create the window before awaiting proxy readiness; the request guard already fences fetches.
+   await state.initialProxyApplicationReady
+-  // Apply persisted proxy before the push gateway's first request.
+-  startDesktopPushService(runtimeRpc)
+   // Request macOS notification permission after reveal or the maximized window can hide it.
+   win.once('show', () => {
+     // Await i18n so the one-time prompt is not stuck in the English fallback.
+@@ -244,8 +158,7 @@
+   }
+   state.serveOptions = serveOptions
+   installCloudSessionShutdownFlush()
+-  const runtimeRpc = installRuntimeRpc(runtime, serveOptions)
+-  installMainProcessConnectorCloud(serveOptions !== null)
++  const runtimeRpc = installRuntimeRpc(runtime)
+   const shellPathReady = shellPathHydration ? shellPathHydration.whenReady() : Promise.resolve()
+   // Publish the same shell-PATH generation to renderer Git and terminal startup barriers.
+   state.shellPathReady = shellPathReady
+diff --git a/src/main/startup/runtime-startup/main-process-runtime-service.ts b/src/main/startup/runtime-startup/main-process-runtime-service.ts
+--- a/src/main/startup/runtime-startup/main-process-runtime-service.ts
++++ b/src/main/startup/runtime-startup/main-process-runtime-service.ts
+@@ -37,8 +37,6 @@
+ import { codexStructuredLaunchHomeResolvers } from '../agent-accounts/codex-launch-preparation'
+ import { recordObservedAgentStatusPaneIdentity } from '../../runtime/terminal/identity/agent-status-observed-pane-identity'
+ import { bindTerminalPaneStatusLifecycle } from '../../ipc/pty/pane/terminal-pane-status-lifecycle'
+-import { startAgentStateRulesLiveUpdates } from '../../runtime/agent-state-rules/agent-state-rules-live-update'
+-import { recordDurableCrashBreadcrumb } from '../../crash-reporting/breadcrumbs/durable-crash-breadcrumb'
+ import { installLegacyJournalRetirementReporting } from '../../native-chat/agent-session-journal/journal-legacy-retirement-reporting'
+ import { providePairedDesktopComputerName } from '../../ipc/runtime-environments/connections/paired-desktop-account-declaration'
+ import type { RuntimeDesktopHostPorts } from '../../backend/runtime-desktop-host-ports'
+@@ -143,10 +141,6 @@
+     getScopeCatalog: () => sessionSearchScopeCatalogFromStore(store, LOCAL_EXECUTION_HOST_ID)
+   })
+   deps.registerCleanup(() => sessionSearch?.dispose())
+-  // Desktop and headless hosts each evaluate their own panes' rules.
+-  startAgentStateRulesLiveUpdates(store, (rules) =>
+-    recordDurableCrashBreadcrumb('agent_state_rules_active', rules)
+-  )
+   wireRecipeWorkspaceRemoval(runtime, store, () => userDataPath)
+   // Each host titles its own workspaces' untitled GitHub issue links once, when they are linked.
+   const disposeIssueLinkTitleFill = wireGitHubIssueLinkTitleFill(store, runtime)
+diff --git a/src/main/telemetry/client.ts b/src/main/telemetry/client.ts
+--- a/src/main/telemetry/client.ts
++++ b/src/main/telemetry/client.ts
+@@ -45,7 +45,7 @@
+
+ // Compile-time feature flag, independent of the build-identity gate — both must be satisfied to transmit.
+ // NOTE: config/scripts/verify-telemetry-constants.mjs greps `const TELEMETRY_ENABLED = true|false`; keep that shape or update its regex.
+-const TELEMETRY_ENABLED = true
++const TELEMETRY_ENABLED = false
+
+ // Require both CI-injected official build identity and write key; contributor builds fail closed. Vitest bypasses defines and uses globalThis fallbacks.
+ const BUILD_IDENTITY: 'stable' | 'rc' | null =
+diff --git a/src/main/updater/lifecycle/main-window-updater.ts b/src/main/updater/lifecycle/main-window-updater.ts
+--- a/src/main/updater/lifecycle/main-window-updater.ts
++++ b/src/main/updater/lifecycle/main-window-updater.ts
+@@ -5,7 +5,6 @@
+ import type { NativeSettingsProjection } from '../../core-desktop/native-settings-projection'
+ import { logStartupMilestone } from '../../startup/diagnostics/startup-diagnostics'
+ import { normalizeUpdateDelayDays } from '../../../shared/updater/update-delay'
+-import { resolveAutomaticUpdateMode } from '../../../shared/updater/automatic-update-mode'
+ import { isReleaseChannel } from '../../../shared/updater/release-channel'
+ import {
+   getActiveTeamCapabilities,
+@@ -139,8 +138,9 @@
+     },
+     getUpdateDelayDays: () =>
+       normalizeUpdateDelayDays(nativeSettings.getSettings().updateDelayDays),
+-    getAutomaticUpdateMode: () => resolveAutomaticUpdateMode(nativeSettings.getSettings()),
+-    getAutomaticUpdates: () => resolveAutomaticUpdateMode(nativeSettings.getSettings()) === 'auto',
++    // Only the existing mandatory team policy may override local opt-out.
++    getAutomaticUpdateMode: () => 'off',
++    getAutomaticUpdates: () => false,
+     onBeforeQuitFailure: options?.onBeforeUpdateQuitFailure,
+     installMode: options?.updateInstallMode
+   }
+diff --git a/src/main/updater/lifecycle/updater-setup.ts b/src/main/updater/lifecycle/updater-setup.ts
+--- a/src/main/updater/lifecycle/updater-setup.ts
++++ b/src/main/updater/lifecycle/updater-setup.ts
+@@ -320,6 +320,9 @@
+       }
+     })
+
++    if (!this.areBackgroundUpdateChecksEnabled()) {
++      return
++    }
+     this.startAutomaticUpdateMonitors({
+       lastUpdateCheckAt: opts?.getLastUpdateCheckAt?.() ?? null,
+       forceImmediate: Boolean(

@@ -1,0 +1,107 @@
+diff --git a/src/main/index.ts b/src/main/index.ts
+--- a/src/main/index.ts
++++ b/src/main/index.ts
+@@ -55,5 +55,4 @@
+ import { configureRemoteRuntimeE2EEV2HostLatch } from '../shared/remote-runtime/e2ee/node/remote-runtime-e2ee-v2-host-latch'
+ import { ignoreInheritedWslHostsGateState } from '../shared/remote-runtime/wsl-hosts/wsl-host-internal-gate'
+-import { registerOrcaProtocolClient } from './startup/open-routing/orca-protocol-registration'
+ import { clearWindowsStdHandleInheritance } from './startup/windows-startup/windows-std-handle-inheritance'
+ import { installWindowsIsolatedSpawner } from './startup/windows-startup/windows-isolated-spawner'
+@@ -219,8 +218,4 @@
+     }
+   })
+-  registerOrcaProtocolClient(app, {
+-    platform: process.platform,
+-    desktopLaunch: !state.isServeMode && !isBackgroundLaunch() && !isOrcadSidecarLaunch()
+-  })
+   state.deepLinks.capture(process.argv)
+   state.pluginInstallLinks.capture(process.argv)
+diff --git a/src/main/startup/profile-startup/dev-instance-identity.ts b/src/main/startup/profile-startup/dev-instance-identity.ts
+--- a/src/main/startup/profile-startup/dev-instance-identity.ts
++++ b/src/main/startup/profile-startup/dev-instance-identity.ts
+@@ -3,6 +3,6 @@
+ import type { AppIdentity } from '../../../shared/app-lifecycle/identity/app-identity'
+
+-const BASE_APP_NAME = 'Orca'
+-const BASE_APP_USER_MODEL_ID = 'com.stablyai.orca'
++const BASE_APP_NAME = '星芒 AI'
++const BASE_APP_USER_MODEL_ID = 'cc.solov.xingmang.workbench'
+ const MAX_LABEL_LENGTH = 80
+
+diff --git a/src/main/startup/configure-process.ts b/src/main/startup/configure-process.ts
+--- a/src/main/startup/configure-process.ts
++++ b/src/main/startup/configure-process.ts
+@@ -226,5 +226,5 @@
+   }
+   // Why: launches that bypass the dev runner still need a dev-only path, or they overwrite the packaged app's runtime pointer under userData and break the orca CLI.
+-  app.setPath('userData', join(app.getPath('appData'), 'orca-dev'))
++  app.setPath('userData', join(app.getPath('appData'), 'xingmang-workbench-dev'))
+ }
+
+diff --git a/src/main/window/createMainWindow.ts b/src/main/window/createMainWindow.ts
+--- a/src/main/window/createMainWindow.ts
++++ b/src/main/window/createMainWindow.ts
+@@ -1,4 +1,6 @@
+ import { app, BrowserWindow, nativeTheme, powerMonitor, screen } from 'electron'
+-import { release } from 'node:os'
++import { createRequire } from 'node:module'
++import { release } from 'node:os'
++import { dirname, join } from 'node:path'
+ import { pathToFileURL } from 'node:url'
+ import { desktopPreloadPath, desktopRendererHtmlPath } from './desktop-bundle-paths'
+@@ -136,5 +138,5 @@
+     minWidth: MIN_WIDTH,
+     minHeight: MIN_HEIGHT,
+-    title: opts?.title ?? 'Orca',
++    title: opts?.title ?? '星芒 AI',
+     show: initiallyShown,
+     // Save menu-bar space on Windows/Linux; Alt reveals it and macOS uses the system menu.
+@@ -153,11 +155,14 @@
+       // Keep zoom per window so full windows sharing the main session never couple via HostZoomMap.
+       zoomMode: 'isolated',
+-      additionalArguments: fullWindowPreloadArguments(
+-        MAIN_WINDOW_KEY,
+-        'main',
+-        windowMaterial,
+-        pumpHiddenFrames,
+-        hasNativeTitleBarOverlay
+-      )
++      additionalArguments: [
++        ...fullWindowPreloadArguments(
++          MAIN_WINDOW_KEY,
++          'main',
++          windowMaterial,
++          pumpHiddenFrames,
++          hasNativeTitleBarOverlay
++        ),
++        '--xingmang-workbench'
++      ]
+     }
+   })
+@@ -172,5 +177,10 @@
+   // Privileged IPC trusts only registered full-window renderers, never embedded guests.
+   // Main still restores its own bounds from legacy ui.windowBounds for downgrade safety; its window-list entry tracks display/fullscreen for the macOS fullscreen cap.
+-  registerAppWindow(mainWindow, { kind: 'main', restore: 'window-list' })
++  registerAppWindow(mainWindow, { kind: 'main', restore: 'window-list' })
++  const appFile = desktopRendererHtmlPath('index.html')
++  const services = createRequire(appFile)(join(dirname(appFile), '..', 'xingmang', 'host.cjs')) as {
++    attachXingmang(window: BrowserWindow, appFile: string): () => void
++  }
++  services.attachXingmang(mainWindow, appFile)
+
+   // query-session-end can be canceled, so only pause resume retirement briefly here; session-end latches crash suppression and flushes.
+diff --git a/src/preload/index.ts b/src/preload/index.ts
+--- a/src/preload/index.ts
++++ b/src/preload/index.ts
+@@ -232,5 +232,10 @@
+ if (process.contextIsolated) {
+   try {
+-    contextBridge.exposeInMainWorld('api', api)
++    contextBridge.exposeInMainWorld('api', api)
++    if (process.isMainFrame && process.argv.includes('--xingmang-workbench')) {
++      contextBridge.exposeInMainWorld('xingmangShell', {
++        present: (bounds: unknown) => ipcRenderer.send('xm-workbench:present', bounds)
++      })
++    }
+   } catch (error) {
+     console.error(error)

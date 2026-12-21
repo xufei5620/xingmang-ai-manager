@@ -1,0 +1,662 @@
+diff --git a/src/renderer/src/components/xingmang/XingmangSetup.tsx b/src/renderer/src/components/xingmang/XingmangSetup.tsx
+new file mode 100644
+--- /dev/null
++++ b/src/renderer/src/components/xingmang/XingmangSetup.tsx
+@@ -0,0 +1,267 @@
++import { useEffect, useLayoutEffect, useRef, useState } from 'react'
++import { getXingmangShell } from '@/app-shell/platform/xingmang-shell'
++import { registerBrowserClientPagePositionSync } from '@/components/browser-pane/host-guest/viewport/browser-client-page-position-driver'
++import type { AgentCatalogEntry } from '@/lib/agent-catalog/agent-catalog'
++import { AGENT_CLI_PRODUCT_NAMES } from '../../../../shared/agent-launch/installation/agent-cli-product-names'
++import type { TuiAgent } from '../../../../shared/agent-launch/catalog/tui-agent'
++
++const companions = {
++  claude: 'claudeDesktop',
++  codex: 'codexDesktop',
++  antigravity: 'antigravityDesktop',
++  grok: null
++} as const
++
++type Agent = keyof typeof companions
++type Tool = Agent | NonNullable<(typeof companions)[Agent]>
++type Summary = Partial<Record<Tool, string>>
++
++// Both commands still have their own launch protocol and session history.
++export function setupAgent(agent: AgentCatalogEntry): AgentCatalogEntry {
++  if (agent.id === 'grok') {
++    return { ...agent, label: AGENT_CLI_PRODUCT_NAMES.grok }
++  }
++  if (agent.id === 'cursor') {
++    return { ...agent, label: `${AGENT_CLI_PRODUCT_NAMES.cursor}（兼容）` }
++  }
++  return agent
++}
++
++export function supportsSetup(id: TuiAgent | null): id is Agent {
++  return id !== null && Object.hasOwn(companions, id)
++}
++
++function readStatus(value: unknown): Summary {
++  const result: Summary = {}
++  if (value && typeof value === 'object') {
++    for (const [id, state] of Object.entries(value)) {
++      if (
++        typeof state === 'string' &&
++        (Object.hasOwn(companions, id) || Object.values(companions).some((app) => app === id))
++      ) {
++        result[id as Tool] = state
++      }
++    }
++  }
++  return result
++}
++
++// Only display the native inventory. PATH may describe a different home or a WSL guest.
++export function useSetupInventory(refresh?: () => void) {
++  const shell = refresh && getXingmangShell()
++  const [summary, setSummary] = useState<Summary>({})
++  const previous = useRef<Summary>({})
++  const latestRefresh = useRef(refresh)
++  useLayoutEffect(() => {
++    latestRefresh.current = refresh
++  }, [refresh])
++  useEffect(() => {
++    if (!shell) {
++      return
++    }
++    let active = true
++    let revision = 0
++    const receive = (value: unknown): void => {
++      if (!active) {
++        return
++      }
++      ++revision
++      const next = readStatus(value)
++      const before = previous.current
++      previous.current = next
++      setSummary(next)
++      if (
++        Object.keys(companions).some((key) => {
++          const id = key as Agent
++          return (
++            before[id] === 'busy' &&
++            ['connect', 'installed', 'ready', 'preserved'].includes(next[id] ?? '')
++          )
++        })
++      ) {
++        latestRefresh.current?.()
++      }
++    }
++    const read = (): void => {
++      const current = ++revision
++      void shell
++        .readSetup()
++        .then((result) => {
++          if (active && revision === current) {
++            receive(result)
++          }
++        })
++        .catch(() => {})
++    }
++    const stop = shell.onSetup(receive)
++    const access = shell.onAccess((value) => {
++      if (value === 'ready') {
++        read()
++      } else {
++        ++revision
++        previous.current = {}
++        setSummary({})
++      }
++    })
++    read()
++    return () => {
++      active = false
++      stop()
++      access()
++    }
++  }, [shell])
++  return summary
++}
++
++export function setupDetail(id: TuiAgent, inventory: Summary): string | undefined {
++  if (!supportsSetup(id)) {
++    return undefined
++  }
++  const companion = companions[id]
++  const desktop = companion && inventory[companion]
++  const cli = inventory[id]
++  if (desktop && desktop !== 'unsupported') {
++    const states = [cli, desktop]
++    if (states.includes('busy')) {
++      return '处理中'
++    }
++    if (states.includes('error') || states.includes('blocked')) {
++      return '需要检查'
++    }
++    if (states.includes('missing')) {
++      return states.every((state) => state === 'missing') ? '可安装' : '部分已安装'
++    }
++    if (states.some((state) => !state || state === 'checking')) {
++      return '正在检测'
++    }
++    if (states.includes('preserved')) {
++      return '保留已有配置'
++    }
++    if (desktop !== 'ready') {
++      return '已检测到'
++    }
++  }
++  switch (cli) {
++    case 'busy':
++      return '处理中'
++    case 'ready':
++      return '已连接星芒'
++    case 'preserved':
++    case 'installed':
++    case 'connect':
++      return '已检测到'
++    case 'missing':
++      return '可安装'
++    default:
++      return undefined
++  }
++}
++
++export function XingmangSetup({
++  selected,
++  paused
++}: {
++  selected: TuiAgent | null
++  paused: boolean
++}) {
++  const shell = getXingmangShell()
++  const viewport = useRef<HTMLDivElement>(null)
++  const [measured, setMeasured] = useState<{ tool: string; height: number }>()
++  const [clipped, setClipped] = useState(false)
++  const tool = supportsSetup(selected) ? selected : null
++  useLayoutEffect(() => {
++    const host = viewport.current
++    const scroller = host?.closest('[data-xm-setup-scroll]')
++    if (!shell || !tool || !host || !scroller || paused) {
++      return
++    }
++    let disposed = false
++    let last = ''
++    const sync = (): void => {
++      if (disposed) {
++        return
++      }
++      const { x, y, width, height } = host.getBoundingClientRect()
++      const clip = scroller.getBoundingClientRect()
++      const cropped = y < clip.top - 1 || y + height > clip.bottom + 1
++      const dark = document.documentElement.classList.contains('dark')
++      const visible =
++        !document.hidden &&
++        !cropped &&
++        width > 0 &&
++        height > 0 &&
++        host.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })
++      const token = visible ? [x, y, width, height, dark, window.devicePixelRatio].join('/') : 'off'
++      if (last !== token) {
++        last = token
++        setClipped(cropped)
++        // Keep the install action and its progress indicator inside the trusted view.
++        shell.presentSetup(visible ? { tool, dark, bounds: { x, y, width, height } } : null)
++      }
++    }
++    const stop = shell.onSetupSize((id, height) => {
++      if (id === tool && Number.isSafeInteger(height) && height >= 36 && height <= 512) {
++        setMeasured({ tool, height })
++      }
++    })
++    const resize = new ResizeObserver(sync)
++    resize.observe(host)
++    resize.observe(scroller)
++    const theme = new MutationObserver(sync)
++    theme.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] })
++    const release = registerBrowserClientPagePositionSync(sync)
++    window.addEventListener('resize', sync)
++    document.addEventListener('scroll', sync, true)
++    document.addEventListener('visibilitychange', sync)
++    sync()
++    return () => {
++      disposed = true
++      theme.disconnect()
++      resize.disconnect()
++      release()
++      stop()
++      window.removeEventListener('resize', sync)
++      document.removeEventListener('scroll', sync, true)
++      document.removeEventListener('visibilitychange', sync)
++      shell.presentSetup(null)
++    }
++  }, [shell, tool, paused])
++
++  if (!shell) {
++    return null
++  }
++  if (!tool) {
++    return selected ? null : (
++      <p className="text-xs text-muted-foreground">选择常用智能体后，就可以在这里安装对应工具。</p>
++    )
++  }
++  const contentHeight = measured?.tool === tool ? measured.height : 60
++  return (
++    <section data-xm-setup-section className="shrink-0 space-y-2" aria-label="安装与配置">
++      <h3 className="text-xs font-medium text-muted-foreground">安装与配置</h3>
++      <div className="overflow-hidden rounded-lg border border-border">
++        <div
++          ref={viewport}
++          data-xm-setup-host={tool}
++          style={{ height: contentHeight, maxHeight: 'max(96px, 25dvh)' }}
++          className="grid place-items-center text-xs text-muted-foreground"
++        >
++          {clipped ? (
++            <button
++              type="button"
++              className="cursor-pointer underline underline-offset-4"
++              onClick={() => viewport.current?.scrollIntoView({ block: 'center' })}
++            >
++              查看安装与配置
++            </button>
++          ) : (
++            '正在检测工具…'
++          )}
++        </div>
++      </div>
++      <p className="text-xs leading-relaxed text-muted-foreground">
++        已有账号和自定义配置会保留。也可以稍后从左下角「星芒账号与工具」安装。
++      </p>
++    </section>
++  )
++}
+diff --git a/src/preload/index.ts b/src/preload/index.ts
+--- a/src/preload/index.ts
++++ b/src/preload/index.ts
+@@ -239,6 +239,14 @@
+         onAccess: (receive: (state: unknown) => void) =>
+           subscribeToIpc('xm-workbench:access', (_event, state) => receive(state)),
+         recoverDevGuide: process.argv.includes('--xingmang-dev-guide'),
++        readSetup: () => ipcRenderer.invoke('xm-workbench:setup-summary'),
++        onSetup: (receive: (value: unknown) => void) =>
++          subscribeToIpc('xm-workbench:setup-summary', (_event, value) => receive(value)),
++        presentSetup: (viewport: unknown) => ipcRenderer.send('xm-workbench:setup-view', viewport),
++        onSetupSize: (receive: (tool: string, height: number) => void) =>
++          subscribeToIpc('xm-workbench:setup-size', (_event, tool, height) =>
++            receive(tool, height)
++          ),
+         present: (bounds: unknown) => ipcRenderer.send('xm-workbench:present', bounds)
+       })
+     }
+diff --git a/src/renderer/src/env.d.ts b/src/renderer/src/env.d.ts
+--- a/src/renderer/src/env.d.ts
++++ b/src/renderer/src/env.d.ts
+@@ -152,6 +152,16 @@
+       readAccess(): Promise<'locked' | 'ready' | 'failed'>
+       onAccess(receive: (state: 'locked' | 'ready' | 'failed') => void): () => void
+       recoverDevGuide: boolean
++      readSetup(): Promise<unknown>
++      onSetup(receive: (value: unknown) => void): () => void
++      presentSetup(
++        viewport: {
++          tool: string
++          dark: boolean
++          bounds: { x: number; y: number; width: number; height: number }
++        } | null
++      ): void
++      onSetupSize(receive: (tool: string, height: number) => void): () => void
+       present(bounds: { x: number; y: number; width: number; height: number } | null): void
+     }
+     __paneManagers?: Map<string, PaneManager>
+diff --git a/src/renderer/src/components/onboarding/use-onboarding-flow.ts b/src/renderer/src/components/onboarding/use-onboarding-flow.ts
+--- a/src/renderer/src/components/onboarding/use-onboarding-flow.ts
++++ b/src/renderer/src/components/onboarding/use-onboarding-flow.ts
+@@ -243,8 +243,7 @@
+       if (selectedAgentRef.current !== null) {
+         return
+       }
+-      const preferred = getAgentCatalog().find((agent) => ids.includes(agent.id))?.id ?? null
+-      setSelectedAgent(preferred)
++      setSelectedAgent(getAgentCatalog().find((agent) => ids.includes(agent.id))?.id ?? null)
+     })
+   }, [refreshDetectedAgents])
+
+@@ -297,6 +296,7 @@
+
+   return {
+     xingmangIdentity,
++    refreshDetectedAgents,
+     settings,
+     waitingForSettings,
+     canNavigate,
+diff --git a/src/renderer/src/components/onboarding/OnboardingFlow.tsx b/src/renderer/src/components/onboarding/OnboardingFlow.tsx
+--- a/src/renderer/src/components/onboarding/OnboardingFlow.tsx
++++ b/src/renderer/src/components/onboarding/OnboardingFlow.tsx
+@@ -232,6 +232,17 @@
+                   isDetecting={flow.isDetectingAgents}
+                   yoloPermissions={flow.yoloPermissions}
+                   onYoloPermissionsChange={flow.setYoloPermissions}
++                  onSetupRefresh={
++                    xingmangIdentity
++                      ? () => {
++                          void flow.refreshDetectedAgents(undefined, {
++                            userInitiated: true,
++                            wakeWslDistro: true
++                          })
++                        }
++                      : undefined
++                  }
++                  setupPaused={skipConfirmOpen || languagePickerOpen}
+                 />
+               )}
+               {currentStep.id === 'theme' && (
+diff --git a/src/renderer/src/components/onboarding/AgentStep.tsx b/src/renderer/src/components/onboarding/AgentStep.tsx
+--- a/src/renderer/src/components/onboarding/AgentStep.tsx
++++ b/src/renderer/src/components/onboarding/AgentStep.tsx
+@@ -1,11 +1,12 @@
+-import { usesXingmangIdentity } from '@/app-shell/platform/xingmang-shell'
++import { getXingmangShell, usesXingmangIdentity } from '@/app-shell/platform/xingmang-shell'
++import * as tools from '@/components/xingmang/XingmangSetup'
+ import { useAppStoreKey } from '@/store/use-app-store-keys'
+ import { useState } from 'react'
+ import { ExternalLink, SquareTerminal } from 'lucide-react'
+ import { Trans } from 'react-i18next'
+ import { getAgentCatalog, type AgentCatalogEntry } from '@/lib/agent-catalog/agent-catalog'
+ import { Button } from '@/components/ui/button'
+-import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible'
++import { AgentStepOverflow } from './AgentStepOverflow'
+ import type { TuiAgent } from '../../../../shared/agent-launch/catalog/tui-agent'
+ import type { GlobalSettings } from '../../../../shared/settings/global-settings-types'
+ import { nativeChatPreferenceFor } from '../../../../shared/agent-launch/choices/structured-native-chat-launch-route'
+@@ -63,6 +64,8 @@
+   nativeChatProviders?: GlobalSettings['nativeChatProviders']
+   yoloPermissions?: boolean
+   onYoloPermissionsChange?: (enabled: boolean) => void
++  onSetupRefresh?: () => void
++  setupPaused?: boolean
+ }
+
+ const agentGridClass =
+@@ -80,11 +83,16 @@
+   chatDetected = null,
+   nativeChatProviders,
+   yoloPermissions = true,
+-  onYoloPermissionsChange
++  onYoloPermissionsChange,
++  onSetupRefresh,
++  setupPaused = false
+ }: AgentStepProps) {
+   const t = useTranslate()
+-  const agentCatalog = getAgentCatalog()
+   const xingmangIdentity = useAppStoreKey('orcaProfileAuthStatus', usesXingmangIdentity)
++  const setup =
++    xingmangIdentity && onSetupRefresh && typeof getXingmangShell()?.presentSetup === 'function'
++  const agentCatalog = setup ? getAgentCatalog().map(tools.setupAgent) : getAgentCatalog()
++  const inventory = tools.useSetupInventory(setup ? onSetupRefresh : undefined)
+   const gridFades = useScrollEdgeFades<HTMLElement>()
+   const chatMode = agentSurface === 'chat'
+   // Chat runs only on native installs; an agent found only in WSL opens in a terminal.
+@@ -124,10 +132,18 @@
+           .sort((a, b) => featuredRank(a.id) - featuredRank(b.id))
+   // Installed agents share one list, chat-capable first; terminal-only tiles say so on the tile.
+   const featured = noChatAgents ? primary : [...primary, ...chatSection, ...terminalSection]
+-  const listed = new Set([...primary, ...chatSection, ...terminalSection].map((agent) => agent.id))
++  const common = setup
++    ? agentCatalog
++        .filter((agent) => tools.supportsSetup(agent.id))
++        .sort((a, b) => featuredRank(a.id) - featuredRank(b.id))
++    : []
++  const listed = new Set(
++    [...primary, ...chatSection, ...terminalSection, ...common].map((agent) => agent.id)
++  )
+   const fallbackRest = agentCatalog.filter((agent) => !listed.has(agent.id))
+   const selectedEntryIsCollapsed =
+-    selectedAgent != null && fallbackRest.some((a) => a.id === selectedAgent)
++    selectedAgent != null &&
++    (setup ? !tools.supportsSetup(selectedAgent) : fallbackRest.some((a) => a.id === selectedAgent))
+   // Auto-open when selection enters the fallback bucket; never force-close a disclosure the user can toggle.
+   const [openState, setOpenState] = useState(selectedEntryIsCollapsed)
+   const [previousSelectedEntryIsCollapsed, setPreviousSelectedEntryIsCollapsed] =
+@@ -170,24 +186,27 @@
+           return featuredRank(a.id) - featuredRank(b.id)
+         })
+     : []
+-  const featuredShown =
+-    featuredPicks.length > 0
++  const featuredShown = setup
++    ? common
++    : featuredPicks.length > 0
+       ? featuredPicks
+       : visibleWithOverflow(featured, FEATURED_AGENT_LIMIT, isPinned).visible
+   const featuredShownIds = new Set(featuredShown.map((agent) => agent.id))
+-  const featuredHidden = featured.filter((agent) => !featuredShownIds.has(agent.id))
++  const featuredHidden = (
++    setup && noChatAgents ? [...chatSection, ...terminalSection] : featured
++  ).filter((agent) => !featuredShownIds.has(agent.id))
+   const moreCount = featuredHidden.length + fallbackRest.length
+   const moreFolds = shownRowCount(moreCount, 0) < moreCount
+   // Placeholders until detection settles, so labels and the auto-pick don't flip under the pointer.
+-  const showSkeleton = agentSurface !== undefined && isDetecting && !hasDetected
++  const showSkeleton = !setup && agentSurface !== undefined && isDetecting && !hasDetected
+   const selectedEntry =
+     selectedAgent &&
+     !availableDetected.has(selectedAgent) &&
+     (!chatMode || !chatAgents.includes(selectedAgent) || chatDetected !== null)
+       ? agentCatalog.find((a) => a.id === selectedAgent)
+       : undefined
+-  const xingmangTool =
+-    xingmangIdentity && (selectedEntry?.id === 'codex' || selectedEntry?.id === 'claude')
++  const legacyTool = selectedEntry?.id === 'codex' || selectedEntry?.id === 'claude'
++  const xingmangTool = xingmangIdentity && (setup ? tools.supportsSetup(selectedAgent) : legacyTool)
+   const selectedTerminalOnly =
+     chatMode && anyChatDetected && selectedAgent !== null && availableDetected.has(selectedAgent)
+       ? agentCatalog.find((a) => a.id === selectedAgent && !opensAsChat(a.id))
+@@ -205,19 +224,26 @@
+       agent={agent}
+       selected={selectedAgent === agent.id}
+       detail={
+-        !noChatAgents && chatMode && !opensAsChat(agent.id) ? opensInTerminalDetail(t) : undefined
++        (setup || !noChatAgents) && chatMode && !opensAsChat(agent.id)
++          ? opensInTerminalDetail(t)
++          : setup
++            ? tools.setupDetail(agent.id, inventory)
++            : undefined
+       }
+       onClick={() => onSelect(agent.id, fromCollapsedSection)}
+     />
+   )
+
+   return (
+-    <div className="scrollbar-sleek flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto">
++    <div
++      data-xm-setup-scroll={setup || undefined}
++      className="scrollbar-sleek flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto"
++    >
+       {/* Onboarding chose the surface one page earlier; repeating it read-only only adds noise. */}
+       {agentSurface && agentSurfaceSwitchable && (
+         <AgentSurfaceModeRow surface={agentSurface} onChange={onAgentSurfaceChange} />
+       )}
+-      {!hasDetected && !isDetecting && !chatMode && (
++      {!setup && !hasDetected && !isDetecting && !chatMode && (
+         <div className="shrink-0 rounded-lg border border-border px-4 py-3 text-xs text-muted-foreground">
+           {t(
+             'auto.components.onboarding.AgentStep.1eee1c7bd8',
+@@ -225,7 +251,7 @@
+           )}
+         </div>
+       )}
+-      {noChatAgents && (
++      {!setup && noChatAgents && (
+         <NoChatAgentsNotice
+           anyDetected={hasDetected}
+           chatAgentLabels={agentCatalog
+@@ -237,7 +263,7 @@
+       {selectedTerminalOnly && (
+         <TerminalFitNotice agentLabel={selectedTerminalOnly.label} onUseTerminal={useTerminal} />
+       )}
+-      {xingmangTool && selectedEntry && (
++      {!setup && xingmangTool && selectedEntry && (
+         <div className="shrink-0 rounded-lg border border-border px-4 py-3 text-xs text-muted-foreground">
+           未检测到 {selectedEntry.label}。完成引导后，可从左下角打开「星芒账号与工具」。
+         </div>
+@@ -290,7 +316,14 @@
+           </div>
+         ) : (
+           <>
+-            {noChatAgents ? (
++            {setup ? (
++              <div className="space-y-2">
++                <AgentSectionHeader label="常用智能体" count={common.length} />
++                <div className="grid grid-cols-1 gap-2 @min-[290px]/agent-grid:grid-cols-2 @min-[690px]/agent-grid:grid-cols-4">
++                  {common.map((agent) => renderTile(agent, false))}
++                </div>
++              </div>
++            ) : noChatAgents ? (
+               <>
+                 {chatSection.length > 0 && (
+                   <div className="space-y-3">
+@@ -340,63 +373,23 @@
+                 </div>
+               )
+             )}
+-            {moreCount > 0 && !moreFolds && (
+-              <div className="space-y-5">
+-                {featuredHidden.length > 0 && (
+-                  <div className={agentGridClass}>
+-                    {featuredHidden.map((agent) => renderTile(agent, false))}
+-                  </div>
+-                )}
+-                {fallbackRest.length > 0 && (
+-                  <div className="space-y-3">
+-                    {hasDetected && (
+-                      <AgentSectionHeader
+-                        label={t('components.onboarding.agentStep.notInstalled', 'Not installed')}
+-                        count={fallbackRest.length}
+-                      />
+-                    )}
+-                    <div className={agentGridClass}>
+-                      {fallbackRest.map((agent) => renderTile(agent, false))}
+-                    </div>
+-                  </div>
+-                )}
+-              </div>
+-            )}
+-            {moreFolds && (
+-              <Collapsible open={openState} onOpenChange={handleDisclosureOpenChange}>
+-                <CollapsibleTrigger className="cursor-pointer text-xs font-medium text-muted-foreground outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/50 data-[state=open]:mb-3">
+-                  {fallbackRestLabel}
+-                </CollapsibleTrigger>
+-                <CollapsibleContent className="collapsible-height-content">
+-                  <div className="space-y-5">
+-                    {featuredHidden.length > 0 && (
+-                      <div className={agentGridClass}>
+-                        {featuredHidden.map((agent) => renderTile(agent, true))}
+-                      </div>
+-                    )}
+-                    {fallbackRest.length > 0 && (
+-                      <div className="space-y-3">
+-                        {hasDetected && (
+-                          <AgentSectionHeader
+-                            label={t(
+-                              'components.onboarding.agentStep.notInstalled',
+-                              'Not installed'
+-                            )}
+-                            count={fallbackRest.length}
+-                          />
+-                        )}
+-                        <div className={agentGridClass}>
+-                          {fallbackRest.map((agent) => renderTile(agent, true))}
+-                        </div>
+-                      </div>
+-                    )}
+-                  </div>
+-                </CollapsibleContent>
+-              </Collapsible>
++            {moreCount > 0 && (
++              <AgentStepOverflow
++                openState={openState}
++                handleDisclosureOpenChange={handleDisclosureOpenChange}
++                moreFolds={moreFolds}
++                featuredHidden={featuredHidden}
++                fallbackRest={fallbackRest}
++                fallbackRestLabel={fallbackRestLabel}
++                hasDetected={hasDetected}
++                agentGridClass={agentGridClass}
++                renderTile={renderTile}
++              />
+             )}
+           </>
+         )}
+       </section>
++      {setup && <tools.XingmangSetup selected={selectedAgent} paused={setupPaused} />}
+       {/* The step subtitle covers this in onboarding; the checklist page has no subtitle. */}
+       {agentSurface === 'chat' && agentSurfaceSwitchable && <ChatModeTerminalTip />}
+       {agentSurface === 'terminal' && !agentSurfaceSwitchable && (
+diff --git a/src/renderer/src/components/onboarding/AgentStepOverflow.tsx b/src/renderer/src/components/onboarding/AgentStepOverflow.tsx
+new file mode 100644
+--- /dev/null
++++ b/src/renderer/src/components/onboarding/AgentStepOverflow.tsx
+@@ -0,0 +1,63 @@
++import type { ReactNode } from 'react'
++import type { AgentCatalogEntry } from '@/lib/agent-catalog/agent-catalog'
++import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible'
++import { useTranslate } from '@/i18n/use-translate'
++import { AgentSectionHeader } from './AgentPickerButton'
++
++export function AgentStepOverflow({
++  openState,
++  handleDisclosureOpenChange,
++  moreFolds,
++  featuredHidden,
++  fallbackRest,
++  fallbackRestLabel,
++  hasDetected,
++  agentGridClass,
++  renderTile
++}: {
++  openState: boolean
++  handleDisclosureOpenChange: (open: boolean) => void
++  moreFolds: boolean
++  featuredHidden: AgentCatalogEntry[]
++  fallbackRest: AgentCatalogEntry[]
++  fallbackRestLabel: string
++  hasDetected: boolean
++  agentGridClass: string
++  renderTile: (agent: AgentCatalogEntry, collapsed: boolean) => ReactNode
++}) {
++  const t = useTranslate()
++  const rows = (
++    <div className="space-y-5">
++      {featuredHidden.length > 0 && (
++        <div className={agentGridClass}>
++          {featuredHidden.map((agent) => renderTile(agent, moreFolds))}
++        </div>
++      )}
++      {fallbackRest.length > 0 && (
++        <div className="space-y-3">
++          {hasDetected && (
++            <AgentSectionHeader
++              label={t('components.onboarding.agentStep.notInstalled', 'Not installed')}
++              count={fallbackRest.length}
++            />
++          )}
++          <div className={agentGridClass}>
++            {fallbackRest.map((agent) => renderTile(agent, moreFolds))}
++          </div>
++        </div>
++      )}
++    </div>
++  )
++  if (!moreFolds) {
++    return rows
++  }
++  return (
++    <Collapsible open={openState} onOpenChange={handleDisclosureOpenChange}>
++      <CollapsibleTrigger className="cursor-pointer text-xs font-medium text-muted-foreground outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/50 data-[state=open]:mb-3">
++        {fallbackRestLabel}
++      </CollapsibleTrigger>
++
++      <CollapsibleContent className="collapsible-height-content">{rows}</CollapsibleContent>
++    </Collapsible>
++  )
++}

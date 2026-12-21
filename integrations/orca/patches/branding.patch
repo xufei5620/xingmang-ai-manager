@@ -1,0 +1,512 @@
+diff --git a/src/renderer/src/app-shell/chrome/TitlebarLeftControls.tsx b/src/renderer/src/app-shell/chrome/TitlebarLeftControls.tsx
+--- a/src/renderer/src/app-shell/chrome/TitlebarLeftControls.tsx
++++ b/src/renderer/src/app-shell/chrome/TitlebarLeftControls.tsx
+@@ -1,7 +1,7 @@
+ import { useCallback, useLayoutEffect, useRef, useState } from 'react'
+ import { ArrowLeft, ArrowRight, LogIn, MoreHorizontal } from 'lucide-react'
+ import { SidebarToggleIcon } from '@/components/icons/SidebarToggleIcon'
+-import logo from '../../../../../resources/logo.svg'
++import { XingmangSymbol } from '@/components/xingmang/XingmangSymbol'
+ import { useTranslate } from '@/i18n/use-translate'
+ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
+ import { keepPaneFocusPressProps } from '@/lib/overlay-interaction/focus-keeping-press'
+@@ -162,7 +162,7 @@
+           <>
+             {/* Clears native buttons the desktop layout puts on the left (e.g. GNOME "close:"). */}
+             <div className="window-controls-leading-spacer" aria-hidden />
+-            <img src={logo} alt="" aria-hidden className="titlebar-logo" />
++            <XingmangSymbol className="titlebar-logo" />
+             <Tooltip>
+               <TooltipTrigger asChild>
+                 <button
+@@ -188,9 +188,9 @@
+         {showSidebar && !hasCustomTitleBar && showTitlebarAppName && !isSecondaryWindow && (
+           <ContextMenu onOpenChange={setAppNameMenuOpen}>
+             <ContextMenuTrigger asChild>
+-              <div className="titlebar-app-name" aria-label={t('auto.App.5096cbbc86', 'Orca')}>
+-                <span className="titlebar-app-name-main">{t('auto.App.5096cbbc86', 'Orca')}</span>
+-              </div>
++              <div className="titlebar-app-name" aria-label="星芒 AI">
++                <span className="titlebar-app-name-main">星芒 AI</span>
++              </div>
+             </ContextMenuTrigger>
+             {hasOpenedAppNameMenu ? (
+               <ContextMenuContent>
+diff --git a/src/renderer/src/components/onboarding/OnboardingFlow.tsx b/src/renderer/src/components/onboarding/OnboardingFlow.tsx
+--- a/src/renderer/src/components/onboarding/OnboardingFlow.tsx
++++ b/src/renderer/src/components/onboarding/OnboardingFlow.tsx
+@@ -18,7 +18,7 @@
+ import { OnboardingSkipConfirmationDialog } from './OnboardingSkipConfirmationDialog'
+ import { OnboardingFooter } from './OnboardingFooter'
+ import { shouldRequestOnboardingSkipConfirmation } from './onboarding-dismiss-target'
+-import logo from '../../../../../resources/logo.svg'
++import logo from '../../../../../resources/icon.png'
+ import { useTranslate } from '@/i18n/use-translate'
+ import { addAppKeyListener, removeAppKeyListener } from '@/lib/keyboard/app-keyboard-router'
+ import { isImeOwnedKeyboardEvent } from '@/lib/text-input/ime/ime-composition-keyboard-event'
+@@ -160,9 +160,9 @@
+                   src={logo}
+                   alt=""
+                   aria-hidden="true"
+-                  className="h-7 w-auto shrink-0 invert dark:invert-0"
++                  className="size-7 shrink-0"
+                 />
+-                <span>{t('auto.components.onboarding.OnboardingFlow.a249f81538', 'Orca')}</span>
++                <span>星芒 AI</span>
+               </div>
+               <OnboardingLanguageSwitcher
+                 offer={languageOffer}
+diff --git a/src/renderer/src/components/sidebar/chrome/HelpMenuItems.tsx b/src/renderer/src/components/sidebar/chrome/HelpMenuItems.tsx
+--- a/src/renderer/src/components/sidebar/chrome/HelpMenuItems.tsx
++++ b/src/renderer/src/components/sidebar/chrome/HelpMenuItems.tsx
+@@ -13,7 +13,7 @@
+   School,
+   ScrollText
+ } from 'lucide-react'
+-import logo from '../../../../../../resources/logo.svg'
++import logo from '../../../../../../resources/icon.png'
+ import { DiscordIcon } from '../../icons/DiscordIcon'
+ import { useAppStore } from '@/store/index'
+ import { useAppStoreKey } from '@/store/use-app-store-keys'
+@@ -86,7 +86,7 @@
+         src={logo}
+         alt=""
+         aria-hidden="true"
+-        className="size-3.5 object-contain invert opacity-55 dark:invert-0"
++        className="size-3.5 object-contain"
+       />
+       {t('auto.components.sidebar.SidebarSettingsHelpMenu.f8a2c91d4e', 'Milestones')}
+       {progress === 'badge' ? (
+diff --git a/src/renderer/src/components/settings/page/orca-logo-settings-icon.tsx b/src/renderer/src/components/settings/page/orca-logo-settings-icon.tsx
+--- a/src/renderer/src/components/settings/page/orca-logo-settings-icon.tsx
++++ b/src/renderer/src/components/settings/page/orca-logo-settings-icon.tsx
+@@ -1,6 +1,6 @@
+ import { createElement } from 'react'
+ import type { LucideProps } from 'lucide-react'
+-import logo from '../../../../../../resources/logo.svg'
++import logo from '../../../../../../resources/icon.png'
+ import { cn } from '@/lib/class-names'
+
+ export function OrcaLogoSettingsIcon({ className }: LucideProps): React.JSX.Element {
+@@ -8,6 +8,6 @@
+     src: logo,
+     alt: '',
+     'aria-hidden': true,
+-    className: cn('object-contain invert dark:invert-0', className)
++    className: cn('object-contain', className)
+   })
+ }
+diff --git a/src/renderer/src/components/app-rail/XingmangRailButton.tsx b/src/renderer/src/components/app-rail/XingmangRailButton.tsx
+--- a/src/renderer/src/components/app-rail/XingmangRailButton.tsx
++++ b/src/renderer/src/components/app-rail/XingmangRailButton.tsx
+@@ -1,12 +1,7 @@
+-import { Sun } from 'lucide-react'
+-import { useAppStoreKey } from '@/store/use-app-store-keys'
+-import { activateRailDestination } from './app-rail-destinations'
+-import {
+-  APP_RAIL_ICON_SIZE,
+-  APP_RAIL_ICON_STROKE_WIDTH,
+-  AppRailButton,
+-  RailItem
+-} from './AppRailButton'
++import { XingmangSymbol } from '@/components/xingmang/XingmangSymbol'
++import { useAppStoreKey } from '@/store/use-app-store-keys'
++import { activateRailDestination } from './app-rail-destinations'
++import { AppRailButton, RailItem } from './AppRailButton'
+
+ export function XingmangRailButton({ tabStop }: { tabStop: boolean }): React.JSX.Element {
+   const active = useAppStoreKey('activeView', (view) => view === 'xingmang')
+@@ -14,9 +9,7 @@
+     <RailItem tooltip="星芒">
+       <AppRailButton
+         itemId="xingmang"
+-        icon={
+-          <Sun size={APP_RAIL_ICON_SIZE} strokeWidth={APP_RAIL_ICON_STROKE_WIDTH} aria-hidden />
+-        }
++        icon={<XingmangSymbol />}
+         label="星芒"
+         active={active}
+         tabStop={tabStop}
+diff --git a/src/renderer/src/components/sidebar/chrome/SidebarNav.tsx b/src/renderer/src/components/sidebar/chrome/SidebarNav.tsx
+--- a/src/renderer/src/components/sidebar/chrome/SidebarNav.tsx
++++ b/src/renderer/src/components/sidebar/chrome/SidebarNav.tsx
+@@ -1,5 +1,6 @@
+ import React from 'react'
+-import { BookOpen, CalendarClock, EyeOff, Files, Search, Smartphone, Sun } from 'lucide-react'
++import { BookOpen, CalendarClock, EyeOff, Files, Search, Smartphone } from 'lucide-react'
++import { XingmangSymbol } from '@/components/xingmang/XingmangSymbol'
+ import { useAppStore } from '@/store/index'
+ import { useAppStoreKey } from '@/store/use-app-store-keys'
+ import { cn } from '@/lib/class-names'
+@@ -194,14 +195,7 @@
+                   : 'text-worktree-sidebar-foreground/60 hover:bg-worktree-sidebar-foreground/8'
+               )}
+             >
+-              <Sun
+-                className={cn(
+-                  'size-4 shrink-0',
+-                  !xingmangActive && SIDEBAR_NAV_DIMMED_ICON_CLASS_NAME
+-                )}
+-                strokeWidth={xingmangActive ? 2.25 : 1.75}
+-                aria-hidden
+-              />
++              <XingmangSymbol />
+               <span className="flex-1">星芒</span>
+             </button>
+           ) : null}
+diff --git a/src/main/window/window-title-status.ts b/src/main/window/window-title-status.ts
+--- a/src/main/window/window-title-status.ts
++++ b/src/main/window/window-title-status.ts
+@@ -5,7 +5,7 @@
+   type WorkspaceIdentity
+ } from '../../shared/window-ownership/window-claims'
+ import { installBotWindowTitleNeedsYouSync } from './bot-window-title-needs-you'
+-import { mainI18n, translateMain } from '../i18n/main-i18n'
++import { mainI18n } from '../i18n/main-i18n'
+ import type { OrcaRuntimeService } from '../runtime/orca-runtime'
+ import { mainProcessState } from '../startup/main-process-state'
+ import { appWindowByKey, fullAppWindows, onAppWindowsChanged } from './app-window-registry'
+@@ -60,10 +60,11 @@
+ export const clearWindowTitleAgentStatus = (paneKey: string): void =>
+   activeCoordinator?.clearPaneStatus(paneKey)
+
+-const formatFullWindowBaseTitle = (windowKey: string, ownedTitle: string): string =>
+-  windowKey === MAIN_WINDOW_KEY || !ownedTitle || ownedTitle === windowKey
+-    ? 'Orca'
+-    : translateMain('menu.windowTitleFormat', '{{title}} — Orca', { title: ownedTitle })
++const appTitle = '星芒 AI'
++const formatFullWindowBaseTitle = (windowKey: string, ownedTitle: string): string =>
++  windowKey === MAIN_WINDOW_KEY || !ownedTitle || ownedTitle === windowKey
++    ? appTitle
++    : `${ownedTitle} — ${appTitle}`
+
+ export type WindowTitleSource = {
+   describeWindowTitle(windowKey: string): string
+@@ -89,7 +90,7 @@
+     getBaseTitle: (windowKey) =>
+       formatFullWindowBaseTitle(windowKey, source.describeWindowTitle(windowKey)),
+     getAllBaseTitles: () => {
+-      const titles = new Map<string, string>([[MAIN_WINDOW_KEY, 'Orca']])
++      const titles = new Map<string, string>([[MAIN_WINDOW_KEY, appTitle]])
+       for (const [windowKey, ownedTitle] of source.describeAllWindowTitles()) {
+         titles.set(windowKey, formatFullWindowBaseTitle(windowKey, ownedTitle))
+       }
+diff --git a/src/main/tray/system-tray.ts b/src/main/tray/system-tray.ts
+--- a/src/main/tray/system-tray.ts
++++ b/src/main/tray/system-tray.ts
+@@ -61,9 +61,9 @@
+ // Per-worktree tooltips distinguish concurrent dev instances.
+ function baseTooltip(): string {
+   if (!devIndicator) {
+-    return 'Orca'
++    return '星芒 AI'
+   }
+-  return devIndicator.label ? `Orca DEV (${devIndicator.label})` : 'Orca DEV'
++  return devIndicator.label ? `星芒 AI DEV (${devIndicator.label})` : '星芒 AI DEV'
+ }
+
+ // Downscale the app image for Windows' 16px notification-area slot.
+@@ -94,11 +94,9 @@
+         }
+         attentionImage.setTemplateImage(false)
+         tray.setImage(attentionImage)
+-        tray.setToolTip(
+-          devIndicator
+-            ? `${baseTooltip()} - ${translateMain('tray.activityWaitingSuffix', 'activity waiting')}`
+-            : translateMain('tray.activityWaiting', 'Orca - activity waiting')
+-        )
++        tray.setToolTip(
++          `${baseTooltip()} - ${translateMain('tray.activityWaitingSuffix', 'activity waiting')}`
++        )
+         return
+       } catch (error) {
+         // Native theme/bell callbacks are not guarded; image failures must fall back rather than escape into main.
+diff --git a/src/shared/app-lifecycle/identity/app-icon.ts b/src/shared/app-lifecycle/identity/app-icon.ts
+--- a/src/shared/app-lifecycle/identity/app-icon.ts
++++ b/src/shared/app-lifecycle/identity/app-icon.ts
+@@ -1,5 +1,5 @@
+ export const APP_ICON_OPTIONS = [
+-  { id: 'classic', label: 'Classic Orca' },
++  { id: 'classic', label: '星芒 AI' },
+   { id: 'watercolor', label: 'Watercolor Orca' },
+   { id: 'blue', label: 'Blue Orca' }
+ ] as const
+diff --git a/src/renderer/index.html b/src/renderer/index.html
+--- a/src/renderer/index.html
++++ b/src/renderer/index.html
+@@ -6,7 +6,7 @@
+       http-equiv="Content-Security-Policy"
+       content="img-src 'self' data: blob: http: https: file: orca-media: orca-preview: orca-jira-image: orca-plugin-image: orca-connector-avatar:"
+     />
+-    <title>Orca</title>
++    <title>星芒 AI</title>
+     <!-- CSP is relaxed during development; electron-vite injects a stricter policy for production builds -->
+   </head>
+
+diff --git a/src/renderer/src/assets/main.css b/src/renderer/src/assets/main.css
+--- a/src/renderer/src/assets/main.css
++++ b/src/renderer/src/assets/main.css
+@@ -2716,18 +2716,12 @@
+   height: calc(var(--browser-page-viewport-height) / var(--ui-zoom-factor, 1));
+ }
+
+-/* Custom titlebars hide native app identity; invert the white SVG in light mode for contrast. */
+-.titlebar-logo {
+-  height: 16px;
+-  flex-shrink: 0;
+-  margin: 0 4px 0 10px;
+-  opacity: 0.75;
+-}
+-
+-/* .dark lives on the root; descendant :not(.dark) would also match dark mode. */
+-:root:not(.dark) .titlebar-logo {
+-  filter: invert(1);
+-}
++.titlebar-logo {
++  width: 22px;
++  height: 22px;
++  flex-shrink: 0;
++  margin: 0 4px 0 9px;
++}
+
+ /* Fixed window controls replace hidden native chrome in every layout mode. */
+ .window-controls {
+diff --git a/src/renderer/src/components/onboarding/landing/Landing.tsx b/src/renderer/src/components/onboarding/landing/Landing.tsx
+--- a/src/renderer/src/components/onboarding/landing/Landing.tsx
++++ b/src/renderer/src/components/onboarding/landing/Landing.tsx
+@@ -1,6 +1,5 @@
+-import { useEffect, useEffectEvent, useMemo, useRef, useState } from 'react'
+-import { AlertTriangle, ExternalLink, FolderPlus, GitBranchPlus, Star, X } from 'lucide-react'
+-import { cn } from '../../../lib/class-names'
++import { useEffect, useEffectEvent, useMemo, useState } from 'react'
++import { AlertTriangle, ExternalLink, FolderPlus, GitBranchPlus, X } from 'lucide-react'
+ import { useAppStoreKey } from '@/store/use-app-store-keys'
+ import { isGitRepoKind } from '../../../../../shared/repository/repo-kind'
+ import type { Repo } from '../../../../../shared/repository/repo-types'
+@@ -10,12 +9,10 @@
+   isPreflightIssueDismissed
+ } from './landing-preflight-dismissal'
+ import { useShortcutKeyDetails } from '@/lib/keyboard/useShortcutLabel'
+-import { useMountedRef } from '@/hooks/useMountedRef'
+ import { NewWorkspaceComposerModal } from '@/components/new-workspace/composer/new-workspace-composer-modal-preload'
+ import { useTranslate } from '@/i18n/use-translate'
+-import { hasGitHubBackedProject, type PreflightIssue } from './landing-preflight-issues'
++import type { PreflightIssue } from './landing-preflight-issues'
+ import { useLandingPreflightRuntime } from './landing-preflight-runtime'
+-import { useLandingOrcaStarState, type LandingStarState } from './landing-github-star-state'
+ import { openAppHttpLink } from '@/lib/browser/navigation/app-http-link-open'
+ import { openProjectWindowCreateComposer } from '@/lib/workspace/creation/project-window-create-target'
+ import { isProjectWindow } from '@/lib/workspace/ownership/window-ownership-client'
+@@ -27,121 +24,6 @@
+ } from './landing-layout'
+ import { appStoreActions } from '@/store/actions'
+
+-// Do not deep-link to /stargazers: GitHub 404s that page for users without repo write access.
+-const ORCA_GITHUB_URL = 'https://github.com/stablyai/orca'
+-
+-type StarButtonProps = {
+-  hasRepos: boolean
+-  state: LandingStarState
+-  setState: React.Dispatch<React.SetStateAction<LandingStarState>>
+-}
+-
+-function GitHubStarButton({
+-  hasRepos,
+-  state,
+-  setState
+-}: StarButtonProps): React.JSX.Element | null {
+-  const t = useTranslate()
+-  const [menuOpen, setMenuOpen] = useState(false)
+-  const wrapperRef = useRef<HTMLDivElement | null>(null)
+-  const mountedRef = useMountedRef()
+-
+-  useEffect(() => {
+-    if (!menuOpen) {
+-      return
+-    }
+-    const onDocClick = (e: MouseEvent): void => {
+-      if (!wrapperRef.current?.contains(e.target as Node)) {
+-        setMenuOpen(false)
+-      }
+-    }
+-    document.addEventListener('mousedown', onDocClick)
+-    return () => document.removeEventListener('mousedown', onDocClick)
+-  }, [menuOpen])
+-
+-  const handleClick = async (): Promise<void> => {
+-    if (state === 'starred') {
+-      setMenuOpen((v) => !v)
+-      return
+-    }
+-    if (state === 'web-fallback') {
+-      await window.api.shell.openUrl(ORCA_GITHUB_URL)
+-      return
+-    }
+-    if (state !== 'not-starred') {
+-      return
+-    }
+-    setState('starred')
+-    const ok = await window.api.gh.starOrca('landing')
+-    if (!ok) {
+-      if (mountedRef.current) {
+-        setState('web-fallback')
+-      }
+-      return
+-    }
+-    // Starring anywhere must complete the nag so later thresholds cannot prompt again.
+-    await window.api.starNag.complete()
+-  }
+-
+-  if (state === 'hidden' || (state === 'starred' && hasRepos)) {
+-    return null
+-  }
+-
+-  return (
+-    <div ref={wrapperRef} className="relative inline-block min-w-0 max-w-full">
+-      <button
+-        className={cn(
+-          'inline-flex max-w-full items-center gap-2 rounded-full @max-xs:gap-1 @max-xs:px-2 border px-4 py-1.5 text-[13px] font-medium transition-all duration-300',
+-          state === 'loading' && 'pointer-events-none opacity-0',
+-          state !== 'starred' &&
+-            'cursor-pointer border-amber-500/60 text-amber-700 hover:border-amber-500/80 hover:bg-amber-400/10 dark:border-amber-400/30 dark:text-amber-300/90 dark:hover:border-amber-400/50 dark:hover:bg-amber-400/[0.08]',
+-          state === 'starred' &&
+-            'cursor-pointer border-amber-500/50 bg-amber-400/10 text-amber-700 dark:border-amber-400/25 dark:bg-amber-400/[0.06] dark:text-amber-400/60'
+-        )}
+-        onClick={handleClick}
+-        onContextMenu={(event) => {
+-          if (state === 'starred') {
+-            event.preventDefault()
+-            setMenuOpen(true)
+-          }
+-        }}
+-        disabled={state === 'loading'}
+-      >
+-        {state === 'web-fallback' ? (
+-          <ExternalLink className="size-3.5 text-amber-600 transition-all duration-300 dark:text-amber-400/80" />
+-        ) : (
+-          <Star
+-            className={cn(
+-              'size-3.5 transition-all duration-300',
+-              state === 'starred'
+-                ? 'fill-amber-500/70 text-amber-500/70 dark:fill-amber-400/60 dark:text-amber-400/60'
+-                : 'text-amber-600 dark:text-amber-400/80'
+-            )}
+-          />
+-        )}
+-        {state === 'starred'
+-          ? t('auto.components.Landing.ec43b38ba7', 'Starred on GitHub')
+-          : state === 'web-fallback'
+-            ? t('auto.components.Landing.157bb5ecbb', 'Open GitHub')
+-            : t('auto.components.Landing.0d0ace8861', 'Star on GitHub')}
+-      </button>
+-      {state === 'starred' && menuOpen && (
+-        <div className="absolute right-0 bottom-[calc(100%+4px)] z-10 min-w-[100px] rounded-md border border-border bg-popover py-1 shadow-floating">
+-          <button
+-            className="w-full px-3 py-1.5 text-left text-[13px] text-foreground hover:bg-muted"
+-            onClick={() => {
+-              setMenuOpen(false)
+-              setState('hidden')
+-            }}
+-          >
+-            {t('auto.components.Landing.c1cf168479', 'Hide')}
+-          </button>
+-        </div>
+-      )}
+-    </div>
+-  )
+-}
+-
+ function dismissedPreflightIssueIds(issues: PreflightIssue[], repos: readonly Repo[]): Set<string> {
+   return new Set(
+     issues
+@@ -229,12 +111,9 @@
+   const moveUpLabel = t('auto.components.Landing.moveUpWorkspace', 'Move up workspace')
+   const moveDownLabel = t('auto.components.Landing.moveDownWorkspace', 'Move down workspace')
+   const hasProjects = repos.length > 0
+-  const hasGitHubProject = useMemo(() => hasGitHubBackedProject(repos), [repos])
+-  const showGitHubSupportFooter = repos.length === 0 || hasGitHubProject
+
+   // Probe the active execution host, including remote runtimes.
+   const { preflightIssues } = useLandingPreflightRuntime()
+-  const [starState, setStarState] = useLandingOrcaStarState()
+
+   const createWorktreeShortcut = useShortcutKeyDetails('workspace.create')
+   const previousWorktreeShortcut = useShortcutKeyDetails('worktree.navigateUp')
+@@ -301,12 +180,6 @@
+           <LandingShortcutList shortcuts={shortcuts} />
+         </div>
+       </div>
+-
+-      {showGitHubSupportFooter && (
+-        <div className="row-start-3 flex min-w-0 max-w-full items-end justify-center pb-6 @max-xs:px-2">
+-          <GitHubStarButton hasRepos={repos.length > 0} state={starState} setState={setStarState} />
+-        </div>
+-      )}
+     </div>
+   )
+ }
+diff --git a/src/renderer/src/components/xingmang/XingmangSymbol.tsx b/src/renderer/src/components/xingmang/XingmangSymbol.tsx
+new file mode 100644
+--- /dev/null
++++ b/src/renderer/src/components/xingmang/XingmangSymbol.tsx
+@@ -0,0 +1,15 @@
++import light from '../../../../../resources/xm-light.svg'
++import dark from '../../../../../resources/xm-dark.svg'
++
++export function XingmangSymbol({
++  className = 'size-[18px] shrink-0'
++}: {
++  className?: string
++}): React.JSX.Element {
++  return (
++    <span className={className} aria-hidden>
++      <img src={light} alt="" className="size-full dark:hidden" draggable={false} />
++      <img src={dark} alt="" className="hidden size-full dark:block" draggable={false} />
++    </span>
++  )
++}
+diff --git a/src/renderer/src/components/onboarding/landing/landing-layout.tsx b/src/renderer/src/components/onboarding/landing/landing-layout.tsx
+--- a/src/renderer/src/components/onboarding/landing/landing-layout.tsx
++++ b/src/renderer/src/components/onboarding/landing/landing-layout.tsx
+@@ -1,7 +1,6 @@
+ import { ShortcutKeyCombo } from '../../ui/ShortcutKeyCombo'
+ import type { ShortcutKeyComboDetails } from '@/lib/keyboard/useShortcutLabel'
+-import logo from '../../../../../../resources/logo.svg'
+-import { useTranslate } from '@/i18n/use-translate'
++import { XingmangSymbol } from '@/components/xingmang/XingmangSymbol'
+
+ export type LandingShortcutItem = {
+   id: string
+@@ -13,25 +12,13 @@
+   'inline-flex max-w-full items-center justify-center gap-1.5 @max-xs:w-full @max-xs:px-2 bg-secondary/70 border border-border/80 text-foreground font-medium text-sm px-4 py-2 rounded-md cursor-pointer hover:bg-accent transition-colors'
+
+ export function LandingBrand(): React.JSX.Element {
+-  const t = useTranslate()
+-  return (
+-    <>
+-      <div
+-        className="flex items-center justify-center size-20 rounded-2xl @max-xs:size-12 @max-xs:rounded-xl border border-border/80 shadow-lg shadow-black/40"
+-        style={{ backgroundColor: '#12181e' }}
+-      >
+-        <img
+-          src={logo}
+-          alt={t('auto.components.Landing.520304a067', 'Orca logo')}
+-          className="size-12 @max-xs:size-7"
+-        />
+-      </div>
+-      <h1 className="text-4xl @max-xs:text-xl font-bold text-foreground tracking-tight">
+-        {t('auto.components.Landing.6ca6ff404e', 'ORCA')}
+-      </h1>
+-    </>
+-  )
+-}
++  return (
++    <>
++      <XingmangSymbol className="size-20 @max-xs:size-12" />
++      <h1 className="text-4xl @max-xs:text-xl font-bold text-foreground tracking-tight">星芒 AI</h1>
++    </>
++  )
++}
+
+ export function LandingShortcutList({
+   shortcuts

@@ -1,0 +1,335 @@
+diff --git a/src/renderer/src/components/app-rail/AppRail.tsx b/src/renderer/src/components/app-rail/AppRail.tsx
+--- a/src/renderer/src/components/app-rail/AppRail.tsx
++++ b/src/renderer/src/components/app-rail/AppRail.tsx
+@@ -71,11 +71,11 @@
+   const { workspacesActive, activityActive, listShowsWorkspaces, activityInbox } =
+     decodeRailListState(railListState)
+   const fixedPage = useAppStoreKey('activeView', selectFixedRailPage)
+-  const xingmangShown = Boolean(getXingmangShell())
+   const xingmangIdentity = useAppStoreKey('orcaProfileAuthStatus', usesXingmangIdentity)
+-  const workspaceBoardAvailable = useAppStoreKey('settings', (settings) =>
+-    isWorkspaceBoardAvailable(settings)
+-  )
++  const xingmangShown = !xingmangIdentity && Boolean(getXingmangShell())
++  const xingmangActive = xingmangIdentity && fixedPage === 'xingmang'
++  const fixedItem = xingmangActive ? 'account' : fixedPage
++  const workspaceBoardAvailable = useAppStoreKey('settings', isWorkspaceBoardAvailable)
+   const autoHide = useAppStore(selectAppRailAutoHide)
+   const shownDestinationsKey = useAppStore(selectShownRailDestinationsKey)
+   const currentDestination = useAppStore(selectCurrentRailDestination)
+@@ -131,23 +131,19 @@
+     []
+   )
+   // Hidden destinations are left out before partitioning; hidden is never folded.
+-  const shownDestinations = shownRailDestinationsFromKey(shownDestinationsKey).filter(
+-    (id) => !xingmangIdentity || id !== 'artifacts'
+-  )
++  const available = (id: AppRailDestinationId): boolean => !xingmangIdentity || id !== 'artifacts'
++  const shownDestinations = shownRailDestinationsFromKey(shownDestinationsKey).filter(available)
+   // Reveal current sits above the account button only while the Workspaces list is in front (its rows are what it
+   // scrolls to). Like Activity, it never folds, so each takes one slot before partitioning.
+   const revealCurrentShown = workspacesActive && listVisible
+   // The board is a drawer off the Workspaces list, so its toggle shows under the same condition.
+   const workspaceBoardShown = revealCurrentShown && workspaceBoardAvailable
+-  const fixedExtraSlots =
+-    (activityInbox ? 1 : 0) + (revealCurrentShown ? 1 : 0) + (workspaceBoardShown ? 1 : 0)
+-  const partition = partitionAppRail(
+-    shownDestinations.length,
+-    Math.max(0, capacity - fixedExtraSlots - Number(xingmangShown))
+-  )
++  const fixedSlots = [activityInbox, revealCurrentShown, workspaceBoardShown, xingmangShown].filter(
++    Boolean
++  ).length
++  const partition = partitionAppRail(shownDestinations.length, Math.max(0, capacity - fixedSlots))
+   const railDestinations = shownDestinations.slice(0, partition.shownDestinations)
+   const foldedDestinations = shownDestinations.slice(partition.shownDestinations)
+-  const destinationActive = (id: AppRailDestinationId): boolean => id === currentDestination
+
+   const renderedItems: AppRailItemId[] = [
+     'workspaces',
+@@ -169,7 +165,7 @@
+         ? railDestinations.includes(shownCurrentDestination)
+           ? shownCurrentDestination
+           : 'more'
+-        : fixedPage
++        : fixedItem
+   const [lastFocusedItem, setLastFocusedItem] = useState<AppRailItemId | null>(null)
+   const tabStopItem =
+     lastFocusedItem && renderedItems.includes(lastFocusedItem)
+@@ -281,8 +277,7 @@
+   const shownDestinationSet = new Set<AppRailDestinationId>(shownDestinations)
+   // Every page but Workspaces, in rail order, shown or not.
+   const customizeRows: AppRailCustomizeRow[] = APP_RAIL_DESTINATION_IDS.filter(
+-    (id) =>
+-      (id !== 'plugins' || !isWebClientLocation()) && (!xingmangIdentity || id !== 'artifacts')
++    (id) => (id !== 'plugins' || !isWebClientLocation()) && available(id)
+   ).map((id) => ({
+     id,
+     label: destinationLabel(id),
+@@ -399,7 +394,7 @@
+                 itemId={id}
+                 icon={destinationIcon(id, APP_RAIL_ICON_SIZE, APP_RAIL_ICON_STROKE_WIDTH)}
+                 label={destinationLabel(id)}
+-                active={destinationActive(id)}
++                active={id === currentDestination}
+                 tabStop={tabStopItem === id}
+                 onClick={() => activateRailDestination(id)}
+               />
+@@ -413,7 +408,7 @@
+                 id,
+                 label: destinationLabel(id),
+                 icon: destinationIcon(id, 14),
+-                current: destinationActive(id),
++                current: id === currentDestination,
+                 // Automations focuses its own title when opened.
+                 ownsFocusOnOpen: id === 'automations',
+                 onSelect: () => activateRailDestination(id)
+@@ -434,6 +429,7 @@
+             help={help}
+             milestones={milestones}
+             settingsActive={fixedPage === 'account'}
++            xingmangActive={xingmangActive}
+             onOpenSettings={openSettings}
+             tabStop={tabStopItem === 'account'}
+           />
+diff --git a/src/renderer/src/components/sidebar/chrome/SidebarNav.tsx b/src/renderer/src/components/sidebar/chrome/SidebarNav.tsx
+--- a/src/renderer/src/components/sidebar/chrome/SidebarNav.tsx
++++ b/src/renderer/src/components/sidebar/chrome/SidebarNav.tsx
+@@ -179,7 +179,7 @@
+       {projectScoped ? null : (
+         <>
+           <SetupGuideSidebarEntry />
+-          {!appRailVisible && getXingmangShell() ? (
++          {!appRailVisible && !xingmangIdentity && getXingmangShell() ? (
+             <button
+               type="button"
+               onClick={
+diff --git a/src/renderer/src/components/app-rail/AppRailAccountMenu.tsx b/src/renderer/src/components/app-rail/AppRailAccountMenu.tsx
+--- a/src/renderer/src/components/app-rail/AppRailAccountMenu.tsx
++++ b/src/renderer/src/components/app-rail/AppRailAccountMenu.tsx
+@@ -1,6 +1,6 @@
+ import { usesXingmangIdentity } from '@/app-shell/platform/xingmang-shell'
+ import React, { useId, useMemo, useRef, useState } from 'react'
+-import { Settings } from 'lucide-react'
++import { CircleUserRound, Settings } from 'lucide-react'
+ import { useAppStore } from '@/store/index'
+ import { useAppStoreKey, useAppStoreKeyWhen } from '@/store/use-app-store-keys'
+ import { cn } from '@/lib/class-names'
+@@ -49,14 +49,13 @@
+ }
+
+ /**
+- * The rail's one bottom button: the account avatar (signed in) or the Settings gear (signed out), opening one flat
+- * menu with the account, Milestones, Settings, every Help row and Sign in/out. It never folds into More. The signed-out
+- * gear is the same icon the rail's Settings button used.
++ * The rail's account and settings menu stays at the bottom and never folds into More.
+  */
+ export function AppRailAccountMenu({
+   help,
+   milestones,
+   settingsActive,
++  xingmangActive = false,
+   onOpenSettings,
+   tabStop
+ }: {
+@@ -65,6 +64,7 @@
+   /** Unfinished core setup (done/total), or null once it's done or unknown. */
+   milestones: SetupMilestones | null
+   settingsActive: boolean
++  xingmangActive?: boolean
+   onOpenSettings: () => void
+   tabStop: boolean
+ }): React.JSX.Element {
+@@ -103,7 +103,11 @@
+   const [signingOut, setSigningOut] = useState(false)
+
+   const settingsLabel = t('auto.components.sidebar.SidebarSettingsHelpMenu.a428c25998', 'Settings')
+-  const label = account ? t('appRail.account', 'Account') : settingsLabel
++  const label = xingmangIdentity
++    ? '星芒账号与设置'
++    : account
++      ? t('appRail.account', 'Account')
++      : settingsLabel
+
+   const confirmSignOut = async (): Promise<void> => {
+     if (signingOut) {
+@@ -118,7 +122,13 @@
+   }
+
+   // The avatar has no tile or ring: its fill strengthens on hover, open and active.
+-  const face = account ? (
++  const face = xingmangIdentity ? (
++    <CircleUserRound
++      size={APP_RAIL_ICON_SIZE}
++      strokeWidth={APP_RAIL_ICON_STROKE_WIDTH}
++      aria-hidden
++    />
++  ) : account ? (
+     <span
+       aria-hidden
+       className={cn(
+@@ -156,7 +166,7 @@
+                 label={label}
+                 // Setup progress shows as the menu's Milestones row; screen readers also hear it on the button.
+                 aria-describedby={milestones ? setupDescriptionId : undefined}
+-                active={settingsActive}
++                active={settingsActive || xingmangActive}
+                 tile={!account}
+                 className={account ? 'group' : undefined}
+                 tabStop={tabStop}
+@@ -166,7 +176,9 @@
+           </TooltipTrigger>
+           <TooltipContent side="right" sideOffset={6}>
+             <span className="flex max-w-60 items-center gap-1.5">
+-              {account ? (
++              {xingmangIdentity ? (
++                label
++              ) : account ? (
+                 <span className="truncate">{account.name}</span>
+               ) : (
+                 <SettingsTooltipLabel />
+@@ -178,6 +190,7 @@
+           <React.Suspense fallback={null}>
+             <LazyAppRailAccountMenuContent
+               xingmangIdentity={xingmangIdentity}
++              xingmangActive={xingmangActive}
+               account={account}
+               help={help}
+               milestones={milestones}
+diff --git a/src/renderer/src/components/app-rail/AppRailAccountMenuContent.tsx b/src/renderer/src/components/app-rail/AppRailAccountMenuContent.tsx
+--- a/src/renderer/src/components/app-rail/AppRailAccountMenuContent.tsx
++++ b/src/renderer/src/components/app-rail/AppRailAccountMenuContent.tsx
+@@ -22,6 +22,7 @@
+
+ export type AppRailAccountMenuContentProps = {
+   xingmangIdentity: boolean
++  xingmangActive: boolean
+   account: AppRailAccount | null
+   help: HelpMenuController
+   milestones: SetupMilestones | null
+@@ -35,6 +36,7 @@
+
+ export function AppRailAccountMenuContent({
+   xingmangIdentity,
++  xingmangActive,
+   account,
+   help,
+   milestones,
+@@ -82,7 +84,10 @@
+       }}
+     >
+       {xingmangIdentity ? (
+-        <DropdownMenuItem onSelect={() => activateRailDestination('xingmang')}>
++        <DropdownMenuItem
++          onSelect={() => activateRailDestination('xingmang')}
++          aria-current={xingmangActive ? 'page' : undefined}
++        >
+           <CircleUserRound className="size-3.5" />
+           星芒账号与工具
+         </DropdownMenuItem>
+diff --git a/src/renderer/src/components/sidebar/chrome/SidebarSettingsHelpMenu.tsx b/src/renderer/src/components/sidebar/chrome/SidebarSettingsHelpMenu.tsx
+--- a/src/renderer/src/components/sidebar/chrome/SidebarSettingsHelpMenu.tsx
++++ b/src/renderer/src/components/sidebar/chrome/SidebarSettingsHelpMenu.tsx
+@@ -1,5 +1,7 @@
+ import React from 'react'
+-import { CircleHelp, Settings } from 'lucide-react'
++import { CircleHelp, CircleUserRound, Settings } from 'lucide-react'
++import { usesXingmangIdentity } from '@/app-shell/platform/xingmang-shell'
++import { useAppStoreKey, useAppStoreKeyWhen } from '@/store/use-app-store-keys'
+ import { Button } from '@/components/ui/button'
+ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
+ import { useShortcutKeyDetails } from '@/lib/keyboard/useShortcutLabel'
+@@ -46,8 +48,40 @@
+   const t = useTranslate()
+   const openSettingsPage = appStoreActions.openSettingsPage
+   const milestones = useSetupMilestones()
++  const xingmangIdentity = useAppStoreKey('orcaProfileAuthStatus', usesXingmangIdentity)
++  const showXingmang = xingmangIdentity && !projectScoped
++  const xingmangActive = useAppStoreKeyWhen(
++    showXingmang,
++    'activeView',
++    (view) => view === 'xingmang',
++    false
++  )
+   return (
+     <div className="flex items-center gap-1">
++      {showXingmang ? (
++        <Tooltip>
++          <TooltipTrigger asChild>
++            <Button
++              variant={xingmangActive ? 'secondary' : 'ghost'}
++              size="icon-xs"
++              type="button"
++              aria-label="星芒账号与工具"
++              aria-current={xingmangActive ? 'page' : undefined}
++              className="text-muted-foreground"
++              onClick={
++                xingmangActive
++                  ? appStoreActions.closeXingmangPage
++                  : appStoreActions.openXingmangPage
++              }
++            >
++              <CircleUserRound className="size-3.5" aria-hidden />
++            </Button>
++          </TooltipTrigger>
++          <TooltipContent side="top" sideOffset={4}>
++            星芒账号与工具
++          </TooltipContent>
++        </Tooltip>
++      ) : null}
+       <Tooltip>
+         <TooltipTrigger asChild>
+           <Button
+diff --git a/src/renderer/src/components/sidebar/chrome/HelpMenuItems.tsx b/src/renderer/src/components/sidebar/chrome/HelpMenuItems.tsx
+--- a/src/renderer/src/components/sidebar/chrome/HelpMenuItems.tsx
++++ b/src/renderer/src/components/sidebar/chrome/HelpMenuItems.tsx
+@@ -13,7 +13,8 @@
+   School,
+   ScrollText
+ } from 'lucide-react'
+-import logo from '../../../../../../resources/icon.png'
++import logo from '../../../../../../resources/icon.png'
++import { XingmangSymbol } from '@/components/xingmang/XingmangSymbol'
+ import { DiscordIcon } from '../../icons/DiscordIcon'
+ import { useAppStore } from '@/store/index'
+ import { useAppStoreKey } from '@/store/use-app-store-keys'
+@@ -75,19 +76,19 @@
+   milestones: SetupMilestones
+   progress?: 'ring' | 'badge'
+ }): React.JSX.Element {
+-  const t = useTranslate()
+-  return (
+-    <DropdownMenuItem
+-      onSelect={() =>
+-        useAppStore.getState().openModal('setup-guide', { telemetrySource: 'help_menu' })
++  const t = useTranslate()
++  const xingmangIdentity = useAppStoreKey('orcaProfileAuthStatus', usesXingmangIdentity)
++  return (
++    <DropdownMenuItem
++      onSelect={() =>
++        useAppStore.getState().openModal('setup-guide', { telemetrySource: 'help_menu' })
+       }
+     >
+-      <img
+-        src={logo}
+-        alt=""
+-        aria-hidden="true"
+-        className="size-3.5 object-contain"
+-      />
++      {xingmangIdentity ? (
++        <XingmangSymbol className="size-3.5 shrink-0" />
++      ) : (
++        <img src={logo} alt="" aria-hidden="true" className="size-3.5 object-contain" />
++      )}
+       {t('auto.components.sidebar.SidebarSettingsHelpMenu.f8a2c91d4e', 'Milestones')}
+       {progress === 'badge' ? (
+         <span className="ml-auto rounded-full bg-muted px-1.5 text-[10px] leading-4 text-muted-foreground tabular-nums">
+@@ -167,7 +168,7 @@
+         {milestones ? <MilestonesMenuItemContent milestones={milestones} /> : null}
+         <DropdownMenuItem onSelect={handleShowOnboarding}>
+           <School className="size-3.5" />
+-          工作台使用向导
++          入门引导
+         </DropdownMenuItem>
+         <ExternalMenuItem
+           label="工作台文档（Orca）"

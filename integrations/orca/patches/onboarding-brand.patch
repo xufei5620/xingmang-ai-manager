@@ -1,0 +1,119 @@
+diff --git a/src/renderer/src/components/onboarding/use-onboarding-flow.ts b/src/renderer/src/components/onboarding/use-onboarding-flow.ts
+--- a/src/renderer/src/components/onboarding/use-onboarding-flow.ts
++++ b/src/renderer/src/components/onboarding/use-onboarding-flow.ts
+@@ -46,7 +46,6 @@
+   )
+   const pathSource = useAppStoreKey('pathSource')
+   const pathFailureReason = useAppStoreKey('pathFailureReason')
+-  const openModal = appStoreActions.openModal
+   const selectedWorkspaceId = useAppStore(selectOnboardingWorkspaceId)
+   const preflightStatus = useAppStoreKey('preflightStatus')
+   const preflightStatusChecked = useAppStoreKey('preflightStatusChecked')
+@@ -283,7 +282,7 @@
+     persistCurrentStep,
+     selectedWorkspaceId,
+     closeWith,
+-    openModal,
++    openModal: appStoreActions.openModal,
+     getNextStepIndex,
+     onOnboardingChange,
+     stepIndex,
+@@ -296,9 +295,10 @@
+     skipOptions
+   })
+
+-  return {
+-    settings,
+-    waitingForSettings,
++  return {
++    xingmangIdentity,
++    settings,
++    waitingForSettings,
+     canNavigate,
+     updateSettings: appStoreActions.updateSettings,
+     stepIndex,
+diff --git a/src/renderer/src/components/onboarding/OnboardingFlow.tsx b/src/renderer/src/components/onboarding/OnboardingFlow.tsx
+--- a/src/renderer/src/components/onboarding/OnboardingFlow.tsx
++++ b/src/renderer/src/components/onboarding/OnboardingFlow.tsx
+@@ -18,6 +18,7 @@
+ import { OnboardingSkipConfirmationDialog } from './OnboardingSkipConfirmationDialog'
+ import { OnboardingFooter } from './OnboardingFooter'
+ import { shouldRequestOnboardingSkipConfirmation } from './onboarding-dismiss-target'
++import { XingmangSymbol } from '@/components/xingmang/XingmangSymbol'
+ import logo from '../../../../../resources/icon.png'
+ import { useTranslate } from '@/i18n/use-translate'
+ import { addAppKeyListener, removeAppKeyListener } from '@/lib/keyboard/app-keyboard-router'
+@@ -42,7 +43,9 @@
+   const stepFades = useScrollEdgeFades<HTMLDivElement>()
+   const continueShortcutModifierLabel = getScreenSubmitModifierLabel()
+   const { currentStep, stepIndex, busyLabel } = flow
+-  const { canNavigate, waitingForSettings } = flow
++  const { canNavigate, waitingForSettings, xingmangIdentity } = flow
++  const productName = xingmangIdentity ? '星芒 AI' : 'Orca'
++  const brandCopy = (text: string) => text.replace('Orca', productName)
+   const noChatAgentDetected =
+     !flow.isDetectingAgents && flow.chatDetected !== null && flow.chatDetected.length === 0
+   const copy =
+@@ -145,7 +148,9 @@
+         <section
+           ref={flow.setLifecycleRootRef}
+           role="dialog"
+-          aria-label={t('auto.components.onboarding.OnboardingFlow.277ba45540', 'Orca onboarding')}
++          aria-label={brandCopy(
++            t('auto.components.onboarding.OnboardingFlow.277ba45540', 'Orca onboarding')
++          )}
+           aria-modal="true"
+           data-onboarding-modal
+           className={cn(
+@@ -156,13 +161,12 @@
+           <div className="relative flex h-full min-h-0 flex-col px-6 pb-6 pt-8 sm:px-8 sm:pb-8 sm:pt-9">
+             <div className="flex items-center justify-between gap-3">
+               <div className="flex items-center gap-3 text-base font-semibold tracking-tight">
+-                <img
+-                  src={logo}
+-                  alt=""
+-                  aria-hidden="true"
+-                  className="size-7 shrink-0"
+-                />
+-                <span>星芒 AI</span>
++                {xingmangIdentity ? (
++                  <XingmangSymbol className="size-7 shrink-0" />
++                ) : (
++                  <img src={logo} alt="" aria-hidden="true" className="size-7 shrink-0" />
++                )}
++                <span>{productName}</span>
+               </div>
+               <OnboardingLanguageSwitcher
+                 offer={languageOffer}
+@@ -183,7 +187,9 @@
+             <div className="mt-8 shrink-0">
+               {stepIndex === 0 && (
+                 <div className="mb-2 text-xs font-medium uppercase tracking-[0.18em] text-muted-foreground">
+-                  {t('auto.components.onboarding.OnboardingFlow.1b5e182e9f', 'Welcome to Orca')}
++                  {brandCopy(
++                    t('auto.components.onboarding.OnboardingFlow.1b5e182e9f', 'Welcome to Orca')
++                  )}
+                 </div>
+               )}
+               <h1 className="text-[34px] font-semibold leading-[1.15] tracking-tight text-foreground">
+@@ -191,7 +197,7 @@
+               </h1>
+               {copy.subtitle ? (
+                 <p className="mt-3 text-[15px] leading-relaxed text-muted-foreground">
+-                  {copy.subtitle}
++                  {brandCopy(copy.subtitle)}
+                 </p>
+               ) : null}
+             </div>
+diff --git a/src/renderer/src/components/onboarding/AgentStep.tsx b/src/renderer/src/components/onboarding/AgentStep.tsx
+--- a/src/renderer/src/components/onboarding/AgentStep.tsx
++++ b/src/renderer/src/components/onboarding/AgentStep.tsx
+@@ -239,7 +239,7 @@
+       )}
+       {xingmangTool && selectedEntry && (
+         <div className="shrink-0 rounded-lg border border-border px-4 py-3 text-xs text-muted-foreground">
+-          本机尚未检测到 {selectedEntry.label}。完成向导后，打开「星芒」查看工具接入方式。
++          未检测到 {selectedEntry.label}。完成引导后，可从左下角打开「星芒账号与工具」。
+         </div>
+       )}
+       {!xingmangTool && selectedEntry && (
