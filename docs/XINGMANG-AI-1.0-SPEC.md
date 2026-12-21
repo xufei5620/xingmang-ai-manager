@@ -64,7 +64,7 @@
 2. **「0.2.27 历史保险箱」严禁复用写回型老接口**：
    - 新无限画布使用独立存储目录；`uninstall-cleanup.ts` 严禁触碰旧 `canvas-projects/`、`XingmangAI/`、`星芒画布/` 与 `chat-history/`；
    - **纯只读与显式导出分离**：历史保险箱不得调用会改写 `lastOpenedAt` 的 `canvas-project-store.ts:open()`、自动导入新项目的 `canvas-window.ts` 双击导入器，或调用 `forgetLegacyHistory()` 清理索引的旧聊天读取函数；必须改为独立的零写入预览器 + 用户主动「导出副本到新位置」，并经“只读目录连续预览两次，原件哈希/`lastOpenedAt`/项目计数/已清空聊天均 0 变更”断言验收。
-3. **升级前已扣费在途任务的兼容性收件箱**：针对 `0.2.27` 遗留的磁盘暂存图（`ai-unsaved-image-stash`）、在途画布视频与剪辑视频任务（`canvas-video-tasks/`、`chat-video-tasks/`），`1.0.0` 设立按 `(siteId, userId)` 隔离的只读接收与归档收件箱——升级后原账号登录可一次性续查取回并存入新 `v1` 目录（异号不可见，绝不写回老 `.xingcanvas` 项目文件，回退旧版不再重复领取，且 0 新增付费 POST）。
+3. **升级前已扣费在途任务的兼容性收件箱（明确 `0.2.27` vs `0.2.28` 回退边界）**：针对 `0.2.27` 遗留的磁盘暂存图（`ai-unsaved-image-stash`）、在途画布视频与剪辑视频任务（`canvas-video-tasks/`、`chat-video-tasks/`），`1.0.0` 设立按 `(siteId, userId)` 隔离的只读接收与归档收件箱——升级后原账号登录可一次性续查取回并存入新 `v1` 目录（异号不可见，绝不写回老 `.xingcanvas` 项目文件，0 新增付费 POST）。同时因未改造的 `0.2.27` 不会识别 `v1` 独立完成标记，且 `ai-video-service.ts:783-805` 在“成片落盘”与“任务完成标记提交”之间中断时旧队列仍保留任务记录（`resumeUser` 重登会继续枚举），故正式支持的回退版本 `0.2.28` 须合入对 `v1` 完成标记的识别（并在规格上明确：强行退回未经改造的 `0.2.27` 无法保证识别跨目录完成标记）；验收须模拟「成片已落盘但完成标记提交前中断 → 回退 `0.2.28` 重登」，断言新增生成 POST = 0、旧库 0 改写且同一作品最多交付一次。
 4. **「升级前弹窗」vs「首启欢迎卡」两条路径严格拆分（不误用 `minimumVersion`）**：
    - 已核实 `0.2.27`（`update-install-prompt.ts:77-112, 383-398`）文案已固化且 Windows 标准账户与 Mac 闲时无窗路径会跳过提示；同时 `updater.ts:1267` 在 `Boolean(minimumRequired)` 为真时会**绕过 `stagingPercentage`**，且 `latest.yml` 切向 `1.0.0` 后无法靠 `minimumVersion: "0.2.28"` 强迫离线跳级老客先装 `0.2.28`。
    - 因此 **“升级前 10 秒大版本专属弹窗”仅作为先推 `0.2.28` 过渡版（在 `latest.yml` 指向 `1.0.0` 前单推窗口期，且绝不开启会击穿放量的 `minimumVersion` 强挡）对当时在线老客的加强告知**；对于过渡期离线、直接从 `0.2.27` 跳级或手工安装包升级的老客，统一由 **`1.0.0` 首次启动过渡欢迎卡 + 历史保险箱 + 7 天 `0.2.28` 经典版回退直链** 兜底告知与退路，不再把无法靠 `0.2.27` 兑现的升级前弹窗当作唯一前置承诺。
@@ -100,11 +100,11 @@
 ### 3.3 工具链大一统与 CI 优化
 - **统一工具链**：`v1-orca` 切换至 **`pnpm@12.18.0` + Node `24.22.3` + Bun `1.5.0` + Electron 45 + Rust toolchain + Xcode Swift**，保留 Orca 的 32 个 `patchedDependencies`（含消除 Defender 误报的 `@vscode/windows-process-tree` 补丁和 ConPTY 修复）。
 - **子包依存隔离**：`infinite-canvas`（`zod v3` + `lucide-react v1`）与 Orca（`zod v4` + `lucide-react 0.577`）必须物理隔离构建为独立产物 `dist-canvas/`，绝不混进同一渲染器依赖树。
-- **CI 双包编译瘦身与站点防混装边界**：`publish-release.yml` 与 `macos-build` 只跨站共享已验证与站点完全无关的原生二进制缓存（Rust/Swift/C++/Electron、`dist-canvas/`）；主进程与渲染层 JS **严禁**直接复制含构建期 `__XM_SITE__` 的产物冒充另一站——要么将全部选站与客服二维码收口为运行期唯一读 `package-site.ts`（`extraMetadata.xingmangPackageSite`），要么双站各自独立执行轻量 Vite/esbuild 打包；并在 `verify-package-site.cjs` 中加入**故意混装负向测试**（将 `xm` JS/渲染产物放入 `api` 包必须明确报错拒绝）及双站正向逐项核验。
+- **CI 双包编译瘦身与站点防混装边界**：`publish-release.yml` 与 `macos-build` 只跨站共享已验证与站点完全无关的原生二进制缓存（Rust/Swift/C++/Electron、`dist-canvas/`）；主进程与渲染层 JS **严禁**直接复制含构建期 `__XM_SITE__` 的产物冒充另一站——要么将全部选站与客服二维码收口为运行期唯一读 `package-site.ts`（`extraMetadata.xingmangPackageSite`），要么双站各自独立执行轻量 Vite/esbuild 打包。由于现行 `scripts/verify-package-site.cjs:63-87` 仅校验 `app-update.yml` 与 `package.json`（会放过混装的异站服务 JS，而共享运行时面板如 `panel.js` 当前可能字节相同），双包门禁须升级为对最终包实测核对**服务入口实际选站、欢迎页客服、工作台反馈二维码与更新源四项**，并加入「故意交换 `xm`/`api` 服务 JS → 门禁报错拒绝」负向测试（不武断要求所有共享渲染 JS 字节不同）。
 
 ### 3.4 本地未提交工作区与已有资产处置矩阵（待后续备份阶段执行）
 - **开工前高危备份清单（只拷不删）**：`03-ai-manager-rust`（含 4.58 万行未提交代码 + 16 万行 `rust/scratch/`）、`xm-orca`（0 提交）、`<TEMP_PROTOTYPE>/product`（0 提交）。冻结独立历史仓库 `xingmang-rust` 与 PR `#2556~#2558`。
-- **`xm-orca` 20 个 `electron/` 文件改造规则**：其中 6 个直接合入、4 个借壳改 `account:sync-managed-cli-keys` 契约的直接废弃拆出独立通道；另外 10 个合入前**必须修复已查出的 4 P0 + 5 P1 暗雷**（将 `preserveToolPermissions` 精准拆界，**绝不允许跳过**：Grok `turnOffGrokVideoTools` 防每次 3.84 美元白扣费、Claude `denyClaudeRelayTool`/`skipClaudeWebFetchPreflight`、Codex `leaveCodexDesktopChatGptWorkMode`/`keepCodexRelayResponsesUninterrupted`；同时修死 Windows Grok 钩子回流、多工具子集静默全签与 Antigravity 旧变量不退役）。
+- **`xm-orca` 20 个 `electron/` 文件改造规则**：其中 6 个直接合入、4 个借壳改 `account:sync-managed-cli-keys` 契约的直接废弃拆出独立通道；另外 10 个合入前**必须修复已查出的 4 P0 + 5 P1 暗雷**（将 `preserveToolPermissions` 精准拆界，**绝不允许跳过**，且按缺项/`true`/`false` 三态单独断言：Grok `turnOffGrokVideoTools` 防每次 3.84 美元白扣费、Claude `denyClaudeRelayTool`/`skipClaudeWebFetchPreflight`、Codex `leaveCodexDesktopChatGptWorkMode`/`keepCodexRelayResponsesUninterrupted`；同时修死 Windows Grok「允许自动修复托管钩子」经重启后从 `controller` 读配置路径触发回流、底层 `account-cli-provisioner.ts` 多工具子集 `>1` 项调用静默全签（面板入口 `policy.ts:41-44` 当前已拦多选，须在面板与底层两层分别设回归约束）与 Antigravity 旧变量不退役）。
 - **`integrations/orca/` 资产留/扔与“废弃”范围明确**：复用 `host/realm/*`、`host/tools/{access,routes,status,roots,antigravity-guard}` 与 `panel/` 纯业务状态机及单测；`WebContentsView` 外挂浮窗、11 层 `.patch` 队列、`preview/` 与打包热补丁脚本**不随正式商用包交付**（即不再作为生产运行时方案），但**须保留一套可还原旧样板的行为对照测试脚本（覆盖登录、左栏、设置、画布切换及同上游快照更新冲突基线）**，直到新三区架构在同组行为测试与双站验收全部超越后再正式退役清理；并修复已证实的 `#2561` `2c8a6cf8` 跨零点翻页空行（`meter.ts`）、无效 `quota` 归零与 `actual_cost`/扫描截断混用（`usage-ledger.ts`/`meter.ts`）、`__XM_APP_ROOT__` 绝对路径（`build.mjs`）及 `surface.ts` 切号缺少「持久化归属 `(siteId, userId)` + 会话执行租约 `(siteId, userId, sessionRevision)`」双重校验问题。
 - **Rust 资产分期吸收**：V1.0 **只用纯 TS 吸收阻塞主链路的 3 套核心算法**（`BigInt` 微美元计费与 `expiry_limited` 判定、绑定单次登录的 `Review` 一次性扣费令牌、价格表 `1e-500` 假零防御与反回显）；其余 3 套算法参考、`crates/media`+`native-media` 零 FFmpeg MP4 合成器（修 4 处隐患后抽 3~6 MB `xingmang-compose.exe`）与 `xm-win-helper.exe`（替掉 24~27s 慢 PowerShell）规划在 **V1.1** 落地。
 
@@ -140,8 +140,8 @@
 - CLI 工具在登录后秒进工作台的同时采用 **按需国内镜像一键安装**（守住 npm 官方 SHA-512 对账与 I1/I8/I9 事务安全写）；二级设置保留「切回官方 Claude/Codex 账号」入口。
 - **「工作台内嵌」vs「外部系统 CLI」三层物理与授权边界（纠正 `roots.ts:18` 打包态直接指向真实外部目录的设计歧义）**：
   1. **L1 工作台内嵌即用（零改外部，真 Key 永不出主进程）**：客户登录星芒后，工作台内嵌 Native Chat、Agent 编排及内置终端通过主进程 Loopback Credential Broker 与工作台专属隔离运行时目录（含打包态空目录隔离）运行，**绝不擅自写入或覆盖用户外部 `~/.claude`、`~/.codex`、已有 `CODEX_HOME` 或官方登录**；「真 Key 永不出主进程」严格作用于该内嵌会话与无限画布。
-  2. **L2 外部 CLI 接管（显式动作 + 目标提示 + 原子备份 + UI 撤销）**：启动后只读探测外部目录；仅当用户主动点击「同时接入外部 CLI」并确认目标目录后，才复用 `0.2.27` `official-credential-service.ts` 原子建备份并写入外部配置（无论原目录有官方配置还是空目录），且面板契约与设置页必须暴露**「一键恢复原外部配置」**撤销入口（实现包括清除兼容别名在内的逐字节级还原）。
-  3. **L3 会话来源粘性**：工作台会话持久绑定创建时的凭据来源（`xm-managed` vs `official`），支持预置官方登录 + 自定义 `CODEX_HOME` 环境下星芒会话 A 与官方会话 B 并存、重启续聊各自沿用原来源不串线。
+  2. **L2 外部 CLI 接管（显式动作 + 目标提示 + 原子备份 + UI 撤销与防抹后改）**：启动后只读探测外部目录；仅当用户主动点击「同时接入外部 CLI」并确认目标目录后，才复用 `0.2.27` `official-credential-service.ts` 原子建备份并写入外部配置（无论原目录有官方配置还是空目录），且面板契约与设置页必须暴露**「一键恢复原外部配置」**撤销入口（实现包括清除兼容别名在内的逐字节级还原；若检测到用户主动接管后又自行修改过外部文件，撤销前必须提示文件已变动并由用户确认保留差异或覆盖，**严禁静默抹掉客户后改内容**）。
+  3. **L3 会话来源粘性（细粒度站点+账号绑定）**：工作台会话持久绑定创建时的具体凭据来源 **`(xm-managed, siteId, userId)` vs `official`**（非笼统 `"星芒"` 标签），支持预置官方登录 + 自定义 `CODEX_HOME` 环境下星芒会话 A 与官方会话 B 并存、重启续聊各自沿用原来源不串线。
 
 ### 5.2 Orca 侧 3 大接缝与 Claude Agent SDK 8 坑修复
 1. **L1 隔离运行与 L2 显式外部写锁统一**：内嵌路径与 L2 显式外部写入均合入星芒 I8/I9 原子写队列，严格禁掉 Orca 自身的 `ClaudeProfileRouter`（防未授权覆写 `CLAUDE_CONFIG_DIR`）与 Codex 独立托管目录抢权。
@@ -246,15 +246,15 @@
 1. **M-Auth**：强登录拦截；`xm`/`api` 双站登录/找回/记住密码/多号切换；切官方账号；未登录 Orca daemon 进程 = **0**。
 2. **M-Orca Debrand**：5 分钟抓包原厂域名请求 = **0**；与本机原版 Orca 共存 0 锁/配置冲突；全端无 Orca 展示词与链接。
 3. **M-Orca Workbench**：Worktree、PTY 终端、内嵌浏览器、Agent 编排、Diff/PR、Automations、模拟器、SSH 在 Win/Mac 全绿；保留 `#2561` 行为对照测试基线并验证“剥离 Claude Agent SDK 后其余工作台与画布可独立构建运行”。
-4. **M-CLI**：无 Node 洁净机按需安装（保留 npm SHA-512 对账）；L1 工作台默认隔离（含打包态空目录）/ L2 显式授权接入与 UI 一键恢复 / L3 双会话重启来源粘性全部实测过关；Grok/Claude/Codex 中转保护项与权限保留正交拆测并防跨进程钩子回流。
+4. **M-CLI**：无 Node 洁净机按需安装（保留 npm SHA-512 对账）；L1 工作台默认隔离（含打包态空目录 0 创建外部文件）/ L2 显式授权接入与 UI 一键恢复（含接管后用户手动改文件再撤销不静默抹掉改动）/ L3 双会话重启精确 `(siteId, userId)` 来源粘性全部实测过关；Grok/Claude/Codex 中转保护项与权限保留（按缺项/`true`/`false` 三态）与「允许自动修复托管钩子」正交拆测，经同进程与新进程重启两轮读回验证无钩子回流，并分别加面板与底层多工具子集回归约束。
 5. **M-MCP**：全量画布 MCP 握手 100%；子进程环境中无明文 `sk-`。
 6. **M-Canvas**：四视图切换；双站生图/改图/**单段视频生成与保存**（不含多段时间轴拼接）/电商双槽/本地 4x 放大；4 态余额确认与断网防重发、内存暂存不退出提示；`(siteId, userId)` 与 `(siteId, userId, sessionRevision)` 双断言（同号切页保留、跨站同 ID 防撞、异号清零与过期重登不重放积压审批）；非 C 盘迁移重装不丢图；`window.xingmang === undefined`。
-7. **M-Cloud**：签名通过即热更新，篡改 1 字节/旧时间戳 100% 退回随包兜底；断网零白屏；`service-status.json` `featuresOff` 补齐单调时间戳与 Ed25519 签名，通过“乱序不覆写、重启保留、新戳显式解除”3 组回归。
-8. **M-Control & Speech & Vault**：黑名单拦截 10/10；急停 `< 300ms`；360/火绒零连坐隔离；241 MB 模型断网续传成功；诊断包 0 密文泄露；`0.2.27` 历史保险箱在只读目录连续预览 2 次 0 改写，预置暂存图+双类在途视频跨升级进收件箱且回退不重领。
-9. **M-Upgrade & Rollback**：`0.2.27`/`0.2.28`（含加速残留代理）原地覆盖 1.0（含跳过过渡版直升路径）；`service-status` 分别验收 `rollout: {"version":"1.0.0","percent":0}` 停自动放量、`badVersions: ["1.0.0"]` 拒手动更新与自动退回 `0.2.28`；`0.2.28` 安装包手动覆写 `1.0.0` 双向无损；故意把 `xm` 产物混进 `api` 包被 CI 门禁明确拒绝。
+7. **M-Cloud**：签名通过即热更新，篡改 1 字节/旧时间戳 100% 退回随包兜底；断网零白屏；`service-status.json` 原样保留 `v1` `releaseGuardSignature` 兼容 `0.2.27`，新增 `switchesUpdatedAt`（同步写入本地开关缓存）与独立 `serviceSwitchesSignature`（`v2`），通过「乱序不覆写、重启保留、新戳显式解除」及「未改动 `0.2.27` 与 `1.0` 共读同份发布样例：`0.2.27` 照常采纳新增 `badVersions`，`1.0` 重启后拒绝晚到的旧开关」联合回归。
+8. **M-Control & Speech & Vault**：黑名单拦截 10/10；急停 `< 300ms`；360/火绒零连坐隔离；241 MB 模型断网续传成功；诊断包 0 密文泄露；`0.2.27` 历史保险箱在只读目录连续预览 2 次 0 改写，预置暂存图+双类在途视频跨升级进收件箱且模拟“成片落盘与完成标记提交之间中断”后回退 `0.2.28` 重登新增生成 POST=0、旧库 0 改写、每笔作品最多交付一次。
+9. **M-Upgrade & Rollback**：`0.2.27`/`0.2.28`（含加速残留代理）原地覆盖 1.0（含跳过过渡版直升路径）；`service-status` 分别验收 `rollout: {"version":"1.0.0","percent":0}` 停自动放量、`badVersions: ["1.0.0"]` 拒手动更新与自动退回 `0.2.28`；`0.2.28` 安装包手动覆写 `1.0.0` 双向无损；核验最终双包内服务选站、欢迎页客服、反馈二维码与更新源四项，且故意交换两站服务 JS 被门禁报错拒绝。
 
 ### 8.4 灰度防线与全量翻车应急 SOP
-- **前置修复硬门槛（`origin/main` 已证实漏洞）**：1.0 上线依赖 `service-status.json` 的 `featuresOff` 做 5 模块紧急熔断前，**必须先修复 `electron/updater.ts:1403-1406` 无时间戳检查即覆写 `serviceSwitchesPatch`（会被 CDN/直连节点乱序旧状态清空 `featuresOff`）的问题**，并将 `featuresOff` 等开关字段纳入 `service-status.ts:634-655` Ed25519 签名校验。
+- **前置修复硬门槛（`origin/main` 已证实漏洞 + `0.2.27` 验签兼容约束）**：1.0 上线依赖 `service-status.json` 的 `featuresOff` 做 5 模块紧急熔断前，**必须先修复 `electron/updater.ts:1403-1406` 无时间戳检查即覆写 `serviceSwitchesPatch`（会被 CDN/直连节点乱序旧状态清空 `featuresOff`）以及 `service-status.ts:578-584` 开关缓存缺时间戳的问题**；同时严禁改动既有 `service-status.ts:656-735` 的 `v1` `releaseGuardFields`/`releaseGuardSignature`（避免未改造 `0.2.27` 验签失败而连 `badVersions` 一起丢弃），改为**原样保留 `v1` 签名兼容 `0.2.27`，为 `serviceSwitches` 另设 `switchesUpdatedAt` 与独立 `serviceSwitchesSignature`（`v2`）**。
 - **L0（客户端自救）**：启动崩溃安全舱连续 2 次失败第 3 次自动进极简核心舱（保 CLI 可用 + 一键回退 `0.2.28`）。
 - **L1（1~5 分钟远程止血）**：`service-status.json` 按规范对象停放量 **`"rollout": {"version": "1.0.0", "percent": 0}`**（拒绝手动检查更新须同时写 **`"badVersions": ["1.0.0"]`**）+ `featuresOff` 按 5 模块单点熔断 + 原子恢复备份好的 `manifests/0.2.28/` 清单。
 - **L2（30 分钟客服兜底）**：官网下载页与客服话术卡即刻切换 `0.2.28` 经典版回退直链（本地数据双向兼容，回退后登录态、余额与旧画布完好无损）。
