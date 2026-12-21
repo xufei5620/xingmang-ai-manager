@@ -242,7 +242,7 @@ impl Desk {
             .filter(|session| !session.expired() && session.profile().account.realm() == a.realm)
         else {
             a.expire_personal(Failure::SessionLost.message(), w, cx);
-            self.sync_conversation(w, cx);
+            self.sync_after_account_switch(w, cx);
             return Ok(());
         };
         let owner = session.profile().account;

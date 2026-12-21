@@ -24,6 +24,7 @@ pub mod project_note;
 mod route_change;
 pub mod standing;
 pub mod standing_store;
+pub mod switch_sync;
 mod workbuddy;
 pub mod workspace_plan;
 

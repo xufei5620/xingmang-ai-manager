@@ -2,6 +2,15 @@ use super::*;
 
 impl Desk {
     fn viewport(&self, page: Page, width: f32, height: f32, cx: &Context<Self>) -> Stateful<Div> {
+        if page == Page::Create && self.story_panel.is_open() {
+            return self.story_page(width, height, cx);
+        }
+        if page == Page::Create && self.movie_panel.is_open() {
+            return self.movie_page(width, height, cx);
+        }
+        if page == Page::Create && self.image_panel.is_open() {
+            return self.images_page(width, height, cx);
+        }
         if page == Page::Create && self.chat.is_open() {
             return self.chat_page(width, height, cx);
         }
@@ -10,6 +19,7 @@ impl Desk {
         let p = Colors::new(self.light);
         let content = match page {
             Page::Home => self.home(available, height, cx),
+            Page::Create if self.assets.is_open() => self.assets_view(available, cx),
             Page::Create => self.create(available, cx),
             Page::History => self.records(available, cx),
             Page::Remote => self.remote_page(available, cx),

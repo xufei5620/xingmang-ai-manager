@@ -81,6 +81,9 @@ enum Pending {
 pub struct LoginFlow {
     package: Package,
     storage: Storage,
+    // A fresh login may return the very same AccountId. A staged switch
+    // must not replace that newer session or a newly imported history.
+    pub(crate) revision: Ticket,
     active: Option<AccountId>,
     saved: Vec<AccountId>,
     hints: VecDeque<(Alias, AccountId)>,
@@ -92,6 +95,7 @@ impl LoginFlow {
         Self {
             package,
             storage,
+            revision: Ticket::next(),
             active: None,
             saved: Vec::new(),
             hints: VecDeque::new(),
@@ -107,6 +111,31 @@ impl LoginFlow {
         self.storage == Storage::Protected
     }
 
+    /// Copy only settled metadata. In particular, a live challenge or
+    /// outstanding request must never be duplicated into a switch.
+    pub(crate) fn candidate(&self, realm: Realm) -> Result<Self, Failure> {
+        self.package.require(realm)?;
+        if !matches!(self.pending, Pending::Idle) {
+            return Err(Failure::Busy);
+        }
+        Ok(Self {
+            package: self.package,
+            storage: self.storage,
+            revision: self.revision,
+            active: self.active,
+            saved: self.saved.clone(),
+            hints: self.hints.clone(),
+            pending: Pending::Idle,
+        })
+    }
+
+    /// Match the original vault: forgetting a session retains the separate,
+    /// non-secret preference for which site to use on the next login.
+    pub(crate) fn forget_saved(&mut self, target: AccountId) {
+        self.saved.retain(|&id| id != target);
+        self.revision = Ticket::next();
+    }
+
     /// Import metadata without activating, modifying or discarding a
     /// different package's records.
     pub fn add_saved(&mut self, account: AccountId) -> Result<(), Failure> {
@@ -115,6 +144,7 @@ impl LoginFlow {
                 return Err(Failure::AccountsFull);
             }
             self.saved.push(account);
+            self.revision = Ticket::next();
         }
         Ok(())
     }
@@ -128,6 +158,7 @@ impl LoginFlow {
 
     /// Use only when loading a prior successful binding.
     pub fn load_binding(&mut self, alias: Alias, owner: AccountId) {
+        self.revision = Ticket::next();
         self.hints.retain(|(key, _)| *key != alias);
         self.hints.push_front((alias, owner));
         self.hints.truncate(MAX_HINTS);
@@ -195,6 +226,7 @@ impl LoginFlow {
             return Ok(self.submit(attempt));
         }
         let ticket = Ticket::next();
+        self.revision = ticket;
         self.pending = Pending::Consent(ticket, attempt);
         Ok(LoginAction::AskConsent(ticket))
     }
@@ -231,6 +263,7 @@ impl LoginFlow {
 
     fn submit(&mut self, attempt: Attempt) -> LoginAction {
         let ticket = Ticket::next();
+        self.revision = ticket;
         self.pending = Pending::Password(ticket, attempt);
         LoginAction::SubmitLogin(ticket, attempt.realm)
     }
@@ -347,6 +380,7 @@ impl LoginFlow {
 
     fn check_session(&mut self, account: AccountId, attempt: Option<Attempt>) -> LoginAction {
         let ticket = Ticket::next();
+        self.revision = ticket;
         self.pending = Pending::Session(ticket, account, attempt);
         LoginAction::CheckSession(ticket, account)
     }
@@ -391,6 +425,7 @@ impl LoginFlow {
 
     pub fn sign_out(&mut self) {
         self.cancel();
+        self.revision = Ticket::next();
         self.active = None;
     }
 }

@@ -2,19 +2,23 @@
 //! Start from the same tool directory as the installation preview. This
 //! transport cannot read files or submit requests to a configured host.
 use super::{Action, Failure, Op, Operation, Realm};
-use crate::{Bearer, sample::tool_reply};
+use crate::{
+    Bearer,
+    sample::{key_prefix, key_start, tool_reply_for},
+};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 
 pub(super) type Practice = Arc<Mutex<Option<PracticeRows>>>;
 
 pub(super) struct PracticeRows {
+    owner: crate::AccountId,
     items: Vec<Value>,
     next: u64,
 }
 
-fn entries(realm: Realm) -> Result<Vec<Value>, Failure> {
-    let seed = tool_reply(realm, Op::Page(1))?;
+fn entries(realm: Realm, owner: u64) -> Result<Vec<Value>, Failure> {
+    let seed = tool_reply_for(realm, owner, Op::Page(1))?;
     let mut data: Value = serde_json::from_str(&seed).map_err(|_| Failure::Offline)?;
     let mut entries = data["data"]["items"]
         .take()
@@ -34,9 +38,14 @@ fn entries(realm: Realm) -> Result<Vec<Value>, Failure> {
     }
     // A stopped, non-tool record lets the user exercise the enable flow.
     let mut spare = entries.first().cloned().ok_or(Failure::Offline)?;
-    spare["id"] = json!(104);
-    spare["name"] = json!("演示项目");
-    spare["key"] = json!("****0104");
+    let extra = key_start(owner)? + 4;
+    spare["id"] = json!(extra);
+    spare["name"] = json!(if owner == 71 {
+        "演示项目"
+    } else {
+        "山谷项目"
+    });
+    spare["key"] = json!(format!("****{extra:04}"));
     spare["status"] = if realm == Realm::Legacy {
         json!("inactive")
     } else {
@@ -48,20 +57,30 @@ fn entries(realm: Realm) -> Result<Vec<Value>, Failure> {
 
 pub(crate) fn sample(auth: &Bearer, op: Operation) -> Result<String, Failure> {
     let realm = auth.account.realm();
-    if auth.account != op.account || auth.account.user_id() != 71 {
+    let user_id = auth.account.user_id();
+    let first = key_start(user_id)?;
+    if auth.account != op.account {
         return Err(Failure::Stale);
     }
     if matches!(op.action, Action::Common(Op::Groups)) {
-        return tool_reply(realm, Op::Groups);
+        return tool_reply_for(realm, user_id, Op::Groups);
     }
     let mut store = op.practice.lock().map_err(|_| Failure::Busy)?;
     if store.is_none() {
         *store = Some(PracticeRows {
-            items: entries(realm)?,
-            next: 105,
+            owner: auth.account,
+            items: entries(realm, user_id)?,
+            next: first + 5,
         });
     }
-    let PracticeRows { items: rows, next } = store.as_mut().ok_or(Failure::Offline)?;
+    let PracticeRows {
+        owner,
+        items: rows,
+        next,
+    } = store.as_mut().ok_or(Failure::Offline)?;
+    if *owner != auth.account {
+        return Err(Failure::Stale);
+    }
     let old = realm == Realm::Legacy;
     let data = match op.action {
         Action::List(number, size) => {
@@ -94,7 +113,7 @@ pub(crate) fn sample(auth: &Bearer, op: Operation) -> Result<String, Failure> {
                 .find(|r| r["id"] == id)
                 .cloned()
                 .ok_or(Failure::Offline)?;
-            let suffix = if id < 105 {
+            let suffix = if id < first + 5 {
                 id.to_string()
             } else {
                 let role = if old {
@@ -111,15 +130,12 @@ pub(crate) fn sample(auth: &Bearer, op: Operation) -> Result<String, Failure> {
                         xingmang_cli_config::groups::managed_cli_profile(tool, realm)
                             .is_some_and(|p| p.group == row["group"])
                     })
-                    .map(|n| 100 + n as u64)
+                    .map(|n| first + n as u64)
                 }
                 .ok_or(Failure::InvalidIdentifier)?;
                 format!("{role}-{id}")
             };
-            row["key"] = json!(format!(
-                "sample-{}-local-{suffix}",
-                if old { "old" } else { "xm" }
-            ));
+            row["key"] = json!(format!("{}{suffix}", key_prefix(realm, user_id)?));
             row
         }
         Action::Read(id) => rows
@@ -133,7 +149,7 @@ pub(crate) fn sample(auth: &Bearer, op: Operation) -> Result<String, Failure> {
             let id = *next;
             *next += 1;
             row["id"] = json!(id);
-            row["user_id"] = json!(71);
+            row["user_id"] = json!(user_id);
             row["key"] = json!(format!("****{:04}", id % 10_000));
             if old {
                 row["status"] = json!("active");

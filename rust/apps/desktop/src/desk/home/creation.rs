@@ -27,28 +27,68 @@ impl HomeStyle {
 impl Desk {
     pub(in crate::desk) fn create(&self, width: f32, cx: &Context<Self>) -> Div {
         let theme = HomeStyle(self.light);
-        // Keep the conversation and local canvas choices available together.
+        #[derive(Clone, Copy)]
+        enum EntryAction {
+            Go(Target),
+            Chat,
+            Images,
+            Movie,
+            Story,
+            Library,
+        }
         let start = [
             (
                 ElementId::from("create-blank"),
                 I::FilePlus,
                 "新建画布",
                 "从空白画布开始",
-                Some(Target::New),
+                EntryAction::Go(Target::New),
             ),
             (
                 ElementId::from(("create-entry", 0usize)),
                 I::FolderOpen,
                 "打开画布",
                 "选择 .xmcanvas 文件",
-                Some(Target::Open),
+                EntryAction::Go(Target::Open),
             ),
             (
                 ElementId::from("create-chat"),
                 I::MessagesSquare,
                 "AI 对话",
                 "发消息或继续对话",
-                None,
+                EntryAction::Chat,
+            ),
+        ];
+        let media = [
+            (
+                ElementId::from("create-images"),
+                I::WandSparkles,
+                "生成图片",
+                "描述想法，或上传参考图",
+                EntryAction::Images,
+            ),
+            (
+                ElementId::from("create-movie"),
+                I::Clapperboard,
+                "生成视频",
+                "用文字或图片生成短片",
+                EntryAction::Movie,
+            ),
+        ];
+        let projects = [
+            (
+                ElementId::from("create-story"),
+                I::Clapperboard,
+                "分镜工作台",
+                "编排镜头，分段生成视频",
+                EntryAction::Story,
+            ),
+            (
+                ElementId::from("create-assets"),
+                I::FolderOpen,
+                "素材库",
+                "查找图片，整理标签和收藏",
+                EntryAction::Library,
             ),
         ];
         let advanced = [
@@ -78,39 +118,50 @@ impl Desk {
             ),
         ];
         let modes_width = width.min(740.);
-        let modes = if modes_width < 620. {
-            stack()
-        } else {
-            div().flex()
+        let quick_row = |cards: &[(ElementId, I, &'static str, &'static str, EntryAction)]| {
+            let modes = if modes_width < 620. {
+                stack()
+            } else {
+                div().flex()
+            };
+            modes
+                .w(px(modes_width))
+                .gap(px(10.))
+                .children(
+                    cards
+                        .iter()
+                        .cloned()
+                        .map(|(id, icon, title, body, action)| {
+                            let entry = bare_action(
+                                id,
+                                move |s, w, c| match action {
+                                    EntryAction::Go(target) => s.run(target, w, c),
+                                    EntryAction::Chat => s.open_chat(w, c),
+                                    EntryAction::Images => s.open_images(w, c),
+                                    EntryAction::Movie => s.open_movie(w, c),
+                                    EntryAction::Story => s.open_story(w, c),
+                                    EntryAction::Library => s.open_assets(w, c),
+                                },
+                                cx,
+                            );
+                            theme
+                                .creation_card(entry)
+                                .aria_label(title)
+                                .when(modes_width >= 620., |v| v.flex_1())
+                                .px(px(14.))
+                                .py(px(12.))
+                                .gap(px(10.))
+                                .child(theme.entry_icon(icon, 34.))
+                                .child(
+                                    stack()
+                                        .gap(px(2.))
+                                        .min_w_0()
+                                        .child(theme.title(title, 14.))
+                                        .child(theme.note(body)),
+                                )
+                        }),
+                )
         };
-        let modes = modes
-            .w(px(modes_width))
-            .gap(px(10.))
-            .children(start.into_iter().map(|(id, icon, title, body, target)| {
-                let entry = bare_action(
-                    id,
-                    move |s, w, c| match target {
-                        Some(target) => s.run(target, w, c),
-                        None => s.open_chat(w, c),
-                    },
-                    cx,
-                );
-                theme
-                    .creation_card(entry)
-                    .aria_label(title)
-                    .when(modes_width >= 620., |v| v.flex_1())
-                    .px(px(14.))
-                    .py(px(12.))
-                    .gap(px(10.))
-                    .child(theme.entry_icon(icon, 34.))
-                    .child(
-                        stack()
-                            .gap(px(2.))
-                            .min_w_0()
-                            .child(theme.title(title, 14.))
-                            .child(theme.note(body)),
-                    )
-            }));
         let cards_width = width.min(740.);
         let compact = cards_width < 620.;
         let cards = if compact { stack() } else { div().flex() };
@@ -166,11 +217,17 @@ impl Desk {
                     .child(theme.title("今天想创作什么？", 18.).mt(px(4.)))
                     .child(
                         theme
-                            .note("在这里对话，或在独立窗口中编辑无限画布。")
+                            .note("从对话、图片或画布开始创作。")
                             .text_size(px(13.)),
                     ),
             )
-            .child(modes)
+            .child(
+                stack()
+                    .gap(px(10.))
+                    .child(quick_row(&start))
+                    .child(quick_row(&media))
+                    .child(quick_row(&projects)),
+            )
             .child(
                 stack()
                     .items_center()

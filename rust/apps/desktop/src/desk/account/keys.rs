@@ -372,7 +372,7 @@ impl Desk {
         a.flow.sign_out();
         a.reset_form(Screen::Login, w, cx);
         a.notice = Some(Failure::SessionLost.message());
-        self.sync_conversation(w, cx);
+        self.sync_after_account_switch(w, cx);
         cx.notify();
     }
 }

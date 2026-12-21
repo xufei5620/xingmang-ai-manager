@@ -133,10 +133,15 @@ impl Exchange for Script {
                 panic!("tool requests require an explicit install or configuration")
             }
             Call::Report(..) => panic!("a dashboard request must be explicitly initiated"),
+            Call::Pricing(_) => panic!("prices require an explicit directory request"),
             Call::GroupModels(..) => panic!("chat models require an explicit chat action"),
             Call::Keys(..) => panic!("key management requires an explicit user action"),
+            Call::Topup(..) | Call::Plans(..) | Call::Orders(..) => {
+                panic!("commerce requires an explicit user action")
+            }
             Call::Personal(..) => panic!("personal changes require an explicit user action"),
             Call::Recovery(_) => panic!("recovery must be explicitly initiated"),
+            Call::Generation(..) => panic!("task queries require the account task screen"),
             Call::Status => {
                 assert_eq!(path, "/api/status");
                 Status

@@ -126,7 +126,7 @@ impl Desk {
         if let Err(e) = self.apply_completion(result, w, cx) {
             self.account.notice = Some(e.message());
         }
-        self.sync_conversation(w, cx);
+        self.sync_after_account_switch(w, cx);
         self.scrolls[Page::Account as usize].scroll_to_item(0);
         cx.notify();
     }
@@ -296,7 +296,7 @@ impl Desk {
                 }
                 a.session = Some(session);
                 result?;
-                a.billing = billing::Billing::default();
+                a.reset_usage();
                 a.notice = Some(if a.online {
                     "账号资料已更新。"
                 } else {
@@ -384,7 +384,7 @@ impl Panel {
                                 .is_some_and(|(watch, _)| watch.current().is_none())
                             {
                                 a.identity = None;
-                                desk.sync_conversation(w, c);
+                                desk.sync_after_account_switch(w, c);
                                 c.notify();
                             }
                             return Some(Duration::from_secs(1));
@@ -397,7 +397,7 @@ impl Panel {
                         a.flow.sign_out();
                         a.reset_form(Screen::Login, w, c);
                         a.notice = Some(Failure::SessionLost.message());
-                        desk.sync_conversation(w, c);
+                        desk.sync_after_account_switch(w, c);
                         c.notify();
                         None
                     });
@@ -428,6 +428,7 @@ mod tests {
                 Screen::Billing,
                 Screen::Keys,
                 Screen::Personal,
+                Screen::Switcher,
                 Screen::Recovery,
             ] {
                 assert!(!job.reads_profile_document(page, origin));

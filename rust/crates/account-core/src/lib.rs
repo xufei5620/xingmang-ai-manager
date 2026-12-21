@@ -9,6 +9,8 @@ mod input;
 mod login;
 mod mail;
 mod registration;
+pub mod switching;
+pub mod video;
 
 pub use codes::*;
 pub use failure::*;

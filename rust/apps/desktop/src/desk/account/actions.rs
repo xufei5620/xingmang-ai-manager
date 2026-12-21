@@ -47,14 +47,23 @@ impl Desk {
                 cmd,
                 Do::Logout
                     | Do::Refresh
+                    | Do::Wallet
                     | Do::Billing(billing::Action::Open)
                     | Do::Keys(keys::Action::Open)
                     | Do::Personal(personal::Action::Open | personal::Action::Security)
+                    | Do::Switch(switcher::Action::Open)
                     | Do::Legal(_)
             ),
-            Screen::Billing => matches!(cmd, Do::Billing(_) | Do::CopyRequest | Do::Logout),
+            Screen::Wallet => a.wallet_allows(cmd),
+            Screen::Billing => match cmd {
+                Do::Billing(_) | Do::Logout => true,
+                Do::Prices(_) | Do::Tasks(_) => a.realm == Realm::Xingmang,
+                Do::CopyRequest => !a.prices.active() && !a.tasks.active(),
+                _ => false,
+            },
             Screen::Keys => matches!(cmd, Do::Keys(_) | Do::Logout),
             Screen::Personal => matches!(cmd, Do::Personal(_)),
+            Screen::Switcher => matches!(cmd, Do::Switch(_)),
         };
         if !allowed
             || (self.account.billing.loading()
@@ -70,6 +79,9 @@ impl Desk {
         }
         if !matches!(cmd, Do::Agree | Do::Backup)
             && !matches!(cmd, Do::Keys(action) if action.keep_scroll())
+            && !matches!(cmd, Do::Plans(action) if action.keep_scroll())
+            && !matches!(cmd, Do::Topup(action) if action.keep_scroll())
+            && !matches!(cmd, Do::Switch(switcher::Action::Toggle(..)))
         {
             self.scrolls[Page::Account as usize].scroll_to_item(0);
         }
@@ -228,8 +240,26 @@ impl Desk {
                 self.run_account(Job::Refresh(session), w, cx);
             }
             Do::Billing(act) => self.billing_action(act, w, cx)?,
+            Do::Prices(act) => self.prices_action(act, w, cx)?,
+            Do::Tasks(act) => self.tasks_action(act, w, cx)?,
+            Do::Wallet => self.open_wallet(w, cx)?,
+            Do::WalletBack => self.wallet_back(w, cx),
+            Do::Topup(action) => {
+                self.switch_wallet_tab(WalletTab::Topup);
+                self.topup_action(action, w, cx)?;
+            }
+            Do::Plans(action) => {
+                self.switch_wallet_tab(WalletTab::Plans);
+                self.plans_action(action, w, cx)?;
+            }
+            Do::Orders(action) => {
+                self.switch_wallet_tab(WalletTab::Orders);
+                self.orders_action(action, w, cx)?;
+            }
+            Do::Checkout(action) => self.checkout_action(action, w, cx)?,
             Do::Keys(action) => self.keys_action(action, w, cx)?,
             Do::Personal(action) => self.personal_action(action, w, cx)?,
+            Do::Switch(action) => self.switch_do(action, w, cx)?,
             Do::CopyRequest => self.copy_request(cx),
             Do::Logout => self.start_logout(w, cx),
         }
@@ -300,10 +330,11 @@ impl Desk {
         if let Some(session) = self.account.session.take() {
             self.account.keys.exit();
             self.account.identity = None;
-            self.account.billing = billing::Billing::default();
+            self.account.reset_usage();
+            self.account.reset_wallet();
             self.account.page = Screen::Profile;
             self.account.flow.sign_out();
-            self.sync_conversation(w, cx);
+            self.sync_after_account_switch(w, cx);
             self.run_account(Job::Logout(session), w, cx);
         }
     }

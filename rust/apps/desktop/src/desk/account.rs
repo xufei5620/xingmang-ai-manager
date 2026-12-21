@@ -16,17 +16,26 @@ use zeroize::Zeroizing;
 mod actions;
 mod billing;
 pub(super) use billing::{Action as BillingAction, wallet};
+pub(in crate::desk) mod checkout;
 mod document;
 mod jobs;
 mod keys;
 pub(super) use keys::Action as KeysAction;
+pub(in crate::desk) mod orders;
 mod personal;
+pub(in crate::desk) mod plans;
+pub(in crate::desk) mod prices;
 #[cfg(feature = "ui-tests")]
 pub(super) mod probe;
 mod receipt;
 pub(in crate::desk) mod recovery;
+pub(in crate::desk) mod switcher;
+pub(in crate::desk) mod tasks;
+pub(in crate::desk) mod topup;
 mod view;
+mod wallet;
 use jobs::Job;
+use wallet::WalletTab;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Screen {
@@ -35,7 +44,9 @@ pub(super) enum Screen {
     Recovery,
     Factor,
     Profile,
+    Wallet,
     Personal,
+    Switcher,
     Billing,
     Keys,
     Legal(Legal),
@@ -49,6 +60,7 @@ pub(super) enum Do {
     OpenRegister,
     Recovery(recovery::Action),
     Personal(personal::Action),
+    Switch(switcher::Action),
     SendCode,
     ReloadPolicy,
     Agree,
@@ -63,6 +75,14 @@ pub(super) enum Do {
     Refresh,
     RetryDoc,
     Billing(billing::Action),
+    Prices(prices::Action),
+    Tasks(tasks::Action),
+    Wallet,
+    WalletBack,
+    Topup(topup::Action),
+    Plans(plans::Action),
+    Orders(orders::Action),
+    Checkout(checkout::Action),
     Keys(keys::Action),
     CopyRequest,
 }
@@ -178,6 +198,7 @@ pub(super) struct Panel {
     fields: Fields,
     recovery: recovery::State,
     personal: personal::State,
+    switcher: switcher::State,
     pub(super) agreed: bool,
     pub(super) ask: bool,
     consent: Option<Ticket>,
@@ -203,6 +224,13 @@ pub(super) struct Panel {
     generation: u64,
     profile_stamp: Arc<()>,
     billing: billing::Billing,
+    prices: prices::State,
+    tasks: tasks::State,
+    wallet_tab: WalletTab,
+    topup: topup::State,
+    plans: plans::State,
+    orders: orders::State,
+    checkout: checkout::State,
     keys: keys::State,
 }
 
@@ -232,6 +260,7 @@ impl Panel {
             fields: Fields::new(w, cx),
             recovery: recovery::State::new(w, cx),
             personal: personal::State::default(),
+            switcher: switcher::State::default(),
             page: Screen::Login,
             previous: Screen::Login,
             agreed: false,
@@ -257,6 +286,13 @@ impl Panel {
             generation: 0,
             profile_stamp: Arc::new(()),
             billing: billing::Billing::default(),
+            prices: Default::default(),
+            tasks: Default::default(),
+            wallet_tab: Default::default(),
+            topup: Default::default(),
+            plans: Default::default(),
+            orders: Default::default(),
+            checkout: Default::default(),
             keys: keys::State::default(),
         }
     }
@@ -273,6 +309,9 @@ impl Panel {
     }
     pub(super) fn composing(&self, cx: &App) -> bool {
         self.billing.composing(cx)
+            || self.prices.composing(cx)
+            || self.tasks.composing(cx)
+            || (self.page == Screen::Wallet && self.wallet_composing(cx))
             || self.keys.composing(cx)
             || self.personal.composing(cx)
             || (self.page == Screen::Recovery && self.recovery.composing(cx))
@@ -285,6 +324,9 @@ impl Panel {
     }
     pub(super) fn editing(&self, w: &Window, cx: &App) -> bool {
         self.billing.editing(w, cx)
+            || self.prices.editing(w, cx)
+            || self.tasks.editing(w, cx)
+            || (self.page == Screen::Wallet && self.wallet_editing(w, cx))
             || self.keys.editing(w, cx)
             || self.personal.editing(w, cx)
             || (self.page == Screen::Recovery && self.recovery.editing(w, cx))
@@ -405,19 +447,32 @@ impl Panel {
         }
     }
 
+    fn reset_usage(&mut self) {
+        self.billing = billing::Billing::default();
+        self.prices = Default::default();
+        self.tasks = Default::default();
+    }
+
     fn reset_form(&mut self, page: Screen, w: &mut Window, cx: &mut Context<Desk>) {
         // New input entities also discard their undo buffers. A set_value("")
         // alone must not leave a previous user's secret recoverable via Undo.
         self.fields = Fields::new(w, cx);
         self.recovery = recovery::State::new(w, cx);
         self.personal.exit();
+        if page == Screen::Login {
+            self.switcher = switcher::State::default();
+            self.flow = LoginFlow::new(Package::Bound(self.realm), Storage::SessionOnly);
+        } else {
+            self.switcher.dismiss();
+        }
         self.mail.restart_recovery();
         self.page = page;
         self.generation = self.generation.wrapping_add(1);
         self.profile_stamp = Arc::new(());
         self.expiry_timer = None;
         self.identity = None;
-        self.billing = billing::Billing::default();
+        self.reset_usage();
+        self.reset_wallet();
         self.keys = keys::State::default();
         self.step = None;
         self.backup = false;
@@ -481,6 +536,7 @@ impl Desk {
         }
         match self.account.page {
             Screen::Legal(_) => self.account.close_document(true, w, cx),
+            Screen::Switcher => self.close_switcher(),
             Screen::Personal => {
                 self.account.personal.exit();
                 self.account.page = Screen::Profile;
@@ -493,9 +549,12 @@ impl Desk {
             }
             Screen::Billing => {
                 self.account.billing.exit();
+                self.account.prices.exit();
+                self.account.tasks.exit();
                 self.account.page = Screen::Profile;
                 self.account.notice = None;
             }
+            Screen::Wallet => self.leave_wallet(w, cx),
             Screen::Profile => {}
             _ => self.account.reset_form(Screen::Login, w, cx),
         }
@@ -505,9 +564,18 @@ impl Desk {
     pub(super) fn account_back(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
         let do_it = match self.account.page {
             Screen::Legal(_) => Do::Return,
+            Screen::Wallet => self
+                .account
+                .checkout
+                .close_action()
+                .map_or(Do::WalletBack, Do::Checkout),
+            Screen::Billing if self.account.prices.groups_open => {
+                Do::Prices(prices::Action::Groups)
+            }
             Screen::Billing => Do::Billing(billing::Action::Back),
             Screen::Keys => Do::Keys(keys::Action::Back),
             Screen::Personal => Do::Personal(personal::Action::Back),
+            Screen::Switcher => Do::Switch(switcher::Action::Back),
             Screen::Recovery => Do::Recovery(recovery::Action::Back),
             _ if self.account.ask => Do::Decline,
             Screen::Register | Screen::Factor => Do::OpenLogin,

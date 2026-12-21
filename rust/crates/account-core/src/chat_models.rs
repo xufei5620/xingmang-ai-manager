@@ -12,6 +12,7 @@ mod protocol;
 
 use crate::{AccountId, Failure, Ticket};
 pub use catalog::{BillingChange, Blocked, Catalog, MenuItem, Section, Selection, Target};
+pub use protocol::{ImageFamily, image_family};
 use protocol::{Model, identifier};
 use std::collections::{HashMap, HashSet};
 
@@ -24,8 +25,9 @@ pub enum Mode {
     Video,
 }
 
-/// Classify a visible model using the same rules as the account menu.
-/// A matching name alone never authorizes a request for a group.
+/// Classify a visible model using the account menu's rules. Use
+/// [`image_family`] to choose its image transport. Neither lookup authorizes
+/// a request without the selected account's current group membership.
 pub fn model_mode(id: &str) -> Option<Mode> {
     let id = protocol::identifier(id)?;
     protocol::classify(id, &id.to_ascii_lowercase())

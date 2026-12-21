@@ -164,12 +164,12 @@ impl Desk {
     fn open_top_up(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.visit(Page::Account, w, cx);
         if self.nav.page() == Page::Account {
-            self.notice = Some(if self.account.profile().is_some() {
-                "预览版暂不支持付款，可在「用量账单」查看账户明细。"
+            if self.account.profile().is_some() {
+                self.account_do(account::Do::Wallet, w, cx);
             } else {
-                "请先登录查看账户余额。预览版不会发起付款。"
-            });
-            cx.notify();
+                self.notice = Some("请先登录查看账户余额。预览版不会发起付款。");
+                cx.notify();
+            }
         }
     }
 }

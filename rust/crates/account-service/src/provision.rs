@@ -44,9 +44,25 @@ pub(crate) struct AccountWork(
     auto_apply::Ownership,
     pub(crate) crate::keys::State,
     pub(crate) crate::chat::State,
+    pub(crate) crate::pricing::State,
+    crate::topup::State,
+    #[cfg(any(test, feature = "sample"))] crate::orders::State,
 );
 
 impl AccountWork {
+    pub(crate) fn topup(&self) -> &crate::topup::State {
+        &self.5
+    }
+
+    #[cfg(any(test, feature = "sample"))]
+    pub(crate) fn orders(&self) -> &crate::orders::State {
+        &self.6
+    }
+
+    pub(crate) fn ownership(&self) -> &auto_apply::Ownership {
+        &self.1
+    }
+
     // Hold the same lock as automatic provisioning while changing a key.
     // A busy worker is never a reason to retry a paid-account write.
     pub(crate) fn key_write(&self) -> std::result::Result<KeyWrite<'_>, Failure> {
@@ -271,7 +287,7 @@ impl Installation {
                     start: Instant::now(),
                 };
                 attempt
-                    .material(root, expected)
+                    .material(root, expected, None, &current)
                     .inspect(|m| selected.set(m.key_id))
                     .map_err(|e| {
                         problem = Some(e);
@@ -288,6 +304,39 @@ impl Installation {
             problem = Some(e);
         }
         LinkResult { outcome, problem }
+    }
+
+    /// Only the account-switch host receives this transient material. The
+    /// old login is never used to authorize the new account's requests.
+    pub(crate) fn switch_material(
+        &self,
+        root: &Path,
+        scope: xingmang_cli_config::post_install::Scope,
+        tool: Tool,
+        preferred: Option<&str>,
+        stop: &AtomicBool,
+        current: impl Fn() -> bool,
+    ) -> Result<Material> {
+        if self.account() != scope.account
+            || !xingmang_cli_config::TOOLS.contains(&tool)
+            || !current()
+        {
+            return Err(Failure::Stale.into());
+        }
+        let expected = xingmang_cli_config::managed::replacement::get(root, scope.account, tool)
+            .map_err(|_| Problem::Replacement)?;
+        Attempt {
+            permit: self,
+            scope: ManagedSession {
+                account: scope.account,
+                revision: scope.generation,
+            },
+            tool,
+            line: self.line(),
+            stop,
+            start: Instant::now(),
+        }
+        .material(root, expected, preferred, &current)
     }
 }
 
@@ -516,21 +565,33 @@ impl Attempt<'_> {
         }
         Ok(())
     }
-    fn material(&self, root: &Path, expected: Option<Replacement>) -> Result<Material> {
-        self.check()?;
+    fn material(
+        &self,
+        root: &Path,
+        expected: Option<Replacement>,
+        preferred: Option<&str>,
+        current: &dyn Fn() -> bool,
+    ) -> Result<Material> {
+        let check = || -> Result<()> {
+            self.check()?;
+            current().then_some(()).ok_or(Failure::Stale.into())
+        };
+        check()?;
         let mut ledger = self
             .permit
             .provisioning
             .0
             .lock()
             .map_err(|_| Failure::Busy)?;
-        self.check()?;
+        check()?;
         let auth = self.permit.authorized()?;
         let profile = self.client().get_profile(&auth)?;
         if profile.account != self.account() {
             return Err(Failure::Stale.into());
         }
+        check()?;
         let mut inv = self.list()?;
+        check()?;
         let mut decision =
             match self.replacing(root, &mut inv, &profile.name, &mut ledger, expected)? {
                 Some(decision) => decision,
@@ -538,6 +599,7 @@ impl Attempt<'_> {
             };
         if matches!(decision, ManagedDecision::Create(_)) {
             inv = self.list()?;
+            check()?;
             decision = self.select(&inv, &profile.name, &mut ledger)?;
         }
         let ManagedDecision::Ready { id, group, .. } = decision else {
@@ -548,11 +610,13 @@ impl Attempt<'_> {
             .iter()
             .find(|r| r.id == id && r.group == group)
             .ok_or(ManagedError::Incomplete)?;
+        check()?;
         if !self.permit.provisioning.key_current(id) {
             return Err(Failure::Stale.into());
         }
         let raw = self.op(Op::Detail(id))?;
         let key = protocol::credential(&inv.groups, row, &raw, now() / 1000)?;
+        check()?;
         // Never use a login bearer as a model credential, even if repeated
         // by a malformed key-detail response with or without the sk- prefix.
         let raw_key = key.strip_prefix("sk-").unwrap_or(&key);
@@ -577,13 +641,21 @@ impl Attempt<'_> {
             (menu.first().cloned(), menu)
         } else {
             let choices = ModelChoices::parse(self.tool, &body).map_err(|_| Problem::Models)?;
-            (choices.recommended().map(str::to_owned), Vec::new())
+            let chosen = preferred
+                .and_then(|wanted| {
+                    choices
+                        .interactive_ids()
+                        .into_iter()
+                        .find(|id| id == wanted)
+                })
+                .or_else(|| choices.recommended().map(str::to_owned));
+            (chosen, Vec::new())
         };
         let model = model.ok_or(Problem::Models)?;
         if model.contains(&*key) || menu.iter().any(|m| m.contains(&*key)) {
             return Err(Problem::Models);
         }
-        self.check()?;
+        check()?;
         if !self.permit.provisioning.key_current(id) {
             return Err(Failure::Stale.into());
         }

@@ -5,8 +5,10 @@
 mod container;
 mod edit;
 pub use edit::{CropRect, GridSplit, MAX_EDIT_EDGE};
+pub mod soundtrack;
 #[cfg(test)]
 mod tests;
+pub mod timeline;
 mod transform;
 
 pub use transform::Transform;

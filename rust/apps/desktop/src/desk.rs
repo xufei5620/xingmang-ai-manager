@@ -1,5 +1,6 @@
 //! Native desktop front door. No implicit disk scan and no session restoration.
 mod account;
+mod assets;
 mod backups;
 mod branding;
 mod chat;
@@ -7,10 +8,13 @@ mod conversation;
 mod extensions;
 mod help;
 mod home_values;
+mod images;
 mod local_state;
+mod movie;
 mod remote;
 mod settings;
 mod shell;
+mod storyboard;
 mod welcome;
 use shell::{Entry, HomeAction, WelcomeAction, home_click, welcome_click};
 #[cfg(feature = "ui-tests")]
@@ -40,6 +44,7 @@ use gpui_component::{
 use gpui_kit::assets::IconName as I;
 use nav::{Navigation, Page, Target};
 use std::sync::Arc;
+use xingmang_canvas_ui::preview_image;
 use xingmang_tool_planner::{self as planner, Detection, Evidence, RUNTIMES, TOOLS, Tool};
 
 const MINT: u32 = 0x82ceb4;
@@ -66,6 +71,13 @@ pub(crate) struct Desk {
     account: account::Panel,
     chat: chat::Chat,
     conversation: conversation::Session,
+    image_panel: images::Panel,
+    images: images::Session,
+    movie_panel: movie::Panel,
+    movie: movie::Session,
+    story_panel: storyboard::Panel,
+    storyboard: storyboard::Session,
+    assets: assets::Assets,
     guide: guide::Guide,
     command: palette::CommandBox,
     manager: tools::Manager,
@@ -176,7 +188,16 @@ impl Desk {
                     c.notify();
                     return false;
                 }
-                s.conversation_close(window, c) && s.account_close(window, c)
+                if s.assets.writing() {
+                    s.notice = Some("素材正在保存，请稍后再关闭工作台。");
+                    c.notify();
+                    return false;
+                }
+                s.story_close(window, c)
+                    && s.movie_close(window, c)
+                    && s.images_close(window, c)
+                    && s.conversation_close(window, c)
+                    && s.account_close(window, c)
             })
             .unwrap_or(true)
         });
@@ -216,6 +237,13 @@ impl Desk {
             history,
             chat: chat::Chat::new(w, cx),
             conversation: Default::default(),
+            images: Default::default(),
+            image_panel: images::Panel::new(w, cx),
+            movie: Default::default(),
+            movie_panel: movie::Panel::new(w, cx),
+            story_panel: storyboard::Panel::new(w, cx),
+            storyboard: Default::default(),
+            assets: assets::Assets::new(w, cx),
             guide: guide::Guide::new(w, cx),
             account,
             notice: None,
@@ -223,10 +251,32 @@ impl Desk {
         desktop.restore_local_state(w, cx);
         desktop
     }
+    fn sync_after_account_switch(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.account.reset_wallet();
+        self.sync_conversation(w, cx);
+        self.sync_assets(w, cx);
+        self.sync_images(w, cx);
+        self.sync_movie(w, cx);
+        self.sync_story(w, cx);
+    }
+
+    fn leave_creation(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.leave_chat(w, cx);
+        self.leave_images(w, cx);
+        self.leave_movie(w, cx);
+        self.leave_story(w, cx);
+        self.leave_assets(w, cx);
+    }
+
     fn composing(&self, cx: &App) -> bool {
         self.command.input.read(cx).is_composing()
             || self.history.input.read(cx).is_composing()
-            || (self.nav.page() == Page::Create && self.chat.composing(cx))
+            || (self.nav.page() == Page::Create
+                && (self.chat.composing(cx)
+                    || self.image_panel.composing(cx)
+                    || self.movie_panel.composing(cx)
+                    || self.story_panel.composing(cx)
+                    || self.assets.composing(cx)))
             || (self.nav.page() == Page::Guide && self.guide.composing(cx))
             || (self.nav.page() == Page::Account && self.account.composing(cx))
             || (self.nav.page() == Page::Settings && self.settings.composing(cx))
@@ -239,7 +289,7 @@ impl Desk {
             return;
         }
         if self.nav.page() == Page::Create && p != Page::Create {
-            self.leave_chat(w, cx);
+            self.leave_creation(w, cx);
         }
         if self.nav.page() == Page::Manage && p != Page::Manage {
             self.manager.leave(w, cx);
@@ -332,12 +382,24 @@ impl Desk {
             cx.stop_propagation();
             return;
         }
-        if self.nav.page() == Page::Create && !self.drawer && self.chat_key(e, w, cx) {
+        if self.nav.page() == Page::Create
+            && !self.drawer
+            && (self.images_key(e, w, cx)
+                || self.movie_key(e, w, cx)
+                || self.story_key(e, w, cx)
+                || self.assets_key(e, w, cx)
+                || self.chat_key(e, w, cx))
+        {
             cx.stop_propagation();
             return;
         }
         let editing = self.history.input.read(cx).focus_handle(cx).is_focused(w)
-            || (self.nav.page() == Page::Create && self.chat.editing(w, cx))
+            || (self.nav.page() == Page::Create
+                && (self.chat.editing(w, cx)
+                    || self.image_panel.editing(w, cx)
+                    || self.movie_panel.editing(w, cx)
+                    || self.story_panel.editing(w, cx)
+                    || self.assets.editing(w, cx)))
             || (self.nav.page() == Page::Guide && self.guide.editing(w, cx))
             || (self.nav.page() == Page::Account && self.account.editing(w, cx))
             || (self.nav.page() == Page::Settings && self.settings.editing(w, cx))
@@ -398,7 +460,7 @@ impl Desk {
                 self.remote.leave();
             }
             if self.nav.page() == Page::Create {
-                self.leave_chat(w, cx);
+                self.leave_creation(w, cx);
             }
             if self.nav.back() {
                 w.focus(&self.focus, cx);

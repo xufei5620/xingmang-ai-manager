@@ -8842,13 +8842,18 @@ name = "xingmang-account-service"
 version = "0.1.0-dev.1"
 dependencies = [
  "base64 0.22.1",
+ "html5ever",
  "image",
+ "markup5ever_rcdom",
+ "regex",
  "reqwest",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "time",
  "tokio",
+ "url",
  "xingmang-account-core",
  "xingmang-billing-core",
  "xingmang-cli-config",
@@ -8856,6 +8861,7 @@ dependencies = [
  "xingmang-install-core",
  "xingmang-media",
  "xingmang-route-policy",
+ "xingmang-storage",
  "zeroize",
 ]
 

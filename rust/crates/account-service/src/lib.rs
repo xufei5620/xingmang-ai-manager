@@ -20,19 +20,30 @@ use zeroize::Zeroizing;
 
 pub mod chat;
 pub mod chat_stream;
+pub mod checkout;
+mod commerce;
 mod deepseek;
 pub mod details;
 pub mod filters;
+pub mod generation_tasks;
 pub mod image;
 pub mod installation;
 pub mod keys;
+pub mod orders;
 pub mod personal;
+pub mod plans;
+pub mod pricing;
 pub mod provision;
 pub mod recovery;
 mod registration;
 mod reply;
 pub mod reports;
+pub mod shot_queue;
+pub mod storyboard;
 mod subscriptions;
+pub mod switch_sync;
+pub mod topup;
+pub mod video;
 pub use registration::Signup;
 
 pub(crate) struct Bearer {
@@ -110,8 +121,11 @@ pub struct Session {
     owner: Client,
     auth: Option<Arc<Bearer>>,
     active: Option<Arc<()>>,
+    plans: Arc<plans::State>,
     provisioning: Arc<provision::AccountWork>,
     approved_install: Arc<std::sync::Mutex<Option<Instant>>>,
+    #[cfg(any(test, feature = "sample"))]
+    task_demo: Arc<std::sync::atomic::AtomicBool>,
     personal: personal::State,
     profile: Profile,
 }
@@ -299,8 +313,11 @@ impl Client {
             owner: self.clone(),
             auth: Some(Arc::new(auth)),
             active: Some(Arc::new(())),
+            plans: Default::default(),
             provisioning: Default::default(),
             approved_install: Default::default(),
+            #[cfg(any(test, feature = "sample"))]
+            task_demo: Default::default(),
             personal: personal::State::new(display),
             profile,
         })

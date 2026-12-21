@@ -112,7 +112,7 @@ pub fn capture(base: &Path, tool: Tool, scope: Scope, book: &Ownership) -> Resul
     })
 }
 
-fn read_key(files: &Snapshot, tool: Tool) -> Option<Zeroizing<String>> {
+pub(crate) fn read_key(files: &Snapshot, tool: Tool) -> Option<Zeroizing<String>> {
     let checked = |key: &str| {
         normalized_key(key)
             .ok()
@@ -142,7 +142,12 @@ fn read_key(files: &Snapshot, tool: Tool) -> Option<Zeroizing<String>> {
 
 // Read the model from the active entry, never a fallback. The destination
 // always comes from the trusted session and its recorded line.
-fn verified_model(files: &Snapshot, tool: Tool, realm: Realm, line: Line) -> Option<String> {
+pub(crate) fn verified_model(
+    files: &Snapshot,
+    tool: Tool,
+    realm: Realm,
+    line: Line,
+) -> Option<String> {
     let main = files.main()?;
     let model = previous_model(tool, Some(main)).ok()??;
     let key = read_key(files, tool)?;

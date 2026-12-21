@@ -87,9 +87,11 @@ pub(in crate::desk) fn exercise(
         "profile checked against correct account realm",
     )?;
     report.capture("profile", w, c)?;
+    super::switcher::exercise(desk, report, w, c)?;
     personal::exercise(desk, report, w, c)?;
     keys::exercise(desk, report, w, c)?;
     billing::probe::exercise(desk, report, w, c)?;
+    wallet::probe::exercise(desk, report, w, c)?;
     go(Do::Refresh, w, c);
     report.test(
         desk.read(c).account.profile().is_some(),

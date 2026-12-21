@@ -5,7 +5,9 @@ use serde_json::{Value, json};
 use std::io::{Cursor, Write};
 
 pub(super) const MAX_SOURCES: usize = 64 * 1024 * 1024;
-pub(super) const MAX_UPLOAD: usize = MAX_SOURCES + xingmang_media::MAX_IMAGE_BYTES + 256 * 1024;
+pub(super) const MAX_MASK: usize = 4 * 1024 * 1024;
+const MAX_REFERENCE: usize = 2 * 1024 * 1024;
+const BOUNDARY: &str = "xm-image-b28a6f20d265457a9b5cd4639c33234d";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Endpoint {
@@ -15,6 +17,7 @@ pub(super) enum Endpoint {
 }
 
 impl Endpoint {
+    #[cfg(feature = "https")]
     pub(super) fn path(self) -> &'static str {
         match self {
             Self::Generations => "/v1/images/generations",
@@ -31,6 +34,27 @@ pub(super) struct Encoded {
 }
 
 impl Encoded {
+    /// Limit the actual wire representation as well as each input. A plain
+    /// generation never carries pixel data. Chat sends four re-encoded
+    /// references at most, edits use the unencoded sources and a PNG mask.
+    pub fn valid_upload(&self) -> bool {
+        const FIELDS: usize = 256 * 1024;
+        let (additional, valid_type) = match self.endpoint {
+            Endpoint::Generations => (0, self.content_type == "application/json"),
+            Endpoint::Chat => (
+                4 * MAX_REFERENCE.div_ceil(3) * 4,
+                self.content_type == "application/json",
+            ),
+            Endpoint::Edits => (
+                MAX_SOURCES + MAX_MASK,
+                self.content_type
+                    .strip_prefix("multipart/form-data; boundary=")
+                    == Some(BOUNDARY),
+            ),
+        };
+        valid_type && !self.body.is_empty() && self.body.len() <= FIELDS + additional
+    }
+
     pub fn build(req: &Request, sources: &[Picture]) -> Result<Self, Problem> {
         req.validate()?;
         if sources.len() != req.sources.len()
@@ -103,7 +127,6 @@ impl Encoded {
     ) -> Result<Self, Problem> {
         // Only a fixed field set and synthetic filenames enter MIME headers.
         // Reject any embedded delimiter, including in untrusted pixel data.
-        const BOUNDARY: &str = "xm-image-b28a6f20d265457a9b5cd4639c33234d";
         let mut data = Body::default();
         if let Some(mask) = mask {
             if raw_size(&sources[0])? != raw_size(mask)? {
@@ -184,9 +207,8 @@ fn raw_size(picture: &Picture) -> Result<(u32, u32), Problem> {
 /// dimension, pixel and decode limits in Picture::decode.
 fn reference(source: &Picture) -> Result<Picture, Problem> {
     const EDGE: u32 = 2048;
-    const BYTES: usize = 2 * 1024 * 1024;
     let (w, h) = source.size();
-    if w.max(h) <= EDGE && source.original().len() <= BYTES {
+    if w.max(h) <= EDGE && source.original().len() <= MAX_REFERENCE {
         return Ok(source.clone());
     }
     let mut decoder = reader(source)?
@@ -202,7 +224,7 @@ fn reference(source: &Picture) -> Result<Picture, Problem> {
     raster
         .write_to(&mut png, ImageFormat::Png)
         .map_err(|_| Problem::Source)?;
-    if png.get_ref().len() <= BYTES {
+    if png.get_ref().len() <= MAX_REFERENCE {
         return Picture::decode(png.into_inner()).map_err(|_| Problem::Source);
     }
     let rgb = raster.into_rgb8();
@@ -211,7 +233,7 @@ fn reference(source: &Picture) -> Result<Picture, Problem> {
         JpegEncoder::new_with_quality(&mut jpeg, quality)
             .encode_image(&rgb)
             .map_err(|_| Problem::Source)?;
-        if jpeg.len() <= BYTES {
+        if jpeg.len() <= MAX_REFERENCE {
             return Picture::decode(jpeg).map_err(|_| Problem::Source);
         }
     }

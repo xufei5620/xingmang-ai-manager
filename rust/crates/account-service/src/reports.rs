@@ -88,6 +88,8 @@ pub struct Reader {
     session: Weak<()>,
     request: Weak<()>,
     deadline: Instant,
+    #[cfg(any(test, feature = "sample"))]
+    sample_overview: Option<crate::plans::SampleOverview>,
 }
 
 pub enum Spend {
@@ -138,6 +140,8 @@ impl Session {
             session: Arc::downgrade(self.active.as_ref().ok_or(Failure::SessionLost)?),
             request: Arc::downgrade(&live),
             deadline: Instant::now() + Duration::from_secs(20),
+            #[cfg(any(test, feature = "sample"))]
+            sample_overview: self.sample_overview(),
         };
         Ok((ReadHandle { _live: live }, reader))
     }
@@ -270,6 +274,15 @@ impl Reader {
             }
             Realm::Legacy => (dashboard::all_time(&self.read(ReportKind::Total)?)?, 0),
         };
+        #[cfg(any(test, feature = "sample"))]
+        let (wallet_micro_usd, data) = if let Some(ledger) = &self.sample_overview {
+            self.validate()?;
+            let (wallet, data) = ledger.read(profile.account, wallet_micro_usd, unit)?;
+            (wallet, Some(data))
+        } else {
+            (wallet_micro_usd, self.plan(unit)?)
+        };
+        #[cfg(not(any(test, feature = "sample")))]
         let data = self.plan(unit)?;
         let timestamp = clock.now() * 1000;
         let preference = data.as_ref().and_then(|s| s.preference);
@@ -321,7 +334,7 @@ impl Reader {
     }
 }
 
-fn legacy_micro(amount: f64) -> Option<i64> {
+pub(crate) fn legacy_micro(amount: f64) -> Option<i64> {
     let scaled = (amount * 1_000_000.).round();
     (scaled.is_finite() && scaled.abs() < i64::MAX as f64).then_some(scaled as i64)
 }

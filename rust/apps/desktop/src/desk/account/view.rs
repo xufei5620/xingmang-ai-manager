@@ -40,8 +40,10 @@ impl Desk {
             Screen::Recovery => return self.recovery_page(width, cx),
             Screen::Profile => self.profile_page(width, cx),
             Screen::Billing => self.billing_page(width, cx),
+            Screen::Wallet => self.wallet_page(width, cx),
             Screen::Keys => self.keys_page(width, cx),
             Screen::Personal => self.personal_page(width, cx),
+            Screen::Switcher => self.switch_view(width, cx),
             _ => return self.auth_page(width, cx),
         };
         let realm = match a.realm {
@@ -207,6 +209,16 @@ impl Desk {
             .child(
                 style
                     .button(
+                        self.account_action("account-wallet", Do::Wallet, cx),
+                        I::CreditCard,
+                        "充值与订单",
+                        false,
+                    )
+                    .min_w(button_width),
+            )
+            .child(
+                style
+                    .button(
                         self.account_action("account-refresh", Do::Refresh, cx),
                         I::RefreshCw,
                         "刷新资料",
@@ -257,6 +269,16 @@ impl Desk {
                     .gap(px(8.))
                     .child(style.title("个人资料"))
                     .child(gap())
+                    .child(style.button(
+                        self.account_action(
+                            "account-switcher",
+                            Do::Switch(super::switcher::Action::Open),
+                            cx,
+                        ),
+                        I::ArrowLeftRight,
+                        "切换账号",
+                        false,
+                    ))
                     .child(style.button(
                         self.account_action(
                             "account-personal",

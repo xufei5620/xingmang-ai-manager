@@ -3,6 +3,11 @@
 use super::{Legal, transport::*};
 use xingmang_account_core::{Failure, Realm};
 
+mod alternate;
+#[cfg(test)]
+mod tests;
+pub(crate) use alternate::{ID as ALTERNATE_ID, profile as alternate_profile};
+
 pub(super) struct Offline;
 
 const HISTORY: &str = r#"{"id":71,"username":"归航计划","email":"preview@example.test","status":"active","balance":12.5}"#;
@@ -38,14 +43,19 @@ impl Exchange for Offline {
             (Xingmang,Call::Login(_))=>r#"{"success":true,"data":{"require_2fa":true,"flow_token":"offline-only"}}"#.to_owned(),
             (Xingmang,Call::Verify(_))=>format!(r#"{{"success":true,"data":{{"access_token":"local-example","user":{user}}}}}"#),
             (Xingmang,Call::Recovery(op))=>super::recovery::sample(op)?,
-            (Xingmang,Call::User(_))=>format!(r#"{{"success":true,"data":{user}}}"#),
+            (Xingmang,Call::User(auth)) if auth.account.user_id()==71=>format!(r#"{{"success":true,"data":{user}}}"#),
             (Legacy,Call::Login(_))=>format!(r#"{{"code":0,"data":{{"access_token":"example-legacy","token_type":"Bearer","user":{HISTORY}}}}}"#),
-            (Legacy,Call::User(_))=>format!(r#"{{"code":0,"data":{HISTORY}}}"#),
+            (Legacy,Call::User(auth)) if auth.account.user_id()==71=>format!(r#"{{"code":0,"data":{HISTORY}}}"#),
             (_,Call::Tool(auth,op)) if auth.account.user_id()==71=>tool_reply(route.realm,op)?,
+            (Xingmang,Call::Generation(auth,query)) if auth.account.user_id()==71=>super::generation_tasks::sample(query)?,
             (_,Call::Keys(auth,op)) if auth.account.user_id()==71=>super::keys::sample(auth,op)?,
+            (_,Call::Topup(auth,op)) if first_login(route.realm,auth)=>super::topup::sample(auth,op)?,
+            (_,Call::Plans(auth,op)) if first_login(route.realm,auth)=>super::plans::sample(auth,op)?,
+            (_,Call::Orders(auth,op)) if first_login(route.realm,auth)=>super::orders::sample(auth,op)?,
             (_,Call::Personal(auth,op)) if auth.account.user_id()==71=>super::personal::sample(auth,op)?,
             (_,Call::Models(owner,key)) if owner==route.realm=>sample_models(owner,key)?,
-            (_,Call::Report(_,kind))=>super::reports::sample(kind,route.realm)?,
+            (_,Call::Report(auth,kind)) if auth.account.user_id()==71=>super::reports::sample(kind,route.realm)?,
+            (Xingmang,Call::Pricing(auth)) if auth.account.user_id()==71=>super::pricing::sample(auth.account)?,
             (Xingmang,Call::Status)=>r#"{"success":true,"data":{"quota_per_unit":500000,"register_enabled":true,"password_register_enabled":true,"email_verification":true}}"#.to_owned(),
             (Xingmang,Call::Legal(kind))=>{
                 let message=match kind {
@@ -54,7 +64,8 @@ impl Exchange for Offline {
                 };
                 serde_json::json!({"success":true,"data":message}).to_string()
             }
-            (Xingmang,Call::Logout(_)|Call::Mail(_)|Call::Register(_))=>r#"{"success":true}"#.to_owned(),
+            (Xingmang,Call::Logout(auth)) if auth.account.user_id()==71=>r#"{"success":true}"#.to_owned(),
+            (Xingmang,Call::Mail(_)|Call::Register(_))=>r#"{"success":true}"#.to_owned(),
             _=>return Err(Failure::WrongRealm),
         };
         Ok(Response {
@@ -64,14 +75,49 @@ impl Exchange for Offline {
     }
 }
 
+fn first_login(realm: Realm, auth: &crate::Bearer) -> bool {
+    let marker = match realm {
+        Realm::Xingmang => "local-example",
+        Realm::Legacy => "example-legacy",
+    };
+    auth.account.realm() == realm && auth.account.user_id() == 71 && auth.token.as_str() == marker
+}
+
 // Deterministic managed keys are different on the two sites. The synthetic
 // account always owns one key per supported CLI, so no mutation is required.
+pub(super) fn key_start(owner: u64) -> Result<u64, Failure> {
+    match owner {
+        71 => Ok(100),
+        ALTERNATE_ID => Ok(7200),
+        _ => Err(Failure::Stale),
+    }
+}
+
+pub(super) fn key_prefix(site: Realm, owner: u64) -> Result<&'static str, Failure> {
+    match (site, owner) {
+        (Realm::Xingmang, 71) => Ok("sample-xm-local-"),
+        (Realm::Legacy, 71) => Ok("sample-old-local-"),
+        (Realm::Xingmang, ALTERNATE_ID) => Ok("sample-xm-secondary-"),
+        (Realm::Legacy, ALTERNATE_ID) => Ok("sample-old-secondary-"),
+        _ => Err(Failure::Stale),
+    }
+}
+
 pub(super) fn tool_reply(site: Realm, op: crate::provision::Op) -> Result<String, Failure> {
+    tool_reply_for(site, 71, op)
+}
+
+pub(super) fn tool_reply_for(
+    site: Realm,
+    owner: u64,
+    op: crate::provision::Op,
+) -> Result<String, Failure> {
     use crate::provision::Op;
     use serde_json::{Value, json};
     use xingmang_cli_config::groups::managed_cli_profile;
     use xingmang_install_core::Tool::*;
     let legacy = site == Realm::Legacy;
+    let start = key_start(owner)?;
     let mut current = serde_json::Map::new();
     let mut groups = vec![];
     let mut entries = vec![];
@@ -84,31 +130,28 @@ pub(super) fn tool_reply(site: Realm, op: crate::provision::Op) -> Result<String
     .into_iter()
     .enumerate()
     {
-        let id = 100 + n as u64;
+        let id = start + n as u64;
         let profile = managed_cli_profile(tool, site).ok_or(Failure::WrongRealm)?;
         current.insert(profile.group.to_owned(), json!({"ratio":1}));
         groups.push(json!({"id":id,"name":profile.group,"status":"active","platform":platform}));
         entries.push(if legacy{
-            json!({"id":id,"user_id":71,"group_id":id,"name":profile.key_name,"status":"active",
+            json!({"id":id,"user_id":owner,"group_id":id,"name":profile.key_name,"status":"active",
                 "quota":0,"quota_used":0,"expires_at":null})
         }else{
-            json!({"id":id,"user_id":71,"group":profile.group,"name":profile.key_name,"status":1,
+            json!({"id":id,"user_id":owner,"group":profile.group,"name":profile.key_name,"status":1,
                 "unlimited_quota":true,"expired_time":-1,"model_limits_enabled":false,"allow_ips":null})
         });
     }
     for (index, entry) in entries.iter_mut().enumerate() {
-        entry["key"] = json!(format!("****0{}", 100 + index));
+        entry["key"] = json!(format!("****{:04}", start + index as u64));
     }
     let data = match op {
         Op::Groups if legacy => Value::Array(groups),
         Op::Groups => Value::Object(current),
         Op::Page(1) => json!({"items":entries,"page":1,"page_size":100,"total":entries.len()}),
-        Op::Detail(id @ 100..=103) => {
-            let mut selected = entries.swap_remove((id - 100) as usize);
-            selected["key"] = json!(format!(
-                "sample-{}-local-{id}",
-                if legacy { "old" } else { "xm" }
-            ));
+        Op::Detail(id) if (start..start + 4).contains(&id) => {
+            let mut selected = entries.swap_remove((id - start) as usize);
+            selected["key"] = json!(format!("{}{id}", key_prefix(site, owner)?));
             selected
         }
         _ => return Err(Failure::Offline),
@@ -122,28 +165,35 @@ pub(super) fn tool_reply(site: Realm, op: crate::provision::Op) -> Result<String
 }
 
 fn sample_models(site: Realm, key: &str) -> Result<String, Failure> {
-    let prefix = if site == Realm::Legacy {
-        "sample-old-local-"
-    } else {
-        "sk-sample-xm-local-"
-    };
     if key == "preview-manual" {
         return Ok(serde_json::json!({"data":["claude-opus-5-5","claude-sonnet-5","gpt-6.3-astra","gpt-6-astra","grok-4.6","gemini-4-neon","gemini-4-hydrogen"]}).to_string());
     }
+    sample_models_for(site, 71, key)
+}
+
+fn sample_models_for(site: Realm, owner: u64, key: &str) -> Result<String, Failure> {
+    let prefix = key_prefix(site, owner)?;
+    let start = key_start(owner)?;
+    let key = if site == Realm::Xingmang {
+        key.strip_prefix("sk-").ok_or(Failure::Restricted)?
+    } else {
+        key
+    };
     // Additional practice records carry their own ID after the group.
     let role = key
         .strip_prefix(prefix)
         .and_then(|s| match s.split_once('-') {
-            Some((group, id)) if id.parse::<u64>().is_ok_and(|n| n >= 105) => Some(group),
+            Some((group, id)) if id.parse::<u64>().is_ok_and(|n| n >= start + 5) => Some(group),
             Some(_) => None,
             None => Some(s),
         });
-    let ids = match role {
-        Some("100") => vec!["claude-opus-5-5", "claude-sonnet-5"],
-        Some("101") => vec!["gpt-6.3-astra", "gpt-6-astra"],
-        Some("102") => vec!["grok-4.6"],
-        Some("103") => vec!["gemini-4-neon", "gemini-4-hydrogen", "gemini-3-pro-image"],
-        _ => return Err(Failure::Restricted),
-    };
+    let ids =
+        match (start..start + 4).position(|id| role.is_some_and(|value| value == id.to_string())) {
+            Some(0) => vec!["claude-opus-5-5", "claude-sonnet-5"],
+            Some(1) => vec!["gpt-6.3-astra", "gpt-6-astra"],
+            Some(2) => vec!["grok-4.6"],
+            Some(3) => vec!["gemini-4-neon", "gemini-4-hydrogen", "gemini-3-pro-image"],
+            _ => return Err(Failure::Restricted),
+        };
     Ok(serde_json::json!({"data":ids}).to_string())
 }

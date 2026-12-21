@@ -1,15 +1,7 @@
 use super::{Picture, Problem};
 use crate::provision::decode::label;
-use xingmang_account_core::chat_models::{Mode, model_mode};
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Family {
-    Gpt,
-    Gemini,
-    Jimeng,
-    Grok,
-    Other,
-}
+pub use xingmang_account_core::chat_models::ImageFamily as Family;
+use xingmang_account_core::chat_models::image_family;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SizePolicy {
@@ -95,21 +87,11 @@ const TIERS: [(&str, &str, &str); 10] = [
 ];
 
 pub fn capability(model: &str) -> Option<Capability> {
-    if !identifier(model, 128) || model_mode(model) != Some(Mode::Image) {
+    if !identifier(model, 128) {
         return None;
     }
+    let family = image_family(model)?;
     let name = model.to_ascii_lowercase();
-    let family = if name.starts_with("gpt-image-") {
-        Family::Gpt
-    } else if name.starts_with("jimeng_") {
-        Family::Jimeng
-    } else if name.starts_with("grok-imagine-image") {
-        Family::Grok
-    } else if name.starts_with("nano-banana") || name.starts_with("gemini-") && is_gemini(&name) {
-        Family::Gemini
-    } else {
-        Family::Other
-    };
     let legacy = name == "nano-banana"
         || ["gemini-1.", "gemini-1-", "gemini-2.", "gemini-2-"]
             .iter()
@@ -140,14 +122,10 @@ pub fn capability(model: &str) -> Option<Capability> {
     })
 }
 
-fn is_gemini(name: &str) -> bool {
-    // A generic provider identifier may itself contain "gemini-", e.g.
-    // gemini-flux. Only actual Gemini image IDs use Chat Completions.
-    name.starts_with("gemini-nano-banana") || (name.contains("-image") && !name.contains('/'))
-}
-
 fn identifier(value: &str, max: usize) -> bool {
-    label(value, max) && value.trim() == value && !value.contains("://")
+    label(value, max)
+        && value.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}') == value
+        && !value.contains("://")
 }
 
 pub(super) fn valid_id(value: &str) -> bool {
@@ -203,7 +181,7 @@ impl Request {
             !cap.supports_mask
                 || self.sources.len() != 1
                 || m.mime() != "image/png"
-                || m.original().len() >= 4 * 1024 * 1024
+                || m.original().len() >= super::protocol::MAX_MASK
                 || m.size().0.max(m.size().1) > 4096
         }) {
             return Err(Problem::Mask);

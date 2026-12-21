@@ -185,8 +185,12 @@ impl Desk {
             Screen::Login => ("登录星芒账号", 460.),
             Screen::Register => ("注册星芒账号", 460.),
             Screen::Factor => ("两步验证", 460.),
-            Screen::Personal => unreachable!(),
-            Screen::Keys | Screen::Recovery | Screen::Profile | Screen::Billing => unreachable!(),
+            Screen::Personal | Screen::Switcher => unreachable!(),
+            Screen::Wallet
+            | Screen::Keys
+            | Screen::Recovery
+            | Screen::Profile
+            | Screen::Billing => unreachable!(),
         };
         let dialog = style
             .dialog(width.min(max_width))
@@ -198,8 +202,12 @@ impl Desk {
             Screen::Login => self.login_form(dialog, cx),
             Screen::Register => self.registration_form(dialog, cx),
             Screen::Factor => self.factor_form(dialog, cx),
-            Screen::Personal => unreachable!(),
-            Screen::Keys | Screen::Recovery | Screen::Profile | Screen::Billing => unreachable!(),
+            Screen::Personal | Screen::Switcher => unreachable!(),
+            Screen::Wallet
+            | Screen::Keys
+            | Screen::Recovery
+            | Screen::Profile
+            | Screen::Billing => unreachable!(),
         };
         stack().w_full().items_center().child(
             dialog

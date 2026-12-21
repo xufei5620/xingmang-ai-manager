@@ -93,8 +93,10 @@ fn setup(
             expires_at_ms: None,
         })),
         active: Some(Arc::new(())),
+        plans: Default::default(),
         provisioning: Default::default(),
         approved_install: Default::default(),
+        task_demo: Default::default(),
         personal: Default::default(),
     };
     (session, service)

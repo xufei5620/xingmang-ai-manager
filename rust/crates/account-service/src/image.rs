@@ -163,10 +163,7 @@ impl Images {
         check()?;
         let encoded = Encoded::build(&request, &sources)?;
         drop(sources);
-        if encoded.body.len() > protocol::MAX_UPLOAD
-            || encoded.content_type.is_empty()
-            || encoded.endpoint.path().is_empty()
-        {
+        if !encoded.valid_upload() {
             return Err(Problem::Source);
         }
         check()?;

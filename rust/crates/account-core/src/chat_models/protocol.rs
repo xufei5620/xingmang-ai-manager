@@ -158,7 +158,40 @@ fn images_api(s: &str) -> bool {
             .any(|p| token(p, "flux", "-.", false) || token(p, "seedream", "-_.", true))
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ImageFamily {
+    Gpt,
+    Gemini,
+    Jimeng,
+    Grok,
+    Other,
+}
+
+enum Kind {
+    Text,
+    Image(ImageFamily),
+    Video,
+}
+
+/// Only visible image models have a family. A provider-like prefix on a
+/// generic Images API identifier never grants edit or mask capabilities.
+pub fn image_family(id: &str) -> Option<ImageFamily> {
+    let id = identifier(id)?;
+    match kind(id, &id.to_ascii_lowercase())? {
+        Kind::Image(family) => Some(family),
+        _ => None,
+    }
+}
+
 pub(super) fn classify(id: &str, lower: &str) -> Option<Mode> {
+    Some(match kind(id, lower)? {
+        Kind::Text => Mode::Text,
+        Kind::Image(_) => Mode::Image,
+        Kind::Video => Mode::Video,
+    })
+}
+
+fn kind(id: &str, lower: &str) -> Option<Kind> {
     if id == "gpt-image-2-2026-04-21" {
         return None;
     }
@@ -168,23 +201,29 @@ pub(super) fn classify(id: &str, lower: &str) -> Option<Mode> {
             "minimax-h3-mini" | "minimax-h3-fast" | "minimax-h3-base"
         )
     {
-        return Some(Mode::Video);
+        return Some(Kind::Video);
     }
-    if lower.strip_prefix("gpt-image-").is_some_and(suffix)
-        || lower
-            .strip_prefix("jimeng_")
-            .is_some_and(|r| suffix(r) && !r.contains(['.', '-']))
-        || versioned(lower, "grok-imagine-image")
+    if lower.strip_prefix("gpt-image-").is_some_and(suffix) {
+        return Some(Kind::Image(ImageFamily::Gpt));
+    }
+    if lower
+        .strip_prefix("jimeng_")
+        .is_some_and(|r| suffix(r) && !r.contains(['.', '-']))
     {
-        return Some(Mode::Image);
+        return Some(Kind::Image(ImageFamily::Jimeng));
+    }
+    if versioned(lower, "grok-imagine-image") {
+        return Some(Kind::Image(ImageFamily::Grok));
     }
     if looks_like_video(lower) {
         return None;
     }
-    Some(if gemini_image(lower) || images_api(lower) {
-        Mode::Image
+    Some(if gemini_image(lower) {
+        Kind::Image(ImageFamily::Gemini)
+    } else if images_api(lower) {
+        Kind::Image(ImageFamily::Other)
     } else {
-        Mode::Text
+        Kind::Text
     })
 }
 

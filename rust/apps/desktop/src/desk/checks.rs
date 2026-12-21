@@ -318,6 +318,10 @@ pub(crate) async fn run(root: &Path, dims: (f32, f32), cx: &mut AsyncApp) -> gpu
     })??;
     account::probe::registration(main, &desk, &mut report, cx)?;
     chat::exercise(main, &desk, &mut report, cx).await?;
+    images::exercise(main, &desk, &mut report, cx).await?;
+    assets::exercise(main, &desk, &mut report, cx).await?;
+    movie::exercise(main, &desk, &mut report, cx).await?;
+    storyboard::exercise(main, &desk, &mut report, cx).await?;
     tools::proof::exercise(main, &desk, &mut report, root, cx).await?;
     main.update(cx, |_, w, c| -> gpui::Result<()> {
         desk.update(c, |s, c| s.visit(Page::Home, w, c));

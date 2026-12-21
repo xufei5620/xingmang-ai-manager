@@ -104,7 +104,7 @@ pub struct Chat {
     username: String,
 }
 
-// This grant stays inside account-service. Only the offline exchange may
+// This media grant stays inside account-service. Only the offline exchange may
 // produce an empty key. Live senders recheck the permit and key ID on use.
 pub(crate) struct ImageAccess {
     pub(crate) permit: Arc<Installation>,
@@ -155,6 +155,10 @@ impl Drop for Slot<'_> {
 }
 
 impl Chat {
+    pub(crate) fn pricing_permit(&self) -> Arc<Installation> {
+        self.permit.clone()
+    }
+
     pub fn current(&self) -> bool {
         self.permit.current()
     }
@@ -188,12 +192,33 @@ impl Chat {
         stop: &AtomicBool,
         deadline: Instant,
     ) -> Result<ImageAccess, Problem> {
+        self.for_media(Mode::Image, group, model, stop, deadline)
+    }
+
+    pub(crate) fn for_video(
+        &self,
+        group: &str,
+        model: &str,
+        stop: &AtomicBool,
+        deadline: Instant,
+    ) -> Result<ImageAccess, Problem> {
+        self.for_media(Mode::Video, group, model, stop, deadline)
+    }
+
+    fn for_media(
+        &self,
+        mode: Mode,
+        group: &str,
+        model: &str,
+        stop: &AtomicBool,
+        deadline: Instant,
+    ) -> Result<ImageAccess, Problem> {
         let mut attempt = Attempt::new(self, stop);
         attempt.deadline = attempt.deadline.min(deadline);
         attempt.check()?;
         let group = protocol::identifier(group).ok_or(Problem::Group)?;
         let model = protocol::identifier(model).ok_or(Problem::Model)?;
-        if protocol::visible_mode(self.account(), group, model) != Some(Mode::Image) {
+        if protocol::visible_mode(self.account(), group, model) != Some(mode) {
             return Err(Problem::Model);
         }
         let (key, key_id) = attempt.authorize(group, model)?;

@@ -184,6 +184,10 @@ impl Desk {
         if self.nav.page() != Page::Create || self.composing(cx) || self.chat.open {
             return;
         }
+        self.leave_images(w, cx);
+        self.leave_movie(w, cx);
+        self.leave_story(w, cx);
+        self.leave_assets(w, cx);
         self.chat.open = true;
         self.conversation_active(true, w, cx);
         self.sync_chat_inputs(w, cx);

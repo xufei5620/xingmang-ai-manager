@@ -111,19 +111,19 @@ fn label(row: &Object<'_>, field: &str, max: usize) -> Option<String> {
 
 // Keep the JSON decimal literal intact. Rounding down limits and rounding up
 // reported usage avoids crediting spendable fractions of a microdollar.
-struct Decimal {
+pub(crate) struct Decimal {
     coefficient: u128,
     exponent: i32,
 }
 
-enum Round {
+pub(crate) enum Round {
     Exact,
     Down,
     Up,
 }
 
 impl Decimal {
-    fn parse(raw: &RawValue, strings: bool) -> Option<Self> {
+    pub(crate) fn parse(raw: &RawValue, strings: bool) -> Option<Self> {
         let literal = raw.get();
         if literal.len() > 128 {
             return None;
@@ -159,7 +159,7 @@ impl Decimal {
         })
     }
 
-    fn scaled(&self, places: i32, divisor: u64, round: Round) -> Option<i64> {
+    pub(crate) fn scaled(&self, places: i32, divisor: u64, round: Round) -> Option<i64> {
         if divisor == 0 {
             return None;
         }

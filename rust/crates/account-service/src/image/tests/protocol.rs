@@ -33,6 +33,26 @@ fn prompts_sources_and_identifiers_are_validated_before_queueing() {
     req.request_id = "1".into();
     req.group = "https://invalid.example".into();
     assert_eq!(req.validate(), Err(Problem::Identifier));
+    assert!(capability("\u{feff}gpt-image-2").is_none());
+}
+
+#[test]
+fn upload_size_and_media_type_must_match_the_operation() {
+    let mut req = request("gpt-image-2");
+    let mut generation = Encoded::build(&req, &[]).unwrap();
+    assert!(generation.valid_upload());
+    generation.body.resize(256 * 1024 + 1, 0);
+    assert!(!generation.valid_upload());
+    req.sources = vec![SOURCE.to_owned()];
+    let mut edit = Encoded::build(&req, &[fixture()]).unwrap();
+    assert!(edit.valid_upload());
+    edit.content_type = "application/json".into();
+    assert!(!edit.valid_upload());
+    req.model = "nano-banana".into();
+    let mut chat = Encoded::build(&req, &[fixture()]).unwrap();
+    assert!(chat.valid_upload());
+    chat.body.clear();
+    assert!(!chat.valid_upload());
 }
 
 #[test]
@@ -100,6 +120,28 @@ fn hidden_unknown_text_video_and_edit_only_names_are_never_mistaken_for_new_gene
     assert!(capability("gpt-image-2").unwrap().supports_mask);
     assert!(!capability("gpt-image-2.6-flare").unwrap().supports_mask);
     assert!(capability("nano-banana-2").unwrap().supports_edits);
+}
+
+#[test]
+fn a_generic_image_model_with_a_provider_prefix_cannot_receive_references() {
+    for model in [
+        "gemini-flux-images",
+        "nano-banana-flux/flux-1",
+        "gpt-image-variant/flux-1",
+        "grok-imagine-images-flux",
+        "jimeng_test-flux",
+    ] {
+        let mut req = request(model);
+        let cap = capability(model).unwrap();
+        assert_eq!(cap.family, Family::Other, "{model}");
+        assert!(!cap.supports_edits);
+        assert_eq!(
+            Encoded::build(&req, &[]).unwrap().endpoint,
+            Endpoint::Generations
+        );
+        req.sources = vec![SOURCE.to_owned()];
+        assert_eq!(req.validate(), Err(Problem::Edit));
+    }
 }
 
 #[test]

@@ -670,6 +670,28 @@ impl ConfigStore {
         )
     }
 
+    /// A route change may replace only the gateway of an existing desktop
+    /// profile. Keep the other four files byte-for-byte, including ownership.
+    pub fn commit_desktop_gateway_if(
+        &self,
+        expected: &Snapshot,
+        gateway: &str,
+        current: impl Fn() -> bool,
+    ) -> Result<()> {
+        if !current() || self != &expected.owner {
+            return Err(CONFLICT);
+        }
+        let mut next = expected.group(MAIN);
+        if self.terminal || self.kind != Profile::ClaudeDesktop || next.iter().any(Option::is_none)
+        {
+            return Err("只能切换已有且完整的 Claude Desktop 试用配置。");
+        }
+        next[OLD_GATEWAY] = Some(gateway.as_bytes());
+        self.transact(expected, next, |_| {
+            if current() { Ok(()) } else { Err(CONFLICT) }
+        })
+    }
+
     pub fn restore(&self, expected: &Snapshot) -> Result<()> {
         if !expected.has_backup() {
             return Err("当前没有可恢复的试用配置备份。");
@@ -1313,6 +1335,120 @@ mod tests {
             fs::write(backup, original).unwrap();
         }
         assert!(desktop.snapshot().unwrap() == saved);
+    }
+
+    #[test]
+    fn desktop_gateway_updates_only_the_library_entry_and_keeps_undo() {
+        let (_base, desktop) = store(Profile::ClaudeDesktop);
+        let files = [
+            "\u{feff}桌面\r\n",
+            " developer ",
+            "meta\n",
+            "old",
+            "owner\r\n",
+        ];
+        save_desktop(&desktop, &desktop.snapshot().unwrap(), files).unwrap();
+        let before = desktop.snapshot().unwrap();
+        assert_eq!(
+            desktop.commit_desktop_gateway_if(&before, "new", || false),
+            Err(CONFLICT)
+        );
+        assert!(desktop.snapshot().unwrap() == before);
+        desktop
+            .commit_desktop_gateway_if(&before, "new", || true)
+            .unwrap();
+        let edited = desktop.snapshot().unwrap();
+        assert_eq!(edited.gateway(), Some("new"));
+        for index in [MAIN, AUTH, METADATA, OWNER] {
+            assert!(edited.files[index] == before.files[index]);
+        }
+        assert_eq!(edited.group(OLD_MAIN), before.group(MAIN));
+        desktop
+            .commit_desktop_gateway_if(&edited, "new", || true)
+            .unwrap();
+        assert!(desktop.snapshot().unwrap() == edited);
+        desktop.restore(&edited).unwrap();
+        let restored = desktop.snapshot().unwrap();
+        assert_eq!(desktop_files(&restored), files.map(Some));
+        assert_eq!(restored.group(OLD_MAIN), edited.group(MAIN));
+    }
+
+    #[test]
+    fn desktop_gateway_rejects_foreign_incomplete_and_stale_snapshots() {
+        let (base, desktop) = store(Profile::ClaudeDesktop);
+        let empty = desktop.snapshot().unwrap();
+        assert!(
+            desktop
+                .commit_desktop_gateway_if(&empty, "new", || true)
+                .is_err()
+        );
+        let cli = ConfigStore::new(base.path().to_owned(), Profile::Claude);
+        assert!(
+            cli.commit_desktop_gateway_if(&cli.snapshot().unwrap(), "new", || true)
+                .is_err()
+        );
+        assert_eq!(fs::read_dir(base.path()).unwrap().count(), 0);
+        save_desktop(&desktop, &empty, DESKTOP_FILES).unwrap();
+        let (other_base, other) = store(Profile::ClaudeDesktop);
+        assert_eq!(
+            other.commit_desktop_gateway_if(&desktop.snapshot().unwrap(), "new", || true),
+            Err(CONFLICT)
+        );
+        assert_eq!(fs::read_dir(other_base.path()).unwrap().count(), 0);
+        let paths = desktop.paths();
+        for (slot, text) in DESKTOP_FILES.into_iter().enumerate() {
+            let path = paths[MAIN + slot].as_ref().unwrap();
+            fs::remove_file(path).unwrap();
+            let partial = desktop.snapshot().unwrap();
+            assert!(
+                desktop
+                    .commit_desktop_gateway_if(&partial, "new", || true)
+                    .is_err()
+            );
+            assert!(desktop.snapshot().unwrap() == partial);
+            fs::write(path, text).unwrap();
+        }
+        let saved = desktop.snapshot().unwrap();
+        let owner = paths[OWNER].as_ref().unwrap();
+        install(stage(owner, b"owner").unwrap(), owner, true).unwrap();
+        let replaced = desktop.snapshot().unwrap();
+        assert_eq!(
+            desktop.commit_desktop_gateway_if(&saved, "new", || true),
+            Err(CONFLICT)
+        );
+        assert!(desktop.snapshot().unwrap() == replaced);
+    }
+
+    #[test]
+    fn desktop_gateway_revocation_after_backup_rolls_back_both_generations() {
+        let (_base, desktop) = store(Profile::ClaudeDesktop);
+        save_desktop(&desktop, &desktop.snapshot().unwrap(), DESKTOP_FILES).unwrap();
+        save_desktop(&desktop, &desktop.snapshot().unwrap(), ["second"; SLOTS]).unwrap();
+        let before = desktop.snapshot().unwrap();
+        let paths = desktop.paths();
+        // Revoke only after the backup manifest was replaced, just before
+        // the gateway would become visible. Do not depend on a callback count.
+        let result = desktop.commit_desktop_gateway_if(&before, "third", || {
+            fs::read(paths[MANIFEST].as_ref().unwrap()).unwrap()
+                == before.content(MANIFEST).unwrap()
+        });
+        assert_eq!(result, Err(CONFLICT));
+        assert!(
+            !desktop
+                .folder()
+                .join(HISTORY)
+                .join(".profile.pending")
+                .exists()
+        );
+        let restored = desktop.snapshot().unwrap();
+        for index in 0..COUNT {
+            assert_eq!(restored.content(index), before.content(index));
+        }
+        desktop.restore(&restored).unwrap();
+        assert_eq!(
+            desktop_files(&desktop.snapshot().unwrap()),
+            DESKTOP_FILES.map(Some)
+        );
     }
 
     #[test]

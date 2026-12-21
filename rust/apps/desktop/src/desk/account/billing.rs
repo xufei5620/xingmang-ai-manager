@@ -73,6 +73,30 @@ impl Default for Billing {
 }
 
 impl Panel {
+    // Settlement may finish after leaving the checkout. Invalidate any old
+    // home read without replacing a billing screen's range or current page.
+    pub(super) fn invalidate_wallet_overview(&mut self) {
+        self.billing.home_task = None;
+        self.billing.overview_profile = std::sync::Weak::new();
+        self.billing.home_overview = None;
+        if self.online || self.busy {
+            return;
+        }
+        // Only an in-memory practice reader may run on the UI thread.
+        let Some(session) = self.session.as_ref() else {
+            return;
+        };
+        let Ok((_guard, reader)) = session.reports() else {
+            return;
+        };
+        if let Ok(report) = reader.overview(UsageRange::Days7)
+            && self.profile().is_some_and(|p| p.account == report.owner)
+        {
+            self.billing.overview_profile = self.profile_stamp();
+            self.billing.home_overview = Some(Box::new(report));
+        }
+    }
+
     pub(in crate::desk) fn home_overview(&self) -> Option<&Overview> {
         let owner = self.profile()?.account;
         let b = &self.billing;
@@ -143,6 +167,10 @@ impl Panel {
 }
 
 impl Billing {
+    pub(super) fn can_open_panel(&self) -> bool {
+        self.task.is_none() && self.detail.is_none() && self.form.is_none()
+    }
+
     pub(super) fn composing(&self, cx: &App) -> bool {
         self.form.as_ref().is_some_and(|f| f.composing(cx))
     }
@@ -262,6 +290,16 @@ impl Desk {
         cx: &mut Context<Self>,
     ) -> Result<(), Failure> {
         let a = &mut self.account;
+        if a.prices.active() || a.tasks.active() {
+            if !matches!(action, Action::Back | Action::Chart | Action::List) {
+                return Ok(());
+            }
+            if action == Action::Back && a.tasks.active() && a.tasks.dismiss() {
+                return Ok(());
+            }
+            a.prices.exit();
+            a.tasks.exit();
+        }
         let b = &mut a.billing;
         if a.page == Screen::Billing && !b.allow(action) {
             return Ok(());
@@ -381,7 +419,7 @@ impl Desk {
                 a.flow.sign_out();
                 a.reset_form(Screen::Login, w, cx);
                 a.notice = Some(Failure::SessionLost.message());
-                self.sync_conversation(w, cx);
+                self.sync_after_account_switch(w, cx);
             }
             Err(e) => a.notice = Some(e.message()),
             _ => a.notice = Some(Failure::Stale.message()),

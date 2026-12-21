@@ -8,14 +8,16 @@ impl Desk {
         let b = &a.billing;
         let mut root = stack().min_w_0().gap(px(14.));
         let button = |id: &'static str, act: Action| self.account_action(id, Do::Billing(act), cx);
-        let mut top = row().gap(px(10.)).child(
+        let mut top = row().flex_wrap().gap(px(10.)).child(
             button("bill-back", Action::Back)
                 .h(px(34.))
                 .gap(px(3.))
                 .text_size(px(12.5))
                 .text_color(rgb(style.detail))
                 .child(glyph(I::ChevronLeft, 14.))
-                .child(if b.detail.is_some() || b.form.is_some() {
+                .child(if a.tasks.nested() {
+                    "返回任务"
+                } else if b.detail.is_some() || b.form.is_some() {
                     "返回明细"
                 } else {
                     "返回资料"
@@ -40,20 +42,53 @@ impl Desk {
                 .child(top.child(heading("调用详情")))
                 .child(self.receipt(record, &time, width, cx));
         }
-        let mut tabs = style.segments();
+        let extra = a.prices.active() || a.tasks.active();
+        let mut tabs = style.segments().flex_wrap();
         for (id, label, tab, act) in [
             ("usage-chart", "用量概览", Tab::Overview, Action::Chart),
             ("usage-list", "调用明细", Tab::List, Action::List),
         ] {
             tabs = tabs.child(
                 style
-                    .segment(button(id, act), b.tab == tab)
+                    .segment(button(id, act), !extra && b.tab == tab)
                     .justify_center()
-                    .min_w(px(if tab == Tab::List { 108. } else { 78. }))
+                    .min_w(px(78.))
                     .child(label),
             );
         }
+        if a.realm == Realm::Xingmang {
+            for (id, label, selected, action) in [
+                (
+                    "usage-tasks",
+                    "生成任务",
+                    a.tasks.active(),
+                    Do::Tasks(tasks::Action::Open),
+                ),
+                (
+                    "usage-prices",
+                    "价格表",
+                    a.prices.active(),
+                    Do::Prices(prices::Action::Open),
+                ),
+            ] {
+                tabs = tabs.child(
+                    style
+                        .segment(self.account_action(id, action, cx), selected)
+                        .justify_center()
+                        .min_w(px(78.))
+                        .child(label),
+                );
+            }
+        }
         top = top.child(tabs).child(gap());
+        if a.realm == Realm::Xingmang {
+            if a.tasks.active() {
+                return root.child(top).child(self.tasks_page(width, cx));
+            }
+            if a.prices.active() {
+                return root.child(top).child(self.prices_page(width, cx));
+            }
+        }
         if b.task.is_some() {
             top = top.child(style.note("正在读取…").text_color(rgb(style.info)));
         } else {

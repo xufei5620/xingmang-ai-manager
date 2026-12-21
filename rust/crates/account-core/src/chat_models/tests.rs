@@ -38,6 +38,33 @@ fn selected(state: &ChatModels, mode: Mode) -> Selection {
 }
 
 #[test]
+fn matching_a_family_uses_the_same_visibility_and_name_rules_as_the_menu() {
+    use ImageFamily::*;
+    for (name, family) in [
+        ("gpt-image-2", Gpt),
+        ("gemini-3.1-flash-image", Gemini),
+        ("Gemini-Nano-Banana-Pro", Gemini),
+        ("jimeng_high_aes_general_v21_L", Jimeng),
+        ("grok-imagine-image-2.0", Grok),
+        ("gpt-image-wrapper/flux-1", Other),
+        ("gemini-flux-images", Other),
+    ] {
+        assert_eq!(image_family(name), Some(family), "{name}");
+        assert_eq!(model_mode(name), Some(Mode::Image));
+    }
+    for name in [
+        "gpt-image-2-2026-04-21",
+        "flux-video",
+        "grok-imagine-video-1.5",
+        "gpt-5.6-sol",
+        "qwen-image-edit",
+    ] {
+        assert_eq!(image_family(name), None, "{name}");
+        assert_ne!(model_mode(name), Some(Mode::Image));
+    }
+}
+
+#[test]
 fn limits_reads_to_three_including_queued_and_superseded_groups() {
     let mut state = xm();
     let request = state.begin_refresh(Refresh::Background).unwrap();

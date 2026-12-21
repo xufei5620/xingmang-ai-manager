@@ -13,7 +13,12 @@ pub mod profile_tx;
 pub mod project_center;
 pub mod project_write;
 mod projects;
+pub mod story;
+pub mod storyboard;
 pub mod tools;
+pub mod video_export;
+pub mod video_library;
+pub mod video_tasks;
 pub mod workspace_state;
 
 pub use projects::{

@@ -49,9 +49,44 @@ fn image_access_stays_with_the_authenticated_exchange_and_cannot_submit_text() {
                 .any(|g| g.name == image && g.image)
         );
         let models = chat.models(image).unwrap();
-        assert_eq!(models.len(), 4);
+        let video_models = [
+            "grok-imagine-video-1.5",
+            "grok-imagine-video",
+            "minimax-h3-base",
+            "minimax-h3-fast",
+            "minimax-h3-mini",
+        ];
+        let mut expected = vec![
+            "gpt-image-2.6-flare",
+            "gpt-image-2",
+            "gemini-3-pro-image-preview",
+            "grok-imagine-image",
+        ];
+        if realm == Realm::Xingmang {
+            expected.extend(video_models);
+        } else {
+            for model in video_models {
+                assert!(matches!(
+                    chat.for_video(image, model, &stop, deadline),
+                    Err(Problem::Model)
+                ));
+            }
+        }
+        assert_eq!(models, expected);
         for model in models {
-            let access = chat.for_image(image, &model, &stop, deadline).unwrap();
+            let access = if video_models.contains(&model.as_str()) {
+                assert!(matches!(
+                    chat.for_image(image, &model, &stop, deadline),
+                    Err(Problem::Model)
+                ));
+                chat.for_video(image, &model, &stop, deadline).unwrap()
+            } else {
+                assert!(matches!(
+                    chat.for_video(image, &model, &stop, deadline),
+                    Err(Problem::Model)
+                ));
+                chat.for_image(image, &model, &stop, deadline).unwrap()
+            };
             assert!(access.permit.current());
             assert!(access.key.is_empty());
             assert!(access.key_id.is_none());

@@ -11,11 +11,17 @@ sample = []
 
 [dependencies]
 base64 = "=0.22.1"
+html5ever = "0.27"
+markup5ever_rcdom = "0.3"
+regex = "1"
 tokio = { version = "=1.54.2", optional = true, features = ["rt", "time", "net"] }
 xingmang-account-core.workspace = true
 xingmang-install-core.workspace = true
 xingmang-cli-config.workspace = true
 xingmang-media.workspace = true
+xingmang-storage.workspace = true
+sha2 = "0.11"
+url = "2.5"
 image = { workspace = true, features = ["png", "jpeg", "webp"] }
 xingmang-distribution = { workspace = true, optional = true }
 xingmang-billing-core.workspace = true

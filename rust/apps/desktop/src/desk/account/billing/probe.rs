@@ -65,6 +65,8 @@ pub(in crate::desk::account) fn exercise(
                 .is_some_and(|d| d.page.records.len() == 20 && d.page.total > 20),
         "paged calls for the selected account",
     )?;
+    super::super::prices::probe::exercise(desk, report, w, c)?;
+    super::super::tasks::probe::exercise(desk, report, w, c)?;
     go(Action::Size(10), w, c);
     go(Action::Page(2), w, c);
     let b = &desk.read(c).account.billing;

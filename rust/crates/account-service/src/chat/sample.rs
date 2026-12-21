@@ -21,7 +21,20 @@ pub(super) fn models(attempt: Attempt<'_>, group: &str) -> Result<Vec<String>, P
         ],
         _ => &[],
     };
-    Ok(names.iter().map(|s| s.to_string()).collect())
+    let mut models: Vec<_> = names.iter().map(|s| s.to_string()).collect();
+    if group == "图片模型" && attempt.chat.account().realm().supports_video() {
+        models.extend(
+            [
+                "grok-imagine-video-1.5",
+                "grok-imagine-video",
+                "minimax-h3-base",
+                "minimax-h3-fast",
+                "minimax-h3-mini",
+            ]
+            .map(str::to_owned),
+        );
+    }
+    Ok(models)
 }
 
 pub(super) fn answer(flow: &mut Flow<'_>) {
