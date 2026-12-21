@@ -1,35 +1,35 @@
 # 星芒 AI 1.0 商用融合规格确认书（终稿）
 
-> **状态声明**：本规格书由前期多视角源码审计与访谈形成，并经 **第 1–4 轮多 AI（Codex Windows / Codex 云端 / Claude-win / Gemini）跨 PR 对抗审查**逐行对照本地真实源码持续勘误修订，作为 **星芒 AI 1.0** 的唯一候选收敛基线。
-> **当前动作边界**：本文档仅用于方案收敛与待决拍板确认，**暂不执行**代码融合、依赖修改、工作区清理或发布流程变更。文中严格区分：**（A）用户已确认业务目标**、**（B）经多 AI 复核需产品负责人拍板的 3 项关键取舍（标 `[待用户拍板]`）**、**（C）AI 工程架构推荐提案（M0 可按实测调整，非产品锁死）**。
+> **状态声明**：本规格书由前期多视角源码审计与访谈形成，经 **第 1–5 轮多 AI（Codex Windows / Codex 云端 / Claude-win / Gemini）跨 PR 对抗审查**逐行对照本地真实源码勘误，并已获 **产品负责人（yoyo）完成全部关键取舍最终拍板**，作为 **星芒 AI 1.0** 的唯一最终收敛规格基线。
+> **当前动作边界**：本文档仅用于方案收敛与终版多 AI 复核签字，**暂不执行**代码融合、依赖修改、工作区清理或发布流程变更。文中严格区分：**（A）用户已确认与最终拍板的业务决策（含原待决 3 项定案）**、**（B）AI 工程架构推荐提案（M0 可按实测微调，非产品锁死）**。
 > **与前期方案的关系**：PR `#2559`（早期对接草案）与 `#2561`（`2c8a6cf8` 可运行原型与行为对照基线）均已四方一致收口为对照/基线参考，不按现状交付；正式工程与验收口径统一收口于本文件（`#2560`）。
 
 ---
 
-## 1. 核心业务与产品决策总表（明确分层：已确认 vs `[待用户拍板]`）
+## 1. 核心业务与产品决策总表（全部业务取舍已定案）
 
 | 序号 | 决策域 | 口径与状态 | 关键约束与配套要求 |
 | :---: | :--- | :--- | :--- |
-| 1 | **品牌与版本号** | 对外品牌名 **「星芒 AI」**，大版本号 **`1.0.0`**（`origin/main` 现役为 `0.2.27`，暂无 `v0.2.28` tag） | 安装包底层身份四件套（见 §2.1）锁死不变，确保从现役 **`0.2.27`**（及可选过渡版 `0.2.28`）原地覆盖升级不掉登录、不双份安装；品牌视觉列为独立优化项（M1 前单出视觉稿） |
-| 2 | **升级方式与双站策略** | **现役 `0.2.27` 原地覆盖大升级**（`0.2.28` 是否单发列 B 区拍板）；维持 `xm` / `api` **分站双安装包**，双站 **100% 业务功能平权** | 保留 `XINGMANG_PACKAGE_SITE=xm|api` 6 处隔离切口；严禁跨站 UI/文案暴露；后端未放通的能力按能力交集动态亮灯（见 §5.3） |
-| 3 | **Orca 能力边界与 UI 形态** | **保留本地工作台核心工程能力**（多 Agent、Worktree、终端、内嵌浏览器、定时自动化、模拟器、SSH 远端等），彻底切断上游云；**UI 切换形态 `[待用户拍板]`** | 诚实边界：依赖上游云的 `mobile relay`、官方插件市场、`artifacts share`、云端 `connector` 断云后明确移除或降级；UI 形态在「双壳共用底座（推荐）」vs「工作台内单壳胶囊切换」间拍板（见 B 区） |
+| 1 | **品牌与版本号** | 对外品牌名 **「星芒 AI」**，大版本号 **`1.0.0`**（`origin/main` 现役为 `0.2.27`，暂无 `v0.2.28` tag；`1.0` 放量前将在 `main` 备妥改造后的 `0.2.28` 正式回退包） | 安装包底层身份四件套（见 §2.1）锁死不变，确保从现役 **`0.2.27`**（及已验证过渡/回退包 `0.2.28`）原地覆盖升级不掉登录、不双份安装；品牌视觉列为独立优化项（M1 前单出视觉稿） |
+| 2 | **升级方式与双站策略** | **支持现役 `0.2.27` 原地直跳大升级，同时备妥改造版 `0.2.28` 作正式无损回退包**；维持 `xm` / `api` **分站双安装包**，双站 **100% 业务功能平权** | 保留 `XINGMANG_PACKAGE_SITE=xm|api` 6 处隔离切口；严禁跨站 UI/文案暴露；后端未放通的能力按能力交集动态亮灯（见 §5.3）；所有 L0/L1/L2 回退清单与直链唯一指向已验证的 `0.2.28` |
+| 3 | **Orca 能力边界与 UI 形态** | **保留本地工作台核心工程能力**（多 Agent、Worktree、终端、内嵌浏览器、定时自动化、模拟器、SSH 远端等），彻底切断上游云；**UI 形态已拍板「单工作台内胶囊切换」** | 诚实边界：依赖上游云的 `mobile relay`、官方插件市场、`artifacts share`、云端 `connector` 断云后明确移除或降级；统一保留单一 Orca 主工作台，以顶部/侧栏「标准创作｜极客工作台」胶囊折叠切换低门槛创作态与完整研发态，不另建 `renderer-v2` 双壳产品 |
 | 4 | **画布替换与布局** | **移除旧 `canvas-v2`**（含全套连带 IPC/脚本/CI 清理），引入 **`basketikun/infinite-canvas` `v1.1.0`**；默认主窗导航 + 右侧全幅画布（保留 `画布 / 创作 / 资产 / 素材` 四视图） | 以独立隔离 `WebContentsView` 承载，严守 I15 零 Key 红线，**严禁将 IC 用户可编辑 `new Function` 模型脚本搬进主进程**；清掉 12 家竞品赞助商、`apps/web` 埋点、7 个提示词源与上游标志 |
 | 5 | **Claude Agent SDK** | **按 Anthropic 商业条款合规接入 `@anthropic-ai/claude-agent-sdk`（不将 SDK 源码复制入仓）** | 保留平台依赖裁剪（精简体积），契约明确区分「上游仓库商业条款 / 随包分发许可与第三方 LGPL 依赖隔离 / 本地 CLI `stream-json` 认证 / 中转代结算」四项，修复接缝坑（§5.2），并加“剥离该 SDK 后 Codex/工作台/画布独立可构建运行”证明 |
-| 6 | **Windows/Mac 电脑操控** | 目标保留 Win/Mac Computer Use（证书采购暂缓，实测后拍板）；**进 V1.0 首版或排入 V1.0.5/V1.1 `[待用户拍板]`** | Windows 严禁动态编译/PPID 伪造木马特征；采用无网络栈、UI Automation 优先、固定哈希独立可执行体与杀软申诉白名单（见 §7.1） |
-| 7 | **本地离线语音** | 目标保留 `transcribe-cpp` + `koffi` 离线语音（COS 私有桶/`desktop-bucket-ticket` 为主、R2 兜底）；**进 V1.0 首版或排入 V1.0.5/V1.1 `[待用户拍板]`** | 见 §7.2，含修复 `model-manager.ts` `.part` 清空与 `silero-vad` 镜像 |
-| 8 | **远端连接与手机端** | **飞书 + 微信遥控（目标归 V1.0 或随分期 `[待用户拍板]`）；独立手机端及局域网 App 扫码配对明确排入 V1.2** | `mobile/` 客户端（含局域网 RPC 配对码与协议兼容检查）随 V1.2 独立移动端交付与整包验收，V1.0 不承诺手机扫码端入口（见 §7.3、§8.5）；飞书能力二选一去重 |
+| 6 | **Windows/Mac 电脑操控** | **已拍板纳入 V1.0 首版交付**（证书采购暂缓，实测后拍板） | Windows 严禁动态编译/PPID 伪造木马特征；采用无网络栈、UI Automation 优先、固定哈希独立可执行体与杀软申诉白名单（见 §7.1） |
+| 7 | **本地离线语音** | **已拍板纳入 V1.0 首版交付**（`transcribe-cpp` + `koffi`，COS 私有桶/`desktop-bucket-ticket` 为主、R2 兜底） | 见 §7.2，含修复 `model-manager.ts` `.part` 清空与 `silero-vad` 镜像 |
+| 8 | **远端连接与手机端** | **飞书 + 微信遥控已拍板纳入 V1.0 首版交付；独立手机端及局域网 App 扫码配对明确排入 V1.2** | `mobile/` 客户端（含局域网 RPC 配对码与协议兼容检查）随 V1.2 独立移动端交付与整包验收，V1.0 不承诺手机扫码端入口（见 §7.3、§8.5）；飞书能力二选一去重 |
 | 9 | **老数据衔接** | **不删除、不做自动迁移**；只读历史预览 + 用户显式另存副本；**付费在途恢复收件箱**（含跨版本回退与满容防丢约束） | 禁止调用改写旧库的 `open()` / `AiVideoTaskStore.read()` / `forgetLegacyHistory()`；对 `0.2.27` 遗留暂存图（`ai-unsaved-images/`）与在途视频设 `(siteId, userId)` 隔离收件箱（§2.4） |
 | 10 | **仓库与演进模式** | **留在原 PUBLIC 仓 `xufei5620/xingmang-ai-manager`**（根 `LICENSE` 为星芒专有软件；`vendor/` 划区保留 MIT `LICENSE`/`NOTICE`；`main` 维护现有线上线，新分支开发 `1.0.0`） | 前期里程碑 `vendor-in-repo` 挑拣同步 → 后期按需自研；严查 `heic-to` (LGPL-3.0) 等第三方许可证隔离；商业配方外置防 1 小时换皮（见 §3） |
 | 11 | **账号冷启动与防呆** | 强登录门禁 → 零等待进主界面 → CLI 按需国内镜像安装；外部 CLI 默认隔离、仅显式授权接管并支持精确撤销；**4 态「余额使用确认」卡** | 明确 L1/L2/L3 外部 CLI 边界与防换根/防抹后改撤销（§5.1）；确认卡严禁“未查清即标未扣费”，NEW/SUB 双站精准核账（§7.3） |
 | 12 | **灰度与放量安全阀** | **3~5 天内部测试通道（含 5~10 位真实非技术客户盲测）** → 主通道走 `service-status.json` 阶梯放量；配套安全降级、双签兼容 `0.2.27` 与 1 分钟远程熔断 | `service-status` 原样保留 `v1` 签名兼容 `0.2.27`，新增 `v2` 开关签名（§8.4） |
 
-### B. 经多 AI 复核需产品负责人最终拍板的 3 项取舍（`[待用户拍板]`）
-1. **V1.0 上线范围与工期预期**：Claude-win 与源码核查表明 Orca 约 4.2 万文件且带 IPC/构建/安装器安全历史债，全量功能一次进 V1.0 实际周期约 **3~4 个月**（原 7.5~8.5 周过于乐观）；**工程推荐**按分期交付（V1.0 聚焦「Orca 工作台 + 星芒双站账号/CLI/用量/充值 + 新无限画布单段生图生视频 + 去云去品牌 + 升级回退」；电脑操控/离线语音/画布 MCP/云端能力表模板引擎/消息遥控后移 V1.0.5 或 V1.1）vs 坚持全量上 V1.0。
-2. **UI 切换形态（回应 Claude-win 对第 14 轮选 A 的工程对标）**：**工程推荐「双壳共用底座」**（默认进入升级版 `renderer-v2` 极简白话创作壳，一键切换原生 Orca 极客工作台，共享同一套会话/项目存储）vs 在 Orca 单壳内靠顶部切换胶囊折叠入口。
-3. **是否先在 `main` 发一版 `0.2.28` 过渡版**：因 `origin/main` 尚无 `0.2.28`，未改造的 `0.2.27` 存在“标准账户跳过升级前提示、不识别 `1.0` `v1` 交付记录”两条硬约束——**选择（推荐）**先发轻量 `0.2.28` 作过渡与正式回退底座 vs 直接以现役 `0.2.27` 作为唯一覆盖与回退基线（接受 `0.2.27` 两条局限）。
+### B. 产品负责人（yoyo）最终拍板定案的 3 项关键取舍（已全部闭环）
+1. **V1.0 上线范围与工期预期 → 定案：坚持全量一次进 V1.0**：完整交付 Orca 工作台 + 星芒双站账号/CLI/用量/充值 + 新无限画布（单段生图/改图/视频生成与保存/电商双槽/云端能力表/纯数据场景模板/本地 ONNX 4x/画布 MCP）+ Windows/Mac 电脑操控 `xm-cu-agent.exe` + COS/R2 离线语音 + 飞书/微信遥控 + 三合一脱敏诊断包 + 历史保险箱与在途恢复收件箱 + 原地升级回退 + 双层安全清债；产品负责人明确接受 **3~4 个月** 完整研发与安全加固周期（仅多段离线合片器 `xingmang-compose.exe` 与正式代码签名公证排入 V1.1，独立手机端与局域网扫码配对排入 V1.2）。
+2. **UI 切换形态 → 定案：单工作台内胶囊切换**：同步纠正原文档误引（第 14 轮用户选 A 对应离线语音模型 COS 分发，与 UI 形态无关）；产品负责人最终拍板**在单一 Orca 主工作台内通过顶部/侧栏「标准创作｜极客工作台」胶囊一键折叠/展开研发工具与白话文案**，让普通客户零门槛上手的同时无缝解锁全量 Orca 本地研发能力，不另行维护分裂的 `renderer-v2` 双壳产品。
+3. **`0.2.28` 过渡与正式回退包 → 定案：备妥并验证改造后的 `0.2.28` 作为正式无损回退包**：明确拆分两件事——① **`1.0.0` 放量前必须在 `main` 构建、真机演练并托管改造后的 `0.2.28` 正式回退包**（合入覆盖全路径无上限的 `v1` 交付记录识别与 `< 13.4` macOS 系统版本检测告知），所有 L0/L1/L2 回退直链与应急清单唯一指向 `0.2.28`；② 放量前可视需要向在线老客轻量推送 `0.2.28`，但不开启会击穿放量的 `minimumVersion` 强制过桥，允许离线老客从 `0.2.27` 直跳 `1.0.0` 并共享同一套 `0.2.28` 无损回退基线。
 
 ### C. AI 工程架构推荐提案（工程实施基线，M0 可按实测微调）
-- 以下具体技术选型由 AI 团队协同提出并经 4 轮对抗核验校准，**不属于写死的商业决策**，随 M0 验证与成本收益可平滑调整：三区物理目录（`electron/` + `vendor/` + `xingmang/`）及补丁预算门禁、`bundled-catalog/`、`Loopback Credential Broker`、历史保险箱视觉形态、`xm-cu-agent.exe` sidecar 协议、10 份 DoR 文档清单、以及两套工具链分层共存。
+- 以下具体技术选型由 AI 团队协同提出并经 5 轮对抗核验校准，**不属于写死的商业决策**，随 M0 验证与成本收益可平滑调整：三区物理目录（`electron/` + `vendor/` + `xingmang/`）及补丁预算门禁、`bundled-catalog/`、`Loopback Credential Broker`、历史保险箱视觉形态、`xm-cu-agent.exe` sidecar 协议、10 份 DoR 文档清单、以及两套工具链分层共存。
 
 ---
 
@@ -65,25 +65,29 @@
 3. **自签与未来切 Developer ID 的衔接预案**：
    - 在暂缓购买 Apple Developer ID（99 美元/年）期间，沿用现役免费自签证书可保证 Mac 老客原地静默覆盖升级（清晰告知自签期间版本更新会重置辅助功能/录屏 TCC 授权，并提供“一键直达系统设置”恢复向导）。
    - **未来采购 Apple Developer ID 时**：因 Squirrel.Mac Designated Requirement 钉死叶证书 SHA-1 与 Bundle ID 变更会重置 TCC 授权，切换前必须先用旧自签发一版极轻过渡引导版，引导老 Mac 用户手工下载拖入一次公证 DMG 覆写（完整保留 `realm-account-vault.ts` Keychain 拒权探针保护，误点拒绝绝不清空凭据库）。
-   - **macOS 系统版本三层基线（`13.0–13.3` vs `13.4` vs `13.5+`）**：核实 `0.2.27` 支持 `13.0+`，Orca `config/electron-builder.config.cjs:964` 声明整包最低系统为 **`13.4`**，而随包 Node 运行时下限为 **`13.5`**（`src/shared/node-runtime/node-runtime-pin.ts:148`），`< 13.5`（即 `13.4`）由 `macos-daemon-launchd.ts:102-106` 返回 `fallback / os-too-old` 改走桌面进程派生守护路径。因此必须**分三组验收**：① `13.0–13.3` 老 Mac 客户更新前明确提示系统限制并保留在旧版不强推闪退；② `13.4` 实测替代派生路径能正常启动与恢复会话（否则产品下限正式定为 `13.5`）；③ `13.5+` 验证随包 Node 运行时全功能。
+   - **macOS 系统版本三层基线（`13.0–13.3` vs `13.4` vs `13.5+`——拆清架构下限、更新拦截与告知机制）**：
+     - **架构下限与守护路径**：`0.2.27` 支持 `13.0+`；Orca 主包声明最低系统 **`13.4`**（`config/electron-builder.config.cjs:964`），随包 Node / 终端助手下限 **`13.5`**（`src/shared/node-runtime/node-runtime-pin.ts:148`，由 `config/scripts/macos/terminal-host-bundle/macos-terminal-host-bundle.cjs` 通过 `otool` 校验 minos，严禁将其下调或把 `13.5` 套到主包）。`13.4.x` 由 `macos-daemon-launchd.ts:102-106` 返回 `{ kind: 'fallback', reason: 'os-too-old' }` 走桌面进程派生守护路径（`macos-daemon-fork-reason.ts:21-26` 对 `os-too-old`/`not-eligible` 返回 `false`，属正常路径不触发拒绝降级）；`13.5+` 在已有 launchd 守护进程分阶段交接失败（`exited-before-ready`/`bootstrap-refused`）时由 `daemon-out-of-process-launcher.ts:144-155` 执行拒绝降级分支。
+     - **`13.0–13.3`「更新拦截」执行机制（仅作体验闸，非签名安全闸）**：`0.2.27` 锁定 `electron-updater@6.8.9`（`AppUpdater.js:348-379`）在 `isUpdateAvailable` 先过 `checkIfUpdateSupported` 再过放量，使用 `semver.lt(os.release(), updateInfo.minimumSystemVersion)` 按 **Darwin 内核版本**比较（若填两位 `"13.4"` 会抛错被 catch 吞掉仍判可用，填 `"13.4.0"` 因 `22.4.0 >= 13.4.0` 仍判可用，须使用 Darwin 内核版本号如 **`"22.5.0"`**，正式阈值以真实 13.3/13.4 内核映射实测锁定）；且 `app-builder-lib@26.15.3` 不会自动写入该字段。因此发布管线须**向双站 `latest-mac.yml` 显式注入 Darwin 内核版 `minimumSystemVersion`**，并在 `scripts/merge-macos-free-artifacts.cjs:98-100` 合并 arm64/x64 时**断言两架构字段一致**（不一致拒绝合并）。明确声明该字段不在 `scripts/update-manifest-signature.cjs:24-26` Ed25519 签名范围内，只防旧机下载不兼容包，最终启动硬拦截仍由 macOS LaunchServices 按 `LSMinimumSystemVersion: 13.4` 执行。
+     - **`13.0–13.3`「限制告知」真实限制与双路径方案**：核实未改造 `0.2.27` 收到 `update-not-available` 后会置空 `availableVersion`（`updater.ts:1301-1311,1806-1809`），导致 `release-notes.ts:62-71` 优先渲染随包 58 条说明而遮住远端 `releaseNotesText`、`VersionCard.tsx:53-60` 显示「已经是最新版本」；且 `service-status.ts:282,503,531-549,598-612` 的 `knownIssues` 仅按应用版本与 `mac/x64/arm64` 筛选（无法区分 `13.3`/`13.4`，填 `mac-13.3` 或带 URL 整条丢弃），`KnownIssueNotice.tsx:31-42,77` 固定展示「已知问题，正在修复」并追加「此问题与本机无关，修复后提示将自动消失。」且在首页已有专属提示时让位。因此采用双路径兜底：① 已备妥的 **`0.2.28`** 内置 macOS 版本判断，低于 `13.4` 时明确拒绝下载并给出中文说明提示留用 `0.2.28`；② 对错过 `0.2.28` 推送而留在 `0.2.27` 的老机，由 `latest-mac.yml` Darwin 内核版本阻断下载，并由官网下载页与客服说明提供站外系统要求与留用/回退指引（若辅以 `knownIssues`，须以带齐随包 58 条说明的 `0.2.27` 首页实际渲染全文验收，绝不向 `13.4+` 兼容用户误报不支持）。
+     - **三组验收边界**：① `13.0–13.3`（含 `0.2.28` 在线路径与错过过渡期的 `0.2.27` 手动/自动检查及手装 DMG：不下载不兼容包、原应用正常启动、不兼容用户能获知原因与留用路径）；② `13.4`（验证 `os-too-old` 桌面派生守护正常启动与恢复会话，不达标则正式产品下限改为 `13.5`）；③ `13.5+`（验证随包 Node 运行时全功能及已有 launchd 守护进程分阶段交接失败拒绝降级分支）。
    - **DMG 公证铁律**：一旦启用公证，必须遵循「`.app` 签名公证 → 先压 `ULFO`/`ULMO` → 对 DMG `codesign` → `notarytool` 公证 → `stapler staple`」，严禁公证后二次重压破坏票据。
 
 ### 2.4 Mihomo 残余代理兜底 & 老数据零改动保护 & 升级告知边界
 1. **2×`lstat` 极轻系统代理兜底**：彻底移除 30 MB Mihomo 内核与加速 worker；仅在主进程启动延迟阶段做 `lstat(<userData>/acceleration-development/proxy-lease.json)` 与 `.lock` 检查，99.9% 无残留用户 0 开销；一旦命中租约，**完整保留并执行老版 `restoreSystemProxyFromLease()` CAS 还原逻辑**（仅当系统代理仍指回星芒旧端口时还原，绝不覆盖用户自己的 Clash/代理设置）。同时保留 `stale-proxy-environment.ts` 清理子进程僵尸环境变量。
 2. **「0.2.27 历史保险箱」严禁复用写回型老接口**：
    - 新无限画布使用独立存储目录；`uninstall-cleanup.ts` 严禁触碰旧 `canvas-projects/`、`XingmangAI/`、`星芒画布/` 与 `chat-history/`；
-   - **纯只读与显式导出分离**：历史保险箱不得调用会改写 `lastOpenedAt` 的 `canvas-project-store.ts:open()`、在损坏/安全校验拒绝时把文件改名为 `.corrupt-*.bak` 的 `AiVideoTaskStore.read()`/`list()`（`ai-video-task-store.ts:403-423`）、自动导入新项目的 `canvas-window.ts` 双击导入器，或调用 `forgetLegacyHistory()` 清理索引的旧聊天读取函数；必须改为独立的零写入预览器 + 用户主动「导出副本到新位置」，并经“只读目录连续预览两次，原件哈希/`lastOpenedAt`/项目计数/已清空聊天及损坏占位文件均 0 变更”断言验收。
-3. **升级前已扣费在途任务的兼容性收件箱（明确 `0.2.27` vs `0.2.28` 回退边界与全恢复路径）**：针对 `0.2.27` 遗留的磁盘暂存图（实盘目录 `ai-unsaved-images/`，模块 `ai-unsaved-image-stash`）、在途画布视频与剪辑视频任务（`canvas-video-tasks/`、`chat-video-tasks/`），`1.0.0` 设立按 `(siteId, userId)` 隔离的只读接收与归档收件箱——升级后原账号登录可一次性续查取回并存入新 `v1` 目录（异号不可见，绝不写回老 `.xingcanvas` 项目文件，0 新增付费 POST）。同时因未改造的 `0.2.27` 不识别 `v1` 完成记录且 `ai-video-service.ts:783-805` 在“成片落盘”与“完成标记提交”之间中断时旧队列仍保留任务记录，正式支持的回退版本 `0.2.28` 须合入**覆盖登录自动续查、定时轮询与用户手动点击重试（`resumeRequest`/`useVideoStudio`）的全路径无上限 `v1` 交付记录识别**（**严禁仅依赖上限 100 条的旧 `finished` 表**，已交付直接定位成片、无法判定进入待核对而非返回 `null` 触发重提；同时明确强行退回未经改造的 `0.2.27` 无法识别跨目录完成标记）；验收须模拟「`0.2.27` 直升 + 成片落盘后回执前中断 → 回退 `0.2.28` → 再完成 101 单后点击首单重试」，断言新增生成 POST = 0、旧库 0 改写且每笔作品最多交付一次。
+   - **纯只读与显式导出分离 + OS 文件关联切号隔离**：历史保险箱不得调用会改写 `lastOpenedAt` 的 `canvas-project-store.ts:open()`、在损坏/安全校验拒绝时把文件改名为 `.corrupt-*.bak` 的 `AiVideoTaskStore.read()`/`list()`（`ai-video-task-store.ts:403-423`）、自动导入新项目的 `canvas-window.ts` 双击导入器，或调用 `forgetLegacyHistory()` 清理索引的旧聊天读取函数；必须改为独立的零写入预览器 + 用户主动「导出副本到新位置」，并经“只读目录连续预览两次，原件哈希/`lastOpenedAt`/项目计数/已清空聊天及损坏占位文件均 0 变更”断言验收。**同时修复 OS 文件关联入队串号漏洞**：若 1.0 保留 `.xingcanvas` 等文件关联（冷启动、Windows `second-instance`、macOS `open-file`），严禁沿用旧 `canvas-window.ts:1901-1938` 仅将路径入队 `projectFileQueue`、延后执行时再读 `authenticatedCanvasUserId()` 的逻辑——**必须在接收文件事件入队瞬间即绑定 `(siteId, userId, sessionRevision)`**，一旦切号、登出或会话版本失效，队列中剩余文件一律作废（严禁在新会话继续读取、展示或写库）；未登录态收到的文件须在登录后显式确认目标账号；所有旧项目打开一律默认只读预览，显式另存才在当前账号新存储创建副本。
+3. **升级前已扣费在途任务的兼容性收件箱（明确 `0.2.27` vs 正式回退包 `0.2.28` 边界）**：针对 `0.2.27` 遗留的磁盘暂存图（实盘目录 `ai-unsaved-images/`，模块 `ai-unsaved-image-stash`）、在途画布视频与剪辑视频任务（`canvas-video-tasks/`、`chat-video-tasks/`），`1.0.0` 设立按 `(siteId, userId)` 隔离的只读接收与归档收件箱——升级后原账号登录可一次性续查取回并存入新 `v1` 目录（异号不可见，绝不写回老 `.xingcanvas` 项目文件，0 新增付费 POST）。同时因未改造的 `0.2.27` 不识别 `v1` 完成记录且 `ai-video-service.ts:783-805` 在“成片落盘”与“完成标记提交”之间中断时旧队列仍保留任务记录，按产品负责人定案在 `1.0.0` 放量前**必须备妥并验证正式无损回退包 `0.2.28`**，合入**覆盖登录自动续查、定时轮询与用户手动点击重试（`resumeRequest`/`useVideoStudio`）的全路径无上限 `v1` 交付记录识别**（**严禁仅依赖上限 100 条的旧 `finished` 表**，已交付直接定位成片、无法判定进入待核对而非返回 `null` 触发重提；同时明确未改造的 `0.2.27` 不作回退目标）；验收须模拟「`0.2.27` 直升 + 成片落盘后回执前中断 → 回退 `0.2.28` → 再完成 101 单后点击首单重试」，断言新增生成 POST = 0、旧库 0 改写且每笔作品最多交付一次。
 4. **「升级前弹窗」vs「首启欢迎卡」两条路径严格拆分（不误用 `minimumVersion`）**：
    - 已核实 `0.2.27`（`update-install-prompt.ts:77-112, 383-398`）文案已固化且 Windows 标准账户与 Mac 闲时无窗路径会跳过提示；同时 `updater.ts:1267` 在 `Boolean(minimumRequired)` 为真时会**绕过 `stagingPercentage`**，且 `latest.yml` 切向 `1.0.0` 后无法靠 `minimumVersion: "0.2.28"` 强迫离线跳级老客先装 `0.2.28`。
-   - 因此 **“升级前 10 秒大版本专属弹窗”仅作为先推 `0.2.28` 过渡版（在 `latest.yml` 指向 `1.0.0` 前单推窗口期，且绝不开启会击穿放量的 `minimumVersion` 强挡）对当时在线老客的加强告知**；对于过渡期离线、直接从 `0.2.27` 跳级或手工安装包升级的老客，统一由 **`1.0.0` 首次启动过渡欢迎卡 + 历史保险箱 + 7 天 `0.2.28` 经典版回退直链** 兜底告知与退路，不再把无法靠 `0.2.27` 兑现的升级前弹窗当作唯一前置承诺。
+   - 因此 **“升级前 10 秒大版本专属弹窗”仅作上线前向当时在线老客轻推已验证 `0.2.28` 时的加强告知（绝不开启会击穿放量的 `minimumVersion` 强挡）**；对于离线或直接从 `0.2.27` 跳级以及手工安装包升级的老客，统一由 **`1.0.0` 首次启动过渡欢迎卡 + 历史保险箱 + 指向已验证 `0.2.28` 正式包的 7 天经典版回退直链** 兜底告知与退路，不再把无法靠 `0.2.27` 兑现的升级前弹窗当作唯一前置承诺。
 
 ---
 
 ## 3. 原仓演进、公开仓防抄袭隔离与构建架构
 
 ### 3.1 `v1-orca` 分区架构、唯一主进程归属与旧画布清理范围（工程推荐提案）
-留在原 PUBLIC 仓 `xufei5620/xingmang-ai-manager` 不锁仓：`main` 继续维护现有线上版本（`0.2.27` 及可选过渡版 `0.2.28`），新建 `v1-orca` 分支开发 `1.0.0`。推荐采用“物理三区 + 补丁预算门禁”与**唯一主进程归属**：
+留在原 PUBLIC 仓 `xufei5620/xingmang-ai-manager` 不锁仓：`main` 继续维护现有线上版本（`0.2.27` 及正式无损回退包 `0.2.28`），新建 `v1-orca` 分支开发 `1.0.0`。推荐采用“物理三区 + 补丁预算门禁”与**唯一主进程归属**：
 
 ```text
 03-ai-manager/ (branch: v1-orca)
@@ -101,8 +105,8 @@
 └── scripts/                     # 升级原有门禁 + 新增 verify-vendor-diff-budget / verify-brand-scrub 门禁
 ```
 
-- **唯一主进程归属与构建机制（M0 硬前置）**：`1.0.0` **严禁**再出现 `#2561` `esbuild host.cjs` 与双重主入口混乱——唯一合法主进程入口归属星芒 `electron/main.ts`（`tsc` 编译可审计）；`vendor/orca` 主进程通过内部 `electron-vite` 编译为明确边界的运行时子包由 `electron/adapters/` 按需加载（或在 M0 选定统一入口编译方案并二选一冻结），确保窗口/生命周期/更新/认证/退出清理仅存在单一主导主进程，消除“谁加载谁、谁管生命周期”的灰区。
-- **彻底删除旧 `canvas-v2` 的连带清理范围（T13/T14）**：删除 `canvas-v2/` 不得只删目录，必须在 M0/M2 同步清理或更新：`src/App.tsx`（legacy 树调用）与 `electron/ipc-contract.ts:1811`（`canvas:open`）、`electron/preload.ts:203`、`scripts/verify-canvas-renderer-boundary*`、`scripts/verify-canvas-provenance*`、`scripts/sync-canvas-kernel.mjs`、`scripts/canvas-kernel-source.cjs`、`package.json` 中的 `canvas:prepare` / `copy-canvas-assets`、`.github/workflows/*` 及 `.github/CODEOWNERS`；并明确迁移新 `WebContentsView` 画布到独立校验规则，防止删目录即导致旧门禁与 CI 全红。
+- **唯一主进程归属与构建机制（M0 硬前置）**：明确事实区分——`#2561` 原型里的 `start-real.cjs:59-105` + `login-first.patch:63-79` 是在同一 Electron 主进程内加载 `host.cjs` 模块（并非同时拉起两套 Electron 主程序），但其运行时动态外挂拼装与职责分叉不利于长期安全审计。因此 `1.0.0` 禁止沿用外挂 `host.cjs` / 补丁注入，唯一主进程入口归属星芒 `electron/main.ts`（`tsc` 编译可审计），`vendor/orca` 主进程通过内部 `electron-vite` 编译为明确边界的运行时子包由 `electron/adapters/` 按需加载；**最终按“一次正式启动中窗口生命周期、认证、更新、退出清理是否各有唯一负责人”验收**（不把模块文件数当进程数）。
+- **彻底删除旧 `canvas-v2` 与退役旧创作页写入路径的连带清理范围（T13/T14）**：删除 `canvas-v2/` 不得只删目录，必须在 M0/M2 同步清理或更新：`src/App.tsx`（legacy 树调用，若涉及调整须先明确 T14 范围）与 `electron/ipc-contract.ts:1811`（`canvas:open`）、`electron/preload.ts:203`、`src/renderer-v2/features/create/CreatePage.tsx:549,661-668`（多片段「片段合成」卡片）与 `CreatePage.tsx:365-391`（关联失效时经 `canvas:open-video-project` 调 `electron/video-studio-to-canvas-migration.ts:535-558` 创建并写回旧格式工作流）、`canvas-window.ts:1901-1938` 裸路径导入队列、`scripts/verify-canvas-renderer-boundary*`、`scripts/verify-canvas-provenance*`、`scripts/sync-canvas-kernel.mjs`、`scripts/canvas-kernel-source.cjs`、`package.json` 中的 `canvas:prepare` / `copy-canvas-assets`、`.github/workflows/*` 及 `.github/CODEOWNERS`；并明确迁移新 `WebContentsView` 画布到独立校验规则。在产品交互侧须保证：V1.0 首版界面不出现无法履约的「片段合成」入口，旧视频/旧项目打开走只读预览且重复打开不多建项目（显式导出/另存才写新存储），新媒体“添加到画布”指向新存储。
 
 ### 3.2 PUBLIC 公开仓防换皮、法务边界与许可证合规清单
 1. **“引擎开源、商业燃料云端化 + 逻辑能力 ID 契约”**：公开仓只保留通用渲染器、协议骨架与 1 套 Demo 模板；精选电商双槽工作流配方、高转化提示词、模型评测倍率与能力路由表**全部脱离 Git 仓**，客户登录星芒账号后由主进程拉取（并做本地签名缓存兜底）。模板引用逻辑能力 ID（如 `xm.ecom.promo.v1`）而非裸模型名，防止同行 1 小时克隆换皮。
@@ -127,9 +131,9 @@
 
 ## 4. Orca 去上游云、双层安全底线与品牌重构清单
 
-### 4.1 两种低门槛 UI 融合路线（`[待用户拍板]`）
-- **方案 A（工程推荐：双壳共用一个底座）**：默认启动至升级版 `renderer-v2` 极简白话创作壳（零研发黑话、稳定轻量），一键切入完整 Orca 极客工作台；两套壳共享同一份主进程账号/会话/画布与项目存储；
-- **方案 B（单工作台内切换胶囊）**：直接在 Orca 主窗内由顶部「标准创作｜极客工作台」胶囊一键折叠/展开完整工程能力。两种方案均保留全量 Orca 本地研发工具（Worktree/多 Agent/PTY/Diff/内嵌浏览器/Automations/MCP/模拟器/SSH），均不对研发功能做付费分层阉割。
+### 4.1 已定案的低门槛 UI 融合路线（单工作台内胶囊切换）
+- **定案形态（不另建分离的 `renderer-v2` 双壳产品）**：直接在单一 Orca 主工作台内提供顶部/侧栏 **「标准创作 ｜ 极客工作台」一键切换胶囊**，通过视图折叠、首页入口简化与白话文案隔离实现普通付费客户的低门槛创作体验，1 秒切开即还原全量 Orca 本地研发工具（Worktree/多 Agent/PTY/Diff/内嵌浏览器/Automations/MCP/模拟器/SSH），均不对研发功能做付费分层阉割。
+- **模式切换硬验收**：模式切换期间持有未保存无限画布草稿 0 丢失；切回后再切换账号时，旧会话、待审批操作与待处理文件 0 串号。
 
 ### 4.2 去上游云「3 禁删 + 10 处真实出网源拔除」与诚实边界
 - **诚实功能边界声明**：上游 `mobile relay`、官方插件市场、`artifacts share`（云分享）与云端 `connector` 原生强绑定 Orca 官网云服务；**彻底断云后，这四类远端依赖功能将明确移除或降级为本地能力**（其余本地工作台能力全数保留）。
@@ -169,7 +173,7 @@
 ### 5.3 双站（`new-api` vs `sub2api`）真实差异排查与平权实现
 - 源码核实表明 `0.2.27` 中 `solov-api`（`api.solov.cc`）视频生成被 `bootstrap/ai-services.ts` 硬编码禁用、全仓未接 `/v1/audio/speech`、且 `sub2api` 缺少 `GET /api/user/models?group=`、价目接口与 `X-Oneapi-Request-Id` 对账；同时 `sub2api` 余额不足返 403 `billing_error` 会被 `infinite-canvas` 误判为 `MODEL_AUTH`；另外 **`sub2api` 用量记录本身已直接返回美元实付 `actual_cost` 与倍率前费用 `total_cost`（`sub2api-relay-backend.ts:113-122`、`UsageDetails.tsx:56-95`），不应强绑余额查询才能换算显示，且实付严禁用 `total_cost` 兜底**。
 - **平权实现规范**：
-  1. 开工前（M0 `09-sub2api-parity-recon.md`）先实测确认 `xm.solov.cc` 与 `api.solov.cc`（含各自线路 2 `xm-direct`/`api-direct` nginx 白名单）对 `/v1/videos`、`/v1/audio/speech`、`/v1/images/edits` 及 `chat/completions` 音频模态的放通情况；
+  1. 开工前（M0 `09-sub2api-parity-recon.md`）先只读实测确认 `xm.solov.cc` 与 `api.solov.cc`（含各自线路 2 `xm-direct`/`api-direct` nginx 白名单）对 `/v1/videos`、`/v1/audio/speech`、`/v1/images/edits` 及 `chat/completions` 音频模态的放通情况；**并同步只读核验定制版 `xm.solov.cc` `/api/log/self` 返回的 `id` 字段语义（数据库真实主键 vs 上游展示序号）以及 `request_id` 筛选与 `total` 行为**；
   2. 客户端全面摘除对 `solov-api` 的硬禁用，为 `infinite-canvas` 代理桥统一接入 `classifySub2apiBillingFailure` + `classifyRelayQuotaFailure` 错误归类，并在双站各自校验 `openai-image`（`image[]`/`output_format`）与 `openai-chat-image`（`extra_body.google.image_config`）参数适配；在 **`usage-ledger` 构造账本行边界**直接保留可空 `actualCostUsd`、`totalCostUsd`（单列倍率前费用）与 `billingType`（**严禁先压平为标量 `quota`**），对 `sub2api` **实付栏仅读取有效 `actualCostUsd`**（`0` 显示 `$0.00`，缺失留 `null` 显示 `—`，**严禁用倍率前费用 `totalCostUsd` 兜底**），同步标明「订阅额度」vs「账号余额」扣费来源（绝不把订阅消耗解释为现金余额扣款），彻底与余额查询解耦并拆开 `costAvailable` 与 `scanTruncated`（5 笔对照：仅倍率前 0.75、余额实付 0.75、订阅抵扣 0.75、实付 0 且倍率前 0.50、双缺失，在余额成功/失败两态下均显示「`—`、余额 `$0.75`、订阅 `$0.75`、余额 `$0.00`、`—`」，均不报扫描截断）；
   3. **`new-api` 防 429 护栏**：所有目录查询必须走 `GET /api/user/models?group=`，**严禁**让多 Agent 或画布扫描触发消耗 `CriticalRateLimit`（20 次/20 分钟封 IP）的 Key 明文接口；`sub2api` 侧加分组模型本地 TTL 缓存 + 单分组签发防抖锁；
   4. 界面严格按 **「当前账号实际可用模型 ∩ 该站已验证通过的协议族」** 动态亮灯：未上音频模型时自动隐藏「音频创作」Tab，一旦中转站上线并更新云端能力表，老客户端免升级自动亮灯生效。
@@ -228,10 +232,10 @@
   - 卡片标题统一为 **「余额使用确认」**，写明任务内容、**人民币估算费用**、**余额扣前/扣后对比**，明确说明 **“从星芒账户余额扣除，不额外扣微信/支付宝”**，附“单次 Agent 自动任务最高花费封顶”滑块；主进程增设防提示词注入化整为零的**会话/小时硬预算熔断**。
   - **失败与断网严格分 4 态展示与控制（严格区分本地 `requestId` 与响应头 `x-oneapi-request-id`）**：
     1. **未提交**（发前参数校验失败、输出目录可写性与 `unconfirmed` 请求记录落盘任一失败、发前 402/403 明确余额不足）：提示「请求未提交，本次未扣费」，**彻底取消 `0.2.27` `ai-video-service.ts:942-957` “`markUnconfirmed` 写失败仍放行发包”行为**——记录不可持久化时严禁发出生成 `POST`（模拟 POST = 0），仅在确未出网时允许重试；
-    2. **明确失败与 NEW 站查账严格确认（吸收 `5000752159` + `5000779254` 反例）**：服务端 4xx 明确拒收或异步任务 `failed` 时，严禁沿用旧 `new-api-client.ts:2187`（缺/null/字符串 `quota` 退回 `0`）与 `canvas-run-charges.ts:132-152`（连查两轮无匹配行也判 `settled 0`）逻辑；**仅当匹配当前「站点 + 账号 + 服务端 `x-oneapi-request-id`」的完整日志行中有效 numeric 金额明确为 `0` 时，才允许标注「已确认未扣费」**（缺字段、查无行、两轮查询均报错均保持待核对态）；对于写入 `unmatched` 后迟到落账的日志，同归属有效会话下允许只读复查并按旧状态版本 CAS 条件刷新为实扣正数（保留并发写入保护、`POST = 0`）；同时在 `bootstrap/ai-services.ts` 对账入口与 `canvas-run-charges.ts:275-286` **保留 `(site, userId, logId)` 日志行 ID 去重**，彻底防跨页重叠行（如 `r1` 重现）双倍累加；`api` 站及未查实前一律显示「任务失败，实际扣费以账单明细为准」；**一旦此前已拿回持久化 `taskId` 且轮询遇到 `403`，绝不允许降级标为「未提交」**；
+    2. **明确失败与 NEW 站查账严格确认（撤销 `logId` 伪去重，改为可证明完整账单校验）**：上游 `new-api`（`rc.24`/`rc.45` `GetUserLogs -> formatUserLogs -> assignDisplayLogIds`）会将日志 `id` 赋为分页展示序号 `startIdx + i + 1`（头部插入新行即致同一条明细在相邻页从 100 变成 101），且旧 `canvas-run-charges.ts:275-286` 会在每个请求号命中首条后提前停翻页（将跨第 100/101 页的 `0, 25` 错算为 `settled 0`），或因单页含无效 `id` 行导致解析后不足页宽而提前止步；因此**正式撤销以 `(site, userId, logId)` 判定已去重**。新规范强制：**以可证明完整的账单为准**——优先使用 `new-api-client.ts:3929-3946` 既有的 `request_id` 筛选缩小范围，强制核对站点+账号归属、原始条数、零解析损失及 `total` 一致性（跨页合并必须依赖经 M0 实测确认的稳定明细标识与一致分页依据，严禁仅因请求号或金额相同合并独立明细）；**仅当完整覆盖当前「站点 + 账号 + 服务端 `x-oneapi-request-id`」全部有效消费记录且有效 numeric 金额明确为 `0` 时，才允许标注「已确认未扣费」**（缺/null/非数值 `quota`、查无行、两轮报错、序号漂移、无进展、解析损失、超出翻页预算或无法排除漏行时，一律保持待核对态）；对于写入 `unmatched` 后迟到落账的日志，同归属有效会话下允许**受限次/冷却约束的手动点击「重新查账」或限次只读复查**，按旧状态与版本 CAS 条件刷新为实扣正数（保 `canvas-run-charges.test.ts:386-403` 并发写入保护、`POST = 0`），**严禁退回每轮自动重查，且已结算单再次 `schedule` 新增查账 = 0 次**；`api` 站及未查实前一律显示「任务失败，实际扣费以账单明细为准」；**一旦此前已拿回持久化 `taskId` 且轮询遇到 `403`，绝不允许降级标为「未提交」**；
     3. **结果待核对 / 首包前断线超时**（无响应头账单 ID 或已得 `taskId` 但轮询中断）：写前按本地 `requestId` 落盘锁定并跨重启保留待核对态（仅有本地 `requestId`、无 `taskId` 时不承诺必可自动取回），**UI 禁止自动重发或新起同类扣费提交**；同时**严禁沿用 `ai-video-task-store.ts:360-361` 固定 100 笔上限静默淘汰最早一笔待核对记录**——改为安全扩容或在容量满时先拒绝新付费提交，确保新单取消、重启或回退后未闭环旧单永不被挤掉返回 `null`；
     4. **已扣费但保存/下载失败（按实际恢复凭据严格细分 4 路）**：① 若 `ai-unsaved-image-stash` 已成功落盘（`disk`）或持有服务端可续查 `taskId`，提示「清理空间后重启/运行期间自动存入」；② 若**仅保留在内存（`memory`，`ai-image-service.ts:275`）**，**必须提示「退出后将丢失！请暂勿退出星芒，先清理空间等待原进程补存，勿重新生成」**；③ 若协议适配器允许返回临时下载 URL（非直接字节且无 `taskId`）而在下载阶段中断（`ai-image-service.ts:731-819`），须以 `(siteId, userId, projectId, requestId)` 隔离暂存防止跨账号/同请求号互相覆盖，**暂勿退出、提供「重新下载原图」**并防双击重发（`403/404/410` 过期即清理入口并引导核对原单；若 1.0 全部收口为直接收字节则以协议白名单与适配器单测封闭该路径）；④ 若磁盘、内存与链接均未保住（`null`），直白提示「暂无可恢复本地副本，请勿直接重试并核对原单」；全部子路径均断言总生成 `POST = 1`。
-- **双渠道遥控（V1.0 范围收窄为纯消息渠道）**：V1.0 直接复用 `0.2.27` `codex-remote-*` 飞书/微信基础设施抽象共享执行目标，结合 Orca 飞书 3 秒扫码建应用；高危桌面动作必须经过 10 分钟一次性审批卡片确认。由于配套手机客户端排在 V1.2，V1.0 不向外承诺独立的手机扫码端入口。
+- **双渠道遥控（纳入 V1.0 首版纯消息渠道）**：V1.0 直接复用 `0.2.27` `codex-remote-*` 飞书/微信基础设施抽象共享执行目标，结合 Orca 飞书 3 秒扫码建应用；高危桌面动作必须经过 10 分钟一次性审批卡片确认。由于配套手机客户端排在 V1.2，V1.0 不向外承诺独立的手机扫码端入口。
 - **三合一脱敏诊断包**：一键汇总 ① 星芒核心日志/自检/线路摘要 + ② Orca daemon/MCP 握手日志 + ③ 画布协议与错误日志，强制过 `redaction-patterns.ts` + 路径脱敏，**硬排除**电脑操控截图、聊天正文、画布提示词正文、遥控凭据及所有 Key/Cookie/Token。
 
 ### 7.4 全新品牌视觉规范要求
@@ -249,34 +253,35 @@
 5. `05-cloud-configs-schema.md`（`model-capabilities.json` 与纯数据模板 JSON Schema、禁止主进程 `new Function`、Ed25519 域分离签名、确认卡阈值）
 6. `06-mcp-and-remote-control.md`（画布 MCP 原语清单、主进程硬预算、`xm-cu-agent.exe` 协议、三层黑名单、飞书去重与诊断包结构）
 7. `07-orca-debrand-checklist.md`（全量云源头清理含 `connector/push/share`、`3 禁删 + 10 拔钉`、白标词条与未登录冻结流）
-8. `08-upgrade-and-rollback-sop.md`（Ed25519 v1+v2 双签、`0.2.27` vs 可选 `0.2.28` 过渡、macOS 13.0–13.3/13.4/13.5+、Mihomo CAS、应急停推/回滚 SOP）
-9. `09-sub2api-parity-recon.md`（实测验证 `api.solov.cc` 与 `xm.solov.cc` 视频/音频/编辑/直连白名单真实能力表）
+8. `08-upgrade-and-rollback-sop.md`（Ed25519 v1+v2 双签、正式无损回退包 `0.2.28` 构建演练与可选轻推、`0.2.27` 离线直跳、`latest-mac.yml` Darwin 内核版 `minimumSystemVersion` 注入与双架构一致校验、macOS `13.0–13.3`/`13.4`/`13.5+` 含 `13.5+` 拒绝降级、Mihomo CAS、应急停推/回滚 SOP）
+9. `09-sub2api-parity-recon.md`（只读实测验证 `api.solov.cc` 与 `xm.solov.cc` 视频/音频/编辑/直连白名单真实能力表，及 `xm.solov.cc /api/log/self` `id` 语义与 `request_id`/`total` 行为）
 10. `10-qa-acceptance-matrix.md`（全功能自动化/真机签核基线）
 
-### 8.2 实施路线与工期现实校准（随 B 区第 1 题拍板锁定）
-- **工期实情**：如实校准，若 V1.0 一次涵盖全量能力（Orca 工作台 + 新画布 + 电脑操控 sidecar + 离线语音 + 云端能力表/模板 + 画布 MCP + 飞书微信遥控 + 双层安全清债），按 Orca 约 4.2 万文件规模实际研发/加固周期约 **3~4 个月**（原估 7.5~8.5 周过于乐观）；若按 B 区推荐分期发布（V1.0 先落核心融合体、增值独立模块紧随 V1.0.5/V1.1），首版节奏才可稳妥控制。待用户对 B 区拍板后立即冻结阶段排期：
-  - **M0（基建与空壳升降级）**：物理备份 3 处未提交本地目录；冻结 10 份契约与唯一主进程归属；搭建分层构建与门禁；清空 `heic-to` LGPL 依赖并清理 `canvas-v2` 残留；真机跑通老版本 → M0 空壳 → 回退还原验证。
-  - **M1（星芒底座 + Orca 去云换皮 + 双层安全底线）**：接入强登录、Loopback Broker、L1/L2/L3 CLI、双站平权；落地 Orca 去云（含 `connector/push/share`）与 6 条安全底线；UI 按 B 区最终拍板落地（双壳共底座 或 工作台胶囊切换）。
-  - **M2（新无限画布 + 计费对账 + 历史预览）**：`dist-canvas/` + `WebContentsView`（`new Function` 禁入主进程）+ 自研多租户存储 + 4 态确认与 NEW/SUB 对账修复 + 历史只读预览/兼容收件箱。
-  - **M3（增值能力集成：视 B 区拍板进 V1.0 或 V1.0.5/V1.1）**：画布 MCP、`xm-cu-agent.exe` + 360/火绒/Defender 过白、COS/R2 离线语音、飞书微信遥控与三合一诊断包。
+### 8.2 V1.0 全量实施路线与工期基线（已按最终拍板锁定）
+- **工期与交付范围已定案**：产品负责人已正式拍板 **全量能力一次进入 V1.0 首版交付**（Orca 单工作台 + 星芒双站闭环 + 新无限画布全能力 + Windows/Mac 电脑操控 sidecar + 离线语音 + 飞书微信遥控 + 三合一诊断包 + 历史保险箱/恢复收件箱 + 双层安全清债），接受按 Orca 约 4.2 万文件规模估算的 **3~4 个月** 完整研发与安全加固周期：
+  - **M0（基建与空壳升降级）**：物理备份 3 处未提交本地目录；冻结 10 份契约与唯一主进程归属；搭建分层构建与门禁；清空 `heic-to` LGPL 依赖并清理 `canvas-v2` 残留；**同期在 `main` 备妥并验证改造版 `0.2.28` 正式无损回退包**；真机跑通老版本 → M0 空壳 → 回退还原验证。
+  - **M1（星芒底座 + Orca 去云换皮 + 双层安全底线）**：接入强登录、Loopback Broker、L1/L2/L3 CLI、双站平权；落地 Orca 去云（含 `connector/push/share`）与 6 条安全底线；落地 Orca 单工作台顶部/侧栏「标准创作｜极客工作台」一键胶囊折叠切换。
+  - **M2（新无限画布 + 计费对账 + 历史预览）**：`dist-canvas/` + `WebContentsView`（`new Function` 禁入主进程）+ 自研多租户存储 + 4 态确认与完备账单对账 + OS 文件关联入队会话绑定 + 历史只读预览/兼容收件箱（退役旧 `CreatePage` 拼片与写回路径）。
+  - **M3（V1.0 必选增值能力集成）**：画布 MCP、`xm-cu-agent.exe` + 360/火绒/Defender 过白、COS/R2 离线语音、飞书微信遥控与三合一诊断包。
   - **M4（盲测灰度 → 阶梯放量）**：内部测试通道 3~5 天（含 **5~10 位真实非技术付费客户盲测**）→ 回滚验收 → 主通道阶梯放量与 1 分钟远程熔断值守。
 
-### 8.3 9 大模块上线验收矩阵
-1. **M-Auth**：强登录拦截；`xm`/`api` 双站登录/找回/记住密码/多号切换；切官方账号；未登录 Orca daemon 进程 = **0**。
-2. **M-Orca Debrand & Security**：5 分钟抓包原厂域名请求 = **0**（含 `connector/push/share`）；与本机原版 Orca 共存 0 锁/配置冲突；全端无 Orca 展示词与链接；消除 `precheck-runner.ts` `shell:true` 与安装器 `taskkill /IM`，通过 Orca 6 条安全底线、`AGENTS.md` 例外登记与 `heic-to` (LGPL-3.0) 清理/隔离校验。
-3. **M-Orca Workbench**：Worktree、PTY 终端、内嵌浏览器、Agent 编排、Diff/PR、Automations、模拟器、SSH 在 Win/Mac 全绿；保留 `#2561` 行为对照测试基线并验证“剥离 Claude Agent SDK 后其余工作台与画布可独立构建运行”；唯一主进程入口与 `canvas-v2/` 全连带清理（含 legacy `App.tsx`/`ipc-contract:1811`/CI 脚本）通过门禁。
-4. **M-CLI**：无 Node 洁净机按需安装（保留 npm SHA-512 对账）；L1 工作台默认隔离（含打包态空目录 0 创建外部文件）/ L2 显式授权接入与 UI 一键恢复（含接管后用户手动改文件不静默抹掉、切换 `CODEX_HOME=A→B` 后撤销保持 `B` 原文件 0 变更，明示空目录卸载范围）/ L3 双会话重启精确 `(siteId, userId)` 来源粘性全部实测过关；Grok/Claude/Codex 中转保护项与权限保留（按缺项/`true`/`false` 三态）与「允许自动修复托管钩子」正交拆测，经同进程与新进程重启两轮读回验证无钩子回流，分别加面板与底层多工具子集回归约束，并加 Antigravity「打开同站保 `gateway.custom` 与用户菜单 / 换线按原快照 / 切回官方无损原文还原」回归。
-5. **M-MCP**：全量画布 MCP 握手 100%；子进程环境中无明文 `sk-`。
-6. **M-Canvas**：四视图切换；双站生图/改图/**单段视频生成与保存**（不含多段时间轴拼接）/电商双槽/本地 ONNX 4x 放大；主进程禁止 `new Function` 自定义脚本并正反验证；4 态余额确认与 NEW/SUB 精准对账（含输出目录可写但请求记录写失败时 `POST=0`、有 `taskId` 轮询遇 `403` 不回退“未提交”、NEW 缺字段/字符型/连查无行不判 `settled 0`、只读复查 `unmatched` 刷新迟到正数与 `(site, userId, logId)` 跨页去重、预置 100 笔待核对+新单取消重启/回退后最早一笔仍保留待核对态不返回 `null`、内存暂存不退出提示及临时 URL 跨号隔离与防双击重下）；`(siteId, userId)` 与 `(siteId, userId, sessionRevision)` 双断言；非 C 盘迁移重装不丢图；`window.xingmang === undefined`。
-7. **M-Cloud**：签名通过即热更新，篡改 1 字节/旧时间戳 100% 退回随包兜底；断网零白屏；`service-status.json` 原样保留 `v1` `releaseGuardSignature` 兼容 `0.2.27`，新增 `switchesUpdatedAt`（同步写入本地开关缓存）与独立 `serviceSwitchesSignature`（`v2`），通过「乱序不覆写、重启保留、新戳显式解除」及「未改动 `0.2.27` 与 `1.0` 共读同份发布样例：`0.2.27` 照常采纳新增 `badVersions`，`1.0` 重启后拒绝晚到的旧开关」联合回归。
-8. **M-Control & Speech & Vault**：黑名单拦截 10/10；急停 `< 300ms`；360/火绒零连坐隔离；241 MB 模型断网续传成功；诊断包 0 密文泄露；`0.2.27` 历史保险箱在只读目录连续预览 2 次 0 改写（不触发 `.corrupt-*.bak` 重命名），预置暂存图(`ai-unsaved-images/`)+双类在途视频跨升级进收件箱且模拟「`0.2.27` 直升与成片落盘后回执前中断 → 回退 `0.2.28` → 再完成 101 单后点击首单手动重试」，新增生成 `POST=0`、旧库 0 改写、每笔作品最多交付一次。
-9. **M-Upgrade & Rollback**：`0.2.27`/（若采用 `0.2.28` 过渡）含加速残留代理原地覆盖 1.0；macOS 分组验证 `13.0–13.3`（更新前提示留原版）/ `13.4`（`macos-daemon-launchd` 替代路径启动与恢复）/ `13.5+`（随包运行时）；核对双站正式包身份锚点唯一保持 `com.xingmang.ai.manager`（及 `productName`/exe 名一致）；`service-status` 分别验收 `rollout` 停自动放量、`badVersions` 拒手动更新与自动退回；安装包双向无损覆盖；核验最终双包内服务选站、欢迎页客服、反馈二维码与更新源四项，且故意交换两站服务 JS 被门禁报错拒绝。
+### 8.3 10 大模块 V1.0 首发上线验收矩阵（全项均为 `[V1.0 首发必测]`）
+1. **M-Auth** `[V1.0 首发必测]`：强登录拦截；`xm`/`api` 双站登录/找回/记住密码/多号切换；切官方账号；未登录 Orca daemon 进程 = **0**。
+2. **M-Orca Debrand & Security** `[V1.0 首发必测]`：5 分钟抓包原厂域名请求 = **0**（含 `connector/push/share`）；与本机原版 Orca 共存 0 锁/配置冲突；全端无 Orca 展示词与链接；消除 `precheck-runner.ts` `shell:true` 与安装器 `taskkill /IM`，通过 Orca 6 条安全底线、`AGENTS.md` 例外登记与 `heic-to` (LGPL-3.0) 清理/隔离校验。
+3. **M-Orca Workbench** `[V1.0 首发必测]`：Worktree、PTY 终端、内嵌浏览器、Agent 编排、Diff/PR、Automations、模拟器、SSH 在 Win/Mac 全绿；单工作台顶部/侧栏「标准创作｜极客工作台」胶囊切换验证「切换时持有未保存画布 0 丢失、切换后再切账号旧会话与待审批 0 串号」；保留 `#2561` 行为对照测试基线并验证“剥离 Claude Agent SDK 后其余工作台与画布可独立构建运行”；唯一主进程归属（按一次正式启动中生命周期、认证、更新、退出清理各有唯一负责人验收）与 `canvas-v2/` 全连带清理（含 legacy `App.tsx`/`ipc-contract:1811`/CI 脚本）通过门禁。
+4. **M-CLI** `[V1.0 首发必测]`：无 Node 洁净机按需安装（保留 npm SHA-512 对账）；L1 工作台默认隔离（含打包态空目录 0 创建外部文件）/ L2 显式授权接入与 UI 一键恢复（含接管后用户手动改文件不静默抹掉、切换 `CODEX_HOME=A→B` 后撤销保持 `B` 原文件 0 变更，明示空目录卸载范围）/ L3 双会话重启精确 `(siteId, userId)` 来源粘性全部实测过关；Grok/Claude/Codex 中转保护项与权限保留（按缺项/`true`/`false` 三态）与「允许自动修复托管钩子」正交拆测，经同进程与新进程重启两轮读回验证无钩子回流，分别加面板与底层多工具子集回归约束，并加 Antigravity「打开同站保 `gateway.custom` 与用户菜单 / 换线按原快照 / 切回官方无损原文还原」回归。
+5. **M-MCP** `[V1.0 首发必测]`：全量画布 MCP 握手 100%；子进程环境中无明文 `sk-`。
+6. **M-Canvas** `[V1.0 首发必测]`：四视图切换；双站生图/改图/**单段视频生成与保存**（不含多段时间轴拼接）/电商双槽/本地 ONNX 4x 放大；主进程禁止 `new Function` 自定义脚本并正反验证；4 态余额确认与 NEW/SUB 完备账单对账（含输出目录可写但请求记录写失败时 `POST=0`、有 `taskId` 轮询遇 `403` 不回退“未提交”、NEW 缺字段/字符型/连查无行不判 `settled 0`、**使用 `request_id` 筛选+校验归属/原始条数/零解析损失/`total`，跨页 `0, 25`/头部插行 `100→101` 展示序号漂移/首页含 1 条无效行解析剩 99 行截断均保持待核对不判 `settled 0` 也不双倍累加**、限次/手动只读复查 `unmatched` CAS 刷新迟到正数且**已结算单再次 `schedule` 新增查账 `0` 次**、预置 100 笔待核对+新单取消重启/回退后最早一笔仍保留待核对态不返回 `null`、内存暂存不退出提示及临时 URL 跨号隔离与防双击重下）；`(siteId, userId)` 与 `(siteId, userId, sessionRevision)` 双断言；非 C 盘迁移重装不丢图；`window.xingmang === undefined`。
+7. **M-Cloud** `[V1.0 首发必测]`：签名通过即热更新，篡改 1 字节/旧时间戳 100% 退回随包兜底；断网零白屏；`service-status.json` 原样保留 `v1` `releaseGuardSignature` 兼容 `0.2.27`，新增 `switchesUpdatedAt`（同步写入本地开关缓存）与独立 `serviceSwitchesSignature`（`v2`），通过「乱序不覆写、重启保留、新戳显式解除」及「未改动 `0.2.27` 与 `1.0` 共读同份发布样例：`0.2.27` 照常采纳新增 `badVersions`，`1.0` 重启后拒绝晚到的旧开关」联合回归。
+8. **M-Vault & Recovery Inbox** `[V1.0 首发必测]`（独立运行、不依赖操控与语音模块）：`0.2.27` 历史保险箱在只读目录连续预览 2 次 0 改写（不触发 `.corrupt-*.bak` 重命名）；预置有旧视频且关联项目不存在的账号，验证 V1.0 首版界面不残留无法履约的「片段合成」卡片、旧作品只读打开且重复打开不多建项目、新媒体指向新存储；冷启动 / Windows `second-instance` / macOS `open-file` 连续投递两份不同 `.xingcanvas` 并在首份读取挂起时模拟 `A→B` 与 `A→B→A` 切号，断言入队瞬间即绑定 `(siteId, userId, sessionRevision)`、失效后第二份不读不展不写库且未登录投递需登录后显式确认；预置 `ai-unsaved-images/` + 双类在途视频跨升级进收件箱并模拟「`0.2.27` 直升 + 成片落盘后回执前中断 → 回退 `0.2.28` → 再完成 101 单后点击首单手动重试」，新增生成 `POST=0`、旧库 0 改写、每笔作品最多交付一次。
+9. **M-Control & Speech & Remote & Diagnostics** `[V1.0 首发必测]`：电脑操控黑名单拦截 10/10、急停 `< 300ms`、360/火绒零连坐隔离；241 MB 离线语音模型断网续传成功；飞书/微信遥控与 10 分钟一次性审批卡；三合一诊断包 0 密文泄露。
+10. **M-Upgrade & Rollback** `[V1.0 首发必测]`：已备妥验证的 `0.2.28` 回退包与 `0.2.27` 直升（含加速残留代理）原地覆盖 `1.0`；双站 `latest-mac.yml` 校验显式注入 Darwin 内核版 `minimumSystemVersion`、`scripts/merge-macos-free-artifacts.cjs` 两架构一致性断言与主包(`13.4`)/助手(`13.5`)各自 `Info.plist`+`otool`；macOS 分组验证：① `13.0–13.3` 分测 `0.2.28` 在线检查与「错过过渡期、几周后首次上线的带齐 58 条随包说明且首页已有专属提示的 `0.2.27`」自动/手动检查及手装 DMG（验证不下载不兼容包、原应用正常启动、不向 `13.4+` 误报、不兼容用户能获知原因与留用路径）；② `13.4`（`macos-daemon-launchd` 替代路径启动与恢复）；③ `13.5+`（随包运行时及**已有 launchd 守护进程分阶段交接失败拒绝降级分支**，断言旧守护仍服务、旧会话可恢复、同一端点无第二实例）；核对双站正式包身份锚点唯一保持 `com.xingmang.ai.manager`（及 `productName`/exe 名一致）；`service-status` 分别验收 `rollout` 停自动放量、`badVersions` 拒手动更新与自动退回；安装包双向无损覆盖；核验最终双包内服务选站、欢迎页客服、反馈二维码与更新源四项，且故意交换两站服务 JS 被门禁报错拒绝。
 
 ### 8.4 灰度防线与全量翻车应急 SOP
 - **前置修复硬门槛（`origin/main` 已证实漏洞 + `0.2.27` 验签兼容约束）**：1.0 上线依赖 `service-status.json` 的 `featuresOff` 做 5 模块紧急熔断前，**必须先修复 `electron/updater.ts:1403-1406` 无时间戳检查即覆写 `serviceSwitchesPatch`（会被 CDN/直连节点乱序旧状态清空 `featuresOff`）以及 `service-status.ts:578-584` 开关缓存缺时间戳的问题**；同时严禁改动既有 `service-status.ts:656-735` 的 `v1` `releaseGuardFields`/`releaseGuardSignature`（避免未改造 `0.2.27` 验签失败而连 `badVersions` 一起丢弃），改为**原样保留 `v1` 签名兼容 `0.2.27`，为 `serviceSwitches` 另设 `switchesUpdatedAt` 与独立 `serviceSwitchesSignature`（`v2`）**。
 - **L0（客户端自救）**：启动崩溃安全舱连续 2 次失败第 3 次自动进极简核心舱（保 CLI 可用 + 一键回退 `0.2.28`）。
-- **L1（1~5 分钟远程止血）**：`service-status.json` 按规范对象停放量 **`"rollout": {"version": "1.0.0", "percent": 0}`**（拒绝手动检查更新须同时写 **`"badVersions": ["1.0.0"]`**）+ `featuresOff` 按 5 模块单点熔断 + 原子恢复备份好的 `manifests/0.2.28/` 清单。
-- **L2（30 分钟客服兜底）**：官网下载页与客服话术卡即刻切换 `0.2.28` 经典版回退直链（本地数据双向兼容，回退后登录态、余额与旧画布完好无损）。
+- **L1（1~5 分钟远程止血）**：`service-status.json` 按规范对象停放量 **`"rollout": {"version": "1.0.0", "percent": 0}`**（拒绝手动检查更新须同时写 **`"badVersions": ["1.0.0"]`**）+ `featuresOff` 按 5 模块单点熔断 + 原子恢复备份好的已验证 **`manifests/0.2.28/`** 清单。
+- **L2（30 分钟客服兜底）**：官网下载页与客服话术卡即刻切换已备妥验证的 **`0.2.28`** 经典版回退直链（本地数据双向兼容，回退后登录态、余额与旧画布完好无损）。
 
 ### 8.5 V1.1 / V1.2 后续演进规划（本期不阻塞 V1.0）
 - **V1.1**：基于 V1.0 实测反馈采购并接入 **Windows EV/OV 代码签名 + Apple Developer ID 公证**（发过渡引导版切入永久自动更新）；抽离 Rust **`xingmang-compose.exe`**（3~6 MB 零 FFmpeg MP4+字幕+BGM 合成器，补齐并独立验收“多段断网本地时间轴重排/裁剪导出 MP4”）与 **`xm-win-helper.exe`**（提速 100~500 倍替掉慢 PowerShell）。
