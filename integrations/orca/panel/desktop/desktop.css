@@ -1,0 +1,273 @@
+.xm-desktop {
+  --xm-desktop-radius: calc(var(--radius, 10px) - 2px);
+  width: 100%;
+  max-width: 720px;
+  min-width: 0;
+  margin-inline: auto;
+  color: var(--foreground);
+  font: inherit;
+  font-size: 14px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  container-type: inline-size;
+  -webkit-app-region: no-drag;
+}
+
+.xm-desktop *,
+.xm-desktop *::before,
+.xm-desktop *::after {
+  box-sizing: border-box;
+}
+
+.xm-desktop .xm-desktop-heading,
+.xm-desktop .xm-desktop-heading h2,
+.xm-desktop .xm-desktop-name,
+.xm-desktop .xm-desktop-actions,
+.xm-desktop .xm-desktop-message {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.xm-desktop .xm-desktop-heading {
+  justify-content: space-between;
+  margin-bottom: 10px;
+}
+
+.xm-desktop .xm-desktop-heading h2 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.xm-desktop .xm-desktop-heading h2 span,
+.xm-desktop .xm-desktop-version {
+  color: var(--muted-foreground);
+  font-size: 12px;
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+}
+
+.xm-desktop .xm-desktop-version {
+  font-family: var(--font-mono, monospace);
+}
+
+.xm-desktop .xm-desktop-list {
+  margin: 0;
+  padding: 0 18px;
+  list-style: none;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: calc(var(--radius, 10px) + 2px);
+}
+
+.xm-desktop .xm-desktop-row {
+  display: grid;
+  grid-template-columns: 32px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 7px 12px;
+  padding-block: 16px;
+}
+
+.xm-desktop .xm-desktop-row + .xm-desktop-row {
+  border-top: 1px solid var(--border);
+}
+
+.xm-desktop .xm-desktop-logo {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 36px;
+  align-self: start;
+}
+
+.xm-desktop .xm-desktop-name {
+  align-items: baseline;
+  row-gap: 0;
+}
+
+.xm-desktop .xm-desktop-info {
+  min-width: 0;
+}
+
+.xm-desktop .xm-desktop-name strong {
+  font-size: 14px;
+  font-weight: 550;
+}
+
+.xm-desktop .xm-desktop-meta,
+.xm-desktop .xm-desktop-message {
+  margin: 2px 0 0;
+  color: var(--muted-foreground);
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.xm-desktop .xm-desktop-message {
+  grid-column: 2 / -1;
+  margin-top: 0;
+  color: var(--foreground);
+}
+
+.xm-desktop .xm-desktop-message[data-error="true"] {
+  color: var(--destructive);
+}
+
+.xm-desktop .xm-desktop-meter {
+  display: block;
+  appearance: none;
+  border: 0;
+  height: 4px;
+  width: 100%;
+  margin-top: 7px;
+  border-radius: var(--xm-desktop-radius);
+  overflow: hidden;
+  background-color: var(--muted);
+  accent-color: var(--foreground);
+}
+
+.xm-desktop .xm-desktop-meter::-webkit-progress-bar {
+  background-color: var(--muted);
+}
+
+.xm-desktop .xm-desktop-meter::-webkit-progress-value {
+  background-color: var(--foreground);
+}
+
+.xm-desktop .xm-desktop-actions {
+  justify-content: flex-end;
+  gap: 4px;
+}
+
+.xm-desktop button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 30px;
+  padding: 4px 9px;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--xm-desktop-radius);
+  color: var(--foreground);
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.4;
+  cursor: pointer;
+}
+
+.xm-desktop button[data-variant="outline"] {
+  background: var(--background);
+  border-color: var(--border);
+  padding-inline: 12px;
+}
+
+.xm-desktop button:enabled:hover {
+  background: var(--accent);
+}
+
+.xm-desktop button[data-variant="primary"] {
+  background: var(--primary);
+  color: var(--primary-foreground);
+}
+
+.xm-desktop button[data-variant="primary"]:enabled:hover {
+  background: color-mix(in srgb, var(--primary) 90%, var(--background));
+}
+
+.xm-desktop button:disabled {
+  color: var(--muted-foreground);
+  cursor: default;
+}
+
+.xm-desktop button:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+
+@container (max-width: 520px) {
+  .xm-desktop .xm-desktop-list { padding-inline: 12px; }
+  .xm-desktop .xm-desktop-row {
+    grid-template-columns: 32px minmax(0, 1fr);
+    column-gap: 8px;
+    padding-block: 12px;
+  }
+  .xm-desktop .xm-desktop-actions {
+    grid-column: 2;
+    justify-content: flex-start;
+  }
+  .xm-desktop .xm-desktop-actions:empty { display: none; }
+  .xm-desktop .xm-desktop-heading h2 span { display: none; }
+}
+
+@container (max-width: 280px) {
+  .xm-desktop .xm-desktop-message,
+  .xm-desktop .xm-desktop-actions { grid-column: 1 / -1; }
+}
+
+/* The workbench already provides the agent icon, card, heading and gutters. */
+.xm-agent-rows {
+  padding-inline: clamp(4px, 4vw, 26px) 4px;
+  min-width: 0;
+}
+.xm-agent-empty {
+  margin: 0;
+  padding: 10px 4px;
+  font-size: 12px;
+  color: var(--muted-foreground);
+}
+.xm-agent-rows .xm-desktop { margin: 0; max-width: none; }
+.xm-agent-rows .xm-desktop + .xm-desktop { border-top: 1px solid var(--border); }
+.xm-agent-rows .xm-desktop-list {
+  border: 0;
+  border-radius: 0;
+  padding: 0;
+  background: transparent;
+}
+.xm-agent-rows .xm-desktop-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px 12px;
+  padding-block: 9px;
+}
+.xm-agent-rows .xm-desktop-logo,
+.xm-agent-rows .xm-desktop-actions:empty { display: none; }
+.xm-agent-rows .xm-desktop-info { flex: 1 1 148px; }
+.xm-agent-rows .xm-desktop-name strong { font-size: 13px; font-weight: 500; }
+.xm-agent-rows .xm-desktop-meta,
+.xm-agent-rows .xm-desktop-message { margin: 0; font-size: 12px; }
+.xm-agent-rows .xm-desktop-message { flex: 1 1 100%; gap: 5px; }
+.xm-agent-rows .xm-desktop-message:not([data-error="true"]) { color: var(--muted-foreground); }
+.xm-agent-rows .xm-desktop-meter { margin-top: 5px; }
+.xm-agent-rows .xm-desktop-meter:indeterminate { appearance: auto; }
+.xm-agent-rows .xm-desktop-actions { justify-content: flex-start; max-width: 100%; }
+.xm-agent-rows .xm-desktop button {
+  max-width: 100%;
+  min-height: 28px;
+  padding: 3px 8px;
+  font-size: 12px;
+  font-weight: 500;
+  border-radius: 6px;
+  overflow-wrap: anywhere;
+}
+.xm-agent-rows .xm-desktop .xm-command-refresh {
+  width: 28px;
+  padding: 0;
+  color: var(--muted-foreground);
+}
+.xm-agent-rows .xm-command-refresh:enabled:hover { color: var(--foreground); }
+.xm-row-details { min-width: 0; max-width: 100%; flex: 1 1 240px; }
+.xm-row-details summary {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  cursor: pointer;
+  min-width: 0;
+}
+.xm-row-details summary:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+.xm-row-preview { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+.xm-row-expand, .xm-row-collapse { flex: none; text-decoration: underline; text-underline-offset: 3px; }
+.xm-row-details[open] :is(.xm-row-preview, .xm-row-expand),
+.xm-row-details:not([open]) .xm-row-collapse { display: none; }
