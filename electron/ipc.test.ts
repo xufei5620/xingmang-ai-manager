@@ -2418,6 +2418,124 @@ describe('registerIpcHandlers', () => {
     expect(accountService.logout).toHaveBeenCalledOnce()
   })
 
+  describe('first Claude Desktop key preparation', () => {
+    function setup(siteId: 'solov' | 'solov-api' = 'solov', scoped = true) {
+      const service = serviceStub()
+      const status = {
+        tool: 'claudeDesktop' as const, installed: true, version: '1.0', path: null, installDirectory: null,
+        running: false, installSupported: true, launchSupported: true, detectionError: null, installHint: null,
+        configured: false, model: null, pristine: true, configurationSource: 'missing' as const, configurationError: null,
+      }
+      vi.mocked(service.scanExternalClient).mockResolvedValue(status)
+      const accountService = Object.assign(accountServiceStub(), { getActiveSiteId: vi.fn(() => siteId) })
+      vi.mocked(accountService.getSessionState).mockReturnValue({
+        authenticated: true, account: { userId: 42, username: 'tester', group: 'default', role: 1, quota: 1_000, usedQuota: 0 },
+      })
+      const profile = resolveManagedCliKeyProfiles(siteId).claude
+      vi.mocked(accountService.listUsableGroups).mockResolvedValue([{ name: profile.group, description: '', ratio: 1 }])
+      vi.mocked(accountService.getSubscriptionSelf).mockResolvedValue({ billingPreference: null, activeSubscriptions: [], allSubscriptions: [] })
+      vi.mocked(accountService.listKeys).mockResolvedValue({ page: 1, pageSize: 1, total: 0, keys: [] })
+      const issued = { id: 17, name: profile.keyName, key: 'sk-fixture-not-for-ipc' }
+      vi.mocked(accountService.provisionCliKey).mockResolvedValue(issued)
+      const untouched: StoredManagedCliKey = { id: 10, provider: 'codex', name: 'untouched', group: 'old', key: 'sk-cached-codex' }
+      const cached: StoredManagedCliKey[] = [
+        { provider: 'claude', id: 9, name: profile.keyName, group: profile.group, key: 'sk-no-longer-on-server' }, untouched,
+      ]
+      const cache = { getSiteId: () => siteId, read: vi.fn(async () => cached), save: vi.fn(), remove: vi.fn(), readSkillKeys: vi.fn() }
+      const keyReplacements = createMemoryManagedKeyReplacementStore()
+      const syncImageMcp = vi.fn()
+      register(service, undefined, undefined, accountService, undefined, cache, {}, {
+        scopeManagedKeysToRequestedProviders: scoped, keyReplacements,
+        xingmangAiSkill: { bundledRoot: 'must-not-install', userHome: 'must-not-install', syncImageMcp },
+      })
+      const request = { target: 'claudeDesktop', siteId, userId: 42 }
+      const sync = (...args: unknown[]) => electronMocks.handlers.get('account:sync-managed-cli-keys')!(trustedEvent(), ...args)
+      return { sync, request, service, status, accountService, profile, keyReplacements, cache, issued, untouched, syncImageMcp }
+    }
+
+    it.each(['solov', 'solov-api'] as const)('prepares only the missing Claude account key on %s without touching CLI settings or skills', async (siteId) => {
+      const { sync, request, service, accountService, profile, cache, issued, untouched, syncImageMcp } = setup(siteId)
+      const summary = await sync(request)
+      expect(summary).toEqual({ ready: [{ provider: 'claude', group: profile.group, name: profile.keyName }], failed: [] })
+      expect(JSON.stringify(summary)).not.toContain('sk-')
+      expect(service.scanExternalClient).toHaveBeenCalledExactlyOnceWith('claudeDesktop')
+      expect(service.scanExternalClients).not.toHaveBeenCalled()
+      expect(accountService.provisionCliKey).toHaveBeenCalledExactlyOnceWith({ name: profile.keyName, group: profile.group })
+      expect(cache.save).toHaveBeenCalledExactlyOnceWith(42, [{ provider: 'claude', group: profile.group, ...issued }, untouched])
+      expect(service.saveConfig).not.toHaveBeenCalled()
+      expect(service.configureExternalTool).not.toHaveBeenCalled()
+      expect(service.fetchAvailableModels).not.toHaveBeenCalled()
+      expect(service.getConfig).not.toHaveBeenCalled()
+      expect(syncImageMcp).not.toHaveBeenCalled()
+      expect(cache.readSkillKeys).not.toHaveBeenCalled()
+    })
+
+    it('never falls back to full sync for an invalid scope or a different account', async () => {
+      const { sync, request, accountService, service } = setup()
+      for (const args of [[], [null], [request, true], [{ ...request, target: 'workbuddy' }], [{ ...request, userId: '42' }],
+        [{ ...request, userId: 0 }], [{ ...request, userId: 43 }], [{ ...request, siteId: 'solov-api' }], [{ ...request, providers: ['grok'] }]]) {
+        await expect(sync(...args)).rejects.toThrow()
+      }
+      expect(accountService.provisionCliKey).not.toHaveBeenCalled()
+      expect(service.scanExternalClient).not.toHaveBeenCalled()
+      const standard = setup('solov', false)
+      await expect(standard.sync(standard.request)).rejects.toThrow()
+      expect(standard.accountService.provisionCliKey).not.toHaveBeenCalled()
+    })
+
+    it('stops before issuing for a changed installation, a failed or nonempty list, or a changed session', async () => {
+      const { sync, request, status, accountService, service, cache } = setup()
+      for (const patch of [{ installed: false }, { pristine: false }, { running: true }, { officialAccount: true }, { cachedAt: 'old' }]) {
+        vi.mocked(service.scanExternalClient).mockResolvedValueOnce({ ...status, ...patch })
+        await expect(sync(request)).rejects.toThrow()
+      }
+      expect(accountService.listKeys).not.toHaveBeenCalled()
+      vi.mocked(accountService.listKeys).mockRejectedValueOnce(new Error('offline'))
+        .mockResolvedValueOnce({ page: 1, pageSize: 1, total: 1, keys: [] })
+        .mockImplementationOnce(async () => {
+          vi.mocked(accountService.getSessionRevision).mockReturnValue(1)
+          return { page: 1, pageSize: 1, total: 0, keys: [] }
+        })
+      await expect(sync(request)).rejects.toThrow()
+      await expect(sync(request)).rejects.toThrow()
+      await expect(sync(request)).rejects.toThrow('账号已切换')
+      expect(accountService.provisionCliKey).not.toHaveBeenCalled()
+      expect(cache.save).not.toHaveBeenCalled()
+    })
+
+    it('keeps expired limits in force without using explicit replacement privileges', async () => {
+      const { sync, request, accountService, keyReplacements, cache } = setup()
+      const limit = { expiredAt: '2020-01-01T00:00:00.000Z', remainQuota: 800, unlimitedQuota: false }
+      await keyReplacements.set('solov:42:claude', limit)
+      await expect(sync(request)).resolves.toMatchObject({
+        ready: [], failed: [{ provider: 'claude', message: inheritedKeyExpiredMessage }],
+      })
+      expect(await keyReplacements.get('solov:42:claude')).toEqual(limit)
+      expect(accountService.provisionCliKey).not.toHaveBeenCalled()
+      expect(cache.save).not.toHaveBeenCalled()
+    })
+
+    it('coalesces two simultaneous requests and carries the current account limit to exactly one key', async () => {
+      const { sync, request, accountService, profile, keyReplacements, cache } = setup('solov-api')
+      await keyReplacements.set('solov-api:42:claude', { expiredAt: null, remainQuota: 0.75, unlimitedQuota: false })
+      const [first, second] = await Promise.all([sync(request), sync(request)])
+      expect(first).toEqual(second)
+      expect(accountService.listKeys).toHaveBeenCalledOnce()
+      expect(accountService.provisionCliKey).toHaveBeenCalledExactlyOnceWith({
+        name: profile.keyName, group: profile.group, remainQuota: 0.75, unlimitedQuota: false, expiredTime: -1, fresh: true,
+      })
+      expect(cache.save).toHaveBeenCalledOnce()
+    })
+
+    it('keeps a provisioning error containing a secret out of the desktop response', async () => {
+      const { sync, request, accountService } = setup()
+      vi.mocked(accountService.provisionCliKey).mockRejectedValue(new Error('服务返回错误 sk-fake-sensitive-detail'))
+      const result = await sync(request)
+      expect(result).toMatchObject({ ready: [], failed: [{ provider: 'claude' }] })
+      expect(JSON.stringify(result)).not.toContain('sk-fake-sensitive-detail')
+    })
+  })
+
   it('installs the bundled 星芒AI skill on key sync without returning the image key', async () => {
     const userHome = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-ai-skill-ipc-'))
     const service = serviceStub()
@@ -11475,6 +11593,80 @@ describe('hand-written parse validators in ipc.ts (issue #15)', () => {
   })
 
   describe('parseManagedCliConfigurationInput (account:configure-managed-clis)', () => {
+    it.each(['solov', 'solov-api'] as const)('scopes automatic setup to the requested CLI on %s without replacing other keys or installing skills', async (siteId) => {
+      const service = serviceStub()
+      const accountService = Object.assign(accountServiceStub(), { getActiveSiteId: () => siteId })
+      vi.mocked(accountService.getSessionState).mockReturnValue({
+        authenticated: true,
+        account: { userId: 42, username: 'tester', group: 'default', role: 1, quota: 1_000, usedQuota: 0 },
+      })
+      const profiles = resolveManagedCliKeyProfiles(siteId)
+      const group = siteId === 'solov' ? 'GPT 推荐' : 'Codex 包月'
+      vi.mocked(accountService.listUsableGroups).mockResolvedValue(
+        [profiles.codex.group, profiles.grok.group, group].map((name) => ({ name, description: '', ratio: 1 })),
+      )
+      vi.mocked(accountService.getSubscriptionSelf).mockResolvedValue({
+        billingPreference: null, allSubscriptions: [],
+        activeSubscriptions: [{
+          id: 1, planId: 1, status: 'active', source: 'sub2api', groupName: group, amountTotal: null,
+          amountUsed: null, startedAt: '', endsAt: '', nextResetAt: null,
+        }],
+      })
+      const issued = { id: 2, name: profiles.codex.keyName, key: 'sk-selected' }
+      vi.mocked(accountService.provisionCliKey).mockResolvedValue(issued)
+      vi.mocked(service.fetchAvailableModels).mockResolvedValue([DEFAULT_CODEX_MODEL])
+      const untouched: StoredManagedCliKey[] = [
+        { provider: 'grok', id: 3, group: 'Grok-Old', name: profiles.grok.keyName, key: 'sk-grok-old' },
+        { provider: 'gemini', id: 4, group: 'Gemini-Old', name: profiles.gemini.keyName, key: 'sk-gemini-old' },
+      ]
+      const cache = { getSiteId: () => siteId, read: vi.fn(async () => untouched), save: vi.fn(), remove: vi.fn(), readSkillKeys: vi.fn() }
+      const syncImageMcp = vi.fn()
+      register(service, 'C:\\app-data\\logs', undefined, accountService, undefined, cache, {}, {
+        scopeManagedKeysToRequestedProviders: true,
+        accountGroupHints: async () => ({ codex: ['GPT 推荐'] }),
+        xingmangAiSkill: { bundledRoot: 'must-not-install', userHome: 'must-not-install', syncImageMcp },
+      })
+
+      const result = await electronMocks.handlers.get('account:configure-managed-clis')!(trustedEvent(), { providers: ['codex'] })
+
+      expect(result).toEqual({ configured: ['codex'], failed: [] })
+      expect(accountService.provisionCliKey).toHaveBeenCalledExactlyOnceWith({ name: profiles.codex.keyName, group })
+      expect(cache.save).toHaveBeenCalledExactlyOnceWith(42, [{ ...issued, provider: 'codex', group }, ...untouched])
+      expect(cache.remove).not.toHaveBeenCalled()
+      expect(accountService.revokeKey).not.toHaveBeenCalled()
+      expect(service.fetchAvailableModels).toHaveBeenCalledExactlyOnceWith(issued.key, { bypassCache: true })
+      expect(service.saveConfig).toHaveBeenCalledExactlyOnceWith({
+        provider: 'codex', apiKey: issued.key, model: DEFAULT_CODEX_MODEL, mode: 'merge',
+      }, false, expect.any(Function), { source: 'account', automatic: true })
+      expect(cache.readSkillKeys).not.toHaveBeenCalled()
+      expect(syncImageMcp).not.toHaveBeenCalled()
+    })
+
+    it('keeps automatic quota safeguards when provisioning only the selected CLI', async () => {
+      const service = serviceStub()
+      const accountService = accountServiceStub()
+      vi.mocked(accountService.getSessionState).mockReturnValue({
+        authenticated: true,
+        account: { userId: 42, username: 'tester', group: 'default', role: 1, quota: 1_000, usedQuota: 0 },
+      })
+      const keyReplacements = createMemoryManagedKeyReplacementStore()
+      vi.spyOn(keyReplacements, 'get').mockRejectedValue(new Error('unreadable'))
+      vi.spyOn(keyReplacements, 'reset')
+      register(service, 'C:\\app-data\\logs', undefined, accountService, undefined, undefined, {}, {
+        scopeManagedKeysToRequestedProviders: true, keyReplacements,
+      })
+
+      const result = await electronMocks.handlers.get('account:configure-managed-clis')!(trustedEvent(), {
+        providers: ['claude'], intent: 'automatic',
+      })
+
+      expect(result).toMatchObject({ configured: [], failed: [{ provider: 'claude', message: expect.stringContaining('未能读取该工具原有的额度设置') }] })
+      expect(keyReplacements.get).toHaveBeenCalledExactlyOnceWith('solov:42:claude')
+      expect(keyReplacements.reset).not.toHaveBeenCalled()
+      expect(accountService.provisionCliKey).not.toHaveBeenCalled()
+      expect(service.saveConfig).not.toHaveBeenCalled()
+    })
+
     it.each([undefined, 'merge', 'reset'] as const)('accepts a unique provider list with %s mode and trims a valid preferred model', async (mode) => {
       const service = serviceStub()
       const accountService = accountServiceStub()

@@ -312,6 +312,8 @@ export interface IpcRegistrationOptions {
     clear(): Promise<void>
   }
   managedCliKeys?: ManagedCliKeyStoreLike
+  /** 商业版逐个连接 CLI，无需写 CLI 配置的密钥同步只接受 Claude Desktop 首次连接。缺省沿用登录时的全量签发。 */
+  scopeManagedKeysToRequestedProviders?: boolean
   // 服务状态文件里的分组对照（service-status.ts 的 accountGroups）：签 Key、画图技能、AI 对话默认分组
   // 先看它，站上改了分组本名也跟得上。缺省 = 不看对照，照旧按写死的名字和工具专属词认。
   accountGroupHints?: () => Promise<AccountGroupHints | null>

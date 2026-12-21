@@ -509,7 +509,7 @@ const xingmangApi: XingmangApi = {
   updateAccountSubscriptionPreference: (preference) => invoke('updateAccountSubscriptionPreference', preference),
   createAccountSubscriptionPayment: (input) => invoke('createAccountSubscriptionPayment', input),
   purchaseAccountSubscriptionWithBalance: (planId) => invoke('purchaseAccountSubscriptionWithBalance', planId),
-  syncManagedCliKeys: () => invoke('syncManagedCliKeys'),
+  syncManagedCliKeys: (input) => input === undefined ? invoke('syncManagedCliKeys') : invoke('syncManagedCliKeys', input),
   updateImageSkill: () => invoke('updateImageSkill'),
   configureManagedCliKeys: (input) => invoke('configureManagedCliKeys', input),
   registerAccount: (input) => invoke('registerAccount', input),

@@ -287,6 +287,11 @@ export interface AntigravityConfigFileOptions {
   platform?: NodeJS.Platform
 }
 
+interface AntigravityConfigWriteOptions extends AntigravityConfigFileOptions {
+  /** 自动写入只对已确认的那两项生效。每次重读和原子替换前都要复核。 */
+  assertWritable?: (blocks: AntigravityConfigBlocks) => void
+}
+
 // 设置文件或它上面的文件夹（多半是 .gemini，同步配置的工具会把它换成链接）指向了别处：照 I8 照样不读不写，
 // 只把 safe-local-data 那句「不能经过符号链接或目录联接」换成客户看得懂、有下一步的话（yoyo 12-15「反重力链接提示」，
 // 0.2.27 发版前复查 A6）。原来那句挂在 cause 上进日志。
@@ -319,25 +324,33 @@ async function replaceConfigText(filePath: string, content: string, beforeReplac
 // 读出来、算好、写下去之间，开着的 Antigravity 可能自己存了一次这个文件（加 sidecars、userSettings，见文件头）。
 // 照先前读到的那份算出来的整份一换名，就把它刚存的冲掉（0.2.27 发版前复查 A4）。所以新内容落到旁边以后、换名之前，
 // 再同步读一遍（中间不让出去，别的程序插不进来）：跟算的时候读到的不一样，这次不换，照最新的那份重算再写。
-// 最后一次不再比、照算好的写：它要是一直在存，等下去也没有头，那就跟以前一样。
+// 原来的显式写入最后一次照算好的写。带归属检查的自动写入不能这样兜底，连续冲突就保留磁盘上的那份。
 const rewriteAttempts = 3
 
 class ConfigChangedBeforeReplace extends Error {}
 
 /** 读、照 plan 算出新的整份、写；plan 答 null 是不用写（答 false）。写了答 true。 */
-async function rewriteConfigText(filePath: string, plan: (current: string | null) => string | null): Promise<boolean> {
+async function rewriteConfigText(
+  filePath: string,
+  plan: (current: string | null) => string | null,
+  assertWritable?: AntigravityConfigWriteOptions['assertWritable'],
+): Promise<boolean> {
   for (let attempt = 1; ; attempt += 1) {
     const current = await readConfigText(filePath)
+    const blocks = assertWritable ? antigravityConfigBlocks(parseAntigravityConfig(current)) : {}
+    assertWritable?.(blocks)
     const content = plan(current)
     if (content === null) return false
-    const checked = attempt < rewriteAttempts
+    const checked = !!assertWritable || attempt < rewriteAttempts
     try {
       await replaceConfigText(filePath, content, checked ? function assertUnchanged() {
         if (readSafeUtf8FileSync(filePath, label, maximumConfigBytes) !== current) throw new ConfigChangedBeforeReplace()
+        assertWritable?.(blocks)
       } : undefined)
       return true
     } catch (error) {
       if (!(error instanceof ConfigChangedBeforeReplace)) throw error
+      if (attempt >= rewriteAttempts) throw new Error('Antigravity 的设置持续变化，已保留原配置。')
     }
   }
 }
@@ -355,12 +368,12 @@ export async function readAntigravityConfigFile(options: AntigravityConfigFileOp
  */
 export async function writeAntigravityConfigFile(
   environment: AntigravityGatewayEnvironment,
-  options: AntigravityConfigFileOptions,
+  options: AntigravityConfigWriteOptions,
 ): Promise<AntigravityEnvironmentWriteOutcome> {
   assertCompleteAntigravityEnvironment(environment)
   const filePath = antigravityConfigFilePath(options.homeDirectory, options.platform)
   await refusingLinks(filePath, async () => ensureSafeDataDirectory(path.dirname(filePath), label))
-  return await rewriteConfigText(filePath, (current) => planAntigravityConfigWrite(current, environment)) ? 'written' : 'unchanged'
+  return await rewriteConfigText(filePath, (current) => planAntigravityConfigWrite(current, environment), options.assertWritable) ? 'written' : 'unchanged'
 }
 
 /** 切回官方账号：拿掉星芒写的那份网关（planAntigravityConfigClear），别的不动。没有文件不建。 */

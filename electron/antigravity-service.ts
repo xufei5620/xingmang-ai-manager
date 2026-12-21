@@ -21,6 +21,7 @@ import {
 import { verifyDarwinAntigravityCli, type AntigravityCliDarwinProcess } from './antigravity-cli-macos'
 import { resolveAntigravityCliPlatform } from './antigravity-cli-release'
 import {
+  buildAntigravityConfigBlocks,
   clearAntigravityConfigFile,
   isExternalAntigravityConfig,
   readAntigravityConfigBlocks,
@@ -28,8 +29,10 @@ import {
   readAntigravityGatewayBackup,
   removeAntigravityGatewayBackup,
   restoreAntigravityConfigBlocks,
+  sameJsonValue,
   writeAntigravityConfigFile,
   writeAntigravityGatewayBackup,
+  type AntigravityConfigBlocks,
 } from './antigravity-config-file'
 import type { InstallationQueueEntryOptions } from './installation-queue'
 import {
@@ -151,6 +154,8 @@ export type AntigravityFollowPlan =
 export interface AntigravityEnvironmentWriteOptions {
   /** 轮到这一笔、动手之前调，抛错就不写。 */
   assertBeforeWrite?: () => void
+  /** 空对象只许首次配置。换线时必须仍是原来确认过的完整网关和模型。 */
+  expectedBlocks?: AntigravityConfigBlocks
 }
 
 export class AntigravityElevatedSessionError extends Error {
@@ -175,6 +180,10 @@ export interface AntigravityServiceDependencies {
   architecture: NodeJS.Architecture
   env: NodeJS.ProcessEnv
   userHome: string
+  /** 单独的工具目录不会隔离 HKCU。开发版不迁移旧环境设置，也不修改用户 PATH 或终端启动文件。 */
+  isolatedToolHome?: boolean
+  /** 独立宿主与旧版共用工具目录，但没有继承旧版的授权。补装不接管，自动换线不换账号。 */
+  protectExistingConfig?: boolean
   executionMode: WindowsCliExecutionMode
   /**
    * 安装队列（I11）：同 key 复用同一次，双击不会装两遍；signal 中止时还在排队的直接出队；
@@ -665,7 +674,7 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
    * 自己排进写设置那一队，所以不能在那一队里面调。
    */
   function retireLegacySettings(): Promise<void> {
-    if (legacyRetired) return Promise.resolve()
+    if (deps.isolatedToolHome || legacyRetired) return Promise.resolve()
     legacyRound ??= retireLegacySettingsOnce().finally(() => { legacyRound = null })
     return legacyRound
   }
@@ -715,7 +724,7 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
 
   /** Mac：终端启动文件里加上让 agy 能直接敲的那一段。写不进只记一笔：星芒打开命令行用的是完整路径，用不上它。 */
   async function ensureCliOnPath(): Promise<void> {
-    if (platform !== 'darwin') return
+    if (platform !== 'darwin' || deps.isolatedToolHome) return
     try {
       const profile = await (deps.ensureMacosShellProfile ?? ensureMacosAntigravityShellProfile)({
         platform,
@@ -733,7 +742,7 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
 
   /** 当前账号缓存的 Gemini 那几把；没接上账号缓存回 undefined（只比地址），读不出来当作一把都没有。 */
   async function accountKeys(): Promise<readonly string[] | undefined> {
-    if (!deps.cachedAccountKeys) return undefined
+    if (!deps.cachedAccountKeys) return deps.protectExistingConfig ? [] : undefined
     try {
       return await deps.cachedAccountKeys()
     } catch {
@@ -746,7 +755,7 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
       return { supported: false, cliInstalled: false, desktopInstalled: false, configured: false }
     }
     // 升级上来的头一次检测顺手撤掉以前的版本写的那份：在后台做，不让首页等 PowerShell；搬进设置文件以后叫界面重读。
-    if (!legacyTried && settingsInReach()) void retireLegacySettings().catch(() => undefined)
+    if (!deps.protectExistingConfig && !legacyTried && settingsInReach()) void retireLegacySettings().catch(() => undefined)
     // 官方账号时不看设置：卡上写「官方账号」，星芒写的那份打开时会再撤一遍。
     if (officialSelected()) {
       return { supported: true, cliInstalled: cliInstalled(), desktopInstalled: desktopInstalled(), configured: false, official: true }
@@ -770,13 +779,26 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
    * 以前的版本写的那份盖过设置文件，先撤（它自己排队，所以放在这一笔外面）；撤不掉不挡这次写：星芒打开时设置直接交给它。
    */
   async function writeSettings(environment: AntigravityGatewayEnvironment, options: AntigravityEnvironmentWriteOptions = {}): Promise<AntigravityEnvironmentWriteOutcome> {
-    await retireLegacySettings().catch(() => undefined)
+    const expected = options.expectedBlocks
+    function assertWritable(blocks: AntigravityConfigBlocks) {
+      shutdown.signal.throwIfAborted()
+      options.assertBeforeWrite?.()
+      if (officialSelected() || !sameJsonValue(blocks, expected)) throw new Error('Antigravity 的设置已变化，已保留原配置。')
+      if (normalizeAntigravityGatewayUrl(deps.gatewayBaseUrl()) !== environment.AGY_LLM_GATEWAY_URL
+        || (expected?.gateway && deps.gatewayRouteSettled?.() === false)) throw new Error('线路已变化，已保留 Antigravity 的原配置。')
+    }
+    if (!expected) await retireLegacySettings().catch(() => undefined)
     return deps.serializeSettingsWrite(async (): Promise<AntigravityEnvironmentWriteOutcome> => {
       // 排队时客户切回了官方账号（打开、装好、后台跟各自要先签密钥）：他刚选的算数，这一笔不写。
       if (officialSelected()) throw new Error(officialSelectedMessage)
       options.assertBeforeWrite?.()
-      await backUpExternalSettings()
-      const outcome = await (deps.writeSettingsFile ?? writeAntigravityConfigFile)(environment, { homeDirectory: userHome, platform })
+      if (!expected) await backUpExternalSettings()
+      else if (expected.gateway && !(await accountKeys())?.includes(environment.AGY_LLM_GATEWAY_API_KEY)) {
+        throw new Error('未能确认当前账号，已保留 Antigravity 的原配置。')
+      }
+      const outcome = await (deps.writeSettingsFile ?? writeAntigravityConfigFile)(environment, {
+        homeDirectory: userHome, platform, ...(expected ? { assertWritable } : {}),
+      })
       // 哪一步写的都记（安装、打开命令行、后台跟、打开桌面端）：开着的桌面端不重读这个文件，哪一次都拿不到（复查 A 第 3 轮）。
       if (outcome === 'written') noteWindowsSettingsWritten()
       return outcome
@@ -872,6 +894,7 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
       fetchImpl: deps.fetch,
       signal: shutdown.signal,
       onProgress: (progress) => onProgress?.({ target: 'cli', phase: 'downloading', percent: progress.percent }),
+      skipUserPath: deps.isolatedToolHome,
       bucket: { onFallback: (reason) => log('warn', 'antigravity.cli.bucket-fallback', 'Antigravity 命令行存储桶这一路没走通，改去谷歌下载', { reason }) },
       onUserPathFailed: (error) => log('warn', 'antigravity.cli.user-path-failed', 'Antigravity 命令行已装好，没能加进用户 PATH，客户自己开的终端可能找不到 agy', { error }),
       ...(deps.withVendorDownloadRoute ? { withVendorDownloadRoute: deps.withVendorDownloadRoute } : {}),
@@ -938,6 +961,9 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
     // 桌面端要跑谷歌的安装程序，同一时刻只能有一个系统安装程序在跑：排在别的安装后面时卡片写「排队中」，
     // 轮到了先换回点下去时那句。
     shutdown.signal.throwIfAborted()
+    // 命令行和桌面端共用一份设置。原有一端即使没写网关，也可能正在用自己的 Google 账号。
+    const preserve = deps.protectExistingConfig && (officialSelected() || cliInstalled() || desktopInstalled()
+      || Object.keys(await (deps.readSettingsBlocks ?? readAntigravityConfigBlocks)({ homeDirectory: userHome, platform })).length > 0)
     await deps.enqueue(antigravityInstallQueueKey(target), () => target === 'cli' ? installCliNow(onProgress) : installDesktopNow(onProgress), {
       signal: shutdown.signal,
       waitNotice: {
@@ -951,18 +977,14 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
     if (target === 'cli') await ensureCliOnPath()
     shutdown.signal.throwIfAborted()
     // 选了官方账号：装好就完，不签密钥、不写设置，打开后客户用自己的 Google 账号登录。
-    if (officialSelected()) return { status: await inspect() }
+    if (preserve || officialSelected()) return { status: await inspect() }
     onProgress?.({ target, phase: 'configuring', percent: null })
     let configureError: string | undefined
     // 签密钥要等网络，写又要排在别的写后面：这中间换了账号，上一个账号的那把不写（#2375 B01），同后台跟的那一步。
-    const owner = deps.accountOwner?.() ?? null
-    const assertOwner = () => {
-      shutdown.signal.throwIfAborted()
-      if ((deps.accountOwner?.() ?? null) !== owner) throw new Error(staleAccountMessage)
-    }
+    const assertOwner = captureConfigurationOwner()
     try {
       assertSameUser()
-      await configureNow(resolveKey, { assertBeforeWrite: assertOwner })
+      await configureNow(resolveKey, { assertBeforeWrite: assertOwner, ...(deps.protectExistingConfig ? { expectedBlocks: {} } : {}) })
     } catch (error) {
       configureError = errorText(error)
       // 记整个错（运行日志会带上 cause）：上屏的是中文那句，被掐断还是报错退出、stderr 写了什么在 cause 里。
@@ -972,11 +994,21 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
     return configureError === undefined ? { status } : { status, configureError }
   }
 
-  /** 只写设置：签一把、按当时的型号重写一遍。 */
-  async function configure(resolveKey: AntigravityKeyResolver): Promise<AntigravityStatus> {
+  function captureConfigurationOwner() {
+    const owner = deps.accountOwner?.() ?? null
+    return () => {
+      shutdown.signal.throwIfAborted()
+      if ((deps.accountOwner?.() ?? null) !== owner) throw new Error(staleAccountMessage)
+    }
+  }
+
+  /** The workbench can fill an empty profile for an existing executable, never replace a concurrent edit. */
+  async function configure(resolveKey: AntigravityKeyResolver, options?: { onlyIfEmpty: true }): Promise<AntigravityStatus> {
     assertSupported()
     assertSameUser()
-    await configureNow(resolveKey)
+    await configureNow(resolveKey, options?.onlyIfEmpty
+      ? { expectedBlocks: {}, assertBeforeWrite: captureConfigurationOwner() }
+      : {})
     return inspect()
   }
 
@@ -1069,8 +1101,9 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
     const owner = deps.accountOwner?.() ?? null
     if (owner === null) return
     // 以前的版本写的那份先搬进设置文件、撤掉，下面照设置文件算；撤不掉（已记日志）照样往下跟设置文件。
-    await retireLegacySettings().catch(() => undefined)
+    if (!deps.protectExistingConfig) await retireLegacySettings().catch(() => undefined)
     let plan: AntigravityFollowPlan
+    let expectedBlocks: AntigravityConfigBlocks | undefined
     try {
       const values = await readSettings()
       plan = planAntigravityFollow(values, {
@@ -1078,6 +1111,11 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
         routeSettled: deps.gatewayRouteSettled?.() ?? true,
         accountKeys: await accountKeys(),
       })
+      if (deps.protectExistingConfig) {
+        // 同站地址不能证明归属。只有当前账号缓存里的原密钥可以换线，不走后台签发或换账号。
+        if (plan.action !== 'move-route' || !values.AGY_LLM_GATEWAY_URL) return
+        expectedBlocks = buildAntigravityConfigBlocks({ ...plan.environment, AGY_LLM_GATEWAY_URL: values.AGY_LLM_GATEWAY_URL })
+      }
     } catch (error) {
       log('warn', 'antigravity.settings.follow-failed', 'Antigravity 的设置这次没读出来，打开时会重新写', { reason, error: errorText(error) })
       return
@@ -1092,7 +1130,7 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
     try {
       assertOwner()
       let outcome: AntigravityEnvironmentWriteOutcome
-      const write: AntigravityEnvironmentWriteOptions = { assertBeforeWrite: assertOwner }
+      const write: AntigravityEnvironmentWriteOptions = { assertBeforeWrite: assertOwner, expectedBlocks }
       if (plan.action === 'move-route') outcome = await writeSettings(plan.environment, write)
       // 还没接上账号（通道还没注册、或者已经撤了）：要签密钥的这次不做，下次换账号、换线路再看。
       else if (resolveKey) outcome = (await configureNow(resolveKey, write)).outcome

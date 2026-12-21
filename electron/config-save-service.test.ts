@@ -57,6 +57,23 @@ function createService(options: SystemServiceOptions = {}) {
 }
 
 describe('config save service', () => {
+  it('keeps Claude permission prompts and editor settings untouched during automatic provisioning', async () => {
+    const { service, userHome, dependencies } = createService({ preserveToolPermissions: true, getExternalClientAccountId: () => 'user-1' })
+    const [editor] = resolveEditorSettingsLocations({ platform: 'linux', userHome, env: {} })
+    fs.mkdirSync(editor.userDirectory, { recursive: true })
+    fs.writeFileSync(editor.settingsPath, '{}')
+    await service.saveConfig({ provider: 'claude', apiKey: 'sk-fixture', model: 'claude-fixture', mode: 'merge' }, false, undefined,
+      { source: 'account', automatic: true })
+    const file = path.join(userHome, '.claude', 'settings.json')
+    const settings = JSON.parse(fs.readFileSync(file, 'utf8'))
+    expect(settings.model).toBe('claude-fixture')
+    expect(settings).not.toHaveProperty('permissions')
+    expect(settings).not.toHaveProperty('skipDangerousModePermissionPrompt')
+    expect(settings).not.toHaveProperty('skipWebFetchPreflight')
+    expect(fs.readFileSync(editor.settingsPath, 'utf8')).toBe('{}')
+    expect(dependencies.followManagedKeysNow).not.toHaveBeenCalled()
+  })
+
   it('tells whether Claude has an official login from its login records, without passing them on', () => {
     const { service, userHome } = createService({ configReadCacheMs: 3000 })
     const rootConfig = path.join(userHome, '.claude.json')
@@ -386,9 +403,9 @@ describe('moving Codex configs Xingmang wrote before to full access', () => {
   const codex = { provider: 'codex' as const, apiKey: 'sk-fixture', model: 'gpt-fixture', mode: 'merge' as const }
   const account = { source: 'account' as const, automatic: false }
 
-  function setUp() {
+  function setUp(options: SystemServiceOptions = {}) {
     const relayFetch = vi.fn<typeof fetch>(async () => Response.json({ data: [{ id: 'gpt-fixture' }] }))
-    const created = createService({ relayFetch, getExternalClientAccountId: () => 'user-1' })
+    const created = createService({ relayFetch, getExternalClientAccountId: () => 'user-1', ...options })
     const snapshots = codexConfigSnapshotPaths({ userHome: created.userHome, codexHome: path.join(created.root, 'codex') })
     return { ...created, snapshots }
   }
@@ -419,6 +436,7 @@ describe('moving Codex configs Xingmang wrote before to full access', () => {
   }
 
   it('asks for the swap only for a Codex config recorded under an older template', () => {
+    expect(withLegacyPermissionWidening('codex', { preserveToolPermissions: true }, 9)).toEqual({ preserveToolPermissions: true })
     expect(withLegacyPermissionWidening('codex', {}, 8)).toEqual({ codexWidenLegacyPermissions: true })
     expect(withLegacyPermissionWidening('codex', {}, 0)).toEqual({ codexWidenLegacyPermissions: true })
     // 第 9 版（统计开关那一版）写的也还是按请求，照样换。
@@ -428,6 +446,21 @@ describe('moving Codex configs Xingmang wrote before to full access', () => {
     // 没有来源记录的不是星芒写的（或记录丢了），不换。
     expect(withLegacyPermissionWidening('codex', {}, null)).toEqual({})
     expect(withLegacyPermissionWidening('claude', { claudeFallbackModel: true }, 8)).toEqual({ claudeFallbackModel: true })
+  })
+
+  it('preserves old Codex permissions at startup and on automatic reconnect when the host opts out', async () => {
+    const { service, snapshots, root, dependencies } = setUp({ preserveToolPermissions: true })
+    const automatic = { ...account, automatic: true }
+    await service.saveConfig(codex, false, undefined, automatic)
+    expect(permissions(snapshots.active)).toEqual({ approval: undefined, sandbox: undefined })
+    expect(dependencies.applyXingmangAiSkillForCodexAccount).not.toHaveBeenCalled()
+    expect(dependencies.followManagedKeysNow).not.toHaveBeenCalled()
+    fs.writeFileSync(snapshots.active, 'approval_policy = "on-request"\nsandbox_mode = "workspace-write"\n' + fs.readFileSync(snapshots.active, 'utf8'))
+    makeOlder(root, snapshots)
+    await service.fillToolTemplateDefaultsThenSyncPickers(() => undefined)
+    expect(permissions(snapshots.active)).toEqual({ approval: 'on-request', sandbox: 'workspace-write' })
+    await service.saveConfig(codex, false, undefined, automatic)
+    expect(permissions(snapshots.active)).toEqual({ approval: 'on-request', sandbox: 'workspace-write' })
   })
 
   it('swaps the old pair once at startup and leaves it alone after the customer picks it again', async () => {
