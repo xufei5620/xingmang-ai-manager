@@ -94,8 +94,65 @@ function scanSourceFilesForForbidden(baseDir, rootDir) {
   return violations
 }
 
+function scanNpmLockfileForForbidden(lockPath, rootDir) {
+  const lock = JSON.parse(fs.readFileSync(lockPath, 'utf8'))
+  const violations = []
+  const relLock = path.relative(rootDir, lockPath).replaceAll('\\', '/')
+
+  const matchesBadPackageName = (name) => {
+    const lowered = String(name || '').toLowerCase()
+    return FORBIDDEN_PACKAGES.some((bad) => lowered === bad || lowered.startsWith(`${bad}/`))
+  }
+  const matchesBadNodeModulesKey = (pkgKey) => {
+    const lowered = String(pkgKey || '').toLowerCase().replaceAll('\\', '/')
+    return FORBIDDEN_PACKAGES.some((bad) => (
+      lowered === bad ||
+      lowered.endsWith(`/node_modules/${bad}`) ||
+      lowered.startsWith(`node_modules/${bad}`) ||
+      new RegExp(`(^|/)node_modules/${bad}(/|$)`).test(lowered)
+    ))
+  }
+
+  if (lock.packages && typeof lock.packages === 'object') {
+    for (const [pkgKey, entry] of Object.entries(lock.packages)) {
+      if (matchesBadNodeModulesKey(pkgKey)) {
+        violations.push(`${relLock} (packages[${pkgKey}]): 命中禁止依赖 ${pkgKey}`)
+      }
+      if (!entry || typeof entry !== 'object') continue
+      if (entry.name && matchesBadPackageName(entry.name)) {
+        violations.push(`${relLock} (packages[${pkgKey}].name): 命中禁止依赖 ${entry.name}`)
+      }
+      for (const section of ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies']) {
+        const deps = entry[section]
+        if (!deps || typeof deps !== 'object') continue
+        for (const [depName, spec] of Object.entries(deps)) {
+          const loweredSpec = String(spec).toLowerCase()
+          if (matchesBadPackageName(depName) || FORBIDDEN_PACKAGES.some((bad) => loweredSpec.includes(bad))) {
+            violations.push(`${relLock} (packages[${pkgKey}].${section}): 命中禁止依赖 ${depName}@${spec}`)
+          }
+        }
+      }
+    }
+  }
+
+  const walkLegacyDeps = (depsObj, prefix) => {
+    if (!depsObj || typeof depsObj !== 'object') return
+    for (const [depName, info] of Object.entries(depsObj)) {
+      if (matchesBadPackageName(depName)) {
+        violations.push(`${relLock} (${prefix}.${depName}): 命中禁止依赖 ${depName}`)
+      }
+      if (info && typeof info === 'object' && info.dependencies) {
+        walkLegacyDeps(info.dependencies, `${prefix}.${depName}.dependencies`)
+      }
+    }
+  }
+  walkLegacyDeps(lock.dependencies, 'dependencies')
+
+  return violations
+}
+
 /**
- * 校验根专有 LICENSE 与 vendor/* 独立 MIT 许可证不混同，同时杜绝 heic-to (LGPL-3.0) 出现在依赖图、锁或源码与产物中。
+ * 校验根专有 LICENSE 与 vendor/* 独立 MIT 许可证不混同，同时杜绝 heic-to (LGPL-3.0) 出现在根清单、工作区清单、npm/pnpm 锁、依赖图或源码中。
  */
 function verifyVendorLicenses(rootDir, options = {}) {
   const violations = []
@@ -107,6 +164,28 @@ function verifyVendorLicenses(rootDir, options = {}) {
     if (!/专有软件|保留所有权利/.test(rootLicense)) {
       violations.push('根目录 LICENSE 必须保持星芒专有声明，禁止混成开源协议')
     }
+  }
+
+  const rootPkgPath = path.join(rootDir, 'package.json')
+  if (!fs.existsSync(rootPkgPath)) {
+    violations.push('缺少根目录 package.json')
+  } else {
+    violations.push(...scanPackageJsonForForbidden(rootPkgPath, rootDir))
+    const rootPkg = JSON.parse(fs.readFileSync(rootPkgPath, 'utf8'))
+    const workspaces = Array.isArray(rootPkg.workspaces) ? rootPkg.workspaces : []
+    for (const wsRel of workspaces) {
+      const wsPkgPath = path.resolve(rootDir, String(wsRel), 'package.json')
+      if (wsPkgPath.startsWith(path.resolve(rootDir) + path.sep) && fs.existsSync(wsPkgPath)) {
+        violations.push(...scanPackageJsonForForbidden(wsPkgPath, rootDir))
+      }
+    }
+  }
+
+  const rootLockPath = path.join(rootDir, 'package-lock.json')
+  if (!fs.existsSync(rootLockPath)) {
+    violations.push('缺少根目录 package-lock.json')
+  } else {
+    violations.push(...scanNpmLockfileForForbidden(rootLockPath, rootDir))
   }
 
   const vendorRoot = path.join(rootDir, 'vendor')

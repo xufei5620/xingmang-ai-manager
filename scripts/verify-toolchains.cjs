@@ -3,6 +3,52 @@ const fs = require('node:fs')
 const path = require('node:path')
 const YAML = require('yaml')
 
+const SHA256_HEX_RE = /^[a-f0-9]{64}$/i
+
+const REQUIRED_IC_IMPORTERS = [
+  '.',
+  'apps/cli',
+  'packages/model-runtime',
+  'packages/shared',
+  'packages/workbench',
+]
+
+// vendor/orca (2c4d6387ff75d332e5c5189f6b1e575cd877dfef) M0-01 受审 32 项 patchedDependencies 精确基线
+const AUDITED_ORCA_PATCH_KEYS = [
+  '@radix-ui/react-collapsible@1.1.20',
+  '@radix-ui/react-menu@2.1.24',
+  '@tiptap/extension-details@3.31.3',
+  '@tiptap/extension-list@3.31.3',
+  '@tiptap/markdown@3.31.3',
+  '@vscode/tree-sitter-wasm@0.3.1',
+  '@vscode/windows-process-tree@0.8.0',
+  '@xterm/addon-image@0.10.0-beta.335',
+  '@xterm/addon-ligatures@0.11.0-beta.334',
+  '@xterm/addon-search@0.17.0-beta.334',
+  '@xterm/addon-serialize@0.15.0-beta.334',
+  '@xterm/addon-webgl@0.20.0-beta.333',
+  '@xterm/headless@6.1.0-beta.338',
+  '@xterm/xterm@6.1.0-beta.340',
+  'app-builder-lib@26.15.3',
+  'electron-updater@6.8.12',
+  'i18next-cli@1.74.2',
+  'lint-staged@16.4.0',
+  'marked@17.0.6',
+  'micromark-core-commonmark@2.0.3',
+  'monaco-editor@0.55.1',
+  'node-pty@1.1.0',
+  'pdfjs-dist@6.3.289',
+  'picomatch@4.0.4',
+  'picomatch@4.0.7',
+  'prosemirror-view@1.42.3',
+  'serve-sim@0.1.50',
+  'sprintf-js@1.1.3',
+  'ssh2@1.17.0',
+  'tar@8.0.2',
+  'vitest@5.1.2',
+  'ws@8.23.2',
+]
+
 function sha256File(filePath) {
   return crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex')
 }
@@ -102,9 +148,38 @@ function verifyInfiniteCanvasToolchain(icDir) {
   if (!wsDocs[0]?.packages || !Array.isArray(wsDocs[0].packages)) {
     throw new Error('vendor/infinite-canvas/pnpm-workspace.yaml 缺少 packages 列表')
   }
-  const hasImporters = lockDocs.some((doc) => doc && typeof doc === 'object' && doc.importers && doc.importers['.'])
-  if (!hasImporters) {
-    throw new Error('vendor/infinite-canvas/pnpm-lock.yaml 缺少根 importer 锁定段')
+  const appLockDocs = lockDocs.filter((doc) => {
+    if (!doc || typeof doc !== 'object' || !doc.importers || typeof doc.importers !== 'object') return false
+    const rootImporter = doc.importers['.']
+    const isPackageManagerSelfDoc = Boolean(
+      Object.keys(doc.importers).length === 1 &&
+      rootImporter &&
+      rootImporter.packageManagerDependencies &&
+      !rootImporter.dependencies &&
+      !rootImporter.devDependencies &&
+      !rootImporter.optionalDependencies,
+    )
+    return !isPackageManagerSelfDoc
+  })
+  if (appLockDocs.length !== 1) {
+    throw new Error(`vendor/infinite-canvas/pnpm-lock.yaml 必须有且仅有 1 段应用锁文档，实际找到 ${appLockDocs.length} 段`)
+  }
+  const appLock = appLockDocs[0]
+  if (!appLock.packages || Object.keys(appLock.packages).length === 0 || !appLock.snapshots || Object.keys(appLock.snapshots).length === 0) {
+    throw new Error('vendor/infinite-canvas/pnpm-lock.yaml 应用锁段缺少完整的 packages / snapshots 锁定表')
+  }
+  for (const reqImporter of REQUIRED_IC_IMPORTERS) {
+    const imp = appLock.importers[reqImporter]
+    if (!imp || typeof imp !== 'object') {
+      throw new Error(`vendor/infinite-canvas/pnpm-lock.yaml 应用锁段缺少必要工作区: ${reqImporter}`)
+    }
+    const entryCount =
+      Object.keys(imp.dependencies ?? {}).length +
+      Object.keys(imp.devDependencies ?? {}).length +
+      Object.keys(imp.optionalDependencies ?? {}).length
+    if (entryCount === 0) {
+      throw new Error(`vendor/infinite-canvas/pnpm-lock.yaml 工作区 ${reqImporter} 依赖锁定为空`)
+    }
   }
 
   return {
@@ -112,6 +187,7 @@ function verifyInfiniteCanvasToolchain(icDir) {
     lockfileSha256: sha256File(lockPath),
     workspaceYamlSha256: sha256File(wsPath),
     lockDocumentCount: lockDocs.length,
+    verifiedImporters: [...REQUIRED_IC_IMPORTERS],
     buildScript: pkg.scripts['build:xm'],
   }
 }
@@ -119,10 +195,10 @@ function verifyInfiniteCanvasToolchain(icDir) {
 /**
  * 校验 vendor/orca 的 workspace 补丁表与全部 YAML 文档中的 pnpm-lock 补丁表（M0-01 §2 铁律）：
  * - 读取 pnpm-lock.yaml 全部 YAML 文档（禁止只读第一段），定位唯一含 patchedDependencies 的文档；
- * - workspace patchedDependencies 与 lockfile patchedDependencies 与受审基线（如提供）逐键精确相等；
- * - 校验每一个 patch 文件真实存在且内容 SHA-256 与锁文件记录匹配。
+ * - workspace patchedDependencies 与 lockfile patchedDependencies 与受审 32 条基线逐键精确相等；
+ * - 校验每一个补丁均存在合法 64 位十六进制 SHA-256 校验值，且补丁文件存在、内容摘要严格匹配。
  */
-function verifyOrcaPatchesAndLock(orcaDir, expectedPatchKeys = null) {
+function verifyOrcaPatchesAndLock(orcaDir, expectedPatchKeys = AUDITED_ORCA_PATCH_KEYS) {
   const pkgPath = path.join(orcaDir, 'package.json')
   const wsPath = path.join(orcaDir, 'pnpm-workspace.yaml')
   const lockPath = path.join(orcaDir, 'pnpm-lock.yaml')
@@ -183,17 +259,30 @@ function verifyOrcaPatchesAndLock(orcaDir, expectedPatchKeys = null) {
     if (typeof wsRelPath !== 'string' || !wsRelPath) {
       throw new Error(`workspace 补丁路径无效: ${key}`)
     }
-    const lockPathVal = typeof lockEntry === 'string' ? lockEntry : lockEntry?.path
-    if (lockPathVal && lockPathVal !== wsRelPath) {
-      throw new Error(`补丁路径在 workspace (${wsRelPath}) 与 lockfile (${lockPathVal}) 不一致: ${key}`)
+    let lockHash = null
+    if (typeof lockEntry === 'string') {
+      if (!SHA256_HEX_RE.test(lockEntry.trim())) {
+        throw new Error(`补丁缺少合法 SHA-256 校验值: ${key}`)
+      }
+      lockHash = lockEntry.trim().toLowerCase()
+    } else if (lockEntry && typeof lockEntry === 'object') {
+      if (typeof lockEntry.path === 'string' && lockEntry.path !== wsRelPath) {
+        throw new Error(`补丁路径在 workspace (${wsRelPath}) 与 lockfile (${lockEntry.path}) 不一致: ${key}`)
+      }
+      if (typeof lockEntry.hash !== 'string' || !SHA256_HEX_RE.test(lockEntry.hash.trim())) {
+        throw new Error(`补丁缺少合法 SHA-256 校验值: ${key}`)
+      }
+      lockHash = lockEntry.hash.trim().toLowerCase()
+    } else {
+      throw new Error(`补丁缺少合法 SHA-256 校验值: ${key}`)
     }
     const absPatch = path.resolve(orcaDir, wsRelPath)
     if (!absPatch.startsWith(path.resolve(orcaDir) + path.sep) || !fs.existsSync(absPatch)) {
       throw new Error(`补丁文件越界或不存在: ${key} -> ${wsRelPath}`)
     }
     const digest = sha256File(absPatch)
-    if (lockEntry && typeof lockEntry === 'object' && typeof lockEntry.hash === 'string' && lockEntry.hash !== digest) {
-      throw new Error(`补丁文件内容 SHA-256 与 pnpm-lock.yaml 不匹配: ${key} (期望 ${lockEntry.hash}, 实际 ${digest})`)
+    if (lockHash !== digest) {
+      throw new Error(`补丁文件内容 SHA-256 与 pnpm-lock.yaml 不匹配: ${key} (期望 ${lockHash}, 实际 ${digest})`)
     }
     resolvedPatches.push({ key, path: wsRelPath, sha256: digest })
   }
@@ -217,7 +306,9 @@ function runVerifyToolchains(rootDir, options = {}) {
   const orcaDir = path.join(rootDir, 'vendor', 'orca')
   let orcaReport
   if (fs.existsSync(orcaDir)) {
-    orcaReport = { status: 'verified', ...verifyOrcaPatchesAndLock(orcaDir, options.expectedOrcaPatchKeys ?? null) }
+    const expectedKeys =
+      options.expectedOrcaPatchKeys === undefined ? AUDITED_ORCA_PATCH_KEYS : options.expectedOrcaPatchKeys
+    orcaReport = { status: 'verified', ...verifyOrcaPatchesAndLock(orcaDir, expectedKeys) }
   } else if (requireOrca) {
     throw new Error('缺少必需的 vendor/orca 工作区')
   } else {
@@ -242,6 +333,8 @@ if (require.main === module) {
 }
 
 module.exports = {
+  AUDITED_ORCA_PATCH_KEYS,
+  REQUIRED_IC_IMPORTERS,
   parseAllYamlDocuments,
   runVerifyToolchains,
   sha256File,

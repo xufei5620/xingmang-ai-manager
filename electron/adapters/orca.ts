@@ -121,26 +121,39 @@ export function createOrcaWorkbenchAdapter(options: OrcaWorkbenchAdapterOptions)
 
   let activeHandle: OrcaWorkbenchHandle | null = null
   let activeLease: OrcaAdapterLease | null = null
+  let pendingCleanupHandle: OrcaWorkbenchHandle | null = null
   let queue: Promise<void> = Promise.resolve()
   let pendingTail: PendingTail | null = null
 
+  async function disposeHandleWithRetention(target: OrcaWorkbenchHandle): Promise<void> {
+    pendingCleanupHandle = target
+    await Promise.resolve().then(() => target.dispose())
+    if (pendingCleanupHandle === target) {
+      pendingCleanupHandle = null
+    }
+  }
+
   async function disposeActive(): Promise<void> {
-    const target = activeHandle
+    const target = pendingCleanupHandle ?? activeHandle
     activeHandle = null
     activeLease = null
     if (!target) return
-    await Promise.resolve(target.dispose())
+    await disposeHandleWithRetention(target)
   }
 
   async function executeMount(
     requestedLease: OrcaAdapterLease,
     contextInput: Omit<OrcaWorkbenchMountContext, 'contractVersion' | 'lease'>,
   ): Promise<OrcaWorkbenchMountOutcome> {
-    if (activeHandle && activeLease && sameLease(activeLease, requestedLease)) {
-      return { status: 'ok', handle: activeHandle, bundlePath, reused: true }
-    }
-
     try {
+      if (pendingCleanupHandle) {
+        await disposeActive()
+      }
+
+      if (activeHandle && activeLease && sameLease(activeLease, requestedLease)) {
+        return { status: 'ok', handle: activeHandle, bundlePath, reused: true }
+      }
+
       if (activeHandle) {
         await disposeActive()
       }
@@ -170,11 +183,11 @@ export function createOrcaWorkbenchAdapter(options: OrcaWorkbenchAdapterOptions)
         throw new Error('工作台子包 mount 返回的句柄缺少 dispose() 方法')
       }
       if (handle.contractVersion !== ORCA_WORKBENCH_CONTRACT_VERSION) {
-        await Promise.resolve(handle.dispose()).catch(() => undefined)
+        await disposeHandleWithRetention(handle)
         throw new Error(`工作台子包契约版本不匹配：期望 ${ORCA_WORKBENCH_CONTRACT_VERSION}，实际 ${String(handle.contractVersion)}`)
       }
       if (!isLeaseShape(handle.lease) || !sameLease(handle.lease, requestedLease)) {
-        await Promise.resolve(handle.dispose()).catch(() => undefined)
+        await disposeHandleWithRetention(handle)
         throw new Error(
           `工作台子包返回的租约与请求不一致：期望 ${formatLease(requestedLease)}，实际 ${formatLease(handle.lease)}`,
         )

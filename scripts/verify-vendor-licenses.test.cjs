@@ -23,6 +23,23 @@ test.afterEach(() => {
 function scaffoldCleanRoot() {
   const dir = makeTempDir('xm-lic-')
   fs.writeFileSync(path.join(dir, 'LICENSE'), '星芒AI管理工具\nCopyright © 2026 星芒文化。保留所有权利。\n本软件是专有软件。\n')
+  fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({
+    name: 'root-clean',
+    workspaces: ['tooling/legacy-renderer'],
+    dependencies: { yaml: '2.9.0' },
+  }))
+  fs.mkdirSync(path.join(dir, 'tooling', 'legacy-renderer'), { recursive: true })
+  fs.writeFileSync(path.join(dir, 'tooling', 'legacy-renderer', 'package.json'), JSON.stringify({
+    name: 'legacy-clean',
+    dependencies: { react: '18.3.1' },
+  }))
+  fs.writeFileSync(path.join(dir, 'package-lock.json'), JSON.stringify({
+    lockfileVersion: 3,
+    packages: {
+      '': { dependencies: { yaml: '2.9.0' } },
+      'node_modules/yaml': { version: '2.9.0' },
+    },
+  }))
   fs.mkdirSync(path.join(dir, 'vendor', 'demo'), { recursive: true })
   fs.writeFileSync(path.join(dir, 'vendor', 'demo', 'LICENSE'), 'MIT License\n')
   fs.writeFileSync(path.join(dir, 'vendor', 'demo', 'package.json'), JSON.stringify({ dependencies: { react: '19.0.0' } }))
@@ -53,4 +70,35 @@ test('blocks LGPL heic-to in package.json, lockfile, or source import, and requi
   const dir4 = scaffoldCleanRoot()
   fs.rmSync(path.join(dir4, 'vendor', 'demo', 'LICENSE'))
   assert.throws(() => verifyVendorLicenses(dir4), /缺少上游 LICENSE 文件/)
+})
+
+test('blocks LGPL heic-to declared directly in root package.json, root workspace, or transitively in package-lock.json', () => {
+  // 1. 根 package.json 直接声明
+  const dirRootPkg = scaffoldCleanRoot()
+  fs.writeFileSync(path.join(dirRootPkg, 'package.json'), JSON.stringify({
+    name: 'root-bad',
+    workspaces: ['tooling/legacy-renderer'],
+    dependencies: { 'heic-to': '^1.0.0' },
+  }))
+  assert.throws(() => verifyVendorLicenses(dirRootPkg), /package\.json.*命中禁止依赖/)
+
+  // 2. 根 package.json 干净，但 package-lock.json 含传递依赖
+  const dirLockTransitive = scaffoldCleanRoot()
+  fs.writeFileSync(path.join(dirLockTransitive, 'package-lock.json'), JSON.stringify({
+    lockfileVersion: 3,
+    packages: {
+      '': { dependencies: { somepkg: '1.0.0' } },
+      'node_modules/somepkg': { dependencies: { 'heic-to': '^1.0.0' } },
+      'node_modules/somepkg/node_modules/heic-to': { version: '1.2.3' },
+    },
+  }))
+  assert.throws(() => verifyVendorLicenses(dirLockTransitive), /package-lock\.json.*命中禁止依赖/)
+
+  // 3. 根工作区 (tooling/legacy-renderer/package.json) 声明
+  const dirWorkspacePkg = scaffoldCleanRoot()
+  fs.writeFileSync(path.join(dirWorkspacePkg, 'tooling', 'legacy-renderer', 'package.json'), JSON.stringify({
+    name: 'legacy-bad',
+    dependencies: { 'heic-to': '1.0.0' },
+  }))
+  assert.throws(() => verifyVendorLicenses(dirWorkspacePkg), /legacy-renderer\/package\.json.*命中禁止依赖/)
 })

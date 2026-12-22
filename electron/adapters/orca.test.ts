@@ -269,4 +269,112 @@ describe('createOrcaWorkbenchAdapter', () => {
     expect(adapter.currentLease()).toBeNull()
     expect(activeInstances).toBe(0)
   })
+
+  it('retains old handle and blocks remount across repeated switch retries after synchronous dispose throw until cleanup succeeds', async () => {
+    let activeInstances = 0
+    let disposeCallsFor1 = 0
+    const mountCalls: number[] = []
+    const onRollback = vi.fn()
+
+    const adapter = createOrcaWorkbenchAdapter({
+      appRoot: '/app-root',
+      exists: () => true,
+      onRollback,
+      loadBundle: () => ({
+        mount: async (ctx) => {
+          const rev = ctx.lease.sessionRevision
+          mountCalls.push(rev)
+          activeInstances += 1
+          return {
+            contractVersion: ORCA_WORKBENCH_CONTRACT_VERSION,
+            lease: ctx.lease,
+            dispose: () => {
+              if (rev === 1) {
+                disposeCallsFor1 += 1
+                if (disposeCallsFor1 <= 2) {
+                  throw new Error(`sync-dispose-fail-${disposeCallsFor1}`)
+                }
+              }
+              activeInstances -= 1
+            },
+          }
+        },
+      }),
+    })
+
+    const m1 = await adapter.mount(leaseXm1, baseContext)
+    expect(m1.status).toBe('ok')
+    expect(activeInstances).toBe(1)
+
+    const switchFail1 = await adapter.mount(leaseXm2, baseContext)
+    expect(switchFail1.status).toBe('failed')
+    expect(mountCalls).toEqual([1])
+    expect(activeInstances).toBe(1)
+    expect(adapter.currentLease()).toBeNull()
+
+    const switchFail2 = await adapter.mount(leaseXm2, baseContext)
+    expect(switchFail2.status).toBe('failed')
+    expect(mountCalls).toEqual([1])
+    expect(activeInstances).toBe(1)
+
+    const switchOk = await adapter.mount(leaseXm2, baseContext)
+    expect(switchOk.status).toBe('ok')
+    expect(disposeCallsFor1).toBe(3)
+    expect(mountCalls).toEqual([1, 2])
+    expect(activeInstances).toBe(1)
+    expect(adapter.currentLease()).toEqual(leaseXm2)
+
+    await adapter.dispose()
+    expect(activeInstances).toBe(0)
+    expect(adapter.currentLease()).toBeNull()
+  })
+
+  it('retains old handle on async dispose rejection until dispose() retry succeeds, then mounts clean with zero leaks', async () => {
+    let activeInstances = 0
+    let failFirstDispose = true
+    const mountCalls: number[] = []
+
+    const adapter = createOrcaWorkbenchAdapter({
+      appRoot: '/app-root',
+      exists: () => true,
+      loadBundle: () => ({
+        mount: async (ctx) => {
+          const rev = ctx.lease.sessionRevision
+          mountCalls.push(rev)
+          activeInstances += 1
+          return {
+            contractVersion: ORCA_WORKBENCH_CONTRACT_VERSION,
+            lease: ctx.lease,
+            dispose: async () => {
+              if (rev === 1 && failFirstDispose) {
+                failFirstDispose = false
+                throw new Error('async-dispose-reject')
+              }
+              activeInstances -= 1
+            },
+          }
+        },
+      }),
+    })
+
+    expect((await adapter.mount(leaseXm1, baseContext)).status).toBe('ok')
+    expect(activeInstances).toBe(1)
+
+    const switchFailed = await adapter.mount(leaseXm2, baseContext)
+    expect(switchFailed.status).toBe('failed')
+    expect(mountCalls).toEqual([1])
+    expect(activeInstances).toBe(1)
+
+    await adapter.dispose()
+    expect(activeInstances).toBe(0)
+    expect(adapter.currentLease()).toBeNull()
+
+    const mounted2 = await adapter.mount(leaseXm2, baseContext)
+    expect(mounted2.status).toBe('ok')
+    expect(mountCalls).toEqual([1, 2])
+    expect(activeInstances).toBe(1)
+
+    await adapter.dispose()
+    expect(activeInstances).toBe(0)
+  })
 })
