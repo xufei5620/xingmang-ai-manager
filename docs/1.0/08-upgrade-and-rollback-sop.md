@@ -73,7 +73,9 @@
 
 1. 用装有 13.3、13.4、13.5 的 arm64 与 x64 真机登记产品版本和 `os.release()`。按最终主包下限锁定三段式 **Darwin 内核版本**，要求能分开两侧实测机器。无法分开则暂停。`electron-updater` 6.8.9 用 `semver.lt(os.release(), minimumSystemVersion)` 比较。`13.4` 可能解析失败后放行，`13.4.0` 与 Darwin 22 比较也会误放行。模拟 `22.5.0` 阈值时拦 `22.4.0`、放 `22.5.0`，仅为测试样本。
 2. `app-builder-lib` 26.15.3 不自动写此值。两站各自向两份待合并的 `latest-mac.yml` 显式注入 `minimumSystemVersion`，[合并脚本](../../scripts/merge-macos-free-artifacts.cjs) 当前继承第一份元数据，须改成合并前断言两架构均存在、格式正确且与批准阈值相同，合并后再验两站最终清单。回退档案使用 `0.2.28` 自己的兼容下限，不能继承 1.0 的门槛。
-3. 此字段只挡在线自动及手动检查，未纳入上述 Ed25519 文件签名。现役 Mac 更新由 Squirrel.Mac 按已装应用的指定要求验签，必须保留。§4.3 第六条要求星芒 Ed25519 验签，1.0 在 Mac 叠加文件项验签的口径[待主控裁定](https://github.com/xufei5620/xingmang-ai-manager/issues/2562#issuecomment-7921192850)，不能将现役机制算作已完成。离线独立 DMG 不经清单，启动由 LaunchServices 按主包 `LSMinimumSystemVersion` 执行。
+3. **客户端先验分站签名，再交给 Squirrel。** 按[主控裁定](https://github.com/xufei5620/xingmang-ai-manager/issues/2562#issuecomment-7938201792)，1.0 的 `shouldVerifyUpdateSignature('darwin')` 必须返回 `true`。按本机架构选定 `files[]` 项，核对下载包的 SHA-512，只采信本站的 Ed25519 `xingmangSiteSignature`（v2）。缺签、验签失败或摘要不符立即拒装，不回退到 v1，不交给 Squirrel.Mac。通过后仍须由 Squirrel.Mac 按已装应用的指定要求验签，两层都通过才可安装。`0.2.27`、`0.2.28` Mac 客户端只做原生验签，属于旧版可验范围，不计入 1.0 验收。
+4. **两站分别合并、双签和验签。** `publish-release.yml` 在受控发布环境中，对 `xm`、`api` 各自合并的双架构 `latest-mac.yml` 候选清单调用扩展后的 `scripts/update-manifest-signature.cjs`，依次执行 `sign` 和 `verify`。按第 2.2 节逐项签发并验证 `xingmangSignature`（v1）与本站 `xingmangSiteSignature`（v2）。`scripts/merge-macos-free-artifacts.cjs` 在合并结果交付前断言 arm64、x64 各有对应文件且每项双签齐全，缺架构或缺任一签名均拒绝合并。未通过双签验证不得归档、发布或切换根清单。`0.2.28` 的 Mac 回退清单也须预先双签、验签并冻结，事故时不补签。
+5. `minimumSystemVersion` 只用于在线自动及手动检查，仍不纳入 Ed25519 签名载荷，按第 2 条单独核验。离线独立 DMG 不经清单，启动由 LaunchServices 按主包 `LSMinimumSystemVersion` 执行。
 
 | 真机分组 | 必须留下的证据 |
 | --- | --- |
@@ -110,7 +112,7 @@
 
 - 保留顶层 `featuresOff`、`paymentMethodsOff`、`knownIssues`，新增 `switchesUpdatedAt` 和独立 `serviceSwitchesSignature`（v2）。按站点隔离。建议 v2 签名载荷为 `xingmang-service-switches/v2\n` 加 `canonicalJson({site,switchesUpdatedAt,featuresOff,paymentMethodsOff,knownIssues})` 再加 `\n`，以 UTF-8 编码。`site` 取自身包的 `xm` 或 `api`，时间为 UTC 毫秒 ISO 字符串。沿用 `service-status.ts` 的规范 JSON 和内置发布公钥列表，冻结跨站正反样本。禁止把 v1 的 `updatedAt` 当开关时间。
 - 启动先验本地最近有效快照。只有验签、字段、范围均有效且时间严格更新的完整快照，才按站点串行比较并原子持久化时间、内容和签名，再应用。同时间同内容幂等，同时间异内容告警。旧、缺项、损坏、过期响应和写盘失败都不能清掉禁用状态。解除必须有更新的已签显式空数组或明确删去目标项的完整快照。两套验证相互独立，一侧无效不抹掉另一侧的有效保护。
-- [现有枚举](../../electron/remote-features.ts) 不含所需五项。与 [06 的 O-06-02](https://github.com/xufei5620/xingmang-ai-manager/pull/2564) 对齐，建议增设 `orca-workbench`、`canvas-runtime`、`computer-use`、`speech-local`、`remote-control`，由主控与 10 确认名称。对工作台、画布、电脑操控、离线语音、消息遥控逐个验证入口和后台执行均受控，禁用时停止相关新操作并保留可恢复现场。熔断须在新请求发出前执行，登录、基本 CLI、已扣费单据的只读找回、查账和回退保持可用。
+- [现有枚举](../../electron/remote-features.ts) 不含所需五项。`remoteFeatureIds` 的五个新增名称已定稿，M0-08、[M0-06 的 O-06-02](https://github.com/xufei5620/xingmang-ai-manager/pull/2564) 与 M0-10 统一使用 `orca-workbench`、`canvas-runtime`、`computer-use`、`speech-local`、`remote-control`。对工作台、画布、电脑操控、离线语音、消息遥控逐个验证入口和后台执行均受控，禁用时停止相关新操作并保留可恢复现场。熔断须在新请求发出前执行，登录、基本 CLI、已扣费单据的只读找回、查账和回退保持可用。
 - 同一份状态样例交给未改造的 `0.2.27`、`0.2.28` 与 1.0。旧版仍采纳新 `badVersions`，新版在直连与 CDN 乱序、重启后旧响应晚到时保持禁用，再用更新快照单独解除。分别损坏两种签名，核验相互独立。禁止把旧版未验证 v2 说成已支持新熔断。
 
 ## 4. 精确撤回一批发布
@@ -122,6 +124,7 @@
 发布前创建不可变的受信发布记录，**每次发布生成唯一 `releaseBatchId`**，包括相同字节的重发。先固化完整计划，再切任何根清单。每次根写入要把批次和清单作为同一对象版本发布并验证，不能仅靠可独立覆盖的旁路文件猜归属。
 
 - 固定四项顺序为 `xm/windows`、`xm/mac`、`api/windows`、`api/mac`。分别对应两站的 `latest.yml` 和 `latest-mac.yml`。一份 Mac 清单的两个架构作为整体。
+- `rollback-release.yml` 对每份要切换的 `latest-mac.yml` 执行第 2.3 节的双签校验。`sign` 在回退档案冻结前完成，撤回时只对冻结原件执行 `verify`。首写前按本站逐项验两签、核对双架构包的 SHA-512 和完整清单摘要。任一失败即停写，不重签、不改写归档。
 - 每项记录站点、平台、根键、切前版本与完整摘要及原对象版本、预期坏版本、批次 ID、将发布的完整摘要、回退目标版本与归档完整摘要、归档批次及制品核验凭据。切后记实际对象版本。清单摘要为**最终发布原始字节的 SHA-256**，包含签名、系统下限、放量和其他元数据，禁止只比 `files[]`、重排 YAML 或忽略空白。另验清单内每个安装包的 SHA-512 和签名。
 - 值班人指定获准撤回的批次、站点、平台和唯一坏版本，例 `1.0.0 → 0.2.28`。从可信记录取预期值，禁止临时把线上内容当成预期。共用发布、状态修改和回滚互斥锁，从源站读取所有相关根、状态、对象版本和归档。任何一项无法验证，整个计划在首写前停止。
 
@@ -159,8 +162,8 @@
 | --- | --- |
 | R1 交付与历史 | 第 1、2.4 节的跨版断点、101 单、切号、只读对照和旧任务零新增付费生成全部通过。 |
 | R2 成品与覆盖 | 第 2、3 节双站正式归档可用，身份连续，服务资源互换被拒，双向原地覆盖且独立安装不受影响。 |
-| R3 Mac 分组 | 两站架构合并、在线与离线分测、13.4 联动规则及 13.5+ 已有守护拒绝降级全部有真机证据。 |
+| R3 Mac 分组 | 两站架构合并、在线与离线分测、13.4 联动规则及 13.5+ 已有守护拒绝降级全部有真机证据。两站两架构的完整双签包通过本站 v2 和原生验签后可安装。分别篡改 `files[]` 的 SHA-512、跨站重放、移除 v2，1.0 Mac 均须在交给 Squirrel 前拒装。本站 v2 有效但 Squirrel.Mac 原生验签失败也须拒装。任一架构缺 v1 或 v2，合并脚本拒绝交付，发布与回退均不得切换清单。 |
 | R4 状态兼容 | 第 3.1 节同份样例跨版验证、两路乱序与重启、逐项开关和新戳解除通过。 |
 | R5 回退与应急 | 第 4、5 节部分发布、重跑、修补版保护、并发拒写、三级应急及客服直链演练全部通过。 |
 
-**本次 M0 文档交付不代表 R1–R5 已通过。** 未决项为主控确认 Mac 文件验签范围及五个开关名称、最终系统阈值、正式归档与平台实测证据，任何放行项缺失均保持暂停。
+**本次 M0 文档交付不代表 R1–R5 已通过。** 最终系统阈值、正式归档与平台实测证据仍待确认，任何放行项缺失均保持暂停。
