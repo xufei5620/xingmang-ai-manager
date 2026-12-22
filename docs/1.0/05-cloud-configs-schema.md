@@ -1,0 +1,738 @@
+# M0-05 · 云端配置 Schema、场景模板引擎与确认计费契约（1.0 DoR）
+
+- **契约编号**：`M0-05`
+- **责任人**：`G · Gemini (Antigravity)`
+- **主控**：`M · Claude-win`
+- **依据冻结规格**：`docs/XINGMANG-AI-1.0-SPEC.md` @ `99b53f10`（§6.3、§7.3、§8.1 第 5 项）
+- **适用版本**：星芒 AI 1.0（双站平权：`xm` / `api`）
+- **上游参考基线（只读核对）**：`origin/v1-orca` @ `79806382`、`infinite-canvas` @ `v1.1.0`
+
+---
+
+## 1. 目标、范围与跨契约依赖
+
+本契约冻结星芒 AI 1.0 画布与模型运行时所依赖的**云端下发配置协议**、**纯数据场景模板引擎**、**协议族封闭分发与脚本禁令**、**本地 ONNX 免费超分与云端精修双轨边界**，以及**分级「余额使用确认」卡与 4 态失败/查账/恢复契约**。
+
+### 1.1 上下游契约衔接矩阵
+
+| 相关契约 | 与 M0-05 的接口边界 | M0-05 消费/输出约定 |
+| :--- | :--- | :--- |
+| **M0-02 三区目录与门禁** | CI 静态/打包门禁 | 门禁检查 `electron/`、`xingmang/` 零 `new Function` / `eval` / `vm.runIn*` 静态规则落地 |
+| **M0-04 存储与 I8 契约** | 多租户存储键与缓存位置 | `(siteId, userId)`、`(siteId, userId, sessionRevision)`、签名配置缓存与未结账单/stash 存储遵从 I8 实目录规则 |
+| **M0-06 MCP 与遥控** | 共享预算账本与确认卡 | `canvas_*` 付费 MCP 原语复用本契约第 7 节「余额使用确认」卡与主进程会话/小时硬预算熔断 |
+| **M0-08 升级回退 SOP** | Ed25519 公钥轮换与远端熔断 | `XINGMANG_UPDATE_SIGNING_KEY` 主/备公钥列表（`updateSigningPublicKeys`）平滑衔接；远端开关命名协同（参见第 8.2 节） |
+| **M0-09 双站能力实测** | 实站端点与 `/api/log/self` 语义 | 回填双站实际放通协议支持表与 NEW 站稳定排序/任务关联字段（第 9 节未决项） |
+| **M0-10 QA 验收矩阵** | 用例真值来源 | 第 8 节正/反测试矩阵直接进入 V1.0 上线签核必测 |
+
+---
+
+## 2. Ed25519 域分离签名、网络约束与防回放总协议
+
+沿用并固化 `electron/acceleration-online-nodes.ts` 与 `electron/update-package-signature.ts` 已验证的发布签名体系：两份画布云端配置文件均由星芒发布环境私钥（`XINGMANG_UPDATE_SIGNING_KEY`）在发布流水线签发，客户端仅内置公钥（`updateSigningPublicKeys`）做离线验签。
+
+### 2.1 域分离规范（严禁跨配置重放）
+
+两个配置文件必须使用**完全独立的域分离头（Domain Separator）**，杜绝将能力表签名伪造替换为模板包签名，或与更新清单（`xingmang-update-signature/v1|v2`）、加速节点配置（`xingmang-acceleration-nodes/v1`）混淆：
+
+| 配置文件 | 文件名 | `format` 字段值 | 域分离签名头 | 响应体字节上限 |
+| :--- | :--- | :--- | :--- | :--- |
+| 模型与协议能力表 | `model-capabilities.json` | `"xingmang-model-capabilities/v1"` | `xingmang-model-capabilities/v1` | `512 * 1024`（512 KiB） |
+| 纯数据场景模板库 | `canvas-templates.json` | `"xingmang-canvas-templates/v1"` | `xingmang-canvas-templates/v1` | `1024 * 1024`（1 MiB） |
+
+### 2.2 规范签名载荷（Canonical Payload）
+
+逐行按 `\n` 拼接并在末尾保留 `\n`，使用 SHA-256 十六进制小写摘要覆盖完整序列化文本：
+
+```text
+<DOMAIN_HEADER>
+issuedAt=<STRICT_ISO_8601_UTC>
+payloadSha256=<LOWER_HEX_SHA256_OR_none>
+```
+
+构造与校验硬约束（对齐 `buildAccelerationNodesPayload`）：
+1. `issuedAt` 必须为严格 UTC ISO-8601 格式：校验 `new Date(Date.parse(v)).toISOString() === v`，且严禁包含 `\r`、`\n`、`\0`。
+2. 当 `payload !== null` 时，`payloadSha256` 计算对象为将外封字段 `payload` 做确定性规范 JSON 序列化后的 UTF-8 字节（签名时直接对下发文本中规范化 `payloadCanonicalJson` 或先对齐键顺序的 `canonicalJson(payload)` 计算 SHA-256；客户端用相同 `canonicalJson(value.payload)` 计算并验证 `^[a-f\d]{64}$`）。
+3. 当发行方需要紧急撤回全量云端增量并让客户端回退随包兜底时，可下发 `payload: null`，此时 `payloadSha256=none`（与 `acceleration-online-nodes.ts` 的 `null` 撤回语义完全一致）。
+4. 验签调用统一走 `verifyPublisherSignature(canonicalText, value.signature, options.publicKeys)`（支持 `updateSigningPublicKeys` 多公钥轮换，与 M0-08 保持兼容）。
+
+### 2.3 防回放规则、网络护栏（I10）与零信任缓存（I8）
+
+1. **时间戳防回放（不阻断本地时钟慢的设备）**：
+   - **允许未来时间戳**（沿用 `acceleration-online-nodes.ts` 注释决策：只有私钥持有者签得出，防止本地系统时钟慢导致永久失效）。
+   - **严禁历史回退**：覆盖本地缓存前校验 `Date.parse(next.issuedAt) > Date.parse(current.issuedAt)`；同一站点通道下 `issuedAt <= current.issuedAt` 的旧文件一律拒绝（返回 `'older'`）。
+   - 从随包内置兜底升级到云端配置时，云端配置 `issuedAt` 也必须严格大于当前随包快照的 `bundledAt`（除非为 `payload: null` 显式撤回指令，若 `issuedAt > current.issuedAt` 则执行撤回回退至随包默认快照）。
+2. **网络拉取铁律（I10）**：
+   - `method: 'GET'`
+   - `redirect: 'error'`（严禁跨域名/协议跳转，拒绝 `301/302/303/307/308`）
+   - `cache: 'no-store'`
+   - `credentials: 'omit'`（零 Cookie/账号凭据外泄）
+   - 单次超时 `timeoutMs = 10_000`
+   - 使用流式有界读取（`readBoundedResponseText`）：超出 2.1 节上限立即中止流并判定 `'malformed'`。
+   - 下载地址仅允许由主进程按当前登录站点（`package-site` / `relay-sites`）从可信白名单源拼接生成，渲染层与配置本身不可指定拉取 URL。
+3. **零信任本地落盘（I8）与优雅降级**：
+   - 本地存储仅在用户安全数据区按 `(siteId)` 原子写入（`writeAtomicSafeUtf8File` / `readSafeUtf8File`，拒绝符号链接/junction/多硬链接 `nlink !== 1`）。
+   - **每次冷启动与热加载从磁盘读取缓存时，必须重新执行 100% 完整的大小上限、Schema 与 Ed25519 签名验证**——绝不信任已落盘文件未受本地篡改。
+   - 统一拒绝枚举：`'malformed' | 'unsigned' | 'signature' | 'schema' | 'older'`。
+   - **容错降级粒度**：
+     - 顶层外封错误、大小超限、未签名、签名失败 → **整表拒绝**，不覆盖已有有效缓存；若无有效缓存则回退 `bundled-catalog/` 随包静态快照，并在诊断日志记录拒绝码。
+     - 外封签名合法但个别 `models[]` 或 `templates[]` 条目字段越界 / 含未知 `protocolFamily` / 高于当前客户端 `minAppVersion` → **按条目跳过**该条并保留同表其余合法条目（防止老客户端因服务端灰度新增字段而整表瘫痪）。
+
+---
+
+## 3. `model-capabilities.json` 完整 Schema 与封闭协议族枚举
+
+### 3.1 封闭协议族枚举（Closed Protocol Family Enum）
+
+主进程必须按静态强类型适配器分发所有画布 AI 请求，**协议族在 V1.0 源码中写死为以下 5 个枚举值**，任何未知值在 Schema 校验阶段直接按条目丢弃：
+
+| 枚举值 (`protocolFamily`) | 用途边界 | 主进程适配器承接与约束 |
+| :--- | :--- | :--- |
+| `chat-multimodal` | 文本对话、提示词规划、多模态理解 | 主进程 Chat 路由；复用统一中转站凭据与双线自切；不走第三方插件脚本 |
+| `openai-image` | 文生图 / 图生图 / 局部编辑 | 对接 `ai-image-service` 强类型表单/JSON 适配器；支持 `referenceRole` 顺序保序与图生图编辑接口 |
+| `openai-chat-image` | 经 Chat Completions 载荷返回的出图模型 | 主进程按标准化图像响应解析；输出严格落盘前受 I8 与字节大小上限约束 |
+| `audio-speech` | TTS 语音合成与音频生成 | 主进程强类型音频生成器；流/文件保存受单文件大小上限与安全后缀检查（仅允许安全音频扩展名） |
+| `video-async` | **V1.0 参数化异步视频** | 对接 `ai-video-service`：提交生成 + `taskId` 持久轮询 + `/content` 兜底下载；承接 `0.2.27` 120 MB（`120 * 1024 * 1024`）大素材上传超时与 Clash Fake-IP `198.18.0.0/15` 放行 |
+
+> **V1.0 视频能力硬边界声明（同步冻结）**：由于 `1.0.0` 已清除旧 `canvas-v2/` 且多轨原生合片器 `xingmang-compose.exe` 排入 V1.1，**`1.0.0` 的视频能力严格限定为单段 AI 视频生成、首尾帧/图生视频、抽帧与单段 MP4 下载保存；不包含多段离线时间轴拼接、镜头顺序重排与本地裁剪导片**。能力表中严禁声明客户端本地多段混剪能力。
+
+### 3.2 `model-capabilities.json` JSON Schema（Draft 2020-12）
+
+```json
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.xingmang.internal/1.0/model-capabilities.schema.json",
+  "title": "XingmangModelCapabilitiesEnvelope",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["format", "schemaVersion", "issuedAt", "signature", "payload"],
+  "properties": {
+    "format": { "const": "xingmang-model-capabilities/v1" },
+    "schemaVersion": { "const": 1 },
+    "issuedAt": { "type": "string", "format": "date-time", "maxLength": 40 },
+    "signature": { "type": "string", "minLength": 16, "maxLength": 512 },
+    "payload": {
+      "oneOf": [
+        { "type": "null" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["catalogVersion", "models", "logicalCapabilities"],
+          "properties": {
+            "catalogVersion": { "type": "string", "pattern": "^[0-9]{4}\\.[0-9]{2}\\.[0-9]{2}(?:\\.[0-9]+)?$" },
+            "models": {
+              "type": "array",
+              "maxItems": 256,
+              "items": { "$ref": "#/$defs/ModelCapabilityEntry" }
+            },
+            "logicalCapabilities": {
+              "type": "object",
+              "maxProperties": 128,
+              "propertyNames": { "pattern": "^xm\\.[a-z0-9._-]{2,60}$" },
+              "additionalProperties": { "$ref": "#/$defs/LogicalCapabilityBinding" }
+            }
+          }
+        }
+      ]
+    }
+  },
+  "$defs": {
+    "SiteId": { "enum": ["xm", "api"] },
+    "ProtocolFamily": {
+      "enum": ["chat-multimodal", "openai-image", "openai-chat-image", "audio-speech", "video-async"]
+    },
+    "Modality": { "enum": ["chat", "image", "video", "audio"] },
+    "CostTier": { "enum": ["low", "medium", "high", "premium"] },
+    "ResponseDelivery": { "enum": ["inline-bytes", "temp-url", "async-task"] },
+    "ModelCapabilityEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "displayName",
+        "modality",
+        "protocolFamily",
+        "sites",
+        "minAppVersion",
+        "costTier",
+        "limits",
+        "features"
+      ],
+      "properties": {
+        "id": { "type": "string", "pattern": "^[A-Za-z0-9._:/-]{1,128}$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 96 },
+        "modality": { "$ref": "#/$defs/Modality" },
+        "protocolFamily": { "$ref": "#/$defs/ProtocolFamily" },
+        "sites": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 2,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/SiteId" }
+        },
+        "minAppVersion": { "type": "string", "pattern": "^\\d+\\.\\d+\\.\\d+(?:-[0-9A-Za-z.-]+)?$" },
+        "costTier": { "$ref": "#/$defs/CostTier" },
+        "pricingHint": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["unit", "estimatedRmbPerUnit"],
+          "properties": {
+            "unit": { "enum": ["request", "image", "second", "1k_tokens", "1k_chars"] },
+            "estimatedRmbPerUnit": { "type": "number", "minimum": 0, "maximum": 10000 }
+          }
+        },
+        "limits": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["maxPromptChars", "maxUploadBytes"],
+          "properties": {
+            "maxPromptChars": { "type": "integer", "minimum": 1, "maximum": 100000 },
+            "maxInputImages": { "type": "integer", "minimum": 0, "maximum": 12 },
+            "maxResolution": { "type": "string", "pattern": "^(?:[1-9]\\d{0,3}x[1-9]\\d{0,3}|1K|2K|4K)$" },
+            "allowedAspectRatios": {
+              "type": "array",
+              "maxItems": 16,
+              "items": { "type": "string", "pattern": "^[1-9]\\d?:[1-9]\\d?$" }
+            },
+            "allowedDurationsSec": {
+              "type": "array",
+              "maxItems": 16,
+              "items": { "type": "integer", "minimum": 1, "maximum": 60 }
+            },
+            "maxUploadBytes": { "type": "integer", "minimum": 1024, "maximum": 125829120 }
+          }
+        },
+        "features": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "supportsReferenceOrder",
+            "supportsImageEdit",
+            "supportsFirstLastFrame",
+            "supportsAudioOutput",
+            "responseDelivery"
+          ],
+          "properties": {
+            "supportsReferenceOrder": { "type": "boolean" },
+            "supportsImageEdit": { "type": "boolean" },
+            "supportsFirstLastFrame": { "type": "boolean" },
+            "supportsAudioOutput": { "type": "boolean" },
+            "responseDelivery": { "$ref": "#/$defs/ResponseDelivery" },
+            "videoMode": { "enum": ["text-to-video", "image-to-video", "first-last-frame", "frames-extract"] }
+          }
+        },
+        "deprecated": { "type": "boolean" },
+        "replacementId": { "type": "string", "pattern": "^[A-Za-z0-9._:/-]{1,128}$" }
+      }
+    },
+    "LogicalCapabilityBinding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["modality", "preferredModelsBySite"],
+      "properties": {
+        "modality": { "$ref": "#/$defs/Modality" },
+        "preferredModelsBySite": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "xm": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 8,
+              "items": { "type": "string", "pattern": "^[A-Za-z0-9._:/-]{1,128}$" }
+            },
+            "api": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 8,
+              "items": { "type": "string", "pattern": "^[A-Za-z0-9._:/-]{1,128}$" }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+```
+
+### 3.3 严禁出现的危险字段（`additionalProperties: false` 硬拦截）
+
+在顶层、`ModelCapabilityEntry`、`limits`、`features`、`LogicalCapabilityBinding` 中均启用 `additionalProperties: false`，显式阻止下发以下任意键：
+- 网络重定向与接口劫持类：`baseUrl`、`endpoint`、`endpointUrl`、`url`、`host`、`headers`、`query`、`proxy`
+- 动态代码执行类：`script`、`code`、`eval`、`transform`、`mapper`、`expression`、`requestBuilder`、`responseParser`
+
+**唯一请求地址生成方**：主进程 `relay-sites.ts` 按当前登录站点与双线控制器固定给出受控 `baseUrl` + 强类型适配器硬编码路径（如 `/v1/chat/completions`、`/v1/images/generations`、`/v1/images/edits`、`/v1/audio/speech`、`/v1/videos`）。
+
+---
+
+## 4. 禁绝主进程 `new Function` 与动态脚本红线（I15）
+
+### 4.1 上游隐患精确定位
+
+上游 `infinite-canvas v1.1.0` 在 `packages/model-runtime/src/script.ts`（第 231–260 行）通过 `runScript(args, host)` 直接执行：
+
+```ts
+new Function('"use strict";\n' + args.script + '\nreturn typeof main === "function" ? main : undefined;')()
+```
+
+并把包含 `{ baseUrl, apiKey }` 的运行时上下文直接暴露给可随模型插件/配置下发的 JS 脚本文本。一旦云端配置或第三方画布插件被污染，攻击者即可在拥有凭据的上下文中执行任意代码并外传客户 API Key。
+
+### 4.2 星芒 1.0 绝对红线
+
+1. **主进程零动态脚本执行**：星芒主进程（`electron/` 与 `xingmang/`）**严禁引入或调用 `packages/model-runtime/src/script.ts` 的 `runScript`**；全量禁止 `new Function`、`eval`、`node:vm`（`vm.runIn*`）、动态 `import()` 外部路径、以及“云端字符串公式求值”。
+2. **画布窗口零凭据接触（守 I15）**：`infinite-canvas` 在独立沙盒 `WebContentsView` 中仅接收经过主进程验证的结构化模型菜单（`id`、`displayName`、`modality`、`limits`、`costTier`）与逻辑能力列表；发出生成动作时，渲染层仅通过 `canvas-host:*` IPC 提交结构化表单参数（模型 ID / 逻辑能力 ID + 资产引用 ID + 确认令牌），API Key 永远不出主进程。
+3. **CI 门禁配合（衔接 M0-02）**：`scripts/verify-no-dynamic-model-script`（或并入安全门禁）静态扫描 `electron/` 与 `xingmang/` 中 `new Function` / `eval(` / `model-runtime/src/script` 引用与可疑导入，命中即阻断构建。
+
+---
+
+## 5. 纯数据声明式场景模板引擎 Schema（`xingmang-canvas-templates/v1`）
+
+「星芒场景模板引擎」采用**纯数据声明式三段结构（`meta` / `slots` / `graph`）**，**零 DSL 解析、零条件表达式、零函数/脚本钩子**。用户套用模板生成的节点即标准画布节点，生成后仍可在画布内自由拖拽连线与二次微调。
+
+### 5.1 不可被云端覆盖的主进程硬编码上限
+
+即使云端模板包通过 Ed25519 验签，主进程在加载与实例化模板时仍强制叠加以下编译期硬上限：
+
+| 保护项 | 硬编码上限 | 对齐依据 / 说明 |
+| :--- | :--- | :--- |
+| 单模板节点数 | `<= 24` | 防止恶意超大拓扑拖垮画布渲染与预算统计 |
+| 单模板连线（Edge）数 | `<= 48` | 与节点上限匹配 |
+| 单模板表单槽位数 (`slots`) | `<= 12` | 控制向导交互复杂度 |
+| 单模板并发触发执行节点数 | `<= 4` | 防单次套用批量并发爆刷余额 |
+| 图片输入参考槽上限 | `<= 4`（`maximumImageReferenceSlots = 4`） | 对齐 `electron/canvas-reference-order.ts`，保序输入且不可越界 |
+| 文本槽最大长度 | `<= 2000` 字符 | 防超长恶意提示词填充 |
+| 单 `edgeId` / `outputIndex` 边界 | `edgeId <= 256`、`outputIndex ∈ [0, 19]` | 对齐 `canvas-reference-order.ts` 主进程预发送二次校验 |
+
+### 5.2 4 种封闭表单控件与受控预览图策略
+
+1. **`slots` 仅允许 4 种静态控件类型（Closed Enum）**：
+   - `image`：用户选择/上传图片，强制声明 `referenceRole: 'source' | 'reference'`（严格区分「自有产品图 `source`」与「风格/版式参考图 `reference`」，对应 `CanvasImageReferenceRole`）与 `maxCount`（`1..4`）。
+   - `text`：单行或多行提示词/文案输入，强制声明 `maxLength <= 2000`、`placeholder`、可选默认值。
+   - `select`：静态预设下拉选项 `options: Array<{ value: string; label: string }>`（`2..24` 项）。
+   - `ratio`：画幅比例选择器，`allowedRatios` 取自对应逻辑能力底层模型交集或安全白名单（如 `"1:1" | "3:4" | "4:3" | "9:16" | "16:9"`）。
+2. **`graph` 纯字符串插值规则（零表达式注入）**：
+   - 仅允许精确形式 `{{slot.<slotId>}}` 的字面占位替换（其中 `<slotId>` 必须存在于同一模板 `slots[].id`）；
+   - **禁止**三元表达式、算术/逻辑运算、过滤器管道（`|`）、括号调用、访问 `process`/`env`/`global`、`{{...}}` 嵌套。
+   - 插值执行顺序：**先解析 JSON AST 结构，再仅对白名单文本参数字段与资产绑定引用做逐字段受控填充**——严禁把用户输入直接做原始 JSON 字符串拼接，从而彻底杜绝 JSON 注入破坏画布拓扑。
+3. **受控预览图策略（`meta.preview`）**：
+   - V1.0 强制优先采用随包内置静态资源引用 `bundled://<relative-asset-path>`（只允许 `.png` / `.jpg` / `.webp`，路径仅 `[a-z0-9/_-]` 禁止 `..`）；
+   - 若未来启用远端预览图，仅允许与站点更新源同源的 `https://` 且必须在签名 `meta.preview` 内携带 `sha256` + `maxBytes <= 512 * 1024`，交由主进程有限读取验证后再转为本地安全blob/内部协议加载，绝不允许画布渲染层向任意第三方图床发起请求。
+
+### 5.3 `canvas-templates.json` JSON Schema（Draft 2020-12）
+
+```json
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.xingmang.internal/1.0/canvas-templates.schema.json",
+  "title": "XingmangCanvasTemplatesEnvelope",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["format", "schemaVersion", "issuedAt", "signature", "payload"],
+  "properties": {
+    "format": { "const": "xingmang-canvas-templates/v1" },
+    "schemaVersion": { "const": 1 },
+    "issuedAt": { "type": "string", "format": "date-time", "maxLength": 40 },
+    "signature": { "type": "string", "minLength": 16, "maxLength": 512 },
+    "payload": {
+      "oneOf": [
+        { "type": "null" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["catalogVersion", "templates"],
+          "properties": {
+            "catalogVersion": { "type": "string", "pattern": "^[0-9]{4}\\.[0-9]{2}\\.[0-9]{2}(?:\\.[0-9]+)?$" },
+            "templates": {
+              "type": "array",
+              "maxItems": 128,
+              "items": { "$ref": "#/$defs/CanvasTemplateEntry" }
+            }
+          }
+        }
+      ]
+    }
+  },
+  "$defs": {
+    "SiteId": { "enum": ["xm", "api"] },
+    "CanvasTemplateEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["meta", "slots", "graph"],
+      "properties": {
+        "meta": { "$ref": "#/$defs/TemplateMeta" },
+        "slots": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 12,
+          "items": { "$ref": "#/$defs/TemplateSlot" }
+        },
+        "graph": { "$ref": "#/$defs/TemplateGraph" }
+      }
+    },
+    "TemplateMeta": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "title", "category", "description", "logicalCapabilityId", "sites", "minAppVersion", "preview"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^xm\\.tpl\\.[a-z0-9._-]{2,56}$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 48 },
+        "category": { "enum": ["ecommerce", "poster", "video", "retouch", "portrait", "general"] },
+        "description": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "logicalCapabilityId": { "type": "string", "pattern": "^xm\\.[a-z0-9._-]{2,60}$" },
+        "sites": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 2,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/SiteId" }
+        },
+        "minAppVersion": { "type": "string", "pattern": "^\\d+\\.\\d+\\.\\d+$" },
+        "preview": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["src"],
+          "properties": {
+            "src": { "type": "string", "pattern": "^bundled://[a-z0-9/_-]+\\.(?:png|jpg|jpeg|webp)$", "maxLength": 160 }
+          }
+        },
+        "tags": {
+          "type": "array",
+          "maxItems": 6,
+          "items": { "type": "string", "maxLength": 20 }
+        }
+      }
+    },
+    "TemplateSlot": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "type", "label", "required"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-z][a-z0-9_]{0,31}$" },
+        "type": { "enum": ["image", "text", "select", "ratio"] },
+        "label": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "required": { "type": "boolean" },
+        "placeholder": { "type": "string", "maxLength": 80 },
+        "default": { "type": "string", "maxLength": 2000 },
+        "referenceRole": { "enum": ["source", "reference"] },
+        "maxCount": { "type": "integer", "minimum": 1, "maximum": 4 },
+        "maxLength": { "type": "integer", "minimum": 1, "maximum": 2000 },
+        "options": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 24,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["value", "label"],
+            "properties": {
+              "value": { "type": "string", "minLength": 1, "maxLength": 64 },
+              "label": { "type": "string", "minLength": 1, "maxLength": 48 }
+            }
+          }
+        },
+        "allowedRatios": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 12,
+          "items": { "type": "string", "pattern": "^[1-9]\\d?:[1-9]\\d?$" }
+        }
+      }
+    },
+    "TemplateGraph": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["nodes", "edges", "maxConcurrency"],
+      "properties": {
+        "maxConcurrency": { "type": "integer", "minimum": 1, "maximum": 4 },
+        "nodes": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 24,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "kind", "position", "params"],
+            "properties": {
+              "id": { "type": "string", "pattern": "^[a-zA-Z0-9_-]{1,48}$" },
+              "kind": { "enum": ["image-input", "text-prompt", "image-generate", "image-upscale-local", "output"] },
+              "position": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["x", "y"],
+                "properties": { "x": { "type": "number" }, "y": { "type": "number" } }
+              },
+              "params": {
+                "type": "object",
+                "additionalProperties": { "type": ["string", "number", "boolean"] }
+              }
+            }
+          }
+        },
+        "edges": {
+          "type": "array",
+          "maxItems": 48,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "source", "target", "role", "outputIndex"],
+            "properties": {
+              "id": { "type": "string", "pattern": "^[a-zA-Z0-9_-]{1,64}$" },
+              "source": { "type": "string", "pattern": "^[a-zA-Z0-9_-]{1,48}$" },
+              "target": { "type": "string", "pattern": "^[a-zA-Z0-9_-]{1,48}$" },
+              "role": { "enum": ["source", "reference", "prompt", "output"] },
+              "outputIndex": { "type": "integer", "minimum": 0, "maximum": 19 }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+```
+
+### 5.4 V1.0 首批内置模板完整标准示例：「电商商品宣传图（参考图 + 自有产品图双槽）」
+
+以下示例直接对接客户电商核心诉求，通过 `referenceRole` 严格区分产品本体图（`source`）与风格/排版参考图（`reference`），并通过 `logicalCapabilityId` 自动随当前站点（`xm` / `api`）路由到已放通的最佳图像编辑模型：
+
+```json
+{
+  "meta": {
+    "id": "xm.tpl.ecom-promo-dual-slot.v1",
+    "title": "电商商品宣传图（双图融合）",
+    "category": "ecommerce",
+    "description": "上传自有产品图与风格参考图，自动保持产品外观特征并生成适配比例的电商宣传主图。",
+    "logicalCapabilityId": "xm.ecom.promo.v1",
+    "sites": ["xm", "api"],
+    "minAppVersion": "1.0.0",
+    "preview": { "src": "bundled://templates/ecom-promo-dual-slot.webp" },
+    "tags": ["电商主图", "参考图融合", "产品替换"]
+  },
+  "slots": [
+    {
+      "id": "product_image",
+      "type": "image",
+      "label": "自有产品图（主体保真）",
+      "required": true,
+      "referenceRole": "source",
+      "maxCount": 1
+    },
+    {
+      "id": "style_reference",
+      "type": "image",
+      "label": "风格/构图参考图",
+      "required": true,
+      "referenceRole": "reference",
+      "maxCount": 2
+    },
+    {
+      "id": "promo_prompt",
+      "type": "text",
+      "label": "场景与卖点补充描述",
+      "required": false,
+      "placeholder": "例如：保留主体细节，迁移参考图的暖光桌面质感与干净留白版式",
+      "default": "严格保持自有产品图的商标、形状与包装细节，借鉴参考图的光影质感与高级商业构图生成电商宣传主图，画面干净无多余乱码文字。",
+      "maxLength": 1000
+    },
+    {
+      "id": "aspect_ratio",
+      "type": "ratio",
+      "label": "输出画幅比例",
+      "required": true,
+      "default": "3:4",
+      "allowedRatios": ["1:1", "3:4", "4:3", "9:16", "16:9"]
+    }
+  ],
+  "graph": {
+    "maxConcurrency": 1,
+    "nodes": [
+      {
+        "id": "n_product",
+        "kind": "image-input",
+        "position": { "x": 80, "y": 100 },
+        "params": { "assetRef": "{{slot.product_image}}", "referenceRole": "source" }
+      },
+      {
+        "id": "n_style",
+        "kind": "image-input",
+        "position": { "x": 80, "y": 320 },
+        "params": { "assetRef": "{{slot.style_reference}}", "referenceRole": "reference" }
+      },
+      {
+        "id": "n_gen",
+        "kind": "image-generate",
+        "position": { "x": 420, "y": 200 },
+        "params": {
+          "logicalCapabilityId": "xm.ecom.promo.v1",
+          "prompt": "{{slot.promo_prompt}}",
+          "aspectRatio": "{{slot.aspect_ratio}}"
+        }
+      },
+      {
+        "id": "n_out",
+        "kind": "output",
+        "position": { "x": 760, "y": 200 },
+        "params": { "label": "电商宣传成品图" }
+      }
+    ],
+    "edges": [
+      { "id": "e_prod_to_gen", "source": "n_product", "target": "n_gen", "role": "source", "outputIndex": 0 },
+      { "id": "e_ref_to_gen", "source": "n_style", "target": "n_gen", "role": "reference", "outputIndex": 0 },
+      { "id": "e_gen_to_out", "source": "n_gen", "target": "n_out", "role": "output", "outputIndex": 0 }
+    ]
+  }
+}
+```
+
+---
+
+## 6. 本地 ONNX 免费 2x/4x 超分与云端精修双轨契约
+
+### 6.1 上游功能纠偏与复用边界
+
+经核实上游 `infinite-canvas v1.1.0` 的 `canvas-node-upscale-dialog.tsx` 仅运行浏览器端 Canvas 2D 双三次插值放大，既无神经网超分模型也无云端超分通道。星芒 1.0 在画布节点工具栏同时提供明确区分的两项能力：
+1. **「本地免费 4x 超分（星芒底座 · ¥0）」**：复用 `0.2.27` `electron/image-upscale.ts` + `image-upscale-worker.ts` + `image-upscale-service.ts` + `scripts/stage-image-upscale-runtime.cjs`，本地离线推理，**0 网络请求、0 余额消耗、不弹确认卡**。
+2. **「云端精修放大（消耗余额）」**：走逻辑能力 ID（如 `xm.image.upscale.v1`）通过强类型模型适配器发起云端高清重绘，强制走第 7 节「余额使用确认」卡与查账协议。
+
+### 6.2 本地 ONNX Real-ESRGAN 硬参数契约（引自 `electron/image-upscale.ts`）
+
+| 常量 / 行为项 | 冻结契约值 | 源码对应 / 说明 |
+| :--- | :--- | :--- |
+| 允许倍率 (`imageUpscaleScales`) | `[2, 4]` | 仅允许 2x 与 4x |
+| 模型原生倍率 (`imageUpscaleModelScale`) | `4` | 选 `2x` 时先运行 Real-ESRGAN 4x，再做 2×2 均值池化降采样得 2x |
+| 最大输入像素 (`imageUpscaleMaxInputPixels`) | `2048 * 1152`（2,359,296 px） | 超过返回 `'input-too-large'` |
+| 最大输出像素 (`imageUpscaleMaxOutputPixels`) | `4096 * 4096`（16,777,216 px） | 超过返回 `'output-too-large'` |
+| 单边最大输出 (`imageUpscaleMaxOutputEdge`) | `8192` px | 超过返回 `'output-too-large'` |
+| 切片规格与重叠 (`TileSize` / `TilePad`) | `256` / `24` px | 控制峰值内存，消除切片接缝 |
+| 拒绝原因枚举 (`UpscaleRefusalReason`) | `'input-too-large' \| 'output-too-large' \| 'empty'` | 统一映射可读中文提示，不走云端兜底扣费 |
+| 隔离运行态与打包校验 | `dist-image-upscale/`（`onnxruntime-web` + `onnxruntime-common`） | 在独立 Node/Worker 线程运行，避免阻塞 Electron 主进程事件循环 |
+
+---
+
+## 7. 分级「余额使用确认」卡、硬预算熔断与 4 态失败/查账/恢复契约
+
+本节完整对齐 `SPEC.md @ 99b53f10` §7.3，消除“绝不扣费”一类无法律与技术保证的绝对承诺，建立以**真实账户结算真相（Ground Truth）**为准则的透明交互与资金安全状态机。
+
+### 7.1 「余额使用确认」卡 UI 与分级阈值规则
+
+1. **卡片必填元素（缺一不可）**：
+   - 统一标题：**「余额使用确认」**（严禁使用“预计免费”“绝不扣费”等误导标题）；
+   - 任务内容摘要（操作类型、模型显示名、输出数量/时长/分辨率规格）；
+   - **人民币估算费用**（由主进程读取 `canvas-price-snapshot.ts` / `account-price-list.ts` 计算；暂无单价时明确标注「暂无估算单价，以站内实际结算为准」）；
+   - **余额扣前 / 预估扣后对比**（显示当前站内账号余额与估算扣后余额，余额不足时禁用提交并直跳充值/切账号引导）；
+   - 固定声明文案：**「从星芒账户余额扣除，不额外扣微信/支付宝」**；
+   - **单次 Agent 自动任务最高花费封顶滑块**（仅当自动/Agent/MCP 流触发或首次配置时展示并即时持久化）。
+2. **分级确认策略与可配置阈值**：
+
+| 触发场景分类 | 估算费用区间 | 确认动作要求 | 备注 |
+| :--- | :--- | :--- | :--- |
+| 用户画布手动点击单次执行（`costTier: low \| medium`） | `<= ¥0.50`（默认阈值，用户可在设置内设为「每次都问」或 `¥0.20~¥2.00`） | 节点按钮旁直接显示轻量内联估算标签并执行（余额不足前先拦截）；设为「每次都问」时弹卡片 | 一经开启更严档位即时生效 |
+| 用户手动高单价/批量动作（`costTier: high \| premium` 或单次批数量 `> 1` 或 `> ¥0.50`） | 任意（满足高价或超阈值） | **强制弹出「余额使用确认」模态卡**，显式点击「确认扣除并生成」后才可进入写前登记与 `POST` | 含视频生成、4K 多图、云端超分、批量应用模板 |
+| Agent 自动编排 / 画布 MCP 原语（见 M0-06）/ 远程遥控触发 | **任何付费调用（`> ¥0`）** | **强制弹出「余额使用确认」卡片（远程来源走 10 分钟一次性审批卡）**，并同步接受主进程硬预算熔断检查 | 严禁被渲染层标志或提示词参数跳过确认 |
+
+### 7.2 主进程防提示词注入硬预算熔断器（与 M0-06 共用接口）
+
+为了防止第三方页面/画布文本中隐藏间接提示词注入诱导 Agent 化整为零高频刷费，主进程必须在发送任何付费 `POST` 前统一经过 `MainBudgetGuard.checkAndReserve(accountKey, estimatedCostRmb)`：
+- **三道独立硬阈值（不可被渲染进程参数覆盖）**：
+  1. **单次自动任务封顶**（用户确认卡滑块设定，默认 `¥5.00`，可调范围 `¥0.50 ~ ¥50.00`）；
+  2. **单会话累计自动支出硬上限**（默认 `¥20.00` / 会话，可配置上限 `<= ¥100.00`）；
+  3. **单小时累计支出 + 短时突发频率硬上限**（默认 `¥30.00` / 小时，且任意 60 秒内自动付费调用 `<= 12` 次）。
+- **持久化隔离**：预算消耗账本按 `(siteId, userId)` 写入受 I8 保护的本地安全目录，应用重启不清空小时累计额度。
+- **熔断响应**：任一上限命中时立即在发送前拒绝（硬断言 `POST = 0`），返回错误码 `budget_exceeded` 并在界面给出明确中文说明及手动调整/解锁引导。
+
+### 7.3 严格 4 态失败、断网、NEW 站查账与恢复状态机
+
+**全局铁律**：主进程内部必须严格区分**本地生成的 `requestId`** 与**服务端响应头返回的 `x-oneapi-request-id`**；提交后不得将仅存于本地的 `requestId` 冒充为服务端已记录的网关单号。
+
+#### 状态 1：`not_submitted`（明确未提交）
+- **唯一允许进入条件（四者之一，且均未向中转站发出生成 `POST`）**：
+  1. 发前参数/槽位/参考图序/预算校验失败；
+  2. 输出目录或暂存目录可写性校验失败；
+  3. **写前 `unconfirmed` 本地持久化记录失败**：**彻底废除 `0.2.27` `electron/ai-video-service.ts:942-957`「`markUnconfirmed` 写失败仍打日志继续 `POST`」的行为**——写前记录不可落盘持久化时，严禁发出生成 `POST`；
+  4. 发前同步预检收到 402/403 明确余额不足拒绝或远端熔断关闭。
+- **硬断言与界面表现**：
+  - 自动化用例硬断言：**底层生成 `POST = 0`**；
+  - 统一提示：**「请求未提交，本次未扣费」**；
+  - 允许用户修正条件后点击「重试」。
+
+#### 状态 2：`failed_*`（明确失败与 NEW 站严格查账确认）
+当生成请求已经过网络发包后收到明确失败终态、或超时后需核对账户明细时，按站点与可证明证据分流：
+
+1. **废除伪去重与补齐历史缺陷（精准对照源码）**：
+   - **正式撤销以 `(site, userId, logId)` 判定账单记录已去重**：上游 `new-api` 在 `GetUserLogs -> formatUserLogs -> assignDisplayLogIds` 中会把日志 `id` 赋为当前分页展示序号 `startIdx + i + 1`（有新行从头部插入后，同一条记录在相邻页间会从 `100` 漂移为 `101`）。
+   - **废除提前停翻缺陷**：不得沿用旧 `electron/canvas-run-charges.ts:275-286` “每个请求号命中首条后即提前停止翻页”的逻辑（会漏掉跨页的第 101 条扣费导致把 `0 + 25` 错算为 `settled 0`），也不得因单页偶含非预期行造成解析后行数少于页宽而误停。
+   - **修复日志解析丢字段缺陷**：客户端解析层（`electron/new-api-client.ts:2142-2196` `parseAccountUsageDetails` / `parseAccountUsageRecord`）不得继续丢弃 `other.task_id` 等 M0-09 确认的用户可见稳定任务关联字段。
+
+2. **`xm`（`new-api`）站可证明完整账单校验分流**：
+
+| 任务模型 | 检索主键与范围 | 「可证明完整」判定全部必需条件（缺一保持 `failed_unverified`） |
+| :--- | :--- | :--- |
+| **单请求同步任务**（聊天 / 单步出图等，且经 M0-09 证实单 `request_id` 封闭） | `request_id` 筛选（仅作用于单请求闭环） | 1. 会话账号与请求归属 `(siteId, userId)` 一致；<br>2. 原始返回条数 `===` 成功解析条数（零解析损失）；<br>3. 解析条数与响应 `total` 一致；<br>4. 若必须跨页合并，必须具备 M0-09 实测确认的**稳定明细标识 / 唯一稳定排序键与一致分页快照依据**（防止同秒同号并列第 100、101 条跨页换序漏算） |
+| **异步视频任务**（`video-async`） | **必须按「站点 + 账号 + 稳定任务标识（`task_id`）」联动核对**（除非 M0-09 证实定制站单 `request_id` 覆盖全部终态结算与退款） | 1. 必须覆盖真实**预扣、差额补扣与失败退款 `type`**（不得只抓单一 `type: 2`，防止漏掉新生成 `request_id` 下的补扣或退款）；<br>2. 经明确 `task_id`（或 M0-09 实测证实的用户可见稳定关联字段）核对真实关联记录；**缺乏明确关联证据时，严禁靠“时间接近”或“金额相同”猜测配对，亦严禁按请求号或金额相同合并独立明细**；<br>3. 任务在服务端已确认到达终态；<br>4. 原始条数无解析损失、未超出翻页预算、全部明细均有合法数值 `quota` |
+
+3. **严谨结果标签区分（严禁混标「从未扣费」与「先扣后退」）**：
+   - **`failed_confirmed_zero` →「已确认未扣费」**：仅当完整证据链证实从未产生过正向扣费（有效 numeric 消费金额明确为 `0`）且任务已达终态时，才允许标注「已确认未扣费」。
+   - **`failed_refunded_zero` →「已退款（净额 ¥0）」**：当曾发生过正向预扣、且完整证据链证实后续已产生核实全额退回（累计净额为 `0`）且任务已达终态时，必须独立标注「已退款（净额 ¥0）」。
+   - **`failed_unverified` →「任务失败，实际扣费以账单明细为准」**：以下任一情况发生，必须留在本态 / 待核对态，**严禁把中间阶段 `R1=0` 锁定为终局未扣费**：
+     - 登录站点为 `api` 站（`sub2api`）或账单接口不支持本次闭环核验；
+     - 缺/`null`/非数值 `quota`、查无行、两轮接口报错、分页序号漂移或无唯一稳定排序依据、无进展（分页游标无推进）、存在解析损失、超出翻页预算、异步任务未达终态、无法排除独立单号补扣/退款遗漏。
+   - **`403` 降级禁令**：**一旦此前已从服务端取回并持久化过 `taskId`，后续轮询若遇到 HTTP `403`（例如余额不足或限权），绝不允许降级退回并显示「未提交 / 本次未扣费」**，必须保留 `taskId` 并进入失败查账/待核对分支。
+   - **迟到落账/退款复查与并发保护**：对首次标为 `unmatched` / `failed_unverified` 的单据，允许在同归属有效会话下由用户手动点击「重新查账」（带冷却限制）或执行限次只读定时复查（`POST = 0`），写回时按「旧状态 + 记录版本号」做 CAS 条件刷新防并发覆盖；**“已结算单免自动 `schedule` 重查”规则仅适用于已经完整证据证实到达终态的账单**。
+
+#### 状态 3：`pending_reconcile`（结果待核对 / 首包前断线超时）
+- **进入条件**：已执行过 `unconfirmed` 落盘锁，随后发出 `POST` 但在收到明确终态结果前发生首包前断线、客户端强杀重启、超长超时或虽拿到 `taskId` 但轮询中断。
+- **核心防丢与禁重发铁律**：
+  1. 本地以生成前生成的 `requestId` 锁定为 `pending_reconcile` 态并跨应用重启保留（明确区分：若仅有本地 `requestId` 而未拿回服务端 `taskId` 或网关 `x-oneapi-request-id`，界面诚实告知「连接中断、暂未确认是否扣费，请核对账单后决定」，不作必定自动取回成片的承诺）。
+  2. **UI 严格锁定禁重发**：禁止自动重发、禁止对同一待核对节点再次自动或一键起付新扣费请求（必须等核对完成或用户主动确认新增全新请求）。
+  3. **废除固定 100 笔静默淘汰**：**严禁沿用 `electron/ai-video-task-store.ts:360-361` 以 `.slice(0, MAXIMUM_UNCONFIRMED_VIDEO_REQUESTS)`（上限 100）静默挤掉最早一笔待核对记录**。改为安全上限动态扩容存储，或当未核对队列达到硬保护阈值时先拒绝新的付费提交并提示用户清理/核对，确保老单在重启、新单取消或版本回退后永不因被挤出队列而丢失查证线索。
+
+#### 状态 4：`save_failed_after_charge`（已扣费但保存/下载失败 · 4 路恢复凭据分发）
+当服务端已返回成功结果或确认进入计费后，若落盘保存/下载媒体失败（例如磁盘空间满、临时目录无权限、结果 CDN 下载超时），**必须按服务端与本地实际保住的恢复凭据严格细分 4 条恢复子路径**，**且全部子路径硬断言总生成 `POST = 1`（绝不通过重新调用生成接口“假装重试”）**：
+
+| 子路径 | 命中条件（实证凭据） | 界面必须展示的话术与恢复动作 | 禁止动作 |
+| :--- | :--- | :--- | :--- |
+| **4A. 磁盘暂存 / 服务端任务可续查** | `ai-unsaved-image-stash` 已成功落盘（`disk`）**或**持有服务端可续查 `taskId` | **「成果已生成并暂存/可续查，当前磁盘写入受限。清理磁盘空间后将在运行期间或重启星芒后自动为您存入工作区」**；提供「重试写入磁盘」 | 严禁重新发起生成 `POST` |
+| **4B. 仅驻留进程内存（极高风险）** | **仅保留在内存中（`memory`，对应 `ai-image-service.ts:275` 类路径）**，磁盘未落盘且无 `taskId` | **「当前图片仅暂存在内存中，退出后将永久丢失！请暂勿退出星芒，先清理磁盘空间并等待原进程补存，切勿重新生成」**；提供「立即重新落盘」 | 严禁静默退出无拦截、严禁误导用户“重启自动恢复”、严禁重发生成 `POST` |
+| **4C. 临时下载 URL 中断恢复** | 协议适配器返回临时下载 `URL`（非直接字节且无 `taskId`），在下载阶段中断（对应 `ai-image-service.ts:731-819` 类路径） | 暂存元信息必须严格按 `(siteId, userId, projectId, requestId)` 隔离存储（防同账号不同项目、跨账号或同 `requestId` 相互覆盖）；提示 **「成图已生成但下载中断，请暂勿退出」** 并提供 **「重新下载原图」**（仅执行幂等 `GET`，防双击并发）；若下载接口返回 `403 / 404 / 410`（链接过期），自动清理不可用恢复入口并转为核对原单引导；*备注：若 V1.0 将某模型协议全量收口为直接内联接收字节，则通过协议白名单与适配器单测封闭本路径* | 严禁双击重复发起新生成 `POST` |
+| **4D. 全部凭据均未保住（`null`）** | 磁盘 `stash` 失败、内存中无字节、无可用临时 URL 且无 `taskId` | 直白提示 **「暂无可恢复本地副本，当前结果未能保留。请勿直接重试再次扣费，请先前往账单核对原单记录」** | 严禁掩饰丢失或自动重发 |
+
+---
+
+## 8. DoD 验收标准、校验用例与协同检查
+
+### 8.1 工程交付验收（Definition of Done）
+
+1. [ ] `electron/` 与 `xingmang/` 落地 `model-capabilities.json` 与 `canvas-templates.json` 加载校验器，严格采用两个独立 Ed25519 域分离签名头，响应体与缓存每次读取均重验签且受 I8/I10 约束。
+2. [ ] 全仓库通过静态门禁扫描：`electron/` 与 `xingmang/` 零 `new Function`、`eval`、`vm.runIn*`、`runScript` 调用；`ModelCapabilityEntry` 禁止任何任意 URL/脚本字段。
+3. [ ] 纯数据模板引擎在主进程侧通过结构验证与硬上限校验；「电商商品宣传图（双槽）」内置模板可按 `(source, reference)` 参考角色顺序正常驱动生成并保留可编辑节点。
+4. [ ] 画布超分菜单并存「本地免费 4x 超分（¥0）」与「云端精修放大」，本地通路完整复用 `image-upscale.ts` 限制且网络抓包 `0` 请求、`¥0` 扣费。
+5. [ ] 确认卡 UI 完整呈现标题、估算 RMB、扣前/扣后余额、「从星芒账户余额扣除，不额外扣微信/支付宝」及封顶滑块；主进程硬预算拦截有效且重启不重置。
+6. [ ] 4 态状态机所有分支均有单元/集成断言测试覆盖。
+
+### 8.2 自动化正反校验用例矩阵（供 M0-10 直接吸收）
+
+| 用例 ID | 类型 | 输入 / 故障注入场景 | 预期契约行为与硬断言 |
+| :--- | :---: | :--- | :--- |
+| `M05-T01` | 反例 | 用 `xingmang-acceleration-nodes/v1` 合法签名包裹后注入 `model-capabilities.json` | **拒绝**：域分离头不匹配返回 `'signature'`，不覆写当前有效配置 |
+| `M05-T02` | 反例 | 拉取 `model-capabilities.json` 遇 HTTP 302 重定向或 `> 512 KiB` 或伪造修改本地缓存文件未改签名 | **拒绝**：`redirect:'error'` 直接拒；本地读校验返回 `'signature'` 并安全回退 `bundled-catalog/` |
+| `M05-T03` | 反例 | 下发含旧 `issuedAt` 的历史合法签名配置覆盖当前版本 | **拒绝**：防回放校验返回 `'older'` |
+| `M05-T04` | 反例 | `model-capabilities.json` 单个条目含未知 `protocolFamily: "custom-js"` 或多出 `endpointUrl` 字段 | **单条跳过**：外封仍生效，违规条目不进可用列表且不报错崩溃 |
+| `M05-T05` | 反例 | 模板 `slots` 或 `graph` 写入 `{{slot.a + 1}}` 或 `25` 个节点 | **拒绝模板**：超过纯占位语法或硬编码 24 节点上限 |
+| `M05-T06` | 正例 | 应用内置「电商商品宣传图（双槽）」模板并提交 | `n_product(source)` 始终位于 `n_style(reference)` 之前到达主进程 `canvas-reference-order` |
+| `M05-T07` | 正例/反例 | 本地 ONNX 4x 超分输入 `1024x1024`；反例输入 `3000x2000` | 正例输出 `4096x4096`（`POST=0`，`¥0`）；反例拒绝码 `'input-too-large'` / `'output-too-large'` |
+| `M05-T08` | 反例 | `markUnconfirmed` 落盘抛出 `EACCES` | 进入 `not_submitted`（「请求未提交，本次未扣费」），断言生成 **`POST = 0`** |
+| `M05-T09` | 反例 | 模拟 `xm` 站第 100/101 条分跨两页且首页头部新插行导致展示 `id` 偏移 | 禁止靠 `logId` 判已结算；发现不具备稳定排序/跨页一致快照时留在 `failed_unverified` |
+| `M05-T10` | 反例 | 模拟异步视频 `R1=0` 预扣、`R2` 发生差额补扣，或持久化 `taskId` 后轮询遇 `403` | `R1=0` 不锁死「已确认未扣费」；403 后严禁退回「未提交」 |
+| `M05-T11` | 反例 | 连续创建 `105` 笔 `pending_reconcile` 订单后重启 | 最早第 1 笔待核对记录**不丢失**；第 101+ 笔要么安全扩容保留要么发前拦截 `POST = 0` |
+| `M05-T12` | 反例 | 保存失败分 4 路：`memory` 唯一副本、`temp-url` 过期返回 `410` | `memory` 弹出禁退出强提醒；`temp-url` 点恢复仅发 `GET` 不发 `POST`；`410` 清理入口引导查账，总生成 `POST = 1` |
+
+*注（与 M0-08 `remoteFeatureIds` 远端熔断协同）*：若画布付费或模板/超分功能需接入 M0-08 计划拆分的远端紧急熔断开关，本契约建议在主进程复用 `electron/remote-features.ts`“只关不开、无签名不扩容”设计，优先在逻辑能力/协议入口前端（发包前 `not_submitted` 阶段）做关停拦截，避免影响 `pending_reconcile` / `save_failed_after_charge` 已扣费单据的取回与查账（具体开关枚举命名以 M0-06、M0-08、M0-10 主控对齐定稿为准）。
+
+---
+
+## 9. 未决事项与外部依赖清单
+
+| 编号 | 未决项 | 负责方 | 对 M0-05 的影响与后续收口方式 |
+| :--- | :--- | :---: | :--- |
+| **O-05-01** | `xm.solov.cc` 与 `api.solov.cc` 实际放通的视频/音频/编辑模型矩阵，及线路 2 Nginx 上传/下载白名单边界 | **M（M0-09）** | 回填首版 `bundled-catalog/model-capabilities.json` 与 `logicalCapabilities` 默认模型映射 |
+| **O-05-02** | `xm.solov.cc /api/log/self` 生产端稳定分页排序键、`other.task_id` 准确结构、以及异步视频补扣/退款 `type` 枚举值实测结果 | **M（M0-09）** | 定稿第 7.3 节 `video-async` 与跨页账单对齐解析器最终字段路径 |
+| **O-05-03** | 非 C 盘自定义主目录下多租户 stash / 未结账单存储目录常量命名与版本迁移兼容格式 | **W（M0-04 / M0-08）** | 对齐 `ai-unsaved-image-stash` 与 `ai-video-task-store` 在多根路径下的读写位置 |
+| **O-05-04** | 画布内模型参数如涉及 `temp-url` 返回形式是否全部在 1.0 适配器层统一转收字节 | **M / 实施期** | 如经 M0-09 确认全部适配器可直接收字节，则状态 `4C` 将以协议枚举与单测彻底封闭；否则按本契约 `4C` 完整实现隔离暂存 |
