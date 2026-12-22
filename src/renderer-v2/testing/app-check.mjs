@@ -5152,35 +5152,29 @@ test('a film still being generated cannot be opened in the canvas studio until i
   } finally { await page.close() }
 })
 
-// 0.2.27 发版前复查 C4-13（yoyo 12-14「第四块字全按推荐」，按「工坊开旧份」做）：以前每点一次「在创作工坊中打开」就新建一份同名副本，
-// 在工坊里刚改的像是没了。再点打开上次转过去的那一份；那一份归档、删掉了才再转一份。
-test('opening a film in the canvas studio again opens the copy made the first time, and makes a new copy only once that one is gone', async () => {
+// M0-12a 旧画布写入退役：缺失关联时点击「在创作工坊中打开」不再触发自动转存或新增画布副本，连续点击两次项目总数零增长。
+test('opening an unlinked film in the canvas studio refuses legacy migration writes across repeated clicks', async () => {
   const page = await openCreate('videoFilms=library&canvasProjects=1')
   try {
     await page.getByTestId('nav-chat').click()
     await page.getByTestId('create-item-video-fixture-film-cat').click()
     const openInStudio = page.getByTestId('create-video-open-canvas')
     await expect(openInStudio).toBeEnabled()
-    await openInStudio.click()
-    const copyRow = page.locator('[data-testid^="create-item-canvas-fixture-canvas-video-"]')
-    await copyRow.waitFor()
-    const copyId = (await copyRow.getAttribute('data-testid')).replace('create-item-canvas-', '')
-    await expect(openInStudio).toBeEnabled()
+    const initialCanvasCount = await page.locator('[data-testid^="create-item-canvas-"]').count()
+    const toasts = page.locator('.xm-toasts').getByRole('status')
 
-    const opened = (await fixtureCalls(page, 'openCanvasProject')).length
-    await openInStudio.click()
-    await page.waitForFunction((count) => window.v2Test.calls.filter((entry) => entry.method === 'openCanvasProject').length > count, opened)
-    assert.equal((await fixtureCalls(page, 'openCanvasProject')).at(-1)[0], copyId)
-    await expect(openInStudio).toBeEnabled()
-    assert.equal((await fixtureCalls(page, 'openVideoProjectInCanvas')).length, 1)
-    assert.equal(await page.locator('[data-testid^="create-item-canvas-fixture-canvas-video-"]').count(), 1)
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      await openInStudio.click()
+      await toasts.getByText('星芒 1.0 已停止自动转存至旧版画布，原视频工程保持只读未改动。', { exact: true }).first().waitFor()
+      await expect(openInStudio).toBeEnabled()
+    }
 
-    // 那一份在画布窗口里归档了：清单里没有它，再点照旧转一份新的。
-    await page.evaluate(() => window.v2Test.setCanvasProjects([{ id: 'fixture-canvas-poster', name: '双 11 主图', updatedAt: Date.now() }]))
-    await openInStudio.click()
-    await page.waitForFunction(() => window.v2Test.calls.filter((entry) => entry.method === 'openVideoProjectInCanvas').length === 2)
-    await expect(openInStudio).toBeEnabled()
-    assert.equal((await fixtureCalls(page, 'openCanvasProject')).filter(([id]) => id === copyId).length, 1)
+    assert.equal((await fixtureCalls(page, 'openVideoProjectInCanvas')).length, 0)
+    assert.equal((await fixtureCalls(page, 'openCanvasProject')).length, 0)
+    assert.equal(await page.locator('[data-testid^="create-item-canvas-fixture-canvas-video-"]').count(), 0)
+    assert.equal(await page.locator('[data-testid^="create-item-canvas-"]').count(), initialCanvasCount)
+    assert.equal(await page.getByTestId('create-video-name').textContent(), '橘猫回家')
+    await page.getByTestId('create-item-video-fixture-film-cat').waitFor()
     await clean(page)
   } finally { await page.close() }
 })
@@ -5584,13 +5578,14 @@ test('the start cards sit fully above the composer in a short window without cha
   } finally { await page.close() }
 })
 
-// 升级上来的客户头一次进来，起始页上面多一条「已合并至此页」的提示，三张卡都在时最挤：820 高露不全，740、680 挡掉一截。
+// 升级上来的客户头一次进来，起始页上面多一条「已合并至此页」的提示（M0-12a 移除 create-card-clips 后最多两张进阶卡）：820、740、680 高都完整露出。
 test('the start cards stay above the composer in a short window while the merge notice sits on top', async () => {
   const page = await openCreate('library=1&videoFilms=library&chatVideo=1&canvasProjects=1')
   try {
     await page.getByTestId('nav-chat').click()
     await page.getByTestId('create-intro').waitFor()
-    await page.getByTestId('create-card-clips').waitFor()
+    await page.getByTestId('create-card-canvas').waitFor()
+    assert.equal(await page.getByTestId('create-card-clips').count(), 0)
     await page.getByTestId('chat-example-1').waitFor()
     const layout = () => page.getByTestId('chat-empty').evaluate((empty) => {
       const messages = empty.closest('.chat-messages')
@@ -5604,7 +5599,7 @@ test('the start cards stay above the composer in a short window while the merge 
     for (const height of [820, 740, 680]) {
       await page.setViewportSize({ width: 1280, height })
       const { spare, ...seen } = await layout()
-      assert.deepEqual(seen, { scrolled: 0, cards: 3, hidden: [] }, `${height}px tall, ${spare}px left under the cards`)
+      assert.deepEqual(seen, { scrolled: 0, cards: 2, hidden: [] }, `${height}px tall, ${spare}px left under the cards`)
     }
     await clean(page)
   } finally { await page.close() }
@@ -6064,57 +6059,21 @@ test('a video opened from the library is laid out at its own shape before it pla
   } finally { await page.close() }
 })
 
-test('the third start card joins clips picked from the library into a new film without generating anything', async () => {
+test('the retired third start card create-card-clips is absent even when the library has videos', async () => {
   const page = await openCreate('library=1&videoFilms=library&chatVideo=1')
   try {
     await serveLibraryPictures(page)
     await page.getByTestId('nav-chat').click()
-    const card = page.getByTestId('create-card-clips')
-    await card.waitFor()
-    assert.equal(await card.textContent(), '片段合成作品库片段 · 字幕 · 配乐本机合成，不产生费用')
-    await card.click()
-    const picker = page.getByTestId('create-library-picker')
-    await picker.getByRole('heading', { name: '选择片段', exact: true }).waitFor()
-    await picker.getByText('最多选择 12 段，按选择顺序排列。', { exact: true }).waitFor()
-    await picker.getByTestId('create-library-picker-grid').waitFor()
-    // 只列视频，不出「全部 / 图片 / 视频 / 成片」那一排。
-    assert.deepEqual(await libraryTiles(picker), [libraryFilm, libraryClip])
-    assert.equal(await picker.getByTestId('create-library-picker-kinds').count(), 0)
-    assert.equal(await page.getByTestId('create-library-picker-ok').isDisabled(), true)
-    // 先点的排前面；再点一下是不选。
-    await picker.getByTestId(`create-library-item-${libraryClip}`).click()
-    await picker.getByTestId(`create-library-item-${libraryFilm}`).click()
-    assert.equal(await picker.getByTestId(`create-library-item-${libraryClip}`).locator('i').textContent(), '1')
-    assert.equal(await picker.getByTestId(`create-library-item-${libraryFilm}`).locator('i').textContent(), '2')
-    await picker.getByTestId(`create-library-item-${libraryClip}`).click()
-    assert.equal(await picker.getByTestId(`create-library-item-${libraryClip}`).getAttribute('aria-pressed'), 'false')
-    assert.equal(await picker.getByTestId(`create-library-item-${libraryFilm}`).locator('i').textContent(), '1')
-    await picker.getByTestId(`create-library-item-${libraryClip}`).click()
-    await page.getByTestId('create-library-picker-ok').click()
-    await picker.waitFor({ state: 'detached' })
-
-    // 新开了一条视频：两个镜头各带一段现成的片段，照挑的先后排，什么都没生成。
-    await page.getByTestId('create-video-pane').waitFor()
-    await page.getByTestId('video-shot-1').waitFor()
-    assert.equal(await page.locator('[data-testid^="video-shot-prompt-"]').count(), 2)
-    assert.equal(await page.getByTestId('video-shot-prompt-1').inputValue(), '雨夜街头的橘猫')
-    for (const index of [0, 1]) {
-      const shot = page.getByTestId(`video-shot-${index}`)
-      assert.equal(await shot.locator('.video-studio-shot-side .xm-pill').textContent(), '已有片段')
-      assert.equal(await shot.getByTestId(`video-shot-generate-${index}`).count(), 0)
-      assert.equal(await shot.getByTestId(`video-shot-clip-change-${index}`).textContent(), '更换片段')
-      assert.equal(await shot.getByTestId(`video-shot-clip-remove-${index}`).textContent(), '不使用此片段')
-    }
-    // 一共多长照片段本身算：成片 10 秒、镜头那段 5 秒。
-    assert.equal(await page.getByTestId('video-shots').locator('header small').textContent(), '2 个镜头 · 共约 15 秒')
-    assert.equal((await fixtureCalls(page, 'generateAiVideo')).length, 0)
-    await page.waitForFunction(() => window.v2Test.videoFilms().ids.length === 3)
-    assert.equal(await page.locator('.chat-conversation-list .chat-conversation-select').first().textContent(), '雨夜街头的橘猫2 个镜头 · 已生成 2 段')
+    await page.getByTestId('create-card-video').waitFor()
+    await page.getByTestId('create-card-canvas').waitFor()
+    await page.waitForFunction(() => window.v2Test.calls.some((entry) => entry.method === 'listAiLibrary'))
+    assert.equal(await page.getByTestId('create-card-clips').count(), 0)
+    assert.equal(await page.locator('.create-card').count(), 2)
     await clean(page)
   } finally { await page.close() }
 })
 
-test('the third start card is only there when the library has a video and the account can make films', async () => {
+test('the library without videos hides the count and historical accounts keep read-only library reuse without create-card-clips', async () => {
   // 作品库里只有图。
   const pictures = await openCreate('chatImage=1&videoFilms=1&chatVideo=1')
   try {
@@ -6574,18 +6533,20 @@ test('Phase 4: chat video adds to canvas and video project opens losslessly in u
     await toasts.getByText('已新建画布项目「雨夜街头霓虹」，并将此视频添加到其素材库', { exact: true }).waitFor()
     assert.deepEqual((await fixtureCalls(page, 'addMediaToCanvasProject')).at(-1), [{ mediaType: 'video', assetId: chatVideoAssetId, newProjectName: '雨夜街头霓虹' }])
 
-    // 决策 5A：视频项目顶栏提供「在创作工坊中打开」，无损转入统一创作工坊且保留原视频工程不删不改。
+    // M0-12a 旧画布写入退役：缺失关联时连续两次点击「在创作工坊中打开」均拒绝自动转存，不增加旧/新画布项目且原视频工程保持只读未改动。
     await page.getByTestId('create-item-video-fixture-film-cat').click()
     await page.getByTestId('create-video-pane').waitFor()
+    const beforeCanvasCount = await page.locator('[data-testid^="create-item-canvas-"]').count()
     const openInStudio = page.getByTestId('create-video-open-canvas')
     await openInStudio.waitFor()
     assert.equal((await openInStudio.textContent()).trim(), '在创作工坊中打开')
-    await openInStudio.click()
-    await page.waitForFunction(() => window.v2Test.calls.some((entry) => entry.method === 'openVideoProjectInCanvas'))
-    const [handoffCall] = (await fixtureCalls(page, 'openVideoProjectInCanvas')).at(-1)
-    assert.equal(handoffCall.projectKey, 'fixture-film-cat')
-    assert.equal(handoffCall.name, '橘猫回家')
-    assert.ok(Array.isArray(handoffCall.project.shots) && handoffCall.project.shots.length > 0)
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      await openInStudio.click()
+      await toasts.getByText('星芒 1.0 已停止自动转存至旧版画布，原视频工程保持只读未改动。', { exact: true }).first().waitFor()
+      await expect(openInStudio).toBeEnabled()
+    }
+    assert.equal((await fixtureCalls(page, 'openVideoProjectInCanvas')).length, 0)
+    assert.equal(await page.locator('[data-testid^="create-item-canvas-"]').count(), beforeCanvasCount)
     assert.equal(await page.getByTestId('create-video-name').textContent(), '橘猫回家')
     await page.getByTestId('create-item-video-fixture-film-cat').waitFor()
     await clean(page)

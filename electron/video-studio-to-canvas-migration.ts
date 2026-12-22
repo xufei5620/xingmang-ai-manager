@@ -1,16 +1,11 @@
 import {
-  claimCanvasDefaultProjectFolder,
-  describeCanvasDefaultProjectFolderFailure,
-  releaseCanvasDefaultProjectFolderTree,
-} from './canvas-default-project-folder'
-import {
   parseCanvasProjectWorkflow,
   type PersistedTimelineAudioClip,
   type PersistedTimelineClip,
   type PersistedTimelineSubtitle,
   type PersistedWorkflowSequence,
 } from './canvas-project-package'
-import { displayCanvasProjectName, type CanvasProjectStore } from './canvas-project-store'
+import type { CanvasProjectStore } from './canvas-project-store'
 import { isRecord } from './input-guards'
 import type { OpenVideoProjectInCanvasInput, OpenVideoProjectInCanvasResult } from './ipc-contract'
 import { MAX_VIDEO_STUDIO_PROJECT_FILE_BYTES, videoStudioProjectKeyPattern } from './video-studio-project-store'
@@ -33,6 +28,7 @@ const ALLOWED_ASPECT_RATIOS = new Set<PersistedWorkflowSequence['aspectRatio']>(
 export const videoStudioMigrationMessages = {
   malformed: '打开视频工程的请求格式错误',
   unavailable: '暂时无法在创作工坊中打开该视频工程，请稍后重试。',
+  retired: '星芒 1.0 已停止向旧版画布迁移写入，原视频工程保持只读未作任何改动。',
 } as const
 
 export interface VideoStudioMigrationShot {
@@ -532,40 +528,13 @@ export function convertVideoStudioProjectToCanvasWorkflow(
 }
 
 /**
- * 主窗口「在创作工坊中打开」通道执行器：
- * 把指定 video-studio 工程无损转存为新的画布项目并打开画布窗口，绝不删改原 video-studio 文件或 localStorage。
+ * M0-02 旧画布写入退役边界：
+ * 主窗口「在创作工坊中打开」自 1.0 M0 起严禁继续向旧版 canvas-v2 目录创建文件夹、新建或保存写入工程，
+ * 原 video-studio 工程文件始终保持只读未改动。纯转换解析函数保留供只读历史兼容调用。
  */
-export function createVideoStudioToCanvasOpener(options: VideoStudioToCanvasOpenerOptions): VideoStudioToCanvasOpener {
-  return async function openVideoProjectInCanvas(userId, input) {
-    const parsed = parseOpenVideoProjectInCanvasInput(input)
-    const converted = convertVideoStudioProjectToCanvasWorkflow(parsed.project, parsed.name)
-
-    let directory: string
-    try {
-      directory = claimCanvasDefaultProjectFolder(options.defaultProjectsDirectory(), parsed.name)
-    } catch (error) {
-      throw new Error(`无法在「星芒画布」文件夹中新建工坊项目（${describeCanvasDefaultProjectFolderFailure(error)}），原视频工程未受影响。`)
-    }
-
-    let createdProjectId: string | undefined
-    try {
-      const created = await options.projects.create(userId, parsed.name, directory)
-      createdProjectId = created.project.id
-      const saved = await options.projects.save(userId, created.project.id, converted.content)
-      const opened = await options.openCanvasProject(saved.id)
-      return {
-        projectId: saved.id,
-        projectName: displayCanvasProjectName(saved.name),
-        opened,
-        shotCount: converted.shotCount,
-      }
-    } catch (error) {
-      if (createdProjectId) {
-        await options.projects.setArchived(userId, createdProjectId, true).catch(() => undefined)
-        await options.projects.remove(userId, createdProjectId).catch(() => undefined)
-      }
-      releaseCanvasDefaultProjectFolderTree(directory)
-      throw error
-    }
+export function createVideoStudioToCanvasOpener(_options: VideoStudioToCanvasOpenerOptions): VideoStudioToCanvasOpener {
+  return async function openVideoProjectInCanvas(_userId, input) {
+    parseOpenVideoProjectInCanvasInput(input)
+    throw new Error(videoStudioMigrationMessages.retired)
   }
 }

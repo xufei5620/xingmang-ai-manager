@@ -1,8 +1,7 @@
 import { lazy, Suspense, useEffect, useRef, useState, type ReactNode } from 'react'
-import { ArrowLeft, ArrowRight, ArrowUpRight, Clapperboard, Film, Infinity as InfinityIcon, Info, Pencil, Trash2, type LucideIcon } from 'lucide-react'
+import { ArrowLeft, ArrowRight, ArrowUpRight, Clapperboard, Infinity as InfinityIcon, Info, Pencil, Trash2, type LucideIcon } from 'lucide-react'
 import { assetThumbnailUrl } from '../../../../electron/asset-thumbnail'
 import type { CanvasProjectListEntry, XingmangApi } from '../../../../electron/ipc-contract'
-import { videoStudioPlanLimits } from '../../../../electron/video-studio-plan'
 import { Button, Confirm, Dialog, Input, Notice, Pill, useToast } from '../../ui'
 import { dollars } from '../../business-common'
 import { useLatestRequest } from '../../latest-request'
@@ -15,12 +14,12 @@ import { chatAssetSaveErrorMessage, type ChatSite } from '../chat/state'
 import { createVideoStudioCatalogCache } from '../video-studio/catalog-cache'
 import { cleanVideoStudioItemName, maxVideoStudioItemNameLength, maxVideoStudioProjects, videoStudioItemName, type VideoStudioItem } from '../video-studio/library'
 import { useVideoStudioPriceList, videoStudioPerCallUsd, videoStudioQuoteText } from '../video-studio/prices'
-import { appendVideoStudioClip, canAddVideoStudioShot, createVideoStudioProjectFromClip, createVideoStudioProjectFromClips, isVideoStudioProjectEmpty, videoStudioDraftProgress, type VideoStudioClipSource } from '../video-studio/project'
+import { appendVideoStudioClip, canAddVideoStudioShot, createVideoStudioProjectFromClip, isVideoStudioProjectEmpty, videoStudioDraftProgress, type VideoStudioClipSource } from '../video-studio/project'
 import { videoStudioErrorMessage } from '../video-studio/useVideoStudio'
 import { useVideoStudioLibrary, useVideoStudioSession } from '../video-studio/useVideoStudioLibrary'
 import type { VideoStudioAccess, VideoStudioLibraryPicker } from '../video-studio/VideoStudioPage'
 import { CanvasProjectWorks, CreateLibraryPane, LibraryPicker, measureLibraryVideo, type CreateLibraryActions, type LibraryPicked } from './CreateLibrary'
-import { libraryClipMade, libraryClipSource, libraryFilmAssetIds, libraryKindCount, type LibraryOrigin } from './library'
+import { libraryClipSource, libraryFilmAssetIds, libraryKindCount } from './library'
 import { createTimeText, type CreateExtraItem, type CreateExtraKind, type CreateSelection } from './list'
 import { useCreateLibrary } from './useCreateLibrary'
 import { canvasIntakeDoneMessage, canvasIntakeErrorMessage, canvasIntakeProjects, sameCanvasIntakeProjects, submitCanvasMediaIntake, type CanvasIntakeMediaType, type CanvasIntakeProject } from './canvas-intake'
@@ -57,6 +56,8 @@ export function openVideoInCanvasErrorMessage(reason: unknown): string {
 export function videoToCanvasNotOpenedMessage(projectName: string): string {
   return `已将「${projectName}」转入创作工坊并保留在左侧列表，可随时点击打开。`
 }
+
+export const videoToCanvasMigrationRetiredMessage = '星芒 1.0 已停止自动转存至旧版画布，原视频工程保持只读未改动。'
 
 export interface VideoPaneHeaderProps {
   name: string
@@ -125,10 +126,9 @@ function rememberIntroSeen() {
 }
 
 /**
- * 从作品库里选东西的那个框开着是为了什么：给一个镜头选图、选一段现成的片段（选完交回视频工作台），
- * 或者起始页第三张卡挑几段新建一条视频。
+ * 从作品库里选东西的那个框开着是为了什么：给一个镜头选图、选一段现成的片段（选完交回视频工作台）。
  */
-type Picking = { kind: 'image', done: (assetId: string | null) => void } | { kind: 'clip', done: (source: VideoStudioClipSource | null) => void } | { kind: 'film' }
+type Picking = { kind: 'image', done: (assetId: string | null) => void } | { kind: 'clip', done: (source: VideoStudioClipSource | null) => void }
 
 // 关掉没选：等着的那一头拿到 null。
 function settlePicking(picking: Picking | null) {
@@ -312,16 +312,6 @@ function CreateScope({ bridge, accountScope, active = true, site, videoAccess, o
     pickImage: () => new Promise((resolve) => startPickingRef.current({ kind: 'image', done: resolve })),
     pickClip: () => new Promise((resolve) => startPickingRef.current({ kind: 'clip', done: resolve })),
   }))
-  // 起始页第三张卡挑好了：新建一条视频，一个镜头一段，照挑的先后排（不因其他在忙视频阻塞）。
-  const startFilmFromClips = (sources: VideoStudioClipSource[], origin: LibraryOrigin | undefined) => {
-    const started = session.start()
-    if (started === 'full') { toast.show(`最多保存 ${maxVideoStudioProjects} 条视频，请先删除不需要的视频后再新建。`, 'warn'); return }
-    const item = library.get(started.id)
-    if (!item) return
-    library.replace(started.id, createVideoStudioProjectFromClips(sources, libraryClipMade(sources[0].clip, origin), item.project.settings))
-    setLibraryOpen(false)
-    setSelected({ kind: 'video', id: started.id })
-  }
   const finishPicking = async (picked: LibraryPicked[]) => {
     const current = pickingRef.current
     if (!current || !picked.length) return
@@ -332,9 +322,7 @@ function CreateScope({ bridge, accountScope, active = true, site, videoAccess, o
     if (!ticket() || pickingRef.current !== current) return
     setPicking(null)
     if (current.kind === 'clip') current.done(sources[0])
-    else startFilmFromClips(sources, picked[0].origin)
   }
-  const startClipFilm = () => startPicking({ kind: 'film' })
   const openCanvasProject = (projectId: string) => {
     if (opening) return
     const ticket = owner.capture()
@@ -358,39 +346,30 @@ function CreateScope({ bridge, accountScope, active = true, site, videoAccess, o
     })
   }
   const addImageToCanvas = (projectId: string | null, assetId: string, description: string) => addMediaToCanvas(projectId, assetId, 'image', description)
-  // 「在创作工坊中打开」（Phase 4 决策 5A）：先将当前视频改动落盘，再交主进程无损转存并在独立创作工坊窗口打开；
-  // 原视频工作台工程与本地存储保持原样，不删不改，确保随时可回原表单页继续操作。
-  // 转过一次的再点就打开转过去的那一份（C4-13「工坊开旧份」，yoyo 12-14「第四块字全按推荐」）：以前每点一次都新建一份同名副本，
-  // 在工坊里刚改的像是没了。那一份归档、删掉了才再转一份；先重读一遍清单，它可能刚在画布窗口里归档、删掉。
+  // M0-12a：仅当已关联的旧画布项目仍存在时允许只读打开；缺失关联或关联已失联时严禁自动迁移新建旧版副本。
   const openVideoInCanvas = (id: string) => {
-    const opener = videoToCanvasBridge.openVideoProjectInCanvas
-    // 还在编写分镜、出片或合成的不转（C4-12）：没出来的镜头只带着请求号过去，工坊不会去取，那几格是空的，片子出完只回这边。
-    if (!opener || openingVideoInCanvasRef.current || session.isBusy(id)) return
+    // 还在编写分镜、出片或合成的不打开（C4-12）。
+    if (openingVideoInCanvasRef.current || session.isBusy(id)) return
     const initial = library.get(id)
     if (!initial) return
     openingVideoInCanvasRef.current = true
     setOpeningVideoInCanvas(id)
     const ticket = owner.capture()
     void library.flush().then(async () => {
-      if (!ticket()) return null
+      if (!ticket()) return
       const latest = library.get(id) ?? initial
       const linked = latest.canvasProjectId
       if (linked) {
         const listed = await canvas.refresh()
-        if (!ticket()) return null
+        if (!ticket()) return
         if ((listed ?? canvasProjectsRef.current).some((entry) => entry.id === linked)) {
           await onOpenCanvasProject(linked)
           if (ticket()) void canvas.refresh()
-          return null
+          return
         }
       }
-      return opener({ projectKey: latest.id, name: videoStudioItemName(latest), project: latest.project })
-    }).then((result) => {
-      if (!ticket() || !result) return
-      library.rememberCanvasProject(id, result.projectId)
-      void canvas.refresh()
-      if (!result.opened) toast.show(videoToCanvasNotOpenedMessage(result.projectName), 'ok')
-    }, (reason) => {
+      toast.show(videoToCanvasMigrationRetiredMessage, 'warn')
+    }).then(undefined, (reason) => {
       if (ticket()) toast.show(openVideoInCanvasErrorMessage(reason), 'bad')
     }).finally(() => {
       openingVideoInCanvasRef.current = false
@@ -476,7 +455,7 @@ function CreateScope({ bridge, accountScope, active = true, site, videoAccess, o
   }, [session.busyIds, active])
   // 切到别的页面、或切到另一条视频时，把未完成的选择框收起。
   useEffect(() => { if (!active && pickingRef.current) closePicking() }, [active])
-  useEffect(() => { if (pickingRef.current && pickingRef.current.kind !== 'film') closePicking() }, [session.openId])
+  useEffect(() => { if (pickingRef.current) closePicking() }, [session.openId])
   useEffect(() => () => settlePicking(pickingRef.current), [])
 
   const mountedVideos = session.mountedIds
@@ -545,8 +524,7 @@ function CreateScope({ bridge, accountScope, active = true, site, videoAccess, o
     },
     pane: renderVideoPane(),
     renderPane: renderVideoPane,
-    // 第三张卡要作品库里有视频才出：一段都没有时点进去是个空框。
-    cards: <CreateStartCards video={videoAccess === 'ready'} clips={videoAccess === 'ready' && (assets.counts?.video ?? 0) > 0} onVideo={startVideo} onCanvas={onOpenCanvas} onClips={startClipFilm} />,
+    cards: <CreateStartCards video={videoAccess === 'ready'} onVideo={startVideo} onCanvas={onOpenCanvas} />,
     intro: (conversationCount) => <CreateIntro state={intro} ready={active && library.status !== 'loading' && canvas.status !== 'loading'}
       hasEarlierWork={conversationCount > 0 || library.items.length > 0 || canvas.projects.length > 0}
       onDecide={(show) => { rememberIntroSeen(); setIntro(show ? 'shown' : 'gone') }} onDismiss={() => setIntro('gone')} />,
@@ -575,7 +553,7 @@ function CreateScope({ bridge, accountScope, active = true, site, videoAccess, o
           <CanvasProjectWorks key={project.id} bridge={bridge} active={active} projectId={project.id} conversations={context.conversations} films={videos} videoReady={context.canAnimate} videoFilms={films} canvasProjects={canvasTargets} actions={actions} />
         </CanvasProjectPane>}
         {libraryOpen && <CreateLibraryPane library={assets} conversations={context.conversations} films={videos} videoReady={context.canAnimate} videoFilms={films} canvasProjects={canvasTargets} actions={actions} headerLeading={context.headerLeading} onBack={context.onBack ?? leave} />}
-        {active && picking && <LibraryPicker key={picking.kind} bridge={bridge} kind={picking.kind === 'image' ? 'image' : 'video'} limit={picking.kind === 'film' ? videoStudioPlanLimits.maximumShots : 1}
+        {active && picking && <LibraryPicker key={picking.kind} bridge={bridge} kind={picking.kind === 'image' ? 'image' : 'video'} limit={1}
           conversations={context.conversations} films={videos} onPick={finishPicking} onClose={closePicking} />}
         </>
       },
@@ -655,16 +633,14 @@ function StartCard({ icon: Icon, title, body, note, opens = false, onClick, test
 /**
  * 起始页三个入口下面那组「进阶创作」：一句话说不清的几样从这里进。名字和关键词照全面方案第 30 件方案甲
  * （yoyo 11-28 回「功能名入口」；原来叫「复杂创作从这里开始」和三句话的卡名）。
- * video：这个账号现在能不能新做视频（历史账号、临时停用时不出第一张）。clips：出不出第三张「片段合成」
- * （能做视频、作品库里又有视频时才出，融合第 3 步）。
+ * video：这个账号现在能不能新做视频（历史账号、临时停用时不出第一张）。M0-12a 起移除「片段合成」第三张卡。
  */
-export function CreateStartCards({ video, clips = false, onVideo, onCanvas, onClips }: { video: boolean, clips?: boolean, onVideo: () => void, onCanvas: () => void, onClips?: () => void }) {
+export function CreateStartCards({ video, onVideo, onCanvas }: { video: boolean, onVideo: () => void, onCanvas: () => void }) {
   return <div className="create-start" data-testid="create-start">
     <div className="create-start-label">进阶创作</div>
     <div className="create-cards">
       {video && <StartCard icon={Clapperboard} title="分镜视频" body="分镜编写 · 分段生成 · 字幕合成" onClick={onVideo} testId="create-card-video" />}
       <StartCard icon={InfinityIcon} title="创作工坊" body="多图组合 · 精修 · 模板 · 角色一致" note="独立窗口" opens onClick={onCanvas} testId="create-card-canvas" />
-      {clips && onClips && <StartCard icon={Film} title="片段合成" body="作品库片段 · 字幕 · 配乐" note="本机合成，不产生费用" onClick={onClips} testId="create-card-clips" />}
     </div>
   </div>
 }
