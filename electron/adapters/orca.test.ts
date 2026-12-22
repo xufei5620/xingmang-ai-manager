@@ -143,4 +143,130 @@ describe('createOrcaWorkbenchAdapter', () => {
     expect(dispose).toHaveBeenCalledTimes(1)
     expect(adapter.currentLease()).toBeNull()
   })
+
+  it('serializes concurrent 1 -> 2 -> 3 switches with zero leaked instances and ends cleanly on 3', async () => {
+    const leaseXm3: OrcaAdapterLease = { siteId: 'xm', userId: 1001, sessionRevision: 3 }
+    const events: string[] = []
+    let activeInstances = 0
+    let releaseFirst!: () => void
+    const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve })
+
+    const adapter = createOrcaWorkbenchAdapter({
+      appRoot: '/app-root',
+      exists: () => true,
+      loadBundle: () => ({
+        mount: async (ctx) => {
+          const rev = ctx.lease.sessionRevision
+          events.push(`start:${rev}`)
+          if (rev === 1) await firstGate
+          activeInstances += 1
+          return {
+            contractVersion: ORCA_WORKBENCH_CONTRACT_VERSION,
+            lease: ctx.lease,
+            dispose: () => {
+              events.push(`dispose:${rev}`)
+              activeInstances -= 1
+            },
+          }
+        },
+      }),
+    })
+
+    const p1 = adapter.mount(leaseXm1, baseContext)
+    const p2 = adapter.mount(leaseXm2, baseContext)
+    const p3 = adapter.mount(leaseXm3, baseContext)
+    releaseFirst()
+    const [r1, r2, r3] = await Promise.all([p1, p2, p3])
+
+    expect([r1.status, r2.status, r3.status]).toEqual(['ok', 'ok', 'ok'])
+    expect(events).toEqual(['start:1', 'dispose:1', 'start:2', 'dispose:2', 'start:3'])
+    expect(adapter.currentLease()).toEqual(leaseXm3)
+    expect(activeInstances).toBe(1)
+
+    await adapter.dispose()
+    expect(events).toEqual(['start:1', 'dispose:1', 'start:2', 'dispose:2', 'start:3', 'dispose:3'])
+    expect(adapter.currentLease()).toBeNull()
+    expect(activeInstances).toBe(0)
+  })
+
+  it('coalesces concurrent 1 -> 2 -> 2 switches so lease 2 initializes only once and exits with zero active instances', async () => {
+    const events: string[] = []
+    let activeInstances = 0
+    let releaseFirst!: () => void
+    const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve })
+
+    const adapter = createOrcaWorkbenchAdapter({
+      appRoot: '/app-root',
+      exists: () => true,
+      loadBundle: () => ({
+        mount: async (ctx) => {
+          const rev = ctx.lease.sessionRevision
+          events.push(`start:${rev}`)
+          if (rev === 1) await firstGate
+          activeInstances += 1
+          return {
+            contractVersion: ORCA_WORKBENCH_CONTRACT_VERSION,
+            lease: ctx.lease,
+            dispose: () => {
+              events.push(`dispose:${rev}`)
+              activeInstances -= 1
+            },
+          }
+        },
+      }),
+    })
+
+    const p1 = adapter.mount(leaseXm1, baseContext)
+    const p2a = adapter.mount(leaseXm2, baseContext)
+    const p2b = adapter.mount(leaseXm2, baseContext)
+    releaseFirst()
+    const [r1, r2a, r2b] = await Promise.all([p1, p2a, p2b])
+
+    expect([r1.status, r2a.status, r2b.status]).toEqual(['ok', 'ok', 'ok'])
+    expect(events).toEqual(['start:1', 'dispose:1', 'start:2'])
+    expect(events.filter((e) => e === 'start:2')).toHaveLength(1)
+    expect(adapter.currentLease()).toEqual(leaseXm2)
+    expect(activeInstances).toBe(1)
+
+    await adapter.dispose()
+    expect(events).toEqual(['start:1', 'dispose:1', 'start:2', 'dispose:2'])
+    expect(adapter.currentLease()).toBeNull()
+    expect(activeInstances).toBe(0)
+  })
+
+  it('disposes handle and rolls back when mounted handle returns mismatched lease metadata', async () => {
+    const onRollback = vi.fn()
+    const wrongDispose = vi.fn()
+    let activeInstances = 0
+
+    const adapter = createOrcaWorkbenchAdapter({
+      appRoot: '/app-root',
+      exists: () => true,
+      onRollback,
+      loadBundle: () => ({
+        mount: async (ctx) => {
+          activeInstances += 1
+          return {
+            contractVersion: ORCA_WORKBENCH_CONTRACT_VERSION,
+            lease: { siteId: ctx.lease.siteId, userId: ctx.lease.userId, sessionRevision: 17 },
+            dispose: () => {
+              activeInstances -= 1
+              wrongDispose()
+            },
+          }
+        },
+      }),
+    })
+
+    const outcome = await adapter.mount(leaseXm1, baseContext)
+    expect(outcome.status).toBe('failed')
+    if (outcome.status === 'failed') {
+      expect(outcome.reason).toContain('返回的租约与请求不一致')
+    }
+    expect(wrongDispose).toHaveBeenCalledTimes(1)
+    expect(onRollback).toHaveBeenCalledTimes(1)
+    expect(onRollback.mock.calls[0][0]).toEqual(leaseXm1)
+    expect(adapter.currentLease()).toBeNull()
+    expect(activeInstances).toBe(0)
+  })
 })
