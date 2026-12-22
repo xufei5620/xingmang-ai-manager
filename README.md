@@ -1,6 +1,6 @@
 # 星芒AI管理工具
 
-面向 Windows 与 macOS 的 Electron 桌面管理工具（Linux 版已能出 deb，还没对外发布，见 [Linux 版](docs/LINUX.md)），用于检测 Node.js、npm、Python 与 AI CLI 环境，配置星芒 AI，并集中管理 Codex 会话、MCP、Skills、Plugins、备份、诊断、安装维护和主程序更新；内置星芒账号体系（注册/登录/个人中心/充值，付款页在应用自己的独立窗口里打开）与无限画布窗口。
+面向 Windows 与 macOS 的 Electron 桌面管理工具（Linux 版 0.2.27 起也对外发布，只出 deb，见 [Linux 版](docs/LINUX.md)），用于检测 Node.js、npm、Python 与 AI CLI 环境，配置星芒 AI，并集中管理 Codex 会话、MCP、Skills、Plugins、备份、诊断、安装维护和主程序更新；内置星芒账号体系（注册/登录/个人中心/充值，付款页在应用自己的独立窗口里打开）与无限画布窗口。
 
 当前 Windows 对外发布固定走无签名模式，不需要代码签名证书；正式发版走 GitHub Actions 的 `publish-release` 工作流（出包和上传各要产品所有者批准一次），本机的 `npm run release:build:unsigned` 是同一套门禁的手工入口，只出包不上传。无签名包保留自动更新，跟着「自动更新」开关走：下载完成后按更新清单的 SHA-512 重新校验安装包，再核发布者签名，缺失或不一致一律拒绝安装。普通 `npm run build` 仍是关闭自动更新的本机调试构建，不能通过发布门禁。详见 [发布手册](docs/RELEASING.md)；CA 证书到手后要恢复的签名流程归档在 [签名发布流程](docs/archive/RELEASING-signed.md)。
 
@@ -13,7 +13,7 @@ npm run dev
 
 `npm run dev` 和 `npm run compile` 默认使用 v2 界面；旧界面仅通过 `npm run dev:legacy` 或 `npm run compile:legacy` 显式选择。v2 第一帧按主进程拼进窗口地址的 `?theme=` 选深浅色（`features/app/initial-theme.ts`），设置读回来以后以设置为准。开发版继承启动终端的权限；Windows 正式包按当前登录用户权限运行，不再在日常启动时弹出 UAC。
 
-首页「工具」区按厂商把命令行工具、Codex 桌面端和 **WorkBuddy、Claude Desktop** 排在同一组卡片里（OpenCode 2026-12-06 下架，下文里讲它的部分留作历史）（`features/tools/Home.tsx`）。主按钮跟着状态变：没装时是「安装」（Mac 上的 WorkBuddy 是「安装指南」，Windows 上一键装不了的是「前往官网下载」），装了没连上是「确认连接」，连好了是「打开」；卡片同时显示版本、运行状态和安装进度。Codex 卡片「…」菜单里的「换用别家模型…」就是原来的非 GPT 模型入口。配置弹窗支持选择已有工具密钥、账号密钥或手动填写密钥，检测模型后保存。
+首页「工具」区按厂商把命令行工具、Codex 桌面端和 **WorkBuddy、Claude Desktop** 排在同一组卡片里（`features/tools/Home.tsx`）。主按钮跟着状态变：没装时是「安装」（WorkBuddy 星芒不装，是「重新检测」），装了没连上是「确认连接」，连好了是「打开」；卡片同时显示版本、运行状态和安装进度。Codex 卡片「…」菜单里的「换用别家模型…」就是原来的非 GPT 模型入口。配置弹窗支持选择已有工具密钥、账号密钥或手动填写密钥，检测模型后保存。
 
 旧 CLI 配置缺少来源记录时，扫描会只读比对当前账号的本机加密密钥缓存；Key、工具和服务地址一致即可正确识别账号配置。账号匹配不会授予自动改写权限，手动配置继续保留。新增账号来源记录绑定站点和用户，切账号或退出后重新判定；本机缓存缺失、不可读或不匹配时仍显示“已有第三方配置”，不据此重写 Key。
 
@@ -67,6 +67,7 @@ npm run build:mac:dir
 
 - `0.1.2` 及更早版本：`https://updates.shenfengwl.fun/xingmang-manager/`
 - `0.1.3` 及更新版本：`https://updatesnew.shenfengwl.fun/xingmang-manager/`（R2 桶 `xingmang-updates-new`）
+- `0.2.27` 起每版出两套包：星芒站那套用上面这个目录，历史站那套用同一个桶里的 `https://updatesnew.shenfengwl.fun/xingmang-manager-api/`。两套各认一种账号、各升各的，Linux 只出星芒站那套，见 [发布手册](docs/RELEASING.md) 第 3 节「哪个站的包」
 
 正式发布走 GitHub Actions 的 `publish-release` 工作流：它跑和本机发布入口同一套门禁出包，然后停下等产品所有者批准两次（一次放行用真证书出包，一次放行上传到更新源），两次都批了才上传、替换 `latest.yml`、打 tag 并建 GitHub Release，步骤见 [发布手册](docs/RELEASING.md) 的「CI 发布」。普通 `npm run build` 只能作为本地调试打包，不能对外发布。本机的无签名发布入口仍然可用，它只出包、不上传：
 
@@ -110,7 +111,7 @@ npm run dev
 
 当前账号站点决定写入地址，客户端配置请求不能另行覆盖：
 
-| 账号站点 | Codex / Grok / OpenCode 基础地址 | Claude Code / Claude Desktop gateway 基础地址 |
+| 账号站点 | Codex / Grok 基础地址 | Claude Code / Claude Desktop gateway 基础地址 |
 | --- | --- | --- |
 | 星芒AI（账号登录） | `https://xm.solov.cc/v1` | `https://xm.solov.cc` |
 | 星芒AI（历史账号） | `https://api.solov.cc/v1` | `https://api.solov.cc` |
@@ -128,13 +129,10 @@ Codex CLI 与 Codex 桌面端共用 `%USERPROFILE%\.codex` 配置。已有配置
 | Codex「换用别家模型…」（原非 GPT 模型入口） | 从所选 Key 检测模型，按名称筛选并显式选择，保存至 Codex CLI/桌面端共享配置 | 真实 CLI 0.153.4 向本地 Responses mock 发送非 GPT 模型 ID，流式、错误和应用层取消通过；工具回传成立但命令受本机策略阻断，生产上游未验收 |
 | WorkBuddy | 增量更新 `~/.workbuddy/models.json`，新建数组并兼容已有对象，保留已有模型与未知字段，事务备份和替换 | 已安装桌面版 5.5.6 源码确认配置契约；历史 lite-wb 本地 mock 结果不能作为桌面加载验收，修正后的桌面加载与生产推理仍需验证 |
 | Claude Desktop | 开启开发模式，保存并激活原生第三方推理 `configLibrary` 配置；备份已有文件，检测系统策略冲突；重启客户端生效 | 本机 Claude 2.2553.1.0 源码和官方文档核实保存契约；隔离文件、服务接线和界面测试通过，真实加载与生产推理尚未验证 |
-| OpenCode | 合并全局 JSON/JSONC 配置、选择 SDK、设置默认模型；保留注释、其他模型与配置备份 | 真实 CLI 1.18.31 在本地 mock 上通过两种协议的流式响应和工具回传；未验证星芒生产上游、桌面 UI 或其他版本 |
 
-此前客户端接入完成 468 项定向单测、另 24 项服务集成测试，以及 v2 全 App 浏览器测试 78/78。Claude 本地配置改造的最新验证范围见 [外部客户端配置](docs/EXTERNAL-CLIENT-CONFIG.md)。真实运行时证据（Codex 隔离报告、OpenCode 四场景报告、WorkBuddy 历史 lite 两场景报告及纠正）当时写在本机的 `artifacts/` 目录，没有提交进仓库。配置保存成功不代表生产模型调用已经接通。
+配置保存成功不代表生产模型调用已经接通。保存后重新进入 WorkBuddy 模型设置页确认，必要时自行重启客户端；工具不会自动结束会话。
 
-此前 WorkBuddy 写入 `.codebuddy/models.json` 是桌面未加载配置的直接原因，原 `vendor: "OpenAI"` 和对象根格式本身并非无效。保存后重新进入 WorkBuddy 模型设置页确认，必要时自行重启客户端；工具不会自动结束会话。源码证据（WorkBuddy 5.5.6 桌面配置契约）同样只在当时的本机 `artifacts/` 里。
-
-Windows 上三个外部桌面客户端各走各的：WorkBuddy 由客户自己去腾讯官网下载（2026-10-13 起），装好回来重新检测；Claude Desktop 和 OpenCode 用系统 winget 的精确包 `Anthropic.Claude`、`SST.OpenCodeDesktop` 一键安装。Claude Desktop 先从星芒自己的存储桶下同一个官方离线安装包（MSIX），没装上再走 winget，winget 没有或没装上时改从官网下离线 MSIX（`claude-desktop-msix-installer.ts`、`external-client-runtime.ts`）；几路都没装上时错误框给「下载离线安装包」和「去 Claude 官网」两个出口（D64，`claude-desktop-install-failure.ts`）。OpenCode 没有 winget 时给官网下载链接；两者支持 x64 与 arm64。macOS 上 Claude Desktop 和 OpenCode 可一键安装（只装核对过 Team ID、签名与公证的官方包，`macos-desktop-app-installer.ts`），WorkBuddy 需先从官网下载并放入 Applications。安装源、签名和本机检测证据当时记在本机 `artifacts/`（没入库）；本轮未实际安装这三个客户端。
+Claude Desktop 在 Windows 和 macOS 上都能一键安装：Windows 先从星芒自己的存储桶下同一个官方离线安装包，再走 winget，最后从官网下；macOS 只装核对过 Team ID、签名与公证的官方包。WorkBuddy 两个平台都由客户自己安装，装好回来重新检测。
 
 使用步骤与配置细节见 [外部客户端配置](docs/EXTERNAL-CLIENT-CONFIG.md)和 [Codex 账号与模型配置](docs/CODEX-ACCOUNT-CONFIG.md)，实施记录见 [进度记录](docs/archive/IMPLEMENTATION-PROGRESS-2026-09-17.md)。
 

@@ -12,7 +12,7 @@
 2. 左边一列工作流里选 **package-for-testing**。
 3. 右上角点 **Run workflow**，会弹出一个小面板：
    - **Use workflow from**：选 `main`（除非你想试某个分支上的改动）。
-   - **要出哪些平台的包**：`both` 出两个，也可以只出 `windows` 或 `macos`。
+   - **要出哪些平台的包**：`both` 出 Windows 和 macOS 两份，也可以只选 `windows`、`macos` 或 `linux`（x64、arm64 两个 deb）。
 4. 点绿色的 **Run workflow**。页面上会多出一行正在跑的记录，点进去能看到每一步。
 5. Windows 那一份大约要一小时（它把类型检查、四套测试、编译、三个冒烟和产物校验全跑一遍），macOS 那一份大约半小时。跑完之后，回到这次运行的页面，**拉到最下面的 Artifacts**，点名字就下载。
 
@@ -20,7 +20,7 @@
 
 | 平台 | 里面是什么 | 怎么装 |
 |---|---|---|
-| Windows | `星芒AI管理工具 Setup <版本>.exe`，外加 `.blockmap` 和 `latest.yml` | 双击 exe。会弹「未知发布者」，这是预期的，0.2.7 本来就没有代码签名证书 |
+| Windows | `星芒AI管理工具 Setup <版本>.exe`，外加 `.blockmap` 和 `latest.yml` | 双击 exe。会弹「未知发布者」，这是预期的，Windows 包一直没有代码签名证书 |
 | macOS | 两个 `.dmg`（`Apple-Silicon-arm64` / `Intel-x64`）、两个 `.zip`、`latest-mac.yml`、`SHA256SUMS` | 按自己的芯片打开对应的 dmg（「关于本机」里写 Apple M 系列就选 Apple-Silicon，写 Intel 就选 Intel），把 App 拖进「应用程序」，**第一次先双击一次（提示框点「完成」），再去「系统设置 → 隐私与安全性」点「仍要打开」并输密码**；macOS 15 起右键「打开」已经放不了行 |
 
 `.blockmap` / `latest.yml` / `latest-mac.yml` 是给自动更新用的，本地安装用不到，留着是为了这份产物和正式发布的产物形状完全一致。
@@ -29,14 +29,14 @@
 
 ## 2. 这两份包不能做什么
 
-**两份都带私有加速线路**，「游戏加速」那一页与你自己电脑上出的包是同一回事，怎么做到的见第 4 节。剩下一条限制是结构性的：
+两份都还带着加速内核和线路（怎么带上的见第 4 节），但**网络加速 2026-10-30 已下线**，界面上没有入口，不用验。剩下一条限制是结构性的：
 
-**macOS 那一份是用 runner 现场生成的一次性身份签的名**，不是钥匙串里那张发布证书。装和用没有区别（两者都没公证，都得右键打开），但 electron-updater 认签名身份，所以：
+**macOS 那一份是用 runner 现场生成的一次性身份签的名**，不是钥匙串里那张发布证书。装和用没有区别（两者都没公证，第一次都要去「系统设置 → 隐私与安全性」点「仍要打开」），但 electron-updater 认签名身份，所以：
 
 - 这份包**不能**从正式发布版自动更新过去，正式发布版也**不能**更新到这份包；
 - 它**绝对不能**发给客户，artifact 的名字里就写着 `DO-NOT-PUBLISH`。
 
-Windows 那一份与正式发布的产物走的是同一条门禁（`release:build:unsigned`），资源也一样，跟发布版只差一个发布动作和一个测试包标记（`XINGMANG_TESTING_BUILD=1`：崩溃报告记在 Sentry 的 `testing` 下，不算进这一版正式的报错，见 `docs/RELEASING.md` 第 9 节）。验安装、启动、登录、装 CLI、加速、界面都算数。
+Windows 那一份与正式发布的产物走的是同一条门禁（`release:build:unsigned`），资源也一样，跟发布版只差一个发布动作和一个测试包标记（`XINGMANG_TESTING_BUILD=1`：崩溃报告记在 Sentry 的 `testing` 下，不算进这一版正式的报错，见 `docs/RELEASING.md` 第 9 节）。验安装、启动、登录、装 CLI、界面都算数。
 
 ---
 
@@ -56,7 +56,7 @@ npm run changelog:collect     # 把 changes/unreleased/ 的分片汇入两份日
 # 再把 package.json 的 version 改成同一个版本号
 ```
 
-这一步由一个 PR 做掉，合进 main 之后再点 Run workflow（0.2.7 的这一步已经做完）。macOS 那一份不看这个，什么时候点都能出。
+这一步由一个 PR 做掉，合进 main 之后再点 Run workflow。macOS 那一份不看这个，什么时候点都能出。
 
 ---
 
@@ -121,7 +121,7 @@ node scripts/prepare-acceleration-bundle.cjs --target darwin-arm64 --output "$RU
 工作流分这几个作业：
 
 0. **release-tag** —— 一开始跑就把这一版的 tag 占在要出包的 commit 上，后面的作业都等它。这个版本号已经从别的 commit 发过、线上已经比它高、或者被撤回，就在这里停下，不出包、不用批（`docs/RELEASING.md`「触发时就占 tag」）。它拿着写权限，所以不装任何依赖。
-1. **windows-build** —— 走 `release:build:unsigned` 的完整发布门禁，带第 4 节的加速线路。不读任何 secret。出完包用 Windows 自带的 Defender 扫一遍 `Setup.exe` 和 `win-unpacked`（D96）：报毒这个作业就失败，这一版不发；扫描本身起不来只在运行摘要里打黄色警告，不挡发版。
+1. **windows-build** —— 走 `release:build:unsigned` 的完整发布门禁，带第 4 节的加速线路。星芒站、历史站两套包各跑一个作业（0.2.27 起，见 `docs/RELEASING.md`「两个站，两套包」）。不读任何 secret。出完包用 Windows 自带的 Defender 扫一遍 `Setup.exe` 和 `win-unpacked`（D96）：报毒这个作业就失败，这一版不发；扫描本身起不来只在运行摘要里打黄色警告，不挡发版。
 2. **macos-build** —— 用**已发布的那张签名证书**出双架构包，带加速线路，出完立刻把包启动一遍。它要读 `.p12`，所以挂 `environment: release`，会停下来等第一次 Approve。
 3. **linux-checks / linux-renderer-v2-browser / linux-build** —— 先在 x64 上跑一遍类型检查和全部测试（浏览器测试的夹具那半拆成两片并行跑），再 x64、arm64 各出一个 deb、真装真开。不读 secret、不用批准。传不传出去看仓库变量 `XINGMANG_PUBLISH_LINUX`，没设就只留在 Actions artifact 里，红了也不挡另外两个平台（`docs/RELEASING.md`「Linux 开关」）。
 4. **publish** —— 传 R2，在占好的 tag 上建 Release。同样挂 `environment: release`，等第二次 Approve。
@@ -142,7 +142,7 @@ macOS 这一半与第 1 节那条测试路径的区别就在这张证书：测�
 | `XINGMANG_MAC_SIGNING_P12_BASE64` | 发布签名证书（含私钥）导出的 .p12，base64 | macos-build |
 | `XINGMANG_MAC_SIGNING_P12_PASSWORD` | 上面那个 .p12 的密码 | macos-build |
 | `XINGMANG_MAC_SIGNING_SHA256` | 该证书的 SHA-256 指纹（不是机密，但要和上面成套） | macos-build |
-| `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY` | R2 凭据，**权限只给 `xingmang-manager/` 前缀的写入**，不要给整桶、不要给删除 | publish |
+| `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY` | R2 凭据，**权限只给 `xingmang-manager/` 和 `xingmang-manager-api/`（历史站那套包）两个前缀的写入**，不要给整桶、不要给删除 | publish |
 | `R2_ACCOUNT_ID` / `R2_BUCKET` | R2 桶的定位信息 | publish |
 
 `.p12` 只能从钥匙串导出后用 GitHub 的 secret 输入框直接粘，不要经过聊天、工单或邮件。

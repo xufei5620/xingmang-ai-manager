@@ -1,6 +1,6 @@
 # Codex 账号切换与配置保存
 
-本文对应默认 v2 界面中 Codex CLI / Codex 桌面端配置面板的“使用星芒账号 / ChatGPT 账号”及“保存配置”操作。可从首页工具行的配置菜单进入；两个 Codex 工具行右侧更多菜单中的“非 GPT 模型”会打开同一面板，并预选“非 GPT 模型”筛选。首页工具行不再单独显示该按钮。
+本文对应默认 v2 界面中 Codex CLI / Codex 桌面端配置面板的“使用星芒账号 / ChatGPT 账号”及“保存配置”操作。可从首页工具行的配置菜单进入；两个 Codex 工具行右侧更多菜单中的「换用别家模型…」打开的是单独的小弹窗（`OtherModelsDialog.tsx`），只换模型。
 
 ## 什么时候写入
 
@@ -94,6 +94,8 @@ CLI 和桌面端使用同一个有效 Codex 配置目录。正式版优先使用
 | 星芒 Claude / Gemini / Grok | 使用各工具既有星芒初始模板，写入选定 Key、模型和中转地址。 |
 | 官方 Claude / Gemini | Claude 重建最小 `settings.json`；Gemini 重建 OAuth 登录方式并清空原配置 `.env`。官方登录凭据独立保留。Grok 不提供官方账号来源。 |
 
+Gemini CLI 2026-10-14 下线，星芒不再改它的配置，上表里提到它的部分只作记录。
+
 权限、MCP、推理等自定义字段若位于被重建的配置中，会被重置；项目级配置、独立 MCP 文件和历史记录不属于这次写入范围。Codex 使用来源快照隔离；Claude/Gemini 重建的是当前工具配置。
 
 所有计划先写入临时文件，再备份、替换；替换失败尝试回滚。主进程检查配置路径，拒绝符号链接等不安全目标。明确重置星芒 Codex 时，不再解析旧星芒快照，损坏的快照可以被备份后替换。
@@ -108,9 +110,9 @@ CLI 和桌面端使用同一个有效 Codex 配置目录。正式版优先使用
 
 实际可用仍要求中转为该模型提供兼容的 `/v1/responses`、流式事件及工具调用；模型列表中出现名称不代表这些能力已经验证。只有 Chat Completions 的上游需要 Responses 协议适配，不能通过改 `wire_api` 实现。
 
-本轮进一步使用同一官方 CLI、隔离目录与当前真实配置写入器进行了 localhost mock 验证：非 GPT 模型 ID 的 Responses 流式文本、HTTP 400 错误处理、应用层取消三项通过；工具调用返回 `function_call_output`，但命令被本机执行策略阻断，完整工具执行断言未通过。取消后 HTTP 连接没有立即关闭。当前模板还会发送 `reasoning.effort=xhigh` 与 `summary=auto`，客户端对未知模型使用 fallback metadata；生产渠道是否支持这些字段尚未验证。完整证据和限制见 [Codex 隔离验证报告](../artifacts/codex-non-gpt-client-audit-report.md)，不能将该报告视为真实星芒推理或 Desktop UI 验收。
+本轮进一步使用同一官方 CLI、隔离目录与当前真实配置写入器进行了 localhost mock 验证：非 GPT 模型 ID 的 Responses 流式文本、HTTP 400 错误处理、应用层取消三项通过；工具调用返回 `function_call_output`，但命令被本机执行策略阻断，完整工具执行断言未通过。取消后 HTTP 连接没有立即关闭。当前模板还会发送 `reasoning.effort=xhigh` 与 `summary=auto`，客户端对未知模型使用 fallback metadata；生产渠道是否支持这些字段尚未验证。证据当时只存在本机，没有入库；不能将这次验证视为真实星芒推理或 Desktop UI 验收。
 
-本轮 v2 全 App 浏览器测试 78/78 通过，覆盖本轮界面接入及页面按需加载后的回归；定向单元测试验证筛选与保存边界。这些结果与真实非 GPT 上游验收分开记录。WorkBuddy、Claude Desktop 和 OpenCode 的首页入口及各自协议见 [外部客户端配置](EXTERNAL-CLIENT-CONFIG.md)。
+本轮 v2 全 App 浏览器测试 78/78 通过，覆盖本轮界面接入及页面按需加载后的回归；定向单元测试验证筛选与保存边界。这些结果与真实非 GPT 上游验收分开记录。WorkBuddy、Claude Desktop 的首页入口及各自协议见 [外部客户端配置](EXTERNAL-CLIENT-CONFIG.md)。
 
 ## 一次性上下文配置迁移
 
