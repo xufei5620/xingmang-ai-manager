@@ -175,6 +175,41 @@ test('scanJsAst blocks every doc 05 §4 forbidden pattern and malformed JS parse
       expectedRule: 'web-shell-app',
     },
     {
+      name: 'static-import (external https URL import)',
+      code: 'import "https://example.com/evil.js";',
+      expectedRule: 'static-import',
+    },
+    {
+      name: 'static-import (external https URL re-export)',
+      code: 'export { a } from "https://example.com/evil.js";',
+      expectedRule: 'static-import',
+    },
+    {
+      name: 'static-import (bare package import)',
+      code: 'import React from "react"; export { React };',
+      expectedRule: 'static-import',
+    },
+    {
+      name: 'static-import (bare package re-export)',
+      code: 'export * from "lodash";',
+      expectedRule: 'static-import',
+    },
+    {
+      name: 'static-import (escaping dist-xm-ui)',
+      code: 'import "../../outside.js";',
+      expectedRule: 'static-import',
+    },
+    {
+      name: 'static-import (nonexistent local relative import)',
+      code: 'import "./missing.js";',
+      expectedRule: 'static-import',
+    },
+    {
+      name: 'static-import (nonexistent local relative re-export)',
+      code: 'export { x } from "./missing.js";',
+      expectedRule: 'static-import',
+    },
+    {
       name: 'forbidden-heic-to',
       code: 'export const h = "heic-to/csp";',
       expectedRule: 'forbidden-heic-to',
@@ -190,10 +225,12 @@ test('scanJsAst blocks every doc 05 §4 forbidden pattern and malformed JS parse
   }
 })
 
-test('scanJsAst allows static relative chunk import inside dist-xm-ui, regex grammars, and .import methods', async () => {
+test('scanJsAst allows static relative import/export/chunk inside dist-xm-ui, regex grammars, and .import methods', async () => {
   const { scanJsAst } = await loadBuildMod()
   const knownFiles = new Set(['assets/main.js', 'assets/chunk-ok.js', 'bootstrap.js'])
   const cleanCode = [
+    'import "./chunk-ok.js";',
+    'export { v } from "../bootstrap.js";',
     'const shikiPattern = /Function(Abstract)?|import(?=\\\\s)/g;',
     'class Store { import(file, signal) { return [file, signal, AsyncResource.runInAsyncScope]; } }',
     'export async function boot() { return [import("./chunk-ok.js"), import("../bootstrap.js"), new Store(), shikiPattern]; }',
@@ -201,6 +238,58 @@ test('scanJsAst allows static relative chunk import inside dist-xm-ui, regex gra
 
   const hits = scanJsAst(cleanCode, 'assets/main.js', knownFiles)
   assert.deepEqual(hits, [])
+})
+
+test('scanJsAst and publishValidatedOutput fail when parseDiagnostics is missing and .gitignore ignores staging dirs', async () => {
+  const { scanJsAst, publishValidatedOutput } = await loadBuildMod()
+  const ts = require('typescript')
+  const makeSfWithoutDiagnostics = (...args) => {
+    const sf = ts.createSourceFile(...args)
+    return new Proxy(sf, {
+      get(target, prop, receiver) {
+        if (prop === 'parseDiagnostics') return undefined
+        return Reflect.get(target, prop, receiver)
+      },
+    })
+  }
+
+  const hits = scanJsAst('export const x = 1;', 'assets/main.js', new Set(['assets/main.js']), {
+    createSourceFile: makeSfWithoutDiagnostics,
+  })
+  assert.ok(
+    hits.some((line) => line.includes('js-parse-diagnostics-missing')),
+    `expected missing parseDiagnostics failure, got ${JSON.stringify(hits)}`,
+  )
+
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'xm-missing-diag-'))
+  const targetOut = path.join(sandbox, 'dist-xm-ui')
+  try {
+    assert.throws(
+      () =>
+        publishValidatedOutput({
+          parentDir: sandbox,
+          outDir: targetOut,
+          scanOptions: { createSourceFile: makeSfWithoutDiagnostics },
+          buildToDir: (stagingDir) => {
+            fs.mkdirSync(path.join(stagingDir, 'assets'), { recursive: true })
+            fs.writeFileSync(path.join(stagingDir, 'index.html'), '<!doctype html><html></html>')
+            fs.writeFileSync(path.join(stagingDir, 'assets', 'app.js'), 'export const x = 1;')
+          },
+        }),
+      /js-parse-diagnostics-missing/,
+    )
+    assert.equal(fs.existsSync(targetOut), false)
+    assert.deepEqual(fs.readdirSync(sandbox), [])
+  } finally {
+    fs.rmSync(sandbox, { recursive: true, force: true })
+  }
+
+  const gitignore = fs.readFileSync(path.join(repoRoot, '.gitignore'), 'utf8')
+  assert.match(gitignore, /^vendor\/infinite-canvas\/\.dist-xm-ui\.staging-\*\/$/m)
+  execFileSync('git', ['check-ignore', '-q', 'vendor/infinite-canvas/.dist-xm-ui.staging-interrupted/index.html'], {
+    cwd: repoRoot,
+    stdio: 'pipe',
+  })
 })
 
 test('scanBuildOutputDir checks .cjs, HTML inline <script>, .svg, and extensionless text artifacts', async () => {

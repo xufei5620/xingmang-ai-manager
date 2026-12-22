@@ -75,10 +75,10 @@ export interface VideoPaneHeaderProps {
   onRemove: () => void
 }
 
-/** 视频项目顶栏：提供无损转入统一创作工坊的轻量入口，同时保留原视频工作台重命名与删除控制（5A 兜底）。 */
+/** 视频项目顶栏：提供打开已关联创作工坊画布的轻量入口，同时保留原视频工作台重命名与删除控制（5A 兜底）。 */
 export function VideoPaneHeader({ name, headerLeading, canOpenInCanvas, openingInCanvas, removeDisabled, openInCanvasDisabled = false, blankDraft = false, onBack, onOpenInCanvas, onRename, onRemove }: VideoPaneHeaderProps) {
   return <header className="chat-bar">{headerLeading}<span className="chat-bar-back"><Button icon={ArrowLeft} variant="ghost" size="sm" aria-label="返回创作起始页" title="返回创作起始页" onClick={onBack} testId="create-video-back">返回创作</Button></span><span className="chat-bar-badge"><Pill tone="neutral">视频</Pill></span><strong title={name} data-testid="create-video-name">{name}</strong><div className="chat-bar-actions">
-    {canOpenInCanvas && <Button icon={InfinityIcon} variant="ghost" size="sm" loading={openingInCanvas} title={openInCanvasDisabled ? '视频正在生成或合成，完成后可在创作工坊中打开' : '无损转入创作工坊继续剪辑与创作，原视频工程保持不变'} disabled={openInCanvasDisabled} onClick={() => { if (!openInCanvasDisabled) onOpenInCanvas() }} testId="create-video-open-canvas">在创作工坊中打开</Button>}
+    {canOpenInCanvas && <Button icon={InfinityIcon} variant="ghost" size="sm" loading={openingInCanvas} title={openInCanvasDisabled ? '视频正在生成或合成，暂时不能打开画布' : '打开已关联的画布；没有关联的视频不会新建画布'} disabled={openInCanvasDisabled} onClick={() => { if (!openInCanvasDisabled) onOpenInCanvas() }} testId="create-video-open-canvas">在创作工坊中打开</Button>}
     <Button icon={Pencil} variant="ghost" size="sm" aria-label="重命名" title={blankDraft ? '填写想法后可重命名' : '重命名'} disabled={blankDraft} onClick={() => { if (!blankDraft) onRename() }} testId="create-video-rename" />
     <Button icon={Trash2} variant="ghost" size="sm" aria-label="删除此视频" title={blankDraft ? '尚未保存的新视频无需删除' : removeDisabled ? '视频正在处理中，暂不可删除' : '删除此视频'} disabled={removeDisabled || blankDraft} onClick={() => { if (!blankDraft) onRemove() }} testId="create-video-remove" />
   </div></header>

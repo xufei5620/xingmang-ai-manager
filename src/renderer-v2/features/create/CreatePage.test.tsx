@@ -207,11 +207,11 @@ describe('opening a video project in the unified canvas studio (5A fallback)', (
   it('greys out 在创作工坊中打开 while the video is being generated or joined', () => {
     const html = renderToStaticMarkup(<VideoPaneHeader name="橘猫回家" canOpenInCanvas openingInCanvas={false} removeDisabled openInCanvasDisabled onBack={nothing} onOpenInCanvas={nothing} onRename={nothing} onRemove={nothing} />)
     const busy = html.match(/<button[^>]*data-testid="create-video-open-canvas"[^>]*>/)?.[0] ?? ''
-    expect(busy).toContain('title="视频正在生成或合成，完成后可在创作工坊中打开"')
+    expect(busy).toContain('title="视频正在生成或合成，暂时不能打开画布"')
     expect(busy).toContain('disabled=""')
     const idle = renderToStaticMarkup(<VideoPaneHeader name="橘猫回家" canOpenInCanvas openingInCanvas={false} removeDisabled={false} onBack={nothing} onOpenInCanvas={nothing} onRename={nothing} onRemove={nothing} />)
     const ready = idle.match(/<button[^>]*data-testid="create-video-open-canvas"[^>]*>/)?.[0] ?? ''
-    expect(ready).toContain('title="无损转入创作工坊继续剪辑与创作，原视频工程保持不变"')
+    expect(ready).toContain('title="打开已关联的画布；没有关联的视频不会新建画布"')
     expect(ready).not.toContain('disabled')
   })
 

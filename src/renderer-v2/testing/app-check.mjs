@@ -5142,11 +5142,11 @@ test('a film still being generated cannot be opened in the canvas studio until i
     await page.getByTestId('create-item-video-fixture-film-cat').click()
     const openInStudio = page.getByTestId('create-video-open-canvas')
     await expect(openInStudio).toBeDisabled()
-    assert.equal(await openInStudio.getAttribute('title'), '视频正在生成或合成，完成后可在创作工坊中打开')
+    assert.equal(await openInStudio.getAttribute('title'), '视频正在生成或合成，暂时不能打开画布')
     await page.waitForFunction(() => window.v2Test.calls.some((entry) => entry.method === 'resumeAiVideo'))
     await page.evaluate(() => window.v2Test.releaseChatVideo())
     await expect(openInStudio).toBeEnabled()
-    assert.equal(await openInStudio.getAttribute('title'), '无损转入创作工坊继续剪辑与创作，原视频工程保持不变')
+    assert.equal(await openInStudio.getAttribute('title'), '打开已关联的画布；没有关联的视频不会新建画布')
     assert.equal((await fixtureCalls(page, 'openVideoProjectInCanvas')).length, 0)
     await clean(page)
   } finally { await page.close() }
@@ -5160,6 +5160,7 @@ test('opening an unlinked film in the canvas studio refuses legacy migration wri
     await page.getByTestId('create-item-video-fixture-film-cat').click()
     const openInStudio = page.getByTestId('create-video-open-canvas')
     await expect(openInStudio).toBeEnabled()
+    assert.equal(await openInStudio.getAttribute('title'), '打开已关联的画布；没有关联的视频不会新建画布')
     const initialCanvasCount = await page.locator('[data-testid^="create-item-canvas-"]').count()
     const toasts = page.locator('.xm-toasts').getByRole('status')
 
@@ -5175,6 +5176,58 @@ test('opening an unlinked film in the canvas studio refuses legacy migration wri
     assert.equal(await page.locator('[data-testid^="create-item-canvas-"]').count(), initialCanvasCount)
     assert.equal(await page.getByTestId('create-video-name').textContent(), '橘猫回家')
     await page.getByTestId('create-item-video-fixture-film-cat').waitFor()
+    await clean(page)
+  } finally { await page.close() }
+})
+
+// #2588 状态 2（关联已失效）：旧关联目标不在画布清单中时，连续点击两次「在创作工坊中打开」均止步提示，不新建画布。
+test('opening a stale-linked film in the canvas studio refuses legacy migration writes across repeated clicks', async () => {
+  const page = await openCreate('videoFilms=library&canvasProjects=1&videoCanvasLink=fixture-canvas-missing')
+  try {
+    await page.getByTestId('nav-chat').click()
+    await page.getByTestId('create-item-video-fixture-film-cat').click()
+    const openInStudio = page.getByTestId('create-video-open-canvas')
+    await expect(openInStudio).toBeEnabled()
+    assert.equal(await openInStudio.getAttribute('title'), '打开已关联的画布；没有关联的视频不会新建画布')
+    const initialCanvasCount = await page.locator('[data-testid^="create-item-canvas-"]').count()
+    const toasts = page.locator('.xm-toasts').getByRole('status')
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      await openInStudio.click()
+      await toasts.getByText('星芒 1.0 已停止自动转存至旧版画布，原视频工程保持只读未改动。', { exact: true }).first().waitFor()
+      await expect(openInStudio).toBeEnabled()
+    }
+
+    assert.equal((await fixtureCalls(page, 'openVideoProjectInCanvas')).length, 0)
+    assert.equal((await fixtureCalls(page, 'openCanvasProject')).length, 0)
+    assert.equal(await page.locator('[data-testid^="create-item-canvas-"]').count(), initialCanvasCount)
+    assert.equal(await page.getByTestId('create-video-name').textContent(), '橘猫回家')
+    await clean(page)
+  } finally { await page.close() }
+})
+
+// #2588 状态 3（关联有效）：存在有效画布关联时，重复点击「在创作工坊中打开」只打开原画布、不触发旧迁移写入。
+test('opening a validly linked film in the canvas studio opens only the original canvas across repeated clicks', async () => {
+  const page = await openCreate('videoFilms=library&canvasProjects=1&videoCanvasLink=fixture-canvas-poster')
+  try {
+    await page.getByTestId('nav-chat').click()
+    await page.getByTestId('create-item-video-fixture-film-cat').click()
+    const openInStudio = page.getByTestId('create-video-open-canvas')
+    await expect(openInStudio).toBeEnabled()
+    assert.equal(await openInStudio.getAttribute('title'), '打开已关联的画布；没有关联的视频不会新建画布')
+    const initialCanvasCount = await page.locator('[data-testid^="create-item-canvas-"]').count()
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      await openInStudio.click()
+      await page.waitForFunction((expectedCount) => window.v2Test.calls.filter((entry) => entry.method === 'openCanvasProject').length === expectedCount, attempt + 1)
+      await expect(openInStudio).toBeEnabled()
+    }
+
+    assert.equal((await fixtureCalls(page, 'openVideoProjectInCanvas')).length, 0)
+    assert.deepEqual(await fixtureCalls(page, 'openCanvasProject'), [['fixture-canvas-poster'], ['fixture-canvas-poster']])
+    assert.equal(await page.locator('.xm-toasts').getByRole('status').count(), 0)
+    assert.equal(await page.locator('[data-testid^="create-item-canvas-"]').count(), initialCanvasCount)
+    assert.equal(await page.getByTestId('create-video-name').textContent(), '橘猫回家')
     await clean(page)
   } finally { await page.close() }
 })

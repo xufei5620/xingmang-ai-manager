@@ -59,5 +59,6 @@ vendor/orca/.cache/
 vendor/infinite-canvas/node_modules/
 vendor/infinite-canvas/**/node_modules/
 vendor/infinite-canvas/dist-xm-ui/
+vendor/infinite-canvas/.dist-xm-ui.staging-*/
 vendor/infinite-canvas/**/dist/
 vendor/infinite-canvas/.cache/

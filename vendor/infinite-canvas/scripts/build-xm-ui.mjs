@@ -83,6 +83,7 @@ const LITERAL_FORBIDDEN_RULES = [
 ]
 
 export const CHECKED_SECURITY_RULES = [
+  'js-parse-diagnostics-missing',
   'js-parse-error',
   'dynamic-model-script-path',
   'model-runtime-runScript',
@@ -90,6 +91,7 @@ export const CHECKED_SECURITY_RULES = [
   'dynamic-Function-call',
   'dynamic-eval',
   'node-vm',
+  'static-import',
   'dynamic-import',
   'express-server-package',
   'web-shell-app',
@@ -207,26 +209,27 @@ function getMemberName(ts, expr) {
   return null
 }
 
-function validateDynamicImportTarget(specifier, normalizedRelPath, knownOutputRelFiles) {
+function validateLocalModuleSpecifier(specifier, normalizedRelPath, knownOutputRelFiles, kind = '动态 import') {
   if (!specifier.startsWith('./') && !specifier.startsWith('../')) {
-    return `仅允许相对路径静态字面量，禁止 import("${specifier}")`
+    return `仅允许相对路径静态字面量，禁止 ${kind}("${specifier}")`
   }
   if (/[\\:?#\0\r\n]/.test(specifier)) {
-    return `动态 import("${specifier}") 含非法协议、反斜杠或查询/锚点字符`
+    return `${kind}("${specifier}") 含非法协议、反斜杠或查询/锚点字符`
   }
   const baseDir = path.posix.dirname(normalizedRelPath)
   const resolved = path.posix.normalize(path.posix.join(baseDir === '.' ? '' : baseDir, specifier))
   if (!resolved || resolved === '.' || resolved.startsWith('..') || resolved.startsWith('/')) {
-    return `动态 import("${specifier}") 越界逃逸构建目录 (${resolved})`
+    return `${kind}("${specifier}") 越界逃逸构建目录 (${resolved})`
   }
   if (knownOutputRelFiles && !knownOutputRelFiles.has(resolved)) {
-    return `动态 import("${specifier}") 目标不存在于构建产物中 (${resolved})`
+    return `${kind}("${specifier}") 目标不存在于构建产物中 (${resolved})`
   }
   return null
 }
 
-export function scanJsAst(sourceText, relPath, knownOutputRelFiles = null) {
+export function scanJsAst(sourceText, relPath, knownOutputRelFiles = null, options = {}) {
   const ts = loadTypeScript()
+  const createSourceFile = typeof options?.createSourceFile === 'function' ? options.createSourceFile : ts.createSourceFile
   const normalizedRel = relPath.replaceAll('\\', '/')
   const ext = path.posix.extname(normalizedRel).toLowerCase()
   let scriptKind = ts.ScriptKind.JS
@@ -234,8 +237,13 @@ export function scanJsAst(sourceText, relPath, knownOutputRelFiles = null) {
   else if (ext === '.tsx') scriptKind = ts.ScriptKind.TSX
   else if (ext === '.ts' || ext === '.mts' || ext === '.cts') scriptKind = ts.ScriptKind.TS
 
-  const sf = ts.createSourceFile(normalizedRel, sourceText, ts.ScriptTarget.Latest, true, scriptKind)
+  const sf = createSourceFile(normalizedRel, sourceText, ts.ScriptTarget.Latest, true, scriptKind)
   const violations = []
+
+  if (!sf || !Array.isArray(sf.parseDiagnostics)) {
+    violations.push(`${normalizedRel}:1:1: 命中禁止模式 js-parse-diagnostics-missing (缺少 TS 语法解析诊断结果)`)
+    return violations
+  }
 
   const report = (rule, node, detail = '') => {
     const pos = node ? sf.getLineAndCharacterOfPosition(node.getStart(sf)) : { line: 0, character: 0 }
@@ -243,7 +251,7 @@ export function scanJsAst(sourceText, relPath, knownOutputRelFiles = null) {
     violations.push(`${normalizedRel}:${pos.line + 1}:${pos.character + 1}: 命中禁止模式 ${rule}${suffix}`)
   }
 
-  if (Array.isArray(sf.parseDiagnostics) && sf.parseDiagnostics.length > 0) {
+  if (sf.parseDiagnostics.length > 0) {
     const diag = sf.parseDiagnostics[0]
     const pos = sf.getLineAndCharacterOfPosition(diag.start ?? 0)
     const msg = ts.flattenDiagnosticMessageText(diag.messageText, ' ')
@@ -268,8 +276,15 @@ export function scanJsAst(sourceText, relPath, knownOutputRelFiles = null) {
 
     if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.moduleSpecifier) {
       const modText = getStaticPropertyName(ts, node.moduleSpecifier)
-      if (modText && isNodeVmSpecifier(modText)) {
+      if (!modText) {
+        report('static-import', node, '模块路径必须是静态字符串字面量')
+      } else if (isNodeVmSpecifier(modText)) {
         report('node-vm', node, modText)
+      } else {
+        const invalidReason = validateLocalModuleSpecifier(modText, normalizedRel, knownOutputRelFiles, '静态导入/导出')
+        if (invalidReason) {
+          report('static-import', node, invalidReason)
+        }
       }
     }
 
@@ -313,7 +328,7 @@ export function scanJsAst(sourceText, relPath, knownOutputRelFiles = null) {
           if (!ts.isStringLiteral(arg0) && !ts.isNoSubstitutionTemplateLiteral(arg0)) {
             report('dynamic-import', node, '参数必须是静态字符串字面量')
           } else {
-            const invalidReason = validateDynamicImportTarget(arg0.text, normalizedRel, knownOutputRelFiles)
+            const invalidReason = validateLocalModuleSpecifier(arg0.text, normalizedRel, knownOutputRelFiles, '动态 import')
             if (invalidReason) {
               report('dynamic-import', node, invalidReason)
             }
@@ -396,7 +411,7 @@ function scanNonJsTextRules(relPath, text, violations) {
   }
 }
 
-export function scanNonJsArtifact(relPath, contentBuffer, knownOutputRelFiles = null) {
+export function scanNonJsArtifact(relPath, contentBuffer, knownOutputRelFiles = null, options = {}) {
   const normalizedRel = relPath.replaceAll('\\', '/')
   const ext = path.posix.extname(normalizedRel).toLowerCase()
   const violations = []
@@ -465,6 +480,7 @@ export function scanNonJsArtifact(relPath, contentBuffer, knownOutputRelFiles = 
           trimmedBody,
           `${normalizedRel}.inline-script-${inlineIndex}.js`,
           knownOutputRelFiles,
+          options,
         )
         violations.push(...jsViolations)
       } else if (trimmedBody) {
@@ -481,7 +497,7 @@ export function scanNonJsArtifact(relPath, contentBuffer, knownOutputRelFiles = 
   return violations
 }
 
-export function scanBuildOutputDir(rootDir) {
+export function scanBuildOutputDir(rootDir, scanOptions = {}) {
   const indexHtml = path.join(rootDir, 'index.html')
   if (!fs.existsSync(indexHtml)) {
     throw new Error('build:xm 未能生成预期的 index.html')
@@ -509,9 +525,9 @@ export function scanBuildOutputDir(rootDir) {
   const violations = []
   for (const record of fileRecords) {
     if (JS_ARTIFACT_RE.test(record.abs)) {
-      violations.push(...scanJsAst(record.bytes.toString('utf8'), record.rel, knownOutputRelFiles))
+      violations.push(...scanJsAst(record.bytes.toString('utf8'), record.rel, knownOutputRelFiles, scanOptions))
     } else {
-      violations.push(...scanNonJsArtifact(record.rel, record.bytes, knownOutputRelFiles))
+      violations.push(...scanNonJsArtifact(record.rel, record.bytes, knownOutputRelFiles, scanOptions))
     }
   }
 
@@ -522,11 +538,11 @@ export function scanBuildOutputDir(rootDir) {
   return entries
 }
 
-export function publishValidatedOutput({ outDir = fixedOutDir, parentDir = icRoot, buildToDir }) {
+export function publishValidatedOutput({ outDir = fixedOutDir, parentDir = icRoot, buildToDir, scanOptions = {} }) {
   const stagingDir = fs.mkdtempSync(path.join(parentDir, '.dist-xm-ui.staging-'))
   try {
     buildToDir(stagingDir)
-    const entries = scanBuildOutputDir(stagingDir)
+    const entries = scanBuildOutputDir(stagingDir, scanOptions)
     const manifest = {
       schemaVersion: 1,
       target: 'xingmang-canvas-pure-ui',

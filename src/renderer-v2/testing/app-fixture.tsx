@@ -429,6 +429,10 @@ if (query.get('videoFilms') === 'pending') {
   const cat = fixtureFilms[0].project
   fixtureFilms[0] = { ...fixtureFilms[0], project: { ...cat, shots: cat.shots.map((shot, index) => index === 0 ? { ...shot, requestId: 'fixture-pending-clip' } : shot) } }
 }
+const linkedCanvasId = query.get('videoCanvasLink')
+if (linkedCanvasId) {
+  fixtureFilms[0] = { ...fixtureFilms[0], canvasProjectId: linkedCanvasId }
+}
 if (query.has('videoFilms')) videoProjectFiles.set(fixtureVideoScope, { index: null, projects: new Map(fixtureFilms.map((film) => { const file = serializeVideoStudioItem(film); return [file.key, file.content] })) })
 if (query.has('legacyVideoDrafts')) {
   // 照 0.2.24 的两格写：手头那一条没有时间，草稿箱里的带 savedAt。刷新页面时已经有了就不重写，同真机上「老版本留下的」。
