@@ -411,6 +411,51 @@ describe('Sub2API announcement sessions', () => {
 })
 
 describe('Sub2API RelayBackend adapter', () => {
+  it('uses the subscription group before the row group and never looks up a plan', async () => {
+    const f = fixture()
+    const longTitle = '测试'.repeat(64)
+    const group = { name: '测试分组', notes: 'private-row-note' }
+    const subscription = { group: { name: '  <b>测试订阅分组</b>  ', notes: 'private-group-note' }, notes: 'private-note' }
+    f.state.override = ({ url }) => url.pathname.endsWith('/usage') ? json({ items: [
+      { id: 1, billing_type: 1, subscription, group },
+      { id: 2, billing_type: 1, group: { name: '  ' + longTitle + '超长' } },
+      { id: 3, billing_type: 1, subscription: { group: { name: '  ' } }, group },
+      { id: 4, billing_type: 1, subscription: { group: { name: 42 } }, group },
+      { id: 5, billing_type: 1, subscription: { group: [] }, group: { name: ['测试分组'] } },
+      { id: 6, billing_type: 1, subscription_plan_title: 'private-name' },
+      { id: 7, billing_type: 0, subscription, group },
+    ] }) : url.pathname.endsWith('/usage/stats') ? json({ total_actual_cost: 0 }) : undefined
+    await f.client.login(loginInput)
+    const before = f.calls.length
+    const { records } = await f.client.getUsage()
+    expect(f.calls.slice(before).map(({ url }) => url.pathname).sort()).toEqual(['/api/v1/usage', '/api/v1/usage/stats'])
+    expect(records[0]).toMatchObject({ group: '测试分组', details: { billingType: 'subscription', subscriptionPlanTitle: '<b>测试订阅分组</b>' } })
+    expect(records[1].details).toMatchObject({ billingType: 'subscription', subscriptionPlanTitle: longTitle })
+    for (const { details } of records.slice(2, 4)) {
+      expect(details).toMatchObject({ billingType: 'subscription', subscriptionPlanTitle: '测试分组' })
+    }
+    expect(records.slice(4).map(({ details }) => details.billingType)).toEqual(['subscription', 'subscription', 'balance'])
+    for (const { details } of records.slice(4)) expect(details).not.toHaveProperty('subscriptionPlanTitle')
+    expect(JSON.stringify(records)).not.toContain('private-')
+  })
+
+  it('rejects missing, unsupported or non-numeric billing types even when a group or a new-api source is present', async () => {
+    const f = fixture()
+    const items = [undefined, null, '0', '1', 2, -1, true, false, [1]].map((billing_type, index) => ({
+      id: index + 1, billing_type, billing_source: 'subscription', other: { billing_source: 'wallet' },
+      subscription: { group: { name: '测试订阅分组' } }, group: { name: '测试分组' },
+    }))
+    f.state.override = ({ url }) => url.pathname.endsWith('/usage') ? json({ items })
+      : url.pathname.endsWith('/usage/stats') ? json({ total_actual_cost: 0 }) : undefined
+    await f.client.login(loginInput)
+    const { records } = await f.client.getUsage()
+    expect(records).toHaveLength(items.length)
+    for (const { details } of records) {
+      expect(details.billingType).toBeNull()
+      expect(details).not.toHaveProperty('subscriptionPlanTitle')
+    }
+  })
+
   it('preserves user usage costs and token breakdown without exposing administrator fields', async () => {
     const f = fixture()
     f.state.override = ({ url }) => url.pathname.endsWith('/usage') ? json({ items: [{

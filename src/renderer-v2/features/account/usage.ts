@@ -211,6 +211,15 @@ export function usageCostShown(record: Pick<AccountUsageRecord, 'type' | 'quota'
   return record.type === 5 && record.quota > 0
 }
 
+/** 只认本条扣款的来源。异步任务可能没写来源，不能按当前订阅或分组猜。 */
+export function usageBillingSource(record: AccountUsageRecord): string {
+  if (!usageCostShown(record) || record.quota <= 0) return '—'
+  const { billingType, subscriptionPlanTitle } = record.details
+  if (billingType === 'balance') return 'API'
+  if (billingType === 'subscription') return subscriptionPlanTitle ? `订阅 · ${subscriptionPlanTitle}` : '订阅'
+  return '不确定'
+}
+
 /** 这次调用没成也没扣钱：详情弹窗里那条说明只在这种时候出。 */
 export function usageFailedFree(record: Pick<AccountUsageRecord, 'type' | 'quota'>): boolean {
   return record.type === 5 && record.quota <= 0
@@ -230,8 +239,8 @@ export const sub2ApiUsageFilterFields: AccountFilterField[] = [
   { key: 'modelName', label: '模型名称' },
   { key: 'apiKeyId', label: '密钥编号', type: 'number' },
   { key: 'groupId', label: '分组编号', type: 'number' },
-  { key: 'billingType', label: '计费来源', options: [
-    { value: '', label: '全部来源' }, { value: '0', label: '账号余额' }, { value: '1', label: '订阅额度' },
+  { key: 'billingType', label: '扣费来源', options: [
+    { value: '', label: '全部来源' }, { value: '0', label: 'API' }, { value: '1', label: '订阅' },
   ] },
 ]
 

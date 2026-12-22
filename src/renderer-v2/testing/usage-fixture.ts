@@ -1,5 +1,23 @@
 import type { AccountUsageRecord } from '../../../electron/ipc-contract'
 
+export function usageBillingFixtures(): AccountUsageRecord[] {
+  const wallet = usageDetailFixture('tiered')
+  wallet.details.billingType = 'balance'
+  const named = usageDetailFixture('legacy')
+  named.details.billingType = 'subscription'
+  named.details.subscriptionPlanTitle = '模拟套餐 A'
+  const video = usageDetailFixture('missing')
+  video.modelName = 'fixture-video'
+  const free = usageDetailFixture('missing')
+  free.type = 5
+  free.quota = 0
+  const long = usageDetailFixture('legacy')
+  long.details.billingType = 'subscription'
+  long.details.subscriptionPlanTitle = '<b>模拟套餐</b>'.padEnd(128, '长')
+  return [wallet, named, usageDetailFixture('sub2'), video, usageDetailFixture('refund'), free, long]
+    .map((row, id) => ({ ...row, id: id + 1 }))
+}
+
 export function usageDetailFixture(kind: string): AccountUsageRecord {
   const emptyPrices = { input: null, output: null, cacheRead: null, cacheCreation: null, cacheCreation5m: null, cacheCreation1h: null, imageInput: null, imageOutput: null, audioInput: null, audioOutput: null }
   const record: AccountUsageRecord = {
