@@ -77,7 +77,10 @@
 3. 主窗严格 CSP、沙箱与上下文隔离，禁用 Node 集成。验证实际响应策略和最小 preload 能力。
 4. 主窗、`xingmang-canvas://` 独立 `WebContentsView`、内嵌终端物理隔离。交叉调用均拒绝，画布中 `window.xingmang` 为 `undefined`。
 5. 默认不连接上游云。覆盖启动、工作台、连接器、推送与分享，隔离环境连续观察 5 分钟，上游云请求为 0。
-6. 按规格，更新器只认星芒 Ed25519 签名，移除上游更新源。Windows 保留文件项 v1/v2 双签兼容，发布验两签，`0.2.27` 起客户端强制本站 v2。Mac 现有 Squirrel.Mac 原生验签必须保留。现役 Mac 清单未加这层文件签名，1.0 在 Mac 的增量要求见 [03 与 08 待裁定项](https://github.com/xufei5620/xingmang-ai-manager/issues/2562#issuecomment-7921192850)，不得以现状代替目标验收。
+6. 按规格移除上游更新源，更新器只认星芒 Ed25519 文件项签名。依据[主控裁定](https://github.com/xufei5620/xingmang-ai-manager/issues/2562#issuecomment-7938201792)分平台验收。
+   - Windows 自 `0.2.27` 起、Mac 自 1.0 起，客户端验证 Ed25519 文件项签名时只采信本站 `xingmangSiteSignature` v2。1.0 的 `shouldVerifyUpdateSignature` 对 `darwin` 必须返回 `true`。Mac 验签通过后才能把更新交给 Squirrel.Mac，保留其原生指定要求校验作为第二层。
+   - Windows 保留文件项 v1 + v2 双签，发布前验两签。自 1.0 起，`publish-release` 对合并后的 `latest-mac.yml` 中每个 `files[]` 项也须做 v1 + v2 双签，发布前逐项验两签。`minimumSystemVersion` 仍不纳入签名载荷。
+   - `0.2.27` 和 `0.2.28` 的 Mac 客户端只做原生验签，基线清单没有 Mac 文件项签名，不能据此判定 1.0 验收通过。`0.2.28` 回退档案须预先双签并冻结，供 1.0 客户端回退时验签。
 
 ## 6. 签字、复核与退出
 
