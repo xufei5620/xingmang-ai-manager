@@ -1,0 +1,193 @@
+# M0-07 · Orca 去上游云、白标重构与防回流门禁清单（1.0 DoR）
+
+- **契约编号**：`M0-07`
+- **责任人**：`G · Gemini (Antigravity)`
+- **主控**：`M · Claude-win`
+- **依据冻结规格**：`docs/XINGMANG-AI-1.0-SPEC.md` @ `99b53f10`（§4.2、§4.3、§8.1 第 7 项，衔接 §2.1、§5.2）
+- **适用版本**：星芒 AI 1.0（Windows & macOS；Linux 按 `platform-capabilities` 同步处理）
+- **上游参考基线（只读核对）**：`origin/v1-orca` @ `79806382`、`orca` @ `2c4d6387`
+
+---
+
+## 1. 目标、诚实边界声明与跨契约依赖
+
+本契约冻结将上游 `stablyai/orca` 改造为星芒商业闭源整合区（`vendor/orca/` + `xingmang/` 隔离桥接）时的**全量断云清单**、**「3 禁删 + 10+ 拔钉」精确文件处置表**、**深链协议统一与未登录冻结流**，以及**源码 + 产物双层 `verify-brand-scrub` CI 门禁工程规范**。
+
+### 1.1 诚实功能边界声明（彻底断云后的公开产品口径）
+
+上游 Orca 中有 4 类能力原生强绑定官方云端服务（`onorca.dev` / `orca.dev` / GitHub 遥测及远端目录）。**1.0 彻底断云后，客户端与对外文档不得保留失效入口或虚假可用提示，一律按以下清晰边界处理**：
+
+| 上游功能模块 | 原生上游绑定 | 1.0 彻底断云后处置 | 保留状况与说明 |
+| :--- | :--- | :--- | :--- |
+| **Mobile Relay（云端手机中继）** | `login.onorca.dev` + `relay.onorca.dev` + `push.onorca.dev` | **移除服务端/手机端云配对入口** | 手机消息遥控改为走星芒已有纯消息通道 **飞书 / 微信（`codex-remote-*`）**；配套手机 App 排入 V1.2 |
+| **官方插件市场与社区翻译外链** | `orca.dev/plugins`、远程 Marketplace Git/Catalog 拉取 | **移除云端市场浏览与外链入口** | 保留**本地内置与本地目录/用户自选插件与 Skill 加载能力**，关闭官方云市场自动拉取 |
+| **Artifacts Cloud Share（云分享）** | `share.onorca.dev`（`artifact-cloud-config.ts`） | **移除云端发布与外链分享按钮** | 保留**本地 Artifacts 预览、导出与文件保存**能力 |
+| **云端 Connectors & Composio** | `connector.orca.dev`、`backend.composio.dev` | **切断官方云端连接器与 Composio 远端调用** | 飞书（本地扫码建应用）与本地 MCP/Agent 正常可用；`connector-cloud/` 仅留本地主机生命周期壳 |
+| **其余本地核心工作台能力** | 本地进程 / SQLite / Git / 终端 / 工作树 / 编排 / 定时任务 | **100% 完整保留并平滑融合** | 多 Worktree、Diff/Git、多 Tab 终端、Subagents/Orchestration、Automations 定时任务、MCP 共享中继全数保留 |
+
+### 1.2 跨契约协同边界
+
+| 相关契约 | 与 M0-07 的分工边界 | 协同约定 |
+| :--- | :--- | :--- |
+| **M0-01 分层工具链** | 许可证合法合规 & `LICENSE` / `NOTICE` 生成 | M0-07 `verify-brand-scrub` 白名单明确保留 `vendor/orca/**/LICENSE*` 与 `THIRD-PARTY-NOTICES.txt` |
+| **M0-02 三区目录与门禁** | `scripts/verify-*` 清单归口与注册 | M0-02 注册运行 `verify-brand-scrub.cjs` 到 CI 必跑流程 |
+| **M0-03 Electron fuses 与安全底线** | `AGENTS.md` I4 例外与 Orca 6 条安全底线登记 | 本清单负责第 ⑤ 条（0 连 Orca 云）与第 ①–④/⑥ 条精确代码缺陷靶点（`precheck-runner.ts`、`shell:openUrl`、`fs:writeFile` 等）索引 |
+| **M0-06 MCP 与遥控** | 飞书扫码去品牌与语音去 HuggingFace | M0-06 落实 `lark-register-client.ts` 删除 `'node-sdk/orca'` 与语音切 COS/R2 |
+| **M0-08 升级回退 SOP** | 跨版本身份锚点（ASCII `userData` / `AppUserModelId`） | 同步锁死 Windows `userData` 与安装包身份，禁用 Orca 原生更新器 |
+
+---
+
+## 2. 3 处（含 1 分支）严禁整目录删除护栏
+
+以下 3 处路径看似与“云端”或“第三方”相关，但在 Orca 源码中承载本地核心能力或存在跨模块强值引用。**严禁整目录 `rm -rf` 删除**，否则会导致编译直接断裂或本地功能瘫痪：
+
+| 禁删编号 | 精确路径 | 被谁强依赖 / 承担什么核心作用 | 误删后果 | **1.0 唯一正确处置** |
+| :---: | :--- | :--- | :--- | :--- |
+| **G-KEEP-01** | `src/main/connector-cloud/` | `src/main/lark/` 与 `src/main/telegram/` 多个文件（`lark-host-install.ts`、`lark-credential-store.ts`、`telegram-host-install.ts` 等）**按值导入**其 `local-connector-host-lifecycle` | `lark` 与通用本地连接器主机生命周期直接编译报错/运行时崩溃 | **保留目录及 `local-connector-host-lifecycle`**；仅切断 `connector-origin.ts` 云端外连与云端拉取逻辑；飞书运行消费收口见 M0-06 |
+| **G-KEEP-02** | `src/main/core-desktop/bot-subsystems-demand.ts` | 负责本地 **Automations（定时任务）** 启动判定（`profileUsesBotSubsystems`）与懒加载触发 | 本地 Automations 定时任务静默失效 | **完整保留该模块与定时任务调起链**；仅确保内部状态判定不依赖 Orca 云账号登录状态 |
+| **G-KEEP-03** | `src/main/orca-profiles/` **及** `src/main/foreign-sqlite-readers/` | ① `orca-profiles/` 包含本地多 Profile SQLite 管理与在**几十个主进程文件中引用**的 `cloud-auth/active-team-capabilities.ts` 本地权限放行桩；<br>② `foreign-sqlite-readers/` 包含 Codex state db / OpenCode 等本地工作区辅助读取器 | 全工程数十处 Team Capability 查询全部崩断；本地 Codex/OpenCode 状态读取失效 | ① 保留 `orca-profiles/` 与 `active-team-capabilities.ts`（改为纯本地单机放行默认态）；<br>② **在 `foreign-sqlite-readers/` 中仅精确摘除 `readers/browser-history*`、`readers/browser-site-cookie*` 及对应结果类型/IPC，其余本地读取器全保留** |
+
+---
+
+## 3. 全量云源头清理：1 总开关 + 3 独立 Origin + 10+ 处真实出网源拔钉清单
+
+### 3.1 总开关与 3 个绕过总开关的硬编码独立 Origin（P0 首要断云）
+
+仅仅修改 `getOrcaCloudAuthConfig` **不够**，实码核查存在 3 个直接绕过总开关的独立 Origin 模块。必须同步全部切断：
+
+| 序号 | 精确源码文件与符号 | 原生线上域名 / 默认行为 | 1.0 强制改造与可勾选验收标准 |
+| :---: | :--- | :--- | :--- |
+| **C-00** | `src/main/orca-profiles/cloud-auth/profile-cloud-auth-config.ts`<br>`getOrcaCloudAuthConfig()` | `login.onorca.dev`、`relay.onorca.dev`。<br>**隐蔽陷阱**：第 55 行对打包构建默认 `packaged ? PRODUCTION_API_BASE_URL : null`，导致**打包态默认返回 `configured: true`**！ | - [ ] `getOrcaCloudAuthConfig()` 无条件返回 `{ configured: false, setupMessage: '...' }`；<br>- [ ] 阻断生产态环境变量 `ORCA_CLOUD_*` 注入；<br>- [ ] `allowsPlaintextOrcaCloudSession` 与 `isOrcaCloudDevAuthEnabled` 恒返回 `false` |
+| **C-01** | `src/main/connector-cloud/connector-origin.ts:5`<br>`DEFAULT_CONNECTOR_ORIGIN` | `https://connector.orca.dev`（`resolveConnectorOrigin` 绕过 C-00 直接回落此常量） | - [ ] 禁止返回任何线上 Origin；切断云端连接器 HTTP/WS 建连入口（仍保留 G-KEEP-01 本地生命周期接口） |
+| **C-02** | `src/main/runtime/push/push-gateway-origin.ts:4` 与 `profile-cloud-auth-config.ts:109` | `https://push.onorca.dev`（`resolvePushGatewayOrigin` 无账号亦尝试推送） | - [ ] 置空/移除推送网关外连逻辑，所有调用设为 no-op 并记录关闭态 |
+| **C-03** | `src/main/artifacts/artifact-cloud-config.ts:3`<br>`PRODUCTION_ARTIFACTS_API_URL` | `https://share.onorca.dev`（硬编码 `onorca.dev`/`orca.dev` 校验） | - [ ] 切断云端上传/分享 API 请求；隐藏或移除前端分享链接按钮，仅保留本地 Artifacts 管理 |
+
+### 3.2 10+ 处真实出网源与冗余资产逐条拔钉清单
+
+> 说明：以下路径均逐一经 `orca @ 2c4d6387` 非测试源码实核验证。具体打包后体积收益须在 M1/M2 构建产物中实测记录，本清单不编造静态估算字节数。
+
+| 编号 | 模块与精确源码路径 | 原生出网域名 / 冗余载体 | **前置剥离动作（若有混装功能）** | 1.0 处置方法 |
+| :---: | :--- | :--- | :--- | :--- |
+| **N-01** | Android 投屏助手下载：<br>`src/main/emulator/android/scrcpy-server-download.ts:13` | `https://github.com/Genymobile/scrcpy/releases/...`（含重定向追踪） | 无 | - [ ] 若 1.0 保留 Android 投屏，改为内置随包资源或切至星芒受控 COS/R2 校验源；严禁直连 GitHub |
+| **N-02** | Orca 自身更新与灰度策略：<br>`src/main/updater/releases/updater-emergency-policy.ts`<br>`src/main/updater/rollout/rollout-flags.ts`<br>及 `src/main/updater/` 目录 | `orca.dev` 更新 Feed / 遥测开关 / 应急下线拉取 | 确认与星芒 `electron/` 更新器无共享函数 | - [ ] **整体关闭 Orca 更新器与后台 Feed/Rollout 轮询**；1.0 客户端更新唯一归属星芒 Ed25519 v2 更新器（M0-08） |
+| **N-03** | GitHub 催星弹窗：<br>`src/main/star-nag/`<br>`src/preload/api/onboarding/star-nag-bridge.ts`<br>`src/renderer/src/components/star-nag/` | GitHub Repo Star 检测与催星引导外链 | 无（从 `stats.onAgentStarted` 摘除监听与 IPC 注册） | - [ ] **彻底移除服务启动、Preload 桥、IPC（`star-nag:*`）及全部 UI 组件** |
+| **N-04** | 新手 Feature Wall 英文大媒体与页面：<br>`resources/onboarding/feature-wall/`<br>`src/renderer/src/components/feature-wall/`<br>`src/shared/feature-education/explore/feature-wall-*.ts` | 多枚独立英文动图/媒体与教学向导 | **【硬前置步骤，先迁移再删】**：<br>1. 迁出 `setup/agent-capabilities/use-computer-use-permission-status.ts` & `ComputerUseAccessButton.tsx`（电脑操控权限检测）；<br>2. 迁出 `commit-pr-settings/`（`useAiCommitPrSettings.ts`、`AiCommitPrSettingsCard.tsx` 等 Git AI Commit 选择器） | - [ ] 前置迁移并通过独立设置单测后，删除英文媒体与引导模态弹窗源码 |
+| **N-05** | PostHog 行为遥测：<br>`src/main/telemetry/posthog-client-start.ts`<br>`posthog-transport.ts`、`client.ts` | PostHog 云端采集端点 | 保留公开导出函数签名 `track(...)` 作为 no-op 桩，免改动上百处调用 | - [ ] 清空 PostHog SDK 初始化与网络发送栈；确认运行期 0 遥测包发出 |
+| **N-06** | 官方插件市场与社区翻译外链：<br>`src/main/ipc/plugins/plugin-marketplaces.ts`<br>`src/main/plugins/catalog/plugin-marketplace-fetch.ts`<br>`src/shared/plugins/catalog/plugin-install-link.ts`<br>`src/renderer/src/components/settings/appearance/language-dropdown-groups.tsx:17` | `https://orca.dev/plugins`、`https://orca.dev/plugins?kind=translations`、远端社区插件目录 Git/HTTP 拉取 | 保留本地已装插件扫描、禁用/启用与本地 Skill 加载 | - [ ] 移除插件市场云端目录刷新、`orca.dev` 翻译外链与 `orca://plugins` 远端安装流 |
+| **N-07** | Chrome 敏感数据导入器：<br>`src/main/foreign-sqlite-readers/readers/browser-history*.ts`<br>`src/main/foreign-sqlite-readers/readers/browser-site-cookie*.ts` | 读取本机外部浏览器历史记录与敏感站点 Cookie | 按 G-KEEP-03 保留同目录下 Codex / OpenCode / Agent 状态读取器 | - [ ] **仅精准删除 `browser-*` 系列读取器、IPC 与导入 UI**，避免杀软行为查杀与隐私合规风险 |
+| **N-08** | DNS 探测外连：<br>`mobile/src/diagnostics/...` | `dns.google/resolve` | 桌面 `src/main/` 经实核当前为 **0 处** | - [ ] `mobile/` 目录不进入桌面端构建打包；同时在 `verify-brand-scrub` 纳入 `dns.google` 黑名单防回流 |
+| **N-09** | 多语种 Locale 冗余精简：<br>`src/renderer/src/i18n/locales/` | 非中文（`zh`）/ 英文（`en`）的其他语种词库 | 确保语言设置面板只暴露中文与英文选项 | - [ ] 仅保留 `zh`（简体中文）与 `en`，清除其余语种文件并由 `verify-brand-scrub` 验证体积与语种清单 |
+| **N-10** | 隐蔽出网点补充清单（实码扫描额外检出，必须一并拔除）：<br>① `src/main/agent-cli-update/agent-cli-model-requirements.ts:16`<br>② `src/main/agent-cli-update/agent-cli-latest-release.ts` & `grok-unified-release.ts`<br>③ `src/main/speech/model-download-catalog.ts` & `speech-model-gguf-downloads.ts`<br>④ `src/main/composio/composio-api.ts:31`<br>⑤ `src/renderer/src/components/sidebar/chrome/HelpMenuItems.tsx:30-32` & 账号删除页引用 | ① `raw.githubusercontent.com/stablyai/orca/main/...`<br>② `cdn.agentclientprotocol.com`、`antigravity-cli-auto-updater`、`formulae.brew.sh`、`api.github.com`<br>③ `huggingface.co`（含 `silero-vad`）<br>④ `backend.composio.dev`<br>⑤ `orca.dev/docs`、`orca.dev/changelog`、`github.com/stablyai/orca`、`console.onorca.dev` | ③ 语音模型清单与哈希保留（仅替换下载与校验底座，见 M0-06）；①② CLI 版本托管权收归星芒 `electron/` | - [ ] ①② **彻底关闭 Orca 第二套 CLI 更新检查器**，CLI 管理 100% 归星芒；<br>- [ ] ③ 语音 URL 改为 COS 私有桶票据 / R2；<br>- [ ] ④ 1.0 默认关闭并隐藏 Composio 面板与发包；<br>- [ ] ⑤ 帮助菜单外链与账号页替换/清除 `orca.dev`/`onorca.dev` |
+
+---
+
+## 4. 源码硬编码白标修正、`xingmang://` 深链统一与未登录冻结流
+
+### 4.1 源码硬编码身份、路径与本地化词表修正清单
+
+| 修改项 | 精确路径与现状符号 | 1.0 强制修正目标 | 安全 / 兼容制约说明 |
+| :--- | :--- | :--- | :--- |
+| **生产应用名与 AUMID** | `src/main/startup/profile-startup/dev-instance-identity.ts:5-6`<br>`BASE_APP_NAME = 'Orca'`<br>`BASE_APP_USER_MODEL_ID = 'com.stablyai.orca'` | `BASE_APP_NAME = '星芒 AI'`（英文回退 `Xingmang AI`）<br>`BASE_APP_USER_MODEL_ID = 'com.xingmang.ai.manager'` | Windows 上与历史覆盖升级锚点一致（M0-08） |
+| **Windows `userData` 目录** | `electron` 主入口 `app.getPath('userData')` | **必须锁定纯 ASCII**：`xingmang-ai-manager` | **严禁使用中文 `星芒 AI` 作为磁盘路径名**，防止部分底层原生组件与 SQLite ANSI API 路径失效；沿用 `0.2.27` 路径保障零损升级 |
+| **语音与 Daemon 重定向本地根路径** | ① `src/main/speech/model-cache-path.ts:59`（`join(root, 'Orca', 'speech-models', ...)`）<br>② `src/main/daemon/executable-host/windows/daemon-host-relocation.ts:47`（`LOCAL_HOST_ROOT_NAME = 'Orca'`） | ① 改用星芒共享非 C 盘目录 / `XingmangAI`<br>② `LOCAL_HOST_ROOT_NAME = 'XingmangAI'`（对齐 NSIS 清理路径与 M0-04） | 保留非 ASCII 用户目录时的 ASCII 回退逻辑，不得留存 `'Orca'` 磁盘目录名 |
+| **macOS CU Bundle ID & 扫码源** | ① `src/main/computer/macos-permissions/macos-computer-use-permissions.ts:21`（`com.stablyai.orca.computer-use`）<br>② `src/main/lark/lark-register-client.ts:15`（`SDK_SOURCE = 'node-sdk/orca'`） | ① 改为 `com.xingmang.ai.manager.computer-use`<br>② 改为 `node-sdk/xingmang-ai`（见 M0-06） | macOS 重签 TCC 身份唯一绑定 |
+| **本地化反向替换脚本修正** | `config/scripts/locale-catalog/locale-brand-mistranslations.mjs` & `src/renderer/src/i18n/locales/{zh,en}.json` | **移除 `Orca: ['虎鲸', '逆戟鲸']` 及其强制回退 `Orca` 规则**；在构建期脚本新增星芒中英品牌词锁定校验（例如将遗留界面里的 “Orca” 品牌文案替换为 “星芒 AI”） | 若不修改该脚本，运行 i18n 工具会把已翻译/改写的中文重新强制改回英文 `Orca` |
+
+### 4.2 `APP_PROTOCOL_SCHEME = 'xingmang'` 深链协议统一表
+
+统一定义唯一协议常量 `APP_PROTOCOL_SCHEME = 'xingmang'`，**Windows（`orca-protocol-registration.ts` `setAsDefaultProtocolClient`）与 macOS `Info.plist` 均只注册 `xingmang://`，彻底停止注册 `orca://`**；将 Orca 原 `deep-link-state.ts` 路由合并入星芒 `origin/v1-orca:electron/external-deep-links.ts` 的单一严格入口（长度 `<= 2048`、禁空白/反斜杠/控制字符、禁 `username`/`password`/`port`/`hash`、永不直接作导航 URL）：
+
+| 原协议 / 星芒既有路由 | 1.0 统一路由 (`xingmang://...`) | 1.0 运行时处置与安全要求 |
+| :--- | :--- | :--- |
+| 星芒 `0.2.27` 支付回跳 | `xingmang://pay`（`?order=<id>`） | **完整保留**：校验 `order` 匹配 `^[A-Za-z0-9_-]{1,128}$`，无其余多余参数 |
+| 星芒 `0.2.27` 邀请码 | `xingmang://invite`（`?code=<code>`） | **完整保留**：校验 `code` 匹配 `^[A-Za-z0-9_-]{1,64}$` |
+| 原 `orca://bot/...`（打开本地 Bot / 会话） | `xingmang://bot/<botId>` | **仅本地匹配转发**：验证 `botId` 与可选参数合法性且仅对当前已登录账户本地 Bot 生效 |
+| 原 `orca://skills/share/...`、`orca://bots/share/...`、`orca://pair?...`、`orca://pairing`、`orca://plugins/...`、`orca://bot/access-request`、`orca://<source>/link` | 废弃或限缩 | **断云直拒（防伪配对与云触发）**：1.0 断云后对涉及云配对（`pair`/`pairing`）、官方市场安装（`plugins`）与上游云分享链接一律**静默拒绝或提示「当前版本不支持该链接类型」**，绝不向 `onorca.dev`/`orca.dev` 发任何探测请求；旧 `orca://` 不再受 OS 接管 |
+
+### 4.3 未登录冻结流（商业化登录前零后台启动与账号隔离）
+
+作为星芒付费客户客户端，**用户未登录星芒账号（`xm` 或 `api` 站）完成有效会话建立前，必须保持全量后端与工作台守护进程处于冻结态**：
+
+1. **启动门控状态机**：
+   - `App Launch` → 加载星芒极简启动与账号态检查 → **未登录态**：仅挂载主窗口星芒登录视图；**禁止拉起 `orcad` / Orca daemon、禁止启动共享 MCP 子进程、禁止初始化飞书/微信遥控通道、禁止挂载画布 AI 请求通道与本地 Automations 定时触发**；
+   - **已登录且站点/Key 校验通过**：按需惰性初始化 Orca 工作台服务、画布存储（绑定当前 `(siteId, userId)`）与本地守护进程；
+   - **退出登录 / 切换站点或账号**：必须先向运行中的 Orca 工作台、MCP、遥控与画布执行优雅停止/强收回收，**确保上一账号的 daemon 上下文与凭据绝不跨越到下一个账号会话**。
+
+### 4.4 与 Orca 6 条安全底线（M0-03）及 I4 的联动靶点索引
+
+配合 M0-03 完成 `AGENTS.md` 登记前，本清单同时锁定以下源码级安全债必须在进入整合区阶段同步消除：
+- 消除 `src/main/automations/dispatch/precheck-runner.ts:167` 的 `shell: true` 及危险 `process.env.COMSPEC` 命令拼接（对齐 I1 / I14）；
+- 对 Orca 原生 `fs:writeFile`、`shell:openUrl`、`app:restartAsAdministrator` 补齐 sender URL 校验、I8 实目录写校验与 `I12` 全等白名单限制；
+- 主窗口、画布 `xingmang-canvas://` 与内嵌终端严格执行三视图隔离及严格 CSP；
+- 更新器仅允许调用星芒 Ed25519 校验链路（完全停用 Orca `src/main/updater/`）。
+
+---
+
+## 5. 双层 CI 门禁 `verify-brand-scrub` 工程设计（源码 + 产物双层）
+
+参照星芒既有门禁（`scripts/verify-package-site.cjs`、`scripts/verify-canvas-external-links.test.cjs`、`scripts/verify-packaged-hardening.cjs`），在仓库根目录建立 `scripts/verify-brand-scrub.cjs` 与对应单测 `scripts/verify-brand-scrub.test.cjs`（由 M0-02 注册入 CI 必跑流水线）。
+
+### 5.1 双层扫描对象
+
+| 扫描层级 | 扫描范围 | 运行阶段 |
+| :--- | :--- | :--- |
+| **层 1：源码与资源层** | `electron/`、`xingmang/`、`vendor/orca/src/`（排除 `*.test.*` 与明确批准的夹具）、`vendor/orca/resources/`、`package.json`、`build/` | 本地 `npm test` 与 PR 代码门槛实时运行 |
+| **层 2：编译与打包产物层** | `out/`、`dist/`、`dist-canvas/`、通过 `@electron/asar` 枚举读取打包产物的 `app.asar` 全量脚本与 HTML/JSON、NSIS 元数据及 macOS `Info.plist` | CI 打包流水线运行（防止编译宏替换漏网或第三依赖透出残留品牌与域名） |
+
+### 5.2 阻断规则清单（4 组硬黑名单）
+
+1. **禁止出网域名黑名单**（大小写不敏感匹配 URL 与字符串字面量）：
+   - `onorca.dev`、`orca.dev`、`stably.ai`、`posthog.com`、`i.posthog.com`
+   - `raw.githubusercontent.com/stablyai/orca`、`github.com/stablyai/orca`（运行时代码与 UI 菜单中禁止）
+   - `huggingface.co`（语音/模型下载路径禁止）
+   - `backend.composio.dev`、`dns.google`、`cdn.agentclientprotocol.com`、`antigravity-cli-auto-updater`
+2. **禁止协议与身份标识黑名单**：
+   - `orca://`（仅允许特定安全自检用例明确声明的“拦截测试用例”）
+   - `com.stablyai.orca`（涵盖 `.computer-use`、`.serve` 等子标识）
+   - `node-sdk/orca`、`StarNagService`、`star-nag:`
+3. **禁止危险环境变量与绕过开关（生产生效代码）**：
+   - 任何在非测试路径重新放开 `ORCA_CLOUD_API_URL`、`ORCA_CONNECTOR_URL`、`ORCA_PUSH_GATEWAY_URL`、`ORCA_ARTIFACTS_API_URL` 指向非空远端的生产分支。
+4. **用户可见界面文案回流扫描**：
+   - 扫描 `zh.json`、`en.json`、Electron 菜单/弹窗/托盘字符串、`index.html` `<title>`、`Info.plist` `CFBundleName` / `CFBundleDisplayName` / `CFBundleURLSchemes`，严禁向用户露出 `Orca` / `Stably`（作为星芒产品自身名称或品牌描述）。
+
+### 5.3 严格可控的法务与内部兼容白名单机制
+
+白名单配置必须在门禁脚本内**集中以带逐条原因的字符串字面量数组声明**（参考 `verify-canvas-external-links.test.cjs` 的结构锁定，新增条目须 CODEOWNERS 审阅）：
+
+| 白名单类别 | 允许范围与理由 | 禁止滥用红线 |
+| :--- | :--- | :--- |
+| **MIT 法务合规公告** | `vendor/orca/LICENSE`、`LICENSE*`、`NOTICE`、`THIRD-PARTY-NOTICES.txt` 以及关于页「开源软件声明 / Third-Party Notices」静态文本中保留上游 MIT 原作者/版权声明 | 不得把普通界面按钮、欢迎语、官网跳转放入 `NOTICE` 目录伪装过关 |
+| **内部只读兼容符号白名单**（带到期/目的标签） | 因兼容历史升级或目录迁移不得不保留的极少量内部代码路径（如 `vendor/orca` 目录名本身、迁移旧路径读检查等），每条必须列明**精确文件 + 精确符号 + 不对外展示原因** | 任何用户可见文案、域名 URL、`orca://` 注册均**不可**加入内部白名单 |
+
+---
+
+## 6. DoD 验收清单、门禁自测矩阵与实机零外连检查
+
+### 6.1 工程交付验收（Definition of Done）
+
+1. [ ] G-KEEP-01/02/03 三处禁删模块完整存活，本地 Automations、本地多 Profile、Codex/OpenCode 读取器全功能通过构建与单测；`browser-*` Chrome 敏感读取分支已彻底摘除。
+2. [ ] 总开关 `profile-cloud-auth-config.ts` 返回 `{ configured: false }` 且 3 个独立 Origin（`connector.orca.dev` / `push.onorca.dev` / `share.onorca.dev`）及 N-01~N-10 全部完成断云与前置剥离（Computer Use 权限检测 & Git AI Commit 选择器提前迁出无丢失）。
+3. [ ] 身份锚点、非 Orca 本地路径、`com.xingmang.ai.manager.computer-use` 与 `xingmang://` 单协议统一完毕；`locale-brand-mistranslations.mjs` 不再反向改写品牌词。
+4. [ ] 未登录星芒账号前启动状态机验证：Orca daemon / MCP / 遥控进程数量为 `0`。
+5. [ ] 双层 `verify-brand-scrub.cjs` 及正反单测落地并在 CI 与本地打包阶段均 0 失败。
+
+### 6.2 `verify-brand-scrub` 与去品牌正反验证矩阵（供 M0-10 直接吸收）
+
+| 用例 ID | 类型 | 测试构造 / 验证操作 | 预期结果 |
+| :--- | :---: | :--- | :--- |
+| `M07-T01` | 正例 | 对完整改造后的源码树与打包 `app.asar` 运行 `node scripts/verify-brand-scrub.cjs` | **通过（退出码 0）**：MIT `LICENSE`/`THIRD-PARTY-NOTICES` 正常放行，无任何黑名单命中 |
+| `M07-T02` | 反例 | 在 `vendor/orca/src/main/` 或编译后的 `app.asar` 中临时注入 `'https://share.onorca.dev'` 或 `'https://connector.orca.dev'` | **红灯阻断（退出码非 0）**，精确报错到文件路径与命中串 |
+| `M07-T03` | 反例 | 在 `zh.json` / `en.json` 或 `index.html` 注入 `"Welcome to Orca"` 或 `orca://session` | **红灯阻断**，拦截 UI 品牌回流与旧协议残留 |
+| `M07-T04` | 正例 | 冷启动客户端停留在登录页 60 秒，抓取系统网络请求并检查进程树 | 0 次访问 `onorca.dev` / `orca.dev` / `posthog` / `github` / `huggingface` / `composio` / `dns.google`；`orcad` / MCP 子进程数量为 **`0`** |
+| `M07-T05` | 正例 | 先删除 `feature-wall`，验证从设置/工作台触发 Computer Use 权限检测与 Git AI Commit 选择器 | 两项迁出功能 100% 正常工作，无缺失模块报错 |
+| `M07-T06` | 正例/反例 | 系统调起 `xingmang://pay?order=123` 与 `orca://pair?code=abc` | `xingmang://pay` 正常入信箱；`orca://pair` 不被星芒协议端注册接管且解析器拒发任何网络请求 |
+
+---
+
+## 7. 未决事项与跨契约协调
+
+| 编号 | 未决项 | 协同方 | 收口安排 |
+| :--- | :--- | :---: | :--- |
+| **O-07-01** | `scrcpy-server` 1.0 是选择内置进打包体积还是迁移至星芒 COS/R2 私有镜像按需下载 | **M / yoyo** | 若 M1 评估需控制安装包增量则切星芒校验镜像源，保留严禁直连 GitHub 规则不变 |
+| **O-07-02** | Orca 侧高危系统 IPC 通道与 `precheck-runner.ts:167`（`shell: true`）在 `AGENTS.md` 中的最终例外清单文本 | **W (M0-03)** | 由 M0-03 统一完成 `AGENTS.md` I4/6 底线登记草案并与本清单互相索引 |
+| **O-07-03** | 本地 Automations / 定时任务若涉及旧深链或外部工具唤醒时的精确本地迁移映射表 | **C (M0-02) / M (M0-10)** | 实施迁移阶段结合 M0-02 目录收口确定本地测试矩阵 |
