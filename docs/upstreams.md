@@ -27,8 +27,8 @@
 | 路径 | 上游基线状态 | 变更类型 | 负责人 | 说明与安全约束 |
 | :--- | :--- | :---: | :---: | :--- |
 | `vendor/infinite-canvas/package.json` | `@8f53e360` | 修改（+1/-0 行） | G | 在 `scripts` 末尾增加 `"build:xm": "node scripts/build-xm-ui.mjs"`，其余依赖与版本号零改动 |
-| `vendor/infinite-canvas/scripts/build-xm-ui.mjs` | 新增 | 新增（~110 行） | G | 独立构建 `apps/cli/ui` 纯渲染产物至 `dist-xm-ui/`，并强制断言产物 0 `new Function`、`runScript`、`@infinite-canvas/server`、`@infinite-canvas/web` 或 `heic-to` 残留，生成 `xm-ui-manifest.json` |
-| `vendor/infinite-canvas/scripts/xm-ui.vite.config.ts` | 新增 | 新增（~50 行） | G | `build:xm` 专用 Vite 配置包装器，通过 `enforce: 'pre'` 插件把动态脚本入口重定向至安全桩模块，零改动上游 `vite.config.ts` |
+| `vendor/infinite-canvas/scripts/build-xm-ui.mjs` | 新增 | 新增 | G | 独立构建 `apps/cli/ui` 纯渲染产物，参数固定输出至 `dist-xm-ui/`（构建前拒止 `--outDir` 等未知参数），先写临时目录并执行 JS TS-AST 与非 JS 产物（HTML 内联脚本、SVG、CSS、扩展/无后缀文本）安全扫描，通过后原子替换，任一步失败同步清除临时目录与 `dist-xm-ui/` |
+| `vendor/infinite-canvas/scripts/xm-ui.vite.config.ts` | 新增 | 新增 | G | `build:xm` 专用 Vite 配置包装器：在零改动上游源码的前提下，通过 `enforce: 'pre'` 插件重定向动态脚本入口至安全桩模块，并将 `plugins/runtime.ts`（外源插件动态 `import()`）与 `react-router`（`loadRouteModule` 等路由动态 `import()`）替换为显式拒绝并在 `buildEnd` 严格断言替换计数 |
 | `vendor/infinite-canvas/scripts/xm-model-script-stub.ts` | 新增 | 新增（~75 行） | G | 动态脚本隔离桩模块：保留 `buildModelApiUrl` 与 `normalizePluginImages` 纯函数，调用 `runScript` 直接拒止并彻底剔除 `new Function` 与运行时脚本执行链 |
 
 ---

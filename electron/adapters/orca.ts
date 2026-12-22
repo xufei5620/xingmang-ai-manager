@@ -133,6 +133,16 @@ export function createOrcaWorkbenchAdapter(options: OrcaWorkbenchAdapterOptions)
     }
   }
 
+  async function disposeRejectedHandle(target: OrcaWorkbenchHandle, mismatchReason: string): Promise<never> {
+    try {
+      await disposeHandleWithRetention(target)
+    } catch (cleanupError) {
+      const cleanupReason = cleanupError instanceof Error ? cleanupError.message : String(cleanupError)
+      throw new Error(`${mismatchReason}（回收失败：${cleanupReason}）`)
+    }
+    throw new Error(mismatchReason)
+  }
+
   async function disposeActive(): Promise<void> {
     const target = pendingCleanupHandle ?? activeHandle
     activeHandle = null
@@ -183,12 +193,14 @@ export function createOrcaWorkbenchAdapter(options: OrcaWorkbenchAdapterOptions)
         throw new Error('工作台子包 mount 返回的句柄缺少 dispose() 方法')
       }
       if (handle.contractVersion !== ORCA_WORKBENCH_CONTRACT_VERSION) {
-        await disposeHandleWithRetention(handle)
-        throw new Error(`工作台子包契约版本不匹配：期望 ${ORCA_WORKBENCH_CONTRACT_VERSION}，实际 ${String(handle.contractVersion)}`)
+        await disposeRejectedHandle(
+          handle,
+          `工作台子包契约版本不匹配：期望 ${ORCA_WORKBENCH_CONTRACT_VERSION}，实际 ${String(handle.contractVersion)}`,
+        )
       }
       if (!isLeaseShape(handle.lease) || !sameLease(handle.lease, requestedLease)) {
-        await disposeHandleWithRetention(handle)
-        throw new Error(
+        await disposeRejectedHandle(
+          handle,
           `工作台子包返回的租约与请求不一致：期望 ${formatLease(requestedLease)}，实际 ${formatLease(handle.lease)}`,
         )
       }
@@ -199,7 +211,9 @@ export function createOrcaWorkbenchAdapter(options: OrcaWorkbenchAdapterOptions)
       const reason = error instanceof Error ? error.message : String(error)
       activeHandle = null
       activeLease = null
-      await Promise.resolve(options.onRollback?.(cloneLease(requestedLease), reason)).catch(() => undefined)
+      await Promise.resolve()
+        .then(() => options.onRollback?.(cloneLease(requestedLease), reason))
+        .catch(() => undefined)
       return { status: 'failed', bundlePath, reason }
     }
   }

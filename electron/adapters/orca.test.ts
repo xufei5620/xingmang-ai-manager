@@ -377,4 +377,150 @@ describe('createOrcaWorkbenchAdapter', () => {
     await adapter.dispose()
     expect(activeInstances).toBe(0)
   })
+
+  it('preserves mismatch reason when rejected handle cleanup fails and blocks remount until cleanup succeeds', async () => {
+    let activeInstances = 0
+    let remainingCleanupFailures = 2
+    const mountCalls: number[] = []
+    const rollbackReasons: string[] = []
+
+    const adapter = createOrcaWorkbenchAdapter({
+      appRoot: '/app-root',
+      exists: () => true,
+      onRollback: (_lease, reason) => {
+        rollbackReasons.push(reason)
+      },
+      loadBundle: () => ({
+        mount: async (ctx) => {
+          const rev = ctx.lease.sessionRevision
+          mountCalls.push(rev)
+          activeInstances += 1
+          return {
+            contractVersion: (rev === 1
+              ? ORCA_WORKBENCH_CONTRACT_VERSION + 1
+              : ORCA_WORKBENCH_CONTRACT_VERSION) as typeof ORCA_WORKBENCH_CONTRACT_VERSION,
+            lease: ctx.lease,
+            dispose: async () => {
+              if (remainingCleanupFailures > 0) {
+                remainingCleanupFailures -= 1
+                throw new Error(`rejected-dispose-${remainingCleanupFailures}`)
+              }
+              activeInstances -= 1
+            },
+          }
+        },
+      }),
+    })
+
+    const mismatchFailed = await adapter.mount(leaseXm1, baseContext)
+    expect(mismatchFailed.status).toBe('failed')
+    if (mismatchFailed.status === 'failed') {
+      expect(mismatchFailed.reason).toContain('契约版本不匹配')
+      expect(mismatchFailed.reason).toContain('回收失败：rejected-dispose-1')
+      expect(rollbackReasons).toEqual([mismatchFailed.reason])
+    }
+    expect(mountCalls).toEqual([1])
+    expect(activeInstances).toBe(1)
+
+    const blockedRemount = await adapter.mount(leaseXm2, baseContext)
+    expect(blockedRemount.status).toBe('failed')
+    expect(mountCalls).toEqual([1])
+    expect(activeInstances).toBe(1)
+
+    await adapter.dispose()
+    expect(activeInstances).toBe(0)
+    expect(adapter.currentLease()).toBeNull()
+
+    const cleanMounted = await adapter.mount(leaseXm2, baseContext)
+    expect(cleanMounted.status).toBe('ok')
+    expect(mountCalls).toEqual([1, 2])
+    expect(activeInstances).toBe(1)
+
+    await adapter.dispose()
+    expect(activeInstances).toBe(0)
+  })
+
+  it('catches synchronous onRollback throw, preserves original mount failure reason, and keeps queue usable', async () => {
+    let activeInstances = 0
+
+    const adapter = createOrcaWorkbenchAdapter({
+      appRoot: '/app-root',
+      exists: () => true,
+      onRollback: () => {
+        throw new Error('sync-rollback-boom')
+      },
+      loadBundle: () => ({
+        mount: async (ctx) => {
+          if (ctx.lease.sessionRevision === 1) {
+            throw new Error('original-mount-error-sync-rollback')
+          }
+          activeInstances += 1
+          return {
+            contractVersion: ORCA_WORKBENCH_CONTRACT_VERSION,
+            lease: ctx.lease,
+            dispose: async () => {
+              activeInstances -= 1
+            },
+          }
+        },
+      }),
+    })
+
+    const failed = await adapter.mount(leaseXm1, baseContext)
+    expect(failed.status).toBe('failed')
+    if (failed.status === 'failed') {
+      expect(failed.reason).toBe('original-mount-error-sync-rollback')
+    }
+    expect(adapter.currentLease()).toBeNull()
+
+    const recovered = await adapter.mount(leaseXm2, baseContext)
+    expect(recovered.status).toBe('ok')
+    expect(adapter.currentLease()).toEqual(leaseXm2)
+    expect(activeInstances).toBe(1)
+
+    await adapter.dispose()
+    expect(activeInstances).toBe(0)
+  })
+
+  it('catches asynchronous onRollback rejection, preserves original mount failure reason, and keeps queue usable', async () => {
+    let activeInstances = 0
+
+    const adapter = createOrcaWorkbenchAdapter({
+      appRoot: '/app-root',
+      exists: () => true,
+      onRollback: async () => {
+        throw new Error('async-rollback-boom')
+      },
+      loadBundle: () => ({
+        mount: async (ctx) => {
+          if (ctx.lease.sessionRevision === 1) {
+            throw new Error('original-mount-error-async-rollback')
+          }
+          activeInstances += 1
+          return {
+            contractVersion: ORCA_WORKBENCH_CONTRACT_VERSION,
+            lease: ctx.lease,
+            dispose: async () => {
+              activeInstances -= 1
+            },
+          }
+        },
+      }),
+    })
+
+    const failed = await adapter.mount(leaseXm1, baseContext)
+    expect(failed.status).toBe('failed')
+    if (failed.status === 'failed') {
+      expect(failed.reason).toBe('original-mount-error-async-rollback')
+    }
+    expect(adapter.currentLease()).toBeNull()
+
+    const recovered = await adapter.mount(leaseXm2, baseContext)
+    expect(recovered.status).toBe('ok')
+    expect(adapter.currentLease()).toEqual(leaseXm2)
+    expect(activeInstances).toBe(1)
+
+    await adapter.dispose()
+    expect(activeInstances).toBe(0)
+  })
 })
