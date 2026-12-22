@@ -54,6 +54,7 @@ function setup(
     requestTimeoutMs?: number
     maximumPollOutageMs?: number
     onRequestStarted?: () => (() => void) | undefined
+    captureVideoRoute?: (userId?: number) => () => void
     finishDispatchedAfterStop?: boolean
     onFinishedAfterStop?: (outcome: AiVideoAfterStopOutcome) => void
   } = {},
@@ -128,12 +129,26 @@ function setup(
       baseUrl: 'https://xm.solov.cc', credentials, tasks: options.tasks ?? tasks, assets, fetchImpl,
       pollIntervalMs: 1, maximumPollIntervalMs: 2, maximumWaitMs: 2_000,
       dnsLookup: options.dnsLookup ?? publicDnsLookup,
+      captureVideoRoute: options.captureVideoRoute,
       ...(options.requestTimeoutMs ? { requestTimeoutMs: options.requestTimeoutMs } : {}),
       ...(options.maximumPollOutageMs ? { maximumPollOutageMs: options.maximumPollOutageMs } : {}),
       ...(options.onRequestStarted ? { onRequestStarted: options.onRequestStarted } : {}),
       ...(options.finishDispatchedAfterStop ? { finishDispatchedAfterStop: true } : {}),
       ...(options.onFinishedAfterStop ? { onFinishedAfterStop: options.onFinishedAfterStop } : {}),
     }),
+  }
+}
+
+function videoRoute() {
+  let revision = 0
+  return {
+    change() { revision++ },
+    captureVideoRoute() {
+      const queued = revision
+      return () => {
+        if (queued !== revision) throw new Error('视频会话已变化')
+      }
+    },
   }
 }
 
@@ -407,6 +422,7 @@ describe('createAiVideoService', () => {
       response: (signed: boolean) => Response,
       descriptor: Record<string, unknown> = {},
       beforeWrite?: () => Promise<void>,
+      captureVideoRoute?: () => () => void,
     ) {
       const outputRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-streamed-download-'))
       roots.push(outputRoot)
@@ -417,7 +433,7 @@ describe('createAiVideoService', () => {
         if (url === signedUrl || url.endsWith('/content')) return response(url === signedUrl)
         return jsonResponse({ id: 'video_stream', status: 'completed', ...descriptor })
       }) as unknown as typeof fetch
-      const fixture = setup(fetchImpl)
+      const fixture = setup(fetchImpl, { captureVideoRoute })
       const writes: number[] = []
       const beginMp4 = vi.fn(async (userId: number, metadata: { taskId: string }) => {
         const session = await store.beginComposedWrite(userId)
@@ -435,6 +451,17 @@ describe('createAiVideoService', () => {
       const files = () => fs.readdirSync(outputRoot, { recursive: true, encoding: 'utf8' }).filter((file) => /\.(tmp|mp4)$/.test(file))
       return { ...fixture, store, fetchImpl, writes, beginMp4, files }
     }
+
+    it('aborts the temporary file before a second chunk or a publish after takeover', async () => {
+      const route = videoRoute()
+      const bytes = Buffer.concat([Buffer.from([0, 0, 0, 24]), Buffer.from('ftypisom'), Buffer.alloc(4 * 1024 * 1024)])
+      const fixture = streamingSetup(() => new Response(bytes), {}, async () => route.change(), route.captureVideoRoute)
+      await expect(fixture.service.generate(41, request)).rejects.toThrow('视频会话已变化')
+      await fixture.service.whenIdle()
+      expect(fixture.writes).toEqual([4 * 1024 * 1024])
+      expect(fixture.files()).toEqual([])
+      expect(fixture.tasks.finish).not.toHaveBeenCalled()
+    })
 
     it('restarts a bad signed transfer with a fresh file, hashes each chunk and splits large chunks', async () => {
       const bytes = Buffer.concat([Buffer.from([0, 0, 0, 24]), Buffer.from('ftypisom'), Buffer.alloc(4 * 1024 * 1024 + 128)])
@@ -1593,6 +1620,94 @@ describe('createAiVideoService', () => {
       requestId: `request-${index}`, createdAt: '2026-08-14T00:00:00.000Z',
     }))
   }
+
+  describe('queue ownership changes', () => {
+    const input = { requestId: 'route', group: 'grok', model: 'grok-imagine-video', prompt: '海浪', seconds: '5' }
+    const [task] = recoveryTasks(1)
+
+    it.each(['login', 'request', 'manual'])('does not recapture an account after the %s listing', async (entry) => {
+      const route = videoRoute()
+      const fetchImpl = vi.fn(async () => jsonResponse({ id: task.taskId, status: 'failed' }))
+      const { service, tasks, credentials } = setup(fetchImpl, route)
+      tasks.list.mockImplementationOnce(async () => {
+        route.change()
+        return [task]
+      })
+      const result = entry === 'login' ? service.resumeUser(7) : entry === 'request'
+        ? service.resumeRequest(41, 7, task.requestId) : service.resumeVideoTask(41, 7, task.taskId)
+      await expect(result).rejects.toThrow('视频会话已变化')
+      expect(credentials.resolveCredential).not.toHaveBeenCalled()
+      expect(fetchImpl).not.toHaveBeenCalled()
+    })
+
+    it('keeps a task when takeover precedes the terminal poll reply', async () => {
+      const route = videoRoute()
+      const { service, tasks } = setup(async () => {
+        route.change()
+        return jsonResponse({ id: task.taskId, status: 'cancelled' })
+      }, { ...route, pending: [task] })
+      await expect(service.resumeVideoTask(41, 7, task.taskId)).rejects.toThrow('视频会话已变化')
+      expect(tasks.remove).not.toHaveBeenCalled()
+    })
+
+    it('does not publish a downloaded clip if the account changes at the saving stage', async () => {
+      const route = videoRoute()
+      const { service, assets, tasks } = setup(async (url) => String(url).endsWith('/content')
+        ? mp4Response() : jsonResponse({ id: task.taskId, status: 'completed' }), { ...route, pending: [task] })
+      await expect(service.resumeRequest(41, 7, task.requestId, {
+        onStage(stage) { if (stage === 'saving') route.change() },
+      })).rejects.toThrow('视频会话已变化')
+      expect(assets.storeMp4).not.toHaveBeenCalled()
+      expect(tasks.finish).not.toHaveBeenCalled()
+    })
+
+    it('does not update the old task table if takeover occurs while the writer is publishing', async () => {
+      const route = videoRoute()
+      const { service, assets, tasks } = setup(async (url) => String(url).endsWith('/content')
+        ? mp4Response() : jsonResponse({ id: task.taskId, status: 'completed' }), { ...route, pending: [task] })
+      const store = assets.storeMp4.getMockImplementation()!
+      assets.storeMp4.mockImplementationOnce(async (...args) => {
+        const asset = await store(...args)
+        route.change()
+        return asset
+      })
+      await expect(service.resumeUser(7)).resolves.toEqual([])
+      expect(assets.storeMp4).toHaveBeenCalledOnce()
+      expect(tasks.finish).not.toHaveBeenCalled()
+    })
+
+    it.each([200, 400])('leaves the pre-dispatch marker intact after an obsolete POST reply (%i)', async (status) => {
+      const route = videoRoute()
+      const fetchImpl = vi.fn(async () => {
+        route.change()
+        return jsonResponse({ id: task.taskId, status: 'failed' }, status)
+      })
+      const { service, tasks } = setup(fetchImpl, route)
+      await expect(service.generate(41, input)).rejects.toThrow('视频会话已变化')
+      expect(fetchImpl).toHaveBeenCalledOnce()
+      expect(tasks.commitReservation).not.toHaveBeenCalled()
+      expect(tasks.clearUnconfirmed).not.toHaveBeenCalled()
+      expect(tasks.releaseReservation).toHaveBeenCalledOnce()
+      expect(await tasks.findUnconfirmed(7, input.requestId)).toBeTruthy()
+    })
+
+    it('does not restart a stopped wait or retry persistence under a new session for the same user', async () => {
+      const route = videoRoute()
+      const fetchImpl = stoppableClip(task.taskId)
+      const { service, assets, tasks } = setup(fetchImpl, { ...route, finishDispatchedAfterStop: true })
+      tasks.commitReservation.mockRejectedValueOnce(new Error('占用'))
+      const pending = service.generate(41, input)
+      await vi.waitFor(() => expect(fetchImpl).toHaveBeenCalledTimes(2))
+      service.cancel(41, input.requestId)
+      route.change()
+      await expect(pending).rejects.toThrow()
+      await service.whenIdle()
+      expect(tasks.commitReservation).toHaveBeenCalledOnce()
+      expect(fetchImpl).toHaveBeenCalledTimes(2)
+      expect(assets.storeMp4).not.toHaveBeenCalled()
+      expect(tasks.finish).not.toHaveBeenCalled()
+    })
+  })
 
   it('limits recovery to two concurrent transfers and returns successful tasks in their original order', async () => {
     const pending = recoveryTasks(5)

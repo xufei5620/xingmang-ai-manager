@@ -1,0 +1,430 @@
+import { createHash, randomUUID } from 'node:crypto'
+import fs from 'node:fs'
+import path from 'node:path'
+import { readDirectoryEntriesSync } from './bounded-directory'
+import { readBoundedFile, readBoundedFileDigest, readBoundedFileSync } from './bounded-file'
+import { assertNoReparseComponents, renameWithTransientRetrySync } from './safe-local-data'
+import { isRecoveryUuid, parseRecoveryRecord, parseRecoveryState, parseStrictJson } from './recovery-inbox-v1'
+
+const label = '找回文件'
+const jsonLimit = 64 * 1024
+const imageLimit = 64 * 1024 * 1024
+const videoLimit = 512 * 1024 * 1024
+const windows = process.platform === 'win32'
+const windowsDeviceName = /^(?:con|conin\$|conout\$|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³]) *(?:\.|$)/i
+
+function changed(): never {
+  throw new Error('找回文件或所在目录已变化，请核对。')
+}
+
+function sameIdentity(left: fs.BigIntStats, right: fs.BigIntStats): boolean {
+  return left.dev === right.dev && left.ino === right.ino
+}
+
+function assertSnapshot(actual: fs.BigIntStats | null, expected: fs.BigIntStats): void {
+  if (!actual || !sameIdentity(actual, expected) || actual.size !== expected.size
+    || actual.nlink !== 1n || expected.nlink !== 1n || actual.mtimeNs !== expected.mtimeNs
+    || actual.ctimeNs !== expected.ctimeNs || !actual.isFile()) changed()
+}
+
+function localPathParts(file: string): { root: string; segments: string[] } {
+  const raw = windows ? file.replaceAll('/', '\\') : file
+  const root = path.parse(raw).root
+  const segments = raw === root ? [] : raw.slice(root.length).split(path.sep)
+  if (!path.isAbsolute(raw) || (windows ? !/^[a-z]:\\$/i.test(root) : root !== '/')
+    || segments.some((name) => !name || name === '.' || name === '..' || /[:\\\x00-\x1f]/.test(name)
+      || (windows && (/[. ]$|[<>"|?*]/.test(name) || windowsDeviceName.test(name))))) {
+    throw new Error('找回文件必须使用本地绝对路径。')
+  }
+  return { root, segments }
+}
+
+// Walk the *original* components before any helper that resolves a relocated
+// home. A non-directory ancestor is an error even on Windows where a lookup
+// below a regular file can report ENOENT. An offline volume is not an empty one.
+function inspectPath(file: string, parent?: fs.BigIntStats): fs.BigIntStats | null {
+  const { root, segments } = localPathParts(file)
+  let current = root
+  let stats = fs.lstatSync(root, { bigint: true })
+  for (let index = 0; ; index += 1) {
+    if (stats.isSymbolicLink()) throw new Error('找回路径不能经过符号链接或目录联接。')
+    const native = fs.realpathSync.native(current)
+    if (windows ? native.toLowerCase() !== current.toLowerCase() : native !== current) changed()
+    if (index === segments.length) {
+      if (!stats.isDirectory() && (!stats.isFile() || stats.nlink !== 1n)) throw new Error('找回文件必须是单链接普通文件。')
+      return stats
+    }
+    if (!stats.isDirectory()) throw new Error('找回文件的上级必须是普通目录。')
+    if (parent && index === segments.length - 1 && !sameIdentity(stats, parent)) changed()
+    current = path.join(current, segments[index])
+    const child = fs.lstatSync(current, { bigint: true, throwIfNoEntry: false })
+    if (!child) return null
+    stats = child
+  }
+}
+
+export function assertRecoveryPath(file: string): void {
+  inspectPath(file)
+  assertNoReparseComponents(file, label)
+}
+
+function directoryAt(dir: string, expected?: fs.BigIntStats): fs.BigIntStats {
+  const stats = inspectPath(dir)
+  if (!stats?.isDirectory() || (expected && !sameIdentity(stats, expected))) changed()
+  return stats
+}
+
+export function recoveryDirectoryExists(dir: string): boolean {
+  const stats = inspectPath(dir)
+  if (stats && !stats.isDirectory()) throw new Error('找回路径必须是普通目录。')
+  return stats !== null
+}
+
+// File data is always fsynced. Node cannot open a Windows directory for
+// fsync. On POSIX persist the directory entries as well, including new parents.
+function syncDirectory(dir: string, expected: fs.BigIntStats): void {
+  directoryAt(dir, expected)
+  if (windows) return
+  const fd = fs.openSync(dir, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW)
+  try {
+    if (!sameIdentity(fs.fstatSync(fd, { bigint: true }), expected)) changed()
+    fs.fsyncSync(fd)
+  } finally {
+    fs.closeSync(fd)
+  }
+}
+
+export function ensureRecoveryDirectory(dir: string): void {
+  if (recoveryDirectoryExists(dir)) return
+  const parent = path.dirname(dir)
+  ensureRecoveryDirectory(parent)
+  const before = directoryAt(parent)
+  try {
+    fs.mkdirSync(dir, { mode: 0o700 })
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+  }
+  if (directoryAt(dir).dev !== before.dev) changed()
+  syncDirectory(parent, before)
+}
+
+async function readChecked<T>(file: string, maxBytes: number, read: () => Promise<T>): Promise<T | null> {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0) throw new Error('找回文件读取上限无效。')
+  const before = inspectPath(file)
+  if (!before) return null
+  if (!before.isFile()) throw new Error('找回文件必须是单链接普通文件。')
+  const result = await read()
+  assertSnapshot(inspectPath(file), before)
+  return result
+}
+
+export function readRecoveryFile(file: string, maxBytes: number): Promise<Buffer | null> {
+  return readChecked(file, maxBytes, () => readBoundedFile(file, maxBytes, label))
+}
+
+export function hashRecoveryFile(file: string, maxBytes: number): Promise<{ bytes: number; sha256: string; prefix: Buffer } | null> {
+  return readChecked(file, maxBytes, async () => {
+    const digest = await readBoundedFileDigest(file, maxBytes, label, 16)
+    return { bytes: digest.size, sha256: digest.sha256, prefix: digest.head }
+  })
+}
+
+// Node has no portable rename-without-replacement. link is the exclusive
+// commit, never fall back to overwriting rename or copying into a visible name.
+// Do not yield, open or read either name between link and unlink. If the
+// process dies in that window both names stay quarantined by the single-link
+// check. The caller retains the prepared receipt for manual reconciliation.
+function publishExclusive(source: string, target: string, parent: fs.BigIntStats, sourceStats: fs.BigIntStats): void {
+  const dir = path.dirname(target)
+  directoryAt(dir, parent)
+  if (inspectPath(target)) throw new Error('找回目标已存在，请核对。')
+  assertSnapshot(inspectPath(source), sourceStats)
+  fs.linkSync(source, target)
+  // Persist the new directory entry before dropping the old one.
+  syncDirectory(dir, parent)
+  for (const name of [target, source]) {
+    const linked = fs.lstatSync(name, { bigint: true })
+    if (!linked.isFile() || linked.nlink !== 2n || !sameIdentity(linked, sourceStats)
+      || linked.size !== sourceStats.size || linked.mtimeNs !== sourceStats.mtimeNs) changed()
+  }
+  fs.unlinkSync(source)
+  syncDirectory(dir, parent)
+  const result = inspectPath(target)
+  if (!result?.isFile() || !sameIdentity(result, sourceStats) || result.size !== sourceStats.size
+    || result.mtimeNs !== sourceStats.mtimeNs) changed()
+}
+
+interface JsonSnapshot {
+  stats: fs.BigIntStats
+  bytes: Buffer
+}
+
+function readJsonSnapshot(file: string): JsonSnapshot | null {
+  const stats = inspectPath(file)
+  if (!stats) return null
+  const bytes = readBoundedFileSync(file, jsonLimit, label)
+  assertSnapshot(inspectPath(file), stats)
+  return { stats, bytes }
+}
+
+function assertUnchanged(file: string, expected: JsonSnapshot | null): void {
+  const actual = readJsonSnapshot(file)
+  if (!expected && !actual) return
+  if (!expected || !actual || !actual.bytes.equals(expected.bytes)) changed()
+  assertSnapshot(actual.stats, expected.stats)
+}
+
+// Rotation is permitted only over this record's preceding revision. If a
+// previous commit stopped after backing up, reuse its exact copy unchanged.
+function assertPreviousBackup(current: Buffer, backup: Buffer): void {
+  const value = parseStrictJson(current, jsonLimit)
+  if (typeof value !== 'object' || !value || !('siteId' in value) || !('userId' in value)
+    || (value.siteId !== 'solov' && value.siteId !== 'solov-api') || typeof value.userId !== 'string') changed()
+  const owner = { siteId: value.siteId, userId: value.userId } as const
+  const deliveryId = 'deliveryId' in value ? value.deliveryId : undefined
+  const parse = (bytes: Buffer) => typeof deliveryId === 'string'
+    ? parseRecoveryRecord(bytes, owner, deliveryId)
+    : parseRecoveryState(bytes, owner)
+  const older = parse(backup)
+  const newer = parse(current)
+  if (older.revision + 1 !== newer.revision) changed()
+  if ('source' in older && 'source' in newer && (older.source !== newer.source || older.imageSha256 !== newer.imageSha256
+    || older.projectId !== newer.projectId || (older.taskId !== null && older.taskId !== newer.taskId)
+    || (older.requestId !== null && older.requestId !== newer.requestId))) changed()
+}
+
+function installJson(
+  file: string,
+  parent: fs.BigIntStats,
+  bytes: Buffer,
+  previous: JsonSnapshot | null,
+  assertCurrent: () => void,
+): JsonSnapshot {
+  const dir = path.dirname(file)
+  const tmp = path.join(dir, '.' + path.basename(file) + '.' + randomUUID() + '.tmp')
+  directoryAt(dir, parent)
+  const fd = fs.openSync(tmp, 'wx', 0o600)
+  let owned: fs.BigIntStats | undefined
+  let committed = false
+  try {
+    try {
+      owned = fs.fstatSync(fd, { bigint: true })
+      assertSnapshot(inspectPath(tmp), owned)
+      fs.writeFileSync(fd, bytes)
+      fs.fsyncSync(fd)
+    } finally {
+      fs.closeSync(fd)
+    }
+    const staged = readJsonSnapshot(tmp)
+    if (!staged || !sameIdentity(staged.stats, owned) || !staged.bytes.equals(bytes)) changed()
+    const verify = () => {
+      assertCurrent()
+      directoryAt(dir, parent)
+      assertUnchanged(tmp, staged)
+      assertUnchanged(file, previous)
+    }
+    if (previous) {
+      renameWithTransientRetrySync(tmp, file, verify)
+      committed = true
+      syncDirectory(dir, parent)
+    } else {
+      verify()
+      publishExclusive(tmp, file, parent, staged.stats)
+      committed = true
+    }
+    const saved = readJsonSnapshot(file)
+    if (!saved || !sameIdentity(saved.stats, staged.stats) || !saved.bytes.equals(bytes)) changed()
+    return saved
+  } finally {
+    if (!committed && owned) {
+      try {
+        directoryAt(dir, parent)
+        const leftover = inspectPath(tmp)
+        if (leftover && sameIdentity(leftover, owned)) fs.unlinkSync(tmp)
+      } catch { /* Preserve unexpected files, including interrupted two-link publications. */ }
+    }
+  }
+}
+
+// Receipts are bounded to 64 KiB. Keep the final byte comparison, lock/session
+// checks and rename synchronous so an account change cannot interleave.
+export async function writeRecoveryJson(
+  file: string, expected: Buffer | null, value: unknown, assertCurrent: () => void,
+): Promise<void> {
+  const bytes = Buffer.from(JSON.stringify(value))
+  if (bytes.length > jsonLimit) throw new Error('找回记录超过大小上限。')
+  assertCurrent()
+  const dir = path.dirname(file)
+  const parent = directoryAt(dir)
+  const current = readJsonSnapshot(file)
+  if (expected === null ? current !== null : !current?.bytes.equals(expected)) changed()
+  const backupFile = path.join(dir, '.' + path.basename(file) + '.bak')
+  let backup = readJsonSnapshot(backupFile)
+  if (!current && backup) changed()
+  if (current && !backup?.bytes.equals(current.bytes)) {
+    if (backup) assertPreviousBackup(current.bytes, backup.bytes)
+    backup = installJson(backupFile, parent, current.bytes, backup, () => {
+      assertCurrent()
+      assertUnchanged(file, current)
+    })
+  }
+  installJson(file, parent, bytes, current, () => {
+    assertCurrent()
+    assertUnchanged(backupFile, backup)
+  })
+}
+
+type WriteChunk = (chunk: Buffer) => Promise<void>
+
+// The transport must await each write. Never queue the whole video, certify
+// a stream whose producer swallowed a write error, or close a busy handle.
+async function receiveSequentially(receive: (write: WriteChunk) => Promise<unknown>, append: WriteChunk): Promise<void> {
+  let pending: Promise<void> | undefined
+  let failed = false
+  let closed = false
+  try {
+    await receive((chunk) => {
+      if (pending || failed || closed) {
+        failed = true
+        return Promise.reject(new Error('找回文件写入顺序无效。'))
+      }
+      const writing = append(chunk)
+      pending = writing
+      void writing.then(() => { pending = undefined }, () => {
+        pending = undefined
+        failed = true
+      })
+      return writing
+    })
+    if (pending || failed) changed()
+  } finally {
+    closed = true
+    if (pending) await Promise.allSettled([pending])
+  }
+}
+
+// The attempt id has already been recorded. On failure leave this exclusive
+// name to the lock-owning recovery path, never delete an uncertain write.
+async function writeRecoveryPart(
+  file: string, maximum: number, receive: (write: WriteChunk) => Promise<unknown>, assertCurrent: () => void,
+  observe?: (chunk: Buffer, offset: number) => void,
+): Promise<number> {
+  assertCurrent()
+  if (path.extname(file) !== '.part') throw new Error('找回临时文件名无效。')
+  const dir = path.dirname(file)
+  const parent = directoryAt(dir)
+  if (inspectPath(file)) throw new Error('找回临时文件已存在，请核对。')
+  const handle = await fs.promises.open(file, 'wx', 0o600)
+  let bytes = 0
+  let written: fs.BigIntStats
+  try {
+    assertCurrent()
+    written = fs.fstatSync(handle.fd, { bigint: true })
+    if (written.size !== 0n || written.dev !== parent.dev) changed()
+    assertSnapshot(inspectPath(file, parent), written)
+    await receiveSequentially(receive, async (chunk) => {
+      assertCurrent()
+      if (!Buffer.isBuffer(chunk) || chunk.length > maximum - bytes) throw new Error('找回临时文件大小无效。')
+      const windowBytes = 1024 * 1024
+      for (let offset = 0; offset < chunk.length; offset += windowBytes) {
+        if (offset) assertCurrent()
+        assertSnapshot(inspectPath(file, parent), written)
+        // The digest and prefix must describe the same bytes passed to disk,
+        // even if a producer reuses its transport buffer while the write yields.
+        const view = chunk.subarray(offset, offset + windowBytes)
+        const data = observe ? Buffer.from(view) : view
+        await handle.writeFile(data)
+        assertCurrent()
+        const next = fs.fstatSync(handle.fd, { bigint: true })
+        if (!sameIdentity(written, next) || next.size !== BigInt(bytes + data.length)) changed()
+        assertSnapshot(fs.lstatSync(file, { bigint: true }), next)
+        observe?.(data, bytes)
+        bytes += data.length
+        written = next
+      }
+    })
+    assertCurrent()
+    if (!bytes) throw new Error('找回临时文件为空。')
+    assertSnapshot(inspectPath(file, parent), written)
+    await handle.sync()
+    assertCurrent()
+    assertSnapshot(fs.fstatSync(handle.fd, { bigint: true }), written)
+    assertSnapshot(inspectPath(file, parent), written)
+    syncDirectory(dir, parent)
+  } finally {
+    await handle.close()
+  }
+  assertCurrent()
+  const closed = inspectPath(file, parent)
+  // Windows can publish the final write timestamp only after the last close.
+  if (!closed?.isFile() || !sameIdentity(closed, written) || closed.size !== written.size) changed()
+  return bytes
+}
+
+export async function createRecoveryPart(file: string, bytes: Buffer, assertCurrent: () => void): Promise<void> {
+  const maximum = bytes.length >= 16 && bytes.toString('latin1', 4, 8) === 'ftyp' ? videoLimit : imageLimit
+  if (!bytes.length || bytes.length > maximum) throw new Error('找回临时文件大小无效。')
+  await writeRecoveryPart(file, maximum, (write) => write(bytes), assertCurrent)
+}
+
+export async function streamRecoveryVideoPart(
+  file: string, receive: (writeChunk: WriteChunk) => Promise<Buffer>, assertCurrent: () => void,
+): Promise<{ bytes: number; sha256: string; prefix: Buffer }> {
+  const hash = createHash('sha256')
+  const prefix = Buffer.alloc(64)
+  const bytes = await writeRecoveryPart(file, videoLimit, receive, assertCurrent, (chunk, offset) => {
+    hash.update(chunk)
+    if (offset < prefix.length) chunk.copy(prefix, offset, 0, prefix.length - offset)
+  })
+  return { bytes, sha256: hash.digest('hex'), prefix: prefix.subarray(0, bytes) }
+}
+
+export async function publishRecoveryFile(part: string, final: string, assertCurrent: () => void): Promise<void> {
+  assertCurrent()
+  const dir = path.dirname(part)
+  if (dir !== path.dirname(final)) throw new Error('找回文件只能在同一目录内发布。')
+  const parent = directoryAt(dir)
+  const before = inspectPath(part)
+  const limit = path.extname(final) === '.mp4' ? videoLimit : imageLimit
+  if (!before?.isFile() || before.size <= 0n || before.size > BigInt(limit) || before.dev !== parent.dev) changed()
+  if (inspectPath(final)) throw new Error('找回目标已存在，请核对。')
+  const fd = fs.openSync(part, fs.constants.O_RDWR | (fs.constants.O_NOFOLLOW ?? 0))
+  try {
+    assertSnapshot(fs.fstatSync(fd, { bigint: true }), before)
+    fs.fsyncSync(fd)
+  } finally {
+    fs.closeSync(fd)
+  }
+  assertCurrent()
+  publishExclusive(part, final, parent, before)
+}
+
+// Caller holds the pending attempt, root and inbox locks and has revalidated
+// the original generation and receipt. Never infer ownership from file age or
+// remove an entire directory. A zero-byte part is possible after open('wx').
+export async function discardRecoveryPart(file: string, attemptId: string, assertCurrent: () => void): Promise<void> {
+  const [folder, version, deliveryId, name] = localPathParts(file).segments.slice(-4)
+  if (folder !== 'recovered' || version !== 'v1' || !isRecoveryUuid(deliveryId)
+    || !isRecoveryUuid(attemptId) || name !== attemptId + '.part') changed()
+  const dir = path.dirname(file)
+  const parent = directoryAt(dir)
+  const before = inspectPath(file)
+  if (!before?.isFile() || before.dev !== parent.dev || before.size > BigInt(videoLimit)) changed()
+  assertCurrent()
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0))
+  try {
+    assertSnapshot(fs.fstatSync(fd, { bigint: true }), before)
+    assertCurrent()
+    directoryAt(dir, parent)
+    const [only] = readDirectoryEntriesSync(dir, 1, label)
+    if (!only?.isFile() || only.name !== name) changed()
+    directoryAt(dir, parent)
+    assertSnapshot(fs.fstatSync(fd, { bigint: true }), before)
+    assertSnapshot(inspectPath(file), before)
+    fs.unlinkSync(file)
+  } finally {
+    fs.closeSync(fd)
+  }
+  syncDirectory(dir, parent)
+  if (inspectPath(file)) changed()
+}

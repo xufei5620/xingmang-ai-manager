@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { createAiVideoService } from './ai-video-service'
 import { AI_VIDEO_TASK_VERSION, AiVideoTaskStore, MAXIMUM_FINISHED_VIDEO_TASKS, MAXIMUM_UNCONFIRMED_VIDEO_REQUESTS, type StoredAiVideoTask } from './ai-video-task-store'
 
 // Lets a test make the next few reads fail the way a file held open by an
@@ -55,6 +56,172 @@ function seedState(root: string, state: Record<string, unknown>): string {
   fs.writeFileSync(filePath, `${JSON.stringify(state)}\n`, 'utf8')
   return filePath
 }
+
+describe('AiVideoTaskStore after takeover', () => {
+  function strictFixture(beforeWrite?: (userId: number) => void) {
+    const root = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'xm-strict-tasks-'))
+    roots.push(root)
+    return { root, store: new AiVideoTaskStore({ rootDirectory: root, strict: true, beforeWrite }) }
+  }
+
+  const pending = task()
+  const submitted = { requestId: 'unclear', submittedAt: pending.createdAt }
+  const finished = { requestId: 'done', taskId: 'done-task', assetId: 'C'.repeat(43), finishedAt: pending.createdAt }
+  const state = { version: AI_VIDEO_TASK_VERSION, userId: 7, tasks: [pending], finished: [finished], unconfirmed: [submitted] }
+
+  it('never repairs, filters or overwrites an unreadable queue, even from a mutation', async () => {
+    const beforeWrite = vi.fn()
+    const { root, store } = strictFixture(beforeWrite)
+    const file = seedState(root, state)
+    const invalidEncoding = Buffer.from(JSON.stringify(state))
+    invalidEncoding[invalidEncoding.indexOf(pending.requestId)] = 0xff
+    for (const bytes of [
+      Buffer.from('{broken'), invalidEncoding,
+      Buffer.from('{"version":2,"userId":9,"userId":7,"tasks":[]}'),
+      Buffer.from(JSON.stringify({ ...state, userId: 8 })),
+      Buffer.from(JSON.stringify({ ...state, finished: [finished, null] })),
+      Buffer.from(JSON.stringify({ ...state, unconfirmed: [submitted, submitted] })),
+      Buffer.from(JSON.stringify({ ...state, unconfirmed: [{ requestId: 'x', submittedAt: 1 }] })),
+      Buffer.from(JSON.stringify({ ...state, unconfirmed: Array.from({ length: 101 }, (_, i) => ({ ...submitted, requestId: 'u' + i })) })),
+    ]) {
+      fs.writeFileSync(file, bytes)
+      await expect(store.list(7)).rejects.toThrow()
+      await expect(store.markUnconfirmed(7, 'new')).rejects.toThrow()
+      expect(fs.readFileSync(file).equals(bytes)).toBe(true)
+      expect(fs.readdirSync(path.dirname(file))).toEqual(['video-tasks.json'])
+    }
+    expect(beforeWrite).not.toHaveBeenCalled()
+  })
+
+  it('refuses every known request before writing and preserves all three lists', async () => {
+    const beforeWrite = vi.fn()
+    const { root, store } = strictFixture(beforeWrite)
+    const file = seedState(root, state)
+    const original = fs.readFileSync(file)
+    for (const { requestId } of [pending, finished, submitted]) {
+      await expect(store.markUnconfirmed(7, requestId)).rejects.toThrow('核对')
+    }
+    expect(beforeWrite).not.toHaveBeenCalled()
+    expect(fs.readFileSync(file)).toEqual(original)
+  })
+
+  it('does not dispatch a paid POST on a duplicate request or a full strict queue', async () => {
+    const { root, store } = strictFixture()
+    const unconfirmed = [submitted, ...Array.from({ length: 99 }, (_, i) => ({ ...submitted, requestId: 'u' + i }))]
+    const file = seedState(root, { ...state, unconfirmed })
+    const original = fs.readFileSync(file)
+    const fetchImpl = vi.fn<typeof fetch>(async () => { throw new Error('unexpected dispatch') })
+    const forbidden = vi.fn(async (): Promise<never> => { throw new Error('unexpected asset access') })
+    const service = createAiVideoService({
+      baseUrl: 'https://relay.example.test', fetchImpl, tasks: store, captureVideoRoute: () => () => {},
+      credentials: { resolveCredential: async (group) => ({
+        userId: 7, group, models: [pending.model], keyCreated: false, apiKey: 'test', keyId: 1, keyName: 'video',
+      }) },
+      assets: { storeMp4: forbidden, readImageDataUri: forbidden, assertWritable: async () => {} },
+    })
+    for (const requestId of [pending.requestId, submitted.requestId, finished.requestId, 'too-many']) {
+      await expect(service.generate(41, { requestId, group: pending.group, model: pending.model, prompt: '海浪', seconds: '5' }))
+        .rejects.toThrow('核对')
+    }
+    expect(fetchImpl).not.toHaveBeenCalled()
+    expect(forbidden).not.toHaveBeenCalled()
+    expect(fs.readFileSync(file)).toEqual(original)
+  })
+
+  it('still lets a new request progress from reserved to confirmed to finished across restarts', async () => {
+    const { root, store } = strictFixture()
+    const reservation = await store.reserve(7)
+    await store.markUnconfirmed(7, pending.requestId)
+    await store.commitReservation(reservation, pending)
+    await expect(store.findUnconfirmed(7, pending.requestId)).resolves.toBeNull()
+    await expect(store.markUnconfirmed(7, pending.requestId)).rejects.toThrow('核对')
+    await expect(store.finish(pending, { assetId: 'broken' })).rejects.toThrow('核对')
+    await expect(store.list(7)).resolves.toEqual([pending])
+    await store.finish(pending, { assetId: finished.assetId })
+    const reopened = new AiVideoTaskStore({ rootDirectory: root, strict: true })
+    await expect(reopened.list(7)).resolves.toEqual([])
+    await expect(reopened.findFinished(7, pending.requestId)).resolves.toMatchObject({ assetId: finished.assetId })
+    await expect(reopened.markUnconfirmed(7, pending.requestId)).rejects.toThrow('核对')
+  })
+
+  it('serializes concurrent checks with the write and isolates equal requests from other accounts', async () => {
+    const { store } = strictFixture()
+    const [first, repeated, other] = await Promise.allSettled([
+      store.markUnconfirmed(7, 'same'), store.markUnconfirmed(7, 'same'), store.markUnconfirmed(8, 'same'),
+    ])
+    expect(first).toEqual({ status: 'fulfilled', value: false })
+    expect(repeated.status).toBe('rejected')
+    expect(other).toEqual({ status: 'fulfilled', value: false })
+    await expect(store.findUnconfirmed(7, 'same')).resolves.toMatchObject({ requestId: 'same' })
+    await expect(store.findUnconfirmed(8, 'same')).resolves.toMatchObject({ requestId: 'same' })
+  })
+
+  it('keeps the oldest unresolved request when two submissions compete for the final slot', async () => {
+    const { root, store } = strictFixture()
+    const unconfirmed = Array.from({ length: 99 }, (_, i) => ({ ...submitted, requestId: 'u' + i }))
+    const file = seedState(root, { ...state, unconfirmed })
+    const [first, second] = await Promise.allSettled([store.markUnconfirmed(7, 'last'), store.markUnconfirmed(7, 'overflow')])
+    expect(first).toEqual({ status: 'fulfilled', value: false })
+    expect(second).toMatchObject({ status: 'rejected', reason: expect.objectContaining({ message: expect.stringMatching(/100.*核对.*提交/) }) })
+    const after = fs.readFileSync(file, 'utf8')
+    expect(JSON.parse(after).unconfirmed).toEqual([expect.objectContaining({ requestId: 'last' }), ...unconfirmed])
+    await expect(store.markUnconfirmed(7, 'another')).rejects.toThrow('核对')
+    expect(fs.readFileSync(file, 'utf8')).toBe(after)
+    await store.clearUnconfirmed(7, 'last')
+    await expect(store.markUnconfirmed(7, 'next')).resolves.toBe(false)
+  })
+
+  it('checks the account before creating directories and again before replacing the queue', async () => {
+    let allowStaging = false
+    const { root, store } = strictFixture((userId) => {
+      expect(userId).toBe(7)
+      if (!allowStaging || fs.readdirSync(path.join(root, 'user-7')).some((name) => name.endsWith('.tmp'))) throw new Error('stale')
+    })
+    await expect(store.markUnconfirmed(7, 'new')).rejects.toThrow('stale')
+    expect(fs.readdirSync(root)).toEqual([])
+    allowStaging = true
+    const file = seedState(root, state)
+    const original = fs.readFileSync(file)
+    await expect(store.remove(7, pending.taskId)).rejects.toThrow('stale')
+    expect(fs.readFileSync(file)).toEqual(original)
+    expect(fs.readdirSync(path.dirname(file))).toEqual(['video-tasks.json'])
+  })
+
+  it('refuses to replace a queue that changed while a write was staged', async () => {
+    const { root, store } = strictFixture(() => {
+      if (fs.readdirSync(path.dirname(file)).some((name) => name.endsWith('.tmp'))) fs.writeFileSync(file, '{damaged')
+    })
+    const file = seedState(root, state)
+    await expect(store.markUnconfirmed(7, 'new')).rejects.toThrow()
+    expect(fs.readFileSync(file, 'utf8')).toBe('{damaged')
+    expect(fs.readdirSync(path.dirname(file))).toEqual(['video-tasks.json'])
+  })
+
+  it('checks ownership again after a transient rename failure', async () => {
+    const rename = vi.spyOn(fs.promises, 'rename').mockRejectedValueOnce(Object.assign(new Error('busy'), { code: 'EBUSY' }))
+    try {
+      const { root, store } = strictFixture(() => {
+        if (rename.mock.calls.length) throw new Error('stale')
+      })
+      const file = seedState(root, state)
+      const original = fs.readFileSync(file)
+      await expect(store.markUnconfirmed(7, 'new')).rejects.toThrow('stale')
+      expect(rename).toHaveBeenCalledTimes(1)
+      expect(fs.readFileSync(file)).toEqual(original)
+      expect(fs.readdirSync(path.dirname(file))).toEqual(['video-tasks.json'])
+    } finally {
+      rename.mockRestore()
+    }
+  })
+
+  it('does not move a corrupt classic queue if takeover started while it was being read', async () => {
+    const { root } = fixture()
+    const store = new AiVideoTaskStore({ rootDirectory: root, beforeWrite() { throw new Error('taken over') } })
+    const file = seedState(root, { broken: true })
+    await expect(store.list(7)).rejects.toThrow('taken over')
+    expect(fs.readdirSync(path.dirname(file))).toEqual(['video-tasks.json'])
+  })
+})
 
 describe('AiVideoTaskStore', () => {
   it('persists pending tasks per account without credentials or remote URLs', async () => {

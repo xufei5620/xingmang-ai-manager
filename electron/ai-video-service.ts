@@ -11,11 +11,11 @@ import { createHash } from 'node:crypto'
 import { lookup as nodeLookup } from 'node:dns/promises'
 import { BlockList, isIP } from 'node:net'
 import { isPublicAiAssetAddress } from './ai-asset-store'
-import { raceAbort, readBoundedResponseBytes, readBoundedResponseChunks, type ResponseBodyGuard } from './bounded-response'
+import { discardResponseBody, raceAbort, readBoundedResponseBytes, readBoundedResponseChunks, requestWithAbort, type ResponseBodyGuard } from './bounded-response'
 import { BoundedOperationQueue } from './bounded-operation-queue'
 import type { ChatCredentialCoordinator } from './chat-credential-coordinator'
-import type { AiStoredVideoAsset, AiVideoComposedWriteSession } from './ai-video-asset-store'
-import { AI_VIDEO_TASK_VERSION, normalizeAiVideoTaskPrompt } from './ai-video-task-store'
+import { inspectMp4Video, type AiStoredVideoAsset, type AiVideoComposedWriteSession } from './ai-video-asset-store'
+import { AI_VIDEO_TASK_VERSION, MAXIMUM_VIDEO_TASKS, normalizeAiVideoTaskPrompt } from './ai-video-task-store'
 import type { AiVideoTaskStore, FinishedAiVideoAsset, StoredAiVideoTask } from './ai-video-task-store'
 import { observeAiOperation, type AiOperationStartedObserver } from './ai-operation-lifecycle'
 import type { AiOperationProgressObserver, AiOperationProgressUpdate } from './ai-operation-progress'
@@ -25,6 +25,7 @@ import { isServiceUnavailableResponse, networkFailureMessages } from './network-
 import { classifyRelayQuotaFailure, relayQuotaFailureMessages } from './relay-quota-failure'
 import { unsentRequestFailure } from './relay-line-fetch'
 import { classifyStorageFailure } from './startup-failure'
+import { routeRecoveryVideos, type RecoveryVideoOptions } from './recovery-video-router'
 
 const DEFAULT_POLL_INTERVAL_MS = 2_000
 const DEFAULT_MAXIMUM_POLL_INTERVAL_MS = 10_000
@@ -55,6 +56,8 @@ export type AiVideoDnsLookup = (hostname: string) => Promise<readonly string[]>
 
 export interface AiVideoGenerationInput {
   requestId: string
+  /** The client is replaying an earlier, unconfirmed request, not starting a new shot. */
+  recoveryRetry?: boolean
   group: string
   model: string
   prompt: string
@@ -385,7 +388,50 @@ export function delayVideoPoll(milliseconds: number, signal: AbortSignal): Promi
   })
 }
 
-export function createAiVideoService(options: {
+type RecoveryVideoWriter = (chunk: Buffer) => Promise<void>
+/** 只供主进程已登记的找回尝试使用。分块取件只返回已校验的 16 字节文件头，兼容调用返回全片。 */
+export type RecoveryVideoFetch = (
+  task: StoredAiVideoTask, signal: AbortSignal, assertCurrent: () => void, writeChunk?: RecoveryVideoWriter,
+) => Promise<Buffer>
+
+function createRecoveryVideoStream(writeChunk: RecoveryVideoWriter, assertCurrent: () => void) {
+  const maximumChunk = 1024 * 1024
+  // Keep an independent allocation: a view of the first network chunk could
+  // retain the entire response. Do not expose any bytes until ftyp checks out.
+  const header = Buffer.alloc(16)
+  let collected = 0
+  let started = false
+  async function emit(bytes: Uint8Array): Promise<void> {
+    assertCurrent()
+    started = true
+    await writeChunk(Buffer.from(bytes))
+    assertCurrent()
+  }
+  async function write(value: Uint8Array): Promise<void> {
+    if (collected < header.length) {
+      const previous = collected
+      const part = value.subarray(0, header.length - previous)
+      header.set(part, previous)
+      collected += part.length
+      if (collected < header.length) return
+      inspectMp4Video(header)
+      if (previous) await emit(header.subarray(0, previous))
+    }
+    for (let start = 0; start < value.length; start += maximumChunk) {
+      await emit(value.subarray(start, start + maximumChunk))
+    }
+  }
+  return {
+    write,
+    get started() { return started },
+    get prefix() { return header.subarray(0, collected) },
+  }
+}
+
+interface AiVideoServiceOptions {
+  registerRecoveryFetch?: (fetch: RecoveryVideoFetch) => void
+  readRecoveryKey?: (userId: number, group: string) => Promise<string | undefined>
+  captureVideoRoute?(userId?: number): () => void
   baseUrl: string
   credentials: Pick<ChatCredentialCoordinator, 'resolveCredential'>
   tasks: Pick<AiVideoTaskStore, 'list' | 'reserve' | 'commitReservation' | 'releaseReservation' | 'remove' | 'finish' | 'findFinished' | 'markUnconfirmed' | 'clearUnconfirmed' | 'findUnconfirmed'>
@@ -411,7 +457,14 @@ export function createAiVideoService(options: {
    */
   finishDispatchedAfterStop?: boolean
   onFinishedAfterStop?(outcome: AiVideoAfterStopOutcome): void
-}) {
+}
+
+export function createAiVideoService(options: AiVideoServiceOptions & { recovery?: RecoveryVideoOptions }): AiVideoService {
+  if (!options.recovery) return createVideoQueue(options)
+  return routeRecoveryVideos(options.recovery, (overrides) => createVideoQueue({ ...options, ...overrides }))
+}
+
+function createVideoQueue(options: AiVideoServiceOptions) {
   const baseUrl = new URL(options.baseUrl)
   if (baseUrl.protocol !== 'https:' || baseUrl.username || baseUrl.password) throw new Error('视频服务地址必须使用 HTTPS')
   const fetchImpl = options.fetchImpl ?? fetch
@@ -437,6 +490,7 @@ export function createAiVideoService(options: {
       videos: readonly string[]
       audios: readonly string[]
     },
+    check?: () => void,
   ): Promise<MiniMaxMediaPart[]> {
     if (!options.assets.readOwned) throw new Error('当前版本缺少 MiniMax 本地素材读取能力')
     const descriptors = [
@@ -452,6 +506,7 @@ export function createAiVideoService(options: {
     const parts: MiniMaxMediaPart[] = []
     for (const descriptor of descriptors) {
       const owned = await options.assets.readOwned(userId, descriptor.assetId, descriptor.kind, projectId)
+      check?.()
       if (!Buffer.isBuffer(owned.bytes) || owned.bytes.byteLength === 0) throw new Error('MiniMax 参考素材为空')
       if (owned.bytes.byteLength > descriptor.maximum) {
         const label = descriptor.kind === 'image' ? '图片' : descriptor.kind === 'video' ? '视频' : '音频'
@@ -518,11 +573,13 @@ export function createAiVideoService(options: {
     }) => Promise<T>,
     allowContentRedirect = false,
     uploadBytes = 0,
+    checks: { assertCurrent?: () => void; signed?: boolean } = {},
   ): Promise<T> {
     let target = url
     let requestInit = init
     for (let redirectDepth = 0; ; redirectDepth += 1) {
       if (operationSignal.aborted) throw operationSignal.reason
+      checks.assertCurrent?.()
       const controller = new AbortController()
       const onAbort = () => controller.abort(operationSignal.reason)
       operationSignal.addEventListener('abort', onAbort, { once: true })
@@ -538,15 +595,22 @@ export function createAiVideoService(options: {
         // The relay itself is configured, not supplied by a response; every
         // other host came from the relay and must not resolve into this
         // machine or its LAN.
-        if (target.origin !== baseUrl.origin && !await raceAbort(downloadHostAllowed(target), controller.signal)) {
-          throw new Error('视频下载地址指向本机或内网，已拒绝')
+        if (checks.signed || target.origin !== baseUrl.origin) {
+          const allowed = await raceAbort(downloadHostAllowed(target), controller.signal)
+          checks.assertCurrent?.()
+          if (!allowed) throw new Error('视频下载地址指向本机或内网，已拒绝')
         }
-        const response = await raceAbort(
-          fetchImpl(target, { ...requestInit, redirect: allowContentRedirect ? 'manual' : 'error', signal: controller.signal }),
-          controller.signal,
-        )
+        const response = await requestWithAbort(controller.signal, () => fetchImpl(target, {
+          ...requestInit, redirect: allowContentRedirect ? 'manual' : 'error', signal: controller.signal,
+        }))
+        try {
+          checks.assertCurrent?.()
+        } catch (error) {
+          discardResponseBody(response.body)
+          throw error
+        }
         if (allowContentRedirect && response.status >= 300 && response.status < 400) {
-          await response.body?.cancel().catch(() => undefined)
+          discardResponseBody(response.body)
           if (redirectDepth >= 3) throw new Error('视频下载重定向次数超过安全上限')
           const location = response.headers.get('location')
           const redirectUrl = validDownloadUrl(location ? new URL(location, target).href : undefined)
@@ -560,13 +624,16 @@ export function createAiVideoService(options: {
         if (response.url) {
           const finalUrl = new URL(response.url)
           if (finalUrl.origin !== target.origin) {
-            await response.body?.cancel().catch(() => undefined)
+            discardResponseBody(response.body)
             throw new Error('视频接口响应来源不可信')
           }
         }
         return await consume(response, {
           signal: controller.signal,
-          onChunk: touch,
+          onChunk() {
+            checks.assertCurrent?.()
+            touch()
+          },
           async whileWriting(write) {
             // A slow disk is not a stalled network. Cancellation still reaches the write loop.
             clearTimeout(timer)
@@ -580,18 +647,22 @@ export function createAiVideoService(options: {
     }
   }
 
-  async function queryTask(taskId: string, apiKey: string, signal: AbortSignal): Promise<Record<string, unknown>> {
+  async function queryTask(
+    taskId: string, apiKey: string, signal: AbortSignal, assertCurrent?: () => void,
+  ): Promise<Record<string, unknown>> {
     return fetchAndRead(new URL(`${AI_CHAT_ENDPOINTS.videos}/${encodeURIComponent(taskId)}`, baseUrl), {
+      method: 'GET',
       headers: { Accept: 'application/json', Authorization: `Bearer ${apiKey}` },
     }, signal, async (response, guard) => {
-      if (response.ok) return responseJson(response, { signal: guard.signal })
+      const bodyGuard = { signal: guard.signal, onChunk: assertCurrent }
+      if (response.ok) return responseJson(response, bodyGuard)
       // new-api answers every /v1 error as a JSON object. An HTML or empty
       // 4xx came from something in between (a CDN challenge that stripped its
       // headers, a proxy's block page), so it says nothing about the task and
       // only a JSON 4xx counts as a definite answer.
       let payload: Record<string, unknown> | undefined
       try {
-        payload = await responseJson(response, { signal: guard.signal })
+        payload = await responseJson(response, bodyGuard)
       } catch (error) {
         if (guard.signal.aborted) throw error
       }
@@ -599,7 +670,7 @@ export function createAiVideoService(options: {
       if (!payload || response.status >= 500 || response.status === 408 || response.status === 429
         || isServiceUnavailableResponse({ status: response.status, json: true, headers: response.headers })) throw failure
       throw new VideoPollRejected(failure.message)
-    })
+    }, false, 0, { assertCurrent })
   }
 
   // 只限开机批量续查。两次轮询之间不占名额，避免两段还在生成的视频挡住后面已经出好的片段。
@@ -612,25 +683,29 @@ export function createAiVideoService(options: {
   }
 
   async function pollTask(
-    task: StoredAiVideoTask,
+    task: Pick<StoredAiVideoTask, 'userId' | 'taskId'>,
     apiKey: string,
     signal: AbortSignal,
     progress?: AiOperationProgressObserver,
     queue?: BoundedOperationQueue,
+    access?: { assertCurrent?: () => void; readOnly?: true },
   ): Promise<Record<string, unknown>> {
+    const check = access?.assertCurrent
     // 只算醒着等的时间（awakeVideoPollSpan）；到了时限也先查完这一轮再停，查到出好了就照常拿回来。
     let waited = 0
     let checkedAt = Date.now()
     let interval = pollIntervalMs
     let failingSince: number | undefined
     for (;;) {
+      check?.()
       const at = Date.now()
       waited += awakeVideoPollSpan(checkedAt, at, interval + requestTimeoutMs)
       checkedAt = at
       let payload: Record<string, unknown>
       try {
-        payload = await recoveryStep(queue, signal, () => queryTask(task.taskId, apiKey, signal))
+        payload = await recoveryStep(queue, signal, () => queryTask(task.taskId, apiKey, signal, check))
       } catch (error) {
+        check?.()
         if (signal.aborted || error instanceof VideoPollRejected) throw error
         // 这单已经提交、已经扣了钱（new-api 提交时预扣，失败才退）。查询网一抖、网关回个 502 就判
         // 失败，客户照着「稍后重试」重跑，等于同一段视频付两次钱（#1076）。所以按原来的节奏接着查，
@@ -647,17 +722,21 @@ export function createAiVideoService(options: {
         interval = Math.min(maximumPollIntervalMs, interval * 2)
         continue
       }
+      check?.()
       failingSince = undefined
       if (requiredTaskId(payload.id) !== task.taskId) throw new Error('视频任务状态与请求不匹配')
       const status = typeof payload.status === 'string' ? payload.status.toLowerCase() : ''
       const update = miniMaxProgress(payload)
-      if (update) await progress?.onProgress?.(update)
+      if (update && progress?.onProgress) {
+        await progress.onProgress(update)
+        check?.()
+      }
       if (status === 'completed') return payload
       if (status === 'failed' || status === 'cancelled') {
         const message = safeUpstreamMessage(
           payload.error && typeof payload.error === 'object' ? (payload.error as Record<string, unknown>).message : undefined,
         ) || (status === 'cancelled' ? '视频任务已取消' : '视频生成失败')
-        await options.tasks.remove(task.userId, task.taskId).catch(() => undefined)
+        if (!access?.readOnly) await options.tasks.remove(task.userId, task.taskId).catch(() => undefined)
         throw new Error(message)
       }
       if (!['queued', 'in_progress', 'processing', 'submitted'].includes(status)) throw new Error('视频接口返回了未知任务状态')
@@ -668,35 +747,42 @@ export function createAiVideoService(options: {
     }
   }
 
-  async function downloadTask(
-    task: StoredAiVideoTask,
+  function downloadDescriptor(completed: Record<string, unknown>): VideoDownloadDescriptor {
+    return {
+      url: typeof completed.url === 'string' ? completed.url : undefined,
+      urlExpiresAt: completed.url_expires_at ?? completed.asset_expires_at,
+      contentType: typeof completed.content_type === 'string' ? completed.content_type : undefined,
+      sizeBytes: typeof completed.size_bytes === 'number' ? completed.size_bytes : undefined,
+      sha256: typeof completed.sha256 === 'string' ? completed.sha256 : undefined,
+    }
+  }
+
+  // Only the classic flow may open the old asset library. Recovery can only
+  // send bytes to the already registered attempt in the main process.
+  async function fetchVideo(
+    taskId: string,
     apiKey: string,
     signal: AbortSignal,
-    descriptor: VideoDownloadDescriptor = {},
-    progress?: AiOperationProgressObserver,
-  ): Promise<GeneratedAiVideoAsset> {
-    await progress?.onStage('downloading')
+    descriptor: VideoDownloadDescriptor,
+    destination:
+      | { readOnly: true; assertCurrent: () => void; writeChunk?: RecoveryVideoWriter; beginMp4?: never }
+      | { readOnly?: false; assertCurrent?: () => void; beginMp4?: () => Promise<AiVideoComposedWriteSession> },
+  ): Promise<Buffer | AiVideoComposedWriteSession> {
+    const { assertCurrent, beginMp4 } = destination
     const expiry = parseExpiry(descriptor.urlExpiresAt)
     const signedUrl = validDownloadUrl(descriptor.url)
     const expiryProvided = descriptor.urlExpiresAt !== undefined && descriptor.urlExpiresAt !== null
     const signedUrlFresh = Boolean(signedUrl && (!expiryProvided || (expiry !== undefined && expiry > now().getTime())))
-    // A signed URL whose host resolves into this machine or its LAN is
-    // treated like an expired one: the relay's own content endpoint still
-    // delivers the clip, so the user loses nothing.
-    const urlUsable = Boolean(signedUrl && signedUrlFresh && await raceAbort(downloadHostAllowed(signedUrl), signal))
-    const relayContentUrl = new URL(`${AI_CHAT_ENDPOINTS.videos}/${encodeURIComponent(task.taskId)}/content`, baseUrl)
-    const metadata = {
-      taskId: task.taskId,
-      ...(task.projectId ? { projectId: task.projectId } : {}),
-      ...(task.prompt ? { prompt: task.prompt } : {}),
-    }
-    const beginMp4 = options.assets.beginMp4?.bind(options.assets)
+    const relayContentUrl = new URL(`${AI_CHAT_ENDPOINTS.videos}/${encodeURIComponent(taskId)}/content`, baseUrl)
     let writeFailed = false
     async function fetchVerified(downloadUrl: URL, signed: boolean): Promise<Buffer | AiVideoComposedWriteSession> {
       // 每个下载地址用自己的临时文件和摘要，签名地址返回坏内容时不能把两份拼在一起。
       const target: { session?: AiVideoComposedWriteSession } = {}
       const digest = descriptor.sha256 === undefined ? undefined : createHash('sha256')
-      const chunks: Buffer[] = [] // Only for injected writers without a streaming method.
+      const stream = destination.readOnly && destination.writeChunk
+        ? createRecoveryVideoStream(destination.writeChunk, destination.assertCurrent)
+        : undefined
+      const chunks: Buffer[] = [] // Recovery and injected writers without a streaming method.
       let position = 0
       try {
         const { contentType, length } = await fetchAndRead(downloadUrl, {
@@ -708,18 +794,29 @@ export function createAiVideoService(options: {
           },
         }, signal, async (response, guard) => {
           if (!response.ok) {
-            const payload = await responseJson(response, { signal: guard.signal }).catch((error: unknown) => {
+            const payload = await responseJson(response, { signal: guard.signal, onChunk: assertCurrent }).catch((error: unknown) => {
               if (guard.signal.aborted) throw error
               return {}
             })
+            assertCurrent?.()
             throw videoRequestFailure(response.status, errorDetail(payload), response.headers.get('retry-after'))
           }
           const declaredType = response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase()
           if (declaredType && declaredType !== 'video/mp4' && declaredType !== 'application/octet-stream') {
-            await response.body?.cancel().catch(() => undefined)
+            discardResponseBody(response.body)
             throw new Error('视频下载响应类型不受支持')
           }
+          if (destination.readOnly && (response.status === 206 || response.headers.has('content-range'))) {
+            discardResponseBody(response.body)
+            throw new Error('视频下载内容不完整')
+          }
           const length = await readBoundedResponseChunks(response, MAXIMUM_VIDEO_BYTES, '视频文件', async (value) => {
+            if (stream) {
+              digest?.update(value)
+              await guard.whileWriting(() => stream.write(value))
+              assertCurrent?.()
+              return
+            }
             if (!beginMp4) {
               const chunk = Buffer.from(value)
               digest?.update(chunk)
@@ -728,9 +825,16 @@ export function createAiVideoService(options: {
             }
             try {
               await guard.whileWriting(async () => {
-                const session = target.session ??= await beginMp4(task.userId, metadata)
+                // onChunk checked this read. Opening the file and splitting a
+                // large read into multiple writes both yield to account changes.
+                if (!target.session) {
+                  target.session = await beginMp4()
+                  assertCurrent?.()
+                }
+                const session = target.session
                 for (let start = 0; start < value.length; start += session.maximumChunkBytes) {
                   guard.signal.throwIfAborted()
+                  if (start > 0) assertCurrent?.()
                   const chunk = Buffer.from(value.subarray(start, start + session.maximumChunkBytes))
                   digest?.update(chunk)
                   await session.writeChunk(position, chunk)
@@ -742,8 +846,13 @@ export function createAiVideoService(options: {
               throw error
             }
           }, boundedReadOptions('视频文件', guard))
+          const declaredLength = response.headers.get('content-length')
+          if (destination.readOnly && declaredLength !== null && !response.headers.has('content-encoding') && Number(declaredLength) !== length) {
+            throw new Error('视频下载内容不完整')
+          }
           return { contentType: declaredType, length }
-        }, downloadUrl.origin === baseUrl.origin && !signed)
+        }, downloadUrl.origin === baseUrl.origin && !signed, 0, { signed, assertCurrent })
+        assertCurrent?.()
         if (descriptor.contentType) {
           const expectedType = descriptor.contentType.split(';', 1)[0].trim().toLowerCase()
           if (expectedType !== 'video/mp4' && expectedType !== 'application/octet-stream') throw new Error('视频文件类型不受支持')
@@ -757,9 +866,15 @@ export function createAiVideoService(options: {
           || digest?.digest('hex') !== descriptor.sha256.toLowerCase())) {
           throw new Error('视频文件完整性校验失败')
         }
-        return target.session ?? Buffer.concat(chunks, length)
+        if (target.session) return target.session
+        const bytes = stream?.prefix ?? (chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, length))
+        if (destination.readOnly) inspectMp4Video(bytes, contentType)
+        return bytes
       } catch (error) {
-        await target.session?.abort().catch(() => undefined)
+        // An attempted write may already have appended bytes even on failure.
+        // Only a new attempt may retry, never append another GET to this one.
+        if (stream?.started) writeFailed = true
+        if (target.session) await target.session.abort().catch(() => undefined)
         throw error
       }
     }
@@ -768,18 +883,78 @@ export function createAiVideoService(options: {
         return await fetchVerified(url, true)
       } catch (error) {
         if (signal.aborted || writeFailed) throw error
+        assertCurrent?.()
         // 签名地址下不动（存储那边连不上、拒了、超时、交来的文件对不上）：中转自己的下载口还能把同一段视频交出来，
         // 这一单已经付过钱，不能就此作罢、等下次启动再试（0.2.27 复查 C4-29）。中转那边也没下下来才报它的原因。
         return fetchVerified(relayContentUrl, false)
       }
     }
+    return signedUrl && signedUrlFresh ? fetchFromSignedThenRelay(signedUrl) : fetchVerified(relayContentUrl, false)
+  }
+
+  // A processing job releases the slot between polls, so a later, completed
+  // clip can be saved without waiting for an entire polling timeout.
+  const paidQueue = options.registerRecoveryFetch
+    ? new BoundedOperationQueue({ maxActive: 2, maxQueued: MAXIMUM_VIDEO_TASKS }) : undefined
+  options.registerRecoveryFetch?.(async ({ userId, taskId, group }, signal, checkSession, writeChunk) => {
+    function assertCurrent(): void {
+      signal.throwIfAborted()
+      checkSession()
+    }
+    assertCurrent()
+    requiredTaskId(taskId)
+    if (!Number.isSafeInteger(userId) || userId <= 0 || !options.readRecoveryKey) throw new Error('无法核对视频任务的账号')
+    const readKey = options.readRecoveryKey
+    const apiKey = await recoveryStep(paidQueue, signal, () => {
+      assertCurrent()
+      return raceAbort(readKey(userId, group), signal)
+    })
+    assertCurrent()
+    if (!apiKey?.trim()) throw new Error('当前账号缺少取回这段视频的密钥，请勿重新提交')
+    const completed = await pollTask({ userId, taskId }, apiKey, signal, undefined, paidQueue, { readOnly: true, assertCurrent })
+    assertCurrent()
+    const descriptor = downloadDescriptor(completed)
+    // A malformed integrity field is not the same as an absent one. Do not
+    // issue a delivery receipt for bytes that could not be checked.
+    if ((completed.sha256 != null && !descriptor.sha256)
+      || (completed.content_type != null && !descriptor.contentType)
+      || (completed.size_bytes != null && (!descriptor.sizeBytes || descriptor.sizeBytes > MAXIMUM_VIDEO_BYTES))) {
+      throw new Error('视频文件校验信息无效')
+    }
+    const bytes = await recoveryStep(paidQueue, signal, () => {
+      assertCurrent()
+      return fetchVideo(taskId, apiKey, signal, descriptor, { readOnly: true, assertCurrent, writeChunk })
+    })
+    assertCurrent()
+    if (!Buffer.isBuffer(bytes)) throw new Error('视频内容无效')
+    return bytes
+  })
+
+  async function downloadTask(
+    task: StoredAiVideoTask,
+    apiKey: string,
+    signal: AbortSignal,
+    descriptor: VideoDownloadDescriptor,
+    check: (() => void) | undefined,
+    progress?: AiOperationProgressObserver,
+  ): Promise<GeneratedAiVideoAsset> {
+    check?.()
+    await progress?.onStage('downloading')
+    const metadata = {
+      taskId: task.taskId,
+      ...(task.projectId ? { projectId: task.projectId } : {}),
+      ...(task.prompt ? { prompt: task.prompt } : {}),
+    }
+    const beginMp4 = options.assets.beginMp4?.bind(options.assets, task.userId, metadata)
     let downloaded: Buffer | AiVideoComposedWriteSession | undefined
     let asset: AiStoredVideoAsset
     try {
-      downloaded = urlUsable && signedUrl ? await fetchFromSignedThenRelay(signedUrl) : await fetchVerified(relayContentUrl, false)
+      downloaded = await fetchVideo(task.taskId, apiKey, signal, descriptor, { beginMp4, assertCurrent: check })
       signal.throwIfAborted()
+      check?.()
       await progress?.onStage('saving')
       signal.throwIfAborted()
+      check?.()
       asset = Buffer.isBuffer(downloaded)
         ? await options.assets.storeMp4(task.userId, downloaded, metadata)
         : await downloaded.finish()
@@ -790,6 +965,8 @@ export function createAiVideoService(options: {
       if (classifyStorageFailure(error) === 'disk-full') throw new Error(aiVideoDiskFullMessage, { cause: error })
       throw error
     }
+    // A stale route must not look like a best-effort receipt write failure.
+    check?.()
     try {
       await options.tasks.finish(task, {
         assetId: asset.assetId,
@@ -801,27 +978,32 @@ export function createAiVideoService(options: {
       // 片段已经存进去了，只是任务记录没改过来（文件被占着、盘满）：照样交出片段。报失败的话客户只当没出来，
       // 再点一次就再扣一次钱（0.2.27 复查 C4-26）。记录还留着，下次启动最多再取一份同样的片段。
     }
+    check?.()
     return { ...asset, taskId: task.taskId }
   }
 
+  async function pollAndDownload(
+    task: StoredAiVideoTask, apiKey: string, signal: AbortSignal, check: (() => void) | undefined,
+    progress?: AiOperationProgressObserver, queue?: BoundedOperationQueue,
+  ): Promise<GeneratedAiVideoAsset> {
+    const completed = await pollTask(task, apiKey, signal, progress, queue, { assertCurrent: check })
+    return recoveryStep(queue, signal, () => downloadTask(task, apiKey, signal, downloadDescriptor(completed), check, progress))
+  }
+
   async function finishExisting(
-    task: StoredAiVideoTask, signal: AbortSignal, progress?: AiOperationProgressObserver, queue?: BoundedOperationQueue,
+    task: StoredAiVideoTask, signal: AbortSignal, check: (() => void) | undefined,
+    progress?: AiOperationProgressObserver, queue?: BoundedOperationQueue,
   ): Promise<GeneratedAiVideoAsset> {
     const credential = await recoveryStep(queue, signal, async () => {
+      check?.()
       const resolved = await raceAbort(options.credentials.resolveCredential(task.group), signal)
       signal.throwIfAborted()
       if (resolved.userId !== task.userId) throw new Error('登录账号已变化，已停止视频任务查询')
+      check?.()
       await options.assets.prepareProject?.(task.userId, task.projectId)
       return resolved
     })
-    const completed = await pollTask(task, credential.apiKey, signal, progress, queue)
-    return recoveryStep(queue, signal, () => downloadTask(task, credential.apiKey, signal, {
-      url: typeof completed.url === 'string' ? completed.url : undefined,
-      urlExpiresAt: completed.url_expires_at ?? completed.asset_expires_at,
-      contentType: typeof completed.content_type === 'string' ? completed.content_type : undefined,
-      sizeBytes: typeof completed.size_bytes === 'number' ? completed.size_bytes : undefined,
-      sha256: typeof completed.sha256 === 'string' ? completed.sha256 : undefined,
-    }, progress))
+    return pollAndDownload(task, credential.apiKey, signal, check, progress, queue)
   }
 
   // 同一个服务端任务只查一份、只存一次。出片段的那次、开机续查、视频剪辑页重开回来接，可能同时碰上
@@ -848,6 +1030,7 @@ export function createAiVideoService(options: {
     const requestId = requiredIdentifier(input.requestId, '视频请求标识', 160)
     const key = requestKey(senderId, requestId)
     if (active.has(key)) throw new Error('该视频请求正在处理中')
+    const check = options.captureVideoRoute?.(input.expectedUserId)
     const operation: ActiveVideoRequest = {
       senderId, requestId, expectedUserId: input.expectedUserId, controller: new AbortController(), dispatched: false,
     }
@@ -862,6 +1045,7 @@ export function createAiVideoService(options: {
     // 等不下去了、要跟客户说「下次启动时将继续查询」之前再写一次记录；写进去了那句话才作数。
     const recordedLate = async (task: StoredAiVideoTask): Promise<boolean> => {
       if (!reservationId) return false
+      check?.()
       try {
         await options.tasks.commitReservation(reservationId, task)
         reservationId = undefined
@@ -872,6 +1056,7 @@ export function createAiVideoService(options: {
       }
     }
     const unclearSubmission = async (): Promise<Error> => {
+      check?.()
       // 磁盘满、文件被占这类多半一会儿就过去：这时补写进去，重开以后主进程自己就能照实说「结果不明」。
       if (unrecorded && operation.userId) await options.tasks.markUnconfirmed(operation.userId, requestId).catch(() => undefined)
       return ambiguousVideoSubmission()
@@ -880,6 +1065,7 @@ export function createAiVideoService(options: {
     const settled = observeAiOperation(options.onRequestStarted)
     try {
       const credential = await options.credentials.resolveCredential(input.group)
+      check?.()
       operation.userId = credential.userId
       if (input.expectedUserId !== undefined && input.expectedUserId !== credential.userId) {
         throw new Error('登录账号已变化，请重新运行视频生成')
@@ -890,7 +1076,9 @@ export function createAiVideoService(options: {
       const capability = resolveAiModelCapability(input.model)
       if (capability.kind !== 'video') throw new Error('当前模型不是可用的视频模型')
       await options.assets.prepareProject?.(credential.userId, input.projectId)
+      check?.()
       await options.assets.assertWritable?.(credential.userId, input.projectId)
+      check?.()
       const imageAssetIds = [
         ...(input.imageAssetId ? [input.imageAssetId] : []),
         ...(input.imageAssetIds ?? []),
@@ -921,7 +1109,7 @@ export function createAiVideoService(options: {
           images: imageAssetIds,
           videos: videoAssetIds,
           audios: audioAssetIds,
-        })
+        }, check)
         : []
       const requestBody: BodyInit = mediaParts.length > 0 ? miniMaxMultipart(body, mediaParts) : JSON.stringify(body)
       // 表单里另有几行字段和分隔，跟动辄几 MB 的素材比可以不计。
@@ -929,6 +1117,7 @@ export function createAiVideoService(options: {
         ? Buffer.byteLength(requestBody)
         : mediaParts.reduce((total, part) => total + part.bytes.byteLength, 0)
       if (operation.controller.signal.aborted) throw operation.controller.signal.reason
+      check?.()
       reservationId = await options.tasks.reserve(credential.userId)
       if (operation.controller.signal.aborted) throw operation.controller.signal.reason
       // Written before the POST so that any way of losing the reply, the app
@@ -939,17 +1128,21 @@ export function createAiVideoService(options: {
       // the outcome does turn out unclear. A record left by an earlier unclear
       // attempt under the same id stays even if this one never gets through:
       // that attempt may still have been paid for.
-      const earlierUnclear = await options.tasks.markUnconfirmed(credential.userId, requestId).catch(() => {
+      check?.()
+      const earlierUnclear = await options.tasks.markUnconfirmed(credential.userId, requestId).catch((error: unknown) => {
+        if (options.captureVideoRoute) throw error
         unrecorded = true
         return true
       })
       const forgetSubmission = async () => {
+        check?.()
         if (!earlierUnclear) await options.tasks.clearUnconfirmed(credential.userId, requestId).catch(() => undefined)
       }
       if (operation.controller.signal.aborted) {
         await forgetSubmission()
         throw operation.controller.signal.reason
       }
+      check?.()
       operation.dispatched = true
       if (unrecorded) {
         try { progress?.onSubmissionUnrecorded?.() } catch { /* the page's copy is a fallback; it must not stop paid work */ }
@@ -976,8 +1169,9 @@ export function createAiVideoService(options: {
             if (operation.controller.signal.aborted) throw error
             return { response }
           }
-        }, false, requestBytes)
+        }, false, requestBytes, { assertCurrent: check })
       } catch (error) {
+        check?.()
         if (operation.controller.signal.aborted) throw error
         // 断网、解析不出地址、连不上、代理回绝：这一单根本没出去，没扣钱。照网络原因说，也不留「结果不明」
         // 那条记录，不然这一镜一直挂着「结果不明」、重开以后还这么说（深查 W-1）。
@@ -990,6 +1184,7 @@ export function createAiVideoService(options: {
         }
         throw await unclearSubmission()
       }
+      check?.()
       const { response } = submitted
       // 提交这一下就是扣费那一下；画布跑完按这个号到用量记录里对实扣（画布完善第 2b 条第 3 步）。
       reportRelayAnswer(progress, response.headers)
@@ -1035,6 +1230,7 @@ export function createAiVideoService(options: {
         ...(input.graphRevision ? { graphRevision: input.graphRevision } : {}),
         ...(recordedPrompt ? { prompt: recordedPrompt } : {}),
       }
+      check?.()
       try {
         await options.tasks.commitReservation(reservationId, task)
         reservationId = undefined
@@ -1044,24 +1240,17 @@ export function createAiVideoService(options: {
         // 到那时再写一次（recordedLate），还写不进去才照实说记录丢了。预留不放：这一单还占着一个位置。
         recordMissing = true
       }
+      check?.()
       operation.taskId = task.taskId
       submittedTask = task
       await progress?.onStage('processing')
-      waiting = finishOnce(task, async () => {
-        const completed = await pollTask(task, credential.apiKey, operation.controller.signal, progress)
-        return downloadTask(task, credential.apiKey, operation.controller.signal, {
-          url: typeof completed.url === 'string' ? completed.url : undefined,
-          urlExpiresAt: completed.url_expires_at ?? completed.asset_expires_at,
-          contentType: typeof completed.content_type === 'string' ? completed.content_type : undefined,
-          sizeBytes: typeof completed.size_bytes === 'number' ? completed.size_bytes : undefined,
-          sha256: typeof completed.sha256 === 'string' ? completed.sha256 : undefined,
-        }, progress)
-      })
+      waiting = finishOnce(task, () => pollAndDownload(task, credential.apiKey, operation.controller.signal, check, progress))
       return await raceAbort(waiting, operation.controller.signal)
     } catch (error) {
+      check?.()
       if (operation.controller.signal.aborted) {
         if (operation.taskId) {
-          if (options.finishDispatchedAfterStop && operation.finishAfterStop && submittedTask) finishAfterStop(submittedTask, waiting)
+          if (options.finishDispatchedAfterStop && operation.finishAfterStop && submittedTask) finishAfterStop(submittedTask, waiting, check)
           if (recordMissing && submittedTask && !await recordedLate(submittedTask)) throw videoTaskRecordLostError(submittedTask.taskId, error)
           throw new Error('已停止等待；服务端可能仍在生成视频，下次启动时将继续查询')
         }
@@ -1087,7 +1276,9 @@ export function createAiVideoService(options: {
   // 停下的只是那个窗口的等待，这一单已经付过钱：另起一份按账号记的等待（跟 resumeUser 同一个键，开机续查不会再查
   // 一遍），等完存进付钱那个账号的本项目素材库，画布素材库跟着刷新。不再回报给原来那个节点。换账号、退出时
   // cancelUser、cancelAll 照样把它停下，任务记录留着，下次登录接着取回。
-  function finishAfterStop(task: StoredAiVideoTask, stopped: Promise<GeneratedAiVideoAsset> | undefined): void {
+  function finishAfterStop(
+    task: StoredAiVideoTask, stopped: Promise<GeneratedAiVideoAsset> | undefined, check: (() => void) | undefined,
+  ): void {
     const key = requestKey(-task.userId, task.taskId)
     if (active.has(key)) return
     const operation: ActiveVideoRequest = {
@@ -1103,7 +1294,9 @@ export function createAiVideoService(options: {
         // would hand back its rejection; if it got the clip just before the
         // stop, that clip is the answer and nothing is fetched twice.
         const fetched = await stopped?.catch(() => undefined)
-        const asset = fetched ?? await raceAbort(finishOnce(task, () => finishExisting(task, operation.controller.signal)), operation.controller.signal)
+        check?.()
+        const asset = fetched ?? await raceAbort(finishOnce(task, () => finishExisting(task, operation.controller.signal, check)), operation.controller.signal)
+        check?.()
         outcome = { taskId: task.taskId, assetId: asset.assetId }
       } catch (error) {
         outcome = { taskId: task.taskId, error: safeUpstreamMessage(error instanceof Error ? error.message : String(error)) }
@@ -1139,6 +1332,9 @@ export function createAiVideoService(options: {
   }
 
   async function resumeUser(userId: number): Promise<GeneratedAiVideoAsset[]> {
+    // Keep the original session even while listing, waiting for a slot or
+    // completing a stopped request. The same account can log in again.
+    const check = options.captureVideoRoute?.(userId)
     // 任务号不允许为空。清单读完前先登记这一批，换号或退出时不能漏掉仍在读盘的续查。
     const listingKey = requestKey(-userId, '')
     if (active.has(listingKey)) return []
@@ -1150,6 +1346,7 @@ export function createAiVideoService(options: {
     try {
       tasks = await raceAbort(options.tasks.list(userId), listing.controller.signal)
       if (listing.controller.signal.aborted) return []
+      check?.()
     } catch (error) {
       if (listing.controller.signal.aborted) return []
       throw error
@@ -1168,7 +1365,7 @@ export function createAiVideoService(options: {
       active.set(key, operation)
       const settled = observeAiOperation(options.onRequestStarted)
       try {
-        return await raceAbort(finishOnce(task, () => finishExisting(task, operation.controller.signal, undefined, queue)), operation.controller.signal)
+        return await raceAbort(finishOnce(task, () => finishExisting(task, operation.controller.signal, check, undefined, queue)), operation.controller.signal)
       } finally {
         if (active.get(key) === operation) active.delete(key)
         settled()
@@ -1194,11 +1391,16 @@ export function createAiVideoService(options: {
     if (!Number.isSafeInteger(userId) || userId <= 0) throw new Error('AI 视频账号标识格式错误')
     const requestId = requiredIdentifier(requestIdInput, '视频请求标识', 160)
     const key = requestKey(senderId, requestId)
+    const check = options.captureVideoRoute?.(userId)
     const task = (await options.tasks.list(userId)).find((entry) => entry.requestId === requestId)
+    check?.()
     if (!task) {
       const finished = await options.tasks.findFinished(userId, requestId)
+      check?.()
       if (finished) return finished
-      if (await options.tasks.findUnconfirmed(userId, requestId)) throw ambiguousVideoSubmission()
+      const unconfirmed = await options.tasks.findUnconfirmed(userId, requestId)
+      check?.()
+      if (unconfirmed) throw ambiguousVideoSubmission()
       return null
     }
     const operation: ActiveVideoRequest = {
@@ -1208,7 +1410,7 @@ export function createAiVideoService(options: {
     const settled = observeAiOperation(options.onRequestStarted)
     try {
       await progress?.onStage('processing')
-      return await raceAbort(finishOnce(task, () => finishExisting(task, operation.controller.signal, progress)), operation.controller.signal)
+      return await raceAbort(finishOnce(task, () => finishExisting(task, operation.controller.signal, check, progress)), operation.controller.signal)
     } catch (error) {
       if (operation.controller.signal.aborted) throw new Error('已停止等待；服务端可能仍在生成视频，下次启动时将继续查询')
       throw error
@@ -1223,9 +1425,11 @@ export function createAiVideoService(options: {
     if (!Number.isSafeInteger(userId) || userId <= 0) throw new Error('AI 视频账号标识格式错误')
     const taskId = requiredIdentifier(taskIdInput, '视频任务标识', 256)
     if (!TASK_ID_PATTERN.test(taskId)) throw new Error('视频任务标识格式错误')
+    const check = options.captureVideoRoute?.(userId)
     const task = (await options.tasks.list(userId)).find((entry) => (
       entry.userId === userId && entry.taskId === taskId
     ))
+    check?.()
     if (!task) throw new Error('当前账号没有可恢复的该视频任务')
     if (expectedProjectId !== undefined && task.projectId !== expectedProjectId) {
       throw new Error('该视频任务不属于当前画布项目')
@@ -1243,7 +1447,7 @@ export function createAiVideoService(options: {
     active.set(key, operation)
     const settled = observeAiOperation(options.onRequestStarted)
     try {
-      return await finishExisting(task, operation.controller.signal)
+      return await finishExisting(task, operation.controller.signal, check)
     } finally {
       if (active.get(key) === operation) active.delete(key)
       settled()
@@ -1290,4 +1494,4 @@ export function createAiVideoService(options: {
   }
 }
 
-export type AiVideoService = ReturnType<typeof createAiVideoService>
+export type AiVideoService = ReturnType<typeof createVideoQueue>

@@ -661,15 +661,17 @@ export function videoStudioImageSettingsToShare(draft: VideoStudioImageDraft, sh
  * MiniMax 换成「图生视频」（i2va，只收一张图）。
  */
 export function buildVideoStudioClipRequest(settings: VideoStudioSettings, shot: VideoStudioShot, requestId: string): AiVideoGenerateInput {
-  return buildVideoClipRequest({ requestId, group: settings.videoGroup, model: settings.videoModel, prompt: shot.prompt, seconds: videoStudioShotSeconds(shot, settings), aspect: settings.aspect, ...(shot.image ? { imageAssetId: shot.image.assetId } : {}) })
+  return buildVideoClipRequest({ requestId, previousRequestId: shot.requestId, group: settings.videoGroup, model: settings.videoModel, prompt: shot.prompt, seconds: videoStudioShotSeconds(shot, settings), aspect: settings.aspect, ...(shot.image ? { imageAssetId: shot.image.assetId } : {}) })
 }
 
-export interface VideoClipRequestInput { requestId: string, group: string, model: string, prompt: string, seconds: number, aspect: VideoStudioAspect, imageAssetId?: string }
+export interface VideoClipRequestInput { requestId: string, previousRequestId?: string, group: string, model: string, prompt: string, seconds: number, aspect: VideoStudioAspect, imageAssetId?: string }
 
 /** 出一段视频的请求本身：视频工作台的一个镜头和对话里「生成视频」的一句话（chat/video.ts）都从这里出，两边交给主进程的写法一样。 */
 export function buildVideoClipRequest(input: VideoClipRequestInput): AiVideoGenerateInput {
   const base = {
     requestId: input.requestId, group: input.group, model: input.model, prompt: videoStudioPlainText(input.prompt), seconds: String(input.seconds),
+    // 保留原号才是重试。未接管时，续查确认无记录后换号的新单沿用原参数。
+    ...(input.previousRequestId === input.requestId ? { recoveryRetry: true } : {}),
     ...(input.imageAssetId ? { imageAssetIds: [input.imageAssetId] } : {}),
   }
   let provider = ''

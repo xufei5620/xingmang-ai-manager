@@ -2682,6 +2682,115 @@ describe('downloaded package digest verification', () => {
   })
 })
 
+describe('Mac system requirements when leaving the classic app', () => {
+  function setup(readMacSystemVersion: () => string | null, overrides: Partial<UpdaterRuntime> = {}) {
+    const client = new FakeUpdater()
+    const service = createUpdaterService(client, {
+      currentVersion: '0.2.28', isPackaged: true, platform: 'darwin', readMacSystemVersion, ...overrides,
+    })
+    client.checkForUpdates.mockImplementation(async () => { client.emit('update-available', updateInfo('1.0.0')) })
+    return { client, service }
+  }
+
+  it.each([
+    ['startup', 'update-available', '13.0', 'arm64'],
+    ['scheduled', 'update-not-available', '13.2.1', 'x64'],
+    ['manual', 'update-available', '13.3.9', 'x64'],
+    ['manual', 'update-not-available', '13.3', 'arm64'],
+  ])('explains why %s checks cannot download %s on macOS %s (%s)', async (mode, event, systemVersion, arch) => {
+    const { client, service } = setup(() => systemVersion, { arch })
+    client.checkForUpdates.mockImplementation(async () => {
+      // The native updater may have already declined the feed's minimumSystemVersion.
+      client.emit(event, { ...updateInfo('1.0.0'), ...(event === 'update-not-available' ? { minimumSystemVersion: '22.5.0' } : {}) })
+    })
+    const phases: string[] = []
+    service.subscribe((state) => phases.push(state.phase))
+    const result = await (mode === 'startup' ? service.startup() : mode === 'scheduled' ? service.scheduledCheck() : service.check({ manual: true }))
+    expect(result).toMatchObject({
+      phase: 'error', failedStep: 'check', availableVersion: null, requiredVersion: null,
+      error: { code: 'UPDATE_MACOS_TOO_OLD', message: expect.stringMatching(/macOS 13\.4.*继续使用.*0\.2\.28/) },
+    })
+    expect(result.error?.message).toContain(systemVersion)
+    expect(phases).not.toContain('available')
+    await service.autoUpdateChanged()
+    await expect(service.download({ ignoreDiskSpace: true })).rejects.toThrow()
+    expect(client.downloadUpdate).not.toHaveBeenCalled()
+    service.dispose()
+  })
+
+  it.each(['13.4', '13.4.0', '13.5', '13.10.1', '14.0', '26.0'])('keeps automatic updates on macOS %s', async (systemVersion) => {
+    const { client, service } = setup(() => systemVersion)
+    client.downloadUpdate.mockImplementation(async () => { client.emit('update-downloaded', updateInfo('1.0.0')) })
+    await expect(service.startup()).resolves.toMatchObject({ phase: 'downloaded', availableVersion: '1.0.0', error: null })
+    expect(client.downloadUpdate).toHaveBeenCalledOnce()
+    service.dispose()
+  })
+
+  it('does not mistake an unavailable release for an unsupported Mac on a compatible system', async () => {
+    const { client, service } = setup(() => '13.4')
+    client.emit('update-not-available', { ...updateInfo('1.0.0'), minimumSystemVersion: '22.5.0' })
+    expect(service.getState()).toMatchObject({ phase: 'not-available', error: null })
+    service.dispose()
+  })
+
+  it.each([null, '', '13', '13.4oops', 'Darwin 22.5.0'])('does not guess from an invalid product version (%s)', async (version) => {
+    const { client, service } = setup(() => version)
+    await expect(service.scheduledCheck()).resolves.toMatchObject({
+      phase: 'error', availableVersion: null, requiredVersion: null,
+      error: { code: 'UPDATE_MACOS_VERSION_UNKNOWN', message: expect.stringMatching(/无法确认.*macOS 13\.4.*0\.2\.28/) },
+    })
+    expect(client.downloadUpdate).not.toHaveBeenCalled()
+    service.dispose()
+  })
+
+  it('allows a manual retry after the native product version becomes readable', async () => {
+    const { client, service } = setup(vi.fn(() => '13.4.1').mockImplementationOnce(() => { throw new Error('private details') }))
+    const result = await service.startup()
+    expect(result.error?.code).toBe('UPDATE_MACOS_VERSION_UNKNOWN')
+    expect(result.error?.message).not.toContain('private details')
+    expect(client.downloadUpdate).not.toHaveBeenCalled()
+    await expect(service.check({ manual: true })).resolves.toMatchObject({ phase: 'available', error: null })
+    await service.download()
+    expect(client.downloadUpdate).toHaveBeenCalledOnce()
+    service.dispose()
+  })
+
+  it('keeps an already downloaded classic patch when a new major release cannot run', async () => {
+    const { client, service } = setup(() => '13.3')
+    client.emit('update-downloaded', updateInfo('0.2.29'))
+    await expect(service.scheduledCheck()).resolves.toMatchObject({ phase: 'downloaded', availableVersion: '0.2.29', error: null })
+    expect(client.downloadUpdate).not.toHaveBeenCalled()
+    service.dispose()
+  })
+
+  it('rechecks the target when switching download feeds and rejects a late incompatible cache event', async () => {
+    const { client, service } = setup(() => '13.3', {
+      feedRoute: { prepare: () => undefined, fallBack: () => false, fallBackDownload: () => true },
+    })
+    client.emit('update-available', updateInfo('0.2.29'))
+    client.downloadUpdate.mockRejectedValueOnce(new Error('feed unavailable'))
+    await expect(service.download()).resolves.toMatchObject({ phase: 'error', error: { code: 'UPDATE_MACOS_TOO_OLD' } })
+    expect(client.downloadUpdate).toHaveBeenCalledOnce()
+    client.emit('update-downloaded', updateInfo('v1.0.1'))
+    expect(() => service.install()).toThrow()
+    expect(client.quitAndInstall).not.toHaveBeenCalled()
+    service.dispose()
+  })
+
+  it('does not query the Mac version for classic releases or on other platforms', async () => {
+    for (const platform of ['darwin', 'win32', 'linux'] as const) {
+      const read = vi.fn(() => '13.3')
+      const { client, service } = setup(read, { platform })
+      const version = platform === 'darwin' ? '0.2.29' : '1.0.0'
+      client.emit('update-available', updateInfo(version))
+      await service.download()
+      expect(client.downloadUpdate).toHaveBeenCalledOnce()
+      expect(read).not.toHaveBeenCalled()
+      service.dispose()
+    }
+  })
+})
+
 describe('Mac update package architecture', () => {
   const arm64Zip = 'XingMang-AI-Manager-1.1.0-Apple-Silicon-arm64.zip'
   const x64Zip = 'XingMang-AI-Manager-1.1.0-Intel-x64.zip'

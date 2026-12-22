@@ -725,6 +725,54 @@ for (const [name, limit, run] of trustedProbes) {
 const { buildUpdateSignatureScript } = compiled('update-signature')
 const { buildWindowsCliProcessProbeScript, parseWindowsCliProcessProbeOutput } = compiled('cli-process-probe')
 const { buildWindowsExecutableProductVersionScript } = compiled('system-scan-service')
+const { windowsVolumesScript } = compiled('recovery-media-root')
+
+// A virtual runner may have no qualifying disks. Exercise the real CIM import
+// and query, then force a positive result without requiring a physical disk.
+checks.push(['recovery sees only verified internal drive letters in ConstrainedLanguage', async () => {
+  const actual = (await runConstrained(windowsVolumesScript)).trim()
+  if (actual) assert.match(actual, /^[A-Z](?:\r?\n[A-Z])*$/)
+  const listing = String.raw`
+function Get-CimInstance {
+  param($ClassName)
+  switch ($ClassName) {
+    'Win32_DiskDrive' { foreach ($n in 0..4) { @{ Index=$n; PNPDeviceID="disk$n" } } }
+    'Win32_PnPEntity' { foreach ($n in 0..4) { @{ DeviceID="disk$n" } } }
+    'MSFT_Disk' {
+      @{ Number=0; BusType=17; IsOffline=$false }
+      @{ Number=1; BusType=7; IsOffline=$false }
+      @{ Number=2; BusType=11; IsOffline=$true }
+      @{ Number=3; BusType=11; IsOffline=$false }
+      @{ Number=4; BusType=11; IsOffline=$false }
+    }
+    default { throw 'unexpected disk query' }
+  }
+}
+function Invoke-CimMethod {
+  param($InputObject, $MethodName, $Arguments)
+  if ($MethodName -ne 'GetDeviceProperties' -or $Arguments.devicePropertyKeys[0] -ne 'DEVPKEY_Device_RemovalPolicy') { throw 'unexpected property query' }
+  if ($InputObject.DeviceID -eq 'disk4') { return }
+  $policy = if ($InputObject.DeviceID -eq 'disk3') { 2 } else { 1 }
+  @{ ReturnValue=0; deviceProperties=@(@{ Data=$policy }) }
+}
+function Get-CimAssociatedInstance {
+  param($InputObject, $Association)
+  if ($Association -eq 'MSFT_DiskToPartition') {
+    if ($InputObject.Number -ne 0) { throw 'unexpected partition lookup' }
+    foreach ($letter in 'C','D','E','F','G','H','I','') { @{ DriveLetter=$letter } }
+  } elseif ($Association -eq 'MSFT_PartitionToVolume') {
+    $letter = $InputObject.DriveLetter
+    if (!$letter) { throw 'unexpected volume lookup' }
+    $type = if ($letter -eq 'E') { 2 } elseif ($letter -eq 'F') { 4 } else { 3 }
+    $fs = if ($letter -eq 'G') { '' } elseif ($letter -eq 'H') { 'RAW' } else { 'NTFS' }
+    if ($letter -eq 'I') { $letter = 'J' }
+    @{ DriveLetter=$letter; DriveType=$type; FileSystem=$fs }
+  } else { throw 'unexpected association' }
+}
+`
+  const output = await runConstrained(`${listing}\n${windowsVolumesScript}`)
+  assert.deepEqual(output.trim().split(/\r?\n/), ['C', 'D'])
+}])
 
 // Where an application-control policy is enforced, the update, install and
 // signature scripts were refused as a whole too (on this runner under

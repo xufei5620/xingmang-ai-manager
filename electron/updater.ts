@@ -1,6 +1,7 @@
 import type { UpdateFileInfo, UpdateInfo } from 'builder-util-runtime'
 import type { autoUpdater } from 'electron-updater'
 import { isChineseSentence } from './chinese-sentence'
+import { resolveMacosUpdateBlock } from './macos-update-compatibility'
 import { classifyNetworkFailure, isProxyConnectionFailure, isServiceUnavailableResponse, updateNetworkFailureMessages } from './network-failure'
 import { redactSecretQueryParameters, redactSecretShapes } from './redaction-patterns'
 import type { RemoteFeatureId } from './remote-features'
@@ -440,6 +441,8 @@ export interface UpdaterRuntime {
    * 自己挑（旧行为）。
    */
   macRunsArm64?: boolean
+  /** macOS 产品版本。缺省用 Electron 的 process.getSystemVersion()。 */
+  readMacSystemVersion?: () => string | null
   installedRelease?: InstalledRelease | null
   /**
    * 每次检查前重读一遍更新目录上的状态文件，撤回名单与分批放量都以最新的为准。
@@ -1812,6 +1815,30 @@ export function createUpdaterService(
     acceptDownloadedUpdate(event)
   }
 
+  // electron-updater 在放量检查之前就可能按清单的 minimumSystemVersion 拒绝，
+  // 这时只有 update-not-available 事件。两个结果都要看本机产品版本，避免误报「已经是最新版本」。
+  const blockIncompatibleMacUpdate = (info: UpdateInfo): boolean => {
+    if (platform !== 'darwin') return false
+    const error = resolveMacosUpdateBlock(runtime.currentVersion, info.version, runtime.readMacSystemVersion)
+    if (!error) return false
+    // 后台复查不得挤掉手里已经下好的兼容版本。
+    if (probingDownloaded()) return true
+    verifiedPackage = null
+    clearDownloadRetry()
+    emit({
+      phase: 'error',
+      failedStep: 'check',
+      error,
+      checkedAt: now().toISOString(),
+      availableVersion: null,
+      releaseName: null,
+      releaseNotesText: null,
+      rollback: false,
+      progress: null,
+    })
+    return true
+  }
+
   const eventHandlers: UpdateEventHandlers = {
     // 拿手里那一版对比的那一趟，「正在检查」「没有新版本」都不进快照：手里那份照样摆着等装。
     'checking-for-update': () => {
@@ -1819,10 +1846,11 @@ export function createUpdaterService(
       emit({ phase: 'checking', progress: null, error: null })
     },
     'update-not-available': (info) => {
-      if (probingDownloaded()) return
+      if (probingDownloaded() || blockIncompatibleMacUpdate(info)) return
       applyInfo('not-available', info)
     },
     'update-available': (info) => {
+      if (blockIncompatibleMacUpdate(info)) return
       if (probingDownloaded()) {
         // 一样新（多半就是手里这份）、比它旧的都不换。比它新的顶掉它：旧的那份不再装，下面照找到新版本那样落进快照。
         if (!mayReplaceDownloaded() || !isOlderVersion(snapshot.availableVersion ?? '', info.version)) return
@@ -1852,7 +1880,7 @@ export function createUpdaterService(
       applyInfo(feedRecheck ? 'downloading' : 'available', info, { diskShortfall: null })
     },
     'update-downloaded': (event) => {
-      if (disposed) return
+      if (disposed || blockIncompatibleMacUpdate(event)) return
       downloadedPackageBytes = resolveDownloadedPackageBytes(intelMac ? buildIntelMacUpdateInfo(event) : event, event.downloadedFile)
       if (!verifyPackageDigest && !verifyPackageSignature) {
         acceptDownloadedUpdate(event)

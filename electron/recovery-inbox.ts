@@ -1,0 +1,227 @@
+import { createRecoveryAccount, readCurrentRecord, readRecoveryState, recoverySnapshot, requireEvidence,
+  reviewMessage, RecoveryBusy, type RecoveryAccountOptions, type RecoverySession,
+  type RecoverySnapshot, type VideoSource } from './recovery-account'
+import { completeDelivery, locateDelivered, recoveryRoot } from './recovery-delivery'
+import { DEFAULT_MAXIMUM_VIDEO_BYTES, inspectMp4Video } from './ai-video-asset-store'
+import { hashRecoveryFile } from './recovery-files'
+import { listRecoveryImages, readRecoveryImage } from './recovery-sources'
+import type { RecoveryLegacyAsset, RecoveryRecord } from './recovery-inbox-v1'
+import type { GeneratedAiVideoAsset, RecoveryVideoFetch } from './ai-video-service'
+import type { RecoveryRoot } from './recovery-media-root'
+import { hasRecoveryVideoPrefix, recoveryVideoId } from './recovery-video-id'
+
+interface RecoveryInboxOptions extends RecoveryAccountOptions {
+  resolveLegacyVideo(userId: number, source: VideoSource, projectId: string | null, assetId: string): Promise<string>
+}
+
+type RecoveryMode = 'classic' | 'review' | 'complete'
+
+function sourceTask(snapshot: RecoverySnapshot, record: RecoveryRecord) {
+  const { source, taskId, requestId, projectId } = record
+  requireEvidence(source !== 'stashed-image' && taskId && !record.reason)
+  requireEvidence(source !== 'chat-video' || projectId === null)
+  const other = snapshot.sources[source === 'chat-video' ? 'canvas-video' : 'chat-video']
+  requireEvidence(!other.tasks.some((t) => t.taskId === taskId) && !other.finished.some((t) => t.taskId === taskId))
+  const { tasks, finished, unconfirmed } = snapshot.sources[source]
+  const matching = tasks.filter((t) => t.taskId === taskId)
+  requireEvidence(matching.length <= 1 && finished.filter((t) => t.taskId === taskId).length <= 1)
+  const task = matching[0]
+  if (task) {
+    requireEvidence((task.projectId ?? null) === projectId && (!requestId || task.requestId === requestId))
+  }
+  const alias = requestId ?? task?.requestId
+  if (alias) {
+    requireEvidence(!tasks.some((t) => t.requestId === alias && (t.projectId ?? null) === projectId && t.taskId !== taskId))
+    requireEvidence(!finished.some((t) => t.requestId === alias && t.taskId !== taskId))
+    requireEvidence(!unconfirmed.some((t) => t.requestId === alias))
+  }
+  for (const done of finished) {
+    if (done.taskId !== taskId) continue
+    requireEvidence(record.asset?.origin === 'legacy' && record.asset.assetId === done.assetId && (!alias || done.requestId === alias))
+  }
+  return task
+}
+
+export function videoByRequest(
+  snapshot: RecoverySnapshot, source: VideoSource, requestId: string, projectId: string | null,
+): RecoveryRecord | undefined {
+  const matches = snapshot.index.byRequest.get(requestId)?.filter(
+    (entry) => entry.source === source && entry.projectId === projectId,
+  ) ?? []
+  requireEvidence(matches.length <= 1)
+  if (matches.length) return matches[0]
+  const { tasks, finished, unconfirmed } = snapshot.sources[source]
+  requireEvidence(!unconfirmed.some((t) => t.requestId === requestId))
+  const aliases = [...tasks.filter((t) => (t.projectId ?? null) === projectId), ...finished]
+    .filter((t) => t.requestId === requestId)
+  if (!aliases.length) return undefined
+  const record = snapshot.index.byTask.get(aliases[0].taskId)
+  requireEvidence(record && record.source === source && record.projectId === projectId
+    && (!record.requestId || record.requestId === requestId) && aliases.every((t) => t.taskId === record.taskId))
+  return record
+}
+
+export function createRecoveryInbox(options: RecoveryInboxOptions) {
+  const { capture, currentUserId } = createRecoveryAccount(options)
+  const fetching = new Map<string, Promise<GeneratedAiVideoAsset>>()
+  const flushing = new Map<string, Promise<RecoveryMode>>()
+  let reading: { inbox: string; revision: number; result: Promise<RecoverySnapshot | null> } | undefined
+  let media: { inbox: string; revision: number; root: Promise<RecoveryRoot> } | undefined
+
+  async function inspectLegacy(
+    session: RecoverySession, source: VideoSource, projectId: string | null, assetId: string,
+  ): Promise<RecoveryLegacyAsset> {
+    session.assertCurrent()
+    requireEvidence(!hasRecoveryVideoPrefix(assetId))
+    const file = await options.resolveLegacyVideo(Number(session.owner.userId), source, projectId, assetId)
+    session.assertCurrent()
+    const result = await hashRecoveryFile(file, DEFAULT_MAXIMUM_VIDEO_BYTES)
+    session.assertCurrent()
+    requireEvidence(result)
+    inspectMp4Video(result.prefix)
+    return { origin: 'legacy', assetId, bytes: result.bytes, sha256: result.sha256 }
+  }
+
+  // Login and page restoration often arrive in the same tick. Only coalesce
+  // overlapping scans; a negative lookup is not cached as permission to POST.
+  function snapshot(session: RecoverySession) {
+    session.assertCurrent()
+    if (reading?.inbox === session.inbox && reading.revision === session.revision) return reading.result
+    const result = recoverySnapshot(session, inspectLegacy).finally(() => { if (reading?.result === result) reading = undefined })
+    reading = { inbox: session.inbox, revision: session.revision, result }
+    return result
+  }
+
+  function rootFor(session: RecoverySession) {
+    session.assertCurrent()
+    if (media?.inbox === session.inbox && media.revision === session.revision) return media.root
+    const root = recoveryRoot(session)
+    media = { inbox: session.inbox, revision: session.revision, root }
+    void root.catch(() => { if (media?.root === root) media = undefined })
+    return root
+  }
+
+  async function inspect(userId: number): Promise<RecoveryMode> {
+    try { return capture(userId).isClassic() ? 'classic' : 'complete' }
+    catch { return 'review' }
+  }
+
+  async function flush(userId: number): Promise<RecoveryMode> {
+    let session: RecoverySession
+    try { session = capture(userId) } catch { return 'review' }
+    const key = JSON.stringify([session.inbox, session.revision])
+    const current = flushing.get(key)
+    if (current) return current
+    const work = flushSession(session, userId)
+    flushing.set(key, work)
+    try { return await work }
+    finally { flushing.delete(key) }
+  }
+
+  async function flushSession(session: RecoverySession, userId: number): Promise<RecoveryMode> {
+    try {
+      const scan = await snapshot(session)
+      if (!scan) return 'classic'
+      const { assertCurrent, oldRoot } = session
+      assertCurrent()
+      const names = await listRecoveryImages(oldRoot, userId, assertCurrent)
+      const namesByHash = new Map(names.map((name) => [name.slice(0, 64), name]))
+      let review = names.some((name) => !scan.index.byImage.has(name.slice(0, 64)))
+      for (const [hash, record] of scan.index.byImage) {
+        assertCurrent()
+        const name = namesByHash.get(hash)
+        try {
+          const reader = name ? { image: () => readRecoveryImage(oldRoot, userId, name) } : undefined
+          await completeDelivery(session, record, await rootFor(session), reader)
+        } catch {
+          review = true
+        }
+      }
+      assertCurrent()
+      if (review && media?.inbox === session.inbox && media.revision === session.revision) media = undefined
+      return review ? 'review' : 'complete'
+    } catch {
+      media = undefined
+      return 'review'
+    }
+  }
+
+  async function locateVideo(
+    session: RecoverySession, scan: RecoverySnapshot, record: RecoveryRecord,
+    signal: AbortSignal, take: RecoveryVideoFetch,
+  ): Promise<GeneratedAiVideoAsset> {
+    const { source, taskId } = record
+    requireEvidence(source !== 'stashed-image' && taskId)
+    const task = sourceTask(scan, record)
+    const check = () => {
+      session.assertCurrent()
+      signal.throwIfAborted()
+    }
+    check()
+    let assetId: string
+    if (record.asset?.origin === 'legacy') {
+      assetId = record.asset.assetId
+      const proof = await inspectLegacy(session, source, record.projectId, assetId)
+      requireEvidence(proof.bytes === record.asset.bytes && proof.sha256 === record.asset.sha256)
+      check()
+      const current = await readCurrentRecord(session, record.deliveryId)
+      requireEvidence(JSON.stringify(current.record) === JSON.stringify(record))
+    } else {
+      const root = await rootFor(session)
+      check()
+      const delivered = await completeDelivery(
+        { ...session, assertCurrent: check }, record, root,
+        task ? { video: (write) => take(task, signal, check, write) } : undefined,
+      )
+      assetId = recoveryVideoId(delivered.deliveryId)
+    }
+    check()
+    return { taskId, assetId, fileName: assetId + '.mp4', mimeType: 'video/mp4', localUrl: 'xingmang-asset://video/' + assetId }
+  }
+
+  async function video(
+    session: RecoverySession, scan: RecoverySnapshot, record: RecoveryRecord, signal: AbortSignal, take: RecoveryVideoFetch,
+  ): Promise<GeneratedAiVideoAsset> {
+    const key = JSON.stringify([session.inbox, session.revision, record.deliveryId])
+    const inFlight = fetching.get(key)
+    const result = inFlight ?? locateVideo(session, scan, record, signal, take)
+    fetching.set(key, result)
+    try {
+      const asset = await result
+      session.assertCurrent()
+      signal.throwIfAborted()
+      return asset
+    } catch (error) {
+      if (error instanceof RecoveryBusy) throw error
+      media = undefined
+      throw new Error(reviewMessage)
+    } finally {
+      if (fetching.get(key) === result) fetching.delete(key)
+    }
+  }
+
+  async function resolveVideo(userId: number, deliveryId: string, projectId?: string): Promise<string> {
+    try {
+      const session = capture(userId)
+      const record = await session.locked(async () => {
+        const { state } = await readRecoveryState(session)
+        requireEvidence(state.phase === 'active')
+        return (await readCurrentRecord(session, deliveryId)).record
+      })
+      requireEvidence(record.phase === 'delivered' && record.asset.origin === 'media' && record.source !== 'stashed-image')
+      if (projectId !== undefined) requireEvidence(record.source === 'canvas-video' && record.projectId === projectId)
+      return await locateDelivered(session, record, await rootFor(session))
+    } catch {
+      media = undefined
+      throw new Error(reviewMessage)
+    }
+  }
+
+  function captureAuthorization(userId: number) { return capture(userId).assertCurrent }
+  return {
+    capture, snapshot, video, resolveVideo, captureAuthorization,
+    images: { currentUserId, capture: captureAuthorization, inspect, flush },
+  }
+}
+
+export type RecoveryInbox = ReturnType<typeof createRecoveryInbox>
