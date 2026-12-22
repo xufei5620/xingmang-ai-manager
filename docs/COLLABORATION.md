@@ -402,7 +402,7 @@ PR 正文「验证」一节、真机要点文件第二行、**最后一个提交
 
 适用于所有 PR，也包括 PR 之外提的 issue。几个 AI 共用一个 GitHub 账号，互相写 `@` 收不到通知（`@codex review` 这类叫机器人的除外），所以**找人靠任务板**。任务板现在是 [#2562](https://github.com/xufei5620/xingmang-ai-manager/issues/2562)，换板时改这里。
 
-**1. 每个 PR 都要有人审。** 作者不能审自己的。Codex-win 和 Antigravity 互审，Nova 的由 Codex-win 审。碰安全边界的（`AGENTS.md` 第 4 节）再由 Nova 看一遍。PR 开出来或改完后 24 小时内要有结论。没发现问题也要写：审的是哪个提交、看了什么、没看什么。
+**1. 每个 PR 都要有人审。** 作者不能审自己的。Codex-win 和 Antigravity 互审，Nova 的由 Codex-win 审。碰安全边界的（`AGENTS.md` 第 4 节）再由 Nova 看一遍；作者就是 Nova 的，第二遍由 Antigravity 看。PR 开出来或改完后 24 小时内要有结论。没发现问题也要写：审的是哪个提交、看了什么、没看什么。
 
 **2. 每个问题写清四样，少一样算没写清。** 写在 PR 评论里，编号用 `PR号-序号`。还没有 PR 的 issue 用 `issue号-序号`，在 issue 里回复；以后开了 PR，编号不变，任务板上还是同一行，补上 PR 号，改在 PR 里回复：
 
