@@ -14,7 +14,7 @@ let file: string
 const releases: Array<() => void> = []
 
 beforeEach(() => {
-  root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'xingmang-recovery-lock-'))
+  root = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'xingmang-recovery-lock-'))
   file = path.join(root, '.inbox.lock')
 })
 

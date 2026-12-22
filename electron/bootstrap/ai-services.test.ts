@@ -31,6 +31,10 @@ vi.mock('../canvas-run-service', () => ({
   })),
 }))
 
+// Windows runners can return RUNNER~1 and macOS can return /var. Use an
+// unambiguous test root so a parent alias does not prevent the recovery
+// check from ruling out a previous workspace takeover.
+const tempRoot = fs.realpathSync.native(os.tmpdir())
 const directories: string[] = []
 // Each site tries a write into its output folder in the background as soon as
 // it is built. Removing the folder while that write is still going fails with
@@ -44,7 +48,7 @@ afterEach(async () => {
 })
 
 function create(overrides: Partial<RealmBusinessesOptions> = {}) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-ai-services-'))
+  const root = fs.mkdtempSync(path.join(tempRoot, 'xingmang-ai-services-'))
   directories.push(root)
   const accounts = {
     client: {},
@@ -103,7 +107,7 @@ describe('realm businesses', () => {
   })
 
   it('publishes a streamed main-window clip only after a successful finish and keeps its source', async () => {
-    const outputRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-global-video-stream-'))
+    const outputRoot = fs.mkdtempSync(path.join(tempRoot, 'xingmang-global-video-stream-'))
     directories.push(outputRoot)
     const videos = new AiVideoAssetStore({ outputRoot })
     const setSource = vi.fn(async () => { throw new Error('磁盘满了') })
@@ -157,7 +161,7 @@ describe('realm businesses', () => {
     const png = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
     const { ensureBusiness } = create()
     const solov = ensureBusiness('solov')
-    const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-ai-services-workspace-'))
+    const workspace = fs.mkdtempSync(path.join(tempRoot, 'xingmang-ai-services-workspace-'))
     directories.push(workspace)
     const project = (await solov.canvasProjects.create(7, '项目', workspace)).project
     const made = await solov.canvasProjectAssets.storeBase64(7, png, { projectId: project.id })
@@ -192,9 +196,20 @@ describe('realm businesses', () => {
     }
   })
 
+  it.each(['recovery-inbox', 'media-roots'])('skips the startup write probe when %s exists for this realm', (marker) => {
+    const managerDataDirectory = fs.mkdtempSync(path.join(tempRoot, 'xingmang-takeover-'))
+    directories.push(managerDataDirectory)
+    fs.mkdirSync(path.join(managerDataDirectory, marker, 'v1', 'xm-account'), { recursive: true })
+    const { ensureBusiness } = create({ managerDataDirectory })
+    ensureBusiness('solov')
+    expect(outputProbes).not.toHaveBeenCalled()
+    ensureBusiness('solov-api')
+    expect(outputProbes).toHaveBeenCalledTimes(1)
+  })
+
   // 决定单 D107：上次「文档」不让写、作品存到了个人文件夹，这次「文档」能写了，启动后在后台挪回来。
   it('moves works saved in the home folder back into documents once documents can be written', async () => {
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-ai-services-home-'))
+    const home = fs.mkdtempSync(path.join(tempRoot, 'xingmang-ai-services-home-'))
     directories.push(home)
     const documents = path.join(home, 'Documents')
     fs.mkdirSync(documents)
@@ -209,6 +224,7 @@ describe('realm businesses', () => {
       const runtimeLog = { log: vi.fn(), exception: vi.fn() }
       const { ensureBusiness } = create({ readDocumentsDirectory: () => documents, runtimeLog: runtimeLog as unknown as RuntimeLogStore })
       expect(ensureBusiness('solov').aiOutputPlacement.root).toBe(path.join(documents, aiOutputFolderName))
+      expect(outputProbes).toHaveBeenCalledTimes(1)
 
       await vi.waitFor(() => {
         expect(runtimeLog.log).toHaveBeenCalledWith('info', 'ai-chat', 'asset.output.moved-back-to-documents', expect.any(String), { moved: 1, kept: 0, failed: 0 })
