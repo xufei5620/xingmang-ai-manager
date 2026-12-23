@@ -9,7 +9,8 @@ import { AiAssetStore } from '../../../electron/ai-asset-store'
 import { AiAudioAssetStore } from '../../../electron/ai-audio-asset-store'
 import { AiVideoAssetStore } from '../../../electron/ai-video-asset-store'
 import { CanvasProjectAssetManager, createCanvasProjectAssetContext } from '../../../electron/canvas-project-asset-manager'
-import { toCanvasNode, toWorkflowNode, type CanvasNode } from '../App'
+import { toCanvasNode, toWorkflowNode } from '../App'
+import type { CanvasNode } from '../nodes/WorkflowNodes'
 import { canvasCapabilities } from '../host-capabilities'
 import { emptyCanvasAssetPage, type CanvasAssetSummary, type CanvasListedAssetSummary } from '../host'
 import { applyCatalogClipDurationToNodes } from '../library/media-assets'
@@ -136,6 +137,7 @@ describe('2570-11: legacy canvas project readonly open across asset load and aut
           data: {
             prompt: '原始旁白提示词',
             model: '',
+            status: 'idle',
             result: {
               kind: 'audio',
               assetId: globalAudio.assetId,
@@ -162,7 +164,7 @@ describe('2570-11: legacy canvas project readonly open across asset load and aut
           updatedAt: seededUpdatedAt,
           lastOpenedAt: seededLastOpenedAt,
           workspaceDirectory: workspaceDir,
-          workflow: initialWorkflow,
+          workflow: JSON.parse(serializeWorkflow(initialWorkflow)) as Record<string, unknown>,
         },
         null,
         2,

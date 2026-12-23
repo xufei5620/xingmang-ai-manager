@@ -86,7 +86,7 @@
 | :--- | :--- | :---: | :---: | :--- |
 | `vendor/orca/src/renderer/src/components/native-chat/attachments/uploads/native-chat-resolved-path-ownership.ts` | `#2616` | 修改（+2/-2 行） | G | `2562-4`：`stripPreserveNotice` 仅剥除 `preserveNotice`，保留 `canClearNotice` |
 | `vendor/orca/src/renderer/src/components/native-chat/attachments/intake/use-native-chat-external-attachments.test.tsx` | `#2616` | 修改（+8/-1 行） | G | `2562-4`：断言保留 `canClearNotice`，修复 Test #3 后台 staging 未等待完导致 `2562-5` mock 状态污染的竞态 |
-| `vendor/orca/src/renderer/src/components/native-chat/attachments/intake/use-native-chat-external-attachments-ime.test.tsx` | 新增 | 新增（+197/-0 行） | G | `2562-4`：独立的 4 场景 IME 组字结算前拒止/超限提示保护与纯成功清零回归测试（满足 `oxlint` 800 行上限） |
+| `vendor/orca/src/renderer/src/components/native-chat/attachments/intake/use-native-chat-external-attachments-ime.test.tsx` | 新增 | 新增（+208/-0 行） | G | `2562-4`：独立的 4 场景 IME 组字结算前拒止/超限提示保护与纯成功清零回归测试（满足 `oxlint` 800 行上限） |
 | `vendor/orca/config/scripts/worktree-storage/reclaim-release-test-caches.mjs` | `@2c4d6387` | 删除（-427 行） | G | `2616-2`：删除导入已裁 `tests/e2e/.../release-checkout-publication.ts` 的清理脚本 |
 | `vendor/orca/config/scripts/worktree-storage/reclaim-release-test-caches.test.mjs` | `@2c4d6387` | 删除（-166 行） | G | `2616-2`：随对应脚本同步删除 |
 | `vendor/orca/config/scripts/workflow/source-routing/pr-e2e-source-routing.test.mjs` | `@2c4d6387` | 删除（-182 行） | G | `2616-2`：仅校验已裁 `tests/e2e/` 路径路由的上游测试 |
