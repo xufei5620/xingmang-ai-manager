@@ -1,5 +1,4 @@
 import { StorageError } from "@infinite-canvas/shared/storage-data";
-import { getReferenceMediaUnavailableReason, type ReferenceMediaUsage } from "@infinite-canvas/shared/model-http";
 import { useMemo } from "react";
 import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
@@ -154,27 +153,6 @@ export function pickPersistedConfigPreferences(raw: unknown): Partial<AiConfig> 
         }
     }
     return picked;
-}
-
-export function resolveModelScriptId(config: AiConfig, value: string | undefined, capability: ModelCapability = "video"): string | undefined {
-    if (!value) return undefined;
-    const foundModel = findGroupModel(config, value)?.model;
-    if (foundModel) {
-        return foundModel.scriptId || defaultCallScriptId(foundModel.name, foundModel.capability);
-    }
-    return defaultCallScriptId(modelOptionName(value), capability);
-}
-
-export function getVideoReferenceUnavailableReason(
-    config: AiConfig,
-    modelValue: string | undefined,
-    usage: Omit<ReferenceMediaUsage, "scriptId" | "model"> = {},
-): string | null {
-    if (!modelValue) return null;
-    const foundModel = findGroupModel(config, modelValue)?.model;
-    const modelName = foundModel?.name ?? modelOptionName(modelValue);
-    const scriptId = foundModel?.scriptId || defaultCallScriptId(modelName, foundModel?.capability ?? "video");
-    return getReferenceMediaUnavailableReason({ ...usage, scriptId, model: modelName });
 }
 
 type ConfigStore = {

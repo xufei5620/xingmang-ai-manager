@@ -14,7 +14,7 @@ import { createBrowserWorkspaceConfig } from "../services/workspace-config/brows
 import { initializeWorkspaceConfig, type WorkspaceConfigAdapter } from "../services/workspace-config/runtime";
 import { loadWorkspaceConfig } from "../stores/use-workspace-config-store";
 
-export const XINGMANG_ADAPTER_UNAVAILABLE_MESSAGE = "星芒宿主桥暂未接入，该能力当前暂时不可用。";
+export const XINGMANG_ADAPTER_UNAVAILABLE_MESSAGE = "这个功能还没接好，暂时不能用";
 
 export type XingmangAdapters = {
     storage: StorageAdapter;

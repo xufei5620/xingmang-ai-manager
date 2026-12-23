@@ -2,94 +2,6 @@ import { z } from "zod";
 import type { VideoTaskIdentity } from "./model-execution.js";
 import type { ModelCallUpstream } from "./model-calls.js";
 
-export const PUBLIC_URL_REFERENCE_SCRIPT_IDS = [
-    "wan-video",
-    "kling-video",
-    "hailuo-video",
-    "vidu-video",
-    "agnes-video",
-    "seedance-video",
-] as const;
-
-export const PUBLIC_URL_REFERENCE_DISABLED_MESSAGE =
-    "当前版本暂不支持参考素材外链上传，已停用依赖参考素材外链的视频模式与调用方式；请改用文生视频或支持本地素材直传的模型。";
-
-export type ReferenceMediaUsage = {
-    scriptId?: string;
-    model?: string;
-    videoMode?: string;
-    imageCount?: number;
-    videoCount?: number;
-    audioCount?: number;
-    images?: ReadonlyArray<Pick<ModelMediaInput, "url" | "storageKey">>;
-    videos?: ReadonlyArray<Pick<ModelMediaInput, "url" | "storageKey">>;
-    audios?: ReadonlyArray<Pick<ModelMediaInput, "url" | "storageKey">>;
-};
-
-function countMedia(list: ReadonlyArray<Pick<ModelMediaInput, "url" | "storageKey">> | undefined, explicitCount?: number) {
-    return typeof explicitCount === "number" ? explicitCount : (list?.length ?? 0);
-}
-
-function isRemoteHttpMedia(item: Pick<ModelMediaInput, "url" | "storageKey">) {
-    return !item.storageKey && typeof item.url === "string" && /^https?:/i.test(item.url);
-}
-
-function isSeedanceProviderAssetUrl(url: string) {
-    return url.startsWith("asset:") && !/^asset:\/\/(images|media)\//.test(url);
-}
-
-/**
- * 判定当前视频调用方式 + 模式 + 参考素材组合是否依赖已停用的外链上传（toPublicUrl）。
- * 命中时返回前端与运行期共用的明确停用原因，未命中返回 null。
- */
-export function getReferenceMediaUnavailableReason(usage: ReferenceMediaUsage): string | null {
-    const scriptId = usage.scriptId ?? "";
-    const model = (usage.model ?? "").toLowerCase();
-    const imageCount = countMedia(usage.images, usage.imageCount);
-    const videoCount = countMedia(usage.videos, usage.videoCount);
-    const audioCount = countMedia(usage.audios, usage.audioCount);
-    const referenceMode = usage.videoMode === "reference";
-
-    if (scriptId === "wan-video") {
-        if (model.includes("-kf2v") || model.includes("-s2v")) {
-            return "当前版本暂不支持参考素材外链上传，已停用依赖参考素材的 Wan 首尾帧/音频驱动模型。";
-        }
-        if (referenceMode || imageCount > 0 || videoCount > 0 || audioCount > 0) {
-            return PUBLIC_URL_REFERENCE_DISABLED_MESSAGE;
-        }
-        return null;
-    }
-
-    if (scriptId === "kling-video" || scriptId === "hailuo-video" || scriptId === "vidu-video") {
-        if (referenceMode || imageCount > 0) {
-            return PUBLIC_URL_REFERENCE_DISABLED_MESSAGE;
-        }
-        return null;
-    }
-
-    if (scriptId === "agnes-video") {
-        if (referenceMode || imageCount > 0 || videoCount > 0 || audioCount > 0) {
-            return PUBLIC_URL_REFERENCE_DISABLED_MESSAGE;
-        }
-        return null;
-    }
-
-    if (scriptId === "seedance-video") {
-        const hasUploadedVideo = videoCount > 0 && (
-            !usage.videos?.length ||
-            usage.videos.some((video) => video.storageKey || !video.url || !isSeedanceProviderAssetUrl(video.url))
-        );
-        const hasRemoteHttpImage = Boolean(usage.images?.some(isRemoteHttpMedia));
-        const hasRemoteHttpAudio = Boolean(usage.audios?.some(isRemoteHttpMedia));
-        if (hasUploadedVideo || hasRemoteHttpImage || hasRemoteHttpAudio) {
-            return "当前版本暂不支持参考视频或远端外链素材转换上传，请移除相关素材或改用其他模型。";
-        }
-        return null;
-    }
-
-    return null;
-}
-
 export const modelErrorMessages = {
     MODEL_LIST_AUTH: "无法获取模型列表，请检查分组密钥和访问权限。",
     MODEL_LIST_LIMITED: "获取模型列表的请求过于频繁或额度不足，请稍后重试。",
@@ -119,7 +31,7 @@ export const modelErrorMessages = {
     MODEL_TASK_MISSING: "找不到这个生成任务，请确认当前打开的是提交任务时的工作区。",
     MODEL_UNAVAILABLE: "无法连接本地程序，请重新打开启动时显示的地址后重试。",
     MODEL_RESULT_MISSING: "未能读取生成结果，请稍后查询任务或检查模型配置。",
-    SCRIPT_STORAGE_REQUIRED: PUBLIC_URL_REFERENCE_DISABLED_MESSAGE,
+    SCRIPT_STORAGE_REQUIRED: "当前版本暂不支持参考素材外链上传，已停用依赖参考素材外链的视频模式与调用方式；请改用文生视频或支持本地素材直传的模型。",
     SCRIPT_STORAGE_PUBLIC_URL_REQUIRED: "当前版本暂不支持参考素材外链上传，已停用依赖外链访问的参考素材模式。",
     SCRIPT_STORAGE_UPLOAD_FAILED: "当前版本暂不支持参考素材外链转换上传，请改用文生视频或支持本地素材直传的模型。",
     SCRIPT_VIDEO_REFERENCES_UNSUPPORTED: "此调用方式不支持当前参考素材组合，请按脚本说明调整素材或更换调用方式。",

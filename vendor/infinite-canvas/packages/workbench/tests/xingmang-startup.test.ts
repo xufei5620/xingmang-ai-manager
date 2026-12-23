@@ -150,7 +150,7 @@ test("startXingmang 零 fetch 启动且未接入宿主适配器显式报不可�
         await assert.rejects(op, (error) => {
             assert.ok(error instanceof Error);
             assert.equal(error.message, XINGMANG_ADAPTER_UNAVAILABLE_MESSAGE);
-            assert.match(error.message, /暂时不可用/);
+            assert.match(error.message, /暂时不能用/);
             return true;
         });
     }

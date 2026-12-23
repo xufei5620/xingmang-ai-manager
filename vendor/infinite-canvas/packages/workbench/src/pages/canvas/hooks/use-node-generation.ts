@@ -25,7 +25,7 @@ import { requestEdit, requestGeneration, requestImageQuestion } from "@workbench
 import { requestAudioGeneration } from "@workbench/services/api/audio";
 import { createVideoGenerationTask, isVideoTaskFailed, resolveGeneratedVideo, videoChannelFingerprint, waitForVideoGenerationTask } from "@workbench/services/api/video";
 import type { UploadedFile } from "@workbench/services/file-storage";
-import { getVideoReferenceUnavailableReason, useConfigStore, useEffectiveConfig, type AiConfig } from "@workbench/stores/use-config-store";
+import { useConfigStore, useEffectiveConfig, type AiConfig } from "@workbench/stores/use-config-store";
 import { useAssetStore } from "@workbench/stores/use-asset-store";
 import { getDataUrlByteSize } from "@workbench/lib/image-utils";
 import { fitNodeSize } from "@workbench/lib/canvas/canvas-node-size";
@@ -545,16 +545,6 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
                 }
 
                 if (mode === "video") {
-                    const referenceReason = getVideoReferenceUnavailableReason(generationConfig, generationConfig.model, {
-                        videoMode: generationConfig.videoMode,
-                        images: generationContext.referenceImages,
-                        videos: generationContext.referenceVideos,
-                        audios: generationContext.referenceAudios,
-                    });
-                    if (referenceReason) {
-                        toast.error(referenceReason, workbenchMessageOptions.error);
-                        throw new ModelExecutionError("SCRIPT_STORAGE_REQUIRED", referenceReason);
-                    }
                     const metadata = {
                         webVideoSubmissionId, webVideoTask: undefined, model: generationConfig.model, size: generationConfig.size,
                         seconds: generationConfig.videoSeconds, vquality: generationConfig.vquality, generateAudio: generationConfig.videoGenerateAudio,
@@ -728,18 +718,6 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
             if (!prompt && !(node.type === CanvasNodeType.Image && useReferenceImages)) {
                 toast.warning("找不到提示词，无法重试", workbenchMessageOptions.warning);
                 throw new PluginError("PLUGIN_OPERATION_FAILED");
-            }
-            if (node.type === CanvasNodeType.Video) {
-                const referenceReason = getVideoReferenceUnavailableReason(generationConfig, generationConfig.model, {
-                    videoMode: generationConfig.videoMode,
-                    images: retryImages,
-                    videos: saved?.videos ?? context?.referenceVideos,
-                    audios: saved?.audios ?? context?.referenceAudios,
-                });
-                if (referenceReason) {
-                    toast.error(referenceReason, workbenchMessageOptions.error);
-                    throw new ModelExecutionError("SCRIPT_STORAGE_REQUIRED", referenceReason);
-                }
             }
             setRunningNodeId(node.id);
             const webVideoSubmissionId = node.type === CanvasNodeType.Video && !models.tasks ? crypto.randomUUID() : undefined;

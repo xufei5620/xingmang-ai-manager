@@ -4,7 +4,7 @@ import type { AddressInfo } from "node:net";
 import test from "node:test";
 import { executeModel, type SavedCallScripts } from "@infinite-canvas/model-runtime/execute";
 import { builtinCallScripts } from "@infinite-canvas/model-runtime/call-scripts/builtin";
-import { ModelExecutionError, PUBLIC_URL_REFERENCE_DISABLED_MESSAGE, getReferenceMediaUnavailableReason } from "@infinite-canvas/shared/model-http";
+import { ModelExecutionError } from "@infinite-canvas/shared/model-http";
 import type { StorageAdapter, StorageCollection } from "@infinite-canvas/shared/storage";
 import { initializeNetwork, network } from "../src/services/network/runtime";
 import { initializeStorage, storage } from "../src/services/storage/runtime";
@@ -92,46 +92,7 @@ function findBuiltinScript(id: string) {
     return script.source;
 }
 
-test("getReferenceMediaUnavailableReason 覆盖全部 6 个外链脚本与豁免场景（2623-3）", () => {
-    assert.ok(getReferenceMediaUnavailableReason({ scriptId: "wan-video", model: "wan2.1-kf2v-plus" }));
-    assert.ok(getReferenceMediaUnavailableReason({ scriptId: "wan-video", model: "wan2.2-s2v" }));
-    assert.equal(getReferenceMediaUnavailableReason({ scriptId: "wan-video", model: "wan2.6-t2v", videoMode: "frames", imageCount: 0 }), null);
-    assert.equal(getReferenceMediaUnavailableReason({ scriptId: "wan-video", model: "wan2.6-t2v", videoMode: "frames", imageCount: 1 }), PUBLIC_URL_REFERENCE_DISABLED_MESSAGE);
-    assert.equal(getReferenceMediaUnavailableReason({ scriptId: "wan-video", model: "wan2.6-t2v", videoMode: "reference", imageCount: 0 }), PUBLIC_URL_REFERENCE_DISABLED_MESSAGE);
-
-    for (const scriptId of ["kling-video", "hailuo-video", "vidu-video"] as const) {
-        assert.equal(getReferenceMediaUnavailableReason({ scriptId, videoMode: "frames", imageCount: 0 }), null);
-        assert.equal(getReferenceMediaUnavailableReason({ scriptId, videoMode: "frames", imageCount: 1 }), PUBLIC_URL_REFERENCE_DISABLED_MESSAGE);
-        assert.equal(getReferenceMediaUnavailableReason({ scriptId, videoMode: "reference", imageCount: 0 }), PUBLIC_URL_REFERENCE_DISABLED_MESSAGE);
-    }
-
-    assert.equal(getReferenceMediaUnavailableReason({ scriptId: "agnes-video", videoMode: "frames" }), null);
-    assert.equal(getReferenceMediaUnavailableReason({ scriptId: "agnes-video", videoMode: "frames", imageCount: 1 }), PUBLIC_URL_REFERENCE_DISABLED_MESSAGE);
-    assert.equal(getReferenceMediaUnavailableReason({ scriptId: "agnes-video", videoMode: "frames", audioCount: 1 }), PUBLIC_URL_REFERENCE_DISABLED_MESSAGE);
-    assert.equal(getReferenceMediaUnavailableReason({ scriptId: "agnes-video", videoMode: "reference" }), PUBLIC_URL_REFERENCE_DISABLED_MESSAGE);
-
-    assert.equal(getReferenceMediaUnavailableReason({
-        scriptId: "seedance-video",
-        videoMode: "reference",
-        images: [{ storageKey: "images:local-1" }],
-        audios: [{ storageKey: "media:local-audio-1" }],
-        videos: [{ url: "asset:ark-video-123" }],
-    }), null);
-    assert.ok(getReferenceMediaUnavailableReason({
-        scriptId: "seedance-video",
-        images: [{ url: "https://example.com/ref.png" }],
-    }));
-    assert.ok(getReferenceMediaUnavailableReason({
-        scriptId: "seedance-video",
-        videos: [{ storageKey: "media:local-video-1" }],
-    }));
-
-    for (const scriptId of ["openai-video", "gemini-video", "xai-video", "grok2api-video"] as const) {
-        assert.equal(getReferenceMediaUnavailableReason({ scriptId, videoMode: "reference", imageCount: 2 }), null);
-    }
-});
-
-test("真实 createBrowserScriptHost + executeModel 对参考素材外链零出网报错，纯文生正常送达（2623-3）", async (t) => {
+test("真实 createBrowserScriptHost + executeModel 对全部 6 个外链视频脚本带参考素材零出网报错，纯文生正常送达（2623-3）", async (t) => {
     ensureRuntimesInitialized();
     const { createBrowserScriptHost } = await import("../src/services/api/model-plugin");
 
@@ -157,10 +118,14 @@ test("真实 createBrowserScriptHost + executeModel 对参考素材外链零出�
 
     const scripts = builtinScriptsState();
 
-    for (const [scriptId, model] of [
-        ["kling-video", "kling-v2-1"],
-        ["hailuo-video", "MiniMax-Hailuo-02"],
-        ["vidu-video", "viduq1"],
+    for (const [scriptId, model, media] of [
+        ["wan-video", "wan2.6-i2v", { images: ["blob:http://127.0.0.1/local-frame-1"], videos: [], audios: [] }],
+        ["kling-video", "kling-v2-1", { images: ["blob:http://127.0.0.1/local-frame-1"], videos: [], audios: [] }],
+        ["hailuo-video", "MiniMax-Hailuo-02", { images: ["blob:http://127.0.0.1/local-frame-1"], videos: [], audios: [] }],
+        ["vidu-video", "viduq1", { images: ["blob:http://127.0.0.1/local-frame-1"], videos: [], audios: [] }],
+        ["agnes-video", "agnes-video-1", { images: ["blob:http://127.0.0.1/local-frame-1"], videos: [], audios: [] }],
+        ["seedance-video", "doubao-seedance-1-5-pro", { images: ["https://example.com/ref.png"], videos: [], audios: [] }],
+        ["seedance-video", "doubao-seedance-1-5-pro", { images: [], videos: ["blob:http://127.0.0.1/local-video-1"], audios: [] }],
     ] as const) {
         await assert.rejects(
             () => executeModel(
@@ -185,11 +150,7 @@ test("真实 createBrowserScriptHost + executeModel 对参考素材外链零出�
                         watermark: false,
                         mode: "frames",
                     },
-                    inputs: async () => ({
-                        images: ["blob:http://127.0.0.1/local-frame-1"],
-                        videos: [],
-                        audios: [],
-                    }),
+                    inputs: async () => media,
                 },
                 createBrowserScriptHost(),
             ),

@@ -254,7 +254,6 @@ type OptionHighlightItemProps = {
     value: string;
     selected: boolean;
     disabled?: boolean;
-    title?: string;
     roundedClassName?: string;
     className?: string;
     onClick: () => void;
@@ -265,7 +264,6 @@ export function OptionHighlightItem({
     value,
     selected,
     disabled = false,
-    title,
     roundedClassName = "rounded-[8px]",
     className,
     onClick,
@@ -277,7 +275,6 @@ export function OptionHighlightItem({
         <button
             type="button"
             disabled={disabled}
-            title={title}
             aria-pressed={selected}
             className={cn(
                 "relative cursor-pointer border-0 bg-transparent text-sm transition-[color,opacity,transform] duration-150 active:scale-[0.97] motion-reduce:active:scale-100 disabled:cursor-not-allowed disabled:opacity-35",
