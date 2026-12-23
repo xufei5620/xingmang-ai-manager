@@ -110,7 +110,7 @@ export function clipDurationForMediaChip(
   return hasAsset ? requestedClipDurationSeconds(requestedSeconds) : undefined
 }
 
-const CATALOG_FILLED_DURATION = Symbol('catalogFilledDuration')
+const CATALOG_FILLED_DURATION = Symbol.for('xingmang.canvas.catalogFilledDuration')
 
 type CatalogDurationAssetRef = AssetRef & { [CATALOG_FILLED_DURATION]?: true }
 
