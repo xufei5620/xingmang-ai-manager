@@ -7,6 +7,7 @@ import { chatImageWorkActive } from '../../chat-image-work'
 import { ToastProvider } from '../../ui'
 import { AccountBalanceContext } from '../app/balance-context'
 import { createAccountBalanceStore } from '../app/balance-store'
+import type { BillingEstimateBridge } from '../app/use-billing-estimate'
 import { createChatTransfer } from '../chat/transfer'
 import '../../app.css'
 import './browser-fixture'
@@ -55,15 +56,19 @@ let nextSong: { name: string, seconds: number, frequency: number } | 'unreadable
 // 地址带 ?models=held 时各分组先不回模型表，等测试叫 releaseModels：页面刚打开、模型还没读完就点生成的那一下（#1489 R28-4）。
 const modelsHeld = query.get('models') === 'held'
 const heldModels: Array<() => void> = []
-// 地址带 ?balance=1234.5 时挂上真应用那份余额仓库，读回这个数（确认框里那句「当前余额」）；不带 = 外壳手上没有余额。
+// 两种订阅都让余额为零，确认能付时不应被拦下；unnamed 在套餐列表里找不到名字。
+const billing = query.get('billing')
+const subscribed = billing === 'subscription' || billing === 'unnamed'
+let subscriptionReadFails = billing === 'failed'
+// 没有订阅时，带 ?balance=1234.5 让真应用那份余额仓库读回这个数；不带 = 外壳手上没有余额。
 // 再带 balanceScope 时仓库停在那个账号上：换账号那一下，页面不能报上一个账号的余额。
-const balanceQuery = query.get('balance')
+const balanceQuery = subscribed ? '0' : query.get('balance')
 const balanceStore = balanceQuery === null ? null : createAccountBalanceStore({
   read: async () => ({ quota: Number(balanceQuery) * 500_000, usedQuota: 0, quotaPerUnit: 500_000, quotaDisplayType: 'USD', usdExchangeRate: 7.3, displayAmount: Number(balanceQuery) }),
 })
 balanceStore?.setScope(query.get('balanceScope') ?? 'xm-account:7')
 // 地址带 ?prices=1 时价格表回下面这几行（主进程已经乘好分组倍率，同个人中心价格表那条通道）：确认框里那句「预计约 $x」。
-// 不带 = 一行都没有，确认框照旧只报余额。同一个模型在别的分组价不同，确认框得按这次用的分组报。
+// 不带 = 一行都没有，扣费来源不确定。同一个模型在别的分组价不同，确认框得按这次用的分组报。
 const priceList: AccountPriceList = query.get('prices') === '1'
   ? { rows: [
     { model: 'grok-imagine-video-1.5', group: '图片模型', kind: 'call', perCall: 0.8 },
@@ -100,7 +105,7 @@ function storedProjects(scope: string): { index: string | null, projects: Record
 // 存视频草稿的那条通道一共应答了几次、下一次要不要报错（这台电脑上存不下）。
 let projectWrites = 0
 let projectWritesFail: boolean | 'throw' = false
-const bridge: VideoStudioBridge & VideoStudioPriceBridge & VideoStudioLibraryBridge = {
+const bridge: VideoStudioBridge & VideoStudioPriceBridge & VideoStudioLibraryBridge & BillingEstimateBridge = {
   readVideoStudioProjects: async (scope) => {
     const stored = storedProjects(scope)
     return { index: stored.index, projects: Object.entries(stored.projects).map(([key, content]) => ({ key, content })) }
@@ -119,6 +124,24 @@ const bridge: VideoStudioBridge & VideoStudioPriceBridge & VideoStudioLibraryBri
   },
   reportRendererError: async (payload) => { record('report', payload) },
   getAccountPriceList: async () => { record('prices'); return priceList },
+  getAccountSubscriptionSelf: async () => {
+    record('subscription')
+    if (subscriptionReadFails) throw new Error('模拟订阅读取失败')
+    const now = Date.now()
+    const activeSubscriptions = subscribed ? [{
+      id: 1, planId: 7, status: 'active', source: 'test', amountTotal: 5_000_000, amountUsed: 500_000,
+      startedAt: new Date(now - 86_400_000).toISOString(), endsAt: new Date(now + 86_400_000).toISOString(), nextResetAt: null,
+    }] : []
+    return { billingPreference: 'subscription_first', activeSubscriptions, allSubscriptions: activeSubscriptions }
+  },
+  getAccountSubscriptionPlans: async () => {
+    record('subscription-plans')
+    return billing === 'subscription' ? [{
+      id: 7, title: query.has('long-title') ? 'MockPlan'.repeat(16) : '模拟套餐 A', subtitle: '', priceAmount: 10, currency: 'USD', durationUnit: 'day', durationValue: 2, customSeconds: 0,
+      allowBalancePay: false, allowWalletOverflow: false, maxPurchasePerUser: 0, totalAmount: 5_000_000, upgradeGroup: '', downgradeGroup: '',
+      quotaResetPeriod: 'never', quotaResetCustomSeconds: 0, stripePriceId: null, creemProductId: null, waffoPancakeProductId: null,
+    }] : []
+  },
   listAiChatGroups: async () => { record('groups'); return groups },
   prepareAiChatGroup: async (group) => {
     record('prepare', group)
@@ -255,6 +278,7 @@ declare global {
       askFirst(): { restartWork: string[], imageWork: boolean }
       tryImport(): Promise<string>
       balance(): number | null
+      failSubscriptionReads(value: boolean): void
       /** 左边那一列里会列出来的视频，新的在前；open 是现在开着的那一条。 */
       films(): Array<{ id: string, name: string, progress: string, open: boolean, busy: boolean }>
       busyIds(): string[]
@@ -328,6 +352,7 @@ window.videoStudioPage = {
     try { await transfer.importConversations([], ['一句话']); return 'ok' } catch (error) { return String(error) }
   },
   balance: () => balanceStore?.getSnapshot().balance?.displayAmount ?? null,
+  failSubscriptionReads: (value) => { subscriptionReadFails = value },
   films: () => host.library?.items.map((item) => ({ id: item.id, name: videoStudioItemName(item), progress: videoStudioDraftProgress(item.project), open: item.id === host.session?.openId, busy: host.session?.isBusy(item.id) ?? false })) ?? [],
   busyIds: () => [...(host.session?.busyIds ?? [])],
   mountedIds: () => [...(host.session?.mountedIds ?? [])],

@@ -9,7 +9,6 @@ import { writeSharedImageSettings, type SharedImageSettings } from './image-sett
 import { answerHistoryFlushRequests } from './storage'
 import { createChatTransfer } from './transfer'
 import { ChatPage, type ChatPageCreate, type ChatPageVideo } from './ChatPage'
-import { videoStudioQuoteText } from '../video-studio/prices'
 import { ToastProvider } from '../../ui'
 import { OnlineStatusContext, useBrowserOnline } from '../shell/useOnlineStatus'
 
@@ -75,14 +74,39 @@ const videoBridge: ChatVideoBridge = {
   openAiVideo: async (assetId) => { record('video-open', assetId) },
   saveAiVideo: async (assetId, suggestedName) => { record('video-save', { assetId, suggestedName }); if (query.has('videoSaveFail')) throw videoError('video:save', missingAiAssetMessages.video); return { saved: !query.has('saveCancel') } },
 }
-// 「创作」页给对话页的那一份：价目、余额、做过的视频。真应用里在 CreatePage，这里是定死的假数据。
+// 「创作」页给对话页的那一份。订阅可付时把钱包清零，防止确认框拿钱包代替订阅。
 const videoPrices: Record<string, number> = { 'grok-imagine-video-1.5': 0.25 }
+const videoBilling = query.get('billing')
+const videoBalance = videoBilling === 'subscription' ? 0 : 12.4
+const quotaPerUnit = 1_000
 const videoFilms = [{ id: 'film-cat', title: '橘猫回家', detail: '4 个镜头' }, { id: 'film-full', title: '新品口红 15 秒', detail: '12 个镜头，已满', full: true }]
 const createVideo: ChatPageVideo = {
   access: query.get('videoAccess') === 'unsupported' ? 'unsupported' : query.get('videoAccess') === 'suspended' ? 'suspended' : 'ready',
-  quote: (model) => videoStudioQuoteText(videoPrices[model] ?? null, 1, true),
+  site: query.has('sub2api') ? 'solov-api' : 'solov',
+  perCallUsd: (model, group) => group === 'group-a' && !query.has('sub2api') ? videoPrices[model] ?? null : null,
+  isPriceFresh: () => !query.has('stale-price'),
   refreshPrices: () => record('video-prices'),
-  balance: query.has('noBalance') ? null : '$12.40',
+  balance: query.has('noBalance') ? null : { quota: videoBalance * quotaPerUnit, usedQuota: 0, quotaPerUnit, quotaDisplayType: 'USD', usdExchangeRate: 1, displayAmount: videoBalance },
+  billing: {
+    getAccountSubscriptionSelf: async () => {
+      record('subscription-self')
+      if (videoBilling === 'failed') throw new Error('订阅读取失败')
+      const now = Date.now()
+      const activeSubscriptions = videoBilling === 'subscription' ? [{
+        id: 1, planId: 7, status: 'active', source: 'test', groupName: 'group-a', amountTotal: 1_000, amountUsed: 500,
+        startedAt: new Date(now - 86_400_000).toISOString(), endsAt: new Date(now + 86_400_000).toISOString(), nextResetAt: null,
+      }] : []
+      return { billingPreference: 'subscription_first', activeSubscriptions, allSubscriptions: activeSubscriptions }
+    },
+    getAccountSubscriptionPlans: async () => {
+      record('subscription-plans')
+      return [{
+        id: 7, title: query.has('long-title') ? 'MockPlan'.repeat(16) : '模拟套餐 A', subtitle: '', priceAmount: 1, currency: 'USD', durationUnit: 'day', durationValue: 2, customSeconds: 0,
+        allowBalancePay: false, allowWalletOverflow: false, maxPurchasePerUser: 0, totalAmount: 1_000, upgradeGroup: '', downgradeGroup: '',
+        quotaResetPeriod: 'never', quotaResetCustomSeconds: 0, stripePriceId: null, creemProductId: null, waffoPancakeProductId: null,
+      }]
+    },
+  },
   films: videoFilms,
   addClip: (filmId, source, made) => {
     record('video-compose', { filmId, source, made })
@@ -218,6 +242,7 @@ const bridge: ChatBridge = {
   getAccountSession: async () => ({ authenticated: true, account: { userId, username: `fixture-${userId}`, quota: 10, usedQuota: 0, group: 'default', role: 1 } }),
   reportRendererError: async (payload) => { record('log', payload) },
 }
+const chatBridge = (videoFeature ? { ...bridge, ...videoBridge } : bridge) as XingmangApi
 // 退出前主进程那一问（electron/chat-history-flush.ts）：App 一挂上就接着，这里在模块里接，聊天页换账号、卸下都还在。
 const flushListeners = new Set<(request: AiChatHistoryFlushRequest) => void>()
 const flushAnswers = new Map<string, () => void>()
@@ -282,6 +307,6 @@ function Fixture() {
     // 视频工作台的出图框点了「生成图片」时做的那一下：往两边共用的那一份里记（融合第 4 步）。
     shareImageSettings: (settings) => writeSharedImageSettings(scope, settings),
   }
-  return <ToastProvider testId="chat-toasts"><OnlineStatusContext.Provider value={{ offline: !online, checking: false, recheck: noRecheck }}><ChatPage bridge={(videoFeature ? { ...bridge, ...videoBridge } : bridge) as XingmangApi} create={create} accountScope={scope} active={active} openParameters={openParameters} onParametersOpened={() => setOpenParameters(false)} /></OnlineStatusContext.Provider></ToastProvider>
+  return <ToastProvider testId="chat-toasts"><OnlineStatusContext.Provider value={{ offline: !online, checking: false, recheck: noRecheck }}><ChatPage bridge={chatBridge} create={create} accountScope={scope} active={active} openParameters={openParameters} onParametersOpened={() => setOpenParameters(false)} /></OnlineStatusContext.Provider></ToastProvider>
 }
 createRoot(document.getElementById('root')!).render(query.has('strict') ? <StrictMode><Fixture /></StrictMode> : <Fixture />)

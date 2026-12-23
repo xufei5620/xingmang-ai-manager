@@ -5283,12 +5283,13 @@ test('a film opens from the column into its workbench on the right, and is renam
 })
 
 // —— 融合第 2 步：对话里出好的一段视频「添加到视频」，接到左边那一列里的视频上 ——
-async function makeChatVideo(page, prompt) {
+async function makeChatVideo(page, prompt, expectedBilling) {
   const made = (await fixtureCalls(page, 'generateAiVideo')).length
   await page.getByTestId('chat-composer-input').fill(prompt)
   await page.getByTestId('chat-send').click()
   const confirm = page.getByTestId('chat-confirm')
   await confirm.waitFor()
+  if (expectedBilling) await confirm.getByText(expectedBilling).waitFor()
   const said = await confirm.locator('p').first().textContent()
   await confirm.getByRole('button', { name: '开始生成', exact: true }).click()
   await page.waitForFunction((count) => window.v2Test.calls.filter((entry) => entry.method === 'generateAiVideo').length > count, made)
@@ -5317,7 +5318,8 @@ test('a video made in a conversation is priced from the account price list, join
     await page.waitForFunction(() => window.v2Test.calls.some((entry) => entry.method === 'getAccountPriceList'))
 
     // 确认框里的价钱是这个账号价目里的，余额是首页那一个数。
-    assert.equal(await makeChatVideo(page, '橘猫推开家门'), '用「grok-imagine-video-1.5」生成 1 段、5 秒，单独计费，预计约 $0.25（估算）。当前余额 $12.40。')
+    const billing = '预计扣费来源：API。当前余额 $12.40。'
+    assert.equal(await makeChatVideo(page, '橘猫推开家门', billing), '用「grok-imagine-video-1.5」生成 1 段、5 秒，单独计费，预计约 $0.25（估算）。' + billing)
     const firstClip = (await fixtureCalls(page, 'generateAiVideo'))[0][0].requestId.replace(/[^A-Za-z0-9_-]/g, '').padEnd(43, 'c').slice(0, 43)
 
     // 菜单里就是左边那一列的视频：名字、几个镜头。
