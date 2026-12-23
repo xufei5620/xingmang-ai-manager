@@ -290,6 +290,56 @@ describe('AI chat streaming service', () => {
     expect(events.every(({ senderId, event }) => senderId !== 11 || event.type === 'canceled')).toBe(true)
   })
 
+  it('only stops the requesting account while a stream is waiting for credentials', async () => {
+    const credential = credentialCoordinator()
+    const resolve = credential.resolveCredential
+    let release!: () => void
+    const waiting = new Promise<void>((done) => { release = done })
+    credential.resolveCredential = async (group) => {
+      await waiting
+      return { ...await resolve(group), userId: group === 'other' ? 8 : 7 }
+    }
+    const fetchImpl = vi.fn<TestFetch>(async () => sseResponse([encoder.encode('data: [DONE]\n\n')]))
+    const events: AiChatStreamEvent[] = []
+    const service = createAiChatService({
+      credentialCoordinator: credential, fetchImpl, emit: (_sender, event) => events.push(event),
+    })
+    try {
+      service.start({ ...startInput(1, 'first'), expectedUserId: 7 })
+      service.start({ ...startInput(1, 'second'), group: 'other', expectedUserId: 8 })
+      expect(service.cancel(1, 'first', 8)).toBe(false)
+      expect(service.cancelUser(9)).toBe(0)
+      expect(service.cancelUser(7)).toBe(1)
+      expect(service.cancelUser(7)).toBe(0)
+      expect(service.activeCount()).toBe(1)
+      release()
+      await service.whenIdle()
+      expect(fetchImpl).toHaveBeenCalledOnce()
+      expect(events.map(({ requestId, type }) => [requestId, type])).toEqual([
+        ['first', 'canceled'], ['second', 'complete'],
+      ])
+    } finally {
+      service.dispose()
+      release()
+    }
+  })
+
+  it('checks the account on individual stops before and after a stream resolves its credentials', async () => {
+    const fetchImpl = vi.fn<TestFetch>(async () => controlledSseResponse().response)
+    const service = createAiChatService({ credentialCoordinator: credentialCoordinator(), fetchImpl, emit: vi.fn() })
+    try {
+      service.start({ ...startInput(1, 'bound'), expectedUserId: 7 })
+      service.start(startInput(1, 'unbound'))
+      expect(service.cancel(1, 'unbound', 7)).toBe(false)
+      expect(service.cancel(1, 'bound', 7)).toBe(true)
+      await vi.waitFor(() => expect(fetchImpl).toHaveBeenCalledOnce())
+      expect(service.cancel(1, 'unbound', 8)).toBe(false)
+      expect(service.cancel(1, 'unbound', 7)).toBe(true)
+    } finally {
+      service.dispose()
+    }
+  })
+
   it('cancelSender and cancelUser terminate only requests they own', async () => {
     const streams = [controlledSseResponse(), controlledSseResponse(), controlledSseResponse()]
     let nextStream = 0
@@ -873,6 +923,47 @@ describe('AI chat streaming service', () => {
     service.dispose()
   })
 
+  it('cancels a pending storyboard only for its account and rejects a changed credential before submission', async () => {
+    const coordinator = credentialCoordinator()
+    const fetchImpl = vi.fn<TestFetch>()
+    const service = createAiChatService({ credentialCoordinator: coordinator, fetchImpl, emit: vi.fn() })
+    const input = { ...startInput(), expectedUserId: 7 }
+    const pending = service.completeOnce(input)
+    const wrong = service.cancelUser(8)
+    const stopped = service.cancelUser(7)
+    const repeated = service.cancelUser(7)
+    await expect(pending).rejects.toThrow('已取消')
+    expect([wrong, stopped, repeated]).toEqual([0, 1, 0])
+    await expect(service.completeOnce({ ...input, expectedUserId: 8 })).rejects.toThrow('账号已切换')
+    expect(fetchImpl).not.toHaveBeenCalled()
+    service.dispose()
+  })
+
+  it('preserves cancellation when a pending storyboard credential fails', async () => {
+    const coordinator = credentialCoordinator()
+    vi.mocked(coordinator.resolveCredential).mockRejectedValueOnce(new Error('unavailable'))
+    const fetchImpl = vi.fn<TestFetch>()
+    const service = createAiChatService({ credentialCoordinator: coordinator, fetchImpl, emit: vi.fn() })
+    const pending = service.completeOnce({ ...startInput(), expectedUserId: 7 })
+    expect(service.cancelUser(7)).toBe(1)
+    await expect(pending).rejects.toThrow('已取消')
+    expect(fetchImpl).not.toHaveBeenCalled()
+    service.dispose()
+  })
+
+  it('tracks the resolved account for a completeOnce request without a preselected user', async () => {
+    const stream = controlledSseResponse()
+    const fetchImpl = vi.fn<TestFetch>(async () => stream.response)
+    const service = createAiChatService({ credentialCoordinator: credentialCoordinator(), fetchImpl, emit: vi.fn() })
+    const pending = service.completeOnce(startInput())
+    const result = expect(pending).rejects.toThrow('已取消')
+    await vi.waitFor(() => expect(fetchImpl).toHaveBeenCalledOnce())
+    const counts = [service.cancelUser(8), service.cancelUser(7), service.cancelAll()]
+    await result
+    expect(counts).toEqual([0, 1, 0])
+    service.dispose()
+  })
+
   it('stops a completeOnce request while the key is still being prepared, before anything is sent', async () => {
     const coordinator = credentialCoordinator()
     const resolveCredential = coordinator.resolveCredential
@@ -1177,6 +1268,22 @@ describe('AI chat time limits for long-thinking models', () => {
 describe('AI chat attached images', () => {
   const first = 'A'.repeat(43)
   const second = 'B'.repeat(43)
+
+  it('stops a stream with changed account credentials before reading images or sending', async () => {
+    const fetchImpl = vi.fn<TestFetch>()
+    const readChatImage = vi.fn(async () => 'data:image/png;base64,AAAA')
+    const events: AiChatStreamEvent[] = []
+    const service = createAiChatService({
+      credentialCoordinator: credentialCoordinator(), fetchImpl, readChatImage,
+      emit: (_sender, event) => events.push(event),
+    })
+    service.start({ ...startInput(), expectedUserId: 8, messages: [{ role: 'user', content: '看图', images: [first] }] })
+    await service.whenIdle()
+    expect(readChatImage).not.toHaveBeenCalled()
+    expect(fetchImpl).not.toHaveBeenCalled()
+    expect(events).toEqual([expect.objectContaining({ code: 'credential-error' })])
+    service.dispose()
+  })
 
   it('reads attached images for the credential account and sends them as image parts', async () => {
     const bodies: unknown[] = []

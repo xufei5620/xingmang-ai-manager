@@ -6,6 +6,7 @@ import path from 'node:path'
 import { BrowserWindow, dialog, type IpcMainInvokeEvent, type OpenDialogOptions, type WebContents } from 'electron'
 import { assetThumbnailUrl } from '../../asset-thumbnail'
 import { BoundedOperationQueue } from '../../bounded-operation-queue'
+import { raceAbort } from '../../bounded-response'
 import { CanvasGenerationAdmission } from '../../canvas-generation-admission'
 import { AiAnswerCutOffError } from '../../ai-answer-cut-off'
 import type { AiAudioAssetStore } from '../../ai-audio-asset-store'
@@ -414,8 +415,13 @@ export function createAiVideoProgressForwarder(sender: WebContents, requestId: s
 
 export function registerAiVideoHandlers(ctx: IpcHandlerContext): void {
   const { options, registerTrustedHandler, accountService, externalShell } = ctx
-  // 正在写的分镜，按「窗口:请求」记；停下、关窗都从这里找。
-  const plans = new Map<string, AbortController>()
+  // 分镜和片段共用停止通道。片段交给视频服务后仍占着请求号，免得重发的那次挡住原来的停止请求。
+  interface VideoRequest {
+    userId: number
+    controller: AbortController
+    handedOff: boolean
+  }
+  const requests = new Map<string, VideoRequest>()
   // 页面自己最多同时出三段（useVideoStudio.ts）；主进程照画布那套（canvas-window.ts）按窗口再兜一层，
   // 页面出错或被投毒时不能借这条通道连发付费视频。正常用碰不到这两个上限。
   const generation = new CanvasGenerationAdmission()
@@ -426,8 +432,10 @@ export function registerAiVideoHandlers(ctx: IpcHandlerContext): void {
     observedSenders.add(sender)
     sender.once('destroyed', () => {
       options.videoService?.cancelSender(sender.id)
-      for (const [key, controller] of plans) {
-        if (key.startsWith(`${sender.id}:`)) controller.abort()
+      for (const [key, request] of requests) {
+        if (!key.startsWith(`${sender.id}:`)) continue
+        requests.delete(key)
+        if (!request.handedOff) request.controller.abort()
       }
       generation.releaseOwner(sender.id)
       transfers.get(sender.id)?.shutdown()
@@ -465,64 +473,86 @@ export function registerAiVideoHandlers(ctx: IpcHandlerContext): void {
     return options.audioAssets
   }
 
+  const runRequest = async <T>(
+    sender: WebContents, requestId: string, kind: 'plan' | 'clip', run: (request: VideoRequest) => Promise<T>,
+  ): Promise<T> => {
+    const userId = currentUserId()
+    const key = `${sender.id}:${requestId}`
+    if (requests.has(key)) throw new Error(kind === 'plan' ? '该分镜正在生成，请等待完成' : '该视频请求正在处理中')
+    const stopped = kind === 'plan' ? '已停止生成分镜' : '已取消视频请求'
+    if (sender.isDestroyed()) throw new Error(stopped)
+    observeSender(sender)
+    const request = { userId, controller: new AbortController(), handedOff: false }
+    const { signal } = request.controller
+    requests.set(key, request)
+    try {
+      // 只拦新交出去的；接回上次没等到的（video:resume）照旧，那一段已经扣过钱。
+      const checking = options.remoteFeatures?.assertOn('video-studio', videoStudioOffMessage)
+      await (checking && raceAbort(checking, signal))
+      signal.throwIfAborted()
+      return await run(request)
+    } catch (error) {
+      if (signal.aborted) throw new Error(stopped)
+      throw error
+    } finally {
+      if (requests.get(key) === request) requests.delete(key)
+    }
+  }
+
   registerTrustedHandler('video-studio:plan', async (event, input: unknown) => {
     const chatService = options.chatService
     if (!chatService) throw new Error('AI聊天服务未就绪')
     const parsed = parseVideoStudioPlanInput(input)
-    currentUserId()
-    await options.remoteFeatures?.assertOn('video-studio', videoStudioOffMessage)
-    observeSender(event.sender)
-    const key = `${event.sender.id}:${parsed.requestId}`
-    if (plans.has(key)) throw new Error('该分镜正在生成，请等待完成')
-    const controller = new AbortController()
-    plans.set(key, controller)
-    const { system, user } = buildVideoStudioPlanMessages(parsed)
-    const ask = () => chatService.completeOnce({
-      group: parsed.group,
-      model: parsed.model,
-      messages: [{ role: 'system', content: system }, { role: 'user', content: user }],
-      parameters: { temperature: planTemperature },
-      signal: controller.signal,
-    })
-    try {
-      // 只有模型答了、但答出来读不懂时才再问一次（同画布的剧本解析）。请求本身失败
-      // （断网、超时、余额不足）再发一次只会多扣一次钱，结果还是一样。
-      const first = await ask()
+    return runRequest(event.sender, parsed.requestId, 'plan', async ({ userId, controller }) => {
+      const { system, user } = buildVideoStudioPlanMessages(parsed)
+      const ask = () => chatService.completeOnce({
+        expectedUserId: userId,
+        group: parsed.group,
+        model: parsed.model,
+        messages: [{ role: 'system', content: system }, { role: 'user', content: user }],
+        parameters: { temperature: planTemperature },
+        signal: controller.signal,
+      })
       try {
-        return parseVideoStudioPlanJson(first, parsed)
+        // 只有模型答了、但答出来读不懂时才再问一次（同画布的剧本解析）。请求本身失败
+        // （断网、超时、余额不足）再发一次只会多扣一次钱，结果还是一样。
+        const first = await ask()
+        try {
+          return parseVideoStudioPlanJson(first, parsed)
+        } catch (error) {
+          if (controller.signal.aborted) throw error
+        }
+        return parseVideoStudioPlanJson(await ask(), parsed)
       } catch (error) {
-        if (controller.signal.aborted) throw error
+        // 分镜写到一半被截断，再问一次多半照样截断，还多扣一次钱；不重发，直接说清怎么改（D10）。
+        if (error instanceof AiAnswerCutOffError && error.cutOff === 'length') throw new Error(videoStudioPlanTooLongMessage)
+        throw error
       }
-      return parseVideoStudioPlanJson(await ask(), parsed)
-    } catch (error) {
-      if (controller.signal.aborted) throw new Error('已停止生成分镜')
-      // 分镜写到一半被截断，再问一次多半照样截断，还多扣一次钱；不重发，直接说清怎么改（D10）。
-      if (error instanceof AiAnswerCutOffError && error.cutOff === 'length') throw new Error(videoStudioPlanTooLongMessage)
-      throw error
-    } finally {
-      if (plans.get(key) === controller) plans.delete(key)
-    }
+    })
   })
 
   registerTrustedHandler('video:generate', async (event, input: unknown) => {
     const videoService = options.videoService
     if (!videoService) throw new Error('视频服务未就绪')
     const parsed = parseAiVideoGenerateInput(input)
-    const expectedUserId = currentUserId()
-    // 只拦新交出去的；接回上次没等到的（video:resume）照旧，那一段已经扣过钱。
-    await options.remoteFeatures?.assertOn('video-studio', videoStudioOffMessage)
-    observeSender(event.sender)
-    flushPageStorage(event.sender)
-    // 这一镜的请求号现在跟着分镜存在主进程的文件里（video-studio:write-projects，页面在发这一单之前先发那一次保存）：
-    // 等它写完再交给服务端，强退、断电以后重开才找得回已经付了钱的这一单（同上面 flushPageStorage 防的那件事）。
-    // 保存自己失败了不拦这一单（idle 不会抛），页面那边另有「存不下这份分镜」的提示。
-    await options.videoStudioProjects?.idle()
-    const asset = await generation.run(event.sender.id, () => videoService.generate(
-      event.sender.id,
-      { ...parsed, expectedUserId },
-      createAiVideoProgressForwarder(event.sender, parsed.requestId),
-    ))
-    return toAiVideoClip(asset)
+    return runRequest(event.sender, parsed.requestId, 'clip', async (request) => {
+      flushPageStorage(event.sender)
+      // 这一镜的请求号现在跟着分镜存在主进程的文件里（video-studio:write-projects，页面在发这一单之前先发那一次保存）：
+      // 等它写完再交给服务端，强退、断电以后重开才找得回已经付了钱的这一单（同上面 flushPageStorage 防的那件事）。
+      // 保存自己失败了不拦这一单（idle 不会抛），页面那边另有「存不下这份分镜」的提示。
+      const saving = options.videoStudioProjects?.idle()
+      await (saving && raceAbort(saving, request.controller.signal))
+      request.controller.signal.throwIfAborted()
+      const asset = await generation.run(event.sender.id, () => {
+        request.handedOff = true
+        return videoService.generate(
+          event.sender.id,
+          { ...parsed, expectedUserId: request.userId },
+          createAiVideoProgressForwarder(event.sender, parsed.requestId),
+        )
+      })
+      return toAiVideoClip(asset)
+    })
   })
 
   // 视频剪辑页重开时接回上次没等到的片段（关了软件、刷新了页面）。只按请求号查这个账号自己的任务记录，
@@ -539,13 +569,14 @@ export function registerAiVideoHandlers(ctx: IpcHandlerContext): void {
 
   registerTrustedHandler('video:cancel', (event, requestId: unknown) => {
     const id = requiredString(requestId, '视频请求标识', 160)
-    const plan = plans.get(`${event.sender.id}:${id}`)
-    if (plan && !plan.signal.aborted) {
-      plan.abort()
+    const userId = currentUserIdOrNull(currentUserId)
+    if (userId === null) return { canceled: false, mayStillComplete: false }
+    const request = requests.get(`${event.sender.id}:${id}`)
+    if (request && (request.userId !== userId || request.controller.signal.aborted)) return { canceled: false, mayStillComplete: false }
+    if (request && !request.handedOff) {
+      request.controller.abort()
       return { canceled: true, mayStillComplete: false }
     }
-    const session = accountService.getSessionState()
-    const userId = session.authenticated ? session.account?.userId : undefined
     return options.videoService?.cancel(event.sender.id, id, userId) ?? { canceled: false, mayStillComplete: false }
   })
 

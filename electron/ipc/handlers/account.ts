@@ -206,6 +206,7 @@ export function registerAccountHandlers(ctx: IpcHandlerContext): void {
       if (previous.authenticated && previous.account) {
         options.chatService?.cancelUser(previous.account.userId)
         options.imageService?.cancelUser(previous.account.userId)
+        options.videoService?.cancelUser(previous.account.userId)
       }
       options.paymentWindow.destroy()
       await finishSavedSwitch(id, previousOwner, accountService.getSessionState())

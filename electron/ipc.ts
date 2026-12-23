@@ -350,7 +350,7 @@ export interface IpcRegistrationOptions {
   /** Text files a chat message carries: the picker and the read happen here, the renderer only gets the text. */
   chatTextFiles?: ChatTextFileService
   // 视频剪辑页出视频片段；片段和拼好的成片都放进这个全局作品库（画布的全局素材也是它）。
-  videoService?: Pick<AiVideoService, 'generate' | 'resumeRequest' | 'cancel' | 'cancelSender' | 'cancelAll'>
+  videoService?: Pick<AiVideoService, 'generate' | 'resumeRequest' | 'cancel' | 'cancelSender' | 'cancelUser' | 'cancelAll'>
   videoAssets?: Pick<AiVideoAssetStore, 'readOwned' | 'storeComposed' | 'resolveOwnedFilePath' | 'saveAs'>
     & Partial<Pick<AiVideoAssetStore, 'readOwnedRange' | 'beginComposedWrite'>>
   // 「创作 › 作品库」列当前账号做过的图片和视频（融合第 3 步）。只用它不读文件的那一个列法；改名、删除这些主窗口不碰。

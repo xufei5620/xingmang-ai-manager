@@ -147,10 +147,9 @@ interface MiniMaxMediaPart {
   fileName: string
 }
 
-function ownedBy(operation: ActiveVideoRequest, expectedUserId: number | undefined): boolean {
-  if (expectedUserId === undefined) return true
+function ownedBy(operation: ActiveVideoRequest, userId: number): boolean {
   const owner = operation.userId ?? operation.expectedUserId
-  return owner === undefined || owner === expectedUserId
+  return owner !== undefined && owner === userId
 }
 
 function requestKey(senderId: number, requestId: string): string {
@@ -880,6 +879,7 @@ export function createAiVideoService(options: {
     const settled = observeAiOperation(options.onRequestStarted)
     try {
       const credential = await options.credentials.resolveCredential(input.group)
+      operation.controller.signal.throwIfAborted()
       operation.userId = credential.userId
       if (input.expectedUserId !== undefined && input.expectedUserId !== credential.userId) {
         throw new Error('登录账号已变化，请重新运行视频生成')
@@ -1121,7 +1121,9 @@ export function createAiVideoService(options: {
   function cancel(senderId: number, requestIdInput: string, expectedUserId?: number): AiVideoCancelResult {
     const requestId = requiredIdentifier(requestIdInput, '视频请求标识', 160)
     const operation = active.get(requestKey(senderId, requestId))
-    if (!operation || !ownedBy(operation, expectedUserId) || operation.controller.signal.aborted) return { canceled: false, mayStillComplete: false }
+    if (!operation || operation.controller.signal.aborted || (expectedUserId !== undefined && !ownedBy(operation, expectedUserId))) {
+      return { canceled: false, mayStillComplete: false }
+    }
     operation.finishAfterStop = true
     operation.controller.abort(new Error('用户停止等待视频生成'))
     return { canceled: true, mayStillComplete: operation.dispatched }
@@ -1280,7 +1282,7 @@ export function createAiVideoService(options: {
     cancel,
     /** finishDispatched：客户关画布、在关窗框里选停止时给 true，已付钱的那几单接着取回（见 finishAfterStop）；切换账号不给。 */
     cancelSender: (senderId: number, stop: { finishDispatched?: boolean } = {}) => cancelMatching((operation) => operation.senderId === senderId, stop.finishDispatched === true),
-    cancelUser: (userId: number) => cancelMatching((operation) => operation.userId === userId),
+    cancelUser: (userId: number) => cancelMatching((operation) => ownedBy(operation, userId)),
     cancelAll: () => cancelMatching(() => true),
     /** 还有视频在出或在取回（闲时自动装更新要等它们做完）。 */
     hasActiveRequests: () => active.size > 0,

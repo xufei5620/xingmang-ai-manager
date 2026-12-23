@@ -189,10 +189,9 @@ interface ActiveImageRequest {
   onSettled: () => void
 }
 
-function ownedBy(operation: ActiveImageRequest, expectedUserId: number | undefined): boolean {
-  if (expectedUserId === undefined) return true
+function ownedBy(operation: ActiveImageRequest, userId: number): boolean {
   const owner = operation.userId ?? operation.expectedUserId
-  return owner === undefined || owner === expectedUserId
+  return owner !== undefined && owner === userId
 }
 
 function requestKey(senderId: number, requestId: string): string {
@@ -437,6 +436,7 @@ export function createAiImageService(options: {
       }, timeoutMs)
       try {
         const credential = await options.credentials.resolveCredential(input.group)
+        signal.throwIfAborted()
         operation.userId = credential.userId
         if (input.expectedUserId !== undefined && credential.userId !== input.expectedUserId) {
           throw new Error('登录账号已变化，请重新运行图片生成')
@@ -871,7 +871,9 @@ export function createAiImageService(options: {
   function cancel(senderId: number, requestIdInput: string, expectedUserId?: number): AiImageCancelResult {
     const requestId = requiredRequestId(requestIdInput)
     const operation = active.get(requestKey(senderId, requestId))
-    if (!operation || !ownedBy(operation, expectedUserId)) return { canceled: false, mayStillComplete: false }
+    if (!operation || (expectedUserId !== undefined && !ownedBy(operation, expectedUserId))) {
+      return { canceled: false, mayStillComplete: false }
+    }
     return cancelOperation(operation, 'user', '用户停止生图')
   }
 
@@ -887,7 +889,7 @@ export function createAiImageService(options: {
   function cancelUser(userId: number): number {
     let canceled = 0
     for (const operation of active.values()) {
-      if (operation.userId !== userId) continue
+      if (!ownedBy(operation, userId)) continue
       if (cancelOperation(operation, 'account', '账号已切换').canceled) canceled += 1
     }
     return canceled

@@ -35,9 +35,12 @@ export function registerAiChatHandlers(ctx: IpcHandlerContext): void {
       options.imageService?.cancelSender(sender.id)
     })
   }
-  const currentChatUserId = (): number => {
+  const signedInUserId = (): number | undefined => {
     const session = accountService.getSessionState()
-    const userId = session.authenticated ? session.account?.userId : undefined
+    return session.authenticated ? session.account?.userId : undefined
+  }
+  const currentChatUserId = (): number => {
+    const userId = signedInUserId()
     if (!userId) throw new Error('请先登录账号')
     return userId
   }
@@ -45,7 +48,7 @@ export function registerAiChatHandlers(ctx: IpcHandlerContext): void {
     if (!options.chatService) throw new Error('AI聊天服务未就绪')
     observeChatSender(event.sender)
     const parsed = parseAiChatStartInput(input)
-    return options.chatService.start({ senderId: event.sender.id, ...parsed })
+    return options.chatService.start({ ...parsed, senderId: event.sender.id, expectedUserId: currentChatUserId() })
   })
   registerTrustedHandler('chat:generate-image', (event, input: unknown) => {
     if (!options.imageService) throw new Error('生图服务未就绪')
@@ -65,8 +68,10 @@ export function registerAiChatHandlers(ctx: IpcHandlerContext): void {
   })
   registerTrustedHandler('chat:cancel', (event, requestId: unknown) => {
     const id = requiredString(requestId, 'AI聊天请求标识', 160)
-    const chatCanceled = options.chatService?.cancel(event.sender.id, id) ?? false
-    const imageCanceled = options.imageService?.cancel(event.sender.id, id)
+    const userId = signedInUserId()
+    if (!userId) return { canceled: false, mayStillComplete: false }
+    const chatCanceled = options.chatService?.cancel(event.sender.id, id, userId) ?? false
+    const imageCanceled = options.imageService?.cancel(event.sender.id, id, userId)
       ?? { canceled: false, mayStillComplete: false }
     return {
       canceled: chatCanceled || imageCanceled.canceled,
