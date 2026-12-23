@@ -233,7 +233,7 @@
 
 - **Codex**。从星芒建一条对话，目标是在同一 `CODEX_HOME`、同一服务商下，Codex 桌面端和命令行都能看到并接着聊。分别核对列表和续聊结果，不能只凭目录中有记录就判定通过。
 - **Claude**。[Claude Desktop 的侧边栏](https://code.claude.com/docs/en/desktop)列出它自己的对话。命令行创建的对话先在终端关闭，再到 Desktop 本地会话用 `/resume` 查找。[Claude Agent SDK 保存的对话](https://code.claude.com/docs/en/sessions)不保证出现在 `/resume` 列表中，可在命令行用 `claude --resume <会话编号>` 按编号恢复。列表可见性和按编号恢复分别以 M1-02a 实测为准。
-- **DeepSeek Harness**。目标是让[官方桌面端](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.4/apps/desktop/README.md#L392)能列出并打开星芒发起的对话。启动前先确定客户原有的会话目录，设了 `DSH_HOME` 就用 `$DSH_HOME/sessions`，否则用 `~/.dsh/sessions`。只将对话记录写到这里。只改记录位置后，桌面端能否列出并打开、图片能否打开、缺少同名服务商时能否续聊，都待 M1-02b 核实。若真机无法在保持配置隔离的前提下互通，记录退回按账号和来源分目录，界面明确提示「这些对话在 Harness 官方桌面端不可见」。
+- **DeepSeek Harness**。目标是让[官方桌面端](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.4/apps/desktop/README.md#L392)能列出并打开星芒发起的对话。启动前先确定客户原有的会话目录，设了 `DSH_HOME` 就用 `$DSH_HOME/sessions`，否则用 `~/.dsh/sessions`。只将对话记录写到这里。[M1-02b 的 Windows 命令行验证](https://github.com/xufei5620/xingmang-ai-manager/issues/2562#issuecomment-8005315354)确认，在默认和自定义目录中，文字对话都能列出并在原来源下续聊。图片文件仍在隔离目录，外部工具打不开对话里的图片。界面提示「图片只在星芒里能看」，不扩大共享目录。官方桌面端的列表和打开行为仍待验证。若真机无法在保持配置隔离的前提下互通，记录退回按账号和来源分目录，界面明确提示「这些对话在 Harness 官方桌面端不可见」。
 
 #### 一个绑定入口，五条启动路径
 
@@ -267,6 +267,7 @@
 - **终端单独验证**。实际启动 `dsh-tui .`，验证来源、隔离目录和续聊，不能用无界面用例代替。见 `shared/agent-launch/catalog/tui-agent-config.ts:317–321`、`shared/agent-status/process/agent-node-package-entrypoints.ts:10` 和 `R/rpc/methods/orchestration/worker/start/launch/worker-agent-host-preflight.ts:141–145`。
 - **费用由谁结算**。默认用星芒当前账号，按本站模型和余额结算。客户也可选「自己的 DeepSeek 密钥」，只填一次，选择和续聊时均写明「由 DeepSeek 收费，不扣星芒余额」。不生成星芒扣费记录。**Nova 建议，待定**，当前账号没有可用 DeepSeek 型号时，Harness 只显示「填自己的密钥」。两种来源之间不自动切换。
 - **一次输入，按会话使用**。主进程按归属加密保存客户密钥。界面只返回是否已配置，日志、诊断、启动参数和子进程配置文件不含明文。只在启动 Harness 时授予本次会话使用权，仍由 §5.2 的本机转发服务代填真密钥。沿用 [04 的归属与隔离目录](https://github.com/xufei5620/xingmang-ai-manager/blob/69a20d94/docs/1.0/04-storage-and-i8-contract.md#L18-L35)，为每个站点、账号和来源设置独立的 `DSH_HOME`，存放各自的设置和服务商配置。不读取或改写客户原有的 Harness 密钥、设置及服务商配置。参考 `M/dsh/dsh-acp-launch-spec.ts` 的 `dshSessionFolderArgs`，用 `--patch` 仅指定上文确定的会话记录位置。Orca 现有的临时会话用法不能证明桌面端可见。各启动方式能否完整使用本机转发待核实，未验证通过的方式明确提示不可用。
+- **文件和命令的权限**。Harness 现有的 [`workspace-write` 预设](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.4/packages/bundle/base/cordis.patch.yml#L256-L294)允许直接修改项目内的文件。1.0 选择「每次询问」时改用只读加询问，在真机上验证改文件、运行命令前都会询问，拒绝后不写入、不执行。做不到时不能标「每次询问」，应显示「项目里直接改，超出范围才问」。需要「每次询问」的子会话也不能降为这一档。
 - **锁版本与运行时**。安装清单固定经验证的推荐版本、启动方式和包摘要，不追 `latest`。[0.3.0-rc.4 的 Node 要求](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.4/apps/cli/package.json#L194-L195)为 `^24.22.3 || >=26.13.1`。这是核对版本，最终推荐版待三平台验证后锁定。Mac、Linux 的 24.22.1 要升级，见 `electron/macos-node-runtime.ts:60`、`electron/linux-node-runtime.ts:55`。Windows 也按同一版本条件检查。星芒默认关闭 Harness 使用统计，核验 [`DSH_TELEMETRY_DISABLED`](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.4/apps/cli/src/profile-boot.ts#L333) 在实际启动配置下生效。
 - **分别测三条路径**。用不同假值预置已保存的设置、启动环境、项目和隔离目录的 `.env`。① 从 0.2.1 系列起，[有存储的模式](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.1-alpha.3/packages/credentials/credentials-local/README.md#L69-L81)优先使用已保存的密钥。验证隔离后旧值不会接管，冲突无法排除时停止。② [无界面模式](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.4/packages/bundle/headless/README.md#L56-L60)不读已保存密钥，依次使用启动环境、项目、隔离目录。验证显式授权优先，缺失或过期时不借用项目值。③ Orca 实际启动的是 [ACP 配置](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.4/packages/bundle/acp-app/README.md#L29)，须另验选用的提供方、模型、转发地址、重启续聊和统计开关。三条路径均用模拟服务验证请求来源与界面标注一致，不发真实付费请求。
 
@@ -389,6 +390,8 @@
 | M-Orca Workbench | 用两个本机模拟服务商切换默认项，区分交互式会话和脚本会话，分别核对列表是否可见、按编号能否恢复、续聊请求到达哪个端点、使用哪份模拟凭据。星芒内续聊须核实原会话绑定的账号和计费来源，无法核实时停止发送。原生应用独立续聊时，不能从当前默认服务商或星芒登录账号推定计费来源。 |
 | M-Orca Workbench | Claude 默认目录和自定义 `CLAUDE_CONFIG_DIR` 都要测。分别用命令行、原生聊天的 SDK 建对话，核对 Claude Code 和 Claude Desktop 的 `/resume` 列表、Desktop 侧边栏及按编号恢复结果。按编号能恢复不算列表可见。 |
 | M-Orca Workbench | 在同一台电脑上从 A 切到 B。星芒的列表、搜索和续聊不带出 A 的会话，工具自己的历史仍按其规则显示。切回 A 能找回原记录。Harness 两个固定服务商编号不能混用。移除原来源后续聊须提示并停止，不得向另一来源发送请求。 |
+| M-Orca Workbench | Harness 续聊时，即使两个账号使用同一服务商编号，也要逐项核验原站点、账号和收费来源。分别用同站换号、跨站同号、归属缺失的记录验证。核对不上时不加载、不发送，切回原账号后能继续原对话。 |
+| M-Orca Workbench | Harness 只共享对话记录，验证命令行能列出并续聊文字对话、外部缺少图片时有「图片只在星芒里能看」提示。真机分别试改项目内文件和运行命令，两项均须先询问，拒绝后不执行。无法保证时核对实际权限文案和子会话限制。 |
 | M-Orca Workbench | Harness 分别测未设和自定义 `DSH_HOME`，两种收费来源都从星芒新建对话。Windows 和 Apple 芯片 Mac 上验证官方桌面端能列出并打开对话，客户原有的密钥、设置和服务商配置逐字节不变。分别记录图片能否打开、缺少同名服务商时能否续聊。仅有记录文件不算通过。退回隔离目录时，另验不可见提示。 |
 | M-Orca Workbench | 按 §5.4 逐条验证聊天、终端、定时任务、协作成员和 AI 写提交说明，覆盖新建与复用、冲突设置、换号续聊、远端和 WSL 断线。托管只到所属站，官方与自带密钥不扣星芒余额。复查原账号页关闭、模型选择、余额刷新和历史搜索。 |
 | M-CLI | 未点击接入或中途取消时，不发起托管对话，客户原有配置文件逐字节不变，官方登录不变。确认后先备份再写，写入失败回滚，撤销时只恢复获准的配置。星芒不改写、移动或删除工具生成的对话记录。 |
