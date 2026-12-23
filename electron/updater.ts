@@ -781,8 +781,8 @@ export function resolveRequiredVersion(currentVersion: string, minimumVersion: s
 /**
  * 「必须更新」那道门此刻该不该亮出来：返回要求的最低版本，不拦时返回 null。
  *
- * Windows、Mac 低于最低版本就拦（旧行为）：它们的更新包和发布一起出，拦下来就有东西
- * 可装。交给系统安装器的那条路（Linux）不一样：Linux 的更新包可能还没上架、这台电脑
+ * Windows、Mac 低于最低版本就拦（Mac 系统不兼容时，调用方先收起这次装不了的升级要求）。
+ * 交给系统安装器的那条路（Linux）不一样：Linux 的更新包可能还没上架、这台电脑
  * 的架构可能没有包，最低版本却是对所有平台写的。拦了也装不上，付费客户就被整个关在
  * 门外（摸底明细 U1）。所以 Linux 只在更新目录真的给了这台电脑一个够得上最低版本的
  * 新版本时才拦；退回（找到的版本比本机还旧）不算。
@@ -1297,8 +1297,13 @@ export function createUpdaterService(
     const merged = { ...snapshot, ...patch, failedStep, diskShortfall, launchInstallNotice }
     // 那道门跟着提议走（见 resolveGatedRequiredVersion），提议在这里统一落地，门也就在
     // 这里统一重算，不用每个改 availableVersion 的地方各补一句。
+    // 经典版遇到这两种错误时装不了新版，不能让「必须更新」把人困住。只在当前错误仍在时
+    // 收起升级要求，保留读到的最低版本，重试时照常判断，经典版自己的修补包也照常要求更新。
+    const macUpgradeBlocked = platform === 'darwin' && merged.phase === 'error' && merged.failedStep === 'check'
+      && (merged.error?.code === 'UPDATE_MACOS_TOO_OLD' || merged.error?.code === 'UPDATE_MACOS_VERSION_UNKNOWN')
+      && minimumRequired !== null && (parseUpdateVersion(minimumRequired)?.[0] ?? 0) >= 1
     const requiredVersion = resolveGatedRequiredVersion({
-      minimumRequired,
+      minimumRequired: macUpgradeBlocked ? null : minimumRequired,
       installMethod,
       availableVersion: merged.availableVersion,
       rollback: merged.rollback === true,

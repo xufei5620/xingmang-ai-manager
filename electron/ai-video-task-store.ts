@@ -16,6 +16,7 @@ const MAXIMUM_FILE_BYTES = 2 * 1024 * 1024
 export const MAXIMUM_VIDEO_TASKS = 200
 export const MAXIMUM_FINISHED_VIDEO_TASKS = 100
 export const MAXIMUM_UNCONFIRMED_VIDEO_REQUESTS = 100
+const MAXIMUM_NOT_SUBMITTED_REQUESTS = 100
 export const AI_VIDEO_TASK_VERSION = 2
 const MAXIMUM_PROMPT_LENGTH = 2_000
 const TASK_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/
@@ -89,6 +90,8 @@ interface AiVideoTaskState {
   tasks: StoredAiVideoTask[]
   finished: FinishedAiVideoTask[]
   unconfirmed: UnconfirmedAiVideoRequest[]
+  /** Only the separate post-takeover queue can prove a request was never accepted. */
+  notSubmitted?: string[]
 }
 
 export interface AiVideoTaskStoreOptions {
@@ -285,15 +288,24 @@ function emptyState(userId: number): AiVideoTaskState {
 }
 
 function parseStrictState(raw: Buffer, userId: number): AiVideoTaskState {
-  const lists = parseRecoveryVideoTasks(parseStrictJson(raw, MAXIMUM_FILE_BYTES), userId)
+  const value = parseStrictJson(raw, MAXIMUM_FILE_BYTES)
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('无法核对视频任务记录')
+  // Keep this extension out of the read-only decoder for pre-takeover files.
+  const { notSubmitted = [], ...queue } = value as Record<string, unknown>
+  const lists = parseRecoveryVideoTasks(queue, userId)
+  if (!Array.isArray(notSubmitted) || notSubmitted.length > MAXIMUM_NOT_SUBMITTED_REQUESTS
+    || !notSubmitted.every((id) => validRequestId(id) && id === id.trim())
+    || ('notSubmitted' in value && queue.version !== AI_VIDEO_TASK_VERSION)) {
+    throw new Error('无法核对未提交的视频请求记录')
+  }
   const known = [...lists.tasks, ...lists.finished]
-  const requests = [...known, ...lists.unconfirmed]
+  const requests = [...known, ...lists.unconfirmed, ...notSubmitted.map((requestId: string) => ({ requestId }))]
   if (requests.some(({ requestId }) => !validRequestId(requestId))
     || new Set(known.map(({ taskId }) => taskId)).size !== known.length
     || new Set(requests.map(({ requestId }) => requestId)).size !== requests.length) {
     throw new Error('视频任务记录有冲突，请先核对后再提交。')
   }
-  return { version: AI_VIDEO_TASK_VERSION, userId, ...lists }
+  return { version: AI_VIDEO_TASK_VERSION, userId, ...lists, notSubmitted }
 }
 
 /** The errno-style code Node puts on a failure from the file system itself, as opposed to our own checks. */
@@ -441,6 +453,9 @@ export class AiVideoTaskStore {
         if (state.unconfirmed.length >= MAXIMUM_UNCONFIRMED_VIDEO_REQUESTS) {
           throw new Error('已有 ' + MAXIMUM_UNCONFIRMED_VIDEO_REQUESTS + ' 条视频请求尚未确认，请先核对后再提交。')
         }
+        // Replace the earlier refusal in the same commit as the new hold.
+        // A crash at any point after this write must leave the request blocked.
+        state.notSubmitted = state.notSubmitted?.filter((id) => id !== requestId)
         state.unconfirmed.unshift(entry)
       } else {
         state.unconfirmed = [entry, ...state.unconfirmed.filter((existing) => existing.requestId !== requestId)]
@@ -458,8 +473,16 @@ export class AiVideoTaskStore {
       const state = await this.read(userId)
       if (!state.unconfirmed.some((entry) => entry.requestId === requestId)) return
       state.unconfirmed = state.unconfirmed.filter((entry) => entry.requestId !== requestId)
+      if (this.strict) {
+        state.notSubmitted = [requestId, ...(state.notSubmitted ?? [])].slice(0, MAXIMUM_NOT_SUBMITTED_REQUESTS)
+      }
       await this.write(userId, state)
     })
+  }
+
+  async isNotSubmitted(userId: number, requestId: string): Promise<boolean> {
+    if (!this.strict || !validRequestId(requestId)) return false
+    return this.enqueue(userId, async () => (await this.read(userId)).notSubmitted?.includes(requestId) === true)
   }
 
   async findUnconfirmed(userId: number, requestId: string): Promise<UnconfirmedAiVideoRequest | null> {
@@ -541,8 +564,13 @@ export class AiVideoTaskStore {
     }
     // Older builds read only `tasks` and drop the rest when they write, which
     // costs nothing but the shots they never knew to look for.
-    const { finished, unconfirmed, ...rest } = state
-    const content = `${JSON.stringify({ ...rest, ...(finished.length ? { finished } : {}), ...(unconfirmed.length ? { unconfirmed } : {}) }, null, 2)}\n`
+    const { finished, unconfirmed, notSubmitted, ...rest } = state
+    const content = `${JSON.stringify({
+      ...rest,
+      ...(finished.length ? { finished } : {}),
+      ...(unconfirmed.length ? { unconfirmed } : {}),
+      ...(this.strict && notSubmitted?.length ? { notSubmitted } : {}),
+    }, null, 2)}\n`
     if (Buffer.byteLength(content, 'utf8') > MAXIMUM_FILE_BYTES) throw new Error('AI 视频任务记录超过安全上限')
     if (this.strict) parseStrictState(Buffer.from(content), userId)
     if (!this.strict && !this.beforeWrite) return writeAtomicSafeUtf8File(file, content, FILE_LABEL)

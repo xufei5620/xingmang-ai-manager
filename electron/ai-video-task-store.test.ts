@@ -3,7 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createAiVideoService } from './ai-video-service'
-import { AI_VIDEO_TASK_VERSION, AiVideoTaskStore, MAXIMUM_FINISHED_VIDEO_TASKS, MAXIMUM_UNCONFIRMED_VIDEO_REQUESTS, type StoredAiVideoTask } from './ai-video-task-store'
+import { AI_VIDEO_TASK_VERSION, AiVideoTaskStore, MAXIMUM_FINISHED_VIDEO_TASKS, MAXIMUM_UNCONFIRMED_VIDEO_REQUESTS, parseRecoveryVideoTasks, type StoredAiVideoTask } from './ai-video-task-store'
 
 // Lets a test make the next few reads fail the way a file held open by an
 // antivirus scanner or backup tool does on Windows; everything else is the real
@@ -83,6 +83,10 @@ describe('AiVideoTaskStore after takeover', () => {
       Buffer.from(JSON.stringify({ ...state, unconfirmed: [submitted, submitted] })),
       Buffer.from(JSON.stringify({ ...state, unconfirmed: [{ requestId: 'x', submittedAt: 1 }] })),
       Buffer.from(JSON.stringify({ ...state, unconfirmed: Array.from({ length: 101 }, (_, i) => ({ ...submitted, requestId: 'u' + i })) })),
+      ...[
+        [pending.requestId], [finished.requestId], [submitted.requestId], ['dup', 'dup'],
+        ['bad\u0000id'], ['/invalid'], [42], 'not-an-array', null, Array.from({ length: 101 }, (_, i) => 'n' + i),
+      ].map((notSubmitted) => Buffer.from(JSON.stringify({ ...state, notSubmitted }))),
     ]) {
       fs.writeFileSync(file, bytes)
       await expect(store.list(7)).rejects.toThrow()
@@ -91,6 +95,37 @@ describe('AiVideoTaskStore after takeover', () => {
       expect(fs.readdirSync(path.dirname(file))).toEqual(['video-tasks.json'])
     }
     expect(beforeWrite).not.toHaveBeenCalled()
+  })
+
+  it('atomically swaps a cleared request for account-local evidence and restores the hold before retrying', async () => {
+    // A second commit would see an intermediate queue in the ownership check.
+    const { root, store } = strictFixture(() => expect(fs.readFileSync(file, 'utf8')).toBe(before))
+    const file = seedState(root, state)
+    let before = fs.readFileSync(file, 'utf8')
+    await store.clearUnconfirmed(7, 'unknown')
+    await expect(store.isNotSubmitted(7, 'unknown')).resolves.toBe(false)
+    await store.clearUnconfirmed(7, submitted.requestId)
+    before = fs.readFileSync(file, 'utf8')
+    expect(() => parseRecoveryVideoTasks(JSON.parse(before), 7)).toThrow()
+    const reopened = new AiVideoTaskStore({ rootDirectory: root, strict: true })
+    await expect(reopened.isNotSubmitted(7, submitted.requestId)).resolves.toBe(true)
+    await expect(reopened.isNotSubmitted(8, submitted.requestId)).resolves.toBe(false)
+    await expect(reopened.findUnconfirmed(7, submitted.requestId)).resolves.toBeNull()
+    await expect(store.markUnconfirmed(7, submitted.requestId)).resolves.toBe(false)
+    const restarted = new AiVideoTaskStore({ rootDirectory: root, strict: true })
+    await expect(restarted.isNotSubmitted(7, submitted.requestId)).resolves.toBe(false)
+    await expect(restarted.findUnconfirmed(7, submitted.requestId)).resolves.toMatchObject({ requestId: submitted.requestId })
+    await expect(restarted.markUnconfirmed(7, submitted.requestId)).rejects.toThrow('核对')
+  })
+
+  it('retains only the newest 100 clearances and never treats an evicted request as not submitted', async () => {
+    const { root, store } = strictFixture()
+    seedState(root, { ...state, notSubmitted: Array.from({ length: 100 }, (_, i) => 'n' + (99 - i)) })
+    await expect(store.isNotSubmitted(7, 'n0')).resolves.toBe(true)
+    await store.clearUnconfirmed(7, submitted.requestId)
+    await expect(store.isNotSubmitted(7, 'n0')).resolves.toBe(false)
+    await expect(store.isNotSubmitted(7, 'n1')).resolves.toBe(true)
+    await expect(store.isNotSubmitted(7, submitted.requestId)).resolves.toBe(true)
   })
 
   it('refuses every known request before writing and preserves all three lists', async () => {
@@ -502,6 +537,8 @@ describe('AiVideoTaskStore', () => {
     await expect(store.findUnconfirmed(7, 'request-2')).resolves.toBeNull()
     const state = JSON.parse(fs.readFileSync(path.join(root, 'user-7', 'video-tasks.json'), 'utf8')) as Record<string, unknown>
     expect(Object.keys(state).sort()).toEqual(['tasks', 'userId', 'version'])
+    seedState(root, { ...state, notSubmitted: ['request-2'] })
+    await expect(store.isNotSubmitted(7, 'request-2')).resolves.toBe(false)
   })
 
   it('keeps only the newest unclear requests and drops a damaged one on its own', async () => {

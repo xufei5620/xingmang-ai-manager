@@ -3,6 +3,7 @@ import { createRecoveryAccount, readCurrentRecord, readRecoveryState, recoverySn
   type RecoverySnapshot, type VideoSource } from './recovery-account'
 import { completeDelivery, locateDelivered, recoveryRoot } from './recovery-delivery'
 import { DEFAULT_MAXIMUM_VIDEO_BYTES, inspectMp4Video } from './ai-video-asset-store'
+import { raceAbort } from './bounded-response'
 import { hashRecoveryFile } from './recovery-files'
 import { listRecoveryImages, readRecoveryImage } from './recovery-sources'
 import type { RecoveryLegacyAsset, RecoveryRecord } from './recovery-inbox-v1'
@@ -185,18 +186,21 @@ export function createRecoveryInbox(options: RecoveryInboxOptions) {
     const key = JSON.stringify([session.inbox, session.revision, record.deliveryId])
     const inFlight = fetching.get(key)
     const result = inFlight ?? locateVideo(session, scan, record, signal, take)
-    fetching.set(key, result)
+    // Only the owner holds the slot through delivery and lock cleanup. A
+    // later caller can stop waiting without evicting the ongoing poll.
+    if (!inFlight) fetching.set(key, result)
     try {
-      const asset = await result
+      const asset = await (inFlight ? raceAbort(inFlight, signal) : result)
       session.assertCurrent()
       signal.throwIfAborted()
       return asset
     } catch (error) {
+      if (inFlight) signal.throwIfAborted()
       if (error instanceof RecoveryBusy) throw error
       media = undefined
       throw new Error(reviewMessage)
     } finally {
-      if (fetching.get(key) === result) fetching.delete(key)
+      if (!inFlight && fetching.get(key) === result) fetching.delete(key)
     }
   }
 

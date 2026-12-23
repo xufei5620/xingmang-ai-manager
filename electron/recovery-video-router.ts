@@ -13,6 +13,7 @@ export interface RecoveryVideoOptions {
 
 interface QueueOverrides {
   tasks?: AiVideoTaskStore
+  afterTakeover?: true
   captureVideoRoute(userId?: number): () => void
   registerRecoveryFetch?(take: RecoveryVideoFetch): void
 }
@@ -27,6 +28,13 @@ interface Pending {
 function checked(value: string): string {
   requireEvidence(typeof value === 'string' && validRequestId(value.trim()))
   return value.trim()
+}
+
+function requireNoOlderOrder(scan: RecoverySnapshot, requestId: string): void {
+  requireEvidence(!scan.index.hasUncommittedRecords && !scan.index.byRequest.has(requestId))
+  for (const { tasks, finished, unconfirmed } of Object.values(scan.sources)) {
+    requireEvidence(![...tasks, ...finished, ...unconfirmed].some((entry) => entry.requestId === requestId))
+  }
 }
 
 // Old task tables are read-only after takeover. Explicitly new requests may
@@ -56,7 +64,7 @@ export function routeRecoveryVideos(
     beforeWrite(userId) { requireEvidence(!inbox.capture(userId).isClassic()) },
   })
   const submitting = new Map<string, Promise<GeneratedAiVideoAsset>>()
-  const fresh = makeQueue({ captureVideoRoute: captureRoute(false), tasks: freshTasks })
+  const fresh = makeQueue({ captureVideoRoute: captureRoute(false), tasks: freshTasks, afterTakeover: true })
   function allowGeneration() {
     if (!generationEnabled) throw new Error('当前账号暂不支持视频生成')
   }
@@ -121,9 +129,8 @@ export function routeRecoveryVideos(
           if (record) return inbox.video(session, scan, record, signal, take)
           // An ambiguous retry must not turn into a purchase even if both
           // previous files have vanished or the old request list was capped.
-          requireEvidence(!scan.index.hasUncommittedRecords && !input.recoveryRetry)
-          requireEvidence(!scan.index.byRequest.get(requestId)?.some((entry) => entry.source === source))
-          requireEvidence(!scan.sources[source].tasks.some((task) => task.requestId === requestId))
+          requireEvidence(!input.recoveryRetry)
+          requireNoOlderOrder(scan, requestId)
           const userId = Number(session.owner.userId)
           const key = JSON.stringify([session.inbox, session.revision, requestId, input.projectId ?? null])
           const existing = submitting.get(key)
@@ -166,8 +173,14 @@ export function routeRecoveryVideos(
           if (record) return inbox.video(session, scan, record, signal, take)
           requireEvidence(generationEnabled)
           const clip = await fresh.resumeRequest(senderId, userId, requestId, progress)
-          requireEvidence(clip)
-          return clip
+          if (clip) return clip
+          // Absence alone can mean a crash, a truncated history or an older
+          // purchase. Only an explicit refusal in this account's new queue
+          // permits the UI to offer a fresh request, never an automatic POST.
+          requireNoOlderOrder(scan, requestId)
+          requireEvidence(await freshTasks.isNotSubmitted(userId, requestId))
+          requireEvidence(!submitting.has(JSON.stringify([session.inbox, session.revision, requestId, null])))
+          return null
         })
     },
     async resumeVideoTask(senderId, userId, input, projectId) {

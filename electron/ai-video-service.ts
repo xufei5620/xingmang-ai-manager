@@ -313,8 +313,18 @@ async function defaultVideoDnsLookup(hostname: string): Promise<readonly string[
   return (await nodeLookup(hostname, { all: true, verbatim: true })).map((entry) => entry.address)
 }
 
-async function responseJson(response: Response, guard?: ResponseBodyGuard): Promise<Record<string, unknown>> {
-  const bytes = await readBoundedBytes(response, MAXIMUM_JSON_BYTES, '视频接口响应', guard)
+async function responseJson(response: Response, guard?: ResponseBodyGuard, strictRejection = false): Promise<Record<string, unknown>> {
+  const bytes = strictRejection
+    ? await readBoundedResponseBytes(response, MAXIMUM_JSON_BYTES, '视频接口响应', { guard })
+    : await readBoundedBytes(response, MAXIMUM_JSON_BYTES, '视频接口响应', guard)
+  if (strictRejection) {
+    const length = response.headers.get('content-length')
+    if (response.headers.has('content-range')
+      || (length !== null && !response.headers.has('content-encoding') && Number(length) !== bytes.length)) {
+      throw new Error('视频接口返回数据不完整')
+    }
+    if (bytes.length === 0 && Number(length) === 0) return {}
+  }
   let payload: unknown
   try {
     payload = JSON.parse(bytes.toString('utf8')) as unknown
@@ -323,6 +333,15 @@ async function responseJson(response: Response, guard?: ResponseBodyGuard): Prom
   }
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw new Error('视频接口返回数据不完整')
   return payload as Record<string, unknown>
+}
+
+/** 回退后，只有完整且明确的拒单才允许再次付费。不能凭 4xx 忽略任务回执。 */
+function isDefiniteVideoRejection(status: number, payload?: Record<string, unknown>): boolean {
+  if (!payload || ![400, 401, 402, 403, 404, 405, 413, 415, 422, 429].includes(status)) return false
+  if (payload.id != null || payload.task_id != null || payload.data != null || payload.success === true) return false
+  if (payload.status != null && payload.status !== 'error' && payload.status !== status && payload.status !== String(status)) return false
+  return Object.keys(payload).length === 0 || payload.error != null || typeof payload.message === 'string'
+    || payload.detail != null || payload.success === false
 }
 
 function upstreamMessage(value: unknown, depth = 0): unknown {
@@ -430,6 +449,8 @@ function createRecoveryVideoStream(writeChunk: RecoveryVideoWriter, assertCurren
 
 interface AiVideoServiceOptions {
   registerRecoveryFetch?: (fetch: RecoveryVideoFetch) => void
+  /** The isolated strict queue for new purchases made after takeover. */
+  afterTakeover?: true
   readRecoveryKey?: (userId: number, group: string) => Promise<string | undefined>
   captureVideoRoute?(userId?: number): () => void
   baseUrl: string
@@ -1035,6 +1056,7 @@ function createVideoQueue(options: AiVideoServiceOptions) {
       senderId, requestId, expectedUserId: input.expectedUserId, controller: new AbortController(), dispatched: false,
     }
     let reservationId: string | undefined
+    let preflightOwner: number | undefined
     // 交出去前那条「结果不明」的记录没写进去（见下面 markUnconfirmed）。
     let unrecorded = false
     // 拿到任务号以后在等的那一份：停下后接着取回时要先等它松手（见 finishAfterStop）。
@@ -1064,6 +1086,15 @@ function createVideoQueue(options: AiVideoServiceOptions) {
     active.set(key, operation)
     const settled = observeAiOperation(options.onRequestStarted)
     try {
+      if (options.afterTakeover) {
+        // Bind the new request to its account before validation. Only a
+        // completed hold can later become positive evidence of non-submission.
+        if (input.expectedUserId === undefined) throw new Error('无法核对视频请求账号')
+        await options.tasks.markUnconfirmed(input.expectedUserId, requestId)
+        preflightOwner = input.expectedUserId
+        check?.()
+        operation.controller.signal.throwIfAborted()
+      }
       const credential = await options.credentials.resolveCredential(input.group)
       check?.()
       operation.userId = credential.userId
@@ -1129,11 +1160,15 @@ function createVideoQueue(options: AiVideoServiceOptions) {
       // attempt under the same id stays even if this one never gets through:
       // that attempt may still have been paid for.
       check?.()
-      const earlierUnclear = await options.tasks.markUnconfirmed(credential.userId, requestId).catch((error: unknown) => {
+      if (preflightOwner !== undefined && !await options.tasks.findUnconfirmed(preflightOwner, requestId)) {
+        throw new Error('视频任务记录已变化，请先核对后再提交。')
+      }
+      const earlierUnclear = preflightOwner !== undefined ? false : await options.tasks.markUnconfirmed(credential.userId, requestId).catch((error: unknown) => {
         if (options.captureVideoRoute) throw error
         unrecorded = true
         return true
       })
+      preflightOwner = undefined
       const forgetSubmission = async () => {
         check?.()
         if (!earlierUnclear) await options.tasks.clearUnconfirmed(credential.userId, requestId).catch(() => undefined)
@@ -1162,10 +1197,10 @@ function createVideoQueue(options: AiVideoServiceOptions) {
           body: requestBody,
         }, operation.controller.signal, async (response, guard) => {
           try {
-            return { response, payload: await responseJson(response, { signal: guard.signal }) }
+            return { response, payload: await responseJson(response, { signal: guard.signal }, options.afterTakeover && !response.ok) }
           } catch (error) {
-            // Only 「停止」 propagates; an unreadable or stalled body is judged
-            // from the status below, exactly like an unparseable one.
+            // Once headers arrive even a network read error is not proof the
+            // POST was unsent. The strict queue keeps the hold on a bad body.
             if (operation.controller.signal.aborted) throw error
             return { response }
           }
@@ -1189,6 +1224,11 @@ function createVideoQueue(options: AiVideoServiceOptions) {
       // 提交这一下就是扣费那一下；画布跑完按这个号到用量记录里对实扣（画布完善第 2b 条第 3 步）。
       reportRelayAnswer(progress, response.headers)
       const payload = submitted.payload
+      // A timeout, conflicting receipt or unfamiliar response cannot authorize
+      // another purchase. Only a definite rejection clears the strict hold.
+      if (options.afterTakeover && !response.ok && !isDefiniteVideoRejection(response.status, payload)) {
+        throw await unclearSubmission()
+      }
       if (!payload) {
         if (!response.ok && response.status < 500) {
           await forgetSubmission()
@@ -1248,6 +1288,9 @@ function createVideoQueue(options: AiVideoServiceOptions) {
       return await raceAbort(waiting, operation.controller.signal)
     } catch (error) {
       check?.()
+      if (preflightOwner !== undefined) {
+        await options.tasks.clearUnconfirmed(preflightOwner, requestId).catch(() => undefined)
+      }
       if (operation.controller.signal.aborted) {
         if (operation.taskId) {
           if (options.finishDispatchedAfterStop && operation.finishAfterStop && submittedTask) finishAfterStop(submittedTask, waiting, check)

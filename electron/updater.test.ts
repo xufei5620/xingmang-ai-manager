@@ -2718,6 +2718,40 @@ describe('Mac system requirements when leaving the classic app', () => {
     service.dispose()
   })
 
+  it.each([
+    { version: '13.3.1', code: 'UPDATE_MACOS_TOO_OLD' },
+    { version: null, code: 'UPDATE_MACOS_VERSION_UNKNOWN' },
+  ])('keeps the classic app usable when a required Mac upgrade fails with $code', async ({ version, code }) => {
+    let systemVersion = version
+    const status = { maintenance: null, minimumVersion: '1.0.0' }
+    const { client, service } = setup(() => systemVersion, {
+      refreshServiceStatus: vi.fn(async (): Promise<ServiceStatus | null> => null).mockResolvedValueOnce(status),
+    })
+    await expect(service.startup()).resolves.toMatchObject({
+      phase: 'error', failedStep: 'check', error: { code }, availableVersion: null, requiredVersion: null,
+    })
+    expect(client.downloadUpdate).not.toHaveBeenCalled()
+    service.setServiceStatus({ ...status, maintenance: { message: '维护中' } })
+    expect(service.getState()).toMatchObject({ phase: 'error', error: { code }, requiredVersion: null })
+
+    // 重新检查时状态文件没读到，兼容性恢复后仍应沿用上次读到的最低版本。
+    systemVersion = '13.4'
+    await expect(service.check({ manual: true })).resolves.toMatchObject({
+      phase: 'available', error: null, availableVersion: '1.0.0', requiredVersion: '1.0.0',
+    })
+    service.dispose()
+  })
+
+  it.each(['darwin', 'win32'] as const)('still requires the major upgrade on a compatible %s host', async (platform) => {
+    const { service } = setup(() => '13.4', {
+      platform, refreshServiceStatus: async () => ({ maintenance: null, minimumVersion: '1.0.0' }),
+    })
+    await expect(service.check()).resolves.toMatchObject({
+      phase: 'available', error: null, availableVersion: '1.0.0', requiredVersion: '1.0.0',
+    })
+    service.dispose()
+  })
+
   it.each(['13.4', '13.4.0', '13.5', '13.10.1', '14.0', '26.0'])('keeps automatic updates on macOS %s', async (systemVersion) => {
     const { client, service } = setup(() => systemVersion)
     client.downloadUpdate.mockImplementation(async () => { client.emit('update-downloaded', updateInfo('1.0.0')) })

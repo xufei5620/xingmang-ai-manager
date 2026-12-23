@@ -406,10 +406,7 @@ describe('0.2.28 main process recovery', () => {
     expect(f.fetchImpl).not.toHaveBeenCalled()
   })
 
-  it('allows one explicitly new purchase from two windows and keeps it separate from the old table', async () => {
-    const f = fixture()
-    f.takeover()
-    save(f.chatFile, f.oldQueue)
+  function newOrders(f: ReturnType<typeof fixture>) {
     const assetId = 'a'.repeat(43)
     const input = { requestId: 'new-order', group: 'video', model: 'grok-imagine-video', prompt: '海浪', seconds: '5' }
     const fetchImpl = vi.fn<typeof fetch>(async (url, init) => {
@@ -432,11 +429,117 @@ describe('0.2.28 main process recovery', () => {
         inbox: f.manager, source: 'chat-video', generationEnabled: true, afterTakeoverDirectory: path.join(f.base, 'new-queue'),
       },
     })
+    return { service, input, fetchImpl, assetId }
+  }
+
+  it('allows one explicitly new purchase from two windows and keeps it separate from the old table', async () => {
+    const f = fixture()
+    f.takeover()
+    save(f.chatFile, f.oldQueue)
+    const { service, input, fetchImpl, assetId } = newOrders(f)
     const results = await Promise.all([service.generate(1, input), service.generate(2, input)])
     expect(results.map((clip) => clip.assetId)).toEqual([assetId, assetId])
     expect((await service.generate(3, input)).assetId).toBe(assetId)
     expect(fetchImpl.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1)
     expect(fs.readFileSync(f.chatFile, 'utf8')).toBe(JSON.stringify(f.oldQueue))
+  })
+
+  it.each([402, 429, 'ECONNREFUSED', 'validation'] as const)(
+    'allows a new order after a proven post-takeover refusal (%s), including after restart', async (failure) => {
+      const f = fixture()
+      f.takeover()
+      save(f.chatFile, f.oldQueue)
+      save(f.recordFile, f.record)
+      const { service, input, fetchImpl } = newOrders(f)
+      if (typeof failure === 'number') fetchImpl.mockResolvedValueOnce(Response.json({ error: 'rejected' }, { status: failure }))
+      if (failure === 'ECONNREFUSED') fetchImpl.mockRejectedValueOnce(Object.assign(new Error('refused'), { code: failure }))
+      await expect(service.generate(1, failure === 'validation' ? { ...input, model: 'invalid' } : input)).rejects.toThrow()
+      expect(fetchImpl).toHaveBeenCalledTimes(failure === 'validation' ? 0 : 1)
+      await expect(service.resumeRequest(1, 7, input.requestId)).resolves.toBeNull()
+      const reopened = newOrders(fixture('solov', f.base))
+      await expect(reopened.service.resumeRequest(2, 7, input.requestId)).resolves.toBeNull()
+      await expect(reopened.service.resumeRequest(2, 7, 'unknown')).rejects.toThrow(/待核对/)
+      expect(reopened.fetchImpl).not.toHaveBeenCalled()
+      await expect(reopened.service.generate(2, { ...input, requestId: 'next-order' })).resolves.toMatchObject({ assetId: reopened.assetId })
+      expect(reopened.fetchImpl.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1)
+      expect(read(f.chatFile)).toEqual(f.oldQueue)
+      expect(read(f.recordFile)).toEqual(f.record)
+    })
+
+  it.each([
+    408, 503, 'timeout', 'conflicting-response', 'queued', 'completed', 'nested-receipt',
+    'truncated', 'incomplete-body', 'read-failed',
+  ] as const)(
+    'does not reuse an earlier refusal after an ambiguous post-takeover attempt (%s)', async (failure) => {
+      const f = fixture()
+      f.takeover()
+      const { service, input, fetchImpl } = newOrders(f)
+      fetchImpl.mockResolvedValueOnce(new Response(null, { status: 402 }))
+      await expect(service.generate(1, input)).rejects.toThrow()
+      if (typeof failure === 'number') fetchImpl.mockResolvedValueOnce(new Response(null, { status: failure }))
+      if (failure === 'timeout') fetchImpl.mockRejectedValueOnce(Object.assign(new Error('timeout'), { code: 'ETIMEDOUT' }))
+      if (failure === 'conflicting-response') fetchImpl.mockResolvedValueOnce(Response.json({ id: 'paid' }, { status: 429 }))
+      if (failure === 'queued' || failure === 'completed') {
+        fetchImpl.mockResolvedValueOnce(Response.json({ status: failure }, { status: 429 }))
+      }
+      if (failure === 'nested-receipt') {
+        fetchImpl.mockResolvedValueOnce(Response.json({ data: { task_id: 'paid' } }, { status: 402 }))
+      }
+      if (failure === 'incomplete-body') {
+        fetchImpl.mockResolvedValueOnce(Response.json({ error: 'rejected' }, { status: 429, headers: { 'Content-Length': '1024' } }))
+      }
+      if (failure === 'truncated') fetchImpl.mockResolvedValueOnce(new Response('{"id":', { status: 402 }))
+      if (failure === 'read-failed') fetchImpl.mockResolvedValueOnce(new Response(new ReadableStream({
+        start(controller) { controller.error(Object.assign(new Error('response interrupted'), { code: 'ECONNREFUSED' })) },
+      }), { status: 429 }))
+      await expect(service.generate(1, input)).rejects.toThrow(/提交结果不明确/)
+      expect(fetchImpl).toHaveBeenCalledTimes(2)
+      const reopened = newOrders(fixture('solov', f.base))
+      await expect(reopened.service.resumeRequest(2, 7, input.requestId)).rejects.toThrow(/提交结果不明确|待核对/)
+      await expect(reopened.service.generate(2, input)).rejects.toThrow(/待核对/)
+      expect(reopened.fetchImpl).not.toHaveBeenCalled()
+    })
+
+  it('requires the current hold just before dispatch even if the queue changed during validation', async () => {
+    const f = fixture()
+    f.takeover()
+    const { service, input, fetchImpl } = newOrders(f)
+    const file = path.join(f.base, 'new-queue', 'user-7', 'video-tasks.json')
+    fetchImpl.mockResolvedValueOnce(new Response(null, { status: 402 }))
+    await expect(service.generate(1, input)).rejects.toThrow()
+    const refusal = fs.readFileSync(file)
+    const reserve = AiVideoTaskStore.prototype.reserve
+    const spy = vi.spyOn(AiVideoTaskStore.prototype, 'reserve').mockImplementationOnce(async function (this: AiVideoTaskStore, userId) {
+      save(file, refusal)
+      return reserve.call(this, userId)
+    })
+    try {
+      await expect(service.generate(1, input)).rejects.toThrow(/核对/)
+      expect(fetchImpl).toHaveBeenCalledTimes(1)
+    } finally { spy.mockRestore() }
+  })
+
+  it('blocks a fresh purchase when an old request has the same id in another video source', async () => {
+    const f = fixture()
+    f.takeover()
+    const { service, input, fetchImpl } = newOrders(f)
+    save(f.canvasFile, { ...f.oldQueue, tasks: [{ ...task, requestId: input.requestId, projectId: randomUUID() }] })
+    await expect(service.generate(1, input)).rejects.toThrow(/待核对/)
+    expect(fetchImpl).not.toHaveBeenCalled()
+  })
+
+  it('never uses a refusal to bypass old evidence or an interrupted inbox write', async () => {
+    const f = fixture()
+    f.takeover()
+    const { service, input, fetchImpl } = newOrders(f)
+    fetchImpl.mockResolvedValueOnce(new Response(null, { status: 429 }))
+    await expect(service.generate(1, input)).rejects.toThrow()
+    save(f.canvasFile, { ...f.oldQueue, tasks: [{ ...task, requestId: input.requestId, projectId: randomUUID() }] })
+    await expect(service.resumeRequest(2, 7, input.requestId)).rejects.toThrow(/待核对/)
+    save(f.canvasFile, { ...f.oldQueue, tasks: [] })
+    save(path.join(path.dirname(f.recordFile), '.' + path.basename(f.recordFile) + '.' + randomUUID() + '.tmp'), f.record)
+    await expect(service.resumeRequest(2, 7, input.requestId)).rejects.toThrow(/待核对/)
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
   })
 
   it('checks the next paid job while the first one waits, and reuses the same GET loop on manual retry', async () => {
@@ -473,6 +576,52 @@ describe('0.2.28 main process recovery', () => {
     expect(clips.map((clip) => clip.taskId).sort()).toEqual([next.taskId, task.taskId])
     expect(original?.assetId).toBe(recoveryVideoId(f.deliveryId))
     expect(firstPolls).toBe(1)
+  })
+
+  it.each(['cancel', 'cancelSender'] as const)('detaches a foreground waiter on %s without interrupting the shared recovery poll', async (event) => {
+    const f = fixture()
+    f.takeover()
+    save(f.chatFile, f.oldQueue)
+    save(f.recordFile, f.record)
+    const locate = vi.spyOn(f.manager, 'video')
+    let release!: () => void
+    const waiting = new Promise<void>((resolve) => { release = resolve })
+    f.fetchImpl.mockImplementationOnce(async () => {
+      await waiting
+      return Response.json({ id: task.taskId, status: 'completed' })
+    })
+    // A separate router lets us check that the foreground work alone is idle.
+    const foreground = event === 'cancel' ? f.video : f.service()
+    const login = f.video.resumeUser(7).catch((error: unknown) => error)
+    try {
+      await vi.waitFor(() => expect(f.fetchImpl).toHaveBeenCalledTimes(1), { timeout: 10_000 })
+      const stopped = foreground.resumeRequest(2, 7, task.requestId).catch((error: unknown) => error)
+      await vi.waitFor(() => expect(locate).toHaveBeenCalledTimes(2), { timeout: 10_000 })
+      if (event === 'cancel') expect(f.video.cancel(2, task.requestId, 7).canceled).toBe(true)
+      else expect(foreground.cancelSender(2)).toBe(1)
+      const nextTurn = new Promise<void>((resolve) => setImmediate(resolve))
+      expect(await Promise.race([stopped, nextTurn])).toMatchObject({ message: expect.stringContaining('已停止等待') })
+      if (event === 'cancelSender') {
+        expect(foreground.hasActiveRequests()).toBe(false)
+        expect(await Promise.race([foreground.whenIdle().then(() => true), new Promise<void>((resolve) => setImmediate(resolve))])).toBe(true)
+      }
+      expect(f.video.hasActiveRequests()).toBe(true)
+      expect(read(f.recordFile).phase).toBe('pending')
+      const retrying = f.video.resumeRequest(3, 7, task.requestId).catch((error: unknown) => error)
+      await vi.waitFor(() => expect(locate).toHaveBeenCalledTimes(3), { timeout: 10_000 })
+      release()
+      const expected = { assetId: recoveryVideoId(f.deliveryId) }
+      expect(await login).toMatchObject([expected])
+      expect(await retrying).toMatchObject(expected)
+      expect(read(f.recordFile).phase).toBe('delivered')
+      expect(f.fetchImpl.mock.calls.map(([url]) => String(url))).toEqual([
+        'https://relay.example.test/v1/videos/paid-1', 'https://relay.example.test/v1/videos/paid-1/content',
+      ])
+    } finally {
+      release()
+      await Promise.all([f.video.whenIdle(), foreground.whenIdle()])
+    }
+    expect(f.video.hasActiveRequests()).toBe(false)
   })
 
   it('recovers an interrupted local commit even after the original tasks file disappeared', async () => {
