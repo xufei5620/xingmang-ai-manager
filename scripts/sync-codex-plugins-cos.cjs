@@ -90,7 +90,7 @@ function createStageRunner(progress, pointerState) {
       try { progress(value) } catch {}
     }
   }
-  return async function (stage, input, operation) {
+  return async function (stage, input, operation, lookup) {
     const started = performance.now()
     const context = { stage, ...input }
     function report(event, extra = {}) {
@@ -108,9 +108,11 @@ function createStageRunner(progress, pointerState) {
     report('stage-start')
     try {
       const result = await operation(transfer)
+      if (lookup) context.commitLookup = lookup.success
       report('stage-complete')
       return result
     } catch (error) {
+      if (lookup) context.commitLookup = lookup.failure(error)
       // Raw exceptions stay in memory; diagnostics are rebuilt from the private records.
       const wrapped = new Error(error instanceof Error ? error.message : '插件目录同步阶段失败')
       stageFailures.set(wrapped, { error, context: { ...context, latestState: pointerState() } })
@@ -274,16 +276,31 @@ function commitRequest(token) {
   return { url: COMMIT_URL, allowedHosts: [API_HOST], maxBytes: MAX_COMMIT_RESPONSE_BYTES, headers }
 }
 
+// Classify the original transport error before wrapping it. The decision stays in
+// the private stage record; neither a diagnostic nor the progress sink can authorize a retry.
+function commitLookupDecision(request, token, error) {
+  if (!request.headers.authorization) return token ? 'blocked-invalid-token' : 'blocked-no-token'
+  const status = error?.status
+  if (!Number.isInteger(status)) return 'blocked-no-status'
+  return TOKEN_REFUSED_STATUSES.has(status) ? 'retry-anonymous' : 'blocked-other-status'
+}
+
 // The anonymous retry is the same request minus the token: same host, no redirects,
 // same size cap and commit check. It runs once, and only when the token was refused.
 async function readSourceCommit(stage, fetchText, token) {
   const request = commitRequest(token)
   try {
-    return await stage('source-commit', {}, async function () { return parseCommit(await fetchText(request)) })
+    return await stage('source-commit', {}, async function () { return parseCommit(await fetchText(request)) }, {
+      success: 'initial-succeeded',
+      failure: function (error) { return commitLookupDecision(request, token, error) },
+    })
   } catch (error) {
-    if (!request.headers.authorization || !TOKEN_REFUSED_STATUSES.has(stageFailures.get(error)?.error?.status)) throw error
+    if (stageFailures.get(error)?.context.commitLookup !== 'retry-anonymous') throw error
   }
-  return stage('source-commit-anonymous', {}, async function () { return parseCommit(await fetchText(commitRequest(undefined))) })
+  return stage('source-commit-anonymous', {}, async function () { return parseCommit(await fetchText(commitRequest(undefined))) }, {
+    success: 'anonymous-succeeded',
+    failure: function () { return 'anonymous-failed' },
+  })
 }
 
 async function synchronizeCodexPlugins({ store, dependencies, token, progress, now = function () { return new Date().toISOString() } }) {
