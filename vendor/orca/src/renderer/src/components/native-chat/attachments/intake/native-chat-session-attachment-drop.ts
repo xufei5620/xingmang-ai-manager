@@ -277,7 +277,7 @@ async function attachNativeChatUploadedPaths(args: {
     references.push({ id: chipId, path: outcome.path })
   }
   const batchOptions =
-    notAttached.length > 0 || args.options?.preserveNotice?.()
+    notAttached.length > 0 || args.options?.preserveNotice?.() || args.options?.canClearNotice?.() === false
       ? withPreserveNotice(args.options, () => notAttached.length > 0)
       : stripPreserveNotice(args.options)
   for (const image of images) {

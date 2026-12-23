@@ -176,6 +176,7 @@ test('createFixtureServer disables file watching by default while preserving exp
   const defaultFixture = await createFixtureServer(baseConfig)
   try {
     assert.equal(defaultFixture.server.config.server.watch, null)
+    assert.equal(Object.keys(defaultFixture.server.watcher.getWatched()).length, 0)
   } finally {
     await defaultFixture.server.close()
   }
@@ -190,5 +191,73 @@ test('createFixtureServer disables file watching by default while preserving exp
     assert.deepEqual(overrideFixture.server.config.server.watch.ignored, overrideWatch.ignored)
   } finally {
     await overrideFixture.server.close()
+  }
+})
+
+function waitForWatcherReady(watcher, timeoutMs = 3_000) {
+  if (Object.keys(watcher.getWatched()).length > 0) {
+    return Promise.resolve()
+  }
+  return new Promise((resolve) => {
+    const timer = setTimeout(done, timeoutMs)
+    function done() {
+      clearTimeout(timer)
+      watcher.off?.('ready', done)
+      resolve()
+    }
+    watcher.once('ready', done)
+  })
+}
+
+test('createFixtureServer disables watching when a config file declares a server object and on repo root', async (t) => {
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-harness-config-watch-'))
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }))
+  const sampleDir = path.join(scratch, 'vendor', 'orca', 'src')
+  fs.mkdirSync(sampleDir, { recursive: true })
+  fs.writeFileSync(path.join(sampleDir, 'sample.js'), 'export const ok = true\n')
+  fs.writeFileSync(
+    path.join(scratch, 'vite.config.mjs'),
+    "export default { server: { host: '127.0.0.1', port: 5173, strictPort: true } }\n"
+  )
+
+  const defaultConfig = {
+    root: scratch,
+    cacheDir: path.join(scratch, 'vite-cache'),
+    logLevel: 'silent',
+    optimizeDeps: { noDiscovery: true },
+  }
+  const defaultFixture = await createFixtureServer(defaultConfig)
+  try {
+    assert.equal(defaultFixture.server.config.server.watch, null)
+    assert.equal(Object.keys(defaultFixture.server.watcher.getWatched()).length, 0)
+  } finally {
+    await defaultFixture.server.close()
+  }
+
+  const overrideWatch = { ignored: ['**/custom/**'] }
+  const overrideFixture = await createFixtureServer({
+    ...defaultConfig,
+    server: { watch: overrideWatch },
+  })
+  try {
+    assert.notEqual(overrideFixture.server.config.server.watch, null)
+    assert.deepEqual(overrideFixture.server.config.server.watch.ignored, overrideWatch.ignored)
+    await waitForWatcherReady(overrideFixture.server.watcher)
+    assert.ok(Object.keys(overrideFixture.server.watcher.getWatched()).length > 0)
+  } finally {
+    await overrideFixture.server.close()
+  }
+
+  const repoFixture = await createFixtureServer({
+    root: projectRoot,
+    cacheDir: path.join(scratch, 'repo-vite-cache'),
+    logLevel: 'silent',
+    optimizeDeps: { noDiscovery: true },
+  })
+  try {
+    assert.equal(repoFixture.server.config.server.watch, null)
+    assert.equal(Object.keys(repoFixture.server.watcher.getWatched()).length, 0)
+  } finally {
+    await repoFixture.server.close()
   }
 })

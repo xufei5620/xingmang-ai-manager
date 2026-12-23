@@ -177,7 +177,7 @@ export async function attachNativeChatLocalAttachmentPaths(args: {
       readable.map(({ path }) => path),
       undefined,
       {
-        ...withPreserveNotice(options, () => unreadable.length > 0 || refused.length > 0),
+        ...withPreserveNotice(options, () => !draftScopeKey && unreadable.length > 0),
         destinationIsCurrent: ownerStillCurrent,
         operation: {
           apply: (insertReferences) => {

@@ -11,6 +11,7 @@ import { isAgentInlineImagePath } from '../../../../../../shared/native-chat/inp
 import { nativeChatAttachmentOwnerChangedNotice } from './native-chat-attachment-notices'
 import {
   nativeChatWorkspaceAttachmentMismatchNotice,
+  shouldKeepResolvedBatchNotice,
   type NativeChatResolvedPathOptions
 } from '../uploads/native-chat-resolved-path-ownership'
 
@@ -175,7 +176,7 @@ export function useNativeChatResolvedPathAttachments({
           }
         }
         if (!intoScope) {
-          const keepNotice = preserveNotice || current.some((b) => b.paths.some((p) => p.preserveNotice?.()))
+          const keepNotice = preserveNotice || shouldKeepResolvedBatchNotice(current)
           if (ownedBlocked || clientLocalBlocked) {
             noteAttachmentTargetBlocked()
           } else if (attached && !keepNotice) {

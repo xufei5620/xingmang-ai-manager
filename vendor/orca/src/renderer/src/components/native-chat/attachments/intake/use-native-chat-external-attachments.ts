@@ -5,6 +5,7 @@ import { useAppStore } from '@/store/index'
 import { NATIVE_FILE_DROP_MAX_PATHS } from '../../../../../../shared/file-import/native-file-drop'
 import {
   addAbandonListener,
+  beginNoticeBatch,
   isSameComposerWorkspace,
   nativeChatAttachmentOwnerUnchanged,
   withPreserveNotice
@@ -84,6 +85,7 @@ export function useNativeChatExternalAttachments({
   const mountedRef = useNativeChatPaneMountedRef()
   const disabledRef = useRef(disabled)
   const onDisableRef = useRef(new Set<() => void>())
+  const noticeTrackerRef = useRef({ nextSeq: 0, activeNoticeSeq: 0 })
   useLayoutEffect(() => {
     disabledRef.current = disabled
     if (disabled) {
@@ -140,6 +142,7 @@ export function useNativeChatExternalAttachments({
   // Captures one intake's owner, destination and chips; its checks and work run against them later.
   const captureIntake = useCallback(
     (destinationIsCurrent: () => boolean, options?: NativeChatAttachmentFocusOptions) => {
+      const batch = beginNoticeBatch(noticeTrackerRef.current, setNotice, options)
       const destination = draftScopeKey
         ? captureNativeChatEditDraftDestination(draftScopeKey)
         : undefined
@@ -192,7 +195,7 @@ export function useNativeChatExternalAttachments({
           isAbandoned: abandoned,
           attach: dispatch,
           onSkipped: (entry) => chips.drop(entry.chipId),
-          setNotice
+          setNotice: batch.setNotice
         })
       const dispatch = async (
         reserved: NativeChatReservedAttachment[],
@@ -203,7 +206,7 @@ export function useNativeChatExternalAttachments({
           reserved.forEach(({ chipId }) => chips.drop(chipId))
           return
         }
-        const common = { chips, options: withPreserveNotice(options, preserveNotice), draftScopeKey, isAbandoned: abandoned, ownerStillCurrent, onAbandon, setNotice }
+        const common = { chips, options: withPreserveNotice(batch.options, preserveNotice), draftScopeKey, isAbandoned: abandoned, ownerStillCurrent, onAbandon, setNotice }
         if (owner.kind === 'runtime-session' && !stagedRemote) {
           return attachNativeChatSessionAttachmentPaths({ pending: reserved, owner, ...common })
         }
@@ -216,7 +219,7 @@ export function useNativeChatExternalAttachments({
         chips,
         abandoned,
         admitted: destination !== undefined,
-        refusal,
+        reject: (count: number) => batch.reject(refusal(count)),
         run,
         // Staged files live on the agent's host, so a remote terminal may take them.
         serverOwned: owner.kind === 'remote',
@@ -244,9 +247,7 @@ export function useNativeChatExternalAttachments({
           reportNativeChatDropComposerClosed(paths)
           return
         }
-        const notice = intake.refusal(paths.length)
-        if (notice) {
-          setNotice(notice)
+        if (intake.reject(paths.length)) {
           return
         }
         const reserved = reserveNativeChatAttachmentChips(chips, paths, serverOwned, insertion)
@@ -266,7 +267,7 @@ export function useNativeChatExternalAttachments({
       deliver.preparationConsumer = intake.preparationConsumer
       return deliver
     },
-    [captureIntake, mountedRef, setNotice]
+    [captureIntake, mountedRef]
   )
 
   // Paste-reserved chips are admitted work and may finish after unmount; refusals must release them.
@@ -280,18 +281,14 @@ export function useNativeChatExternalAttachments({
         if (reserved.length === 0) {
           return
         }
-        const notice = intake.abandoned() ? '' : intake.refusal(reserved.length)
-        if (notice === null) {
-          await intake.run(reserved)
+        if (intake.abandoned() || intake.reject(reserved.length)) {
+          reserved.forEach(({ chipId }) => intake.chips.drop(chipId))
           return
         }
-        reserved.forEach(({ chipId }) => intake.chips.drop(chipId))
-        if (notice) {
-          setNotice(notice)
-        }
+        await intake.run(reserved)
       }
     },
-    [captureIntake, setNotice]
+    [captureIntake]
   )
   const attachExternalPaths = useCallback(
     (paths: string[], options?: NativeChatAttachmentFocusOptions): void => {

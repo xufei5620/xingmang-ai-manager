@@ -37,10 +37,8 @@ vi.mock('@/store/index', () => ({
 import { i18n } from '@/i18n/i18n'
 import enLocale from '@/i18n/locales/en.json'
 import zhLocale from '@/i18n/locales/zh.json'
-import {
-  clearDraftMemoryForTests,
-  closeNativeChatEditDraft
-} from '../../drafts/native-chat-composer-draft-memory'
+import { clearDraftMemoryForTests, closeNativeChatEditDraft } from '../../drafts/native-chat-composer-draft-memory'
+import { clearIntakeRefusals, getIntakeRefusals } from '../uploads/native-chat-upload-refusal-copy'
 import { openNativeChatEditDraft } from '../../drafts/native-chat-composer-draft-store'
 import {
   hasNativeChatStagedFiles,
@@ -697,6 +695,101 @@ describe('useNativeChatExternalAttachments', () => {
         expect(res.afterClean).toBeNull()
       }
     } finally {
+      Reflect.set(window, 'api', prevApi)
+    }
+  })
+
+  it('2562-4 preserves newer batch errors when older slow stat batches settle, and clears stale notices when draft refusals route inline', async () => {
+    stubCanvasAndWorker(true)
+    conversionMocks.readRuntimeFileBytes.mockResolvedValue({ kind: 'ok', bytes: new Uint8Array(buildTinyHeicBytes('mif1')) })
+    conversionMocks.discardConvertedImages.mockResolvedValue(undefined)
+    const statResolvers = new Map<string, () => void>()
+    const prevApi: unknown = Reflect.get(window, 'api')
+    Reflect.set(window, 'api', {
+      fs: {
+        stat: vi.fn(({ filePath }: { filePath: string }) => {
+          if (filePath.endsWith('missing.png')) {
+            return Promise.reject(new Error('ENOENT: no such file or directory'))
+          }
+          if (filePath.includes('slow')) {
+            return new Promise((r) => { statResolvers.set(filePath, () => r({ isDirectory: false })) })
+          }
+          return Promise.resolve({ isDirectory: false })
+        }),
+        saveConvertedImage: conversionMocks.saveConvertedImage,
+        discardConvertedImages: conversionMocks.discardConvertedImages
+      }
+    })
+    const scope = 'cross-batch:local-draft-1'
+    openNativeChatEditDraft(scope, { text: '', images: [] })
+    storeState.current = {
+      tabsByWorktree: {},
+      unifiedTabsByWorktree: {
+        'repo-1::/wt': [{ id: 'tab-x', contentType: 'agent-session', entityId: 'sess-x', worktreeId: 'repo-1::/wt', executionHostId: 'local' }]
+      }
+    }
+    const runHook = (draftScopeKey?: string) => {
+      const notices: (string | null)[] = [], attached: string[] = []
+      const pendingSet = new Set<string>()
+      let chipSeq = 0
+      const localChips: NativeChatPendingAttachmentChips = {
+        begin: vi.fn(() => { const id = `c-${++chipSeq}`; pendingSet.add(id); return id }),
+        resolve: vi.fn((id, p, _c, opts) => { pendingSet.delete(id); opts?.insertReferences?.([p]); attached.push(p); return true }),
+        drop: vi.fn((id) => pendingSet.delete(id)),
+        attachReferences: vi.fn((refs, opts) => { refs.forEach(({ id }) => pendingSet.delete(id)); opts?.insertReferences?.([]); return true })
+      }
+      const rendered = renderHook(() => {
+        const mountedRef = useRef(true)
+        const textareaRef = useRef<NativeChatComposerInput | null>(null)
+        const resolved = useNativeChatResolvedPathAttachments({
+          appendImageAttachments: (imgs) => attached.push(...imgs.map((i) => i.path)),
+          attachmentTargetBlocked: () => false, caret: 0, disabled: false, isComposing: () => false,
+          mountedRef, noteAttachmentTargetBlocked: vi.fn(), setCaret: vi.fn(), setDraft: vi.fn(),
+          setNotice: (n) => notices.push(n), textareaRef
+        })
+        return useNativeChatExternalAttachments({
+          terminalTabId: 'tab-x', draftScopeKey, structuredWorktreeId: 'repo-1::/wt',
+          structuredSession: { sessionId: 'sess-x', runtimeEnvironmentId: null, ...(draftScopeKey ? { attachmentStagingScope: draftScopeKey } : {}) },
+          disabled: false, attachResolvedPaths: resolved.attachResolvedPaths, pendingChips: localChips,
+          setNotice: (n) => notices.push(n)
+        })
+      })
+      return { ...rendered, notices, attached }
+    }
+    try {
+      const h1 = runHook()
+      const slowDrop = h1.result.current.captureExternalDrop()(['/tmp/slow.png'])
+      await vi.waitFor(() => expect(statResolvers.has('/tmp/slow.png')).toBe(true))
+      await h1.result.current.captureExternalDrop()(['/tmp/new.heic'])
+      statResolvers.get('/tmp/slow.png')!()
+      await slowDrop
+      expect(h1.attached).toEqual(['/tmp/slow.png'])
+      expect(h1.notices.at(-1)).toContain('new.heic')
+
+      const oldDrop = h1.result.current.captureExternalDrop()(['/tmp/old.heic', '/tmp/slow2.png'])
+      await vi.waitFor(() => expect(statResolvers.has('/tmp/slow2.png')).toBe(true))
+      await h1.result.current.captureExternalDrop()(['/tmp/new2.heic'])
+      statResolvers.get('/tmp/slow2.png')!()
+      await oldDrop
+      expect(h1.attached).toContain('/tmp/slow2.png')
+      expect(h1.notices.at(-1)).toContain('new2.heic')
+      expect(h1.notices.at(-1)).not.toContain('old.heic')
+      await h1.result.current.captureExternalDrop()(['/tmp/clean.png'])
+      expect(h1.notices.at(-1)).toBeNull()
+      h1.unmount()
+
+      const h2 = runHook(scope)
+      await h2.result.current.captureExternalDrop()(['/tmp/old3.heic'])
+      expect(h2.notices.at(-1)).toContain('old3.heic')
+      await h2.result.current.captureExternalDrop()(['/tmp/missing.png', '/tmp/good.png'])
+      expect(h2.attached).toContain('/tmp/good.png')
+      expect(getIntakeRefusals(scope)).toEqual([expect.objectContaining({ kind: 'missing', name: 'missing.png' })])
+      expect(h2.notices.at(-1)).toBeNull()
+      h2.unmount()
+    } finally {
+      closeNativeChatEditDraft(scope)
+      clearIntakeRefusals(scope)
+      releaseNativeChatStagedFiles(scope)
       Reflect.set(window, 'api', prevApi)
     }
   })

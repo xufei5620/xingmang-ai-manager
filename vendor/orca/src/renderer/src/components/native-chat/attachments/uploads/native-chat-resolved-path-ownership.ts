@@ -9,6 +9,60 @@ import type {
 export type NativeChatAttachmentFocusOptions = {
   focus?: boolean
   preserveNotice?: () => boolean
+  canClearNotice?: () => boolean
+}
+
+export type NoticeBatchTracker = {
+  nextSeq: number
+  activeNoticeSeq: number
+}
+
+export function beginNoticeBatch(
+  tracker: NoticeBatchTracker,
+  rawSetNotice: (notice: string | null) => void,
+  options?: NativeChatAttachmentFocusOptions
+): {
+  options: NativeChatAttachmentFocusOptions
+  setNotice: (notice: string | null) => void
+  reject: (notice: string | null) => boolean
+} {
+  const seq = (tracker.nextSeq += 1)
+  const prevCanClear = options?.canClearNotice
+  const setNotice = (notice: string | null): void => {
+    if (seq < tracker.activeNoticeSeq) {
+      return
+    }
+    if (notice !== null && notice !== '') {
+      tracker.activeNoticeSeq = seq
+    }
+    rawSetNotice(notice)
+  }
+  return {
+    options: {
+      ...options,
+      canClearNotice: () =>
+        Boolean((prevCanClear ? prevCanClear() : true) && seq >= tracker.activeNoticeSeq)
+    },
+    setNotice,
+    reject: (notice: string | null): boolean => {
+      if (!notice) {
+        return notice !== null
+      }
+      setNotice(notice)
+      return true
+    }
+  }
+}
+
+export function shouldKeepResolvedBatchNotice(
+  batches: readonly {
+    paths: readonly Pick<NativeChatAttachmentFocusOptions, 'preserveNotice' | 'canClearNotice'>[]
+  }[]
+): boolean {
+  const ownFailure = batches.some((b) => b.paths.some((p) => p.preserveNotice?.()))
+  const allStale =
+    batches.length > 0 && batches.every((b) => b.paths.some((p) => p.canClearNotice?.() === false))
+  return ownFailure || allStale
 }
 
 export function withPreserveNotice(
@@ -25,10 +79,10 @@ export function withPreserveNotice(
 export function stripPreserveNotice(
   options: NativeChatAttachmentFocusOptions | undefined
 ): NativeChatAttachmentFocusOptions | undefined {
-  if (!options?.preserveNotice) {
+  if (!options?.preserveNotice && !options?.canClearNotice) {
     return options
   }
-  const { preserveNotice: _, ...rest } = options
+  const { preserveNotice: _, canClearNotice: __, ...rest } = options
   return Object.keys(rest).length > 0 ? rest : undefined
 }
 
