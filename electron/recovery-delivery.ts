@@ -1,5 +1,6 @@
 import path from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
+import { setTimeout as delay } from 'node:timers/promises'
 import { inspectAiImage } from './ai-asset-store'
 import { DEFAULT_MAXIMUM_VIDEO_BYTES, inspectMp4Video } from './ai-video-asset-store'
 import { readDirectoryEntries } from './bounded-directory'
@@ -135,6 +136,32 @@ async function startAttempt(session: RecoverySession, root: RecoveryRoot, record
   } finally { releaseOld?.() }
 }
 
+// A peer inspecting this same attempt can briefly hold the account locks as
+// the download finishes. Keep the attempt lock while yielding outside the
+// account queue, otherwise the peer can discard our completed pending part.
+async function withPublishLocks(
+  session: RecoverySession, root: RecoveryRoot, commit: () => Promise<Delivered>,
+): Promise<Delivered> {
+  const backoff = [25, 50, 100, 200, 400, 400, 400, 400]
+  for (let retry = 0; ; retry++) {
+    session.assertCurrent()
+    let entered = false
+    try {
+      return await session.locked(() => {
+        entered = true
+        session.assertCurrent()
+        return commit()
+      }, root.directory)
+    } catch (error) {
+      // Never replay a transaction that may already have written a file.
+      const wait = backoff[retry]
+      if (entered || !(error instanceof RecoveryBusy) || wait === undefined) throw error
+      session.assertCurrent()
+      await delay(wait)
+    }
+  }
+}
+
 export async function completeDelivery(
   session: RecoverySession, record: RecoveryRecord, root: RecoveryRoot, take?: RecoverySourceReader,
 ): Promise<Delivered> {
@@ -180,8 +207,7 @@ export async function completeDelivery(
     }
     if (record.source === 'stashed-image') requireEvidence(asset.sha256 === record.imageSha256)
     await assertRecoveryRoot(root)
-    assertCurrent()
-    return await session.locked(async () => {
+    return await withPublishLocks(session, root, async () => {
       await assertRecoveryRoot(root)
       await confirmRecord(session, next)
       assertNoRecoveryObject(root, record.deliveryId)
@@ -194,7 +220,7 @@ export async function completeDelivery(
       const prepared = await updateRecoveryRecord(session, next, candidate)
       requireEvidence(prepared.phase === 'prepared')
       return publish(session, root, prepared)
-    }, root.directory)
+    })
   } finally { release?.() }
 }
 

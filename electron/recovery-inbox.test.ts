@@ -9,6 +9,7 @@ import { createAiVideoService } from './ai-video-service'
 import { AiVideoTaskStore } from './ai-video-task-store'
 import { resolveRealmDataRoots } from './realm-data-roots'
 import { createRecoveryInbox } from './recovery-inbox'
+import * as recoveryLocks from './recovery-lock'
 import { recoveryRecordPath } from './recovery-record-index'
 import { recoveryVideoId } from './recovery-video-id'
 
@@ -199,6 +200,72 @@ describe('0.2.28 main process recovery', () => {
     await expect(canvas.resumeVideoTask(2, 7, task.taskId, randomUUID())).rejects.toThrow(/待核对/)
     await expect(f.video.resumeVideoTask(3, 7, task.taskId)).rejects.toThrow(/待核对/)
     expect(fs.existsSync(f.chatFile)).toBe(false)
+  })
+
+  it.each(['.canvas.lock', '.inbox.lock'])('keeps the completed download while a peer briefly holds %s', async (busy) => {
+    const f = fixture()
+    f.takeover()
+    save(f.chatFile, f.oldQueue)
+    save(f.recordFile, f.record)
+    const lock = recoveryLocks.tryRecoveryLock
+    const held: boolean[] = []
+    const spy = vi.spyOn(recoveryLocks, 'tryRecoveryLock').mockImplementation(file => {
+      if (f.fetchImpl.mock.calls.length === 2 && path.basename(file) === busy && held.length < 2) {
+        const { attempt } = read(f.recordFile)
+        const release = lock(path.join(f.inbox, 'attempts', attempt.attemptId + '.lock'))
+        held.push(!release)
+        release?.()
+        return null
+      }
+      return lock(file)
+    })
+    try {
+      await expect(f.video.resumeRequest(2, 7, task.requestId)).resolves.toMatchObject({
+        assetId: recoveryVideoId(f.deliveryId),
+      })
+    } finally { spy.mockRestore() }
+    expect(held).toEqual([true, true])
+    expect(f.fetchImpl).toHaveBeenCalledTimes(2)
+    expect(read(f.recordFile)).toMatchObject({ phase: 'delivered', revision: 4 })
+    expect(fs.readdirSync(path.dirname(f.final))).toEqual(['asset.mp4'])
+  })
+
+  it.each(['busy', 'relogin', 'cancel'] as const)('releases an unpublished attempt after %s while acquiring publish locks', async event => {
+    const f = fixture()
+    f.takeover()
+    save(f.chatFile, f.oldQueue)
+    save(f.recordFile, f.record)
+    const lock = recoveryLocks.tryRecoveryLock
+    let conflicts = 0
+    const spy = vi.spyOn(recoveryLocks, 'tryRecoveryLock').mockImplementation(file => {
+      if (f.fetchImpl.mock.calls.length === 2 && path.basename(file) === '.inbox.lock') {
+        conflicts++
+        if (event === 'relogin') f.relogin()
+        if (event === 'cancel') f.video.cancel(2, task.requestId, 7)
+        return null
+      }
+      return lock(file)
+    })
+    try {
+      const pending = f.video.resumeRequest(2, 7, task.requestId)
+      if (event === 'busy') await expect(pending).rejects.toThrow(/正在找回/)
+      else await expect(pending).rejects.toThrow()
+    } finally { spy.mockRestore() }
+    if (event === 'busy') expect(conflicts).toBeGreaterThan(1)
+    else expect(conflicts).toBe(1)
+    expect(f.fetchImpl).toHaveBeenCalledTimes(2)
+    const record = read(f.recordFile)
+    expect(record).toMatchObject({ phase: 'pending', revision: 2 })
+    expect(fs.existsSync(f.final)).toBe(false)
+    expect(fs.existsSync(f.objectFile)).toBe(false)
+    for (const file of [
+      path.join(f.inbox, 'attempts', record.attempt.attemptId + '.lock'),
+      path.join(f.root, '.canvas.lock'), path.join(f.inbox, '.inbox.lock'),
+    ]) {
+      const release = lock(file)
+      expect(release).not.toBeNull()
+      release?.()
+    }
   })
 
   it('resumes interrupted inventory and returns a proven classic clip without editing either old source', async () => {
