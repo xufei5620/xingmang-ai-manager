@@ -681,18 +681,20 @@ describe('window close coordination', () => {
     expect(onShutdownQuit).not.toHaveBeenCalled()
   })
 
-  it('waits for the interrupted install record to be restored before quitting', async () => {
+  it.each([false, true])('blocks repeat closes and quits until the interrupted install record is restored (hold: %s)', async (hold) => {
     const window = new EventEmitter()
+    const application = new EventEmitter()
     const flush = deferred<void>()
     const restored = deferred<void>()
     const onShutdownQuit = vi.fn(() => restored.promise)
     const { options, lifecycle } = fixture({
       confirmQuit: (): QuitConfirmation => 'install-update',
       flushWindowState: vi.fn(() => flush.promise),
+      needsShutdownCleanup: () => hold,
       installDownloadedUpdate: vi.fn(),
       onShutdownQuit,
     })
-    lifecycle.attach(window, new EventEmitter())
+    lifecycle.attach(window, application)
     const result = lifecycle.requestQuit()
     await vi.advanceTimersByTimeAsync(0)
     expect(options.flushWindowState).toHaveBeenCalledOnce()
@@ -701,8 +703,24 @@ describe('window close coordination', () => {
     await vi.advanceTimersByTimeAsync(0)
     expect(onShutdownQuit).toHaveBeenCalledOnce()
     expect(options.quit).not.toHaveBeenCalled()
+    const close = { preventDefault: vi.fn() }
+    const beforeQuit = { preventDefault: vi.fn() }
+    window.emit('close', close)
+    application.emit('before-quit', beforeQuit)
+    expect(close.preventDefault).toHaveBeenCalledOnce()
+    expect(beforeQuit.preventDefault).toHaveBeenCalledOnce()
+    window.emit('query-session-end', { preventDefault: vi.fn() })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(options.quit).not.toHaveBeenCalled()
     restored.resolve()
     expect(await result).toBe('quit-requested')
+    window.emit('close', close)
+    application.emit('before-quit', beforeQuit)
+    expect(close.preventDefault).toHaveBeenCalledOnce()
+    expect(beforeQuit.preventDefault).toHaveBeenCalledOnce()
+    expect(options.prepareToQuit).toHaveBeenCalledOnce()
+    expect(options.flushWindowState).toHaveBeenCalledOnce()
+    expect(onShutdownQuit).toHaveBeenCalledOnce()
     expect(options.installDownloadedUpdate).not.toHaveBeenCalled()
     expect(options.quit).toHaveBeenCalledOnce()
     lifecycle.dispose()
@@ -710,16 +728,24 @@ describe('window close coordination', () => {
 
   it('still quits if restoring the interrupted install record stalls', async () => {
     const window = new EventEmitter()
+    const application = new EventEmitter()
     const { options, lifecycle } = fixture({
       confirmQuit: (): QuitConfirmation => 'install-update',
       prepareToQuit: async () => { window.emit('query-session-end', { preventDefault: vi.fn() }) },
       installDownloadedUpdate: vi.fn(),
       onShutdownQuit: () => new Promise<void>(() => {}),
     })
-    lifecycle.attach(window, new EventEmitter())
+    lifecycle.attach(window, application)
     const result = lifecycle.requestQuit()
-    await vi.advanceTimersByTimeAsync(2_000)
+    await vi.advanceTimersByTimeAsync(1_999)
+    const beforeQuit = { preventDefault: vi.fn() }
+    application.emit('before-quit', beforeQuit)
+    expect(beforeQuit.preventDefault).toHaveBeenCalledOnce()
+    expect(options.quit).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(1)
     expect(await result).toBe('quit-requested')
+    application.emit('before-quit', beforeQuit)
+    expect(beforeQuit.preventDefault).toHaveBeenCalledOnce()
     expect(options.onError).toHaveBeenCalledOnce()
     expect(options.installDownloadedUpdate).not.toHaveBeenCalled()
     expect(options.quit).toHaveBeenCalledOnce()

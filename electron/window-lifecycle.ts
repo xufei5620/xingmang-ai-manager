@@ -222,17 +222,17 @@ export function createWindowLifecycle(options: WindowLifecycleOptions): WindowLi
       cleanup(options.prepareToQuit, budgetMs, extendQuitCleanup),
       cleanup(options.flushWindowState, budgetMs, extendQuitCleanup),
     ])
+    // 关机预告可能在清理期间才到（#2587）。撤回安装记录也是清理的一部分：写完或
+    // 超时前继续拦住 close / before-quit，重复预告也不能另起一轮清理（#2593）。
+    const interruptedByShutdown = systemShuttingDown()
+    if (!disposed && interruptedByShutdown && options.onShutdownQuit) await cleanup(options.onShutdownQuit)
     extendQuitCleanup = null
     if (disposed) return 'cancelled'
     // Set before app.quit(): Electron emits before-quit synchronously.
     quitting = true
     // 安装器自己会结束进程，所以它排在 quitting 之后、app.quit() 之前：这一段
     // 里 close / before-quit 都已经放行，安装器发出的退出不会再被拦一次。
-    // 关机预告也可能在退出确认之后、清理完成之前才到（#2587）。交接前最后看一次。
-    if (systemShuttingDown()) {
-      if (options.onShutdownQuit) await cleanup(options.onShutdownQuit)
-      if (disposed) return 'quit-requested'
-    } else if (installUpdate && options.installDownloadedUpdate) {
+    if (!interruptedByShutdown && installUpdate && options.installDownloadedUpdate) {
       let handoff: void | Promise<void> = undefined
       try { handoff = options.installDownloadedUpdate() } catch (error) { reportError(error) }
       if (handoff) {
