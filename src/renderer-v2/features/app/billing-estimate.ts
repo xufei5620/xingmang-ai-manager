@@ -54,6 +54,7 @@ export function billingEstimateText({ realm, self, planNames, balance, costUsd: 
     return group.trim() && active.some((item) => item.groupName === group) ? subscriptionText(group) : uncertain
   }
 
+  if (self.billingDataIncomplete) return uncertain
   if (quote === null || !Number.isFinite(quote) || quote < 0) return uncertain
   // 与 account-price-list.ts 的单价精度一致，消除多段合计带来的浮点尾差。
   const costUsd = Math.round(quote * 1e10) / 1e10

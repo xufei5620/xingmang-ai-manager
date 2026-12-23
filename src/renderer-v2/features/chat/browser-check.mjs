@@ -2717,6 +2717,7 @@ test('editing a sent video prompt asks the same priced question before paying ag
 for (const [query, source, planReads] of [
   ['billing=subscription', '预计扣费来源：订阅 · 模拟套餐 A。', 1],
   ['billing=subscription&long-title=1', `预计扣费来源：订阅 · ${'MockPlan'.repeat(16)}。`, 1],
+  ['billing=incomplete', videoUnknownSource, 1],
   ['stale-price=1', videoUnknownSource, 0],
   ['billing=failed', videoUnknownSource, 0],
   ['noBalance=1', '预计扣费来源：API。', 0],
@@ -2728,6 +2729,11 @@ for (const [query, source, planReads] of [
       const dialog = await askVideo(page, '一只橘猫在雨里慢慢走')
       // 首帧也会写「不确定」，即使预期读取失败，也要等到这一次确实发起了查询。
       await nextCall(page, 'subscription-self', 0)
+      if (planReads) {
+        // 收到订阅后才会读套餐名。让这次响应先画出来，避免把等待时的「不确定」当作结果。
+        await nextCall(page, 'subscription-plans', 0)
+        await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+      }
       await dialog.getByText(videoQuote + source, { exact: true }).waitFor()
       const body = dialog.locator('.xm-dialog-body')
       assert.equal(await body.evaluate((el) => el.scrollWidth <= el.clientWidth + 1), true)

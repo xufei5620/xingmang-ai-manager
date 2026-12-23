@@ -92,11 +92,16 @@ const createVideo: ChatPageVideo = {
       record('subscription-self')
       if (videoBilling === 'failed') throw new Error('订阅读取失败')
       const now = Date.now()
-      const activeSubscriptions = videoBilling === 'subscription' ? [{
-        id: 1, planId: 7, status: 'active', source: 'test', groupName: 'group-a', amountTotal: 1_000, amountUsed: 500,
+      // 缺总额时主进程仍给展示页填 0，确认框不能据此认定为不限额。
+      const incomplete = videoBilling === 'incomplete'
+      const activeSubscriptions = videoBilling === 'subscription' || incomplete ? [{
+        id: 1, planId: 7, status: 'active', source: 'test', groupName: 'group-a', amountTotal: incomplete ? 0 : 1_000, amountUsed: 500,
         startedAt: new Date(now - 86_400_000).toISOString(), endsAt: new Date(now + 86_400_000).toISOString(), nextResetAt: null,
       }] : []
-      return { billingPreference: 'subscription_first', activeSubscriptions, allSubscriptions: activeSubscriptions }
+      return {
+        billingPreference: 'subscription_first', activeSubscriptions, allSubscriptions: activeSubscriptions,
+        ...(incomplete ? { billingDataIncomplete: true } : {}),
+      }
     },
     getAccountSubscriptionPlans: async () => {
       record('subscription-plans')

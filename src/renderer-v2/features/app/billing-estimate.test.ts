@@ -33,6 +33,15 @@ function estimate(overrides: Partial<BillingEstimateInput> = {}): string {
 }
 
 describe('billingEstimateText for new-api', () => {
+  it('does not guess a source from incomplete billing data after display defaults are applied', () => {
+    const unlimited = self('subscription_first', plan({ amountTotal: 0 }))
+    expect(estimate({ self: unlimited })).toBe(named)
+    for (const account of [unlimited, self('wallet_only'), self('subscription_first')]) {
+      const incomplete = { ...account, billingDataIncomplete: true } satisfies AccountSubscriptionSelf
+      expect(estimate({ self: incomplete, balance: balance(12) })).toBe(unknown)
+    }
+  })
+
   it('requires a subscription read and a finite non-negative quote even for an unlimited plan or a wallet', () => {
     expect(estimate({ self: null, balance: balance(12) })).toBe(unknown)
     for (const costUsd of [null, -1, NaN, Infinity]) {

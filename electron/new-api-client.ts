@@ -516,6 +516,8 @@ export interface NewApiSubscription {
 
 export interface NewApiSubscriptionSelf {
   billingPreference: NewApiBillingPreference | null
+  /** 展示用的默认值不能用来推断本次扣费来源。 */
+  billingDataIncomplete?: true
   activeSubscriptions: NewApiSubscription[]
   allSubscriptions: NewApiSubscription[]
 }
@@ -2008,7 +2010,7 @@ export function parseSubscriptionPlans(payload: unknown): NewApiSubscriptionPlan
   return plans
 }
 
-export function parseSubscription(payload: unknown): NewApiSubscription | null {
+function parseSubscriptionFields(payload: unknown): NewApiSubscription | null {
   if (!isRecord(payload) || !isRecord(payload.subscription)) return null
   const subscription = payload.subscription
   const id = finiteNumberFromWire(subscription.id)
@@ -2026,19 +2028,28 @@ export function parseSubscription(payload: unknown): NewApiSubscription | null {
     planId,
     status: asString(subscription.status, '').slice(0, 32),
     source: asString(subscription.source, '').slice(0, 32),
-    amountTotal: finiteNumberFromWire(subscription.amount_total) ?? 0,
-    amountUsed: finiteNumberFromWire(subscription.amount_used) ?? 0,
+    amountTotal: finiteNumberFromWire(subscription.amount_total),
+    amountUsed: finiteNumberFromWire(subscription.amount_used),
     startedAt: unixSecondsToIso(subscription.start_time) ?? '',
     endsAt: unixSecondsToIso(subscription.end_time) ?? '',
     nextResetAt: unixSecondsToIso(subscription.next_reset_time),
   }
 }
 
+function withSubscriptionDefaults(subscription: NewApiSubscription): NewApiSubscription {
+  return { ...subscription, amountTotal: subscription.amountTotal ?? 0, amountUsed: subscription.amountUsed ?? 0 }
+}
+
+export function parseSubscription(payload: unknown): NewApiSubscription | null {
+  const subscription = parseSubscriptionFields(payload)
+  return subscription && withSubscriptionDefaults(subscription)
+}
+
 function parseSubscriptionCollection(payload: unknown): NewApiSubscription[] {
   if (!Array.isArray(payload)) return []
   const subscriptions: NewApiSubscription[] = []
   for (const entry of payload.slice(0, 200)) {
-    const subscription = parseSubscription(entry)
+    const subscription = parseSubscriptionFields(entry)
     if (subscription) subscriptions.push(subscription)
   }
   return subscriptions
@@ -2046,10 +2057,20 @@ function parseSubscriptionCollection(payload: unknown): NewApiSubscription[] {
 
 export function parseSubscriptionSelf(payload: unknown): NewApiSubscriptionSelf {
   if (!isRecord(payload)) throw new Error('当前订阅响应格式异常')
+  const billingPreference = normalizeBillingPreference(payload.billing_preference)
+  const active = parseSubscriptionCollection(payload.subscriptions)
+  // 被过滤或截断的订阅也可能参与扣费。先检查原始额度，避免把缺失的总额当成明确的不限额。
+  const incomplete = billingPreference !== payload.billing_preference
+    || !Array.isArray(payload.subscriptions)
+    || active.length !== payload.subscriptions.length
+    || active.some((item) => !item.status.trim() || !item.startedAt || !item.endsAt
+      || item.amountTotal === null || item.amountTotal < 0
+      || item.amountUsed === null || item.amountUsed < 0)
   return {
-    billingPreference: normalizeBillingPreference(payload.billing_preference),
-    activeSubscriptions: parseSubscriptionCollection(payload.subscriptions),
-    allSubscriptions: parseSubscriptionCollection(payload.all_subscriptions),
+    billingPreference,
+    ...(incomplete ? { billingDataIncomplete: true } : {}),
+    activeSubscriptions: active.map(withSubscriptionDefaults),
+    allSubscriptions: parseSubscriptionCollection(payload.all_subscriptions).map(withSubscriptionDefaults),
   }
 }
 

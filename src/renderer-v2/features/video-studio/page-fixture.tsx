@@ -56,9 +56,10 @@ let nextSong: { name: string, seconds: number, frequency: number } | 'unreadable
 // 地址带 ?models=held 时各分组先不回模型表，等测试叫 releaseModels：页面刚打开、模型还没读完就点生成的那一下（#1489 R28-4）。
 const modelsHeld = query.get('models') === 'held'
 const heldModels: Array<() => void> = []
-// 两种订阅都让余额为零，确认能付时不应被拦下；unnamed 在套餐列表里找不到名字。
+// 有订阅时余额为零。unnamed 找不到套餐名，incomplete 缺总额，主进程用展示默认值 0 补齐。
 const billing = query.get('billing')
-const subscribed = billing === 'subscription' || billing === 'unnamed'
+const incomplete = billing === 'incomplete'
+const subscribed = billing === 'subscription' || billing === 'unnamed' || incomplete
 let subscriptionReadFails = billing === 'failed'
 // 没有订阅时，带 ?balance=1234.5 让真应用那份余额仓库读回这个数；不带 = 外壳手上没有余额。
 // 再带 balanceScope 时仓库停在那个账号上：换账号那一下，页面不能报上一个账号的余额。
@@ -129,14 +130,17 @@ const bridge: VideoStudioBridge & VideoStudioPriceBridge & VideoStudioLibraryBri
     if (subscriptionReadFails) throw new Error('模拟订阅读取失败')
     const now = Date.now()
     const activeSubscriptions = subscribed ? [{
-      id: 1, planId: 7, status: 'active', source: 'test', amountTotal: 5_000_000, amountUsed: 500_000,
+      id: 1, planId: 7, status: 'active', source: 'test', amountTotal: incomplete ? 0 : 5_000_000, amountUsed: 500_000,
       startedAt: new Date(now - 86_400_000).toISOString(), endsAt: new Date(now + 86_400_000).toISOString(), nextResetAt: null,
     }] : []
-    return { billingPreference: 'subscription_first', activeSubscriptions, allSubscriptions: activeSubscriptions }
+    return {
+      billingPreference: 'subscription_first', activeSubscriptions, allSubscriptions: activeSubscriptions,
+      ...(incomplete ? { billingDataIncomplete: true } : {}),
+    }
   },
   getAccountSubscriptionPlans: async () => {
     record('subscription-plans')
-    return billing === 'subscription' ? [{
+    return billing === 'subscription' || incomplete ? [{
       id: 7, title: query.has('long-title') ? 'MockPlan'.repeat(16) : '模拟套餐 A', subtitle: '', priceAmount: 10, currency: 'USD', durationUnit: 'day', durationValue: 2, customSeconds: 0,
       allowBalancePay: false, allowWalletOverflow: false, maxPurchasePerUser: 0, totalAmount: 5_000_000, upgradeGroup: '', downgradeGroup: '',
       quotaResetPeriod: 'never', quotaResetCustomSeconds: 0, stripePriceId: null, creemProductId: null, waffoPancakeProductId: null,

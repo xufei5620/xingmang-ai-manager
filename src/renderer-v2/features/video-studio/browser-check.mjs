@@ -936,10 +936,17 @@ test('quotes the price of the chosen model and group before the balance, from on
   await page.close()
 })
 
+// 读到订阅后才会查套餐名。两种确认框的首帧都是「不确定」，等本次应答绘制完再核对。
+async function waitForStudioSubscription(page, previousPlans) {
+  await page.waitForFunction((before) => window.videoStudioPage.calls.filter((call) => call.method === 'subscription-plans').length > before, previousPlans)
+  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+}
+
 test('allows a subscription to pay for a shot picture and clips at zero balance, but still waits for each confirmation', async () => {
   for (const [billing, source] of [
     ['subscription', '预计扣费来源：订阅 · 模拟套餐 A。'],
     ['unnamed', '预计扣费来源：订阅。'],
+    ['incomplete', '扣费来源：不确定，以用量记录为准。'],
     ['subscription&long-title=1', `预计扣费来源：订阅 · ${'MockPlan'.repeat(16)}。`],
   ]) {
     const { page, errors } = await openStudio(`?prices=1&billing=${billing}`)
@@ -950,6 +957,7 @@ test('allows a subscription to pay for a shot picture and clips at zero balance,
 
     await page.getByTestId('video-shot-draw-0').click()
     const draw = page.getByTestId('video-draw-dialog')
+    await waitForStudioSubscription(page, 0)
     await draw.getByTestId('video-draw-cost').getByText(`按实际用量计费，预计不到 $0.01。${source}`, { exact: true }).waitFor()
     assert.ok(await draw.locator('footer').evaluate((el) => el.scrollWidth <= el.clientWidth + 1))
     assert.equal((await studioCalls(page, 'image')).length, 0)
@@ -961,8 +969,10 @@ test('allows a subscription to pay for a shot picture and clips at zero balance,
     await page.getByTestId('video-shot-image-thumb-0').waitFor()
 
     const reads = (await studioCalls(page, 'subscription')).length
+    const planReads = (await studioCalls(page, 'subscription-plans')).length
     await page.getByTestId('video-generate-all').click()
     const confirm = page.getByTestId('video-confirm')
+    await waitForStudioSubscription(page, planReads)
     await confirm.getByText(`用「grok-imagine-video-1.5」生成 2 段、每段 6 秒，每段单独计费，预计约 $1.60（估算）。${source}`, { exact: true }).waitFor()
     assert.ok(await confirm.locator('.xm-dialog-body').evaluate((el) => el.scrollWidth <= el.clientWidth + 1))
     assert.ok((await studioCalls(page, 'subscription')).length > reads, 'the clip confirmation gets a fresh subscription')

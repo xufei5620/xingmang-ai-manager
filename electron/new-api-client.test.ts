@@ -1858,9 +1858,70 @@ describe('billing, subscription, and login-session parsers', () => {
       .not.toMatch(/raw_gateway_response|internal_note|refresh_token|must-not-cross-parser/i)
   })
 
+  describe('subscription billing data', () => {
+    const subscription = {
+      id: 1, plan_id: 3, status: 'active', amount_total: 100, amount_used: 25,
+      start_time: 1_700_000_000, end_time: 1_702_592_000,
+    }
+    const self = { billing_preference: 'subscription_first', subscriptions: [{ subscription }] }
+
+    it('keeps explicit zero quotas and ignores incomplete historical subscriptions', () => {
+      const result = parseSubscriptionSelf({
+        ...self,
+        subscriptions: [{ subscription: { ...subscription, amount_total: '0', amount_used: 0 } }],
+        all_subscriptions: [{ subscription: { id: 2, plan_id: 3 } }],
+      })
+      expect(result).not.toHaveProperty('billingDataIncomplete')
+      expect(result.activeSubscriptions).toMatchObject([{ amountTotal: 0, amountUsed: 0 }])
+      expect(result.allSubscriptions).toMatchObject([{ id: 2, amountTotal: 0, amountUsed: 0 }])
+    })
+
+    it('flags missing quotas before applying the display defaults even alongside a complete plan', () => {
+      for (const value of [undefined, null, '', 'invalid', -1]) {
+        for (const field of ['amount_total', 'amount_used']) {
+          const result = parseSubscriptionSelf({
+            ...self, subscriptions: [{ subscription }, { subscription: { ...subscription, id: 2, [field]: value } }],
+          })
+          expect(result.billingDataIncomplete).toBe(true)
+          expect(result.activeSubscriptions[1][field === 'amount_total' ? 'amountTotal' : 'amountUsed']).toBe(value === -1 ? -1 : 0)
+        }
+      }
+    })
+
+    it('distinguishes an empty active list from missing, filtered or truncated entries', () => {
+      expect(parseSubscriptionSelf({ ...self, subscriptions: [] })).toStrictEqual({
+        billingPreference: 'subscription_first', activeSubscriptions: [], allSubscriptions: [],
+      })
+      for (const subscriptions of [undefined, null, {}, [null], [{ subscription }, { subscription: { ...subscription, id: 0 } }]]) {
+        expect(parseSubscriptionSelf({ ...self, subscriptions }).billingDataIncomplete).toBe(true)
+      }
+      const entries = Array.from({ length: 201 }, (_, index) => ({ subscription: { ...subscription, id: index + 1 } }))
+      expect(parseSubscriptionSelf({ ...self, subscriptions: entries.slice(0, 200) })).not.toHaveProperty('billingDataIncomplete')
+      const truncated = parseSubscriptionSelf({ ...self, subscriptions: entries })
+      expect(truncated.activeSubscriptions).toHaveLength(200)
+      expect(truncated.billingDataIncomplete).toBe(true)
+    })
+
+    it('flags missing status or dates needed to determine whether a subscription is active', () => {
+      for (const field of ['status', 'start_time', 'end_time']) {
+        const result = parseSubscriptionSelf({ ...self, subscriptions: [{ subscription: { ...subscription, [field]: null } }] })
+        expect(result.billingDataIncomplete).toBe(true)
+      }
+    })
+
+    it('marks missing or unknown billing preferences while preserving the fallback', () => {
+      for (const billing_preference of [undefined, null, 'unknown']) {
+        expect(parseSubscriptionSelf({ ...self, billing_preference })).toMatchObject({
+          billingPreference: 'subscription_first', billingDataIncomplete: true,
+        })
+      }
+    })
+  })
+
   it('normalizes billing preferences and strips payment tokens from subscription checkouts', () => {
     expect(parseSubscriptionSelf({ billing_preference: 'not-supported' })).toEqual({
       billingPreference: 'subscription_first',
+      billingDataIncomplete: true,
       activeSubscriptions: [],
       allSubscriptions: [],
     })
@@ -2025,7 +2086,7 @@ describe('billing and subscription requests', () => {
 
     await expect(client.listSubscriptionPlans()).resolves.toMatchObject([{ id: 3, title: '月度套餐' }])
     await expect(client.getSubscriptionSelf()).resolves.toEqual({
-      billingPreference: 'subscription_first', activeSubscriptions: [], allSubscriptions: [],
+      billingPreference: 'subscription_first', billingDataIncomplete: true, activeSubscriptions: [], allSubscriptions: [],
     })
     await expect(client.purchaseSubscriptionWithBalance(3)).resolves.toEqual({ purchased: true })
     expect(JSON.parse(String(fetchImpl.mock.calls[2][1]?.body))).toEqual({ plan_id: 3 })
