@@ -2299,7 +2299,8 @@ const videoGoneText = '该视频已不在本机，可能已被移动或删除。
 const videoCheckingText = '服务端可能仍在生成视频并计费。正在查询原任务，请勿重复提交。请在作品库和用量账单核对结果。'
 const videoUnconfirmedText = '视频提交结果不明确，服务端可能已创建任务，请勿立即重复提交'
 const videoQuote = '用「grok-imagine-video-1.5」生成 1 段、5 秒，单独计费，预计约 $0.25（估算）。'
-const videoApiLine = videoQuote + '预计扣费来源：API。当前余额 $12.40。'
+const videoApiSource = '预计扣费来源：API。当前余额 $12.40。'
+const videoApiLine = videoQuote + videoApiSource
 const videoUnknownSource = '扣费来源：不确定，以用量记录为准。'
 async function enterVideoMode(page) {
   await ready(page)
@@ -2718,11 +2719,12 @@ for (const [query, source, planReads] of [
   ['billing=subscription', '预计扣费来源：订阅 · 模拟套餐 A。', 1],
   ['billing=subscription&long-title=1', `预计扣费来源：订阅 · ${'MockPlan'.repeat(16)}。`, 1],
   ['billing=incomplete', videoUnknownSource, 1],
-  ['stale-price=1', videoUnknownSource, 0],
+  ['stale-price=1', videoApiSource, 0],
+  ['billing=subscription&stale-price=1', videoUnknownSource, 1],
   ['billing=failed', videoUnknownSource, 0],
   ['noBalance=1', '预计扣费来源：API。', 0],
 ]) {
-  test(`a video confirmation keeps its quote and omits the wallet amount for ${query}`, async () => {
+  test(`a video confirmation shows its quote and the applicable funding source for ${query}`, async () => {
     const page = await open(`video=1&${query}`)
     try {
       await enterVideoMode(page)
@@ -2737,7 +2739,7 @@ for (const [query, source, planReads] of [
       await dialog.getByText(videoQuote + source, { exact: true }).waitFor()
       const body = dialog.locator('.xm-dialog-body')
       assert.equal(await body.evaluate((el) => el.scrollWidth <= el.clientWidth + 1), true)
-      assert.doesNotMatch(await dialog.textContent(), /当前余额/)
+      if (source !== videoApiSource) assert.doesNotMatch(await dialog.textContent(), /当前余额/)
       assert.equal((await calls(page, 'subscription-plans')).length, planReads)
       assert.equal((await calls(page, 'video')).length, 0)
       await dialog.getByRole('button', { name: '开始生成', exact: true }).click()
@@ -2753,7 +2755,7 @@ test('a video model without a price says the cost cannot be estimated instead of
     await pickModel(page, 'minimax-h3-base')
     const seconds = (await page.getByTestId('chat-video-seconds').textContent()).replace(' 秒', '')
     const dialog = await askVideo(page, '一只橘猫在雨里慢慢走')
-    const line = `用「minimax-h3-base」生成 1 段、${seconds} 秒，单独计费，暂时无法估算费用。${videoUnknownSource}`
+    const line = `用「minimax-h3-base」生成 1 段、${seconds} 秒，单独计费，暂时无法估算费用。${videoApiSource}`
     await dialog.getByText(line, { exact: true }).waitFor()
     assert.equal(await dialog.locator('p').first().textContent(), line)
     await dialog.getByRole('button', { name: '取消', exact: true }).click()

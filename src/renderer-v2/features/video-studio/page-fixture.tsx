@@ -69,7 +69,7 @@ const balanceStore = balanceQuery === null ? null : createAccountBalanceStore({
 })
 balanceStore?.setScope(query.get('balanceScope') ?? 'xm-account:7')
 // 地址带 ?prices=1 时价格表回下面这几行（主进程已经乘好分组倍率，同个人中心价格表那条通道）：确认框里那句「预计约 $x」。
-// 不带 = 一行都没有，扣费来源不确定。同一个模型在别的分组价不同，确认框得按这次用的分组报。
+// 不带 = 没有报价，扣费来源还要看是否有可用订阅。同一个模型在别的分组价不同，确认框得按这次用的分组报。
 const priceList: AccountPriceList = query.get('prices') === '1'
   ? { rows: [
     { model: 'grok-imagine-video-1.5', group: '图片模型', kind: 'call', perCall: 0.8 },

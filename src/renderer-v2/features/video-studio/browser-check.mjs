@@ -875,7 +875,7 @@ test('makes every queued clip with the model the person confirmed, even if the m
   await page.close()
 })
 
-// #2578：有按次报价、预计从 API 扣时才报当前余额。读不到余额或仓库里还是别的账号的余额时，只报来源。
+// #2578：预计从 API 扣时显示当前账号的余额。没读到余额时只报来源。
 test('tells the current balance when confirming clips, and leaves it out when there is none for this account', async () => {
   const plain = '用「grok-imagine-video-1.5」生成 2 段、每段 6 秒，每段单独计费，预计约 $1.60（估算）。预计扣费来源：API。'
   for (const [search, sentence] of [['?prices=1&balance=1234.5', `${plain}当前余额 $1,234.50。`], ['?prices=1', plain], ['?prices=1&balance=1234.5&balanceScope=xm-account:8', plain]]) {
@@ -912,9 +912,9 @@ test('quotes the price of the chosen model and group before the balance, from on
   const drawDialog = page.getByTestId('video-draw-dialog')
   await drawDialog.locator('[data-testid="video-image-model"][data-model="gpt-image-2"]').waitFor()
   await drawDialog.getByTestId('video-draw-cost').getByText('按实际用量计费，预计不到 $0.01。预计扣费来源：API。当前余额 $12.50。', { exact: true }).waitFor()
-  // 换一个价目里没有的型号：不能沿用刚才那一项的预计来源和余额。
+  // 换到没有报价的型号，仍然没有可用订阅，扣费来源不变。
   await pickChoice(page, 'video-image-model', '模型', 'Nano Banana 2')
-  await drawDialog.getByTestId('video-draw-cost').getByText('按实际用量计费。扣费来源：不确定，以用量记录为准。', { exact: true }).waitFor()
+  await drawDialog.getByTestId('video-draw-cost').getByText('按实际用量计费。预计扣费来源：API。当前余额 $12.50。', { exact: true }).waitFor()
   await drawDialog.getByTestId('video-draw-cancel').click()
   await drawDialog.waitFor({ state: 'detached' })
 
@@ -1186,7 +1186,7 @@ test('draws a shot picture with AI in the shared picture dialog before paying fo
   assert.equal(await dialog.getByTestId('video-draw-size').getAttribute('data-value'), '720x1280')
   assert.equal(await dialog.getByTestId('video-draw-quality').textContent(), '画质：低')
   assert.equal(await dialog.getByTestId('video-draw-resolution').textContent(), '分辨率：1K')
-  await dialog.getByTestId('video-draw-cost').getByText('按实际用量计费。扣费来源：不确定，以用量记录为准。', { exact: true }).waitFor()
+  await dialog.getByTestId('video-draw-cost').getByText('按实际用量计费。预计扣费来源：API。当前余额 $12.50。', { exact: true }).waitFor()
   assert.equal(await dialog.getByTestId('video-draw-ok').textContent(), '生成图片')
   // 取消：什么都不交。
   await dialog.getByTestId('video-draw-cancel').click()
@@ -1337,8 +1337,8 @@ test('remembers what the picture dialog chose in the settings shared with chat, 
   assert.equal(await shared(), null)
 
   await page.getByTestId('video-shot-draw-0').click()
-  // 没有报价也读不到余额：左下角提示来源不确定。
-  await dialog.getByTestId('video-draw-cost').getByText('按实际用量计费。扣费来源：不确定，以用量记录为准。', { exact: true }).waitFor()
+  // 没有报价也读不到余额，仍可确定从 API 扣费。
+  await dialog.getByTestId('video-draw-cost').getByText('按实际用量计费。预计扣费来源：API。', { exact: true }).waitFor()
   await dialog.getByTestId('video-draw-prompt').fill('水杯在桌上，逆光')
   await pickChoice(page, 'video-draw-quality', '画质', '高')
   await pickChoice(page, 'video-draw-resolution', '分辨率', '2K')
@@ -1520,7 +1520,7 @@ test('lets one shot be longer than the rest and asks the video model for each le
   await page.getByText('3 个镜头 · 共约 22 秒').waitFor()
   await page.getByTestId('video-generate-all').click()
   const confirm = page.getByTestId('video-confirm')
-  await confirm.getByText('用「grok-imagine-video-1.5」生成 3 段、共 22 秒，每段单独计费。扣费来源：不确定，以用量记录为准。', { exact: true }).waitFor()
+  await confirm.getByText('用「grok-imagine-video-1.5」生成 3 段、共 22 秒，每段单独计费。预计扣费来源：API。', { exact: true }).waitFor()
   await confirm.getByRole('button', { name: '取消' }).click()
 
   // 改「每段时长」：没单独定的跟着走，定过的不动。
@@ -1532,7 +1532,7 @@ test('lets one shot be longer than the rest and asks the video model for each le
   await page.locator('[data-testid="video-video-model"][data-model="grok-imagine-video-1.5"]').waitFor()
   assert.equal(await page.getByTestId('video-shot-seconds-2').inputValue(), '10')
   await page.getByTestId('video-generate-all').click()
-  await confirm.getByText('用「grok-imagine-video-1.5」生成 3 段、共 26 秒，每段单独计费。扣费来源：不确定，以用量记录为准。', { exact: true }).waitFor()
+  await confirm.getByText('用「grok-imagine-video-1.5」生成 3 段、共 26 秒，每段单独计费。预计扣费来源：API。', { exact: true }).waitFor()
   await confirm.getByRole('button', { name: '开始生成' }).click()
   await page.waitForFunction(() => window.videoStudioPage.pendingClips().length === 3)
   assert.deepEqual((await studioCalls(page, 'generate')).map((input) => input.seconds), ['8', '8', '10'])

@@ -42,19 +42,23 @@ describe('billingEstimateText for new-api', () => {
     }
   })
 
-  it('requires a subscription read and a finite non-negative quote even for an unlimited plan or a wallet', () => {
+  it('requires a subscription read and a valid quote when an active subscription may be charged', () => {
     expect(estimate({ self: null, balance: balance(12) })).toBe(unknown)
     for (const costUsd of [null, -1, NaN, Infinity]) {
       expect(estimate({ costUsd, self: self('subscription_first', plan({ amountTotal: 0 })) })).toBe(unknown)
-      expect(estimate({ costUsd, self: self('wallet_only'), balance: balance(12) })).toBe(unknown)
+      expect(estimate({ costUsd, self: self('wallet_first', plan()), balance: balance(12) })).toBe(unknown)
+      expect(estimate({ costUsd, self: self('subscription_only') })).toBe(unknown)
     }
   })
 
   it('uses the wallet with no subscription or wallet-only preference and omits an unreadable balance', () => {
-    for (const account of [self(null), self('wallet_only', plan()), self('wallet_first')]) {
+    for (const account of [self('subscription_first'), self('wallet_only'), self('wallet_only', plan()), self('wallet_first')]) {
       expect(estimate({ self: account, balance: balance(1_234.5) })).toBe(api + '当前余额 $1,234.50。')
       expect(estimate({ self: account, balance: null })).toBe(api)
-      expect(estimate({ self: account, balance: balance(0.3999) })).toBe(unknown)
+      expect(estimate({ self: account, balance: balance(0.01) })).toBe(api + '当前余额 $0.01。')
+      expect(estimate({ self: account, balance: balance(NaN) })).toBe(api)
+      expect(estimate({ self: account, costUsd: null, balance: balance(12) })).toBe(api + '当前余额 $12.00。')
+      expect(estimate({ self: account, costUsd: null, balance: null })).toBe(api)
     }
   })
 
@@ -66,11 +70,12 @@ describe('billingEstimateText for new-api', () => {
     }
     expect(estimate({ self: self('subscription_only'), balance: balance(50) })).toBe(unknown)
     expect(estimate({ self: self(null, plan()), balance: balance(50) })).toBe(unknown)
+    expect(estimate({ self: self(null), balance: balance(50) })).toBe(unknown)
   })
 
   it('allows zero cost and uses unrounded sub-cent quotes for wallet and subscription decisions', () => {
     expect(estimate({ self: self('wallet_only'), costUsd: 0 })).toBe(api + '当前余额 $0.00。')
-    expect(estimate({ self: self('wallet_only'), costUsd: 0.004 })).toBe(unknown)
+    expect(estimate({ self: self('wallet_only'), costUsd: 0.004 })).toBe(api + '当前余额 $0.00。')
     expect(estimate({ costUsd: 0.004, self: self('subscription_first', plan({ amountUsed: 496 })) })).toBe(named)
     expect(estimate({ costUsd: 0.004, self: self('subscription_first', plan({ amountUsed: 497 })) })).toBe(unknown)
   })
