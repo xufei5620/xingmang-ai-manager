@@ -48,6 +48,8 @@ export interface WindowLifecycleOptions {
    * 交出去马上退出。
    */
   installDownloadedUpdate?(): void | Promise<void>
+  /** 清理期间系统开始关机，未交给安装器的自动更新要撤回本轮尝试记录。 */
+  onShutdownQuit?(): Promise<void>
   /**
    * Windows 关机 / 重启 / 注销时，退出前的清理还有没有必须做完的事（开着加速时
    * 系统代理还指着本机端口）。返回 true 就先推迟关机，把 prepareToQuit 跑完再退；
@@ -137,6 +139,7 @@ export function createWindowLifecycle(options: WindowLifecycleOptions): WindowLi
   let systemShutdown = false
   let inFlight: Promise<WindowCloseResult> | null = null
   let shutdownQuit: Promise<WindowCloseResult> | null = null
+  let extendQuitCleanup: Set<() => void> | null = null
   let updateQuit = false
   let powerOff = false
   let powerOffExpiry: ReturnType<typeof setTimeout> | undefined
@@ -168,18 +171,28 @@ export function createWindowLifecycle(options: WindowLifecycleOptions): WindowLi
       stopWaitingForAnswer = null
     }
   }
-  const cleanup = async (action: () => Promise<void>, budgetMs = quitCleanupBudgetMs): Promise<void> => {
+  const cleanup = async (action: () => Promise<void>, budgetMs = quitCleanupBudgetMs, extensions?: Set<() => void>): Promise<void> => {
     let timer: ReturnType<typeof setTimeout> | undefined
+    let extend: (() => void) | undefined
     try {
       await Promise.race([
         Promise.resolve().then(action),
         new Promise<never>((_resolve, reject) => {
-          timer = setTimeout(() => reject(new Error('关闭窗口的后台清理超时，继续执行所选操作')), budgetMs)
+          const timeout = () => reject(new Error('关闭窗口的后台清理超时，继续执行所选操作'))
+          timer = setTimeout(timeout, budgetMs)
+          if (extensions) {
+            extend = () => {
+              clearTimeout(timer)
+              timer = setTimeout(timeout, shutdownCleanupBudgetMs)
+            }
+            extensions.add(extend)
+          }
         }),
       ])
     } catch (error) {
       reportError(error)
     } finally {
+      if (extend) extensions?.delete(extend)
       if (timer) clearTimeout(timer)
     }
   }
@@ -204,15 +217,22 @@ export function createWindowLifecycle(options: WindowLifecycleOptions): WindowLi
   const runQuit = async (installUpdate: boolean, budgetMs: number): Promise<WindowCloseResult> => {
     // The user already chose to quit. Saving placement or cleaning up a
     // background task must never veto that choice or wait on a renderer.
-    await Promise.all([cleanup(options.prepareToQuit, budgetMs), cleanup(options.flushWindowState, budgetMs)])
+    extendQuitCleanup = new Set()
+    await Promise.all([
+      cleanup(options.prepareToQuit, budgetMs, extendQuitCleanup),
+      cleanup(options.flushWindowState, budgetMs, extendQuitCleanup),
+    ])
+    extendQuitCleanup = null
     if (disposed) return 'cancelled'
     // Set before app.quit(): Electron emits before-quit synchronously.
     quitting = true
     // 安装器自己会结束进程，所以它排在 quitting 之后、app.quit() 之前：这一段
     // 里 close / before-quit 都已经放行，安装器发出的退出不会再被拦一次。
-    // 收拾的这一两秒里 Mac 开始关机的不再拉起它：它要在本进程里准备，起来也会被
-    // 关机一起结束（宿主听到关机时撤回自己记下的「退出时试过了」）。
-    if (installUpdate && options.installDownloadedUpdate && !powerOff) {
+    // 关机预告也可能在退出确认之后、清理完成之前才到（#2587）。交接前最后看一次。
+    if (systemShuttingDown()) {
+      if (options.onShutdownQuit) await cleanup(options.onShutdownQuit)
+      if (disposed) return 'quit-requested'
+    } else if (installUpdate && options.installDownloadedUpdate) {
       let handoff: void | Promise<void> = undefined
       try { handoff = options.installDownloadedUpdate() } catch (error) { reportError(error) }
       if (handoff) {
@@ -231,6 +251,12 @@ export function createWindowLifecycle(options: WindowLifecycleOptions): WindowLi
   // keep a held shutdown waiting on an answer nobody is there to give.
   const quitForShutdown = () => {
     if (disposed || quitting || shutdownQuit) return
+    // 已经答完确认框、正在清理时，只把剩下的任务延长到关机预算，不能再清理和退出一次。
+    if (extendQuitCleanup) {
+      for (const extend of extendQuitCleanup) extend()
+      extendQuitCleanup.clear()
+      return
+    }
     shutdownQuit = runQuit(false, shutdownCleanupBudgetMs).catch((error): WindowCloseResult => {
       reportError(error)
       options.quit()

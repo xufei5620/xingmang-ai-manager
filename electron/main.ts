@@ -1699,8 +1699,23 @@ if (!hasSingleInstanceLock) {
       ? inspectWindowsElevationCapability({ timeoutMs: 3_000 })
       : Promise.resolve('unknown')
     let updateAccount: WindowsElevationCapability | null = null
-    // 退出时自动装写下的「试过了」：Mac 关机抢在安装器装完之前时撤回（见 onPowerOff）。
+    // 关机可能打断退出时的自动安装，甚至抢在「试过了」写完之前。撤回要排在原写入之后。
     let quitInstallAttempt: QuitInstallAttempt | null = null
+    let quitInstallWrite = Promise.resolve()
+    const saveQuitInstallRecord = (record: typeof pendingUpdateRecord) => {
+      pendingUpdateRecord = record
+      quitInstallWrite = quitInstallWrite.then(() => pendingUpdateStore.write(record)).catch((cause: unknown) => {
+        runtimeLog.exception('updater', 'pending.record-failed', cause)
+      })
+      return quitInstallWrite
+    }
+    const undoInterruptedQuitInstall = () => {
+      const undone = undoQuitInstallAttempt(pendingUpdateRecord, quitInstallAttempt)
+      quitInstallAttempt = null
+      if (!undone) return quitInstallWrite
+      runtimeLog.log('info', 'updater', 'install.quit-interrupted', '关机打断了退出时的安装，下次打开再装')
+      return saveQuitInstallRecord(undone)
+    }
     const { updaterService, serviceStatusMonitor, accelerationNodes, cliModelsAtLaunch, hiddenPaymentMethods } = updateFeed.createUpdater({
       managerDataDirectory,
       runtimeLog,
@@ -3605,10 +3620,7 @@ if (!hasSingleInstanceLock) {
           // 这条记录认出「没装上」，不再每次退出都弹授权窗口。写不进去也照装，最多多问一次。
           // 记在等完通知之后：等的那一下系统开始关机的话，这条记录会让下次打开不再自动装。
           quitInstallAttempt = { version, previous: pendingUpdateRecord.quitAttemptedVersion ?? null }
-          pendingUpdateRecord = { ...pendingUpdateRecord, quitAttemptedVersion: version }
-          await pendingUpdateStore.write(pendingUpdateRecord).catch((cause: unknown) => {
-            runtimeLog.exception('updater', 'pending.record-failed', cause)
-          })
+          await saveQuitInstallRecord({ ...pendingUpdateRecord, quitAttemptedVersion: version })
           return 'install-update'
         }
         runtimeLog.log('info', 'window', 'quit.update-downloaded', `退出前确认安装更新：${update.version ?? '版本未知'}`)
@@ -3658,6 +3670,7 @@ if (!hasSingleInstanceLock) {
         runtimeLog.log('info', 'updater', 'install.quit-wait', '退出前等 Mac 安装器准备好新版本，最多 20 秒')
         return waitForUpdateInstallFailure(updaterService)
       },
+      onShutdownQuit: undoInterruptedQuitInstall,
       // 开着加速时系统代理指着本机端口：关机前不还原，下次开机整台电脑上不了网。
       needsShutdownCleanup: () => {
         const hold = acceleration?.hasPossibleSession() === true
@@ -3766,14 +3779,7 @@ if (!hasSingleInstanceLock) {
         lifecycle.noteSystemPowerOff()
         // 刚退出、自动装已经记下「试过了」，安装器还没装完（装完它会自己结束进程）：关机会把
         // 它一起结束。撤回这条记录，下次打开照常自动装；没来得及写成，就和以前一样提示上次没装上。
-        const undone = undoQuitInstallAttempt(pendingUpdateRecord, quitInstallAttempt)
-        quitInstallAttempt = null
-        if (!undone) return
-        pendingUpdateRecord = undone
-        runtimeLog.log('info', 'updater', 'install.quit-interrupted', '关机打断了退出时的安装，下次打开再装')
-        void pendingUpdateStore.write(pendingUpdateRecord).catch((cause: unknown) => {
-          runtimeLog.exception('updater', 'pending.record-failed', cause)
-        })
+        void undoInterruptedQuitInstall()
       }
       powerMonitor.on('shutdown', onPowerOff)
       quitCleanup.add('power-off-watch', () => { powerMonitor.off('shutdown', onPowerOff) })
