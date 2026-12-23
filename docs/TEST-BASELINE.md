@@ -221,6 +221,14 @@ click stall evidence, taken 7004ms after the click started (each probe waits at 
 - 手机遥控整个用例文件按这条清过一遍（2026-11-20）。起因是帮手 `prompted()` 用 `vi.waitFor` 等 `turn/start`，每句话交给 Codex 前要先原子写一次消息编号，#1949（「drops waiting images on a new conversation…」，`vitest-3`）、#2038（「reports how long the turn has run…」，`vitest-4`）在 Windows 上各红一次（指纹：`expected 0 to be greater than 0`，指着 `prompted()` 那行）。找法：临时给 `writeAtomicSafeFile` 计数，把用例里的 `vi.waitFor` 包一层，等到时看这段里写完过几次盘，有写盘的记下行号（不提交）；当时 74 处，全换成等事件本身：`prompted()` / `turnStarted(s, count)`（起 Codex、交出第 count 个 `turn/start`）、`s.codexSpawned`、`s.spawnAsked`、`codex.requestedUntil`、`channel.sentUntil`、`channel.fetchedUntil`、`s.stateUntil`（推给电脑窗口的状态）、`s.imagesRemoved`、`approvalCardsSent`。剩下的 `vi.waitFor` 等的那段里不写盘。每次写盘拖慢 1.1 秒对比：旧写法 85 条红，新写法 0 条。拖慢用的是 `setTimeout`，用了假时钟的那 31 条两边都会卡到 30 秒超时，那是拖慢办法的毛病，不算。往这个文件加用例时，手机发了话以后要等的，一律用这些。
 - 换成等事件以后少了轮询白送的那几十毫秒，用例要是悄悄靠过它，本地当场就红，把它真正依赖的那件事也等上，别加 `setTimeout`。这次碰到三种：等到第二个 `thread/start` 就 notify 第三轮做完，那时第三个 `turn/start` 还没交出去，对不上编号（先 `requestedUntil('turn/start', 3)`）；等到「收到」就去点卸载，那时还没开始起 Codex（先 `s.spawnAsked(1)`）；假时钟下 `vi.waitFor` 每轮会把假时钟拨前 50 毫秒，三条十分钟自动拒绝的用例原来靠它让审批晚于这一轮开始，等事件后两者落在同一刻，第二次五分钟进度跟十分钟期限撞在同一下、排到「已自动拒绝」后面（用例里显式 `advanceTimersByTimeAsync(1_000)`，写明 Codex 过一会儿才问）。
 
+### 匿名统计重试要等两条线路都失败，再推进时钟（2026-12-22，#2571）
+
+`usage-stats-reporter.test.ts` 在 #2353、#2571 两次只看到两次请求，缺了重试。用例用假时钟控制定时器，但每轮发送前先把尝试次数原子写到真实的临时文件。第二次请求刚发出时，失败还可能没返回，重试定时器要等本轮结束才会排上。
+
+在隔离副本中分别让第二轮落盘晚 1.2 秒返回、让第二个模拟请求晚 200 毫秒报错，旧断言都看到两次请求。前者超过了原轮询的 1 秒上限，后者把 5 秒拨在重试定时器排上之前。CI 日志无法区分这两种时序。修正后等两条线路报错，处理完已排队的回调，再分别核对第 4,999 和第 5,000 毫秒。重试前后的写盘用 `reporter.idle()` 等待，成功记录写完再退出。复现用的延迟不进常规测试。
+
+Windows 文件被暂时占用时，`safe-local-data.ts` 的原子替换会从 20 毫秒开始退避。如果把文件重试的时钟也停住，`idle()` 和重试就会互等。用例把短于首次上报间隔的定时器交给真实时钟。在三次落盘时分别模拟一次 `EPERM`，都能重试成功。另将上报重试提前或延后 1 毫秒，断言都能拦下。
+
 ## 刚过零点那几分钟才红的时间写法（2026-11-12，#1809）
 
 界面上「几点发来」这类时间，同一天只写 `14:05`，不是今天就带日期写成 `11 月 11 日 23:50`。用例里拿 `Date.now() - N 分钟` 造数据、再用 `/^\d\d:\d\d …/` 去对，在 runner 本地时间零点后的 N 分钟里就会红（`e2e/v2-business.test.mjs`「最近一次」那条 11-12 北京 08:00、UTC 零点红过）。要么断言里让日期那段可有可无（`(?:\d{1,2} 月 \d{1,2} 日 )?`），要么把造数据的时间钉在当天中午。复现：容器是 UTC，在 UTC 零点后几分钟内单跑那条就能看到。
