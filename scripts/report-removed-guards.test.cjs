@@ -418,7 +418,7 @@ test('the report script only ever runs git, and reads pull request files as text
 })
 
 test('every guard still names a file on this branch', () => {
-  const tracked = execFileSync('git', ['-C', root, 'ls-files'], { encoding: 'utf8' }).split('\n').filter(Boolean)
+  const tracked = execFileSync('git', ['-C', root, 'ls-files'], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }).split('\n').filter(Boolean)
   const files = new Set([...tracked, 'scripts/report-removed-guards.cjs', '.github/workflows/removed-guards.yml'])
   for (const guard of GUARDS) {
     for (const file of guard.paths || []) assert.ok(files.has(file) && fs.existsSync(path.join(root, file)), `${guard.id}: ${file} is gone, move the guard with it`)

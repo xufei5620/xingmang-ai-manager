@@ -184,7 +184,7 @@ function changedFiles(event, eventName, git = execFileSync) {
   if (![base, head].every((value) => typeof value === 'string' && /^[0-9a-f]{40}$/i.test(value)) || /^0+$/.test(base)) return null
   const from = eventName === 'pull_request' ? mergeBase(base, head, git) : base
   if (!from) return null
-  return git('git', ['diff', '--name-only', '-z', from, head, '--'], { encoding: 'utf8' }).split('\0').filter(Boolean)
+  return git('git', ['diff', '--name-only', '-z', from, head, '--'], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }).split('\0').filter(Boolean)
 }
 
 // A pull request's base.sha is the base branch's tip when the event fired, not

@@ -18,7 +18,7 @@ const root = path.resolve(__dirname, '..')
 const checklistSource = fs.readFileSync(path.join(root, CHECKLIST_PATH), 'utf8')
 
 function trackedFiles() {
-  return execFileSync('git', ['-c', 'core.quotePath=false', 'ls-files', '-z'], { cwd: root, encoding: 'utf8' }).split('\0').filter(Boolean)
+  return execFileSync('git', ['-c', 'core.quotePath=false', 'ls-files', '-z'], { cwd: root, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }).split('\0').filter(Boolean)
 }
 
 function change(file, lines = []) {

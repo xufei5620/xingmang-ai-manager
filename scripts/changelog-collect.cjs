@@ -304,7 +304,7 @@ function changedFileStatuses(root, event, eventName, git = execFileSync) {
   if (/^0+$/.test(base)) return null
   let output
   try {
-    output = git('git', ['diff', '--name-status', '-z', base, head, '--'], { cwd: root, encoding: 'utf8' })
+    output = git('git', ['diff', '--name-status', '-z', base, head, '--'], { cwd: root, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
   } catch {
     // A shallow checkout cannot reach the base commit. Skipping beats failing a
     // job over a fetch depth the gate does not control; the `changes` job checks
