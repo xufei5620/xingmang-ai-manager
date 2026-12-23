@@ -957,12 +957,14 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
       if (ev.type === 'turn-started') startedEvents.push(ev)
     })
 
-    const attachment = {
-      attachmentId: 'att-img-1',
-      name: 'design.png',
-      kind: 'image' as const,
-      sizeBytes: 2048,
-    }
+    const stagedDesign = await backend.chat.selectAttachments({
+      source: 'dialog',
+      conversationId: 'conv-ready-claude',
+      items: [{ name: 'design.png', kind: 'image', sizeBytes: 2048 }],
+    })
+    expect(stagedDesign.ok).toBe(true)
+    if (!stagedDesign.ok) return
+    const attachment = stagedDesign.data.added[0]!
     const resumed = await backend.chat.sendMessage({
       conversationId: 'conv-ready-claude',
       text: '',
@@ -1687,5 +1689,591 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
       expect(unsupportedSkillSend.error.code).toBe('SKILL_UNSUPPORTED')
       expect(unsupportedSkillSend.error.customerMessage).toContain('DeepSeek')
     }
+  })
+
+  it('Round-3 (2620-3 & 2620-4): guarantees cross-domain reset consistency on both sites and strict same-revision FIFO stop/restart ordering across multiple subscribers', async () => {
+    // 1. 2620-3 (#5037486084): 两站（xm / api）多订阅在 chat reset 回调内读取版本/余额、兑换与同步重入 switchAccount，重置结果一致且无陈旧重置覆盖
+    for (const siteId of ['xm', 'api'] as const) {
+      const backend = createMockUiBackend({ scenario: 'ready', siteId, userId: 20000 })
+      const billingResets1: Array<{ readonly userId: number | null; readonly rev: number }> = []
+      const billingResets2: Array<{ readonly userId: number | null; readonly rev: number }> = []
+      let chatResetRev = -1
+      let balanceInsideChatReset: number | null = null
+      let switchedInsideReset = false
+      let redeemPromise: Promise<unknown> | null = null
+
+      backend.billing.subscribe((ev) => {
+        if (ev.type === 'account-scope-reset') {
+          billingResets1.push({ userId: ev.lease?.userId ?? null, rev: ev.sessionRevision })
+        }
+      })
+      backend.billing.subscribe((ev) => {
+        if (ev.type === 'account-scope-reset') {
+          billingResets2.push({ userId: ev.lease?.userId ?? null, rev: ev.sessionRevision })
+        }
+      })
+
+      backend.chat.subscribe((ev) => {
+        if (ev.type === 'account-scope-reset' && ev.lease?.userId === 20001 && !switchedInsideReset) {
+          switchedInsideReset = true
+          chatResetRev = backend.getSessionRevision()
+          void backend.billing.getBalance().then((bal) => {
+            if (bal.ok) balanceInsideChatReset = bal.data.displayAmount
+          })
+          backend.switchAccount({ siteId, userId: 20002, sessionRevision: 3 })
+          redeemPromise = backend.billing.topup.redeemTopupCode({ code: `REENTRY-${siteId}-20002` })
+        }
+      })
+
+      backend.switchAccount({ siteId, userId: 20001, sessionRevision: 2 })
+      expect(switchedInsideReset).toBe(true)
+      expect(chatResetRev).toBe(2)
+      if (redeemPromise) {
+        await redeemPromise
+      }
+      expect(balanceInsideChatReset).toBe(siteId === 'xm' ? 25.5 : 18.2)
+
+      const finalBal = await backend.billing.getBalance()
+      expect(finalBal.ok && finalBal.data.displayAmount).toBe(siteId === 'xm' ? 35.5 : 28.2)
+      expect(billingResets1).toEqual([{ userId: 20002, rev: 3 }])
+      expect(billingResets2).toEqual([{ userId: 20002, rev: 3 }])
+
+      // setScenario('zero-balance') 触发的 providers-changed 回调同步切号+兑换时，新账号余额不得被覆盖
+      let stateChangedReentry = false
+      let stateRedeemPromise: Promise<unknown> | null = null
+      backend.switchAccount({ siteId, userId: 20003, sessionRevision: 4 })
+      backend.chat.subscribe((ev) => {
+        if (ev.type === 'providers-changed' && ev.sessionRevision === 4 && !stateChangedReentry) {
+          stateChangedReentry = true
+          backend.switchAccount({ siteId, userId: 20004, sessionRevision: 5 })
+          stateRedeemPromise = backend.billing.topup.redeemTopupCode({ code: `STATE-${siteId}-20004` })
+        }
+      })
+      backend.setScenario('zero-balance')
+      if (stateRedeemPromise) {
+        await stateRedeemPromise
+      }
+      const afterStateBal = await backend.billing.getBalance()
+      expect(afterStateBal.ok && afterStateBal.data.displayAmount).toBe(10)
+    }
+
+    // 2. 2620-4 (#5037486100): 两站 × {flushTurns, 真实定时器} × 多停机点，第二个订阅方严格有序、停后无旧轮增量或倒流 running，第 2 分片停止保留全量正文且续发不丢
+    for (const siteId of ['xm', 'api'] as const) {
+      for (const mode of ['flush', 'timer'] as const) {
+        for (const triggerPoint of ['turn-started', 'reasoning-delta', 'message-delta-1', 'message-delta-2'] as const) {
+          const backend = createMockUiBackend({
+            scenario: 'ready',
+            siteId,
+            turnStepDelayMs: mode === 'timer' ? 5 : 40,
+          })
+          const conv = await backend.chat.createConversation({ providerId: 'claude' })
+          expect(conv.ok).toBe(true)
+          if (!conv.ok) return
+
+          const sub1Events: ChatDomainEvent[] = []
+          const sub2Events: ChatDomainEvent[] = []
+          let turn1Id = ''
+          let turn2Id = ''
+          let stopped = false
+          let turn1Deltas = ''
+          let deltaSeen = 0
+          let turn2Completed = false
+
+          const maybeTriggerStopAndContinue = (ev: ChatDomainEvent): void => {
+            if (ev.type === 'turn-started' && ev.conversationId === conv.data.conversationId && turn1Id === '') {
+              turn1Id = ev.turnId
+            }
+            if (ev.type === 'message-delta' && ev.turnId === turn1Id) {
+              turn1Deltas += ev.delta
+              deltaSeen += 1
+            }
+            if (
+              stopped ||
+              !('conversationId' in ev) ||
+              ev.conversationId !== conv.data.conversationId ||
+              !('turnId' in ev) ||
+              ev.turnId !== turn1Id
+            ) {
+              return
+            }
+            const shouldTrigger =
+              (triggerPoint === 'turn-started' && ev.type === 'turn-started') ||
+              (triggerPoint === 'reasoning-delta' && ev.type === 'reasoning-delta') ||
+              (triggerPoint === 'message-delta-1' && ev.type === 'message-delta' && deltaSeen === 1) ||
+              (triggerPoint === 'message-delta-2' && ev.type === 'message-delta' && deltaSeen === 2)
+            if (!shouldTrigger) return
+            stopped = true
+            void backend.chat.stopTurn({ conversationId: conv.data.conversationId, turnId: turn1Id })
+            void backend.chat
+              .sendMessage({ conversationId: conv.data.conversationId, text: '停止后立即续发第二轮' })
+              .then((res) => {
+                if (res.ok && res.data.accepted) {
+                  turn2Id = res.data.turnId
+                }
+              })
+          }
+
+          backend.chat.subscribe((ev) => {
+            sub1Events.push(ev)
+            maybeTriggerStopAndContinue(ev)
+          })
+          backend.chat.subscribe((ev) => {
+            sub2Events.push(ev)
+            if (ev.type === 'turn-completed' && turn2Id !== '' && ev.turnId === turn2Id) {
+              turn2Completed = true
+            }
+          })
+
+          const sent1 = await backend.chat.sendMessage({
+            conversationId: conv.data.conversationId,
+            text: '校验多订阅停机有序性与第二分片完整正文',
+          })
+          expect(sent1.ok && sent1.data.accepted).toBe(true)
+          if (!sent1.ok || !sent1.data.accepted) return
+          expect(turn1Id).toBe(sent1.data.turnId)
+
+          if (mode === 'flush') {
+            if (!stopped) {
+              await backend.flushTurns()
+            }
+            // turn2 已启动，再推进一次直到空闲
+            await backend.flushTurns()
+          } else {
+            const deadline = Date.now() + 2000
+            while (!turn2Completed && Date.now() < deadline) {
+              await new Promise((r) => setTimeout(r, 8))
+            }
+          }
+
+          expect(stopped).toBe(true)
+          expect(turn2Id).not.toBe('')
+          expect(turn2Completed).toBe(true)
+
+          // 校验 sub1 与 sub2 收到的事件序完全一致，且 turn-stopped(turn1) 后绝无 turn1 的增量/完成或 running 倒流
+          for (const stream of [sub1Events, sub2Events]) {
+            const relevant = stream.filter(
+              (e) =>
+                ('conversationId' in e && e.conversationId === conv.data.conversationId) ||
+                ('conversation' in e && e.conversation.conversationId === conv.data.conversationId),
+            )
+            const stopIdx = relevant.findIndex((e) => e.type === 'turn-stopped' && e.turnId === turn1Id)
+            expect(stopIdx).toBeGreaterThanOrEqual(0)
+            const afterStop = relevant.slice(stopIdx + 1)
+            expect(afterStop.some((e) => 'turnId' in e && e.turnId === turn1Id)).toBe(false)
+            const postStopEvent = relevant[stopIdx + 1]
+            expect(postStopEvent?.type).toBe('conversation-updated')
+            if (postStopEvent?.type === 'conversation-updated') {
+              expect(postStopEvent.conversation.runState).toBe('idle')
+            }
+            const t2CompleteIdx = relevant.findIndex((e) => e.type === 'turn-completed' && e.turnId === turn2Id)
+            expect(t2CompleteIdx).toBeGreaterThan(stopIdx + 1)
+            const lastEvent = relevant[relevant.length - 1]
+            expect(lastEvent?.type).toBe('conversation-updated')
+            if (lastEvent?.type === 'conversation-updated') {
+              expect(lastEvent.conversation.runState).toBe('idle')
+              expect(lastEvent.conversation.activeTurnId).toBeNull()
+            }
+          }
+
+          const finalDetail = await backend.chat.getConversation({ conversationId: conv.data.conversationId })
+          expect(finalDetail.ok).toBe(true)
+          if (finalDetail.ok) {
+            expect(finalDetail.data.runState).toBe('idle')
+            const stoppedAssistant = finalDetail.data.messages.find(
+              (m) => m.turnId === turn1Id && m.role === 'assistant',
+            )
+            if (triggerPoint === 'message-delta-1' || triggerPoint === 'message-delta-2') {
+              expect(stoppedAssistant?.status).toBe('stopped')
+              expect(stoppedAssistant?.content).toBe(turn1Deltas)
+              if (triggerPoint === 'message-delta-2') {
+                expect(deltaSeen).toBe(2)
+              }
+            } else {
+              expect(stoppedAssistant).toBeUndefined()
+            }
+            const completedT2 = finalDetail.data.messages.find((m) => m.turnId === turn2Id && m.role === 'assistant')
+            expect(completedT2?.status).toBe('completed')
+          }
+        }
+      }
+    }
+  })
+
+  it('Round-3 (2620-11, 2620-12, 2620-13, 2620-14, 2620-15): preserves stale-defaults saves across A->B->A, hardens attachments/folders & quota resets, matches model context windows, enforces subscription_only funds, and guards non-array skillIds', async () => {
+    // 1. 2620-11: stale-defaults 仅初始化植入一次，A 修改默认厂商与权限后切 B 再回 A 不被重新覆盖，B 不受影响
+    const staleIsoBackend = createMockUiBackend({ scenario: 'stale-defaults', siteId: 'xm', userId: 10001 })
+    const aInitDef = await staleIsoBackend.chat.getDefaultProvider()
+    expect(aInitDef.ok && aInitDef.data.missingNotice).not.toBeNull()
+
+    const aSetProvider = await staleIsoBackend.chat.setDefaultProvider({ providerId: 'claude' })
+    expect(aSetProvider.ok && aSetProvider.data.defaultProviderId).toBe('claude')
+    const aUpdateClaude = await staleIsoBackend.chat.updateDefaults({
+      providerId: 'claude',
+      modelId: 'claude-sonnet-4-6',
+      reasoningEffort: 'medium',
+      permissionMode: 'full-access',
+      interactionMode: 'default',
+    })
+    expect(aUpdateClaude.ok && aUpdateClaude.data.missingNotices).toEqual([])
+
+    staleIsoBackend.switchAccount({ siteId: 'xm', userId: 10002, sessionRevision: 2 })
+    const bDef = await staleIsoBackend.chat.getDefaultProvider()
+    const bClaude = await staleIsoBackend.chat.getDefaults({ providerId: 'claude' })
+    expect(bDef.ok && bDef.data.missingNotice?.previousValue).toBe('legacy-provider')
+    expect(bClaude.ok && bClaude.data.missingNotices.length).toBeGreaterThanOrEqual(4)
+
+    staleIsoBackend.switchAccount({ siteId: 'xm', userId: 10001, sessionRevision: 3 })
+    const aBackDef = await staleIsoBackend.chat.getDefaultProvider()
+    const aBackCatalog = await staleIsoBackend.chat.listProviders()
+    const aBackClaude = await staleIsoBackend.chat.getDefaults({ providerId: 'claude' })
+    expect(aBackDef.ok && aBackDef.data.defaultProviderId).toBe('claude')
+    expect(aBackDef.ok && aBackDef.data.missingNotice).toBeNull()
+    expect(aBackCatalog.ok && aBackCatalog.data.missingDefaultProviderNotice).toBeNull()
+    expect(aBackClaude.ok).toBe(true)
+    if (aBackClaude.ok) {
+      expect(aBackClaude.data.modelId).toBe('claude-sonnet-4-6')
+      expect(aBackClaude.data.permissionMode).toBe('full-access')
+      expect(aBackClaude.data.missingNotices).toEqual([])
+    }
+
+    // 2. 2620-12 (#5037486106): 附件/目录越权与敏感展示字样拦截、允许字段裁剪、allowedKinds=['file']、6 项及 25 MiB 耗尽后清零且无陈旧模型警告
+    const attBackend = createMockUiBackend({ scenario: 'ready', siteId: 'xm' })
+    const badNames = ['C:\\Users\\alice\\a.png', '/Users/alice/a.png', '../a.txt', 'sk-live123.txt']
+    for (const badName of badNames) {
+      const badAtt = await attBackend.chat.selectAttachments({
+        items: [{ name: badName, kind: 'file', sizeBytes: 128 }],
+      })
+      expect(!badAtt.ok && badAtt.error.code).toBe('INVALID_INPUT')
+
+      const badFolder = await attBackend.chat.selectProjectFolder({ simulatedDisplayName: badName })
+      expect(!badFolder.ok && badFolder.error.code).toBe('INVALID_INPUT')
+
+      const badLabelConv = await attBackend.chat.createConversation({
+        providerId: 'dsh',
+        projectLabel: badName,
+      })
+      expect(!badLabelConv.ok && badLabelConv.error.code).toBe('INVALID_INPUT')
+    }
+    const badMime = await attBackend.chat.selectAttachments({
+      items: [{ name: 'ok.txt', kind: 'text', mimeType: 'bad-mime', sizeBytes: 100 }],
+    })
+    expect(!badMime.ok && badMime.error.code).toBe('INVALID_INPUT')
+    const emptyFolder = await attBackend.chat.selectProjectFolder({ simulatedDisplayName: '   ' })
+    expect(!emptyFolder.ok && emptyFolder.error.code).toBe('INVALID_INPUT')
+
+    // allowedKinds 仅传 ['file'] 且省略 items 时默认样例必须合法
+    const fileOnlySample = await attBackend.chat.selectAttachments({
+      source: 'dialog',
+      providerId: 'dsh',
+      modelId: 'deepseek-v4-pro',
+      allowedKinds: ['file'],
+    })
+    expect(fileOnlySample.ok).toBe(true)
+    if (fileOnlySample.ok) {
+      expect(fileOnlySample.data.added[0]?.kind).toBe('file')
+      await attBackend.chat.removeAttachment({ attachmentId: fileOnlySample.data.added[0]!.attachmentId })
+    }
+
+    const attConv = await attBackend.chat.createConversation({ providerId: 'dsh', modelId: 'deepseek-flash' })
+    const otherConv = await attBackend.chat.createConversation({ providerId: 'dsh', modelId: 'deepseek-flash' })
+    expect(attConv.ok && otherConv.ok).toBe(true)
+    if (!attConv.ok || !otherConv.ok) return
+
+    // 传入多余未知字段时必须被裁剪，选择结果、事件、历史和回复仅含允许字段且无泄漏
+    const extraSelected = await attBackend.chat.selectAttachments({
+      conversationId: attConv.data.conversationId,
+      items: [
+        {
+          name: 'clean-doc.md',
+          kind: 'text',
+          mimeType: 'text/markdown',
+          sizeBytes: 256,
+          ...({ hiddenLocation: '/Users/alice/secret.md' } as Record<string, unknown>),
+        } as unknown as { name: string; kind: 'text'; mimeType: string; sizeBytes: number },
+      ],
+    })
+    expect(extraSelected.ok).toBe(true)
+    if (!extraSelected.ok) return
+    expect(Object.keys(extraSelected.data.added[0]!).sort()).toEqual([
+      'attachmentId',
+      'kind',
+      'mimeType',
+      'name',
+      'sizeBytes',
+    ])
+    expect(JSON.stringify(extraSelected.data)).not.toContain('hiddenLocation')
+
+    // 未暂存、跨对话、重复附件标识必须被拒绝
+    const forgedSend = await attBackend.chat.sendMessage({
+      conversationId: attConv.data.conversationId,
+      text: '伪造附件标识',
+      attachments: [{ attachmentId: 'forged-att-id', name: 'x.txt', kind: 'text', sizeBytes: 100 }],
+    })
+    expect(!forgedSend.ok && forgedSend.error.code).toBe('ATTACHMENT_NOT_FOUND')
+
+    const crossConvSend = await attBackend.chat.sendMessage({
+      conversationId: otherConv.data.conversationId,
+      text: '跨对话借用附件',
+      attachments: extraSelected.data.added,
+    })
+    expect(!crossConvSend.ok && crossConvSend.error.code).toBe('ATTACHMENT_NOT_FOUND')
+
+    const crossConvOpts = await attBackend.chat.getProviderOptions({
+      providerId: 'dsh',
+      conversationId: otherConv.data.conversationId,
+      pendingAttachmentIds: [extraSelected.data.added[0]!.attachmentId],
+    })
+    expect(!crossConvOpts.ok && crossConvOpts.error.code).toBe('ATTACHMENT_NOT_FOUND')
+
+    const dupAttSend = await attBackend.chat.sendMessage({
+      conversationId: attConv.data.conversationId,
+      text: '重复附件',
+      attachments: [extraSelected.data.added[0]!, extraSelected.data.added[0]!],
+    })
+    expect(!dupAttSend.ok && dupAttSend.error.code).toBe('INVALID_INPUT')
+
+    // 发送时篡改 name 或附加额外属性必须被拦截/剥离
+    const tamperedSend = await attBackend.chat.sendMessage({
+      conversationId: attConv.data.conversationId,
+      text: '篡改附件名',
+      attachments: [{ ...extraSelected.data.added[0]!, name: 'C:\\Users\\alice\\leak.md' }],
+    })
+    expect(!tamperedSend.ok && tamperedSend.error.code).toBe('INVALID_INPUT')
+
+    await attBackend.chat.removeAttachment({
+      conversationId: attConv.data.conversationId,
+      attachmentId: extraSelected.data.added[0]!.attachmentId,
+    })
+
+    // 满 6 个附件（含 1 张图）发送后，下一轮可加文件、切到纯文字模型无警告、历史保留原引用
+    const selectedSix = await attBackend.chat.selectAttachments({
+      conversationId: attConv.data.conversationId,
+      items: [
+        { name: 'shot.png', kind: 'image', mimeType: 'image/png', sizeBytes: 1024 },
+        { name: 'note-1.txt', kind: 'file', mimeType: 'text/plain', sizeBytes: 512 },
+        { name: 'note-2.txt', kind: 'file', mimeType: 'text/plain', sizeBytes: 512 },
+        { name: 'note-3.txt', kind: 'file', mimeType: 'text/plain', sizeBytes: 512 },
+        { name: 'note-4.txt', kind: 'file', mimeType: 'text/plain', sizeBytes: 512 },
+        { name: 'note-5.txt', kind: 'file', mimeType: 'text/plain', sizeBytes: 512 },
+      ],
+    })
+    expect(selectedSix.ok && selectedSix.data.added.length === 6).toBe(true)
+    if (!selectedSix.ok) return
+
+    const sendSix = await attBackend.chat.sendMessage({
+      conversationId: attConv.data.conversationId,
+      text: '满额 6 个附件发送',
+      attachments: selectedSix.data.added,
+    })
+    expect(sendSix.ok && sendSix.data.accepted).toBe(true)
+    await attBackend.flushTurns()
+
+    const attDetail = await attBackend.chat.getConversation({ conversationId: attConv.data.conversationId })
+    expect(attDetail.ok && attDetail.data.messages.find((m) => m.role === 'user')?.attachments).toHaveLength(6)
+
+    const switchV4 = await attBackend.chat.updateConversationOptions({
+      conversationId: attConv.data.conversationId,
+      modelId: 'deepseek-v4-pro',
+    })
+    expect(switchV4.ok && switchV4.data.attachmentWarnings).toEqual([])
+    const optsV4 = await attBackend.chat.getProviderOptions({
+      providerId: 'dsh',
+      conversationId: attConv.data.conversationId,
+    })
+    expect(optsV4.ok && optsV4.data.attachmentWarnings).toEqual([])
+    const reuseSent = await attBackend.chat.removeAttachment({
+      conversationId: attConv.data.conversationId,
+      attachmentId: selectedSix.data.added[0]!.attachmentId,
+    })
+    expect(!reuseSent.ok && reuseSent.error.code).toBe('ATTACHMENT_NOT_FOUND')
+
+    // 25 MiB 字节上限：发满 24 MiB 时发送前再加 2 MiB 被拒，发完后下一轮加 8 MiB 成功
+    const eightMiB = 8 * 1024 * 1024
+    const select24MiB = await attBackend.chat.selectAttachments({
+      conversationId: attConv.data.conversationId,
+      items: [
+        { name: 'chunk-1.bin', kind: 'file', sizeBytes: eightMiB },
+        { name: 'chunk-2.bin', kind: 'file', sizeBytes: eightMiB },
+        { name: 'chunk-3.bin', kind: 'file', sizeBytes: eightMiB },
+      ],
+    })
+    expect(select24MiB.ok).toBe(true)
+    if (!select24MiB.ok) return
+
+    const over25MiB = await attBackend.chat.selectAttachments({
+      conversationId: attConv.data.conversationId,
+      items: [{ name: 'overflow.bin', kind: 'file', sizeBytes: 2 * 1024 * 1024 }],
+    })
+    expect(!over25MiB.ok && over25MiB.error.code).toBe('ATTACHMENT_LIMIT_EXCEEDED')
+
+    const send24MiB = await attBackend.chat.sendMessage({
+      conversationId: attConv.data.conversationId,
+      text: '发送 24 MiB 附件',
+      attachments: select24MiB.data.added,
+    })
+    expect(send24MiB.ok && send24MiB.data.accepted).toBe(true)
+    await attBackend.flushTurns()
+
+    const next8MiB = await attBackend.chat.selectAttachments({
+      conversationId: attConv.data.conversationId,
+      items: [{ name: 'next-8m.bin', kind: 'file', sizeBytes: eightMiB }],
+    })
+    expect(next8MiB.ok && next8MiB.data.added).toHaveLength(1)
+    if (next8MiB.ok) {
+      attBackend.switchAccount({ siteId: 'xm', userId: 20099, sessionRevision: 9 })
+      const crossRemoveStaged = await attBackend.chat.removeAttachment({
+        attachmentId: next8MiB.data.added[0]!.attachmentId,
+      })
+      expect(!crossRemoveStaged.ok && crossRemoveStaged.error.code).toBe('ACCOUNT_SWITCHED')
+    }
+
+    // 3. 2620-13 (#5037486115): 目录、context-usage-updated、turn-completed 与 getConversation 四处型号窗口及未知状态完全一致
+    const ctxBackend = createMockUiBackend({ scenario: 'ready', siteId: 'xm' })
+    const ctxEvents: ChatDomainEvent[] = []
+    ctxBackend.chat.subscribe((ev) => ctxEvents.push(ev))
+
+    const dshFlash = await ctxBackend.chat.createConversation({ providerId: 'dsh', modelId: 'deepseek-flash' })
+    const gpt54 = await ctxBackend.chat.createConversation({ providerId: 'codex', modelId: 'gpt-5.4' })
+    const claudeSonnet = await ctxBackend.chat.createConversation({ providerId: 'claude', modelId: 'claude-sonnet-4-6' })
+    const dshPro = await ctxBackend.chat.createConversation({ providerId: 'dsh', modelId: 'deepseek-v4-pro' })
+    if (!dshFlash.ok || !gpt54.ok || !claudeSonnet.ok || !dshPro.ok) throw new Error('Expected context conversations')
+
+    await ctxBackend.chat.sendMessage({ conversationId: dshFlash.data.conversationId, text: '128k 核算' })
+    await ctxBackend.chat.sendMessage({ conversationId: gpt54.data.conversationId, text: '400k 核算' })
+    await ctxBackend.chat.sendMessage({ conversationId: claudeSonnet.data.conversationId, text: '200k 核算' })
+    await ctxBackend.chat.sendMessage({ conversationId: dshPro.data.conversationId, text: '未知窗口模型' })
+    await ctxBackend.flushTurns()
+
+    const expectedByConv = [
+      {
+        convId: dshFlash.data.conversationId,
+        expected: {
+          status: 'known',
+          usedTokens: 28_500,
+          windowTokens: 128_000,
+          percentage: 22.3,
+          estimated: false,
+          critical: false,
+          breakdown: [{ name: '对话历史', tokens: 28_500, percentage: 22.3 }],
+        },
+      },
+      {
+        convId: gpt54.data.conversationId,
+        expected: {
+          status: 'known',
+          usedTokens: 28_500,
+          windowTokens: 400_000,
+          percentage: 7.1,
+          estimated: false,
+          critical: false,
+          breakdown: [{ name: '对话历史', tokens: 28_500, percentage: 7.1 }],
+        },
+      },
+      {
+        convId: claudeSonnet.data.conversationId,
+        expected: {
+          status: 'known',
+          usedTokens: 28_500,
+          windowTokens: 200_000,
+          percentage: 14.3,
+          estimated: false,
+          critical: false,
+          breakdown: [{ name: '对话历史', tokens: 28_500, percentage: 14.3 }],
+        },
+      },
+      {
+        convId: dshPro.data.conversationId,
+        expected: {
+          status: 'unknown',
+          reason: 'provider-unreported',
+        },
+      },
+    ] as const
+
+    for (const item of expectedByConv) {
+      const readback = await ctxBackend.chat.getConversation({ conversationId: item.convId })
+      const ctxEvent = ctxEvents.find((e) => e.type === 'context-usage-updated' && e.conversationId === item.convId)
+      const doneEvent = ctxEvents.find((e) => e.type === 'turn-completed' && e.conversationId === item.convId)
+      expect(readback.ok && readback.data.contextUsage).toEqual(item.expected)
+      expect(ctxEvent?.type === 'context-usage-updated' && ctxEvent.contextUsage).toEqual(item.expected)
+      expect(doneEvent?.type === 'turn-completed' && doneEvent.contextUsage).toEqual(item.expected)
+    }
+
+    // 4. 2620-14 (#5037486090): 对齐 subscription-summary.ts，验证 subscription_only 四组对照组与兑换恢复发送
+    let fakeNow = new Date('2026-12-24T00:00:00.000Z')
+    const subBackend = createMockUiBackend({
+      scenario: 'unsubscribed',
+      siteId: 'xm',
+      now: () => fakeNow,
+    })
+    const subConv = await subBackend.chat.createConversation({ providerId: 'claude' })
+    expect(subConv.ok).toBe(true)
+    if (!subConv.ok) return
+
+    await subBackend.billing.subscription.updateBillingPreference({ preference: 'subscription_only' })
+    const balWithSubOnly = await subBackend.billing.getBalance()
+    expect(balWithSubOnly.ok && balWithSubOnly.data.displayAmount).toBe(25.5)
+
+    // (a) 未购订阅 + subscription_only（钱包有余额）-> 拦截
+    const unsubBlocked = await subBackend.chat.sendMessage({ conversationId: subConv.data.conversationId, text: '未购订阅' })
+    expect(unsubBlocked.ok && !unsubBlocked.data.accepted && unsubBlocked.data.blocked.code).toBe('INSUFFICIENT_BALANCE')
+
+    // (b) 购订有效套餐 + subscription_only -> 放行
+    const buyPlan = await subBackend.billing.subscription.purchaseWithBalance({ planId: 101 })
+    expect(buyPlan.ok).toBe(true)
+    const activeAllowed = await subBackend.chat.sendMessage({ conversationId: subConv.data.conversationId, text: '有效订阅' })
+    expect(activeAllowed.ok && activeAllowed.data.accepted).toBe(true)
+    await subBackend.flushTurns()
+
+    // (c) 套餐刚到期 + subscription_only（钱包仍剩 $5.5）-> 拦截
+    fakeNow = new Date('2027-02-01T00:00:00.000Z')
+    const expiredBlocked = await subBackend.chat.sendMessage({ conversationId: subConv.data.conversationId, text: '刚到期' })
+    expect(expiredBlocked.ok && !expiredBlocked.data.accepted && expiredBlocked.data.blocked.code).toBe('INSUFFICIENT_BALANCE')
+
+    // (d) 同到期时点切换为允许钱包回退的偏好（subscription_first / wallet_first）-> 立即放行
+    await subBackend.billing.subscription.updateBillingPreference({ preference: 'subscription_first' })
+    const fallbackAllowed = await subBackend.chat.sendMessage({
+      conversationId: subConv.data.conversationId,
+      text: '允许钱包回退',
+    })
+    expect(fallbackAllowed.ok && fallbackAllowed.data.accepted).toBe(true)
+    await subBackend.flushTurns()
+
+    // (e) zero-balance 兑换恢复发送对照组
+    subBackend.setScenario('zero-balance')
+    const zeroConv = await subBackend.chat.createConversation({ providerId: 'claude' })
+    if (!zeroConv.ok) return
+    const zeroBlocked = await subBackend.chat.sendMessage({ conversationId: zeroConv.data.conversationId, text: '零余额' })
+    expect(zeroBlocked.ok && !zeroBlocked.data.accepted && zeroBlocked.data.blocked.code).toBe('INSUFFICIENT_BALANCE')
+    await subBackend.billing.topup.redeemTopupCode({ code: 'RECOVER-2620-14' })
+    const zeroRecovered = await subBackend.chat.sendMessage({ conversationId: zeroConv.data.conversationId, text: '兑换后发送' })
+    expect(zeroRecovered.ok && zeroRecovered.data.accepted).toBe(true)
+    await subBackend.flushTurns()
+
+    // 5. 2620-15: 非数组 skillIds 必须返回结构化 INVALID_INPUT，不得按字符解析或拒绝 Promise，且零事件/零消息/零轮次
+    const skillGuardBackend = createMockUiBackend({ scenario: 'ready', siteId: 'xm' })
+    const sgConv = await skillGuardBackend.chat.createConversation({ providerId: 'dsh' })
+    expect(sgConv.ok).toBe(true)
+    if (!sgConv.ok) return
+
+    const sgEvents: ChatDomainEvent[] = []
+    skillGuardBackend.chat.subscribe((ev) => sgEvents.push(ev))
+
+    for (const invalidSkills of ['code-review', { length: 1 }, 123, null]) {
+      const badSkillRes = await skillGuardBackend.chat.sendMessage({
+        conversationId: sgConv.data.conversationId,
+        text: '携带非数组技能标识',
+        skillIds: invalidSkills as unknown as readonly string[],
+      })
+      expect(badSkillRes.ok).toBe(false)
+      if (!badSkillRes.ok) {
+        expect(badSkillRes.error.code).toBe('INVALID_INPUT')
+      }
+    }
+    const sgDetail = await skillGuardBackend.chat.getConversation({ conversationId: sgConv.data.conversationId })
+    expect(sgEvents).toEqual([])
+    expect(sgDetail.ok && sgDetail.data.messages).toEqual([])
+    expect(sgDetail.ok && sgDetail.data.runState).toBe('idle')
+    expect(sgDetail.ok && sgDetail.data.activeTurnId).toBeNull()
   })
 })

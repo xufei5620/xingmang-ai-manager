@@ -31,6 +31,9 @@ export interface MockBillingStateReader {
 export interface MockBillingController {
   readonly service: BillingDomainService
   hasAvailableFunds(): boolean
+  resetStateForStateChange(): void
+  resetStateForAccountSwitch(): void
+  broadcastAccountReset(lease: UiAccountLease | null, targetRevision: number): void
   resetForStateChange(): void
   emitAccountReset(lease: UiAccountLease | null): void
 }
@@ -303,7 +306,10 @@ export function createMockBillingService(reader: MockBillingStateReader): MockBi
     return nowDate().toISOString()
   }
 
-  function emit(event: BillingDomainEvent): void {
+  let activeDispatchRevision: number | null = null
+  let sameRevisionQueue: BillingDomainEvent[] = []
+
+  function dispatchSingleEvent(event: BillingDomainEvent): void {
     if (event.sessionRevision !== reader.getSessionRevision()) {
       return
     }
@@ -316,6 +322,35 @@ export function createMockBillingService(reader: MockBillingStateReader): MockBi
         continue
       }
       listener(event)
+    }
+  }
+
+  function emit(event: BillingDomainEvent): void {
+    const rev = reader.getSessionRevision()
+    if (event.sessionRevision !== rev) {
+      return
+    }
+    if (activeDispatchRevision !== null && event.sessionRevision === activeDispatchRevision) {
+      sameRevisionQueue.push(event)
+      return
+    }
+    const prevDispatchRevision = activeDispatchRevision
+    const prevQueue = sameRevisionQueue
+    activeDispatchRevision = event.sessionRevision
+    sameRevisionQueue = []
+    try {
+      dispatchSingleEvent(event)
+      while (sameRevisionQueue.length > 0) {
+        if (reader.getSessionRevision() !== activeDispatchRevision) {
+          sameRevisionQueue = []
+          break
+        }
+        const next = sameRevisionQueue.shift()!
+        dispatchSingleEvent(next)
+      }
+    } finally {
+      activeDispatchRevision = prevDispatchRevision
+      sameRevisionQueue = prevDispatchRevision === reader.getSessionRevision() ? prevQueue : []
     }
   }
 
@@ -957,7 +992,8 @@ export function createMockBillingService(reader: MockBillingStateReader): MockBi
       const lease = reader.getLease()
       if (scenario === 'unauthenticated' || !lease) return false
       const siteId = reader.getSiteId()
-      if (siteId === 'xm' ? xmBalanceQuotaRaw > 0 : apiBalanceUsd > 0) return true
+      const hasWalletFunds = siteId === 'xm' ? xmBalanceQuotaRaw > 0 : apiBalanceUsd > 0
+      if (billingPreference !== 'subscription_only' && hasWalletFunds) return true
       if (billingPreference === 'wallet_only') return false
       const nowMs = nowDate().getTime()
       return activeSubscriptions.some((sub) => {
@@ -967,6 +1003,16 @@ export function createMockBillingService(reader: MockBillingStateReader): MockBi
         if (sub.remainingQuotaStatus === 'unlimited' || sub.remainingQuotaStatus === 'unknown') return true
         return sub.remainingAmount !== null && sub.remainingAmount > 0
       })
+    },
+    resetStateForStateChange() {
+      resetAccountData(false)
+    },
+    resetStateForAccountSwitch() {
+      resetAccountData(true)
+    },
+    broadcastAccountReset(lease, targetRevision) {
+      if (reader.getSessionRevision() !== targetRevision) return
+      emit({ type: 'account-scope-reset', sessionRevision: targetRevision, lease })
     },
     resetForStateChange() {
       resetAccountData(false)

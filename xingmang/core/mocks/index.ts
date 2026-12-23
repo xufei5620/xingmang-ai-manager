@@ -96,6 +96,30 @@ export function createMockUiBackend(options?: MockUiBackendOptions): MockUiBacke
     hasAvailableFunds: () => billingController.hasAvailableFunds(),
   })
 
+  let transitionSeq = 0
+
+  function runAccountScopeTransition(targetLease: UiAccountLease | null, previousRevision: number): void {
+    const mySeq = ++transitionSeq
+    const targetRevision = revision
+    chatController.resetStateForAccountSwitch(previousRevision)
+    billingController.resetStateForAccountSwitch()
+    chatController.broadcastAccountReset(targetLease, targetRevision)
+    if (transitionSeq === mySeq && revision === targetRevision) {
+      billingController.broadcastAccountReset(targetLease, targetRevision)
+    }
+  }
+
+  function runStateChangeTransition(): void {
+    const mySeq = ++transitionSeq
+    const targetRevision = revision
+    const targetLease = lease
+    chatController.resetStateForStateChange()
+    billingController.resetStateForStateChange()
+    if (transitionSeq === mySeq && revision === targetRevision) {
+      chatController.broadcastProvidersChanged(targetLease, targetRevision)
+    }
+  }
+
   return {
     chat: chatController.service,
     billing: billingController.service,
@@ -105,21 +129,20 @@ export function createMockUiBackend(options?: MockUiBackendOptions): MockUiBacke
       scenario = next
       siteDeepSeekOverride = null
       if (next === 'unauthenticated') {
+        const prevRev = revision
         revision += 1
         lease = null
-        chatController.emitAccountReset(null)
-        billingController.emitAccountReset(null)
+        runAccountScopeTransition(null, prevRev)
         return
       }
       if (!wasAuthenticated) {
+        const prevRev = revision
         revision += 1
         lease = { siteId, userId: defaultUserId, sessionRevision: revision }
-        chatController.emitAccountReset(lease)
-        billingController.emitAccountReset(lease)
+        runAccountScopeTransition(lease, prevRev)
         return
       }
-      chatController.resetForStateChange()
-      billingController.resetForStateChange()
+      runStateChangeTransition()
     },
     getSiteId: () => siteId,
     setSiteId(next) {
@@ -127,12 +150,12 @@ export function createMockUiBackend(options?: MockUiBackendOptions): MockUiBacke
       siteId = next
       siteDeepSeekOverride = null
       if (changed) {
+        const prevRev = revision
         revision += 1
         if (lease) {
           lease = { siteId: next, userId: lease.userId, sessionRevision: revision }
         }
-        chatController.emitAccountReset(lease)
-        billingController.emitAccountReset(lease)
+        runAccountScopeTransition(lease, prevRev)
       }
     },
     getPlatform: () => platform,
@@ -143,12 +166,12 @@ export function createMockUiBackend(options?: MockUiBackendOptions): MockUiBacke
     getLease: () => lease,
     getSessionRevision: () => revision,
     switchAccount(nextLease) {
+      const prevRev = revision
       if (nextLease === null) {
         revision += 1
         lease = null
         scenario = 'unauthenticated'
-        chatController.emitAccountReset(null)
-        billingController.emitAccountReset(null)
+        runAccountScopeTransition(null, prevRev)
         return
       }
       revision = Math.max(revision + 1, nextLease.sessionRevision)
@@ -161,8 +184,7 @@ export function createMockUiBackend(options?: MockUiBackendOptions): MockUiBacke
       if (scenario === 'unauthenticated') {
         scenario = 'ready'
       }
-      chatController.emitAccountReset(lease)
-      billingController.emitAccountReset(lease)
+      runAccountScopeTransition(lease, prevRev)
     },
     setRemovedProviders(providerIds) {
       removedProviders = [...providerIds]
