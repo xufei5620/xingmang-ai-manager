@@ -142,7 +142,7 @@
 
 ### 4.1 星芒主界面与三个应用
 - **Orca**。客户选一个 AI，默认在终端中打开它自己的界面或命令行，也可选择原生聊天或打开支持的桌面客户端。保留 Worktree、PTY、Diff、内嵌浏览器、定时任务、MCP、模拟器和 SSH 等本地研发能力，不按付费等级拆分。多 AI 协作保留在 Orca 的实验功能中，默认关闭，首页不展示，也不单设入口。两项默认值见 Orca `src/shared/settings/default-global-settings.ts:153` 和 `src/shared/settings/default-experimental-settings.ts:23`。
-- 客户在**星芒主界面直接提出需求**时，由 Orca 已有的原生聊天处理，先支持 Claude 和 Codex，走 §5.2 的本地网关。1.0 不另写一套 agent 引擎。客户可以中途选择「在终端继续」，复制一份对话到命令行接着聊，原对话不变。主界面是否放输入框、放在哪里，以及三个应用的布局，均以 Alex 选定的界面为准。
+- 客户在**星芒主界面直接提出需求**时，由 Orca 已有的原生聊天处理，首批支持 DeepSeek、Codex、Claude，走 §5.2 的本地网关。1.0 不另写一套 agent 引擎。使用 Codex 或 Claude 时，客户可以中途选择「在终端继续」，复制一份对话到命令行接着聊，原对话不变。主界面是否放输入框、放在哪里，以及三个应用的布局，均以 Alex 选定的界面为准。
 - **无限画布**。客户在这个独立应用内使用各项创作功能，见 §6.1。
 - **一键安装配置**。保留常驻入口，方便主动管理工具，但不放在最显眼的位置。日常打开 AI 时按 §5.1、§5.4 自动补齐，只有需要客户处理时才提示。
 - **切换应用**。客户在三个应用间切换后，未保存的画布草稿仍在。切换账号后，星芒中旧账号的会话、待审批操作和待处理文件都不能带到新账号。工具自己的历史列表另见 §5.4。
@@ -173,15 +173,16 @@
 - 复用 `0.2.27` 的 AuthFlow，登录后直接进入星芒主界面。使用星芒账号无需手填地址或复制密钥。线路 1 和线路 2 自动故障转移，余额实时同步。只有主动选择自带 DeepSeek 密钥时需要填写一次，见 §5.4。
 - 打开支持托管安装的 AI 时，星芒先检测，已就绪就直接打开，缺少工具就按需安装，需要接入星芒时先按 L2 取得授权并配好，再打开。只有需要客户授权、选择来源或处理异常时才提示。一键安装配置应用保留常驻入口，不占最显眼的位置。CLI 安装沿用国内镜像，npm 包与官方源的 SHA-512 对账，按 I1/I8/I9 写入。二级设置保留「切回官方 Claude/Codex 账号」。WorkBuddy 和 Harness 终端的限制见 §5.4。
 - [从星芒发起对话](https://github.com/xufei5620/xingmang-ai-manager/pull/2618#issuecomment-8001807944)时，按以下三层规则处理记录、配置和账号。
-  1. **L1 由工具保存对话**。从星芒发起的对话使用工具自己的目录。Codex 读 `CODEX_HOME`，未设置时用 `~/.codex`。Claude 读 `CLAUDE_CONFIG_DIR`，未设置时用 `~/.claude`。记录由工具自己写，星芒不改写、不搬动、不删除。要用星芒账号对话，工具尚未接入时先完成 L2，接入成功后再发起。内嵌聊天、编排和终端的托管请求走 §5.2 的本机网关，和无限画布一样，真密钥不出主进程。DeepSeek Harness 仍按来源分目录，见 §5.4。
+  1. **L1 由工具保存对话**。从星芒发起的对话使用工具自己的目录。Codex 读 `CODEX_HOME`，未设置时用 `~/.codex`。Claude 读 `CLAUDE_CONFIG_DIR`，未设置时用 `~/.claude`。记录由工具自己写，星芒不改写、不搬动、不删除。要用星芒账号对话，工具尚未接入时先完成 L2，接入成功后再发起。内嵌聊天、编排和终端的托管请求走 §5.2 的本机网关，和无限画布一样，真密钥不出主进程。DeepSeek Harness 只把对话记录放在客户原有的会话目录，密钥、设置和服务商配置另行隔离，见 §5.4。
   2. **L2 接入前先授权，接入后可撤销**。启动后只读探测。安装工具、登录星芒或打开聊天都不代表同意改配置。无论目录为空还是已有官方配置，只有客户主动点击「同时接入外部 CLI」并确认绝对目标根目录后，才复用 `0.2.27` 的 `official-credential-service.ts` 原子备份，按 I8/I9 写入获准的配置。失败时回滚，成功后记录接入时的绝对目录和写后文件版本指纹。面板契约和设置页保留「一键恢复原外部配置」。恢复时禁止套用 `backups.ts:405-422` 按当前 `CODEX_HOME` 重算路径的迁移逻辑。若 `CODEX_HOME`、`CLAUDE_CONFIG_DIR` 或实际目录从 A 换到 B，或客户后来改过配置，立即停下提示，不能改写 B 或覆盖客户的新改动。原目录为空时仅清理 `providerConfigPaths` 中受托管的配置文件，界面须写明如何处理 `AGENTS.md` 和留存备份。
   3. **L3 按站点、账号和来源隔离星芒内的会话**。每条会话记录归属和来源引用，不保存明文密钥。星芒账号 `(xm-managed, siteId, userId)`、官方账号 `official`、自带 DeepSeek 密钥三种来源的会话可以并存，包括已登录官方账号且自定义 `CODEX_HOME` 的情形。列表、搜索和续聊都要核对归属与来源。重启后沿用原来源，缺失时提示重新选择，不自动改绑。工具自己的应用不识别星芒账号，切号后仍能按工具自身的筛选规则看到本机其他星芒账号留下的记录。能看到记录不代表可在星芒里用新账号继续。
 
 ### 5.2 Orca 侧 3 大接缝与 Claude Agent SDK 8 坑修复
 1. **沿用工具目录，配置写入统一走 L2**。关闭 Orca 的 `ClaudeProfileRouter`、Codex 独立托管目录和热切换逻辑，避免覆盖客户的 `CLAUDE_CONFIG_DIR` 或 `CODEX_HOME`。切换「星芒 / 官方」和「L2 接入 / 撤销」共用星芒 I8/I9 原子写队列和同一把串行锁。星芒只写客户授权的配置项，Orca 不另写一份。
+   - **Harness 的配置与记录分开**。密钥、设置和服务商配置按站点、账号和来源隔离。星芒账号与客户自带 DeepSeek 密钥各用一个固定且不同的服务商编号。续聊同时核对原站点、账号、来源和服务商编号。原来源不可用时提示客户恢复，停止发送，不切换到另一种来源。
 2. **主进程本地回环凭据网关（Loopback Credential Broker）**。绑定 `127.0.0.1:<随机端口>`，使用高熵一次性 `session-nonce` 和 `Host` 白名单。Orca 原生聊天、内置终端、多 Agent、AI Commit 等托管调用仅在本次启动时把地址换成本机网关、密钥换成本次会话的转发授权。两项都不写进配置文件。主进程通过 `chat-credential-coordinator` 和 `relay-line-fetch` 选线、代填真密钥，真密钥不出主进程。切号立即撤销旧授权。
    - **Codex 服务商标识**。启动时的 `model_provider` 必须与一键配置写入的名称完全相同，见 `electron/config-files.ts:1704,1768`。按 [Codex 的历史列表规则](https://learn.chatgpt.com/docs/app-server.md)，普通 `thread/list` 默认按当前服务商和交互来源筛选。服务商同名仍须验证原生应用能否列出和续聊，见 §5.4。
-   - **从主界面聊到命令行**。星芒主界面复用 Orca 原生聊天，先接 Claude、Codex，托管请求走本地网关。客户选择「在终端继续」时，复制一份对话到命令行接着聊。副本保留原上下文、工作目录、账号和计费来源，后续消息只追加到副本，原对话不变。上游按钮调用 `runNativeChatCliFork` 从原对话分叉，见 Orca `src/renderer/src/components/native-chat/pane/actions/NativeChatResumeInCliButton.tsx:98–106` 和 `src/renderer/src/components/tab-bar/session-actions/native-chat-cli-fork-run.ts:186–225`。命令行启动前按 §5.4 重新核验来源并取得本次授权，切号后不得借新账号续跑。
+   - **从主界面聊到命令行**。星芒主界面复用 Orca 原生聊天，首批接入 DeepSeek、Codex、Claude，托管请求走本地网关。DeepSeek 暂不支持复制到命令行，社区终端默认不安装。使用 Codex 或 Claude 的客户选择「在终端继续」时，复制一份对话到命令行接着聊。副本保留原上下文、工作目录、账号和计费来源，后续消息只追加到副本，原对话不变。上游按钮调用 `runNativeChatCliFork` 从原对话分叉，见 Orca `src/renderer/src/components/native-chat/pane/actions/NativeChatResumeInCliButton.tsx:98–106` 和 `src/renderer/src/components/tab-bar/session-actions/native-chat-cli-fork-run.ts:186–225`。命令行启动前按 §5.4 重新核验来源并取得本次授权，切号后不得借新账号续跑。
 3. **关闭海外官方探测 + Claude CLI 环境变量真实边界修复**：禁止后台直连 `api.anthropic.com/api/oauth/usage` 与 `chatgpt.com/backend-api/*`；核实 Orca 源码真实处理为 `CLAUDE_CODE_ARTIFACT`（`claude-artifact-env.ts`）与仅清除被拒绝的 key（`claude-rejected-api-key.ts`——正常态会把 `ANTHROPIC_API_KEY` 当成外部认证标志而非一律剥离）；`skipWebFetchPreflight` 与 `permissions.deny` 属**星芒侧传给 Claude CLI 托管配置/参数的中转保护项**（非 Orca 源码自带规则）。因此融合时由星芒统一在启动内嵌 Agent SDK 前按星芒规则剥离冲突外键 `ANTHROPIC_API_KEY`、清零 `BEDROCK/VERTEX/MANTLE/GATEWAY`、设置 `CLAUDE_CODE_ARTIFACT=0`/`DISABLE_AUTOUPDATER=1`/`DISABLE_NONESSENTIAL_TRAFFIC=1`、写入星芒侧 `skipWebFetchPreflight`/权限保护，Windows **必须传原生 `claude.exe` 而非 `claude.cmd`**（防 `cmd.exe` 命令注入违背 I1）；云端语音端点改走星芒中转 `/v1/audio/transcriptions`。另单列 SDK 商业条款、随包分发、本地认证与代结算边界，维持“剥离该 SDK 后其余能力独立构建运行”的离线验证。
 
 ### 5.3 双站（`new-api` vs `sub2api`）真实差异排查与平权实现
@@ -195,6 +196,8 @@
 ### 5.4 Orca 配置与星芒的分工
 
 [原有工具范围](https://github.com/xufei5620/xingmang-ai-manager/issues/2562#issuecomment-7984226595)与 [12 月 23 日的产品定位](https://github.com/xufei5620/xingmang-ai-manager/issues/2562#issuecomment-7996350498)一起执行。客户在 Orca 选中 AI 后，星芒先检测，按需补齐允许安装的组件，经 L2 授权后完成所需配置，再打开该 AI 的界面或命令行。平时不打扰，只有需要客户处理时才提示。一键安装配置另有常驻入口，不占最显眼的位置。保留 Orca 的主要本地工作台功能，其他功能尽量保留。对绑定的工具，Orca 设置不再提供任意地址或密钥输入。客户仍可从星芒二级设置切回支持的官方账号。
+
+**首页新对话的默认厂商**。首页依次列出 DeepSeek、Codex、Claude。优先使用当前账号已选的默认厂商。未选过时，内置默认值明确设为 DeepSeek，不随列表顺序变化。仅仅没安装仍选 DeepSeek，提示安装。只有确认当前账号没有可用的 DeepSeek 型号、客户也没填自己的密钥时，才在未选过的情况下改用第一家可用的厂商，并说明原因。此时仍列出 DeepSeek，允许客户填写自己的密钥。尚在检测或检测失败时不推断为无型号。换号后按各自的选择判断，已有对话始终沿用原厂商和收费来源。
 
 下表按 [Orca v1.4.316](https://github.com/stablyai/orca/tree/2c4d6387ff75d332e5c5189f6b1e575cd877dfef/src) 和 [星芒 0.2.27 开发基线](https://github.com/xufei5620/xingmang-ai-manager/tree/6e09093843d5275c1f1be7c61cb217adc6366fc4) 核对。Orca 路径相对 `src/`，`M/` 代表 `main/`，`R/` 代表 `main/runtime/`，`T/` 代表 `renderer/src/`，星芒的 `electron/` 路径从仓库根算。验收列是 1.0 要通过的用例。
 
@@ -223,7 +226,7 @@
 
 - **Codex**。从星芒建一条对话，目标是在同一 `CODEX_HOME`、同一服务商下，Codex 桌面端和命令行都能看到并接着聊。分别核对列表和续聊结果，不能只凭目录中有记录就判定通过。
 - **Claude**。[Claude Desktop 的侧边栏](https://code.claude.com/docs/en/desktop)列出它自己的对话。命令行创建的对话先在终端关闭，再到 Desktop 本地会话用 `/resume` 查找。[Claude Agent SDK 保存的对话](https://code.claude.com/docs/en/sessions)不保证出现在 `/resume` 列表中，可在命令行用 `claude --resume <会话编号>` 按编号恢复。列表可见性和按编号恢复分别以 M1-02a 实测为准。
-- **DeepSeek Harness**。记录保存在该账号和来源对应的 `DSH_HOME`，在星芒切回相应账号和来源后查看。客户原有的 Harness 默认目录不接收这些记录。
+- **DeepSeek Harness**。目标是让[官方桌面端](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.4/apps/desktop/README.md#L392)能列出并打开星芒发起的对话。启动前先确定客户原有的会话目录，设了 `DSH_HOME` 就用 `$DSH_HOME/sessions`，否则用 `~/.dsh/sessions`。只将对话记录写到这里。只改记录位置后，桌面端能否列出并打开、图片能否打开、缺少同名服务商时能否续聊，都待 M1-02b 核实。若真机无法在保持配置隔离的前提下互通，记录退回按账号和来源分目录，界面明确提示「这些对话在 Harness 官方桌面端不可见」。
 
 #### 一个绑定入口，五条启动路径
 
@@ -256,7 +259,7 @@
 - **社区组件的安装和授权**。单独锁定 `dsh-tui` 的版本，安装前与 npm 官方源的 SHA-512 对账，校验失败不安装，不自动升级。组件只能拿到 §5.2 网关签发的本次会话转发授权，拿不到客户自带的 DeepSeek 真密钥。无法保证隔离时先不开放终端，原生聊天照常使用。
 - **终端单独验证**。实际启动 `dsh-tui .`，验证来源、隔离目录和续聊，不能用无界面用例代替。见 `shared/agent-launch/catalog/tui-agent-config.ts:317–321`、`shared/agent-status/process/agent-node-package-entrypoints.ts:10` 和 `R/rpc/methods/orchestration/worker/start/launch/worker-agent-host-preflight.ts:141–145`。
 - **费用由谁结算**。默认用星芒当前账号，按本站模型和余额结算。客户也可选「自己的 DeepSeek 密钥」，只填一次，选择和续聊时均写明「由 DeepSeek 收费，不扣星芒余额」。不生成星芒扣费记录。**Nova 建议，待定**，当前账号没有可用 DeepSeek 型号时，Harness 只显示「填自己的密钥」。两种来源之间不自动切换。
-- **一次输入，按会话使用**。主进程按归属加密保存客户密钥。界面只返回是否已配置，日志、诊断、启动参数和子进程配置文件不含明文。只在启动 Harness 时授予本次会话使用权，仍由 §5.2 的本机转发服务代填真密钥。沿用 [04 的归属与隔离目录](https://github.com/xufei5620/xingmang-ai-manager/blob/69a20d94/docs/1.0/04-storage-and-i8-contract.md#L18-L35)，给不同来源各自的 `DSH_HOME`，见 `M/dsh/dsh-configured-model.ts:62–69`。不得读取或改写客户原来的 Harness 存储。各启动方式能否完整使用本机转发待核实，未验证通过的方式明确提示不可用。
+- **一次输入，按会话使用**。主进程按归属加密保存客户密钥。界面只返回是否已配置，日志、诊断、启动参数和子进程配置文件不含明文。只在启动 Harness 时授予本次会话使用权，仍由 §5.2 的本机转发服务代填真密钥。沿用 [04 的归属与隔离目录](https://github.com/xufei5620/xingmang-ai-manager/blob/69a20d94/docs/1.0/04-storage-and-i8-contract.md#L18-L35)，为每个站点、账号和来源设置独立的 `DSH_HOME`，存放各自的设置和服务商配置。不读取或改写客户原有的 Harness 密钥、设置及服务商配置。参考 `M/dsh/dsh-acp-launch-spec.ts` 的 `dshSessionFolderArgs`，用 `--patch` 仅指定上文确定的会话记录位置。Orca 现有的临时会话用法不能证明桌面端可见。各启动方式能否完整使用本机转发待核实，未验证通过的方式明确提示不可用。
 - **锁版本与运行时**。安装清单固定经验证的推荐版本、启动方式和包摘要，不追 `latest`。[0.3.0-rc.4 的 Node 要求](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.4/apps/cli/package.json#L194-L195)为 `^24.22.3 || >=26.13.1`。这是核对版本，最终推荐版待三平台验证后锁定。Mac、Linux 的 24.22.1 要升级，见 `electron/macos-node-runtime.ts:60`、`electron/linux-node-runtime.ts:55`。Windows 也按同一版本条件检查。星芒默认关闭 Harness 使用统计，核验 [`DSH_TELEMETRY_DISABLED`](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.4/apps/cli/src/profile-boot.ts#L333) 在实际启动配置下生效。
 - **分别测三条路径**。用不同假值预置已保存的设置、启动环境、项目和隔离目录的 `.env`。① 从 0.2.1 系列起，[有存储的模式](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.1-alpha.3/packages/credentials/credentials-local/README.md#L69-L81)优先使用已保存的密钥。验证隔离后旧值不会接管，冲突无法排除时停止。② [无界面模式](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.4/packages/bundle/headless/README.md#L56-L60)不读已保存密钥，依次使用启动环境、项目、隔离目录。验证显式授权优先，缺失或过期时不借用项目值。③ Orca 实际启动的是 [ACP 配置](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.4/packages/bundle/acp-app/README.md#L29)，须另验选用的提供方、模型、转发地址、重启续聊和统计开关。三条路径均用模拟服务验证请求来源与界面标注一致，不发真实付费请求。
 
@@ -376,7 +379,8 @@
 | M-Orca Workbench | 从星芒新建一条 Codex 对话，在 Codex 桌面端和命令行中分别找到原记录并接着聊。默认目录和自定义 `CODEX_HOME` 都要测，核对启动与一键配置的 `model_provider` 相同，分别记录列表可见性和续聊结果。 |
 | M-Orca Workbench | 用两个本机模拟服务商切换默认项，区分交互式会话和脚本会话，分别核对列表是否可见、按编号能否恢复、续聊请求到达哪个端点、使用哪份模拟凭据。星芒内续聊须核实原会话绑定的账号和计费来源，无法核实时停止发送。原生应用独立续聊时，不能从当前默认服务商或星芒登录账号推定计费来源。 |
 | M-Orca Workbench | Claude 默认目录和自定义 `CLAUDE_CONFIG_DIR` 都要测。分别用命令行、原生聊天的 SDK 建对话，核对 Claude Code 和 Claude Desktop 的 `/resume` 列表、Desktop 侧边栏及按编号恢复结果。按编号能恢复不算列表可见。 |
-| M-Orca Workbench | 在同一台电脑上从 A 切到 B。星芒的列表、搜索和续聊不带出 A 的会话，工具自己的历史仍按其规则显示。切回 A 能找回原记录。Harness 另验两种来源的 `DSH_HOME` 互不混用。 |
+| M-Orca Workbench | 在同一台电脑上从 A 切到 B。星芒的列表、搜索和续聊不带出 A 的会话，工具自己的历史仍按其规则显示。切回 A 能找回原记录。Harness 两个固定服务商编号不能混用。移除原来源后续聊须提示并停止，不得向另一来源发送请求。 |
+| M-Orca Workbench | Harness 分别测未设和自定义 `DSH_HOME`，两种收费来源都从星芒新建对话。Windows 和 Apple 芯片 Mac 上验证官方桌面端能列出并打开对话，客户原有的密钥、设置和服务商配置逐字节不变。分别记录图片能否打开、缺少同名服务商时能否续聊。仅有记录文件不算通过。退回隔离目录时，另验不可见提示。 |
 | M-Orca Workbench | 按 §5.4 逐条验证聊天、终端、定时任务、协作成员和 AI 写提交说明，覆盖新建与复用、冲突设置、换号续聊、远端和 WSL 断线。托管只到所属站，官方与自带密钥不扣星芒余额。复查原账号页关闭、模型选择、余额刷新和历史搜索。 |
 | M-CLI | 未点击接入或中途取消时，不发起托管对话，客户原有配置文件逐字节不变，官方登录不变。确认后先备份再写，写入失败回滚，撤销时只恢复获准的配置。星芒不改写、移动或删除工具生成的对话记录。 |
 | M-CLI | 用模拟网关和测试密钥核对本次启动只给出回环地址和临时转发授权。启动前后对比配置文件，地址与临时授权均未写入。子进程、渲染层和日志均拿不到真密钥。 |
