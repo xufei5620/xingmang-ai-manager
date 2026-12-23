@@ -249,26 +249,26 @@ describe('rate-limit provider error catalog C', () => {
     )
   })
 
-  it.each([
-    ['desktop', '../../../renderer/src/i18n/locales'],
-    ['mobile', '../../../../mobile/src/i18n/locales']
-  ])('renders byte-identical English and translated zh-Hant on %s', (_surface, dir) => {
-    const english = translatorFor(readJson(`${dir}/en.json`))
-    const zhHant = readJson(`${dir}/zh-Hant.json`)
-    for (const [, key, message] of CASES) {
-      expect(formatRateLimitUserFacingError(message, english), key).toBe(message)
-      expect(lookup(zhHant, fullKey(key)), key).toBeDefined()
-      const translated = formatRateLimitUserFacingError(message, translatorFor(zhHant))
-      expect(translated, key).not.toBe(message)
-      expect(translated, key).not.toMatch(/undefined|\{\{/)
-      for (const param of PARAMS.filter((value) => message.includes(value))) {
-        expect(translated, key).toContain(param)
+  it.each([['desktop', '../../../renderer/src/i18n/locales']])(
+    'renders byte-identical English and translated zh on %s',
+    (_surface, dir) => {
+      const english = translatorFor(readJson(`${dir}/en.json`))
+      const zh = readJson(`${dir}/zh.json`)
+      for (const [, key, message] of CASES) {
+        expect(formatRateLimitUserFacingError(message, english), key).toBe(message)
+        expect(lookup(zh, fullKey(key)), key).toBeDefined()
+        const translated = formatRateLimitUserFacingError(message, translatorFor(zh))
+        expect(translated, key).not.toBe(message)
+        expect(translated, key).not.toMatch(/undefined|\{\{/)
+        for (const param of PARAMS.filter((value) => message.includes(value))) {
+          expect(translated, key).toContain(param)
+        }
       }
     }
-  })
+  )
 
   it('translates an entitlement verdict instead of passing the host English through', () => {
-    const catalog = readJson('../../../renderer/src/i18n/locales/zh-Hant.json')
+    const catalog = readJson('../../../renderer/src/i18n/locales/zh.json')
     const error = 'Muse usage is unavailable. This account has no Muse subscription allowance.'
     const usage = { provider: 'muse', error, usageMetadata: { failureKind: 'no-subscription' } }
     expect(getProviderUsageErrorMessage(usage, translatorFor(catalog))).toBe(

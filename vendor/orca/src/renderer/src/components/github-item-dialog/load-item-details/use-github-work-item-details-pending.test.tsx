@@ -169,12 +169,12 @@ describe('useGitHubWorkItemDetails detailsPending', () => {
       'Unable to load details for this GitHub item.'
     )
 
-    await setRendererUiLanguage('zh-Hant')
+    await setRendererUiLanguage('zh')
     expect(resolveWorkItemDetailsError(false, null, null, entry, translate)).toBe(
-      '無法載入此 GitHub 項目的詳細資訊。'
+      '无法加载此 GitHub 项目的详细信息。'
     )
     expect(resolveWorkItemDetailsError(true, null, null, undefined, translate)).toBe(
-      '無法識別此 GitHub 項目。請從「任務」重新開啟。'
+      '无法识别此 GitHub 项目。请从“任务”中重新打开。'
     )
   })
 })

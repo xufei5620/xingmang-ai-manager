@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { setRendererUiLanguage } from '@/i18n/i18n'
+import { i18n, setRendererUiLanguage } from '@/i18n/i18n'
 import type { UiLanguage } from '../../../../shared/i18n/ui-language'
 import { buildSettingsNavigationMetadata } from '@/components/settings/navigation/useSettingsNavigationMetadata'
 import { SETTINGS_PAGES } from '@/components/settings/navigation/settings-pages'
@@ -73,6 +73,29 @@ describe('Cmd+J settings results', () => {
       }
     }
     try {
+      // Non-zh catalogs were pruned from the bundle, so register minimal synthetic Japanese and Korean
+      // resources here to preserve Kana and Hangul single-character title matching coverage.
+      i18n.addResourceBundle('ja', 'translation', {
+        auto: {
+          hooks: {
+            useSettingsNavigationMetadata: {
+              a9fb10afca: 'ターミナル',
+              '2cd4ea75da': 'ワークスペースのデフォルト設定とメンテナンス'
+            }
+          }
+        },
+        settings: { pages: { terminal: 'ターミナル' } }
+      })
+      i18n.addResourceBundle('ko', 'translation', {
+        auto: {
+          hooks: {
+            useSettingsNavigationMetadata: {
+              a9fb10afca: '터미널'
+            }
+          }
+        },
+        settings: { pages: { terminal: '터미널' } }
+      })
       for (const [language, query] of [
         ['zh', '终'],
         ['ja', 'タ'],
@@ -91,6 +114,8 @@ describe('Cmd+J settings results', () => {
       }
       expect(await rank('en', 't')).toEqual([])
     } finally {
+      i18n.removeResourceBundle('ja', 'translation')
+      i18n.removeResourceBundle('ko', 'translation')
       await setRendererUiLanguage('en')
     }
   })

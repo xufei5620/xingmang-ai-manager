@@ -399,6 +399,15 @@ function serializeWorkflow(workflow: WorkflowFile): string {
 }
 
 export function toWorkflowNode(node: CanvasNode): WorkflowNode {
+  // AST 提取单测会通过 new Function 单独执行本函数，不绑定模块级 helper；用全局 Symbol.for 剥离 2570-11 运行时补齐的时长（与 library/media-assets.ts 口径一致）。
+  let persistedResult = node.data.result
+  if (
+    persistedResult &&
+    (persistedResult as unknown as Record<symbol, unknown>)[Symbol.for('xingmang.canvas.catalogFilledDuration')] === true
+  ) {
+    const { durationSeconds: _omitted, ...stripped } = persistedResult
+    persistedResult = stripped as typeof persistedResult
+  }
   return {
     id: node.id,
     kind: node.type as NodeKind,
@@ -425,7 +434,7 @@ export function toWorkflowNode(node: CanvasNode): WorkflowNode {
       ...(node.data.textWebSearch !== undefined ? { textWebSearch: parseTextWebSearch(node.data.textWebSearch, node.type ?? '') } : {}),
       seconds: node.data.seconds,
       status: node.data.status,
-      result: node.data.result,
+      result: persistedResult,
       errorMessage: node.data.errorMessage,
       costQuota: node.data.costQuota,
       settings: node.data.settings,

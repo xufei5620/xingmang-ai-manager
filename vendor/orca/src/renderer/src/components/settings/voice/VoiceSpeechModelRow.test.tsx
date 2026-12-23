@@ -49,7 +49,7 @@ describe('VoiceSpeechModelRow localization', () => {
     await setRendererUiLanguage('en')
   })
 
-  it('localizes the openai-compatible model label in zh-Hant while preserving other model labels', async () => {
+  it('localizes the openai-compatible model label in zh while preserving other model labels', async () => {
     render(
       <TranslationScopeProvider>
         <VoiceSpeechModelRow
@@ -83,10 +83,10 @@ describe('VoiceSpeechModelRow localization', () => {
     expect(screen.getByText('GPT Transcribe')).toBeTruthy()
 
     await act(async () => {
-      await setRendererUiLanguage('zh-Hant')
+      await setRendererUiLanguage('zh')
     })
 
-    expect(screen.getByText('OpenAI 相容')).toBeTruthy()
+    expect(screen.getByText('OpenAI 兼容')).toBeTruthy()
     expect(screen.queryByText('OpenAI-compatible')).toBeNull()
     expect(screen.getByText('GPT Transcribe')).toBeTruthy()
   })

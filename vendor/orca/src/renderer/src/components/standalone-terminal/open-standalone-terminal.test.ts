@@ -56,15 +56,15 @@ describe('openStandaloneTerminal promptLabel localization', () => {
     expect(Terminal.strings.promptLabel).toBe('Terminal input')
     expect(textarea.getAttribute('aria-label')).toBe('Terminal input')
 
-    await setRendererUiLanguage('zh-Hant')
-    expect(Terminal.strings.promptLabel).toBe('終端機輸入')
-    expect(textarea.getAttribute('aria-label')).toBe('終端機輸入')
+    await setRendererUiLanguage('zh')
+    expect(Terminal.strings.promptLabel).toBe('终端输入')
+    expect(textarea.getAttribute('aria-label')).toBe('终端输入')
 
     standalone.dispose()
     standalone.dispose()
 
     await setRendererUiLanguage('en')
-    expect(Terminal.strings.promptLabel).toBe('終端機輸入')
-    expect(textarea.getAttribute('aria-label')).toBe('終端機輸入')
+    expect(Terminal.strings.promptLabel).toBe('终端输入')
+    expect(textarea.getAttribute('aria-label')).toBe('终端输入')
   })
 })

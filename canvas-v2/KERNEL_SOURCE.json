@@ -1200,5 +1200,18 @@
     "src/video-tools/video-reference-order.ts": "a1bd8b0fe2ca91e4224066ca62bf97f46bdca6ecfb4998cab0a41c3060408cd3",
     "src/video-tools/video-reference-panel.css": "e5fbf2772873cfda9f3708df4cfa408a7c97dbaad556ffd521484e9bb1d18875"
   },
-  "localPatches": []
+  "localPatches": [
+    {
+      "files": [
+        "src/App.tsx",
+        "src/library/media-assets.ts",
+        "src/library/media-assets.v2.test.ts",
+        "src/persistence/legacy-project-readonly-open.test.ts"
+      ],
+      "reason": "2570-11 紧急修复：剥离 catalog 补全的 durationSeconds 防止旧画布项目只读打开触发 800ms 自动写盘，并补充回归测试（v1-orca 将在 M2 退役 canvas-v2）",
+      "upstream": "xufei5620/xingmang-ai-manager#2619 (pending xingmang-canvas sync or M2 canvas-v2 retirement)",
+      "registeredAt": "2026-12-23",
+      "expiresAt": "2027-01-06"
+    }
+  ]
 }

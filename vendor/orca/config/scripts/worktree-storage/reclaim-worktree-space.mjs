@@ -7,11 +7,11 @@ import { runProcess } from '@orca/process-host'
 export async function reclaimWorktreeSpace({
   repoRoot = process.cwd(),
   apply = false,
-  automatic = false,
+  automatic: _automatic = false,
   execute = runProcess,
   acquireLock = lock,
   commonDirectory,
-  testsStopped = false,
+  testsStopped: _testsStopped = false,
   generatedMinAgeDays = 30,
   buildOutputMinAgeDays,
   excludeWorktree,
@@ -61,8 +61,7 @@ export async function reclaimWorktreeSpace({
       'reclaim-typecheck-caches.mjs',
       'reclaim-vitest-module-caches.mjs',
       'reclaim-worktree-generated-files.mjs',
-      'reclaim-dev-worktree-profiles.mjs',
-      'reclaim-release-test-caches.mjs'
+      'reclaim-dev-worktree-profiles.mjs'
     ]
     for (const script of scripts) {
       // Children import src/shared/*.ts, which Node reparses as ESM with a noisy warning.
@@ -75,15 +74,8 @@ export async function reclaimWorktreeSpace({
       if (apply) {
         args.push('--apply')
       }
-      if (excludeWorktree && script !== 'reclaim-release-test-caches.mjs') {
+      if (excludeWorktree) {
         args.push('--exclude-worktree', excludeWorktree)
-      }
-      if (script === 'reclaim-release-test-caches.mjs') {
-        args.unshift('--import', import.meta.resolve('tsx'))
-        args.push('--min-age-days', String(releaseCacheMinAgeDays))
-        if (testsStopped && !automatic) {
-          args.push('--tests-stopped')
-        }
       }
       if (script === 'reclaim-worktree-generated-files.mjs') {
         args.push('--generated-min-age-days', String(generatedMinAgeDays))

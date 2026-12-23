@@ -23,15 +23,15 @@ describe('fixed journal and command sentences', () => {
     const piWarning = { text: HOST_COPY.piDialogTooLarge, tone: 'warning' }
     expect(hostCopyStatusRowText(fallbackRow)).toBe(HOST_COPY.claudeUnrenderableContent)
     expect(hostCopyStatusRowText(piWarning)).toBe(HOST_COPY.piDialogTooLarge)
-    await setRendererUiLanguage('zh-Hant')
-    expect(hostCopyStatusRowText(fallbackRow)).toBe('Claude 傳送了 Orca 目前還無法顯示的內容')
+    await setRendererUiLanguage('zh')
+    expect(hostCopyStatusRowText(fallbackRow)).toBe('Claude 发送了 Orca 暂时无法显示的内容')
     expect(hostCopyStatusRowText(piWarning)).toBe(
-      'Pi 要求的對話方塊過大，或超過可同時開啟的對話方塊上限，因此 Orca 已將其取消。'
+      'Pi 请求的对话框过大或超出了可同时打开的对话框上限，因此 Orca 已将其取消。'
     )
   })
 
   it('leaves every other status row as the host wrote it', async () => {
-    await setRendererUiLanguage('zh-Hant')
+    await setRendererUiLanguage('zh')
     // The same words outside their row: an agent's own text, or another tone.
     expect(hostCopyStatusRowText({ text: HOST_COPY.claudeUnrenderableContent })).toBeNull()
     expect(hostCopyStatusRowText({ text: HOST_COPY.piDialogTooLarge, tone: 'error' })).toBeNull()
@@ -46,8 +46,8 @@ describe('fixed journal and command sentences', () => {
   })
 
   it('reads the not-started command reply and passes other replies through', async () => {
-    await setRendererUiLanguage('zh-Hant')
-    expect(hostCopyMessageText(HOST_COPY.commandNotStarted)).toBe('命令尚未開始執行。')
+    await setRendererUiLanguage('zh')
+    expect(hostCopyMessageText(HOST_COPY.commandNotStarted)).toBe('命令尚未开始。')
     expect(hostCopyMessageText('Compaction failed: context too small')).toBe(
       'Compaction failed: context too small'
     )

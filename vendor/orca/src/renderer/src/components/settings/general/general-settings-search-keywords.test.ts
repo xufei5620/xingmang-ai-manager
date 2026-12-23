@@ -37,51 +37,34 @@ describe('Remaining settings search keywords and gates across locales', () => {
     await setRendererUiLanguage('en')
   })
 
-  it('matches German localized keywords and English fallbacks across migrated settings', async () => {
-    await setRendererUiLanguage('de')
+  it('matches zh localized keywords and English fallbacks across migrated settings', async () => {
+    await setRendererUiLanguage('zh')
 
-    expect(getGeneralWorkspaceSettingKeywords(GENERAL_SETTING_ANCHORS.folder)).toContain('Host')
-    expect(getGeneralWorkspaceSettingKeywords(GENERAL_SETTING_ANCHORS.folder)).toContain(
-      'Überschreiben'
-    )
-    expect(getGeneralWorkspaceSettingKeywords(GENERAL_SETTING_ANCHORS.nesting)).toContain(
-      'verschachteln'
-    )
-    expect(getGeneralWorkspaceSettingKeywords(GENERAL_SETTING_ANCHORS.worktrees)).toContain(
-      'Nicht-Orca'
-    )
-    expect(getGeneralWorkspaceSettingKeywords(GENERAL_SETTING_ANCHORS.worktrees)).toContain(
-      'Anzeigen'
-    )
-    expect(getGeneralWorkspaceSettingKeywords(GENERAL_SETTING_ANCHORS.openIn)).toContain('Editor')
+    expect(getGeneralWorkspaceSettingKeywords(GENERAL_SETTING_ANCHORS.folder)).toContain('主机')
+    expect(getGeneralWorkspaceSettingKeywords(GENERAL_SETTING_ANCHORS.folder)).toContain('覆盖')
+    expect(getGeneralWorkspaceSettingKeywords(GENERAL_SETTING_ANCHORS.nesting)).toContain('嵌套')
+    expect(getGeneralWorkspaceSettingKeywords(GENERAL_SETTING_ANCHORS.worktrees)).toContain('非 Orca')
+    expect(getGeneralWorkspaceSettingKeywords(GENERAL_SETTING_ANCHORS.worktrees)).toContain('显示')
+    expect(getGeneralWorkspaceSettingKeywords(GENERAL_SETTING_ANCHORS.openIn)).toContain('编辑')
 
-    expect(matchesSettingsSearch('Editor', [getGeneralPreviewTabsSearchEntry()])).toBe(true)
-    expect(matchesSettingsSearch('Vorschau', getGeneralNavigationSearchEntries())).toBe(true)
+    expect(matchesSettingsSearch('编辑', [getGeneralPreviewTabsSearchEntry()])).toBe(true)
+    expect(matchesSettingsSearch('预览', getGeneralNavigationSearchEntries())).toBe(true)
 
-    expect(matchesSettingsSearch('Verhalten', [getAutomaticUpdatesSearchEntry()])).toBe(true)
-    expect(matchesSettingsSearch('aufschieben', [getUpdateDelaySearchEntry()])).toBe(true)
-    expect(matchesSettingsSearch('Lieferkette', [getUpdateDelaySearchEntry()])).toBe(true)
-    expect(matchesSettingsSearch('Alle aktualisieren', [getRemoteServerUpdatesSearchEntry()])).toBe(
-      true
-    )
-    expect(matchesSettingsSearch('Versionshinweise', [getCheckForUpdatesSearchEntry()])).toBe(true)
+    expect(matchesSettingsSearch('行为', [getAutomaticUpdatesSearchEntry()])).toBe(true)
+    expect(matchesSettingsSearch('推迟', [getUpdateDelaySearchEntry()])).toBe(true)
+    expect(matchesSettingsSearch('供应链', [getUpdateDelaySearchEntry()])).toBe(true)
+    expect(matchesSettingsSearch('全部更新', [getRemoteServerUpdatesSearchEntry()])).toBe(true)
+    expect(matchesSettingsSearch('发行说明', [getCheckForUpdatesSearchEntry()])).toBe(true)
 
-    expect(matchesSettingsSearch('Zwischenablage', getInputPaneSearchEntries())).toBe(true)
-    expect(matchesSettingsSearch('Proxy', getAdvancedNetworkSearchEntries())).toBe(true)
-    expect(matchesSettingsSearch('Dauer', [getAgentCacheTimerDurationSearchEntry()])).toBe(true)
-    expect(matchesSettingsSearch('Anmeldung', [getZcodeCliSetupSearchEntry()])).toBe(true)
+    expect(matchesSettingsSearch('嵌套', getGeneralPaneSearchEntries())).toBe(true)
+    expect(matchesSettingsSearch('非 Orca', getGeneralPaneSearchEntries())).toBe(true)
+    expect(matchesSettingsSearch('剪贴板', getInputPaneSearchEntries())).toBe(true)
+    expect(matchesSettingsSearch('代理', getAdvancedNetworkSearchEntries())).toBe(true)
+    expect(matchesSettingsSearch('持续时间', [getAgentCacheTimerDurationSearchEntry()])).toBe(true)
+    expect(matchesSettingsSearch('登录', [getZcodeCliSetupSearchEntry()])).toBe(true)
     expect(matchesSettingsSearch('zcode', [getZcodeCliSetupSearchEntry()])).toBe(true)
-  })
-
-  it('matches Japanese and Korean localized keywords while preserving English terms', async () => {
-    await setRendererUiLanguage('ja')
-
-    expect(matchesSettingsSearch('ネスト', getGeneralPaneSearchEntries())).toBe(true)
-    expect(matchesSettingsSearch('Orca 以外', getGeneralPaneSearchEntries())).toBe(true)
-    expect(matchesSettingsSearch('サプライチェーン', [getUpdateDelaySearchEntry()])).toBe(true)
-    expect(matchesSettingsSearch('延期', [getUpdateDelaySearchEntry()])).toBe(true)
-    expect(matchesSettingsSearch('すべて更新', [getRemoteServerUpdatesSearchEntry()])).toBe(true)
-    expect(matchesSettingsSearch('持続時間', [getAgentCacheTimerDurationSearchEntry()])).toBe(true)
+    expect(matchesSettingsSearch('API 密钥', [getZcodeCliSetupSearchEntry()])).toBe(true)
+    expect(matchesSettingsSearch('supply chain', [getUpdateDelaySearchEntry()])).toBe(true)
     expect(matchesSettingsSearch('floating workspace', getFloatingWorkspaceSearchEntries())).toBe(
       true
     )
@@ -91,14 +74,6 @@ describe('Remaining settings search keywords and gates across locales', () => {
     expect(
       matchesSettingsSearch('browser', getFloatingWorkspaceSearchEntries({ includeBrowser: true }))
     ).toBe(true)
-
-    await setRendererUiLanguage('ko')
-
-    expect(matchesSettingsSearch('공급망', [getUpdateDelaySearchEntry()])).toBe(true)
-    expect(matchesSettingsSearch('모두 업데이트', [getRemoteServerUpdatesSearchEntry()])).toBe(true)
-    expect(matchesSettingsSearch('기간', [getAgentCacheTimerDurationSearchEntry()])).toBe(true)
-    expect(matchesSettingsSearch('API 키', [getZcodeCliSetupSearchEntry()])).toBe(true)
-    expect(matchesSettingsSearch('supply chain', [getUpdateDelaySearchEntry()])).toBe(true)
   })
 
   it('forwards conditional gates through buildSettingsNavigationMetadata and section helpers', async () => {
@@ -114,26 +89,26 @@ describe('Remaining settings search keywords and gates across locales', () => {
         ...overrides
       }).find((section) => section.id === sectionId)?.searchEntries ?? []
 
-    await setRendererUiLanguage('de')
+    await setRendererUiLanguage('zh')
 
     // Automatic updates: desktop only
     expect(
-      matchesSettingsSearch('Verhalten', getSectionEntries('general', { isWebClient: false }))
+      matchesSettingsSearch('行为', getSectionEntries('general', { isWebClient: false }))
     ).toBe(true)
     expect(
-      matchesSettingsSearch('Verhalten', getSectionEntries('general', { isWebClient: true }))
+      matchesSettingsSearch('行为', getSectionEntries('general', { isWebClient: true }))
     ).toBe(false)
 
     // Update delay: gated by showUpdateDelay
     expect(
-      matchesSettingsSearch('Lieferkette', getSectionEntries('general', { showUpdateDelay: true }))
+      matchesSettingsSearch('供应链', getSectionEntries('general', { showUpdateDelay: true }))
     ).toBe(true)
     expect(
-      matchesSettingsSearch('Lieferkette', getSectionEntries('general', { showUpdateDelay: false }))
+      matchesSettingsSearch('供应链', getSectionEntries('general', { showUpdateDelay: false }))
     ).toBe(false)
     expect(
       matchesSettingsSearch(
-        'Lieferkette',
+        '供应链',
         getGeneralUpdatesCardSearchEntries({ includeUpdateDelay: false })
       )
     ).toBe(false)
@@ -141,30 +116,30 @@ describe('Remaining settings search keywords and gates across locales', () => {
     // Remote server updates: gated by showRemoteServerUpdates
     expect(
       matchesSettingsSearch(
-        'Alle aktualisieren',
+        '全部更新',
         getSectionEntries('general', { showRemoteServerUpdates: true })
       )
     ).toBe(true)
     expect(
       matchesSettingsSearch(
-        'Alle aktualisieren',
+        '全部更新',
         getSectionEntries('general', { showRemoteServerUpdates: false })
       )
     ).toBe(false)
 
     // Agent cache timer duration: gated by promptCacheTimerEnabled
     expect(
-      matchesSettingsSearch('Dauer', getSectionEntries('agents', { promptCacheTimerEnabled: true }))
+      matchesSettingsSearch('持续时间', getSectionEntries('agents', { promptCacheTimerEnabled: true }))
     ).toBe(true)
     expect(
       matchesSettingsSearch(
-        'Dauer',
+        '持续时间',
         getSectionEntries('agents', { promptCacheTimerEnabled: false })
       )
     ).toBe(false)
     expect(
       matchesSettingsSearch(
-        'Dauer',
+        '持续时间',
         getAgentsPaneSearchEntries({ includeAgentCacheTimerDuration: false })
       )
     ).toBe(false)
@@ -172,19 +147,19 @@ describe('Remaining settings search keywords and gates across locales', () => {
     // ZCode CLI setup: gated by showZcodeCliSetup (defaults to !isWebClient)
     expect(
       matchesSettingsSearch(
-        'GLM mit ZCode verwenden',
+        '通过 ZCode 使用 GLM',
         getSectionEntries('accounts', { isWebClient: false })
       )
     ).toBe(true)
     expect(
       matchesSettingsSearch(
-        'GLM mit ZCode verwenden',
+        '通过 ZCode 使用 GLM',
         getSectionEntries('accounts', { isWebClient: true })
       )
     ).toBe(false)
     expect(
       matchesSettingsSearch(
-        'GLM mit ZCode verwenden',
+        '通过 ZCode 使用 GLM',
         getSectionEntries('accounts', { isWebClient: false, showZcodeCliSetup: false })
       )
     ).toBe(false)
@@ -331,7 +306,7 @@ describe('Remaining settings search keywords and gates across locales', () => {
     ).toBe(false)
 
     // End-to-end Accounts section search honors the resolved visibility flag.
-    await setRendererUiLanguage('de')
+    await setRendererUiLanguage('zh')
     const wslAccountsEntries =
       buildSettingsNavigationMetadata({
         isMac: false,
@@ -345,7 +320,7 @@ describe('Remaining settings search keywords and gates across locales', () => {
           runtimeEnvironments
         })
       }).find((section) => section.id === 'accounts')?.searchEntries ?? []
-    expect(matchesSettingsSearch('GLM mit ZCode verwenden', wslAccountsEntries)).toBe(true)
+    expect(matchesSettingsSearch('通过 ZCode 使用 GLM', wslAccountsEntries)).toBe(true)
 
     const defaultRemoteAccountsEntries =
       buildSettingsNavigationMetadata({
@@ -359,7 +334,7 @@ describe('Remaining settings search keywords and gates across locales', () => {
           runtimeEnvironments
         })
       }).find((section) => section.id === 'accounts')?.searchEntries ?? []
-    expect(matchesSettingsSearch('GLM mit ZCode verwenden', defaultRemoteAccountsEntries)).toBe(
+    expect(matchesSettingsSearch('通过 ZCode 使用 GLM', defaultRemoteAccountsEntries)).toBe(
       false
     )
   })

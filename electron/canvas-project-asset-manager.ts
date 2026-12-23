@@ -137,16 +137,16 @@ export class CanvasProjectAssetManager {
    */
   forNewWorkspace(workspaceDirectory: string): CanvasProjectAssetContext {
     if (typeof workspaceDirectory !== 'string' || !path.isAbsolute(workspaceDirectory)) throw new Error('画布项目工作文件夹无效')
-    return this.forWorkspace(workspaceDirectory)
+    return this.forWorkspace(workspaceDirectory, { ensureDirectory: true })
   }
 
-  private forWorkspace(workspaceDirectory: string): CanvasProjectAssetContext {
+  private forWorkspace(workspaceDirectory: string, options?: { ensureDirectory?: boolean }): CanvasProjectAssetContext {
     const outputRoot = this.realmId === 'api-account'
       ? path.join(workspaceDirectory, 'assets', 'realms', 'api-account')
       : path.join(workspaceDirectory, 'assets')
     const context = this.createContext(outputRoot)
     this.contextRoots.set(context, outputRoot)
-    context.images.ensureOutputDirectory()
+    if (options?.ensureDirectory) context.images.ensureOutputDirectory()
     return context
   }
 

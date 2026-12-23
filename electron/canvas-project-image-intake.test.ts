@@ -190,47 +190,25 @@ describe('createCanvasProjectImageIntake', () => {
     expect(failure?.message).not.toContain(workspace)
   })
 
-  it('makes a new project in the default folder with the picture in its library', async () => {
+  it('2570-12 refuses to create a new legacy canvas project from newProjectName without touching projects or folders', async () => {
     const { projects, global, assets, defaultRoot, intake } = setup()
     const picture = await global.images.storeBase64(userId, png)
 
-    const result = await intake(userId, { assetId: picture.assetId, newProjectName: '一只橘猫坐在窗台上' })
-
-    expect(result).toMatchObject({ projectName: '一只橘猫坐在窗台上', created: true })
-    const listed = await projects.list(userId)
-    expect(listed.map((project) => [project.id, project.name, project.workspaceStatus])).toEqual([[result.projectId, '一只橘猫坐在窗台上', 'ready']])
-    // A new folder of its own under the default place, named after the project, like the canvas's own 「新建项目」.
-    expect(await projects.getWorkspaceDirectory(userId, result.projectId)).toBe(path.join(defaultRoot, '一只橘猫坐在窗台上'))
-    const inProject = await imagesOf((await assets.forProject(userId, result.projectId)).media)
-    expect(inProject.map((entry) => entry.source)).toEqual(['imported'])
-    // A second one with the same name gets its own folder; the first is not reused.
-    const second = await intake(userId, { assetId: picture.assetId, newProjectName: '一只橘猫坐在窗台上' })
-    expect(await projects.getWorkspaceDirectory(userId, second.projectId)).toBe(path.join(defaultRoot, '一只橘猫坐在窗台上 (2)'))
-  })
-
-  it('leaves no project, no picture and no folder behind when the new project cannot be registered', async () => {
-    const { projects, global, assets, defaultRoot } = setup()
-    const picture = await global.images.storeBase64(userId, png)
-    const full = { list: projects.list.bind(projects), create: vi.fn(async () => { throw new Error('画布项目最多 100 个（不含已归档），请先归档部分不再使用的项目') }) }
-    const intake = createCanvasProjectImageIntake({ projects: full, assets, defaultProjectsDirectory: () => defaultRoot })
-
-    await expect(intake(userId, { assetId: picture.assetId, newProjectName: '放不下的' })).rejects.toThrow('画布项目最多 100 个')
-
+    await expect(intake(userId, { assetId: picture.assetId, newProjectName: '一只橘猫坐在窗台上' })).rejects.toThrow(canvasProjectImageMessages.newProjectRetired)
     expect(await projects.list(userId)).toEqual([])
-    expect(filesUnder(defaultRoot)).toEqual([])
-    expect(fs.existsSync(path.join(defaultRoot, '放不下的'))).toBe(false)
-  })
+    expect(fs.existsSync(defaultRoot)).toBe(false)
 
-  it('reports a default folder that cannot be made without its path, and creates nothing', async () => {
-    const { projects, global, assets } = setup()
-    const picture = await global.images.storeBase64(userId, png)
-    // The place for new projects is a file, so no folder can be made in it.
+    // Even with a stubbed project-limit store or a file-blocked default folder, rejection happens first with no filesystem paths leaked.
+    const full = { list: projects.list.bind(projects), create: vi.fn(async () => { throw new Error('should not be reached') }) }
+    const fullIntake = createCanvasProjectImageIntake({ projects: full, assets, defaultProjectsDirectory: () => defaultRoot })
+    await expect(fullIntake(userId, { assetId: picture.assetId, newProjectName: '放不下的' })).rejects.toThrow(canvasProjectImageMessages.newProjectRetired)
+    expect(full.create).not.toHaveBeenCalled()
+
     const blocked = path.join(temporaryRoot('xingmang-intake-blocked-'), '星芒画布')
     fs.writeFileSync(blocked, '')
-    const intake = createCanvasProjectImageIntake({ projects, assets, defaultProjectsDirectory: () => blocked })
-
-    const failure = await intake(userId, { assetId: picture.assetId, newProjectName: '建不出来的' }).then(() => null, (error: Error) => error)
-    expect(failure?.message).toMatch(/^无法在「星芒画布」文件夹中新建项目（.+），图片未添加。请在画布中新建项目后重试。$/)
+    const blockedIntake = createCanvasProjectImageIntake({ projects, assets, defaultProjectsDirectory: () => blocked })
+    const failure = await blockedIntake(userId, { assetId: picture.assetId, newProjectName: '建不出来的' }).then(() => null, (error: Error) => error)
+    expect(failure?.message).toBe(canvasProjectImageMessages.newProjectRetired)
     expect(failure?.message).not.toContain(blocked)
     expect(await projects.list(userId)).toEqual([])
   })

@@ -18,6 +18,7 @@ import {
   mediaHoverTitle,
   requestedClipDurationSeconds,
   mediaResultNodeDimensions,
+  stripCatalogFilledDuration,
   videoAspectRatioForSize,
 } from './media-assets'
 
@@ -140,6 +141,8 @@ describe('canvas media asset projection', () => {
     )
     expect(filled[0].data.result?.durationSeconds).toBe(5.2)
     expect(filled[1].data.result?.durationSeconds).toBe(8)
+    expect(stripCatalogFilledDuration(filled[0].data.result)?.durationSeconds).toBeUndefined()
+    expect(stripCatalogFilledDuration(filled[1].data.result)?.durationSeconds).toBe(8)
   })
 
   it('joins only the hover lines that exist', () => {

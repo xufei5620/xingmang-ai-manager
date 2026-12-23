@@ -39,9 +39,9 @@
 - **固定版本 / Commit SHA**：`v1.4.316` @ `2c4d6387ff75d332e5c5189f6b1e575cd877dfef`
 - **许可证**：MIT License（完整保留 `vendor/orca/LICENSE`，与根仓库专有 `LICENSE` 物理分立；已清除 LGPL-3.0 包 `heic-to@1.6.7` 及 `resources/licenses/heic-to/`）
 - **独立工具链**：Node 24 + `pnpm@12.18.0`（32 个受审 `patchedDependencies` 键值与 SHA-256 摘要零变更）
-- **方案 A 裁剪统计（实核结果）**：上游 `49,184` 个跟踪文件 → 纳入版本控制 **`43,353` 个上游文件** + **1 个 `XINGMANG-HOOK` 单测文件** = **`43,354` 个文件**（保留全部 `src/**` 内上游单测、4 个 `native/windows-*` 工作区、全部 32 项补丁与最小 `cloud/packages` 纯契约闭合集 `22` 个文件），剔除 **`5,831` 个上游文件**。
+- **方案 A 裁剪统计（实核结果）**：上游 `49,184` 个跟踪文件 → 纳入版本控制 **`43,350` 个上游文件** + **2 个 `XINGMANG-HOOK` 单测文件** = **`43,352` 个文件**（保留全部受支持桌面 `src/**` 上游单测、4 个 `native/windows-*` 工作区、全部 32 项补丁与最小 `cloud/packages` 纯契约闭合集 `22` 个文件；于 M0-12c 再行剔除 3 个仅面向已裁 `tests/` 目录的脚本/测试并拆出 1 个 IME 回归单测文件），累计剔除 **`5,834` 个上游文件**。
 
-### 2.1 方案 A 裁剪排除清单（5,831 个文件）
+### 2.1 方案 A 裁剪排除清单（5,834 个文件）
 
 - `mobile/`（4,534 文件）
 - `docs/`（297 文件）、`tests/`（403 文件）、`examples/`（43 文件）、`Casks/`（2 文件）
@@ -50,8 +50,9 @@
 - `resources/licenses/heic-to/`（3 文件，随 LGPL-3.0 `heic-to` 依赖移除同步清理）
 - `src/renderer/src/i18n/locales/` 中 9 个非 `zh/en` 语种文件（`de`/`es`/`fr`/`ja`/`ko`/`pt`/`ru`/`tr`/`zh-Hant`）
 - `cloud/` 除最小纯契约保活闭包外全部内容（剔除全部 `cloud/apps/`、`cloud-database/`、`postgres-schema/` 与 `cloud/` 测试，仅保留被 `src/` 与 `config/tsconfig.*.json` 引用的 22 个纯契约与测试夹具文件：`cloud/packages/connector-contract/src/{connect-login-seal,connect-messages,connector-endpoints,connector-limits,item-ask-messages,item-links,linear-issue-names,share-messages,slack-card-limits,slack-card-schema,slack-card,wake-messages,webhook-matcher,webhook-names,webhook-routes}.ts`、`cloud/packages/connector-contract/src/test-fixtures/*.json` 5 份、`cloud/packages/push-contract/src/push-host-proof-vector.json` 与 `cloud/packages/relay-contract/src/admission-budgets.ts`）
+- M0-12c 补剔 3 个仅验证已裁 `tests/` 的脚本/测试文件（`config/scripts/worktree-storage/reclaim-release-test-caches.mjs`、`reclaim-release-test-caches.test.mjs`、`config/scripts/workflow/source-routing/pr-e2e-source-routing.test.mjs`）
 
-> 注（`2616-2` 口径登记）：经实核，`vendor/orca` 测试选择器仍包含至少 6 个在运行时读取已裁文件的上游单测——按依赖对象区分两类：**仅服务已裁上游组件的检查**（① 已裁上游工作流：[`config/scripts/ci/main-push-lint/ci-main-push-changed-lint.test.mjs`](../vendor/orca/config/scripts/ci/main-push-lint/ci-main-push-changed-lint.test.mjs) 读取已裁 `.github/workflows/main-push-lint.yml`；② 已裁移动端 `mobile/` 与 9 个非 `zh/en` 语种：[`src/main/bots/bot-failure-codes.test.ts`](../vendor/orca/src/main/bots/bot-failure-codes.test.ts)、[`src/shared/bots/bot-app-lines.test.ts`](../vendor/orca/src/shared/bots/bot-app-lines.test.ts)、[`src/shared/bots/bot-template-text.test.ts`](../vendor/orca/src/shared/bots/bot-template-text.test.ts)、[`src/main/rate-limits/providers/rate-limit-provider-error-catalog.test.ts`](../vendor/orca/src/main/rate-limits/providers/rate-limit-provider-error-catalog.test.ts)、[`src/renderer/src/app-shell/updates/updater-message-copy.test.ts`](../vendor/orca/src/renderer/src/app-shell/updates/updater-message-copy.test.ts)、[`src/renderer/src/lib/text-generation/text-generation-host-failure-copy.test.ts`](../vendor/orca/src/renderer/src/lib/text-generation/text-generation-host-failure-copy.test.ts)、[`src/renderer/src/lib/host-copy/host-copy-text.test.ts`](../vendor/orca/src/renderer/src/lib/host-copy/host-copy-text.test.ts) 等读取 `de.json`/`zh-Hant.json` 或 `mobile/src/i18n/locales/en.json`，以及 [`src/main/ipc/agent-attachments/agent-session-attachment-upload-stream.test.ts`](../vendor/orca/src/main/ipc/agent-attachments/agent-session-attachment-upload-stream.test.ts) 内 L165–222 依赖已裁 `ja` 语种包的断言）与**仍须保留的桌面端核心断言**（对应组件同文件中的英文/简体中文及桌面业务行为断言，**严禁整组跳过桌面测试**）。其中涉及 `tsconfig.tc.web.json` 编译期的 3 组静态语种引用测试已在下方按测试夹具/正式简体中文资源修复；上述纯运行时读取已裁文件的遗留项待 **Nova 裁定最终收口阶段**后按方案统一清理/拆留，最终验收以干净检出 `vendor/orca` 执行 `pnpm run test` 无缺文件报错且退出 `0` 为准。
+> 注（`2616-2` 口径登记 — 已在 M0-12c 闭环）：M0-12b 遗留的已裁组件/非 `zh/en` 语种单测（如仅验证 `.github/workflows/main-push-lint.yml`、`tests/`、`mobile/src/i18n/locales/en.json` 或已裁 `zh-Hant`/`de`/`ja`/`ko`/`fr` 语种包的用例）已按下表（§2.3）全部拆删或迁移到随附简体中文 `zh.json` / 测试内联 `i18n` 资源包，桌面端测试整组零跳过；`.github/workflows/quality.yml` 已接入 `vendor-canvas-build` 与 8 分片干净检出 `vendor-orca-test`（Node 24 + `pnpm@12.18.0 run test --shard=...`）并纳入 `quality-gate` 强门禁。
 
 ### 2.2 `vendor/orca/` `XINGMANG-HOOK` 变更清单（M0-12b）
 
@@ -59,13 +60,13 @@
 | :--- | :--- | :---: | :---: | :--- |
 | `vendor/orca/package.json` | `@2c4d6387` | 修改（-1 行） | G | 仅移除 `"heic-to": "1.6.7"`（LGPL-3.0），`packageManager` 完整 `pnpm@12.18.0+<sha512>` 与其余依赖零变动 |
 | `vendor/orca/pnpm-lock.yaml` | `@2c4d6387` | 重生成（-8 行） | G | 在隔离环境调用 `npx pnpm@12.18.0 install --lockfile-only --ignore-scripts` 重生成；diff 仅删除 `heic-to@1.6.7` 三段记录，按第二份 YAML 文档 `packages` 键统计由 `1,349 → 1,348`（其余 `1,348` 个包及全部 32 项补丁零漂移） |
-| `vendor/orca/src/renderer/src/components/native-chat/attachments/intake/conversion/agent-image-convert.worker.ts` | `@2c4d6387` | 修改（+33/-22 行） | G | 移除 `heic-to/csp` 导入，保留 ISO-BMFF 完整性与 `DECODE_MAX_PIXELS` 校验，改用原生 `createImageBitmap`；因原生解码 `drawImage` 已完成单次 P3→sRGB 转换，同步移除原 `heic-to` 时代的 `displayP3` 二次 `putImageData` 分支，系统不支持时抛出 `Refused('heic-unsupported')` 并导出可测函数 |
+| `vendor/orca/src/renderer/src/components/native-chat/attachments/intake/conversion/agent-image-convert.worker.ts` | `@2c4d6387` | 修改（+51/-30 行） | G | 移除 `heic-to/csp` 导入，保留 ISO-BMFF 完整性与 `DECODE_MAX_PIXELS` 校验，改用原生 `createImageBitmap`；因原生解码 `drawImage` 已完成单次 P3→sRGB 转换，同步移除原 `heic-to` 时代的 `displayP3` 二次 `putImageData` 分支，系统不支持时抛出 `Refused('heic-unsupported')` 并导出可测函数 |
 | `vendor/orca/src/renderer/src/components/native-chat/attachments/intake/conversion/agent-image-convert.worker.test.ts` | 新增 | 新增 | G | 按 `01 §4` 与 `2562-2..5` 补齐有效 HEIC/HEIF、Display P3 单次转色、截断/超限拒止、无解码器 `heic-unsupported`、普通 PNG 透传、放弃草稿止损清理（`2562-5`）与双失败提示合并（`2562-4`）测试 |
 | `vendor/orca/src/renderer/src/i18n/locales/en.json`、`zh.json` | `@2c4d6387` | 修改（各 +1 行） | G | 补全 `components.native-chat.composer.imageConversionHeicUnsupported` 中英文提示词条（不回退原始 HEIC 上传） |
 | `vendor/orca/src/renderer/src/components/settings/source-control/source-control-settings-search.test.tsx` | `@2c4d6387` | 修改 | G | 移除已裁 `zh-Hant.json` 导入，改用正式 `zh.json` 覆盖中英文搜索行为 |
 | `vendor/orca/src/renderer/src/components/status-bar/usage/format-compact-extra-usage.test.ts`、`usage-countdown-localization.test.tsx` | `@2c4d6387` | 修改 | G | 移除 7 处已裁 `de`/`es`/`fr`/`pt`/`ru` 静态导入，改用测试内嵌最小复数/倒计时夹具保留原全部断言（不将非 `zh/en` 语种带回产品） |
 | `vendor/orca/src/renderer/src/components/native-chat/attachments/intake/native-chat-image-conversion.ts` | `@2c4d6387` | 修改 | G | `2562-3`：跳过全部本地失败 HEIC/HEIF（含超时/读取异常/Worker 崩溃）绝不回退原件；`2562-5`：转换/写盘前及 `attach` 前拦截已放弃草稿，清理全部未跳出占位并回收 `temp` 复制件；`2562-4`：保留转换失败提示与附加失败提示合并展示（含异步微任务提示），清提示 `null` 时保留转换失败提示并向 `attach` 暴露 `hasFailureNotice` |
-| `vendor/orca/src/renderer/src/components/native-chat/attachments/intake/native-chat-session-attachment-drop.ts` | `@2c4d6387` | 修改 | G | `2562-5`：在 `upload` 前、`prepare` 前后、逐文件回调及远端批上传中绑定 `requestId` 订阅草稿关闭/禁用事件，放弃草稿后触发 `abortNativeChatSessionAttachmentUpload(requestId)` 中断主进程排队且清零占位；`2562-4`：先统计成功/失败再分发，向后续插入传递 `preserveNotice`，无失败且未过期时剥除 `preserveNotice`/`canClearNotice` 以免污染调用参数 |
+| `vendor/orca/src/renderer/src/components/native-chat/attachments/intake/native-chat-session-attachment-drop.ts` | `@2c4d6387` | 修改 | G | `2562-5`：在 `upload` 前、`prepare` 前后、逐文件回调及远端批上传中绑定 `requestId` 订阅草稿关闭/禁用事件，放弃草稿后触发 `abortNativeChatSessionAttachmentUpload(requestId)` 中断主进程排队且清零占位；`2562-4`：先统计成功/失败再分发，向后续插入传递 `preserveNotice`，无失败且未过期时经 `stripPreserveNotice` 剥除 `preserveNotice` 并保留 `canClearNotice` 以免破坏前置提示保护回调 |
 | `vendor/orca/src/renderer/src/components/native-chat/attachments/intake/native-chat-local-attachment-drop.ts` | `@2c4d6387` | 修改 | G | `2562-4`/`2562-5`：向 Bot 评论/群组并行分流传递 `draftScopeKey`、`onAbandon` 与 `branchFailed` 协同回调，防止先失败分支被后到的成功图片插入或局部失败分支的 `setNotice(null)` 覆盖；仅在 `!draftScopeKey && unreadable.length > 0` 时保留普通错误提示，使 `draftScopeKey` 下的 inline 拒绝列表清理旧批提示 |
 | `vendor/orca/src/renderer/src/components/native-chat/attachments/intake/use-native-chat-resolved-path-attachments.ts` | `@2c4d6387` | 修改（+3/-1 行） | G | `2562-4`：在 `applyResolvedPaths` 清空提示前实时调用 `shouldKeepResolvedBatchNotice(current)`，同时在异步完成乱序、IME 组字结束 `flushPendingAttachments()` 及旧批结算晚于新批报错时保护错误提示不被误清 |
 | `vendor/orca/src/renderer/src/components/native-chat/attachments/uploads/native-chat-resolved-path-ownership.ts` | `@2c4d6387` | 修改（+86/-1 行） | G | 为 `NativeChatAttachmentFocusOptions` 增加可选 `preserveNotice` 与 `canClearNotice` 回调，新增 `beginNoticeBatch`（按递增批次序号防旧批覆盖/清空新批提示）、`shouldKeepResolvedBatchNotice`、`withPreserveNotice`、`stripPreserveNotice` 与 `addAbandonListener` 辅助函数 |
@@ -79,4 +80,46 @@
 | `vendor/orca/src/renderer/src/i18n/supported-languages.ts` | `@2c4d6387` | 修改（+2/-22 行） | G | `UI_LANGUAGE_CHOICES` 仅保留 `system`、`en`、`zh` 三项（对齐 `M0-07` N-09） |
 | `vendor/orca/.gitignore` | `@2c4d6387` | 修改（+4/-0 行） | G | 补齐 `!src/types/undici-agent-subpath.d.ts` 与 `!src/main/runtime/rpc/methods/orchestration/worker/release/` 两条例外以保留上游已跟踪源码；同步将根 `.gitignore` 的 `artifacts/`、`output/` 锚定为 `/artifacts/`、`/output/`，防止误忽略 `vendor/orca/src/**` |
 
-> 后续工作入口（`xm-workbench.ts` / `dist-orca/` 导出、`electron/adapters/orca.ts` 实装连接及 `M0-07` 全量去品牌）按拆分规划在 `M0-12c` 及后续 PR 落地。
+### 2.3 `vendor/orca/` 变更清单（M0-12c：CI 闭环与 `2562-4` / `2616-2` 收口）
+
+| 路径 | 基线状态 | 变更行数（相对 `#2616`） | 负责人 | 说明 |
+| :--- | :--- | :---: | :---: | :--- |
+| `vendor/orca/src/renderer/src/components/native-chat/attachments/uploads/native-chat-resolved-path-ownership.ts` | `#2616` | 修改（+2/-2 行） | G | `2562-4`：`stripPreserveNotice` 仅剥除 `preserveNotice`，保留 `canClearNotice` |
+| `vendor/orca/src/renderer/src/components/native-chat/attachments/intake/use-native-chat-external-attachments.test.tsx` | `#2616` | 修改（+8/-1 行） | G | `2562-4`：断言保留 `canClearNotice`，修复 Test #3 后台 staging 未等待完导致 `2562-5` mock 状态污染的竞态 |
+| `vendor/orca/src/renderer/src/components/native-chat/attachments/intake/use-native-chat-external-attachments-ime.test.tsx` | 新增 | 新增（+208/-0 行） | G | `2562-4`：独立的 4 场景 IME 组字结算前拒止/超限提示保护与纯成功清零回归测试（满足 `oxlint` 800 行上限） |
+| `vendor/orca/config/scripts/worktree-storage/reclaim-release-test-caches.mjs` | `@2c4d6387` | 删除（-427 行） | G | `2616-2`：删除导入已裁 `tests/e2e/.../release-checkout-publication.ts` 的清理脚本 |
+| `vendor/orca/config/scripts/worktree-storage/reclaim-release-test-caches.test.mjs` | `@2c4d6387` | 删除（-166 行） | G | `2616-2`：随对应脚本同步删除 |
+| `vendor/orca/config/scripts/workflow/source-routing/pr-e2e-source-routing.test.mjs` | `@2c4d6387` | 删除（-182 行） | G | `2616-2`：仅校验已裁 `tests/e2e/` 路径路由的上游测试 |
+| `vendor/orca/config/scripts/worktree-storage/reclaim-worktree-space.mjs` | `@2c4d6387` | 修改（+4/-12 行） | G | `2616-2`：移除对 `reclaim-release-test-caches.mjs` 的调度，保持外层参数签名兼容并用 `_` 前缀消除未使用变量告警 |
+| `vendor/orca/config/scripts/ci/main-push-lint/ci-main-push-changed-lint.test.mjs` | `@2c4d6387` | 修改（+0/-31 行） | G | `2616-2`：移除末尾 2 条读取已裁 `.github/workflows/main-push-lint.yml` 的用例与无用 `readFileSync` 导入，保留全部 9 条逻辑校验 |
+| `vendor/orca/src/main/bots/bot-failure-codes.test.ts` | `@2c4d6387` | 修改（+1/-4 行） | G | `2616-2`：移除已裁 `mobile/src/i18n/locales/en.json` 循环项，保留桌面英文词条校验 |
+| `vendor/orca/src/shared/bots/bot-template-text.test.ts` | `@2c4d6387` | 修改（+1/-1 行） | G | `2616-2`：移除已裁 `mobile/src/i18n/locales/en.json` 参数化项 |
+| `vendor/orca/src/main/native-chat/agent-session-wire/observations/structured-agent-session-usage-limit-switch.test.ts` | `@2c4d6387` | 修改（+1/-1 行） | G | `2616-2`：从非渲染层目录扫描清单移除已裁 `'mobile'` 目录，保留全部桌面非渲染目录守卫断言 |
+| `vendor/orca/src/shared/bots/bot-app-lines.test.ts` | `@2c4d6387` | 修改（+9/-12 行） | G | `2616-2`：移除 `mobile/.../en.json`，将 `de.json` 断言迁至正式 `zh.json` |
+| `vendor/orca/src/renderer/src/lib/host-copy/host-copy-text.test.ts` | `@2c4d6387` | 修改（+1/-16 行） | G | `2616-2`：移除 `mobile/.../en.json` 断言与对应无用导入，保留桌面与其余本地化用例 |
+| `vendor/orca/src/main/rate-limits/providers/rate-limit-provider-error-catalog.test.ts` | `@2c4d6387` | 修改（+16/-16 行） | G | `2616-2`：移除 `mobile` 目录循环项并将 `zh-Hant.json` 迁至 `zh.json` |
+| `vendor/orca/src/renderer/src/app-shell/updates/updater-message-copy.test.ts` | `@2c4d6387` | 修改（+6/-6 行） | G | `2616-2`：`zh-Hant.json` 迁至 `zh.json` |
+| `vendor/orca/src/renderer/src/lib/text-generation/text-generation-host-failure-copy.test.ts` | `@2c4d6387` | 修改（+8/-8 行） | G | `2616-2`：`zh-Hant.json` 迁至 `zh.json` 并按实际简体中文译文校验 |
+| `vendor/orca/src/main/cli/command-paths/windows-user-path-registry.test.ts` | `@2c4d6387` | 修改（+5/-5 行） | G | `2616-2`：`setMainUiLanguage('zh-Hant')` 切到 `'zh'` |
+| `vendor/orca/src/main/ipc/agent-attachments/agent-session-attachment-upload-stream.test.ts` | `#2616` | 修改（+9/-11 行） | G | `2616-2`：将 `ja` 本地化报错用例切到随附 `zh` 资源包 |
+| `vendor/orca/src/renderer/src/components/standalone-terminal/open-standalone-terminal.test.ts` | `@2c4d6387` | 修改（+5/-5 行） | G | `2616-2`：`zh-Hant` 切到 `zh` |
+| `vendor/orca/src/renderer/src/lib/cli/cli-user-facing-detail.test.ts` | `@2c4d6387` | 修改（+6/-6 行） | G | `2616-2`：`zh-Hant` 切到 `zh` |
+| `vendor/orca/src/renderer/src/lib/host-copy/host-copy-fixed-sentences.test.ts` | `@2c4d6387` | 修改（+6/-6 行） | G | `2616-2`：`zh-Hant` 切到 `zh` |
+| `vendor/orca/src/renderer/src/lib/host-copy/host-copy-git-codes.test.ts` | `@2c4d6387` | 修改（+10/-10 行） | G | `2616-2`：`zh-Hant` 切到 `zh` |
+| `vendor/orca/src/renderer/src/components/automations/runs/automation-run-agent-codes.test.ts` | `@2c4d6387` | 修改（+17/-17 行） | G | `2616-2`：`zh-Hant` 切到 `zh` |
+| `vendor/orca/src/renderer/src/components/automations/runs/automation-run-error-copy.test.ts` | `@2c4d6387` | 修改（+7/-7 行） | G | `2616-2`：`zh-Hant` 切到 `zh` |
+| `vendor/orca/src/renderer/src/components/github-item-dialog/load-item-details/use-github-work-item-details-pending.test.tsx` | `@2c4d6387` | 修改（+3/-3 行） | G | `2616-2`：`zh-Hant` 切到 `zh` |
+| `vendor/orca/src/renderer/src/components/settings/voice/VoiceSpeechModelRow.test.tsx` | `@2c4d6387` | 修改（+3/-3 行） | G | `2616-2`：`zh-Hant` 切到 `zh` |
+| `vendor/orca/src/renderer/src/components/terminal-pane/errors/ssh-reconnect-error-code.test.tsx` | `@2c4d6387` | 修改（+9/-9 行） | G | `2616-2`：`zh-Hant` 切到 `zh` |
+| `vendor/orca/src/renderer/src/components/native-chat/messages/diagnostics/NativeChatProviderDetails.host-copy.test.tsx` | `@2c4d6387` | 修改（+3/-3 行） | G | `2616-2`：`zh-Hant` 切到 `zh` |
+| `vendor/orca/src/renderer/src/components/settings/browser/passwords/browser-password-import-toast.test.ts` | `@2c4d6387` | 修改（+8/-8 行） | G | `2616-2`：`zh-Hant` 切到 `zh` |
+| `vendor/orca/src/renderer/src/components/settings/repository/mcp/mcp-inspection-error-copy.test.ts` | `@2c4d6387` | 修改（+11/-11 行） | G | `2616-2`：`zh-Hant` 切到 `zh` |
+| `vendor/orca/src/renderer/src/components/editor/combined-diff/browse-files/combined-diff-file-tree.locale.test.tsx` | `@2c4d6387` | 修改（+13/-13 行） | G | `2616-2`：将运行期 `fr` 语种切换校验迁至随附 `zh` 资源包，保留行稳定性与原位 `addResource` 刷新断言 |
+| `vendor/orca/src/renderer/src/components/settings/section-layout/SearchableSetting.search.test.tsx` | `@2c4d6387` | 修改（+155/-46 行） | G | `2616-2`：`zh-Hant` 切到 `zh` 随附包并补充 `byTargetSectionId` 独立命中与跨节同音词隔离测试条目（含同节无关对照防 `SettingsSection` 短路），保留 A→B→A 切换断言 |
+| `vendor/orca/src/renderer/src/components/cmd-j/palette-results.test.ts` | `@2c4d6387` | 修改（+26/-1 行） | G | `2616-2`：保留真实 `zh` 校验，并为 `ja`/`ko` 注入测试内联 `i18n` 资源包及 `finally` 清理，保持单字符首字匹配覆盖 |
+| `vendor/orca/src/renderer/src/components/settings/accounts/accounts-search.test.ts` | `@2c4d6387` | 修改（+12/-20 行） | G | `2616-2`：`de`/`ja` 迁至 `zh` 精确子关键词并保留全部英文与协议别名断言 |
+| `vendor/orca/src/renderer/src/components/settings/browser/browser-search.test.ts` | `@2c4d6387` | 修改（+13/-35 行） | G | `2616-2`：`de`/`ja`/`ko` 迁至 `zh` 精确关键词并保留流式、协议及平台快捷键断言 |
+| `vendor/orca/src/renderer/src/components/settings/editor/general-editor-search.test.ts` | `@2c4d6387` | 修改（+20/-54 行） | G | `2616-2`：`de`/`ja`/`ko` 迁至 `zh` 并保留图标主题门控与技术别名断言 |
+| `vendor/orca/src/renderer/src/components/settings/general/general-settings-search-keywords.test.ts` | `@2c4d6387` | 修改（+40/-65 行） | G | `2616-2`：`de`/`ja`/`ko` 迁至 `zh` 并保留全部设置条件门控与端到端导航搜索断言 |
+
+> 后续工作入口（`dist-orca/` 打包导出、`electron/adapters/orca.ts` 实装连接及 `M0-07` 全量去品牌）按拆分规划在后续 PR 落地。
