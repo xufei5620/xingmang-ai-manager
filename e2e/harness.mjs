@@ -91,7 +91,10 @@ export async function createFixtureServer(inlineConfig = {}) {
       resolve: { ...inlineConfig.resolve, dedupe: [...rendererSingleCopyPackages, ...(inlineConfig.resolve?.dedupe ?? [])] },
       // strictPort:true 是这件事的重点：钉住预约到的号，不许 Vite 再自己往上探，
       // 否则它又会从某个别人可能也在用的端口开始。
-      server: { host: '127.0.0.1', ...inlineConfig.server, port, strictPort: true },
+      // 2616-4: 夹具 server 只给测试页面供包、不跑 HMR；引入 vendor/orca（4.3 万文件）后
+      // 默认监听整棵根目录会让每条 withBrowserFixture 用例拖慢至 24–30s 并抬高事件循环延迟。
+      // 默认设 watch: null 且放在 ...inlineConfig.server 之前，保留调用方显式覆盖且不影响 dev HMR。
+      server: { host: '127.0.0.1', watch: null, ...inlineConfig.server, port, strictPort: true },
     })
     try {
       await server.listen()

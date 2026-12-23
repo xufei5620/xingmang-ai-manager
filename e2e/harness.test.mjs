@@ -5,7 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { pathToFileURL } from 'node:url'
-import { createBrowserFixture, projectRoot, withBrowserFixture } from './harness.mjs'
+import { createBrowserFixture, createFixtureServer, projectRoot, withBrowserFixture } from './harness.mjs'
 
 // U03（2026-10-28 审计）：浏览器起不来时，start 已经起好的
 // Vite server 没人关，监听句柄让 node --test 的子进程一直不退出。前几条用假的 server 和
@@ -161,4 +161,34 @@ test('a run whose browser cannot launch exits on its own instead of hanging on t
   assert.equal(outcome.hung, undefined, `the child process was still alive ${outcome.hung}\n${outcome.stdout}\n${outcome.stderr}`)
   assert.match(outcome.stdout, /fixture-start-failed/, outcome.stderr)
   assert.equal(outcome.code, 0, outcome.stderr)
+})
+
+test('createFixtureServer disables file watching by default while preserving explicit watch overrides', async (t) => {
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-harness-watch-'))
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }))
+  const baseConfig = {
+    root: scratch,
+    configFile: false,
+    cacheDir: path.join(scratch, 'vite-cache'),
+    logLevel: 'silent',
+    optimizeDeps: { noDiscovery: true },
+  }
+  const defaultFixture = await createFixtureServer(baseConfig)
+  try {
+    assert.equal(defaultFixture.server.config.server.watch, null)
+  } finally {
+    await defaultFixture.server.close()
+  }
+
+  const overrideWatch = { ignored: ['**/custom/**'] }
+  const overrideFixture = await createFixtureServer({
+    ...baseConfig,
+    server: { watch: overrideWatch },
+  })
+  try {
+    assert.notEqual(overrideFixture.server.config.server.watch, null)
+    assert.deepEqual(overrideFixture.server.config.server.watch.ignored, overrideWatch.ignored)
+  } finally {
+    await overrideFixture.server.close()
+  }
 })
