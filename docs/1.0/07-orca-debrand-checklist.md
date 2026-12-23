@@ -83,7 +83,7 @@
 
 ### 3.3 新无限画布（`vendor/infinite-canvas/`）专项清理清单（对齐 SPEC §6.1）
 
-> 说明：网页版应用 `apps/web` 已由 `M0-01` 禁止带入，本清单不再重复列出；以下 5 类条目全部面向已进入 `#2570` 仓库树且仍待 `M0-12` 清理的 `vendor/infinite-canvas/` 核心包、插件与构建产物 `dist-canvas/`（实核分支 `g/m0-12a-skeleton-gates-ic`）。
+> 说明：经核对 `#2570`（`g/m0-12a-skeleton-gates-ic` @ `2f64a1b2`）实际源码树，`vendor/infinite-canvas/apps/web/`（19 个文件，含统计脚本）与 `vendor/infinite-canvas/apps/desktop/`（4 个文件）虽未接入星芒构建入口，但源码仍留在树中，连同 `apps/proxy/`（3 个文件）均须一并清除；以下 **8 类条目（`IC-01` ~ `IC-08`）**全部面向已进入 `#2570` 仓库树且仍待 `M0-12` 清理的 `vendor/infinite-canvas/` 源码目录、包、插件与构建产物 `dist-canvas/`（含 `dist-xm-ui/`）。
 
 | 编号 | 清理类别 | 精确源码与资源路径 | 上游原行为 / 外连点 | 1.0 强制清理与替代方案 |
 | :---: | :--- | :--- | :--- | :--- |
@@ -92,6 +92,9 @@
 | **IC-03** | **远程插件市场与任意 URL 安装流** | `packages/shared/src/plugins.ts`（`DEFAULT_PLUGIN_REGISTRY`）<br>`packages/workbench/src/components/layout/plugin-market.tsx`<br>`packages/workbench/src/components/layout/config-plugins.tsx`<br>`packages/workbench/src/services/plugins/browser.ts`<br>`packages/server/src/plugins/manager.ts`<br>`packages/workbench/public/plugin-files-sw.js` | 默认从 `raw.githubusercontent.com/basketikun/infinite-canvas/plugins-dist-v1/index.json` 拉取插件目录，支持输入任意 `.tgz` URL 远端安装 | - [ ] **彻底移除**远程插件市场、`DEFAULT_PLUGIN_REGISTRY` 远端拉取及任意外部 URL 安装入口；所有可运行能力仅由星芒主进程经 `model-capabilities.json` 验签下发与本地内置原语承载 |
 | **IC-04** | **WebDAV 云同步** | `plugins/webdav-sync/`（含 `src/plugin.ts`、`src/transports/webdav.ts`、`plugin.json`、`GUIDE.md`）<br>`packages/workbench/src/components/plugins/sync-connection-settings.tsx` | 通过 WebDAV 协议向外部网盘上传/同步画布工程与媒体 | - [ ] **彻底删除** `plugins/webdav-sync/` 与同步连接配置界面；项目与媒体持久化唯一归属星芒主进程多租户本地目录（M0-04） |
 | **IC-05** | **S3 / 外部对象存储上传（含面板、类型与上传实现/调用方）** | `packages/shared/src/object-storage.ts`<br>`packages/model-runtime/src/object-storage.ts`（第 22–62 行实际上传客户端）<br>`packages/workbench/src/services/object-storage.ts`（第 5–9 行工作台调用方）<br>`packages/workbench/src/components/layout/config-object-storage.tsx`<br>`packages/workbench/src/components/layout/app-config-modal.tsx`（`ConfigObjectStorage` 页签） | 用户配置第三方 S3 Endpoint、AccessKey 与公开 URL 并发起 `PUT` 上传素材 | - [ ] **彻底删除**对象存储配置面板、共享类型、`model-runtime` 实际上传客户端与 `workbench` 调用方；本地媒体根目录选择与读写**直接遵循 `M0-04` §3 目录规则**（优先内置非 C 盘，仅系统盘时允许手选合规系统盘实目录；移动盘、越界与重解析点拒绝）及主进程双站直传通道 |
+| **IC-06** | **自带服务地址、密钥输入与本机代理（改用宿主模型菜单）** | `packages/workbench/src/components/layout/config-channels.tsx`、`channel-editor-panel.tsx`（渠道、服务地址与密钥输入）<br>`packages/workbench/src/stores/use-config-store.ts`（第 56 行起默认地址 `https://api.openai.com` 与本机保存的密钥字段、`LOCAL_PROXY_PACKAGE`/`DEFAULT_LOCAL_PROXY_URL`）<br>`packages/workbench/src/services/config-file.ts`（配置导入导出中的渠道和密钥）<br>`packages/workbench/src/components/layout/config-local-proxy.tsx`、`services/api/local-proxy.ts`、`services/network/browser.ts`、`apps/proxy/`（3 个文件，`@basketikun/canvas-proxy`、`127.0.0.1:23210`） | 允许用户在画布设置里自行填写服务地址/密钥并导入导出，或启动/配置本机 CORS 代理，与 `M0-05` §4.2「画布不接触密钥」及按星芒登录账号决定地址的设计直接冲突 | - [ ] 从画布界面（`app-config-modal.tsx` 设置页签）与 `dist-canvas/` 产物中**彻底去掉**渠道、服务地址、密钥输入与导出，删除 `https://api.openai.com` 默认值、本机保存的密钥字段及本机代理面板/代码/目录 `apps/proxy/`；画布统一使用宿主下发的模型菜单（由星芒主进程按当前登录站点代理出网） |
+| **IC-07** | **上游独立 Web 前端应用与埋点统计（`apps/web/`）** | `vendor/infinite-canvas/apps/web/` 全部 **19 个文件**（含 `src/lib/analytics.ts` 动态注入 Google Analytics 与百度统计脚本） | 留存上游浏览器网页端壳及百度/谷歌第三方统计脚本加载逻辑（`hm.baidu.com`、`www.googletagmanager.com`） | - [ ] **彻底删除** `vendor/infinite-canvas/apps/web/` 整目录（共 19 个文件），并将 `hm.baidu.com` 与 `www.googletagmanager.com` 纳入 §5.2 画布外源与产物黑名单 |
+| **IC-08** | **上游独立桌面壳（`apps/desktop/`）** | `vendor/infinite-canvas/apps/desktop/` 全部 **4 个文件**（`main.mjs`、`build.mjs`、`package.json`、`README.md`） | 留存上游独立 Electron 壳、`shell.openExternal` 无白名单直开及独立打包入口 | - [ ] **彻底删除** `vendor/infinite-canvas/apps/desktop/` 整目录，画布仅允许运行于星芒主进程托管的隔离 `WebContentsView` 宿主中 |
 
 ---
 
@@ -145,7 +148,7 @@
 
 | 扫描层级 | 扫描范围 | 运行阶段 |
 | :--- | :--- | :--- |
-| **层 1：源码与资源层** | `electron/`、`xingmang/`、`vendor/orca/src/`（排除 `*.test.*` 与明确批准的夹具）、`vendor/orca/resources/`、`vendor/infinite-canvas/README.md`、`vendor/infinite-canvas/packages/`、`vendor/infinite-canvas/plugins/`、`package.json`、`build/` | 本地 `npm test` 与 PR 代码门槛实时运行 |
+| **层 1：源码与资源层** | `electron/`、`xingmang/`、`vendor/orca/src/`（排除 `*.test.*` 与明确批准的夹具）、`vendor/orca/resources/`、`vendor/infinite-canvas/README.md`、`vendor/infinite-canvas/apps/`、`vendor/infinite-canvas/packages/`、`vendor/infinite-canvas/plugins/`、`package.json`、`build/` | 本地 `npm test` 与 PR 代码门槛实时运行 |
 | **层 2：编译与打包产物层** | `out/`、`dist/`、`dist-canvas/`（含 `vendor/infinite-canvas/dist-xm-ui/` 与 `app.asar` 内的 `dist-canvas/` 全部构建输出）、通过 `@electron/asar` 枚举读取 `app.asar` 全量脚本与 HTML/JSON、NSIS 元数据及 macOS `Info.plist` | CI 打包流水线运行（防止编译宏替换漏网或第三方依赖/新画布资源透出） |
 
 ### 5.2 阻断规则清单（4 组硬黑名单）
@@ -156,9 +159,9 @@
    - `huggingface.co`（语音/模型下载路径禁止）
    - `backend.composio.dev`、`dns.google`、`cdn.agentclientprotocol.com`、`antigravity-cli-auto-updater`
    - **外部图床 / Favicon / 外部视觉 CDN / 在线 Schema 黑名单（N-11、N-12）**：`www.google.com/s2/favicons`、`cdn.jsdelivr.net`、`unpkg.com`、`avatars.githubusercontent.com`、`schemastore.org`、`json.schemastore.org`、`www.schemastore.org`、`json-schema.org`、`www.json-schema.org`（注：仅白名单放行本地静态 JSON Schema 元数据 `$schema` 声明常量，严禁出现在网络请求、Catalog URL 或 CSP 允许源中）
-   - **新画布上游、提示词与插件外源黑名单（§3.3 `IC-02`/`IC-03`）**：`raw.githubusercontent.com/yukkcat/image-prompts`、`glidea.github.io/banana-prompt-quicker`、`github.com/davidwuw0811-boop/awesome-gpt-image2-prompts`、`github.com/freestylefly/awesome-gpt-image-2`、`github.com/ZeroLu/awesome-gpt-image`、`github.com/ImgEdify/Awesome-GPT4o-Image-Prompts`、`github.com/YouMind-OpenLab/awesome-gpt-image-2`、`github.com/YouMind-OpenLab/awesome-nano-banana-pro-prompts`、`raw.githubusercontent.com/basketikun/infinite-canvas`、`github.com/basketikun/infinite-canvas`、`docs.canvas.best`
+   - **新画布上游、提示词、插件与统计外源黑名单（§3.3 `IC-02`/`IC-03`/`IC-07`）**：`raw.githubusercontent.com/yukkcat/image-prompts`、`glidea.github.io/banana-prompt-quicker`、`github.com/davidwuw0811-boop/awesome-gpt-image2-prompts`、`github.com/freestylefly/awesome-gpt-image-2`、`github.com/ZeroLu/awesome-gpt-image`、`github.com/ImgEdify/Awesome-GPT4o-Image-Prompts`、`github.com/YouMind-OpenLab/awesome-gpt-image-2`、`github.com/YouMind-OpenLab/awesome-nano-banana-pro-prompts`、`raw.githubusercontent.com/basketikun/infinite-canvas`、`github.com/basketikun/infinite-canvas`、`docs.canvas.best`、`hm.baidu.com`、`www.googletagmanager.com`
    - **赞助商推广域名共享禁用基线（§3.3 `IC-01`）**：清理前先从固定上游基线 `2f64a1b2` 的 `packages/workbench/src/constant/channel-sponsors.ts:11-22` 确定性提取 24 条外链去掉推广参数后的全部 **18 个主机名**，作为源码层、`README.md`、`dist-canvas/`（`dist-xm-ui/`）产物扫测与 `M07-T04b` 5 分钟抓包的共同只读禁用基线，严禁在产物、文档推广段或网络请求中命中任意 1 个主机；
-   - **`dist-canvas/` 产物清零检查**：构建产物 `dist-canvas/`（含 `dist-xm-ui/`）中严禁存在上述 18 个赞助商主机、`sponsors/` 图标路径、`DEFAULT_PLUGIN_REGISTRY`、WebDAV 传输代码，以及 **S3 对象存储配置入口、`packages/model-runtime/src/object-storage` 上传实现（如 `SignedObjectStorage` / `PUT` 直传客户端）与 `packages/workbench/src/services/object-storage` 调用方代码**。
+   - **`dist-canvas/` 画布产物专属清零检查（`IC-01`~`IC-08`，仅作用域 `dist-canvas/` / `dist-xm-ui/`，Orca 部分不受以下画布专属自建渠道与本机代理串影响）**：构建产物 `dist-canvas/`（含 `dist-xm-ui/`）中严禁存在上述 18 个赞助商主机、`sponsors/` 图标路径、`DEFAULT_PLUGIN_REGISTRY`、WebDAV 传输代码、**S3 对象存储配置入口与实际导出函数名 `uploadPublicMedia` / `toPublicMediaUrl`（`packages/model-runtime/src/object-storage` 与 `packages/workbench/src/services/object-storage` `PUT` 直传代码）**、统计域名 **`hm.baidu.com` 与 `www.googletagmanager.com`**，以及画布自带服务地址与本机代理三条专属禁用串：**`api.openai.com`、`127.0.0.1:23210`、`@basketikun/canvas-proxy`**。
 2. **禁止协议与身份标识黑名单**：
    - `orca://`（仅允许特定安全自检用例明确声明的“拦截测试用例”）
    - `com.stablyai.orca`（涵盖 `.computer-use`、`.serve` 等子标识）
@@ -187,17 +190,17 @@
 2. [ ] 总开关 `profile-cloud-auth-config.ts` 返回 `{ configured: false }` 且 3 个独立 Origin（`connector.orca.dev` / `push.onorca.dev` / `share.onorca.dev`）及 N-01~N-10 全部完成断云与前置剥离（Computer Use 权限检测 & Git AI Commit 选择器提前迁出无丢失）。
 3. [ ] 身份锚点、非 Orca 本地路径、`com.xingmang.ai.manager.computer-use` 与 `xingmang://` 单协议统一完毕；`locale-brand-mistranslations.mjs` 不再反向改写品牌词。
 4. [ ] 未登录星芒账号前启动状态机验证：Orca daemon / MCP / 遥控进程数量为 `0`。
-5. [ ] 双层 `verify-brand-scrub.cjs` 及正反单测落地（含源码与 `dist-canvas/` 扫描、`N-11`/`N-12` 图床与 Schema 域名黑名单、IC-01..IC-05 清理检查）并在 CI 与本地打包阶段均 `0` 失败；登录后打开工作台与画布交互 5 分钟抓包请求黑名单域名为 `0`。
+5. [ ] 双层 `verify-brand-scrub.cjs` 及正反单测落地（含源码与 `dist-canvas/` 扫描、`N-11`/`N-12` 图床与 Schema 域名黑名单、`IC-01..IC-08` 清理检查，含仅面向画布产物的自带服务地址/密钥/本机代理与统计域名清零检查）并在 CI 与本地打包阶段均 `0` 失败；登录后打开工作台与画布交互 5 分钟抓包请求黑名单域名为 `0` 且画布设置无自建渠道/密钥/本机代理入口。
 
 ### 6.2 `verify-brand-scrub` 与去品牌正反验证矩阵（供 M0-10 直接吸收）
 
 | 用例 ID | 类型 | 测试构造 / 验证操作 | 预期结果 |
 | :--- | :---: | :--- | :--- |
 | `M07-T01` | 正例 | 对完整改造后的源码树、`dist-canvas/` 与打包 `app.asar` 运行 `node scripts/verify-brand-scrub.cjs` | **通过（退出码 0）**：MIT `LICENSE`/`THIRD-PARTY-NOTICES` 正常放行，无任何黑名单与画布被清模块命中 |
-| `M07-T02` | 反例 | ① 在 `vendor/orca/src/main/`、`dist-canvas/` 或 `app.asar` 临时注入 `share.onorca.dev`、`connector.orca.dev`、`www.schemastore.org`、`www.google.com/s2/favicons`、`docs.canvas.best`；② **无变量名残留反例**：在 `dist-canvas/` 单独留 1 个由 `channel-sponsors.ts` 提取的推广主机、单独留 1 个 7 提示词仓库主页网址（如 `github.com/ZeroLu/awesome-gpt-image`），或在 `vendor/infinite-canvas/README.md` 留推广链接；③ **仅删面板保留 S3 上传实现/调用反例**：删掉 `config-object-storage.tsx` 但保留 `model-runtime/src/object-storage` 或 `workbench/src/services/object-storage` | **上述各分支全部独立红灯阻断（退出码非 0）**，精确报错到文件路径与命中串，绝不依赖变量名是否保留 |
+| `M07-T02` | 反例 | ① 在 `vendor/orca/src/main/`、`dist-canvas/` 或 `app.asar` 临时注入 `share.onorca.dev`、`connector.orca.dev`、`www.schemastore.org`、`www.google.com/s2/favicons`、`docs.canvas.best`；② **无变量名残留反例**：在 `dist-canvas/` 单独留 1 个由 `channel-sponsors.ts` 提取的推广主机、单独留 1 个 7 提示词仓库主页网址（如 `github.com/ZeroLu/awesome-gpt-image`），或在 `vendor/infinite-canvas/README.md` 留推广链接；③ **仅删面板保留 S3 上传实现/调用反例**：删掉 `config-object-storage.tsx` 但保留 `uploadPublicMedia`（`model-runtime/src/object-storage`）或 `toPublicMediaUrl`（`workbench/src/services/object-storage`）；④ **画布产物专属与统计反例**：在 `dist-canvas/` 注入 `api.openai.com`、`127.0.0.1:23210`、`@basketikun/canvas-proxy`、`hm.baidu.com` 或 `www.googletagmanager.com`（另对照 `vendor/orca/` 不因画布专属 `api.openai.com` 检查误报） | **上述各反例分支全部独立红灯阻断（退出码非 0）**，精确报错到文件路径与命中串，绝不依赖变量名是否保留；且 `vendor/orca/` 正常通过不受画布专属三条自建地址规则误伤 |
 | `M07-T03` | 反例 | 在 `zh.json` / `en.json` 或 `index.html` 注入 `"Welcome to Orca"` 或 `orca://session` | **红灯阻断**，拦截 UI 品牌回流与旧协议残留 |
 | `M07-T04` | 正例 | 冷启动客户端停留在登录页 60 秒，抓取系统网络请求并检查进程树 | 0 次访问全部黑名单域名；`orcad` / MCP 子进程数量为 **`0`** |
-| `M07-T04b` | 正例 | **已登录态同时打开 Orca 工作台与无限画布面板，连续交互抓包 5 分钟**（覆盖设置、JSON 文件编辑器、画布四视图、提示词/资产、插件/连接器/分享相关入口） | **5 分钟内向全部黑名单域名（上游云、图床/Favicon/CDN、Schema、全部 7 个提示词源仓库、`docs.canvas.best`、及提取的 18 个赞助商推广主机）发起网络请求 `= 0`** |
+| `M07-T04b` | 正例 | **已登录态同时打开 Orca 工作台与无限画布面板，连续交互抓包 5 分钟**（覆盖设置页检查**确认无服务地址、密钥输入和本机代理入口，仅显示宿主下发模型菜单**、JSON 文件编辑器、画布四视图、提示词/资产、插件/连接器/分享相关入口） | 画布设置页**无自建服务地址、密钥与本机代理入口**；**5 分钟内向全部黑名单域名（上游云、图床/Favicon/CDN、Schema、全部 7 个提示词源仓库、`docs.canvas.best`、`hm.baidu.com`、`www.googletagmanager.com` 及提取的 18 个赞助商推广主机）发起网络请求 `= 0`** |
 | `M07-T05` | 正例 | 先删除 `feature-wall`，验证从设置/工作台触发 Computer Use 权限检测与 Git AI Commit 选择器 | 两项迁出功能 100% 正常工作，无缺失模块报错 |
 | `M07-T06` | 正例/反例 | 系统调起 `xingmang://pay?order=123` 与 `orca://pair?code=abc` | `xingmang://pay` 正常入信箱；`orca://pair` 不被星芒协议端注册接管且解析器拒发任何网络请求 |
 | `M07-T07` | 正例/反例 | 禁用 S3（IC-05）后，在**仅系统盘**测试机上按 `M0-04` §3 分别选择合规 C 盘实目录与越界/软链/重解析点目录保存画布素材 | 合规 C 盘实目录可正常选中并保存，`PUT` 外部 S3 请求 `= 0`；越界、移动盘与软链/重解析点目录仍拒绝 |
