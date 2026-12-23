@@ -1065,7 +1065,7 @@ describe('createAiVideoService', () => {
   })
 
   it('allows a confirmed post-takeover refusal to be retried but keeps an empty retry response unconfirmed across restart', async () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-video-refusal-'))
+    const root = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'xingmang-video-refusal-'))
     try {
       const tasks = new AiVideoTaskStore({ rootDirectory: root, strict: true })
       const fetchImpl = vi.fn(async () => new Response(null, { status: 429 }))
@@ -1074,7 +1074,8 @@ describe('createAiVideoService', () => {
       const requestId = 'shot-refused-then-unclear'
       const input = { requestId, expectedUserId: 7, group: 'grok', model: 'grok-imagine-video', prompt: '海浪', seconds: '5' }
 
-      await expect(service.generate(41, input)).rejects.toThrow()
+      await expect(service.generate(41, input)).rejects.toThrow('视频并发已满或资源正在冷却')
+      expect(fetchImpl).toHaveBeenCalledOnce()
       await expect(tasks.isNotSubmitted(7, requestId)).resolves.toBe(true)
       await expect(service.resumeRequest(41, 7, requestId)).resolves.toBeNull()
       await expect(service.generate(41, input)).rejects.toThrow(aiVideoUnconfirmedSubmissionMessage)
