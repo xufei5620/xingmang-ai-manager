@@ -1,0 +1,255 @@
+import type { UiAccountLease, UiResult, UiSiteId, UiUnsubscribe } from './common'
+
+export type BillingErrorCode =
+  | 'UNAUTHENTICATED'
+  | 'ACCOUNT_SWITCHED'
+  | 'INVALID_INPUT'
+  | 'UNSUPPORTED'
+  | 'PAYMENT_METHOD_UNAVAILABLE'
+  | 'PAYMENT_WINDOW_REJECTED'
+  | 'INVOICE_PORTAL_UNAVAILABLE'
+  | 'INSUFFICIENT_BALANCE'
+  | 'PLAN_NOT_FOUND'
+  | 'REDEMPTION_INVALID'
+  | 'AFFILIATE_TRANSFER_REJECTED'
+  | 'BACKEND_GUARD_BLOCKED'
+  | 'NETWORK_ERROR'
+  | 'SERVER_ERROR'
+
+export type SubscriptionBillingPreference =
+  | 'subscription_first'
+  | 'wallet_first'
+  | 'subscription_only'
+  | 'wallet_only'
+
+export type SubscriptionPaymentProvider = 'epay' | 'stripe' | 'creem' | 'waffo-pancake'
+
+export type TopupPaymentProvider = 'epay' | 'stripe' | 'creem' | 'waffo' | 'waffo-pancake'
+
+export interface BillingCapabilities {
+  readonly siteId: UiSiteId
+  readonly supportsTopup: boolean
+  readonly supportsRedemption: boolean
+  readonly supportsAffiliateTransfer: boolean
+  readonly affiliateTransferFullBalanceOnly: boolean
+  readonly supportsInvoicePortal: boolean
+  readonly supportsSubscriptions: boolean
+  readonly supportsSubscriptionPreference: boolean
+  readonly supportsSubscriptionOnlinePayment: boolean
+  readonly supportsSubscriptionBalancePurchase: boolean
+  readonly supportedSubscriptionProviders: readonly SubscriptionPaymentProvider[]
+}
+
+export interface BillingBalanceSnapshot {
+  readonly siteId: UiSiteId
+  readonly quota: number
+  readonly usedQuota: number
+  readonly quotaPerUnit: number
+  readonly quotaDisplayType: string
+  readonly usdExchangeRate: number
+  readonly displayAmount: number
+}
+
+export interface TopupPaymentMethod {
+  readonly type: string
+  readonly displayName: string
+  readonly provider: TopupPaymentProvider
+  readonly minTopup: number
+}
+
+export interface TopupInfo {
+  readonly onlineTopupEnabled: boolean
+  readonly stripeTopupEnabled: boolean
+  readonly creemTopupEnabled: boolean
+  readonly waffoPancakeTopupEnabled: boolean
+  readonly redemptionEnabled: boolean
+  readonly paymentComplianceConfirmed: boolean
+  readonly paymentComplianceTermsVersion: string | null
+  readonly paymentMethods: readonly TopupPaymentMethod[]
+  readonly minTopup: number
+  readonly amountOptions: readonly number[]
+  readonly discounts: Readonly<Record<string, number>>
+  readonly creditMultiplier?: number
+}
+
+export interface TopupQuoteInput {
+  readonly amount: number
+}
+
+export interface TopupQuoteResult {
+  readonly amount: number
+  /** 实付金额，保留服务端按折扣/手续费算出的最终付款数字。 */
+  readonly payableAmount: number
+}
+
+export interface TopupPaymentInput {
+  readonly amount: number
+  readonly paymentMethod: string
+}
+
+export interface TopupCheckoutOpenedResult {
+  readonly opened: true
+  readonly tradeNo: string | null
+}
+
+export type TopupOrderStatus = 'pending' | 'success' | 'failed' | 'expired' | 'unknown'
+
+export interface TopupOrder {
+  readonly id: number
+  readonly amount: number
+  readonly paidAmount: number
+  readonly tradeNo: string
+  readonly paymentMethod: string
+  readonly paymentProvider: string
+  readonly createdAt: string
+  readonly completedAt: string | null
+  readonly status: TopupOrderStatus
+}
+
+export interface TopupOrdersQuery {
+  readonly page?: number
+  readonly pageSize?: number
+  readonly keyword?: string
+}
+
+export interface TopupOrdersPage {
+  readonly page: number
+  readonly pageSize: number
+  readonly total: number
+  readonly orders: readonly TopupOrder[]
+}
+
+export interface TopupRedemptionResult {
+  readonly quotaAdded: number
+  readonly type?: 'balance' | 'subscription' | 'concurrency'
+}
+
+export interface TopupAffiliateTransferInput {
+  readonly quota: number
+}
+
+/** 按量充值域接口：与订阅购买严格分离，付款页面由主进程独立安全窗口承载。 */
+export interface TopupDomainService {
+  getTopupInfo(): Promise<UiResult<TopupInfo, BillingErrorCode>>
+  quoteTopupAmount(input: TopupQuoteInput): Promise<UiResult<TopupQuoteResult, BillingErrorCode>>
+  createTopupPayment(input: TopupPaymentInput): Promise<UiResult<TopupCheckoutOpenedResult, BillingErrorCode>>
+  closePaymentWindow(): Promise<UiResult<{ readonly closed: true }, BillingErrorCode>>
+  listTopupOrders(query?: TopupOrdersQuery): Promise<UiResult<TopupOrdersPage, BillingErrorCode>>
+  redeemTopupCode(input: { readonly code: string }): Promise<UiResult<TopupRedemptionResult, BillingErrorCode>>
+  transferAffiliateQuota(
+    input: TopupAffiliateTransferInput,
+  ): Promise<UiResult<{ readonly transferred: true }, BillingErrorCode>>
+  openInvoicePortal(): Promise<UiResult<{ readonly opened: true }, BillingErrorCode>>
+}
+
+export type SubscriptionStateKind = 'no-subscription' | 'unsubscribed' | 'subscribed'
+
+/** 套餐标题与等级名称完全沿用服务端返回字段，不自编等级名称；无套餐时列表返回空数组。 */
+export interface SubscriptionPlan {
+  readonly id: number
+  readonly title: string
+  readonly subtitle: string
+  readonly priceAmount: number
+  readonly currency: string
+  readonly durationUnit: 'year' | 'month' | 'day' | 'hour' | 'custom'
+  readonly durationValue: number
+  readonly customSeconds: number
+  readonly allowBalancePay: boolean
+  readonly allowWalletOverflow: boolean
+  readonly maxPurchasePerUser: number
+  readonly totalAmount: number | null
+  readonly upgradeGroup: string
+  readonly downgradeGroup: string
+  readonly quotaResetPeriod: 'never' | 'daily' | 'weekly' | 'monthly' | 'custom'
+  readonly quotaResetCustomSeconds: number
+  readonly supportedProviders: readonly SubscriptionPaymentProvider[]
+}
+
+export interface SubscriptionQuotaPeriod {
+  readonly period: 'daily' | 'weekly' | 'monthly'
+  readonly limit: number | null
+  readonly limitState: 'limited' | 'unlimited' | 'unknown'
+  readonly used: number | null
+  readonly windowStartedAt: string | null
+}
+
+export interface SubscriptionRecord {
+  readonly id: number
+  readonly planId: number
+  readonly planTitle: string
+  readonly status: string
+  readonly source: string
+  readonly remainingQuotaStatus: 'known' | 'unlimited' | 'unknown'
+  readonly remainingAmount: number | null
+  readonly amountTotal: number | null
+  readonly amountUsed: number | null
+  readonly quotaPeriods?: readonly SubscriptionQuotaPeriod[]
+  readonly groupName?: string
+  readonly startedAt: string
+  readonly endsAt: string
+  readonly nextResetAt: string | null
+}
+
+export interface SubscriptionSelfSnapshot {
+  /**
+   * 三态订阅归属状态：
+   * - no-subscription：当前账号下暂无可选订阅套餐；
+   * - unsubscribed：存在可选套餐但当前尚未购买；
+   * - subscribed：存在至少一条生效中的订阅记录。
+   */
+  readonly state: SubscriptionStateKind
+  readonly billingPreference: SubscriptionBillingPreference | null
+  readonly activeSubscriptions: readonly SubscriptionRecord[]
+  readonly allSubscriptions: readonly SubscriptionRecord[]
+}
+
+export interface SubscriptionPaymentInput {
+  readonly planId: number
+  readonly provider: SubscriptionPaymentProvider
+  readonly paymentMethod?: string
+}
+
+export interface SubscriptionCheckoutOpenedResult {
+  readonly opened: true
+  readonly tradeNo: string | null
+  readonly expiresAt: string | null
+}
+
+export interface SubscriptionBalancePurchaseResult {
+  readonly purchased: true
+}
+
+/** 购买订阅域接口：支持列表查询、扣费顺序切换（依账号能力）及在线/余额购订。 */
+export interface SubscriptionDomainService {
+  listPlans(): Promise<UiResult<readonly SubscriptionPlan[], BillingErrorCode>>
+  getSelf(): Promise<UiResult<SubscriptionSelfSnapshot, BillingErrorCode>>
+  updateBillingPreference(input: {
+    readonly preference: SubscriptionBillingPreference
+  }): Promise<UiResult<{ readonly billingPreference: SubscriptionBillingPreference }, BillingErrorCode>>
+  createSubscriptionPayment(
+    input: SubscriptionPaymentInput,
+  ): Promise<UiResult<SubscriptionCheckoutOpenedResult, BillingErrorCode>>
+  purchaseWithBalance(input: { readonly planId: number }): Promise<UiResult<SubscriptionBalancePurchaseResult, BillingErrorCode>>
+  closePaymentWindow(): Promise<UiResult<{ readonly closed: true }, BillingErrorCode>>
+}
+
+export interface PaymentWindowTerminalEvent {
+  readonly status: 'success' | 'expired' | 'failed' | 'closed' | 'unconfirmed'
+  readonly tradeNo: string | null
+  readonly confirming?: boolean
+}
+
+export type BillingDomainEvent =
+  | { readonly type: 'payment-window-terminal'; readonly event: PaymentWindowTerminalEvent }
+  | { readonly type: 'balance-changed'; readonly balance: BillingBalanceSnapshot }
+  | { readonly type: 'subscription-changed'; readonly subscription: SubscriptionSelfSnapshot }
+  | { readonly type: 'usage-changed'; readonly scope: string }
+  | { readonly type: 'account-scope-reset'; readonly lease: UiAccountLease | null }
+
+export interface BillingDomainService {
+  getCapabilities(): Promise<UiResult<BillingCapabilities, BillingErrorCode>>
+  getBalance(): Promise<UiResult<BillingBalanceSnapshot, BillingErrorCode>>
+  readonly topup: TopupDomainService
+  readonly subscription: SubscriptionDomainService
+  subscribe(listener: (event: BillingDomainEvent) => void): UiUnsubscribe
+}
