@@ -1,0 +1,94 @@
+{
+  "format": "xingmang-model-capabilities/v1",
+  "schemaVersion": 1,
+  "bundledFallback": true,
+  "catalogVersion": "2026.12.22.1",
+  "payload": {
+    "catalogVersion": "2026.12.22.1",
+    "models": [
+      {
+        "id": "xm-default-image-edit",
+        "displayName": "通用图像生成与参考编辑（兜底）",
+        "modality": "image",
+        "protocolFamily": "openai-image",
+        "sites": ["xm", "api"],
+        "minAppVersion": "1.0.0",
+        "costTier": "medium",
+        "limits": {
+          "maxPromptChars": 2000,
+          "maxInputImages": 4,
+          "maxResolution": "2K",
+          "allowedAspectRatios": ["1:1", "3:4", "4:3", "9:16", "16:9"],
+          "maxUploadBytes": 20971520
+        },
+        "features": {
+          "supportsReferenceOrder": true,
+          "supportsImageEdit": true,
+          "supportsFirstLastFrame": false,
+          "supportsAudioOutput": false,
+          "responseDelivery": "inline-bytes"
+        }
+      },
+      {
+        "id": "xm-default-video-async",
+        "displayName": "通用异步视频生成（兜底）",
+        "modality": "video",
+        "protocolFamily": "video-async",
+        "sites": ["xm", "api"],
+        "minAppVersion": "1.0.0",
+        "costTier": "high",
+        "limits": {
+          "maxPromptChars": 2000,
+          "maxInputImages": 2,
+          "allowedAspectRatios": ["16:9", "9:16", "1:1"],
+          "allowedDurationsSec": [5, 10],
+          "maxUploadBytes": 125829120
+        },
+        "features": {
+          "supportsReferenceOrder": false,
+          "supportsImageEdit": false,
+          "supportsFirstLastFrame": true,
+          "supportsAudioOutput": false,
+          "responseDelivery": "async-task",
+          "videoMode": "image-to-video"
+        }
+      },
+      {
+        "id": "xm-default-audio-speech",
+        "displayName": "通用语音合成（兜底）",
+        "modality": "audio",
+        "protocolFamily": "audio-speech",
+        "sites": ["xm", "api"],
+        "minAppVersion": "1.0.0",
+        "costTier": "low",
+        "limits": {
+          "maxPromptChars": 4000,
+          "maxUploadBytes": 1048576
+        },
+        "features": {
+          "supportsReferenceOrder": false,
+          "supportsImageEdit": false,
+          "supportsFirstLastFrame": false,
+          "supportsAudioOutput": true,
+          "responseDelivery": "inline-bytes"
+        }
+      }
+    ],
+    "logicalCapabilities": {
+      "xm.ecom.promo.v1": {
+        "modality": "image",
+        "preferredModelsBySite": {
+          "xm": ["xm-default-image-edit"],
+          "api": ["xm-default-image-edit"]
+        }
+      },
+      "xm.video.i2v.v1": {
+        "modality": "video",
+        "preferredModelsBySite": {
+          "xm": ["xm-default-video-async"],
+          "api": ["xm-default-video-async"]
+        }
+      }
+    }
+  }
+}

@@ -194,8 +194,8 @@ describe('convertVideoStudioProjectToCanvasWorkflow', () => {
   })
 })
 
-describe('createVideoStudioToCanvasOpener', () => {
-  it('saves a converted canvas project in the default folder, opens it, and never modifies original video-studio files', async () => {
+describe('createVideoStudioToCanvasOpener (M0 retired write boundary)', () => {
+  it('refuses creating or writing any legacy canvas project and leaves disk and store untouched across repeated calls', async () => {
     const projectsRoot = temporaryRoot('xingmang-mig-projects-')
     const defaultRoot = path.join(temporaryRoot('xingmang-mig-docs-'), '星芒画布')
     const legacyDir = temporaryRoot('xingmang-mig-legacy-')
@@ -211,45 +211,17 @@ describe('createVideoStudioToCanvasOpener', () => {
       openCanvasProject,
     })
 
-    const result = await opener(userId, {
-      projectKey: 'proj-1',
-      name: '咖啡馆清晨短片',
-      project: sampleV1Project(),
-    })
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      await expect(opener(userId, {
+        projectKey: 'proj-1',
+        name: '咖啡馆清晨短片',
+        project: sampleV1Project(),
+      })).rejects.toThrow(videoStudioMigrationMessages.retired)
+    }
 
-    expect(result).toMatchObject({
-      projectName: '咖啡馆清晨短片',
-      opened: true,
-      shotCount: 2,
-    })
-    expect(openCanvasProject).toHaveBeenCalledExactlyOnceWith(result.projectId)
-
-    // Saved canvas project reopens cleanly with intact sequences.
-    const opened = await projects.open(userId, result.projectId)
-    const parsed = parseCanvasProjectWorkflow(opened.content)
-    expect(parsed.workflow.activeSequenceId).toBe('seq-main')
-
-    // Original video-studio file is untouched byte-for-byte (4-layer rollback safety net).
-    expect(fs.readFileSync(legacyFile, 'utf8')).toBe(legacyPayload)
-  })
-
-  it('rolls back the created project and folder atomically if saving or opening fails', async () => {
-    const projectsRoot = temporaryRoot('xingmang-mig-rb-projects-')
-    const defaultRoot = path.join(temporaryRoot('xingmang-mig-rb-docs-'), '星芒画布')
-    const projects = new CanvasProjectStore(projectsRoot)
-    const opener = createVideoStudioToCanvasOpener({
-      projects,
-      defaultProjectsDirectory: () => defaultRoot,
-      openCanvasProject: vi.fn(async () => { throw new Error('窗口打开失败') }),
-    })
-
-    await expect(opener(userId, {
-      projectKey: 'proj-rb',
-      name: '失败回滚工程',
-      project: sampleV1Project(),
-    })).rejects.toThrow('窗口打开失败')
-
+    expect(openCanvasProject).not.toHaveBeenCalled()
     expect(await projects.list(userId)).toEqual([])
-    expect(fs.existsSync(path.join(defaultRoot, '失败回滚工程'))).toBe(false)
+    expect(fs.existsSync(defaultRoot)).toBe(false)
+    expect(fs.readFileSync(legacyFile, 'utf8')).toBe(legacyPayload)
   })
 })

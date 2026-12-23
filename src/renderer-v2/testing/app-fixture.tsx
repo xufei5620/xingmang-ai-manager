@@ -429,6 +429,10 @@ if (query.get('videoFilms') === 'pending') {
   const cat = fixtureFilms[0].project
   fixtureFilms[0] = { ...fixtureFilms[0], project: { ...cat, shots: cat.shots.map((shot, index) => index === 0 ? { ...shot, requestId: 'fixture-pending-clip' } : shot) } }
 }
+const linkedCanvasId = query.get('videoCanvasLink')
+if (linkedCanvasId) {
+  fixtureFilms[0] = { ...fixtureFilms[0], canvasProjectId: linkedCanvasId }
+}
 if (query.has('videoFilms')) videoProjectFiles.set(fixtureVideoScope, { index: null, projects: new Map(fixtureFilms.map((film) => { const file = serializeVideoStudioItem(film); return [file.key, file.content] })) })
 if (query.has('legacyVideoDrafts')) {
   // 照 0.2.24 的两格写：手头那一条没有时间，草稿箱里的带 savedAt。刷新页面时已经有了就不重写，同真机上「老版本留下的」。
@@ -1272,14 +1276,9 @@ const methods = {
     canvasProjects = [created, ...canvasProjects]
     return { projectId: created.id, projectName: created.name, created: true, assetId: input.assetId, mediaType: input.mediaType }
   },
-  // Phase 4 决策 5A：「在创作工坊中打开」把 video-studio 工程无损转存为画布项目，绝不删改原工程。
-  openVideoProjectInCanvas: async (input) => {
-    const created = { id: `fixture-canvas-video-${canvasProjects.length + 1}`, name: input.name, updatedAt: Date.now() }
-    canvasProjects = [created, ...canvasProjects]
-    const shotCount = input.project && typeof input.project === 'object' && 'shots' in input.project && Array.isArray((input.project as { shots?: unknown }).shots)
-      ? (input.project as { shots: unknown[] }).shots.length
-      : 0
-    return { projectId: created.id, projectName: created.name, opened: !query.has('canvasStay'), shotCount }
+  // M0-12a：断开向旧版画布迁移写入，保持原视频工程只读不新增旧/新画布副本。
+  openVideoProjectInCanvas: async () => {
+    throw new Error('星芒 1.0 已停止向旧版画布迁移写入，原视频工程保持只读未作任何改动。')
   },
   readVideoStudioProjects: async (scope) => {
     const stored = videoProjectFiles.get(scope)

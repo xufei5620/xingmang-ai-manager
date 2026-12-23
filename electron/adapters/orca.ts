@@ -1,0 +1,273 @@
+import fs from 'node:fs'
+import path from 'node:path'
+
+// 与 xingmang/core/workbench-contract.ts 保持同构与版本一致（受 tsconfig.electron.json rootDir=electron 约束，
+// 不能跨 rootDir 值导入 xingmang/；一致性由 scripts/verify-main-ownership.test.cjs 守卫）。
+export const ORCA_WORKBENCH_CONTRACT_VERSION = 1 as const
+
+export type OrcaAdapterSiteId = 'xm' | 'api'
+
+export interface OrcaAdapterLease {
+  readonly siteId: OrcaAdapterSiteId
+  readonly userId: number
+  readonly sessionRevision: number
+}
+
+export const orcaRemoteFeatureIds = [
+  'orca-workbench',
+  'canvas-runtime',
+  'computer-use',
+  'speech-local',
+  'remote-control',
+] as const
+
+export type OrcaRemoteFeatureId = (typeof orcaRemoteFeatureIds)[number]
+
+export interface OrcaWorkbenchMountContext {
+  readonly contractVersion: typeof ORCA_WORKBENCH_CONTRACT_VERSION
+  readonly lease: OrcaAdapterLease
+  readonly appVersion: string
+  readonly userDataPath: string
+  readonly isFeatureEnabled: (featureId: OrcaRemoteFeatureId) => boolean
+}
+
+export interface OrcaWorkbenchHandle {
+  readonly contractVersion: typeof ORCA_WORKBENCH_CONTRACT_VERSION
+  readonly lease: OrcaAdapterLease
+  dispose: () => Promise<void> | void
+}
+
+export interface OrcaWorkbenchBundleExports {
+  mount: (context: OrcaWorkbenchMountContext) => Promise<OrcaWorkbenchHandle> | OrcaWorkbenchHandle
+}
+
+export type OrcaWorkbenchMountOutcome =
+  | { status: 'ok'; handle: OrcaWorkbenchHandle; bundlePath: string; reused: boolean }
+  | { status: 'missing-bundle'; bundlePath: string; reason: string }
+  | { status: 'failed'; bundlePath: string; reason: string }
+
+export interface OrcaWorkbenchAdapterOptions {
+  readonly appRoot: string
+  readonly exists?: (targetPath: string) => boolean
+  readonly loadBundle?: (bundlePath: string) => OrcaWorkbenchBundleExports
+  readonly onRollback?: (lease: OrcaAdapterLease, reason: string) => Promise<void> | void
+}
+
+const ORCA_BUNDLE_RELATIVE_SEGMENTS = ['dist-orca', 'main', 'xm-workbench.js'] as const
+
+type PendingTail =
+  | { kind: 'mount', lease: OrcaAdapterLease, promise: Promise<OrcaWorkbenchMountOutcome> }
+  | { kind: 'dispose', promise: Promise<void> }
+
+function sameLease(a: OrcaAdapterLease, b: OrcaAdapterLease): boolean {
+  return a.siteId === b.siteId && a.userId === b.userId && a.sessionRevision === b.sessionRevision
+}
+
+function cloneLease(lease: OrcaAdapterLease): OrcaAdapterLease {
+  return {
+    siteId: lease.siteId,
+    userId: lease.userId,
+    sessionRevision: lease.sessionRevision,
+  }
+}
+
+function isLeaseShape(value: unknown): value is OrcaAdapterLease {
+  if (!value || typeof value !== 'object') return false
+  const record = value as Record<string, unknown>
+  return (
+    (record.siteId === 'xm' || record.siteId === 'api') &&
+    typeof record.userId === 'number' &&
+    Number.isFinite(record.userId) &&
+    typeof record.sessionRevision === 'number' &&
+    Number.isFinite(record.sessionRevision)
+  )
+}
+
+function formatLease(value: unknown): string {
+  if (!isLeaseShape(value)) return 'invalid'
+  return `${value.siteId}:${value.userId}#${value.sessionRevision}`
+}
+
+function defaultLoadBundle(bundlePath: string): OrcaWorkbenchBundleExports {
+  // 动态加载已构建的独立 CJS 工作台子包；禁止回落或直接导入 vendor/orca/src/main/index.ts。
+  return require(bundlePath) as OrcaWorkbenchBundleExports
+}
+
+/**
+ * 解析并锁定包内唯一允许的工作台子包入口路径（禁止外部路径与上游 index.ts 回退）。
+ */
+export function resolveOrcaWorkbenchBundlePath(appRoot: string): string {
+  const normalizedRoot = path.resolve(appRoot)
+  const expectedDir = path.resolve(normalizedRoot, 'dist-orca', 'main')
+  const candidate = path.resolve(normalizedRoot, ...ORCA_BUNDLE_RELATIVE_SEGMENTS)
+  if (path.dirname(candidate) !== expectedDir || path.basename(candidate) !== 'xm-workbench.js') {
+    throw new Error('非法的 Orca 工作台子包路径')
+  }
+  return candidate
+}
+
+/**
+ * 星芒宿主与 Orca 工作台 CJS 子包之间的唯一装配边界（M0-01 §3.2）：
+ * - 通过串行队列严格串行化租约切换与销毁，连续相同租约的尾部请求自动合并只初始化一次；
+ * - 子包缺失绝不回退到上游桌面启动器；
+ * - 发布句柄前核对 contractVersion 与返回租约三元组，失配立即销毁句柄并回滚；
+ * - 切号（租约变更）先逆序销毁旧实例再挂载；
+ * - dispose 与挂载队列串行且多次调用幂等安全。
+ */
+export function createOrcaWorkbenchAdapter(options: OrcaWorkbenchAdapterOptions) {
+  const bundlePath = resolveOrcaWorkbenchBundlePath(options.appRoot)
+  const exists = options.exists ?? ((targetPath: string) => fs.existsSync(targetPath))
+  const loadBundle = options.loadBundle ?? defaultLoadBundle
+
+  let activeHandle: OrcaWorkbenchHandle | null = null
+  let activeLease: OrcaAdapterLease | null = null
+  let pendingCleanupHandle: OrcaWorkbenchHandle | null = null
+  let queue: Promise<void> = Promise.resolve()
+  let pendingTail: PendingTail | null = null
+
+  async function disposeHandleWithRetention(target: OrcaWorkbenchHandle): Promise<void> {
+    pendingCleanupHandle = target
+    await Promise.resolve().then(() => target.dispose())
+    if (pendingCleanupHandle === target) {
+      pendingCleanupHandle = null
+    }
+  }
+
+  async function disposeRejectedHandle(target: OrcaWorkbenchHandle, mismatchReason: string): Promise<never> {
+    try {
+      await disposeHandleWithRetention(target)
+    } catch (cleanupError) {
+      const cleanupReason = cleanupError instanceof Error ? cleanupError.message : String(cleanupError)
+      throw new Error(`${mismatchReason}（回收失败：${cleanupReason}）`)
+    }
+    throw new Error(mismatchReason)
+  }
+
+  async function disposeActive(): Promise<void> {
+    const target = pendingCleanupHandle ?? activeHandle
+    activeHandle = null
+    activeLease = null
+    if (!target) return
+    await disposeHandleWithRetention(target)
+  }
+
+  async function executeMount(
+    requestedLease: OrcaAdapterLease,
+    contextInput: Omit<OrcaWorkbenchMountContext, 'contractVersion' | 'lease'>,
+  ): Promise<OrcaWorkbenchMountOutcome> {
+    try {
+      if (pendingCleanupHandle) {
+        await disposeActive()
+      }
+
+      if (activeHandle && activeLease && sameLease(activeLease, requestedLease)) {
+        return { status: 'ok', handle: activeHandle, bundlePath, reused: true }
+      }
+
+      if (activeHandle) {
+        await disposeActive()
+      }
+
+      if (!exists(bundlePath)) {
+        return {
+          status: 'missing-bundle',
+          bundlePath,
+          reason: '未找到 dist-orca/main/xm-workbench.js，工作台子包尚未构建（安全停留在宿主可恢复界面）',
+        }
+      }
+
+      const mountContext: OrcaWorkbenchMountContext = {
+        contractVersion: ORCA_WORKBENCH_CONTRACT_VERSION,
+        lease: cloneLease(requestedLease),
+        appVersion: contextInput.appVersion,
+        userDataPath: contextInput.userDataPath,
+        isFeatureEnabled: contextInput.isFeatureEnabled,
+      }
+
+      const mod = loadBundle(bundlePath)
+      if (!mod || typeof mod.mount !== 'function') {
+        throw new Error('工作台子包未导出合法的 mount(context) 入口')
+      }
+      const handle = await mod.mount(mountContext)
+      if (!handle || typeof handle.dispose !== 'function') {
+        throw new Error('工作台子包 mount 返回的句柄缺少 dispose() 方法')
+      }
+      if (handle.contractVersion !== ORCA_WORKBENCH_CONTRACT_VERSION) {
+        await disposeRejectedHandle(
+          handle,
+          `工作台子包契约版本不匹配：期望 ${ORCA_WORKBENCH_CONTRACT_VERSION}，实际 ${String(handle.contractVersion)}`,
+        )
+      }
+      if (!isLeaseShape(handle.lease) || !sameLease(handle.lease, requestedLease)) {
+        await disposeRejectedHandle(
+          handle,
+          `工作台子包返回的租约与请求不一致：期望 ${formatLease(requestedLease)}，实际 ${formatLease(handle.lease)}`,
+        )
+      }
+      activeHandle = handle
+      activeLease = cloneLease(requestedLease)
+      return { status: 'ok', handle, bundlePath, reused: false }
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error)
+      activeHandle = null
+      activeLease = null
+      await Promise.resolve()
+        .then(() => options.onRollback?.(cloneLease(requestedLease), reason))
+        .catch(() => undefined)
+      return { status: 'failed', bundlePath, reason }
+    }
+  }
+
+  function mount(
+    lease: OrcaAdapterLease,
+    contextInput: Omit<OrcaWorkbenchMountContext, 'contractVersion' | 'lease'>,
+  ): Promise<OrcaWorkbenchMountOutcome> {
+    const requestedLease = cloneLease(lease)
+    if (pendingTail?.kind === 'mount' && sameLease(pendingTail.lease, requestedLease)) {
+      return pendingTail.promise
+    }
+
+    let entry: PendingTail | null = null
+    const promise = queue.then(async () => {
+      try {
+        return await executeMount(requestedLease, contextInput)
+      } finally {
+        if (pendingTail === entry) pendingTail = null
+      }
+    })
+    entry = { kind: 'mount', lease: requestedLease, promise }
+    pendingTail = entry
+    queue = promise.then(() => undefined, () => undefined)
+    return promise
+  }
+
+  function dispose(): Promise<void> {
+    if (pendingTail?.kind === 'dispose') {
+      return pendingTail.promise
+    }
+
+    let entry: PendingTail | null = null
+    const promise = queue.then(async () => {
+      try {
+        await disposeActive()
+      } finally {
+        if (pendingTail === entry) pendingTail = null
+      }
+    })
+    entry = { kind: 'dispose', promise }
+    pendingTail = entry
+    queue = promise.then(() => undefined, () => undefined)
+    return promise
+  }
+
+  function currentLease(): OrcaAdapterLease | null {
+    return activeLease ? cloneLease(activeLease) : null
+  }
+
+  return {
+    bundlePath,
+    mount,
+    dispose,
+    currentLease,
+  }
+}

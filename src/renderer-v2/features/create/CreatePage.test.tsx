@@ -13,6 +13,7 @@ import {
   openVideoInCanvasErrorMessage,
   openVideoInCanvasFailureMessage,
   videoClipRefusal,
+  videoToCanvasMigrationRetiredMessage,
   videoToCanvasNotOpenedMessage,
 } from './CreatePage'
 
@@ -41,18 +42,12 @@ describe('the pieces of the create page that are its own', () => {
     expect(html.match(/<button type="button" class="create-card"/g)).toHaveLength(2)
   })
 
-  // 融合第 3 步：作品库里有视频、这个账号又能做视频时多第三张卡。
-  it('adds a third card that joins clips already in the library, only when asked to', () => {
-    const html = renderToStaticMarkup(<CreateStartCards video clips onVideo={nothing} onCanvas={nothing} onClips={nothing} />)
-    expect(html.match(/<button type="button" class="create-card"/g)).toHaveLength(3)
-    expect(html.indexOf('data-testid="create-card-canvas"')).toBeLessThan(html.indexOf('data-testid="create-card-clips"'))
-    expect(text(html)).toContain('片段合成作品库片段 · 字幕 · 配乐本机合成，不产生费用')
-    // 往外的箭头只说「另开一个窗口」：画布那张有，本机合成那张没有。
-    expect(html.match(/<small><svg/g)).toHaveLength(1)
-    expect(html).toContain('<small>本机合成，不产生费用</small>')
-    // 没人接这张卡的地方不出它，免得点了没反应。
-    expect(renderToStaticMarkup(<CreateStartCards video clips onVideo={nothing} onCanvas={nothing} />)).not.toContain('create-card-clips')
-    expect(renderToStaticMarkup(<CreateStartCards video clips={false} onVideo={nothing} onCanvas={nothing} onClips={nothing} />)).not.toContain('create-card-clips')
+  // M0-12a 旧画布写入退役：移除第三张「片段合成」卡，起始页进阶创作最多仅渲染 2 张卡片。
+  it('never renders the retired create-card-clips third card and caps start cards at two', () => {
+    const html = renderToStaticMarkup(<CreateStartCards video onVideo={nothing} onCanvas={nothing} />)
+    expect(html.match(/<button type="button" class="create-card"/g)).toHaveLength(2)
+    expect(html).not.toContain('create-card-clips')
+    expect(text(html)).not.toContain('片段合成')
   })
 
   it('leaves the film card out for an account that cannot start a film right now, and keeps the canvas', () => {
@@ -212,11 +207,11 @@ describe('opening a video project in the unified canvas studio (5A fallback)', (
   it('greys out 在创作工坊中打开 while the video is being generated or joined', () => {
     const html = renderToStaticMarkup(<VideoPaneHeader name="橘猫回家" canOpenInCanvas openingInCanvas={false} removeDisabled openInCanvasDisabled onBack={nothing} onOpenInCanvas={nothing} onRename={nothing} onRemove={nothing} />)
     const busy = html.match(/<button[^>]*data-testid="create-video-open-canvas"[^>]*>/)?.[0] ?? ''
-    expect(busy).toContain('title="视频正在生成或合成，完成后可在创作工坊中打开"')
+    expect(busy).toContain('title="视频正在生成或合成，暂时不能打开画布"')
     expect(busy).toContain('disabled=""')
     const idle = renderToStaticMarkup(<VideoPaneHeader name="橘猫回家" canOpenInCanvas openingInCanvas={false} removeDisabled={false} onBack={nothing} onOpenInCanvas={nothing} onRename={nothing} onRemove={nothing} />)
     const ready = idle.match(/<button[^>]*data-testid="create-video-open-canvas"[^>]*>/)?.[0] ?? ''
-    expect(ready).toContain('title="无损转入创作工坊继续剪辑与创作，原视频工程保持不变"')
+    expect(ready).toContain('title="打开已关联的画布；没有关联的视频不会新建画布"')
     expect(ready).not.toContain('disabled')
   })
 
@@ -231,6 +226,8 @@ describe('opening a video project in the unified canvas studio (5A fallback)', (
 
   it('formats error and not-opened notices clearly in Chinese without leaking paths', () => {
     expect(videoToCanvasNotOpenedMessage('橘猫回家')).toBe('已将「橘猫回家」转入创作工坊并保留在左侧列表，可随时点击打开。')
+    expect(videoToCanvasMigrationRetiredMessage).toBe('星芒 1.0 已停止自动转存至旧版画布，原视频工程保持只读未改动。')
+    expect(videoToCanvasMigrationRetiredMessage).not.toMatch(/[A-Za-z]:\\|\/Users\/|\/home\//)
     expect(openVideoInCanvasErrorMessage(new Error("Error invoking remote method 'canvas:open-video-project': Error: 该工程暂无可导入内容。"))).toBe('该工程暂无可导入内容。')
     expect(openVideoInCanvasErrorMessage(new Error("EPERM: C:\\Users\\yoyo\\secret"))).toBe(openVideoInCanvasFailureMessage)
   })
