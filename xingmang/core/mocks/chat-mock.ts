@@ -1,32 +1,47 @@
-import type {
-  ChatConversationDetail,
-  ChatConversationDefaultsSnapshot,
-  ChatConversationListPage,
-  ChatConversationSummary,
-  ChatCreateConversationInput,
-  ChatDefaultProviderSnapshot,
-  ChatDomainEvent,
-  ChatDomainService,
-  ChatErrorCode,
-  ChatForkToCliResult,
-  ChatInteractionMode,
-  ChatInteractiveRequest,
-  ChatInteractiveResponseInput,
-  ChatInteractiveResponseResult,
-  ChatMessageRecord,
-  ChatMissingDefaultNotice,
-  ChatModelOption,
-  ChatOpenInNativeAppResult,
-  ChatPermissionMode,
-  ChatProviderCatalogSnapshot,
-  ChatProviderOption,
-  ChatProviderOptionsSnapshot,
-  ChatQuestionPromptRequest,
-  ChatSendMessageInput,
-  ChatSendMessageResult,
-  ChatStopTurnResult,
-  ChatUpdateConversationOptionsInput,
-  ChatUpdateDefaultsInput,
+import {
+  CHAT_BUILTIN_DEFAULT_PROVIDER_ID,
+  type ChatAttachmentCompatibilityWarning,
+  type ChatAttachmentKind,
+  type ChatAttachmentLimits,
+  type ChatAttachmentSource,
+  type ChatBillingSourceKind,
+  type ChatConversationDetail,
+  type ChatConversationDefaultsSnapshot,
+  type ChatConversationListPage,
+  type ChatConversationSummary,
+  type ChatCreateConversationInput,
+  type ChatDefaultProviderSnapshot,
+  type ChatDomainEvent,
+  type ChatDomainService,
+  type ChatErrorCode,
+  type ChatForkToCliResult,
+  type ChatInteractionMode,
+  type ChatInteractiveRequest,
+  type ChatInteractiveResponseInput,
+  type ChatInteractiveResponseResult,
+  type ChatMessageAttachmentInput,
+  type ChatMessageRecord,
+  type ChatMissingDefaultNotice,
+  type ChatModelOption,
+  type ChatOpenInNativeAppResult,
+  type ChatPermissionMode,
+  type ChatProjectFolderRef,
+  type ChatProviderCatalogSnapshot,
+  type ChatProviderOption,
+  type ChatProviderOptionsSnapshot,
+  type ChatQuestionPromptRequest,
+  type ChatRemoveAttachmentInput,
+  type ChatRemoveAttachmentResult,
+  type ChatSelectAttachmentsInput,
+  type ChatSelectAttachmentsResult,
+  type ChatSelectProjectFolderInput,
+  type ChatSelectProjectFolderResult,
+  type ChatSendMessageInput,
+  type ChatSendMessageResult,
+  type ChatSkillInvocationSupport,
+  type ChatStopTurnResult,
+  type ChatUpdateConversationOptionsInput,
+  type ChatUpdateDefaultsInput,
 } from '../chat-contract'
 import {
   uiErr,
@@ -46,6 +61,7 @@ export type MockChatScenarioId =
   | 'unsubscribed'
   | 'stale-defaults'
   | 'tool-not-installed'
+  | 'no-deepseek'
   | 'context-unknown'
   | 'awaiting-answer'
   | 'failure'
@@ -57,8 +73,25 @@ export interface MockChatStateReader {
   getPlatform(): UiPlatformId
   getSessionRevision(): number
   getRemovedProviders?(): readonly string[]
+  getUnsupportedSkillProviders?(): readonly string[]
+  isOwnDeepSeekCredentialConfigured?(lease: UiAccountLease | null): boolean
+  isSiteDeepSeekAvailable?(): boolean
+  hasAvailableFunds?(): boolean
   now?(): Date
   getTurnStepDelayMs?(): number
+}
+
+interface StagedAttachmentState {
+  readonly ref: ChatMessageAttachmentInput
+  readonly ownerSlot: string
+  readonly sessionRevision: number
+  readonly conversationId: string | null
+}
+
+interface StagedProjectFolderState {
+  readonly ref: ChatProjectFolderRef
+  readonly ownerSlot: string
+  readonly sessionRevision: number
 }
 
 interface MutableConversationState {
@@ -89,11 +122,59 @@ interface ActiveTurnHandle {
 
 const CONSERVATIVE_MAX_PERMISSION: ChatPermissionMode = 'ask'
 
+const DEFAULT_PROJECT_FOLDER: ChatProjectFolderRef = {
+  folderId: 'workspace-default',
+  displayName: '默认工作目录',
+  isDefaultWorkspace: true,
+}
+
+const DEFAULT_ATTACHMENT_LIMITS: ChatAttachmentLimits = {
+  maxCount: 6,
+  maxSingleFileBytes: 10 * 1024 * 1024,
+  maxTotalBytes: 25 * 1024 * 1024,
+  allowedKinds: ['image', 'text', 'file'],
+}
+
+const VALID_ATTACHMENT_SOURCES = new Set<ChatAttachmentSource>(['dialog', 'paste', 'drop'])
+const SKILL_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/
+
+function defaultFolderForLabel(projectLabel: string | null): ChatProjectFolderRef {
+  if (projectLabel && projectLabel.trim()) {
+    return {
+      folderId: DEFAULT_PROJECT_FOLDER.folderId,
+      displayName: projectLabel.trim(),
+      isDefaultWorkspace: true,
+    }
+  }
+  return DEFAULT_PROJECT_FOLDER
+}
+
 function buildProviderCatalog(
   scenario: MockChatScenarioId,
   platform: UiPlatformId,
   removedProviders: readonly string[] = [],
+  ownDeepSeekConfigured = false,
+  siteDeepSeekAvailable = scenario !== 'no-deepseek',
+  unsupportedSkillProviders: readonly string[] = [],
 ): readonly ChatProviderOption[] {
+  const reportWindow = scenario !== 'context-unknown'
+  const unsupportedSkillSet = new Set(unsupportedSkillProviders)
+  const resolveSkillSupport = (
+    providerId: string,
+    displayName: string,
+    invocationPrefix: '/' | '$',
+  ): ChatSkillInvocationSupport =>
+    unsupportedSkillSet.has(providerId)
+      ? {
+          supported: false,
+          unsupportedReason: `${displayName} 当前暂不支持在原生对话中附带技能发送。`,
+        }
+      : {
+          supported: true,
+          invocationPrefix,
+          maxSkillsPerMessage: 16,
+        }
+
   const availability = scenario === 'tool-not-installed' ? 'not-installed' : 'ready'
   const unavailableReason =
     scenario === 'tool-not-installed' ? '尚未安装该工具，完成安装与配置后即可开启对话。' : undefined
@@ -107,11 +188,53 @@ function buildProviderCatalog(
   const cliForkUnavailableReason =
     scenario === 'tool-not-installed' ? '尚未安装命令行工具，请先安装后再复制到命令行继续。' : undefined
 
+  const dshOwnOk = ownDeepSeekConfigured
+  const dshSiteOk = siteDeepSeekAvailable
+  const dshAvailability: ChatProviderOption['availability'] =
+    scenario === 'tool-not-installed'
+      ? 'not-installed'
+      : !dshSiteOk && !dshOwnOk
+        ? 'not-configured'
+        : 'ready'
+  const dshActiveSource: ChatBillingSourceKind | null = dshSiteOk
+    ? 'xingmang-account'
+    : dshOwnOk
+      ? 'customer-own-credential'
+      : null
+  const dshUnavailableReason =
+    dshAvailability === 'not-installed'
+      ? '尚未安装 DeepSeek 工具，完成安装与配置后即可开启对话。'
+      : dshAvailability === 'not-configured'
+        ? '当前账号服务暂未提供 DeepSeek 型号，且尚未填写自有 DeepSeek 凭据；可前往填写自有凭据，或先使用其他可用工具。'
+        : undefined
+  const dshDesktopUnavailableReason =
+    dshAvailability === 'not-installed'
+      ? '尚未安装 DeepSeek 桌面端，请先安装后再尝试打开。'
+      : platform === 'linux'
+        ? 'Linux 端暂无 DeepSeek 官方桌面应用，Windows 与 Apple 芯片 Mac 支持官方桌面端。'
+        : undefined
+
+  const xingmangAccountBillingSource: ChatProviderOption['billingSource'] = {
+    activeSource: 'xingmang-account',
+    ownCredentialConfigured: false,
+    availableSources: [
+      {
+        kind: 'xingmang-account',
+        displayName: '星芒账号',
+        configured: true,
+        available: true,
+        supportStatus: 'supported',
+      },
+    ],
+  }
+
   const claudeModels: readonly ChatModelOption[] = [
     {
       id: 'claude-sonnet-4-6',
       displayName: 'Claude Sonnet 4.6',
       isDefault: true,
+      supportsImages: true,
+      ...(reportWindow ? { contextWindowTokens: 200_000 } : {}),
       supportsReasoningEffort: true,
       reasoningEfforts: [
         { id: 'low', displayName: '低' },
@@ -125,6 +248,8 @@ function buildProviderCatalog(
       id: 'claude-opus-4-6',
       displayName: 'Claude Opus 4.6',
       isDefault: false,
+      supportsImages: true,
+      ...(reportWindow ? { contextWindowTokens: 200_000 } : {}),
       supportsReasoningEffort: true,
       reasoningEfforts: [
         { id: 'low', displayName: '低' },
@@ -137,6 +262,8 @@ function buildProviderCatalog(
       id: 'claude-haiku-4-5',
       displayName: 'Claude Haiku 4.5',
       isDefault: false,
+      supportsImages: true,
+      ...(reportWindow ? { contextWindowTokens: 200_000 } : {}),
       supportsReasoningEffort: false,
     },
   ]
@@ -146,6 +273,8 @@ function buildProviderCatalog(
       id: 'gpt-5.4',
       displayName: 'GPT-5.4',
       isDefault: true,
+      supportsImages: true,
+      ...(reportWindow ? { contextWindowTokens: 400_000 } : {}),
       supportsReasoningEffort: true,
       reasoningEfforts: [
         { id: 'low', displayName: '低' },
@@ -159,6 +288,8 @@ function buildProviderCatalog(
       id: 'gpt-5.3-codex',
       displayName: 'GPT-5.3 Codex',
       isDefault: false,
+      supportsImages: true,
+      ...(reportWindow ? { contextWindowTokens: 200_000 } : {}),
       supportsReasoningEffort: true,
       reasoningEfforts: [
         { id: 'low', displayName: '低' },
@@ -171,34 +302,38 @@ function buildProviderCatalog(
       id: 'gpt-4.1-mini',
       displayName: 'GPT-4.1 Mini',
       isDefault: false,
-      supportsReasoningEffort: false,
-    },
-  ]
-
-  const grokModels: readonly ChatModelOption[] = [
-    {
-      id: 'grok-4',
-      displayName: 'Grok 4',
-      isDefault: true,
+      supportsImages: true,
       supportsReasoningEffort: false,
     },
   ]
 
   const dshModels: readonly ChatModelOption[] = [
     {
-      id: 'deepseek-chat',
-      displayName: 'DeepSeek Chat',
+      id: 'deepseek-flash',
+      displayName: 'DeepSeek Flash',
       isDefault: true,
-      supportsReasoningEffort: false,
-    },
-    {
-      id: 'deepseek-reasoner',
-      displayName: 'DeepSeek Reasoner',
-      isDefault: false,
+      supportsImages: true,
+      ...(reportWindow ? { contextWindowTokens: 128_000 } : {}),
       supportsReasoningEffort: true,
       reasoningEfforts: [
-        { id: 'medium', displayName: '标准' },
-        { id: 'high', displayName: '深度', isDefault: true },
+        { id: 'off', displayName: '关' },
+        { id: 'low', displayName: '低' },
+        { id: 'high', displayName: '高', isDefault: true },
+        { id: 'max', displayName: '最高' },
+      ],
+      defaultReasoningEffort: 'high',
+    },
+    {
+      id: 'deepseek-v4-pro',
+      displayName: 'DeepSeek V4 Pro',
+      isDefault: false,
+      supportsImages: false,
+      supportsReasoningEffort: true,
+      reasoningEfforts: [
+        { id: 'off', displayName: '关' },
+        { id: 'low', displayName: '低' },
+        { id: 'high', displayName: '高', isDefault: true },
+        { id: 'max', displayName: '最高' },
       ],
       defaultReasoningEffort: 'high',
     },
@@ -208,31 +343,50 @@ function buildProviderCatalog(
 
   const catalog: ChatProviderOption[] = [
     {
-      id: 'claude',
-      displayName: 'Claude Code',
+      id: CHAT_BUILTIN_DEFAULT_PROVIDER_ID,
+      displayName: 'DeepSeek',
       homepageFeatured: true,
-      availability,
-      ...(unavailableReason ? { unavailableReason } : {}),
-      models: claudeModels,
+      availability: dshAvailability,
+      ...(dshUnavailableReason ? { unavailableReason: dshUnavailableReason } : {}),
+      models: dshModels,
       permissionSupport: {
         supported: true,
-        modes: ['ask', 'accept-edits', 'auto', 'full-access'],
+        modes: ['ask', 'full-access'],
         defaultMode: 'ask',
       },
       interactionModeSupport: {
-        supported: true,
-        modes: ['default', 'plan'],
-        defaultMode: 'default',
+        supported: false,
+      },
+      skillSupport: resolveSkillSupport(CHAT_BUILTIN_DEFAULT_PROVIDER_ID, 'DeepSeek', '/'),
+      billingSource: {
+        activeSource: dshActiveSource,
+        ownCredentialConfigured: dshOwnOk,
+        availableSources: [
+          {
+            kind: 'xingmang-account',
+            displayName: '星芒账号',
+            configured: dshSiteOk,
+            available: dshSiteOk,
+            supportStatus: dshSiteOk ? 'supported' : 'unsupported',
+          },
+          {
+            kind: 'customer-own-credential',
+            displayName: '客户自有 DeepSeek 凭据',
+            configured: dshOwnOk,
+            available: true,
+            supportStatus: 'supported',
+          },
+        ],
       },
       nativeAppAccess: {
-        storageDirectoryKind: 'tool-native-home',
-        nativeDesktopVisibility: 'not-visible',
-        nativeCliResumeVisibility: 'resume-by-id-only',
-        canForkToCli: scenario !== 'tool-not-installed',
-        canOpenNativeDesktopApp: canOpenDesktop,
-        ...(desktopUnavailableReason ? { nativeDesktopUnavailableReason: desktopUnavailableReason } : {}),
-        ...(cliForkUnavailableReason ? { forkToCliUnavailableReason: cliForkUnavailableReason } : {}),
-        crossAccountNote,
+        storageDirectoryKind: 'unverified',
+        nativeDesktopVisibility: platform === 'linux' ? 'not-visible' : 'unverified',
+        nativeCliResumeVisibility: 'not-visible',
+        canForkToCli: false,
+        canOpenNativeDesktopApp: platform !== 'linux' && dshAvailability !== 'not-installed',
+        ...(dshDesktopUnavailableReason ? { nativeDesktopUnavailableReason: dshDesktopUnavailableReason } : {}),
+        forkToCliUnavailableReason: 'DeepSeek Harness 的终端界面为社区作品，默认不安装，暂不支持复制到命令行继续对话。',
+        crossAccountNote: 'Windows 与 Apple 芯片 Mac 支持官方桌面端，对话存放位置与桌面可见性待真机核实。',
       },
     },
     {
@@ -252,6 +406,8 @@ function buildProviderCatalog(
         modes: ['default', 'plan'],
         defaultMode: 'default',
       },
+      skillSupport: resolveSkillSupport('codex', 'Codex', '$'),
+      billingSource: xingmangAccountBillingSource,
       nativeAppAccess: {
         storageDirectoryKind: 'tool-native-home',
         nativeDesktopVisibility: platform === 'linux' ? 'not-visible' : 'unverified',
@@ -264,37 +420,42 @@ function buildProviderCatalog(
       },
     },
     {
-      id: 'grok',
-      displayName: 'Grok',
-      homepageFeatured: false,
+      id: 'claude',
+      displayName: 'Claude Code',
+      homepageFeatured: true,
       availability,
       ...(unavailableReason ? { unavailableReason } : {}),
-      models: grokModels,
+      models: claudeModels,
       permissionSupport: {
         supported: true,
-        modes: ['ask', 'full-access'],
+        modes: ['ask', 'accept-edits', 'auto', 'full-access'],
         defaultMode: 'ask',
       },
       interactionModeSupport: {
-        supported: false,
+        supported: true,
+        modes: ['default', 'plan'],
+        defaultMode: 'default',
       },
+      skillSupport: resolveSkillSupport('claude', 'Claude Code', '/'),
+      billingSource: xingmangAccountBillingSource,
       nativeAppAccess: {
-        storageDirectoryKind: 'source-isolated',
+        storageDirectoryKind: 'tool-native-home',
         nativeDesktopVisibility: 'not-visible',
-        nativeCliResumeVisibility: 'unverified',
+        nativeCliResumeVisibility: 'resume-by-id-only',
         canForkToCli: scenario !== 'tool-not-installed',
-        canOpenNativeDesktopApp: false,
-        nativeDesktopUnavailableReason: '当前工具仅支持在命令行中使用，无独立桌面应用。',
+        canOpenNativeDesktopApp: canOpenDesktop,
+        ...(desktopUnavailableReason ? { nativeDesktopUnavailableReason: desktopUnavailableReason } : {}),
         ...(cliForkUnavailableReason ? { forkToCliUnavailableReason: cliForkUnavailableReason } : {}),
+        crossAccountNote,
       },
     },
     {
-      id: 'dsh',
-      displayName: 'DeepSeek Harness',
-      homepageFeatured: false,
-      availability,
-      ...(unavailableReason ? { unavailableReason } : {}),
-      models: dshModels,
+      id: 'grok',
+      displayName: 'Grok',
+      homepageFeatured: true,
+      availability: 'unavailable',
+      unavailableReason: 'Grok 原生对话接入尚未完成，当前暂不可用；目前可先使用 DeepSeek、Codex 或 Claude Code。',
+      models: [],
       permissionSupport: {
         supported: true,
         modes: ['ask', 'full-access'],
@@ -303,14 +464,73 @@ function buildProviderCatalog(
       interactionModeSupport: {
         supported: false,
       },
+      skillSupport: {
+        supported: false,
+        unsupportedReason: 'Grok 原生对话接入尚未完成，暂不支持附带技能发送。',
+      },
+      billingSource: {
+        activeSource: null,
+        ownCredentialConfigured: false,
+        availableSources: [
+          {
+            kind: 'xingmang-account',
+            displayName: '星芒账号',
+            configured: false,
+            available: false,
+            supportStatus: 'unverified',
+          },
+        ],
+      },
       nativeAppAccess: {
-        storageDirectoryKind: 'source-isolated',
+        storageDirectoryKind: 'unverified',
         nativeDesktopVisibility: 'not-visible',
         nativeCliResumeVisibility: 'unverified',
         canForkToCli: false,
         canOpenNativeDesktopApp: false,
-        nativeDesktopUnavailableReason: '当前工具无独立桌面应用，请在当前界面继续对话。',
-        forkToCliUnavailableReason: '当前工具暂不支持从界面复制到命令行继续对话。',
+        nativeDesktopUnavailableReason: '当前工具仅支持在命令行中使用，无独立桌面应用。',
+        forkToCliUnavailableReason: 'Grok 原生对话接入尚未完成，暂不支持复制到命令行继续对话。',
+      },
+    },
+    {
+      id: 'antigravity',
+      displayName: 'Antigravity',
+      homepageFeatured: true,
+      availability: 'unavailable',
+      unavailableReason: 'Antigravity 原生对话接入及星芒账号兼容性待核实，当前暂不可用；目前可先使用 DeepSeek、Codex 或 Claude Code。',
+      models: [],
+      permissionSupport: {
+        supported: true,
+        modes: ['ask', 'accept-edits', 'auto', 'full-access'],
+        defaultMode: 'ask',
+      },
+      interactionModeSupport: {
+        supported: false,
+      },
+      skillSupport: {
+        supported: false,
+        unsupportedReason: 'Antigravity 原生对话接入尚未开放，暂不支持附带技能发送。',
+      },
+      billingSource: {
+        activeSource: null,
+        ownCredentialConfigured: false,
+        availableSources: [
+          {
+            kind: 'xingmang-account',
+            displayName: '星芒账号',
+            configured: false,
+            available: false,
+            supportStatus: 'unverified',
+          },
+        ],
+      },
+      nativeAppAccess: {
+        storageDirectoryKind: 'unverified',
+        nativeDesktopVisibility: 'unverified',
+        nativeCliResumeVisibility: 'unverified',
+        canForkToCli: false,
+        canOpenNativeDesktopApp: false,
+        nativeDesktopUnavailableReason: 'Antigravity 原生对话接入及星芒账号兼容性待核实，暂未开放从首页打开。',
+        forkToCliUnavailableReason: 'Antigravity 原生对话接入尚未开放，暂不支持复制到命令行继续对话。',
       },
     },
   ]
@@ -356,8 +576,10 @@ function buildSeedConversations(
           conversationId: scopedId('conv-ctx-before-reply', rev),
           owner,
           providerId: claude.id,
+          billingSourceKind: 'xingmang-account',
           title: '首条回复前（上下文未知）',
           projectLabel: 'workspace-demo',
+          projectFolder: defaultFolderForLabel('workspace-demo'),
           runState: 'running',
           activeTurnId: runningTurnId,
           modelId: claude.models[0]?.id ?? null,
@@ -387,8 +609,10 @@ function buildSeedConversations(
           conversationId: scopedId('conv-ctx-window-only', rev),
           owner,
           providerId: codex.id,
+          billingSourceKind: 'xingmang-account',
           title: '仅已知上下文窗口上限（待统计用量）',
           projectLabel: 'workspace-demo',
+          projectFolder: defaultFolderForLabel('workspace-demo'),
           runState: 'idle',
           activeTurnId: null,
           modelId: codex.models[0]?.id ?? null,
@@ -418,8 +642,10 @@ function buildSeedConversations(
           conversationId: scopedId('conv-ctx-provider-unreported', rev),
           owner,
           providerId: codex.id,
+          billingSourceKind: 'xingmang-account',
           title: '底层未上报上下文窗口（状态未知）',
           projectLabel: null,
+          projectFolder: DEFAULT_PROJECT_FOLDER,
           runState: 'idle',
           activeTurnId: null,
           modelId: codex.models[0]?.id ?? null,
@@ -483,8 +709,10 @@ function buildSeedConversations(
           conversationId: permConvId,
           owner,
           providerId: claude.id,
+          billingSourceKind: 'xingmang-account',
           title: '等待权限确认的对话',
           projectLabel: 'workspace-demo',
+          projectFolder: defaultFolderForLabel('workspace-demo'),
           runState: 'awaiting-answer',
           activeTurnId: permTurnId,
           modelId: claude.models[0]?.id ?? null,
@@ -522,8 +750,10 @@ function buildSeedConversations(
           conversationId: qConvId,
           owner,
           providerId: codex.id,
+          billingSourceKind: 'xingmang-account',
           title: '等待用户选择的对话',
           projectLabel: null,
+          projectFolder: DEFAULT_PROJECT_FOLDER,
           runState: 'awaiting-answer',
           activeTurnId: qTurnId,
           modelId: codex.models[0]?.id ?? null,
@@ -565,8 +795,10 @@ function buildSeedConversations(
           conversationId: scopedId('conv-failure-network', rev),
           owner,
           providerId: claude.id,
+          billingSourceKind: 'xingmang-account',
           title: '最近一轮响应失败',
           projectLabel: 'workspace-demo',
+          projectFolder: defaultFolderForLabel('workspace-demo'),
           runState: 'failed',
           activeTurnId: null,
           modelId: claude.models[0]?.id ?? null,
@@ -605,8 +837,10 @@ function buildSeedConversations(
           conversationId: scopedId('conv-failure-guard', rev),
           owner,
           providerId: codex.id,
+          billingSourceKind: 'xingmang-account',
           title: '后台安全拦截示例对话',
           projectLabel: null,
+          projectFolder: DEFAULT_PROJECT_FOLDER,
           runState: 'idle',
           activeTurnId: null,
           modelId: codex.models[0]?.id ?? null,
@@ -631,8 +865,10 @@ function buildSeedConversations(
         conversationId: scopedId('conv-ready-claude', rev),
         owner,
         providerId: claude.id,
+        billingSourceKind: 'xingmang-account',
         title: '首页示例：梳理本周发布清单',
         projectLabel: 'workspace-demo',
+        projectFolder: defaultFolderForLabel('workspace-demo'),
         runState: 'idle',
         activeTurnId: null,
         modelId: claude.models[0]?.id ?? null,
@@ -681,8 +917,10 @@ function buildSeedConversations(
         conversationId: scopedId('conv-ready-codex', rev),
         owner,
         providerId: codex.id,
+        billingSourceKind: 'xingmang-account',
         title: '代码分析：接口契约检查',
         projectLabel: 'workspace-demo',
+        projectFolder: defaultFolderForLabel('workspace-demo'),
         runState: 'idle',
         activeTurnId: null,
         modelId: codex.models[0]?.id ?? null,
@@ -744,6 +982,7 @@ export interface MockChatController {
   readonly service: ChatDomainService
   resetForStateChange(): void
   refreshCatalog(): void
+  refreshCatalogWithDefault(): void
   emitAccountReset(lease: UiAccountLease | null): void
   flushTurns(): Promise<void>
 }
@@ -755,6 +994,11 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
   let conversations = new Map<string, MutableConversationState>()
   let savedDefaults = new Map<string, StoredProviderDefaults>()
   let savedDefaultProvider = new Map<string, StoredDefaultProvider>()
+  const stagedAttachments = new Map<string, StagedAttachmentState>()
+  const retiredAttachments = new Map<string, number>()
+  const removedAttachments = new Set<string>()
+  const stagedFolders = new Map<string, StagedProjectFolderState>()
+  const retiredFolders = new Map<string, number>()
   const activeTurns = new Map<string, ActiveTurnHandle>()
   const retiredConversations = new Map<string, number>()
   const retiredRequests = new Map<string, number>()
@@ -775,8 +1019,30 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
     return reader.getRemovedProviders ? reader.getRemovedProviders() : []
   }
 
+  function currentUnsupportedSkillProviders(): readonly string[] {
+    return reader.getUnsupportedSkillProviders ? reader.getUnsupportedSkillProviders() : []
+  }
+
+  function currentOwnDeepSeekConfigured(lease: UiAccountLease | null = reader.getLease()): boolean {
+    return reader.isOwnDeepSeekCredentialConfigured ? reader.isOwnDeepSeekCredentialConfigured(lease) : false
+  }
+
+  function currentSiteDeepSeekAvailable(): boolean {
+    return reader.isSiteDeepSeekAvailable ? reader.isSiteDeepSeekAvailable() : reader.getScenario() !== 'no-deepseek'
+  }
+
   function emit(event: ChatDomainEvent): void {
-    for (const listener of listeners) {
+    if (event.sessionRevision !== currentRevision()) {
+      return
+    }
+    const snapshotListeners = [...listeners]
+    for (const listener of snapshotListeners) {
+      if (event.sessionRevision !== currentRevision()) {
+        break
+      }
+      if (!listeners.has(listener)) {
+        continue
+      }
       listener(event)
     }
   }
@@ -808,6 +1074,18 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
         retiredRequests.set(state.detail.pendingRequest.requestId, state.detail.pendingRequest.sessionRevision)
       }
     }
+    for (const [attId, attState] of stagedAttachments) {
+      if (!retiredAttachments.has(attId)) {
+        retiredAttachments.set(attId, attState.sessionRevision)
+      }
+    }
+    stagedAttachments.clear()
+    for (const [folderId, folderState] of stagedFolders) {
+      if (!retiredFolders.has(folderId)) {
+        retiredFolders.set(folderId, folderState.sessionRevision)
+      }
+    }
+    stagedFolders.clear()
   }
 
   function seedScenarioRecords(clearStoredUserOverrides: boolean, previousRevision: number): void {
@@ -816,7 +1094,14 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
 
     const scenario = reader.getScenario()
     const lease = reader.getLease()
-    const providers = buildProviderCatalog(scenario, reader.getPlatform(), currentRemovedProviders())
+    const providers = buildProviderCatalog(
+      scenario,
+      reader.getPlatform(),
+      currentRemovedProviders(),
+      currentOwnDeepSeekConfigured(lease),
+      currentSiteDeepSeekAvailable(),
+      currentUnsupportedSkillProviders(),
+    )
     conversations = new Map()
 
     if (clearStoredUserOverrides) {
@@ -859,7 +1144,15 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
   }
 
   function currentCatalog(includeUnverified = true): readonly ChatProviderOption[] {
-    const all = buildProviderCatalog(reader.getScenario(), reader.getPlatform(), currentRemovedProviders())
+    const lease = reader.getLease()
+    const all = buildProviderCatalog(
+      reader.getScenario(),
+      reader.getPlatform(),
+      currentRemovedProviders(),
+      currentOwnDeepSeekConfigured(lease),
+      currentSiteDeepSeekAvailable(),
+      currentUnsupportedSkillProviders(),
+    )
     return includeUnverified ? all : all.filter((p) => p.homepageFeatured)
   }
 
@@ -873,47 +1166,156 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
     visibleProviders: readonly ChatProviderOption[],
   ): ChatDefaultProviderSnapshot {
     const stored = savedDefaultProvider.get(accountSlot(lease))
-    const fallbackProvider = visibleProviders[0] ?? allProviders[0] ?? null
-    if (!stored) {
-      return {
-        defaultProviderId: fallbackProvider?.id ?? null,
-        missingNotice: null,
-        updatedAt: nowIso(),
+    const visibleFallback =
+      visibleProviders.find((p) => p.id === CHAT_BUILTIN_DEFAULT_PROVIDER_ID && p.availability === 'ready') ??
+      visibleProviders.find((p) => p.availability === 'ready') ??
+      null
+    if (stored) {
+      const matched = allProviders.find((p) => p.id === stored.providerId)
+      if (matched && matched.availability !== 'unavailable' && matched.availability !== 'unsupported-on-platform') {
+        return {
+          defaultProviderId: matched.id,
+          missingNotice: null,
+          updatedAt: stored.updatedAt,
+        }
       }
-    }
-    const matched = allProviders.find((p) => p.id === stored.providerId)
-    if (matched) {
       return {
-        defaultProviderId: matched.id,
-        missingNotice: null,
+        defaultProviderId: visibleFallback?.id ?? null,
+        missingNotice: {
+          field: 'provider',
+          previousValue: stored.providerId,
+          fallbackValue: visibleFallback?.id ?? null,
+          customerMessage: visibleFallback
+            ? '原默认对话工具在本次更新后已不可用，已自动回落到当前默认工具。'
+            : '原默认对话工具在本次更新后已不可用，且当前暂无可用的默认工具。',
+        },
         updatedAt: stored.updatedAt,
       }
     }
+
+    const builtinInView = visibleProviders.find((p) => p.id === CHAT_BUILTIN_DEFAULT_PROVIDER_ID) ?? null
+    if (builtinInView) {
+      if (builtinInView.availability === 'ready' || builtinInView.availability === 'not-installed') {
+        return {
+          defaultProviderId: builtinInView.id,
+          missingNotice: null,
+          updatedAt: nowIso(),
+        }
+      }
+      if (builtinInView.availability === 'not-configured') {
+        const firstUsable = visibleProviders.find((p) => p.id !== builtinInView.id && p.availability === 'ready') ?? null
+        return {
+          defaultProviderId: firstUsable?.id ?? null,
+          missingNotice: {
+            field: 'provider',
+            previousValue: CHAT_BUILTIN_DEFAULT_PROVIDER_ID,
+            fallbackValue: firstUsable?.id ?? null,
+            customerMessage: firstUsable
+              ? '当前账号服务暂未提供 DeepSeek 型号，且未填写自有 DeepSeek 凭据，已自动改用第一家可用工具；你仍可在列表中为 DeepSeek 填写自有凭据。'
+              : '当前账号服务暂未提供 DeepSeek 型号，且未填写自有 DeepSeek 凭据，当前视图暂无其他可用工具。',
+          },
+          updatedAt: nowIso(),
+        }
+      }
+    }
+
     return {
-      defaultProviderId: fallbackProvider?.id ?? null,
-      missingNotice: {
-        field: 'provider',
-        previousValue: stored.providerId,
-        fallbackValue: fallbackProvider?.id ?? null,
-        customerMessage: '原默认对话工具在本次更新后已不可用，已自动回落到当前默认工具。',
-      },
-      updatedAt: stored.updatedAt,
+      defaultProviderId: visibleFallback?.id ?? null,
+      missingNotice: null,
+      updatedAt: nowIso(),
     }
   }
 
   function buildCatalogSnapshot(lease: UiAccountLease | null, includeUnverified: boolean): ChatProviderCatalogSnapshot {
     const all = currentCatalog(true)
     const providers = includeUnverified ? all : all.filter((p) => p.homepageFeatured)
-    const defaultState = lease
-      ? resolveDefaultProviderState(lease, all, providers)
-      : { defaultProviderId: providers[0]?.id ?? null, missingNotice: null, updatedAt: nowIso() }
+    let defaultProviderId: string | null = null
+    let missingDefaultProviderNotice: ChatMissingDefaultNotice | null = null
+    if (lease) {
+      const defaultState = resolveDefaultProviderState(lease, all, providers)
+      defaultProviderId = defaultState.defaultProviderId
+      missingDefaultProviderNotice = defaultState.missingNotice
+    } else {
+      const builtin = providers.find((p) => p.id === CHAT_BUILTIN_DEFAULT_PROVIDER_ID) ?? null
+      if (builtin && (builtin.availability === 'ready' || builtin.availability === 'not-installed')) {
+        defaultProviderId = builtin.id
+      } else if (builtin && builtin.availability === 'not-configured') {
+        defaultProviderId = providers.find((p) => p.id !== builtin.id && p.availability === 'ready')?.id ?? null
+      } else {
+        defaultProviderId = providers.find((p) => p.availability === 'ready')?.id ?? null
+      }
+    }
     return {
       lease,
       providers,
-      defaultProviderId: defaultState.defaultProviderId,
-      missingDefaultProviderNotice: defaultState.missingNotice,
+      defaultProviderId,
+      missingDefaultProviderNotice,
+      attachmentLimits: DEFAULT_ATTACHMENT_LIMITS,
+      defaultProjectFolder: DEFAULT_PROJECT_FOLDER,
       refreshedAt: nowIso(),
     }
+  }
+
+  function inspectStagedAttachments(
+    lease: UiAccountLease,
+    conversationId: string | null,
+    pendingAttachmentIds: readonly string[] | undefined,
+  ):
+    | { readonly ok: true; readonly items: readonly ChatMessageAttachmentInput[] }
+    | { readonly ok: false; readonly error: UiResult<never, ChatErrorCode> } {
+    const slot = accountSlot(lease)
+    const collected = new Map<string, ChatMessageAttachmentInput>()
+    if (conversationId) {
+      for (const [attId, attState] of stagedAttachments) {
+        if (attState.ownerSlot === slot && attState.conversationId === conversationId) {
+          collected.set(attId, attState.ref)
+        }
+      }
+    }
+    if (pendingAttachmentIds !== undefined) {
+      for (const rawId of pendingAttachmentIds) {
+        const id = typeof rawId === 'string' ? rawId.trim() : ''
+        if (!id) {
+          return { ok: false, error: uiErr('INVALID_INPUT', '附件标识不能为空。') }
+        }
+        if (retiredAttachments.has(id)) {
+          return { ok: false, error: uiErr('ACCOUNT_SWITCHED', '当前账号会话状态已变更，原暂存附件已失效。', { actionHint: 'none' }) }
+        }
+        if (removedAttachments.has(id)) {
+          return { ok: false, error: uiErr('ATTACHMENT_NOT_FOUND', '指定的附件已移除或不存在，请重新选择附件。') }
+        }
+        const staged = stagedAttachments.get(id)
+        if (!staged) {
+          return { ok: false, error: uiErr('ATTACHMENT_NOT_FOUND', '未找到对应的暂存附件，请重新添加。') }
+        }
+        if (staged.ownerSlot !== slot) {
+          return { ok: false, error: uiErr('ACCOUNT_SWITCHED', '该附件属于其他账号会话，当前账号无权引用。', { actionHint: 'none' }) }
+        }
+        collected.set(id, staged.ref)
+      }
+    }
+    return { ok: true, items: [...collected.values()] }
+  }
+
+  function buildAttachmentWarnings(
+    model: ChatModelOption | null,
+    items: readonly ChatMessageAttachmentInput[],
+  ): readonly ChatAttachmentCompatibilityWarning[] {
+    if (!model || model.supportsImages) {
+      return []
+    }
+    const imageItems = items.filter((item) => item.kind === 'image')
+    if (imageItems.length === 0) {
+      return []
+    }
+    return [
+      {
+        code: 'IMAGES_UNSUPPORTED_BY_MODEL',
+        modelId: model.id,
+        incompatibleAttachmentIds: imageItems.map((item) => item.attachmentId),
+        customerMessage: `当前所选模型（${model.displayName}）不支持接收图片，已保留你添加的 ${imageItems.length} 张图片；请手动移除图片或切换回支持图片的模型后再发送。`,
+      },
+    ]
   }
 
   function validateModelAndEffort(
@@ -1081,6 +1483,7 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
       permissionMode: resolvedPermission,
       interactionMode: resolvedInteraction,
       missingNotices: notices,
+      attachmentWarnings: [],
       updatedAt: stored?.updatedAt ?? nowIso(),
     }
   }
@@ -1105,10 +1508,13 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
   }
 
   function clearHandle(handle: ActiveTurnHandle): void {
+    handle.cancelled = true
     for (const timer of handle.timers) {
       clearTimeout(timer)
     }
-    activeTurns.delete(handle.conversationId)
+    if (activeTurns.get(handle.conversationId) === handle) {
+      activeTurns.delete(handle.conversationId)
+    }
   }
 
   const service: ChatDomainService = {
@@ -1118,11 +1524,11 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
       return uiOk<ChatProviderCatalogSnapshot>(buildCatalogSnapshot(lease, Boolean(input?.includeUnverified)))
     },
 
-    async getDefaultProvider() {
+    async getDefaultProvider(input) {
       const lease = requireAuthenticated()
       if (!lease) return unauthenticatedErr()
       const all = currentCatalog(true)
-      const visible = all.filter((p) => p.homepageFeatured)
+      const visible = input?.includeUnverified ? all : all.filter((p) => p.homepageFeatured)
       return uiOk(resolveDefaultProviderState(lease, all, visible))
     },
 
@@ -1134,8 +1540,8 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
         return uiErr('INVALID_INPUT', '请指定要设为默认的对话工具。')
       }
       const provider = findProvider(providerId)
-      if (!provider) {
-        return uiErr('PROVIDER_UNAVAILABLE', '指定的默认对话工具不存在或暂不可用。')
+      if (!provider || provider.availability === 'unavailable' || provider.availability === 'unsupported-on-platform') {
+        return uiErr('PROVIDER_UNAVAILABLE', provider?.unavailableReason ?? '指定的默认对话工具不存在或暂不可用。')
       }
       const updatedAt = nowIso()
       savedDefaultProvider.set(accountSlot(lease), { providerId: provider.id, updatedAt })
@@ -1146,7 +1552,9 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
       }
       const rev = lease.sessionRevision
       emit({ type: 'default-provider-changed', sessionRevision: rev, snapshot })
-      emit({ type: 'providers-changed', sessionRevision: rev, snapshot: buildCatalogSnapshot(lease, false) })
+      if (currentRevision() === rev && requireAuthenticated()?.userId === lease.userId) {
+        emit({ type: 'providers-changed', sessionRevision: rev, snapshot: buildCatalogSnapshot(lease, false) })
+      }
       return uiOk(snapshot)
     },
 
@@ -1167,6 +1575,13 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
       const selectedReasoningEffort = sameProvider ? sameProvider.detail.reasoningEffort : defaults.reasoningEffort
       const selectedPermissionMode = sameProvider ? sameProvider.detail.permissionMode : defaults.permissionMode
       const selectedInteractionMode = sameProvider ? sameProvider.detail.interactionMode : defaults.interactionMode
+      const attachmentInspect = inspectStagedAttachments(
+        lease,
+        sameProvider ? sameProvider.detail.conversationId : null,
+        input.pendingAttachmentIds,
+      )
+      if (!attachmentInspect.ok) return attachmentInspect.error
+      const selectedModel = provider.models.find((m) => m.id === selectedModelId) ?? null
       return uiOk<ChatProviderOptionsSnapshot>({
         providerId: provider.id,
         availability: provider.availability,
@@ -1177,6 +1592,9 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
         selectedPermissionMode,
         interactionModeSupport: provider.interactionModeSupport,
         selectedInteractionMode,
+        skillSupport: provider.skillSupport,
+        attachmentLimits: DEFAULT_ATTACHMENT_LIMITS,
+        attachmentWarnings: buildAttachmentWarnings(selectedModel, attachmentInspect.items),
         nativeAppAccess: provider.nativeAppAccess,
       })
     },
@@ -1217,7 +1635,7 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
         }
       }
 
-      // 2. 解析并校验思考强度变更（未传时仅在模型变更不兼容的情况下按新模型恢复默认，否则原样保留未改动存储值）
+      // 2. 解析并校验思考强度变更（未传则原样保留存储值与已有提醒，显式 null 恢复工具默认，传值必须合法）
       let nextStoredEffort: string | null = prevStored?.reasoningEffort ?? null
       if ('reasoningEffort' in input && input.reasoningEffort !== undefined) {
         if (input.reasoningEffort === null) {
@@ -1230,13 +1648,6 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
             return uiErr('EFFORT_UNSUPPORTED', '所选思考强度超出当前模型支持范围。')
           }
           nextStoredEffort = input.reasoningEffort
-        }
-      } else if ('modelId' in input && input.modelId !== undefined && nextStoredEffort !== null) {
-        const stillValidForNewModel =
-          Boolean(targetModel?.supportsReasoningEffort) &&
-          Boolean(targetModel?.reasoningEfforts?.some((e) => e.id === nextStoredEffort))
-        if (!stillValidForNewModel) {
-          nextStoredEffort = null
         }
       }
 
@@ -1264,6 +1675,9 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
         }
       }
 
+      const inspectResult = inspectStagedAttachments(lease, null, input.pendingAttachmentIds)
+      if (!inspectResult.ok) return inspectResult.error
+
       const updatedAt = nowIso()
       savedDefaults.set(slot, {
         modelId: nextStoredModelId,
@@ -1273,9 +1687,243 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
         updatedAt,
       })
 
-      const nextSnapshot = resolveProviderDefaults(lease, provider)
+      const resolvedSnapshot = resolveProviderDefaults(lease, provider)
+      const resolvedModel = provider.models.find((m) => m.id === resolvedSnapshot.modelId) ?? null
+      const nextSnapshot: ChatConversationDefaultsSnapshot = {
+        ...resolvedSnapshot,
+        attachmentWarnings: buildAttachmentWarnings(resolvedModel, inspectResult.items),
+      }
       emit({ type: 'defaults-changed', sessionRevision: lease.sessionRevision, defaults: nextSnapshot })
       return uiOk(nextSnapshot)
+    },
+
+    async selectAttachments(input?: ChatSelectAttachmentsInput) {
+      const lease = requireAuthenticated()
+      if (!lease) return unauthenticatedErr()
+      const source = input?.source ?? 'dialog'
+      if (!VALID_ATTACHMENT_SOURCES.has(source)) {
+        return uiErr('INVALID_INPUT', '不支持的附件导入方式。')
+      }
+
+      let conversation: MutableConversationState | null = null
+      if (input?.conversationId !== undefined) {
+        const lookup = resolveOwnedConversation(input.conversationId, lease)
+        if (!lookup.ok) return lookup.error
+        conversation = lookup.entry
+      }
+
+      if (input?.simulateCancel) {
+        return uiOk<ChatSelectAttachmentsResult>({
+          canceled: true,
+          added: [],
+          limits: DEFAULT_ATTACHMENT_LIMITS,
+        })
+      }
+
+      let targetProvider: ChatProviderOption | undefined
+      if (conversation) {
+        targetProvider = findProvider(conversation.detail.providerId)
+      } else if (input?.providerId !== undefined) {
+        targetProvider = findProvider(input.providerId)
+        if (!targetProvider) {
+          return uiErr('PROVIDER_UNAVAILABLE', '未找到指定的对话工具。')
+        }
+      } else {
+        const all = currentCatalog(true)
+        const defState = resolveDefaultProviderState(lease, all, all.filter((p) => p.homepageFeatured))
+        if (defState.defaultProviderId) {
+          targetProvider = all.find((p) => p.id === defState.defaultProviderId)
+        }
+      }
+
+      let targetModel: ChatModelOption | null = null
+      if (targetProvider) {
+        const fallbackModelId = conversation
+          ? conversation.detail.modelId
+          : resolveProviderDefaults(lease, targetProvider).modelId
+        const desiredModelId = input?.modelId ?? fallbackModelId
+        if (input?.modelId !== undefined) {
+          const explicit = targetProvider.models.find((m) => m.id === input.modelId)
+          if (!explicit) {
+            return uiErr('MODEL_UNAVAILABLE', '当前工具不支持所选模型，请重新选择模型。')
+          }
+          targetModel = explicit
+        } else if (desiredModelId) {
+          targetModel =
+            targetProvider.models.find((m) => m.id === desiredModelId) ??
+            targetProvider.models.find((m) => m.isDefault) ??
+            targetProvider.models[0] ??
+            null
+        }
+      }
+
+      const effectiveAllowedKinds = input?.allowedKinds ?? DEFAULT_ATTACHMENT_LIMITS.allowedKinds
+      if (
+        effectiveAllowedKinds.length === 0 ||
+        effectiveAllowedKinds.some((kind) => !DEFAULT_ATTACHMENT_LIMITS.allowedKinds.includes(kind))
+      ) {
+        return uiErr('INVALID_INPUT', '允许的附件类型配置有误。')
+      }
+
+      const draftItems =
+        input?.items !== undefined
+          ? input.items
+          : source === 'dialog'
+            ? effectiveAllowedKinds.includes('text')
+              ? [{ name: 'selected-sample.txt', kind: 'text' as const, mimeType: 'text/plain', sizeBytes: 1024 }]
+              : [{ name: 'selected-image.png', kind: 'image' as const, mimeType: 'image/png', sizeBytes: 2048 }]
+            : []
+
+      if (draftItems.length === 0) {
+        return uiErr('INVALID_INPUT', source === 'dialog' ? '请选择至少一个有效附件。' : '未检测到可暂存的粘贴或拖放附件。')
+      }
+
+      const existingInspect = inspectStagedAttachments(
+        lease,
+        conversation?.detail.conversationId ?? null,
+        input?.existingAttachmentIds,
+      )
+      if (!existingInspect.ok) return existingInspect.error
+
+      for (const draft of draftItems) {
+        const cleanName = typeof draft.name === 'string' ? draft.name.trim() : ''
+        if (!cleanName) {
+          return uiErr('INVALID_INPUT', '附件名称不能为空。')
+        }
+        if (!effectiveAllowedKinds.includes(draft.kind)) {
+          return uiErr('INVALID_INPUT', `不支持添加类型为 ${draft.kind} 的附件。`)
+        }
+        if (!Number.isFinite(draft.sizeBytes) || draft.sizeBytes <= 0) {
+          return uiErr('INVALID_INPUT', '附件大小必须为大于 0 的有效字节数。')
+        }
+        if (draft.kind === 'image' && targetModel && !targetModel.supportsImages) {
+          return uiErr(
+            'ATTACHMENT_IMAGES_UNSUPPORTED',
+            `当前所选模型（${targetModel.displayName}）不支持接收图片，请切换支持图片的模型或改传文字与文件。`,
+          )
+        }
+        if (draft.sizeBytes > DEFAULT_ATTACHMENT_LIMITS.maxSingleFileBytes) {
+          return uiErr(
+            'ATTACHMENT_LIMIT_EXCEEDED',
+            `单个附件大小不能超过 ${DEFAULT_ATTACHMENT_LIMITS.maxSingleFileBytes} 字节。`,
+          )
+        }
+      }
+
+      const existingCount = existingInspect.items.length
+      const existingBytes = existingInspect.items.reduce((sum, item) => sum + item.sizeBytes, 0)
+      const draftBytes = draftItems.reduce((sum, item) => sum + item.sizeBytes, 0)
+      if (existingCount + draftItems.length > DEFAULT_ATTACHMENT_LIMITS.maxCount) {
+        return uiErr(
+          'ATTACHMENT_LIMIT_EXCEEDED',
+          `单次最多可附带 ${DEFAULT_ATTACHMENT_LIMITS.maxCount} 个附件。`,
+        )
+      }
+      if (existingBytes + draftBytes > DEFAULT_ATTACHMENT_LIMITS.maxTotalBytes) {
+        return uiErr(
+          'ATTACHMENT_LIMIT_EXCEEDED',
+          `附件总大小不能超过 ${DEFAULT_ATTACHMENT_LIMITS.maxTotalBytes} 字节。`,
+        )
+      }
+
+      const ownerSlot = accountSlot(lease)
+      const added: ChatMessageAttachmentInput[] = []
+      for (const draft of draftItems) {
+        sequence += 1
+        const attachmentId = `att-r${lease.sessionRevision}-${sequence}`
+        const mime = typeof draft.mimeType === 'string' && draft.mimeType.trim() ? draft.mimeType.trim() : undefined
+        const ref: ChatMessageAttachmentInput = {
+          attachmentId,
+          name: draft.name.trim(),
+          kind: draft.kind,
+          ...(mime ? { mimeType: mime } : {}),
+          sizeBytes: draft.sizeBytes,
+        }
+        stagedAttachments.set(attachmentId, {
+          ref,
+          ownerSlot,
+          sessionRevision: lease.sessionRevision,
+          conversationId: conversation?.detail.conversationId ?? null,
+        })
+        added.push(ref)
+      }
+
+      return uiOk<ChatSelectAttachmentsResult>({
+        canceled: false,
+        added,
+        limits: DEFAULT_ATTACHMENT_LIMITS,
+      })
+    },
+
+    async removeAttachment(input: ChatRemoveAttachmentInput) {
+      const lease = requireAuthenticated()
+      if (!lease) return unauthenticatedErr()
+      const attachmentId = typeof input?.attachmentId === 'string' ? input.attachmentId.trim() : ''
+      if (!attachmentId) {
+        return uiErr('INVALID_INPUT', '请指定要移除的附件标识。')
+      }
+      if (input?.conversationId !== undefined) {
+        const lookup = resolveOwnedConversation(input.conversationId, lease)
+        if (!lookup.ok) return lookup.error
+      }
+      if (retiredAttachments.has(attachmentId)) {
+        return uiErr('ACCOUNT_SWITCHED', '当前账号会话状态已变更，原暂存附件已失效。', { actionHint: 'none' })
+      }
+      const staged = stagedAttachments.get(attachmentId)
+      if (!staged) {
+        return uiErr('ATTACHMENT_NOT_FOUND', '未找到对应的暂存附件，或已被移除。')
+      }
+      if (staged.ownerSlot !== accountSlot(lease)) {
+        return uiErr('ACCOUNT_SWITCHED', '该附件属于其他账号会话，当前账号无权移除。', { actionHint: 'none' })
+      }
+      if (
+        input?.conversationId !== undefined &&
+        staged.conversationId !== null &&
+        staged.conversationId !== input.conversationId
+      ) {
+        return uiErr('ATTACHMENT_NOT_FOUND', '该对话中未找到对应的暂存附件。')
+      }
+      stagedAttachments.delete(attachmentId)
+      removedAttachments.add(attachmentId)
+      return uiOk<ChatRemoveAttachmentResult>({
+        attachmentId,
+        removed: true,
+      })
+    },
+
+    async selectProjectFolder(input?: ChatSelectProjectFolderInput) {
+      const lease = requireAuthenticated()
+      if (!lease) return unauthenticatedErr()
+      if (input?.conversationId !== undefined) {
+        const lookup = resolveOwnedConversation(input.conversationId, lease)
+        if (!lookup.ok) return lookup.error
+      }
+      if (input?.simulateCancel) {
+        return uiOk<ChatSelectProjectFolderResult>({
+          canceled: true,
+          folder: null,
+        })
+      }
+      const displayName =
+        typeof input?.simulatedDisplayName === 'string' && input.simulatedDisplayName.trim()
+          ? input.simulatedDisplayName.trim()
+          : 'selected-project'
+      sequence += 1
+      const folderId = `folder-r${lease.sessionRevision}-${sequence}`
+      const ref: ChatProjectFolderRef = {
+        folderId,
+        displayName,
+        isDefaultWorkspace: false,
+      }
+      stagedFolders.set(folderId, {
+        ref,
+        ownerSlot: accountSlot(lease),
+        sessionRevision: lease.sessionRevision,
+      })
+      return uiOk<ChatSelectProjectFolderResult>({
+        canceled: false,
+        folder: ref,
+      })
     },
 
     async listConversations(input) {
@@ -1314,9 +1962,52 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
           actionHint: 'install-tool',
         })
       }
+      if (provider.availability === 'not-configured') {
+        return uiErr(
+          'TOOL_NOT_CONFIGURED',
+          provider.unavailableReason ?? '该工具尚未完成配置，请先填写可用凭据后再发起对话。',
+          { actionHint: 'configure-tool' },
+        )
+      }
       if (provider.availability !== 'ready') {
         return uiErr('PROVIDER_UNAVAILABLE', provider.unavailableReason ?? '当前工具暂不可用。')
       }
+
+      const targetBillingSourceKind = input.billingSourceKind ?? provider.billingSource.activeSource
+      const matchedSource = targetBillingSourceKind
+        ? provider.billingSource.availableSources.find((s) => s.kind === targetBillingSourceKind)
+        : undefined
+      if (!matchedSource || !matchedSource.available || !matchedSource.configured) {
+        return uiErr('TOOL_NOT_CONFIGURED', '所选计费来源当前不可用或尚未完成配置，请检查后再新建对话。', {
+          actionHint: 'configure-tool',
+        })
+      }
+
+      let resolvedFolder: ChatProjectFolderRef
+      if (input.projectFolderId !== undefined && input.projectFolderId !== null) {
+        const cleanFolderId = typeof input.projectFolderId === 'string' ? input.projectFolderId.trim() : ''
+        if (!cleanFolderId) {
+          return uiErr('INVALID_INPUT', '项目目录标识不能为空。')
+        }
+        if (retiredFolders.has(cleanFolderId)) {
+          return uiErr('ACCOUNT_SWITCHED', '当前账号会话状态已变更，原项目目录选择已失效。', { actionHint: 'none' })
+        }
+        if (cleanFolderId === DEFAULT_PROJECT_FOLDER.folderId) {
+          resolvedFolder = DEFAULT_PROJECT_FOLDER
+        } else {
+          const stagedFolder = stagedFolders.get(cleanFolderId)
+          if (!stagedFolder) {
+            return uiErr('INVALID_INPUT', '未找到对应的项目目录选择记录，请重新选择目录。')
+          }
+          if (stagedFolder.ownerSlot !== accountSlot(lease)) {
+            return uiErr('ACCOUNT_SWITCHED', '该项目目录选择属于其他账号会话，当前账号无权引用。', { actionHint: 'none' })
+          }
+          resolvedFolder = stagedFolder.ref
+        }
+      } else {
+        resolvedFolder = defaultFolderForLabel(input.projectLabel ?? null)
+      }
+
       const defaults = resolveProviderDefaults(lease, provider)
       const modelCheck = validateModelAndEffort(
         provider,
@@ -1339,8 +2030,10 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
         conversationId,
         owner: { siteId: lease.siteId, userId: lease.userId },
         providerId: provider.id,
+        billingSourceKind: matchedSource.kind,
         title: input.title?.trim() || `${provider.displayName} 新对话`,
-        projectLabel: input.projectLabel ?? null,
+        projectLabel: input.projectLabel !== undefined ? input.projectLabel : resolvedFolder.displayName,
+        projectFolder: resolvedFolder,
         runState: 'idle',
         activeTurnId: null,
         modelId: modelCheck.modelId,
@@ -1382,6 +2075,14 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
       const interCheck = validateInteractionMode(provider, input.interactionMode, entry.detail.interactionMode)
       if (!interCheck.ok) return interCheck.error
 
+      const attachmentInspect = inspectStagedAttachments(
+        lease,
+        entry.detail.conversationId,
+        input.pendingAttachmentIds,
+      )
+      if (!attachmentInspect.ok) return attachmentInspect.error
+      const nextModel = provider.models.find((m) => m.id === modelCheck.modelId) ?? null
+
       entry.detail = {
         ...entry.detail,
         modelId: modelCheck.modelId,
@@ -1401,6 +2102,9 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
         selectedPermissionMode: entry.detail.permissionMode,
         interactionModeSupport: provider.interactionModeSupport,
         selectedInteractionMode: entry.detail.interactionMode,
+        skillSupport: provider.skillSupport,
+        attachmentLimits: DEFAULT_ATTACHMENT_LIMITS,
+        attachmentWarnings: buildAttachmentWarnings(nextModel, attachmentInspect.items),
         nativeAppAccess: provider.nativeAppAccess,
       })
     },
@@ -1425,15 +2129,121 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
           },
         })
       }
-      if (scenario === 'zero-balance') {
+
+      const boundSource = provider.billingSource.availableSources.find((s) => s.kind === entry.detail.billingSourceKind)
+      if (!boundSource || !boundSource.available || !boundSource.configured) {
         return uiOk<ChatSendMessageResult>({
           accepted: false,
           blocked: {
-            code: 'INSUFFICIENT_BALANCE',
-            customerMessage: '当前账号可用余额不足且没有有效订阅，请先充值或购买订阅。',
-            actionHint: 'topup',
+            code: 'TOOL_NOT_CONFIGURED',
+            customerMessage: '该对话绑定的计费来源当前不可用；已开始的对话不会自动切换工具或计费来源，请检查配置或新建对话。',
+            actionHint: 'configure-tool',
           },
         })
+      }
+
+      if (entry.detail.billingSourceKind === 'xingmang-account') {
+        const hasFunds = reader.hasAvailableFunds ? reader.hasAvailableFunds() : scenario !== 'zero-balance'
+        if (!hasFunds) {
+          return uiOk<ChatSendMessageResult>({
+            accepted: false,
+            blocked: {
+              code: 'INSUFFICIENT_BALANCE',
+              customerMessage: '当前账号可用余额不足且没有有效订阅，请先充值或购买订阅。',
+              actionHint: 'topup',
+            },
+          })
+        }
+      }
+
+      let attachments: ChatMessageAttachmentInput[] | undefined
+      if (input.attachments?.length) {
+        const ownerSlot = accountSlot(lease)
+        const normalized: ChatMessageAttachmentInput[] = []
+        for (const item of input.attachments) {
+          const id = typeof item.attachmentId === 'string' ? item.attachmentId.trim() : ''
+          if (!id) {
+            return uiErr('INVALID_INPUT', '附件标识不能为空。')
+          }
+          if (retiredAttachments.has(id)) {
+            return uiErr('ACCOUNT_SWITCHED', '当前账号会话状态已变更，原暂存附件已失效。', { actionHint: 'none' })
+          }
+          if (removedAttachments.has(id)) {
+            return uiErr('ATTACHMENT_NOT_FOUND', '指定的附件已被移除，请重新选择或移出发送队列。')
+          }
+          const staged = stagedAttachments.get(id)
+          if (staged && staged.ownerSlot !== ownerSlot) {
+            return uiErr('ACCOUNT_SWITCHED', '该附件属于其他账号会话，当前账号无权引用。', { actionHint: 'none' })
+          }
+          const ref: ChatMessageAttachmentInput = staged
+            ? staged.ref
+            : {
+                attachmentId: id,
+                name: typeof item.name === 'string' ? item.name.trim() : '',
+                kind: item.kind,
+                ...(typeof item.mimeType === 'string' && item.mimeType.trim()
+                  ? { mimeType: item.mimeType.trim() }
+                  : {}),
+                sizeBytes: item.sizeBytes,
+              }
+          if (!ref.name || !DEFAULT_ATTACHMENT_LIMITS.allowedKinds.includes(ref.kind)) {
+            return uiErr('INVALID_INPUT', '附件名称或类型格式有误。')
+          }
+          if (!Number.isFinite(ref.sizeBytes) || ref.sizeBytes <= 0) {
+            return uiErr('INVALID_INPUT', '附件大小必须大于 0 字节。')
+          }
+          if (ref.sizeBytes > DEFAULT_ATTACHMENT_LIMITS.maxSingleFileBytes) {
+            return uiErr(
+              'ATTACHMENT_LIMIT_EXCEEDED',
+              `单个附件大小不能超过 ${DEFAULT_ATTACHMENT_LIMITS.maxSingleFileBytes} 字节。`,
+            )
+          }
+          normalized.push(ref)
+        }
+        if (normalized.length > DEFAULT_ATTACHMENT_LIMITS.maxCount) {
+          return uiErr(
+            'ATTACHMENT_LIMIT_EXCEEDED',
+            `单次最多可附带 ${DEFAULT_ATTACHMENT_LIMITS.maxCount} 个附件。`,
+          )
+        }
+        const totalBytes = normalized.reduce((sum, item) => sum + item.sizeBytes, 0)
+        if (totalBytes > DEFAULT_ATTACHMENT_LIMITS.maxTotalBytes) {
+          return uiErr(
+            'ATTACHMENT_LIMIT_EXCEEDED',
+            `附件总大小不能超过 ${DEFAULT_ATTACHMENT_LIMITS.maxTotalBytes} 字节。`,
+          )
+        }
+        attachments = normalized
+      }
+
+      let normalizedSkillIds: readonly string[] | undefined
+      let skillPrefix: '/' | '$' | null = null
+      if (input.skillIds?.length) {
+        const skillSupport = provider.skillSupport
+        if (!skillSupport.supported) {
+          return uiErr('SKILL_UNSUPPORTED', skillSupport.unsupportedReason)
+        }
+        skillPrefix = skillSupport.invocationPrefix
+        const deduped: string[] = []
+        const seen = new Set<string>()
+        for (const rawSkillId of input.skillIds) {
+          const clean = typeof rawSkillId === 'string' ? rawSkillId.trim() : ''
+          if (!clean || !SKILL_ID_PATTERN.test(clean)) {
+            return uiErr('INVALID_INPUT', '技能标识格式有误，请传入不含触发前缀与空白的有效技能标识。')
+          }
+          if (!seen.has(clean)) {
+            seen.add(clean)
+            deduped.push(clean)
+          }
+        }
+        if (deduped.length > skillSupport.maxSkillsPerMessage) {
+          return uiErr('INVALID_INPUT', `单次最多可附带 ${skillSupport.maxSkillsPerMessage} 个技能。`)
+        }
+        normalizedSkillIds = deduped
+      }
+
+      if (!input.text.trim() && !attachments && !normalizedSkillIds) {
+        return uiErr('INVALID_INPUT', '请输入消息内容、选择技能或添加附件后再发送。')
       }
       if (
         entry.detail.runState === 'running' ||
@@ -1457,6 +2267,14 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
       const interCheck = validateInteractionMode(provider, input.interactionMode, entry.detail.interactionMode)
       if (!interCheck.ok) return interCheck.error
 
+      const targetModel = provider.models.find((m) => m.id === modelCheck.modelId) ?? null
+      if (attachments?.some((item) => item.kind === 'image') && targetModel && !targetModel.supportsImages) {
+        return uiErr(
+          'ATTACHMENT_IMAGES_UNSUPPORTED',
+          `当前所选模型（${targetModel.displayName}）不支持接收图片，请手动移除已选图片或切换到支持图片的模型后再发送。`,
+        )
+      }
+
       const guardConvId = scopedId('conv-failure-guard', lease.sessionRevision)
       if (scenario === 'failure' && (input.conversationId === guardConvId || input.conversationId === 'conv-failure-guard' || input.text.includes('拦截'))) {
         return uiOk<ChatSendMessageResult>({
@@ -1479,6 +2297,8 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
         turnId,
         role: 'user',
         content: input.text,
+        ...(normalizedSkillIds ? { skillIds: normalizedSkillIds } : {}),
+        ...(attachments ? { attachments } : {}),
         createdAt: timestamp,
         status: 'completed',
       }
@@ -1505,6 +2325,20 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
       }
       activeTurns.set(entry.detail.conversationId, handle)
 
+      const isStillActive = (): boolean =>
+        !handle.cancelled &&
+        activeTurns.get(entry.detail.conversationId) === handle &&
+        currentRevision() === rev &&
+        requireAuthenticated()?.userId === lease.userId &&
+        conversations.get(entry.detail.conversationId) === entry &&
+        entry.detail.activeTurnId === turnId &&
+        entry.detail.runState === 'running'
+
+      const isSameScope = (): boolean =>
+        currentRevision() === rev &&
+        requireAuthenticated()?.userId === lease.userId &&
+        conversations.get(entry.detail.conversationId) === entry
+
       emit({
         type: 'turn-started',
         sessionRevision: rev,
@@ -1512,13 +2346,22 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
         turnId,
         message: userMessage,
       })
+      if (!isStillActive()) {
+        clearHandle(handle)
+        return uiOk<ChatSendMessageResult>({
+          accepted: true,
+          conversationId: entry.detail.conversationId,
+          turnId,
+          userMessageId,
+        })
+      }
+
       emit({
         type: 'conversation-updated',
         sessionRevision: rev,
         conversation: toSummary(entry.detail),
       })
-
-      if (handle.cancelled || currentRevision() !== rev || entry.detail.activeTurnId !== turnId) {
+      if (!isStillActive()) {
         clearHandle(handle)
         return uiOk<ChatSendMessageResult>({
           accepted: true,
@@ -1553,13 +2396,25 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
           messages: [...entry.detail.messages, failMsg],
         }
         emit({ type: 'turn-failed', sessionRevision: rev, conversationId: entry.detail.conversationId, turnId, error: netErr })
-        emit({ type: 'conversation-updated', sessionRevision: rev, conversation: toSummary(entry.detail) })
+        if (isSameScope()) {
+          emit({ type: 'conversation-updated', sessionRevision: rev, conversation: toSummary(entry.detail) })
+        }
         return uiErr('NETWORK_ERROR', netErr.customerMessage, { retryable: true, actionHint: 'retry' })
       }
 
       const assistantId = `msg-assistant-r${rev}-${sequence}`
       const reasoningId = `msg-reasoning-r${rev}-${sequence}`
-      const replyText = `已使用 ${modelCheck.modelId} 处理你的请求：${input.text}`
+      const translatedSkills =
+        normalizedSkillIds && skillPrefix
+          ? normalizedSkillIds.map((skillId) => `${skillPrefix}${skillId}`).join(' ')
+          : ''
+      const displayInput = [
+        translatedSkills ? `已触发技能 ${translatedSkills}` : '',
+        input.text.trim() || (!translatedSkills ? `附件（${attachments?.map((item) => item.name).join('、') ?? ''}）` : ''),
+      ]
+        .filter(Boolean)
+        .join('；')
+      const replyText = `已使用 ${modelCheck.modelId} 处理你的请求：${displayInput}`
       const partialDelta = replyText.slice(0, Math.max(1, Math.floor(replyText.length / 2)))
       const remainingDelta = replyText.slice(partialDelta.length)
       const nextContext =
@@ -1575,13 +2430,6 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
               breakdown: [{ name: '对话历史', tokens: 28_500, percentage: 14.3 }],
             } as const)
 
-      const isStillActive = (): boolean =>
-        !handle.cancelled &&
-        currentRevision() === rev &&
-        requireAuthenticated()?.userId === lease.userId &&
-        entry.detail.activeTurnId === turnId &&
-        entry.detail.runState === 'running'
-
       const step1 = (): void => {
         if (!isStillActive()) return
         if (modelCheck.reasoningEffort) {
@@ -1593,6 +2441,7 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
             messageId: reasoningId,
             delta: `思考强度(${modelCheck.reasoningEffort})分析中...`,
           })
+          if (!isStillActive()) return
         }
         const streamingMessage: ChatMessageRecord = {
           messageId: assistantId,
@@ -1615,11 +2464,11 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
           messageId: assistantId,
           delta: partialDelta,
         })
+        if (!isStillActive()) return
       }
 
       const step2 = (): void => {
         if (!isStillActive()) return
-        clearHandle(handle)
         if (remainingDelta) {
           emit({
             type: 'message-delta',
@@ -1629,7 +2478,9 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
             messageId: assistantId,
             delta: remainingDelta,
           })
+          if (!isStillActive()) return
         }
+        clearHandle(handle)
         const doneAt = nowIso()
         const assistantMessage: ChatMessageRecord = {
           messageId: assistantId,
@@ -1654,6 +2505,7 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
           conversationId: entry.detail.conversationId,
           contextUsage: nextContext,
         })
+        if (!isSameScope()) return
         emit({
           type: 'turn-completed',
           sessionRevision: rev,
@@ -1662,6 +2514,7 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
           message: assistantMessage,
           contextUsage: nextContext,
         })
+        if (!isSameScope()) return
         emit({
           type: 'conversation-updated',
           sessionRevision: rev,
@@ -1673,11 +2526,13 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
       const delayMs = reader.getTurnStepDelayMs ? Math.max(1, reader.getTurnStepDelayMs()) : 20
       handle.timers.push(
         setTimeout(() => {
+          if (handle.cancelled || activeTurns.get(entry.detail.conversationId) !== handle) return
           handle.steps.shift()?.()
         }, delayMs),
       )
       handle.timers.push(
         setTimeout(() => {
+          if (handle.cancelled || activeTurns.get(entry.detail.conversationId) !== handle) return
           handle.steps.shift()?.()
         }, delayMs * 2),
       )
@@ -1745,11 +2600,13 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
         turnId: activeTurnId,
         ...(partialMessageId ? { partialMessageId } : {}),
       })
-      emit({
-        type: 'conversation-updated',
-        sessionRevision: rev,
-        conversation: toSummary(entry.detail),
-      })
+      if (currentRevision() === rev && requireAuthenticated()?.userId === lease.userId && conversations.get(entry.detail.conversationId) === entry) {
+        emit({
+          type: 'conversation-updated',
+          sessionRevision: rev,
+          conversation: toSummary(entry.detail),
+        })
+      }
       return uiOk<ChatStopTurnResult>({
         conversationId: entry.detail.conversationId,
         stoppedTurnId: activeTurnId,
@@ -1846,13 +2703,18 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
         messages: [...entry.detail.messages, assistantMessage],
       }
 
+      const isSameScope = (): boolean =>
+        currentRevision() === rev &&
+        requireAuthenticated()?.userId === lease.userId &&
+        conversations.get(entry.detail.conversationId) === entry
+
       emit({
         type: 'interactive-request-resolved',
         sessionRevision: rev,
         conversationId: entry.detail.conversationId,
         requestId: input.requestId,
       })
-      if (contextChanged) {
+      if (contextChanged && isSameScope()) {
         emit({
           type: 'context-usage-updated',
           sessionRevision: rev,
@@ -1860,19 +2722,23 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
           contextUsage: nextContextUsage,
         })
       }
-      emit({
-        type: 'turn-completed',
-        sessionRevision: rev,
-        conversationId: entry.detail.conversationId,
-        turnId,
-        message: assistantMessage,
-        contextUsage: nextContextUsage,
-      })
-      emit({
-        type: 'conversation-updated',
-        sessionRevision: rev,
-        conversation: toSummary(entry.detail),
-      })
+      if (isSameScope()) {
+        emit({
+          type: 'turn-completed',
+          sessionRevision: rev,
+          conversationId: entry.detail.conversationId,
+          turnId,
+          message: assistantMessage,
+          contextUsage: nextContextUsage,
+        })
+      }
+      if (isSameScope()) {
+        emit({
+          type: 'conversation-updated',
+          sessionRevision: rev,
+          conversation: toSummary(entry.detail),
+        })
+      }
 
       return uiOk<ChatInteractiveResponseResult>({
         conversationId: entry.detail.conversationId,
@@ -1974,21 +2840,47 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
         snapshot: buildCatalogSnapshot(lease, false),
       })
     },
+    refreshCatalogWithDefault() {
+      const lease = reader.getLease()
+      const rev = currentRevision()
+      if (lease) {
+        const all = currentCatalog(true)
+        const visible = all.filter((p) => p.homepageFeatured)
+        emit({
+          type: 'default-provider-changed',
+          sessionRevision: rev,
+          snapshot: resolveDefaultProviderState(lease, all, visible),
+        })
+      }
+      if (currentRevision() === rev) {
+        emit({
+          type: 'providers-changed',
+          sessionRevision: rev,
+          snapshot: buildCatalogSnapshot(lease, false),
+        })
+      }
+    },
     emitAccountReset(lease) {
       const prevRev = lease ? Math.max(1, lease.sessionRevision - 1) : currentRevision()
-      seedScenarioRecords(true, prevRev)
+      seedScenarioRecords(false, prevRev)
       const rev = currentRevision()
       emit({ type: 'account-scope-reset', sessionRevision: rev, lease })
-      emit({
-        type: 'providers-changed',
-        sessionRevision: rev,
-        snapshot: buildCatalogSnapshot(lease, false),
-      })
+      if (currentRevision() === rev) {
+        emit({
+          type: 'providers-changed',
+          sessionRevision: rev,
+          snapshot: buildCatalogSnapshot(lease, false),
+        })
+      }
     },
     async flushTurns() {
       const handles = [...activeTurns.values()]
       for (const handle of handles) {
-        while (!handle.cancelled && handle.steps.length > 0) {
+        while (
+          !handle.cancelled &&
+          activeTurns.get(handle.conversationId) === handle &&
+          handle.steps.length > 0
+        ) {
           const step = handle.steps.shift()
           step?.()
         }

@@ -30,6 +30,7 @@ export interface MockBillingStateReader {
 
 export interface MockBillingController {
   readonly service: BillingDomainService
+  hasAvailableFunds(): boolean
   resetForStateChange(): void
   emitAccountReset(lease: UiAccountLease | null): void
 }
@@ -102,7 +103,7 @@ function resolveSubscriptionRemaining(input: {
   }
   return {
     remainingQuotaStatus: 'known',
-    remainingAmount: roundUsd(Math.max(0, input.amountTotal - input.amountUsed) / input.quotaPerUnit),
+    remainingAmount: Math.max(0, input.amountTotal - input.amountUsed) / input.quotaPerUnit,
   }
 }
 
@@ -303,7 +304,17 @@ export function createMockBillingService(reader: MockBillingStateReader): MockBi
   }
 
   function emit(event: BillingDomainEvent): void {
-    for (const listener of listeners) {
+    if (event.sessionRevision !== reader.getSessionRevision()) {
+      return
+    }
+    const snapshotListeners = [...listeners]
+    for (const listener of snapshotListeners) {
+      if (event.sessionRevision !== reader.getSessionRevision()) {
+        break
+      }
+      if (!listeners.has(listener)) {
+        continue
+      }
       listener(event)
     }
   }
@@ -546,7 +557,7 @@ export function createMockBillingService(reader: MockBillingStateReader): MockBi
         quotaPerUnit: XM_QUOTA_PER_UNIT,
         quotaDisplayType: 'USD',
         usdExchangeRate: XM_USD_EXCHANGE_RATE,
-        displayAmount: roundUsd(xmBalanceQuotaRaw / XM_QUOTA_PER_UNIT),
+        displayAmount: xmBalanceQuotaRaw / XM_QUOTA_PER_UNIT,
       }
     }
     return {
@@ -709,7 +720,9 @@ export function createMockBillingService(reader: MockBillingStateReader): MockBi
       const snapshot = currentBalanceSnapshot(siteId)
       const rev = auth.data.sessionRevision
       emit({ type: 'balance-changed', sessionRevision: rev, balance: snapshot })
-      emit({ type: 'usage-changed', sessionRevision: rev, scope: 'redemption' })
+      if (reader.getSessionRevision() === rev && reader.getLease()?.userId === auth.data.userId) {
+        emit({ type: 'usage-changed', sessionRevision: rev, scope: 'redemption' })
+      }
       return uiOk({ quotaAdded, type: 'balance' })
     },
 
@@ -904,7 +917,9 @@ export function createMockBillingService(reader: MockBillingStateReader): MockBi
       ]
       const rev = auth.data.sessionRevision
       emit({ type: 'balance-changed', sessionRevision: rev, balance: currentBalanceSnapshot(siteId) })
-      emit({ type: 'subscription-changed', sessionRevision: rev, subscription: currentSubscriptionSnapshot() })
+      if (reader.getSessionRevision() === rev && reader.getLease()?.userId === auth.data.userId) {
+        emit({ type: 'subscription-changed', sessionRevision: rev, subscription: currentSubscriptionSnapshot() })
+      }
       return uiOk({ purchased: true })
     },
 
@@ -937,6 +952,22 @@ export function createMockBillingService(reader: MockBillingStateReader): MockBi
 
   return {
     service,
+    hasAvailableFunds() {
+      const scenario = reader.getScenario()
+      const lease = reader.getLease()
+      if (scenario === 'unauthenticated' || !lease) return false
+      const siteId = reader.getSiteId()
+      if (siteId === 'xm' ? xmBalanceQuotaRaw > 0 : apiBalanceUsd > 0) return true
+      if (billingPreference === 'wallet_only') return false
+      const nowMs = nowDate().getTime()
+      return activeSubscriptions.some((sub) => {
+        if (sub.status !== 'active') return false
+        const endsMs = Date.parse(sub.endsAt)
+        if (!Number.isFinite(endsMs) || endsMs <= nowMs) return false
+        if (sub.remainingQuotaStatus === 'unlimited' || sub.remainingQuotaStatus === 'unknown') return true
+        return sub.remainingAmount !== null && sub.remainingAmount > 0
+      })
+    },
     resetForStateChange() {
       resetAccountData(false)
     },

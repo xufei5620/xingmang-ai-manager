@@ -12,6 +12,7 @@ export const MOCK_UI_SCENARIOS = [
   'unsubscribed',
   'stale-defaults',
   'tool-not-installed',
+  'no-deepseek',
   'context-unknown',
   'awaiting-answer',
   'failure',
@@ -41,6 +42,9 @@ export interface MockUiBackend {
   getSessionRevision(): number
   switchAccount(nextLease: UiAccountLease | null): void
   setRemovedProviders(providerIds: readonly string[]): void
+  setOwnDeepSeekCredentialConfigured(configured: boolean): void
+  setSiteDeepSeekAvailable(available: boolean | null): void
+  setProviderSkillSupport(providerId: string, supported: boolean): void
   flushTurns(): Promise<void>
 }
 
@@ -53,6 +57,9 @@ export function createMockUiBackend(options?: MockUiBackendOptions): MockUiBacke
   let platform: UiPlatformId = options?.platform ?? 'windows'
   let removedProviders: readonly string[] = []
   let revision = 1
+  const ownDeepSeekCredentials = new Map<string, boolean>()
+  const unsupportedSkillProviders = new Set<string>()
+  let siteDeepSeekOverride: boolean | null = null
   const defaultUserId = options?.userId ?? 10001
   const nowClock: UiClock = options?.now ?? (() => new Date())
   const stepDelayMs = Math.max(0, options?.turnStepDelayMs ?? 20)
@@ -62,6 +69,10 @@ export function createMockUiBackend(options?: MockUiBackendOptions): MockUiBacke
       ? null
       : { siteId, userId: defaultUserId, sessionRevision: revision }
 
+  function accountSlot(targetLease: UiAccountLease | null): string | null {
+    return targetLease ? `${targetLease.siteId}:${targetLease.userId}` : null
+  }
+
   const stateReader = {
     getScenario: () => scenario,
     getLease: () => lease,
@@ -69,12 +80,21 @@ export function createMockUiBackend(options?: MockUiBackendOptions): MockUiBacke
     getPlatform: () => platform,
     getSessionRevision: () => revision,
     getRemovedProviders: () => removedProviders,
+    getUnsupportedSkillProviders: () => [...unsupportedSkillProviders],
+    isOwnDeepSeekCredentialConfigured: (targetLease: UiAccountLease | null) => {
+      const slot = accountSlot(targetLease)
+      return slot ? Boolean(ownDeepSeekCredentials.get(slot)) : false
+    },
+    isSiteDeepSeekAvailable: () => (siteDeepSeekOverride !== null ? siteDeepSeekOverride : scenario !== 'no-deepseek'),
     now: () => nowClock(),
     getTurnStepDelayMs: () => stepDelayMs,
   }
 
-  const chatController = createMockChatService(stateReader)
   const billingController = createMockBillingService(stateReader)
+  const chatController = createMockChatService({
+    ...stateReader,
+    hasAvailableFunds: () => billingController.hasAvailableFunds(),
+  })
 
   return {
     chat: chatController.service,
@@ -83,6 +103,7 @@ export function createMockUiBackend(options?: MockUiBackendOptions): MockUiBacke
     setScenario(next) {
       const wasAuthenticated = lease !== null
       scenario = next
+      siteDeepSeekOverride = null
       if (next === 'unauthenticated') {
         revision += 1
         lease = null
@@ -104,6 +125,7 @@ export function createMockUiBackend(options?: MockUiBackendOptions): MockUiBacke
     setSiteId(next) {
       const changed = siteId !== next
       siteId = next
+      siteDeepSeekOverride = null
       if (changed) {
         revision += 1
         if (lease) {
@@ -144,6 +166,25 @@ export function createMockUiBackend(options?: MockUiBackendOptions): MockUiBacke
     },
     setRemovedProviders(providerIds) {
       removedProviders = [...providerIds]
+      chatController.refreshCatalogWithDefault()
+    },
+    setOwnDeepSeekCredentialConfigured(configured) {
+      const slot = accountSlot(lease)
+      if (slot) {
+        ownDeepSeekCredentials.set(slot, configured)
+      }
+      chatController.refreshCatalogWithDefault()
+    },
+    setSiteDeepSeekAvailable(available) {
+      siteDeepSeekOverride = available
+      chatController.refreshCatalogWithDefault()
+    },
+    setProviderSkillSupport(providerId, supported) {
+      if (supported) {
+        unsupportedSkillProviders.delete(providerId)
+      } else {
+        unsupportedSkillProviders.add(providerId)
+      }
       chatController.refreshCatalog()
     },
     async flushTurns() {

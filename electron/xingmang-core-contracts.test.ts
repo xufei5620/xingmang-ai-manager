@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { describe, expect, it } from 'vitest'
 import {
+  CHAT_BUILTIN_DEFAULT_PROVIDER_ID,
   CHAT_INTERACTION_MODES,
   CHAT_PERMISSION_MODES,
   MOCK_UI_SCENARIOS,
@@ -113,7 +114,7 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
     expect(backToDefault.data.selectedPermissionMode).toBe('full-access')
 
     const unsupportedCreate = await backend.chat.createConversation({
-      providerId: 'grok',
+      providerId: 'dsh',
       interactionMode: 'plan',
     })
     expect(unsupportedCreate.ok).toBe(false)
@@ -122,7 +123,7 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
     }
   })
 
-  it('2620-1: supports global defaultProvider read/write, catalog sync, and missing provider notices', async () => {
+  it('2620-1: supports global defaultProvider read/write, catalog sync, view-scoped fallback, and missing provider notices', async () => {
     const backend = createMockUiBackend({ scenario: 'ready' })
     const events: ChatDomainEvent[] = []
     const unsub = backend.chat.subscribe((ev) => events.push(ev))
@@ -130,7 +131,7 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
     const initialDefault = await backend.chat.getDefaultProvider()
     expect(initialDefault.ok).toBe(true)
     if (!initialDefault.ok) return
-    expect(initialDefault.data.defaultProviderId).toBe('claude')
+    expect(initialDefault.data.defaultProviderId).toBe(CHAT_BUILTIN_DEFAULT_PROVIDER_ID)
     expect(initialDefault.data.missingNotice).toBeNull()
 
     const setCodex = await backend.chat.setDefaultProvider({ providerId: 'codex' })
@@ -160,32 +161,80 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
     const fallbackEvent = events.find((e) => e.type === 'providers-changed')
     expect(fallbackEvent?.type).toBe('providers-changed')
     if (fallbackEvent?.type === 'providers-changed') {
-      expect(fallbackEvent.snapshot.defaultProviderId).toBe('claude')
+      expect(fallbackEvent.snapshot.defaultProviderId).toBe('dsh')
       expect(fallbackEvent.snapshot.missingDefaultProviderNotice).toMatchObject({
         field: 'provider',
         previousValue: 'codex',
-        fallbackValue: 'claude',
+        fallbackValue: 'dsh',
       })
     }
 
     const fallbackRead = await backend.chat.getDefaultProvider()
     expect(fallbackRead.ok).toBe(true)
     if (fallbackRead.ok) {
-      expect(fallbackRead.data.defaultProviderId).toBe('claude')
+      expect(fallbackRead.data.defaultProviderId).toBe('dsh')
       expect(fallbackRead.data.missingNotice).toMatchObject({
         field: 'provider',
         previousValue: 'codex',
-        fallbackValue: 'claude',
+        fallbackValue: 'dsh',
       })
     }
+
+    // 首页五家清单中未完成接入的工具（grok / antigravity）暂不可设为默认；移除可用三家后绝不自动回落至不可用项
+    const rejectGrokDefault = await backend.chat.setDefaultProvider({ providerId: 'grok' })
+    const rejectAgyDefault = await backend.chat.setDefaultProvider({ providerId: 'antigravity' })
+    expect(!rejectGrokDefault.ok && rejectGrokDefault.error.code).toBe('PROVIDER_UNAVAILABLE')
+    expect(!rejectAgyDefault.ok && rejectAgyDefault.error.code).toBe('PROVIDER_UNAVAILABLE')
+
+    const freshNoReady = createMockUiBackend({ scenario: 'ready' })
+    const noReadyEvents: ChatDomainEvent[] = []
+    freshNoReady.chat.subscribe((ev) => noReadyEvents.push(ev))
+    freshNoReady.setRemovedProviders(['dsh', 'codex', 'claude'])
+
+    const onlyUnavailEvent = noReadyEvents.find((e) => e.type === 'providers-changed')
+    expect(onlyUnavailEvent?.type).toBe('providers-changed')
+    if (onlyUnavailEvent?.type === 'providers-changed') {
+      expect(onlyUnavailEvent.snapshot.providers.map((p) => p.id)).toEqual(['grok', 'antigravity'])
+      expect(onlyUnavailEvent.snapshot.defaultProviderId).toBeNull()
+    }
+    const onlyUnavailList = await freshNoReady.chat.listProviders()
+    const onlyUnavailDef = await freshNoReady.chat.getDefaultProvider()
+    expect(onlyUnavailList.ok && onlyUnavailList.data.providers.map((p) => p.id)).toEqual(['grok', 'antigravity'])
+    expect(onlyUnavailList.ok && onlyUnavailList.data.defaultProviderId).toBeNull()
+    expect(onlyUnavailDef.ok && onlyUnavailDef.data.defaultProviderId).toBeNull()
+
+    freshNoReady.setRemovedProviders(['dsh', 'codex', 'claude', 'grok', 'antigravity'])
+    const allEmptyList = await freshNoReady.chat.listProviders({ includeUnverified: true })
+    const allEmptyDef = await freshNoReady.chat.getDefaultProvider({ includeUnverified: true })
+    expect(allEmptyList.ok && allEmptyList.data.providers).toEqual([])
+    expect(allEmptyList.ok && allEmptyList.data.defaultProviderId).toBeNull()
+    expect(allEmptyDef.ok && allEmptyDef.data.defaultProviderId).toBeNull()
 
     const staleBackend = createMockUiBackend({ scenario: 'stale-defaults' })
     const staleDefault = await staleBackend.chat.getDefaultProvider()
     expect(staleDefault.ok).toBe(true)
     if (staleDefault.ok) {
-      expect(staleDefault.data.defaultProviderId).toBe('claude')
+      expect(staleDefault.data.defaultProviderId).toBe('dsh')
       expect(staleDefault.data.missingNotice?.field).toBe('provider')
       expect(staleDefault.data.missingNotice?.previousValue).toBe('legacy-provider')
+    }
+
+    staleBackend.setRemovedProviders(['dsh', 'codex', 'claude'])
+    const staleNoReady = await staleBackend.chat.getDefaultProvider()
+    expect(staleNoReady.ok).toBe(true)
+    if (staleNoReady.ok) {
+      expect(staleNoReady.data.defaultProviderId).toBeNull()
+      expect(staleNoReady.data.missingNotice?.fallbackValue).toBeNull()
+      expect(staleNoReady.data.missingNotice?.customerMessage).toContain('且当前暂无可用的默认工具')
+    }
+
+    staleBackend.setRemovedProviders(['dsh', 'codex', 'claude', 'grok', 'antigravity'])
+    const staleAllRemoved = await staleBackend.chat.getDefaultProvider({ includeUnverified: true })
+    expect(staleAllRemoved.ok).toBe(true)
+    if (staleAllRemoved.ok) {
+      expect(staleAllRemoved.data.defaultProviderId).toBeNull()
+      expect(staleAllRemoved.data.missingNotice?.fallbackValue).toBeNull()
+      expect(staleAllRemoved.data.missingNotice?.customerMessage).toContain('且当前暂无可用的默认工具')
     }
     unsub()
   })
@@ -517,12 +566,39 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
       ...Object.keys(backend.billing.subscription).map((m) => `billing.subscription.${m}`),
     ].sort()
 
+    expect(UI_BACKEND_METHOD_IDS).toHaveLength(36)
     expect([...UI_BACKEND_METHOD_IDS].sort()).toEqual(runtimeMethodIds)
     expect(Object.keys(UI_BACKEND_CAPABILITY_MATRIX).sort()).toEqual(runtimeMethodIds)
+    expect(UI_BACKEND_CAPABILITY_MATRIX['chat.subscribe']?.platforms).toEqual({
+      windows: 'partial',
+      macos: 'partial',
+      linux: 'partial',
+    })
+    expect(UI_BACKEND_CAPABILITY_MATRIX['billing.subscribe']?.platforms).toEqual({
+      windows: 'partial',
+      macos: 'partial',
+      linux: 'unverified',
+    })
 
     const docContent = fs.readFileSync(path.join(repoRoot, 'docs', '1.0', '12-ui-backend-interfaces.md'), 'utf8')
     for (const methodId of UI_BACKEND_METHOD_IDS) {
       expect(docContent.includes(`\`${methodId}\``), `doc missing ${methodId}`).toBe(true)
+    }
+    for (const requiredSnippet of [
+      'structured-agent-session-send-compatibility.ts#L38',
+      'structured-agent-session-prompt-response.ts#L22-L41',
+      'agent-chat-permission-support.ts#L84',
+      'native-chat-agent-profiles.ts#L47-L164',
+      'PROVIDER_UNAVAILABLE',
+      'SKILL_UNSUPPORTED',
+      'INVALID_INPUT',
+      'accepted: false',
+      'includeUnverified',
+      'contextWindowTokens',
+      'antigravity',
+      '本地离线语音输入',
+    ]) {
+      expect(docContent.includes(requiredSnippet), `doc missing ${requiredSnippet}`).toBe(true)
     }
   })
 
@@ -788,6 +864,828 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
       } else {
         expect(providers.ok).toBe(true)
       }
+    }
+  })
+
+  it('codex-review P2: re-checks turn/session state after synchronous event listeners stopTurn or switchAccount', async () => {
+    // 1. 监听器收到 reasoning-delta 时同步 stopTurn，绝不能继续发出 message-delta 或残留 streaming 消息
+    const stopBackend = createMockUiBackend({ scenario: 'ready', turnStepDelayMs: 40 })
+    const stopEvents: ChatDomainEvent[] = []
+    let stoppedTriggered = false
+    const unsub1 = stopBackend.chat.subscribe((ev) => {
+      stopEvents.push(ev)
+      if (ev.type === 'reasoning-delta' && !stoppedTriggered) {
+        stoppedTriggered = true
+        void stopBackend.chat.stopTurn({ conversationId: ev.conversationId, turnId: ev.turnId })
+      }
+    })
+
+    const sent1 = await stopBackend.chat.sendMessage({ conversationId: 'conv-ready-claude', text: '测试同步重入停止' })
+    expect(sent1.ok && sent1.data.accepted).toBe(true)
+    await stopBackend.flushTurns()
+    await new Promise((r) => setTimeout(r, 90))
+
+    expect(stoppedTriggered).toBe(true)
+    expect(stopEvents.map((e) => e.type)).toEqual([
+      'turn-started',
+      'conversation-updated',
+      'reasoning-delta',
+      'turn-stopped',
+      'conversation-updated',
+    ])
+    const afterStopDetail = await stopBackend.chat.getConversation({ conversationId: 'conv-ready-claude' })
+    expect(afterStopDetail.ok).toBe(true)
+    if (afterStopDetail.ok) {
+      expect(afterStopDetail.data.runState).toBe('idle')
+      expect(afterStopDetail.data.activeTurnId).toBeNull()
+      expect(afterStopDetail.data.messages.some((m) => m.status === 'streaming')).toBe(false)
+    }
+    unsub1()
+
+    // 2. 监听器收到 reasoning-delta 时同步切号，旧作用域不得再发出任何增量或完成事件
+    const switchBackend = createMockUiBackend({ scenario: 'ready', turnStepDelayMs: 40 })
+    const oldRev = switchBackend.getSessionRevision()
+    const switchEvents: ChatDomainEvent[] = []
+    let switched = false
+    const unsub2 = switchBackend.chat.subscribe((ev) => {
+      switchEvents.push(ev)
+      if (ev.type === 'reasoning-delta' && !switched) {
+        switched = true
+        switchBackend.switchAccount({ siteId: 'xm', userId: 20002, sessionRevision: oldRev + 1 })
+      }
+    })
+
+    await switchBackend.chat.sendMessage({ conversationId: 'conv-ready-claude', text: '测试回调内切号隔离' })
+    await switchBackend.flushTurns()
+    expect(switched).toBe(true)
+    const staleDeltaOrComplete = switchEvents.filter(
+      (e) => e.sessionRevision === oldRev && (e.type === 'message-delta' || e.type === 'turn-completed'),
+    )
+    expect(staleDeltaOrComplete).toEqual([])
+    unsub2()
+  })
+
+  it('codex-review P2: unlocks zero-balance chat gate after redemption and preserves message attachments', async () => {
+    const backend = createMockUiBackend({ scenario: 'zero-balance', siteId: 'xm' })
+    const blocked = await backend.chat.sendMessage({
+      conversationId: 'conv-ready-claude',
+      text: '零余额尝试发送',
+    })
+    expect(blocked.ok).toBe(true)
+    if (blocked.ok && !blocked.data.accepted) {
+      expect(blocked.data.blocked.code).toBe('INSUFFICIENT_BALANCE')
+    } else {
+      throw new Error('Expected zero-balance sendMessage to be blocked')
+    }
+
+    const redeemed = await backend.billing.topup.redeemTopupCode({ code: 'REFILL-ZERO' })
+    expect(redeemed.ok).toBe(true)
+    const balance = await backend.billing.getBalance()
+    expect(balance.ok && balance.data.displayAmount).toBe(10)
+
+    const emptyInvalid = await backend.chat.sendMessage({
+      conversationId: 'conv-ready-claude',
+      text: '   ',
+    })
+    expect(emptyInvalid.ok).toBe(false)
+    if (!emptyInvalid.ok) {
+      expect(emptyInvalid.error.code).toBe('INVALID_INPUT')
+    }
+
+    const startedEvents: ChatDomainEvent[] = []
+    const unsub = backend.chat.subscribe((ev) => {
+      if (ev.type === 'turn-started') startedEvents.push(ev)
+    })
+
+    const attachment = {
+      attachmentId: 'att-img-1',
+      name: 'design.png',
+      kind: 'image' as const,
+      sizeBytes: 2048,
+    }
+    const resumed = await backend.chat.sendMessage({
+      conversationId: 'conv-ready-claude',
+      text: '',
+      attachments: [attachment],
+    })
+    expect(resumed.ok).toBe(true)
+    expect(resumed.ok && resumed.data.accepted).toBe(true)
+    await backend.flushTurns()
+
+    expect(startedEvents).toHaveLength(1)
+    if (startedEvents[0]?.type === 'turn-started') {
+      expect(startedEvents[0].message.attachments).toEqual([attachment])
+    }
+
+    const detail = await backend.chat.getConversation({ conversationId: 'conv-ready-claude' })
+    expect(detail.ok).toBe(true)
+    if (detail.ok) {
+      const userMsg = detail.data.messages.find((m) => m.role === 'user' && m.attachments?.length)
+      expect(userMsg?.attachments).toEqual([attachment])
+      expect(detail.data.messages.some((m) => m.role === 'assistant' && m.content.includes('design.png'))).toBe(true)
+    }
+    unsub()
+  })
+
+  it('2620-11: sets DeepSeek first with updated specs, billingSource, 4 default cases, mid-conversation lock, and multi-account isolation', async () => {
+    const winBackend = createMockUiBackend({ scenario: 'ready', platform: 'windows' })
+    const featRes = await winBackend.chat.listProviders()
+    expect(featRes.ok).toBe(true)
+    if (!featRes.ok) return
+    expect(featRes.data.providers.map((p) => p.id)).toEqual(['dsh', 'codex', 'claude', 'grok', 'antigravity'])
+    expect(featRes.data.defaultProviderId).toBe('dsh')
+
+    const dsh = featRes.data.providers[0]!
+    expect(dsh.models.map((m) => ({ id: m.id, isDefault: m.isDefault, supportsImages: m.supportsImages }))).toEqual([
+      { id: 'deepseek-flash', isDefault: true, supportsImages: true },
+      { id: 'deepseek-v4-pro', isDefault: false, supportsImages: false },
+    ])
+    expect(dsh.models[0]?.reasoningEfforts?.map((e) => e.id)).toEqual(['off', 'low', 'high', 'max'])
+    expect(dsh.models[0]?.defaultReasoningEffort).toBe('high')
+    expect(dsh.permissionSupport).toEqual({ supported: true, modes: ['ask', 'full-access'], defaultMode: 'ask' })
+    expect(dsh.interactionModeSupport).toEqual({ supported: false })
+    expect(dsh.nativeAppAccess.storageDirectoryKind).toBe('unverified')
+    expect(dsh.nativeAppAccess.nativeDesktopVisibility).toBe('unverified')
+    expect(dsh.nativeAppAccess.canOpenNativeDesktopApp).toBe(true)
+    expect(dsh.nativeAppAccess.canForkToCli).toBe(false)
+    expect(dsh.nativeAppAccess.forkToCliUnavailableReason).toContain('社区作品')
+    expect(dsh.billingSource.activeSource).toBe('xingmang-account')
+    expect(dsh.billingSource.ownCredentialConfigured).toBe(false)
+    expect(JSON.stringify(dsh.billingSource)).not.toMatch(/sk-|password|cookie/i)
+
+    const macBackend = createMockUiBackend({ scenario: 'ready', platform: 'macos' })
+    const linuxBackend = createMockUiBackend({ scenario: 'ready', platform: 'linux' })
+    const macDsh = (await macBackend.chat.listProviders()).ok
+      ? (await macBackend.chat.listProviders())
+      : null
+    const linuxList = await linuxBackend.chat.listProviders()
+    expect(macDsh?.ok && macDsh.data.providers[0]?.nativeAppAccess.canOpenNativeDesktopApp).toBe(true)
+    expect(linuxList.ok && linuxList.data.providers[0]?.nativeAppAccess.canOpenNativeDesktopApp).toBe(false)
+    expect(linuxList.ok && linuxList.data.providers[0]?.nativeAppAccess.nativeDesktopVisibility).toBe('not-visible')
+
+    const createdDsh = await winBackend.chat.createConversation({ providerId: 'dsh' })
+    expect(createdDsh.ok).toBe(true)
+    if (createdDsh.ok) {
+      expect(createdDsh.data.contextUsage).toEqual({ status: 'unknown', reason: 'before-first-reply' })
+      expect(createdDsh.data.billingSourceKind).toBe('xingmang-account')
+      expect(createdDsh.data.projectFolder.isDefaultWorkspace).toBe(true)
+    }
+
+    // 情况 2：仅未安装（not-installed）时默认仍为 dsh
+    const notInstalled = createMockUiBackend({ scenario: 'tool-not-installed' })
+    const niCatalog = await notInstalled.chat.listProviders()
+    expect(niCatalog.ok).toBe(true)
+    if (niCatalog.ok) {
+      expect(niCatalog.data.defaultProviderId).toBe('dsh')
+      expect(niCatalog.data.providers[0]?.availability).toBe('not-installed')
+    }
+
+    // 情况 3：no-deepseek 场景下未填自有凭据，dsh 留表标记 not-configured，默认改用 codex 且给出清晰原因
+    const noDs = createMockUiBackend({ scenario: 'no-deepseek', userId: 10001 })
+    const noDsList = await noDs.chat.listProviders()
+    expect(noDsList.ok).toBe(true)
+    if (!noDsList.ok) return
+    expect(noDsList.data.defaultProviderId).toBe('codex')
+    expect(noDsList.data.missingDefaultProviderNotice?.previousValue).toBe('dsh')
+    expect(noDsList.data.missingDefaultProviderNotice?.fallbackValue).toBe('codex')
+    expect(noDsList.data.missingDefaultProviderNotice?.customerMessage).toContain('自有 DeepSeek 凭据')
+    const noDsProvider = noDsList.data.providers.find((p) => p.id === 'dsh')!
+    expect(noDsProvider.availability).toBe('not-configured')
+    expect(noDsProvider.billingSource.activeSource).toBeNull()
+    expect(noDsProvider.billingSource.ownCredentialConfigured).toBe(false)
+
+    const createBlocked = await noDs.chat.createConversation({ providerId: 'dsh' })
+    expect(createBlocked.ok).toBe(false)
+    if (!createBlocked.ok) expect(createBlocked.error.code).toBe('TOOL_NOT_CONFIGURED')
+
+    // 客户填写自有凭据后，dsh 恢复可用并作为默认；换号 B 不共享凭据也不共享默认选择
+    noDs.setOwnDeepSeekCredentialConfigured(true)
+    const afterOwn = await noDs.chat.listProviders()
+    expect(afterOwn.ok).toBe(true)
+    if (!afterOwn.ok) return
+    expect(afterOwn.data.defaultProviderId).toBe('dsh')
+    expect(afterOwn.data.providers[0]?.billingSource.activeSource).toBe('customer-own-credential')
+    expect(afterOwn.data.providers[0]?.billingSource.ownCredentialConfigured).toBe(true)
+
+    // 以自有凭据创建对话；对话开始后即使自有凭据失效也绝不自动换工具或换扣费来源
+    const ownConv = await noDs.chat.createConversation({ providerId: 'dsh' })
+    expect(ownConv.ok).toBe(true)
+    if (!ownConv.ok) return
+    expect(ownConv.data.billingSourceKind).toBe('customer-own-credential')
+
+    noDs.setOwnDeepSeekCredentialConfigured(false)
+    const midBlocked = await noDs.chat.sendMessage({ conversationId: ownConv.data.conversationId, text: '续聊测试' })
+    expect(midBlocked.ok).toBe(true)
+    if (midBlocked.ok && !midBlocked.data.accepted) {
+      expect(midBlocked.data.blocked.code).toBe('TOOL_NOT_CONFIGURED')
+    } else {
+      throw new Error('Expected mid-conversation locked source to block without auto-switching')
+    }
+
+    // 恢复 A 账号凭据，切换到 B 账号（无自有凭据、显式选 claude），切回 A 后 A 仍独立保持 dsh
+    noDs.setOwnDeepSeekCredentialConfigured(true)
+    noDs.switchAccount({ siteId: 'xm', userId: 20002, sessionRevision: 1 })
+    const bList = await noDs.chat.listProviders()
+    expect(bList.ok && bList.data.defaultProviderId).toBe('codex')
+    expect(bList.ok && bList.data.providers[0]?.availability).toBe('not-configured')
+    await noDs.chat.setDefaultProvider({ providerId: 'claude' })
+
+    noDs.switchAccount({ siteId: 'xm', userId: 10001, sessionRevision: 1 })
+    const aBackList = await noDs.chat.listProviders()
+    expect(aBackList.ok && aBackList.data.defaultProviderId).toBe('dsh')
+    expect(aBackList.ok && aBackList.data.providers[0]?.billingSource.ownCredentialConfigured).toBe(true)
+
+    // 情况 4：即使星芒账号有余额且后续关闭站点 DeepSeek，已绑定星芒账号的对话绝不自动跳到自有凭据
+    const lockTest = createMockUiBackend({ scenario: 'ready' })
+    const xmConv = await lockTest.chat.createConversation({ providerId: 'dsh' })
+    expect(xmConv.ok).toBe(true)
+    if (!xmConv.ok) return
+    lockTest.setOwnDeepSeekCredentialConfigured(true)
+    lockTest.setSiteDeepSeekAvailable(false)
+    const lockedSend = await lockTest.chat.sendMessage({ conversationId: xmConv.data.conversationId, text: '不能自动切源' })
+    expect(lockedSend.ok && !lockedSend.data.accepted && lockedSend.data.blocked.code).toBe('TOOL_NOT_CONFIGURED')
+  })
+
+  it('2620-12: stages/removes dialog/paste/drop attachments without paths, checks limits & model vision compatibility, and selects project folder', async () => {
+    const backend = createMockUiBackend({ scenario: 'ready' })
+    const catalog = await backend.chat.listProviders()
+    expect(catalog.ok).toBe(true)
+    if (!catalog.ok) return
+    const { attachmentLimits, defaultProjectFolder } = catalog.data
+    expect(defaultProjectFolder.isDefaultWorkspace).toBe(true)
+    expect(attachmentLimits.maxCount).toBe(6)
+
+    // 1. 项目目录选择（取消 / 成功不返回本地路径）与创建对话绑定
+    const canceledFolder = await backend.chat.selectProjectFolder({ simulateCancel: true })
+    expect(canceledFolder.ok && canceledFolder.data).toEqual({ canceled: true, folder: null })
+
+    const selectedFolder = await backend.chat.selectProjectFolder({ simulatedDisplayName: 'my-client-app' })
+    expect(selectedFolder.ok).toBe(true)
+    if (!selectedFolder.ok || !selectedFolder.data.folder) return
+    expect(selectedFolder.data.folder.isDefaultWorkspace).toBe(false)
+    expect(selectedFolder.data.folder.displayName).toBe('my-client-app')
+    expect(JSON.stringify(selectedFolder.data)).not.toMatch(/C:\\|\/Users\//i)
+
+    const convRes = await backend.chat.createConversation({
+      providerId: 'dsh',
+      modelId: 'deepseek-flash',
+      projectFolderId: selectedFolder.data.folder.folderId,
+    })
+    expect(convRes.ok).toBe(true)
+    if (!convRes.ok) return
+    expect(convRes.data.projectFolder.folderId).toBe(selectedFolder.data.folder.folderId)
+    expect(convRes.data.projectFolder.displayName).toBe('my-client-app')
+
+    // 2. dialog / paste / drop 暂存附件只返回引用元信息；不收图模型加图报错
+    const dialogCancel = await backend.chat.selectAttachments({ source: 'dialog', simulateCancel: true })
+    expect(dialogCancel.ok && dialogCancel.data.canceled).toBe(true)
+
+    const pasteImg = await backend.chat.selectAttachments({
+      source: 'paste',
+      conversationId: convRes.data.conversationId,
+      items: [{ name: 'clip.png', kind: 'image', mimeType: 'image/png', sizeBytes: 4096 }],
+    })
+    expect(pasteImg.ok).toBe(true)
+    if (!pasteImg.ok) return
+    const imgRef = pasteImg.data.added[0]!
+    expect(Object.keys(imgRef).sort()).toEqual(['attachmentId', 'kind', 'mimeType', 'name', 'sizeBytes'])
+
+    const dropText = await backend.chat.selectAttachments({
+      source: 'drop',
+      conversationId: convRes.data.conversationId,
+      items: [{ name: 'notes.md', kind: 'text', mimeType: 'text/markdown', sizeBytes: 512 }],
+    })
+    expect(dropText.ok).toBe(true)
+    if (!dropText.ok) return
+
+    const v4ImgReject = await backend.chat.selectAttachments({
+      source: 'dialog',
+      providerId: 'dsh',
+      modelId: 'deepseek-v4-pro',
+      items: [{ name: 'photo.jpg', kind: 'image', sizeBytes: 2048 }],
+    })
+    expect(v4ImgReject.ok).toBe(false)
+    if (!v4ImgReject.ok) {
+      expect(v4ImgReject.error.code).toBe('ATTACHMENT_IMAGES_UNSUPPORTED')
+    }
+
+    const v4TextOk = await backend.chat.selectAttachments({
+      source: 'dialog',
+      providerId: 'dsh',
+      modelId: 'deepseek-v4-pro',
+      items: [{ name: 'spec.txt', kind: 'text', sizeBytes: 1024 }],
+    })
+    expect(v4TextOk.ok).toBe(true)
+
+    // 3. 数量与大小上限均按后端下发限制拦截
+    const singleTooLarge = await backend.chat.selectAttachments({
+      source: 'drop',
+      items: [{ name: 'huge.bin', kind: 'file', sizeBytes: attachmentLimits.maxSingleFileBytes + 1 }],
+    })
+    expect(!singleTooLarge.ok && singleTooLarge.error.code).toBe('ATTACHMENT_LIMIT_EXCEEDED')
+
+    const tooMany = await backend.chat.selectAttachments({
+      source: 'dialog',
+      existingAttachmentIds: [imgRef.attachmentId, dropText.data.added[0]!.attachmentId],
+      items: Array.from({ length: attachmentLimits.maxCount - 1 }, (_, i) => ({
+        name: `f-${i}.txt`,
+        kind: 'text' as const,
+        sizeBytes: 100,
+      })),
+    })
+    expect(!tooMany.ok && tooMany.error.code).toBe('ATTACHMENT_LIMIT_EXCEEDED')
+
+    // 4. 切换到纯文字模型 deepseek-v4-pro 时不得悄悄丢弃图片，须保留并返回明确提醒，移除后才能继续发送
+    const switchedToTextOnly = await backend.chat.updateConversationOptions({
+      conversationId: convRes.data.conversationId,
+      modelId: 'deepseek-v4-pro',
+    })
+    expect(switchedToTextOnly.ok).toBe(true)
+    if (!switchedToTextOnly.ok) return
+    expect(switchedToTextOnly.data.attachmentWarnings).toHaveLength(1)
+    expect(switchedToTextOnly.data.attachmentWarnings[0]?.code).toBe('IMAGES_UNSUPPORTED_BY_MODEL')
+    expect(switchedToTextOnly.data.attachmentWarnings[0]?.incompatibleAttachmentIds).toEqual([imgRef.attachmentId])
+
+    const defaultsSwitchedWarn = await backend.chat.updateDefaults({
+      providerId: 'dsh',
+      modelId: 'deepseek-v4-pro',
+      pendingAttachmentIds: [imgRef.attachmentId],
+    })
+    expect(defaultsSwitchedWarn.ok && defaultsSwitchedWarn.data.attachmentWarnings).toHaveLength(1)
+
+    const sendWithWarnedImg = await backend.chat.sendMessage({
+      conversationId: convRes.data.conversationId,
+      text: '带图发给纯文字模型应拦截',
+      attachments: [imgRef],
+    })
+    expect(!sendWithWarnedImg.ok && sendWithWarnedImg.error.code).toBe('ATTACHMENT_IMAGES_UNSUPPORTED')
+
+    const removed = await backend.chat.removeAttachment({
+      attachmentId: imgRef.attachmentId,
+      conversationId: convRes.data.conversationId,
+    })
+    expect(removed.ok && removed.data).toEqual({ attachmentId: imgRef.attachmentId, removed: true })
+
+    const optsAfterRemove = await backend.chat.getProviderOptions({
+      providerId: 'dsh',
+      conversationId: convRes.data.conversationId,
+    })
+    expect(optsAfterRemove.ok && optsAfterRemove.data.attachmentWarnings).toEqual([])
+
+    const sendTextAfterRemove = await backend.chat.sendMessage({
+      conversationId: convRes.data.conversationId,
+      text: '保留文本附件正常发送',
+      attachments: dropText.data.added,
+    })
+    expect(sendTextAfterRemove.ok && sendTextAfterRemove.data.accepted).toBe(true)
+    await backend.flushTurns()
+
+    // 5. 切号后原账号附件与目录标识失效
+    const folderIdToTest = selectedFolder.data.folder.folderId
+    backend.switchAccount({ siteId: 'xm', userId: 20002, sessionRevision: 1 })
+    const crossRemove = await backend.chat.removeAttachment({ attachmentId: dropText.data.added[0]!.attachmentId })
+    const crossFolderCreate = await backend.chat.createConversation({
+      providerId: 'dsh',
+      projectFolderId: folderIdToTest,
+    })
+    expect(!crossRemove.ok && crossRemove.error.code).toBe('ACCOUNT_SWITCHED')
+    expect(!crossFolderCreate.ok && crossFolderCreate.error.code).toBe('ACCOUNT_SWITCHED')
+  })
+
+  it('2620-2 regression: exhaustive 256-case partial-patch matrix preserves omitted stale notices', async () => {
+    const singleBackend = createMockUiBackend({ scenario: 'stale-defaults' })
+    const singleRes = await singleBackend.chat.updateDefaults({ providerId: 'claude', modelId: null })
+    expect(singleRes.ok).toBe(true)
+    if (singleRes.ok) {
+      expect(singleRes.data.missingNotices.map((n) => n.field).sort()).toEqual([
+        'interactionMode',
+        'permissionMode',
+        'reasoningEffort',
+      ])
+    }
+    const singleConv = await singleBackend.chat.createConversation({ providerId: 'claude' })
+    expect(singleConv.ok).toBe(true)
+
+    const modelValues = [undefined, null, 'claude-opus-4-6', 'invalid-model'] as const
+    const effortValues = [undefined, null, 'low', 'invalid-effort'] as const
+    const permValues = [undefined, null, 'auto', 'invalid-perm'] as const
+    const interValues = [undefined, null, 'plan', 'invalid-inter'] as const
+
+    let caseCount = 0
+    for (const modelId of modelValues) {
+      for (const reasoningEffort of effortValues) {
+        for (const permissionMode of permValues) {
+          for (const interactionMode of interValues) {
+            caseCount += 1
+            const b = createMockUiBackend({ scenario: 'stale-defaults' })
+            const evs: ChatDomainEvent[] = []
+            b.chat.subscribe((ev) => evs.push(ev))
+
+            const hasInvalid =
+              modelId === 'invalid-model' ||
+              reasoningEffort === 'invalid-effort' ||
+              permissionMode === 'invalid-perm' ||
+              interactionMode === 'invalid-inter'
+
+            const res = await b.chat.updateDefaults({
+              providerId: 'claude',
+              ...(modelId !== undefined ? { modelId } : {}),
+              ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+              ...(permissionMode !== undefined ? { permissionMode } : {}),
+              ...(interactionMode !== undefined ? { interactionMode } : {}),
+            } as Parameters<typeof b.chat.updateDefaults>[0])
+
+            const expectedRemainingNotices: string[] = []
+            if (modelId === undefined) expectedRemainingNotices.push('model')
+            if (reasoningEffort === undefined) expectedRemainingNotices.push('reasoningEffort')
+            if (permissionMode === undefined) expectedRemainingNotices.push('permissionMode')
+            if (interactionMode === undefined) expectedRemainingNotices.push('interactionMode')
+            expectedRemainingNotices.sort()
+
+            const readBack = await b.chat.getDefaults({ providerId: 'claude' })
+            expect(readBack.ok).toBe(true)
+            if (!readBack.ok) throw new Error('Expected getDefaults ok')
+
+            if (hasInvalid) {
+              expect(res.ok).toBe(false)
+              expect(evs).toEqual([])
+              expect(readBack.data.missingNotices.map((n) => n.field).sort()).toEqual([
+                'interactionMode',
+                'model',
+                'permissionMode',
+                'reasoningEffort',
+              ])
+            } else {
+              expect(res.ok).toBe(true)
+              if (res.ok) {
+                expect(res.data.missingNotices.map((n) => n.field).sort()).toEqual(expectedRemainingNotices)
+                expect(readBack.data.missingNotices.map((n) => n.field).sort()).toEqual(expectedRemainingNotices)
+              }
+              expect(evs).toHaveLength(1)
+              expect(evs[0]?.type).toBe('defaults-changed')
+              const conv = await b.chat.createConversation({ providerId: 'claude' })
+              expect(conv.ok).toBe(true)
+            }
+          }
+        }
+      }
+    }
+    expect(caseCount).toBe(256)
+  })
+
+  it('2620-3 regression: aborts multi-subscriber broadcast on synchronous switchAccount/logout in chat and billing', async () => {
+    // 1. Chat：sub1 在 message-delta 同步切号，sub2 不得收到旧作用域任何增量或终态
+    const chatBackend = createMockUiBackend({ scenario: 'ready', turnStepDelayMs: 30 })
+    const oldChatRev = chatBackend.getSessionRevision()
+    const sub2ChatEvents: ChatDomainEvent[] = []
+    let switchedInChat = false
+    chatBackend.chat.subscribe((ev) => {
+      if (ev.type === 'message-delta' && ev.sessionRevision === oldChatRev && !switchedInChat) {
+        switchedInChat = true
+        chatBackend.switchAccount({ siteId: 'xm', userId: 20002, sessionRevision: oldChatRev + 1 })
+      }
+    })
+    chatBackend.chat.subscribe((ev) => {
+      sub2ChatEvents.push(ev)
+    })
+
+    await chatBackend.chat.sendMessage({ conversationId: 'conv-ready-claude', text: '多订阅同步切号' })
+    sub2ChatEvents.length = 0
+    await chatBackend.flushTurns()
+    expect(switchedInChat).toBe(true)
+    expect(
+      sub2ChatEvents.filter(
+        (e) =>
+          e.sessionRevision === oldChatRev &&
+          (e.type === 'message-delta' || e.type === 'turn-completed' || e.type === 'conversation-updated'),
+      ),
+    ).toEqual([])
+    expect(sub2ChatEvents.some((e) => e.type === 'account-scope-reset' && e.sessionRevision === oldChatRev + 1)).toBe(true)
+
+    // 1b. Chat turn-started 时 sub1 同步退出，sub2 不得收到任何 oldRev 事件（含 turn-started 与 conversation-updated）
+    const chatLogout = createMockUiBackend({ scenario: 'ready', turnStepDelayMs: 30 })
+    const oldLogoutRev = chatLogout.getSessionRevision()
+    const sub2LogoutEvents: ChatDomainEvent[] = []
+    let loggedOutInChat = false
+    chatLogout.chat.subscribe((ev) => {
+      if (ev.type === 'turn-started' && ev.sessionRevision === oldLogoutRev && !loggedOutInChat) {
+        loggedOutInChat = true
+        chatLogout.switchAccount(null)
+      }
+    })
+    chatLogout.chat.subscribe((ev) => {
+      sub2LogoutEvents.push(ev)
+    })
+    await chatLogout.chat.sendMessage({ conversationId: 'conv-ready-claude', text: '首事件同步退出' })
+    await chatLogout.flushTurns()
+    expect(loggedOutInChat).toBe(true)
+    expect(sub2LogoutEvents.filter((e) => e.sessionRevision === oldLogoutRev)).toEqual([])
+    expect(sub2LogoutEvents.some((e) => e.type === 'account-scope-reset' && e.lease === null)).toBe(true)
+
+    // 2. Billing redeemTopupCode：sub1 收到 balance-changed 同步切号，sub2 不得收到旧 balance-changed 或 usage-changed
+    const billingRedeem = createMockUiBackend({ scenario: 'ready', siteId: 'xm' })
+    const oldRedeemRev = billingRedeem.getSessionRevision()
+    const sub2RedeemEvents: BillingDomainEvent[] = []
+    let redeemSwitched = false
+    billingRedeem.billing.subscribe((ev) => {
+      if (ev.type === 'balance-changed' && ev.sessionRevision === oldRedeemRev && !redeemSwitched) {
+        redeemSwitched = true
+        billingRedeem.switchAccount({ siteId: 'xm', userId: 20003, sessionRevision: oldRedeemRev + 1 })
+      }
+    })
+    billingRedeem.billing.subscribe((ev) => {
+      sub2RedeemEvents.push(ev)
+    })
+    await billingRedeem.billing.topup.redeemTopupCode({ code: 'MULTI-SUB-REDEEM' })
+    expect(redeemSwitched).toBe(true)
+    expect(sub2RedeemEvents.filter((e) => e.sessionRevision === oldRedeemRev)).toEqual([])
+    expect(sub2RedeemEvents.some((e) => e.type === 'account-scope-reset' && e.sessionRevision === oldRedeemRev + 1)).toBe(
+      true,
+    )
+
+    // 3. Billing purchaseWithBalance：sub1 收到 balance-changed 同步退出，sub2 不得收到旧 balance-changed 或 subscription-changed
+    const billingBuy = createMockUiBackend({ scenario: 'unsubscribed', siteId: 'xm' })
+    const oldBuyRev = billingBuy.getSessionRevision()
+    const sub2BuyEvents: BillingDomainEvent[] = []
+    let buyLoggedOut = false
+    billingBuy.billing.subscribe((ev) => {
+      if (ev.type === 'balance-changed' && ev.sessionRevision === oldBuyRev && !buyLoggedOut) {
+        buyLoggedOut = true
+        billingBuy.switchAccount(null)
+      }
+    })
+    billingBuy.billing.subscribe((ev) => {
+      sub2BuyEvents.push(ev)
+    })
+    await billingBuy.billing.subscription.purchaseWithBalance({ planId: 102 })
+    expect(buyLoggedOut).toBe(true)
+    expect(sub2BuyEvents.filter((e) => e.sessionRevision === oldBuyRev)).toEqual([])
+    expect(sub2BuyEvents.some((e) => e.type === 'account-scope-reset' && e.lease === null)).toBe(true)
+  })
+
+  it('2620-4 regression: stopping turn 1 in 2nd message-delta and starting turn 2 works under both flushTurns and real timers', async () => {
+    // 1. flushTurns 模式
+    const flushBackend = createMockUiBackend({ scenario: 'ready', turnStepDelayMs: 40 })
+    const flushEvents: ChatDomainEvent[] = []
+    let turn1DeltaCount = 0
+    let turn1Id = ''
+    let turn2Id = ''
+    flushBackend.chat.subscribe((ev) => {
+      flushEvents.push(ev)
+      if (ev.type === 'message-delta' && ev.turnId === turn1Id) {
+        turn1DeltaCount += 1
+        if (turn1DeltaCount === 2) {
+          void flushBackend.chat.stopTurn({ conversationId: ev.conversationId, turnId: turn1Id })
+          void flushBackend.chat
+            .sendMessage({ conversationId: ev.conversationId, text: '第二轮续发' })
+            .then((res) => {
+              if (res.ok && res.data.accepted) turn2Id = res.data.turnId
+            })
+        }
+      }
+    })
+
+    const sent1 = await flushBackend.chat.sendMessage({ conversationId: 'conv-ready-claude', text: '第一轮测试' })
+    expect(sent1.ok && sent1.data.accepted).toBe(true)
+    if (!sent1.ok || !sent1.data.accepted) return
+    turn1Id = sent1.data.turnId
+
+    await flushBackend.flushTurns()
+    expect(turn1DeltaCount).toBe(2)
+    expect(turn2Id).not.toBe('')
+
+    const midConv = await flushBackend.chat.getConversation({ conversationId: 'conv-ready-claude' })
+    expect(midConv.ok && midConv.data.runState).toBe('running')
+    expect(midConv.ok && midConv.data.activeTurnId).toBe(turn2Id)
+
+    await flushBackend.flushTurns()
+    const afterFlush2 = await flushBackend.chat.getConversation({ conversationId: 'conv-ready-claude' })
+    expect(afterFlush2.ok && afterFlush2.data.runState).toBe('idle')
+    expect(flushEvents.some((e) => e.type === 'turn-stopped' && e.turnId === turn1Id)).toBe(true)
+    expect(flushEvents.some((e) => e.type === 'turn-completed' && e.turnId === turn1Id)).toBe(false)
+    expect(flushEvents.some((e) => e.type === 'turn-completed' && e.turnId === turn2Id)).toBe(true)
+
+    // 2. 真实定时器模式
+    const timerBackend = createMockUiBackend({ scenario: 'ready', turnStepDelayMs: 15 })
+    const timerEvents: ChatDomainEvent[] = []
+    let t1Deltas = 0
+    let t1Id = ''
+    let t2Id = ''
+    let doneResolve: (() => void) | null = null
+    const donePromise = new Promise<void>((resolve) => {
+      doneResolve = resolve
+    })
+
+    timerBackend.chat.subscribe((ev) => {
+      timerEvents.push(ev)
+      if (ev.type === 'message-delta' && ev.turnId === t1Id) {
+        t1Deltas += 1
+        if (t1Deltas === 2) {
+          void timerBackend.chat.stopTurn({ conversationId: ev.conversationId, turnId: t1Id })
+          void timerBackend.chat
+            .sendMessage({ conversationId: ev.conversationId, text: '真实定时器第二轮' })
+            .then((res) => {
+              if (res.ok && res.data.accepted) t2Id = res.data.turnId
+            })
+        }
+      }
+      if (ev.type === 'turn-completed' && ev.turnId === t2Id) {
+        doneResolve?.()
+      }
+    })
+
+    const tSent1 = await timerBackend.chat.sendMessage({ conversationId: 'conv-ready-claude', text: '真实定时器第一轮' })
+    expect(tSent1.ok && tSent1.data.accepted).toBe(true)
+    if (!tSent1.ok || !tSent1.data.accepted) return
+    t1Id = tSent1.data.turnId
+
+    await donePromise
+    expect(timerEvents.some((e) => e.type === 'turn-stopped' && e.turnId === t1Id)).toBe(true)
+    expect(timerEvents.some((e) => e.type === 'turn-completed' && e.turnId === t1Id)).toBe(false)
+    expect(timerEvents.some((e) => e.type === 'turn-completed' && e.turnId === t2Id)).toBe(true)
+  })
+
+  it('2620-9 regression: keeps xm raw quota unrounded across 1, 2_499_999, and 2_500_000 thresholds', async () => {
+    const backend = createMockUiBackend({ scenario: 'zero-balance', siteId: 'xm' })
+    await backend.billing.topup.transferAffiliateQuota({ quota: 1 })
+    const bal1 = await backend.billing.getBalance()
+    expect(bal1.ok).toBe(true)
+    if (bal1.ok) {
+      expect(bal1.data.quota).toBe(1)
+      expect(bal1.data.displayAmount).toBe(1 / 500_000)
+      expect(bal1.data.displayAmount).toBeGreaterThan(0)
+    }
+
+    await backend.billing.topup.transferAffiliateQuota({ quota: 2_499_998 })
+    const balAlmost5 = await backend.billing.getBalance()
+    expect(balAlmost5.ok).toBe(true)
+    if (balAlmost5.ok) {
+      expect(balAlmost5.data.quota).toBe(2_499_999)
+      expect(balAlmost5.data.displayAmount).toBe(2_499_999 / 500_000)
+      expect(balAlmost5.data.displayAmount).toBeLessThan(5)
+    }
+
+    const buy5Before = await backend.billing.subscription.purchaseWithBalance({ planId: 102 })
+    expect(buy5Before.ok).toBe(false)
+    if (!buy5Before.ok) expect(buy5Before.error.code).toBe('INSUFFICIENT_BALANCE')
+
+    await backend.billing.topup.transferAffiliateQuota({ quota: 1 })
+    const balExact5 = await backend.billing.getBalance()
+    expect(balExact5.ok && balExact5.data.quota).toBe(2_500_000)
+    expect(balExact5.ok && balExact5.data.displayAmount).toBe(5)
+
+    const buy5Exact = await backend.billing.subscription.purchaseWithBalance({ planId: 102 })
+    expect(buy5Exact.ok && buy5Exact.data.purchased).toBe(true)
+    const balAfterBuy = await backend.billing.getBalance()
+    expect(balAfterBuy.ok && balAfterBuy.data.displayAmount).toBe(0)
+  })
+
+  it('2620-13: lists 5 homepage providers (grok & antigravity unavailable), optional contextWindowTokens, and skill prefix translation', async () => {
+    const backend = createMockUiBackend({ scenario: 'ready', platform: 'windows' })
+    const listRes = await backend.chat.listProviders()
+    expect(listRes.ok).toBe(true)
+    if (!listRes.ok) return
+
+    // 1. 首页 5 家清单与状态（仅前三家可用，Grok 与 Antigravity 返回 unavailable + unverified 账号状态）
+    expect(listRes.data.providers.map((p) => p.id)).toEqual(['dsh', 'codex', 'claude', 'grok', 'antigravity'])
+    expect(listRes.data.providers.every((p) => p.homepageFeatured)).toBe(true)
+
+    const dsh = listRes.data.providers.find((p) => p.id === 'dsh')!
+    const codex = listRes.data.providers.find((p) => p.id === 'codex')!
+    const claude = listRes.data.providers.find((p) => p.id === 'claude')!
+    const grok = listRes.data.providers.find((p) => p.id === 'grok')!
+    const agy = listRes.data.providers.find((p) => p.id === 'antigravity')!
+
+    expect(dsh.availability).toBe('ready')
+    expect(codex.availability).toBe('ready')
+    expect(claude.availability).toBe('ready')
+
+    expect(grok.availability).toBe('unavailable')
+    expect(grok.unavailableReason).toBeTruthy()
+    expect(grok.models).toEqual([])
+    expect(grok.billingSource.availableSources[0]?.supportStatus).toBe('unverified')
+
+    expect(agy.availability).toBe('unavailable')
+    expect(agy.unavailableReason).toBeTruthy()
+    expect(agy.models).toEqual([])
+    expect(agy.permissionSupport).toEqual({
+      supported: true,
+      modes: ['ask', 'accept-edits', 'auto', 'full-access'],
+      defaultMode: 'ask',
+    })
+    expect(agy.billingSource.availableSources[0]?.supportStatus).toBe('unverified')
+
+    const createGrok = await backend.chat.createConversation({ providerId: 'grok' })
+    const createAgy = await backend.chat.createConversation({ providerId: 'antigravity' })
+    expect(!createGrok.ok && createGrok.error.code).toBe('PROVIDER_UNAVAILABLE')
+    expect(!createAgy.ok && createAgy.error.code).toBe('PROVIDER_UNAVAILABLE')
+
+    // 2. 未开始对话前即可从工具与选项接口读取可缺省上下文窗口；读不到时省略，绝不写死
+    expect(dsh.models.find((m) => m.id === 'deepseek-flash')?.contextWindowTokens).toBe(128_000)
+    const v4Pro = dsh.models.find((m) => m.id === 'deepseek-v4-pro')!
+    expect('contextWindowTokens' in v4Pro).toBe(false)
+    expect(codex.models.find((m) => m.id === 'gpt-5.4')?.contextWindowTokens).toBe(400_000)
+    expect('contextWindowTokens' in codex.models.find((m) => m.id === 'gpt-4.1-mini')!).toBe(false)
+    expect(claude.models.find((m) => m.id === 'claude-sonnet-4-6')?.contextWindowTokens).toBe(200_000)
+
+    const dshOpts = await backend.chat.getProviderOptions({ providerId: 'dsh' })
+    expect(dshOpts.ok).toBe(true)
+    if (dshOpts.ok) {
+      expect(dshOpts.data.models.find((m) => m.id === 'deepseek-flash')?.contextWindowTokens).toBe(128_000)
+      expect(dshOpts.data.skillSupport).toEqual({ supported: true, invocationPrefix: '/', maxSkillsPerMessage: 16 })
+    }
+
+    const unknownCtx = createMockUiBackend({ scenario: 'context-unknown' })
+    const unknownList = await unknownCtx.chat.listProviders()
+    expect(unknownList.ok).toBe(true)
+    if (unknownList.ok) {
+      for (const provider of unknownList.data.providers) {
+        for (const model of provider.models) {
+          expect('contextWindowTokens' in model).toBe(false)
+        }
+      }
+    }
+
+    // 3. 发送消息附带技能：后端按工具规则转换（DeepSeek / Claude 用 /，Codex 用 $），不支持或格式有误返回明确原因
+    const dshConv = await backend.chat.createConversation({ providerId: 'dsh' })
+    const codexConv = await backend.chat.createConversation({ providerId: 'codex' })
+    const claudeConv = await backend.chat.createConversation({ providerId: 'claude' })
+    if (!dshConv.ok || !codexConv.ok || !claudeConv.ok) throw new Error('Expected ready conversations')
+
+    const skillEvents: ChatDomainEvent[] = []
+    backend.chat.subscribe((ev) => skillEvents.push(ev))
+
+    const dshSkillSend = await backend.chat.sendMessage({
+      conversationId: dshConv.data.conversationId,
+      text: '',
+      skillIds: ['code-review', 'spec-audit'],
+    })
+    const codexSkillSend = await backend.chat.sendMessage({
+      conversationId: codexConv.data.conversationId,
+      text: '按约定检查边界',
+      skillIds: ['code-review'],
+    })
+    const claudeSkillSend = await backend.chat.sendMessage({
+      conversationId: claudeConv.data.conversationId,
+      text: '顺便看下日志',
+      skillIds: ['code-review'],
+    })
+    expect(dshSkillSend.ok && dshSkillSend.data.accepted).toBe(true)
+    expect(codexSkillSend.ok && codexSkillSend.data.accepted).toBe(true)
+    expect(claudeSkillSend.ok && claudeSkillSend.data.accepted).toBe(true)
+    await backend.flushTurns()
+
+    const dshDetail = await backend.chat.getConversation({ conversationId: dshConv.data.conversationId })
+    const codexDetail = await backend.chat.getConversation({ conversationId: codexConv.data.conversationId })
+    const claudeDetail = await backend.chat.getConversation({ conversationId: claudeConv.data.conversationId })
+
+    expect(dshDetail.ok && dshDetail.data.messages.find((m) => m.role === 'user')?.skillIds).toEqual([
+      'code-review',
+      'spec-audit',
+    ])
+    expect(
+      dshDetail.ok && dshDetail.data.messages.some((m) => m.role === 'assistant' && m.content.includes('/code-review /spec-audit')),
+    ).toBe(true)
+    expect(
+      codexDetail.ok && codexDetail.data.messages.some((m) => m.role === 'assistant' && m.content.includes('$code-review')),
+    ).toBe(true)
+    expect(
+      claudeDetail.ok && claudeDetail.data.messages.some((m) => m.role === 'assistant' && m.content.includes('/code-review')),
+    ).toBe(true)
+    expect(
+      skillEvents.some(
+        (ev) => ev.type === 'turn-started' && ev.conversationId === dshConv.data.conversationId && ev.message.skillIds?.length === 2,
+      ),
+    ).toBe(true)
+
+    // 传入自带前缀或超限数量均拒绝
+    const badPrefixSkill = await backend.chat.sendMessage({
+      conversationId: dshConv.data.conversationId,
+      text: '带前缀非法',
+      skillIds: ['/code-review'],
+    })
+    expect(!badPrefixSkill.ok && badPrefixSkill.error.code).toBe('INVALID_INPUT')
+
+    const tooManySkills = await backend.chat.sendMessage({
+      conversationId: dshConv.data.conversationId,
+      text: '超限技能数',
+      skillIds: Array.from({ length: 17 }, (_, idx) => `skill-${idx}`),
+    })
+    expect(!tooManySkills.ok && tooManySkills.error.code).toBe('INVALID_INPUT')
+
+    // 工具不支持技能时明确返回 SKILL_UNSUPPORTED 与原因
+    backend.setProviderSkillSupport('dsh', false)
+    const unsupportedSkillOpts = await backend.chat.getProviderOptions({ providerId: 'dsh' })
+    expect(unsupportedSkillOpts.ok && unsupportedSkillOpts.data.skillSupport.supported).toBe(false)
+    const unsupportedSkillSend = await backend.chat.sendMessage({
+      conversationId: dshConv.data.conversationId,
+      text: '此时不支持技能',
+      skillIds: ['code-review'],
+    })
+    expect(unsupportedSkillSend.ok).toBe(false)
+    if (!unsupportedSkillSend.ok) {
+      expect(unsupportedSkillSend.error.code).toBe('SKILL_UNSUPPORTED')
+      expect(unsupportedSkillSend.error.customerMessage).toContain('DeepSeek')
     }
   })
 })

@@ -11,6 +11,9 @@ export const UI_BACKEND_METHOD_IDS = [
   'chat.getProviderOptions',
   'chat.getDefaults',
   'chat.updateDefaults',
+  'chat.selectAttachments',
+  'chat.removeAttachment',
+  'chat.selectProjectFolder',
   'chat.listConversations',
   'chat.getConversation',
   'chat.createConversation',
@@ -77,6 +80,21 @@ export const UI_BACKEND_CAPABILITY_MATRIX: Readonly<Record<UiBackendMethodId, Ui
     platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
     note: '局部合并显式传入项并支持传 null 显式清除覆写，未改字段保留既有提醒。',
   },
+  'chat.selectAttachments': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '支持文件选择器、粘贴与拖放统一暂存，只返回引用标识与大小信息；数量与大小上限由后端下发，不识图模型拦截加图。',
+  },
+  'chat.removeAttachment': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '按账号会话校验并移除暂存附件；移除图片后不支持图片模型不再触发对应提示。',
+  },
+  'chat.selectProjectFolder': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '系统弹窗选择项目目录并只返回目录标识与显示名，未选择时使用默认工作目录。',
+  },
   'chat.listConversations': {
     sites: { xm: 'supported', api: 'supported' },
     platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
@@ -124,8 +142,8 @@ export const UI_BACKEND_CAPABILITY_MATRIX: Readonly<Record<UiBackendMethodId, Ui
   },
   'chat.subscribe': {
     sites: { xm: 'supported', api: 'supported' },
-    platforms: { windows: 'supported', macos: 'supported', linux: 'supported' },
-    note: '所有事件均携带账号会话版本号，切号/退出/停止后过期响应与事件零副作用。',
+    platforms: { windows: 'partial', macos: 'partial', linux: 'partial' },
+    note: '假数据与会话版本总线已实现事件订阅与切号零副作用；真实桌面端事件桥接与宿主生命周期待 M1-02 核实。',
   },
   'billing.getCapabilities': {
     sites: { xm: 'supported', api: 'supported' },
@@ -139,8 +157,8 @@ export const UI_BACKEND_CAPABILITY_MATRIX: Readonly<Record<UiBackendMethodId, Ui
   },
   'billing.subscribe': {
     sites: { xm: 'supported', api: 'supported' },
-    platforms: { windows: 'supported', macos: 'supported', linux: 'supported' },
-    note: '订阅余额变化、订单窗口终态、订阅变更及账号作用域重置事件。',
+    platforms: { windows: 'partial', macos: 'partial', linux: 'unverified' },
+    note: '假数据事件订阅与双端充值终态事件窗口已有基础；统一账号域订阅广播总线与 Linux 端待 M1-02 核实。',
   },
   'billing.topup.getTopupInfo': {
     sites: { xm: 'supported', api: 'supported' },
