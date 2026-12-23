@@ -21,7 +21,7 @@ import {
   type ManagedCliGroupListing,
   type ResolvedManagedCliGroup,
 } from './managed-cli-groups'
-import type { ManagedCliGroupCheck, ManagedSkillKeys, StoredManagedCliKey } from './managed-cli-key-store'
+import { ManagedCliKeyCacheCorruptError, type ManagedCliGroupCheck, type ManagedSkillKeys, type StoredManagedCliKey } from './managed-cli-key-store'
 import { networkFailureMessages } from './network-failure'
 import { NewApiNetworkError } from './new-api-client'
 import { RealmAccountError } from './realm-account'
@@ -703,9 +703,18 @@ async function cacheReplacementKey(
     // 只换自己这一格、别的格照读到的留，所以被拒（别处刚存过）时按最新那份再来一次是安全的；再被拒就算了，
     // 下次用到时重签一把，不为缓存卡住客户。
     for (let attempt = 0; attempt < 2; attempt += 1) {
-      const stored = await keyStore.read(userId)
+      const stored = await keyStore.read(userId).catch((error: unknown) => {
+        if (error instanceof ManagedCliKeyCacheCorruptError) return null
+        throw error
+      })
       const revision = keyStore.captureRevision?.()
       assertSession()
+      if (stored === null) {
+        // 交给保存时的探测和复读确认是否损坏。复读能读回来的其他工具（含下线的）一律保留。
+        const saved = await keyStore.save(userId, [replacement], revision, () => true)
+        if (saved !== false) return
+        continue
+      }
       const cachedKeys = providerIds.flatMap((provider) => {
         if (provider === replacement.provider) return [replacement]
         const entry = stored.find((item) => item.provider === provider)

@@ -1570,6 +1570,84 @@ describe('dynamic groups with the encrypted managed key store', () => {
     for (const directory of directories.splice(0)) fs.rmSync(directory, { recursive: true, force: true })
   })
 
+  describe('single-tool cache recovery', () => {
+    async function configureCodex(store: ManagedCliKeyStore) {
+      const issueKey = siteAwareProvisioner('solov')
+      const saveConfig = vi.fn(async () => ({ backups: [], files: [] }))
+      const result = await configureManagedClis(
+        siteAwareAccountService(issueKey, () => 'solov'),
+        { fetchAvailableModels: async () => ['codex-model'], saveConfig } as unknown as ConfigurationService,
+        ['codex'], {}, false, store, 'merge', 'explicit',
+      )
+      expect(result).toEqual({ configured: ['codex'], failed: [] })
+      expect(issueKey).toHaveBeenCalledTimes(1)
+      expect(saveConfig).toHaveBeenCalledWith(
+        expect.objectContaining({ provider: 'codex', apiKey: siteManagedKey('solov', 'codex').key }),
+        false, expect.any(Function), expect.any(Object),
+      )
+    }
+
+    it('quarantines a corrupt record and saves only the selected tool', async () => {
+      const filePath = storePath()
+      const cipher = storage()
+      const corrupt = cipher.encryptString('invalid record').toString('base64')
+      fs.writeFileSync(filePath, corrupt)
+
+      await configureCodex(new ManagedCliKeyStore(filePath, cipher))
+
+      const directory = path.dirname(filePath)
+      const copies = fs.readdirSync(directory).filter((name) => name.startsWith('managed-cli-keys.dat.corrupt-'))
+      expect(copies).toHaveLength(1)
+      expect(fs.readFileSync(path.join(directory, copies[0]), 'utf8')).toBe(corrupt)
+      expect(await new ManagedCliKeyStore(filePath, storage()).read(73)).toEqual([siteManagedKey('solov', 'codex')])
+    })
+
+    it.each(['unavailable', 'decryption failure'])('leaves the original file intact during a storage outage (%s)', async (failure) => {
+      const filePath = storePath()
+      const cipher = storage()
+      const store = new ManagedCliKeyStore(filePath, cipher)
+      await store.save(42, [managedKey('claude')])
+      await store.save(73, [managedKey('gemini')])
+      const original = fs.readFileSync(filePath)
+      if (failure === 'unavailable') vi.spyOn(cipher, 'isEncryptionAvailable').mockReturnValue(false)
+      else vi.spyOn(cipher, 'decryptString').mockImplementation(() => { throw new Error('locked') })
+
+      await configureCodex(store)
+
+      expect(fs.readdirSync(path.dirname(filePath))).toEqual([path.basename(filePath)])
+      expect(fs.readFileSync(filePath)).toEqual(original)
+    })
+
+    it.each([false, true])('updates just the selected entry when reads recover (concurrent save: %s)', async (concurrent) => {
+      const filePath = storePath()
+      const cipher = storage()
+      const store = new ManagedCliKeyStore(filePath, cipher)
+      const other = [managedKey('grok')]
+      const old = [managedKey('codex'), managedKey('gemini')]
+      await store.save(42, other)
+      await store.save(73, old)
+      const failRead = () => { throw new Error('temporary read failure') }
+      vi.spyOn(cipher, 'decryptString').mockImplementationOnce(failRead).mockImplementationOnce(failRead)
+      const save = store.save.bind(store)
+      const write = vi.spyOn(store, 'save')
+      if (concurrent) write.mockImplementationOnce(async (...args) => {
+        await new ManagedCliKeyStore(filePath, storage()).save(73, [...old, managedKey('claude')])
+        return save(...args)
+      })
+
+      await configureCodex(store)
+
+      expect(write).toHaveBeenCalledTimes(concurrent ? 2 : 1)
+      const reopened = new ManagedCliKeyStore(filePath, storage())
+      expect(await reopened.read(42)).toEqual(other)
+      expect(await reopened.read(73)).toEqual([
+        ...(concurrent ? [managedKey('claude')] : []),
+        { ...siteManagedKey('solov', 'codex'), replacedKeyDigests: [managedKeyDigest(old[0].key)] },
+        managedKey('gemini'),
+      ])
+    })
+  })
+
   describe('partial sync after a temporary cache read failure', () => {
     function partialSyncService() {
       const issueKey = vi.fn(async (input: { group?: string } = {}) => {

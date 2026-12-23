@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { managedCliKeyProfiles, sub2ApiManagedCliKeyProfiles, providerIds, type ProviderId } from './catalog'
 import {
   ManagedCliKeyStore,
@@ -232,6 +232,92 @@ describe('ManagedCliKeyStore', () => {
     await expect(store.read(42)).resolves.toEqual([managedKey('codex')])
   })
 
+  it('returns the rebuilt record to both account reads started during quarantine on the same store', async () => {
+    const filePath = temporaryFilePath()
+    fs.mkdirSync(path.dirname(filePath), { recursive: true })
+    fs.writeFileSync(filePath, 'damaged')
+    const store = new ManagedCliKeyStore(filePath, fakeSafeStorage())
+    const keys = [managedKey('codex')]
+    let signalQuarantine!: () => void
+    let resumeSave!: () => void
+    const quarantined = new Promise<void>((resolve) => { signalQuarantine = resolve })
+    const resume = new Promise<void>((resolve) => { resumeSave = resolve })
+    const rename = fs.promises.rename
+    const spy = vi.spyOn(fs.promises, 'rename').mockImplementation(async (source, target) => {
+      await rename(source, target)
+      if (source !== filePath) return
+      signalQuarantine()
+      await resume
+    })
+    const saved = store.save(42, keys)
+    try {
+      // If the save skips quarantine or fails early, do not wait forever for the rename.
+      await Promise.race([quarantined, saved])
+      expect(fs.existsSync(filePath)).toBe(false)
+      const current = store.read(42)
+      const others = store.readOtherAccounts(99)
+      resumeSave()
+      await expect(Promise.all([saved, current, others])).resolves.toEqual([true, keys, [{ userId: 42, keys }]])
+    } finally {
+      resumeSave()
+      spy.mockRestore()
+    }
+  })
+
+  it('retries a busy quarantine without replacing an older copy from the same millisecond', async () => {
+    const filePath = temporaryFilePath()
+    const directory = path.dirname(filePath)
+    const store = new ManagedCliKeyStore(filePath, fakeSafeStorage())
+    fs.mkdirSync(directory, { recursive: true })
+    const now = vi.spyOn(Date, 'now').mockReturnValue(1800000000000)
+    const older = `${filePath}.corrupt-${Date.now()}`
+    fs.writeFileSync(older, 'older')
+    fs.writeFileSync(filePath, 'damaged')
+    const rename = fs.promises.rename
+    let attempts = 0
+    const spy = vi.spyOn(fs.promises, 'rename').mockImplementation(async (source, target) => {
+      if (source === filePath && ++attempts === 1) throw Object.assign(new Error('busy'), { code: 'EPERM' })
+      await rename(source, target)
+    })
+    try {
+      await expect(store.save(42, [managedKey('codex')])).resolves.toBe(true)
+      expect(attempts).toBe(2)
+      expect(fs.readFileSync(older, 'utf8')).toBe('older')
+      const backups = fs.readdirSync(directory).filter((name) => name.startsWith('managed-cli-keys.dat.corrupt-'))
+      expect(backups.map((name) => fs.readFileSync(path.join(directory, name), 'utf8')).sort()).toEqual(['damaged', 'older'])
+      await expect(store.read(42)).resolves.toEqual([managedKey('codex')])
+    } finally {
+      spy.mockRestore()
+      now.mockRestore()
+    }
+  })
+
+  it.each(['busy destination', 'new source', 'permanent failure'])('preserves files when quarantine encounters a %s', async (reason) => {
+    const filePath = temporaryFilePath()
+    const store = new ManagedCliKeyStore(filePath, fakeSafeStorage())
+    fs.mkdirSync(path.dirname(filePath), { recursive: true })
+    fs.writeFileSync(filePath, 'damaged')
+    const rename = fs.promises.rename
+    let attempted: string | undefined
+    const spy = vi.spyOn(fs.promises, 'rename').mockImplementation(async (source, target) => {
+      if (source === filePath && !attempted) {
+        attempted = String(target)
+        if (reason === 'busy destination') fs.writeFileSync(target, 'existing')
+        if (reason === 'new source') fs.writeFileSync(source, 'another writer')
+        throw Object.assign(new Error('unavailable'), { code: reason === 'permanent failure' ? 'EIO' : 'EBUSY' })
+      }
+      await rename(source, target)
+    })
+    try {
+      await expect(store.save(42, [managedKey('codex')])).rejects.toThrow('备份')
+      expect(attempted).toBeTruthy()
+      expect(fs.readFileSync(filePath, 'utf8')).toBe(reason === 'new source' ? 'another writer' : 'damaged')
+      if (reason === 'busy destination') expect(fs.readFileSync(attempted!, 'utf8')).toBe('existing')
+    } finally {
+      spy.mockRestore()
+    }
+  })
+
   it('preserves the original cache when safeStorage temporarily fails to decrypt and encrypt', async () => {
     const filePath = temporaryFilePath()
     const storage = fakeSafeStorage()
@@ -378,6 +464,56 @@ describe('ManagedCliKeyStore', () => {
 
     expect(fs.readFileSync(filePath, 'utf8').startsWith(intact)).toBe(true)
     expect(fs.readdirSync(path.dirname(filePath)).some((name) => name.includes('.corrupt-'))).toBe(false)
+  })
+
+  it('does not move a damaged file for a save that is already stale', async () => {
+    const filePath = temporaryFilePath()
+    const store = new ManagedCliKeyStore(filePath, fakeSafeStorage())
+    const staleRevision = store.captureRevision()
+    await store.save(42, [managedKey('claude')])
+    fs.writeFileSync(filePath, 'damaged')
+
+    await expect(store.save(42, [managedKey('codex')], staleRevision)).resolves.toBe(false)
+    expect(fs.readFileSync(filePath, 'utf8')).toBe('damaged')
+    expect(fs.readdirSync(path.dirname(filePath)).some((name) => name.includes('.corrupt-'))).toBe(false)
+  })
+
+  it('keeps the newly quarantined file when the system clock moves back', async () => {
+    const filePath = temporaryFilePath()
+    const directory = path.dirname(filePath)
+    fs.mkdirSync(directory, { recursive: true })
+    fs.writeFileSync(filePath, 'damaged')
+    const future = Date.now() + 86_400_000
+    for (const offset of [1, 2, 3]) fs.writeFileSync(`${filePath}.corrupt-${future + offset}`, 'older')
+    const unrelated = `${filePath}.corrupt-1-my-notes`
+    fs.writeFileSync(unrelated, 'unrelated')
+
+    await expect(new ManagedCliKeyStore(filePath, fakeSafeStorage()).save(42, [managedKey('codex')])).resolves.toBe(true)
+    const copies = fs.readdirSync(directory).filter((name) => name.includes('.corrupt-') && name !== path.basename(unrelated))
+    expect(copies).toHaveLength(3)
+    expect(copies.map((name) => fs.readFileSync(path.join(directory, name), 'utf8'))).toContain('damaged')
+    expect(fs.readFileSync(unrelated, 'utf8')).toBe('unrelated')
+  })
+
+  it('preserves another account rebuilt while the damaged cache is being quarantined', async () => {
+    const filePath = temporaryFilePath()
+    const storage = fakeSafeStorage()
+    const store = new ManagedCliKeyStore(filePath, storage)
+    const other = new ManagedCliKeyStore(filePath, storage)
+    fs.mkdirSync(path.dirname(filePath), { recursive: true })
+    fs.writeFileSync(filePath, 'damaged')
+    const rename = fs.promises.rename
+    const spy = vi.spyOn(fs.promises, 'rename').mockImplementation(async (source, target) => {
+      await rename(source, target)
+      if (source === filePath) await other.save(73, [managedKey('claude')])
+    })
+    try {
+      await expect(store.save(42, [managedKey('codex')])).resolves.toBe(true)
+      await expect(store.read(73)).resolves.toEqual([managedKey('claude')])
+      await expect(store.read(42)).resolves.toEqual([managedKey('codex')])
+    } finally {
+      spy.mockRestore()
+    }
   })
 
   it('keeps at most three quarantined copies of a damaged cache', async () => {
