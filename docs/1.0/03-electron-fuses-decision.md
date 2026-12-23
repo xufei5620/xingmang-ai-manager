@@ -62,7 +62,7 @@
 |---|---|
 | Windows x64，`xm` / `api` | [verify-packaged-hardening.cjs](../../scripts/verify-packaged-hardening.cjs) 读 `win-unpacked` 中的 `星芒AI管理工具.exe`。补核 NSIS 安装后的主程序与搬移的 Electron 副本，按站对账。保留更新交接脚本逐字节核对、普通用户 CLI 与绝对 PowerShell 路径检查。 |
 | macOS x64 / arm64，`xm` / `api` | [verify-macos-free-artifacts.cjs](../../scripts/verify-macos-free-artifacts.cjs) 对 ZIP、DMG 分别读取 `Electron Framework.framework/Versions` 唯一真实版本目录里的 `Electron Framework`，保留架构、签名、权限和文件身份检查。13.4 实测桌面派生与重连，13.5+ 实测 `buildMacDaemonLaunchJob` 为随包 Node 清除该变量，已有 launchd 守护分阶段交接失败时拒绝降级。13.4 不达标按规格 §2.3 暂缓放量或正式调整下限。 |
-| Linux x64 / arm64，仅 `xm` 测试包 | [run-linux-release-package.cjs](../../scripts/run-linux-release-package.cjs) 对各架构解包目录的 `xingmang-ai-manager` 运行同一校验，补核 deb 内容。保留发布关闭状态。[归档完整性支持范围](https://www.electronjs.org/docs/latest/tutorial/asar-integrity#version-support)仅列 Windows 与 macOS，Linux 上读到开关值不能证明运行时校验生效。 |
+| Linux x64 / arm64，仅 `xm`，已发布双架构 deb | [run-linux-release-package.cjs](../../scripts/run-linux-release-package.cjs) 对各架构解包目录的 `xingmang-ai-manager` 运行同一校验，补核 deb 内容。[0.2.27 发布记录](https://github.com/xufei5620/xingmang-ai-manager/releases/tag/v0.2.27) 已列出 `amd64`、`arm64` 两份 deb。1.0 与 Windows、macOS 同批发布，两个架构均须验收，Linux 实测环境后期再定。[归档完整性支持范围](https://www.electronjs.org/docs/latest/tutorial/asar-integrity#version-support)仅列 Windows 与 macOS，Linux 上读到开关值不能证明运行时校验生效。 |
 
 随包更新说明、模型及运行库、第三方许可、分站与更新验签门禁一并保留。每份记录注明站点、系统、架构、包型、提交、摘要、八项实读值和行为测试结果。未跑的平台标待验。
 
