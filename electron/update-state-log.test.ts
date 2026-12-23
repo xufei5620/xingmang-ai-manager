@@ -86,7 +86,8 @@ describe('update state log', () => {
 
   it('never reports an unreadable or rejected minimum as a removal', () => {
     const active = snapshot({ requiredVersion: '0.2.12' })
-    expect(buildServiceStatusVersionLogDetail(null, active)).toEqual({ requiredVersion: '0.2.12' })
+    expect(buildServiceStatusVersionLogDetail(null, active)).toEqual({ statusReadFailed: true, requiredVersion: '0.2.12' })
+    expect(buildServiceStatusVersionLogDetail(null, snapshot())).toEqual({ statusReadFailed: true, requiredVersion: null })
     for (const releaseGuardRejected of ['unsigned', 'signature'] as const) {
       const rejected = { maintenance: null, minimumVersion: null, releaseGuardRejected }
       expect(buildServiceStatusVersionLogDetail(rejected, active)).toEqual({ requiredVersion: '0.2.12' })

@@ -50,7 +50,8 @@ export function buildUpdateStateLogDetail(snapshot: UpdateSnapshot): Record<stri
 export function buildServiceStatusVersionLogDetail(status: ServiceStatus | null, snapshot: UpdateSnapshot): Record<string, unknown> {
   const requiredVersion = snapshot.requiredVersion ?? null
   // 读不到或验签没过时沿用上一次的要求，不能把这次没拿到的下限记成主动撤回（null）。
-  if (!status || status.releaseGuardRejected) return { requiredVersion }
+  if (!status) return { statusReadFailed: true, requiredVersion }
+  if (status.releaseGuardRejected) return { requiredVersion }
   return {
     minimumVersion: status.minimumVersion ?? null,
     ...(status.minimumVersionPlatforms ? { minimumVersionPlatforms: status.minimumVersionPlatforms } : {}),
