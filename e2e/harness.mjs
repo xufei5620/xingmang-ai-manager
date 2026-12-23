@@ -80,10 +80,23 @@ function isPortTakenError(error) {
  * 改成传 0 之后毛病没变，只是众所周知的那个号从 5191 换成了 Vite 的 5173。
  */
 export async function createFixtureServer(inlineConfig = {}) {
+  const hasExplicitWatch = inlineConfig.server?.watch != null
+  const disableDefaultWatchPlugin = {
+    name: 'xingmang-fixture-disable-watch',
+    enforce: 'post',
+    config(config) {
+      if (!hasExplicitWatch) {
+        // 2616-4: vite.config.ts 声明了 server 对象时，Vite 的 mergeConfig 会跳过对象属性中的 null；
+        // 在 enforce: 'post' 的 config 钩子中原地设置 server.watch = null，既能禁用全仓监听又不改 dev HMR。
+        ;(config.server ??= {}).watch = null
+      }
+    },
+  }
   for (let attempt = 1; ; attempt += 1) {
     const port = await reserveFreePort()
     const server = await createServer({
       ...inlineConfig,
+      plugins: [...(inlineConfig.plugins ?? []), disableDefaultWatchPlugin],
       // U06: 多数 renderer-v2 夹具传 configFile:false，吃不到 vite.config.ts 里的同一条规则；
       // 画布目录单独装过依赖时，依赖扫描会从 canvas-v2/index.html 摸到那里的第二份 React，
       // 谁先被扫到用谁。所有夹具 server 都从这里起，在这里统一只认仓库根目录那一份

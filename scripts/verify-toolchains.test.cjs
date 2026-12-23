@@ -30,12 +30,14 @@ test.afterEach(() => {
   }
 })
 
-test('real repository passes root and vendor/infinite-canvas toolchain checks', () => {
-  const report = runVerifyToolchains(repoRoot, { requireOrca: false })
+test('real repository passes root, vendor/infinite-canvas, and vendor/orca toolchain checks', () => {
+  const report = runVerifyToolchains(repoRoot, { requireOrca: true })
   assert.equal(report.root.nvmrc, '22')
   assert.equal(report.root.electronVersion, '45.7.0')
   assert.equal(report.infiniteCanvas.packageManager, 'pnpm@12.6.0')
-  assert.equal(report.orca.status, 'pending-m0-12b')
+  assert.equal(report.orca.status, 'verified')
+  assert.equal(report.orca.patchCount, 32)
+  assert.ok(report.orca.packageManager.startsWith('pnpm@12.18.0+'))
 })
 
 test('rejects root package.json workspaces pointing at vendor/*', () => {

@@ -189,8 +189,9 @@ test('collecting without fragments leaves both files byte-identical', () => {
 
 test('git name-status output is paired back to files, renames included', () => {
   const base = 'a'.repeat(40)
-  const diff = changedFileStatuses('.', pullRequestEvent(base), 'pull_request', (_command, argv) => {
+  const diff = changedFileStatuses('.', pullRequestEvent(base), 'pull_request', (_command, argv, options) => {
     assert.deepEqual(argv.slice(0, 3), ['diff', '--name-status', '-z'])
+    assert.ok((options?.maxBuffer ?? 0) >= 64 * 1024 * 1024)
     return ['M', 'CHANGELOG.md', 'D', 'changes/unreleased/n4.md', 'R100', 'old.md', 'new.md', 'A', 'src/app.ts'].join('\0')
   })
 

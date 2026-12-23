@@ -1566,9 +1566,10 @@ test('change classification does not skip code, workflow, or unknown revisions',
   assert.equal(requiresCodeChecks(['electron/ipc.ts']), true)
   assert.equal(changedFiles({ before: '0'.repeat(40), after: 'a'.repeat(40) }, 'push'), null)
   assert.equal(changedFiles({ before: 'unsafe;command', after: 'a'.repeat(40) }, 'push'), null)
-  const values = changedFiles({ pull_request: { base: { sha: 'a'.repeat(40) }, head: { sha: 'b'.repeat(40) } } }, 'pull_request', (_cmd, argv) => {
+  const values = changedFiles({ pull_request: { base: { sha: 'a'.repeat(40) }, head: { sha: 'b'.repeat(40) } } }, 'pull_request', (_cmd, argv, options) => {
     if (argv[0] === 'merge-base') return `${'c'.repeat(40)}\n`
     assert.equal(argv.at(-1), '--')
+    assert.ok((options?.maxBuffer ?? 0) >= 64 * 1024 * 1024)
     return 'docs/guide.md\0src/app.ts\0'
   })
   assert.deepEqual(values, ['docs/guide.md', 'src/app.ts'])

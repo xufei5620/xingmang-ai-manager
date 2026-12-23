@@ -51,6 +51,7 @@ test('real repository passes vendor license isolation and zero-forbidden-package
   const res = verifyVendorLicenses(repoRoot)
   assert.equal(res.ok, true)
   assert.ok(res.vendors.includes('infinite-canvas'))
+  assert.ok(res.vendors.includes('orca'))
 })
 
 test('blocks LGPL heic-to in package.json, lockfile, or source import, and requires vendor MIT LICENSE', () => {
