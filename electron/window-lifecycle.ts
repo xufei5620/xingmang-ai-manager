@@ -93,10 +93,9 @@ const shutdownCleanupBudgetMs = 10_000
 // leaves a slower Mac room past the updater's 10 s launch watchdog without
 // keeping an invisible process around for long.
 const updateHandoffBudgetMs = 20_000
-// macOS posts the power-off notification and asks the app to quit right after
-// it. Electron reports no cancellation when another app vetoes the shut down,
-// so a power-off only shapes quits that begin within this window; later ones
-// confirm and install as usual instead of for the rest of the session.
+// A Windows shutdown query or a macOS power-off notification may be vetoed
+// without a cancellation event. Limit the preliminary signal to this window
+// so a later tray quit can save the canvas and confirm tasks and updates.
 const powerOffQuitWindowMs = 60_000
 
 export interface WindowLifecycle {
@@ -136,7 +135,8 @@ export function createWindowLifecycle(options: WindowLifecycleOptions): WindowLi
   let quitting = false
   let disposed = false
   let explicitQuit = false
-  let systemShutdown = false
+  let sessionEndQueryUntil = 0
+  let sessionEnded = false
   let inFlight: Promise<WindowCloseResult> | null = null
   let shutdownQuit: Promise<WindowCloseResult> | null = null
   let extendQuitCleanup: Set<() => void> | null = null
@@ -157,7 +157,8 @@ export function createWindowLifecycle(options: WindowLifecycleOptions): WindowLi
     if (!disposed) show()
     return 'cancelled'
   }
-  const systemShuttingDown = () => systemShutdown || powerOff
+  const windowsShuttingDown = () => sessionEnded || performance.now() < sessionEndQueryUntil
+  const systemShuttingDown = () => windowsShuttingDown() || powerOff
   // Mac 关机时系统等着这个程序自己退出，开着的询问框、确认框不会有人回答：系统一来让
   // 程序退出就不等了，按「退出」走（见 onBeforeQuit）。Windows 到点直接结束进程，要收拾
   // 的由 quitForShutdown 并行做完。
@@ -293,7 +294,7 @@ export function createWindowLifecycle(options: WindowLifecycleOptions): WindowLi
     // 关机途中不要再去拉起安装器：系统随时会强杀这个进程，装一半更糟。Mac 的关机通知
     // 之后用户自己答的照样算数（系统真来让程序退出时框已经按「退出」答了），只是不再
     // 拉起安装器（见 runQuit）。
-    if (systemShutdown) return performQuit()
+    if (windowsShuttingDown()) return performQuit()
     if (confirmation === 'cancel') return cancelled()
     return performQuit(confirmation === 'install-update')
   }
@@ -386,10 +387,10 @@ export function createWindowLifecycle(options: WindowLifecycleOptions): WindowLi
       // 收到 session-end 之后 Electron 立刻结束进程，before-quit 和
       // prepareToQuit 都不会跑。所以必须做完的清理（开着加速时还原系统代理）
       // 只能在问的这一下推迟关机、当场做完再退；没有要做的就不拦，关机照常。
-      // 两个事件都记下来，让后面的确认框直接放行。macOS 没有这两个事件，
+      // 另一程序可能拦下关机，只有 session-end 才能永久放行（#1410）。macOS 没有这两个事件，
       // 关机 / 重启 / 注销由宿主听到 powerMonitor 'shutdown' 后调 noteSystemPowerOff。
       const onQuerySessionEnd: LifecycleListener = (event) => {
-        systemShutdown = true
+        sessionEndQueryUntil = performance.now() + powerOffQuitWindowMs
         if (quitting) return
         let hold = false
         try { hold = options.needsShutdownCleanup?.() === true } catch (error) { reportError(error) }
@@ -397,7 +398,7 @@ export function createWindowLifecycle(options: WindowLifecycleOptions): WindowLi
         event.preventDefault()
         quitForShutdown()
       }
-      const onSessionEnd: LifecycleListener = () => { systemShutdown = true }
+      const onSessionEnd: LifecycleListener = () => { sessionEnded = true }
       window.on('close', onClose)
       window.on('query-session-end', onQuerySessionEnd)
       window.on('session-end', onSessionEnd)
