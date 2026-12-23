@@ -370,7 +370,7 @@ new Function('"use strict";\n' + args.script + '\nreturn typeof main === "functi
   "$defs": {
     "SiteId": { "enum": ["xm", "api"] },
     "SlotId": { "type": "string", "pattern": "^[a-z][a-z0-9_]{0,31}$" },
-    "SlotPlaceholder": { "type": "string", "pattern": "^\\{\\{slot\\.[a-z][a-z0-9_]{0,31}\\}\\}$", "maxLength": 40 },
+    "SlotPlaceholder": { "type": "string", "pattern": "^\\{\\{slot\\.[a-z][a-z0-9_]{0,31}\\}\\}$", "maxLength": 41 },
     "SafeTemplateText": {
       "type": "string",
       "maxLength": 2000,
@@ -580,7 +580,7 @@ new Function('"use strict";\n' + args.script + '\nreturn typeof main === "functi
             "style": {
               "oneOf": [
                 { "$ref": "#/$defs/SlotPlaceholder" },
-                { "type": "string", "minLength": 1, "maxLength": 64 }
+                { "type": "string", "pattern": "^[^{}]{1,64}$" }
               ]
             },
             "count": { "type": "integer", "minimum": 1, "maximum": 4 }
