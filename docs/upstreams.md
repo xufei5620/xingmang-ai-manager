@@ -39,7 +39,7 @@
 - **固定版本 / Commit SHA**：`v1.4.316` @ `2c4d6387ff75d332e5c5189f6b1e575cd877dfef`
 - **许可证**：MIT License（完整保留 `vendor/orca/LICENSE`，与根仓库专有 `LICENSE` 物理分立；已清除 LGPL-3.0 包 `heic-to@1.6.7` 及 `resources/licenses/heic-to/`）
 - **独立工具链**：Node 24 + `pnpm@12.18.0`（32 个受审 `patchedDependencies` 键值与 SHA-256 摘要零变更）
-- **方案 A 裁剪统计（实核结果）**：上游 `49,184` 个跟踪文件 → 纳入版本控制 **`43,353` 个文件**（保留全部 `src/**` 内上游单测、4 个 `native/windows-*` 工作区、全部 32 项补丁与最小 `cloud/packages` 纯契约闭合集 `22` 个文件），剔除 **`5,831` 个文件**。
+- **方案 A 裁剪统计（实核结果）**：上游 `49,184` 个跟踪文件 → 纳入版本控制 **`43,353` 个上游文件** + **1 个 `XINGMANG-HOOK` 单测文件** = **`43,354` 个文件**（保留全部 `src/**` 内上游单测、4 个 `native/windows-*` 工作区、全部 32 项补丁与最小 `cloud/packages` 纯契约闭合集 `22` 个文件），剔除 **`5,831` 个上游文件**。
 
 ### 2.1 方案 A 裁剪排除清单（5,831 个文件）
 
@@ -51,7 +51,7 @@
 - `src/renderer/src/i18n/locales/` 中 9 个非 `zh/en` 语种文件（`de`/`es`/`fr`/`ja`/`ko`/`pt`/`ru`/`tr`/`zh-Hant`）
 - `cloud/` 除最小纯契约保活闭包外全部内容（剔除全部 `cloud/apps/`、`cloud-database/`、`postgres-schema/` 与 `cloud/` 测试，仅保留被 `src/` 与 `config/tsconfig.*.json` 引用的 22 个纯契约与测试夹具文件：`cloud/packages/connector-contract/src/{connect-login-seal,connect-messages,connector-endpoints,connector-limits,item-ask-messages,item-links,linear-issue-names,share-messages,slack-card-limits,slack-card-schema,slack-card,wake-messages,webhook-matcher,webhook-names,webhook-routes}.ts`、`cloud/packages/connector-contract/src/test-fixtures/*.json` 5 份、`cloud/packages/push-contract/src/push-host-proof-vector.json` 与 `cloud/packages/relay-contract/src/admission-budgets.ts`）
 
-> 注：经实核，`src/**` 内尚有部分上游单测直接读取已裁掉的 `de.json`/`zh-Hant.json` 或 `mobile/src/i18n/locales/en.json`（如 `bot-failure-codes.test.ts`、`rate-limit-provider-error-catalog.test.ts`、`updater-message-copy.test.ts`、`AccountsPane.reorder.test.tsx` 等中/德对照、`text-generation-host-failure-copy.test.ts`、`bot-app-lines.test.ts`、`bot-template-text.test.ts`、`host-copy-text.test.ts` 等），`M0-12b` 按方案 A 保持原样并登记，待 `M0-12c`/后续按 `07` 清理处置。
+> 注：经实核，`src/**` 内尚有部分上游单测直接读取已裁掉的 `de.json`/`zh-Hant.json` 或 `mobile/src/i18n/locales/en.json`（如 `bot-failure-codes.test.ts`、`rate-limit-provider-error-catalog.test.ts`、`updater-message-copy.test.ts`、`AccountsPane.reorder.test.tsx` 等中/德对照、`text-generation-host-failure-copy.test.ts`、`bot-app-lines.test.ts`、`bot-template-text.test.ts`、`host-copy-text.test.ts` 等），其中涉及 `tsconfig.tc.web.json` 编译期的 3 组静态语种引用测试已在下方按测试夹具/正式简体中文资源修复，其余纯运行时读取项按方案 A 保持原样并登记，待 `M0-12c`/后续按 `07` 清理处置。
 
 ### 2.2 `vendor/orca/` `XINGMANG-HOOK` 变更清单（M0-12b）
 
@@ -59,7 +59,11 @@
 | :--- | :--- | :---: | :---: | :--- |
 | `vendor/orca/package.json` | `@2c4d6387` | 修改（-1 行） | G | 仅移除 `"heic-to": "1.6.7"`（LGPL-3.0），`packageManager` 完整 `pnpm@12.18.0+<sha512>` 与其余依赖零变动 |
 | `vendor/orca/pnpm-lock.yaml` | `@2c4d6387` | 重生成（-8 行） | G | 在隔离环境调用 `npx pnpm@12.18.0 install --lockfile-only --ignore-scripts` 重生成；diff 仅删除 `heic-to@1.6.7` 三段记录，其余 1,347 个依赖与全部 32 项补丁零漂移 |
-| `vendor/orca/src/renderer/src/components/native-chat/attachments/intake/conversion/agent-image-convert.worker.ts` | `@2c4d6387` | 修改（+29/-19 行） | G | 移除 `heic-to/csp` 导入，保留 ISO-BMFF 完整性与 `DECODE_MAX_PIXELS`、`display-p3` 校验，改用原生 `createImageBitmap`；系统不支持时抛出 `Refused('heic-unsupported')` |
+| `vendor/orca/src/renderer/src/components/native-chat/attachments/intake/conversion/agent-image-convert.worker.ts` | `@2c4d6387` | 修改（+31/-22 行） | G | 移除 `heic-to/csp` 导入，保留 ISO-BMFF 完整性与 `DECODE_MAX_PIXELS` 校验，改用原生 `createImageBitmap`；因原生解码 `drawImage` 已完成单次 P3→sRGB 转换，同步移除原 `heic-to` 时代的 `displayP3` 二次 `putImageData` 分支，系统不支持时抛出 `Refused('heic-unsupported')` 并导出可测函数 |
+| `vendor/orca/src/renderer/src/components/native-chat/attachments/intake/conversion/agent-image-convert.worker.test.ts` | 新增 | 新增 | G | 按 `01 §4` 与 `2562-2` 补齐有效 HEIC/HEIF、Display P3 单次转色（无 `putImageData` 二次转色）、截断/超限拒止、无解码器 `heic-unsupported` 与普通 PNG 回归测试 |
+| `vendor/orca/src/renderer/src/i18n/locales/en.json`、`zh.json` | `@2c4d6387` | 修改（各 +1 行） | G | 补全 `components.native-chat.composer.imageConversionHeicUnsupported` 中英文提示词条 |
+| `vendor/orca/src/renderer/src/components/settings/source-control/source-control-settings-search.test.tsx` | `@2c4d6387` | 修改 | G | 移除已裁 `zh-Hant.json` 导入，改用正式 `zh.json` 覆盖中英文搜索行为 |
+| `vendor/orca/src/renderer/src/components/status-bar/usage/format-compact-extra-usage.test.ts`、`usage-countdown-localization.test.tsx` | `@2c4d6387` | 修改 | G | 移除 7 处已裁 `de`/`es`/`fr`/`pt`/`ru` 静态导入，改用测试内嵌最小复数/倒计时夹具保留原全部断言（不将非 `zh/en` 语种带回产品） |
 | `vendor/orca/src/renderer/src/components/native-chat/attachments/intake/native-chat-image-conversion.ts` | `@2c4d6387` | 修改（+24/-3 行） | G | 捕获 `HeicUnsupportedRefused` 时严禁入列上传原始 HEIC 或静默改后缀，给出本地转 PNG/JPEG 提示 |
 | `vendor/orca/config/tsconfig.tc.web.json` | `@2c4d6387` | 修改（+1/-1 行） | G | 移除方案 A 已裁目录的孤立引用 `../mobile/src/worktree/agent-lineage/worktree-agent-child-rows.ts` |
 | `vendor/orca/config/tsconfig.vitest-transform.json` | `@2c4d6387` | 修改（+1/-8 行） | G | 移除已裁的 `../cloud/apps/*` 与 `../cloud/packages/*/tsconfig.json` 工程引用 |

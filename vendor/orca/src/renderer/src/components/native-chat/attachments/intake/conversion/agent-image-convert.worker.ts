@@ -72,7 +72,7 @@ function upright(stored: OffscreenCanvas, orientation: number): OffscreenCanvas 
 }
 
 /** The whole image, in sRGB, on a canvas of its own size. */
-async function decode(bytes: ArrayBuffer): Promise<OffscreenCanvas> {
+export async function decodeAgentImage(bytes: ArrayBuffer): Promise<OffscreenCanvas> {
   const view = new DataView(bytes)
   const kind = detectImageFileExtension(new Uint8Array(bytes, 0, Math.min(16, bytes.byteLength)))
   if (kind === 'heic' || kind === 'heif') {
@@ -93,15 +93,8 @@ async function decode(bytes: ArrayBuffer): Promise<OffscreenCanvas> {
       assertPixels(bitmap.width, bitmap.height)
       const canvas = new OffscreenCanvas(bitmap.width, bitmap.height)
       const surface = context(canvas)
+      // Native createImageBitmap + drawImage already decodes Display P3 / ICC profiles once onto the sRGB canvas.
       surface.drawImage(bitmap, 0, 0)
-      if (properties.displayP3) {
-        const raw = surface.getImageData(0, 0, canvas.width, canvas.height)
-        surface.putImageData(
-          new ImageData(raw.data, canvas.width, canvas.height, { colorSpace: 'display-p3' }),
-          0,
-          0
-        )
-      }
       return canvas
     } finally {
       bitmap.close()
@@ -140,8 +133,8 @@ async function decode(bytes: ArrayBuffer): Promise<OffscreenCanvas> {
   throw new Error('Not a HEIC, HEIF or TIFF image')
 }
 
-async function convert(bytes: ArrayBuffer): Promise<ArrayBuffer> {
-  const image = await decode(bytes)
+export async function convertAgentImage(bytes: ArrayBuffer): Promise<ArrayBuffer> {
+  const image = await decodeAgentImage(bytes)
   assertPixels(image.width, image.height)
   const fitted = clipboardImageSizeWithinEdge(image, AGENT_IMAGE_MAX_LONG_EDGE)
   const jpeg = await encodeClipboardImageWithinLimit(
@@ -162,17 +155,27 @@ async function convert(bytes: ArrayBuffer): Promise<ArrayBuffer> {
   return jpeg.arrayBuffer()
 }
 
-self.onmessage = ({ data }: MessageEvent<ArrayBuffer>): void => {
-  convert(data).then(
-    (jpeg) =>
-      self.postMessage({ ok: true, jpeg } satisfies AgentImageConvertResponse, {
-        transfer: [jpeg]
-      }),
+export function handleAgentImageConvertMessage({
+  data,
+  postMessage = (message, transfer) =>
+    transfer ? self.postMessage(message, { transfer }) : self.postMessage(message)
+}: {
+  data: ArrayBuffer
+  postMessage?: (message: AgentImageConvertResponse, transfer?: Transferable[]) => void
+}): Promise<void> {
+  return convertAgentImage(data).then(
+    (jpeg) => postMessage({ ok: true, jpeg } satisfies AgentImageConvertResponse, [jpeg]),
     (error: unknown) =>
-      self.postMessage({
+      postMessage({
         ok: false,
         reason: error instanceof Refused ? error.reason : 'failed',
         error: error instanceof Error ? error.message : String(error)
       } satisfies AgentImageConvertResponse)
   )
+}
+
+if (typeof self !== 'undefined' && typeof self.postMessage === 'function') {
+  self.onmessage = ({ data }: MessageEvent<ArrayBuffer>): void => {
+    void handleAgentImageConvertMessage({ data })
+  }
 }

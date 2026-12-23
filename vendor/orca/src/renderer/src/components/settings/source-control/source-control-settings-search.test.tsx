@@ -1,7 +1,8 @@
 // @vitest-environment happy-dom
 import { cleanup, render } from '@testing-library/react'
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
-import zhHantLocale from '@/i18n/locales/zh-Hant.json'
+// XINGMANG-HOOK: Scheme A drops non-zh/en locales; verify search behavior with shipped zh catalog.
+import zhLocale from '@/i18n/locales/zh.json'
 import { i18n } from '@/i18n/i18n'
 import { I18nProvider } from '@/i18n/I18nProvider'
 import { TooltipProvider } from '@/components/ui/tooltip'
@@ -51,9 +52,9 @@ function createSettings() {
   })
 }
 
-async function setLanguage(locale: 'en' | 'zh-Hant'): Promise<void> {
-  if (locale === 'zh-Hant' && !i18n.hasResourceBundle('zh-Hant', 'translation')) {
-    i18n.addResourceBundle('zh-Hant', 'translation', zhHantLocale, true, true)
+async function setLanguage(locale: 'en' | 'zh'): Promise<void> {
+  if (locale === 'zh' && !i18n.hasResourceBundle('zh', 'translation')) {
+    i18n.addResourceBundle('zh', 'translation', zhLocale, true, true)
   }
   await i18n.changeLanguage(locale)
 }
@@ -98,7 +99,7 @@ describe('settings search section gates', () => {
   })
 
   describe('CommitMessageAiPane', () => {
-    it.each(['en', 'zh-Hant'] as const)(
+    it.each(['en', 'zh'] as const)(
       'matches English aliases in %s UI for AI actions, hosted-review defaults, and custom command',
       async (locale) => {
         await setLanguage(locale)
@@ -139,11 +140,11 @@ describe('settings search section gates', () => {
       }
     )
 
-    it('matches localized zh-Hant keywords and hides non-matching sections on negative queries', async () => {
-      await setLanguage('zh-Hant')
+    it('matches localized zh keywords and hides non-matching sections on negative queries', async () => {
+      await setLanguage('zh')
       const settings = createSettings()
 
-      useAppStore.setState({ settingsSearchQuery: '原始碼控制' })
+      useAppStore.setState({ settingsSearchQuery: '源代码控制' })
       const aiView = renderWithI18n(
         <CommitMessageAiPane settings={settings} updateSettings={noopUpdateSettings} />
       )
@@ -151,7 +152,7 @@ describe('settings search section gates', () => {
       aiView.unmount()
 
       useAppStore.setState({ settingsSearchQuery: '' })
-      for (const query of ['草稿', '範本', '合併請求', '託管審查建立預設值']) {
+      for (const query of ['草稿', '模板', '合并请求', '托管评审创建默认值']) {
         const prView = renderWithI18n(
           <CommitMessageAiPane
             settings={settings}
@@ -178,13 +179,13 @@ describe('settings search section gates', () => {
   })
 
   describe('GitPane and CompareAgainstUpstreamSetting', () => {
-    it.each(['en', 'zh-Hant'] as const)(
+    it.each(['en', 'zh'] as const)(
       'matches Branch prefix English aliases in %s UI',
       async (locale) => {
         await setLanguage(locale)
         const settings = createSettings()
 
-        const branchPrefixTitle = locale === 'zh-Hant' ? '分支前綴' : 'Branch prefix'
+        const branchPrefixTitle = locale === 'zh' ? '分支前缀' : 'Branch prefix'
         for (const query of ['branch naming', 'git username', 'custom']) {
           const { container, unmount } = renderWithI18n(
             <GitPane
@@ -205,19 +206,19 @@ describe('settings search section gates', () => {
       }
     )
 
-    it('matches localized zh-Hant keywords for Jira casing, Keep local main, Group order, and Compare base', async () => {
-      await setLanguage('zh-Hant')
-      expect(matchesSettingsSearch('議題鍵', getJiraIssueKeyCasingSearchEntry())).toBe(true)
-      expect(matchesSettingsSearch('過期的 main', getKeepLocalMainUpToDateSearchEntry())).toBe(true)
-      expect(matchesSettingsSearch('分組順序', getSourceControlGroupOrderSearchEntry())).toBe(true)
-      expect(compareAgainstUpstreamMatchesSearch('差異基礎')).toBe(true)
+    it('matches localized zh keywords for Jira casing, Keep local main, Group order, and Compare base', async () => {
+      await setLanguage('zh')
+      expect(matchesSettingsSearch('议题键', getJiraIssueKeyCasingSearchEntry())).toBe(true)
+      expect(matchesSettingsSearch('过期的 main', getKeepLocalMainUpToDateSearchEntry())).toBe(true)
+      expect(matchesSettingsSearch('分组顺序', getSourceControlGroupOrderSearchEntry())).toBe(true)
+      expect(compareAgainstUpstreamMatchesSearch('差异基准')).toBe(true)
       expect(compareAgainstUpstreamMatchesSearch('compare base')).toBe(true)
       expect(compareAgainstUpstreamMatchesSearch('zzzz-no-match-999')).toBe(false)
     })
   })
 
   describe('GitProviderApiBudgetPane', () => {
-    it.each(['en', 'zh-Hant'] as const)(
+    it.each(['en', 'zh'] as const)(
       'matches GitHub and GitLab API budget English aliases in %s UI',
       async (locale) => {
         await setLanguage(locale)
@@ -267,8 +268,8 @@ describe('settings search section gates', () => {
       }
     )
 
-    it('matches localized zh-Hant keywords and returns null for negative queries', async () => {
-      await setLanguage('zh-Hant')
+    it('matches localized zh keywords and returns null for negative queries', async () => {
+      await setLanguage('zh')
       const settings = createSettings()
 
       useAppStore.setState({ settingsSearchQuery: '速率限制' })
@@ -297,7 +298,7 @@ describe('settings search section gates', () => {
   })
 
   describe('RepositoryHookCommandSourceSetting', () => {
-    it.each(['en', 'zh-Hant'] as const)(
+    it.each(['en', 'zh'] as const)(
       'opens advanced details for English aliases in %s UI and stays closed on negative queries',
       async (locale) => {
         await setLanguage(locale)
@@ -313,10 +314,10 @@ describe('settings search section gates', () => {
       }
     )
 
-    it('opens advanced details for localized zh-Hant keywords', async () => {
-      await setLanguage('zh-Hant')
+    it('opens advanced details for localized zh keywords', async () => {
+      await setLanguage('zh')
 
-      for (const query of ['命令來源', '權威性']) {
+      for (const query of ['命令源', '权威性']) {
         const { container, unmount } = renderHookCommandSource(query)
         expect(container.querySelector('details')?.open, `query="${query}"`).toBe(true)
         unmount()

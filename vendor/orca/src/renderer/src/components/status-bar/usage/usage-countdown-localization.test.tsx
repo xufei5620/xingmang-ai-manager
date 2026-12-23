@@ -2,8 +2,7 @@
 import { act, cleanup, render } from '@testing-library/react'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { getIntlLocale, i18n, translate } from '@/i18n/i18n'
-import de from '@/i18n/locales/de.json'
-import fr from '@/i18n/locales/fr.json'
+// XINGMANG-HOOK: Scheme A drops non-zh/en runtime locales; inline the minimal countdown fixtures used only by this test.
 import { TranslationScopeProvider } from '@/i18n/translation-scope-provider'
 import { useAppStore } from '@/store/index'
 import type {
@@ -26,6 +25,41 @@ const NOW = Date.UTC(2026, 0, 2, 10, 0)
 const MINUTE = 60_000
 const HOUR = 60 * MINUTE
 const TEMPLATE = '{provider} {5h.reset}[ | 7d: {7d.reset}]'
+const TEST_DE = {} as const
+const TEST_FR = {
+  auto: {
+    components: {
+      status: {
+        bar: {
+          StatusBar: {
+            resetMinuteSuffix: 'min',
+            resetHourSuffix: 'h',
+            resetDaySuffix: 'j'
+          },
+          tooltip: {
+            '7ec6e030a0': 'La prochaine expire maintenant',
+            d1e442a9e5: 'Expire maintenant',
+            '6cf9eaed10': 'La prochaine expire dans {{value0}}',
+            '20ad66aed1': 'Expire dans {{value0}}'
+          },
+          usagePercentageLabel: {
+            bare: '{{value0}} %'
+          }
+        }
+      },
+      settings: {
+        StatusBarUsageFormatSetting: {
+          placeholder: {
+            reset: 'temps restant avant réinitialisation, p. ex. 3h 15min'
+          }
+        },
+        ZcodePlanAccountsSection: {
+          resetIn: '— se réinitialise dans {{value0}}'
+        }
+      }
+    }
+  }
+} as const
 let previousLanguage: string
 let previousFormat: ReturnType<typeof useAppStore.getState>['statusBarUsageFormat']
 let previousDisplay: ReturnType<typeof useAppStore.getState>['usagePercentageDisplay']
@@ -65,8 +99,8 @@ beforeEach(async () => {
   previousGermanBundle = structuredClone(i18n.getResourceBundle('de', 'translation'))
   previousFormat = useAppStore.getState().statusBarUsageFormat
   previousDisplay = useAppStore.getState().usagePercentageDisplay
-  i18n.addResourceBundle('fr', 'translation', fr)
-  i18n.addResourceBundle('de', 'translation', de)
+  i18n.addResourceBundle('fr', 'translation', TEST_FR)
+  i18n.addResourceBundle('de', 'translation', TEST_DE)
   useAppStore.setState({ statusBarUsageFormat: { template: '' }, usagePercentageDisplay: 'used' })
   await selectLanguage('en')
 })

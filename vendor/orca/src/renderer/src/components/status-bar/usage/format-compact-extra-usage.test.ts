@@ -1,16 +1,135 @@
 import { afterEach, beforeEach, expect, it } from 'vitest'
 import { i18n, translate as t } from '@/i18n/i18n'
-import de from '@/i18n/locales/de.json'
-import es from '@/i18n/locales/es.json'
-import fr from '@/i18n/locales/fr.json'
-import pt from '@/i18n/locales/pt.json'
-import ru from '@/i18n/locales/ru.json'
 import { formatCreditCount } from '../../../../../shared/agent-usage/display/credit-count-format'
 import { formatCurrencyAmount } from '../../../../../shared/agent-usage/display/currency-format'
 import { formatCompactExtraUsage } from './format-compact-extra-usage'
 import { renderUncappedBalanceLine } from './provider-extra-usage-section'
 
-const TEST_CATALOGS = { de, es, fr, pt, ru } as const
+// XINGMANG-HOOK: Scheme A drops non-zh/en runtime locales; inline the minimal plural fixtures used only by this test.
+const TEST_CATALOGS = {
+  de: {
+    auto: {
+      components: {
+        status: {
+          bar: {
+            StatusBar: {
+              '4025a6f62f': 'Unbegrenzt',
+              '4fba7dc1e7': '{{value0}} Guthaben',
+              a95969101f_one: '{{value0}} Credit',
+              a95969101f_other: '{{value0}} Credits'
+            },
+            tooltip: {
+              '56c0d70577': 'Unbegrenzt',
+              '87b5bda4d3_one': '{{value0}} Credit verfügbar',
+              '87b5bda4d3_other': '{{value0}} Credits verfügbar',
+              f6a27a3c0a: '{{value0}} verfügbar'
+            }
+          }
+        }
+      }
+    }
+  },
+  es: {
+    auto: {
+      components: {
+        status: {
+          bar: {
+            StatusBar: {
+              '4025a6f62f': 'Ilimitado',
+              '4fba7dc1e7': 'saldo {{value0}}',
+              a95969101f_one: '{{value0}} crédito',
+              a95969101f_many: '{{value0}} créditos',
+              a95969101f_other: '{{value0}} créditos'
+            },
+            tooltip: {
+              '56c0d70577': 'Ilimitado',
+              '87b5bda4d3_one': '{{value0}} crédito disponible',
+              '87b5bda4d3_many': '{{value0}} créditos disponibles',
+              '87b5bda4d3_other': '{{value0}} créditos disponibles',
+              f6a27a3c0a: '{{value0}} disponibles'
+            }
+          }
+        }
+      }
+    }
+  },
+  fr: {
+    auto: {
+      components: {
+        status: {
+          bar: {
+            StatusBar: {
+              '4025a6f62f': 'Illimité',
+              '4fba7dc1e7': 'solde {{value0}}',
+              a95969101f_one: '{{value0}} crédit',
+              a95969101f_many: '{{value0}} crédits',
+              a95969101f_other: '{{value0}} crédits'
+            },
+            tooltip: {
+              '56c0d70577': 'Illimité',
+              '87b5bda4d3_one': '{{value0}} crédit disponible',
+              '87b5bda4d3_many': '{{value0}} crédits disponibles',
+              '87b5bda4d3_other': '{{value0}} crédits disponibles',
+              f6a27a3c0a: 'Disponible : {{value0}}'
+            }
+          }
+        }
+      }
+    }
+  },
+  pt: {
+    auto: {
+      components: {
+        status: {
+          bar: {
+            StatusBar: {
+              '4025a6f62f': 'Ilimitado',
+              '4fba7dc1e7': 'Saldo {{value0}}',
+              a95969101f_zero: '{{value0}} créditos',
+              a95969101f_one: '{{value0}} crédito',
+              a95969101f_many: '{{value0}} créditos',
+              a95969101f_other: '{{value0}} créditos'
+            },
+            tooltip: {
+              '56c0d70577': 'Ilimitado',
+              '87b5bda4d3_zero': '{{value0}} créditos disponíveis',
+              '87b5bda4d3_one': '{{value0}} crédito disponível',
+              '87b5bda4d3_many': '{{value0}} créditos disponíveis',
+              '87b5bda4d3_other': '{{value0}} créditos disponíveis',
+              f6a27a3c0a: '{{value0}} disponíveis'
+            }
+          }
+        }
+      }
+    }
+  },
+  ru: {
+    auto: {
+      components: {
+        status: {
+          bar: {
+            StatusBar: {
+              '4025a6f62f': 'Без ограничений',
+              '4fba7dc1e7': 'баланс {{value0}}',
+              a95969101f_one: '{{value0}} кредит',
+              a95969101f_few: '{{value0}} кредита',
+              a95969101f_many: '{{value0}} кредитов',
+              a95969101f_other: '{{value0}} кредита'
+            },
+            tooltip: {
+              '56c0d70577': 'Без ограничений',
+              '87b5bda4d3_one': 'Доступен {{value0}} кредит',
+              '87b5bda4d3_few': 'Доступно {{value0}} кредита',
+              '87b5bda4d3_many': 'Доступно {{value0}} кредитов',
+              '87b5bda4d3_other': 'Доступно {{value0}} кредита',
+              f6a27a3c0a: 'Доступно: {{value0}}'
+            }
+          }
+        }
+      }
+    }
+  }
+} as const
 
 let previousLanguage: string
 let previousBundles: Map<string, Record<string, unknown> | undefined>
