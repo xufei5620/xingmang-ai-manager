@@ -1,6 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { currentAccountGroupName, isProviderId, providerIds, resolveManagedCliKeyProfiles, type ProviderId } from './catalog'
 import { isManagedCliGroupName } from './managed-cli-groups'
 import type { SafeStorageLike } from './account-session-store'
@@ -355,13 +355,7 @@ export class ManagedCliKeyStore {
   ): Promise<boolean> {
     return this.enqueue(async () => {
       this.assertEncryptionAvailable()
-      let existing: PersistedManagedCliKeys | null = null
-      try {
-        existing = await this.readRecord()
-      } catch (error) {
-        if (!(error instanceof ManagedCliKeyCacheCorruptError)) throw error
-        await this.quarantineCorruptRecord()
-      }
+      const existing = await this.readForSave()
       if (expectedRevision !== undefined && expectedRevision !== this.revision) return false
       const previous = existing?.accounts.find((entry) => entry.userId === userId)
       const account = persistedAccount(userId, keys, previous, readManagedSkillKeys(previous?.skillKeys))
@@ -482,6 +476,29 @@ export class ManagedCliKeyStore {
     if (!record) throw new ManagedCliKeyCacheCorruptError('本地托管密钥配置已损坏或无法解密')
     this.revision = Math.max(this.revision, record.revision ?? 0)
     return record
+  }
+
+  private async readForSave(): Promise<PersistedManagedCliKeys | null> {
+    try {
+      return await this.readRecord()
+    } catch (error) {
+      if (!(error instanceof ManagedCliKeyCacheCorruptError)) throw error
+    }
+    // A transient OS failure does not establish that the file is corrupt.
+    try {
+      const probe = `xingmang-cli-key-probe:${randomUUID()}`
+      if (this.storage.decryptString(this.storage.encryptString(probe)) !== probe) throw new Error()
+    } catch {
+      throw new Error('系统安全存储不可用，无法保存托管密钥')
+    }
+    // The original record may be readable again by the time the probe succeeds.
+    try {
+      return await this.readRecord()
+    } catch (error) {
+      if (!(error instanceof ManagedCliKeyCacheCorruptError)) throw error
+      await this.quarantineCorruptRecord()
+      return null
+    }
   }
 
   private async quarantineCorruptRecord(): Promise<void> {

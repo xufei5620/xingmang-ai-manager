@@ -232,6 +232,63 @@ describe('ManagedCliKeyStore', () => {
     await expect(store.read(42)).resolves.toEqual([managedKey('codex')])
   })
 
+  it('preserves the original cache when safeStorage temporarily fails to decrypt and encrypt', async () => {
+    const filePath = temporaryFilePath()
+    const storage = fakeSafeStorage()
+    const store = new ManagedCliKeyStore(filePath, storage)
+    const first = managedKey('codex')
+    const second = managedKey('claude')
+    await store.save(1, [first])
+    const intact = fs.readFileSync(filePath, 'utf8')
+
+    storage.decryptString = () => { throw new Error(first.key) }
+    storage.encryptString = () => { throw new Error(second.key) }
+    const failure = await store.save(2, [second]).catch((error: unknown) => error)
+
+    expect(failure).toBeInstanceOf(Error)
+    expect(fs.readdirSync(path.dirname(filePath)).some((name) => name.includes('.corrupt-'))).toBe(false)
+    expect(fs.readFileSync(filePath, 'utf8')).toBe(intact)
+    expect(String(failure)).not.toContain(first.key)
+    expect(String(failure)).not.toContain(second.key)
+    const recovered = new ManagedCliKeyStore(filePath, fakeSafeStorage())
+    await expect(recovered.read(1)).resolves.toEqual([first])
+    await expect(recovered.read(2)).resolves.toEqual([])
+  })
+
+  it('keeps the cache in place if safeStorage returns different text without throwing', async () => {
+    const filePath = temporaryFilePath()
+    const storage = fakeSafeStorage()
+    const store = new ManagedCliKeyStore(filePath, storage)
+    const first = managedKey('codex')
+    await store.save(1, [first])
+    const intact = fs.readFileSync(filePath, 'utf8')
+    storage.decryptString = () => 'unreadable'
+
+    await expect(store.save(2, [managedKey('claude')])).rejects.toThrow('系统安全存储不可用')
+    expect(fs.readFileSync(filePath, 'utf8')).toBe(intact)
+    expect(fs.readdirSync(path.dirname(filePath)).some((name) => name.includes('.corrupt-'))).toBe(false)
+  })
+
+  it('keeps the first account if decryption recovers during the storage check', async () => {
+    const filePath = temporaryFilePath()
+    const storage = fakeSafeStorage()
+    const store = new ManagedCliKeyStore(filePath, storage)
+    const first = managedKey('codex')
+    const second = managedKey('claude')
+    await store.save(1, [first])
+    const decrypt = storage.decryptString
+    storage.decryptString = () => {
+      storage.decryptString = decrypt
+      throw new Error('temporary decryption failure')
+    }
+
+    await expect(store.save(2, [second])).resolves.toBe(true)
+    const recovered = new ManagedCliKeyStore(filePath, fakeSafeStorage())
+    await expect(recovered.read(1)).resolves.toEqual([first])
+    await expect(recovered.read(2)).resolves.toEqual([second])
+    expect(fs.readdirSync(path.dirname(filePath)).some((name) => name.includes('.corrupt-'))).toBe(false)
+  })
+
   it('rethrows a non-decrypt read failure instead of discarding every cached account', async () => {
     const filePath = temporaryFilePath()
     fs.mkdirSync(path.dirname(filePath), { recursive: true })
