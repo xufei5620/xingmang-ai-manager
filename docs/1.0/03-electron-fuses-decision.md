@@ -1,6 +1,8 @@
 # M0-03 · Electron fuses 决策与签字条件
 
-**状态为待签字。** 按冻结规格，1.0 合成包申请两项例外，分别是 `RunAsNode=ENABLE` 和 `OnlyLoadAppFromAsar=DISABLE`。本单只登记设计、证据要求和退出条件，尚未改动打包配置、CI 或 `AGENTS.md`，也未验证合成包。两项须分别签字，不延伸至 `main`、`0.2.28` 回退包或其他版本线。
+**两项例外目前均不签字，正式包不得改动这两个开关。** 按冻结规格，1.0 合成包申请 `RunAsNode=ENABLE` 和 `OnlyLoadAppFromAsar=DISABLE`。两项须由 Alex 本人逐项签字批准，Nova 只核对证据。例外不延伸至 `main`、`0.2.28` 回退包或其他版本线。
+
+本单只登记设计、证据要求和退出条件，尚未改动打包配置、CI 或 `AGENTS.md`，也未验证合成包。
 
 依据为 [#2562](https://github.com/xufei5620/xingmang-ai-manager/issues/2562) 和 [冻结规格](https://github.com/xufei5620/xingmang-ai-manager/blob/99b53f10983975ffb56edfb83d27aa95dd511b39/docs/XINGMANG-AI-1.0-SPEC.md) §2.2 第 4 项、§4.3、§8.1 第 3 项。现状取自星芒 `79806382` 与 Orca `1.4.316`（`2c4d6387`）。上游路径相对 Orca 源码根目录。
 
@@ -8,7 +10,7 @@
 
 星芒 [打包配置](../../electron-builder.config.cjs) 的 `electronFuses` 写入开关，[校验脚本](../../scripts/electron-fuse-hardening.cjs) 的 `EXPECTED_FUSES` 独立核对二进制。Orca 的 `package.json` 与 `config/electron-builder.config.cjs` 没有对应配置。合成包由星芒接管，唯一主入口仍为 `electron/main.ts`。
 
-| Fuse V1 | 星芒 0.2.27 配置 | 1.0 目标 | 约束 |
+| Fuse V1 | 星芒 0.2.27 配置 | 1.0 拟用值 | 约束 |
 |---|---|---|---|
 | `RunAsNode` | DISABLE | **ENABLE** | 例外 A，仅允许登记的内部 Electron 调用 |
 | `EnableCookieEncryption` | ENABLE | ENABLE | 保留 Cookie 加密，升级回退均不得关 |
@@ -21,7 +23,7 @@
 
 **例外 A 的剩余风险。** [RunAsNode](https://www.electronjs.org/docs/latest/tutorial/fuses#runasnode) 作用于整份可执行文件。下述名单约束星芒自己发起的调用。外部程序直接启动该二进制时，开关在应用入口之前就生效，主进程清理环境无法消除这一点。签字须明确接受这段剩余风险。
 
-**例外 B 需要独立证据。** 关闭该位后，[应用入口搜索顺序](https://www.electronjs.org/docs/latest/tutorial/fuses#onlyloadappfromasar)包括 `app.asar`、`app/` 和 `default_app.asar`。上游 `asarUnpack` 给原生模块和辅助脚本提供真实路径，单凭这个清单无法证明需要放宽入口搜索。以同一提交、同一平台做仅此位不同的对照包，验证冷启动、原生模块、守护、CLI、MCP 和本地服务。记录开启时的具体不兼容与关闭后的复验。若开启也可用，提交主控复议，优先恢复 ENABLE，不自行改规格。
+**例外 B 尚缺对照包结果。** 关闭该位后，[应用入口搜索顺序](https://www.electronjs.org/docs/latest/tutorial/fuses#onlyloadappfromasar)包括 `app.asar`、`app/` 和 `default_app.asar`。上游 `asarUnpack` 给原生模块和辅助脚本提供真实路径，单凭这个清单无法证明需要放宽入口搜索。以同一提交、同一平台做仅此位不同的对照包，验证冷启动、原生模块、守护、CLI、MCP 和本地服务。记录开启时的具体不兼容与关闭后的复验。若开启也可用，提请 Alex 本人复议，优先恢复 ENABLE，不自行改规格。
 
 例外 B 生效期间保留 `assertNoDefaultAppFallback`，补拒绝 `resources/app/`，核对 `app.asar` 的入口和 [Windows / macOS 归档头摘要](https://www.electronjs.org/docs/latest/tutorial/asar-integrity#providing-the-header-hash)。对 `app.asar.unpacked`、额外资源和搬移的运行时另列路径、用途、来源及摘要，核对清单和实际文件。保留安装目录权限与签名校验。出包检查无法保证安装后永远没有其他入口，须单列风险签字。
 
@@ -46,7 +48,7 @@
 | 同用户及其他外部程序 | `commandEnvironment` 主要整理 PATH，不能证明变量已清理。上游 `createDaemonPtyEnvironment` 有局部删除逻辑。 | 检查 CLI、PTY/shell、Git、包管理器、MCP、插件外调、自动化、SSH/WSL、浏览器原生宿主、外部桌面程序、独立 Node、原生助手和系统打开器。覆盖内部守护或监督进程再派生的孙进程。保留用户 PATH、`TERM`、`COLORTERM` 等正常设置。 |
 | 星芒现有辅助进程 | `electron/acceleration-development-host.ts` 的开发分支用 `fork`，打包分支显式删除该变量后启动 Electron。 | 1.0 移除加速 worker，按 08 仅保留安静恢复。覆盖恢复助手的环境净化，禁止由开发分支推导发布豁免。 |
 
-例外 A 签字前须列清每个内部入口、每条跨权限及外部调用和对应的正反测试，明确接受第 1 节的剩余风险。发布验收时，CI 应把以下三类证据关联到同一提交和产物摘要。自动化只用本机假服务，真开前遵守 T15。
+引入 Orca 后，须按第 2 节逐项核对内部调用名单，列清每个内部入口、每条跨权限及外部调用和对应的正反测试，再将例外 A 提交 Alex 本人审批。签字时须明确接受第 1 节的剩余风险。发布验收时，CI 应把以下三类证据关联到同一提交和产物摘要。自动化只用本机假服务，真开前遵守 T15。
 
 1. **登记与静态检查。** 同扫星芒、Orca 源码及最终产物中的直接赋值、环境构造器、`fork`、`@orca/process-host`、原生与脚本启动器。新增未登记调用、无显式净化的外部派生、名单与产物不符均失败。
 2. **调用级测试。** 保留 `electron/command-runner.test.ts`、`windows-elevation.test.ts`、`acceleration-development-host.test.ts`、`linux-deb-update.test.ts` 和上游 `src/cli/mcp/mcp-command-launch.test.ts` 的覆盖。分别从父环境、调用参数、末次覆盖传入大小写混合及重名键，捕获最终启动参数。外部、越权、错误入口一律无该键或拒绝启动，内部正例仅一项且值为 `1`，父环境不变。加入随机大小写与故意漏清一跳的失败用例。
@@ -86,7 +88,7 @@
 
 | 阶段与负责方 | 交付或决定 | 状态 |
 |---|---|---|
-| M0 · W 与打包维护者 | 分开记录 A 的用途、权限边界、测试清单与剩余风险，B 的对照结果与补偿措施。交 Claude-win 主控分别裁定并记录签字人和结论，附范围、版本、日期和证据链接。 | A 待签，B 待签 |
+| M0 · W 与打包维护者 | 分开记录 A 的用途、权限边界、测试清单与剩余风险，B 的对照结果与补偿措施。Nova 只核对证据。两项分别交 Alex 本人审批，记录签字人和结论，附范围、版本、日期和证据链接。 | A 暂不签，待引入 Orca 后核对内部调用名单。B 暂不签，缺第 1 节要求的独立对照包结果。 |
 | M0/M1 · 主进程与工作台维护者 | 落地派生名单、CI、正式 I4 登记和六条底线。Windows、macOS 验收人按站提交成品与真机记录，主控核对后交发布负责人。 | 待实施、待验收 |
 | 每次 1.0 发版前 · 发布负责人 | 复核证据与本次包一致。新增用途、变更运行时或扩大权限须重审。缺签、缺证据或任一必测失败均不得放量。 | 待执行 |
 
