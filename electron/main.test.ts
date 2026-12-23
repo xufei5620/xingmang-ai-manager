@@ -186,6 +186,25 @@ function quitCleanupSteps() {
 }
 
 describe('main process Claude Desktop startup', () => {
+  it('waits for the model repair and sets the notice flag before opening the first window', () => {
+    // 界面启动时只读一次窗口能力。修复还在写记录时就开窗，后来才置位的提醒就漏了。
+    const { source } = mainSource()
+    const callback = startupCallback(source)
+    const steps: string[] = []
+    function visit(node: ts.Node): void {
+      if (ts.isCallExpression(node) && enclosingFunction(node) === callback) {
+        const callee = node.expression.getText(source)
+        if (callee === 'runClaudeDesktopModelRepair' && ts.isAwaitExpression(node.parent)) steps.push('await repair')
+        if (callee === 'createWindow') steps.push('open window')
+      }
+      if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken
+        && node.left.getText(source) === 'claudeDesktopRepaired' && enclosingFunction(node) === callback) steps.push('set flag')
+      ts.forEachChild(node, visit)
+    }
+    visit(callback)
+    expect(steps).toEqual(['await repair', 'set flag', 'open window'])
+  })
+
   // yoyo 2026-12-14「只停开机那条」：开机没人点就拿客户的密钥一个个试型号，会悄悄扣钱。
   // 型号菜单照旧在客户保存配置时试过再写；工作区预放不发模型请求，照旧开机后做。
   it('never tries Claude Desktop models with a live request on startup', () => {
