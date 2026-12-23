@@ -15,28 +15,20 @@ describe('Accounts settings section search gates cover child localized keywords'
     await setRendererUiLanguage('en')
   })
 
-  it('matches German child keywords on Claude, Antigravity, Grok, and MiniMax section gates', async () => {
-    await setRendererUiLanguage('de')
+  it('matches zh child keywords and preserved protocol aliases on Claude, Antigravity, Grok, MiniMax, and OpenCode section gates', async () => {
+    await setRendererUiLanguage('zh')
 
-    expect(matchesSettingsSearch('Zugangsdaten', getAccountsClaudeSearchEntries())).toBe(true)
-    expect(matchesSettingsSearch('Neustart', getAccountsClaudeSearchEntries())).toBe(true)
-    expect(matchesSettingsSearch('Neustart', getAccountsAntigravitySearchEntries())).toBe(true)
-    expect(matchesSettingsSearch('Credits', getAccountsGrokSearchEntries())).toBe(true)
-    expect(matchesSettingsSearch('Region', getAccountsMiniMaxSearchEntries())).toBe(true)
-    expect(matchesSettingsSearch('Gruppe', getAccountsMiniMaxSearchEntries())).toBe(true)
-    expect(matchesSettingsSearch('Zugangsdaten', getAccountsPaneSearchEntries())).toBe(true)
-  })
-
-  it('matches Japanese child keywords and preserved protocol aliases on OpenCode, MiniMax, and Grok', async () => {
-    await setRendererUiLanguage('ja')
-
-    expect(matchesSettingsSearch('APIキー', getAccountsOpencodeSearchEntries())).toBe(true)
-    expect(matchesSettingsSearch('api key', getAccountsOpencodeSearchEntries())).toBe(true)
-    expect(matchesSettingsSearch('リージョン', getAccountsMiniMaxSearchEntries())).toBe(true)
-    expect(matchesSettingsSearch('グループ', getAccountsMiniMaxSearchEntries())).toBe(true)
+    expect(matchesSettingsSearch('凭据', getAccountsClaudeSearchEntries())).toBe(true)
+    expect(matchesSettingsSearch('重启', getAccountsClaudeSearchEntries())).toBe(true)
+    expect(matchesSettingsSearch('重启', getAccountsAntigravitySearchEntries())).toBe(true)
+    expect(matchesSettingsSearch('额度', getAccountsGrokSearchEntries())).toBe(true)
+    expect(matchesSettingsSearch('地区', getAccountsMiniMaxSearchEntries())).toBe(true)
+    expect(matchesSettingsSearch('分组', getAccountsMiniMaxSearchEntries())).toBe(true)
     expect(matchesSettingsSearch('bearer', getAccountsMiniMaxSearchEntries())).toBe(true)
     expect(matchesSettingsSearch('general', getAccountsMiniMaxSearchEntries())).toBe(true)
-    expect(matchesSettingsSearch('クレジット', getAccountsGrokSearchEntries())).toBe(true)
-    expect(matchesSettingsSearch('APIキー', getAccountsPaneSearchEntries())).toBe(true)
+    expect(matchesSettingsSearch('API 密钥', getAccountsOpencodeSearchEntries())).toBe(true)
+    expect(matchesSettingsSearch('api key', getAccountsOpencodeSearchEntries())).toBe(true)
+    expect(matchesSettingsSearch('凭据', getAccountsPaneSearchEntries())).toBe(true)
+    expect(matchesSettingsSearch('API 密钥', getAccountsPaneSearchEntries())).toBe(true)
   })
 })

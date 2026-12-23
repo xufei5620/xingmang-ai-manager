@@ -1,8 +1,3 @@
-import {
-  claimCanvasDefaultProjectFolder,
-  describeCanvasDefaultProjectFolderFailure,
-  releaseCanvasDefaultProjectFolderTree,
-} from './canvas-default-project-folder'
 import type { CanvasProjectAssetContext, CanvasProjectAssetManager } from './canvas-project-asset-manager'
 import { displayCanvasProjectName, type CanvasProjectStore } from './canvas-project-store'
 import type {
@@ -20,16 +15,11 @@ import type {
 // - 不收、不回任何绝对路径；新建项目走 claimCanvasDefaultProjectFolder + 失败原子回滚，零残留孤儿项目或文件；
 // - 目标项目已有同 assetId 时幂等去重，若在回收站则自动还原；不同目录走内容寻址写入，重复添加同一素材仍只保留一份副本。
 
-const MEDIA_LABELS: Readonly<Record<CanvasProjectMediaType, string>> = {
-  image: '图片',
-  video: '视频',
-  audio: '音频',
-}
-
 export const canvasProjectMediaMessages = {
   projectGone: '未找到该画布项目，可能已归档或删除。',
   folderUnreachable: '该画布项目的工作文件夹当前无法访问，素材未添加。',
   unavailable: '暂时无法添加到画布，请稍后重试。',
+  newProjectRetired: '星芒 1.0 已停止在「添加到画布」中新建旧版画布项目，请改选已有画布项目或前往新版无限画布创作。',
 } as const
 
 export interface CanvasProjectMediaIntakeOptions {
@@ -106,17 +96,6 @@ async function storeVerifiedMedia(
   return (await context.audios.storeLocalFile(userId, verified.sourcePath)).assetId
 }
 
-async function removeStoredMedia(
-  context: CanvasProjectAssetContext,
-  userId: number,
-  mediaType: CanvasProjectMediaType,
-  assetId: string,
-): Promise<void> {
-  if (mediaType === 'image') await context.images.removeOwned(userId, assetId)
-  else if (mediaType === 'video') await context.videos.removeOwned(userId, assetId)
-  else await context.audios.removeOwned(userId, assetId)
-}
-
 async function markImported(
   context: CanvasProjectAssetContext,
   userId: number,
@@ -133,47 +112,11 @@ async function markImported(
 }
 
 export function createCanvasProjectMediaIntake(options: CanvasProjectMediaIntakeOptions): CanvasProjectMediaIntake {
-  async function intoNewProject(
-    userId: number,
-    name: string,
-    verified: VerifiedSourceMedia,
-  ): Promise<CanvasProjectMediaResult> {
-    let directory: string
-    try {
-      directory = claimCanvasDefaultProjectFolder(options.defaultProjectsDirectory(), name)
-    } catch (error) {
-      throw new Error(`无法在「星芒画布」文件夹中新建项目（${describeCanvasDefaultProjectFolderFailure(error)}），${MEDIA_LABELS[verified.mediaType]}未添加。请在画布中新建项目后重试。`)
-    }
-    // 素材先写进新文件夹，最后才登记项目：任意一步出错就原子移除刚写入的素材并收回整个空文件夹树。
-    let context: CanvasProjectAssetContext | undefined
-    let storedAssetId: string | undefined
-    try {
-      context = options.assets.forNewWorkspace(directory)
-      storedAssetId = await storeVerifiedMedia(context, userId, verified)
-      const created = await options.projects.create(userId, name, directory)
-      await markImported(context, userId, storedAssetId, verified.mediaType, options.onSourceError, !options.onChanged)
-      options.onChanged?.({ mediaType: verified.mediaType, reason: 'imported', assetId: storedAssetId })
-      return {
-        projectId: created.project.id,
-        projectName: displayCanvasProjectName(created.project.name),
-        created: true,
-        assetId: storedAssetId,
-        mediaType: verified.mediaType,
-      }
-    } catch (error) {
-      if (context && storedAssetId) {
-        await removeStoredMedia(context, userId, verified.mediaType, storedAssetId).catch(() => undefined)
-      }
-      releaseCanvasDefaultProjectFolderTree(directory)
-      throw error
-    }
-  }
-
   return async function addMediaToCanvasProject(userId, input) {
+    if ('newProjectName' in input) throw new Error(canvasProjectMediaMessages.newProjectRetired)
     // 1. 先按媒体类型找到来源库并核验资产归属、魔数与上限；不合法则不碰任何项目或目录。
     const holder = await options.assets.holderOf(userId, input.mediaType, input.assetId)
     const verified = await verifyOwnedSourceMedia(holder, userId, input.mediaType, input.assetId)
-    if ('newProjectName' in input) return intoNewProject(userId, input.newProjectName, verified)
 
     // 2. 项目编号只在当前账号未归档项目中认领（I5）。
     const project = (await options.projects.list(userId)).find((entry) => entry.id === input.projectId && !entry.archivedAt)

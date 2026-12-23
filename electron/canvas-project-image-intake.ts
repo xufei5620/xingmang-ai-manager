@@ -1,8 +1,3 @@
-import {
-  claimCanvasDefaultProjectFolder,
-  describeCanvasDefaultProjectFolderFailure,
-  releaseCanvasDefaultProjectFolderTree,
-} from './canvas-default-project-folder'
 import type { CanvasProjectAssetContext, CanvasProjectAssetManager } from './canvas-project-asset-manager'
 import { displayCanvasProjectName, type CanvasProjectStore } from './canvas-project-store'
 import type { CanvasProjectImageInput, CanvasProjectImageResult } from './ipc-contract'
@@ -21,6 +16,7 @@ export const canvasProjectImageMessages = {
   projectGone: '未找到该画布项目，可能已归档或删除。',
   folderUnreachable: '该画布项目的工作文件夹当前无法访问，图片未添加。',
   unavailable: '暂时无法添加到画布，请稍后重试。',
+  newProjectRetired: '星芒 1.0 已停止在「添加到画布」中新建旧版画布项目，请改选已有画布项目或前往新版无限画布创作。',
 } as const
 
 export interface CanvasProjectImageIntakeOptions {
@@ -61,36 +57,11 @@ async function alreadyHolds(context: CanvasProjectAssetContext, userId: number, 
 }
 
 export function createCanvasProjectImageIntake(options: CanvasProjectImageIntakeOptions): CanvasProjectImageIntake {
-  async function intoNewProject(userId: number, name: string, bytes: Buffer): Promise<CanvasProjectImageResult> {
-    let directory: string
-    try {
-      directory = claimCanvasDefaultProjectFolder(options.defaultProjectsDirectory(), name)
-    } catch (error) {
-      throw new Error(`无法在「星芒画布」文件夹中新建项目（${describeCanvasDefaultProjectFolderFailure(error)}），图片未添加。请在画布中新建项目后重试。`)
-    }
-    // 图先放进新文件夹，最后才登记项目（跟导入项目包一样）：中途出错就把刚放进去的图和空文件夹收走，
-    // 项目中心里不会多出一个空项目。
-    let context: CanvasProjectAssetContext | undefined
-    let storedAssetId: string | undefined
-    try {
-      context = options.assets.forNewWorkspace(directory)
-      storedAssetId = (await context.images.storeLocalBytes(userId, bytes)).assetId
-      const created = await options.projects.create(userId, name, directory)
-      const assetId = storedAssetId
-      await context.media.setSource(userId, assetId, 'imported').catch((error) => options.onSourceError?.(error, { userId, assetId }))
-      return { projectId: created.project.id, projectName: displayCanvasProjectName(created.project.name), created: true }
-    } catch (error) {
-      if (context && storedAssetId) await context.images.removeOwned(userId, storedAssetId).catch(() => undefined)
-      releaseCanvasDefaultProjectFolderTree(directory)
-      throw error
-    }
-  }
-
   return async function addImageToCanvasProject(userId, input) {
+    if ('newProjectName' in input) throw new Error(canvasProjectImageMessages.newProjectRetired)
     // 先读图：读不出来（不是这个账号的、文件没了、不是图片）就到此为止，不去碰任何项目。
     const holder = await options.assets.holderOf(userId, 'image', input.assetId)
     const { bytes } = await holder.images.readOwned(userId, input.assetId)
-    if ('newProjectName' in input) return intoNewProject(userId, input.newProjectName, bytes)
 
     // 项目编号是主窗口给的：在这个账号没归档的项目里找到才用（I5）。
     const project = (await options.projects.list(userId)).find((entry) => entry.id === input.projectId && !entry.archivedAt)

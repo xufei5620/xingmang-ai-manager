@@ -6469,12 +6469,13 @@ test('a picture is added to a canvas project the user picks, or to a new one, fr
       ['chat-asset-reuse', 'chat-asset-animate', 'chat-asset-canvas', 'chat-asset-upscale-button', 'chat-asset-copy', 'chat-asset-save', 'chat-asset-menu', 'chat-message-retry', 'chat-message-delete'])
     assert.deepEqual(await fixtureCalls(page, 'addMediaToCanvasProject'), [])
 
-    // 菜单：标题、「新建画布项目」、左边那一列里的画布项目和各自什么时候改的。
+    // 菜单（2570-12）：移除「新建画布项目」，只列左边那一列里的已有画布项目和各自什么时候改的。
     await add.click()
     const menu = page.getByRole('menu', { name: '选择要添加到的画布项目', exact: true })
     await menu.waitFor()
     await menu.getByText('选择要添加到的画布项目', { exact: true }).waitFor()
-    assert.deepEqual(await menu.getByRole('menuitem').allTextContents(), ['新建画布项目', '双 11 主图今天 10:00 修改', '门店海报11 月 11 日 12:00 修改'])
+    assert.deepEqual(await menu.getByRole('menuitem').allTextContents(), ['双 11 主图今天 10:00 修改', '门店海报11 月 11 日 12:00 修改'])
+    assert.equal(await page.getByTestId('chat-asset-canvas-new').count(), 0)
 
     // 选了现成的项目：只交媒体类型、素材编号和项目编号；提示上带「打开画布」，点了把画布开在那个项目上。
     await page.getByTestId('chat-asset-canvas-fixture-canvas-poster').click()
@@ -6487,16 +6488,19 @@ test('a picture is added to a canvas project the user picks, or to a new one, fr
     assert.deepEqual(await fixtureCalls(page, 'openCanvasProject'), [['fixture-canvas-poster']])
     await toasts.getByText('已添加到画布项目「双 11 主图」的素材库', { exact: true }).waitFor({ state: 'detached' })
 
-    // 「新建画布项目」：名字取当初那句话开头的 20 个字（切在标点上就去掉标点）；左边那一列多出这个项目。
+    // 2570-12 退役兜底：即使直接传 newProjectName 也会被拒止且不新建任何旧画布项目。
+    const newProjectRejected = await page.evaluate(async (assetId) => {
+      try {
+        await window.xingmang.addMediaToCanvasProject({ mediaType: 'image', assetId, newProjectName: '不应新建项目' })
+        return ''
+      } catch (error) {
+        return error instanceof Error ? error.message : String(error)
+      }
+    }, generated)
+    assert.equal(newProjectRejected, '星芒 1.0 已停止在「添加到画布」中新建旧版画布项目，请改选已有画布项目或前往新版无限画布创作。')
+    assert.equal(await page.locator('[data-testid^="create-item-canvas-fixture-canvas-new-"]').count(), 0)
     await add.click()
-    await page.getByTestId('chat-asset-canvas-new').click()
-    await toasts.getByText('已新建画布项目「一只橘猫坐在窗台上，午后阳光，水彩风格」，并将此图添加到其素材库', { exact: true }).waitFor()
-    assert.deepEqual((await fixtureCalls(page, 'addMediaToCanvasProject')).at(-1), [{ mediaType: 'image', assetId: generated, newProjectName: '一只橘猫坐在窗台上，午后阳光，水彩风格' }])
-    await page.getByTestId('create-item-canvas-fixture-canvas-new-3').waitFor()
-    assert.equal(await page.getByTestId('create-item-canvas-fixture-canvas-new-3').textContent(), '一只橘猫坐在窗台上，午后阳光，水彩风格画布项目')
-    // 菜单里也跟着多一项。
-    await add.click()
-    assert.equal((await menu.getByRole('menuitem').allTextContents()).length, 4)
+    assert.equal((await menu.getByRole('menuitem').allTextContents()).length, 2)
     await page.keyboard.press('Escape')
 
     // 没添加成：主进程说的中文原话上屏；说的是英文（系统的报错）就换成兜底句。
@@ -6525,28 +6529,16 @@ test('a picture is added to a canvas project the user picks, or to a new one, fr
     await toasts.getByText('已添加到画布项目「门店海报」的素材库', { exact: true }).waitFor()
     assert.deepEqual((await fixtureCalls(page, 'addMediaToCanvasProject')).at(-1), [{ mediaType: 'image', assetId: libraryPoster, projectId: 'fixture-canvas-old' }])
     assert.equal(await detail.count(), 1)
-    // 新建时的名字取这张图记着的那句描述。
+    // 2570-12：作品库「添加到画布」菜单不再含「新建画布项目」，关掉小框后从右下角提示点「打开画布」打开「门店海报」。
     await addFromLibrary.click()
-    await page.getByTestId('create-library-canvas-new').click()
-    await toasts.getByText('已新建画布项目「双 11 促销海报，红金配色」，并将此图添加到其素材库', { exact: true }).waitFor()
-    assert.deepEqual((await fixtureCalls(page, 'addMediaToCanvasProject')).at(-1), [{ mediaType: 'image', assetId: libraryPoster, newProjectName: '双 11 促销海报，红金配色' }])
+    assert.equal(await page.getByTestId('create-library-canvas-new').count(), 0)
+    await page.keyboard.press('Escape')
     await page.keyboard.press('Escape')
     await detail.waitFor({ state: 'detached' })
-    // 小框开着时右下角的提示在弹窗后面、点不到（「添加到视频」的「查看」也一样）；提示带按钮不会自己消失，
-    // 关掉小框以后「打开画布」照常能点，开的是刚新建的那个项目。
     const openedBefore = (await fixtureCalls(page, 'openCanvasProject')).length
-    await toasts.filter({ hasText: '已新建画布项目「双 11 促销海报，红金配色」，并将此图添加到其素材库' }).getByRole('button', { name: '打开画布', exact: true }).click()
+    await toasts.filter({ hasText: '已添加到画布项目「门店海报」的素材库' }).getByRole('button', { name: '打开画布', exact: true }).click()
     await page.waitForFunction((count) => window.v2Test.calls.filter((entry) => entry.method === 'openCanvasProject').length > count, openedBefore)
-    assert.match((await fixtureCalls(page, 'openCanvasProject')).at(-1)[0], /^fixture-canvas-new-\d+$/)
-
-    // 没记着描述的图：新项目叫「未命名项目」。
-    await pane.getByTestId(`create-library-item-${libraryCat}`).click()
-    await detail.getByTestId('create-library-canvas').click()
-    await page.getByTestId('create-library-canvas-new').click()
-    await toasts.getByText('已新建画布项目「未命名项目」，并将此图添加到其素材库', { exact: true }).waitFor()
-    assert.deepEqual((await fixtureCalls(page, 'addMediaToCanvasProject')).at(-1), [{ mediaType: 'image', assetId: libraryCat, newProjectName: '未命名项目' }])
-    await page.keyboard.press('Escape')
-    await detail.waitFor({ state: 'detached' })
+    assert.equal((await fixtureCalls(page, 'openCanvasProject')).at(-1)[0], 'fixture-canvas-old')
 
     // Phase 4：作品库里的视频同样支持「添加到画布」，走 mediaType='video' 且 Toast 带「打开画布」。
     await pane.getByTestId(`create-library-item-${libraryClip}`).click()
@@ -6581,10 +6573,11 @@ test('Phase 4: chat video adds to canvas and video project opens losslessly in u
     await addChatVideo.waitFor()
     assert.equal(await addChatVideo.getAttribute('title'), '将此视频添加到画布项目的素材库')
     await addChatVideo.click()
-    await page.getByTestId('chat-video-canvas-new').click()
+    assert.equal(await page.getByTestId('chat-video-canvas-new').count(), 0)
+    await page.getByTestId('chat-video-canvas-fixture-canvas-poster').click()
     const toasts = page.locator('.xm-toasts').getByRole('status')
-    await toasts.getByText('已新建画布项目「雨夜街头霓虹」，并将此视频添加到其素材库', { exact: true }).waitFor()
-    assert.deepEqual((await fixtureCalls(page, 'addMediaToCanvasProject')).at(-1), [{ mediaType: 'video', assetId: chatVideoAssetId, newProjectName: '雨夜街头霓虹' }])
+    await toasts.getByText('已添加到画布项目「双 11 主图」的素材库', { exact: true }).waitFor()
+    assert.deepEqual((await fixtureCalls(page, 'addMediaToCanvasProject')).at(-1), [{ mediaType: 'video', assetId: chatVideoAssetId, projectId: 'fixture-canvas-poster' }])
 
     // M0-12a 旧画布写入退役：缺失关联时连续两次点击「在创作工坊中打开」均拒绝自动转存，不增加旧/新画布项目且原视频工程保持只读未改动。
     await page.getByTestId('create-item-video-fixture-film-cat').click()

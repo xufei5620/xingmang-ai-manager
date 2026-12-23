@@ -78,23 +78,23 @@ describe('WindowsUserPathRegistryReader localization', () => {
       }
     })
 
-    await setMainUiLanguage('zh-Hant')
+    await setMainUiLanguage('zh')
 
     expect(await nonWindows.read()).toEqual({
       state: 'unknown',
-      detail: 'Windows 使用者 PATH 登錄僅適用於 Windows。'
+      detail: 'Windows 用户 PATH 注册表仅在 Windows 上可用。'
     })
     expect(await missingKey.read()).toEqual({
       state: 'unknown',
-      detail: 'Orca 無法讀取 Windows 使用者 PATH 登錄機碼。'
+      detail: 'Orca 无法读取 Windows 用户 PATH 注册表项。'
     })
     expect(await unsupportedFormat.read()).toEqual({
       state: 'unknown',
-      detail: 'Windows 使用者 PATH 登錄值的格式不受支援。'
+      detail: 'Windows 用户 PATH 注册表值的格式不受支持。'
     })
     expect(await thrownRead.read()).toEqual({
       state: 'unknown',
-      detail: 'Orca 無法讀取 Windows 使用者 PATH 登錄值。'
+      detail: 'Orca 无法读取 Windows 用户 PATH 注册表值。'
     })
 
     await setMainUiLanguage('en')

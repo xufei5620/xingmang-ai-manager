@@ -247,9 +247,16 @@ describe('useNativeChatExternalAttachments', () => {
       )
       expect(localChips.attachReferences).toHaveBeenCalledWith(
         [{ id: 'chip-2', path: '/remote/spec.md' }],
-        undefined
+        expect.objectContaining({ canClearNotice: expect.any(Function) })
       )
+      expect(
+        (localChips.attachReferences.mock.calls[0]?.[1] as { preserveNotice?: unknown } | undefined)
+          ?.preserveNotice
+      ).toBeUndefined()
+      await vi.waitFor(() => expect(uploadMocks.prepare).toHaveBeenCalledTimes(2))
+      await vi.waitFor(() => expect(uploadMocks.upload).toHaveBeenCalledTimes(2))
     } finally {
+      await new Promise((r) => setTimeout(r, 0))
       replaceRuntimeEnvironmentRevisions([])
       releaseNativeChatStagedFiles(scope)
       Reflect.set(window, 'api', prevApi)

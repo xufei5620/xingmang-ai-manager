@@ -278,25 +278,22 @@ describe('createCanvasProjectMediaIntake', () => {
     expect(failure?.message).not.toContain(unreachableWorkspace)
   })
 
-  it('creates a new project in the default folder for video/audio and rolls back atomically on registration failure', async () => {
-    const { projects, global, assets, defaultRoot, intake } = setup()
+  it('2570-12 refuses to create a new legacy canvas project from newProjectName across image, video, and audio', async () => {
+    const { projects, global, assets, defaultRoot, intake, onChanged } = setup()
+    const picture = await global.images.storeBase64(userId, png)
     const video = await global.videos.storeMp4(userId, mp4('new-proj-vid'), { taskId: 'new_proj_vid' })
     const audio = await global.audios.storeLocalFile(userId, writeSourceFile('new-proj.mp3', mp3('new-proj-bgm')))
 
-    const createdVideo = await intake(userId, { mediaType: 'video', assetId: video.assetId, newProjectName: '短片草稿' })
-    expect(createdVideo).toMatchObject({ projectName: '短片草稿', created: true, mediaType: 'video' })
-    expect(await projects.getWorkspaceDirectory(userId, createdVideo.projectId)).toBe(path.join(defaultRoot, '短片草稿'))
-    expect((await mediaOf((await assets.forProject(userId, createdVideo.projectId)).media, 'video')).map((entry) => entry.source)).toEqual(['imported'])
+    await expect(intake(userId, { mediaType: 'image', assetId: picture.assetId, newProjectName: '新图草稿' })).rejects.toThrow(canvasProjectMediaMessages.newProjectRetired)
+    await expect(intake(userId, { mediaType: 'video', assetId: video.assetId, newProjectName: '短片草稿' })).rejects.toThrow(canvasProjectMediaMessages.newProjectRetired)
+    await expect(intake(userId, { mediaType: 'audio', assetId: audio.assetId, newProjectName: '配乐草稿' })).rejects.toThrow(canvasProjectMediaMessages.newProjectRetired)
+    expect(await projects.list(userId)).toEqual([])
+    expect(fs.existsSync(defaultRoot)).toBe(false)
+    expect(onChanged).not.toHaveBeenCalled()
 
-    const createdAudio = await intake(userId, { mediaType: 'audio', assetId: audio.assetId, newProjectName: '短片草稿' })
-    expect(createdAudio).toMatchObject({ projectName: '短片草稿', created: true, mediaType: 'audio' })
-    expect(await projects.getWorkspaceDirectory(userId, createdAudio.projectId)).toBe(path.join(defaultRoot, '短片草稿 (2)'))
-    expect((await mediaOf((await assets.forProject(userId, createdAudio.projectId)).media, 'audio')).map((entry) => entry.source)).toEqual(['imported'])
-
-    // Atomic rollback when project creation throws: zero leftover media files or folders.
     const failingProjects = {
       list: projects.list.bind(projects),
-      create: vi.fn(async () => { throw new Error('画布项目最多 100 个（不含已归档），请先归档部分不再使用的项目') }),
+      create: vi.fn(async () => { throw new Error('should not be reached') }),
     }
     const rollingRoot = path.join(temporaryRoot('xingmang-media-intake-rollback-'), '星芒画布')
     const rollingIntake = createCanvasProjectMediaIntake({
@@ -304,12 +301,10 @@ describe('createCanvasProjectMediaIntake', () => {
       assets,
       defaultProjectsDirectory: () => rollingRoot,
     })
-
-    await expect(rollingIntake(userId, { mediaType: 'video', assetId: video.assetId, newProjectName: '必须回滚' })).rejects.toThrow('画布项目最多 100 个')
+    await expect(rollingIntake(userId, { mediaType: 'video', assetId: video.assetId, newProjectName: '必须拦截' })).rejects.toThrow(canvasProjectMediaMessages.newProjectRetired)
+    expect(failingProjects.create).not.toHaveBeenCalled()
     expect(filesUnder(rollingRoot)).toEqual([])
-    expect(fs.existsSync(path.join(rollingRoot, '必须回滚'))).toBe(false)
 
-    // Blocked default folder reports a sanitized Chinese message with no filesystem path.
     const blocked = path.join(temporaryRoot('xingmang-media-intake-blocked-'), '星芒画布')
     fs.writeFileSync(blocked, '')
     const blockedIntake = createCanvasProjectMediaIntake({
@@ -319,7 +314,7 @@ describe('createCanvasProjectMediaIntake', () => {
     })
     const failure = await blockedIntake(userId, { mediaType: 'audio', assetId: audio.assetId, newProjectName: '建不出' })
       .then(() => null, (error: Error) => error)
-    expect(failure?.message).toMatch(/^无法在「星芒画布」文件夹中新建项目（.+），音频未添加。请在画布中新建项目后重试。$/)
+    expect(failure?.message).toBe(canvasProjectMediaMessages.newProjectRetired)
     expect(failure?.message).not.toContain(blocked)
   })
 })

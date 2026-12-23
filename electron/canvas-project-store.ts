@@ -636,9 +636,7 @@ export class CanvasProjectStore {
       const stored = await this.readProject(userId, projectId)
       if (stored.archivedAt) throw new Error('画布项目已归档，请先恢复后再打开')
       if (stored.workspaceDirectory) normalizedWorkspaceDirectory(stored.workspaceDirectory, true)
-      const opened = { ...stored, lastOpenedAt: new Date().toISOString() }
-      await this.write(userId, opened)
-      return { project: this.summary(opened), content: JSON.stringify(opened.workflow) }
+      return { project: this.summary(stored), content: JSON.stringify(stored.workflow) }
     })
   }
 

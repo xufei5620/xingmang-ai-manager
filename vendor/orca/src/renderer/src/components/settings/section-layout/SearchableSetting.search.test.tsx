@@ -72,21 +72,21 @@ describe('SearchableSetting localized row filtering', () => {
     await setRendererUiLanguage('en')
   })
 
-  it('keeps rows visible for zh-Hant localized keywords and English aliases', async () => {
-    await setRendererUiLanguage('zh-Hant')
+  it('keeps rows visible for zh localized keywords and English aliases', async () => {
+    await setRendererUiLanguage('zh')
     const terminalEntries = getTerminalPaneSearchEntries({ isMac: true, isWindows: false })
 
     const localizedTitles = renderInSection(
-      '作用中',
+      '活跃',
       'terminal',
       terminalEntries,
       <TerminalInteractionSection
         settings={getDefaultSettings('/tmp')}
         updateSettings={() => {}}
-        searchQuery="作用中"
+        searchQuery="活跃"
       />
     )
-    expect(localizedTitles).toContain('焦點跟隨滑鼠')
+    expect(localizedTitles).toContain('焦点跟随鼠标')
 
     cleanup()
     const englishAliasTitles = renderInSection(
@@ -99,15 +99,15 @@ describe('SearchableSetting localized row filtering', () => {
         searchQuery="active"
       />
     )
-    expect(englishAliasTitles).toContain('焦點跟隨滑鼠')
+    expect(englishAliasTitles).toContain('焦点跟随鼠标')
   })
 
   it('matches General/Editor rows by targetSectionId even when translated titles diverge', async () => {
-    await setRendererUiLanguage('zh-Hant')
+    await setRendererUiLanguage('zh')
     const editorEntries = getGeneralEditorSearchEntries()
 
     const titles = renderInSection(
-      '紅色底線',
+      '红色下划线',
       'general',
       editorEntries,
       <RichMarkdownSpellcheckSetting
@@ -115,14 +115,14 @@ describe('SearchableSetting localized row filtering', () => {
         updateSettings={() => {}}
       />
     )
-    expect(titles).toContain('Markdown 拼字檢查（格式化文字）')
+    expect(titles).toContain('Markdown 拼写检查（富文本）')
   })
 
   it('resolves cross-locale title-divergent rows without an id via section-scoped keywords', async () => {
-    await setRendererUiLanguage('zh-Hant')
+    await setRendererUiLanguage('zh')
     const appearanceEntries = getTerminalAppearanceSearchEntries()
-    // zh-Hant component title ("顏色覆寫設定") diverges from terminal-window-search ("顏色覆蓋").
-    const colorOverridesTitle = '顏色覆寫設定'
+    // Exercise a custom title within the section whose localized entries carry the "配色" keyword.
+    const colorOverridesTitle = '终端颜色覆写'
 
     const titles = renderInSection(
       '配色',
@@ -139,14 +139,14 @@ describe('SearchableSetting localized row filtering', () => {
     expect(titles).toContain(colorOverridesTitle)
   })
 
-  it('isolates cross-section homonyms so Mobile pairing code does not match Editor code rows', async () => {
-    await setRendererUiLanguage('zh-Hant')
-    // Populate both catalogs so both "程式碼" (Editor) and "配對碼" (Mobile) exist for English "code".
+  it('isolates cross-section homonyms so Mobile pairing copy does not match Editor code rows', async () => {
+    await setRendererUiLanguage('zh')
+    // Populate both catalogs so both "代码" (Editor) and "手机配对" (Mobile) exist simultaneously.
     expect(getMobileSettingsPaneSearchEntries().length).toBeGreaterThan(0)
     const editorEntries = getGeneralEditorSearchEntries()
 
     const editorTitles = renderInSection(
-      '配對碼',
+      '配对',
       'general',
       editorEntries,
       <SearchableSetting
@@ -161,12 +161,12 @@ describe('SearchableSetting localized row filtering', () => {
   })
 
   it('preserves localized keyword lookup across A -> B -> A language switches', async () => {
-    await setRendererUiLanguage('zh-Hant')
+    await setRendererUiLanguage('zh')
     const initialEntries = getTerminalAppearanceSearchEntries()
-    const colorOverridesTitle = '顏色覆寫設定'
+    const colorOverridesTitle = '终端颜色覆写'
 
     await setRendererUiLanguage('en')
-    await setRendererUiLanguage('zh-Hant')
+    await setRendererUiLanguage('zh')
 
     // Even with entries cached prior to the A -> B -> A switch, lookup remains populated.
     const titles = renderInSection(
@@ -185,15 +185,15 @@ describe('SearchableSetting localized row filtering', () => {
   })
 
   it('keeps single-entry provider rows visible while preserving child-row specificity for DeepSeek', async () => {
-    await setRendererUiLanguage('zh-Hant')
+    await setRendererUiLanguage('zh')
     const accountsEntries = getAccountsPaneSearchEntries()
     const copilotEntries = getAccountsCopilotSearchEntries()
     const deepSeekEntries = getAccountsDeepSeekSearchEntries()
     const deepSeekBalanceEntry = getAccountsDeepSeekBalanceRowSearchEntry()
 
-    // Single-entry provider card (Copilot): localized "狀態列" matches provider entry even though row lacks it.
+    // Single-entry provider card (Copilot): localized "状态栏" matches provider entry even though row lacks it.
     const copilotTitles = renderInSection(
-      '狀態列',
+      '状态栏',
       'accounts',
       accountsEntries,
       <SettingsSearchScope entries={copilotEntries}>
@@ -211,7 +211,7 @@ describe('SearchableSetting localized row filtering', () => {
     // Multi-row provider card (DeepSeek): narrow child-row query shows Balance row without leaking API key row.
     cleanup()
     const deepSeekNarrowTitles = renderInSection(
-      '預付',
+      '预付',
       'accounts',
       accountsEntries,
       <SettingsSearchScope entries={deepSeekEntries} childEntries={[deepSeekBalanceEntry]}>
@@ -232,7 +232,7 @@ describe('SearchableSetting localized row filtering', () => {
     // Multi-row provider card (DeepSeek): provider-level localized keyword keeps both rows visible.
     cleanup()
     const deepSeekProviderTitles = renderInSection(
-      '狀態列',
+      '状态栏',
       'accounts',
       accountsEntries,
       <SettingsSearchScope entries={deepSeekEntries} childEntries={[deepSeekBalanceEntry]}>

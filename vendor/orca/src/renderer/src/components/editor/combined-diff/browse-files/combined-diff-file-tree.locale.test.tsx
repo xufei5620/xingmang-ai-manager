@@ -6,23 +6,23 @@ import { TranslationScopeProvider } from '@/i18n/translation-scope-provider'
 import { CombinedDiffFileTree } from './combined-diff-file-tree'
 import * as treeRows from './combined-diff-file-tree-rows'
 
-const frenchHeadings = ['Modifications', 'Stagées', 'Fichiers non suivis']
+const chineseHeadings = ['更改', '已暂存', '未跟踪文件']
 let previousLanguage: string
-let previousFrench: Record<string, unknown> | undefined
+let previousChinese: Record<string, unknown> | undefined
 
 beforeEach(async () => {
   previousLanguage = i18n.language
-  previousFrench = i18n.getResourceBundle('fr', 'translation')
+  previousChinese = i18n.getResourceBundle('zh', 'translation')
   await setRendererUiLanguage('en')
-  i18n.removeResourceBundle('fr', 'translation')
+  i18n.removeResourceBundle('zh', 'translation')
 })
 
 afterEach(async () => {
   cleanup()
   vi.restoreAllMocks()
-  i18n.removeResourceBundle('fr', 'translation')
-  if (previousFrench) {
-    i18n.addResourceBundle('fr', 'translation', previousFrench)
+  i18n.removeResourceBundle('zh', 'translation')
+  if (previousChinese) {
+    i18n.addResourceBundle('zh', 'translation', previousChinese)
   }
   await i18n.changeLanguage(previousLanguage)
 })
@@ -90,9 +90,9 @@ it('refreshes all headings on language change without rebuilding the file rows',
   const beforeFilter = tree.rowsFor('unstaged')
 
   await act(async () => {
-    await setRendererUiLanguage('fr')
+    await setRendererUiLanguage('zh')
   })
-  expect(tree.headings()).toEqual([...frenchHeadings, 'Committées'])
+  expect(tree.headings()).toEqual([...chineseHeadings, '已提交'])
   tree.expectStableRows()
 
   fireEvent.change(screen.getByRole('textbox'), { target: { value: 'alpha' } })
@@ -101,14 +101,14 @@ it('refreshes all headings on language change without rebuilding the file rows',
 })
 
 it('refreshes uncommitted headings when the active catalog changes in place', async () => {
-  await setRendererUiLanguage('fr')
+  await setRendererUiLanguage('zh')
   const tree = renderTree('uncommitted')
-  expect(tree.headings()).toEqual(frenchHeadings)
+  expect(tree.headings()).toEqual(chineseHeadings)
 
   const key = 'auto.components.right.sidebar.SourceControl.d4ef4bafc5'
   act(() => {
-    i18n.addResource('fr', 'translation', key, 'FR2')
+    i18n.addResource('zh', 'translation', key, 'ZH2')
   })
-  expect(tree.headings()).toEqual(['FR2', 'Stagées', 'Fichiers non suivis'])
+  expect(tree.headings()).toEqual(['ZH2', '已暂存', '未跟踪文件'])
   tree.expectStableRows()
 })

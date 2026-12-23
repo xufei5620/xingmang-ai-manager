@@ -29,13 +29,13 @@ it('reads the fallback row in the UI language on its provider-frame row', async 
   const block = fallbackRow(HOST_COPY.claudeUnrenderableContent)
   // Not a notice, so the transcript draws it as a provider-frame row.
   expect(nativeChatNoticeBlock([block])).toBeUndefined()
-  await setRendererUiLanguage('zh-Hant')
+  await setRendererUiLanguage('zh')
   render(<ProviderFrameRow block={block} />)
-  expect(screen.getByText('Claude 傳送了 Orca 目前還無法顯示的內容')).toBeTruthy()
+  expect(screen.getByText('Claude 发送了 Orca 暂时无法显示的内容')).toBeTruthy()
 })
 
 it("keeps any other provider-frame row's words", async () => {
-  await setRendererUiLanguage('zh-Hant')
+  await setRendererUiLanguage('zh')
   render(<ProviderFrameRow block={fallbackRow('Claude used a new tool')} />)
   expect(screen.getByText('Claude used a new tool')).toBeTruthy()
 })

@@ -4,10 +4,10 @@ import { HOST_COPY, type GitHostCopyCode } from '../../../../shared/host-copy/ho
 import { hostedReviewCreateFailureMessage } from '../../components/right-sidebar/hosted-review/provider-actions/hosted-review-create-failure-copy'
 import { hostCopyCodedText } from './host-copy-text'
 
-const ZH_HANT: [GitHostCopyCode, string][] = [
-  ['gitAmInProgress', '請先完成或中止進行中的 git am，再提交。'],
-  ['noMergeInProgress', '沒有進行中的合併。'],
-  ['rebaseStateChanged', '檢查期間重定基底狀態已變更。']
+const ZH: [GitHostCopyCode, string][] = [
+  ['gitAmInProgress', '提交前请先完成或中止正在进行的 git am。'],
+  ['noMergeInProgress', '没有正在进行的合并。'],
+  ['rebaseStateChanged', '检查期间变基状态已更改。']
 ]
 
 describe('git and hosted-review failure codes', () => {
@@ -23,14 +23,14 @@ describe('git and hosted-review failure codes', () => {
     expect(HOST_COPY.rebaseStateChanged).toBe('Rebase state changed while checking.')
   })
 
-  it.each(ZH_HANT)('reads %s in the UI language', async (code, zhHant) => {
+  it.each(ZH)('reads %s in the UI language', async (code, zh) => {
     expect(hostCopyCodedText(code, HOST_COPY[code])).toBe(HOST_COPY[code])
-    await setRendererUiLanguage('zh-Hant')
-    expect(hostCopyCodedText(code, HOST_COPY[code])).toBe(zhHant)
+    await setRendererUiLanguage('zh')
+    expect(hostCopyCodedText(code, HOST_COPY[code])).toBe(zh)
   })
 
   it('shows the host English with no code, an unknown code, or git output', async () => {
-    await setRendererUiLanguage('zh-Hant')
+    await setRendererUiLanguage('zh')
     expect(hostCopyCodedText(undefined, HOST_COPY.noMergeInProgress)).toBe(
       HOST_COPY.noMergeInProgress
     )
@@ -47,9 +47,9 @@ describe('git and hosted-review failure codes', () => {
     expect(hostedReviewCreateFailureMessage('base_and_title_required', 'gitlab')).toBe(
       'Create MR failed: base branch and title are required.'
     )
-    await setRendererUiLanguage('zh-Hant')
+    await setRendererUiLanguage('zh')
     expect(hostedReviewCreateFailureMessage('base_and_title_required', 'github')).toBe(
-      '建立 PR 失敗：必須提供基底分支和標題。'
+      '创建 PR 失败：必须提供基础分支和标题。'
     )
   })
 })

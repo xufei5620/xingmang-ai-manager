@@ -18,24 +18,24 @@ describe('toastBrowserPasswordImportResult', () => {
   })
 
   it.each([
-    ['too-large', 'The file is too large to import.', '檔案過大，無法匯入。'],
-    ['malformed-csv', 'The CSV file is not valid.', 'CSV 檔案格式不正確。'],
+    ['too-large', 'The file is too large to import.', '文件过大，无法导入。'],
+    ['malformed-csv', 'The CSV file is not valid.', 'CSV 文件格式无效。'],
     [
       'missing-columns',
       'The CSV file is missing required columns. It needs URL, username and password columns.',
-      'CSV 檔案缺少必要欄位。請確認檔案包含網址、使用者名稱和密碼欄。'
+      'CSV 文件缺少必需列。需要包含 url、username 和 password 列。'
     ],
-    ['too-many-rows', 'The CSV file has too many rows.', 'CSV 檔案列數超出上限。']
-  ])('maps CSV failure code %s to localized copy', async (code, expectedEn, expectedZhHant) => {
+    ['too-many-rows', 'The CSV file has too many rows.', 'CSV 文件行数过多。']
+  ])('maps CSV failure code %s to localized copy', async (code, expectedEn, expectedZh) => {
     toastBrowserPasswordImportResult({ ok: false, reason: 'failed', message: code })
     expect(toastError).toHaveBeenLastCalledWith('Could not import passwords', {
       description: expectedEn
     })
 
-    await setRendererUiLanguage('zh-Hant')
+    await setRendererUiLanguage('zh')
     toastBrowserPasswordImportResult({ ok: false, reason: 'failed', message: code })
-    expect(toastError).toHaveBeenLastCalledWith('無法匯入密碼', {
-      description: expectedZhHant
+    expect(toastError).toHaveBeenLastCalledWith('无法导入密码', {
+      description: expectedZh
     })
   })
 

@@ -130,6 +130,32 @@ describe('CanvasProjectStore', () => {
     expect(persisted.archivedAt).toBeUndefined()
   })
 
+  it('2570-11 keeps opening a project strictly read-only without rewriting lastOpenedAt or file bytes', async () => {
+    const { root, workspace, store } = createFixture('open-readonly')
+    const projectId = '22222222-2222-4222-8222-222222222222'
+    const recordPath = path.join(root, 'user-36', `${projectId}.json`)
+    fs.mkdirSync(path.dirname(recordPath), { recursive: true })
+    const fixedLastOpenedAt = '2026-10-01T08:00:00.000Z'
+    fs.writeFileSync(recordPath, JSON.stringify({
+      version: 3,
+      id: projectId,
+      createdAt: '2026-09-01T08:00:00.000Z',
+      updatedAt: '2026-09-15T08:00:00.000Z',
+      lastOpenedAt: fixedLastOpenedAt,
+      workspaceDirectory: workspace,
+      workflow: JSON.parse(workflow('只读历史项目')),
+    }, null, 2), 'utf8')
+    const beforeBytes = fs.readFileSync(recordPath)
+
+    const first = await store.open(36, projectId)
+    await new Promise((resolve) => setTimeout(resolve, 15))
+    const second = await store.open(36, projectId)
+
+    expect(first.project.lastOpenedAt).toBe(fixedLastOpenedAt)
+    expect(second.project.lastOpenedAt).toBe(fixedLastOpenedAt)
+    expect(fs.readFileSync(recordPath).equals(beforeBytes)).toBe(true)
+  })
+
   it('reports a missing work folder and blocks open, save and duplicate', async () => {
     const { workspace, store } = createFixture('missing')
     const created = await store.create(36, '目录会丢失', workspace)

@@ -1,4 +1,4 @@
-import { Infinity as InfinityIcon, Plus } from 'lucide-react'
+import { Infinity as InfinityIcon } from 'lucide-react'
 import { resolveMissingAiAssetMessage } from '../../../../electron/ai-asset-missing'
 import type {
   CanvasProjectImageInput,
@@ -123,9 +123,7 @@ interface AddToCanvasMenuProps {
 export function AddToCanvasMenu({ projects, onPick, mediaType = 'image', compact = false, testId }: AddToCanvasMenuProps) {
   return <Menu label="选择要添加到的画布项目" heading="选择要添加到的画布项目" align="start"
     anchor={<Button icon={InfinityIcon} {...(compact ? { size: 'xs' as const, variant: 'ghost' as const } : {})} title={`将${mediaPronouns[mediaType]}添加到画布项目的素材库`} testId={testId}>添加到画布</Button>}
-    items={[
-      { label: '新建画布项目', icon: Plus, testId: `${testId}-new`, onSelect: () => onPick(null) },
-      ...(projects.length ? ['divider' as const] : []),
-      ...projects.map((project) => ({ label: project.title, hint: project.detail || undefined, icon: InfinityIcon, testId: `${testId}-${project.id}`, onSelect: () => onPick(project.id) })),
-    ]} />
+    items={projects.length > 0
+      ? projects.map((project) => ({ label: project.title, hint: project.detail || undefined, icon: InfinityIcon, testId: `${testId}-${project.id}`, onSelect: () => onPick(project.id) }))
+      : [{ note: '暂无可用画布项目，请前往新版无限画布新建' }]} />
 }
