@@ -5,8 +5,8 @@
 - **复核人**：`W · Codex · Windows`
 - **目标分支**：`v1-orca`（基线 `7e4cb757f`，内置 `vendor/orca` `v1.4.316`）
 - **依据文档与裁定**：
-  - [M0-15 题目、10 项要求与 Linux 实测补录](https://github.com/xufei5620/xingmang-ai-manager/issues/2562#issuecomment-8007107495)（含 2026-12-24 04:22 与 04:27 更新）
-  - [Linux 实测与同文件防覆盖提示](https://github.com/xufei5620/xingmang-ai-manager/issues/2562#issuecomment-8007535571)、[04:27 派活落点与返工更正](https://github.com/xufei5620/xingmang-ai-manager/issues/2562#issuecomment-8007655696)、[M1-11 一家 AI 断了换一家接着做](https://github.com/xufei5620/xingmang-ai-manager/issues/2562#issuecomment-8007961465)
+  - [M0-15 题目、10 项要求与 Linux 实测补录](https://github.com/xufei5620/xingmang-ai-manager/issues/2562#issuecomment-8007107495)（含 2026-12-24 04:22、04:27 与 04:45「星芒程序接管派活/交结果、实测报错 6 条与 M1-02c 进度」更新）
+  - [Linux 实测与同文件防覆盖提示](https://github.com/xufei5620/xingmang-ai-manager/issues/2562#issuecomment-8007535571)、[04:27 派活落点与返工更正](https://github.com/xufei5620/xingmang-ai-manager/issues/2562#issuecomment-8007655696)、[M1-11 一家 AI 断了换一家接着做](https://github.com/xufei5620/xingmang-ai-manager/issues/2562#issuecomment-8007961465)、[04:45 增补通知](https://github.com/xufei5620/xingmang-ai-manager/issues/2562#issuecomment-8008198310)
   - 规格基线：[`docs/XINGMANG-AI-1.0-SPEC.md`](https://github.com/xufei5620/xingmang-ai-manager/blob/377c7d84/docs/XINGMANG-AI-1.0-SPEC.md) 及 [M0-14（PR `#2618` `168c3ed7`）](https://github.com/xufei5620/xingmang-ai-manager/pull/2618)（含 `2618-7`、`2618-8`）
   - 已并入基线契约：[docs/1.0/04-storage-and-i8-contract.md](./04-storage-and-i8-contract.md)、[docs/1.0/05-cloud-configs-schema.md](./05-cloud-configs-schema.md)、[docs/1.0/06-mcp-and-remote-control.md](./06-mcp-and-remote-control.md)、[docs/1.0/07-orca-debrand-checklist.md](./07-orca-debrand-checklist.md)
   - 并行接口契约：[M1-01 第 1 个 PR（PR `#2620`）](https://github.com/xufei5620/xingmang-ai-manager/pull/2620) 中的 `docs/1.0/12-ui-backend-interfaces.md`
@@ -56,10 +56,10 @@
 
 ### 2.1 运行底座与必填校验
 
-- **Orca 编排方式**：Orca 已退役早期的内置自动总控循环 `orchestration.run` / `runStop`（[`orchestration-rpc-contract.ts#L50-L54`](../../vendor/orca/src/shared/orchestration/orchestration-rpc-contract.ts#L50-L54)、[`orchestration-contract-fence.ts#L25-L41`](../../vendor/orca/src/main/runtime/rpc/orchestration/compatibility/orchestration-contract-fence.ts#L25-L41)），而是由主会话 AI 借助 `orchestration` 技能通过 [`orchestration.ts#L19-L34`](../../vendor/orca/src/main/runtime/rpc/methods/orchestration/orchestration.ts) 的 RPC 与 SQLite 状态机（[`orchestration-records.ts#L24,L26,L43,L116`](../../vendor/orca/src/main/runtime/orchestration/db/orchestration-records.ts#L24)、[`worker-dispatch-state.ts#L2-L11`](../../vendor/orca/src/main/runtime/orchestration/db/worker-dispatch/worker-dispatch-state.ts#L2-L11)、[`lifecycle-transition.ts#L72-L100`](../../vendor/orca/src/main/runtime/orchestration/db/lifecycle-transition.ts#L72-L100)）完成拆解、派发、问答与收敛。
+- **Orca 编排方式与 1.0 接管**：Orca 已退役早期的内置自动总控循环 `orchestration.run` / `runStop`（[`orchestration-rpc-contract.ts#L50-L54`](../../vendor/orca/src/shared/orchestration/orchestration-rpc-contract.ts#L50-L54)、[`orchestration-contract-fence.ts#L25-L41`](../../vendor/orca/src/main/runtime/rpc/orchestration/compatibility/orchestration-contract-fence.ts#L25-L41)），原生靠主/子会话 AI 自己执行 `orca` 命令调 [`orchestration.ts#L19-L34`](../../vendor/orca/src/main/runtime/rpc/methods/orchestration/orchestration.ts) 的 RPC 与 SQLite 状态机（[`orchestration-records.ts#L24,L26,L43,L116`](../../vendor/orca/src/main/runtime/orchestration/db/orchestration-records.ts#L24)、[`worker-dispatch-state.ts#L2-L11`](../../vendor/orca/src/main/runtime/orchestration/db/worker-dispatch/worker-dispatch-state.ts#L2-L11)、[`lifecycle-transition.ts#L72-L100`](../../vendor/orca/src/main/runtime/orchestration/db/lifecycle-transition.ts#L72-L100)）。**1.0 仍复用 Orca 底层状态机、任务与邮箱库，但 AI 不再跑 `orca` 命令行**，统一改走 §2.3 的星芒专用本机 MCP 工具，由星芒主进程程序真正去调 Orca。
 - **硬规则（Linux 实测补录 1）——派活内容必须写全，缺了就不派**：
-  - 子会话启动时收到的 preamble（[`worker-dispatch-preamble.ts#L123-L160`](../../vendor/orca/src/main/runtime/orchestration/workers/launch/worker-dispatch-preamble.ts#L123-L160)）只包含任务说明与汇报命令，**子会话不知道主会话之前聊过什么**。
-  - **1.0 强制门禁**：任何派活任务在提交到 Orca `worker-start` / `taskCreate` 前，由星芒主进程校验必填三要素，缺任何一项直接拦截退回、禁止发出：
+  - 子会话启动时收到的 preamble（[`worker-dispatch-preamble.ts#L123-L160`](../../vendor/orca/src/main/runtime/orchestration/workers/launch/worker-dispatch-preamble.ts#L123-L160)）只包含任务说明与任务要求，**子会话不知道主会话之前聊过什么**。
+  - **1.0 强制门禁**：任何派活任务在提交任务清单及由星芒主进程调 Orca `worker-start` / `taskCreate` 前，由星芒主进程校验必填三要素，缺任何一项直接拦截退回、禁止发出：
     1. **明确目标（`goal`）**：这次要产出或验证什么结果；
     2. **具体要求与验收标准（`requirements`）**：约束条件、边界、不可修改项与完成凭证；
     3. **相关文件或目录范围（`targetFiles` / `writeScope`）**：需要读取或预计修改的文件/目录（纯只读调研需显式标为 `readonly`）。
@@ -69,14 +69,63 @@
 | 阶段 | 系统与 Orca 动作 | 客户看到什么 | 客户能做什么 |
 | :--- | :--- | :--- | :--- |
 | **1. 规划** | 主会话 AI 读取项目上下文与已有工具/可用来源，分析需求并拆解子任务 | 主会话持续流式输出拆解思路与执行计划说明；主会话可正常中途停止 | 可打断补充需求、指明想用的 AI 或项目里已打开的指定会话 |
-| **2. 列任务（前置确认）** | **【Nova 定的，Alex 可随时改】** 主会话在正式开子会话前，生成结构化任务清单（每项含：编号、AI 厂商、计费来源、工作方式默认「当前目录新开」或「点名已有会话」、先后依赖、目标与预计改动文件） | 一张清晰的「待确认派活清单」，列出要开几个子会话、各自负责哪块、按什么顺序跑、各自扣哪里 | ① **确认并开始派活**；<br>② **调整清单**（换某项 AI、改要求、指定点名会话、删减/重排依赖）；<br>③ **取消派活**（零子会话创建、零额外调用） |
-| **3. 开子会话** | 对首批无前置依赖且无写文件冲突的任务，先过工具安装检查、当前账号/来源权限、三要素与写锁校验，再调用 `workerStart` 在同项目文件夹创建子会话（或送入客户点名会话） | 主会话下依次挂载子会话条目，状态从「准备中」变为「运行中」；每项标清 AI 与扣费来源 | 可点开任意子会话实时观看过程、切换到分屏同屏对照、或直接暂停/取消某项 |
-| **4. 有先后的排队** | 两类任务自动入队：① 主会话显式声明先后依赖（`taskCreate --deps`，[`task-store.ts#L64-L71,L215-L240`](../../vendor/orca/src/main/runtime/orchestration/db/tasks/task-store.ts#L64-L71)）；② **星芒主进程检测到写文件范围重叠后强制串行排队**（见 §10）。前置完成且经检查放行后，由星芒主进程按 §10 规则触发下一项（[`task-start-claim.ts#L19-L31`](../../vendor/orca/src/main/runtime/orchestration/db/tasks/task-start-claim.ts#L19-L31)） | 排队中子任务在列表中显示「排队中 · 等待 #<前置编号> 完成后开始」，不占用终端或聊天并发窗口 | 可点开排队详情、临时调整排队项要求、或取消尚未启动的排队任务 |
-| **5. 中途提问与审批** | ① 业务澄清：子会话调 `orchestration.ask`（[`ask-methods.ts#L27-L210`](../../vendor/orca/src/main/runtime/rpc/methods/orchestration/messaging/ask-methods.ts#L27-L210)）挂起，主会话能答则用 `reply`（[`reply-method.ts#L48-L234`](../../vendor/orca/src/main/runtime/rpc/methods/orchestration/messaging/reply-method.ts#L48-L234)）答复并唤醒，拿不准则转问客户；<br>② 权限审批：严格按 §9 **仅限客户本人批准**（[`worker-approval-access.ts#L38-L65`](../../vendor/orca/src/main/runtime/rpc/methods/orchestration/access/worker-approval-access.ts#L38-L65)） | 需要你定夺的问题或权限确认在主会话醒目提醒，同时对应子会话标「等待你确认」 | 原生聊天子会话可直接在主会话审批区点击允许/拒绝；Windows/WSL/SSH 终端子会话点击跳转对应终端窗格亲自确认（见 §9） |
-| **6. 交回结果** | 子会话调用 `worker_done` 写入结果，事务内调用 `settleWorkerReportInTransaction`（[`worker-report-settlement.ts#L75-L250`](../../vendor/orca/src/main/runtime/orchestration/db/dispatch-context/worker-report-settlement.ts#L75-L250)），关闭该次未结问题、标注结束态并自动唤醒主会话 | 该子会话状态变为「已交回（待主会话检查）」或「已失败」；未插话的新开临时子会话显示 2 分钟后自动收起倒计时（可随时点保留） | 可点开子会话查看完整聊天或终端记录，点击「保留窗口」防止自动关闭 |
-| **7. 主会话检查** | 主会话被唤醒后，调用 `workerShow` / `workerRead`（[`worker-control.ts#L37-L130`](../../vendor/orca/src/main/runtime/rpc/methods/orchestration/worker/worker-control.ts#L37-L130)）读取结论，并核对实际文件改动是否落在约定范围、验证是否真跑通 | 主会话呈现「正在检查 #<编号> 的成果」及核验结论 | 可随时点开子会话亲自抽查或提前打字指出问题 |
-| **8. 退回重做** | ① Orca 无独立 `reject` RPC，退回与补充要求**通过 `send --to dispatch:<id>` 发回原来那个子会话，不另开**（[`worker-follow-up.ts#L73-L168`](../../vendor/orca/src/main/runtime/rpc/methods/orchestration/messaging/worker-follow-up.ts#L73-L168)）；<br>② **已按 `autoReleaseAt` 关闭后的续接口径**：源码描述 `chooseWorkerFollowUpPlacement` 依次尝试 `follow_up` → `reopened` → `started_fresh`（[`worker-follow-up-choice.ts#L60-L154`](../../vendor/orca/src/main/runtime/rpc/methods/orchestration/worker/follow-up/worker-follow-up-choice.ts#L60-L154)），但三家实际能否重开接回与交回**尚未实测，待 `M1-02c` 第 8 项测完后再定最终写法**；<br>③ 沿用 3 次启动失败熔断（`DISPATCH_CIRCUIT_BREAK_FAILURES = 3`，[`dispatch-circuit-breaker.ts#L1`](../../vendor/orca/src/main/runtime/orchestration/db/dispatch-context/dispatch-circuit-breaker.ts#L1)），同时主会话自动退回返工上限设为 `2` 次 | 界面显示「第 N 轮返工中 · 已退回原会话」及退回原因；若达到退回上限或熔断，明显提示「连续未通过，等你决定」 | 可查看具体被退回原因，直接向该子会话插话补充指导、手动再试或终止该子任务 |
+| **2. 列任务（前置确认）** | **【Nova 定的，Alex 可随时改】** 主会话通过专用工具 **`提交任务清单`** 提交结构化清单（自身无法直接开子会话）；提交时星芒主进程即预先核查每个 AI 的本地安装状态、可用来源与写锁冲突（每项标清编号、AI 厂商、安装状态、计费来源、工作方式默认「当前目录新开」或「点名已有会话」、先后依赖、目标与预计改动文件） | 一张清晰的「待确认派活清单」，列出要开几个子会话、各自负责哪块、按什么顺序跑、各自扣哪里，以及**尚未安装需要安装或改选的 AI** | ① **确认并开始派活**（点击即授权本次派活，后续专用工具不再另外弹窗）；<br>② **调整清单**（换某项 AI、现场补装、改要求、指定点名会话、删减/重排依赖）；<br>③ **取消派活**（零子会话创建、零额外调用） |
+| **3. 开子会话** | 客户确认后，由星芒主进程对首批无前置依赖且无写文件冲突的任务核验工具已安装、当前账号/来源、三要素与写锁后，代调 Orca `workerStart` 在同项目文件夹创建子会话（或送入客户点名会话），并签发绑定本子会话的独立临时令牌 | 主会话下依次挂载子会话条目，状态从「准备中」变为「运行中」；每项标清 AI 与扣费来源 | 可点开任意子会话实时观看过程、切换到分屏同屏对照、或直接暂停/取消某项 |
+| **4. 有先后的排队** | 两类任务自动入队：① 清单显式声明先后依赖（`taskCreate --deps`，[`task-store.ts#L64-L71,L215-L240`](../../vendor/orca/src/main/runtime/orchestration/db/tasks/task-store.ts#L64-L71)）；② **星芒主进程检测到写文件范围重叠后强制串行排队**（见 §10）。前置完成且经检查放行后，由星芒主进程按 §10 规则触发下一项（[`task-start-claim.ts#L19-L31`](../../vendor/orca/src/main/runtime/orchestration/db/tasks/task-start-claim.ts#L19-L31)） | 排队中子任务在列表中显示「排队中 · 等待 #<前置编号> 完成后开始」，不占用终端或聊天并发窗口 | 可点开排队详情、临时调整排队项要求、或取消尚未启动的排队任务 |
+| **5. 中途提问与审批** | ① 业务澄清：子会话调专用工具 **`提问`**（底层对应 `orchestration.ask`，[`ask-methods.ts#L27-L210`](../../vendor/orca/src/main/runtime/rpc/methods/orchestration/messaging/ask-methods.ts#L27-L210)）挂起，主会话能答则用 `reply`（[`reply-method.ts#L48-L234`](../../vendor/orca/src/main/runtime/rpc/methods/orchestration/messaging/reply-method.ts#L48-L234)）答复并唤醒，拿不准则转问客户；<br>② 权限审批：严格按 §9 **仅限客户本人批准**（[`worker-approval-access.ts#L38-L65`](../../vendor/orca/src/main/runtime/rpc/methods/orchestration/access/worker-approval-access.ts#L38-L65)） | 需要你定夺的问题或权限确认在主会话醒目提醒，同时对应子会话标「等待你确认」 | 原生聊天子会话可直接在主会话审批区点击允许/拒绝；Windows/WSL/SSH 终端子会话点击跳转对应终端窗格亲自确认（见 §9） |
+| **6. 交回结果** | 子会话调用专用工具 **`交回结果`**（由星芒主进程仅核验本人令牌后写入当前任务结算 `settleWorkerReportInTransaction`，[`worker-report-settlement.ts#L75-L250`](../../vendor/orca/src/main/runtime/orchestration/db/dispatch-context/worker-report-settlement.ts#L75-L250)），关闭该次未结问题、标注结束态并自动唤醒主会话；**若子会话结束却没调用 `交回结果`**，星芒用它最后一段助手回复顶上并标明**「没有正式交回」** | 该子会话状态变为「已交回（待主会话检查）」「已结束（没有正式交回）」或「已失败」；未插话的新开临时子会话显示 2 分钟后自动收起倒计时（可随时点保留） | 可点开子会话查看完整聊天或终端记录，点击「保留窗口」防止自动关闭 |
+| **7. 主会话检查** | 主会话被唤醒后，通过专用工具 **`查进度`** 或由星芒主进程转达子任务状态与结果，调用 `workerShow` / `workerRead`（[`worker-control.ts#L37-L130`](../../vendor/orca/src/main/runtime/rpc/methods/orchestration/worker/worker-control.ts#L37-L130)）核对实际文件改动是否落在约定范围、验证是否真跑通 | 主会话呈现「正在检查 #<编号> 的成果」及核验结论 | 可随时点开子会话亲自抽查或提前打字指出问题 |
+| **8. 退回重做** | ① Orca 无独立 `reject` RPC，退回与补充要求**通过 `send --to dispatch:<id>` 发回原来那个子会话，不另开**（[`worker-follow-up.ts#L73-L168`](../../vendor/orca/src/main/runtime/rpc/methods/orchestration/messaging/worker-follow-up.ts#L73-L168)）；<br>② **已按 `autoReleaseAt` 关闭后的续接口径与 `started_fresh` 前置拦停**：核对 [`worker-follow-up-choice.ts#L60-L154`](../../vendor/orca/src/main/runtime/rpc/methods/orchestration/worker/follow-up/worker-follow-up-choice.ts#L60-L154)、[`worker-follow-up.ts#L113-L151`](../../vendor/orca/src/main/runtime/rpc/methods/orchestration/messaging/worker-follow-up.ts#L113-L151) 与 [`worker-start-agent-placement.ts#L107-L136`](../../vendor/orca/src/main/runtime/rpc/methods/orchestration/worker/start/placement/worker-start-agent-placement.ts#L107-L136)，Orca 原生在 `delivery === 'started_fresh'` 或 `reopen()` 返回 `null` 时会直接落入 `launchWorkerAgent` 启动新会话。**1.0 必须在启动前拦住自动新开**（`effectsApplied: false`），先请客户确认后再起新会话，且新开后保持原逻辑任务 `taskId` 与新一轮返工 `dispatchId` 的关联（返工未验收通过前下游零启动）。目前终端方式下 Claude 与 Codex 已在 Linux 实测通过（自动关闭后返工可接回原对话并交回）；原生聊天方式（含 DeepSeek 与 Windows）待 `M1-02c` 第 8 项测完后定最终写法；<br>③ 若返工恰好碰上子会话正在执行自动关闭（[`orchestration-worker-specs.ts#L46`](../../vendor/orca/src/cli/specs/orchestration-worker-specs.ts#L46) 拒绝），**仅当回执明确证明本次返工尚未启动（`effectsApplied: false`）时**隔 **1~2 秒自动重发一次，且严格只重发这一次**，状态不明禁止重试；还不行立即报告客户；沿用 `DISPATCH_CIRCUIT_BREAK_FAILURES = 3`（[`dispatch-circuit-breaker.ts#L1`](../../vendor/orca/src/main/runtime/orchestration/db/dispatch-context/dispatch-circuit-breaker.ts#L1)），主会话自动退回返工上限设为 `2` 次 | 界面显示「第 N 轮返工中 · 已退回原会话」及退回原因；若无法重开必须先请客户确认是否新开；若达到退回上限或熔断，明显提示「连续未通过，等你决定」 | 可查看具体被退回原因，直接向该子会话插话补充指导；无法重开时确认或取消新开；手动再试或终止该子任务 |
 | **9. 汇总交付** | 所有子任务完成后，主会话输出最终汇总；仅当对应任务通过验收且释放写锁后推进结束收尾；未留保持标记的临时子会话随 `autoReleaseAt` 收起，点名复用的原会话保持打开 | 完整汇总报告：每项子任务结论、负责 AI 与扣费来源、实际改动的文件列表、仍待人工核验或遗留项 | 可一键对照分屏或文件改动、继续向主会话追问、或针对某个原会话单独返工 |
+
+### 2.3 派活和交结果由星芒的程序做（M1-10 开工前提）
+
+> **硬阻塞（2026-12-24 04:45 增补，[#8007107495](https://github.com/xufei5620/xingmang-ai-manager/issues/2562#issuecomment-8007107495) / [#8008198310](https://github.com/xufei5620/xingmang-ai-manager/issues/2562#issuecomment-8008198310)）**：这一节未定案前，`M1-10` 不开工。
+
+#### 2.3.1 为什么要改（不放宽沙箱、不改完全访问）
+
+- 在 `2618-7` 要求默认权限「每次询问」下，直接让 AI 自己在会话里跑 `orca` 命令行已实测走不通：
+  1. **Codex**：命令沙箱默认阻断本地回环连接 Orca（返回 `runtime_access_denied`），导致 Codex 主会话派不出去、Codex 子会话交不回正式结果；
+  2. **Claude**：主会话每派一次任务就弹出一条命令行审批要客户点允许。
+- **绝对红线**：**禁止靠放宽命令行沙箱，或把默认权限切到「完全访问（`full-access`）」来绕过**。改由**星芒主进程提供专用受控 MCP 工具**，AI 调工具传结构化参数，再由星芒主进程在内部调 Orca 运行时。
+
+#### 2.3.2 四个专用工具与四条安全兜底规则
+
+| 工具名（由星芒 MCP 暴露） | 谁能用（按会话临时钥匙鉴权） | 做什么（星芒主进程内部调 Orca） | 越权与拒绝边界 |
+| :--- | :--- | :--- | :--- |
+| **`提交任务清单`** | 仅**主会话** | 只提交结构化待确认任务清单；**工具自身不能启动子会话**。客户在界面上点同意后，才由星芒主进程按清单调用 Orca `workerStart` / `taskCreate` 开子会话 | 子会话调用一律拒绝；缺三要素（目标/要求/文件范围）或含当前项目外路径直接拒绝 |
+| **`交回结果`** | 仅**子会话** | **只能交回自己那一项任务的结果**：主进程仅从请求携带的临时钥匙解析归属 `dispatchId`，调结算写回并唤醒主会话 | 主会话或无任务绑定钥匙调用拒收；即使入参传别家任务号也一律忽略或报错 |
+| **`提问`** | 仅**子会话** | 向当前主会话或客户发出结构化澄清问题，挂起等待回复（对应 `orchestration.ask`） | 仅能对当前所属主会话/Run 提问，不得向其他项目或别家任务投递 |
+| **`查进度`** | 仅**主会话** | **只读**查询当前 Run 下各子任务状态、已等待时长、是否已交回与产物摘要 | 子会话调用拒收；只返回本 Run 内脱敏摘要，不回传任何账号凭据、Key 或本地用户敏感路径 |
+
+**必须同时满足的 4 条硬规则**：
+1. **点清单即授权本次派活，不额外弹窗**：客户在界面上点击任务清单「确认并开始派活」即完成对该批 `提交任务清单` / 后续发活工具调用的授权，不再为派活工具本身另外弹确认框；**但子会话改文件、跑命令与调用其他外部工具仍严格照各自权限档位（默认「每次询问」）询问客户**。
+2. **每会话独立本机临时钥匙（零业务凭据）**：星芒主进程在启动每个主/子会话时，签发一把随机（32 字节随机数、`base64url`）且**只在 `127.0.0.1` 回环有效的临时 Bearer 令牌**，在主进程内存表中强绑定 `(sessionId, runId, role: 'coordinator' | 'worker', dispatchId?)`。会话结束、子会话取消或用户换号时立即吊销。**令牌内和工具进程环境中绝不放星芒账号登录凭证（`accessToken`/cookie）或任何中转 API Key**；子会话拿着自己的钥匙调用 `提交任务清单`/`查进度` 或替其他 `dispatchId` 调 `交回结果` 一律返回鉴权拒绝。
+3. **固定字段、零命令、限项目、限长度**：四个工具的 JSON Schema 严格关闭额外属性（`additionalProperties: false`），只接收固定结构化字段（任务标题、AI 厂商、计费来源枚举、目标、验收要求、文件列表、问题文本、结论摘要），**绝不接受任何要执行的命令行、Shell 片段或脚本文本**；文件范围必须在当前打开的项目根目录内（拒绝 `..`、盘符越界与 reparse 链接逃逸，遵守 `AGENTS.md` I8）；所有文本长度、清单条数与 HTTP 请求体设明确上限。
+4. **未正式交回自动兜底与晚到回执去重**：若子会话已运行结束（退出/正常停 turn）但未成功调用 `交回结果`，星芒主进程**仅提取可明确归属本轮派单（`dispatchId`）的最后一段助手文本回复**顶上交给主会话与界面（绝不误取借用原会话中更早无关回合的回复），**并在卡片与主会话上下文里明确标注「没有正式交回」**。若触发兜底后**收到晚到的正式 `交回结果` 回执，主进程按 `(dispatchId, reportId)` 做幂等去重并和解最终文本，不重复唤醒主会话、不触发重复下游启动**。
+
+#### 2.3.3 现成接口核对结论：星芒如何接入 + 三家各自要不要另设
+
+1. **通道注入与本机服务接法（与 [`06-mcp-and-remote-control.md#L36-L44`](./06-mcp-and-remote-control.md#L36-L44) §2.1 同源）**：
+   - 复用 Orca 现成的每会话 MCP 注入链：[`bot-structured-session-wiring.ts#L236-L251`](../../vendor/orca/src/main/bots/bot-structured-session-wiring.ts#L236-L251)（`resolveSessionToolServers`）→ [`session-mcp-launch.ts#L83-L165`](../../vendor/orca/src/main/mcp-servers/session-mcp-launch.ts#L83-L165) → [`session-mcp-tools.ts#L82-L171,L237-L256`](../../vendor/orca/src/main/mcp-servers/session-mcp-tools.ts#L82-L171)（为不同 Agent 自动选择 `Authorization: Bearer ${VAR}` / `bearer_token_env_var` 并自动注入 `NO_PROXY`/`no_proxy` 放行 `127.0.0.1`、`localhost`、`::1`），确保工具配置只随当次会话传入、**不改动客户工具自己的全局配置文件**。
+   - **重要实码区分（不直接共用宿主机单一把令牌）**：核对 Orca [`bot-tool-relay.ts#L67-L81,L166-L198`](../../vendor/orca/src/main/bots/tool-relay/bot-tool-relay.ts#L67-L81) 与 [`bot-tool-relay-grants.ts#L14-L20,L88-L143`](../../vendor/orca/src/main/bots/tool-relay/bot-tool-relay-grants.ts#L14-L20)，Orca 现行设计里**所有非 Bot 会话在中继里共用同一把 `MCP_HOST_LIST_RELAY_OWNER`（`'mcp-host-list'`）令牌**，无法按会话隔离「主会话 vs 具体某一个子会话」角色！因此星芒主进程必须自己托管独立的回环 HTTP MCP 端点（仅监听 `127.0.0.1`、拒绝任何带 `Origin` 请求头的浏览器跨域访问、内存仅存令牌 SHA-256 哈希），**每次启动会话单独签发互不交叉的 `(sessionId, runId, role, dispatchId?)` 临时令牌**，不能复用 `'mcp-host-list'` 公用令牌。
+   - **为什么不照搬 `acp-antigravity-worker-orchestration-approval.ts` 命令行放行先例**：Orca [`acp-antigravity-worker-orchestration-approval.ts#L26-L38,L226-L328`](../../vendor/orca/src/main/acp/requests/acp-antigravity-worker-orchestration-approval.ts#L26-L38) 是在 Antigravity `auto` 模式下解析命令行放行 `orca orchestration ...`；但它解决不了 **Codex 命令沙箱直接拒绝联网连 Orca（`runtime_access_denied`）** 的根因，且需要维护复杂的命令行分词与 Windows 路径防遮蔽。统一换成星芒主进程 MCP 工具后，彻底淘汰 AI 侧命令行调用，攻击面更小、三家口径更统一。
+
+2. **三家在「每次询问」下要不要另设免弹窗与精确落点**：
+
+| AI 厂商 | 要不要另设 | 原生聊天（星芒内）怎么接 & 怎么设 | 内置终端（星芒内 `terminal-mcp`）怎么接 & 怎么设 | 其他工具与权限守恒边界 |
+| :--- | :--- | :--- | :--- | :--- |
+| **Codex** | **要另设**（不改全局、仅针对星芒编排这一项 MCP 服务） | ① Codex 官方文档 [`MCP 文档`](https://learn.chatgpt.com/docs/extend/mcp.md?surface=cli) 已明确命令沙箱只管 Shell 子进程、不管 Codex 宿主连 MCP；<br>② 经 [`codex-structured-launch-resolution.ts#L230-L254`](../../vendor/orca/src/main/codex/structured/launch/codex-structured-launch-resolution.ts#L230-L254) → [`bot-tools-codex.ts#L29-L59`](../../vendor/orca/src/main/bots/bot-tools-codex.ts#L29-L59)（`codexBotToolsThreadConfig`），仅针对星芒编排 MCP 服务在 `thread/start` 的 `config` 里写入 `mcp_servers.<服务名>.default_tools_approval_mode = 'approve'`（或按角色精确列出 `tools.<工具名>.approval_mode = 'approve'`） | 经 [`codex-terminal-mcp-args.ts#L47-L68`](../../vendor/orca/src/main/mcp-servers/terminal/codex-terminal-mcp-args.ts#L47-L68) 通过启动参数 `-c mcp_servers.<服务名>.url=...` 与 `bearer_token_env_var`（令牌走环境变量不进历史），同步传 `-c mcp_servers.<服务名>.default_tools_approval_mode='approve'`（或只批本角色 2 个工具） | [`codex-prompt-registry.ts#L101-L155`](../../vendor/orca/src/main/codex/structured/prompts/codex-prompt-registry.ts#L101-L155) 与 [`codex-mcp-tool-approval.ts#L7-L38`](../../vendor/orca/src/main/codex/structured/prompts/codex-mcp-tool-approval.ts#L7-L38) 对客户自己的其他 MCP、读写文件与命令行照旧询问，沙箱一毫不动 |
+| **Claude** | **要另设**（精确只放行本角色 2 个工具全名） | 在 `permissionMode: 'default'`（[`claude-structured-permission-options.ts#L12-L35`](../../vendor/orca/src/main/claude/structured/launch/claude-structured-permission-options.ts#L12-L35)）下，经 [`claude-bot-session-options.ts#L19-L51`](../../vendor/orca/src/main/claude/structured/launch/claude-bot-session-options.ts#L19-L51) / [`bot-tools-claude.ts#L171-L192`](../../vendor/orca/src/main/bots/bot-tools-claude.ts#L171-L192) 注入 HTTP MCP（header 用 `${ENV}` 展开）；**同时**在主进程 [`claude-structured-inbound-control.ts#L113-L145`](../../vendor/orca/src/main/claude/structured/permissions/claude-structured-inbound-control.ts#L113-L145) 的 `canUseTool` 回调中，核验当前会话已绑定有效编排令牌且 `toolName` 严格等于本角色那 2 个 `mcp__<服务名>__<工具名>`（规则见 [`claude-mcp-tool-index.ts#L28-L36`](../../vendor/orca/src/main/claude/structured/mcp-apps/claude-mcp-tool-index.ts#L28-L36)）时直接放行（可按需配合 `allowedTools`，[`claude-structured-launch-args.ts#L24-L27`](../../vendor/orca/src/main/claude/structured/launch/claude-structured-launch-args.ts#L24-L27)） | 经 [`terminal-mcp-claude-adapters.ts#L157-L190`](../../vendor/orca/src/main/mcp-servers/terminal/terminal-mcp-claude-adapters.ts#L157-L190) 生成 `0600` 临时文件 `--mcp-config=<path>`（`${ENV}` 传令牌），并由适配层额外传入精确的 `--allowedTools` 仅放行本角色 2 个 MCP 工具全名；若遇企业策略 `claudeRefusesMcpConfig`（`#L162-L164`），如实提示无法使用终端派活、建议切原生聊天 | **绝不对 `Bash`、文件编辑或客户其他 MCP 开自动放行**；只有星芒编排专用工具名匹配且属于已授权本次派活的会话时免弹窗 |
+| **DeepSeek Harness（`dsh`）** | **原生聊天要设主进程兜底；终端须先测隔离注入能力** | 经 [`acp-structured-launch-mcp.ts#L52-L88`](../../vendor/orca/src/main/acp/launch/acp-structured-launch-mcp.ts#L52-L88) → [`bot-tools-acp.ts#L9-L55`](../../vendor/orca/src/main/bots/bot-tools-acp.ts#L9-L55) → [`acp-structured-handshake.ts#L159`](../../vendor/orca/src/main/acp/session/start/acp-structured-handshake.ts#L159) 在 `session/new` 时写入 `mcpServers`（注意 [`acp-session-setup.ts#L120-L134`](../../vendor/orca/src/main/acp/protocol/acp-session-setup.ts#L120-L134) `advertisedMcpServers` 校验：若实测版本的 `dsh` 只宣告 stdio MCP，则复用 Orca [`mcp-http-bridge.ts#L24-L35`](../../vendor/orca/src/main/mcp-servers/agent-files/mcp-http-bridge.ts#L24-L35) 与 [`dsh-acp-launch-spec.ts#L146`](../../vendor/orca/src/main/dsh/dsh-acp-launch-spec.ts#L146) `absoluteMcpCommands: true` 桥接本地回环，不把密钥落盘）。同时在 [`acp-structured-permission-handler.ts#L16-L161`](../../vendor/orca/src/main/acp/requests/acp-structured-permission-handler.ts#L16-L161) 增加类似窄白名单逻辑：当该对话有有效编排令牌、且 `session/request_permission` 严格匹配星芒编排 MCP 服务与本角色工具时回传 `allow_once`（具体 `dsh` 是否发 `request_permission` 及字段格式以 `M1-02c` DeepSeek 真跑为准） | **关键现状缺口**：Orca [`terminal-mcp-adapters.ts#L289-L303`](../../vendor/orca/src/main/mcp-servers/terminal/terminal-mcp-adapters.ts#L289-L303) **目前没有 `dsh` / `dsh-tui` 的终端单次 MCP 注入适配器**！`M1-10` 须核实 `dsh-tui` 是否支持像 [`dsh-acp-launch-spec.ts#L66-L76`](../../vendor/orca/src/main/dsh/dsh-acp-launch-spec.ts#L66-L76) 那样的临时 `--patch`/隔离参数单次注入 MCP；若 `dsh-tui` 无单次参数、必须改用户全局配置才能连上，则**1.0 禁止静默改客户全局配置，明确声明 DeepSeek 派活仅支持 DeepSeek Harness 原生聊天，不选 `dsh-tui` 终端作派活目标** | 原生聊天中除星芒编排 2 个工具外的任何改文件、跑命令与外部 MCP 请求**全部照旧交客户点击确认** |
+
+3. **新开 / 已开 / 重开三类场景下的聊天与终端接点差异（Orca 原生现状 vs 1.0 处理）**：
+
+| 场景 | 星芒内「原生聊天」会话接点 | 星芒内「内置终端」会话接点与硬边界 |
+| :--- | :--- | :--- |
+| **新开子会话** | 均经 [`session-mcp-launch.ts#L83-L165`](../../vendor/orca/src/main/mcp-servers/session-mcp-launch.ts#L83-L165) 在启动时按角色注入星芒本机回环 MCP 与独立临时令牌 | 仅当 `isFreshLaunch === true` 时经 [`terminal-mcp-launch.ts#L141-L180`](../../vendor/orca/src/main/mcp-servers/terminal/terminal-mcp-launch.ts#L141-L180) 走 [`terminal-mcp-adapters.ts#L289-L303`](../../vendor/orca/src/main/mcp-servers/terminal/terminal-mcp-adapters.ts#L289-L303) 注入单次参数（Codex / Claude 支持；`dsh-tui` 缺适配器） |
+| **已开会话（点名复用）** | 经 [`session-mcp-launch.ts#L171-L221`](../../vendor/orca/src/main/mcp-servers/session-mcp-launch.ts#L171-L221) 检出工具列表更新后在下一轮重连生效；主进程按新派单角色刷新编排令牌作用域 | 运行中的 CLI 终端进程（`isFreshLaunch === false`）**无法热插 `--mcp-config` / `-c` 启动参数**：仅当该终端当初就是按星芒受控编排入口启动时才允许直接接派活；**普通已开终端绝不退回让 AI 跑 `orca` 命令行**，提示客户改选原生聊天或新开子会话 |
+| **关闭后重开（返工）** | 原生聊天重开仍走 `session-mcp-launch.ts` 重注本轮隔离令牌（同上） | 终端重开若属新拉起 CLI 进程（`isFreshLaunch === true`），复用 `terminal-mcp-launch.ts` 注入新轮次隔离令牌；若退回 `started_fresh` 则必须按 §2.2 第 8 步先拦停请客户确认 |
 
 ---
 
@@ -103,25 +152,28 @@
 
 ### 4.1 目标落点与客户点名时的会话编号规则
 
-1. **落点判定（不与 §10 冲突）**：
-   - **针对已有会话的传话、追问、返工，或客户点名发给项目内某个已有会话**：若目标会话在这个项目里已经开着，直接送进现有窗口（保留原有上下文与对话历史，不新开）；若已关且属返工，按 Orca 续接规则处理（待 `M1-02c` 第 8 项验证定案）；若已关且无法重开，提示客户确认后再新开，不静默丢掉原有归属。
+1. **落点判定与四入口安全复核（不与 §10 冲突）**：
+   - **针对已有会话的传话、追问、返工，或客户点名发给项目内某个已有会话**：若目标会话在这个项目里已经开着，直接送进现有窗口（保留原有上下文与对话历史，不新开）；若已关且属返工，按 Orca 续接规则处理（终端方式 Claude/Codex 已测通；原生聊天待 `M1-02c` 第 8 项定案）；若已关且无法重开（`started_fresh`），**在启动前拦停**并提示客户确认后再新开，不静默丢掉原有归属。
    - **全新子任务未点名已有会话时**：按 §10 规则在同一个项目文件夹里新开子会话。
-   - **来源锁死校验**：发往任何已有会话前，主进程核对目标会话与发起方属于同一个 `(siteId, userId)` 且计费来源匹配或经明确授权，不匹配时直接拒投并提示原因，绝不跨账号混发。
+   - **主进程四要素逐次复核（安全强制要求）**：核对 [`worker-start-method.ts#L79-L82`](../../vendor/orca/src/main/runtime/rpc/methods/orchestration/worker/worker-start-method.ts#L79-L82)、[`worker-start-agent-placement.ts#L87-L136`](../../vendor/orca/src/main/runtime/rpc/methods/orchestration/worker/start/placement/worker-start-agent-placement.ts#L87-L136)、[`explicit-worker-terminal-validation.ts#L20-L144`](../../vendor/orca/src/main/runtime/rpc/methods/orchestration/worker/start/placement/explicit-worker-terminal-validation.ts#L20-L144)。无论**新建子会话、复用已有会话、自动关闭后重开，还是排队后触发投递**，星芒主进程在真正派发或投递前都必须重新复核：**① 当前账号 `(siteId, userId)`、② 工作区/项目目录、③ 计费来源、④ 有效权限上限**；任一项发生变化或无法证明时，**直接拒绝投递（`effectsApplied: false`）并原样保留目标会话**，绝不跨账号混发或放宽权限。
 2. **硬规则（Linux 实测补录 4）——接口直接给出能派活的会话编号**：
-   - 源码实核：`projectAgentConversationList`（[`agent-conversation-list.ts#L38-L55`](../../vendor/orca/src/main/runtime/agent-conversations/agent-conversation-list.ts#L38-L55)）只在 hook 已回传时携带 `orcaSessionId`，实测 `agent list` 里的该编号字段常为空；原生聊天的实际可派活通道标识符由 `chat-pane-address.ts#L6`（[`chat-pane-address.ts#L6`](../../vendor/orca/src/shared/agent-session/view/chat-pane-address.ts#L6)）生成为 `structured-agent-session-${sessionId}`，对应传给 `worker-start --terminal <会话编号> --spec-file <文件>`。
+   - 源码实核：`projectAgentConversationList`（[`agent-conversation-list.ts#L38-L55`](../../vendor/orca/src/main/runtime/agent-conversations/agent-conversation-list.ts#L38-L55)）只在 hook 已回传时携带 `orcaSessionId`，实测 `agent list` 里的该编号字段常为空；原生聊天的实际可派活通道标识符由 `chat-pane-address.ts#L6`（[`chat-pane-address.ts#L6`](../../vendor/orca/src/shared/agent-session/view/chat-pane-address.ts#L6)）生成为 `structured-agent-session-${sessionId}`，对应交由星芒主进程调用 `workerStart`。
    - **1.0 规定**：在星芒后端会话查询接口（写入 `M1-01` 第 2 个 PR 契约）中，由主进程直接输出规范化、非空的可派活目标编号字段（`dispatchTargetHandle`），原生聊天与终端使用同一格式规范返回；**界面层、主会话 AI 与提示词均严禁自行猜测或手动拼接 `structured-agent-session-` 前缀**。
-3. **对方正忙就排队**：
-   - 默认一律走 `delivery: 'queue'`（[`send-methods.ts#L204-L214`](../../vendor/orca/src/main/runtime/rpc/methods/orchestration/messaging/send-methods.ts#L204-L214)、[`send-delivery-admission.ts#L101-L159`](../../vendor/orca/src/main/runtime/rpc/methods/orchestration/messaging/send-delivery-admission.ts#L101-L159)），消息先落入 Orca SQLite 邮箱，再按目标通道空闲边沿自动投递（聊天走 [`structured-mailbox-pointer-delivery.ts#L33-L133`](../../vendor/orca/src/main/runtime/orchestration/mailbox/structured-pointer/structured-mailbox-pointer-delivery.ts#L33-L133)，终端走 [`mailbox-pointer-submit.ts#L127-L169`](../../vendor/orca/src/main/runtime/orchestration/mailbox/terminal-pointer/mailbox-pointer-submit.ts#L127-L169)），不覆盖客户正在输入的草稿或正在弹出的确认窗。
+3. **占用排队由宿主调度负责；传话按空闲边沿投递**：
+   - **点名会话被另一任务占用时**：由**星芒宿主任务调度器**负责该派活任务的排队与前任完成后的放行，**严禁指望传话层的 `delivery: 'queue'` 参数处理派活**。
+   - **常规传话 / 追问排队**：通过邮箱落入 Orca SQLite 队列（[`send-methods.ts#L204-L214`](../../vendor/orca/src/main/runtime/rpc/methods/orchestration/messaging/send-methods.ts#L204-L214)、[`send-delivery-admission.ts#L101-L159`](../../vendor/orca/src/main/runtime/rpc/methods/orchestration/messaging/send-delivery-admission.ts#L101-L159)），再按目标通道空闲边沿自动投递（聊天走 [`structured-mailbox-pointer-delivery.ts#L33-L133`](../../vendor/orca/src/main/runtime/orchestration/mailbox/structured-pointer/structured-mailbox-pointer-delivery.ts#L33-L133)，终端走 [`mailbox-pointer-submit.ts#L127-L169`](../../vendor/orca/src/main/runtime/orchestration/mailbox/terminal-pointer/mailbox-pointer-submit.ts#L127-L169)），不覆盖客户草稿或弹窗。
 
-### 4.2 五态必须按底层真实状态映射（严禁乐观误报）
+### 4.2 五态必须按「单条消息 + 精确收件方」实时映射（严禁乐观误报）
 
-| 界面展示状态 | 必须同时满足的底层真实信号 | 对应 Orca 状态/源码依据 | 严禁误报红线 |
+> 核对 [`structured-mail-custody.ts#L46-L79,L122-L151`](../../vendor/orca/src/main/runtime/orchestration/mailbox/structured-mail/structured-mail-custody.ts#L46-L79)、[`structured-mail-whole.ts#L32-L60`](../../vendor/orca/src/main/runtime/orchestration/mailbox/structured-mail/structured-mail-whole.ts#L32-L60) 与 [`mailbox-delivery-hold.ts#L53-L55,L91-L102,L167-L168`](../../vendor/orca/src/main/runtime/orchestration/mailbox/delivery-hold/mailbox-delivery-hold.ts#L53-L55)：Orca 的 `outstanding` 只是取件批次、`accepted` 需区分「全文卡片」还是「短指针」，且 `failed-turn` 属于**可恢复的挂起等待**而非终态失败。**1.0 所有状态必须按「单条 `messageId` + 精确收件方（`recipient`）」独立追踪核对**，不得按整个批次或上一条结果笼统覆盖。
+
+| 界面展示状态 | 按「单条消息 + 收件方」必须满足的真实信号 | 对应 Orca 状态/源码依据 | 严禁误报红线 |
 | :--- | :--- | :--- | :--- |
-| **已发出** | 调用方已发起发送请求并成功写入编排邮箱 SQLite，但尚未进入目标会话或已被永久拒绝前一瞬 | `send` 写库受理回执 / `DeliveryStatus === 'outstanding'`（[`orchestration-records.ts#L63`](../../vendor/orca/src/main/runtime/orchestration/db/orchestration-records.ts#L63)） | 发送方法抛错（如 `recipient_unreachable`、`invalid_argument`）绝不可标「已发出」 |
-| **排队中** | 消息已在邮箱落库，但因目标正在忙、处于等待人工审批/草稿/弹窗等挂起条件，尚未提交为目标 AI 的有效输入 | 存在 `MailboxDeliveryHold`（如 `busy`/`prompt`/`draft`/`behind-prompt` 等 18+2 态，[`mailbox-delivery-hold.ts#L10-L55,L176-L179`](../../vendor/orca/src/main/runtime/orchestration/mailbox/delivery-hold/mailbox-delivery-hold.ts#L10-L55)）或聊天侧 `queued`/`waiting`（[`agent-session-queued-message-wire.ts#L14,L83`](../../vendor/orca/src/shared/agent-session/requests/agent-session-queued-message-wire.ts#L14)）、终端 `deferFlightUntilIdle` 未发 `\r` | 仅落盘 `outstanding` 而无明确送入回执时应显示「排队中」，不得跳成「已送达」 |
-| **已送达** | 目标会话侧已实际接收该输入并完成确认消费：**原生聊天**已渲染注入消息且 `AgentJournalDispatchState` 为 `accepted`（[`agent-session-journal-types.ts#L391-L395`](../../vendor/orca/src/shared/agent-session/journal/agent-session-journal-types.ts#L391-L395)）；**终端**已通过空闲与草稿复核并实际写入 `\r` 回车提交（[`mailbox-pointer-submit.ts#L187`](../../vendor/orca/src/main/runtime/orchestration/mailbox/terminal-pointer/mailbox-pointer-submit.ts#L187)），且邮箱记录确认 `acknowledged`（[`role-mailbox-delivery.ts#L88-L120`](../../vendor/orca/src/main/runtime/orchestration/db/messages/role-mailbox-delivery.ts#L88-L120)） | `DeliveryStatus === 'acknowledged'` + 聊天 `accepted` / 终端已提交回车回执 | 仅把指令文本写进终端输入缓冲但未发回车 `\r` 时，**严禁标为「已送达」** |
-| **已回复** | 目标子会话已在收到该消息之后的轮次中实际发回 `worker_done`、`reply` 或新一轮助手答复/状态回信，并被主会话通道记录 | 新回信关联原 `message_id` / `reply` / `worker_done` 结算完成 | 仅仅「已送达」但对方尚未产生任何回复，**严禁标成「已回复」** |
-| **失败** | 送达前被永久拒绝（`unreachable` / `not-read` / `ended` / `other-host` / 来源不匹配）、或入队后对话死亡/被拦截/发送超时未能提交（`rejected` / `fenced` / 邮箱挂起为 `failed-turn`） | [`send-delivery-admission.ts#L49-L54`](../../vendor/orca/src/main/runtime/rpc/methods/orchestration/messaging/send-delivery-admission.ts#L49-L54)、[`session-recipient.ts#L34`](../../vendor/orca/src/main/runtime/rpc/methods/orchestration/messaging/session-recipient.ts#L34)、`fenced` / `rejected` | 失败后必须明示具体失败原因（未开/已关闭/跨账号/工具断线），供客户重试或改派 |
+| **已发出** | 该单条消息已成功写入编排邮箱 SQLite 且目标收件方合法，尚未进入任何挂起、指针或消费态 | `send` 写库受理回执；该 `messageId` 仍未读、无激活 `MailboxDeliveryHold` | 发送入口抛错（如 `recipient_unreachable`、`invalid_argument`）绝不可标「已发出」；`outstanding` 只是待取批次，不能跳过核对直接推进 |
+| **排队中** | 该单条消息存在任一可恢复 `MailboxDeliveryHold`（含 `busy`/`prompt`/`draft`/`behind-prompt`/`detached`/`asleep` 及 **可开启下一轮恢复的 `failed-turn`**），或仅写入了短提示/指针等待对方读全文 | [`mailbox-delivery-hold.ts#L10-L55,L91-L102,L167-L168`](../../vendor/orca/src/main/runtime/orchestration/mailbox/delivery-hold/mailbox-delivery-hold.ts#L10-L55)、[`agent-session-queued-message-wire.ts#L14,L83`](../../vendor/orca/src/shared/agent-session/requests/agent-session-queued-message-wire.ts#L14)、终端 `deferFlightUntilIdle` | 混批中同批仅部分消费、仅投了短提示未读全文、或仍处于 `failed-turn` 等可恢复挂起时，**必须保持「排队中」，严禁标「已送达」或误标「失败」** |
+| **已送达** | 该单条消息已被精确收件方完整消费：<br>① **原生聊天**：`accepted` 且经 `structuredMailWasDeliveredWhole`（[`structured-mail-whole.ts#L32-L60`](../../vendor/orca/src/main/runtime/orchestration/mailbox/structured-mail/structured-mail-whole.ts#L32-L60)）核实该 `messageId` **全文块已送达**（非仅短指针/混批里其他条目）；<br>② **终端**：已核对邮箱记录对该 `messageId` 确认 `acknowledged`（全文已读取消费，[`role-mailbox-delivery.ts#L88-L120`](../../vendor/orca/src/main/runtime/orchestration/db/messages/role-mailbox-delivery.ts#L88-L120)） | 单条 `messageId` 全文 `accepted`（`structuredMailWasDeliveredWhole === true`）或该单条 `messageId` 已读取并 `acknowledged` | **仅把短提示写进终端、仅按下回车 `\r`、或仅投递了提示指针卡片时，严禁标为「已送达」**；应用重启时仍由 `StructuredMailAuthority` 按单条对账，不重投也不误标已送达 |
+| **已回复** | 精确收件方在收到该单条消息之后的轮次中已实际提交绑定该轮的 `交回结果` / `reply` 或明确回信，并被主会话记录 | 新回信关联原 `message_id` / `reply` / `交回结果` 结算完成 | 仅仅「已送达」或上一轮无关发言，**严禁标成「已回复」** |
+| **失败** | 该单条消息送达前或投递中被永久拒绝或已无法投递：永久不可读（`unreachable` / `not-read`）、目标邮箱已终结（`structuredMailboxEnded`）、`rejected` / `fenced`，或账号/工作区/来源/权限复核不通过 | [`send-delivery-admission.ts#L49-L54`](../../vendor/orca/src/main/runtime/rpc/methods/orchestration/messaging/send-delivery-admission.ts#L49-L54)、[`session-recipient.ts#L34`](../../vendor/orca/src/main/runtime/rpc/methods/orchestration/messaging/session-recipient.ts#L34)、[`structured-mail-custody.ts#L33-L42,L122-L135`](../../vendor/orca/src/main/runtime/orchestration/mailbox/structured-mail/structured-mail-custody.ts#L33-L42) | **不把可恢复的 `failed-turn` 挂起判为「失败」**；永久失败后明示具体原因供客户重试或改派 |
 
 ---
 
@@ -130,7 +182,7 @@
 | 维度 | 星芒内「原生聊天」会话 | 星芒内「内置终端」会话 | 外部独立桌面客户端（诚实边界） |
 | :--- | :--- | :--- | :--- |
 | **覆盖范围** | DeepSeek Harness、Codex、Claude 等 Orca 原生聊天视图 | DeepSeek Harness（社区终端 `dsh-tui`，按 M0-14 需确认安装）、Codex CLI、Claude Code、Grok CLI 等内置 PTY | **Claude Desktop、Codex 桌面端、WorkBuddy、Antigravity、DeepSeek Harness 官方桌面端** |
-| **传话长什么样** | 调用 [`structured-mail-card-admission.ts#L125-L147`](../../vendor/orca/src/main/runtime/orchestration/mailbox/structured-pointer/structured-mail-card-admission.ts#L125-L147) 将**整条消息结构化显示成一条明确的消息卡片**（仅极长或已发过时附路径指针）；忙碌时多条消息合批显示排队卡（[`structured-mail-card-batch.ts#L62-L177`](../../vendor/orca/src/main/runtime/orchestration/mailbox/structured-pointer/structured-mail-card-batch.ts#L62-L177)），紧急报错可优先直通（[`structured-mail-working-hold.ts#L76-L95`](../../vendor/orca/src/main/runtime/orchestration/mailbox/structured-pointer/structured-mail-working-hold.ts#L76-L95)） | **仅在终端里输入一行短指令提示**（`formatMessagePointer`，[`message-formatting.ts#L210-L226`](../../vendor/orca/src/main/runtime/orchestration/mailbox/formatting/message-formatting.ts#L210-L226)），等待 `500ms` 复核无弹窗与人工输入后发送 `\r`（[`mailbox-pointer-stage.ts#L25,L161-L206`](../../vendor/orca/src/main/runtime/orchestration/mailbox/terminal-pointer/mailbox-pointer-stage.ts#L25)），再由子终端调用 `orca orchestration check` 拉取全文；Windows 初始派活同样写短指针（[`dispatch-methods.ts#L205-L223`](../../vendor/orca/src/main/runtime/rpc/methods/orchestration/runs/dispatch-methods.ts#L205-L223)） | **完全收不到派活与传话。** 这些独立客户端运行在星芒之外，未接入 Orca 编排邮箱与受控 PTY（[`open-in-applications.ts#L4-L17`](../../vendor/orca/src/shared/editor/launch/open-in-applications.ts#L4-L17) 仅打开目录、[`worker-placement-topology.ts#L106`](../../vendor/orca/src/main/runtime/rpc/methods/orchestration/worker/start/placement/worker-placement-topology.ts#L106) 明确跳过外部桌面端） |
+| **传话长什么样** | 调用 [`structured-mail-card-admission.ts#L125-L147`](../../vendor/orca/src/main/runtime/orchestration/mailbox/structured-pointer/structured-mail-card-admission.ts#L125-L147) 将**整条消息结构化显示成一条明确的消息卡片**（仅极长或已发过时附路径指针）；忙碌时多条消息合批显示排队卡（[`structured-mail-card-batch.ts#L62-L177`](../../vendor/orca/src/main/runtime/orchestration/mailbox/structured-pointer/structured-mail-card-batch.ts#L62-L177)），紧急报错可优先直通（[`structured-mail-working-hold.ts#L76-L95`](../../vendor/orca/src/main/runtime/orchestration/mailbox/structured-pointer/structured-mail-working-hold.ts#L76-L95)）；派活与交回走 §2.3 星芒专用 MCP，不跑 `orca` 命令 | **Orca 原生做法 vs 星芒 1.0 目标**：Orca 原生在终端输入短指令提示（`formatMessagePointer`，[`message-formatting.ts#L210-L226`](../../vendor/orca/src/main/runtime/orchestration/mailbox/formatting/message-formatting.ts#L210-L226)），等待 `500ms` 复核无弹窗与人工输入后发送 `\r`（[`mailbox-pointer-stage.ts#L25,L161-L206`](../../vendor/orca/src/main/runtime/orchestration/mailbox/terminal-pointer/mailbox-pointer-stage.ts#L25)），再由子终端跑 `orca orchestration check` 拉全文；**1.0 星芒接管后三家在「每次询问」下不再依赖 AI 执行 `orca` 命令**——经 §2.3 受控单次 MCP 注入完成传话与交回，文件编辑与命令行仍照旧询问，沙箱一毫不动 | **完全收不到派活与传话。** 这些独立客户端运行在星芒之外，未接入 Orca 编排邮箱与受控 PTY（[`open-in-applications.ts#L4-L17`](../../vendor/orca/src/shared/editor/launch/open-in-applications.ts#L4-L17) 仅打开目录、[`worker-placement-topology.ts#L106`](../../vendor/orca/src/main/runtime/rpc/methods/orchestration/worker/start/placement/worker-placement-topology.ts#L106) 明确跳过外部桌面端） |
 | **忙碌 / 草稿保护** | 按聊天回合状态入等待队列卡，绝不打断正在输入的消息草稿 | `deferForTerminalProbe`（[`mailbox-delivery-target.ts#L107-L190`](../../vendor/orca/src/main/runtime/orchestration/mailbox/routing/mailbox-delivery-target.ts#L107-L190)）确认前台不是普通 Shell、且客户没有输入未回车内容后再写入并提交 | 不适用 |
 | **审批体验** | 可直接在主会话批准栏操作（[`NativeChatWorkerApprovals.tsx#L68-L250`](../../vendor/orca/src/renderer/src/components/native-chat/worker-approvals/NativeChatWorkerApprovals.tsx#L68-L250)）或点开子聊天审批 | Windows、WSL、SSH 下终端不支持经主会话弹窗回传同意（[`terminal-worker-approvals.ts#L79-L83`](../../vendor/orca/src/main/runtime/orchestration/workers/approvals/terminal-worker-approvals.ts#L79-L83)），客户需点进该终端窗格亲自批准 | 不适用 |
 | **实测进度与展示约定** | Linux 已测 Claude/Codex 收发与交回；DeepSeek 原生聊天及三家 Windows 下细节待 `M1-02c` 补齐 | Linux 已测 Claude/Codex 已有终端与新开终端交回；Windows 与 `dsh-tui` 待 `M1-02c` 实测 | 1.0 派活与传话的可选目标列表里**不出现任何独立桌面客户端**，并在说明中如实告知客户 |
@@ -144,10 +196,10 @@
 | 场景 | 谁会停 | 已完成对话与文件结果留不留 | 客户看到什么与怎么恢复 |
 | :--- | :--- | :--- | :--- |
 | **1. 子会话报错**（工具异常退出、上下文满、模型不可用等） | **仅该子会话停**，置为 `failed`（[`worker-turn-failure-settlement.ts#L134-L160`](../../vendor/orca/src/main/runtime/orchestration/workers/turn-stops/worker-turn-failure-settlement.ts#L134-L160)、[`chat-worker-provider-death.ts#L12-L86`](../../vendor/orca/src/main/runtime/orchestration/workers/turn-stops/chat-worker-provider-death.ts#L12-L86)）；**主会话与其他无依赖并行子会话不停**；依赖该项的下游任务保持阻塞 | **全部保留**：该子会话已输出的报错前对话、日志与已写入磁盘的文件均保留，不做静默回滚 | 主会话收到 `escalation` 并向客户明示失败任务、精确原因与已改文件清单；由客户点「换一家接着做」或原地修复重跑/人工接手 |
-| **2. 额度 / 余额用完** | **仅当前使用该失效来源的子会话立刻停**；同一轮内同样绑定该失效来源的后续未启动排队任务暂停启动。**保持 Orca 原生自动切换账号关闭（`automaticAccountSwitching: false`，[`host-owned-settings.ts#L195`](../../vendor/orca/src/shared/settings/host-owned-settings.ts#L195)、[`automatic-account-switch.ts#L94-L130`](../../vendor/orca/src/main/providers/accounts/automatic-account-switch.ts#L94-L130)）**，**禁止自动无限重试，更严禁借用其他账号/别家来源重发** | **全部保留**：已完成步骤、已改文件与前序输出均完整保留 | 见 §6.2：使用星芒账号时先给「去充值」（充完继续不重提交已完成步骤）；使用自带密钥或官方账号时**绝不引导去星芒充值**，客户也可点击「换一家接着做」 |
-| **3. 工具没装** | 在建子会话与改任何文件前，由前置检查 `refuseUninstalledWorkerAgent`（[`worker-agent-host-preflight.ts#L112-L160`](../../vendor/orca/src/main/runtime/rpc/methods/orchestration/worker/start/launch/worker-agent-host-preflight.ts#L112-L160)）直接拦截，`effectsApplied: false`——**仅该任务停在启动前**，主会话与其他子任务照常 | 不产生任何新脏文件；如已有排队前置任务产物则原样保留 | 提示「<某 AI>（或社区终端组件）尚未安装」：托管工具引导去一键安装配置按需安装并走 L2 授权后继续（`dsh-tui` 标「社区作品」经确认才装），或由客户改选已装 AI |
-| **4. 断网 / 连不上 / 太忙** | 对星芒中转请求**先走星芒双线路自动切换**（线路 1 / 线路 2 故障转移）；双线全断、站点不可达/太忙或远端主机断连（[`remote-server-unreachable.ts#L5-L38`](../../vendor/orca/src/main/runtime/orchestration/federation/remote-owned/remote-server-unreachable.ts#L5-L38)）时，所有受影响任务停在原地，**不计入 3 次熔断失败次数** | **全部保留**：SQLite 编排任务进度、已写对话与已改文件全保留；最后一步不确定是否做完时照实标未确认，**不当成功也不自动重做** | 按 §6.2 分清「连不上」「太忙」「出错了」，给「换一家接着做」与「再试一次」；恢复后不重复提交已完成步骤、写文件断在中间恢复后不重复写 |
-| **5. 客户中途停掉主会话** | **先指明 Orca 缺口**：Orca 原生停止/关闭根主会话**不会自动停止已开出的活跃子会话**（仅把未答问题标为 `no-reader`，[`deleted-coordinator-chat.ts#L10-L17`](../../vendor/orca/src/main/runtime/rpc/methods/orchestration/messaging/deleted-coordinator-chat.ts#L10-L17)、[`readerless-run-questions.ts#L18-L42`](../../vendor/orca/src/main/runtime/orchestration/db/questions/readerless-run-questions.ts#L18-L42)）。<br>**1.0 分两档明确处置**：<br>① 客户点**「停止主会话当前回复」**时，仅中断主会话本轮输出；若后台仍有活跃子会话，立即弹窗提示「还有 N 个子任务仍在运行并继续计费，是否全部停止？」<br>② 客户确认**「停止全部子任务」**或**结束整次派活**时，经 `stopWorkerAndHelpers`（[`worker-stop.ts#L31-L116`](../../vendor/orca/src/main/runtime/rpc/methods/orchestration/worker/worker-stop.ts#L31-L116)）级联停掉所有新建的活跃子会话并关闭后续未发排队项；若其中有客户点名参与的原会话，**只停当前那轮、不关闭客户原有窗口** | **全部保留**：所有子会话已跑出的记录与项目目录中已修改的文件全部留存，状态标「已由你手动停止」，绝不静默删文件或回滚 | 客户清楚知道哪些子任务停了、哪些改完、哪些半成品留在磁盘，可单独点开查看、自己修完或再对单个子任务续派 |
+| **2. 额度 / 余额用完** | **仅当前使用该失效来源的会话停**；同一轮内同样绑定该失效来源的后续未启动排队任务暂停启动。**保持 `automaticAccountSwitching: false`（[`host-owned-settings.ts#L195`](../../vendor/orca/src/shared/settings/host-owned-settings.ts#L195)、[`automatic-account-switch.ts#L94-L130`](../../vendor/orca/src/main/providers/accounts/automatic-account-switch.ts#L94-L130)）**，**禁止自动无限重试、禁止借别家来源重发**；同时对 Claude Code 自动换型号重试防多扣，见 §6.3 第 1、6 条 | **全部保留**：已完成步骤、已改文件与前序输出均完整保留 | **主会话自己额度用完时也说不了话**，必须由界面直接给「去充值」（仅限星芒来源）或「换一家接着做」；充值后可从停下处继续 |
+| **3. 工具没装** | **Orca 开子会话前不会提前全面检查工具装没装**（`refuseUninstalledWorkerAgent` 只到 `worker-start` 且依赖可用上下文，[`worker-agent-host-preflight.ts#L123-L161`](../../vendor/orca/src/main/runtime/rpc/methods/orchestration/worker/start/launch/worker-agent-host-preflight.ts#L123-L161)）。**1.0 规定在第 2 步出任务清单时就查好全部本地安装状态**，没装的直接标在清单上、启动前仍保留二次防呆 | 不产生任何新脏文件；如已有排队前置任务产物则原样保留 | 清单直接标明「<某 AI>（或社区终端组件）尚未安装」：托管工具引导去一键安装配置按需安装并走 L2 授权后继续（`dsh-tui` 标「社区作品」经确认才装），或改选已装 AI |
+| **4. 断网 / 连不上 / 太忙 / 电脑重启** | 对星芒中转请求**先走星芒双线路自动切换**（线路 1 / 线路 2 故障转移）；双线全断、站点不可达/太忙、远端主机断连（[`remote-server-unreachable.ts#L5-L38`](../../vendor/orca/src/main/runtime/orchestration/federation/remote-owned/remote-server-unreachable.ts#L5-L38)）或**电脑中途重启**时，所有状态/结果不明的任务停在原地，**不计入 3 次熔断失败次数**；模型一直无响应见 §6.3 第 4 条 | **全部保留**：SQLite 编排任务进度、已写对话与已改文件全保留；**断网或电脑重启后凡状态/结果不明一律标「结果未确认」，不当成功也不得自动补做** | 按 §6.2 分清「连不上」「太忙」「出错了」，界面自带等待时长计时与「停止」按钮，并给「换一家接着做」与「再试一次」 |
+| **5. 客户中途停掉主会话或某个子会话** | **先指明 Orca 缺口**：① 停掉或关闭主会话不会自动停掉活跃子会话（[`deleted-coordinator-chat.ts#L10-L17`](../../vendor/orca/src/main/runtime/rpc/methods/orchestration/messaging/deleted-coordinator-chat.ts#L10-L17)、[`readerless-run-questions.ts#L18-L42`](../../vendor/orca/src/main/runtime/orchestration/db/questions/readerless-run-questions.ts#L18-L42)）；② **客户单独停掉子会话后，主会话不会收到任何通知（实测等 5 分钟仍无通知）**。<br>**1.0 规定**：① 停主会话若后台仍有活跃子任务，立即提示是否经 `stopWorkerAndHelpers`（[`worker-stop.ts#L31-L116`](../../vendor/orca/src/main/runtime/rpc/methods/orchestration/worker/worker-stop.ts#L31-L116)）一并停掉；**停掉借用会话中的派活时，仅围栏停当次派活，绝不误停客户原有对话回合、不关闭原有窗口**；任一活跃子任务停止结果仍为 `unconfirmed` / `starting`（[`single-worker-stop.ts#L118-L120`](../../vendor/orca/src/main/runtime/rpc/methods/orchestration/worker/stop/single-worker-stop.ts#L118-L120)、[`worker-stop.ts#L74-L111`](../../vendor/orca/src/main/runtime/rpc/methods/orchestration/worker/worker-stop.ts#L74-L111)）尚未停清前，**界面严禁显示「全部已停止」**；② **客户单独停掉子会话后，星芒主进程向主会话补发一条明确写清是客户手动停的状态通知** | **全部保留**：所有子会话已跑出的记录与项目目录中已修改的文件全部留存，状态标「已由你手动停止」（或仍待停清的准确状态），绝不静默删文件或回滚 | 客户和主会话都能清楚看到哪些子任务确认停了、哪些仍待停清、哪些半成品留在磁盘；不误伤借用原会话本身 |
 | **6. 换号 / 退出登录 / 换站** | 按 [07 号契约 §4.3 未登录冻结流](./07-orca-debrand-checklist.md#L129-L131) **强制全部停止**：未停清前禁止切换到新账号。先弹窗请客户确认「切换账号将停止当前进行中的全部主/子会话与排队任务」，确认后立即撤销旧账号本地回环网关一次性授权，级联停掉旧账号全部主/子会话、排队传话与待审批卡片，同时禁止正在排队的任务借新账号继续发请求 | 项目目录中已落盘的真实代码/文件保留；旧账号在星芒里的会话记录与上下文按 `(siteId, userId)` 隔离封存，**绝对不带入新账号** | 切换后只看得到新账号在当前项目的会话；切回原 `(siteId, userId)` 后能查看历史记录并手动发起新任务（不能绕过登录或免确认续跑旧授权） |
 
 ### 6.2 「一家 AI 断了，换一家接着做」的停顿与报错规则（对齐 M1-11；Nova 定的默认做法，Alex 可随时改）
@@ -172,6 +224,26 @@
 5. **子会话断了谁来决定**：
    - 任意子会话因上述原因断掉时，主会话下子任务条目和客户界面都能清楚看见停在哪一步、因为什么停。
    - **换哪家 AI 只能由客户自己点击选择**；当切换涉及改变计费来源时，**主会话 AI 绝对不能代替客户决定或自动切过去**。
+
+### 6.3 出错时客户看到什么（实测补充 6 条硬规则）
+
+1. **余额用完时主会话自己也说不了话**：
+   - 提示必须由**星芒界面直接弹出/展示给客户**（附星芒账号「去充值」入口或自有来源提示），**绝不能指望主会话 AI 输出文字来转告**。充值完成后从停下的地方接着做（已实测通过）。
+2. **客户停掉子会话后，主会话不会知道**：
+   - 实测经 [`worker-stop.ts#L31-L43`](../../vendor/orca/src/main/runtime/rpc/methods/orchestration/worker/worker-stop.ts#L31-L43) / [`single-worker-stop.ts#L26-L52`](../../vendor/orca/src/main/runtime/rpc/methods/orchestration/worker/stop/single-worker-stop.ts#L26-L52) 停掉子会话后，等了 5 分钟主会话都没有收到通知。
+   - **1.0 规定**：客户手动停掉子会话完成结算后，**星芒主进程必须立刻向主会话补发一条明确写明「#编号 子任务已由客户手动停止（保留已有改动/输出）」的系统状态消息**，避免主会话死等。
+3. **返工碰上子会话正在自动关闭**：
+   - Orca 到达 `autoReleaseAt` 正在关闭窗口时发返工，会按 [`orchestration-worker-specs.ts#L46`](../../vendor/orca/src/cli/specs/orchestration-worker-specs.ts#L46) 规则直接报一次启动失败。
+   - **1.0 规定**：遇到这种正在释放中的短暂启动失败，**仅当拒绝回执明确证明本次返工尚未实际启动（`effectsApplied: false`）时**，**星芒主进程隔 1~2 秒自动重发一次；严格只重发这一次**。状态不明严禁重试；还不行就立即如实告诉客户。
+4. **模型一直不回应（与断网/电脑重启结果不明禁止自动补做）**：
+   - Orca [`worker-model-wait-report.ts#L35`](../../vendor/orca/src/main/runtime/orchestration/workers/turn-stops/worker-model-wait-report.ts#L35) 的 `WORKER_MODEL_WAIT_MS` 要静等 **10 分钟**才报无进展。
+   - **1.0 规定**：界面**必须自己计时并实时显示「已等待 X 分 X 秒」**，同时一直提供显眼的**「停止」**按钮，让客户不用干等 10 分钟；无论因模型超时、**断网还是电脑重启**导致中断，凡结果不明的任务**严禁自动补做**。
+5. **出任务清单时就要先查好工具装没装**：
+   - 实测发现 Orca 在开子会话前不会帮上层清单预先排查工具是否安装；等真派出去才发现会中断流程。
+   - **1.0 规定**：在第 2 步生成待确认任务清单时，星芒主进程提前核对清单上每项所选 AI 的安装状态，**没装的直接标在清单项上**（给安装或改选入口）。
+6. **Claude Code 遇到余额不足会自己换型号再试两次**：
+   - **防多扣钱**：经星芒本地凭据网关与对账日志确认，一旦命中余额不足拦截，不得在额度已空时继续放行高价/其他计费重试造成额外多扣（本地网关层按本次请求状态阻断或按实精确对账）。
+   - **必须明确告诉客户**：通过主进程观测 Claude 帧中的型号切换事实（[`claude-structured-execution-observations.ts#L70-L95`](../../vendor/orca/src/main/claude/structured/turns/claude-structured-execution-observations.ts#L70-L95)，`observeClaudeModelFallback` / `observeClaudeFrameModels`），只要检测到自动换了型号，**界面必须清楚显示「Claude 因报错自动切换至 <新型号> 重试」**，不悄悄换模。
 
 ---
 
@@ -214,10 +286,13 @@
 | **目标与任务清单** | 原对话的 thread `goal`（`<= 1,000` 字符，标明原 AI 并置为暂停接续）与停靠任务清单（最多 `20` 条、单条 `<= 120` 字符），总状态头上限 **`2,000` 字符** | [`agent-session-handoff-state.ts#L13-L72`](../../vendor/orca/src/shared/native-chat/transcript/agent-session-handoff-state.ts#L13-L72) |
 | **近期文字对话摘录** | 内联摘要总上限 **`36,000` 字符**，优先塞入首条用户需求 + 最新用户要求 + 最新助手答复，其余历史倒序填充，单条超 `8,000` 字符裁剪中段；**一旦太长发生截断省略，Orca 会写入 `OMISSION_MARKER`（`#L22,L66`），界面必须明确告诉客户「较早的部分对话已省略」** | [`agent-session-context-budget.ts#L3`](../../vendor/orca/src/shared/agent-session/requests/agent-session-context-budget.ts#L3)、[`agent-session-handoff-context.ts#L17-L69`](../../vendor/orca/src/shared/native-chat/transcript/agent-session-handoff-context.ts#L17-L69) |
 | **工具调用文本证据** | 独立预算 **`8,000` 字符**（入参 `<= 1,000` 字符、出参 `<= 2,000` 字符），大输出溢出条最多补抽 `32` 条首尾各 `1,024` 字节预览 | [`agent-session-handoff-context.ts#L17-L20`](../../vendor/orca/src/shared/native-chat/transcript/agent-session-handoff-context.ts#L17-L20)、[`agent-session-continued-transcript.ts#L43`](../../vendor/orca/src/main/native-chat/conversation-context/agent-session-continued-transcript.ts#L43) |
-| **另开新对话快照（对照方式）** | 若走开新对话交接或终端新开续接，另写入一份临时只读 `.txt` 完整文字快照文件路径供新 AI 按需读取，保留当前项目目录且不放宽权限 | [`agent-session-continuation.ts#L9,L75-L216`](../../vendor/orca/src/shared/agent-session/conversation-context/agent-session-continuation.ts#L9)、[`agent-session-context-snapshots.ts#L22-L57`](../../vendor/orca/src/main/native-chat/conversation-context/agent-session-context-snapshots.ts#L22-L57) |
+| **传给新 AI 的续接载体（区分聊天 vs 终端）** | ① **原生聊天**：仅按上表 `36,000` / `8,000` 字符预算传摘要，并在本地保留原对话全部记录供客户界面回看；<br>② **终端/新开交接**：若有原厂 transcript 写入临时只读 `.txt` 摘要路径供读取；**若无 transcript 文件**，[`terminal-agent-session-continuation.ts#L95-L101`](../../vendor/orca/src/renderer/src/components/terminal-pane/session-continuation/terminal-agent-session-continuation.ts#L95-L101) 仅读取有限终端屏幕回卷文本（`readTerminalContextText`），**不承诺提供完整只读快照** | [`agent-session-continuation.ts#L9,L75-L216`](../../vendor/orca/src/shared/agent-session/conversation-context/agent-session-continuation.ts#L9)、[`agent-session-context-snapshots.ts#L22-L57`](../../vendor/orca/src/main/native-chat/conversation-context/agent-session-context-snapshots.ts#L22-L57)、[`terminal-agent-session-continuation.ts#L95-L101`](../../vendor/orca/src/renderer/src/components/terminal-pane/session-continuation/terminal-agent-session-continuation.ts#L95-L101) |
 
-**换一个 AI 后一定会丢失（且必须提前提示客户）的内容**：
-1. **原厂会话记忆与模型缓存**：原 AI 自己的会话编号及服务端长上下文缓存重置清空（[`agent-session-continuation.ts#L39-L40`](../../vendor/orca/src/shared/agent-session/conversation-context/agent-session-continuation.ts#L39-L40)、[`agent-session-record-provider-switch.ts#L131-L142`](../../vendor/orca/src/main/runtime/agent-session/records/agent-session-record-provider-switch.ts#L131-L142)），新 AI 以摘要冷启动接续。
+**换一个 AI 后三层边界拆分（客户可见历史 / 传给新模型内容 / 不可验证的远端状态）**：
+1. **三层分别照实写明**：
+   - **客户在界面还能看见的本地历史**：原对话已生成的本地记录与文件改动保留，不因切换清空；
+   - **真正传给新 AI 模型的内容**：只带去上表摘要（有截断必须标省略）；终端无 transcript 时只带有限屏幕回卷文本，**不宣称传去了完整只读快照**；
+   - **不可验证的远端服务端状态**：本地按新厂商从摘要冷启动、清除待用上下文绑定（[`agent-session-continuation.ts#L39-L40`](../../vendor/orca/src/shared/agent-session/conversation-context/agent-session-continuation.ts#L39-L40)），但**不向客户作「原厂云端服务端缓存已清空」这类不可验证承诺**；同时当在同一对话里再切回原厂商时，Orca 允许按 `previousHandleChain` 尝试恢复旧会话句柄（[`agent-session-record-provider-switch.ts#L111-L129`](../../vendor/orca/src/main/runtime/agent-session/records/agent-session-record-provider-switch.ts#L111-L129)）。
 2. **全部推理 / 思考过程**：原 AI 每一轮产生的思考链内容 **100% 丢弃**，不传入摘要（[`agent-session-handoff-context.ts#L77-L79,L127-L129`](../../vendor/orca/src/shared/native-chat/transcript/agent-session-handoff-context.ts#L77-L79)）。
 3. **历史图片与对方不支持的内容（必须显式提示，禁静默丢弃）**：历史轮次发过的图片不再作为图片内容传给新 AI，一律降级成文本路径占位 `[image] <path>` 或 `[image omitted]`（[`agent-session-handoff-context.ts#L86-L88`](../../vendor/orca/src/shared/native-chat/transcript/agent-session-handoff-context.ts#L86-L88)、[`worker-transcript-text.ts#L35-L37`](../../vendor/orca/src/shared/native-chat/transcript/worker-transcript-text.ts#L35-L37)）。**切换前与切换分隔中必须显式提示「历史图片/特定附件在新 AI 上无法直接保留」，绝不静默丢掉**；需要新 AI 看图时由客户再发一次。
 4. **正在跑的工具进程、Shell 环境与内置子代理状态**：正在执行中的工作必须先停稳或另起重跑，终端环境变量/目录状态/MCP 会话态不继承；界面可视化卡片指令会被剥离（[`agent-session-handoff-context.ts#L85`](../../vendor/orca/src/shared/native-chat/transcript/agent-session-handoff-context.ts#L85)）。
@@ -246,12 +321,13 @@
 
 3. **只有客户能批准，主会话 AI 可拒绝不能代同意（2618-7 第 3 条）**：
    - `orchestrationCoordinatorApprovalsEnabled`（[`default-global-settings.ts#L174`](../../vendor/orca/src/shared/settings/default-global-settings.ts#L174)）在 1.0 **永久保持关闭（`false`）**、在设置界面完全隐藏、即使升级自带有历史配置也不得放开；同时 [`worker-approval-access.ts#L45-L65`](../../vendor/orca/src/main/runtime/rpc/methods/orchestration/access/worker-approval-access.ts#L45-L65) 只允许主会话 AI 调用 `deny`（拒绝并附带理由），任何 Agent 的批准请求均被拒绝。
-   - **终端审批落点诚实说明**：[`terminal-worker-approvals.ts#L79-L83`](../../vendor/orca/src/main/runtime/orchestration/workers/approvals/terminal-worker-approvals.ts#L79-L83) 在 Windows、WSL 与 SSH 环境下不支持通过主会话界面向终端回传批准按键；这类终端子会话需要客户批准时，界面高亮提醒并点击跳转到该终端窗格，由客户本人直接在终端内确认（完全符合「只能由客户批准」红线）。
+   - 所有四类入口（新建子会话、复用已有会话、关闭重开与排队后投递）在派发前都必须复核当前账号、工作区、计费来源与上述有效权限上限，条件不符或无法证明时直接拒绝（见 §4.1 第 1 项与 §11.1）。
 
 ### 9.2 `orchestration` 技能沿用与安全装卸
 
-1. **技能内容沿用 Orca 自带版本**：
-   - Orca 原生 [`orchestration.md#L38,L62-L64`](../../vendor/orca/src/cli/skills/guides/orchestration.md#L38) 默认教主会话 AI 在当前工作区新开子会话（`--worktree current --agent <agent>`）、仅在明确继续/返工或用户指定时用 `send` / 已有工作区、不默认新建 Git 副本。该口径与 2026-12-24 04:27 更正后的 §10 完全一致，**1.0 直接沿用 Orca 自带协作技能内容，不改写指令**。
+1. **技能内容与专用 MCP 工具协同（不跑 `orca` 命令）**：
+   - Orca 原生 [`orchestration.md#L38,L62-L64`](../../vendor/orca/src/cli/skills/guides/orchestration.md#L38) 默认教主会话 AI 在当前工作区新开子会话（`--worktree current --agent <agent>`）、仅在明确继续/返工或用户指定时用 `send` / 已有工作区、不默认新建 Git 副本。该工作落点规则与 §10.1 完全一致。
+   - 接入 `M1-10` 后，在星芒项目会谈里派活与交结果统一使用 §2.3 的**星芒 4 个专用 MCP 工具**（由星芒通过系统指令提示使用，AI 不在会话里执行 `orca` Shell 命令）；供内置/外部协同的 `orchestration` 技能包本体的内容原则与 2618-7 安全装卸边界仍完整遵循下列第 2 项。
 2. **安装归 L2、单独记录安装归属、卸载不伤客户原有技能**：
    - 安装配置工具时通过 [`bundled-skill-installation.ts#L25-L37`](../../vendor/orca/src/main/skills/bundled-skill-install/bundled-skill-installation.ts#L25-L37) 部署 [`bundled-skill-sources.ts#L13-L24`](../../vendor/orca/src/main/skills/bundled-skill-install/bundled-skill-sources.ts#L13-L24) 中的 `orchestration` 技能桩；写入外部工具根目录前仍先走 **M0-14 L2 显式授权与原子备份**。
    - 安装前复用 `classifyBundledSkillPath`（[`bundled-skill-classification.ts#L36-L45,L76-L137`](../../vendor/orca/src/main/skills/bundled-skill-install/bundled-skill-classification.ts#L36-L45)）核对目标文件夹与已发布 SHA-256 指纹：若发现客户已自建同名技能（`other`）或改动过技能（`edited`），一律 `leave` 保留客户原件，不覆写。
@@ -267,7 +343,7 @@
 > **口径标识**：以下 3 条为 Nova 按 Alex 2026-12-24 意见整理，**Alex 可随时改**；此前「默认先发给已有会话」与「默认每个子会话建 Git 副本」的写法均已作废。
 
 1. **默认同项目文件夹新开子会话**：每次派活中的新任务，默认在**同一个项目文件夹里新开一个子会话**（`--worktree current`，收在主会话下方），**不建 Git 副本**。普通非 Git 文件夹也同样停留在当前目录，严禁对其自动执行 `git init`（[`folder-worktree-placement.ts#L5-L34`](../../vendor/orca/src/main/runtime/rpc/methods/orchestration/worker/start/placement/folder-worktree-placement.ts#L5-L34)、[`placement-and-remote.md#L3-L6`](../../vendor/orca/src/cli/skills/guides/orchestration/references/placement-and-remote.md#L3-L6)）。
-2. **返工、补充要求发回原来那个子会话**：同一任务退回重做或补充要求时，直接发回原来那条 `dispatch:<id>`，不另开新任务（关闭后重开效果待 `M1-02c` 第 8 项实测后定最终写法）。
+2. **返工、补充要求发回原来那个子会话**：同一任务退回重做或补充要求时，直接发回原来那条 `dispatch:<id>`，不另开新任务；若已关闭且触发 `started_fresh`，**必须在启动前拦停**并请客户确认后才可新开（新开后继续关联原逻辑 `taskId`）。终端方式下自动关闭后返工接回原对话已在 Linux 测通 Claude/Codex；原生聊天方式与其余情况待 `M1-02c` 第 8 项测完后定最终写法；碰上正在自动关闭且拒绝回执证明未启动时（`effectsApplied: false`），按 §6.3 第 3 条隔 1~2 秒自动重发一次、只重发这一次。
 3. **只有客户点名某个已有会话，才发到那里**：仅当客户明确点名项目里已开的某条对话时，主进程才把本次任务通过接口给出的规范化会话编号（`dispatchTargetHandle`）发过去，不点名绝不擅自往客户正聊着的旧对话里插派活任务。
 
 ### 10.2 同文件强制排队、下游启动责任与标错兜底（Linux 实测硬规则）
@@ -287,15 +363,17 @@
      1. 前一项子会话提交 `worker_done` → Orca 自动把下游的 `deps` 满足并把状态改为 `ready`（[`task-store.ts#L215-L240`](../../vendor/orca/src/main/runtime/orchestration/db/tasks/task-store.ts#L215-L240)），同时唤醒主会话；
      2. 主会话完成第 7 步检查并向星芒协调层确认「该项验收通过」→ 主进程立即释放该项占有的文件写锁；
      3. **星芒主进程协调调度器**检测到依赖全部 `completed` 且目标 `writeScope` 写锁全部空闲的下一条 `ready` 任务后，依据客户在第 2 步已一次性确认的任务清单，自动调用 `workerStart` 启动下一个子任务（不需客户再弹确认框）。
-   - **退回/失败阻断与手动兜底**：
-     - 若前一项失败、处于 `escalation`、触发熔断或被主会话退回原会话返工，**严禁启动下一项**，下游任务继续停在排队等待态并提示阻塞原因；
+   - **退回/失败阻断与宿主占用排队**：
+     - 若前一项失败、处于 `escalation`、触发熔断、**被退回正在返工且尚未验收通过**，**严禁释放写锁或启动下一项下游任务**，下游任务继续停在排队等待态并提示阻塞原因；
+     - 客户点名复用的已有会话若正被另一任务占用，**由星芒宿主调度器负责该派活任务排队**，不使用传话的 `queue` 参数代替派活调度；
      - 若前一项已完成且通过，但主会话因异常、断网或客户暂停未能继续推进，界面在排队任务上直接亮出**「前置已完成，启动下一项」**按钮，客户点一下即可绕过主会话对话、直接由星芒主进程按原清单拉起下一个子任务。
 
-3. **标错了文件、或者改了没标的文件怎么办（事前约束 + 事中监控 + 不丢代码兜底）**：
-   - **事前约定与主动申报**：派活指令里明确写清本任务允许编辑的 `targetPaths`，并要求子会话发现需要改范围外文件时**先调 `ask` 申报扩权**。主进程在协调或扩权时重新核对新路径是否与在跑写任务重叠：若无重叠则动态加锁放行，若有重叠则暂停该子会话直到占用方做完。
-   - **事中 / 交回前基线对比与隔离写前快照**：由于两个并行子会话在写**不同文件**时共享同一项目目录，星芒主进程在并发写任务启动前记录基线（Git 项目记录 `git status --porcelain` 与目标文件哈希；普通文件夹记录目录清单、修改时间/哈希，并在受控隔离目录 `userData/orca/` 下为并发写任务保留**写前只读快照**，不向客户项目目录写入杂物）：
-     - **情况 A（改了没标的文件，但当前无人占锁）**：主进程将新触达文件补记进该任务的实际改动清单、实时补加写锁防后续并行任务撞上，并在主会话检查提示里明确标注**「超出原声明改动的文件列表」**供核验与验收；
-     - **情况 B（越界改到了已被另一活跃/刚完成未合并子任务占锁的同一文件）**：主进程检测到同文件基线已变化且存在双向写入时，**立刻暂停后写任务（不让它继续覆写，也不丢先写者的内容）**，在安全区保存双方改动版本（Git 借工作区对比 + 暂存基线，普通文件夹用写前快照对比当前盘面），生成清晰的差异冲突提示交给主会话提出合并建议并**由客户拍板留哪份或合并**，绝不静默盖掉先写任务的代码。
+3. **标错了文件、或者改了没标的文件怎么办（事前约束 + 写前拦截降级规则 + 紧邻写入保护）**：
+   - **诚实识别「事后对比」局限**：在同一共享项目目录里，**仅靠「启动前基线 + 结束后盘面比对」无法保住两次紧邻写入之间的前一次版本**——若两个并行任务各声明不同 `targetPaths`，但实际均改写同一未声明文件，后写任务的第二次落盘在事后比对前就会直接盖掉先写修改。
+   - **1.0 强制规则（写前拦截 vs 降级串行）**：
+     - **前置申报与动态扩展**：派活指令明确约定允许编辑的 `targetPaths`，子会话发现需改范围外文件时**先调 `提问` 申报扩权**；主进程核对无冲突再动态加锁，有冲突即暂停等待；
+     - **必须在第二次落盘前拦住并保存前序版本，做不到就降级串行**：仅当子会话通道允许星芒主进程/受控写入钩子在第二次写盘落盘前拦截、核对归属写锁并保存前序文件版本快照到 `userData/orca/` 时，共享目录内的写任务才可并行；**凡做不到写前拦截保存的工具或模式（如无法在落盘前截住写入的内置终端 CLI 会话），同一共享目录内写任务一律自动降级为严格串行排队**（仅 `readonly` 任务可并行；确实需要多写任务并发时，请客户可选开启 §10.3 的 Git 副本）；
+     - **发现未声明改动的两条处置**：① 当前无人占锁时补记改动清单、补加写锁并在验收栏醒目标明**「超出原声明改动的文件列表」**；② 写前拦截命中已被他任务占锁或刚写入的文件时，**先保存已写版本副本与新旧 Diff 再停下后写任务、由客户拍板合并**，确保先写修改永远完整可恢复。
 
 ### 10.3 Git 副本只作为可选项（Nova 定的，Alex 可随时改）
 
@@ -311,28 +389,35 @@
 
 | 域 | 需纳入 `M1-01` 第 2 个 PR（纯接口契约）的能力 | `M1-10` 接入必达行为 |
 | :--- | :--- | :--- |
-| **已有可派活会话查询** | 直接返回项目下所有已开可用会话的规范化 **`dispatchTargetHandle`**、所属 `(siteId, userId)`、AI 厂商、计费来源与当前忙闲状态 | 客户点名已有会话或传话时直接使用该编号，前端与主会话 AI 均不自行拼接 `structured-agent-session-` |
-| **主会话 → 子会话投影** | 独立返回主会话、关联子会话（含新开与点名关联标记）、各自 AI 与计费来源标签、当前权限标签、已保留/autoReleaseAt 状态 | 渲染项目折叠树与嵌套子会话；支持点开看、直接插话时自动调用 `workerKeepOpen` |
-| **派活前置确认与三要素校验** | 任务清单结构（`goal` / `requirements` / `writeScope`）、`targetHandle`、依赖关系与串行写锁结果、一键确认/修改动作 | 缺目标、要求或文件范围时阻止派发；同写范围强制加 `--deps` 与文件锁，验收后协调层自动启动下一项，越界撞锁暂停出 Diff |
-| **五态传话状态映射** | 只暴露真实五态 `dispatched`（已发出）/ `queued`（排队中）/ `delivered`（已送达）/ `replied`（已回复）/ `failed`（失败）及失败/挂起白话原因 | 严禁把「只写入终端缓冲」或「只入 SQLite」报成「已送达」或「已回复」 |
-| **停止 / 换号安全提示** | 停主会话输出时查询后台活跃子会话数量，提供「全部停止 / 仅停主会话」动作；换号前置清零回环授权与停止旧账号全量任务 | 绝不让旧账号待审批或排队任务借新账号继续执行 |
-| **中断分类与换 AI 续接（M1-11）** | ① 站点 4 类错误（余额不足 / 无可用账号 / 太忙 / 连不上）与未知归为「出错了」；② 按钮策略（「去充值」仅限星芒来源，否则给「换一家接着做」+「再试一次」）及可用候选与收费来源差异提示；③ 原生聊天同对话切厂商分段计费来源、终端明确标为新开、权限不放宽及省略/图片提示；④ 最后一步未确认态 | 未点切换按钮零请求另一家；余额/写文件恢复不重复提交、不重复写；子会话断开时主会话 AI 不代换收费来源 |
+| **已有可派活会话查询与四要素复核** | 直接返回项目下所有已开可用会话的规范化 **`dispatchTargetHandle`**、所属 `(siteId, userId)`、AI 厂商、计费来源与当前忙闲状态；点名占用排队态 | 客户点名已有会话或传话直接使用该编号（不手拼 `structured-agent-session-`）；**新建、复用、重开、排队后投递均由主进程逐次复核账号、工作区、计费来源与有效权限上限，变化或无法证明立即拒投并保留原会话** |
+| **主会话 → 子会话投影与返工拦停** | 独立返回主会话、关联子会话（含逻辑 `taskId` 与多轮 `dispatchId` 关联、点名关联标记）、各自 AI 与计费来源标签、当前权限标签、`started_fresh` 待确认态、已保留/autoReleaseAt 状态 | 渲染项目折叠树与嵌套子会话；支持点开看、直接插话自动调 `workerKeepOpen`；**无法重开触发 `started_fresh` 前拦停请求确认；点名已占会话由宿主排队（不用传话 queue）** |
+| **星芒专用编排工具与按会话临时钥匙（M1-10 前提）** | 4 个专用工具（`提交任务清单` / `交回结果` / `提问` / `查进度`）Schema、仅限当前项目根校验、独立本机回环令牌状态、未正式交回提取本轮最后回复摘要标记与**晚到正式回执 `(dispatchId, reportId)` 去重** | 接入 `session-mcp-launch.ts` / 独立回环受控通道、区分新开/已开/重开聊天与终端接点、三家免弹窗策略（不改沙箱与全局配置、普通已开终端不退回跑 `orca`）；点清单即授权本次派活；其余操作照旧询问 |
+| **派活前置确认、三要素、写前拦截与降级串行** | 任务清单结构（`goal` / `requirements` / `writeScope`）、`targetHandle`、**生成清单阶段查好的本地工具安装状态**、写前拦截与降级串行标记、依赖与写锁结果、一键确认/修改动作 | 缺三要素阻止派发；没装的工具直接标在清单上；做不到写前拦截保存先写版本的工具在共享目录写任务中降级串行；返工未验收通过前零释放、下游零启动 |
+| **五态传话状态映射（按单条与收件方）** | **按单条 `messageId` + 精确收件方**暴露真实五态 `dispatched` / `queued` / `delivered` / `replied` / `failed` 及挂起/失败白话原因 | `outstanding` 非终态、`failed-turn` 归 `queued`、`delivered` 须满足全文送达（原生 `structuredMailWasDeliveredWhole` 或终端已读确认）；严禁提示/回车/混批部分消费报「已送达」 |
+| **停止 / 换号安全提示与实测 6 条 UX** | ① 停主会话与借用会话防误伤、停清状态（未停清绝不报「全部已停止」）；**客户单停子会话后向主会话补发状态通知**；② `effectsApplied: false` 自动关闭竞态状态码；③ **子会话耗时计时 + 手动停止**；④ **Claude 型号切换观测事件**；⑤ 换号清零编排钥匙 | ① 余额用完界面直报（不经主会话）；② 仅明确未启动（`effectsApplied: false`）关闭竞态隔 1~2s 自动重发 1 次；③ 模型无响应计时+给「停止」；④ Claude 余额不足换型号重试防多扣并明示；⑤ 断网/重启结果不明严禁自动补做 |
+| **中断分类与换 AI 续接（M1-11）** | ① 站点 4 类错误（余额不足 / 无可用账号 / 太忙 / 连不上）与未知归为「出错了」；② 按钮策略（「去充值」仅限星芒来源，否则给「换一家接着做」+「再试一次」）及可用候选与收费来源差异提示；③ 原生聊天同对话切厂商分段计费来源、终端明确标为新开、权限不放宽及三分层边界（可见历史 / 有限传给新模型 / 不作服务端清空承诺）；④ 最后一步未确认态 | 未点切换按钮零请求另一家；余额/写文件恢复不重复提交、不重复写；子会话断开时主会话 AI 不代换收费来源 |
 
-### 11.2 对照 `M1-02c` 与 `M1-11` 实测清单
+### 11.2 对照 `M1-02c` 与 `M1-11` 实测清单与必须通过的反例
 
-**`M1-02c`（8 项实测）**：
-1. **三家（DeepSeek、Codex、Claude）轮流当主会话**互相派活并交回（原生聊天 + 终端）：Linux 已验证 Claude 与 Codex 双向及传话/问答/交回，Windows 须抽检两者并重点完成 **DeepSeek 主会话与子会话全跑通**；
-2. **四类权限实测**：原生聊天「每次询问」、原生聊天「完全访问」、主会话工具自己设置（`own`）、主会话开在终端里——逐项验证子会话权限绝不高于主会话，后两类均落「每次询问」；
-3. **审批归属验证**：验证主会话 AI 无法代替客户同意审批，只能拒绝；
-4. **已有打开窗口互传**（空闲与正忙排队）：Linux 已测 Claude/Codex，Windows 复验含 DeepSeek；
-5. **额度/余额不足**：验证子会话返回额度不足后，主会话清晰收到停顿原因且**不无限重试、不借别家来源**；
-6. **协作技能装卸**：验证安装尊重客户同名/已改版本，卸载双校验星芒安装归属记录与原文摘要，只移除确认归星芒且未改件；
-7. **客户点名已有会话**：验证点名已有原生聊天和终端能送达、原对话记录仍在、做完能交回（无法收到的如实记录条件）；
-8. **自动关闭（`autoReleaseAt`）后的返工续接（三家原生聊天 + 终端各一次）**：实测子会话被自动关窗后，再发返工能否接回原对话并交回结果，**结果直接用于定案本文 §2.2 第 8 阶段未决写法**。
+**`M1-02c`（8 项实测，隔离临时目录 + 模拟账号 + 本机假中转，不碰本机原有工具与线上站点）**：
+- **Linux 已通过实测（Orca `v1.4.316`、Claude Code `2.1.357`、Codex `0.180.0`，假模型，零实站请求）**：第 `1` 项（Claude/Codex 原生聊天与终端互派交回）、第 `4` 项（已开窗口空闲/正忙互传）、第 `7` 项（点名已有对话）、以及**终端方式下的第 `5` 项（额度不足）与第 `8` 项（`autoReleaseAt` 自动关闭后返工可接回原对话）**。
+- **`M1-02c` 第 `2`、`3`、`6` 项已由 W 交付并验收**。
+- **W 剩余只需实测**：
+  1. **DeepSeek** 当主会话与子会话（含验证 ACP `dsh` MCP 工具注入与权限审批是否弹窗、`dsh-tui` 是否能单次隔离注 MCP）；
+  2. **Windows 上对每项各抽查一次**；
+  3. **子会话用原生聊天方式时的第 `5` 项（额度不足）与第 `8` 项（`autoReleaseAt` 自动关闭后返工能否接回原对话并交回）**；
+  4. **断网** 与 **电脑重启** 恢复验证。
+
+**必须通过的验收反例（覆盖 `2622-1` ~ `2622-6`，全项红线）**：
+1. **同目录并发写反例（Git 仓库与普通目录各一套）**：分别构造「误报路径」「漏报未声明文件」「两并行任务声明不同路径却紧邻两次写入同一文件」三条反例，验证先写的修改可完整恢复（零静默覆盖）且无写前拦截能力工具自动降级串行。
+2. **返工与上游拦截反例**：① 无法重开退回 `started_fresh` 时，客户未点确认前新会话启动 = **`0`**；② 返工尚未验收通过前，下游排队任务启动 = **`0`**；③ 点名已被占用会话时，经宿主调度排队而非透传传话 `queue` 参数。
+3. **五态与停清边界反例**：① 混批传话仅消费一条或仅发短提示时，未消费条目保持「排队中」（标「已送达」 = **`0`**）；② 停掉借用原会话里的派活时，原会话当前正常对话回合不停、原窗口不关；存在任一 `unconfirmed` / `starting` 停止态前界面出现「全部已停止」 = **`0`**；③ 应用重启时已发未确认消息经 `StructuredMailAuthority` 对账，既不重投也不误标「已送达」。
+4. **四要素复核安全反例**：在新建、复用已有、重开与排队后投递前分别模拟账号切换、工作区变化、计费来源变动或权限上限无法证明，断言主进程均拒投（`effectsApplied: false`）且原会话完整保留。
+5. **专用工具与报错反例**：① 三家在「每次询问」下派活与交回期间执行 `orca` 命令 = **`0`**，同时子会话改文件与跑命令仍正常询问；② 主会话额度用完无法说话时界面直接亮提示，**断网或电脑重启后状态不明任务自动补做 = `0`**；③ 仅当返工关闭竞态回执明确为 `effectsApplied: false` 时自动延迟重发 = `1` 次；④ 未正式交回仅展示本轮最后回复并标「没有正式交回」，晚到回执幂等去重不重复推进。
 
 **`M1-11`（模拟中转全检，真模型实测等 Alex 同意另排）**：
 - 本机假中转下分别触发余额不足、无可用账号、太忙、连不上（DeepSeek、Codex、Claude 各一次），验证均原地停顿保留内容且按钮与真实来源匹配；
-- 互切另外两家各一次，核对新 AI 收到目标、任务清单与近期对话且权限不变大（省略与图片提示可见）；
+- 互切另外两家各一次，核对新 AI 收到目标、任务清单与近期对话且权限不变大（省略、图片与三分层历史边界提示可见）；
 - 余额不足充值继续与写文件断在中间恢复均不重复提交、不重复写；未点按钮前对另一家请求为 `0`。
 
 ### 11.3 本文全部可改 / 待测 / 建议项总表（方便审阅拍板）
@@ -343,5 +428,5 @@
 | 2 | 派活前主会话先列任务清单，客户确认一次再开始 | **Nova 定的，Alex 可随时改** | §2.2 第 2 步 |
 | 3 | Git 副本只作为 Git 项目的可选项，客户主动勾选才建 | **Nova 定的，Alex 可随时改** | §10.3 |
 | 4 | 「一家 AI 断了，换一家接着做」的停顿、报错分类、按钮展示、原生聊天同对话换与终端新开、不自动换与权限不放宽规则 | **Nova 定的默认做法，Alex 可随时改** | §6.2、§8 |
-| 5 | 子会话被 `autoReleaseAt` 自动关闭后，三家返工续接（重开 vs 新开）的最终写法 | **待 `M1-02c` 第 8 项实测后定案** | §2.2 第 8 步 |
+| 5 | 子会话被 `autoReleaseAt` 自动关闭后，**原生聊天方式**（及 DeepSeek/Windows）返工续接的最终写法（终端方式下 Claude/Codex 已在 Linux 测通接回原对话） | **待 `M1-02c` 剩余第 8 项测完后定案** | §2.2 第 8 步、§10.1 |
 | 6 | 分屏单数排版（3 格左主右二；5+ 格默认上限 4 格 + 超出走标签页与 320px 防挤碎提醒） | **建议，待定** | §3.2 |
