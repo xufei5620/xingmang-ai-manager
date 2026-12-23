@@ -28,6 +28,17 @@ function snapshot(patch: Partial<UpdateSnapshot> = {}): UpdateSnapshot {
 }
 
 describe('RequiredUpdateGate', () => {
+  it('shows a disabled check while refreshing and dismisses the gate for an outdated feed', () => {
+    const update = snapshot({ phase: 'downloaded', requiredVersion: '0.2.14' })
+    expect(renderToStaticMarkup(<RequiredUpdateGate update={update} windows actions={actions} />)).toBe('')
+    const html = renderToStaticMarkup(<RequiredUpdateGate update={{ ...update, checkingMinimumVersion: true }} windows actions={actions} />)
+    expect(html).toContain('请更新至 0.2.14 或更高版本')
+    expect(html).toContain('正在检查新版本')
+    expect(html).toContain('disabled')
+    expect(html).not.toContain('立即更新')
+    expect(html).not.toContain('将更新到 0.2.13')
+  })
+
   it('renders nothing when no update is required', () => {
     expect(renderToStaticMarkup(<RequiredUpdateGate update={snapshot({ requiredVersion: null })} windows actions={actions} />)).toBe('')
     expect(renderToStaticMarkup(<RequiredUpdateGate update={snapshot({ phase: 'not-available' })} windows actions={actions} />)).toBe('')

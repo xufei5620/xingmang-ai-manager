@@ -390,6 +390,14 @@ describe('confirming a quit that would interrupt work', () => {
 })
 
 describe('update ready to install on quit', () => {
+  it('does not offer a package below the active minimum, without blocking a rollback', () => {
+    const update = updateSnapshot({ currentVersion: '1.0.0', availableVersion: '1.0.2', requiredVersion: '1.0.3' })
+    expect(resolveInstallableUpdateOnQuit(update)).toBeNull()
+    expect(resolveInstallableUpdateOnQuit({ ...update, requiredVersion: '1.0.2' })?.version).toBe('1.0.2')
+    expect(resolveInstallableUpdateOnQuit({ ...update, requiredVersion: null })?.version).toBe('1.0.2')
+    expect(resolveInstallableUpdateOnQuit({ ...update, currentVersion: '1.0.3', requiredVersion: '1.0.4', rollback: true })?.rollback).toBe(true)
+  })
+
   it('offers the verified package waiting on disk', () => {
     expect(resolveInstallableUpdateOnQuit(updateSnapshot())).toEqual({ version: '0.2.9', rollback: false })
   })
