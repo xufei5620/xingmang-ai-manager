@@ -18,6 +18,7 @@ const MAX_FILE_BYTES = 64 * 1024
 const MAX_CACHED_ACCOUNTS = 16
 const FILE_LABEL = '托管工具密钥'
 const MAX_QUARANTINED_RECORDS = 3
+const STORAGE_UNAVAILABLE = '系统安全存储不可用，无法保存托管密钥'
 // 换掉的那几把记几条：连着换两次组、中间都没写进配置，也还认得出最早那把。
 const MAX_REPLACED_KEYS = 3
 
@@ -258,9 +259,16 @@ export function isPersistedManagedCliKeys(value: unknown, siteId: 'solov' | 'sol
 
 export function encodePersistedManagedCliKeys(
   data: PersistedManagedCliKeys,
-  storage: Pick<SafeStorageLike, 'encryptString'>,
+  storage: Pick<SafeStorageLike, 'encryptString' | 'decryptString'>,
 ): string {
-  return storage.encryptString(JSON.stringify(data)).toString('base64')
+  const plain = JSON.stringify(data)
+  try {
+    const bytes = storage.encryptString(plain)
+    if (bytes.length > 0 && storage.decryptString(bytes) === plain) return bytes.toString('base64')
+  } catch {
+    // 系统错误可能包含输入内容，不能直接返回。
+  }
+  throw new Error(STORAGE_UNAVAILABLE)
 }
 
 export function decodePersistedManagedCliKeys(
@@ -295,7 +303,9 @@ export class ManagedCliKeyCacheCorruptError extends Error {}
 
 export class ManagedCliKeyStore {
   private writeQueue: Promise<void> = Promise.resolve()
+  // 调用方捕获的是本实例的变更次数。首次读到磁盘版本只建立基线，不能使重启后的首次重试过期。
   private revision = 0
+  private knownDiskRevision?: number
   // Session-only: the record this store would have written, so switching
   // accounts within one run still reuses keys instead of signing new ones.
   private sessionRecord: PersistedManagedCliKeys | null = null
@@ -352,13 +362,19 @@ export class ManagedCliKeyStore {
     userId: number,
     keys: readonly StoredManagedCliKey[],
     expectedRevision?: number,
+    keepRecovered?: (entry: StoredManagedCliKey) => boolean,
   ): Promise<boolean> {
     return this.enqueue(async () => {
       this.assertEncryptionAvailable()
       const existing = await this.readForSave()
       if (expectedRevision !== undefined && expectedRevision !== this.revision) return false
       const previous = existing?.accounts.find((entry) => entry.userId === userId)
-      const account = persistedAccount(userId, keys, previous, readManagedSkillKeys(previous?.skillKeys))
+      // 只有初次读取失败的调用方才要求保留恢复出来的其他工具。正常保存仍是完整替换。
+      const recovered = previous && keepRecovered
+        ? this.accountKeys(previous).filter((entry) =>
+          !keys.some((key) => key.provider === entry.provider) && keepRecovered(entry))
+        : []
+      const account = persistedAccount(userId, [...keys, ...recovered], previous, readManagedSkillKeys(previous?.skillKeys))
       const accounts = [
         account,
         ...(existing?.accounts.filter((entry) => entry.userId !== userId) ?? []),
@@ -366,11 +382,12 @@ export class ManagedCliKeyStore {
       const record: PersistedManagedCliKeys = {
         version: CURRENT_VERSION,
         siteId: this.siteId,
-        revision: this.revision + 1,
+        revision: (this.knownDiskRevision ?? 0) + 1,
         accounts,
       }
       await this.writeRecord(record)
-      this.revision = record.revision ?? this.revision + 1
+      this.knownDiskRevision = record.revision
+      this.revision += 1
       return true
     })
   }
@@ -458,23 +475,25 @@ export class ManagedCliKeyStore {
       const updated: PersistedManagedCliKeys = {
         version: CURRENT_VERSION,
         siteId: this.siteId,
-        revision: this.revision + 1,
+        revision: (this.knownDiskRevision ?? 0) + 1,
         accounts: record.accounts.map((entry) => entry.userId === userId
           ? persistedAccount(userId, entry.keys.filter((key) => key.id !== keyId), entry, remainingSkillKeys)
           : entry),
       }
       await this.writeRecord(updated)
-      this.revision = updated.revision ?? this.revision + 1
+      this.knownDiskRevision = updated.revision
+      this.revision += 1
     })
   }
 
   private async readRecord(): Promise<PersistedManagedCliKeys | null> {
     if (this.persistence === 'session-only') return this.sessionRecord && structuredClone(this.sessionRecord)
     const content = await readSafeUtf8File(this.filePath, FILE_LABEL, MAX_FILE_BYTES)
-    if (content === null) return null
-    const record = decodePersistedManagedCliKeys(content, this.storage, this.siteId)
-    if (!record) throw new ManagedCliKeyCacheCorruptError('本地托管密钥配置已损坏或无法解密')
-    this.revision = Math.max(this.revision, record.revision ?? 0)
+    const record = content === null ? null : decodePersistedManagedCliKeys(content, this.storage, this.siteId)
+    if (content !== null && !record) throw new ManagedCliKeyCacheCorruptError('本地托管密钥配置已损坏或无法解密')
+    const diskRevision = record?.revision ?? 0
+    if (this.knownDiskRevision !== undefined && diskRevision !== this.knownDiskRevision) this.revision += 1
+    this.knownDiskRevision = diskRevision
     return record
   }
 
@@ -485,17 +504,19 @@ export class ManagedCliKeyStore {
       if (!(error instanceof ManagedCliKeyCacheCorruptError)) throw error
     }
     // A transient OS failure does not establish that the file is corrupt.
+    this.assertEncryptionAvailable()
     try {
       const probe = `xingmang-cli-key-probe:${randomUUID()}`
       if (this.storage.decryptString(this.storage.encryptString(probe)) !== probe) throw new Error()
     } catch {
-      throw new Error('系统安全存储不可用，无法保存托管密钥')
+      throw new Error(STORAGE_UNAVAILABLE)
     }
     // The original record may be readable again by the time the probe succeeds.
     try {
       return await this.readRecord()
     } catch (error) {
       if (!(error instanceof ManagedCliKeyCacheCorruptError)) throw error
+      this.assertEncryptionAvailable()
       await this.quarantineCorruptRecord()
       return null
     }
@@ -537,10 +558,13 @@ export class ManagedCliKeyStore {
 
   private assertEncryptionAvailable(): void {
     if (this.persistence === 'session-only') return
-    const backend = inspectSafeStorageBackend(this.storage)
-    if (backend === 'unavailable') {
-      throw new Error('系统安全存储不可用，无法保存托管密钥')
+    let backend: ReturnType<typeof inspectSafeStorageBackend>
+    try {
+      backend = inspectSafeStorageBackend(this.storage)
+    } catch {
+      throw new Error(STORAGE_UNAVAILABLE)
     }
+    if (backend === 'unavailable') throw new Error(STORAGE_UNAVAILABLE)
     if (backend === 'plaintext') throw new Error(safeStoragePlaintextMessage('托管密钥'))
   }
 
@@ -550,12 +574,11 @@ export class ManagedCliKeyStore {
       this.sessionRecord = structuredClone(record)
       return
     }
+    this.assertEncryptionAvailable()
+    const encoded = encodePersistedManagedCliKeys(record, this.storage)
+    this.assertEncryptionAvailable()
     ensureSafeDataDirectory(path.dirname(this.filePath), FILE_LABEL)
-    await writeAtomicSafeUtf8File(
-      this.filePath,
-      encodePersistedManagedCliKeys(record, this.storage),
-      FILE_LABEL,
-    )
+    await writeAtomicSafeUtf8File(this.filePath, encoded, FILE_LABEL)
   }
 
   private enqueue<T>(operation: () => Promise<T>): Promise<T> {

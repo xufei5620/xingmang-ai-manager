@@ -86,7 +86,12 @@ export function isServiceUnavailableError(error: unknown): boolean {
 
 export interface ManagedCliKeyStoreLike {
   read(userId: number): Promise<StoredManagedCliKey[]>
-  save(userId: number, keys: readonly StoredManagedCliKey[], expectedRevision?: number): Promise<void | boolean>
+  save(
+    userId: number,
+    keys: readonly StoredManagedCliKey[],
+    expectedRevision?: number,
+    keepRecovered?: (entry: StoredManagedCliKey) => boolean,
+  ): Promise<void | boolean>
   remove(userId: number, keyId: number): Promise<void>
   captureRevision?: () => number
   getSiteId?: () => string
@@ -439,6 +444,19 @@ function usableCachedKeys(
   return scopedCache ? [...cached] : cached.filter((entry) => entry.group === profiles[entry.provider].group)
 }
 
+// 初读失败时重读出的旧条目没参加过本轮判断。普通签发失败不等于旧分组作废，认出新组且旧组消失才拿掉。
+// 两站明确要求同一工具、同一组停用或停在额度上限时，不能再用旧缓存把它标成已连好。
+function keepRecoveredCliKey(
+  { provider, group }: StoredManagedCliKey,
+  listing: ManagedCliGroupListing | null,
+  failed: readonly ManagedCliKeyFailure[],
+): boolean {
+  if (!isActiveProviderId(provider)) return true
+  const message = failed.find((entry) => entry.provider === provider && entry.group === group)?.message
+  if (message === managedKeyStoppedMessage || message === sub2ApiManagedKeyStoppedMessage || message === managedKeyQuotaExhaustedMessage) return false
+  return !listing || listing.resolved[provider].source === 'fallback' || listing.names.includes(group)
+}
+
 async function resolveManagedCliKeys(
   accountService: ManagedKeyAccountService,
   capture: AccountSessionCapture,
@@ -460,19 +478,14 @@ async function resolveManagedCliKeys(
   const operation = withKeyCacheTurn(keyStore, capture, async (): Promise<ResolvedManagedCliKeys> => {
     assertSameAuthenticatedUser(accountService, capture)
     let cached: StoredManagedCliKey[] = []
+    let cacheReadFailed = false
     // 确认针对的是已经撤销的那把，即使旧缓存没清干净也不再拿它写配置。换好以后只存这一格。
     if (keyStore && !confirmedProvider) {
       try {
         cached = await keyStore.read(userId)
-      } catch (error) {
-        // A damaged ciphertext or unavailable OS keychain must not trap a new
-        // machine in onboarding. Keep the read API explicit for callers that
-        // need to distinguish corruption, but let provisioning rebuild the
-        // cache through save() (which quarantines a damaged record and
-        // surfaces a transient read failure as a storage warning instead).
-        // The save path below rebuilds the record after provisioning. A
-        // recoverable read failure is therefore not itself a user-facing
-        // storage failure.
+      } catch {
+        // 读不出也照常签。它和读到空缓存不同，保存时可能又读得出这次没签成、没打算签的那几把。
+        cacheReadFailed = true
       }
     }
     const cacheRevision = keyStore?.captureRevision?.()
@@ -616,9 +629,14 @@ async function resolveManagedCliKeys(
           const entry = keys.get(provider) ?? retained.get(provider)
           return entry ? [entry] : []
         })
-        const saved = cacheRevision === undefined
-          ? await keyStore.save(userId, cachedKeys)
-          : await keyStore.save(userId, cachedKeys, cacheRevision)
+        let saved: boolean | void
+        if (cacheReadFailed) {
+          saved = await keyStore.save(userId, cachedKeys, cacheRevision, (entry) => keepRecoveredCliKey(entry, listing, failed))
+        } else {
+          saved = cacheRevision === undefined
+            ? await keyStore.save(userId, cachedKeys)
+            : await keyStore.save(userId, cachedKeys, cacheRevision)
+        }
         assertSameAuthenticatedUser(accountService, capture)
         if (saved === false) storageWarning = '本地密钥缓存已被其他操作更新，本次保留新缓存'
       } catch (error) {

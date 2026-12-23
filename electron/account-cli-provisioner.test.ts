@@ -21,7 +21,7 @@ import {
   type ManagedCliKeyStoreLike,
 } from './account-cli-provisioner'
 import type { AccountGroupHints } from './managed-cli-groups'
-import { ManagedCliKeyStore, managedKeyDigest, type StoredManagedCliKey } from './managed-cli-key-store'
+import { ManagedCliKeyStore, encodePersistedManagedCliKeys, managedKeyDigest, type StoredManagedCliKey } from './managed-cli-key-store'
 import type { SafeStorageLike } from './account-session-store'
 import { managedKeyQuotaExhaustedMessage, managedKeyStoppedMessage, sub2ApiManagedKeyStoppedMessage } from './account-key-quota'
 import { NewApiNetworkError, type NewApiAccountKey } from './new-api-client'
@@ -1568,6 +1568,110 @@ describe('dynamic groups with the encrypted managed key store', () => {
 
   afterEach(() => {
     for (const directory of directories.splice(0)) fs.rmSync(directory, { recursive: true, force: true })
+  })
+
+  describe('partial sync after a temporary cache read failure', () => {
+    function partialSyncService() {
+      const issueKey = vi.fn(async (input: { group?: string } = {}) => {
+        const entry = keyForGroup(input.group ?? '')
+        if (entry.provider === 'grok') throw new Error('Grok 暂不可用')
+        return entry
+      })
+      return {
+        ...siteAwareAccountService(issueKey, () => 'solov'),
+        listUsableGroups: async () => activeProviderIds.map((provider) => ({
+          name: managedCliKeyProfiles[provider].group, description: '', ratio: 1,
+        })),
+      }
+    }
+
+    function failNextRead(cipher: SafeStorageLike) {
+      vi.spyOn(cipher, 'decryptString').mockImplementationOnce(() => { throw new Error('temporary read failure') })
+    }
+
+    it.each(['same store', 'record without revision'])('keeps failed and retired entries, replacing only successes (%s)', async (mode) => {
+      const filePath = storePath()
+      const cipher = storage()
+      const store = new ManagedCliKeyStore(filePath, cipher)
+      const old = providerIds.map((provider) => siteManagedKey('solov', provider))
+      if (mode === 'same store') {
+        await store.save(73, old)
+      } else {
+        fs.writeFileSync(filePath, encodePersistedManagedCliKeys({
+          version: 2, siteId: 'solov', accounts: [{ userId: 73, updatedAt: new Date().toISOString(), keys: old }],
+        }, cipher))
+      }
+      failNextRead(cipher)
+
+      const summary = await syncManagedCliKeySummary(partialSyncService(), store)
+
+      expect(summary.storageWarning).toBeUndefined()
+      expect(summary.ready.map((entry) => entry.provider)).toEqual(['claude', 'codex'])
+      expect(summary.failed.map((entry) => entry.provider)).toEqual(['grok'])
+      const saved = await new ManagedCliKeyStore(filePath, storage()).read(73)
+      expect(saved.map((entry) => entry.provider)).toEqual(providerIds)
+      for (const entry of old) {
+        const current = saved.find((item) => item.provider === entry.provider)
+        if (entry.provider === 'grok' || entry.provider === 'gemini') expect(current).toEqual(entry)
+        else expect(current).toEqual({ ...managedKey(entry.provider), replacedKeyDigests: [managedKeyDigest(entry.key)] })
+      }
+    })
+
+    it.each(['replaced', 'fallback', 'offline'])('drops a failed tool only if its old group was replaced (%s)', async (mapping) => {
+      const filePath = storePath()
+      const cipher = storage()
+      const store = new ManagedCliKeyStore(filePath, cipher)
+      await store.save(73, [{ ...managedKey('grok'), group: 'Grok-Old' }, managedKey('gemini')])
+      failNextRead(cipher)
+      const service = partialSyncService()
+      if (mapping === 'fallback') service.listUsableGroups = async () => []
+      if (mapping === 'offline') service.listUsableGroups = async () => { throw new Error('offline') }
+
+      const summary = await syncManagedCliKeySummary(service, store)
+
+      expect(summary.storageWarning).toBeUndefined()
+      expect(summary.failed.map((entry) => entry.provider)).toEqual(['grok'])
+      const saved = await new ManagedCliKeyStore(filePath, storage()).read(73)
+      expect(saved.map((entry) => entry.provider)).toEqual(mapping === 'replaced' ? ['claude', 'codex', 'gemini'] : providerIds)
+    })
+
+    it.each(['solov', 'solov-api'] as const)('does not recover stopped or exhausted keys for the same group on %s', async (site) => {
+      const filePath = storePath()
+      const cipher = storage()
+      const store = new ManagedCliKeyStore(filePath, cipher, site)
+      await store.save(73, providerIds.map((provider) => siteManagedKey(site, provider)))
+      failNextRead(cipher)
+      const issueKey = vi.fn(async (input: { group?: string } = {}) => {
+        if (input.group === profilesBySite[site].claude.group) {
+          throw new Error(site === 'solov' ? managedKeyStoppedMessage : sub2ApiManagedKeyStoppedMessage)
+        }
+        if (input.group === profilesBySite[site].codex.group) throw new Error(managedKeyQuotaExhaustedMessage)
+        return siteManagedKey(site, 'grok')
+      })
+
+      const summary = await syncManagedCliKeySummary(siteAwareAccountService(issueKey, () => site), store)
+
+      expect(summary.storageWarning).toBeUndefined()
+      expect(summary.failed.map((entry) => entry.provider)).toEqual(['claude', 'codex'])
+      const saved = await new ManagedCliKeyStore(filePath, storage(), site).read(73)
+      expect(saved.map((entry) => entry.provider)).toEqual(['grok', 'gemini'])
+    })
+
+    it.each([false, true])('keeps entries separate for a new account (read failure: %s)', async (failRead) => {
+      const filePath = storePath()
+      const cipher = storage()
+      const store = new ManagedCliKeyStore(filePath, cipher)
+      const other = providerIds.map((provider) => siteManagedKey('solov', provider))
+      await store.save(42, other)
+      if (failRead) failNextRead(cipher)
+
+      const summary = await syncManagedCliKeySummary(partialSyncService(), store)
+
+      expect(summary.storageWarning).toBeUndefined()
+      const reopened = new ManagedCliKeyStore(filePath, storage())
+      expect(await reopened.read(42)).toEqual(other)
+      expect(await reopened.read(73)).toEqual([managedKey('claude'), managedKey('codex')])
+    })
   })
 
   it('keeps a key moved into a subscription group across a restart', async () => {

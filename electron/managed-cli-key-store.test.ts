@@ -289,6 +289,80 @@ describe('ManagedCliKeyStore', () => {
     expect(fs.readdirSync(path.dirname(filePath)).some((name) => name.includes('.corrupt-'))).toBe(false)
   })
 
+  it('accepts only the first queued save after a failed initial read on restart', async () => {
+    const filePath = temporaryFilePath()
+    const first = managedKey('codex')
+    const second = managedKey('claude')
+    await new ManagedCliKeyStore(filePath, fakeSafeStorage()).save(1, [first])
+
+    const storage = fakeSafeStorage()
+    const restarted = new ManagedCliKeyStore(filePath, storage)
+    const decrypt = storage.decryptString
+    storage.decryptString = () => { throw new Error('temporary decryption failure') }
+    await expect(restarted.read(2)).rejects.toThrow()
+    const revision = restarted.captureRevision()
+    storage.decryptString = decrypt
+
+    const saves = await Promise.all([
+      restarted.save(2, [second], revision),
+      restarted.save(2, [managedKey('grok')], revision),
+    ])
+    expect(saves).toEqual([true, false])
+    const recovered = new ManagedCliKeyStore(filePath, fakeSafeStorage())
+    await expect(recovered.read(1)).resolves.toEqual([first])
+    await expect(recovered.read(2)).resolves.toEqual([second])
+  })
+
+  it('rejects a stale save after another instance changes a previously read cache', async () => {
+    const filePath = temporaryFilePath()
+    const writer = new ManagedCliKeyStore(filePath, fakeSafeStorage())
+    await writer.save(1, [managedKey('codex')])
+    const reader = new ManagedCliKeyStore(filePath, fakeSafeStorage())
+    await reader.read(2)
+    const revision = reader.captureRevision()
+    await writer.save(2, [managedKey('claude')])
+
+    await expect(reader.save(2, [managedKey('grok')], revision)).resolves.toBe(false)
+    await expect(writer.read(2)).resolves.toEqual([managedKey('claude')])
+  })
+
+  describe.each(['missing', 'readable'])('with a %s cache', (state) => {
+    it.each([
+      { fault: 'encryption throws', encrypt: () => { throw new Error(managedKey('claude').key) } },
+      { fault: 'encryption returns no bytes', encrypt: () => Buffer.alloc(0) },
+      { fault: 'the ciphertext cannot be decrypted', encrypt: () => Buffer.from('unreadable') },
+      { fault: 'the ciphertext decodes to a different record', encrypt: () => fakeSafeStorage().encryptString(JSON.stringify(persistedRecord(3))) },
+      { fault: 'storage becomes unavailable before writing', encrypt: undefined },
+      { fault: 'storage status throws', encrypt: undefined },
+      { fault: 'storage becomes unavailable during encryption', encrypt: undefined },
+    ])('leaves the cache untouched and reports a fixed error when $fault', async ({ encrypt, fault }) => {
+      const filePath = temporaryFilePath()
+      const storage = fakeSafeStorage()
+      const store = new ManagedCliKeyStore(filePath, storage)
+      if (state === 'readable') await store.save(1, [managedKey('codex')])
+      const before = state === 'readable' ? fs.readFileSync(filePath) : null
+      if (encrypt) {
+        storage.encryptString = encrypt
+      } else if (fault === 'storage status throws') {
+        storage.isEncryptionAvailable = () => { throw new Error(managedKey('claude').key) }
+      } else if (fault === 'storage becomes unavailable during encryption') {
+        const encryptString = storage.encryptString
+        storage.encryptString = (plain) => {
+          storage.isEncryptionAvailable = () => false
+          return encryptString(plain)
+        }
+      } else {
+        let checks = 0
+        storage.isEncryptionAvailable = () => ++checks === 1
+      }
+
+      await expect(store.save(2, [managedKey('claude')])).rejects.toThrow(/^系统安全存储不可用，无法保存托管密钥$/)
+      const directory = path.dirname(filePath)
+      expect(fs.existsSync(directory) ? fs.readdirSync(directory) : []).toEqual(before ? [path.basename(filePath)] : [])
+      if (before) expect(fs.readFileSync(filePath)).toEqual(before)
+    })
+  })
+
   it('rethrows a non-decrypt read failure instead of discarding every cached account', async () => {
     const filePath = temporaryFilePath()
     fs.mkdirSync(path.dirname(filePath), { recursive: true })
