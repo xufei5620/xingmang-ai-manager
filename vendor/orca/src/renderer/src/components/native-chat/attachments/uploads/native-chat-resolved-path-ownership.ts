@@ -6,7 +6,38 @@ import type {
   NativeChatStructuredAttachmentSession
 } from './native-chat-attachment-owner'
 
-export type NativeChatAttachmentFocusOptions = { focus?: boolean }
+export type NativeChatAttachmentFocusOptions = {
+  focus?: boolean
+  preserveNotice?: () => boolean
+}
+
+export function withPreserveNotice(
+  options: NativeChatAttachmentFocusOptions | undefined,
+  preserveNotice: (() => boolean) | undefined
+): NativeChatAttachmentFocusOptions | undefined {
+  if (!preserveNotice) {
+    return options
+  }
+  const prev = options?.preserveNotice
+  return { ...options, preserveNotice: () => Boolean(prev?.() || preserveNotice()) }
+}
+
+export function stripPreserveNotice(
+  options: NativeChatAttachmentFocusOptions | undefined
+): NativeChatAttachmentFocusOptions | undefined {
+  if (!options?.preserveNotice) {
+    return options
+  }
+  const { preserveNotice: _, ...rest } = options
+  return Object.keys(rest).length > 0 ? rest : undefined
+}
+
+export function addAbandonListener(listeners: Set<() => void>, listener: () => void): () => void {
+  listeners.add(listener)
+  return () => {
+    listeners.delete(listener)
+  }
+}
 
 export type NativeChatResolvedPathOperation = {
   apply: (

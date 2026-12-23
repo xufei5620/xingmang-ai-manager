@@ -175,9 +175,10 @@ export function useNativeChatResolvedPathAttachments({
           }
         }
         if (!intoScope) {
+          const keepNotice = preserveNotice || current.some((b) => b.paths.some((p) => p.preserveNotice?.()))
           if (ownedBlocked || clientLocalBlocked) {
             noteAttachmentTargetBlocked()
-          } else if (attached && !preserveNotice) {
+          } else if (attached && !keepNotice) {
             setNotice(null)
           }
           if (attached && focus && !current.some((batch) => batch.operation)) {

@@ -4,15 +4,19 @@ import { extractIpcErrorMessage } from '@/runtime/errors/ipc-error'
 import { describeDropSkipReason } from '@/lib/files/drop/drop-skip-reason-copy'
 import { isAgentInlineImagePath } from '../../../../../../shared/native-chat/input/composer/agent-inline-image-types'
 import type { NativeChatAttachmentFocusOptions } from '../uploads/native-chat-resolved-path-ownership'
+import { stripPreserveNotice, withPreserveNotice } from '../uploads/native-chat-resolved-path-ownership'
+import { createNonSecureContextUuid } from '../../../../../../shared/identifiers/non-secure-context-uuid'
 import {
   nativeChatAttachFailedNotice,
   nativeChatAttachmentOwnerChangedNotice,
   nativeChatWorktreeNotReadyNotice
 } from './native-chat-attachment-notices'
 import {
+  abortNativeChatSessionAttachmentUpload,
   prepareNativeChatSessionAttachmentUpload,
   uploadNativeChatSessionAttachmentPaths
 } from '../uploads/native-chat-session-attachment-upload'
+import { subscribeToNativeChatComposerDraft } from '../../drafts/native-chat-composer-draft-store'
 import {
   resolveNativeChatAgentStagingTarget,
   type NativeChatAttachmentStagingOwner,
@@ -88,13 +92,15 @@ function pushQueuedOutcome(
 export function attachNativeChatSessionAttachmentPaths(args: {
   pending: NativeChatReservedAttachment[]
   owner: NativeChatRuntimeSessionAttachmentOwner
+  draftScopeKey?: string
   chips: NativeChatPendingAttachmentChips
   options?: NativeChatAttachmentFocusOptions
   isAbandoned: () => boolean
   ownerStillCurrent: () => boolean
+  onAbandon?: (listener: () => void) => () => void
   setNotice: (notice: string | null) => void
 }): Promise<void> {
-  const { owner, ...rest } = args
+  const { owner, draftScopeKey, onAbandon, ...rest } = args
   return attachNativeChatUploadedPaths({
     ...rest,
     upload: async (paths) => {
@@ -111,7 +117,29 @@ export function attachNativeChatSessionAttachmentPaths(args: {
       if (!rest.ownerStillCurrent()) {
         return { ok: false, notice: nativeChatAttachmentOwnerChangedNotice() }
       }
-      return { ok: true, ...(await uploadNativeChatSessionAttachmentPaths(paths, prepared.target)) }
+      if (!draftScopeKey && !onAbandon) {
+        return { ok: true, ...(await uploadNativeChatSessionAttachmentPaths(paths, prepared.target)) }
+      }
+      const requestId = createNonSecureContextUuid()
+      let aborted = false
+      const abortUpload = (): void => {
+        if (!aborted && rest.isAbandoned()) {
+          aborted = true
+          abortNativeChatSessionAttachmentUpload(requestId)
+        }
+      }
+      const unsubScope = draftScopeKey
+        ? subscribeToNativeChatComposerDraft(draftScopeKey, abortUpload)
+        : undefined
+      const unsubAbandon = onAbandon?.(abortUpload)
+      try {
+        const uploadPromise = uploadNativeChatSessionAttachmentPaths(paths, prepared.target, requestId)
+        abortUpload()
+        return { ok: true, ...(await uploadPromise) }
+      } finally {
+        unsubScope?.()
+        unsubAbandon?.()
+      }
     }
   })
 }
@@ -232,6 +260,7 @@ async function attachNativeChatUploadedPaths(args: {
     return
   }
   const notAttached: { name: string; reason: string }[] = []
+  const images: { chipId: string; path: string }[] = []
   const references: { id: string; path: string }[] = []
   for (const [index, { path, chipId }] of pending.entries()) {
     const outcome = outcomesByIndex.get(index) ?? fallbackByPath.get(path)?.shift()
@@ -242,14 +271,21 @@ async function attachNativeChatUploadedPaths(args: {
       continue
     }
     if (isAgentInlineImagePath(outcome.path)) {
-      args.chips.resolve(chipId, outcome.path, null, args.options)
+      images.push({ chipId, path: outcome.path })
       continue
     }
     references.push({ id: chipId, path: outcome.path })
   }
+  const batchOptions =
+    notAttached.length > 0 || args.options?.preserveNotice?.()
+      ? withPreserveNotice(args.options, () => notAttached.length > 0)
+      : stripPreserveNotice(args.options)
+  for (const image of images) {
+    args.chips.resolve(image.chipId, image.path, null, batchOptions)
+  }
   // Insertions clear notices, so report failures afterward.
   if (references.length > 0) {
-    args.chips.attachReferences(references, args.options)
+    args.chips.attachReferences(references, batchOptions)
   }
   if (notAttached.length > 0) {
     const [first] = notAttached

@@ -1,9 +1,12 @@
+import { EventEmitter } from 'node:events'
 import { randomBytes } from 'node:crypto'
 import { mkdtemp, readFile, readdir, rm, truncate, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import type { IpcMainInvokeEvent } from 'electron'
 import { afterEach, expect, it, vi } from 'vitest'
 import { AGENT_SESSION_ATTACHMENT_MAX_BYTES } from '../../../shared/agent-session/agent-session-attachments'
+import { createSenderScopedRequestCancellations } from '../renderer-requests/sender-scoped-request-cancellation'
 import { setMainUiLanguage, translateMain } from '../../i18n/main-i18n'
 import { AgentSessionAttachmentStore } from '../../native-chat/agent-session-attachments/agent-session-attachment-store'
 import { receiveAttachmentUploadStream } from '../../native-chat/agent-session-attachments/agent-session-attachment-upload-stream-receiver'
@@ -237,4 +240,54 @@ it('localizes streamed attachment upload and over-limit errors via main UI langu
   expect(overLimitEn.failed[0]?.reason).toBe(
     "'large.bin' is 50.1 MB, over the 50 MB chat attachment limit"
   )
+})
+
+it('2562-5 cancels queued 4th+ file in real concurrency-3 upload on sender request abort while keeping sibling request intact', async () => {
+  const { path, target } = await connectStore()
+  const batchA = await Promise.all([1, 2, 3, 4].map(async (i) => { const f = join(path, `a-${i}.png`); await writeFile(f, `a-${i}`); return f }))
+  const batchB = await Promise.all([1, 2, 3, 4].map(async (i) => { const f = join(path, `b-${i}.png`); await writeFile(f, `b-${i}`); return f }))
+  const startedA: string[] = []
+  const startedB: string[] = []
+  const gates = new Map<string, () => void>()
+  const baseCall = transport.call.getMockImplementation()!
+  transport.call.mockImplementation(async (uPath, id, method, params, timeoutMs, rev, extra, opts) => {
+    if (method === 'agentSessionAttachment.uploadStart') {
+      const name = String((params as { name?: string }).name ?? '')
+      if (name.startsWith('a-')) {
+        startedA.push(name)
+      } else if (name.startsWith('b-')) {
+        startedB.push(name)
+      }
+      if (/^[ab]-[123]\.png$/.test(name)) {
+        await new Promise<void>((resolve) => gates.set(name, resolve))
+      }
+    }
+    return baseCall(uPath, id, method, params, timeoutMs, rev, extra, opts)
+  })
+  const sender = Object.assign(new EventEmitter(), { id: 77, isDestroyed: () => false })
+  const event = { sender } as unknown as IpcMainInvokeEvent
+  const cancellations = createSenderScopedRequestCancellations()
+  const ctrlA = cancellations.begin(event, 'req-a')!
+  const ctrlB = cancellations.begin(event, 'req-b')!
+  const pA = uploadExternalPathsToAgentSessionAttachments({ ...target, signal: ctrlA.signal }, batchA)
+    .finally(() => cancellations.finish(event, 'req-a', ctrlA))
+  const pB = uploadExternalPathsToAgentSessionAttachments({ ...target, signal: ctrlB.signal }, batchB)
+    .finally(() => cancellations.finish(event, 'req-b', ctrlB))
+
+  await vi.waitFor(() => {
+    expect(startedA).toHaveLength(3)
+    expect(startedB).toHaveLength(3)
+  })
+  cancellations.cancel(event, 'req-a')
+  for (const name of ['a-1.png', 'a-2.png', 'a-3.png', 'b-1.png', 'b-2.png', 'b-3.png']) {
+    gates.get(name)?.()
+  }
+
+  await expect(pA).rejects.toThrow()
+  const resB = await pB
+  expect(startedA.some((n) => n.startsWith('a-4'))).toBe(false)
+  expect(startedA).toHaveLength(3)
+  expect(startedB).toHaveLength(4)
+  expect(resB.uploaded).toHaveLength(4)
+  expect(resB.failed).toEqual([])
 })

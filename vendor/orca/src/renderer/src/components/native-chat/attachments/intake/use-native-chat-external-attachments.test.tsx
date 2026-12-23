@@ -1,12 +1,14 @@
 // @vitest-environment happy-dom
-import { cleanup, renderHook } from '@testing-library/react'
+import { cleanup, renderHook, act } from '@testing-library/react'
+import { useRef } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 const toastError = vi.hoisted(() => vi.fn())
 vi.mock('sonner', () => ({ toast: { error: toastError } }))
 const uploadMocks = vi.hoisted(() => ({
   prepare: vi.fn(),
-  upload: vi.fn()
+  upload: vi.fn(),
+  abort: vi.fn()
 }))
 const conversionMocks = vi.hoisted(() => ({
   readRuntimeFileBytes: vi.fn(),
@@ -16,7 +18,7 @@ const conversionMocks = vi.hoisted(() => ({
 vi.mock('../uploads/native-chat-session-attachment-upload', () => ({
   prepareNativeChatSessionAttachmentUpload: uploadMocks.prepare,
   uploadNativeChatSessionAttachmentPaths: uploadMocks.upload,
-  abortNativeChatSessionAttachmentUpload: vi.fn()
+  abortNativeChatSessionAttachmentUpload: uploadMocks.abort
 }))
 vi.mock('@/runtime/files/reads/runtime-paged-file-read', () => ({
   readRuntimeFileBytes: conversionMocks.readRuntimeFileBytes
@@ -45,11 +47,15 @@ import {
   releaseNativeChatStagedFiles
 } from '../../drafts/native-chat-draft-attachment-staging'
 import { replaceRuntimeEnvironmentRevisions } from '../../../../runtime/rpc/environment-revisions/runtime-environment-revision'
+import { AGENT_SESSION_ATTACHMENT_UPLOAD_FILE_CONCURRENCY } from '../../../../../../shared/agent-session/agent-session-attachment-upload-pipeline'
+import { mapWithConcurrencyUntilFailure } from '../../../../../../shared/concurrency/map-with-concurrency'
 import {
   handleAgentImageConvertMessage,
   type AgentImageConvertResponse
 } from './conversion/agent-image-convert.worker'
+import type { NativeChatComposerInput } from '../../composer/editor/native-chat-composer-input'
 import { useNativeChatExternalAttachments } from './use-native-chat-external-attachments'
+import { useNativeChatResolvedPathAttachments } from './use-native-chat-resolved-path-attachments'
 import type { NativeChatPendingAttachmentChips } from './native-chat-session-attachment-drop'
 
 function heicBox(type: string, payload: number[]): number[] {
@@ -358,7 +364,8 @@ describe('useNativeChatExternalAttachments', () => {
       expect(uploadMocks.upload).toHaveBeenCalledTimes(1)
       expect(uploadMocks.upload).toHaveBeenCalledWith(
         ['/tmp/ordinary.png', '/tmp/converted/photo.jpg'],
-        expect.any(Object)
+        expect.any(Object),
+        expect.any(String)
       )
       expect(conversionMocks.discardConvertedImages).toHaveBeenCalledTimes(1)
       expect(control.dropped).toHaveLength(0)
@@ -429,7 +436,7 @@ describe('useNativeChatExternalAttachments', () => {
         )
         await result.current.captureExternalDrop()(['/tmp/bad.png', '/tmp/unsupported.heif'])
         expect(uploadMocks.upload).toHaveBeenCalledTimes(1)
-        expect(uploadMocks.upload).toHaveBeenCalledWith(['/tmp/bad.png'], expect.any(Object))
+        expect(uploadMocks.upload).toHaveBeenCalledWith(['/tmp/bad.png'], expect.any(Object), expect.any(String))
         const last = notices.at(-1) ?? ''
         expect(last).toContain('bad.png')
         expect(last).toContain('Upload rejected')
@@ -440,4 +447,257 @@ describe('useNativeChatExternalAttachments', () => {
       }
     }
   )
+
+  it('2562-5 aborts queued 4th+ file upload when edit draft closes with window open while sparing sibling draft', async () => {
+    stubCanvasAndWorker(false)
+    conversionMocks.readRuntimeFileBytes.mockResolvedValue({ kind: 'ok', bytes: new Uint8Array(buildTinyHeicBytes('heic')) })
+    conversionMocks.discardConvertedImages.mockResolvedValue(undefined)
+    conversionMocks.saveConvertedImage.mockResolvedValue('/tmp/converted/good.HEIC.jpg')
+    const prevApi: unknown = Reflect.get(window, 'api')
+    Reflect.set(window, 'api', { fs: { saveConvertedImage: conversionMocks.saveConvertedImage, discardConvertedImages: conversionMocks.discardConvertedImages } })
+    replaceRuntimeEnvironmentRevisions([{ id: 'env-1', createdAt: 1, pairingRevision: 1 }])
+
+    const controllers = new Map<string, AbortController>()
+    const gates = new Map<string, () => void>()
+    const startedByReq = new Map<string, string[]>()
+    uploadMocks.prepare.mockResolvedValue({
+      ok: true,
+      target: { environmentId: 'env-1', sessionId: 'sess-1', expectedEnvironmentPairingRevision: 1, expectedEnvironmentRuntimeId: 'rt-1' }
+    })
+    uploadMocks.abort.mockImplementation((id: string) => controllers.get(id)?.abort())
+    uploadMocks.upload.mockImplementation(async (paths: string[], _target: unknown, requestId?: string) => {
+      const id = requestId ?? 'missing'
+      const ctrl = new AbortController()
+      controllers.set(id, ctrl)
+      const started: string[] = []
+      startedByReq.set(id, started)
+      const uploaded: { sourcePath: string; path: string; sourceIndex: number }[] = []
+      await mapWithConcurrencyUntilFailure(paths, AGENT_SESSION_ATTACHMENT_UPLOAD_FILE_CONCURRENCY, async (sourcePath, sourceIndex) => {
+        ctrl.signal.throwIfAborted()
+        started.push(sourcePath)
+        await new Promise<void>((resolve) => { gates.set(`${id}:${sourcePath}`, resolve) })
+        uploaded.push({ sourcePath, path: sourcePath.replace('/tmp/', '/remote/'), sourceIndex })
+      })
+      return { uploaded, skipped: [], failed: [] }
+    })
+
+    const runScenario = async (pathsA: string[], siblingB: boolean) => {
+      controllers.clear()
+      gates.clear()
+      startedByReq.clear()
+      uploadMocks.abort.mockClear()
+      conversionMocks.discardConvertedImages.mockClear()
+      const scopeA = 'queued-edit:open-win-a'
+      const scopeB = 'queued-edit:open-win-b'
+      openNativeChatEditDraft(scopeA, { text: '', images: [] })
+      if (siblingB) {
+        openNativeChatEditDraft(scopeB, { text: '', images: [] })
+      }
+      const makeTracker = (sessId: string, scope: string) => {
+        let seq = 0
+        const dropped: string[] = []
+        const resolved: string[] = []
+        const notices: (string | null)[] = []
+        const localChips: NativeChatPendingAttachmentChips = {
+          begin: vi.fn(() => `c-${++seq}`),
+          resolve: vi.fn((_id, p) => {
+            resolved.push(p)
+            return true
+          }),
+          drop: vi.fn((id) => {
+            dropped.push(id)
+            return true
+          }),
+          attachReferences: vi.fn(() => true)
+        }
+        const hook = renderHook(() => useNativeChatExternalAttachments({
+          terminalTabId: `tab-${scope}`, draftScopeKey: scope, structuredWorktreeId: 'repo-1::/wt',
+          structuredSession: { sessionId: sessId, runtimeEnvironmentId: 'env-1' }, disabled: false,
+          attachResolvedPaths: vi.fn(), pendingChips: localChips, setNotice: (n) => notices.push(n)
+        }))
+        return { dropped, resolved, notices, hook }
+      }
+      const a = makeTracker('sess-a', scopeA)
+      const b = siblingB ? makeTracker('sess-b', scopeB) : null
+      const pA = a.hook.result.current.captureExternalDrop()(pathsA)
+      const bPaths = ['/tmp/b1.png', '/tmp/b2.png', '/tmp/b3.png', '/tmp/b4.png']
+      const pB = b ? b.hook.result.current.captureExternalDrop()(bPaths) : Promise.resolve()
+
+      await vi.waitFor(() => {
+        expect(uploadMocks.upload).toHaveBeenCalledTimes(siblingB ? 2 : 1)
+        for (const p of pathsA.slice(0, 3)) {
+          expect(gates.has(`${uploadMocks.upload.mock.calls[0]?.[2]}:${p}`)).toBe(true)
+        }
+        if (b) {
+          for (const p of bPaths.slice(0, 3)) {
+            expect(gates.has(`${uploadMocks.upload.mock.calls[1]?.[2]}:${p}`)).toBe(true)
+          }
+        }
+      })
+      const reqA = uploadMocks.upload.mock.calls[0]?.[2] as string
+      const reqB = b ? (uploadMocks.upload.mock.calls[1]?.[2] as string) : ''
+
+      closeNativeChatEditDraft(scopeA)
+      await vi.waitFor(() => expect(uploadMocks.abort).toHaveBeenCalledWith(reqA))
+      for (const p of pathsA.slice(0, 3)) {
+        gates.get(`${reqA}:${p}`)?.()
+      }
+      if (b) {
+        for (const p of bPaths.slice(0, 3)) {
+          gates.get(`${reqB}:${p}`)?.()
+        }
+        await vi.waitFor(() => expect(gates.has(`${reqB}:/tmp/b4.png`)).toBe(true))
+        gates.get(`${reqB}:/tmp/b4.png`)?.()
+      }
+      await Promise.all([pA, pB])
+      return { reqA, reqB, startedA: startedByReq.get(reqA) ?? [], startedB: b ? startedByReq.get(reqB) ?? [] : [], a, b }
+    }
+
+    try {
+      const heicRun = await runScenario(['/tmp/1.png', '/tmp/2.png', '/tmp/3.png', '/tmp/good.heic'], false)
+      expect(heicRun.startedA).toEqual(['/tmp/1.png', '/tmp/2.png', '/tmp/3.png'])
+      expect(heicRun.a.dropped).toEqual(['c-1', 'c-2', 'c-3', 'c-4'])
+      expect(heicRun.a.resolved).toHaveLength(0)
+      expect(heicRun.a.notices).toHaveLength(0)
+      expect(conversionMocks.discardConvertedImages).toHaveBeenCalledTimes(1)
+      expect(conversionMocks.discardConvertedImages).toHaveBeenCalledWith(['/tmp/converted/good.HEIC.jpg'])
+
+      uploadMocks.upload.mockClear()
+      const dualRun = await runScenario(['/tmp/p1.png', '/tmp/p2.png', '/tmp/p3.png', '/tmp/p4.png'], true)
+      expect(dualRun.startedA).toEqual(['/tmp/p1.png', '/tmp/p2.png', '/tmp/p3.png'])
+      expect(dualRun.a.dropped).toEqual(['c-1', 'c-2', 'c-3', 'c-4'])
+      expect(uploadMocks.abort).toHaveBeenCalledTimes(1)
+      expect(uploadMocks.abort).not.toHaveBeenCalledWith(dualRun.reqB)
+      expect(dualRun.startedB).toEqual(['/tmp/b1.png', '/tmp/b2.png', '/tmp/b3.png', '/tmp/b4.png'])
+      expect(dualRun.b?.resolved).toEqual(['/remote/b1.png', '/remote/b2.png', '/remote/b3.png', '/remote/b4.png'])
+      closeNativeChatEditDraft('queued-edit:open-win-b')
+    } finally {
+      Reflect.set(window, 'api', prevApi)
+    }
+  })
+
+  it('2562-4 preserves HEIC + upload errors across Bot comment orderings, IME flush, and clears on pure success', async () => {
+    stubCanvasAndWorker(true)
+    conversionMocks.readRuntimeFileBytes.mockResolvedValue({ kind: 'ok', bytes: new Uint8Array(buildTinyHeicBytes('mif1')) })
+    conversionMocks.discardConvertedImages.mockResolvedValue(undefined)
+    const statResolvers = new Map<string, () => void>()
+    const prevApi: unknown = Reflect.get(window, 'api')
+    Reflect.set(window, 'api', {
+      fs: {
+        stat: vi.fn(({ filePath }: { filePath: string }) => new Promise((r) => { statResolvers.set(filePath, () => r({ isDirectory: false })) })),
+        saveConvertedImage: conversionMocks.saveConvertedImage,
+        discardConvertedImages: conversionMocks.discardConvertedImages
+      }
+    })
+    replaceRuntimeEnvironmentRevisions([{ id: 'env-1', createdAt: 1, pairingRevision: 1 }])
+    uploadMocks.prepare.mockResolvedValue({
+      ok: true,
+      target: { environmentId: 'env-1', sessionId: 'bot-item:1', expectedEnvironmentPairingRevision: 1, expectedEnvironmentRuntimeId: 'rt-1' }
+    })
+
+    const runBotBatch = async (scope: string, mode: 'pdf-first' | 'png-first' | 'ime') => {
+      statResolvers.clear()
+      let uploadResolve: (() => void) | undefined
+      uploadMocks.upload.mockImplementationOnce(async (paths: string[]) => {
+        await new Promise<void>((r) => { uploadResolve = r })
+        return { uploaded: paths.filter((p) => p.endsWith('clean.txt')).map((p) => ({ sourcePath: p, path: p })), skipped: [], failed: paths.filter((p) => p.endsWith('.pdf')).map((sourcePath) => ({ sourcePath, reason: 'Upload rejected' })) }
+      })
+      const notices: (string | null)[] = [], attached: string[] = [], dropped: string[] = []
+      const pendingSet = new Set<string>()
+      let chipSeq = 0, composing = mode === 'ime'
+      const localChips: NativeChatPendingAttachmentChips = {
+        begin: vi.fn(() => {
+          const id = `chip-${++chipSeq}`
+          pendingSet.add(id)
+          return id
+        }),
+        resolve: vi.fn((id, p, _c, opts) => {
+          pendingSet.delete(id)
+          opts?.insertReferences?.([p])
+          attached.push(p)
+          return true
+        }),
+        drop: vi.fn((id) => {
+          if (!pendingSet.delete(id)) {
+            return false
+          }
+          dropped.push(id)
+          return true
+        }),
+        attachReferences: vi.fn((refs, opts) => {
+          refs.forEach(({ id }) => pendingSet.delete(id))
+          opts?.insertReferences?.([])
+          return true
+        })
+      }
+      const { result, unmount } = renderHook(() => {
+        const mountedRef = useRef(true)
+        const textareaRef = useRef<NativeChatComposerInput | null>(null)
+        const resolved = useNativeChatResolvedPathAttachments({
+          appendImageAttachments: (imgs) => attached.push(...imgs.map((i) => i.path)),
+          attachmentTargetBlocked: () => false, caret: 0, disabled: false,
+          isComposing: () => composing, mountedRef, noteAttachmentTargetBlocked: vi.fn(),
+          setCaret: vi.fn(), setDraft: vi.fn(), setNotice: (n) => notices.push(n), textareaRef
+        })
+        const ext = useNativeChatExternalAttachments({
+          terminalTabId: 'tab-bot', draftScopeKey: scope, structuredWorktreeId: 'repo-1::/wt',
+          structuredSession: { sessionId: 'bot-item:1', runtimeEnvironmentId: 'env-1' },
+          disabled: false, attachResolvedPaths: resolved.attachResolvedPaths, pendingChips: localChips,
+          setNotice: (n) => notices.push(n)
+        })
+        return { ...resolved, ...ext }
+      })
+
+      const dropPromise = result.current.captureExternalDrop()(['/tmp/bad.heic', '/tmp/ok.png', '/tmp/bad.pdf'])
+      await vi.waitFor(() => expect(statResolvers.has('/tmp/ok.png') && uploadResolve !== undefined).toBe(true))
+      if (mode === 'pdf-first') {
+        uploadResolve!(); await new Promise((r) => setTimeout(r, 0))
+        statResolvers.get('/tmp/ok.png')!()
+      } else if (mode === 'png-first') {
+        statResolvers.get('/tmp/ok.png')!(); await new Promise((r) => setTimeout(r, 0))
+        uploadResolve!()
+      } else {
+        statResolvers.get('/tmp/ok.png')!()
+        uploadResolve!()
+        await dropPromise
+        expect(attached).toEqual([])
+        composing = false
+        act(() => result.current.flushPendingAttachments())
+      }
+      await dropPromise
+
+      // Clean batch afterwards must clear notice again.
+      const noticesBeforeClean = notices.length
+      const cleanPromise = result.current.captureExternalDrop()(['/tmp/clean.png'])
+      await vi.waitFor(() => expect(statResolvers.has('/tmp/clean.png')).toBe(true))
+      statResolvers.get('/tmp/clean.png')!()
+      await cleanPromise
+      unmount()
+      releaseNativeChatStagedFiles(scope)
+      return { notices: notices.slice(0, noticesBeforeClean), afterClean: notices.at(-1), attached, dropped }
+    }
+
+    try {
+      for (const [scope, mode] of [
+        ['bot-item-comment:runtime:env-1:agent:i-1', 'pdf-first'],
+        ['bot-item-comment:runtime:env-1:agent:i-2', 'png-first'],
+        ['bot-group:g-1', 'ime']
+      ] as const) {
+        const res = await runBotBatch(scope, mode)
+        expect(res.notices.at(-1)).toContain('bad.pdf')
+        expect(res.notices.at(-1)).toContain('Upload rejected')
+        expect(res.notices.at(-1)).toContain('bad.heic')
+        if (mode === 'pdf-first') {
+          const pdfIdx = res.notices.findIndex((n) => n?.includes('bad.pdf'))
+          expect(pdfIdx).toBeGreaterThanOrEqual(0)
+          expect(res.notices.slice(pdfIdx)).not.toContain(null)
+        }
+        expect(res.attached).toEqual(['/tmp/ok.png', '/tmp/clean.png'])
+        expect(res.dropped).toEqual(['chip-1', 'chip-3'])
+        expect(res.afterClean).toBeNull()
+      }
+    } finally {
+      Reflect.set(window, 'api', prevApi)
+    }
+  })
 })

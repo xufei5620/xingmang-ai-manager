@@ -4,8 +4,10 @@ import { useCallback, useLayoutEffect, useRef } from 'react'
 import { useAppStore } from '@/store/index'
 import { NATIVE_FILE_DROP_MAX_PATHS } from '../../../../../../shared/file-import/native-file-drop'
 import {
+  addAbandonListener,
   isSameComposerWorkspace,
-  nativeChatAttachmentOwnerUnchanged
+  nativeChatAttachmentOwnerUnchanged,
+  withPreserveNotice
 } from '../uploads/native-chat-resolved-path-ownership'
 import type {
   ComposerWorkspace,
@@ -25,19 +27,13 @@ import {
   resolveNativeChatRuntimeSessionAttachmentOwner,
   structuredChatTabRunsLocally
 } from '../uploads/native-chat-attachment-owner'
-import type {
-  NativeChatAttachmentOwner,
-  NativeChatStructuredAttachmentSession
-} from '../uploads/native-chat-attachment-owner'
+import type { NativeChatAttachmentOwner, NativeChatStructuredAttachmentSession } from '../uploads/native-chat-attachment-owner'
 import {
   attachNativeChatSessionAttachmentPaths,
   attachNativeChatStagedAgentPaths,
   reserveNativeChatAttachmentChips
 } from './native-chat-session-attachment-drop'
-import type {
-  NativeChatPendingAttachmentChips,
-  NativeChatReservedAttachment
-} from './native-chat-session-attachment-drop'
+import type { NativeChatPendingAttachmentChips, NativeChatReservedAttachment } from './native-chat-session-attachment-drop'
 import { releaseBrowserAttachmentFiles } from '@/lib/files/drop/browser-attachment-files'
 import { attachNativeChatLocalAttachmentPaths } from './native-chat-local-attachment-drop'
 import { attachConvertingImages } from './native-chat-image-conversion'
@@ -87,8 +83,12 @@ export function useNativeChatExternalAttachments({
 } {
   const mountedRef = useNativeChatPaneMountedRef()
   const disabledRef = useRef(disabled)
+  const onDisableRef = useRef(new Set<() => void>())
   useLayoutEffect(() => {
     disabledRef.current = disabled
+    if (disabled) {
+      onDisableRef.current.forEach((listener) => listener())
+    }
   }, [disabled])
 
   // Read the current pane through a ref after awaits; closure-based lookup would compare the original workspace to itself.
@@ -144,6 +144,7 @@ export function useNativeChatExternalAttachments({
         ? captureNativeChatEditDraftDestination(draftScopeKey)
         : undefined
       const abandoned = (): boolean => (destination ? !destination.active : disabledRef.current)
+      const onAbandon = destination ? undefined : (fn: () => void) => addAbandonListener(onDisableRef.current, fn)
       const owner = resolveAttachmentOwner()
       const chips = pendingChipsRef.current
       const capturedWorkspace = workspaceRef.current
@@ -195,20 +196,21 @@ export function useNativeChatExternalAttachments({
         })
       const dispatch = async (
         reserved: NativeChatReservedAttachment[],
-        setNotice: (notice: string | null) => void
+        setNotice: (notice: string | null) => void,
+        preserveNotice?: () => boolean
       ): Promise<void> => {
         if (abandoned()) {
           reserved.forEach(({ chipId }) => chips.drop(chipId))
           return
         }
-        const common = { chips, options, isAbandoned: abandoned, ownerStillCurrent, setNotice }
+        const common = { chips, options: withPreserveNotice(options, preserveNotice), draftScopeKey, isAbandoned: abandoned, ownerStillCurrent, onAbandon, setNotice }
         if (owner.kind === 'runtime-session' && !stagedRemote) {
           return attachNativeChatSessionAttachmentPaths({ pending: reserved, owner, ...common })
         }
         if (owner.kind === 'remote' && owner.staging) {
           return attachNativeChatStagedAgentPaths({ pending: reserved, staging: owner.staging, ...common })
         }
-        return attachNativeChatLocalAttachmentPaths({ reserved, owner, draftScopeKey, claimedPaths, attachResolvedPaths, ...common })
+        return attachNativeChatLocalAttachmentPaths({ reserved, owner, claimedPaths, attachResolvedPaths, ...common })
       }
       return {
         chips,
@@ -219,10 +221,7 @@ export function useNativeChatExternalAttachments({
         // Staged files live on the agent's host, so a remote terminal may take them.
         serverOwned: owner.kind === 'remote',
         claimedPaths,
-        preparationConsumer:
-          owner.kind === 'local' && owner.structuredSessionId
-            ? ('local-chat' as const)
-            : ('agent' as const)
+        preparationConsumer: owner.kind === 'local' && owner.structuredSessionId ? ('local-chat' as const) : ('agent' as const)
       }
     },
     [attachResolvedPaths, draftScopeKey, resolveAttachmentOwner, setNotice]

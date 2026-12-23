@@ -30,6 +30,7 @@ import type {
   NativeChatAttachmentFocusOptions,
   NativeChatResolvedPathOptions
 } from '../uploads/native-chat-resolved-path-ownership'
+import { withPreserveNotice } from '../uploads/native-chat-resolved-path-ownership'
 import {
   attachNativeChatSessionAttachmentPaths,
   type NativeChatPendingAttachmentChips,
@@ -45,6 +46,7 @@ export async function attachNativeChatLocalAttachmentPaths(args: {
   claimedPaths: Set<string>
   isAbandoned: () => boolean
   ownerStillCurrent: () => boolean
+  onAbandon?: (listener: () => void) => () => void
   attachResolvedPaths: (
     paths: string[],
     connectionId?: string | null,
@@ -61,6 +63,7 @@ export async function attachNativeChatLocalAttachmentPaths(args: {
     claimedPaths,
     isAbandoned,
     ownerStillCurrent,
+    onAbandon,
     attachResolvedPaths,
     setNotice
   } = args
@@ -73,18 +76,36 @@ export async function attachNativeChatLocalAttachmentPaths(args: {
     const fileReserved = reserved.filter(({ path }) => !isAgentInlineImagePath(path))
     if (fileReserved.length > 0) {
       const imageReserved = reserved.filter(({ path }) => isAgentInlineImagePath(path))
+      let branchFailed = false
+      const branchNotice = (next: string | null): void => {
+        if (next === null && branchFailed) {
+          return
+        }
+        if (next) {
+          branchFailed = true
+        }
+        setNotice(next)
+      }
+      const splitOptions = withPreserveNotice(options, () => branchFailed)
       await Promise.all([
         imageReserved.length > 0
-          ? attachNativeChatLocalAttachmentPaths({ ...args, reserved: imageReserved })
+          ? attachNativeChatLocalAttachmentPaths({
+              ...args,
+              reserved: imageReserved,
+              options: splitOptions,
+              setNotice: branchNotice
+            })
           : undefined,
         attachNativeChatSessionAttachmentPaths({
           pending: fileReserved,
           owner,
+          draftScopeKey,
           chips,
-          options,
+          options: splitOptions,
           isAbandoned,
           ownerStillCurrent,
-          setNotice
+          onAbandon,
+          setNotice: branchNotice
         })
       ])
       return
@@ -156,7 +177,7 @@ export async function attachNativeChatLocalAttachmentPaths(args: {
       readable.map(({ path }) => path),
       undefined,
       {
-        ...options,
+        ...withPreserveNotice(options, () => unreadable.length > 0 || refused.length > 0),
         destinationIsCurrent: ownerStillCurrent,
         operation: {
           apply: (insertReferences) => {

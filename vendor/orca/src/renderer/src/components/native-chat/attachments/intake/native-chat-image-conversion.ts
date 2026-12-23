@@ -145,7 +145,8 @@ export async function attachConvertingImages(
     isAbandoned: () => boolean
     attach: (
       reserved: NativeChatReservedAttachment[],
-      setNotice: (notice: string | null) => void
+      setNotice: (notice: string | null) => void,
+      preserveNotice?: () => boolean
     ) => Promise<void>
     onSkipped?: (entry: NativeChatReservedAttachment) => void
     setNotice: (notice: string | null) => void
@@ -215,13 +216,14 @@ export async function attachConvertingImages(
   }
   const conversionNotice = formatConversionNotice(refused)
   const attachNotices: string[] = []
+  const hasFailureNotice = (): boolean => Boolean(conversionNotice) || attachNotices.length > 0
   const setAttachNotice = (next: string | null): void => {
     if (args.isAbandoned()) {
       return
     }
     if (next === null) {
       attachNotices.length = 0
-      args.setNotice(null)
+      args.setNotice(conversionNotice || null)
       return
     }
     if (next && !attachNotices.includes(next)) {
@@ -238,7 +240,7 @@ export async function attachConvertingImages(
       return
     }
     if (converted.length > 0) {
-      await args.attach(converted, setAttachNotice)
+      await args.attach(converted, setAttachNotice, hasFailureNotice)
     }
   } finally {
     if (temporary.length > 0) {
