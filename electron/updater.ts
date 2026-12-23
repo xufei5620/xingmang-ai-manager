@@ -1183,7 +1183,8 @@ export function createUpdaterService(
   let rememberedReleaseGuard: string | null = JSON.stringify(releaseGuard)
   // 这次打开以后状态文件读成功过没有：读成功过，开机时记下的已知问题提示和关掉的功能就不再拿来用（D83）。
   let serviceStatusRead = false
-  let manualCheck = false
+  // 下载换线路时也会收到检查结果，只有自动检查的兼容性提示需要静默。
+  let checkMode: 'manual' | 'automatic' | null = null
   let lastProgressPercent = -1
   let progressSamples: DownloadProgressSample[] = []
   let offeredPackageBytes: number | null = null
@@ -1267,7 +1268,7 @@ export function createUpdaterService(
       // 被要求必须更新的电脑不受分批放量限制：放量挡住它，它就只能停在要淘汰的版本上。
       // 看的是本机低不低于最低版本，不是那道门亮没亮：Linux 的门要等有了提议才亮。
       // 换地址重查的是已经在下的那一版：它当初是手动检查找到的也不能被放量收回去，下到一半变成「没有新版本」。
-      manual: manualCheck || Boolean(minimumRequired) || (feedRecheck !== null && feedRecheck.version === info.version),
+      manual: checkMode === 'manual' || Boolean(minimumRequired) || (feedRecheck !== null && feedRecheck.version === info.version),
     })
     if (!decision.offer) return false
     if (!defaultRolloutCheck) return true
@@ -1297,11 +1298,15 @@ export function createUpdaterService(
     const merged = { ...snapshot, ...patch, failedStep, diskShortfall, launchInstallNotice }
     // 那道门跟着提议走（见 resolveGatedRequiredVersion），提议在这里统一落地，门也就在
     // 这里统一重算，不用每个改 availableVersion 的地方各补一句。
-    // 经典版遇到这两种错误时装不了新版，不能让「必须更新」把人困住。只在当前错误仍在时
-    // 收起升级要求，保留读到的最低版本，重试时照常判断，经典版自己的修补包也照常要求更新。
-    const macUpgradeBlocked = platform === 'darwin' && merged.phase === 'error' && merged.failedStep === 'check'
-      && (merged.error?.code === 'UPDATE_MACOS_TOO_OLD' || merged.error?.code === 'UPDATE_MACOS_VERSION_UNKNOWN')
-      && minimumRequired !== null && (parseUpdateVersion(minimumRequired)?.[0] ?? 0) >= 1
+    // 最低版本可能比清单先到，断网时甚至一直拿不到清单。用这台 Mac 能否运行最低版本
+    // 决定是否拦人，保留原要求，升级 macOS 后重新检查仍生效。
+    const macUpgradeBlocked = platform === 'darwin' && minimumRequired !== null
+      && resolveMacosUpdateBlock(runtime.currentVersion, minimumRequired, runtime.readMacSystemVersion) !== null
+    // 清单失败时，electron-updater 在换线路重试或 reportCheckFailure 之前就发了 error。
+    // 装不了最低版本的 Mac 在自动检查中收到的这些中间错误也别弹气泡。
+    if (macUpgradeBlocked && checkMode === 'automatic' && patch.failedStep === 'check' && patch.error) {
+      merged.error = { ...patch.error, automatic: true }
+    }
     const requiredVersion = resolveGatedRequiredVersion({
       minimumRequired: macUpgradeBlocked ? null : minimumRequired,
       installMethod,
@@ -1833,7 +1838,7 @@ export function createUpdaterService(
     emit({
       phase: 'error',
       failedStep: 'check',
-      error,
+      error: checkMode === 'automatic' ? { ...error, automatic: true } : error,
       checkedAt: now().toISOString(),
       availableVersion: null,
       releaseName: null,
@@ -2140,14 +2145,14 @@ export function createUpdaterService(
     await syncServiceStatus()
     if (disposed) return cloneSnapshot(snapshot)
     // 降级开关在真去查的那一刻按撤回名单重设（checkWatched）。
-    manualCheck = options.manual === true
+    checkMode = options.manual === true ? 'manual' : 'automatic'
     let result: unknown
     try {
       result = await checkWithFallback(() => emit({ phase: 'checking', error: null, progress: null }))
     } catch (error) {
       reportCheckFailure(error, thisCheck, options.manual === true)
     } finally {
-      manualCheck = false
+      if (thisCheck === latestCheck) checkMode = null
     }
     // electron-updater resolves null without emitting a single event when it
     // considers this install unable to update itself (on Linux: an AppImage

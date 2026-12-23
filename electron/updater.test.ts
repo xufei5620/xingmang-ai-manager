@@ -2711,6 +2711,7 @@ describe('Mac system requirements when leaving the classic app', () => {
       error: { code: 'UPDATE_MACOS_TOO_OLD', message: expect.stringMatching(/macOS 13\.4.*继续使用.*0\.2\.28/) },
     })
     expect(result.error?.message).toContain(systemVersion)
+    expect(result.error?.automatic).toBe(mode === 'manual' ? undefined : true)
     expect(phases).not.toContain('available')
     await service.autoUpdateChanged()
     await expect(service.download({ ignoreDiskSpace: true })).rejects.toThrow()
@@ -2734,11 +2735,66 @@ describe('Mac system requirements when leaving the classic app', () => {
     service.setServiceStatus({ ...status, maintenance: { message: '维护中' } })
     expect(service.getState()).toMatchObject({ phase: 'error', error: { code }, requiredVersion: null })
 
+    const manual = await service.check({ manual: true })
+    expect(manual).toMatchObject({ phase: 'error', requiredVersion: null, error: { code, message: expect.stringContaining('macOS 13.4') } })
+    expect(manual.error?.automatic).toBeUndefined()
+
+    client.checkForUpdates.mockRejectedValueOnce(Object.assign(new Error('offline'), { code: 'ERR_INTERNET_DISCONNECTED' }))
+    const offlineCheck = service.scheduledCheck()
+    expect(service.getState()).toMatchObject({ phase: 'checking', requiredVersion: null })
+    await expect(offlineCheck).resolves.toMatchObject({
+      phase: 'error', requiredVersion: null, error: { code: 'ERR_INTERNET_DISCONNECTED', automatic: true },
+    })
+
     // 重新检查时状态文件没读到，兼容性恢复后仍应沿用上次读到的最低版本。
     systemVersion = '13.4'
-    await expect(service.check({ manual: true })).resolves.toMatchObject({
+    const retry = service.check({ manual: true })
+    expect(service.getState()).toMatchObject({ phase: 'checking', requiredVersion: '1.0.0' })
+    await expect(retry).resolves.toMatchObject({
       phase: 'available', error: null, availableVersion: '1.0.0', requiredVersion: '1.0.0',
     })
+    service.dispose()
+  })
+
+  it.each(['13.3.1', null])('never gates macOS %s before a manifest arrives, including during a feed retry', async (version) => {
+    const { client, service } = setup(() => version, {
+      feedRoute: { prepare: () => undefined, fallBack: () => true },
+    })
+    const manifestError = Object.assign(new Error('not found'), { code: 'ERR_UPDATER_CHANNEL_FILE_NOT_FOUND' })
+    client.checkForUpdates.mockImplementation(async () => {
+      // electron-updater 先发 error 再拒绝检查，换线路之前那次也会把快照送到首页。
+      client.emit('error', manifestError)
+      throw manifestError
+    })
+    const seen: Array<[string, string | null | undefined]> = []
+    const quiet: Array<boolean | undefined> = []
+    service.subscribe(({ phase, requiredVersion, error }) => {
+      seen.push([phase, requiredVersion])
+      if (error) quiet.push(error.automatic)
+    })
+
+    // 先到的是状态文件。这次检查连清单都没拿到，不能等见过一次兼容性错误才收起强制更新。
+    service.setServiceStatus({ maintenance: null, minimumVersion: '2.0.0' })
+    await vi.waitFor(() => expect(service.getState().phase).toBe('error'))
+    expect(client.checkForUpdates).toHaveBeenCalledTimes(2)
+    expect(service.getState().error?.code).toBe('ERR_UPDATER_CHANNEL_FILE_NOT_FOUND')
+    expect(seen).toEqual([['idle', null], ['checking', null], ['error', null], ['checking', null], ['error', null], ['error', null]])
+    expect(quiet).toEqual([true, true, true])
+
+    quiet.length = 0
+    await service.check({ manual: true })
+    expect(quiet).toEqual([undefined, undefined, undefined])
+    service.dispose()
+  })
+
+  it('still requires a classic patch without consulting the Mac system version', async () => {
+    const read = vi.fn(() => null)
+    const { client, service } = setup(read, {
+      refreshServiceStatus: async () => ({ maintenance: null, minimumVersion: '0.2.29' }),
+    })
+    client.checkForUpdates.mockImplementationOnce(async () => { client.emit('update-available', updateInfo('0.2.29')) })
+    await expect(service.check()).resolves.toMatchObject({ phase: 'available', requiredVersion: '0.2.29' })
+    expect(read).not.toHaveBeenCalled()
     service.dispose()
   })
 
@@ -2771,7 +2827,7 @@ describe('Mac system requirements when leaving the classic app', () => {
     const { client, service } = setup(() => version)
     await expect(service.scheduledCheck()).resolves.toMatchObject({
       phase: 'error', availableVersion: null, requiredVersion: null,
-      error: { code: 'UPDATE_MACOS_VERSION_UNKNOWN', message: expect.stringMatching(/无法确认.*macOS 13\.4.*0\.2\.28/) },
+      error: { code: 'UPDATE_MACOS_VERSION_UNKNOWN', message: expect.stringMatching(/无法确认.*macOS 13\.4.*0\.2\.28/), automatic: true },
     })
     expect(client.downloadUpdate).not.toHaveBeenCalled()
     service.dispose()
@@ -2804,6 +2860,7 @@ describe('Mac system requirements when leaving the classic app', () => {
     client.emit('update-available', updateInfo('0.2.29'))
     client.downloadUpdate.mockRejectedValueOnce(new Error('feed unavailable'))
     await expect(service.download()).resolves.toMatchObject({ phase: 'error', error: { code: 'UPDATE_MACOS_TOO_OLD' } })
+    expect(service.getState().error?.automatic).toBeUndefined()
     expect(client.downloadUpdate).toHaveBeenCalledOnce()
     client.emit('update-downloaded', updateInfo('v1.0.1'))
     expect(() => service.install()).toThrow()

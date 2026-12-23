@@ -17,6 +17,12 @@ interface RecoveryInboxOptions extends RecoveryAccountOptions {
 
 type RecoveryMode = 'classic' | 'review' | 'complete'
 
+interface VideoPoll {
+  controller: AbortController
+  result: Promise<GeneratedAiVideoAsset>
+  waiters: number
+}
+
 function sourceTask(snapshot: RecoverySnapshot, record: RecoveryRecord) {
   const { source, taskId, requestId, projectId } = record
   requireEvidence(source !== 'stashed-image' && taskId && !record.reason)
@@ -64,7 +70,7 @@ export function videoByRequest(
 
 export function createRecoveryInbox(options: RecoveryInboxOptions) {
   const { capture, currentUserId } = createRecoveryAccount(options)
-  const fetching = new Map<string, Promise<GeneratedAiVideoAsset>>()
+  const fetching = new Map<string, VideoPoll>()
   const flushing = new Map<string, Promise<RecoveryMode>>()
   let reading: { inbox: string; revision: number; result: Promise<RecoverySnapshot | null> } | undefined
   let media: { inbox: string; revision: number; root: Promise<RecoveryRoot> } | undefined
@@ -184,23 +190,38 @@ export function createRecoveryInbox(options: RecoveryInboxOptions) {
     session: RecoverySession, scan: RecoverySnapshot, record: RecoveryRecord, signal: AbortSignal, take: RecoveryVideoFetch,
   ): Promise<GeneratedAiVideoAsset> {
     const key = JSON.stringify([session.inbox, session.revision, record.deliveryId])
-    const inFlight = fetching.get(key)
-    const result = inFlight ?? locateVideo(session, scan, record, signal, take)
-    // Only the owner holds the slot through delivery and lock cleanup. A
-    // later caller can stop waiting without evicting the ongoing poll.
-    if (!inFlight) fetching.set(key, result)
+    signal.throwIfAborted()
+    let poll = fetching.get(key)
+    // Until the previous attempt releases its lock a new caller can neither
+    // join its cancelled work nor safely start a second delivery.
+    if (poll?.controller.signal.aborted) throw new RecoveryBusy()
+    if (!poll) {
+      const controller = new AbortController()
+      const result = locateVideo(session, scan, record, controller.signal, take).finally(() => {
+        if (fetching.get(key)?.result === result) fetching.delete(key)
+      })
+      poll = { controller, result, waiters: 0 }
+      fetching.set(key, poll)
+    }
+    poll.waiters++
     try {
-      const asset = await (inFlight ? raceAbort(inFlight, signal) : result)
+      const asset = await raceAbort(poll.result, signal)
       session.assertCurrent()
       signal.throwIfAborted()
       return asset
     } catch (error) {
-      if (inFlight) signal.throwIfAborted()
+      signal.throwIfAborted()
       if (error instanceof RecoveryBusy) throw error
-      media = undefined
+      if (media?.inbox === session.inbox && media.revision === session.revision) media = undefined
       throw new Error(reviewMessage)
     } finally {
-      if (!inFlight && fetching.get(key) === result) fetching.delete(key)
+      poll.waiters--
+      // Only the last waiter owns cancellation and must keep whenIdle()
+      // pending until the part file is closed and the attempt lock released.
+      if (!poll.waiters && signal.aborted && fetching.get(key) === poll) {
+        poll.controller.abort(signal.reason)
+        await poll.result.catch(() => undefined)
+      }
     }
   }
 

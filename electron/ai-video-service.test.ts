@@ -50,6 +50,7 @@ function setup(
   options: {
     pending?: StoredAiVideoTask[]
     tasks?: AiVideoTaskStore
+    afterTakeover?: true
     dnsLookup?: (hostname: string) => Promise<readonly string[]>
     requestTimeoutMs?: number
     maximumPollOutageMs?: number
@@ -130,6 +131,7 @@ function setup(
       pollIntervalMs: 1, maximumPollIntervalMs: 2, maximumWaitMs: 2_000,
       dnsLookup: options.dnsLookup ?? publicDnsLookup,
       captureVideoRoute: options.captureVideoRoute,
+      afterTakeover: options.afterTakeover,
       ...(options.requestTimeoutMs ? { requestTimeoutMs: options.requestTimeoutMs } : {}),
       ...(options.maximumPollOutageMs ? { maximumPollOutageMs: options.maximumPollOutageMs } : {}),
       ...(options.onRequestStarted ? { onRequestStarted: options.onRequestStarted } : {}),
@@ -1041,6 +1043,60 @@ describe('createAiVideoService', () => {
     } finally {
       fs.rmSync(root, { recursive: true, force: true })
     }
+  })
+
+  it.each([400, 402, 403, 429].flatMap((status) => [
+    { status, body: null, length: undefined },
+    { status, body: '', length: '' },
+    { status, body: '', length: '0' },
+    { status, body: '{}', length: '2' },
+  ]))('keeps post-takeover HTTP $status unconfirmed with body $body and Content-Length $length', async ({ status, body, length }) => {
+    const headers = length === undefined ? undefined : { 'Content-Length': length }
+    const fetchImpl = vi.fn(async () => new Response(body, { status, headers }))
+    const { service, tasks } = setup(fetchImpl, { afterTakeover: true })
+    const requestId = 'shot-empty-response'
+    await expect(service.generate(41, {
+      requestId, expectedUserId: 7, group: 'grok', model: 'grok-imagine-video', prompt: '海浪', seconds: '5',
+    })).rejects.toThrow(aiVideoUnconfirmedSubmissionMessage)
+    expect(tasks.clearUnconfirmed).not.toHaveBeenCalled()
+    await expect(tasks.findUnconfirmed(7, requestId)).resolves.toMatchObject({ requestId })
+    await expect(service.resumeRequest(52, 7, requestId)).rejects.toThrow(aiVideoUnconfirmedSubmissionMessage)
+    expect(fetchImpl).toHaveBeenCalledOnce()
+  })
+
+  it('allows a confirmed post-takeover refusal to be retried but keeps an empty retry response unconfirmed across restart', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-video-refusal-'))
+    try {
+      const tasks = new AiVideoTaskStore({ rootDirectory: root, strict: true })
+      const fetchImpl = vi.fn(async () => new Response(null, { status: 429 }))
+        .mockResolvedValueOnce(jsonResponse({ error: 'rejected' }, 429))
+      const { service } = setup(fetchImpl, { tasks, afterTakeover: true })
+      const requestId = 'shot-refused-then-unclear'
+      const input = { requestId, expectedUserId: 7, group: 'grok', model: 'grok-imagine-video', prompt: '海浪', seconds: '5' }
+
+      await expect(service.generate(41, input)).rejects.toThrow()
+      await expect(tasks.isNotSubmitted(7, requestId)).resolves.toBe(true)
+      await expect(service.resumeRequest(41, 7, requestId)).resolves.toBeNull()
+      await expect(service.generate(41, input)).rejects.toThrow(aiVideoUnconfirmedSubmissionMessage)
+
+      const reopened = new AiVideoTaskStore({ rootDirectory: root, strict: true })
+      await expect(reopened.isNotSubmitted(7, requestId)).resolves.toBe(false)
+      await expect(reopened.findUnconfirmed(7, requestId)).resolves.toMatchObject({ requestId })
+      const next = setup(fetchImpl, { tasks: reopened, afterTakeover: true })
+      await expect(next.service.resumeRequest(52, 7, requestId)).rejects.toThrow(aiVideoUnconfirmedSubmissionMessage)
+      expect(fetchImpl).toHaveBeenCalledTimes(2)
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it.each([null, '{}'])('preserves classic refusal handling for HTTP 400 with body %j', async (body) => {
+    const { service } = setup(async () => new Response(body, { status: 400 }))
+    const requestId = 'classic-refusal'
+    await expect(service.generate(41, {
+      requestId, group: 'grok', model: 'grok-imagine-video', prompt: '海浪', seconds: '5',
+    })).rejects.toThrow('视频请求失败，服务返回 400')
+    await expect(service.resumeRequest(41, 7, requestId)).resolves.toBeNull()
   })
 
   it('forgets the request when the server turns it down or the stop comes before it is sent', async () => {

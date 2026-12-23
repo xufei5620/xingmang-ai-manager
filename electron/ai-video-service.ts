@@ -314,16 +314,13 @@ async function defaultVideoDnsLookup(hostname: string): Promise<readonly string[
 }
 
 async function responseJson(response: Response, guard?: ResponseBodyGuard, strictRejection = false): Promise<Record<string, unknown>> {
-  const bytes = strictRejection
-    ? await readBoundedResponseBytes(response, MAXIMUM_JSON_BYTES, '视频接口响应', { guard })
-    : await readBoundedBytes(response, MAXIMUM_JSON_BYTES, '视频接口响应', guard)
+  const bytes = await readBoundedBytes(response, MAXIMUM_JSON_BYTES, '视频接口响应', guard)
   if (strictRejection) {
     const length = response.headers.get('content-length')
     if (response.headers.has('content-range')
       || (length !== null && !response.headers.has('content-encoding') && Number(length) !== bytes.length)) {
       throw new Error('视频接口返回数据不完整')
     }
-    if (bytes.length === 0 && Number(length) === 0) return {}
   }
   let payload: unknown
   try {
@@ -340,7 +337,7 @@ function isDefiniteVideoRejection(status: number, payload?: Record<string, unkno
   if (!payload || ![400, 401, 402, 403, 404, 405, 413, 415, 422, 429].includes(status)) return false
   if (payload.id != null || payload.task_id != null || payload.data != null || payload.success === true) return false
   if (payload.status != null && payload.status !== 'error' && payload.status !== status && payload.status !== String(status)) return false
-  return Object.keys(payload).length === 0 || payload.error != null || typeof payload.message === 'string'
+  return payload.error != null || typeof payload.message === 'string'
     || payload.detail != null || payload.success === false
 }
 

@@ -474,7 +474,7 @@ describe('0.2.28 main process recovery', () => {
       const f = fixture()
       f.takeover()
       const { service, input, fetchImpl } = newOrders(f)
-      fetchImpl.mockResolvedValueOnce(new Response(null, { status: 402 }))
+      fetchImpl.mockResolvedValueOnce(Response.json({ error: 'rejected' }, { status: 402 }))
       await expect(service.generate(1, input)).rejects.toThrow()
       if (typeof failure === 'number') fetchImpl.mockResolvedValueOnce(new Response(null, { status: failure }))
       if (failure === 'timeout') fetchImpl.mockRejectedValueOnce(Object.assign(new Error('timeout'), { code: 'ETIMEDOUT' }))
@@ -505,7 +505,7 @@ describe('0.2.28 main process recovery', () => {
     f.takeover()
     const { service, input, fetchImpl } = newOrders(f)
     const file = path.join(f.base, 'new-queue', 'user-7', 'video-tasks.json')
-    fetchImpl.mockResolvedValueOnce(new Response(null, { status: 402 }))
+    fetchImpl.mockResolvedValueOnce(Response.json({ error: 'rejected' }, { status: 402 }))
     await expect(service.generate(1, input)).rejects.toThrow()
     const refusal = fs.readFileSync(file)
     const reserve = AiVideoTaskStore.prototype.reserve
@@ -532,7 +532,7 @@ describe('0.2.28 main process recovery', () => {
     const f = fixture()
     f.takeover()
     const { service, input, fetchImpl } = newOrders(f)
-    fetchImpl.mockResolvedValueOnce(new Response(null, { status: 429 }))
+    fetchImpl.mockResolvedValueOnce(Response.json({ error: 'rejected' }, { status: 429 }))
     await expect(service.generate(1, input)).rejects.toThrow()
     save(f.canvasFile, { ...f.oldQueue, tasks: [{ ...task, requestId: input.requestId, projectId: randomUUID() }] })
     await expect(service.resumeRequest(2, 7, input.requestId)).rejects.toThrow(/待核对/)
@@ -578,7 +578,7 @@ describe('0.2.28 main process recovery', () => {
     expect(firstPolls).toBe(1)
   })
 
-  it.each(['cancel', 'cancelSender'] as const)('detaches a foreground waiter on %s without interrupting the shared recovery poll', async (event) => {
+  function pausedRecovery() {
     const f = fixture()
     f.takeover()
     save(f.chatFile, f.oldQueue)
@@ -590,6 +590,12 @@ describe('0.2.28 main process recovery', () => {
       await waiting
       return Response.json({ id: task.taskId, status: 'completed' })
     })
+    return { ...f, locate, release }
+  }
+
+  it.each(['cancel', 'cancelSender'] as const)('detaches a foreground waiter on %s without interrupting the shared recovery poll', async (event) => {
+    const f = pausedRecovery()
+    const { locate, release } = f
     // A separate router lets us check that the foreground work alone is idle.
     const foreground = event === 'cancel' ? f.video : f.service()
     const login = f.video.resumeUser(7).catch((error: unknown) => error)
@@ -622,6 +628,68 @@ describe('0.2.28 main process recovery', () => {
       await Promise.all([f.video.whenIdle(), foreground.whenIdle()])
     }
     expect(f.video.hasActiveRequests()).toBe(false)
+  })
+
+  it.each(['background', 'other window'] as const)('keeps a later %s recovery running when the first window stops', async (peer) => {
+    const f = pausedRecovery()
+    const first = f.video.resumeRequest(2, 7, task.requestId).catch((error: unknown) => error)
+    const other = peer === 'background' ? f.video : f.service()
+    try {
+      await vi.waitFor(() => expect(f.fetchImpl).toHaveBeenCalledTimes(1), { timeout: 10_000 })
+      const remaining = (peer === 'background' ? other.resumeUser(7) : other.generate(3, retry).then((clip) => [clip]))
+        .catch((error: unknown) => error)
+      await vi.waitFor(() => expect(f.locate).toHaveBeenCalledTimes(2), { timeout: 10_000 })
+      if (peer === 'background') expect(f.video.cancel(2, task.requestId, 7).canceled).toBe(true)
+      else expect(f.video.cancelSender(2)).toBe(1)
+      const nextTurn = new Promise<void>((resolve) => setImmediate(resolve))
+      expect(await Promise.race([first, nextTurn])).toMatchObject({ message: expect.stringContaining('已停止等待') })
+      expect(f.fetchImpl.mock.calls[0][1]?.signal?.aborted).toBe(false)
+      expect(other.hasActiveRequests()).toBe(true)
+      if (other !== f.video) expect(f.video.hasActiveRequests()).toBe(false)
+      f.release()
+      expect(await remaining).toMatchObject([{ assetId: recoveryVideoId(f.deliveryId) }])
+      expect(read(f.recordFile)).toMatchObject({ phase: 'delivered', revision: 4, attempt: null })
+      expect(fs.readdirSync(path.dirname(f.final))).toEqual(['asset.mp4'])
+      expect(f.fetchImpl.mock.calls.map(([url]) => String(url))).toEqual([
+        'https://relay.example.test/v1/videos/paid-1', 'https://relay.example.test/v1/videos/paid-1/content',
+      ])
+    } finally {
+      f.release()
+      await Promise.all([f.video.whenIdle(), other.whenIdle()])
+    }
+  })
+
+  it('aborts the poll only after the last window stops and releases the attempt before going idle', async () => {
+    const f = pausedRecovery()
+    const first = f.video.resumeRequest(2, 7, task.requestId).catch((error: unknown) => error)
+    try {
+      await vi.waitFor(() => expect(f.fetchImpl).toHaveBeenCalledTimes(1), { timeout: 10_000 })
+      const last = f.video.resumeRequest(3, 7, task.requestId).catch((error: unknown) => error)
+      await vi.waitFor(() => expect(f.locate).toHaveBeenCalledTimes(2), { timeout: 10_000 })
+      const signal = f.fetchImpl.mock.calls[0][1]?.signal
+      expect(f.video.cancelSender(2)).toBe(1)
+      expect(await first).toMatchObject({ message: expect.stringContaining('已停止等待') })
+      expect(signal?.aborted).toBe(false)
+      expect(f.video.cancelSender(3)).toBe(1)
+      await f.video.whenIdle()
+      expect(await last).toMatchObject({ message: expect.stringContaining('已停止等待') })
+      expect(signal?.aborted).toBe(true)
+      expect(f.video.hasActiveRequests()).toBe(false)
+      expect(f.fetchImpl).toHaveBeenCalledTimes(1)
+      const record = read(f.recordFile)
+      expect(record).toMatchObject({ phase: 'pending', revision: 2 })
+      expect(fs.existsSync(f.final)).toBe(false)
+      const unlock = recoveryLocks.tryRecoveryLock(path.join(f.inbox, 'attempts', record.attempt.attemptId + '.lock'))
+      expect(unlock).not.toBeNull()
+      unlock?.()
+      await expect(f.video.resumeUser(7)).resolves.toMatchObject([{ assetId: recoveryVideoId(f.deliveryId) }])
+      expect(f.available).toHaveBeenCalledTimes(1)
+      expect(f.fetchImpl).toHaveBeenCalledTimes(3)
+      expect(fs.readdirSync(path.dirname(f.final))).toEqual(['asset.mp4'])
+    } finally {
+      f.release()
+      await f.video.whenIdle()
+    }
   })
 
   it('recovers an interrupted local commit even after the original tasks file disappeared', async () => {
