@@ -19,8 +19,8 @@ build/installer-package-entries.nsh
 .workflow/
 .wrangler/
 .project-surgeon/deepwiki-cache/
-artifacts/
-output/
+/artifacts/
+/output/
 .superpowers/
 coverage/
 test-results/

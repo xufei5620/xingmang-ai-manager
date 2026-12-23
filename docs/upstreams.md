@@ -33,10 +33,39 @@
 
 ---
 
-## 2. `vendor/orca/`（预留占位 · M0-12b 按方案 A 引入）
+## 2. `vendor/orca/`（M0-12b 已按方案 A 引入）
 
 - **上游来源**：`stablyai/orca`
-- **计划固定版本 / Commit SHA**：`v1.4.316` @ `2c4d6387ff75d332e5c5189f6b1e575cd877dfef`
-- **许可证**：MIT License（完整保留 `vendor/orca/LICENSE`）
-- **独立工具链**：Node 24 + `pnpm@12.18.0`（32 个 `patchedDependencies`）
-- **主控已批复裁剪口径（`#2562` 方案 A）**：保留 `src/**` 内全部上游单测以支持 `pnpm run test`；剔除 `mobile/`、`cloud/`、`docs/`、`tests/`、`examples/`、`Casks/`、`.github/`、`.claude/`、`.husky/`、`resources/onboarding/feature-wall/`、非 `zh/en` locale 与 `config/reliability-gates.jsonc`。具体导入清单与 `XINGMANG-HOOK` 台账将在 `M0-12b` / `M0-12c` PR 同步回填。
+- **固定版本 / Commit SHA**：`v1.4.316` @ `2c4d6387ff75d332e5c5189f6b1e575cd877dfef`
+- **许可证**：MIT License（完整保留 `vendor/orca/LICENSE`，与根仓库专有 `LICENSE` 物理分立；已清除 LGPL-3.0 包 `heic-to@1.6.7` 及 `resources/licenses/heic-to/`）
+- **独立工具链**：Node 24 + `pnpm@12.18.0`（32 个受审 `patchedDependencies` 键值与 SHA-256 摘要零变更）
+- **方案 A 裁剪统计（实核结果）**：上游 `49,184` 个跟踪文件 → 纳入版本控制 **`43,353` 个文件**（保留全部 `src/**` 内上游单测、4 个 `native/windows-*` 工作区、全部 32 项补丁与最小 `cloud/packages` 纯契约闭合集 `22` 个文件），剔除 **`5,831` 个文件**。
+
+### 2.1 方案 A 裁剪排除清单（5,831 个文件）
+
+- `mobile/`（4,534 文件）
+- `docs/`（297 文件）、`tests/`（403 文件）、`examples/`（43 文件）、`Casks/`（2 文件）
+- `.github/`（114 文件）、`.claude/`（1 文件）、`.husky/`（1 文件）
+- `resources/onboarding/feature-wall/`（37 文件）与 `config/reliability-gates.jsonc`（1 文件）
+- `resources/licenses/heic-to/`（3 文件，随 LGPL-3.0 `heic-to` 依赖移除同步清理）
+- `src/renderer/src/i18n/locales/` 中 9 个非 `zh/en` 语种文件（`de`/`es`/`fr`/`ja`/`ko`/`pt`/`ru`/`tr`/`zh-Hant`）
+- `cloud/` 除最小纯契约保活闭包外全部内容（剔除全部 `cloud/apps/`、`cloud-database/`、`postgres-schema/` 与 `cloud/` 测试，仅保留被 `src/` 与 `config/tsconfig.*.json` 引用的 22 个纯契约与测试夹具文件：`cloud/packages/connector-contract/src/{connect-login-seal,connect-messages,connector-endpoints,connector-limits,item-ask-messages,item-links,linear-issue-names,share-messages,slack-card-limits,slack-card-schema,slack-card,wake-messages,webhook-matcher,webhook-names,webhook-routes}.ts`、`cloud/packages/connector-contract/src/test-fixtures/*.json` 5 份、`cloud/packages/push-contract/src/push-host-proof-vector.json` 与 `cloud/packages/relay-contract/src/admission-budgets.ts`）
+
+> 注：经实核，`src/**` 内尚有部分上游单测直接读取已裁掉的 `de.json`/`zh-Hant.json` 或 `mobile/src/i18n/locales/en.json`（如 `bot-failure-codes.test.ts`、`rate-limit-provider-error-catalog.test.ts`、`updater-message-copy.test.ts`、`AccountsPane.reorder.test.tsx` 等中/德对照、`text-generation-host-failure-copy.test.ts`、`bot-app-lines.test.ts`、`bot-template-text.test.ts`、`host-copy-text.test.ts` 等），`M0-12b` 按方案 A 保持原样并登记，待 `M0-12c`/后续按 `07` 清理处置。
+
+### 2.2 `vendor/orca/` `XINGMANG-HOOK` 变更清单（M0-12b）
+
+| 路径 | 上游基线状态 | 变更类型 | 负责人 | 说明与安全约束 |
+| :--- | :--- | :---: | :---: | :--- |
+| `vendor/orca/package.json` | `@2c4d6387` | 修改（-1 行） | G | 仅移除 `"heic-to": "1.6.7"`（LGPL-3.0），`packageManager` 完整 `pnpm@12.18.0+<sha512>` 与其余依赖零变动 |
+| `vendor/orca/pnpm-lock.yaml` | `@2c4d6387` | 重生成（-8 行） | G | 在隔离环境调用 `npx pnpm@12.18.0 install --lockfile-only --ignore-scripts` 重生成；diff 仅删除 `heic-to@1.6.7` 三段记录，其余 1,347 个依赖与全部 32 项补丁零漂移 |
+| `vendor/orca/src/renderer/src/components/native-chat/attachments/intake/conversion/agent-image-convert.worker.ts` | `@2c4d6387` | 修改（+29/-19 行） | G | 移除 `heic-to/csp` 导入，保留 ISO-BMFF 完整性与 `DECODE_MAX_PIXELS`、`display-p3` 校验，改用原生 `createImageBitmap`；系统不支持时抛出 `Refused('heic-unsupported')` |
+| `vendor/orca/src/renderer/src/components/native-chat/attachments/intake/native-chat-image-conversion.ts` | `@2c4d6387` | 修改（+24/-3 行） | G | 捕获 `HeicUnsupportedRefused` 时严禁入列上传原始 HEIC 或静默改后缀，给出本地转 PNG/JPEG 提示 |
+| `vendor/orca/config/tsconfig.tc.web.json` | `@2c4d6387` | 修改（+1/-1 行） | G | 移除方案 A 已裁目录的孤立引用 `../mobile/src/worktree/agent-lineage/worktree-agent-child-rows.ts` |
+| `vendor/orca/config/tsconfig.vitest-transform.json` | `@2c4d6387` | 修改（+1/-8 行） | G | 移除已裁的 `../cloud/apps/*` 与 `../cloud/packages/*/tsconfig.json` 工程引用 |
+| `vendor/orca/src/renderer/src/i18n/i18n.ts` | `@2c4d6387` | 修改（+3/-20 行） | G | 仅保留 `zh.json?url` 导入，类型收窄为 `Partial<Record<Exclude<SupportedUiLocale, 'en'>, string>>`（其余语种按设计回退英文） |
+| `vendor/orca/src/main/i18n/main-i18n.ts` | `@2c4d6387` | 修改（+4/-13 行） | G | 仅保留 `zh.json` 懒加载入口，类型改为 `Partial<Record<...>>` |
+| `vendor/orca/src/renderer/src/i18n/supported-languages.ts` | `@2c4d6387` | 修改（+2/-22 行） | G | `UI_LANGUAGE_CHOICES` 仅保留 `system`、`en`、`zh` 三项（对齐 `M0-07` N-09） |
+| `vendor/orca/.gitignore` | `@2c4d6387` | 修改（+4/-0 行） | G | 补齐 `!src/types/undici-agent-subpath.d.ts` 与 `!src/main/runtime/rpc/methods/orchestration/worker/release/` 两条例外以保留上游已跟踪源码；同步将根 `.gitignore` 的 `artifacts/`、`output/` 锚定为 `/artifacts/`、`/output/`，防止误忽略 `vendor/orca/src/**` |
+
+> 后续工作入口（`xm-workbench.ts` / `dist-orca/` 导出、`electron/adapters/orca.ts` 实装连接及 `M0-07` 全量去品牌）按拆分规划在 `M0-12c` 及后续 PR 落地。

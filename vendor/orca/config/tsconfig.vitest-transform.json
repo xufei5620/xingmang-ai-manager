@@ -1,0 +1,11 @@
+{
+  "files": [],
+  "include": [],
+  "compilerOptions": { "useDefineForClassFields": true },
+  // XINGMANG-HOOK: Scheme A removes cloud/ packages & apps; retain src + node/web project refs only.
+  "references": [
+    { "path": "../src/packages/process-host/tsconfig.json" },
+    { "path": "./tsconfig.node.json" },
+    { "path": "./tsconfig.web.json" }
+  ]
+}
