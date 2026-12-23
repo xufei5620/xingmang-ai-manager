@@ -1,5 +1,7 @@
 const assert = require('node:assert/strict')
 const fs = require('node:fs')
+const { createRequire } = require('node:module')
+const os = require('node:os')
 const path = require('node:path')
 const { spawnSync } = require('node:child_process')
 const test = require('node:test')
@@ -694,13 +696,38 @@ test('every macOS build this repository can sign grants the library validation e
   }
 })
 
+const entitlementFiles = [
+  'build/entitlements.mac.plist',
+  'build/entitlements.mac.inherit.plist',
+  'build/entitlements.mac.adhoc.plist',
+  'build/entitlements.mac.adhoc.inherit.plist',
+]
+
+test('the Mac packaging tools can exchange XML property lists through their own CommonJS imports', async (t) => {
+  // Resolve from each consumer: a hoisted copy alone says nothing about a
+  // nested dependency, or the default import used for provisioning profiles.
+  const fromBuilder = createRequire(require.resolve('app-builder-lib'))
+  const signer = createRequire(require.resolve('@electron/osx-sign'))('plist')
+  const profiles = signer.__esModule ? signer.default : signer
+  const universal = createRequire(fromBuilder.resolve('@electron/universal'))('plist')
+  const { parsePlistFile, savePlistFile } = require('app-builder-lib/out/util/plist')
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'xm-mac-plist-'))
+  t.after(() => fs.rmSync(temp, { recursive: true, force: true }))
+  const output = path.join(temp, 'Info.plist')
+  const metadata = { CFBundleDisplayName: '星芒 & AI', CFBundleURLTypes: [{ CFBundleURLSchemes: ['xingmang'] }] }
+  await savePlistFile(output, metadata)
+  const xml = fs.readFileSync(output, 'utf8')
+  assert.deepEqual(profiles.parse(xml), metadata)
+  assert.deepEqual(universal.parse(signer.build(metadata)), metadata)
+  for (const file of entitlementFiles) {
+    const expected = Object.fromEntries(entitlementKeys(file).map((key) => [key, true]))
+    assert.deepEqual(await parsePlistFile(path.join(root, file)), expected, file)
+    assert.deepEqual(signer.parse(universal.build(expected)), expected, file)
+  }
+})
+
 test('every entitlements plist stays a well-formed dictionary of granted keys', () => {
-  for (const file of [
-    'build/entitlements.mac.plist',
-    'build/entitlements.mac.inherit.plist',
-    'build/entitlements.mac.adhoc.plist',
-    'build/entitlements.mac.adhoc.inherit.plist',
-  ]) {
+  for (const file of entitlementFiles) {
     const contents = fs.readFileSync(path.join(root, file), 'utf8')
     // A double hyphen inside a comment makes the document invalid XML, and
     // codesign then fails the whole build with an unhelpful parse error.
