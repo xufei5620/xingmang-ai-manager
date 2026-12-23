@@ -293,7 +293,10 @@ test('call list and details agree on billing sources without wrapping time or co
     const cost = labels.indexOf('花费')
     assert.ok(cost > 0)
     assert.equal(labels[cost + 1], '扣费来源')
-    const sources = ['API', '订阅 · 模拟套餐 A', '订阅', '不确定', '—', '—', '订阅 · ' + '<b>模拟套餐</b>'.padEnd(128, '长')]
+    const sources = [
+      'API', '订阅 · 模拟套餐 A', '订阅', '不确定', '—', '—',
+      '不确定', 'API', '订阅', '—', '订阅 · ' + '<b>模拟套餐</b>'.padEnd(128, '长'),
+    ]
     assert.equal(await rows.count(), sources.length)
     for (const [index, source] of sources.entries()) {
       const row = rows.nth(index)

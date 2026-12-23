@@ -48,8 +48,9 @@ describe('usage billing source', () => {
     expect(usageBillingSource(record)).toBe('订阅')
   })
 
-  it('distinguishes paid failures from refunds, top-ups, and free calls', () => {
-    const record = usageDetailFixture('sub2')
+  it('distinguishes paid failures from refunds, top-ups, and free calls on new-api', () => {
+    const record = usageDetailFixture('missing')
+    record.details.billingType = 'subscription'
     for (const type of [1, 3, 4, 6, 7]) {
       expect(usageBillingSource({ ...record, type })).toBe('—')
     }
@@ -57,6 +58,24 @@ describe('usage billing source', () => {
       expect(usageBillingSource({ ...record, type, quota: 0 })).toBe('—')
       expect(usageBillingSource({ ...record, type, quota: 0.0001 })).toBe('订阅')
     }
+  })
+
+  it.each([
+    { actual: null, total: null, billingType: undefined, source: '不确定' },
+    { actual: null, total: null, billingType: null, source: '不确定' },
+    { actual: null, total: 0.75, billingType: null, source: '不确定' },
+    { actual: null, total: null, billingType: 'balance', source: 'API' },
+    { actual: null, total: null, billingType: 'subscription', source: '订阅' },
+    { actual: 0, total: 0.5, billingType: 'balance', source: '—' },
+    { actual: 0.05, total: 0.1, billingType: 'subscription', source: '订阅' },
+    { actual: 0.05, total: 0.1, billingType: null, source: '不确定' },
+  ] as const)('shows $source for Sub2API billing type $billingType with actual $actual and total $total', ({ actual, total, billingType, source }) => {
+    const record = usageDetailFixture('sub2-missing')
+    record.quota = actual ?? total ?? 0
+    record.details.costs!.actual = actual
+    record.details.costs!.total = total
+    record.details.billingType = billingType
+    expect(usageBillingSource(record)).toBe(source)
   })
 
   it('keeps the Sub2API filter values while matching the call list labels', () => {

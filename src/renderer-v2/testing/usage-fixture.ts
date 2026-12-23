@@ -14,7 +14,18 @@ export function usageBillingFixtures(): AccountUsageRecord[] {
   const long = usageDetailFixture('legacy')
   long.details.billingType = 'subscription'
   long.details.subscriptionPlanTitle = '<b>模拟套餐</b>'.padEnd(128, '长')
-  return [wallet, named, usageDetailFixture('sub2'), video, usageDetailFixture('refund'), free, long]
+  const historical = (billingType: 'balance' | 'subscription' | null, actual: 0 | null) => {
+    const row = usageDetailFixture('sub2-missing')
+    row.quota = 0
+    row.details.billingType = billingType
+    if (row.details.costs) row.details.costs.actual = actual
+    return row
+  }
+  return [
+    wallet, named, usageDetailFixture('sub2'), video, usageDetailFixture('refund'), free,
+    historical(null, null), historical('balance', null), historical('subscription', null),
+    historical('subscription', 0), long,
+  ]
     .map((row, id) => ({ ...row, id: id + 1 }))
 }
 

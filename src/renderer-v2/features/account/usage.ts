@@ -213,8 +213,10 @@ export function usageCostShown(record: Pick<AccountUsageRecord, 'type' | 'quota'
 
 /** 只认本条扣款的来源。异步任务可能没写来源，不能按当前订阅或分组猜。 */
 export function usageBillingSource(record: AccountUsageRecord): string {
-  if (!usageCostShown(record) || record.quota <= 0) return '—'
-  const { billingType, subscriptionPlanTitle } = record.details
+  if (record.type !== 2 && record.type !== 5) return '—'
+  const { costs, billingType, subscriptionPlanTitle } = record.details
+  // 历史账号缺实付时，quota 会回退到原价或 0，只有实付明确为 0 才能判定未扣费。
+  if (costs ? costs.actual === 0 : record.quota <= 0) return '—'
   if (billingType === 'balance') return 'API'
   if (billingType === 'subscription') return subscriptionPlanTitle ? `订阅 · ${subscriptionPlanTitle}` : '订阅'
   return '不确定'

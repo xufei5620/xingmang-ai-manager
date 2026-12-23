@@ -435,6 +435,7 @@ describe('Sub2API RelayBackend adapter', () => {
       expect(details).toMatchObject({ billingType: 'subscription', subscriptionPlanTitle: '测试分组' })
     }
     expect(records.slice(4).map(({ details }) => details.billingType)).toEqual(['subscription', 'subscription', 'balance'])
+    for (const row of records) expect(row).toMatchObject({ quota: 0, details: { costs: { actual: null } } })
     for (const { details } of records.slice(4)) expect(details).not.toHaveProperty('subscriptionPlanTitle')
     expect(JSON.stringify(records)).not.toContain('private-')
   })
@@ -452,6 +453,7 @@ describe('Sub2API RelayBackend adapter', () => {
     expect(records).toHaveLength(items.length)
     for (const { details } of records) {
       expect(details.billingType).toBeNull()
+      expect(details.costs?.actual).toBeNull()
       expect(details).not.toHaveProperty('subscriptionPlanTitle')
     }
   })
