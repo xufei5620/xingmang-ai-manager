@@ -94,6 +94,7 @@ export function createMockUiBackend(options?: MockUiBackendOptions): MockUiBacke
   const chatController = createMockChatService({
     ...stateReader,
     hasAvailableFunds: () => billingController.hasAvailableFunds(),
+    getFundsStatus: () => billingController.getFundsStatus(),
   })
 
   let transitionSeq = 0
@@ -216,5 +217,5 @@ export function createMockUiBackend(options?: MockUiBackendOptions): MockUiBacke
 }
 
 export { createMockBillingService, createMockChatService }
-export type { MockBillingController, MockBillingStateReader } from './billing-mock'
+export type { MockBillingController, MockBillingFundsStatus, MockBillingStateReader } from './billing-mock'
 export type { MockChatController, MockChatScenarioId, MockChatStateReader } from './chat-mock'

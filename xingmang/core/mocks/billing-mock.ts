@@ -28,9 +28,17 @@ export interface MockBillingStateReader {
   now?(): Date
 }
 
+export interface MockBillingFundsStatus {
+  readonly available: boolean
+  readonly billingPreference: SubscriptionBillingPreference | null
+  readonly hasWalletFunds: boolean
+  readonly hasUsableSubscription: boolean
+}
+
 export interface MockBillingController {
   readonly service: BillingDomainService
   hasAvailableFunds(): boolean
+  getFundsStatus(): MockBillingFundsStatus
   resetStateForStateChange(): void
   resetStateForAccountSwitch(): void
   broadcastAccountReset(lease: UiAccountLease | null, targetRevision: number): void
@@ -325,21 +333,23 @@ export function createMockBillingService(reader: MockBillingStateReader): MockBi
     }
   }
 
-  function emit(event: BillingDomainEvent): void {
-    const rev = reader.getSessionRevision()
-    if (event.sessionRevision !== rev) {
+  function emitSequence(sessionRevision: number, events: readonly BillingDomainEvent[]): void {
+    if (events.length === 0 || sessionRevision !== reader.getSessionRevision()) {
       return
     }
-    if (activeDispatchRevision !== null && event.sessionRevision === activeDispatchRevision) {
-      sameRevisionQueue.push(event)
+    const matching = events.filter((event) => event.sessionRevision === sessionRevision)
+    if (matching.length === 0) {
+      return
+    }
+    if (activeDispatchRevision !== null && sessionRevision === activeDispatchRevision) {
+      sameRevisionQueue.push(...matching)
       return
     }
     const prevDispatchRevision = activeDispatchRevision
     const prevQueue = sameRevisionQueue
-    activeDispatchRevision = event.sessionRevision
-    sameRevisionQueue = []
+    activeDispatchRevision = sessionRevision
+    sameRevisionQueue = [...matching]
     try {
-      dispatchSingleEvent(event)
       while (sameRevisionQueue.length > 0) {
         if (reader.getSessionRevision() !== activeDispatchRevision) {
           sameRevisionQueue = []
@@ -352,6 +362,10 @@ export function createMockBillingService(reader: MockBillingStateReader): MockBi
       activeDispatchRevision = prevDispatchRevision
       sameRevisionQueue = prevDispatchRevision === reader.getSessionRevision() ? prevQueue : []
     }
+  }
+
+  function emit(event: BillingDomainEvent): void {
+    emitSequence(event.sessionRevision, [event])
   }
 
   function buildSeedSubscriptions(scenario: MockChatScenarioId, siteId: UiSiteId): SubscriptionRecord[] {
@@ -606,15 +620,42 @@ export function createMockBillingService(reader: MockBillingStateReader): MockBi
     }
   }
 
+  function isSubscriptionCurrentlyActive(sub: SubscriptionRecord, nowMs: number): boolean {
+    if (sub.status !== 'active') return false
+    const endsMs = Date.parse(sub.endsAt)
+    return Number.isFinite(endsMs) && endsMs > nowMs
+  }
+
+  function resolveSubscriptionsAtNow(): {
+    readonly active: readonly SubscriptionRecord[]
+    readonly all: readonly SubscriptionRecord[]
+  } {
+    const nowMs = nowDate().getTime()
+    const active: SubscriptionRecord[] = []
+    const all: SubscriptionRecord[] = []
+    for (const sub of activeSubscriptions) {
+      if (isSubscriptionCurrentlyActive(sub, nowMs)) {
+        active.push(sub)
+        all.push(sub)
+      } else {
+        const normalized: SubscriptionRecord =
+          sub.status === 'active' ? { ...sub, status: 'expired' } : sub
+        all.push(normalized)
+      }
+    }
+    return { active, all }
+  }
+
   function currentSubscriptionSnapshot(): SubscriptionSelfSnapshot {
     const plans = buildPlans(reader.getScenario(), reader.getSiteId())
+    const { active, all } = resolveSubscriptionsAtNow()
     const state: SubscriptionStateKind =
-      plans.length === 0 ? 'no-subscription' : activeSubscriptions.length === 0 ? 'unsubscribed' : 'subscribed'
+      plans.length === 0 ? 'no-subscription' : active.length === 0 ? 'unsubscribed' : 'subscribed'
     return {
       state,
       billingPreference,
-      activeSubscriptions,
-      allSubscriptions: activeSubscriptions,
+      activeSubscriptions: active,
+      allSubscriptions: all,
     }
   }
 
@@ -754,10 +795,10 @@ export function createMockBillingService(reader: MockBillingStateReader): MockBi
       }
       const snapshot = currentBalanceSnapshot(siteId)
       const rev = auth.data.sessionRevision
-      emit({ type: 'balance-changed', sessionRevision: rev, balance: snapshot })
-      if (reader.getSessionRevision() === rev && reader.getLease()?.userId === auth.data.userId) {
-        emit({ type: 'usage-changed', sessionRevision: rev, scope: 'redemption' })
-      }
+      emitSequence(rev, [
+        { type: 'balance-changed', sessionRevision: rev, balance: snapshot },
+        { type: 'usage-changed', sessionRevision: rev, scope: 'redemption' },
+      ])
       return uiOk({ quotaAdded, type: 'balance' })
     },
 
@@ -951,10 +992,10 @@ export function createMockBillingService(reader: MockBillingStateReader): MockBi
         },
       ]
       const rev = auth.data.sessionRevision
-      emit({ type: 'balance-changed', sessionRevision: rev, balance: currentBalanceSnapshot(siteId) })
-      if (reader.getSessionRevision() === rev && reader.getLease()?.userId === auth.data.userId) {
-        emit({ type: 'subscription-changed', sessionRevision: rev, subscription: currentSubscriptionSnapshot() })
-      }
+      emitSequence(rev, [
+        { type: 'balance-changed', sessionRevision: rev, balance: currentBalanceSnapshot(siteId) },
+        { type: 'subscription-changed', sessionRevision: rev, subscription: currentSubscriptionSnapshot() },
+      ])
       return uiOk({ purchased: true })
     },
 
@@ -985,24 +1026,45 @@ export function createMockBillingService(reader: MockBillingStateReader): MockBi
     },
   }
 
+  function getFundsStatusImpl(): MockBillingFundsStatus {
+    const scenario = reader.getScenario()
+    const lease = reader.getLease()
+    if (scenario === 'unauthenticated' || !lease) {
+      return {
+        available: false,
+        billingPreference,
+        hasWalletFunds: false,
+        hasUsableSubscription: false,
+      }
+    }
+    const siteId = reader.getSiteId()
+    const hasWalletFunds = siteId === 'xm' ? xmBalanceQuotaRaw > 0 : apiBalanceUsd > 0
+    const { active } = resolveSubscriptionsAtNow()
+    const hasUsableSubscription = active.some(
+      (sub) =>
+        sub.remainingQuotaStatus === 'unlimited' ||
+        sub.remainingQuotaStatus === 'unknown' ||
+        (sub.remainingAmount !== null && sub.remainingAmount > 0),
+    )
+    const available =
+      billingPreference === 'subscription_only'
+        ? hasUsableSubscription
+        : billingPreference === 'wallet_only'
+          ? hasWalletFunds
+          : hasWalletFunds || hasUsableSubscription
+    return {
+      available,
+      billingPreference,
+      hasWalletFunds,
+      hasUsableSubscription,
+    }
+  }
+
   return {
     service,
+    getFundsStatus: getFundsStatusImpl,
     hasAvailableFunds() {
-      const scenario = reader.getScenario()
-      const lease = reader.getLease()
-      if (scenario === 'unauthenticated' || !lease) return false
-      const siteId = reader.getSiteId()
-      const hasWalletFunds = siteId === 'xm' ? xmBalanceQuotaRaw > 0 : apiBalanceUsd > 0
-      if (billingPreference !== 'subscription_only' && hasWalletFunds) return true
-      if (billingPreference === 'wallet_only') return false
-      const nowMs = nowDate().getTime()
-      return activeSubscriptions.some((sub) => {
-        if (sub.status !== 'active') return false
-        const endsMs = Date.parse(sub.endsAt)
-        if (!Number.isFinite(endsMs) || endsMs <= nowMs) return false
-        if (sub.remainingQuotaStatus === 'unlimited' || sub.remainingQuotaStatus === 'unknown') return true
-        return sub.remainingAmount !== null && sub.remainingAmount > 0
-      })
+      return getFundsStatusImpl().available
     },
     resetStateForStateChange() {
       resetAccountData(false)

@@ -55,6 +55,8 @@ import {
   type UiUnsubscribe,
 } from '../common'
 
+import type { MockBillingFundsStatus } from './billing-mock'
+
 export type MockChatScenarioId =
   | 'ready'
   | 'unauthenticated'
@@ -79,6 +81,7 @@ export interface MockChatStateReader {
   isOwnDeepSeekCredentialConfigured?(lease: UiAccountLease | null): boolean
   isSiteDeepSeekAvailable?(): boolean
   hasAvailableFunds?(): boolean
+  getFundsStatus?(): MockBillingFundsStatus
   now?(): Date
   getTurnStepDelayMs?(): number
 }
@@ -118,6 +121,7 @@ interface ActiveTurnHandle {
   readonly turnId: string
   readonly sessionRevision: number
   cancelled: boolean
+  scheduled: boolean
   readonly timers: ReturnType<typeof setTimeout>[]
   readonly steps: Array<() => void>
 }
@@ -141,6 +145,42 @@ const VALID_ATTACHMENT_SOURCES = new Set<ChatAttachmentSource>(['dialog', 'paste
 const SKILL_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/
 const SAFE_MIME_TYPE_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9.+-]{0,63}\/[a-zA-Z0-9][a-zA-Z0-9.+-]{0,127}$/
 const SENSITIVE_DISPLAY_PREFIX_PATTERN = /(?:^|\b)(?:sk-|ghp_|gho_|ghu_|ghs_|AKIA|Bearer\s+)/i
+const NON_TEXT_BINARY_MIME_PREFIXES = ['audio/', 'video/', 'font/'] as const
+const NON_TEXT_BINARY_MIME_EXACT = new Set([
+  'application/octet-stream',
+  'application/pdf',
+  'application/zip',
+  'application/gzip',
+  'application/x-tar',
+])
+
+function isImageMimeType(mimeType: string | undefined): boolean {
+  return typeof mimeType === 'string' && mimeType.trim().toLowerCase().startsWith('image/')
+}
+
+function isImageAttachment(item: { readonly kind: ChatAttachmentKind; readonly mimeType?: string }): boolean {
+  return item.kind === 'image' || isImageMimeType(item.mimeType)
+}
+
+function validateAttachmentKindAndMime(kind: ChatAttachmentKind, mimeType: string | undefined): string | null {
+  if (!mimeType) return null
+  const lower = mimeType.trim().toLowerCase()
+  const imageMime = lower.startsWith('image/')
+  if (kind === 'image' && !imageMime) {
+    return '附件类型与媒体格式不一致，图片附件仅支持 image/* 媒体类型。'
+  }
+  if (kind !== 'image' && imageMime) {
+    return '附件类型与媒体格式不一致，图片媒体类型必须标注为 image。'
+  }
+  if (
+    kind === 'text' &&
+    (NON_TEXT_BINARY_MIME_PREFIXES.some((prefix) => lower.startsWith(prefix)) ||
+      NON_TEXT_BINARY_MIME_EXACT.has(lower))
+  ) {
+    return '附件类型与媒体格式不一致，纯文本附件不支持该二进制或音视频媒体类型。'
+  }
+  return null
+}
 
 function validateSafeDisplayLabel(raw: unknown): string | null {
   if (typeof raw !== 'string') return null
@@ -1004,6 +1044,14 @@ function validateQuestionAnswers(
   return null
 }
 
+function buildModelSwitchedContextUsage(model: ChatModelOption | null): ChatContextUsage {
+  const windowTokens = model?.contextWindowTokens
+  if (typeof windowTokens === 'number' && Number.isFinite(windowTokens) && windowTokens > 0) {
+    return { status: 'window-only', windowTokens, reason: 'usage-unreported' }
+  }
+  return { status: 'unknown', reason: 'provider-unreported' }
+}
+
 function buildPostReplyContextUsage(
   scenario: MockChatScenarioId,
   model: ChatModelOption | null,
@@ -1132,22 +1180,15 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
     const prevDispatchRevision = activeDispatchRevision
     const prevQueue = sameRevisionQueue
     activeDispatchRevision = sessionRevision
-    sameRevisionQueue = []
+    sameRevisionQueue = [...matching]
     try {
-      for (const item of matching) {
+      while (sameRevisionQueue.length > 0) {
         if (currentRevision() !== activeDispatchRevision) {
           sameRevisionQueue = []
           break
         }
-        dispatchSingleEvent(item)
-        while (sameRevisionQueue.length > 0) {
-          if (currentRevision() !== activeDispatchRevision) {
-            sameRevisionQueue = []
-            break
-          }
-          const queued = sameRevisionQueue.shift()!
-          dispatchSingleEvent(queued)
-        }
+        const queued = sameRevisionQueue.shift()!
+        dispatchSingleEvent(queued)
       }
     } finally {
       activeDispatchRevision = prevDispatchRevision
@@ -1438,7 +1479,7 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
     if (!model || model.supportsImages) {
       return []
     }
-    const imageItems = items.filter((item) => item.kind === 'image')
+    const imageItems = items.filter((item) => isImageAttachment(item))
     if (imageItems.length === 0) {
       return []
     }
@@ -1955,10 +1996,14 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
           }
           cleanMime = draft.mimeType.trim()
         }
+        const kindMimeErr = validateAttachmentKindAndMime(draft.kind, cleanMime)
+        if (kindMimeErr) {
+          return uiErr('INVALID_INPUT', kindMimeErr)
+        }
         if (!Number.isFinite(draft.sizeBytes) || draft.sizeBytes <= 0) {
           return uiErr('INVALID_INPUT', '附件大小必须为大于 0 的有效字节数。')
         }
-        if (draft.kind === 'image' && targetModel && !targetModel.supportsImages) {
+        if (isImageAttachment({ kind: draft.kind, mimeType: cleanMime }) && targetModel && !targetModel.supportsImages) {
           return uiErr(
             'ATTACHMENT_IMAGES_UNSUPPORTED',
             `当前所选模型（${targetModel.displayName}）不支持接收图片，请切换支持图片的模型或改传文字与文件。`,
@@ -2276,6 +2321,10 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
       )
       if (!attachmentInspect.ok) return attachmentInspect.error
       const nextModel = provider.models.find((m) => m.id === modelCheck.modelId) ?? null
+      const modelChanged = modelCheck.modelId !== entry.detail.modelId
+      const nextContextUsage = modelChanged
+        ? buildModelSwitchedContextUsage(nextModel)
+        : entry.detail.contextUsage
 
       entry.detail = {
         ...entry.detail,
@@ -2283,9 +2332,36 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
         reasoningEffort: modelCheck.reasoningEffort,
         permissionMode: permCheck.mode,
         interactionMode: interCheck.mode,
+        contextUsage: nextContextUsage,
         updatedAt: nowIso(),
       }
-      emit({ type: 'conversation-updated', sessionRevision: lease.sessionRevision, conversation: toSummary(entry.detail) })
+      const rev = lease.sessionRevision
+      const isSameScope = (): boolean =>
+        currentRevision() === rev &&
+        requireAuthenticated()?.userId === lease.userId &&
+        conversations.get(entry.detail.conversationId) === entry
+      emitSequence(rev, [
+        ...(modelChanged
+          ? [
+              {
+                event: {
+                  type: 'context-usage-updated' as const,
+                  sessionRevision: rev,
+                  conversationId: entry.detail.conversationId,
+                  contextUsage: nextContextUsage,
+                },
+              },
+            ]
+          : []),
+        {
+          event: {
+            type: 'conversation-updated',
+            sessionRevision: rev,
+            conversation: toSummary(entry.detail),
+          },
+          stillValid: isSameScope,
+        },
+      ])
       return uiOk<ChatProviderOptionsSnapshot>({
         providerId: provider.id,
         availability: provider.availability,
@@ -2350,14 +2426,34 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
       }
 
       if (entry.detail.billingSourceKind === 'xingmang-account') {
-        const hasFunds = reader.hasAvailableFunds ? reader.hasAvailableFunds() : scenario !== 'zero-balance'
-        if (!hasFunds) {
+        const fundsStatus: MockBillingFundsStatus = reader.getFundsStatus
+          ? reader.getFundsStatus()
+          : {
+              available: reader.hasAvailableFunds ? reader.hasAvailableFunds() : scenario !== 'zero-balance',
+              billingPreference: null,
+              hasWalletFunds: scenario !== 'zero-balance',
+              hasUsableSubscription: false,
+            }
+        if (!fundsStatus.available) {
+          let customerMessage = '当前账号可用余额不足且没有有效订阅，请先充值或购买订阅。'
+          let actionHint: 'topup' | 'none' = 'topup'
+          if (fundsStatus.billingPreference === 'subscription_only') {
+            actionHint = 'none'
+            customerMessage = fundsStatus.hasWalletFunds
+              ? '当前账号已设置为「只用订阅」，暂无可用或未到期的订阅套餐（现有余额不会自动扣费）；请续购订阅套餐，或在订阅设置中更改扣费偏好后再发送。'
+              : '当前账号已设置为「只用订阅」，暂无可用或未到期的订阅套餐；请先购买或续费订阅套餐，或在订阅设置中更改扣费偏好后再发送。'
+          } else if (fundsStatus.billingPreference === 'wallet_only') {
+            actionHint = 'topup'
+            customerMessage = fundsStatus.hasUsableSubscription
+              ? '当前账号已设置为「只用余额」，当前钱包余额不足（不会自动抵扣已有订阅）；请先充值，或在订阅设置中更改扣费偏好后再发送。'
+              : '当前账号已设置为「只用余额」，当前钱包余额不足，请先充值后再发送。'
+          }
           return uiOk<ChatSendMessageResult>({
             accepted: false,
             blocked: {
               code: 'INSUFFICIENT_BALANCE',
-              customerMessage: '当前账号可用余额不足且没有有效订阅，请先充值或购买订阅。',
-              actionHint: 'topup',
+              customerMessage,
+              actionHint,
             },
           })
         }
@@ -2389,6 +2485,11 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
           if (typeof item.name === 'string' && item.name.trim() && validateSafeDisplayLabel(item.name) === null) {
             return uiErr('INVALID_INPUT', '附件名称不能包含本地目录位置、敏感凭据前缀或非法字符。')
           }
+          if (item.mimeType !== undefined) {
+            if (typeof item.mimeType !== 'string' || !SAFE_MIME_TYPE_PATTERN.test(item.mimeType.trim())) {
+              return uiErr('INVALID_INPUT', '附件类型格式有误。')
+            }
+          }
           const staged = stagedAttachments.get(id)
           if (!staged) {
             return uiErr('ATTACHMENT_NOT_FOUND', '指定的附件不存在或已失效，请重新选择附件。')
@@ -2399,7 +2500,17 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
           if (staged.conversationId !== null && staged.conversationId !== entry.detail.conversationId) {
             return uiErr('ATTACHMENT_NOT_FOUND', '该附件不属于当前对话，请重新选择附件。')
           }
+          if (item.kind !== undefined && item.kind !== staged.ref.kind) {
+            return uiErr('INVALID_INPUT', '附件类型与已暂存附件不一致，请重新选择附件。')
+          }
+          if (item.mimeType !== undefined && item.mimeType.trim() !== (staged.ref.mimeType ?? '')) {
+            return uiErr('INVALID_INPUT', '附件媒体类型与已暂存附件不一致，请重新选择附件。')
+          }
           const ref = toSafeAttachmentRef(staged.ref)
+          const refMimeErr = validateAttachmentKindAndMime(ref.kind, ref.mimeType)
+          if (refMimeErr) {
+            return uiErr('INVALID_INPUT', refMimeErr)
+          }
           if (!ref.name || !DEFAULT_ATTACHMENT_LIMITS.allowedKinds.includes(ref.kind)) {
             return uiErr('INVALID_INPUT', '附件名称或类型格式有误。')
           }
@@ -2482,7 +2593,7 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
       if (!interCheck.ok) return interCheck.error
 
       const targetModel = provider.models.find((m) => m.id === modelCheck.modelId) ?? null
-      if (attachments?.some((item) => item.kind === 'image') && targetModel && !targetModel.supportsImages) {
+      if (attachments?.some((item) => isImageAttachment(item)) && targetModel && !targetModel.supportsImages) {
         return uiErr(
           'ATTACHMENT_IMAGES_UNSUPPORTED',
           `当前所选模型（${targetModel.displayName}）不支持接收图片，请手动移除已选图片或切换到支持图片的模型后再发送。`,
@@ -2517,6 +2628,11 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
         status: 'completed',
       }
 
+      const modelChanged = modelCheck.modelId !== entry.detail.modelId
+      const switchedContextUsage = modelChanged
+        ? buildModelSwitchedContextUsage(targetModel)
+        : entry.detail.contextUsage
+
       entry.detail = {
         ...entry.detail,
         runState: 'running',
@@ -2525,6 +2641,7 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
         reasoningEffort: modelCheck.reasoningEffort,
         permissionMode: permCheck.mode,
         interactionMode: interCheck.mode,
+        contextUsage: switchedContextUsage,
         updatedAt: timestamp,
         messages: [...entry.detail.messages, userMessage],
       }
@@ -2541,6 +2658,7 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
         turnId,
         sessionRevision: rev,
         cancelled: false,
+        scheduled: false,
         timers: [],
         steps: [],
       }
@@ -2570,6 +2688,19 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
             message: userMessage,
           },
         },
+        ...(modelChanged
+          ? [
+              {
+                event: {
+                  type: 'context-usage-updated' as const,
+                  sessionRevision: rev,
+                  conversationId: entry.detail.conversationId,
+                  contextUsage: switchedContextUsage,
+                },
+                stillValid: isSameScope,
+              },
+            ]
+          : []),
         {
           event: {
             type: 'conversation-updated',
@@ -2734,23 +2865,29 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
           status: 'completed',
         }
         const withoutStreaming = entry.detail.messages.filter((m) => m.messageId !== assistantId)
+        const modelUnchanged = entry.detail.modelId === modelCheck.modelId
+        const finalContext = modelUnchanged ? nextContext : entry.detail.contextUsage
         entry.detail = {
           ...entry.detail,
           runState: 'idle',
           activeTurnId: null,
-          contextUsage: nextContext,
+          contextUsage: finalContext,
           updatedAt: doneAt,
           messages: [...withoutStreaming, assistantMessage],
         }
         emitSequence(rev, [
-          {
-            event: {
-              type: 'context-usage-updated',
-              sessionRevision: rev,
-              conversationId: entry.detail.conversationId,
-              contextUsage: nextContext,
-            },
-          },
+          ...(modelUnchanged
+            ? [
+                {
+                  event: {
+                    type: 'context-usage-updated' as const,
+                    sessionRevision: rev,
+                    conversationId: entry.detail.conversationId,
+                    contextUsage: finalContext,
+                  },
+                },
+              ]
+            : []),
           {
             event: {
               type: 'turn-completed',
@@ -2758,7 +2895,7 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
               conversationId: entry.detail.conversationId,
               turnId,
               message: assistantMessage,
-              contextUsage: nextContext,
+              contextUsage: finalContext,
             },
             stillValid: isSameScope,
           },
@@ -2774,6 +2911,7 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
       }
 
       handle.steps.push(step1, step2)
+      handle.scheduled = true
       const delayMs = reader.getTurnStepDelayMs ? Math.max(1, reader.getTurnStepDelayMs()) : 20
       handle.timers.push(
         setTimeout(() => {
@@ -3173,7 +3311,16 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
     },
     async flushTurns() {
       const handles = [...activeTurns.values()]
+      if (activeDispatchRevision !== null) {
+        await Promise.resolve()
+      }
       for (const handle of handles) {
+        if (handle.cancelled || activeTurns.get(handle.conversationId) !== handle) {
+          continue
+        }
+        if (!handle.scheduled && handle.steps.length === 0) {
+          continue
+        }
         while (
           !handle.cancelled &&
           activeTurns.get(handle.conversationId) === handle &&
@@ -3182,7 +3329,9 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
           const step = handle.steps.shift()
           step?.()
         }
-        clearHandle(handle)
+        if (activeTurns.get(handle.conversationId) === handle && handle.scheduled) {
+          clearHandle(handle)
+        }
       }
     },
   }
