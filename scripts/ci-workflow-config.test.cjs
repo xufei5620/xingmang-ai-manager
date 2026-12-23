@@ -2806,7 +2806,7 @@ test('vendor-canvas-build and 8-shard vendor-orca-test are wired cleanly with pi
   const canvasRuns = canvasJob.steps.map((step) => String(step.run || ''))
   assert.ok(canvasRuns.some((cmd) => cmd.includes('npx --yes pnpm@12.6.0 install --frozen-lockfile')))
   assert.ok(canvasRuns.some((cmd) => cmd.includes('npx --yes pnpm@12.6.0 run build:xm')))
-  assert.ok(canvasRuns.some((cmd) => cmd.includes('xm-ui-manifest.json')))
+  assert.ok(canvasRuns.some((cmd) => cmd.includes('xm-ui-manifest.json') && cmd.includes('manifest.files')))
 
   const orcaJob = workflow.jobs['vendor-orca-test']
   assert.ok(orcaJob)

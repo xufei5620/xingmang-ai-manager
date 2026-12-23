@@ -1291,7 +1291,7 @@ jobs:
             throw new Error('missing vendor/infinite-canvas/dist-xm-ui/index.html')
           }
           const manifest = JSON.parse(fs.readFileSync('vendor/infinite-canvas/dist-xm-ui/xm-ui-manifest.json', 'utf8'))
-          if (manifest.schemaVersion !== 1 || manifest.target !== 'xingmang-canvas-pure-ui' || !(manifest.fileCount > 0)) {
+          if (manifest.schemaVersion !== 1 || manifest.target !== 'xingmang-canvas-pure-ui' || !Array.isArray(manifest.files) || manifest.files.length === 0 || !Array.isArray(manifest.forbiddenPatternsChecked) || manifest.forbiddenPatternsChecked.length === 0) {
             throw new Error('unexpected xm-ui-manifest.json: ' + JSON.stringify(manifest))
           }
           "

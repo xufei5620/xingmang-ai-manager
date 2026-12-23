@@ -94,6 +94,7 @@
 | `vendor/orca/config/scripts/ci/main-push-lint/ci-main-push-changed-lint.test.mjs` | `@2c4d6387` | 修改（+0/-31 行） | G | `2616-2`：移除末尾 2 条读取已裁 `.github/workflows/main-push-lint.yml` 的用例与无用 `readFileSync` 导入，保留全部 9 条逻辑校验 |
 | `vendor/orca/src/main/bots/bot-failure-codes.test.ts` | `@2c4d6387` | 修改（+1/-4 行） | G | `2616-2`：移除已裁 `mobile/src/i18n/locales/en.json` 循环项，保留桌面英文词条校验 |
 | `vendor/orca/src/shared/bots/bot-template-text.test.ts` | `@2c4d6387` | 修改（+1/-1 行） | G | `2616-2`：移除已裁 `mobile/src/i18n/locales/en.json` 参数化项 |
+| `vendor/orca/src/main/native-chat/agent-session-wire/observations/structured-agent-session-usage-limit-switch.test.ts` | `@2c4d6387` | 修改（+1/-1 行） | G | `2616-2`：从非渲染层目录扫描清单移除已裁 `'mobile'` 目录，保留全部桌面非渲染目录守卫断言 |
 | `vendor/orca/src/shared/bots/bot-app-lines.test.ts` | `@2c4d6387` | 修改（+9/-12 行） | G | `2616-2`：移除 `mobile/.../en.json`，将 `de.json` 断言迁至正式 `zh.json` |
 | `vendor/orca/src/renderer/src/lib/host-copy/host-copy-text.test.ts` | `@2c4d6387` | 修改（+1/-16 行） | G | `2616-2`：移除 `mobile/.../en.json` 断言与对应无用导入，保留桌面与其余本地化用例 |
 | `vendor/orca/src/main/rate-limits/providers/rate-limit-provider-error-catalog.test.ts` | `@2c4d6387` | 修改（+16/-16 行） | G | `2616-2`：移除 `mobile` 目录循环项并将 `zh-Hant.json` 迁至 `zh.json` |
