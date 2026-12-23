@@ -4,6 +4,7 @@ import type {
   ChatConversationListPage,
   ChatConversationSummary,
   ChatCreateConversationInput,
+  ChatDefaultProviderSnapshot,
   ChatDomainEvent,
   ChatDomainService,
   ChatErrorCode,
@@ -20,13 +21,22 @@ import type {
   ChatProviderCatalogSnapshot,
   ChatProviderOption,
   ChatProviderOptionsSnapshot,
+  ChatQuestionPromptRequest,
   ChatSendMessageInput,
   ChatSendMessageResult,
   ChatStopTurnResult,
   ChatUpdateConversationOptionsInput,
   ChatUpdateDefaultsInput,
 } from '../chat-contract'
-import { uiErr, uiOk, type UiAccountLease, type UiPlatformId, type UiResult, type UiSiteId, type UiUnsubscribe } from '../common'
+import {
+  uiErr,
+  uiOk,
+  type UiAccountLease,
+  type UiPlatformId,
+  type UiResult,
+  type UiSiteId,
+  type UiUnsubscribe,
+} from '../common'
 
 export type MockChatScenarioId =
   | 'ready'
@@ -45,6 +55,10 @@ export interface MockChatStateReader {
   getLease(): UiAccountLease | null
   getSiteId(): UiSiteId
   getPlatform(): UiPlatformId
+  getSessionRevision(): number
+  getRemovedProviders?(): readonly string[]
+  now?(): Date
+  getTurnStepDelayMs?(): number
 }
 
 interface MutableConversationState {
@@ -59,9 +73,27 @@ interface StoredProviderDefaults {
   updatedAt: string
 }
 
+interface StoredDefaultProvider {
+  providerId: string
+  updatedAt: string
+}
+
+interface ActiveTurnHandle {
+  readonly conversationId: string
+  readonly turnId: string
+  readonly sessionRevision: number
+  cancelled: boolean
+  readonly timers: ReturnType<typeof setTimeout>[]
+  readonly steps: Array<() => void>
+}
+
 const CONSERVATIVE_MAX_PERMISSION: ChatPermissionMode = 'ask'
 
-function buildProviderCatalog(scenario: MockChatScenarioId, platform: UiPlatformId): readonly ChatProviderOption[] {
+function buildProviderCatalog(
+  scenario: MockChatScenarioId,
+  platform: UiPlatformId,
+  removedProviders: readonly string[] = [],
+): readonly ChatProviderOption[] {
   const availability = scenario === 'tool-not-installed' ? 'not-installed' : 'ready'
   const unavailableReason =
     scenario === 'tool-not-installed' ? '尚未安装该工具，完成安装与配置后即可开启对话。' : undefined
@@ -174,7 +206,7 @@ function buildProviderCatalog(scenario: MockChatScenarioId, platform: UiPlatform
 
   const crossAccountNote = '工具自身的桌面端与命令行不区分星芒账号，切换星芒账号后原生端仍会列出本机全部记录。'
 
-  return [
+  const catalog: ChatProviderOption[] = [
     {
       id: 'claude',
       displayName: 'Claude Code',
@@ -282,6 +314,10 @@ function buildProviderCatalog(scenario: MockChatScenarioId, platform: UiPlatform
       },
     },
   ]
+
+  if (removedProviders.length === 0) return catalog
+  const removedSet = new Set(removedProviders)
+  return catalog.filter((p) => !removedSet.has(p.id))
 }
 
 function resolveDefaultEffort(model: ChatModelOption): string | null {
@@ -295,43 +331,52 @@ function toSummary(detail: ChatConversationDetail): ChatConversationSummary {
   return summary
 }
 
+function scopedId(base: string, sessionRevision: number): string {
+  return sessionRevision === 1 ? base : `${base}-r${sessionRevision}`
+}
+
 function buildSeedConversations(
   scenario: MockChatScenarioId,
   lease: UiAccountLease,
   providers: readonly ChatProviderOption[],
+  nowIso: string,
 ): MutableConversationState[] {
-  const claude = providers.find((p) => p.id === 'claude')!
-  const codex = providers.find((p) => p.id === 'codex')!
+  const claude = providers.find((p) => p.id === 'claude') ?? providers[0]
+  const codex = providers.find((p) => p.id === 'codex') ?? providers[0]
+  if (!claude || !codex) return []
+
   const owner = { siteId: lease.siteId, userId: lease.userId }
-  const now = '2026-12-24T01:20:00.000Z'
+  const rev = lease.sessionRevision
 
   if (scenario === 'context-unknown') {
+    const runningTurnId = `turn-ctx-r${rev}-1`
     return [
       {
         detail: {
-          conversationId: 'conv-ctx-before-reply',
+          conversationId: scopedId('conv-ctx-before-reply', rev),
           owner,
-          providerId: 'claude',
+          providerId: claude.id,
           title: '首条回复前（上下文未知）',
           projectLabel: 'workspace-demo',
           runState: 'running',
-          modelId: 'claude-sonnet-4-6',
-          reasoningEffort: 'medium',
+          activeTurnId: runningTurnId,
+          modelId: claude.models[0]?.id ?? null,
+          reasoningEffort: claude.models[0] ? resolveDefaultEffort(claude.models[0]) : null,
           permissionMode: 'ask',
           interactionMode: 'default',
           contextUsage: { status: 'unknown', reason: 'before-first-reply' },
           hasPendingRequest: false,
           nativeAppAccess: claude.nativeAppAccess,
-          createdAt: now,
-          updatedAt: now,
+          createdAt: nowIso,
+          updatedAt: nowIso,
           pendingRequest: null,
           messages: [
             {
-              messageId: 'msg-ctx-1',
-              turnId: 'turn-ctx-1',
+              messageId: `msg-ctx-r${rev}-1`,
+              turnId: runningTurnId,
               role: 'user',
               content: '请帮我梳理今天的工作目录结构。',
-              createdAt: now,
+              createdAt: nowIso,
               status: 'completed',
             },
           ],
@@ -339,29 +384,30 @@ function buildSeedConversations(
       },
       {
         detail: {
-          conversationId: 'conv-ctx-window-only',
+          conversationId: scopedId('conv-ctx-window-only', rev),
           owner,
-          providerId: 'codex',
+          providerId: codex.id,
           title: '仅已知上下文窗口上限（待统计用量）',
           projectLabel: 'workspace-demo',
           runState: 'idle',
-          modelId: 'gpt-5.4',
-          reasoningEffort: 'medium',
+          activeTurnId: null,
+          modelId: codex.models[0]?.id ?? null,
+          reasoningEffort: codex.models[0] ? resolveDefaultEffort(codex.models[0]) : null,
           permissionMode: 'ask',
           interactionMode: 'default',
           contextUsage: { status: 'window-only', windowTokens: 200_000, reason: 'usage-unreported' },
           hasPendingRequest: false,
           nativeAppAccess: codex.nativeAppAccess,
-          createdAt: now,
-          updatedAt: now,
+          createdAt: nowIso,
+          updatedAt: nowIso,
           pendingRequest: null,
           messages: [
             {
-              messageId: 'msg-ctx-2',
-              turnId: 'turn-ctx-2',
+              messageId: `msg-ctx-r${rev}-2`,
+              turnId: `turn-ctx-r${rev}-2`,
               role: 'assistant',
               content: '已获取上下文总容量上限，等待首轮用量统计回报。',
-              createdAt: now,
+              createdAt: nowIso,
               status: 'completed',
             },
           ],
@@ -369,21 +415,22 @@ function buildSeedConversations(
       },
       {
         detail: {
-          conversationId: 'conv-ctx-provider-unreported',
+          conversationId: scopedId('conv-ctx-provider-unreported', rev),
           owner,
-          providerId: 'codex',
+          providerId: codex.id,
           title: '底层未上报上下文窗口（状态未知）',
           projectLabel: null,
           runState: 'idle',
-          modelId: 'gpt-5.4',
-          reasoningEffort: 'medium',
+          activeTurnId: null,
+          modelId: codex.models[0]?.id ?? null,
+          reasoningEffort: codex.models[0] ? resolveDefaultEffort(codex.models[0]) : null,
           permissionMode: 'ask',
           interactionMode: 'plan',
           contextUsage: { status: 'unknown', reason: 'provider-unreported' },
           hasPendingRequest: false,
           nativeAppAccess: codex.nativeAppAccess,
-          createdAt: now,
-          updatedAt: now,
+          createdAt: nowIso,
+          updatedAt: nowIso,
           pendingRequest: null,
           messages: [],
         },
@@ -392,19 +439,28 @@ function buildSeedConversations(
   }
 
   if (scenario === 'awaiting-answer') {
+    const permConvId = scopedId('conv-await-permission', rev)
+    const permTurnId = `turn-perm-r${rev}-1`
     const permissionReq: ChatInteractiveRequest = {
       kind: 'permission',
-      requestId: 'req-perm-1',
-      conversationId: 'conv-await-permission',
+      requestId: `req-perm-r${rev}-1`,
+      conversationId: permConvId,
+      turnId: permTurnId,
+      sessionRevision: rev,
       toolName: 'Bash',
       summary: '运行本地只读状态检查命令',
       allowAlwaysSupported: false,
-      createdAt: now,
+      createdAt: nowIso,
     }
+
+    const qConvId = scopedId('conv-await-question', rev)
+    const qTurnId = `turn-q-r${rev}-1`
     const questionReq: ChatInteractiveRequest = {
       kind: 'question',
-      requestId: 'req-q-1',
-      conversationId: 'conv-await-question',
+      requestId: `req-q-r${rev}-1`,
+      conversationId: qConvId,
+      turnId: qTurnId,
+      sessionRevision: rev,
       questions: [
         {
           id: 'target-module',
@@ -418,19 +474,21 @@ function buildSeedConversations(
           ],
         },
       ],
-      createdAt: now,
+      createdAt: nowIso,
     }
+
     return [
       {
         detail: {
-          conversationId: 'conv-await-permission',
+          conversationId: permConvId,
           owner,
-          providerId: 'claude',
+          providerId: claude.id,
           title: '等待权限确认的对话',
           projectLabel: 'workspace-demo',
           runState: 'awaiting-answer',
-          modelId: 'claude-sonnet-4-6',
-          reasoningEffort: 'medium',
+          activeTurnId: permTurnId,
+          modelId: claude.models[0]?.id ?? null,
+          reasoningEffort: claude.models[0] ? resolveDefaultEffort(claude.models[0]) : null,
           permissionMode: 'ask',
           interactionMode: 'default',
           contextUsage: {
@@ -444,16 +502,16 @@ function buildSeedConversations(
           },
           hasPendingRequest: true,
           nativeAppAccess: claude.nativeAppAccess,
-          createdAt: now,
-          updatedAt: now,
+          createdAt: nowIso,
+          updatedAt: nowIso,
           pendingRequest: permissionReq,
           messages: [
             {
-              messageId: 'msg-perm-1',
-              turnId: 'turn-perm-1',
+              messageId: `msg-perm-r${rev}-1`,
+              turnId: permTurnId,
               role: 'user',
               content: '请帮我检查当前目录变更。',
-              createdAt: now,
+              createdAt: nowIso,
               status: 'completed',
             },
           ],
@@ -461,29 +519,30 @@ function buildSeedConversations(
       },
       {
         detail: {
-          conversationId: 'conv-await-question',
+          conversationId: qConvId,
           owner,
-          providerId: 'codex',
+          providerId: codex.id,
           title: '等待用户选择的对话',
           projectLabel: null,
           runState: 'awaiting-answer',
-          modelId: 'gpt-5.4',
+          activeTurnId: qTurnId,
+          modelId: codex.models[0]?.id ?? null,
           reasoningEffort: 'high',
           permissionMode: 'auto',
           interactionMode: 'plan',
           contextUsage: { status: 'unknown', reason: 'before-first-reply' },
           hasPendingRequest: true,
           nativeAppAccess: codex.nativeAppAccess,
-          createdAt: now,
-          updatedAt: now,
+          createdAt: nowIso,
+          updatedAt: nowIso,
           pendingRequest: questionReq,
           messages: [
             {
-              messageId: 'msg-q-1',
-              turnId: 'turn-q-1',
+              messageId: `msg-q-r${rev}-1`,
+              turnId: qTurnId,
               role: 'user',
               content: '协助规划下一步实施顺序。',
-              createdAt: now,
+              createdAt: nowIso,
               status: 'completed',
             },
           ],
@@ -499,40 +558,42 @@ function buildSeedConversations(
       retryable: true,
       actionHint: 'retry' as const,
     }
+    const failTurnId = `turn-fail-r${rev}-1`
     return [
       {
         detail: {
-          conversationId: 'conv-failure-network',
+          conversationId: scopedId('conv-failure-network', rev),
           owner,
-          providerId: 'claude',
+          providerId: claude.id,
           title: '最近一轮响应失败',
           projectLabel: 'workspace-demo',
           runState: 'failed',
-          modelId: 'claude-sonnet-4-6',
-          reasoningEffort: 'medium',
+          activeTurnId: null,
+          modelId: claude.models[0]?.id ?? null,
+          reasoningEffort: claude.models[0] ? resolveDefaultEffort(claude.models[0]) : null,
           permissionMode: 'ask',
           interactionMode: 'default',
           contextUsage: { status: 'unknown', reason: 'provider-unreported' },
           hasPendingRequest: false,
           nativeAppAccess: claude.nativeAppAccess,
-          createdAt: now,
-          updatedAt: now,
+          createdAt: nowIso,
+          updatedAt: nowIso,
           pendingRequest: null,
           messages: [
             {
-              messageId: 'msg-fail-1',
-              turnId: 'turn-fail-1',
+              messageId: `msg-fail-r${rev}-1`,
+              turnId: failTurnId,
               role: 'user',
               content: '总结最近一次分析结果。',
-              createdAt: now,
+              createdAt: nowIso,
               status: 'completed',
             },
             {
-              messageId: 'msg-fail-2',
-              turnId: 'turn-fail-1',
+              messageId: `msg-fail-r${rev}-2`,
+              turnId: failTurnId,
               role: 'system',
               content: failedErr.customerMessage,
-              createdAt: now,
+              createdAt: nowIso,
               status: 'failed',
               failure: failedErr,
             },
@@ -541,21 +602,22 @@ function buildSeedConversations(
       },
       {
         detail: {
-          conversationId: 'conv-failure-guard',
+          conversationId: scopedId('conv-failure-guard', rev),
           owner,
-          providerId: 'codex',
+          providerId: codex.id,
           title: '后台安全拦截示例对话',
           projectLabel: null,
           runState: 'idle',
-          modelId: 'gpt-5.4',
-          reasoningEffort: 'medium',
+          activeTurnId: null,
+          modelId: codex.models[0]?.id ?? null,
+          reasoningEffort: codex.models[0] ? resolveDefaultEffort(codex.models[0]) : null,
           permissionMode: 'ask',
           interactionMode: 'default',
           contextUsage: { status: 'unknown', reason: 'before-first-reply' },
           hasPendingRequest: false,
           nativeAppAccess: codex.nativeAppAccess,
-          createdAt: now,
-          updatedAt: now,
+          createdAt: nowIso,
+          updatedAt: nowIso,
           pendingRequest: null,
           messages: [],
         },
@@ -566,14 +628,15 @@ function buildSeedConversations(
   return [
     {
       detail: {
-        conversationId: 'conv-ready-claude',
+        conversationId: scopedId('conv-ready-claude', rev),
         owner,
-        providerId: 'claude',
+        providerId: claude.id,
         title: '首页示例：梳理本周发布清单',
         projectLabel: 'workspace-demo',
         runState: 'idle',
-        modelId: 'claude-sonnet-4-6',
-        reasoningEffort: 'medium',
+        activeTurnId: null,
+        modelId: claude.models[0]?.id ?? null,
+        reasoningEffort: claude.models[0] ? resolveDefaultEffort(claude.models[0]) : null,
         permissionMode: 'ask',
         interactionMode: 'default',
         contextUsage: {
@@ -590,24 +653,24 @@ function buildSeedConversations(
         },
         hasPendingRequest: false,
         nativeAppAccess: claude.nativeAppAccess,
-        createdAt: now,
-        updatedAt: now,
+        createdAt: nowIso,
+        updatedAt: nowIso,
         pendingRequest: null,
         messages: [
           {
-            messageId: 'msg-ready-1',
-            turnId: 'turn-ready-1',
+            messageId: `msg-ready-r${rev}-1`,
+            turnId: `turn-ready-r${rev}-1`,
             role: 'user',
             content: '请帮我整理一份结构清晰的发布检查清单。',
-            createdAt: now,
+            createdAt: nowIso,
             status: 'completed',
           },
           {
-            messageId: 'msg-ready-2',
-            turnId: 'turn-ready-1',
+            messageId: `msg-ready-r${rev}-2`,
+            turnId: `turn-ready-r${rev}-1`,
             role: 'assistant',
             content: '已为你整理好检查清单，包含版本核对、配置检查与回归测试三部分。',
-            createdAt: now,
+            createdAt: nowIso,
             status: 'completed',
           },
         ],
@@ -615,14 +678,15 @@ function buildSeedConversations(
     },
     {
       detail: {
-        conversationId: 'conv-ready-codex',
+        conversationId: scopedId('conv-ready-codex', rev),
         owner,
-        providerId: 'codex',
+        providerId: codex.id,
         title: '代码分析：接口契约检查',
         projectLabel: 'workspace-demo',
         runState: 'idle',
-        modelId: 'gpt-5.4',
-        reasoningEffort: 'medium',
+        activeTurnId: null,
+        modelId: codex.models[0]?.id ?? null,
+        reasoningEffort: codex.models[0] ? resolveDefaultEffort(codex.models[0]) : null,
         permissionMode: 'ask',
         interactionMode: 'default',
         contextUsage: {
@@ -636,8 +700,8 @@ function buildSeedConversations(
         },
         hasPendingRequest: false,
         nativeAppAccess: codex.nativeAppAccess,
-        createdAt: now,
-        updatedAt: now,
+        createdAt: nowIso,
+        updatedAt: nowIso,
         pendingRequest: null,
         messages: [],
       },
@@ -645,17 +709,71 @@ function buildSeedConversations(
   ]
 }
 
+function validateQuestionAnswers(
+  request: ChatQuestionPromptRequest,
+  answers: Readonly<Record<string, readonly string[]>>,
+): string | null {
+  for (const question of request.questions) {
+    const rawSelection = answers[question.id]
+    if (rawSelection !== undefined && !Array.isArray(rawSelection)) {
+      return `问题“${question.question}”的回答格式有误。`
+    }
+    const selection = rawSelection ?? []
+    if (question.required && selection.length === 0) {
+      return `请先完成必选项“${question.question}”。`
+    }
+    if (!question.multiSelect && selection.length > 1) {
+      return `“${question.question}”仅支持单选，请只选择一项。`
+    }
+    const validLabels = new Set(question.options.map((option) => option.label))
+    const seen = new Set<string>()
+    for (const label of selection) {
+      if (typeof label !== 'string' || !validLabels.has(label)) {
+        return `“${question.question}”包含不在可选项中的答案，请重新选择。`
+      }
+      if (seen.has(label)) {
+        return `“${question.question}”存在重复选项，请重新选择。`
+      }
+      seen.add(label)
+    }
+  }
+  return null
+}
+
 export interface MockChatController {
   readonly service: ChatDomainService
   resetForStateChange(): void
+  refreshCatalog(): void
   emitAccountReset(lease: UiAccountLease | null): void
+  flushTurns(): Promise<void>
 }
 
 export function createMockChatService(reader: MockChatStateReader): MockChatController {
   const listeners = new Set<(event: ChatDomainEvent) => void>()
   let sequence = 10
+  let forkSequence = 0
   let conversations = new Map<string, MutableConversationState>()
   let savedDefaults = new Map<string, StoredProviderDefaults>()
+  let savedDefaultProvider = new Map<string, StoredDefaultProvider>()
+  const activeTurns = new Map<string, ActiveTurnHandle>()
+  const retiredConversations = new Map<string, number>()
+  const retiredRequests = new Map<string, number>()
+
+  function nowDate(): Date {
+    return reader.now ? reader.now() : new Date()
+  }
+
+  function nowIso(): string {
+    return nowDate().toISOString()
+  }
+
+  function currentRevision(): number {
+    return reader.getSessionRevision()
+  }
+
+  function currentRemovedProviders(): readonly string[] {
+    return reader.getRemovedProviders ? reader.getRemovedProviders() : []
+  }
 
   function emit(event: ChatDomainEvent): void {
     for (const listener of listeners) {
@@ -663,33 +781,71 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
     }
   }
 
-  function defaultsKey(lease: UiAccountLease, providerId: string): string {
+  function accountSlot(lease: UiAccountLease): string {
+    return `${lease.siteId}:${lease.userId}`
+  }
+
+  function defaultsSlot(lease: UiAccountLease, providerId: string): string {
     return `${lease.siteId}:${lease.userId}:${providerId}`
   }
 
-  function rebuildSeedState(): void {
+  function cancelAllActiveTurns(): void {
+    for (const handle of activeTurns.values()) {
+      handle.cancelled = true
+      for (const timer of handle.timers) {
+        clearTimeout(timer)
+      }
+    }
+    activeTurns.clear()
+  }
+
+  function retireExistingScope(previousRevision: number): void {
+    for (const [convId, state] of conversations) {
+      if (!retiredConversations.has(convId)) {
+        retiredConversations.set(convId, previousRevision)
+      }
+      if (state.detail.pendingRequest && !retiredRequests.has(state.detail.pendingRequest.requestId)) {
+        retiredRequests.set(state.detail.pendingRequest.requestId, state.detail.pendingRequest.sessionRevision)
+      }
+    }
+  }
+
+  function seedScenarioRecords(clearStoredUserOverrides: boolean, previousRevision: number): void {
+    cancelAllActiveTurns()
+    retireExistingScope(previousRevision)
+
     const scenario = reader.getScenario()
     const lease = reader.getLease()
-    const providers = buildProviderCatalog(scenario, reader.getPlatform())
+    const providers = buildProviderCatalog(scenario, reader.getPlatform(), currentRemovedProviders())
     conversations = new Map()
-    savedDefaults = new Map()
+
+    if (clearStoredUserOverrides) {
+      savedDefaults = new Map()
+      savedDefaultProvider = new Map()
+    }
+
     if (scenario !== 'unauthenticated' && lease) {
-      for (const item of buildSeedConversations(scenario, lease, providers)) {
+      for (const item of buildSeedConversations(scenario, lease, providers, nowIso())) {
         conversations.set(item.detail.conversationId, item)
       }
       if (scenario === 'stale-defaults') {
-        savedDefaults.set(defaultsKey(lease, 'claude'), {
+        const defaultTime = new Date(nowDate().getTime() - 86_400_000).toISOString()
+        savedDefaultProvider.set(accountSlot(lease), {
+          providerId: 'legacy-provider',
+          updatedAt: defaultTime,
+        })
+        savedDefaults.set(defaultsSlot(lease, 'claude'), {
           modelId: 'claude-retired-legacy',
           reasoningEffort: 'retired-max',
           permissionMode: 'retired-bypass',
           interactionMode: 'retired-mode',
-          updatedAt: '2026-12-23T00:00:00.000Z',
+          updatedAt: defaultTime,
         })
       }
     }
   }
 
-  rebuildSeedState()
+  seedScenarioRecords(true, currentRevision())
 
   function requireAuthenticated(): UiAccountLease | null {
     const scenario = reader.getScenario()
@@ -702,8 +858,62 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
     return uiErr('UNAUTHENTICATED', '请先登录当前账号后再使用对话功能。', { actionHint: 'sign-in' })
   }
 
+  function currentCatalog(includeUnverified = true): readonly ChatProviderOption[] {
+    const all = buildProviderCatalog(reader.getScenario(), reader.getPlatform(), currentRemovedProviders())
+    return includeUnverified ? all : all.filter((p) => p.homepageFeatured)
+  }
+
   function findProvider(providerId: string): ChatProviderOption | undefined {
-    return buildProviderCatalog(reader.getScenario(), reader.getPlatform()).find((p) => p.id === providerId)
+    return currentCatalog(true).find((p) => p.id === providerId)
+  }
+
+  function resolveDefaultProviderState(
+    lease: UiAccountLease,
+    allProviders: readonly ChatProviderOption[],
+    visibleProviders: readonly ChatProviderOption[],
+  ): ChatDefaultProviderSnapshot {
+    const stored = savedDefaultProvider.get(accountSlot(lease))
+    const fallbackProvider = visibleProviders[0] ?? allProviders[0] ?? null
+    if (!stored) {
+      return {
+        defaultProviderId: fallbackProvider?.id ?? null,
+        missingNotice: null,
+        updatedAt: nowIso(),
+      }
+    }
+    const matched = allProviders.find((p) => p.id === stored.providerId)
+    if (matched) {
+      return {
+        defaultProviderId: matched.id,
+        missingNotice: null,
+        updatedAt: stored.updatedAt,
+      }
+    }
+    return {
+      defaultProviderId: fallbackProvider?.id ?? null,
+      missingNotice: {
+        field: 'provider',
+        previousValue: stored.providerId,
+        fallbackValue: fallbackProvider?.id ?? null,
+        customerMessage: '原默认对话工具在本次更新后已不可用，已自动回落到当前默认工具。',
+      },
+      updatedAt: stored.updatedAt,
+    }
+  }
+
+  function buildCatalogSnapshot(lease: UiAccountLease | null, includeUnverified: boolean): ChatProviderCatalogSnapshot {
+    const all = currentCatalog(true)
+    const providers = includeUnverified ? all : all.filter((p) => p.homepageFeatured)
+    const defaultState = lease
+      ? resolveDefaultProviderState(lease, all, providers)
+      : { defaultProviderId: providers[0]?.id ?? null, missingNotice: null, updatedAt: nowIso() }
+    return {
+      lease,
+      providers,
+      defaultProviderId: defaultState.defaultProviderId,
+      missingDefaultProviderNotice: defaultState.missingNotice,
+      refreshedAt: nowIso(),
+    }
   }
 
   function validateModelAndEffort(
@@ -733,11 +943,13 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
       return { ok: true, modelId: model.id, reasoningEffort: null }
     }
     const targetEffort =
-      reasoningEffort !== undefined
+      reasoningEffort !== undefined && reasoningEffort !== null
         ? reasoningEffort
-        : modelId && modelId !== fallbackModelId
+        : reasoningEffort === null
           ? resolveDefaultEffort(model)
-          : (fallbackEffort ?? resolveDefaultEffort(model))
+          : modelId && modelId !== fallbackModelId
+            ? resolveDefaultEffort(model)
+            : (fallbackEffort ?? resolveDefaultEffort(model))
     const validEfforts = model.reasoningEfforts ?? []
     if (!targetEffort || !validEfforts.some((e) => e.id === targetEffort)) {
       return {
@@ -785,12 +997,12 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
   }
 
   function resolveProviderDefaults(lease: UiAccountLease, provider: ChatProviderOption): ChatConversationDefaultsSnapshot {
-    const stored = savedDefaults.get(defaultsKey(lease, provider.id))
+    const stored = savedDefaults.get(defaultsSlot(lease, provider.id))
     const defaultModel = provider.models.find((m) => m.isDefault) ?? provider.models[0] ?? null
     const notices: ChatMissingDefaultNotice[] = []
 
     let resolvedModel = defaultModel
-    if (stored?.modelId) {
+    if (stored?.modelId !== null && stored?.modelId !== undefined) {
       const matchedModel = provider.models.find((m) => m.id === stored.modelId)
       if (matchedModel) {
         resolvedModel = matchedModel
@@ -805,7 +1017,7 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
     }
 
     let resolvedEffort: string | null = resolvedModel ? resolveDefaultEffort(resolvedModel) : null
-    if (stored?.reasoningEffort) {
+    if (stored?.reasoningEffort !== null && stored?.reasoningEffort !== undefined) {
       if (resolvedModel?.supportsReasoningEffort && resolvedModel.reasoningEfforts?.some((e) => e.id === stored.reasoningEffort)) {
         resolvedEffort = stored.reasoningEffort
       } else {
@@ -821,7 +1033,7 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
     let resolvedPermission: ChatPermissionMode | null = provider.permissionSupport.supported
       ? provider.permissionSupport.defaultMode
       : null
-    if (stored?.permissionMode) {
+    if (stored?.permissionMode !== null && stored?.permissionMode !== undefined) {
       if (
         provider.permissionSupport.supported &&
         provider.permissionSupport.modes.includes(stored.permissionMode as ChatPermissionMode)
@@ -846,7 +1058,7 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
     let resolvedInteraction: ChatInteractionMode | null = provider.interactionModeSupport.supported
       ? provider.interactionModeSupport.defaultMode
       : null
-    if (stored?.interactionMode) {
+    if (stored?.interactionMode !== null && stored?.interactionMode !== undefined) {
       if (
         provider.interactionModeSupport.supported &&
         provider.interactionModeSupport.modes.includes(stored.interactionMode as ChatInteractionMode)
@@ -869,29 +1081,73 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
       permissionMode: resolvedPermission,
       interactionMode: resolvedInteraction,
       missingNotices: notices,
-      updatedAt: stored?.updatedAt ?? '2026-12-24T01:20:00.000Z',
+      updatedAt: stored?.updatedAt ?? nowIso(),
     }
   }
 
-  function ownedConversation(conversationId: string, lease: UiAccountLease): MutableConversationState | null {
+  function resolveOwnedConversation(
+    conversationId: string,
+    lease: UiAccountLease,
+  ):
+    | { ok: true; entry: MutableConversationState }
+    | { ok: false; error: UiResult<never, ChatErrorCode> } {
     const entry = conversations.get(conversationId)
-    if (!entry) return null
-    if (entry.detail.owner.siteId !== lease.siteId || entry.detail.owner.userId !== lease.userId) return null
-    return entry
+    if (entry) {
+      if (entry.detail.owner.siteId === lease.siteId && entry.detail.owner.userId === lease.userId) {
+        return { ok: true, entry }
+      }
+      return { ok: false, error: uiErr('ACCOUNT_SWITCHED', '当前账号已切换，原对话已不可继续操作。', { actionHint: 'none' }) }
+    }
+    if (retiredConversations.has(conversationId)) {
+      return { ok: false, error: uiErr('ACCOUNT_SWITCHED', '当前账号会话状态已变更，原对话已失效。', { actionHint: 'none' }) }
+    }
+    return { ok: false, error: uiErr('CONVERSATION_NOT_FOUND', '未找到对应的对话记录，或账号已切换。') }
+  }
+
+  function clearHandle(handle: ActiveTurnHandle): void {
+    for (const timer of handle.timers) {
+      clearTimeout(timer)
+    }
+    activeTurns.delete(handle.conversationId)
   }
 
   const service: ChatDomainService = {
     async listProviders(input) {
       const lease = requireAuthenticated()
       if (!lease) return unauthenticatedErr()
-      const all = buildProviderCatalog(reader.getScenario(), reader.getPlatform())
-      const providers = input?.includeUnverified ? all : all.filter((p) => p.homepageFeatured)
-      return uiOk<ChatProviderCatalogSnapshot>({
-        lease,
-        providers,
-        defaultProviderId: providers[0]?.id ?? null,
-        refreshedAt: new Date().toISOString(),
-      })
+      return uiOk<ChatProviderCatalogSnapshot>(buildCatalogSnapshot(lease, Boolean(input?.includeUnverified)))
+    },
+
+    async getDefaultProvider() {
+      const lease = requireAuthenticated()
+      if (!lease) return unauthenticatedErr()
+      const all = currentCatalog(true)
+      const visible = all.filter((p) => p.homepageFeatured)
+      return uiOk(resolveDefaultProviderState(lease, all, visible))
+    },
+
+    async setDefaultProvider(input) {
+      const lease = requireAuthenticated()
+      if (!lease) return unauthenticatedErr()
+      const providerId = typeof input?.providerId === 'string' ? input.providerId.trim() : ''
+      if (!providerId) {
+        return uiErr('INVALID_INPUT', '请指定要设为默认的对话工具。')
+      }
+      const provider = findProvider(providerId)
+      if (!provider) {
+        return uiErr('PROVIDER_UNAVAILABLE', '指定的默认对话工具不存在或暂不可用。')
+      }
+      const updatedAt = nowIso()
+      savedDefaultProvider.set(accountSlot(lease), { providerId: provider.id, updatedAt })
+      const snapshot: ChatDefaultProviderSnapshot = {
+        defaultProviderId: provider.id,
+        missingNotice: null,
+        updatedAt,
+      }
+      const rev = lease.sessionRevision
+      emit({ type: 'default-provider-changed', sessionRevision: rev, snapshot })
+      emit({ type: 'providers-changed', sessionRevision: rev, snapshot: buildCatalogSnapshot(lease, false) })
+      return uiOk(snapshot)
     },
 
     async getProviderOptions(input) {
@@ -899,16 +1155,18 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
       if (!lease) return unauthenticatedErr()
       const provider = findProvider(input.providerId)
       if (!provider) return uiErr('PROVIDER_UNAVAILABLE', '未找到指定的对话工具。')
-      const existing = input.conversationId ? ownedConversation(input.conversationId, lease) : null
-      if (input.conversationId && !existing) {
-        return uiErr('CONVERSATION_NOT_FOUND', '未找到对应的对话记录，或账号已切换。')
+      let existing: MutableConversationState | null = null
+      if (input.conversationId) {
+        const lookup = resolveOwnedConversation(input.conversationId, lease)
+        if (!lookup.ok) return lookup.error
+        existing = lookup.entry
       }
-      const sameProvider = existing && existing.detail.providerId === provider.id
+      const sameProvider = existing && existing.detail.providerId === provider.id ? existing : null
       const defaults = resolveProviderDefaults(lease, provider)
-      const selectedModelId = sameProvider ? existing.detail.modelId : defaults.modelId
-      const selectedReasoningEffort = sameProvider ? existing.detail.reasoningEffort : defaults.reasoningEffort
-      const selectedPermissionMode = sameProvider ? existing.detail.permissionMode : defaults.permissionMode
-      const selectedInteractionMode = sameProvider ? existing.detail.interactionMode : defaults.interactionMode
+      const selectedModelId = sameProvider ? sameProvider.detail.modelId : defaults.modelId
+      const selectedReasoningEffort = sameProvider ? sameProvider.detail.reasoningEffort : defaults.reasoningEffort
+      const selectedPermissionMode = sameProvider ? sameProvider.detail.permissionMode : defaults.permissionMode
+      const selectedInteractionMode = sameProvider ? sameProvider.detail.interactionMode : defaults.interactionMode
       return uiOk<ChatProviderOptionsSnapshot>({
         providerId: provider.id,
         availability: provider.availability,
@@ -936,49 +1194,87 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
       if (!lease) return unauthenticatedErr()
       const provider = findProvider(input.providerId)
       if (!provider) return uiErr('PROVIDER_UNAVAILABLE', '未找到指定的对话工具。')
-      const current = resolveProviderDefaults(lease, provider)
 
-      const modelCheck = validateModelAndEffort(
-        provider,
-        input.modelId,
-        input.reasoningEffort,
-        current.modelId,
-        current.reasoningEffort,
-      )
-      if (!modelCheck.ok) return modelCheck.error
+      const slot = defaultsSlot(lease, provider.id)
+      const prevStored = savedDefaults.get(slot)
+      const resolvedCurrent = resolveProviderDefaults(lease, provider)
+      const defaultModel = provider.models.find((m) => m.isDefault) ?? provider.models[0] ?? null
 
-      const permCheck = validatePermissionMode(
-        provider,
-        input.permissionMode === null ? undefined : input.permissionMode,
-        current.permissionMode,
-      )
-      if (!permCheck.ok) return permCheck.error
+      // 1. 解析并校验模型变更（未传则保留原存储，显式 null 则恢复默认并消除模型失效提醒）
+      let nextStoredModelId: string | null = prevStored?.modelId ?? null
+      let targetModel: ChatModelOption | null = provider.models.find((m) => m.id === resolvedCurrent.modelId) ?? defaultModel
+      if ('modelId' in input && input.modelId !== undefined) {
+        if (input.modelId === null) {
+          nextStoredModelId = null
+          targetModel = defaultModel
+        } else {
+          const matched = provider.models.find((m) => m.id === input.modelId)
+          if (!matched) {
+            return uiErr('MODEL_UNAVAILABLE', '当前工具不支持所选模型，请重新选择模型。')
+          }
+          nextStoredModelId = matched.id
+          targetModel = matched
+        }
+      }
 
-      const interCheck = validateInteractionMode(
-        provider,
-        input.interactionMode === null ? undefined : input.interactionMode,
-        current.interactionMode,
-      )
-      if (!interCheck.ok) return interCheck.error
+      // 2. 解析并校验思考强度变更（未传时仅在模型变更不兼容的情况下按新模型恢复默认，否则原样保留未改动存储值）
+      let nextStoredEffort: string | null = prevStored?.reasoningEffort ?? null
+      if ('reasoningEffort' in input && input.reasoningEffort !== undefined) {
+        if (input.reasoningEffort === null) {
+          nextStoredEffort = null
+        } else {
+          if (!targetModel || !targetModel.supportsReasoningEffort) {
+            return uiErr('EFFORT_UNSUPPORTED', '所选模型不提供思考强度设置。')
+          }
+          if (!targetModel.reasoningEfforts?.some((e) => e.id === input.reasoningEffort)) {
+            return uiErr('EFFORT_UNSUPPORTED', '所选思考强度超出当前模型支持范围。')
+          }
+          nextStoredEffort = input.reasoningEffort
+        }
+      } else if ('modelId' in input && input.modelId !== undefined && nextStoredEffort !== null) {
+        const stillValidForNewModel =
+          Boolean(targetModel?.supportsReasoningEffort) &&
+          Boolean(targetModel?.reasoningEfforts?.some((e) => e.id === nextStoredEffort))
+        if (!stillValidForNewModel) {
+          nextStoredEffort = null
+        }
+      }
 
-      const updatedAt = new Date().toISOString()
-      savedDefaults.set(defaultsKey(lease, provider.id), {
-        modelId: modelCheck.modelId,
-        reasoningEffort: modelCheck.reasoningEffort,
-        permissionMode: permCheck.mode,
-        interactionMode: interCheck.mode,
+      // 3. 解析并校验权限档位变更（未传原样保留，显式 null 恢复工具默认，传值必须合法）
+      let nextStoredPermission: string | null = prevStored?.permissionMode ?? null
+      if ('permissionMode' in input && input.permissionMode !== undefined) {
+        if (input.permissionMode === null) {
+          nextStoredPermission = null
+        } else {
+          const check = validatePermissionMode(provider, input.permissionMode, resolvedCurrent.permissionMode)
+          if (!check.ok) return check.error
+          nextStoredPermission = input.permissionMode
+        }
+      }
+
+      // 4. 解析并校验交互方式变更（未传原样保留，显式 null 恢复工具默认，传值必须合法）
+      let nextStoredInteraction: string | null = prevStored?.interactionMode ?? null
+      if ('interactionMode' in input && input.interactionMode !== undefined) {
+        if (input.interactionMode === null) {
+          nextStoredInteraction = null
+        } else {
+          const check = validateInteractionMode(provider, input.interactionMode, resolvedCurrent.interactionMode)
+          if (!check.ok) return check.error
+          nextStoredInteraction = input.interactionMode
+        }
+      }
+
+      const updatedAt = nowIso()
+      savedDefaults.set(slot, {
+        modelId: nextStoredModelId,
+        reasoningEffort: nextStoredEffort,
+        permissionMode: nextStoredPermission,
+        interactionMode: nextStoredInteraction,
         updatedAt,
       })
-      const nextSnapshot: ChatConversationDefaultsSnapshot = {
-        providerId: provider.id,
-        modelId: modelCheck.modelId,
-        reasoningEffort: modelCheck.reasoningEffort,
-        permissionMode: permCheck.mode,
-        interactionMode: interCheck.mode,
-        missingNotices: [],
-        updatedAt,
-      }
-      emit({ type: 'defaults-changed', defaults: nextSnapshot })
+
+      const nextSnapshot = resolveProviderDefaults(lease, provider)
+      emit({ type: 'defaults-changed', sessionRevision: lease.sessionRevision, defaults: nextSnapshot })
       return uiOk(nextSnapshot)
     },
 
@@ -1003,9 +1299,9 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
     async getConversation(input) {
       const lease = requireAuthenticated()
       if (!lease) return unauthenticatedErr()
-      const found = ownedConversation(input.conversationId, lease)
-      if (!found) return uiErr('CONVERSATION_NOT_FOUND', '未找到对应的对话记录，或账号已切换。')
-      return uiOk(found.detail)
+      const lookup = resolveOwnedConversation(input.conversationId, lease)
+      if (!lookup.ok) return lookup.error
+      return uiOk(lookup.entry.detail)
     },
 
     async createConversation(input: ChatCreateConversationInput) {
@@ -1036,8 +1332,9 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
       if (!interCheck.ok) return interCheck.error
 
       sequence += 1
-      const conversationId = `conv-mock-${sequence}`
-      const now = new Date().toISOString()
+      const rev = lease.sessionRevision
+      const conversationId = `conv-mock-r${rev}-${sequence}`
+      const timestamp = nowIso()
       const detail: ChatConversationDetail = {
         conversationId,
         owner: { siteId: lease.siteId, userId: lease.userId },
@@ -1045,6 +1342,7 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
         title: input.title?.trim() || `${provider.displayName} 新对话`,
         projectLabel: input.projectLabel ?? null,
         runState: 'idle',
+        activeTurnId: null,
         modelId: modelCheck.modelId,
         reasoningEffort: modelCheck.reasoningEffort,
         permissionMode: permCheck.mode,
@@ -1052,21 +1350,22 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
         contextUsage: { status: 'unknown', reason: 'before-first-reply' },
         hasPendingRequest: false,
         nativeAppAccess: provider.nativeAppAccess,
-        createdAt: now,
-        updatedAt: now,
+        createdAt: timestamp,
+        updatedAt: timestamp,
         messages: [],
         pendingRequest: null,
       }
       conversations.set(conversationId, { detail })
-      emit({ type: 'conversation-created', conversation: toSummary(detail) })
+      emit({ type: 'conversation-created', sessionRevision: rev, conversation: toSummary(detail) })
       return uiOk(detail)
     },
 
     async updateConversationOptions(input: ChatUpdateConversationOptionsInput) {
       const lease = requireAuthenticated()
       if (!lease) return unauthenticatedErr()
-      const entry = ownedConversation(input.conversationId, lease)
-      if (!entry) return uiErr('CONVERSATION_NOT_FOUND', '未找到对应的对话记录，或账号已切换。')
+      const lookup = resolveOwnedConversation(input.conversationId, lease)
+      if (!lookup.ok) return lookup.error
+      const entry = lookup.entry
       const provider = findProvider(entry.detail.providerId)
       if (!provider) return uiErr('PROVIDER_UNAVAILABLE', '当前对话工具暂不可用。')
 
@@ -1089,9 +1388,9 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
         reasoningEffort: modelCheck.reasoningEffort,
         permissionMode: permCheck.mode,
         interactionMode: interCheck.mode,
-        updatedAt: new Date().toISOString(),
+        updatedAt: nowIso(),
       }
-      emit({ type: 'conversation-updated', conversation: toSummary(entry.detail) })
+      emit({ type: 'conversation-updated', sessionRevision: lease.sessionRevision, conversation: toSummary(entry.detail) })
       return uiOk<ChatProviderOptionsSnapshot>({
         providerId: provider.id,
         availability: provider.availability,
@@ -1110,8 +1409,9 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
       const lease = requireAuthenticated()
       if (!lease) return unauthenticatedErr()
       const scenario = reader.getScenario()
-      const entry = ownedConversation(input.conversationId, lease)
-      if (!entry) return uiErr('CONVERSATION_NOT_FOUND', '未找到对应的对话记录，或账号已切换。')
+      const lookup = resolveOwnedConversation(input.conversationId, lease)
+      if (!lookup.ok) return lookup.error
+      const entry = lookup.entry
       const provider = findProvider(entry.detail.providerId)
       if (!provider) return uiErr('PROVIDER_UNAVAILABLE', '当前对话工具暂不可用。')
 
@@ -1135,7 +1435,12 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
           },
         })
       }
-      if (entry.detail.runState === 'running' || entry.detail.runState === 'awaiting-answer') {
+      if (
+        entry.detail.runState === 'running' ||
+        entry.detail.runState === 'awaiting-answer' ||
+        entry.detail.runState === 'stopping' ||
+        entry.detail.activeTurnId !== null
+      ) {
         return uiErr('TURN_ALREADY_RUNNING', '上一轮回答尚未结束，请先等待完成或停止当前回答。')
       }
 
@@ -1152,7 +1457,8 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
       const interCheck = validateInteractionMode(provider, input.interactionMode, entry.detail.interactionMode)
       if (!interCheck.ok) return interCheck.error
 
-      if (scenario === 'failure' && (input.conversationId === 'conv-failure-guard' || input.text.includes('拦截'))) {
+      const guardConvId = scopedId('conv-failure-guard', lease.sessionRevision)
+      if (scenario === 'failure' && (input.conversationId === guardConvId || input.conversationId === 'conv-failure-guard' || input.text.includes('拦截'))) {
         return uiOk<ChatSendMessageResult>({
           accepted: false,
           blocked: {
@@ -1164,19 +1470,66 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
       }
 
       sequence += 1
-      const turnId = `turn-mock-${sequence}`
-      const userMessageId = `msg-user-${sequence}`
-      const now = new Date().toISOString()
+      const rev = lease.sessionRevision
+      const turnId = `turn-mock-r${rev}-${sequence}`
+      const userMessageId = `msg-user-r${rev}-${sequence}`
+      const timestamp = nowIso()
       const userMessage: ChatMessageRecord = {
         messageId: userMessageId,
         turnId,
         role: 'user',
         content: input.text,
-        createdAt: now,
+        createdAt: timestamp,
         status: 'completed',
       }
 
+      entry.detail = {
+        ...entry.detail,
+        runState: 'running',
+        activeTurnId: turnId,
+        modelId: modelCheck.modelId,
+        reasoningEffort: modelCheck.reasoningEffort,
+        permissionMode: permCheck.mode,
+        interactionMode: interCheck.mode,
+        updatedAt: timestamp,
+        messages: [...entry.detail.messages, userMessage],
+      }
+
+      const handle: ActiveTurnHandle = {
+        conversationId: entry.detail.conversationId,
+        turnId,
+        sessionRevision: rev,
+        cancelled: false,
+        timers: [],
+        steps: [],
+      }
+      activeTurns.set(entry.detail.conversationId, handle)
+
+      emit({
+        type: 'turn-started',
+        sessionRevision: rev,
+        conversationId: entry.detail.conversationId,
+        turnId,
+        message: userMessage,
+      })
+      emit({
+        type: 'conversation-updated',
+        sessionRevision: rev,
+        conversation: toSummary(entry.detail),
+      })
+
+      if (handle.cancelled || currentRevision() !== rev || entry.detail.activeTurnId !== turnId) {
+        clearHandle(handle)
+        return uiOk<ChatSendMessageResult>({
+          accepted: true,
+          conversationId: entry.detail.conversationId,
+          turnId,
+          userMessageId,
+        })
+      }
+
       if (scenario === 'failure') {
+        clearHandle(handle)
         const netErr = {
           code: 'NETWORK_ERROR' as const,
           customerMessage: '网络连接超时，本次对话未能收到完整回复，请稍后重试。',
@@ -1184,41 +1537,31 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
           actionHint: 'retry' as const,
         }
         const failMsg: ChatMessageRecord = {
-          messageId: `msg-fail-${sequence}`,
+          messageId: `msg-fail-r${rev}-${sequence}`,
           turnId,
           role: 'system',
           content: netErr.customerMessage,
-          createdAt: now,
+          createdAt: nowIso(),
           status: 'failed',
           failure: netErr,
         }
         entry.detail = {
           ...entry.detail,
           runState: 'failed',
-          modelId: modelCheck.modelId,
-          reasoningEffort: modelCheck.reasoningEffort,
-          permissionMode: permCheck.mode,
-          interactionMode: interCheck.mode,
-          updatedAt: now,
-          messages: [...entry.detail.messages, userMessage, failMsg],
+          activeTurnId: null,
+          updatedAt: nowIso(),
+          messages: [...entry.detail.messages, failMsg],
         }
-        emit({ type: 'turn-started', conversationId: entry.detail.conversationId, turnId, message: userMessage })
-        emit({ type: 'turn-failed', conversationId: entry.detail.conversationId, turnId, error: netErr })
-        emit({ type: 'conversation-updated', conversation: toSummary(entry.detail) })
+        emit({ type: 'turn-failed', sessionRevision: rev, conversationId: entry.detail.conversationId, turnId, error: netErr })
+        emit({ type: 'conversation-updated', sessionRevision: rev, conversation: toSummary(entry.detail) })
         return uiErr('NETWORK_ERROR', netErr.customerMessage, { retryable: true, actionHint: 'retry' })
       }
 
-      const assistantId = `msg-assistant-${sequence}`
-      const reasoningId = `msg-reasoning-${sequence}`
+      const assistantId = `msg-assistant-r${rev}-${sequence}`
+      const reasoningId = `msg-reasoning-r${rev}-${sequence}`
       const replyText = `已使用 ${modelCheck.modelId} 处理你的请求：${input.text}`
-      const assistantMessage: ChatMessageRecord = {
-        messageId: assistantId,
-        turnId,
-        role: 'assistant',
-        content: replyText,
-        createdAt: now,
-        status: 'completed',
-      }
+      const partialDelta = replyText.slice(0, Math.max(1, Math.floor(replyText.length / 2)))
+      const remainingDelta = replyText.slice(partialDelta.length)
       const nextContext =
         scenario === 'context-unknown'
           ? ({ status: 'window-only', windowTokens: 200_000, reason: 'usage-unreported' } as const)
@@ -1232,48 +1575,112 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
               breakdown: [{ name: '对话历史', tokens: 28_500, percentage: 14.3 }],
             } as const)
 
-      entry.detail = {
-        ...entry.detail,
-        runState: 'idle',
-        modelId: modelCheck.modelId,
-        reasoningEffort: modelCheck.reasoningEffort,
-        permissionMode: permCheck.mode,
-        interactionMode: interCheck.mode,
-        contextUsage: nextContext,
-        updatedAt: now,
-        messages: [...entry.detail.messages, userMessage, assistantMessage],
-      }
+      const isStillActive = (): boolean =>
+        !handle.cancelled &&
+        currentRevision() === rev &&
+        requireAuthenticated()?.userId === lease.userId &&
+        entry.detail.activeTurnId === turnId &&
+        entry.detail.runState === 'running'
 
-      emit({ type: 'turn-started', conversationId: entry.detail.conversationId, turnId, message: userMessage })
-      if (modelCheck.reasoningEffort) {
+      const step1 = (): void => {
+        if (!isStillActive()) return
+        if (modelCheck.reasoningEffort) {
+          emit({
+            type: 'reasoning-delta',
+            sessionRevision: rev,
+            conversationId: entry.detail.conversationId,
+            turnId,
+            messageId: reasoningId,
+            delta: `思考强度(${modelCheck.reasoningEffort})分析中...`,
+          })
+        }
+        const streamingMessage: ChatMessageRecord = {
+          messageId: assistantId,
+          turnId,
+          role: 'assistant',
+          content: partialDelta,
+          createdAt: nowIso(),
+          status: 'streaming',
+        }
+        entry.detail = {
+          ...entry.detail,
+          updatedAt: nowIso(),
+          messages: [...entry.detail.messages, streamingMessage],
+        }
         emit({
-          type: 'reasoning-delta',
+          type: 'message-delta',
+          sessionRevision: rev,
           conversationId: entry.detail.conversationId,
           turnId,
-          messageId: reasoningId,
-          delta: `思考强度(${modelCheck.reasoningEffort})分析中...`,
+          messageId: assistantId,
+          delta: partialDelta,
         })
       }
-      emit({
-        type: 'message-delta',
-        conversationId: entry.detail.conversationId,
-        turnId,
-        messageId: assistantId,
-        delta: replyText,
-      })
-      emit({
-        type: 'context-usage-updated',
-        conversationId: entry.detail.conversationId,
-        contextUsage: nextContext,
-      })
-      emit({
-        type: 'turn-completed',
-        conversationId: entry.detail.conversationId,
-        turnId,
-        message: assistantMessage,
-        contextUsage: nextContext,
-      })
-      emit({ type: 'conversation-updated', conversation: toSummary(entry.detail) })
+
+      const step2 = (): void => {
+        if (!isStillActive()) return
+        clearHandle(handle)
+        if (remainingDelta) {
+          emit({
+            type: 'message-delta',
+            sessionRevision: rev,
+            conversationId: entry.detail.conversationId,
+            turnId,
+            messageId: assistantId,
+            delta: remainingDelta,
+          })
+        }
+        const doneAt = nowIso()
+        const assistantMessage: ChatMessageRecord = {
+          messageId: assistantId,
+          turnId,
+          role: 'assistant',
+          content: replyText,
+          createdAt: doneAt,
+          status: 'completed',
+        }
+        const withoutStreaming = entry.detail.messages.filter((m) => m.messageId !== assistantId)
+        entry.detail = {
+          ...entry.detail,
+          runState: 'idle',
+          activeTurnId: null,
+          contextUsage: nextContext,
+          updatedAt: doneAt,
+          messages: [...withoutStreaming, assistantMessage],
+        }
+        emit({
+          type: 'context-usage-updated',
+          sessionRevision: rev,
+          conversationId: entry.detail.conversationId,
+          contextUsage: nextContext,
+        })
+        emit({
+          type: 'turn-completed',
+          sessionRevision: rev,
+          conversationId: entry.detail.conversationId,
+          turnId,
+          message: assistantMessage,
+          contextUsage: nextContext,
+        })
+        emit({
+          type: 'conversation-updated',
+          sessionRevision: rev,
+          conversation: toSummary(entry.detail),
+        })
+      }
+
+      handle.steps.push(step1, step2)
+      const delayMs = reader.getTurnStepDelayMs ? Math.max(1, reader.getTurnStepDelayMs()) : 20
+      handle.timers.push(
+        setTimeout(() => {
+          handle.steps.shift()?.()
+        }, delayMs),
+      )
+      handle.timers.push(
+        setTimeout(() => {
+          handle.steps.shift()?.()
+        }, delayMs * 2),
+      )
 
       return uiOk<ChatSendMessageResult>({
         accepted: true,
@@ -1286,21 +1693,66 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
     async stopTurn(input) {
       const lease = requireAuthenticated()
       if (!lease) return unauthenticatedErr()
-      const entry = ownedConversation(input.conversationId, lease)
-      if (!entry) return uiErr('CONVERSATION_NOT_FOUND', '未找到对应的对话记录，或账号已切换。')
-      const stoppedTurnId = input.turnId ?? entry.detail.messages.at(-1)?.turnId ?? null
+      const lookup = resolveOwnedConversation(input.conversationId, lease)
+      if (!lookup.ok) return lookup.error
+      const entry = lookup.entry
+      const activeTurnId = entry.detail.activeTurnId
+      const stoppable =
+        activeTurnId !== null &&
+        (entry.detail.runState === 'running' || entry.detail.runState === 'awaiting-answer' || entry.detail.runState === 'stopping')
+
+      if (!stoppable) {
+        return uiErr('TURN_NOT_RUNNING', '当前对话没有正在进行的回答。')
+      }
+      if (input.turnId !== undefined && input.turnId !== activeTurnId) {
+        return uiErr('TURN_MISMATCH', '指定的回答轮次与当前进行中的轮次不一致，无法停止。')
+      }
+
+      const handle = activeTurns.get(entry.detail.conversationId)
+      if (handle) {
+        handle.cancelled = true
+        clearHandle(handle)
+      }
+
+      if (entry.detail.pendingRequest) {
+        retiredRequests.set(entry.detail.pendingRequest.requestId, entry.detail.pendingRequest.sessionRevision)
+      }
+
+      let partialMessageId: string | undefined
+      const updatedMessages = entry.detail.messages.map((message) => {
+        if (message.turnId === activeTurnId && message.status === 'streaming') {
+          partialMessageId = message.messageId
+          return { ...message, status: 'stopped' as const }
+        }
+        return message
+      })
+
       entry.detail = {
         ...entry.detail,
         runState: 'idle',
-        updatedAt: new Date().toISOString(),
+        activeTurnId: null,
+        hasPendingRequest: false,
+        pendingRequest: null,
+        updatedAt: nowIso(),
+        messages: updatedMessages,
       }
-      if (stoppedTurnId) {
-        emit({ type: 'turn-stopped', conversationId: entry.detail.conversationId, turnId: stoppedTurnId })
-      }
-      emit({ type: 'conversation-updated', conversation: toSummary(entry.detail) })
+
+      const rev = lease.sessionRevision
+      emit({
+        type: 'turn-stopped',
+        sessionRevision: rev,
+        conversationId: entry.detail.conversationId,
+        turnId: activeTurnId,
+        ...(partialMessageId ? { partialMessageId } : {}),
+      })
+      emit({
+        type: 'conversation-updated',
+        sessionRevision: rev,
+        conversation: toSummary(entry.detail),
+      })
       return uiOk<ChatStopTurnResult>({
         conversationId: entry.detail.conversationId,
-        stoppedTurnId,
+        stoppedTurnId: activeTurnId,
         runState: 'idle',
       })
     },
@@ -1308,12 +1760,28 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
     async respondInteractiveRequest(input: ChatInteractiveResponseInput) {
       const lease = requireAuthenticated()
       if (!lease) return unauthenticatedErr()
-      const entry = ownedConversation(input.conversationId, lease)
-      if (!entry) return uiErr('CONVERSATION_NOT_FOUND', '未找到对应的对话记录，或账号已切换。')
+      if (input.sessionRevision !== undefined && input.sessionRevision !== lease.sessionRevision) {
+        return uiErr('ACCOUNT_SWITCHED', '账号会话已切换，原待确认事项已失效。')
+      }
+      const lookup = resolveOwnedConversation(input.conversationId, lease)
+      if (!lookup.ok) return lookup.error
+      const entry = lookup.entry
       const pending = entry.detail.pendingRequest
-      if (!pending || pending.requestId !== input.requestId) {
+
+      const retiredRev = retiredRequests.get(input.requestId)
+      if (retiredRev !== undefined && retiredRev !== lease.sessionRevision) {
+        return uiErr('ACCOUNT_SWITCHED', '账号会话已切换，原待确认事项已失效。')
+      }
+      if (
+        !pending ||
+        pending.requestId !== input.requestId ||
+        pending.sessionRevision !== lease.sessionRevision ||
+        entry.detail.activeTurnId !== pending.turnId ||
+        entry.detail.runState !== 'awaiting-answer'
+      ) {
         return uiErr('INTERACTIVE_REQUEST_EXPIRED', '该确认请求已过期或已被处理。')
       }
+
       if (input.kind === 'permission') {
         if (pending.kind !== 'permission') {
           return uiErr('INTERACTIVE_REQUEST_EXPIRED', '请求类型不匹配。')
@@ -1321,13 +1789,21 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
         if (input.decision === 'allow-always' && !pending.allowAlwaysSupported) {
           return uiErr('PERMISSION_MODE_UNSUPPORTED', '当前操作不支持“始终允许”，请选择单次允许或拒绝。')
         }
-      } else if (pending.kind !== 'question') {
-        return uiErr('INTERACTIVE_REQUEST_EXPIRED', '请求类型不匹配。')
+      } else {
+        if (pending.kind !== 'question') {
+          return uiErr('INTERACTIVE_REQUEST_EXPIRED', '请求类型不匹配。')
+        }
+        const validationError = validateQuestionAnswers(pending, input.answers)
+        if (validationError) {
+          return uiErr('INVALID_INPUT', validationError)
+        }
       }
 
+      retiredRequests.set(pending.requestId, pending.sessionRevision)
       sequence += 1
-      const now = new Date().toISOString()
-      const turnId = entry.detail.messages.at(-1)?.turnId ?? `turn-resolved-${sequence}`
+      const rev = lease.sessionRevision
+      const timestamp = nowIso()
+      const turnId = pending.turnId
       const replyText =
         input.kind === 'permission'
           ? input.decision === 'deny'
@@ -1335,36 +1811,68 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
             : '已获得你的授权，操作执行完成。'
           : '已收到你的选择，将继续执行后续步骤。'
       const assistantMessage: ChatMessageRecord = {
-        messageId: `msg-resolved-${sequence}`,
+        messageId: `msg-resolved-r${rev}-${sequence}`,
         turnId,
         role: 'assistant',
         content: replyText,
-        createdAt: now,
+        createdAt: timestamp,
         status: 'completed',
       }
+
+      const prevCtx = entry.detail.contextUsage
+      const contextChanged = prevCtx.status === 'unknown' && prevCtx.reason === 'before-first-reply'
+      const nextContextUsage = contextChanged
+        ? reader.getScenario() === 'context-unknown'
+          ? ({ status: 'window-only', windowTokens: 200_000, reason: 'usage-unreported' } as const)
+          : ({
+              status: 'known',
+              usedTokens: 16_200,
+              windowTokens: 200_000,
+              percentage: 8.1,
+              estimated: false,
+              critical: false,
+              breakdown: [{ name: '对话正文', tokens: 16_200, percentage: 8.1 }],
+            } as const)
+        : prevCtx
 
       entry.detail = {
         ...entry.detail,
         runState: 'idle',
+        activeTurnId: null,
         hasPendingRequest: false,
         pendingRequest: null,
-        updatedAt: now,
+        contextUsage: nextContextUsage,
+        updatedAt: timestamp,
         messages: [...entry.detail.messages, assistantMessage],
       }
 
       emit({
         type: 'interactive-request-resolved',
+        sessionRevision: rev,
         conversationId: entry.detail.conversationId,
         requestId: input.requestId,
       })
+      if (contextChanged) {
+        emit({
+          type: 'context-usage-updated',
+          sessionRevision: rev,
+          conversationId: entry.detail.conversationId,
+          contextUsage: nextContextUsage,
+        })
+      }
       emit({
         type: 'turn-completed',
+        sessionRevision: rev,
         conversationId: entry.detail.conversationId,
         turnId,
         message: assistantMessage,
-        contextUsage: entry.detail.contextUsage,
+        contextUsage: nextContextUsage,
       })
-      emit({ type: 'conversation-updated', conversation: toSummary(entry.detail) })
+      emit({
+        type: 'conversation-updated',
+        sessionRevision: rev,
+        conversation: toSummary(entry.detail),
+      })
 
       return uiOk<ChatInteractiveResponseResult>({
         conversationId: entry.detail.conversationId,
@@ -1377,8 +1885,9 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
     async openInNativeApp(input: { readonly conversationId: string }) {
       const lease = requireAuthenticated()
       if (!lease) return unauthenticatedErr()
-      const entry = ownedConversation(input.conversationId, lease)
-      if (!entry) return uiErr('CONVERSATION_NOT_FOUND', '未找到对应的对话记录，或账号已切换。')
+      const lookup = resolveOwnedConversation(input.conversationId, lease)
+      if (!lookup.ok) return lookup.error
+      const entry = lookup.entry
       const provider = findProvider(entry.detail.providerId)
       if (!provider) return uiErr('PROVIDER_UNAVAILABLE', '当前对话工具暂不可用。')
       if (provider.availability === 'not-installed') {
@@ -1406,8 +1915,9 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
     async forkConversationToCli(input: { readonly conversationId: string }) {
       const lease = requireAuthenticated()
       if (!lease) return unauthenticatedErr()
-      const entry = ownedConversation(input.conversationId, lease)
-      if (!entry) return uiErr('CONVERSATION_NOT_FOUND', '未找到对应的对话记录，或账号已切换。')
+      const lookup = resolveOwnedConversation(input.conversationId, lease)
+      if (!lookup.ok) return lookup.error
+      const entry = lookup.entry
       const provider = findProvider(entry.detail.providerId)
       if (!provider) return uiErr('PROVIDER_UNAVAILABLE', '当前对话工具暂不可用。')
       if (provider.availability === 'not-installed') {
@@ -1425,9 +1935,10 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
             provider.nativeAppAccess.forkToCliUnavailableReason ?? '当前工具暂不支持复制到命令行中继续对话。',
         })
       }
+      forkSequence += 1
       return uiOk<ChatForkToCliResult>({
         forked: true,
-        forkedSessionRef: `${provider.id}-fork-${entry.detail.conversationId}`,
+        forkedSessionRef: `${provider.id}-fork-${entry.detail.conversationId}-${forkSequence}`,
         originalConversationId: entry.detail.conversationId,
         originalUnchanged: true,
         note: '已在命令行中复制一份继续对话，原星芒对话记录与配置保持不变。',
@@ -1445,20 +1956,44 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
   return {
     service,
     resetForStateChange() {
-      rebuildSeedState()
+      seedScenarioRecords(false, currentRevision())
+      const lease = reader.getLease()
+      const rev = currentRevision()
       emit({
         type: 'providers-changed',
-        snapshot: {
-          lease: reader.getLease(),
-          providers: buildProviderCatalog(reader.getScenario(), reader.getPlatform()).filter((p) => p.homepageFeatured),
-          defaultProviderId: 'claude',
-          refreshedAt: new Date().toISOString(),
-        },
+        sessionRevision: rev,
+        snapshot: buildCatalogSnapshot(lease, false),
+      })
+    },
+    refreshCatalog() {
+      const lease = reader.getLease()
+      const rev = currentRevision()
+      emit({
+        type: 'providers-changed',
+        sessionRevision: rev,
+        snapshot: buildCatalogSnapshot(lease, false),
       })
     },
     emitAccountReset(lease) {
-      rebuildSeedState()
-      emit({ type: 'account-scope-reset', lease })
+      const prevRev = lease ? Math.max(1, lease.sessionRevision - 1) : currentRevision()
+      seedScenarioRecords(true, prevRev)
+      const rev = currentRevision()
+      emit({ type: 'account-scope-reset', sessionRevision: rev, lease })
+      emit({
+        type: 'providers-changed',
+        sessionRevision: rev,
+        snapshot: buildCatalogSnapshot(lease, false),
+      })
+    },
+    async flushTurns() {
+      const handles = [...activeTurns.values()]
+      for (const handle of handles) {
+        while (!handle.cancelled && handle.steps.length > 0) {
+          const step = handle.steps.shift()
+          step?.()
+        }
+        clearHandle(handle)
+      }
     },
   }
 }

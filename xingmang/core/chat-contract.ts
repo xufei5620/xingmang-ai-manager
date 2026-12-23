@@ -86,7 +86,14 @@ export interface ChatProviderCatalogSnapshot {
   readonly lease: UiAccountLease | null
   readonly providers: readonly ChatProviderOption[]
   readonly defaultProviderId: string | null
+  readonly missingDefaultProviderNotice: ChatMissingDefaultNotice | null
   readonly refreshedAt: string
+}
+
+export interface ChatDefaultProviderSnapshot {
+  readonly defaultProviderId: string | null
+  readonly missingNotice: ChatMissingDefaultNotice | null
+  readonly updatedAt: string
 }
 
 export interface ChatProviderOptionsSnapshot {
@@ -102,7 +109,7 @@ export interface ChatProviderOptionsSnapshot {
   readonly nativeAppAccess: ChatNativeAppAccessInfo
 }
 
-export type ChatMissingDefaultField = 'model' | 'reasoningEffort' | 'permissionMode' | 'interactionMode'
+export type ChatMissingDefaultField = 'provider' | 'model' | 'reasoningEffort' | 'permissionMode' | 'interactionMode'
 
 export interface ChatMissingDefaultNotice {
   readonly field: ChatMissingDefaultField
@@ -122,9 +129,15 @@ export interface ChatConversationDefaultsSnapshot {
   readonly updatedAt: string
 }
 
+/**
+ * 局部更新指定对话工具的默认配置：
+ * - 字段省略或为 `undefined` 时：保留原有保存值（含未解决的失效提醒，不静默替换）；
+ * - 字段显式传入 `null` 时：清除该字段自定义覆写并恢复工具默认，同时清除该字段失效提醒；
+ * - 不允许出现报成功却保留旧值的情况，任意字段值非法时整体拒绝写入并返回错误。
+ */
 export interface ChatUpdateDefaultsInput {
   readonly providerId: string
-  readonly modelId?: string
+  readonly modelId?: string | null
   readonly reasoningEffort?: string | null
   readonly permissionMode?: ChatPermissionMode | null
   readonly interactionMode?: ChatInteractionMode | null
@@ -167,6 +180,8 @@ export interface ChatPermissionPromptRequest {
   readonly kind: 'permission'
   readonly requestId: string
   readonly conversationId: string
+  readonly turnId: string
+  readonly sessionRevision: number
   readonly toolName: string
   readonly summary?: string
   readonly allowAlwaysSupported: boolean
@@ -192,6 +207,8 @@ export interface ChatQuestionPromptRequest {
   readonly kind: 'question'
   readonly requestId: string
   readonly conversationId: string
+  readonly turnId: string
+  readonly sessionRevision: number
   readonly questions: readonly ChatQuestionItem[]
   readonly replyAsMessage?: true
   readonly createdAt: string
@@ -205,6 +222,7 @@ export type ChatInteractiveResponseInput =
       readonly conversationId: string
       readonly requestId: string
       readonly decision: 'allow-once' | 'allow-always' | 'deny'
+      readonly sessionRevision?: number
     }
   | {
       readonly kind: 'question'
@@ -212,6 +230,7 @@ export type ChatInteractiveResponseInput =
       readonly requestId: string
       readonly answers: Readonly<Record<string, readonly string[]>>
       readonly freeTextNote?: string
+      readonly sessionRevision?: number
     }
 
 export type ChatConversationRunState = 'idle' | 'running' | 'awaiting-answer' | 'stopping' | 'failed'
@@ -236,6 +255,7 @@ export interface ChatMessageAttachmentInput {
 export type ChatErrorCode =
   | 'UNAUTHENTICATED'
   | 'ACCOUNT_SWITCHED'
+  | 'INVALID_INPUT'
   | 'INSUFFICIENT_BALANCE'
   | 'BACKEND_GUARD_BLOCKED'
   | 'TOOL_NOT_INSTALLED'
@@ -247,6 +267,8 @@ export type ChatErrorCode =
   | 'INTERACTION_MODE_UNSUPPORTED'
   | 'CONVERSATION_NOT_FOUND'
   | 'TURN_ALREADY_RUNNING'
+  | 'TURN_NOT_RUNNING'
+  | 'TURN_MISMATCH'
   | 'INTERACTIVE_REQUEST_EXPIRED'
   | 'CONTEXT_FULL'
   | 'NETWORK_ERROR'
@@ -272,6 +294,7 @@ export interface ChatConversationSummary {
   readonly title: string
   readonly projectLabel: string | null
   readonly runState: ChatConversationRunState
+  readonly activeTurnId: string | null
   readonly modelId: string | null
   readonly reasoningEffort: string | null
   readonly permissionMode: ChatPermissionMode | null
@@ -379,18 +402,21 @@ export type ChatForkToCliResult =
     }
 
 export type ChatDomainEvent =
-  | { readonly type: 'providers-changed'; readonly snapshot: ChatProviderCatalogSnapshot }
-  | { readonly type: 'defaults-changed'; readonly defaults: ChatConversationDefaultsSnapshot }
-  | { readonly type: 'conversation-created'; readonly conversation: ChatConversationSummary }
-  | { readonly type: 'conversation-updated'; readonly conversation: ChatConversationSummary }
+  | { readonly type: 'providers-changed'; readonly sessionRevision: number; readonly snapshot: ChatProviderCatalogSnapshot }
+  | { readonly type: 'default-provider-changed'; readonly sessionRevision: number; readonly snapshot: ChatDefaultProviderSnapshot }
+  | { readonly type: 'defaults-changed'; readonly sessionRevision: number; readonly defaults: ChatConversationDefaultsSnapshot }
+  | { readonly type: 'conversation-created'; readonly sessionRevision: number; readonly conversation: ChatConversationSummary }
+  | { readonly type: 'conversation-updated'; readonly sessionRevision: number; readonly conversation: ChatConversationSummary }
   | {
       readonly type: 'turn-started'
+      readonly sessionRevision: number
       readonly conversationId: string
       readonly turnId: string
       readonly message: ChatMessageRecord
     }
   | {
       readonly type: 'message-delta'
+      readonly sessionRevision: number
       readonly conversationId: string
       readonly turnId: string
       readonly messageId: string
@@ -398,6 +424,7 @@ export type ChatDomainEvent =
     }
   | {
       readonly type: 'reasoning-delta'
+      readonly sessionRevision: number
       readonly conversationId: string
       readonly turnId: string
       readonly messageId: string
@@ -405,27 +432,32 @@ export type ChatDomainEvent =
     }
   | {
       readonly type: 'tool-activity'
+      readonly sessionRevision: number
       readonly conversationId: string
       readonly turnId: string
       readonly message: ChatMessageRecord
     }
   | {
       readonly type: 'context-usage-updated'
+      readonly sessionRevision: number
       readonly conversationId: string
       readonly contextUsage: ChatContextUsage
     }
   | {
       readonly type: 'interactive-request-opened'
+      readonly sessionRevision: number
       readonly conversationId: string
       readonly request: ChatInteractiveRequest
     }
   | {
       readonly type: 'interactive-request-resolved'
+      readonly sessionRevision: number
       readonly conversationId: string
       readonly requestId: string
     }
   | {
       readonly type: 'turn-completed'
+      readonly sessionRevision: number
       readonly conversationId: string
       readonly turnId: string
       readonly message: ChatMessageRecord
@@ -433,20 +465,24 @@ export type ChatDomainEvent =
     }
   | {
       readonly type: 'turn-stopped'
+      readonly sessionRevision: number
       readonly conversationId: string
       readonly turnId: string
       readonly partialMessageId?: string
     }
   | {
       readonly type: 'turn-failed'
+      readonly sessionRevision: number
       readonly conversationId: string
       readonly turnId: string
       readonly error: UiDomainError<ChatErrorCode>
     }
-  | { readonly type: 'account-scope-reset'; readonly lease: UiAccountLease | null }
+  | { readonly type: 'account-scope-reset'; readonly sessionRevision: number; readonly lease: UiAccountLease | null }
 
 export interface ChatDomainService {
   listProviders(input?: { readonly includeUnverified?: boolean }): Promise<UiResult<ChatProviderCatalogSnapshot, ChatErrorCode>>
+  getDefaultProvider(): Promise<UiResult<ChatDefaultProviderSnapshot, ChatErrorCode>>
+  setDefaultProvider(input: { readonly providerId: string }): Promise<UiResult<ChatDefaultProviderSnapshot, ChatErrorCode>>
   getProviderOptions(input: {
     readonly providerId: string
     readonly conversationId?: string

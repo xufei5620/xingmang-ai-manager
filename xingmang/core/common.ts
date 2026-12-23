@@ -12,6 +12,8 @@ export type UiPlatformId = 'windows' | 'macos' | 'linux'
 
 export type UiAccountLease = WorkbenchAccountLease
 
+export type UiClock = () => Date
+
 export type UiActionHint =
   | 'sign-in'
   | 'topup'

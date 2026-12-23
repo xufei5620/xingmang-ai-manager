@@ -157,6 +157,7 @@ export interface SubscriptionPlan {
   readonly allowBalancePay: boolean
   readonly allowWalletOverflow: boolean
   readonly maxPurchasePerUser: number
+  /** 星芒账号下为原始额度整数单位（每美元 500_000 单位，0 表示不限量）；历史账号下为 null（改看周期规则）。 */
   readonly totalAmount: number | null
   readonly upgradeGroup: string
   readonly downgradeGroup: string
@@ -180,8 +181,11 @@ export interface SubscriptionRecord {
   readonly status: string
   readonly source: string
   readonly remainingQuotaStatus: 'known' | 'unlimited' | 'unknown'
+  /** 换算后的展示美元剩余额度；仅在 remainingQuotaStatus === 'known' 时为非负数值，否则为 null。 */
   readonly remainingAmount: number | null
+  /** 星芒账号下为原始额度整数单位（每美元 500_000 单位，0 表示不限量）；历史账号下为 null。 */
   readonly amountTotal: number | null
+  /** 星芒账号下为已用原始额度整数单位；历史账号下为 null。 */
   readonly amountUsed: number | null
   readonly quotaPeriods?: readonly SubscriptionQuotaPeriod[]
   readonly groupName?: string
@@ -203,11 +207,17 @@ export interface SubscriptionSelfSnapshot {
   readonly allSubscriptions: readonly SubscriptionRecord[]
 }
 
-export interface SubscriptionPaymentInput {
-  readonly planId: number
-  readonly provider: SubscriptionPaymentProvider
-  readonly paymentMethod?: string
-}
+export type SubscriptionPaymentInput =
+  | {
+      readonly planId: number
+      readonly provider: 'epay'
+      readonly paymentMethod: string
+    }
+  | {
+      readonly planId: number
+      readonly provider: Exclude<SubscriptionPaymentProvider, 'epay'>
+      readonly paymentMethod?: undefined
+    }
 
 export interface SubscriptionCheckoutOpenedResult {
   readonly opened: true
@@ -240,11 +250,11 @@ export interface PaymentWindowTerminalEvent {
 }
 
 export type BillingDomainEvent =
-  | { readonly type: 'payment-window-terminal'; readonly event: PaymentWindowTerminalEvent }
-  | { readonly type: 'balance-changed'; readonly balance: BillingBalanceSnapshot }
-  | { readonly type: 'subscription-changed'; readonly subscription: SubscriptionSelfSnapshot }
-  | { readonly type: 'usage-changed'; readonly scope: string }
-  | { readonly type: 'account-scope-reset'; readonly lease: UiAccountLease | null }
+  | { readonly type: 'payment-window-terminal'; readonly sessionRevision: number; readonly event: PaymentWindowTerminalEvent }
+  | { readonly type: 'balance-changed'; readonly sessionRevision: number; readonly balance: BillingBalanceSnapshot }
+  | { readonly type: 'subscription-changed'; readonly sessionRevision: number; readonly subscription: SubscriptionSelfSnapshot }
+  | { readonly type: 'usage-changed'; readonly sessionRevision: number; readonly scope: string }
+  | { readonly type: 'account-scope-reset'; readonly sessionRevision: number; readonly lease: UiAccountLease | null }
 
 export interface BillingDomainService {
   getCapabilities(): Promise<UiResult<BillingCapabilities, BillingErrorCode>>

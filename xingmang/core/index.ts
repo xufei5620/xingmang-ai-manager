@@ -16,6 +16,7 @@ export {
   type UiAccountLease,
   type UiActionHint,
   type UiCapabilityMatrixEntry,
+  type UiClock,
   type UiDomainError,
   type UiPlatformId,
   type UiResult,
@@ -25,12 +26,19 @@ export {
 } from './common'
 
 export {
+  UI_BACKEND_CAPABILITY_MATRIX,
+  UI_BACKEND_METHOD_IDS,
+  type UiBackendMethodId,
+} from './capability-matrix'
+
+export {
   CHAT_INTERACTION_MODES,
   CHAT_PERMISSION_MODES,
   type ChatBlockedDecision,
   type ChatContextUsage,
   type ChatContextUsageBreakdownRow,
   type ChatConversationDefaultsSnapshot,
+  type ChatDefaultProviderSnapshot,
   type ChatConversationDetail,
   type ChatConversationListPage,
   type ChatConversationRunState,
