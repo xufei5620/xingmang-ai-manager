@@ -8,20 +8,20 @@ import {
 import { updaterMessageText } from './updater-message-copy'
 
 // Why a holder: vi.mock is hoisted above this module's imports, so the catalog loads after them.
-const zhHant = vi.hoisted((): Record<string, string> => ({}))
+const zh = vi.hoisted((): Record<string, string> => ({}))
 
 vi.mock('@/i18n/i18n', () => ({
   translate: (key: string, fallback: string, options?: Record<string, string>) =>
-    (zhHant[key.replace('updates.failure.', '')] ?? fallback).replace(
+    (zh[key.replace('updates.failure.', '')] ?? fallback).replace(
       /\{\{(\w+)\}\}/g,
       (_, name: string) => options?.[name] ?? ''
     )
 }))
 
 Object.assign(
-  zhHant,
-  JSON.parse(readFileSync(new URL('../../i18n/locales/zh-Hant.json', import.meta.url), 'utf8'))
-    .updates.failure
+  zh,
+  JSON.parse(readFileSync(new URL('../../i18n/locales/zh.json', import.meta.url), 'utf8')).updates
+    .failure
 )
 
 // The English hosts sent before these sentences had codes; older clients still show it.
@@ -61,7 +61,7 @@ describe('updater install and serve failure codes', () => {
   it.each(SENT_ENGLISH.map(([code]) => code))('translates %s on the desktop', (code) => {
     const coded = updaterCodedMessage(code, REASON)
     const text = updaterMessageText(coded)
-    expect(text).toBe(zhHant[code]?.replace('{{reason}}', REASON.reason))
+    expect(text).toBe(zh[code]?.replace('{{reason}}', REASON.reason))
     expect(text).not.toBe(coded.message)
   })
 

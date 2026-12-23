@@ -6,13 +6,13 @@ import { nativeChatNamingErrorText } from '../../components/tab-bar/session-acti
 import { textGenerationErrorText } from './text-generation-error-copy'
 
 // Why a holder: vi.mock is hoisted above this module's imports, so the catalog loads after them.
-const zhHant = vi.hoisted((): Record<string, unknown> => ({}))
+const zh = vi.hoisted((): Record<string, unknown> => ({}))
 
 vi.mock('@/i18n/i18n', () => ({
   translate: (key: string, fallback: string, options?: Record<string, unknown>) => {
     const value = key
       .split('.')
-      .reduce<unknown>((node, part) => Reflect.get(Object(node), part), zhHant)
+      .reduce<unknown>((node, part) => Reflect.get(Object(node), part), zh)
     return (typeof value === 'string' ? value : fallback).replace(
       /\{\{(\w+)\}\}/g,
       (_, name: string) => String(options?.[name])
@@ -21,8 +21,8 @@ vi.mock('@/i18n/i18n', () => ({
 }))
 
 Object.assign(
-  zhHant,
-  JSON.parse(readFileSync(new URL('../../i18n/locales/zh-Hant.json', import.meta.url), 'utf8'))
+  zh,
+  JSON.parse(readFileSync(new URL('../../i18n/locales/zh.json', import.meta.url), 'utf8'))
 )
 
 describe('host text-generation and chat-name failure codes', () => {
@@ -46,14 +46,14 @@ describe('host text-generation and chat-name failure codes', () => {
 
   it('translates each code on the desktop', () => {
     expect(textGenerationErrorText(textGenerationFailure('agentAccountPrepareFailed'))).toBe(
-      '無法準備所選代理程式帳戶來產生提交訊息。'
+      '无法为提交信息生成准备所选智能体账户。'
     )
     expect(textGenerationErrorText(textGenerationFailure('branchNameEmptyAfterSanitization'))).toBe(
-      '產生的分支名稱在清理後為空白。'
+      '生成的分支名称在清理后为空。'
     )
     expect(
       textGenerationErrorText(textGenerationFailure('dictationReturnedNoText', { agent: 'Codex' }))
-    ).toBe('Codex 未傳回任何文字。')
+    ).toBe('Codex 未返回任何文本。')
     const naming = chatNamingFailure('chatNameEmptyAfterSanitization')
     expect(
       nativeChatNamingErrorText({
@@ -61,7 +61,7 @@ describe('host text-generation and chat-name failure codes', () => {
         messageCode: naming.errorCode,
         failedAt: 1
       })
-    ).toBe('產生的聊天名稱在清理後為空白。')
+    ).toBe('生成的聊天名称在清理后为空。')
   })
 
   it('keeps the host English for an older host or a missing param', () => {

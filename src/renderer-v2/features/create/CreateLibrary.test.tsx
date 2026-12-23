@@ -161,7 +161,7 @@ describe('one piece opened from the library', () => {
     expect(html).toMatch(/<button[^>]*title="将此图添加到画布项目的素材库"[^>]*data-testid="create-library-canvas"|<button[^>]*data-testid="create-library-canvas"[^>]*title="将此图添加到画布项目的素材库"/)
     expect(html.indexOf('create-library-animate')).toBeLessThan(html.indexOf('create-library-canvas'))
     expect(html.indexOf('create-library-canvas')).toBeLessThan(html.indexOf('create-library-save-image'))
-    // 一个项目都没有也有这个按钮：菜单里还有「新建画布项目」。没记着是哪来的图一样能加。
+    // 一个项目都没有也有这个按钮，但不再提供「新建旧版画布项目」入口。没记着是哪来的图一样能加。
     expect(detail(image('lost'), undefined, { canvasProjects: [] })).toContain('data-testid="create-library-canvas"')
     const clipOrigin: LibraryOrigin = { from: 'video', id: 'film-1', title: '橘猫回家', prompt: '', clip: clip('film', 75) }
     const videoHtml = detail(video('film'), clipOrigin, { film: true, canvasProjects: projects })

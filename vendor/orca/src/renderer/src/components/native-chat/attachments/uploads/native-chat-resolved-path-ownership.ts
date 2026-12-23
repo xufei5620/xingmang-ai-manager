@@ -79,10 +79,10 @@ export function withPreserveNotice(
 export function stripPreserveNotice(
   options: NativeChatAttachmentFocusOptions | undefined
 ): NativeChatAttachmentFocusOptions | undefined {
-  if (!options?.preserveNotice && !options?.canClearNotice) {
+  if (!options?.preserveNotice) {
     return options
   }
-  const { preserveNotice: _, canClearNotice: __, ...rest } = options
+  const { preserveNotice: _, ...rest } = options
   return Object.keys(rest).length > 0 ? rest : undefined
 }
 

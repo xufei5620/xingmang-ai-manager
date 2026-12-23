@@ -1254,16 +1254,14 @@ const methods = {
     canvasProjects = [created, ...canvasProjects]
     return { projectId: created.id, projectName: created.name }
   },
-  // 「添加到画布」：选了现成的项目就回它的名字；新建的加进清单（左边那一列跟着多一行）。清单里没有的编号照主进程那句话拒绝。
+  // 「添加到画布」：选了现成的项目就回它的名字；清单里没有的编号照主进程那句话拒绝；2570-12 起拒绝从此处新建旧版画布项目。
   addImageToCanvasProject: async (input) => {
     if ('projectId' in input) {
       const project = canvasProjects.find((entry) => entry.id === input.projectId)
       if (!project) throw new Error('未找到该画布项目，可能已归档或删除。')
       return { projectId: project.id, projectName: project.name, created: false }
     }
-    const created = { id: `fixture-canvas-new-${canvasProjects.length + 1}`, name: input.newProjectName, updatedAt: Date.now() }
-    canvasProjects = [created, ...canvasProjects]
-    return { projectId: created.id, projectName: created.name, created: true }
+    throw new Error('星芒 1.0 已停止在「添加到画布」中新建旧版画布项目，请改选已有画布项目或前往新版无限画布创作。')
   },
   // Phase 3/4 统一多媒体「添加到画布」（图片 / 视频 / 音频）。
   addMediaToCanvasProject: async (input) => {
@@ -1272,9 +1270,7 @@ const methods = {
       if (!project) throw new Error('未找到该画布项目，可能已归档或删除。')
       return { projectId: project.id, projectName: project.name, created: false, assetId: input.assetId, mediaType: input.mediaType }
     }
-    const created = { id: `fixture-canvas-new-${canvasProjects.length + 1}`, name: input.newProjectName, updatedAt: Date.now() }
-    canvasProjects = [created, ...canvasProjects]
-    return { projectId: created.id, projectName: created.name, created: true, assetId: input.assetId, mediaType: input.mediaType }
+    throw new Error('星芒 1.0 已停止在「添加到画布」中新建旧版画布项目，请改选已有画布项目或前往新版无限画布创作。')
   },
   // M0-12a：断开向旧版画布迁移写入，保持原视频工程只读不新增旧/新画布副本。
   openVideoProjectInCanvas: async () => {

@@ -26,11 +26,8 @@ function translatorFor(entries: Record<string, unknown>) {
 }
 
 describe('app lines', () => {
-  it('ships every app line in the desktop and phone English catalogs, word for word', () => {
-    for (const file of [
-      'src/renderer/src/i18n/locales/en.json',
-      'mobile/src/i18n/locales/en.json'
-    ]) {
+  it('ships every app line in the desktop English catalog, word for word', () => {
+    for (const file of ['src/renderer/src/i18n/locales/en.json']) {
       const t = translatorFor(catalog(file))
       for (const app of BOT_MCP_APPS) {
         expect(t(`bots.apps.line.${app.id}`, '')).toBe(app.line)
@@ -44,18 +41,18 @@ describe('app lines', () => {
   it('reads a line by its id in the reader’s language, and in English without a catalog', () => {
     const vercel = BOT_MCP_APPS.find((app) => app.id === 'vercel')!
     const notion = COMPOSIO_CURATED_APPS.find((app) => app.slug === 'notion')!
-    const german = translatorFor(catalog('src/renderer/src/i18n/locales/de.json'))
-    expect(botMcpAppLine(vercel, german)).toBe('Deployments prüfen und ihre Logs lesen')
-    expect(composioCuratedAppLine(notion, german)).toBe('Seiten, Datenbanken und Kommentare')
+    const chinese = translatorFor(catalog('src/renderer/src/i18n/locales/zh.json'))
+    expect(botMcpAppLine(vercel, chinese)).toBe('查看部署并阅读其日志')
+    expect(composioCuratedAppLine(notion, chinese)).toBe('页面、数据库和评论')
     expect(botMcpAppLine(vercel, englishTranslate)).toBe('Check deployments and read their logs')
     expect(composioCuratedAppLine(notion, translatorFor({}))).toBe('Pages, databases and comments')
   })
 
   it('reads a connected or listed app’s line by slug: curated ones translated, others as Composio wrote them', () => {
-    const german = translatorFor(catalog('src/renderer/src/i18n/locales/de.json'))
-    expect(composioSlugLine('notion', 'Pages, databases and comments', german)).toBe(
-      'Seiten, Datenbanken und Kommentare'
+    const chinese = translatorFor(catalog('src/renderer/src/i18n/locales/zh.json'))
+    expect(composioSlugLine('notion', 'Pages, databases and comments', chinese)).toBe(
+      '页面、数据库和评论'
     )
-    expect(composioSlugLine('some_other_app', 'Its own words', german)).toBe('Its own words')
+    expect(composioSlugLine('some_other_app', 'Its own words', chinese)).toBe('Its own words')
   })
 })

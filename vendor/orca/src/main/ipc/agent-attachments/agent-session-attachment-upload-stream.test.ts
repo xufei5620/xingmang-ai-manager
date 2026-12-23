@@ -162,14 +162,14 @@ it('localizes streamed attachment upload and over-limit errors via main UI langu
     )
   }
 
-  await setMainUiLanguage('ja')
+  await setMainUiLanguage('zh')
   expect(
     await runStreamFailure(localizedTarget, () =>
       advanceRuntimeEnvironmentTransportGeneration(target.environmentId)
     )
-  ).toBe('添付ファイルのアップロード中にホストへの接続が変更されました。')
+  ).toBe('上传附件期间与主机的连接已更改。')
   expect(await runStreamFailure(localizedTarget, (cb) => cb.onClose())).toBe(
-    '添付ファイルのアップロード中にホストへの接続が閉じられました。'
+    '上传附件期间与主机的连接已关闭。'
   )
   expect(
     await runStreamFailure(localizedTarget, (cb) =>
@@ -178,7 +178,7 @@ it('localizes streamed attachment upload and over-limit errors via main UI langu
         response: { ok: true, result: { type: 'start' }, _meta: { runtimeId: 'restarted' } }
       })
     )
-  ).toBe('添付ファイルのアップロード中にホストが再起動しました。')
+  ).toBe('上传附件期间主机已重新启动。')
   expect(
     await runStreamFailure(localizedTarget, (cb) =>
       cb.onEvent({
@@ -186,7 +186,7 @@ it('localizes streamed attachment upload and over-limit errors via main UI langu
         response: { ok: true, result: { type: 'bogus' }, _meta: { runtimeId: 'host-process' } }
       })
     )
-  ).toBe('ホストから添付ファイルのアップロードに対する予期しない応答が返されました。')
+  ).toBe('主机返回了意外的附件上传响应。')
 
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
   const subscribed = Promise.withResolvers<void>()
@@ -203,9 +203,7 @@ it('localizes streamed attachment upload and over-limit errors via main UI langu
     'paste.png',
     Buffer.from('ok')
   )
-  const stalledMessage = expect(stalled).rejects.toThrow(
-    'ホストが添付ファイルの受信を停止しました。'
-  )
+  const stalledMessage = expect(stalled).rejects.toThrow('主机已停止接收该附件。')
   await subscribed.promise
   await vi.advanceTimersByTimeAsync(60_000)
   await stalledMessage
@@ -214,11 +212,11 @@ it('localizes streamed attachment upload and over-limit errors via main UI langu
   const oversized = join(path, 'large.bin')
   await writeFile(oversized, '')
   await truncate(oversized, AGENT_SESSION_ATTACHMENT_MAX_BYTES + 1)
-  const overLimitJa = await uploadExternalPathsToAgentSessionAttachments(localizedTarget, [
+  const overLimitZh = await uploadExternalPathsToAgentSessionAttachments(localizedTarget, [
     oversized
   ])
-  expect(overLimitJa.failed[0]?.reason).toBe(
-    '「large.bin」は 50.1 MB で、チャット添付の上限（50 MB）を超えています'
+  expect(overLimitZh.failed[0]?.reason).toBe(
+    '“large.bin”大小为 50.1 MB，超过了 50 MB 的聊天附件上限'
   )
 
   // Callers without an injected translator (headless runtime) fall back to English.

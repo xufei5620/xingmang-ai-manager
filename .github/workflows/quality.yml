@@ -1261,9 +1261,76 @@ jobs:
       - name: Scan the commits this change adds for leaked keys
         run: node scripts/scan-new-commits-for-secrets.cjs
 
+  vendor-canvas-build:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - name: Install vendor/infinite-canvas dependencies
+        working-directory: vendor/infinite-canvas
+        timeout-minutes: 8
+        run: npx --yes pnpm@12.6.0 install --frozen-lockfile
+      - name: Build pure UI canvas bundle
+        working-directory: vendor/infinite-canvas
+        timeout-minutes: 5
+        run: npx --yes pnpm@12.6.0 run build:xm
+      - name: Verify pure UI bundle and unchanged manifests
+        timeout-minutes: 2
+        run: |
+          node -e "
+          const fs = require('node:fs')
+          if (!fs.existsSync('vendor/infinite-canvas/dist-xm-ui/index.html')) {
+            throw new Error('missing vendor/infinite-canvas/dist-xm-ui/index.html')
+          }
+          const manifest = JSON.parse(fs.readFileSync('vendor/infinite-canvas/dist-xm-ui/xm-ui-manifest.json', 'utf8'))
+          if (manifest.schemaVersion !== 1 || manifest.target !== 'xingmang-canvas-pure-ui' || !Array.isArray(manifest.files) || manifest.files.length === 0 || !Array.isArray(manifest.forbiddenPatternsChecked) || manifest.forbiddenPatternsChecked.length === 0) {
+            throw new Error('unexpected xm-ui-manifest.json: ' + JSON.stringify(manifest))
+          }
+          "
+          git diff --exit-code -- vendor/infinite-canvas/pnpm-lock.yaml vendor/infinite-canvas/package.json
+
+  vendor-orca-test:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Install vendor/orca dependencies
+        working-directory: vendor/orca
+        timeout-minutes: 10
+        run: npx --yes pnpm@12.18.0 install --frozen-lockfile
+      - name: Run vendor/orca unit tests
+        working-directory: vendor/orca
+        timeout-minutes: 20
+        env:
+          ORCA_SHARD: ${{ matrix.shard }}/8
+        run: npx --yes pnpm@12.18.0 run test --shard="$ORCA_SHARD"
+      - name: Verify vendor/orca manifests are untouched
+        timeout-minutes: 2
+        run: git diff --exit-code -- vendor/orca/pnpm-lock.yaml vendor/orca/pnpm-workspace.yaml vendor/orca/package.json
+
   quality-gate:
     if: always()
-    needs: [changes, test, macos-test, macos-release-rehearsal, macos-intel, linux-test, linux-renderer-v2-browser, linux-package, audit, cli-config-smoke, cli-relay-probe, upgrade-smoke, uninstall-smoke, secret-scan]
+    needs: [changes, test, macos-test, macos-release-rehearsal, macos-intel, linux-test, linux-renderer-v2-browser, linux-package, audit, cli-config-smoke, cli-relay-probe, upgrade-smoke, uninstall-smoke, secret-scan, vendor-canvas-build, vendor-orca-test]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -1276,7 +1343,7 @@ jobs:
           const code = jobs.changes.outputs.code
           if (jobs.changes.result !== 'success' || !['true', 'false'].includes(code)) process.exit(1)
           const expected = code === 'true' ? 'success' : 'skipped'
-          if (['macos-test', 'linux-test', 'linux-renderer-v2-browser', 'linux-package', 'audit', 'cli-config-smoke'].some(name => jobs[name].result !== expected)) process.exit(1)
+          if (['macos-test', 'linux-test', 'linux-renderer-v2-browser', 'linux-package', 'audit', 'cli-config-smoke', 'vendor-canvas-build', 'vendor-orca-test'].some(name => jobs[name].result !== expected)) process.exit(1)
           // The two packaging-only macOS jobs follow their own output, which
           // can only be true where code is. Whichever it says, they must have
           // done exactly that: a skip where they were due is a failure.
