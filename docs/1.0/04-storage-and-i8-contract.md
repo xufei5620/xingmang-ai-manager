@@ -1,6 +1,6 @@
 # M0-04 存储与 I8 契约
 
-**状态**　1.0 开工前的设计与验收约定，依据 [任务板 #2562](https://github.com/xufei5620/xingmang-ai-manager/issues/2562) 和 [冻结规格](https://github.com/xufei5620/xingmang-ai-manager/blob/99b53f10983975ffb56edfb83d27aa95dd511b39/docs/XINGMANG-AI-1.0-SPEC.md) §2.1、§2.4、§6.2、§8.1 第 4 项及 §8.3。下文标有「现状」的行为取自 `v1-orca` 的 `79806382`。其余字段、步骤和用例供实施与验收，尚未实装或实测。
+**状态**　依据 [任务板 #2562](https://github.com/xufei5620/xingmang-ai-manager/issues/2562) 和 [冻结规格](https://github.com/xufei5620/xingmang-ai-manager/blob/99b53f10983975ffb56edfb83d27aa95dd511b39/docs/XINGMANG-AI-1.0-SPEC.md) §2.1、§2.4、§6.2–6.3、§7.3、§8.1 及 §8.3。「现状」取自 `v1-orca` 的 `79806382`。§4 的互读格式对齐[经典版 0.2.28 候选实现 `b141ea46`](https://github.com/xufei5620/xingmang-ai-manager/blob/b141ea46322c397714de3872263ecd1f173fcce8/docs/ROLLBACK-0.2.28.md) 和 [08 §1](08-upgrade-and-rollback-sop.md)。1.0 写入端、§6 的三项新格式及全部验收用例均为实施契约，尚待实现与验证。
 
 **三条边界**　工作台运行数据归星芒管理。每个账号只有一个可写媒体根。升级不搬旧库，只有用户更改 **1.0 媒体目录** 时才默认搬家。
 
@@ -26,10 +26,11 @@
 | 位置 | 可存内容与访问者 |
 | --- | --- |
 | `userData/orca/<owner>/` | 星芒主进程给工作台注入此根。收拢 `orca-data.json`、`orca-profile-index.json`、`profiles/`、`ai-vault/`、会话、内嵌工具运行目录和守护进程状态。子进程沿用隔离目录，未登录不启动守护进程。 |
-| `userData/media-roots/v1/<owner>/` | 主进程专用的 `roots.json`、上个完整版本、搬家事务日志和按设备隔离的 `device_preferences`。绝对路径仅作本机定位提示。 |
+| `userData/media-roots/v1/<owner>/` | 主进程专用的 `roots.json`、上个完整版本、搬家事务日志 `transaction.json` 和按设备隔离的 `device_preferences`。 |
 | `<customRoot>/.xingmang-media-root.json` | 整个根的身份标记，多账号共用。 |
-| `<customRoot>/<realmId>/user-<userId>/` | 星芒自研多租户画布存储。含 `projects/`、`drafts/`、`assets/`、`copies/v1/`、`recovered/v1/`、本账号清单及写锁 `.canvas.lock`。 |
-| `userData/recovery-inbox/v1/<realmId>/user-<userId>/` | 跨版本交付记录。格式、恢复次序及回退识别按 `08-upgrade-and-rollback-sop.md`。交付文件位于 `<customRoot>/<realmId>/user-<userId>/recovered/v1/<deliveryId>/`。 |
+| `<customRoot>/<realmId>/user-<userId>/` | 下称账号子根。含 `projects/`、`drafts/`、`assets/`、`copies/v1/`、`recovered/v1/`、`manifest.json`、`objects/v1/` 和写锁 `.canvas.lock`。1.0 新请求及暂存件另用 §6 的 `requests/v1/` 和 `stash/v1/`。 |
+| `userData/recovery-inbox/v1/<realmId>/user-<userId>/` | 下称收件箱。只存 §4 的跨版本接管状态、交付回执和锁。交付文件位于账号子根的 `recovered/v1/<deliveryId>/`。 |
+| `userData/budget/v1/<owner>/`、`userData/cloud-configs/v1/<siteId>/` | 分别存 §6 的账号预算账本与本站公共签名配置，均不随媒体搬家。 |
 
 工作台不得探测、导入或改写原版 `~/.orca`，不得把自身文件平铺到 `userData`。内嵌工具不得在外部 CLI 根创建文件或目录，即使目标原来为空。工作区文件、用户明示接管的外部 CLI 配置及另行选择的共享模型目录各按自己的授权处理，均不随媒体搬家。工作台会话持久保留 `(xm-managed, siteId, userId)` 或 `official` 来源，换站不改绑。
 
@@ -55,23 +56,51 @@
 
 ## 4. 根身份、切换和只读回退
 
-| 主进程记录 | 必要字段与含义 |
+### 4.1 两版互读的根表与对象
+
+按[经典版根表与对象读取器](https://github.com/xufei5620/xingmang-ai-manager/blob/b141ea46322c397714de3872263ecd1f173fcce8/electron/recovery-media-root.ts) 写入。§4.1、§4.2 的共享 JSON 每份最多 64 KiB，严格 UTF-8，表列字段逐一必填，拒绝重复键、多余字段、错型及未知版本。`version` 固定为数字 `1`，`generation`、`revision`、`bytes` 为正安全整数，`rootId`、`deliveryId`、`attemptId` 是规范小写 UUID v4。归属按 §1，摘要为 64 位小写十六进制 SHA-256。新版私有索引、提交凭据和历史版本另存，不能塞入共享文件。
+
+| 位置 | 字段与约束 |
 | --- | --- |
-| 根标记 | `version=1`、`rootId`。首次在空专属目录独占创建，标识为主进程生成的规范小写 UUID v4，与盘符、路径和账号无关。已有合法标记沿用。非空无标记、标记损坏或版本未知时不覆盖、不认领。 |
-| 账号根表 `roots.json` | `version=1`、`siteId`、`userId`、`generation`、`activeRootId`、`fallbackRootIds[]`、`locations[]`。每个位置含 `rootId`、卷标识 `volumeId`、卷内相对位置 `pathHint`。一主多备，栈按最近使用在前去重，不按条数丢旧根。 |
-| 账号清单 | `version`、归属双键、`rootId`、`generation`、前序根列表、分片对象索引。每项含 `objectId`、`revision`、`relativePath`、`bytes`、`sha256` 和删除标志。搬入项保留已验证的来源根与相对路径映射，连续搬家保留最初来源。 |
-| 搬家日志 | `transactionId`、归属双键、`fromRootId`、`toRootId`、`expectedGeneration`、`phase`、清单摘要及分片进度。仅用于恢复一致性，不持久化执行租约。 |
+| `<customRoot>/.xingmang-media-root.json` | 仅 `version, rootId`。在空专属目录独占创建，已有合法标记沿用。非空无标记或标记损坏不覆盖、不认领。 |
+| `userData/media-roots/v1/<owner>/roots.json` | `version, siteId, userId, generation, activeRootId, fallbackRootIds, locations`。回退数组按最近使用在前去重，排除活动根。仅第 1 代为空，代次始终大于数组长度。`locations` 对上述每个根恰有一项 `{rootId, volumeId, pathHint}`。超限停搬，不截断。 |
+| `<customRoot>/<owner>/manifest.json` | 仅 `version, siteId, userId, rootId, generation, predecessorRootIds`。预建同卷 `objects/v1/`。活动根代次与根表一致，前序根数组与 `fallbackRootIds` 逐项同序相等。回退根代次须更早。每份的前序根均已登记、互异、排除自身，数量小于其代次。 |
+| 账号子根 `objects/v1/<前两位>/<deliveryId>.json` | `version, siteId, userId, rootId, generation, objectId, revision, relativePath, bytes, sha256, deleted, source`。分片取交付号前两个字符。根及代次取所在清单。`objectId = deliveryId`。经典版只认 `revision = 1`、`deleted = false`，不得伴有 `.<deliveryId>.json.bak`。发布只补缺行，已存在须整行一致。 |
+| 账号子根 `recovered/v1/<deliveryId>/` | 同目录只认本次 `<attemptId>.part` 或正式件 `asset.<ext>`。索引的 `relativePath` 固定为 `recovered/v1/<deliveryId>/asset.<ext>`，与回执的路径、实盘字节数和摘要相符。图仅 `png`、`jpg`、`webp`，上限 64 MiB。视频仅 `mp4`，上限 512 MiB。另遵守来源的更小上限。 |
+
+`volumeId` 取 `String(fs.lstatSync(customRoot, { bigint: true }).dev)`，仅 0 或无前导零的 1–20 位十进制字符串。`pathHint` 从卷根起算，用 `/` 分隔，长度 ≤4096、每段 1–255。遵守 §3 及读取器 `validHint`，禁设备保留名、尾点或空格、账号域目录段。Windows 对应内置盘符根，经典版 macOS 仅识别内置 Data 卷，按逻辑 `/` 算相对位置。选根时即验证回退端能重新定位。
+
+同一交付跨根复制只更新所在根、代次和 `source`。当所在根等于最初回执的 `asset.rootId` 时（含迁回）写 `source = null`，否则写最初回执的 `{rootId, relativePath}`，该根须在本清单前序列表中。不得改写回执或把中间根当来源。删除标志、其他修订、遗留对象备份或证据不一致均停止找回，禁止修成可交付行。
+
+### 4.2 收件箱、锁与原子交接
+
+首次接管先建空 `records/`，再提交 `state.json` 的 `scanning`，全量盘点登记后才切 `active`。中断续扫，只有目录无有效状态、只有媒体根表而缺收件箱等异常均待核对。按 [08 §1](08-upgrade-and-rollback-sop.md) 和 [v1 解析器](https://github.com/xufei5620/xingmang-ai-manager/blob/b141ea46322c397714de3872263ecd1f173fcce8/electron/recovery-inbox-v1.ts) 双向校验。
+
+- 状态含 `version, siteId, userId, revision, updatedAt, phase`。交付回执 `records/<前两位>/<deliveryId>.json` 在这六项外必含 `deliveryId, source, taskId, requestId, projectId, imageSha256, reason, attempt, asset`，空值写 `null`。`updatedAt` 为可往返的 UTC 毫秒 ISO 时间，修订号从 1 逐次加 1。交付号只分配一次，取前两位分片，始终与文件名一致。
+- `stashed-image` 只填图片摘要，任务、请求和项目号均为空。`canvas-video`、`chat-video` 的图片摘要为空。视频无任务号须有合法请求号，保持 `pending`，`attempt` 为空且 `reason` 非空。按账号分别对图片摘要、视频任务号和 `(source, projectId, requestId)` 非空别名查重。`reason` 正常为 `null`，其余 `unconfirmed`、`conflict`、`unavailable`、`invalid` 均保留待核对。不得存入凭据、临时 URL、正文、绝对路径或会话版本。
+- 两版统一用 [tryRecoveryLock](https://github.com/xufei5620/xingmang-ai-manager/blob/b141ea46322c397714de3872263ecd1f173fcce8/electron/recovery-lock.ts) 的 SQLite 排他事务。三种锁为 `<customRoot>/<owner>/.canvas.lock`、`userData/recovery-inbox/v1/<owner>/.inbox.lock`、`userData/recovery-inbox/v1/<owner>/attempts/<attemptId>.lock`。常驻单链接空文件，拒绝旁置 `-journal`、`-wal`、`-shm`。同进程互斥，连接超时为 0，禁扩展，依次执行 `PRAGMA journal_mode=MEMORY`、`PRAGMA cache_spill=OFF`、`BEGIN EXCLUSIVE`、`PRAGMA user_version=0`。持连接至关闭回滚，不提交、不另开文件描述符、不换文件。进程退出由系统释放，遇忙返回处理中，不按文件年龄抢锁。
+- [原子写](https://github.com/xufei5620/xingmang-ai-manager/blob/b141ea46322c397714de3872263ecd1f173fcce8/electron/recovery-files.ts)使用同目录 `.<目标文件名>.<UUID v4>.tmp` 独占写、刷盘、读回。首次创建禁止覆盖。状态和回执更新核对原字节、修订和身份，先原子备份为 `.<文件名>.bak` 再原子替换主件，备份只允许同笔的紧邻前版或与主件字节相同。扫描校验分片、命名、类型、单链接和大小后跳过合法暂存，不升格、不删除。仅余暂存或备份时不能据此推断未提交或分配新交付号。
+
+[取件和发布](https://github.com/xufei5620/xingmang-ai-manager/blob/b141ea46322c397714de3872263ecd1f173fcce8/electron/recovery-delivery.ts)按下列顺序执行，旧任务全程新增生成 `POST = 0`。
+
+1. 仅盘点可单取收件箱锁。写作品先取活动账号子根锁，再取收件箱锁。核验租约、活动根、状态和回执，登记 `pending`（`asset = null`）及 `attempt = {attemptId, rootId, generation}` 后取尝试锁。释放两把账号锁，取件只持尝试锁。视频独占创建 `<attemptId>.part`，限量写入并刷盘。图片先读取并核实原图。轮询等待不占账号锁。旧库已有可证成片直接登记 `delivered` 和 `{origin:"legacy", assetId, bytes, sha256}`，只读定位。
+2. 同序重取账号锁，复核原尝试、代次和修订。图片此时独占写入临时件并刷盘。两类文件都核实真实格式、大小和摘要，先提交 `prepared` 及 `asset = {origin:"media", rootId, relativePath, bytes, sha256}`，其中根须匹配尝试、图片摘要须匹配原件。再按 `publishExclusive` 在同目录独占建链接，核对同一文件、移除临时名并复验单链接，禁止覆盖。复核正式件后补对象行，最后提交 `delivered` 并清空 `attempt`。各步分别持久化，不假设跨卷原子性。
+3. 恢复仍按原顺序非阻塞取锁。`pending` 且无阻塞原因、无对象条目时，先核对旧尝试的根和代次并取得其锁（如有）。目录缺失或为空可直接登记新尝试。若仅有归属明确的原尝试 `.part`，先收回该件再登记。沿用原任务和交付号，持新尝试锁后再释放旧锁。`prepared` 仅有匹配临时件且无对象行则继续发布，已有匹配正式件只补缺行和回执。`delivered` 只读核对。两名并存、多链接、占用或证据不足不动原件。不能靠缺行再次下载已发布的成品。
+
+### 4.3 搬家提交与恢复
+
+搬家日志 `userData/media-roots/v1/<owner>/transaction.json` 由 1.0 维护，含 `version, transactionId, siteId, userId, fromRootId, toRootId, expectedGeneration, phase`、清单摘要及分片进度。**经典版发现该文件即暂停发布**，1.0 仅在完成或核实撤销本次事务后才移除它。
 
 首次启用也按下列提交顺序创建第 1 代根表，来源为空，回退栈为空。若已有本账号数据，先走重连核验，不创建空表覆盖。标记只识别目录，不能代替登录或授予读写权限。
 
 **用户确认换目录后，默认校验搬家。** 同盘和跨盘都保留源文件，不能直接跨卷改名或先删后拷。
 
-1. **准备**。按账号串行，暂停接收新写入并排空已接纳写入。主进程持有源账号的 `.canvas.lock`，另取目标账号子树的排他锁。按固定根标识顺序取得所需媒体锁后，再取 08 的账号 `.inbox.lock`，不得反向等待。检查该根未结束的取件尝试及 `prepared` 交付，先完成或安全收回未发布的临时件。已有正式件须先补齐清单和回执。证据不足、盘点未完或仍有占用时不切根。搬家期间禁止新增交付提交。用随进程退出释放的系统锁判定占用，不凭残留文件年龄抢锁。核对两端身份、可用容量、当前根表代次和目标冲突，记录 `prepared`。仅列本账号已提交的有效对象，含导出副本及恢复文件，不复制锁、临时文件或其他账号数据。
-2. **复制**。按清单分批独占复制到目标卷的事务暂存区，逐件对比源与目的的字节数和 SHA-256，重查源未变，最后核对总数、总字节及清单摘要。搬家也传递删除标志。遇同名异内容、源变动、空间不足或取消，停止并释放目标锁，保留原根表。重试只复用同事务重新验过的副本，未提交内容不进入作品列表。
-3. **提交**。目标文件和本次搬家的不可变清单先在目标卷刷盘，日志记 `verified`。复核租约、锁、两端标记和代次。仅当根表仍是原版本，原子写入新根表并将代次加一，旧主根压入只读栈。**根表替换是唯一切换点**。读回相符后在目标账号子根登记提交凭据（事务号、代次、搬家清单摘要），再释放源锁并开放新根写入。后续编辑只更新活动索引。旧代次排队的写入作废。
+1. **准备**。按账号暂停新写入并排空已接纳写入。按根标识固定顺序取源、目标账号的 `.canvas.lock`，再取本账号 `.inbox.lock`。按 §4.2 逐笔非阻塞取得旧尝试锁。`pending` 有旧尝试时先查明无对象条目和正式件，目录为空或不存在时无需删件，有临时件仅可收回该尝试唯一合法的 `.part`。仍持锁时以新修订写回 `attempt = null` 并读回核实，避免续取引用旧根代次。`prepared` 即便只剩匹配临时件也要在原根完成至 `delivered`。证据不足、盘点未完或仍有占用时不切根。核对两端身份、可用容量、当前代次和目标冲突，记 `prepared`，暂停交付。列出本账号已提交对象、导出副本、恢复文件、§6 的全部请求记录和已核实的实盘暂存件，不复制锁、未发布临时文件或其他账号数据。
+2. **复制**。按清单分批独占复制到目标卷的事务暂存区，逐件对比源与目的的字节数和 SHA-256，重查源未变，最后核对总数、总字节及清单摘要。搬家也传递删除标志。用户明确选回旧根时，先把旧代次元数据留在独立事务区，已核实的相同作品可复用，按新代次重建清单和对象行，不给对象行留 `.bak`。切换前撤销须恢复目标原代次。遇同名异内容、源变动、空间不足或取消时保留原根表，未提交内容不进入作品列表。
+3. **提交**。先在目标卷刷盘文件、按 §4.1 生成的新代次清单及对象行、独立的不可变搬家清单，日志记 `verified`。复核租约、锁、两端标记和代次。仅当根表仍是原版本，原子写入新根表并将代次加一，从只读栈移除目标根、把旧主根压入栈顶。**根表替换是唯一切换点**。读回相符后在目标账号子根另存提交凭据（事务号、代次、搬家清单摘要），结束事务，再释放源锁并开放新根写入。旧代次排队的写入作废。
 4. **断电重启**。先核对根表、日志和目标清单。仍指向原代次则只认原根，重新确认后方可复验续搬。已指向新代次且摘要匹配则补齐提交凭据，不重复复制。状态矛盾、两份根表均无法验证或目标缺失时暂停写入并提示重新定位，不擅自改回旧盘。只清理可证明属于本事务且未发布的临时项。
 
-**读作品**时由当前账号的活动索引确定归属、对象版本及摘要。先查当前根，缺件再按栈只读查找同一版本的已核验副本。索引不可验证时停止自动回退。删除标志阻止旧文件复活。跨版本记录的 `rootId + relativePath` 可按原根或已验证的搬家映射定位，仍须匹配账号、路径、字节数与摘要，不重写交付记录。缺证据就待核对，不按同名文件猜测。回退根不试写、不建锁、不修索引，也不自动转为写根。
+**读作品**先核验活动索引，仅活动文件缺失才按栈只读查找同一版本。跨版本交付要求活动根和候选根各有符合 §4.1 的对象行，按原始回执核对两边的来源、归属、路径、字节数及摘要，返回前再查活动行和文件身份。活动行缺失、已删除、冲突或文件损坏都停止回退。回退根不试写、不建锁、不修索引，也不自动转为写根。
 
 **重装或盘符漂移**时，先用已登记卷及相对位置找候选，必要时让用户从原生框重新选根。按 I8 重验根标记、账号清单和提交凭据。根表丢失时只从已核验的本账号提交链恢复，明确确认后重建根表。原盘符被别盘占用、同一标识出现两份、链分叉或缺少最新代次证明时仅提供已验证内容的只读核对。离线根保留在栈中，禁止按空库初始化。
 
@@ -90,7 +119,52 @@
 2. 出队先验租约，再按 I8 有界读取 `.xingcanvas`。沿用 [旧包解析上限](../../electron/canvas-project-package.ts)，包 96 MiB、工作流 20 MiB、最多 64 件素材、单件 64 MiB。核对文件类型和内嵌资产摘要，不跟随包内外部路径。默认只读预览，显式另存另走上面的导出步骤。
 3. 任一租约失效立即中止在读项、丢弃迟到结果、清空其余旧项和预览，禁止向新窗口投递。A→B→A 也不能重新绑定旧队列。
 
-## 6. 首发验收
+## 6. 1.0 新请求、预算和签名缓存（O-05-03）
+
+本节定义 [05 §2、§7](05-cloud-configs-schema.md) 和 [06 §2.3](06-mcp-and-remote-control.md) 的落盘契约。**1.0 新单与 §4 的旧单回执分开**。回退经典版时保留本节目录，不塞进旧任务表或经典版 `*-after-takeover` 队列。再升级后由原账号续查。清登录、换号、卸载不清除待核对记录、暂存作品和预算证据。
+
+### 6.1 付费请求与实盘暂存
+
+每个生成请求一份 `<customRoot>/<owner>/requests/v1/<projectId>/<前两位>/<requestId>.json`，分片取本地请求号前两位。§6.1、§6.2 的记录均为严格 UTF-8 JSON，每份 ≤64 KiB，按 §3 刷盘、原子提交、读回。必含 `version=1, siteId, userId, revision, updatedAt`，沿用 §4 的类型和修订规则。两边以 `(siteId, userId, projectId, requestId)` 唯一关联，项目和本地请求用主进程分配的规范小写 UUID v4。无项目入口分配独立本地作用域号。未知版本、破损、重复、字段越界或路径不符则保留原件待核对，不按空记录处理。
+
+| 请求其余字段 | 含义 |
+| --- | --- |
+| `projectId, requestId, operationId, createdAt, phase` | `operationId` 标识原节点或操作，重启后仍能拦截同一待核对操作的重复提交。时间为 UTC 毫秒 ISO。`phase` 从 `unconfirmed` 进入 `pending_reconcile`、`failed_unverified`、`failed_confirmed_zero`、`failed_refunded_zero`、`save_failed_after_charge` 或 `saved`。仅证实未发包可记 `not_submitted`。 |
+| `gatewayRequestId, taskId, settlement, chargeSource, recheckCount, nextCheckAt` | 前两项分别来自实际响应的 `x-oneapi-request-id` 和服务端任务号，未知填 `null`，不得拿本地号代填。`settlement` 仅完整核实后记 `{debitQuota, refundQuota, checkedAt}`，未核实为 `null`。扣费来源 `chargeSource` 只在确知时写站点证实的来源枚举，未知写 `null` 并显示「不确定」。复查次数从 0 开始，下一可查时间可空。 |
+| `recovery, assets` | `recovery` 取 `disk`、`task`、`memory`、`temp-url` 或 `null`。`assets` 为已核实文件的 `{objectId, rootId, relativePath, bytes, sha256}` 数组，无文件写空数组。只记录相对位置与定位证据。 |
+
+- 实盘暂存用 `<customRoot>/<owner>/stash/v1/<projectId>/<requestId>/<objectId>.<ext>`，主进程分配对象号，按适配器限量并核实实际格式和扩展名。独占写入并核实后才登记 `disk`。补存按对象号幂等，正式件和索引均读回后才可清理已证明归属的暂存副本。中断先核对同一请求目录、对象及索引，不覆盖冲突件。搬家按 §4.3 携带记录和文件，按已验证映射定位，不重复记账。
+- 按 05 §7.3 的四路恢复。磁盘件补存，有可续查 `taskId` 只查原任务和下载。内存字节和短期下载 URL 只在主进程按四元键和当前租约保留，提示退出将丢失，重下只允许一次在途 `GET`。遇 403/404/410 清理过期入口。切号、退出或重启后不得靠旧标志恢复内存或 URL。没有可用副本或任务则提示核对原单。所有恢复均禁止生成重发。
+- 两份记录都不写会话租约、审批凭证、密钥、提示词、原始响应、临时 URL 或绝对路径。每次恢复重新取得 §1 授权。按旧状态和修订号条件更新，迟到结果不得覆盖新状态。仅本地号、轮询 403、缺少稳定关联或分页证据、未知退款等均不能断言未扣费。完整核验须区分从未正扣与先扣后退，按 05 限次只读复查。记录分片续扫，不按最近 100 笔淘汰，容量不足先拦新单。
+
+### 6.2 账号预算账本与提交顺序
+
+每笔预留一份 `userData/budget/v1/<owner>/entries/<projectId>/<前两位>/<requestId>.json`。除 §6.1 公共字段外，必含下列字段。同目录树的账号设置 `userData/budget/v1/<owner>/limits.json` 保存公共版本、归属、修订、更新时间和 `taskLimitMicros, sessionLimitMicros, hourLimitMicros, burstLimit`，按 05 §7.2 校验。金额统一用人民币百万分之一元的非负安全整数，估算预留向上取整，超界拒绝。
+
+| 账本字段 | 含义 |
+| --- | --- |
+| `projectId, requestId, trigger, taskGroupId, budgetSessionId` | 来源取手动、Agent、MCP 或遥控。自动任务拆单共用一个任务组号，恢复同一逻辑会话沿用预算会话号。两者是主进程分配的本地编号，不授予执行权限。 |
+| `estimatedMicros, reservedMicros, settledMicros` | 估算、占用和已核实净额分开。未知单价估算为 `null`，必须先明确确认，以确认的本次封顶额预留，不能按零放行。实际结算不明时净额为 `null`，保留占用。 |
+| `phase, reservedAt, armedAt` | `reserved` 为仅预留，`armed` 为可能已发包，`settled` 为核实结算，`released` 为证实未提交后释放。时间为 UTC 毫秒 ISO，未进入 `armed` 时 `armedAt = null`。 |
+
+1. 主进程先检查功能开关、参数、输出目录和暂存目录的可写性。仅确定本次从余额扣款时才以余额判断能否支付。订阅够付或扣费来源不确定时，不能因余额为零拒绝。按 05、06 完成所需确认，单价未知时一律先暂停并向用户确认，拒绝、过期或租约失效即停止。按账号串行，在活动根 `.canvas.lock` 下复核根表代次、无搬家事务、请求去重和预算。按任务组、逻辑会话、账号滚动一小时和 60 秒统计，沿用 05、06 的适用范围和默认值 ¥5、¥20、¥30、12 次。未结按预留、已结按核实净额，同一笔只算一次。按 `armedAt`（预留中取 `reservedAt`）计入窗口，已发包即使退款仍计次数。超限返回 `budget_exceeded`，生成 `POST = 0`。
+2. 锁内依次落账 `reserved`、写请求 `unconfirmed`、将账本改为 `armed`，每步核对版本并读回。只有完成这次转换的调用方在复核租约、根与开关后才能发起一次生成 `POST`，网络等待前释放锁。任何发前失败都不提交。确知未发包才可将已写请求改为 `not_submitted` 并释放预留，写入结果不明先重读。拿到网关号或任务号立即记入原单，后续只续查、补存或查账。
+3. 重启、换号重登或换盘后，先按四元键核对两边最新已提交版本。可证未越过 `reserved` 或原单已证实 `not_submitted` 才能补记 `released`，不计金额和次数。已核实结算先写原单，再按四元键把账本改为 `settled`，中断只补缺步。`armed` 后去向不明则保留占用并待核对，不能凭时间、缺文件或旧备份释放。无法确认账本完整、记录矛盾或活动卷离线时暂停相关新付费提交，不重建空账或重复预留。切号、换盘和重启均不重置小时与频率窗口。
+
+### 6.3 按站点缓存两份签名配置
+
+主进程按 §1 的 `siteId`（`solov` 或 `solov-api`）分目录，以配置种类分别比较时间。仅缓存本站公共配置，无账号、用户输入或凭据。05 中的 `xm`、`api` 映射为对应安装包，不能混作目录键。
+
+| 位置 | 仅保存 05 的完整已签名外封 `{format, schemaVersion, issuedAt, signature, payload}` |
+| --- | --- |
+| `userData/cloud-configs/v1/<siteId>/model-capabilities.json` | `format = xingmang-model-capabilities/v1`，上限 512 KiB。 |
+| `userData/cloud-configs/v1/<siteId>/canvas-templates.json` | `format = xingmang-canvas-templates/v1`，上限 1 MiB。 |
+
+1. `schemaVersion = 1`。冷启动、热加载和替换前都按 §3 有界读取，依 05 §2 重新校验外封、UTC 时间、对应域的发布签名和内容。按 05 跳过不兼容条目，原签名文件不裁剪、不重写。旧版配置不能覆盖较新的随包快照。
+2. 同站同种类串行复读比较。仅接受验签有效且 `issuedAt` 严格更新的候选，非空载荷还须晚于 `bundledAt`。同目录原子替换，读回重新验签后才热切换。失败时保留上一份核验有效的配置，不能把半写文件发布给窗口。
+3. 按 Nova 裁定，旧戳、同戳、无效更新或断网均优先使用本地重新验签有效的缓存。仅无有效缓存或收到更晚且签名有效的 `payload: null` 撤回时回到随包。撤回外封原样持久化，`issuedAt` 继续作为本站该表的时间下限，重启不从旧备份恢复已撤内容。两表独立，服务开关缓存另按 08 管理。
+
+## 7. 首发验收
 
 使用隔离的应用数据目录、两站同号与同站异号假账号、本地文件夹及模拟服务。记录文件树、字节摘要、打开与写入次数、根表代次和模拟生成请求数。真实卷、卸载重装及系统事件另用隔离的 Windows、macOS 测试机验证。
 
@@ -104,3 +178,9 @@
 | S6 | 将旧库设只读，预置损坏任务、已清空聊天、缺关联项目的视频，连续预览两次，再分别取消和确认一次导出，最后勾清登录卸载 | 原件哈希、`lastOpenedAt`、旧项目数、空聊天和损坏占位不变，`.corrupt-*.bak` 新增 0。仅确认产生一份新副本，重装后仍在。 |
 | S7 | 三个系统入口分别投递两份不同文件。未登录先拒绝再重投确认。首份读取挂起时分别执行 A→B、A→B→A 和退出重登 | 确认前读取 0，失效后第一份不展示，第二份读取、展示及写库均为 0。不切号的对照组按序预览两份，自动创建项目 0。 |
 | S8 | 联动 08，预置三类在途数据，模拟 `0.2.27` 直升、成片落盘后回执前中断，回退改造版 `0.2.28`，再完成 101 单后重试首单 | 旧库 0 改写，其他账号不可见，每笔最多交付一次，新增生成 `POST = 0`。 |
+| S9 | 用 1.0 写出的实盘样本交给经典版读取，再反向读取经典版补齐的回执。甲→乙→丙→甲，分别注入多余字段、对象备份、删除标志和搬家日志 | 两端认可同一件，乙、丙的 `source` 指甲，迁回甲为 `null`。异常不认领、不覆盖、不复活，日志在场不发布。 |
+| S10 | 两进程分别争抢三种锁，强杀持锁进程。搬家前还要分别模拟有旧尝试但无临时件、仅有合法临时件和旧尝试锁占用。分别停在仅余暂存 JSON、`pending` 临时件、`prepared`、正式件与索引之间、索引与回执之间 | 忙时不抢，退出后原空锁可复用。孤立暂存不证明未提交。按 §4.2 继续同一交付。只有旧尝试已解锁、清空并核实或已完成交付才能切根，已有正式件不再下载，多链接和异常锁旁文件阻断。 |
+| S11 | 依次在 `reserved`、`unconfirmed`、`armed` 和结算落账之间断电或写失败，再切号、搬家、重启。预放 105 笔待核对，取消下一单并回退再升级 | 发前失败生成 `POST = 0`，不明状态不重发。未结不丢、已结不重算，首单仍可核对。不同站、不同账号及同请求号不同项目互不覆盖。 |
+| S12 | 同一自动任务跨窗口拆单，测试限额边界、60 秒第 13 次、重启后的小时累计、未知单价、审批过期和缺失扣费来源 | 预算不随切号或重启清零。超限或未确认生成 `POST = 0`，未知单价不按零预留。来源不明显示「不确定」，仅完整证据区分零扣费和已退款。 |
+| S13 | 分别仅留实盘件、原任务号、内存、临时链接或无副本。双击重下、链接过期、持久化任务号后轮询 403、切号再重登 | 每笔含原始提交的生成 `POST = 1`。双击只有一次在途下载，内存和链接不跨租约，过期入口清除，403 不改为未提交。记录、备份和诊断无明文凭据、提示词、临时 URL。 |
+| S14 | 两站两表分别注入乱序、同戳、超限、篡改、断网和写入中断，再下发有效新撤回、重启、重放撤回前旧表 | 有效缓存优先，不互相覆盖。无有效缓存或有效新撤回才用随包，撤回时间下限重启后仍生效，更新且有效的表可重新启用。 |
