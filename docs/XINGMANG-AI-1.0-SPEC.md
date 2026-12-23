@@ -12,7 +12,7 @@
 | :---: | :--- | :--- | :--- |
 | 1 | **品牌与版本号** | 对外品牌名 **「星芒 AI」**，大版本号 **`1.0.0`**（`origin/main` 现役为 `0.2.27`，暂无 `v0.2.28` tag；`1.0` 放量前将在 `main` 备妥改造后的 `0.2.28` 正式回退包） | 安装包底层身份四件套（见 §2.1）锁死不变，确保从现役 **`0.2.27`**（及已验证过渡/回退包 `0.2.28`）原地覆盖升级不掉登录、不双份安装；品牌视觉列为独立优化项（M1 前单出视觉稿） |
 | 2 | **升级方式与双站策略** | **支持现役 `0.2.27` 原地直跳大升级，同时备妥改造版 `0.2.28` 作正式无损回退包**；维持 `xm` / `api` **分站双安装包**，双站 **100% 业务功能平权** | 保留 `XINGMANG_PACKAGE_SITE=xm|api` 6 处隔离切口；严禁跨站 UI/文案暴露；后端未放通的能力按能力交集动态亮灯（见 §5.3）；所有 L0/L1/L2 回退清单与直链唯一指向已验证的 `0.2.28` |
-| 3 | **Orca 能力边界与 UI 形态** | **保留本地工作台核心工程能力**（多 Agent、Worktree、终端、内嵌浏览器、定时自动化、模拟器、SSH 远端等），彻底切断上游云；**UI 形态已拍板「单工作台内胶囊切换」** | 诚实边界：依赖上游云的 `mobile relay`、官方插件市场、`artifacts share`、云端 `connector` 断云后明确移除或降级；统一保留单一 Orca 主工作台，以顶部/侧栏「标准创作｜极客工作台」胶囊折叠切换低门槛创作态与完整研发态，不另建 `renderer-v2` 双壳产品 |
+| 3 | **Orca 能力边界与 UI 形态** | **保留本地工作台核心工程能力**（多 Agent、Worktree、终端、内嵌浏览器、定时自动化、模拟器、SSH 远端等），多 AI 协作默认对所有用户可见，彻底切断上游云；**UI 形态已拍板「单工作台内胶囊切换」** | 诚实边界：依赖上游云的 `mobile relay`、官方插件市场、`artifacts share`、云端 `connector` 断云后明确移除或降级；统一保留单一 Orca 主工作台，以顶部/侧栏「标准创作｜极客工作台」胶囊折叠切换低门槛创作态与完整研发态，不另建 `renderer-v2` 双壳产品 |
 | 4 | **画布替换与布局** | **移除旧 `canvas-v2`**（含全套连带 IPC/脚本/CI 清理），引入 **`basketikun/infinite-canvas` `v1.1.0`**；默认主窗导航 + 右侧全幅画布（保留 `画布 / 创作 / 资产 / 素材` 四视图） | 以独立隔离 `WebContentsView` 承载，严守 I15 零 Key 红线，**严禁将 IC 用户可编辑 `new Function` 模型脚本搬进主进程**；清掉 12 家竞品赞助商、`apps/web` 埋点、7 个提示词源与上游标志 |
 | 5 | **Claude Agent SDK** | **按 Anthropic 商业条款合规接入 `@anthropic-ai/claude-agent-sdk`（不将 SDK 源码复制入仓）** | 保留平台依赖裁剪（精简体积），契约明确区分「上游仓库商业条款 / 随包分发许可与第三方 LGPL 依赖隔离 / 本地 CLI `stream-json` 认证 / 中转代结算」四项，修复接缝坑（§5.2），并加“剥离该 SDK 后 Codex/工作台/画布独立可构建运行”证明 |
 | 6 | **Windows/Mac 电脑操控** | **已拍板纳入 V1.0 首版交付**（证书采购暂缓，实测后拍板） | Windows 严禁动态编译/PPID 伪造木马特征；采用无网络栈、UI Automation 优先、固定哈希独立可执行体与杀软申诉白名单（见 §7.1） |
@@ -127,12 +127,21 @@
 - **`integrations/orca/` 资产留/扔与“废弃”范围明确**：复用 `host/realm/*`、`host/tools/{access,routes,status,roots,antigravity-guard}` 与 `panel/` 纯业务状态机及单测；`WebContentsView` 外挂浮窗、11 层 `.patch` 队列、`preview/` 与打包热补丁脚本**不随正式商用包交付**（即不再作为生产运行时方案；另登记 `integrations/orca/host/handlers.ts:67,94` 与 `surface.ts:175,211,312-315` 的 `webContents.ipc.handle` 属脱离 `ipcInvokeChannels` 校验的孤立例外、`panel` 存在 4 项跨门禁值导入与 `panel/connect/index.ts:172` 死代码清理项），但**须保留一套可还原旧样板的行为对照测试脚本（覆盖登录、左栏、设置、画布切换及同上游快照更新冲突基线）**，直到新三区架构在同组行为测试与双站验收全部超越后再正式退役清理；并修复已证实的 `#2561` `2c8a6cf8` 跨零点翻页空行（`meter.ts`）、`usage-ledger.ts` 构造账本行边界过早压平为标量 `quota`（必须自账本构造阶段起直接保留可空 `actualCostUsd: number | null`、`totalCostUsd: number | null` 与 `billingType: 'balance' | 'subscription' | null`，严禁到面板才补救）与 `scanTruncated` 混用（`meter.ts`）、`__XM_APP_ROOT__` 绝对路径（`build.mjs`）及 `surface.ts` 切号缺少「持久化归属 `(siteId, userId)` + 会话执行租约 `(siteId, userId, sessionRevision)`」双重校验问题。
 - **Rust 资产分期吸收**：V1.0 **只用纯 TS 吸收阻塞主链路的 3 套核心算法**（`BigInt` 微美元计费与 `expiry_limited` 判定、绑定单次登录的 `Review` 一次性扣费令牌、价格表 `1e-500` 假零防御与反回显）；其余 3 套算法参考、`crates/media`+`native-media` 零 FFmpeg MP4 合成器（修 4 处隐患后抽 3~6 MB `xingmang-compose.exe`）与 `xm-win-helper.exe`（替掉 24~27s 慢 PowerShell）规划在 **V1.1** 落地。
 
+### 3.5 跟进 Orca 更新（建议，Alex 还没定，先不建定时任务，也不升级）
+
+持续跟进已定，频率和合入办法待 Alex 决定。以下为 2026-12-23 的基准。
+
+- 12b 保持 [v1.4.316（12 月 20 日）](https://github.com/stablyai/orca/releases/tag/v1.4.316)，01 到 07 都按这版核过。到 [v1.4.320（12 月 23 日）](https://github.com/stablyai/orca/releases/tag/v1.4.320)，[两版差异](https://github.com/stablyai/orca/compare/v1.4.316...v1.4.320)按 `git diff --name-only -M 2c4d6387 c8fecc78` 计 6,372 个文件，其中启动、账号、用量相关的 214 个按 [Nova 统计](https://github.com/xufei5620/xingmang-ai-manager/issues/2562#issuecomment-7984226595)，分类清单待核实。此前 26 天共 [40 个桌面正式版](https://github.com/stablyai/orca/releases)。
+- 建议 G 每周看更新说明，给任务板补一行版本、影响和建议。安全修复随时单独评估。W 每月在独立分支试合，Nova 验收，Alex 决定合不合。12c 合入后先演练一次升级到当时的最新版。
+- 官方原样代码单独留一条分支，每版一次提交，用上一次引入的官方版本作共同祖先三方合并。星芒逻辑留在 `xingmang/` 和 `electron/adapters/`。Orca 内只留 02 登记过的 `// XINGMANG-HOOK:`，遵守其补丁预算。把 07 的删除项写成可重复执行的清单，合完重放并检查有无回流。
+- 每次试合都自动验证 §5.4 的每条启动路径。星芒托管请求只走所属站点，Orca 账号页从菜单、搜索和旧链接都打不开，补丁不超预算。任一项失败就不合入。
+
 ---
 
 ## 4. Orca 去上游云、双层安全底线与品牌重构清单
 
 ### 4.1 已定案的低门槛 UI 融合路线（单工作台内胶囊切换）
-- **定案形态（不另建分离的 `renderer-v2` 双壳产品）**：直接在单一 Orca 主工作台内提供顶部/侧栏 **「标准创作 ｜ 极客工作台」一键切换胶囊**，通过视图折叠、首页入口简化与白话文案隔离实现普通付费客户的低门槛创作体验，1 秒切开即还原全量 Orca 本地研发工具（Worktree/多 Agent/PTY/Diff/内嵌浏览器/Automations/MCP/模拟器/SSH），均不对研发功能做付费分层阉割。
+- **定案形态（不另建分离的 `renderer-v2` 双壳产品）**：直接在单一 Orca 主工作台内提供顶部/侧栏 **「标准创作 ｜ 极客工作台」一键切换胶囊**，通过视图折叠、首页入口简化与白话文案隔离实现普通付费客户的低门槛创作体验，1 秒切开即还原全量 Orca 本地研发工具（Worktree/PTY/Diff/内嵌浏览器/Automations/MCP/模拟器/SSH），均不对研发功能做付费分层阉割。 **多 AI 协作默认对所有用户开放，标准创作里即可发起，无需切到「极客工作台」。**
 - **模式切换硬验收**：模式切换期间持有未保存无限画布草稿 0 丢失；切回后再切换账号时，旧会话、待审批操作与待处理文件 0 串号。
 
 ### 4.2 去上游云「3 禁删 + 10 处真实出网源拔除」与诚实边界
@@ -158,12 +167,12 @@
 ## 5. 星芒中转站零配置无缝接入（双站平权闭环）
 
 ### 5.1 统一凭据中枢（零 Key 暴露）与外部 CLI 三层授权边界
-- 用户只需走 **强登录门禁（复用 `0.2.27` AuthFlow）→ 结束**；全端无需手动填 URL 或复制 Key，线路 1 / 线路 2 自动故障转移与底栏余额实时同步全部自动生效。
+- 用户只需走 **强登录门禁（复用 `0.2.27` AuthFlow）→ 结束**；使用星芒账号无需手动填 URL 或复制 Key，线路 1 / 线路 2 自动故障转移与底栏余额实时同步全部自动生效。 只有主动选择自带 DeepSeek 密钥时需要填写一次，见 §5.4。
 - CLI 工具在登录后秒进工作台的同时采用 **按需国内镜像一键安装**（守住 npm 官方 SHA-512 对账与 I1/I8/I9 事务安全写）；二级设置保留「切回官方 Claude/Codex 账号」入口。
 - **「工作台内嵌」vs「外部系统 CLI」三层物理与授权边界（纠正 `roots.ts:18` 打包态直接指向真实外部目录的设计歧义）**：
   1. **L1 工作台内嵌即用（零改外部，真 Key 永不出主进程）**：客户登录星芒后，工作台内嵌 Native Chat、Agent 编排及内置终端通过主进程 Loopback Credential Broker 与工作台专属隔离运行时目录（含打包态空目录隔离）运行，**绝不擅自写入或覆盖用户外部 `~/.claude`、`~/.codex`、已有 `CODEX_HOME` 或官方登录**；「真 Key 永不出主进程」严格作用于该内嵌会话与无限画布。
   2. **L2 外部 CLI 接管（显式动作 + 目录与版本绑定 + 原子备份 + UI 撤销与防换根/防抹后改）**：启动后只读探测外部目录；仅当用户主动点击「同时接入外部 CLI」并确认**绝对目标根目录**后，才复用 `0.2.27` `official-credential-service.ts` 原子建备份并写入外部配置（无论原目录有官方配置还是空目录），并记录「初次接管目标绝对目录 + 写后文件版本指纹」。面板契约与设置页必须暴露**「一键恢复原外部配置」**撤销入口（不得套用 `backups.ts:405-422` 按当前 `CODEX_HOME` 重算相对路径的迁移恢复逻辑：**若检测到当前 `CODEX_HOME`/目录已切换，如 `A → B`，或用户接管后自行修改过文件，必须立即停下提示并拒绝静默改写 `B` 或抹掉用户后改内容**；原空目录撤销范围明示仅清理 `providerConfigPaths` 托管配置文件，对 `AGENTS.md` 或留存备份文件的处置策略须在界面写明）。
-  3. **L3 会话来源粘性（细粒度站点+账号绑定）**：工作台会话持久绑定创建时的具体凭据来源 **`(xm-managed, siteId, userId)` vs `official`**（非笼统 `"星芒"` 标签），支持预置官方登录 + 自定义 `CODEX_HOME` 环境下星芒会话 A 与官方会话 B 并存、重启续聊各自沿用原来源不串线。
+  3. **L3 会话来源粘性（细粒度站点+账号绑定）**：工作台会话持久绑定创建时的具体凭据来源 **星芒账号 `(xm-managed, siteId, userId)`、官方账号 `official` 或客户自己的 DeepSeek 密钥**（非笼统 `"星芒"` 标签），支持预置官方登录 + 自定义 `CODEX_HOME` 环境下星芒会话 A、官方会话 B 与自带密钥的 Harness 会话 C 并存。会话保存归属和来源引用，不保存明文密钥。重启后沿用原来源，缺失时提示重新选择，不改绑到其他账号。
 
 ### 5.2 Orca 侧 3 大接缝与 Claude Agent SDK 8 坑修复
 1. **L1 隔离运行与 L2 显式外部写锁统一**：内嵌路径与 L2 显式外部写入均合入星芒 I8/I9 原子写队列；明确禁掉 Orca 自身的 `ClaudeProfileRouter`（防未授权覆写 `CLAUDE_CONFIG_DIR`）、Codex 独立托管目录及热切换逻辑，**确立外部 CLI 写入单写锁与唯一支配权（切换「星芒 / 官方」与「L2 接管 / 撤销」走同一把串行锁，禁止 Orca 与星芒双套规则互盖 `~/.codex` / `~/.claude`）**。
@@ -177,6 +186,71 @@
   2. 客户端全面摘除对 `solov-api` 的硬禁用，为 `infinite-canvas` 代理桥统一接入 `classifySub2apiBillingFailure` + `classifyRelayQuotaFailure` 错误归类，并在双站各自校验 `openai-image`（`image[]`/`output_format`）与 `openai-chat-image`（`extra_body.google.image_config`）参数适配；在 **`usage-ledger` 构造账本行边界**直接保留可空 `actualCostUsd`、`totalCostUsd`（单列倍率前费用）与 `billingType`（**严禁先压平为标量 `quota`**），对 `sub2api` **实付栏仅读取有效 `actualCostUsd`**（`0` 显示 `$0.00`，缺失留 `null` 显示 `—`，**严禁用倍率前费用 `totalCostUsd` 兜底**），同步标明「订阅额度」vs「账号余额」扣费来源（绝不把订阅消耗解释为现金余额扣款），彻底与余额查询解耦并拆开 `costAvailable` 与 `scanTruncated`（5 笔对照：仅倍率前 0.75、余额实付 0.75、订阅抵扣 0.75、实付 0 且倍率前 0.50、双缺失，在余额成功/失败两态下均显示「`—`、余额 `$0.75`、订阅 `$0.75`、余额 `$0.00`、`—`」，均不报扫描截断）；
   3. **`new-api` 防 429 护栏**：所有目录查询必须走 `GET /api/user/models?group=`，**严禁**让多 Agent 或画布扫描触发消耗 `CriticalRateLimit`（20 次/20 分钟封 IP）的 Key 明文接口；`sub2api` 侧加分组模型本地 TTL 缓存 + 单分组签发防抖锁；
   4. 界面严格按 **「当前账号实际可用模型 ∩ 该站已验证通过的协议族」** 动态亮灯：未上音频模型时自动隐藏「音频创作」Tab，一旦中转站上线并更新云端能力表，老客户端免升级自动亮灯生效。
+
+### 5.4 Orca 配置与星芒的分工
+
+[Alex 的决定与验收范围](https://github.com/xufei5620/xingmang-ai-manager/issues/2562#issuecomment-7984226595)要求保留 Orca 的主要工作台功能，其他功能尽量保留。把星芒的一键安装、配置和站点绑定接进原有工具入口。对绑定的工具，Orca 设置不再提供任意地址或密钥输入。客户仍可从星芒二级设置切回支持的官方账号。
+
+下表按 [Orca v1.4.316](https://github.com/stablyai/orca/tree/2c4d6387ff75d332e5c5189f6b1e575cd877dfef/src) 和 [星芒 0.2.27 开发基线](https://github.com/xufei5620/xingmang-ai-manager/tree/6e09093843d5275c1f1be7c61cb217adc6366fc4) 核对。Orca 路径相对 `src/`，`M/` 代表 `main/`，`R/` 代表 `main/runtime/`，`T/` 代表 `renderer/src/`，星芒的 `electron/` 路径从仓库根算。验收列是 1.0 要通过的用例。
+
+| Orca 现状和依据 | 1.0 改动 | 受影响的主要功能 | 怎样验收 |
+| --- | --- | --- | --- |
+| Claude、Codex 各管选用账号，Grok 另查状态，支持自动切换的提供方由适配器调度。`M/claude-accounts/selection/claude-account-selection.ts:216–260`、`M/codex-accounts/account-management/codex-account-selection.ts:157–223`、`M/grok-accounts/status.ts:7–36`、`M/providers/accounts/automatic-switch-adapter.ts:25–34` 与同目录 `automatic-account-switch.ts:94–130,212–226,264–276` | 托管工具统一走星芒登录和显式切号，停掉原账号页、后台换号和旧目录接管。站内换线沿用同一来源 | 登录、切号、额度耗尽后的续聊 | 账号 A 余额不足不借 B 或官方账号发送。切 B 后旧任务不串号，重登 A 能续聊。切官方不改原登录 |
+| 自定义命令、参数和环境分别可配。`shared/settings/global-settings-types.ts:378–394` 的 `agentCmdOverrides`、`agentDefaultEnv`，`T/components/settings/agents/launch/AgentLaunchSettingsCatalog.tsx:277–299`、同目录 `HostAgentEnvironmentEditor.tsx:87–131` | 保留不改变来源的参数、环境和工作目录。绑定工具由主进程确定程序与连接配置，旧覆盖项不能替换它们。冲突时提示，保留原设置 | 聊天、终端、项目级启动偏好 | 给各入口设置冲突项和普通自定义项。前者不能换站，后者照常传递，不改用户文件 |
+| 部分 CLI 有内置安装器和更新计划，其他工具提供启动命令。`M/managed-agent-cli/managed-agent-cli-registry.ts:32–44,162–194`、`M/agent-cli-update/agent-cli-update-plan.ts:71–87`、同目录 `agent-cli-update-agents.ts:293–312`、`shared/agent-session/lifecycle/launch/agent-session-setup-commands.ts:13–33,129–149` | 托管工具的引导、设置、首次启动和更新共用星芒安装队列。先检测再补缺，已有可用工具直接配置，已登录的官方工具先保留。npm 包走镜像也要与 npm 官方 SHA-512 对账，Windows Grok 沿用签名原生包。见 `electron/cli-install-service.ts:520,565–595,1614–1624,1648–1653`、`electron/platform-capabilities.ts:65–79` | 安装、更新、首次打开 | 洁净机可以装，部分安装不重复下载，双击只执行一次。校验失败保留原版本。已装路径、版本和来源在各入口一致 |
+| 原生聊天有模型目录，Claude 另有探测。`M/native-chat/agent-model-catalog/agent-model-catalog-service.ts:124–145,180`、`M/claude/model-catalog/claude-model-catalog-probe.ts:221–269,286–292` | 星芒会话只列本站账号可用且工具支持的模型，官方会话沿用官方来源。切号重取，失效选择明确提示 | 选模型、换模型、恢复上次选择 | A、B 模型清单不同，切号不显示上个账号专属模型，缺少原模型不静默换源 |
+| 提供方额度进入状态栏。`M/rate-limits/service/rate-limit-service.ts:254–270`、`T/components/status-bar/usage/StatusBarProviderSegment.tsx:253–283,336–347,391–425` | 托管用量按工具显示 Token，余额取当前星芒账号，保留刷新和用量明细。官方、自带密钥另标来源 | 余额、用量、充值 | 刷新与切号后只显示本账号余额。余额未知显示待更新，外部计费不记星芒扣费，本地统计与账单分列 |
+| 历史对话可生成续聊命令或恢复原生会话。`shared/ai-vault/resume/ai-vault-resume-command.ts:23–67`、`T/lib/agent-session/open/activate-ai-vault-structured-session.ts:94–132` | 保留 `ai-vault/` 的搜索和续聊，按 §5.1 的 L3 先验来源，历史不明时先确认 | 历史搜索、跨重启续聊 | 同一项目三种来源的会话重启后各回原来源。换站、换号或凭据失效不借用当前默认值 |
+| SSH 和项目 WSL 与本地原生会话分路。`shared/agent-launch/choices/structured-native-chat-launch-route.ts:76–121` | 保留文件、终端和远端工作区，托管 AI 启动前验证对应主机能否到达本次会话的本地转发，见下文 | SSH、WSL、远端自动化 | 分别验证连通和断开。断开时停止托管请求，仍可用普通终端，不在远端文件留下真密钥 |
+
+#### 工具范围
+
+Claude Desktop、Codex 桌面端、WorkBuddy 和 Antigravity 的安装与配置都是核心功能，仍由星芒负责。对支持的平台，安装前区分「未检测到」「检测未完成」「已装且用官方账号」「已接星芒」。保留原账号和自定义设置。外部配置写入仍须走 L2，验收覆盖只装了一端、两端已装、配置失败恢复和切回官方账号。各平台支持范围按实测列出，未核实不显示可安装。
+
+- Claude Desktop 沿用安装与换线服务，见 `electron/external-client-runtime.ts:1245–1257` 和 `electron/external-client-route-service.ts:617–628`。Codex 桌面端与 CLI 共享配置，见 `electron/codex-desktop-service.ts:3399–3405`、`electron/config-files.ts:4900`。
+- WorkBuddy 在基线能识别并配置，Windows 和 Mac 均未开放内置安装。1.0 要补齐安装路径，安装源与各平台可用性待核实。见 `electron/external-client-runtime.ts:307–313,1002–1011`、`electron/external-tool-config.ts:479–486`。Antigravity 按所选来源配置，选 Google 官方登录时不签星芒密钥，见 `electron/antigravity-service.ts:848–855,865–915,953–972`。
+- Orca 目录里暂时不能绑定星芒的约四十种工具保留，收进「更多工具」，逐项注明「使用该工具自己的账号，不扣星芒余额」。保留原启动方式，不给它们注入星芒凭据。实际数量随目录和平台变化，不按有无内置下载按钮判断能否绑定，见上表的 CLI 注册表和启动命令。
+
+#### 一个绑定入口，五条启动路径
+
+星芒主进程统一解析本次会话的来源、执行主机、工具和账号。星芒托管取所属站点和允许运行的模型，自带密钥与官方账号使用各自的来源。合并默认设置、项目参数和调用方环境后，在实际启动前核对有效配置，绑定项优先，覆盖不了的冲突就停下说明。给内嵌工具的只有 §5.2 的本机转发入口和本次授权。重用会话时即使不拉起新进程，也要在发送前核对来源和账号。切号使旧授权失效，正在排队的任务不得借新账号继续。
+
+现有 `R/agent-session/environment/structured-agent-launch-env.ts:42–68` 的 `structuredAgentLaunchEnv` 合并代理、工具设置和宿主账号环境。同文件的 `structuredAgentSettingsEnv` 传入空账号，`R/agent-session/launch/structured-agent-launch-support.ts:150–196` 还会分开准备账号目录。不能把一次环境合并当成全部路径已绑定。
+
+| 入口 | 当前是否经过上述函数，在哪接入 |
+| --- | --- |
+| 原生聊天 | 新建普通会话直接调用，见 `R/session-tabs/chat/structured-session-create-support.ts:175–206`。另一个环境回调只对 `isTuiAgent` 成立时调用，见 `R/agent-session/installation/runtime-structured-agent-host.ts:87–91,113–116`、`R/agent-session/environment/structured-agent-shell-environment.ts:273–279`。分叉在 `R/session-tabs/chat/structured-session-create-support.ts:124–140` 另走分支，继承原会话的账号目录、选项和参数，见 `M/native-chat/agent-session-wire/acquisition/structured-agent-session-fork.ts:39–51,66–72,91`。新建、分叉、恢复及换模型都要复核来源，尤其要验证分叉后切号再首次发送 |
+| 内置终端 | 按终端启动计划执行，不经过聊天的环境合并。现有调用方环境可以后写，见 `shared/agent-launch/startup/agent-startup-plan-inputs.ts:80`、`R/terminal/launch/runtime-agent-terminal-startup.ts:144–194`。在创建智能体 PTY 前核验最终命令和环境，普通终端照旧 |
+| 定时任务 | 新建按聊天或终端分流，只有走上述原生聊天创建的分支经过。复用已有会话可直接发消息，见 `M/automations/launch/automation-chat-agent-launch.ts:64–81`、同目录 `automation-chat-session-reuse.ts:23–95` 和 `automation-terminal-launch.ts:51–60,132–142`。每次触发重新核对，来源不可用时等待处理 |
+| 多 AI 协作 | `R/rpc/methods/orchestration/worker/start/placement/worker-surface-factory.ts:47–81` 分别创建原生会话和终端，后者不经过。旧远程路径 `R/orchestration/legacy-remote/federated-worker-agent-launch.ts:194–198` 走终端。每个参与者按自己的工具和来源核验，失败不借同组其他账号 |
+| AI 写提交说明 | 单独准备文本生成环境，不经过聊天入口。见 `R/integrations/git/runtime-git-generation-commands.ts:86–129`、`M/text-generation/execution/commit-message-agent-environment.ts:113–173`。本机与 WSL 在生成前接入，保留当前直接 SSH 路径的不可用提示 |
+
+#### SSH 与 WSL 的转发范围
+
+§5.2 的 `127.0.0.1` 只在对应网络环境内可见。SSH 远端连到的是它自己。[微软对 WSL 联网的说明](https://learn.microsoft.com/en-us/windows/wsl/networking)区分默认 NAT 和镜像网络，后者可以通过 `localhost` 访问 Windows 服务。配对主机另走自己的运行时，不能套用本机结果。下列可用性和断线行为均待实测，任何方案都不把真密钥写到远程电脑的文件里。
+
+| 做法 | 适用条件及风险 | 建议 |
+| --- | --- | --- |
+| 复用本机转发 | WSL 实际可访问本次回环入口。网络模式和系统策略变化会使之前的结果失效 | WSL 优先。启动前验证本次会话，断开后重新验证 |
+| 通过已获授权的主机连接转发 | SSH 或无法直连的 WSL 需支持独立通道。远端可能禁用转发，意外断线可能留下旧通道 | SSH 首选试验方案。仅对本次工具开放，断线、切号或关闭即失效。服务端限制和配对运行时支持待核实 |
+| 暂停远端托管 AI，保留原工作区与终端 | 路径不可验证时只能在本机重新启动，部分自动化会暂停 | 作为兜底，明确提示用户，禁止自动改走官方账号或扩大本机监听范围 |
+
+#### DeepSeek Harness 的来源、安装和验证
+
+- **原来怎么运行**。Orca 有适配器，仍须另装 [`@deepseek-ai/dsh`](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.4/apps/cli/package.json#L1-L4)。Orca 接受的最低版本是 0.2.0。聊天使用 `dsh --profile acp`，终端命令是 `dsh-tui`，见 `M/dsh/dsh-acp-launch-spec.ts:108–120`、`shared/agent-launch/catalog/acp-chat-command-display.ts:9–11`。原设置只用 DeepSeek 密钥查余额，见 `T/components/settings/accounts/usage/DeepSeekAccountsSection.tsx:135–144`、`M/rate-limits/providers/deepseek/deepseek-fetcher.ts:101–114`。
+- **聊天与终端分开检测**。原生聊天只装 `dsh` 即可。终端还需要独立的 `@deepseek-harness-tui/dsh-tui`，实际启动 `dsh-tui .`，见 `shared/agent-launch/catalog/tui-agent-config.ts:317–321`、`shared/agent-status/process/agent-node-package-entrypoints.ts:10` 和 `R/rpc/methods/orchestration/worker/start/launch/worker-agent-host-preflight.ts:141–145`。仅缺终端组件时保留聊天，选终端再提示补装。终端依赖单独锁版本，补装后实测启动、来源、隔离目录和续聊，不用无界面用例代替。
+- **费用由谁结算**。默认用星芒当前账号，按本站模型和余额结算。客户也可选「自己的 DeepSeek 密钥」，只填一次，选择和续聊时均写明「由 DeepSeek 收费，不扣星芒余额」。不生成星芒扣费记录。**Nova 建议，待定**，当前账号没有可用 DeepSeek 型号时，Harness 只显示「填自己的密钥」。两种来源之间不自动切换。
+- **一次输入，按会话使用**。主进程按归属加密保存客户密钥。界面只返回是否已配置，日志、诊断、启动参数和子进程配置文件不含明文。只在启动 Harness 时授予本次会话使用权，仍由 §5.2 的本机转发服务代填真密钥。沿用 [04 的归属与隔离目录](https://github.com/xufei5620/xingmang-ai-manager/blob/69a20d94/docs/1.0/04-storage-and-i8-contract.md#L18-L35)，给不同来源各自的 `DSH_HOME`，见 `M/dsh/dsh-configured-model.ts:62–69`。不得读取或改写客户原来的 Harness 存储。各启动方式能否完整使用本机转发待核实，未验证通过的方式明确提示不可用。
+- **锁版本与运行时**。安装清单固定经验证的推荐版本、启动方式和包摘要，不追 `latest`。[0.3.0-rc.4 的 Node 要求](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.4/apps/cli/package.json#L194-L195)为 `^24.22.3 || >=26.13.1`。这是核对版本，最终推荐版待三平台验证后锁定。Mac、Linux 的 24.22.1 要升级，见 `electron/macos-node-runtime.ts:60`、`electron/linux-node-runtime.ts:55`。Windows 也按同一版本条件检查。星芒默认关闭 Harness 使用统计，核验 [`DSH_TELEMETRY_DISABLED`](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.4/apps/cli/src/profile-boot.ts#L333) 在实际启动配置下生效。
+- **分别测三条路径**。用不同假值预置已保存的设置、启动环境、项目和隔离目录的 `.env`。① 从 0.2.1 系列起，[有存储的模式](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.1-alpha.3/packages/credentials/credentials-local/README.md#L69-L81)优先使用已保存的密钥。验证隔离后旧值不会接管，冲突无法排除时停止。② [无界面模式](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.4/packages/bundle/headless/README.md#L56-L60)不读已保存密钥，依次使用启动环境、项目、隔离目录。验证显式授权优先，缺失或过期时不借用项目值。③ Orca 实际启动的是 [ACP 配置](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.4/packages/bundle/acp-app/README.md#L29)，须另验选用的提供方、模型、转发地址、重启续聊和统计开关。三条路径均用模拟服务验证请求来源与界面标注一致，不发真实付费请求。
+
+#### 旧版 Codex 的「DeepSeek 开放平台」怎么处理
+
+只影响 0.2.25 起通过星芒在 Codex 选择「DeepSeek 开放平台」并填写自带密钥的客户。CLI 和桌面端共用配置，一起处理。选官方、选当前账号、用当前账号选择 DeepSeek 型号都不迁移。依据为 `CHANGELOG.md:1189,3153–3168` 与 `docs/CODEX-ACCOUNT-CONFIG.md:77–82`。
+
+1. 1.0 去掉 Codex 新设该来源的入口。升级不自动写入，首次打开时只读识别。保留 `codexDeepSeek`、`isOwnCodexDeepSeekEntry` 和旧配置清理逻辑，见 `electron/config-files.ts:1320–1331,1676–1677,1829–1840,4874`。地址匹配只能判定来源，不能证明是星芒所写。星芒旧版用 `manual` 标记手动配置，见 `electron/config-save-service.ts:1841–1863`、`electron/tool-config-ownership.ts:43–49,68–81,133–136`。须核对匹配的手动记录和文件指纹，仍无法证明是星芒所写的就不迁移。手动记录不证明密钥属于当前星芒账号，搬入前请客户确认接收账号。客户按 DeepSeek 脚本写的配置、手改后无法确认归属的文件都保持原文。
+2. 首次识别后只问一次。**搬到 Harness**，把自带密钥交给主进程加密保存，今后在 Harness 用，由 DeepSeek 收费。**Codex 改用当前账号**，先说明会扣星芒余额且同时影响 CLI 与桌面端，确认后再按 L2 切换。**先不动**，保留旧配置，稍后可从设置继续。搬密钥不授权切换 Codex 的扣费来源。任何外部改写都另按 L2 确认范围，失败恢复，不能留下一半新一半旧的配置。
+3. 升级时不改 `xingmang-config-deepseek.toml`，保留兼容读取能力。明确切换回当前账号时按原有逻辑创建或更新这份快照，见 `electron/config-files.ts:1255–1276,2125–2128,2377–2415`。这个快照不包含一份独立的密钥备份。退回 0.2.28 时验证旧版能识别、选回并使用该来源，原密钥不在时由客户重新填写。验证官方脚本配置、未授权的外部目录和其他来源在升级及退回前后逐字节相同。
 
 ---
 
@@ -276,6 +350,13 @@
 8. **M-Vault & Recovery Inbox** `[V1.0 首发必测]`（独立运行、不依赖操控与语音模块）：`0.2.27` 历史保险箱在只读目录连续预览 2 次 0 改写（不触发 `.corrupt-*.bak` 重命名）；预置有旧视频且关联项目不存在的账号，验证 V1.0 首版界面不残留无法履约的「片段合成」卡片、旧作品只读打开且重复打开不多建项目、新媒体指向新存储；冷启动 / Windows `second-instance` / macOS `open-file` 连续投递两份不同 `.xingcanvas` 并在首份读取挂起时模拟 `A→B` 与 `A→B→A` 切号，断言入队瞬间即绑定 `(siteId, userId, sessionRevision)`、失效后第二份不读不展不写库且未登录投递需登录后显式确认；预置 `ai-unsaved-images/` + 双类在途视频跨升级进收件箱并模拟「`0.2.27` 直升 + 成片落盘后回执前中断 → 回退 `0.2.28` → 再完成 101 单后点击首单手动重试」，新增生成 `POST=0`、旧库 0 改写、每笔作品最多交付一次。
 9. **M-Control & Speech & Remote & Diagnostics** `[V1.0 首发必测]`：电脑操控黑名单拦截 10/10、急停 `< 300ms`、360/火绒零连坐隔离；241 MB 离线语音模型断网续传成功；飞书/微信遥控与 10 分钟一次性审批卡；三合一诊断包 0 密文泄露。
 10. **M-Upgrade & Rollback** `[V1.0 首发必测]`：已备妥验证的 `0.2.28` 回退包与 `0.2.27` 直升（含加速残留代理）原地覆盖 `1.0`；双站 `latest-mac.yml` 校验显式注入对应最终产品下限的 Darwin 内核版 `minimumSystemVersion`、`scripts/merge-macos-free-artifacts.cjs` 两架构一致性断言与主包/助手各自 `Info.plist`+`otool`；macOS 分组验证：① 低于最终下限版本（默认 `13.0–13.3`）分两路单测——`0.2.28` 及错过过渡期带齐 58 条随包说明且首页已有专属提示的 `0.2.27` 在线自动/手动检查（验证不下载不兼容包、原应用可启、不向兼容机误报、不兼容用户可获知原因与留用路径），以及离线已复制独立 `.dmg` 手装路径（不以“未下载”作通过条件，单测安装前可见最低系统要求与旧版留用指引、误覆盖后可用 `0.2.28` 无损回退恢复）；② `13.4`（`macos-daemon-launchd` 替代路径启动与恢复，不达标则按 L72 规则暂缓放量或全链路同步升至 `13.5` 并重验边界机）；③ `13.5+`（随包运行时及**已有 launchd 守护进程分阶段交接失败拒绝降级分支**，断言旧守护仍服务、旧会话可恢复、同一端点无第二实例）；核对双站正式包身份锚点唯一保持 `com.xingmang.ai.manager`（及 `productName`/exe 名一致）；`service-status` 分别验收 `rollout` 停自动放量、`badVersions` 拒手动更新与自动退回；**按 `08` 契约演练“已推或部分已切 `0.2.28` vs 根清单仍停 `0.2.27` 且双站共 4 份清单切 `1.0.0` 中途（1/2/3 份失败）中断”回退验证：在不放开 `< target` 保护前提下，按每个站点、平台精确核对本次预期撤回的坏版本（如仅 `1.0.0`）与发布批次清单摘要，仅撤回并恢复匹配项、已恢复项跳过不写、未切换 `0.2.27` 清单保持原样、遇到未知新版本（如修补版 `1.0.1`）或摘要变化立即停写核对；补演练 `[1.0.1, 0.2.28, 0.2.28, 0.2.28]` 目标 `0.2.28` 顺序重跑，断言 `1.0.1` 不进 `badVersions`、根清单不降级、其余站点零改写且二次重跑零额外改写**；安装包双向无损覆盖；核验最终双包内服务选站、欢迎页客服、反馈二维码与更新源四项，且故意交换两站服务 JS 被门禁报错拒绝。
+
+#### §5.4 的补充验收用例（首发必测）
+
+| 模块 | 在原验收项上增加的用例 |
+| --- | --- |
+| M-Orca Workbench | 标准创作直接启动多 AI 协作。按 §5.4 逐条验证聊天、终端、定时任务、协作成员和 AI 写提交说明，覆盖新建与复用、冲突设置、换号续聊、远端和 WSL 断线。托管只到所属站，官方与自带密钥不扣星芒余额。复查原账号页关闭、模型选择、余额刷新和历史搜索。 |
+| M-CLI | 按 §5.4 验证四种桌面端的安装与配置、补装与恢复、「更多工具」独立计费、三种来源的重启续聊，分别测试 Harness 的已保存密钥优先级、无界面模式和 ACP 启动。旧 Codex 三种选择都要从 0.2.25 起的受影响样本升级，再退回 0.2.28，另测未受影响的账号、手改和官方脚本样本。 |
 
 ### 8.4 灰度防线与全量翻车应急 SOP
 - **前置修复硬门槛（`origin/main` 已证实漏洞 + `0.2.27` 验签兼容约束）**：1.0 上线依赖 `service-status.json` 的 `featuresOff` 做 5 模块紧急熔断前，**必须先修复 `electron/updater.ts:1403-1406` 无时间戳检查即覆写 `serviceSwitchesPatch`（会被 CDN/直连节点乱序旧状态清空 `featuresOff`）以及 `service-status.ts:578-584` 开关缓存缺时间戳的问题**；同时严禁改动既有 `service-status.ts:656-735` 的 `v1` `releaseGuardFields`/`releaseGuardSignature`（避免未改造 `0.2.27` 验签失败而连 `badVersions` 一起丢弃），改为**原样保留 `v1` 签名兼容 `0.2.27`，为 `serviceSwitches` 另设 `switchesUpdatedAt` 与独立 `serviceSwitchesSignature`（`v2`）**。
