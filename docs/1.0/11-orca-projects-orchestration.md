@@ -6,7 +6,7 @@
 - **目标分支**：`v1-orca`（基线 `7e4cb757f`，内置 `vendor/orca` `v1.4.316`）
 - **依据文档与裁定**：
   - [M0-15 题目、10 项要求与 Linux 实测补录](https://github.com/xufei5620/xingmang-ai-manager/issues/2562#issuecomment-8007107495)（含 2026-12-24 04:22、04:27 与 04:45「星芒程序接管派活/交结果、实测报错 6 条与 M1-02c 进度」更新）
-  - [Linux 实测与同文件防覆盖提示](https://github.com/xufei5620/xingmang-ai-manager/issues/2562#issuecomment-8007535571)、[04:27 派活落点与返工更正](https://github.com/xufei5620/xingmang-ai-manager/issues/2562#issuecomment-8007655696)、[M1-11 一家 AI 断了换一家接着做](https://github.com/xufei5620/xingmang-ai-manager/issues/2562#issuecomment-8007961465)、[04:45 增补通知](https://github.com/xufei5620/xingmang-ai-manager/issues/2562#issuecomment-8008198310)
+  - [Linux 实测与同文件防覆盖提示](https://github.com/xufei5620/xingmang-ai-manager/issues/2562#issuecomment-8007535571)、[04:27 派活落点与返工更正](https://github.com/xufei5620/xingmang-ai-manager/issues/2562#issuecomment-8007655696)、[M1-11 一家 AI 断了换一家接着做](https://github.com/xufei5620/xingmang-ai-manager/issues/2562#issuecomment-8007961465)、[04:45 增补通知](https://github.com/xufei5620/xingmang-ai-manager/issues/2562#issuecomment-8008198310)、[M1-02c 第 8 项 Windows 24 条返工实测补报](https://github.com/xufei5620/xingmang-ai-manager/issues/2562#issuecomment-8008700252)
   - 规格基线：[`docs/XINGMANG-AI-1.0-SPEC.md`](https://github.com/xufei5620/xingmang-ai-manager/blob/377c7d84/docs/XINGMANG-AI-1.0-SPEC.md) 及 [M0-14（PR `#2618` `168c3ed7`）](https://github.com/xufei5620/xingmang-ai-manager/pull/2618)（含 `2618-7`、`2618-8`）
   - 已并入基线契约：[docs/1.0/04-storage-and-i8-contract.md](./04-storage-and-i8-contract.md)、[docs/1.0/05-cloud-configs-schema.md](./05-cloud-configs-schema.md)、[docs/1.0/06-mcp-and-remote-control.md](./06-mcp-and-remote-control.md)、[docs/1.0/07-orca-debrand-checklist.md](./07-orca-debrand-checklist.md)
   - 并行接口契约：[M1-01 第 1 个 PR（PR `#2620`）](https://github.com/xufei5620/xingmang-ai-manager/pull/2620) 中的 `docs/1.0/12-ui-backend-interfaces.md`
@@ -75,7 +75,7 @@
 | **5. 中途提问与审批** | ① 业务澄清：子会话调专用工具 **`提问`**（底层对应 `orchestration.ask`，[`ask-methods.ts#L27-L210`](../../vendor/orca/src/main/runtime/rpc/methods/orchestration/messaging/ask-methods.ts#L27-L210)）挂起，主会话能答则用 `reply`（[`reply-method.ts#L48-L234`](../../vendor/orca/src/main/runtime/rpc/methods/orchestration/messaging/reply-method.ts#L48-L234)）答复并唤醒，拿不准则转问客户；<br>② 权限审批：严格按 §9 **仅限客户本人批准**（[`worker-approval-access.ts#L38-L65`](../../vendor/orca/src/main/runtime/rpc/methods/orchestration/access/worker-approval-access.ts#L38-L65)） | 需要你定夺的问题或权限确认在主会话醒目提醒，同时对应子会话标「等待你确认」 | 原生聊天子会话可直接在主会话审批区点击允许/拒绝；Windows/WSL/SSH 终端子会话点击跳转对应终端窗格亲自确认（见 §9） |
 | **6. 交回结果** | 子会话调用专用工具 **`交回结果`**（由星芒主进程仅核验本人令牌后写入当前任务结算 `settleWorkerReportInTransaction`，[`worker-report-settlement.ts#L75-L250`](../../vendor/orca/src/main/runtime/orchestration/db/dispatch-context/worker-report-settlement.ts#L75-L250)），关闭该次未结问题、标注结束态并自动唤醒主会话；**若子会话结束却没调用 `交回结果`**，星芒用它最后一段助手回复顶上并标明**「没有正式交回」** | 该子会话状态变为「已交回（待主会话检查）」「已结束（没有正式交回）」或「已失败」；未插话的新开临时子会话显示 2 分钟后自动收起倒计时（可随时点保留） | 可点开子会话查看完整聊天或终端记录，点击「保留窗口」防止自动关闭 |
 | **7. 主会话检查** | 主会话被唤醒后，通过专用工具 **`查进度`** 或由星芒主进程转达子任务状态与结果，调用 `workerShow` / `workerRead`（[`worker-control.ts#L37-L130`](../../vendor/orca/src/main/runtime/rpc/methods/orchestration/worker/worker-control.ts#L37-L130)）核对实际文件改动是否落在约定范围、验证是否真跑通 | 主会话呈现「正在检查 #<编号> 的成果」及核验结论 | 可随时点开子会话亲自抽查或提前打字指出问题 |
-| **8. 退回重做** | ① Orca 无独立 `reject` RPC，退回与补充要求**通过 `send --to dispatch:<id>` 发回原来那个子会话，不另开**（[`worker-follow-up.ts#L73-L168`](../../vendor/orca/src/main/runtime/rpc/methods/orchestration/messaging/worker-follow-up.ts#L73-L168)）；<br>② **已按 `autoReleaseAt` 关闭后的续接口径与 `started_fresh` 前置拦停**：核对 [`worker-follow-up-choice.ts#L60-L154`](../../vendor/orca/src/main/runtime/rpc/methods/orchestration/worker/follow-up/worker-follow-up-choice.ts#L60-L154)、[`worker-follow-up.ts#L113-L151`](../../vendor/orca/src/main/runtime/rpc/methods/orchestration/messaging/worker-follow-up.ts#L113-L151) 与 [`worker-start-agent-placement.ts#L107-L136`](../../vendor/orca/src/main/runtime/rpc/methods/orchestration/worker/start/placement/worker-start-agent-placement.ts#L107-L136)，Orca 原生在 `delivery === 'started_fresh'` 或 `reopen()` 返回 `null` 时会直接落入 `launchWorkerAgent` 启动新会话。**1.0 必须在启动前拦住自动新开**（`effectsApplied: false`），先请客户确认后再起新会话，且新开后保持原逻辑任务 `taskId` 与新一轮返工 `dispatchId` 的关联（返工未验收通过前下游零启动）。目前终端方式下 Claude 与 Codex 已在 Linux 实测通过（自动关闭后返工可接回原对话并交回）；原生聊天方式（含 DeepSeek 与 Windows）待 `M1-02c` 第 8 项测完后定最终写法；<br>③ 若返工恰好碰上子会话正在执行自动关闭（[`orchestration-worker-specs.ts#L46`](../../vendor/orca/src/cli/specs/orchestration-worker-specs.ts#L46) 拒绝），**仅当回执明确证明本次返工尚未启动（`effectsApplied: false`）时**隔 **1~2 秒自动重发一次，且严格只重发这一次**，状态不明禁止重试；还不行立即报告客户；沿用 `DISPATCH_CIRCUIT_BREAK_FAILURES = 3`（[`dispatch-circuit-breaker.ts#L1`](../../vendor/orca/src/main/runtime/orchestration/db/dispatch-context/dispatch-circuit-breaker.ts#L1)），主会话自动退回返工上限设为 `2` 次 | 界面显示「第 N 轮返工中 · 已退回原会话」及退回原因；若无法重开必须先请客户确认是否新开；若达到退回上限或熔断，明显提示「连续未通过，等你决定」 | 可查看具体被退回原因，直接向该子会话插话补充指导；无法重开时确认或取消新开；手动再试或终止该子任务 |
+| **8. 退回重做** | ① Orca 无独立 `reject` RPC，退回与补充要求**通过 `send --to dispatch:<id>` 发回原来那个子会话，不另开**（[`worker-follow-up.ts#L73-L168`](../../vendor/orca/src/main/runtime/rpc/methods/orchestration/messaging/worker-follow-up.ts#L73-L168)）；<br>② **必须拆开「启动失败」与「重开成功但正式交回被拒」，并拦停无编号/降级新开**：<br>　- 核对 [`worker-follow-up-choice.ts#L60-L154`](../../vendor/orca/src/main/runtime/rpc/methods/orchestration/worker/follow-up/worker-follow-up-choice.ts#L60-L154)、[`worker-follow-up.ts#L113-L151`](../../vendor/orca/src/main/runtime/rpc/methods/orchestration/messaging/worker-follow-up.ts#L113-L151) 与 [`worker-start-agent-placement.ts#L107-L136`](../../vendor/orca/src/main/runtime/rpc/methods/orchestration/worker/start/placement/worker-start-agent-placement.ts#L107-L136)，以及 W 在 [Windows 24 条实测](https://github.com/xufei5620/xingmang-ai-manager/issues/2562#issuecomment-8008700252) 发现的实码缺口（[`worker-terminal-resource-store.ts#L125-L151`](../../vendor/orca/src/main/runtime/orchestration/db/worker-terminal/worker-terminal-resource-store.ts#L125-L151) `ORDER BY updated_at DESC LIMIT 1` 与 [`worker-report-admission.ts#L36-L52`](../../vendor/orca/src/main/runtime/orchestration/workers/reports/worker-report-admission.ts#L36-L52) `workerReportRefusal`）：<br>　- **原生聊天**：三家关闭后均能重新打开原会话并收到返工要求，但**当新旧两次归属落在同一秒时 `5/5` 正式交回被拒**（跨秒 `7/7` 成功）。1.0 修复要求（建议随 `M1-10` 落地，修复归属由 Nova 定）：保留身份核验、精确匹配本轮仍有效的归属；**正式交回未确认时因重开已执行，绝不把整项任务自动重做一遍——必须保留已完成成果、暂缓启动下游**。<br>　- **内置终端**：三家有可用会话编号时均构造续聊命令（Linux 已实测 Claude/Codex）；**缺会话编号时会降级新开并带上上次任务和汇报，绝不能称作「原对话」，且遇 `started_fresh` 或缺编号降级新开前必须由星芒拦停（`effectsApplied: false`）征得客户确认**后再启动，新开后仍保留逻辑 `taskId` 与本轮 `dispatchId` 关联；<br>③ 若返工恰好碰上子会话正在执行自动关闭（[`orchestration-worker-specs.ts#L46`](../../vendor/orca/src/cli/specs/orchestration-worker-specs.ts#L46) 拒绝），**仅当回执明确证明本次返工尚未启动（`effectsApplied: false`）时**隔 **1~2 秒自动重发一次，且严格只重发这一次**，状态不明禁止重试；还不行立即报告客户；沿用 `DISPATCH_CIRCUIT_BREAK_FAILURES = 3`（[`dispatch-circuit-breaker.ts#L1`](../../vendor/orca/src/main/runtime/orchestration/db/dispatch-context/dispatch-circuit-breaker.ts#L1)），主会话自动退回返工上限设为 `2` 次 | 界面显示「第 N 轮返工中 · 已退回原会话」及退回原因；若无可用会话编号或无法重开，清晰标「将带上摘要与上次汇报为你新开会话（非原对话）」并请客户确认；若正式交回未确认，保留成果且提示等待核验；若达到退回上限或熔断，明显提示「连续未通过，等你决定」 | 可查看具体被退回原因，直接向该子会话插话补充指导；无法续接原对话时确认或取消新开；手动再试或终止该子任务 |
 | **9. 汇总交付** | 所有子任务完成后，主会话输出最终汇总；仅当对应任务通过验收且释放写锁后推进结束收尾；未留保持标记的临时子会话随 `autoReleaseAt` 收起，点名复用的原会话保持打开 | 完整汇总报告：每项子任务结论、负责 AI 与扣费来源、实际改动的文件列表、仍待人工核验或遗留项 | 可一键对照分屏或文件改动、继续向主会话追问、或针对某个原会话单独返工 |
 
 ### 2.3 派活和交结果由星芒的程序做（M1-10 开工前提）
@@ -232,9 +232,9 @@
 2. **客户停掉子会话后，主会话不会知道**：
    - 实测经 [`worker-stop.ts#L31-L43`](../../vendor/orca/src/main/runtime/rpc/methods/orchestration/worker/worker-stop.ts#L31-L43) / [`single-worker-stop.ts#L26-L52`](../../vendor/orca/src/main/runtime/rpc/methods/orchestration/worker/stop/single-worker-stop.ts#L26-L52) 停掉子会话后，等了 5 分钟主会话都没有收到通知。
    - **1.0 规定**：客户手动停掉子会话完成结算后，**星芒主进程必须立刻向主会话补发一条明确写明「#编号 子任务已由客户手动停止（保留已有改动/输出）」的系统状态消息**，避免主会话死等。
-3. **返工碰上子会话正在自动关闭**：
-   - Orca 到达 `autoReleaseAt` 正在关闭窗口时发返工，会按 [`orchestration-worker-specs.ts#L46`](../../vendor/orca/src/cli/specs/orchestration-worker-specs.ts#L46) 规则直接报一次启动失败。
-   - **1.0 规定**：遇到这种正在释放中的短暂启动失败，**仅当拒绝回执明确证明本次返工尚未实际启动（`effectsApplied: false`）时**，**星芒主进程隔 1~2 秒自动重发一次；严格只重发这一次**。状态不明严禁重试；还不行就立即如实告诉客户。
+3. **返工碰上子会话正在自动关闭（区分「启动失败」与「同秒正式交回被拒」）**：
+   - Orca 到达 `autoReleaseAt` 正在关闭窗口时发返工，会按 [`orchestration-worker-specs.ts#L46`](../../vendor/orca/src/cli/specs/orchestration-worker-specs.ts#L46) 规则直接报一次启动失败；而若原会话已重新打开并做完返工，在 [`worker-terminal-resource-store.ts#L125-L151`](../../vendor/orca/src/main/runtime/orchestration/db/worker-terminal/worker-terminal-resource-store.ts#L125-L151) / [`worker-report-admission.ts#L36-L52`](../../vendor/orca/src/main/runtime/orchestration/workers/reports/worker-report-admission.ts#L36-L52) 处遇到同秒新旧归属冲突则会拒收正式交回。
+   - **1.0 规定**：**仅当拒绝回执明确证明本次返工尚未实际启动（`effectsApplied: false`）的自动关闭竞态时**，**星芒主进程隔 1~2 秒自动重发一次；严格只重发这一次**，状态不明严禁重试；还不行就立即如实告诉客户。**若重新打开已成功而是在「正式交回」阶段被拒或未确认，严禁自动重跑整项任务，必须保留成果并暂缓下游**。
 4. **模型一直不回应（与断网/电脑重启结果不明禁止自动补做）**：
    - Orca [`worker-model-wait-report.ts#L35`](../../vendor/orca/src/main/runtime/orchestration/workers/turn-stops/worker-model-wait-report.ts#L35) 的 `WORKER_MODEL_WAIT_MS` 要静等 **10 分钟**才报无进展。
    - **1.0 规定**：界面**必须自己计时并实时显示「已等待 X 分 X 秒」**，同时一直提供显眼的**「停止」**按钮，让客户不用干等 10 分钟；无论因模型超时、**断网还是电脑重启**导致中断，凡结果不明的任务**严禁自动补做**。
@@ -343,7 +343,7 @@
 > **口径标识**：以下 3 条为 Nova 按 Alex 2026-12-24 意见整理，**Alex 可随时改**；此前「默认先发给已有会话」与「默认每个子会话建 Git 副本」的写法均已作废。
 
 1. **默认同项目文件夹新开子会话**：每次派活中的新任务，默认在**同一个项目文件夹里新开一个子会话**（`--worktree current`，收在主会话下方），**不建 Git 副本**。普通非 Git 文件夹也同样停留在当前目录，严禁对其自动执行 `git init`（[`folder-worktree-placement.ts#L5-L34`](../../vendor/orca/src/main/runtime/rpc/methods/orchestration/worker/start/placement/folder-worktree-placement.ts#L5-L34)、[`placement-and-remote.md#L3-L6`](../../vendor/orca/src/cli/skills/guides/orchestration/references/placement-and-remote.md#L3-L6)）。
-2. **返工、补充要求发回原来那个子会话**：同一任务退回重做或补充要求时，直接发回原来那条 `dispatch:<id>`，不另开新任务；若已关闭且触发 `started_fresh`，**必须在启动前拦停**并请客户确认后才可新开（新开后继续关联原逻辑 `taskId`）。终端方式下自动关闭后返工接回原对话已在 Linux 测通 Claude/Codex；原生聊天方式与其余情况待 `M1-02c` 第 8 项测完后定最终写法；碰上正在自动关闭且拒绝回执证明未启动时（`effectsApplied: false`），按 §6.3 第 3 条隔 1~2 秒自动重发一次、只重发这一次。
+2. **返工、补充要求发回原来那个子会话**：同一任务退回重做或补充要求时，直接发回原来那条 `dispatch:<id>`，不另开新任务；若终端缺可用会话编号或关闭后无法重开触发 `started_fresh`，**必须在启动前拦停**（`effectsApplied: false`），先向客户明示将带上上次任务与汇报新开（**绝不称作「原对话」**）并征得同意后再起新会话，新开后继续关联原逻辑 `taskId`。原生聊天与终端第 8 项已完成 Windows 24 条夹具实测（见 §2.2 第 8 步与 [`#8008700252`](https://github.com/xufei5620/xingmang-ai-manager/issues/2562#issuecomment-8008700252)），须随 `M1-10` 补齐同秒归属精确匹配以免正式交回被拒；碰上未结束自动关闭且回执明确未启动（`effectsApplied: false`）时按 §6.3 第 3 条隔 1~2 秒单次重发，而交回阶段被拒绝不自动重做。
 3. **只有客户点名某个已有会话，才发到那里**：仅当客户明确点名项目里已开的某条对话时，主进程才把本次任务通过接口给出的规范化会话编号（`dispatchTargetHandle`）发过去，不点名绝不擅自往客户正聊着的旧对话里插派活任务。
 
 ### 10.2 同文件强制排队、下游启动责任与标错兜底（Linux 实测硬规则）
@@ -390,7 +390,7 @@
 | 域 | 需纳入 `M1-01` 第 2 个 PR（纯接口契约）的能力 | `M1-10` 接入必达行为 |
 | :--- | :--- | :--- |
 | **已有可派活会话查询与四要素复核** | 直接返回项目下所有已开可用会话的规范化 **`dispatchTargetHandle`**、所属 `(siteId, userId)`、AI 厂商、计费来源与当前忙闲状态；点名占用排队态 | 客户点名已有会话或传话直接使用该编号（不手拼 `structured-agent-session-`）；**新建、复用、重开、排队后投递均由主进程逐次复核账号、工作区、计费来源与有效权限上限，变化或无法证明立即拒投并保留原会话** |
-| **主会话 → 子会话投影与返工拦停** | 独立返回主会话、关联子会话（含逻辑 `taskId` 与多轮 `dispatchId` 关联、点名关联标记）、各自 AI 与计费来源标签、当前权限标签、`started_fresh` 待确认态、已保留/autoReleaseAt 状态 | 渲染项目折叠树与嵌套子会话；支持点开看、直接插话自动调 `workerKeepOpen`；**无法重开触发 `started_fresh` 前拦停请求确认；点名已占会话由宿主排队（不用传话 queue）** |
+| **主会话 → 子会话投影与返工拦停** | 独立返回主会话、关联子会话（含逻辑 `taskId` 与多轮 `dispatchId` 关联、点名关联标记）、各自 AI 与计费来源标签、当前权限标签、`started_fresh`/缺会话编号降级待确认态、已保留/autoReleaseAt 状态 | 渲染项目折叠树与嵌套子会话；支持点开看、直接插话自动调 `workerKeepOpen`；**无法重开触发 `started_fresh` 或终端缺会话编号新开前拦停请求确认且绝不标「原对话」；点名已占会话由宿主排队（不用传话 queue）；同秒返工精确匹配本轮仍有效归属且交回未确认时保留成果暂缓下游、不自动重做** |
 | **星芒专用编排工具与按会话临时钥匙（M1-10 前提）** | 4 个专用工具（`提交任务清单` / `交回结果` / `提问` / `查进度`）Schema、仅限当前项目根校验、独立本机回环令牌状态、未正式交回提取本轮最后回复摘要标记与**晚到正式回执 `(dispatchId, reportId)` 去重** | 接入 `session-mcp-launch.ts` / 独立回环受控通道、区分新开/已开/重开聊天与终端接点、三家免弹窗策略（不改沙箱与全局配置、普通已开终端不退回跑 `orca`）；点清单即授权本次派活；其余操作照旧询问 |
 | **派活前置确认、三要素、写前拦截与降级串行** | 任务清单结构（`goal` / `requirements` / `writeScope`）、`targetHandle`、**生成清单阶段查好的本地工具安装状态**、写前拦截与降级串行标记、依赖与写锁结果、一键确认/修改动作 | 缺三要素阻止派发；没装的工具直接标在清单上；做不到写前拦截保存先写版本的工具在共享目录写任务中降级串行；返工未验收通过前零释放、下游零启动 |
 | **五态传话状态映射（按单条与收件方）** | **按单条 `messageId` + 精确收件方**暴露真实五态 `dispatched` / `queued` / `delivered` / `replied` / `failed` 及挂起/失败白话原因 | `outstanding` 非终态、`failed-turn` 归 `queued`、`delivered` 须满足全文送达（原生 `structuredMailWasDeliveredWhole` 或终端已读确认）；严禁提示/回车/混批部分消费报「已送达」 |
@@ -402,15 +402,18 @@
 **`M1-02c`（8 项实测，隔离临时目录 + 模拟账号 + 本机假中转，不碰本机原有工具与线上站点）**：
 - **Linux 已通过实测（Orca `v1.4.316`、Claude Code `2.1.357`、Codex `0.180.0`，假模型，零实站请求）**：第 `1` 项（Claude/Codex 原生聊天与终端互派交回）、第 `4` 项（已开窗口空闲/正忙互传）、第 `7` 项（点名已有对话）、以及**终端方式下的第 `5` 项（额度不足）与第 `8` 项（`autoReleaseAt` 自动关闭后返工可接回原对话）**。
 - **`M1-02c` 第 `2`、`3`、`6` 项已由 W 交付并验收**。
+- **`M1-02c` 第 `8` 项 Windows 24 条夹具实测已由 W 补报（[`#8008700252`](https://github.com/xufei5620/xingmang-ai-manager/issues/2562#issuecomment-8008700252)，真实 Orca 调度/存储/交回判断 + 夹具模型/CLI/PTY）**：
+  - 三家原生聊天关闭后均能重新打开原会话并收到返工要求，但**新旧归属落在同一秒时 `5/5` 正式交回失败、跨秒 `7/7` 成功**（定位 `worker-terminal-resource-store.ts#L125-L151` 与 `worker-report-admission.ts#L36-L52`，由 Nova 指定修复归属、建议随 `M1-10` 补修）；
+  - 另 **`12/12` 终端对照**符合 Orca 现状：三家有可用会话编号时均构造续聊命令，缺编号时新开并带上前次任务和汇报（1.0 禁称原对话、新开前须确认）。
 - **W 剩余只需实测**：
   1. **DeepSeek** 当主会话与子会话（含验证 ACP `dsh` MCP 工具注入与权限审批是否弹窗、`dsh-tui` 是否能单次隔离注 MCP）；
-  2. **Windows 上对每项各抽查一次**；
-  3. **子会话用原生聊天方式时的第 `5` 项（额度不足）与第 `8` 项（`autoReleaseAt` 自动关闭后返工能否接回原对话并交回）**；
+  2. **Windows 上对每项各抽查一次**（除已完成第 8 项 24 条外其余抽查与真端/同秒修复复测）；
+  3. **子会话用原生聊天方式时的第 `5` 项（额度不足）** 及第 8 项修复同秒归属后的真端复验；
   4. **断网** 与 **电脑重启** 恢复验证。
 
-**必须通过的验收反例（覆盖 `2622-1` ~ `2622-6`，全项红线）**：
+**必须通过的验收反例（覆盖 `2622-1` ~ `2622-6` 与 `#8008700252`，全项红线）**：
 1. **同目录并发写反例（Git 仓库与普通目录各一套）**：分别构造「误报路径」「漏报未声明文件」「两并行任务声明不同路径却紧邻两次写入同一文件」三条反例，验证先写的修改可完整恢复（零静默覆盖）且无写前拦截能力工具自动降级串行。
-2. **返工与上游拦截反例**：① 无法重开退回 `started_fresh` 时，客户未点确认前新会话启动 = **`0`**；② 返工尚未验收通过前，下游排队任务启动 = **`0`**；③ 点名已被占用会话时，经宿主调度排队而非透传传话 `queue` 参数。
+2. **返工、同秒交回与上游拦截反例**：① 无法重开退回 `started_fresh` 或终端缺可用会话编号降级新开时，客户未点确认前新会话启动 = **`0`**，且界面绝不标「原对话」；② 返工尚未验收通过或正式交回未确认前，下游排队任务启动 = **`0`**、成果完整保留、自动重做整项任务 = **`0`**；③ **同秒交回修复必测 4 景**（保留身份核验、精确匹配本轮仍有效归属）：**同秒返工交回成功、跨秒返工交回成功、新旧回执乱序不互相错认/覆盖、同一轮正式交回严格只接收 `1` 次**；④ 点名已被占用会话时，经宿主调度排队而非透传传话 `queue` 参数。
 3. **五态与停清边界反例**：① 混批传话仅消费一条或仅发短提示时，未消费条目保持「排队中」（标「已送达」 = **`0`**）；② 停掉借用原会话里的派活时，原会话当前正常对话回合不停、原窗口不关；存在任一 `unconfirmed` / `starting` 停止态前界面出现「全部已停止」 = **`0`**；③ 应用重启时已发未确认消息经 `StructuredMailAuthority` 对账，既不重投也不误标「已送达」。
 4. **四要素复核安全反例**：在新建、复用已有、重开与排队后投递前分别模拟账号切换、工作区变化、计费来源变动或权限上限无法证明，断言主进程均拒投（`effectsApplied: false`）且原会话完整保留。
 5. **专用工具与报错反例**：① 三家在「每次询问」下派活与交回期间执行 `orca` 命令 = **`0`**，同时子会话改文件与跑命令仍正常询问；② 主会话额度用完无法说话时界面直接亮提示，**断网或电脑重启后状态不明任务自动补做 = `0`**；③ 仅当返工关闭竞态回执明确为 `effectsApplied: false` 时自动延迟重发 = `1` 次；④ 未正式交回仅展示本轮最后回复并标「没有正式交回」，晚到回执幂等去重不重复推进。
@@ -428,5 +431,5 @@
 | 2 | 派活前主会话先列任务清单，客户确认一次再开始 | **Nova 定的，Alex 可随时改** | §2.2 第 2 步 |
 | 3 | Git 副本只作为 Git 项目的可选项，客户主动勾选才建 | **Nova 定的，Alex 可随时改** | §10.3 |
 | 4 | 「一家 AI 断了，换一家接着做」的停顿、报错分类、按钮展示、原生聊天同对话换与终端新开、不自动换与权限不放宽规则 | **Nova 定的默认做法，Alex 可随时改** | §6.2、§8 |
-| 5 | 子会话被 `autoReleaseAt` 自动关闭后，**原生聊天方式**（及 DeepSeek/Windows）返工续接的最终写法（终端方式下 Claude/Codex 已在 Linux 测通接回原对话） | **待 `M1-02c` 剩余第 8 项测完后定案** | §2.2 第 8 步、§10.1 |
+| 5 | 子会话被 `autoReleaseAt` 自动关闭后，返工续接与同秒交回归属校验（三家原生聊天可重开但发现同秒交回拒收、`12/12` 终端缺编号降级新开前先确认；待随 `M1-10` 补修同秒精确匹配后复验） | **已锁定 `M1-10` 必达修复与验收口径** | §2.2 第 8 步、§10.1、§11.2 |
 | 6 | 分屏单数排版（3 格左主右二；5+ 格默认上限 4 格 + 超出走标签页与 320px 防挤碎提醒） | **建议，待定** | §3.2 |
