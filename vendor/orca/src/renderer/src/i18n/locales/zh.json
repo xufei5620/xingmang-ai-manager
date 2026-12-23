@@ -22302,7 +22302,7 @@
         "imageConversionFailed": "无法将 {{files}} 转换为 JPEG，已改为作为文件附加。该图片可能已损坏。",
         "conversionHoldsSend": "正在将 {{name}} 转换为 JPEG，完成后将发送。",
         "imageConversionPages": "{{files}} 包含多页，已改为作为文件附加，而非单张 JPEG。",
-        "imageConversionHeicUnsupported": "请先在本地将 {{files}} 转换为 PNG 或 JPEG 后再附加；当前系统不支持解码 HEIC/HEIF 图片。",
+        "imageConversionHeicUnsupported": "请先在本地将 {{files}} 转换为 PNG 或 JPEG 后再附加；本机未能完成 HEIC/HEIF 转换或不支持该格式解码。",
         "codeLanguageSearch": "语言",
         "codeLanguageNone": "未找到语言",
         "codeLanguagePlain": "纯文本",

@@ -190,6 +190,7 @@ export function useNativeChatExternalAttachments({
                 : 'paste-folder',
           isAbandoned: abandoned,
           attach: dispatch,
+          onSkipped: (entry) => chips.drop(entry.chipId),
           setNotice
         })
       const dispatch = async (
@@ -201,11 +202,7 @@ export function useNativeChatExternalAttachments({
           return attachNativeChatSessionAttachmentPaths({ pending: reserved, owner, ...common })
         }
         if (owner.kind === 'remote' && owner.staging) {
-          return attachNativeChatStagedAgentPaths({
-            pending: reserved,
-            staging: owner.staging,
-            ...common
-          })
+          return attachNativeChatStagedAgentPaths({ pending: reserved, staging: owner.staging, ...common })
         }
         return attachNativeChatLocalAttachmentPaths({
           reserved,

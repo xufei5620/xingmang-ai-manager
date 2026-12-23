@@ -23,11 +23,14 @@ const UTIF_COMPRESSIONS = new Set([1, 2, 3, 4, 5, 6, 7, 8, 32773, 32946])
 // XINGMANG-HOOK: Remove LGPL-3.0 heic-to decoder (M0-01 §4); use native decode or refuse explicitly.
 export type AgentImageConvertResponse =
   | { ok: true; jpeg: ArrayBuffer }
-  | { ok: false; reason: 'pages' | 'heic-unsupported' | 'failed'; error: string }
+  | { ok: false; reason: 'pages' | 'heic-unsupported' | 'heic-failed' | 'failed'; error: string }
 
 class Refused extends Error {
-  constructor(readonly reason: 'pages' | 'heic-unsupported' | 'failed') {
-    super(reason)
+  constructor(
+    readonly reason: 'pages' | 'heic-unsupported' | 'heic-failed' | 'failed',
+    message?: string
+  ) {
+    super(message ?? reason)
   }
 }
 
@@ -78,7 +81,7 @@ export async function decodeAgentImage(bytes: ArrayBuffer): Promise<OffscreenCan
   if (kind === 'heic' || kind === 'heif') {
     const properties = isoMediaBoxesComplete(view) ? heicImageProperties(view) : null
     if (!properties || properties.pixels > DECODE_MAX_PIXELS) {
-      throw new Error('HEIC file is truncated or too large')
+      throw new Refused('heic-failed', 'HEIC file is truncated or too large')
     }
     // XINGMANG-HOOK: System native decode only (LGPL-3.0 heic-to removed per M0-01 §4); refuse without uploading if unavailable.
     let bitmap: ImageBitmap
@@ -96,6 +99,11 @@ export async function decodeAgentImage(bytes: ArrayBuffer): Promise<OffscreenCan
       // Native createImageBitmap + drawImage already decodes Display P3 / ICC profiles once onto the sRGB canvas.
       surface.drawImage(bitmap, 0, 0)
       return canvas
+    } catch (error) {
+      if (error instanceof Refused) {
+        throw error
+      }
+      throw new Refused('heic-failed', error instanceof Error ? error.message : String(error))
     } finally {
       bitmap.close()
     }

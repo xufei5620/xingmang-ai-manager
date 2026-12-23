@@ -4,6 +4,7 @@ import { readBrowserAttachmentFile } from '@/lib/files/drop/browser-attachment-f
 import { userNamedFileAccess } from '@/lib/files/access/local-file-access'
 import { readRuntimeFileBytes } from '@/runtime/files/reads/runtime-paged-file-read'
 import { withTimeout } from '../../../../../../shared/concurrency/promise-timeout-fallback'
+import { filePreviewExtension } from '../../../../../../shared/file-preview/file-preview-kind'
 import {
   isAgentConvertibleImagePath,
   type ConvertedImageDestination
@@ -17,43 +18,59 @@ const CONVERTIBLE_IMAGE_MAX_BYTES = 64 * 1024 * 1024
 const CONVERSION_TIMEOUT_MS = 60_000
 
 class PagesRefused extends Error {}
-// XINGMANG-HOOK: Refuse unconvertible HEIC/HEIF cleanly without attaching raw bytes or rewriting extensions (M0-01 §4).
-class HeicUnsupportedRefused extends Error {}
+// XINGMANG-HOOK: Refuse every local HEIC/HEIF conversion failure cleanly without attaching raw bytes or rewriting extensions (M0-01 §4, 2562-3).
+class HeicConversionRefused extends Error {}
+
+const HEIC_IMAGE_EXTENSIONS = new Set(['.heic', '.heif'])
+
+function isHeicImagePath(path: string): boolean {
+  return HEIC_IMAGE_EXTENSIONS.has(filePreviewExtension(path))
+}
 
 // One conversion at a time across every composer: each is a full-image decode.
 let conversions: Promise<unknown> = Promise.resolve()
 
 /** A worker per image, so a crashed or stuck decode takes nothing else with it. */
 function convertInWorker(bytes: ArrayBuffer): Promise<ArrayBuffer> {
-  const worker = new Worker(
-    new URL('./conversion/agent-image-convert.worker.ts', import.meta.url),
-    {
-      type: 'module'
-    }
-  )
+  let worker: Worker | undefined
   return new Promise<ArrayBuffer>((resolve, reject) => {
     const timer = setTimeout(
       () => reject(new Error('Image conversion timed out')),
       CONVERSION_TIMEOUT_MS
     )
-    worker.onmessage = ({ data }: MessageEvent<AgentImageConvertResponse>) => {
-      clearTimeout(timer)
-      if (data.ok) {
-        resolve(data.jpeg)
-      } else if (data.reason === 'pages') {
-        reject(new PagesRefused())
-      } else if (data.reason === 'heic-unsupported') {
-        reject(new HeicUnsupportedRefused())
-      } else {
-        reject(new Error(data.error))
+    try {
+      worker = new Worker(
+        new URL('./conversion/agent-image-convert.worker.ts', import.meta.url),
+        {
+          type: 'module'
+        }
+      )
+      worker.onmessage = ({ data }: MessageEvent<AgentImageConvertResponse>) => {
+        clearTimeout(timer)
+        if (data.ok) {
+          resolve(data.jpeg)
+        } else if (data.reason === 'pages') {
+          reject(new PagesRefused())
+        } else if (data.reason === 'heic-unsupported' || data.reason === 'heic-failed') {
+          reject(new HeicConversionRefused())
+        } else {
+          reject(new Error(data.error))
+        }
       }
-    }
-    worker.onerror = () => {
+      worker.onerror = () => {
+        clearTimeout(timer)
+        reject(new Error('Image converter failed'))
+      }
+      worker.onmessageerror = () => {
+        clearTimeout(timer)
+        reject(new Error('Image converter failed'))
+      }
+      worker.postMessage(bytes, [bytes])
+    } catch (error) {
       clearTimeout(timer)
-      reject(new Error('Image converter failed'))
+      reject(error)
     }
-    worker.postMessage(bytes, [bytes])
-  }).finally(() => worker.terminate())
+  }).finally(() => worker?.terminate())
 }
 
 async function convertOne(path: string, destination: ConvertedImageDestination): Promise<string> {
@@ -77,8 +94,9 @@ async function convertOne(path: string, destination: ConvertedImageDestination):
   })
 }
 
-/** HEIC/HEIF/TIFF become JPEG copies, then attach through `attach`; one that can't converts attaches as
- *  is. Temp copies go once their upload or staging read them. */
+/** HEIC/HEIF/TIFF become JPEG copies, then attach through `attach`; failed HEIC/HEIF conversions
+ *  are skipped without attaching, while other images fall back as is. Temp copies go once
+ *  their upload or staging read them. */
 export async function attachConvertingImages(
   picked: NativeChatReservedAttachment[],
   args: {
@@ -88,6 +106,7 @@ export async function attachConvertingImages(
       reserved: NativeChatReservedAttachment[],
       setNotice: (notice: string | null) => void
     ) => Promise<void>
+    onSkipped?: (entry: NativeChatReservedAttachment) => void
     setNotice: (notice: string | null) => void
   }
 ): Promise<void> {
@@ -99,12 +118,16 @@ export async function attachConvertingImages(
   const converted: NativeChatReservedAttachment[] = []
   const temporary: string[] = []
   for (const entry of picked) {
+    if (args.isAbandoned()) {
+      if (isHeicImagePath(entry.path)) {
+        args.onSkipped?.(entry)
+      } else {
+        converted.push(entry)
+      }
+      continue
+    }
     // A browser-held file (web client) has no local path to read; it attaches as picked.
-    if (
-      args.isAbandoned() ||
-      !isAgentConvertibleImagePath(entry.path) ||
-      readBrowserAttachmentFile(entry.path)
-    ) {
+    if (!isAgentConvertibleImagePath(entry.path) || readBrowserAttachmentFile(entry.path)) {
       converted.push(entry)
       continue
     }
@@ -115,13 +138,20 @@ export async function attachConvertingImages(
     conversions = run.catch(() => {})
     try {
       const path = await run
-      converted.push(path ? { ...entry, path } : entry)
-      if (path && args.destination === 'temp') {
-        temporary.push(path)
+      if (path) {
+        converted.push({ ...entry, path })
+        if (args.destination === 'temp') {
+          temporary.push(path)
+        }
+      } else if (isHeicImagePath(entry.path)) {
+        args.onSkipped?.(entry)
+      } else {
+        converted.push(entry)
       }
     } catch (error) {
-      if (error instanceof HeicUnsupportedRefused) {
+      if (error instanceof HeicConversionRefused || isHeicImagePath(entry.path)) {
         refused.heicUnsupported.push(basename(entry.path))
+        args.onSkipped?.(entry)
         continue
       }
       refused[error instanceof PagesRefused ? 'pages' : 'failed'].push(basename(entry.path))
@@ -130,10 +160,12 @@ export async function attachConvertingImages(
   }
   let noticed = false
   try {
-    await args.attach(converted, (next) => {
-      noticed ||= next !== null
-      args.setNotice(next)
-    })
+    if (converted.length > 0) {
+      await args.attach(converted, (next) => {
+        noticed ||= next !== null
+        args.setNotice(next)
+      })
+    }
   } finally {
     if (temporary.length > 0) {
       void window.api.fs.discardConvertedImages(temporary)
@@ -151,7 +183,7 @@ export async function attachConvertingImages(
     heicUnsupported.length
       ? translate(
           'components.native-chat.composer.imageConversionHeicUnsupported',
-          'Convert {{files}} to PNG or JPEG locally before attaching; HEIC/HEIF decoding is unavailable on this system.',
+          'Convert {{files}} to PNG or JPEG locally before attaching; local HEIC/HEIF conversion failed or is unavailable on this system.',
           { files: heicUnsupported.join(', ') }
         )
       : '',

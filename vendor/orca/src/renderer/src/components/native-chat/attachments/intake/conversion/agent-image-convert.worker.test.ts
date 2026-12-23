@@ -1,10 +1,14 @@
 // @vitest-environment happy-dom
 // XINGMANG-HOOK: Verify M0-01 §4 and 2562-2 HEIC/HEIF conversion, single-pass Display P3 draw, truncation/size checks, no-decoder refusal, and ordinary image pass-through.
+import UTIF from 'utif2'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 const mockReads = vi.hoisted(() => ({
   readRuntimeFileBytes: vi.fn()
 }))
+
+const mockSaveConvertedImage = vi.hoisted(() => vi.fn())
+const mockDiscardConvertedImages = vi.hoisted(() => vi.fn())
 
 vi.mock('@/runtime/files/reads/runtime-paged-file-read', () => ({
   readRuntimeFileBytes: mockReads.readRuntimeFileBytes
@@ -123,7 +127,50 @@ function stubOffscreenCanvas(jpegBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xd9]
   return stats
 }
 
+function stubWindowFs(): void {
+  const prevApi: unknown = Reflect.get(window, 'api')
+  Reflect.set(window, 'api', {
+    fs: {
+      saveConvertedImage: mockSaveConvertedImage,
+      discardConvertedImages: mockDiscardConvertedImages
+    }
+  })
+  afterEachRestores.push(() => Reflect.set(window, 'api', prevApi))
+}
+
+const afterEachRestores: (() => void)[] = []
+
+function buildSinglePageTiffBytes(width = 4, height = 4): ArrayBuffer {
+  const rgba = new Uint8Array(width * height * 4)
+  rgba.fill(200)
+  return UTIF.encodeImage(rgba, width, height)
+}
+
+function buildMultiPageTiffBytes(): ArrayBuffer {
+  // IFD0 at offset 8: 2 tags (Width=4, Height=4), nextIFD=42 (non-zero -> pages > 1).
+  const buf = new ArrayBuffer(64)
+  const view = new DataView(buf)
+  view.setUint16(0, 0x4949, true) // II little-endian
+  view.setUint16(2, 42, true)
+  view.setUint32(4, 8, true)
+  view.setUint16(8, 2, true) // entry count
+  view.setUint16(10, 256, true) // ImageWidth
+  view.setUint16(12, 4, true)
+  view.setUint32(14, 1, true)
+  view.setUint32(18, 4, true)
+  view.setUint16(22, 257, true) // ImageLength
+  view.setUint16(24, 4, true)
+  view.setUint32(26, 1, true)
+  view.setUint32(30, 4, true)
+  view.setUint32(34, 42, true) // next IFD offset != 0
+  return buf
+}
+
 afterEach(async () => {
+  while (afterEachRestores.length > 0) {
+    afterEachRestores.pop()?.()
+  }
+  vi.useRealTimers()
   vi.unstubAllGlobals()
   vi.clearAllMocks()
   await i18n.changeLanguage('en')
@@ -201,7 +248,7 @@ describe('agent-image-convert.worker', () => {
         postMessage: (message) => posted.push(message)
       })
       expect(posted).toEqual([
-        { ok: false, reason: 'failed', error: 'HEIC file is truncated or too large' }
+        { ok: false, reason: 'heic-failed', error: 'HEIC file is truncated or too large' }
       ])
     }
     expect(createBitmapSpy).not.toHaveBeenCalled()
@@ -295,8 +342,241 @@ describe('agent-image-convert.worker', () => {
         },
         setNotice: (next) => notices.push(next)
       })
-      expect(attached.at(-1)).toEqual([])
+      expect(attached).toHaveLength(1)
       expect(notices.at(-1)).toContain(expectedSnippet)
     }
   })
+
+  it.each(['en', 'zh'] as const)(
+    'skips all 6 local HEIC/HEIF conversion failure modes in %s while passing converted HEIC, ordinary files and TIFF',
+    async (locale) => {
+      stubWindowFs()
+      i18n.addResourceBundle('en', 'translation', enLocale, true, true)
+      i18n.addResourceBundle('zh', 'translation', zhLocale, true, true)
+      await i18n.changeLanguage(locale)
+
+      const validHeic = buildHeicBytes({ brand: 'heic', width: 64, height: 64 })
+      const unsupportedHeif = buildHeicBytes({ brand: 'mif1', width: 64, height: 64 })
+      const truncatedHeic = buildHeicBytes({ brand: 'heic', width: 64, height: 64, truncated: true })
+      const oversizedPixelsHeic = buildHeicBytes({ brand: 'heic', width: 9000, height: 9000 })
+      const validTiff = buildSinglePageTiffBytes(4, 4)
+      const multiPageTiff = buildMultiPageTiffBytes()
+      const brokenTiff = new Uint8Array([0x49, 0x49, 0x2a, 0x00, 0xff, 0xff, 0xff, 0xff]).buffer
+
+      stubOffscreenCanvas()
+      vi.stubGlobal(
+        'createImageBitmap',
+        vi.fn(async (blob: Blob) => {
+          if (blob.type === 'image/heif') {
+            throw new DOMException('Unsupported HEIF decoder', 'EncodingError')
+          }
+          return { width: 64, height: 64, close: vi.fn() }
+        })
+      )
+
+      let plannedWorkerModes: ('normal' | 'timeout' | 'crash')[] = [
+        'normal',
+        'normal',
+        'normal',
+        'normal',
+        'timeout',
+        'crash',
+        'normal',
+        'normal',
+        'normal'
+      ]
+      class ScriptedWorker {
+        onmessage: ((event: MessageEvent<AgentImageConvertResponse>) => void) | null = null
+        onerror: (() => void) | null = null
+        onmessageerror: (() => void) | null = null
+        private readonly mode = plannedWorkerModes.shift() ?? 'normal'
+
+        postMessage(bytes: ArrayBuffer): void {
+          if (this.mode === 'crash') {
+            // Crash case (worker-crash.heic)
+            queueMicrotask(() => {
+              this.onerror?.()
+            })
+            return
+          }
+          if (this.mode === 'timeout') {
+            // Timeout case (timeout.heif): intentionally never replies until timer fires.
+            return
+          }
+          void handleAgentImageConvertMessage({
+            data: bytes,
+            postMessage: (message) => {
+              queueMicrotask(() => {
+                this.onmessage?.({ data: message } as MessageEvent<AgentImageConvertResponse>)
+              })
+            }
+          })
+        }
+
+        terminate(): void {}
+      }
+      vi.stubGlobal('Worker', ScriptedWorker)
+
+      const fileBytesByPath: Record<string, ArrayBuffer> = {
+        '/tmp/valid.heic': validHeic, // index 0: valid HEIC -> succeeds
+        '/tmp/unsupported.heif': unsupportedHeif, // index 1: createImageBitmap rejects -> heic-unsupported
+        '/tmp/truncated.heic': truncatedHeic, // index 2: truncated -> heic-failed
+        '/tmp/oversized-pixels.heif': oversizedPixelsHeic, // index 3: >64MP -> heic-failed
+        '/tmp/timeout.heif': validHeic, // index 4: worker stalls -> 60s timeout
+        '/tmp/worker-crash.heic': validHeic, // index 5: worker.onerror
+        '/tmp/scan.tiff': validTiff, // index 6: valid TIFF -> succeeds
+        '/tmp/multipage.tiff': multiPageTiff, // index 7: multi-page TIFF -> attached as file
+        '/tmp/broken.tiff': brokenTiff // index 8: bad TIFF -> attached as file
+      }
+      mockReads.readRuntimeFileBytes.mockImplementation(async ({ filePath }: { filePath: string }) => {
+        if (filePath === '/tmp/oversized-bytes.heic') {
+          return { kind: 'unsupported' }
+        }
+        if (filePath === '/tmp/read-error.heic') {
+          throw new Error('EACCES: read failed')
+        }
+        const raw = fileBytesByPath[filePath]
+        return { kind: 'ok', bytes: new Uint8Array(raw.slice(0)) }
+      })
+      mockSaveConvertedImage.mockImplementation(
+        async ({ name }: { name: string }) => `/tmp/converted/${name}.jpg`
+      )
+      mockDiscardConvertedImages.mockResolvedValue(undefined)
+
+      const picked = [
+        { path: '/tmp/ordinary.png', chipId: 'c-png' },
+        { path: '/tmp/notes.txt', chipId: 'c-txt' },
+        { path: '/tmp/valid.heic', chipId: 'c-valid-heic' }, // worker 0
+        { path: '/tmp/unsupported.heif', chipId: 'c-unsupported' }, // worker 1
+        { path: '/tmp/truncated.heic', chipId: 'c-truncated' }, // worker 2
+        { path: '/tmp/oversized-pixels.heif', chipId: 'c-oversized-px' }, // worker 3
+        { path: '/tmp/oversized-bytes.heic', chipId: 'c-oversized-bytes' }, // read non-ok
+        { path: '/tmp/read-error.heic', chipId: 'c-read-err' }, // read throws
+        { path: '/tmp/timeout.heif', chipId: 'c-timeout' }, // worker 4 (timeout)
+        { path: '/tmp/worker-crash.heic', chipId: 'c-crash' }, // worker 5 (onerror)
+        { path: '/tmp/scan.tiff', chipId: 'c-valid-tiff' }, // worker 6
+        { path: '/tmp/multipage.tiff', chipId: 'c-multi-tiff' }, // worker 7
+        { path: '/tmp/broken.tiff', chipId: 'c-broken-tiff' } // worker 8
+      ]
+
+      const attachedBatches: string[][] = []
+      const skippedChipIds: string[] = []
+      const notices: (string | null)[] = []
+
+      vi.useFakeTimers()
+      const promise = attachConvertingImages(picked, {
+        destination: 'temp',
+        isAbandoned: () => false,
+        attach: async (reserved) => {
+          attachedBatches.push(reserved.map((item) => item.path))
+        },
+        onSkipped: (entry) => {
+          skippedChipIds.push(entry.chipId)
+        },
+        setNotice: (next) => notices.push(next)
+      })
+      await vi.advanceTimersByTimeAsync(60_005)
+      await promise
+      vi.useRealTimers()
+      expect(plannedWorkerModes).toHaveLength(0)
+
+      expect(attachedBatches).toHaveLength(1)
+      const downstream = attachedBatches[0]
+      expect(downstream).toEqual([
+        '/tmp/ordinary.png',
+        '/tmp/notes.txt',
+        '/tmp/converted/valid.heic.jpg',
+        '/tmp/converted/scan.tiff.jpg',
+        '/tmp/multipage.tiff',
+        '/tmp/broken.tiff'
+      ])
+      const failedHeicNames = [
+        'unsupported.heif',
+        'truncated.heic',
+        'oversized-pixels.heif',
+        'oversized-bytes.heic',
+        'read-error.heic',
+        'timeout.heif',
+        'worker-crash.heic'
+      ]
+      for (const failedName of failedHeicNames) {
+        expect(downstream.filter((item) => item.includes(failedName))).toHaveLength(0)
+      }
+      expect(skippedChipIds).toEqual([
+        'c-unsupported',
+        'c-truncated',
+        'c-oversized-px',
+        'c-oversized-bytes',
+        'c-read-err',
+        'c-timeout',
+        'c-crash'
+      ])
+      const lastNotice = notices.at(-1) ?? ''
+      expect(lastNotice).toContain(locale === 'zh' ? 'PNG 或 JPEG' : 'PNG or JPEG')
+      expect(lastNotice).toContain(
+        locale === 'zh'
+          ? '未能完成 HEIC/HEIF 转换或不支持该格式解码'
+          : 'local HEIC/HEIF conversion failed or is unavailable'
+      )
+      for (const failedName of failedHeicNames) {
+        expect(lastNotice).toContain(failedName)
+      }
+
+      // Also verify an all-failing HEIC batch invokes downstream attach 0 times.
+      plannedWorkerModes = ['normal', 'normal', 'timeout', 'crash']
+      const onlyFailedCalls: string[][] = []
+      const onlyFailedSkipped: string[] = []
+      vi.useFakeTimers()
+      const failedOnlyPromise = attachConvertingImages(
+        [
+          { path: '/tmp/unsupported.heif', chipId: 'f-1' },
+          { path: '/tmp/truncated.heic', chipId: 'f-2' },
+          { path: '/tmp/oversized-bytes.heic', chipId: 'f-3' },
+          { path: '/tmp/read-error.heic', chipId: 'f-4' },
+          { path: '/tmp/timeout.heif', chipId: 'f-5' },
+          { path: '/tmp/worker-crash.heic', chipId: 'f-6' }
+        ],
+        {
+          destination: 'chat-store',
+          isAbandoned: () => false,
+          attach: async (reserved) => {
+            onlyFailedCalls.push(reserved.map((item) => item.path))
+          },
+          onSkipped: (entry) => {
+            onlyFailedSkipped.push(entry.chipId)
+          },
+          setNotice: (next) => notices.push(next)
+        }
+      )
+      await vi.advanceTimersByTimeAsync(60_005)
+      await failedOnlyPromise
+      vi.useRealTimers()
+      expect(plannedWorkerModes).toHaveLength(0)
+      expect(onlyFailedCalls).toHaveLength(0)
+      expect(onlyFailedSkipped).toEqual(['f-1', 'f-2', 'f-3', 'f-4', 'f-5', 'f-6'])
+
+      // Verify abandoned draft skips HEIC without spawning a worker or attaching it downstream.
+      const abandonedAttached: string[][] = []
+      const abandonedSkipped: string[] = []
+      await attachConvertingImages(
+        [
+          { path: '/tmp/ordinary.png', chipId: 'a-png' },
+          { path: '/tmp/abandoned.heic', chipId: 'a-heic' }
+        ],
+        {
+          destination: 'temp',
+          isAbandoned: () => true,
+          attach: async (reserved) => {
+            abandonedAttached.push(reserved.map((item) => item.path))
+          },
+          onSkipped: (entry) => {
+            abandonedSkipped.push(entry.chipId)
+          },
+          setNotice: (next) => notices.push(next)
+        }
+      )
+      expect(abandonedAttached).toEqual([['/tmp/ordinary.png']])
+      expect(abandonedSkipped).toEqual(['a-heic'])
+    }
+  )
 })
