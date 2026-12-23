@@ -10,4 +10,4 @@
 
 ## 配色来源
 
-新增十套主题的背景、文字和强调色取自 [Jiqize 的 PR #294](https://github.com/basketikun/infinite-canvas/pull/294)，其余语义色按当前插件结构补充。保留原主题名称以便识别；未引入原 PR 的主应用改动或 Ghostty 导入功能。
+新增十套主题的背景、文字和强调色取自 Jiqize 的 PR #294，其余语义色按当前插件结构补充。保留原主题名称以便识别；未引入原 PR 的主应用改动或 Ghostty 导入功能。

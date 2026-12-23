@@ -161,6 +161,39 @@ function xmDisableDynamicImports() {
     };
 }
 
+const OPENAI_SDK_DEFAULT_BASE_URL_RE = /\?\?\s*"https:\/\/api\.openai\.com\/v1"/g;
+
+function xmStripUpstreamSdkDefaultUrls() {
+    let openaiDefaultUrlReplaceCount = 0;
+    return {
+        name: "xm-strip-upstream-sdk-default-urls",
+        enforce: "pre" as const,
+        buildStart() {
+            openaiDefaultUrlReplaceCount = 0;
+        },
+        transform(code: string, id: string) {
+            const cleanId = id.split("?")[0].replaceAll("\\", "/");
+            if (cleanId.includes("/node_modules/") && cleanId.includes("/@ai-sdk/openai/")) {
+                const matches = code.match(OPENAI_SDK_DEFAULT_BASE_URL_RE) ?? [];
+                if (matches.length > 0) {
+                    openaiDefaultUrlReplaceCount += matches.length;
+                    const replaced = code.replace(OPENAI_SDK_DEFAULT_BASE_URL_RE, '?? ""');
+                    return { code: replaced, map: null };
+                }
+            }
+            return null;
+        },
+        buildEnd(error?: unknown) {
+            if (error) return;
+            if (openaiDefaultUrlReplaceCount !== 1) {
+                this.error(
+                    `xm-strip-upstream-sdk-default-urls expected openaiDefaultUrlReplaceCount === 1, got ${openaiDefaultUrlReplaceCount}`,
+                );
+            }
+        },
+    };
+}
+
 const resolvedBase = baseConfig as { plugins?: unknown[]; [key: string]: unknown };
 
 export default {
@@ -168,6 +201,7 @@ export default {
     plugins: [
         xmDisableDynamicModelScript(),
         xmDisableDynamicImports(),
+        xmStripUpstreamSdkDefaultUrls(),
         ...(Array.isArray(resolvedBase.plugins) ? resolvedBase.plugins : []),
     ],
 };

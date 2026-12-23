@@ -10,8 +10,7 @@ import type { PluginAgentTool } from "./types";
 import { projectDomainDeclarationSchema, type PluginProjectDomainDeclaration, type PluginScopeKind } from "@infinite-canvas/shared/plugins";
 import { canvasDocumentOpSchema } from "@infinite-canvas/shared/canvas/ops/apply";
 import { modelCapabilities, type CallScript } from "@infinite-canvas/shared/models";
-import type { PluginSyncTransport, ResourcesCapability } from "./types";
-import { syncTransportFieldKeySchema, syncTransportIdSchema } from "@infinite-canvas/shared/workspace-config";
+import type { ResourcesCapability } from "./types";
 
 const callback = z.custom<(...args: any[]) => any>((value) => typeof value === "function");
 const component = z.custom<ElementType>((value) => isValidElementType(value));
@@ -46,12 +45,6 @@ export const nodeResourceSchema: z.ZodType<CanvasNodeResource> = z.object({ kind
 export const nodeTools = point<NodeToolContribution>("node-tools", "project", z.object({ resolve: callback }).strict() as z.ZodType<NodeToolContribution>);
 export const nodeResources = point<NodeResourceContribution>("node-resources", "project", z.object({ resolve: callback }).strict() as z.ZodType<NodeResourceContribution>);
 export const projectData = point<PluginProjectDomainDeclaration>("project-data", "workspace", projectDomainDeclarationSchema);
-const transportField = z.object({ key: syncTransportFieldKeySchema, title: title.min(1), secret: z.boolean().optional() }).strict();
-export const syncTransports = point<PluginSyncTransport>("sync-transports", "workspace", z.object({
-    title: title.min(1), defaultDirectory: z.string().optional(),
-    fields: z.array(transportField).refine((fields) => new Set(fields.map((field) => field.key)).size === fields.length),
-    test: callback, open: callback,
-}).strict());
 export const resources = defineCapability<ResourcesCapability>({
     id: "builtin:resources", scope: "workspace",
     methods: {

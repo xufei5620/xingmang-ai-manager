@@ -5,8 +5,7 @@ import { NavigationCatalogContext } from "@workbench/constant/navigation-tools";
 import { PluginScope } from "@infinite-canvas/plugin-sdk/scope";
 import type { ScopeBinding } from "@infinite-canvas/plugin-sdk/runtime";
 import { getPluginContributions, pluginProjectBinding } from "@workbench/lib/plugins/runtime";
-import { panels, settings, pages, syncTransports } from "@infinite-canvas/plugin-sdk/builtin";
-import { SyncConnectionSettings } from "./sync-connection-settings";
+import { panels, settings, pages } from "@infinite-canvas/plugin-sdk/builtin";
 import { pluginRegistry, workspaceBinding } from "@workbench/lib/plugins/registry";
 import { usePluginViewScope } from "@workbench/hooks/use-plugin-view-scope";
 import { usePluginStore } from "@workbench/stores/use-plugin-store";
@@ -89,8 +88,7 @@ export function PluginSettingsView({ pluginId, entryId, signal }: { pluginId: st
         const Content = section.item.Content;
         return <PluginBoundary resetKey={section.ctx} pluginId={pluginId} contributionId={`${section.entry.point}/${section.entry.id}`} callbackName="Content"><Content ctx={section.ctx} /></PluginBoundary>;
     }
-    const transport = pluginRegistry.query(syncTransports, binding).find((entry) => entry.pluginId === pluginId && entry.id === entryId);
-    return transport ? <SyncConnectionSettings entry={transport} scope={scope} /> : null;
+    return null;
 }
 
 export function PluginPageView() {

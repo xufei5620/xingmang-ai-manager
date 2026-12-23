@@ -29,7 +29,6 @@ export function pluginAiPrompt(directory: string) {
 10. builtin:themes 主题配色：{ id, name, description, mode: "light"|"dark", background, panel, surface, text, muted, border, accent, accentText, canvasTheme? }，id 必须与贡献 id 相同，颜色是 CSS 颜色字符串；canvasTheme 可选，分 canvas、node、toolbar 三组局部覆盖画布颜色。登记后用户在「设置 → 外观」里选用。
 11. builtin:navigation 主导航改写：{ transform({ ctx, items }) => items }，条目 { id, title, hidden? }，可隐藏或重排。
 12. builtin:application-actions 应用菜单改写：{ transform({ ctx, target, items }) => items }，条目 { id, title, type: "action", run } 或 type 为 route（to）、external（href）。
-13. builtin:sync-transports 同步连接方式（高级，需要自己实现读写，一般不建议用单文件写）。
 
 三、ctx 与画布操作
 - setup(ctx) 的 ctx：ctx.id、ctx.signal、ctx.storage.get(key) / set(key, value) / remove(key)（插件私有 JSON 数据）、ctx.files.read / write / remove（私有文件，Blob）、ctx.models（见下）、ctx.on(event, handler)（返回取消函数，停用时自动取消）、ctx.onDispose(cleanup)、ctx.emit / ctx.onMessage、ctx.appearance.select(主题 id 或 null)、ctx.images.store / preview / read、ctx.media.read。setup 阶段没有当前画布，不要直接调用 ctx.canvas()；需要画布时用菜单 transform 收到的 canvas、节点上下文，或面板 Content 收到的 canvas。
@@ -188,10 +187,10 @@ export default {
 调用脚本规则：
 - name 和 description 显示在「设置 → 插件」里。
 - 贡献的 id 必须以「<插件名>:」开头。
-- capability 取 image、video、text、audio 之一，一个脚本只对应一种用途；用户在「设置 → 渠道」里把该脚本绑定到同用途的模型后才会被调用。
+- capability 取 image、video、text、audio 之一，一个脚本只对应一种用途，按用途绑定到同用途的模型后才会被调用。
 - source 是脚本源码字符串，必须定义 async function main(params)；脚本在浏览器或本地服务中通过 new Function 执行，不能使用 import、require 和 Node 专有接口，只能用标准 JavaScript 和 params 提供的能力。
 - source 写在模板字符串里时，源码内不要出现反引号和 \${}；需要换行用 \\n 并注意转义，或改用普通字符串拼接。
-- 不要把密钥写进源码，密钥只从 params.apiKey 读取；请求用 utils 方法发送，会自动使用渠道代理和取消信号。
+- 不要把密钥写进源码，密钥只从 params.apiKey 读取；请求用 utils 方法发送，会自动使用网络适配与取消信号。
 - 直接信任输入，不要为了容错堆叠大量分支；请求配置、请求体等多字段对象逐字段换行，嵌套内容分层缩进。
 - 失败时直接 throw new Error(...)，错误会由应用统一转成用户提示。
 

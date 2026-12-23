@@ -9,11 +9,8 @@ import tailwindcss from "@tailwindcss/postcss";
 import mime from "mime";
 import { tsImport } from "tsx/esm/api";
 
-import { parseChangelog } from "./src/lib/release";
-
 const workbenchDir = dirname(fileURLToPath(import.meta.url));
 const localVersion = readFileSync(resolve(workbenchDir, "../../VERSION"), "utf8").trim() || "dev";
-const localChangelog = readFileSync(resolve(workbenchDir, "../../CHANGELOG.md"), "utf8");
 
 // 开发模式从包清单发现预构建客户端；生产安装只使用 npm 软件源。
 function localPluginsManifest(): Plugin {
@@ -78,7 +75,6 @@ export function workbenchViteConfig(rootUrl: URL) {
         },
         define: {
             __APP_VERSION__: JSON.stringify(localVersion),
-            __APP_RELEASES__: JSON.stringify(parseChangelog(localChangelog)),
         },
     });
 }

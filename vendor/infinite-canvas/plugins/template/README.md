@@ -1,6 +1,6 @@
 # 最小插件模板
 
-一个笔记节点（`nodes`）和一个设置标签（`settings`），名称、说明、版本和作者写在 `plugin.json`，所有贡献在 `src/plugin.ts` 登记。其他扩展点见 [插件开发文档](../../apps/docs/content/docs/development/plugin-development.mdx)。
+一个笔记节点（`nodes`）和一个设置标签（`settings`），名称、说明、版本和作者写在 `plugin.json`，所有贡献在 `src/plugin.ts` 登记。
 
 ## 本地开发
 
@@ -21,4 +21,4 @@ overrides:
   '@infinite-canvas/shared': file:./packages/infinite-canvas-shared-1.0.0.tgz
 ```
 
-然后执行 `pnpm install`、`pnpm build`、`pnpm pack`，把生成的插件包放入软件源或在「设置 → 插件」上传安装。
+然后执行 `pnpm install`、`pnpm build`、`pnpm pack` 构建本地插件包。

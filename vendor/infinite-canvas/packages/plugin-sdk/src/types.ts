@@ -471,25 +471,6 @@ export type SyncTransport = {
     publishManifest(path: string, blob: Blob, expected: string | null, signal?: AbortSignal): Promise<void>;
 };
 
-type SyncTransportContext = {
-    readonly url: string;
-    readonly directory: readonly string[];
-    readonly values: Readonly<Record<string, string>>;
-    readonly signal: AbortSignal;
-};
-export type SyncTransportProbe = SyncTransportContext & {
-    probe(path: readonly string[], method: "GET" | "HEAD" | "OPTIONS" | "MKCOL" | "PROPFIND", headers?: HeadersInit, signal?: AbortSignal): Promise<number>;
-};
-export type SyncTransportSession = SyncTransportContext & {
-    request(path: readonly string[], init: RequestInit): Promise<Response>;
-};
-export type PluginSyncTransport = {
-    title: string;
-    defaultDirectory?: string;
-    fields: { key: string; title: string; secret?: boolean }[];
-    test(context: SyncTransportProbe): Promise<void>;
-    open(context: SyncTransportSession): SyncTransport | Promise<SyncTransport>;
-};
 export type PluginProjectDataFile = { key: string; file: Blob };
 /** 可随业务 JSON 保存；只能在同一作品、作者与文件版本下读取。 */
 export type PluginResourceRef = Readonly<{ kind: "canvas" | "work"; id: string; domain: string; dataVersion: number; slot: string; revision: string }>;

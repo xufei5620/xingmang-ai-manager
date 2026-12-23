@@ -11,9 +11,9 @@ pnpm install
 pnpm --dir plugins/api-stats dev
 ```
 
-工作台未启动时，在另一终端运行 `pnpm dev`；已有工作台直接使用。刷新开发页面，在「设置 → 插件」启用「调用统计」，从插件设置的「调用统计」标签打开统计页面。修改代码后等待监听完成，再点插件的「重新加载」。已安装的同 ID npm 包优先于开发产物，源码调试前需卸载该安装版本。
+工作台未启动时，在另一终端运行 `pnpm dev`；已有工作台直接使用。修改代码后等待监听完成，即可重新加载开发插件。
 
-通过软件源安装时先运行 `pnpm --dir plugins/api-stats build`，再从该插件目录将包发布到自己的软件源。包名为 `canvas-plugin-api-stats`，当前未发布到公共 npm。详见 [插件开发文档](../../apps/docs/content/docs/development/plugin-development.mdx)。
+可运行 `pnpm --dir plugins/api-stats build` 生成本地构建产物。包名为 `canvas-plugin-api-stats`，当前未发布到公共 npm。
 
 ## 统计口径
 
