@@ -1,6 +1,6 @@
 import { EventEmitter } from 'node:events'
 import { describe, expect, it, vi } from 'vitest'
-import { buildUpdateDownloadMeasureLog, buildUpdateStateLogDetail, createUpdateStateLogFilter, updateStateLogKey } from './update-state-log'
+import { buildServiceStatusVersionLogDetail, buildUpdateDownloadMeasureLog, buildUpdateStateLogDetail, createUpdateStateLogFilter, updateStateLogKey } from './update-state-log'
 import { createUpdaterService, type UpdateClient, type UpdateDownloadMeasure, type UpdateSnapshot } from './updater'
 
 class FakeUpdater extends EventEmitter implements UpdateClient {
@@ -45,6 +45,54 @@ function progress(percent: number) {
 }
 
 describe('update state log', () => {
+  it('logs the required version appearing, changing and clearing without a phase change', async () => {
+    const client = new FakeUpdater()
+    const service = createUpdaterService(client, { currentVersion: '0.2.11', isPackaged: true, platform: 'win32' })
+    try {
+      client.checkForUpdates.mockImplementationOnce(async () => { client.emit('update-available', updateInfo) })
+      await service.check()
+      const shouldLog = createUpdateStateLogFilter()
+      const logged: UpdateSnapshot[] = []
+      const record = (state: UpdateSnapshot) => {
+        if (shouldLog(state)) logged.push(state)
+      }
+      record(service.getState())
+      service.subscribe(record)
+      service.setServiceStatus({ maintenance: null, minimumVersion: '0.2.12' })
+      service.setServiceStatus({ maintenance: { message: '维护中' }, minimumVersion: '0.2.12' })
+      service.setServiceStatus(null)
+      service.setServiceStatus({ maintenance: null, minimumVersion: '0.2.13' })
+      service.setServiceStatus({ maintenance: null, minimumVersion: null })
+
+      expect(logged.map((state) => [state.phase, buildUpdateStateLogDetail(state).requiredVersion])).toEqual([
+        ['available', null], ['available', '0.2.12'], ['available', '0.2.13'], ['available', null],
+      ])
+      expect(client.checkForUpdates).toHaveBeenCalledTimes(1)
+      expect(client.downloadUpdate).not.toHaveBeenCalled()
+    } finally {
+      service.dispose()
+    }
+  })
+
+  it('distinguishes a platform-specific minimum from the requirement on this computer', () => {
+    const status = { maintenance: null, minimumVersion: '0.2.12', minimumVersionPlatforms: ['mac-x64'] }
+    expect(buildServiceStatusVersionLogDetail(status, snapshot({ requiredVersion: null }))).toEqual({
+      minimumVersion: '0.2.12', minimumVersionPlatforms: ['mac-x64'], requiredVersion: null,
+    })
+    expect(buildServiceStatusVersionLogDetail({ maintenance: null }, snapshot())).toEqual({
+      minimumVersion: null, requiredVersion: null,
+    })
+  })
+
+  it('never reports an unreadable or rejected minimum as a removal', () => {
+    const active = snapshot({ requiredVersion: '0.2.12' })
+    expect(buildServiceStatusVersionLogDetail(null, active)).toEqual({ requiredVersion: '0.2.12' })
+    for (const releaseGuardRejected of ['unsigned', 'signature'] as const) {
+      const rejected = { maintenance: null, minimumVersion: null, releaseGuardRejected }
+      expect(buildServiceStatusVersionLogDetail(rejected, active)).toEqual({ requiredVersion: '0.2.12' })
+    }
+  })
+
   it('logs a ten-minute download as a handful of lines while every snapshot still reaches the window', async () => {
     vi.useFakeTimers()
     try {
@@ -127,11 +175,11 @@ describe('update state log', () => {
 
   it('adds the whole percentage to the detail only while downloading', () => {
     expect(buildUpdateStateLogDetail(snapshot({ phase: 'downloading', progress: progress(47.5) }))).toEqual({
-      phase: 'downloading', currentVersion: '0.2.11', availableVersion: '0.2.12', percent: 47, error: null,
+      phase: 'downloading', currentVersion: '0.2.11', availableVersion: '0.2.12', requiredVersion: null, percent: 47, error: null,
     })
     expect(buildUpdateStateLogDetail(snapshot({ phase: 'downloading', progress: null }))).not.toHaveProperty('percent')
     expect(buildUpdateStateLogDetail(snapshot())).toEqual({
-      phase: 'downloaded', currentVersion: '0.2.11', availableVersion: '0.2.12', error: null,
+      phase: 'downloaded', currentVersion: '0.2.11', availableVersion: '0.2.12', requiredVersion: null, error: null,
     })
   })
 })
