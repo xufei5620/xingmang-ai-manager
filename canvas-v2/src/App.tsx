@@ -301,7 +301,7 @@ import { canvasNodeDocumentRecord, useCanvasDocument } from './store/use-canvas-
 import type { InsertionViewportToken } from './store/insertion-viewport-history'
 import type { CanvasDocumentState, CanvasMediaGroups } from './store/canvas-state'
 import type { EditorNodeRecord } from './domain/node-definition'
-import { applyCatalogClipDurationToNodes, assetInputNodeKind, mediaAssetNodeDimensions, pendingMediaNodeDimensions, requestedClipDurationSeconds, unresolvedMediaPlacementDimensions } from './library/media-assets'
+import { applyCatalogClipDurationToNodes, assetInputNodeKind, mediaAssetNodeDimensions, pendingMediaNodeDimensions, requestedClipDurationSeconds, stripCatalogFilledDuration, unresolvedMediaPlacementDimensions } from './library/media-assets'
 import { buildCanvasMediaAssetBinding } from './library/bind-media-asset'
 import { completeCanvasMediaImport } from './library/media-import-completion'
 import { groupsForCapability, mediaGroupsEqual, preferredModelForNodeType, withPreferredMediaDefaults, type MediaCapabilityKind } from './library/media-groups'
@@ -425,7 +425,7 @@ export function toWorkflowNode(node: CanvasNode): WorkflowNode {
       ...(node.data.textWebSearch !== undefined ? { textWebSearch: parseTextWebSearch(node.data.textWebSearch, node.type ?? '') } : {}),
       seconds: node.data.seconds,
       status: node.data.status,
-      result: node.data.result,
+      result: stripCatalogFilledDuration(node.data.result),
       errorMessage: node.data.errorMessage,
       costQuota: node.data.costQuota,
       settings: node.data.settings,

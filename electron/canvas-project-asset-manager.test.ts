@@ -751,4 +751,66 @@ describe('holderOf', () => {
     const audioHolder = await manager.holderOf(7, 'audio', audio.assetId)
     expect(audioHolder).toBe(folder)
   })
+
+  it('lists legacy project assets without creating missing assets directories on either account realm', async () => {
+    const projectId = '33333333-3333-4333-8333-333333333333'
+    const xmWorkspace = temporaryRoot('xingmang-readonly-xm-ws-')
+    const apiWorkspace = temporaryRoot('xingmang-readonly-api-ws-')
+    const xmProjects = new CanvasProjectStore(temporaryRoot('xingmang-readonly-xm-projects-'))
+    const apiProjects = new CanvasProjectStore(temporaryRoot('xingmang-readonly-api-projects-'))
+
+    const seedLegacyRecord = (projects: CanvasProjectStore, workspace: string) => {
+      const storeRoot = (projects as unknown as { rootDirectory: string }).rootDirectory
+      const dir = path.join(storeRoot, 'user-7')
+      fs.mkdirSync(dir, { recursive: true })
+      const nowIso = '2026-10-15T08:00:00.000Z'
+      fs.writeFileSync(path.join(dir, `${projectId}.json`), JSON.stringify({
+        version: 3,
+        id: projectId,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        lastOpenedAt: nowIso,
+        workspaceDirectory: workspace,
+        workflow: { schemaVersion: 2, name: '旧项目只读', viewport: { x: 0, y: 0, zoom: 1 }, nodes: [], edges: [] },
+      }))
+    }
+    seedLegacyRecord(xmProjects, xmWorkspace)
+    seedLegacyRecord(apiProjects, apiWorkspace)
+
+    const xmManager = new CanvasProjectAssetManager({
+      projects: xmProjects,
+      global: context(temporaryRoot('xm-readonly-global-')),
+      create: context,
+    })
+    const apiManager = new CanvasProjectAssetManager({
+      projects: apiProjects,
+      realmId: 'api-account',
+      global: context(temporaryRoot('api-readonly-global-')),
+      create: context,
+    })
+
+    expect(fs.readdirSync(xmWorkspace)).toEqual([])
+    expect(fs.readdirSync(apiWorkspace)).toEqual([])
+
+    const xmContext = await xmManager.forProject(7, projectId)
+    await expect(xmContext.media.listOwnedPage(7)).resolves.toMatchObject({ total: 0, items: [] })
+    const apiContext = await apiManager.forProject(7, projectId)
+    await expect(apiContext.media.listOwnedPage(7)).resolves.toMatchObject({ total: 0, items: [] })
+
+    expect(fs.readdirSync(xmWorkspace)).toEqual([])
+    expect(fs.readdirSync(apiWorkspace)).toEqual([])
+
+    const xmStored = await xmManager.storeBase64(7, png, { projectId })
+    const apiStored = await apiManager.storeBase64(7, png, { projectId })
+    expect(fs.existsSync(path.join(xmWorkspace, 'assets'))).toBe(true)
+    expect(fs.existsSync(path.join(apiWorkspace, 'assets', 'realms', 'api-account'))).toBe(true)
+    await expect(xmContext.media.listOwnedPage(7)).resolves.toMatchObject({
+      total: 1,
+      items: [expect.objectContaining({ assetId: xmStored.assetId })],
+    })
+    await expect(apiContext.media.listOwnedPage(7)).resolves.toMatchObject({
+      total: 1,
+      items: [expect.objectContaining({ assetId: apiStored.assetId })],
+    })
+  })
 })

@@ -110,6 +110,10 @@ export function clipDurationForMediaChip(
   return hasAsset ? requestedClipDurationSeconds(requestedSeconds) : undefined
 }
 
+const CATALOG_FILLED_DURATION = Symbol('catalogFilledDuration')
+
+type CatalogDurationAssetRef = AssetRef & { [CATALOG_FILLED_DURATION]?: true }
+
 export function applyCatalogClipDurationToNodes<T extends { data: { result?: AssetRef } }>(
   nodes: readonly T[],
   assets: readonly { assetId: string; durationSeconds?: number }[],
@@ -127,9 +131,20 @@ export function applyCatalogClipDurationToNodes<T extends { data: { result?: Ass
     const duration = durationById.get(result.assetId)
     if (duration === undefined) return node
     changed = true
-    return { ...node, data: { ...node.data, result: { ...result, durationSeconds: duration } } }
+    const filled: CatalogDurationAssetRef = { ...result, durationSeconds: duration }
+    Object.defineProperty(filled, CATALOG_FILLED_DURATION, { value: true })
+    return { ...node, data: { ...node.data, result: filled } }
   })
   return changed ? next : nodes as T[]
+}
+
+/**
+ * 列表加载时仅在内存节点补齐缺失时长以显示角标，序列化保存时必须剥掉，防止只读打开旧项目触发自动保存写盘（2570-11）。
+ */
+export function stripCatalogFilledDuration<T extends AssetRef | undefined>(result: T): T {
+  if (!result || (result as CatalogDurationAssetRef)[CATALOG_FILLED_DURATION] !== true) return result
+  const { durationSeconds: _omitted, ...stripped } = result
+  return stripped as T
 }
 
 /** Joins the readout lines that exist. Nothing to say means no tooltip at all. */

@@ -115,7 +115,7 @@
 | `vendor/orca/src/renderer/src/components/settings/browser/passwords/browser-password-import-toast.test.ts` | `@2c4d6387` | 修改（+8/-8 行） | G | `2616-2`：`zh-Hant` 切到 `zh` |
 | `vendor/orca/src/renderer/src/components/settings/repository/mcp/mcp-inspection-error-copy.test.ts` | `@2c4d6387` | 修改（+11/-11 行） | G | `2616-2`：`zh-Hant` 切到 `zh` |
 | `vendor/orca/src/renderer/src/components/editor/combined-diff/browse-files/combined-diff-file-tree.locale.test.tsx` | `@2c4d6387` | 修改（+13/-13 行） | G | `2616-2`：将运行期 `fr` 语种切换校验迁至随附 `zh` 资源包，保留行稳定性与原位 `addResource` 刷新断言 |
-| `vendor/orca/src/renderer/src/components/settings/section-layout/SearchableSetting.search.test.tsx` | `@2c4d6387` | 修改（+24/-24 行） | G | `2616-2`：`zh-Hant` 切到 `zh`，按实际简体中文搜索词条验证同义词隔离、跨节关键词匹配与 A→B→A 切换 |
+| `vendor/orca/src/renderer/src/components/settings/section-layout/SearchableSetting.search.test.tsx` | `@2c4d6387` | 修改（+155/-46 行） | G | `2616-2`：`zh-Hant` 切到 `zh` 随附包并补充 `byTargetSectionId` 独立命中与跨节同音词隔离测试条目（含同节无关对照防 `SettingsSection` 短路），保留 A→B→A 切换断言 |
 | `vendor/orca/src/renderer/src/components/cmd-j/palette-results.test.ts` | `@2c4d6387` | 修改（+26/-1 行） | G | `2616-2`：保留真实 `zh` 校验，并为 `ja`/`ko` 注入测试内联 `i18n` 资源包及 `finally` 清理，保持单字符首字匹配覆盖 |
 | `vendor/orca/src/renderer/src/components/settings/accounts/accounts-search.test.ts` | `@2c4d6387` | 修改（+12/-20 行） | G | `2616-2`：`de`/`ja` 迁至 `zh` 精确子关键词并保留全部英文与协议别名断言 |
 | `vendor/orca/src/renderer/src/components/settings/browser/browser-search.test.ts` | `@2c4d6387` | 修改（+13/-35 行） | G | `2616-2`：`de`/`ja`/`ko` 迁至 `zh` 精确关键词并保留流式、协议及平台快捷键断言 |
