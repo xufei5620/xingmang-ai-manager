@@ -1419,12 +1419,12 @@ export function createUpdaterService(
     // 快照里的 requiredVersion 由 emit 按 minimumRequired 重算，这里只判断要不要发一次。
     if (Object.keys(patch).length || required !== previouslyRequired) emit(patch)
     // 最低版本是软件开着时才定下的：上一次检查可能已经说过「没有新版本」，界面据此不拦。
-    // 刚变成「必须更新」时补查一次，免得要等到三小时后的例行检查。
+    // 刚变成「必须更新」时按定时检查的规则补查：查完自动更新还开着就接着下，免得再等三小时。
     if (
       required
       && required !== previouslyRequired
       && (snapshot.phase === 'idle' || snapshot.phase === 'not-available' || snapshot.phase === 'error')
-    ) void check().catch(() => undefined)
+    ) void scheduledCheck().catch(() => undefined)
     // 已经下好的那一版够不上刚定的最低版本：同样不等三小时，马上对一次更新目录，换下够得上的那一版。
     if (
       required

@@ -1793,12 +1793,43 @@ describe('minimum version from the update feed', () => {
     expect(resolveRequiredVersion('dev', '0.2.13')).toBeNull()
   })
 
+  it.each(['idle', 'not-available', 'error'] as const)('downloads once when a new minimum prompts a recheck from %s', async (phase) => {
+    const client = new FakeUpdater()
+    const service = createUpdaterService(client, { currentVersion: '1.0.0', isPackaged: true })
+    if (phase === 'not-available') {
+      client.checkForUpdates.mockImplementationOnce(async () => {
+        client.emit('update-not-available', updateInfo('1.0.0'))
+      })
+    } else if (phase === 'error') {
+      client.checkForUpdates.mockResolvedValueOnce(null)
+    }
+    if (phase !== 'idle') await service.check()
+    expect(service.getState().phase).toBe(phase)
+
+    client.checkForUpdates.mockImplementationOnce(async () => {
+      client.emit('update-available', updateInfo('1.1.0'))
+    })
+    client.downloadUpdate.mockImplementationOnce(async () => {
+      client.emit('update-downloaded', updateInfo('1.1.0'))
+    })
+    const status = { maintenance: null, minimumVersion: '1.1.0' }
+    service.setServiceStatus(status)
+    service.setServiceStatus(status)
+    await vi.waitFor(() => expect(service.getState()).toMatchObject({
+      phase: 'downloaded', availableVersion: '1.1.0', requiredVersion: '1.1.0',
+    }))
+    expect(client.checkForUpdates).toHaveBeenCalledTimes(phase === 'idle' ? 1 : 2)
+    expect(client.downloadUpdate).toHaveBeenCalledOnce()
+    expect(client.quitAndInstall).not.toHaveBeenCalled()
+    service.dispose()
+  })
+
   it('marks the snapshot and checks at once when the minimum appears after a quiet check', async () => {
     const client = new FakeUpdater()
     client.checkForUpdates.mockImplementation(async () => {
       client.emit('update-not-available', updateInfo('1.0.0'))
     })
-    const service = createUpdaterService(client, { currentVersion: '1.0.0', isPackaged: true })
+    const service = createUpdaterService(client, { currentVersion: '1.0.0', isPackaged: true, readAutoUpdate: () => false })
     await service.check()
     expect(client.checkForUpdates).toHaveBeenCalledTimes(1)
     expect(service.getState().requiredVersion).toBeNull()
@@ -1811,12 +1842,27 @@ describe('minimum version from the update feed', () => {
     await vi.waitFor(() => expect(service.getState().phase).toBe('available'))
     expect(client.checkForUpdates).toHaveBeenCalledTimes(2)
     expect(service.getState()).toMatchObject({ requiredVersion: '1.1.0', availableVersion: '1.1.0' })
+    expect(client.downloadUpdate).not.toHaveBeenCalled()
 
     // 一次没读到不放人（RC-01）；读到了、文件里撤掉了才放。
     service.setServiceStatus(null)
     expect(service.getState().requiredVersion).toBe('1.1.0')
     service.setServiceStatus({ maintenance: null, minimumVersion: null })
     expect(service.getState().requiredVersion).toBeNull()
+    service.dispose()
+  })
+
+  it('respects auto-update being switched off while the minimum recheck is running', async () => {
+    const client = new FakeUpdater()
+    let autoUpdate = true
+    const service = createUpdaterService(client, { currentVersion: '1.0.0', isPackaged: true, readAutoUpdate: () => autoUpdate })
+    client.checkForUpdates.mockImplementationOnce(async () => {
+      autoUpdate = false
+      client.emit('update-available', updateInfo('1.1.0'))
+    })
+    service.setServiceStatus({ maintenance: null, minimumVersion: '1.1.0' })
+    await vi.waitFor(() => expect(service.getState()).toMatchObject({ phase: 'available', requiredVersion: '1.1.0' }))
+    expect(client.downloadUpdate).not.toHaveBeenCalled()
     service.dispose()
   })
 
