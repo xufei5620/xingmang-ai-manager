@@ -73,7 +73,11 @@ function convertInWorker(bytes: ArrayBuffer): Promise<ArrayBuffer> {
   }).finally(() => worker?.terminate())
 }
 
-async function convertOne(path: string, destination: ConvertedImageDestination): Promise<string> {
+async function convertOne(
+  path: string,
+  destination: ConvertedImageDestination,
+  isAbandoned: () => boolean
+): Promise<string | null> {
   // A hung mount never settles the read; past the deadline the queue moves on and the file attaches as is.
   const read = await withTimeout(
     readRuntimeFileBytes(
@@ -83,15 +87,52 @@ async function convertOne(path: string, destination: ConvertedImageDestination):
     CONVERSION_TIMEOUT_MS,
     { kind: 'unsupported' } as const
   )
+  if (isAbandoned()) {
+    return null
+  }
   if (read.kind !== 'ok') {
     throw new Error('Image file is unreadable or too large')
   }
   const jpeg = await convertInWorker(read.bytes.buffer)
+  if (isAbandoned()) {
+    return null
+  }
   return window.api.fs.saveConvertedImage({
     name: basename(path),
     bytes: new Uint8Array(jpeg),
     destination
   })
+}
+
+function formatConversionNotice(
+  refused: Record<'pages' | 'failed' | 'heicUnsupported', string[]>
+): string {
+  const { pages, failed, heicUnsupported } = refused
+  return [
+    pages.length
+      ? translate(
+          'components.native-chat.composer.imageConversionPages',
+          '{{files}} has several pages, so it attached as a file instead of one JPEG.',
+          { files: pages.join(', ') }
+        )
+      : '',
+    heicUnsupported.length
+      ? translate(
+          'components.native-chat.composer.imageConversionHeicUnsupported',
+          'Convert {{files}} to PNG or JPEG locally before attaching; local HEIC/HEIF conversion failed or is unavailable on this system.',
+          { files: heicUnsupported.join(', ') }
+        )
+      : '',
+    failed.length
+      ? translate(
+          'components.native-chat.composer.imageConversionFailed',
+          "Couldn't convert {{files}} to JPEG, so it attached as a file. The image may be damaged.",
+          { files: failed.join(', ') }
+        )
+      : ''
+  ]
+    .filter(Boolean)
+    .join(' ')
 }
 
 /** HEIC/HEIF/TIFF become JPEG copies, then attach through `attach`; failed HEIC/HEIF conversions
@@ -117,14 +158,22 @@ export async function attachConvertingImages(
   }
   const converted: NativeChatReservedAttachment[] = []
   const temporary: string[] = []
+  const skippedChips = new Set<string>()
+  const skipEntry = (entry: NativeChatReservedAttachment): void => {
+    if (skippedChips.has(entry.chipId)) {
+      return
+    }
+    skippedChips.add(entry.chipId)
+    args.onSkipped?.(entry)
+  }
+  const dropAllRemaining = (): void => {
+    for (const entry of picked) {
+      skipEntry(entry)
+    }
+  }
   for (const entry of picked) {
     if (args.isAbandoned()) {
-      if (isHeicImagePath(entry.path)) {
-        args.onSkipped?.(entry)
-      } else {
-        converted.push(entry)
-      }
-      continue
+      break
     }
     // A browser-held file (web client) has no local path to read; it attaches as picked.
     if (!isAgentConvertibleImagePath(entry.path) || readBrowserAttachmentFile(entry.path)) {
@@ -133,72 +182,71 @@ export async function attachConvertingImages(
     }
     // Checked again once the queue reaches it: a closed draft must not decode or write anything.
     const run: Promise<string | null> = conversions.then(() =>
-      args.isAbandoned() ? null : convertOne(entry.path, args.destination)
+      args.isAbandoned() ? null : convertOne(entry.path, args.destination, args.isAbandoned)
     )
     conversions = run.catch(() => {})
     try {
       const path = await run
+      if (path && args.destination === 'temp') {
+        temporary.push(path)
+      }
+      if (args.isAbandoned()) {
+        break
+      }
       if (path) {
         converted.push({ ...entry, path })
-        if (args.destination === 'temp') {
-          temporary.push(path)
-        }
       } else if (isHeicImagePath(entry.path)) {
-        args.onSkipped?.(entry)
+        skipEntry(entry)
       } else {
         converted.push(entry)
       }
     } catch (error) {
+      if (args.isAbandoned()) {
+        break
+      }
       if (error instanceof HeicConversionRefused || isHeicImagePath(entry.path)) {
         refused.heicUnsupported.push(basename(entry.path))
-        args.onSkipped?.(entry)
+        skipEntry(entry)
         continue
       }
       refused[error instanceof PagesRefused ? 'pages' : 'failed'].push(basename(entry.path))
       converted.push(entry)
     }
   }
-  let noticed = false
+  const conversionNotice = formatConversionNotice(refused)
+  const attachNotices: string[] = []
+  const setAttachNotice = (next: string | null): void => {
+    if (args.isAbandoned()) {
+      return
+    }
+    if (next === null) {
+      attachNotices.length = 0
+      args.setNotice(null)
+      return
+    }
+    if (next && !attachNotices.includes(next)) {
+      attachNotices.push(next)
+    }
+    const combined = (
+      conversionNotice ? [...attachNotices, conversionNotice] : attachNotices
+    ).join(' ')
+    args.setNotice(combined || null)
+  }
   try {
+    if (args.isAbandoned()) {
+      dropAllRemaining()
+      return
+    }
     if (converted.length > 0) {
-      await args.attach(converted, (next) => {
-        noticed ||= next !== null
-        args.setNotice(next)
-      })
+      await args.attach(converted, setAttachNotice)
     }
   } finally {
     if (temporary.length > 0) {
       void window.api.fs.discardConvertedImages(temporary)
     }
   }
-  const { pages, failed, heicUnsupported } = refused
-  const notice = [
-    pages.length
-      ? translate(
-          'components.native-chat.composer.imageConversionPages',
-          '{{files}} has several pages, so it attached as a file instead of one JPEG.',
-          { files: pages.join(', ') }
-        )
-      : '',
-    heicUnsupported.length
-      ? translate(
-          'components.native-chat.composer.imageConversionHeicUnsupported',
-          'Convert {{files}} to PNG or JPEG locally before attaching; local HEIC/HEIF conversion failed or is unavailable on this system.',
-          { files: heicUnsupported.join(', ') }
-        )
-      : '',
-    failed.length
-      ? translate(
-          'components.native-chat.composer.imageConversionFailed',
-          "Couldn't convert {{files}} to JPEG, so it attached as a file. The image may be damaged.",
-          { files: failed.join(', ') }
-        )
-      : ''
-  ]
-    .filter(Boolean)
-    .join(' ')
-  // Last, since attaching clears notices; an attach failure's own notice wins.
-  if (notice && !noticed) {
-    args.setNotice(notice)
+  // Last, since attaching clears notices; preserve conversion failure notices alongside attach failures (2562-4).
+  if (!args.isAbandoned() && conversionNotice && attachNotices.length === 0) {
+    args.setNotice(conversionNotice)
   }
 }

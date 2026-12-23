@@ -98,10 +98,20 @@ export function attachNativeChatSessionAttachmentPaths(args: {
   return attachNativeChatUploadedPaths({
     ...rest,
     upload: async (paths) => {
+      if (rest.isAbandoned()) {
+        return { ok: false, notice: '' }
+      }
       const prepared = await prepareNativeChatSessionAttachmentUpload(owner)
-      return prepared.ok
-        ? { ok: true, ...(await uploadNativeChatSessionAttachmentPaths(paths, prepared.target)) }
-        : prepared
+      if (!prepared.ok) {
+        return prepared
+      }
+      if (rest.isAbandoned()) {
+        return { ok: false, notice: '' }
+      }
+      if (!rest.ownerStillCurrent()) {
+        return { ok: false, notice: nativeChatAttachmentOwnerChangedNotice() }
+      }
+      return { ok: true, ...(await uploadNativeChatSessionAttachmentPaths(paths, prepared.target)) }
     }
   })
 }
@@ -120,13 +130,16 @@ export function attachNativeChatStagedAgentPaths(args: {
   return attachNativeChatUploadedPaths({
     ...rest,
     upload: async (paths) => {
+      if (rest.isAbandoned()) {
+        return { ok: false, notice: '' }
+      }
       const target = resolveNativeChatAgentStagingTarget(staging)
       if (!target) {
         return { ok: false, notice: nativeChatWorktreeNotReadyNotice() }
       }
-      // Stop between files once the chat leaves this host, as a terminal drop does.
+      // Stop between files once the chat leaves this host or draft closes, as a terminal drop does.
       const result = await stageClientFilesForAgent(target, paths, () => {
-        if (!rest.ownerStillCurrent()) {
+        if (rest.isAbandoned() || !rest.ownerStillCurrent()) {
           throw new Error(nativeChatAttachmentOwnerChangedNotice())
         }
       })
@@ -160,6 +173,15 @@ async function attachNativeChatUploadedPaths(args: {
       args.chips.drop(chipId)
     }
   }
+  if (args.isAbandoned()) {
+    dropAll()
+    return
+  }
+  if (!args.ownerStillCurrent()) {
+    dropAll()
+    args.setNotice(nativeChatAttachmentOwnerChangedNotice())
+    return
+  }
   const outcomesByIndex = new Map<number, PendingUploadOutcome>()
   const fallbackByPath = new Map<string, PendingUploadOutcome[]>()
   const recordOutcome = (
@@ -177,7 +199,9 @@ async function attachNativeChatUploadedPaths(args: {
     const result = await args.upload(pending.map(({ path }) => path))
     if (!result.ok) {
       dropAll()
-      args.setNotice(result.notice)
+      if (!args.isAbandoned() && result.notice) {
+        args.setNotice(result.notice)
+      }
       return
     }
     for (const { sourcePath, path, sourceIndex } of result.uploaded) {

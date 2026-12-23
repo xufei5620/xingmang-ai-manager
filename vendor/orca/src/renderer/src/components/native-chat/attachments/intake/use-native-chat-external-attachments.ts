@@ -197,6 +197,10 @@ export function useNativeChatExternalAttachments({
         reserved: NativeChatReservedAttachment[],
         setNotice: (notice: string | null) => void
       ): Promise<void> => {
+        if (abandoned()) {
+          reserved.forEach(({ chipId }) => chips.drop(chipId))
+          return
+        }
         const common = { chips, options, isAbandoned: abandoned, ownerStillCurrent, setNotice }
         if (owner.kind === 'runtime-session' && !stagedRemote) {
           return attachNativeChatSessionAttachmentPaths({ pending: reserved, owner, ...common })
@@ -204,14 +208,7 @@ export function useNativeChatExternalAttachments({
         if (owner.kind === 'remote' && owner.staging) {
           return attachNativeChatStagedAgentPaths({ pending: reserved, staging: owner.staging, ...common })
         }
-        return attachNativeChatLocalAttachmentPaths({
-          reserved,
-          owner,
-          draftScopeKey,
-          claimedPaths,
-          attachResolvedPaths,
-          ...common
-        })
+        return attachNativeChatLocalAttachmentPaths({ reserved, owner, draftScopeKey, claimedPaths, attachResolvedPaths, ...common })
       }
       return {
         chips,

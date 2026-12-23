@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-// XINGMANG-HOOK: Verify M0-01 §4 and 2562-2 HEIC/HEIF conversion, single-pass Display P3 draw, truncation/size checks, no-decoder refusal, and ordinary image pass-through.
+// XINGMANG-HOOK: Verify M0-01 §4 and 2562-2..5 HEIC/HEIF conversion, abandoned-draft abort/cleanup, dual failure notices, and ordinary image pass-through.
 import UTIF from 'utif2'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
@@ -9,13 +9,25 @@ const mockReads = vi.hoisted(() => ({
 
 const mockSaveConvertedImage = vi.hoisted(() => vi.fn())
 const mockDiscardConvertedImages = vi.hoisted(() => vi.fn())
+const mockStat = vi.hoisted(() => vi.fn())
+const mockRemoteUpload = vi.hoisted(() => ({
+  prepare: vi.fn(),
+  upload: vi.fn()
+}))
 
 vi.mock('@/runtime/files/reads/runtime-paged-file-read', () => ({
   readRuntimeFileBytes: mockReads.readRuntimeFileBytes
 }))
 
 vi.mock('@/lib/files/drop/browser-attachment-files', () => ({
-  readBrowserAttachmentFile: () => undefined
+  readBrowserAttachmentFile: () => undefined,
+  releaseBrowserAttachmentFiles: () => {}
+}))
+
+vi.mock('../../uploads/native-chat-session-attachment-upload', () => ({
+  prepareNativeChatSessionAttachmentUpload: mockRemoteUpload.prepare,
+  uploadNativeChatSessionAttachmentPaths: mockRemoteUpload.upload,
+  abortNativeChatSessionAttachmentUpload: vi.fn()
 }))
 
 import { i18n } from '@/i18n/i18n'
@@ -24,6 +36,11 @@ import zhLocale from '@/i18n/locales/zh.json'
 import { isAgentConvertibleImagePath } from '../../../../../../../shared/native-chat/input/composer/agent-inline-image-types'
 import { heicImageProperties } from '../../../../../../../shared/file-content/agent-image-container-structure'
 import { attachConvertingImages } from '../native-chat-image-conversion'
+import { attachNativeChatLocalAttachmentPaths } from '../native-chat-local-attachment-drop'
+import {
+  attachNativeChatSessionAttachmentPaths,
+  type NativeChatPendingAttachmentChips
+} from '../native-chat-session-attachment-drop'
 import {
   convertAgentImage,
   decodeAgentImage,
@@ -131,6 +148,7 @@ function stubWindowFs(): void {
   const prevApi: unknown = Reflect.get(window, 'api')
   Reflect.set(window, 'api', {
     fs: {
+      stat: mockStat,
       saveConvertedImage: mockSaveConvertedImage,
       discardConvertedImages: mockDiscardConvertedImages
     }
@@ -555,7 +573,7 @@ describe('agent-image-convert.worker', () => {
       expect(onlyFailedCalls).toHaveLength(0)
       expect(onlyFailedSkipped).toEqual(['f-1', 'f-2', 'f-3', 'f-4', 'f-5', 'f-6'])
 
-      // Verify abandoned draft skips HEIC without spawning a worker or attaching it downstream.
+      // Verify pre-abandoned draft invokes attach 0 times and drops every chip.
       const abandonedAttached: string[][] = []
       const abandonedSkipped: string[] = []
       await attachConvertingImages(
@@ -575,8 +593,267 @@ describe('agent-image-convert.worker', () => {
           setNotice: (next) => notices.push(next)
         }
       )
-      expect(abandonedAttached).toEqual([['/tmp/ordinary.png']])
-      expect(abandonedSkipped).toEqual(['a-heic'])
+      expect(abandonedAttached).toHaveLength(0)
+      expect(abandonedSkipped).toEqual(['a-png', 'a-heic'])
+    }
+  )
+
+  it('2562-5 aborts pending upload, clears chips, and discards temp copies when abandoned mid-conversion or prepare', async () => {
+    stubWindowFs()
+    stubOffscreenCanvas()
+    vi.stubGlobal(
+      'createImageBitmap',
+      vi.fn(async () => ({ width: 32, height: 32, close: vi.fn() }))
+    )
+    class InlineWorker {
+      onmessage: ((event: MessageEvent<AgentImageConvertResponse>) => void) | null = null
+      postMessage(bytes: ArrayBuffer): void {
+        void handleAgentImageConvertMessage({
+          data: bytes,
+          postMessage: (data) => queueMicrotask(() => this.onmessage?.({ data } as MessageEvent<AgentImageConvertResponse>))
+        })
+      }
+      terminate(): void {}
+    }
+    vi.stubGlobal('Worker', InlineWorker)
+
+    const validHeic = buildHeicBytes({ brand: 'heic', width: 32, height: 32 })
+    mockReads.readRuntimeFileBytes.mockImplementation(async () => ({ kind: 'ok', bytes: new Uint8Array(validHeic.slice(0)) }))
+    mockDiscardConvertedImages.mockResolvedValue(undefined)
+
+    const runScenario = async (abandonAt: 'save' | 'prepare' | 'never') => {
+      mockSaveConvertedImage.mockReset()
+      mockRemoteUpload.prepare.mockReset()
+      mockRemoteUpload.upload.mockReset()
+      mockDiscardConvertedImages.mockClear().mockResolvedValue(undefined)
+      let abandoned = false
+      const dropped: string[] = []
+      const resolved: string[][] = []
+      const seenNotices: (string | null)[] = []
+      const pendingChips: NativeChatPendingAttachmentChips = {
+        begin: vi.fn(),
+        resolve: vi.fn((id, path) => {
+          resolved.push([id, path])
+          return true
+        }),
+        drop: vi.fn((id) => {
+          dropped.push(id)
+          return true
+        }),
+        attachReferences: vi.fn(() => true)
+      }
+      let releaseSave: ((p: string) => void) | undefined
+      let releasePrepare: ((v: { ok: true; target: Record<string, unknown> }) => void) | undefined
+      mockSaveConvertedImage.mockImplementationOnce(
+        () => new Promise<string>((r) => {
+          if (abandonAt === 'save') {
+            releaseSave = r
+          } else {
+            r('/tmp/converted/photo.jpg')
+          }
+        })
+      )
+      mockRemoteUpload.prepare.mockImplementationOnce(
+        () => new Promise((r) => {
+          const ok = { ok: true as const, target: { environmentId: 'env-1', sessionId: 's-1', expectedEnvironmentPairingRevision: 1, expectedEnvironmentRuntimeId: 'rt-1' } }
+          if (abandonAt === 'prepare') {
+            releasePrepare = r
+          } else {
+            r(ok)
+          }
+        })
+      )
+      mockRemoteUpload.upload.mockImplementationOnce(async (paths: string[]) => ({
+        uploaded: paths.map((p) => ({ sourcePath: p, path: p.replace('/tmp/', '/remote/') })),
+        skipped: [],
+        failed: []
+      }))
+
+      const task = attachConvertingImages(
+        [
+          { path: '/tmp/ordinary.png', chipId: 'c-png' },
+          { path: '/tmp/photo.heic', chipId: 'c-heic' }
+        ],
+        {
+          destination: 'temp',
+          isAbandoned: () => abandoned,
+          onSkipped: (entry) => pendingChips.drop(entry.chipId),
+          setNotice: (next) => seenNotices.push(next),
+          attach: (reserved, setNotice) =>
+            attachNativeChatSessionAttachmentPaths({
+              pending: reserved,
+              owner: { kind: 'runtime-session', sessionId: 's-1', environmentId: 'env-1', pairingRevision: 1 },
+              chips: pendingChips,
+              isAbandoned: () => abandoned,
+              ownerStillCurrent: () => true,
+              setNotice
+            })
+        }
+      )
+      if (abandonAt === 'save') {
+        await vi.waitFor(() => expect(releaseSave).toBeTypeOf('function'))
+        abandoned = true
+        releaseSave!('/tmp/converted/photo.jpg')
+      } else if (abandonAt === 'prepare') {
+        await vi.waitFor(() => expect(releasePrepare).toBeTypeOf('function'))
+        abandoned = true
+        releasePrepare!({ ok: true, target: { environmentId: 'env-1', sessionId: 's-1', expectedEnvironmentPairingRevision: 1, expectedEnvironmentRuntimeId: 'rt-1' } })
+      }
+      await task
+      return { dropped, resolved, seenNotices }
+    }
+
+    const saveAbort = await runScenario('save')
+    expect(mockRemoteUpload.prepare).toHaveBeenCalledTimes(0)
+    expect(mockRemoteUpload.upload).toHaveBeenCalledTimes(0)
+    expect(mockDiscardConvertedImages).toHaveBeenCalledTimes(1)
+    expect(mockDiscardConvertedImages).toHaveBeenCalledWith(['/tmp/converted/photo.jpg'])
+    expect(saveAbort.dropped).toEqual(['c-png', 'c-heic'])
+    expect(saveAbort.seenNotices).toHaveLength(0)
+
+    const prepareAbort = await runScenario('prepare')
+    expect(mockRemoteUpload.prepare).toHaveBeenCalledTimes(1)
+    expect(mockRemoteUpload.upload).toHaveBeenCalledTimes(0)
+    expect(mockDiscardConvertedImages).toHaveBeenCalledTimes(1)
+    expect(mockDiscardConvertedImages).toHaveBeenCalledWith(['/tmp/converted/photo.jpg'])
+    expect(prepareAbort.dropped).toEqual(['c-png', 'c-heic'])
+    expect(prepareAbort.seenNotices).toHaveLength(0)
+
+    const control = await runScenario('never')
+    expect(mockRemoteUpload.prepare).toHaveBeenCalledTimes(1)
+    expect(mockRemoteUpload.upload).toHaveBeenCalledTimes(1)
+    expect(mockRemoteUpload.upload).toHaveBeenCalledWith(
+      ['/tmp/ordinary.png', '/tmp/converted/photo.jpg'],
+      expect.any(Object)
+    )
+    expect(mockDiscardConvertedImages).toHaveBeenCalledTimes(1)
+    expect(control.dropped).toHaveLength(0)
+    expect(control.resolved).toEqual([
+      ['c-png', '/remote/ordinary.png'],
+      ['c-heic', '/remote/converted/photo.jpg']
+    ])
+  })
+
+  it.each(['en', 'zh'] as const)(
+    '2562-4 keeps HEIC conversion and PNG attachment failure notices visible together in %s',
+    async (locale) => {
+      stubWindowFs()
+      stubOffscreenCanvas()
+      i18n.addResourceBundle('en', 'translation', enLocale, true, true)
+      i18n.addResourceBundle('zh', 'translation', zhLocale, true, true)
+      await i18n.changeLanguage(locale)
+
+      vi.stubGlobal(
+        'createImageBitmap',
+        vi.fn(async () => {
+          throw new DOMException('Unsupported HEIF decoder', 'EncodingError')
+        })
+      )
+      class RejectHeifWorker {
+        onmessage: ((event: MessageEvent<AgentImageConvertResponse>) => void) | null = null
+        postMessage(bytes: ArrayBuffer): void {
+          void handleAgentImageConvertMessage({
+            data: bytes,
+            postMessage: (data) => queueMicrotask(() => this.onmessage?.({ data } as MessageEvent<AgentImageConvertResponse>))
+          })
+        }
+        terminate(): void {}
+      }
+      vi.stubGlobal('Worker', RejectHeifWorker)
+
+      const heifBytes = buildHeicBytes({ brand: 'mif1', width: 32, height: 32 })
+      mockReads.readRuntimeFileBytes.mockResolvedValue({ kind: 'ok', bytes: new Uint8Array(heifBytes) })
+      mockRemoteUpload.prepare.mockResolvedValue({
+        ok: true,
+        target: { environmentId: 'env-1', sessionId: 's-1', expectedEnvironmentPairingRevision: 1, expectedEnvironmentRuntimeId: 'rt-1' }
+      })
+      mockRemoteUpload.upload.mockResolvedValue({
+        uploaded: [],
+        skipped: [],
+        failed: [{ sourcePath: '/tmp/bad.png', reason: 'Upload rejected' }]
+      })
+
+      const dropped: string[] = []
+      const notices: (string | null)[] = []
+      const chips: NativeChatPendingAttachmentChips = {
+        begin: vi.fn(),
+        resolve: vi.fn(() => true),
+        drop: vi.fn((id) => {
+          dropped.push(id)
+          return true
+        }),
+        attachReferences: vi.fn(() => true)
+      }
+      await attachConvertingImages(
+        [
+          { path: '/tmp/bad.png', chipId: 'c-bad' },
+          { path: '/tmp/unsupported.heif', chipId: 'c-heif' }
+        ],
+        {
+          destination: 'temp',
+          isAbandoned: () => false,
+          onSkipped: (entry) => chips.drop(entry.chipId),
+          setNotice: (next) => notices.push(next),
+          attach: (reserved, setNotice) =>
+            attachNativeChatSessionAttachmentPaths({
+              pending: reserved,
+              owner: { kind: 'runtime-session', sessionId: 's-1', environmentId: 'env-1', pairingRevision: 1 },
+              chips,
+              isAbandoned: () => false,
+              ownerStillCurrent: () => true,
+              setNotice
+            })
+        }
+      )
+
+      expect(mockRemoteUpload.upload).toHaveBeenCalledTimes(1)
+      expect(mockRemoteUpload.upload).toHaveBeenCalledWith(['/tmp/bad.png'], expect.any(Object))
+      expect(dropped).toEqual(['c-heif', 'c-bad'])
+      const last = notices.at(-1) ?? ''
+      expect(last).toContain('bad.png')
+      expect(last).toContain('Upload rejected')
+      expect(last).toContain(locale === 'zh' ? '无法附加' : "Couldn't attach")
+      expect(last).toContain('unsupported.heif')
+      expect(last).toContain(locale === 'zh' ? 'PNG 或 JPEG' : 'PNG or JPEG')
+
+      // Local drop async microtask failure notice must also preserve conversion notice without overwriting it.
+      mockStat.mockImplementation(async ({ filePath }: { filePath: string }) => {
+        if (filePath === '/tmp/bad-local.png') {
+          throw new Error('EACCES')
+        }
+        return { size: 128, isDirectory: false, mode: 0o644 }
+      })
+      const localNotices: (string | null)[] = []
+      const claimedPaths = new Set<string>()
+      await attachConvertingImages(
+        [
+          { path: '/tmp/bad-local.png', chipId: 'l-bad' },
+          { path: '/tmp/good-local.png', chipId: 'l-good' },
+          { path: '/tmp/unsupported.heif', chipId: 'l-heif' }
+        ],
+        {
+          destination: 'paste-folder',
+          isAbandoned: () => false,
+          onSkipped: (entry) => chips.drop(entry.chipId),
+          setNotice: (next) => localNotices.push(next),
+          attach: (reserved, setNotice) =>
+            attachNativeChatLocalAttachmentPaths({
+              reserved,
+              owner: { kind: 'local' },
+              chips,
+              claimedPaths,
+              isAbandoned: () => false,
+              ownerStillCurrent: () => true,
+              attachResolvedPaths: (_paths, _conn, opts) => opts?.operation?.apply?.(vi.fn()),
+              setNotice
+            })
+        }
+      )
+      await Promise.resolve()
+      const localLast = localNotices.at(-1) ?? ''
+      expect(localLast).toContain('bad-local.png')
+      expect(localLast).toContain('unsupported.heif')
+      expect(localLast).toContain(locale === 'zh' ? 'PNG 或 JPEG' : 'PNG or JPEG')
     }
   )
 })
