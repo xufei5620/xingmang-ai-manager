@@ -12,7 +12,7 @@ import { tsImport } from "tsx/esm/api";
 const workbenchDir = dirname(fileURLToPath(import.meta.url));
 const localVersion = readFileSync(resolve(workbenchDir, "../../VERSION"), "utf8").trim() || "dev";
 
-// 开发模式从包清单发现预构建客户端；生产安装只使用 npm 软件源。
+// 开发模式从包清单发现预构建客户端；生产包由宿主环境直接提供并加载。
 function localPluginsManifest(): Plugin {
     const pluginsDir = resolve(workbenchDir, "public/plugins");
     return {

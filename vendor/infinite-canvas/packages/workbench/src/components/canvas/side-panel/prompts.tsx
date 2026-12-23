@@ -14,7 +14,7 @@ import { cn } from "@infinite-canvas/plugin-sdk/ui/utils";
 import { canvasThemes } from "@workbench/lib/canvas-theme";
 import { runPluginCallback } from "@workbench/lib/plugins/runtime";
 import { PromptDetailDialog } from "@workbench/components/prompts/prompt-detail-dialog";
-import { fetchSourcePrompts, type Prompt } from "@workbench/services/api/prompts";
+import { fetchSourcePrompts, PROMPTS_ENABLED, PROMPTS_UNAVAILABLE_MESSAGE, type Prompt } from "@workbench/services/api/prompts";
 import { usePromptSourceStore } from "@workbench/stores/use-prompt-source-store";
 import { useThemeStore } from "@workbench/stores/use-theme-store";
 
@@ -38,6 +38,9 @@ export function CanvasPromptsTab({ ctx, view }: ComponentProps<PluginCanvasSideT
         try { await ctx.commands.execute(canvasInsertAsset, { asset: { kind: "text", content: item.prompt, title: item.title }, position: view.getCenter() }, { scope: ctx.scope }); }
         catch (error) { if (!ctx.signal.aborted) toast.error(getPluginErrorMessage(error), workbenchMessageOptions.error); }
     };
+    if (!PROMPTS_ENABLED) {
+        return <div className="flex h-full flex-col px-3 pt-12"><ListEmpty text={PROMPTS_UNAVAILABLE_MESSAGE} className="pt-12" /></div>;
+    }
     return <div className="flex h-full flex-col">
         <div className="px-3 pb-2.5 pt-1"><SidePanelSearch placeholder="搜索提示词" value={keyword} onChange={setKeyword} /></div>
         <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3"><div className="space-y-1">

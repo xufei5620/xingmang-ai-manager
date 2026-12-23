@@ -11,7 +11,7 @@ import type { VideoGenerationResult, VideoGenerationTask } from "@workbench/serv
 import { storage } from "@workbench/services/storage/runtime";
 import { hasUnverifiedVideoTask, submittingRecords, updateGenerationRecord } from "@workbench/services/generation-records";
 import { registerMediaAsset } from "@workbench/stores/use-asset-store";
-import { boolConfig, channelWrites, getModelConfigIssue, useConfigStore, type AiConfig } from "@workbench/stores/use-config-store";
+import { boolConfig, channelWrites, getModelConfigIssue, getVideoReferenceUnavailableReason, useConfigStore, type AiConfig } from "@workbench/stores/use-config-store";
 import { clampVideoSeconds } from "@workbench/lib/media-size";
 import { normalizeVideoResolutionValue, normalizeVideoSizeValue } from "@workbench/components/video-settings-panel";
 import { workbenchMessageOptions } from "@workbench/components/ui/sonner";
@@ -256,6 +256,14 @@ export function useCreateGeneration(records: RecordsApi, pageSignal: { current: 
             openConfigDialog(true, "builtin:preferences", model);
             return;
         }
+        const referenceReason = getVideoReferenceUnavailableReason(activeConfig, model, {
+            videoMode: activeConfig.videoMode,
+            images: options.references,
+        });
+        if (referenceReason) {
+            toast.error(referenceReason, workbenchMessageOptions.error);
+            return;
+        }
         if (generating.current) return;
         const requestConfig = buildVideoConfig({ ...activeConfig, size: activeConfig.videoSize }, model);
         const log = buildVideoLog(options.prompt, model, requestConfig, options.references, options.sessionId);
@@ -310,6 +318,14 @@ export function useCreateGeneration(records: RecordsApi, pageSignal: { current: 
         const model = activeConfig.audioModel || activeConfig.model;
         if (getModelConfigIssue(activeConfig, model)) {
             openConfigDialog(true, "builtin:preferences", model);
+            return;
+        }
+        const referenceReason = getVideoReferenceUnavailableReason(activeConfig, model, {
+            videoMode: activeConfig.videoMode,
+            images: options.references,
+        });
+        if (referenceReason) {
+            toast.error(referenceReason, workbenchMessageOptions.error);
             return;
         }
         if (generating.current) return;

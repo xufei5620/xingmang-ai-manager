@@ -5,7 +5,64 @@ import baseConfig from "../apps/cli/ui/vite.config";
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const stubPath = path.resolve(scriptDir, "xm-model-script-stub.ts");
+const xmMainPath = path.resolve(scriptDir, "xm-ui-main.tsx");
+const cliUiRootDirNormalized = path.resolve(scriptDir, "../apps/cli/ui").replaceAll("\\", "/");
+const cliUiMainPathNormalized = path.resolve(scriptDir, "../apps/cli/ui/src/main.tsx").replaceAll("\\", "/");
 const modelRuntimeSrcDir = path.resolve(scriptDir, "../packages/model-runtime/src");
+
+const xmMainPathNormalized = xmMainPath.replaceAll("\\", "/");
+
+function xmUseXingmangEntry() {
+    let entryReplaceCount = 0;
+    let xmMainLoadCount = 0;
+    return {
+        name: "xm-use-xingmang-entry",
+        enforce: "pre" as const,
+        buildStart() {
+            entryReplaceCount = 0;
+            xmMainLoadCount = 0;
+        },
+        resolveId(source: string, importer?: string) {
+            const normalizedSource = source.split("?")[0].replaceAll("\\", "/");
+            const normalizedImporter = importer ? importer.split("?")[0].replaceAll("\\", "/") : "";
+            if (
+                normalizedSource === cliUiMainPathNormalized ||
+                normalizedSource.endsWith("/apps/cli/ui/src/main.tsx") ||
+                (normalizedSource === "/src/main.tsx" &&
+                    (!normalizedImporter || normalizedImporter.startsWith(cliUiRootDirNormalized)))
+            ) {
+                entryReplaceCount += 1;
+                return xmMainPath;
+            }
+            return null;
+        },
+        load(id: string) {
+            const cleanId = id.split("?")[0].replaceAll("\\", "/");
+            if (cleanId === cliUiMainPathNormalized) {
+                this.error(
+                    "xm-use-xingmang-entry: upstream apps/cli/ui/src/main.tsx must not be loaded in build:xm",
+                );
+            }
+            if (cleanId === xmMainPathNormalized) {
+                xmMainLoadCount += 1;
+            }
+            return null;
+        },
+        buildEnd(error?: unknown) {
+            if (error) return;
+            if (entryReplaceCount < 1) {
+                this.error(
+                    `xm-use-xingmang-entry expected entryReplaceCount >= 1, got ${entryReplaceCount}`,
+                );
+            }
+            if (xmMainLoadCount !== 1) {
+                this.error(
+                    `xm-use-xingmang-entry expected xmMainLoadCount === 1, got ${xmMainLoadCount}`,
+                );
+            }
+        },
+    };
+}
 
 function xmDisableDynamicModelScript() {
     let scriptStubResolveCount = 0;
@@ -199,6 +256,7 @@ const resolvedBase = baseConfig as { plugins?: unknown[]; [key: string]: unknown
 export default {
     ...resolvedBase,
     plugins: [
+        xmUseXingmangEntry(),
         xmDisableDynamicModelScript(),
         xmDisableDynamicImports(),
         xmStripUpstreamSdkDefaultUrls(),

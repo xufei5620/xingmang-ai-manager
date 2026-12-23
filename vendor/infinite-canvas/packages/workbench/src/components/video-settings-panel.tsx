@@ -7,7 +7,7 @@ import { FadeContent, OptionHighlightGroup, OptionHighlightItem } from "@workben
 import { normalizeGenerationOptions, visibleOptions } from "@workbench/lib/generation-options";
 import { clampVideoSeconds, computeVideoSize, inferVideoRatio, parseAspectRatio, parseVideoResolution, readVideoDimensions, VIDEO_SECONDS_MAX, VIDEO_SECONDS_MIN, videoRatioOptions } from "@workbench/lib/media-size";
 import { ArrowLeftRight } from "lucide-react";
-import { type AiConfig } from "@workbench/stores/use-config-store";
+import { getVideoReferenceUnavailableReason, type AiConfig } from "@workbench/stores/use-config-store";
 
 const videoModeOptions = [
     { value: "frames", label: "首尾帧模式" },
@@ -29,11 +29,18 @@ type VideoSettingsPanelProps = {
     theme: CanvasTheme;
     showTitle?: boolean;
     className?: string;
+    disabledModeReasons?: Partial<Record<"frames" | "reference", string | null>>;
 };
 
-export function VideoSettingsPanel({ config, onConfigChange, theme, showTitle = true, className = "w-[320px] space-y-4 rounded-2xl px-1 py-0.5" }: VideoSettingsPanelProps) {
+export function VideoSettingsPanel({ config, onConfigChange, theme, showTitle = true, className = "w-[320px] space-y-4 rounded-2xl px-1 py-0.5", disabledModeReasons }: VideoSettingsPanelProps) {
     const seconds = Number(clampVideoSeconds(config.videoSeconds || "6"));
     const videoMode = normalizeVideoModeValue(config.videoMode);
+    const activeVideoModel = config.videoModel || config.model;
+    const modeReasons = {
+        frames: disabledModeReasons?.frames ?? getVideoReferenceUnavailableReason(config, activeVideoModel, { videoMode: "frames" }),
+        reference: disabledModeReasons?.reference ?? getVideoReferenceUnavailableReason(config, activeVideoModel, { videoMode: "reference" }),
+    };
+    const disabledModeNotice = modeReasons.reference || modeReasons.frames;
     const resolution = parseVideoResolution(config.vquality);
     const selectedRatio = inferVideoRatio(config.videoSize || "auto");
     const dimensions = readVideoDimensions(config.videoSize || "auto", resolution, selectedRatio);
@@ -98,12 +105,16 @@ export function VideoSettingsPanel({ config, onConfigChange, theme, showTitle = 
             </SettingGroup>
             <SettingGroup title="模式" color={theme.node.muted}>
                 <OptionHighlightGroup className="grid grid-cols-2 gap-1">
-                    {videoModeOptions.map((item) => (
-                        <OptionPill key={item.value} value={item.value} selected={videoMode === item.value} onClick={() => onConfigChange("videoMode", item.value)}>
-                            {item.label}
-                        </OptionPill>
-                    ))}
+                    {videoModeOptions.map((item) => {
+                        const reason = modeReasons[item.value as "frames" | "reference"] ?? null;
+                        return (
+                            <OptionPill key={item.value} value={item.value} selected={videoMode === item.value} disabled={Boolean(reason)} title={reason ?? undefined} onClick={() => { if (!reason) onConfigChange("videoMode", item.value); }}>
+                                {item.label}
+                            </OptionPill>
+                        );
+                    })}
                 </OptionHighlightGroup>
+                {disabledModeNotice ? <p className="text-xs leading-relaxed text-amber-600 dark:text-amber-400">{disabledModeNotice}</p> : null}
             </SettingGroup>
         </FadeContent>
     );
@@ -147,9 +158,9 @@ function updateDimension(key: "width" | "height", value: number | null, dimensio
     onConfigChange("videoSize", `${key === "width" ? next : dimensions.width}x${key === "height" ? next : dimensions.height}`);
 }
 
-function OptionPill({ value, selected, disabled = false, onClick, children }: { value: string; selected: boolean; disabled?: boolean; onClick: () => void; children: ReactNode }) {
+function OptionPill({ value, selected, disabled = false, title, onClick, children }: { value: string; selected: boolean; disabled?: boolean; title?: string; onClick: () => void; children: ReactNode }) {
     return (
-        <OptionHighlightItem value={value} selected={selected} disabled={disabled} className="h-9 px-2" onClick={onClick}>
+        <OptionHighlightItem value={value} selected={selected} disabled={disabled} title={title} className="h-9 px-2" onClick={onClick}>
             {children}
         </OptionHighlightItem>
     );

@@ -118,7 +118,7 @@ export function createCallScriptSource(capability: ModelCapability, body = `${de
         "@param {function(number):Promise<void>} params.utils.sleep sleep(ms)，可取消的等待",
         "@param {function(string|Blob):Promise<Blob>} params.utils.toBlob 将 URL / data URL / File 转成 Blob",
         "@param {function(string|Blob):Promise<string>} params.utils.toDataUrl 将 URL / Blob / File 转成 data URL",
-        "@param {function(string|Blob):Promise<string>} params.utils.toPublicUrl 已有公网 URL 原样返回；其他素材上传至设置中的 S3 兼容对象存储，返回公开链接；未配置时提示补全设置",
+        "@param {function(string|Blob):Promise<string>} params.utils.toPublicUrl 当前版本已停用参考素材外链上传，调用该函数会返回 SCRIPT_STORAGE_REQUIRED",
         "@param {function(string):Promise<string[]>} params.utils.markdownImages 提取 Markdown 中的图片链接（含引用式图片）",
         "@param {function(string):Promise<string[]>} params.utils.markdownLinks 提取 Markdown 中的普通链接（含引用式链接与自动链接）",
         results[capability],

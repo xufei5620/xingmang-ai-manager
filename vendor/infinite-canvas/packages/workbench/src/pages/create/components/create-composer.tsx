@@ -16,7 +16,8 @@ import { VideoSettingsPanel, videoResolutionLabel, videoSecondsLabel, videoSizeL
 import { audioFormatLabel, audioSpeedLabel, audioVoiceLabel } from "@workbench/lib/audio-generation";
 import { canvasThemes } from "@workbench/lib/canvas-theme";
 import { useThemeStore } from "@workbench/stores/use-theme-store";
-import type { AiConfig } from "@workbench/stores/use-config-store";
+import { PROMPTS_ENABLED } from "@workbench/services/api/prompts";
+import { getVideoReferenceUnavailableReason, type AiConfig } from "@workbench/stores/use-config-store";
 import type { ReferenceImage } from "@workbench/types/image";
 import type { CreateMode } from "@workbench/services/create/logs";
 import { CreationPromptEditor } from "./create-prompt-editor";
@@ -38,7 +39,7 @@ export function CreateComposer({ type, onTypeChange, prompt, onPromptChange, ref
     onAddFiles: (files: File[]) => void;
     onRemoveReference: (id: string) => void;
     onPreviewReference: (reference: ReferenceImage, references?: ReferenceImage[]) => void;
-    onOpenPrompts: () => void;
+    onOpenPrompts?: () => void;
     onOpenAssets: () => void;
     openConfigDialog: (shouldPromptContinue?: boolean) => void;
     onStop?: () => void;
@@ -49,13 +50,23 @@ export function CreateComposer({ type, onTypeChange, prompt, onPromptChange, ref
     const typeIndicatorId = useId();
     const [hoveredType, setHoveredType] = useState<CreateMode | null>(null);
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
-    const disabled = !prompt || running;
+    const modelKey = type === "agent" ? "textModel" : type === "image" ? "imageModel" : type === "video" ? "videoModel" : "audioModel";
+    const activeVideoModel = config.videoModel || config.model;
+    const videoReferenceReason = type === "video"
+        ? getVideoReferenceUnavailableReason(config, activeVideoModel, { videoMode: config.videoMode, images: references })
+        : null;
+    const videoModeReasons = type === "video"
+        ? {
+              frames: getVideoReferenceUnavailableReason(config, activeVideoModel, { videoMode: "frames", images: references }),
+              reference: getVideoReferenceUnavailableReason(config, activeVideoModel, { videoMode: "reference", images: references }),
+          }
+        : undefined;
+    const disabled = !prompt || running || Boolean(videoReferenceReason);
     const summary = type === "agent" ? "" : type === "image"
         ? `${imageSizeLabel(config.size).replace(/^(\d+)k/i, "$1K")} · ${Math.max(1, Math.min(10, Number(config.count) || 1))} 张`
         : type === "video"
             ? `${videoResolutionLabel(config.vquality)} · ${videoSizeLabel(config.videoSize)} · ${videoSecondsLabel(config.videoSeconds)}`
             : `${audioVoiceLabel(config.audioVoice)} · ${audioFormatLabel(config.audioFormat)} · ${audioSpeedLabel(config.audioSpeed)}`;
-    const modelKey = type === "agent" ? "textModel" : type === "image" ? "imageModel" : type === "video" ? "videoModel" : "audioModel";
     return (
         <div className={inline ? "relative w-full" : "pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-background via-background to-transparent px-3 pb-3 pt-12 sm:px-6 sm:pb-5"}>
             <div className="pointer-events-auto mx-auto max-w-[1000px] rounded-[24px] border bg-card px-3 pb-3 pt-3 sm:px-4 shadow-[0_16px_50px_rgba(0,0,0,0.09)]">
@@ -108,7 +119,7 @@ export function CreateComposer({ type, onTypeChange, prompt, onPromptChange, ref
                     references={references}
                     placeholder={type === "agent" ? "描述你想完成的任务，Agent 会先给出生成卡片，确认后再生成…" : type === "image" ? "描述画面主体、风格、构图、光线和用途，输入 @ 引用参考图…" : type === "video" ? "描述镜头运动、主体动作、场景氛围和画面风格，输入 @ 引用参考图…" : "描述要生成的声音内容、语气和用途，例如温暖自然的中文旁白…"}
                     onChange={onPromptChange}
-                    onSubmit={onGenerate}
+                    onSubmit={() => { if (!disabled) onGenerate(); }}
                 />
                 <div className="mt-1.5 flex items-center gap-1.5 sm:flex-wrap sm:gap-2">
                     <Select value={type} onValueChange={(value) => onTypeChange(value as CreateMode)}>
@@ -159,6 +170,9 @@ export function CreateComposer({ type, onTypeChange, prompt, onPromptChange, ref
                         onChange={(model) => updateConfig(modelKey, model)}
                         className="min-w-0 flex-1 sm:max-w-[220px] sm:min-w-[9rem] sm:flex-none"
                         onMissingConfig={() => openConfigDialog(false)}
+                        getOptionDisabledReason={type === "video"
+                            ? (candidate) => getVideoReferenceUnavailableReason(config, candidate, { videoMode: config.videoMode, images: references })
+                            : undefined}
                     />
                     {type === "agent" ? <CreateAgentSettings /> : <Popover>
                         <PopoverTrigger asChild>
@@ -172,21 +186,22 @@ export function CreateComposer({ type, onTypeChange, prompt, onPromptChange, ref
                             {type === "image"
                                 ? <ImageSettingsPanel config={config} onConfigChange={(key, value) => updateConfig(key, value)} theme={theme} showTitle={false} className="w-full space-y-4" />
                                 : type === "video"
-                                    ? <VideoSettingsPanel config={config} onConfigChange={(key, value) => updateConfig(key, value)} theme={theme} showTitle={false} className="w-full space-y-4" />
+                                    ? <VideoSettingsPanel config={config} onConfigChange={(key, value) => updateConfig(key, value)} theme={theme} showTitle={false} className="w-full space-y-4" disabledModeReasons={videoModeReasons} />
                                     : <AudioSettingsPanel config={config} onConfigChange={(key, value) => updateConfig(key, value)} theme={theme} showTitle={false} className="w-full space-y-4" />}
                         </PopoverContent>
                     </Popover>}
                     <TooltipProvider>
-                        <ComposerTool label="提示词库" icon={<BookOpen className="size-4" />} onClick={onOpenPrompts} />
+                        {PROMPTS_ENABLED && onOpenPrompts ? <ComposerTool label="提示词库" icon={<BookOpen className="size-4" />} onClick={onOpenPrompts} /> : null}
                         <ComposerTool label="我的资产" icon={<FolderPlus className="size-4" />} onClick={onOpenAssets} />
                     </TooltipProvider>
                     <ClickSpark className="ml-auto shrink-0">
-                        <Button type="button" size="icon" className="shrink-0 rounded-full" disabled={running ? !onStop : disabled} aria-busy={running} onClick={running && onStop ? onStop : onGenerate}>
+                        <Button type="button" size="icon" className="shrink-0 rounded-full" disabled={running ? !onStop : disabled} title={videoReferenceReason ?? undefined} aria-busy={running} onClick={() => { if (running && onStop) onStop(); else if (!disabled) onGenerate(); }}>
                             {running && onStop ? <Square className="size-4 fill-current" /> : running ? <LoaderCircle className="animate-spin" /> : <Send />}
                             <span className="sr-only">{running && onStop ? "停止" : "生成"}</span>
                         </Button>
                     </ClickSpark>
                 </div>
+                {videoReferenceReason ? <p role="status" className="mt-1.5 px-1 text-xs leading-relaxed text-amber-600 dark:text-amber-400">{videoReferenceReason}</p> : null}
             </div>
             <input
                 ref={fileInput}

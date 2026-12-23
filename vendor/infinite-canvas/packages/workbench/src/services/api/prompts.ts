@@ -16,6 +16,9 @@ export type Prompt = RawPrompt & {
     category: string;
 };
 
+export const PROMPTS_ENABLED = false;
+export const PROMPTS_UNAVAILABLE_MESSAGE = "提示词库在当前版本暂不可用，请直接输入提示词或使用「我的资产」。";
+
 export const ALL_PROMPTS_OPTION = "all";
 
 export type PromptListResponse = {

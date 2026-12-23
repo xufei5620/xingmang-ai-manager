@@ -662,7 +662,7 @@ export type PluginPanel = {
 export type PluginSettings = {
     id: string;
     title: string;
-    /** 显示在「设置 → 插件 → 插件详情」中，多个设置即多个标签。 */
+    /** 显示在对应插件的设置页签中，多个设置即多个标签。 */
     Content: ComponentType<{ ctx: PluginContext }>;
 };
 

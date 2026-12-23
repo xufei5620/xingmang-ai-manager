@@ -9,7 +9,7 @@ import { workbenchMessageOptions } from "@workbench/components/ui/sonner";
 import { CanvasDialog } from "./canvas-dialog";
 
 import { ModelPicker } from "@workbench/components/model-picker";
-import { defaultConfig, resolveModelForCapability, useConfigStore, useEffectiveConfig, type AiConfig } from "@workbench/stores/use-config-store";
+import { defaultConfig, getVideoReferenceUnavailableReason, resolveModelForCapability, useConfigStore, useEffectiveConfig, type AiConfig } from "@workbench/stores/use-config-store";
 import { canvasThemes } from "@workbench/lib/canvas-theme";
 import { computeMediaSize, inferMediaScale } from "@workbench/lib/media-size";
 import { getNodeDefinition } from "@workbench/lib/canvas/node-registry";
@@ -58,6 +58,21 @@ export function CanvasNodePromptPanel({ ctx, session, mode, onImageSettingsOpenC
     const hasUpstreamReferences = mentionReferences.some((reference) => reference.nodeId !== node.id);
     const hasImageContent = mode === "image" && !hasUpstreamReferences && (isStandaloneImportedImage(node) || node.metadata?.imageEditMode === "source" && Boolean(node.metadata?.references?.length));
     const canUseReferences = mentionReferences.some((reference) => reference.nodeId !== node.id && (mode === "audio" ? reference.kind === "text" : mode !== "text" || reference.kind === "text" || reference.kind === "image"));
+    const upstreamMedia = mentionReferences.filter((reference) => reference.nodeId !== node.id);
+    const upstreamCounts = {
+        imageCount: upstreamMedia.filter((reference) => reference.kind === "image").length,
+        videoCount: upstreamMedia.filter((reference) => reference.kind === "video").length,
+        audioCount: upstreamMedia.filter((reference) => reference.kind === "audio").length,
+    };
+    const videoReferenceReason = mode === "video"
+        ? getVideoReferenceUnavailableReason(config, config.model, { videoMode: config.videoMode, ...upstreamCounts })
+        : null;
+    const videoModeReasons = mode === "video"
+        ? {
+              frames: getVideoReferenceUnavailableReason(config, config.model, { videoMode: "frames", ...upstreamCounts }),
+              reference: getVideoReferenceUnavailableReason(config, config.model, { videoMode: "reference", ...upstreamCounts }),
+          }
+        : undefined;
     const [prompt, setPrompt] = useState(node.metadata?.composerContent ?? node.metadata?.prompt ?? "");
     const [expanded, setExpanded] = useState(false);
     const report = (error: unknown) => { if (!ctx.scope.signal.aborted) void toast.error(getPluginErrorMessage(error), workbenchMessageOptions.error); };
@@ -87,7 +102,7 @@ export function CanvasNodePromptPanel({ ctx, session, mode, onImageSettingsOpenC
 
     const submit = () => {
         const text = prompt;
-        if ((!text && !canUseReferences) || isRunning) return;
+        if ((!text && !canUseReferences) || isRunning || videoReferenceReason) return;
         // 生成绑定画布会话。面板收起只取消选中，不能中断已经提交并计费的请求。
         const scope = Object.freeze({ ...workspaceBinding, kind: "project" as const, projectId: session.projectId, signal: session.signal });
         void executeCommand(nodeGenerate, { nodeId: node.id, mode, prompt: text }, { scope }).catch((error) => {
@@ -146,8 +161,16 @@ export function CanvasNodePromptPanel({ ctx, session, mode, onImageSettingsOpenC
                         </>
                     ) : mode === "video" ? (
                         <>
-                            <ModelPicker config={config} value={config.model} onChange={(model) => onConfigChange(node.id, { model })} capability="video" onMissingConfig={() => openConfigDialog(true)} className="max-w-[190px]" />
-                            <CanvasVideoSettingsPopover config={config} buttonClassName="!h-10 !max-w-[220px] !justify-start !rounded-full !px-3" onConfigChange={(key, value) => onConfigChange(node.id, videoConfigPatch(key, value))} />
+                            <ModelPicker
+                                config={config}
+                                value={config.model}
+                                onChange={(model) => onConfigChange(node.id, { model })}
+                                capability="video"
+                                onMissingConfig={() => openConfigDialog(true)}
+                                className="max-w-[190px]"
+                                getOptionDisabledReason={(candidate) => getVideoReferenceUnavailableReason(config, candidate, { videoMode: config.videoMode, ...upstreamCounts })}
+                            />
+                            <CanvasVideoSettingsPopover config={config} buttonClassName="!h-10 !max-w-[220px] !justify-start !rounded-full !px-3" onConfigChange={(key, value) => onConfigChange(node.id, videoConfigPatch(key, value))} disabledModeReasons={videoModeReasons} />
                         </>
                     ) : mode === "audio" ? (
                         <>
@@ -164,7 +187,8 @@ export function CanvasNodePromptPanel({ ctx, session, mode, onImageSettingsOpenC
                 <Button
                     type="button" variant={isRunning ? "destructive" : "default"}
                     className="h-10 min-w-16 shrink-0 rounded-full px-3"
-                    disabled={!isRunning && !prompt && !canUseReferences}
+                    disabled={!isRunning && ((!prompt && !canUseReferences) || Boolean(videoReferenceReason))}
+                    title={videoReferenceReason ?? undefined}
                     onClick={() => (isRunning ? void ctx.commands.execute(nodeStop, { nodeId: node.id, confirm: true }, { scope: ctx.scope }).catch(report) : submit())}
                     aria-label={(isRunning ? "停止生成" : "生成")}
                 >
@@ -181,6 +205,7 @@ export function CanvasNodePromptPanel({ ctx, session, mode, onImageSettingsOpenC
                     </span>
                 </Button>
             </div>
+            {videoReferenceReason ? <p role="status" className="mt-2 px-1 text-xs leading-relaxed text-amber-600 dark:text-amber-400">{videoReferenceReason}</p> : null}
             <CanvasDialog title="编辑提示词" open={expanded} width={760} onClose={() => setExpanded(false)}>
                 <div data-canvas-no-zoom className="pt-2" onWheelCapture={(event) => event.stopPropagation()}>
                     <CanvasNodeReferenceBar nodeId={node.id} scope={ctx.scope} nodes={nodes} connectedNodes={connectedNodes} onDisconnect={onDisconnectReference} onStartSelection={(nodeId) => { setExpanded(false); onStartReferenceSelection?.(nodeId); }} />

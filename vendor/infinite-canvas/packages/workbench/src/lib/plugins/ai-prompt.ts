@@ -12,9 +12,9 @@ export function pluginAiPrompt(directory: string) {
 - 不能在单文件里写 commands 和 agentTools（它们需要带校验的结构定义，只有构建版插件能提供）；要给用户一个可点击的动作，请用下面的 menus 或 nodeTools，要响应画布变化用 ctx.on。
 - 贡献写法：{ point: { id: "builtin:<扩展点>" }, id: "<插件名>:<名称>", value }。id 必须以「<插件名>:」开头；宿主按 point.id 查找扩展点并校验 value，value 的字段多写或写错会被跳过，并在浏览器控制台输出以 [plugins] 开头的日志。
 - 不要把密钥写进源码；直接信任输入，不要堆叠容错分支；多字段对象逐字段换行，嵌套内容分层缩进。
-- 同目录再写 plugin.json：{ "name": "中文名称", "description": "一句话说明", "version": "1.0.0", "author": "作者" }，四项都要填写，显示在「设置 → 插件」的列表和详情里，不需要启用就能读取。
+- 同目录再写 plugin.json：{ "name": "中文名称", "description": "一句话说明", "version": "1.0.0", "author": "作者" }，四项都要填写，用于展示插件名称和说明。
 - 同目录再写 GUIDE.md（中文）作为使用说明，介绍插件做什么、怎么用、需要的前置配置，显示在插件详情里。
-- 修改文件后在「设置 → 插件」里点「重新加载本地插件」才会生效。
+- 修改文件后需要经由宿主环境重新加载才能生效。
 
 二、可用的扩展点（point.id 与 value）
 1. builtin:call-scripts 模型调用脚本：{ name, description, capability: "image"|"video"|"text"|"audio", source, logo?, invertInDark? }，详见第四节。
@@ -25,7 +25,7 @@ export function pluginAiPrompt(directory: string) {
 6. builtin:panels 从画布扩展菜单打开的面板：{ id, title, Content }，Content 接收 { ctx, canvas, onClose }。
 7. builtin:canvas-side-tabs 画布左侧面板标签：{ title, icon?, Content }，Content 接收 { ctx, view }，view.focusNode(nodeId) 可定位节点。
 8. builtin:pages 独立页面：{ id, title, icon?, navigation?: true, Content }，navigation 为 true 时进入主导航。
-9. builtin:settings 插件设置标签：{ id, title, Content }，显示在「设置 → 插件 → 插件详情」。
+9. builtin:settings 插件设置标签：{ id, title, Content }，用于插件设置页签展示。
 10. builtin:themes 主题配色：{ id, name, description, mode: "light"|"dark", background, panel, surface, text, muted, border, accent, accentText, canvasTheme? }，id 必须与贡献 id 相同，颜色是 CSS 颜色字符串；canvasTheme 可选，分 canvas、node、toolbar 三组局部覆盖画布颜色。登记后用户在「设置 → 外观」里选用。
 11. builtin:navigation 主导航改写：{ transform({ ctx, items }) => items }，条目 { id, title, hidden? }，可隐藏或重排。
 12. builtin:application-actions 应用菜单改写：{ transform({ ctx, target, items }) => items }，条目 { id, title, type: "action", run } 或 type 为 route（to）、external（href）。
@@ -185,7 +185,7 @@ export default {
 }
 
 调用脚本规则：
-- name 和 description 显示在「设置 → 插件」里。
+- name 和 description 用于显示插件的展示名称与简介。
 - 贡献的 id 必须以「<插件名>:」开头。
 - capability 取 image、video、text、audio 之一，一个脚本只对应一种用途，按用途绑定到同用途的模型后才会被调用。
 - source 是脚本源码字符串，必须定义 async function main(params)；脚本在浏览器或本地服务中通过 new Function 执行，不能使用 import、require 和 Node 专有接口，只能用标准 JavaScript 和 params 提供的能力。
@@ -198,7 +198,7 @@ export default {
 - text 的 params.prompt 是空字符串，不要使用；对话在 params.messages（[{ role, content }]，content 是字符串，或由 { type: "text", text } 与 { type: "image_url", image_url: { url } } 组成的数组），通常取最后一条 user 消息，或把整个 messages 转发给模型。
 - text 的 params.tools 存在时是画布聊天，需要返回 utils.runTextAgent(协议名, 设置) 的结果 {text, messages}，不能自己拼工具调用；不需要支持画布聊天时可忽略。
 - utils.onDelta(text) 传的是截至目前的完整文本，不是增量；流式时仍要 return 完整文本。
-- images、videos、audios 是原始链接数组，不会预先下载；需要文件或 Base64 时用 utils.toBlob / utils.toDataUrl，需要公网链接时用 utils.toPublicUrl。
+- images、videos、audios 是原始链接数组，不会预先下载；需要文件或 Base64 时用 utils.toBlob / utils.toDataUrl；当前版本已停用参考素材外链上传，调用 utils.toPublicUrl 会直接返回不可用错误。
 - options 中未设置的字段为 undefined；video 查询任务时 options 为空。
 
 各用途的初始模板（脚本由应用调用 main(params)；注释列出了该用途可用的全部参数和 utils 方法，按所需用途写 source，不要保留 SCRIPT_NOT_IMPLEMENTED）：
@@ -219,7 +219,7 @@ ${modelCapabilities.map((capability) => `【${capability}】\n${createCallScript
 3. 菜单 transform 是同步纯函数；节点工具不适用时返回 null；涉及画布写入的地方都等待了 transact 的返回。
 4. 调用脚本：capability 与返回值类型对应，text 读取了 messages 而不是 prompt，源码里没有密钥。
 5. 新增节点没有与已有节点重叠，颜色使用 ctx.theme 而不是写死黑白。
-完成后告诉我，我会在「设置 → 插件」里启用它；如果启用失败，我会把浏览器控制台里 [plugins] 开头的日志发给你，请据此修改。
+完成后告诉我；如果启用或加载失败，我会把控制台里 [plugins] 开头的日志发给你，请据此修改。
 
 我想要的插件：`;
 }

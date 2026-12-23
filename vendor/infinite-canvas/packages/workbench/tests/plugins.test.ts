@@ -55,7 +55,8 @@ test("构建后的插件共享宿主 React、Hooks 和标准 JSX 运行时", asy
     const { buildPlugin } = await import("@infinite-canvas/plugin-sdk/build");
     const directory = await mkdtemp(join(tmpdir(), "canvas-plugin-react-"));
     t.after(() => rm(directory, { recursive: true, force: true }));
-    await writeFile(join(directory, "package.json"), JSON.stringify({ infiniteCanvas: { client: "client.js" } }));
+    await writeFile(join(directory, "package.json"), JSON.stringify({ name: "canvas-plugin-react", version: "1.0.0" }));
+    await writeFile(join(directory, "plugin.json"), JSON.stringify({ name: "React 测试", description: "测试插件", version: "1.0.0", author: "test" }));
     await writeFile(join(directory, "entry.tsx"), `import React, { useState } from "react";
 import { jsxDEV } from "react/jsx-dev-runtime";
 export const shared = React;
@@ -66,7 +67,7 @@ export default function Content() { const [value] = useState("shared"); return <
     const previous = target.InfiniteCanvasRuntime;
     target.InfiniteCanvasRuntime = { React, jsxRuntime: await import("react/jsx-runtime"), jsxDevRuntime: await import("react/jsx-dev-runtime") };
     try {
-        const source = await readFile(join(directory, "client.js"), "utf8");
+        const source = await readFile(join(directory, "dist", "client.js"), "utf8");
         const plugin = await import(`data:text/javascript;base64,${Buffer.from(source).toString("base64")}`);
         assert.equal(plugin.shared, React);
         assert.match(renderToString(React.createElement(plugin.default)), /shared/);
@@ -796,19 +797,54 @@ test("主题仅恢复明确选择的提供者，停用保留选择且基础主�
 });
 
 test("停用保留最新启用状态，上传覆盖不重置停用意愿，卸载清理记录", async (t) => {
-    const { installPluginPackage, uninstallPlugin, refreshPlugins } = await import("../src/lib/plugins/manager");
+    const { installPluginPackage, uninstallPlugin, refreshPlugins, setPluginEnabled } = await import("../src/lib/plugins/manager");
+    const { usePluginStore } = await import("../src/stores/use-plugin-store");
+    const { PluginError } = await import("@infinite-canvas/shared/plugins");
     const manifest = { ...pkg, name: "canvas-plugin-download", infiniteCanvas: { ...pkg.infiniteCanvas, id: "download" } };
     const archive = async (version: string) => gzipSync(await packTar(Object.entries({ "package/package.json": JSON.stringify({ ...manifest, version }), "package/dist/client.js": "export default {};" }).map(([name, body]) => ({ header: { name, size: Buffer.byteLength(body), type: "file" as const }, body }))));
     t.mock.method(URL, "createObjectURL", () => `data:text/javascript;base64,${Buffer.from("export default {};").toString("base64")}#${Math.random()}`);
     const first = await installPluginPackage(await archive("1.0.0"));
     assert.equal(first.enabled, true);
     assert.equal((await adapter.config()).skipThirdPartyPlugins, undefined);
-    await adapter.enable("download", false);
-    const updated = await installPluginPackage(await archive("2.0.0"));
+
+    const originalInstall = adapter.installPackage.bind(adapter);
+    let gate: ReturnType<typeof deferred<void>> | null = null;
+    let entered: ReturnType<typeof deferred<void>> | null = null;
+    t.mock.method(adapter, "installPackage", async (bytes: Uint8Array, signal?: AbortSignal) => {
+        if (entered) {
+            const currentEntered = entered;
+            entered = null;
+            currentEntered.resolve();
+        }
+        if (gate) {
+            await gate.promise;
+        }
+        return originalInstall(bytes, signal);
+    });
+
+    gate = deferred<void>();
+    entered = deferred<void>();
+    const pendingUpdate = installPluginPackage(await archive("2.0.0"));
+    await entered.promise;
+    await setPluginEnabled(first, false);
+    gate.resolve();
+    gate = null;
+    const updated = await pendingUpdate;
+    assert.equal(updated.package.version, "2.0.0");
     assert.equal(updated.enabled, false);
-    await refreshPlugins();
+    assert.equal((await adapter.list()).find((item) => item.package.infiniteCanvas.id === "download")?.enabled, false);
+
+    gate = deferred<void>();
+    entered = deferred<void>();
+    const pendingBeforeUninstall = installPluginPackage(await archive("3.0.0"));
+    await entered.promise;
     await uninstallPlugin("download");
+    gate.resolve();
+    gate = null;
+    await assert.rejects(pendingBeforeUninstall, (error) => error instanceof PluginError && error.code === "PLUGIN_INACTIVE");
+    await refreshPlugins();
     assert.equal((await adapter.list()).some((item) => item.package.infiniteCanvas.id === "download"), false);
+    assert.equal(usePluginStore.getState().plugins.some((item) => item.package.infiniteCanvas.id === "download"), false);
 });
 
 test("媒体资源采用正式贡献并精确选择槽位，提供者退出或项目取消后不继续解析", async (t) => {

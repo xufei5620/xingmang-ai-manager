@@ -1,4 +1,5 @@
 import { StorageError } from "@infinite-canvas/shared/storage-data";
+import { getReferenceMediaUnavailableReason, type ReferenceMediaUsage } from "@infinite-canvas/shared/model-http";
 import { useMemo } from "react";
 import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
@@ -78,6 +79,103 @@ export const defaultConfig: AiConfig = {
     generateImageThumbnails: false,
     generationOptions: defaultGenerationOptions,
 };
+
+const PERSISTED_STRING_PREFERENCE_KEYS = [
+    "model",
+    "imageModel",
+    "videoModel",
+    "textModel",
+    "audioModel",
+    "audioVoice",
+    "audioFormat",
+    "audioSpeed",
+    "audioInstructions",
+    "videoSize",
+    "videoSeconds",
+    "vquality",
+    "videoGenerateAudio",
+    "videoWatermark",
+    "videoMode",
+    "systemPrompt",
+    "quality",
+    "size",
+    "background",
+    "count",
+    "canvasImageCount",
+] as const;
+
+const PERSISTED_BOOLEAN_PREFERENCE_KEYS = [
+    "autoFocusOnSelect",
+    "generateImageThumbnails",
+] as const;
+
+const REASONING_EFFORT_VALUES = new Set<ReasoningEffort>(["auto", "low", "medium", "high", "xhigh"]);
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+    return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * 2623-2: 持久化读写双端仅允许非敏感偏好字段进入存储与状态，剥离渠道/密钥/模型列表/代理等敏感或冗余键。
+ */
+export function pickPersistedConfigPreferences(raw: unknown): Partial<AiConfig> {
+    if (!isPlainRecord(raw)) return {};
+    const picked: Partial<AiConfig> = {};
+    for (const key of PERSISTED_STRING_PREFERENCE_KEYS) {
+        const value = raw[key];
+        if (typeof value === "string") picked[key] = value;
+    }
+    for (const key of PERSISTED_BOOLEAN_PREFERENCE_KEYS) {
+        const value = raw[key];
+        if (typeof value === "boolean") picked[key] = value;
+    }
+    if (typeof raw.reasoningEffort === "string" && REASONING_EFFORT_VALUES.has(raw.reasoningEffort as ReasoningEffort)) {
+        picked.reasoningEffort = raw.reasoningEffort as ReasoningEffort;
+    }
+    if (isPlainRecord(raw.generationOptions)) {
+        picked.generationOptions = normalizeGenerationOptions(raw.generationOptions as unknown as GenerationOptions);
+    }
+    if (isPlainRecord(raw.agentSettings)) {
+        const nextAgentSettings: AgentModelSettings = {};
+        if (typeof raw.agentSettings.contextWindow === "number" && Number.isFinite(raw.agentSettings.contextWindow)) {
+            nextAgentSettings.contextWindow = raw.agentSettings.contextWindow;
+        }
+        if (
+            typeof raw.agentSettings.reasoningEffort === "string" &&
+            REASONING_EFFORT_VALUES.has(raw.agentSettings.reasoningEffort as ReasoningEffort)
+        ) {
+            nextAgentSettings.reasoningEffort = raw.agentSettings.reasoningEffort as ReasoningEffort;
+        }
+        if (typeof raw.agentSettings.autoCompact === "boolean") {
+            nextAgentSettings.autoCompact = raw.agentSettings.autoCompact;
+        }
+        if (Object.keys(nextAgentSettings).length > 0) {
+            picked.agentSettings = nextAgentSettings;
+        }
+    }
+    return picked;
+}
+
+export function resolveModelScriptId(config: AiConfig, value: string | undefined, capability: ModelCapability = "video"): string | undefined {
+    if (!value) return undefined;
+    const foundModel = findGroupModel(config, value)?.model;
+    if (foundModel) {
+        return foundModel.scriptId || defaultCallScriptId(foundModel.name, foundModel.capability);
+    }
+    return defaultCallScriptId(modelOptionName(value), capability);
+}
+
+export function getVideoReferenceUnavailableReason(
+    config: AiConfig,
+    modelValue: string | undefined,
+    usage: Omit<ReferenceMediaUsage, "scriptId" | "model"> = {},
+): string | null {
+    if (!modelValue) return null;
+    const foundModel = findGroupModel(config, modelValue)?.model;
+    const modelName = foundModel?.name ?? modelOptionName(modelValue);
+    const scriptId = foundModel?.scriptId || defaultCallScriptId(modelName, foundModel?.capability ?? "video");
+    return getReferenceMediaUnavailableReason({ ...usage, scriptId, model: modelName });
+}
 
 type ConfigStore = {
     config: AiConfig;
@@ -173,8 +271,17 @@ export const useConfigStore = create<ConfigStore>()(persist(
         name: CONFIG_STORE_KEY,
         storage: createJSONStorage(() => { if (typeof localStorage === "undefined") throw new Error("NO_LOCAL_STORAGE"); return localStorage; }),
         version: 3,
-        partialize: (state) => ({ config: { ...state.config, channels: [], models: [] } }),
-        merge: (persisted, current) => ({ ...current, config: { ...defaultConfig, ...(persisted as Pick<ConfigStore, "config"> | undefined)?.config, channels: [], models: [] } }),
+        partialize: (state) => ({ config: pickPersistedConfigPreferences(state.config) }),
+        merge: (persisted, current) => ({
+            ...current,
+            config: {
+                ...defaultConfig,
+                ...pickPersistedConfigPreferences((persisted as { config?: unknown } | undefined)?.config),
+                channelMode: defaultConfig.channelMode,
+                channels: [],
+                models: [],
+            },
+        }),
     },
 ));
 

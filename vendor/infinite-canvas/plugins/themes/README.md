@@ -6,7 +6,7 @@
 
 ## 开发
 
-在仓库根目录执行 `pnpm install`，然后 `pnpm --dir plugins/themes dev`。开发产物自动同步到工作台插件目录，在「设置 → 插件」启用「主题」。修改后使用插件的重新加载操作。
+在仓库根目录执行 `pnpm install`，然后 `pnpm --dir plugins/themes dev` 进行开发构建；当前独立画布暂不提供应用内插件管理与重新加载入口，请通过宿主环境集成启用。
 
 ## 配色来源
 

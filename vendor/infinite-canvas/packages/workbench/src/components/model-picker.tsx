@@ -21,9 +21,10 @@ type ModelPickerProps = {
     fullWidth?: boolean;
     placeholder?: string;
     onMissingConfig?: () => void;
+    getOptionDisabledReason?: (model: string) => string | null;
 };
 
-export function ModelPicker({ id, config, value, onChange, capability, className, fullWidth = false, placeholder, onMissingConfig }: ModelPickerProps) {
+export function ModelPicker({ id, config, value, onChange, capability, className, fullWidth = false, placeholder, onMissingConfig, getOptionDisabledReason }: ModelPickerProps) {
     const pickerId = useId();
     const triggerRef = useRef<HTMLButtonElement>(null);
     const searchInput = useRef<HTMLInputElement>(null);
@@ -66,6 +67,7 @@ export function ModelPicker({ id, config, value, onChange, capability, className
     }, [pickerId]);
 
     const choose = (model: string) => {
+        if (getOptionDisabledReason?.(model)) return;
         onChange(model);
         setOpen(false);
     };
@@ -160,7 +162,9 @@ export function ModelPicker({ id, config, value, onChange, capability, className
                 <div className="relative">
                     <div ref={list} role="listbox" aria-label="模型列表" onScroll={syncScrollGradients} className="thin-scrollbar max-h-[min(18rem,calc(var(--radix-popover-content-available-height)_-_3rem))] overflow-y-auto overscroll-contain p-1">
                         {visibleOptions.map((model, index) => {
-                            const highlighted = index === activeIndex;
+                            const disabledReason = getOptionDisabledReason?.(model) ?? null;
+                            const optionDisabled = Boolean(disabledReason);
+                            const highlighted = !optionDisabled && index === activeIndex;
                             const isSelected = model === current;
                             return (
                                 <motion.button
@@ -168,11 +172,17 @@ export function ModelPicker({ id, config, value, onChange, capability, className
                                     type="button"
                                     role="option"
                                     aria-selected={isSelected}
+                                    aria-disabled={optionDisabled || undefined}
+                                    disabled={optionDisabled}
+                                    title={disabledReason ?? undefined}
                                     initial={{ opacity: 0, y: 4 }}
                                     animate={{ opacity: 1, y: 0 }}
                                     transition={{ duration: 0.16, delay: Math.min(index * 0.014, 0.11), ease: MOTION_EASE }}
-                                    className={cn("relative flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-sm transition-colors duration-150 outline-none", highlighted ? "text-accent-foreground" : "text-popover-foreground")}
-                                    onMouseEnter={() => setActiveIndex(index)}
+                                    className={cn(
+                                        "relative flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-sm transition-colors duration-150 outline-none",
+                                        optionDisabled ? "cursor-not-allowed opacity-45 text-muted-foreground" : highlighted ? "text-accent-foreground" : "text-popover-foreground",
+                                    )}
+                                    onMouseEnter={() => { if (!optionDisabled) setActiveIndex(index); }}
                                     onClick={() => choose(model)}
                                 >
                                     {highlighted ? <motion.span layoutId={`model-picker-active-${pickerId}`} transition={MOTION_TAB_SPRING} aria-hidden="true" className="pointer-events-none absolute inset-0 rounded-lg bg-accent" /> : null}
@@ -180,6 +190,7 @@ export function ModelPicker({ id, config, value, onChange, capability, className
                                     <span className="relative z-10 min-w-0 flex-1">
                                         <span className="block truncate">{modelOptionName(model)}</span>
                                         {modelProviderLabel(config, model) ? <span className="block truncate text-xs text-muted-foreground">{modelProviderLabel(config, model)}</span> : null}
+                                        {disabledReason ? <span className="block truncate text-[11px] text-amber-600 dark:text-amber-400">当前暂不可用（依赖参考素材外链）</span> : null}
                                     </span>
                                     {isSelected ? <motion.span initial={{ scale: 0.6, opacity: 0 }} animate={{ scale: 1, opacity: 1 }} transition={MOTION_POPOVER_SPRING} className="relative z-10 shrink-0"><CheckIcon className="size-4" /></motion.span> : null}
                                 </motion.button>

@@ -10,7 +10,7 @@ import { ModelPicker } from "@workbench/components/model-picker";
 import { VideoSettingsPanel, videoResolutionLabel, videoSecondsLabel, videoSizeLabel } from "@workbench/components/video-settings-panel";
 import { audioFormatLabel, audioSpeedLabel, audioVoiceLabel } from "@workbench/lib/audio-generation";
 import { canvasThemes } from "@workbench/lib/canvas-theme";
-import { selectableModelsByCapability, useConfigStore, type AiConfig } from "@workbench/stores/use-config-store";
+import { getVideoReferenceUnavailableReason, selectableModelsByCapability, useConfigStore, type AiConfig } from "@workbench/stores/use-config-store";
 import { clampVideoSeconds, computeMediaSize, computeVideoSize } from "@workbench/lib/media-size";
 import { useThemeStore } from "@workbench/stores/use-theme-store";
 import type { CreateAgentItem } from "@workbench/services/create/agent-logs";
@@ -105,6 +105,16 @@ export function CreateAgentGenerationCard({ item, config, log, actions, onConfir
     const StatusIcon = status.icon;
     const Icon = meta.icon;
     const disabled = busy || item.status === "running" || item.status === "generating";
+    const activeVideoModel = panelConfig.videoModel || panelConfig.model;
+    const videoReferenceReason = kind === "video"
+        ? getVideoReferenceUnavailableReason(panelConfig, activeVideoModel, { videoMode: panelConfig.videoMode, images: item.references })
+        : null;
+    const videoModeReasons = kind === "video"
+        ? {
+              frames: getVideoReferenceUnavailableReason(panelConfig, activeVideoModel, { videoMode: "frames", images: item.references }),
+              reference: getVideoReferenceUnavailableReason(panelConfig, activeVideoModel, { videoMode: "reference", images: item.references }),
+          }
+        : undefined;
     const update = (key: keyof AiConfig, value: string) => setValues((current) => ({ ...current, [key]: value }));
 
     return (
@@ -133,7 +143,10 @@ export function CreateAgentGenerationCard({ item, config, log, actions, onConfir
                 {compact ? (item.status === "rejected" ? <p className="text-xs text-muted-foreground">已拒绝这张生成卡片，等 Agent 调整后续操作。</p> : null) : <>
                 <div className="flex flex-wrap items-center gap-2">
                     <ModelPicker config={config} value={panelConfig[meta.modelKey]} capability={meta.capability} className="max-w-[220px]"
-                        onChange={(model) => update(meta.modelKey, model)} onMissingConfig={() => openConfigDialog(true, "builtin:preferences")} />
+                        onChange={(model) => update(meta.modelKey, model)} onMissingConfig={() => openConfigDialog(true, "builtin:preferences")}
+                        getOptionDisabledReason={kind === "video"
+                            ? (candidate) => getVideoReferenceUnavailableReason(panelConfig, candidate, { videoMode: panelConfig.videoMode, images: item.references })
+                            : undefined} />
                     <Popover>
                         <PopoverTrigger asChild>
                             <Button type="button" variant="outline" className="h-8 min-w-0 rounded-full px-3 font-normal">
@@ -144,14 +157,14 @@ export function CreateAgentGenerationCard({ item, config, log, actions, onConfir
                         <PopoverContent align="start" side="top" collisionPadding={12} onOpenAutoFocus={(event) => event.preventDefault()}
                             className="thin-scrollbar max-h-[min(560px,var(--radix-popover-content-available-height,70dvh))] w-[min(520px,calc(100vw-24px))] overflow-y-auto overscroll-contain p-4">
                             {kind === "image" ? <ImageSettingsPanel config={panelConfig} onConfigChange={update} theme={theme} showTitle={false} className="w-full space-y-4" />
-                                : kind === "video" ? <VideoSettingsPanel config={panelConfig} onConfigChange={update} theme={theme} showTitle={false} className="w-full space-y-4" />
+                                : kind === "video" ? <VideoSettingsPanel config={panelConfig} onConfigChange={update} theme={theme} showTitle={false} className="w-full space-y-4" disabledModeReasons={videoModeReasons} />
                                     : <AudioSettingsPanel config={panelConfig} onConfigChange={update} theme={theme} showTitle={false} className="w-full space-y-4" />}
                         </PopoverContent>
                     </Popover>
                     <div className="ml-auto flex items-center gap-2">
                         <Button type="button" size="sm" variant="ghost" disabled={disabled} onClick={() => { if (!busy) onReject(); }}>拒绝</Button>
-                        <Button type="button" size="sm" disabled={disabled || !prompt} aria-busy={disabled} onClick={async () => {
-                            if (busy) return;
+                        <Button type="button" size="sm" disabled={disabled || !prompt || Boolean(videoReferenceReason)} title={videoReferenceReason ?? undefined} aria-busy={disabled} onClick={async () => {
+                            if (busy || videoReferenceReason) return;
                             setBusy(true);
                             try { await onConfirm(values); } finally { setBusy(false); }
                         }}>
@@ -160,6 +173,7 @@ export function CreateAgentGenerationCard({ item, config, log, actions, onConfir
                         </Button>
                     </div>
                 </div>
+                {videoReferenceReason ? <p role="status" className="text-xs leading-relaxed text-amber-600 dark:text-amber-400">{videoReferenceReason}</p> : null}
                 </>}
             </div>
         </section>
