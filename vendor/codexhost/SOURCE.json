@@ -43,11 +43,11 @@
       "origin": "upstream-modified"
     },
     "package-lock.json": {
-      "sha256": "9f60550deb10c887b15cfb8eb0d3651cff58822edfdf49066676c8006ff7a7ff",
+      "sha256": "174321f75e6b82926d25e4d80f0014f15500a0df2150e61e9b798ae31cff4242",
       "origin": "upstream-modified"
     },
     "package.json": {
-      "sha256": "91845b83fa116244355d079f340a90d5ea7a97209ef9be5aa6fb1df1ef418550",
+      "sha256": "12b0e940a7d592943e3f8570f371fd1bb34bb7302ee76415cc303c241932c9b9",
       "origin": "upstream-modified"
     },
     "packages/adapters/claude-code/package.json": {
