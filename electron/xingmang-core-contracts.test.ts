@@ -568,7 +568,7 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
       ...Object.keys(backend.orchestration).map((m) => `orchestration.${m}`),
     ].sort()
 
-    expect(UI_BACKEND_METHOD_IDS).toHaveLength(59)
+    expect(UI_BACKEND_METHOD_IDS).toHaveLength(64)
     expect([...UI_BACKEND_METHOD_IDS].sort()).toEqual(runtimeMethodIds)
     expect(Object.keys(UI_BACKEND_CAPABILITY_MATRIX).sort()).toEqual(runtimeMethodIds)
     expect(UI_BACKEND_CAPABILITY_MATRIX['chat.subscribe']?.platforms).toEqual({

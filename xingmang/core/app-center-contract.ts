@@ -2,7 +2,7 @@ import type { UiAccountLease, UiActionHint, UiResult, UiUnsubscribe } from './co
 
 /**
  * 左侧应用中心收录的稳定应用标识清单。
- * 群聊应用在契约、文件名与持久化字段中统一使用 `compare`，Bot 统一使用 `companion`。
+ * 群聊应用在契约、文件名与持久化字段中统一使用 `compare`，Bot 统一使用 `companion`，手机遥控统一使用 `remote`。
  */
 export const APP_CENTER_APP_IDS = [
   'chat',
@@ -11,6 +11,7 @@ export const APP_CENTER_APP_IDS = [
   'compare',
   'mail',
   'companion',
+  'remote',
   'tools',
   'automation',
 ] as const
@@ -18,7 +19,7 @@ export const APP_CENTER_APP_IDS = [
 export type AppCenterAppId = (typeof APP_CENTER_APP_IDS)[number]
 
 /**
- * 面向客户展示的应用名称集中定义于此处，便于更名时单点调整。
+ * 面向客户展示的应用默认名称（显示名会随界面稿迭代调整，逻辑层一律以 `appId` 为准）。
  */
 export const APP_CENTER_DISPLAY_NAMES: Readonly<Record<AppCenterAppId, string>> = {
   chat: '对话',
@@ -27,6 +28,7 @@ export const APP_CENTER_DISPLAY_NAMES: Readonly<Record<AppCenterAppId, string>> 
   compare: 'AI 群聊',
   mail: '邮件汇报',
   companion: 'Bot',
+  remote: '手机遥控',
   tools: '安装配置',
   automation: '自动任务',
 }
@@ -48,9 +50,23 @@ export type AppCenterErrorCode =
   | 'ALERT_NOT_FOUND'
   | 'ACCOUNT_SWITCHED'
 
+export type AppCenterAppAvailabilityStatus = 'available' | 'needs-setup' | 'unsupported-platform'
+
+export interface AppCenterAppAvailability {
+  readonly status: AppCenterAppAvailabilityStatus
+  /** 非 available 时的白话原因，available 时为 null。 */
+  readonly reason: string | null
+}
+
+export interface AppCenterSetMyAppsInput {
+  readonly appIds: readonly AppCenterAppId[]
+}
+
 export interface AppCenterAppDescriptor {
   readonly appId: AppCenterAppId
   readonly displayName: string
+  readonly availability: AppCenterAppAvailability
+  readonly inMyApps: boolean
   readonly backgroundExecutionSurvivesLeave: true
   readonly draftOwnedByRenderer: true
   readonly clearDraftOnAccountSwitch: true
@@ -117,7 +133,8 @@ export interface AppCenterAppResumeSnapshot {
 
 export interface AppCenterOverviewSnapshot {
   readonly sessionRevision: number
-  readonly activeAppId: AppCenterAppId
+  /** 客户停留在历史对话、灵感广场等非具体应用页面时为 null。 */
+  readonly activeAppId: AppCenterAppId | null
   readonly activeOverlay: AppCenterOverlayKind
   readonly canvasYieldedForOverlay: boolean
   readonly apps: readonly AppCenterAppDescriptor[]
@@ -137,7 +154,7 @@ export interface AppCenterViewVisibilityResult {
 
 export interface AppCenterOverlayStateResult {
   readonly overlay: AppCenterOverlayKind
-  readonly activeAppId: AppCenterAppId
+  readonly activeAppId: AppCenterAppId | null
   readonly canvasYieldedForOverlay: boolean
   readonly canvasCapabilitiesChanged: false
   readonly updatedAt: string
@@ -149,12 +166,17 @@ export type AppCenterDomainEvent =
       readonly sessionRevision: number
       readonly appId: AppCenterAppId
       readonly visible: boolean
-      readonly activeAppId: AppCenterAppId
+      readonly activeAppId: AppCenterAppId | null
     }
   | {
       readonly type: 'app-resume-updated'
       readonly sessionRevision: number
       readonly snapshot: AppCenterAppResumeSnapshot
+    }
+  | {
+      readonly type: 'my-apps-changed'
+      readonly sessionRevision: number
+      readonly apps: readonly AppCenterAppDescriptor[]
     }
   | {
       readonly type: 'overlay-state-changed'
@@ -169,10 +191,11 @@ export type AppCenterDomainEvent =
     }
 
 /**
- * 应用中心生命周期与切回取态域接口（7 项）。
+ * 应用中心生命周期与切回取态域接口（8 项）。
  */
 export interface AppCenterDomainService {
   listApps(): Promise<UiResult<readonly AppCenterAppDescriptor[], AppCenterErrorCode>>
+  setMyApps(input: AppCenterSetMyAppsInput): Promise<UiResult<readonly AppCenterAppDescriptor[], AppCenterErrorCode>>
   getAppResumeSnapshot(input: {
     readonly appId: AppCenterAppId
   }): Promise<UiResult<AppCenterAppResumeSnapshot, AppCenterErrorCode>>

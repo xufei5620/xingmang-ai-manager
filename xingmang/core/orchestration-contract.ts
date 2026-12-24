@@ -106,6 +106,8 @@ export type OrchestrationErrorCode =
   | 'CUSTOMER_CONFIRMATION_REQUIRED'
   | 'AUTO_CLOSE_RACE_UNAPPLIED'
   | 'MESSAGE_NOT_FOUND'
+  | 'CANDIDATE_INVALID_OR_EXPIRED'
+  | 'FILE_CONFLICT_NOT_FOUND'
 
 export interface OrchestrationProjectSummary {
   readonly projectId: string
@@ -233,8 +235,6 @@ export type OrchestrationDecisionAction =
   | 'complete-coordinator-self'
   | 'grant-permission'
 
-export type OrchestrationDecisionSource = 'coordinator-tool' | 'customer-card'
-
 /**
  * 宿主按当前等待项构建并强校验的一次性回执，防止普通聊天文字或旧回执误放行写锁。
  */
@@ -242,6 +242,7 @@ export interface OrchestrationHostReceipt {
   readonly receiptId: string
   readonly runId: string
   readonly taskId: string
+  /** 单轮派单编号：每次开工、返工或重开都由主进程换发新值，交回与回执操作必须对齐当前这一轮。 */
   readonly dispatchId: string
   readonly round: number
   readonly coordinatorSessionId: string
@@ -250,16 +251,20 @@ export interface OrchestrationHostReceipt {
   readonly consumed: boolean
 }
 
+/**
+ * 客户在界面上对子任务拍板或退回的入参。
+ * 界面入口固定代表客户本人；主会话仅通过专用编排工具入口驱动，决定人身份由主进程按调用入口确定，调用方不得自填。
+ */
 export interface OrchestrationHandleSubtaskDecisionInput {
   readonly receiptId: string
   readonly runId: string
   readonly taskId: string
+  /** 当前轮生效的单轮派单编号，对不上本轮一律拒收。 */
   readonly dispatchId: string
   readonly round: number
   readonly coordinatorSessionId: string
   readonly questionId?: string
   readonly action: OrchestrationDecisionAction
-  readonly decisionSource: OrchestrationDecisionSource
   readonly reason?: string
   readonly replyText?: string
   readonly extraFilesReason?: string
@@ -294,8 +299,36 @@ export interface OrchestrationWorkerPendingQuestion {
   readonly createdAt: string
 }
 
+export type OrchestrationWaitKind =
+  | 'permission-approval'
+  | 'question'
+  | 'fresh-reopen'
+  | 'external-edit'
+  | 'strict-scope-violation'
+  | 'file-collision'
+  | 'rework-limit'
+  | 'unconfirmed-report'
+  | 'coordinator-review'
+  | 'dependency-or-lock'
+  | 'stopping-unconfirmed'
+  | 'preflight-changed'
+
+export type OrchestrationWaitActor = 'customer' | 'coordinator' | 'system'
+
+/** 子任务当前挂起的单项等待条件；全部等待项解除后才能继续往下走。 */
+export interface OrchestrationWorkerWait {
+  readonly waitId: string
+  readonly kind: OrchestrationWaitKind
+  readonly waitingFor: OrchestrationWaitActor
+  readonly label: string
+  readonly receiptId: string | null
+  readonly relatedFile?: string
+  readonly createdAt: string
+}
+
 export interface OrchestrationWorkerNode {
   readonly taskId: string
+  /** 当前生效的单轮派单编号：每次开工、返工、重开均会换发新值，交回时必须携带并对齐当前轮。 */
   readonly dispatchId: string
   readonly title: string
   readonly ownerRole: OrchestrationTaskOwnerRole
@@ -337,6 +370,8 @@ export interface OrchestrationWorkerNode {
     readonly effectsApplied: false
     readonly customerMessage: string
   } | null
+  /** 当前同时挂起的全部等待条件；任一项未解除前均不可恢复推进。 */
+  readonly waits: readonly OrchestrationWorkerWait[]
   readonly extraUnlistedFiles: readonly string[]
 }
 
@@ -359,6 +394,8 @@ export interface OrchestrationRunSummary {
 }
 
 export interface OrchestrationRunDetail extends OrchestrationRunSummary {
+  /** 主会话通过专用工具提交后等待客户确认的任务清单；无需确认或已处理时为 null。 */
+  readonly pendingPlan: OrchestrationSubmitTaskPlanResult | null
   readonly workers: readonly OrchestrationWorkerNode[]
   readonly pendingReceipts: readonly OrchestrationHostReceipt[]
   readonly fileChanges: readonly OrchestrationFileChangeRecord[]
@@ -368,6 +405,66 @@ export interface OrchestrationRunDetail extends OrchestrationRunSummary {
   readonly coordinatorSelfNeedsCustomerPrompt: boolean
   readonly allWorkersConfirmedStopped: boolean
   readonly splitLayout: OrchestrationSplitLayoutResult
+}
+
+export interface OrchestrationSetProjectCollapsedInput {
+  readonly projectId: string
+  readonly collapsed: boolean
+}
+
+export interface OrchestrationListRunsInput {
+  readonly projectId: string
+  readonly cursor?: string
+  readonly limit?: number
+}
+
+export interface OrchestrationRunListPage {
+  readonly projectId: string
+  readonly items: readonly OrchestrationRunSummary[]
+  readonly nextCursor: string | null
+  readonly hasMore: boolean
+}
+
+export type OrchestrationFileConflictChoice = 'keep-previous' | 'use-incoming'
+
+export interface OrchestrationGetFileConflictVersionsInput {
+  readonly runId: string
+  readonly fileId: string
+}
+
+export interface OrchestrationFileVersionView {
+  readonly available: boolean
+  readonly content: string | null
+  readonly sourceLabel: string
+  readonly unavailableNotice: string | null
+}
+
+export interface OrchestrationFileConflictVersions {
+  readonly runId: string
+  readonly fileId: string
+  readonly relativeFile: string
+  readonly conflictTaskId: string | null
+  readonly previousVersionStatus: OrchestrationFileChangeRecord['previousVersionStatus']
+  readonly previousVersion: OrchestrationFileVersionView
+  readonly incomingVersion: OrchestrationFileVersionView
+  readonly resolvedChoice: OrchestrationFileConflictChoice | null
+  readonly updatedAt: string
+}
+
+export interface OrchestrationResolveFileConflictInput {
+  readonly runId: string
+  readonly fileId: string
+  readonly choice: OrchestrationFileConflictChoice
+}
+
+export interface OrchestrationResolveFileConflictResult {
+  readonly runId: string
+  readonly fileId: string
+  readonly relativeFile: string
+  readonly choice: OrchestrationFileConflictChoice
+  readonly applied: true
+  readonly customerNotice: string
+  readonly run: OrchestrationRunDetail
 }
 
 export interface OrchestrationProgressSnapshot {
@@ -386,6 +483,7 @@ export interface OrchestrationHandleSubtaskDecisionResult {
   readonly accepted: true
   readonly runId: string
   readonly taskId: string
+  /** 本轮（或在 `rework` 时新签发的下一轮）派单编号。 */
   readonly dispatchId: string
   readonly action: OrchestrationDecisionAction
   readonly decidedByLabel: string
@@ -470,6 +568,7 @@ export interface OrchestrationStopResult {
 export interface OrchestrationConfirmFreshReopenInput {
   readonly runId: string
   readonly taskId: string
+  /** 当前等待重开确认所绑定的单轮派单编号，对不上本轮一律拒收。 */
   readonly dispatchId: string
   readonly confirmed: boolean
 }
@@ -477,6 +576,7 @@ export interface OrchestrationConfirmFreshReopenInput {
 export interface OrchestrationConfirmFreshReopenResult {
   readonly runId: string
   readonly taskId: string
+  /** 确认重开或退回后新签发的单轮派单编号。 */
   readonly dispatchId: string
   readonly startedNewSession: boolean
   readonly preservedOriginalHistory: true
@@ -525,17 +625,13 @@ export type OrchestrationInterruptionKind =
   | 'no-available-account'
   | 'unknown-error'
 
-export interface OrchestrationClassifyInterruptionInput {
-  readonly runId?: string
-  readonly taskId?: string
-  readonly conversationId?: string
-  readonly category: OrchestrationInterruptionKind
-  readonly detailSummary: string
-  readonly currentProviderId: string
-  readonly currentBillingSourceKind: OrchestrationBillingSourceKind
+export interface OrchestrationGetContinueOptionsInput {
+  readonly sessionHandle: string
 }
 
 export interface OrchestrationSwitchCandidate {
+  /** 主进程针对本次会话当前状态签发的一次性候选标识；过期或已使用即失效报错。 */
+  readonly candidateId: string
   readonly providerId: string
   readonly displayName: string
   readonly channel: OrchestrationSessionChannel
@@ -543,12 +639,14 @@ export interface OrchestrationSwitchCandidate {
   readonly sourceChangedNotice: string | null
 }
 
-export interface OrchestrationInterruptionGuidance {
-  readonly kind: OrchestrationInterruptionKind
+export interface OrchestrationContinueOptionsResult {
+  readonly sessionHandle: string
+  /** 当前中断原因；会话未中断时为 null。 */
+  readonly interruptionKind: OrchestrationInterruptionKind | null
   readonly providerId: string
-  readonly customerMessage: string
-  readonly lastStepState: 'confirmed' | 'unconfirmed-no-auto-retry'
-  readonly lastStepNotice: string
+  readonly customerMessage: string | null
+  readonly lastStepState: 'confirmed' | 'unconfirmed-no-auto-retry' | null
+  readonly lastStepNotice: string | null
   readonly allowRetry: boolean
   readonly allowTopup: boolean
   readonly allowSwitchProvider: boolean
@@ -556,19 +654,11 @@ export interface OrchestrationInterruptionGuidance {
   readonly autoSwitched: false
 }
 
+/** 换 AI 接着做时，界面只提交会话标识、主进程签发的一次性候选标识及请求的权限档位；其余事实全由主进程掌握。 */
 export interface OrchestrationProviderSwitchInput {
-  readonly projectId: string
-  readonly sourceSessionHandle: string
-  readonly runId?: string
-  readonly taskId?: string
-  readonly fromProviderId: string
-  readonly toProviderId: string
-  readonly toBillingSourceKind: OrchestrationBillingSourceKind
+  readonly sessionHandle: string
+  readonly candidateId: string
   readonly requestedPermissionMode: ChatPermissionMode
-  readonly confirmedByCustomer: boolean
-  readonly hadHistoricalImages?: boolean
-  readonly transcriptTotalChars?: number
-  readonly terminalHasTranscript?: boolean
 }
 
 export interface OrchestrationProviderSwitchResult {
@@ -634,12 +724,17 @@ export type OrchestrationDomainEvent =
     }
 
 /**
- * 项目列表、主会话派活、传话、分屏与换 AI 续接域接口（16 项）。
+ * 项目列表、主会话派活、传话、冲突双版决断、分屏与换 AI 续接域接口（20 项）。
+ * 单轮派单契约：每次开工、返工或重开均换发新的 `dispatchId`，交回及回执操作必须携带并对齐当前这一轮，否则一律拒收。
  */
 export interface OrchestrationDomainService {
   listProjects(input?: {
     readonly includeCollapsed?: boolean
   }): Promise<UiResult<readonly OrchestrationProjectSummary[], OrchestrationErrorCode>>
+  setProjectCollapsed(
+    input: OrchestrationSetProjectCollapsedInput,
+  ): Promise<UiResult<OrchestrationProjectSummary, OrchestrationErrorCode>>
+  listRuns(input: OrchestrationListRunsInput): Promise<UiResult<OrchestrationRunListPage, OrchestrationErrorCode>>
   getRunDetail(input: {
     readonly runId: string
   }): Promise<UiResult<OrchestrationRunDetail, OrchestrationErrorCode>>
@@ -652,9 +747,16 @@ export interface OrchestrationDomainService {
   queryProgress(input: {
     readonly runId: string
   }): Promise<UiResult<OrchestrationProgressSnapshot, OrchestrationErrorCode>>
+  /** 界面端客户决策入口（固定代表客户本人，决定人身份由主进程按调用入口确定）。 */
   handleSubtaskDecision(
     input: OrchestrationHandleSubtaskDecisionInput,
   ): Promise<UiResult<OrchestrationHandleSubtaskDecisionResult, OrchestrationErrorCode>>
+  getFileConflictVersions(
+    input: OrchestrationGetFileConflictVersionsInput,
+  ): Promise<UiResult<OrchestrationFileConflictVersions, OrchestrationErrorCode>>
+  resolveFileConflict(
+    input: OrchestrationResolveFileConflictInput,
+  ): Promise<UiResult<OrchestrationResolveFileConflictResult, OrchestrationErrorCode>>
   sendMessageToSession(
     input: OrchestrationSendMessageInput,
   ): Promise<UiResult<OrchestrationMessageRecord, OrchestrationErrorCode>>
@@ -681,9 +783,9 @@ export interface OrchestrationDomainService {
   computeSplitLayout(
     input: OrchestrationComputeSplitLayoutInput,
   ): Promise<UiResult<OrchestrationSplitLayoutResult, OrchestrationErrorCode>>
-  classifyInterruption(
-    input: OrchestrationClassifyInterruptionInput,
-  ): Promise<UiResult<OrchestrationInterruptionGuidance, OrchestrationErrorCode>>
+  getContinueOptions(
+    input: OrchestrationGetContinueOptionsInput,
+  ): Promise<UiResult<OrchestrationContinueOptionsResult, OrchestrationErrorCode>>
   switchProviderContinue(
     input: OrchestrationProviderSwitchInput,
   ): Promise<UiResult<OrchestrationProviderSwitchResult, OrchestrationErrorCode>>

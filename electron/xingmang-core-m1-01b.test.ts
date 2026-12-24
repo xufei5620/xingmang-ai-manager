@@ -382,7 +382,7 @@ describe('xingmang/core M1-01 PR2 appCenter & orchestration contracts', () => {
     expect(selfReceipt).not.toBeNull()
 
     // 3. 主会话绝不能代批权限
-    const forbidGrant = await backend.orchestration.handleSubtaskDecision({
+    const forbidGrant = await backend.mockOrchestration.simulateCoordinatorDecision({
       receiptId: selfReceipt.receiptId,
       runId,
       taskId: 'self-1',
@@ -390,12 +390,11 @@ describe('xingmang/core M1-01 PR2 appCenter & orchestration contracts', () => {
       round: selfReceipt.round,
       coordinatorSessionId: coordSessionId,
       action: 'grant-permission',
-      decisionSource: 'coordinator-tool',
     })
     expect(!forbidGrant.ok && forbidGrant.error.code).toBe('COORDINATOR_APPROVAL_FORBIDDEN')
 
     // 4. 错回执编号被拒；正在跑写入时被拒 COORDINATOR_SELF_ROW_BUSY；未写多改文件理由被拒 EXTRA_FILES_REASON_REQUIRED
-    const badReceipt = await backend.orchestration.handleSubtaskDecision({
+    const badReceipt = await backend.mockOrchestration.simulateCoordinatorDecision({
       receiptId: 'wrong-rcpt',
       runId,
       taskId: 'self-1',
@@ -403,13 +402,12 @@ describe('xingmang/core M1-01 PR2 appCenter & orchestration contracts', () => {
       round: selfReceipt.round,
       coordinatorSessionId: coordSessionId,
       action: 'complete-coordinator-self',
-      decisionSource: 'coordinator-tool',
       extraFilesReason: '补理由',
     })
     expect(!badReceipt.ok && badReceipt.error.code).toBe('RECEIPT_INVALID_OR_EXPIRED')
 
     backend.mockOrchestration.setCoordinatorSelfBusy(runId, true)
-    const busyReject = await backend.orchestration.handleSubtaskDecision({
+    const busyReject = await backend.mockOrchestration.simulateCoordinatorDecision({
       receiptId: selfReceipt.receiptId,
       runId,
       taskId: 'self-1',
@@ -417,13 +415,12 @@ describe('xingmang/core M1-01 PR2 appCenter & orchestration contracts', () => {
       round: selfReceipt.round,
       coordinatorSessionId: coordSessionId,
       action: 'complete-coordinator-self',
-      decisionSource: 'coordinator-tool',
       extraFilesReason: '补理由',
     })
     expect(!busyReject.ok && busyReject.error.code).toBe('COORDINATOR_SELF_ROW_BUSY')
     backend.mockOrchestration.setCoordinatorSelfBusy(runId, false)
 
-    const missingReasonReject = await backend.orchestration.handleSubtaskDecision({
+    const missingReasonReject = await backend.mockOrchestration.simulateCoordinatorDecision({
       receiptId: selfReceipt.receiptId,
       runId,
       taskId: 'self-1',
@@ -431,12 +428,11 @@ describe('xingmang/core M1-01 PR2 appCenter & orchestration contracts', () => {
       round: selfReceipt.round,
       coordinatorSessionId: coordSessionId,
       action: 'complete-coordinator-self',
-      decisionSource: 'coordinator-tool',
     })
     expect(!missingReasonReject.ok && missingReasonReject.error.code).toBe('EXTRA_FILES_REASON_REQUIRED')
 
     // 5. 条件齐全后签发有效回执：释放写锁并由宿主启动下游 t2；旧回执立刻失效不能重放
-    const selfPass = await backend.orchestration.handleSubtaskDecision({
+    const selfPass = await backend.mockOrchestration.simulateCoordinatorDecision({
       receiptId: selfReceipt.receiptId,
       runId,
       taskId: 'self-1',
@@ -444,7 +440,6 @@ describe('xingmang/core M1-01 PR2 appCenter & orchestration contracts', () => {
       round: selfReceipt.round,
       coordinatorSessionId: coordSessionId,
       action: 'complete-coordinator-self',
-      decisionSource: 'coordinator-tool',
       reason: '公共接口已就绪',
       extraFilesReason: '同步补了同域类型声明',
     })
@@ -453,7 +448,7 @@ describe('xingmang/core M1-01 PR2 appCenter & orchestration contracts', () => {
       expect(selfPass.data.writeLockReleased).toBe(true)
       expect(selfPass.data.startedNextTaskIds).toContain('t2')
     }
-    const replaySelf = await backend.orchestration.handleSubtaskDecision({
+    const replaySelf = await backend.mockOrchestration.simulateCoordinatorDecision({
       receiptId: selfReceipt.receiptId,
       runId,
       taskId: 'self-1',
@@ -461,7 +456,6 @@ describe('xingmang/core M1-01 PR2 appCenter & orchestration contracts', () => {
       round: selfReceipt.round,
       coordinatorSessionId: coordSessionId,
       action: 'complete-coordinator-self',
-      decisionSource: 'coordinator-tool',
       extraFilesReason: '重复提交',
     })
     expect(!replaySelf.ok && replaySelf.error.code).toBe('RECEIPT_INVALID_OR_EXPIRED')
@@ -510,7 +504,7 @@ describe('xingmang/core M1-01 PR2 appCenter & orchestration contracts', () => {
     expect(ORCHESTRATION_MAX_AUTO_REWORK_ROUNDS).toBe(2)
     for (let round = 1; round <= 2; round += 1) {
       const r = backend.mockOrchestration.simulateWorkerSubmitResult(runId, 't2', `t2 提交 ${round}`)!
-      const rw = await backend.orchestration.handleSubtaskDecision({
+      const rw = await backend.mockOrchestration.simulateCoordinatorDecision({
         receiptId: r.receiptId,
         runId,
         taskId: 't2',
@@ -518,13 +512,12 @@ describe('xingmang/core M1-01 PR2 appCenter & orchestration contracts', () => {
         round: r.round,
         coordinatorSessionId: coordSessionId,
         action: 'rework',
-        decisionSource: 'coordinator-tool',
         reason: `第 ${round} 次修改要求`,
       })
       expect(rw.ok && rw.data.reworkCount).toBe(round)
     }
     const r3 = backend.mockOrchestration.simulateWorkerSubmitResult(runId, 't2', 't2 第 3 次提交')!
-    const limitErr = await backend.orchestration.handleSubtaskDecision({
+    const limitErr = await backend.mockOrchestration.simulateCoordinatorDecision({
       receiptId: r3.receiptId,
       runId,
       taskId: 't2',
@@ -532,7 +525,6 @@ describe('xingmang/core M1-01 PR2 appCenter & orchestration contracts', () => {
       round: r3.round,
       coordinatorSessionId: coordSessionId,
       action: 'rework',
-      decisionSource: 'coordinator-tool',
       reason: '尝试第 3 次退回',
     })
     expect(!limitErr.ok && limitErr.error.code).toBe('REWORK_LIMIT_REACHED')
@@ -706,56 +698,64 @@ describe('xingmang/core M1-01 PR2 appCenter & orchestration contracts', () => {
     }
 
     // 2. 本机断网禁用换一家；星芒零余额仅列不扣星芒余额候选
-    const offline = await backend.orchestration.classifyInterruption({
+    const coordHandle = gitProj.sessions[0]!.dispatchTargetHandle
+    const codexHandle = gitProj.sessions[1]!.dispatchTargetHandle
+    const claudeTermHandle = gitProj.sessions[2]!.dispatchTargetHandle
+
+    backend.mockOrchestration.setSessionInterruptionState(codexHandle, {
       category: 'local-network-offline',
       detailSummary: 'net down',
-      currentProviderId: 'codex',
-      currentBillingSourceKind: 'xingmang-account',
     })
+    const offline = await backend.orchestration.getContinueOptions({ sessionHandle: codexHandle })
     expect(offline.ok).toBe(true)
     if (offline.ok) {
+      expect(offline.data.interruptionKind).toBe('local-network-offline')
       expect(offline.data.allowSwitchProvider).toBe(false)
       expect(offline.data.allowTopup).toBe(false)
       expect(offline.data.autoSwitched).toBe(false)
     }
 
-    const lowBalance = await backend.orchestration.classifyInterruption({
+    backend.mockOrchestration.setSessionInterruptionState(codexHandle, {
       category: 'insufficient-balance',
       detailSummary: '余额不足',
-      currentProviderId: 'codex',
-      currentBillingSourceKind: 'xingmang-account',
     })
+    const lowBalance = await backend.orchestration.getContinueOptions({ sessionHandle: codexHandle })
     expect(lowBalance.ok).toBe(true)
     if (lowBalance.ok) {
+      expect(lowBalance.data.interruptionKind).toBe('insufficient-balance')
       expect(lowBalance.data.allowTopup).toBe(true)
       expect(lowBalance.data.switchCandidates.every((c) => !c.billingSource.deductsXingmangBalance)).toBe(true)
     }
 
-    // 切回有余额后验证客户确认换 AI 接着做与权限收紧
+    // 切回有余额后验证凭一次性 candidateId 换 AI 接着做与权限收紧、终端无 transcript 只传回卷文本
     backend.setScenario('ready')
 
-    // 3. M1-11 必须由客户确认，且权限只收不放、终端无 transcript 只传回卷文本
-    const needConfirm = await backend.orchestration.switchProviderContinue({
-      projectId: gitProj.projectId,
-      sourceSessionHandle: gitProj.sessions[0]!.dispatchTargetHandle,
-      fromProviderId: 'claude',
-      toProviderId: 'codex',
-      toBillingSourceKind: 'xingmang-account',
-      requestedPermissionMode: 'accept-edits',
-      confirmedByCustomer: false,
-    })
-    expect(!needConfirm.ok && needConfirm.error.code).toBe('CUSTOMER_CONFIRMATION_REQUIRED')
-
-    const switchedChat = await backend.orchestration.switchProviderContinue({
-      projectId: gitProj.projectId,
-      sourceSessionHandle: gitProj.sessions[0]!.dispatchTargetHandle,
-      fromProviderId: 'claude',
-      toProviderId: 'codex',
-      toBillingSourceKind: 'xingmang-account',
-      requestedPermissionMode: 'accept-edits',
-      confirmedByCustomer: true,
+    // 3. M1-11 必须凭主进程签发的一次性 candidateId 切换，且权限只收不放、终端无 transcript 只传回卷文本
+    backend.mockOrchestration.setSessionInterruptionState(coordHandle, {
+      category: 'service-busy',
       hadHistoricalImages: true,
       transcriptTotalChars: 42_000,
+    })
+    const coordOpts = await backend.orchestration.getContinueOptions({ sessionHandle: coordHandle })
+    expect(coordOpts.ok).toBe(true)
+    const codexChatCand = coordOpts.ok
+      ? coordOpts.data.switchCandidates.find(
+          (c) => c.providerId === 'codex' && c.billingSource.kind === 'xingmang-account',
+        )
+      : undefined
+    expect(codexChatCand).toBeDefined()
+
+    const badCand = await backend.orchestration.switchProviderContinue({
+      sessionHandle: coordHandle,
+      candidateId: 'cand-non-existent',
+      requestedPermissionMode: 'accept-edits',
+    })
+    expect(!badCand.ok && badCand.error.code).toBe('CANDIDATE_INVALID_OR_EXPIRED')
+
+    const switchedChat = await backend.orchestration.switchProviderContinue({
+      sessionHandle: coordHandle,
+      candidateId: codexChatCand!.candidateId,
+      requestedPermissionMode: 'accept-edits',
     })
     expect(switchedChat.ok).toBe(true)
     if (switchedChat.ok) {
@@ -766,15 +766,23 @@ describe('xingmang/core M1-01 PR2 appCenter & orchestration contracts', () => {
       expect(switchedChat.data.droppedItems.some((d) => d.includes('图片'))).toBe(true)
     }
 
-    const switchedTerm = await backend.orchestration.switchProviderContinue({
-      projectId: gitProj.projectId,
-      sourceSessionHandle: gitProj.sessions[2]!.dispatchTargetHandle,
-      fromProviderId: 'claude',
-      toProviderId: 'codex',
-      toBillingSourceKind: 'official-account',
-      requestedPermissionMode: 'ask',
-      confirmedByCustomer: true,
+    backend.mockOrchestration.setSessionInterruptionState(claudeTermHandle, {
+      category: 'service-busy',
       terminalHasTranscript: false,
+    })
+    const termOpts = await backend.orchestration.getContinueOptions({ sessionHandle: claudeTermHandle })
+    expect(termOpts.ok).toBe(true)
+    const codexOfficialCand = termOpts.ok
+      ? termOpts.data.switchCandidates.find(
+          (c) => c.providerId === 'codex' && c.billingSource.kind === 'official-account',
+        )
+      : undefined
+    expect(codexOfficialCand).toBeDefined()
+
+    const switchedTerm = await backend.orchestration.switchProviderContinue({
+      sessionHandle: claudeTermHandle,
+      candidateId: codexOfficialCand!.candidateId,
+      requestedPermissionMode: 'ask',
     })
     expect(switchedTerm.ok).toBe(true)
     if (switchedTerm.ok) {
@@ -1066,7 +1074,7 @@ describe('xingmang/core M1-01 PR2 appCenter & orchestration contracts', () => {
       reportId: 'r1-dup-b',
     })
     expect(lateDupInSameRound).toBeNull()
-    const rework1 = await backend.orchestration.handleSubtaskDecision({
+    const rework1 = await backend.mockOrchestration.simulateCoordinatorDecision({
       receiptId: r1Report.receiptId,
       runId,
       taskId: 'w1',
@@ -1074,12 +1082,11 @@ describe('xingmang/core M1-01 PR2 appCenter & orchestration contracts', () => {
       round: 1,
       coordinatorSessionId: coordId,
       action: 'rework',
-      decisionSource: 'coordinator-tool',
       reason: '第 1 轮需要修改',
     })
     expect(rework1.ok).toBe(true)
 
-    const replayOldQ = await backend.orchestration.handleSubtaskDecision({
+    const replayOldQ = await backend.mockOrchestration.simulateCoordinatorDecision({
       receiptId: staleQReceipt.receiptId,
       runId,
       taskId: 'w1',
@@ -1088,12 +1095,11 @@ describe('xingmang/core M1-01 PR2 appCenter & orchestration contracts', () => {
       coordinatorSessionId: coordId,
       questionId: staleQReceipt.questionId,
       action: 'reply-question',
-      decisionSource: 'coordinator-tool',
       replyText: '过时答复',
     })
     expect(!replayOldQ.ok && replayOldQ.error.code).toBe('RECEIPT_INVALID_OR_EXPIRED')
 
-    const replayOldApprove = await backend.orchestration.handleSubtaskDecision({
+    const replayOldApprove = await backend.mockOrchestration.simulateCoordinatorDecision({
       receiptId: r1Report.receiptId,
       runId,
       taskId: 'w1',
@@ -1101,7 +1107,6 @@ describe('xingmang/core M1-01 PR2 appCenter & orchestration contracts', () => {
       round: 1,
       coordinatorSessionId: coordId,
       action: 'approve',
-      decisionSource: 'coordinator-tool',
     })
     expect(!replayOldApprove.ok && replayOldApprove.error.code).toBe('RECEIPT_INVALID_OR_EXPIRED')
 
@@ -1110,7 +1115,7 @@ describe('xingmang/core M1-01 PR2 appCenter & orchestration contracts', () => {
     const w1R2Report = backend.mockOrchestration.simulateWorkerSubmitResult(runId, 'w1', 'w1 第二轮待验收')!
     backend.mockOrchestration.simulatePendingFreshReopen(runId, 'w1', 'started-fresh')
     // w1 正等重开时，之前 w1 第 2 轮待验收回执已失效
-    const approveWhileReopen = await backend.orchestration.handleSubtaskDecision({
+    const approveWhileReopen = await backend.mockOrchestration.simulateCoordinatorDecision({
       receiptId: w1R2Report.receiptId,
       runId,
       taskId: 'w1',
@@ -1118,7 +1123,6 @@ describe('xingmang/core M1-01 PR2 appCenter & orchestration contracts', () => {
       round: w1R2Report.round,
       coordinatorSessionId: coordId,
       action: 'approve',
-      decisionSource: 'coordinator-tool',
     })
     expect(!approveWhileReopen.ok && approveWhileReopen.error.code).toBe('RECEIPT_INVALID_OR_EXPIRED')
 
@@ -1126,7 +1130,7 @@ describe('xingmang/core M1-01 PR2 appCenter & orchestration contracts', () => {
     backend.mockOrchestration.simulateWorkerStoppingUnconfirmed(runId, 'w3')
     const stopWhileW3Unconfirmed = await backend.orchestration.stopRunOrWorker({ runId, includeActiveWorkers: true })
     expect(stopWhileW3Unconfirmed.ok && stopWhileW3Unconfirmed.data.allWorkersConfirmedStopped).toBe(false)
-    const w3ApproveAfterUnconfirmed = await backend.orchestration.handleSubtaskDecision({
+    const w3ApproveAfterUnconfirmed = await backend.mockOrchestration.simulateCoordinatorDecision({
       receiptId: w3Report.receiptId,
       runId,
       taskId: 'w3',
@@ -1134,7 +1138,6 @@ describe('xingmang/core M1-01 PR2 appCenter & orchestration contracts', () => {
       round: w3Report.round,
       coordinatorSessionId: coordId,
       action: 'approve',
-      decisionSource: 'coordinator-tool',
     })
     expect(!w3ApproveAfterUnconfirmed.ok && w3ApproveAfterUnconfirmed.error.code).toBe('RECEIPT_INVALID_OR_EXPIRED')
 
@@ -1210,7 +1213,7 @@ describe('xingmang/core M1-01 PR2 appCenter & orchestration contracts', () => {
     )!
     expect(permReceipt.expectedActions).toEqual(['grant-permission'])
 
-    const bypassByReply = await backend.orchestration.handleSubtaskDecision({
+    const bypassByReply = await backend.mockOrchestration.simulateCoordinatorDecision({
       receiptId: permReceipt.receiptId,
       runId,
       taskId: 'perm-1',
@@ -1219,12 +1222,11 @@ describe('xingmang/core M1-01 PR2 appCenter & orchestration contracts', () => {
       coordinatorSessionId: coordId,
       questionId: permReceipt.questionId,
       action: 'reply-question',
-      decisionSource: 'coordinator-tool',
       replyText: '主会话尝试用普通答复跳过审批',
     })
     expect(!bypassByReply.ok && (bypassByReply.error.code === 'COORDINATOR_APPROVAL_FORBIDDEN' || bypassByReply.error.code === 'RECEIPT_INVALID_OR_EXPIRED')).toBe(true)
 
-    const coordGrant = await backend.orchestration.handleSubtaskDecision({
+    const coordGrant = await backend.mockOrchestration.simulateCoordinatorDecision({
       receiptId: permReceipt.receiptId,
       runId,
       taskId: 'perm-1',
@@ -1233,7 +1235,6 @@ describe('xingmang/core M1-01 PR2 appCenter & orchestration contracts', () => {
       coordinatorSessionId: coordId,
       questionId: permReceipt.questionId,
       action: 'grant-permission',
-      decisionSource: 'coordinator-tool',
     })
     expect(!coordGrant.ok && coordGrant.error.code).toBe('COORDINATOR_APPROVAL_FORBIDDEN')
 
@@ -1246,7 +1247,6 @@ describe('xingmang/core M1-01 PR2 appCenter & orchestration contracts', () => {
       coordinatorSessionId: coordId,
       questionId: permReceipt.questionId,
       action: 'grant-permission',
-      decisionSource: 'customer-card',
     })
     expect(customerGrant.ok).toBe(true)
     if (customerGrant.ok) {
@@ -1262,7 +1262,7 @@ describe('xingmang/core M1-01 PR2 appCenter & orchestration contracts', () => {
       relativeFile: 'src/unlisted-other.ts',
       attribution: 'task-record',
     })
-    const staleApproveStrict = await backend.orchestration.handleSubtaskDecision({
+    const staleApproveStrict = await backend.mockOrchestration.simulateCoordinatorDecision({
       receiptId: strictApproveRcpt.receiptId,
       runId,
       taskId: 'strict-1',
@@ -1270,14 +1270,13 @@ describe('xingmang/core M1-01 PR2 appCenter & orchestration contracts', () => {
       round: strictApproveRcpt.round,
       coordinatorSessionId: coordId,
       action: 'approve',
-      decisionSource: 'coordinator-tool',
     })
     expect(!staleApproveStrict.ok && staleApproveStrict.error.code).toBe('RECEIPT_INVALID_OR_EXPIRED')
 
     // 3. 退回达 2 次上限触发 REWORK_LIMIT_REACHED 后，同张回执也不能再改调 approve 放行
     for (let i = 1; i <= 2; i += 1) {
       const rep = backend.mockOrchestration.simulateWorkerSubmitResult(runId, 'rw-limit-1', `提交 ${i}`)!
-      await backend.orchestration.handleSubtaskDecision({
+      await backend.mockOrchestration.simulateCoordinatorDecision({
         receiptId: rep.receiptId,
         runId,
         taskId: 'rw-limit-1',
@@ -1285,12 +1284,11 @@ describe('xingmang/core M1-01 PR2 appCenter & orchestration contracts', () => {
         round: rep.round,
         coordinatorSessionId: coordId,
         action: 'rework',
-        decisionSource: 'coordinator-tool',
         reason: `退回 ${i}`,
       })
     }
     const r3 = backend.mockOrchestration.simulateWorkerSubmitResult(runId, 'rw-limit-1', '第 3 次提交')!
-    const rwLimit = await backend.orchestration.handleSubtaskDecision({
+    const rwLimit = await backend.mockOrchestration.simulateCoordinatorDecision({
       receiptId: r3.receiptId,
       runId,
       taskId: 'rw-limit-1',
@@ -1298,11 +1296,10 @@ describe('xingmang/core M1-01 PR2 appCenter & orchestration contracts', () => {
       round: r3.round,
       coordinatorSessionId: coordId,
       action: 'rework',
-      decisionSource: 'coordinator-tool',
       reason: '第 3 次退回',
     })
     expect(!rwLimit.ok && rwLimit.error.code).toBe('REWORK_LIMIT_REACHED')
-    const approveAfterLimit = await backend.orchestration.handleSubtaskDecision({
+    const approveAfterLimit = await backend.mockOrchestration.simulateCoordinatorDecision({
       receiptId: r3.receiptId,
       runId,
       taskId: 'rw-limit-1',
@@ -1310,7 +1307,6 @@ describe('xingmang/core M1-01 PR2 appCenter & orchestration contracts', () => {
       round: r3.round,
       coordinatorSessionId: coordId,
       action: 'approve',
-      decisionSource: 'coordinator-tool',
     })
     expect(!approveAfterLimit.ok && approveAfterLimit.error.code).toBe('RECEIPT_INVALID_OR_EXPIRED')
   })
@@ -1495,7 +1491,7 @@ describe('xingmang/core M1-01 PR2 appCenter & orchestration contracts', () => {
     if (!queueRun.ok) return
     backend.mockOrchestration.setPreflightContextChanged(queueRun.data.runId, true)
     const qAReport = backend.mockOrchestration.simulateWorkerSubmitResult(queueRun.data.runId, 'qA', 'A 已完成')!
-    const approveA = await backend.orchestration.handleSubtaskDecision({
+    const approveA = await backend.mockOrchestration.simulateCoordinatorDecision({
       receiptId: qAReport.receiptId,
       runId: queueRun.data.runId,
       taskId: 'qA',
@@ -1503,7 +1499,6 @@ describe('xingmang/core M1-01 PR2 appCenter & orchestration contracts', () => {
       round: qAReport.round,
       coordinatorSessionId: coordId,
       action: 'approve',
-      decisionSource: 'coordinator-tool',
     })
     expect(approveA.ok).toBe(true)
     if (approveA.ok) {
@@ -1649,16 +1644,22 @@ describe('xingmang/core M1-01 PR2 appCenter & orchestration contracts', () => {
     if (!projRes.ok) return
     const gitProj = projRes.data.find((p) => p.kind === 'git')!
     const coordHandle = gitProj.sessions[0]!.dispatchTargetHandle
+    const codexHandle = gitProj.sessions[1]!.dispatchTargetHandle
+    const claudeTermHandle = gitProj.sessions[2]!.dispatchTargetHandle
 
     // 1. 原会话权限上限为 ask：请求 full-access 切换 Codex 仍必须收紧到 ask
+    backend.mockOrchestration.setSessionInterruptionState(coordHandle, { category: 'service-busy' })
+    const coordOpts = await backend.orchestration.getContinueOptions({ sessionHandle: coordHandle })
+    expect(coordOpts.ok).toBe(true)
+    const coordCand = coordOpts.ok
+      ? coordOpts.data.switchCandidates.find(
+          (c) => c.providerId === 'codex' && c.billingSource.kind === 'xingmang-account',
+        )
+      : undefined
     const cappedSwitch = await backend.orchestration.switchProviderContinue({
-      projectId: gitProj.projectId,
-      sourceSessionHandle: coordHandle,
-      fromProviderId: 'claude',
-      toProviderId: 'codex',
-      toBillingSourceKind: 'xingmang-account',
+      sessionHandle: coordHandle,
+      candidateId: coordCand!.candidateId,
       requestedPermissionMode: 'full-access',
-      confirmedByCustomer: true,
     })
     expect(cappedSwitch.ok).toBe(true)
     if (cappedSwitch.ok) {
@@ -1678,6 +1679,7 @@ describe('xingmang/core M1-01 PR2 appCenter & orchestration contracts', () => {
           ownerRole: 'worker',
           providerId: 'claude',
           preferredChannel: 'embedded-terminal',
+          billingSourceKind: 'official-account',
           goal: '终端验证',
           requirements: '保留终端真实通道',
           writeScope: { mode: 'readonly', targetFiles: [], onlyListedFiles: false },
@@ -1695,16 +1697,16 @@ describe('xingmang/core M1-01 PR2 appCenter & orchestration contracts', () => {
     const termWorker = termRun.data.workers[0]!
     expect(termWorker.channel).toBe('embedded-terminal')
 
+    const termOpts1 = await backend.orchestration.getContinueOptions({ sessionHandle: termWorker.targetSessionHandle })
+    const termCand1 = termOpts1.ok
+      ? termOpts1.data.switchCandidates.find(
+          (c) => c.providerId === 'codex' && c.billingSource.kind === 'official-account',
+        )
+      : undefined
     const sw1 = await backend.orchestration.switchProviderContinue({
-      projectId: gitProj.projectId,
-      sourceSessionHandle: termWorker.targetSessionHandle,
-      runId: termRun.data.runId,
-      taskId: termWorker.taskId,
-      fromProviderId: 'claude',
-      toProviderId: 'codex',
-      toBillingSourceKind: 'official-account',
+      sessionHandle: termWorker.targetSessionHandle,
+      candidateId: termCand1!.candidateId,
       requestedPermissionMode: 'full-access',
-      confirmedByCustomer: true,
     })
     expect(sw1.ok).toBe(true)
     if (!sw1.ok) return
@@ -1714,16 +1716,16 @@ describe('xingmang/core M1-01 PR2 appCenter & orchestration contracts', () => {
     expect(sw1.data.permissionDowngraded).toBe(true)
     expect(sw1.data.billingSegment.segmentIndex).toBe(2)
 
+    const termOpts2 = await backend.orchestration.getContinueOptions({ sessionHandle: sw1.data.targetSessionHandle })
+    const termCand2 = termOpts2.ok
+      ? termOpts2.data.switchCandidates.find(
+          (c) => c.providerId === 'claude' && c.billingSource.kind === 'official-account',
+        )
+      : undefined
     const sw2 = await backend.orchestration.switchProviderContinue({
-      projectId: gitProj.projectId,
-      sourceSessionHandle: sw1.data.targetSessionHandle,
-      runId: termRun.data.runId,
-      taskId: termWorker.taskId,
-      fromProviderId: 'codex',
-      toProviderId: 'claude',
-      toBillingSourceKind: 'official-account',
+      sessionHandle: sw1.data.targetSessionHandle,
+      candidateId: termCand2!.candidateId,
       requestedPermissionMode: 'ask',
-      confirmedByCustomer: true,
     })
     expect(sw2.ok).toBe(true)
     if (sw2.ok) {
@@ -1733,24 +1735,22 @@ describe('xingmang/core M1-01 PR2 appCenter & orchestration contracts', () => {
 
     // 3. 官方账号余额不足（即使星芒账户仍有余额）绝不能推荐扣星芒余额候选；Claude 未安装时不得出现在候选名单
     backend.setScenario('ready')
-    const official402 = await backend.orchestration.classifyInterruption({
+    backend.mockOrchestration.setSessionInterruptionState(claudeTermHandle, {
       category: 'insufficient-balance',
       detailSummary: '402 quota empty',
-      currentProviderId: 'codex',
-      currentBillingSourceKind: 'official-account',
     })
+    const official402 = await backend.orchestration.getContinueOptions({ sessionHandle: claudeTermHandle })
     expect(official402.ok).toBe(true)
     if (official402.ok) {
       expect(official402.data.switchCandidates.every((c) => !c.billingSource.deductsXingmangBalance)).toBe(true)
     }
 
     backend.mockOrchestration.setProviderInstallStatus('claude', 'not-installed')
-    const xm402NoClaude = await backend.orchestration.classifyInterruption({
+    backend.mockOrchestration.setSessionInterruptionState(codexHandle, {
       category: 'insufficient-balance',
       detailSummary: '402 balance',
-      currentProviderId: 'codex',
-      currentBillingSourceKind: 'xingmang-account',
     })
+    const xm402NoClaude = await backend.orchestration.getContinueOptions({ sessionHandle: codexHandle })
     expect(xm402NoClaude.ok).toBe(true)
     if (xm402NoClaude.ok) {
       expect(xm402NoClaude.data.switchCandidates.some((c) => c.providerId === 'claude')).toBe(false)
@@ -1893,8 +1893,8 @@ describe('xingmang/core M1-01 PR2 appCenter & orchestration contracts', () => {
       coordinatorSessionId: coordId,
       questionId: permRcpt.questionId,
       action: 'grant-permission',
-      decisionSource: 'customer-card',
     })
+    expect(granted.ok && granted.data.decidedByLabel).toBe('客户')
     expect(granted.ok && granted.data.run.workers.find((w) => w.taskId === 'b-task')?.status).toBe('queued')
 
     // 2. 严格越界进入 awaiting-customer 后同样拒收迟到交回与普通提问
@@ -1906,10 +1906,10 @@ describe('xingmang/core M1-01 PR2 appCenter & orchestration contracts', () => {
     expect(backend.mockOrchestration.simulateWorkerSubmitResult(runId, 's-task', '越界后迟到交回')).toBeNull()
     expect(backend.mockOrchestration.simulateWorkerAskQuestion(runId, 's-task', '越界后普通提问', null)).toBeNull()
 
-    // 3. 达到 2 次自动退回上限后，必须保留客户专属 pendingReceipt 且仅 customer-card 可手动再退或放行
+    // 3. 达到 2 次自动退回上限后，必须保留客户专属 pendingReceipt 且仅客户入口可手动再退或放行
     for (let i = 1; i <= 2; i += 1) {
       const sub = backend.mockOrchestration.simulateWorkerSubmitResult(runId, 'rw-task', `第 ${i} 次交回`)!
-      const rwRes = await backend.orchestration.handleSubtaskDecision({
+      const rwRes = await backend.mockOrchestration.simulateCoordinatorDecision({
         receiptId: sub.receiptId,
         runId,
         taskId: 'rw-task',
@@ -1917,13 +1917,12 @@ describe('xingmang/core M1-01 PR2 appCenter & orchestration contracts', () => {
         round: sub.round,
         coordinatorSessionId: coordId,
         action: 'rework',
-        decisionSource: 'coordinator-tool',
         reason: `第 ${i} 次返工`,
       })
       expect(rwRes.ok).toBe(true)
     }
     const r3 = backend.mockOrchestration.simulateWorkerSubmitResult(runId, 'rw-task', '第 3 次交回')!
-    const limitRes = await backend.orchestration.handleSubtaskDecision({
+    const limitRes = await backend.mockOrchestration.simulateCoordinatorDecision({
       receiptId: r3.receiptId,
       runId,
       taskId: 'rw-task',
@@ -1931,7 +1930,6 @@ describe('xingmang/core M1-01 PR2 appCenter & orchestration contracts', () => {
       round: r3.round,
       coordinatorSessionId: coordId,
       action: 'rework',
-      decisionSource: 'coordinator-tool',
       reason: '第 3 次尝试自动退回',
     })
     expect(!limitRes.ok && limitRes.error.code).toBe('REWORK_LIMIT_REACHED')
@@ -1943,7 +1941,7 @@ describe('xingmang/core M1-01 PR2 appCenter & orchestration contracts', () => {
     expect(customerLimitRcpt?.expectedActions).toContain('rework')
     if (!customerLimitRcpt) return
 
-    const coordRetryBlocked = await backend.orchestration.handleSubtaskDecision({
+    const coordRetryBlocked = await backend.mockOrchestration.simulateCoordinatorDecision({
       receiptId: customerLimitRcpt.receiptId,
       runId,
       taskId: 'rw-task',
@@ -1951,7 +1949,6 @@ describe('xingmang/core M1-01 PR2 appCenter & orchestration contracts', () => {
       round: customerLimitRcpt.round,
       coordinatorSessionId: coordId,
       action: 'rework',
-      decisionSource: 'coordinator-tool',
       reason: '主会话想用客户回执',
     })
     expect(!coordRetryBlocked.ok && coordRetryBlocked.error.code).toBe('COORDINATOR_APPROVAL_FORBIDDEN')
@@ -1964,7 +1961,6 @@ describe('xingmang/core M1-01 PR2 appCenter & orchestration contracts', () => {
       round: customerLimitRcpt.round,
       coordinatorSessionId: coordId,
       action: 'rework',
-      decisionSource: 'customer-card',
       reason: '客户决定再给一次重做',
     })
     expect(customerManualRework.ok).toBe(true)
@@ -2143,7 +2139,7 @@ describe('xingmang/core M1-01 PR2 appCenter & orchestration contracts', () => {
     // 2. 交回后若撤销询问实证或改为未安装，rework 必须被拦且保持回执状态可控
     const rep = backend.mockOrchestration.simulateWorkerSubmitResult(runId, 'ro-1', 'ro-1 待退回')!
     backend.mockOrchestration.setProviderAskVerified('claude', false)
-    const reworkUnverified = await backend.orchestration.handleSubtaskDecision({
+    const reworkUnverified = await backend.mockOrchestration.simulateCoordinatorDecision({
       receiptId: rep.receiptId,
       runId,
       taskId: 'ro-1',
@@ -2151,14 +2147,13 @@ describe('xingmang/core M1-01 PR2 appCenter & orchestration contracts', () => {
       round: rep.round,
       coordinatorSessionId: coordId,
       action: 'rework',
-      decisionSource: 'coordinator-tool',
       reason: '实证撤销后尝试返工',
     })
     expect(!reworkUnverified.ok && reworkUnverified.error.code).toBe('PERMISSION_CEILING_UNVERIFIED')
     backend.mockOrchestration.setProviderAskVerified('claude', true)
 
     backend.mockOrchestration.setProviderInstallStatus('claude', 'not-installed')
-    const reworkUninstalled = await backend.orchestration.handleSubtaskDecision({
+    const reworkUninstalled = await backend.mockOrchestration.simulateCoordinatorDecision({
       receiptId: rep.receiptId,
       runId,
       taskId: 'ro-1',
@@ -2166,14 +2161,13 @@ describe('xingmang/core M1-01 PR2 appCenter & orchestration contracts', () => {
       round: rep.round,
       coordinatorSessionId: coordId,
       action: 'rework',
-      decisionSource: 'coordinator-tool',
       reason: '未安装后尝试返工',
     })
     expect(!reworkUninstalled.ok && reworkUninstalled.error.code).toBe('TOOL_NOT_INSTALLED')
     backend.mockOrchestration.setProviderInstallStatus('claude', 'installed')
 
     // 3. 验收 ro-1 释放前置，ro-2 与 holder 都写了 shared.ts 所以按顺序只放 ro-2；让 holder 停留在 queued（或让另一个 run 持 shared.ts 锁），再重开 ro-2 时遇锁进 queued 且 startedNewSession=false
-    const approveRo1 = await backend.orchestration.handleSubtaskDecision({
+    const approveRo1 = await backend.mockOrchestration.simulateCoordinatorDecision({
       receiptId: rep.receiptId,
       runId,
       taskId: 'ro-1',
@@ -2181,7 +2175,6 @@ describe('xingmang/core M1-01 PR2 appCenter & orchestration contracts', () => {
       round: rep.round,
       coordinatorSessionId: coordId,
       action: 'approve',
-      decisionSource: 'coordinator-tool',
     })
     expect(approveRo1.ok).toBe(true)
 
@@ -2478,7 +2471,7 @@ describe('xingmang/core M1-01 PR2 appCenter & orchestration contracts', () => {
       attribution: 'task-record',
     })
     const p0Rep = backend.mockOrchestration.simulateWorkerSubmitResult(extraRun.data.runId, 'p0', 'p0 完成')!
-    const p0Approved = await backend.orchestration.handleSubtaskDecision({
+    const p0Approved = await backend.mockOrchestration.simulateCoordinatorDecision({
       receiptId: p0Rep.receiptId,
       runId: extraRun.data.runId,
       taskId: 'p0',
@@ -2486,13 +2479,12 @@ describe('xingmang/core M1-01 PR2 appCenter & orchestration contracts', () => {
       round: p0Rep.round,
       coordinatorSessionId: coordId,
       action: 'approve',
-      decisionSource: 'coordinator-tool',
     })
     expect(p0Approved.ok && p0Approved.data.run.workers.find((w) => w.taskId === 'c-task')?.status).toBe('queued')
 
     // 结束 d1 释放 src/index 和 src/c.ts -> 跨单 c-task 立即自动唤醒进入 running，同时本单 d2 拿走 src/index
     const d1Rep = backend.mockOrchestration.simulateWorkerSubmitResult(dotRun.data.runId, 'd1', 'd1 完成')!
-    const approveD1 = await backend.orchestration.handleSubtaskDecision({
+    const approveD1 = await backend.mockOrchestration.simulateCoordinatorDecision({
       receiptId: d1Rep.receiptId,
       runId: dotRun.data.runId,
       taskId: 'd1',
@@ -2500,7 +2492,6 @@ describe('xingmang/core M1-01 PR2 appCenter & orchestration contracts', () => {
       round: d1Rep.round,
       coordinatorSessionId: coordId,
       action: 'approve',
-      decisionSource: 'coordinator-tool',
       extraFilesReason: '连带修改 c.ts 已核实',
     })
     expect(approveD1.ok).toBe(true)
@@ -2509,7 +2500,7 @@ describe('xingmang/core M1-01 PR2 appCenter & orchestration contracts', () => {
 
     // 结束 d2 释放 src/index -> 第二单的 r2-waiter 立即自动唤醒进入 running
     const d2Rep = backend.mockOrchestration.simulateWorkerSubmitResult(dotRun.data.runId, 'd2', 'd2 完成')!
-    const approveD2 = await backend.orchestration.handleSubtaskDecision({
+    const approveD2 = await backend.mockOrchestration.simulateCoordinatorDecision({
       receiptId: d2Rep.receiptId,
       runId: dotRun.data.runId,
       taskId: 'd2',
@@ -2517,14 +2508,13 @@ describe('xingmang/core M1-01 PR2 appCenter & orchestration contracts', () => {
       round: d2Rep.round,
       coordinatorSessionId: coordId,
       action: 'approve',
-      decisionSource: 'coordinator-tool',
     })
     expect(approveD2.ok).toBe(true)
     const wokeRun2 = await backend.orchestration.getRunDetail({ runId: crossRunPlan.data.runId })
     expect(wokeRun2.ok && wokeRun2.data.workers[0]?.status).toBe('running')
   })
 
-  it('R2-6: rejects duplicate replay or invalid billing/provider pairs on switchProviderContinue, selects real official terminal channel, and keeps replied monotonic', async () => {
+  it('R2-6: rejects duplicate or stale candidateId replay on switchProviderContinue, selects real official terminal channel, and keeps replied monotonic', async () => {
     const backend = createMockUiBackend({ scenario: 'ready', siteId: 'xm' })
     const projRes = await backend.orchestration.listProjects()
     if (!projRes.ok) return
@@ -2532,74 +2522,49 @@ describe('xingmang/core M1-01 PR2 appCenter & orchestration contracts', () => {
     const coordHandle = gitProj.sessions[0]!.dispatchTargetHandle
     const codexHandle = gitProj.sessions[1]!.dispatchTargetHandle
 
-    // 1. 初始 Claude 原生对话切到 Codex 后，原样重放相同入参必须拒收（不得虚增第 3 段）
+    // 1. 初始 Claude 原生对话凭一次性 candidateId 切到 Codex 后，重放同一 candidateId 必须拒收 CANDIDATE_INVALID_OR_EXPIRED
+    const opts1 = await backend.orchestration.getContinueOptions({ sessionHandle: coordHandle })
+    expect(opts1.ok).toBe(true)
+    const codexCand = opts1.ok
+      ? opts1.data.switchCandidates.find(
+          (c) => c.providerId === 'codex' && c.billingSource.kind === 'xingmang-account',
+        )
+      : undefined
+    expect(codexCand).toBeDefined()
+
     const sw1 = await backend.orchestration.switchProviderContinue({
-      projectId: gitProj.projectId,
-      sourceSessionHandle: coordHandle,
-      fromProviderId: 'claude',
-      toProviderId: 'codex',
-      toBillingSourceKind: 'xingmang-account',
+      sessionHandle: coordHandle,
+      candidateId: codexCand!.candidateId,
       requestedPermissionMode: 'ask',
-      confirmedByCustomer: true,
     })
     expect(sw1.ok && sw1.data.billingSegment.segmentIndex).toBe(2)
 
     const replaySw1 = await backend.orchestration.switchProviderContinue({
-      projectId: gitProj.projectId,
-      sourceSessionHandle: coordHandle,
-      fromProviderId: 'claude',
-      toProviderId: 'codex',
-      toBillingSourceKind: 'xingmang-account',
+      sessionHandle: coordHandle,
+      candidateId: codexCand!.candidateId,
       requestedPermissionMode: 'ask',
-      confirmedByCustomer: true,
     })
-    expect(!replaySw1.ok && replaySw1.error.code).toBe('PREFLIGHT_CONTEXT_CHANGED')
+    expect(!replaySw1.ok && replaySw1.error.code).toBe('CANDIDATE_INVALID_OR_EXPIRED')
 
-    // 2. 禁止未配置自备 DeepSeek 凭据转入自备来源、禁止 Codex 配自备 DeepSeek
-    const codexOwnDsh = await backend.orchestration.switchProviderContinue({
-      projectId: gitProj.projectId,
-      sourceSessionHandle: coordHandle,
-      fromProviderId: 'codex',
-      toProviderId: 'claude',
-      toBillingSourceKind: 'customer-own-deepseek',
-      requestedPermissionMode: 'ask',
-      confirmedByCustomer: true,
-    })
-    expect(!codexOwnDsh.ok && codexOwnDsh.error.code).toBe('INVALID_INPUT')
-
-    const dshWithoutCred = await backend.orchestration.switchProviderContinue({
-      projectId: gitProj.projectId,
-      sourceSessionHandle: coordHandle,
-      fromProviderId: 'codex',
-      toProviderId: 'dsh',
-      toBillingSourceKind: 'customer-own-deepseek',
-      requestedPermissionMode: 'ask',
-      confirmedByCustomer: true,
-    })
-    expect(!dshWithoutCred.ok && dshWithoutCred.error.code).toBe('PREFLIGHT_CONTEXT_CHANGED')
-
-    // 3. 余额不足推荐官方 Claude 终端，选择它切换后通道必须为 embedded-terminal + new-session-with-summary
+    // 2. 余额不足推荐官方 Claude 终端，选择它切换后通道必须为 embedded-terminal + new-session-with-summary
     backend.setScenario('zero-balance')
-    const lowGuidance = await backend.orchestration.classifyInterruption({
+    backend.mockOrchestration.setSessionInterruptionState(codexHandle, {
       category: 'insufficient-balance',
       detailSummary: '402 empty',
-      currentProviderId: 'codex',
-      currentBillingSourceKind: 'xingmang-account',
     })
+    const lowGuidance = await backend.orchestration.getContinueOptions({ sessionHandle: codexHandle })
     expect(lowGuidance.ok).toBe(true)
     const claudeOfficialCand = lowGuidance.ok
-      ? lowGuidance.data.switchCandidates.find((c) => c.providerId === 'claude')
+      ? lowGuidance.data.switchCandidates.find(
+          (c) => c.providerId === 'claude' && c.billingSource.kind === 'official-account',
+        )
       : undefined
     expect(claudeOfficialCand?.channel).toBe('embedded-terminal')
 
     const switchOfficial = await backend.orchestration.switchProviderContinue({
-      projectId: gitProj.projectId,
-      sourceSessionHandle: codexHandle,
-      fromProviderId: 'codex',
-      toProviderId: claudeOfficialCand!.providerId,
-      toBillingSourceKind: claudeOfficialCand!.billingSource.kind,
+      sessionHandle: codexHandle,
+      candidateId: claudeOfficialCand!.candidateId,
       requestedPermissionMode: 'ask',
-      confirmedByCustomer: true,
     })
     expect(switchOfficial.ok).toBe(true)
     if (switchOfficial.ok) {
@@ -2695,5 +2660,404 @@ describe('xingmang/core M1-01 PR2 appCenter & orchestration contracts', () => {
     })
     const visWithSyncSwitch = await backend.appCenter.notifyViewVisibility({ appId: 'tools', visible: true })
     expect(!visWithSyncSwitch.ok && visWithSyncSwitch.error.code).toBe('ACCOUNT_SWITCHED')
+  })
+
+  it('2640-1 & 2640-2: exposes pendingPlan on getRunDetail and binds UI handleSubtaskDecision strictly to customer identity', async () => {
+    const backend = createMockUiBackend({ scenario: 'ready', siteId: 'xm' })
+    const projRes = await backend.orchestration.listProjects()
+    if (!projRes.ok) return
+    const gitProj = projRes.data.find((p) => p.kind === 'git')!
+    const coordHandle = gitProj.sessions[0]!.dispatchTargetHandle
+    const coordId = gitProj.sessions[0]!.sessionId
+
+    const plan = await backend.orchestration.submitTaskPlan({
+      projectId: gitProj.projectId,
+      coordinatorSessionHandle: coordHandle,
+      items: [
+        {
+          taskId: 'p1',
+          title: '客户可见清单与批准项',
+          ownerRole: 'worker',
+          providerId: 'claude',
+          goal: '完成 2640-1/2640-2 校验',
+          requirements: '界面可读取并确认',
+          writeScope: { mode: 'targeted', targetFiles: ['src/p1.ts'], onlyListedFiles: false },
+        },
+      ],
+    })
+    expect(plan.ok).toBe(true)
+    if (!plan.ok) return
+
+    const beforeConfirm = await backend.orchestration.getRunDetail({ runId: plan.data.runId })
+    expect(beforeConfirm.ok).toBe(true)
+    if (beforeConfirm.ok) {
+      expect(beforeConfirm.data.pendingPlan).not.toBeNull()
+      expect(beforeConfirm.data.pendingPlan?.planId).toBe(plan.data.planId)
+      expect(beforeConfirm.data.pendingPlan?.pendingReceipt.receiptId).toBe(plan.data.pendingReceipt.receiptId)
+    }
+
+    const confirmed = await backend.orchestration.confirmTaskPlan({
+      runId: plan.data.runId,
+      planId: plan.data.planId,
+      receiptId: plan.data.pendingReceipt.receiptId,
+      confirmed: true,
+    })
+    expect(confirmed.ok && confirmed.data.pendingPlan).toBeNull()
+
+    const permRcpt = backend.mockOrchestration.simulateWorkerAskQuestion(
+      plan.data.runId,
+      'p1',
+      '请求客户批准权限',
+      'permission-approval',
+    )!
+    const coordForbidden = await backend.mockOrchestration.simulateCoordinatorDecision({
+      receiptId: permRcpt.receiptId,
+      runId: plan.data.runId,
+      taskId: 'p1',
+      dispatchId: permRcpt.dispatchId,
+      round: permRcpt.round,
+      coordinatorSessionId: coordId,
+      questionId: permRcpt.questionId,
+      action: 'grant-permission',
+    })
+    expect(!coordForbidden.ok && coordForbidden.error.code).toBe('COORDINATOR_APPROVAL_FORBIDDEN')
+
+    const customerGrant = await backend.orchestration.handleSubtaskDecision({
+      receiptId: permRcpt.receiptId,
+      runId: plan.data.runId,
+      taskId: 'p1',
+      dispatchId: permRcpt.dispatchId,
+      round: permRcpt.round,
+      coordinatorSessionId: coordId,
+      questionId: permRcpt.questionId,
+      action: 'grant-permission',
+    })
+    expect(customerGrant.ok).toBe(true)
+    if (customerGrant.ok) {
+      expect(customerGrant.data.decidedByLabel).toBe('客户')
+      expect(customerGrant.data.run.workers[0]?.status).toBe('running')
+    }
+  })
+
+  it('2640-3 & 2640-5: tracks multiple simultaneous worker.waits and reads/resolves two-version file conflicts including previous-version-lost', async () => {
+    const backend = createMockUiBackend({ scenario: 'ready', siteId: 'xm' })
+    const projRes = await backend.orchestration.listProjects()
+    if (!projRes.ok) return
+    const gitProj = projRes.data.find((p) => p.kind === 'git')!
+    const coordHandle = gitProj.sessions[0]!.dispatchTargetHandle
+
+    const plan = await backend.orchestration.submitTaskPlan({
+      projectId: gitProj.projectId,
+      coordinatorSessionHandle: coordHandle,
+      items: [
+        {
+          taskId: 'w-multi',
+          title: '多重等待与双版决断任务',
+          ownerRole: 'worker',
+          providerId: 'claude',
+          goal: '只改 src/x.ts',
+          requirements: '保留全部未决等待直到全解',
+          writeScope: { mode: 'targeted', targetFiles: ['src/x.ts'], onlyListedFiles: true },
+        },
+      ],
+    })
+    if (!plan.ok) return
+    const run = await backend.orchestration.confirmTaskPlan({
+      runId: plan.data.runId,
+      planId: plan.data.planId,
+      receiptId: plan.data.pendingReceipt.receiptId,
+      confirmed: true,
+    })
+    if (!run.ok) return
+    const runId = run.data.runId
+
+    // 先外部修改 src/x.ts（保留前版），再越界写 src/z.ts（strict-scope-violation）
+    const extRec = backend.mockOrchestration.simulateFileChange(runId, {
+      taskId: 'w-multi',
+      relativeFile: 'src/x.ts',
+      attribution: 'external-unknown',
+      previousContent: 'export const x = 1',
+      incomingContent: 'export const x = 2',
+    })!
+    const strictRec = backend.mockOrchestration.simulateFileChange(runId, {
+      taskId: 'w-multi',
+      relativeFile: 'src/z.ts',
+      attribution: 'task-record',
+      previousVersionLost: true,
+      incomingContent: 'export const z = 9',
+    })!
+
+    const detailTwoWaits = await backend.orchestration.getRunDetail({ runId })
+    expect(detailTwoWaits.ok).toBe(true)
+    if (detailTwoWaits.ok) {
+      const waits = detailTwoWaits.data.workers[0]!.waits
+      expect(waits.map((w) => w.kind).sort()).toEqual(['external-edit', 'strict-scope-violation'])
+    }
+
+    // 检查双版接口：前版保留 vs 前版丢失
+    const preservedVersions = await backend.orchestration.getFileConflictVersions({ runId, fileId: extRec.fileId })
+    expect(preservedVersions.ok).toBe(true)
+    if (preservedVersions.ok) {
+      expect(preservedVersions.data.previousVersion.available).toBe(true)
+      expect(preservedVersions.data.previousVersion.content).toBe('export const x = 1')
+      expect(preservedVersions.data.incomingVersion.content).toBe('export const x = 2')
+    }
+
+    const lostVersions = await backend.orchestration.getFileConflictVersions({ runId, fileId: strictRec.fileId })
+    expect(lostVersions.ok).toBe(true)
+    if (lostVersions.ok) {
+      expect(lostVersions.data.previousVersion.available).toBe(false)
+      expect(lostVersions.data.previousVersion.unavailableNotice).toBe(ORCHESTRATION_PREVIOUS_VERSION_LOST_NOTICE)
+    }
+
+    // 前版没留住时选留原来必须拒绝，改选使用新改版本才解除这一项等待
+    const keepLost = await backend.orchestration.resolveFileConflict({
+      runId,
+      fileId: strictRec.fileId,
+      choice: 'keep-previous',
+    })
+    expect(!keepLost.ok && keepLost.error.code).toBe('INVALID_INPUT')
+
+    // 仅重读 x 解除 external-edit 后，strict-scope-violation 仍留在 waits 且任务必须保持 awaiting-customer
+    backend.mockOrchestration.simulateFileChange(runId, {
+      taskId: 'w-multi',
+      relativeFile: 'src/x.ts',
+      attribution: 'external-unknown',
+      customerReReadAfterExternalEdit: true,
+    })
+    const afterOneCleared = await backend.orchestration.getRunDetail({ runId })
+    expect(afterOneCleared.ok).toBe(true)
+    if (afterOneCleared.ok) {
+      expect(afterOneCleared.data.workers[0]?.status).toBe('awaiting-customer')
+      expect(afterOneCleared.data.workers[0]?.waits.map((w) => w.kind)).toEqual(['strict-scope-violation'])
+    }
+
+    // 处理掉最后一个 waits 后，全部等待解除，任务恢复 running
+    const resolvedStrict = await backend.orchestration.resolveFileConflict({
+      runId,
+      fileId: strictRec.fileId,
+      choice: 'use-incoming',
+    })
+    expect(resolvedStrict.ok).toBe(true)
+    if (resolvedStrict.ok) {
+      expect(resolvedStrict.data.applied).toBe(true)
+      expect(resolvedStrict.data.run.workers[0]?.waits).toHaveLength(0)
+      expect(resolvedStrict.data.run.workers[0]?.status).toBe('running')
+    }
+  })
+
+  it('2640-4 & 2640-6 & 2640-8: issues one-time candidateId from host facts, collapses projects & paginates finished runs, and rotates dispatchId on rework/reopen', async () => {
+    const backend = createMockUiBackend({ scenario: 'ready', siteId: 'xm' })
+    const projRes = await backend.orchestration.listProjects()
+    if (!projRes.ok) return
+    const gitProj = projRes.data.find((p) => p.kind === 'git')!
+    const coordHandle = gitProj.sessions[0]!.dispatchTargetHandle
+    const claudeTermHandle = gitProj.sessions[2]!.dispatchTargetHandle
+
+    // 2640-4: 未中断时 interruptionKind === null；多次调用使旧批次 candidateId 失效；官方终端选星芒原生聊天落入 native-chat
+    const cleanOpts = await backend.orchestration.getContinueOptions({ sessionHandle: coordHandle })
+    expect(cleanOpts.ok && cleanOpts.data.interruptionKind).toBeNull()
+    expect(cleanOpts.ok && cleanOpts.data.switchCandidates.length).toBeGreaterThan(0)
+    const staleCandId = cleanOpts.ok ? cleanOpts.data.switchCandidates[0]!.candidateId : ''
+
+    const refreshOpts = await backend.orchestration.getContinueOptions({ sessionHandle: coordHandle })
+    expect(refreshOpts.ok).toBe(true)
+    const replayOldBatch = await backend.orchestration.switchProviderContinue({
+      sessionHandle: coordHandle,
+      candidateId: staleCandId,
+      requestedPermissionMode: 'ask',
+    })
+    expect(!replayOldBatch.ok && replayOldBatch.error.code).toBe('CANDIDATE_INVALID_OR_EXPIRED')
+
+    backend.mockOrchestration.setSessionInterruptionState(claudeTermHandle, {
+      category: 'service-busy',
+      hadHistoricalImages: true,
+    })
+    const termOpts = await backend.orchestration.getContinueOptions({ sessionHandle: claudeTermHandle })
+    const codexNativeCand = termOpts.ok
+      ? termOpts.data.switchCandidates.find(
+          (c) => c.providerId === 'codex' && c.billingSource.kind === 'xingmang-account',
+        )
+      : undefined
+    expect(codexNativeCand?.channel).toBe('native-chat')
+    const switchedToNative = await backend.orchestration.switchProviderContinue({
+      sessionHandle: claudeTermHandle,
+      candidateId: codexNativeCand!.candidateId,
+      requestedPermissionMode: 'ask',
+    })
+    expect(switchedToNative.ok).toBe(true)
+    if (switchedToNative.ok) {
+      expect(switchedToNative.data.channel).toBe('native-chat')
+      expect(switchedToNative.data.continuationMode).toBe('new-session-with-summary')
+    }
+
+    // 2640-6: 项目折叠读写与历史任务分页列表（含已完成/已停止）
+    const collapsed = await backend.orchestration.setProjectCollapsed({ projectId: gitProj.projectId, collapsed: true })
+    expect(collapsed.ok && collapsed.data.collapsed).toBe(true)
+    const visibleOnly = await backend.orchestration.listProjects({ includeCollapsed: false })
+    expect(visibleOnly.ok && visibleOnly.data.some((p) => p.projectId === gitProj.projectId)).toBe(false)
+    await backend.orchestration.setProjectCollapsed({ projectId: gitProj.projectId, collapsed: false })
+
+    // 创建 1 个已停止任务 + 1 个已完成（并验证 2640-8 返工与重开换发新 dispatchId）+ 1 个待确认任务
+    const pStop = await backend.orchestration.submitTaskPlan({
+      projectId: gitProj.projectId,
+      coordinatorSessionHandle: coordHandle,
+      items: [
+        {
+          taskId: 'stop-one',
+          title: '取消待列历史单',
+          ownerRole: 'worker',
+          providerId: 'claude',
+          goal: '记录历史',
+          requirements: '取消后仍在 listRuns',
+          writeScope: { mode: 'readonly', targetFiles: [], onlyListedFiles: false },
+        },
+      ],
+    })
+    if (!pStop.ok) return
+    await backend.orchestration.confirmTaskPlan({
+      runId: pStop.data.runId,
+      planId: pStop.data.planId,
+      receiptId: pStop.data.pendingReceipt.receiptId,
+      confirmed: false,
+    })
+
+    const pCycle = await backend.orchestration.submitTaskPlan({
+      projectId: gitProj.projectId,
+      coordinatorSessionHandle: coordHandle,
+      items: [
+        {
+          taskId: 'c1',
+          title: '每轮换新 dispatchId 测试',
+          ownerRole: 'worker',
+          providerId: 'claude',
+          goal: '返工和重开都要换新号',
+          requirements: '旧号交回必拒',
+          writeScope: { mode: 'readonly', targetFiles: [], onlyListedFiles: false },
+        },
+      ],
+    })
+    if (!pCycle.ok) return
+    const rCycle = await backend.orchestration.confirmTaskPlan({
+      runId: pCycle.data.runId,
+      planId: pCycle.data.planId,
+      receiptId: pCycle.data.pendingReceipt.receiptId,
+      confirmed: true,
+    })
+    if (!rCycle.ok) return
+    const d1 = rCycle.data.workers[0]!.dispatchId
+
+    const rep1 = backend.mockOrchestration.simulateWorkerSubmitResult(rCycle.data.runId, 'c1', '第 1 轮交回', {
+      dispatchId: d1,
+    })!
+    expect(rep1.dispatchId).toBe(d1)
+    const rw = await backend.orchestration.handleSubtaskDecision({
+      receiptId: rep1.receiptId,
+      runId: rCycle.data.runId,
+      taskId: 'c1',
+      dispatchId: d1,
+      round: 1,
+      coordinatorSessionId: gitProj.sessions[0]!.sessionId,
+      action: 'rework',
+      reason: '换发第 2 轮派单号',
+    })
+    expect(rw.ok).toBe(true)
+    const d2 = rw.ok ? rw.data.dispatchId : ''
+    expect(d2).not.toBe('')
+    expect(d2).not.toBe(d1)
+
+    // 用旧 d1 交回第 2 轮结果必须被拒；用新 d2 交回并批准完成
+    expect(
+      backend.mockOrchestration.simulateWorkerSubmitResult(rCycle.data.runId, 'c1', '携带第 1 轮旧派单号', {
+        dispatchId: d1,
+      }),
+    ).toBeNull()
+    const rep2 = backend.mockOrchestration.simulateWorkerSubmitResult(rCycle.data.runId, 'c1', '携带新派单号交回', {
+      dispatchId: d2,
+    })!
+    expect(rep2.dispatchId).toBe(d2)
+    await backend.orchestration.handleSubtaskDecision({
+      receiptId: rep2.receiptId,
+      runId: rCycle.data.runId,
+      taskId: 'c1',
+      dispatchId: d2,
+      round: 2,
+      coordinatorSessionId: gitProj.sessions[0]!.sessionId,
+      action: 'approve',
+    })
+
+    const pPending = await backend.orchestration.submitTaskPlan({
+      projectId: gitProj.projectId,
+      coordinatorSessionHandle: coordHandle,
+      items: [
+        {
+          taskId: 'pend-one',
+          title: '待确认翻页项',
+          ownerRole: 'worker',
+          providerId: 'claude',
+          goal: '验证分页',
+          requirements: '分页含全部状态',
+          writeScope: { mode: 'readonly', targetFiles: [], onlyListedFiles: false },
+        },
+      ],
+    })
+    if (!pPending.ok) return
+
+    const page1 = await backend.orchestration.listRuns({ projectId: gitProj.projectId, limit: 2 })
+    expect(page1.ok).toBe(true)
+    if (!page1.ok) return
+    expect(page1.data.items).toHaveLength(2)
+    expect(page1.data.hasMore).toBe(true)
+    expect(page1.data.nextCursor).toBe('2')
+
+    const page2 = await backend.orchestration.listRuns({
+      projectId: gitProj.projectId,
+      cursor: page1.data.nextCursor!,
+      limit: 2,
+    })
+    expect(page2.ok).toBe(true)
+    if (!page2.ok) return
+    const allIds = [...page1.data.items, ...page2.data.items].map((r) => r.runId)
+    expect(allIds).toContain(pStop.data.runId)
+    expect(allIds).toContain(rCycle.data.runId)
+    expect(allIds).toContain(pPending.data.runId)
+  })
+
+  it('2640-7: supports null activeAppId, remote app, 3-state availability, and custom setMyApps selection', async () => {
+    const backend = createMockUiBackend({ scenario: 'ready', siteId: 'xm' })
+    const events: AppCenterDomainEvent[] = []
+    backend.appCenter.subscribe((ev) => events.push(ev))
+
+    expect(APP_CENTER_APP_IDS).toContain('remote')
+    const initialApps = await backend.appCenter.listApps()
+    expect(initialApps.ok).toBe(true)
+    if (initialApps.ok) {
+      const remoteDesc = initialApps.data.find((d) => d.appId === 'remote')
+      expect(remoteDesc?.availability.status).toBe('needs-setup')
+      expect(remoteDesc?.inMyApps).toBe(false)
+    }
+
+    // 停留在非应用页面（隐藏最后一个可见应用）时 activeAppId 为 null
+    const hideChat = await backend.appCenter.notifyViewVisibility({ appId: 'chat', visible: false })
+    expect(hideChat.ok).toBe(true)
+    const overviewNull = await backend.appCenter.getOverviewSnapshot()
+    expect(overviewNull.ok && overviewNull.data.activeAppId).toBeNull()
+
+    // 三态可用性 + 客户自定义我的应用
+    backend.mockAppCenter.setAppAvailability('companion', {
+      status: 'unsupported-platform',
+      reason: '当前系统环境不支持运行 Bot',
+    })
+    const updatedApps = await backend.appCenter.setMyApps({ appIds: ['chat', 'remote', 'canvas'] })
+    expect(updatedApps.ok).toBe(true)
+    if (updatedApps.ok) {
+      expect(updatedApps.data.find((d) => d.appId === 'remote')?.inMyApps).toBe(true)
+      expect(updatedApps.data.find((d) => d.appId === 'workbench')?.inMyApps).toBe(false)
+      expect(updatedApps.data.find((d) => d.appId === 'companion')?.availability.status).toBe('unsupported-platform')
+    }
+    expect(events.some((e) => e.type === 'my-apps-changed')).toBe(true)
+
+    const invalidMyApp = await backend.appCenter.setMyApps({ appIds: ['non-existent-app' as 'chat'] })
+    expect(!invalidMyApp.ok && invalidMyApp.error.code).toBe('APP_NOT_FOUND')
   })
 })

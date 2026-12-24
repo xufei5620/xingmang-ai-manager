@@ -1,7 +1,9 @@
+// 本假后端只给界面看样子用，真实状态聚合与规则不以它为准；M1-10 落地时换成固定场景。
 import {
   APP_CENTER_APP_IDS,
   APP_CENTER_DISPLAY_NAMES,
   type AppCenterActiveTaskSummary,
+  type AppCenterAppAvailability,
   type AppCenterAppDescriptor,
   type AppCenterAppId,
   type AppCenterAppResumeSnapshot,
@@ -12,6 +14,7 @@ import {
   type AppCenterOverlayKind,
   type AppCenterOverlayStateResult,
   type AppCenterPendingApprovalSummary,
+  type AppCenterSetMyAppsInput,
   type AppCenterViewVisibilityResult,
 } from '../app-center-contract'
 import type {
@@ -20,11 +23,12 @@ import type {
   ChatConversationSummary,
 } from '../chat-contract'
 import type { OrchestrationRunDetail } from '../orchestration-contract'
-import { uiErr, uiOk, type UiAccountLease, type UiResult, type UiUnsubscribe } from '../common'
+import { uiErr, uiOk, type UiAccountLease, type UiPlatformId, type UiResult, type UiUnsubscribe } from '../common'
 
 export interface MockAppCenterStateReader {
   getLease(): UiAccountLease | null
   getSessionRevision(): number
+  getPlatform?(): UiPlatformId
   now?(): Date
   listChatConversations?(): Promise<UiResult<ChatConversationListPage, string>>
   listAllChatConversations?(): Promise<UiResult<readonly ChatConversationSummary[], string>>
@@ -39,21 +43,11 @@ export interface MockAppCenterController {
   upsertSyntheticTask(task: AppCenterActiveTaskSummary): void
   upsertSyntheticApproval(approval: AppCenterPendingApprovalSummary): void
   pushBackgroundAlert(alert: Omit<AppCenterBackgroundAlert, 'acknowledged'>): AppCenterBackgroundAlert
+  setAppAvailability(appId: AppCenterAppId, availability: AppCenterAppAvailability | null): void
 }
 
 const VALID_APP_ID_SET = new Set<string>(APP_CENTER_APP_IDS)
-
-function buildDescriptors(): readonly AppCenterAppDescriptor[] {
-  return APP_CENTER_APP_IDS.map((appId) => ({
-    appId,
-    displayName: APP_CENTER_DISPLAY_NAMES[appId],
-    backgroundExecutionSurvivesLeave: true,
-    draftOwnedByRenderer: true,
-    clearDraftOnAccountSwitch: true,
-    isolatedViewSurface: appId === 'canvas',
-    usesAutomationSchedule: appId === 'mail',
-  }))
-}
+const DEFAULT_MY_APP_IDS: readonly AppCenterAppId[] = ['chat', 'workbench', 'canvas', 'compare', 'tools']
 
 function cloneTask(task: AppCenterActiveTaskSummary): AppCenterActiveTaskSummary {
   return { ...task }
@@ -81,14 +75,54 @@ function cloneOverlayState(state: AppCenterOverlayStateResult): AppCenterOverlay
   return { ...state }
 }
 
+function cloneDescriptor(d: AppCenterAppDescriptor): AppCenterAppDescriptor {
+  return {
+    ...d,
+    availability: { ...d.availability },
+  }
+}
+
 export function createMockAppCenterService(reader: MockAppCenterStateReader): MockAppCenterController {
   const listeners = new Set<(event: AppCenterDomainEvent) => void>()
   const syntheticTasks = new Map<string, AppCenterActiveTaskSummary>()
   const syntheticApprovals = new Map<string, AppCenterPendingApprovalSummary>()
   const alertsById = new Map<string, AppCenterBackgroundAlert>()
-  let activeAppId: AppCenterAppId = 'chat'
+  const availabilityOverrides = new Map<AppCenterAppId, AppCenterAppAvailability>()
+  let myAppIds = new Set<AppCenterAppId>(DEFAULT_MY_APP_IDS)
+  let activeAppId: AppCenterAppId | null = 'chat'
   let visibleApps = new Set<AppCenterAppId>(['chat'])
   let activeOverlay: AppCenterOverlayKind = 'none'
+
+  function resolveAvailability(appId: AppCenterAppId): AppCenterAppAvailability {
+    const override = availabilityOverrides.get(appId)
+    if (override) {
+      return { ...override }
+    }
+    if (appId === 'remote') {
+      return {
+        status: 'needs-setup',
+        reason: '尚未绑定手机遥控配对码，完成设置后即可使用。',
+      }
+    }
+    return {
+      status: 'available',
+      reason: null,
+    }
+  }
+
+  function buildDescriptors(): readonly AppCenterAppDescriptor[] {
+    return APP_CENTER_APP_IDS.map((appId) => ({
+      appId,
+      displayName: APP_CENTER_DISPLAY_NAMES[appId],
+      availability: resolveAvailability(appId),
+      inMyApps: myAppIds.has(appId),
+      backgroundExecutionSurvivesLeave: true,
+      draftOwnedByRenderer: true,
+      clearDraftOnAccountSwitch: true,
+      isolatedViewSurface: appId === 'canvas',
+      usesAutomationSchedule: appId === 'mail',
+    }))
+  }
 
   const nowIso = () => (reader.now ? reader.now() : new Date()).toISOString()
 
@@ -447,14 +481,38 @@ export function createMockAppCenterService(reader: MockAppCenterStateReader): Mo
       return uiOk(buildDescriptors())
     },
 
-    async getAppResumeSnapshot(input) {
+    async setMyApps(input: AppCenterSetMyAppsInput) {
       const lease = requireAuth()
       if (!lease) return unauthErr()
-      if (!VALID_APP_ID_SET.has(input.appId)) {
+      const requested = [...input.appIds]
+      for (const appId of requested) {
+        if (!VALID_APP_ID_SET.has(appId)) {
+          return uiErr('APP_NOT_FOUND', `自选列表包含未知应用标识：${String(appId)}。`)
+        }
+      }
+      const startRev = reader.getSessionRevision()
+      myAppIds = new Set<AppCenterAppId>(requested)
+      const nextDescriptors = buildDescriptors()
+      emit({
+        type: 'my-apps-changed',
+        sessionRevision: startRev,
+        apps: nextDescriptors.map(cloneDescriptor),
+      })
+      if (!isLeaseStillCurrent(lease, startRev)) {
+        return accountSwitchedErr()
+      }
+      return uiOk(nextDescriptors)
+    },
+
+    async getAppResumeSnapshot(input) {
+      const { appId } = input
+      const lease = requireAuth()
+      if (!lease) return unauthErr()
+      if (!VALID_APP_ID_SET.has(appId)) {
         return uiErr('APP_NOT_FOUND', '未找到对应的应用页面。')
       }
       const startRev = reader.getSessionRevision()
-      const snapRes = await collectSnapshotForApp(input.appId, lease, startRev)
+      const snapRes = await collectSnapshotForApp(appId, lease, startRev)
       if (!snapRes.ok) return snapRes
       if (!isLeaseStillCurrent(lease, startRev)) {
         return accountSwitchedErr()
@@ -495,9 +553,10 @@ export function createMockAppCenterService(reader: MockAppCenterStateReader): Mo
     },
 
     async notifyViewVisibility(input) {
+      const { appId, visible } = input
       const lease = requireAuth()
       if (!lease) return unauthErr()
-      if (!VALID_APP_ID_SET.has(input.appId)) {
+      if (!VALID_APP_ID_SET.has(appId)) {
         return uiErr('APP_NOT_FOUND', '未找到对应的应用页面。')
       }
       const startRev = reader.getSessionRevision()
@@ -505,23 +564,27 @@ export function createMockAppCenterService(reader: MockAppCenterStateReader): Mo
         if (!isLeaseStillCurrent(lease, startRev)) {
           return accountSwitchedErr()
         }
-        const snapRes = await collectSnapshotForApp(input.appId, lease, startRev, {
-          viewActiveOverride: input.visible,
+        const snapRes = await collectSnapshotForApp(appId, lease, startRev, {
+          viewActiveOverride: visible,
         })
         if (!snapRes.ok) return snapRes
         if (!isLeaseStillCurrent(lease, startRev)) {
           return accountSwitchedErr()
         }
 
-        if (input.visible) {
-          visibleApps.delete(input.appId)
-          visibleApps.add(input.appId)
-          activeAppId = input.appId
+        if (visible) {
+          visibleApps.delete(appId)
+          visibleApps.add(appId)
+          activeAppId = appId
         } else {
-          visibleApps.delete(input.appId)
-          if (activeAppId === input.appId && visibleApps.size > 0) {
-            const visibleList = [...visibleApps]
-            activeAppId = visibleList[visibleList.length - 1]!
+          visibleApps.delete(appId)
+          if (activeAppId === appId) {
+            if (visibleApps.size > 0) {
+              const visibleList = [...visibleApps]
+              activeAppId = visibleList[visibleList.length - 1]!
+            } else {
+              activeAppId = null
+            }
           }
         }
 
@@ -529,12 +592,12 @@ export function createMockAppCenterService(reader: MockAppCenterStateReader): Mo
           {
             type: 'view-visibility-changed',
             sessionRevision: startRev,
-            appId: input.appId,
-            visible: input.visible,
+            appId,
+            visible,
             activeAppId,
           },
         ]
-        if (input.visible) {
+        if (visible) {
           eventsToEmit.push({
             type: 'app-resume-updated',
             sessionRevision: startRev,
@@ -548,8 +611,8 @@ export function createMockAppCenterService(reader: MockAppCenterStateReader): Mo
         }
 
         return uiOk<AppCenterViewVisibilityResult>({
-          appId: input.appId,
-          visible: input.visible,
+          appId,
+          visible,
           backgroundTasksPreserved: true,
           cancelledCount: 0,
           resumeSnapshot: cloneSnapshot(snapRes.data),
@@ -643,6 +706,8 @@ export function createMockAppCenterService(reader: MockAppCenterStateReader): Mo
       syntheticTasks.clear()
       syntheticApprovals.clear()
       alertsById.clear()
+      availabilityOverrides.clear()
+      myAppIds = new Set<AppCenterAppId>(DEFAULT_MY_APP_IDS)
       activeOverlay = 'none'
       activeAppId = 'chat'
       visibleApps = new Set(['chat'])
@@ -668,6 +733,14 @@ export function createMockAppCenterService(reader: MockAppCenterStateReader): Mo
       const full: AppCenterBackgroundAlert = { ...alert, acknowledged: false }
       alertsById.set(full.alertId, cloneAlert(full))
       return cloneAlert(full)
+    },
+    setAppAvailability(appId, availability) {
+      if (!VALID_APP_ID_SET.has(appId)) return
+      if (availability === null) {
+        availabilityOverrides.delete(appId)
+      } else {
+        availabilityOverrides.set(appId, { ...availability })
+      }
     },
   }
 }

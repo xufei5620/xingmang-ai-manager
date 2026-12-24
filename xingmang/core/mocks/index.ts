@@ -140,6 +140,7 @@ export function createMockUiBackend(options?: MockUiBackendOptions): MockUiBacke
   const appCenterController = createMockAppCenterService({
     getLease: () => lease,
     getSessionRevision: () => revision,
+    getPlatform: () => platform,
     now: () => nowClock(),
     listChatConversations: () => chatController.service.listConversations(),
     listAllChatConversations: () => listAllChatConversations(),
@@ -283,4 +284,4 @@ export { createMockAppCenterService, createMockBillingService, createMockChatSer
 export type { MockAppCenterController, MockAppCenterStateReader } from './app-center-mock'
 export type { MockBillingController, MockBillingFundsStatus, MockBillingStateReader } from './billing-mock'
 export type { MockChatController, MockChatScenarioId, MockChatStateReader } from './chat-mock'
-export type { MockOrchestrationController, MockOrchestrationStateReader } from './orchestration-mock'
+export type { MockOrchestrationController, MockOrchestrationStateReader, MockSessionInterruptionConfig } from './orchestration-mock'
