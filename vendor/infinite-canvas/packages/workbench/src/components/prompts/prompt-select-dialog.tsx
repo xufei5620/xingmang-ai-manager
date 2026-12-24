@@ -3,7 +3,7 @@ import { type UIEvent, useEffect, useRef, useState } from "react";
 import { Dialog } from "radix-ui";
 import { toast } from "sonner";
 
-import { ALL_PROMPTS_OPTION } from "@workbench/services/api/prompts";
+import { ALL_PROMPTS_OPTION, PROMPTS_ENABLED, PROMPTS_UNAVAILABLE_MESSAGE } from "@workbench/services/api/prompts";
 import { workbenchMessageOptions } from "@workbench/components/ui/sonner";
 import { PromptCard } from "./prompt-card";
 import { PromptFilters, PromptLoading, PromptSearch } from "./prompt-list-controls";
@@ -18,7 +18,7 @@ export function PromptSelectDialog({ open, onOpenChange, onSelect }: { open: boo
     const [keyword, setKeyword] = useState("");
     const [selectedTags, setSelectedTags] = useState<string[]>([]);
     const [selectedCategory, setSelectedCategory] = useState(ALL_PROMPTS_OPTION);
-    const { query, items, tags: promptTags, categories: promptCategories } = usePromptList({ keyword, tags: selectedTags, category: selectedCategory, enabled: open });
+    const { query, items, tags: promptTags, categories: promptCategories } = usePromptList({ keyword, tags: selectedTags, category: selectedCategory, enabled: open && PROMPTS_ENABLED });
     const selectPrompt = (prompt: string) => {
         if (!open) return;
         onSelect(prompt);
@@ -59,6 +59,9 @@ export function PromptSelectDialog({ open, onOpenChange, onSelect }: { open: boo
                         <X aria-hidden className="size-5" />
                     </Dialog.Close>
                     <Dialog.Title className="mb-2 text-base font-semibold leading-6">提示词库</Dialog.Title>
+                    {!PROMPTS_ENABLED ? (
+                        <ListEmpty className="py-12" text={PROMPTS_UNAVAILABLE_MESSAGE} />
+                    ) : (
                     <div className="grid h-[62dvh] min-h-0 gap-5 sm:grid-cols-[200px_minmax(0,1fr)]" onWheelCapture={(event) => event.stopPropagation()}>
                         <aside ref={filterPane} onScroll={(event) => { scroll.current.filters = event.currentTarget.scrollTop; }} className="thin-scrollbar min-h-0 overflow-y-auto border-r border-stone-200 pr-4 dark:border-stone-800">
                             <PromptFilters className="space-y-5" categories={promptCategories} tags={promptTags} selectedCategory={selectedCategory} selectedTags={selectedTags}
@@ -76,6 +79,7 @@ export function PromptSelectDialog({ open, onOpenChange, onSelect }: { open: boo
                             </div>
                         </section>
                     </div>
+                    )}
                 </Dialog.Content>
             </Dialog.Portal>
         </Dialog.Root>

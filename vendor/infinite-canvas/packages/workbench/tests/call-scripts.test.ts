@@ -6,7 +6,6 @@ import { buildModelApiUrl } from "@infinite-canvas/model-runtime/script";
 import type { CallScript } from "@infinite-canvas/shared/models";
 
 // 只运行真实脚本 main；网络、流事件与素材转换使用固定样例，不需要账号。
-// 协议依据与测试范围见 apps/docs/content/docs/development/call-scripts.mdx「输入输出测试」。
 const root = "https://provider.example/gateway";
 const imageUrl = "https://cdn.example/reference.png";
 const lastImageUrl = "https://cdn.example/last.png";
@@ -940,8 +939,8 @@ for (const response of [{ status: "expired" }, { status: "done", video: { url: v
 }
 
 test("buildModelApiUrl 保留已有版本前缀（如火山方舟 /api/v3 与 /api/plan/v3）", () => {
-    assert.equal(buildModelApiUrl("https://api.openai.com", "/models"), "https://api.openai.com/v1/models");
-    assert.equal(buildModelApiUrl("https://api.openai.com/v1/", "/images/generations"), "https://api.openai.com/v1/images/generations");
+    assert.equal(buildModelApiUrl("https://model.example", "/models"), "https://model.example/v1/models");
+    assert.equal(buildModelApiUrl("https://model.example/v1/", "/images/generations"), "https://model.example/v1/images/generations");
     assert.equal(buildModelApiUrl("https://ark.cn-beijing.volces.com/api/v3", "/models"), "https://ark.cn-beijing.volces.com/api/v3/models");
     assert.equal(buildModelApiUrl("https://ark.cn-beijing.volces.com/api/v3", "/chat/completions"), "https://ark.cn-beijing.volces.com/api/v3/chat/completions");
     assert.equal(buildModelApiUrl("https://ark.cn-beijing.volces.com/api/plan/v3", "/images/generations"), "https://ark.cn-beijing.volces.com/api/plan/v3/images/generations");

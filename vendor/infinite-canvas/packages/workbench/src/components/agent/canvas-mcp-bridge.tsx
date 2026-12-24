@@ -64,7 +64,7 @@ export function CanvasMcpBridge() {
                         result = await callDiscoveredAgentTool(request.name, request.input, context?.snapshot.projectId, signal);
                     } else if (!isToolName(request.name)) {
                         throw new Error("UNKNOWN_TOOL");
-                    } else if (isSiteTool(request.name)) {
+                    } else if (request.name === "prompts_search" || isSiteTool(request.name)) {
                         const input = parseToolInput(request.name, request.input);
                         result = await runSiteTool(request.name, input as Record<string, unknown>, { canvasSnapshot: context?.snapshot, signal });
                         if (request.name === "canvas_view_image") result = { ...result as { storageKey: string }, image: await readViewImage((result as { storageKey: string }).storageKey, signal) };

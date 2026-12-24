@@ -270,6 +270,7 @@ type PreparedFilePlan = FilePlan & {
   backupPath: string | null
   existed: boolean
   temporaryPath: string
+  ownsTemporaryPath: boolean
   /** 写回前那份原文不是合法 UTF-8（见 NotUtf8ConfigRewrite）。 */
   notUtf8: boolean
 }
@@ -337,11 +338,15 @@ function pruneBackups(filePath: string, providerRoot: string): void {
   }
 }
 
-function writeDurableUtf8(filePath: string, content: string, providerRoot: string): void {
-  assertSafeConfigPath(filePath, providerRoot, 'file')
-  const descriptor = fs.openSync(filePath, 'wx', 0o600)
+function stageFilePlan(plan: PreparedFilePlan, providerRoot: string): void {
+  if (isRemovePlan(plan)) return
+  assertSafeConfigPath(plan.path, providerRoot, 'parent')
+  fs.mkdirSync(path.dirname(plan.path), { recursive: true })
+  assertSafeConfigPath(plan.temporaryPath, providerRoot, 'file')
+  const descriptor = fs.openSync(plan.temporaryPath, 'wx', 0o600)
+  plan.ownsTemporaryPath = true
   try {
-    fs.writeFileSync(descriptor, content, { encoding: 'utf8' })
+    fs.writeFileSync(descriptor, plan.content, { encoding: 'utf8' })
     fs.fsyncSync(descriptor)
   } finally {
     fs.closeSync(descriptor)
@@ -481,15 +486,24 @@ function prepareFilePlans(plans: FilePlan[], providerRoot: string): PreparedFile
       existed,
       backupPath: existed ? uniqueConfigBackupPath(plan.path, suffix) : null,
       temporaryPath: `${plan.path}.xingmang-${randomUUID()}.tmp`,
+      ownsTemporaryPath: false,
       // 拿掉的那份整个挪走、不经解码，不用看。
       notUtf8: existed && !isRemovePlan(plan) && existingConfigNotUtf8(plan.path),
     }
   }).filter((plan) => plan.existed || !isRemovePlan(plan))
 }
 
+/** Finalize the workbench undo record before relinquishing the original files.
+ * Synchronous by design. A rejected Promise would miss the rollback window. */
+interface ConfigCommitGuard {
+  commit(): undefined
+  assertRollbackTarget(target: string): void
+}
+
 function rollbackCommittedPlans(
   committed: PreparedFilePlan[],
   providerRoot: string,
+  guard?: ConfigCommitGuard,
 ): Error[] {
   const rollbackErrors: Error[] = []
   for (const plan of [...committed].reverse()) {
@@ -503,7 +517,10 @@ function rollbackCommittedPlans(
         renameWithTransientRetrySync(
           rollbackPath,
           plan.path,
-          () => assertSafeSourceAndTarget(rollbackPath, plan.path, providerRoot),
+          () => {
+            assertSafeSourceAndTarget(rollbackPath, plan.path, providerRoot)
+            guard?.assertRollbackTarget(plan.path)
+          },
         )
         rollbackCopyCreated = false
       } catch (error) {
@@ -520,6 +537,7 @@ function rollbackCommittedPlans(
     } else {
       try {
         assertSafeConfigPath(plan.path, providerRoot, 'file')
+        guard?.assertRollbackTarget(plan.path)
         removeIfPresent(plan.path)
       } catch (error) {
         rollbackErrors.push(error instanceof Error ? error : new Error(String(error)))
@@ -535,6 +553,7 @@ function cleanupPreparedPlans(
 ): Error[] {
   const cleanupErrors: Error[] = []
   for (const plan of prepared) {
+    if (!plan.ownsTemporaryPath) continue
     try {
       assertSafeConfigPath(plan.temporaryPath, providerRoot, 'file')
       removeIfPresent(plan.temporaryPath)
@@ -555,6 +574,7 @@ export function executeFilePlans(
   // 留过），照 rotate 留着、一起轮换。
   // 写回的那份已经是 UTF-8，下回再换线路就照常删，留下的不会越攒越多。
   backupRetention: 'rotate' | 'discard' = 'rotate',
+  guard?: ConfigCommitGuard,
 ): NativeConfigSaveResult {
   // config:get 几秒内接着用的那份到此作废（config-read-cache.ts）。这里从头到尾是同步的，开头记一笔就够：
   // 写完之前没人插得进来读；写不成回滚了也照样作废，多重读一遍不要紧。
@@ -570,12 +590,7 @@ export function executeFilePlans(
 
   try {
     // No target is touched until every new file has been written successfully.
-    for (const plan of prepared) {
-      if (isRemovePlan(plan)) continue
-      assertSafeConfigPath(plan.path, providerRoot, 'parent')
-      fs.mkdirSync(path.dirname(plan.path), { recursive: true })
-      writeDurableUtf8(plan.temporaryPath, plan.content, providerRoot)
-    }
+    for (const plan of prepared) stageFilePlan(plan, providerRoot)
     for (const plan of prepared) {
       if (plan.backupPath) {
         assertSafeSourceAndTarget(plan.path, plan.backupPath, providerRoot)
@@ -583,9 +598,6 @@ export function executeFilePlans(
       }
     }
     for (const [index, plan] of prepared.entries()) {
-      // Removal moves the file aside instead of deleting it, so the rollback
-      // below can still put the .bak copy back; the cleanup after a full commit
-      // deletes the moved-aside file together with the other temporaries.
       const [source, target] = isRemovePlan(plan) ? [plan.path, plan.temporaryPath] : [plan.temporaryPath, plan.path]
       assertSafeSourceAndTarget(source, target, providerRoot)
       // A hook may re-read what this save was computed from (external-tool-config
@@ -595,11 +607,15 @@ export function executeFilePlans(
         hooks.beforeReplace?.(plan.path, index)
         assertSafeSourceAndTarget(source, target, providerRoot)
       })
+      // A removal moves the original aside. A write consumes its temporary
+      // name, which can be reused immediately, even if a later step fails.
+      plan.ownsTemporaryPath = isRemovePlan(plan)
       committed.push(plan)
     }
+    guard?.commit()
   } catch (error) {
     const recoveryErrors = [
-      ...rollbackCommittedPlans(committed, providerRoot),
+      ...rollbackCommittedPlans(committed, providerRoot, guard),
       ...cleanupPreparedPlans(prepared, providerRoot),
     ]
     if (recoveryErrors.length) {

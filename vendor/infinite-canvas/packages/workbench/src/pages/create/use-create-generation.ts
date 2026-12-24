@@ -167,7 +167,7 @@ export function useCreateGeneration(records: RecordsApi, pageSignal: { current: 
         const activeConfig = { ...config, ...options.overrides };
         const model = activeConfig.imageModel || activeConfig.model;
         if (getModelConfigIssue(activeConfig, model)) {
-            openConfigDialog(true, "builtin:channels", model);
+            openConfigDialog(true, "builtin:preferences", model);
             return;
         }
         const count = Math.max(1, Math.min(10, Number(activeConfig.count) || 1));
@@ -253,7 +253,7 @@ export function useCreateGeneration(records: RecordsApi, pageSignal: { current: 
         const activeConfig = { ...config, ...options.overrides };
         const model = activeConfig.videoModel || activeConfig.model;
         if (getModelConfigIssue(activeConfig, model)) {
-            openConfigDialog(true, "builtin:channels", model);
+            openConfigDialog(true, "builtin:preferences", model);
             return;
         }
         if (generating.current) return;
@@ -309,7 +309,7 @@ export function useCreateGeneration(records: RecordsApi, pageSignal: { current: 
         const activeConfig = { ...config, ...options.overrides };
         const model = activeConfig.audioModel || activeConfig.model;
         if (getModelConfigIssue(activeConfig, model)) {
-            openConfigDialog(true, "builtin:channels", model);
+            openConfigDialog(true, "builtin:preferences", model);
             return;
         }
         if (generating.current) return;

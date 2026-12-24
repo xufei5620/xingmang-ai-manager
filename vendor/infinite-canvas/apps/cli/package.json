@@ -1,5 +1,5 @@
 {
-  "name": "@basketikun/infinite-canvas",
+  "name": "@infinite-canvas/cli",
   "version": "1.0.0",
   "license": "MIT",
   "type": "module",
@@ -24,7 +24,6 @@
     "axios": "^1.16.0",
     "express": "^5.1.0",
     "fs-native-extensions": "^1.5.3",
-    "npm-package-arg": "^13.0.0",
     "open": "^11.0.4",
     "semver": "^7.7.0",
     "winston": "^3.19.0",

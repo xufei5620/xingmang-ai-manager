@@ -8,6 +8,9 @@ import { app, type BrowserWindow, clipboard, ClipboardItem, dialog, Menu, native
 import { AccountCredentialStore } from '../account-credential-store'
 import { createAccountUsageTracker } from '../account-usage-tracker'
 import { createActiveIdentityReader } from '../active-identity'
+import type { AccountWorkGate } from '../account-work-gate'
+import { createHarnessAccountStore } from '../harness-account-store'
+import { createHarnessService } from '../harness-service'
 import { createAiAssetChangeNotifier } from '../ai-asset-change-notifier'
 import { AiAssetMetadataStore } from '../ai-asset-metadata-store'
 import { createAiAssetProtocolHandler } from '../ai-asset-protocol'
@@ -159,12 +162,13 @@ export interface RealmBusinessesOptions {
   /** 开发版的 AI 作品默认存在项目目录下（resolveAiOutputRoot），由 main.ts 按它自己所在的位置给。 */
   projectRoot: string
   accounts: Pick<RealmAccountService, 'client' | 'getSiteId' | 'assertReady'>
+  accountWork: AccountWorkGate
   /** 作品库通知每次发送时才取仍在显示可信页面的主窗口。 */
   mainWindow: () => BrowserWindow | null
   onAccountUsageChanged: (event: AccountUsageChangedEvent) => void
   sendChatStream: (senderId: number, event: AiChatStreamEvent) => boolean
   credentialPersistence: CredentialPersistence
-  systemService: Pick<SystemService, 'fetchAvailableModels'>
+  systemService: Pick<SystemService, 'fetchAvailableModels' | 'harnessRuntime'>
   readAccountGroupHints: () => Promise<AccountGroupHints | null>
   readDocumentsDirectory: () => string | null
   /** 新建画布项目默认放的「文档 › 星芒画布」；「迁移到新电脑」导入的画布项目也放这里。 */
@@ -189,11 +193,12 @@ export function createRealmBusinesses(options: RealmBusinessesOptions) {
       if (accounts.getSiteId() !== siteId) throw new Error('账号刚刚切换，请重试')
       return accounts.client
     })
+    const identities = createActiveIdentityReader(definition, {
+      getSessionState: () => accountService.getSessionState(),
+      getSessionRevision: () => accountService.getSessionRevision!(),
+    })
     const onAiRequestStarted = createAccountUsageTracker({
-      identities: createActiveIdentityReader(definition, {
-        getSessionState: () => accountService.getSessionState(),
-        getSessionRevision: () => accountService.getSessionRevision!(),
-      }),
+      identities,
       assertReady: accounts.assertReady,
       emit: options.onAccountUsageChanged,
     })
@@ -204,6 +209,11 @@ export function createRealmBusinesses(options: RealmBusinessesOptions) {
     const chatCredentials = createChatCredentialCoordinator({ accountService, keyStore: chatKeyStore, modelService: {
       fetchAvailableModels: (apiKey, options) => systemService.fetchAvailableModels(apiKey, { ...options, routed: true }),
     }, loadAccountGroupHints: readAccountGroupHints })
+    const harness = createHarnessService({
+      userDataPath: managerDataDirectory, identities, accountWork: options.accountWork,
+      store: createHarnessAccountStore({ userDataPath: managerDataDirectory, storage: safeStorage }),
+      credentialPersistence, runtime: systemService.harnessRuntime, chatCredentials,
+    })
     // 1.0 启动和恢复登录时只定位旧作品。即使只是选目录，也不能建目录试写或把旧作品搬回来。
     // 用户主动生成时仍由对应的服务在扣费前检查写入能力。
     const aiOutputRoot = roots.assetOutputDirectory(resolveAiOutputRoot({
@@ -712,7 +722,7 @@ export function createRealmBusinesses(options: RealmBusinessesOptions) {
         sceneSources: (userId, assetId, projectId) => canvasProjectAssets.readImageOwned(userId, assetId, projectId),
       }),
     })
-    return { accountCredentialStore, managedCliKeyStore, chatKeyStore, chatCredentials, assetStore, videoAssets,
+    return { accountCredentialStore, managedCliKeyStore, chatKeyStore, chatCredentials, harness, assetStore, videoAssets,
       audioAssets, mediaAssets, worksTransfer, canvasPromptPresets, canvasProjects, canvasProjectAssets, notifyAiAssetsChanged,
       chatService, imageService, canvasImageService, videoService, chatVideoService, canvasRuns, assetProtocol, chatAttachments, aiOutputPlacement,
       // 两个站点共用的那一层作品文件夹（设置页量占用用，A08）：用到时才算，算不出来只让那一行没算出来，不拖垮整个账号的服务。

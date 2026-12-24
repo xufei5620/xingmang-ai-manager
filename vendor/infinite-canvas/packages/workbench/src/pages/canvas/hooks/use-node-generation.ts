@@ -268,7 +268,7 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
             try {
                 await observeWebVideo(request, saved.paused ? { ...saved, paused: false } : saved, { previous: saved });
             } catch (error) {
-                if (!automatic && !controller.signal.aborted && !session.signal.aborted && error instanceof ModelExecutionError && error.code === "MODEL_CONFIG_MISSING") openConfigDialog(true, "builtin:channels", saved.model);
+                if (!automatic && !controller.signal.aborted && !session.signal.aborted && error instanceof ModelExecutionError && error.code === "MODEL_CONFIG_MISSING") openConfigDialog(true, "builtin:preferences", saved.model);
                 throw error;
             } finally {
                 if (finishGenerationRequest(node.id, controller)) setRunningNodeId((current) => current === node.id ? null : current);
@@ -364,7 +364,7 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
             if ((definition?.useBuiltinPanel && definition.useBuiltinPanel.mode !== mode) || sourceNode.type === CanvasNodeType.Group) throw new PluginError("PLUGIN_OPERATION_FAILED");
             const generationConfig = buildGenerationConfig(effectiveConfig, sourceNode, mode);
             if (!isAiConfigReady(generationConfig, generationConfig.model)) {
-                openConfigDialog(true, "builtin:channels", generationConfig.model);
+                openConfigDialog(true, "builtin:preferences", generationConfig.model);
                 throw new ModelExecutionError("MODEL_CONFIG_MISSING");
             }
 
@@ -701,7 +701,7 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
                       }
                     : { ...buildGenerationConfig(effectiveConfig, node, node.type === CanvasNodeType.Text ? "text" : node.type === CanvasNodeType.Video ? "video" : node.type === CanvasNodeType.Audio ? "audio" : "image"), count: "1" };
             if (!isAiConfigReady(generationConfig, generationConfig.model)) {
-                openConfigDialog(true, "builtin:channels", generationConfig.model);
+                openConfigDialog(true, "builtin:preferences", generationConfig.model);
                 throw new ModelExecutionError("MODEL_CONFIG_MISSING");
             }
 

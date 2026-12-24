@@ -1,6 +1,7 @@
+import { PROMPTS_ENABLED } from "@infinite-canvas/workbench/services/api/prompts";
 import { FileText, Images, Maximize2, MessageSquare } from "lucide-react";
 
-export const navigationTools = [
+const allNavigationTools = [
     {
         slug: "canvas",
         label: "画布",
@@ -22,3 +23,5 @@ export const navigationTools = [
         icon: FileText,
     },
 ] as const;
+
+export const navigationTools = allNavigationTools.filter((item) => PROMPTS_ENABLED || item.slug !== "prompts");

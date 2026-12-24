@@ -133,7 +133,7 @@ export function CreateAgentGenerationCard({ item, config, log, actions, onConfir
                 {compact ? (item.status === "rejected" ? <p className="text-xs text-muted-foreground">已拒绝这张生成卡片，等 Agent 调整后续操作。</p> : null) : <>
                 <div className="flex flex-wrap items-center gap-2">
                     <ModelPicker config={config} value={panelConfig[meta.modelKey]} capability={meta.capability} className="max-w-[220px]"
-                        onChange={(model) => update(meta.modelKey, model)} onMissingConfig={() => openConfigDialog(true, "builtin:channels")} />
+                        onChange={(model) => update(meta.modelKey, model)} onMissingConfig={() => openConfigDialog(true, "builtin:preferences")} />
                     <Popover>
                         <PopoverTrigger asChild>
                             <Button type="button" variant="outline" className="h-8 min-w-0 rounded-full px-3 font-normal">

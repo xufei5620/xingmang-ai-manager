@@ -11,6 +11,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { trustedCommandEnvironment, windowsSystemExecutable } from './command-runner'
 import type { GitRuntimeInstallProgress, GitRuntimeInstallResult } from './git-runtime-install'
+import { supportsHarnessNode } from './harness-node-version'
 import type { NodeRuntimeInstallRequest } from './ipc-contract'
 import { linuxNodeRuntimeVersion } from './linux-node-runtime'
 import { inspectCommandLineToolsShim } from './macos-command-line-tools'
@@ -148,18 +149,23 @@ export function createRuntimeInstallService(context: ServiceContext, dependencie
   async function installNodeRuntimeOperation(
     target: RendererMessageTarget,
     request: NodeRuntimeInstallRequest,
+    purpose: 'standard' | 'harness' | 'repair-npm' = 'standard',
   ): Promise<NodeRuntimeInstallResult> {
     if (nodeRuntimeInstall.running) throw new Error('Node.js 正在安装中，请等待当前任务完成')
     nodeRuntimeInstall.running = true
     try {
-      const [nodeResult, npmResult] = await Promise.allSettled([inspectNode(), inspectTool('npm')])
+      // Harness 已确认没有合格的配套 npm。此时另找 PATH 上的 npm 既可能误判为装好了，
+      // 也可能正好执行那份没通过校验的脚本。仍查 Node，Windows 要据此选择安装包架构。
+      const [nodeResult, npmResult] = await Promise.allSettled(purpose === 'repair-npm'
+        ? [inspectNode()] : [inspectNode(), inspectTool('npm')])
       const node = buildToolStatusFromSettled(nodeResult)
-      const npm = buildToolStatusFromSettled(npmResult)
-      if (node.detectionFailed || npm.detectionFailed) {
-        throw new Error(node.detectionError ?? npm.detectionError ?? 'Node.js/npm 检测失败，请重新检测后再试')
+      const npm = npmResult ? buildToolStatusFromSettled(npmResult) : null
+      if (node.detectionFailed || npm?.detectionFailed) {
+        throw new Error(node.detectionError ?? npm?.detectionError ?? 'Node.js/npm 检测失败，请重新检测后再试')
       }
       const replaceForCertificates = shouldReplaceNodeForCertificates({ platform, request, node })
-      if (node.installed && node.versionStatus === 'supported' && npm.installed && !replaceForCertificates) {
+      const compatible = purpose === 'standard' ? node.versionStatus === 'supported' : supportsHarnessNode(node.version)
+      if (node.installed && compatible && npm?.installed && !replaceForCertificates) {
         const architecture = process.arch === 'x64' || process.arch === 'arm64' ? process.arch : 'x64'
         const result: NodeRuntimeInstallResult = {
           installed: true,
@@ -491,6 +497,10 @@ export function createRuntimeInstallService(context: ServiceContext, dependencie
 
   return {
     installNodeRuntime,
+    // 只供已占用 runtime:harness 的安装步骤使用。这里再排 runtime:node 会等自己。
+    installHarnessNodeInQueue: (target: RendererMessageTarget, reason?: 'repair-npm') => platform === 'win32'
+      ? installNodeRuntimeOperation(target, {}, reason ?? 'harness')
+      : withDownloadAcceleration(null, () => installNodeRuntimeOperation(target, {}, reason ?? 'harness')),
     inspectWindowsProcessor,
     restartWindows,
     installPythonRuntime,

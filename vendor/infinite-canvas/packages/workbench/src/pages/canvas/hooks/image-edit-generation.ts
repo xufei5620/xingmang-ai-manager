@@ -56,7 +56,7 @@ export function createImageEditCommands(generation: ImageEditGeneration) {
         const config = generate ? { ...buildGenerationConfig(generation.getConfig(), node, "image"), count: "1", ...(mask ? { size: node.metadata?.size || "auto" } : {}) } : undefined;
         if (config && !useConfigStore.getState().isAiConfigReady(config, config.model)) {
             const settings = useConfigStore.getState();
-            settings.openConfigDialog(true, "builtin:channels", config.model);
+            settings.openConfigDialog(true, "builtin:preferences", config.model);
             throw new ModelExecutionError("MODEL_CONFIG_MISSING");
         }
         const metadata = (resource.storageKey ? resource.storageKey === node.metadata?.storageKey : resource.url === node.metadata?.content) ? node.metadata : undefined;

@@ -80,6 +80,10 @@ const LITERAL_FORBIDDEN_RULES = [
   { name: 'express-server-package', re: /@infinite-canvas\/server/ },
   { name: 'web-shell-app', re: /@infinite-canvas\/web/ },
   { name: 'forbidden-heic-to', re: /(?:^|[^a-zA-Z0-9_])heic-to(?:$|[^a-zA-Z0-9_])/i },
+  { name: 'local-api-channels', re: /\/api\/channels(?:[/"'?#]|$)/ },
+  { name: 'local-api-network', re: /\/api\/network(?:[/"'?#]|$)/ },
+  { name: 'local-api-plugins', re: /\/api\/plugins(?:[/"'?#]|$)/ },
+  { name: 'local-http-adapter-path', re: /services\/(?:channels\/http|network\/local|plugins\/http)/ },
 ]
 
 export const CHECKED_SECURITY_RULES = [
@@ -96,6 +100,10 @@ export const CHECKED_SECURITY_RULES = [
   'express-server-package',
   'web-shell-app',
   'forbidden-heic-to',
+  'local-api-channels',
+  'local-api-network',
+  'local-api-plugins',
+  'local-http-adapter-path',
   'svg-inline-script',
   'svg-event-handler',
   'svg-javascript-uri',

@@ -15,10 +15,7 @@ export function createHttpPlugins(): PluginAdapter {
     return {
         list: () => request(""),
         config: () => request("/config"),
-        index: () => request("/index"),
         localDirectory: () => request("/local-directory"),
-        configure: (config) => request("/config", json("PUT", config)),
-        install: (spec, signal) => request("/install", json("POST", spec, signal)),
         inspectPackage: (bytes) => request("/package/inspect", binary(bytes)),
         installPackage: (bytes, signal) => request("/package", binary(bytes, signal)),
         remove: (id) => request(`/${encodeURIComponent(id)}`, { method: "DELETE" }),

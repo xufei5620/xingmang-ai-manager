@@ -22,7 +22,7 @@ import { useCopyText } from "@workbench/hooks/use-copy-text";
 import { useGroupedImagePreview } from "@workbench/hooks/use-grouped-image-preview";
 import { useReferenceImages } from "@workbench/hooks/use-reference-images";
 import { useReferencePaste } from "@workbench/hooks/use-reference-paste";
-import { ALL_PROMPTS_OPTION, type Prompt } from "@workbench/services/api/prompts";
+import { ALL_PROMPTS_OPTION, PROMPTS_ENABLED, type Prompt } from "@workbench/services/api/prompts";
 import { savePromptAssets } from "@workbench/services/prompt-assets";
 import { stageCreateDraft } from "@workbench/services/create/draft";
 import { greeting } from "@workbench/lib/greeting";
@@ -49,7 +49,7 @@ export default function HomePage() {
     const [preparing, setPreparing] = useState(false);
     const [promptDialogOpen, setPromptDialogOpen] = useState(false);
     const [assetPickerOpen, setAssetPickerOpen] = useState(false);
-    const { query: promptsQuery, items: prompts } = usePromptList({ keyword: "", tags: [], category: ALL_PROMPTS_OPTION });
+    const { query: promptsQuery, items: prompts } = usePromptList({ keyword: "", tags: [], category: ALL_PROMPTS_OPTION, enabled: PROMPTS_ENABLED });
     const [selectedPrompt, setSelectedPrompt] = useState<Prompt | null>(null);
     const copyText = useCopyText();
     const pageSignal = useRef(new AbortController());
@@ -164,7 +164,7 @@ export default function HomePage() {
                             read: (signal) => readReference(reference, signal),
                         })), index);
                     }}
-                    onOpenPrompts={() => setPromptDialogOpen(true)}
+                    onOpenPrompts={PROMPTS_ENABLED ? () => setPromptDialogOpen(true) : undefined}
                     onOpenAssets={() => setAssetPickerOpen(true)}
                     openConfigDialog={openConfigDialog}
                 /> : <div>
@@ -193,6 +193,7 @@ export default function HomePage() {
                 </div>}
             </motion.section>
 
+            {PROMPTS_ENABLED ? (
             <section className="mt-16" aria-labelledby="home-materials">
                 <div className="flex items-end justify-between gap-4">
                     <div>
@@ -207,9 +208,14 @@ export default function HomePage() {
                     {promptsQuery.isFetchingNextPage ? "加载中…" : promptsQuery.hasNextPage ? "继续向下滚动加载更多" : "已经到底了"}
                 </p> : null}
             </section>
+            ) : null}
         </div>
-        <PromptDetailDialog prompt={selectedPrompt} onClose={() => setSelectedPrompt(null)} onCopy={(text) => void copyText(text, "提示词已复制")} onSaveAsset={(item) => void savePromptAsset(item)} />
-        <PromptSelectDialog open={promptDialogOpen} onOpenChange={setPromptDialogOpen} onSelect={setPrompt} />
+        {PROMPTS_ENABLED ? (
+            <>
+                <PromptDetailDialog prompt={selectedPrompt} onClose={() => setSelectedPrompt(null)} onCopy={(text) => void copyText(text, "提示词已复制")} onSaveAsset={(item) => void savePromptAsset(item)} />
+                <PromptSelectDialog open={promptDialogOpen} onOpenChange={setPromptDialogOpen} onSelect={setPrompt} />
+            </>
+        ) : null}
         <AssetPickerModal open={assetPickerOpen} parentSignal={pageSignal.current.signal} onInsert={insertPickedAsset} onClose={() => setAssetPickerOpen(false)} />
         {preview ? <ImagePreviewGroup items={preview.items} current={preview.index} open onChange={preview.select} onOpenChange={(open) => { if (!open) preview.close(); }} /> : null}
     </main>;
