@@ -90,3 +90,19 @@ test('xingmang/core stays pure (0 Node or Electron imports) and in sync with ele
     '五项远端开关常量必须与主控定稿完全一致',
   )
 })
+
+test('xingmang/core stays free of credentials, spend caps/estimates, and color layout fields', () => {
+  const coreFiles = walkCodeFiles(path.join(repoRoot, 'xingmang', 'core'))
+  const forbiddenGuards = [
+    { label: 'credential identifier', re: /\b(?:apiKey|accessToken|refreshToken|cookie|password|secret|authorization)\b/i },
+    { label: 'spend-cap or cost-estimate field', re: /\b(?:maxSpend|spendCap|estimatedCost|estimatedFee|costEstimate)\b/i },
+    { label: 'layout color field', re: /(?:^|[\s{,])color\s*[?:]/m },
+  ]
+  for (const file of coreFiles) {
+    const rel = path.relative(repoRoot, file).replaceAll('\\', '/')
+    const source = fs.readFileSync(file, 'utf8')
+    for (const guard of forbiddenGuards) {
+      assert.equal(guard.re.test(source), false, `${rel} 不允许包含 ${guard.label}`)
+    }
+  }
+})
