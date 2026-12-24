@@ -9,7 +9,7 @@
 - **上游来源**：`basketikun/infinite-canvas`
 - **固定版本 / Commit SHA**：`v1.1.0` @ `8f53e3604398534558bf799d9eeb67c7b6e80e0e`
 - **许可证**：MIT License（完整保留于 `vendor/infinite-canvas/LICENSE`，与根仓库专有 `LICENSE` 物理分立）
-- **独立工具链**：`pnpm@12.6.0`（独立 `pnpm-workspace.yaml`；经 `IC-01..IC-08` 清理去掉 `npm-package-arg`/`aws4fetch`/`ipaddr.js` 后，以 `npx --yes pnpm@12.6.0 install --lockfile-only --ignore-scripts` 重生成 `pnpm-lock.yaml` 并验证 `--frozen-lockfile` 零漂移通过）
+- **独立工具链**：`pnpm@12.18.0`（独立 `pnpm-workspace.yaml`；经 `IC-01..IC-08` 清理去掉 `npm-package-arg`/`aws4fetch`/`ipaddr.js` 后，以 `npx --yes pnpm@12.18.0 install --lockfile-only --ignore-scripts` 重生成 `pnpm-lock.yaml` 并验证 `--frozen-lockfile` 零漂移通过；按 2562-7 升级直接与传递依赖锁并将独立锁文件纳入 `npm run audit:vendor` 门禁）
 - **裁剪统计**：上游 919 个跟踪文件 → 纳入版本控制 **663 个上游留存文件** + **3 个 `XINGMANG-HOOK` 构建脚本** = **666 个文件**，累计裁剪 **256 个上游文件**（其中 `M0-12a` 引入期排除 102 个外围/忽略文件；「新画布清理」按 `07-orca-debrand-checklist.md` §3.3 与 `2597-6` 再删除 154 个文件并清理修订 69 个文件）。
 
 ### 1.1 裁剪排除清单（外围文件 + `IC-01` ~ `IC-08` / `2597-6` 清理剔除）
@@ -23,13 +23,13 @@
 - `plugins/webdav-sync/`（WebDAV 云同步插件，9 个文件）、`packages/workbench/public/sponsors/`（12 枚赞助商图标）
 - 上游根目录 `CHANGELOG.md`、`SECURITY.md` 与 `packages/` 内的远端提示词来源、远程插件市场与 SW 模块代理（`plugin-market.tsx`、`config-plugins.tsx`、`plugin-files-sw.js`）、S3 对象存储直传（`object-storage*`）、自建渠道/本机代理设置及 URL 导入导出（`channel-sponsors.ts`、`config-channels.tsx`、`channel-editor-panel.tsx`、`model-select-modal.tsx`、`model-call-select-modal.tsx`、`model-script-editor.tsx`、`channel-segments.tsx`、`config-local-proxy.tsx`、`config-external-agent.tsx`、`local-proxy.ts`、`network/browser.ts`、`config-file.ts`、`public/config.js`、`use-version-check.ts`、`version-release-modal.*`、`github-link.tsx`、`lib/release.ts` 等，合计 37 个包内文件 + 2 个根文档，总计本轮删除 154 个文件）
 
-> 注：保留全部有效 workspace 包源码、`pnpm-workspace.yaml` 与完整 `pnpm-lock.yaml`，保证 `pnpm@12.6.0 install --frozen-lockfile` 零锁漂移通过；`REQUIRED_IC_IMPORTERS`（`'.'`、`'apps/cli'`、`'packages/model-runtime'`、`'packages/shared'`、`'packages/workbench'`）保持不变。
+> 注：保留全部有效 workspace 包源码、`pnpm-workspace.yaml` 与完整 `pnpm-lock.yaml`，保证 `pnpm@12.18.0 install --frozen-lockfile` 零锁漂移通过；`REQUIRED_IC_IMPORTERS`（`'.'`、`'apps/cli'`、`'packages/model-runtime'`、`'packages/shared'`、`'packages/workbench'`）保持不变。
 
 ### 1.2 `XINGMANG-HOOK` 变更清单
 
 | 路径 | 上游基线状态 | 变更类型 | 负责人 | 说明与安全约束 |
 | :--- | :--- | :---: | :---: | :--- |
-| `vendor/infinite-canvas/package.json` | `@8f53e360` | 修改 | G | 在 `scripts` 增加 `"build:xm": "node scripts/build-xm-ui.mjs"`，保留 `"packageManager": "pnpm@12.6.0"`；移除已删 `apps/{docs,web,desktop}` 对应脚本并改 `@infinite-canvas/cli` filter |
+| `vendor/infinite-canvas/package.json` | `@8f53e360` | 修改 | G | 在 `scripts` 增加 `"build:xm": "node scripts/build-xm-ui.mjs"`，保留 `"packageManager": "pnpm@12.18.0"`（2562-7 由 12.6.0 升级）；移除已删 `apps/{docs,web,desktop}` 对应脚本并改 `@infinite-canvas/cli` filter |
 | `vendor/infinite-canvas/scripts/build-xm-ui.mjs` | 新增 | 新增 | G | 独立构建 `apps/cli/ui` 纯渲染产物，参数固定输出至 `dist-xm-ui/`（构建前拒止 `--outDir` 等未知参数），先写临时目录并执行 JS TS-AST 与非 JS 产物（HTML 内联脚本、SVG、CSS、扩展/无后缀文本）安全扫描，通过后原子替换，任一步失败同步清除临时目录与 `dist-xm-ui/` |
 | `vendor/infinite-canvas/scripts/xm-ui.vite.config.ts` | 新增 | 新增 | G | `build:xm` 专用 Vite 配置包装器：通过 `enforce: 'pre'` 插件重定向动态脚本入口至安全桩模块，将 `plugins/runtime.ts`（外源插件动态 `import()`）与 `react-router`（`loadRouteModule` 等路由动态 `import()`）替换为显式拒绝，并经 `xmStripUpstreamSdkDefaultUrls()` 将打包进 `@ai-sdk/openai` 的未用 fallback 默认串替换为 `""`（均在 `buildEnd` 严格断言替换计数） |
 | `vendor/infinite-canvas/scripts/xm-model-script-stub.ts` | 新增 | 新增（~75 行） | G | 动态脚本隔离桩模块：保留 `buildModelApiUrl` 与 `normalizePluginImages` 纯函数，调用 `runScript` 直接拒止并彻底剔除 `new Function` 与运行时脚本执行链 |

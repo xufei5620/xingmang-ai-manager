@@ -27,7 +27,7 @@ export const nodeAppearanceSchema: z.ZodType<CanvasNodeAppearance> = z.object({ 
 export const nodes = point<CanvasNodeDefinition>("nodes", "project", z.object({
     type: id, title, icon: z.unknown(), description: z.string().optional(),
     defaultSize: z.object({ width: z.number().finite(), height: z.number().finite() }),
-    defaultMetadata: z.record(z.unknown()).optional(), minimapColor: z.string().optional(),
+    defaultMetadata: z.record(z.string(), z.unknown()).optional(), minimapColor: z.string().optional(),
     showInCreateMenu: z.boolean().optional(), hasSourceHandle: z.boolean().optional(), hidePanel: z.boolean().optional(),
     appearance: z.union([nodeAppearanceSchema, callback]).optional(), contentOverflow: z.enum(["hidden", "visible"]).optional(), panelPresentation: z.literal("fullscreen").optional(), autoOpenPanel: z.boolean().optional(), interactionToggle: z.boolean().optional(),
     useBuiltinPanel: z.object({ mode: z.enum(["image", "video", "text", "audio"]), promptPrefix: z.string().optional(), writeBackToSelf: z.boolean().optional(), imageAspectRatio: z.string().regex(/^\d+:\d+$/).optional() }).optional(),
@@ -95,7 +95,10 @@ export const themes = point<PluginAppearance>("themes", "application", pluginApp
 export const canvasSelectionSchema: z.ZodType<CanvasSelection> = z.object({ nodeIds: z.array(z.string()), connectionId: z.string().nullable() }).strict();
 export const canvasViewportSchema = z.object({ x: z.number().finite(), y: z.number().finite(), k: z.number().finite().positive() }).strict();
 /** 文档由事务边界校验，此处只检查会话快照外形并保留缓存身份。 */
-export const canvasSnapshotSchema = z.custom<CanvasSnapshot>((value) => Boolean(value && typeof value.projectId === "string" && typeof value.revision === "number" && Array.isArray(value.nodes) && Array.isArray(value.connections) && Array.isArray(value.selection?.nodeIds) && (value.selection.connectionId === null || typeof value.selection.connectionId === "string") && typeof value.viewport?.x === "number" && typeof value.viewport.y === "number" && typeof value.viewport.k === "number" && typeof value.canUndo === "boolean" && typeof value.canRedo === "boolean"));
+export const canvasSnapshotSchema = z.custom<CanvasSnapshot>((value) => {
+    const snapshot = value as (Partial<CanvasSnapshot> & { selection?: { nodeIds?: unknown; connectionId?: unknown }; viewport?: { x?: unknown; y?: unknown; k?: unknown } }) | null;
+    return Boolean(snapshot && typeof snapshot.projectId === "string" && typeof snapshot.revision === "number" && Array.isArray(snapshot.nodes) && Array.isArray(snapshot.connections) && Array.isArray(snapshot.selection?.nodeIds) && (snapshot.selection?.connectionId === null || typeof snapshot.selection?.connectionId === "string") && typeof snapshot.viewport?.x === "number" && typeof snapshot.viewport?.y === "number" && typeof snapshot.viewport?.k === "number" && typeof snapshot.canUndo === "boolean" && typeof snapshot.canRedo === "boolean");
+});
 const canvasTransactionSchema = z.object({ ops: z.array(canvasDocumentOpSchema), selection: canvasSelectionSchema.optional(), viewport: canvasViewportSchema.optional() }).strict();
 
 export const canvasSession = defineCapability<CanvasSessionCapability>({
