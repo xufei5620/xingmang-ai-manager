@@ -94,6 +94,16 @@ export function createMockAppCenterService(reader: MockAppCenterStateReader): Mo
 
   let activeDispatchRevision: number | null = null
   let sameRevisionQueue: AppCenterDomainEvent[] = []
+  let stateOpChain: Promise<void> = Promise.resolve()
+
+  function enqueueSerialized<T>(fn: () => Promise<T>): Promise<T> {
+    const run = stateOpChain.then(fn, fn)
+    stateOpChain = run.then(
+      () => undefined,
+      () => undefined,
+    )
+    return run
+  }
 
   function dispatchSingleEvent(event: AppCenterDomainEvent): void {
     if (event.sessionRevision !== reader.getSessionRevision()) {
@@ -491,45 +501,59 @@ export function createMockAppCenterService(reader: MockAppCenterStateReader): Mo
         return uiErr('APP_NOT_FOUND', '未找到对应的应用页面。')
       }
       const startRev = reader.getSessionRevision()
-      const snapRes = await collectSnapshotForApp(input.appId, lease, startRev, {
-        viewActiveOverride: input.visible,
-      })
-      if (!snapRes.ok) return snapRes
-      if (!isLeaseStillCurrent(lease, startRev)) {
-        return accountSwitchedErr()
-      }
+      return enqueueSerialized(async () => {
+        if (!isLeaseStillCurrent(lease, startRev)) {
+          return accountSwitchedErr()
+        }
+        const snapRes = await collectSnapshotForApp(input.appId, lease, startRev, {
+          viewActiveOverride: input.visible,
+        })
+        if (!snapRes.ok) return snapRes
+        if (!isLeaseStillCurrent(lease, startRev)) {
+          return accountSwitchedErr()
+        }
 
-      if (input.visible) {
-        visibleApps.add(input.appId)
-        activeAppId = input.appId
-      } else {
-        visibleApps.delete(input.appId)
-      }
+        if (input.visible) {
+          visibleApps.delete(input.appId)
+          visibleApps.add(input.appId)
+          activeAppId = input.appId
+        } else {
+          visibleApps.delete(input.appId)
+          if (activeAppId === input.appId && visibleApps.size > 0) {
+            const visibleList = [...visibleApps]
+            activeAppId = visibleList[visibleList.length - 1]!
+          }
+        }
 
-      const eventsToEmit: AppCenterDomainEvent[] = [
-        {
-          type: 'view-visibility-changed',
-          sessionRevision: startRev,
+        const eventsToEmit: AppCenterDomainEvent[] = [
+          {
+            type: 'view-visibility-changed',
+            sessionRevision: startRev,
+            appId: input.appId,
+            visible: input.visible,
+            activeAppId,
+          },
+        ]
+        if (input.visible) {
+          eventsToEmit.push({
+            type: 'app-resume-updated',
+            sessionRevision: startRev,
+            snapshot: cloneSnapshot(snapRes.data),
+          })
+        }
+        emitSequence(startRev, eventsToEmit)
+
+        if (!isLeaseStillCurrent(lease, startRev)) {
+          return accountSwitchedErr()
+        }
+
+        return uiOk<AppCenterViewVisibilityResult>({
           appId: input.appId,
           visible: input.visible,
-          activeAppId,
-        },
-      ]
-      if (input.visible) {
-        eventsToEmit.push({
-          type: 'app-resume-updated',
-          sessionRevision: startRev,
-          snapshot: cloneSnapshot(snapRes.data),
+          backgroundTasksPreserved: true,
+          cancelledCount: 0,
+          resumeSnapshot: cloneSnapshot(snapRes.data),
         })
-      }
-      emitSequence(startRev, eventsToEmit)
-
-      return uiOk<AppCenterViewVisibilityResult>({
-        appId: input.appId,
-        visible: input.visible,
-        backgroundTasksPreserved: true,
-        cancelledCount: 0,
-        resumeSnapshot: cloneSnapshot(snapRes.data),
       })
     },
 
@@ -553,6 +577,9 @@ export function createMockAppCenterService(reader: MockAppCenterStateReader): Mo
         sessionRevision: currentRev,
         state: cloneOverlayState(state),
       })
+      if (!isLeaseStillCurrent(lease, currentRev)) {
+        return accountSwitchedErr()
+      }
       return uiOk(cloneOverlayState(state))
     },
 
@@ -567,24 +594,39 @@ export function createMockAppCenterService(reader: MockAppCenterStateReader): Mo
         return uiErr('ALERT_NOT_FOUND', '未找到要确认的后台提醒。')
       }
       const startRev = reader.getSessionRevision()
-      const snapRes = await collectSnapshotForApp(input.appId, lease, startRev, {
-        acknowledgedAlertId: input.alertId,
+      return enqueueSerialized(async () => {
+        if (!isLeaseStillCurrent(lease, startRev)) {
+          return accountSwitchedErr()
+        }
+        const snapRes = await collectSnapshotForApp(input.appId, lease, startRev, {
+          acknowledgedAlertId: input.alertId,
+        })
+        if (!snapRes.ok) return snapRes
+        if (!isLeaseStillCurrent(lease, startRev)) {
+          return accountSwitchedErr()
+        }
+        const latestExisting = alertsById.get(input.alertId)
+        if (!latestExisting || latestExisting.appId !== input.appId) {
+          return uiErr('ALERT_NOT_FOUND', '未找到要确认的后台提醒。')
+        }
+        alertsById.set(input.alertId, { ...latestExisting, acknowledged: true })
+        const rebuiltSnap: AppCenterAppResumeSnapshot = {
+          ...snapRes.data,
+          isViewActive: visibleApps.has(input.appId),
+          recentAlerts: [...alertsById.values()]
+            .filter((a) => a.appId === input.appId)
+            .map(cloneAlert),
+        }
+        emit({
+          type: 'app-resume-updated',
+          sessionRevision: startRev,
+          snapshot: cloneSnapshot(rebuiltSnap),
+        })
+        if (!isLeaseStillCurrent(lease, startRev)) {
+          return accountSwitchedErr()
+        }
+        return uiOk(cloneSnapshot(rebuiltSnap))
       })
-      if (!snapRes.ok) return snapRes
-      if (!isLeaseStillCurrent(lease, startRev)) {
-        return accountSwitchedErr()
-      }
-      const latestExisting = alertsById.get(input.alertId)
-      if (!latestExisting || latestExisting.appId !== input.appId) {
-        return uiErr('ALERT_NOT_FOUND', '未找到要确认的后台提醒。')
-      }
-      alertsById.set(input.alertId, { ...latestExisting, acknowledged: true })
-      emit({
-        type: 'app-resume-updated',
-        sessionRevision: startRev,
-        snapshot: cloneSnapshot(snapRes.data),
-      })
-      return uiOk(cloneSnapshot(snapRes.data))
     },
 
     subscribe(listener): UiUnsubscribe {
