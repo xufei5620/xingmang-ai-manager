@@ -1,3 +1,4 @@
+import type { ServiceStatus } from './service-status'
 import type { UpdateDownloadMeasure, UpdateSnapshot } from './updater'
 
 /**
@@ -7,7 +8,8 @@ import type { UpdateDownloadMeasure, UpdateSnapshot } from './updater'
  * 一条「主程序更新状态：downloading」，十分钟的下载就是五百多条一模一样的记录，反馈
  * 报告附的最近 600 条被它挤满，下载之前发生了什么反倒看不到（第二十六批 B：一份
  * Windows 报告里占了 505 条）。现在只在阶段、找到的版本、错误、失败步骤变了时记；下载
- * 进度按 10% 一档，过了一档才再记一条。界面照常收到每一份快照，只是日志少记。
+ * 进度按 10% 一档，过了一档才再记一条。「必须更新」的要求可以在同一阶段内改变，也要单独记。
+ * 界面照常收到每一份快照，只是日志少记。
  */
 
 /** 下载中按 10% 分档；还没报进度的那一刻算第 0 档，免得开头多出一条 0%。 */
@@ -22,6 +24,7 @@ export function updateStateLogKey(snapshot: UpdateSnapshot): string {
   return JSON.stringify([
     snapshot.phase,
     snapshot.availableVersion,
+    snapshot.requiredVersion ?? null,
     snapshot.error,
     snapshot.failedStep ?? null,
     downloadProgressStep(snapshot),
@@ -37,8 +40,22 @@ export function buildUpdateStateLogDetail(snapshot: UpdateSnapshot): Record<stri
     phase: snapshot.phase,
     currentVersion: snapshot.currentVersion,
     availableVersion: snapshot.availableVersion,
+    requiredVersion: snapshot.requiredVersion ?? null,
     ...(percent === null ? {} : { percent }),
     error: snapshot.error,
+  }
+}
+
+/** 状态文件可能只限制别的平台。本机是否拦截以应用这份状态后的快照为准。 */
+export function buildServiceStatusVersionLogDetail(status: ServiceStatus | null, snapshot: UpdateSnapshot): Record<string, unknown> {
+  const requiredVersion = snapshot.requiredVersion ?? null
+  // 读不到或验签没过时沿用上一次的要求，不能把这次没拿到的下限记成主动撤回（null）。
+  if (!status) return { statusReadFailed: true, requiredVersion }
+  if (status.releaseGuardRejected) return { requiredVersion }
+  return {
+    minimumVersion: status.minimumVersion ?? null,
+    ...(status.minimumVersionPlatforms ? { minimumVersionPlatforms: status.minimumVersionPlatforms } : {}),
+    requiredVersion,
   }
 }
 
