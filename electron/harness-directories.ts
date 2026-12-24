@@ -19,9 +19,13 @@ interface HarnessDirectoryInput {
   homeDirectory?: string
 }
 
-interface HarnessDirectories {
+interface HarnessDirectoryPreview {
+  userDataPath: string
   dshHome: string
   sessionsDirectory: string
+}
+
+interface HarnessDirectories extends Omit<HarnessDirectoryPreview, 'userDataPath'> {
   sessionArgs: string[]
 }
 
@@ -50,12 +54,19 @@ function absoluteDirectory(value: string): string {
   return path.resolve(value)
 }
 
-function originalHome(env: NodeJS.ProcessEnv, homeDirectory?: string): string {
+function originalHome({ env = process.env, homeDirectory }: HarnessDirectoryInput) {
   const keys = process.platform === 'win32' ? Object.keys(env).filter((key) => key.toUpperCase() === 'DSH_HOME') : []
   if (keys.length > 1) throw new Error()
   const custom = env[keys[0] ?? 'DSH_HOME']
-  if (custom !== undefined && !/^ *$/.test(custom)) return absoluteDirectory(custom)
-  return path.join(absoluteDirectory(homeDirectory ?? os.homedir()), '.dsh')
+  if (custom !== undefined && !/^ *$/.test(custom)) {
+    const requested = absoluteDirectory(custom)
+    return { requested, resolved: requested }
+  }
+  // Only the default home prefix can have moved. Never ask the relocation
+  // policy to follow .dsh, sessions or any component of an explicit DSH_HOME.
+  const home = absoluteDirectory(homeDirectory ?? os.homedir())
+  const prefix = absoluteDirectory(resolveRelocatedPath(home))
+  return { requested: path.join(home, '.dsh'), resolved: path.join(prefix, '.dsh') }
 }
 
 function assertDirect(target: string): void {
@@ -113,9 +124,13 @@ function directoryIdentity(directory: string, previous?: fs.BigIntStats): fs.Big
   return stat
 }
 
-/** Main process only. The caller authorizes the session and captures its owner and source before entry. */
+/** Main process only. Callers supply the validated root, owner and source. */
+export function harnessProfileDirectory(userDataPath: string, owner: RealmAccountOwner, source: HarnessBillingSource): string {
+  return path.join(userDataPath, 'orca', owner.realmId, 'user-' + owner.userId, 'harness', source)
+}
+
 /** Preview and validate the exact private profile without creating it or the customer's history. */
-export function resolveHarnessDirectories(input: HarnessDirectoryInput): Pick<HarnessDirectories, 'dshHome' | 'sessionsDirectory'> {
+export function resolveHarnessDirectories(input: HarnessDirectoryInput): HarnessDirectoryPreview {
   try {
     const { owner, source, isCurrent } = input
     assertCurrent(isCurrent)
@@ -123,18 +138,17 @@ export function resolveHarnessDirectories(input: HarnessDirectoryInput): Pick<Ha
     const realmId = requireAccountRealm(owner.realmId)
     const userId = requireRealmUserId(owner.userId)
     if (source !== 'xingmang-account' && source !== 'customer-own-credential') throw new Error()
-    const original = originalHome(input.env ?? process.env, input.homeDirectory)
+    const original = originalHome(input)
     const userData = absoluteDirectory(input.userDataPath)
-    assertSeparate(original, userData)
-    // Only the app's data root can use the established user-profile relocation policy.
+    assertSeparate(original.requested, userData)
     const root = absoluteDirectory(resolveRelocatedPath(userData))
-    assertSeparate(canonicalDirectory(original), canonicalDirectory(root))
-    const dshHome = path.join(root, 'orca', realmId, 'user-' + userId, 'harness', source)
-    const sessionsDirectory = path.join(original, 'sessions')
+    assertSeparate(canonicalDirectory(original.resolved), canonicalDirectory(root))
+    const dshHome = harnessProfileDirectory(root, { realmId, userId }, source)
+    const sessionsDirectory = path.join(original.resolved, 'sessions')
     canonicalDirectory(sessionsDirectory)
     canonicalDirectory(dshHome)
     if (localPathPresentSync(dshHome)) assertPrivateTree(dshHome)
-    return { dshHome, sessionsDirectory }
+    return { dshHome, sessionsDirectory, userDataPath: root }
   } catch (error) {
     if (error instanceof StaleLeaseError) throw error
     throw new Error('无法安全准备 DeepSeek Harness 对话目录')
@@ -144,19 +158,25 @@ export function resolveHarnessDirectories(input: HarnessDirectoryInput): Pick<Ha
 export async function prepareHarnessDirectories(input: HarnessDirectoryInput): Promise<HarnessDirectories> {
   try {
     const { isCurrent } = input
-    const { dshHome, sessionsDirectory } = resolveHarnessDirectories(input)
-    const root = absoluteDirectory(resolveRelocatedPath(input.userDataPath))
+    const { dshHome, sessionsDirectory, userDataPath: root } = resolveHarnessDirectories(input)
     const original = path.dirname(sessionsDirectory)
     const patch = path.join(dshHome, patchName)
 
-    assertCurrent(isCurrent)
+    // Use only the previewed paths. A moved profile can be retargeted even
+    // while the two original directories still pass their identity checks.
+    function checkRoots(): void {
+      assertCurrent(isCurrent)
+      if (originalHome(input).resolved !== original || resolveRelocatedPath(input.userDataPath) !== root) throw new Error()
+    }
+
+    checkRoots()
     const home = ensureDirectory(dshHome)
     // Creation can give a previously missing directory a new short-name alias.
+    checkRoots()
     assertSeparate(canonicalDirectory(original), fs.realpathSync.native(root))
-    assertCurrent(isCurrent)
     const sessions = ensureDirectory(sessionsDirectory)
     function recheck(): void {
-      assertCurrent(isCurrent)
+      checkRoots()
       directoryIdentity(dshHome, home)
       directoryIdentity(sessionsDirectory, sessions)
       assertSeparate(fs.realpathSync.native(original), fs.realpathSync.native(root))
@@ -173,7 +193,7 @@ export async function prepareHarnessDirectories(input: HarnessDirectoryInput): P
     await writeAtomicSafeUtf8File(patch, content, label, { beforeReplace: recheck })
     recheck()
     if (readSafeUtf8FileSync(patch, label, Buffer.byteLength(content)) !== content) throw new Error()
-    assertCurrent(isCurrent)
+    checkRoots()
     return { dshHome, sessionsDirectory, sessionArgs: ['--patch', patch] }
   } catch (error) {
     if (error instanceof StaleLeaseError) throw error

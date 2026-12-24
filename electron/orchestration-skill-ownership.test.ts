@@ -33,6 +33,28 @@ function fixture() {
   return { root, input, file, dir, records, receipt }
 }
 
+function harnessFixture() {
+  const { root, input, records, receipt } = fixture()
+  function profile(userId: string) {
+    const sourceId = 'xingmang-account'
+    const skillsDirectory = path.join(input.userDataPath, 'orca', owner.realmId, 'user-' + userId, 'harness', sourceId, 'skills')
+    return { ...input, owner: { ...owner, userId }, toolId: 'dsh', sourceId, skillsDirectory }
+  }
+  const original = profile(owner.userId)
+  const file = path.join(original.skillsDirectory, 'orchestration', 'SKILL.md')
+  const digest = (text: string) => createHash('sha256').update(text).digest('hex')
+  const legacy = path.join(records, digest('dsh') + '.json')
+  // Reconstruct the old one-per-tool receipt, including the exact file and receipt identities.
+  function useLegacyReceipt() {
+    const current = receipt()
+    if (current !== legacy) fs.renameSync(current, legacy)
+    const record = JSON.parse(fs.readFileSync(legacy, 'utf8'))
+    fs.writeFileSync(legacy, JSON.stringify({ ...record, receiptPathHash: digest(legacy) }))
+    return current
+  }
+  return { original, other: profile('72'), file, legacy, useLegacyReceipt }
+}
+
 afterEach(() => {
   vi.restoreAllMocks()
   setRelocatedFolderPolicy(null)
@@ -40,6 +62,82 @@ afterEach(() => {
 })
 
 describe('Orchestration skill ownership', () => {
+  it('recognizes a verified legacy DSH receipt without claiming it for another profile', async () => {
+    const { original, other, legacy, file, useLegacyReceipt } = harnessFixture()
+    expect(await install(original)).toEqual({ status: 'installed' })
+    useLegacyReceipt()
+    const bytes = fs.readFileSync(legacy)
+    expect(await install(other)).toEqual({ status: 'installed' })
+    expect(await install(original)).toEqual({ status: 'already-installed' })
+    expect(await uninstall(other)).toEqual({ status: 'uninstalled' })
+    expect(fs.readFileSync(legacy)).toEqual(bytes)
+    expect(await uninstall(original)).toEqual({ status: 'uninstalled' })
+    expect(fs.existsSync(file)).toBe(false)
+    expect(fs.existsSync(legacy)).toBe(false)
+  })
+
+  it('preserves a legacy DSH installation on conflicting records or a missing original', async () => {
+    const { original, file, legacy, useLegacyReceipt } = harnessFixture()
+    await install(original)
+    const current = useLegacyReceipt()
+    const bytes = fs.readFileSync(legacy)
+    expect(current).not.toBe(legacy)
+    fs.writeFileSync(current, 'another receipt')
+    expect(await uninstall(original)).toEqual({ status: 'preserved' })
+    expect(fs.readFileSync(file, 'utf8')).toBe(content)
+    expect(fs.readFileSync(current, 'utf8')).toBe('another receipt')
+    fs.unlinkSync(current)
+    fs.unlinkSync(file)
+    fs.rmdirSync(path.dirname(file))
+    expect(await install(original)).toEqual({ status: 'preserved' })
+    expect(fs.existsSync(file)).toBe(false)
+    expect(fs.readFileSync(legacy)).toEqual(bytes)
+  })
+
+  it('does not ignore ambiguous legacy DSH bindings when the original directory is missing', async () => {
+    const { original, file, legacy, useLegacyReceipt } = harnessFixture()
+    await install(original)
+    useLegacyReceipt()
+    const old = fs.readFileSync(legacy, 'utf8')
+    // A second pair of fields must not disguise this receipt as another account's.
+    const duplicate = old.slice(0, -1) + ',"ownerHash":"' + '0'.repeat(64) + '","destinationHash":"' + '0'.repeat(64) + '"}'
+    fs.writeFileSync(legacy, duplicate)
+    fs.unlinkSync(file)
+    fs.rmdirSync(path.dirname(file))
+    expect(await install(original)).toEqual({ status: 'preserved' })
+    expect(fs.existsSync(file)).toBe(false)
+    expect(fs.readFileSync(legacy, 'utf8')).toBe(duplicate)
+  })
+
+  it('rolls back an isolated install if a conflicting legacy installer publishes in the meantime', async () => {
+    const { original, file, legacy } = harnessFixture()
+    const link = fs.linkSync
+    vi.spyOn(fs, 'linkSync').mockImplementation((from, to) => {
+      link(from, to)
+      if (path.dirname(String(to)) === path.dirname(legacy)) fs.writeFileSync(legacy, 'other installer')
+    })
+    expect(await install(original)).toEqual({ status: 'preserved' })
+    expect(fs.existsSync(file)).toBe(false)
+    expect(fs.readdirSync(path.dirname(legacy))).toEqual([path.basename(legacy)])
+    expect(fs.readFileSync(legacy, 'utf8')).toBe('other installer')
+  })
+
+  it('keeps a single outstanding receipt for shared DSH locations and other tools', async () => {
+    for (const toolId of ['dsh', 'codex']) {
+      const { root, input } = fixture()
+      const shared = { ...input, toolId, sourceId: 'xingmang-account' }
+      expect(await install(shared)).toEqual({ status: 'installed' })
+      const moved = {
+        ...shared, owner: { ...owner, userId: '72' }, sourceId: 'customer-own-credential',
+        skillsDirectory: path.join(root, 'moved'),
+      }
+      expect(await install(moved)).toEqual({ status: 'preserved' })
+      expect(await uninstall(moved)).toEqual({ status: 'preserved' })
+      expect(fs.existsSync(moved.skillsDirectory)).toBe(false)
+      expect(await uninstall(shared)).toEqual({ status: 'uninstalled' })
+    }
+  })
+
   it('requires a current L2 lease before touching either root and fails closed on invalid bindings', async () => {
     const { root, input } = fixture()
     for (const operation of [install, uninstall]) {

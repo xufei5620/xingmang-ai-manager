@@ -3,8 +3,8 @@ import os from 'node:os'
 import path from 'node:path'
 import fc from 'fast-check'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { prepareHarnessDirectories } from './harness-directories'
-import { setRelocatedFolderPolicy } from './relocated-folders'
+import { prepareHarnessDirectories, resolveHarnessDirectories } from './harness-directories'
+import { configureRelocatedFolderAccess, setRelocatedFolderPolicy } from './relocated-folders'
 
 const roots: string[] = []
 const xm = { realmId: 'xm-account', userId: '7' } as const
@@ -29,6 +29,99 @@ afterEach(() => {
 })
 
 describe('Harness directory preparation', () => {
+  it.runIf(process.platform === 'win32')('uses the real home for default history after a same-user profile move', async () => {
+    const { root, input } = fixture()
+    const moved = path.join(fs.realpathSync.native(root), 'moved')
+    fs.mkdirSync(moved)
+    fs.symlinkSync(moved, input.homeDirectory, 'junction')
+    configureRelocatedFolderAccess('same-user', { homeDirectory: input.homeDirectory })
+    vi.spyOn(os, 'homedir').mockReturnValue(input.homeDirectory)
+    const options = { ...input, homeDirectory: undefined, userDataPath: path.join(input.homeDirectory, 'app') }
+    const sessionsDirectory = path.join(moved, '.dsh', 'sessions')
+    const userDataPath = path.join(moved, 'app')
+    const dshHome = path.join(userDataPath, 'orca', xm.realmId, 'user-7', 'harness', managed)
+    expect(resolveHarnessDirectories(options)).toEqual({ dshHome, sessionsDirectory, userDataPath })
+    expect(fs.readdirSync(moved)).toEqual([])
+    const prepared = await prepareHarnessDirectories(options)
+    expect(prepared.sessionsDirectory).toBe(sessionsDirectory)
+    expect(fs.readdirSync(sessionsDirectory)).toEqual([])
+    expect(JSON.parse(fs.readFileSync(prepared.sessionArgs[1], 'utf8'))[0].config.root).toBe(sessionsDirectory)
+  })
+
+  it('follows an accepted ancestor of the default home but checks both trees at their actual locations', async () => {
+    const { root, input } = fixture()
+    const moved = path.join(fs.realpathSync.native(root), 'moved')
+    const homeDirectory = path.join(input.homeDirectory, 'alice')
+    fs.mkdirSync(moved)
+    fs.symlinkSync(moved, input.homeDirectory, 'junction')
+    setRelocatedFolderPolicy({ homeDirectories: [homeDirectory], acceptsTarget: (target) => target === moved })
+    const history = path.join(moved, 'alice', '.dsh')
+    const options = { ...input, homeDirectory }
+    for (const userDataPath of [moved, path.join(history, 'app')]) {
+      await expect(prepareHarnessDirectories({ ...options, userDataPath })).rejects.toThrow()
+    }
+    expect(fs.readdirSync(moved)).toEqual([])
+    const dirs = await prepareHarnessDirectories(options)
+    expect(dirs.sessionsDirectory).toBe(path.join(history, 'sessions'))
+  })
+
+  it.runIf(process.platform === 'win32')('keeps a short home path usable and catches overlaps through its native spelling', async () => {
+    const { root, input } = fixture()
+    fs.mkdirSync(path.join(root, 'LongProfileName'))
+    const homeDirectory = path.join(root, 'LONGPR~1')
+    // On volumes without short names, the same spelling is a valid literal directory.
+    fs.mkdirSync(homeDirectory, { recursive: true })
+    const options = { ...input, homeDirectory }
+    configureRelocatedFolderAccess('same-user', { homeDirectory })
+    const userDataPath = path.join(fs.realpathSync.native(homeDirectory), '.dsh', 'app')
+    await expect(prepareHarnessDirectories({ ...options, userDataPath })).rejects.toThrow()
+    expect(fs.readdirSync(homeDirectory)).toEqual([])
+    const dirs = await prepareHarnessDirectories(options)
+    expect(fs.realpathSync.native(dirs.sessionsDirectory)).toBe(path.join(fs.realpathSync.native(homeDirectory), '.dsh', 'sessions'))
+  })
+
+  it('rejects unapproved home moves and never applies home relocation to a custom DSH_HOME', async () => {
+    const { root, input, original } = fixture()
+    const moved = path.join(root, 'moved')
+    fs.mkdirSync(moved)
+    fs.symlinkSync(moved, input.homeDirectory, 'junction')
+    configureRelocatedFolderAccess('trusted-only', { homeDirectory: input.homeDirectory })
+    await expect(prepareHarnessDirectories(input)).rejects.toThrow()
+    setRelocatedFolderPolicy({ homeDirectories: [input.homeDirectory], acceptsTarget: () => false })
+    await expect(prepareHarnessDirectories(input)).rejects.toThrow()
+    setRelocatedFolderPolicy({ homeDirectories: [input.homeDirectory], acceptsTarget: () => true })
+    for (const DSH_HOME of [input.homeDirectory, original, path.join(input.homeDirectory, 'custom')]) {
+      await expect(prepareHarnessDirectories({ ...input, env: { DSH_HOME } })).rejects.toThrow()
+    }
+    expect(fs.readdirSync(moved)).toEqual([])
+    expect(fs.existsSync(input.userDataPath)).toBe(false)
+  })
+
+  it.each(['home', 'app'])('aborts a staged write if the accepted %s junction switches targets', async (directory) => {
+    const { root, input, dshHome } = fixture()
+    const moved = path.join(root, 'moved')
+    const other = path.join(root, 'other')
+    const link = directory === 'home' ? input.homeDirectory : input.userDataPath
+    fs.mkdirSync(moved)
+    fs.mkdirSync(other)
+    fs.symlinkSync(moved, link, 'junction')
+    setRelocatedFolderPolicy({ homeDirectories: [root], acceptsTarget: () => true })
+    let switched = false
+    const isCurrent = () => {
+      if (!switched && fs.existsSync(dshHome) && fs.readdirSync(dshHome).some((name) => name.endsWith('.tmp'))) {
+        fs.unlinkSync(link)
+        fs.symlinkSync(other, link, 'junction')
+        switched = true
+      }
+      return true
+    }
+    await expect(prepareHarnessDirectories({ ...input, isCurrent })).rejects.toThrow()
+    expect(switched).toBe(true)
+    expect(fs.readdirSync(other)).toEqual([])
+    const profile = directory === 'home' ? dshHome : path.join(moved, path.relative(input.userDataPath, dshHome))
+    expect(fs.readdirSync(profile)).toEqual([])
+  })
+
   it('shares only the original session directory across owners and sources', async () => {
     const { input, original, dshHome } = fixture()
     const sessionsDirectory = path.join(original, 'sessions')
@@ -136,19 +229,24 @@ describe('Harness directory preparation', () => {
     expect(fs.readFileSync(original, 'utf8')).toBe('private')
   })
 
-  it('rejects redirects before creating anything in the other tree, even under the relocation policy', async () => {
-    for (const target of ['sessions', 'account', 'attachments', 'profiles', 'storages']) {
+  it.each(['plain', 'moved'])('rejects nested redirects in a %s profile before creating the other tree', async (profile) => {
+    for (const target of ['.dsh', 'sessions', 'account', 'attachments', 'profiles', 'storages']) {
       const { root, original, input, dshHome } = fixture()
       const outside = path.join(root, 'outside')
-      const link = target === 'sessions' ? path.join(original, 'sessions')
+      const link = target === '.dsh' ? original : target === 'sessions' ? path.join(original, 'sessions')
         : target === 'account' ? path.join(input.userDataPath, 'orca') : path.join(dshHome, target)
       fs.mkdirSync(outside)
+      if (profile === 'moved') {
+        const moved = path.join(root, 'moved')
+        fs.mkdirSync(moved)
+        fs.symlinkSync(moved, input.homeDirectory, 'junction')
+      }
       fs.mkdirSync(path.dirname(link), { recursive: true })
       fs.symlinkSync(outside, link, 'junction')
       setRelocatedFolderPolicy({ homeDirectories: [root], acceptsTarget: () => true })
       await expect(prepareHarnessDirectories(input)).rejects.toThrow()
       expect(fs.readdirSync(outside)).toEqual([])
-      if (target === 'sessions') expect(fs.existsSync(input.userDataPath)).toBe(false)
+      if (target === '.dsh' || target === 'sessions') expect(fs.existsSync(input.userDataPath)).toBe(false)
       else expect(fs.existsSync(original)).toBe(false)
     }
   })

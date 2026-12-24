@@ -44,7 +44,7 @@ beforeEach(() => {
   vi.mocked(resolveHarnessDirectories).mockReset().mockImplementation(({ owner, source, isCurrent }) => {
     if (!isCurrent()) throw new Error(staleAccountMessage)
     const dshHome = path.join(userDataPath, owner.realmId, owner.userId, source)
-    return { dshHome, sessionsDirectory: path.join(userDataPath, 'sessions') }
+    return { dshHome, sessionsDirectory: path.join(userDataPath, 'sessions'), userDataPath }
   })
   vi.mocked(prepareHarnessDirectories).mockReset().mockImplementation(async (input) => {
     const dirs = resolveHarnessDirectories(input)
@@ -263,9 +263,14 @@ describe('Harness orchestration skill permission', () => {
     expect(installed.isCurrent()).toBe(true)
     expect(removed.isCurrent()).toBe(true)
     vi.mocked(resolveHarnessDirectories).mockReturnValueOnce({
-      dshHome: path.join(userDataPath, 'changed'), sessionsDirectory: path.join(userDataPath, 'sessions'),
+      dshHome: path.join(userDataPath, 'changed'), sessionsDirectory: path.join(userDataPath, 'sessions'), userDataPath,
     })
     expect(installed.isCurrent()).toBe(false)
+    vi.mocked(resolveHarnessDirectories).mockReturnValueOnce({
+      dshHome: path.dirname(confirmedDirectory), sessionsDirectory: path.join(userDataPath, 'sessions'),
+      userDataPath: path.join(userDataPath, 'changed'),
+    })
+    expect(removed.isCurrent()).toBe(false)
     changeAccount(7)
     expect(installed.isCurrent()).toBe(false)
     expect(removed.isCurrent()).toBe(false)
@@ -279,7 +284,7 @@ describe('Harness orchestration skill permission', () => {
         : service.skillDirectory(lease, reason === 'other source' ? own : managed)
       if (reason === 'changed directory') {
         vi.mocked(resolveHarnessDirectories).mockReturnValue({
-          dshHome: path.join(userDataPath, 'moved'), sessionsDirectory: path.join(userDataPath, 'sessions'),
+          dshHome: path.join(userDataPath, 'moved'), sessionsDirectory: path.join(userDataPath, 'sessions'), userDataPath,
         })
       }
       if (reason === 'other user') changeAccount(8)

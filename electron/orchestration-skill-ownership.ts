@@ -2,7 +2,8 @@ import { createHash, randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { readBoundedFileSync } from './bounded-file'
-import { realmOwnerKey, type RealmAccountOwner } from './realm-account'
+import { harnessProfileDirectory } from './harness-directories'
+import { isRealmRecord, realmOwnerKey, type RealmAccountOwner } from './realm-account'
 import {
   assertSafeDataFile, ensureSafeDataDirectory, findReparseComponent, localPathPresentSync, renameWithTransientRetrySync,
 } from './safe-local-data'
@@ -88,13 +89,50 @@ function buildPlan(input: OrchestrationSkillInput): Plan {
     || typeof content !== 'string' || content.length > maximumBytes || !content.trim() || content.includes('\0')) throw new Error()
   const bytes = Buffer.from(content)
   if (bytes.length > maximumBytes || bytes.toString('utf8') !== content) throw new Error()
-  return {
+  const plan: Plan = {
     file: path.join(skills, 'orchestration', 'SKILL.md'),
-    // One slot per tool. Changing the account, source or home must not silently create
-    // a fresh slot while a previous installation is still outstanding.
     receipt: path.join(privateRoot, 'v1', hash(toolId) + '.json'),
     ownerHash: hash(realmOwnerKey(input.owner)), sourceHash: hash(JSON.stringify(sourceId ?? null)), toolId, bytes, check,
   }
+  // Shared homes keep one outstanding receipt per tool, even after a change of
+  // account, source or path. Only the exact private DSH profile has its own slot.
+  if (toolId === 'dsh' && (sourceId === 'xingmang-account' || sourceId === 'customer-own-credential')
+    && skills === path.join(harnessProfileDirectory(data, input.owner, sourceId), 'skills')) {
+    return profilePlan(plan)
+  }
+  return plan
+}
+
+// Early builds used a single DSH receipt. These fields only select the slot to
+// check. Ownership still requires the entire canonical receipt and both snapshots.
+function claimsProfile(record: Snapshot, plan: Plan): boolean {
+  let value: unknown
+  try { value = JSON.parse(record.bytes.toString('utf8')) } catch { throw new Conflict() }
+  if (!isRealmRecord(value) || !record.bytes.equals(Buffer.from(JSON.stringify(value)))
+    || value.version !== 1 || value.toolId !== plan.toolId
+    || value.recordId !== record.id || value.receiptPathHash !== hash(record.file)
+    || ![value.ownerHash, value.sourceHash, value.destinationHash].every((field) =>
+      typeof field === 'string' && /^[a-f0-9]{64}$/.test(field))) throw new Conflict()
+  return value.destinationHash === hash(plan.file)
+    || (value.ownerHash === plan.ownerHash && value.sourceHash === plan.sourceHash)
+}
+
+function profilePlan(plan: Plan): Plan {
+  const key = hash(JSON.stringify([plan.toolId, plan.ownerHash, plan.sourceHash]))
+  const scoped = path.join(path.dirname(plan.receipt), key + '.json')
+  assertDirect(plan.receipt)
+  const legacy = localPathPresentSync(plan.receipt) ? snapshot(plan.receipt, receiptLimit) : null
+  const useLegacy = legacy !== null && claimsProfile(legacy, plan)
+  // Never migrate or replace a previous record. A conflicting second receipt
+  // appearing during publication or removal must also abort the transaction.
+  function check(): void {
+    plan.check()
+    if (useLegacy) assertAbsent(scoped)
+    else if (legacy) assertUnchanged(legacy)
+    else assertAbsent(plan.receipt)
+  }
+  if (useLegacy) assertAbsent(scoped)
+  return { ...plan, receipt: useLegacy ? plan.receipt : scoped, check }
 }
 
 function assertDirect(file: string): void {

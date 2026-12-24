@@ -106,8 +106,11 @@ function assertTrustedLocation(file: string, options: HarnessLocationOptions): v
 // version and its entire dependency tree without repairing ACLs or trusting unrelated installations.
 // Keep the owner and write mask in sync with validateWindowsAclSnapshot in trusted-temp.ts.
 async function verifyExistingWindowsInstallation(directory: string): Promise<void> {
-  assertPlainDirectory(directory, 'win32')
   const product = managedProductRoot()
+  assertNoReparseComponents(product, label)
+  assertNoReparseComponents(directory, label)
+  assertPlainDirectory(product, 'win32')
+  assertPlainDirectory(directory, 'win32')
   const script = buildHarnessAclProbeScript()
   const result = await runCommand({
     executable: resolveWindowsPowerShellExecutable(),
@@ -119,6 +122,7 @@ async function verifyExistingWindowsInstallation(directory: string): Promise<voi
     maxOutputBytes: 4096,
   })
   if (result.stdout.trim() !== 'trusted') throw new Error('无法确认 DeepSeek Harness 安装目录权限')
+  assertNoReparseComponents(product, label)
   assertNoReparseComponents(directory, label)
   registerTrustedManagedWindowsRoot(directory)
 }

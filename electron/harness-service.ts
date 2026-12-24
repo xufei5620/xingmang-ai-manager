@@ -178,13 +178,16 @@ export function createHarnessService(options: Options) {
     return { ...account, canSaveOwnKey: durable, runtime: installation }
   }
 
-  function skillDirectory(lease: OrcaAdapterLease, source: HarnessBillingSource): string {
-    const scope = capture(lease)
+  function skillLocation(scope: Scope, source: HarnessBillingSource) {
     checkSource(source)
-    const dirs = resolveHarnessDirectories({
+    const { dshHome, userDataPath } = resolveHarnessDirectories({
       userDataPath: options.userDataPath, owner: scope.owner, source, isCurrent: scope.isCurrent,
     })
-    return path.join(dirs.dshHome, 'skills')
+    return { skillsDirectory: path.join(dshHome, 'skills'), userDataPath }
+  }
+
+  function skillDirectory(lease: OrcaAdapterLease, source: HarnessBillingSource): string {
+    return skillLocation(capture(lease), source).skillsDirectory
   }
 
   function changeSkill(lease: OrcaAdapterLease, grant: HarnessSkillGrant, action: 'install' | 'uninstall') {
@@ -193,11 +196,18 @@ export function createHarnessService(options: Options) {
       if (l2Authorized !== true || !confirmedDirectory) return { status: 'denied' }
       checkSource(source)
       return runtime.configure(work, async (): Promise<OrchestrationSkillResult> => {
-        const current = () => scope.isCurrent() && skillDirectory(lease, source) === confirmedDirectory
-        if (!current()) return { status: 'denied' }
+        // Pin the skill and receipt to a single validated relocation. Never re-resolve
+        // the two sides separately, even if a junction changes back before publication.
+        const location = skillLocation(scope, source)
+        if (location.skillsDirectory !== confirmedDirectory) return { status: 'denied' }
+        const current = () => {
+          if (!scope.isCurrent()) return false
+          const next = skillLocation(scope, source)
+          return next.skillsDirectory === confirmedDirectory && next.userDataPath === location.userDataPath
+        }
         const apply = action === 'install' ? installOrchestrationSkill : uninstallOrchestrationSkill
         return apply({
-          userDataPath: options.userDataPath, skillsDirectory: confirmedDirectory, owner: scope.owner,
+          ...location, owner: scope.owner,
           sourceId: source, toolId: 'dsh', content: orchestrationSkill, l2Authorized, isCurrent: current,
         })
       })
