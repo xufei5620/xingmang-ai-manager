@@ -1,8 +1,12 @@
+import type { AppCenterDomainService } from '../app-center-contract'
 import type { BillingDomainService } from '../billing-contract'
-import type { ChatDomainService } from '../chat-contract'
-import type { UiAccountLease, UiClock, UiPlatformId, UiSiteId } from '../common'
+import type { ChatConversationSummary, ChatDomainService } from '../chat-contract'
+import type { OrchestrationDomainService } from '../orchestration-contract'
+import { uiErr, uiOk, type UiAccountLease, type UiClock, type UiPlatformId, type UiResult, type UiSiteId } from '../common'
+import { createMockAppCenterService, type MockAppCenterController } from './app-center-mock'
 import { createMockBillingService } from './billing-mock'
 import { createMockChatService, type MockChatScenarioId } from './chat-mock'
+import { createMockOrchestrationService, type MockOrchestrationController } from './orchestration-mock'
 
 export const MOCK_UI_SCENARIOS = [
   'ready',
@@ -32,6 +36,10 @@ export interface MockUiBackendOptions {
 export interface MockUiBackend {
   readonly chat: ChatDomainService
   readonly billing: BillingDomainService
+  readonly appCenter: AppCenterDomainService
+  readonly orchestration: OrchestrationDomainService
+  readonly mockAppCenter: MockAppCenterController
+  readonly mockOrchestration: MockOrchestrationController
   getScenario(): MockUiScenarioId
   setScenario(next: MockUiScenarioId): void
   getSiteId(): UiSiteId
@@ -96,27 +104,79 @@ export function createMockUiBackend(options?: MockUiBackendOptions): MockUiBacke
     hasAvailableFunds: () => billingController.hasAvailableFunds(),
     getFundsStatus: () => billingController.getFundsStatus(),
   })
+  const orchestrationController = createMockOrchestrationService({
+    getLease: () => lease,
+    getSiteId: () => siteId,
+    getPlatform: () => platform,
+    getSessionRevision: () => revision,
+    isOwnDeepSeekCredentialConfigured: stateReader.isOwnDeepSeekCredentialConfigured,
+    hasAvailableFunds: () => billingController.hasAvailableFunds(),
+    now: () => nowClock(),
+  })
+  async function listAllChatConversations(): Promise<UiResult<readonly ChatConversationSummary[], string>> {
+    const startRev = revision
+    const items: ChatConversationSummary[] = []
+    let cursor: string | undefined
+    for (let pageIndex = 0; pageIndex < 1000; pageIndex += 1) {
+      if (revision !== startRev) {
+        return uiErr('ACCOUNT_SWITCHED', '账号已切换，已终止过期会话列表读取。')
+      }
+      const pageRes = await chatController.service.listConversations({ limit: 100, cursor })
+      if (revision !== startRev) {
+        return uiErr('ACCOUNT_SWITCHED', '账号已切换，已终止过期会话列表读取。')
+      }
+      if (!pageRes.ok) {
+        return pageRes
+      }
+      items.push(...pageRes.data.items)
+      if (!pageRes.data.hasMore || !pageRes.data.nextCursor) {
+        break
+      }
+      cursor = pageRes.data.nextCursor
+    }
+    return uiOk(items)
+  }
 
-  let transitionSeq = 0
+  const appCenterController = createMockAppCenterService({
+    getLease: () => lease,
+    getSessionRevision: () => revision,
+    getPlatform: () => platform,
+    now: () => nowClock(),
+    listChatConversations: () => chatController.service.listConversations(),
+    listAllChatConversations: () => listAllChatConversations(),
+    getChatConversation: (conversationId) => chatController.service.getConversation({ conversationId }),
+    listOrchestrationRuns: () => orchestrationController.listRunsSnapshot(),
+  })
+
+  let accountTransitionSeq = 0
+  let stateTransitionSeq = 0
 
   function runAccountScopeTransition(targetLease: UiAccountLease | null, previousRevision: number): void {
-    const mySeq = ++transitionSeq
+    const myAccountSeq = ++accountTransitionSeq
     const targetRevision = revision
     chatController.resetStateForAccountSwitch(previousRevision)
     billingController.resetStateForAccountSwitch()
+    orchestrationController.resetStateForAccountSwitch(previousRevision)
+    appCenterController.resetStateForAccountSwitch(previousRevision)
     chatController.broadcastAccountReset(targetLease, targetRevision)
-    if (transitionSeq === mySeq && revision === targetRevision) {
+    if (accountTransitionSeq === myAccountSeq && revision === targetRevision) {
       billingController.broadcastAccountReset(targetLease, targetRevision)
+    }
+    if (accountTransitionSeq === myAccountSeq && revision === targetRevision) {
+      orchestrationController.broadcastAccountReset(targetLease, targetRevision)
+    }
+    if (accountTransitionSeq === myAccountSeq && revision === targetRevision) {
+      appCenterController.broadcastAccountReset(targetLease, targetRevision)
     }
   }
 
   function runStateChangeTransition(): void {
-    const mySeq = ++transitionSeq
+    const myStateSeq = ++stateTransitionSeq
     const targetRevision = revision
     const targetLease = lease
     chatController.resetStateForStateChange()
     billingController.resetStateForStateChange()
-    if (transitionSeq === mySeq && revision === targetRevision) {
+    if (stateTransitionSeq === myStateSeq && revision === targetRevision) {
       chatController.broadcastProvidersChanged(targetLease, targetRevision)
     }
   }
@@ -124,6 +184,10 @@ export function createMockUiBackend(options?: MockUiBackendOptions): MockUiBacke
   return {
     chat: chatController.service,
     billing: billingController.service,
+    appCenter: appCenterController.service,
+    orchestration: orchestrationController.service,
+    mockAppCenter: appCenterController,
+    mockOrchestration: orchestrationController,
     getScenario: () => scenario,
     setScenario(next) {
       const wasAuthenticated = lease !== null
@@ -216,6 +280,8 @@ export function createMockUiBackend(options?: MockUiBackendOptions): MockUiBacke
   }
 }
 
-export { createMockBillingService, createMockChatService }
+export { createMockAppCenterService, createMockBillingService, createMockChatService, createMockOrchestrationService }
+export type { MockAppCenterController, MockAppCenterStateReader } from './app-center-mock'
 export type { MockBillingController, MockBillingFundsStatus, MockBillingStateReader } from './billing-mock'
 export type { MockChatController, MockChatScenarioId, MockChatStateReader } from './chat-mock'
+export type { MockOrchestrationController, MockOrchestrationStateReader, MockSessionInterruptionConfig } from './orchestration-mock'

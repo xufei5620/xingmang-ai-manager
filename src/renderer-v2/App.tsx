@@ -113,6 +113,7 @@ const BusinessPage = lazy(loadPage(() => import('./pages-business').then((module
 // 「创作」：聊天、画布、视频剪辑合成的一页（融合第 1 步），对话那一半还是 features/chat。
 const CreatePage = lazy(loadPage(() => import('./features/create').then((module) => ({ default: module.CreatePage }))))
 const AccelerationPage = lazy(loadPage(() => import('./features/acceleration/AccelerationPage').then((module) => ({ default: module.AccelerationPage }))))
+const WorkbenchBlankHost = lazy(loadPage(() => import('./features/workbench/WorkbenchBlankHost').then((module) => ({ default: module.WorkbenchBlankHost }))))
 const pageLoading = <PageLoading />
 
 /**
@@ -136,8 +137,9 @@ function notifyAnnouncement(eventKey: string) {
  * 界面主组件只做两件事：把各块状态（features/app、features/tools 下的 use* hook）接到一起，
  * 再把它们摆成页面。哪一块的逻辑去对应的 hook 里找（#1070 第 8 步）。
  */
-function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangApi; accelerationPreview?: boolean }) {
+function RuntimeApp({ native, accelerationPreview = false, workbenchHostMode }: { native: XingmangApi; accelerationPreview?: boolean; workbenchHostMode?: boolean }) {
   useReducedMotion()
+  const [workbenchHostOpen, setWorkbenchHostOpen] = useState(() => workbenchHostMode ?? (typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('host') === 'workbench'))
   const app = useMemo(() => createAppApi(native), [native])
   const authApi = useMemo(() => createAuthApi(native), [native])
   const toolsApi = useMemo(() => createToolsApi(native), [native])
@@ -519,6 +521,7 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
     ? createChatTransfer(native, window.localStorage, scope, () => flushSync(() => { setChatScope(null); setChatMount((count) => count + 1) }))
     : undefined, [native, scope, session.authenticated, setChatScope])
   if (boot !== 'ready') return <Splash platform={os} phase="正在准备星芒 AI" error={bootError || undefined} progress={update?.progress?.percent} onRetry={retryBoot} />
+  if (workbenchHostOpen) return <Suspense fallback={pageLoading}><WorkbenchBlankHost native={native} onBack={() => setWorkbenchHostOpen(false)} /></Suspense>
   // 外壳的公告条、更新气泡和正文在根组件这一次渲染里画好：余额刷新时外壳跟着重画，拿到的还是这几个，
   // 正文里的页面不跟着重画（R8）。
   const banner = <>{page !== 'home' && <RestartReminder restart={toolsApi.restartWindows} />}{session.authenticated && <AccountBalanceSelect key={scope} select={(state) => state.scope === balanceScope ? state.updatedAt : null}>{(refreshTick) => <AnnouncementCenter scope={scope} read={app.announcement} refreshTick={refreshTick} markRemoteRead={app.markAnnouncementRead} syncLocalReads={app.syncLocalNoticeReads} open={announcementOpen} onClose={() => setAnnouncementOpen(false)} onOpen={() => setAnnouncementOpen(true)} onUnread={setUnread} openExternal={app.openExternal} readImage={app.announcementImage} noticeUrl={relaySite.websiteUrl} notify={notifyAnnouncement}
@@ -855,8 +858,8 @@ export function AccountSwitcherDialog({
   )
 }
 
-export default function RendererV2App({ api, accelerationPreview = false }: { api?: XingmangApi; accelerationPreview?: boolean }) {
+export default function RendererV2App({ api, accelerationPreview = false, workbenchHostMode }: { api?: XingmangApi; accelerationPreview?: boolean; workbenchHostMode?: boolean }) {
   const native = api ?? getBridge()
   if (!native) return <Splash phase="请从桌面应用打开工具箱" error="浏览器页面未连接本机服务。" />
-  return <FailureBoundary native={native}><MotionRoot><ToastProvider><RuntimeApp native={native} accelerationPreview={accelerationPreview} /></ToastProvider></MotionRoot></FailureBoundary>
+  return <FailureBoundary native={native}><MotionRoot><ToastProvider><RuntimeApp native={native} accelerationPreview={accelerationPreview} workbenchHostMode={workbenchHostMode} /></ToastProvider></MotionRoot></FailureBoundary>
 }

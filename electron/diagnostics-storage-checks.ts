@@ -140,7 +140,7 @@ export function documentsWritabilityOutcome(
     return {
       state: 'warn',
       summary: '「文档」文件夹禁止本软件写入，常见原因是 Windows 安全中心开启了「受控文件夹访问」，'
-        + '或安全软件开启了文档保护。新建的项目和 AI 作品已改为保存在个人文件夹中，可正常使用。',
+        + '或安全软件开启了文档保护。新建项目时可以选择其他文件夹。AI 作品的保存位置请查看单独的检测结果。',
       details: { openFolder: 'projects' },
     }
   }

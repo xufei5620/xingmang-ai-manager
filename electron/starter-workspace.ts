@@ -74,7 +74,7 @@ export function resolveNewProjectParent(documentsDirectory: string | null, conte
   return resolveStarterWorkspaceParent(documentsDirectory, context)
 }
 
-function isInsideOneDrive(directory: string, env: NodeJS.ProcessEnv): boolean {
+export function isInsideOneDrive(directory: string, env: NodeJS.ProcessEnv): boolean {
   const impl = path.win32
   const normalized = impl.normalize(directory)
   const segments = normalized.slice(impl.parse(normalized).root.length).split(/[\\/]+/)

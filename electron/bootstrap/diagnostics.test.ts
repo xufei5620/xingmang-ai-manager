@@ -48,14 +48,37 @@ function create(overrides: Partial<DiagnosticsWiringOptions> = {}) {
     readDocumentsDirectory: () => null,
     runtimeLog: runtimeLog as unknown as RuntimeLogStore,
     readBillingAccountScope: () => 'xm-account:1',
-    currentBusiness: () => ({ aiOutputPlacement: { root: '/tmp', movedFromDocuments: false, earlierWorksLeftInDocuments: false } }) as unknown as ReturnType<DiagnosticsWiringOptions['currentBusiness']>,
-    assetStore: () => ({ assertWritable: async () => undefined }),
     ...overrides,
   })
   return { diagnostics, runtimeLog }
 }
 
 describe('diagnostics wiring', () => {
+  it('omits legacy write probes on startup scan misses and manual checks, keeping the manual shell path', async () => {
+    const readDocumentsDirectory = vi.fn(() => '/fixture/Documents')
+    const { diagnostics } = create({ ...runnable(), readDocumentsDirectory })
+    const runs: DiagnosticsDependencies[] = []
+    const check = async (dependencies: DiagnosticsDependencies) => {
+      runs.push(dependencies)
+      return leakyReport()
+    }
+    mocks.runDiagnostics.mockImplementationOnce(check).mockImplementationOnce(check)
+
+    await diagnostics.diagnosticsService.run({ reuseRecentScan: true })
+    expect(readDocumentsDirectory).not.toHaveBeenCalled()
+    await diagnostics.diagnosticsService.run()
+
+    expect(runs).toHaveLength(2)
+    for (const run of runs) {
+      expect(run.probeAiOutput).toBeUndefined()
+      expect(run.aiOutputPlacement).toBeUndefined()
+      expect(run.documentsDirectory).toBeUndefined()
+      expect(run.userDataDirectory).toBe('/tmp')
+    }
+    expect(runs[0].shellDocumentsDirectory).toBeUndefined()
+    expect(runs[1].shellDocumentsDirectory).toBe('/fixture/Documents')
+  })
+
   it('has nothing to export or report before the first diagnosis', () => {
     const { diagnostics } = create()
     expect(() => diagnostics.diagnosticsService.exportLatest()).toThrow('请先运行一次健康诊断')
@@ -119,7 +142,7 @@ function runnable(): Partial<DiagnosticsWiringOptions> {
   const site = { id: 'custom', providerBaseUrls: {} }
   return {
     routes: { relayRouting: { resolve: () => site }, toolRouting: { resolve: () => site } } as unknown as DiagnosticsWiringOptions['routes'],
-    systemService: { readStoredConfig: () => ({}), inspectWindowsProcessor: async () => null } as unknown as DiagnosticsWiringOptions['systemService'],
+    systemService: { readStoredConfig: () => ({}), recentScan: () => null, inspectWindowsProcessor: async () => null } as unknown as DiagnosticsWiringOptions['systemService'],
     rootedOptions: {
       diagnostics: { providerRoots: roots, env: {} },
       system: { providerRoots: roots },

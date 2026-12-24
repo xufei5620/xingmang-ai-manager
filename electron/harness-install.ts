@@ -1,0 +1,357 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import { readBoundedFileDigest } from './bounded-file'
+import {
+  assertNpmReleaseMatchesOfficialLock,
+  fetchNpmPackageReleaseMetadata,
+  ManagedNpmRollbackError,
+  npmDownloadCeilingMs,
+  npmResolutionTimeoutMs,
+  replaceManagedNpmPrefixAtomically,
+} from './cli-install-service'
+import {
+  isTrustedHighIntegrityExecutable,
+  primeTrustedHighIntegrityExecutable,
+  runCommand,
+  trustedCommandEnvironment,
+} from './command-runner'
+import { supportsHarnessNode } from './harness-node-version'
+import { buildHarnessAclProbeScript } from './harness-windows-acl'
+import { isRecord } from './input-guards'
+import { managedCliRoot, managedProductRoot } from './managed-cli-paths'
+import { registerTrustedManagedWindowsRoot } from './managed-path-trust'
+import { npmInstallRegistries, npmOfficialRegistry } from './npm-registry'
+import type { NetworkRegion } from './system-service'
+import { resolveRelocatedPath } from './relocated-folders'
+import {
+  assertNoReparseComponents,
+  assertSafeDataFile,
+  ensureSafeDataDirectory,
+  localPathPresentSync,
+  readSafeUtf8File,
+  writeAtomicSafeUtf8File,
+} from './safe-local-data'
+import { assertPlainDirectory, ensureTrustedDirectory, protectedDirectoryAclTimeoutMs } from './trusted-temp'
+import { isExactCliVersion } from './versions'
+import { resolveWindowsPowerShellExecutable, type WindowsCliExecutionMode } from './windows-elevation'
+
+export interface HarnessLocationOptions {
+  userDataDirectory: string
+  windowsExecutionMode: WindowsCliExecutionMode
+}
+
+export interface HarnessInstallOptions extends HarnessLocationOptions {
+  networkRegion?: NetworkRegion
+  nodeExecutable: string
+  npmExecutable?: string
+  registryMetadataFetch: typeof fetch
+  executeCommand: typeof runCommand
+  signal?: AbortSignal
+}
+
+export interface HarnessInstallation {
+  version: string
+  /** For the main process only. Never use a shim or look up dsh on PATH. */
+  entrypoint: string
+}
+
+// M1-02b 核对的 npm 官方发布记录与解包后的入口。换版本须一起复核，不能只改版本号。
+const release = Object.freeze({
+  name: '@deepseek-ai/dsh',
+  version: '0.3.0-rc.4',
+  integrity: 'sha512-oFCpk2UMNSwwVECCq7HIbOD7zwg7z9CXkaDKXhUd00AdsE7fG6WFd4P32AN+qmO+uwvloK5QqHMReu1823p37Q==',
+  bin: 'lib/bin.js',
+  components: Object.freeze({
+    'dsh-acp-app': 'sha512-LA9GQErmaierGtPlxqDNz2vNoSw5cEBltIzALYOMGzTP3N35IPnHpZUWftbS5H1d2V8pk/udn6yx1IE3NMQrSQ==',
+    'dsh-acp': 'sha512-7nlR0P2lRMwozoZqDziDDxrwBbcSOV1t3LpolBMsLC5lboyA5ysMjnJbHxtWLuOdTacUxbOD31NgkhAUIhp9pA==',
+    'dsh-app-boot': 'sha512-omNGDt9ASG++NbKPl1/lavpeHuQiipQwCWl/e3ZGgjb0Fx0aULRKVYwNX179Cpn5oGT+ObiVickEx+d9xqvWfQ==',
+  }),
+})
+// Include the profile boot chain and the actual ACP bridge. The launcher can survive a partial install.
+const entryDigests = {
+  'dsh/lib/bin.js': 'd35e3bd512c438ff509e4b0d0a39fc63d07076d340ea9d6a2a848c3a7c7e74ce',
+  'dsh/lib/bin-W6I3O0EG.js': '2bd4d727edb90f1cd333a524685292ef1c7a874986bbd0543deb984e3d0d7002',
+  'dsh-acp-app/lib/index.js': '814b0fe8f32468f50a24ef35bdf69a8399c6a6de2bb7750930497a8fa6fb9227',
+  'dsh/lib/profile-boot.js': 'efa76c2a5a607adf80264a627fce1c2778569420c4035dd1a8d7ee27712f30fb',
+  'dsh/lib/profile-boot-CNviJeja.js': '7c882bae3a49075290d18406abaad00e1a4ac8c4225c610db4028d51aada4a81',
+  'dsh-acp-app/cordis.patch.yml': 'b2191971be86e253c4a53b27aaa5951a36b31721abad4fbd2e06352f2898cfa0',
+  'dsh-acp/lib/index.js': '724a2e3858eb7c89be61f83e2f93d746e8174e5a0304f8501f6ba9d815281289',
+  'dsh-app-boot/lib/index.js': '97f6fdd5beb6eaa9765ed113c090ce3385f23e0891748ea167237cd9799efbfe',
+}
+const label = 'DeepSeek Harness 安装目录'
+const project = { name: 'xingmang-harness', version: '1.0.0', private: true, dependencies: { [release.name]: release.version } }
+
+function protectedWindows(options: HarnessLocationOptions): boolean {
+  return process.platform === 'win32' && options.windowsExecutionMode === 'trusted-only'
+}
+
+function harnessRoot(options: HarnessLocationOptions): string {
+  const base = protectedWindows(options) ? managedCliRoot() : options.userDataDirectory
+  if (!path.isAbsolute(base)) throw new Error('未找到星芒的安装目录')
+  // Only the app data root may have been moved. A junction *inside* this private tree is not
+  // authority to install to (or retire) an unrelated folder.
+  const root = path.join(protectedWindows(options) ? base : resolveRelocatedPath(base), 'harness', 'dsh')
+  if (path.relative(root, resolveRelocatedPath(root))) throw new Error('DeepSeek Harness 目录被重定向')
+  assertNoReparseComponents(root, label)
+  return root
+}
+
+function assertTrustedLocation(file: string, options: HarnessLocationOptions): void {
+  if ((process.platform !== 'win32' || protectedWindows(options)) && !isTrustedHighIntegrityExecutable(file)) {
+    throw new Error('无法确认 DeepSeek Harness 安装位置安全，请检查文件夹权限')
+  }
+}
+
+// ProgramData trust is process-local. Recheck the hardened product root, every ancestor of this
+// version and its entire dependency tree without repairing ACLs or trusting unrelated installations.
+// Keep the owner and write mask in sync with validateWindowsAclSnapshot in trusted-temp.ts.
+async function verifyExistingWindowsInstallation(directory: string): Promise<void> {
+  const product = managedProductRoot()
+  assertNoReparseComponents(product, label)
+  assertNoReparseComponents(directory, label)
+  assertPlainDirectory(product, 'win32')
+  assertPlainDirectory(directory, 'win32')
+  const script = buildHarnessAclProbeScript()
+  const result = await runCommand({
+    executable: resolveWindowsPowerShellExecutable(),
+    argv: ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script],
+  }, {
+    trustedOnly: true,
+    env: trustedCommandEnvironment({ XINGMANG_HARNESS_PRODUCT: product, XINGMANG_HARNESS_ACTIVE: directory }),
+    timeoutMs: protectedDirectoryAclTimeoutMs,
+    maxOutputBytes: 4096,
+  })
+  if (result.stdout.trim() !== 'trusted') throw new Error('无法确认 DeepSeek Harness 安装目录权限')
+  assertNoReparseComponents(product, label)
+  assertNoReparseComponents(directory, label)
+  registerTrustedManagedWindowsRoot(directory)
+}
+
+// npm ci checks integrity when unpacking. Refuse arbitrary tarball hosts, missing or weaker hashes,
+// links and community packages before it starts. The first-party package also has a build-time pin.
+export function assertOfficialHarnessLock(input: string): void {
+  assertNpmReleaseMatchesOfficialLock(release, input)
+  const lock: unknown = JSON.parse(input)
+  if (!isRecord(lock) || !isRecord(lock.packages) || !isRecord(lock.packages[''])
+    || !isRecord(lock.packages[''].dependencies) || Object.keys(lock.packages[''].dependencies).length !== 1) {
+    throw new Error('DeepSeek Harness 安装清单不符')
+  }
+  const packages = lock.packages
+  for (const [component, integrity] of Object.entries(release.components)) {
+    const pkg = packages['node_modules/@deepseek-ai/' + component]
+    if (!isRecord(pkg) || pkg.version !== release.version || pkg.integrity !== integrity) {
+      throw new Error('DeepSeek Harness 聊天组件校验失败')
+    }
+  }
+  for (const [location, pkg] of Object.entries(packages)) {
+    if (!location) continue
+    const names = location.substring('node_modules/'.length).split('/node_modules/')
+    const name = names[names.length - 1]
+    const leaf = name.split('/').at(-1)
+    if (!location.startsWith('node_modules/') || names.some((part) => !/^(?:@[\w.-]+\/)?[\w-][\w.-]*$/.test(part)
+      || /(?:^|\/)dsh-tui$/i.test(part))
+      || !isRecord(pkg) || !isExactCliVersion(pkg.version) || pkg.link
+      || typeof pkg.integrity !== 'string' || !/^sha512-[A-Za-z0-9+/]{86}==$/.test(pkg.integrity)
+      || (pkg.name !== undefined && pkg.name !== name)
+      || pkg.resolved !== `${npmOfficialRegistry}/${name}/-/${leaf}-${pkg.version}.tgz`) {
+      throw new Error('DeepSeek Harness 安装清单包含未经核对的组件')
+    }
+  }
+}
+
+async function verifyInstallation(directory: string, options: HarnessLocationOptions): Promise<HarnessInstallation> {
+  assertNoReparseComponents(directory, label)
+  assertTrustedLocation(directory, options)
+  await assertManagedTarget(directory)
+  const pkg = path.join(directory, 'node_modules', release.name)
+  assertPlainDirectory(path.join(pkg, 'lib'), process.platform)
+  const manifest: unknown = JSON.parse(await readSafeUtf8File(path.join(pkg, 'package.json'), label, 256 * 1024) ?? 'null')
+  if (!isRecord(manifest) || manifest.name !== release.name || manifest.version !== release.version
+    || !isRecord(manifest.bin) || manifest.bin.dsh !== release.bin) {
+    throw new Error('DeepSeek Harness 安装信息不符，请重新安装')
+  }
+  for (const [relative, sha256] of Object.entries(entryDigests)) {
+    const file = path.join(path.dirname(pkg), relative)
+    assertPlainDirectory(path.dirname(file), process.platform)
+    assertTrustedLocation(file, options)
+    const limit = relative === 'dsh-app-boot/lib/index.js' ? 256 * 1024 : 64 * 1024
+    const digest = await readBoundedFileDigest(file, limit, label)
+    if (digest.sha256 !== sha256) throw new Error('DeepSeek Harness 主程序校验失败，请重新安装')
+  }
+  assertOfficialHarnessLock(await readSafeUtf8File(path.join(directory, 'package-lock.json'), label, 16 * 1024 * 1024) ?? '')
+  return { version: release.version, entrypoint: path.join(pkg, release.bin) }
+}
+
+/** Read-only. Never run an existing dsh just to discover its version. */
+export async function inspectHarnessInstallation(options: HarnessLocationOptions): Promise<HarnessInstallation | null> {
+  try {
+    const directory = path.join(harnessRoot(options), release.version)
+    if (protectedWindows(options) && !isTrustedHighIntegrityExecutable(directory)) {
+      await verifyExistingWindowsInstallation(directory)
+    }
+    return await verifyInstallation(directory, options)
+  } catch {
+    return null
+  }
+}
+
+async function runtimeFile(candidate: string, options: HarnessLocationOptions): Promise<string> {
+  if (!path.isAbsolute(candidate)) throw new Error('请先安装受支持的 Node.js')
+  const file = await fs.promises.realpath(candidate)
+  if (protectedWindows(options)) await primeTrustedHighIntegrityExecutable(file)
+  assertTrustedLocation(file, options)
+  if (!assertSafeDataFile(file, 'Node.js')) throw new Error('未找到 Node.js 安装文件')
+  return file
+}
+
+// 同一份校验也用于只读检测和启动，避免刚装好时可信、下次打开只看路径。
+export async function resolveHarnessNodeBinary(candidate: string, options: HarnessLocationOptions): Promise<string> {
+  const node = await runtimeFile(candidate, options)
+  if (path.basename(node).toLowerCase() !== (process.platform === 'win32' ? 'node.exe' : 'node')) {
+    throw new Error('未找到受支持的 Node.js')
+  }
+  return node
+}
+
+export async function resolveHarnessNpmCli(
+  node: string, options: HarnessLocationOptions & { npmExecutable?: string },
+): Promise<string> {
+  // A POSIX distribution may place npm in /usr/share. Accept only a trusted symlink to npm-cli.js,
+  // never run the npm wrapper or its shebang (which could silently choose a different Node).
+  const npm = process.platform !== 'win32' && options.npmExecutable
+    ? options.npmExecutable
+    : path.join(path.dirname(node), process.platform === 'win32' ? '.' : '../lib', 'node_modules', 'npm', 'bin', 'npm-cli.js')
+  const repair = '未找到可用的 npm，请重新安装 Node.js 后再试'
+  const cli = await runtimeFile(npm, options).catch((cause) => {
+    throw new Error(repair, { cause })
+  })
+  if (path.basename(cli) !== 'npm-cli.js' || path.basename(path.dirname(cli)) !== 'bin'
+    || path.basename(path.dirname(path.dirname(cli))) !== 'npm') throw new Error(repair)
+  return cli
+}
+
+async function installInto(
+  stage: string, transaction: string, node: string, env: NodeJS.ProcessEnv, options: HarnessInstallOptions,
+): Promise<void> {
+  const npm = await resolveHarnessNpmCli(node, options)
+  options.signal?.throwIfAborted()
+  const metadata = await fetchNpmPackageReleaseMetadata(npmOfficialRegistry, release.name, release.version, (input, init) => (
+    options.registryMetadataFetch(input, {
+      ...init, signal: options.signal && init?.signal ? AbortSignal.any([options.signal, init.signal]) : init?.signal,
+    })
+  ))
+  if (metadata.integrity !== release.integrity) throw new Error('DeepSeek Harness 官方安装包校验失败，已停止安装')
+
+  const cache = path.join(transaction, 'cache')
+  const userConfig = path.join(transaction, 'user.npmrc')
+  const globalConfig = path.join(transaction, 'global.npmrc')
+  ensureSafeDataDirectory(cache, label)
+  ensureSafeDataDirectory(stage, label)
+  await writeAtomicSafeUtf8File(userConfig, '', label)
+  await writeAtomicSafeUtf8File(globalConfig, '', label)
+  await writeAtomicSafeUtf8File(path.join(stage, 'package.json'), JSON.stringify(project), label)
+  const runNpm = async (argv: string[], timeoutMs: number, registry = npmOfficialRegistry) => {
+    options.signal?.throwIfAborted()
+    await options.executeCommand({
+      executable: node,
+      argv: [
+        npm, ...argv, '--ignore-scripts', '--bin-links=false', '--omit=dev', '--audit=false', '--fund=false',
+        '--allow-directory=none', '--allow-file=none', '--allow-git=none', '--allow-remote=none',
+        '--update-notifier=false', '--workspaces=false', `--registry=${registry}`,
+        `--prefix=${stage}`, `--cache=${cache}`, `--userconfig=${userConfig}`, `--globalconfig=${globalConfig}`,
+      ],
+    }, {
+      cwd: stage, env, timeoutMs, timeoutExcludesSleep: true, signal: options.signal,
+      trustedOnly: protectedWindows(options), trustedPaths: [transaction, stage, npm],
+    })
+  }
+  await runNpm(['install', '--package-lock-only'], npmResolutionTimeoutMs)
+  const readLock = () => readSafeUtf8File(path.join(stage, 'package-lock.json'), label, 16 * 1024 * 1024)
+  const officialLock = await readLock()
+  assertOfficialHarnessLock(officialLock ?? '')
+  // 只让镜像传输官方清单已列出的压缩包。npm ci 逐个验证 SHA-512，切源也不重新解析版本。
+  const [first, fallback] = npmInstallRegistries(options.networkRegion ?? 'unknown')
+  const download = (registry: string) => runNpm(['ci', '--replace-registry-host=always'], npmDownloadCeilingMs, registry)
+  try {
+    await download(first)
+  } catch (error) {
+    options.signal?.throwIfAborted()
+    if (!(error instanceof Error) || !/\b(?:EAI_AGAIN|ENOTFOUND|ECONNRESET|ECONNREFUSED|ETIMEDOUT|ESOCKETTIMEDOUT|E404|E429|E5\d\d)\b/i.test(error.message)
+      || /EINTEGRITY/i.test(error.message) || await readLock() !== officialLock) throw error
+    await download(fallback)
+  }
+  if (await readLock() !== officialLock) throw new Error('DeepSeek Harness 安装清单发生变化，已停止安装')
+  options.signal?.throwIfAborted()
+  await verifyInstallation(stage, options)
+}
+
+async function assertManagedTarget(active: string, replacing = false): Promise<void> {
+  if (!localPathPresentSync(active)) return
+  assertPlainDirectory(active, process.platform)
+  const owner = await readSafeUtf8File(path.join(active, 'package.json'), label, 4096)
+  let managed = false
+  if (owner) {
+    let manifest: unknown
+    try { manifest = JSON.parse(owner) } catch { /* Unknown files are never taken over. */ }
+    managed = isRecord(manifest) && manifest.name === project.name && manifest.private === true
+      && manifest.version === project.version && isRecord(manifest.dependencies)
+      && Object.keys(manifest.dependencies).length === 1 && manifest.dependencies[release.name] === release.version
+  }
+  if (managed && !replacing) return
+  // On the first install, a rollback restores the empty placeholder required by the shared swap.
+  // A matching manifest only authorizes replacing the package files this installer creates.
+  for await (const entry of await fs.promises.opendir(active)) {
+    if (managed && (entry.name === 'node_modules' ? entry.isDirectory()
+      : (entry.name === 'package.json' || entry.name === 'package-lock.json') && entry.isFile())) continue
+    throw new Error('DeepSeek Harness 安装位置已被占用，未改动原文件')
+  }
+}
+
+/** The caller owns the InstallationQueue claim for both this tool and the selected Node runtime. */
+export async function ensureHarnessInstallation(options: HarnessInstallOptions): Promise<HarnessInstallation> {
+  options.signal?.throwIfAborted()
+  const node = await resolveHarnessNodeBinary(options.nodeExecutable, options)
+  const root = harnessRoot(options)
+  const trustedOnly = protectedWindows(options)
+  if (trustedOnly) await ensureTrustedDirectory(managedProductRoot())
+  if (trustedOnly || process.platform !== 'win32') await ensureTrustedDirectory(root)
+  else ensureSafeDataDirectory(root, label)
+  assertTrustedLocation(root, options)
+
+  const transaction = await fs.promises.mkdtemp(path.join(root, 'install-'))
+  let preserve = false
+  try {
+    assertPlainDirectory(transaction, process.platform)
+    const clean = {
+      HOME: transaction, USERPROFILE: transaction, TEMP: transaction, TMP: transaction, TMPDIR: transaction,
+      PATH: path.dirname(node),
+    }
+    const env = trustedOnly ? trustedCommandEnvironment(clean) : clean
+    const result = await options.executeCommand({ executable: node, argv: ['--version'] }, {
+      env, cwd: transaction, trustedOnly, trustedPaths: [transaction], timeoutMs: 10_000,
+      signal: options.signal, maxOutputBytes: 4096,
+    })
+    if (!supportsHarnessNode(result.stdout.trim())) throw new Error('请先升级到 DeepSeek Harness 支持的 Node.js 版本')
+    options.signal?.throwIfAborted()
+    const current = await inspectHarnessInstallation(options)
+    if (current) return current
+    const active = path.join(root, release.version)
+    await assertManagedTarget(active, true)
+    const stage = path.join(transaction, 'package')
+    await installInto(stage, transaction, node, env, options)
+    await assertManagedTarget(active, true)
+    ensureSafeDataDirectory(active, label)
+    assertPlainDirectory(active, process.platform)
+    options.signal?.throwIfAborted()
+    const swapped = await replaceManagedNpmPrefixAtomically(active, stage, transaction, async () => {
+      await verifyInstallation(active, options)
+    })
+    preserve = !swapped.backupRetired
+    return { version: release.version, entrypoint: path.join(active, 'node_modules', release.name, release.bin) }
+  } catch (error) {
+    if (error instanceof ManagedNpmRollbackError) preserve = true
+    throw error
+  } finally {
+    if (!preserve) await fs.promises.rm(transaction, { recursive: true, force: true, maxRetries: 2 }).catch(() => {})
+  }
+}

@@ -2085,6 +2085,21 @@ describe('diagnostics', () => {
         expect(JSON.stringify(item)).not.toContain('must-not-leak')
       })
 
+      it('reads redirected PowerShell profiles without running or reporting storage write checks', async () => {
+        const home = realHome()
+        writeSettings(home, 'Redirected/PowerShell/profile.ps1', '$env:ANTHROPIC_API_KEY = "sk-must-not-leak"\r\n')
+        const inspectDocuments = vi.fn(() => ({ state: 'writable' as const }))
+        const report = await runDiagnostics({
+          ...platformInput(home, 'win32'),
+          shellDocumentsDirectory: path.join(home, 'Redirected'),
+          inspectDocuments,
+        })
+
+        expect(overrideItem(report)).toMatchObject({ state: 'warn', summary: shellOnlySummary })
+        expect(inspectDocuments).not.toHaveBeenCalled()
+        expect(report.items.some((item) => item.code === 'DOCUMENTS_WRITABLE' || item.code === 'AI_OUTPUT')).toBe(false)
+      })
+
       it.runIf(posixHost)('falls back to Documents under the home folder when the host gives no Documents folder', async () => {
         const home = realHome()
         writeSettings(home, 'Documents/WindowsPowerShell/Microsoft.PowerShell_profile.ps1', '$env:ANTHROPIC_API_KEY = $env:SOME_KEY\n')
@@ -3393,6 +3408,7 @@ describe('runDiagnostics documents folder', () => {
     const item = report.items.find((entry) => entry.code === 'DOCUMENTS_WRITABLE')
     expect(item).toMatchObject({ state: 'warn', title: '「文档」文件夹是否可写入', details: { openFolder: 'projects' } })
     expect(item?.summary).toContain('受控文件夹访问')
+    expect(item?.summary).not.toContain('AI 作品已改为')
     expect(item?.summary).not.toMatch(/EPERM|权限位|%USERPROFILE%/)
     expect(log).toHaveBeenCalledWith('warn', 'diagnostics.documents.unwritable', expect.any(String), expect.objectContaining({
       kind: 'denied',

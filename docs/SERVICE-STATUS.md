@@ -492,6 +492,11 @@ alipay@0.2.23|0.2.24@windows wxpay
 | `codex-desktop-chinese` | Codex 桌面端中文 | 打开 Codex 桌面端时不打中文补丁（Windows 上经调试端口打的那个，2026-12-03 起默认打），读中文开关那一下照旧走代取。自己点过「启用中文界面」的，打开后提醒一句；只是默认打的不提醒。OpenAI 修好设置页卡住那条重连后，用它撤回默认补丁 |
 | `claude-desktop-code-seed` | 替 Claude Desktop 放程序 | 打开 Claude Desktop 前不再替它放 Claude Code 程序（Windows 从 npm 镜像，Mac 从星芒下载站），直接打开，让它自己去官网下；客户看不到任何话。只有 0.2.25 及以后认 |
 | `claude-desktop-workspace-seed` | 替 Claude Desktop 放 Cowork 工作区 | 装好 Claude Desktop、开机、从星芒打开它时不再从星芒下载站替它放 Cowork 工作区（约 1.3 GB）和工作区里那份 Linux 版 Claude Code，让它自己去官网下；正在下的那个文件下完就停。客户看不到任何话。只有 0.2.25 及以后认 |
+| `orca-workbench` | Orca 工作台 | 停止挂载隔离的 Orca 工作台后端助手进程（已运行的先停止再进入停用提示态），恢复后自动重新挂载 |
+| `canvas-runtime` | 无限画布运行时 | 1.0 无限画布运行时远端停用开关，停用后不启动画布后端/运行时能力，恢复后重新启用 |
+| `computer-use` | 电脑操控 | 1.0 电脑操控远端停用开关，停用后拒绝新建电脑操控会话，恢复后重新启用 |
+| `speech-local` | 本地语音输入 | 1.0 本地语音输入远端停用开关，停用后暂停本地语音转写链路，恢复后重新启用 |
+| `remote-control` | 远程控制 | 1.0 远程控制远端停用开关，停用后暂停移动端/远端控制接入，恢复后重新启用 |
 | `install:工具` | 某个工具的安装和更新 | 点安装、更新、「换成星芒装的」被拦下，弹「这个功能暂时停用了」 |
 | `launch:工具` | 从星芒打开某个工具 | 点打开被拦下，弹同一个框 |
 

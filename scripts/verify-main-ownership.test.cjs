@@ -89,6 +89,30 @@ test('xingmang/core stays pure (0 Node or Electron imports) and in sync with ele
     parseList(coreContract, 'V1_REMOTE_FEATURE_IDS'),
     '五项远端开关常量必须与主控定稿完全一致',
   )
+
+  const remoteFeaturesSource = fs.readFileSync(path.join(repoRoot, 'electron', 'remote-features.ts'), 'utf8')
+  for (const id of parseList(coreContract, 'V1_REMOTE_FEATURE_IDS')) {
+    assert.ok(remoteFeaturesSource.includes(`'${id}'`), `electron/remote-features.ts 必须收录开关 ${id}`)
+  }
+})
+
+test('orca workbench entrypoints isolate upstream index.ts and built dist-orca omits desktop index.js', () => {
+  for (const rel of ['vendor/orca/src/main/xm-workbench.ts', 'vendor/orca/src/main/xm-backend-entry.ts']) {
+    const source = fs.readFileSync(path.join(repoRoot, rel), 'utf8')
+    assert.equal(/(?:from|import|require)\s*\(?['"`]\.\/index['"`]/.test(source), false, `${rel} 严禁导入上游桌面主入口 ./index`)
+  }
+
+  const distOrcaMain = path.join(repoRoot, 'dist-orca', 'main')
+  if (fs.existsSync(distOrcaMain)) {
+    assert.equal(fs.existsSync(path.join(distOrcaMain, 'index.js')), false, 'dist-orca/main 严禁存在上游 index.js')
+    assert.equal(fs.existsSync(path.join(distOrcaMain, 'xm-workbench.js')), true, 'dist-orca/main 缺少 xm-workbench.js')
+    assert.equal(fs.existsSync(path.join(distOrcaMain, 'xm-backend-entry.js')), true, 'dist-orca/main 缺少 xm-backend-entry.js')
+    const bundle = require(path.join(distOrcaMain, 'xm-workbench.js'))
+    assert.equal(bundle.XM_WORKBENCH_CONTRACT_VERSION, 1)
+    assert.equal(typeof bundle.mount, 'function')
+    assert.ok(Array.isArray(bundle.XM_WORKBENCH_HELPER_REGISTRY) && bundle.XM_WORKBENCH_HELPER_REGISTRY.length >= 1)
+    assert.equal(bundle.XM_WORKBENCH_HELPER_REGISTRY.every((entry) => entry.startedBeforeLogin === false), true)
+  }
 })
 
 test('xingmang/core stays free of credentials, spend caps/estimates, and color layout fields', () => {

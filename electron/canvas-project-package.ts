@@ -522,7 +522,7 @@ export function buildCanvasProjectPackage(workflowContent: string, sources: read
   return content
 }
 
-export function parseCanvasProjectPackage(content: string): ParsedCanvasProjectPackage {
+export function parseCanvasProjectPackage(content: string, options?: { verifyUnreferenced: true }): ParsedCanvasProjectPackage {
   if (typeof content !== 'string' || content.length === 0 || utf8Size(content) > maximumCanvasProjectBytes) throw new Error('画布项目超出 96 MB 安全上限')
   let raw: unknown
   try {
@@ -553,14 +553,14 @@ export function parseCanvasProjectPackage(content: string): ParsedCanvasProjectP
     seen.add(entry.assetId)
     if (!referenced.has(entry.assetId)) {
       warnings.push(`已忽略未被工作流引用的资产：${entry.assetId}`)
-      continue
+      if (!options?.verifyUnreferenced) continue
     }
     if ((entry.mimeType !== 'image/png' && entry.mimeType !== 'image/jpeg' && entry.mimeType !== 'image/webp') || typeof entry.bytesBase64 !== 'string' || typeof entry.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(entry.sha256)) throw new Error('画布项目资产元数据错误')
     if (entry.bytesBase64.length === 0 || entry.bytesBase64.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(entry.bytesBase64)) throw new Error('画布项目资产编码错误')
     const bytes = Buffer.from(entry.bytesBase64, 'base64')
     if (bytes.length === 0 || bytes.length > maximumAssetBytes || createHash('sha256').update(bytes).digest('hex') !== entry.sha256) throw new Error('画布项目资产完整性校验失败')
     inspectAiImage(bytes, entry.mimeType)
-    assets.push({ assetId: entry.assetId, mimeType: entry.mimeType, bytes })
+    if (referenced.has(entry.assetId)) assets.push({ assetId: entry.assetId, mimeType: entry.mimeType, bytes })
   }
   for (const assetId of referenced) {
     if (!seen.has(assetId)) warnings.push(`项目不含资产 ${assetId}，将尝试匹配本地资产`)
