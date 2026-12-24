@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import type { WorkbenchPingResult, WorkbenchStateSnapshot, XingmangApi } from '../../../../electron/ipc-contract'
 import { Button, Notice } from '../../ui'
 
@@ -19,6 +19,174 @@ export function workbenchPhaseTitle(phase: WorkbenchStateSnapshot['phase']): str
   }
 }
 
+export function sanitizeWorkbenchUiError(cause: unknown, fallback: string): string {
+  const raw = cause instanceof Error ? cause.message : typeof cause === 'string' ? cause : ''
+  if (!raw) return fallback
+  if (raw.includes('尚未确认退出') || raw.includes('未确认退出')) return '上一工作台助手进程尚未完全退出，请点击重新挂载。'
+  if (raw.includes('停用')) return '工作台功能当前已被远程配置停用。'
+  if (raw.includes('尚未挂载') || raw.includes('已退出')) return '工作台隔离后端尚未就绪或已退出，请点击重新挂载。'
+  if (raw.includes('超时')) return '工作台操作响应超时，请点击重新挂载。'
+  if (raw.includes('目录') || raw.includes('路径') || raw.includes('符号链接') || raw.includes('联接')) {
+    return '工作台本地数据目录安全校验未通过，请检查目录设置。'
+  }
+  return fallback
+}
+
+export interface WorkbenchBlankHostUiState {
+  readonly state: WorkbenchStateSnapshot | null
+  readonly pingResult: WorkbenchPingResult | null
+  readonly busy: boolean
+  readonly error: string | null
+}
+
+function sameSnapshotLease(
+  left: WorkbenchStateSnapshot['lease'],
+  right: WorkbenchStateSnapshot['lease'],
+): boolean {
+  if (!left || !right) return left === right
+  return (
+    left.siteId === right.siteId &&
+    left.userId === right.userId &&
+    left.sessionRevision === right.sessionRevision
+  )
+}
+
+function isSameLiveHelperContext(
+  prev: WorkbenchStateSnapshot | null,
+  next: WorkbenchStateSnapshot,
+): boolean {
+  if (!prev) return false
+  if (prev.phase !== 'ready' || next.phase !== 'ready') return false
+  if (!sameSnapshotLease(prev.lease, next.lease)) return false
+  return prev.helper?.pid === next.helper?.pid && prev.helper?.alive === next.helper?.alive
+}
+
+export function createWorkbenchBlankHostController(
+  native: Pick<XingmangApi, 'getWorkbenchState' | 'retryWorkbenchMount' | 'pingWorkbench' | 'onWorkbenchStateChanged'>,
+  onChange: (uiState: WorkbenchBlankHostUiState) => void,
+  initialState: WorkbenchStateSnapshot | null = null,
+) {
+  let state: WorkbenchStateSnapshot | null = initialState
+  let pingResult: WorkbenchPingResult | null = null
+  let busy = false
+  let error: string | null = null
+  let disposed = false
+  let pushSeq = 0
+  let contextEpoch = 0
+  let actionSeq = 0
+
+  const emit = () => {
+    if (disposed) return
+    onChange({ state, pingResult, busy, error })
+  }
+
+  const applyIncomingState = (next: WorkbenchStateSnapshot, fromPush: boolean) => {
+    if (disposed) return
+    if (fromPush) {
+      pushSeq += 1
+    }
+    const prev = state
+    state = next
+    // 2632-11：仅同租约同 PID 且同 alive 的 ready 推送（例如 ping 自推的计数更新）保留当前探测条；
+    // 任何登出、切号、停用、挂载中、失败或换 PID 都必须立即清掉上一任助手的 ping 结果与错误提示。
+    if (!isSameLiveHelperContext(prev, next)) {
+      contextEpoch += 1
+      pingResult = null
+      error = null
+    }
+    emit()
+  }
+
+  const unsubscribe = native.onWorkbenchStateChanged((next) => {
+    applyIncomingState(next, true)
+  })
+
+  const loadInitial = async () => {
+    const startPushSeq = pushSeq
+    const startActionSeq = ++actionSeq
+    try {
+      const snapshot = await native.getWorkbenchState()
+      // 2632-11：先收到实时推送、后收到更慢的初始 getWorkbenchState() 时不得被旧快照覆盖
+      if (disposed || pushSeq !== startPushSeq) return
+      applyIncomingState(snapshot, false)
+    } catch (cause) {
+      if (disposed || pushSeq !== startPushSeq || actionSeq !== startActionSeq) return
+      error = sanitizeWorkbenchUiError(cause, '读取工作台状态失败，请稍后重试。')
+      emit()
+    }
+  }
+
+  const retry = async () => {
+    const startActionSeq = ++actionSeq
+    const startPushSeq = pushSeq
+    busy = true
+    error = null
+    pingResult = null
+    emit()
+    try {
+      const next = await native.retryWorkbenchMount()
+      if (disposed || actionSeq !== startActionSeq || pushSeq !== startPushSeq) return
+      applyIncomingState(next, false)
+    } catch (cause) {
+      if (disposed || actionSeq !== startActionSeq) return
+      error = sanitizeWorkbenchUiError(cause, '重新挂载工作台失败，请稍后重试。')
+      emit()
+    } finally {
+      if (!disposed && actionSeq === startActionSeq) {
+        busy = false
+        emit()
+      }
+    }
+  }
+
+  const ping = async () => {
+    const startActionSeq = ++actionSeq
+    const startContextEpoch = contextEpoch
+    busy = true
+    error = null
+    emit()
+    try {
+      const result = await native.pingWorkbench()
+      if (disposed || actionSeq !== startActionSeq || contextEpoch !== startContextEpoch) {
+        return
+      }
+      pingResult = result
+      emit()
+      const pushAtSyncStart = pushSeq
+      const latest = await native.getWorkbenchState()
+      if (disposed || actionSeq !== startActionSeq || contextEpoch !== startContextEpoch || pushSeq !== pushAtSyncStart) {
+        return
+      }
+      applyIncomingState(latest, false)
+    } catch (cause) {
+      if (disposed || actionSeq !== startActionSeq || contextEpoch !== startContextEpoch) {
+        return
+      }
+      pingResult = null
+      error = sanitizeWorkbenchUiError(cause, '工作台连通检测失败，请点击重新挂载。')
+      emit()
+    } finally {
+      if (!disposed && actionSeq === startActionSeq) {
+        busy = false
+        emit()
+      }
+    }
+  }
+
+  const dispose = () => {
+    disposed = true
+    unsubscribe()
+  }
+
+  return {
+    loadInitial,
+    retry,
+    ping,
+    dispose,
+    getUiState: (): WorkbenchBlankHostUiState => ({ state, pingResult, busy, error }),
+  }
+}
+
 export interface WorkbenchBlankHostProps {
   native: XingmangApi
   onBack?: () => void
@@ -26,57 +194,38 @@ export interface WorkbenchBlankHostProps {
 }
 
 export function WorkbenchBlankHost({ native, onBack, initialState = null }: WorkbenchBlankHostProps) {
-  const [state, setState] = useState<WorkbenchStateSnapshot | null>(initialState)
-  const [pingResult, setPingResult] = useState<WorkbenchPingResult | null>(null)
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState<string | null>(null)
+  const [uiState, setUiState] = useState<WorkbenchBlankHostUiState>({
+    state: initialState,
+    pingResult: null,
+    busy: false,
+    error: null,
+  })
+  const controllerRef = useRef<ReturnType<typeof createWorkbenchBlankHostController> | null>(null)
 
   useEffect(() => {
-    let cancelled = false
-    void native.getWorkbenchState().then((snapshot) => {
-      if (!cancelled) setState(snapshot)
-    }).catch((cause: unknown) => {
-      if (!cancelled) setError(cause instanceof Error ? cause.message : String(cause))
-    })
-    const unsubscribe = native.onWorkbenchStateChanged((next) => {
-      if (!cancelled) setState(next)
-    })
+    const controller = createWorkbenchBlankHostController(native, setUiState, initialState)
+    controllerRef.current = controller
+    void controller.loadInitial()
     return () => {
-      cancelled = true
-      unsubscribe()
+      controller.dispose()
+      if (controllerRef.current === controller) {
+        controllerRef.current = null
+      }
     }
   }, [native])
 
-  const handleRetry = useCallback(async () => {
-    setBusy(true)
-    setError(null)
-    try {
-      const next = await native.retryWorkbenchMount()
-      setState(next)
-    } catch (cause: unknown) {
-      setError(cause instanceof Error ? cause.message : String(cause))
-    } finally {
-      setBusy(false)
-    }
-  }, [native])
+  const handleRetry = useCallback(() => {
+    void controllerRef.current?.retry()
+  }, [])
 
-  const handlePing = useCallback(async () => {
-    setBusy(true)
-    setError(null)
-    try {
-      const result = await native.pingWorkbench()
-      setPingResult(result)
-      const latest = await native.getWorkbenchState()
-      setState(latest)
-    } catch (cause: unknown) {
-      setError(cause instanceof Error ? cause.message : String(cause))
-    } finally {
-      setBusy(false)
-    }
-  }, [native])
+  const handlePing = useCallback(() => {
+    void controllerRef.current?.ping()
+  }, [])
 
+  const { state, pingResult, busy, error } = uiState
   const phase = state?.phase ?? 'unauthenticated'
   const showWarning = phase === 'missing-bundle' || phase === 'failed' || phase === 'disabled'
+  const safeReason = state?.reason ? sanitizeWorkbenchUiError(state.reason, '工作台状态异常，请点击重新挂载。') : null
 
   return (
     <main className="v2-main" data-testid="workbench-blank-host" style={{ maxWidth: 820, margin: '48px auto', padding: '0 24px', display: 'grid', gap: 16 }}>
@@ -102,8 +251,8 @@ export function WorkbenchBlankHost({ native, onBack, initialState = null }: Work
         </div>
       </header>
 
-      {showWarning && state?.reason && (
-        <Notice tone="warn" title={workbenchPhaseTitle(phase)} body={state.reason} />
+      {showWarning && safeReason && (
+        <Notice tone="warn" title={workbenchPhaseTitle(phase)} body={safeReason} />
       )}
 
       {error && (

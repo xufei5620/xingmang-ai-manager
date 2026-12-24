@@ -12737,8 +12737,11 @@ describe('Antigravity channels', () => {
       syncAccount: vi.fn(),
       syncRemoteFeatureEnabled: vi.fn(),
       quiesce: vi.fn(),
+      suspendForQuit: vi.fn(),
+      resumeAfterAbortedQuit: vi.fn(),
       retryMount: vi.fn(async () => snapshot),
       ping: vi.fn(async () => pingResult),
+      getLastDisposedHelperBlockedCloudAttempts: vi.fn(() => null),
       dispose: vi.fn(),
     }
     const accountService = accountServiceStub()

@@ -43,8 +43,14 @@ export interface XmWorkbenchDiagnostics {
   readonly alive: boolean
   readonly startedAt: number
   readonly decloudActive: boolean
+  readonly blockedCloudAttempts: number
   readonly lease: XmWorkbenchLease
   readonly tenantStorageRelativePath: string
+}
+
+export interface XmWorkbenchExitDetail {
+  readonly code: number | null
+  readonly pid: number | null
 }
 
 export interface XmWorkbenchHandle {
@@ -52,6 +58,7 @@ export interface XmWorkbenchHandle {
   readonly lease: XmWorkbenchLease
   ping: () => Promise<XmWorkbenchPingResult>
   getDiagnostics: () => XmWorkbenchDiagnostics
+  onExit: (listener: (detail: XmWorkbenchExitDetail) => void) => () => void
   dispose: () => Promise<void>
 }
 
@@ -100,6 +107,33 @@ export type XmProcessForker = (
   serviceName: string
 ) => XmUtilityChildProcess
 
+export interface XmUnexitedHelperTracker {
+  register(record: TrackedHelperProcess): void
+  unregister(record: TrackedHelperProcess): void
+  list(): readonly TrackedHelperProcess[]
+}
+
+export interface TrackedHelperProcess {
+  readonly pid: number | null
+  readonly isExited: () => boolean
+  readonly terminateAndWait: (timeoutMs: number) => Promise<boolean>
+}
+
+export function createUnexitedHelperTracker(): XmUnexitedHelperTracker {
+  const active = new Set<TrackedHelperProcess>()
+  return {
+    register: (record) => {
+      active.add(record)
+    },
+    unregister: (record) => {
+      active.delete(record)
+    },
+    list: () => [...active]
+  }
+}
+
+const defaultUnexitedTracker = createUnexitedHelperTracker()
+
 export interface XmMountInternalOptions {
   readonly forkProcess?: XmProcessForker
   readonly entryPath?: string
@@ -107,12 +141,15 @@ export interface XmMountInternalOptions {
   readonly pingTimeoutMs?: number
   readonly gracefulShutdownMs?: number
   readonly killWaitMs?: number
+  readonly helperTracker?: XmUnexitedHelperTracker
 }
 
 const DEFAULT_READY_TIMEOUT_MS = 15_000
 const DEFAULT_PING_TIMEOUT_MS = 5_000
-const DEFAULT_GRACEFUL_SHUTDOWN_MS = 3_000
-const DEFAULT_KILL_WAIT_MS = 2_000
+// 合计 1_600ms (< 主进程 window-lifecycle.ts 的 quitCleanupBudgetMs = 2_000ms)
+const DEFAULT_GRACEFUL_SHUTDOWN_MS = 900
+const DEFAULT_KILL_WAIT_MS = 700
+export const XM_WORKBENCH_SHUTDOWN_BUDGET_MS = DEFAULT_GRACEFUL_SHUTDOWN_MS + DEFAULT_KILL_WAIT_MS
 
 function validateMountContext(context: XmWorkbenchMountContext): void {
   if (!context || typeof context !== 'object') {
@@ -183,10 +220,21 @@ function buildBackendEnv(context: XmWorkbenchMountContext): NodeJS.ProcessEnv {
   return clean
 }
 
-function readMessageType(message: unknown): string {
-  if (!message || typeof message !== 'object') return ''
-  const rawType = Reflect.get(message, 'type')
-  return typeof rawType === 'string' ? rawType : ''
+function sameLeaseExact(a: unknown, b: XmWorkbenchLease): boolean {
+  if (!a || typeof a !== 'object') return false
+  return (
+    Reflect.get(a, 'siteId') === b.siteId &&
+    Reflect.get(a, 'userId') === b.userId &&
+    Reflect.get(a, 'sessionRevision') === b.sessionRevision
+  )
+}
+
+function isPositiveSafeInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value > 0 && Number.isSafeInteger(value)
+}
+
+function isNonNegativeFinite(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0
 }
 
 function removeChildListener(
@@ -227,14 +275,33 @@ export async function mount(
   const gracefulShutdownMs = internal.gracefulShutdownMs ?? DEFAULT_GRACEFUL_SHUTDOWN_MS
   const killWaitMs = internal.killWaitMs ?? DEFAULT_KILL_WAIT_MS
   const forker = internal.forkProcess ?? defaultForkProcess
+  const tracker = internal.helperTracker ?? defaultUnexitedTracker
+
+  // 若存在未确认退出的上一任助手，先逐一尝试强杀并等待退出；仍未退出则阻止启动新实例
+  for (const lingering of tracker.list()) {
+    if (lingering.isExited()) {
+      tracker.unregister(lingering)
+      continue
+    }
+    const closed = await lingering.terminateAndWait(killWaitMs)
+    if (closed || lingering.isExited()) {
+      tracker.unregister(lingering)
+    } else {
+      throw new Error('上一工作台助手进程尚未确认退出，已阻止拉起新实例')
+    }
+  }
 
   const childEnv = buildBackendEnv(context)
   const child = forker(entryPath, childEnv, 'xingmang-orca-workbench')
 
   let alive = true
   let exited = false
+  let readyCompleted = false
+  let shuttingDown = false
+  let shutdownSent = false
   let readyPid: number | null = typeof child.pid === 'number' ? child.pid : null
-  let shutdownPromise: Promise<void> | null = null
+  let lastBlockedCloudAttempts = 0
+  let inFlightShutdown: Promise<void> | null = null
   let sequence = 0
 
   const pendingPings = new Map<
@@ -247,6 +314,7 @@ export async function mount(
     }
   >()
   const exitWaiters = new Set<() => void>()
+  const exitListeners = new Set<(detail: XmWorkbenchExitDetail) => void>()
 
   const rejectPendingPings = (reason: string): void => {
     for (const [id, entry] of pendingPings.entries()) {
@@ -255,40 +323,6 @@ export async function mount(
       entry.reject(new Error(reason))
     }
   }
-
-  const handleExit = (): void => {
-    alive = false
-    exited = true
-    rejectPendingPings('工作台助手进程已退出')
-    for (const resolveExit of exitWaiters) {
-      resolveExit()
-    }
-    exitWaiters.clear()
-  }
-
-  child.on('exit', handleExit)
-
-  const handleMessageForPings = (message: unknown): void => {
-    const type = readMessageType(message)
-    if (type !== 'pong' || !message || typeof message !== 'object') return
-    const requestId = Reflect.get(message, 'requestId')
-    if (typeof requestId !== 'string') return
-    const pending = pendingPings.get(requestId)
-    if (!pending) return
-    clearTimeout(pending.timer)
-    pendingPings.delete(requestId)
-    const reportedPid = Reflect.get(message, 'pid')
-    pending.resolve({
-      ok: true,
-      pid: typeof reportedPid === 'number' ? reportedPid : readyPid,
-      uptimeMs: Number(Reflect.get(message, 'uptimeMs') ?? 0),
-      latencyMs: Date.now() - pending.startedAt,
-      decloudActive: Boolean(Reflect.get(message, 'decloudActive')),
-      blockedCloudAttempts: Number(Reflect.get(message, 'blockedCloudAttempts') ?? 0),
-      dbOpen: Boolean(Reflect.get(message, 'dbOpen'))
-    })
-  }
-  child.on('message', handleMessageForPings)
 
   const waitForExit = (timeoutMs: number): Promise<boolean> => {
     if (exited) return Promise.resolve(true)
@@ -305,6 +339,131 @@ export async function mount(
     })
   }
 
+  let trackedRecord: TrackedHelperProcess
+  const killAndAwaitExit = async (timeoutMs: number): Promise<{ closed: boolean; killError: string | null }> => {
+    if (exited) return { closed: true, killError: null }
+    let killError: string | null = null
+    let killReturnedFalse = false
+    try {
+      const killed = child.kill()
+      if (killed === false) {
+        killReturnedFalse = true
+      }
+    } catch (err) {
+      killError = err instanceof Error ? err.message : String(err)
+    }
+    const closed = await waitForExit(timeoutMs)
+    if (closed) {
+      return { closed: true, killError: null }
+    }
+    if (killError) {
+      return { closed: false, killError }
+    }
+    if (killReturnedFalse) {
+      return { closed: false, killError: 'kill() 返回 false 且进程未确认退出' }
+    }
+    return { closed: false, killError: `等待进程退出超时（>${timeoutMs}ms）` }
+  }
+
+  trackedRecord = {
+    get pid() {
+      return readyPid
+    },
+    isExited: () => exited,
+    terminateAndWait: async (timeoutMs: number) => {
+      const res = await killAndAwaitExit(timeoutMs)
+      return res.closed
+    }
+  }
+  tracker.register(trackedRecord)
+
+  const handleExit = (code?: number): void => {
+    alive = false
+    exited = true
+    tracker.unregister(trackedRecord)
+    rejectPendingPings('工作台助手进程已退出')
+    for (const resolveExit of exitWaiters) {
+      resolveExit()
+    }
+    exitWaiters.clear()
+    if (readyCompleted && !shuttingDown) {
+      const detail: XmWorkbenchExitDetail = {
+        code: typeof code === 'number' ? code : null,
+        pid: readyPid
+      }
+      for (const listener of exitListeners) {
+        try {
+          listener(detail)
+        } catch {
+          // Ignore subscriber errors on unexpected child exit
+        }
+      }
+    }
+  }
+
+  child.on('exit', handleExit)
+
+  const handleMessageForControl = (message: unknown): void => {
+    if (!message || typeof message !== 'object') return
+    const type = Reflect.get(message, 'type')
+    if (type === 'shutdown-ack') {
+      const blocked = Reflect.get(message, 'blockedCloudAttempts')
+      if (typeof blocked === 'number' && Number.isInteger(blocked) && blocked >= 0) {
+        lastBlockedCloudAttempts = blocked
+      }
+      return
+    }
+    if (type !== 'pong') return
+    const requestId = Reflect.get(message, 'requestId')
+    if (typeof requestId !== 'string') return
+    const pending = pendingPings.get(requestId)
+    if (!pending) return
+    clearTimeout(pending.timer)
+    pendingPings.delete(requestId)
+
+    const reportedPid = Reflect.get(message, 'pid')
+    const uptimeMs = Reflect.get(message, 'uptimeMs')
+    const decloudActive = Reflect.get(message, 'decloudActive')
+    const blockedCloudAttempts = Reflect.get(message, 'blockedCloudAttempts')
+    const dbOpen = Reflect.get(message, 'dbOpen')
+    const reportedLease = Reflect.get(message, 'lease')
+
+    if (!isPositiveSafeInt(reportedPid) || (readyPid !== null && reportedPid !== readyPid)) {
+      pending.reject(new Error('工作台助手 pong PID 校验失败'))
+      return
+    }
+    if (
+      !isNonNegativeFinite(uptimeMs) ||
+      typeof decloudActive !== 'boolean' ||
+      typeof dbOpen !== 'boolean' ||
+      !isNonNegativeFinite(blockedCloudAttempts) ||
+      !Number.isInteger(blockedCloudAttempts)
+    ) {
+      pending.reject(new Error('工作台助手 pong 载荷缺少必需字段或类型非法'))
+      return
+    }
+    if (reportedLease !== undefined && !sameLeaseExact(reportedLease, context.lease)) {
+      pending.reject(new Error('工作台助手 pong 租约不匹配'))
+      return
+    }
+    if (!decloudActive) {
+      pending.reject(new Error('工作台助手断云守卫未处于激活状态'))
+      return
+    }
+
+    lastBlockedCloudAttempts = blockedCloudAttempts
+    pending.resolve({
+      ok: dbOpen,
+      pid: reportedPid,
+      uptimeMs,
+      latencyMs: Date.now() - pending.startedAt,
+      decloudActive,
+      blockedCloudAttempts,
+      dbOpen
+    })
+  }
+  child.on('message', handleMessageForControl)
+
   try {
     await new Promise<void>((resolve, reject) => {
       let settled = false
@@ -319,22 +478,54 @@ export async function mount(
         else resolve()
       }
 
+      const validateReadyPayload = (message: unknown): Error | null => {
+        if (!message || typeof message !== 'object') {
+          return new Error('工作台助手就绪消息格式无效')
+        }
+        if (Reflect.get(message, 'helperId') !== helper.id) {
+          return new Error('工作台助手就绪消息 helperId 不匹配')
+        }
+        const reportedPid = Reflect.get(message, 'pid')
+        if (!isPositiveSafeInt(reportedPid)) {
+          return new Error('工作台助手就绪消息缺少有效 pid')
+        }
+        if (typeof child.pid === 'number' && child.pid > 0 && reportedPid !== child.pid) {
+          return new Error('工作台助手就绪消息 pid 与子进程不一致')
+        }
+        if (!sameLeaseExact(Reflect.get(message, 'lease'), context.lease)) {
+          return new Error('工作台助手就绪消息租约与当前请求不匹配')
+        }
+        if (Reflect.get(message, 'decloudActive') !== true) {
+          return new Error('工作台助手就绪检查失败：断云守卫未启用')
+        }
+        if (Reflect.get(message, 'dbOpen') !== true) {
+          return new Error('工作台助手就绪检查失败：租户数据库未打开')
+        }
+        if (Reflect.get(message, 'tenantStorageRelativePath') !== helper.tenantStorageRelativePath) {
+          return new Error('工作台助手就绪消息存储相对路径不匹配')
+        }
+        readyPid = reportedPid
+        const blocked = Reflect.get(message, 'blockedCloudAttempts')
+        if (typeof blocked === 'number' && Number.isInteger(blocked) && blocked >= 0) {
+          lastBlockedCloudAttempts = blocked
+        }
+        return null
+      }
+
       const onReadyMessage = (message: unknown): void => {
-        const type = readMessageType(message)
+        if (!message || typeof message !== 'object') return
+        const type = Reflect.get(message, 'type')
         if (type === 'ready') {
-          const reportedPid =
-            message && typeof message === 'object' ? Reflect.get(message, 'pid') : undefined
-          if (typeof reportedPid === 'number') {
-            readyPid = reportedPid
-          } else if (typeof child.pid === 'number') {
-            readyPid = child.pid
+          const invalid = validateReadyPayload(message)
+          if (invalid) {
+            finish(invalid)
+            return
           }
           finish()
           return
         }
         if (type === 'startup-error') {
-          const detail =
-            message && typeof message === 'object' ? Reflect.get(message, 'message') : undefined
+          const detail = Reflect.get(message, 'message')
           finish(new Error(typeof detail === 'string' ? detail : '工作台助手进程初始化失败'))
         }
       }
@@ -358,14 +549,17 @@ export async function mount(
       child.on('error', onError)
     })
   } catch (error) {
-    try {
-      child.kill()
-    } catch {
-      // Best-effort cleanup after failed mount
+    shuttingDown = true
+    const killResult = await killAndAwaitExit(killWaitMs)
+    if (killResult.closed) {
+      tracker.unregister(trackedRecord)
+      throw error
     }
-    await waitForExit(killWaitMs)
-    throw error
+    const baseMsg = error instanceof Error ? error.message : String(error)
+    throw new Error(`${baseMsg}（且旧助手进程未确认退出：${killResult.killError ?? '未收到 exit'}）`)
   }
+
+  readyCompleted = true
 
   const leaseCopy: XmWorkbenchLease = {
     siteId: context.lease.siteId,
@@ -374,7 +568,7 @@ export async function mount(
   }
 
   const ping = (): Promise<XmWorkbenchPingResult> => {
-    if (shutdownPromise || !alive || exited) {
+    if (shuttingDown || !alive || exited) {
       return Promise.reject(new Error('工作台助手进程尚未挂载或已退出'))
     }
     const requestId = `ping-${++sequence}`
@@ -404,36 +598,53 @@ export async function mount(
   const getDiagnostics = (): XmWorkbenchDiagnostics => ({
     helperId: helper.id,
     pid: readyPid,
-    alive: alive && !exited && shutdownPromise === null,
+    alive: alive && !exited && !shuttingDown,
     startedAt,
     decloudActive: true,
+    blockedCloudAttempts: lastBlockedCloudAttempts,
     lease: { ...leaseCopy },
     tenantStorageRelativePath: helper.tenantStorageRelativePath
   })
 
+  const onExit = (listener: (detail: XmWorkbenchExitDetail) => void): (() => void) => {
+    exitListeners.add(listener)
+    return () => {
+      exitListeners.delete(listener)
+    }
+  }
+
   const dispose = (): Promise<void> => {
-    if (shutdownPromise) return shutdownPromise
-    shutdownPromise = (async () => {
-      alive = false
-      rejectPendingPings('工作台正在卸载，取消未完成探测')
-      if (!exited) {
+    if (exited) {
+      tracker.unregister(trackedRecord)
+      return Promise.resolve()
+    }
+    if (inFlightShutdown) return inFlightShutdown
+
+    shuttingDown = true
+    alive = false
+    rejectPendingPings('工作台正在卸载，取消未完成探测')
+
+    inFlightShutdown = (async () => {
+      if (!exited && !shutdownSent) {
+        shutdownSent = true
         try {
           child.postMessage({ type: 'shutdown', requestId: `shutdown-${++sequence}` })
         } catch {
           // Channel already closed; fall through to kill if process still alive
         }
-        const closedGracefully = await waitForExit(gracefulShutdownMs)
-        if (!closedGracefully && !exited) {
-          try {
-            child.kill()
-          } catch {
-            // Ignore kill failures on already exiting process
-          }
-          await waitForExit(killWaitMs)
+        await waitForExit(gracefulShutdownMs)
+      }
+      if (!exited) {
+        const killOutcome = await killAndAwaitExit(killWaitMs)
+        if (!killOutcome.closed && !exited) {
+          throw new Error(`工作台助手进程未能确认退出：${killOutcome.killError ?? '未知原因'}`)
         }
       }
-    })()
-    return shutdownPromise
+      tracker.unregister(trackedRecord)
+    })().finally(() => {
+      inFlightShutdown = null
+    })
+    return inFlightShutdown
   }
 
   return {
@@ -441,6 +652,7 @@ export async function mount(
     lease: { ...leaseCopy },
     ping,
     getDiagnostics,
+    onExit,
     dispose
   }
 }

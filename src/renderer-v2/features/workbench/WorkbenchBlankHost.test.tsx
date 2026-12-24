@@ -1,8 +1,46 @@
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
-import type { WorkbenchStateSnapshot, XingmangApi } from '../../../../electron/ipc-contract'
-import { WorkbenchBlankHost, workbenchPhaseTitle } from './WorkbenchBlankHost'
+import type { WorkbenchPingResult, WorkbenchStateSnapshot, XingmangApi } from '../../../../electron/ipc-contract'
+import {
+  createWorkbenchBlankHostController,
+  sanitizeWorkbenchUiError,
+  WorkbenchBlankHost,
+  workbenchPhaseTitle,
+  type WorkbenchBlankHostUiState,
+} from './WorkbenchBlankHost'
+
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  let reject!: (reason?: unknown) => void
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
+
+function makeReadyState(siteId: 'xm' | 'api', userId: number, pid: number, sessionRevision = 1): WorkbenchStateSnapshot {
+  const realm = siteId === 'api' ? 'api-account' : 'xm-account'
+  return {
+    contractVersion: 1,
+    phase: 'ready',
+    lease: { siteId, userId, sessionRevision },
+    tenantScopeLabel: `orca/${realm}/user-${userId}`,
+    helper: {
+      id: 'orca-backend',
+      runtime: 'utility-process',
+      pid,
+      alive: true,
+      decloudActive: true,
+      blockedCloudAttempts: 0,
+      tenantStorageRelativePath: 'profiles/default/profile-state.db',
+    },
+    bundlePresent: true,
+    reason: null,
+    updatedAt: 1,
+  }
+}
 
 function stubBridge(): XingmangApi {
   return {
@@ -45,7 +83,7 @@ describe('WorkbenchBlankHost', () => {
           ...baseState,
           phase: 'ready',
           lease: { siteId: 'xm', userId: 7, sessionRevision: 2 },
-          tenantScopeLabel: 'orca/solov/user-7',
+          tenantScopeLabel: 'orca/xm-account/user-7',
           helper: {
             id: 'orca-backend',
             runtime: 'utility-process',
@@ -60,7 +98,7 @@ describe('WorkbenchBlankHost', () => {
     )
     expect(readyMarkup).toContain(workbenchPhaseTitle('ready'))
     expect(readyMarkup).toContain('xm / user-7 / rev-2')
-    expect(readyMarkup).toContain('orca/solov/user-7')
+    expect(readyMarkup).toContain('orca/xm-account/user-7')
     expect(readyMarkup).toContain('PID 4242')
     expect(readyMarkup).toContain('已拦截 1 次')
 
@@ -72,12 +110,137 @@ describe('WorkbenchBlankHost', () => {
             ...baseState,
             phase,
             bundlePresent: phase !== 'missing-bundle',
-            reason: `提示信息-${phase}`,
+            reason: `工作台隔离后端响应超时 (${phase})`,
           },
         }),
       )
       expect(warningMarkup).toContain(workbenchPhaseTitle(phase))
-      expect(warningMarkup).toContain(`提示信息-${phase}`)
+      expect(warningMarkup).toContain('响应超时')
     }
+  })
+
+  it('2632-11 & 2632-10: clears stale ping results on logout or account switch, guards against stale responses, and sanitizes errors', async () => {
+    const pushListeners: Array<(state: WorkbenchStateSnapshot) => void> = []
+    const emitPush = (next: WorkbenchStateSnapshot) => {
+      pushListeners.slice().forEach((cb) => cb(next))
+    }
+    const initialDeferred = deferred<WorkbenchStateSnapshot>()
+    const slowPingDeferred = deferred<WorkbenchPingResult>()
+    const retryDeferred = deferred<WorkbenchStateSnapshot>()
+
+    const stateA = makeReadyState('xm', 7, 1001, 1)
+    const stateB = makeReadyState('api', 8, 2002, 2)
+    const guestState: WorkbenchStateSnapshot = {
+      contractVersion: 1,
+      phase: 'unauthenticated',
+      lease: null,
+      tenantScopeLabel: null,
+      helper: null,
+      bundlePresent: true,
+      reason: null,
+      updatedAt: 9,
+    }
+
+    const native = {
+      getWorkbenchState: vi
+        .fn()
+        .mockReturnValueOnce(initialDeferred.promise)
+        .mockResolvedValueOnce(stateA),
+      retryWorkbenchMount: vi.fn(() => retryDeferred.promise),
+      pingWorkbench: vi
+        .fn()
+        .mockResolvedValueOnce({
+          ok: true,
+          phase: 'ready',
+          pid: 1001,
+          latencyMs: 5,
+          uptimeMs: 100,
+          decloudActive: true,
+          blockedCloudAttempts: 0,
+          dbOpen: true,
+          message: '工作台隔离后端连接正常',
+        })
+        .mockReturnValueOnce(slowPingDeferred.promise),
+      onWorkbenchStateChanged: vi.fn((cb: (next: WorkbenchStateSnapshot) => void) => {
+        pushListeners.push(cb)
+        return () => {
+          const idx = pushListeners.indexOf(cb)
+          if (idx >= 0) pushListeners.splice(idx, 1)
+        }
+      }),
+    }
+
+    let latestUi: WorkbenchBlankHostUiState = {
+      state: null,
+      pingResult: null,
+      busy: false,
+      error: null,
+    }
+    const controller = createWorkbenchBlankHostController(native, (next) => {
+      latestUi = next
+    })
+
+    // 1. 先收到实时推送 A，随后迟到的初始 getWorkbenchState(guest) 不能覆盖 A
+    const loadPromise = controller.loadInitial()
+    emitPush(stateA)
+    expect(latestUi.state?.tenantScopeLabel).toBe('orca/xm-account/user-7')
+    initialDeferred.resolve(guestState)
+    await loadPromise
+    expect(latestUi.state?.tenantScopeLabel).toBe('orca/xm-account/user-7')
+
+    // 2. A 探测成功后，收到登出推送，必须立即清掉上一任助手的 pingResult
+    await controller.ping()
+    expect(latestUi.pingResult?.ok).toBe(true)
+    expect(latestUi.pingResult?.pid).toBe(1001)
+    emitPush(guestState)
+    expect(latestUi.state?.phase).toBe('unauthenticated')
+    expect(latestUi.pingResult).toBeNull()
+
+    // 3. 重新挂到 A 并发起慢探测，期间切号到 B，迟到的 A 探测返回不得污染 B
+    emitPush(stateA)
+    const pendingSlowPing = controller.ping()
+    emitPush(stateB)
+    expect(latestUi.state?.lease?.siteId).toBe('api')
+    expect(latestUi.pingResult).toBeNull()
+    slowPingDeferred.resolve({
+      ok: true,
+      phase: 'ready',
+      pid: 1001,
+      latencyMs: 30,
+      uptimeMs: 200,
+      decloudActive: true,
+      blockedCloudAttempts: 0,
+      dbOpen: true,
+      message: '工作台隔离后端连接正常',
+    })
+    await pendingSlowPing
+    expect(latestUi.state?.lease?.siteId).toBe('api')
+    expect(latestUi.pingResult).toBeNull()
+
+    // 4. retry 过程中收到更新推送时，旧 retry 返回不得回写覆盖；错误消息严格脱敏
+    const retryPromise = controller.retry()
+    emitPush(guestState)
+    retryDeferred.resolve(stateB)
+    await retryPromise
+    expect(latestUi.state?.phase).toBe('unauthenticated')
+
+    const sanitized = sanitizeWorkbenchUiError(
+      new Error('sk-secret-123456 C:\\Users\\alice\\appdata\\secret user@example.com'),
+      '默认脱敏提示',
+    )
+    expect(sanitized).toBe('默认脱敏提示')
+    expect(sanitized).not.toContain('sk-secret')
+    expect(sanitized).not.toContain('alice')
+    expect(sanitized).not.toContain('user@example.com')
+
+    const dirSanitized = sanitizeWorkbenchUiError(
+      new Error('目录校验失败 sk-secret-999 C:\\Users\\alice\\dir'),
+      '默认脱敏提示',
+    )
+    expect(dirSanitized).toBe('工作台本地数据目录安全校验未通过，请检查目录设置。')
+    expect(dirSanitized).not.toContain('sk-secret')
+    expect(dirSanitized).not.toContain('alice')
+
+    controller.dispose()
   })
 })

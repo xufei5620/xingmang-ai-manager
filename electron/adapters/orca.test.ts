@@ -523,4 +523,66 @@ describe('createOrcaWorkbenchAdapter', () => {
     await adapter.dispose()
     expect(activeInstances).toBe(0)
   })
+
+  it('2632-6: never reuses unexpectedly exited handle, invokes onUnexpectedExit, and refuses fake dbOpen when ping capability is absent', async () => {
+    const mountCalls: number[] = []
+    const exitListeners: Array<(detail: { code: number | null; pid: number | null }) => void> = []
+    const unexpectedExits: Array<{ lease: OrcaAdapterLease; code: number | null; pid: number | null }> = []
+
+    const adapter = createOrcaWorkbenchAdapter({
+      appRoot: '/app-root',
+      exists: () => true,
+      onUnexpectedExit: (lease, detail) => {
+        unexpectedExits.push({ lease, ...detail })
+      },
+      loadBundle: () => ({
+        mount: async (ctx) => {
+          const callNo = mountCalls.length + 1
+          mountCalls.push(callNo)
+          return {
+            contractVersion: ORCA_WORKBENCH_CONTRACT_VERSION,
+            lease: ctx.lease,
+            onExit: (listener) => {
+              exitListeners.push(listener)
+              return () => {
+                const idx = exitListeners.indexOf(listener)
+                if (idx >= 0) exitListeners.splice(idx, 1)
+              }
+            },
+            getDiagnostics: () => ({
+              helperId: 'orca-backend',
+              pid: 3000 + callNo,
+              alive: true,
+              startedAt: 1,
+              decloudActive: true,
+              blockedCloudAttempts: 0,
+              lease: ctx.lease,
+              tenantStorageRelativePath: 'profiles/default/profile-state.db',
+            }),
+            dispose: () => undefined,
+          }
+        },
+      }),
+    })
+
+    const m1 = await adapter.mount(leaseXm1, baseContext)
+    expect(m1.status).toBe('ok')
+    expect(adapter.isActiveHandleAlive()).toBe(true)
+
+    // 没有 ping() 时不得伪造 ok: true / dbOpen: true
+    await expect(adapter.ping()).resolves.toMatchObject({ ok: false, dbOpen: null })
+
+    // 子进程意外退出：立刻清掉 activeLease 并通知宿主
+    exitListeners.slice().forEach((listener) => listener({ code: 1, pid: 3001 }))
+    expect(unexpectedExits).toEqual([{ lease: leaseXm1, code: 1, pid: 3001 }])
+    expect(adapter.currentLease()).toBeNull()
+    expect(adapter.isActiveHandleAlive()).toBe(false)
+
+    // 同租约再次 mount 绝不能复用已退出句柄，必须重新启动新实例
+    const m2 = await adapter.mount(leaseXm1, baseContext)
+    expect(m2.status).toBe('ok')
+    if (m2.status === 'ok') expect(m2.reused).toBe(false)
+    expect(mountCalls).toEqual([1, 2])
+    await adapter.dispose()
+  })
 })

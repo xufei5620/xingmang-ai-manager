@@ -43,25 +43,48 @@ const http = require('node:http')
 const https = require('node:https')
 const path = require('node:path')
 
-const tempRoot = process.env.XM_WB_VERIFY_TEMP_ROOT
-const userDataRoot = process.env.XM_WB_VERIFY_USER_DATA
-const missingAppRoot = process.env.XM_WB_VERIFY_MISSING_ROOT
-const repoRoot = process.env.XM_WB_VERIFY_REPO_ROOT
-
-app.setPath('userData', userDataRoot)
-
-const { createOrcaWorkbenchHost } = require(path.join(repoRoot, 'dist-electron', 'orca-workbench-host.js'))
-const workbenchBundle = require(path.join(repoRoot, 'dist-orca', 'main', 'xm-workbench.js'))
-
-const BLOCKED_DOMAINS = ['orca.dev', 'onorca.dev', 'clerk.accounts.dev', 'posthog.com']
+// 2632-8：网络出网拦截器必须在 require 宿主与工作台子包之前立即挂齐，覆盖 docs/1.0/07 §5.2 全部域名与路径（含 stably.ai）
+const BLOCKED_DOMAINS = [
+  'orca.dev',
+  'onorca.dev',
+  'stably.ai',
+  'clerk.accounts.dev',
+  'posthog.com',
+  'backend.composio.dev',
+  'dns.google',
+  'cdn.agentclientprotocol.com',
+  'huggingface.co',
+  'schemastore.org',
+  'json-schema.org',
+  'cdn.jsdelivr.net',
+  'unpkg.com',
+  'avatars.githubusercontent.com',
+  'docs.canvas.best',
+  'hm.baidu.com',
+  'googletagmanager.com',
+]
+const BLOCKED_PATH_PREFIXES = [
+  { hostname: 'www.google.com', pathPrefix: '/s2/favicons' },
+  { hostname: 'github.com', pathPrefix: '/stablyai/orca' },
+  { hostname: 'raw.githubusercontent.com', pathPrefix: '/stablyai/orca' },
+  { hostname: 'github.com', pathPrefix: '/stablyai/orca-plugins' },
+  { hostname: 'github.com', pathPrefix: '/stablyai/orca-community-plugins' },
+]
+const BLOCKED_SUBSTRINGS = ['antigravity-cli-auto-updater']
 const outboundCloudHits = []
 
 function checkUrl(rawUrl) {
   try {
     const parsed = new URL(rawUrl)
-    const host = parsed.hostname.toLowerCase()
-    if (BLOCKED_DOMAINS.some((domain) => host === domain || host.endsWith('.' + domain))) {
-      outboundCloudHits.push(parsed.origin)
+    const host = parsed.hostname.toLowerCase().replace(/\\.+$/, '')
+    const pathname = parsed.pathname.toLowerCase()
+    const hitDomain = BLOCKED_DOMAINS.some((domain) => host === domain || host.endsWith('.' + domain))
+    const hitPath = BLOCKED_PATH_PREFIXES.some(
+      (rule) => host === rule.hostname && (pathname === rule.pathPrefix || pathname.startsWith(rule.pathPrefix + '/')),
+    )
+    const hitSubstr = BLOCKED_SUBSTRINGS.some((token) => rawUrl.toLowerCase().includes(token))
+    if (hitDomain || hitPath || hitSubstr) {
+      outboundCloudHits.push(parsed.origin + parsed.pathname)
       return true
     }
   } catch {}
@@ -93,6 +116,38 @@ for (const mod of [http, https]) {
   }
 }
 
+if (net && typeof net.fetch === 'function') {
+  const origNetFetch = net.fetch.bind(net)
+  net.fetch = (input, init) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : (input && input.url) || ''
+    if (checkUrl(url)) {
+      return Promise.reject(new Error('Main-process Orca cloud guard intercepted net.fetch: ' + url))
+    }
+    return origNetFetch(input, init)
+  }
+}
+
+if (net && typeof net.request === 'function') {
+  const origNetRequest = net.request.bind(net)
+  net.request = (options) => {
+    const target = typeof options === 'string' ? options : (options && (options.url || (options.hostname ? 'https://' + options.hostname + (options.path || '/') : ''))) || ''
+    if (target && checkUrl(target)) {
+      throw new Error('Main-process Orca cloud guard intercepted net.request')
+    }
+    return origNetRequest(options)
+  }
+}
+
+const tempRoot = process.env.XM_WB_VERIFY_TEMP_ROOT
+const userDataRoot = process.env.XM_WB_VERIFY_USER_DATA
+const missingAppRoot = process.env.XM_WB_VERIFY_MISSING_ROOT
+const repoRoot = process.env.XM_WB_VERIFY_REPO_ROOT
+
+app.setPath('userData', userDataRoot)
+
+const { createOrcaWorkbenchHost } = require(path.join(repoRoot, 'dist-electron', 'orca-workbench-host.js'))
+const workbenchBundle = require(path.join(repoRoot, 'dist-orca', 'main', 'xm-workbench.js'))
+
 function isPidAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false
   try {
@@ -112,13 +167,22 @@ async function waitForPidDead(pid, timeoutMs = 4000) {
   return !isPidAlive(pid)
 }
 
+async function assertStageZeroHits(stageName, beforeCount, pingResult) {
+  assert.equal(outboundCloudHits.length - beforeCount, 0, stageName + ': 主进程不得命中黑名单域名')
+  if (pingResult) {
+    assert.equal(pingResult.decloudActive, true, stageName + ': 助手 decloud 守卫必须开启')
+    assert.equal(pingResult.blockedCloudAttempts, 0, stageName + ': 助手进程拦截黑名单尝试次数必须为 0')
+  }
+}
+
 async function run() {
   const evidence = {
     helperRegistry: workbenchBundle.XM_WORKBENCH_HELPER_REGISTRY,
-    stage1: {},
-    stage2: {},
-    stage3: {},
-    stage4: {},
+    stage1_open: {},
+    stage2_standby: {},
+    stage3_switch: {},
+    stage4_quit: {},
+    negativeControl: {},
   }
 
   let featureEnabled = true
@@ -129,68 +193,90 @@ async function run() {
     isFeatureEnabled: (id) => (id === 'orca-workbench' ? featureEnabled : true),
   })
 
-  // 阶段 1：未登录态 0 进程、0 云端请求
+  // 阶段 1（打开）：未登录态 0 进程、0 云端请求
+  const s1Before = outboundCloudHits.length
   const s1State = host.getState()
   assert.equal(s1State.phase, 'unauthenticated')
   assert.equal(s1State.helper, null)
-  assert.equal(outboundCloudHits.length, 0)
-  evidence.stage1 = { phase: s1State.phase, helperCount: 0, outboundCloudHits: outboundCloudHits.length }
+  await assertStageZeroHits('stage1_open', s1Before, null)
+  evidence.stage1_open = {
+    phase: s1State.phase,
+    helperCount: 0,
+    mainOutboundCloudHits: outboundCloudHits.length - s1Before,
+  }
 
-  // 阶段 2：登录 A + 待机 2 秒，真实拉起 utilityProcess 与 node:sqlite 落盘
+  // 阶段 2（待机）：登录 A + 待机 2 秒，真实拉起 utilityProcess 与 node:sqlite 落盘并核对 04 目录 xm-account
+  const s2Before = outboundCloudHits.length
   const s2State = await host.syncAccount({ siteId: 'xm', userId: 1001, sessionRevision: 1 })
   assert.equal(s2State.phase, 'ready')
+  assert.equal(s2State.tenantScopeLabel, 'orca/xm-account/user-1001')
   const pidA1 = s2State.helper && s2State.helper.pid
   assert.ok(Number.isInteger(pidA1) && pidA1 > 0, 'helper pid must be assigned')
   assert.equal(isPidAlive(pidA1), true, 'helper pid must be alive')
-  const dbPathA = path.join(userDataRoot, 'orca', 'solov', 'user-1001', 'profiles', 'default', 'profile-state.db')
-  assert.equal(fs.existsSync(dbPathA), true, 'tenant sqlite database must exist for user A')
+  const dbPathA = path.join(userDataRoot, 'orca', 'xm-account', 'user-1001', 'profiles', 'default', 'profile-state.db')
+  assert.equal(fs.existsSync(dbPathA), true, 'tenant sqlite database must exist for user A under xm-account')
 
   await new Promise((r) => setTimeout(r, 2000))
   const pingA1 = await host.ping()
   assert.equal(pingA1.ok, true)
   assert.equal(pingA1.pid, pidA1)
-  assert.equal(pingA1.decloudActive, true)
   assert.equal(pingA1.dbOpen, true)
-  assert.equal(pingA1.blockedCloudAttempts, 0)
-  assert.equal(outboundCloudHits.length, 0)
-  evidence.stage2 = {
+  await assertStageZeroHits('stage2_standby', s2Before, pingA1)
+  evidence.stage2_standby = {
     phase: s2State.phase,
+    tenantScopeLabel: s2State.tenantScopeLabel,
     pid: pidA1,
     dbCreated: true,
     pingOk: pingA1.ok,
     decloudActive: pingA1.decloudActive,
-    blockedCloudAttempts: pingA1.blockedCloudAttempts,
-    outboundCloudHits: outboundCloudHits.length,
+    helperBlockedCloudAttempts: pingA1.blockedCloudAttempts,
+    mainOutboundCloudHits: outboundCloudHits.length - s2Before,
   }
 
-  // 阶段 3：切换账号 B（历史站 api）、登出、重登账号 A
+  // 阶段 3（切号/停用恢复/登出/重登）：逐段在活进程 ping 与退出前收齐主进程与助手全部计数
+  const s3Before = outboundCloudHits.length
   await host.quiesce()
   assert.equal(await waitForPidDead(pidA1), true, 'previous account helper PID must exit on quiesce')
+  const exitBlockedA1 = host.getLastDisposedHelperBlockedCloudAttempts()
+  assert.equal(exitBlockedA1, 0, 'user A helper exit blockedCloudAttempts must be 0')
 
   const s3B = await host.syncAccount({ siteId: 'api', userId: 2002, sessionRevision: 2 })
   assert.equal(s3B.phase, 'ready')
+  assert.equal(s3B.tenantScopeLabel, 'orca/api-account/user-2002')
   const pidB = s3B.helper && s3B.helper.pid
   assert.ok(Number.isInteger(pidB) && pidB > 0 && pidB !== pidA1)
   assert.equal(isPidAlive(pidB), true)
-  const dbPathB = path.join(userDataRoot, 'orca', 'solov-api', 'user-2002', 'profiles', 'default', 'profile-state.db')
-  assert.equal(fs.existsSync(dbPathB), true, 'tenant sqlite database must exist for user B')
+  const dbPathB = path.join(userDataRoot, 'orca', 'api-account', 'user-2002', 'profiles', 'default', 'profile-state.db')
+  assert.equal(fs.existsSync(dbPathB), true, 'tenant sqlite database must exist for user B under api-account')
+  const pingB = await host.ping()
+  assert.equal(pingB.ok, true)
+  assert.equal(pingB.pid, pidB)
+  assert.equal(pingB.dbOpen, true)
+  await assertStageZeroHits('stage3_switch_B', s3Before, pingB)
 
   // 验证远程开关停用与恢复
   featureEnabled = false
   const s3Disabled = await host.syncRemoteFeatureEnabled()
   assert.equal(s3Disabled.phase, 'disabled')
   assert.equal(await waitForPidDead(pidB), true, 'helper PID must exit when remote feature disabled')
+  const exitBlockedB1 = host.getLastDisposedHelperBlockedCloudAttempts()
+  assert.equal(exitBlockedB1, 0, 'user B helper exit blockedCloudAttempts must be 0')
 
   featureEnabled = true
   const s3Reenabled = await host.syncRemoteFeatureEnabled()
   assert.equal(s3Reenabled.phase, 'ready')
   const pidB2 = s3Reenabled.helper && s3Reenabled.helper.pid
   assert.ok(Number.isInteger(pidB2) && pidB2 > 0)
+  const pingB2 = await host.ping()
+  assert.equal(pingB2.ok, true)
+  await assertStageZeroHits('stage3_reenable_B', s3Before, pingB2)
 
   // 登出清零
   const s3Logout = await host.syncAccount(null)
   assert.equal(s3Logout.phase, 'unauthenticated')
   assert.equal(await waitForPidDead(pidB2), true, 'helper PID must exit on logout')
+  const exitBlockedB2 = host.getLastDisposedHelperBlockedCloudAttempts()
+  assert.equal(exitBlockedB2, 0, 'user B2 helper exit blockedCloudAttempts must be 0')
 
   // 重登 A
   const s3ReloginA = await host.syncAccount({ siteId: 'xm', userId: 1001, sessionRevision: 3 })
@@ -199,17 +285,33 @@ async function run() {
   assert.ok(Number.isInteger(pidA2) && pidA2 > 0 && pidA2 !== pidA1)
   const pingA2 = await host.ping()
   assert.equal(pingA2.ok, true)
-  evidence.stage3 = {
+  await assertStageZeroHits('stage3_relogin_A', s3Before, pingA2)
+  evidence.stage3_switch = {
     pidA1Exited: true,
+    exitBlockedA1,
+    pidB,
+    pingBOk: pingB.ok,
+    pingBBlockedCloudAttempts: pingB.blockedCloudAttempts,
     pidBExitedAfterDisable: true,
+    exitBlockedB1,
+    pidB2,
+    pingB2BlockedCloudAttempts: pingB2.blockedCloudAttempts,
     pidB2ExitedOnLogout: true,
+    exitBlockedB2,
     reloginPidA2: pidA2,
     pingA2Ok: pingA2.ok,
+    pingA2BlockedCloudAttempts: pingA2.blockedCloudAttempts,
+    mainOutboundCloudHits: outboundCloudHits.length - s3Before,
   }
 
-  // 阶段 4：退出清理 0 残留 + 子包缺失安全回退
+  // 阶段 4（退出）：退出清理 0 残留 + 子包缺失安全回退
+  const s4Before = outboundCloudHits.length
+  const preExitPing = await host.ping()
+  assert.equal(preExitPing.ok, true)
   await host.dispose()
   assert.equal(await waitForPidDead(pidA2), true, 'helper PID must exit cleanly on dispose')
+  const exitBlockedA2 = host.getLastDisposedHelperBlockedCloudAttempts()
+  assert.equal(exitBlockedA2, 0, 'user A2 final exit blockedCloudAttempts must be 0')
 
   const missingHost = createOrcaWorkbenchHost({
     appRoot: missingAppRoot,
@@ -222,12 +324,45 @@ async function run() {
   assert.equal(missingState.bundlePresent, false)
   assert.equal(missingState.helper, null)
   await missingHost.dispose()
-  assert.equal(outboundCloudHits.length, 0)
+  await assertStageZeroHits('stage4_quit', s4Before, preExitPing)
 
-  evidence.stage4 = {
+  evidence.stage4_quit = {
     disposedCleanly: true,
+    preExitHelperBlockedCloudAttempts: preExitPing.blockedCloudAttempts,
+    exitBlockedA2,
     missingBundlePhase: missingState.phase,
-    outboundCloudHits: outboundCloudHits.length,
+    mainOutboundCloudHits: outboundCloudHits.length - s4Before,
+    totalMainOutboundCloudHits: outboundCloudHits.length,
+  }
+
+  // 2632-8 离线反向对照：证明任一黑名单域名触发本地拦截并让 assertStageZeroHits 直接失败
+  const negBefore = outboundCloudHits.length
+  const probeUrls = [
+    'https://stably.ai/api/ping',
+    'https://api.orca.dev/v1/session',
+    'https://share.onorca.dev/artifacts',
+    'https://us.posthog.com/capture',
+  ]
+  for (const url of probeUrls) {
+    let rejected = false
+    try {
+      await fetch(url)
+    } catch {
+      rejected = true
+    }
+    assert.equal(rejected, true, 'offline probe must be intercepted locally: ' + url)
+  }
+  const negHits = outboundCloudHits.length - negBefore
+  assert.equal(negHits, probeUrls.length, 'every blacklisted URL attempt must be recorded')
+  await assert.rejects(() => assertStageZeroHits('negative_control_main', negBefore, null), /黑名单/)
+  await assert.rejects(
+    () => assertStageZeroHits('negative_control_helper', outboundCloudHits.length, { decloudActive: true, blockedCloudAttempts: 1 }),
+    /拦截/,
+  )
+  evidence.negativeControl = {
+    probedUrls: probeUrls.length,
+    interceptedHits: negHits,
+    stageAssertionRejectedAsExpected: true,
   }
 
   console.log(JSON.stringify(evidence, null, 2))

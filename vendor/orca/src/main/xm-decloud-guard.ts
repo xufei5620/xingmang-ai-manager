@@ -4,9 +4,32 @@ import https from 'node:https'
 export const XM_BLOCKED_ORCA_CLOUD_DOMAINS = [
   'orca.dev',
   'onorca.dev',
+  'stably.ai',
   'clerk.accounts.dev',
-  'posthog.com'
+  'posthog.com',
+  'backend.composio.dev',
+  'dns.google',
+  'cdn.agentclientprotocol.com',
+  'huggingface.co',
+  'schemastore.org',
+  'json-schema.org',
+  'cdn.jsdelivr.net',
+  'unpkg.com',
+  'avatars.githubusercontent.com',
+  'docs.canvas.best',
+  'hm.baidu.com',
+  'googletagmanager.com'
 ] as const
+
+const XM_BLOCKED_ORCA_PATH_PREFIXES = [
+  { hostname: 'www.google.com', pathPrefix: '/s2/favicons' },
+  { hostname: 'github.com', pathPrefix: '/stablyai/orca' },
+  { hostname: 'raw.githubusercontent.com', pathPrefix: '/stablyai/orca' },
+  { hostname: 'github.com', pathPrefix: '/stablyai/orca-plugins' },
+  { hostname: 'github.com', pathPrefix: '/stablyai/orca-community-plugins' }
+] as const
+
+const XM_BLOCKED_ORCA_URL_SUBSTRINGS = ['antigravity-cli-auto-updater'] as const
 
 export interface BlockedCloudAttempt {
   readonly origin: string
@@ -96,10 +119,28 @@ export function isBlockedOrcaCloudHostname(hostname: string): boolean {
   )
 }
 
+function isBlockedOrcaCloudParsedUrl(parsed: URL): boolean {
+  const normalized = normalizeHostname(parsed.hostname)
+  if (!normalized) return false
+  if (isBlockedOrcaCloudHostname(normalized)) return true
+  const pathname = parsed.pathname.toLowerCase()
+  if (
+    XM_BLOCKED_ORCA_PATH_PREFIXES.some(
+      (rule) =>
+        normalized === rule.hostname &&
+        (pathname === rule.pathPrefix || pathname.startsWith(`${rule.pathPrefix}/`))
+    )
+  ) {
+    return true
+  }
+  const fullLower = parsed.toString().toLowerCase()
+  return XM_BLOCKED_ORCA_URL_SUBSTRINGS.some((token) => fullLower.includes(token))
+}
+
 export function parseBlockedOrcaCloudOrigin(rawUrl: string): string | null {
   try {
     const parsed = new URL(rawUrl)
-    if (!isBlockedOrcaCloudHostname(parsed.hostname)) return null
+    if (!isBlockedOrcaCloudParsedUrl(parsed)) return null
     return parsed.origin
   } catch {
     return null

@@ -170,7 +170,10 @@ import { createPaymentWindowController, resolvePaymentAccountOwner, resolvePayme
 import { createInvoicePortalWindowController, type InvoicePortalIdentity } from './invoice-portal-window'
 import { createPaymentOrderStatusReader } from './payment-status-reader'
 import { registerIpcHandlers, type AppWindowMode, type IpcRegistrationOptions } from './ipc'
-import { createOrcaWorkbenchHost, orcaAdapterSiteIdFromRelaySite } from './orca-workbench-host'
+import {
+  createOrcaWorkbenchHost,
+  resolveOrcaAccountLeaseFromSession,
+} from './orca-workbench-host'
 import { removeMacLoginItem, removeMacManagedTools, resolveMacAppBundlePath, runMacUninstall } from './macos-uninstall'
 import { clearLoginAndChatRecords, clearUpdaterCache, removeCliHooksRememberingRestore, resolveUpdaterCacheDirectory } from './uninstall-cleanup'
 import {
@@ -2122,8 +2125,19 @@ if (!hasSingleInstanceLock) {
           resumeTemplateFill?.()
         }
       },
-      // 输错密码、两步验证、切换失败、点的就是当前账号：账号没换成，付款窗口那一笔照客户自己关窗那样报一次（复查第 2 块第 7 条）。
-      onTransitionSettled: () => paymentWindow.resume(resolvePaymentAccountOwner(accounts.getSiteId(), accounts.client.getSessionState())),
+      // 输错密码、两步验证、切换失败、点的就是当前账号：账号没换成，付款窗口那一笔照客户自己关窗那样报一次（复查第 2 块第 7 条），
+      // 且工作台须按真实在用账号会话重新收敛（不能在 quiesce 后永久停在未登录态）。
+      onTransitionSettled: () => {
+        const currentSiteId = accounts.getSiteId()
+        const currentSession = accounts.client.getSessionState()
+        paymentWindow.resume(resolvePaymentAccountOwner(currentSiteId, currentSession))
+        const currentLease = resolveOrcaAccountLeaseFromSession(
+          currentSiteId,
+          currentSession,
+          accounts.client.getSessionRevision!(),
+        )
+        void orcaWorkbenchHost.syncAccount(currentLease).catch((error) => runtimeLog.exception('workbench', 'workbench.sync-account.failed', error))
+      },
       onChanged: (siteId, state) => {
         // 历史账号的线路用上了才开始查（性能体检第 11 条，relay-route-controller.ts 文件头）：登上了，或者开机恢复它
         // 没连上、正等着重试（这时当前的站还是开机时那个没登录的星芒账号）。
@@ -2137,13 +2151,7 @@ if (!hasSingleInstanceLock) {
         invoicePortalWindow.setAccount(invoicePortalIdentity(siteId, state))
         if (!accountIdentity.advance(identity)) return
         void orcaWorkbenchHost.syncAccount(
-          state.authenticated && state.account
-            ? {
-                siteId: orcaAdapterSiteIdFromRelaySite(siteId),
-                userId: state.account.userId,
-                sessionRevision,
-              }
-            : null,
+          resolveOrcaAccountLeaseFromSession(siteId, state, sessionRevision),
         ).catch((error) => runtimeLog.exception('workbench', 'workbench.sync-account.failed', error))
         // 只在换了人时才让加速作废在路上的请求：续期换凭据、付款后刷新也会走到这里，
         // 那时推进加速的代数会让正在查的状态报「账号已变更」，查询途中还会把正在跑的加速停掉。
@@ -3700,7 +3708,7 @@ if (!hasSingleInstanceLock) {
         // 开着手机遥控的跟手机说一句「星芒关了」，最多等 1.5 秒（打磨 B8，比 prepareToQuit 那 2 秒的清理预算短）；will-quit 里的 dispose 来不及等网络。
         // 刚复制的密钥还没到 60 秒也现在清掉：剪贴板要异步读回来比对，will-quit 里来不及。
         // 画布运行进度攒 2 秒才写一次（定时器不挡退出），最后那一段现在写下去，重开画布时进度不倒退。
-        await Promise.all([acceleration?.stopAll(), chatHistoryFlush.request().then(() => Promise.all([chatHistoryStore.idle(), videoStudioProjectStore.idle()])), codexRemote.farewell(), sensitiveClipboard.flush(), flushCanvasRuns(), orcaWorkbenchHost.dispose()])
+        await Promise.all([acceleration?.stopAll(), chatHistoryFlush.request().then(() => Promise.all([chatHistoryStore.idle(), videoStudioProjectStore.idle()])), codexRemote.farewell(), sensitiveClipboard.flush(), flushCanvasRuns(), orcaWorkbenchHost.suspendForQuit()])
       },
       flushWindowState: () => windowPreferenceFlushers.get(mainWindow.webContents)?.() ?? Promise.resolve(),
       show: showMainWindow,
@@ -3710,6 +3718,7 @@ if (!hasSingleInstanceLock) {
         // hook still cannot trap an explicitly requested force quit.
         const forceExitTimer = setTimeout(() => app.exit(0), 2_000)
         forceExitTimer.unref()
+        try { void orcaWorkbenchHost.dispose().catch((cause) => runtimeLog.exception('workbench', 'workbench.shutdown.failed', cause)) } catch (cause) { runtimeLog.exception('workbench', 'workbench.shutdown.failed', cause) }
         try { canvasController.dispose() } catch (cause) { runtimeLog.exception('canvas', 'shutdown.failed', cause) }
         try { paymentWindow.destroy() } catch (cause) { runtimeLog.exception('payment', 'shutdown.failed', cause) }
         try { invoicePortalWindow.destroy() } catch (cause) { runtimeLog.exception('invoice', 'shutdown.failed', cause) }
@@ -3884,6 +3893,12 @@ if (!hasSingleInstanceLock) {
         prepareQuit: async () => { await lifecycle.prepareUpdateQuit() },
         abortQuit: () => {
           lifecycle.abortUpdateQuit()
+          const currentLease = resolveOrcaAccountLeaseFromSession(
+            accounts.getSiteId(),
+            accounts.client.getSessionState(),
+            accounts.client.getSessionRevision!(),
+          )
+          void orcaWorkbenchHost.resumeAfterAbortedQuit(currentLease).catch((error) => runtimeLog.exception('workbench', 'workbench.resume-after-abort.failed', error))
           // 退出前已经跟手机说过「星芒关了」，没退成要补一句（打磨 B8）。
           void codexRemote.quitAborted().catch(() => undefined)
         },
@@ -3898,6 +3913,7 @@ if (!hasSingleInstanceLock) {
           relaunchRequested = false
           const forceExitTimer = setTimeout(() => app.exit(0), 2_000)
           forceExitTimer.unref()
+          try { void orcaWorkbenchHost.dispose().catch((cause) => runtimeLog.exception('workbench', 'workbench.shutdown.failed', cause)) } catch (cause) { runtimeLog.exception('workbench', 'workbench.shutdown.failed', cause) }
           try { canvasController.dispose() } catch (cause) { runtimeLog.exception('canvas', 'shutdown.failed', cause) }
           try { paymentWindow.destroy() } catch (cause) { runtimeLog.exception('payment', 'shutdown.failed', cause) }
           try { invoicePortalWindow.destroy() } catch (cause) { runtimeLog.exception('invoice', 'shutdown.failed', cause) }
@@ -3935,6 +3951,12 @@ if (!hasSingleInstanceLock) {
         // 是对的，这里不放回什么，也不补「未退出」。只有更新页「重启并安装」这类由安装发起的退出才真撤回。
         if (!lifecycle.abortUpdateQuit()) return
         canvasController.resumeAfterAbortedQuit()
+        const currentLease = resolveOrcaAccountLeaseFromSession(
+          accounts.getSiteId(),
+          accounts.client.getSessionState(),
+          accounts.client.getSessionRevision!(),
+        )
+        void orcaWorkbenchHost.resumeAfterAbortedQuit(currentLease).catch((error) => runtimeLog.exception('workbench', 'workbench.resume-after-abort.failed', error))
         // 安装器没启动起来（Windows 提权框点了「否」、包不在了）：星芒还开着，退出前跟手机说的「星芒关了」要补一句（打磨 B8）。
         void codexRemote.quitAborted().catch(() => undefined)
       },

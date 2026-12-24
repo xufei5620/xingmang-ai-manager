@@ -14,14 +14,20 @@ import {
 } from './orca-profiles/cloud-auth/profile-cloud-auth-config'
 import { resolvePushGatewayOrigin } from './runtime/push/push-gateway-origin'
 import {
+  assertTrustedTenantStorageAndPrepare,
+  verifySqliteCompanionFiles
+} from './xm-backend-entry'
+import {
   installXmDecloudNetworkGuard,
   isBlockedOrcaCloudUrl,
   sanitizeOrcaChildEnv
 } from './xm-decloud-guard'
 import {
+  createUnexitedHelperTracker,
   mount,
   XM_WORKBENCH_CONTRACT_VERSION,
   XM_WORKBENCH_HELPER_REGISTRY,
+  XM_WORKBENCH_SHUTDOWN_BUDGET_MS,
   type XmUtilityChildProcess,
   type XmWorkbenchMountContext
 } from './xm-workbench'
@@ -30,6 +36,9 @@ class FakeUtilityChild extends EventEmitter implements XmUtilityChildProcess {
   public readonly pid: number
   public readonly postedMessages: unknown[] = []
   public killCount = 0
+  public killReturnsFalse = false
+  public throwOnKill: Error | null = null
+  public suppressExitOnKill = false
 
   constructor(pid = 9100) {
     super()
@@ -42,8 +51,30 @@ class FakeUtilityChild extends EventEmitter implements XmUtilityChildProcess {
 
   kill(): boolean {
     this.killCount += 1
-    this.emit('exit', 1)
+    if (this.throwOnKill) {
+      throw this.throwOnKill
+    }
+    if (this.killReturnsFalse) {
+      return false
+    }
+    if (!this.suppressExitOnKill) {
+      this.emit('exit', 1)
+    }
     return true
+  }
+}
+
+function makeReadyPayload(context: XmWorkbenchMountContext, pid: number, overrides: Record<string, unknown> = {}) {
+  return {
+    type: 'ready',
+    helperId: 'orca-backend',
+    pid,
+    lease: { ...context.lease },
+    decloudActive: true,
+    dbOpen: true,
+    blockedCloudAttempts: 0,
+    tenantStorageRelativePath: 'profiles/default/profile-state.db',
+    ...overrides
   }
 }
 
@@ -112,9 +143,12 @@ describe('xm-decloud-guard & opt-in hooks', () => {
     const guard = installXmDecloudNetworkGuard()
     try {
       expect(isBlockedOrcaCloudUrl('https://api.orca.dev/v1/auth')).toBe(true)
+      expect(isBlockedOrcaCloudUrl('https://stably.ai/pricing')).toBe(true)
       expect(isBlockedOrcaCloudUrl('https://push.onorca.dev/register')).toBe(true)
       expect(isBlockedOrcaCloudUrl('https://app.clerk.accounts.dev/v1/client')).toBe(true)
       expect(isBlockedOrcaCloudUrl('https://us.posthog.com/capture')).toBe(true)
+      expect(isBlockedOrcaCloudUrl('https://www.google.com/s2/favicons?domain=example.com')).toBe(true)
+      expect(isBlockedOrcaCloudUrl('https://github.com/stablyai/orca/releases')).toBe(true)
       expect(isBlockedOrcaCloudUrl('https://xm.solov.cc/api/status')).toBe(false)
 
       await expect(fetch('https://api.orca.dev/v1/session')).rejects.toThrow(/Blocked Orca cloud/)
@@ -147,7 +181,9 @@ describe('xm-workbench entry contract and lifecycle', () => {
   })
 
   it('mounts via injected helper fork, handles ping and idempotent shutdown, and forces kill on timeout', async () => {
+    expect(XM_WORKBENCH_SHUTDOWN_BUDGET_MS).toBeLessThan(2_000)
     const entryPath = makeTempEntry()
+    const tracker = createUnexitedHelperTracker()
     const child = new FakeUtilityChild(4321)
     let capturedEnv: NodeJS.ProcessEnv = {}
 
@@ -161,10 +197,11 @@ describe('xm-workbench entry contract and lifecycle', () => {
 
     const mountPromise = mount(baseContext, {
       entryPath,
+      helperTracker: tracker,
       forkProcess: (_path, env) => {
         capturedEnv = env
         queueMicrotask(() => {
-          child.emit('message', { type: 'ready', pid: 4321 })
+          child.emit('message', makeReadyPayload(baseContext, 4321))
         })
         return child
       }
@@ -218,26 +255,251 @@ describe('xm-workbench entry contract and lifecycle', () => {
     ).rejects.toThrow(/orca-workbench/)
 
     const slowChild = new FakeUtilityChild(8888)
-    const handle = await mount(
-      {
-        contractVersion: 1,
-        lease: { siteId: 'api', userId: 9, sessionRevision: 2 },
-        appVersion: '1.0.0',
-        userDataPath: path.dirname(entryPath),
-        isFeatureEnabled: () => true
-      },
-      {
-        entryPath,
-        gracefulShutdownMs: 25,
-        killWaitMs: 100,
-        forkProcess: () => {
-          queueMicrotask(() => slowChild.emit('message', { type: 'ready', pid: 8888 }))
-          return slowChild
-        }
+    const tracker = createUnexitedHelperTracker()
+    const slowContext: XmWorkbenchMountContext = {
+      contractVersion: 1,
+      lease: { siteId: 'api', userId: 9, sessionRevision: 2 },
+      appVersion: '1.0.0',
+      userDataPath: path.dirname(entryPath),
+      isFeatureEnabled: () => true
+    }
+    const handle = await mount(slowContext, {
+      entryPath,
+      helperTracker: tracker,
+      gracefulShutdownMs: 25,
+      killWaitMs: 100,
+      forkProcess: () => {
+        queueMicrotask(() => slowChild.emit('message', makeReadyPayload(slowContext, 8888)))
+        return slowChild
       }
-    )
+    })
 
     await handle.dispose()
     expect(slowChild.killCount).toBe(1)
+  })
+
+  it('2632-3: fails dispose when kill returns false or throws without exit, prevents overlapping mount, and recovers after late exit', async () => {
+    const entryPath = makeTempEntry()
+    const tracker = createUnexitedHelperTracker()
+    const zombie = new FakeUtilityChild(7711)
+    zombie.killReturnsFalse = true
+    const ctx: XmWorkbenchMountContext = {
+      contractVersion: 1,
+      lease: { siteId: 'xm', userId: 12, sessionRevision: 1 },
+      appVersion: '1.0.0',
+      userDataPath: path.dirname(entryPath),
+      isFeatureEnabled: () => true
+    }
+
+    const handle = await mount(ctx, {
+      entryPath,
+      helperTracker: tracker,
+      gracefulShutdownMs: 15,
+      killWaitMs: 20,
+      forkProcess: () => {
+        queueMicrotask(() => zombie.emit('message', makeReadyPayload(ctx, 7711)))
+        return zombie
+      }
+    })
+
+    await expect(handle.dispose()).rejects.toThrow(/kill\(\) 返回 false/)
+    expect(zombie.killCount).toBe(1)
+
+    // 第二次 dispose 仍会继续强杀并报错（不能伪装成功）
+    zombie.killReturnsFalse = false
+    zombie.throwOnKill = new Error('EPERM kill failed')
+    await expect(handle.dispose()).rejects.toThrow(/EPERM kill failed/)
+    expect(zombie.killCount).toBe(2)
+
+    // 未确认退出前禁止拉起下一个实例
+    const forkerNext = vi.fn(() => new FakeUtilityChild(7722))
+    await expect(
+      mount(
+        { ...ctx, lease: { siteId: 'xm', userId: 13, sessionRevision: 2 } },
+        {
+          entryPath,
+          helperTracker: tracker,
+          gracefulShutdownMs: 15,
+          killWaitMs: 20,
+          forkProcess: forkerNext
+        }
+      )
+    ).rejects.toThrow(/尚未确认退出/)
+    expect(forkerNext).not.toHaveBeenCalled()
+
+    // 迟到的 exit 到来后，dispose 与后续 mount 自动恢复
+    zombie.emit('exit', 0)
+    await expect(handle.dispose()).resolves.toBeUndefined()
+    expect(tracker.list()).toHaveLength(0)
+
+    const nextChild = new FakeUtilityChild(7733)
+    const nextCtx: XmWorkbenchMountContext = {
+      ...ctx,
+      lease: { siteId: 'xm', userId: 13, sessionRevision: 2 }
+    }
+    const nextHandle = await mount(nextCtx, {
+      entryPath,
+      helperTracker: tracker,
+      forkProcess: () => {
+        queueMicrotask(() => nextChild.emit('message', makeReadyPayload(nextCtx, 7733)))
+        return nextChild
+      }
+    })
+    expect(nextHandle.getDiagnostics().pid).toBe(7733)
+    await nextHandle.dispose()
+  })
+
+  it('2632-3: tracks pre-ready stuck helper and blocks spawning another until exited', async () => {
+    const entryPath = makeTempEntry()
+    const tracker = createUnexitedHelperTracker()
+    const stuckChild = new FakeUtilityChild(6611)
+    stuckChild.killReturnsFalse = true
+    const ctx: XmWorkbenchMountContext = {
+      contractVersion: 1,
+      lease: { siteId: 'xm', userId: 21, sessionRevision: 1 },
+      appVersion: '1.0.0',
+      userDataPath: path.dirname(entryPath),
+      isFeatureEnabled: () => true
+    }
+
+    await expect(
+      mount(ctx, {
+        entryPath,
+        helperTracker: tracker,
+        readyTimeoutMs: 20,
+        killWaitMs: 20,
+        forkProcess: () => stuckChild
+      })
+    ).rejects.toThrow(/未确认退出/)
+    expect(tracker.list()).toHaveLength(1)
+
+    const secondFork = vi.fn(() => new FakeUtilityChild(6622))
+    await expect(
+      mount(ctx, {
+        entryPath,
+        helperTracker: tracker,
+        killWaitMs: 20,
+        forkProcess: secondFork
+      })
+    ).rejects.toThrow(/尚未确认退出/)
+    expect(secondFork).not.toHaveBeenCalled()
+
+    stuckChild.emit('exit', 1)
+    expect(tracker.list()).toHaveLength(0)
+  })
+
+  it('2632-6: rejects incomplete or mismatched ready/pong payloads and notifies on unexpected exit', async () => {
+    const entryPath = makeTempEntry()
+    const tracker = createUnexitedHelperTracker()
+    const ctx: XmWorkbenchMountContext = {
+      contractVersion: 1,
+      lease: { siteId: 'xm', userId: 33, sessionRevision: 1 },
+      appVersion: '1.0.0',
+      userDataPath: path.dirname(entryPath),
+      isFeatureEnabled: () => true
+    }
+
+    // 缺少 dbOpen / decloudActive / lease 不匹配全部拒绝启动
+    for (const badOverride of [
+      { dbOpen: false },
+      { decloudActive: false },
+      { helperId: 'wrong-helper' },
+      { lease: { siteId: 'api', userId: 33, sessionRevision: 1 } }
+    ]) {
+      const badChild = new FakeUtilityChild(5501)
+      await expect(
+        mount(ctx, {
+          entryPath,
+          helperTracker: tracker,
+          killWaitMs: 50,
+          forkProcess: () => {
+            queueMicrotask(() => badChild.emit('message', makeReadyPayload(ctx, 5501, badOverride)))
+            return badChild
+          }
+        })
+      ).rejects.toThrow()
+      expect(badChild.killCount).toBe(1)
+    }
+
+    // 意外退出触发 onExit 并拒绝后续 ping
+    const liveChild = new FakeUtilityChild(5502)
+    const handle = await mount(ctx, {
+      entryPath,
+      helperTracker: tracker,
+      forkProcess: () => {
+        queueMicrotask(() => liveChild.emit('message', makeReadyPayload(ctx, 5502)))
+        return liveChild
+      }
+    })
+    const exits: Array<{ code: number | null; pid: number | null }> = []
+    handle.onExit((detail) => exits.push(detail))
+    liveChild.emit('exit', 137)
+    expect(exits).toEqual([{ code: 137, pid: 5502 }])
+    expect(handle.getDiagnostics().alive).toBe(false)
+    await expect(handle.ping()).rejects.toThrow(/已退出/)
+  })
+
+  it('2632-5: enforces I8 tenant directory and SQLite companion checks without touching external files', () => {
+    const tempBase = fs.mkdtempSync(path.join(os.tmpdir(), 'xm-orca-i8-test-'))
+    tempDirs.push(tempBase)
+    const realBase = fs.realpathSync(tempBase)
+
+    // 合法目录正常通过
+    const validUserData = path.join(realBase, 'orca', 'xm-account', 'user-7')
+    const validDb = assertTrustedTenantStorageAndPrepare(validUserData, 'xm', 7)
+    expect(validDb).toBe(path.join(validUserData, 'profiles', 'default', 'profile-state.db'))
+
+    // 非法站点/租户目录或网络共享路径直接拒绝
+    expect(() =>
+      assertTrustedTenantStorageAndPrepare(path.join(realBase, 'orca', 'solov', 'user-7'), 'xm', 7)
+    ).toThrow(/不匹配/)
+    expect(() => assertTrustedTenantStorageAndPrepare('\\\\evil-share\\orca\\xm-account\\user-7', 'xm', 7)).toThrow(
+      /网络共享/
+    )
+
+    // 伴随文件如 -wal 为硬链接或符号链接时直接拒绝，且外部金丝雀文件不被改写
+    const canary = path.join(realBase, 'external-canary.txt')
+    fs.writeFileSync(canary, 'UNTOUCHED-CANARY', 'utf8')
+    const walPath = `${validDb}-wal`
+    fs.linkSync(canary, walPath)
+    expect(() => verifySqliteCompanionFiles(validDb)).toThrow(/单链接普通文件/)
+    expect(fs.readFileSync(canary, 'utf8')).toBe('UNTOUCHED-CANARY')
+
+    // 真实目录联接反例：将 profiles/default 挂成指向外部目录的 junction（Windows 非管理员可建）或目录符号链接
+    const outsideDir = path.join(realBase, 'outside-target')
+    fs.mkdirSync(outsideDir, { recursive: true })
+    const outsideFile = path.join(outsideDir, 'CANARY-OUTSIDE.txt')
+    fs.writeFileSync(outsideFile, 'REAL-JUNCTION-UNTOUCHED', 'utf8')
+    const realJunctionParent = path.join(realBase, 'real-junction', 'orca', 'xm-account', 'user-9', 'profiles')
+    fs.mkdirSync(realJunctionParent, { recursive: true })
+    fs.symlinkSync(outsideDir, path.join(realJunctionParent, 'default'), process.platform === 'win32' ? 'junction' : 'dir')
+    expect(() =>
+      assertTrustedTenantStorageAndPrepare(path.join(realBase, 'real-junction', 'orca', 'xm-account', 'user-9'), 'xm', 9)
+    ).toThrow(/普通目录|符号链接|联接/)
+    expect(fs.readdirSync(outsideDir)).toEqual(['CANARY-OUTSIDE.txt'])
+    expect(fs.readFileSync(outsideFile, 'utf8')).toBe('REAL-JUNCTION-UNTOUCHED')
+
+    // 当 api-account 已存在且为目录联接（isSymbolicLink() === true）时在创建子级前直接拒绝
+    const linkRealmDir = path.join(realBase, 'orca', 'api-account')
+    fs.mkdirSync(linkRealmDir, { recursive: true })
+    const linkUserData = path.join(linkRealmDir, 'user-8')
+    expect(() =>
+      assertTrustedTenantStorageAndPrepare(linkUserData, 'api', 8, {
+        lstatSync: (target) => {
+          const base = fs.lstatSync(target, { bigint: true })
+          if (path.resolve(target) === path.resolve(linkRealmDir)) {
+            return {
+              ...base,
+              isDirectory: () => true,
+              isFile: () => false,
+              isSymbolicLink: () => true
+            } as fs.BigIntStats
+          }
+          return base
+        }
+      })
+    ).toThrow(/普通目录|符号链接/)
+    expect(fs.existsSync(linkUserData)).toBe(false)
+    expect(fs.readFileSync(canary, 'utf8')).toBe('UNTOUCHED-CANARY')
   })
 })

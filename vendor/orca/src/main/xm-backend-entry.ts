@@ -34,8 +34,257 @@ export interface BackendLeaseEnv {
   readonly packaged: boolean
 }
 
+export interface XmBackendStorageValidationOptions {
+  readonly realpathSync?: (target: string) => string
+  readonly nativeRealpathSync?: (target: string) => string
+  readonly lstatSync?: (target: string, opts?: { bigint: true }) => fs.BigIntStats
+  readonly statSync?: (target: string, opts?: { bigint: true }) => fs.BigIntStats
+  readonly mkdirSync?: (target: string, opts?: fs.MakeDirectoryOptions) => void
+  readonly readdirSync?: (target: string) => string[]
+}
+
 const DEFAULT_PROFILE_ID = 'default'
 const TENANT_DB_RELATIVE_PATH = 'profiles/default/profile-state.db'
+const COMPANION_FILE_PREFIX = 'profile-state.db'
+
+function normalizedPathForCompare(value: string): string {
+  const pathFlavor = process.platform === 'win32' ? path.win32 : path
+  const resolved = pathFlavor.resolve(value).replace(/[\\/]$/, '')
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved
+}
+
+function normalizedDarwinSystemAlias(value: string): string {
+  for (const [alias, target] of [
+    ['/var', '/private/var'],
+    ['/tmp', '/private/tmp'],
+    ['/etc', '/private/etc']
+  ] as const) {
+    if (value === alias || value.startsWith(`${alias}${path.sep}`)) {
+      return `${target}${value.slice(alias.length)}`
+    }
+  }
+  return value
+}
+
+function assertNotNetworkOrDevicePath(rawPath: string, label: string): void {
+  const trimmed = rawPath.trim()
+  if (!trimmed || !path.isAbsolute(trimmed)) {
+    throw new Error(`${label}必须为绝对路径`)
+  }
+  if (
+    trimmed.startsWith('\\\\') ||
+    trimmed.startsWith('//') ||
+    trimmed.includes('\0') ||
+    trimmed.split(/[\\/]+/).includes('..')
+  ) {
+    throw new Error(`${label}不允许使用网络共享、设备前缀或相对跳转路径`)
+  }
+}
+
+function expectedRealmDirForSite(siteId: 'xm' | 'api'): 'xm-account' | 'api-account' {
+  return siteId === 'api' ? 'api-account' : 'xm-account'
+}
+
+function hasExpectedTenantSuffix(resolvedPath: string, siteId: 'xm' | 'api', userId: number): boolean {
+  const expectedRealm = expectedRealmDirForSite(siteId)
+  const expectedUserSegment = `user-${userId}`
+  const segments = resolvedPath.split(/[\\/]+/).filter(Boolean)
+  if (segments.length < 3) return false
+  const tail = segments.slice(-3)
+  return tail[0] === 'orca' && tail[1] === expectedRealm && tail[2] === expectedUserSegment
+}
+
+function sameLocalPathIdentity(
+  left: string,
+  right: string,
+  ops: Required<XmBackendStorageValidationOptions>
+): boolean {
+  if (process.platform !== 'win32') {
+    const l = normalizedPathForCompare(left)
+    const r = normalizedPathForCompare(right)
+    if (l === r) return true
+    if (process.platform === 'darwin') {
+      return normalizedDarwinSystemAlias(l) === normalizedDarwinSystemAlias(r)
+    }
+    return false
+  }
+  const sameStat = (a: fs.BigIntStats, b: fs.BigIntStats): boolean =>
+    a.dev === b.dev && a.ino === b.ino && a.mode === b.mode
+  const components = (value: string): string[] => {
+    const resolved = path.win32.resolve(value)
+    const parsedRoot = path.win32.parse(resolved).root
+    const out = [parsedRoot]
+    let cur = parsedRoot
+    for (const seg of resolved.slice(parsedRoot.length).split(path.win32.sep).filter(Boolean)) {
+      cur = path.win32.join(cur, seg)
+      out.push(cur)
+    }
+    return out
+  }
+  const inspect = (value: string): { nativePath: string; stats: fs.BigIntStats } | null => {
+    const nativePath = ops.nativeRealpathSync(value)
+    let finalStats: fs.BigIntStats | null = null
+    for (const comp of components(value)) {
+      const before = ops.lstatSync(comp, { bigint: true })
+      if (before.isSymbolicLink()) return null
+      const deref = ops.statSync(comp, { bigint: true })
+      const after = ops.lstatSync(comp, { bigint: true })
+      if (after.isSymbolicLink() || !sameStat(before, deref) || !sameStat(before, after)) {
+        return null
+      }
+      finalStats = after
+    }
+    return finalStats ? { nativePath, stats: finalStats } : null
+  }
+  try {
+    const l = inspect(left)
+    const r = inspect(right)
+    return Boolean(
+      l &&
+        r &&
+        sameStat(l.stats, r.stats) &&
+        normalizedPathForCompare(l.nativePath) === normalizedPathForCompare(r.nativePath)
+    )
+  } catch {
+    return false
+  }
+}
+
+function assertExistingDirectoryNoReparse(
+  dirPath: string,
+  label: string,
+  ops: Required<XmBackendStorageValidationOptions>
+): void {
+  const stats = ops.lstatSync(dirPath, { bigint: true })
+  if (!stats.isDirectory() || stats.isSymbolicLink()) {
+    throw new Error(`${label}必须是普通目录（禁止符号链接或目录联接）`)
+  }
+  const realDir = ops.realpathSync(dirPath)
+  if (!sameLocalPathIdentity(realDir, dirPath, ops)) {
+    throw new Error(`${label}不能经过符号链接或目录联接`)
+  }
+}
+
+function assertExistingAncestorsNoReparse(
+  targetDir: string,
+  label: string,
+  ops: Required<XmBackendStorageValidationOptions>
+): void {
+  const resolved = path.resolve(targetDir)
+  const parsed = path.parse(resolved)
+  let current = parsed.root
+  for (const segment of resolved.slice(parsed.root.length).split(path.sep).filter(Boolean)) {
+    current = path.join(current, segment)
+    try {
+      ops.lstatSync(current, { bigint: true })
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') break
+      throw new Error(`${label}无法验证祖先路径组件`)
+    }
+    assertExistingDirectoryNoReparse(current, label, ops)
+  }
+}
+
+function resolveFsOps(options: XmBackendStorageValidationOptions = {}): Required<XmBackendStorageValidationOptions> {
+  return {
+    realpathSync: options.realpathSync ?? ((t) => fs.realpathSync(t)),
+    nativeRealpathSync:
+      options.nativeRealpathSync ??
+      ((t) => (typeof fs.realpathSync.native === 'function' ? fs.realpathSync.native(t) : fs.realpathSync(t))),
+    lstatSync: options.lstatSync ?? ((t, opts) => fs.lstatSync(t, opts ?? { bigint: true })),
+    statSync: options.statSync ?? ((t, opts) => fs.statSync(t, opts ?? { bigint: true })),
+    mkdirSync: options.mkdirSync ?? ((t, opts) => {
+      fs.mkdirSync(t, opts)
+    }),
+    readdirSync: options.readdirSync ?? ((t) => fs.readdirSync(t))
+  }
+}
+
+function existsDirectoryWithOps(target: string, ops: Required<XmBackendStorageValidationOptions>): boolean {
+  try {
+    ops.lstatSync(target, { bigint: true })
+    return true
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false
+    throw error
+  }
+}
+
+export function verifySqliteCompanionFiles(
+  databaseFile: string,
+  options: XmBackendStorageValidationOptions = {}
+): void {
+  const ops = resolveFsOps(options)
+  const dbDir = path.dirname(databaseFile)
+  assertExistingDirectoryNoReparse(dbDir, 'Orca 租户数据库目录', ops)
+  const realDbDir = normalizedPathForCompare(ops.realpathSync(dbDir))
+
+  const fixedCandidates = new Set<string>([
+    databaseFile,
+    `${databaseFile}-wal`,
+    `${databaseFile}-shm`,
+    `${databaseFile}-journal`,
+    `${databaseFile}.authority`
+  ])
+  for (const entry of ops.readdirSync(dbDir)) {
+    if (entry.startsWith(COMPANION_FILE_PREFIX)) {
+      fixedCandidates.add(path.join(dbDir, entry))
+    }
+  }
+
+  for (const candidate of fixedCandidates) {
+    let stats: fs.BigIntStats
+    try {
+      stats = ops.lstatSync(candidate, { bigint: true })
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue
+      throw new Error('Orca 租户数据库文件无法校验')
+    }
+    if (!stats.isFile() || stats.isSymbolicLink() || stats.nlink !== BigInt(1)) {
+      throw new Error('Orca 租户数据库及伴随文件必须是单链接普通文件')
+    }
+    const realFile = ops.realpathSync(candidate)
+    if (!sameLocalPathIdentity(realFile, candidate, ops)) {
+      throw new Error('Orca 租户数据库及伴随文件禁止经过符号链接或联接')
+    }
+    if (normalizedPathForCompare(path.dirname(realFile)) !== realDbDir) {
+      throw new Error('Orca 租户数据库文件越界')
+    }
+  }
+}
+
+export function assertTrustedTenantStorageAndPrepare(
+  userDataPath: string,
+  siteId: 'xm' | 'api',
+  userId: number,
+  options: XmBackendStorageValidationOptions = {}
+): string {
+  assertNotNetworkOrDevicePath(userDataPath, 'XM_ORCA_USER_DATA_PATH')
+  const resolvedRoot = path.resolve(userDataPath)
+  if (!hasExpectedTenantSuffix(resolvedRoot, siteId, userId)) {
+    throw new Error('XM_ORCA_USER_DATA_PATH 租户作用域与当前账号站点/用户标识不匹配')
+  }
+
+  const ops = resolveFsOps(options)
+  assertExistingAncestorsNoReparse(resolvedRoot, 'Orca 租户目录', ops)
+  if (!existsDirectoryWithOps(resolvedRoot, ops)) {
+    ops.mkdirSync(resolvedRoot, { recursive: true })
+  }
+  assertExistingDirectoryNoReparse(resolvedRoot, 'Orca 租户目录', ops)
+
+  const realRoot = ops.realpathSync(resolvedRoot)
+  const profilesDir = path.join(realRoot, 'profiles')
+  ops.mkdirSync(profilesDir, { recursive: true })
+  assertExistingDirectoryNoReparse(profilesDir, 'Orca profiles 目录', ops)
+
+  const defaultProfileDir = path.join(profilesDir, DEFAULT_PROFILE_ID)
+  ops.mkdirSync(defaultProfileDir, { recursive: true })
+  assertExistingDirectoryNoReparse(defaultProfileDir, 'Orca 默认 Profile 目录', ops)
+
+  const databaseFile = path.join(defaultProfileDir, `${COMPANION_FILE_PREFIX}`)
+  verifySqliteCompanionFiles(databaseFile, ops)
+  return databaseFile
+}
 
 export function parseBackendEnv(env: NodeJS.ProcessEnv = process.env): BackendLeaseEnv {
   const siteId = env.XM_ORCA_SITE_ID
@@ -130,7 +379,11 @@ export function startXmBackendProcess(): void {
   const startedAt = Date.now()
   const willQuitHandlers: Array<() => void> = []
 
-  fs.mkdirSync(config.userDataPath, { recursive: true })
+  const verifiedDatabaseFile = assertTrustedTenantStorageAndPrepare(
+    config.userDataPath,
+    config.siteId,
+    config.userId
+  )
 
   let openedDb: SyncDatabase | null = null
   let schemaVersion = 0
@@ -168,9 +421,24 @@ export function startXmBackendProcess(): void {
   initOrcaProfilePaths()
 
   const databaseFile = getOrcaProfileStateDatabaseFile(DEFAULT_PROFILE_ID, config.userDataPath)
+  if (normalizedPathForCompare(path.resolve(databaseFile)) !== normalizedPathForCompare(verifiedDatabaseFile)) {
+    throw new Error('Orca 租户数据库计算路径与受信任目录不一致')
+  }
+  verifySqliteCompanionFiles(databaseFile)
   const opened = openWritableProfileStateDatabase(databaseFile, DEFAULT_PROFILE_ID)
   const activeDb = opened.db
   openedDb = activeDb
+  try {
+    verifySqliteCompanionFiles(databaseFile)
+  } catch (error) {
+    try {
+      activeDb.close()
+    } catch {
+      // Ignore close error during validation rollback
+    }
+    openedDb = null
+    throw error
+  }
   const versionRow = activeDb.prepare('PRAGMA user_version').get()
   schemaVersion =
     versionRow && typeof versionRow === 'object' && 'user_version' in versionRow
@@ -187,6 +455,11 @@ export function startXmBackendProcess(): void {
         type: 'pong',
         requestId: typeof requestId === 'string' ? requestId : '',
         pid: process.pid,
+        lease: {
+          siteId: config.siteId,
+          userId: config.userId,
+          sessionRevision: config.sessionRevision
+        },
         uptimeMs: Date.now() - startedAt,
         blockedCloudAttempts: guard.getBlockedAttempts().length,
         dbOpen: openedDb !== null,
@@ -200,7 +473,9 @@ export function startXmBackendProcess(): void {
       closeResources()
       sendControlMessage(parentPort, {
         type: 'shutdown-ack',
-        requestId: typeof requestId === 'string' ? requestId : ''
+        requestId: typeof requestId === 'string' ? requestId : '',
+        blockedCloudAttempts: guard.getBlockedAttempts().length,
+        decloudActive: guard.isActive()
       })
       exitCleanly(0)
     }
@@ -228,6 +503,8 @@ export function startXmBackendProcess(): void {
     },
     schemaVersion,
     decloudActive: guard.isActive(),
+    dbOpen: openedDb !== null,
+    blockedCloudAttempts: guard.getBlockedAttempts().length,
     tenantStorageRelativePath: TENANT_DB_RELATIVE_PATH
   })
 }
