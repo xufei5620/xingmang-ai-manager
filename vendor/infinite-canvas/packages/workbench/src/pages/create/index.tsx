@@ -12,6 +12,7 @@ import { GenerationWorkspaceSheet } from "@workbench/components/generation-histo
 import { workbenchMessageOptions } from "@workbench/components/ui/sonner";
 import { ImagePreviewGroup } from "@workbench/components/ui/image-preview-group";
 import { PromptSelectDialog } from "@workbench/components/prompts/prompt-select-dialog";
+import { PROMPTS_ENABLED } from "@workbench/services/api/prompts";
 import { AssetPickerModal } from "@workbench/components/canvas/asset-picker-modal";
 import { useGroupedImagePreview } from "@workbench/hooks/use-grouped-image-preview";
 import { useReferenceImages } from "@workbench/hooks/use-reference-images";
@@ -465,7 +466,7 @@ export default function CreatePage() {
                 read: (signal: AbortSignal) => readReference(reference, signal),
             })), index);
         },
-        onOpenPrompts: () => setPromptDialogOpen(true),
+        onOpenPrompts: PROMPTS_ENABLED ? () => setPromptDialogOpen(true) : undefined,
         onOpenAssets: () => setAssetPickerOpen(true),
         openConfigDialog,
         onStop: agentRunning ? agent.stop : undefined,
@@ -512,7 +513,7 @@ export default function CreatePage() {
             <GenerationWorkspaceSheet title="创作记录" open={historyOpen} onOpenChange={setHistoryOpen} height="min(736px, 100dvh)">
                 <CreateHistory sessions={sessions} activeId={activeSessionId} onSelect={(id) => { openSession(id); setHistoryOpen(false); }} onCreate={() => { createSession(); setHistoryOpen(false); }} onDelete={(id) => void deleteSession(id)} className="border-r-0 p-0" />
             </GenerationWorkspaceSheet>
-            <PromptSelectDialog open={promptDialogOpen} onOpenChange={setPromptDialogOpen} onSelect={setPrompt} />
+            {PROMPTS_ENABLED ? <PromptSelectDialog open={promptDialogOpen} onOpenChange={setPromptDialogOpen} onSelect={setPrompt} /> : null}
             <AssetPickerModal open={assetPickerOpen} parentSignal={pageSignal.current.signal} onInsert={insertPickedAsset} onClose={() => setAssetPickerOpen(false)} />
             {preview ? <ImagePreviewGroup items={preview.items} current={preview.index} open onChange={preview.select} onOpenChange={(open) => { if (!open) preview.close(); }} /> : null}
         </main>

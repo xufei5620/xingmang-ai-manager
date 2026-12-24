@@ -57,10 +57,10 @@ import { nodeVersionStatus } from './versions'
  * 的公钥核过签名（gpgv --keyring pubring.kbx …）。抬了以后，已经代装过的电脑在下次装或更新工具时
  * 顺手换成新钉的这版（D86，runtime-install-service.ts 的 refreshOutdatedManagedNodeRuntime）。
  */
-export const darwinNodeRuntimeVersion = 'v24.22.1'
+export const darwinNodeRuntimeVersion = 'v24.22.3'
 const darwinNodeRuntimeSha256: Readonly<Record<NodeRuntimeArchitecture, string>> = {
-  x64: 'd132557e7ee2b85af08b0c8c34338e65c6430f2238d01f727728ef42dc83b035',
-  arm64: '89c682593d76cd44233fa53b1563264e7de9cbb189cad169135c5b4fadfbc0a7',
+  x64: '977614af0504c81045e7fd85596dbca0e5f951b96681516dadafedcca8c447f7',
+  arm64: 'ff6e17d4874b76d272212b908cc020d6e815fba5a6c7eaaa06add725840307fd',
 }
 
 export interface DarwinNodeRuntimeRelease {

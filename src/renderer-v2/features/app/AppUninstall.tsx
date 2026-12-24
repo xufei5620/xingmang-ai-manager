@@ -29,7 +29,7 @@ const leftoverLabels: Record<AppUninstallLeftover, string> = {
   'cli-hooks': '部分工具的通知设置未能移除',
   'login-item': '开机自启动未能关闭',
   tools: '星芒安装的命令行工具未完全删除',
-  records: '登录记录和聊天记录未清除',
+  records: '登录记录未清除',
 }
 
 /** 没移到废纸篓时界面要说的话；移走了就不用说，程序马上退出。 */
@@ -93,8 +93,8 @@ export function AppUninstallDialog({
       <p>将先移除星芒写入各工具的通知设置，再删除星芒。工具配置及 Claude Code、Codex 等工具均保留，可继续使用。卸载完成后星芒将退出。</p>
       <Input
         type="checkbox"
-        label="同时清除登录记录和聊天记录"
-        hint="重新安装后需重新登录"
+        label="同时清除登录记录"
+        hint="重新安装后需重新登录和配对手机遥控。聊天记录和作品会保留。"
         checked={clearRecords}
         disabled={busy}
         testId="app-uninstall-clear-records"

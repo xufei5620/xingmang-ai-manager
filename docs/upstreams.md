@@ -9,27 +9,32 @@
 - **上游来源**：`basketikun/infinite-canvas`
 - **固定版本 / Commit SHA**：`v1.1.0` @ `8f53e3604398534558bf799d9eeb67c7b6e80e0e`
 - **许可证**：MIT License（完整保留于 `vendor/infinite-canvas/LICENSE`，与根仓库专有 `LICENSE` 物理分立）
-- **独立工具链**：`pnpm@12.6.0`（独立 `pnpm-workspace.yaml` 与未改动上游 `pnpm-lock.yaml`）
-- **裁剪统计**：上游 919 个跟踪文件 → 纳入版本控制 **817 个上游文件** + **3 个 `XINGMANG-HOOK` 构建脚本** = **820 个文件**，裁剪 **102 个外围/忽略文件**（含上游 `.gitignore:16` 忽略的 `apps/cli/agent-instructions.md`）。
+- **独立工具链**：`pnpm@12.6.0`（独立 `pnpm-workspace.yaml`；经 `IC-01..IC-08` 清理去掉 `npm-package-arg`/`aws4fetch`/`ipaddr.js` 后，以 `npx --yes pnpm@12.6.0 install --lockfile-only --ignore-scripts` 重生成 `pnpm-lock.yaml` 并验证 `--frozen-lockfile` 零漂移通过）
+- **裁剪统计**：上游 919 个跟踪文件 → 纳入版本控制 **663 个上游留存文件** + **3 个 `XINGMANG-HOOK` 构建脚本** = **666 个文件**，累计裁剪 **256 个上游文件**（其中 `M0-12a` 引入期排除 102 个外围/忽略文件；「新画布清理」按 `07-orca-debrand-checklist.md` §3.3 与 `2597-6` 再删除 154 个文件并清理修订 69 个文件）。
 
-### 1.1 裁剪排除清单（外围示例、文档、网页部署与大体积资产）
+### 1.1 裁剪排除清单（外围文件 + `IC-01` ~ `IC-08` / `2597-6` 清理剔除）
 
 - `assets/`（上游演示图片与营销素材）
 - `.github/`（上游 CI 工作流）
 - `.agents/`（上游代理配置）
 - `apps/cli/agent-instructions.md`（上游 `.gitignore:16` 忽略的构建期生成的代理说明文件）
 - `Dockerfile`、`docker-compose.yml`、`docker-compose.local.yml`、`nginx.conf`、`render.yaml`、`vercel.json`、`.dockerignore`（容器与外部云部署配置）
+- `apps/web/`（19 个文件，含第三方统计脚本）、`apps/desktop/`（4 个文件）、`apps/proxy/`（3 个文件，`@basketikun/canvas-proxy`）、`apps/docs/`（68 个文档站文件，含赞助商页面与外部开发文档；保留三份许可证文件 `vendor/infinite-canvas/LICENSE`、`packages/workbench/public/icons/LICENSE-lobe-icons.txt`、`plugins/director-desk/LICENSE`）
+- `plugins/webdav-sync/`（WebDAV 云同步插件，9 个文件）、`packages/workbench/public/sponsors/`（12 枚赞助商图标）
+- 上游根目录 `CHANGELOG.md`、`SECURITY.md` 与 `packages/` 内的远端提示词来源、远程插件市场与 SW 模块代理（`plugin-market.tsx`、`config-plugins.tsx`、`plugin-files-sw.js`）、S3 对象存储直传（`object-storage*`）、自建渠道/本机代理设置及 URL 导入导出（`channel-sponsors.ts`、`config-channels.tsx`、`channel-editor-panel.tsx`、`model-select-modal.tsx`、`model-call-select-modal.tsx`、`model-script-editor.tsx`、`channel-segments.tsx`、`config-local-proxy.tsx`、`config-external-agent.tsx`、`local-proxy.ts`、`network/browser.ts`、`config-file.ts`、`public/config.js`、`use-version-check.ts`、`version-release-modal.*`、`github-link.tsx`、`lib/release.ts` 等，合计 37 个包内文件 + 2 个根文档，总计本轮删除 154 个文件）
 
-> 注：保留全部 workspace 包源码、`package.json`、`pnpm-workspace.yaml` 与完整 `pnpm-lock.yaml`，以保证 `pnpm@12.6.0 install --frozen-lockfile` 零锁漂移通过。
+> 注：保留全部有效 workspace 包源码、`pnpm-workspace.yaml` 与完整 `pnpm-lock.yaml`，保证 `pnpm@12.6.0 install --frozen-lockfile` 零锁漂移通过；`REQUIRED_IC_IMPORTERS`（`'.'`、`'apps/cli'`、`'packages/model-runtime'`、`'packages/shared'`、`'packages/workbench'`）保持不变。
 
 ### 1.2 `XINGMANG-HOOK` 变更清单
 
 | 路径 | 上游基线状态 | 变更类型 | 负责人 | 说明与安全约束 |
 | :--- | :--- | :---: | :---: | :--- |
-| `vendor/infinite-canvas/package.json` | `@8f53e360` | 修改（+1/-0 行） | G | 在 `scripts` 末尾增加 `"build:xm": "node scripts/build-xm-ui.mjs"`，其余依赖与版本号零改动 |
+| `vendor/infinite-canvas/package.json` | `@8f53e360` | 修改 | G | 在 `scripts` 增加 `"build:xm": "node scripts/build-xm-ui.mjs"`，保留 `"packageManager": "pnpm@12.6.0"`；移除已删 `apps/{docs,web,desktop}` 对应脚本并改 `@infinite-canvas/cli` filter |
 | `vendor/infinite-canvas/scripts/build-xm-ui.mjs` | 新增 | 新增 | G | 独立构建 `apps/cli/ui` 纯渲染产物，参数固定输出至 `dist-xm-ui/`（构建前拒止 `--outDir` 等未知参数），先写临时目录并执行 JS TS-AST 与非 JS 产物（HTML 内联脚本、SVG、CSS、扩展/无后缀文本）安全扫描，通过后原子替换，任一步失败同步清除临时目录与 `dist-xm-ui/` |
-| `vendor/infinite-canvas/scripts/xm-ui.vite.config.ts` | 新增 | 新增 | G | `build:xm` 专用 Vite 配置包装器：在零改动上游源码的前提下，通过 `enforce: 'pre'` 插件重定向动态脚本入口至安全桩模块，并将 `plugins/runtime.ts`（外源插件动态 `import()`）与 `react-router`（`loadRouteModule` 等路由动态 `import()`）替换为显式拒绝并在 `buildEnd` 严格断言替换计数 |
+| `vendor/infinite-canvas/scripts/xm-ui.vite.config.ts` | 新增 | 新增 | G | `build:xm` 专用 Vite 配置包装器：通过 `enforce: 'pre'` 插件重定向动态脚本入口至安全桩模块，将 `plugins/runtime.ts`（外源插件动态 `import()`）与 `react-router`（`loadRouteModule` 等路由动态 `import()`）替换为显式拒绝，并经 `xmStripUpstreamSdkDefaultUrls()` 将打包进 `@ai-sdk/openai` 的未用 fallback 默认串替换为 `""`（均在 `buildEnd` 严格断言替换计数） |
 | `vendor/infinite-canvas/scripts/xm-model-script-stub.ts` | 新增 | 新增（~75 行） | G | 动态脚本隔离桩模块：保留 `buildModelApiUrl` 与 `normalizePluginImages` 纯函数，调用 `runScript` 直接拒止并彻底剔除 `new Function` 与运行时脚本执行链 |
+| `vendor/infinite-canvas/`（`IC-01..IC-08` 与 `2597-6` 清理集：69 处修订） | `@8f53e360` | 修改 | G | 移除 `apps/cli` 与 `packages/server` 未用 `npm-package-arg` 依赖及 `plugins/install`/`registry`/`network/sync` 路由、`packages/model-runtime` 未用 `aws4fetch`/`ipaddr.js`、第三方赞助商/远端提示词/对象存储/本机代理/渠道弹窗入口、Node 26 `localStorage` 守卫（`use-config-store.ts`），以及 `README.md`、`AGENTS.md`、`apps/cli/README.md`、`plugins/*/README.md`、`agent-plugins/infinite-canvas/` 中上游外链与推广文案 |
+| `vendor/infinite-canvas/`（`PR #2623` `2623-1..6` 加固） | `@8f53e360` | 新增+修改 | G | `2623-1`：新增 `startup/xingmang.ts` 与 `scripts/xm-ui-main.tsx` 并由 `xm-ui.vite.config.ts` (`xmUseXingmangEntry`) 在 `build:xm` 中切换入口，未接入宿主前显式拒止且零 `fetch`，`build-xm-ui.mjs` 与 `verify-build-xm-ui.test.cjs` 禁止 `/api/{channels,network,plugins}` 与 `services/*/http`；`2623-2`：`use-config-store.ts` 在 `partialize`/`merge` 实行非敏感偏好白名单（保持 `version: 3` 且不写 `migrate`）；`2623-3`：`model-http.ts` 与前端选择器/视频设置/创作与画布入口/生成守卫对依赖 `toPublicUrl` 外链上传的 6 个视频脚本与参考模式在提交前明确停用并去除了 S3 误导文案；`2623-4`：清除插件文档、`plugin-contributions.tsx`、`use-create-agent.ts`、`ai-prompt.ts` 内失效指引；`2623-5`：`prompts.ts` 设 `PROMPTS_ENABLED = false`，隐藏全端空提示词入口及 Agent `search_prompts`/`prompts_search` 工具并在直达界面/工具保留显式不可用降级；`2623-6`：`plugins.test.ts` 恢复并发上传挂起期间停用/卸载门禁回归测试，并补齐上游第 58 行缺失 `plugin.json` / `dist/client.js` 的测试夹具笔误 |
 
 ---
 

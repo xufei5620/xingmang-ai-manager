@@ -747,7 +747,8 @@ export function buildOverrideChecks(context: DiagnosticsContext): CheckDefinitio
         const skipped = (file: string, error: unknown): void => {
           log?.('info', 'diagnostics.shell-settings.skipped', '终端设置文件没读', { file, raw: sanitize(errorChainText(error)) })
         }
-        const sources = await shellSettingsSources(platform, userHome, dependencies.documentsDirectory, displayRoots, skipped)
+        const documents = dependencies.shellDocumentsDirectory ?? dependencies.documentsDirectory
+        const sources = await shellSettingsSources(platform, userHome, documents, displayRoots, skipped)
         const matches = withShellSettingsOverrides(
           environment,
           await collectShellOverrides(sources, userHome, displayRoots, relayProviders, accountBaseUrls, skipped),

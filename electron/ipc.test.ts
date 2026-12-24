@@ -139,6 +139,7 @@ function serviceStub(): SystemService {
     setCodexDesktopLocale: vi.fn() as never,
     launchCodexDesktop: vi.fn() as never,
     fetchAvailableModels: vi.fn() as never,
+    harnessRuntime: { inspect: vi.fn(), install: vi.fn(), launch: vi.fn(), configure: vi.fn() },
     configureExternalTool: vi.fn() as never,
     scanExternalClients: vi.fn(async () => []),
     scanExternalClient: vi.fn(),

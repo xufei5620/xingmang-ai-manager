@@ -4,17 +4,12 @@
   "type": "module",
   "packageManager": "pnpm@12.6.0",
   "scripts": {
-    "dev": "pnpm --filter @basketikun/infinite-canvas dev",
-    "dev:docs": "pnpm --dir apps/docs dev",
+    "dev": "pnpm --filter @infinite-canvas/cli dev",
     "build:node-plugins": "pnpm --filter './plugins/{multi-format-renderer,panorama}' run build",
-    "build:cli": "pnpm --filter @basketikun/infinite-canvas build",
+    "build:cli": "pnpm --filter @infinite-canvas/cli build",
     "test": "pnpm -r --if-present test",
     "lint:plugins": "eslint \"plugins/*/src/**/*.{ts,tsx}\"",
     "lint:boundaries": "eslint packages/shared/src",
-    "dev:web": "pnpm --filter @infinite-canvas/web dev",
-    "build:web": "pnpm --filter @infinite-canvas/web build",
-    "dev:desktop": "pnpm --filter @infinite-canvas/desktop dev",
-    "build:desktop": "pnpm --filter @infinite-canvas/desktop build",
     "build:xm": "node scripts/build-xm-ui.mjs"
   },
   "devDependencies": {

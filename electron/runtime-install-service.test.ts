@@ -17,6 +17,7 @@ import {
 } from './runtime-install-service'
 import type { RendererMessageTarget, SystemServiceOptions, ToolStatus } from './system-service'
 import { createServiceContext, type ServiceContext } from './system-service-context'
+import { nodeVersionStatus } from './versions'
 
 // #1070 第 3 步把装运行环境那一段搬成了 createRuntimeInstallService。装的全过程仍由 system-service 的测试经
 // createSystemService 覆盖；这里钉住搬家新接上的那几处：重启电脑只在 Windows 上、有任务在跑时不重启，
@@ -98,6 +99,61 @@ describe('runtime install service', () => {
     await expect(service.inspectWindowsProcessor()).resolves.toBeNull()
     await expect(service.inspectWindowsProcessor()).resolves.toBeNull()
     expect(inspectWindowsProcessor).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('installHarnessNodeInQueue', () => {
+  function fixture(version: string) {
+    const inspectTool = vi.fn(async (command: string) => command === 'npm' ? { ...absent, installed: true, version: '11.0.0' } : absent)
+    const installNodeRuntime = vi.fn(async (): Promise<NodeRuntimeInstallResult> => ({
+      installed: true, action: 'installed', method: 'msi', source: 'official', architecture: 'x64',
+      version: 'v24.22.3', pathRefreshRequired: false, systemRestartRequired: false,
+    }))
+    const { context, service } = createService({
+      installNodeRuntime,
+      inspectWindowsRestartRequired: async () => ({ required: false, reasons: [] }),
+      inspectWindowsProcessor: async () => 'x64',
+      inspectExecutableMachine: async () => 'x64',
+    }, {
+      inspectNode: async () => ({
+        installed: true, version, versionStatus: nodeVersionStatus(version),
+        path: 'C:\\Program Files\\nodejs\\node.exe', installDirectory: 'C:\\Program Files\\nodejs',
+      }),
+      inspectTool,
+    })
+    return { context, service, installNodeRuntime, inspectTool }
+  }
+
+  it.each(['v20.0.0', 'v24.22.2', 'v25.9.0', 'v26.13.0'])(
+    'keeps %s for a normal Node install but replaces it inside the existing Harness queue entry',
+    async (version) => {
+      const { context, service, installNodeRuntime } = fixture(version)
+      await expect(service.installNodeRuntime(target)).resolves.toMatchObject({ action: 'unchanged', version })
+      expect(installNodeRuntime).not.toHaveBeenCalled()
+
+      const install = context.installationQueue.enqueue('runtime:harness', () => service.installHarnessNodeInQueue(target))
+      expect(context.installationQueue.snapshot()).toEqual({ activeKeys: ['runtime:harness'], pendingKeys: [] })
+      await expect(install).resolves.toMatchObject({ action: 'installed', version: 'v24.22.3' })
+      expect(installNodeRuntime).toHaveBeenCalledTimes(1)
+      expect(context.nodeRuntimeInstall.running).toBe(false)
+    },
+  )
+
+  it.each(['v24.22.3', 'v26.13.1'])('keeps a compatible Node %s with npm installed', async (version) => {
+    const { context, service, installNodeRuntime } = fixture(version)
+    const install = context.installationQueue.enqueue('runtime:harness', () => service.installHarnessNodeInQueue(target))
+    await expect(install).resolves.toMatchObject({ action: 'unchanged', version })
+    expect(installNodeRuntime).not.toHaveBeenCalled()
+    expect(context.nodeRuntimeInstall.running).toBe(false)
+  })
+
+  it('repairs a broken npm next to Node even when an unrelated npm is on PATH', async () => {
+    const { context, service, installNodeRuntime, inspectTool } = fixture('v24.22.3')
+    const repair = context.installationQueue.enqueue('runtime:harness', () => service.installHarnessNodeInQueue(target, 'repair-npm'))
+    await expect(repair).resolves.toMatchObject({ action: 'installed' })
+    expect(installNodeRuntime).toHaveBeenCalledTimes(1)
+    expect(inspectTool).not.toHaveBeenCalledWith('npm')
+    expect(context.nodeRuntimeInstall.running).toBe(false)
   })
 })
 
@@ -199,9 +255,12 @@ describe('refreshing an outdated managed Node.js before a CLI install (D86)', ()
 
   it('refreshes only the managed copy in use when it is older than the pin', () => {
     const managedNode = '/Users/peaker/Library/Application Support/XingMangAI/Runtime/node/bin/node'
-    const pinnedVersion = 'v24.22.1'
+    const pinnedVersion = darwinNodeRuntimeVersion
     const decide = (node: Pick<ToolStatus, 'installed' | 'path' | 'version'>) => shouldRefreshManagedNodeRuntime({ managedNode, node, pinnedVersion })
 
+    // 旧版星芒代装的 24.22.1 已经够普通 CLI 用，仍须升级到 Harness 要求的补丁版本。
+    expect(decide({ installed: true, path: managedNode, version: 'v24.22.1' })).toBe(true)
+    expect(decide({ installed: true, path: managedNode, version: 'v24.22.2' })).toBe(true)
     expect(decide({ installed: true, path: managedNode, version: 'v24.11.0' })).toBe(true)
     expect(decide({ installed: true, path: managedNode, version: 'v22.20.0' })).toBe(true)
     // 同一个文件换个写法也认得出来。
@@ -209,7 +268,7 @@ describe('refreshing an outdated managed Node.js before a CLI install (D86)', ()
     // 客户自己装的那份不碰，哪怕它更旧。
     expect(decide({ installed: true, path: '/usr/local/bin/node', version: 'v20.1.0' })).toBe(false)
     // 已经是钉的那版、比钉的还新（退回了旧版星芒）都不动。
-    expect(decide({ installed: true, path: managedNode, version: 'v24.22.1' })).toBe(false)
+    expect(decide({ installed: true, path: managedNode, version: pinnedVersion })).toBe(false)
     expect(decide({ installed: true, path: managedNode, version: 'v26.1.0' })).toBe(false)
     // 报不出版本、没找到 node 的，交给首页检测和「准备 Node.js」那一路。
     expect(decide({ installed: true, path: managedNode, version: null })).toBe(false)

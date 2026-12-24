@@ -9,13 +9,13 @@ description: 启动 Infinite Canvas 本地服务并打开画布，让 MCP 工具
 
 ## 启动并打开
 
-1. 启动本地服务并保持运行：
+在仓库根目录构建并启动本地服务，或直接运行已安装的 `infinite-canvas` 命令：
 
 ```bash
-npx -y @basketikun/infinite-canvas@latest
+pnpm dev
 ```
 
-用户在 Infinite Canvas 项目源码中明确要求使用本地项目时，改为在仓库根目录运行 `pnpm dev`。
+当本地已安装 `@infinite-canvas/cli` 时，也可运行 `infinite-canvas serve --open`。
 
 2. 从启动输出的「打开地址」取得服务地址（默认 `http://127.0.0.1:17371`），在当前 Agent 客户端的内置浏览器打开：
 
@@ -25,7 +25,7 @@ npx -y @basketikun/infinite-canvas@latest
 
 ## MCP
 
-插件会在新任务中自动启动 `npx -y @basketikun/infinite-canvas@latest mcp`。它读取本地服务保存的地址，连接上面启动的服务，不需要用户填写地址或口令。
+插件会在新任务中自动启动本地 MCP 服务（`infinite-canvas mcp`）。它读取本地服务保存的地址，连接上面启动的服务，不需要用户填写地址或口令。
 
 ## 打开模式
 

@@ -5,7 +5,7 @@ import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { apiKeyDigest, classifyBackupKey, ConfigBackupStore, resolveBackupIdTime, type ConfigBackupAccountContext } from './backups'
 import type { ProviderId } from './catalog'
-import { providerConfigPaths } from './config-files'
+import { codexDeepSeekConfigSnapshotName, providerConfigPaths } from './config-files'
 import { renameWithTransientRetrySync } from './safe-local-data'
 import { canCreateSymbolicLink } from './symlink-capability.test-support'
 
@@ -34,6 +34,19 @@ function writeConfig(filePath: string, content: string): void {
 
 function fixtureProviderRoots(userHome: string) {
   return { userHome, codexHome: path.join(userHome, '.codex') }
+}
+
+function deepSeekBackup(reason: 'pre-save' | 'pre-restore') {
+  const { root, home: userHome, userData } = fixture()
+  const roots = { userHome, codexHome: path.join(root, 'custom-codex') }
+  const store = new ConfigBackupStore({ userDataDirectory: userData, providerRoots: roots })
+  const [config] = providerConfigPaths('codex', roots)
+  const snapshot = path.join(roots.codexHome, codexDeepSeekConfigSnapshotName)
+  const deepSeek = 'model_provider = "ds"\n[model_providers.ds]\nbase_url = "https://api.deepseek.com"\n'
+  writeConfig(config, reason === 'pre-save' ? deepSeek : 'model = "new"\n')
+  if (reason === 'pre-restore') writeConfig(snapshot, deepSeek)
+  const { id } = store.create('codex', reason, undefined, undefined, true)
+  return { store, id, roots, snapshot, directory: path.join(userData, 'backups', id) }
 }
 
 // What a rename reports on Windows while a scanner or the indexer holds the file.
@@ -76,6 +89,120 @@ function writeBackupManifestFixture(
 }
 
 describe('ConfigBackupStore', () => {
+  it.each(['pre-save', 'pre-restore'] as const)('lists and previews a bound %s DeepSeek snapshot without allowing ordinary restore', reason => {
+    const { store, id, roots, snapshot } = deepSeekBackup(reason)
+    writeConfig(snapshot, '# current snapshot')
+    expect(store.list()).toMatchObject([{ id, valid: true, reason, fileCount: 3 }])
+    expect(store.inspect(id).files).toContainEqual(expect.objectContaining({
+      targetRelativePath: codexDeepSeekConfigSnapshotName, existed: reason === 'pre-restore',
+    }))
+    expect(() => store.restore(id)).toThrow('未授权的配置目标')
+    expect(() => store.preSaveFingerprint(id, 'codex', roots.codexHome)).toThrow()
+    if (reason === 'pre-restore') {
+      expect(() => store.preSaveFingerprint(id, 'codex', roots.codexHome, true)).toThrow()
+    }
+    expect(fs.readFileSync(snapshot, 'utf8')).toBe('# current snapshot')
+    expect(store.list()).toHaveLength(1)
+  })
+
+  it.each([
+    ['missing digest', { sourceRootDigest: undefined }],
+    ['wrong digest', { sourceRootDigest: '0'.repeat(64) }],
+    ['manual backup', { reason: 'manual' }],
+    ['different tool', { provider: 'claude' }],
+  ] as const)('rejects a DeepSeek snapshot in read-only views with a %s', (_, change) => {
+    const { store, id, directory } = deepSeekBackup('pre-save')
+    const file = path.join(directory, 'manifest.json')
+    const manifest = JSON.parse(fs.readFileSync(file, 'utf8'))
+    fs.writeFileSync(file, JSON.stringify({ ...manifest, ...change }))
+    expect(store.list()).toMatchObject([{ id, valid: false }])
+    expect(() => store.inspect(id)).toThrow()
+  })
+
+  it('rejects incomplete or unexpected file sets in DeepSeek snapshot previews', () => {
+    const { store, id, directory } = deepSeekBackup('pre-save')
+    const file = path.join(directory, 'manifest.json')
+    const manifest = JSON.parse(fs.readFileSync(file, 'utf8'))
+    const [config, auth, snapshot] = manifest.files
+    for (const change of [
+      { files: [config, snapshot] }, { files: [config, auth, { ...snapshot, targetRoot: 'user-home' }] },
+      { files: [config, auth, snapshot, { ...snapshot, targetRelativePath: 'other.toml' }] },
+    ]) {
+      fs.writeFileSync(file, JSON.stringify({ ...manifest, ...change }))
+      expect(store.list()).toMatchObject([{ id, valid: false }])
+      expect(() => store.inspect(id)).toThrow()
+    }
+  })
+
+  it('refuses a DeepSeek snapshot preview when a live target becomes a hard link', () => {
+    const { store, id, roots, snapshot } = deepSeekBackup('pre-save')
+    fs.linkSync(providerConfigPaths('codex', roots)[0], snapshot)
+    expect(store.list()).toMatchObject([{ id, valid: false }])
+    expect(() => store.inspect(id)).toThrow()
+  })
+
+  it('checks the bytes of an existing DeepSeek snapshot when previewing it', () => {
+    const { store, id, directory } = deepSeekBackup('pre-restore')
+    const entry = store.inspect(id).files.find(file => file.targetRelativePath === codexDeepSeekConfigSnapshotName)!
+    const copy = path.join(directory, entry.backupRelativePath!)
+    fs.writeFileSync(copy, Buffer.alloc(entry.size))
+    expect(() => store.inspect(id)).toThrow('已损坏或被篡改')
+    fs.unlinkSync(copy)
+    expect(store.list()).toMatchObject([{ id, valid: false }])
+  })
+
+  it('binds a pre-save snapshot to its original root without disabling ordinary migration', () => {
+    const { root, home: userHome, userData } = fixture()
+    const source = { userHome, codexHome: path.join(root, 'source') }
+    const other = { userHome, codexHome: path.join(root, 'other') }
+    const store = new ConfigBackupStore({ userDataDirectory: userData, providerRoots: source })
+    const relocated = new ConfigBackupStore({ userDataDirectory: userData, providerRoots: other })
+    const [config] = providerConfigPaths('codex', source)
+    writeConfig(config, 'model = "original"\n')
+    const backup = store.create('codex', 'pre-save')
+    const manifest = fs.readFileSync(path.join(userData, 'backups', backup.id, 'manifest.json'), 'utf8')
+    expect(manifest).not.toContain(JSON.stringify(source.codexHome))
+    const fingerprint = store.preSaveFingerprint(backup.id, 'codex', source.codexHome)
+    expect(fingerprint).toMatch(/^[0-9a-f]{64}$/)
+    expect(() => store.preSaveFingerprint(backup.id, 'codex', other.codexHome)).toThrow()
+    expect(() => relocated.preSaveFingerprint(backup.id, 'codex', other.codexHome)).toThrow()
+    expect(() => relocated.restore(backup.id, null, {
+      provider: 'codex', sourceRoot: other.codexHome, preSaveFingerprint: fingerprint,
+      assertCurrent() {}, assertFileVersion() {},
+    })).toThrow()
+    expect(fs.existsSync(other.codexHome)).toBe(false)
+    expect(store.list()).toHaveLength(1)
+    relocated.restore(backup.id)
+    expect(fs.readFileSync(providerConfigPaths('codex', other)[0], 'utf8')).toEqual('model = "original"\n')
+  })
+
+  it('refuses an incomplete or unbound pre-save manifest even if its remaining backup files are valid', () => {
+    const { home, userData } = fixture()
+    const roots = fixtureProviderRoots(home)
+    const store = new ConfigBackupStore({ userDataDirectory: userData, providerRoots: roots })
+    const id = store.create('codex', 'pre-save').id
+    const file = path.join(userData, 'backups', id, 'manifest.json')
+    const manifest = JSON.parse(fs.readFileSync(file, 'utf8'))
+    const fingerprint = () => store.preSaveFingerprint(id, 'codex', roots.codexHome)
+    expect(fingerprint()).toMatch(/^[0-9a-f]{64}$/)
+    fs.writeFileSync(file, JSON.stringify({ ...manifest, files: manifest.files.slice(0, 1) }))
+    expect(fingerprint).toThrow()
+    fs.writeFileSync(file, JSON.stringify({ ...manifest, sourceRootDigest: undefined }))
+    expect(fingerprint).toThrow()
+    expect(store.inspect(id).valid).toBe(true)
+  })
+
+  it('rejects a moved home before inspecting the new home for migration targets', () => {
+    const { root, home: userHome, userData } = fixture()
+    const source = new ConfigBackupStore({ userDataDirectory: userData, homeDirectory: userHome })
+    const id = source.create('codex', 'pre-save').id
+    const other = { userHome, codexHome: path.join(root, 'other') }
+    const relocated = new ConfigBackupStore({ userDataDirectory: userData, providerRoots: other })
+    // Ordinary migration would try to inspect this invalid config before deciding where to restore.
+    fs.mkdirSync(path.join(other.codexHome, 'config.toml'), { recursive: true })
+    expect(() => relocated.preSaveFingerprint(id, 'codex', other.codexHome)).toThrow('原配置备份与接入时的工具或目录不一致')
+  })
+
   it('does not consult the OS home directory when provider roots are explicit', () => {
     const { root, home: userHome, userData } = fixture()
     const providerRoots = { userHome, codexHome: path.join(root, 'custom-codex') }

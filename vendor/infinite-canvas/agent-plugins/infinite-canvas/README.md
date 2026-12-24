@@ -6,12 +6,7 @@
 
 ### Codex
 
-```bash
-codex plugin marketplace add basketikun/infinite-canvas --sparse .agents/plugins --sparse agent-plugins/infinite-canvas
-codex plugin add infinite-canvas@infinite-canvas-local
-```
-
-更新插件运行 `codex plugin marketplace upgrade infinite-canvas-local`。
+从本地仓库目录添加 `.agents/plugins` 与 `agent-plugins/infinite-canvas` 后启用 `infinite-canvas` 插件。
 
 ### ZCode
 

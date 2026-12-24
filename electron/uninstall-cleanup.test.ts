@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import fc from 'fast-check'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { readMainWiringSource } from './bootstrap/main-source.test-support'
 import { accelerationProxyJournalPath } from './acceleration-development-host'
@@ -11,8 +12,7 @@ import { readRemovedCliHooks, removedCliHooksRecordPath } from './removed-cli-ho
 import { activeRelocatedFolderPolicy, setRelocatedFolderPolicy } from './relocated-folders'
 import { uninstallCleanupArgument, uninstallClearLoginArgument } from './uninstall-cleanup-entry'
 import {
-  chatHistoryDirectoryNames,
-  clearChatHistory,
+  clearLoginAndRemoteRecords,
   clearCodexRemoteRecords,
   clearLoginRecords,
   clearUpdaterCache,
@@ -254,37 +254,73 @@ describe('uninstall cleanup', () => {
     expect(report).toHaveBeenCalledWith('login records: 登录记录必须是单链接普通文件')
   })
 
-  it('names the chat history folders the desktop process writes', () => {
-    const main = readMainWiringSource()
-    expect(main).toContain("createAiChatHistoryStore({ root: path.join(managerDataDirectory, 'chat-history') })")
-    // The videos listed beside the chats; 0.2.24 kept them in localStorage, so ticking the box cleared them too.
-    expect(main).toContain("createVideoStudioProjectStore({ root: path.join(managerDataDirectory, 'video-projects') })")
-    // Chromium keeps the renderer's localStorage there, where earlier versions kept chats and videos.
-    expect(chatHistoryDirectoryNames).toEqual(['chat-history', 'Local Storage', 'video-projects'])
+  it('leaves both realms, legacy local storage, in-flight work and media recovery records byte-for-byte intact', async () => {
+    const root = temporaryDataDirectory()
+    const dataDirectory = path.join(root, 'profile')
+    const files: Record<string, string> = {
+      'profile/chat-history/xm-account%3A7/index.json': '{"cleared":true,"threads":[]}',
+      'profile/chat-history/api-account%3A7/thread.json': '{"title":"other site"}',
+      'profile/Local Storage/leveldb/000003.log': 'legacy chats and videos',
+      'profile/video-projects/0123456789abcdef0123456789abcdef/p-rainy-cat.json': '{"project":"missing"}',
+      'profile/managed-cli-keys.dat': 'keep',
+      'XingmangAI/asset.png': 'old output',
+      '星芒画布/project.xingcanvas': 'old project',
+      'custom folder/input.png': 'user asset',
+      'media/.xingmang-media-root.json': '{"version":1}',
+      'old media/.xingmang-media-root.json': '{"version":1}',
+    }
+    for (const realm of ['xm-account', 'api-account']) {
+      const old = realm === 'xm-account' ? 'profile' : 'profile/realms/api-account'
+      const owner = `${realm}/user-7`
+      files[`${old}/canvas-projects/user-7/project.json`] = '{"lastOpenedAt":"old"}'
+      files[`${old}/ai-unsaved-images/user-7/${'a'.repeat(64)}.png`] = 'pending image'
+      files[`${old}/canvas-video-tasks/user-7/video-tasks.json`] = '{broken'
+      files[`${old}/chat-video-tasks/user-7/video-tasks.json`] = '{"finished":[]}'
+      files[`profile/media-roots/v1/${owner}/roots.json`] = '{"generation":2}'
+      files[`profile/media-roots/v1/${owner}/transaction.json`] = 'moving'
+      files[`profile/recovery-inbox/v1/${owner}/state.json`] = 'pending'
+      files[`profile/recovery-inbox/v1/${owner}/records/ab/ab.json`] = 'receipt'
+      files[`profile/budget/v1/${owner}/ledger.json`] = 'budget'
+      files[`media/${owner}/copies/v1/copied/asset.png`] = 'confirmed copy'
+      files[`media/${owner}/requests/v1/project/ab/ab.json`] = 'pending request'
+      files[`media/${owner}/stash/v1/project/ab/file.png`] = 'staged asset'
+      files[`old media/${owner}/recovered/v1/id/asset.png`] = 'previous root'
+    }
+    for (const [name, contents] of Object.entries(files)) {
+      const file = path.join(root, name)
+      fs.mkdirSync(path.dirname(file), { recursive: true })
+      fs.writeFileSync(file, contents, { mode: 0o400 })
+    }
+    const before = fs.readdirSync(root, { recursive: true }).sort()
+    fs.writeFileSync(path.join(dataDirectory, 'account-session.dat'), 'session')
+    fs.writeFileSync(path.join(dataDirectory, 'realms', 'api-account', 'account-credentials.dat'), 'api')
+    fs.mkdirSync(path.join(dataDirectory, 'codex-remote'))
+    fs.writeFileSync(path.join(dataDirectory, 'codex-remote', 'credential-feishu.bin'), 'enc')
+
+    await expect(clearLoginAndRemoteRecords(dataDirectory)).resolves.toBe(true)
+    await expect(clearLoginAndRemoteRecords(dataDirectory)).resolves.toBe(true)
+    expect(fs.readdirSync(root, { recursive: true }).sort()).toEqual(before)
+    for (const [name, contents] of Object.entries(files)) {
+      expect(fs.readFileSync(path.join(root, name))).toEqual(Buffer.from(contents))
+    }
   })
 
-  it('clears the chat history and video folders and leaves everything else alone', async () => {
-    const dataDirectory = temporaryDataDirectory()
-    const conversation = path.join(dataDirectory, 'chat-history', 'xm-account%3A7')
-    fs.mkdirSync(conversation, { recursive: true })
-    fs.writeFileSync(path.join(conversation, 'index.json'), '{}')
-    fs.writeFileSync(path.join(conversation, 'a.json'), '{}')
-    fs.mkdirSync(path.join(dataDirectory, 'Local Storage', 'leveldb'), { recursive: true })
-    fs.writeFileSync(path.join(dataDirectory, 'Local Storage', 'leveldb', '000003.log'), 'old chats')
-    const videos = path.join(dataDirectory, 'video-projects', '0123456789abcdef0123456789abcdef')
-    fs.mkdirSync(videos, { recursive: true })
-    fs.writeFileSync(path.join(videos, 'index.json'), '{}')
-    fs.writeFileSync(path.join(videos, 'p-rainy-cat.json'), '{}')
-    fs.writeFileSync(path.join(dataDirectory, 'settings.json'), '{}')
-    fs.mkdirSync(path.join(dataDirectory, 'logs'))
-
-    await expect(clearChatHistory(dataDirectory)).resolves.toBe(true)
-    expect(fs.readdirSync(dataDirectory).sort()).toEqual(['logs', 'settings.json'])
-    // Nothing there is already clear.
-    await expect(clearChatHistory(dataDirectory)).resolves.toBe(true)
+  it('preserves arbitrary old history bytes even under names used for login records', async () => {
+    const root = temporaryDataDirectory()
+    const names = fc.constantFrom('account-session.dat', 'account-credentials.dat', 'realm-accounts-v2.dat.unreadable-1-a.bak')
+    const folders = fc.constantFrom('chat-history', 'video-projects', 'Local Storage', 'canvas-projects')
+    await fc.assert(fc.asyncProperty(folders, names, fc.uint8Array(), async (folder, name, bytes) => {
+      const history = path.join(root, folder, 'scope')
+      fs.mkdirSync(history, { recursive: true })
+      fs.writeFileSync(path.join(history, name), bytes)
+      fs.writeFileSync(path.join(root, name), 'login')
+      await expect(clearLoginAndRemoteRecords(root)).resolves.toBe(true)
+      expect(fs.existsSync(path.join(root, name))).toBe(false)
+      expect(fs.readFileSync(path.join(history, name))).toEqual(Buffer.from(bytes))
+    }), { numRuns: 12 })
   })
 
-  it('refuses a linked file or folder inside the chat history but still clears the rest', async () => {
+  it('does not traverse linked history or legacy local storage while clearing login', async () => {
     const dataDirectory = temporaryDataDirectory()
     const elsewhere = temporaryDataDirectory()
     fs.writeFileSync(path.join(elsewhere, 'someone-elses.json'), 'not ours')
@@ -294,25 +330,30 @@ describe('uninstall cleanup', () => {
     fs.writeFileSync(path.join(history, 'ours.json'), 'ours')
     fs.mkdirSync(path.join(dataDirectory, 'Local Storage'))
     fs.symlinkSync(elsewhere, path.join(dataDirectory, 'Local Storage', 'leveldb'), 'junction')
+    fs.symlinkSync(elsewhere, path.join(dataDirectory, 'video-projects'), 'junction')
     const report = vi.fn()
 
-    await expect(clearChatHistory(dataDirectory, report)).resolves.toBe(false)
-    expect(fs.readdirSync(history)).toEqual(['hard-linked.json'])
+    await expect(clearLoginAndRemoteRecords(dataDirectory, report)).resolves.toBe(true)
+    expect(fs.readdirSync(history).sort()).toEqual(['hard-linked.json', 'ours.json'])
+    expect(fs.lstatSync(path.join(dataDirectory, 'Local Storage', 'leveldb')).isSymbolicLink()).toBe(true)
+    expect(fs.lstatSync(path.join(dataDirectory, 'video-projects')).isSymbolicLink()).toBe(true)
     expect(fs.readFileSync(path.join(elsewhere, 'someone-elses.json'), 'utf8')).toBe('not ours')
-    expect(fs.readdirSync(elsewhere)).toEqual(['someone-elses.json'])
-    expect(report).toHaveBeenCalledWith('chat history: 聊天记录必须是单链接普通文件')
+    expect(report).not.toHaveBeenCalled()
   })
 
-  it('refuses a chat history folder that is itself a link', async () => {
+  it('still clears remote credentials after refusing a linked login file without touching history', async () => {
     const dataDirectory = temporaryDataDirectory()
-    const elsewhere = temporaryDataDirectory()
-    fs.writeFileSync(path.join(elsewhere, 'index.json'), 'not ours')
-    fs.symlinkSync(elsewhere, path.join(dataDirectory, 'chat-history'), 'junction')
-    const report = vi.fn()
+    const history = path.join(dataDirectory, 'chat-history')
+    const remote = path.join(dataDirectory, 'codex-remote')
+    fs.mkdirSync(history)
+    fs.mkdirSync(remote)
+    fs.writeFileSync(path.join(history, 'index.json'), 'keep')
+    fs.linkSync(path.join(history, 'index.json'), path.join(dataDirectory, 'account-session.dat'))
+    fs.writeFileSync(path.join(remote, 'credential-weixin.bin'), 'enc')
 
-    await expect(clearChatHistory(dataDirectory, report)).resolves.toBe(false)
-    expect(fs.readFileSync(path.join(elsewhere, 'index.json'), 'utf8')).toBe('not ours')
-    expect(report).toHaveBeenCalledWith('chat history: 聊天记录不能经过符号链接或目录联接')
+    await expect(clearLoginAndRemoteRecords(dataDirectory)).resolves.toBe(false)
+    expect(fs.existsSync(remote)).toBe(false)
+    expect(fs.readFileSync(path.join(history, 'index.json'), 'utf8')).toBe('keep')
   })
 
   it('names the Codex remote folder bootstrap/codex-remote.ts writes and disposes remote control on Mac uninstall', () => {
@@ -321,7 +362,7 @@ describe('uninstall cleanup', () => {
     expect(codexRemoteDirectoryName).toBe('codex-remote')
     const main = readMainWiringSource()
     expect(main).toContain('codexRemote.dispose()')
-    expect(main).toContain('return clearLoginAndChatRecords(managerDataDirectory, report)')
+    expect(main).toContain('return clearLoginAndRemoteRecords(managerDataDirectory, report)')
   })
 
   it('clears the Codex remote credentials, pairing settings and staged images while leaving everything else alone', async () => {
@@ -389,7 +430,7 @@ describe('uninstall cleanup', () => {
     expect(report).toHaveBeenCalledWith('login records: 登录记录无法验证路径组件')
   })
 
-  it('keeps the login and chat history unless the uninstaller passed the clear-login switch', async () => {
+  it('always keeps chat history and clears login and remote credentials only with the clear-login switch', async () => {
     for (const [argv, remains] of [
       [['C:/App/xingmang.exe', uninstallCleanupArgument], true],
       [['C:/App/xingmang.exe', uninstallCleanupArgument, uninstallClearLoginArgument], false],
@@ -413,7 +454,7 @@ describe('uninstall cleanup', () => {
       const exited = new Promise<number>((resolve) => startUninstallCleanup(app as never, resolve, undefined, argv, sameAccount, noConfigs, removeUpdaterCache))
       await expect(exited).resolves.toBe(0)
       expect(fs.existsSync(path.join(dataDirectory, 'account-session.dat'))).toBe(remains)
-      expect(fs.existsSync(path.join(dataDirectory, 'chat-history'))).toBe(remains)
+      expect(fs.readFileSync(path.join(dataDirectory, 'chat-history', 'index.json'), 'utf8')).toBe('{}')
       expect(fs.existsSync(path.join(dataDirectory, 'codex-remote'))).toBe(remains)
       expect(removeUpdaterCache).toHaveBeenCalledTimes(1)
     }

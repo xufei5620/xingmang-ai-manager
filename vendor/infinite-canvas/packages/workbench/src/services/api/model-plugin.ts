@@ -4,7 +4,7 @@ import { runScript, type ScriptHost } from "@infinite-canvas/model-runtime/scrip
 import { assertCallScript, toModelError } from "@infinite-canvas/model-runtime/execute";
 import { createCallScriptSource } from "@infinite-canvas/model-runtime/call-scripts/template";
 import { useCallScriptStore } from "@workbench/stores/use-call-script-store";
-import { normalizeLocalProxyUrl, useConfigStore } from "@workbench/stores/use-config-store";
+import { ModelExecutionError } from "@infinite-canvas/shared/model-http";
 
 import type { ModelCapability } from "@infinite-canvas/shared/models";
 import type { ModelCall, ModelExecutionConfig } from "@infinite-canvas/shared/model-execution";
@@ -53,7 +53,7 @@ export async function runModelCall<T = unknown>(args: RunPluginArgs & { config: 
     return result;
 }
 
-/** 浏览器读取素材、上传公开链接和识别本地代理的方式。 */
+/** 浏览器读取素材的方式。 */
 export function createBrowserScriptHost(signal?: AbortSignal): ScriptHost {
     const toBlob = async (source: string | Blob) => {
         if (source instanceof Blob) return source;
@@ -85,14 +85,10 @@ export function createBrowserScriptHost(signal?: AbortSignal): ScriptHost {
                 reader.readAsDataURL(blob);
             });
         },
-        toPublicUrl: async (source) => {
-            const { toPublicMediaUrl } = await import("@workbench/services/object-storage");
-            return toPublicMediaUrl(source, signal);
+        toPublicUrl: async () => {
+            throw new ModelExecutionError("SCRIPT_STORAGE_REQUIRED");
         },
-        proxied: (url) => {
-            const proxyBase = normalizeLocalProxyUrl(useConfigStore.getState().config.proxyUrl);
-            return network.kind === "browser" && Boolean(proxyBase) && url.startsWith(`${proxyBase}/`);
-        },
+        proxied: () => false,
     };
 }
 

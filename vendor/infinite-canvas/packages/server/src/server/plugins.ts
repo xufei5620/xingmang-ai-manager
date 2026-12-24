@@ -1,6 +1,6 @@
 import express, { Router, type Express } from "express";
 import { z } from "zod";
-import { PLUGIN_PACKAGE_MAX_BYTES, PluginError, pluginInstallSchema, pluginRegistrySchema } from "@infinite-canvas/shared/plugins";
+import { PLUGIN_PACKAGE_MAX_BYTES, PluginError } from "@infinite-canvas/shared/plugins";
 import type { PluginManager } from "../plugins/manager.js";
 import { logger } from "../utils/logger.js";
 import { requestSignal } from "./request-signal.js";
@@ -10,11 +10,6 @@ export function mountPlugins(app: Express, manager: PluginManager) {
     router.get("/", async (_req, res) => { res.json(await manager.list()); });
     router.get("/local-directory", async (_req, res) => { res.json(await manager.localDirectoryPath()); });
     router.get("/config", async (_req, res) => { res.json(await manager.config()); });
-    router.get("/index", async (_req, res) => { res.json(await manager.index()); });
-    router.put("/config", async (req, res) => { await manager.configure(pluginRegistrySchema.parse(req.body)); res.json(null); });
-    router.post("/install", async (req, res) => {
-        res.json(await manager.install(pluginInstallSchema.parse(req.body), requestSignal(res)));
-    });
     const packageBody = express.raw({ type: ["application/octet-stream", "application/gzip"], limit: PLUGIN_PACKAGE_MAX_BYTES });
     const packageBytes = (body: unknown) => {
         if (!Buffer.isBuffer(body) || !body.byteLength) throw new PluginError("PLUGIN_PACKAGE_INVALID");

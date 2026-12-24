@@ -5,11 +5,13 @@ import { BookOpen } from "lucide-react";
 
 import { PromptSelectDialog } from "@workbench/components/prompts/prompt-select-dialog";
 import { canvasThemes } from "@workbench/lib/canvas-theme";
+import { PROMPTS_ENABLED } from "@workbench/services/api/prompts";
 import { useThemeStore } from "@workbench/stores/use-theme-store";
 
 export function CanvasPromptLibrary({ onSelect }: { onSelect: (prompt: string) => void }) {
     const [open, setOpen] = useState(false);
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
+    if (!PROMPTS_ENABLED) return null;
 
     return (
         <>

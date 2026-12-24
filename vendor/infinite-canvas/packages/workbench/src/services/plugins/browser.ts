@@ -1,8 +1,7 @@
 import { unpackTar } from "modern-tar";
 import mime from "mime";
-import { PLUGIN_PACKAGE_MAX_BYTES, assertPluginConflicts, type InstalledPlugin, readPluginClientFiles, DEFAULT_PLUGIN_REGISTRY, PluginError, fetchPluginIndex, fetchPluginTarball, pluginArchiveFiles, readPluginArchive, pluginRegistrySchema, type PluginAdapter, type PluginInstall, type PluginPackageInfo, type PluginRegistryConfig } from "@infinite-canvas/shared/plugins";
+import { PLUGIN_PACKAGE_MAX_BYTES, assertPluginConflicts, type InstalledPlugin, readPluginClientFiles, PluginError, pluginArchiveFiles, readPluginArchive, type PluginAdapter, type PluginPackageInfo } from "@infinite-canvas/shared/plugins";
 import { storage } from "@workbench/services/storage/runtime";
-import { network } from "@workbench/services/network/runtime";
 
 type BrowserPlugin = InstalledPlugin & { sourceId?: string };
 
@@ -33,12 +32,7 @@ export function createBrowserPlugins(): PluginAdapter {
             }
         }
     };
-    const config = async () => (await collection.getItem<PluginRegistryConfig>("config")) ?? { registry: DEFAULT_PLUGIN_REGISTRY };
-    const fetchResource = async (url: string, signal?: AbortSignal) => {
-        const response = await fetch(network.url(url), { signal });
-        if (!response.ok) throw new PluginError("PLUGIN_DOWNLOAD_FAILED");
-        return response;
-    };
+    const config = async () => ({});
     const readArchive = async (bytes: Uint8Array, signal?: AbortSignal) => {
         signal?.throwIfAborted();
         let files: Map<string, Uint8Array>;
@@ -97,22 +91,6 @@ export function createBrowserPlugins(): PluginAdapter {
     return {
         list: records,
         config,
-        index: async () => fetchPluginIndex(fetchResource, (await config()).registry),
-        configure: (value) => write(async () => { await collection.setItem("config", pluginRegistrySchema.parse(value)); }),
-        install: async (request: PluginInstall, signal) => {
-            try {
-                const previous = (await records()).find((item) => item.package.name === request.name);
-                const registry = previous?.registry || (await config()).registry;
-                const { bytes } = await fetchPluginTarball(fetchResource, registry, request, signal);
-                const { record, files, source } = await archiveRecord(bytes, registry, signal, request.name);
-                return await commit(record, files, source, signal);
-            } catch (error) {
-                if (signal?.aborted) throw error;
-                if (error instanceof PluginError && error.code === "PLUGIN_PACKAGE_INVALID") throw new PluginError("PLUGIN_INVALID");
-                console.error("[plugins] npm installation failed", error);
-                throw error instanceof PluginError ? error : new PluginError("PLUGIN_INSTALL_FAILED", { cause: error });
-            }
-        },
         inspectPackage: async (bytes: Uint8Array): Promise<PluginPackageInfo> => {
             if (bytes.byteLength > PLUGIN_PACKAGE_MAX_BYTES) throw new PluginError("PLUGIN_PACKAGE_TOO_LARGE");
             const { pkg } = await readArchive(bytes);

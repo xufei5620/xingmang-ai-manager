@@ -152,8 +152,8 @@ export function ModelPicker({ id, config, value, onChange, capability, className
                                 choose(visibleOptions[activeIndex]);
                             }
                         }}
-                        aria-label="搜索模型或渠道"
-                        placeholder="搜索模型或渠道"
+                        aria-label="搜索模型"
+                        placeholder="搜索模型"
                         className="h-8 border-0 bg-transparent px-2 shadow-none focus-visible:ring-0 dark:bg-transparent"
                     />
                 </div>
@@ -197,8 +197,8 @@ export function ModelPicker({ id, config, value, onChange, capability, className
 
 function emptyModelLabel(config: AiConfig, capability?: ModelCapability) {
     const label = capability ? modelCapabilityLabels[capability] : "";
-    if (capability && config.models.length) return `请先在渠道里为${label}指定模型`;
-    return config.models.length ? `暂无匹配的${label}模型` : "请先到配置里添加渠道和模型";
+    if (capability && config.models.length) return `当前暂无可用的${label}模型`;
+    return config.models.length ? `暂无匹配的${label}模型` : "当前暂无可用模型";
 }
 
 function modelProviderLabel(config: AiConfig, model: string) {

@@ -3,24 +3,17 @@ import { mkdir, readFile, readdir, realpath, rename, rm, stat, writeFile } from 
 import path from "node:path";
 import { gunzipSync } from "node:zlib";
 import { unpackTar } from "modern-tar";
-import npa from "npm-package-arg";
-import { createPluginPackage, fetchPluginIndex, fetchPluginTarball, pluginArchiveFiles, pluginIdFromName, pluginMetaSchema, readPluginArchive, readPluginClientFiles, DEFAULT_PLUGIN_REGISTRY, PLUGIN_PACKAGE_MAX_BYTES, PluginError, pluginRegistrySchema, type InstalledPlugin, type PluginAdapter, type PluginInstall, type PluginPackageInfo, type PluginRegistryConfig } from "@infinite-canvas/shared/plugins";
+import { createPluginPackage, pluginArchiveFiles, pluginIdFromName, pluginMetaSchema, readPluginArchive, readPluginClientFiles, PLUGIN_PACKAGE_MAX_BYTES, PluginError, type InstalledPlugin, type PluginAdapter, type PluginPackageInfo } from "@infinite-canvas/shared/plugins";
 import type { FsStorage } from "../storage/fs-storage.js";
 import { readDiskJson } from "../storage/records.js";
 import { logger } from "../utils/logger.js";
 
 type Install = { registry: string; uploaded?: boolean; installedAt: string };
-type ManagerState = { config: PluginRegistryConfig; installs: Record<string, Install>; enabled: Record<string, boolean> };
+type ManagerState = { installs: Record<string, Install>; enabled: Record<string, boolean> };
 
 function isPluginFolder(name: string) {
     try { return pluginIdFromName(name) === name; }
     catch { return false; }
-}
-
-async function fetchResource(url: string, signal?: AbortSignal) {
-    const response = await fetch(url, { signal });
-    if (!response.ok) throw new PluginError("PLUGIN_DOWNLOAD_FAILED");
-    return response;
 }
 
 function unpackFiles(bytes: Uint8Array) {
@@ -43,7 +36,7 @@ export class PluginManager implements PluginAdapter {
 
     private async state(): Promise<ManagerState> {
         const saved = (await this.storage.read<ManagerState>("privateConfig", "plugin-manager"))?.value;
-        return { config: saved?.config ?? { registry: DEFAULT_PLUGIN_REGISTRY }, installs: saved?.installs ?? {}, enabled: saved?.enabled ?? {} };
+        return { installs: saved?.installs ?? {}, enabled: saved?.enabled ?? {} };
     }
 
     private mutate(change: (state: ManagerState) => ManagerState) {
@@ -103,14 +96,7 @@ export class PluginManager implements PluginAdapter {
         return records.filter((record) => record !== null).map((record) => this.skipThirdPartyPlugins && !this.recoveryAllowed.has(record.package.infiniteCanvas.id) ? { ...record, startupSkipped: true } : record);
     }
 
-    async index() { return fetchPluginIndex(fetchResource, (await this.state()).config.registry, this.controller.signal); }
-
-    async config() { return { ...(await this.state()).config, skipThirdPartyPlugins: this.skipThirdPartyPlugins }; }
-
-    configure(config: PluginRegistryConfig) {
-        const parsed = pluginRegistrySchema.parse(config);
-        return this.mutate((state) => ({ ...state, config: parsed }));
-    }
+    async config() { return { skipThirdPartyPlugins: this.skipThirdPartyPlugins }; }
 
     async inspectPackage(bytes: Uint8Array): Promise<PluginPackageInfo> {
         const pkg = readPluginArchive(await unpackFiles(bytes));
@@ -145,23 +131,6 @@ export class PluginManager implements PluginAdapter {
             await rm(staging, { recursive: true, force: true });
             if (signal.aborted) throw signal.reason;
             logger.error("插件安装失败", { error });
-            throw error instanceof PluginError ? error : new PluginError("PLUGIN_INSTALL_FAILED", { cause: error });
-        }
-    }
-
-    async install(request: PluginInstall, signal?: AbortSignal) {
-        const spec = npa.resolve(request.name, request.version);
-        if (!spec.registry || spec.name !== request.name || !["version", "range", "tag"].includes(spec.type)) throw new PluginError("PLUGIN_INVALID");
-        const cancellation = signal ? AbortSignal.any([this.controller.signal, signal]) : this.controller.signal;
-        const state = await this.state();
-        const registry = state.installs[pluginIdFromName(request.name)]?.registry || state.config.registry;
-        try {
-            const { bytes } = await fetchPluginTarball(fetchResource, registry, request, cancellation);
-            const files = await unpackFiles(bytes);
-            if (readPluginArchive(files).name !== request.name) throw new PluginError("PLUGIN_INVALID");
-            return await this.installFiles(files, registry, false, cancellation);
-        } catch (error) {
-            if (cancellation.aborted) throw cancellation.reason;
             throw error instanceof PluginError ? error : new PluginError("PLUGIN_INSTALL_FAILED", { cause: error });
         }
     }

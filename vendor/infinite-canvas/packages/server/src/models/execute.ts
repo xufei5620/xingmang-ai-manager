@@ -2,10 +2,8 @@ import { randomUUID } from "node:crypto";
 import { Readable } from "node:stream";
 import { executeModel as runModel, type SavedCallScripts } from "@infinite-canvas/model-runtime/execute";
 import type { ScriptHost } from "@infinite-canvas/model-runtime/script";
-import { uploadPublicMedia } from "@infinite-canvas/model-runtime/object-storage";
 import { modelConnectionFingerprint } from "@infinite-canvas/shared/channels";
 import { ModelExecutionError, type LocalModelRequest, type ModelAsset, type ModelSource } from "@infinite-canvas/shared/model-http";
-import type { WorkspaceConfig } from "@infinite-canvas/shared/workspace-config";
 import type { ModelCallUpstream } from "@infinite-canvas/shared/model-calls";
 import type { FsStorage } from "../storage/fs-storage.js";
 import { findChannelGroup } from "./channels.js";
@@ -22,7 +20,6 @@ export async function executeModel(storage: FsStorage, request: LocalModelReques
     const capability = request.action === "video-query" ? "video" : request.action;
     if (model.capability !== capability || request.action !== "video-query" && model.scriptId !== request.call.scriptId) throw new ModelExecutionError("MODEL_CONFIG_MISSING");
     const config = { ...request.call, baseUrl: channel.baseUrl, apiKey: group.apiKey, agentSettings: model.agentSettings };
-    const workspace = await storage.read<WorkspaceConfig>("privateConfig", "workspace");
     const savedScripts = await storage.read<{ state: SavedCallScripts }>("scripts", "state");
     const toBlob = async (source: string | Blob) => {
         signal.throwIfAborted();
@@ -51,9 +48,8 @@ export async function executeModel(storage: FsStorage, request: LocalModelReques
     };
     const host: ScriptHost = {
         mapUrl: (url) => url, toBlob, toDataUrl,
-        toPublicUrl: async (source) => {
-            if (!workspace?.value) throw new ModelExecutionError("SCRIPT_STORAGE_REQUIRED");
-            return uploadPublicMedia(source, workspace.value.objectStorage, toBlob, (url) => url, signal);
+        toPublicUrl: async () => {
+            throw new ModelExecutionError("SCRIPT_STORAGE_REQUIRED");
         },
     };
     const saveMedia = async (sources: (string | Blob)[], collection: ModelAsset["collection"], prefix: string): Promise<ModelAsset[]> => {

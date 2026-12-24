@@ -240,6 +240,8 @@ export interface DiagnosticsDependencies {
    * Windows 上有「「文档」文件夹是否可写入」这一项。
    */
   documentsDirectory?: string | null
+  /** 只用于读取 PowerShell 配置，不启用「文档」试写。未提供时沿用 documentsDirectory。 */
+  shellDocumentsDirectory?: string | null
   /** 测试用：模拟「文档」能写、不让写、写不进。 */
   inspectDocuments?: (documentsDirectory: string | null, context: StarterWorkspaceLocationContext) => DocumentsWritability
   /**

@@ -108,23 +108,42 @@ test('the uninstaller only removes the entries recorded at install time', () => 
   assert.match(customInstall, /Call xingmangRecordInstalledEntries/)
 
   const remove = bodyOf(contents, 'Function un.xingmangRemoveInstalledFiles', 'FunctionEnd')
-  assert.match(remove, /ReadRegDWORD \$R4 SHELL_CONTEXT "\$\{XINGMANG_INSTALLED_ENTRIES_KEY\}" "Count"/)
+  // 只消费预检封存的条目，不在删除过程中再信任注册表。
+  assert.doesNotMatch(remove, /ReadReg/)
+  assert.match(remove, /\$\{DoWhile\} \$xingmangVerifiedEntries != ""\s+!insertmacro xingmangTakePackageName \$xingmangVerifiedEntries \$R6[\s\S]*?Push "\\\$R6"\s+Call un\.xingmangMoveAside/)
+  assert.match(remove, /RMDir \/r "\$INSTDIR\\\$R6"/)
+  assert.match(remove, /Delete "\$INSTDIR\\\$R6"/)
   // 收尾只用不带 /r 的 RMDir：目录里还剩着不是我们装的东西就留着。
   assert.match(remove, /^\s*RMDir "\$INSTDIR"$/m)
 })
 
-test('the whole install directory is only wiped on the no-manifest fallback path', () => {
-  const remove = bodyOf(readCustomInclude(), 'Function un.xingmangRemoveInstalledFiles', 'FunctionEnd')
-  const wipes = remove.split('\n').filter((line) => /^\s*RMDir \/r \$INSTDIR\s*$/.test(line))
-  // 老安装程序没留清单，只能沿用旧做法——但有且只有那一处，且必须在读不到
-  // 清单的分支里，后面紧跟着 Return。
-  assert.equal(wipes.length, 1, 'expected exactly one legacy whole-directory delete')
-  const fallback = remove.slice(
-    remove.indexOf('ReadRegDWORD'),
-    remove.indexOf('RMDir /r $INSTDIR') + 'RMDir /r $INSTDIR'.length,
-  )
-  assert.match(fallback, /\$\{If\} \$\{Errors\}/)
-  assert.match(remove.slice(remove.indexOf('RMDir /r $INSTDIR')), /^\s*Return$/m)
+test('missing, zero, incomplete and unrecognized manifests stop before cleanup without wiping the install directory', () => {
+  const contents = readCustomInclude()
+  const uninstall = bodyOf(contents, '!macro customUnInstall\n', '!macroend')
+  assert.match(uninstall, /!insertmacro xingmangRequireInstalledEntries SHELL_CONTEXT\s+\$\{IfNot\} \$\{isUpdated\}/)
+  const check = bodyOf(contents, '!macro xingmangRequireInstalledEntries ', '!macroend')
+  assert.match(check, /ReadRegDWORD \$R0 \$\{ROOT\} "\$\{XINGMANG_INSTALLED_ENTRIES_KEY\}" "Format"\s+\$\{If\} \$\{Errors\}\s+\$\{OrIf\} \$R0 != \$\{XINGMANG_INSTALLED_ENTRIES_FORMAT\}\s+!insertmacro xingmangRejectUnsafeManifest/)
+  assert.match(check, /ReadRegDWORD \$R4 \$\{ROOT\} "\$\{XINGMANG_INSTALLED_ENTRIES_KEY\}" "Count"\s+\$\{If\} \$\{Errors\}\s+\$\{OrIf\} \$R4 < 1\s+!insertmacro xingmangRejectUnsafeManifest/)
+  assert.match(check, /\$\{DoWhile\} \$R5 < \$R4\s+ClearErrors\s+ReadRegStr \$R6 \$\{ROOT\} "\$\{XINGMANG_INSTALLED_ENTRIES_KEY\}" "\$R5"\s+\$\{If\} \$\{Errors\}\s+\$\{OrIf\} \$R6 == ""\s+!insertmacro xingmangRejectUnsafeManifest/)
+  assert.match(check, /ReadRegStr \$R6 [^\n]*"\$R4"\s+\$\{IfNot\} \$\{Errors\}\s+!insertmacro xingmangRejectUnsafeManifest/)
+  assert.doesNotMatch(check, /^\s*(?:Delete|RMDir|Rename|WriteReg|Exec)/m)
+  const reject = bodyOf(contents, '!macro xingmangRejectUnsafeManifest', '!macroend')
+  assert.match(reject, /MessageBox [^\n]*清单[^\n]*\/SD IDOK\s+SetErrorLevel 2\s+Quit/)
+  assert.doesNotMatch(contents, /^\s*RMDir \/r "?\\?\$INSTDIR"?\s*$/im)
+  assert.doesNotMatch(contents, /Push ""\s+Call un\.atomicRMDir/)
+})
+
+test('neither installer nor uninstaller allows the template to remove the whole user profile', () => {
+  const contents = readCustomInclude()
+  for (const header of ['!macro customInit', '!macro customUnInit']) {
+    assert.match(bodyOf(contents, header, '!macroend'), /!insertmacro xingmangProtectAppData/)
+  }
+  const protect = bodyOf(contents, '!macro xingmangProtectAppData', '!macroend')
+  // Both the uninstaller's GetOptions and the installer's StdUtils flag
+  // must be covered, including arguments quoted by the invoking process.
+  assert.match(protect, /\$\{IfNot\} \$\{Errors\}\s+\$\{OrIf\} \$\{isDeleteAppData\}[^]*?SetErrorLevel 2\s+Quit/)
+  assert.match(protect, /!ifdef DELETE_APP_DATA_ON_UNINSTALL\s+!error /)
+  assert.match(protect, /\$\{GetOptions\} \$R0 "--delete-app-data" \$R1\s+\$\{IfNot\} \$\{Errors\}[\s\S]*?SetErrorLevel 2\s+Quit/)
 })
 
 // 11-18 复核 D05：清单以前是安装目录里看到的全部，客户自己放进去的文件也被记成软件文件，
@@ -141,7 +160,7 @@ test('the manifest records only what the package itself carries', () => {
   const isOurs = bodyOf(contents, 'Function xingmangIsPackageEntry', 'FunctionEnd')
   // 安装包带的：整个名字两头带竖线去找，ffmpeg.dll.bak 这类只多几个字的对不上。
   assert.match(isOurs, /\$\{StrContains\} \$R1 "\|\$R0\|" "\$\{XINGMANG_PACKAGE_ENTRIES\}"/)
-  // 模板解压完写进去的卸载程序也是我们的；清单因此至少有一项，卸载时不会走「没有清单就整个删」。
+  // 模板解压完写进去的卸载程序也必须在清单中。
   assert.match(isOurs, /\$\{OrIf\} \$R0 == "\$\{UNINSTALL_FILENAME\}"/)
   assert.match(isOurs, /!ifdef UNINSTALLER_ICON\n\s*\$\{ElseIf\} \$R0 == "uninstallerIcon\.ico"/)
   // 除此之外一律不是：没有别的「是」。
@@ -162,31 +181,75 @@ test('a manifest written from now on says it records only the package', () => {
   assert.match(install.slice(install.indexOf('${If} $R5 == "ok"'), count), /"Format"/)
 })
 
-test('an older manifest loses whatever is not the package before the old uninstaller runs', () => {
+test('upgrade preflights both old uninstallers but allows a fresh machine with no installation', () => {
   const contents = readCustomInclude()
   const init = bodyOf(contents, '!macro customInit', '!macroend')
-  // .onInit 里、模板执行旧卸载程序之前，排在去掉已经不在的项之后。
-  assert.match(init, /^\s*Call xingmangForgetMissingInstalledEntries\n\s*Call xingmangForgetForeignInstalledEntries$/m)
+  assert.match(init, /!insertmacro xingmangCheckPreviousInstall SHELL_CONTEXT\s+\$\{If\} \$installMode == "all"\s+!insertmacro xingmangCheckPreviousInstall HKCU/)
+  const check = bodyOf(contents, '!macro xingmangCheckPreviousInstall ', '!macroend')
+  assert.match(check, /ReadRegStr \$R0 \$\{ROOT\} "\$\{UNINSTALL_REGISTRY_KEY\}" UninstallString/)
+  assert.match(check, /ReadRegStr \$R0 \$\{ROOT\} "\$\{UNINSTALL_REGISTRY_KEY_2\}" UninstallString/)
+  assert.match(check, /ReadRegStr \$R1 \$\{ROOT\} "\$\{INSTALL_REGISTRY_KEY\}" InstallLocation/)
+  assert.match(check, /\$\{If\} \$R0 != ""\s+\$\{OrIf\} \$R1 != ""[\s\S]*?!insertmacro xingmangRequireInstalledEntries \$\{ROOT\}/)
+  assert.doesNotMatch(contents, /xingmangForget(?:Foreign|Missing)InstalledEntries/)
+})
 
-  const forget = bodyOf(contents, 'Function xingmangForgetForeignInstalledEntries', 'FunctionEnd')
-  // 这一版起写的清单（Format 够新）照单全收，旧版本带过、这一版不带的软件文件以后照常清掉。
-  assert.match(forget, /ReadRegDWORD \$R0 SHELL_CONTEXT "\$\{XINGMANG_INSTALLED_ENTRIES_KEY\}" "Format"\n\s*\$\{If\} \$\{Errors\}\n\s*\$\{OrIf\} \$R0 < \$\{XINGMANG_INSTALLED_ENTRIES_FORMAT\}\n/)
-  assert.match(forget, /ReadRegDWORD \$R1 SHELL_CONTEXT "\$\{XINGMANG_INSTALLED_ENTRIES_KEY\}" "Count"/)
-  assert.match(forget, /Push \$R3\n\s*Call xingmangIsPackageEntry\n\s*Pop \$R3\n\s*\$\{If\} \$R3 != "1"\n\s*DeleteRegValue SHELL_CONTEXT "\$\{XINGMANG_INSTALLED_ENTRIES_KEY\}" "\$R2"/)
-  // 只删记录，不碰文件；Count 不动，卸载程序读到空项本来就跳过。
-  for (const forbidden of [/\bDelete\b(?!RegValue)/, /\bRMDir\b/, /\bRename\b/, /\bExec/, /WriteReg/, /DeleteRegKey/]) {
-    assert.doesNotMatch(forget, forbidden)
+test('upgrade matches the old version and its manifest in the same registry view', () => {
+  const contents = readCustomInclude()
+  const previous = bodyOf(contents, '!macro xingmangCheckPreviousInstall ', '!macroend')
+  for (const key of ['UNINSTALL_REGISTRY_KEY', 'UNINSTALL_REGISTRY_KEY_2']) {
+    const section = ' $' + '{ROOT} "$' + '{' + key + '}" '
+    const from = previous.indexOf('ReadRegStr $R0' + section + 'UninstallString')
+    const version = previous.indexOf('ReadRegStr $R9' + section + 'DisplayVersion')
+    assert.ok(from >= 0 && version > from && version < previous.indexOf('!insertmacro xingmangRequireInstalledEntries'))
   }
-  // $R0～$R3 原样还给 .onInit。
-  assert.match(forget, /^Function xingmangForgetForeignInstalledEntries\n\s*Push \$R0\n\s*Push \$R1\n\s*Push \$R2\n\s*Push \$R3\n/)
-  assert.match(forget, /Pop \$R3\n\s*Pop \$R2\n\s*Pop \$R1\n\s*Pop \$R0\n\s*$/)
+  const check = bodyOf(contents, '!macro xingmangRequireInstalledEntries ', '!macroend')
+  assert.ok(check.indexOf('!ifndef BUILD_UNINSTALLER') < check.indexOf('!insertmacro xingmangPreviousPackage'))
+  assert.ok(check.includes('!insertmacro xingmangPreviousPackage'))
+  assert.match(check, /\$\{If\} \$R8 == "legacy"\s+ClearErrors\s+ReadRegStr [^\n]+"Format"\s+\$\{IfNot\} \$\{Errors\}\s+!insertmacro xingmangRejectUnsafeManifest/)
+  assert.match(check, /\$\{If\} \$R8 == "legacy"\s+IntOp \$R5 \$R4 \+ 1\s+EnumRegValue [^\n]+\$R5\s+\$\{If\} \$R6 != ""\s+!insertmacro xingmangRejectUnsafeManifest/)
+})
 
-  // 都在安装程序那一半：卸载程序里没人调用，-WX 下打包当场失败；名单也只给安装程序编进去。
-  const header = bodyOf(contents, '!macro customHeader', '!macroend')
-  const installerHalf = header.slice(header.indexOf('!ifndef BUILD_UNINSTALLER'), header.indexOf('!ifdef BUILD_UNINSTALLER'))
-  for (const name of ['xingmangIsPackageEntry', 'xingmangForgetForeignInstalledEntries', 'xingmangRecordInstalledEntries']) {
-    assert.ok(installerHalf.includes(`Function ${name}\n`), name)
+test('legacy manifests use the exact historical package list even after Electron drops a library', () => {
+  const contents = readCustomInclude()
+  const previous = bodyOf(contents, '!macro xingmangPreviousPackage', '!macroend')
+  const branches = previous.split(/\$\{(?:If|ElseIf)\} /).slice(1)
+  const names = new Set()
+  for (const group of branches) {
+    const versions = [...group.matchAll(/\$R9 == "([^"]+)"/g)].map(m => m[1])
+    assert.ok(versions.length)
+    for (const version of versions) {
+      const patch = Number(version.split('.')[2])
+      names.add(version)
+      assert.equal(group.includes('StrCpy $R8 "legacy"'), patch <= 24)
+      assert.ok(group.includes('XINGMANG_HISTORY_' + (patch < 23 ? '43' : '45')))
+    }
   }
+  assert.deepEqual([...names], Array.from({ length: 9 }, (_, n) => '0.2.' + (19 + n)))
+  const list = major => contents.match(new RegExp('!define XINGMANG_HISTORY_' + major + ' "([^"]+)"'))[1].split('|').filter(Boolean)
+  assert.deepEqual(list(43).filter(name => !list(45).includes(name)).sort(), ['dxil.dll', 'libEGL.dll', 'libGLESv2.dll'])
+  assert.deepEqual(list(45).filter(name => !list(43).includes(name)), ['electron_wer.dll'])
+  for (const major of [43, 45]) {
+    const files = list(major)
+    assert.ok(files.includes('resources') && files.includes('locales'))
+    assert.ok(files.every(name => /^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/.test(name)))
+    assert.equal(files.length, new Set(files.map(name => name.toLowerCase())).size)
+  }
+})
+
+test('manifest entries must exactly match distinct package names before destructive operations', () => {
+  const check = bodyOf(readCustomInclude(), '!macro xingmangRequireInstalledEntries ', '!macroend')
+  assert.match(check, /StrCpy \$R3 "\$\{XINGMANG_PACKAGE_ENTRIES\}\$\{UNINSTALL_FILENAME\}\|"/)
+  assert.match(check, /!ifdef UNINSTALLER_ICON\s+StrCpy \$R3 "\$R3uninstallerIcon\.ico\|"/)
+  // 各检查一次：先解析独立名称，去掉匹配的候选项，然后保留包内原名供删除时使用。
+  const take = bodyOf(readCustomInclude(), '!macro xingmangTakePackageName ', '!macroend')
+  assert.match(take, /StrCpy \$R7 \$\{SOURCE\} 1\s+StrCpy \$\{SOURCE\} \$\{SOURCE\} "" 1/)
+  assert.match(take, /\$\{If\} \$R7 == ""\s+!insertmacro xingmangRejectUnsafeManifest/)
+  assert.match(take, /\$\{ElseIf\} \$R7 == "\|"\s+\$\{If\} \$\{RESULT\} == ""\s+!insertmacro xingmangRejectUnsafeManifest/)
+  assert.match(check, /!insertmacro xingmangTakePackageName \$R3 \$R2\s+\$\{If\} \$R2 == \$R6\s+StrCpy \$R3 "\$R1\$R3"\s+\$\{ExitDo\}/)
+  assert.match(check, /StrCpy \$R1 "\$R1\$R2\|"/)
+  assert.match(check, /StrCpy \$xingmangVerifiedEntries "\$xingmangVerifiedEntries\$R2\|"/)
+  assert.match(check, /\$\{If\} \$R8 != 7\s+!insertmacro xingmangRejectUnsafeManifest/)
+  assert.doesNotMatch(check, /FindFirst|FindNext/)
 })
 
 test('the installed entries registry key hangs off the install registry key', () => {
@@ -314,27 +377,17 @@ test('the lock is compiled into the per-machine installer only, never into the u
 
 // 升级时模板先跑旧版本的卸载程序，它挪不开某一项就以 2 放弃，模板只弹一句英文就退出
 // （客户截图：「Failed to uninstall old application files. Please try running the installer again.: 2」）。
-test('entries the manifest names but the install no longer has are dropped before the old uninstaller runs', () => {
+test('a missing file never turns a complete manifest into one with a hole', () => {
   const contents = readCustomInclude()
-  const init = bodyOf(contents, '!macro customInit', '!macroend')
-  // .onInit 里、模板执行旧卸载程序之前；系统版本不够时已经 Quit，轮不到这里。
-  assert.match(init, /^\s*Call xingmangForgetMissingInstalledEntries$/m)
-  assert.ok(init.indexOf('xingmangForgetMissingInstalledEntries') > init.lastIndexOf('Quit'))
-
-  const forget = bodyOf(contents, 'Function xingmangForgetMissingInstalledEntries', 'FunctionEnd')
-  // 看的是旧卸载程序将要拿到的那个目录。
-  assert.match(forget, /ReadRegStr \$R0 SHELL_CONTEXT "\$\{INSTALL_REGISTRY_KEY\}" InstallLocation/)
-  assert.match(forget, /ReadRegDWORD \$R1 SHELL_CONTEXT "\$\{XINGMANG_INSTALLED_ENTRIES_KEY\}" "Count"/)
-  assert.match(forget, /\$\{AndIfNot\} \$\{FileExists\} "\$R0\\\$R3"\n\s*DeleteRegValue SHELL_CONTEXT "\$\{XINGMANG_INSTALLED_ENTRIES_KEY\}" "\$R2"/)
-  // 只删记录，不碰文件；Count 不动，卸载程序读到空项本来就跳过。
-  for (const forbidden of [/\bDelete\b(?!RegValue)/, /\bRMDir\b/, /\bRename\b/, /\bExec/, /WriteReg/, /DeleteRegKey/]) {
-    assert.doesNotMatch(forget, forbidden)
-  }
-  const remove = bodyOf(contents, 'Function un.xingmangRemoveInstalledFiles', 'FunctionEnd')
-  assert.match(remove, /\$\{If\} \$\{Errors\}\n\s*\$\{OrIf\} \$R6 == ""\n\s*Goto xingmangRemoveNext/)
-  // $R0～$R3 原样还给 .onInit。
-  assert.match(forget, /^Function xingmangForgetMissingInstalledEntries\n\s*Push \$R0\n\s*Push \$R1\n\s*Push \$R2\n\s*Push \$R3\n/)
-  assert.match(forget, /Pop \$R3\n\s*Pop \$R2\n\s*Pop \$R1\n\s*Pop \$R0\n\s*$/)
+  assert.doesNotMatch(contents, /DeleteRegValue [^\n]*XINGMANG_INSTALLED_ENTRIES_KEY/)
+  const check = bodyOf(contents, '!macro xingmangRequireInstalledEntries ', '!macroend')
+  const where = check.indexOf('!insertmacro xingmangCheckLegacyFile ${ROOT}')
+  assert.ok(where > check.indexOf('${If} $R2 == $R6') && where < check.indexOf('IntOp $R5 $R5 + 1'))
+  const legacy = bodyOf(contents, '!macro xingmangCheckLegacyFile ', '!macroend')
+  assert.deepEqual([...legacy.matchAll(/\$R9 == "([^"]+)"/g)].map(match => match[1]),
+    ['0.2.19', '0.2.20', '0.2.21', '0.2.22'])
+  assert.ok(legacy.includes('${IfNot} ${FileExists} "$R0\\$R2"'))
+  assert.match(legacy, /安装文件不完整[^\n]*\/SD IDOK\s+SetErrorLevel 2\s+Quit/)
 })
 
 test('the uninstaller counts an entry that is already gone as moved aside', () => {
@@ -393,6 +446,6 @@ test('the upgrade helpers live in the installer half only', () => {
   const installerHalf = header.slice(header.indexOf('!ifndef BUILD_UNINSTALLER'), header.indexOf('!ifdef BUILD_UNINSTALLER'))
   // 模板只在安装程序里带 installUtil.nsh（uninstallOldVersion、handleUninstallResult 在那里）；
   // 放进卸载程序那一半就是没人调用的函数，-WX 下打包当场失败。
-  assert.ok(installerHalf.includes('Function xingmangForgetMissingInstalledEntries'))
+  assert.ok(installerHalf.includes('Function xingmangRecordInstalledEntries'))
   assert.ok(installerHalf.includes('Function xingmangHandleOldUninstallResult'))
 })
