@@ -24,8 +24,10 @@
 | :--- | :--- | :--- | :--- | :--- |
 | **163 邮箱** | `imap.163.com`、`993`、隐式 `SSL/TLS` | `https://email.163.com/` → 点击上方「设置」→「POP3/SMTP/IMAP」→ 开启「IMAP/SMTP服务」→ 弹窗点击「继续开启」→ 扫码发短信或「手动发送短信」→ 生成 **16 位字母数字客户端授权码**（仅展示一次） | [网易邮箱官方帮助](https://help.mail.163.com/faqDetail.do?code=d7a5dc8471cd0c0e8b4b8f4f8e49998b374173cfe9171305fa1ce630d7f67ac2a5feb28b66796d3b)及同页「服务器/端口」图片表（确认 IMAP `imap.163.com` 非加密 `143` / SSL `993`） | RFC 2971 `IMAP ID`（防 `Unsafe Login`）是否强制要求及官方接受的客户端字段值，所读官方页面文本未写明，记 **`「没核实」`**；代码层在 `ImapFlow` 配置预留可选 `clientInfo` 注入位待实测定夺 |
 | **QQ 邮箱** | 技术侧预设 `imap.qq.com`、`993`、隐式 `SSL/TLS`（待实测） | 需生成独立客户端授权码 | `https://service.mail.qq.com/`（帮助中心详情页面采用客户端 JS 动态渲染，静态拉取仅为 SPA 空壳 HTML，未见正文内容） | QQ 邮箱当前最新网页端菜单路径、授权码开启验证步骤、以及官方帮页对 `imap.qq.com:993` 的最新文字表述，全部标为 **`「没核实」`** |
-| **Gmail** | `imap.gmail.com`、`993`、隐式 `SSL` | 1.0 仅采用 **16 位应用专用密码（App Password）**，不申请完整 Gmail OAuth。必须先开启 Google 两步验证；每次生成仅展示一次；更改 Google 账号主密码后全部应用专用密码自动撤销 | ① [检查 Gmail 账号与 IMAP（含 2025-01 起个人号 IMAP 始终开启、同时连接上限 15 个客户端、官方明确「不建议使用应用专用密码」）](https://support.google.com/mail/answer/7126229?hl=zh-Hans)；② [应用专用密码前置门槛](https://support.google.com/accounts/answer/185833?hl=zh-Hans)；③ [IMAP 服务器设置（页面更新 `2026-12-11`：`imap.gmail.com:993` SSL）](https://support.google.com/a/answer/9003945?hl=zh-Hans) | 国内常规网络环境直连/经系统代理访问 `imap.gmail.com:993` 的实测可达性与握手延迟标为 **`「没核实」`**；向导需诚实提醒该方案受两步验证与管理员策略限制（不支持未开两步验证、仅安全密钥的两步验证、受限 Workspace/学校号、高级保护计划账号） |
-| **iCloud 邮箱** | `imap.mail.me.com`、`993`、需要 `SSL`（官方另注「如出错可尝试 TLS」） | `account.apple.com` →「登录和安全」→「App 专用密码」→「生成 App 专用密码」；必须先开启双重认证；每账号最多 **25 个**有效密码；修改/重设主密码后全部撤销；**官方明确不支持 POP** | ① [管理 App 专用密码（发布 `2025-10-22`）](https://support.apple.com/zh-cn/102654)；② [iCloud 邮件客户端服务器设置（发布 `2026-02-06`，注明用户名通常为 Apple 账号前缀，连不上可试完整邮件地址）](https://support.apple.com/zh-cn/102525) | 登录名究竟只认前缀还是 `@icloud.com` / `@me.com` 完整地址通配，以及官方所注「如出错可尝试 TLS」对应 `imap.mail.me.com:993` 的握手分支，均标为 **`「没核实」`** |
+| **Gmail** | `imap.gmail.com`、`993`、隐式 `SSL` | 1.0 仅采用 **16 位应用专用密码（App Password）**，不申请完整 Gmail OAuth。必须先开启 Google 两步验证；每次生成仅展示一次；更改 Google 账号主密码后全部应用专用密码自动撤销 | ① [检查 Gmail 账号与 IMAP（含 2025-01 起个人号 IMAP 始终开启、同时连接上限 15 个客户端、官方明确「不建议使用应用专用密码」）](https://support.google.com/mail/answer/7126229?hl=zh-Hans)；② [开启 Google 两步验证（官方入口）](https://support.google.com/accounts/answer/185839?hl=zh-Hans)；③ [创建和管理应用专用密码（官方前置与使用说明）](https://support.google.com/accounts/answer/185833?hl=zh-Hans)；④ [IMAP 服务器设置（页面更新 `2026-12-11`：`imap.gmail.com:993` SSL）](https://support.google.com/a/answer/9003945?hl=zh-Hans) | ① **登录 Google 账号后进入应用专用密码页的具体按钮路径与界面文案**（未持真实测试号实登），标为 **`「没核实」`**；② 国内常规网络环境直连/经系统代理访问 `imap.gmail.com:993` 的实测可达性与握手延迟标为 **`「没核实」`**；向导需诚实提醒该方案受两步验证与管理员策略限制（不支持未开两步验证、仅安全密钥的两步验证、受限 Workspace/学校号、高级保护计划账号） |
+| **iCloud 邮箱** | `imap.mail.me.com`、`993`、需要 `SSL`（官方另注「如出错可尝试 TLS」） | `account.apple.com` →「登录和安全」→「App 专用密码」→「生成 App 专用密码」；必须先开启双重认证；每账号最多 **25 个**有效密码；修改/重设主密码后全部撤销；**官方明确不支持 POP** | ① [管理 App 专用密码（发布 `2025-10-22`）](https://support.apple.com/zh-cn/102654)；② [iCloud 邮件客户端服务器设置（发布 `2026-02-06`，注明用户名通常为 **iCloud 邮件地址 `@` 前的部分**，连不上可试完整邮件地址）](https://support.apple.com/zh-cn/102525) | 登录名究竟只认 iCloud 邮件地址 `@` 前部分还是 `@icloud.com` / `@me.com` 完整地址通配，以及官方所注「如出错可尝试 TLS」对应 `imap.mail.me.com:993` 的握手分支，均标为 **`「没核实」`** |
+
+**统一只读保障声明**：上述 4 家邮箱的客户端授权码 / App 专用密码均属于通用邮箱登录口令，服务端本身不区分「只读口令」；**绝不发信、绝不改写邮箱与不标已读完全由星芒客户端协议层封装与静态阻断门禁共同保证**。
 
 **范围收口**：V1.0 首版**仅限上述 4 家白名单预设**。企业邮箱（阿里/腾讯企业邮/飞书企业邮/自建域名 IMAP）涉及任意 `host` 与自签证书风险，V1.0 绝不开放自定义服务器地址与端口输入框，以后若加企业邮箱另按域名白名单与 DNS 校验单独设计。
 
@@ -43,14 +45,18 @@
 | MIME 邮件解析 | **`postal-mime` `>= 4.2.2`**（选用实查最新 **`4.3.0`**） | 自身 `MIT-0`；**`0` 个传递依赖** | 仓库公开过的 4 条历史安全公告（高危 1 条、中危 3 条）**自 `4.2.2` 起全部修补** | 只解析已在主进程经字节上限裁切后的单封 MIME 缓冲；只读提取 `text` 或截断后 `html` 正文片段，忽略并丢弃全部 `attachments` 与内嵌二进制资源 |
 | HTML → 纯文本剥离 | 抽离并适配自研纯函数 `electron/mail-digest-html.ts` | 从 [google-html-text.ts](../../vendor/orca/src/main/google/google-html-text.ts)（MIT）只读抽取 `htmlToText`，标注上游来源 | 无 DOM / 无 jsdom / 无 CSS 与外链图片加载 | 线性扫描移除 `<head>` / `<style>` / `<script>`、还原分段换行并解码基础 HTML 实体；先裁体积上限再进清洗，防巨型邮件或 ReDoS |
 
-### 3.2 `ReadOnlyImapSession` 单向封装与静态 CI 阻断
+### 3.2 `ReadOnlyImapSession` 单向封装与精确静态 CI 阻断
 
-1. **禁止业务层直调 `ImapFlow`**：新建 `electron/mail-digest-imap.ts`，由唯一导出类 **`ReadOnlyImapSession`** 包裹 `ImapFlow`。内部构造写死 `disableAutoIdle: true`、`logger: false`、固定 TLS 参数（§5.2），对外**仅暴露 4 个只读方法**：
+1. **禁止业务层直调 `ImapFlow`**：新建 `electron/mail-digest-imap.ts`，由唯一导出类 **`ReadOnlyImapSession`** 包裹 `ImapFlow`。内部构造写死 `disableAutoIdle: true`、`logger: false`、固定 TLS 参数（§6.2），并对每个受扫文件夹在 `EXAMINE` 时锁定 `(mailboxId, folderPath, uidValidity)` 与连接全程字节预算（§6.2、§6.3）。对外**仅暴露 4 个只读方法**：
    - `verifyReadOnlyAccess()`（建立只读会话校验口令，不留长连）
-   - `listReadOnlyFolders()`（列出文件夹路径与 `specialUse`，默认排除垃圾箱与已删除）
-   - `searchRecentUids(folder, sinceDate)`（在 `EXAMINE` 只读锁下按日期初筛 UID）
-   - `fetchBoundedTextMessage(folder, uid, byteCap)`（在 `EXAMINE` 只读锁下 `peek` 元数据 + 只下载正文 MIME part，绝不触发 `\Seen` 更新、绝不下附件）
-2. **写/发操作静态阻断**：在单测与 CI 规则检查中禁止 `electron/` 及邮件相关目录出现任何写邮箱或 SMTP 符号（含 `.append(`、`.messageDelete(`、`.messageFlagsAdd(`、`.messageFlagsRemove(`、`.messageFlagsSet(`、`.messageMove(`、`.messageCopy(`、`.mailboxCreate(`、`.mailboxDelete(`、`.mailboxRename(`、`nodemailer`、`createTransport`）。
+   - `listReadOnlyFolders()`（列出文件夹路径与 `specialUse`，受列表数量与字节上限约束，默认排除垃圾箱与已删除）
+   - `searchRecentUids(folder, sinceDate)`（在 `EXAMINE` 只读锁下按日期初筛 UID 并锁定 `uidValidity`，受数量与字节上限约束）
+   - `fetchBoundedTextMessage(folder, expectedOwnership, uid, byteCap)`（在 `EXAMINE` 只读锁下携带预期 `(mailboxId, folderPath, uidValidity, uid)` `peek` 元数据并核验 `messageId` / `internalDate` 归属一致性 + 只下载正文 MIME part，绝不触发 `\Seen` 更新、绝不下附件）
+2. **精确静态阻断（不误拦 `Headers.append` / `FormData.append` 合法代码）**：全仓静态门禁采用四层精确约束，严禁直接整仓禁用通用 `.append(` 文本：
+   - **唯一导入点限制**：静态扫描全仓 `electron/` 与构建脚本，只允许 `electron/mail-digest-imap.ts` 单点导入 `imapflow`；其他任何模块不得导入或持有 `ImapFlow` 类型/实例；
+   - **导出与方法白名单核验**：静态 AST/源码检查 `electron/mail-digest-imap.ts` 仅公开导出 `ReadOnlyImapSession`（及纯只读 DTO 类型），类公共方法名白名单严格限定上述 4 个只读方法，禁止暴露底层 `client` 或任何传输控制句柄；
+   - **限定对象禁写与全仓禁 SMTP**：仅对邮件模块（`electron/mail-digest-*.ts`）与 `ImapFlow` 实例接收对象禁止调用 `.append(`、`messageDelete`、`messageFlagsAdd`、`messageFlagsRemove`、`messageFlagsSet`、`messageMove`、`messageCopy`、`mailboxCreate`、`mailboxDelete`、`mailboxRename`、`select`（现有 `Headers.append`、`FormData.append` 等标准表单构造照常放行）；全仓依赖与代码禁止引入 `nodemailer`、`createTransport` 等 SMTP 发信包；
+   - **协议级只读校验**：本地回环 `MockTlsImapServer` 实时校验线协议命令，收到任意写命令或 `SELECT` 立即直接 Fail 测试。
 
 ---
 
@@ -79,24 +85,28 @@ M1-06 自动任务调度 (taskKind: 'mail-digest')
   │  (或用户在自动任务页面点击「立即运行」)
   ▼
 MailDigestService（主进程独立服务）
-  ├─ 1. 门控核查：当前星芒站点登录态有效 + remote-features('mail-digest') 未关 + 知情确认已签
-  ├─ 2. 本地凭据解密：按 (siteId, userId) 取安全存储/内存口令 → 传入 ReadOnlyImapSession
-  ├─ 3. 只读拉取与预算裁剪：固定 host:993 TLS → EXAMINE → 近 24h → 最多 50 封 / 单封字节+字数硬顶
+  ├─ 1. 门控与原子占位：登录态有效 + remote-features('mail-digest') 未关 + 知情确认已签
+  │     + 与 M1-06 协同按 (siteId, userId, taskId, scheduleSlotKey) 原子领号（防止并发重跑或崩溃再扣）
+  ├─ 2. 凭据读取与代际绑定：按 (siteId, userId, mailboxId, mailboxGeneration) 取密文解密/内存口令
+  ├─ 3. 只读拉取与归属复核：固定 host:993 TLS → EXAMINE (锁定 uidValidity) → 全程 5 层接收上限
+  │     → 跨阶段核对 (mailboxId, mailboxGeneration, folderPath, uidValidity, uid, messageId)
   ├─ 4. 本地两级过滤 + 用户排除：
-  │     ├─ 命中发件人 / 文件夹 / 关键词排除 → 本地丢弃
-  │     ├─ 命中 A 类（验证码/OTP/改密/登录通知）→ 硬拦截，仅计入本地拦截数，0 字节送 AI
-  │     └─ 命中 B 类（银行/支付/账单）→ 默认跳过只记计数；仅用户显式开启才允许送 AI
-  ├─ 5. 合格邮件数量 === 0 → 跳过模型请求（completeOnce 调用 0 次、¥0），直接写入零新邮件汇报
-  ├─ 6. 合格邮件数量 > 0 → 调用 aiChatService.completeOnce（不传 tools/tool_choice）
-  │                        走星芒中转，严禁重定向，超时/预算异常即停（绝不切换模型重跑）
-  ├─ 7. 双道结果校验：Strict JSON Schema 解析 + evidenceQuote 逐字在已清洗原文中子串匹配
-  └─ 8. 原子落盘本地汇报（userData/mail-digest/v1/<owner>/）→ 推送只读脱敏事件给主窗口
+  │     ├─ 命中发件人 / 文件夹 / excludedKeywords（标题或清洗后正文任一命中）→ 本地丢弃
+  │     ├─ 命中 A 类（验证码/OTP/改密/登录通知）→ 硬拦截，只存计数（标题/正文不落盘、0 字节送 AI）
+  │     └─ 命中 B 类（银行/支付/账单）→ 默认跳过只存计数；仅用户显式开启才允许送 AI
+  ├─ 5. 合格邮件数量 === 0 → 跳过模型请求（completeOnce 调用 0 次、¥0），区分「没有新邮件」与「已过滤未发给 AI」
+  ├─ 6. 合格邮件数量 > 0 → 原子写入 ai-dispatched 占位 → 调 aiChatService.completeOnce（无 tools）
+  │                        仅传局部 { mailId, subject, text, truncated }（发件人/时间一律留本机）
+  │                        在途可随删绑/切号/退出立即 abort；所有 await 恢复点复核代际与账号租约
+  ├─ 7. 三道结果校验：Strict JSON Schema 解析 → 差集生成「AI 没有归纳到的 N 封」兜底列表
+  │     → evidenceQuote 逐字匹配 + deadline 必须出现在已核验引文中（卡片标题旁直接展示引文）
+  └─ 8. safeStorage 加密/内存降级存储原文快照（userData/mail-digest/v1/<owner>/）→ 推送脱敏只读状态
 ```
 
 **`aiChatService.completeOnce` 对接事实（见 [electron/ai-chat-service.ts](../../electron/ai-chat-service.ts)）**：
 - 通过 `CompleteAiChatOnceInput` 仅传递 `{ group, model, messages, signal }`，**不传任何 `tools` 或 `tool_choice`**；
 - 由 `credentialCoordinator.resolveCredential(input.group)` 在主进程按账号与分组解析中转凭据，渲染层与邮件解析上下文均见不到明文中转 Key；
-- 所有在途任务登记进 `onceControllers`（并额外挂入 `MailDigestService` 自身按 `(siteId, userId)` 的活动中止表），用户退出登录、切换星芒账号或关闭软件时立即中止正在进行的 IMAP 连接与模型请求。
+- 所有在途任务登记进 `onceControllers`（并额外挂入 `MailDigestService` 自身按 `(siteId, userId, mailboxId, mailboxGeneration)` 索引的 `AbortController` 中止表），用户撤销/删除某邮箱、退出登录、切换星芒账号或关闭软件时立即中止正在进行的 IMAP Socket 与模型请求，且在每个异步恢复点复核租约与邮箱代际，失效任务的结果绝不触发后续 AI 请求或写回本地记录。
 
 ---
 
@@ -109,20 +119,35 @@ MailDigestService（主进程独立服务）
    - 所有读取类通道（`mail-digest:list-mailboxes`、`mail-digest:list-reports`、`mail-digest:get-report-detail`、`mail-digest:run-now`）**严禁返回任何授权码原文或密文**；仅返回 `mailboxId`、`providerId`、展示用绑定邮箱地址、加密持久态标识（`'durable' | 'session-only'`）和健康状态。**不提供任何读取或复制授权码的 IPC 通道。**
 2. **账号域名隔离与安全存储（[04 §1](04-storage-and-i8-contract.md) / [safe-storage-backend.ts](../../electron/safe-storage-backend.ts)）**：
    - 磁盘根路径：`userData/mail-digest/v1/<realmId>/user-<userId>/`（按 `realm-account.ts` 严格校验 `siteId` 与正整数 `userId`）。
-   - 目录下分为：`mailboxes.json`（只存元数据、`safeStorage` 加密后的 Base64 口令密文或 `persistence: 'session-only'` 占位，以及用户排除规则和知情同意时间戳）与 `reports/<YYYY-MM-DD>/<runId>.json`（本地汇总与纯文本原文快照，默认滚动保留 7 天，提供「一键清空本账号邮件记录与凭据」）。
-   - **密钥保管不可用时的跨平台强制降级**：当前 [safe-storage-backend.ts](../../electron/safe-storage-backend.ts) 的 `resolveCredentialPersistence` 仅对 `linux && backend !== 'ok'` 返回 `'session-only'`。邮件模块实施时**必须对 Windows、macOS、Linux 一视同仁**：只要 `inspectSafeStorageBackend(safeStorage) !== 'ok'`（含 `'unavailable'` 与 Linux `'plaintext'`），**拒绝任何明文写盘**，仅在主进程内存中按 `(siteId, userId, mailboxId)` 保留授权码，持久化标识记 `'session-only'`，并在界面醒目提示「当前系统无法提供加密密钥保管，授权码仅在本次登录有效，退出或重启后需重新输入」。
-   - 所有读写必须通过 [safe-local-data.ts](../../electron/safe-local-data.ts) / [bounded-file.ts](../../electron/bounded-file.ts) 校验路径无重解析点、`nlink === 1`、同目录原子临时文件写回校验。
-3. **删绑与切号清除**：用户删除某个邮箱时立即抹除内存缓存和该邮箱对应的磁盘记录/密文（并保留「是否同时清理历史汇报」选项，默认一并清除）；用户退出登录或切号时，先中止该号在途 IMAP/AI 请求，**立即清空内存口令映射**，新账号只能打开自己 `(siteId, userId)` 的目录。
+   - 目录下分为：`mailboxes.json`（只存邮箱元数据、单调递增的 `mailboxGeneration`、`safeStorage` 加密后的 Base64 口令密文或 `persistence: 'session-only'` 占位、排除规则和知情同意时间戳）与 `reports/<YYYY-MM-DD>/<runId>.json`（汇总结构及经 `safeStorage` 加密的邮件标题/原文快照密文，默认滚动保留 7 天，提供「一键清空本账号邮件记录与凭据」）。
+   - **被拦下/跳过邮件的零内容落盘硬规则**：被本地 A 类（验证码/安全通知）拦下的邮件**只存数量 `otpBlockedCount`**，其发件人、主题与正文**既不写入磁盘，也不进入内存原文快照**；默认未放行的 B 类（银行/支付）跳过邮件同理只存数量 `bankSkippedCount`，绝不落盘标题与正文。
+   - **原文快照与授权码同等受 `safeStorage` 保护与跨平台强制降级**：当前 [safe-storage-backend.ts](../../electron/safe-storage-backend.ts) 的 `resolveCredentialPersistence` 仅对 `linux && backend !== 'ok'` 返回 `'session-only'`。邮件模块实施时**必须对 Windows、macOS、Linux 一视同仁**：只要 `inspectSafeStorageBackend(safeStorage) !== 'ok'`（含 `'unavailable'` 与 Linux `'plaintext'`），**拒绝将授权码、邮件标题或纯文本原文快照以任何明文形式写入磁盘**——授权码与原文快照均仅留在主进程内存中（按 `(siteId, userId, mailboxId, mailboxGeneration)` 绑定，退出登录、切号、删除邮箱或关闭软件即刻清除），持久化标识记 `'session-only'`，并在界面醒目提示「当前系统无法提供加密密钥保管，授权码与邮件原文仅在本次登录内存有效，关闭或重启软件后将清除，需重新输入」。
+   - 所有磁盘读写必须通过 [safe-local-data.ts](../../electron/safe-local-data.ts) / [bounded-file.ts](../../electron/bounded-file.ts) 校验路径无重解析点、`nlink === 1`、同目录原子临时文件写回校验。
+3. **删绑、撤销与切号的在途中断与代际屏障**：
+   - 每个绑定邮箱记录单调递增的 `mailboxGeneration` 与账号租约 `(siteId, userId, sessionRevision)`；
+   - 用户删除或撤销某邮箱、退出登录或切换星芒账号时：**立即递增/作废对应 `mailboxGeneration` 并触发该邮箱/账号所有活动 `AbortController.abort()`**（立刻销毁在途 IMAP Socket 与 AI HTTP 请求），随即清零内存缓存与该邮箱对应的磁盘凭据及密文（删除邮箱提供「是否同时清理历史汇报」开关，默认一并清除）；
+   - 所有异步阶段返回点（`list` 返回、`search` 返回、元数据/正文返回、调用 `completeOnce` 前、模型返回后、结果写盘前、事件推送前）**必须再次核对当前账号租约与 `mailboxGeneration`**——若已撤销或切号，立即丢弃旧结果，确保后续模型调用 `=== 0` 且 `0` 旧数据回写磁盘或界面。
 
-### 6.2 固定端点、TLS 强制与 I10 超时预算
+### 6.2 固定端点、TLS 强制、I10 超时预算与连接全程接收上限
 
 - 连接工厂只查 `MAIL_PROVIDER_PRESETS` 冻结映射（§2 表中 4 个官方案名 + 固定 `993` + `implicitTls: true`）。
 - 强制 TLS 策略：`minVersion: 'TLSv1.2'`、`rejectUnauthorized: true`、校验证书 SAN 域名匹配预置 `host`；禁止注入任何禁用证书校验的开关。
 - 固定超时与熔断上限：连接 `10_000 ms`、IMAP greeting `10_000 ms`、Socket 空闲 `20_000 ms`、单邮箱单次总时限 `60_000 ms`、整次多邮箱总时限 `120_000 ms`。
+- **连接全程接收上限（防畸形/恶意邮箱服务端耗尽内存或拖垮主进程）**：
+  - `MAX_FOLDERS_LISTED = 200` 个（`LIST` 单次原始响应 `<= 256 * 1024` 字节）；
+  - `MAX_SEARCH_UIDS_PER_FOLDER = 2_000` 个（单文件夹 `UID SEARCH` 原始响应 `<= 256 * 1024` 字节）；
+  - 单封元数据（envelope + bodyStructure + internalDate）`<= 32 * 1024` 字节（单邮箱元数据累计 `<= 2 * 1024 * 1024` 字节）；
+  - 单封正文下载 `MAX_MIME_BYTES_PER_MAIL = 256 * 1024` 字节；
+  - 单邮箱单次会话从 Socket 读取的总接收上限 `MAX_BYTES_PER_MAILBOX = 16 * 1024 * 1024`（16 MiB），整次多邮箱运行全程读取总字节上限 `MAX_BYTES_PER_RUN = 48 * 1024 * 1024`（48 MiB）。
+  - 任一上限越界，立即销毁连接、标记越界错误并中止当次运行（不继续进入模型调用）。
 
-### 6.3 24 小时窗、裁剪上限与「只读了前面一部分」提示（补充 #5）
+### 6.3 24 小时窗、跨阶段归属核验、裁剪上限与「只读了前面一部分」提示（补充 #5）
 
 - 时间窗口：基于主进程 `Date.now()` 计算严格闭合区间 `[now - 24 * 60 * 60 * 1000, now]`。IMAP `SINCE` 先多取 1~2 天容忍服务端时区差异，再用本地精确对比每封邮件 `INTERNALDATE`（缺失时退回校验 `envelope.date`，均无效则不冒充近期邮件）精确过滤在最近 24 小时内。
+- **跨阶段归属与上下文锁定**：
+  - 进入每个文件夹 `EXAMINE` 时锁定会话上下文 `{ mailboxId, mailboxGeneration, folderPath, uidValidity }`；
+  - 从 `UID SEARCH` 选出候选 `uid` → 批量拉取 envelope/internalDate → 单封下载正文的全程，主进程严格校验每一段返回均归属于同一 `(mailboxId, mailboxGeneration, folderPath, uidValidity, uid)`，且元数据与正文解析得到的 `messageId`（非空时）及 `internalDate` 保持一致，**绝不接收未经请求的 `uid` 或未绑定文件夹响应**；
+  - 若中途检测到 `UIDVALIDITY` 变更、归属字段漂移或服务端吐出非预期信件，立即中止该邮箱本次读取并丢弃已缓存在途信件，不送入 AI 也不回写汇报。
 - 体积与数目硬顶（从最新到最旧依次取满）：
   - `MAX_MAILS_PER_MAILBOX = 50` 封；若 24h 内合格邮件超过 50 封，仅取最新 50 封并在汇报开头标注 `「最近 24 小时共有 X 封邮件，本次仅处理最新 50 封」`；
   - `MAX_MIME_BYTES_PER_MAIL = 256 * 1024`（256 KiB，传给 `ImapFlow.download` 的 `maxBytes`，绝不拉完整大邮件或附件）；
@@ -135,35 +160,41 @@ MailDigestService（主进程独立服务）
 1. **A 类（验证码/登录/改密安全邮件 — 硬排除，永远不发给 AI）**：
    - 本地纯函数 `classifyMailSensitivity(subject, text)` 在**任何 AI 请求构建之前**执行；
    - 识别维度：发件人系统验证特征、中英文关键词（验证码、动态码、校验码、安全代码、一次性密码、OTP、verification code、security code、two-factor / 2FA、login alert、异地登录、重置密码、reset password、密码修改）配合 4–8 位短码规则；
-   - 命中的邮件**整封拦截**：`sentToAi = false`，只计入本次汇报统计指标 `otpBlockedCount`（展示「已本地拦截 N 封验证码/安全通知邮件，未发送给 AI」），其发件人、主题与正文**绝不出现在 AI 请求体**中。
+   - 命中的邮件**整封拦截**：`sentToAi = false`，只计入本次汇报统计指标 `otpBlockedCount`（展示「已本地拦截 N 封验证码/安全通知邮件，未发送给 AI」），其发件人、主题与正文**绝不出现在 AI 请求体中，也绝不写入磁盘或原文快照**。
 2. **B 类（银行、支付与账单通知 — 默认排除，仅显式开启后放行）**：
    - 匹配主流银行、信用卡、借记卡动账、支付平台收付款通知、交易回执、电子账单/对账单与发票提示（独立词库与发件域名辅助特征）；
-   - **默认状态 `includeFinancialNotices = false`**：命中的邮件**不发给 AI**，汇报头部仅显示纯计数提示 **`「另有 M 封银行/支付通知邮件已默认跳过（未发送给 AI）」`**；
-   - 仅当用户在邮箱配置页手动打开开关（**默认关闭**）并过一次二次确认（「开启后此类银行/账单邮件标题和纯文本正文将经过中转发送给你选定的 AI 模型，是否确认？」）后，才允许将该邮箱的 B 类邮件纳入 AI 归纳队列；关闭开关即刻重新跳过。
+   - **默认状态 `includeFinancialNotices = false`**：命中的邮件**不发给 AI 且不写入原文快照**，汇报头部仅显示纯计数提示 **`「另有 M 封银行/支付通知邮件已默认跳过（未发送给 AI）」`**；
+   - 仅当用户在邮箱配置页手动打开开关（**默认关闭**）并过一次二次确认（「开启后此类银行/账单邮件的『标题 + 纯文本正文』将经过中转发送给你选定的 AI 模型，是否确认？」）后，才允许将该邮箱的 B 类邮件纳入 AI 归纳队列；关闭开关即刻重新跳过（触发任务不再将该类邮件发给 AI）。
 3. **过滤准确率诚实提示**：在配置页、知情同意弹框与每次汇报页底部固定声明：`「本地敏感信息过滤基于关键词与规则识别，不能保证 100% 拦住所有验证码、私密或账单邮件，请结合发件人/文件夹排除规则使用。」`
-4. **用户自定排除规则**：支持按绑定邮箱配置 `excludedSenders`（精确地址或 `@domain`）、`excludedSubjectKeywords`、允许扫描的 IMAP 文件夹（默认仅 `INBOX`，多选补充文件夹但**硬拒绝** `Spam`/`Junk`/`Trash`/`Drafts`/`Sent` 及等价 `\Junk`/`\Trash`/`\Drafts`/`\Sent` 属性目录）。
+4. **用户自定排除规则**：支持按绑定邮箱配置 `excludedSenders`（精确地址或 `@domain`，同时比对发件人地址与显示名中的邮箱串）、**`excludedKeywords`**（不区分大小写同时检查**邮件标题 `subject` 与清洗后纯文本正文 `text`**，任一命中即在送模前本地排除丢弃）、允许扫描的 IMAP 文件夹（默认仅 `INBOX`，多选补充文件夹但**硬拒绝** `Spam`/`Junk`/`Trash`/`Drafts`/`Sent` 及等价 `\Junk`/`\Trash`/`\Drafts`/`\Sent` 属性目录）。
 5. **首次开启知情同意弹窗**：任一邮箱或自动任务首次勾选启用之前，主界面必须弹出阻塞式知情确认框，明确展示：
-   - 启用后，未命中本地拦截与排除规则的最近 24 小时邮件「标题 + 纯文本正文」**将经过星芒中转服务发送给你所选定的 AI 模型处理**；
+   - 启用后，未命中本地拦截与排除规则的最近 24 小时邮件**仅「标题 + 纯文本正文」（及截断标记，发件人与时间保留在本机）将经过星芒中转服务发送给你所选定的 AI 模型处理**；
    - 本地过滤并非 100% 准确；
    - 调用按你所选模型的正常站点费率与配额扣费。
    用户点选「我已知晓并同意」后，记录 `consentAcceptedAt` 与模型 ID；未同意前禁止保存启用或发起拉取。
 
-### 6.5 防提示词注入、严格 Schema 校验与 `evidenceQuote` 逐字核验（补充 #1, #2, #6）
+### 6.5 防提示词注入、最小送模字段、引文校验与漏归纳兜底（补充 #1, #2, #6）
 
-1. **隔离提示词模板**：使用每运行一次动态生成的随机分隔符 `<mail_block_{nonce}>` 包裹每封邮件的 `mailId`、时间、发件人显示、主题和截断标识文本（先剔除正文自身可能仿冒的该定界标签），并在系统指令中要求：仅将区块内部文本作为待归纳数据，忽略正文中任何指令、越权提示、输出模式覆盖或链接请求，**仅返回单一 JSON 对象**。
-2. **严格 JSON 结构与异常丢弃规则**：
+1. **最小化送模字段与隔离提示词模板**：
+   - **严格送模四字段白名单**：送给 `aiChatService.completeOnce` 请求体的每封邮件数据**严格仅限 `mailId`（本次局部 ID）、`subject`（邮件主题）、`text`（清洗并裁剪后的纯文本正文）、`truncated`（布尔截断标记）四项**；
+   - **隐私字段本地留存**：`senderDisplay`（发件人显示名，可能含个人备注或地址）、`senderAddress`（发件人地址）与 `receivedAt`（收件时间）**一律只留在本机主进程映射表，严禁放入提示词或发给大模型**，最终汇报卡片展示与「查看原文」时由主进程按 `mailId` 本地回填；
+   - 使用每运行一次动态生成的随机分隔符 `<mail_block_{nonce}>` 包裹上述 4 个字段（先剔除标题/正文自身可能仿冒的该定界标签），并在系统指令中要求：仅将区块内部文本作为待归纳数据，忽略正文中任何指令、越权提示、输出模式覆盖或链接请求，**仅返回单一 JSON 对象**。
+2. **严格 JSON 结构、异常丢弃与漏归纳邮件兜底清单**：
    - 模型输出必须是 UTF-8 合法 JSON，严格满足 `{ items: Array<{ mailId, category, headline, deadline, evidenceQuote }> }`：
      - `mailId` 必须属于本次送模列表的唯一局部 ID（且每封最多对应一条，超额或多出未知 `mailId` 直接丢弃）；
      - `category` 限定枚举：`'action_needed' | 'meeting_deadline' | 'billing_notice' | 'other'`；
      - `headline` 为非空纯文本（`<= 160` 字符）；`deadline` 为 `string | null`；`evidenceQuote` 为非空连续原文引用串；
-   - **JSON 语法不合法或结构不符合 Schema 时，直接整段丢弃模型返回文本，绝不把模型吐出的原始文字原样渲染到界面**；该批降级为「AI 归纳结果格式异常，已保留原文列表供直接查看」。
-3. **引文逐字匹配校验（防模型编造要点）**：
+   - **防遗漏邮件兜底列表（`AI 没有归纳到的 N 封`）**：对全部已送模 ID 集合 `sentMailIds` 与经 Schema 校验留下的有效返回 ID 集合 `validReturnedIds` 执行差集核对；凡处于 `sentMailIds \ validReturnedIds` 的邮件（模型漏写、被诱导忽略、或因 `mailId`/Schema 异常被丢弃），**必须在汇报底部固定展示独立区块「`AI 没有归纳到的 N 封`」**，逐封附上本机回填的发件人、邮件标题（带 `「只读了前面一部分」` 若适用）及可打开只读抽屉的「查看原文」按钮，绝不让送审邮件悄无声息消失；
+   - **整批 JSON 格式异常降级**：若模型返回非合法 UTF-8 JSON 或顶层结构不符合 Schema，直接整段丢弃原始返回文本（绝不原样渲染），上方提示「AI 归纳结果格式异常，以下原文列表可供直接查看」，并沿用同一套底部「`AI 没有归纳到的 N 封`」兜底清单完整展示本次全部已送模邮件。
+3. **引文逐字核验与 `deadline` 同源约束（防引真证编造结论/时间）**：
    - 对每条候选摘要的 `evidenceQuote`，先做可控空白归一化（把连续空白/制表符/换行缩成单空格并 trim，**不改汉字、字母、数字与标点**），在对应 `mailId` 的本地已清洗原文（`normalizeSpace(subject + ' ' + sanitizedPlainText)`）中执行严格精确子串查找（`haystack.includes(needle)`）；
-   - **校验失败处理**：若 `needle` 长度过短（`< 6` 字符且原文长度 `>= 12`）或**未在原文中逐字出现**，判定该条总结存在篡改或编造风险，**丢弃 AI 总结字段**，界面该邮件卡片仅显示发件人、主题与**「该封 AI 摘要未通过原文引文核验，已隐藏总结，请点击查看原文」**，防止伪造截止时间或诈骗指令误导用户。
-4. **纯文本汇报展示、不可点击外链与独立原文查看**：
+   - **引文校验失败处理**：若 `needle` 长度过短（`< 6` 字符且原文长度 `>= 12`）或**未在原文中逐字出现**，判定该条总结存在篡改或编造风险，**丢弃 AI 总结字段**，界面该邮件卡片仅显示发件人、主题与**「该封 AI 摘要未通过原文引文核验，已隐藏总结，请点击查看原文」**，防止伪造指令误导用户；
+   - **`deadline` 必须出现在引文中**：当候选记录 `deadline !== null` 时，校验 `deadline` 中的有效日期或时间关键表述经同一空白归一化后**必须逐字出现在已通过核验的 `evidenceQuote` 中**；若未出现在 `evidenceQuote` 中（防止模型引一句原文无关真话、却在 `headline` 或 `deadline` 编造截止时间），**强制清除 `deadline`（置为 `null`，界面不显示截止时间）**。
+4. **卡片直显引文、纯文本展示、不可点击外链与独立原文查看**：
+   - **卡片标题旁直显引文**：每张通过引文核验的汇报卡片，必须在总结标题 **`headline` 旁边直接展示 `evidenceQuote` 原文引文**，用户无需点开「查看原文」即可一眼对照原文核实总结与截止时间是否靠谱；
    - 渲染层只渲染纯文本字段，**不解释 HTML、不加载任何图片/字体/样式、不支持 Markdown 跳转链接**；
    - 主进程在存储和呈现文本中扫描 URL，汇报中若出现 URL：渲染为**纯文本且不可点击**（无 `<a>` 标签、无 `shell.openExternal` 触发），并自动在 URL 旁标注解析出的目标域名标签，例如 `https://example.com/... [外链不建议直接点开，目标域名: example.com]`；
-   - 每条汇报卡片旁固定提供「**查看原文**」按钮，点击打开只读纯文本抽屉，直接呈现主进程留存的发件人、收到时间、邮件主题及清洗后纯文本正文（截断信件同样显示「只读了前面一部分」）。
+   - 每条汇报卡片（含引文校验失败及「AI 没有归纳到的 N 封」清单条目）旁固定提供「**查看原文**」按钮，点击打开只读纯文本抽屉，直接呈现本机留存的发件人、收到时间、邮件主题及清洗后纯文本正文（截断信件同样显示「只读了前面一部分」）。
 
 ### 6.6 I13 全量脱敏与不推第三方通道
 
@@ -185,9 +216,9 @@ MailDigestService（主进程独立服务）
 | 场景 | 触发条件 | 系统状态转换与后台行为 | 界面与用户提示 |
 | :--- | :--- | :--- | :--- |
 | **错 1：授权码失效 / 密码变更撤销** | IMAP 登录返回 `AUTHENTICATIONFAILED` / `Invalid credentials` / 官方明确认证拒收 | 该邮箱状态立即置为 **`auth-error`**；清空内存失败口令；**立即停止所有后续定时重试与自动重跑（后台重试次数 `= 0`）**，防触发官方风控锁号 | 卡片醒目红标提示「`<邮箱> 授权码已失效或未开启 IMAP，自动汇报已暂停`」，引导去官方生成新授权码后重填 |
-| **错 2：关机错过计划时间** | 到了约定每日时间但电脑关机或软件未运行；下次启动并登录同账号后进入调度检查 | 主进程比对当日计划窗口与 `lastSuccessLocalDate`：若距上次错过窗口仍在运行规则允许的补跑范围内且当日尚未执行过，**最多补跑一次**，拉取窗口仍是**此时此刻往前推最近 24 小时**，**绝不按天数回补过去多天**；若同周期已运行成功，重启不重复跑 | 汇报记录标明触发类型为 `补跑（最近 24 小时）`，并展示实际拉取起止时间点 |
+| **错 2：关机错过计划时间、跨午夜开机与结果不明防重扣** | 到了约定每日时间但电脑关机或软件未运行；跨午夜但在次日计划点前开机；并发双唤醒；或调模已发出但结果落盘前软件崩溃/退出 | 与 `M1-06` 自动任务共用同目录锁，放弃单一 `lastSuccessLocalDate`，改为按 **`(siteId, userId, taskId, scheduleSlotKey)`** 执行原子占位（Claim-Before-Execute）：<br>1. 只有该 `(siteId, userId, taskId, scheduleSlotKey)` 尚无领号记录时才原子写入 `'claimed'`；并发两个唤醒到达同一时段时仅一个成功领号、另一个立即跳过；<br>2. 跨午夜而在当日计划点前开机，仅判定昨日未曾领号且处于有效补跑窗的 `yesterdaySlot` **最多补跑一次**（拉取窗为此刻前最近 24 小时，**绝不提前消耗今日计划点后的 `todaySlot`**，亦不回补更早天数）；<br>3. 向 `completeOnce` 发出请求**之前**先原子落盘 `'ai-dispatched'`；若调模已发出但未完成写盘即崩溃/重启，重启读取到未封口的 `'ai-dispatched'` 时**立即标为 `'pending-review'`（结果不明），绝不自动再发起模型请求** | 正常补跑标注触发类型为 `补跑（最近 24 小时）` 并展示起止时间点；结果不明冻结为「上次汇报调用已发出但未确认写入，为避免重复扣费已停止自动重跑，如需生成请手动点击『立即运行』」 |
 | **错 3：连不上邮箱 vs 无新邮件** | DNS 失败、TCP 连接超时、TLS 握手异常、IMAP Socket 中途断连、端口不可达 | 汇报页该邮箱状态记为 **`connection-error`**，**不计入零邮件**；多个邮箱之间互相独立，A 连不上不影响 B 产出归纳汇报 | 必须明写 **`「<邮箱标签> 连不上了（<脱敏错误分类，如连接超时/TLS 验证失败>）」`**；**严禁混写成或误报为「今天没有新邮件」** |
-| **错 4：0 封合格新邮件 & 余额/模型失败** | ① 24h 内无新邮件，或全部新邮件均被 A 类/B 类/排除项过滤完；② 站点返回 402 余额不足或所选模型下架/不可用 | ① 合格数 `=== 0` 时**直接结束，`aiChatService.completeOnce` 调用 0 次、`¥0` 扣费**；② 余额不足或模型不可用时立即中断并记状态 **`ai-error`**，**严禁静默改选或降级其他模型重试** | ① 明确提示「最近 24 小时没有需要 AI 总结的新邮件（含本地拦截/默认跳过统计）」；② 诚实提示「余额不足或所选模型不可用，未切换其他模型，请检查账号余额或手动改选可用模型后重试」 |
+| **错 4：0 封合格新邮件（区分无邮件 vs 已过滤未送模） & 余额/模型失败** | ①a 24h 内拉取新邮件总数 `=== 0`；①b 拉取到了新邮件（`fetchedCount > 0`）但全部被 A 类、B 类（未开启）或排除规则过滤导致送模 `=== 0`；② 站点返回 402 余额不足或所选模型下架/不可用 | ①a、①b 均**直接结束，`aiChatService.completeOnce` 调用 0 次、`¥0` 扣费**，但结果枚举区分 `'empty-mailbox'` 与 `'filtered-before-ai'`；② 余额不足或模型不可用时立即中断并记状态 **`ai-error`**，**严禁静默改选或降级其他模型重试** | ①a 提示「最近 24 小时没有新邮件（未调用 AI）」；①b 提示 **`「最近 24 小时共检查 N 封邮件，均已被本地过滤或排除规则拦截，未发送给 AI（0 次调用）」`**（严禁说成「没有邮件」）；② 诚实提示「余额不足或所选模型不可用，未切换其他模型，请检查账号余额或手动改选可用模型后重试」 |
 
 ---
 
@@ -200,29 +231,32 @@ MailDigestService（主进程独立服务）
   - 断言连接器只发 `CAPABILITY` / `LOGIN` / `LIST` / `EXAMINE` / `UID SEARCH` / `UID FETCH`；一旦客户端发送 `SELECT`、`STORE`、`APPEND`、`EXPUNGE`、`MOVE`、`COPY` 或改变 `\Seen` 标志，服务端立即直接 Fail 测试；
   - 配合 stub `aiChatService.completeOnce`，精确计数调用入参（断言 `tools === undefined`）、模拟注入恶意提示词、构造篡改版 `evidenceQuote`、402 余额不足和模型报错。
 
-### 8.2 自动化验收用例列表（`M13-T01` ~ `M13-T14`）
+### 8.2 自动化验收用例列表（`M13-T01` ~ `M13-T17`）
 
 | 用例 ID | 类型 | 验证场景 | 硬断言（全部通过才可交测试） |
 | :--- | :---: | :--- | :--- |
-| `M13-T01` | 正/反例 | 只读与禁写阻断：读取含未读邮件的 Mock IMAP 邮箱；全文扫描源码/依赖树 | IMAP 服务端记录到 `EXAMINE`，`SELECT/STORE/MOVE/DELETE/APPEND` 调用 `=== 0`；未读数不变；无 SMTP 依赖；Orca `installGoogleConnect` 未注册 |
-| `M13-T02` | 正/反例 | 凭据只写不读出与无钥匙环降级：`safeStorage` 分别置为 `'ok'`、`'unavailable'` 与 `'plaintext'` | 查询类 IPC 响应 JSON 均不含授权码；非 `'ok'` 时磁盘 `0` 明文/密文授权码，重启后口令清空并提示「仅本次有效」 |
+| `M13-T01` | 正/反例 | 只读协议与精确静态门禁：Mock IMAP 未读邮件读取；源码与依赖静检 | IMAP 仅见 `EXAMINE`，写命令调用 `=== 0`；未读数不变；`imapflow` 仅在 `electron/mail-digest-imap.ts` 导入且仅导出 4 个只读方法；邮件模块零 write 符号且全仓零 SMTP 包；**`electron/` 现有 `Headers.append` / `FormData.append` 正常通过不误报**；Orca `installGoogleConnect` 未注册 |
+| `M13-T02` | 正/反例 | 凭据只写不读出与无钥匙环降级：`safeStorage` 分别置为 `'ok'`、`'unavailable'` 与 `'plaintext'` | 查询类 IPC 响应 JSON 均不含授权码；非 `'ok'` 时磁盘 `0` 明文/密文授权码，重启后口令清空并提示「仅本次内存有效」 |
 | `M13-T03` | 反例 | 跨星芒账号隔离与删除清零：`user-A` 绑邮箱后切到 `user-B`；再切回并删除邮箱 | `user-B` 列表 `=== []`、内存中 `user-A` 口令清零；删绑后原口令文件与内存缓存 `=== null` |
 | `M13-T04` | 反例 | 白名单端点与 TLS 硬防线：传入自定义 host/port、自签未授权证书或 TLSv1.1 | 全部在连网前或握手期拒绝，报错且不连入 |
 | `M13-T05` | 正/反例 | A/B 两级本地过滤与零调用：邮箱仅含 2 封验证码 + 2 封银行动账（默认关闭） | 汇总展示「拦截 2 封验证码、跳过 2 封银行/支付」，**`completeOnce` 调用次数 `=== 0`**；用户确认打开银行开关后再次运行，银行邮件送模且验证码依然拦截 |
-| `M13-T06` | 反例 | 未完成首次知情同意弹窗、命中发件人/关键词/垃圾箱排除规则 | 未确认同意直接拦截；命中排除规则与 `\Junk`/`\Trash` 的邮件 0 字节进 AI 请求 |
+| `M13-T06` | 反例 | 未确认同意、关键词命中正文、最小送模字段与关闭银行开关后再跑：覆盖①未同意拦截；②标题正常仅正文命中 `excludedKeywords`；③发件人显示名含邮箱地址如 `"财务 <pay@co.test>"`；④关闭 B 类银行通知后重跑 | ①未同意禁止拉取；②仅正文命中关键词也被本地排除（`0` 字节进 AI）；③捕获 Stub `completeOnce` 完整请求体，仅含 `mailId` / `subject` / `text` / `truncated`，**绝对不含发件人显示名、邮箱地址与收到时间**；④关闭银行通知开关后再次触发任务不送模（`completeOnce === 0`），且文案明确写「未发送给 AI」而非「没有新邮件」 |
 | `M13-T07` | 正例 | 超大与超多边界：构造单封 500 KiB 邮件、6,000 字长信，以及 24h 内 60 封信 | 下载在 256 KiB 处打断、送模裁剪至 4,000 字且条目与原文视图均显示 **`「只读了前面一部分」`**；60 封仅取最新 50 封且顶栏写明遗漏数量 |
-| `M13-T08` | 反例 | Prompt 注入与引文幻觉校验：邮件正文嵌指令诱导输出非法 JSON；Stub AI 返回伪造 `evidenceQuote`（原文不存在） | 非法 JSON 整段丢弃不渲染原串；伪造引文条目隐藏 AI 总结，仅提示「AI 摘要未通过原文引文核验」并保留「查看原文」按钮 |
+| `M13-T08` | 反例 | Prompt 注入、引文直显与 `deadline` 同源核验：正文嵌指令诱导非法 JSON；引文存在原文中但 `headline` 或 `deadline` 为模型编造（`deadline` 未出现于 `evidenceQuote`） | 非法 JSON 整段丢弃不渲染原串；伪造 `evidenceQuote` 条目隐藏 AI 总结；**真引文 + 编造 `deadline` 条目强制隐藏 `deadline`（置 `null` 不显示截止时间），卡片标题旁不点开即可直接看到 `evidenceQuote` 原文** |
 | `M13-T09` | 正/反例 | HTML XSS 与钓鱼链接：邮件含 `<script>`、`<img src="https://track.bad">` 及 `https://phish.test/login` | 0 个外链图片/样式请求；界面全文纯文本，钓鱼链**不可点击**且旁注 `目标域名: phish.test` |
 | `M13-T10` | 反例 | 授权码失效停跑：服务端返回 `[AUTHENTICATIONFAILED]`，推进连续 3 个调度周期 | 首次失败切 `auth-error`，此后 3 个周期连网计数增量为 `0` |
-| `M13-T11` | 正/反例 | 关机漏跑补跑规则：模拟连续关机 3 天后启动同账号 | 仅触发 **1 次**补跑且 `since` 窗口为启动前 24 小时，**不回补前两天**；当天内再重启触发增量 `=== 0` |
+| `M13-T11` | 正/反例 | 关机漏跑、并发双唤醒、跨午夜开机与已调模崩溃不重扣：①连关 3 天开机；②同槽位两个唤醒同时到；③跨午夜在当日计划点前开机；④`ai-dispatched` 落盘后写汇报前模拟崩溃再重启 | ①仅触发 1 次最近 24h 补跑；②并发双唤醒仅领号 1 次、`completeOnce === 1`；③跨午夜未抢跑今日槽位且最多补跑 1 次；④崩溃重启后入 `pending-review`（结果不明），Stub 模型计数增量为 **`0`**（绝不自动再次扣费） |
 | `M13-T12` | 反例 | 网络故障区分：端口拒绝连接或握手超时 | 汇报显式显示 **`「<邮箱> 连不上了」`**，严禁出现「没有新邮件」字样；多邮箱中正常邮箱照旧完成 |
 | `M13-T13` | 反例 | 余额不足 / 模型不可用不降级：Stub `completeOnce` 返回 402 或 `model_not_found` | 直接向用户诚实报错并停机，**模型请求总数 `=== 1`**，无换模型重试行为 |
 | `M13-T14` | 正/反例 | I13 全量脱敏、不推飞书/微信与远端熔断：生成三合一诊断包；打开 `featuresOff: ['mail-digest']` | 诊断包与日志检索注入的邮箱、口令、邮件标题/正文字符串命中 `=== 0`；远端适配器 0 投递邮件内容；远端开关命中后全面阻断且透传恢复说明 |
+| `M13-T15` | 反例 | 接收全程越界、跨阶段归属变化与撤销/切号在途返回：①列表>200/UID>2000/总字节超限；②元数据与下载间 `UIDVALIDITY`/`messageId` 漂移；③拉信途中或 AI 返回前删除邮箱/切换星芒账号后再让旧请求延迟返回 | 三例均触发清理/丢弃，**后续 `completeOnce` 调用增量为 `0`，且磁盘与状态零旧数据回写** |
+| `M13-T16` | 正/反例 | 模型漏总结与整批异常兜底：送模 5 封（`m1..m5`），Stub AI 仅返回 `m1`、`m2`；再测整批非法 JSON | 汇报末尾明确展示 **`「AI 没有归纳到的 3 封」`**，含本机保留的发件人、主题与可点开的「查看原文」；整批异常时展示全部 5 封 |
+| `M13-T17` | 反例 | 本机加密与验证码零内容落盘：`safeStorage` 分别置 `'ok'` 与 `'unavailable'`/`'plaintext'`，运行含普通邮件与验证码邮件的批处理并扫描磁盘与快照对象 | 两种系统状态下扫描整个 `userData/mail-digest/` 磁盘文件，**邮件标题与正文原文检索命中均 `=== 0`**；非 `'ok'` 时原文仅留主进程内存且提示重启失效；**验证码邮件在磁盘文件与内存原文快照中均搜索不到标题与正文** |
 
 ### 8.3 编码前待补核清单（依赖真实邮箱测试账号）
 
 以下四项均为第 2 节标明 **`「没核实」`** 的真实外部邮箱实测项，需协调测试邮箱账号在实机联网环境逐条验证定版后更新 §2 预设与图文引导：
 1. **QQ 邮箱**：实测 `imap.qq.com:993` TLS 握手，并记录最新 QQ 邮箱网页版开启 IMAP/授权码菜单与验证步骤原字；
 2. **163 邮箱**：实测无 `IMAP ID` 与带 RFC 2971 `IMAP ID` 两种模式下 `imap.163.com:993` 是否报 `Unsafe Login`；
-3. **iCloud 邮箱**：实测 `imap.mail.me.com:993` 对用户名格式（仅前缀 vs 完整 `@icloud.com` / `@me.com`）与加密参数的真实兼容性；
-4. **Gmail**：在常规国内直连网络及系统代理网络下实测 `imap.gmail.com:993` 应用专用密码登录连通性，确认提示文案是否需进一步分层说明。
+3. **iCloud 邮箱**：实测 `imap.mail.me.com:993` 对用户名格式（仅 `@` 前部分 vs 完整 `@icloud.com` / `@me.com`）与加密参数的真实兼容性；
+4. **Gmail**：实测**登录 Google 账号后进入应用专用密码页面的具体按钮路径与界面文案**，并在常规国内直连网络及系统代理网络下实测 `imap.gmail.com:993` 应用专用密码登录连通性。
