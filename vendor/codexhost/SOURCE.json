@@ -38,12 +38,16 @@
       "sha256": "e3a994d82e644b03a792a930f574002658412f62407f5fee083f2555c5f23118",
       "origin": "upstream-unmodified"
     },
+    "README.md": {
+      "sha256": "28c7230921ea3f6f82e4154dd228510bbcdb16af8779a9e172180505d4335bbe",
+      "origin": "xingmang-added"
+    },
     "package-lock.json": {
       "sha256": "9f60550deb10c887b15cfb8eb0d3651cff58822edfdf49066676c8006ff7a7ff",
       "origin": "upstream-modified"
     },
     "package.json": {
-      "sha256": "d991238e46fefaeb817c43b1766cd6f4242415992319530d25c279e8c388b6c6",
+      "sha256": "91845b83fa116244355d079f340a90d5ea7a97209ef9be5aa6fb1df1ef418550",
       "origin": "upstream-modified"
     },
     "packages/adapters/claude-code/package.json": {
@@ -207,7 +211,7 @@
       "origin": "upstream-unmodified"
     },
     "packages/adapters/deepseek-harness/src/index.ts": {
-      "sha256": "4691d343ced7d6e872a5e8cca6df54d9343c0851256ee24f5099778f2110cf4f",
+      "sha256": "3d8f3cc6d40669fa8c368224c307fd96b20050906f2c28f24c562c3ce7340148",
       "origin": "upstream-modified"
     },
     "packages/adapters/deepseek-harness/src/model-catalog.ts": {
@@ -307,7 +311,7 @@
       "origin": "upstream-unmodified"
     },
     "packages/adapters/deepseek-harness/src/xingmang-isolation.ts": {
-      "sha256": "f890c40522fa7a779feb7129874407b02b526aadc7dd10bb2492f7a3ad0084ee",
+      "sha256": "b38fd465ef23fc2b4f62d33c3708dce3204841292a4a7262624fbe461747490e",
       "origin": "xingmang-added"
     },
     "packages/adapters/deepseek-harness/tsconfig.json": {
@@ -479,39 +483,39 @@
       "origin": "upstream-unmodified"
     },
     "runtime/history-store.ts": {
-      "sha256": "84132a62586f0ae9f4fec98b98ecca6fa8170d839582ffe0757157a5f42ce312",
+      "sha256": "632122b2b8f43ca20f0b64691a7ffb7a597f8319c0ec803d05286db967c05574",
       "origin": "xingmang-added"
     },
     "runtime/protocol.ts": {
-      "sha256": "c687cb20bc40f650046baf781b97933705abb1d96b6e2e60445f518004e1b4f9",
+      "sha256": "6161e2c085b2add492c01fc1c25129c3d669bc7f4680ddcd4db49adcb2edbc02",
       "origin": "xingmang-added"
     },
     "runtime/worker.ts": {
-      "sha256": "2f58b04eddc56c94ed147a2733cee3aa620e26a7ab8688a460788a887439b487",
+      "sha256": "021bca3aa13b4051fd9d5b59d47318ade89500c1817bf7d80926eff1b0834ddc",
       "origin": "xingmang-added"
     },
     "test/fake-claude-cli.mjs": {
-      "sha256": "a4b2570037f96fae238d37509e494cf9a5020edf9fcddb4f29d4eef30a4e342e",
+      "sha256": "edbb9a686e689f14e6d420b671f3e2ae22764172ae20856068437c90149e3aab",
       "origin": "xingmang-added"
     },
     "test/fake-model-server.ts": {
-      "sha256": "d7d90a868eecff4eb7472da2ddeaf2a412695b7c71cd0bb879bb5bca7749954d",
+      "sha256": "719fbb4626a1698bbc458803ae2b9ff38762b08d1e41c0bbae6e28cae1b08178",
       "origin": "xingmang-added"
     },
     "test/fake-xingmang-mcp-server.ts": {
-      "sha256": "b9931efa5900ee3f786e8b5bccacdab323866f34481454b3bd962fd75ad7fda2",
+      "sha256": "5eb68ba1182773fe4ce9411f6edbe1f5842e4a5c02bd98ad1a3493f66ff3c598",
       "origin": "xingmang-added"
     },
     "test/isolation-patch.test.ts": {
-      "sha256": "ac746ce659224410e957a435214829fddbb58583a4db6f3bbd63e939e816ce39",
+      "sha256": "98c4d42de03adfe89c41d823d60948c0f1ad94ace01cee1248df6ff1cc6924f6",
       "origin": "xingmang-added"
     },
     "test/real-dsh-fake-model.real.test.ts": {
-      "sha256": "4173d5e17f220dcb092b678a56321f5b7ed2d1a3c3f2fed70ced2d4063a45821",
+      "sha256": "7fbd6a38330d6433f003f5367c4c9c4b3d803e9d201ddc41501760b5e0969805",
       "origin": "xingmang-added"
     },
     "test/worker-requirements.test.ts": {
-      "sha256": "8b932a1f39ad53c384950ee51666ebbf042a72218be24058bb2b5f549a847e7e",
+      "sha256": "f0e7dac24bc7a8c5a16555a2647c5808800a10b00ae577a4e57ee2538373dab2",
       "origin": "xingmang-added"
     },
     "tsconfig.base.json": {
@@ -523,7 +527,7 @@
       "origin": "xingmang-added"
     },
     "tsconfig.test.json": {
-      "sha256": "2290ebd9f84f3d4b7e54c8c1a99d556e74696e81f97306fd17e01bc30a61fae6",
+      "sha256": "f8d85e7bb845c9d2a9d166e4292500f36f6501a1f8d1d527ea1e046a34b38faa",
       "origin": "xingmang-added"
     }
   }

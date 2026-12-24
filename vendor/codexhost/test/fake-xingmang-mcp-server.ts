@@ -1,6 +1,11 @@
+import { request as httpRequest } from "node:http";
 import { readdir, rm } from "node:fs/promises";
 import { basename, resolve } from "node:path";
 import { createInterface } from "node:readline";
+
+if (process.env.XINGMANG_UNREGISTERED_PARENT_SECRET) {
+  throw new Error("UNREGISTERED_PARENT_ENV_LEAKED_TO_MCP_SERVER");
+}
 
 interface JsonRpcRequest {
   readonly jsonrpc?: string;
@@ -50,24 +55,50 @@ async function requestXingmangApproval(
   if (!bridgeUrl || !bridgeToken || !sessionId) {
     return { decision: "deny", reason: "Approval bridge environment is missing" };
   }
-  const response = await fetch(bridgeUrl, {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      authorization: `Bearer ${bridgeToken}`,
-    },
-    body: JSON.stringify({
-      sessionId,
-      toolName,
-      server: "xingmang",
-      arguments: args,
-      summary,
-    }),
+  const payload = JSON.stringify({
+    sessionId,
+    toolName,
+    server: "xingmang",
+    arguments: args,
+    summary,
   });
-  if (!response.ok) {
-    return { decision: "deny", reason: `Bridge HTTP ${String(response.status)}` };
+  const url = new URL(bridgeUrl);
+  const { status, text } = await new Promise<{ status: number; text: string }>((resolveReq, rejectReq) => {
+    const req = httpRequest(
+      {
+        protocol: url.protocol,
+        hostname: url.hostname,
+        port: url.port,
+        path: `${url.pathname}${url.search}`,
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "content-length": Buffer.byteLength(payload),
+          authorization: `Bearer ${bridgeToken}`,
+        },
+        timeout: 0,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer | string) => {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        });
+        res.on("end", () => {
+          resolveReq({
+            status: res.statusCode ?? 0,
+            text: Buffer.concat(chunks).toString("utf8"),
+          });
+        });
+      },
+    );
+    req.setTimeout(0);
+    req.on("error", rejectReq);
+    req.end(payload);
+  });
+  if (status < 200 || status >= 300) {
+    return { decision: "deny", reason: `Bridge HTTP ${String(status)}` };
   }
-  const body = (await response.json()) as { decision?: unknown; reason?: unknown };
+  const body = JSON.parse(text) as { decision?: unknown; reason?: unknown };
   if (body.decision === "allow") {
     return { decision: "allow" };
   }

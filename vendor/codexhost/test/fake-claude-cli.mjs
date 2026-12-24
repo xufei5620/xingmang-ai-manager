@@ -3,6 +3,10 @@ import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { createInterface } from "node:readline";
 
+if (process.env.XINGMANG_UNREGISTERED_PARENT_SECRET) {
+  throw new Error("UNREGISTERED_PARENT_ENV_LEAKED_TO_CLAUDE_CLI");
+}
+
 function parseArgs(argv) {
   const args = {
     tools: null,

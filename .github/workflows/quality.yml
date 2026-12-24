@@ -944,6 +944,21 @@ jobs:
       # the rollback is needed. The bundle is thrown away; what is being
       # asserted is that the build still completes.
       - run: npm run check:legacy
+      # 2651-6: vendor/codexhost 类型检查与离线单元测试在此验证（.npmrc 已锁定
+      # omit=optional，不安装 @anthropic-ai/claude-agent-sdk-* 原生可选包）。
+      # 注：@deepseek-ai/dsh@0.3.0-rc.4 的 engines.node 锁定为 `^24.22.3 || >=26.13.1`，
+      # 因此含真实 DSH 的 `npm run test:real` 不在本 Node 22 作业中运行，改由 Node 24+ 核验。
+      - name: Install vendor/codexhost dependencies (offline-isolated)
+        working-directory: vendor/codexhost
+        run: npm ci --registry=https://registry.npmjs.org/
+      - name: Typecheck vendor/codexhost
+        working-directory: vendor/codexhost
+        run: npm run typecheck
+      - name: Run vendor/codexhost offline tests
+        working-directory: vendor/codexhost
+        run: npm test
+      - name: Verify vendor/codexhost source manifest and optional binary exclusion
+        run: node scripts/verify-codexhost-source.cjs --check
       - name: Fail if the test run left files in the working tree
         # Windows path math evaluated on a POSIX host yields a backslash
         # relative name, which lands as a stray directory in the repository

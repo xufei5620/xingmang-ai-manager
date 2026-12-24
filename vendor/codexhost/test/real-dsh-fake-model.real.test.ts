@@ -11,10 +11,15 @@ import { fileURLToPath } from "node:url";
 import { FakeModelServer } from "./fake-model-server.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-const VENDOR_ROOT = resolve(HERE, "..");
-const WORKER_SCRIPT = join(VENDOR_ROOT, "runtime", "worker.ts");
-const FAKE_MCP_SERVER = join(HERE, "fake-xingmang-mcp-server.ts");
-const TSX_IMPORT_URL = import.meta.resolve("tsx");
+const VENDOR_ROOT = existsSync(join(HERE, "..", "package.json"))
+  ? resolve(HERE, "..")
+  : resolve(HERE, "..", "..");
+const WORKER_SCRIPT = existsSync(join(HERE, "..", "runtime", "worker.js"))
+  ? join(HERE, "..", "runtime", "worker.js")
+  : join(VENDOR_ROOT, "runtime", "dist", "worker.js");
+const FAKE_MCP_SERVER = existsSync(join(HERE, "fake-xingmang-mcp-server.js"))
+  ? join(HERE, "fake-xingmang-mcp-server.js")
+  : join(VENDOR_ROOT, "dist", "test", "fake-xingmang-mcp-server.js");
 
 const EXPECTED_TOOLS = [
   "mcp__xingmang__xingmang_delete_file",
@@ -33,7 +38,7 @@ class RealDshWorkerClient {
   #seq = 0;
 
   constructor(stateDir: string) {
-    this.#child = spawn(process.execPath, ["--import", "tsx", WORKER_SCRIPT], {
+    this.#child = spawn(process.execPath, [WORKER_SCRIPT], {
       cwd: VENDOR_ROOT,
       env: {
         ...process.env,
@@ -237,7 +242,7 @@ function realMcpServers(): Record<string, unknown> {
     xingmang: {
       transport: "stdio",
       command: process.execPath,
-      args: ["--import", TSX_IMPORT_URL, FAKE_MCP_SERVER],
+      args: [FAKE_MCP_SERVER],
     },
   };
 }
@@ -466,18 +471,17 @@ test(
       assert.equal((defDone2.event.result as { text: string }).text, "DSH_DEFAULT_ALLOWED_OK");
       assert.equal(existsSync(join(workspace, "sample.txt")), false);
 
-      // Req 5: Kill worker + child dsh, restart worker, resume session -> exact same tool list AND NO prior history sent to DSH
+      // 2651-1: Kill worker + child dsh, restart worker, resume session -> native DSH resume preserves prior question & answer
       await worker.killForce();
       worker = new RealDshWorkerClient(stateDir);
       modelServer.resetRequests();
 
       modelServer.setResponder((req) => {
         assert.deepStrictEqual(req.toolNames, EXPECTED_TOOLS);
-        // Critical Requirement 5 check: DeepSeek receives NO prior history on resume
         const serializedMessages = JSON.stringify(req.messages);
-        assert.equal(serializedMessages.includes("UNIQUE_PRE_KILL_TOKEN_4421"), false);
-        assert.equal(serializedMessages.includes("UNIQUE_USER_TURN_1"), false);
-        return { type: "text", text: "DSH_RESUME_STATELESS_OK" };
+        assert.equal(serializedMessages.includes("UNIQUE_USER_TURN_1"), true);
+        assert.equal(serializedMessages.includes("UNIQUE_PRE_KILL_TOKEN_4421"), true);
+        return { type: "text", text: "DSH_RESUME_CONTINUITY_OK" };
       });
 
       const resumed = await worker.request({
@@ -491,21 +495,92 @@ test(
       const turnAfterResume = await worker.request({
         type: "send",
         sessionId: sessionDefault,
-        text: "重启后确认历史不发回给 DSH",
+        text: "重启后确认能接着刚才的对话继续",
       });
       assert.equal(turnAfterResume.type, "done", JSON.stringify(turnAfterResume));
       assert.equal(
         (turnAfterResume.result as { text: string }).text,
-        "DSH_RESUME_STATELESS_OK",
+        "DSH_RESUME_CONTINUITY_OK",
       );
       assert.equal(modelServer.requests.length, 1);
       assert.deepStrictEqual(modelServer.requests[0]?.toolNames, EXPECTED_TOOLS);
+
+      // Delete session cleans up per-session DSH_HOME and metadata
+      const sessionHomeDir = join(stateDir, "dsh-homes", sessionDefault);
+      assert.equal(existsSync(sessionHomeDir), true);
+      const deleted = await worker.request({
+        type: "deleteSession",
+        sessionId: sessionDefault,
+      });
+      assert.equal(deleted.type, "done", JSON.stringify(deleted));
+      assert.equal(existsSync(sessionHomeDir), false);
+
+      // 2651-5: Real DSH with compaction-basic enabled on small contextWindow compacts automatically via the same gateway + API key
+      const sessionCompact = "dsh-real-compaction-1";
+      modelServer.resetRequests();
+      const openCompact = await worker.request({
+        type: "open",
+        sessionId: sessionCompact,
+        engine: "deepseek",
+        cwd: workspace,
+        profile: "default",
+        provider: "xingmang-gateway",
+        model: "deepseek-chat",
+        contextWindow: 1200,
+        maxTokens: 200,
+        apiKey: "sk-xingmang-compaction-secret-999",
+        baseUrl: modelServer.openAiBaseUrl,
+        apiProtocol: "openai-completions",
+        command: REAL_DSH_BIN,
+        mcpServers: realMcpServers(),
+        allowedTools: EXPECTED_TOOLS,
+        timeoutMs: 90_000,
+      });
+      assert.equal(openCompact.type, "done", JSON.stringify(openCompact));
+
+      let compactionCount = 0;
+      let sawCompactedCheckpointInFollowUp = false;
+      modelServer.setResponder((req) => {
+        assert.deepStrictEqual(req.toolNames, EXPECTED_TOOLS);
+        assert.equal(req.headers.authorization, "Bearer sk-xingmang-compaction-secret-999");
+        const serialized = JSON.stringify(req.messages);
+        if (serialized.includes("CONTEXT CHECKPOINT COMPACTION")) {
+          compactionCount += 1;
+          return {
+            type: "text",
+            text: "Checkpoint summary: user facts COMPACT_FACT_ALPHA preserved cleanly.",
+          };
+        }
+        if (serialized.includes("<compacted-summary>")) {
+          sawCompactedCheckpointInFollowUp = true;
+        }
+        return {
+          type: "text",
+          text: `ACK_TURN_${"X".repeat(360)}`,
+        };
+      });
+
+      for (let i = 1; i <= 5; i += 1) {
+        const marker = i === 1 ? "COMPACT_FACT_ALPHA" : `COMPACT_STEP_${String(i)}`;
+        const turnRes = await worker.request(
+          {
+            type: "send",
+            sessionId: sessionCompact,
+            text: `${marker} ${"请记住这段上下文内容用于验证自动整理窗口 ".repeat(14)}`,
+          },
+          60_000,
+        );
+        assert.equal(turnRes.type, "done", `Turn ${String(i)} failed: ${JSON.stringify(turnRes)}`);
+      }
+      assert.ok(compactionCount >= 1, `Expected compaction-basic to run at least once; count=${String(compactionCount)}`);
+      assert.equal(sawCompactedCheckpointInFollowUp, true);
 
       // Req 6: host ~/.dsh untouched & secret key redacted from stderr
       if (hostDshFilesBefore !== null) {
         assert.deepStrictEqual(readdirSync(hostDshDir).sort(), hostDshFilesBefore);
       }
       assert.equal(worker.stderrText.includes("sk-xingmang-real-test-secret"), false);
+      assert.equal(worker.stderrText.includes("sk-xingmang-compaction-secret-999"), false);
     } finally {
       await worker.closeCleanly().catch(() => undefined);
       await modelServer.close();

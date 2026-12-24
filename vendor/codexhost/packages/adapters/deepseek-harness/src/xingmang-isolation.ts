@@ -1,8 +1,10 @@
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 export const XINGMANG_DSH_AGENT_PRESET = "xingmang";
+export const DEFAULT_DSH_MCP_TOOL_CALL_TIMEOUT_MS = 24 * 60 * 60 * 1000;
+const MAX_DSH_MCP_TOOL_CALL_TIMEOUT_MS = 2_147_483_647;
 
 /**
  * Plugin row IDs from `@deepseek-ai/dsh-base` and `@deepseek-ai/dsh-web-app`
@@ -99,12 +101,23 @@ export type DeepSeekMcpServerConfig =
       readonly args?: readonly string[];
       readonly env?: Readonly<Record<string, string>>;
       readonly cwd?: string;
+      readonly toolCallTimeoutMs?: number;
     }
   | {
       readonly transport: "streamable-http";
       readonly url: string;
       readonly headers?: Readonly<Record<string, string>>;
+      readonly toolCallTimeoutMs?: number;
     };
+
+export interface DeepSeekCompactionOptions {
+  readonly auto?: boolean;
+  readonly thresholdRatio?: number;
+  readonly headroomTokens?: number;
+  readonly retainRatio?: number;
+  readonly retainTokens?: number;
+  readonly maxTokens?: number;
+}
 
 export interface DeepSeekCustomProviderModel {
   readonly id: string;
@@ -124,6 +137,7 @@ export interface DeepSeekCustomProviderConfig {
 
 export interface DeepSeekIsolationOptions {
   readonly agentPreset?: string;
+  readonly dshHomeDir?: string;
   readonly dshHomeRoot?: string;
   readonly mcpServers?: Readonly<Record<string, DeepSeekMcpServerConfig>>;
   readonly allowedTools?: readonly string[];
@@ -132,6 +146,7 @@ export interface DeepSeekIsolationOptions {
     readonly provider: string;
     readonly model: string;
   };
+  readonly compaction?: DeepSeekCompactionOptions;
   readonly systemPromptPrefix?: string;
   readonly disableOfficialDeepSeek?: boolean;
   readonly keepDshHomeOnDispose?: boolean;
@@ -254,8 +269,44 @@ export function buildDeepSeekIsolationPatchYaml(options: DeepSeekIsolationOption
     });
   }
 
+function resolveCompactionPluginConfig(options: DeepSeekIsolationOptions): Record<string, unknown> {
+  const firstModel = options.customProvider?.models[0];
+  const explicitWindow = firstModel?.contextWindow;
+  const compaction = options.compaction ?? {};
+
+  let defaultHeadroomTokens = 16_384;
+  let defaultMaxTokens = 8_192;
+  if (explicitWindow !== undefined) {
+    const modelMaxTokens =
+      firstModel?.maxTokens ?? Math.max(1, Math.min(8_192, Math.floor(explicitWindow * 0.2)));
+    const messageBudget = Math.max(2, explicitWindow - modelMaxTokens);
+    defaultHeadroomTokens = Math.max(1, Math.min(16_384, Math.floor(messageBudget * 0.15)));
+    defaultMaxTokens = Math.max(1, Math.min(8_192, Math.floor(messageBudget * 0.25)));
+  }
+
+  return {
+    auto: compaction.auto ?? true,
+    headroomTokens: compaction.headroomTokens ?? defaultHeadroomTokens,
+    maxTokens: compaction.maxTokens ?? defaultMaxTokens,
+    ...(compaction.thresholdRatio !== undefined ? { thresholdRatio: compaction.thresholdRatio } : {}),
+    ...(compaction.retainRatio !== undefined ? { retainRatio: compaction.retainRatio } : {}),
+    ...(compaction.retainTokens !== undefined ? { retainTokens: compaction.retainTokens } : {}),
+  };
+}
+
+function resolveMcpToolCallTimeoutMs(value: number | undefined): number {
+  const resolved = value ?? DEFAULT_DSH_MCP_TOOL_CALL_TIMEOUT_MS;
+  if (!Number.isSafeInteger(resolved) || resolved <= 0 || resolved > MAX_DSH_MCP_TOOL_CALL_TIMEOUT_MS) {
+    throw new Error(
+      `DeepSeek isolation invalid toolCallTimeoutMs: must be an integer in [1, ${String(MAX_DSH_MCP_TOOL_CALL_TIMEOUT_MS)}]`,
+    );
+  }
+  return resolved;
+}
+
   for (const [serverName, server] of Object.entries(options.mcpServers ?? {})) {
     assertValidServerName(serverName);
+    const toolCallTimeoutMs = resolveMcpToolCallTimeoutMs(server.toolCallTimeoutMs);
     if (server.transport === "stdio") {
       assertValidId(server.command, `mcpServers.${serverName}.command`);
       inserts.push({
@@ -268,6 +319,7 @@ export function buildDeepSeekIsolationPatchYaml(options: DeepSeekIsolationOption
           args: server.args ? [...server.args] : [],
           ...(server.env ? { env: { ...server.env } } : {}),
           ...(server.cwd ? { cwd: server.cwd } : {}),
+          toolCallTimeoutMs,
           toolLoading: "eager",
         },
       });
@@ -281,12 +333,15 @@ export function buildDeepSeekIsolationPatchYaml(options: DeepSeekIsolationOption
           transport: "streamable-http",
           url: server.url,
           ...(server.headers ? { headers: { ...server.headers } } : {}),
+          toolCallTimeoutMs,
           toolLoading: "eager",
         },
       });
     }
   }
 
+  // Mount compaction-basic exclusively inside preset-xingmang so long sessions auto-compact
+  // via the exact same routed provider/model and API key while keeping host-plane globals off.
   inserts.push({
     id: `preset-${agentPreset}`,
     name: "@deepseek-ai/dsh-agent-preset",
@@ -302,6 +357,19 @@ export function buildDeepSeekIsolationPatchYaml(options: DeepSeekIsolationOption
             complete: true,
             includeRuntimeContext: false,
           },
+        },
+        {
+          id: "compaction",
+          name: "cordis:group",
+          group: true,
+          isolate: { compaction: true },
+          config: [
+            {
+              id: "compaction-basic",
+              name: "@deepseek-ai/dsh-compaction-basic",
+              config: resolveCompactionPluginConfig(options),
+            },
+          ],
         },
         {
           id: "optional-working-directory-context",
@@ -324,9 +392,19 @@ export function buildDeepSeekIsolationPatchYaml(options: DeepSeekIsolationOption
 export async function prepareDeepSeekIsolation(
   options: DeepSeekIsolationOptions = {},
 ): Promise<DeepSeekIsolationHandle> {
-  const root = options.dshHomeRoot ?? tmpdir();
-  await mkdir(root, { recursive: true, mode: 0o700 });
-  const dshHome = await mkdtemp(join(root, "xingmang-dsh-home-"));
+  let dshHome: string;
+  let keepOnDispose: boolean;
+  if (options.dshHomeDir) {
+    dshHome = options.dshHomeDir;
+    await mkdir(dshHome, { recursive: true, mode: 0o700 });
+    await chmod(dshHome, 0o700).catch(() => undefined);
+    keepOnDispose = options.keepDshHomeOnDispose ?? true;
+  } else {
+    const root = options.dshHomeRoot ?? tmpdir();
+    await mkdir(root, { recursive: true, mode: 0o700 });
+    dshHome = await mkdtemp(join(root, "xingmang-dsh-home-"));
+    keepOnDispose = options.keepDshHomeOnDispose ?? false;
+  }
   const patchPath = join(dshHome, "xingmang-isolation.patch.yml");
   const patchYaml = buildDeepSeekIsolationPatchYaml(options);
   await writeFile(patchPath, patchYaml, { encoding: "utf8", mode: 0o600 });
@@ -340,7 +418,7 @@ export async function prepareDeepSeekIsolation(
       DSH_TELEMETRY_DISABLED: "1",
     },
     async dispose(): Promise<void> {
-      if (disposed || options.keepDshHomeOnDispose) return;
+      if (disposed || keepOnDispose) return;
       disposed = true;
       await rm(dshHome, { recursive: true, force: true }).catch(() => undefined);
     },

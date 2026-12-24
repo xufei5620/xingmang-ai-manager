@@ -1,4 +1,4 @@
 ## 开发
 
-- 按 M1-22 第一步在 `vendor/codexhost/` 隔离移植上游 `BytePioneer-AI/codex-host` 的五个核心包（保持独立 `LGPL-3.0-only` 许可与独立子进程运行，与星芒专有代码物理隔离、零导入）。
-- 补齐 `runtime/` NDJSON 守护进程与适配层隔离补丁（关闭 DeepSeek Harness 与 Claude Code 的内置工具、目录规则扫描、遥测、认证登录及升级检查，仅开放星芒自定义 MCP 白名单及外部审批桥，并对 DeepSeek 会话恢复实行星芒侧托管且不向 DSH 回传历史），并补充许可隔离门禁 `verify-vendor-licenses` 与来源校验 `verify-codexhost-source`。
+- 按 M1-22 第一步在 `vendor/codexhost/` 建立独立子进程运行时（保持 `LGPL-3.0-only` 与专有区零导入隔离），通过 `runtime/worker.ts` 与 `runtime/protocol.ts` 暴露 `check` / `open` / `resume` / `send` / `stop` / `respondApproval` / `close` / `deleteSession` 接口。
+- 落实隔离补丁与行为约束：关闭内置工具、目录规则扫描、遥测、账号及升级逻辑；在 `preset-xingmang` 内按同一路由与密钥保留 `compaction-basic` 自动上下文压缩；为每个 DeepSeek 会话分配状态目录内独立 `DSH_HOME` 以支持重连上下文接续并在 `deleteSession` 时清理；移除审批 2 分钟自动拒绝并将 Claude/DSH MCP 工具调用等待上限统一设为 24 小时；adapter 审批严格仅认 `allowOnce`；子进程环境从空白白名单起步；并在 `linux-test` 接入 `vendor/codexhost` 类型检查、离线测试与 `SOURCE.json` 校验。

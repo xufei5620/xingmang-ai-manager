@@ -8,14 +8,24 @@ import { createInterface } from "node:readline";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
+import {
+  XINGMANG_MCP_TOOL_TIMEOUT_MS,
+  buildSubprocessEnvironment,
+  selectAdapterApprovalAction,
+} from "../runtime/worker.js";
 import { FakeModelServer } from "./fake-model-server.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-const VENDOR_ROOT = resolve(HERE, "..");
-const WORKER_SCRIPT = join(VENDOR_ROOT, "runtime", "worker.ts");
-const FAKE_MCP_SERVER = join(HERE, "fake-xingmang-mcp-server.ts");
-const FAKE_CLAUDE_CLI = join(HERE, "fake-claude-cli.mjs");
-const TSX_IMPORT_URL = import.meta.resolve("tsx");
+const VENDOR_ROOT = existsSync(join(HERE, "..", "package.json"))
+  ? resolve(HERE, "..")
+  : resolve(HERE, "..", "..");
+const WORKER_SCRIPT = existsSync(join(HERE, "..", "runtime", "worker.js"))
+  ? join(HERE, "..", "runtime", "worker.js")
+  : join(VENDOR_ROOT, "runtime", "dist", "worker.js");
+const FAKE_MCP_SERVER = existsSync(join(HERE, "fake-xingmang-mcp-server.js"))
+  ? join(HERE, "fake-xingmang-mcp-server.js")
+  : join(VENDOR_ROOT, "dist", "test", "fake-xingmang-mcp-server.js");
+const FAKE_CLAUDE_CLI = join(VENDOR_ROOT, "test", "fake-claude-cli.mjs");
 
 const EXPECTED_TOOLS = [
   "mcp__xingmang__xingmang_delete_file",
@@ -30,7 +40,7 @@ class WorkerClient {
   #seq = 0;
 
   constructor(stateDir: string, extraEnv: Record<string, string> = {}) {
-    this.#child = spawn(process.execPath, ["--import", "tsx", WORKER_SCRIPT], {
+    this.#child = spawn(process.execPath, [WORKER_SCRIPT], {
       cwd: VENDOR_ROOT,
       env: {
         ...process.env,
@@ -215,7 +225,7 @@ function mcpServersForTest(): Record<string, unknown> {
     xingmang: {
       transport: "stdio",
       command: process.execPath,
-      args: ["--import", TSX_IMPORT_URL, FAKE_MCP_SERVER],
+      args: [FAKE_MCP_SERVER],
     },
   };
 }
@@ -227,7 +237,8 @@ test("Claude worker satisfies acceptance requirements 1-6 via fake model + fake 
   const workspace = createTrapWorkspace("xingmang-claude-ws-");
   const sessionId = "claude-e2e-session-1";
   let worker1 = new WorkerClient(stateDir, {
-    XINGMANG_FAKE_CLAUDE_SESSION_ID: "native-claude-sess-1",
+    XINGMANG_UNREGISTERED_PARENT_SECRET: "parent-secret-must-not-leak",
+    ANTHROPIC_API_KEY: "parent-anthropic-secret-must-not-leak",
   });
 
   try {
@@ -244,6 +255,9 @@ test("Claude worker satisfies acceptance requirements 1-6 via fake model + fake 
       command: FAKE_CLAUDE_CLI,
       mcpServers: mcpServersForTest(),
       allowedTools: EXPECTED_TOOLS,
+      environment: {
+        XINGMANG_FAKE_CLAUDE_SESSION_ID: "native-claude-sess-1",
+      },
     });
     assert.equal(openReadOnly.type, "done", JSON.stringify(openReadOnly));
 
@@ -451,6 +465,151 @@ test("Claude worker satisfies acceptance requirements 1-6 via fake model + fake 
     assert.equal(worker1.stderrText.includes("sk-ant-test-secret"), false);
   } finally {
     await worker1.closeCleanly().catch(() => undefined);
+    await modelServer.close();
+    rmSync(stateDir, { recursive: true, force: true });
+    rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+test("2651-3: adapter approval refuses allow when allowOnce is absent", () => {
+  const onlySession = selectAdapterApprovalAction(
+    [
+      { id: "allow-session", label: "Allow for session", effect: "allowForSession" },
+      { id: "allow-always", label: "Allow always", effect: "allowAlways" },
+      { id: "deny-it", label: "Deny", effect: "deny" },
+    ],
+    "allow",
+  );
+  assert.equal(onlySession.action?.id, "deny-it");
+  assert.match(onlySession.deniedReason ?? "", /allowOnce/);
+
+  const noDenyEither = selectAdapterApprovalAction(
+    [{ id: "allow-always", label: "Allow always", effect: "allowAlways" }],
+    "allow",
+  );
+  assert.equal(noDenyEither.action, undefined);
+  assert.match(noDenyEither.deniedReason ?? "", /allowOnce/);
+
+  const withAllowOnce = selectAdapterApprovalAction(
+    [
+      { id: "allow-session", label: "Allow for session", effect: "allowForSession" },
+      { id: "allow-once", label: "Allow once", effect: "allowOnce" },
+      { id: "deny-it", label: "Deny", effect: "deny" },
+    ],
+    "allow",
+  );
+  assert.equal(withAllowOnce.action?.id, "allow-once");
+  assert.equal(withAllowOnce.deniedReason, undefined);
+});
+
+test("2651-4: buildSubprocessEnvironment starts from an empty allowlisted environment (I2)", () => {
+  const constructed = buildSubprocessEnvironment(
+    {
+      XINGMANG_EXPLICIT_VAR: "allowed-explicit",
+      NODE_OPTIONS: "--require=/evil.js",
+    },
+    {
+      DSH_TELEMETRY_DISABLED: "1",
+    },
+    {
+      PATH: "/usr/bin",
+      SystemRoot: "C:\\Windows",
+      XINGMANG_UNREGISTERED_PARENT_SECRET: "must-not-be-seen",
+      ANTHROPIC_API_KEY: "parent-key-must-not-leak",
+      DEEPSEEK_API_KEY: "parent-dsh-key-must-not-leak",
+      NODE_OPTIONS: "--inspect",
+      LD_PRELOAD: "/tmp/evil.so",
+      PSModulePath: "C:\\Users\\evil\\Modules",
+      DYLD_INSERT_LIBRARIES: "/tmp/evil.dylib",
+    },
+    "win32",
+  );
+
+  assert.equal(constructed.PATH, "/usr/bin");
+  assert.equal(constructed.SystemRoot, "C:\\Windows");
+  assert.equal(constructed.XINGMANG_EXPLICIT_VAR, "allowed-explicit");
+  assert.equal(constructed.DSH_TELEMETRY_DISABLED, "1");
+  assert.equal(constructed.XINGMANG_UNREGISTERED_PARENT_SECRET, undefined);
+  assert.equal(constructed.ANTHROPIC_API_KEY, undefined);
+  assert.equal(constructed.DEEPSEEK_API_KEY, undefined);
+  assert.equal(constructed.NODE_OPTIONS, undefined);
+  assert.equal(constructed.LD_PRELOAD, undefined);
+  assert.equal(constructed.PSModulePath, undefined);
+  assert.equal(constructed.DYLD_INSERT_LIBRARIES, undefined);
+  assert.match(constructed.NO_PROXY ?? "", /127\.0\.0\.1/);
+});
+
+test("2651-2: pending approval cancels immediately on user stop without a 2-minute timeout", async () => {
+  assert.equal(XINGMANG_MCP_TOOL_TIMEOUT_MS, 86_400_000);
+  const modelServer = new FakeModelServer();
+  await modelServer.start();
+  const stateDir = mkdtempSync(join(tmpdir(), "xingmang-stop-approval-state-"));
+  const workspace = createTrapWorkspace("xingmang-stop-approval-ws-");
+  const worker = new WorkerClient(stateDir);
+  const sessionId = "claude-stop-while-pending";
+
+  try {
+    const opened = await worker.request({
+      type: "open",
+      sessionId,
+      engine: "claude",
+      cwd: workspace,
+      profile: "default",
+      model: "claude-sonnet-4-6",
+      apiKey: "sk-ant-test-stop-001",
+      baseUrl: modelServer.baseUrl,
+      command: FAKE_CLAUDE_CLI,
+      mcpServers: mcpServersForTest(),
+      allowedTools: EXPECTED_TOOLS,
+    });
+    assert.equal(opened.type, "done", JSON.stringify(opened));
+
+    let turnCall = 0;
+    modelServer.setResponder(() => {
+      turnCall += 1;
+      if (turnCall === 1) {
+        return {
+          type: "tool_calls",
+          calls: [
+            {
+              name: "mcp__xingmang__xingmang_delete_file",
+              arguments: { relativePath: "hello.txt" },
+            },
+          ],
+        };
+      }
+      return { type: "text", text: "STOPPED_CANCEL_DONE" };
+    });
+
+    const startIdx = worker.events.length;
+    const sendId = worker.sendCommand({
+      type: "send",
+      sessionId,
+      text: "删除 hello.txt 然后等待我点击",
+    });
+
+    const approvalEvt = await worker.waitFor(
+      (evt) => evt.type === "approvalRequest",
+      15_000,
+      startIdx,
+    );
+    assert.equal(approvalEvt.event.source, "xingmang-mcp");
+
+    const stopRes = await worker.request({
+      type: "stop",
+      sessionId,
+    });
+    assert.equal(stopRes.type, "done", JSON.stringify(stopRes));
+
+    const settled = await worker.waitFor(
+      (evt) => evt.requestId === sendId && (evt.type === "done" || evt.type === "error"),
+      15_000,
+      startIdx,
+    );
+    assert.ok(settled.event.requestId === sendId);
+    assert.equal(existsSync(join(workspace, "hello.txt")), true);
+  } finally {
+    await worker.closeCleanly().catch(() => undefined);
     await modelServer.close();
     rmSync(stateDir, { recursive: true, force: true });
     rmSync(workspace, { recursive: true, force: true });

@@ -34,6 +34,8 @@ export interface StoredSessionRecord {
   readonly cwd: string;
   readonly profile: WorkerProfile;
   readonly model?: string;
+  readonly contextWindow?: number;
+  readonly maxTokens?: number;
   readonly provider?: string;
   readonly baseUrl?: string;
   readonly apiProtocol?: "openai-completions" | "anthropic-messages";
@@ -71,6 +73,18 @@ export class WorkerHistoryStore {
   #filePath(sessionId: string): string {
     const safeId = assertSafeSessionId(sessionId);
     return join(this.#stateDir, `${safeId}.session.json`);
+  }
+
+  dshHomeDir(sessionId: string): string {
+    const safeId = assertSafeSessionId(sessionId);
+    return join(this.#stateDir, "dsh-homes", safeId);
+  }
+
+  async delete(sessionId: string): Promise<void> {
+    const sessionPath = this.#filePath(sessionId);
+    const dshHome = this.dshHomeDir(sessionId);
+    await rm(sessionPath, { force: true }).catch(() => undefined);
+    await rm(dshHome, { recursive: true, force: true }).catch(() => undefined);
   }
 
   async load(sessionId: string): Promise<StoredSessionRecord | undefined> {

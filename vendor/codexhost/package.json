@@ -13,9 +13,10 @@
   ],
   "scripts": {
     "build": "tsc -b tsconfig.runtime.json",
+    "build:test": "tsc -p tsconfig.test.json --pretty false",
     "typecheck": "tsc -b tsconfig.runtime.json --pretty false && tsc -p tsconfig.test.json --noEmit --pretty false",
-    "test": "node --import tsx --test test/*.test.ts",
-    "test:real": "node --import tsx --test test/*.real.test.ts"
+    "test": "npm run build && npm run build:test && node --test dist/test/*.test.js",
+    "test:real": "npm run build && npm run build:test && node --test dist/test/*.real.test.js"
   },
   "devDependencies": {
     "@types/node": "24.13.3",

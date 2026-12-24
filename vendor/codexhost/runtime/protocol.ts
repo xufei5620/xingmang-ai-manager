@@ -65,6 +65,8 @@ export const openCommandSchema = z
     cwd: z.string().min(1),
     profile: profileSchema.default("default"),
     model: z.string().min(1).optional(),
+    contextWindow: z.number().int().positive().max(10_000_000).optional(),
+    maxTokens: z.number().int().positive().max(1_000_000).optional(),
     provider: z.string().min(1).optional(),
     apiKey: z.string().min(1).optional(),
     baseUrl: z.string().url().optional(),
@@ -87,6 +89,8 @@ export const resumeCommandSchema = z
     cwd: z.string().min(1).optional(),
     profile: profileSchema.optional(),
     model: z.string().min(1).optional(),
+    contextWindow: z.number().int().positive().max(10_000_000).optional(),
+    maxTokens: z.number().int().positive().max(1_000_000).optional(),
     provider: z.string().min(1).optional(),
     apiKey: z.string().min(1).optional(),
     baseUrl: z.string().url().optional(),
@@ -136,6 +140,14 @@ export const closeCommandSchema = z
   })
   .strict();
 
+export const deleteSessionCommandSchema = z
+  .object({
+    id: nonEmptyIdSchema,
+    type: z.literal("deleteSession"),
+    sessionId: sessionIdSchema,
+  })
+  .strict();
+
 export const workerCommandSchema = z.discriminatedUnion("type", [
   checkCommandSchema,
   openCommandSchema,
@@ -144,6 +156,7 @@ export const workerCommandSchema = z.discriminatedUnion("type", [
   stopCommandSchema,
   respondApprovalCommandSchema,
   closeCommandSchema,
+  deleteSessionCommandSchema,
 ]);
 
 export type WorkerCommand = z.infer<typeof workerCommandSchema>;

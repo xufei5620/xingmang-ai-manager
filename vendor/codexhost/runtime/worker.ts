@@ -16,6 +16,7 @@ import type {
   HarnessError,
   HarnessOutput,
   HarnessSession,
+  HostApprovalAction,
   HostInteraction,
   HostItem,
   HostItemUpdate,
@@ -44,7 +45,7 @@ import {
 } from "./protocol.js";
 
 const BRIDGE_MAX_BODY_BYTES = 256 * 1024;
-const DEFAULT_APPROVAL_TIMEOUT_MS = 120_000;
+export const XINGMANG_MCP_TOOL_TIMEOUT_MS = 24 * 60 * 60 * 1000;
 const BRIDGE_REQUEST_SCHEMA = z
   .object({
     sessionId: z.string().min(1),
@@ -60,7 +61,6 @@ interface PendingApproval {
   readonly sessionId: string;
   readonly source: "xingmang-mcp" | "adapter";
   readonly resolve: (result: { decision: "allow" | "deny"; reason?: string }) => void;
-  readonly timeout: NodeJS.Timeout;
 }
 
 interface PendingTurn {
@@ -87,15 +87,80 @@ interface ActiveSession {
   closing: boolean;
 }
 
-const STRIPPED_INHERITED_ENV_KEYS = new Set([
-  "deepseek_api_key",
-  "openai_api_key",
-  "anthropic_api_key",
-  "anthropic_auth_token",
-  "anthropic_base_url",
-  "dsh_home",
-  "claude_config_dir",
+const BASE_ALLOWED_INHERITED_ENV_KEYS = new Set([
+  "path",
+  "home",
+  "lang",
+  "lc_all",
+  "lc_ctype",
+  "tz",
+  "tmpdir",
+  "tmp",
+  "temp",
+  "user",
+  "logname",
+  "term",
+  "colorterm",
+  "no_color",
+  "http_proxy",
+  "https_proxy",
+  "all_proxy",
+  "no_proxy",
 ]);
+
+const WINDOWS_ALLOWED_INHERITED_ENV_KEYS = new Set([
+  "systemroot",
+  "windir",
+  "systemdrive",
+  "os",
+  "pathext",
+  "processor_architecture",
+  "number_of_processors",
+  "userprofile",
+  "homedrive",
+  "homepath",
+  "appdata",
+  "localappdata",
+  "programdata",
+  "programfiles",
+  "programfiles(x86)",
+  "commonprogramfiles",
+  "commonprogramfiles(x86)",
+  "public",
+  "username",
+  "userdomain",
+]);
+
+const BLOCKED_INJECTION_ENV_KEYS = new Set([
+  "node_options",
+  "node_path",
+  "node_extra_ca_certs",
+  "node_use_system_ca",
+  "openssl_conf",
+  "ssl_cert_file",
+  "ssl_cert_dir",
+  "ld_preload",
+  "ld_library_path",
+  "git_askpass",
+  "ssh_askpass",
+  "psmodulepath",
+  "pythonpath",
+  "pythonhome",
+  "pythonstartup",
+  "rubyopt",
+  "rubylib",
+  "perl5opt",
+  "perl5lib",
+  "java_tool_options",
+  "jdk_java_options",
+  "_java_options",
+  "browser",
+  "npm_config_node_options",
+]);
+
+function isBlockedInjectionEnvKey(lowered: string): boolean {
+  return BLOCKED_INJECTION_ENV_KEYS.has(lowered) || lowered.startsWith("dyld_");
+}
 
 function setEnvCaseInsensitive(env: NodeJS.ProcessEnv, key: string, value: string): void {
   const lowered = key.toLowerCase();
@@ -128,24 +193,58 @@ function appendLoopbackNoProxy(env: NodeJS.ProcessEnv): void {
   env.no_proxy = joined;
 }
 
-function buildSubprocessEnvironment(
+/**
+ * Starts from an empty environment `{}` and copies only explicitly allowlisted runtime keys,
+ * matching repository invariant I2. Unregistered variables, API credentials, and injection
+ * variables from the parent environment never cross into child CLIs or MCP subprocesses.
+ */
+export function buildSubprocessEnvironment(
   override?: Record<string, string>,
   extra: Record<string, string> = {},
+  baseEnv: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
 ): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env };
-  for (const existing of Object.keys(env)) {
-    if (STRIPPED_INHERITED_ENV_KEYS.has(existing.toLowerCase())) {
-      delete env[existing];
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(baseEnv)) {
+    if (typeof value !== "string") continue;
+    const lowered = key.toLowerCase();
+    if (isBlockedInjectionEnvKey(lowered)) continue;
+    const allowed =
+      BASE_ALLOWED_INHERITED_ENV_KEYS.has(lowered) ||
+      (platform === "win32" && WINDOWS_ALLOWED_INHERITED_ENV_KEYS.has(lowered));
+    if (allowed) {
+      env[key] = value;
     }
   }
   for (const [key, value] of Object.entries(override ?? {})) {
+    if (isBlockedInjectionEnvKey(key.toLowerCase())) continue;
     setEnvCaseInsensitive(env, key, value);
   }
   for (const [key, value] of Object.entries(extra)) {
+    if (isBlockedInjectionEnvKey(key.toLowerCase())) continue;
     setEnvCaseInsensitive(env, key, value);
   }
   appendLoopbackNoProxy(env);
   return env;
+}
+
+export function selectAdapterApprovalAction(
+  actions: readonly HostApprovalAction[],
+  decision: "allow" | "deny",
+): { readonly action: HostApprovalAction | undefined; readonly deniedReason?: string } {
+  const denyAction = actions.find((action) => action.effect === "deny");
+  if (decision === "deny") {
+    return { action: denyAction };
+  }
+  const allowOnceAction = actions.find((action) => action.effect === "allowOnce");
+  if (!allowOnceAction) {
+    return {
+      action: denyAction,
+      deniedReason:
+        "Adapter did not offer an allowOnce action; denied to avoid escalating approval scope",
+    };
+  }
+  return { action: allowOnceAction };
 }
 
 export class CodexHostWorker {
@@ -222,7 +321,6 @@ export class CodexHostWorker {
     this.#shutdownRequested = true;
 
     for (const [approvalId, pending] of this.#pendingApprovals.entries()) {
-      clearTimeout(pending.timeout);
       this.#pendingApprovals.delete(approvalId);
       pending.resolve({ decision: "deny", reason: "Worker shutting down" });
     }
@@ -270,6 +368,10 @@ export class CodexHostWorker {
       }
       case "close": {
         await this.#handleClose(command);
+        return;
+      }
+      case "deleteSession": {
+        await this.#handleDeleteSession(command);
         return;
       }
     }
@@ -336,6 +438,8 @@ export class CodexHostWorker {
       cwd: command.cwd,
       profile: command.profile,
       ...(command.model ? { model: command.model } : {}),
+      ...(command.contextWindow !== undefined ? { contextWindow: command.contextWindow } : {}),
+      ...(command.maxTokens !== undefined ? { maxTokens: command.maxTokens } : {}),
       ...(command.provider ? { provider: command.provider } : {}),
       ...(command.apiKey ? { apiKey: command.apiKey } : {}),
       ...(command.baseUrl ? { baseUrl: command.baseUrl } : {}),
@@ -364,6 +468,8 @@ export class CodexHostWorker {
     const cwd = command.cwd ?? existing.cwd;
     const profile = command.profile ?? existing.profile;
     const model = command.model ?? existing.model;
+    const contextWindow = command.contextWindow ?? existing.contextWindow;
+    const maxTokens = command.maxTokens ?? existing.maxTokens;
     const provider = command.provider ?? existing.provider;
     const baseUrl = command.baseUrl ?? existing.baseUrl;
     const apiProtocol = command.apiProtocol ?? existing.apiProtocol;
@@ -377,10 +483,9 @@ export class CodexHostWorker {
       ? this.#augmentMcpServers(rawMcpServers, command.sessionId, cwd)
       : undefined;
 
-    // Requirement 5: DeepSeek resume keeps history purely in Xingmang storage and starts a fresh
-    // DSH runtime with zero prior history passed into DSH; Claude may pass vendorSessionId only if recorded.
-    const nativeResumeSessionId =
-      existing.engine === "claude" ? existing.vendorSessionId : undefined;
+    // 2651-1: Reuse native session resume for both Claude and DeepSeek (paired with a
+    // dedicated per-session DSH_HOME) while Xingmang history store remains display truth.
+    const nativeResumeSessionId = existing.vendorSessionId;
 
     await this.#openSessionRuntime({
       requestId: command.id,
@@ -390,6 +495,8 @@ export class CodexHostWorker {
       cwd,
       profile,
       ...(model ? { model } : {}),
+      ...(contextWindow !== undefined ? { contextWindow } : {}),
+      ...(maxTokens !== undefined ? { maxTokens } : {}),
       ...(provider ? { provider } : {}),
       ...(command.apiKey ? { apiKey: command.apiKey } : {}),
       ...(baseUrl ? { baseUrl } : {}),
@@ -414,6 +521,8 @@ export class CodexHostWorker {
     cwd: string;
     profile: WorkerProfile;
     model?: string;
+    contextWindow?: number;
+    maxTokens?: number;
     provider?: string;
     apiKey?: string;
     baseUrl?: string;
@@ -454,9 +563,7 @@ export class CodexHostWorker {
 
     const session = result.value;
     const vendorSessionId =
-      params.engine === "claude"
-        ? session.initialState.nativeRef?.nativeSessionId ?? params.nativeResumeSessionId
-        : undefined;
+      session.initialState.nativeRef?.nativeSessionId ?? params.nativeResumeSessionId;
 
     await this.#history.save({
       version: 1,
@@ -465,6 +572,8 @@ export class CodexHostWorker {
       cwd: params.cwd,
       profile: params.profile,
       ...(params.model ? { model: params.model } : {}),
+      ...(params.contextWindow !== undefined ? { contextWindow: params.contextWindow } : {}),
+      ...(params.maxTokens !== undefined ? { maxTokens: params.maxTokens } : {}),
       ...(params.provider ? { provider: params.provider } : {}),
       ...(params.baseUrl ? { baseUrl: params.baseUrl } : {}),
       ...(params.apiProtocol ? { apiProtocol: params.apiProtocol } : {}),
@@ -527,12 +636,14 @@ export class CodexHostWorker {
           command: server.command,
           ...(server.args ? { args: [...server.args] } : {}),
           ...(server.env ? { env: { ...server.env } } : {}),
+          timeout: XINGMANG_MCP_TOOL_TIMEOUT_MS,
         };
       } else {
         sdkMcpServers[name] = {
           type: "http",
           url: server.url,
           ...(server.headers ? { headers: { ...server.headers } } : {}),
+          timeout: XINGMANG_MCP_TOOL_TIMEOUT_MS,
         };
       }
     }
@@ -540,6 +651,7 @@ export class CodexHostWorker {
     const env = buildSubprocessEnvironment(params.environment, {
       ...(params.apiKey ? { ANTHROPIC_API_KEY: params.apiKey } : {}),
       ...(params.baseUrl ? { ANTHROPIC_BASE_URL: params.baseUrl } : {}),
+      MCP_TOOL_TIMEOUT: String(XINGMANG_MCP_TOOL_TIMEOUT_MS),
       DISABLE_TELEMETRY: "1",
       DISABLE_ERROR_REPORTING: "1",
       DISABLE_AUTOUPDATER: "1",
@@ -564,7 +676,10 @@ export class CodexHostWorker {
   }
 
   #createDeepSeekAdapter(params: {
+    sessionId: string;
     model?: string;
+    contextWindow?: number;
+    maxTokens?: number;
     provider?: string;
     apiKey?: string;
     baseUrl?: string;
@@ -588,6 +703,11 @@ export class CodexHostWorker {
 
     if (params.baseUrl) {
       extraEnv.XINGMANG_MODEL_API_KEY = params.apiKey ?? "xingmang-local-key";
+      const resolvedMaxTokens =
+        params.maxTokens ??
+        (params.contextWindow !== undefined
+          ? Math.max(1, Math.min(8_192, Math.floor(params.contextWindow * 0.2)))
+          : undefined);
       customProvider = {
         provider: providerId,
         api: params.apiProtocol ?? "openai-completions",
@@ -597,6 +717,8 @@ export class CodexHostWorker {
           {
             id: modelId,
             name: modelId,
+            ...(params.contextWindow !== undefined ? { contextWindow: params.contextWindow } : {}),
+            ...(resolvedMaxTokens !== undefined ? { maxTokens: resolvedMaxTokens } : {}),
             input: ["text"],
           },
         ],
@@ -621,18 +743,22 @@ export class CodexHostWorker {
           ...(server.args ? { args: [...server.args] } : {}),
           ...(server.env ? { env: { ...server.env } } : {}),
           ...(server.cwd ? { cwd: server.cwd } : {}),
+          toolCallTimeoutMs: XINGMANG_MCP_TOOL_TIMEOUT_MS,
         };
       } else {
         dshMcpServers[name] = {
           transport: "streamable-http",
           url: server.url,
           ...(server.headers ? { headers: { ...server.headers } } : {}),
+          toolCallTimeoutMs: XINGMANG_MCP_TOOL_TIMEOUT_MS,
         };
       }
     }
 
     const isolation: DeepSeekIsolationOptions = {
       agentPreset: XINGMANG_DSH_AGENT_PRESET,
+      dshHomeDir: this.#history.dshHomeDir(params.sessionId),
+      keepDshHomeOnDispose: true,
       mcpServers: dshMcpServers,
       allowedTools: params.allowedTools,
       ...(customProvider ? { customProvider } : {}),
@@ -671,7 +797,7 @@ export class CodexHostWorker {
           : "workspace-write",
     );
 
-    if (params.engine === "claude" && params.nativeResumeSessionId) {
+    if (params.nativeResumeSessionId) {
       return {
         kind: "resume",
         cwd: params.cwd,
@@ -680,7 +806,9 @@ export class CodexHostWorker {
           nativeSessionId: params.nativeResumeSessionId,
           formatVersion: 1,
         }),
-        ...(params.model ? { model: harnessModelRefSchema.parse({ id: params.model }) } : {}),
+        ...(params.engine === "claude" && params.model
+          ? { model: harnessModelRefSchema.parse({ id: params.model }) }
+          : {}),
         permissionModeId,
       };
     }
@@ -756,6 +884,7 @@ export class CodexHostWorker {
     if (!entry) {
       throw new Error(`Session ${command.sessionId} is not open`);
     }
+    this.#cancelPendingApprovalsForSession(command.sessionId, "Turn stopped by user");
     if (entry.activeTurn) {
       await entry.session.execute({
         type: "turn.cancel",
@@ -777,7 +906,6 @@ export class CodexHostWorker {
     if (!pending) {
       throw new Error(`No pending approval request with id ${command.approvalId}`);
     }
-    clearTimeout(pending.timeout);
     this.#pendingApprovals.delete(command.approvalId);
     pending.resolve({
       decision: command.decision,
@@ -816,6 +944,23 @@ export class CodexHostWorker {
     });
   }
 
+  async #handleDeleteSession(
+    command: Extract<WorkerCommand, { type: "deleteSession" }>,
+  ): Promise<void> {
+    const entry = this.#sessions.get(command.sessionId);
+    if (entry) {
+      this.#sessions.delete(command.sessionId);
+      await this.#closeSessionEntry(entry);
+    }
+    await this.#history.delete(command.sessionId);
+    this.#emit({
+      type: "done",
+      requestId: command.id,
+      command: "deleteSession",
+      sessionId: command.sessionId,
+    });
+  }
+
   async #pumpSessionOutputs(entry: ActiveSession): Promise<void> {
     try {
       for await (const output of entry.session.outputs) {
@@ -832,6 +977,7 @@ export class CodexHostWorker {
         });
       }
     } finally {
+      this.#cancelPendingApprovalsForSession(entry.sessionId, "Session disconnected");
       if (entry.activeTurn) {
         const dangling = entry.activeTurn;
         entry.activeTurn = null;
@@ -857,7 +1003,7 @@ export class CodexHostWorker {
     const event = output.event;
     switch (event.type) {
       case "session.state.changed": {
-        if (entry.engine === "claude" && event.state.nativeRef?.nativeSessionId) {
+        if (event.state.nativeRef?.nativeSessionId) {
           await this.#history
             .setVendorSessionId(entry.sessionId, event.state.nativeRef.nativeSessionId)
             .catch(() => undefined);
@@ -1022,6 +1168,7 @@ export class CodexHostWorker {
       }
       case "session.faulted": {
         entry.lastError = event.error;
+        this.#cancelPendingApprovalsForSession(entry.sessionId, "Session disconnected");
         if (entry.activeTurn) {
           const turn = entry.activeTurn;
           entry.activeTurn = null;
@@ -1060,24 +1207,13 @@ export class CodexHostWorker {
     }
 
     const approvalId = `adapter-${randomUUID()}`;
-    const allowAction =
-      interaction.actions.find((action) => action.effect === "allowOnce") ??
-      interaction.actions.find((action) => action.effect !== "deny");
-    const denyAction =
-      interaction.actions.find((action) => action.effect === "deny") ?? interaction.actions[0];
 
     const decisionPromise = new Promise<{ decision: "allow" | "deny"; reason?: string }>((resolve) => {
-      const timeout = setTimeout(() => {
-        this.#pendingApprovals.delete(approvalId);
-        resolve({ decision: "deny", reason: "Approval request timed out" });
-      }, DEFAULT_APPROVAL_TIMEOUT_MS);
-      timeout.unref();
       this.#pendingApprovals.set(approvalId, {
         approvalId,
         sessionId: entry.sessionId,
         source: "adapter",
         resolve,
-        timeout,
       });
     });
 
@@ -1092,12 +1228,21 @@ export class CodexHostWorker {
     });
 
     const outcome = await decisionPromise;
-    const chosenAction = outcome.decision === "allow" ? allowAction ?? denyAction : denyAction;
-    if (chosenAction) {
+    const selection = selectAdapterApprovalAction(interaction.actions, outcome.decision);
+    if (selection.deniedReason) {
+      this.#emit({
+        type: "error",
+        sessionId: entry.sessionId,
+        ...(entry.activeTurn ? { requestId: entry.activeTurn.requestId } : {}),
+        code: "approvalScopeRejected",
+        message: selection.deniedReason,
+      });
+    }
+    if (selection.action) {
       await entry.session.execute({
         type: "interaction.respond",
         interactionId: interaction.interactionId,
-        response: { type: "approval", actionId: chosenAction.id },
+        response: { type: "approval", actionId: selection.action.id },
       });
     }
   }
@@ -1143,6 +1288,10 @@ export class CodexHostWorker {
     const server = createServer((req, res) => {
       void this.#handleBridgeRequest(req, res);
     });
+    // Wait indefinitely for customer approval until user responds, stops, closes, or disconnects.
+    server.requestTimeout = 0;
+    server.headersTimeout = 0;
+    server.setTimeout(0);
     await new Promise<void>((resolve, reject) => {
       server.once("error", reject);
       server.listen(0, "127.0.0.1", () => {
@@ -1204,15 +1353,8 @@ export class CodexHostWorker {
 
     const approvalId = `mcp-${randomUUID()}`;
     const outcome = await new Promise<{ decision: "allow" | "deny"; reason?: string }>((resolve) => {
-      const timeout = setTimeout(() => {
-        this.#pendingApprovals.delete(approvalId);
-        resolve({ decision: "deny", reason: "Approval timed out" });
-      }, DEFAULT_APPROVAL_TIMEOUT_MS);
-      timeout.unref();
-
       req.once("close", () => {
         if (!res.writableEnded) {
-          clearTimeout(timeout);
           this.#pendingApprovals.delete(approvalId);
           resolve({ decision: "deny", reason: "Bridge client disconnected" });
         }
@@ -1223,7 +1365,6 @@ export class CodexHostWorker {
         sessionId: payload.sessionId,
         source: "xingmang-mcp",
         resolve,
-        timeout,
       });
 
       this.#emit({
@@ -1250,15 +1391,18 @@ export class CodexHostWorker {
     res.end(JSON.stringify(body));
   }
 
-  async #closeSessionEntry(entry: ActiveSession): Promise<void> {
-    entry.closing = true;
+  #cancelPendingApprovalsForSession(sessionId: string, reason: string): void {
     for (const [approvalId, pending] of this.#pendingApprovals.entries()) {
-      if (pending.sessionId === entry.sessionId) {
-        clearTimeout(pending.timeout);
+      if (pending.sessionId === sessionId) {
         this.#pendingApprovals.delete(approvalId);
-        pending.resolve({ decision: "deny", reason: "Session closed" });
+        pending.resolve({ decision: "deny", reason });
       }
     }
+  }
+
+  async #closeSessionEntry(entry: ActiveSession): Promise<void> {
+    entry.closing = true;
+    this.#cancelPendingApprovalsForSession(entry.sessionId, "Session closed");
     await entry.session.close().catch(() => undefined);
     await entry.closedPromise.catch(() => undefined);
     await entry.adapter.close().catch(() => undefined);

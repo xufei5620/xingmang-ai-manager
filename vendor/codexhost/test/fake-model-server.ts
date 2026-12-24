@@ -122,12 +122,34 @@ export class FakeModelServer {
     const reply = await this.#responder(recorded, index);
     const model = typeof body.model === "string" ? body.model : "fake-model";
     const stream = body.stream === true;
+    const estimatedInputTokens = Math.max(
+      10,
+      Math.ceil((JSON.stringify(messages).length + systemText.length) / 3),
+    );
+    const estimatedOutputTokens =
+      reply.type === "text"
+        ? Math.max(5, Math.ceil(reply.text.length / 3))
+        : Math.max(5, Math.ceil(JSON.stringify(reply.calls).length / 3));
 
     if (urlPath.endsWith("/messages")) {
-      this.#writeAnthropicResponse(res, model, stream, reply);
+      this.#writeAnthropicResponse(
+        res,
+        model,
+        stream,
+        reply,
+        estimatedInputTokens,
+        estimatedOutputTokens,
+      );
       return;
     }
-    this.#writeOpenAiResponse(res, model, stream, reply);
+    this.#writeOpenAiResponse(
+      res,
+      model,
+      stream,
+      reply,
+      estimatedInputTokens,
+      estimatedOutputTokens,
+    );
   }
 
   #writeOpenAiResponse(
@@ -135,7 +157,14 @@ export class FakeModelServer {
     model: string,
     stream: boolean,
     reply: FakeModelTurnAction,
+    promptTokens: number,
+    completionTokens: number,
   ): void {
+    const usage = {
+      prompt_tokens: promptTokens,
+      completion_tokens: completionTokens,
+      total_tokens: promptTokens + completionTokens,
+    };
     const id = `chatcmpl-${String(this.#requests.length)}`;
     if (!stream) {
       res.statusCode = 200;
@@ -154,7 +183,7 @@ export class FakeModelServer {
                 finish_reason: "stop",
               },
             ],
-            usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+            usage,
           }),
         );
       } else {
@@ -182,7 +211,7 @@ export class FakeModelServer {
                 finish_reason: "tool_calls",
               },
             ],
-            usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+            usage,
           }),
         );
       }
@@ -212,7 +241,7 @@ export class FakeModelServer {
       sendChunk({
         ...base,
         choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
-        usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+        usage,
       });
     } else {
       sendChunk({
@@ -240,7 +269,7 @@ export class FakeModelServer {
       sendChunk({
         ...base,
         choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
-        usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+        usage,
       });
     }
 
@@ -253,6 +282,8 @@ export class FakeModelServer {
     model: string,
     stream: boolean,
     reply: FakeModelTurnAction,
+    inputTokens: number,
+    outputTokens: number,
   ): void {
     const id = `msg_${String(this.#requests.length)}`;
     const content =
@@ -278,7 +309,7 @@ export class FakeModelServer {
           content,
           stop_reason: stopReason,
           stop_sequence: null,
-          usage: { input_tokens: 10, output_tokens: 5 },
+          usage: { input_tokens: inputTokens, output_tokens: outputTokens },
         }),
       );
       return;
@@ -300,7 +331,7 @@ export class FakeModelServer {
         content: [],
         stop_reason: null,
         stop_sequence: null,
-        usage: { input_tokens: 10, output_tokens: 0 },
+        usage: { input_tokens: inputTokens, output_tokens: 0 },
       },
     });
 
@@ -340,7 +371,7 @@ export class FakeModelServer {
     writeEvent("message_delta", {
       type: "message_delta",
       delta: { stop_reason: stopReason, stop_sequence: null },
-      usage: { output_tokens: 5 },
+      usage: { output_tokens: outputTokens },
     });
     writeEvent("message_stop", { type: "message_stop" });
     res.end();

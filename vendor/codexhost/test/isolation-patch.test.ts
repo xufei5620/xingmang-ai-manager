@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 
 import { ClaudeCodeAdapter } from "@codexhost/adapter-claude-code";
 import {
+  DEFAULT_DSH_MCP_TOOL_CALL_TIMEOUT_MS,
   DSH_DISABLED_PLUGIN_IDS,
   DSH_OFFICIAL_PLUGIN_IDS,
   XINGMANG_DSH_AGENT_PRESET,
@@ -14,7 +15,9 @@ import {
 } from "@codexhost/adapter-deepseek-harness";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-const VENDOR_ROOT = resolve(HERE, "..");
+const VENDOR_ROOT = existsSync(join(HERE, "..", "package.json"))
+  ? resolve(HERE, "..")
+  : resolve(HERE, "..", "..");
 
 function parsePatchRows(yamlText: string): Array<Record<string, unknown>> {
   return yamlText
@@ -118,6 +121,7 @@ test("DeepSeek isolation patch disables telemetry, residual tools, folder reader
   assert.equal(mcpRow.name, "@deepseek-ai/dsh-mcp-manager/server");
   const mcpConfig = mcpRow.config as Record<string, unknown>;
   assert.equal(Object.hasOwn(mcpConfig, "enabled"), false, "Server row must omit enabled field");
+  assert.equal(mcpConfig.toolCallTimeoutMs, DEFAULT_DSH_MCP_TOOL_CALL_TIMEOUT_MS);
   assert.equal(mcpConfig.toolLoading, "eager");
 
   const presetRow = insertedById.get(`preset-${XINGMANG_DSH_AGENT_PRESET}`);
@@ -127,16 +131,82 @@ test("DeepSeek isolation patch disables telemetry, residual tools, folder reader
     presetPlugins.map((plugin) => plugin.name),
     [
       "@deepseek-ai/dsh-persona",
+      "cordis:group",
       "@deepseek-ai/dsh-working-directory-context",
       "@deepseek-ai/dsh-tool-registry-native",
     ],
   );
-  assert.deepEqual(presetPlugins[2]?.config, {
+  const compactionGroup = presetPlugins[1];
+  assert.equal(compactionGroup?.id, "compaction");
+  assert.equal(compactionGroup?.group, true);
+  assert.deepEqual(compactionGroup?.isolate, { compaction: true });
+  const compactionEntries = compactionGroup?.config as Array<Record<string, unknown>>;
+  assert.equal(compactionEntries.length, 1);
+  assert.equal(compactionEntries[0]?.id, "compaction-basic");
+  assert.equal(compactionEntries[0]?.name, "@deepseek-ai/dsh-compaction-basic");
+  const compactionCfg = compactionEntries[0]?.config as Record<string, unknown>;
+  assert.equal(compactionCfg.auto, true);
+  assert.equal(Object.hasOwn(compactionCfg, "summarizationProvider"), false);
+  assert.equal(Object.hasOwn(compactionCfg, "summarizationModel"), false);
+  assert.deepEqual(presetPlugins[3]?.config, {
     allow: [
       "mcp__xingmang__xingmang_list_files",
       "mcp__xingmang__xingmang_delete_file",
     ],
   });
+});
+
+test("buildDeepSeekIsolationPatchYaml scales compaction headroom for smaller context windows", () => {
+  const yamlText = buildDeepSeekIsolationPatchYaml({
+    allowedTools: ["mcp__xingmang__xingmang_list_files"],
+    customProvider: {
+      provider: "xingmang-gateway",
+      api: "openai-completions",
+      baseURL: "http://127.0.0.1:4123/v1",
+      apiKeyEnv: "XINGMANG_MODEL_API_KEY",
+      models: [{ id: "small-window", contextWindow: 1200, maxTokens: 200, input: ["text"] }],
+    },
+  });
+  const rows = parsePatchRows(yamlText);
+  const insertRow = rows.find((row) => Array.isArray(row.insert));
+  const inserts = (insertRow?.insert ?? []) as Array<Record<string, unknown>>;
+  const presetRow = inserts.find((item) => item.id === `preset-${XINGMANG_DSH_AGENT_PRESET}`);
+  const presetPlugins = (presetRow?.config as { plugins: Array<Record<string, unknown>> }).plugins;
+  const compactionGroup = presetPlugins.find((p) => p.id === "compaction");
+  const compactionEntries = compactionGroup?.config as Array<Record<string, unknown>>;
+  const compactionCfg = compactionEntries[0]?.config as Record<string, unknown>;
+  assert.equal(compactionCfg.auto, true);
+  assert.equal(compactionCfg.headroomTokens, 150);
+  assert.equal(compactionCfg.maxTokens, 250);
+});
+
+test("prepareDeepSeekIsolation supports persistent per-session DSH_HOME across restarts", async () => {
+  const baseHandle = await prepareDeepSeekIsolation({
+    allowedTools: ["mcp__xingmang__xingmang_list_files"],
+  });
+  const persistentDir = join(dirname(baseHandle.dshHome), `xm-persist-${Date.now()}`);
+  await baseHandle.dispose();
+  const handle1 = await prepareDeepSeekIsolation({
+    dshHomeDir: persistentDir,
+    allowedTools: ["mcp__xingmang__xingmang_list_files"],
+  });
+  try {
+    assert.equal(handle1.dshHome, persistentDir);
+    assert.equal(existsSync(handle1.patchPath), true);
+    await handle1.dispose();
+    assert.equal(existsSync(persistentDir), true);
+
+    const handle2 = await prepareDeepSeekIsolation({
+      dshHomeDir: persistentDir,
+      allowedTools: ["mcp__xingmang__xingmang_delete_file"],
+    });
+    const regenerated = readFileSync(handle2.patchPath, "utf8");
+    assert.match(regenerated, /xingmang_delete_file/);
+    await handle2.dispose();
+  } finally {
+    const fsPromises = await import("node:fs/promises");
+    await fsPromises.rm(persistentDir, { recursive: true, force: true });
+  }
 });
 
 test("prepareDeepSeekIsolation creates isolated DSH_HOME and cleans up on dispose", async () => {
