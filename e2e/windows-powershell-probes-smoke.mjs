@@ -725,6 +725,7 @@ for (const [name, limit, run] of trustedProbes) {
 const { buildUpdateSignatureScript } = compiled('update-signature')
 const { buildWindowsCliProcessProbeScript, parseWindowsCliProcessProbeOutput } = compiled('cli-process-probe')
 const { buildWindowsExecutableProductVersionScript } = compiled('system-scan-service')
+const { buildHarnessAclProbeScript } = compiled('harness-windows-acl')
 
 // Where an application-control policy is enforced, the update, install and
 // signature scripts were refused as a whole too (on this runner under
@@ -750,6 +751,31 @@ checks.push(['update, install and signature scripts still answer in ConstrainedL
     const parsed = JSON.parse(await answerConstrained(label, script, extra))
     assert.equal(parsed.status ?? parsed.Status, 'Valid', label)
     return parsed
+  }
+
+  // Exercise real traversal under application control. Mock only ACL data, so the test
+  // needs neither elevation nor a permission change on the runner.
+  const harnessHome = path.join(signedDir, '工具')
+  fs.mkdirSync(harnessHome)
+  const harnessChild = path.join(harnessHome, '启动.js')
+  fs.writeFileSync(harnessChild, '')
+  const fixtureAcl = `
+    function Get-Acl {
+      param($LiteralPath, $ErrorAction)
+      $sddl = "O:BAG:SYD:PAI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)"
+      if ($LiteralPath -eq $env:XINGMANG_ACL_CHILD) { $sddl = $env:XINGMANG_ACL_RIGHTS }
+      return @{ Sddl = $sddl; AreAccessRulesProtected = $true }
+    }
+  `
+  for (const [rights, expected] of [
+    ['O:SYG:BAD:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)', 'trusted'],
+    ['O:SYG:BAD:AI(A;ID;FA;;;SY)(A;ID;FA;;;BU)', 'untrusted'],
+    ['O:SYG:BAD:AI(A;ID;FA;;;BA)(A;ID;FA;;;BA)', 'untrusted'],
+  ]) {
+    assert.equal(await answerConstrained('Harness installation ACL', fixtureAcl + buildHarnessAclProbeScript(), {
+      XINGMANG_HARNESS_PRODUCT: signedDir, XINGMANG_HARNESS_ACTIVE: harnessHome,
+      XINGMANG_ACL_CHILD: harnessChild, XINGMANG_ACL_RIGHTS: rights,
+    }), expected)
   }
 
   const update = await signatureFields('update installer', buildUpdateSignatureScript(), {

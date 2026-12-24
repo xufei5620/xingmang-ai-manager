@@ -91,7 +91,8 @@ function claimsConflict(left: InstallationQueueClaims, right: InstallationQueueC
   return false
 }
 
-const runtimeInstallKeys = new Set(['runtime:node', 'runtime:python', 'runtime:git'])
+// Harness 安装期间可能需要替换 Node.js，须和独立装运行环境一样独占 runtime、npm、setup。
+const runtimeInstallKeys = new Set(['runtime:node', 'runtime:python', 'runtime:git', 'runtime:harness'])
 const codexDesktopChangeKeys = new Set(['desktop:codex:install', 'desktop:codex:uninstall', 'desktop:codex:reset'])
 const leftoverCleanupKeys = new Set(['maintenance:install-leftovers', 'maintenance:install-leftovers-manual'])
 const extensionCommandKeyPattern = /^extension:([^:]+):\d+$/
@@ -141,6 +142,7 @@ export function resolveInstallationQueueClaims(key: string): InstallationQueueCl
   }
   const extensionCommand = extensionCommandKeyPattern.exec(key)
   if (extensionCommand) return { claims: [shared(`program:${extensionCommand[1]}`), shared('runtime')] }
+  if (key.startsWith('cli:configure:harness:')) return { claims: [exclusive('tool:harness'), shared('runtime')] }
   // 各家命令行工具、手机遥控起的 Codex、Antigravity 命令行的「打开」都是 cli:launch:<工具>:…。
   const cliLaunch = /^cli:launch:([^:]+)(?::|$)/.exec(key)
   if (cliLaunch) return { claims: [exclusive(`tool:${cliLaunch[1]}`), shared('runtime')] }

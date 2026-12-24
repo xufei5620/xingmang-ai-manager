@@ -1,0 +1,389 @@
+import { createHash } from 'node:crypto'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import fc from 'fast-check'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import * as bounded from './bounded-file'
+import * as commands from './command-runner'
+import * as managedPaths from './managed-cli-paths'
+import * as managedTrust from './managed-path-trust'
+import * as trustedTemp from './trusted-temp'
+import * as elevation from './windows-elevation'
+import {
+  assertOfficialHarnessLock,
+  ensureHarnessInstallation,
+  inspectHarnessInstallation,
+  resolveHarnessNpmCli,
+  type HarnessInstallOptions,
+} from './harness-install'
+
+const version = '0.3.0-rc.4'
+const name = '@deepseek-ai/dsh'
+const integrity = 'sha512-oFCpk2UMNSwwVECCq7HIbOD7zwg7z9CXkaDKXhUd00AdsE7fG6WFd4P32AN+qmO+uwvloK5QqHMReu1823p37Q=='
+const release = { name, version, dist: { integrity } }
+const tarball = 'https://registry.npmjs.org/@deepseek-ai/dsh/-/dsh-0.3.0-rc.4.tgz'
+const fakeEntrypoint = 'test entry only'
+const fakeDigest = createHash('sha256').update(fakeEntrypoint).digest('hex')
+const pinned: Record<string, string> = {
+  'dsh/lib/bin.js': 'd35e3bd512c438ff509e4b0d0a39fc63d07076d340ea9d6a2a848c3a7c7e74ce',
+  'dsh/lib/bin-W6I3O0EG.js': '2bd4d727edb90f1cd333a524685292ef1c7a874986bbd0543deb984e3d0d7002',
+  'dsh-acp-app/lib/index.js': '814b0fe8f32468f50a24ef35bdf69a8399c6a6de2bb7750930497a8fa6fb9227',
+  'dsh/lib/profile-boot.js': 'efa76c2a5a607adf80264a627fce1c2778569420c4035dd1a8d7ee27712f30fb',
+  'dsh/lib/profile-boot-CNviJeja.js': '7c882bae3a49075290d18406abaad00e1a4ac8c4225c610db4028d51aada4a81',
+  'dsh-acp-app/cordis.patch.yml': 'b2191971be86e253c4a53b27aaa5951a36b31721abad4fbd2e06352f2898cfa0',
+  'dsh-acp/lib/index.js': '724a2e3858eb7c89be61f83e2f93d746e8174e5a0304f8501f6ba9d815281289',
+  'dsh-app-boot/lib/index.js': '97f6fdd5beb6eaa9765ed113c090ce3385f23e0891748ea167237cd9799efbfe',
+}
+const directories: string[] = []
+
+afterEach(async () => {
+  vi.restoreAllMocks()
+  vi.unstubAllEnvs()
+  await Promise.all(directories.splice(0).map((dir) => fs.promises.rm(dir, { recursive: true, force: true })))
+})
+
+async function fixture() {
+  const root = await fs.promises.realpath(await fs.promises.mkdtemp(path.join(os.tmpdir(), 'xm-harness-')))
+  directories.push(root)
+  const node = path.join(root, 'bin', process.platform === 'win32' ? 'node.exe' : 'node')
+  const npm = path.join(root, process.platform === 'win32' ? 'bin' : 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js')
+  for (const target of [node, npm]) {
+    await fs.promises.mkdir(path.dirname(target), { recursive: true })
+    await fs.promises.writeFile(target, 'not executable', { mode: 0o700 })
+  }
+  // On POSIX the fixture lives below a shared temp directory. Production roots must pass the real trust check.
+  vi.spyOn(commands, 'isTrustedHighIntegrityExecutable').mockReturnValue(true)
+  const digest = bounded.readBoundedFileDigest
+  vi.spyOn(bounded, 'readBoundedFileDigest').mockImplementation(async (...args) => {
+    const result = await digest(...args)
+    const relative = args[0].split(path.sep).join('/').split('/node_modules/@deepseek-ai/').at(-1)!
+    if (result.sha256 === fakeDigest && pinned[relative]) {
+      return { ...result, sha256: pinned[relative] }
+    }
+    return result
+  })
+  const packages: Record<string, unknown> = {
+    '': { dependencies: { [name]: version } },
+    [`node_modules/${name}`]: { version, integrity, resolved: tarball },
+    [`node_modules/${name}-acp-app`]: {
+      version,
+      integrity: 'sha512-LA9GQErmaierGtPlxqDNz2vNoSw5cEBltIzALYOMGzTP3N35IPnHpZUWftbS5H1d2V8pk/udn6yx1IE3NMQrSQ==',
+      resolved: `https://registry.npmjs.org/@deepseek-ai/dsh-acp-app/-/dsh-acp-app-${version}.tgz`,
+    },
+    'node_modules/@deepseek-ai/dsh-acp': {
+      version,
+      integrity: 'sha512-7nlR0P2lRMwozoZqDziDDxrwBbcSOV1t3LpolBMsLC5lboyA5ysMjnJbHxtWLuOdTacUxbOD31NgkhAUIhp9pA==',
+      resolved: `https://registry.npmjs.org/@deepseek-ai/dsh-acp/-/dsh-acp-${version}.tgz`,
+    },
+    'node_modules/@deepseek-ai/dsh-app-boot': {
+      version,
+      integrity: 'sha512-omNGDt9ASG++NbKPl1/lavpeHuQiipQwCWl/e3ZGgjb0Fx0aULRKVYwNX179Cpn5oGT+ObiVickEx+d9xqvWfQ==',
+      resolved: `https://registry.npmjs.org/@deepseek-ai/dsh-app-boot/-/dsh-app-boot-${version}.tgz`,
+    },
+  }
+  const fetchMetadata = vi.fn<typeof fetch>(async () => Response.json(release))
+  const execute = vi.fn<typeof commands.runCommand>(async (spec, options) => {
+    const cwd = options!.cwd!
+    if (spec.argv[1] === 'install') {
+      await fs.promises.writeFile(path.join(cwd, 'package-lock.json'), JSON.stringify({ lockfileVersion: 3, packages }))
+    } else if (spec.argv[1] === 'ci') {
+      const pkg = path.join(cwd, 'node_modules', name)
+      await fs.promises.mkdir(path.join(pkg, 'lib'), { recursive: true })
+      await fs.promises.writeFile(path.join(pkg, 'package.json'), JSON.stringify({ name, version, bin: { dsh: 'lib/bin.js' } }))
+      for (const relative of Object.keys(pinned)) {
+        const file = path.join(path.dirname(pkg), relative)
+        await fs.promises.mkdir(path.dirname(file), { recursive: true })
+        await fs.promises.writeFile(file, fakeEntrypoint)
+      }
+    }
+    return {
+      executable: spec.executable, argv: [...spec.argv], exitCode: 0, signal: null,
+      stderr: '', stdout: 'v24.22.3\n', outputBytes: 10, durationMs: 1,
+    }
+  })
+  const options: HarnessInstallOptions = {
+    userDataDirectory: path.join(root, 'app data'),
+    windowsExecutionMode: 'same-user',
+    nodeExecutable: node,
+    registryMetadataFetch: fetchMetadata,
+    executeCommand: execute,
+  }
+  return { options, node, npm, execute, fetchMetadata, packages }
+}
+
+describe('official DeepSeek Harness installation', () => {
+  it('installs only the pinned chat package with the selected Node and isolated npm settings, then reuses it offline', async () => {
+    vi.stubEnv('NODE_OPTIONS', '--require=untrusted')
+    vi.stubEnv('NPM_CONFIG_USERCONFIG', 'customer-npmrc')
+    vi.stubEnv('DEEPSEEK_API_KEY', 'customer-key')
+    vi.stubEnv('DSH_HOME', 'customer-home')
+    const { options, node, npm, execute, fetchMetadata } = await fixture()
+    expect(await inspectHarnessInstallation(options)).toBeNull()
+    expect(fs.existsSync(options.userDataDirectory)).toBe(false)
+    const result = await ensureHarnessInstallation(options)
+    expect(result.version).toBe(version)
+    expect(result.entrypoint).toBe(path.join(options.userDataDirectory, 'harness', 'dsh', version, 'node_modules', name, 'lib', 'bin.js'))
+    expect(fetchMetadata).toHaveBeenCalledTimes(1)
+    expect(decodeURIComponent(String(fetchMetadata.mock.calls[0][0]))).toBe(`https://registry.npmjs.org/${name}/${version}`)
+    expect(fetchMetadata.mock.calls[0][1]).toMatchObject({ redirect: 'error' })
+    expect(execute.mock.calls.map(([spec]) => spec.argv[1] ?? spec.argv[0])).toEqual(['--version', 'install', 'ci'])
+    for (const [spec, run] of execute.mock.calls) {
+      expect(spec.executable).toBe(node)
+      expect(run?.env).toBeDefined()
+      expect(JSON.stringify(run?.env)).not.toMatch(/customer-|untrusted/)
+      if (spec.argv[0] === '--version') continue
+      expect(spec.argv[0]).toBe(npm)
+      expect(spec.argv).toEqual(expect.arrayContaining([
+        '--ignore-scripts', '--bin-links=false',
+        spec.argv[1] === 'install' ? '--registry=https://registry.npmjs.org' : '--registry=https://registry.npmmirror.com',
+        '--allow-directory=none', '--allow-file=none', '--allow-git=none', '--allow-remote=none',
+        expect.stringMatching(/^--userconfig=/), expect.stringMatching(/^--globalconfig=/), expect.stringMatching(/^--cache=/),
+      ]))
+      expect(spec.argv).not.toContain('--global')
+      expect(spec.argv).not.toContain('-g')
+      expect(fs.existsSync(run!.cwd!)).toBe(false)
+    }
+    expect(execute.mock.calls[1][0].argv).toContain('--package-lock-only')
+    const root = path.join(options.userDataDirectory, 'harness', 'dsh', version)
+    expect(JSON.parse(await fs.promises.readFile(path.join(root, 'package.json'), 'utf8')).dependencies).toEqual({ [name]: version })
+    expect(await inspectHarnessInstallation(options)).toEqual(result)
+    expect(await ensureHarnessInstallation(options)).toEqual(result)
+    expect(fetchMetadata).toHaveBeenCalledTimes(1)
+    expect(execute.mock.calls.filter(([spec]) => spec.argv.includes('ci'))).toHaveLength(1)
+  })
+
+  it('uses the verified official lock for both downloads and falls back when the mirror times out', async () => {
+    const { options, execute } = await fixture()
+    const original = execute.getMockImplementation()!
+    const locks: string[] = []
+    execute.mockImplementation(async (spec, run) => {
+      if (spec.argv[1] === 'ci') {
+        locks.push(await fs.promises.readFile(path.join(run!.cwd!, 'package-lock.json'), 'utf8'))
+        if (locks.length === 1) throw new Error('ETIMEDOUT')
+      }
+      return original(spec, run)
+    })
+    await ensureHarnessInstallation({ ...options, networkRegion: 'mainland-china' })
+    const downloads = execute.mock.calls.map(([spec]) => spec.argv).filter((argv) => argv[1] === 'ci')
+    expect(downloads.map((argv) => argv.find((arg) => arg.startsWith('--registry=')))).toEqual([
+      '--registry=https://registry.npmmirror.com', '--registry=https://registry.npmjs.org',
+    ])
+    expect(downloads.every((argv) => argv.includes('--replace-registry-host=always'))).toBe(true)
+    expect(locks[0]).toBe(locks[1])
+  })
+
+  it('uses the official registry first outside mainland China and stops on integrity failure', async () => {
+    const { options, execute } = await fixture()
+    const original = execute.getMockImplementation()!
+    execute.mockImplementation(async (spec, run) => {
+      if (spec.argv[1] === 'ci') throw new Error('EINTEGRITY')
+      return original(spec, run)
+    })
+    await expect(ensureHarnessInstallation({ ...options, networkRegion: 'outside-mainland-china' })).rejects.toThrow()
+    expect(execute.mock.calls).toHaveLength(3)
+    expect(execute.mock.calls[2][0].argv).toContain('--registry=https://registry.npmjs.org')
+    await expect(inspectHarnessInstallation(options)).resolves.toBeNull()
+  })
+
+  it('does not report ready if the launcher exists but the ACP session bridge is missing', async () => {
+    const { options } = await fixture()
+    const { entrypoint } = await ensureHarnessInstallation(options)
+    const bridge = path.resolve(path.dirname(entrypoint), '../../dsh-acp/lib/index.js')
+    await fs.promises.rm(bridge, { force: true })
+    await expect(inspectHarnessInstallation(options)).resolves.toBeNull()
+  })
+
+  it('rejects a changed official digest even when its shape is valid', async () => {
+    const { options, execute, fetchMetadata } = await fixture()
+    fetchMetadata.mockResolvedValueOnce(Response.json({ name, version, dist: { integrity: `sha512-${Buffer.alloc(64).toString('base64')}` } }))
+    await expect(ensureHarnessInstallation(options)).rejects.toThrow()
+    expect(execute.mock.calls.some(([spec]) => spec.argv.includes('install'))).toBe(false)
+    expect(await inspectHarnessInstallation(options)).toBeNull()
+  })
+
+  it('rejects arbitrary substitutions in a transitive tarball URL with random inputs', async () => {
+    const { packages } = await fixture()
+    const resolved = 'https://registry.npmjs.org/example/-/example-1.0.0.tgz'
+    const lock = (url: string) => JSON.stringify({ packages: {
+      ...packages, 'node_modules/example': { version: '1.0.0', integrity, resolved: url },
+    } })
+    expect(() => assertOfficialHarnessLock(lock(resolved))).not.toThrow()
+    fc.assert(fc.property(fc.string({ minLength: 1 }), fc.integer({ min: 0, max: resolved.length }), (text, offset) => {
+      const modified = resolved.slice(0, offset) + text + resolved.slice(offset)
+      expect(() => assertOfficialHarnessLock(lock(modified))).toThrow()
+    }))
+  })
+
+  it.each(['foreign origin', 'different integrity', 'community terminal'])('rejects a lock with %s before npm ci', async (what) => {
+    const { options, execute, packages } = await fixture()
+    if (what === 'community terminal') {
+      packages['node_modules/@deepseek-harness-tui/dsh-tui'] = { version: '1.0.0', integrity, resolved: 'https://registry.npmjs.org/@deepseek-harness-tui/dsh-tui/-/dsh-tui-1.0.0.tgz' }
+    } else {
+      packages[`node_modules/${name}`] = {
+        version, integrity: what === 'different integrity' ? `sha512-${Buffer.alloc(64).toString('base64')}` : integrity,
+        resolved: what === 'foreign origin' ? 'https://registry.npmjs.org.evil.test/pkg.tgz' : tarball,
+      }
+    }
+    await expect(ensureHarnessInstallation(options)).rejects.toThrow()
+    expect(execute.mock.calls.some(([spec]) => spec.argv.includes('ci'))).toBe(false)
+    expect(await inspectHarnessInstallation(options)).toBeNull()
+  })
+
+  it('never probes through an entrypoint changed to a hard link, a different script or a redirected bin', async () => {
+    const { options, execute } = await fixture()
+    const { entrypoint } = await ensureHarnessInstallation(options)
+    const manifest = path.join(path.dirname(entrypoint), '..', 'package.json')
+    await fs.promises.writeFile(entrypoint, 'changed script')
+    expect(await inspectHarnessInstallation(options)).toBeNull()
+    await fs.promises.writeFile(entrypoint, fakeEntrypoint)
+    const chunk = path.join(path.dirname(entrypoint), 'bin-W6I3O0EG.js')
+    await fs.promises.writeFile(chunk, 'tampered implementation')
+    expect(await inspectHarnessInstallation(options)).toBeNull()
+    await fs.promises.writeFile(chunk, fakeEntrypoint)
+    // Simulate the file's real lstat data with a second link. Windows AppContainer forbids link().
+    const entryStats = await fs.promises.lstat(entrypoint, { bigint: true })
+    const lstat = fs.promises.lstat
+    const probe = vi.spyOn(fs.promises, 'lstat').mockImplementation((async (file, flags) => {
+      if (file === entrypoint) return Object.assign(entryStats, { nlink: 2n })
+      return lstat(file, flags)
+    }) as typeof lstat)
+    expect(await inspectHarnessInstallation(options)).toBeNull()
+    probe.mockRestore()
+    await fs.promises.writeFile(manifest, JSON.stringify({ name, version, bin: { dsh: '../other.js' } }))
+    expect(await inspectHarnessInstallation(options)).toBeNull()
+    expect(execute).toHaveBeenCalledTimes(3)
+  })
+
+  it('rejects a relative node path and an unsupported runtime before contacting the registry', async () => {
+    const { options, execute, fetchMetadata } = await fixture()
+    await expect(ensureHarnessInstallation({ ...options, nodeExecutable: 'node' })).rejects.toThrow('Node.js')
+    expect(execute).not.toHaveBeenCalled()
+    const command = execute.getMockImplementation()!
+    execute.mockImplementationOnce(async (...args) => ({ ...await command(...args), stdout: 'v25.9.0' }))
+    await expect(ensureHarnessInstallation(options)).rejects.toThrow('Node.js')
+    expect(fetchMetadata).not.toHaveBeenCalled()
+  })
+
+  it('rejects an occupied version directory without disturbing unrelated files', async () => {
+    const { options, fetchMetadata } = await fixture()
+    const active = path.join(options.userDataDirectory, 'harness', 'dsh', version)
+    await fs.promises.mkdir(active, { recursive: true })
+    const foreign = path.join(active, 'customer.txt')
+    await fs.promises.writeFile(foreign, 'customer data')
+    await expect(ensureHarnessInstallation(options)).rejects.toThrow('未改动原文件')
+    expect(await fs.promises.readFile(foreign, 'utf8')).toBe('customer data')
+    expect(fetchMetadata).not.toHaveBeenCalled()
+  })
+
+  it('keeps unrelated files in an owned version directory when repairing a damaged entrypoint', async () => {
+    const { options, fetchMetadata } = await fixture()
+    const { entrypoint } = await ensureHarnessInstallation(options)
+    const extra = path.join(options.userDataDirectory, 'harness', 'dsh', version, 'customer.txt')
+    await fs.promises.writeFile(extra, 'customer data')
+    expect((await inspectHarnessInstallation(options))?.entrypoint).toBe(entrypoint)
+    await fs.promises.writeFile(entrypoint, 'needs repair')
+    await expect(ensureHarnessInstallation(options)).rejects.toThrow('未改动原文件')
+    expect(await fs.promises.readFile(extra, 'utf8')).toBe('customer data')
+    expect(await fs.promises.readFile(entrypoint, 'utf8')).toBe('needs repair')
+    expect(fetchMetadata).toHaveBeenCalledTimes(1)
+  })
+
+  it('reports a missing npm CLI with a repair instruction before fetching anything', async () => {
+    const { options, node, npm, fetchMetadata } = await fixture()
+    expect(await resolveHarnessNpmCli(node, options)).toBe(npm)
+    await fs.promises.unlink(npm)
+    await expect(resolveHarnessNpmCli(node, options)).rejects.toThrow(/npm.*重新安装 Node\.js/)
+    await expect(ensureHarnessInstallation(options)).rejects.toThrow(/npm.*重新安装 Node\.js/)
+    expect(fetchMetadata).not.toHaveBeenCalled()
+  })
+
+  it.runIf(process.platform === 'win32')('verifies existing machine ACLs without changing them on a cold start', async () => {
+    const { options, fetchMetadata, execute } = await fixture()
+    const installed = await ensureHarnessInstallation(options)
+    const product = path.dirname(options.userDataDirectory)
+    const active = path.join(options.userDataDirectory, 'harness', 'dsh', version)
+    vi.spyOn(managedPaths, 'managedProductRoot').mockReturnValue(product)
+    vi.spyOn(managedPaths, 'managedCliRoot').mockReturnValue(options.userDataDirectory)
+    const harden = vi.spyOn(trustedTemp, 'ensureTrustedDirectory').mockRejectedValue(new Error('must not write'))
+    const register = vi.spyOn(managedTrust, 'registerTrustedManagedWindowsRoot').mockImplementation(() => {})
+    vi.mocked(commands.isTrustedHighIntegrityExecutable).mockImplementation((file) =>
+      register.mock.calls.some(([root]) => file === root || file.startsWith(root + path.sep)))
+    vi.spyOn(elevation, 'resolveWindowsPowerShellExecutable').mockReturnValue('C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe')
+    vi.spyOn(commands, 'trustedCommandEnvironment').mockImplementation((env) => ({ ...env, MARKER: 'trusted' }))
+    const commandResult = await execute.mock.results[0].value
+    const probe = vi.spyOn(commands, 'runCommand')
+      .mockRejectedValueOnce(new Error('untrusted child ACL'))
+      .mockResolvedValueOnce({ ...commandResult, stdout: 'unknown' })
+      .mockResolvedValueOnce({ ...commandResult, stdout: 'trusted' })
+    const machine = { ...options, windowsExecutionMode: 'trusted-only' as const }
+    await expect(inspectHarnessInstallation(machine)).resolves.toBeNull()
+    await expect(inspectHarnessInstallation(machine)).resolves.toBeNull()
+    expect(register).not.toHaveBeenCalled()
+    await expect(inspectHarnessInstallation(machine)).resolves.toEqual(installed)
+    expect(register).toHaveBeenCalledExactlyOnceWith(active)
+    expect(harden).not.toHaveBeenCalled()
+    expect(fetchMetadata).toHaveBeenCalledTimes(1)
+    expect(probe.mock.calls[0][1]).toMatchObject({
+      trustedOnly: true, env: { MARKER: 'trusted', XINGMANG_HARNESS_PRODUCT: product, XINGMANG_HARNESS_ACTIVE: active },
+    })
+    const script = probe.mock.calls[0][0].argv.at(-1)!
+    expect(script).toContain('AreAccessRulesProtected')
+    expect(script).toContain('ReparsePoint')
+    expect(script).toContain('GetAccessRules')
+    expect(script).toContain('Get-Acl -LiteralPath')
+    expect(script).toContain('LanguageMode')
+    expect(script).not.toMatch(/::new\(|Add-Type|\[pscustomobject\]/i)
+    expect(script).not.toMatch(/Set-Acl|icacls|SetAccessControl/i)
+  })
+
+  it('does not publish a staged install after cancellation and cleans up its private cache', async () => {
+    const { options, execute } = await fixture()
+    const cancellation = new AbortController()
+    const run = execute.getMockImplementation()!
+    execute.mockImplementation(async (...args) => {
+      const result = await run(...args)
+      if (args[0].argv.includes('ci')) cancellation.abort()
+      return result
+    })
+    await expect(ensureHarnessInstallation({ ...options, signal: cancellation.signal })).rejects.toThrow()
+    expect(await fs.promises.readdir(path.join(options.userDataDirectory, 'harness', 'dsh'))).toEqual([])
+  })
+
+  it('restores the previous managed directory if verification fails after promotion', async () => {
+    const { options } = await fixture()
+    const installed = await ensureHarnessInstallation(options)
+    await fs.promises.writeFile(installed.entrypoint, 'old contents')
+    const digest = vi.mocked(bounded.readBoundedFileDigest)
+    const read = digest.getMockImplementation()!
+    digest.mockImplementation(async (...args) => {
+      const result = await read(...args)
+      if (args[0] === installed.entrypoint && result.sha256 === pinned['dsh/lib/bin.js']) throw new Error('verification failed')
+      return result
+    })
+    await expect(ensureHarnessInstallation(options)).rejects.toThrow('verification failed')
+    expect(await fs.promises.readFile(installed.entrypoint, 'utf8')).toBe('old contents')
+  })
+
+  it.runIf(process.platform === 'win32')('uses only managed roots and trusted commands for elevated installs', async () => {
+    const { options, execute, node } = await fixture()
+    const product = path.join(path.dirname(node), 'machine')
+    const cli = path.join(product, 'Cli')
+    vi.spyOn(managedPaths, 'managedProductRoot').mockReturnValue(product)
+    vi.spyOn(managedPaths, 'managedCliRoot').mockReturnValue(cli)
+    vi.spyOn(commands, 'primeTrustedHighIntegrityExecutable').mockResolvedValue()
+    const sanitize = vi.spyOn(commands, 'trustedCommandEnvironment').mockImplementation((env) => ({ ...env, MARKER: 'trusted' }))
+    const secure = vi.spyOn(trustedTemp, 'ensureTrustedDirectory').mockImplementation(async (dir) => {
+      await fs.promises.mkdir(dir, { recursive: true })
+    })
+    const installation = await ensureHarnessInstallation({ ...options, windowsExecutionMode: 'trusted-only' })
+    expect(secure).toHaveBeenCalledWith(product)
+    expect(sanitize).toHaveBeenCalled()
+    expect(installation.entrypoint.startsWith(cli + path.sep)).toBe(true)
+    expect(fs.existsSync(options.userDataDirectory)).toBe(false)
+    for (const [, run] of execute.mock.calls) {
+      expect(run).toMatchObject({ trustedOnly: true, env: { MARKER: 'trusted' } })
+      expect(run?.cwd?.startsWith(cli + path.sep)).toBe(true)
+    }
+  })
+})
