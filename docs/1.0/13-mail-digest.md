@@ -88,7 +88,7 @@ MailDigestService（主进程独立服务）
   ├─ 1. 门控与原子占位：登录态有效 + remote-features('mail-digest') 未关 + 知情确认已签
   │     + 与 M1-06 协同按 (siteId, userId, taskId, scheduleSlotKey) 原子领号（防止并发重跑或崩溃再扣）
   ├─ 2. 凭据读取与代际绑定：按 (siteId, userId, mailboxId, mailboxGeneration) 取密文解密/内存口令
-  ├─ 3. 只读拉取与归属复核：固定 host:993 TLS → EXAMINE (锁定 uidValidity) → 全程 5 层接收上限
+  ├─ 3. 只读拉取与归属复核：固定 host:993 TLS → EXAMINE (锁定 uidValidity) → 异常越界硬熔断与单封正常按限截取
   │     → 跨阶段核对 (mailboxId, mailboxGeneration, folderPath, uidValidity, uid, messageId)
   ├─ 4. 本地两级过滤 + 用户排除：
   │     ├─ 命中发件人 / 文件夹 / excludedKeywords（标题或清洗后正文任一命中）→ 本地丢弃
@@ -100,7 +100,7 @@ MailDigestService（主进程独立服务）
   │                        在途可随删绑/切号/退出立即 abort；所有 await 恢复点复核代际与账号租约
   ├─ 7. 三道结果校验：Strict JSON Schema 解析 → 差集生成「AI 没有归纳到的 N 封」兜底列表
   │     → evidenceQuote 逐字匹配 + deadline 必须出现在已核验引文中（卡片标题旁直接展示引文）
-  └─ 8. safeStorage 加密/内存降级存储原文快照（userData/mail-digest/v1/<owner>/）→ 推送脱敏只读状态
+  └─ 8. safeStorage 加密/内存降级存储整份含邮件内容的汇报载荷（userData/mail-digest/v1/<owner>/）→ 推送脱敏只读状态
 ```
 
 **`aiChatService.completeOnce` 对接事实（见 [electron/ai-chat-service.ts](../../electron/ai-chat-service.ts)）**：
@@ -116,12 +116,16 @@ MailDigestService（主进程独立服务）
 
 1. **只写不读出 IPC（I3 登记要求）**：
    - 新增写入类通道 `mail-digest:save-mailbox`（接收 `{ providerId, emailAddress, authCode, displayName?, folders?, exclusions? }`）与 `mail-digest:update-auth-code`（接收 `{ mailboxId, authCode }`）。在代码实现时**必须同步将这两条仅写授权码的专门入口登记进 `electron/ipc-channel-policy.ts` 的脱敏配置及 `AGENTS.md` 第 4 节 I3 已登记例外清单**（日志绝对不打印入参）。
-   - 所有读取类通道（`mail-digest:list-mailboxes`、`mail-digest:list-reports`、`mail-digest:get-report-detail`、`mail-digest:run-now`）**严禁返回任何授权码原文或密文**；仅返回 `mailboxId`、`providerId`、展示用绑定邮箱地址、加密持久态标识（`'durable' | 'session-only'`）和健康状态。**不提供任何读取或复制授权码的 IPC 通道。**
+   - 全部读取与运行类通道（`mail-digest:list-mailboxes`、`mail-digest:list-reports`、`mail-digest:get-report-detail`、`mail-digest:run-now`）严格按主进程当前 `(siteId, userId)` 租约鉴权，**严禁返回任何授权码原文或密文**，且**不提供任何读取或复制授权码的 IPC 通道**；各接口按职责严格返回下列允许字段（禁止多返回未授权字段或跨账号数据）：
+     - `mail-digest:list-mailboxes`：仅返回当前账号下的邮箱列表元数据（`mailboxId`、`providerId`、展示用绑定邮箱地址、`persistence: 'durable' | 'session-only'`、健康状态、扫描文件夹、排除规则与知情同意时间戳），不含授权码与邮件内容；
+     - `mail-digest:list-reports`：仅返回当前账号下的汇报列表摘要元数据（`runId`、`date`、`triggerType`、`status`、`fetchedCount`、`otpBlockedCount`、`bankSkippedCount`、`truncatedCount`、`missedCount`、起止时间戳），不含授权码与邮件内容；
+     - `mail-digest:get-report-detail`：按当前账号 `(siteId, userId)` 与入参 `runId` 严格核验归属后，仅返回本账号本次汇报允许展示的内容——包含本机回填的发件人/收件时间/主题、已核验 AI 摘要卡片（`headline`、`category`、`deadline`、`evidenceQuote`、`truncated`）或引文核验失败占位、底部「`AI 没有归纳到的 N 封`」兜底列表，以及供「查看原文」只读纯文本抽屉展示的清洗后纯文本正文（由主进程按需从 `safeStorage` 密文解密或从会话内存读取；不含 HTML/脚本、不含已拦截 A 类与未放行 B 类邮件、严禁含授权码）；非本账号或不存在的 `runId` 一律拒绝并返回脱敏错误；
+     - `mail-digest:run-now`：仅返回本次运行回执元数据（`runId`、`status`、各分类计数与脱敏错误类别），不含授权码与原文正文。
 2. **账号域名隔离与安全存储（[04 §1](04-storage-and-i8-contract.md) / [safe-storage-backend.ts](../../electron/safe-storage-backend.ts)）**：
    - 磁盘根路径：`userData/mail-digest/v1/<realmId>/user-<userId>/`（按 `realm-account.ts` 严格校验 `siteId` 与正整数 `userId`）。
-   - 目录下分为：`mailboxes.json`（只存邮箱元数据、单调递增的 `mailboxGeneration`、`safeStorage` 加密后的 Base64 口令密文或 `persistence: 'session-only'` 占位、排除规则和知情同意时间戳）与 `reports/<YYYY-MM-DD>/<runId>.json`（汇总结构及经 `safeStorage` 加密的邮件标题/原文快照密文，默认滚动保留 7 天，提供「一键清空本账号邮件记录与凭据」）。
+   - 目录下分为：`mailboxes.json`（只存邮箱元数据、单调递增的 `mailboxGeneration`、`safeStorage` 加密后的 Base64 口令密文或 `persistence: 'session-only'` 占位、排除规则和知情同意时间戳）与 `reports/<YYYY-MM-DD>/<runId>.json`（外层仅存不含邮件内容的列表索引元数据 `runId`/`date`/`triggerType`/`status`/分类计数/时间戳；**整份含邮件内容的汇报载荷——包括每条 AI 摘要 `headline`/`deadline`、原文引文 `evidenceQuote`、本机回填的发件人/主题/收件时间、「`AI 没有归纳到的 N 封`」兜底列表，以及清洗后纯文本原文快照——整体经 `safeStorage` 加密为 `encryptedPayload` 落盘**；默认滚动保留 7 天，提供「一键清空本账号邮件记录与凭据」）。
    - **被拦下/跳过邮件的零内容落盘硬规则**：被本地 A 类（验证码/安全通知）拦下的邮件**只存数量 `otpBlockedCount`**，其发件人、主题与正文**既不写入磁盘，也不进入内存原文快照**；默认未放行的 B 类（银行/支付）跳过邮件同理只存数量 `bankSkippedCount`，绝不落盘标题与正文。
-   - **原文快照与授权码同等受 `safeStorage` 保护与跨平台强制降级**：当前 [safe-storage-backend.ts](../../electron/safe-storage-backend.ts) 的 `resolveCredentialPersistence` 仅对 `linux && backend !== 'ok'` 返回 `'session-only'`。邮件模块实施时**必须对 Windows、macOS、Linux 一视同仁**：只要 `inspectSafeStorageBackend(safeStorage) !== 'ok'`（含 `'unavailable'` 与 Linux `'plaintext'`），**拒绝将授权码、邮件标题或纯文本原文快照以任何明文形式写入磁盘**——授权码与原文快照均仅留在主进程内存中（按 `(siteId, userId, mailboxId, mailboxGeneration)` 绑定，退出登录、切号、删除邮箱或关闭软件即刻清除），持久化标识记 `'session-only'`，并在界面醒目提示「当前系统无法提供加密密钥保管，授权码与邮件原文仅在本次登录内存有效，关闭或重启软件后将清除，需重新输入」。
+   - **整份含邮件内容的汇报与授权码同等受 `safeStorage` 保护与跨平台强制降级**：当前 [safe-storage-backend.ts](../../electron/safe-storage-backend.ts) 的 `resolveCredentialPersistence` 仅对 `linux && backend !== 'ok'` 返回 `'session-only'`。邮件模块实施时**必须对 Windows、macOS、Linux 一视同仁**：只要 `inspectSafeStorageBackend(safeStorage) !== 'ok'`（含 `'unavailable'` 与 Linux `'plaintext'`），**拒绝将授权码或任何含邮件内容的汇报载荷（包括 AI 摘要、引文、发件人/主题、「`AI 没有归纳到的 N 封`」兜底列表及原文快照）以任何明文形式写入磁盘**——授权码与整份含邮件内容的汇报载荷均仅留存在主进程会话内存中（按 `(siteId, userId, mailboxId, mailboxGeneration)` 绑定，退出登录、切号、删除邮箱或关闭软件即刻清除），持久化标识记 `'session-only'`，并在界面醒目提示「当前系统无法提供加密密钥保管，授权码与邮件汇报内容及原文仅在本次登录内存有效，关闭或重启软件后将清除，需重新输入与拉取」。
    - 所有磁盘读写必须通过 [safe-local-data.ts](../../electron/safe-local-data.ts) / [bounded-file.ts](../../electron/bounded-file.ts) 校验路径无重解析点、`nlink === 1`、同目录原子临时文件写回校验。
 3. **删绑、撤销与切号的在途中断与代际屏障**：
    - 每个绑定邮箱记录单调递增的 `mailboxGeneration` 与账号租约 `(siteId, userId, sessionRevision)`；
@@ -133,27 +137,27 @@ MailDigestService（主进程独立服务）
 - 连接工厂只查 `MAIL_PROVIDER_PRESETS` 冻结映射（§2 表中 4 个官方案名 + 固定 `993` + `implicitTls: true`）。
 - 强制 TLS 策略：`minVersion: 'TLSv1.2'`、`rejectUnauthorized: true`、校验证书 SAN 域名匹配预置 `host`；禁止注入任何禁用证书校验的开关。
 - 固定超时与熔断上限：连接 `10_000 ms`、IMAP greeting `10_000 ms`、Socket 空闲 `20_000 ms`、单邮箱单次总时限 `60_000 ms`、整次多邮箱总时限 `120_000 ms`。
-- **连接全程接收上限（防畸形/恶意邮箱服务端耗尽内存或拖垮主进程）**：
+- **异常协议与总接收越界硬熔断（防畸形/恶意邮箱服务端耗尽内存或拖垮主进程）**：
   - `MAX_FOLDERS_LISTED = 200` 个（`LIST` 单次原始响应 `<= 256 * 1024` 字节）；
   - `MAX_SEARCH_UIDS_PER_FOLDER = 2_000` 个（单文件夹 `UID SEARCH` 原始响应 `<= 256 * 1024` 字节）；
   - 单封元数据（envelope + bodyStructure + internalDate）`<= 32 * 1024` 字节（单邮箱元数据累计 `<= 2 * 1024 * 1024` 字节）；
-  - 单封正文下载 `MAX_MIME_BYTES_PER_MAIL = 256 * 1024` 字节；
+  - 单封正文线协议硬警戒线 `MAX_HARD_BODY_WIRE_BYTES = 512 * 1024`（512 KiB，仅在异常/恶意服务端无视 `ImapFlow.download(..., { maxBytes: 256 KiB })` 持续灌流时触发）；
   - 单邮箱单次会话从 Socket 读取的总接收上限 `MAX_BYTES_PER_MAILBOX = 16 * 1024 * 1024`（16 MiB），整次多邮箱运行全程读取总字节上限 `MAX_BYTES_PER_RUN = 48 * 1024 * 1024`（48 MiB）。
-  - 任一上限越界，立即销毁连接、标记越界错误并中止当次运行（不继续进入模型调用）。
+  - **严格区分异常越界与正常截取**：**仅触发上述异常协议/总接收/失控灌流硬熔断上限时**，才立即销毁连接、丢弃未封口数据、记越界错误并中止当次运行（不继续进入模型调用，后续 `completeOnce === 0`）；普通超大邮件在 `maxBytes = 256 KiB` 处的正常按限截取不触发本条异常熔断，保留截断标识继续归纳（见 §6.3）。
 
-### 6.3 24 小时窗、跨阶段归属核验、裁剪上限与「只读了前面一部分」提示（补充 #5）
+### 6.3 24 小时窗、跨阶段归属核验、正常按限截取与「只读了前面一部分」提示（补充 #5）
 
 - 时间窗口：基于主进程 `Date.now()` 计算严格闭合区间 `[now - 24 * 60 * 60 * 1000, now]`。IMAP `SINCE` 先多取 1~2 天容忍服务端时区差异，再用本地精确对比每封邮件 `INTERNALDATE`（缺失时退回校验 `envelope.date`，均无效则不冒充近期邮件）精确过滤在最近 24 小时内。
 - **跨阶段归属与上下文锁定**：
   - 进入每个文件夹 `EXAMINE` 时锁定会话上下文 `{ mailboxId, mailboxGeneration, folderPath, uidValidity }`；
   - 从 `UID SEARCH` 选出候选 `uid` → 批量拉取 envelope/internalDate → 单封下载正文的全程，主进程严格校验每一段返回均归属于同一 `(mailboxId, mailboxGeneration, folderPath, uidValidity, uid)`，且元数据与正文解析得到的 `messageId`（非空时）及 `internalDate` 保持一致，**绝不接收未经请求的 `uid` 或未绑定文件夹响应**；
   - 若中途检测到 `UIDVALIDITY` 变更、归属字段漂移或服务端吐出非预期信件，立即中止该邮箱本次读取并丢弃已缓存在途信件，不送入 AI 也不回写汇报。
-- 体积与数目硬顶（从最新到最旧依次取满）：
+- **正常按限截取（从最新到最旧依次取满，不中断运行，保留标识继续归纳）**：
   - `MAX_MAILS_PER_MAILBOX = 50` 封；若 24h 内合格邮件超过 50 封，仅取最新 50 封并在汇报开头标注 `「最近 24 小时共有 X 封邮件，本次仅处理最新 50 封」`；
-  - `MAX_MIME_BYTES_PER_MAIL = 256 * 1024`（256 KiB，传给 `ImapFlow.download` 的 `maxBytes`，绝不拉完整大邮件或附件）；
-  - `MAX_CHARS_PER_MAIL = 4_000` 字符（经 HTML 清洗并裁剪首尾冗余空白后计算）；
+  - `MAX_MIME_BYTES_PER_MAIL = 256 * 1024`（256 KiB，传给 `ImapFlow.download` 的 `maxBytes`，对大邮件正常平滑截取前 256 KiB 并标记 `truncated = true`，不视为异常越界错误，绝不拉完整大邮件或附件）；
+  - `MAX_CHARS_PER_MAIL = 4_000` 字符（经 HTML 清洗并裁剪首尾冗余空白后计算，超出平滑截断并标记 `truncated = true`）；
   - `MAX_TOTAL_CHARS_TO_AI = 48_000` 字符（超出时按最新优先截断剩余排队邮件并写明）。
-- **截断显式标识**：只要一封邮件触发了字节上限下载截断或 4,000 字符裁剪，内部结构与最终呈现给用户的汇报卡片**必须固定附带不可忽略的标签：`「只读了前面一部分」`**，同时在「查看原文」纯文本面板顶部同样标明已截取范围。
+- **截断显式标识**：只要一封邮件触发了上述正常按限截取（256 KiB 字节上限截取或 4,000 字符裁剪），内部结构与最终呈现给用户的汇报卡片**必须固定附带不可忽略的标签：`「只读了前面一部分」`**，同时在「查看原文」纯文本面板顶部同样标明已截取范围。
 
 ### 6.4 本地两级敏感过滤、用户排除规则与首次全量知情弹窗（补充 #7）
 
@@ -236,12 +240,12 @@ MailDigestService（主进程独立服务）
 | 用例 ID | 类型 | 验证场景 | 硬断言（全部通过才可交测试） |
 | :--- | :---: | :--- | :--- |
 | `M13-T01` | 正/反例 | 只读协议与精确静态门禁：Mock IMAP 未读邮件读取；源码与依赖静检 | IMAP 仅见 `EXAMINE`，写命令调用 `=== 0`；未读数不变；`imapflow` 仅在 `electron/mail-digest-imap.ts` 导入且仅导出 4 个只读方法；邮件模块零 write 符号且全仓零 SMTP 包；**`electron/` 现有 `Headers.append` / `FormData.append` 正常通过不误报**；Orca `installGoogleConnect` 未注册 |
-| `M13-T02` | 正/反例 | 凭据只写不读出与无钥匙环降级：`safeStorage` 分别置为 `'ok'`、`'unavailable'` 与 `'plaintext'` | 查询类 IPC 响应 JSON 均不含授权码；非 `'ok'` 时磁盘 `0` 明文/密文授权码，重启后口令清空并提示「仅本次内存有效」 |
-| `M13-T03` | 反例 | 跨星芒账号隔离与删除清零：`user-A` 绑邮箱后切到 `user-B`；再切回并删除邮箱 | `user-B` 列表 `=== []`、内存中 `user-A` 口令清零；删绑后原口令文件与内存缓存 `=== null` |
+| `M13-T02` | 正/反例 | 凭据只写不读出、四读接口分权与无钥匙环降级：`safeStorage` 分别置为 `'ok'`、`'unavailable'` 与 `'plaintext'`，生成含正常归纳与漏归纳邮件的汇报并依次调用 `list-mailboxes` / `list-reports` / `get-report-detail` / `run-now` | 4 条通道严格符合各自返回字段契约，全响应 JSON 递归检索授权码明/密文均 `=== 0`；**正例：`get-report-detail` 可正常返回本账号本次汇报的摘要与正常/漏归纳两类邮件的清洗后纯文本原文（不含 A 类/未放行 B 类邮件）**；非 `'ok'` 时磁盘 `0` 授权码与含邮件内容汇报，重启后清空并提示「仅本次内存有效」 |
+| `M13-T03` | 正/反例 | 跨星芒账号隔离与删除清零：`user-A` 绑邮箱、生成含正常归纳与漏归纳邮件的汇报并验证 `get-report-detail` 打开原文后切到 `user-B`；再切回并删除邮箱 | **正例：`user-A` 可通过 `get-report-detail` 查看两类邮件原文**；**反例**：切到 `user-B` 后 `list-mailboxes` / `list-reports` 均 `=== []`、拿 `user-A` 的 `runId` 调 `get-report-detail` 返回跨账号拒绝且 `user-A` 内存口令与汇报载荷清零；删绑后原口令文件与内存缓存 `=== null` |
 | `M13-T04` | 反例 | 白名单端点与 TLS 硬防线：传入自定义 host/port、自签未授权证书或 TLSv1.1 | 全部在连网前或握手期拒绝，报错且不连入 |
 | `M13-T05` | 正/反例 | A/B 两级本地过滤与零调用：邮箱仅含 2 封验证码 + 2 封银行动账（默认关闭） | 汇总展示「拦截 2 封验证码、跳过 2 封银行/支付」，**`completeOnce` 调用次数 `=== 0`**；用户确认打开银行开关后再次运行，银行邮件送模且验证码依然拦截 |
 | `M13-T06` | 反例 | 未确认同意、关键词命中正文、最小送模字段与关闭银行开关后再跑：覆盖①未同意拦截；②标题正常仅正文命中 `excludedKeywords`；③发件人显示名含邮箱地址如 `"财务 <pay@co.test>"`；④关闭 B 类银行通知后重跑 | ①未同意禁止拉取；②仅正文命中关键词也被本地排除（`0` 字节进 AI）；③捕获 Stub `completeOnce` 完整请求体，仅含 `mailId` / `subject` / `text` / `truncated`，**绝对不含发件人显示名、邮箱地址与收到时间**；④关闭银行通知开关后再次触发任务不送模（`completeOnce === 0`），且文案明确写「未发送给 AI」而非「没有新邮件」 |
-| `M13-T07` | 正例 | 超大与超多边界：构造单封 500 KiB 邮件、6,000 字长信，以及 24h 内 60 封信 | 下载在 256 KiB 处打断、送模裁剪至 4,000 字且条目与原文视图均显示 **`「只读了前面一部分」`**；60 封仅取最新 50 封且顶栏写明遗漏数量 |
+| `M13-T07` | 正例 | 正常按限截取边界：构造单封 500 KiB 邮件、6,000 字长信，以及 24h 内 60 封信 | **未触发 §6.2 异常越界熔断，整次运行正常完成 AI 归纳**：大信在 `maxBytes = 256 KiB` 处平滑截取、长信裁至 4,000 字且汇报卡片与 `get-report-detail` 原文视图均显示 **`「只读了前面一部分」`**；60 封仅取最新 50 封且顶栏写明遗漏数量 |
 | `M13-T08` | 反例 | Prompt 注入、引文直显与 `deadline` 同源核验：正文嵌指令诱导非法 JSON；引文存在原文中但 `headline` 或 `deadline` 为模型编造（`deadline` 未出现于 `evidenceQuote`） | 非法 JSON 整段丢弃不渲染原串；伪造 `evidenceQuote` 条目隐藏 AI 总结；**真引文 + 编造 `deadline` 条目强制隐藏 `deadline`（置 `null` 不显示截止时间），卡片标题旁不点开即可直接看到 `evidenceQuote` 原文** |
 | `M13-T09` | 正/反例 | HTML XSS 与钓鱼链接：邮件含 `<script>`、`<img src="https://track.bad">` 及 `https://phish.test/login` | 0 个外链图片/样式请求；界面全文纯文本，钓鱼链**不可点击**且旁注 `目标域名: phish.test` |
 | `M13-T10` | 反例 | 授权码失效停跑：服务端返回 `[AUTHENTICATIONFAILED]`，推进连续 3 个调度周期 | 首次失败切 `auth-error`，此后 3 个周期连网计数增量为 `0` |
@@ -249,9 +253,9 @@ MailDigestService（主进程独立服务）
 | `M13-T12` | 反例 | 网络故障区分：端口拒绝连接或握手超时 | 汇报显式显示 **`「<邮箱> 连不上了」`**，严禁出现「没有新邮件」字样；多邮箱中正常邮箱照旧完成 |
 | `M13-T13` | 反例 | 余额不足 / 模型不可用不降级：Stub `completeOnce` 返回 402 或 `model_not_found` | 直接向用户诚实报错并停机，**模型请求总数 `=== 1`**，无换模型重试行为 |
 | `M13-T14` | 正/反例 | I13 全量脱敏、不推飞书/微信与远端熔断：生成三合一诊断包；打开 `featuresOff: ['mail-digest']` | 诊断包与日志检索注入的邮箱、口令、邮件标题/正文字符串命中 `=== 0`；远端适配器 0 投递邮件内容；远端开关命中后全面阻断且透传恢复说明 |
-| `M13-T15` | 反例 | 接收全程越界、跨阶段归属变化与撤销/切号在途返回：①列表>200/UID>2000/总字节超限；②元数据与下载间 `UIDVALIDITY`/`messageId` 漂移；③拉信途中或 AI 返回前删除邮箱/切换星芒账号后再让旧请求延迟返回 | 三例均触发清理/丢弃，**后续 `completeOnce` 调用增量为 `0`，且磁盘与状态零旧数据回写** |
-| `M13-T16` | 正/反例 | 模型漏总结与整批异常兜底：送模 5 封（`m1..m5`），Stub AI 仅返回 `m1`、`m2`；再测整批非法 JSON | 汇报末尾明确展示 **`「AI 没有归纳到的 3 封」`**，含本机保留的发件人、主题与可点开的「查看原文」；整批异常时展示全部 5 封 |
-| `M13-T17` | 反例 | 本机加密与验证码零内容落盘：`safeStorage` 分别置 `'ok'` 与 `'unavailable'`/`'plaintext'`，运行含普通邮件与验证码邮件的批处理并扫描磁盘与快照对象 | 两种系统状态下扫描整个 `userData/mail-digest/` 磁盘文件，**邮件标题与正文原文检索命中均 `=== 0`**；非 `'ok'` 时原文仅留主进程内存且提示重启失效；**验证码邮件在磁盘文件与内存原文快照中均搜索不到标题与正文** |
+| `M13-T15` | 反例 | 异常越界硬熔断、跨阶段归属变化与撤销/切号在途返回：①列表>200/UID>2000/元数据>32 KiB/服务端无视 `maxBytes` 灌流 >512 KiB/单邮箱 >16 MiB/整次 >48 MiB；②元数据与下载间 `UIDVALIDITY`/`messageId` 漂移；③拉信途中或 AI 返回前删除邮箱/切换星芒账号后再让旧请求延迟返回 | 三例均立即销毁连接/丢弃在途结果并标异常错误，**后续 `completeOnce` 调用增量为 `0`，且磁盘与状态零旧数据回写** |
+| `M13-T16` | 正/反例 | 模型漏总结、详情原文正反例与整批异常兜底：送模 5 封（`m1..m5`），Stub AI 仅返回 `m1`、`m2`；再测整批非法 JSON | 汇报末尾明确展示 **`「AI 没有归纳到的 3 封」`**，含本机保留的发件人、主题与「查看原文」；**正例：分别传入 `runId` 调 `mail-digest:get-report-detail` 均可打开 `m1`/`m2`（正常归纳）与 `m3..m5`（漏归纳兜底）两类邮件原文且响应无授权码**；**反例：换另一账号传该 `runId` 调用 `get-report-detail` 被拒绝**；整批异常时展示全部 5 封且同样可经 `get-report-detail` 查看原文 |
+| `M13-T17` | 正/反例 | 整份含邮件汇报本机加密、内存降级与验证码零内容落盘：`safeStorage` 分别置 `'ok'` 与 `'unavailable'`/`'plaintext'`，运行含正常归纳邮件、漏归纳兜底邮件与验证码邮件的批处理并全量扫描磁盘与快照 | 两种系统状态下扫描整个 `userData/mail-digest/` 全部磁盘文件（含 `mailboxes.json` 与 `reports/`）：**发件人、邮件标题、清洗后正文、AI 摘要（`headline`/`deadline`）、`evidenceQuote` 引文与漏归纳兜底条目明文检索命中均 `=== 0`**；`'ok'` 状态重启后经同账号 `get-report-detail` 可完整解密还原摘要、引文、兜底列表与原文；非 `'ok'` 时整份含邮件汇报载荷均仅留主进程内存且模拟重启后全部清空、界面提示重启失效；**验证码邮件与未放行 B 类邮件在磁盘文件与内存对象中均检索不到标题与正文** |
 
 ### 8.3 编码前待补核清单（依赖真实邮箱测试账号）
 
