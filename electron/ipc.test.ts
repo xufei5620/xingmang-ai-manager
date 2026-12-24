@@ -12225,6 +12225,8 @@ describe('IPC channel log and account policies', () => {
         'window:report-activity',
         'window:set-mode',
         'window:set-theme',
+        'workbench:get-state',
+        'workbench:ping',
       ],
       'log: polling': [
         'account:get-notice',
@@ -12704,5 +12706,50 @@ describe('Antigravity channels', () => {
     await expect(async () => electronMocks.handlers.get('antigravity:install')!(event, 'desktop')).rejects.toThrow(/^请先登录账号/)
     expect(antigravity.install).not.toHaveBeenCalled()
     expect(installAccountCheck.assertCanInstall).toHaveBeenCalledTimes(2)
+  })
+
+  it('routes workbench state, retry, and ping through orcaWorkbenchHost even before login', async () => {
+    const snapshot = {
+      contractVersion: 1 as const,
+      phase: 'unauthenticated' as const,
+      lease: null,
+      tenantScopeLabel: null,
+      helper: null,
+      bundlePresent: true,
+      reason: null,
+      updatedAt: 1,
+    }
+    const pingResult = {
+      ok: false,
+      phase: 'unauthenticated' as const,
+      pid: null,
+      latencyMs: null,
+      uptimeMs: null,
+      decloudActive: true,
+      blockedCloudAttempts: null,
+      dbOpen: null,
+      message: '工作台尚未挂载就绪',
+    }
+    const orcaWorkbenchHost = {
+      bundlePath: 'C:\\app\\dist-orca\\main\\xm-workbench.js',
+      getState: vi.fn(() => snapshot),
+      subscribe: vi.fn(() => () => undefined),
+      syncAccount: vi.fn(),
+      syncRemoteFeatureEnabled: vi.fn(),
+      quiesce: vi.fn(),
+      retryMount: vi.fn(async () => snapshot),
+      ping: vi.fn(async () => pingResult),
+      dispose: vi.fn(),
+    }
+    const accountService = accountServiceStub()
+    vi.mocked(accountService.getSessionState).mockReturnValue({ authenticated: false, account: null })
+    register(serviceStub(), undefined, undefined, accountService, undefined, undefined, {}, { orcaWorkbenchHost })
+    const event = trustedEvent()
+    expect(electronMocks.handlers.get('workbench:get-state')!(event)).toEqual(snapshot)
+    await expect(electronMocks.handlers.get('workbench:retry-mount')!(event)).resolves.toEqual(snapshot)
+    await expect(electronMocks.handlers.get('workbench:ping')!(event)).resolves.toEqual(pingResult)
+    expect(orcaWorkbenchHost.getState).toHaveBeenCalledOnce()
+    expect(orcaWorkbenchHost.retryMount).toHaveBeenCalledOnce()
+    expect(orcaWorkbenchHost.ping).toHaveBeenCalledOnce()
   })
 })

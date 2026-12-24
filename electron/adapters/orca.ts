@@ -31,10 +31,32 @@ export interface OrcaWorkbenchMountContext {
   readonly isFeatureEnabled: (featureId: OrcaRemoteFeatureId) => boolean
 }
 
+export interface OrcaWorkbenchPingSnapshot {
+  readonly ok: boolean
+  readonly pid: number | null
+  readonly uptimeMs: number
+  readonly latencyMs: number
+  readonly decloudActive: boolean
+  readonly blockedCloudAttempts: number
+  readonly dbOpen: boolean
+}
+
+export interface OrcaWorkbenchDiagnosticsSnapshot {
+  readonly helperId: string
+  readonly pid: number | null
+  readonly alive: boolean
+  readonly startedAt: number
+  readonly decloudActive: boolean
+  readonly lease: OrcaAdapterLease
+  readonly tenantStorageRelativePath: string
+}
+
 export interface OrcaWorkbenchHandle {
   readonly contractVersion: typeof ORCA_WORKBENCH_CONTRACT_VERSION
   readonly lease: OrcaAdapterLease
   dispose: () => Promise<void> | void
+  ping?: () => Promise<OrcaWorkbenchPingSnapshot>
+  getDiagnostics?: () => OrcaWorkbenchDiagnosticsSnapshot
 }
 
 export interface OrcaWorkbenchBundleExports {
@@ -264,10 +286,36 @@ export function createOrcaWorkbenchAdapter(options: OrcaWorkbenchAdapterOptions)
     return activeLease ? cloneLease(activeLease) : null
   }
 
+  function currentDiagnostics(): OrcaWorkbenchDiagnosticsSnapshot | null {
+    if (!activeHandle || typeof activeHandle.getDiagnostics !== 'function') return null
+    return activeHandle.getDiagnostics()
+  }
+
+  async function ping(): Promise<OrcaWorkbenchPingSnapshot> {
+    if (!activeHandle) {
+      throw new Error('工作台尚未挂载或已销毁')
+    }
+    if (typeof activeHandle.ping !== 'function') {
+      const diagnostics = activeHandle.getDiagnostics?.()
+      return {
+        ok: true,
+        pid: diagnostics?.pid ?? null,
+        uptimeMs: 0,
+        latencyMs: 0,
+        decloudActive: diagnostics?.decloudActive ?? true,
+        blockedCloudAttempts: 0,
+        dbOpen: true,
+      }
+    }
+    return await activeHandle.ping()
+  }
+
   return {
     bundlePath,
     mount,
     dispose,
     currentLease,
+    currentDiagnostics,
+    ping,
   }
 }

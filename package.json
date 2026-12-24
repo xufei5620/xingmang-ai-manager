@@ -41,6 +41,7 @@
     "test:v2:browser:e2e:1": "cross-env XINGMANG_TEST_SHARD=1/2 node --test --test-concurrency=1 e2e/v2-business.test.mjs",
     "test:v2:browser:e2e:2": "cross-env XINGMANG_TEST_SHARD=2/2 node --test --test-concurrency=1 e2e/v2-business.test.mjs e2e/v2-local-avatar.test.mjs",
     "canvas:prepare": "tsc -p canvas-v2/tsconfig.json --noEmit && node scripts/build-canvas.mjs && node scripts/copy-canvas-assets.mjs",
+    "orca:prepare": "node scripts/build-orca-workbench.cjs",
     "test:canvas": "vitest run canvas-v2/src",
     "dev": "cross-env XINGMANG_RENDERER=v2 npm run dev:runtime",
     "predev:runtime": "npm run canvas:prepare && node scripts/prebuild-electron-dev.mjs",

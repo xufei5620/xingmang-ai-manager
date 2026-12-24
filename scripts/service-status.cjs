@@ -79,6 +79,11 @@ const FEATURE_LABELS = {
   'codex-desktop-chinese': 'Codex 桌面端中文补丁',
   'claude-desktop-code-seed': '替 Claude Desktop 放程序',
   'claude-desktop-workspace-seed': '替 Claude Desktop 放 Cowork 工作区',
+  'orca-workbench': 'Orca 工作台',
+  'canvas-runtime': '无限画布运行时',
+  'computer-use': '电脑操控',
+  'speech-local': '本地语音输入',
+  'remote-control': '远程控制',
 }
 const FEATURE_TOOL_LABELS = {
   claude: 'Claude Code', codex: 'Codex CLI', grok: 'Grok CLI', codexDesktop: 'Codex 桌面端',
