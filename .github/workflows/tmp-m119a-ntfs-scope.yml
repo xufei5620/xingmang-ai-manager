@@ -1,0 +1,507 @@
+# 临时：核 Windows 独立标准用户的 NTFS 夹具，核完就删
+name: Temporary Windows NTFS scope check
+on:
+  push:
+    branches:
+      - xufei5620/codex-win/tmp-m119a-ntfs-scope
+
+permissions:
+  contents: read
+
+jobs:
+  ntfs:
+    if: github.repository == 'xufei5620/xingmang-ai-manager' && github.event.created && github.event.deleted == false && github.run_attempt == 1
+    runs-on: windows-latest
+    timeout-minutes: 6
+    steps:
+      - name: Check synthetic scopes
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $WarningPreference='Stop'
+          $ProgressPreference='SilentlyContinue'
+          Set-StrictMode -Version Latest
+          $report=[ordered]@{ ok=$false; phase=0; created=0; removed=0; cleanup=$false }
+          $users=[Collections.Generic.List[object]]::new()
+          $tokens=[Collections.Generic.List[object]]::new()
+          try {
+            if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or
+              $env:RUNNER_OS -cne 'Windows' -or $env:GITHUB_EVENT_NAME -cne 'push' -or
+              $env:GITHUB_REPOSITORY -cne 'xufei5620/xingmang-ai-manager' -or
+              $env:GITHUB_REF -cne 'refs/heads/xufei5620/codex-win/tmp-m119a-ntfs-scope' -or
+              $env:GITHUB_RUN_ATTEMPT -cne '1' -or -not [Environment]::Is64BitProcess) { throw }
+            $report.phase=1
+            Add-Type -TypeDefinition @'
+          using System;
+          using System.IO;
+          using System.Text;
+          using System.Linq;
+          using System.Security;
+          using System.Security.Principal;
+          using System.Security.AccessControl;
+          using System.Collections.Generic;
+          using System.Runtime.InteropServices;
+          using Microsoft.Win32.SafeHandles;
+          using Sid=System.Security.Principal.SecurityIdentifier;
+          using Token=Microsoft.Win32.SafeHandles.SafeAccessTokenHandle;
+          using Ace=System.Security.AccessControl.FileSystemAccessRule;
+          using Rights=System.Security.AccessControl.FileSystemRights;
+          using Inherit=System.Security.AccessControl.InheritanceFlags;
+
+          public sealed class NtfsProbe {
+            [DllImport("advapi32.dll", CharSet=CharSet.Unicode, ExactSpelling=true, SetLastError=true)]
+            static extern bool LogonUserW(string user, string domain, IntPtr password, int type,
+                          int provider, out Token token);
+            [DllImport("advapi32.dll", SetLastError=true)]
+            static extern bool GetTokenInformation(Token token, int kind,
+                                IntPtr data, int length, out int used);
+            [DllImport("advapi32.dll")]
+            static extern bool IsTokenRestricted(Token token);
+            [DllImport("kernel32.dll", CharSet=CharSet.Unicode, ExactSpelling=true, SetLastError=true)]
+            static extern SafeFileHandle CreateFileW(string path, uint access, uint share,
+                                 IntPtr security, uint disposition, uint flags, IntPtr template);
+            [DllImport("kernel32.dll", SetLastError=true)]
+            static extern bool GetFileInformationByHandle(SafeFileHandle handle, out FileData data);
+            [StructLayout(LayoutKind.Sequential)]
+            struct FileData {
+              public uint attrs, createLow, createHigh, readLow, readHigh, writeLow, writeHigh;
+              public uint volume, sizeHigh, sizeLow, links, idHigh, idLow;
+            }
+            static void Need(bool ok) { if (!ok) throw new InvalidOperationException(); }
+            static readonly Sid system=new Sid("S-1-5-18");
+            static readonly Sid admins=new Sid("S-1-5-32-544");
+            static readonly Sid users=new Sid("S-1-5-32-545");
+            static Sid Effective() {
+              using var identity=WindowsIdentity.GetCurrent();
+              return identity.User;
+            }
+            public static Token SignIn(string name, SecureString password) {
+              IntPtr p=Marshal.SecureStringToGlobalAllocUnicode(password);
+              try {
+                Need(LogonUserW(name, ".", p, 2, 0, out var token)); // Local interactive logon, no profile.
+                return token;
+              } finally { Marshal.ZeroFreeGlobalAllocUnicode(p); }
+            }
+            static void Info(Token token, int kind, Action<IntPtr,int> test) {
+              Need(!GetTokenInformation(token, kind, IntPtr.Zero, 0, out int size)
+                &&Marshal.GetLastWin32Error()==122&&size >= 4&&size <= 1048576);
+              IntPtr p=Marshal.AllocHGlobal(size);
+              try {
+                Need(GetTokenInformation(token, kind, p, size, out int used)&&used==size);
+                test(p, used);
+              } finally { Marshal.FreeHGlobal(p); }
+            }
+            static void Standard(Sid expected) {
+              using var identity=WindowsIdentity.GetCurrent(true);
+              Need(identity!=null&&identity.User==expected&&expected!=system&&!identity.IsSystem);
+              var token=identity.AccessToken;
+              var principal=new WindowsPrincipal(identity);
+              Need(principal.IsInRole(users)&&!principal.IsInRole(admins)&&!IsTokenRestricted(token));
+              Info(token, 18, (p,n) => Need(Marshal.ReadInt32(p)==1)); // TokenElevationTypeDefault
+              Info(token, 20, (p,n) => Need(Marshal.ReadInt32(p)==0)); // TokenElevation
+              Info(token, 21, (p,n) => Need(Marshal.ReadInt32(p)==0)); // TokenHasRestrictions
+              Info(token, 11, (p,n) => Need(Marshal.ReadInt32(p)==0)); // TokenRestrictedSids
+              Info(token, 29, (p,n) => Need(Marshal.ReadInt32(p)==0)); // TokenIsAppContainer
+              Info(token, 25, (p,n) => Need(n >= IntPtr.Size &&
+                new Sid(Marshal.ReadIntPtr(p)).Value=="S-1-16-8192")); // Medium
+              Info(token, 2, (p,n) => {
+                int count=Marshal.ReadInt32(p), width=IntPtr.Size * 2;
+                Need(count > 0&&count <= (n - IntPtr.Size) / width);
+                for (int i=0; i < count; i++) {
+                  var sid=new Sid(Marshal.ReadIntPtr(p, IntPtr.Size + width * i));
+                  Need(sid!=admins); // Inspect every raw entry, including deny-only.
+                }
+              });
+            }
+            public static void Validate(Token token, Sid expected) {
+              WindowsIdentity.RunImpersonated(token, () => Standard(expected));
+            }
+
+            readonly Sid host=Effective(), a, b;
+            readonly Token ta, tb;
+            readonly string outer, control, root;
+            readonly List<string> dirs=new List<string>();
+            readonly HashSet<string> files=new HashSet<string>();
+            readonly Dictionary<string,ulong> ids=new Dictionary<string,ulong>();
+            readonly Dictionary<string,string> values=new Dictionary<string,string>();
+            const Inherit both=Inherit.ContainerInherit | Inherit.ObjectInherit;
+            const AccessControlSections sections=AccessControlSections.Owner | AccessControlSections.Access;
+            int moves, replaces, stages, backups, rechecks, denied, publicReads, driftReads, driftWrites, stale, revision;
+            string scope;
+            public int Phase { get; private set; }
+            public bool Clean { get; private set; }
+            public NtfsProbe(string temp, Token first, Sid firstId,
+                     Token second, Sid secondId) {
+              a=firstId; b=secondId; ta=first; tb=second;
+              Need(a!=b&&a!=host&&b!=host&&host!=system);
+              Need(Path.IsPathFullyQualified(temp)&&!temp.StartsWith(@"\\"));
+              var baseDir=new DirectoryInfo(temp);
+              var drive=new DriveInfo(baseDir.Root.FullName);
+              Need(drive.DriveType==DriveType.Fixed&&drive.DriveFormat=="NTFS");
+              for (var d=baseDir; d!=null; d=d.Parent)
+                Need(d.Exists&&(d.Attributes & FileAttributes.ReparsePoint)==0);
+              outer=Path.Combine(baseDir.FullName, "scope-" + Guid.NewGuid().ToString("N"));
+              control=Path.Combine(outer, "control");
+              root=Path.Combine(outer, "vault");
+            }
+            static DirectorySecurity Protected(Sid owner) {
+              var acl=new DirectorySecurity();
+              acl.SetOwner(owner);
+              acl.SetAccessRuleProtection(true, false);
+              foreach (var sid in new[] { owner, system })
+                acl.AddAccessRule(new Ace(sid, Rights.FullControl, both,
+                  PropagationFlags.None, AccessControlType.Allow));
+              return acl;
+            }
+            static ulong Identity(string path, bool dir) {
+              // OPEN_EXISTING, read attributes only, do not follow a reparse point.
+              using var handle=CreateFileW(path, 0x80, 7, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero);
+              Need(!handle.IsInvalid);
+              Need(GetFileInformationByHandle(handle, out var stat));
+              Need((stat.attrs & 0x400)==0&&((stat.attrs & 0x10)!=0)==dir);
+              Need(dir||(stat.links==1&&stat.sizeHigh==0&&stat.sizeLow <= 256));
+              return ((ulong)stat.idHigh << 32) | stat.idLow;
+            }
+            sealed class Drift : Exception { }
+            sealed class Expired : Exception { }
+            static FileSystemSecurity Describe(string path, bool dir) {
+              if (dir) return new DirectoryInfo(path).GetAccessControl(sections);
+              return new FileInfo(path).GetAccessControl(sections);
+            }
+            static void Apply(string path, bool dir, FileSystemSecurity acl) {
+              if (dir) new DirectoryInfo(path).SetAccessControl((DirectorySecurity)acl);
+              else new FileInfo(path).SetAccessControl((FileSecurity)acl);
+            }
+            void Inspect(string path, bool dir) {
+              Need(Effective()==a);
+              ulong id=Identity(path, dir);
+              if (ids.TryGetValue(path, out var known)&&known!=id) throw new Drift();
+              var acl=Describe(path, dir);
+              bool top=path==root;
+              var rules=acl.GetAccessRules(true, true, typeof(Sid));
+              if (!acl.GetOwner(typeof(Sid)).Equals(a) ||
+                acl.AreAccessRulesProtected!=top||!acl.AreAccessRulesCanonical||rules.Count!=2)
+                throw new Drift();
+              var allowed=new HashSet<Sid> { a, system };
+              foreach (Ace r in rules) {
+                if (!allowed.Remove((Sid)r.IdentityReference) ||
+                  r.AccessControlType!=AccessControlType.Allow||r.IsInherited==top ||
+                  r.FileSystemRights!=Rights.FullControl ||
+                  r.InheritanceFlags!=(dir ? both : Inherit.None) ||
+                  r.PropagationFlags!=PropagationFlags.None) throw new Drift();
+              }
+              Need(allowed.Count==0&&Identity(path, dir)==id);
+              ids[path]=id;
+            }
+            void Chain(string path) {
+              Need(path.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.Ordinal));
+              for (string d=Path.GetDirectoryName(path); ; d=Path.GetDirectoryName(d)) {
+                Need(d!=null&&dirs.Contains(d));
+                Inspect(d, true);
+                if (d==root) break;
+              }
+            }
+            void NewDir(string path) {
+              if (dirs.Contains(path)) { Inspect(path, true); return; }
+              if (path!=root) Chain(path);
+              Need(!Directory.Exists(path)&&!File.Exists(path));
+              if (path==root) new DirectoryInfo(path).Create(Protected(a));
+              else Directory.CreateDirectory(path);
+              dirs.Add(path);
+              Inspect(path, true);
+            }
+            void CreateText(string path, string value) {
+              Chain(path);
+              using var f=new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
+              files.Add(path);
+              Inspect(path, false); // Check the empty file before writing its contents.
+              f.Write(Encoding.ASCII.GetBytes(value));
+              f.Flush(true);
+              Inspect(path, false);
+            }
+            void Authorize(string path, int ticket) {
+              if (ticket!=revision||Path.GetDirectoryName(path)!=scope) throw new Expired();
+              Chain(path);
+              Inspect(path, false);
+            }
+            string Read(string path, int ticket) {
+              Authorize(path, ticket);
+              var text=File.ReadAllText(path);
+              Authorize(path, ticket);
+              return text;
+            }
+            int Switch(string folder) { scope=folder; return ++revision; }
+            void CheckAll() {
+              foreach (var item in values) Need(Read(item.Key, Switch(Path.GetDirectoryName(item.Key)))==item.Value);
+              Need(values.Count==8&&values.Values.Distinct().Count()==8);
+            }
+            static void AccessDenied(Action action) {
+              try { action(); }
+              catch (UnauthorizedAccessException e) when (e.HResult==unchecked((int)0x80070005)) { return; }
+              throw new InvalidOperationException();
+            }
+            void AsOther(string path) {
+              WindowsIdentity.RunImpersonated(tb, () => {
+                Need(Effective()==b&&File.ReadAllText(control)=="ok");
+                publicReads++;
+                AccessDenied(() => { using var f=File.OpenRead(path); });
+                denied++;
+              });
+              Need(Effective()==a);
+            }
+            void Replace(string path, int ticket, bool backup, Action beforeCommit=null) {
+              string previous=Read(path, ticket);
+              Need(values[path]==previous);
+              string text=previous + (backup ? "r" : "m");
+              string tmp=path + ".next", bak=path + ".old";
+              Need(!File.Exists(bak)&&!File.Exists(tmp));
+              CreateText(tmp, text);
+              Need(Read(tmp, ticket)==text);
+              AsOther(tmp);
+              stages++;
+              beforeCommit?.Invoke();
+              Authorize(tmp, ticket);
+              Authorize(path, ticket);
+              if (backup) {
+                File.Replace(tmp, path, bak);
+                files.Add(bak);
+                replaces++;
+              } else {
+                File.Move(tmp, path, true);
+                moves++;
+              }
+              ids.Remove(path);
+              ids.Remove(tmp);
+              files.Remove(tmp);
+              Need(!File.Exists(tmp)&&Read(path, ticket)==text);
+              values[path]=text;
+              if (backup) {
+                Need(Read(bak, ticket)==previous);
+                AsOther(bak);
+                backups++;
+                File.Delete(bak);
+                files.Remove(bak);
+                ids.Remove(bak);
+              }
+              CheckAll(); // Includes the seven other files after each commit.
+              rechecks++;
+            }
+            static void Expect<T>(Action op) where T : Exception {
+              try { op(); }
+              catch (T) { return; }
+              throw new InvalidOperationException();
+            }
+            void Dirty(string changed, bool dir, string target, Rights right) {
+              int ticket=Switch(Path.GetDirectoryName(target));
+              string original=Read(target, ticket);
+              var extra=new Ace(admins, right, AccessControlType.Allow);
+              var acl=Describe(changed, dir);
+              if (dir) ((DirectorySecurity)acl).AddAccessRule(extra);
+              else ((FileSecurity)acl).AddAccessRule(extra);
+              Apply(changed, dir, acl);
+              try {
+                Expect<Drift>(() => Read(target, ticket));
+                driftReads++;
+                Expect<Drift>(() => Replace(target, ticket, false));
+                driftWrites++;
+                Need(!File.Exists(target + ".next"));
+              } finally {
+                var altered=Describe(changed, dir);
+                if (dir) ((DirectorySecurity)altered).RemoveAccessRuleSpecific(extra);
+                else ((FileSecurity)altered).RemoveAccessRuleSpecific(extra);
+                Apply(changed, dir, altered);
+              }
+              Need(Read(target, ticket)==original);
+              CheckAll();
+            }
+            void WriteDenied(string target) {
+              int ticket=Switch(Path.GetDirectoryName(target));
+              string original=Read(target, ticket);
+              var rule=new Ace(a, Rights.WriteData, AccessControlType.Deny);
+              var f=new FileInfo(target);
+              var acl=f.GetAccessControl(sections);
+              acl.AddAccessRule(rule);
+              f.SetAccessControl(acl);
+              try {
+                AccessDenied(() => { using var h=File.Open(target, FileMode.Open, FileAccess.Write); });
+              } finally {
+                acl=f.GetAccessControl(sections);
+                acl.RemoveAccessRuleSpecific(rule);
+                f.SetAccessControl(acl);
+              }
+              Need(Read(target, ticket)==original);
+            }
+            void Test() {
+              Phase=4;
+              Standard(a);
+              Need(File.ReadAllText(control)=="ok");
+              NewDir(root);
+              for (int site=1; site <= 2; site++) {
+                string x=Path.Combine(root, "x" + site);
+                NewDir(x);
+                for (int user=1; user <= 2; user++) {
+                  string u=Path.Combine(x, "user-" + user), bot=Path.Combine(u, "sample");
+                  NewDir(u);
+                  NewDir(bot);
+                  foreach (string kind in new[] { "role", "memory" }) {
+                    string path=Path.Combine(bot, kind), text=site + "/" + user + "/" + kind;
+                    CreateText(path, text);
+                    values.Add(path, text);
+                  }
+                }
+              }
+              CheckAll();
+              string[] paths=values.Keys.ToArray();
+              string role=Path.Combine(root,"x1","user-1","sample","role");
+              string memory=Path.Combine(Path.GetDirectoryName(role),"memory");
+              Phase=5;
+              foreach (string file in paths) {
+                Replace(file, Switch(Path.GetDirectoryName(file)), false);
+                Replace(file, Switch(Path.GetDirectoryName(file)), true);
+              }
+              Phase=6;
+              Dirty(role, false, role, Rights.Read);
+              Dirty(memory, false, memory, Rights.Write);
+              Dirty(Path.GetDirectoryName(role), true, role, Rights.Read);
+              WriteDenied(memory);
+              Phase=7;
+              string first=Path.GetDirectoryName(role);
+              string other=Path.Combine(root,"x1","user-2","sample");
+              string otherSite=Path.Combine(root,"x2","user-1","sample");
+              int original=Switch(first);
+              Expect<Expired>(() => Read(Path.Combine(other,"role"), original)); stale++;
+              Expect<Expired>(() => Read(Path.Combine(otherSite,"role"), original)); stale++;
+              Expect<Expired>(() => Replace(role, original, false, () => Switch(other))); stale++;
+              string temp=role + ".next";
+              Need(files.Contains(temp)&&File.Exists(temp));
+              Inspect(temp, false);
+              File.Delete(temp); files.Remove(temp); ids.Remove(temp);
+              Switch(otherSite);
+              Expect<Expired>(() => Replace(role, original, false)); stale++;
+              Switch(first);
+              Expect<Expired>(() => Replace(role, original, false)); stale++;
+              CheckAll();
+              Phase=8;
+              foreach (var path in paths) AsOther(path);
+              WindowsIdentity.RunImpersonated(tb, () => {
+                Standard(b);
+                AccessDenied(() => Directory.GetFileSystemEntries(root));
+              });
+              Standard(a);
+              CheckAll();
+              foreach (var d in dirs) Inspect(d, true);
+              Need(dirs.Count==11&&files.Count==8&&ids.Count==19&&ids.Values.Distinct().Count()==19);
+              Need(moves==8&&replaces==8&&rechecks==16&&stages==17&&backups==8 &&
+                 denied==33&&publicReads==33&&driftReads==3&&driftWrites==3&&stale==5);
+            }
+            void RemovePrivate() {
+              Need(Effective()==a);
+              foreach (var path in files) {
+                Chain(path);
+                Inspect(path, false);
+                File.Delete(path);
+              }
+              for (int i=dirs.Count - 1; i >= 0; i--) {
+                string d=dirs[i];
+                if (d!=root) Chain(d);
+                Inspect(d, true);
+                Directory.Delete(d, false);
+              }
+            }
+            public Dictionary<string,object> Run() {
+              Phase=3;
+              var policy=Protected(host);
+              foreach (var sid in new[] { a, b })
+                policy.AddAccessRule(new Ace(sid, Rights.ReadAndExecute, both,
+                  PropagationFlags.None, AccessControlType.Allow));
+              policy.AddAccessRule(new Ace(a, Rights.CreateDirectories, AccessControlType.Allow));
+              bool madeOuter=false, madeControl=false;
+              try {
+                Need(!Directory.Exists(outer)&&!File.Exists(outer));
+                new DirectoryInfo(outer).Create(policy);
+                madeOuter=true;
+                using (var file=new FileStream(control, FileMode.CreateNew, FileAccess.Write)) {
+                  madeControl=true;
+                  file.Write(Encoding.ASCII.GetBytes("ok"));
+                  file.Flush(true);
+                }
+                WindowsIdentity.RunImpersonated(ta, Test);
+                Phase=9;
+              } finally {
+                try {
+                  if (dirs.Count > 0) WindowsIdentity.RunImpersonated(ta, RemovePrivate);
+                } finally {
+                  Need(Effective()==host);
+                  if (madeControl) File.Delete(control);
+                  if (madeOuter) Directory.Delete(outer, false);
+                  Clean=true;
+                }
+              }
+              return new Dictionary<string,object> {
+                ["ntfs"]=true, ["sites"]=2, ["scopes"]=4, ["values"]=values.Count,
+                ["objects"]=ids.Count, ["moves"]=moves, ["replaces"]=replaces,
+                ["allScopesRechecked"]=rechecks, ["stages"]=stages, ["backups"]=backups,
+                ["driftReadBlocks"]=driftReads, ["driftReplaceBlocks"]=driftWrites,
+                ["nativeWriteDenied"]=true, ["staleOrWrongScopeBlocks"]=stale,
+                ["otherUserReadDenials"]=denied, ["otherUserControlReads"]=publicReads,
+                ["otherUserListDenied"]=true
+              };
+            }
+          }
+          '@
+            $report.phase=2
+            $report.standard=0
+            $probe=$null
+            foreach ($i in 1..2) {
+              $name='tmp' + [Guid]::NewGuid().ToString('N').Substring(0, 15)
+              $password=[Security.SecureString]::new()
+              try {
+                foreach ($ch in ('Aa9!' + [Convert]::ToBase64String([Security.Cryptography.RandomNumberGenerator]::GetBytes(36))).ToCharArray()) {
+                  $password.AppendChar($ch)
+                }
+                $password.MakeReadOnly()
+                $user=New-LocalUser -Name $name -Password $password -ErrorAction Stop
+                $users.Add($user)
+                $report.created++
+                try {
+                  Add-LocalGroupMember -SID 'S-1-5-32-545' -Member $user -ErrorAction Stop
+                } catch {
+                  if ($_.FullyQualifiedErrorId -notlike 'MemberExists,*') { throw }
+                }
+                $token=[NtfsProbe]::SignIn($user.Name, $password)
+                $tokens.Add($token)
+                [NtfsProbe]::Validate($token, $user.SID)
+                $report.standard++
+              } finally {
+                $password.Dispose()
+              }
+            }
+            $report.medium=$true
+            $report.defaultElevationType=$true
+            $report.noAdminSidEvenDenyOnly=$true
+            $report.unrestricted=$true
+            $report.notAppContainer=$true
+            $report.phase=3
+            $probe=[NtfsProbe]::new($env:RUNNER_TEMP, $tokens[0], $users[0].SID, $tokens[1], $users[1].SID)
+            try { $report.results=$probe.Run() }
+            finally { $report.phase=$probe.Phase; $report.filesClean=$probe.Clean }
+            $report.ok=$true
+          } catch {
+            $report.ok=$false
+          } finally {
+            $closed=$true
+            foreach ($token in $tokens) {
+              try { $token.Dispose() } catch { $closed=$false }
+            }
+            foreach ($user in $users) {
+              try {
+                Remove-LocalUser -SID $user.SID -Confirm:$false -ErrorAction Stop
+                $report.removed++
+              } catch { $report.ok=$false }
+            }
+            $report.cleanup=$closed -and $report.created -eq $report.removed -and
+              $report.Contains('filesClean') -and $report.filesClean
+            $report.ok=$report.ok -and $report.cleanup -and $report.created -eq 2
+          }
+          Write-Output ($report | ConvertTo-Json -Depth 4 -Compress)
+          if (-not $report.ok) { exit 1 }
