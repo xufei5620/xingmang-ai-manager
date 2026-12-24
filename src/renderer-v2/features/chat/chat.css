@@ -1,4 +1,5 @@
 .chat-page, .chat-page *, .chat-preview-image { box-sizing: border-box; }
+.xm-dialog[data-testid='chat-confirm'] .xm-dialog-body { overflow-wrap: anywhere; }
 .chat-page { display: grid; grid-template-columns: 236px minmax(0, 1fr); width: 100%; height: 100%; min-height: 0; color: var(--text); background: var(--bg); font-family: var(--font); font-size: var(--font-body); }
 .chat-page[data-list-collapsed='true'] { grid-template-columns: minmax(0, 1fr); }
 /* 读记录时只有一块「正在加载页面」，跟按需加载那块摆在同一处，不进左边对话列表那一栏；写在 [hidden] 前面，切走时照样藏起来。 */

@@ -2298,6 +2298,10 @@ test('the parameters dialog starts every slider at the model default, explains b
 const videoGoneText = '该视频已不在本机，可能已被移动或删除。'
 const videoCheckingText = '服务端可能仍在生成视频并计费。正在查询原任务，请勿重复提交。请在作品库和用量账单核对结果。'
 const videoUnconfirmedText = '视频提交结果不明确，服务端可能已创建任务，请勿立即重复提交'
+const videoQuote = '用「grok-imagine-video-1.5」生成 1 段、5 秒，单独计费，预计约 $0.25（估算）。'
+const videoApiSource = '预计扣费来源：API。当前余额 $12.40。'
+const videoApiLine = videoQuote + videoApiSource
+const videoUnknownSource = '扣费来源：不确定，以用量记录为准。'
 async function enterVideoMode(page) {
   await ready(page)
   await allPrepared(page)
@@ -2345,12 +2349,16 @@ test('a video is priced before it is sent, shows how far it is and ends as a cli
     }), { wrapped: true, sameRow: true, gap: 0 })
     await page.setViewportSize(wide)
 
-    // 发送前先问一句：型号、秒数、价钱、余额都是当时的数。取消就什么都不发，打的字还在。
+    // 切到视频只读价目，每次打开确认框才查这次的扣费来源。取消就什么都不发，打的字还在。
+    assert.equal((await calls(page, 'subscription-self')).length, 0)
     const prompt = '一只橘猫在雨里慢慢走'
     const dialog = await askVideo(page, prompt)
     assert.equal(await dialog.getByRole('heading').textContent(), '生成 1 段视频？')
+    await dialog.getByText(videoApiLine, { exact: true }).waitFor()
+    assert.equal((await calls(page, 'subscription-self')).length, 1)
+    assert.equal((await calls(page, 'subscription-plans')).length, 0)
     assert.deepEqual(await dialog.locator('p').allTextContents(), [
-      '用「grok-imagine-video-1.5」生成 1 段、5 秒，单独计费，预计约 $0.25（估算）。当前余额 $12.40。',
+      videoApiLine,
       '生成一段需要几分钟。中途停止后，服务端仍可能继续生成并计费。',
     ])
     await dialog.getByRole('button', { name: '取消', exact: true }).click()
@@ -2359,6 +2367,7 @@ test('a video is priced before it is sent, shows how far it is and ends as a cli
     assert.equal(await page.getByTestId('chat-composer-input').inputValue(), prompt)
 
     const request = await startVideo(page, prompt)
+    assert.equal((await calls(page, 'subscription-self')).length, 2)
     assert.deepEqual({ ...request, requestId: typeof request.requestId }, { requestId: 'string', group: 'group-a', model: 'grok-imagine-video-1.5', prompt, seconds: '5', width: 1280, height: 720 })
     // 交给主进程之前，请求号已经存进这条回复里了：交完就断电，重开也拿得回这一段。
     assert.deepEqual((await lastSavedMessage(page)).video, { requestId: request.requestId })
@@ -2582,10 +2591,10 @@ test('a video still being made when the app closed is picked back up by its requ
     assert.equal(await failed.locator('.chat-message-error').textContent(), '此片段生成失败，请稍后重新生成')
     await failed.getByRole('button', { name: '重新生成', exact: true }).click()
     const dialog = page.getByTestId('chat-confirm')
-    await dialog.waitFor()
+    await dialog.getByText(videoApiLine, { exact: true }).waitFor()
     assert.deepEqual(await dialog.locator('p').allTextContents(), [
       '重新生成会发起新的付费请求，并替换此条及之后的回复。',
-      '用「grok-imagine-video-1.5」生成 1 段、5 秒，单独计费，预计约 $0.25（估算）。当前余额 $12.40。',
+      videoApiLine,
       '生成一段需要几分钟。中途停止后，服务端仍可能继续生成并计费。',
     ])
     await dialog.getByRole('button', { name: '重新生成', exact: true }).click()
@@ -2676,10 +2685,11 @@ test('editing a sent video prompt asks the same priced question before paying ag
     assert.equal(await page.getByTestId('chat-edit-dialog').count(), 0)
     assert.equal(await dialog.getByRole('heading').textContent(), '生成 1 段视频？')
     // 第三行是新发时也有的那句等待说明，跟新发的确认框比，不在这里钉字。
+    await dialog.getByText(videoApiLine, { exact: true }).waitFor()
     const lines = await dialog.locator('p').allTextContents()
     assert.deepEqual(lines.slice(0, 2), [
       '确认后将替换这条消息及之后的回复。',
-      '用「grok-imagine-video-1.5」生成 1 段、5 秒，单独计费，预计约 $0.25（估算）。当前余额 $12.40。',
+      videoApiLine,
     ])
     assert.equal(lines.length, 3)
     assert.equal(lines[2], waitNote)
@@ -2705,6 +2715,39 @@ test('editing a sent video prompt asks the same priced question before paying ag
   } finally { await page.close() }
 })
 
+for (const [query, source, planReads] of [
+  ['billing=subscription', '预计扣费来源：订阅 · 模拟套餐 A。', 1],
+  ['billing=subscription&long-title=1', `预计扣费来源：订阅 · ${'MockPlan'.repeat(16)}。`, 1],
+  ['billing=incomplete', videoUnknownSource, 1],
+  ['stale-price=1', videoApiSource, 0],
+  ['billing=subscription&stale-price=1', videoUnknownSource, 1],
+  ['billing=failed', videoUnknownSource, 0],
+  ['noBalance=1', '预计扣费来源：API。', 0],
+]) {
+  test(`a video confirmation shows its quote and the applicable funding source for ${query}`, async () => {
+    const page = await open(`video=1&${query}`)
+    try {
+      await enterVideoMode(page)
+      const dialog = await askVideo(page, '一只橘猫在雨里慢慢走')
+      // 首帧也会写「不确定」，即使预期读取失败，也要等到这一次确实发起了查询。
+      await nextCall(page, 'subscription-self', 0)
+      if (planReads) {
+        // 收到订阅后才会读套餐名。让这次响应先画出来，避免把等待时的「不确定」当作结果。
+        await nextCall(page, 'subscription-plans', 0)
+        await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+      }
+      await dialog.getByText(videoQuote + source, { exact: true }).waitFor()
+      const body = dialog.locator('.xm-dialog-body')
+      assert.equal(await body.evaluate((el) => el.scrollWidth <= el.clientWidth + 1), true)
+      if (source !== videoApiSource) assert.doesNotMatch(await dialog.textContent(), /当前余额/)
+      assert.equal((await calls(page, 'subscription-plans')).length, planReads)
+      assert.equal((await calls(page, 'video')).length, 0)
+      await dialog.getByRole('button', { name: '开始生成', exact: true }).click()
+      assert.equal((await nextCall(page, 'video', 0)).prompt, '一只橘猫在雨里慢慢走')
+    } finally { await page.close() }
+  })
+}
+
 test('a video model without a price says the cost cannot be estimated instead of leaving the line short', async () => {
   const page = await open('video=1')
   try {
@@ -2712,7 +2755,9 @@ test('a video model without a price says the cost cannot be estimated instead of
     await pickModel(page, 'minimax-h3-base')
     const seconds = (await page.getByTestId('chat-video-seconds').textContent()).replace(' 秒', '')
     const dialog = await askVideo(page, '一只橘猫在雨里慢慢走')
-    assert.equal(await dialog.locator('p').first().textContent(), `用「minimax-h3-base」生成 1 段、${seconds} 秒，单独计费，暂时无法估算费用。当前余额 $12.40。`)
+    const line = `用「minimax-h3-base」生成 1 段、${seconds} 秒，单独计费，暂时无法估算费用。${videoApiSource}`
+    await dialog.getByText(line, { exact: true }).waitFor()
+    assert.equal(await dialog.locator('p').first().textContent(), line)
     await dialog.getByRole('button', { name: '取消', exact: true }).click()
     await dialog.waitFor({ state: 'detached' })
     assert.equal((await calls(page, 'video')).length, 0)
