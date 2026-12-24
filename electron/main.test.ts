@@ -234,6 +234,7 @@ describe('main process quit cleanup', () => {
     expect(steps.map((step) => step.name)).toEqual([
       // 匿名使用统计最先停：后面那些步骤退出时报的错、窗口没响应都不该再记。
       'usage-stats',
+      'canvas-file-inbox',
       'acceleration-power',
       'cli-hook-events',
       'keep-awake',
@@ -278,6 +279,7 @@ describe('main process quit cleanup', () => {
         'clientVersionReporter?.stop()',
         'noteAccountChangedForVersionReport = null',
       ],
+      'canvas-file-inbox': ['canvasProjectFileInbox.dispose()'],
       'acceleration-power': ["powerMonitor.off('suspend', onSuspend)", "powerMonitor.off('resume', onResume)"],
       'cli-hook-events': ['cliHookEvents.dispose()'],
       'keep-awake': [

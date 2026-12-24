@@ -56,6 +56,31 @@ function create(overrides: Partial<DiagnosticsWiringOptions> = {}) {
 }
 
 describe('diagnostics wiring', () => {
+  it('offers output and documents write checks only for a manual diagnosis, even after a startup scan miss', async () => {
+    const assertWritable = vi.fn(async () => undefined)
+    const readDocumentsDirectory = vi.fn(() => '/fixture/Documents')
+    const { diagnostics } = create({ ...runnable(), assetStore: () => ({ assertWritable }), readDocumentsDirectory })
+    const runs: DiagnosticsDependencies[] = []
+    const check = async (dependencies: DiagnosticsDependencies) => {
+      runs.push(dependencies)
+      await dependencies.probeAiOutput?.()
+      return leakyReport()
+    }
+    mocks.runDiagnostics.mockImplementationOnce(check).mockImplementationOnce(check)
+
+    await diagnostics.diagnosticsService.run({ reuseRecentScan: true })
+    expect(assertWritable).not.toHaveBeenCalled()
+    expect(readDocumentsDirectory).not.toHaveBeenCalled()
+    expect(runs[0].probeAiOutput).toBeUndefined()
+    expect(runs[0].documentsDirectory).toBeUndefined()
+    expect(runs[0].aiOutputPlacement).toBeUndefined()
+
+    await diagnostics.diagnosticsService.run()
+    expect(assertWritable).toHaveBeenCalledOnce()
+    expect(runs[1].documentsDirectory).toBe('/fixture/Documents')
+    expect(runs[1].aiOutputPlacement?.()).toMatchObject({ movedFromDocuments: false })
+  })
+
   it('has nothing to export or report before the first diagnosis', () => {
     const { diagnostics } = create()
     expect(() => diagnostics.diagnosticsService.exportLatest()).toThrow('请先运行一次健康诊断')
@@ -119,7 +144,7 @@ function runnable(): Partial<DiagnosticsWiringOptions> {
   const site = { id: 'custom', providerBaseUrls: {} }
   return {
     routes: { relayRouting: { resolve: () => site }, toolRouting: { resolve: () => site } } as unknown as DiagnosticsWiringOptions['routes'],
-    systemService: { readStoredConfig: () => ({}), inspectWindowsProcessor: async () => null } as unknown as DiagnosticsWiringOptions['systemService'],
+    systemService: { readStoredConfig: () => ({}), recentScan: () => null, inspectWindowsProcessor: async () => null } as unknown as DiagnosticsWiringOptions['systemService'],
     rootedOptions: {
       diagnostics: { providerRoots: roots, env: {} },
       system: { providerRoots: roots },

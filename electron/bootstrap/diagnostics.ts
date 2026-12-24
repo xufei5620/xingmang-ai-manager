@@ -166,7 +166,8 @@ export function createDiagnostics(options: DiagnosticsWiringOptions) {
       // 开机自动检查紧跟着首页扫描：扫描正在跑就等它，一分钟内刚跑完就直接用，
       // 不再把各工具的版本探测、PowerShell、Codex 桌面端检测重跑一遍。没有现成的
       // 就照旧自己探，不为此专门起一轮扫描。
-      const recent = options.reuseRecentScan ? systemService.recentScan(diagnosticsScanReuseMs) : null
+      const startupCheck = options.reuseRecentScan === true
+      const recent = startupCheck ? systemService.recentScan(diagnosticsScanReuseMs) : null
       const recentScan = recent ? await recent.catch(() => null) : null
       const runKeys: string[] = []
       const report = await runDiagnostics({
@@ -187,11 +188,12 @@ export function createDiagnostics(options: DiagnosticsWiringOptions) {
         // 「磁盘空间」那一项要看软件数据目录所在的盘，而 userData 在哪只有宿主
         // 知道；CLI 落点由诊断自己算。
         userDataDirectory: app.getPath('userData'),
-        // 跟着当前账号所在的那一套 output 走（历史账号多一层 realms/api-account）。
-        probeAiOutput: () => assetStore().assertWritable(),
-        aiOutputPlacement: () => currentBusiness().aiOutputPlacement,
-        // 「文档文件夹能不能写」一项（Windows）：新项目与 AI 作品默认都放在它下面。
-        documentsDirectory: readDocumentsDirectory(),
+        // 两项都会写临时文件。只有用户手动检测才提供，开机没命中扫描缓存也不能试写旧库。
+        ...(startupCheck ? {} : {
+          probeAiOutput: () => assetStore().assertWritable(),
+          aiOutputPlacement: () => currentBusiness().aiOutputPlacement,
+          documentsDirectory: readDocumentsDirectory(),
+        }),
         ...await readAccelerationBundleStatus().then((status) => status ? { accelerationBundle: status } : {}),
         windowsExecution: windowsCliExecution,
         windowsProcessor: await systemService.inspectWindowsProcessor(),

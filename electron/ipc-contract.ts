@@ -286,7 +286,7 @@ export interface UnexpectedExitNotice {
 }
 /** 设置里「卸载星芒」（目前只有 Mac）。两项都默认不勾。 */
 export interface AppUninstallRequest {
-  /** 同时清除登录记录和聊天记录（和 Windows 卸载页那一项同一口径）。 */
+  /** 清除登录和遥控凭据，保留聊天与作品。 */
   clearLoginRecords: boolean
   /** 连同星芒替你装的命令行工具一起删。 */
   removeManagedTools: boolean

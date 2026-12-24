@@ -3393,6 +3393,7 @@ describe('runDiagnostics documents folder', () => {
     const item = report.items.find((entry) => entry.code === 'DOCUMENTS_WRITABLE')
     expect(item).toMatchObject({ state: 'warn', title: '「文档」文件夹是否可写入', details: { openFolder: 'projects' } })
     expect(item?.summary).toContain('受控文件夹访问')
+    expect(item?.summary).not.toContain('AI 作品已改为')
     expect(item?.summary).not.toMatch(/EPERM|权限位|%USERPROFILE%/)
     expect(log).toHaveBeenCalledWith('warn', 'diagnostics.documents.unwritable', expect.any(String), expect.objectContaining({
       kind: 'denied',
