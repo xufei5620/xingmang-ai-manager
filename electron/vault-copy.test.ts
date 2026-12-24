@@ -5,8 +5,10 @@ import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import * as bounded from './bounded-file'
 import { accountRealms } from './realm-account'
+import { activeRelocatedFolderPolicy, configureRelocatedFolderAccess, setRelocatedFolderPolicy } from './relocated-folders'
 import type { VaultContext } from './vault-context'
 import { pinVaultCopy, type VaultCopyRecord, type VaultCopyTarget } from './vault-copy'
+import { pinVaultReadPath } from './vault-relocated-roots'
 
 const temporary: string[] = []
 afterEach(() => {
@@ -54,6 +56,59 @@ function sample() {
 }
 
 describe('vault copy rollback', () => {
+  it('expands an existing short prefix before comparing a missing legacy path', () => {
+    const { root, owner, context, target } = sample()
+    // Model the runner's short TEMP spelling on any platform. The non-existent
+    // suffix has no native realpath of its own.
+    const expanded = path.join(path.dirname(root), 'long spelling of ' + path.basename(root))
+    const native = fs.realpathSync.native
+    vi.spyOn(fs.realpathSync, 'native').mockImplementation(value => {
+      const actual = native(value)
+      return path.join(expanded, path.relative(native(root), actual))
+    })
+    const original = path.join(owner, 'missing', 'nested')
+    expect(() => pinVaultCopy({ ...context, legacyOutputRoots: [original] }, target)).toThrow('重叠')
+    const sibling = path.join(root, 'media-old', 'missing')
+    expect(() => pinVaultCopy({ ...context, legacyOutputRoots: [sibling] }, target)).not.toThrow()
+    expect(fs.readdirSync(owner)).toEqual([])
+  })
+
+  it.runIf(process.platform === 'win32')('checks missing output below relocated Documents without rejecting a sibling', () => {
+    const { root, owner, context, target } = sample()
+    const home = path.join(root, 'home')
+    const documents = path.join(home, 'Documents')
+    const sibling = path.join(root, 'media-old')
+    fs.mkdirSync(home)
+    fs.mkdirSync(sibling)
+    const previous = activeRelocatedFolderPolicy()
+    try {
+      configureRelocatedFolderAccess('same-user', { homeDirectory: home })
+      for (const location of [owner, sibling]) {
+        fs.symlinkSync(location, documents, 'junction')
+        try {
+          const output = pinVaultReadPath(path.join(documents, 'XingmangAI'), 'output', 'same-user')
+          expect(output.path).toBe(path.join(fs.realpathSync.native(location), 'XingmangAI'))
+          expect(fs.existsSync(output.path)).toBe(false)
+          const select = () => pinVaultCopy({
+            ...context, legacyOutputRoots: [output.path], assertCurrent: output.assertCurrent,
+          }, target)
+          if (location === owner) expect(select).toThrow('副本位置与原数据重叠')
+          else expect(select).not.toThrow()
+          expect(fs.readdirSync(location)).toEqual([])
+        } finally { fs.unlinkSync(documents) }
+      }
+    } finally { setRelocatedFolderPolicy(previous) }
+  })
+
+  it('refuses an unverified legacy junction even when the last folder is absent', () => {
+    const { root, owner, context, target } = sample()
+    const alias = path.join(root, 'alias')
+    fs.symlinkSync(owner, alias, 'junction')
+    const original = path.join(alias, 'missing', 'nested')
+    expect(() => pinVaultCopy({ ...context, legacyOutputRoots: [original] }, target)).toThrow()
+    expect(fs.readdirSync(owner)).toEqual([])
+  })
+
   it('rejects overlap with any legacy output root before writing', () => {
     const { root, owner, context, target } = sample()
     for (const overlap of [root, owner, path.join(owner, 'missing')]) {

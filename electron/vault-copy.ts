@@ -49,6 +49,25 @@ function contains(parent: string, child: string): boolean {
   return relative === '' || (!path.isAbsolute(relative) && relative !== '..' && !relative.startsWith('..' + path.sep))
 }
 
+// A missing library can still be under the chosen destination. Expand the
+// existing prefix just as we do for the destination (notably Windows 8.3
+// names), retaining only the missing tail. Never treat an I/O error or a
+// dangling link as evidence that an unrelated directory is safe.
+function originalLocation(original: string): string {
+  assertOriginal(original)
+  let current = original
+  for (;;) {
+    const stats = fs.lstatSync(current, { throwIfNoEntry: false })
+    if (stats) {
+      if (!stats.isDirectory()) throw new Error('原数据位置必须是普通目录')
+      return path.join(fs.realpathSync.native(current), path.relative(current, original))
+    }
+    const parent = path.dirname(current)
+    if (parent === current) throw new Error('无法核对原数据位置')
+    current = parent
+  }
+}
+
 function location(directory: string): string {
   const stat = fs.lstatSync(directory, { bigint: true })
   if (!stat.isDirectory() || stat.isSymbolicLink() || !stat.ino) throw new Error('副本位置必须是普通目录')
@@ -68,7 +87,7 @@ export function pinVaultCopy(context: VaultContext, target: VaultCopyTarget) {
   target.assertActive()
   const canonical = fs.realpathSync.native(root)
   for (const original of new Set([context.userData, context.legacyOutputRoot, ...(context.legacyOutputRoots ?? [])])) {
-    const value = fs.existsSync(original) ? fs.realpathSync.native(original) : path.resolve(original)
+    const value = originalLocation(original)
     if (contains(canonical, value) || contains(value, canonical)) throw new Error('副本位置与原数据重叠')
   }
   const realmDirectory = path.join(root, realm)
