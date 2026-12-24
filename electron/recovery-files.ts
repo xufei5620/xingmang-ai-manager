@@ -2,6 +2,8 @@ import { createHash, randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { readDirectoryEntriesSync } from './bounded-directory'
+import { sameLocalPathIdentity } from './path-identity'
+import { activeRelocatedFolderPolicy, resolveRelocatedPath } from './relocated-folders'
 import { readBoundedFile, readBoundedFileDigest, readBoundedFileSync } from './bounded-file'
 import { assertNoReparseComponents, renameWithTransientRetrySync } from './safe-local-data'
 import { isRecoveryUuid, parseRecoveryRecord, parseRecoveryState, parseStrictJson } from './recovery-inbox-v1'
@@ -37,6 +39,21 @@ function localPathParts(file: string): { root: string; segments: string[] } {
     throw new Error('找回文件必须使用本地绝对路径。')
   }
   return { root, segments }
+}
+
+// Only the application's own data directory is eligible for the same-user home
+// exception. Never resolve through either marker, a recovery file or a media root.
+export function ownershipProbeRoot(userData: string): string {
+  localPathParts(userData)
+  const policy = activeRelocatedFolderPolicy()
+  if (!policy) return userData
+  const resolved = resolveRelocatedPath(userData, policy)
+  if (!windows) return resolved
+  // A real 8.3 alias has the same stable, link-free identity as its long name.
+  const native = fs.realpathSync.native(resolved)
+  if (native.toLowerCase() === resolved.toLowerCase()) return resolved
+  if (!sameLocalPathIdentity(resolved, native)) changed()
+  return native
 }
 
 // Walk the *original* components before any helper that resolves a relocated

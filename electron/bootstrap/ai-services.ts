@@ -9,7 +9,7 @@ import { AccountCredentialStore } from '../account-credential-store'
 import { createAccountUsageTracker } from '../account-usage-tracker'
 import { createActiveIdentityReader } from '../active-identity'
 import { createRecoveryInbox, type RecoveryInbox } from '../recovery-inbox'
-import { recoveryDirectoryExists } from '../recovery-files'
+import { probeRecoveryOwnership } from '../recovery-account'
 import { isChatKeyName } from '../new-api-client'
 import { createAiAssetChangeNotifier } from '../ai-asset-change-notifier'
 import { AiAssetMetadataStore } from '../ai-asset-metadata-store'
@@ -232,10 +232,12 @@ export function createRealmBusinesses(options: RealmBusinessesOptions) {
     }, loadAccountGroupHints: readAccountGroupHints })
     // Before login there is no authority to enumerate owners or migrate
     // historical output. Only test existence of the two realm directories.
-    const preserveOutput = ['recovery-inbox', 'media-roots'].some((name) => {
-      try { return recoveryDirectoryExists(path.join(managerDataDirectory, name, 'v1', definition.realmId)) }
-      catch { return true }
-    })
+    let preserveOutput = true
+    try {
+      preserveOutput = probeRecoveryOwnership(managerDataDirectory, path.join('v1', definition.realmId)) !== 'classic'
+    } catch {
+      // Unknown ownership must suppress both the probe write and the migration.
+    }
     // 「文档」不让写时改存到主目录下（ai-output-location.ts），检查页照实说。
     const aiOutputPlacement = chooseAiOutputRoot({
       ...(preserveOutput ? { probe: () => undefined } : {}),

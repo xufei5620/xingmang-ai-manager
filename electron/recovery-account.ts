@@ -7,7 +7,7 @@ import {
   type RecoveryLegacyAsset, type RecoveryOwner, type RecoveryRecord, type RecoveryState,
 } from './recovery-inbox-v1'
 import {
-  assertRecoveryPath, ensureRecoveryDirectory, readRecoveryFile, recoveryDirectoryExists, writeRecoveryJson,
+  assertRecoveryPath, ensureRecoveryDirectory, ownershipProbeRoot, readRecoveryFile, recoveryDirectoryExists, writeRecoveryJson,
 } from './recovery-files'
 import { tryRecoveryLock } from './recovery-lock'
 import { readRecoveryIndex, recoveryRecordPath, type RecoveryIndex } from './recovery-record-index'
@@ -54,6 +54,15 @@ export interface RecoveryAccountOptions {
   media?: RecoveryRootOptions
 }
 
+// Before login probe only the realm. Once authenticated, check one owner in it.
+export function probeRecoveryOwnership(userData: string, suffix: string): 'inbox' | 'media' | 'classic' {
+  const root = ownershipProbeRoot(userData)
+  if (recoveryDirectoryExists(path.join(root, 'recovery-inbox', suffix))) return 'inbox'
+  if (recoveryDirectoryExists(path.join(root, 'media-roots', suffix))) return 'media'
+  if (root !== userData) requireEvidence(recoveryDirectoryExists(root) && ownershipProbeRoot(userData) === root)
+  return 'classic'
+}
+
 export function createRecoveryAccount(options: RecoveryAccountOptions) {
   // Never wait on a filesystem lock. Serialise this process's short transactions
   // (login fans out to three services), then try the OS locks in root/inbox order.
@@ -71,7 +80,6 @@ export function createRecoveryAccount(options: RecoveryAccountOptions) {
     const oldRoot = resolveRealmDataRoots(userData, realmId).rootDirectory
     const suffix = path.join('v1', realmId, 'user-' + owner.userId)
     const inbox = path.join(userData, 'recovery-inbox', suffix)
-    const mediaOwner = path.join(userData, 'media-roots', suffix)
     function assertCurrent(): void {
       options.assertReady()
       options.identities.assertCurrent(identity)
@@ -80,11 +88,12 @@ export function createRecoveryAccount(options: RecoveryAccountOptions) {
       assertCurrent()
       // An incomplete takeover, or a missing inbox next to an existing account
       // root, is never evidence that a paid request was not submitted.
-      if (recoveryDirectoryExists(inbox)) {
+      const marker = probeRecoveryOwnership(userData, suffix)
+      if (marker === 'inbox') {
         takenOver.add(inbox)
         return false
       }
-      requireEvidence(!takenOver.has(inbox) && !recoveryDirectoryExists(mediaOwner))
+      requireEvidence(!takenOver.has(inbox) && marker === 'classic')
       return true
     }
     function locked<T>(operation: () => Promise<T>, mediaDirectory?: string): Promise<T> {

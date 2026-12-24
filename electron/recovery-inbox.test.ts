@@ -4,10 +4,13 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { createActiveIdentityReader } from './active-identity'
+import { AiAssetStore } from './ai-asset-store'
+import { AiUnsavedImageStash } from './ai-unsaved-image-stash'
 import { AiVideoAssetStore } from './ai-video-asset-store'
 import { createAiVideoService } from './ai-video-service'
 import { AiVideoTaskStore } from './ai-video-task-store'
 import { resolveRealmDataRoots } from './realm-data-roots'
+import { recoveryHomeCases, withRecoveryHome } from './recovery-home.test-support'
 import { createRecoveryInbox } from './recovery-inbox'
 import * as recoveryLocks from './recovery-lock'
 import { recoveryRecordPath } from './recovery-record-index'
@@ -31,10 +34,10 @@ function save(file: string, value: unknown) {
 
 function read(file: string) { return JSON.parse(fs.readFileSync(file, 'utf8')) }
 
-function fixture(siteId: 'solov' | 'solov-api' = 'solov', shared?: string) {
+function fixture(siteId: 'solov' | 'solov-api' = 'solov', shared?: string, managerDataDirectory?: string) {
   const base = shared ?? fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'xm-inbox-'))
   if (!shared) folders.push(base)
-  const userData = path.join(base, 'app')
+  const userData = managerDataDirectory ?? path.join(base, 'app')
   const realmId = siteId === 'solov' ? 'xm-account' : 'api-account'
   const old = resolveRealmDataRoots(userData, realmId).rootDirectory
   const scope = path.join(realmId, 'user-7')
@@ -46,7 +49,10 @@ function fixture(siteId: 'solov' | 'solov-api' = 'solov', shared?: string) {
   const root = path.join(custom, scope)
   const rootId = '433c991a-ffba-410c-87d1-96f9d586a356'
   const deliveryId = randomUUID()
-  const recordFile = recoveryRecordPath(inbox, deliveryId)
+  // Seed the simulated 1.0 file at the real location. The app still receives the original userData.
+  const recordFile = recoveryRecordPath(managerDataDirectory
+    ? path.join(fs.realpathSync.native(managerDataDirectory), 'recovery-inbox', 'v1', scope)
+    : inbox, deliveryId)
   const objectFile = path.join(root, 'objects', 'v1', deliveryId.slice(0, 2), deliveryId + '.json')
   const asset = {
     origin: 'media', rootId, relativePath: 'recovered/v1/' + deliveryId + '/asset.mp4',
@@ -430,6 +436,66 @@ describe('0.2.28 main process recovery', () => {
       },
     })
     return { service, input, fetchImpl, assetId }
+  }
+
+  for (const kind of recoveryHomeCases) {
+    it(`submits once and resumes the classic task through ${kind}`, async ({ skip }) => {
+      if (await withRecoveryHome(kind, async ({ userData, realUserData }) => {
+        const f = fixture('solov', undefined, userData)
+        const { service, input, fetchImpl, assetId } = newOrders(f)
+        const queue = path.join(realUserData, 'chat-video-tasks', 'user-7', 'video-tasks.json')
+        // Stop after the receipt was persisted. The next launch must find the paid task on disk.
+        await expect(service.generate(1, input, {
+          onStage(stage) { if (stage === 'processing') service.cancel(1, input.requestId, 7) },
+        })).rejects.toThrow(/已停止等待/)
+        await service.whenIdle()
+        expect(fetchImpl.mock.calls.map(([, init]) => init?.method)).toEqual(['POST'])
+        const receipt = { requestId: input.requestId, taskId: 'new-task' }
+        expect(read(queue).tasks).toMatchObject([receipt])
+        const reopened = newOrders(fixture('solov', f.base, userData))
+        await expect(reopened.service.resumeUser(7)).resolves.toMatchObject([{ assetId }])
+        await expect(reopened.service.resumeRequest(2, 7, input.requestId)).resolves.toMatchObject({ assetId })
+        expect(reopened.fetchImpl.mock.calls.map(([url, init]) => [init?.method, new URL(String(url)).pathname])).toEqual([
+          ['GET', '/v1/videos/new-task'], ['GET', '/v1/videos/new-task/content'],
+        ])
+        expect(read(queue)).toMatchObject({ tasks: [], finished: [{ ...receipt, assetId }] })
+        expect(fs.existsSync(f.inbox)).toBe(false)
+        expect(fs.existsSync(path.join(f.base, 'new-queue'))).toBe(false)
+      }) === 'unsupported') skip()
+    })
+
+    it(`restores a classic stashed image through ${kind}`, async ({ skip }) => {
+      if (await withRecoveryHome(kind, async ({ userData, realUserData }) => {
+        const f = fixture('solov', undefined, userData)
+        const library = new AiAssetStore({ outputRoot: path.join(f.base, 'output') })
+        const stash = new AiUnsavedImageStash({
+          root: path.join(userData, 'ai-unsaved-images'), target: library, recovery: f.manager.images,
+          scheduleRetry: () => undefined,
+        })
+        save(path.join(realUserData, 'ai-unsaved-images', 'user-7', hash(png) + '.png'), png)
+        await expect(stash.flush(7)).resolves.toBe(1)
+        await expect(stash.flush(7)).resolves.toBe(0)
+        const restored = await library.listOwned(7)
+        expect(restored).toHaveLength(1)
+        expect((await library.readOwned(7, restored[0].assetId)).bytes).toEqual(png)
+        expect(fs.existsSync(f.image)).toBe(false)
+        expect(fs.existsSync(f.inbox)).toBe(false)
+      }) === 'unsupported') skip()
+    })
+
+    it(`never resubmits a taken-over request through ${kind} when its record is missing`, async ({ skip }) => {
+      if (await withRecoveryHome(kind, async ({ userData }) => {
+        const f = fixture('solov', undefined, userData)
+        f.takeover()
+        save(f.chatFile, f.oldQueue)
+        const { service, input, fetchImpl } = newOrders(f)
+        await expect(service.generate(1, { ...input, requestId: task.requestId })).rejects.toThrow(/待核对/)
+        await expect(service.resumeRequest(2, 7, task.requestId)).rejects.toThrow(/待核对/)
+        expect(fetchImpl).not.toHaveBeenCalled()
+        expect(fs.readFileSync(f.chatFile, 'utf8')).toBe(JSON.stringify(f.oldQueue))
+        expect(fs.existsSync(path.join(f.base, 'new-queue'))).toBe(false)
+      }) === 'unsupported') skip()
+    })
   }
 
   it('allows one explicitly new purchase from two windows and keeps it separate from the old table', async () => {
