@@ -10128,6 +10128,45 @@ describe('hand-written parse validators in ipc.ts (issue #15)', () => {
       expect(accountService.revokeOtherLoginSessions).toHaveBeenCalledWith()
     })
 
+    it.each([
+      ['account:create-topup-payment', { amount: 20, paymentMethod: 'alipay' }],
+      ['account:create-subscription-payment', { planId: 3, provider: 'stripe' }],
+    ] as const)('blocks %s if the account changed after loading payment methods', async (channel, input) => {
+      const accountService = accountServiceStub()
+      const hiddenPaymentMethods = async () => {
+        vi.mocked(accountService.getSessionRevision!).mockReturnValue(1)
+        return []
+      }
+      const { paymentWindow } = register(serviceStub(), 'C:\\app-data\\logs', undefined, accountService, undefined, undefined, {}, { hiddenPaymentMethods })
+
+      await expect(electronMocks.handlers.get(channel)!(trustedEvent(), input)).rejects.toThrow('账号刚刚切换，请重试')
+      expect(accountService.createTopupPayment).not.toHaveBeenCalled()
+      expect(accountService.createSubscriptionPayment).not.toHaveBeenCalled()
+      expect(paymentWindow.open).not.toHaveBeenCalled()
+      expect(paymentWindow.openUrl).not.toHaveBeenCalled()
+    })
+
+    it.each([
+      ['account:create-topup-payment', { amount: 20, paymentMethod: 'alipay' }],
+      ['account:create-subscription-payment', { planId: 3, provider: 'epay', paymentMethod: 'alipay' }],
+    ] as const)('discards the %s receipt if the account changed while opening the window', async (channel, input) => {
+      const accountService = accountServiceStub()
+      const form = {
+        action: 'https://pay.example.com/submit', allowedOrigin: 'https://pay.example.com', method: 'POST' as const,
+        fields: [{ name: 'sign', value: 'signed' }], tradeNo: 'previous',
+      }
+      vi.mocked(accountService.createTopupPayment).mockResolvedValue(form)
+      vi.mocked(accountService.createSubscriptionPayment).mockResolvedValue({ kind: 'form', form, tradeNo: form.tradeNo, expiresAt: null })
+      const { paymentWindow } = register(serviceStub(), 'C:\\app-data\\logs', undefined, accountService)
+      paymentWindow.open.mockImplementationOnce(async () => {
+        vi.mocked(accountService.getSessionRevision!).mockReturnValue(1)
+        return undefined
+      })
+
+      await expect(electronMocks.handlers.get(channel)!(trustedEvent(), input)).rejects.toThrow('账号刚刚切换，请重试')
+      expect(paymentWindow.open).toHaveBeenCalledOnce()
+    })
+
     // 外部审查五-新3：充值那条早就核对下单期间换没换账号，订阅那条漏了。服务器回来的是上一个账号的订单，
     // 这时弹付款页，客户会替上一个账号付钱。
     it.each([
@@ -10254,6 +10293,19 @@ describe('hand-written parse validators in ipc.ts (issue #15)', () => {
         message: '支付通道暂时异常，未产生扣款，请联系客服。',
         cause: { message: reason },
       })
+      expect(paymentWindow.openUrl).not.toHaveBeenCalled()
+    })
+
+    it('rejects a credential-bearing subscription URL before calling even a stub payment window', async () => {
+      const accountService = accountServiceStub()
+      const { paymentWindow } = register(serviceStub(), 'C:\\app-data\\logs', undefined, accountService)
+      vi.mocked(accountService.createSubscriptionPayment).mockResolvedValue({
+        kind: 'url', url: 'https://user:pass@checkout.example.com/session', tradeNo: null, expiresAt: null,
+      })
+
+      await expect(electronMocks.handlers.get('account:create-subscription-payment')!(trustedEvent(), {
+        planId: 3, provider: 'stripe',
+      })).rejects.toThrow(/^支付通道暂时异常，未产生扣款，请联系客服。$/)
       expect(paymentWindow.openUrl).not.toHaveBeenCalled()
     })
 

@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { BillingRejection } from './billing-rejection'
 import {
   buildCliKeyName,
   computeBalanceDisplay,
@@ -1776,6 +1777,22 @@ describe('billing, subscription, and login-session parsers', () => {
     })).toThrow('支付表单字段内容异常')
   })
 
+  it('distinguishes missing subscription quota from an explicit zero', () => {
+    const plan = { title: '月卡', duration_unit: 'month' }
+    expect(parseSubscriptionPlans([
+      { plan: { ...plan, id: 1 } },
+      { plan: { ...plan, id: 2, total_amount: 0 } },
+    ]).map((item) => item.totalAmount)).toEqual([null, 0])
+    const self = parseSubscriptionSelf({ subscriptions: [
+      { subscription: { id: 1, plan_id: 1 } },
+      { subscription: { id: 2, plan_id: 2, amount_total: 0, amount_used: 0 } },
+    ] })
+    expect(self.activeSubscriptions).toMatchObject([
+      { amountTotal: null, amountUsed: null },
+      { amountTotal: 0, amountUsed: 0 },
+    ])
+  })
+
   it('whitelists order, subscription, and session fields', () => {
     const orders = parseTopupOrdersPage({
       page: '2',
@@ -2003,6 +2020,90 @@ describe('billing and subscription requests', () => {
       expect(headers.Authorization).toBe('Bearer test-access-token-abc')
       expect(headers['New-Api-User']).toBe('42')
     }
+  })
+
+  it('marks only explicit billing refusals and keeps the existing translated messages and diagnostics', async () => {
+    const fetchImpl = vi.fn<NewApiFetch>()
+    const client = await authenticatedClient(fetchImpl)
+    fetchImpl
+      .mockResolvedValueOnce(jsonResponse({ success: false, message: '兑换码无效或已使用' }))
+      .mockResolvedValueOnce(englishFailureResponse('Invitation quota is insufficient!'))
+      .mockResolvedValueOnce(jsonResponse({
+        success: false, message: 'Minimum transfer quota is 500!', message_key: 'Minimum transfer quota is {{min}}!',
+        message_params: { min: 500 },
+      }))
+      .mockResolvedValueOnce(englishFailureResponse('Insufficient balance'))
+    const rejected = [
+      [await client.redeemTopupCode('CODE-123').catch((error: unknown) => error), 'REDEMPTION_INVALID', '兑换码无效或已使用'],
+      [await client.transferAffiliateQuota({ quota: 500 }).catch((error: unknown) => error), 'AFFILIATE_TRANSFER_REJECTED', '邀请额度不足！'],
+      [await client.transferAffiliateQuota({ quota: 10 }).catch((error: unknown) => error), 'AFFILIATE_TRANSFER_REJECTED', '转移额度最小为500！'],
+      [await client.purchaseSubscriptionWithBalance(3).catch((error: unknown) => error), 'INSUFFICIENT_BALANCE', '余额不足'],
+    ] as const
+    for (const [error, code, message] of rejected) {
+      expect(error).toBeInstanceOf(BillingRejection)
+      expect(error).toMatchObject({ code, message })
+      expect(requestDiagnosticsOf(error)?.status).toBe(200)
+    }
+    expect(fetchImpl).toHaveBeenCalledTimes(4)
+  })
+
+  it.each(['500000', '＄1.000000', '¥7.300000', '¤0.010000', '€1.000000'])(
+    'recognizes the formatted minimum from the transfer endpoint (%s)', async min => {
+      const fetchImpl = vi.fn<NewApiFetch>()
+      const client = await authenticatedClient(fetchImpl)
+      fetchImpl.mockResolvedValueOnce(jsonResponse({
+        success: false, message: `Minimum transfer quota is ${min}!`,
+        message_key: 'Minimum transfer quota is {{min}}!', message_params: { min },
+      }))
+      const error = await client.transferAffiliateQuota({ quota: 10 }).catch((reason: unknown) => reason)
+      expect(error).toBeInstanceOf(BillingRejection)
+      expect(error).toMatchObject({ code: 'AFFILIATE_TRANSFER_REJECTED' })
+      expect(requestDiagnosticsOf(error)?.status).toBe(200)
+      expect(fetchImpl).toHaveBeenCalledTimes(1)
+    },
+  )
+
+  it.each([
+    ['0', '0'], ['-1', '-1'], ['0.000000', '0.000000'], ['500000', '400000'], ['1e6', '1e6'],
+    ['¥1.00', '¥1.00'], ['＄1.000000 EXTRA', '＄1.000000 EXTRA'], ['1\n', '1\n'],
+  ])('does not classify an ambiguous minimum (%s) as a confirmed refusal', async (min, rendered) => {
+    const fetchImpl = vi.fn<NewApiFetch>()
+    const client = await authenticatedClient(fetchImpl)
+    fetchImpl.mockResolvedValueOnce(jsonResponse({
+      success: false, message: `Minimum transfer quota is ${rendered}!`,
+      message_key: 'Minimum transfer quota is {{min}}!', message_params: { min },
+    }))
+    const error = await client.transferAffiliateQuota({ quota: 10 }).catch((reason: unknown) => reason)
+    expect(error).toBeInstanceOf(Error)
+    expect(error).not.toBeInstanceOf(BillingRejection)
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not infer a billing rejection from another operation, an ambiguous reply, or a lost response', async () => {
+    const fetchImpl = vi.fn<NewApiFetch>()
+    const client = await authenticatedClient(fetchImpl)
+    fetchImpl
+      .mockResolvedValueOnce(englishFailureResponse('Redemption failed, please try again later'))
+      .mockResolvedValueOnce(jsonResponse({ success: true, message: '兑换码无效或已使用', data: {} }))
+      .mockResolvedValueOnce(jsonResponse({ success: false, message: '兑换码无效或已使用', data: 500_000 }))
+      .mockResolvedValueOnce(jsonResponse({ message: '兑换码无效或已使用' }))
+      .mockResolvedValueOnce(jsonResponse({ success: false, message: '兑换码无效或已使用 CODE-123 test-access-token-abc' }))
+      .mockResolvedValueOnce(englishFailureResponse('Insufficient balance'))
+      .mockResolvedValueOnce(jsonResponse({ success: false, message: '余额不足' }, { status: 503 }))
+      .mockRejectedValueOnce(new Error('余额不足'))
+    const errors = []
+    for (let i = 0; i < 5; i++) {
+      errors.push(await client.redeemTopupCode('CODE-123').catch((error: unknown) => error))
+    }
+    errors.push(await client.transferAffiliateQuota({ quota: 500 }).catch((error: unknown) => error))
+    errors.push(await client.purchaseSubscriptionWithBalance(3).catch((error: unknown) => error))
+    errors.push(await client.purchaseSubscriptionWithBalance(3).catch((error: unknown) => error))
+    for (const error of errors) {
+      expect(error).toBeInstanceOf(Error)
+      expect(error).not.toBeInstanceOf(BillingRejection)
+      expect(String(error)).not.toMatch(/CODE-123|test-access-token-abc/)
+    }
+    expect(fetchImpl).toHaveBeenCalledTimes(8)
   })
 
   it('lists subscriptions, reads current subscriptions, and purchases a plan with balance', async () => {

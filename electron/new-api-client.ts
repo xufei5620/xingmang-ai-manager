@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { readBoundedResponseText } from './bounded-response'
+import { BillingRejection, type BillingRejectionCode } from './billing-rejection'
 import { sanitizeUpstreamDetail } from './command-runner'
 import { accountKeyEnableExpiredMessage, accountKeyEnableUsedUpMessage, managedKeyQuotaExhaustedMessage, managedKeyStoppedMessage } from './account-key-quota'
 import { accountKeyNameMaxBytes, accountKeyNameTooLongMessage, buildAccountKeyName, utf8Length } from './catalog'
@@ -1437,11 +1438,37 @@ function displayServerMessage(envelope: Record<string, unknown> | null, fallback
   return (envelope && resolveChineseServerMessage(envelope)) ?? fallback
 }
 
-function unwrapEnvelope(raw: NewApiRawResponse, label: string, secrets: readonly string[]): unknown {
-  return withRequestDiagnostics(raw, () => readEnvelope(raw, label, secrets))
+// A generic "Redemption failed, please try again later" doesn't establish that
+// the code is invalid. Match only explicit refusals on their own write route,
+// never an exception message or a reply that also carries a possible receipt.
+function matchesBillingRejection(code: BillingRejectionCode, envelope: Record<string, unknown>): boolean {
+  const message = envelope.message
+  if (envelope.success !== false || envelope.data != null || typeof message !== 'string') return false
+  if (code === 'AFFILIATE_TRANSFER_REJECTED' && envelope.message_key === 'Minimum transfer quota is {{min}}!') {
+    const min = isRecord(envelope.message_params) ? envelope.message_params.min : null
+    // new-api rc.53 model/user.go passes logger.FormatQuota to common.Message.
+    // Keep the exact display string. Never parse it as a transferable balance.
+    const known = typeof min === 'number' ? Number.isFinite(min) && min > 0
+      : typeof min === 'string' && min.length <= 32
+        && /^(?:[1-9]\d*|\p{Sc}(?:0|[1-9]\d*)\.\d{6})$/u.test(min) && /[1-9]/.test(min)
+    return known && message === `Minimum transfer quota is ${min}!`
+  }
+  if (envelope.message_key !== undefined && envelope.message_key !== message) return false
+  switch (code) {
+    case 'REDEMPTION_INVALID':
+      return message === '兑换码无效或已使用' || message === '充值码无效或已被使用' || message === '兑换码无效或已被使用。'
+    case 'AFFILIATE_TRANSFER_REJECTED':
+      return message === 'Invitation quota is insufficient!' || message === '邀请额度不足！'
+    case 'INSUFFICIENT_BALANCE':
+      return message === 'Insufficient balance' || message === '余额不足'
+  }
 }
 
-function readEnvelope(raw: NewApiRawResponse, label: string, secrets: readonly string[]): unknown {
+function unwrapEnvelope(raw: NewApiRawResponse, label: string, secrets: readonly string[], rejection?: BillingRejectionCode): unknown {
+  return withRequestDiagnostics(raw, () => readEnvelope(raw, label, secrets, rejection))
+}
+
+function readEnvelope(raw: NewApiRawResponse, label: string, secrets: readonly string[], rejection?: BillingRejectionCode): unknown {
   const envelope = isRecord(raw.payload) ? raw.payload : null
   const serverMessage = envelope && typeof envelope.message === 'string' ? envelope.message : ''
   const detail = sanitizeUpstreamDetail(displayServerMessage(envelope, serverMessage), secrets)
@@ -1456,7 +1483,11 @@ function readEnvelope(raw: NewApiRawResponse, label: string, secrets: readonly s
     throw new Error(detail || `${label}失败，服务返回 HTTP ${raw.status}`)
   }
   if (!raw.ok || envelope.success !== true) {
-    throw new Error(detail || `${label}失败，服务返回 HTTP ${raw.status}`)
+    const message = detail || `${label}失败，服务返回 HTTP ${raw.status}`
+    if (rejection && raw.ok && raw.status === 200 && matchesBillingRejection(rejection, envelope)) {
+      throw new BillingRejection(rejection, message)
+    }
+    throw new Error(message)
   }
   return envelope.data
 }
@@ -1980,7 +2011,7 @@ export function parseSubscriptionPlan(payload: unknown): NewApiSubscriptionPlan 
     allowBalancePay: asBoolean(plan.allow_balance_pay, true),
     allowWalletOverflow: asBoolean(plan.allow_wallet_overflow, true),
     maxPurchasePerUser: finiteNumberFromWire(plan.max_purchase_per_user) ?? 0,
-    totalAmount: finiteNumberFromWire(plan.total_amount) ?? 0,
+    totalAmount: finiteNumberFromWire(plan.total_amount),
     upgradeGroup: asString(plan.upgrade_group, '').slice(0, 64),
     downgradeGroup: asString(plan.downgrade_group, '').slice(0, 64),
     quotaResetPeriod: quotaResetPeriod as NewApiSubscriptionPlan['quotaResetPeriod'],
@@ -2026,8 +2057,8 @@ export function parseSubscription(payload: unknown): NewApiSubscription | null {
     planId,
     status: asString(subscription.status, '').slice(0, 32),
     source: asString(subscription.source, '').slice(0, 32),
-    amountTotal: finiteNumberFromWire(subscription.amount_total) ?? 0,
-    amountUsed: finiteNumberFromWire(subscription.amount_used) ?? 0,
+    amountTotal: finiteNumberFromWire(subscription.amount_total),
+    amountUsed: finiteNumberFromWire(subscription.amount_used),
     startedAt: unixSecondsToIso(subscription.start_time) ?? '',
     endsAt: unixSecondsToIso(subscription.end_time) ?? '',
     nextResetAt: unixSecondsToIso(subscription.next_reset_time),
@@ -3771,6 +3802,7 @@ export function createNewApiClient(options: NewApiClientOptions = {}): NewApiCli
         raw,
         '兑换码兑换',
         [current.accessToken, code],
+        'REDEMPTION_INVALID',
       ))
       if (quotaAdded === null || !Number.isSafeInteger(quotaAdded) || quotaAdded < 0) {
         throw new Error('兑换码响应格式异常')
@@ -3788,7 +3820,7 @@ export function createNewApiClient(options: NewApiClientOptions = {}): NewApiCli
         { method: 'POST', body: { quota: input.quota }, headers: authHeaders(current) },
         '邀请额度转余额',
       )
-      unwrapEnvelope(raw, '邀请额度转余额', [current.accessToken])
+      unwrapEnvelope(raw, '邀请额度转余额', [current.accessToken], 'AFFILIATE_TRANSFER_REJECTED')
     })
   )
 
@@ -3873,7 +3905,7 @@ export function createNewApiClient(options: NewApiClientOptions = {}): NewApiCli
         { method: 'POST', body: { plan_id: planId }, headers: authHeaders(current) },
         '余额购买订阅',
       )
-      unwrapEnvelope(raw, '余额购买订阅', [current.accessToken])
+      unwrapEnvelope(raw, '余额购买订阅', [current.accessToken], 'INSUFFICIENT_BALANCE')
       return { purchased: true }
     })
   )

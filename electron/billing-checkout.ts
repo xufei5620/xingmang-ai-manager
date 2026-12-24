@@ -1,0 +1,80 @@
+import type { BrowserWindow } from 'electron'
+import type { AccountSubscriptionPaymentResult, AccountTopupPaymentResult } from './ipc-contract'
+import type { NewApiSubscriptionCheckout } from './new-api-client'
+import {
+  PaymentCheckoutRejected,
+  paymentFormLimits,
+  paymentQrLimits,
+  validatePaymentForm,
+  validatePaymentQrCode,
+  validatePaymentUrl,
+  type PaymentWindowController,
+} from './payment-window'
+import type { RelayTopupCheckout } from './relay-backend'
+
+export type BillingPaymentWindow = Pick<PaymentWindowController, 'open' | 'openUrl'>
+  & Partial<Pick<PaymentWindowController, 'openQrCode'>>
+
+// Both flows share the same isolated window. Snapshot the validated metadata
+// before awaiting it. No raw backend payload belongs in the renderer receipt.
+async function openCheckout(
+  checkout: NewApiSubscriptionCheckout,
+  paymentWindow: BillingPaymentWindow,
+  parent?: BrowserWindow,
+): Promise<AccountSubscriptionPaymentResult> {
+  if (!checkout || typeof checkout !== 'object') throw new PaymentCheckoutRejected('支付结果格式异常')
+  const { tradeNo, expiresAt } = checkout
+  if (tradeNo !== null && (typeof tradeNo !== 'string' || tradeNo.length > paymentFormLimits.tradeNoLength)) {
+    throw new PaymentCheckoutRejected('支付订单号格式异常')
+  }
+  if (expiresAt !== null && (typeof expiresAt !== 'string' || expiresAt.length > paymentQrLimits.expiresAtLength || Number.isNaN(Date.parse(expiresAt)))) {
+    throw new PaymentCheckoutRejected('支付到期时间格式异常')
+  }
+
+  if (checkout.kind === 'form') {
+    const form = validatePaymentForm(checkout.form)
+    if (form.tradeNo !== tradeNo || form.fields.some((field) => field.name === 'out_trade_no' && field.value !== tradeNo)) {
+      throw new PaymentCheckoutRejected('支付订单号与表单不匹配')
+    }
+    await paymentWindow.open({
+      method: 'POST', action: form.action, allowedOrigin: form.actionOrigin, fields: [...form.fields], tradeNo,
+    }, parent)
+  } else if (checkout.kind === 'url') {
+    const { url } = validatePaymentUrl(checkout.url)
+    await paymentWindow.openUrl(url, parent, tradeNo)
+  } else if (checkout.kind === 'qrcode') {
+    const { code, amount, currency } = checkout
+    const validated = validatePaymentQrCode({ code, amount, currency, tradeNo, expiresAt })
+    if (!paymentWindow.openQrCode) throw new PaymentCheckoutRejected('当前版本不支持二维码支付')
+    await paymentWindow.openQrCode(validated, parent)
+  } else {
+    throw new PaymentCheckoutRejected('支付结果类型不支持')
+  }
+  return { opened: true, tradeNo, expiresAt }
+}
+
+export async function openTopupCheckout(
+  checkout: RelayTopupCheckout,
+  paymentWindow: BillingPaymentWindow,
+  parent?: BrowserWindow,
+): Promise<AccountTopupPaymentResult> {
+  if (!checkout || typeof checkout !== 'object') throw new PaymentCheckoutRejected('支付结果格式异常')
+  // new-api 充值直接返回表单；带 kind 的充值结果只允许历史站的链接或二维码。
+  if ('kind' in checkout && checkout.kind !== 'url' && checkout.kind !== 'qrcode') {
+    throw new PaymentCheckoutRejected('支付结果类型不支持')
+  }
+  const { tradeNo } = await openCheckout(
+    'kind' in checkout ? checkout : { kind: 'form', form: checkout, tradeNo: checkout.tradeNo, expiresAt: null },
+    paymentWindow,
+    parent,
+  )
+  return { opened: true, tradeNo }
+}
+
+export function openSubscriptionCheckout(
+  checkout: NewApiSubscriptionCheckout,
+  paymentWindow: BillingPaymentWindow,
+  parent?: BrowserWindow,
+): Promise<AccountSubscriptionPaymentResult> {
+  return openCheckout(checkout, paymentWindow, parent)
+}
