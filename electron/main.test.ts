@@ -697,11 +697,13 @@ describe('main process startup order', () => {
     const { source } = mainSource()
     const order = [
       'createQuitCleanup',
+      'recoverPendingToolRoutes',
       'runCodexContextLimitsMigration',
       'createNetworkRoutes',
       'runClaudeDesktopModelRepair',
       'createAccelerationRouting',
       'createSystemService',
+      'startCodexPayloadWatch',
       'startToolRouteFollowing',
       'createDiagnostics',
       'createUpdateFeed',
@@ -735,6 +737,21 @@ describe('main process startup order', () => {
     for (const { callee, positions } of calls) expect({ callee, calls: positions.length }).toEqual({ callee, calls: 1 })
     const started = calls.map(({ callee, positions }) => ({ callee, at: positions[0] }))
     expect([...started].sort((a, b) => a.at - b.at).map(({ callee }) => callee)).toEqual(order)
+    // 上一轮未决的配置可能也包含 Codex。只先发出恢复请求仍然会和迁移争用同一个文件。
+    const callback = startupCallback(source)
+    const recovered: string[] = []
+    function visit(node: ts.Node): void {
+      if (ts.isAwaitExpression(node) && enclosingFunction(node) === callback && ts.isCallExpression(node.expression)
+        && node.expression.expression.getText(source) === 'recoverPendingToolRoutes') {
+        recovered.push(node.expression.getText(source))
+      }
+      ts.forEachChild(node, visit)
+    }
+    visit(callback)
+    expect(recovered).toEqual(['recoverPendingToolRoutes(managerDataDirectory, rootedOptions.system.providerRoots)'])
+    // 恢复未决写入失败时，不能让一次性的上下文迁移接着改客户的文件。
+    const migration = callback.getText(source).match(/const migrationPromise = [^;]+?runCodexContextLimitsMigration\(/)?.[0]
+    expect(migration).toMatch(/routeRecovery\.protected\.includes\('codex'\)\s*\?\s*Promise\.resolve\(null\)\s*:\s*runCodexContextLimitsMigration\(/)
   })
 
   it('neither reads nor waits for the bundled acceleration files at startup', () => {
@@ -809,6 +826,97 @@ describe('main process startup order', () => {
     }
     collect(onChanged)
     expect(watched).toEqual(['siteId', 'state.restoring.account.siteId'])
+  })
+
+  it('unlocks route following only after the real restore settles and the tool account hooks are bound', () => {
+    const { source } = mainSource()
+    const startup = startupCallback(source)
+    const [restore, bind, ready] = directCallPositions(source, startup, [
+      'accounts.restoreActive', 'registerIpcHandlers', 'accountSessionReady.then',
+    ])
+    for (const call of [restore, bind, ready]) expect(call.positions).toHaveLength(1)
+    expect(restore.positions[0]).toBeLessThan(bind.positions[0])
+    expect(bind.positions[0]).toBeLessThan(ready.positions[0])
+    const gates: string[] = []
+    const unlocks: string[] = []
+    function visit(node: ts.Node): void {
+      if (ts.isVariableDeclaration(node) && node.initializer && enclosingFunction(node) === startup
+        && ['accountRestore', 'accountSessionReady'].includes(node.name.getText(source))) {
+        gates.push(node.initializer.getText(source))
+      }
+      if (ts.isCallExpression(node) && node.expression.getText(source) === 'toolRouteFollowing.setReady') {
+        const owner = enclosingFunction(node)
+        if (!owner || !ts.isArrowFunction(owner) || !ts.isCallExpression(owner.parent)) throw new Error('unexpected route startup')
+        expect(owner.parent.getStart(source)).toBe(ready.positions[0])
+        unlocks.push(...stepStatements(source, owner))
+      }
+      ts.forEachChild(node, visit)
+    }
+    visit(startup)
+    expect(gates).toEqual(['accounts.restoreActive()', expect.stringMatching(/^accountRestore\.then\(/)])
+    expect(unlocks).toEqual(['toolRouteFollowing.setAccount(readRouteAccount())', 'toolRouteFollowing.setReady()'])
+    // 注册时同步交进账号钩子。若改成等首次 IPC 调用才绑定，无窗口启动仍会漏掉。
+    for (const [file, owner, callee] of [
+      ['ipc.ts', 'registerIpcHandlers', 'registerConfigHandlers'],
+      ['ipc/handlers/config.ts', 'registerConfigHandlers', 'service.bindToolRouteAccount'],
+    ]) {
+      const { source: registered } = parseWiringFile(path.join(__dirname, file))
+      const [call] = directCallPositions(registered, moduleFunction(registered, owner), [callee])
+      expect(call.positions).toHaveLength(1)
+    }
+  })
+
+  it('suspends in-flight route checks before switching and accepts a promoted retry while its candidate is unwinding', () => {
+    const { source } = mainSource()
+    const callbacks = new Map<string, ts.ArrowFunction>()
+    let identity = ''
+    function visit(node: ts.Node): void {
+      if (ts.isPropertyAssignment(node) && ts.isArrowFunction(node.initializer) && ts.isCallExpression(node.parent.parent)
+        && node.parent.parent.expression.getText(source) === 'createRealmAccountService') {
+        callbacks.set(node.name.getText(source), node.initializer)
+      }
+      if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken
+        && node.left.getText(source) === 'readRouteAccount' && ts.isArrowFunction(node.right) && ts.isBlock(node.right.body)) {
+        identity = node.right.body.statements.map(statement => statement.getText(source)).join(' ')
+      }
+      ts.forEachChild(node, visit)
+    }
+    visit(startupCallback(source))
+    expect(stepStatements(source, callbacks.get('quiesce')!)[0]).toBe('toolRouteFollowing.setAccount(null)')
+    for (const event of ['onChanged', 'onTransitionSettled']) {
+      expect(stepStatements(source, callbacks.get(event)!)).toContain('toolRouteFollowing.setAccount(readRouteAccount())')
+    }
+    // retryStalled 的 transition 已提交并通知时，外层 finally 尚未清掉 restoringAccount。
+    // 此时要看已提交的账号；预览、未登录、仍等重试的情况照样不能写。
+    expect(identity).not.toContain('restoringAccount(')
+    expect(identity).toContain('previewOnboarding')
+    expect(identity).toContain('accounts.stalledAccount()')
+    expect(identity).toContain('state.authenticated && state.account')
+    expect(identity).toContain('buildAccountIdentity(accounts.getSiteId(), state.account.userId, readAccountRevision())')
+  })
+
+  it('starts and pauses the Codex rollout watch from the same account gate as route following', () => {
+    const { source } = mainSource()
+    const links: string[] = []
+    function visit(node: ts.Node): void {
+      if (ts.isPropertyAssignment(node) && ts.isCallExpression(node.parent.parent)) {
+        const caller = node.parent.parent.expression.getText(source)
+        const name = node.name.getText(source)
+        if (['startCodexPayloadWatch', 'startToolRouteFollowing'].includes(caller)
+          && ['readAccountOwner', 'runAccountWork', 'onReadyAccount'].includes(name)) {
+          links.push(`${caller}.${name} = ${node.initializer.getText(source)}`)
+        }
+      }
+      ts.forEachChild(node, visit)
+    }
+    visit(startupCallback(source))
+    expect(links.sort()).toEqual([
+      'startCodexPayloadWatch.readAccountOwner = () => readRouteAccount()',
+      'startCodexPayloadWatch.runAccountWork = (task) => accountWork.run(task)',
+      'startToolRouteFollowing.onReadyAccount = codexPayloadWatch.setAccount',
+      'startToolRouteFollowing.readAccountOwner = () => readRouteAccount()',
+      'startToolRouteFollowing.runAccountWork = (task) => accountWork.run(task)',
+    ])
   })
 
   it('picks the update feed before it builds the updater, and reads service status once the updater exists', () => {

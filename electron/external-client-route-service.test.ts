@@ -7,6 +7,9 @@ import type { ClaudeDesktopLaunchContext } from './claude-desktop-acceleration'
 import { buildExternalClientRejectionLogDetail, claudeDesktopStartupCheckAnswered, createExternalClientRouteService, openCodeConfiguredByEnvironment, workBuddyConfiguredByEnvironment } from './external-client-route-service'
 import type { SystemServiceOptions } from './system-service'
 import { createServiceContext } from './system-service-context'
+import type { ExternalClientRuntimeStatus } from './external-client-contract'
+import * as externalToolConfig from './external-tool-config'
+import { createRelayEndpointRoutingSnapshot, type RelayRouteLine } from './relay-sites'
 
 // #1070 第 3 步把三个外部桌面客户端那一段搬成了 createExternalClientRouteService，原来手抄三份的排队收成了
 // queueExternalConfigWork。写配置、换线路的全过程仍由 external-client-service.test.ts 经 createSystemService
@@ -37,8 +40,172 @@ function createService(fetchAvailableModels: (apiKey: string) => Promise<string[
     externalClientRuntime: runtime,
     ...options,
   })
-  return { runtime, service: createExternalClientRouteService(context, { fetchAvailableModels }) }
+  return { runtime, context, service: createExternalClientRouteService(context, { fetchAvailableModels }) }
 }
+
+describe('external clients follow the route in the main process', () => {
+  afterEach(() => vi.restoreAllMocks())
+
+  // 两站的文件改写、备份由 external-client-service.route-follow.test.ts 覆盖。这里把盘点、配置和归属换成
+  // 替身，让会话重建、路线变化和关机正好落在异步检查与写文件之间。
+  function headlessFixture() {
+    const line: RelayRouteLine = { line: 'direct', settled: true }
+    const session = { owner: 'account-17' as string | null, revision: 1, site: 'solov', current: true }
+    const fetchAvailableModels = vi.fn(async () => ['test-model'])
+    const readCurrentManagedCliKeys = vi.fn(async () => [])
+    const externalClientsChanged = vi.fn()
+    const routeTimers: { callback: () => void; delayMs: number }[] = []
+    const { context, runtime, service } = createService(fetchAvailableModels, {
+      getRelaySiteId: () => session.site,
+      getExternalClientAccountId: () => session.owner,
+      getExternalClientSessionRevision: () => session.revision,
+      relayEndpointRouting: createRelayEndpointRoutingSnapshot({}, () => ({ solov: line })),
+      readCurrentManagedCliKeys,
+      onExternalClientsChanged: externalClientsChanged,
+      scheduleToolRoute: (callback, delayMs) => {
+        const timer = { callback, delayMs }
+        routeTimers.push(timer)
+        return () => { if (routeTimers.includes(timer)) routeTimers.splice(routeTimers.indexOf(timer), 1) }
+      },
+    })
+    const workbuddy: ExternalClientRuntimeStatus = {
+      tool: 'workbuddy', installed: true, running: false, detectionError: null, version: null,
+      path: 'WorkBuddy', installDirectory: null, installHint: null, installSupported: true, launchSupported: true,
+    }
+    vi.mocked(runtime.scan).mockImplementation(async () => [{ ...workbuddy }, { ...workbuddy, tool: 'opencode' }])
+    const recorded = vi.spyOn(context.externalOwnership, 'recorded').mockReturnValue(true)
+    const matches = vi.spyOn(context.externalOwnership, 'matches').mockImplementation((_tool, _owner, url) => url === 'https://xm.solov.cc/v1')
+    const rewrite = vi.spyOn(context.externalOwnership, 'rewrite').mockResolvedValue(undefined)
+    vi.spyOn(externalToolConfig, 'inspectExternalToolConnection').mockReturnValue({
+      configurationSource: 'other', configured: false, configurationError: null, model: 'test-model',
+    })
+    vi.spyOn(externalToolConfig, 'resolveExternalToolProbeCredential').mockImplementation((_tool, _platform, _roots, url, belongs) =>
+      url === 'https://xm.solov.cc/v1' && belongs?.('sk-test') ? { apiKey: 'sk-test', model: 'test-model' } : null)
+    const write = vi.spyOn(externalToolConfig, 'followExternalToolRoute').mockResolvedValue({ path: '', files: [], backups: [], supportsRelay: true })
+    const follow = () => service.followExternalClientRoutesNow(() => session.current)
+    return { service, runtime, session, line, workbuddy, fetchAvailableModels, readCurrentManagedCliKeys, follow, recorded,
+      matches, write, rewrite, externalClientsChanged, routeTimers }
+  }
+
+  it('checks active clients only, without reading or changing managed keys', async () => {
+    const f = headlessFixture()
+    await f.follow()
+    expect(f.write).toHaveBeenCalledTimes(1)
+    expect(f.write.mock.calls[0][0]).toBe('workbuddy')
+    expect(f.rewrite).toHaveBeenCalledWith('workbuddy', f.session.owner, 'https://xm-direct.solov.cc/v1', 'sk-test')
+    expect(f.readCurrentManagedCliKeys).not.toHaveBeenCalled()
+  })
+
+  it('keeps the main-process cancellation guard when the window rereads a pending client', async () => {
+    const f = headlessFixture()
+    f.workbuddy.running = true
+    await f.follow()
+    expect(f.externalClientsChanged).toHaveBeenCalledTimes(1)
+    await f.service.scanExternalClients()
+    expect(f.routeTimers).toHaveLength(1)
+    f.session.current = false
+    f.routeTimers.splice(0)[0].callback()
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    expect(f.runtime.stillRunning).not.toHaveBeenCalled()
+    expect(f.routeTimers).toEqual([])
+  })
+
+  it('clears the pending hint when the active route goes back before the client quits', async () => {
+    const f = headlessFixture()
+    f.workbuddy.running = true
+    await f.follow()
+    expect(f.routeTimers).toHaveLength(1)
+    f.line.line = 'primary'
+    await f.follow()
+    expect(f.routeTimers).toEqual([])
+    expect(f.externalClientsChanged).toHaveBeenCalledTimes(2)
+    expect(f.fetchAvailableModels).not.toHaveBeenCalled()
+    expect(f.write).not.toHaveBeenCalled()
+  })
+
+  it('checks again after exit without following keys or reviving a cancelled timer', async () => {
+    const f = headlessFixture()
+    f.workbuddy.running = true
+    await f.follow()
+    await f.follow()
+    expect(f.routeTimers).toHaveLength(1)
+    expect(f.write).not.toHaveBeenCalled()
+    expect(f.externalClientsChanged).toHaveBeenCalledTimes(1)
+    const { callback } = f.routeTimers.splice(0)[0]
+    f.workbuddy.running = false
+    vi.mocked(f.runtime.stillRunning!).mockResolvedValue(false)
+    callback()
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    expect(f.write).toHaveBeenCalledTimes(1)
+    expect(f.routeTimers).toEqual([])
+    callback()
+    expect(f.runtime.stillRunning).toHaveBeenCalledTimes(1)
+    expect(f.readCurrentManagedCliKeys).not.toHaveBeenCalled()
+  })
+
+  it('does not start a scan without a current session, a settled route and active client ownership', async () => {
+    const f = headlessFixture()
+    f.line.settled = false
+    await f.follow()
+    f.line.settled = true
+    f.session.current = false
+    await f.follow()
+    f.session.current = true
+    f.session.owner = null
+    await f.follow()
+    f.session.owner = JSON.stringify(['solov', 18])
+    f.recorded.mockImplementation((tool) => tool === 'opencode')
+    await f.follow()
+    expect(f.runtime.scan).not.toHaveBeenCalled()
+    expect(f.fetchAvailableModels).not.toHaveBeenCalled()
+    expect(f.readCurrentManagedCliKeys).not.toHaveBeenCalled()
+    expect(f.write).not.toHaveBeenCalled()
+  })
+
+  it.each(['revision', 'account', 'site', 'line', 'cancel', 'dispose', 'ownership'])('abandons a pending write after a change to %s', async (change) => {
+    const f = headlessFixture()
+    f.fetchAvailableModels.mockImplementationOnce(async () => {
+      if (change === 'revision') f.session.revision++
+      if (change === 'account') f.session.owner = JSON.stringify(['solov', 18])
+      if (change === 'site') f.session.site = 'solov-api'
+      if (change === 'line') f.line.line = 'primary'
+      if (change === 'cancel') f.session.current = false
+      if (change === 'dispose') f.service.cancelPendingExternalRouteRecheck()
+      if (change === 'ownership') f.matches.mockReturnValue(false)
+      return ['test-model']
+    })
+    await f.follow()
+    expect(f.fetchAvailableModels).toHaveBeenCalledTimes(1)
+    expect(f.write).not.toHaveBeenCalled()
+    expect(f.readCurrentManagedCliKeys).not.toHaveBeenCalled()
+    expect(f.rewrite).not.toHaveBeenCalled()
+    expect(f.externalClientsChanged).not.toHaveBeenCalled()
+    expect(f.routeTimers).toEqual([])
+  })
+
+  it.each(['revision', 'line', 'cancel', 'dispose'])('drops a pending exit check when %s changes during the process probe', async (change) => {
+    const f = headlessFixture()
+    const desktop = f.workbuddy
+    desktop.running = true
+    await f.follow()
+    const scans = vi.mocked(f.runtime.scan).mock.calls.length
+    expect(f.routeTimers).toHaveLength(1)
+    vi.mocked(f.runtime.stillRunning!).mockImplementationOnce(async () => {
+      desktop.running = false
+      if (change === 'revision') f.session.revision++
+      if (change === 'line') f.line.line = 'primary'
+      if (change === 'cancel') f.session.current = false
+      if (change === 'dispose') f.service.cancelPendingExternalRouteRecheck()
+      return false
+    })
+    f.routeTimers.splice(0)[0].callback()
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    expect(f.runtime.stillRunning).toHaveBeenCalledTimes(1)
+    expect(f.runtime.scan).toHaveBeenCalledTimes(scans)
+    expect(f.write).not.toHaveBeenCalled()
+    expect(f.routeTimers).toEqual([])
+  })
+})
 
 describe('external client route service', () => {
   it('runs config writes one at a time and lets the next one run after a failure', async () => {

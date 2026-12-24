@@ -10,7 +10,6 @@ import {
   accountBootstrapPlan,
   accountKeyChangeInProgress,
   accountKeyChangePending,
-  accountRoutesPending,
   bootstrapAccountTools,
   bootstrapOnlyFollowedRoute,
   configurationFailure,
@@ -516,6 +515,27 @@ describe('account managed Key bootstrap', () => {
     }
   })
 
+  it('submits only the active site manual choices on the very first config read before syncing keys', async () => {
+    const storage = memoryStorage()
+    writeManualSourceMarker(storage, relayProviderBaseUrls('solov-api').claude, 'claude', true)
+    writeManualSourceMarker(storage, relayProviderBaseUrls('solov').codex, 'codex', true)
+    const api: AccountBootstrapBridge = {
+      getAccountSession: vi.fn(async () => ({
+        authenticated: true, siteId: 'solov-api' as const,
+        account: { userId: 17, username: 'member', quota: 0, usedQuota: 0, group: 'default', role: 1 },
+      })),
+      getConfig: vi.fn(async () => config()),
+      getSettings: vi.fn(async () => ({ ...settings, relaySiteId: 'solov-api' })),
+      syncManagedCliKeys: vi.fn(async () => ({ ready: [], failed: [] })),
+      scanSystem: vi.fn(async () => system([])),
+      configureManagedCliKeys: vi.fn(async () => ({ configured: [], failed: [] })),
+    }
+    await bootstrapAccountTools(api, 17, undefined, 'restore', undefined, storage)
+    expect(vi.mocked(api.getConfig).mock.calls).toEqual([[[{ siteId: 'solov-api', provider: 'claude' }]], []])
+    expect(vi.mocked(api.getConfig)).toHaveBeenCalledBefore(vi.mocked(api.syncManagedCliKeys))
+    expect(api.configureManagedCliKeys).not.toHaveBeenCalled()
+  })
+
   it('names the tool when a verified write cannot clear its manual source marker', async () => {
     // localStorage 满或被禁用时，Key 已经写进 CLI，只有来源标记没落地。以前这个
     // 返回值被整段丢掉，工具卡会一直显示「手动填写」而用户看不到任何提示。
@@ -997,8 +1017,7 @@ describe('account key changes before the startup scan finishes', () => {
   })
 })
 
-// 星芒账号默认由主进程定点改地址（xm 三线路 C9），渲染层整份重写只在服务状态切回老办法（R6 merge）时还走，
-// 下面两组钉的就是那条老路；历史账号一直走它。
+// 线路迁移在主进程独立完成，开机恢复不应因为同站线路不同而重写密钥。
 describe('explicit applied connection routes on restore', () => {
   const primary = relayProviderBaseUrls('solov', 'primary')
   const direct = relayProviderBaseUrls('solov', 'direct')
@@ -1029,9 +1048,9 @@ describe('explicit applied connection routes on restore', () => {
     return { current, api }
   }
 
-  it.each(['claude', 'codex', 'grok'] as const)('plans an owned %s config for the explicitly applied route and keeps its model', (provider) => {
+  it.each(['claude', 'codex', 'grok'] as const)('leaves an applied %s route change to the host, even in merge mode', (provider) => {
     expect(accountBootstrapPlan(system([provider]), routedConfig(provider), applied, 'restore', null)).toMatchObject({
-      targets: [provider], preferredModels: { [provider]: 'kept-model' },
+      targets: [], preferredModels: {}, skipped: expect.arrayContaining([expect.objectContaining({ provider, reason: 'configured' })]),
     })
   })
 
@@ -1041,19 +1060,19 @@ describe('explicit applied connection routes on restore', () => {
     expect(plan.skipped.map((entry) => entry.provider)).not.toContain('gemini')
   })
 
-  it('migrates the retired IP test entry even though its endpoint id is also direct', () => {
+  it('leaves a retired IP test entry and an equivalent URL with a trailing slash to the host', () => {
     const current = routedConfig()
     current.providers.codex.actualBaseUrl = 'https://38.147.105.28:8443/v1'
-    expect(accountBootstrapPlan(system(['codex']), current, applied, 'restore', null).targets).toEqual(['codex'])
+    expect(accountBootstrapPlan(system(['codex']), current, applied, 'restore', null).targets).toEqual([])
     current.providers.codex.actualBaseUrl = `${direct.codex}/`
     expect(accountBootstrapPlan(system(['codex']), current, applied, 'restore', null).targets).toEqual([])
   })
 
-  it('migrates back only after an explicit primary choice was applied at startup', () => {
+  it('leaves switching back to an explicitly applied primary line to the host', () => {
     const current = routedConfig()
     current.providers.codex = { ...current.providers.codex, baseUrl: primary.codex, actualBaseUrl: direct.codex }
     const restoredPrimary: AppSettingsV2 = { ...applied, relayEndpointIds: { solov: 'primary' }, activeRelayEndpointIds: { solov: 'primary' } }
-    expect(accountBootstrapPlan(system(['codex']), current, restoredPrimary, 'restore', null).targets).toEqual(['codex'])
+    expect(accountBootstrapPlan(system(['codex']), current, restoredPrimary, 'restore', null).targets).toEqual([])
   })
 
   it.each([
@@ -1080,33 +1099,41 @@ describe('explicit applied connection routes on restore', () => {
     expect(accountBootstrapPlan(system(['codex']), routedConfig(), { ...applied, officialProviders: ['codex'] }, 'restore', null).targets).toEqual([])
   })
 
-  it('writes a route change through ordinary automatic configure and holds launch while the scan is pending', async () => {
+  it('does not hold launch or write a key during startup for a route alone', async () => {
     const { current, api } = fixture()
     const progress: AccountBootstrapProgress[] = []
     api.scanSystem.mockImplementation(async () => {
-      expect(accountKeyChangePending({ signedIn: true, restoring: false, bootstrap: progress.at(-1)! }, 'codex')).toBe(true)
+      expect(accountKeyChangePending({ signedIn: true, restoring: false, bootstrap: progress.at(-1)! }, 'codex')).toBe(false)
       return system(['codex'])
     })
     const result = await bootstrapAccountTools(api, 17, (entry) => progress.push(entry), 'restore', undefined, null)
-    expect(api.configureManagedCliKeys).toHaveBeenCalledWith({ providers: ['codex'], preferredModels: { codex: 'kept-model' } })
-    expect(current.providers.codex.actualBaseUrl).toBe(direct.codex)
-    expect(result).toMatchObject({ configured: ['codex'], failed: [], routeFollowed: ['codex'] })
+    expect(api.syncManagedCliKeys).toHaveBeenCalledTimes(1)
+    expect(api.configureManagedCliKeys).not.toHaveBeenCalled()
+    expect(api.inspectRunningTools).not.toHaveBeenCalled()
+    expect(current.providers.codex.actualBaseUrl).toBe(primary.codex)
+    expect(result).toMatchObject({ configured: [], failed: [] })
+    expect(result).not.toHaveProperty('routeFollowed')
   })
 
-  // #941：以前开着的工具先不改，客户不关工具、不点「重新同步」，它就一直停在原来那条线路上。
-  it('follows the line while the tool is open without asking which tools are open', async () => {
+  it('still writes a regrouped key and verifies its address when the line also changes', async () => {
     const { current, api } = fixture()
-    const result = await bootstrapAccountTools(api, 17, undefined, 'restore', undefined, null)
-    expect(api.inspectRunningTools).not.toHaveBeenCalled()
+    const progress: AccountBootstrapProgress[] = []
+    const result = await bootstrapAccountTools({
+      ...api, syncManagedCliKeys: async () => ({ ready: [], failed: [], regrouped: ['codex'] }),
+    }, 17, (entry) => progress.push(entry), 'restore', undefined, null)
+    expect(progress.find((entry) => entry.phase === 'inspecting')?.connectedKeyChanges).toEqual(['codex'])
+    expect(api.configureManagedCliKeys).toHaveBeenCalledWith({ providers: ['codex'], preferredModels: { codex: 'kept-model' } })
     expect(current.providers.codex.actualBaseUrl).toBe(direct.codex)
-    expect(result).toMatchObject({ configured: ['codex'], failed: [], routeFollowed: ['codex'] })
+    expect(result).toMatchObject({ configured: ['codex'], failed: [], regrouped: ['codex'], routeFollowed: ['codex'] })
+    expect(bootstrapOnlyFollowedRoute(result)).toBe(false)
     expect(describeAccountBootstrapResult('restore', result).message).toContain('跟着换了连接线路：Codex CLI')
   })
 
   it('rejects a reported success that did not move the route with the ordinary address wording', async () => {
     const { current, api } = fixture()
     api.configureManagedCliKeys.mockImplementation(async () => ({ configured: ['codex' as ProviderId], failed: [] }))
-    const result = await bootstrapAccountTools(api, 17, undefined, 'restore', undefined, null)
+    const result = await bootstrapAccountTools(api, 17, undefined, 'login', undefined, null)
+    expect(api.configureManagedCliKeys).toHaveBeenCalledOnce()
     expect(current.providers.codex.actualBaseUrl).toBe(primary.codex)
     expect(result.configured).toEqual([])
     expect(result.failed).toEqual([{ provider: 'codex', message: configurationFailureMessages.relayMismatch }])
@@ -1135,7 +1162,7 @@ describe('explicit applied connection routes on restore', () => {
   })
 })
 
-// 直连适配第二步：「自动」的线路由主进程查出来（relayRouteLines），查出结论以后工具配置才跟着迁。
+// 自动选线、回退或主程序和工具走不同线路，不应改变开机补钥的计划。
 describe('automatic connection route', () => {
   const primary = relayProviderBaseUrls('solov', 'primary')
   const direct = relayProviderBaseUrls('solov', 'direct')
@@ -1153,61 +1180,34 @@ describe('automatic connection route', () => {
     return current
   }
 
-  it('moves an owned config to the line auto settled on', () => {
-    expect(accountBootstrapPlan(system(['codex']), ownedOn(direct.codex, primary.codex), automatic, 'restore', null).targets).toEqual(['codex'])
-    expect(accountRoutesPending(ownedOn(direct.codex, primary.codex), automatic, memoryStorage())).toBe(true)
+  it.each([
+    ['solov', undefined], ['solov', 'merge'], ['solov-api', undefined], ['solov-api', 'merge'],
+  ] as const)('leaves both directions of %s route changes to the host (rewrite setting %s)', (site, rewrite) => {
+    const preferences: AppSettingsV2 = {
+      ...automatic, relaySiteId: site, toolRouteRewrite: rewrite,
+      relayRouteLines: { ...automatic.relayRouteLines!, [site]: { line: 'direct', settled: true } },
+    }
+    const fallback: AppSettingsV2 = {
+      ...preferences, relayRouteLines: { ...preferences.relayRouteLines!, [site]: { line: 'primary', settled: true } },
+    }
+    const first = relayProviderBaseUrls(site, 'primary').codex
+    const second = relayProviderBaseUrls(site, 'direct').codex
+    expect(accountBootstrapPlan(system(['codex']), ownedOn(second, first), preferences, 'restore', null).targets).toEqual([])
+    expect(accountBootstrapPlan(system(['codex']), ownedOn(first, second), fallback, 'restore', null).targets).toEqual([])
   })
 
-  it('moves it back to the default line after auto fell back', () => {
-    const fellBack: AppSettingsV2 = { ...automatic, relayRouteLines: { ...automatic.relayRouteLines!, solov: { line: 'primary', settled: true } } }
-    expect(accountBootstrapPlan(system(['codex']), ownedOn(primary.codex, direct.codex), fellBack, 'restore', null).targets).toEqual(['codex'])
-  })
-
-  it('leaves the old line alone until auto has settled, or while another choice waits for a restart', () => {
+  it('also skips configured tools before settlement or restart and when app and tool routes differ', () => {
     const unsettled: AppSettingsV2 = { ...automatic, relayRouteLines: { ...automatic.relayRouteLines!, solov: { line: 'primary', settled: false } } }
     const pending: AppSettingsV2 = { ...automatic, relayEndpointIds: { solov: 'primary' } }
-    for (const preferences of [unsettled, pending, { ...automatic, relayRouteLines: undefined }]) {
-      expect(accountBootstrapPlan(system(['codex']), ownedOn(primary.codex, direct.codex), preferences, 'restore', null).targets).toEqual([])
-      expect(accountRoutesPending(ownedOn(primary.codex, direct.codex), preferences, memoryStorage())).toBe(false)
-    }
-  })
-
-  // xm 三线路：星芒账号的工具配置跟工具线路，和管理工具自己走的那条不一样时照常迁到工具线路。
-  it('moves to the tool line when it differs from the line the app itself uses', () => {
     const split: AppSettingsV2 = { ...automatic, relayToolRouteLines: { solov: { line: 'primary', settled: true } } }
-    expect(accountBootstrapPlan(system(['codex']), ownedOn(primary.codex, direct.codex), split, 'restore', null).targets).toEqual(['codex'])
-    expect(accountRoutesPending(ownedOn(primary.codex, direct.codex), split, memoryStorage())).toBe(true)
-    // 已经在工具线路上的不动，哪怕管理工具自己走的是另一条。
-    expect(accountRoutesPending(ownedOn(primary.codex, primary.codex), split, memoryStorage())).toBe(false)
-  })
-
-  it('has nothing pending once every owned config is on the current line', () => {
-    expect(accountRoutesPending(ownedOn(direct.codex, direct.codex), automatic, memoryStorage())).toBe(false)
-    expect(accountRoutesPending(config(), automatic, memoryStorage())).toBe(false)
-  })
-
-  it('treats a pinned line as settled even without the live route lines', () => {
-    const pinned: AppSettingsV2 = { ...settings, relaySiteId: 'solov', toolRouteRewrite: 'merge', relayEndpointIds: { solov: 'direct' }, activeRelayEndpointIds: { solov: 'direct' } }
-    expect(accountRoutesPending(ownedOn(direct.codex, primary.codex), pinned, memoryStorage())).toBe(true)
-  })
-
-  it('leaves a xm route change to the main process unless the service status asks for the old merge path', () => {
-    const targeted: AppSettingsV2 = { ...automatic, toolRouteRewrite: undefined }
-    expect(accountBootstrapPlan(system(['codex']), ownedOn(direct.codex, primary.codex), targeted, 'restore', null).targets).toEqual([])
-    expect(accountRoutesPending(ownedOn(direct.codex, primary.codex), targeted, memoryStorage())).toBe(false)
-  })
-
-  it('keeps moving the legacy account site through the renderer as before', () => {
-    const legacyPrimary = relayProviderBaseUrls('solov-api', 'primary')
-    const legacyDirect = relayProviderBaseUrls('solov-api', 'direct')
-    const legacy: AppSettingsV2 = {
-      ...settings,
-      relaySiteId: 'solov-api',
-      activeRelayEndpointIds: { 'solov-api': 'auto' },
-      relayRouteLines: { solov: { line: 'primary', settled: false }, 'solov-api': { line: 'direct', settled: true } },
+    for (const preferences of [unsettled, pending, split, { ...automatic, relayRouteLines: undefined }]) {
+      expect(accountBootstrapPlan(system(['codex']), ownedOn(primary.codex, direct.codex), preferences, 'restore', null).targets).toEqual([])
     }
-    expect(accountBootstrapPlan(system(['codex']), ownedOn(legacyDirect.codex, legacyPrimary.codex), legacy, 'restore', null).targets).toEqual(['codex'])
-    expect(accountRoutesPending(ownedOn(legacyDirect.codex, legacyPrimary.codex), legacy, memoryStorage())).toBe(true)
+  })
+
+  it('still fills in a missing tool without rewriting the other tool that is already connected', () => {
+    const current = ownedOn(direct.codex, primary.codex)
+    expect(accountBootstrapPlan(system(['codex', 'claude']), current, automatic, 'restore', null).targets).toEqual(['claude'])
   })
 })
 
@@ -1229,18 +1229,10 @@ describe('a chosen account key on a line change', () => {
     return current
   }
 
-  it('keeps the chosen key and its model when only the line moves', () => {
-    expect(accountBootstrapPlan(system(['claude']), owned(config(), 'claude', 'chosen'), legacy, 'restore', null)).toMatchObject({
-      targets: ['claude'], preferredModels: { claude: 'kept-model' }, keepKeys: ['claude'],
-    })
-  })
-
-  it('rewrites the auto-signed key, or one the cache replaced, in full as before', () => {
-    for (const key of ['cached', 'replaced'] as const) {
-      const plan = accountBootstrapPlan(system(['claude']), owned(config(), 'claude', key), legacy, 'restore', null)
-      expect(plan.targets).toEqual(['claude'])
-      expect(plan).not.toHaveProperty('keepKeys')
-    }
+  it.each(['chosen', 'cached', 'replaced'] as const)('does not replace a %s key and its model just to move the line', (key) => {
+    const plan = accountBootstrapPlan(system(['claude']), owned(config(), 'claude', key), legacy, 'restore', null)
+    expect(plan.targets).toEqual([])
+    expect(plan.skipped).toContainEqual(expect.objectContaining({ provider: 'claude', reason: 'configured' }))
   })
 
   // 买了订阅、订阅到期换了分组的照旧换进新分组（10-18 日汇总按现状定，yoyo 回「订阅不换」才改）。
@@ -1277,28 +1269,39 @@ describe('a chosen account key on a line change', () => {
     return { current, api }
   }
 
-  it('asks the main process to keep the chosen key and counts the round as only following the line', async () => {
+  it('does not request a write for either chosen or managed keys on the legacy site', async () => {
     const { api } = fixture()
-
     const result = await bootstrapAccountTools(api, 17, undefined, 'restore', undefined, null)
-
-    expect(api.configureManagedCliKeys).toHaveBeenCalledWith({
-      providers: ['claude', 'codex'],
-      preferredModels: { claude: 'kept-model', codex: 'kept-model' },
-      keepKeys: ['claude'],
-    })
-    expect(result).toMatchObject({ configured: ['claude', 'codex'], failed: [], routeFollowed: ['claude', 'codex'] })
-    expect(bootstrapOnlyFollowedRoute(result)).toBe(true)
+    expect(api.configureManagedCliKeys).not.toHaveBeenCalled()
+    expect(result).toMatchObject({ configured: [], failed: [] })
+    expect(result).not.toHaveProperty('routeFollowed')
   })
 
-  it('only names the kept tools this round is allowed to write', async () => {
+  it('repairs an unwritten key while leaving a chosen key on the same old line alone', async () => {
+    const { current, api } = fixture()
+    owned(current, 'codex', 'replaced')
+    const result = await bootstrapAccountTools({
+      ...api,
+      syncManagedCliKeys: async () => ({
+        ready: [{ provider: 'claude', group: 'claude', name: 'claude' }, { provider: 'codex', group: 'codex', name: 'codex' }],
+        failed: [],
+      }),
+    }, 17, undefined, 'restore', undefined, null)
+    expect(api.configureManagedCliKeys).toHaveBeenCalledWith({ providers: ['codex'], preferredModels: { codex: 'kept-model' } })
+    expect(current.providers.claude.actualBaseUrl).toBe(legacyPrimary.claude)
+    expect(current.providers.codex.actualBaseUrl).toBe(legacyDirect.codex)
+    expect(result).toMatchObject({ configured: ['codex'], regrouped: ['codex'], failed: [] })
+  })
+
+  it('still writes only the named tool on an explicit request', async () => {
     const { api } = fixture()
 
-    await bootstrapAccountTools(api, 17, undefined, 'restore', ['codex'], null)
+    await bootstrapAccountTools(api, 17, undefined, 'rewrite', ['codex'], null)
 
     expect(api.configureManagedCliKeys).toHaveBeenCalledWith({
       providers: ['codex'],
       preferredModels: { claude: 'kept-model', codex: 'kept-model' },
+      intent: 'explicit',
     })
   })
 })

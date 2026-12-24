@@ -5,12 +5,19 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AppSettingsStore, type RelayToolRouteStatus } from './app-settings'
 import type { ProviderId } from './catalog'
 import { inspectProviderConfig, providerConfigPaths, saveProviderConfig } from './config-files'
-import { createRelayEndpointRoutingSnapshot, createToolRouteRoutingSnapshot, relayProviderBaseUrls, type RelayEndpointId } from './relay-sites'
+import {
+  createRelayEndpointRoutingSnapshot,
+  createToolRouteRoutingSnapshot,
+  relayProviderBaseUrls,
+  relayRouteSiteIds,
+  type RelayEndpointId,
+  type RelayRouteSiteId,
+} from './relay-sites'
 import type { RelayRouteChange } from './relay-route-controller'
 import type { RunningToolsReport } from './running-tools'
 import { createSystemService, type SystemServiceOptions, type ToolRouteFollowRequest } from './system-service'
 import { ToolConfigOwnershipStore } from './tool-config-ownership'
-import { toolRouteRetryDelayMs } from './tool-route-follow-state'
+import { createToolRouteFollowStore, toolRouteRetryDelayMs } from './tool-route-follow-state'
 
 const primary = relayProviderBaseUrls('solov', 'primary')
 const direct = relayProviderBaseUrls('solov', 'direct')
@@ -30,7 +37,8 @@ async function fixture(options: {
   providers?: ProviderId[]
   owned?: boolean
   mode?: 'targeted' | 'merge'
-  siteId?: string
+  siteId?: RelayRouteSiteId
+  configSiteId?: RelayRouteSiteId
   report?: RunningToolsReport
   log?: ReturnType<typeof vi.fn>
   /** xm 三线路：line 是工具线路，管理工具自己走的应用线路另给（appLine）。 */
@@ -40,45 +48,52 @@ async function fixture(options: {
   temporaryDirectories.push(root)
   const roots = { userHome: path.join(root, 'home'), codexHome: path.join(root, 'codex') }
   const ownership = new ToolConfigOwnershipStore(path.join(root, 'tool-config-ownership'))
+  const siteId = options.siteId ?? 'solov'
+  const from = relayProviderBaseUrls(options.configSiteId ?? siteId, 'primary')
+  const account: { current: string | null; revision: number } = { current: JSON.stringify([siteId, 9]), revision: 1 }
   const providers = options.providers ?? ['codex']
   for (const provider of providers) {
-    saveProviderConfig(provider, 'sk-route-fixture', 'fixture-model', 'reset', roots, {}, primary)
-    if (options.owned !== false) await ownership.write(provider, inspectProviderConfig(provider, roots, primary), 'account', owner, 2)
+    saveProviderConfig(provider, 'sk-route-fixture', 'fixture-model', 'reset', roots, {}, from)
+    if (options.owned !== false) await ownership.write(provider, inspectProviderConfig(provider, roots, from), 'account', account.current, 2)
   }
-  const line: { current: RelayEndpointId } = { current: 'direct' }
+  const line: { current: RelayEndpointId; settled: boolean } = { current: 'direct', settled: true }
   const toolStatus: { current: RelayToolRouteStatus | undefined } = { current: undefined }
   function applicationLines() {
     return createRelayEndpointRoutingSnapshot({}, () => ({ solov: { line: options.appLine ?? 'direct', settled: true } })).lines()
   }
   const timers: Timer[] = []
   const clock = { now: 1_000_000_000_000 }
-  const account = { current: owner }
   const relayFetch = vi.fn<typeof fetch>(async () => Response.json({ data: [{ id: 'fixture-model' }] }))
   const followed = vi.fn()
   const payloadRestart = vi.fn()
   const report = options.report ?? { running: [], unknown: [], codexDesktopRunning: false, canRestartCodexDesktop: false }
+  const inspectRunning = vi.fn(async (_providers: readonly ProviderId[]) => report)
   const service = createSystemService(new AppSettingsStore(path.join(root, 'settings.json'), root), {
     managerDataDirectory: root,
     providerRoots: roots,
     getExternalClientAccountId: () => account.current,
-    ...(options.siteId ? { getRelaySiteId: () => options.siteId as string } : {}),
+    getExternalClientSessionRevision: () => account.revision,
+    getRelaySiteId: () => siteId,
     ...(options.appLine
       ? {
-          relayEndpointRouting: createToolRouteRoutingSnapshot({}, () => applicationLines(), () => line.current),
+          relayEndpointRouting: createToolRouteRoutingSnapshot({}, applicationLines, () => ({ line: line.current, settled: line.settled })),
           relayToolRouting: { applicationLines, status: () => toolStatus.current },
         }
-      : { relayEndpointRouting: createRelayEndpointRoutingSnapshot({}, () => ({ solov: { line: line.current, settled: true } })) }),
+      : { relayEndpointRouting: createRelayEndpointRoutingSnapshot({}, () => ({ [siteId]: { line: line.current, settled: line.settled } })) }),
     relayFetch,
     resolveCliInstallation: async () => null,
     inspectCodexDesktopForModelCatalog: async () => ({ installed: false, version: null }),
-    inspectRunningToolsForRouteHint: async () => report,
+    inspectRunningToolsForRouteHint: inspectRunning,
     getToolRouteRewriteMode: () => options.mode ?? 'targeted',
     onToolRouteFollowed: followed,
     onCodexPayloadRestart: payloadRestart,
     scheduleToolRoute: (callback, delayMs) => {
       const timer = { callback, delayMs }
       timers.push(timer)
-      return () => { timers.splice(timers.indexOf(timer), 1) }
+      return () => {
+        const index = timers.indexOf(timer)
+        if (index !== -1) timers.splice(index, 1)
+      }
     },
     toolRouteNow: () => clock.now,
     ...(options.log ? { runtimeLog: { log: options.log } as unknown as SystemServiceOptions['runtimeLog'] } : {}),
@@ -94,11 +109,11 @@ async function fixture(options: {
   function overwrite(content: string, provider: ProviderId = 'codex') {
     fs.writeFileSync(providerConfigPaths(provider, roots)[provider === 'gemini' ? 1 : 0], content)
   }
-  function notePayloadRestart() {
+  function notePayloadRestart(stillCurrent?: () => boolean) {
     if (!service.noteCodexPayloadRestart) throw new Error('noteCodexPayloadRestart missing')
-    return service.noteCodexPayloadRestart()
+    return service.noteCodexPayloadRestart(stillCurrent)
   }
-  return { root, roots, service, follow, read, overwrite, ownership, line, timers, clock, account, relayFetch, followed, payloadRestart, notePayloadRestart, toolStatus }
+  return { root, roots, service, follow, read, overwrite, ownership, line, timers, clock, account, relayFetch, followed, payloadRestart, notePayloadRestart, toolStatus, inspectRunning }
 }
 
 describe('tool route follow', () => {
@@ -130,12 +145,60 @@ describe('tool route follow', () => {
   it('keeps one whole backup of the original before the first rewrite only', async () => {
     const f = await fixture()
     const backup = vi.fn(async () => undefined)
-    f.service.bindToolRouteAccount?.({ backup, ownedKeyIds: async () => new Set<number>() })
-    await f.follow({ reason: 'route-changed' })
+    f.service.bindToolRouteAccount?.({ backup })
+    expect(await f.follow({ reason: 'route-changed' })).toEqual({ rewritten: ['codex'] })
     f.line.current = 'primary'
-    await f.follow({ reason: 'route-changed' })
+    expect(await f.follow({ reason: 'route-changed' })).toEqual({ rewritten: ['codex'] })
     expect(backup).toHaveBeenCalledTimes(1)
     expect(backup).toHaveBeenCalledWith('codex')
+  })
+
+  it.each(['account', 'key'] as const)('keeps a fresh original after a change of %s but not for another line change', async (change) => {
+    const f = await fixture({ providers: ['claude'] })
+    const snapshot = () => ({ owner: f.account.current, content: f.read('claude') })
+    const backups: ReturnType<typeof snapshot>[] = []
+    f.service.bindToolRouteAccount?.({ backup: async () => { backups.push(snapshot()) } })
+    const first = snapshot()
+    const follow = () => f.follow({ reason: 'route-changed', providers: ['claude'] })
+    expect(await follow()).toEqual({ rewritten: ['claude'] })
+    expect(backups).toEqual([first])
+
+    // 每次只变一项，确保同密钥换账号和同账号换密钥都会重新备份。
+    if (change === 'account') f.account.current = JSON.stringify(['solov', 10])
+    else saveProviderConfig('claude', 'sk-route-replacement', 'fixture-model', 'reset', f.roots, {}, direct)
+    const replacement = inspectProviderConfig('claude', f.roots, direct)
+    await f.ownership.write('claude', replacement, 'account', f.account.current, 2)
+    const second = snapshot()
+    f.line.current = 'primary'
+    expect(await follow()).toEqual({ rewritten: ['claude'] })
+    expect(backups).toEqual([first, second])
+    f.line.current = 'direct'
+    expect(await follow()).toEqual({ rewritten: ['claude'] })
+    expect(backups).toEqual([first, second])
+  })
+
+  it.each(['primary', 'direct'] as const)('never reclaims a replaced key from an old revert record on %s', async (line) => {
+    const f = await fixture({ providers: ['claude'] })
+    const original = f.read('claude')
+    expect(await f.follow({ reason: 'route-changed', providers: ['claude'] })).toEqual({ rewritten: ['claude'] })
+    saveProviderConfig('claude', 'sk-route-replacement', 'fixture-model', 'reset', f.roots, {}, direct)
+    const replacement = inspectProviderConfig('claude', f.roots, direct)
+    expect(replacement.apiKey).toBe('sk-route-replacement')
+    await f.ownership.write('claude', replacement, 'account', owner, 2)
+
+    // 外部工具恢复了第一把密钥和旧地址。即使线路也切回去了，客户最后确认的仍是第二把密钥。
+    f.overwrite(original, 'claude')
+    f.line.current = line
+    const restored = inspectProviderConfig('claude', f.roots, primary)
+    expect(f.ownership.read('claude', restored, owner)).toBe('changed')
+    expect(await f.follow({ reason: 'route-changed', providers: ['claude'] })).toEqual({ rewritten: [] })
+    expect(f.read('claude')).toBe(original)
+    expect(f.ownership.read('claude', restored, owner)).toBe('changed')
+    expect(f.ownership.read('claude', replacement, owner)).toBe('account')
+    const record = createToolRouteFollowStore(path.join(f.root, 'tool-route-follow')).read().providers.claude
+    expect(record?.reverts ?? []).toEqual([])
+    expect(record?.managedElsewhere).not.toBe(true)
+    expect(f.timers).toEqual([])
   })
 
   it('does not touch a config the account did not write, and does not retry it', async () => {
@@ -146,19 +209,89 @@ describe('tool route follow', () => {
     expect(f.timers).toEqual([])
   })
 
-  it('leaves everything to the old merge path when the service status says so', async () => {
-    const f = await fixture({ mode: 'merge' })
-    const before = f.read()
-    expect(await f.follow({ reason: 'route-changed' })).toEqual({ rewritten: [] })
-    expect(f.read()).toBe(before)
-    expect(f.service.readStoredConfig().toolRouteRewrite).toBe('merge')
+  describe.each(relayRouteSiteIds)('on %s', (siteId) => {
+    it.each(['targeted', 'merge'] as const)('follows a settled fault switch in the main process in %s mode', async (mode) => {
+      const providers: ProviderId[] = ['claude', 'codex', 'grok']
+      const report: RunningToolsReport = { running: ['codex', 'grok'], unknown: [], codexDesktopRunning: false, canRestartCodexDesktop: false }
+      const f = await fixture({ siteId, mode, providers, report })
+      const target = relayProviderBaseUrls(siteId, 'direct')
+      const originals = providers.map((provider) => ({ provider, content: f.read(provider) }))
+      const backups: typeof originals = []
+      f.service.bindToolRouteAccount?.({ backup: async (provider) => { backups.push({ provider, content: f.read(provider) }) } })
+      expect(await f.follow({ reason: 'route-changed', fault: true })).toEqual({ rewritten: providers })
+      expect(backups).toEqual(originals)
+      const summaries = f.service.getConfig(false).providers
+      for (const provider of providers) {
+        expect(inspectProviderConfig(provider, f.roots, target)).toMatchObject({
+          actualBaseUrl: target[provider], apiKey: 'sk-route-fixture', model: 'fixture-model',
+        })
+        expect(summaries[provider]).toMatchObject({ configurationOwnership: 'account', relayLine: 'direct' })
+      }
+      if (mode === 'merge') {
+        expect(f.service.readStoredConfig().toolRouteRewrite).toBe('merge')
+        expect(f.relayFetch).toHaveBeenCalledWith(`${target.claude}/v1/models`, expect.any(Object))
+      } else expect(f.relayFetch).not.toHaveBeenCalled()
+      expect(f.service.readStoredConfig().toolRouteRestartHint).toEqual({
+        id: f.clock.now, codex: { cli: true, desktop: null, canRestartDesktop: false }, grok: 'running',
+      })
+      expect(f.inspectRunning).toHaveBeenCalledTimes(1)
+      expect(f.inspectRunning).toHaveBeenCalledWith(['codex', 'grok'])
+      expect(f.followed).toHaveBeenCalledTimes(1)
+      expect(f.timers.map((timer) => timer.delayMs)).toEqual([60_000])
+    })
+
+    it('waits for the selected line to settle before rewriting a confirmed account config', async () => {
+      const f = await fixture({ siteId })
+      const before = f.read()
+      f.line.settled = false
+      expect(await f.follow({ reason: 'startup' })).toEqual({ rewritten: [] })
+      expect(f.read()).toBe(before)
+      expect(f.timers).toEqual([])
+      f.line.settled = true
+      expect(await f.follow({ reason: 'startup' })).toEqual({ rewritten: ['codex'] })
+      expect(f.service.getConfig(false).providers.codex.actualBaseUrl).toBe(relayProviderBaseUrls(siteId, 'direct').codex)
+    })
+
+    it('neither follows nor requests confirmation for an address from another site', async () => {
+      const f = await fixture({ siteId, configSiteId: siteId === 'solov' ? 'solov-api' : 'solov', owned: false })
+      const before = f.read()
+      expect(await f.follow({ reason: 'route-changed' })).toEqual({ rewritten: [] })
+      expect(f.read()).toBe(before)
+      expect(f.service.getConfig(false).providers.codex.relayRouteState).toBeUndefined()
+    })
   })
 
-  it('never acts for the legacy account site', async () => {
-    const f = await fixture({ siteId: 'solov-api' })
+  it.each(['missing', 'failed'] as const)('preserves the original config when the merge backup is %s', async (reason) => {
+    const f = await fixture({ mode: 'merge' })
     const before = f.read()
-    expect(await f.follow({ reason: 'route-changed' })).toEqual({ rewritten: [] })
+    const backup = vi.fn(async () => { throw new Error('fixture backup failed') })
+    if (reason === 'failed') f.service.bindToolRouteAccount?.({ backup })
+    expect(await f.follow({ reason: 'route-changed', fault: true })).toEqual({ rewritten: [] })
+    if (reason === 'failed') expect(backup).toHaveBeenCalledWith('codex')
     expect(f.read()).toBe(before)
+    expect(f.ownership.read('codex', inspectProviderConfig('codex', f.roots, primary), owner)).toBe('account')
+    expect(f.relayFetch).not.toHaveBeenCalled()
+    expect(f.inspectRunning).not.toHaveBeenCalled()
+    expect(f.followed).not.toHaveBeenCalled()
+  })
+
+  it.each(['round', 'owner', 'session'] as const)('discards the write if the %s changes during backup', async (reason) => {
+    const f = await fixture()
+    const before = f.read()
+    let current = true
+    const backup = vi.fn(async () => {
+      if (reason === 'round') current = false
+      if (reason === 'owner') f.account.current = JSON.stringify(['solov', 10])
+      if (reason === 'session') f.account.revision++
+    })
+    f.service.bindToolRouteAccount?.({ backup })
+    expect(await f.follow({ reason: 'route-changed', fault: true, isCurrent: () => current })).toEqual({ rewritten: [] })
+    expect(backup).toHaveBeenCalledWith('codex')
+    expect(f.read()).toBe(before)
+    expect(f.ownership.read('codex', inspectProviderConfig('codex', f.roots, primary), owner)).toBe('account')
+    expect(f.timers).toEqual([])
+    expect(f.followed).not.toHaveBeenCalled()
+    expect(f.inspectRunning).not.toHaveBeenCalled()
   })
 
   it('moves a reverted config again once, then stops after the second revert within a day', async () => {
@@ -196,6 +329,26 @@ describe('tool route follow', () => {
     const f = await fixture()
     await f.follow({ reason: 'route-changed' })
     expect(f.timers.map((timer) => timer.delayMs)).toEqual([60_000])
+  })
+
+  it('does not let a stale verification callback consume the next recheck', async () => {
+    const f = await fixture()
+    const original = f.read()
+    expect(await f.follow({ reason: 'route-changed' })).toEqual({ rewritten: ['codex'] })
+    const [stale] = f.timers
+    const moved = f.read()
+    f.line.current = 'primary'
+    expect(await f.follow({ reason: 'route-changed' })).toEqual({ rewritten: ['codex'] })
+    expect(f.timers.map((timer) => timer.delayMs)).toEqual([60_000])
+    const [current] = f.timers.splice(0)
+    f.overwrite(moved)
+    f.clock.now += 60_000
+    // 旧回调即使已经排队，也不能清掉新一轮的待复核名单。
+    stale.callback()
+    current.callback()
+    await f.follow({ reason: 'verify', providers: ['grok'] })
+    expect(f.read()).toBe(original)
+    expect(f.service.getConfig(false).providers.codex.configurationOwnership).toBe('account')
   })
 
   it('retries a transient failure every five minutes and gives up after twelve', async () => {
@@ -312,15 +465,22 @@ describe('tool route follow', () => {
       expect(f.service.readStoredConfig().toolRouteRestartHint).toBeUndefined()
     })
 
-    it('does not carry the fault over to another account', async () => {
+    it('does not let a stale retry rewrite another account or carry the fault over to it', async () => {
       const f = await fixture({ report: codexRunning })
       const repair = breakConfig(f)
       await f.follow({ reason: 'route-changed', fault: true })
       repair()
-      // 换了个账号，它也替 Codex 写好了配置：重试改过去跟那次连不上无关，不提示。
+      // 换了个账号，它也替 Codex 写好了配置。旧定时器不能替它改，等新账号自己跟线。
       f.account.current = JSON.stringify(['solov', 10])
       await f.ownership.write('codex', inspectProviderConfig('codex', f.roots, primary), 'account', f.account.current, 2)
-      await retryNow(f)
+      const [timer] = f.timers.splice(0)
+      expect(timer.delayMs).toBe(toolRouteRetryDelayMs)
+      timer.callback()
+      // 在同一写队列里检查另一家，等旧定时器排入的写操作结束。
+      await f.follow({ reason: 'verify', providers: ['grok'] })
+      expect(f.service.getConfig(false).providers.codex.actualBaseUrl).toBe(primary.codex)
+      expect(f.followed).not.toHaveBeenCalled()
+      expect(await f.follow({ reason: 'startup' })).toEqual({ rewritten: ['codex'] })
       expect(f.service.getConfig(false).providers.codex.actualBaseUrl).toBe(direct.codex)
       expect(f.service.readStoredConfig().toolRouteRestartHint).toBeUndefined()
     })
@@ -358,14 +518,12 @@ describe('tool route follow', () => {
   })
 })
 
-// 0.2.5 及更早替客户写的配置没有来源记录：Key 正是当前账号签给这个工具的那把时，开机对账、换线也只换地址，
-// 来源记录原样留着（10-29 yoyo：老客户升级以后要点「重置为初始状态」才走线路2）。
+// 旧配置只有本机缓存的密钥能对上，也无法证明客户授权过这份文件。主进程在界面打开前就会跟线。
 describe('tool route follow for a config written before source records existed', () => {
   function bindAccountKeys(f: Awaited<ReturnType<typeof fixture>>, keys: Partial<Record<ProviderId, string>>) {
     const backup = vi.fn(async (_provider: ProviderId) => undefined)
     f.service.bindToolRouteAccount?.({
       backup,
-      ownedKeyIds: async () => new Set<number>(),
       accountKeyMatches: async (provider, apiKey) => keys[provider] === apiKey,
     })
     return backup
@@ -378,36 +536,38 @@ describe('tool route follow for a config written before source records existed',
   }
 
   it.each(['claude', 'codex', 'grok'] satisfies ProviderId[])(
-    'moves an unrecorded %s config holding the account key at startup, after a backup, and records nothing', async (provider) => {
+    'requires confirmation for an unrecorded %s at startup even when its key is cached', async (provider) => {
       const log = vi.fn()
       const f = await fixture({ providers: [provider], owned: false, log })
       const backup = bindAccountKeys(f, { [provider]: 'sk-route-fixture' })
       const before = f.read(provider)
-      expect(await f.follow({ reason: 'startup' })).toEqual({ rewritten: [provider] })
-      expect(f.read(provider)).toBe(before.split(primary[provider]).join(direct[provider]))
-      expect(backup).toHaveBeenCalledWith(provider)
-      const summary = f.service.getConfig(false).providers[provider]
-      expect(summary.actualBaseUrl).toBe(direct[provider])
-      expect(summary.relayLine).toBe('direct')
-      // 只换了地址：来源照旧没有记录，补设置、换 Key 这些自动改写照旧不碰它。
+      expect(await f.follow({ reason: 'startup' })).toEqual({ rewritten: [] })
+      expect(f.read(provider)).toBe(before)
+      expect(backup).not.toHaveBeenCalled()
+      const cached = { id: 1, provider, group: 'fixture', name: 'fixture', key: 'sk-route-fixture' }
+      const summary = f.service.getConfig(false, [cached]).providers[provider]
+      expect(summary.configurationAccountMatched).toBe(true)
+      expect(summary.actualBaseUrl).toBe(primary[provider])
+      expect(summary.relayLine).toBe('primary')
+      expect(summary.relayRouteState).toBe('needs-confirmation')
       expect(summary.configurationOwnership).toBe('unknown')
       expect(ownershipRecords(f)).toEqual({})
-      expect(log).toHaveBeenCalledWith('info', 'config', 'route.followed', expect.any(String), expect.objectContaining({
-        provider, from: 'primary', to: 'direct', reason: 'startup', unrecorded: true, readback: true,
-      }))
-      // 一分钟后照样回头看一眼，在线路上就不再动。
+      expect(log.mock.calls.some((call) => call[2] === 'route.followed')).toBe(false)
+      expect(f.timers).toEqual([])
       expect(await f.follow({ reason: 'verify', providers: [provider] })).toEqual({ rewritten: [] })
-      expect(f.read(provider)).toBe(before.split(primary[provider]).join(direct[provider]))
+      expect(f.read(provider)).toBe(before)
     },
   )
 
   it('keeps an old record it cannot vouch for exactly as it was', async () => {
     const f = await fixture({ owned: false })
     bindAccountKeys(f, { codex: 'sk-route-fixture' })
-    // 别的账号写下的记录：读成「看不出来」，换完线路原样放回。
+    // 别的账号的记录和当前账号缓存里的密钥都不能代替客户确认。
     await f.ownership.write('codex', inspectProviderConfig('codex', f.roots, primary), 'account', JSON.stringify(['solov', 8]), 2)
     const records = ownershipRecords(f)
-    expect(await f.follow({ reason: 'startup' })).toEqual({ rewritten: ['codex'] })
+    const before = f.read()
+    expect(await f.follow({ reason: 'startup' })).toEqual({ rewritten: [] })
+    expect(f.read()).toBe(before)
     expect(ownershipRecords(f)).toEqual(records)
     expect(f.service.getConfig(false).providers.codex.configurationOwnership).toBe('unknown')
   })
@@ -439,34 +599,34 @@ describe('tool route follow for a config written before source records existed',
     expect(f.read('grok')).toBe(grok)
   })
 
-  it('treats a revert of an unrecorded config like any other and stops after the second within a day', async () => {
-    const log = vi.fn()
-    const f = await fixture({ owned: false, log })
+  it('does not reclaim a reverted config after its source record has gone missing', async () => {
+    const f = await fixture()
     bindAccountKeys(f, { codex: 'sk-route-fixture' })
     const original = f.read()
-    await f.follow({ reason: 'startup' })
-    const moved = f.read()
-    f.overwrite(original)
-    expect(await f.follow({ reason: 'verify', providers: ['codex'] })).toEqual({ rewritten: ['codex'] })
-    expect(f.read()).toBe(moved)
-    expect(log).toHaveBeenCalledWith('warn', 'config', 'route.reverted', expect.any(String), { provider: 'codex' })
-
-    f.clock.now += 60_000
+    expect(await f.follow({ reason: 'startup' })).toEqual({ rewritten: ['codex'] })
+    fs.rmSync(path.join(f.root, 'tool-config-ownership'), { recursive: true })
     f.overwrite(original)
     expect(await f.follow({ reason: 'verify', providers: ['codex'] })).toEqual({ rewritten: [] })
     expect(f.read()).toBe(original)
-    expect(f.service.getConfig(false).providers.codex.relayRouteState).toBe('managed-elsewhere')
+    expect(f.service.getConfig(false).providers.codex.relayRouteState).toBe('needs-confirmation')
+    expect(ownershipRecords(f)).toEqual({})
   })
 
-  it('follows later line changes too, and asks open tools to restart after a fault switch', async () => {
-    const f = await fixture({ owned: false, report: { running: ['codex'], unknown: [], codexDesktopRunning: false, canRestartCodexDesktop: false } })
-    bindAccountKeys(f, { codex: 'sk-route-fixture' })
-    await f.follow({ reason: 'startup' })
-    f.clock.now += 10 * 60 * 1000
+  it.each(relayRouteSiteIds)('only requests confirmation for a mismatched address on %s and never merges it on a fault', async (siteId) => {
+    const f = await fixture({ siteId, mode: 'merge', owned: false, report: { running: ['codex'], unknown: [], codexDesktopRunning: false, canRestartCodexDesktop: false } })
+    const before = f.read()
+    const backup = bindAccountKeys(f, { codex: 'sk-route-fixture' })
     f.line.current = 'primary'
-    expect(await f.follow({ reason: 'route-changed', fault: true })).toEqual({ rewritten: ['codex'] })
-    expect(f.service.getConfig(false).providers.codex.actualBaseUrl).toBe(primary.codex)
-    expect(f.service.readStoredConfig().toolRouteRestartHint?.codex).toEqual({ cli: true, desktop: null, canRestartDesktop: false })
+    expect(await f.follow({ reason: 'startup' })).toEqual({ rewritten: [] })
+    expect(f.service.getConfig(false).providers.codex.relayRouteState).toBeUndefined()
+    f.line.current = 'direct'
+    expect(await f.follow({ reason: 'route-changed', fault: true })).toEqual({ rewritten: [] })
+    expect(f.read()).toBe(before)
+    expect(f.service.getConfig(false).providers.codex.relayRouteState).toBe('needs-confirmation')
+    expect(f.service.readStoredConfig().toolRouteRestartHint).toBeUndefined()
+    expect(backup).not.toHaveBeenCalled()
+    expect(f.relayFetch).not.toHaveBeenCalled()
+    expect(f.timers).toEqual([])
   })
 })
 
@@ -474,24 +634,86 @@ describe('tool route follow for a config written before source records existed',
 describe('codex restart hint after a conversation too large for line 1', () => {
   const codexRunning: RunningToolsReport = { running: ['codex'], unknown: [], codexDesktopRunning: true, canRestartCodexDesktop: true }
 
-  it('asks to restart Codex only, once its config is on line 2, even when hints are off or Codex was asked today', async () => {
-    const f = await fixture({ providers: ['codex', 'grok'], report: { ...codexRunning, running: ['codex', 'grok'] } })
+  it.each(relayRouteSiteIds)('asks to restart only Codex once on %s even when ordinary hints are off', async (siteId) => {
+    const f = await fixture({ siteId, providers: ['codex', 'grok'], report: { ...codexRunning, running: ['codex', 'grok'] } })
     await f.service.updateStoredConfig({ version: 2, toolRouteRestartHints: false })
     expect(await f.follow({ reason: 'payload', providers: ['codex'] })).toEqual({ rewritten: ['codex'] })
     // 跟过去这一下不是因为连不上，不出一般的重开提示。
     expect(f.service.readStoredConfig().toolRouteRestartHint).toBeUndefined()
-    expect(await f.notePayloadRestart()).toBe(true)
+    expect(await Promise.all([f.notePayloadRestart(), f.notePayloadRestart()])).toEqual([true, true])
     const desktop = process.platform === 'win32' || process.platform === 'darwin' ? process.platform : null
     const hint = { id: f.clock.now, cause: 'payload-too-large', codex: { cli: true, desktop, canRestartDesktop: true } }
     expect(f.service.readStoredConfig().toolRouteRestartHint).toEqual(hint)
     expect(f.payloadRestart).toHaveBeenCalledTimes(1)
     expect(f.followed).toHaveBeenCalled()
 
-    // 同一毫秒里又一个对话：id 分得开，提示照样在。
+    // 跟线通知和会话监听都能走到这里。重复请求返回成功，以免另一边误报新开对话。
+    f.clock.now += 1000
     expect(await f.notePayloadRestart()).toBe(true)
-    expect(f.service.readStoredConfig().toolRouteRestartHint).toEqual({ ...hint, id: f.clock.now + 1 })
-    f.clock.now += 30 * 60 * 1000
+    expect(f.service.readStoredConfig().toolRouteRestartHint).toEqual(hint)
+    expect(f.payloadRestart).toHaveBeenCalledTimes(1)
+    f.clock.now = hint.id + 30 * 60 * 1000
     expect(f.service.readStoredConfig().toolRouteRestartHint).toBeUndefined()
+    expect(await f.notePayloadRestart()).toBe(true)
+    expect(f.payloadRestart).toHaveBeenCalledTimes(2)
+  })
+
+  it('does not mistake a same-day fault hint for a duplicate payload hint', async () => {
+    const f = await fixture({ report: codexRunning })
+    await f.follow({ reason: 'route-changed', fault: true })
+    const fault = f.service.readStoredConfig().toolRouteRestartHint
+    expect(fault?.id).toBe(f.clock.now)
+    expect(fault?.cause).toBeUndefined()
+    expect(await f.notePayloadRestart()).toBe(true)
+    expect(f.service.readStoredConfig().toolRouteRestartHint).toEqual({ ...fault, id: f.clock.now + 1, cause: 'payload-too-large' })
+    expect(f.payloadRestart).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(['owner', 'session'] as const)('hides an existing payload hint after the %s changes', async (reason) => {
+    const f = await fixture({ report: codexRunning })
+    expect(await f.follow({ reason: 'payload', providers: ['codex'] })).toEqual({ rewritten: ['codex'] })
+    expect(await f.notePayloadRestart()).toBe(true)
+    expect(f.service.readStoredConfig().toolRouteRestartHint?.cause).toBe('payload-too-large')
+    if (reason === 'owner') f.account.current = JSON.stringify(['solov', 10])
+    else f.account.revision++
+    expect(f.service.readStoredConfig().toolRouteRestartHint).toBeUndefined()
+  })
+
+  it.each(['round', 'owner', 'session', 'line', 'config'] as const)('discards a payload hint if the %s changes during the running tools check', async (reason) => {
+    const f = await fixture({ report: codexRunning })
+    const original = f.read()
+    expect(await f.follow({ reason: 'payload', providers: ['codex'] })).toEqual({ rewritten: ['codex'] })
+    f.followed.mockClear()
+    let current = true
+    f.inspectRunning.mockImplementationOnce(async () => {
+      if (reason === 'round') current = false
+      if (reason === 'owner') f.account.current = JSON.stringify(['solov', 10])
+      if (reason === 'session') f.account.revision++
+      if (reason === 'line') f.line.current = 'primary'
+      if (reason === 'config') f.overwrite(original)
+      return codexRunning
+    })
+    expect(await f.notePayloadRestart(() => current)).toBe(false)
+    expect(f.inspectRunning).toHaveBeenCalledWith(['codex'])
+    expect(f.service.readStoredConfig().toolRouteRestartHint).toBeUndefined()
+    expect(f.followed).not.toHaveBeenCalled()
+    expect(f.payloadRestart).not.toHaveBeenCalled()
+  })
+
+  it.each(['unrecorded', 'manual', 'other owner', 'signed out', 'unsettled', 'managed elsewhere'] as const)('refuses a direct address that is %s', async (reason) => {
+    const f = await fixture({ owned: false, report: codexRunning })
+    saveProviderConfig('codex', 'sk-route-fixture', 'fixture-model', 'reset', f.roots, {}, direct)
+    const config = inspectProviderConfig('codex', f.roots, direct)
+    if (reason !== 'unrecorded') await f.ownership.write('codex', config, reason === 'manual' ? 'manual' : 'account', owner)
+    if (reason === 'other owner') f.account.current = JSON.stringify(['solov', 10])
+    if (reason === 'signed out') f.account.current = null
+    if (reason === 'unsettled') f.line.settled = false
+    if (reason === 'managed elsewhere') {
+      await createToolRouteFollowStore(path.join(f.root, 'tool-route-follow')).write({ version: 1, providers: { codex: { managedElsewhere: true } } })
+    }
+    expect(await f.notePayloadRestart()).toBe(false)
+    expect(f.service.readStoredConfig().toolRouteRestartHint).toBeUndefined()
+    expect(f.payloadRestart).not.toHaveBeenCalled()
   })
 
   it('does not ask when Codex is still on line 1, managed elsewhere or on its official account', async () => {

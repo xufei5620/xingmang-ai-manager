@@ -43,6 +43,7 @@ import {
   buildXingmangAiSkillLauncher,
   clearXingmangAiSkillSecrets,
   followXingmangAiSkillRoute,
+  type XingmangAiSkillRouteAccount,
   describeImageMcpWarnings,
   describeXingmangAiSkillStaleCopy,
   inspectXingmangAiSkillStaleCopies,
@@ -2251,6 +2252,26 @@ describe('describeImageMcpWarnings', () => {
 
 describe('followXingmangAiSkillRoute', () => {
   const directOrigin = 'https://xm-direct.solov.cc'
+  const historyOrigin = 'https://api.solov.cc'
+  const historyDirect = 'https://api-direct.solov.cc'
+  const image = { id: 7, group: '图片模型-中转/订阅', name: XINGMANG_AI_SKILL_KEY_NAME, key: 'sk-test-route-image' }
+  const codex = { id: 8, group: 'GPT', name: 'codex', key: 'sk-test-route-codex' }
+  const historyImage = { ...image, group: 'GPT-image2', key: 'sk-test-history-image' }
+  const imageConfig = { group: image.group, keyId: image.id, apiKey: image.key }
+  const codexConfig = { codexGroup: codex.group, codexKeyId: codex.id, codexApiKey: codex.key }
+  const config = { baseUrl: XINGMANG_AI_DEFAULT_BASE_URL, ...imageConfig }
+  const historyConfig = { baseUrl: historyOrigin, group: historyImage.group, keyId: historyImage.id, apiKey: historyImage.key }
+
+  function route(userHome: string, siteId = 'solov', keys: ManagedSkillKeys = siteId === 'solov' ? { image, codex } : { image: historyImage }) {
+    const account: XingmangAiSkillRouteAccount = {
+      siteId, userId: 9,
+      current: () => true,
+      keyStore: { getSiteId: () => siteId, readSkillKeys: vi.fn(async () => keys) },
+      assertKeyNotRevoked: vi.fn(),
+    }
+    return { userHome, siteId, baseUrl: siteId === 'solov' ? directOrigin : historyDirect, account }
+  }
+
   async function writeSkillConfig(userHome: string, content: string): Promise<string> {
     const directory = await seedOwnedSkillDirectory(userHome)
     const file = path.join(directory, XINGMANG_AI_CONFIG_FILE)
@@ -2258,43 +2279,173 @@ describe('followXingmangAiSkillRoute', () => {
     return file
   }
 
-  it('moves only the address of a config holding a key of the current account', async () => {
+  it('moves only the address when both bound keys belong to this account and role', async () => {
     const userHome = await temporaryHome()
-    const content = `{\n  "baseUrl": "${XINGMANG_AI_DEFAULT_BASE_URL}",\n  "group": "图片模型-中转/订阅",\n  "keyId": 7\n}\n`
+    const content = JSON.stringify({ ...config, ...codexConfig, clientVersion: '0.2.25', other: { baseUrl: config.baseUrl } }, null, 4).replace(/\n/g, '\r\n') + '\r\n'
     const file = await writeSkillConfig(userHome, content)
-    expect(await followXingmangAiSkillRoute({ userHome, siteId: 'solov', baseUrl: directOrigin, ownedKeyIds: new Set([7]) })).toBe(1)
+    const options = route(userHome)
+    expect(await followXingmangAiSkillRoute(options)).toEqual({ rewritten: 1, skipped: [] })
+    expect(options.account.keyStore.readSkillKeys).toHaveBeenCalledWith(options.account.userId)
+    expect(options.account.assertKeyNotRevoked).toHaveBeenCalledWith(9, image.id)
+    expect(options.account.assertKeyNotRevoked).toHaveBeenCalledWith(9, codex.id)
     expect(await readFile(file, 'utf8')).toBe(content.replace(XINGMANG_AI_DEFAULT_BASE_URL, directOrigin))
-    // 已经在这条线路上：不再写。
-    expect(await followXingmangAiSkillRoute({ userHome, siteId: 'solov', baseUrl: directOrigin, ownedKeyIds: new Set([7]) })).toBe(0)
+    expect(await followXingmangAiSkillRoute(options)).toEqual({ rewritten: 0, skipped: [] })
   })
 
-  it('fills in a missing address for an owned config', async () => {
+  it('fills the implicit xm address without rebuilding a verified Codex-only config', async () => {
     const userHome = await temporaryHome()
-    const file = await writeSkillConfig(userHome, JSON.stringify({ group: '图片模型-中转/订阅', codexKeyId: 8 }))
-    expect(await followXingmangAiSkillRoute({ userHome, siteId: 'solov', baseUrl: directOrigin, ownedKeyIds: new Set([8]) })).toBe(1)
-    expect(parseXingmangAiSkillConfig(JSON.parse(await readFile(file, 'utf8'))).baseUrl).toBe(directOrigin)
+    const original = { group: image.group, ...codexConfig, clientVersion: '0.2.25', custom: ['unchanged'] }
+    const raw = JSON.stringify(original, null, 3)
+    const file = await writeSkillConfig(userHome, raw)
+    expect(await followXingmangAiSkillRoute(route(userHome, 'solov', { codex }))).toEqual({ rewritten: 1, skipped: [] })
+    const result = await readFile(file, 'utf8')
+    expect(JSON.parse(result)).toEqual({ ...original, baseUrl: directOrigin })
+    expect(result).toContain(raw.slice(1))
   })
 
-  it('leaves another account or another address alone', async () => {
+  it('uses the existing history image key alone without consulting CLI keys', async () => {
     const userHome = await temporaryHome()
-    const foreign = JSON.stringify({ baseUrl: XINGMANG_AI_DEFAULT_BASE_URL, group: '图片模型-中转/订阅', keyId: 7 })
-    const file = await writeSkillConfig(userHome, foreign)
-    expect(await followXingmangAiSkillRoute({ userHome, siteId: 'solov', baseUrl: directOrigin, ownedKeyIds: new Set([9]) })).toBe(0)
-    expect(await readFile(file, 'utf8')).toBe(foreign)
-    const elsewhere = JSON.stringify({ baseUrl: 'https://images.example.com', group: '图片模型-中转/订阅', keyId: 7 })
-    await writeFile(file, elsewhere)
-    expect(await followXingmangAiSkillRoute({ userHome, siteId: 'solov', baseUrl: directOrigin, ownedKeyIds: new Set([7]) })).toBe(0)
-    expect(await readFile(file, 'utf8')).toBe(elsewhere)
+    const raw = JSON.stringify(historyConfig)
+    const file = await writeSkillConfig(userHome, raw)
+    const options = route(userHome, 'solov-api')
+    const read = vi.fn()
+    Object.assign(options.account.keyStore, { read })
+    expect(await followXingmangAiSkillRoute(options)).toEqual({ rewritten: 1, skipped: [] })
+    expect(await readFile(file, 'utf8')).toBe(raw.replace(historyOrigin, historyDirect))
+    expect(await followXingmangAiSkillRoute({ ...options, baseUrl: historyOrigin })).toEqual({ rewritten: 1, skipped: [] })
+    expect(await readFile(file, 'utf8')).toBe(raw)
+    expect(read).not.toHaveBeenCalled()
   })
 
-  it('keeps the app version when it moves or fills in the address', async () => {
+  it.each([
+    ['foreign site', { ...config, baseUrl: historyOrigin }, 'foreign-address'],
+    ['custom endpoint', { ...config, baseUrl: 'https://images.example.com' }, 'foreign-address'],
+    ['image slot holding the Codex ID', { ...config, keyId: codex.id }, 'unverified-key'],
+    ['foreign image key paired with an owned Codex key', { ...config, ...codexConfig, keyId: 70 }, 'unverified-key'],
+    ['foreign Codex key paired with an owned image key', { ...config, ...codexConfig, codexKeyId: 71 }, 'unverified-key'],
+    ['manually edited key with the original ID', { ...config, apiKey: 'sk-test-other-secret' }, 'unverified-key'],
+    ['image group mismatch', { ...config, group: 'other' }, 'unverified-key'],
+    ['missing image ID', { ...config, keyId: undefined }, 'unverified-key'],
+    ['missing image key', { ...config, apiKey: undefined }, 'unverified-key'],
+    ['extra unverified Codex key', { ...config, codexApiKey: codex.key }, 'unverified-key'],
+  ] as const)('preserves an xm config with %s', async (_name, value, reason) => {
     const userHome = await temporaryHome()
-    const file = await writeSkillConfig(userHome, JSON.stringify({ baseUrl: XINGMANG_AI_DEFAULT_BASE_URL, group: '图片模型-中转/订阅', keyId: 7, clientVersion: '0.2.25' }))
-    expect(await followXingmangAiSkillRoute({ userHome, siteId: 'solov', baseUrl: directOrigin, ownedKeyIds: new Set([7]) })).toBe(1)
-    expect(JSON.parse(await readFile(file, 'utf8'))).toMatchObject({ baseUrl: directOrigin, clientVersion: '0.2.25' })
-    await writeFile(file, JSON.stringify({ group: '图片模型-中转/订阅', keyId: 7, clientVersion: '0.2.25' }))
-    expect(await followXingmangAiSkillRoute({ userHome, siteId: 'solov', baseUrl: directOrigin, ownedKeyIds: new Set([7]) })).toBe(1)
-    expect(JSON.parse(await readFile(file, 'utf8'))).toMatchObject({ baseUrl: directOrigin, clientVersion: '0.2.25' })
+    const raw = JSON.stringify(value)
+    const file = await writeSkillConfig(userHome, raw)
+    expect(await followXingmangAiSkillRoute(route(userHome))).toEqual({ rewritten: 0, skipped: [reason] })
+    expect(await readFile(file, 'utf8')).toBe(raw)
+  })
+
+  it.each([
+    ['no image support', { baseUrl: historyOrigin, group: historyImage.group, unsupported: true }, 'unsupported'],
+    ['Codex fallback', { ...historyConfig, ...codexConfig }, 'unsupported'],
+    ['xm origin', { ...historyConfig, baseUrl: config.baseUrl }, 'foreign-address'],
+    ['no origin', { ...historyConfig, baseUrl: undefined }, 'foreign-address'],
+  ] as const)('preserves a history config with %s', async (_name, value, reason) => {
+    const userHome = await temporaryHome()
+    const raw = JSON.stringify(value)
+    const file = await writeSkillConfig(userHome, raw)
+    expect(await followXingmangAiSkillRoute(route(userHome, 'solov-api', { image: historyImage, codex }))).toEqual({ rewritten: 0, skipped: [reason] })
+    expect(await readFile(file, 'utf8')).toBe(raw)
+  })
+
+  it('never writes to foreign or retired targets, but migrates a recognized xm alias', async () => {
+    const userHome = await temporaryHome()
+    const alias = 'https://38.147.105.28:8443'
+    const raw = JSON.stringify({ ...config, baseUrl: alias })
+    const file = await writeSkillConfig(userHome, raw)
+    for (const baseUrl of [alias, historyDirect, 'https://images.example.com', directOrigin + '/v1']) {
+      expect(await followXingmangAiSkillRoute({ ...route(userHome), baseUrl })).toEqual({ rewritten: 0, skipped: ['invalid-target'] })
+      expect(await readFile(file, 'utf8')).toBe(raw)
+    }
+    expect(await followXingmangAiSkillRoute(route(userHome))).toEqual({ rewritten: 1, skipped: [] })
+    expect(await readFile(file, 'utf8')).toBe(raw.replace(alias, directOrigin))
+  })
+
+  it('stops on absent or mismatched account, cache, revoked IDs and stale sessions without exposing errors', async () => {
+    const userHome = await temporaryHome()
+    const raw = JSON.stringify(config)
+    const file = await writeSkillConfig(userHome, raw)
+    const options = route(userHome)
+    const { account } = options
+    const fail = () => { throw new Error(image.key) }
+    let current = true
+    const changed = {
+      ...account,
+      current: () => current,
+      keyStore: {
+        ...account.keyStore,
+        readSkillKeys: async () => {
+          current = false
+          return { image }
+        },
+      },
+    }
+    const cases = [
+      [null, 'account-unavailable'],
+      [{ ...account, siteId: 'solov-api' }, 'account-unavailable'],
+      [{ ...account, keyStore: { ...account.keyStore, getSiteId: () => 'solov-api' } }, 'account-unavailable'],
+      [{ ...account, keyStore: { getSiteId: () => 'solov', readSkillKeys: async () => undefined } }, 'unverified-key'],
+      [{ ...account, keyStore: { getSiteId: () => 'solov', readSkillKeys: async () => fail() } }, 'unverified-key'],
+      [{ ...account, assertKeyNotRevoked: fail }, 'revoked-key'],
+      [changed, 'stale'],
+    ] as const
+    for (const [candidate, reason] of cases) {
+      expect(await followXingmangAiSkillRoute({ ...options, account: candidate })).toEqual({ rewritten: 0, skipped: [reason] })
+      expect(await readFile(file, 'utf8')).toBe(raw)
+    }
+  })
+
+  it('leaves a concurrent edit intact and removes the staged replacement', async () => {
+    const userHome = await temporaryHome()
+    const file = await writeSkillConfig(userHome, JSON.stringify(config))
+    const edited = JSON.stringify({ ...config, custom: 'edited while checking account' })
+    const options = route(userHome)
+    options.account.keyStore.readSkillKeys = async () => {
+      await writeFile(file, edited)
+      return { image }
+    }
+    expect(await followXingmangAiSkillRoute(options)).toEqual({ rewritten: 0, skipped: ['changed'] })
+    expect(await readFile(file, 'utf8')).toBe(edited)
+    expect(await readdir(path.dirname(file))).not.toContainEqual(expect.stringMatching(/\.tmp$/))
+  })
+
+  it('does not claim an unmarked legacy folder or a broken manifest and still follows another managed copy', async () => {
+    const userHome = await temporaryHome()
+    await seedOptionalToolHomes(userHome)
+    const raw = JSON.stringify(config)
+    const file = await writeSkillConfig(userHome, raw)
+    await writeFile(path.join(path.dirname(file), XINGMANG_AI_MANAGED_MANIFEST_FILE), '{')
+    const [, claude, grok] = resolveXingmangAiSkillDirectories(userHome)
+    const legacy = path.join(path.dirname(claude), XINGMANG_AI_LEGACY_SKILL_DIRECTORY)
+    for (const directory of [legacy, grok]) {
+      await mkdir(directory, { recursive: true })
+      await writeFile(path.join(directory, XINGMANG_AI_CONFIG_FILE), raw)
+    }
+    await writeFile(path.join(grok, XINGMANG_AI_MANAGED_MANIFEST_FILE), '{"version":1,"files":{}}')
+    expect(await followXingmangAiSkillRoute(route(userHome))).toEqual({ rewritten: 1, skipped: ['unmanaged', 'unmanaged'] })
+    expect(await readFile(file, 'utf8')).toBe(raw)
+    expect(await readFile(path.join(legacy, XINGMANG_AI_CONFIG_FILE), 'utf8')).toBe(raw)
+    expect(await readFile(path.join(grok, XINGMANG_AI_CONFIG_FILE), 'utf8')).toBe(raw.replace(config.baseUrl, directOrigin))
+  })
+
+  it('does not install or provision when no skill is installed', async () => {
+    const userHome = await temporaryHome()
+    const options = route(userHome)
+    expect(await followXingmangAiSkillRoute(options)).toEqual({ rewritten: 0, skipped: [] })
+    expect(options.account.keyStore.readSkillKeys).not.toHaveBeenCalled()
+    expect(await readdir(userHome)).toEqual([])
+  })
+
+  it('preserves every byte outside the address with random custom settings', async () => {
+    const userHome = await temporaryHome()
+    const file = await writeSkillConfig(userHome, '')
+    await fc.assert(fc.asyncProperty(fc.string({ maxLength: 128 }), async (text) => {
+      const raw = JSON.stringify({ ...config, custom: { text, copy: config.baseUrl } }, null, '\t') + '\r\n'
+      await writeFile(file, raw)
+      expect(await followXingmangAiSkillRoute(route(userHome))).toEqual({ rewritten: 1, skipped: [] })
+      expect(await readFile(file, 'utf8')).toBe(raw.replace(config.baseUrl, directOrigin))
+    }), { numRuns: 8 })
   })
 })
 

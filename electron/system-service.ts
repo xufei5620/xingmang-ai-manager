@@ -1,7 +1,9 @@
 import { spawn } from 'node:child_process'
 import { type AppSettings, type AppSettingsUpdate, AppSettingsStore, type RelayToolRouteStatus } from './app-settings'
 import type { RuntimeLogLike } from './account-session-store'
-import type { ClaudeCommandConfirmationChoice, ClaudeCommandConfirmationResult, ClaudeToggleResult, NodeRuntimeInstallRequest } from './ipc-contract'
+import type { ClaudeCommandConfirmationChoice, ClaudeCommandConfirmationResult, ClaudeToggleResult, LegacyManualSourceMarker, NodeRuntimeInstallRequest } from './ipc-contract'
+import { migrateLegacyManualSourceMarkers } from './tool-route-source-marker'
+import type { XingmangAiSkillRouteAccount } from './xingmang-ai-skill'
 import type { LoopbackProbe } from './stale-proxy-environment'
 import type { ProviderId } from './catalog'
 import {
@@ -406,10 +408,12 @@ export interface CodexDeepSeekSavePayload {
 
 /** 换线路定点改写是哪一下起的（只进日志）。 */
 /** payload = Codex 有个对话在线路 1 上太大、换到了线路 2（codex-payload-limit.ts），先把 Codex 跟过去。 */
-export type ToolRouteFollowReason = 'route-changed' | 'startup' | 'retry' | 'verify' | 'payload'
+export type ToolRouteFollowReason = 'route-changed' | 'startup' | 'retry' | 'verify' | 'payload' | 'resume' | 'network'
 
 export interface ToolRouteFollowRequest {
   reason: ToolRouteFollowReason
+  /** 只在主进程使用，当前批次被换线、切号或退出作废后不再写。 */
+  isCurrent?: () => boolean
   /** 这次换线是因为连不上（relay-route-controller 的 health-failed）；只有这种才可能提示重开。 */
   fault?: boolean
   /** 只看这几个；缺省 = 还在管的那几个都看（catalog.ts 的 activeProviderIds）。 */
@@ -424,11 +428,10 @@ export interface ToolRouteFollowReport {
 export interface ToolRouteAccountHooks {
   /** 第一次定点改写之前整套备份一次（「备份」页里那份就是迁移前原件），带上账号信息。 */
   backup(provider: ProviderId): Promise<void>
-  /** 当前账号签发过的 Key 的 id，生图技能据此认人；读不到 = 空集合。 */
-  ownedKeyIds(): Promise<ReadonlySet<number>>
+  /** 生图技能有独立的授权记录，不能从命令行工具的密钥推断。 */
+  skillAccount?(): XingmangAiSkillRouteAccount | null
   /**
-   * 这把 Key 是不是当前账号签给这个工具、本机缓存着的那把（首页据此显示「已连接」）。没有来源记录的老配置
-   * 换线路时靠它认人；读不到缓存 = 不是。缺省 = 不认，老配置照旧不动。
+   * 缓存只能辅助判断密钥归属，不能用来认领来源不明的工具配置。
    */
   accountKeyMatches?(provider: ProviderId, apiKey: string): Promise<boolean>
 }
@@ -614,10 +617,11 @@ export interface SystemService {
    */
   stopTemplateFillWaits?(): () => void
   /**
-   * 换线路时把星芒账号工具配置里的地址改到当前线路，只改那一处（xm 三线路 C9）；可选 = 旧实现不提供，
-   * 调用方当什么都没改。
+   * 两站共用主进程入口。换线只处理归属明确的当前账号配置。
    */
   followToolRoutes?(request: ToolRouteFollowRequest): Promise<ToolRouteFollowReport>
+  followExternalClientRoutesNow?(isCurrent?: () => boolean): Promise<void>
+  migrateLegacyManualSourceMarkers?(markers: readonly LegacyManualSourceMarker[]): Promise<void>
   /**
    * 整份写入那一轮写完了（account-cli-provisioner.ts 的 configureManagedClis），written 是这一轮写好的几家：其中
    * 因为连不上换了线路、跟过去的一次提示重开，不一家一句（历史账号，#1061 第 2 条）。可选 = 旧实现不提供。
@@ -627,7 +631,7 @@ export interface SystemService {
    * Codex 有个对话在线路 1 上太大、换到（或者本来就在）线路 2 以后（codex-payload-limit.ts）：Codex 的配置真在线路 2
    * 上就提示重开 Codex、返回 true；不在返回 false。可选 = 旧实现不提供。
    */
-  noteCodexPayloadRestart?(): Promise<boolean>
+  noteCodexPayloadRestart?(stillCurrent?: () => boolean): Promise<boolean>
   /** ipc.ts 注册时交进来，注销时交 null。 */
   bindToolRouteAccount?(hooks: ToolRouteAccountHooks | null): void
   /** 星芒窗口回到前台：等着外部客户端退出再换线路的，看一眼退了没有（同一个客户端两次至少隔 2 分钟）。 */
@@ -768,6 +772,7 @@ export interface SystemServiceOptions {
   }
   /** Stable realm + user identity; null while logged out. Never inferred from the relay URL. */
   getExternalClientAccountId?: () => string | null
+  getExternalClientSessionRevision?: () => number
   /**
    * 当前账号的托管 Key 缓存（managed-cli-key-store.ts），读出来带着每家被换掉的那几把的指纹。Claude Desktop
    * 跟着 Claude Code 换 Key 要用（#1113）；明文只在主进程里用，永不跨 IPC（I3）。缺省 = 不跟着换。
@@ -1232,6 +1237,7 @@ export function createSystemService(
     configureExternalTool,
     switchExternalClientSource,
     recheckPendingExternalRoutes,
+    followExternalClientRoutesNow,
     followManagedKeysNow,
     cancelPendingExternalRouteRecheck,
     checkClaudeDesktopModels,
@@ -1354,6 +1360,7 @@ export function createSystemService(
   } = createToolRouteFollowService(context, {
     inspectRunningTools,
     cancelPendingExternalRouteRecheck,
+    mergeToolRouteLocked: (provider, before, assertCurrent) => mergeToolRouteLocked(provider, before, assertCurrent),
   })
   // 官方账号与当前账号来回切、挪开或放回官方 Console Key 那一段在 official-credential-service.ts（#1070 第 3 步）。
   const {
@@ -1396,6 +1403,7 @@ export function createSystemService(
     reclaimRetiredToolIntegrations,
     fillToolTemplateDefaultsThenSyncPickers,
     stopTemplateFillWaits,
+    mergeToolRouteLocked,
   } = createConfigSaveService(context, {
     inspectCliTool,
     inspectRunningTools,
@@ -1524,6 +1532,8 @@ export function createSystemService(
     noteCodexPayloadRestart,
     bindToolRouteAccount,
     recheckPendingExternalRoutes,
+    followExternalClientRoutesNow,
+    migrateLegacyManualSourceMarkers: (markers) => migrateLegacyManualSourceMarkers(context, markers),
     disposeToolRoutes,
     inspectCodexReadiness,
     getConfig: buildConfigSummary,

@@ -39,6 +39,28 @@ describe('external clients follow the connection route the user selected (batch 
     return f.runtimeLog.log.mock.calls.filter(([, , event]) => event.startsWith('external-client.route.'))
   }
 
+  describe.each([
+    ['solov', primaryOrigin, directOrigin],
+    ['solov-api', 'https://api.solov.cc', 'https://api-direct.solov.cc'],
+  ] as const)('follows the active route on %s', (site, from, to) => {
+    it.each(externalToolIds)('moves only the address of %s without a renderer scan or a key refresh', async (tool) => {
+      const f = fixture({ site })
+      const status = f.runtimeStatuses.find((entry) => entry.tool === tool)!
+      status.installed = true
+      const { path: file } = await f.service.configureExternalTool(tool, { apiKey: selectedKey, model: selectedModel })
+      const before = fs.readFileSync(file, 'utf8')
+      await f.store.update({ version: 2, relayEndpointIds: { [site]: 'direct' } })
+      const service = f.restart()
+      f.relayFetch.mockClear()
+      await service.followExternalClientRoutesNow!()
+      expect(fs.readFileSync(file, 'utf8')).toBe(before.replaceAll(from, to))
+      expect(backupsOf(file)).toEqual([before])
+      expect(f.relayFetch.mock.calls.map(([url]) => String(url))).toEqual([`${to}/v1/models`])
+      expect(f.externalClientsChanged).toHaveBeenCalledTimes(1)
+      expect(JSON.stringify(routeLogs(f))).not.toMatch(/sk-selected|solov\.cc/)
+    })
+  })
+
   // 客户在客户端里自己换了一把 Key。
   function replaceKeyByHand(tool: ExternalToolId, file: string) {
     const config = JSON.parse(fs.readFileSync(file, 'utf8'))
@@ -175,15 +197,21 @@ describe('external clients follow the connection route the user selected (batch 
     await vi.waitFor(() => expect(f.runtime.stillRunning).toHaveBeenCalledTimes(1), { timeout: 10_000 })
   })
 
-  it('keeps asking for a manual recheck on the legacy account site', async () => {
+  it('also checks for exit automatically on the legacy account site', async () => {
     const f = fixture({ site: 'solov-api' })
-    await configureAll(f)
+    const saved = await f.service.configureExternalTool('claudeDesktop', { apiKey: selectedKey, model: selectedModel })
+    const before = fs.readFileSync(saved.path, 'utf8')
     await f.store.update({ version: 2, relayEndpointIds: { 'solov-api': 'direct' } })
     const service = f.restart()
     f.runtimeStatuses.find((status) => status.tool === 'claudeDesktop')!.running = true
     const client = (await service.scanExternalClients()).find((entry) => entry.tool === 'claudeDesktop')
     expect(client?.routePending).toBe(true)
-    expect(client?.routeRecheck).toBeUndefined()
+    expect(client?.routeRecheck).toBe(true)
+    expect(f.routeTimers.map((timer) => timer.delayMs)).toEqual([5 * 60 * 1000])
+    f.runtimeStatuses.find((status) => status.tool === 'claudeDesktop')!.running = false
+    f.routeTimers.splice(0)[0].callback()
+    await vi.waitFor(() => expect(f.routeFollowed).toHaveBeenCalled(), { timeout: 10_000 })
+    expect(fs.readFileSync(saved.path, 'utf8')).toBe(before.replaceAll('https://api.solov.cc', 'https://api-direct.solov.cc'))
     expect(f.routeTimers).toEqual([])
   })
 

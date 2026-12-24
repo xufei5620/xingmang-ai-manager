@@ -118,6 +118,8 @@ export interface CodexLargeSessionEvent {
 export interface CodexRolloutWatcherOptions {
   /** CODEX_HOME/sessions。 */
   sessionsDirectory: string
+  /** 换过账号才设置。首次恢复沿用原有回看窗口，不把上一个账号的记录交给后一个。 */
+  notBefore?: number
   onPayloadTooLarge(event: CodexPayloadTooLargeEvent): void
   /** 会话记录过了 codexPayloadNearingBytes：每次读到它都报，提醒不提醒、提醒几次由接的那边定。 */
   onLargeSession?(event: CodexLargeSessionEvent): void
@@ -163,7 +165,7 @@ function rolloutRelativePath(fileName: string): { relative: string; sessionId: s
 }
 
 // 只读单链接普通文件，打开时不跟符号链接（I8）：会话目录用户可写，有人放个链接也只会被跳过。
-async function readRolloutRange(filePath: string, tracked: TrackedRollout | undefined): Promise<{ size: number; start: number; aligned: boolean; buffer: Buffer } | null> {
+async function readRolloutRange(filePath: string, tracked: TrackedRollout | undefined, notBefore?: number): Promise<{ size: number; start: number; aligned: boolean; buffer: Buffer } | null> {
   const before = await fs.promises.lstat(filePath).catch(() => null)
   if (!before || !before.isFile() || before.nlink !== 1) return null
   const handle = await fs.promises.open(filePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0)).catch(() => null)
@@ -171,6 +173,7 @@ async function readRolloutRange(filePath: string, tracked: TrackedRollout | unde
   try {
     const stats = await handle.stat()
     if (!stats.isFile() || stats.nlink !== 1 || stats.ino !== before.ino || stats.dev !== before.dev) return null
+    if (notBefore !== undefined && stats.mtimeMs < notBefore) return null
     const size = stats.size
     // 接着上次读到的地方读；第一次见、被截短过、一下子写进来太多的，只读末尾那一段。
     const resume = tracked !== undefined && tracked.offset <= size
@@ -271,7 +274,8 @@ export function createCodexRolloutWatcher(options: CodexRolloutWatcherOptions) {
   async function processFile(relative: string, sessionId: string): Promise<void> {
     const filePath = path.join(options.sessionsDirectory, relative)
     const previous = tracked.get(relative)
-    const range = await readRolloutRange(filePath, previous).catch(() => null)
+    const range = await readRolloutRange(filePath, previous, options.notBefore).catch(() => null)
+    if (disposed) return
     if (!range) {
       tracked.delete(relative)
       return
@@ -293,7 +297,7 @@ export function createCodexRolloutWatcher(options: CodexRolloutWatcherOptions) {
     }
     for (const line of lines) {
       const found = parseCodexPayloadTooLarge(line)
-      if (!found) continue
+      if (!found || (options.notBefore !== undefined && found.at < options.notBefore)) continue
       try { options.onPayloadTooLarge({ sessionId, url: found.url, at: found.at, rolloutBytes: size }) } catch { /* 接的那边出错不影响接着读 */ }
     }
     if (size >= codexPayloadNearingBytes) {
@@ -552,8 +556,8 @@ export function createCodexPayloadLimitService(dependencies: CodexPayloadLimitDe
     persist()
   }
 
-  function forgetHandled(sessionId: string): void {
-    state = { ...state, handled: Object.fromEntries(Object.entries(state.handled).filter(([recorded]) => recorded !== sessionId)) }
+  function forgetHandled(sessionId: string, field: 'handled' | 'handledDirect' = 'handled'): void {
+    state = { ...state, [field]: Object.fromEntries(Object.entries(state[field]).filter(([recorded]) => recorded !== sessionId)) }
     persist()
   }
 
@@ -574,8 +578,8 @@ export function createCodexPayloadLimitService(dependencies: CodexPayloadLimitDe
   }
 
   // 等线路结果、等 Codex 的配置跟过去这几步里换了站、换了人、退出了，或者 Codex 换成了官方账号，这一次的结果不再算数：
-  // 不再让 Codex 跟、不再提示（R29-03）。开机时登录还没恢复好，谁都认不出（owner 是 null），这时只看站点：之后恢复出来的
-  // 那个人就是接着这个对话的人。线路已经换过去的不往回换：线路是整个站的，不是哪个人的。
+  // 不再让 Codex 跟、不再提示（R29-03）。旧调用方没有账号标识时只看站点。主进程有账号标识，
+  // 等恢复和线路都就绪才开始读（bootstrap/codex-payload-watch.ts）。已经切换的站点线路不往回换。
   function stillCurrent(siteId: string, owner: string | null): boolean {
     if (dependencies.activeSiteId() !== siteId || !dependencies.codexOnRelay()) return false
     return owner === null || currentOwner() === owner
@@ -605,11 +609,15 @@ export function createCodexPayloadLimitService(dependencies: CodexPayloadLimitDe
       // Codex 已经换成官方账号：这一行是换之前在星芒线路上留下的，再换线、再提示都是旧事（R29-03）。
       if (endpoint.siteId !== activeSiteId || !dependencies.codexOnRelay() || seen(event.sessionId, endpoint.endpointId)) return
       const owner = currentOwner()
-      record(endpoint.endpointId === 'direct' ? 'handledDirect' : 'handled', event.sessionId)
-      const action = await decide(endpoint.siteId, endpoint.endpointId, () => stillCurrent(activeSiteId, owner))
+      const field = endpoint.endpointId === 'direct' ? 'handledDirect' : 'handled'
+      record(field, event.sessionId)
+      const current = () => stillCurrent(activeSiteId, owner)
+      const result = await decide(endpoint.siteId, endpoint.endpointId, current)
+      // 固定线路和线路 2 的拒绝也经过一次 await，提示之前再核对这一刻的账号。
+      const action = current() ? result : 'stale'
       if (action === 'unreachable' || action === 'unfollowed') allowRetry(event.sessionId)
       // 不算数的这一次不记成处理过：换回来、换了人以后同一个对话再报，照常处理。
-      if (action === 'stale') forgetHandled(event.sessionId)
+      if (action === 'stale') forgetHandled(event.sessionId, field)
       if (action !== 'switched' && action !== 'already' && action !== 'stale') notify(action)
       log('info', 'relay.route.payload-too-large', action === 'switched'
         ? 'Codex 有个对话太大、线路1发不出去，已换到线路2'

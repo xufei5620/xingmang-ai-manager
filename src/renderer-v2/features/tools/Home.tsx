@@ -1275,7 +1275,11 @@ export function Home(props: HomeProps) {
         : tool.id === 'codexDesktop' ? tool.versionAdvice?.blockedReason ?? null : null)
     const metaTone = state.installFailure || state.updateFailure || status === 'detectionFailed' || status === 'configBroken' ? 'bad' as const
       : state.unrecognized || ['configConflict', 'configChanged', 'ccSwitch', 'codexShadowed', 'cliHooksStale', 'otherSiteKey', 'otherAccountKey'].includes(status) ? 'warn' as const : undefined
-    const meta = detail ?? line?.text ?? ''
+    // 来源警告要保留；它占了版本行时，把没换线的原因和处理办法补进同一行和悬浮提示。
+    const routeNote = state.config?.relayRouteState === 'needs-confirmation' && !job && !state.updateFailure && !state.unrecognized
+      && (status === 'configChanged' || status === 'otherAccountKey') ? state.routeLabel : null
+    const meta = routeNote ? `${detail} · ${routeNote.text}` : detail ?? line?.text ?? ''
+    const metaTitle = routeNote?.hint ? `${detail}。${routeNote.hint}` : detail ?? line?.title
     // 底下左边：切换中写在做什么；正常的是来源牌；出问题的是彩色小牌；没装的是灰字「未安装」。
     const badge = state.switchJob ? <span className="v2-tool-card-busy" role="status"><Spinner />{`${state.switchJob.label}…`}</span>
       : state.uninstallJob ? <span className="v2-tool-card-busy" role="status"><Spinner label={state.uninstallJob.label} />{`${state.uninstallJob.label}…`}</span>
@@ -1305,7 +1309,7 @@ export function Home(props: HomeProps) {
         : state.unrecognized ? primaryButton
           : fixButton ?? rechargeButton ?? primaryButton
     return <ToolCard key={tool.id} tool={tool.id} off={!tool.status.installed && !installJob && !tool.error} meta={meta} metaTone={metaTone}
-      metaTitle={detail ?? line?.title ?? undefined} link={toolLink(tool, state)} badge={badge} actions={actions}
+      metaTitle={metaTitle} link={toolLink(tool, state)} badge={badge} actions={actions}
       progress={typeof installJob?.percent === 'number' ? installJob.percent : undefined}
       menu={toolMenu(tool, state)} menuLabel={`${spacedName(name)}更多操作`} testId={`tool-row-${tool.id}`} />
   }

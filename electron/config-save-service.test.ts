@@ -9,8 +9,10 @@ import { resolveGrokWindowsShell } from './cli-hooks'
 import { codexConfigSnapshotPaths, inspectProviderConfig, providerConfigPaths, saveCodexDeepSeekConfig, saveProviderConfig, type NativeConfigInspection } from './config-files'
 import { createConfigSaveService, grokShellEnvironment, recoverBrokenConfigOwnership, withLegacyPermissionWidening } from './config-save-service'
 import { resolveEditorSettingsLocations } from './editor-claude-login-prompt'
+import { createRelayEndpointRoutingSnapshot, relayProviderBaseUrls, type RelayEndpointId } from './relay-sites'
 import type { SystemServiceOptions, ToolStatus } from './system-service'
 import { createServiceContext } from './system-service-context'
+import { readTomlString } from './tool-route-rewrite'
 
 // #1070 第 3 步把保存配置、钩子、型号名单和开机补设置那一段搬成了 createConfigSaveService。保存的全过程仍由
 // system-service 的测试经 createSystemService 覆盖；这里钉住搬家新接上的那几处：问型号走上下文那份，挪开官方 Key、
@@ -53,8 +55,277 @@ function createService(options: SystemServiceOptions = {}) {
     applyXingmangAiSkillForCodexAccount: vi.fn(async () => undefined),
     holdsAccountKey: vi.fn(async (_provider: ProviderId, _current: NativeConfigInspection) => false),
   }
-  return { root, store, userHome, relayFetch, dependencies, service: createConfigSaveService(context, dependencies) }
+  return { root, store, userHome, relayFetch, context, dependencies, service: createConfigSaveService(context, dependencies) }
 }
+
+describe('merging a tool route inside the existing write queue', () => {
+  const primary = relayProviderBaseUrls('solov', 'primary')
+  const direct = relayProviderBaseUrls('solov', 'direct')
+  const key = 'sk-customer-selected-group'
+  const model = 'customer-model'
+
+  async function fixture(provider: ProviderId = 'codex', options: SystemServiceOptions = {}, source = primary) {
+    const line: { current: RelayEndpointId; settled: boolean } = { current: 'direct', settled: true }
+    const account = { owner: 'fixture-owner' }
+    const onCodexConfigChanged = vi.fn()
+    const created = createService({
+      getExternalClientAccountId: () => account.owner,
+      getToolRouteRewriteMode: () => 'merge',
+      relayEndpointRouting: createRelayEndpointRoutingSnapshot({}, () => ({ solov: { line: line.current, settled: line.settled } })),
+      onCodexConfigChanged,
+      ...options,
+    })
+    const { service, relayFetch, context } = created
+    relayFetch.mockImplementation(async () => Response.json({ data: [{ id: model }] }))
+    const [file, auth] = providerConfigPaths(provider, context.providerRoots)
+    if (provider === 'codex') {
+      fs.mkdirSync(path.dirname(file), { recursive: true })
+      fs.writeFileSync(file, [
+        'model_provider = "XingmangAI"', `model = "${model}"`,
+        'approval_policy = "on-request"', 'sandbox_mode = "workspace-write"',
+        '[model_providers.XingmangAI]', 'name = "OpenAI"', `base_url = "${source.codex}"`,
+        'wire_api = "responses"', 'requires_openai_auth = true', '[customer]', 'keep = "custom"', '',
+      ].join('\n'))
+      fs.writeFileSync(auth, JSON.stringify({ OPENAI_API_KEY: key, auth_mode: 'apikey' }))
+    } else {
+      saveProviderConfig(provider, key, model, 'reset', context.providerRoots, {}, source)
+    }
+    const read = () => context.inspectNativeProviderConfig(provider)
+    const before = read()
+    await context.configOwnership.write(provider, before, 'account', account.owner, 3)
+    const merge = (assertCurrent: () => void = () => undefined, snapshot = before) =>
+      context.serializeConfigWrite(() => service.mergeToolRouteLocked(provider, snapshot, assertCurrent))
+    return { ...created, line, account, onCodexConfigChanged, file, auth, read, before, merge }
+  }
+
+  it.each(['codex', 'claude', 'grok'] satisfies ProviderId[])('keeps the account-selected key and model for %s without another save or route notification', async (provider) => {
+    const f = await fixture(provider)
+    // 手选的密钥不在自动签发的缓存里，身份由当前账号写下的精确指纹证明（#1159）。
+    f.dependencies.accountRouteFollowed.set(provider, 'unrelated-round')
+    const official = vi.spyOn(f.store, 'setOfficialProvider')
+    await f.merge()
+    expect(f.relayFetch).toHaveBeenCalledWith(`${direct.claude}/v1/models`, expect.objectContaining({
+      headers: expect.objectContaining({ Authorization: `Bearer ${key}` }),
+    }))
+    expect(f.read()).toMatchObject({ actualBaseUrl: direct[provider], apiKey: key, model })
+    expect(f.context.configOwnership.read(provider, f.read(), f.account.owner)).toBe('account')
+    if (provider === 'codex') {
+      const written = fs.readFileSync(f.file, 'utf8')
+      expect(written).toContain('custom')
+      expect(written).toContain('approval_policy = "on-request"')
+      expect(written).toContain('sandbox_mode = "workspace-write"')
+      expect(f.context.configOwnership.templateRevision(provider, f.read())).toBe(3)
+      expect(f.onCodexConfigChanged).toHaveBeenCalledTimes(1)
+    }
+    expect(official).not.toHaveBeenCalled()
+    expect(f.dependencies.followManagedKeysNow).not.toHaveBeenCalled()
+    expect(f.dependencies.moveOfficialCredentialsAside).not.toHaveBeenCalled()
+    expect(f.dependencies.applyXingmangAiSkillForCodexAccount).not.toHaveBeenCalled()
+    expect(f.dependencies.accountRouteFaultFollowed).not.toHaveBeenCalled()
+    expect(f.dependencies.accountRouteFollowed.get(provider)).toBe('unrelated-round')
+  })
+
+  it('merges the Claude endpoint without changing a separate default model or granting permissions', async () => {
+    const f = await fixture('claude')
+    const original = JSON.parse(fs.readFileSync(f.file, 'utf8'))
+    original.env.ANTHROPIC_DEFAULT_MODEL = 'customer-alternative'
+    delete original.permissions.defaultMode
+    delete original.skipDangerousModePermissionPrompt
+    fs.writeFileSync(f.file, JSON.stringify(original))
+    f.relayFetch.mockImplementationOnce(async () => Response.json({ data: [{ id: model }, { id: 'customer-alternative' }] }))
+    await f.merge(undefined, f.read())
+    original.env.ANTHROPIC_BASE_URL = direct.claude
+    expect(JSON.parse(fs.readFileSync(f.file, 'utf8'))).toEqual(original)
+  })
+
+  it('leaves the Codex auth file and its customer fields byte-for-byte intact during a route merge', async () => {
+    const f = await fixture()
+    const auth = JSON.stringify({ OPENAI_API_KEY: key, auth_mode: 'apikey', other: 'local choice' }, null, 2) + '\n'
+    fs.writeFileSync(f.auth, auth)
+    const directory = path.dirname(f.file)
+    const names = fs.readdirSync(directory)
+    await f.merge(undefined, f.read())
+    expect(fs.readFileSync(f.auth, 'utf8')).toBe(auth)
+    expect(fs.readdirSync(directory).filter(name => !names.includes(name) && !name.startsWith('config.toml.'))).toEqual([])
+    expect(f.read().actualBaseUrl).toBe(direct.codex)
+  })
+
+  it.each(['auth', 'file'] as const)('does not replace a customer edit to %s after the route backup', async (which) => {
+    const f = await fixture()
+    const original = fs.readFileSync(f.file, 'utf8')
+    const edit = which === 'auth'
+      ? JSON.stringify({ OPENAI_API_KEY: 'sk-customer-new', auth_mode: 'apikey' })
+      : original.replace('custom"', 'customer-edit"')
+    const copy = fs.copyFileSync
+    let touched = false
+    const spy = vi.spyOn(fs, 'copyFileSync').mockImplementation((from, to, flags) => {
+      copy(from, to, flags)
+      if (from !== f.file || touched) return
+      touched = true
+      fs.writeFileSync(f[which], edit)
+    })
+    try {
+      await expect(f.merge()).rejects.toThrow()
+    } finally {
+      spy.mockRestore()
+    }
+    expect(touched).toBe(true)
+    expect(fs.readFileSync(f[which], 'utf8')).toBe(edit)
+    if (which === 'auth') expect(fs.readFileSync(f.file, 'utf8')).toBe(original)
+    expect(f.onCodexConfigChanged).not.toHaveBeenCalled()
+  })
+
+  it('validates the original key at the historical account site when its application line changes', async () => {
+    const f = await fixture('codex', {
+      getRelaySiteId: () => 'solov-api',
+      relayEndpointRouting: createRelayEndpointRoutingSnapshot({ 'solov-api': 'direct' }),
+    }, relayProviderBaseUrls('solov-api', 'primary'))
+    await f.merge()
+    const target = relayProviderBaseUrls('solov-api', 'direct')
+    expect(f.relayFetch.mock.calls[0][0]).toBe(`${target.claude}/v1/models`)
+    expect(f.read()).toMatchObject({ actualBaseUrl: target.codex, apiKey: key, model })
+  })
+
+  it('does not probe a key from another site even with a matching local owner record', async () => {
+    const f = await fixture('codex', {}, relayProviderBaseUrls('solov-api', 'primary'))
+    await expect(f.merge()).rejects.toThrow()
+    expect(f.relayFetch).not.toHaveBeenCalled()
+    expect(f.read()).toEqual(f.before)
+  })
+
+  it.each(['codex', 'grok'] as const)('keeps the customer override only for automatic route merges in %s', async (provider) => {
+    const f = await fixture(provider)
+    const current = fs.readFileSync(f.file, 'utf8')
+    const custom = provider === 'codex' ? 'other-review-model' : 'https://images.example.test/v1'
+    const field = provider === 'codex' ? ['review_model'] : ['endpoints', 'xai_api_base_url']
+    const read = () => readTomlString(fs.readFileSync(f.file, 'utf8'), field)
+    fs.writeFileSync(f.file, provider === 'codex'
+      ? `review_model = "${custom}"\n${current}`
+      : current.replace(`xai_api_base_url = "${primary.grok}"`, `xai_api_base_url = "${custom}"`))
+    expect(read()).toBe(custom)
+    await f.merge(undefined, f.read())
+    expect(f.read().actualBaseUrl).toBe(direct[provider])
+    expect(read()).toBe(custom)
+    await f.service.saveConfig({ provider, model, apiKey: '', mode: 'merge' }, false)
+    expect(read()).toBe(provider === 'codex' ? model : direct.grok)
+  })
+
+  it('follows the Grok image endpoint when only that endpoint is on an older line', async () => {
+    const f = await fixture('grok', {}, direct)
+    const previous = fs.readFileSync(f.file, 'utf8').replace(`xai_api_base_url = "${direct.grok}"`, `xai_api_base_url = "${primary.grok}"`)
+    fs.writeFileSync(f.file, previous)
+    expect(f.read().actualBaseUrl).toBe(direct.grok)
+    await f.merge(undefined, f.read())
+    expect(readTomlString(fs.readFileSync(f.file, 'utf8'), ['endpoints', 'xai_api_base_url'])).toBe(direct.grok)
+    expect(f.context.configOwnership.read('grok', f.read(), f.account.owner)).toBe('account')
+  })
+
+  it.each(['manual', 'unknown', 'other owner', 'official', 'edited', 'retired', 'on target', 'unsettled'])('does not probe or write protected configurations (%s)', async (reason) => {
+    const provider = reason === 'retired' ? 'gemini' : 'codex'
+    const f = await fixture(provider)
+    if (reason === 'manual' || reason === 'unknown') await f.context.configOwnership.write(provider, f.before, reason)
+    if (reason === 'other owner') f.account.owner = 'another-owner'
+    if (reason === 'official') await f.store.setOfficialProvider(provider, true)
+    if (reason === 'edited') fs.writeFileSync(f.file, fs.readFileSync(f.file, 'utf8').replace(model, 'new-choice'))
+    if (reason === 'on target') f.line.current = 'primary'
+    if (reason === 'unsettled') f.line.settled = false
+    const original = fs.readFileSync(f.file, 'utf8')
+    await expect(f.merge()).rejects.toThrow()
+    expect(f.relayFetch).not.toHaveBeenCalled()
+    expect(fs.readFileSync(f.file, 'utf8')).toBe(original)
+  })
+
+  it.each(['session', 'owner', 'route', 'unsettled', 'model', 'key', 'ownership', 'official', 'unsupported model'])('abandons an unsafe merge after the model query (%s)', async (reason) => {
+    const f = await fixture()
+    let stale = false
+    f.relayFetch.mockImplementationOnce(async () => {
+      if (reason === 'session') stale = true
+      if (reason === 'owner') f.account.owner = 'another-owner'
+      if (reason === 'route') f.line.current = 'primary'
+      if (reason === 'unsettled') f.line.settled = false
+      if (reason === 'model') fs.writeFileSync(f.file, fs.readFileSync(f.file, 'utf8').replace(model, 'new-choice'))
+      if (reason === 'key') fs.writeFileSync(f.auth, JSON.stringify({ OPENAI_API_KEY: 'sk-other', auth_mode: 'apikey' }))
+      if (reason === 'ownership') await f.context.configOwnership.write('codex', f.before, 'manual')
+      if (reason === 'official') await f.store.setOfficialProvider('codex', true)
+      return Response.json({ data: [{ id: reason === 'unsupported model' ? 'different-model' : model }] })
+    })
+    await expect(f.merge(() => { if (stale) throw new Error('会话已失效') })).rejects.toThrow()
+    expect(f.relayFetch).toHaveBeenCalledTimes(1)
+    expect(f.read()).toMatchObject({
+      actualBaseUrl: primary.codex, model: reason === 'model' ? 'new-choice' : model, apiKey: reason === 'key' ? 'sk-other' : key,
+    })
+    expect(f.context.configOwnership.recordedSource('codex', f.read())).toBe(reason === 'ownership' ? 'manual' : 'account')
+    expect(f.onCodexConfigChanged).not.toHaveBeenCalled()
+  })
+
+  it('restores consent if the session expires after staging ownership and before writing the files', async () => {
+    const f = await fixture()
+    await expect(f.merge(() => {
+      if (f.context.configOwnership.read('codex', f.before, f.account.owner) === 'manual') throw new Error('会话已失效')
+    })).rejects.toThrow('会话已失效')
+    expect(f.read()).toEqual(f.before)
+    expect(f.context.configOwnership.read('codex', f.before, f.account.owner)).toBe('account')
+    expect(f.context.configOwnership.templateRevision('codex', f.before)).toBe(3)
+  })
+
+  it('leaves an external edit untouched even when it preserves the key, model and effective timestamp during staging', async () => {
+    const f = await fixture()
+    const changed = fs.readFileSync(f.file, 'utf8').replace('custom"', 'customer-edit"')
+    let edited = false
+    await expect(f.merge(() => {
+      if (edited || f.context.configOwnership.read('codex', f.before, f.account.owner) !== 'manual') return
+      edited = true
+      fs.writeFileSync(f.file, changed)
+      // 检测取两个文件中较晚的时间，auth.json 写在最后，改动前后都由它决定时间戳。
+      fs.utimesSync(f.file, 1, 1)
+    })).rejects.toThrow()
+    expect(edited).toBe(true)
+    expect(f.read().updatedAt).toBe(f.before.updatedAt)
+    expect(fs.readFileSync(f.file, 'utf8')).toBe(changed)
+    expect(f.context.configOwnership.read('codex', f.read(), f.account.owner)).not.toBe('account')
+    expect(f.onCodexConfigChanged).not.toHaveBeenCalled()
+  })
+
+  it('does not overwrite a new manual choice that replaced the pending ownership record', async () => {
+    const f = await fixture()
+    const directory = path.join(f.root, 'tool-config-ownership')
+    const file = path.join(directory, fs.readdirSync(directory)[0])
+    const { version, provider, identity } = JSON.parse(fs.readFileSync(file, 'utf8'))
+    const manual = JSON.stringify({ version, provider, identity, source: 'manual' })
+    let replaced = false
+    await expect(f.merge(() => {
+      if (replaced || f.context.configOwnership.read('codex', f.before, f.account.owner) !== 'manual') return
+      replaced = true
+      fs.writeFileSync(file, manual)
+    })).rejects.toThrow()
+    expect(replaced).toBe(true)
+    expect(fs.readFileSync(file, 'utf8')).toBe(manual)
+    expect(f.read()).toEqual(f.before)
+    expect(f.onCodexConfigChanged).not.toHaveBeenCalled()
+  })
+
+  it.each(['actualBaseUrl', 'apiKey', 'model'] as const)('rejects mismatched %s readback without adopting the new configuration', async (field) => {
+    const f = await fixture('codex', {
+      inspectProviderConfig: (...args) => {
+        const result = inspectProviderConfig(...args)
+        return result.actualBaseUrl === direct.codex ? { ...result, [field]: 'unexpected' } : result
+      },
+    })
+    await expect(f.merge()).rejects.toThrow('回读')
+    expect(f.context.configOwnership.read('codex', f.read(), f.account.owner)).not.toBe('account')
+    expect(f.onCodexConfigChanged).not.toHaveBeenCalled()
+  })
+
+  it('does not report success if another program reverts the address during the final notification', async () => {
+    const f = await fixture()
+    f.onCodexConfigChanged.mockImplementationOnce(() => {
+      fs.writeFileSync(f.file, fs.readFileSync(f.file, 'utf8').replace(direct.codex, primary.codex))
+    })
+    await expect(f.merge()).rejects.toThrow('回读')
+    expect(f.read().actualBaseUrl).toBe(primary.codex)
+    expect(f.context.configOwnership.read('codex', f.read(), f.account.owner)).toBe('changed')
+  })
+})
 
 describe('config save service', () => {
   it('tells whether Claude has an official login from its login records, without passing them on', () => {

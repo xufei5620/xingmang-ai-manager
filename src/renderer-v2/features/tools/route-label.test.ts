@@ -8,9 +8,31 @@ describe('toolRouteLabel', () => {
     expect(toolRouteLabel({ relayLine: 'other' }, 'account')).toEqual({ text: '线路：其他地址' })
   })
 
-  it('shows nothing when the main process did not recognise a xm line', () => {
+  it('shows nothing when the host did not report a line for the active site', () => {
     expect(toolRouteLabel({}, 'account')).toBeNull()
+    expect(toolRouteLabel({ relayRouteState: 'needs-confirmation' }, 'unknown')).toBeNull()
     expect(toolRouteLabel(undefined, 'manual')).toBeNull()
+  })
+
+  it.each(['unknown', 'changed'] as const)('requires a clear choice for %s when ownership could not be verified', (source) => {
+    expect(toolRouteLabel({ relayLine: 'direct', relayRouteState: 'needs-confirmation' }, source)).toEqual({
+      text: '线路2 · 需确认来源',
+      hint: '无法确认配置来源，已保留原配置。如需使用当前账号的线路，请在工具配置中选择「当前账号」。',
+    })
+  })
+
+  it('directs a matching key with unverified ownership to an explicit key choice instead of the checked account item', () => {
+    expect(toolRouteLabel({ relayLine: 'direct', relayRouteState: 'needs-confirmation' }, 'account')).toEqual({
+      text: '线路2 · 需确认来源',
+      hint: '密钥与当前账号匹配，配置来源尚未确认，已保留原配置。如需切换线路，请在工具卡片的「…」菜单中打开「配置…」，从「密钥」列表选定要用的账号密钥并保存。',
+    })
+  })
+
+  it('respects a manual source marker without suggesting an account switch', () => {
+    expect(toolRouteLabel({ relayLine: 'primary', relayRouteState: 'needs-confirmation' }, 'manual')).toEqual({
+      text: '线路1 · 手动配置',
+      hint: '此工具使用手动填写的密钥，已保留原配置，未自动切换线路。',
+    })
   })
 
   it('adds one state tag, managed elsewhere first, then restart, then manual', () => {

@@ -6751,8 +6751,8 @@ test('a tool whose account key changes this startup keeps waiting for the scan w
 // 账号 Key 同步还没问完服务端时，说不准这一轮要不要给谁换 Key，「打开」先等着；
 // 问完了、谁都不用换，检测没跑完也能打开。托盘、快捷键这时点的「打开」等那一轮写完就自己接着开，
 // 不再只说一句「请稍后再打开」（0.2.22 打磨 B4）。
-test('an applied route migration holds home and native launch after scanning, then opens by itself once configuration finishes', async () => {
-  const page = await open('allInstalled=1&cachedScan=1&restoreDirectRoute=1&mergeRoute=1')
+test('a regrouped key holds home and native launch after scanning, then opens by itself once configuration finishes', async () => {
+  const page = await open('allInstalled=1&cachedScan=1&restoreDirectRoute=1&mergeRoute=1&regrouped=claude')
   try {
     await page.getByTestId('home-cached-scan').waitFor()
     await page.waitForFunction(() => window.v2Test.calls.some((entry) => entry.method === 'syncManagedCliKeys'))
@@ -6792,7 +6792,7 @@ test('an applied route migration holds home and native launch after scanning, th
 
 // 等着的那一轮没写成：首页横幅说原因，等着的那次「打开」把同一句弹一下、不带着旧密钥打开（0.2.22 打磨 B4）。
 test('a native launch waiting on the account round stays closed and repeats the failure when the round fails', async () => {
-  const page = await open('allInstalled=1&cachedScan=1&restoreDirectRoute=1&mergeRoute=1')
+  const page = await open('allInstalled=1&cachedScan=1&restoreDirectRoute=1&mergeRoute=1&regrouped=claude')
   try {
     await page.getByTestId('home-cached-scan').waitFor()
     await page.waitForFunction(() => window.v2Test.calls.some((entry) => entry.method === 'syncManagedCliKeys'))
@@ -8135,79 +8135,77 @@ async function assertToolsOnTheirExpectedLine(page, line) {
   }
 }
 
-// 页面带 ?bootstrapPending 时每一轮同步 Key 都先扣着：开机那一轮放开让它做完。
-async function releaseStartupBootstrap(page) {
-  await page.waitForFunction(() => window.v2Test.calls.some((entry) => entry.method === 'syncManagedCliKeys'))
-  await page.evaluate(() => window.v2Test.releaseBootstrap())
-  await settleStartupBootstrap(page)
-}
-
-// 「自动」换了线路、工具跟着改配置的那一轮（yoyo 10-8：线路的事不要太多提示），页面要带 ?bootstrapPending：同步 Key
-// 扣着的时候首页不摆进度；放开以后这一轮写完、首页照结果画完，也不说「已完成…」，中间一下都没出过同步横幅。
-// 做没做完看运行日志里那一行，光看配置改没改，横幅可能还没画。
-async function changeRouteQuietly(page, line) {
-  assert.equal(await page.locator('[data-testid^="home-bootstrap-"]').count(), 0)
-  await page.evaluate((next) => {
-    window.routeRoundSyncsBefore = window.v2Test.calls.filter((entry) => entry.method === 'syncManagedCliKeys').length
-    window.followedRouteRounds = () => window.v2Test.calls.filter((entry) => entry.method === 'reportRendererError'
-      && entry.args[0]?.context === 'account-bootstrap' && String(entry.args[0]?.message).includes('跟着换了连接线路')).length
-    window.followedRouteRoundsBefore = window.followedRouteRounds()
-    window.bootstrapNoticeSeen = false
-    new MutationObserver(() => { if (document.querySelector('[data-testid^="home-bootstrap-"]')) window.bootstrapNoticeSeen = true })
-      .observe(document.body, { childList: true, subtree: true })
-    window.v2Test.setRelayRoute({ line: next, settled: true })
+// 线路定下时配置可能还没写好，主进程写完再通知一次。两次都只重读，不能触发同步密钥、整份写配置或强制盘点客户端。
+async function reportRoute(page, line, followed) {
+  const start = await page.evaluate(({ line, followed }) => {
+    const start = window.v2Test.calls.length
+    window.v2Test.setRelayRoute({ line, settled: true }, followed)
     window.v2Test.emit('onRelayRouteChanged', undefined)
-  }, line)
-  await page.waitForFunction(() => window.v2Test.calls.filter((entry) => entry.method === 'syncManagedCliKeys').length > window.routeRoundSyncsBefore)
+    return start
+  }, { line, followed })
+  await page.waitForFunction((start) => ['getSettings', 'getConfig', 'inspectAntigravity'].every((method) =>
+    window.v2Test.calls.slice(start).some((entry) => entry.method === method)), start)
   await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
-  assert.equal(await page.locator('[data-testid^="home-bootstrap-"]').count(), 0, '同步 Key 扣着的时候首页不摆进度')
-  await page.evaluate(() => window.v2Test.releaseBootstrap())
-  await page.waitForFunction(() => window.followedRouteRounds() > window.followedRouteRoundsBefore)
-  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
-  assert.equal(await page.evaluate(() => window.bootstrapNoticeSeen), false, '跟着线路改的那一轮首页一下都没出同步横幅')
+  const methods = await page.evaluate((start) => window.v2Test.calls.slice(start).map((entry) => entry.method), start)
+  assert.equal(methods.filter((method) => method === 'getConfig').length, 1)
+  for (const method of ['syncManagedCliKeys', 'configureManagedCliKeys', 'saveConfig', 'scanExternalClients', 'inspectRunningTools']) {
+    assert.equal(methods.includes(method), false, method)
+  }
   assert.equal(await page.locator('[data-testid^="home-bootstrap-"]').count(), 0)
 }
 
-test('auto leaves the tools alone until its check settles, then moves the ones Xingmang configured onto that line', async () => {
-  const page = await open('allInstalled=1&autoRelay=pending&bootstrapPending=1&mergeRoute=1')
-  try {
-    await releaseStartupBootstrap(page)
-    assert.equal(await page.evaluate(() => window.v2Test.calls.some((entry) => entry.method === 'configureManagedCliKeys')), false, '没查出线路以前不迁')
-    await assertToolsOnTheirExpectedLine(page, 'https://xm.solov.cc')
-    await changeRouteQuietly(page, 'direct')
-    await assertToolsOnTheirExpectedLine(page, 'https://xm-direct.solov.cc')
-    await clean(page)
-  } finally { await page.close() }
-})
+for (const site of ['solov', 'solov-api']) for (const rewrite of ['targeted', 'merge']) {
+  test(`home only rereads a route change for ${site} in ${rewrite} mode while tools are open`, async () => {
+    const history = site === 'solov-api'
+    const page = await open('allInstalled=1&runningTools=1&autoRelay=pending' + (history ? '&apiPackage=1&sub2api=1' : '') + (rewrite === 'merge' ? '&mergeRoute=1' : ''))
+    try {
+      await settleStartupBootstrap(page)
+      const name = history ? 'api' : 'xm'
+      await assertToolsOnTheirExpectedLine(page, `https://${name}.solov.cc`)
+      await page.evaluate(() => {
+        window.bootstrapNoticeSeen = false
+        new MutationObserver(() => { if (document.querySelector('[data-testid^="home-bootstrap-"]')) window.bootstrapNoticeSeen = true })
+          .observe(document.body, { childList: true, subtree: true })
+      })
+      await reportRoute(page, 'direct', false)
+      const pending = await page.evaluate(async () => (await window.xingmang.getConfig()).providers.claude)
+      assert.equal(new URL(pending.actualBaseUrl).origin, `https://${name}.solov.cc`)
+      assert.equal(new URL(pending.baseUrl).origin, `https://${name}-direct.solov.cc`)
+      await reportRoute(page, 'direct', true)
+      await assertToolsOnTheirExpectedLine(page, `https://${name}-direct.solov.cc`)
+      if (!history) await expect(page.getByTestId('tool-row-claude')).toContainText('线路2')
+      await reportRoute(page, 'primary', true)
+      await assertToolsOnTheirExpectedLine(page, `https://${name}.solov.cc`)
+      if (!history) await expect(page.getByTestId('tool-row-claude')).toContainText('线路1')
+      assert.equal(await page.evaluate(() => window.bootstrapNoticeSeen), false)
+      assert.equal(await page.evaluate(() => window.v2Test.calls.some((entry) => entry.method === 'configureManagedCliKeys')), false)
+      await clean(page)
+    } finally { await page.close() }
+  })
+}
 
-// #941：「自动」换了线路，开着的工具也照样跟着改好配置，下次打开就走新线路。yoyo 10-8：线路的事不要太多提示，
-// 所以不问开没开，首页不摆进度、不说「已完成…」，也没有「要关掉重开」那句。
-test('when auto changes the line while tools are open, they quietly follow it', async () => {
-  const page = await open('autoRelay=direct&runningTools=1&bootstrapPending=1&mergeRoute=1')
-  try {
-    await releaseStartupBootstrap(page)
-    await changeRouteQuietly(page, 'primary')
-    const providers = await page.evaluate(async () => (await window.xingmang.getConfig()).providers)
-    for (const provider of ['claude', 'codex']) assert.equal(new URL(providers[provider].actualBaseUrl).origin, 'https://xm.solov.cc', provider)
-    assert.equal(await page.evaluate(() => window.v2Test.calls.some((entry) => entry.method === 'inspectRunningTools')), false, '不再问开没开')
-    assert.equal(await page.getByText('连接线路').count(), 0)
-    await clean(page)
-  } finally { await page.close() }
-})
-
-// xm 三线路 C9：星芒账号换线路由主进程定点改地址，界面收到那一声只重读设置和配置，不再同步 Key、整份写入。
-test('when auto changes the xm line the main process moves the tools and home only rereads them', async () => {
-  const page = await open('allInstalled=1&autoRelay=direct')
+test('a slow route read cannot replace the finished host update and desktop clients refresh on their own event', async () => {
+  const page = await open('allInstalled=1&autoRelay=direct&externalInstalled=1&externalReady=workbuddy')
   try {
     await settleStartupBootstrap(page)
-    const configReads = await page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'getConfig').length)
-    await page.evaluate(() => {
-      window.v2Test.setRelayRoute({ line: 'primary', settled: true })
-      window.v2Test.emit('onRelayRouteChanged', undefined)
+    const tool = page.getByTestId('tool-row-claude')
+    const client = page.getByTestId('tool-row-workbuddy')
+    await expect(tool).toContainText('线路2')
+    await expect(client).toContainText('fixture-model')
+    await page.evaluate(() => window.v2Test.holdNextConfigRead())
+    await reportRoute(page, 'primary', false)
+    await reportRoute(page, 'primary', true)
+    await expect(tool).toContainText('线路1')
+    const start = await page.evaluate(() => {
+      const start = window.v2Test.calls.length
+      window.v2Test.releaseConfigRead()
+      window.v2Test.setExternalStatus('workbuddy', { model: 'host-updated-model' })
+      window.v2Test.emit('onExternalClientsChanged', undefined)
+      return start
     })
-    await page.waitForFunction((before) => window.v2Test.calls.filter((entry) => entry.method === 'getConfig').length > before + 1, configReads)
-    assert.equal(await page.evaluate(() => window.v2Test.calls.some((entry) => entry.method === 'configureManagedCliKeys')), false, '界面不再整份写入')
-    assert.equal(await page.locator('[data-testid^="home-bootstrap-"]').count(), 0)
+    await expect(client).toContainText('host-updated-model')
+    await expect(tool).toContainText('线路1')
+    assert.deepEqual(await page.evaluate((start) => window.v2Test.calls.slice(start).filter((entry) => entry.method === 'scanExternalClients').map((entry) => entry.args), start), [[false]])
     await clean(page)
   } finally { await page.close() }
 })

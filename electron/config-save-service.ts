@@ -9,7 +9,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { offeredModelUpgradeKey, type SeededToolDefault } from './app-settings'
-import { activeProviderIds, type ProviderId, providerIds } from './catalog'
+import { activeProviderIds, isActiveProviderId, type ProviderId, providerIds } from './catalog'
 import { type CcSwitchLeftover, inspectCcSwitchInstalled, resolveCcSwitchLeftover } from './cc-switch-leftover'
 import { buildClaudeStatusLineCommand } from './claude-status-line'
 import { providerConfigRoot } from './codex-home'
@@ -69,6 +69,7 @@ import {
   type NativeConfigSummary,
   planProviderModelReplace,
   planProviderPickerRefresh,
+  planProviderRouteFollow,
   providerConfigPaths,
   relayTemplateDefaultsPending,
   relayTemplateRevision,
@@ -90,8 +91,10 @@ import type { MacosCodexAppInspection } from './macos-codex-app'
 import { isReplacedManagedKey, type StoredManagedCliKey } from './managed-cli-key-store'
 import {
   type RelayEndpointId,
+  type RelaySite,
   relayProviderBaseUrlEquals,
   relaySiteEndpointIdForBaseUrl,
+  relaySiteExactEndpointIdForBaseUrl,
   relaySiteForProviderBaseUrl,
   relaySiteProviderBaseUrlVariants,
 } from './relay-sites'
@@ -112,11 +115,23 @@ import type { ToolConfigOwnership, ToolTemplateFillResult } from './tool-config-
 import type { CliInstallation } from './tool-installation'
 import { createToolModelChecker, type ToolModelCheckTarget } from './tool-model-check'
 import type { ToolRouteFollowRecord, ToolRouteFollowState } from './tool-route-follow-state'
+import { beginToolRouteRecovery } from './tool-route-recovery'
 import type { WindowsCliExecutionMode } from './windows-elevation'
 import { withAppendedWindowsPath } from './windows-live-path'
 import { isUntouchedStarterWorkspace } from './starter-workspace'
 import { resolveRememberedWorkspace } from './workspace-guard'
 import { applyStandingInstructions, type StandingInstructionsSaveResult } from './standing-instructions'
+
+type AccountSave = { source: 'account'; automatic: boolean }
+
+/** 换线只沿用原来的密钥和型号，不能顺手切换来源、修坏文件或接管冲突的配置。 */
+function permitsToolRouteMerge(current: NativeConfigInspection): boolean {
+  return current.exists && current.matchesRelay && current.hasApiKey
+    && current.apiKey.length > 0 && current.apiKey.trim() === current.apiKey
+    && current.model.length > 0 && current.model.trim() === current.model
+    && !current.configBroken && !current.configurationConflict && !current.codexAuthBroken
+    && !current.codexDeepSeek && !current.codexProviderShadowed && current.codexAuthMode !== 'chatgpt'
+}
 
 /**
  * 老版本写下的 Codex 配置把当前账号的服务放在 openai 这类内置名下，Codex 不认那张表，
@@ -1239,11 +1254,51 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
     return owner && holdsAccountKey && await holdsAccountKey(provider, before) ? 'cached' : null
   }
 
-  async function saveConfig(
+  function saveConfig(
     payload: ConfigSavePayload,
     previewOnboarding: boolean,
     assertBeforeWrite?: () => void,
-    ownership?: { source: 'account'; automatic: boolean },
+    ownership?: AccountSave,
+  ) {
+    return writeConfig(payload, previewOnboarding, assertBeforeWrite, ownership)
+  }
+
+  /**
+   * 只给线路跟随用：调用方已持有 serializeConfigWrite 的锁、备份过整套配置，不能再排一次队。
+   * 客户手选的分组不一定在托管密钥缓存里（#1159），只认当前账号写下且指纹仍相符的这一把。
+   * 空密钥让保存流程沿用它，在目标线路验证原型号，不签新密钥、不换分组。
+   */
+  async function mergeToolRouteLocked(provider: ProviderId, before: NativeConfigInspection, assertCurrent: () => void): Promise<void> {
+    const site = activeRelaySite()
+    const target = site.providerBaseUrls[provider]
+    const line = relaySiteExactEndpointIdForBaseUrl(site.id, provider, target)
+    // Grok 的对话已在目标线路上时，出图地址可能还停在本站另一条线路。
+    const onTarget = relayProviderBaseUrlEquals(before.actualBaseUrl, target)
+    if (!isActiveProviderId(provider) || !permitsToolRouteMerge(before)
+      || relaySiteEndpointIdForBaseUrl(site.id, provider, before.actualBaseUrl) === null
+      || line === 'other' || (onTarget && (provider !== 'grok' || planProviderRouteFollow(provider, site.id, target, providerRoots).status !== 'rewrite'))) {
+      throw new Error('工具配置无需换线路或无法确认原线路')
+    }
+    const check = () => {
+      assertCurrent()
+      const current = activeRelaySite()
+      // 自动选择还没定下来时，resolve 也有一个地址，不能拿它当作迁移目标。
+      if (current.id !== site.id || current.providerBaseUrls[provider] !== target || relayRouting.selection(site.id) !== line) {
+        throw new Error('连接线路尚未确定或已经变化，请重新检测')
+      }
+      if (store.read().officialProviders?.includes(provider) || toolRouteFollow.read().providers[provider]?.managedElsewhere) {
+        throw new Error('工具配置已改由其他来源管理，已保留原配置')
+      }
+    }
+    await writeConfig({ provider, apiKey: '', model: before.model, mode: 'merge' }, false, check, { source: 'account', automatic: true }, { before, site })
+  }
+
+  async function writeConfig(
+    payload: ConfigSavePayload,
+    previewOnboarding: boolean,
+    assertBeforeWrite?: () => void,
+    ownership?: AccountSave,
+    lockedRoute?: { before: NativeConfigInspection; site: RelaySite },
   ) {
     const owner = serviceOptions.getExternalClientAccountId?.() ?? null
     const assertOwner = () => {
@@ -1251,11 +1306,14 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
       if ((serviceOptions.getExternalClientAccountId?.() ?? null) !== owner) throw new Error('账号已变化，请重新配置')
     }
     let managedKeyReplaced = false
-    const saved = await serializeConfigWrite(async () => {
+    const write = async () => {
       assertOwner()
       if (ownership?.source === 'account' && !owner) throw new Error('请先登录账号再配置账号密钥')
       const before = inspectNativeProviderConfig(payload.provider)
       const previousOwnership = configOwnership.read(payload.provider, before, owner)
+      if (lockedRoute && (previousOwnership !== 'account' || !sameNativeConfigSnapshot(lockedRoute.before, before) || !permitsToolRouteMerge(before))) {
+        throw new Error('工具配置或来源在备份期间发生变化，已保留原配置')
+      }
       // `changed`（我们写过、之后被改动）同样不在放行之列：自动写入永远不覆盖
       // 用户或工具自己改出来的配置，首页只会提示，改不改由用户点。
       const shadowRepair = ownership?.automatic === true && permitsShadowedCodexRepair(payload.provider, before, previousOwnership, payload.apiKey)
@@ -1266,18 +1324,17 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
         throw new Error('工具已选择官方账号，已保留原配置')
       }
       const model = payload.model.trim()
-      const activeSite = providerRelaySite(payload.provider, before)
+      const activeSite = lockedRoute?.site ?? providerRelaySite(payload.provider, before)
       const previousRoute = relaySiteForProviderBaseUrl(activeSite.id, payload.provider, before.actualBaseUrl)
-      // 线路换了、自动写入跟着换过去的那一笔（历史账号，和 R6 切回整份写入时的星芒账号）。工具开着也照样改
-      // （#941）：开着的进程要重开才用上新地址；不改的话它会一直停在原来那条线路上。星芒账号平时不走这里，
-      // 由 followToolRoutes 定点只改地址，重开提示也在那边（xm 三线路 C9、C10）。
-      const followedRoute = ownership?.automatic === true && previousRoute !== null
+      // 旧的界面自动写入在这里记下换线，工具开着也照样改（#941）。主进程整轮换线的提示由 followToolRoutes 统一处理。
+      const followedRoute = !lockedRoute && ownership?.automatic === true && previousRoute !== null
         && previousRoute.providerBaseUrls[payload.provider] !== activeSite.providerBaseUrls[payload.provider]
         ? relayRouting.selection(activeSite.id)
         : undefined
       const assertUnchanged = () => {
         assertOwner()
-        if (!sameNativeConfigSnapshot(before, inspectNativeProviderConfig(payload.provider))) {
+        const current = inspectNativeProviderConfig(payload.provider)
+        if (!sameNativeConfigSnapshot(before, current) || (lockedRoute && !permitsToolRouteMerge(current))) {
           throw new Error('工具配置在模型检测期间发生变化，已保留现有配置，请重新检测')
         }
         if (activeRelaySite().id !== activeSite.id) throw new Error('账号已变化，请重新配置')
@@ -1297,33 +1354,47 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
       }
       const apiKey = payload.apiKey.trim() || configured?.apiKey || ''
       if (!apiKey) throw new Error('请先填写密钥')
-      const availableModels = await fetchAvailableModels(apiKey, { site: activeSite })
+      const availableModels = await fetchAvailableModels(apiKey, { site: activeSite, bypassCache: !!lockedRoute })
       if (!availableModels.includes(model)) throw new Error(`当前密钥不支持模型 ${model}，请重新检测并选择可用模型`)
       // 在 assertUnchanged 之前解析：找 node 要读 PATH，不该夹在「校验没变」和写入之间。
-      const statusLineCommand = await resolveClaudeStatusLineCommand(payload.provider)
-      const cliHook = await resolveCliHookInvocation()
+      const statusLineCommand = lockedRoute ? undefined : await resolveClaudeStatusLineCommand(payload.provider)
+      const cliHook = lockedRoute ? undefined : await resolveCliHookInvocation()
       if (previewOnboarding && payload.provider === 'codex') return { backups: [], files: [] }
       // 同上：要问一遍 Codex 命令行是哪一版，也放在「校验没变」之前。
-      const codexModelCatalog = payload.provider === 'codex' ? await resolveCodexModelCatalog(availableModels, model) : undefined
+      const codexModelCatalog = !lockedRoute && payload.provider === 'codex' ? await resolveCodexModelCatalog(availableModels, model) : undefined
       assertUnchanged()
+      if (lockedRoute && configOwnership.read(payload.provider, before, owner) !== 'account') {
+        throw new Error('工具配置的来源在模型检测期间发生变化，已保留原配置')
+      }
       // Invalidate previous consent before a write, including same-key manual
       // saves. A crash or persistence failure then leaves a protected source.
       // 读不了的配置按记录认出来的，来源照记录放回：不然重置完首页又说「来源未确认」。
       const keptOwnership = recovered === 'account' || recovered === 'manual' ? recovered : previousOwnership
       const source = ownership?.source ?? (payload.apiKey.trim() ? 'manual'
         : keptOwnership === 'account' || keptOwnership === 'manual' ? keptOwnership : 'unknown')
-      const restoreOwnership = configOwnership.remember(payload.provider, before)
-      // 下一行把记录改成「手动、没有版本号」，模板版本要在那之前读。
-      const seeded = withLegacyPermissionWidening(payload.provider, seededFor(payload.provider), configOwnership.templateRevision(payload.provider, before))
-      await configOwnership.write(payload.provider, before, 'manual', owner)
+      // 暂记为手动之前先取出模板版本。
+      const revision = configOwnership.templateRevision(payload.provider, before)
+      // 换线不能趁机扩大 Codex 权限。老模板的迁移留给原来的补设置流程，版本号也留给它。
+      const defaults = seededFor(payload.provider)
+      const seeded = lockedRoute ? { routeMergeSiteId: activeSite.id } : withLegacyPermissionWidening(payload.provider, defaults, revision)
+      // 换线中断后只有这次暂记的来源和原件都能核对时才恢复，不能把客户后来选的「手动」改回去。
+      const pending = lockedRoute ? await beginToolRouteRecovery({
+        configOwnership, provider: payload.provider, providerRoots, owner, before,
+        target: activeSite.providerBaseUrls[payload.provider], assertCurrent: assertUnchanged,
+      }) : null
+      const restoreOwnership = pending ? () => pending.restore() : configOwnership.remember(payload.provider, before)
+      if (!pending) await configOwnership.write(payload.provider, before, 'manual', owner)
       let result: ReturnType<typeof saveProviderConfig>
       try {
-        assertUnchanged()
+        if (pending) pending.assertPending()
+        else assertUnchanged()
         // 官方 Key 先挪、配置后写：挪不开就一个字都不写，写配置失败再把 Key 放回，
         // 不会留下「配置已是当前账号、官方 Key 还在抢道」的半切换状态（#477）。
-        const movedConsoleKey = payload.provider === 'claude' && moveOfficialCredentialsAside()
+        const movedConsoleKey = !lockedRoute && payload.provider === 'claude' && moveOfficialCredentialsAside()
         try {
-          result = saveProviderConfig(payload.provider, apiKey, payload.model, payload.mode, providerRoots, {}, activeSite.providerBaseUrls, statusLineCommand, availableModels, cliHook, codexModelCatalog, seeded)
+          // 备份和正式替换之间也可能有客户写入。仅一个设置文件参加换线，重试时仍可逐份核对原始摘要及来源。
+          const hooks = pending ? { beforeReplace: () => pending.assertPending() } : {}
+          result = saveProviderConfig(payload.provider, apiKey, payload.model, payload.mode, providerRoots, hooks, activeSite.providerBaseUrls, statusLineCommand, availableModels, cliHook, codexModelCatalog, seeded)
         } catch (error) {
           if (movedConsoleKey) throw withCredentialUndo(error, restoreOfficialCredentialsNow, '原登录留下的官方密钥已暂时移开，切回官方账号时将放回')
           throw error
@@ -1345,9 +1416,33 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
         }
         throw error
       }
-      // 整份模板刚按当前版本写过一遍，记下版本号，开机补缺省项那条路就不会再来一次。
-      await configOwnership.write(payload.provider, inspectNativeProviderConfig(payload.provider), source, owner, relayTemplateRevision)
-      if (!previewOnboarding) await noteSeededToolDefaults(payload.provider)
+      const after = inspectNativeProviderConfig(payload.provider)
+      if (pending) {
+        assertOwner()
+        const target = activeSite.providerBaseUrls[payload.provider]
+        if (!permitsToolRouteMerge(after) || after.apiKey !== before.apiKey || after.model !== before.model
+          || !relayProviderBaseUrlEquals(after.actualBaseUrl, target)
+          || (payload.provider === 'grok' && planProviderRouteFollow('grok', activeSite.id, target, providerRoots).status !== 'on-target')) {
+          throw new Error('工具配置换线路后回读不一致，请重新检测')
+        }
+        await pending.commit(after, revision ?? undefined, assertOwner)
+      } else {
+        await configOwnership.write(payload.provider, after, source, owner, relayTemplateRevision)
+      }
+      if (!previewOnboarding && !lockedRoute) await noteSeededToolDefaults(payload.provider)
+      // 这一轮没切换来源。跟随记录、日志和重开提示由持锁的调用方统一处理，不占用旧的界面回调。
+      if (lockedRoute) {
+        assertOwner()
+        await notifyRemoteCodexConfigChanged(payload.provider)
+        assertOwner()
+        // 写来源和通知遥控时都让出过执行权，别的配置管理器可能已经把线路换了回去。
+        const latest = inspectNativeProviderConfig(payload.provider)
+        if (!sameNativeConfigSnapshot(after, latest) || !permitsToolRouteMerge(latest)
+          || configOwnership.read(payload.provider, latest, owner) !== 'account') {
+          throw new Error('工具配置换线路后回读不一致，请重新检测')
+        }
+        return result
+      }
       if (payload.provider === 'claude' && !previewOnboarding) await disableEditorClaudeLoginPrompt()
       if (shadowRepair) runtimeLog?.log('info', 'config', 'codex-provider.auto-repaired', '开机时把 Codex 认不出的连接设置改好了，原来的设置已备份', { provider: payload.provider })
       // 客服从日志看得出工具配置是什么时候、从哪条线路换到哪条的：只记线路 id，不记地址。
@@ -1374,7 +1469,8 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
       await notifyRemoteCodexConfigChanged(payload.provider)
       managedKeyReplaced = ownership?.source === 'account' && apiKey !== before.apiKey
       return result
-    })
+    }
+    const saved = lockedRoute ? await write() : await serializeConfigWrite(write)
     // #1113：星芒刚替这个工具换了 Key（撤销后换新、失效重签、换组，换账号时同步到工具也算，已知37），借它那把的
     // 外部客户端马上看一眼要不要跟着换，不等下次检测。不等它：换 Key 那一步出岔子只进日志，不算这次保存失败。
     if (managedKeyReplaced) {
@@ -1597,7 +1693,7 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
           if (pending) backup?.(provider)
           const result = pending ? fillRelayTemplateDefaults(provider, providerRoots, site.providerBaseUrls, {}, process.platform, seeded) : null
           // 补的都是指纹之外的键，来源记录照旧是当前账号，只把版本号往前挪。
-          await configOwnership.write(provider, inspectNativeProviderConfig(provider), 'account', owner, relayTemplateRevision)
+          await configOwnership.updateTemplateRevision(provider, inspectNativeProviderConfig(provider), owner, relayTemplateRevision)
           await noteSeededToolDefaults(provider)
           // 第 5 版：编辑器设置不在工具配置目录里，不算进上面的「补齐」，每份配置跟着版本号只做这一次。
           if (provider === 'claude') await disableEditorClaudeLoginPrompt()
@@ -1873,5 +1969,5 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
     })
   }
 
-  return { refreshGrokHooksForShellChange, addMissingGrokHooks, takeBackUnreadableCodexModelCatalog, forgetCodexModelCatalogReaders, rememberedWorkspaceFor, repairGrokHooksBeforeLaunch, buildConfigSummary, inspectCodexReadiness, revealApiKey, saveConfig, checkCodexDeepSeekKey, saveCodexDeepSeek, repairCliHooks, setClaudeWriteBoundary, setClaudeCommitAttribution, saveStandingInstructions, autoRepairStaleCliHooks, restoreCliHooksRemovedByUninstall, toolModelChecker, guardCodexModelCatalogAtStartup, reclaimRetiredToolIntegrations, fillToolTemplateDefaultsThenSyncPickers, stopTemplateFillWaits }
+  return { refreshGrokHooksForShellChange, addMissingGrokHooks, takeBackUnreadableCodexModelCatalog, forgetCodexModelCatalogReaders, rememberedWorkspaceFor, repairGrokHooksBeforeLaunch, buildConfigSummary, inspectCodexReadiness, revealApiKey, saveConfig, mergeToolRouteLocked, checkCodexDeepSeekKey, saveCodexDeepSeek, repairCliHooks, setClaudeWriteBoundary, setClaudeCommitAttribution, saveStandingInstructions, autoRepairStaleCliHooks, restoreCliHooksRemovedByUninstall, toolModelChecker, guardCodexModelCatalogAtStartup, reclaimRetiredToolIntegrations, fillToolTemplateDefaultsThenSyncPickers, stopTemplateFillWaits }
 }

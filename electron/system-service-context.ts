@@ -174,7 +174,7 @@ export function createServiceContext(store: AppSettingsStore, serviceOptions: Sy
   }
   function providerRelaySite(provider: ProviderId, current: NativeConfigInspection, removal = false): RelaySite {
     const selected = activeRelaySite()
-    // 星芒账号接了工具线路以后一直是定下来的，「还没定、认得出的旧地址原样留着」只剩历史账号会走（xm 三线路 5.1.0）。
+    // 任一站点还在自动选线时，保留工具已经在用的同站地址。
     if (!removal && relayRouting.selection(selected.id) !== undefined) return selected
     return relaySiteForProviderBaseUrl(selected.id, provider, current.actualBaseUrl) ?? selected
   }

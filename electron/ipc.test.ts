@@ -504,7 +504,7 @@ describe('registerIpcHandlers', () => {
     const { dispose } = register(service)
     expect(bindToolRouteAccount).toHaveBeenCalledOnce()
     expect(bindToolRouteAccount.mock.calls[0][0]).toEqual({
-      backup: expect.any(Function), ownedKeyIds: expect.any(Function), accountKeyMatches: expect.any(Function),
+      backup: expect.any(Function), skillAccount: expect.any(Function), accountKeyMatches: expect.any(Function),
     })
 
     dispose()
@@ -513,7 +513,7 @@ describe('registerIpcHandlers', () => {
     expect(bindToolRouteAccount).toHaveBeenLastCalledWith(null)
   })
 
-  // 没有来源记录的老配置换线路时靠它认人（tool-route-follow-service.ts 的 permitsUnrecordedRouteFollow）：只认当前账号
+  // 只读匹配不能用来认领未记录的配置。只认当前账号
   // 缓存里签给这个工具的那把，签给别的工具的、读不出缓存、没登录都不认。
   it('recognizes only the key the signed-in account issued for that very tool', async () => {
     const service = serviceStub()
@@ -4531,7 +4531,8 @@ describe('registerIpcHandlers', () => {
   describe('current-account configuration lookup', () => {
     const cached = [{ provider: 'codex' as const, id: 38, group: managedCliKeyProfiles.codex.group,
       name: 'cached-codex', key: 'sk-current-cache-only-secret' }]
-    function setup(signedIn = true) {
+    const markers = [{ siteId: 'solov', provider: 'codex' }] as const
+    function setup(signedIn = true, options: { withoutCache?: boolean; preview?: boolean } = {}) {
       const account = Object.assign(accountServiceStub(), { getActiveSiteId: vi.fn<() => 'solov' | 'solov-api'>(() => 'solov') })
       const session = { authenticated: signedIn, account: signedIn ? {
         userId: 36, username: 'fixture-user', group: null, role: 1, quota: 0, usedQuota: 0,
@@ -4539,10 +4540,88 @@ describe('registerIpcHandlers', () => {
       vi.mocked(account.getSessionState).mockReturnValue(session)
       const cache = { read: vi.fn(async () => cached), save: vi.fn(), remove: vi.fn() }
       const service = serviceStub()
-      const { runtimeLog } = register(service, undefined, undefined, account, undefined, cache)
-      const invoke = () => electronMocks.handlers.get('config:get')!(trustedEvent())
-      return { account, session, cache, service, runtimeLog, invoke }
+      const migrate = vi.fn<NonNullable<SystemService['migrateLegacyManualSourceMarkers']>>(async () => undefined)
+      service.migrateLegacyManualSourceMarkers = migrate
+      const { runtimeLog } = register(service, undefined, undefined, account, undefined, options.withoutCache ? undefined : cache,
+        {}, { previewOnboarding: options.preview === true })
+      const invoke = (...args: [] | [unknown]) => electronMocks.handlers.get('config:get')!(trustedEvent(), ...args)
+      return { account, session, cache, service, runtimeLog, invoke, migrate }
     }
+
+    it('stops before repairing hooks if the account changes during a cache read', async () => {
+      const f = setup()
+      const repair = vi.fn(async () => [])
+      f.service.autoRepairStaleCliHooks = repair
+      f.cache.read.mockImplementationOnce(async () => {
+        f.account.getActiveSiteId.mockReturnValue('solov-api')
+        return cached
+      })
+      await expect(f.invoke()).rejects.toThrow('账号会话已变更')
+      expect(repair).not.toHaveBeenCalled()
+      expect(f.service.getConfig).not.toHaveBeenCalled()
+    })
+
+    it('finishes legacy manual-source migration before looking up cached keys or returning config', async () => {
+      const f = setup()
+      await f.invoke(markers)
+      expect(f.migrate).toHaveBeenCalledExactlyOnceWith(markers)
+      expect(f.migrate).toHaveBeenCalledBefore(f.cache.read)
+      expect(f.cache.read).toHaveBeenCalledBefore(vi.mocked(f.service.getConfig))
+      expect(f.service.revealApiKey).not.toHaveBeenCalled()
+      expect(f.account.provisionCliKey).not.toHaveBeenCalled()
+      expect(f.cache.save).not.toHaveBeenCalled()
+    })
+
+    it('can import manual-source evidence without a managed key cache', async () => {
+      const f = setup(true, { withoutCache: true })
+      await f.invoke(markers)
+      expect(f.migrate).toHaveBeenCalledExactlyOnceWith(markers)
+      expect(f.migrate).toHaveBeenCalledBefore(vi.mocked(f.service.getConfig))
+      expect(f.service.getConfig).toHaveBeenCalledExactlyOnceWith(false)
+      expect(f.account.provisionCliKey).not.toHaveBeenCalled()
+    })
+
+    it('keeps the original config readable on a migration failure without leaking local details', async () => {
+      const f = setup()
+      f.migrate.mockRejectedValueOnce(new Error('private-migration-details'))
+      await expect(f.invoke(markers)).resolves.toMatchObject({ providers: {} })
+      expect(f.service.getConfig).toHaveBeenCalledExactlyOnceWith(false, cached)
+      expect(f.account.provisionCliKey).not.toHaveBeenCalled()
+      expect(JSON.stringify(f.runtimeLog.log.mock.calls)).not.toContain('private-migration-details')
+    })
+
+    it('rejects malformed manual-source evidence before any migration or key lookup', () => {
+      const f = setup()
+      for (const input of [null, { manual: true }, [{ ...markers[0], source: 'account' }], [{ ...markers[0], provider: 'gemini' }]]) {
+        expect(() => f.invoke(input)).toThrow('来源标记')
+      }
+      expect(f.migrate).not.toHaveBeenCalled()
+      expect(f.cache.read).not.toHaveBeenCalled()
+      expect(f.service.getConfig).not.toHaveBeenCalled()
+    })
+
+    it('ignores missing and empty marker lists on ordinary config reads', async () => {
+      const f = setup()
+      await f.invoke()
+      await f.invoke([])
+      expect(f.migrate).not.toHaveBeenCalled()
+    })
+
+    it.each(['preview', 'signed-out'] as const)('never migrates manual markers for a %s request', async (mode) => {
+      const f = setup(mode !== 'signed-out', { preview: mode === 'preview' })
+      await f.invoke(markers)
+      expect(f.migrate).not.toHaveBeenCalled()
+      expect(f.cache.read).not.toHaveBeenCalled()
+      expect(f.service.getConfig).toHaveBeenCalledExactlyOnceWith(mode === 'preview')
+    })
+
+    it('abandons the display read before the cache lookup when the session changes during migration', async () => {
+      const f = setup()
+      f.migrate.mockImplementation(async () => { vi.mocked(f.account.getSessionRevision!).mockReturnValue(2) })
+      await expect(f.invoke(markers)).rejects.toThrow('账号会话已变更')
+      expect(f.cache.read).not.toHaveBeenCalled()
+      expect(f.service.getConfig).not.toHaveBeenCalled()
+    })
 
     it('reads the current account cache once and keeps raw keys inside the main process', async () => {
       const f = setup()
@@ -4784,6 +4863,18 @@ describe('registerIpcHandlers', () => {
       await expect(pending).resolves.toMatchObject({ ownershipPending: true })
       // 没有账号可比：不带缓存 Key 读，来源判定只可能落到 unknown，不会是「被改过」。
       expect(f.service.getConfig).toHaveBeenCalledWith(false)
+    })
+
+    it('keeps manual markers pending while account restoration is unresolved', async () => {
+      const f = startupFixture()
+      const migrate = vi.fn(async () => undefined)
+      f.service.migrateLegacyManualSourceMarkers = migrate
+      vi.mocked(f.accountService.getSessionState).mockReturnValue({ authenticated: true, account: { userId: 42 } } as never)
+      const pending = electronMocks.handlers.get('config:get')!(trustedEvent(), [{ siteId: 'solov-api', provider: 'codex' }])
+      f.releaseSplash()
+      await expect(pending).resolves.toMatchObject({ ownershipPending: true })
+      expect(migrate).not.toHaveBeenCalled()
+      expect(f.service.getConfig).toHaveBeenCalledExactlyOnceWith(false)
     })
 
     it('keeps waiting for the restore when it settles before the budget, with no pending mark', async () => {
