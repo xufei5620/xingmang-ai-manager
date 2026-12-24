@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { ArrowDown, ArrowUp, ArrowUpRight, Brush, ChevronDown, Clapperboard, Download, Film, FolderOpen, ImagePlus, Images, Lightbulb, Music, Play, Plus, RefreshCw, Sparkles, Square, Trash2, Wand2, X } from 'lucide-react'
 import { videoStudioPlanLimits } from '../../../../electron/video-studio-plan'
 import { BrandIcon, Button, Card, ChoiceMenu, Confirm, Dialog, Empty, Input, Menu, Notice, Pill, Progress, Select, Switch, Textarea } from '../../ui'
-import { dollars } from '../../business-common'
+import { useBillingEstimate, type BillingEstimateBridge } from '../app/use-billing-estimate'
 import { useSharedBalanceSelector } from '../app/balance-context'
 import { chatModelMenuSections } from '../chat/model-menu'
 import { chatModelDisplayName } from '../chat/model-names'
@@ -46,7 +46,7 @@ import './video-studio.css'
 export type VideoStudioAccess = 'ready' | 'guest' | 'unsupported' | 'suspended'
 
 export interface VideoStudioPageProps {
-  bridge: VideoStudioBridge & VideoStudioPriceBridge
+  bridge: VideoStudioBridge & VideoStudioPriceBridge & BillingEstimateBridge
   accountScope: string
   site: ChatSite
   access: VideoStudioAccess
@@ -120,15 +120,17 @@ function VideoStudioWorkspace({ bridge, accountScope, site, active, visible, onO
   onBusyChangeRef.current = onBusyChange
   useEffect(() => { onBusyChangeRef.current?.(studio.busy) }, [studio.busy])
   useEffect(() => () => onBusyChangeRef.current?.(false), [])
-  // 确认框「每段单独计费」后面报一句当前余额（yoyo 2026-10-29 批的字「余额改」，#1406 P2-1）。读不到就不写这句，
-  // 同充值页卡头。
+  // 只有预计扣 API 时才报当前账号的余额。读取失败时不复用上次的金额。
   // 只挑余额本身：转圈、更新时间这些每次刷新都变，订阅整份会让这一页去过以后藏着也跟着重画（R8）。
-  const balance = useSharedBalanceSelector((state) => state.scope === accountScope ? state.balance : null)
-  // 余额前面再报「预计约 $x」（#1406 P2-1 后半）：页面一露面就读好价目，确认框打开时已经在手上；放久了打开确认框时再读一次。
+  const balance = useSharedBalanceSelector((state) => state.scope === accountScope && !state.error ? state.balance : null)
+  // 画面打开时先读价目，放久了打开确认框时再读一次。
   const prices = useVideoStudioPriceList(bridge, accountScope, active && visible)
   const [confirmation, setConfirmation] = useState<Confirmation | null>(null)
   // 「AI 生成图片」点的是哪个镜头：出图框开着时是它的编号（融合第 4 步）。镜头被删了，框跟着关。
   const [drawTarget, setDrawTarget] = useState<string | null>(null)
+  const billingOpen = active && visible && (confirmation?.kind === 'generate' || drawTarget !== null)
+  const estimate = useBillingEstimate(bridge, site, accountScope, billingOpen, balance)
+  const estimateBilling = (cost: number | null, group: string) => estimate(prices.isFresh() ? cost : null, group)
   const [previewClip, setPreviewClip] = useState<{ assetId: string, title: string, poster?: string } | null>(null)
   useEffect(() => {
     if (visible) return
@@ -190,7 +192,14 @@ function VideoStudioWorkspace({ bridge, accountScope, site, active, visible, onO
   const drawIndex = drawTarget ? shots.findIndex((shot) => shot.id === drawTarget) : -1
   const drawShot = drawIndex >= 0 ? shots[drawIndex] : null
   // 按这次要用的模型和分组报价，一段一次；视频站点还可能按时长、尺寸调，标「估算」（同画布）。没有按次的价就不写。
-  const quote = confirmation?.kind === 'generate' ? videoStudioQuoteText(videoStudioPerCallUsd(prices.list, settings.videoModel, settings.videoGroup), confirmCount, true) : null
+  const perCall = confirmCount ? videoStudioPerCallUsd(prices.list, settings.videoModel, settings.videoGroup) : null
+  const quote = videoStudioQuoteText(perCall, confirmCount, true)
+  const durationText = confirmSeconds === null
+    ? `共 ${confirmShots.reduce((total, shot) => total + videoStudioShotSeconds(shot, settings), 0)} 秒`
+    : `每段 ${confirmSeconds} 秒`
+  const chargeText = confirmCount
+    ? `${quote ? `，${quote}` : ''}。${estimateBilling(perCall === null ? null : perCall * confirmCount, settings.videoGroup)}`
+    : ''
 
   return <section className="v2-page video-studio" data-page-id="video" data-testid="page-video">
     {studio.error && <Notice tone="bad" title="未完成" body={studio.error} onDismiss={() => studio.setError('')}
@@ -331,7 +340,7 @@ function VideoStudioWorkspace({ bridge, accountScope, site, active, visible, onO
     {active && confirmation && <Confirm testId="video-confirm"
       title={confirmation.kind === 'generate' ? regenerating ? '是否重新生成此片段？' : `是否生成 ${confirmCount} 段视频？` : confirmation.kind === 'plan' ? '是否重新编写分镜？' : '是否删除此镜头？'}
       body={confirmation.kind === 'generate'
-        ? <><p>{regenerating ? `用「${settings.videoModel}」重新生成 ${confirmCount} 段（${confirmSeconds === null ? `共 ${confirmShots.reduce((total, shot) => total + videoStudioShotSeconds(shot, settings), 0)} 秒` : `每段 ${confirmSeconds} 秒`}），将再次扣费${quote ? `，${quote}` : ''}。${balance ? `当前余额 ${dollars(balance.displayAmount)}。` : ''}新片段生成后将替换当前片段，原片段仍保留在作品库中。` : `用「${settings.videoModel}」生成 ${confirmCount} 段、${confirmSeconds === null ? `共 ${confirmShots.reduce((total, shot) => total + videoStudioShotSeconds(shot, settings), 0)} 秒` : `每段 ${confirmSeconds} 秒`}，每段单独计费${quote ? `，${quote}` : ''}。${balance ? `当前余额 ${dollars(balance.displayAmount)}。` : ''}`}</p>{unconfirmed.length > 0 && <p data-testid="video-confirm-unconfirmed">{videoStudioUnconfirmedWarning(unconfirmed, confirmCount)}</p>}<p>每段约需几分钟。如中途停止，已提交至服务端的片段仍可能继续生成并计费。</p>{resumeNote && <p data-testid="video-confirm-resume">{resumeNote}</p>}</>
+        ? <><p>{regenerating ? `用「${settings.videoModel}」重新生成 ${confirmCount} 段（${durationText}），将再次扣费${chargeText}新片段生成后将替换当前片段，原片段仍保留在作品库中。` : `用「${settings.videoModel}」生成 ${confirmCount} 段、${durationText}，每段单独计费${chargeText}`}</p>{unconfirmed.length > 0 && <p data-testid="video-confirm-unconfirmed">{videoStudioUnconfirmedWarning(unconfirmed, confirmCount)}</p>}<p>每段约需几分钟。如中途停止，已提交至服务端的片段仍可能继续生成并计费。</p>{resumeNote && <p data-testid="video-confirm-resume">{resumeNote}</p>}</>
         : confirmation.kind === 'plan' ? <p>当前镜头和片段将替换为新编写的分镜。已生成的片段仍保留在作品库中，此处不再列出。</p>
         : <p>此镜头及其片段将从分镜中移除，片段仍保留在作品库中。</p>}
       okLabel={confirmation.kind === 'generate' ? regenerating ? '重新生成' : '开始生成' : confirmation.kind === 'plan' ? '重新编写' : '删除'}
@@ -340,7 +349,7 @@ function VideoStudioWorkspace({ bridge, accountScope, site, active, visible, onO
       requireAck={unconfirmed.length > 0}
       onOk={runConfirmation} onClose={() => setConfirmation(null)} />}
     {active && drawShot && <ShotImageDialog key={drawShot.id} index={drawIndex} prompt={drawShot.prompt} redrawing={Boolean(drawShot.image)} settings={settings} accountScope={accountScope}
-      studio={studio} prices={prices.list} balance={balance ? dollars(balance.displayAmount) : null} onClose={() => setDrawTarget(null)}
+      studio={studio} prices={prices.list} estimateBilling={estimateBilling} onClose={() => setDrawTarget(null)}
       onConfirm={(draft) => { setDrawTarget(null); void studio.drawShotImage(drawShot.id, draft) }} />}
     {active && previewClip && <Dialog open width={640} title={previewClip.title} onClose={() => setPreviewClip(null)} testId="video-clip-preview"
       footer={<><Button icon={ArrowUpRight} onClick={() => void studio.openClip(previewClip.assetId)} testId="video-clip-preview-external">用播放器打开</Button><Button variant="primary" onClick={() => setPreviewClip(null)}>关闭</Button></>}>

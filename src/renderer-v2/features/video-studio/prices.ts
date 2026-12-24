@@ -38,6 +38,8 @@ export function videoStudioQuoteText(perCallUsd: number | null, count: number, a
 export interface VideoStudioPriceCache {
   /** The list last read while this account was signed in; null before the first answer or for another account. */
   current(scope: string): AccountPriceList | null
+  /** 过期价目仍可作原有报价参考，但不能用来判断额度是否够付。 */
+  isFresh(scope: string): boolean
   /**
    * Reads again unless this account has a list younger than maxAgeMs, a read
    * in flight, or a failure within retryMs: opening confirmations in a row
@@ -70,6 +72,7 @@ export function createVideoStudioPriceCache(options: VideoStudioPriceCacheOption
 
   return {
     current: (scope) => cached?.scope === scope ? cached.list : null,
+    isFresh: (scope) => cached?.scope === scope && cached.list !== null && within(cached.at, now(), maxAgeMs),
     refresh(scope, read) {
       const at = now()
       if (pending === scope) return
@@ -123,7 +126,7 @@ function sharedVideoStudioPriceCache(bridge: VideoStudioPriceBridge): SharedVide
  * Every page on the same bridge shares one list: a read in flight is not
  * dropped when one of them goes away, since the others still wait for it.
  */
-export function useVideoStudioPriceList(bridge: VideoStudioPriceBridge, accountScope: string, active: boolean): { list: AccountPriceList | null, refresh(): void } {
+export function useVideoStudioPriceList(bridge: VideoStudioPriceBridge, accountScope: string, active: boolean) {
   const [, setVersion] = useState(0)
   const shared = sharedVideoStudioPriceCache(bridge)
   useEffect(() => {
@@ -133,5 +136,5 @@ export function useVideoStudioPriceList(bridge: VideoStudioPriceBridge, accountS
   }, [shared])
   const refresh = useCallback(() => shared.cache.refresh(accountScope, () => bridge.getAccountPriceList()), [shared, accountScope, bridge])
   useEffect(() => { if (active) refresh() }, [active, refresh])
-  return { list: shared.cache.current(accountScope), refresh }
+  return { list: shared.cache.current(accountScope), refresh, isFresh: () => shared.cache.isFresh(accountScope) }
 }

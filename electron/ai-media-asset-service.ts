@@ -5,6 +5,7 @@ import type { AiAssetLogicalMetadata, AiAssetMetadataStore, AiAssetSource } from
 import { MAXIMUM_INDEXED_ASSETS, type AiAssetIndexEntry } from './ai-asset-index'
 import { assetThumbnailUrl } from './asset-thumbnail'
 import { missingAiAssetMessages, resolveMissingAiAssetMessage } from './ai-asset-missing'
+import { assertMutableAssetId, hasRecoveryVideoPrefix } from './recovery-video-id'
 import type { AiAssetsChangedEvent } from './ipc-contract'
 
 export type AiMediaAssetView = 'all' | 'favorites' | 'recent' | 'trash'
@@ -294,6 +295,7 @@ export function createAiMediaAssetService(options: {
   }
 
   async function readAnyKind<T>(userId: number, assetId: string, read: (kind: AiMediaAssetKind) => Promise<T>): Promise<T> {
+    if (hasRecoveryVideoPrefix(assetId)) return read('video')
     const hinted = kindHints.get(kindHintKey(userId, assetId))
     const failures: unknown[] = []
     for (const kind of searchOrder(hinted)) {
@@ -317,6 +319,7 @@ export function createAiMediaAssetService(options: {
   }
 
   async function readOwned(userId: number, assetId: string, kind?: AiMediaAssetKind): Promise<AiMediaOwnedRead> {
+    if (kind && kind !== 'video' && hasRecoveryVideoPrefix(assetId)) throw new Error('找回的视频类型不匹配')
     if (kind) return readOfKind(userId, assetId, kind)
     return readAnyKind(userId, assetId, (mediaType) => readOfKind(userId, assetId, mediaType))
   }
@@ -352,6 +355,16 @@ export function createAiMediaAssetService(options: {
    * usually alone.
    */
   async function readOwnedDetail(userId: number, assetId: string): Promise<AiMediaAssetListPage['items'][number]> {
+    // The canvas asks for details before showing a preview or extracting a
+    // frame. A recovery receipt never becomes a row in the classic index.
+    if (hasRecoveryVideoPrefix(assetId)) {
+      const asset = await options.videos.readOwnedMetadata?.(userId, assetId)
+      if (!asset?.createdAt) throw new Error('找回的视频不可用')
+      return {
+        ...asset, createdAt: asset.createdAt, mediaType: 'video', thumbnailUrl: assetThumbnailUrl(assetId, 'video'),
+        displayName: asset.fileName, favorite: false, tags: [], source: 'generated',
+      }
+    }
     const entry = await indexedEntry(userId, assetId)
     if (!entry) throw new Error('AI 素材不存在或无权访问')
     rememberKind(userId, entry.assetId, entry.mediaType)
@@ -531,6 +544,7 @@ export function createAiMediaAssetService(options: {
   }
 
   async function saveAs(userId: number, assetId: string, authorize?: () => void | Promise<void>): Promise<boolean> {
+    if (hasRecoveryVideoPrefix(assetId)) return options.videos.saveAs(userId, assetId, authorize)
     const kind = await assetKind(userId, assetId)
     if (kind === 'image') return options.images.saveAs(userId, assetId, authorize)
     if (kind === 'video') return options.videos.saveAs(userId, assetId, authorize)
@@ -539,6 +553,7 @@ export function createAiMediaAssetService(options: {
   }
 
   async function contextMenu(userId: number, assetId: string, authorize?: () => void | Promise<void>): Promise<void> {
+    if (hasRecoveryVideoPrefix(assetId)) return options.videos.contextMenu(userId, assetId, authorize)
     const kind = await assetKind(userId, assetId)
     if (kind === 'image') return options.images.contextMenu(userId, assetId, authorize)
     if (kind === 'video') return options.videos.contextMenu(userId, assetId, authorize)
@@ -555,6 +570,7 @@ export function createAiMediaAssetService(options: {
   }
 
   async function rename(userId: number, assetId: string, displayName: string) {
+    assertMutableAssetId(assetId)
     const kind = await assetKind(userId, assetId)
     const renamed = await options.metadata.rename(userId, assetId, displayName)
     emitChanged({ mediaType: kind, reason: 'updated', assetId: renamed.assetId })
@@ -562,6 +578,7 @@ export function createAiMediaAssetService(options: {
   }
 
   async function updateMetadata(userId: number, assetId: string, input: { favorite?: boolean; tags?: string[] }) {
+    assertMutableAssetId(assetId)
     const kind = await assetKind(userId, assetId)
     const updated = await options.metadata.updatePreferences(userId, assetId, input)
     emitChanged({ mediaType: kind, reason: 'updated', assetId: updated.assetId })
@@ -574,6 +591,7 @@ export function createAiMediaAssetService(options: {
   }
 
   async function markUsed(userId: number, assetId: string) {
+    assertMutableAssetId(assetId)
     await assetKind(userId, assetId)
     const updated = await options.metadata.markUsed(userId, assetId)
     return { assetId: updated.assetId, lastUsedAt: updated.lastUsedAt as string }
@@ -586,6 +604,7 @@ export function createAiMediaAssetService(options: {
     prompt?: string,
     changeOptions?: { notify?: boolean },
   ) {
+    assertMutableAssetId(assetId)
     const kind = await assetKind(userId, assetId)
     const updated = await options.metadata.setSource(userId, assetId, source, prompt)
     if (changeOptions?.notify !== false) {
@@ -599,6 +618,7 @@ export function createAiMediaAssetService(options: {
    * file, so this is cheap to undo and cannot lose bytes.
    */
   async function softDelete(userId: number, assetId: string) {
+    assertMutableAssetId(assetId)
     const kind = await assetKind(userId, assetId)
     const deleted = await options.metadata.softDelete(userId, assetId)
     emitChanged({ mediaType: kind, reason: 'deleted', assetId: deleted.assetId })
@@ -606,6 +626,7 @@ export function createAiMediaAssetService(options: {
   }
 
   async function restore(userId: number, assetId: string, changeOptions?: { notify?: boolean }) {
+    assertMutableAssetId(assetId)
     const kind = await assetKind(userId, assetId)
     const restored = await options.metadata.restore(userId, assetId)
     if (changeOptions?.notify !== false) {
@@ -631,6 +652,8 @@ export function createAiMediaAssetService(options: {
     assetId: string,
     references?: () => Promise<{ inUse: boolean }>,
   ) {
+    // purge hands a path directly to the OS, bypassing the store's removeOwned.
+    assertMutableAssetId(assetId)
     const kind = await assetKind(userId, assetId)
     if (references) {
       const report = await references()

@@ -23,7 +23,7 @@ import {
   type ManagedCliGroupListing,
   type ResolvedManagedCliGroup,
 } from './managed-cli-groups'
-import type { ManagedCliGroupCheck, ManagedSkillKeys, StoredManagedCliKey } from './managed-cli-key-store'
+import { ManagedCliKeyCacheCorruptError, type ManagedCliGroupCheck, type ManagedSkillKeys, type StoredManagedCliKey } from './managed-cli-key-store'
 import { networkFailureMessages } from './network-failure'
 import { NewApiNetworkError } from './new-api-client'
 import { RealmAccountError } from './realm-account'
@@ -88,7 +88,12 @@ export function isServiceUnavailableError(error: unknown): boolean {
 
 export interface ManagedCliKeyStoreLike {
   read(userId: number): Promise<StoredManagedCliKey[]>
-  save(userId: number, keys: readonly StoredManagedCliKey[], expectedRevision?: number): Promise<void | boolean>
+  save(
+    userId: number,
+    keys: readonly StoredManagedCliKey[],
+    expectedRevision?: number,
+    keepRecovered?: (entry: StoredManagedCliKey) => boolean,
+  ): Promise<void | boolean>
   remove(userId: number, keyId: number): Promise<void>
   captureRevision?: () => number
   getSiteId?: () => string
@@ -453,6 +458,19 @@ function usableCachedKeys(
   return scopedCache ? [...cached] : cached.filter((entry) => entry.group === profiles[entry.provider].group)
 }
 
+// 初读失败时重读出的旧条目没参加过本轮判断。普通签发失败不等于旧分组作废，认出新组且旧组消失才拿掉。
+// 两站明确要求同一工具、同一组停用或停在额度上限时，不能再用旧缓存把它标成已连好。
+function keepRecoveredCliKey(
+  { provider, group }: StoredManagedCliKey,
+  listing: ManagedCliGroupListing | null,
+  failed: readonly ManagedCliKeyFailure[],
+): boolean {
+  if (!isActiveProviderId(provider)) return true
+  const message = failed.find((entry) => entry.provider === provider && entry.group === group)?.message
+  if (message === managedKeyStoppedMessage || message === sub2ApiManagedKeyStoppedMessage || message === managedKeyQuotaExhaustedMessage) return false
+  return !listing || listing.resolved[provider].source === 'fallback' || listing.names.includes(group)
+}
+
 async function resolveManagedCliKeys(
   accountService: ManagedKeyAccountService,
   capture: AccountSessionCapture,
@@ -475,21 +493,16 @@ async function resolveManagedCliKeys(
   const operation = withKeyCacheTurn(keyStore, capture, async (): Promise<ResolvedManagedCliKeys> => {
     assertSameAuthenticatedUser(accountService, capture)
     let cached: StoredManagedCliKey[] = []
+    let cacheReadFailed = false
     // 确认针对的是已经撤销的那把，即使旧缓存没清干净也不再拿它写配置。换好以后只存这一格。
     if (keyStore && !confirmedProvider) {
       try {
         cached = await keyStore.read(userId)
-      } catch (error) {
+      } catch {
         // 工作台只获准接入这一家，读不到旧限制时不能把它当成首次接入。
         if (caller === 'workbench') throw workbenchCredentialFailure(null)
-        // A damaged ciphertext or unavailable OS keychain must not trap a new
-        // machine in onboarding. Keep the read API explicit for callers that
-        // need to distinguish corruption, but let provisioning rebuild the
-        // cache through save() (which quarantines a damaged record and
-        // surfaces a transient read failure as a storage warning instead).
-        // The save path below rebuilds the record after provisioning. A
-        // recoverable read failure is therefore not itself a user-facing
-        // storage failure.
+        // 读不出也照常签。它和读到空缓存不同，保存时可能又读得出这次没签成、没打算签的那几把。
+        cacheReadFailed = true
       }
     }
     const cacheRevision = keyStore?.captureRevision?.()
@@ -656,9 +669,14 @@ async function resolveManagedCliKeys(
           const entry = keys.get(provider) ?? retained.get(provider)
           return entry ? [entry] : []
         })
-        const saved = cacheRevision === undefined
-          ? await keyStore.save(userId, cachedKeys)
-          : await keyStore.save(userId, cachedKeys, cacheRevision)
+        let saved: boolean | void
+        if (cacheReadFailed) {
+          saved = await keyStore.save(userId, cachedKeys, cacheRevision, (entry) => keepRecoveredCliKey(entry, listing, failed))
+        } else {
+          saved = cacheRevision === undefined
+            ? await keyStore.save(userId, cachedKeys)
+            : await keyStore.save(userId, cachedKeys, cacheRevision)
+        }
         assertSameAuthenticatedUser(accountService, capture)
         if (saved === false) storageWarning = '本地密钥缓存已被其他操作更新，本次保留新缓存'
       } catch (error) {
@@ -807,9 +825,18 @@ async function cacheReplacementKey(
     // 只换自己这一格、别的格照读到的留，所以被拒（别处刚存过）时按最新那份再来一次是安全的；再被拒就算了，
     // 下次用到时重签一把，不为缓存卡住客户。
     for (let attempt = 0; attempt < 2; attempt += 1) {
-      const stored = await keyStore.read(userId)
+      const stored = await keyStore.read(userId).catch((error: unknown) => {
+        if (error instanceof ManagedCliKeyCacheCorruptError) return null
+        throw error
+      })
       const revision = keyStore.captureRevision?.()
       assertSession()
+      if (stored === null) {
+        // 交给保存时的探测和复读确认是否损坏。复读能读回来的其他工具（含下线的）一律保留。
+        const saved = await keyStore.save(userId, [replacement], revision, () => true)
+        if (saved !== false) return true
+        continue
+      }
       const cachedKeys = providerIds.flatMap((provider) => {
         if (provider === replacement.provider) return [replacement]
         const entry = stored.find((item) => item.provider === provider)

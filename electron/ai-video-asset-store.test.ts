@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import fc from 'fast-check'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   AiVideoAssetStore,
@@ -11,6 +12,8 @@ import {
 } from './ai-video-asset-store'
 import { setRelocatedFolderPolicy } from './relocated-folders'
 import { classifyStorageFailure } from './startup-failure'
+import { recoveryDeliveryId, recoveryVideoId } from './recovery-video-id'
+import { createAiAssetProtocolHandler } from './ai-asset-protocol'
 
 const roots: string[] = []
 
@@ -263,6 +266,200 @@ describe('AiVideoAssetStore', () => {
     expect(selectSavePath).toHaveBeenLastCalledWith('回家的猫.mp4')
     await expect(store.saveAs(7, asset.assetId)).resolves.toBe(false)
     expect(selectSavePath).toHaveBeenLastCalledWith(asset.fileName)
+  })
+})
+
+describe('read-only recovered videos', () => {
+  const deliveryId = '12345678-9abc-4def-ab12-000000000000'
+  const assetId = 'eG06cmVjb3ZlcmVkOnYxOhI0VniavE3vqxIAAAAAAAA'
+
+  function fixture() {
+    const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-recovered-video-')))
+    roots.push(root)
+    const outputRoot = path.join(root, 'classic')
+    const folder = path.join(root, 'media', 'xm-account', 'user-7', 'recovered', 'v1', deliveryId)
+    fs.mkdirSync(folder, { recursive: true })
+    const source = path.join(folder, 'asset.mp4')
+    fs.writeFileSync(source, mp4())
+    const resolveRecoveryVideo = vi.fn(async (userId: number, id: string) => {
+      if (userId !== 7 || id !== deliveryId) throw new Error('找回的视频不可用')
+      return source
+    })
+    let revision = 1
+    const captureRecoveryAuthorization = vi.fn(() => {
+      const captured = revision
+      return () => { if (captured !== revision) throw new Error('账号已切换') }
+    })
+    const target = path.join(root, 'export.mp4')
+    const nativeOperations = {
+      selectSavePath: vi.fn(async (): Promise<string | null> => target),
+      revealInFolder: vi.fn(),
+      showContextMenu: vi.fn(),
+    }
+    const options = { outputRoot, resolveRecoveryVideo, captureRecoveryAuthorization, nativeOperations }
+    return { outputRoot, source, target, options, store: new AiVideoAssetStore(options), switchSession: () => { revision += 1 } }
+  }
+
+  it('encodes only canonical v4 delivery ids and rejects base64 aliases and ordinary ids', () => {
+    expect(recoveryVideoId(deliveryId)).toBe(assetId)
+    expect(recoveryDeliveryId(assetId)).toBe(deliveryId)
+    expect(recoveryDeliveryId(assetId.slice(0, -1) + 'B')).toBeNull()
+    expect(recoveryDeliveryId(assetId + '=')).toBeNull()
+    expect(recoveryDeliveryId('x'.repeat(43))).toBeNull()
+    for (const invalid of [deliveryId.toUpperCase(), deliveryId.slice(1), deliveryId.replace('4def', '1def'), deliveryId.replace('ab12', 'fb12')]) {
+      expect(() => recoveryVideoId(invalid)).toThrow()
+    }
+    const badVersion = Buffer.from(assetId, 'base64url')
+    badVersion[22] = 0x10
+    expect(recoveryDeliveryId(badVersion.toString('base64url'))).toBeNull()
+    fc.assert(fc.property(fc.uuid({ version: 4 }), (id) => {
+      const encoded = recoveryVideoId(id)
+      expect(encoded).toMatch(/^[A-Za-z0-9_-]{43}$/)
+      expect(Buffer.from(encoded, 'base64url').subarray(0, 16).toString()).toBe('xm:recovered:v1:')
+      expect(recoveryDeliveryId(encoded)).toBe(id)
+    }))
+  })
+
+  it('resolves each whole, metadata, range and shell read for this owner without importing or caching it', async () => {
+    const { store, source, target, outputRoot, options } = fixture()
+    const localUrl = `xingmang-asset://video/${assetId}`
+    await expect(store.readOwned(7, assetId)).resolves.toMatchObject({ bytes: mp4(), asset: { assetId, localUrl, width: 1920 } })
+    await expect(store.readOwnedMetadata(7, assetId)).resolves.toMatchObject({ assetId, localUrl, durationSeconds: 5.25 })
+    await expect(store.readOwnedRange(7, assetId, () => ({ start: 4, end: 11 }))).resolves.toMatchObject({
+      bytes: mp4().subarray(4, 12), totalBytes: mp4().length,
+    })
+    await expect(store.resolveOwnedFilePath(7, assetId)).resolves.toBe(source)
+    expect(options.resolveRecoveryVideo).toHaveBeenCalledTimes(4)
+    expect(options.resolveRecoveryVideo).toHaveBeenCalledWith(7, deliveryId)
+    await expect(store.readOwned(8, assetId)).rejects.toThrow()
+    await expect(store.saveAs(7, assetId)).resolves.toBe(true)
+    expect(fs.readFileSync(target)).toEqual(mp4())
+    await store.revealInFolder(7, assetId)
+    expect(options.nativeOperations.revealInFolder).toHaveBeenCalledWith(source)
+    expect(fs.existsSync(outputRoot)).toBe(false)
+    expect(fs.readdirSync(path.dirname(source))).toEqual(['asset.mp4'])
+  })
+
+  it('serves the original video protocol including seeks and denies access after revocation', async () => {
+    const { store, options } = fixture()
+    const handler = createAiAssetProtocolHandler({
+      identities: {
+        read: () => ({ siteId: 'solov', realmId: 'xm-account', userId: '7', sessionRevision: 1, accountOrigin: 'https://example.invalid' }),
+        assertCurrent: vi.fn(),
+      },
+      assets: { readOwned: vi.fn(), readOwnedVideoRange: store.readOwnedRange.bind(store) },
+      thumbnails: { resolve: vi.fn() },
+    })
+    const url = `xingmang-asset://video/${assetId}`
+    const response = await handler(new Request(url, { headers: { range: 'bytes=4-7' } }))
+    expect(response.status).toBe(206)
+    expect(response.headers.get('content-type')).toBe('video/mp4')
+    expect(response.headers.get('content-range')).toBe(`bytes 4-7/${mp4().length}`)
+    expect(await response.text()).toBe('ftyp')
+    options.resolveRecoveryVideo.mockRejectedValueOnce(new Error('待核对'))
+    const gone = await handler(new Request(url))
+    expect(gone.status).toBe(404)
+    expect(await gone.text()).toBe('')
+  })
+
+  it('never falls through to a similarly named legacy file and never accepts the reserved id for a write or delete', async () => {
+    const { store, options, source, outputRoot } = fixture()
+    const day = path.join(outputRoot, 'user-7', '2026-12-19')
+    fs.mkdirSync(day, { recursive: true })
+    const decoy = path.join(day, `xingmang-${assetId}.mp4`)
+    fs.writeFileSync(decoy, mp4())
+    await expect(store.removeOwned(7, assetId)).rejects.toThrow('只读')
+    expect(options.resolveRecoveryVideo).not.toHaveBeenCalled()
+    await expect(new AiVideoAssetStore({ outputRoot }).readOwned(7, assetId)).rejects.toThrow()
+    options.resolveRecoveryVideo.mockRejectedValueOnce(new Error('待核对'))
+    await expect(store.readOwnedRange(7, assetId, () => null)).rejects.toThrow()
+    const colliding = new AiVideoAssetStore({ ...options, randomBytes: () => Buffer.from(assetId, 'base64url') })
+    await expect(colliding.storeComposed(7, mp4())).rejects.toThrow()
+    await expect(colliding.beginComposedWrite(7)).rejects.toThrow()
+    expect(fs.readFileSync(source)).toEqual(mp4())
+    expect(fs.readFileSync(decoy)).toEqual(mp4())
+    await expect(store.listOwnedIndex(7)).resolves.toEqual([])
+    await expect(store.listOwned(7)).resolves.toEqual([])
+  })
+
+  it('refuses saving back to a recovered original and never replaces its file', async () => {
+    const { store, source, options } = fixture()
+    const before = fs.statSync(source, { bigint: true })
+    options.nativeOperations.selectSavePath.mockResolvedValue(source)
+    await expect(store.saveAs(7, assetId)).rejects.toThrow()
+    const ordinary = await store.storeComposed(7, mp4TailMoov(512))
+    await expect(store.saveAs(7, ordinary.assetId)).rejects.toThrow()
+    expect(fs.statSync(source, { bigint: true }).ino).toBe(before.ino)
+    expect(fs.readFileSync(source)).toEqual(mp4())
+    expect(fs.readdirSync(path.dirname(source))).toEqual(['asset.mp4'])
+  })
+
+  it('applies normal bounds, file identity, signature and path checks to recovered files, even for previews', async () => {
+    const { store, source, options } = fixture()
+    options.resolveRecoveryVideo.mockResolvedValueOnce('relative.mp4')
+    await expect(store.readOwned(7, assetId)).rejects.toThrow()
+    const small = new AiVideoAssetStore({ ...options, maximumVideoBytes: 16 })
+    await expect(small.resolveOwnedFilePath(7, assetId)).rejects.toThrow()
+    fs.linkSync(source, source + '.link')
+    await expect(store.readOwnedRange(7, assetId, () => null)).rejects.toThrow()
+    await expect(store.resolveOwnedFilePath(7, assetId)).rejects.toThrow()
+    fs.rmSync(source + '.link')
+    fs.writeFileSync(source, Buffer.alloc(mp4().length))
+    await expect(store.resolveOwnedFilePath(7, assetId)).rejects.toThrow()
+    await expect(store.readOwnedMetadata(7, assetId)).rejects.toThrow()
+  })
+
+  it('refuses a same-size MP4 swapped after the receipt check but before open', async () => {
+    const { store, source } = fixture()
+    const open = fs.promises.open
+    vi.spyOn(fs.promises, 'open').mockImplementationOnce(async (...args) => {
+      fs.renameSync(source, source + '.old')
+      const replacement = mp4()
+      replacement[replacement.length - 1] ^= 1
+      fs.writeFileSync(source, replacement)
+      return open(...args)
+    })
+    await expect(store.readOwned(7, assetId)).rejects.toThrow('视频文件读取失败')
+    expect(fs.existsSync(source + '.old')).toBe(true)
+  })
+
+  it('rechecks the delivery after a save dialog and aborts a stale export before atomic publication', async () => {
+    const { options, target, store, switchSession } = fixture()
+    options.nativeOperations.selectSavePath.mockImplementationOnce(async () => {
+      options.resolveRecoveryVideo.mockRejectedValueOnce(new Error('待核对'))
+      return target
+    })
+    await expect(store.saveAs(7, assetId)).rejects.toThrow()
+    expect(fs.existsSync(target)).toBe(false)
+
+    const open = fs.promises.open
+    let started = false
+    vi.spyOn(fs.promises, 'open').mockImplementation(async (...args) => {
+      const file = await open(...args)
+      if (String(args[0]).endsWith('.tmp')) {
+        started = true
+        switchSession()
+      }
+      return file
+    })
+    await expect(store.saveAs(7, assetId)).rejects.toThrow()
+    expect(started).toBe(true)
+    expect(fs.readdirSync(path.dirname(target))).toEqual(['media'])
+  })
+
+  it('invalidates reads, pending saves and open menu actions even on a same-account re-login', async () => {
+    const { store, target, options, switchSession } = fixture()
+    await expect(store.readOwnedRange(7, assetId, () => { switchSession(); return null })).rejects.toThrow('账号已切换')
+    options.nativeOperations.selectSavePath.mockImplementationOnce(async () => { switchSession(); return target })
+    await expect(store.saveAs(7, assetId)).rejects.toThrow('账号已切换')
+    expect(fs.existsSync(target)).toBe(false)
+    await store.contextMenu(7, assetId)
+    const menu = options.nativeOperations.showContextMenu.mock.calls[0][0]
+    switchSession()
+    await expect(menu[0].run()).rejects.toThrow('账号已切换')
+    await expect(menu[1].run()).rejects.toThrow('账号已切换')
+    expect(options.nativeOperations.selectSavePath).toHaveBeenCalledTimes(1)
+    expect(options.nativeOperations.revealInFolder).not.toHaveBeenCalled()
   })
 })
 

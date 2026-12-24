@@ -1,6 +1,7 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import type { AiVideoClip } from '../../../../electron/ipc-contract'
+import type { BillingEstimateBridge } from '../app/use-billing-estimate'
 import { tutorialTopics } from '../../registry/tutorials'
 import { applyVideoStudioPlan, createVideoStudioProject, defaultVideoStudioSettings, videoStudioShotImage, type VideoStudioProject } from './project'
 import type { VideoStudioPriceBridge } from './prices'
@@ -10,8 +11,10 @@ import { videoIdeaSamples, videoIdeaSummaryExcerpt, VideoStudioPage, type VideoS
 
 // 只渲染首屏：effect 不跑，所以这里不会读模型、不会发任何请求。
 function unused(): never { throw new Error('not expected during a static render') }
-const bridge: VideoStudioBridge & VideoStudioPriceBridge = {
+const bridge: VideoStudioBridge & VideoStudioPriceBridge & BillingEstimateBridge = {
   getAccountPriceList: unused,
+  getAccountSubscriptionSelf: unused,
+  getAccountSubscriptionPlans: unused,
   listAiChatGroups: unused,
   prepareAiChatGroup: unused,
   planVideoStudio: unused,

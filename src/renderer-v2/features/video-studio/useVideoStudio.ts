@@ -466,7 +466,7 @@ function shotWithoutRun(shot: VideoStudioShot) {
  * 提交结果不明的（主进程那句「提交结果不明确」）另外记下 unconfirmed：钱可能扣了、却接不回来，重开也照样提醒。
  * 沿用请求号重新提交的那一单没交出去就停下、或者被服务端明确拒掉，上一次那一单照样可能扣了钱，这个提醒也不丢。
  */
-function settleShot(shot: VideoStudioShot, error?: string): VideoStudioShot {
+export function settleShot(shot: VideoStudioShot, error?: string): VideoStudioShot {
   const rest = shotWithoutRun(shot)
   const { requestId } = shot
   const unconfirmed = Boolean(requestId) && (shot.unconfirmed === true || (error !== undefined && isAiVideoUnconfirmedSubmission(error)))
@@ -735,15 +735,15 @@ export function useVideoStudio(bridge: VideoStudioBridge, source: VideoStudioSou
     })
   }
   /**
-   * 新提交一单：这一步开始花钱。按确认时的那份设置出（QueuedShot）。上一次提交结果不明的那一镜沿用原来的请求号：
-   * MiniMax 拿它当去重的凭据，服务端其实收下过那一单时不会再出一份。在出的这段时间 unconfirmed 还留在这一镜上
+   * 按确认时的那份设置出（QueuedShot）。上一次提交结果不明的那一镜沿用原来的请求号，主进程已接管时只找回原单。
+   * 在出的这段时间 unconfirmed 还留在这一镜上
    * （不存，见 project.ts），这一单没出成时那句提醒跟着回来。
    */
   function submitShot(shotId: string, settings: VideoStudioSettings, requestId = createVideoStudioId()) {
     const shot = projectRef.current.shots.find((item) => item.id === shotId)
     if (!shot) return
     const unconfirmed = shot.unconfirmed === true && shot.requestId === requestId
-    // 沿用的请求号这回是新交出去的一单，停下时要去停它，不能还按「在接回的」或旧取消状态跳过。
+    // 未接管时沿用原号的重试仍可能交出去，停下时不能按「在接回的」或旧取消状态跳过。
     billed.current.delete(requestId)
     canceled.current.delete(requestId)
     // 请求号先交给主进程存下，再提交这一单：主进程等这一笔写完才往外发（video:generate 里等 videoStudioProjects.idle()），
@@ -770,7 +770,7 @@ export function useVideoStudio(bridge: VideoStudioBridge, source: VideoStudioSou
   /**
    * 轮到这一镜。上一单没等到结果就失败了的（「暂时查不到进度」这类，服务端多半还在出），先拿记着的请求号接回：
    * 接得回来就不用再付一次钱；主进程那边确实没有这一单，才重新提交。提交结果不明的那一镜没有任务号、接不回来，
-   * 客户已经在确认框里看过「可能多扣一次」，直接沿用原来的请求号重新提交。
+   * 客户已经在确认框里看过「可能多扣一次」，沿用原号交主进程判定能否重试。
    */
   function runShot(shotId: string, settings: VideoStudioSettings) {
     const shot = projectRef.current.shots.find((item) => item.id === shotId)
