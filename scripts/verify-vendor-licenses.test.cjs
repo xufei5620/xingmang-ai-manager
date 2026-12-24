@@ -52,6 +52,7 @@ test('real repository passes vendor license isolation and zero-forbidden-package
   assert.equal(res.ok, true)
   assert.ok(res.vendors.includes('infinite-canvas'))
   assert.ok(res.vendors.includes('orca'))
+  assert.ok(res.vendors.includes('codexhost'))
 })
 
 test('blocks LGPL heic-to in package.json, lockfile, or source import, and requires vendor MIT LICENSE', () => {
@@ -102,4 +103,47 @@ test('blocks LGPL heic-to declared directly in root package.json, root workspace
     dependencies: { 'heic-to': '1.0.0' },
   }))
   assert.throws(() => verifyVendorLicenses(dirWorkspacePkg), /legacy-renderer\/package\.json.*命中禁止依赖/)
+})
+
+test('allows LGPL-3.0 only for isolated vendor/codexhost and blocks proprietary imports or tampering', () => {
+  const lgplHeader = 'GNU LESSER GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007\n'
+
+  const dirClean = scaffoldCleanRoot()
+  fs.mkdirSync(path.join(dirClean, 'vendor', 'codexhost'), { recursive: true })
+  fs.writeFileSync(path.join(dirClean, 'vendor', 'codexhost', 'LICENSE'), lgplHeader)
+  fs.writeFileSync(path.join(dirClean, 'vendor', 'codexhost', 'package.json'), JSON.stringify({ name: 'codexhost-vendor' }))
+  fs.writeFileSync(path.join(dirClean, 'vendor', 'codexhost', 'package-lock.json'), JSON.stringify({ lockfileVersion: 3, packages: {} }))
+  assert.equal(verifyVendorLicenses(dirClean).vendors.includes('codexhost'), true)
+
+  const dirWrongLic = scaffoldCleanRoot()
+  fs.mkdirSync(path.join(dirWrongLic, 'vendor', 'codexhost'), { recursive: true })
+  fs.writeFileSync(path.join(dirWrongLic, 'vendor', 'codexhost', 'LICENSE'), 'MIT License\n')
+  assert.throws(() => verifyVendorLicenses(dirWrongLic), /vendor\/codexhost\/LICENSE 非预期的独立 LGPL-3\.0 协议/)
+
+  const dirNonCodexhostLgpl = scaffoldCleanRoot()
+  fs.writeFileSync(path.join(dirNonCodexhostLgpl, 'vendor', 'demo', 'LICENSE'), lgplHeader)
+  assert.throws(() => verifyVendorLicenses(dirNonCodexhostLgpl), /vendor\/demo\/LICENSE 非预期的上游 MIT 协议/)
+
+  for (const [subDir, importLine] of [
+    ['electron', "import { worker } from '../vendor/codexhost/runtime/worker'\n"],
+    ['src', "import { HarnessAdapter } from '@codexhost/harness-adapter'\n"],
+    ['xingmang/core', "const mod = require('../../vendor/codexhost/runtime/protocol.js')\n"],
+  ]) {
+    const dirImport = scaffoldCleanRoot()
+    fs.mkdirSync(path.join(dirImport, subDir), { recursive: true })
+    fs.writeFileSync(path.join(dirImport, subDir, 'leak.ts'), importLine)
+    assert.throws(() => verifyVendorLicenses(dirImport), /禁止直接导入 LGPL 隔离区/)
+  }
+
+  const dirBadLock = scaffoldCleanRoot()
+  fs.mkdirSync(path.join(dirBadLock, 'vendor', 'codexhost'), { recursive: true })
+  fs.writeFileSync(path.join(dirBadLock, 'vendor', 'codexhost', 'LICENSE'), lgplHeader)
+  fs.writeFileSync(
+    path.join(dirBadLock, 'vendor', 'codexhost', 'package-lock.json'),
+    JSON.stringify({
+      lockfileVersion: 3,
+      packages: { 'node_modules/heic-to': { version: '1.6.7' } },
+    }),
+  )
+  assert.throws(() => verifyVendorLicenses(dirBadLock), /vendor\/codexhost\/package-lock\.json.*命中禁止依赖/)
 })

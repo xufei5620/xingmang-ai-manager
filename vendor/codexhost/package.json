@@ -1,0 +1,26 @@
+{
+  "name": "@xingmang/codexhost-vendor",
+  "version": "0.1.0",
+  "private": true,
+  "license": "LGPL-3.0-only",
+  "type": "module",
+  "workspaces": [
+    "packages/shared-contracts",
+    "packages/harness-discovery",
+    "packages/harness-adapter",
+    "packages/adapters/claude-code",
+    "packages/adapters/deepseek-harness"
+  ],
+  "scripts": {
+    "build": "tsc -b tsconfig.runtime.json",
+    "typecheck": "tsc -b tsconfig.runtime.json --pretty false && tsc -p tsconfig.test.json --noEmit --pretty false",
+    "test": "node --import tsx --test test/*.test.ts",
+    "test:real": "node --import tsx --test test/*.real.test.ts"
+  },
+  "devDependencies": {
+    "@types/node": "24.13.3",
+    "@types/ws": "8.18.1",
+    "tsx": "4.22.4",
+    "typescript": "6.0.3"
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "composite": true,
+    "types": ["node"],
+    "rootDir": "runtime",
+    "outDir": "runtime/dist",
+    "tsBuildInfoFile": "runtime/dist/tsconfig.tsbuildinfo"
+  },
+  "references": [
+    { "path": "packages/shared-contracts/tsconfig.json" },
+    { "path": "packages/harness-discovery/tsconfig.json" },
+    { "path": "packages/harness-adapter/tsconfig.json" },
+    { "path": "packages/adapters/claude-code/tsconfig.json" },
+    { "path": "packages/adapters/deepseek-harness/tsconfig.json" }
+  ],
+  "include": ["runtime/**/*.ts"],
+  "exclude": ["runtime/dist"]
+}

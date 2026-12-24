@@ -62,3 +62,7 @@ vendor/infinite-canvas/dist-xm-ui/
 vendor/infinite-canvas/.dist-xm-ui.staging-*/
 vendor/infinite-canvas/**/dist/
 vendor/infinite-canvas/.cache/
+vendor/codexhost/node_modules/
+vendor/codexhost/**/node_modules/
+vendor/codexhost/**/dist/
+vendor/codexhost/**/*.tsbuildinfo

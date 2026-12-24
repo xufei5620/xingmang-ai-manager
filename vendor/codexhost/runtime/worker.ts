@@ -1,0 +1,1390 @@
+import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { homedir } from "node:os";
+import { createInterface } from "node:readline";
+import { fileURLToPath } from "node:url";
+
+import { ClaudeCodeAdapter, type ClaudeIsolationOptions } from "@codexhost/adapter-claude-code";
+import {
+  DeepSeekHarnessAdapter,
+  XINGMANG_DSH_AGENT_PRESET,
+  type DeepSeekIsolationOptions,
+  type DeepSeekMcpServerConfig,
+} from "@codexhost/adapter-deepseek-harness";
+import type {
+  HarnessAdapter,
+  HarnessError,
+  HarnessOutput,
+  HarnessSession,
+  HostInteraction,
+  HostItem,
+  HostItemUpdate,
+  OpenSessionInput,
+} from "@codexhost/harness-adapter";
+import {
+  harnessModelRefSchema,
+  harnessPermissionModeIdSchema,
+  hostItemIdSchema,
+  hostTurnIdSchema,
+  nativeSessionRefSchema,
+} from "@codexhost/shared-contracts";
+import { z } from "zod";
+
+import { WorkerHistoryStore, type StoredActionRecord } from "./history-store.js";
+import {
+  WORKER_MAX_LINE_BYTES,
+  workerCommandSchema,
+  type OpenWorkerCommand,
+  type ResumeWorkerCommand,
+  type WorkerCommand,
+  type WorkerEngine,
+  type WorkerEvent,
+  type WorkerMcpServerConfig,
+  type WorkerProfile,
+} from "./protocol.js";
+
+const BRIDGE_MAX_BODY_BYTES = 256 * 1024;
+const DEFAULT_APPROVAL_TIMEOUT_MS = 120_000;
+const BRIDGE_REQUEST_SCHEMA = z
+  .object({
+    sessionId: z.string().min(1),
+    toolName: z.string().min(1),
+    server: z.string().min(1).optional(),
+    arguments: z.unknown().optional(),
+    summary: z.string().min(1).max(2000).optional(),
+  })
+  .strict();
+
+interface PendingApproval {
+  readonly approvalId: string;
+  readonly sessionId: string;
+  readonly source: "xingmang-mcp" | "adapter";
+  readonly resolve: (result: { decision: "allow" | "deny"; reason?: string }) => void;
+  readonly timeout: NodeJS.Timeout;
+}
+
+interface PendingTurn {
+  readonly turnId: string;
+  readonly requestId: string;
+  readonly userText: string;
+  readonly startedAtMs: number;
+  assistantText: string;
+  readonly actions: Map<string, StoredActionRecord>;
+  readonly itemTypes: Map<string, HostItem["type"]>;
+  resolve: () => void;
+}
+
+interface ActiveSession {
+  readonly sessionId: string;
+  readonly engine: WorkerEngine;
+  readonly cwd: string;
+  readonly profile: WorkerProfile;
+  readonly adapter: HarnessAdapter;
+  readonly session: HarnessSession;
+  readonly closedPromise: Promise<void>;
+  activeTurn: PendingTurn | null;
+  lastError: HarnessError | null;
+  closing: boolean;
+}
+
+const STRIPPED_INHERITED_ENV_KEYS = new Set([
+  "deepseek_api_key",
+  "openai_api_key",
+  "anthropic_api_key",
+  "anthropic_auth_token",
+  "anthropic_base_url",
+  "dsh_home",
+  "claude_config_dir",
+]);
+
+function setEnvCaseInsensitive(env: NodeJS.ProcessEnv, key: string, value: string): void {
+  const lowered = key.toLowerCase();
+  for (const existing of Object.keys(env)) {
+    if (existing.toLowerCase() === lowered) {
+      delete env[existing];
+    }
+  }
+  env[key] = value;
+}
+
+function appendLoopbackNoProxy(env: NodeJS.ProcessEnv): void {
+  const rawTokens: string[] = [];
+  for (const existing of Object.keys(env)) {
+    if (existing.toLowerCase() === "no_proxy") {
+      const value = env[existing];
+      if (value) rawTokens.push(...value.split(","));
+      delete env[existing];
+    }
+  }
+  const merged = new Set<string>();
+  for (const token of rawTokens) {
+    const trimmed = token.trim();
+    if (trimmed) merged.add(trimmed);
+  }
+  merged.add("127.0.0.1");
+  merged.add("localhost");
+  const joined = [...merged].join(",");
+  env.NO_PROXY = joined;
+  env.no_proxy = joined;
+}
+
+function buildSubprocessEnvironment(
+  override?: Record<string, string>,
+  extra: Record<string, string> = {},
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  for (const existing of Object.keys(env)) {
+    if (STRIPPED_INHERITED_ENV_KEYS.has(existing.toLowerCase())) {
+      delete env[existing];
+    }
+  }
+  for (const [key, value] of Object.entries(override ?? {})) {
+    setEnvCaseInsensitive(env, key, value);
+  }
+  for (const [key, value] of Object.entries(extra)) {
+    setEnvCaseInsensitive(env, key, value);
+  }
+  appendLoopbackNoProxy(env);
+  return env;
+}
+
+export class CodexHostWorker {
+  readonly #history: WorkerHistoryStore;
+  readonly #sessions = new Map<string, ActiveSession>();
+  readonly #pendingApprovals = new Map<string, PendingApproval>();
+  readonly #bridgeToken = randomBytes(32).toString("hex");
+  readonly #secrets = new Set<string>();
+  #bridgeServer: Server | null = null;
+  #bridgeUrl: string | null = null;
+  #shutdownRequested = false;
+
+  constructor(stateDir?: string) {
+    this.#history = new WorkerHistoryStore(stateDir);
+    this.#secrets.add(this.#bridgeToken);
+  }
+
+  async start(): Promise<void> {
+    await this.#startApprovalBridge();
+  }
+
+  async handleRawLine(line: string): Promise<void> {
+    if (Buffer.byteLength(line, "utf8") > WORKER_MAX_LINE_BYTES) {
+      this.#emit({
+        type: "error",
+        code: "protocolError",
+        message: "NDJSON command line exceeds maximum allowed size",
+      });
+      return;
+    }
+    const trimmed = line.trim();
+    if (!trimmed) return;
+
+    let rawJson: unknown;
+    try {
+      rawJson = JSON.parse(trimmed);
+    } catch {
+      this.#emit({
+        type: "error",
+        code: "protocolError",
+        message: "Invalid JSON command line",
+      });
+      return;
+    }
+
+    const parsed = workerCommandSchema.safeParse(rawJson);
+    if (!parsed.success) {
+      const candidateId =
+        typeof rawJson === "object" &&
+        rawJson !== null &&
+        "id" in rawJson &&
+        typeof (rawJson as { id: unknown }).id === "string"
+          ? (rawJson as { id: string }).id
+          : undefined;
+      this.#emit({
+        type: "error",
+        ...(candidateId ? { requestId: candidateId } : {}),
+        code: "invalidRequest",
+        message: parsed.error.issues[0]?.message ?? "Command validation failed",
+      });
+      return;
+    }
+
+    const command = parsed.data;
+    try {
+      await this.#dispatchCommand(command);
+    } catch (error) {
+      this.#emitError(command, error);
+    }
+  }
+
+  async shutdown(): Promise<void> {
+    if (this.#shutdownRequested) return;
+    this.#shutdownRequested = true;
+
+    for (const [approvalId, pending] of this.#pendingApprovals.entries()) {
+      clearTimeout(pending.timeout);
+      this.#pendingApprovals.delete(approvalId);
+      pending.resolve({ decision: "deny", reason: "Worker shutting down" });
+    }
+
+    const active = [...this.#sessions.values()];
+    this.#sessions.clear();
+    await Promise.allSettled(active.map((entry) => this.#closeSessionEntry(entry)));
+
+    if (this.#bridgeServer) {
+      const server = this.#bridgeServer;
+      this.#bridgeServer = null;
+      this.#bridgeUrl = null;
+      await new Promise<void>((resolve) => {
+        server.closeAllConnections?.();
+        server.close(() => resolve());
+      });
+    }
+  }
+
+  async #dispatchCommand(command: WorkerCommand): Promise<void> {
+    switch (command.type) {
+      case "check": {
+        await this.#handleCheck(command);
+        return;
+      }
+      case "open": {
+        await this.#handleOpen(command);
+        return;
+      }
+      case "resume": {
+        await this.#handleResume(command);
+        return;
+      }
+      case "send": {
+        await this.#handleSend(command);
+        return;
+      }
+      case "stop": {
+        await this.#handleStop(command);
+        return;
+      }
+      case "respondApproval": {
+        await this.#handleRespondApproval(command);
+        return;
+      }
+      case "close": {
+        await this.#handleClose(command);
+        return;
+      }
+    }
+  }
+
+  async #handleCheck(command: Extract<WorkerCommand, { type: "check" }>): Promise<void> {
+    const adapter =
+      command.engine === "claude"
+        ? new ClaudeCodeAdapter({
+            ...(command.command ? { command: command.command } : {}),
+            environment: buildSubprocessEnvironment(command.environment, {
+              DISABLE_TELEMETRY: "1",
+              DISABLE_ERROR_REPORTING: "1",
+              DISABLE_AUTOUPDATER: "1",
+              CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+            }),
+          })
+        : new DeepSeekHarnessAdapter({
+            ...(command.command ? { command: command.command } : {}),
+            ...(command.endpoint ? { endpoint: command.endpoint } : {}),
+            environment: buildSubprocessEnvironment(command.environment, {
+              DSH_TELEMETRY_DISABLED: "1",
+            }),
+          });
+    try {
+      const inspection = await adapter.inspect({
+        ...(command.cwd ? { cwd: command.cwd } : {}),
+        purpose: "availability",
+      });
+      this.#emit({
+        type: "done",
+        requestId: command.id,
+        command: "check",
+        result: {
+          engine: command.engine,
+          status: inspection.status,
+          ...(inspection.status === "ready"
+            ? { models: inspection.catalog.models.map((m) => m.ref.id) }
+            : { message: this.#redact(inspection.error?.message ?? inspection.status) }),
+        },
+      });
+    } finally {
+      await adapter.close().catch(() => undefined);
+    }
+  }
+
+  async #handleOpen(command: OpenWorkerCommand): Promise<void> {
+    const sessionId = command.sessionId ?? randomUUID();
+    if (this.#sessions.has(sessionId)) {
+      throw new Error(`Session ${sessionId} is already open`);
+    }
+    if (command.apiKey) this.#secrets.add(command.apiKey);
+
+    const allowedTools = [...(command.allowedTools ?? [])];
+    const mcpServers = command.mcpServers
+      ? this.#augmentMcpServers(command.mcpServers, sessionId, command.cwd)
+      : undefined;
+
+    await this.#openSessionRuntime({
+      requestId: command.id,
+      commandName: "open",
+      sessionId,
+      engine: command.engine,
+      cwd: command.cwd,
+      profile: command.profile,
+      ...(command.model ? { model: command.model } : {}),
+      ...(command.provider ? { provider: command.provider } : {}),
+      ...(command.apiKey ? { apiKey: command.apiKey } : {}),
+      ...(command.baseUrl ? { baseUrl: command.baseUrl } : {}),
+      ...(command.apiProtocol ? { apiProtocol: command.apiProtocol } : {}),
+      ...(mcpServers ? { mcpServers } : {}),
+      allowedTools,
+      ...(command.systemPrompt ? { systemPrompt: command.systemPrompt } : {}),
+      ...(command.command ? { command: command.command } : {}),
+      ...(command.endpoint ? { endpoint: command.endpoint } : {}),
+      ...(command.environment ? { environment: command.environment } : {}),
+      ...(command.timeoutMs ? { timeoutMs: command.timeoutMs } : {}),
+      priorTurns: [],
+    });
+  }
+
+  async #handleResume(command: ResumeWorkerCommand): Promise<void> {
+    const existing = await this.#history.load(command.sessionId);
+    if (!existing) {
+      throw new Error(`Cannot resume unknown session ${command.sessionId}`);
+    }
+    if (this.#sessions.has(command.sessionId)) {
+      throw new Error(`Session ${command.sessionId} is already active`);
+    }
+    if (command.apiKey) this.#secrets.add(command.apiKey);
+
+    const cwd = command.cwd ?? existing.cwd;
+    const profile = command.profile ?? existing.profile;
+    const model = command.model ?? existing.model;
+    const provider = command.provider ?? existing.provider;
+    const baseUrl = command.baseUrl ?? existing.baseUrl;
+    const apiProtocol = command.apiProtocol ?? existing.apiProtocol;
+    const rawMcpServers = command.mcpServers ?? existing.mcpServers;
+    const allowedTools = [...(command.allowedTools ?? existing.allowedTools)];
+    const systemPrompt = command.systemPrompt ?? existing.systemPrompt;
+    const binaryCommand = command.command ?? existing.command;
+    const endpoint = command.endpoint ?? existing.endpoint;
+
+    const mcpServers = rawMcpServers
+      ? this.#augmentMcpServers(rawMcpServers, command.sessionId, cwd)
+      : undefined;
+
+    // Requirement 5: DeepSeek resume keeps history purely in Xingmang storage and starts a fresh
+    // DSH runtime with zero prior history passed into DSH; Claude may pass vendorSessionId only if recorded.
+    const nativeResumeSessionId =
+      existing.engine === "claude" ? existing.vendorSessionId : undefined;
+
+    await this.#openSessionRuntime({
+      requestId: command.id,
+      commandName: "resume",
+      sessionId: command.sessionId,
+      engine: existing.engine,
+      cwd,
+      profile,
+      ...(model ? { model } : {}),
+      ...(provider ? { provider } : {}),
+      ...(command.apiKey ? { apiKey: command.apiKey } : {}),
+      ...(baseUrl ? { baseUrl } : {}),
+      ...(apiProtocol ? { apiProtocol } : {}),
+      ...(mcpServers ? { mcpServers } : {}),
+      allowedTools,
+      ...(systemPrompt ? { systemPrompt } : {}),
+      ...(binaryCommand ? { command: binaryCommand } : {}),
+      ...(endpoint ? { endpoint } : {}),
+      ...(command.environment ? { environment: command.environment } : {}),
+      ...(command.timeoutMs ? { timeoutMs: command.timeoutMs } : {}),
+      ...(nativeResumeSessionId ? { nativeResumeSessionId } : {}),
+      priorTurns: existing.turns,
+    });
+  }
+
+  async #openSessionRuntime(params: {
+    requestId: string;
+    commandName: "open" | "resume";
+    sessionId: string;
+    engine: WorkerEngine;
+    cwd: string;
+    profile: WorkerProfile;
+    model?: string;
+    provider?: string;
+    apiKey?: string;
+    baseUrl?: string;
+    apiProtocol?: "openai-completions" | "anthropic-messages";
+    mcpServers?: Record<string, WorkerMcpServerConfig>;
+    allowedTools: string[];
+    systemPrompt?: string;
+    command?: string;
+    endpoint?: string;
+    environment?: Record<string, string>;
+    timeoutMs?: number;
+    nativeResumeSessionId?: string;
+    priorTurns: Awaited<ReturnType<WorkerHistoryStore["load"]>> extends infer R
+      ? R extends { turns: infer T }
+        ? T
+        : never
+      : never;
+  }): Promise<void> {
+    const adapter =
+      params.engine === "claude"
+        ? this.#createClaudeAdapter(params)
+        : this.#createDeepSeekAdapter(params);
+
+    const openInput = this.#buildOpenSessionInput(adapter, params);
+    const result = await adapter.open(openInput);
+    if (!result.ok) {
+      await adapter.close().catch(() => undefined);
+      this.#emit({
+        type: "error",
+        requestId: params.requestId,
+        command: params.commandName,
+        sessionId: params.sessionId,
+        code: result.error.code,
+        message: this.#redact(result.error.message),
+      });
+      return;
+    }
+
+    const session = result.value;
+    const vendorSessionId =
+      params.engine === "claude"
+        ? session.initialState.nativeRef?.nativeSessionId ?? params.nativeResumeSessionId
+        : undefined;
+
+    await this.#history.save({
+      version: 1,
+      sessionId: params.sessionId,
+      engine: params.engine,
+      cwd: params.cwd,
+      profile: params.profile,
+      ...(params.model ? { model: params.model } : {}),
+      ...(params.provider ? { provider: params.provider } : {}),
+      ...(params.baseUrl ? { baseUrl: params.baseUrl } : {}),
+      ...(params.apiProtocol ? { apiProtocol: params.apiProtocol } : {}),
+      ...(params.mcpServers ? { mcpServers: params.mcpServers } : {}),
+      allowedTools: params.allowedTools,
+      ...(params.systemPrompt ? { systemPrompt: params.systemPrompt } : {}),
+      ...(params.command ? { command: params.command } : {}),
+      ...(params.endpoint ? { endpoint: params.endpoint } : {}),
+      ...(vendorSessionId ? { vendorSessionId } : {}),
+      turns: params.priorTurns,
+    });
+
+    const entry: ActiveSession = {
+      sessionId: params.sessionId,
+      engine: params.engine,
+      cwd: params.cwd,
+      profile: params.profile,
+      adapter,
+      session,
+      closedPromise: Promise.resolve(),
+      activeTurn: null,
+      lastError: null,
+      closing: false,
+    };
+
+    const closedPromise = this.#pumpSessionOutputs(entry);
+    (entry as { closedPromise: Promise<void> }).closedPromise = closedPromise;
+    this.#sessions.set(params.sessionId, entry);
+
+    this.#emit({
+      type: "done",
+      requestId: params.requestId,
+      command: params.commandName,
+      sessionId: params.sessionId,
+      result: {
+        sessionId: params.sessionId,
+        engine: params.engine,
+        profile: params.profile,
+        allowedTools: params.allowedTools,
+        priorTurnCount: params.priorTurns.length,
+      },
+    });
+  }
+
+  #createClaudeAdapter(params: {
+    profile: WorkerProfile;
+    apiKey?: string;
+    baseUrl?: string;
+    mcpServers?: Record<string, WorkerMcpServerConfig>;
+    allowedTools: string[];
+    systemPrompt?: string;
+    command?: string;
+    environment?: Record<string, string>;
+  }): ClaudeCodeAdapter {
+    const sdkMcpServers: NonNullable<ClaudeIsolationOptions["mcpServers"]> = {};
+    for (const [name, server] of Object.entries(params.mcpServers ?? {})) {
+      if (server.transport === "stdio") {
+        sdkMcpServers[name] = {
+          type: "stdio",
+          command: server.command,
+          ...(server.args ? { args: [...server.args] } : {}),
+          ...(server.env ? { env: { ...server.env } } : {}),
+        };
+      } else {
+        sdkMcpServers[name] = {
+          type: "http",
+          url: server.url,
+          ...(server.headers ? { headers: { ...server.headers } } : {}),
+        };
+      }
+    }
+
+    const env = buildSubprocessEnvironment(params.environment, {
+      ...(params.apiKey ? { ANTHROPIC_API_KEY: params.apiKey } : {}),
+      ...(params.baseUrl ? { ANTHROPIC_BASE_URL: params.baseUrl } : {}),
+      DISABLE_TELEMETRY: "1",
+      DISABLE_ERROR_REPORTING: "1",
+      DISABLE_AUTOUPDATER: "1",
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+    });
+
+    const isolation: ClaudeIsolationOptions = {
+      settingSources: [],
+      strictMcpConfig: true,
+      tools: [],
+      hooks: {},
+      systemPrompt: params.systemPrompt ?? "You are a helpful AI assistant.",
+      ...(Object.keys(sdkMcpServers).length > 0 ? { mcpServers: sdkMcpServers } : {}),
+      allowedMcpToolNames: params.allowedTools,
+    };
+
+    return new ClaudeCodeAdapter({
+      ...(params.command ? { command: params.command } : {}),
+      environment: env,
+      isolation,
+    });
+  }
+
+  #createDeepSeekAdapter(params: {
+    model?: string;
+    provider?: string;
+    apiKey?: string;
+    baseUrl?: string;
+    apiProtocol?: "openai-completions" | "anthropic-messages";
+    mcpServers?: Record<string, WorkerMcpServerConfig>;
+    allowedTools: string[];
+    systemPrompt?: string;
+    command?: string;
+    endpoint?: string;
+    environment?: Record<string, string>;
+    timeoutMs?: number;
+  }): DeepSeekHarnessAdapter {
+    const providerId = params.provider ?? "xingmang-gateway";
+    const modelId = params.model ?? "deepseek-chat";
+    const extraEnv: Record<string, string> = {
+      DSH_TELEMETRY_DISABLED: "1",
+    };
+
+    let customProvider: DeepSeekIsolationOptions["customProvider"];
+    let defaultModel: DeepSeekIsolationOptions["defaultModel"];
+
+    if (params.baseUrl) {
+      extraEnv.XINGMANG_MODEL_API_KEY = params.apiKey ?? "xingmang-local-key";
+      customProvider = {
+        provider: providerId,
+        api: params.apiProtocol ?? "openai-completions",
+        baseURL: params.baseUrl,
+        apiKeyEnv: "XINGMANG_MODEL_API_KEY",
+        models: [
+          {
+            id: modelId,
+            name: modelId,
+            input: ["text"],
+          },
+        ],
+      };
+      defaultModel = { provider: providerId, model: modelId };
+    } else if (params.apiKey) {
+      extraEnv.DEEPSEEK_API_KEY = params.apiKey;
+      defaultModel = {
+        provider: params.provider ?? "deepseek-official",
+        model: modelId,
+      };
+    }
+
+    const env = buildSubprocessEnvironment(params.environment, extraEnv);
+
+    const dshMcpServers: Record<string, DeepSeekMcpServerConfig> = {};
+    for (const [name, server] of Object.entries(params.mcpServers ?? {})) {
+      if (server.transport === "stdio") {
+        dshMcpServers[name] = {
+          transport: "stdio",
+          command: server.command,
+          ...(server.args ? { args: [...server.args] } : {}),
+          ...(server.env ? { env: { ...server.env } } : {}),
+          ...(server.cwd ? { cwd: server.cwd } : {}),
+        };
+      } else {
+        dshMcpServers[name] = {
+          transport: "streamable-http",
+          url: server.url,
+          ...(server.headers ? { headers: { ...server.headers } } : {}),
+        };
+      }
+    }
+
+    const isolation: DeepSeekIsolationOptions = {
+      agentPreset: XINGMANG_DSH_AGENT_PRESET,
+      mcpServers: dshMcpServers,
+      allowedTools: params.allowedTools,
+      ...(customProvider ? { customProvider } : {}),
+      ...(defaultModel ? { defaultModel } : {}),
+      ...(params.systemPrompt ? { systemPromptPrefix: params.systemPrompt } : {}),
+      disableOfficialDeepSeek: customProvider !== undefined,
+    };
+
+    return new DeepSeekHarnessAdapter({
+      ...(params.command ? { command: params.command } : {}),
+      ...(params.endpoint ? { endpoint: params.endpoint } : {}),
+      environment: env,
+      isolation,
+      ...(params.timeoutMs ? { startupTimeoutMs: params.timeoutMs } : {}),
+    });
+  }
+
+  #buildOpenSessionInput(
+    adapter: HarnessAdapter,
+    params: {
+      engine: WorkerEngine;
+      cwd: string;
+      profile: WorkerProfile;
+      model?: string;
+      baseUrl?: string;
+      nativeResumeSessionId?: string;
+    },
+  ): OpenSessionInput {
+    const permissionModeId = harnessPermissionModeIdSchema.parse(
+      params.engine === "claude"
+        ? params.profile === "read-only"
+          ? "plan"
+          : "default"
+        : params.profile === "read-only"
+          ? "read-only"
+          : "workspace-write",
+    );
+
+    if (params.engine === "claude" && params.nativeResumeSessionId) {
+      return {
+        kind: "resume",
+        cwd: params.cwd,
+        nativeRef: nativeSessionRefSchema.parse({
+          harnessId: adapter.harnessId,
+          nativeSessionId: params.nativeResumeSessionId,
+          formatVersion: 1,
+        }),
+        ...(params.model ? { model: harnessModelRefSchema.parse({ id: params.model }) } : {}),
+        permissionModeId,
+      };
+    }
+
+    // For DeepSeek with customProvider/defaultModel configured via agent-default-model,
+    // leave input.model undefined so DSH selects the patch's configured default model directly.
+    const modelRef =
+      params.engine === "claude" && params.model
+        ? harnessModelRefSchema.parse({ id: params.model })
+        : undefined;
+
+    return {
+      kind: "create",
+      cwd: params.cwd,
+      executionPolicy: "default",
+      ...(modelRef ? { model: modelRef } : {}),
+      permissionModeId,
+    };
+  }
+
+  async #handleSend(command: Extract<WorkerCommand, { type: "send" }>): Promise<void> {
+    const entry = this.#sessions.get(command.sessionId);
+    if (!entry) {
+      throw new Error(`Session ${command.sessionId} is not open`);
+    }
+    if (entry.activeTurn) {
+      throw new Error(`Session ${command.sessionId} already has an active turn`);
+    }
+
+    const turnId = `turn-${randomUUID()}`;
+    const brandedTurnId = hostTurnIdSchema.parse(turnId);
+
+    const turnState: PendingTurn = {
+      turnId,
+      requestId: command.id,
+      userText: command.text,
+      startedAtMs: Date.now(),
+      assistantText: "",
+      actions: new Map(),
+      itemTypes: new Map(),
+      resolve: () => undefined,
+    };
+
+    const completed = new Promise<void>((resolve) => {
+      turnState.resolve = resolve;
+    });
+    entry.activeTurn = turnState;
+
+    const result = await entry.session.execute({
+      type: "turn.start",
+      turnId: brandedTurnId,
+      input: [{ type: "text", text: command.text }],
+    });
+
+    if (!result.ok) {
+      entry.activeTurn = null;
+      this.#emit({
+        type: "error",
+        requestId: command.id,
+        command: "send",
+        sessionId: command.sessionId,
+        code: result.error.code,
+        message: this.#redact(result.error.message),
+      });
+      return;
+    }
+
+    await completed;
+  }
+
+  async #handleStop(command: Extract<WorkerCommand, { type: "stop" }>): Promise<void> {
+    const entry = this.#sessions.get(command.sessionId);
+    if (!entry) {
+      throw new Error(`Session ${command.sessionId} is not open`);
+    }
+    if (entry.activeTurn) {
+      await entry.session.execute({
+        type: "turn.cancel",
+        turnId: hostTurnIdSchema.parse(entry.activeTurn.turnId),
+      });
+    }
+    this.#emit({
+      type: "done",
+      requestId: command.id,
+      command: "stop",
+      sessionId: command.sessionId,
+    });
+  }
+
+  async #handleRespondApproval(
+    command: Extract<WorkerCommand, { type: "respondApproval" }>,
+  ): Promise<void> {
+    const pending = this.#pendingApprovals.get(command.approvalId);
+    if (!pending) {
+      throw new Error(`No pending approval request with id ${command.approvalId}`);
+    }
+    clearTimeout(pending.timeout);
+    this.#pendingApprovals.delete(command.approvalId);
+    pending.resolve({
+      decision: command.decision,
+      ...(command.reason ? { reason: command.reason } : {}),
+    });
+    this.#emit({
+      type: "done",
+      requestId: command.id,
+      command: "respondApproval",
+      sessionId: pending.sessionId,
+      result: { approvalId: command.approvalId, decision: command.decision },
+    });
+  }
+
+  async #handleClose(command: Extract<WorkerCommand, { type: "close" }>): Promise<void> {
+    if (command.sessionId) {
+      const entry = this.#sessions.get(command.sessionId);
+      if (entry) {
+        this.#sessions.delete(command.sessionId);
+        await this.#closeSessionEntry(entry);
+      }
+      this.#emit({
+        type: "done",
+        requestId: command.id,
+        command: "close",
+        sessionId: command.sessionId,
+      });
+      return;
+    }
+
+    await this.shutdown();
+    this.#emit({
+      type: "done",
+      requestId: command.id,
+      command: "close",
+    });
+  }
+
+  async #pumpSessionOutputs(entry: ActiveSession): Promise<void> {
+    try {
+      for await (const output of entry.session.outputs) {
+        await this.#handleHarnessOutput(entry, output);
+      }
+    } catch (error) {
+      if (!entry.closing) {
+        this.#emit({
+          type: "error",
+          ...(entry.activeTurn ? { requestId: entry.activeTurn.requestId, command: "send" as const } : {}),
+          sessionId: entry.sessionId,
+          code: "internalError",
+          message: this.#redact(error instanceof Error ? error.message : String(error)),
+        });
+      }
+    } finally {
+      if (entry.activeTurn) {
+        const dangling = entry.activeTurn;
+        entry.activeTurn = null;
+        this.#emit({
+          type: "error",
+          requestId: dangling.requestId,
+          command: "send",
+          sessionId: entry.sessionId,
+          code: entry.lastError?.code ?? "processExited",
+          message: this.#redact(entry.lastError?.message ?? "Session closed before turn completed"),
+        });
+        dangling.resolve();
+      }
+    }
+  }
+
+  async #handleHarnessOutput(entry: ActiveSession, output: HarnessOutput): Promise<void> {
+    if (output.kind === "interaction") {
+      await this.#handleAdapterInteraction(entry, output.interaction);
+      return;
+    }
+
+    const event = output.event;
+    switch (event.type) {
+      case "session.state.changed": {
+        if (entry.engine === "claude" && event.state.nativeRef?.nativeSessionId) {
+          await this.#history
+            .setVendorSessionId(entry.sessionId, event.state.nativeRef.nativeSessionId)
+            .catch(() => undefined);
+        }
+        return;
+      }
+      case "item.started": {
+        const turn = entry.activeTurn;
+        if (!turn) return;
+        turn.itemTypes.set(event.item.itemId, event.item.type);
+        if (event.item.type === "agentMessage" && event.item.text) {
+          turn.assistantText += event.item.text;
+          this.#emit({
+            type: "textDelta",
+            sessionId: entry.sessionId,
+            requestId: turn.requestId,
+            turnId: event.turnId,
+            delta: event.item.text,
+          });
+          return;
+        }
+        if (this.#isActionItem(event.item)) {
+          const action = this.#toActionRecord(event.item);
+          turn.actions.set(event.item.itemId, action);
+          this.#emit({
+            type: "action",
+            sessionId: entry.sessionId,
+            requestId: turn.requestId,
+            turnId: event.turnId,
+            itemId: event.item.itemId,
+            phase: "started",
+            itemType: event.item.type,
+            ...(action.server ? { server: action.server } : {}),
+            ...(action.tool ? { tool: action.tool } : {}),
+            ...("arguments" in event.item ? { arguments: event.item.arguments } : {}),
+          });
+        }
+        return;
+      }
+      case "item.updated": {
+        const turn = entry.activeTurn;
+        if (!turn) return;
+        const itemType = turn.itemTypes.get(event.itemId);
+        if (itemType === "agentMessage") {
+          const delta = this.#extractTextDelta(event.update, turn.assistantText);
+          if (delta) {
+            turn.assistantText += delta;
+            this.#emit({
+              type: "textDelta",
+              sessionId: entry.sessionId,
+              requestId: turn.requestId,
+              turnId: event.turnId,
+              delta,
+            });
+          }
+          return;
+        }
+        if (itemType && itemType !== "userMessage" && itemType !== "reasoning") {
+          this.#emit({
+            type: "action",
+            sessionId: entry.sessionId,
+            requestId: turn.requestId,
+            turnId: event.turnId,
+            itemId: event.itemId,
+            phase: "updated",
+            itemType,
+          });
+        }
+        return;
+      }
+      case "item.completed": {
+        const turn = entry.activeTurn;
+        if (!turn) return;
+        const { item, outcome } = event.snapshot;
+        if (item.type === "agentMessage") {
+          if (item.text.startsWith(turn.assistantText) && item.text.length > turn.assistantText.length) {
+            const remaining = item.text.slice(turn.assistantText.length);
+            turn.assistantText = item.text;
+            this.#emit({
+              type: "textDelta",
+              sessionId: entry.sessionId,
+              requestId: turn.requestId,
+              turnId: event.turnId,
+              delta: remaining,
+            });
+          } else if (!turn.assistantText && item.text) {
+            turn.assistantText = item.text;
+            this.#emit({
+              type: "textDelta",
+              sessionId: entry.sessionId,
+              requestId: turn.requestId,
+              turnId: event.turnId,
+              delta: item.text,
+            });
+          }
+          return;
+        }
+        if (this.#isActionItem(item)) {
+          const action: StoredActionRecord = {
+            ...this.#toActionRecord(item),
+            status: outcome.status,
+          };
+          turn.actions.set(item.itemId, action);
+          this.#emit({
+            type: "action",
+            sessionId: entry.sessionId,
+            requestId: turn.requestId,
+            turnId: event.turnId,
+            itemId: item.itemId,
+            phase: "completed",
+            itemType: item.type,
+            ...(action.server ? { server: action.server } : {}),
+            ...(action.tool ? { tool: action.tool } : {}),
+            ...("arguments" in item ? { arguments: item.arguments } : {}),
+            ...("output" in item && item.output !== undefined ? { output: item.output } : {}),
+            status: outcome.status,
+            ...(outcome.status === "failed" ? { error: this.#redact(outcome.error.message) } : {}),
+          });
+        }
+        return;
+      }
+      case "turn.completed": {
+        const turn = entry.activeTurn;
+        if (!turn || turn.turnId !== event.turnId) return;
+        entry.activeTurn = null;
+        await this.#history
+          .appendTurn(entry.sessionId, {
+            turnId: turn.turnId,
+            userText: turn.userText,
+            assistantText: turn.assistantText,
+            actions: [...turn.actions.values()],
+            outcome: event.outcome.status,
+            createdAtMs: turn.startedAtMs,
+          })
+          .catch(() => undefined);
+
+        if (event.outcome.status === "failed") {
+          this.#emit({
+            type: "error",
+            requestId: turn.requestId,
+            command: "send",
+            sessionId: entry.sessionId,
+            code: event.outcome.error.code,
+            message: this.#redact(event.outcome.error.message),
+          });
+        } else {
+          this.#emit({
+            type: "done",
+            requestId: turn.requestId,
+            command: "send",
+            sessionId: entry.sessionId,
+            result: {
+              turnId: turn.turnId,
+              outcome: event.outcome.status,
+              text: turn.assistantText,
+              actions: [...turn.actions.values()],
+            },
+          });
+        }
+        turn.resolve();
+        return;
+      }
+      case "session.faulted": {
+        entry.lastError = event.error;
+        if (entry.activeTurn) {
+          const turn = entry.activeTurn;
+          entry.activeTurn = null;
+          this.#emit({
+            type: "error",
+            requestId: turn.requestId,
+            command: "send",
+            sessionId: entry.sessionId,
+            code: event.error.code,
+            message: this.#redact(event.error.message),
+          });
+          turn.resolve();
+        } else {
+          this.#emit({
+            type: "error",
+            sessionId: entry.sessionId,
+            code: event.error.code,
+            message: this.#redact(event.error.message),
+          });
+        }
+        return;
+      }
+      default:
+        return;
+    }
+  }
+
+  async #handleAdapterInteraction(entry: ActiveSession, interaction: HostInteraction): Promise<void> {
+    if (interaction.type === "question") {
+      await entry.session.execute({
+        type: "interaction.respond",
+        interactionId: interaction.interactionId,
+        response: { type: "question", answers: {}, cancelled: true },
+      });
+      return;
+    }
+
+    const approvalId = `adapter-${randomUUID()}`;
+    const allowAction =
+      interaction.actions.find((action) => action.effect === "allowOnce") ??
+      interaction.actions.find((action) => action.effect !== "deny");
+    const denyAction =
+      interaction.actions.find((action) => action.effect === "deny") ?? interaction.actions[0];
+
+    const decisionPromise = new Promise<{ decision: "allow" | "deny"; reason?: string }>((resolve) => {
+      const timeout = setTimeout(() => {
+        this.#pendingApprovals.delete(approvalId);
+        resolve({ decision: "deny", reason: "Approval request timed out" });
+      }, DEFAULT_APPROVAL_TIMEOUT_MS);
+      timeout.unref();
+      this.#pendingApprovals.set(approvalId, {
+        approvalId,
+        sessionId: entry.sessionId,
+        source: "adapter",
+        resolve,
+        timeout,
+      });
+    });
+
+    this.#emit({
+      type: "approvalRequest",
+      approvalId,
+      sessionId: entry.sessionId,
+      ...(entry.activeTurn ? { requestId: entry.activeTurn.requestId } : {}),
+      toolName: interaction.title,
+      summary: interaction.description ?? interaction.title,
+      source: "adapter",
+    });
+
+    const outcome = await decisionPromise;
+    const chosenAction = outcome.decision === "allow" ? allowAction ?? denyAction : denyAction;
+    if (chosenAction) {
+      await entry.session.execute({
+        type: "interaction.respond",
+        interactionId: interaction.interactionId,
+        response: { type: "approval", actionId: chosenAction.id },
+      });
+    }
+  }
+
+  #augmentMcpServers(
+    mcpServers: Readonly<Record<string, WorkerMcpServerConfig>>,
+    sessionId: string,
+    cwd: string,
+  ): Record<string, WorkerMcpServerConfig> {
+    if (!this.#bridgeUrl) {
+      throw new Error("Approval bridge has not started");
+    }
+    const bridgeUrl = this.#bridgeUrl;
+    const result: Record<string, WorkerMcpServerConfig> = {};
+    for (const [name, config] of Object.entries(mcpServers)) {
+      if (config.transport === "stdio") {
+        result[name] = {
+          ...config,
+          env: {
+            ...(config.env ?? {}),
+            XINGMANG_APPROVAL_BRIDGE_URL: bridgeUrl,
+            XINGMANG_APPROVAL_BRIDGE_TOKEN: this.#bridgeToken,
+            XINGMANG_SESSION_ID: sessionId,
+            XINGMANG_WORKSPACE_DIR: config.cwd ?? cwd,
+          },
+        };
+      } else {
+        result[name] = {
+          ...config,
+          headers: {
+            ...(config.headers ?? {}),
+            "x-xingmang-approval-bridge-url": bridgeUrl,
+            "x-xingmang-approval-bridge-token": this.#bridgeToken,
+            "x-xingmang-session-id": sessionId,
+          },
+        };
+      }
+    }
+    return result;
+  }
+
+  async #startApprovalBridge(): Promise<void> {
+    const server = createServer((req, res) => {
+      void this.#handleBridgeRequest(req, res);
+    });
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", () => {
+        server.off("error", reject);
+        resolve();
+      });
+    });
+    const address = server.address();
+    if (!address || typeof address === "string") {
+      throw new Error("Failed to resolve approval bridge address");
+    }
+    this.#bridgeServer = server;
+    this.#bridgeUrl = `http://127.0.0.1:${String(address.port)}/approval-request`;
+  }
+
+  async #handleBridgeRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    if (req.method !== "POST" || req.url !== "/approval-request") {
+      this.#sendJson(res, 404, { error: "Not found" });
+      return;
+    }
+
+    const authHeader = req.headers.authorization ?? "";
+    const expected = `Bearer ${this.#bridgeToken}`;
+    const a = Buffer.from(authHeader, "utf8");
+    const b = Buffer.from(expected, "utf8");
+    if (a.length !== b.length || !timingSafeEqual(a, b)) {
+      this.#sendJson(res, 401, { error: "Unauthorized" });
+      return;
+    }
+
+    let rawBody = "";
+    try {
+      rawBody = await readBoundedBody(req, BRIDGE_MAX_BODY_BYTES);
+    } catch {
+      this.#sendJson(res, 413, { error: "Payload too large" });
+      return;
+    }
+
+    let jsonBody: unknown;
+    try {
+      jsonBody = JSON.parse(rawBody);
+    } catch {
+      this.#sendJson(res, 400, { error: "Invalid JSON" });
+      return;
+    }
+
+    const parsed = BRIDGE_REQUEST_SCHEMA.safeParse(jsonBody);
+    if (!parsed.success) {
+      this.#sendJson(res, 400, { error: "Invalid approval payload" });
+      return;
+    }
+
+    const payload = parsed.data;
+    const entry = this.#sessions.get(payload.sessionId);
+    if (!entry || entry.closing) {
+      this.#sendJson(res, 200, { decision: "deny", reason: "Session is not active" });
+      return;
+    }
+
+    const approvalId = `mcp-${randomUUID()}`;
+    const outcome = await new Promise<{ decision: "allow" | "deny"; reason?: string }>((resolve) => {
+      const timeout = setTimeout(() => {
+        this.#pendingApprovals.delete(approvalId);
+        resolve({ decision: "deny", reason: "Approval timed out" });
+      }, DEFAULT_APPROVAL_TIMEOUT_MS);
+      timeout.unref();
+
+      req.once("close", () => {
+        if (!res.writableEnded) {
+          clearTimeout(timeout);
+          this.#pendingApprovals.delete(approvalId);
+          resolve({ decision: "deny", reason: "Bridge client disconnected" });
+        }
+      });
+
+      this.#pendingApprovals.set(approvalId, {
+        approvalId,
+        sessionId: payload.sessionId,
+        source: "xingmang-mcp",
+        resolve,
+        timeout,
+      });
+
+      this.#emit({
+        type: "approvalRequest",
+        approvalId,
+        sessionId: payload.sessionId,
+        ...(entry.activeTurn ? { requestId: entry.activeTurn.requestId } : {}),
+        toolName: payload.toolName,
+        ...(payload.server ? { server: payload.server } : {}),
+        ...(payload.arguments !== undefined ? { arguments: payload.arguments } : {}),
+        summary: payload.summary ?? `Approve MCP tool ${payload.toolName}`,
+        source: "xingmang-mcp",
+      });
+    });
+
+    if (!res.writableEnded) {
+      this.#sendJson(res, 200, outcome);
+    }
+  }
+
+  #sendJson(res: ServerResponse, status: number, body: unknown): void {
+    res.statusCode = status;
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify(body));
+  }
+
+  async #closeSessionEntry(entry: ActiveSession): Promise<void> {
+    entry.closing = true;
+    for (const [approvalId, pending] of this.#pendingApprovals.entries()) {
+      if (pending.sessionId === entry.sessionId) {
+        clearTimeout(pending.timeout);
+        this.#pendingApprovals.delete(approvalId);
+        pending.resolve({ decision: "deny", reason: "Session closed" });
+      }
+    }
+    await entry.session.close().catch(() => undefined);
+    await entry.closedPromise.catch(() => undefined);
+    await entry.adapter.close().catch(() => undefined);
+  }
+
+  #isActionItem(item: HostItem): boolean {
+    return item.type !== "userMessage" && item.type !== "agentMessage" && item.type !== "reasoning";
+  }
+
+  #toActionRecord(item: HostItem): StoredActionRecord {
+    const base = {
+      itemId: item.itemId,
+      itemType: item.type,
+    };
+    if (item.type === "mcpToolCall") {
+      return { ...base, server: item.server, tool: item.tool };
+    }
+    if (item.type === "toolExecution") {
+      return { ...base, tool: item.toolName };
+    }
+    if (item.type === "commandExecution") {
+      return { ...base, tool: "commandExecution" };
+    }
+    return base;
+  }
+
+  #extractTextDelta(update: HostItemUpdate, currentText: string): string {
+    if (update.type === "text.append") return update.text;
+    if (update.type === "text.replace") {
+      return update.text.startsWith(currentText) ? update.text.slice(currentText.length) : update.text;
+    }
+    return "";
+  }
+
+  #emitError(command: WorkerCommand, error: unknown): void {
+    const sessionId = "sessionId" in command ? command.sessionId : undefined;
+    this.#emit({
+      type: "error",
+      requestId: command.id,
+      command: command.type,
+      ...(sessionId ? { sessionId } : {}),
+      code: "internalError",
+      message: this.#redact(error instanceof Error ? error.message : String(error)),
+    });
+  }
+
+  #emit(event: WorkerEvent): void {
+    process.stdout.write(`${JSON.stringify(event)}\n`);
+  }
+
+  #redact(text: string): string {
+    let redacted = text
+      .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]+/giu, "$1[REDACTED]")
+      .replace(/\bsk-[A-Za-z0-9_-]{8,}/gu, "[REDACTED]")
+      .replace(/(api[_-]?key\s*[:=]\s*)[^\s,;]+/giu, "$1[REDACTED]");
+    for (const secret of this.#secrets) {
+      if (secret.length >= 6 && redacted.includes(secret)) {
+        redacted = redacted.split(secret).join("[REDACTED]");
+      }
+    }
+    const home = homedir();
+    if (home && redacted.includes(home)) {
+      redacted = redacted.split(home).join("%HOME%");
+    }
+    return redacted;
+  }
+}
+
+async function readBoundedBody(req: IncomingMessage, limit: number): Promise<string> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.byteLength;
+    if (total > limit) {
+      throw new Error("Body exceeds limit");
+    }
+    chunks.push(buf);
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+async function main(): Promise<void> {
+  const worker = new CodexHostWorker();
+  await worker.start();
+
+  const rl = createInterface({
+    input: process.stdin,
+    crlfDelay: Infinity,
+  });
+
+  const pendingLines = new Set<Promise<void>>();
+
+  rl.on("line", (line) => {
+    const task = worker.handleRawLine(line).finally(() => {
+      pendingLines.delete(task);
+    });
+    pendingLines.add(task);
+  });
+
+  const closeWorker = async (): Promise<void> => {
+    await Promise.allSettled([...pendingLines]);
+    await worker.shutdown();
+    process.exit(0);
+  };
+
+  rl.once("close", () => {
+    void closeWorker();
+  });
+
+  process.once("SIGINT", () => {
+    rl.close();
+  });
+  process.once("SIGTERM", () => {
+    rl.close();
+  });
+}
+
+if (
+  process.argv[1] &&
+  fileURLToPath(import.meta.url).toLowerCase() === process.argv[1].toLowerCase()
+) {
+  main().catch((error) => {
+    process.stderr.write(
+      `[codexhost-worker] fatal error: ${error instanceof Error ? error.message : String(error)}\n`,
+    );
+    process.exit(1);
+  });
+}
