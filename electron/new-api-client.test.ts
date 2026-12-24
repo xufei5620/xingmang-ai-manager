@@ -443,6 +443,46 @@ describe('parseAccountUsageRecord', () => {
     expect(parsed).toMatchObject({ tokenName: 'xingmang-desktop-abc', group: 'default', content: 'internal detail, not surfaced' })
   })
 
+  it('reads only the logged billing source and a bounded subscription title from other', () => {
+    const row = parseAccountUsageRecord({ ...rawLog, other: JSON.stringify({
+      billing_source: 'subscription', subscription_plan_title: '  <b>测试套餐</b>  ',
+      subscription: { group: { name: 'private-group' } }, admin_info: { notes: 'private-note' },
+    }) })
+    expect(row?.details).toMatchObject({ billingType: 'subscription', subscriptionPlanTitle: '<b>测试套餐</b>' })
+    expect(JSON.stringify(row)).not.toMatch(/private-|subscription_plan_title|billing_source/)
+
+    const longTitle = '测试'.repeat(64)
+    expect(parseAccountUsageDetails({ billing_source: 'subscription', subscription_plan_title: '  ' + longTitle + '超长' }))
+      .toMatchObject({ billingType: 'subscription', subscriptionPlanTitle: longTitle })
+    const prefix = '测'.repeat(127)
+    expect(parseAccountUsageDetails({ billing_source: 'subscription', subscription_plan_title: prefix + '🌟' }))
+      .toMatchObject({ subscriptionPlanTitle: prefix })
+    const wallet = parseAccountUsageDetails({ billing_source: 'wallet', subscription_plan_title: '测试套餐' })
+    expect(wallet.billingType).toBe('balance')
+    expect(wallet).not.toHaveProperty('subscriptionPlanTitle')
+  })
+
+  it('keeps subscription charges unnamed when the title is missing, blank or not a string', () => {
+    for (const title of [undefined, null, '\t  ', 1, { name: '测试套餐' }, ['测试套餐']]) {
+      const details = parseAccountUsageDetails({ billing_source: 'subscription', subscription_plan_title: title })
+      expect(details.billingType).toBe('subscription')
+      expect(details).not.toHaveProperty('subscriptionPlanTitle')
+    }
+  })
+
+  it('never infers the source of a video charge from preferences, group, title or another backend', () => {
+    for (const source of [undefined, null, 'balance', 'wallet ', 'Subscription', 0, 1, true, ['subscription']]) {
+      const row = parseAccountUsageRecord({ ...rawLog, model_name: 'test-video', billing_source: 'wallet',
+        other: JSON.stringify({ billing_source: source, billing_preference: 'subscription_first',
+          billing_type: 1, subscription_plan_title: '测试套餐', task_id: 'test-video-task' }) })
+      expect(row?.details.billingType).toBeNull()
+      expect(row?.details).not.toHaveProperty('subscriptionPlanTitle')
+    }
+    for (const other of [undefined, '{broken', '[]', 'null']) {
+      expect(parseAccountUsageDetails(other).billingType).toBeNull()
+    }
+  })
+
   it('returns null for a malformed entry instead of throwing, so one bad row degrades gracefully', () => {
     expect(parseAccountUsageRecord({ id: 0 })).toBeNull()
     expect(parseAccountUsageRecord({})).toBeNull()
@@ -2331,6 +2371,7 @@ describe('getUsage', () => {
     const client = await authenticatedClient(fetchImpl)
     await expect(client.getUsage({ startDate: '2026-09-08', endDate: '2026-09-08', timezone: 'Asia/Shanghai' })).rejects.toThrow('不支持')
     await expect(client.getUsage({ apiKeyId: 4 })).rejects.toThrow('不支持')
+    await expect(client.getUsage({ billingType: 0 })).rejects.toThrow('不支持')
     expect(fetchImpl).not.toHaveBeenCalled()
   })
 
