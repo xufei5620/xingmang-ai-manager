@@ -98,7 +98,7 @@ import { registerAccountUsageHandlers } from './ipc/handlers/account-usage'
 import { registerAccountKeyHandlers } from './ipc/handlers/account-keys'
 import { registerAiChatHandlers } from './ipc/handlers/ai-chat'
 import { registerAiLibraryHandlers } from './ipc/handlers/ai-library'
-import { registerAiVideoHandlers } from './ipc/handlers/ai-video'
+import { createVideoStudioRequests, registerAiVideoHandlers } from './ipc/handlers/ai-video'
 import { registerDataTransferHandlers } from './ipc/handlers/data-transfer'
 import type { AccountWorksTransfer } from './data-transfer-works'
 import type { BlankCanvasProjectCreator } from './canvas-blank-project'
@@ -122,6 +122,8 @@ export interface AccountAssetLookup {
     videos: Pick<AiVideoAssetStore, 'readOwned' | 'resolveOwnedFilePath' | 'saveAs'> & Partial<Pick<AiVideoAssetStore, 'readOwnedRange'>>
   }>
 }
+
+export { createVideoStudioRequests }
 
 export interface IpcRegistrationOptions {
   realmAccounts?: import('./realm-account-service').RealmAccountService
@@ -344,6 +346,7 @@ export interface IpcRegistrationOptions {
   chatHistory?: AiChatHistoryStore
   // 视频的分镜一条一个文件（总单 #79，video-studio-project-store.ts）。出片交给服务端之前先等它写完。
   videoStudioProjects?: VideoStudioProjectStore
+  videoStudioRequests?: ReturnType<typeof createVideoStudioRequests>
   // 退出前问聊天页要的那一次存盘，回执交给它（chat-history-flush.ts）。缺省 = 回执不理。
   chatHistoryFlush?: Pick<ChatHistoryFlush, 'acknowledge'>
   chatAttachments?: ChatAttachmentService
@@ -510,19 +513,21 @@ export function registerIpcHandlers(options: IpcRegistrationOptions): () => void
   registerBackupHandlers(ctx)
   registerStorageHandlers(ctx)
   registerExtensionHandlers(ctx)
-  registerAccountHandlers(ctx)
+  const videoStudioRequests = options.videoStudioRequests ?? createVideoStudioRequests()
+  registerAccountHandlers(ctx, videoStudioRequests.cancelPending)
   registerAccelerationHandlers(ctx)
   registerAccountBillingHandlers(ctx)
   registerAccountUsageHandlers(ctx)
   registerAccountKeyHandlers(ctx)
   registerAiChatHandlers(ctx)
-  registerAiVideoHandlers(ctx)
+  registerAiVideoHandlers(ctx, videoStudioRequests)
   registerAiLibraryHandlers(ctx)
   const disposeDataTransfer = registerDataTransferHandlers(ctx)
   registerCodexRemoteHandlers(ctx)
   registerCodexRemoteWeixinHandlers(ctx)
 
   return () => {
+    videoStudioRequests.cancelPending()
     disposeConfig()
     disposeAntigravity()
     disposeRuntimeLog()

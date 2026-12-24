@@ -70,7 +70,7 @@ vi.mock('electron', () => ({
   clipboard: { writeText: electronMocks.writeText, readText: electronMocks.readText, clear: electronMocks.clearClipboard },
 }))
 
-import { registerIpcHandlers } from './ipc'
+import { createVideoStudioRequests, registerIpcHandlers } from './ipc'
 import { accelerationStateLogKey } from './ipc/handler-log'
 import { parseAppUninstallRequest, parseDiagnosticsRunOptions, parseExternalClientScanOptions, parseNodeRuntimeInstallRequest, parseUpdateDownloadOptions } from './ipc/parsers/system'
 import { parseRunningToolsProviders } from './ipc/parsers/tools'
@@ -1628,6 +1628,175 @@ describe('registerIpcHandlers', () => {
       expect(videoService.generate).not.toHaveBeenCalled()
       if (action === 'stop') await expect(generate(event, input)).resolves.toEqual(clip)
       dispose()
+    })
+
+    describe('video session isolation', () => {
+      const sid = '123e4567-e89b-42d3-a456-426614174000'
+      const origin = new URL(resolveRelaySite(undefined).accountBaseUrl!).origin
+      const storyboard = { title: '回家', shots: [{ prompt: '橘猫在雨里', caption: '下雨了' }] }
+      const stoppedClip = { status: 'rejected', reason: { message: '已取消视频请求' } }
+      const stoppedPlan = { status: 'rejected', reason: { message: '已停止生成分镜' } }
+      const stoppedRequests = [stoppedClip, stoppedPlan, stoppedClip]
+      const nextTurn = () => new Promise<void>((resolve) => setImmediate(resolve))
+
+      function deferred() {
+        let resolve!: () => void
+        const promise = new Promise<void>((done) => { resolve = done })
+        return { promise, resolve }
+      }
+
+      function setup(options: Pick<Parameters<typeof registerIpcHandlers>[0], 'accountWork' | 'videoStudioRequests'> = {}) {
+        const account = signedIn()
+        const initial = account.getSessionState()
+        let revision = 0
+        const changeSession = (userId: number | null) => {
+          // 回到 A 时连公开资料的对象都不变，只有本次登录的版本号能区分。
+          vi.mocked(account.getSessionState).mockReturnValue(userId === 7 ? initial : signedIn(userId).getSessionState())
+          vi.mocked(account.getSessionRevision).mockReturnValue(++revision)
+        }
+        vi.mocked(account.logout).mockImplementation(() => changeSession(null))
+        vi.mocked(account.switchSession).mockImplementation(async ({ userId }) => {
+          changeSession(userId)
+          return true
+        })
+        const savedAccounts = { list: vi.fn(), getSession: vi.fn(async () => ({ userId: 8, cookies: [] })), remove: vi.fn() }
+        const chatService = {
+          completeOnce: vi.fn(async () => JSON.stringify(storyboard)),
+          cancelUser: vi.fn(), cancelAll: vi.fn(), dispose: vi.fn(),
+        }
+        const videoService = videoServiceStub()
+        const assertOn = vi.fn(async () => {})
+        const idle = vi.fn(async () => {})
+        const { dispose } = register(serviceStub(), undefined, undefined, account, undefined, undefined, {
+          savedAccounts, chatService: chatService as never, videoService,
+        }, { ...options, remoteFeatures: { assertOn }, videoStudioProjects: { read: vi.fn(), write: vi.fn(), idle } })
+        const event = trustedEvent()
+        const invoke = (channel: string, ...args: unknown[]) => electronMocks.handlers.get(channel)!(event, ...args)
+        const plan = () => invoke('video-studio:plan', {
+          requestId: 'plan', group: '文字分组', model: 'gpt-6-astra', idea: '橘猫回家', shotCount: 1, secondsPerShot: 6, aspect: '9:16', captions: true,
+        })
+        const generate = (requestId: string) => invoke('video:generate', { requestId, group: '视频分组', model: 'grok-video', prompt: '海浪', seconds: '6' })
+        const revoke = (current: boolean) => {
+          vi.mocked(account.revokeLoginSession).mockImplementationOnce(async () => {
+            if (current) changeSession(null)
+            return { revokedSid: sid, current }
+          })
+          return invoke('account:revoke-login-session', sid)
+        }
+        const holdRequests = async () => {
+          // 一段已经在等草稿落盘，另两单仍在等远端开关。两个等待都不依赖计时器。
+          const saving = deferred()
+          const checking = deferred()
+          idle.mockReturnValueOnce(saving.promise)
+          const first = generate('saving')
+          await nextTurn()
+          expect(idle).toHaveBeenCalledOnce()
+          assertOn.mockReturnValueOnce(checking.promise).mockReturnValueOnce(checking.promise)
+          const pending = Promise.allSettled([first, plan(), generate('checking')])
+          expect(assertOn).toHaveBeenCalledTimes(3)
+          return { pending, release() { saving.resolve(); checking.resolve() } }
+        }
+        return { invoke, changeSession, revoke, holdRequests, assertOn, plan, generate, chatService, videoService, dispose }
+      }
+
+      it.each(['switch-saved', 'logout', 'revoke-current'])('frees pending requests on %s before either wait finishes', async (action) => {
+        const h = setup()
+        const old = await h.holdRequests()
+        if (action === 'switch-saved') await h.invoke('account:switch-saved', savedAccountId(origin, 8))
+        else if (action === 'logout') await h.invoke('account:logout')
+        else await h.revoke(true)
+        const stopped = await Promise.race([old.pending, nextTurn()])
+        if (action !== 'switch-saved') h.changeSession(7)
+
+        // 新登录复用同一窗口的请求号，旧等待晚到也不能删掉新请求或补交旧单。
+        const replacement = deferred()
+        h.assertOn.mockReturnValue(replacement.promise)
+        const fresh = Promise.allSettled([h.generate('saving'), h.plan(), h.generate('checking')])
+        old.release()
+        await nextTurn()
+        expect(stopped).toMatchObject(stoppedRequests)
+        expect(h.chatService.completeOnce).not.toHaveBeenCalled()
+        expect(h.videoService.generate).not.toHaveBeenCalled()
+        expect(h.invoke('video:cancel', 'saving')).toEqual({ canceled: true, mayStillComplete: false })
+        expect(h.videoService.cancel).not.toHaveBeenCalled()
+        replacement.resolve()
+        await expect(fresh).resolves.toMatchObject([
+          stoppedClip, { status: 'fulfilled', value: storyboard }, { status: 'fulfilled', value: clip },
+        ])
+        const expectedUserId = action === 'switch-saved' ? 8 : 7
+        expect(h.chatService.completeOnce).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ expectedUserId }))
+        expect(h.videoService.generate).toHaveBeenCalledExactlyOnceWith(101, expect.objectContaining({ requestId: 'checking', expectedUserId }), expect.any(Object))
+        h.dispose()
+      })
+
+      it('drains the account work gate during quiesce without waiting for the feature check or project save', async () => {
+        const accountWork = createAccountWorkGate({ revision: () => 0, assertReady: () => undefined })
+        const videoStudioRequests = createVideoStudioRequests()
+        const h = setup({ accountWork, videoStudioRequests })
+        const old = await h.holdRequests()
+        const idle = () => Promise.race([accountWork.whenIdle().then(() => true), nextTurn()])
+        expect(await idle()).toBeUndefined()
+        // 主进程先让旧账号的工作结束，才真正换账号。这里故意不推进登录版本号。
+        videoStudioRequests.cancelPending()
+        expect(await idle()).toBe(true)
+        await expect(old.pending).resolves.toMatchObject(stoppedRequests)
+        old.release()
+        await nextTurn()
+        expect(h.chatService.completeOnce).not.toHaveBeenCalled()
+        expect(h.videoService.generate).not.toHaveBeenCalled()
+        h.dispose()
+      })
+
+      it.each(['A-B-A', 'same-account reauthentication'])('blocks a silent revision change before handoff: %s', async (action) => {
+        const h = setup()
+        const old = await h.holdRequests()
+        h.changeSession(action === 'A-B-A' ? 8 : null)
+        h.changeSession(7)
+        old.release()
+        await expect(old.pending).resolves.toMatchObject(stoppedRequests)
+        expect(h.chatService.completeOnce).not.toHaveBeenCalled()
+        expect(h.videoService.generate).not.toHaveBeenCalled()
+        h.dispose()
+      })
+
+      it('keeps pending requests when another login is revoked', async () => {
+        const h = setup()
+        const work = await h.holdRequests()
+        await h.revoke(false)
+        work.release()
+        await expect(work.pending).resolves.toMatchObject([
+          { status: 'fulfilled', value: clip }, { status: 'fulfilled', value: storyboard }, { status: 'fulfilled', value: clip },
+        ])
+        h.dispose()
+      })
+
+      it('does not pay for a storyboard retry after the login changed during the first answer', async () => {
+        const h = setup()
+        h.chatService.completeOnce.mockImplementationOnce(async () => {
+          h.changeSession(7)
+          return '无法解析'
+        })
+        await expect(h.plan()).rejects.toThrow('已停止生成分镜')
+        expect(h.chatService.completeOnce).toHaveBeenCalledOnce()
+        h.dispose()
+      })
+
+      it('leaves a submitted clip to the service when switching accounts', async () => {
+        const h = setup()
+        const canceled = new Error('视频服务已停止等待')
+        const submitting = deferred()
+        h.videoService.generate.mockImplementationOnce(async () => { await submitting.promise; throw canceled })
+        const submitted = h.generate('submitted')
+        await nextTurn()
+        expect(h.videoService.generate).toHaveBeenCalledOnce()
+        await h.invoke('account:switch-saved', savedAccountId(origin, 8))
+        expect(h.videoService.cancelUser).toHaveBeenCalledExactlyOnceWith(7)
+        expect(h.videoService.cancel).not.toHaveBeenCalled()
+        expect(h.videoService.cancelAll).not.toHaveBeenCalled()
+        submitting.resolve()
+        await expect(submitted).rejects.toBe(canceled)
+        h.dispose()
+      })
     })
 
     it('rejects a duplicate clip and keeps service cancellation authoritative after handoff', async () => {

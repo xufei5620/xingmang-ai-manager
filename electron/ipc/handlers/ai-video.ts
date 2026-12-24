@@ -413,15 +413,30 @@ export function createAiVideoProgressForwarder(sender: WebContents, requestId: s
   }
 }
 
-export function registerAiVideoHandlers(ctx: IpcHandlerContext): void {
-  const { options, registerTrustedHandler, accountService, externalShell } = ctx
+interface VideoRequest {
+  userId: number
+  revision: number | undefined
+  controller: AbortController
+  handedOff: boolean
+}
+
+export function createVideoStudioRequests() {
   // 分镜和片段共用停止通道。片段交给视频服务后仍占着请求号，免得重发的那次挡住原来的停止请求。
-  interface VideoRequest {
-    userId: number
-    controller: AbortController
-    handedOff: boolean
-  }
   const requests = new Map<string, VideoRequest>()
+  function cancelPending(userId?: number): void {
+    for (const [key, request] of requests) {
+      if (request.handedOff || (userId !== undefined && request.userId !== userId)) continue
+      // 先释放请求号。旧请求的 finally 只清自己的记录，不影响新账号重用同一个编号。
+      requests.delete(key)
+      request.controller.abort()
+    }
+  }
+  return { requests, cancelPending }
+}
+
+export function registerAiVideoHandlers(ctx: IpcHandlerContext, studio: ReturnType<typeof createVideoStudioRequests>): void {
+  const { options, registerTrustedHandler, accountService, externalShell } = ctx
+  const { requests } = studio
   // 页面自己最多同时出三段（useVideoStudio.ts）；主进程照画布那套（canvas-window.ts）按窗口再兜一层，
   // 页面出错或被投毒时不能借这条通道连发付费视频。正常用碰不到这两个上限。
   const generation = new CanvasGenerationAdmission()
@@ -473,6 +488,14 @@ export function registerAiVideoHandlers(ctx: IpcHandlerContext): void {
     return options.audioAssets
   }
 
+  const assertCurrent = (request: VideoRequest): void => {
+    const { controller, userId, revision } = request
+    controller.signal.throwIfAborted()
+    // 即使退出后又登录了同一账号，旧请求也不能再取凭据或发起第二次计费。
+    if (currentUserIdOrNull(currentUserId) === userId && accountService.getSessionRevision?.() === revision) return
+    controller.abort()
+    controller.signal.throwIfAborted()
+  }
   const runRequest = async <T>(
     sender: WebContents, requestId: string, kind: 'plan' | 'clip', run: (request: VideoRequest) => Promise<T>,
   ): Promise<T> => {
@@ -482,14 +505,16 @@ export function registerAiVideoHandlers(ctx: IpcHandlerContext): void {
     const stopped = kind === 'plan' ? '已停止生成分镜' : '已取消视频请求'
     if (sender.isDestroyed()) throw new Error(stopped)
     observeSender(sender)
-    const request = { userId, controller: new AbortController(), handedOff: false }
+    const request: VideoRequest = {
+      userId, revision: accountService.getSessionRevision?.(), controller: new AbortController(), handedOff: false,
+    }
     const { signal } = request.controller
     requests.set(key, request)
     try {
       // 只拦新交出去的；接回上次没等到的（video:resume）照旧，那一段已经扣过钱。
       const checking = options.remoteFeatures?.assertOn('video-studio', videoStudioOffMessage)
       await (checking && raceAbort(checking, signal))
-      signal.throwIfAborted()
+      assertCurrent(request)
       return await run(request)
     } catch (error) {
       if (signal.aborted) throw new Error(stopped)
@@ -503,7 +528,8 @@ export function registerAiVideoHandlers(ctx: IpcHandlerContext): void {
     const chatService = options.chatService
     if (!chatService) throw new Error('AI聊天服务未就绪')
     const parsed = parseVideoStudioPlanInput(input)
-    return runRequest(event.sender, parsed.requestId, 'plan', async ({ userId, controller }) => {
+    return runRequest(event.sender, parsed.requestId, 'plan', async (request) => {
+      const { userId, controller } = request
       const { system, user } = buildVideoStudioPlanMessages(parsed)
       const ask = () => chatService.completeOnce({
         expectedUserId: userId,
@@ -522,6 +548,7 @@ export function registerAiVideoHandlers(ctx: IpcHandlerContext): void {
         } catch (error) {
           if (controller.signal.aborted) throw error
         }
+        assertCurrent(request)
         return parseVideoStudioPlanJson(await ask(), parsed)
       } catch (error) {
         // 分镜写到一半被截断，再问一次多半照样截断，还多扣一次钱；不重发，直接说清怎么改（D10）。
@@ -542,8 +569,9 @@ export function registerAiVideoHandlers(ctx: IpcHandlerContext): void {
       // 保存自己失败了不拦这一单（idle 不会抛），页面那边另有「存不下这份分镜」的提示。
       const saving = options.videoStudioProjects?.idle()
       await (saving && raceAbort(saving, request.controller.signal))
-      request.controller.signal.throwIfAborted()
+      assertCurrent(request)
       const asset = await generation.run(event.sender.id, () => {
+        assertCurrent(request)
         request.handedOff = true
         return videoService.generate(
           event.sender.id,
