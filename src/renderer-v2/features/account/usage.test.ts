@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { AccountDashboardData } from '../../../../electron/ipc-contract'
+import { usageDetailFixture } from '../../testing/usage-fixture'
 import { spendSegmentQuery } from './account-center'
 import {
   frequentModels,
@@ -10,6 +11,8 @@ import {
   modelShareTitle,
   quickFilterQuery,
   sub2ApiFilterId,
+  sub2ApiUsageFilterFields,
+  usageBillingSource,
   usageCalendarNote,
   usageChartScale,
   usageCost,
@@ -28,6 +31,61 @@ import {
 // 本机时间构造，换了时区跑结果也一样。
 const now = new Date(2026, 9, 15, 10, 30)
 const seconds = (date: Date) => Math.floor(date.getTime() / 1000)
+
+describe('usage billing source', () => {
+  it('uses only the recorded charge source, even if the group or model looks like a subscription', () => {
+    const record = usageDetailFixture('missing')
+    record.modelName = 'fixture-async-video'
+    expect(usageBillingSource(record)).toBe('不确定')
+    record.details.billingType = null
+    record.details.subscriptionPlanTitle = '测试套餐 A'
+    expect(usageBillingSource(record)).toBe('不确定')
+    record.details.billingType = 'balance'
+    expect(usageBillingSource(record)).toBe('API')
+    record.details.billingType = 'subscription'
+    expect(usageBillingSource(record)).toBe('订阅 · 测试套餐 A')
+    delete record.details.subscriptionPlanTitle
+    expect(usageBillingSource(record)).toBe('订阅')
+  })
+
+  it('distinguishes paid failures from refunds, top-ups, and free calls on new-api', () => {
+    const record = usageDetailFixture('missing')
+    record.details.billingType = 'subscription'
+    for (const type of [1, 3, 4, 6, 7]) {
+      expect(usageBillingSource({ ...record, type })).toBe('—')
+    }
+    for (const type of [2, 5]) {
+      expect(usageBillingSource({ ...record, type, quota: 0 })).toBe('—')
+      expect(usageBillingSource({ ...record, type, quota: 0.0001 })).toBe('订阅')
+    }
+  })
+
+  it.each([
+    { actual: null, total: null, billingType: undefined, source: '不确定' },
+    { actual: null, total: null, billingType: null, source: '不确定' },
+    { actual: null, total: 0.75, billingType: null, source: '不确定' },
+    { actual: null, total: null, billingType: 'balance', source: 'API' },
+    { actual: null, total: null, billingType: 'subscription', source: '订阅' },
+    { actual: 0, total: 0.5, billingType: 'balance', source: '—' },
+    { actual: 0.05, total: 0.1, billingType: 'subscription', source: '订阅' },
+    { actual: 0.05, total: 0.1, billingType: null, source: '不确定' },
+  ] as const)('shows $source for Sub2API billing type $billingType with actual $actual and total $total', ({ actual, total, billingType, source }) => {
+    const record = usageDetailFixture('sub2-missing')
+    record.quota = actual ?? total ?? 0
+    record.details.costs!.actual = actual
+    record.details.costs!.total = total
+    record.details.billingType = billingType
+    expect(usageBillingSource(record)).toBe(source)
+  })
+
+  it('keeps the Sub2API filter values while matching the call list labels', () => {
+    expect(sub2ApiUsageFilterFields.find((field) => field.key === 'billingType')).toEqual({
+      key: 'billingType', label: '扣费来源', options: [
+        { value: '', label: '全部来源' }, { value: '0', label: 'API' }, { value: '1', label: '订阅' },
+      ],
+    })
+  })
+})
 
 function dashboard(quota: number, models: Array<[string, number, number]>): AccountDashboardData {
   return {

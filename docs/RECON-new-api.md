@@ -34,6 +34,15 @@
 
 统一规则：管理类 `/api/*` 需 `Authorization: Bearer {access_token 或 PAT}` **并附** `New-Api-User: {user_id}`，缺一即 401。
 
+### 用量明细的扣费来源（#2578）
+
+以下依据两个项目的开源代码，**没有对两个线上定制实例实测**。每条记录只认本次扣费的明确字段。缺失、类型不对或取值未知时保留未知，不根据 `billing_preference`、当前订阅、分组或余额变化推断。
+
+- **星芒账号**（QuantumNous/new-api rc.24、rc.40、rc.44、main `69b6fd00`）。`GET /api/log/self` 的 `other.billing_source` 取字符串 `wallet`（余额）或 `subscription`（订阅）。[appendBillingInfo](https://github.com/QuantumNous/new-api/blob/69b6fd00/service/log_info_generate.go#L205-L232) 仅在扣订阅且有套餐名时写入 `other.subscription_plan_title`。普通文字、图片、音频调用会写来源。异步视频任务、任务补扣与退款、Midjourney 和违规扣费日志缺少该字段。[用户日志查询](https://github.com/QuantumNous/new-api/blob/69b6fd00/controller/log.go#L18-L37) 不支持按来源筛选。
+- **历史账号**（Wei-Shaw/sub2api `270eac69`、main `998890b2`）。`GET /api/v1/usage` 的 [`billing_type`](https://github.com/Wei-Shaw/sub2api/blob/998890b2/backend/internal/service/usage_log.go#L10-L11) 取数字 `0`（余额）或 `1`（订阅），[查询也支持按它筛选](https://github.com/Wei-Shaw/sub2api/blob/998890b2/backend/internal/handler/usage_handler.go#L177-L184)。[用量记录](https://github.com/Wei-Shaw/sub2api/blob/998890b2/backend/internal/handler/dto/types.go#L601-L689) 没有套餐名。仅在扣订阅时，优先用 [`subscription.group.name`](https://github.com/Wei-Shaw/sub2api/blob/998890b2/backend/internal/handler/dto/types.go#L769-L792)，取不到再用 `group.name`。同一分组可能对应多个套餐，不能按分组反查套餐列表。
+
+主进程统一输出 `details.billingType`（`balance`、`subscription` 或 `null`）。仅订阅可带 `details.subscriptionPlanTitle`，只接受字符串，去首尾空白后最多保留 128 个字符，空名省略。`other`、`subscription` 和 `group` 原始对象均不通过 IPC 传给界面。
+
 ## B. xm.solov.cc 实测开关（2026-08-09 单次探测；rc.22 时点快照，版本号与汇率已被文首更新块覆盖）
 
 - `system_name=星芒AI`，`setup=true`，`version=v1.0.0-rc.22-solov1`

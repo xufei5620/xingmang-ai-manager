@@ -1251,6 +1251,7 @@ dl.v2-health-more dd { margin: 0; overflow-wrap: anywhere; white-space: pre-wrap
 .v2-usage-toolbar-gap { flex: 1; }
 .v2-usage-mono { font-family: var(--mono); font-size: 12.5px; }
 .v2-usage-cell-ellipsis { display: block; max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.v2-usage-source { max-width: clamp(8em, 12vw, 14em); }
 .v2-usage-price-filters { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .v2-usage-price-filters > .xm-search { width: 180px; }
 .v2-usage-price-filters > .xm-field { width: 132px; }

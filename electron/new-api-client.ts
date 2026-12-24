@@ -8,7 +8,7 @@ import { classifyNetworkFailure, isProxyAuthFailure, isServiceUnavailableRespons
 import type { RelayBackendCapabilities, RelayBackendClient, RelayNotice, RelayNoticeBulletin, RelayNoticeBulletinType, RelayNoticeReadMode } from './relay-backend'
 import { relaySites } from './relay-sites'
 import { carryRequestDiagnostics, noteRequestDiagnostics, requestDiagnosticsOf, responseDiagnostics, type RequestDiagnostics } from './request-diagnostics'
-import { parseNewApiUsagePricing } from './usage-pricing-parser'
+import { parseNewApiUsagePricing, parseUsageBillingSource } from './usage-pricing-parser'
 import type { NewApiAccountUsagePricingTier, NewApiAccountUsageUnitPrices } from './usage-pricing-parser'
 import { isRecord } from './input-guards'
 export type { NewApiAccountUsagePricingTier, NewApiAccountUsageUnitPrices } from './usage-pricing-parser'
@@ -630,6 +630,8 @@ export interface NewApiAccountUsageDetails {
     imageOutput?: number | null
   }
   billingType?: 'balance' | 'subscription' | null
+  /** Only for a subscription charge. Sub2API reports its group name instead of a plan title. */
+  subscriptionPlanTitle?: string
   longContextBillingApplied?: boolean | null
   serviceTier?: string
   imageInputTokens?: number
@@ -2162,6 +2164,7 @@ function parseAccountUsageStreamStatus(value: unknown): NewApiAccountUsageStream
 
 export function parseAccountUsageDetails(value: unknown): NewApiAccountUsageDetails {
   const other = parseJsonRecord(value)
+  const source = other.billing_source
   return {
     cacheTokens: nonNegativeUsageNumber(other.cache_tokens),
     cacheCreationTokens: nonNegativeUsageNumber(other.cache_creation_tokens),
@@ -2182,6 +2185,10 @@ export function parseAccountUsageDetails(value: unknown): NewApiAccountUsageDeta
     matchedTier: boundedUsageString(other.matched_tier, 128),
     upstreamModelName: boundedUsageString(other.upstream_model_name, 128),
     streamStatus: parseAccountUsageStreamStatus(other.stream_status),
+    ...parseUsageBillingSource(
+      source === 'wallet' ? 'balance' : source === 'subscription' ? 'subscription' : null,
+      other.subscription_plan_title,
+    ),
     ...parseNewApiUsagePricing(other),
   }
 }
