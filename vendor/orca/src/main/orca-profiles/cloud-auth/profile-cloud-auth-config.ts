@@ -37,11 +37,27 @@ function endpoint(baseUrl: string, path: string): string {
   return new URL(path, `${baseUrl}/`).toString()
 }
 
+// XINGMANG-HOOK: M1-14a decloud guard
+declare const __XINGMANG_ORCA_DECLOUD__: boolean | undefined
+
+function isXingmangDecloudActive(env: NodeJS.ProcessEnv = process.env): boolean {
+  return (
+    (typeof __XINGMANG_ORCA_DECLOUD__ !== 'undefined' && __XINGMANG_ORCA_DECLOUD__ === true) ||
+    env.XINGMANG_ORCA_DECLOUD === '1'
+  )
+}
+
 export function getOrcaCloudAuthConfig(
   env: NodeJS.ProcessEnv = process.env,
   packaged: boolean = isPackagedOrcaBuild(),
   managed: boolean = isDeviceManaged()
 ): { configured: true; config: OrcaCloudAuthConfig } | { configured: false; setupMessage: string } {
+  if (isXingmangDecloudActive(env)) {
+    return {
+      configured: false,
+      setupMessage: 'Orca Cloud auth is disabled in Xingmang desktop build.'
+    }
+  }
   // Packaged managed builds pin first-party endpoints so local env vars cannot spoof orca-cloud.
   const effectiveEnv: NodeJS.ProcessEnv = packaged && managed ? {} : env
   // Plain HTTP token endpoints are development-only.
@@ -117,6 +133,9 @@ export function allowsPlaintextOrcaCloudSession(
   env: NodeJS.ProcessEnv = process.env,
   packaged: boolean = isPackagedOrcaBuild()
 ): boolean {
+  if (isXingmangDecloudActive(env)) {
+    return false
+  }
   return (
     env.ORCA_CLOUD_ALLOW_PLAINTEXT_SESSION === '1' && env.NODE_ENV !== 'production' && !packaged
   )
@@ -126,5 +145,8 @@ export function isOrcaCloudDevAuthEnabled(
   env: NodeJS.ProcessEnv = process.env,
   packaged: boolean = isPackagedOrcaBuild()
 ): boolean {
+  if (isXingmangDecloudActive(env)) {
+    return false
+  }
   return env.ORCA_CLOUD_DEV_AUTH === '1' && env.NODE_ENV !== 'production' && !packaged
 }

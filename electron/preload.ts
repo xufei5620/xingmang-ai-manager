@@ -279,6 +279,9 @@ const ipcInvokeChannels = {
   unbindCodexRemotePeer: 'codex-remote:unbind',
   clearCodexRemoteCredentials: 'codex-remote:clear-credentials',
   saveCodexRemoteFeishuCredentials: 'codex-remote:save-feishu-credentials',
+  getWorkbenchState: 'workbench:get-state',
+  retryWorkbenchMount: 'workbench:retry-mount',
+  pingWorkbench: 'workbench:ping',
 } as const satisfies {
   [Method in keyof XingmangInvokeContract]: XingmangInvokeContract[Method]['channel']
 }
@@ -312,6 +315,7 @@ const ipcEventChannels = {
   onProxyBypassEnded: 'network:proxy-bypass-ended',
   onRelayRouteChanged: 'network:relay-route-changed',
   onCodexRemoteStateChanged: 'codex-remote:state-changed',
+  onWorkbenchStateChanged: 'workbench:state-changed',
 } as const satisfies {
   [Method in keyof XingmangEventContract]: XingmangEventContract[Method]['channel']
 }
@@ -614,6 +618,9 @@ const xingmangApi: XingmangApi = {
   unbindCodexRemotePeer: (channel) => invoke('unbindCodexRemotePeer', channel),
   clearCodexRemoteCredentials: (channel) => invoke('clearCodexRemoteCredentials', channel),
   saveCodexRemoteFeishuCredentials: (request) => invoke('saveCodexRemoteFeishuCredentials', request),
+  getWorkbenchState: () => invoke('getWorkbenchState'),
+  retryWorkbenchMount: () => invoke('retryWorkbenchMount'),
+  pingWorkbench: () => invoke('pingWorkbench'),
   onAccountSessionChanged: (listener) => subscribe('onAccountSessionChanged', listener),
   onExternalClientInstallProgress: (listener) => subscribe('onExternalClientInstallProgress', listener),
   onAntigravityInstallProgress: (listener) => subscribe('onAntigravityInstallProgress', listener),
@@ -642,6 +649,7 @@ const xingmangApi: XingmangApi = {
   onProxyBypassEnded: (listener) => subscribe('onProxyBypassEnded', listener),
   onRelayRouteChanged: (listener) => subscribe('onRelayRouteChanged', listener),
   onCodexRemoteStateChanged: (listener) => subscribe('onCodexRemoteStateChanged', listener),
+  onWorkbenchStateChanged: (listener) => subscribe('onWorkbenchStateChanged', listener),
 }
 
 contextBridge.exposeInMainWorld('xingmang', xingmangApi)

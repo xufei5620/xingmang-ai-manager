@@ -7,7 +7,8 @@ import { app } from 'electron'
 import { createAccountWorkGate } from '../account-work-gate'
 import { AiAssetStore } from '../ai-asset-store'
 import { AiVideoAssetStore } from '../ai-video-asset-store'
-import { aiOutputFolderName } from '../ai-output-location'
+import * as aiOutputLocation from '../ai-output-location'
+import * as documentsFallback from '../documents-fallback'
 import type { RuntimeLogStore } from '../runtime-log'
 import { createGlobalVideoAssetWriter, createRealmBusinesses, type RealmBusinessesOptions } from './ai-services'
 
@@ -22,8 +23,7 @@ vi.mock('electron', () => ({
   shell: {},
 }))
 
-// The real run service starts reconciling the canvas store as soon as someone
-// subscribes; these tests only care which realms a renderer listener reaches.
+// Keep track of which realms a renderer listener reaches without running a graph.
 vi.mock('../canvas-run-service', () => ({
   createCanvasRunService: vi.fn(() => ({
     subscribe: vi.fn(() => vi.fn()),
@@ -33,14 +33,8 @@ vi.mock('../canvas-run-service', () => ({
 }))
 
 const directories: string[] = []
-// Each site tries a write into its output folder in the background as soon as
-// it is built. Removing the folder while that write is still going fails with
-// ENOTEMPTY now and then, so wait for those writes first.
-const outputProbes = vi.spyOn(AiAssetStore.prototype, 'assertWritable')
-
-afterEach(async () => {
-  await Promise.allSettled(outputProbes.mock.results.map((result) => result.value))
-  outputProbes.mockClear()
+afterEach(() => {
+  vi.restoreAllMocks()
   for (const directory of directories.splice(0)) fs.rmSync(directory, { recursive: true, force: true })
 })
 
@@ -197,33 +191,59 @@ describe('realm businesses', () => {
     }
   })
 
-  // 决定单 D107：上次「文档」不让写、作品存到了个人文件夹，这次「文档」能写了，启动后在后台挪回来。
-  it('moves works saved in the home folder back into documents once documents can be written', async () => {
+  it.each([true, false])('leaves legacy output untouched before and after sign-in (packaged: %s)', async (packaged) => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-ai-services-home-'))
     directories.push(home)
     const documents = path.join(home, 'Documents')
     fs.mkdirSync(documents)
+    const projectRoot = path.join(home, 'app')
+    const legacyOutput = path.join(home, 'old-app', 'output')
+    const homeOutput = path.join(home, aiOutputLocation.aiOutputFolderName)
+    const output = packaged ? path.join(documents, aiOutputLocation.aiOutputFolderName) : path.join(projectRoot, 'output')
     const work = path.join('user-7', '2026-11-05', `xingmang-${'b'.repeat(43)}.png`)
-    fs.mkdirSync(path.dirname(path.join(home, aiOutputFolderName, work)), { recursive: true })
-    fs.writeFileSync(path.join(home, aiOutputFolderName, work), 'png')
-    const homedir = vi.spyOn(os, 'homedir').mockReturnValue(home)
-    // The electron mock above is a plain object; only this test pretends to be the installed app.
+    for (const source of [homeOutput, legacyOutput]) {
+      fs.mkdirSync(path.dirname(path.join(source, work)), { recursive: true })
+      fs.writeFileSync(path.join(source, work), 'png')
+    }
+    vi.spyOn(os, 'homedir').mockReturnValue(home)
+    vi.spyOn(aiOutputLocation, 'resolveLegacyAiOutputRoot').mockReturnValue(packaged ? legacyOutput : null)
+    const migrate = vi.spyOn(aiOutputLocation, 'migrateLegacyAiOutput').mockResolvedValue({ moved: 0, kept: 0, failed: 0 })
+    const probeDirectory = vi.spyOn(documentsFallback, 'probeDirectoryWritableSync').mockImplementation(() => undefined)
+    const probeStore = vi.spyOn(AiAssetStore.prototype, 'assertWritable').mockResolvedValue(undefined)
+    let signedIn = false
+    const accounts = {
+      client: {
+        getSessionState: () => ({ authenticated: signedIn, account: signedIn ? { userId: 7 } : null }),
+        getSessionRevision: () => signedIn ? 1 : 0,
+      },
+      getSiteId: () => signedIn ? 'solov-api' : 'solov',
+      assertReady: () => undefined,
+    } as unknown as RealmBusinessesOptions['accounts']
     const mockedApp: { isPackaged: boolean } = app
-    mockedApp.isPackaged = true
+    mockedApp.isPackaged = packaged
     try {
-      const runtimeLog = { log: vi.fn(), exception: vi.fn() }
-      const { ensureBusiness } = create({ readDocumentsDirectory: () => documents, runtimeLog: runtimeLog as unknown as RuntimeLogStore })
-      expect(ensureBusiness('solov').aiOutputPlacement.root).toBe(path.join(documents, aiOutputFolderName))
-
-      await vi.waitFor(() => {
-        expect(runtimeLog.log).toHaveBeenCalledWith('info', 'ai-chat', 'asset.output.moved-back-to-documents', expect.any(String), { moved: 1, kept: 0, failed: 0 })
-      })
-      expect(fs.readFileSync(path.join(documents, aiOutputFolderName, work), 'utf8')).toBe('png')
-      expect(fs.existsSync(path.join(home, aiOutputFolderName))).toBe(false)
-      expect(runtimeLog.exception).not.toHaveBeenCalled()
+      const { ensureBusiness, subscribeCanvasRuns } = create({ accounts, projectRoot, readDocumentsDirectory: () => documents })
+      const initial = ensureBusiness(accounts.getSiteId())
+      expect(initial.aiOutputPlacement.root).toBe(output)
+      const unsubscribe = subscribeCanvasRuns(vi.fn())
+      signedIn = true
+      const restored = ensureBusiness(accounts.getSiteId())
+      expect(restored.aiOutputPlacement.root).toBe(path.join(output, 'realms', 'api-account'))
+      expect(restored.aiOutputSharedRoot()).toBe(output)
+      unsubscribe()
+      // The old migration queue started on a promise continuation.
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      expect.soft(probeDirectory).not.toHaveBeenCalled()
+      expect.soft(probeStore).not.toHaveBeenCalled()
+      expect.soft(migrate).not.toHaveBeenCalled()
+      expect(fs.existsSync(output)).toBe(false)
+      for (const source of [homeOutput, legacyOutput]) {
+        expect(fs.readFileSync(path.join(source, work), 'utf8')).toBe('png')
+      }
+      await restored.assetStore.assertWritable(7)
+      expect(probeStore).toHaveBeenCalledExactlyOnceWith(7)
     } finally {
       mockedApp.isPackaged = false
-      homedir.mockRestore()
     }
   })
 

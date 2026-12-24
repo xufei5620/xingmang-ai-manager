@@ -1,5 +1,15 @@
 import { getAppEnvironment } from '../../shared/app-lifecycle/app-environment'
 
+// XINGMANG-HOOK: M1-14a decloud guard
+declare const __XINGMANG_ORCA_DECLOUD__: boolean | undefined
+
+function isXingmangDecloudActive(env: NodeJS.ProcessEnv = process.env): boolean {
+  return (
+    (typeof __XINGMANG_ORCA_DECLOUD__ !== 'undefined' && __XINGMANG_ORCA_DECLOUD__ === true) ||
+    env.XINGMANG_ORCA_DECLOUD === '1'
+  )
+}
+
 const PRODUCTION_ARTIFACTS_API_URL = 'https://share.onorca.dev'
 
 function isPackaged(): boolean {
@@ -15,6 +25,9 @@ export function resolveArtifactCloudApiUrl(
   env: NodeJS.ProcessEnv = process.env,
   packaged = isPackaged()
 ): string {
+  if (isXingmangDecloudActive(env)) {
+    throw new Error('Orca artifact cloud is disabled in Xingmang desktop build.')
+  }
   const candidate = override?.trim() || env.ORCA_ARTIFACTS_API_URL?.trim()
   const url = new URL(candidate || PRODUCTION_ARTIFACTS_API_URL)
   const loopback = ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)
@@ -37,5 +50,8 @@ export function allowsArtifactCloudAuthOverride(
   env: NodeJS.ProcessEnv = process.env,
   packaged = isPackaged()
 ): boolean {
+  if (isXingmangDecloudActive(env)) {
+    return false
+  }
   return env.NODE_ENV !== 'production' && !packaged
 }

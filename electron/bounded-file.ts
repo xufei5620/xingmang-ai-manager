@@ -116,32 +116,47 @@ export async function readBoundedUtf8File(
   return (await readBoundedFile(filePath, maximumBytes, label)).toString('utf8')
 }
 
+interface OriginalReadGuard {
+  readonly originalPath: true
+  assertCurrent(): void
+}
+
 export async function readBoundedFile(
   requestedPath: string,
   maximumBytes: number,
   label: string,
+  options?: OriginalReadGuard,
 ): Promise<Buffer> {
   if (!Number.isSafeInteger(maximumBytes) || maximumBytes <= 0) {
     throw new Error(`${label}读取上限无效`)
   }
-  const filePath = resolveRelocatedPath(requestedPath)
+  // Explicitly selected originals must be checked as supplied, before any
+  // home relocation. A revoked reader may finish only its current chunk.
+  options?.assertCurrent()
+  const filePath = options?.originalPath ? requestedPath : resolveRelocatedPath(requestedPath)
   const pathBeforeOpen = await pathSnapshot(filePath, label)
+  options?.assertCurrent()
   const handle = await fs.promises.open(
     filePath,
     fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0),
   )
   try {
+    options?.assertCurrent()
     const before = await handle.stat({ bigint: true })
+    options?.assertCurrent()
     assertSingleLinkRegularFile(before, label)
     if (!sameFileSnapshot(pathBeforeOpen, before)) throw new Error(`${label}在打开期间发生变化`)
     const buffer = Buffer.allocUnsafe(readBufferSize(before, maximumBytes, label))
     let offset = 0
     while (offset < buffer.length) {
-      const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset, offset)
+      const length = options ? Math.min(1024 * 1024, buffer.length - offset) : buffer.length - offset
+      const { bytesRead } = await handle.read(buffer, offset, length, offset)
+      options?.assertCurrent()
       if (bytesRead === 0) break
       offset += bytesRead
     }
     const after = await handle.stat({ bigint: true })
+    options?.assertCurrent()
     const pathAfterRead = await pathSnapshot(filePath, label)
     if (
       offset !== buffer.length
@@ -150,6 +165,7 @@ export async function readBoundedFile(
     ) {
       throw new Error(`${label}在读取过程中发生变化`)
     }
+    options?.assertCurrent()
     return buffer
   } finally {
     await handle.close()
@@ -219,18 +235,23 @@ export async function readBoundedFileDigest(
   maximumBytes: number,
   label: string,
   headBytes = 0,
+  options?: OriginalReadGuard,
 ): Promise<BoundedFileDigest> {
   if (!Number.isSafeInteger(maximumBytes) || maximumBytes <= 0) {
     throw new Error(`${label}读取上限无效`)
   }
-  const filePath = resolveRelocatedPath(requestedPath)
+  options?.assertCurrent()
+  const filePath = options?.originalPath ? requestedPath : resolveRelocatedPath(requestedPath)
   const pathBeforeOpen = await pathSnapshot(filePath, label)
+  options?.assertCurrent()
   const handle = await fs.promises.open(
     filePath,
     fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0),
   )
   try {
+    options?.assertCurrent()
     const before = await handle.stat({ bigint: true })
+    options?.assertCurrent()
     assertSingleLinkRegularFile(before, label)
     if (!sameFileSnapshot(pathBeforeOpen, before)) throw new Error(`${label}在打开期间发生变化`)
     const size = readBufferSize(before, maximumBytes, label)
@@ -240,12 +261,14 @@ export async function readBoundedFileDigest(
     let offset = 0
     while (offset < size) {
       const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, size - offset), offset)
+      options?.assertCurrent()
       if (bytesRead === 0) break
       if (offset < head.length) buffer.copy(head, offset, 0, Math.min(bytesRead, head.length - offset))
       hash.update(buffer.subarray(0, bytesRead))
       offset += bytesRead
     }
     const after = await handle.stat({ bigint: true })
+    options?.assertCurrent()
     const pathAfterRead = await pathSnapshot(filePath, label)
     if (
       offset !== size
@@ -254,6 +277,7 @@ export async function readBoundedFileDigest(
     ) {
       throw new Error(`${label}在读取过程中发生变化`)
     }
+    options?.assertCurrent()
     return { sha256: hash.digest('hex'), size, head }
   } finally {
     await handle.close()
