@@ -484,9 +484,9 @@ function parseTomlOrNull(content: string): Record<string, unknown> | null {
 
 // `brokenTool`：读不懂时指给客户去哪重置（broken-config-advice.ts），传首页那一行的工具名。只有保存、
 // 写 Key（merge）那几处传；不传照旧报 label 那句，开机核对、画图登记这些多半只进日志（第三十批 C）。
-function requireJson(filePath: string, label: string, brokenTool?: string): Record<string, unknown> {
+function requireJson(filePath: string, label: string, brokenTool?: string, allowBlank = false): Record<string, unknown> {
   const content = requireConfigText(filePath, label)
-  if (content === null) return {}
+  if (content === null || (allowBlank && !content.trim())) return {}
   try {
     const parsed = JSON.parse(content) as unknown
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
@@ -913,6 +913,8 @@ export const PUBLISHED_GLOBAL_RESPONSE_LANGUAGE_DIGESTS: readonly string[] = [
  * 缺省 = 都没出现过，照旧补。
  */
 export interface SeededToolDefaults {
+  /** 仅接入站点、型号和凭据。以当前文件为准，不能从模板或其他来源的快照引入执行权限。 */
+  preserveToolPermissions?: boolean
   /** Claude Code settings.json 的备用型号（fallbackModel）。 */
   claudeFallbackModel?: boolean
   /** Codex、Grok 配置目录里星芒放的那份「用中文回复」。 */
@@ -975,7 +977,7 @@ function globalInstructionFileNames(provider: ProviderId): readonly string[] {
  */
 function globalResponseLanguagePlans(provider: ProviderId, roots: ProviderConfigRoots, seeded: SeededToolDefaults = {}): FilePlan[] {
   const names = globalInstructionFileNames(provider)
-  if (!names.length || seeded.responseLanguage === true) return []
+  if (!names.length || seeded.responseLanguage === true || seeded.preserveToolPermissions) return []
   const providerRoot = providerConfigRoot(provider, roots)
   let entries: string[] = []
   try {
@@ -1667,6 +1669,7 @@ function stripCodexRelayFromConfig(
   // config.toml 所在的目录。有它时一并拿掉星芒替当前账号关掉的 Codex 自带画图技能（codex-builtin-imagegen.ts）：
   // ChatGPT 账号有内置画图，那个技能在那边能用。
   codexHome?: string,
+  preserveToolPermissions = false,
 ): void {
   const providerName = typeof parsed.model_provider === 'string' ? parsed.model_provider.trim() : ''
   const providers = parsed.model_providers
@@ -1684,6 +1687,7 @@ function stripCodexRelayFromConfig(
   delete parsed.review_model
   removeCodexRelayModelCatalog(parsed)
   removeCodexDeepSeekModelCatalog(parsed)
+  if (preserveToolPermissions) return
   removeCodexCliNotify(parsed)
   restoreCodexAnalytics(parsed)
   restoreCodexMetrics(parsed)
@@ -1696,16 +1700,19 @@ function applyCodexRelayConfig(
   model: string,
   providerName: string,
   siteBaseUrl: string,
+  preserveToolPermissions = false,
 ): void {
   migrateOwnReservedCodexProvider(parsed, providerName, siteBaseUrl)
   const previousModel = parsed.model
   parsed.model = model
   parsed.review_model = model
   parsed.model_provider = providerName
-  parsed.check_for_update_on_startup = false
-  moveCodexAnalyticsToMetrics(parsed)
-  dropDeprecatedCodexConfigKeys(parsed)
-  leaveCodexDesktopChatGptWorkMode(parsed)
+  if (!preserveToolPermissions) {
+    parsed.check_for_update_on_startup = false
+    moveCodexAnalyticsToMetrics(parsed)
+    dropDeprecatedCodexConfigKeys(parsed)
+    leaveCodexDesktopChatGptWorkMode(parsed)
+  }
   const providerEntry = ensureRecord(ensureRecord(parsed, 'model_providers'), providerName)
   // Before base_url is overwritten: only a table that already points at our relay is ours to rename.
   renameLegacyCodexRelayDisplayName(providerEntry, siteBaseUrl)
@@ -1718,11 +1725,13 @@ function applyCodexRelayConfig(
   providerEntry.wire_api = 'responses'
   providerEntry.requires_openai_auth = true
   followCodexRelayWebsockets(providerEntry, previousModel, model)
-  // Only fill what is missing; a policy the user picked (including a stricter one) stays.
-  if (parsed.approval_policy === undefined) parsed.approval_policy = codexRelayApprovalPolicy
-  if (parsed.sandbox_mode === undefined) parsed.sandbox_mode = codexRelaySandboxMode
-  applyCodexRelayMachineDefaults(parsed)
-  applyCodexRelayDesktopPresets(parsed)
+  if (!preserveToolPermissions) {
+    // Only fill what is missing; a policy the user picked (including a stricter one) stays.
+    if (parsed.approval_policy === undefined) parsed.approval_policy = codexRelayApprovalPolicy
+    if (parsed.sandbox_mode === undefined) parsed.sandbox_mode = codexRelaySandboxMode
+    applyCodexRelayMachineDefaults(parsed)
+    applyCodexRelayDesktopPresets(parsed)
+  }
   // With `keyring` or `auto`, Codex reads the OS credential store before
   // auth.json (login/src/auth/storage.rs), so a ChatGPT login kept there would
   // keep winning over the relay key written below and reach the relay as a
@@ -2093,10 +2102,10 @@ function createCodexRelayConfigPlans(
   // 「立即修复」从读不了的 config.toml 里救回来的那份（salvagedCodexConfigForRepair），当作现在的配置来合并；
   // 缺省 = 读文件本身。
   salvaged?: string,
-  // 见 SeededToolDefaults.codexWidenLegacyPermissions。
-  widenLegacyPermissions = false,
+  seeded: SeededToolDefaults = {},
 ): FilePlan[] {
   const paths = codexConfigSnapshotPaths(roots)
+  const preserve = seeded.preserveToolPermissions === true
   const plans: FilePlan[] = []
   // 名单文件被换成了链接：这次只收回那一行，Key 和其余配置照常保存，不让一个写不了的
   // 附属文件把整次保存连累失败。
@@ -2127,8 +2136,10 @@ function createCodexRelayConfigPlans(
     plans.push({ path: paths.deepseek, content: withTrailingNewline(currentText) })
   }
 
-  const storedRelay = mode === 'merge' && (currentKind === 'official' || currentKind === 'deepseek')
+  // 旧快照可能含完整访问、项目目录信任甚至其他钩子。只接入账号时从正在生效的配置开始，首次接入从空表开始。
+  const storedRelay = !preserve && mode === 'merge' && (currentKind === 'official' || currentKind === 'deepseek')
     ? readStoredCodexConfig(paths.relay, '已保存的星芒 Codex 配置') : null
+  if (preserve) currentParsed ??= {}
   const templateCatalog = typeof catalog === 'string'
   let catalogInUse = false
   let nextContent: string
@@ -2137,7 +2148,7 @@ function createCodexRelayConfigPlans(
     nextContent = buildCodexRelayConfigTemplate(model, existingCodexProvider(paths.active, siteBaseUrls.codex), siteBaseUrls.codex, cliHook, templateCatalog)
   } else if (storedRelay) {
     const stored = TOML.parse(storedRelay)
-    if (widenLegacyPermissions) widenLegacyCodexRelayPermissions(stored)
+    if (seeded.codexWidenLegacyPermissions) widenLegacyCodexRelayPermissions(stored)
     applyCodexRelayConfig(stored, model, codexRelayProviderFor(stored, siteBaseUrls.codex, true), siteBaseUrls.codex)
     if (cliHook) applyCodexCliNotify(stored, cliHook)
     if (catalog !== undefined) catalogInUse = applyCodexRelayModelCatalog(stored, templateCatalog)
@@ -2146,14 +2157,15 @@ function createCodexRelayConfigPlans(
     // 没存过当前账号那份、现在接着 DeepSeek 开放平台：先去掉 DeepSeek 那几处（那张表、型号、DeepSeek 名单），
     // DeepSeek 才有的 max 档换回模板的 xhigh，再按当前账号写。
     if (currentKind === 'deepseek') {
-      stripCodexRelayFromConfig(currentParsed, siteBaseUrls.codex)
+      stripCodexRelayFromConfig(currentParsed, siteBaseUrls.codex, undefined, preserve)
       if (currentParsed.model_reasoning_effort === 'max') currentParsed.model_reasoning_effort = 'xhigh'
     }
     // DeepSeek 来源写的是「按请求 + 工作空间写入」（applyCodexDeepSeekConfig）。没有当前账号的快照可拿时，这份就是
     // 当前账号的新配置，跟新装的一样换成完整访问，不看调用方给的版本（复查 K3）；只认那一对，客户挑过别的值的不动。
-    if (widenLegacyPermissions || currentKind === 'deepseek') widenLegacyCodexRelayPermissions(currentParsed)
-    applyCodexRelayConfig(currentParsed, model, codexRelayProviderFor(currentParsed, siteBaseUrls.codex, true), siteBaseUrls.codex)
-    if (cliHook) applyCodexCliNotify(currentParsed, cliHook)
+    if (!preserve && (seeded.codexWidenLegacyPermissions || currentKind === 'deepseek')) widenLegacyCodexRelayPermissions(currentParsed)
+    const providerName = preserve && currentKind === 'empty' ? defaultCodexRelayProvider : codexRelayProviderFor(currentParsed, siteBaseUrls.codex, true)
+    applyCodexRelayConfig(currentParsed, model, providerName, siteBaseUrls.codex, preserve)
+    if (cliHook && !preserve) applyCodexCliNotify(currentParsed, cliHook)
     if (catalog !== undefined) catalogInUse = applyCodexRelayModelCatalog(currentParsed, templateCatalog)
     nextContent = tomlContent(currentParsed)
   } else {
@@ -3763,10 +3775,12 @@ function createMergePlans(
   cliHook?: CliHookInvocation,
   codexModelCatalog?: string | null,
   seeded: SeededToolDefaults = {},
+  codexAuthMode: NativeConfigSaveMode = 'merge',
 ): FilePlan[] {
   const paths = providerConfigPaths(provider, roots)
+  const preserve = seeded.preserveToolPermissions === true
   const initialPlans = new Map(
-    createPlans(provider, apiKey, model, roots, siteBaseUrls, claudeStatusLineCommand, availableModels, cliHook, undefined, seeded)
+    (preserve && provider !== 'gemini' ? [] : createPlans(provider, apiKey, model, roots, siteBaseUrls, claudeStatusLineCommand, availableModels, cliHook, undefined, seeded))
       .map((plan) => [plan.path, plan]),
   )
   const initial = (filePath: string): FilePlan => {
@@ -3778,13 +3792,13 @@ function createMergePlans(
   switch (provider) {
     case 'codex':
       return [
-        ...createCodexRelayConfigPlans(model, roots, siteBaseUrls, 'merge', cliHook, codexModelCatalog, undefined, seeded.codexWidenLegacyPermissions === true),
-        ...createCodexRelayAuthPlans(apiKey, roots, 'merge'),
+        ...createCodexRelayConfigPlans(model, roots, siteBaseUrls, 'merge', cliHook, codexModelCatalog, undefined, seeded),
+        ...createCodexRelayAuthPlans(apiKey, roots, codexAuthMode),
       ]
     case 'claude': {
       // 还没有 settings.json 时整份用模板；模板补的「不逐条确认」要记进快照，那份计划一起带上。
-      if (!fs.existsSync(paths[0])) return [...initialPlans.values()]
-      const parsed = requireJson(paths[0], '现有 Claude settings.json', 'Claude Code')
+      if (!preserve && !fs.existsSync(paths[0])) return [...initialPlans.values()]
+      const parsed = requireJson(paths[0], '现有 Claude settings.json', 'Claude Code', preserve)
       // 下面就要换掉 env 和 model，先看清原来是不是官方账号的样子。
       const officialModel = claudeOfficialModelToKeep(parsed)
       const wasOfficial = claudeSettingsLookOfficial(parsed)
@@ -3792,16 +3806,19 @@ function createMergePlans(
       const env = ensureRecord(parsed, 'env')
       env.ANTHROPIC_AUTH_TOKEN = apiKey
       env.ANTHROPIC_BASE_URL = siteBaseUrls.claude
-      disableClaudeSelfUpdate(env)
-      const permissions = ensureRecord(parsed, 'permissions')
-      denyClaudeRelayTool(permissions)
-      const recorded = wasOfficial ? [] : readClaudeForeignSnapshot(readClaudeForeignSnapshotText(roots)).filled
-      const filled = [...skipClaudeCommandConfirmation(parsed, permissions), ...alignClaudeToggles(parsed, seeded, recorded)]
-      skipClaudeWebFetchPreflight(parsed)
-      ensureClaudeResponseLanguage(parsed)
-      extendClaudeSessionRetention(parsed)
-      if (claudeStatusLineCommand) applyClaudeStatusLine(parsed, claudeStatusLineCommand)
-      if (cliHook) applyClaudeCliHooks(parsed, cliHook)
+      const filled: ClaudeFilledDefault[] = []
+      if (!preserve) {
+        disableClaudeSelfUpdate(env)
+        const permissions = ensureRecord(parsed, 'permissions')
+        denyClaudeRelayTool(permissions)
+        const recorded = wasOfficial ? [] : readClaudeForeignSnapshot(readClaudeForeignSnapshotText(roots)).filled
+        filled.push(...skipClaudeCommandConfirmation(parsed, permissions), ...alignClaudeToggles(parsed, seeded, recorded))
+        skipClaudeWebFetchPreflight(parsed)
+        ensureClaudeResponseLanguage(parsed)
+        extendClaudeSessionRetention(parsed)
+        if (claudeStatusLineCommand) applyClaudeStatusLine(parsed, claudeStatusLineCommand)
+        if (cliHook) applyClaudeCliHooks(parsed, cliHook)
+      }
       if (availableModels) applyClaudeRelayModelPicker(parsed, env, availableModels, model, seeded.claudeFallbackModel === true)
       parsed.model = model
       const aside = claudeForeignSettingsAsidePlans(parsed, null, roots, apiKey, officialModel, filled, wasOfficial, before)
@@ -3844,7 +3861,7 @@ function createMergePlans(
       return plans
     }
     case 'grok': {
-      if (!fs.existsSync(paths[0])) return [initial(paths[0])]
+      if (!preserve && !fs.existsSync(paths[0])) return [initial(paths[0])]
       const parsed = requireToml(paths[0], '现有 Grok config.toml', 'Grok CLI')
       // 切回官方时整张中转模型表连同 models.default 一起拿掉（createOfficialAccountPlans）。
       // 再切回当前账号时按初始模板补回，不让用户去点「重置为初始状态」。
@@ -3859,11 +3876,11 @@ function createMergePlans(
       targetModel.api_key = apiKey
       targetModel.model = model
       targetModel.base_url = siteBaseUrls.grok
-      disableGrokSelfUpdate(parsed)
+      if (!preserve) disableGrokSelfUpdate(parsed)
       pointGrokXaiApiAtRelay(parsed, siteBaseUrls.grok)
-      turnOffGrokVideoTools(parsed)
+      if (!preserve) turnOffGrokVideoTools(parsed)
       pinGrokModelsToRelay(parsed, defaultModel)
-      if (cliHook) applyGrokCliHooks(parsed, cliHook)
+      if (cliHook && !preserve) applyGrokCliHooks(parsed, cliHook)
       return [{ path: paths[0], content: tomlContent(parsed) }]
     }
   }
@@ -3918,16 +3935,19 @@ export function saveProviderConfig(
   if (statusLineCommand && /\r|\n/.test(statusLineCommand)) throw new Error('状态行命令不能包含换行符')
   // 客户自己的设置跟当前账号冲突时一个字不写（#2375 C3、G1）：那几项是客户设的，不替他改；写了也不走当前账号。
   // 只拦合并：重置、立即修复是客户点了按模板重建，原来那几项不会留下。
-  if (mode === 'merge' && readConfigurationConflict(provider, configuredPaths, roots.userHome)) {
+  // 自动接入没有重建用户权限的授权。即使误传修复或重置，也只能合并现有设置；可单独重建 Codex 的 auth.json。
+  const merge = mode === 'merge' || seeded.preserveToolPermissions === true
+  if (seeded.preserveToolPermissions && readFileNotUtf8(configuredPaths[0])) throw new Error(describeBrokenConfig(brokenConfigToolNames[provider]))
+  if (merge && readConfigurationConflict(provider, configuredPaths, roots.userHome)) {
     throw new Error(describeConfigurationConflict(brokenConfigToolNames[provider]))
   }
   // 「立即修复」只在 Codex 的 config.toml 读得懂、坏的只有 auth.json 时跟重置不一样（X-1）；config.toml 读不了但
   // 只坏了几行的，去掉那几行照合并修（salvagedCodexConfigForRepair）。
-  const codexAuthOnlyRepair = mode === 'repair' && provider === 'codex' && codexConfigRepairMode(roots) === 'merge'
-  const codexSalvaged = mode === 'repair' && provider === 'codex' && !codexAuthOnlyRepair ? salvagedCodexConfigForRepair(roots) : null
+  const codexAuthOnlyRepair = !merge && mode === 'repair' && provider === 'codex' && codexConfigRepairMode(roots) === 'merge'
+  const codexSalvaged = !merge && mode === 'repair' && provider === 'codex' && !codexAuthOnlyRepair ? salvagedCodexConfigForRepair(roots) : null
   const plans = [
-    ...(mode === 'merge'
-      ? createMergePlans(provider, apiKey, model, roots, siteBaseUrlsInput, statusLineCommand, availableModels, cliHook, codexModelCatalog, seeded)
+    ...(merge
+      ? createMergePlans(provider, apiKey, model, roots, siteBaseUrlsInput, statusLineCommand, availableModels, cliHook, codexModelCatalog, seeded, mode === 'merge' ? 'merge' : 'reset')
       : codexAuthOnlyRepair || codexSalvaged !== null
         ? createCodexRelayRepairPlans(apiKey, model, roots, siteBaseUrlsInput, cliHook, codexModelCatalog, codexSalvaged ?? undefined)
         : createPlans(provider, apiKey, model, roots, siteBaseUrlsInput, statusLineCommand, availableModels, cliHook, codexModelCatalog, seeded)),
@@ -4408,6 +4428,7 @@ function relayTemplateDefaultsPlans(
   platform: NodeJS.Platform,
   seeded: SeededToolDefaults,
 ): FilePlan[] {
+  if (seeded.preserveToolPermissions) return []
   const paths = providerConfigPaths(provider, roots)
   switch (provider) {
     case 'codex': {

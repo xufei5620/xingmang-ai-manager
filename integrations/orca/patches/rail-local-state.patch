@@ -1,0 +1,187 @@
+diff --git a/src/renderer/src/app-shell/chrome/resolve-zoom-target.ts b/src/renderer/src/app-shell/chrome/resolve-zoom-target.ts
+index 412dbba6239b5620533cef76939a984a13b7d91b..f71aff4c65f86418f972e45b0d0f3b939c49f506 100644
+--- a/src/renderer/src/app-shell/chrome/resolve-zoom-target.ts
++++ b/src/renderer/src/app-shell/chrome/resolve-zoom-target.ts
+@@ -1,4 +1,4 @@
+-import type { TopLevelView } from '../../../../shared/ui-chrome/ui-chrome-types'
++import type { UiViewHistory } from '@/store/slices/ui/ui-slice-contract-core'
+ import type { WorkspaceVisibleTabType } from '../../../../shared/workspace-layout/tab-groups/tab-types'
+
+ function closestFocusedElement(element: unknown, selector: string): unknown {
+@@ -38,7 +38,7 @@ export function focusedBrowserPageId(activeElement: unknown): string | null {
+
+ /** Zoom belongs to the focused surface within the current workspace. */
+ export function resolveZoomTarget(args: {
+-  activeView: TopLevelView
++  activeView: UiViewHistory
+   activeTabType: WorkspaceVisibleTabType
+   activeElement: unknown
+ }): 'terminal' | 'editor' | 'simulator' | 'chat' | 'browser' | 'ui' {
+diff --git a/src/renderer/src/app-shell/root-surfaces/AppNotificationCards.tsx b/src/renderer/src/app-shell/root-surfaces/AppNotificationCards.tsx
+index dc03d323df9546f9e6f3a1d3ffe913b5287fe2ce..7edaf15e088afc6be00b7fd79cef9f86171e7eca 100644
+--- a/src/renderer/src/app-shell/root-surfaces/AppNotificationCards.tsx
++++ b/src/renderer/src/app-shell/root-surfaces/AppNotificationCards.tsx
+@@ -5,7 +5,6 @@ import {
+ } from '../../../../shared/updater/agent-cli-update-mode'
+ import type { AppState } from '@/store/types'
+ import { Suspense, useState, type JSX } from 'react'
+-import type { TopLevelView } from '../../../../shared/ui-chrome/ui-chrome-types'
+ import { lazyWithRetry as lazy } from '@/app-shell/startup/lazy-with-retry'
+ import { CodexSharedSettingsNoticeCard } from '../../components/terminal-pane/provider-notices/codex-settings/CodexSharedSettingsNoticeCard'
+ import { AppRailIntroHost } from '../../components/app-rail/intro/AppRailIntroHost'
+@@ -93,7 +92,7 @@ export function AppNotificationCards({
+   onChatUiHereCornerCardClose,
+   onboardingClosedAt
+ }: {
+-  activeView: TopLevelView
++  activeView: AppState['activeView']
+   shouldMountUpdateCard: boolean
+   chatUiHereCornerCardOpen: boolean
+   onChatUiHereCornerCardClose: () => void
+diff --git a/src/renderer/src/app-shell/startup/active-view-persist.ts b/src/renderer/src/app-shell/startup/active-view-persist.ts
+index 03acfa78307552ebee06cf647ae027aa7af799d2..2ab052d12d088829f07a539558396654a0469bf8 100644
+--- a/src/renderer/src/app-shell/startup/active-view-persist.ts
++++ b/src/renderer/src/app-shell/startup/active-view-persist.ts
+@@ -1,17 +1,19 @@
+ import { isMainWindow } from '@/lib/workspace/ownership/window-ownership-client'
++import type { UiViewHistory } from '@/store/slices/ui/ui-slice-contract-core'
+ import type { PersistedUIState } from '../../../../shared/orca-profiles/persisted-ui-state-types'
+ import type { TopLevelView } from '../../../../shared/ui-chrome/ui-chrome-types'
+
+ type ActiveViewUnloadState = {
+-  appRailPreview?: { activeView: TopLevelView } | null
+-  activeView: TopLevelView
++  appRailPreview?: { activeView: UiViewHistory } | null
++  activeView: UiViewHistory
+   persistedUIReady: boolean
+ }
+
+ export function selectPersistedActiveView(
+   state: Pick<ActiveViewUnloadState, 'activeView' | 'appRailPreview'>
+ ): TopLevelView {
+-  return state.appRailPreview?.activeView ?? state.activeView
++  const view = state.appRailPreview?.activeView ?? state.activeView
++  return view === 'xingmang' ? 'terminal' : view
+ }
+
+ export function buildActiveViewUnloadPatch(
+diff --git a/src/renderer/src/components/app-rail/app-rail-layout.ts b/src/renderer/src/components/app-rail/app-rail-layout.ts
+index 068069a8faa81af222964dc178a6cada2c5dac20..c650d5f02cf7fb961d4f3f8767e9a830576755c0 100644
+--- a/src/renderer/src/components/app-rail/app-rail-layout.ts
++++ b/src/renderer/src/components/app-rail/app-rail-layout.ts
+@@ -1,6 +1,5 @@
+ import { isMainWindow } from '@/lib/workspace/ownership/window-ownership-client'
+ import type { GlobalSettings } from '../../../../shared/settings/global-settings-types'
+-import type { TopLevelView } from '../../../../shared/ui-chrome/ui-chrome-types'
+ import type { UISlice } from '@/store/slices/ui/ui-slice-contract'
+ import type { AppRailIntroStage } from '@/store/slices/ui/ui-slice-contract-contextual'
+
+@@ -60,7 +59,7 @@ export function selectRailPageHidesWorkspaceList(state: AppRailPageState): boole
+   )
+ }
+
+-export const showsWorkspaceSidebarForView = (v: TopLevelView): boolean =>
++export const showsWorkspaceSidebarForView = (v: UISlice['activeView']): boolean =>
+   v !== 'settings' && v !== 'activity' && v !== 'space'
+
+ /**
+diff --git a/src/renderer/src/components/editor/save/commands/editor-cmd-save-target.ts b/src/renderer/src/components/editor/save/commands/editor-cmd-save-target.ts
+index 49f8a382c85b8918c40f1ada9e46c421d1f573bc..39694cb058492fe0943ea0bfb89785cda857d970 100644
+--- a/src/renderer/src/components/editor/save/commands/editor-cmd-save-target.ts
++++ b/src/renderer/src/components/editor/save/commands/editor-cmd-save-target.ts
+@@ -1,12 +1,12 @@
+ import { FLOATING_TERMINAL_WORKTREE_ID } from '../../../../../../shared/workspace/identity/floating-workspace-id'
+ import type { Tab } from '../../../../../../shared/workspace-layout/tab-groups/tab-types'
+-import type { TopLevelView } from '../../../../../../shared/ui-chrome/ui-chrome-types'
++import type { UiViewHistory } from '@/store/slices/ui/ui-slice-contract-core'
+ import { isEditorTabContentType } from '@/store/slices/editor/tabs/editor-tab-content-type'
+
+ type EditorCmdSaveState = {
+   activeFileId: string | null
+   activeTabType: string | null
+-  activeView: TopLevelView
++  activeView: UiViewHistory
+   getActiveTab: (worktreeId: string) => Tab | null
+ }
+
+diff --git a/src/renderer/src/store/slices/ui/ui-slice-contract-core.ts b/src/renderer/src/store/slices/ui/ui-slice-contract-core.ts
+index 78fdc0fd5b5d62806bbec331d8a712672704ea8b..bc33bc720e050e069db7fdaa5a6dbeae98e9880a 100644
+--- a/src/renderer/src/store/slices/ui/ui-slice-contract-core.ts
++++ b/src/renderer/src/store/slices/ui/ui-slice-contract-core.ts
+@@ -132,18 +132,8 @@ export type NewWorkspaceDraft = {
+   compareBaseRef?: string
+ }
+
+-export type UiViewHistory =
+-  | 'terminal'
+-  | 'settings'
+-  | 'tasks'
+-  | 'activity'
+-  | 'automations'
+-  | 'space'
+-  | 'skills'
+-  | 'plugins'
+-  | 'xingmang'
+-  | 'artifacts'
+-  | 'mobile'
++// Xingmang is a local renderer page, outside the profile and paired-client view domain.
++export type UiViewHistory = TopLevelView | 'xingmang'
+
+ export type DiffNotesSendMenuOpenRequest = {
+   worktreeId: string
+@@ -183,7 +173,7 @@ export type UISliceCore = {
+   /** Session-local protection for turns explicitly marked unread. */
+   manuallyUnreadTurnsByPaneKey: Record<string, number>
+   clearManuallyUnreadTurns: (paneKeys: string[]) => void
+-  activeView: TopLevelView
++  activeView: UiViewHistory
+   previousViewBeforeTasks: Exclude<UiViewHistory, 'tasks'>
+   previousViewBeforeSettings: Exclude<UiViewHistory, 'settings'>
+   previousViewBeforeActivity: Exclude<UiViewHistory, 'activity'>
+diff --git a/src/renderer/src/store/slices/ui/ui-slice-hydration-sanitizers.ts b/src/renderer/src/store/slices/ui/ui-slice-hydration-sanitizers.ts
+index 0f70ed377bb1bcf8e328537eed57496e91adf4b8..cfe140dc646abbc8c700d749f82ed257d8c3a532 100644
+--- a/src/renderer/src/store/slices/ui/ui-slice-hydration-sanitizers.ts
++++ b/src/renderer/src/store/slices/ui/ui-slice-hydration-sanitizers.ts
+@@ -13,7 +13,6 @@ import {
+   WORKSPACE_CLEANUP_CLASSIFIER_VERSION
+ } from '../../../../../shared/workspace-cleanup/workspace-cleanup'
+ import { isTopLevelView } from '../../../../../shared/ui-chrome/top-level-view'
+-import { getXingmangShell } from '@/app-shell/platform/xingmang-shell'
+ import { isWebClientLocation } from '@/app-shell/platform/web-client-location'
+ import { resolveVisibleWorkspaceHostIds } from '../../../../../shared/workspace-view/workspace-host-visibility'
+ import { persistedUIValuesEqual } from '../../../../../shared/collections/persisted-ui-equality'
+@@ -138,10 +137,7 @@ export function sanitizeHydratedActiveView(
+   if (!isTopLevelView(value)) {
+     return 'terminal'
+   }
+-  // A paired client may receive a desktop-only view from the main window.
+-  if (value === 'xingmang' && (webClient || !getXingmangShell())) {
+-    return 'terminal'
+-  }
++  // Why: a paired web client reads the desktop's last view, but plugins run only in the desktop app.
+   if (value === 'plugins' && webClient) {
+     return 'terminal'
+   }
+diff --git a/src/shared/ui-chrome/top-level-view.ts b/src/shared/ui-chrome/top-level-view.ts
+index 99d5d5c1fc24dcc41f50d9e5abc48021057ebcfa..ca8be09667ac107355a2b9b6310b2d590e3d5dd8 100644
+--- a/src/shared/ui-chrome/top-level-view.ts
++++ b/src/shared/ui-chrome/top-level-view.ts
+@@ -10,7 +10,6 @@ const TOP_LEVEL_VIEW_LOOKUP: Record<TopLevelView, true> = {
+   space: true,
+   skills: true,
+   plugins: true,
+-  xingmang: true,
+   artifacts: true,
+   mobile: true
+ }
+diff --git a/src/shared/ui-chrome/ui-chrome-types.ts b/src/shared/ui-chrome/ui-chrome-types.ts
+index f6f64ae770d19a6d7024c4bce017ae6a7e94d136..06ba5f3abaf3c079f6e8bc96656c94a44da20d19 100644
+--- a/src/shared/ui-chrome/ui-chrome-types.ts
++++ b/src/shared/ui-chrome/ui-chrome-types.ts
+@@ -137,6 +137,5 @@ export type TopLevelView =
+   | 'space'
+   | 'skills'
+   | 'plugins'
+-  | 'xingmang'
+   | 'artifacts'
+   | 'mobile'

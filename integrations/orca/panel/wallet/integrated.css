@@ -1,0 +1,82 @@
+/* The native settings group supplies the card and heading around the account row. */
+.xm-account-strip { margin: 0; background: var(--card); }
+.xm-account-line,
+.xm-account-person,
+.xm-account-actions {
+  display: flex;
+  align-items: center;
+}
+.xm-account-line { min-height: 80px; gap: 20px; padding: 14px 20px; }
+.xm-account-person { flex: 1; gap: 12px; }
+.xm-account-avatar {
+  flex: none;
+  width: 38px;
+  height: 38px;
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--border);
+  border-radius: 50%;
+  background: var(--muted);
+  font-size: 16px;
+  font-weight: 600;
+}
+.xm-account-identity > * { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.xm-account-identity strong { font-size: 14px; }
+.xm-account-strip small { font-size: 12.5px; }
+.xm-account-actions { gap: 8px; flex-wrap: wrap; max-width: 65%; }
+.xm-account-strip .xm-account-actions > button { min-height: 34px; white-space: nowrap; padding-inline: 12px; }
+.xm-account-balance { display: grid; text-align: end; margin-right: 8px; }
+.xm-account-balance strong { font-size: 15px; }
+.xm-account-balance .xm-wallet-quiet { min-height: 22px; padding: 0 2px; }
+.xm-account-strip .xm-wallet-warning { margin: -6px 20px 0; padding-bottom: 12px; text-align: right; }
+
+@container xm-wallet (max-width: 440px) {
+  .xm-account-line { flex-direction: column; align-items: stretch; gap: 12px; padding: 14px; }
+  .xm-account-actions { max-width: 100%; }
+  .xm-account-balance { text-align: start; margin-right: auto; }
+  .xm-account-strip .xm-wallet-warning { margin-inline: 14px; }
+}
+
+/* Width matches Orca's settings column. Scrolling belongs to the view's document. */
+.xm-wallet.xm-recharge {
+  width: auto;
+  max-width: 720px;
+  box-sizing: content-box;
+  padding: 16px clamp(16px, 5vw, 32px) 36px;
+  margin-inline: auto;
+}
+.xm-recharge :is(small, p, dt, .xm-wallet-balance-label) { font-size: 12.5px; }
+.xm-recharge .xm-wallet-summary { padding: 0 0 18px; }
+.xm-recharge .xm-wallet-summary .xm-wallet-quiet { color: var(--muted-foreground); }
+.xm-recharge .xm-wallet-summary .xm-wallet-amount { font-size: 26px; }
+.xm-recharge .xm-wallet-box,
+.xm-recharge .xm-wallet-list,
+.xm-recharge .xm-wallet-records > p {
+  border: 1px solid var(--border);
+  border-radius: calc(var(--radius, 10px) + 2px);
+  background: var(--card);
+  padding: 0 20px;
+  box-shadow: 0 1px 2px color-mix(in srgb, var(--foreground) 5%, transparent);
+}
+.xm-recharge .xm-wallet-box { padding-block: 18px; margin-bottom: 28px; }
+.xm-recharge .xm-wallet-topup > p { margin-block: 0; }
+.xm-recharge .xm-wallet-topup fieldset { margin: 0 0 20px; }
+.xm-recharge .xm-wallet-topup legend { margin-bottom: 9px; font-size: 14px; }
+.xm-recharge .xm-wallet-options > :is(button, label) {
+  min-height: 36px;
+  border-radius: var(--wallet-radius);
+  padding-inline: 13px;
+}
+.xm-recharge .xm-wallet-options button { min-width: min(64px, 100%); }
+.xm-recharge .xm-wallet-bottom { padding-top: 16px; }
+.xm-recharge .xm-wallet-bottom strong { font-size: 15px; }
+.xm-recharge .xm-wallet-list li:last-child { border-bottom: 0; }
+.xm-recharge .xm-wallet-records > p { padding-block: 22px; text-align: center; }
+.xm-recharge .xm-wallet-records > .xm-wallet-row { margin-bottom: 12px; }
+.xm-recharge .xm-wallet-records .xm-wallet-actions button { min-height: 30px; }
+.xm-recharge .xm-wallet-records input[type="search"] { min-height: 30px; }
+
+@container xm-wallet (max-width: 520px) {
+  .xm-recharge :is(.xm-wallet-box, .xm-wallet-list) { padding-inline: 14px; }
+  .xm-recharge .xm-wallet-records > .xm-wallet-row { align-items: flex-start; flex-direction: column; }
+}

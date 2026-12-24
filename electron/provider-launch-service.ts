@@ -358,6 +358,10 @@ export function createProviderLaunchService(context: ServiceContext, dependencie
     target: RendererMessageTarget,
     launchOptions: { injectChinese?: boolean; accountWork?: QueuedAccountWork } = {},
   ): Promise<CodexDesktopLaunchResult> {
+    // 只负责接入的宿主不替用户补权限、改桌面偏好或开启本机调试端口。启动仍走同一安装队列。
+    if (serviceOptions.preserveToolPermissions) {
+      return launchCodexDesktopOperation(mode, target, { ...launchOptions, injectChinese: false, repairPermissionModeVisibility: false })
+    }
     // Configs created before the permission picker was introduced often omit
     // both legacy fields. Add only the missing ones, with the same values the
     // current-account template writes (config-files.ts codexRelayApprovalPolicy).
@@ -478,7 +482,7 @@ export function createProviderLaunchService(context: ServiceContext, dependencie
     // （文件损坏、只读、主目录被重定向）绝不能挡住打开：CLI 自己还会问一次。
     // 例外是文件夹里已经带着 Claude Code 自己的项目设置（D4）：那是别人写好、答了信任就会自动
     // 执行的东西，信任那一问交还给 Claude Code 自己。
-    if (!workspaceSensitivity) {
+    if (!workspaceSensitivity && !serviceOptions.preserveToolPermissions) {
       try {
         const leaveFolderTrustToCli = provider === 'claude' && await workspaceCarriesClaudeProjectSettings(workspace)
         if (leaveFolderTrustToCli) {
@@ -506,7 +510,7 @@ export function createProviderLaunchService(context: ServiceContext, dependencie
     // 都会读它。绝不覆盖已有文件；客户删掉生成的那份就不再生成（记录在
     // projectInstructionsState 里，不往客户目录写标记）；写不进去（磁盘满、只读、
     // 目录被重定向）绝不能挡住打开。
-    if (serviceOptions.projectInstructionsTemplatePath && !workspaceSensitivity) {
+    if (serviceOptions.projectInstructionsTemplatePath && !workspaceSensitivity && !serviceOptions.preserveToolPermissions) {
       try {
         const template = readProjectInstructionsTemplate(serviceOptions.projectInstructionsTemplatePath)
         const result = await ensureProjectInstructions({

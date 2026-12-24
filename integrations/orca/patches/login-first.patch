@@ -1,0 +1,470 @@
+diff --git a/src/preload/index.ts b/src/preload/index.ts
+--- a/src/preload/index.ts
++++ b/src/preload/index.ts
+@@ -1,4 +1,5 @@
+-import { contextBridge, ipcRenderer } from 'electron'
++import { contextBridge, ipcRenderer } from 'electron'
++import { subscribeToIpc } from './api/subscribe-to-ipc'
+ import { HIDDEN_WINDOW_FRAME_PUMP_STOP_CHANNEL } from '../shared/app-lifecycle/windows/hidden-window-frame-pump'
+ import { installHiddenWindowFramePump } from './renderer/hidden-window-frame-pump'
+ import type { PreloadApi } from './api-types'
+@@ -234,7 +235,11 @@
+     contextBridge.exposeInMainWorld('api', api)
+     if (process.isMainFrame && process.argv.includes('--xingmang-workbench')) {
+       contextBridge.exposeInMainWorld('xingmangShell', {
+-        present: (bounds: unknown) => ipcRenderer.send('xm-workbench:present', bounds)
++        readAccess: () => ipcRenderer.invoke('xm-workbench:access'),
++        onAccess: (receive: (state: unknown) => void) =>
++          subscribeToIpc('xm-workbench:access', (_event, state) => receive(state)),
++        recoverDevGuide: process.argv.includes('--xingmang-dev-guide'),
++        present: (bounds: unknown) => ipcRenderer.send('xm-workbench:present', bounds)
+       })
+     }
+   } catch (error) {
+diff --git a/src/renderer/src/env.d.ts b/src/renderer/src/env.d.ts
+--- a/src/renderer/src/env.d.ts
++++ b/src/renderer/src/env.d.ts
+@@ -148,7 +148,10 @@
+     | undefined
+   // oxlint-disable-next-line typescript-eslint/consistent-type-definitions -- declaration merging requires interface
+   interface Window {
+-    xingmangShell?: {
++    xingmangShell?: {
++      readAccess(): Promise<'locked' | 'ready' | 'failed'>
++      onAccess(receive: (state: 'locked' | 'ready' | 'failed') => void): () => void
++      recoverDevGuide: boolean
+       present(bounds: { x: number; y: number; width: number; height: number } | null): void
+     }
+     __paneManagers?: Map<string, PaneManager>
+diff --git a/src/main/window/createMainWindow.ts b/src/main/window/createMainWindow.ts
+--- a/src/main/window/createMainWindow.ts
++++ b/src/main/window/createMainWindow.ts
+@@ -1,5 +1,7 @@
+ import { app, BrowserWindow, nativeTheme, powerMonitor, screen } from 'electron'
+-import { createRequire } from 'node:module'
++import { createRequire } from 'node:module'
++import { isSignInRequiredByManagedPolicy } from '../orca-profiles/managed-policy/managed-policy-state'
++import { deferXingmangWindows } from './xingmang-startup'
+ import { release } from 'node:os'
+ import { dirname, join } from 'node:path'
+ import { pathToFileURL } from 'node:url'
+@@ -162,7 +164,10 @@
+           pumpHiddenFrames,
+           hasNativeTitleBarOverlay
+         ),
+-        '--xingmang-workbench'
++        '--xingmang-workbench',
++        ...(!app.isPackaged && process.env.ORCA_DEV_SHOW_FIRST_RUN_EDUCATION === '1'
++          ? ['--xingmang-dev-guide']
++          : [])
+       ]
+     }
+   })
+@@ -179,9 +184,16 @@
+   registerAppWindow(mainWindow, { kind: 'main', restore: 'window-list' })
+   const appFile = desktopRendererHtmlPath('index.html')
+   const services = createRequire(appFile)(join(dirname(appFile), '..', 'xingmang', 'host.cjs')) as {
+-    attachXingmang(window: BrowserWindow, appFile: string): () => void
+-  }
+-  services.attachXingmang(mainWindow, appFile)
++    attachXingmang(
++      window: BrowserWindow,
++      appFile: string,
++      onAccessChanged?: (ready: boolean) => void
++    ): () => void
++  }
++  const onAccessChanged = isSignInRequiredByManagedPolicy()
++    ? undefined
++    : deferXingmangWindows(mainWindow)
++  services.attachXingmang(mainWindow, appFile, onAccessChanged)
+
+   // query-session-end can be canceled, so only pause resume retirement briefly here; session-end latches crash suppression and flushes.
+   if (process.platform === 'win32') {
+diff --git a/src/main/window/window-list/app-window-list-coordinator.ts b/src/main/window/window-list/app-window-list-coordinator.ts
+--- a/src/main/window/window-list/app-window-list-coordinator.ts
++++ b/src/main/window/window-list/app-window-list-coordinator.ts
+@@ -1,4 +1,5 @@
+-import type { BrowserWindow } from 'electron'
++import type { BrowserWindow } from 'electron'
++import { xingmangWindowReady } from '../xingmang-startup'
+ import { appWindows, onAppWindowsChanged, type AppWindowEntry } from '../app-window-registry'
+ import * as boundsTracker from './window-list-bounds-tracker'
+ import type { TrackedWindowState } from './window-list-bounds-tracker'
+@@ -186,8 +187,12 @@
+     primaryWindow: BrowserWindow,
+     options?: RestoreSecondaryWindowsOptions
+   ): Promise<SequencedWindowRestoreResult> {
+-    return await this.restoreRunner.run({
+-      primaryWindow,
++    const access = xingmangWindowReady(primaryWindow)
++    if (access && !(await access)) {
++      return { aborted: true, restoredKeys: [], failedKeys: [], skippedKeys: [] }
++    }
++    return await this.restoreRunner.run({
++      primaryWindow,
+       remainingSecondaries: null,
+       hasPrunedKeys: false,
+       prepareRestore: options?.prepareRestore,
+diff --git a/src/renderer/src/main.tsx b/src/renderer/src/main.tsx
+--- a/src/renderer/src/main.tsx
++++ b/src/renderer/src/main.tsx
+@@ -4,7 +4,8 @@
+ import './assets/renderer.css'
+
+ import { StrictMode } from 'react'
+-import App from './App'
++import App from './App'
++import { XingmangAccessGate } from './components/xingmang/XingmangAccessGate'
+ import { RecoverableRenderErrorBoundary } from './components/error-boundaries/RecoverableRenderErrorBoundary'
+ import { installRendererCrashDiagnostics } from './diagnostics/crash-reporting/crash-diagnostics'
+ import { recordRendererCrashBreadcrumb } from './diagnostics/crash-reporting/crash-breadcrumb-recorder'
+@@ -78,8 +79,10 @@
+         'The app shell could not finish rendering. Retry to remount it, or relaunch Orca if the error persists.'
+       )}
+     >
+-      <App />
+-      <SkillWarningPreviewLauncher />
++      <XingmangAccessGate>
++        <App />
++        <SkillWarningPreviewLauncher />
++      </XingmangAccessGate>
+     </RecoverableRenderErrorBoundary>
+   )
+ }
+diff --git a/src/renderer/src/components/xingmang/XingmangPage.tsx b/src/renderer/src/components/xingmang/XingmangPage.tsx
+--- a/src/renderer/src/components/xingmang/XingmangPage.tsx
++++ b/src/renderer/src/components/xingmang/XingmangPage.tsx
+@@ -1,5 +1,5 @@
+ import { useLayoutEffect, useRef, useState } from 'react'
+-import { Sun } from 'lucide-react'
++import { XingmangSymbol } from './XingmangSymbol'
+ import { getXingmangShell } from '@/app-shell/platform/xingmang-shell'
+ import { registerBrowserClientPagePositionSync } from '@/components/browser-pane/host-guest/viewport/browser-client-page-position-driver'
+ import { Button } from '@/components/ui/button'
+@@ -43,7 +43,22 @@
+       const box = host.getBoundingClientRect()
+       // A peeking rail floats above the page, but cannot paint above a native view.
+       const rail = autoHideRail ? document.querySelector('[data-app-rail-auto-hide] nav') : null
+-      const left = Math.max(box.left, rail?.getBoundingClientRect().right ?? box.left)
++      let left = Math.max(box.left, rail?.getBoundingClientRect().right ?? box.left)
++      // A rail menu or tooltip covers only the left edge. Reserve that strip instead
++      // of hiding the entire native page. Other overlays still use the normal guard.
++      for (const popup of document.querySelectorAll('[data-radix-popper-content-wrapper]')) {
++        const bounds = popup.getBoundingClientRect()
++        if (
++          bounds.left <= left + 24 &&
++          bounds.right > left &&
++          box.right - bounds.right >= 400 &&
++          bounds.bottom > box.top &&
++          bounds.top < box.bottom &&
++          popup.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })
++        ) {
++          left = Math.ceil(bounds.right) + 2
++        }
++      }
+       const rect = new DOMRect(left, box.top, box.right - left, box.height)
+       const visible =
+         !pageHidden &&
+@@ -73,7 +88,12 @@
+       applied = ''
+       sync()
+     }
+-    const resize = new ResizeObserver(sync)
++    const stopAccess = shell.onAccess((access) => {
++      if (access === 'ready') {
++        restore()
++      }
++    })
++    const resize = new ResizeObserver(sync)
+     resize.observe(host)
+     const release = registerBrowserClientPagePositionSync(sync)
+     window.addEventListener('resize', sync)
+@@ -83,7 +103,8 @@
+     sync()
+     return () => {
+       disposed = true
+-      release()
++      stopAccess()
++      release()
+       resize.disconnect()
+       window.removeEventListener('resize', sync)
+       window.removeEventListener('pagehide', hide)
+@@ -110,7 +131,7 @@
+     >
+       {failed || !shell ? (
+         <>
+-          <Sun className="size-7 text-muted-foreground" aria-hidden />
++          <XingmangSymbol className="size-8" />
+           <p role="status">星芒服务暂时无法显示</p>
+           {shell ? (
+             <Button variant="outline" size="sm" onClick={() => setFailed(false)}>
+@@ -118,7 +139,12 @@
+             </Button>
+           ) : null}
+         </>
+-      ) : null}
+-    </div>
++      ) : (
++        <div aria-hidden className="flex flex-col items-center gap-3 text-muted-foreground">
++          <XingmangSymbol className="size-10" />
++          星芒账号与工具
++        </div>
++      )}
++    </div>
+   )
+ }
+diff --git a/src/main/window/xingmang-startup.ts b/src/main/window/xingmang-startup.ts
+new file mode 100644
+--- /dev/null
++++ b/src/main/window/xingmang-startup.ts
+@@ -0,0 +1,81 @@
++import type { BrowserWindow } from 'electron'
++import { showWhenAppActive } from './activation/foreground-activation-policy'
++import { appWindows, onAppWindowsChanged } from './app-window-registry'
++
++// Both desktop backends use the same window-list restore path. Do not reopen
++// a project or detached conversation over the sign-in screen on cold start.
++const pending = new WeakMap<BrowserWindow, Promise<boolean>>()
++
++export function deferXingmangWindows(primary: BrowserWindow): (ready: boolean) => void {
++  const { promise, resolve } = Promise.withResolvers<boolean>()
++  pending.set(primary, promise)
++  let allowed = false
++  const paused = new Set<BrowserWindow>()
++  const watching = new Map<BrowserWindow, () => void>()
++
++  // Preserve editors and terminals on logout. Only bring back the windows
++  // we hid ourselves, and keep subsequent show requests behind the login.
++  function watch(win: BrowserWindow): void {
++    if (win === primary || win.isDestroyed() || watching.has(win)) {
++      return
++    }
++    const guard = (): void => {
++      if (!allowed && !win.isDestroyed() && win.isVisible()) {
++        paused.add(win)
++        win.hide()
++      }
++    }
++    win.on('show', guard)
++    watching.set(win, guard)
++    guard()
++  }
++  function forget(win: BrowserWindow): void {
++    const guard = watching.get(win)
++    if (guard) {
++      win.removeListener('show', guard)
++      watching.delete(win)
++    }
++    paused.delete(win)
++  }
++  const stop = onAppWindowsChanged(({ type, entry }) => {
++    if (type === 'registered') {
++      watch(entry.window)
++    } else {
++      forget(entry.window)
++    }
++  })
++  for (const entry of appWindows()) {
++    watch(entry.window)
++  }
++  primary.once('closed', () => {
++    stop()
++    for (const win of watching.keys()) {
++      forget(win)
++    }
++    resolve(false)
++  })
++
++  return (ready) => {
++    if (primary.isDestroyed()) {
++      return
++    }
++    allowed = ready
++    if (!ready) {
++      for (const guard of watching.values()) {
++        guard()
++      }
++      return
++    }
++    resolve(true)
++    for (const win of paused) {
++      if (!win.isDestroyed()) {
++        showWhenAppActive(win)
++      }
++    }
++    paused.clear()
++  }
++}
++
++export function xingmangWindowReady(primary: BrowserWindow): Promise<boolean> | undefined {
++  return pending.get(primary)
++}
+diff --git a/src/renderer/src/components/xingmang/XingmangAccessGate.tsx b/src/renderer/src/components/xingmang/XingmangAccessGate.tsx
+new file mode 100644
+--- /dev/null
++++ b/src/renderer/src/components/xingmang/XingmangAccessGate.tsx
+@@ -0,0 +1,164 @@
++import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
++import { WindowControls } from '@/app-shell/chrome/WindowControls'
++import { hasCustomWindowControls } from '@/app-shell/chrome/app-window-chrome'
++import { useWindowControlsOverlay } from '@/app-shell/chrome/use-window-controls-overlay'
++import { useLatchedOpen } from '@/app-shell/root-surfaces/use-latched-open'
++import { dispatchWindowCloseRequest } from '@/app-shell/shutdown/window-close-request-coordinator'
++import { getXingmangShell, usesXingmangIdentity } from '@/app-shell/platform/xingmang-shell'
++import { Button } from '@/components/ui/button'
++import { XingmangSymbol } from './XingmangSymbol'
++
++type Shell = NonNullable<Window['xingmangShell']>
++type Access = Awaited<ReturnType<Shell['readAccess']>>
++
++// Older development builds silently marked onboarding complete. Offer the guide
++// once on that empty profile without resetting a dismissal or actual progress.
++async function recoverDevGuide(): Promise<void> {
++  const key = 'xingmang:dev-guide-checked'
++  if (localStorage.getItem(key) === '1') {
++    return
++  }
++  const state = await window.api.onboarding.get()
++  if (state.outcome === 'completed' && !Object.values(state.checklist).some(Boolean)) {
++    await window.api.onboarding.update({ closedAt: null, outcome: null, lastCompletedStep: -1 })
++  }
++  localStorage.setItem(key, '1')
++}
++
++export function XingmangAccessGate({ children }: { children: ReactNode }): React.JSX.Element {
++  const shell = getXingmangShell()
++  if (!shell || !usesXingmangIdentity(null)) {
++    return <>{children}</>
++  }
++  return <DesktopSignIn shell={shell}>{children}</DesktopSignIn>
++}
++
++function DesktopSignIn({
++  children,
++  shell
++}: {
++  children: ReactNode
++  shell: Shell
++}): React.JSX.Element {
++  const [access, setAccess] = useState<Access>('locked')
++  const [attempt, setAttempt] = useState(0)
++
++  useEffect(() => {
++    let disposed = false
++    let received = false
++    let pending: AbortController | undefined
++    const apply = (state: Access): void => {
++      if (disposed) {
++        return
++      }
++      pending?.abort()
++      if (state !== 'ready' || !shell.recoverDevGuide) {
++        setAccess(state)
++        return
++      }
++      const request = new AbortController()
++      pending = request
++      void recoverDevGuide()
++        .catch(() => {
++          // A missing dev marker must never prevent an authenticated user from entering.
++        })
++        .then(() => {
++          if (!request.signal.aborted) {
++            setAccess('ready')
++          }
++        })
++    }
++    const stop = shell.onAccess((state) => {
++      received = true
++      apply(state)
++    })
++    // Subscribe first so a late snapshot can never undo a newer logout or restore.
++    void shell.readAccess().then(
++      (state) => {
++        if (!received) {
++          apply(state)
++        }
++      },
++      () => {
++        if (!received) {
++          apply('failed')
++        }
++      }
++    )
++    return () => {
++      disposed = true
++      pending?.abort()
++      stop()
++    }
++  }, [attempt, shell])
++
++  const locked = access !== 'ready'
++  const entered = useLatchedOpen(!locked)
++  // Once mounted, App owns the close checkpoint even while sign-in covers it.
++  useEffect(() => {
++    if (entered) {
++      return
++    }
++    return window.api.ui.onWindowCloseRequested(dispatchWindowCloseRequest)
++  }, [entered])
++
++  return (
++    <>
++      {entered && (
++        <div className={locked ? 'invisible contents' : 'contents'} inert={locked}>
++          {children}
++        </div>
++      )}
++      {locked && (
++        <SignInCover
++          failed={access === 'failed'}
++          retry={() => {
++            setAccess('locked')
++            setAttempt((value) => value + 1)
++          }}
++        />
++      )}
++    </>
++  )
++}
++
++function SignInCover({ failed, retry }: { failed: boolean; retry: () => void }): React.JSX.Element {
++  const ref = useRef<HTMLDialogElement>(null)
++  const native = useWindowControlsOverlay()
++  // A modal also keeps portalled workspace menus out of the keyboard focus order.
++  useLayoutEffect(() => {
++    const dialog = ref.current
++    dialog?.showModal()
++    return () => dialog?.close()
++  }, [])
++
++  return (
++    <dialog
++      ref={ref}
++      className="fixed inset-0 m-0 h-screen max-h-none w-screen max-w-none flex-col border-0 bg-background p-0 text-foreground open:flex"
++      aria-label="星芒登录"
++      data-xm-sign-in
++      data-paints-over-native-views
++      onCancel={(event) => event.preventDefault()}
++    >
++      <div className="titlebar">
++        {hasCustomWindowControls && !native.active && <WindowControls closeOnly={false} />}
++      </div>
++      <main className="flex flex-1 flex-col items-center justify-center gap-3 text-sm">
++        <XingmangSymbol className="size-12" />
++        {failed ? (
++          <>
++            <p role="alert">星芒登录暂时无法打开</p>
++            <Button variant="outline" onClick={retry}>
++              重新加载
++            </Button>
++          </>
++        ) : (
++          <p role="status" className="text-muted-foreground">
++            正在打开星芒…
++          </p>
++        )}
++      </main>
++    </dialog>
++  )
++}

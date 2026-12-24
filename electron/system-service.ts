@@ -820,6 +820,12 @@ export interface SystemServiceOptions {
   windowsProcessElevated?: boolean
   platform?: NodeJS.Platform
   providerRoots?: ProviderConfigRoots
+  /** Orca 宿主只接入账号和模型，不代用户设置工具权限或信任目录。仅由主进程决定。 */
+  preserveToolPermissions?: boolean
+  /** 隔离开发版使用独立工具目录，不迁移真实用户的 Antigravity 环境变量。 */
+  isolatedToolHome?: boolean
+  /** 独立宿主没有原应用的配置授权，只能为本账号已确认的 Antigravity 网关换线。 */
+  protectExistingAntigravityConfig?: boolean
   codexEnv?: NodeJS.ProcessEnv
   inspectProviderConfig?: typeof inspectProviderConfig
   resolveCliCommand?: typeof resolveCliCommand
@@ -1246,6 +1252,8 @@ export function createSystemService(
     architecture: process.arch,
     env: process.env,
     userHome: providerRoots.userHome,
+    isolatedToolHome: serviceOptions.isolatedToolHome,
+    protectExistingConfig: serviceOptions.protectExistingAntigravityConfig,
     executionMode: context.windowsExecutionMode,
     enqueue: (key, task, options) => installationQueue.enqueue(key, task, options),
     serializeSettingsWrite: serializeConfigWrite,

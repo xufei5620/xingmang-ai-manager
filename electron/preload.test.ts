@@ -38,6 +38,23 @@ describe('main-window sandbox preload', () => {
     expect(compiled).not.toMatch(/require\(["']\.\//)
   })
 
+  it('forwards the selected desktop account and preserves the argument-free key sync', async () => {
+    const invoke = vi.fn(async () => ({ ready: [], failed: [] }))
+    let bridge: XingmangApi | undefined
+    const compiled = ts.transpileModule(preloadSource().sourceText, { compilerOptions: { module: ts.ModuleKind.CommonJS } }).outputText
+    vm.runInNewContext(compiled, {
+      exports: {},
+      require: (name: string) => {
+        if (name !== 'electron') throw new Error('Sandbox cannot load runtime modules')
+        return { ipcRenderer: { invoke }, contextBridge: { exposeInMainWorld: (_name: string, api: XingmangApi) => { bridge = api } } }
+      },
+    })
+    const request = { target: 'claudeDesktop', siteId: 'solov-api', userId: 42 } as const
+    await bridge!.syncManagedCliKeys(request)
+    await bridge!.syncManagedCliKeys()
+    expect(invoke.mock.calls).toEqual([['account:sync-managed-cli-keys', request], ['account:sync-managed-cli-keys']])
+  })
+
   it('refreshes network location with a dedicated argument-free invocation', async () => {
     const network = { publicIp: '203.0.113.9', countryCode: 'JP' }
     const invoke = vi.fn(async () => network)

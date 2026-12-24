@@ -1,0 +1,275 @@
+.xm-login {
+  --xm-login-radius: calc(var(--radius, 10px) - 2px);
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  min-width: 0;
+  width: 100%;
+  color: var(--foreground);
+  font: inherit;
+  font-size: 14px;
+  line-height: 1.5;
+  text-align: left;
+  overflow-wrap: anywhere;
+  container-type: inline-size;
+  -webkit-app-region: no-drag;
+}
+
+.xm-login *,
+.xm-login *::before,
+.xm-login *::after {
+  box-sizing: border-box;
+}
+
+.xm-login .xm-login-body {
+  width: 100%;
+  max-width: 376px;
+  min-width: 0;
+}
+
+.xm-login form,
+.xm-login fieldset,
+.xm-login p,
+.xm-login h2 {
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+  border: 0;
+}
+
+.xm-login fieldset,
+.xm-login .xm-login-document {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+}
+
+.xm-login .xm-login-heading,
+.xm-login .xm-login-input-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.xm-login h2 {
+  font-size: 20px;
+  line-height: 28px;
+  font-weight: 600;
+}
+
+.xm-login .xm-login-heading h2:only-child {
+  margin-inline: auto;
+}
+
+.xm-login button,
+.xm-login input {
+  font: inherit;
+  color: inherit;
+  border-radius: var(--xm-login-radius);
+  border: 1px solid transparent;
+  background: transparent;
+  padding: 0;
+  margin: 0;
+  min-width: 0;
+}
+
+.xm-login button {
+  cursor: pointer;
+  font-weight: 500;
+}
+
+.xm-login button:disabled,
+.xm-login input:disabled {
+  cursor: not-allowed;
+  opacity: .58;
+}
+
+.xm-login :is(button, input, article):focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+
+.xm-login .xm-login-field {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+  min-width: 0;
+  align-content: start;
+}
+
+.xm-login .xm-login-pair {
+  display: grid;
+  gap: 12px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 142px), 1fr));
+}
+
+.xm-login .xm-login-field label {
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.xm-login .xm-login-input-row input,
+.xm-login .xm-login-send {
+  min-height: 40px;
+  padding: 8px 12px;
+  border-color: var(--border);
+  background: var(--background);
+  width: 100%;
+}
+
+.xm-login input::placeholder {
+  color: var(--muted-foreground);
+  font-size: 13px;
+}
+
+.xm-login input[aria-invalid="true"] {
+  border-color: var(--destructive);
+}
+
+.xm-login .xm-login-send {
+  width: auto;
+  flex: none;
+  font-size: 13px;
+  white-space: nowrap;
+}
+
+.xm-login .xm-login-send:hover:enabled {
+  background: var(--accent);
+}
+
+.xm-login .xm-login-primary {
+  padding: 8px 12px;
+  min-height: 40px;
+  background: var(--primary);
+  color: var(--primary-foreground);
+}
+
+.xm-login .xm-login-primary:hover:enabled {
+  background: color-mix(in srgb, var(--primary) 90%, var(--background));
+}
+
+.xm-login .xm-login-link {
+  font-size: 13px;
+  color: var(--foreground);
+  border: 0;
+  text-underline-offset: 3px;
+}
+
+.xm-login .xm-login-link:hover:enabled,
+.xm-login .xm-login-footer .xm-login-link {
+  text-decoration: underline;
+}
+
+.xm-login .xm-login-agreement,
+.xm-login .xm-login-agreement label {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  font-size: 13px;
+  color: var(--muted-foreground);
+}
+
+.xm-login .xm-login-agreement label {
+  gap: 7px;
+  cursor: pointer;
+}
+
+.xm-login input[type="checkbox"] {
+  width: 15px;
+  height: 15px;
+  flex: none;
+  cursor: pointer;
+  accent-color: var(--foreground);
+}
+
+.xm-login .xm-login-footer,
+.xm-login .xm-login-note,
+.xm-login .xm-login-notice,
+.xm-login .xm-login-error {
+  font-size: 13px;
+  color: var(--muted-foreground);
+}
+
+.xm-login .xm-login-footer {
+  text-align: center;
+}
+
+.xm-login .xm-login-footer:empty {
+  display: none;
+}
+
+.xm-login .xm-login-notice {
+  padding: 10px 12px;
+  background: var(--muted);
+  border-radius: var(--xm-login-radius);
+  color: var(--foreground);
+  user-select: text;
+}
+
+.xm-login .xm-login-error {
+  color: var(--destructive);
+}
+
+.xm-login .xm-login-body:has(> .xm-login-document) {
+  max-width: 640px;
+}
+
+.xm-login .xm-login-document > .xm-login-heading {
+  position: sticky;
+  top: 0;
+  padding-block: 12px;
+  background: var(--background);
+}
+
+.xm-login .xm-login-document article {
+  min-width: 0;
+  line-height: 1.75;
+  user-select: text;
+}
+
+.xm-login .xm-login-document article :is(h1, h2, h3, h4, h5, h6) {
+  font-size: 15px;
+  font-weight: 600;
+  margin: 1em 0 .4em;
+}
+
+.xm-login .xm-login-document article :is(p, ol, ul) {
+  margin-bottom: .7em;
+}
+
+.xm-login .xm-login-document article :is(ol, ul) {
+  padding-inline-start: 1.4em;
+  list-style: revert;
+}
+
+.xm-login .xm-login-document pre {
+  white-space: pre-wrap;
+}
+
+@container (max-width: 280px) {
+  .xm-login .xm-login-input-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+}
+
+
+.xm-entry-dialog {
+  margin: auto;
+  padding: clamp(18px, 3vw, 30px);
+  width: min(436px, calc(100vw - 32px));
+  max-height: calc(100dvh - 32px);
+  overflow: auto;
+  color-scheme: light;
+  color: var(--foreground);
+  background: var(--background);
+  border-radius: 16px;
+  border: 1px solid var(--border);
+  box-shadow: 0 16px 60px rgb(10 20 40 / 18%);
+}
+.xm-entry-dialog:has(.xm-login-document) { width: min(700px, calc(100vw - 32px)); }
+.xm-entry-dialog::backdrop { background: rgb(8 19 38 / 30%); backdrop-filter: blur(5px); }
+.xm-welcome[data-theme="dark"] ~ .xm-entry-dialog { color-scheme: dark; }
+:root:has(.xm-entry-dialog[open]) { overflow: hidden; }

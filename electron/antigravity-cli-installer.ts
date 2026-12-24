@@ -111,6 +111,8 @@ export interface InstallAntigravityCliOptions {
   createTemporaryDirectory?(): Promise<string>
   verifyWindowsExecutable?(filePath: string): Promise<{ size: number; sha256Hex: string }>
   runDarwinProcess?(plan: AntigravityCliDarwinProcess): Promise<CommandResult>
+  /** 隔离开发版只按完整路径打开 agy，不往真实用户的 PATH 里加开发目录。 */
+  skipUserPath?: boolean
   ensureWindowsUserPath?(directory: string): Promise<UserPathOutcome>
   /** 只有 Windows：用户 PATH 没加上时把原因交给调用方记日志，安装照样算成。 */
   onUserPathFailed?(error: unknown): void
@@ -371,7 +373,7 @@ export async function installAntigravityCli(options: InstallAntigravityCliOption
     options.signal?.throwIfAborted()
     await placeVerifiedExecutable(staged, target, platform)
     const installed: InstalledAntigravityCli = { version: staged.version, executablePath: target.executablePath, source: staged.source }
-    if (platform === 'win32') {
+    if (platform === 'win32' && !options.skipUserPath) {
       // 程序已经核过签名放好了。PATH 没加上只影响客户自己开的终端敲 agy，星芒打开它走完整路径；
       // 以前这里一抛整次安装算失败，后面写设置也跳过了（B04）。
       try {

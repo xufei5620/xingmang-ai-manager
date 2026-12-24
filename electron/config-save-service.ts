@@ -146,7 +146,7 @@ export function withLegacyPermissionWidening(
   seeded: SeededToolDefaults,
   templateRevision: number | null,
 ): SeededToolDefaults {
-  if (provider !== 'codex' || templateRevision === null || templateRevision >= codexFullAccessTemplateRevision) return seeded
+  if (seeded.preserveToolPermissions || provider !== 'codex' || templateRevision === null || templateRevision >= codexFullAccessTemplateRevision) return seeded
   return { ...seeded, codexWidenLegacyPermissions: true }
 }
 
@@ -1094,6 +1094,7 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
   function seededFor(provider: ProviderId): SeededToolDefaults {
     const seeded = seededToolDefaults()
     return {
+      preserveToolPermissions: serviceOptions.preserveToolPermissions,
       claudeFallbackModel: provider === 'claude' && seeded.includes('claude:fallbackModel'),
       responseLanguage: (provider === 'codex' && seeded.includes('codex:response-language'))
         || (provider === 'grok' && seeded.includes('grok:response-language')),
@@ -1300,8 +1301,8 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
       const availableModels = await fetchAvailableModels(apiKey, { site: activeSite })
       if (!availableModels.includes(model)) throw new Error(`当前密钥不支持模型 ${model}，请重新检测并选择可用模型`)
       // 在 assertUnchanged 之前解析：找 node 要读 PATH，不该夹在「校验没变」和写入之间。
-      const statusLineCommand = await resolveClaudeStatusLineCommand(payload.provider)
-      const cliHook = await resolveCliHookInvocation()
+      const statusLineCommand = serviceOptions.preserveToolPermissions ? undefined : await resolveClaudeStatusLineCommand(payload.provider)
+      const cliHook = serviceOptions.preserveToolPermissions ? undefined : await resolveCliHookInvocation()
       if (previewOnboarding && payload.provider === 'codex') return { backups: [], files: [] }
       // 同上：要问一遍 Codex 命令行是哪一版，也放在「校验没变」之前。
       const codexModelCatalog = payload.provider === 'codex' ? await resolveCodexModelCatalog(availableModels, model) : undefined
@@ -1348,7 +1349,7 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
       // 整份模板刚按当前版本写过一遍，记下版本号，开机补缺省项那条路就不会再来一次。
       await configOwnership.write(payload.provider, inspectNativeProviderConfig(payload.provider), source, owner, relayTemplateRevision)
       if (!previewOnboarding) await noteSeededToolDefaults(payload.provider)
-      if (payload.provider === 'claude' && !previewOnboarding) await disableEditorClaudeLoginPrompt()
+      if (payload.provider === 'claude' && !previewOnboarding && !serviceOptions.preserveToolPermissions) await disableEditorClaudeLoginPrompt()
       if (shadowRepair) runtimeLog?.log('info', 'config', 'codex-provider.auto-repaired', '开机时把 Codex 认不出的连接设置改好了，原来的设置已备份', { provider: payload.provider })
       // 客服从日志看得出工具配置是什么时候、从哪条线路换到哪条的：只记线路 id，不记地址。
       if (followedRoute) {
@@ -1370,14 +1371,15 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
       }
       assertOwner()
       await store.setOfficialProvider(payload.provider, false)
-      if (payload.provider === 'codex') await applyXingmangAiSkillForCodexAccount(false)
+      if (payload.provider === 'codex' && !serviceOptions.preserveToolPermissions) await applyXingmangAiSkillForCodexAccount(false)
       await notifyRemoteCodexConfigChanged(payload.provider)
       managedKeyReplaced = ownership?.source === 'account' && apiKey !== before.apiKey
       return result
     })
     // #1113：星芒刚替这个工具换了 Key（撤销后换新、失效重签、换组，换账号时同步到工具也算，已知37），借它那把的
     // 外部客户端马上看一眼要不要跟着换，不等下次检测。不等它：换 Key 那一步出岔子只进日志，不算这次保存失败。
-    if (managedKeyReplaced) {
+    // 商业版只连接用户选中的工具，不连带修改借用它密钥的桌面客户端。
+    if (managedKeyReplaced && !serviceOptions.preserveToolPermissions) {
       void followManagedKeysNow().catch((error: unknown) => {
         runtimeLog?.log('warn', 'config', 'external-client.key.failed', '外部客户端的密钥这次没换成，下次检测再试', {
           provider: payload.provider, reason: credentialFailureReason(error),
@@ -1536,6 +1538,8 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
    */
   async function fillToolTemplateDefaults(backup: ((provider: ProviderId) => void) | undefined, round: TemplateFillRound, stopped: AbortSignal): Promise<ToolTemplateFillResult> {
     const filled: ProviderId[] = []
+    // 老模板还会改编辑器偏好和工具权限。型号名单和下架型号的检查独立进行。
+    if (serviceOptions.preserveToolPermissions) return { filled }
     const owner = serviceOptions.getExternalClientAccountId?.() ?? null
     if (!owner) return { filled }
     function outdated(provider: ProviderId): boolean {

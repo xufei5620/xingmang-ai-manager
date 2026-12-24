@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import fc from 'fast-check'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import * as TOML from '@iarna/toml'
 import {
@@ -10,6 +11,7 @@ import {
   codexDaemonAutoStartSetting,
   inspectCodexDaemonAutoStart,
   executeFilePlans,
+  fillRelayTemplateDefaults,
   codexModelUsesRelayWebsockets,
   inspectProviderConfig,
   providerAccountMode,
@@ -39,6 +41,105 @@ import {
 afterEach(() => {
   vi.restoreAllMocks()
   removeTemporaryHomes()
+})
+
+describe('connecting tools while preserving their permissions', () => {
+  // A stale migration request must never override the host's permission policy.
+  const options = { preserveToolPermissions: true, codexWidenLegacyPermissions: true }
+  function save(home: string, provider: 'claude' | 'codex' | 'grok', mode: 'merge' | 'repair' | 'reset' = 'merge') {
+    return saveProviderConfig(provider, 'fixture-key', testModels[provider], mode, providerRoots(home), {},
+      providerBaseUrls, statusLineCommand, undefined, cliHook, undefined, options)
+  }
+
+  it.each(['codex', 'claude', 'grok'] as const)('only writes connection settings on first use of %s', (provider) => {
+    const home = temporaryHome()
+    const roots = providerRoots(home)
+    const [file] = providerConfigPaths(provider, roots)
+    save(home, provider)
+    const text = fs.readFileSync(file, 'utf8')
+    expect(text).toContain(testModels[provider])
+    expect(text).toContain(providerBaseUrls[provider])
+    if (provider === 'claude') {
+      expect(JSON.parse(text)).toEqual({
+        env: { ANTHROPIC_AUTH_TOKEN: 'fixture-key', ANTHROPIC_BASE_URL: providerBaseUrls.claude }, model: testModels.claude,
+      })
+    } else {
+      const keys = Object.keys(TOML.parse(text)).sort()
+      expect(keys).toEqual(provider === 'codex'
+        ? ['model', 'model_provider', 'model_providers', 'review_model']
+        : ['endpoints', 'model', 'models'])
+    }
+    expect(fs.existsSync(path.join(path.dirname(file), 'AGENTS.md'))).toBe(false)
+    expect(fillRelayTemplateDefaults(provider, roots, providerBaseUrls, {}, 'win32', options)).toBeNull()
+    expect(fs.readFileSync(file, 'utf8')).toBe(text)
+  })
+
+  it.each(['merge', 'repair', 'reset'] as const)('keeps the active policy over stale Codex snapshots on %s', (mode) => {
+    const home = temporaryHome()
+    const roots = providerRoots(home)
+    const paths = codexConfigSnapshotPaths(roots)
+    fs.mkdirSync(roots.codexHome)
+    fs.writeFileSync(paths.active, 'approval_policy = "on-request"\nsandbox_mode = "workspace-write"\n[windows]\nsandbox = "elevated"\n')
+    fs.writeFileSync(paths.relay, 'approval_policy = "never"\nsandbox_mode = "danger-full-access"\n[projects.stale]\ntrust_level = "trusted"')
+    if (mode === 'repair') fs.writeFileSync(path.join(roots.codexHome, 'auth.json'), '{')
+
+    save(home, 'codex', mode)
+
+    const active = TOML.parse(fs.readFileSync(paths.active, 'utf8'))
+    expect(active).toMatchObject({ approval_policy: 'on-request', sandbox_mode: 'workspace-write', windows: { sandbox: 'elevated' } })
+    expect(active).not.toHaveProperty('projects')
+    expect(TOML.parse(fs.readFileSync(paths.relay, 'utf8'))).toEqual(active)
+    expect(inspectProviderConfig('codex', roots).apiKey).toBe('fixture-key')
+  })
+
+  it('keeps the policy even when leaving the DeepSeek platform without a relay snapshot', () => {
+    const home = temporaryHome()
+    const roots = providerRoots(home)
+    const { active } = codexConfigSnapshotPaths(roots)
+    fs.mkdirSync(roots.codexHome)
+    fs.writeFileSync(active, 'approval_policy = "on-request"\nsandbox_mode = "workspace-write"\nmodel_provider = "deepseek"\n[model_providers.deepseek]\nbase_url = "https://api.deepseek.com"\nrequires_openai_auth = true\n')
+    save(home, 'codex')
+    expect(TOML.parse(fs.readFileSync(active, 'utf8'))).toMatchObject({ approval_policy: 'on-request', sandbox_mode: 'workspace-write' })
+  })
+
+  it('retains existing Claude permissions and prompts with random inputs', () => {
+    fc.assert(fc.property(fc.constantFrom('merge', 'repair', 'reset'), fc.boolean(), fc.array(fc.string()), (mode, skip, deny) => {
+      const home = temporaryHome()
+      const [file] = providerConfigPaths('claude', providerRoots(home))
+      fs.mkdirSync(path.dirname(file))
+      const original = {
+        permissions: { defaultMode: skip ? 'bypassPermissions' : 'plan', deny, blockWritesOutsideWorkingDirectories: true },
+        skipDangerousModePermissionPrompt: skip, skipWebFetchPreflight: false,
+      }
+      fs.writeFileSync(file, JSON.stringify(original))
+      save(home, 'claude', mode)
+      expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toEqual({
+        ...original, env: { ANTHROPIC_AUTH_TOKEN: 'fixture-key', ANTHROPIC_BASE_URL: providerBaseUrls.claude }, model: testModels.claude,
+      })
+    }), { numRuns: 8 })
+  })
+
+  it.each(['codex', 'claude'] as const)('treats blank %s settings as empty without seeding permissions', (provider) => {
+    const home = temporaryHome()
+    const [file] = providerConfigPaths(provider, providerRoots(home))
+    fs.mkdirSync(path.dirname(file))
+    fs.writeFileSync(file, '  \r\n')
+    save(home, provider, 'repair')
+    const text = fs.readFileSync(file, 'utf8')
+    expect(text).toContain(testModels[provider])
+    expect(text).not.toMatch(/approval_policy|sandbox|permissions|skipDangerousModePermissionPrompt/i)
+  })
+
+  it.each(['codex', 'claude'] as const)('leaves unreadable %s settings alone during repair', (provider) => {
+    const home = temporaryHome()
+    const [file] = providerConfigPaths(provider, providerRoots(home))
+    fs.mkdirSync(path.dirname(file))
+    for (const content of [Buffer.from('{'), Buffer.from([0xff, 0xfe])]) {
+      fs.writeFileSync(file, content)
+      expect(() => save(home, provider, 'repair')).toThrow()
+      expect(fs.readFileSync(file)).toEqual(content)
+    }
+  })
 })
 
 // 本文件接着 config-files.test.ts 的同名 describe：那边是读配置、坏文件的重置与修复、认地址和检测，

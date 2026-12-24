@@ -456,6 +456,18 @@ describe('createAntigravityService install', () => {
     expect(result).toEqual({ status: { supported: true, cliInstalled: true, desktopInstalled: false, configured: true } })
   })
 
+  it.each(['win32', 'darwin'] as const)('opens an isolated CLI by path without changing user terminals on %s', async (platform) => {
+    const windows = platform === 'win32'
+    const executable = windows ? windowsCli : macCli
+    const h = harness({ platform, files: [executable], stored: writtenEnvironment, overrides: { isolatedToolHome: true } })
+    const result = await h.service.install('cli', resolveKey)
+    expect(result.status.cliInstalled).toBe(true)
+    await h.service.openCli(windows ? windowsWorkspace : macWorkspace, resolveKey)
+    if (windows) expect(h.deps.installCli).toHaveBeenCalledWith(expect.objectContaining({ skipUserPath: true }))
+    expect(h.profiles).toBe(0)
+    expect(windows ? h.windowsTerminals : h.macTerminals).toMatchObject([{ executable }])
+  })
+
   it('still writes the settings when agy is placed but Windows will not add it to the user PATH', async () => {
     const refusal = new Error('registry write refused')
     const h = harness({
@@ -1723,6 +1735,28 @@ describe('createAntigravityService follow', () => {
 describe('createAntigravityService retiring what an older version wrote', () => {
   const previousMenu = { ...writtenEnvironment, AGY_LLM_GATEWAY_MODELS: 'gemini-3.8-flash,gemini-4-argon,gemini-4-carbon,gemini-4-hydrogen,gemini-4-neon,gemini-4-neon-max' }
   const ownGateway: AntigravityEnvironmentValues = { ...writtenEnvironment, AGY_LLM_GATEWAY_URL: 'https://gateway.example.com' }
+
+  it.each(['win32', 'darwin'] as const)('never probes or retires the real user environment with an isolated tool home on %s', async (platform) => {
+    const hasWindowsEnvironment = vi.fn(async () => true)
+    const readLegacy = vi.fn(async () => previousMenu)
+    const h = harness({
+      platform, files: [windowsDesktop], directories: [macBundle], legacy: previousMenu,
+      overrides: {
+        isolatedToolHome: true, accountOwner: () => 'solov:7', saveAccountSource: async () => undefined,
+        hasWindowsEnvironment, readWindowsEnvironment: readLegacy, readMacosEnvironment: readLegacy,
+      },
+    })
+
+    await expect(h.service.inspect()).resolves.toMatchObject({ desktopInstalled: true, configured: false })
+    await h.service.follow('account-changed')
+    expect(h.writes).toEqual([])
+    await h.service.configure(resolveKey)
+    await h.service.switchSource('official', resolveKey)
+    expect(h.writes).toEqual([writtenEnvironment])
+    expect(hasWindowsEnvironment).not.toHaveBeenCalled()
+    expect(readLegacy).not.toHaveBeenCalled()
+    expect(h.legacyClears).toEqual([])
+  })
 
   it('moves the old values into the config file on the first look, takes them away, and tells the window once', async () => {
     const onFollowed = vi.fn()

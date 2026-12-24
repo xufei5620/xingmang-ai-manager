@@ -532,6 +532,13 @@ export type AccountRevokeLoginSessionResult = NewApiRevokeLoginSessionResult
 export type AccountRevokeOtherLoginSessionsResult = NewApiRevokeOtherLoginSessionsResult
 export type AccountManagedCliKeysResult = ManagedCliKeySyncSummary
 
+/** 商业版首次连接 Claude Desktop。站点和用户仅用来核对发起操作时的账号，不能用来选择签发账号。 */
+export interface AccountManagedCliKeySyncInput {
+  target: 'claudeDesktop'
+  siteId: AccountSiteId
+  userId: number
+}
+
 /** 首页「画图技能为旧版本」那句点「更新」的结果（「星芒画图 skill 优化需求」A3）。 */
 export interface AccountImageSkillUpdateResult {
   /** 客户改过的文件都已另存备份并换成这一版。 */
@@ -1731,7 +1738,7 @@ export interface XingmangInvokeContract {
     [planId: number],
     AccountSubscriptionPurchaseResult
   >
-  syncManagedCliKeys: IpcInvokeDefinition<'account:sync-managed-cli-keys', [], AccountManagedCliKeysResult>
+  syncManagedCliKeys: IpcInvokeDefinition<'account:sync-managed-cli-keys', [input?: AccountManagedCliKeySyncInput], AccountManagedCliKeysResult>
   updateImageSkill: IpcInvokeDefinition<'account:update-image-skill', [], AccountImageSkillUpdateResult>
   configureManagedCliKeys: IpcInvokeDefinition<
     'account:configure-managed-clis',

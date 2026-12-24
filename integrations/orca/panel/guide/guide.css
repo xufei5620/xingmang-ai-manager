@@ -1,0 +1,76 @@
+.xm-commands { margin-block-end: 28px; }
+.xm-install-list {
+  --edge: #e4e4e7;
+  --ink: #171717;
+  --paper: #fff;
+  --subtle: #66666c;
+  --alert: #b42318;
+  background-color: var(--paper);
+  color: var(--ink);
+  color-scheme: light;
+  font-size: 14px;
+  line-height: 1.45;
+  min-height: 60px;
+  padding: 0 14px;
+  -webkit-app-region: no-drag;
+  overflow-wrap: anywhere;
+}
+.xm-install-list[data-dark="true"] {
+  --edge: #383838;
+  --ink: #fafafa;
+  --paper: #101010;
+  --subtle: #b4b4bc;
+  --alert: #ffa296;
+  color-scheme: dark;
+}
+.xm-install-header, .xm-install-line, .xm-install-name, .xm-install-status, .xm-install-list button {
+  display: flex;
+  align-items: center;
+}
+.xm-install-row { display: grid; align-content: center; min-height: 60px; gap: 4px; padding: 10px 0; }
+/* Fit both lines inside the original row, even before the native viewport resizes. */
+.xm-install-row[data-state="busy"] { gap: 2px; padding-block: 5px; }
+.xm-install-header { gap: 14px; min-width: 0; min-height: 32px; }
+.xm-install-icon { flex: none; display: grid; place-items: center; }
+.xm-install-line { flex: 1; min-width: 0; justify-content: space-between; gap: 12px; }
+.xm-install-name { gap: 10px; flex-wrap: wrap; }
+.xm-install-list strong { font-weight: 550; }
+.xm-install-name small, .xm-install-status, .xm-install-note { color: var(--subtle); font-size: 12px; }
+.xm-install-status { gap: 5px; text-align: right; }
+.xm-install-status svg { flex: none; }
+.xm-install-note { margin-inline-start: 32px; padding-bottom: 10px; }
+.xm-install-note[role="alert"] { color: var(--alert); }
+.xm-install-list button {
+  flex: none;
+  justify-content: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 0 11px;
+  font-size: 12px;
+  font-weight: 500;
+  border: 1px solid var(--edge);
+  border-radius: 8px;
+  color: var(--ink);
+  background-color: var(--paper);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.xm-install-list button[data-action="apply"] { color: var(--paper); background: var(--ink); border-color: var(--ink); }
+.xm-install-list button:hover { opacity: .8; }
+.xm-install-list button:disabled { opacity: .5; cursor: default; }
+.xm-install-meter { display: flex; align-items: center; gap: 10px; margin-inline-start: 32px; }
+.xm-install-meter span { font-size: 12px; line-height: 16px; font-variant-numeric: tabular-nums; text-align: right; min-width: 36px; }
+.xm-install-progress { display: block; flex: 1; min-width: 0; height: 5px; appearance: none; }
+.xm-install-progress::-webkit-progress-bar { background: var(--edge); border-radius: 6px; }
+.xm-install-progress::-webkit-progress-value { background: var(--ink); border-radius: 6px; }
+@media (max-width: 620px) {
+  .xm-install-list { padding-inline: 10px; }
+  .xm-install-header, .xm-install-line { gap: 8px; }
+  .xm-install-name { gap: 2px 6px; }
+  .xm-install-name small { flex-basis: 100%; }
+  .xm-install-note, .xm-install-meter { margin-inline-start: 26px; }
+}
+@media (max-width: 440px) {
+  .xm-install-line { flex-direction: column; align-items: start; gap: 2px; }
+  .xm-install-status { text-align: left; }
+}

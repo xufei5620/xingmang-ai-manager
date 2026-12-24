@@ -6,6 +6,7 @@ import type {
   AccountKeyCreateInput,
   AccountKeyUpdateInput,
   AccountManagedCliConfigurationInput,
+  AccountManagedCliKeySyncInput,
 } from '../../ipc-contract'
 import type { NewApiAccountKeysQuery } from '../../new-api-client'
 import { parseOptionalAccountUsageText } from './account-usage'
@@ -43,6 +44,16 @@ export function parseAccountRevokeKeyId(value: unknown): number {
     throw new Error('密钥 ID 格式错误')
   }
   return value
+}
+
+export function parseClaudeDesktopKeySyncInput(args: readonly unknown[]): AccountManagedCliKeySyncInput {
+  const [input] = args
+  if (args.length !== 1 || !isRecord(input) || Object.keys(input).some((key) => !['target', 'siteId', 'userId'].includes(key))
+    || input.target !== 'claudeDesktop' || (input.siteId !== 'solov' && input.siteId !== 'solov-api')
+    || typeof input.userId !== 'number' || !Number.isSafeInteger(input.userId) || input.userId <= 0) {
+    throw new Error('Claude Desktop 连接参数无效')
+  }
+  return { target: input.target, siteId: input.siteId, userId: input.userId }
 }
 
 export function parseManagedCliConfigurationInput(value: unknown): AccountManagedCliConfigurationInput {

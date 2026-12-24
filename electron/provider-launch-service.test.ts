@@ -4,6 +4,7 @@ import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AppSettingsStore } from './app-settings'
 import { trustedCommandEnvironment } from './command-runner'
+import { providerBaseUrls } from './catalog'
 import {
   createProviderLaunchService,
   interactiveTerminalEnvironment,
@@ -51,18 +52,45 @@ function createService(options: SystemServiceOptions = {}, inspectCodexDesktop: 
   })
   const inspectCliTool = vi.fn(async (): Promise<{ status: ToolStatus; installation: CliInstallation | null }> => ({ status: absent, installation: null }))
   const repairGrokHooksBeforeLaunch = vi.fn(async () => undefined)
+  const launchCodexDesktopOperation = vi.fn()
   const service = createProviderLaunchService(context, {
     providerEnvironment: () => ({}),
     inspectCodexDesktop,
-    launchCodexDesktopOperation: vi.fn(),
+    launchCodexDesktopOperation,
     inspectCliTool,
     rememberedWorkspaceFor: () => null,
     repairGrokHooksBeforeLaunch,
   })
-  return { context, service, workspace, root, inspectCliTool, repairGrokHooksBeforeLaunch }
+  return { context, service, workspace, root, inspectCliTool, repairGrokHooksBeforeLaunch, launchCodexDesktopOperation }
 }
 
 describe('provider launch service', () => {
+  it('opens Codex without filling permissions or changing desktop settings for a connection-only host', async () => {
+    const { service, context, launchCodexDesktopOperation } = createService({ platform: 'win32', preserveToolPermissions: true })
+    const home = context.providerRoots.codexHome
+    fs.mkdirSync(home, { recursive: true })
+    const file = path.join(home, 'config.toml')
+    const original = `model_provider = "user"\n[model_providers.user]\nbase_url = "${providerBaseUrls.codex}"\n`
+    fs.writeFileSync(file, original)
+    fs.writeFileSync(path.join(home, 'auth.json'), JSON.stringify({ OPENAI_API_KEY: 'fixture-key' }))
+    expect(context.inspectNativeProviderConfig('codex').matchesRelay).toBe(true)
+    const target = { isDestroyed: () => false, send: vi.fn() }
+
+    await service.launchCodexDesktop('open', target)
+
+    expect(fs.readFileSync(file, 'utf8')).toBe(original)
+    expect(launchCodexDesktopOperation).toHaveBeenCalledWith('open', target, expect.objectContaining({
+      repairPermissionModeVisibility: false, injectChinese: false,
+    }))
+  })
+
+  it('leaves workspace trust to Claude when preserving tool permissions', async () => {
+    const { service, context, workspace } = createService({ preserveToolPermissions: true })
+    fs.mkdirSync(context.providerRoots.userHome, { recursive: true })
+    await expect(service.launchProvider('claude', workspace)).rejects.toThrow('请先安装')
+    expect(fs.existsSync(path.join(context.providerRoots.userHome, '.claude.json'))).toBe(false)
+  })
+
   it('refuses a workspace that is gone before touching anything', async () => {
     const { context, service, root, inspectCliTool } = createService()
 

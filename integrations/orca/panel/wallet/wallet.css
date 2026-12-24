@@ -1,0 +1,143 @@
+.xm-wallet {
+  container: xm-wallet / inline-size;
+  color: var(--foreground);
+  font-size: 13px;
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+  width: 100%;
+  text-align: left;
+  -webkit-app-region: no-drag;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  --wallet-radius: calc(var(--radius, 10px) - 4px);
+}
+
+.xm-wallet *, .xm-wallet *::before, .xm-wallet *::after { box-sizing: border-box; min-width: 0; }
+.xm-wallet :is(h3, p, ul, dl, dd, fieldset) { margin: 0; }
+.xm-wallet h3 { font-size: 15px; font-weight: 600; }
+.xm-wallet strong { font-weight: 600; }
+.xm-wallet small, .xm-wallet p, .xm-wallet dt { color: var(--muted-foreground); font-size: 12px; }
+.xm-wallet p { line-height: 1.65; margin-block: 10px; }
+.xm-wallet p button { margin-inline-start: 6px; }
+.xm-wallet .xm-wallet-warning { color: var(--destructive); }
+.xm-wallet :is(button, select, input) {
+  color: inherit;
+  font: inherit;
+  border-radius: var(--wallet-radius);
+  accent-color: var(--primary);
+  margin: 0;
+}
+.xm-wallet :is(button, select, input[type="search"], .xm-wallet-custom, .xm-wallet-method) {
+  background: var(--background);
+  border: 1px solid var(--border);
+  min-height: 32px;
+  padding: 5px 10px;
+}
+.xm-wallet :is(button, .xm-wallet-custom, .xm-wallet-method, .xm-wallet-check, .xm-wallet-balance-label) {
+  display: inline-flex;
+  gap: 7px;
+  align-items: center;
+}
+.xm-wallet button {
+  justify-content: center;
+  font-weight: 500;
+  line-height: 1.35;
+  transition: background-color 120ms ease;
+}
+.xm-wallet svg { flex-shrink: 0; }
+.xm-wallet :is(button, select, .xm-wallet-method, .xm-wallet-check, input[type="radio"], input[type="checkbox"]) { cursor: pointer; }
+.xm-wallet :is(button, input, select):disabled { opacity: .55; cursor: default; }
+.xm-wallet :is(button, input, select, dl):focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+.xm-wallet :is(button:enabled:hover, .xm-wallet-method:hover) { background: var(--accent); }
+.xm-wallet :is(.xm-wallet-quiet, .xm-wallet-tabs button) { background: transparent; border-color: transparent; }
+.xm-wallet :is(.xm-wallet-primary, .xm-wallet-primary:enabled:hover) {
+  background: var(--primary);
+  color: var(--primary-foreground);
+  border-color: transparent;
+  padding-inline: 14px;
+  min-height: 34px;
+}
+.xm-wallet .xm-wallet-primary:enabled:hover { background: color-mix(in srgb, var(--primary) 90%, var(--background)); }
+.xm-wallet :is(.xm-wallet-row, .xm-wallet-actions, .xm-wallet-options, .xm-wallet-totals) {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.xm-wallet .xm-wallet-row { justify-content: space-between; gap: 12px; }
+.xm-wallet .xm-wallet-actions { justify-content: flex-end; }
+.xm-wallet .xm-wallet-summary { padding: 4px 0 20px; }
+.xm-wallet .xm-wallet-balance-label { color: var(--muted-foreground); gap: 3px; }
+.xm-wallet .xm-wallet-balance-label button { width: 26px; min-height: 26px; padding: 0; }
+.xm-wallet .xm-wallet-amount { display: block; font-size: 30px; line-height: 1.25; }
+.xm-wallet .xm-wallet-box {
+  padding: 18px;
+  border: 1px solid var(--border);
+  border-radius: calc(var(--radius, 10px) + 2px);
+  background: var(--card);
+  margin-bottom: 22px;
+}
+.xm-wallet fieldset { border: none; padding: 0; margin-block: 14px; }
+.xm-wallet legend { padding: 0; margin-bottom: 7px; font-weight: 500; }
+.xm-wallet fieldset > small { display: block; margin-top: 6px; }
+.xm-wallet .xm-wallet-method { overflow-wrap: anywhere; }
+.xm-wallet .xm-wallet-custom { gap: 4px; color: var(--muted-foreground); max-width: 100%; }
+.xm-wallet .xm-wallet-custom input { width: 11ch; padding: 0; border: none; background: transparent; color: var(--foreground); }
+.xm-wallet .xm-wallet-custom:focus-within { outline: 2px solid var(--ring); outline-offset: 2px; }
+.xm-wallet .xm-wallet-custom input:focus-visible { outline: none; }
+.xm-wallet .xm-wallet-custom:has(input[aria-invalid="true"]) { border-color: var(--destructive); }
+.xm-wallet .xm-wallet-options button[aria-pressed="true"],
+.xm-wallet .xm-wallet-method:has(input:checked) { background: var(--accent); border-color: var(--foreground); }
+.xm-wallet .xm-wallet-bottom { border-top: 1px solid var(--border); padding-top: 14px; }
+.xm-wallet .xm-wallet-review dl { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 15px; margin-block: 16px; }
+.xm-wallet .xm-wallet-review dd { font-size: 14px; font-weight: 600; margin-top: 3px; }
+.xm-wallet .xm-wallet-check { display: flex; margin-block: 12px; }
+.xm-wallet .xm-wallet-check input, .xm-wallet .xm-wallet-method input { flex-shrink: 0; }
+.xm-wallet .xm-wallet-tabs {
+  display: inline-flex;
+  background: var(--muted);
+  padding: 3px;
+  border-radius: var(--radius, 10px);
+  margin-bottom: 16px;
+}
+.xm-wallet .xm-wallet-tabs button { min-height: 28px; padding: 4px 12px; color: var(--muted-foreground); }
+.xm-wallet .xm-wallet-tabs button[aria-pressed="true"] {
+  color: var(--foreground);
+  background: var(--background);
+  border-color: var(--border);
+}
+.xm-wallet .xm-wallet-records > .xm-wallet-row { min-height: 34px; margin-bottom: 10px; }
+.xm-wallet .xm-wallet-records input[type="search"] { width: min(185px, 48cqi); }
+.xm-wallet .xm-wallet-totals { gap: 12px; }
+.xm-wallet .xm-wallet-list { list-style: none; padding: 0; border-top: 1px solid var(--border); }
+.xm-wallet .xm-wallet-list li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr) minmax(95px, auto);
+  gap: 8px 16px;
+  align-items: center;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--border);
+}
+.xm-wallet .xm-wallet-list small { display: block; }
+.xm-wallet .xm-wallet-list .xm-wallet-end { text-align: right; }
+.xm-wallet .xm-wallet-trade { font-family: var(--font-mono, monospace); user-select: text; }
+.xm-wallet .xm-wallet-pages { margin-top: 14px; color: var(--muted-foreground); }
+.xm-wallet .xm-wallet-pages button { padding-inline: 8px; }
+
+@container xm-wallet (max-width: 520px) {
+  .xm-wallet .xm-wallet-box { padding: 14px; }
+  .xm-wallet .xm-wallet-review dl { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .xm-wallet .xm-wallet-list li { grid-template-columns: minmax(0, 1fr) minmax(65px, auto); row-gap: 3px; }
+  .xm-wallet .xm-wallet-counts { grid-area: 2 / 1 / auto / -1; display: flex; flex-wrap: wrap; gap: 3px 10px; }
+  .xm-wallet .xm-wallet-records .xm-wallet-actions { justify-content: flex-start; }
+}
+
+@container xm-wallet (max-width: 320px) {
+  .xm-wallet .xm-wallet-amount { font-size: 25px; }
+  .xm-wallet .xm-wallet-topup .xm-wallet-primary { width: 100%; }
+  .xm-wallet .xm-wallet-review dl { grid-template-columns: 1fr; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .xm-wallet button { transition: none; }
+}

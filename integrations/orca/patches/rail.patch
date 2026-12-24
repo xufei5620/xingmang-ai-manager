@@ -1,0 +1,651 @@
+diff --git a/src/renderer/src/app-shell/AppWorkspaceShell.tsx b/src/renderer/src/app-shell/AppWorkspaceShell.tsx
+index 2e23d91476d9631eba538dd6815fc06e97aaabde..cafa87a25d9006d60cfdf39968774150edd62893 100644
+--- a/src/renderer/src/app-shell/AppWorkspaceShell.tsx
++++ b/src/renderer/src/app-shell/AppWorkspaceShell.tsx
+@@ -45,6 +45,7 @@ const ArtifactsPage = lazy(() => import('../components/artifacts/ArtifactsPage')
+ const WorkspaceSpacePage = lazy(() => import('../components/workspace-space/WorkspaceSpacePage'))
+ const MobilePage = lazy(() => import('../components/mobile/MobilePage'))
+ const PluginsPage = lazy(() => import('../components/plugins/PluginsPage'))
++const XingmangPage = lazy(() => import('../components/xingmang/XingmangPage'))
+ const Terminal = lazy(
+   withTerminalWebglPrime(() => import('../components/terminal/workbench/Terminal'))
+ )
+@@ -113,6 +114,12 @@ function ActivePage({ layout }: { layout: AppChromeLayout }): React.JSX.Element
+       {activeView === 'space' ? <WorkspaceSpacePage /> : null}
+       {activeView === 'mobile' ? <MobilePage /> : null}
+       {activeView === 'plugins' ? <PluginsPage /> : null}
++      {activeView === 'xingmang' ? (
++        <XingmangPage
++          autoHideRail={layout.appRailVisible && layout.appRailWidth === 0}
++          sidebarOpen={layout.sidebarOpen}
++        />
++      ) : null}
+       <BotDialogMounts />
+       {activeView === 'terminal' && creationLayoutActive && activePendingCreationId ? (
+         <PendingCreationSurface
+@@ -322,10 +329,11 @@ export function AppWorkspaceShell(props: {
+             </RecoverableRenderErrorBoundary>
+           </RightSidebarLazyHost>
+         ) : null}
+-        {/* Why: outside the content column so the parked launcher stays above the right sidebar too; hide while Settings is shown (unless open) so it never covers Settings switches. */}
++        {/* Why: outside the content column so the parked launcher stays above the right sidebar too; keep a closed launcher off Settings and the native service view. */}
+         {floatingWorkspace.showToggleButton &&
+         !capturingPluginShot &&
+-        (layout.activeView !== 'settings' || floatingWorkspace.open) ? (
++        ((layout.activeView !== 'settings' && layout.activeView !== 'xingmang') ||
++          floatingWorkspace.open) ? (
+           <MemoFloatingTerminalToggleButton
+             open={floatingWorkspace.open}
+             onToggle={toggleFloatingWorkspace}
+diff --git a/src/renderer/src/app-shell/chrome/titlebar-worktree-history-controls.ts b/src/renderer/src/app-shell/chrome/titlebar-worktree-history-controls.ts
+index 7fe26509fc17baa0113ca69d7cb81bb3cd133ff9..69de23e671f281a6a94e8bb52747552833e8e4e8 100644
+--- a/src/renderer/src/app-shell/chrome/titlebar-worktree-history-controls.ts
++++ b/src/renderer/src/app-shell/chrome/titlebar-worktree-history-controls.ts
+@@ -6,7 +6,8 @@ export function shouldShowWorktreeHistoryControls(activeView: UISlice['activeVie
+     activeView === 'tasks' ||
+     activeView === 'automations' ||
+     activeView === 'artifacts' ||
+-    activeView === 'skills'
++    activeView === 'skills' ||
++    activeView === 'xingmang'
+   )
+ }
+
+diff --git a/src/renderer/src/app-shell/platform/xingmang-shell.ts b/src/renderer/src/app-shell/platform/xingmang-shell.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..a9afa8d1f81f3b202a8ab85c3fee8ab2531dc883
+--- /dev/null
++++ b/src/renderer/src/app-shell/platform/xingmang-shell.ts
+@@ -0,0 +1,14 @@
++import { isMainWindow } from '@/lib/workspace/ownership/window-ownership-identity'
++import { isWebClientLocation } from './web-client-location'
++
++export function getXingmangShell(): Window['xingmangShell'] {
++  if (
++    typeof window === 'undefined' ||
++    typeof window.xingmangShell?.present !== 'function' ||
++    isWebClientLocation() ||
++    !isMainWindow()
++  ) {
++    return undefined
++  }
++  return window.xingmangShell
++}
+diff --git a/src/renderer/src/components/app-rail/AppRail.tsx b/src/renderer/src/components/app-rail/AppRail.tsx
+index 7020980cdd6f0bee62dc6f18687b68495710a257..85c0e49ebbf52921fe27ac0fcb585f0a895fb50d 100644
+--- a/src/renderer/src/components/app-rail/AppRail.tsx
++++ b/src/renderer/src/components/app-rail/AppRail.tsx
+@@ -19,7 +19,9 @@ import { nextAppRailFocusIndex } from './app-rail-roving-focus'
+ import { WORKSPACE_LIST_REGION_ID, selectAppRailAutoHide } from './app-rail-layout'
+ import { AppRailFrame } from './AppRailFrame'
+ import { trackAppRailAutoHideToggled } from './app-rail-telemetry'
+-import { activateListRailItem, navigateFromRail } from './app-rail-navigation'
++import { activateListRailItem, navigateFromRail, selectFixedRailPage } from './app-rail-navigation'
++import { XingmangRailButton } from './XingmangRailButton'
++import { getXingmangShell } from '@/app-shell/platform/xingmang-shell'
+ import {
+   decodeRailListState,
+   selectRailListState,
+@@ -68,7 +70,8 @@ export function AppRail({
+   const railListState = useAppStore(selectRailListState)
+   const { workspacesActive, activityActive, listShowsWorkspaces, activityInbox } =
+     decodeRailListState(railListState)
+-  const settingsActive = useAppStoreKey('activeView', (activeView) => activeView === 'settings')
++  const fixedPage = useAppStoreKey('activeView', selectFixedRailPage)
++  const xingmangShown = Boolean(getXingmangShell())
+   const workspaceBoardAvailable = useAppStoreKey('settings', (settings) =>
+     isWorkspaceBoardAvailable(settings)
+   )
+@@ -137,7 +140,7 @@ export function AppRail({
+     (activityInbox ? 1 : 0) + (revealCurrentShown ? 1 : 0) + (workspaceBoardShown ? 1 : 0)
+   const partition = partitionAppRail(
+     shownDestinations.length,
+-    Math.max(0, capacity - fixedExtraSlots)
++    Math.max(0, capacity - fixedExtraSlots - Number(xingmangShown))
+   )
+   const railDestinations = shownDestinations.slice(0, partition.shownDestinations)
+   const foldedDestinations = shownDestinations.slice(partition.shownDestinations)
+@@ -146,6 +149,7 @@ export function AppRail({
+   const renderedItems: AppRailItemId[] = [
+     'workspaces',
+     ...(activityInbox ? (['activity'] as const) : []),
++    ...(xingmangShown ? (['xingmang'] as const) : []),
+     ...railDestinations,
+     partition.more ? 'more' : 'customize',
+     ...(revealCurrentShown ? (['revealCurrent'] as const) : []),
+@@ -162,9 +166,7 @@ export function AppRail({
+         ? railDestinations.includes(shownCurrentDestination)
+           ? shownCurrentDestination
+           : 'more'
+-        : settingsActive
+-          ? 'account'
+-          : null
++        : fixedPage
+   const [lastFocusedItem, setLastFocusedItem] = useState<AppRailItemId | null>(null)
+   const tabStopItem =
+     lastFocusedItem && renderedItems.includes(lastFocusedItem)
+@@ -337,7 +339,7 @@ export function AppRail({
+     // The list and the Settings nav share the rail's color, so only they need its divider.
+     <AppRailFrame
+       autoHide={autoHide}
+-      divider={listVisible || settingsActive}
++      divider={listVisible || fixedPage === 'account'}
+       label={navigationLabel}
+       style={style}
+     >
+@@ -386,6 +388,7 @@ export function AppRail({
+               onClick={() => navigateFromRail(() => activateListRailItem(useAppStore, 'activity'))}
+             />
+           ) : null}
++          {xingmangShown && <XingmangRailButton tabStop={tabStopItem === 'xingmang'} />}
+           {railDestinations.map((id) => (
+             <RailItem key={id} tooltip={destinationLabel(id)}>
+               <AppRailButton
+@@ -426,7 +429,7 @@ export function AppRail({
+           <AppRailAccountMenu
+             help={help}
+             milestones={milestones}
+-            settingsActive={settingsActive}
++            settingsActive={fixedPage === 'account'}
+             onOpenSettings={openSettings}
+             tabStop={tabStopItem === 'account'}
+           />
+diff --git a/src/renderer/src/components/app-rail/AppRailButton.tsx b/src/renderer/src/components/app-rail/AppRailButton.tsx
+index e8111ffb5dda97a39f2f20f24d4af3d40771ed0d..9cdfde008773f99bdba78261d8cf8adafaf6cf41 100644
+--- a/src/renderer/src/components/app-rail/AppRailButton.tsx
++++ b/src/renderer/src/components/app-rail/AppRailButton.tsx
+@@ -10,6 +10,7 @@ export const APP_RAIL_ICON_STROKE_WIDTH = 1.75
+ const APP_RAIL_ITEM_IDS = [
+   'workspaces',
+   'activity',
++  'xingmang',
+   'tasks',
+   'automations',
+   'artifacts',
+diff --git a/src/renderer/src/components/app-rail/XingmangRailButton.tsx b/src/renderer/src/components/app-rail/XingmangRailButton.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..ae231a6f51d3f7c82465843c6f80ce12375fae06
+--- /dev/null
++++ b/src/renderer/src/components/app-rail/XingmangRailButton.tsx
+@@ -0,0 +1,27 @@
++import { Sun } from 'lucide-react'
++import { useAppStoreKey } from '@/store/use-app-store-keys'
++import { activateRailDestination } from './app-rail-destinations'
++import {
++  APP_RAIL_ICON_SIZE,
++  APP_RAIL_ICON_STROKE_WIDTH,
++  AppRailButton,
++  RailItem
++} from './AppRailButton'
++
++export function XingmangRailButton({ tabStop }: { tabStop: boolean }): React.JSX.Element {
++  const active = useAppStoreKey('activeView', (view) => view === 'xingmang')
++  return (
++    <RailItem tooltip="星芒">
++      <AppRailButton
++        itemId="xingmang"
++        icon={
++          <Sun size={APP_RAIL_ICON_SIZE} strokeWidth={APP_RAIL_ICON_STROKE_WIDTH} aria-hidden />
++        }
++        label="星芒"
++        active={active}
++        tabStop={tabStop}
++        onClick={() => activateRailDestination('xingmang')}
++      />
++    </RailItem>
++  )
++}
+diff --git a/src/renderer/src/components/app-rail/app-rail-destinations.ts b/src/renderer/src/components/app-rail/app-rail-destinations.ts
+index eb632c8c6e3cc01286465e68c0bc7fd622bbb18e..8ebd84754acd3345c16abf743192ab7fdbf35353 100644
+--- a/src/renderer/src/components/app-rail/app-rail-destinations.ts
++++ b/src/renderer/src/components/app-rail/app-rail-destinations.ts
+@@ -91,7 +91,7 @@ export const selectCurrentRailDestination = (s: AppState): AppRailDestinationId
+  * the destination's own Close returns to the view before Settings rather than into Settings. An already-current
+  * destination is left as it is: re-opening would reset its page state.
+  */
+-export function activateRailDestination(id: AppRailDestinationId): void {
++export function activateRailDestination(id: AppRailDestinationId | 'xingmang'): void {
+   navigateFromRail(() => {
+     if (useAppStore.getState().activeView === 'settings') {
+       useAppStore.getState().closeSettingsPage()
+@@ -100,6 +100,10 @@ export function activateRailDestination(id: AppRailDestinationId): void {
+     if (state.activeView === id) {
+       return
+     }
++    if (id === 'xingmang') {
++      appStoreActions.openXingmangPage()
++      return
++    }
+     DESTINATION_OPEN[id](state)
+   })
+ }
+diff --git a/src/renderer/src/components/app-rail/app-rail-layout.ts b/src/renderer/src/components/app-rail/app-rail-layout.ts
+index 9cb903c95aecb940ea84e99f6d447757746236be..068069a8faa81af222964dc178a6cada2c5dac20 100644
+--- a/src/renderer/src/components/app-rail/app-rail-layout.ts
++++ b/src/renderer/src/components/app-rail/app-rail-layout.ts
+@@ -54,7 +54,9 @@ type AppRailPageState = AppRailSettingsState & Pick<UISlice, 'activeView'>
+ /** A rail destination is open with the rail on: the page fills the width and the workspace list body collapses. */
+ export function selectRailPageHidesWorkspaceList(state: AppRailPageState): boolean {
+   return (
+-    selectAppRailVisible(state) && APP_RAIL_DESTINATION_IDS.some((id) => id === state.activeView)
++    selectAppRailVisible(state) &&
++    (state.activeView === 'xingmang' ||
++      APP_RAIL_DESTINATION_IDS.some((id) => id === state.activeView))
+   )
+ }
+
+diff --git a/src/renderer/src/components/app-rail/app-rail-navigation.ts b/src/renderer/src/components/app-rail/app-rail-navigation.ts
+index c1d654ef2a5d0a996a637e6e83d4092ed03f5484..11898599e73056c43a5c69794fd3358a333d84f6 100644
+--- a/src/renderer/src/components/app-rail/app-rail-navigation.ts
++++ b/src/renderer/src/components/app-rail/app-rail-navigation.ts
+@@ -16,6 +16,7 @@ type PageCloseActions = Pick<
+   | 'closeSpacePage'
+   | 'closeMobilePage'
+   | 'closePluginsPage'
++  | 'closeXingmangPage'
+ >
+
+ /** The store API the rail navigates through (the real `useAppStore`, or a fake in tests). */
+@@ -33,7 +34,12 @@ const CLOSE_PAGE: Record<Exclude<UISlice['activeView'], 'terminal'>, keyof PageC
+   activity: 'closeActivityPage',
+   space: 'closeSpacePage',
+   mobile: 'closeMobilePage',
+-  plugins: 'closePluginsPage'
++  plugins: 'closePluginsPage',
++  xingmang: 'closeXingmangPage'
++}
++
++export function selectFixedRailPage(view: UISlice['activeView']): 'account' | 'xingmang' | null {
++  return view === 'settings' ? 'account' : view === 'xingmang' ? 'xingmang' : null
+ }
+
+ /** Nearest earlier entry that is a live workspace (folder workspaces included), never a page view. */
+diff --git a/src/renderer/src/components/right-sidebar/visibility/right-sidebar-visibility.ts b/src/renderer/src/components/right-sidebar/visibility/right-sidebar-visibility.ts
+index 57aade7f553e180db809a33f28bec354596a7a33..8fa0c81545a34736f412406caab3fc6f8d78c0b3 100644
+--- a/src/renderer/src/components/right-sidebar/visibility/right-sidebar-visibility.ts
++++ b/src/renderer/src/components/right-sidebar/visibility/right-sidebar-visibility.ts
+@@ -16,7 +16,8 @@ const RIGHT_SIDEBAR_SUPPRESSED_VIEWS = new Set<ActiveView>([
+   'skills',
+   'artifacts',
+   'mobile',
+-  'plugins'
++  'plugins',
++  'xingmang'
+ ])
+
+ export function canShowRightSidebarForView(activeView: ActiveView): boolean {
+diff --git a/src/renderer/src/components/sidebar/chrome/SidebarNav.tsx b/src/renderer/src/components/sidebar/chrome/SidebarNav.tsx
+index c1391d2db9fbf123d68763af56efe0eb9699bf73..1f0236dd29fe29a7645a2079c719b7b4da9f27b3 100644
+--- a/src/renderer/src/components/sidebar/chrome/SidebarNav.tsx
++++ b/src/renderer/src/components/sidebar/chrome/SidebarNav.tsx
+@@ -1,5 +1,5 @@
+ import React from 'react'
+-import { BookOpen, CalendarClock, EyeOff, Files, Search, Smartphone } from 'lucide-react'
++import { BookOpen, CalendarClock, EyeOff, Files, Search, Smartphone, Sun } from 'lucide-react'
+ import { useAppStore } from '@/store/index'
+ import { useAppStoreKey } from '@/store/use-app-store-keys'
+ import { cn } from '@/lib/class-names'
+@@ -16,6 +16,7 @@ import { useTranslate } from '@/i18n/use-translate'
+ import { lazyWithRetry } from '@/app-shell/startup/lazy-with-retry'
+ import type { GlobalSettings } from '../../../../../shared/settings/global-settings-types'
+ import { useBotsEnabled } from '@/lib/bot-catalog'
++import { getXingmangShell } from '@/app-shell/platform/xingmang-shell'
+ import { selectAppRailVisible } from '../../app-rail/app-rail-layout'
+ import { useCurrentWindowProjectClaim } from '@/lib/workspace/ownership/window-ownership-client'
+ import { findProjectWindowRepo } from '@/lib/workspace/creation/project-window-create-target'
+@@ -107,6 +108,7 @@ const SidebarNav = React.memo(function SidebarNav({
+   const mobileActive = activeView === 'mobile'
+   const artifactsActive = activeView === 'artifacts'
+   const skillsActive = activeView === 'skills'
++  const xingmangActive = activeView === 'xingmang'
+   // The badge's paired-device lookup runs only while the list shows the Mobile row.
+   const mobileOnboardingBadge = useMobileSidebarOnboardingBadge(
+     !projectScoped && showMobileButton && !appRailVisible
+@@ -175,6 +177,33 @@ const SidebarNav = React.memo(function SidebarNav({
+       {projectScoped ? null : (
+         <>
+           <SetupGuideSidebarEntry />
++          {!appRailVisible && getXingmangShell() ? (
++            <button
++              type="button"
++              onClick={
++                xingmangActive
++                  ? appStoreActions.closeXingmangPage
++                  : appStoreActions.openXingmangPage
++              }
++              aria-current={xingmangActive ? 'page' : undefined}
++              className={cn(
++                'flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[13px] font-medium tracking-tight transition-colors',
++                xingmangActive
++                  ? 'bg-worktree-sidebar-accent text-worktree-sidebar-accent-foreground'
++                  : 'text-worktree-sidebar-foreground/60 hover:bg-worktree-sidebar-foreground/8'
++              )}
++            >
++              <Sun
++                className={cn(
++                  'size-4 shrink-0',
++                  !xingmangActive && SIDEBAR_NAV_DIMMED_ICON_CLASS_NAME
++                )}
++                strokeWidth={xingmangActive ? 2.25 : 1.75}
++                aria-hidden
++              />
++              <span className="flex-1">星芒</span>
++            </button>
++          ) : null}
+           {appRailVisible ? null : (
+             <React.Suspense fallback={null}>
+               <LazySidebarTaskNavButton />
+diff --git a/src/renderer/src/components/xingmang/XingmangPage.tsx b/src/renderer/src/components/xingmang/XingmangPage.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..9b496240194edd626ff618fd200371b2f05c2dea
+--- /dev/null
++++ b/src/renderer/src/components/xingmang/XingmangPage.tsx
+@@ -0,0 +1,124 @@
++import { useLayoutEffect, useRef, useState } from 'react'
++import { Sun } from 'lucide-react'
++import { getXingmangShell } from '@/app-shell/platform/xingmang-shell'
++import { registerBrowserClientPagePositionSync } from '@/components/browser-pane/host-guest/viewport/browser-client-page-position-driver'
++import { Button } from '@/components/ui/button'
++import { cn } from '@/lib/class-names'
++import { hasVisibleOverlayOver } from '@/lib/overlay-interaction/visible-overlay'
++import { useAppStoreKey } from '@/store/use-app-store-keys'
++
++export default function XingmangPage({
++  autoHideRail,
++  sidebarOpen
++}: {
++  autoHideRail: boolean
++  sidebarOpen: boolean
++}): React.JSX.Element {
++  const hostRef = useRef<HTMLDivElement>(null)
++  const modalOpen = useAppStoreKey('activeModal', (modal) => modal !== 'none')
++  const shell = getXingmangShell()
++  const [failed, setFailed] = useState(false)
++
++  useLayoutEffect(() => {
++    const host = hostRef.current
++    if (!host || !shell || failed || modalOpen) {
++      return
++    }
++    let applied = ''
++    let pageHidden = false
++    let disposed = false
++    const present = (bounds: Parameters<typeof shell.present>[0]): void => {
++      try {
++        shell.present(bounds)
++      } catch {
++        if (!disposed) {
++          setFailed(true)
++        }
++      }
++    }
++    const sync = (): void => {
++      if (disposed) {
++        return
++      }
++      const box = host.getBoundingClientRect()
++      // A peeking rail floats above the page, but cannot paint above a native view.
++      const rail = autoHideRail ? document.querySelector('[data-app-rail-auto-hide] nav') : null
++      const left = Math.max(box.left, rail?.getBoundingClientRect().right ?? box.left)
++      const rect = new DOMRect(left, box.top, box.right - left, box.height)
++      const visible =
++        !pageHidden &&
++        !document.hidden &&
++        rect.width > 0 &&
++        rect.height > 0 &&
++        host.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) &&
++        !document.body.hasAttribute('data-modal-overlay-open') &&
++        !document.body.hasAttribute('data-onboarding-overlay-open') &&
++        !hasVisibleOverlayOver(rect, host)
++      // Zoom may change even when the CSS rectangle does not. Main converts to native bounds.
++      const next = visible
++        ? `${rect.x}|${rect.y}|${rect.width}|${rect.height}|${window.devicePixelRatio}`
++        : 'hidden'
++      if (next === applied) {
++        return
++      }
++      applied = next
++      present(visible ? { x: rect.x, y: rect.y, width: rect.width, height: rect.height } : null)
++    }
++    const hide = (): void => {
++      pageHidden = true
++      sync()
++    }
++    const restore = (): void => {
++      pageHidden = false
++      applied = ''
++      sync()
++    }
++    const resize = new ResizeObserver(sync)
++    resize.observe(host)
++    const release = registerBrowserClientPagePositionSync(sync)
++    window.addEventListener('resize', sync)
++    window.addEventListener('pagehide', hide)
++    window.addEventListener('pageshow', restore)
++    document.addEventListener('visibilitychange', restore)
++    sync()
++    return () => {
++      disposed = true
++      release()
++      resize.disconnect()
++      window.removeEventListener('resize', sync)
++      window.removeEventListener('pagehide', hide)
++      window.removeEventListener('pageshow', restore)
++      document.removeEventListener('visibilitychange', restore)
++      present(null)
++    }
++  }, [autoHideRail, failed, modalOpen, shell])
++
++  return (
++    <div
++      ref={hostRef}
++      data-testid="xm-service-host"
++      data-rail-page-focus-target=""
++      role="region"
++      aria-label="星芒"
++      tabIndex={-1}
++      className={cn(
++        'flex min-h-0 min-w-0 flex-1 flex-col items-center justify-center gap-2 bg-background text-sm text-foreground',
++        // Leave the rail lip or the workspace list's resize seam reachable.
++        autoHideRail && 'ml-2',
++        sidebarOpen && 'ml-[9px]'
++      )}
++    >
++      {failed || !shell ? (
++        <>
++          <Sun className="size-7 text-muted-foreground" aria-hidden />
++          <p role="status">星芒服务暂时无法显示</p>
++          {shell ? (
++            <Button variant="outline" size="sm" onClick={() => setFailed(false)}>
++              重试
++            </Button>
++          ) : null}
++        </>
++      ) : null}
++    </div>
++  )
++}
+diff --git a/src/renderer/src/env.d.ts b/src/renderer/src/env.d.ts
+index 5b0523fc429557c4cb04babdcbc301cd956ec290..b1207b90eca39cf6f2fac74c800a7ca31136c70f 100644
+--- a/src/renderer/src/env.d.ts
++++ b/src/renderer/src/env.d.ts
+@@ -148,6 +148,9 @@ declare global {
+     | undefined
+   // oxlint-disable-next-line typescript-eslint/consistent-type-definitions -- declaration merging requires interface
+   interface Window {
++    xingmangShell?: {
++      present(bounds: { x: number; y: number; width: number; height: number } | null): void
++    }
+     __paneManagers?: Map<string, PaneManager>
+     __onboardingFeatureSetupDeps?: OnboardingFeatureSetupDeps
+     __terminalParkingDebug?: {
+diff --git a/src/renderer/src/lib/workspace/activation/worktree-nav-view-history-replay.ts b/src/renderer/src/lib/workspace/activation/worktree-nav-view-history-replay.ts
+index 7279e1c931abacc5beec26dcaa1c89afccfc2de1..c38119f9d5f91666efcbb63ae05bc09943b12057 100644
+--- a/src/renderer/src/lib/workspace/activation/worktree-nav-view-history-replay.ts
++++ b/src/renderer/src/lib/workspace/activation/worktree-nav-view-history-replay.ts
+@@ -3,7 +3,12 @@ import type { WorktreeNavHistoryViewEntry } from '@/store/slices/ui/workspace-na
+
+ // Replay via setActiveView: open*Page would mutate previousViewBefore* or duplicate history (navigateToIndex).
+ export function applyWorktreeNavViewEntry(entry: WorktreeNavHistoryViewEntry): void {
+-  if (entry === 'automations' || entry === 'artifacts' || entry === 'skills') {
++  if (
++    entry === 'automations' ||
++    entry === 'artifacts' ||
++    entry === 'skills' ||
++    entry === 'xingmang'
++  ) {
+     if (entry === 'automations') {
+       // Why: Back/Forward is a user navigation; the page focuses its title once it settles.
+       useAppStore.setState({ automationsPageFocusTitleOnOpen: true })
+diff --git a/src/renderer/src/store/slices/ui/ui-slice-contract-core.ts b/src/renderer/src/store/slices/ui/ui-slice-contract-core.ts
+index ba1315f726a469a600856f99383d12e6fa5d59e6..78fdc0fd5b5d62806bbec331d8a712672704ea8b 100644
+--- a/src/renderer/src/store/slices/ui/ui-slice-contract-core.ts
++++ b/src/renderer/src/store/slices/ui/ui-slice-contract-core.ts
+@@ -141,6 +141,7 @@ export type UiViewHistory =
+   | 'space'
+   | 'skills'
+   | 'plugins'
++  | 'xingmang'
+   | 'artifacts'
+   | 'mobile'
+
+@@ -191,6 +192,7 @@ export type UISliceCore = {
+   previousViewBeforeSkills: Exclude<UiViewHistory, 'skills'>
+   previousViewBeforeMobile: Exclude<UiViewHistory, 'mobile'>
+   previousViewBeforePlugins: Exclude<UiViewHistory, 'plugins'>
++  previousViewBeforeXingmang: Exclude<UiViewHistory, 'xingmang'>
+   previousViewBeforeArtifacts: Exclude<UiViewHistory, 'artifacts'>
+   setActiveView: (view: UISliceCore['activeView']) => void
+   taskPageData: TaskPageData
+@@ -251,6 +253,8 @@ export type UISliceCore = {
+   closeMobilePage: () => void
+   openPluginsPage: () => void
+   closePluginsPage: () => void
++  openXingmangPage: () => void
++  closeXingmangPage: () => void
+   setNewWorkspaceDraft: (draft: NonNullable<UISliceCore['newWorkspaceDraft']>) => void
+   clearNewWorkspaceDraft: () => void
+   pendingRevealWorktree: PendingSidebarWorktreeReveal | null
+diff --git a/src/renderer/src/store/slices/ui/ui-slice-hydration-sanitizers.ts b/src/renderer/src/store/slices/ui/ui-slice-hydration-sanitizers.ts
+index cfe140dc646abbc8c700d749f82ed257d8c3a532..0f70ed377bb1bcf8e328537eed57496e91adf4b8 100644
+--- a/src/renderer/src/store/slices/ui/ui-slice-hydration-sanitizers.ts
++++ b/src/renderer/src/store/slices/ui/ui-slice-hydration-sanitizers.ts
+@@ -13,6 +13,7 @@ import {
+   WORKSPACE_CLEANUP_CLASSIFIER_VERSION
+ } from '../../../../../shared/workspace-cleanup/workspace-cleanup'
+ import { isTopLevelView } from '../../../../../shared/ui-chrome/top-level-view'
++import { getXingmangShell } from '@/app-shell/platform/xingmang-shell'
+ import { isWebClientLocation } from '@/app-shell/platform/web-client-location'
+ import { resolveVisibleWorkspaceHostIds } from '../../../../../shared/workspace-view/workspace-host-visibility'
+ import { persistedUIValuesEqual } from '../../../../../shared/collections/persisted-ui-equality'
+@@ -137,7 +138,10 @@ export function sanitizeHydratedActiveView(
+   if (!isTopLevelView(value)) {
+     return 'terminal'
+   }
+-  // Why: a paired web client reads the desktop's last view, but plugins run only in the desktop app.
++  // A paired client may receive a desktop-only view from the main window.
++  if (value === 'xingmang' && (webClient || !getXingmangShell())) {
++    return 'terminal'
++  }
+   if (value === 'plugins' && webClient) {
+     return 'terminal'
+   }
+diff --git a/src/renderer/src/store/slices/ui/ui-slice-task-actions.ts b/src/renderer/src/store/slices/ui/ui-slice-task-actions.ts
+index 90155f08b5bfac6792980beb37b8e7f2c77d37ea..71c0806b343093390c85a493f1fa9272acbcabbe 100644
+--- a/src/renderer/src/store/slices/ui/ui-slice-task-actions.ts
++++ b/src/renderer/src/store/slices/ui/ui-slice-task-actions.ts
+@@ -36,6 +36,7 @@ export function createUiTaskActions(set: UISliceSet, get: UISliceGet): Partial<U
+     pendingSkillsSharedView: false,
+     previousViewBeforeMobile: 'terminal',
+     previousViewBeforePlugins: 'terminal',
++    previousViewBeforeXingmang: 'terminal',
+     previousViewBeforeArtifacts: 'terminal',
+     setActiveView: (view) => set({ activeView: view }),
+     taskPageData: {},
+diff --git a/src/renderer/src/store/slices/ui/ui-slice-trust-actions.ts b/src/renderer/src/store/slices/ui/ui-slice-trust-actions.ts
+index 61103349c6f66c4e1e5795e6330c980732e6bc4c..d21cde329b1ee894f095a4d8b4273cc70541977c 100644
+--- a/src/renderer/src/store/slices/ui/ui-slice-trust-actions.ts
++++ b/src/renderer/src/store/slices/ui/ui-slice-trust-actions.ts
+@@ -210,6 +210,7 @@ export function createUiTrustActions(set: UISliceSet, get: UISliceGet): Partial<
+                   previousViewBeforeMobile: s.previousViewBeforeMobile,
+                   previousViewBeforeSkills: s.previousViewBeforeSkills,
+                   previousViewBeforePlugins: s.previousViewBeforePlugins,
++                  previousViewBeforeXingmang: s.previousViewBeforeXingmang,
+                   previousViewBeforeArtifacts: s.previousViewBeforeArtifacts,
+                   taskPageData: s.taskPageData,
+                   githubTaskDrawerWorkItem: s.githubTaskDrawerWorkItem,
+diff --git a/src/renderer/src/store/slices/ui/ui-slice-view-actions.ts b/src/renderer/src/store/slices/ui/ui-slice-view-actions.ts
+index d8361544bc1b4f7c7dfd07a619d0f8a0f154c279..53517e1682efbe89632e886502a9fb057100c25e 100644
+--- a/src/renderer/src/store/slices/ui/ui-slice-view-actions.ts
++++ b/src/renderer/src/store/slices/ui/ui-slice-view-actions.ts
+@@ -1,3 +1,4 @@
++import { getXingmangShell } from '@/app-shell/platform/xingmang-shell'
+ import { isMainWindow } from '@/lib/workspace/ownership/window-ownership-client'
+ import { routeAppViewToMainWindow } from '@/lib/workspace/ownership/route-app-view-to-main-window'
+ import type { UISlice, UISliceGet, UISliceSet } from './ui-slice-contract'
+@@ -169,6 +170,22 @@ export function createUiViewActions(set: UISliceSet, get: UISliceGet): Partial<U
+       set((state) => ({
+         activeView: state.previousViewBeforeMobile
+       })),
++    openXingmangPage: () => {
++      if (!getXingmangShell() || get().activeView === 'xingmang') {
++        return
++      }
++      get().recordViewVisit('xingmang')
++      set((state) => ({
++        activeView: 'xingmang',
++        previousViewBeforeXingmang:
++          state.activeView === 'xingmang' ? state.previousViewBeforeXingmang : state.activeView
++      }))
++    },
++    closeXingmangPage: () =>
++      set((state) => ({
++        activeView: state.previousViewBeforeXingmang,
++        worktreeNavHistoryIndex: rewindHistoryIndexPastView(state, 'xingmang')
++      })),
+     openPluginsPage: () => {
+       if (!isMainWindow()) {
+         routeAppViewToMainWindow({ view: 'plugins' })
+diff --git a/src/renderer/src/store/slices/ui/workspace-navigation-history.ts b/src/renderer/src/store/slices/ui/workspace-navigation-history.ts
+index d402257e69b0b451271d0eda392810115e43f9fc..b7898033df7444b56f517f05d9426c4e30799441 100644
+--- a/src/renderer/src/store/slices/ui/workspace-navigation-history.ts
++++ b/src/renderer/src/store/slices/ui/workspace-navigation-history.ts
+@@ -22,13 +22,8 @@ import { isLiveWorkspaceHistoryEntry } from './workspace-navigation-live-entry'
+ export const MAX_WORKSPACE_HISTORY = 50
+
+ // Why: entries may be page sentinels, not just worktree IDs; names keep the "worktree" prefix for call-site stability.
+-export type WorktreeNavHistorySimpleViewEntry = 'tasks' | 'automations' | 'artifacts' | 'skills'
+-const SIMPLE_VIEW_ENTRIES: readonly WorktreeNavHistorySimpleViewEntry[] = [
+-  'tasks',
+-  'automations',
+-  'artifacts',
+-  'skills'
+-]
++const SIMPLE_VIEW_ENTRIES = ['tasks', 'automations', 'artifacts', 'skills', 'xingmang'] as const
++export type WorktreeNavHistorySimpleViewEntry = (typeof SIMPLE_VIEW_ENTRIES)[number]
+ export type WorktreeNavHistoryTaskDetailEntry =
+   | {
+       kind: 'task-detail'
+diff --git a/src/shared/ui-chrome/top-level-view.ts b/src/shared/ui-chrome/top-level-view.ts
+index ca8be09667ac107355a2b9b6310b2d590e3d5dd8..99d5d5c1fc24dcc41f50d9e5abc48021057ebcfa 100644
+--- a/src/shared/ui-chrome/top-level-view.ts
++++ b/src/shared/ui-chrome/top-level-view.ts
+@@ -10,6 +10,7 @@ const TOP_LEVEL_VIEW_LOOKUP: Record<TopLevelView, true> = {
+   space: true,
+   skills: true,
+   plugins: true,
++  xingmang: true,
+   artifacts: true,
+   mobile: true
+ }
+diff --git a/src/shared/ui-chrome/ui-chrome-types.ts b/src/shared/ui-chrome/ui-chrome-types.ts
+index 06ba5f3abaf3c079f6e8bc96656c94a44da20d19..f6f64ae770d19a6d7024c4bce017ae6a7e94d136 100644
+--- a/src/shared/ui-chrome/ui-chrome-types.ts
++++ b/src/shared/ui-chrome/ui-chrome-types.ts
+@@ -137,5 +137,6 @@ export type TopLevelView =
+   | 'space'
+   | 'skills'
+   | 'plugins'
++  | 'xingmang'
+   | 'artifacts'
+   | 'mobile'

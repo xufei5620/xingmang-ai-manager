@@ -275,6 +275,17 @@ describe('Antigravity CLI install on Windows', () => {
     expect(leftovers()).toEqual([])
   })
 
+  it('places agy without touching or reporting a user PATH entry for an isolated install', async () => {
+    const item = artifact('windows_amd64')
+    const options = windowsOptions(item, { skipUserPath: true, onUserPathFailed: vi.fn() })
+    const installed = await installAntigravityCli(options)
+    expect(options.ensureWindowsUserPath).not.toHaveBeenCalled()
+    expect(options.onUserPathFailed).not.toHaveBeenCalled()
+    expect(installed).not.toHaveProperty('userPath')
+    expect(inspectAntigravityCliInstallation(target)).toEqual({ installed: true })
+    expect(fs.readFileSync(installed.executablePath).equals(item.installed)).toBe(true)
+  })
+
   it('keeps the verified agy and still succeeds when Windows will not add its folder to the user PATH', async () => {
     const item = artifact('windows_amd64')
     const winTarget = { directory: target.directory, executablePath: path.join(target.directory, 'agy.exe') }

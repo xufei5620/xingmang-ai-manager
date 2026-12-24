@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { activeProviderIds, buildAccountKeyName, isActiveProviderId, resolveManagedCliKeyProfiles, providerIds, type ProviderId } from './catalog'
 import { resolveDefaultCliModel, type CliModelHints } from './cli-model-defaults'
+import { sanitizeUpstreamDetail } from './command-runner'
 import {
   accountKeyExpiredTime,
   findAccountKeyById,
@@ -108,6 +109,8 @@ interface ResolvedManagedCliKeys {
 interface ManagedKeySelection {
   provider: ProviderId
   confirmExpiredReplacement: boolean
+  /** 新装的 Claude Desktop 只在账号尚无任何密钥时补一把，不能与 Claude Code 的缓存命中共用结果。 */
+  target?: 'claudeDesktop'
   assertSession(): void
 }
 
@@ -448,7 +451,7 @@ async function resolveManagedCliKeys(
   const serviceKey = accountService as object
   const userId = capture.userId
   const confirmedProvider = selection?.confirmExpiredReplacement ? selection.provider : undefined
-  const resolutionKey = `${capture.siteId ?? ''}:${userId}:${capture.revision ?? 'legacy'}:${selection?.provider ?? 'all'}:${Boolean(confirmedProvider)}`
+  const resolutionKey = `${capture.siteId ?? ''}:${userId}:${capture.revision ?? 'legacy'}:${selection?.target ?? selection?.provider ?? 'all'}:${Boolean(confirmedProvider)}`
   let serviceResolutions = inFlightResolutions.get(serviceKey)
   const existing = serviceResolutions?.get(resolutionKey)
   if (existing) return existing
@@ -460,8 +463,15 @@ async function resolveManagedCliKeys(
   const operation = withKeyCacheTurn(keyStore, capture, async (): Promise<ResolvedManagedCliKeys> => {
     assertSameAuthenticatedUser(accountService, capture)
     let cached: StoredManagedCliKey[] = []
-    // 确认针对的是已经撤销的那把，即使旧缓存没清干净也不再拿它写配置。换好以后只存这一格。
-    if (keyStore && !confirmedProvider) {
+    if (selection?.target === 'claudeDesktop') {
+      // 面板读完空列表后账号可能已经有密钥。排到这一笔再核实，不把查询失败当成空列表；
+      // 服务端确实没有时，本机残留的 Claude 密钥也不能当成已经准备好。签成后仍只换缓存里这一格。
+      const page = await accountService.listKeys?.({ page: 1, pageSize: 1 }).catch(() => null)
+      assertSameAuthenticatedUser(accountService, capture)
+      if (!page || !Array.isArray(page.keys)) throw new Error('暂时无法读取当前账号的密钥列表，请稍后重试')
+      if (page.total !== 0 || page.keys.length !== 0) throw new Error('账号密钥列表已变化，请重新连接 Claude Desktop')
+    } else if (keyStore && !confirmedProvider) {
+      // 确认针对的是已经撤销的那把，即使旧缓存没清干净也不再拿它写配置。换好以后只存这一格。
       try {
         cached = await keyStore.read(userId)
       } catch (error) {
@@ -651,10 +661,25 @@ async function resolveManagedCliKeys(
 export async function syncManagedCliKeySummary(
   accountService: ManagedKeyAccountService,
   keyStore?: ManagedCliKeyStoreLike,
+  target?: 'claudeDesktop',
 ): Promise<ManagedCliKeySyncSummary> {
   const capture = authenticatedSession(accountService)
-  const result = await resolveManagedCliKeys(accountService, capture, keyStore)
+  const selection: ManagedKeySelection | undefined = target === 'claudeDesktop' ? {
+    target, provider: 'claude', confirmExpiredReplacement: false, assertSession: () => assertSameAuthenticatedUser(accountService, capture),
+  } : undefined
+  const result = await resolveManagedCliKeys(accountService, capture, keyStore, selection)
   assertSameAuthenticatedUser(accountService, capture)
+  if (target === 'claudeDesktop') {
+    // 商业面板只需要这一家的状态。后端返回的名称、出错原话也不能把凭据带过 IPC。
+    return {
+      ready: result.keys.map(({ provider, group, name, key }) => ({
+        provider, group: sanitizeUpstreamDetail(group, [key]), name: sanitizeUpstreamDetail(name, [key]),
+      })),
+      failed: result.failed.map((failure) => ({
+        ...failure, group: sanitizeUpstreamDetail(failure.group, []), message: sanitizeUpstreamDetail(failure.message, []),
+      })),
+    }
+  }
   return {
     ready: result.keys.map(({ provider, group, name }) => ({ provider, group, name })),
     failed: result.failed,
@@ -714,6 +739,7 @@ export async function configureManagedClis(
   intent: 'automatic' | 'explicit' = 'automatic',
   keepKeys: readonly ProviderId[] = [],
   confirmExpiredReplacement = false,
+  scopeManagedKeysToRequestedProviders = false,
 ): Promise<ManagedCliConfigurationOutcome> {
   if (confirmExpiredReplacement && (intent !== 'explicit' || mode !== 'merge' || providers.length !== 1
     || !isActiveProviderId(providers[0]) || keepKeys.length)) {
@@ -727,7 +753,8 @@ export async function configureManagedClis(
   const needsManagedKeys = providers.some((provider) => !kept.has(provider))
   // 和签 Key 一起等；真到挑型号那一步才用得上。全是沿用的就不去问服务端：换线路多半正赶上网络不好。
   const pendingModelHints = needsManagedKeys ? loadCliModelHints(accountService) : Promise.resolve(null)
-  const selection = intent === 'explicit' && providers.length === 1 && isActiveProviderId(providers[0])
+  // 逐个连接只收窄签发和缓存更新的范围。配置归属和额度记录仍按原来的 intent 保护。
+  const selection = (intent === 'explicit' || scopeManagedKeysToRequestedProviders) && providers.length === 1 && isActiveProviderId(providers[0])
     ? { provider: providers[0], confirmExpiredReplacement, assertSession: () => assertSameAuthenticatedUser(accountService, capture) } : undefined
   const synchronized: Pick<ResolvedManagedCliKeys, 'keys' | 'failed'> = needsManagedKeys
     ? await resolveManagedCliKeys(accountService, capture, keyStore, selection)

@@ -4,6 +4,7 @@ import { isActiveProviderId, isRetiredProviderId, type ProviderId } from '../../
 import { accountKeyListTooLongMessage, findAccountKeyById, searchAccountKeys } from '../../account-key-quota'
 import { ManagedKeyReplacementUnreadableError, managedKeyReplacementUnreadableRevokeMessage } from '../../managed-key-replacement-store'
 import { configureManagedClis, syncManagedCliKeySummary } from '../../account-cli-provisioner'
+import { isRecord } from '../../input-guards'
 import { resolveAccountKeyOptions } from '../../account-key-options'
 import { loadAccountGroupHints, loadManagedCliGroups } from '../../managed-cli-groups'
 import {
@@ -24,6 +25,7 @@ import {
   parseAccountKeysQuery,
   parseAccountKeyUpdateInput,
   parseAccountRevokeKeyId,
+  parseClaudeDesktopKeySyncInput,
   parseManagedCliConfigurationInput,
 } from '../parsers/account-keys'
 import type { IpcHandlerContext } from './context'
@@ -84,7 +86,27 @@ export function registerAccountKeyHandlers(ctx: IpcHandlerContext): void {
     if (key.unlimitedQuota && !key.expiredAt) return null
     return { provider: cached.provider, key }
   }
-  registerTrustedHandler('account:sync-managed-cli-keys', async () => {
+  registerTrustedHandler('account:sync-managed-cli-keys', async (_event, ...args: unknown[]) => {
+    if (options.scopeManagedKeysToRequestedProviders) {
+      const { target, siteId, userId } = parseClaudeDesktopKeySyncInput(args)
+      const owner = ctx.currentBackupAccountId()
+      if (!owner || automaticProvisioning.getActiveSiteId?.() !== siteId || accountService.getSessionState().account?.userId !== userId) {
+        throw new Error('账号已切换，请重新连接 Claude Desktop')
+      }
+      await options.startupQuiet?.whenOver()
+      if (ctx.currentBackupAccountId() !== owner) throw new Error('账号已切换，请重新连接 Claude Desktop')
+      // 只现看这一家。整轮扫描会连带给别的桌面客户端换线路、换密钥。
+      const client = await service.scanExternalClient(target)
+      if (ctx.currentBackupAccountId() !== owner) throw new Error('账号已切换，请重新连接 Claude Desktop')
+      if (client.tool !== target || !client.installed || client.running || client.cachedAt || client.detectionError
+        || client.pristine !== true || client.configurationSource !== 'missing' || client.configured || client.configurationError
+        || client.officialAccount || client.ccSwitchProfile || client.routePending || client.keyPending) {
+        throw new Error('Claude Desktop 当前无法首次连接，请重新检测')
+      }
+      return syncManagedCliKeySummary(automaticProvisioning, options.managedCliKeys, target)
+    }
+    // 旧版仍走无参同步，不能把商业版点名的请求误当成一次全量签发。
+    if (isRecord(args[0]) && 'target' in args[0]) throw new Error('当前版本不支持单独准备客户端密钥')
     ctx.switchedSkillAccount = undefined
     await options.startupQuiet?.whenOver()
     const summary = await syncManagedCliKeySummary(automaticProvisioning, options.managedCliKeys)
@@ -167,6 +189,7 @@ export function registerAccountKeyHandlers(ctx: IpcHandlerContext): void {
       parsed.intent,
       parsed.keepKeys,
       parsed.confirmExpiredReplacement,
+      options.scopeManagedKeysToRequestedProviders,
     ).then(async (outcome) => {
       logManagedCliFailures(outcome)
       const skill = options.xingmangAiSkill
