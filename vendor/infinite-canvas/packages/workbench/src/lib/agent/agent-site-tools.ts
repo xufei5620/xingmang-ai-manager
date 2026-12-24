@@ -1,4 +1,4 @@
-import { fetchPrompts } from "@workbench/services/api/prompts";
+import { fetchPrompts, PROMPTS_ENABLED, PROMPTS_UNAVAILABLE_MESSAGE } from "@workbench/services/api/prompts";
 import { saveMediaAsset } from "@workbench/services/asset-upload";
 import { nanoid } from "nanoid";
 import { useAgentStore } from "@workbench/stores/use-agent-store";
@@ -13,7 +13,7 @@ import { useAssetStore, type Asset } from "@workbench/stores/use-asset-store";
 import { modelOptionLabel, selectableModelsByCapability, useConfigStore } from "@workbench/stores/use-config-store";
 import { readWorkbenchStatus, type GenerationStatus } from "@workbench/services/generation-records";
 
-export const SITE_TOOL_NAMES = [
+const ALL_SITE_TOOL_NAMES = [
     "canvas_list_models",
     "canvas_list_references",
     "canvas_insert_media",
@@ -24,10 +24,14 @@ export const SITE_TOOL_NAMES = [
     "assets_add",
 ] as const;
 
-export type SiteToolName = (typeof SITE_TOOL_NAMES)[number];
+export type SiteToolName = (typeof ALL_SITE_TOOL_NAMES)[number];
+
+export const SITE_TOOL_NAMES: readonly SiteToolName[] = ALL_SITE_TOOL_NAMES.filter(
+    (name) => PROMPTS_ENABLED || name !== "prompts_search",
+);
 
 export function isSiteTool(name: string): name is SiteToolName {
-    return (SITE_TOOL_NAMES as readonly string[]).includes(name);
+    return SITE_TOOL_NAMES.includes(name as SiteToolName);
 }
 
 type SiteToolInput = Record<string, unknown>;
@@ -163,6 +167,9 @@ function normalizeCanvasGenerationStatus(status: unknown): GenerationStatus | nu
 }
 
 async function searchPrompts(input: SiteToolInput) {
+    if (!PROMPTS_ENABLED) {
+        throw new Error(PROMPTS_UNAVAILABLE_MESSAGE);
+    }
     const page = Math.max(1, Math.floor(Number(input.page)) || 1);
     const pageSize = Math.max(1, Math.min(50, Math.floor(Number(input.pageSize)) || 20));
     const tags = Array.isArray(input.tags) ? input.tags.filter((tag): tag is string => typeof tag === "string") : [];

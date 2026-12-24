@@ -9,6 +9,7 @@ import type { CanvasAgentOp } from "@infinite-canvas/shared/canvas/tools/types";
 import { isSiteTool, readViewImage, runSiteTool } from "./agent-site-tools";
 import { discoverAgentTools } from "./plugin-tools";
 import { pluginProjectBinding } from "@workbench/lib/plugins/runtime";
+import { PROMPTS_ENABLED, PROMPTS_UNAVAILABLE_MESSAGE } from "@workbench/services/api/prompts";
 
 export async function executeCanvasTool(name: ToolName, input: unknown, projectId: string, signal?: AbortSignal) {
     signal?.throwIfAborted();
@@ -18,6 +19,7 @@ export async function executeCanvasTool(name: ToolName, input: unknown, projectI
     const { snapshot } = context;
     if (name === "canvas_get_state") return compactCanvasState(snapshot, args);
     if (name === "canvas_get_nodes") return readCanvasNodes(snapshot, (args as { ids: string[] }).ids);
+    if (name === "prompts_search" && !PROMPTS_ENABLED) throw new Error(PROMPTS_UNAVAILABLE_MESSAGE);
     if (isSiteTool(name)) return runSiteTool(name, args, { canvasSnapshot: snapshot, signal });
     const request = buildCanvasToolRequest(name, args, snapshot, nanoid);
     const ops = request.input.ops as CanvasAgentOp[];
@@ -29,7 +31,7 @@ export async function executeCanvasTool(name: ToolName, input: unknown, projectI
 }
 
 export async function createCanvasTools(projectId: string, signal?: AbortSignal): Promise<ToolSet> {
-    const builtins = Object.fromEntries(toolNames.map((name) => [name, tool({
+    const builtins = Object.fromEntries(toolNames.filter((name) => PROMPTS_ENABLED || name !== "prompts_search").map((name) => [name, tool({
         description: toolDescriptions[name],
         inputSchema: zodSchema(toolInputSchemas[name]),
         ...(name === "canvas_view_image" && {

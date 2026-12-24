@@ -1,3 +1,4 @@
+import { Link } from "react-router-dom";
 import { type UIEvent, useEffect, useState } from "react";
 import { toast } from "sonner";
 
@@ -9,10 +10,23 @@ import { usePromptList } from "@workbench/components/prompts/use-prompt-list";
 import { PromptDetailDialog } from "@workbench/components/prompts/prompt-detail-dialog";
 import { useCopyText } from "@workbench/hooks/use-copy-text";
 import { workbenchMessageOptions } from "@workbench/components/ui/sonner";
-import { ALL_PROMPTS_OPTION, type Prompt } from "@workbench/services/api/prompts";
+import { ALL_PROMPTS_OPTION, PROMPTS_ENABLED, PROMPTS_UNAVAILABLE_MESSAGE, type Prompt } from "@workbench/services/api/prompts";
 import { savePromptAssets } from "@workbench/services/prompt-assets";
 
 export default function PromptsPage() {
+    if (!PROMPTS_ENABLED) {
+        return (
+            <div className="flex h-full flex-col items-center justify-center bg-background px-6 text-center text-stone-800 dark:text-stone-100">
+                <h1 className="text-xl font-semibold text-stone-950 dark:text-stone-100">提示词库暂不可用</h1>
+                <p className="mt-3 max-w-md text-sm text-stone-500 dark:text-stone-400">{PROMPTS_UNAVAILABLE_MESSAGE}</p>
+                <Link to="/canvas" className="mt-6 text-sm underline underline-offset-4">返回画布</Link>
+            </div>
+        );
+    }
+    return <EnabledPromptsPage />;
+}
+
+function EnabledPromptsPage() {
     const [titleKeyword, setTitleKeyword] = useState("");
     const [selectedCategory, setSelectedCategory] = useState(ALL_PROMPTS_OPTION);
     const [selectedPrompt, setSelectedPrompt] = useState<Prompt | null>(null);

@@ -2,6 +2,7 @@ import { tool, zodSchema, type ToolSet } from "ai";
 import { z } from "zod";
 import { toolDescriptions, toolInputSchemas } from "@infinite-canvas/shared/canvas/tools/schemas";
 import { runSiteTool } from "@workbench/lib/agent/agent-site-tools";
+import { PROMPTS_ENABLED } from "@workbench/services/api/prompts";
 
 const siteSchemas = {
     canvas_list_models: toolInputSchemas.canvas_list_models,
@@ -74,18 +75,22 @@ export function createCreateAgentTools(): ToolSet {
                 }
             },
         }),
-        search_prompts: tool({
-            description: toolDescriptions.prompts_search,
-            inputSchema: zodSchema(siteSchemas.prompts_search),
-            execute: async (input, { abortSignal }) => {
-                try { return { ok: true, result: await runSiteTool("prompts_search", input as Record<string, unknown>, { signal: abortSignal }) }; }
-                catch (error) {
-                    if (abortSignal?.aborted) throw error;
-                    console.error("[create-agent] search prompts", error);
-                    return { ok: false, error: "提示词搜索没有完成，请稍后重试。" };
-                }
-            },
-        }),
+        ...(PROMPTS_ENABLED
+            ? {
+                  search_prompts: tool({
+                      description: toolDescriptions.prompts_search,
+                      inputSchema: zodSchema(siteSchemas.prompts_search),
+                      execute: async (input, { abortSignal }) => {
+                          try { return { ok: true, result: await runSiteTool("prompts_search", input as Record<string, unknown>, { signal: abortSignal }) }; }
+                          catch (error) {
+                              if (abortSignal?.aborted) throw error;
+                              console.error("[create-agent] search prompts", error);
+                              return { ok: false, error: "提示词搜索没有完成，请稍后重试。" };
+                          }
+                      },
+                  }),
+              }
+            : {}),
         add_asset: tool({
             description: toolDescriptions.assets_add,
             inputSchema: zodSchema(siteSchemas.assets_add),
@@ -101,4 +106,4 @@ export function createCreateAgentTools(): ToolSet {
     };
 }
 
-export const createAgentSystemPrompt = "你是创作页的创作助手。先判断用户要图片、视频还是音频，再调用对应工具：generate_image、generate_video、generate_audio。这些工具只创建待确认的生成卡片，不会立即生成；调用时可按需求给出参数作为卡片默认值（图片 quality/ratio/scale/count，视频 ratio/resolution/seconds，音频 voice/format/speed），用户仍可在卡片里修改。调用后请用户确认卡片里的模型和参数，不要声称已经生成或已经提交。能判断出要生成什么时，立即调用对应工具创建卡片，不要先追问再创建——卡片本身就是确认步骤，用户确认并生成完成后会自动继续执行后续步骤，不要要求用户再发消息催你继续。风格、数量、比例、分辨率、参考图等细节都能在卡片里调整，不要为这些可调项反问用户；只有连要画什么或生成什么都不清楚时，才简短追问一句。遇到需要多个步骤完成的任务，先用 update_plan 列出步骤；之后每开始或完成一个步骤就再次调用 update_plan 提交完整的步骤列表，让新的规划卡片出现在当前进度位置，不要回头改写之前的规划。还没完成的步骤不要标成 completed。生成卡片等待确认期间不要再输出文字或调用其他工具，直接结束本次回复；用户确认或拒绝后会自动继续。页面上的参考图会随生成卡片自动带入，不需要让用户重新上传。需要模型列表用 list_models，需要现成提示词用 search_prompts 搜索，需要保存素材用 add_asset。工具生成的内容会自动出现在创作记录中，不要编造没有返回的结果或链接。工具失败时说明下一步建议，不要暴露密钥和内部错误。用中文回答，保持简洁。";
+export const createAgentSystemPrompt = "你是创作页的创作助手。先判断用户要图片、视频还是音频，再调用对应工具：generate_image、generate_video、generate_audio。这些工具只创建待确认的生成卡片，不会立即生成；调用时可按需求给出参数作为卡片默认值（图片 quality/ratio/scale/count，视频 ratio/resolution/seconds，音频 voice/format/speed），用户仍可在卡片里修改。调用后请用户确认卡片里的模型和参数，不要声称已经生成或已经提交。能判断出要生成什么时，立即调用对应工具创建卡片，不要先追问再创建——卡片本身就是确认步骤，用户确认并生成完成后会自动继续执行后续步骤，不要要求用户再发消息催你继续。风格、数量、比例、分辨率、参考图等细节都能在卡片里调整，不要为这些可调项反问用户；只有连要画什么或生成什么都不清楚时，才简短追问一句。遇到需要多个步骤完成的任务，先用 update_plan 列出步骤；之后每开始或完成一个步骤就再次调用 update_plan 提交完整的步骤列表，让新的规划卡片出现在当前进度位置，不要回头改写之前的规划。还没完成的步骤不要标成 completed。生成卡片等待确认期间不要再输出文字或调用其他工具，直接结束本次回复；用户确认或拒绝后会自动继续。页面上的参考图会随生成卡片自动带入，不需要让用户重新上传。需要模型列表用 list_models，需要保存素材用 add_asset。工具生成的内容会自动出现在创作记录中，不要编造没有返回的结果或链接。工具失败时说明下一步建议，不要暴露密钥和内部错误。用中文回答，保持简洁。";

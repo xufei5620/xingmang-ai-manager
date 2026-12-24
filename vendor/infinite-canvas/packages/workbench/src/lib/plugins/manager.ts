@@ -1,10 +1,9 @@
-import { readPluginClientFiles, readPluginPackage, PluginError, type InstalledPlugin, type PluginInstall } from "@infinite-canvas/shared/plugins";
+import { readPluginClientFiles, readPluginPackage, PluginError, type InstalledPlugin } from "@infinite-canvas/shared/plugins";
 import { plugins } from "@workbench/services/plugins/runtime";
 import { storage } from "@workbench/services/storage/runtime";
 import { usePluginStore } from "@workbench/stores/use-plugin-store";
 import { activatePlugin, deactivatePlugin, setPluginStatus } from "./runtime";
 import { developmentFilesBase } from "./client-files";
-import { APP_VERSION } from "@workbench/constant/env";
 
 const development = new Map<string, InstalledPlugin>();
 // 已交给运行时的插件及其版本；启用的插件启动即加载，版本或文件变化就重新加载。
@@ -156,10 +155,6 @@ async function installFrom(name: string, signal: AbortSignal | undefined, instal
         signal?.removeEventListener("abort", cancel);
         if (installations.get(name) === controller) installations.delete(name);
     }
-}
-
-export function installPlugin(request: Omit<PluginInstall, "host">, signal?: AbortSignal) {
-    return installFrom(request.name, signal, (active) => plugins.install({ ...request, host: APP_VERSION }, active));
 }
 
 export async function installPluginPackage(bytes: Uint8Array, signal?: AbortSignal) {

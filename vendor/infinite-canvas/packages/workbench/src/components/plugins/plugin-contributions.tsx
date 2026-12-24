@@ -5,8 +5,7 @@ import { NavigationCatalogContext } from "@workbench/constant/navigation-tools";
 import { PluginScope } from "@infinite-canvas/plugin-sdk/scope";
 import type { ScopeBinding } from "@infinite-canvas/plugin-sdk/runtime";
 import { getPluginContributions, pluginProjectBinding } from "@workbench/lib/plugins/runtime";
-import { panels, settings, pages, syncTransports } from "@infinite-canvas/plugin-sdk/builtin";
-import { SyncConnectionSettings } from "./sync-connection-settings";
+import { panels, settings, pages } from "@infinite-canvas/plugin-sdk/builtin";
 import { pluginRegistry, workspaceBinding } from "@workbench/lib/plugins/registry";
 import { usePluginViewScope } from "@workbench/hooks/use-plugin-view-scope";
 import { usePluginStore } from "@workbench/stores/use-plugin-store";
@@ -89,8 +88,7 @@ export function PluginSettingsView({ pluginId, entryId, signal }: { pluginId: st
         const Content = section.item.Content;
         return <PluginBoundary resetKey={section.ctx} pluginId={pluginId} contributionId={`${section.entry.point}/${section.entry.id}`} callbackName="Content"><Content ctx={section.ctx} /></PluginBoundary>;
     }
-    const transport = pluginRegistry.query(syncTransports, binding).find((entry) => entry.pluginId === pluginId && entry.id === entryId);
-    return transport ? <SyncConnectionSettings entry={transport} scope={scope} /> : null;
+    return null;
 }
 
 export function PluginPageView() {
@@ -102,7 +100,7 @@ export function PluginPageView() {
     const status = usePluginStore((state) => state.states[plugin?.package.infiniteCanvas.id ?? ""]?.status);
     const entry = binding ? getPluginContributions(pages, binding).find(({ entry }) => entry.id === pageId) : undefined;
     if (!entry && plugin?.enabled && !plugin.startupSkipped && (status === undefined || status === "starting")) return <p className="p-8">正在打开插件页面…</p>;
-    if (!entry) return <div className="p-8"><h1 className="text-xl font-medium">此页面暂不可用</h1><p className="mt-3 opacity-60">请在设置中启用对应插件。</p><Link to="/canvas" className="mt-6 inline-block underline">返回画布</Link></div>;
+    if (!entry) return <div className="p-8"><h1 className="text-xl font-medium">此页面暂不可用</h1><p className="mt-3 opacity-60">该扩展页面在当前版本暂不可用。</p><Link to="/canvas" className="mt-6 inline-block underline">返回画布</Link></div>;
     const Content = entry.item.Content;
     return <div className="h-full min-h-0 overflow-y-auto"><PluginBoundary resetKey={entry.ctx} pluginId={entry.ctx.id} contributionId={`${entry.entry.point}/${entry.entry.id}`} callbackName="Content"><Content ctx={entry.ctx} navigation={navigation} /></PluginBoundary></div>;
 }

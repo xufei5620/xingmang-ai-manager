@@ -9,7 +9,6 @@ data/
 *.tsbuildinfo
 .DS_Store
 .idea
-apps/web/dist
 
 **/dist
 packages/workbench/public/plugins

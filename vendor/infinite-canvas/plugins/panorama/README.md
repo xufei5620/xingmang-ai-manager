@@ -6,6 +6,4 @@
 pnpm --dir plugins/panorama dev
 ```
 
-在 Web 或 CLI 的开发页面打开插件管理器启用，修改代码后刷新页面。发布前构建并运行 `pnpm pack`；尚未发布的包不能直接从公共源安装。
-
-完整 API、主题及安装说明见 [插件开发文档](../../apps/docs/content/docs/development/plugin-development.mdx)。
+在开发页面加载后启用，修改代码后刷新页面。发布前可运行 `pnpm --dir plugins/panorama build` 与 `pnpm pack` 构建本地插件包。

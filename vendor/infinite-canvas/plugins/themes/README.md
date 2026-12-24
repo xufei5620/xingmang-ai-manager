@@ -6,8 +6,8 @@
 
 ## 开发
 
-在仓库根目录执行 `pnpm install`，然后 `pnpm --dir plugins/themes dev`。开发产物自动同步到工作台插件目录，在「设置 → 插件」启用「主题」。修改后使用插件的重新加载操作。
+在仓库根目录执行 `pnpm install`，然后 `pnpm --dir plugins/themes dev` 进行开发构建；当前独立画布暂不提供应用内插件管理与重新加载入口，请通过宿主环境集成启用。
 
 ## 配色来源
 
-新增十套主题的背景、文字和强调色取自 [Jiqize 的 PR #294](https://github.com/basketikun/infinite-canvas/pull/294)，其余语义色按当前插件结构补充。保留原主题名称以便识别；未引入原 PR 的主应用改动或 Ghostty 导入功能。
+新增十套主题的背景、文字和强调色取自 Jiqize 的 PR #294，其余语义色按当前插件结构补充。保留原主题名称以便识别；未引入原 PR 的主应用改动或 Ghostty 导入功能。
