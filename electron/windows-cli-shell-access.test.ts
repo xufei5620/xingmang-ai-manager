@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import fc from 'fast-check'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { windowsSystemExecutable } from './command-runner'
 import {
@@ -260,6 +261,44 @@ describe('parseEnsureUserPathOutput', () => {
 })
 
 describe('ensureDirectoryOnWindowsUserPath', () => {
+  it('checks the registry for a workbench install even when the inherited PATH still contains the directory', async () => {
+    const runPowerShell = vi.fn(async () => 'added')
+    const controller = new AbortController()
+    const assertCurrent = vi.fn()
+    await expect(ensureDirectoryOnWindowsUserPath('C:\\npm', {
+      inheritedPath: 'C:\\Windows;C:\\npm',
+      assertCurrent,
+      signal: controller.signal,
+      runPowerShell,
+    })).resolves.toBe('added')
+    expect(runPowerShell).toHaveBeenCalledWith(buildEnsureUserPathScript(), expect.objectContaining({ XINGMANG_ADD_PATH: 'C:\\npm' }), controller.signal)
+    expect(assertCurrent).toHaveBeenCalled()
+  })
+
+  it('refuses to start PowerShell after revocation and checks again after the script completes', async () => {
+    let current = false
+    const runPowerShell = vi.fn(async () => { current = false; return 'added' })
+    const options = {
+      inheritedPath: '',
+      assertCurrent: () => { if (!current) throw new Error('已停用') },
+      runPowerShell,
+    }
+    await expect(ensureDirectoryOnWindowsUserPath('C:\\npm', options)).rejects.toThrow('已停用')
+    expect(runPowerShell).not.toHaveBeenCalled()
+    current = true
+    await expect(ensureDirectoryOnWindowsUserPath('C:\\npm', options)).rejects.toThrow('已停用')
+    expect(runPowerShell).toHaveBeenCalledOnce()
+  })
+
+  it('does not report success when a PATH update completes during cancellation', async () => {
+    const controller = new AbortController()
+    const runPowerShell = vi.fn(async () => { controller.abort(new Error('已取消')); return 'added' })
+    const options = { inheritedPath: '', signal: controller.signal, assertCurrent: () => {}, runPowerShell }
+    await expect(ensureDirectoryOnWindowsUserPath('C:\\npm', options)).rejects.toThrow('已取消')
+    await expect(ensureDirectoryOnWindowsUserPath('C:\\npm', options)).rejects.toThrow('已取消')
+    expect(runPowerShell).toHaveBeenCalledOnce()
+  })
+
   it('starts no PowerShell when the inherited PATH already lists the directory', async () => {
     const runPowerShell = vi.fn(async () => 'added')
 
@@ -294,6 +333,169 @@ describe('ensureDirectoryOnWindowsUserPath', () => {
     await expect(ensureDirectoryOnWindowsUserPath('npm', { inheritedPath: '', runPowerShell }))
       .rejects.toThrow('命令行工具目录无效')
     expect(runPowerShell).not.toHaveBeenCalled()
+  })
+})
+
+describe('Windows workbench PATH receipts', () => {
+  const directory = 'C:\\ProgramData\\XingMangAI\\Cli\\native\\grok'
+  const receiptId = '11111111-1111-4111-8111-111111111111'
+  const otherId = '22222222-2222-4222-8222-222222222222'
+
+  function registry(raw = '%USERPROFILE%\\bin;C:\\Tools;', kind = 'ExpandString', target = directory) {
+    const state = { raw, kind, receipt: '' }
+    const controller = new AbortController()
+    let afterWrite: () => void = () => {}
+    const runPowerShell = vi.fn(async (_script: string, env: NodeJS.ProcessEnv) => {
+      const action = env.XINGMANG_GROK_ACTION
+      if (action === 'inspect') return JSON.stringify(state)
+      if (!action) return env.XINGMANG_REMOVE_PATH ? 'absent' : 'present'
+      expect(env.XINGMANG_GROK_EXPECTED_PATH).toBe(state.kind + '|' + state.raw)
+      expect(env.XINGMANG_GROK_EXPECTED_RECEIPT).toBe('|' + state.receipt)
+      if (action === 'add') {
+        if (pathListIncludesDirectory(state.raw, target)) return 'present'
+        state.receipt = env.XINGMANG_GROK_RECEIPT!
+        state.raw = state.raw ? state.raw + ';' + target : target
+        if (state.kind === 'Absent') state.kind = 'ExpandString'
+        afterWrite()
+        return 'added'
+      }
+      if (action === 'restore') {
+        state.kind = env.XINGMANG_GROK_RESTORE_KIND!
+        state.raw = state.raw.slice(0, Math.max(0, state.raw.lastIndexOf(';')))
+        state.receipt = ''
+        return 'removed'
+      }
+      if (action === 'discard') state.receipt = ''
+      return 'absent'
+    })
+    return {
+      state, controller, runPowerShell,
+      onWrite: (callback: () => void) => { afterWrite = callback },
+      add: () => ensureDirectoryOnWindowsUserPath(target, {
+        inheritedPath: '', receiptId, assertCurrent: () => {}, signal: controller.signal, runPowerShell,
+      }),
+      remove: (id?: string) => removeDirectoryFromWindowsUserPath(target, {
+        onlyOwnedGrok: true, receiptId: id, runPowerShell,
+      }),
+    }
+  }
+
+  it.each([
+    ['claude', 'broadcast'], ['codex', 'revoked'], ['claude', 'aborted'], ['codex', 'present'],
+    ['claude', 'edited'], ['codex', 'replaced'], ['codex', 'added'],
+  ] as const)('undoes only the managed %s workbench append on rollback (%s)', async (provider, outcome) => {
+    const prefix = binDirectory()
+    const initial = outcome === 'present' ? prefix : '%USERPROFILE%\\private-bin;C:\\Tools;'
+    const fixture = registry(initial, 'ExpandString', prefix)
+    const log = vi.fn()
+    const events: string[] = []
+    let current = true
+    let rollback!: () => Promise<void>
+    const removeUserPath = vi.fn((directory: string, receiptId?: string) =>
+      removeDirectoryFromWindowsUserPath(directory, { receiptId, runPowerShell: fixture.runPowerShell }))
+    const access = createCliTerminalAccess({
+      platform: 'win32', executionMode: 'trusted-only', isManaged: installation => installation.npmPrefix === prefix,
+      ensureUserPath: (directory, assertCurrent, signal, receiptId) => {
+        events.push('ensure')
+        return ensureDirectoryOnWindowsUserPath(directory, { assertCurrent, signal, receiptId, runPowerShell: fixture.runPowerShell })
+      },
+      removeUserPath,
+      log,
+    })
+    fixture.onWrite(() => {
+      if (outcome === 'broadcast') throw new Error('broadcast failed: ' + fixture.state.raw)
+      if (outcome === 'revoked') current = false
+      if (outcome === 'aborted') fixture.controller.abort(new Error('已取消'))
+    })
+    const job = access.prepare({
+      provider, installation: { source: 'npm', npmPrefix: prefix },
+      registerRollback: undo => { events.push('registered'); rollback = undo },
+    }, 'install', () => { if (!current) throw new Error('已撤权') }, fixture.controller.signal)
+    if (outcome === 'broadcast') await expect(job).rejects.toThrow('PATH')
+    else if (outcome === 'revoked') await expect(job).rejects.toThrow('已撤权')
+    else if (outcome === 'aborted') await expect(job).rejects.toThrow('已取消')
+    else await job
+    expect(events).toEqual(['registered', 'ensure'])
+    expect(JSON.stringify(log.mock.calls)).not.toContain('private-bin')
+    if (outcome === 'present') {
+      await rollback()
+      expect(removeUserPath).not.toHaveBeenCalled()
+      expect(fixture.state.raw).toBe(initial)
+      return
+    }
+    const id = fixture.state.receipt.split(':')[1]
+    expect(id).toMatch(/^[0-9a-f-]{36}$/)
+    expect(fixture.state.receipt).not.toContain('private-bin')
+    expect(fixture.state.raw).toBe(initial + ';' + prefix)
+    if (outcome === 'edited') fixture.state.raw += ';D:\\New'
+    if (outcome === 'replaced') fixture.state.receipt = fixture.state.receipt.replace(id, otherId)
+    const beforeRollback = fixture.state.raw
+    await rollback()
+    expect(removeUserPath.mock.calls).toEqual([[prefix, id]])
+    expect(fixture.state.raw).toBe(outcome === 'edited' || outcome === 'replaced' ? beforeRollback : initial)
+    if (outcome === 'replaced') expect(fixture.state.receipt).toContain(otherId)
+    else expect(fixture.state.receipt).toBe('')
+  })
+
+  it('preserves later edits with random inputs even when the managed npm directory is still last', async () => {
+    const prefix = 'C:\\ProgramData\\XingMangAI\\Cli\\npm'
+    const fragment = fc.string({ unit: fc.constantFrom(...'Aab2 中文\\;-%_"'), maxLength: 60 })
+    await fc.assert(fc.asyncProperty(fragment, fragment, async (existing, inserted) => {
+      const fixture = registry('C:\\Tools;' + existing, 'ExpandString', prefix)
+      await expect(fixture.add()).resolves.toBe('added')
+      const edited = 'D:\\' + inserted + ';' + fixture.state.raw
+      fixture.state.raw = edited
+      await expect(fixture.remove(receiptId)).resolves.toBe('absent')
+      expect(fixture.state.raw).toBe(edited)
+      expect(fixture.state.receipt).toBe('')
+    }), { numRuns: 32 })
+  })
+
+  it.each(['broadcast', 'timeout', 'abort'])('recovers an already written PATH after %s even if the script result is lost', async (failure) => {
+    const fixture = registry()
+    const initial = { ...fixture.state }
+    fixture.onWrite(() => {
+      if (failure === 'abort') fixture.controller.abort(new Error(failure))
+      else throw new Error(failure)
+    })
+    await expect(fixture.add()).rejects.toThrow(failure)
+    expect(fixture.state.receipt).toContain(receiptId)
+    expect(fixture.state.receipt).not.toContain('USERPROFILE')
+    expect(fixture.state.receipt).not.toContain(directory)
+    await expect(fixture.remove(otherId)).resolves.toBe('absent')
+    expect(fixture.state.raw).toContain(directory)
+    await expect(fixture.remove(receiptId)).resolves.toBe('removed')
+    expect(fixture.state).toEqual(initial)
+    await expect(fixture.remove(receiptId)).resolves.toBe('absent')
+  })
+
+  it.each(['Absent', 'String', 'ExpandString'])('restores the original %s value on uninstall without an in-memory receipt', async (kind) => {
+    const fixture = registry(kind === 'Absent' ? '' : 'C:\\Tools;;', kind)
+    const initial = { ...fixture.state }
+    await expect(fixture.add()).resolves.toBe('added')
+    await expect(fixture.remove()).resolves.toBe('removed')
+    expect(fixture.state).toEqual(initial)
+  })
+
+  it('preserves a preexisting PATH entry when neither this installation nor the uninstaller owns it', async () => {
+    const fixture = registry(directory)
+    await expect(fixture.add()).resolves.toBe('present')
+    await expect(fixture.remove()).resolves.toBe('absent')
+    expect(fixture.state.raw).toBe(directory)
+    expect(fixture.runPowerShell.mock.calls.map(([, env]) => env.XINGMANG_GROK_ACTION)).not.toContain('restore')
+  })
+
+  it.each(['prefix', 'suffix', 'kind', 'case'])('leaves externally changed PATH %s alone even if the added directory is still there', async (edit) => {
+    const fixture = registry()
+    await expect(fixture.add()).resolves.toBe('added')
+    if (edit === 'prefix') fixture.state.raw = 'D:\\New;' + fixture.state.raw
+    if (edit === 'suffix') fixture.state.raw += ';D:\\New'
+    if (edit === 'kind') fixture.state.kind = 'String'
+    if (edit === 'case') fixture.state.raw = fixture.state.raw.toLowerCase()
+    const edited = fixture.state.raw
+    await expect(fixture.remove(receiptId)).resolves.toBe('absent')
+    expect(fixture.state.raw).toBe(edited)
+    expect(fixture.state.receipt).toBe('')
   })
 })
 
@@ -425,6 +627,149 @@ describe('createCliTerminalAccess', () => {
   function npmInstall(prefix: string) {
     return { source: 'npm' as const, npmPrefix: prefix }
   }
+
+  it('rechecks the macOS profile for each workbench install even after startup found an existing stamp', async () => {
+    const ensureShellProfile = vi.fn(async (reason: 'startup' | 'install') => reason === 'startup' ? 'already-handled' : 'added')
+    const access = createCliTerminalAccess({ platform: 'darwin', executionMode: 'same-user', isManaged: () => true, ensureShellProfile })
+    const target = { provider: 'codex' as const, installation: npmInstall('/Users/ann/npm') }
+    await access.sweepOnce([target, target])
+    const first = vi.fn()
+    const second = vi.fn()
+    await access.prepare(target, 'install', first)
+    await access.prepare(target, 'install', second)
+    expect(ensureShellProfile.mock.calls).toEqual([['startup'], ['install', first], ['install', second]])
+  })
+
+  it('rechecks Windows PATH with the current workbench guard even after a previous install succeeded', async () => {
+    const ensureUserPath = vi.fn(async () => 'present' as const)
+    const access = createCliTerminalAccess({ platform: 'win32', executionMode: 'same-user', isManaged: () => true, ensureUserPath })
+    const prefix = binDirectory()
+    const target = { provider: 'codex' as const, installation: npmInstall(prefix) }
+    const first = vi.fn()
+    const second = vi.fn()
+    const controller = new AbortController()
+    await access.prepare(target, 'install')
+    await access.prepare(target, 'install', first, controller.signal)
+    await access.prepare(target, 'install', second, controller.signal)
+    expect(ensureUserPath.mock.calls).toEqual([[prefix], [prefix, first, controller.signal], [prefix, second, controller.signal]])
+  })
+
+  it.each(['unmanaged', 'unreadable', 'no rollback'] as const)('refuses a managed npm transaction before touching an unsafe target (%s)', async reason => {
+    const prefix = npmPrefixWithShims('claude')
+    const ensureUserPath = vi.fn(async () => 'added' as const)
+    const registerRollback = vi.fn()
+    const access = createCliTerminalAccess({
+      platform: 'win32', executionMode: reason === 'unmanaged' ? 'same-user' : 'trusted-only',
+      isManaged: () => {
+        if (reason === 'unreadable') throw new Error('无法确认目录')
+        return reason !== 'unmanaged'
+      },
+      ensureUserPath, removeUserPath: reason === 'no rollback' ? undefined : async () => 'removed',
+    })
+    await expect(access.prepare({
+      provider: 'claude', installation: npmInstall(prefix), registerRollback,
+    }, 'install', () => {})).rejects.toThrow('PATH')
+    expect(ensureUserPath).not.toHaveBeenCalled()
+    expect(registerRollback).not.toHaveBeenCalled()
+    expect(fs.readFileSync(path.join(prefix, 'claude.ps1'), 'utf8')).toBe(claudeShim)
+  })
+
+  it.each(['darwin', 'win32'] as const)('rechecks authorization after an earlier %s task and recovers from revocation', async (platform) => {
+    let release!: () => void
+    const held = new Promise<void>((resolve) => { release = resolve })
+    const check = vi.fn(async () => { await held; return 'added' as const })
+    const access = createCliTerminalAccess({
+      platform, executionMode: 'same-user', isManaged: () => true, ensureShellProfile: check, ensureUserPath: check,
+    })
+    const target = { provider: 'codex' as const, installation: npmInstall(binDirectory()) }
+    await access.prepare(target, 'install')
+    let current = true
+    const job = access.prepare(target, 'install', () => { if (!current) throw new Error('已停用') })
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    current = false
+    release()
+    await expect(job).rejects.toThrow('已停用')
+    expect(check).toHaveBeenCalledOnce()
+    await access.prepare(target, 'install', () => {})
+    expect(check).toHaveBeenCalledTimes(2)
+  })
+
+  it.each(['same-user', 'trusted-only'] as const)('only prepares an explicitly verified native Windows Grok directory for a workbench install in %s mode', async (executionMode) => {
+    const ensureUserPath = vi.fn(async () => 'added' as const)
+    const access = createCliTerminalAccess({ platform: 'win32', executionMode, isManaged: () => false, ensureUserPath })
+    const nativeGrokDirectory = npmPrefixWithShims('codex')
+    const target = { provider: 'grok' as const, installation: { source: 'native' as const, npmPrefix: null }, nativeGrokDirectory }
+    const assertCurrent = vi.fn()
+    const controller = new AbortController()
+    await access.prepare(target, 'startup', assertCurrent)
+    await access.prepare(target, 'install')
+    await access.prepare({ ...target, provider: 'codex' }, 'install', assertCurrent)
+    await access.prepare({ ...target, nativeGrokDirectory: undefined }, 'install', assertCurrent)
+    expect(ensureUserPath).not.toHaveBeenCalled()
+    await access.prepare(target, 'install', assertCurrent, controller.signal)
+    expect(ensureUserPath).toHaveBeenCalledOnce()
+    expect(ensureUserPath).toHaveBeenCalledWith(nativeGrokDirectory, assertCurrent, controller.signal, expect.any(String))
+    expect(fs.existsSync(path.join(nativeGrokDirectory, 'codex.ps1'))).toBe(true)
+  })
+
+  it('reports a failed native Windows Grok PATH update to the workbench transaction and allows retry', async () => {
+    const ensureUserPath = vi.fn().mockRejectedValueOnce(new Error('不可写')).mockResolvedValueOnce('added')
+    const access = createCliTerminalAccess({ platform: 'win32', executionMode: 'same-user', isManaged: () => true, ensureUserPath })
+    const target = { provider: 'grok' as const, installation: { source: 'native' as const, npmPrefix: null }, nativeGrokDirectory: binDirectory() }
+    await expect(access.prepare(target, 'install', () => {})).rejects.toThrow('PATH')
+    await access.prepare(target, 'install', () => {})
+    expect(ensureUserPath).toHaveBeenCalledTimes(2)
+  })
+
+  it.each(['added', 'present', 'timeout', 'abort'] as const)('registers transaction cleanup before attempting a native Grok PATH write (%s)', async outcome => {
+    const controller = new AbortController()
+    let rollback: (() => Promise<void>) | undefined
+    const removeUserPath = vi.fn(async () => 'removed' as const)
+    const ensureUserPath = vi.fn(async (_path: string, _check?: () => void, _signal?: AbortSignal, _id?: string) => {
+      expect(rollback).toBeTypeOf('function')
+      if (outcome === 'timeout') throw new Error('timeout')
+      if (outcome === 'abort') { controller.abort(new Error('停止安装')); return 'added' as const }
+      return outcome
+    })
+    const access = createCliTerminalAccess({ platform: 'win32', executionMode: 'same-user', isManaged: () => false, ensureUserPath, removeUserPath })
+    const nativeGrokDirectory = binDirectory()
+    const job = access.prepare({
+      provider: 'grok', installation: { source: 'native', npmPrefix: null }, nativeGrokDirectory,
+      registerRollback: (undo) => { rollback = undo },
+    }, 'install', () => {}, controller.signal)
+    if (outcome === 'added' || outcome === 'present') await job
+    else await expect(job).rejects.toThrow(outcome === 'abort' ? '停止安装' : 'PATH')
+    expect(rollback).toBeTypeOf('function')
+    const id = ensureUserPath.mock.calls[0][3]
+    expect(id).toEqual(expect.any(String))
+    await rollback!()
+    if (outcome === 'present') expect(removeUserPath).not.toHaveBeenCalled()
+    else expect(removeUserPath).toHaveBeenCalledWith(nativeGrokDirectory, id)
+  })
+
+  it('lets a pending Windows Grok PATH removal finish before a workbench reinstall checks the registry', async () => {
+    let finish!: () => void
+    const held = new Promise<void>((resolve) => { finish = resolve })
+    const removeUserPath = vi.fn(async () => { await held; return 'removed' as const })
+    const ensureUserPath = vi.fn(async () => 'added' as const)
+    const access = createCliTerminalAccess({
+      platform: 'win32', executionMode: 'same-user', isManaged: () => false, removeUserPath, ensureUserPath,
+    })
+    const nativeGrokDirectory = binDirectory()
+    access.forgetUserPath('grok', nativeGrokDirectory)
+    const job = access.prepare({
+      provider: 'grok', installation: { source: 'native', npmPrefix: null }, nativeGrokDirectory,
+    }, 'install', () => {})
+    try {
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      expect(removeUserPath).toHaveBeenCalledOnce()
+      expect(ensureUserPath).not.toHaveBeenCalled()
+    } finally {
+      finish()
+      await job
+    }
+    expect(ensureUserPath).toHaveBeenCalledOnce()
+  })
 
   it.each(['win32', 'darwin', 'linux'] as const)('keeps workbench installs pending for the %s terminal changes', async (platform) => {
     const prefix = npmPrefixWithShims('codex')

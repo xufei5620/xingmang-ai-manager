@@ -124,8 +124,10 @@ function assertPlainOwnedDirectoryUnchanged(
 
 export interface DarwinGrokPostInstallTransactionOptions<T> {
   homeDirectory: string
-  lifecycle: () => Promise<void>
-  verify: () => Promise<T>
+  expectedVersion: string
+  /** 最后一次授权和取消检查通过后，在交给 npm 的同一轮同步调用。 */
+  lifecycle: (beforeLaunch: () => void) => Promise<void>
+  verify: (onAgentLinkWritten: (previousTarget: string | null) => void) => Promise<T>
 }
 
 export interface InspectDarwinGrokVerifiedSelectionOptions<T> {
@@ -169,13 +171,16 @@ function agentLinkPath(homeDirectory: string): string {
 export async function ensureDarwinGrokAgentLink(
   homeDirectory: string,
   canonical: DarwinGrokCanonicalSelection,
+  onAgentLinkWritten?: (previousTarget: string | null) => void,
+  assertCurrent?: () => void,
 ): Promise<void> {
   const linkPath = agentLinkPath(homeDirectory)
-  let current: fs.Stats
+  let current: fs.BigIntStats
   try {
-    current = await fs.promises.lstat(linkPath)
+    current = await fs.promises.lstat(linkPath, { bigint: true })
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+    assertCurrent?.()
     try {
       await fs.promises.symlink(canonical.linkTarget, linkPath)
     } catch (symlinkError) {
@@ -185,12 +190,14 @@ export async function ensureDarwinGrokAgentLink(
       if ((symlinkError as NodeJS.ErrnoException).code === 'EEXIST') return
       throw symlinkError
     }
+    onAgentLinkWritten?.(null)
     return
   }
   if (!current.isSymbolicLink()) return
   const currentTarget = await fs.promises.readlink(linkPath)
   if (currentTarget === canonical.linkTarget || !isOfficialAgentLinkTarget(currentTarget)) return
-  await replaceGrokBinLink(linkPath, canonical.linkTarget, '.agent-retarget-')
+  await replaceGrokBinLink(linkPath, canonical.linkTarget, '.agent-retarget-', current, assertCurrent)
+  onAgentLinkWritten?.(currentTarget)
 }
 
 /** The shapes xAI's installers, its npm postinstall, or this repair leave at ~/.grok/bin/agent. */
@@ -202,14 +209,33 @@ function isOfficialAgentLinkTarget(linkTarget: string): boolean {
  * Swaps a ~/.grok/bin link in one rename so `agent` never disappears in
  * between; rename(2) replaces the old link itself, it does not follow it.
  */
-async function replaceGrokBinLink(linkPath: string, linkTarget: string, temporaryPrefix: string): Promise<void> {
+async function replaceGrokBinLink(
+  linkPath: string,
+  linkTarget: string,
+  temporaryPrefix: string,
+  expected: NativeCliSymbolicLinkIdentity,
+  assertCurrent?: () => void,
+): Promise<void> {
   const temporaryLink = path.join(path.dirname(linkPath), `${temporaryPrefix}${randomUUID()}`)
+  assertCurrent?.()
   await fs.promises.symlink(linkTarget, temporaryLink)
   try {
+    // 建临时链接期间，同名路径可能已经被换成其他链接或客户的普通文件。
+    assertCurrent?.()
+    assertGrokLinkIdentity(fs.lstatSync(linkPath, { bigint: true }), expected)
     await fs.promises.rename(temporaryLink, linkPath)
   } catch (error) {
     await fs.promises.unlink(temporaryLink).catch(() => undefined)
     throw error
+  }
+}
+
+function assertGrokLinkIdentity(
+  current: fs.BigIntStats,
+  expected: NativeCliSymbolicLinkIdentity | null,
+): asserts expected is NativeCliSymbolicLinkIdentity {
+  if (!expected || !current.isSymbolicLink() || !sameSymbolicLinkIdentity(current, expected)) {
+    throw new Error('Grok CLI 命令链接已发生变化，已保留当前文件。')
   }
 }
 
@@ -450,7 +476,10 @@ export function captureDarwinGrokCanonicalLink(homeDirectory: string): DarwinGro
     }
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code
-    if (code === 'ENOENT') return { canonicalLinkPath: linkPath, existed: false }
+    // 目标丢失的悬空链接仍占着这个名字，不能当成「安装前不存在」。
+    if (code === 'ENOENT' && !fs.lstatSync(linkPath, { throwIfNoEntry: false })) {
+      return { canonicalLinkPath: linkPath, existed: false }
+    }
     throw error
   }
 }
@@ -475,32 +504,23 @@ export function assertDarwinGrokCanonicalLinkReplaceable(homeDirectory: string):
 /** Restores the old xAI link atomically, or removes only a link created by a failed first install. */
 export async function restoreDarwinGrokCanonicalLink(
   snapshot: DarwinGrokCanonicalLinkSnapshot,
+  installed: NativeCliSymbolicLinkIdentity | null,
 ): Promise<void> {
-  let current: fs.Stats | null = null
-  try {
-    current = await fs.promises.lstat(snapshot.canonicalLinkPath)
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+  const current = fs.lstatSync(snapshot.canonicalLinkPath, { bigint: true, throwIfNoEntry: false })
+  if (!current) {
+    if (!snapshot.existed) return
+    throw new Error('Grok CLI 原有命令链接已丢失。')
   }
-  if (current && !current.isSymbolicLink()) {
+  if (!current.isSymbolicLink()) {
     throw new Error('Refusing to overwrite a non-symlink Grok canonical path during rollback')
   }
+  if (snapshot.existed && fs.readlinkSync(snapshot.canonicalLinkPath) === snapshot.linkTarget) return
+  assertGrokLinkIdentity(current, installed)
   if (!snapshot.existed) {
-    if (current) await fs.promises.unlink(snapshot.canonicalLinkPath)
+    await fs.promises.unlink(snapshot.canonicalLinkPath)
     return
   }
-
-  const temporaryLink = path.join(
-    path.dirname(snapshot.canonicalLinkPath),
-    `.grok-rollback-${randomUUID()}`,
-  )
-  await fs.promises.symlink(snapshot.linkTarget, temporaryLink)
-  try {
-    await fs.promises.rename(temporaryLink, snapshot.canonicalLinkPath)
-  } catch (error) {
-    await fs.promises.unlink(temporaryLink).catch(() => undefined)
-    throw error
-  }
+  await replaceGrokBinLink(snapshot.canonicalLinkPath, snapshot.linkTarget, '.grok-rollback-', installed)
 }
 
 /**
@@ -545,21 +565,31 @@ export function captureDarwinGrokAgentLink(homeDirectory: string): DarwinGrokAge
  * only ever creates symlinks), so it is left alone rather than treated as a
  * rollback failure; the same goes for a path that held a non-symlink before.
  */
-export async function restoreDarwinGrokAgentLink(snapshot: DarwinGrokAgentLinkSnapshot): Promise<void> {
-  let current: fs.Stats | null = null
-  try {
-    current = await fs.promises.lstat(snapshot.agentLinkPath)
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-  }
-  if (current && !current.isSymbolicLink()) return
+export async function restoreDarwinGrokAgentLink(
+  snapshot: DarwinGrokAgentLinkSnapshot,
+  installed: NativeCliSymbolicLinkIdentity | null,
+): Promise<void> {
+  if (!installed) return
+  const current = fs.lstatSync(snapshot.agentLinkPath, { bigint: true, throwIfNoEntry: false })
+  if (!current?.isSymbolicLink()) return
+  if (snapshot.existed && fs.readlinkSync(snapshot.agentLinkPath) === snapshot.linkTarget) return
+  assertGrokLinkIdentity(current, installed)
   if (!snapshot.existed) {
-    if (current) await fs.promises.unlink(snapshot.agentLinkPath)
+    await fs.promises.unlink(snapshot.agentLinkPath)
     return
   }
   if (snapshot.linkTarget === null) return
-  if (current && await fs.promises.readlink(snapshot.agentLinkPath) === snapshot.linkTarget) return
-  await replaceGrokBinLink(snapshot.agentLinkPath, snapshot.linkTarget, '.agent-rollback-')
+  await replaceGrokBinLink(snapshot.agentLinkPath, snapshot.linkTarget, '.agent-rollback-', installed)
+}
+
+// 只在 npm 交回控制权和 ensure 确实写入时记身份。校验失败时才去认领同名链接已经太晚。
+function installedGrokLink(linkPath: string, expectedVersion: string) {
+  const stats = fs.lstatSync(linkPath, { bigint: true, throwIfNoEntry: false })
+  const uid = process.getuid?.()
+  if (!stats?.isSymbolicLink() || stats.nlink !== 1n || (uid !== undefined && stats.uid !== BigInt(uid))) return null
+  const target = fs.readlinkSync(linkPath)
+  return isOfficialUninstallLinkTarget(target) && versionFromOfficialLinkTarget(target) === expectedVersion
+    ? { target, identity: symbolicLinkIdentity(stats) } : null
 }
 
 // 取消也会触发回滚。旧链接没能恢复时，安装服务必须优先报告这件事，不能接着换源或只说已取消。
@@ -569,16 +599,49 @@ export class GrokLinkRollbackError extends Error {}
 export async function runDarwinGrokPostInstallTransaction<T>(
   options: DarwinGrokPostInstallTransactionOptions<T>,
 ): Promise<T> {
-  const snapshot = captureDarwinGrokCanonicalLink(options.homeDirectory)
-  const agentSnapshot = captureDarwinGrokAgentLink(options.homeDirectory)
+  const launch: { links?: { grok: DarwinGrokCanonicalLinkSnapshot; agent: DarwinGrokAgentLinkSnapshot } } = {}
+  let installedGrok: NativeCliSymbolicLinkIdentity | null = null
+  let installedAgent: NativeCliSymbolicLinkIdentity | null = null
   try {
-    await options.lifecycle()
-    return await options.verify()
-  } catch (error) {
     try {
-      await restoreDarwinGrokCanonicalLink(snapshot)
-      await restoreDarwinGrokAgentLink(agentSnapshot)
-    } catch (rollbackError) {
+      await options.lifecycle(() => {
+        launch.links = {
+          grok: captureDarwinGrokCanonicalLink(options.homeDirectory),
+          agent: captureDarwinGrokAgentLink(options.homeDirectory),
+        }
+      })
+    } finally {
+      // npm 自己报错也可能已经切换了版本。授权被拒时则完全没有可撤销的写入。
+      if (launch.links) {
+        const { grok, agent } = launch.links
+        const selected = installedGrokLink(grok.canonicalLinkPath, options.expectedVersion)
+        installedGrok = selected?.identity ?? null
+        // npm 通常只写 grok。只有原来配对的两条一起切到了同一新版，才把 agent 也算进来。
+        if (selected && grok.existed && agent.existed && grok.linkTarget === agent.linkTarget && grok.linkTarget !== selected.target) {
+          const companion = installedGrokLink(agent.agentLinkPath, options.expectedVersion)
+          if (companion?.target === selected.target) installedAgent = companion.identity
+        }
+      }
+    }
+    if (!launch.links) throw new Error('Grok CLI 安装未启动。')
+    const links = launch.links
+    return await options.verify(previousTarget => {
+      // ensure 之前也可能已有别人放的链接。只撤销它这一次确实做过的创建或替换。
+      const { agentLinkPath } = links.agent
+      links.agent = previousTarget === null
+        ? { agentLinkPath, existed: false }
+        : { agentLinkPath, existed: true, linkTarget: previousTarget }
+      installedAgent = installedGrokLink(agentLinkPath, options.expectedVersion)?.identity ?? null
+    })
+  } catch (error) {
+    if (!launch.links) throw error
+    const results = await Promise.allSettled([
+      restoreDarwinGrokCanonicalLink(launch.links.grok, installedGrok),
+      restoreDarwinGrokAgentLink(launch.links.agent, installedAgent),
+    ])
+    const failed = results.find(result => result.status === 'rejected')
+    if (failed) {
+      const rollbackError: unknown = failed.reason
       const detail = rollbackError instanceof Error ? rollbackError.message : String(rollbackError)
       throw new GrokLinkRollbackError(
         'Grok CLI 旧版本回滚失败，工具当前可能无法打开。请在首页重新安装；如仍失败，请联系客服。',

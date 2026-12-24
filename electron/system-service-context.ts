@@ -77,6 +77,7 @@ import { launchCliPowerShell } from './windows-elevation'
 import { readWindowsLivePath } from './windows-live-path'
 import { resolveWindowsMachinePaths } from './windows-machine-paths'
 import { inspectWindowsExecutableMachine } from './windows-processor'
+import { createWorkbenchCliPathReader } from './workbench-cli-paths'
 
 /** 刚跑完的一轮扫描在这么久以内可以直接复用（见 createScanCoalescer）。 */
 export const scanReuseMs = 15_000
@@ -190,7 +191,7 @@ export function createServiceContext(store: AppSettingsStore, serviceOptions: Sy
   const launchLinuxTerminalForService = serviceOptions.launchLinuxTerminal ?? launchLinuxTerminal
   const launchCliPowerShellForService = serviceOptions.launchCliPowerShell ?? launchCliPowerShell
   const launchMacosTerminalForService = serviceOptions.launchMacosTerminal ?? launchMacosTerminal
-  const resolveCliInstallationForService = serviceOptions.resolveCliInstallation ?? resolveCliInstallation
+  const resolveInstallation = serviceOptions.resolveCliInstallation ?? resolveCliInstallation
   const findExecutableForService = serviceOptions.findExecutable ?? findExecutable
   const executeCommand = serviceOptions.runCommand ?? runCommand
   const detectMacosCodexApp = serviceOptions.macosCodexAppDetector ?? inspectMacosCodexApp
@@ -243,6 +244,20 @@ export function createServiceContext(store: AppSettingsStore, serviceOptions: Sy
   // 布尔：两个工具同时装时，先装完的那个不能把后一个的官方优先撤掉。
   let acceleratedDownloads = 0
   const resolveWindowsMachinePathsForService = serviceOptions.resolveWindowsMachinePaths ?? resolveWindowsMachinePaths
+  const readWorkbenchPaths = createWorkbenchCliPathReader(platform, providerRoots.userHome, async () =>
+    (serviceOptions.readWindowsLivePath ?? readWindowsLivePath)(resolveWindowsMachinePathsForService().system32, process.env))
+  const resolveCliInstallationForService: typeof resolveCliInstallation = async (provider, options) => {
+    if (!options?.readOnly) return resolveInstallation(provider, options)
+    // Codex 的环境在启动时已固定。只把后来刷新的搜索目录交给这次文件检查，不改变启动或提权环境。
+    const { directories, complete } = await readWorkbenchPaths()
+    const env = options.env ?? process.env
+    const original = env.PATH ?? env.Path ?? env.path ?? ''
+    const installation = await resolveInstallation(provider, {
+      ...options, env: { ...env, PATH: [original, ...directories].join(path.delimiter) },
+    })
+    if (!installation && !complete) throw new Error('无法确认命令行工具是否已安装。')
+    return installation
+  }
   const installing = new Set<ProviderId>()
   // 互不相干的装、卸、打开同时做（resolveInstallationQueueClaims）：装着 Codex 桌面端也能打开、装别的工具。
   const installationQueue = new InstallationQueue({ claimsOf: resolveInstallationQueueClaims })
@@ -443,7 +458,7 @@ export function createServiceContext(store: AppSettingsStore, serviceOptions: Sy
   // 让用户在自己开的 PowerShell / cmd 里直接敲工具名就能用：删掉 npm 写的 .ps1
   // 启动文件（默认执行策略下它会报「禁止运行脚本」），装完时再确认工具目录在
   // 当前用户的 PATH 里。两步都只动当前用户自己的东西，不改执行策略、不提权；
-  // 失败只记日志，不影响安装结果。
+  // 普通安装失败只记日志。工作台改当前用户 PATH 失败时，原生 Grok 交由安装事务回滚。
   const cliTerminalAccess = createCliTerminalAccess({
     platform,
     executionMode: windowsExecutionMode,

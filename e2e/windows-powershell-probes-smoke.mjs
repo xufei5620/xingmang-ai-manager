@@ -984,7 +984,68 @@ try { Get-ItemProperty -LiteralPath 'Registry::${key}' | Out-Null; 'read' } catc
   }
 }])
 
-const { buildEnsureUserPathScript, buildRemoveUserPathScript } = compiled('windows-cli-shell-access')
+const {
+  buildEnsureUserPathScript, buildRemoveUserPathScript, ensureDirectoryOnWindowsUserPath, removeDirectoryFromWindowsUserPath,
+} = compiled('windows-cli-shell-access')
+const { buildPowerShellJsonOutputStatements } = compiled('powershell-constrained-language')
+
+// Exercise the native Grok receipt through both shipped callers. The two
+// registry drives are fictitious even if a mock is lost. Neither reg.exe nor
+// either environment broadcast is allowed to reach the runner.
+checks.push(['Grok PATH receipts restore only an unchanged append in both language modes', async () => {
+  const directory = String.raw`C:\模拟\Grok`
+  const original = String.raw`C:\保留;%USERPROFILE%\bin;;`
+  const receiptId = '11111111-1111-4111-8111-111111111111'
+  for (const mode of ['FullLanguage', 'ConstrainedLanguage']) {
+    let state = { raw: original, receipt: '' }
+    async function runFixture(script, env) {
+      const isolated = script
+        .replaceAll('HKCU:', 'FixtureUser:').replaceAll('HKLM:', 'FixtureMachine:')
+        .replace(/^.*\$query = & .*XINGMANG_REG_EXE.*$/m, '  $query = @(" Path REG_EXPAND_SZ fixture"); $LASTEXITCODE = 0')
+        .replace(/^.*& \$env:XINGMANG_SETX_EXE.*$/m, '  $LASTEXITCODE = 0')
+        .replace(/^.*\[Environment\]::SetEnvironmentVariable.*$/m, '  $null = 0')
+      assert.doesNotMatch(isolated, /HKCU|HKLM|Registry::|XINGMANG_(?:REG|SETX)_EXE|SetEnvironmentVariable/i)
+      const fixture = String.raw`
+if ($ExecutionContext.SessionState.LanguageMode -ne $env:FIXTURE_MODE) { throw 'unexpected language mode' }
+$script:values = @{ Path = $env:FIXTURE_PATH }
+$script:values[$env:XINGMANG_GROK_NAME] = [string]$env:FIXTURE_RECEIPT
+function Test-Path { param($LiteralPath) return $true }
+function Get-ItemProperty {
+  param($LiteralPath, $Name, $ErrorAction)
+  if ($LiteralPath.StartsWith('FixtureMachine:')) { return @{ Path = 'C:\Windows' } }
+  return @{ $Name = $script:values[$Name] }
+}
+function New-ItemProperty {
+  param($LiteralPath, $Name, $Value, $PropertyType, [switch]$Force)
+  if ($Name -eq 'Path' -and ($PropertyType -ne 'ExpandString' -or !$script:values[$env:XINGMANG_GROK_NAME])) { throw 'unowned PATH write' }
+  $script:values[$Name] = $Value
+}
+function Remove-ItemProperty { param($LiteralPath, $Name, $ErrorAction) $script:values.Remove($Name) }
+$answer = & { ${isolated} }
+$result = @{ raw = $script:values.Path; receipt = [string]$script:values[$env:XINGMANG_GROK_NAME]; answer = $answer }
+${buildPowerShellJsonOutputStatements('$result | ConvertTo-Json -Compress').join('\n')}
+`
+      const input = Object.fromEntries(Object.entries(env).filter(([name]) => name.startsWith('XINGMANG_GROK_')))
+      const output = await runPowerShell(['-Command', mode === 'ConstrainedLanguage' ? constrainedWrapper : fixture], trustedEnv({
+        ...input, FIXTURE_MODE: mode, FIXTURE_PATH: state.raw, FIXTURE_RECEIPT: state.receipt, XINGMANG_CONSTRAINED_SCRIPT: fixture,
+      }))
+      if (mode === 'ConstrainedLanguage') assert.match(output, /^[\x00-\x7F]+$/)
+      const { raw, receipt, answer } = JSON.parse(output)
+      state = { raw, receipt }
+      return answer
+    }
+    assert.equal(await ensureDirectoryOnWindowsUserPath(directory, { receiptId, runPowerShell: runFixture }), 'added')
+    assert.equal(state.raw, original + ';' + directory)
+    assert.ok(state.receipt.includes(receiptId))
+    const added = state
+    assert.equal(await removeDirectoryFromWindowsUserPath(directory, { receiptId, runPowerShell: runFixture }), 'removed')
+    assert.deepEqual(state, { raw: original, receipt: '' })
+    state = { ...added, raw: 'D:\\Other;' + added.raw }
+    assert.equal(await removeDirectoryFromWindowsUserPath(directory, { onlyOwnedGrok: true, runPowerShell: runFixture }), 'absent')
+    assert.deepEqual(state, { raw: 'D:\\Other;' + added.raw, receipt: '' })
+  }
+}])
+
 const { buildClearUserProxyScript } = compiled('stale-proxy-environment')
 const { buildClearProviderOverridesScript, buildFindProviderOverridesScript } = compiled('diagnostic-fixes')
 const {

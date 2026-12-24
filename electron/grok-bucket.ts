@@ -109,6 +109,7 @@ export async function readGrokBucketRelease(
   requestedVersion: string | undefined,
   fetchImplementation: typeof fetch,
   signal?: AbortSignal,
+  assertCurrent?: () => void,
 ): Promise<GrokBucketRelease> {
   const timeout = AbortSignal.timeout(indexTimeoutMs)
   const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout
@@ -121,7 +122,9 @@ export async function readGrokBucketRelease(
       discardResponseBody(response.body)
       throw new Error(`Grok 清单返回 HTTP ${response.status}`)
     }
-    const release = parseGrokBucketIndex(await readBoundedResponseText(response, maximumIndexBytes, 'Grok 清单', { guard: { signal: requestSignal } }), architecture, requestedVersion)
+    const release = parseGrokBucketIndex(await readBoundedResponseText(response, maximumIndexBytes, 'Grok 清单', {
+      guard: { signal: requestSignal, onChunk: assertCurrent },
+    }), architecture, requestedVersion)
     if (!release) throw new Error('存储桶里没有要装的这一版 Grok，或清单格式对不上')
     // 点了名的版本，桶里那一份和 xAI 的是同一个文件，清单旧了也照样能用；装最新的才看清单新不新。
     const wanted = requestedVersion?.trim()

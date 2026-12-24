@@ -6,6 +6,7 @@ import * as grok from './grok-installer'
 import * as nodeRuntime from './node-runtime'
 import { InstallCancelledError } from './install-cancellation'
 import type { InstallationQueue } from './installation-queue'
+import type { SystemServiceOptions } from './system-service'
 import { createServiceContext } from './system-service-context'
 import type { CliInstallDisplaySource } from './tool-installation'
 
@@ -35,15 +36,16 @@ function present(installSource?: CliInstallDisplaySource): Probe {
 
 afterEach(() => { vi.restoreAllMocks() })
 
-function fixture(provider: ActiveProviderId) {
+function fixture(provider: ActiveProviderId, windowsExecutionMode: 'same-user' | 'trusted-only' = 'same-user') {
   const target = { isDestroyed: () => false, send: vi.fn() }
   const unexpected = vi.fn((): never => { throw new Error('Unexpected side effect') })
   const store = new AppSettingsStore('/fixture/settings.json', '/fixture')
   vi.spyOn(store, 'read').mockReturnValue(defaultAppSettings('/fixture'))
   vi.spyOn(store, 'write').mockImplementation(unexpected)
   vi.spyOn(store, 'update').mockImplementation(unexpected)
+  const ensureUserPath = vi.fn<NonNullable<SystemServiceOptions['ensureWindowsUserPath']>>(async () => 'added')
   const context = createServiceContext(store, {
-    platform: 'win32', windowsExecutionMode: 'same-user',
+    platform: 'win32', windowsExecutionMode, ensureWindowsUserPath: ensureUserPath, removeWindowsUserPath: unexpected,
     providerRoots: { userHome: '/fixture', codexHome: '/fixture/codex' },
     runCommand: unexpected, findExecutable: unexpected, registryFetch: unexpected, downloadFetch: unexpected,
   })
@@ -71,7 +73,7 @@ function fixture(provider: ActiveProviderId) {
     refreshOutdatedManagedNodeRuntime: refresh, takeBackUnreadableCodexModelCatalog,
   })
   const check = vi.fn(async () => {})
-  const install = () => service.installWorkbenchCli(provider, target, check)
+  const install = (signal?: AbortSignal) => service.installWorkbenchCli(provider, target, check, undefined, signal)
   function expectNoOtherActions() {
     expect(unexpected).not.toHaveBeenCalled()
     expect(releaseRemoteCodex).not.toHaveBeenCalled()
@@ -84,7 +86,7 @@ function fixture(provider: ActiveProviderId) {
     expect(download).not.toHaveBeenCalled()
     expect(place).not.toHaveBeenCalled()
   }
-  return { service, queue: context.installationQueue, check, probe, target, install, expectNoChanges,
+  return { service, queue: context.installationQueue, check, probe, target, install, expectNoChanges, ensureUserPath,
     download, place, cleanup, refresh, region, find, root, findUsable, nodeInstall, expectNoOtherActions }
 }
 
@@ -96,6 +98,124 @@ function hold(queue: InstallationQueue, key = 'runtime:node') {
 }
 
 describe('workbench CLI install only', () => {
+  it('withdraws a revoked transfer from the queue without cancelling the owner ahead of it', async () => {
+    const f = fixture('codex')
+    const release = hold(f.queue)
+    const transfer = new AbortController()
+    const job = f.install(transfer.signal).catch(error => error)
+    transfer.abort(new Error('登录状态已变化'))
+    const queue = f.queue.snapshot()
+    f.probe.mockResolvedValue(present('npm'))
+    await release()
+    expect(queue).toEqual({ activeKeys: ['runtime:node'], pendingKeys: [] })
+    expect(await job).toBe(transfer.signal.reason)
+    expect(f.check).not.toHaveBeenCalled()
+    f.expectNoChanges()
+  })
+
+  it.runIf(process.platform === 'win32')('passes transfer revocation through to the missing Node installer', async () => {
+    const f = fixture('codex')
+    const transfer = new AbortController()
+    const reason = new Error('停止安装')
+    f.nodeInstall.mockImplementation(async options => {
+      transfer.abort(reason)
+      options.signal?.throwIfAborted()
+      throw new Error('missing transfer cancellation')
+    })
+    await expect(f.install(transfer.signal)).rejects.toBe(reason)
+    expect(f.nodeInstall).toHaveBeenCalledOnce()
+    f.expectNoOtherActions()
+  })
+
+  it.each(['transfer', 'cancel'] as const)('stops an active Grok request on %s', async source => {
+    const f = fixture('grok')
+    const transfer = new AbortController()
+    f.download.mockImplementation(async options => {
+      if (source === 'transfer') transfer.abort(new Error('停止安装'))
+      else f.service.cancelCliInstall('grok')
+      options?.signal?.throwIfAborted()
+      throw new Error('missing cancellation')
+    })
+    await expect(f.install(transfer.signal)).rejects.toThrow(source === 'transfer' ? '停止安装' : '安装已取消')
+    expect(f.download).toHaveBeenCalledWith(expect.objectContaining({
+      assertWorkbenchAllowed: expect.any(Function), assertWorkbenchCurrent: expect.any(Function),
+    }))
+    expect(f.place).not.toHaveBeenCalled()
+    f.expectNoOtherActions()
+  })
+
+  it('uses the workbench probes when PATH resolves Grok to the bundled Orca runtime', async () => {
+    const f = fixture('grok')
+    f.find.mockResolvedValue('C:\\Orca\\agent-runtimes\\grok\\1.0.112\\bin\\grok.exe')
+    const installed = vi.fn(async () => false)
+    const stop = new Error('mock download reached')
+    f.download.mockRejectedValue(stop)
+    await expect(f.service.installWorkbenchCli('grok', f.target, f.check, installed)).rejects.toBe(stop)
+    expect(installed).toHaveBeenCalled()
+    expect(f.probe.mock.calls.every(call => call[4]?.readOnly)).toBe(true)
+    expect(f.download).toHaveBeenCalledOnce()
+    f.expectNoOtherActions()
+  })
+
+  it.each(['same-user', 'trusted-only'] as const)('awaits the verified Windows Grok PATH before success in %s mode', async mode => {
+    const f = fixture('grok', mode)
+    const order: string[] = []
+    const transfer = new AbortController()
+    f.download.mockResolvedValue(binary)
+    f.place.mockImplementation(async (_download, options) => {
+      const candidate = {
+        version: binary.version, executablePath: '/fixture/bin/grok.exe', agentPath: '/fixture/bin/agent.exe', installDirectory: '/fixture/bin',
+      }
+      const result = present()
+      result.status.version = binary.version
+      result.installation!.commandPath = candidate.executablePath
+      f.probe.mockImplementation(async () => { order.push('verified'); return result })
+      f.check.mockImplementation(async () => { order.push('allowed') })
+      await options?.verifyInstalled?.(candidate, vi.fn())
+      return candidate
+    })
+    f.ensureUserPath.mockImplementation(async (_dir, current, signal) => {
+      current?.()
+      await new Promise<void>(resolve => setImmediate(resolve))
+      expect(f.target.send).not.toHaveBeenCalledWith('cli:install-progress', expect.objectContaining({ state: 'success' }))
+      expect(signal?.aborted).toBe(false)
+      order.push('path')
+      return 'added'
+    })
+    await f.install(transfer.signal)
+    expect(order).toEqual(['verified', 'allowed', 'path'])
+    const requestSignal = f.download.mock.calls[0][0]?.signal
+    expect(f.place).toHaveBeenCalledWith(binary, expect.objectContaining({
+      signal: requestSignal, assertWorkbenchAllowed: expect.any(Function), assertWorkbenchCurrent: expect.any(Function),
+    }))
+    expect(f.ensureUserPath).toHaveBeenCalledWith('/fixture/bin', expect.any(Function), requestSignal, expect.any(String))
+    expect(f.target.send).toHaveBeenCalledWith('cli:install-progress', expect.objectContaining({ state: 'success' }))
+    f.expectNoOtherActions()
+  })
+
+  it('reports the Grok commit before temporary files are cleaned up and ignores later revocation', async () => {
+    const f = fixture('grok')
+    const transfer = new AbortController()
+    const committed = vi.fn()
+    f.download.mockResolvedValue(binary)
+    f.place.mockImplementation(async (_download, options) => {
+      const candidate = {
+        version: binary.version, executablePath: '/fixture/bin/tool', agentPath: '/fixture/bin/agent', installDirectory: '/fixture/bin',
+      }
+      const result = present()
+      result.status.version = binary.version
+      f.probe.mockResolvedValue(result)
+      await options?.verifyInstalled?.(candidate, vi.fn())
+      options?.onCommitted?.()
+      transfer.abort(new Error('已切换账号'))
+      return candidate
+    })
+    await f.service.installWorkbenchCli('grok', f.target, f.check, undefined, transfer.signal, committed)
+    expect(committed).toHaveBeenCalledOnce()
+    expect(f.cleanup).toHaveBeenCalledWith(binary)
+    f.expectNoOtherActions()
+  })
+
   it.each([
     ['claude', 'npm'], ['claude', 'native'], ['codex', 'path'], ['codex', 'npm'], ['grok', undefined],
   ] as const)('leaves an existing %s (%s) alone even without a version', async (provider, source) => {
@@ -399,7 +519,7 @@ describe('workbench CLI install only', () => {
       const result = present()
       result.status.version = binary.version
       f.probe.mockResolvedValue(result)
-      await options?.verifyInstalled?.(candidate)
+      await options?.verifyInstalled?.(candidate, vi.fn())
       return candidate
     })
     const first = f.install()

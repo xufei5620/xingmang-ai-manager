@@ -9,6 +9,7 @@
 // 由 createSystemService 交给 cli-install-service.ts 在装工具的那个队列任务里调。
 import fs from 'node:fs'
 import path from 'node:path'
+import { raceAbort } from './bounded-response'
 import { trustedCommandEnvironment, windowsSystemExecutable } from './command-runner'
 import type { GitRuntimeInstallProgress, GitRuntimeInstallResult } from './git-runtime-install'
 import type { NodeRuntimeInstallRequest } from './ipc-contract'
@@ -125,6 +126,7 @@ export interface RuntimeInstallServiceDependencies {
 interface WorkbenchGitInstall {
   target: RendererMessageTarget
   assertAllowed: () => void | Promise<void>
+  signal?: AbortSignal
   result?: Promise<GitRuntimeInstallResult>
 }
 
@@ -425,7 +427,7 @@ export function createRuntimeInstallService(context: ServiceContext, dependencie
   async function installGitRuntimeOperation(
     target: RendererMessageTarget,
     onProgress?: (progress: GitRuntimeInstallProgress) => void,
-    workbench?: { check: () => Promise<void>; assertCurrent: () => void },
+    workbench?: { check: () => Promise<void>; assertCurrent: () => void; signal?: AbortSignal },
   ): Promise<GitRuntimeInstallResult> {
     if (platform !== 'win32') throw new Error('Git 自动安装当前仅支持 Windows 和 macOS')
     const git = buildToolStatusFromSettled((await Promise.allSettled([inspectGit()]))[0])
@@ -453,13 +455,14 @@ export function createRuntimeInstallService(context: ServiceContext, dependencie
         pathRefreshRequired: false,
       }
     }
-    const networkRegion = await inspectNetworkRegion()
+    const networkRegion = await (workbench?.signal ? raceAbort(inspectNetworkRegion(), workbench.signal) : inspectNetworkRegion())
     if (workbench) await workbench.check()
     return installGitRuntimeForService({
       networkRegion,
       temporaryDirectoryMode: windowsExecutionMode,
       dependencies: { fetch: downloadFetch },
       ...(workbench ? {
+        signal: workbench.signal,
         beforeDownload: workbench.check,
         beforeNewInstall: async () => {
           await workbench.check()
@@ -509,24 +512,28 @@ export function createRuntimeInstallService(context: ServiceContext, dependencie
     target: RendererMessageTarget,
     onProgress?: (progress: GitRuntimeInstallProgress) => void,
     assertWorkbenchAllowed?: () => void | Promise<void>,
+    signal?: AbortSignal,
   ): Promise<GitRuntimeInstallResult> {
     if (platform === 'darwin') return installMacGitRuntimeForService(target)
     const busy = () => Promise.reject<GitRuntimeInstallResult>(new Error('Git 正在安装中，请稍后再试。'))
     const current = workbenchGitInstalls.get(installationQueue)
     if (current) {
-      if (current.target === target && current.assertAllowed === assertWorkbenchAllowed && current.result) return current.result
+      if (current.target === target && current.assertAllowed === assertWorkbenchAllowed
+        && current.signal === signal && current.result) return current.result
       return busy()
     }
-    const owner: WorkbenchGitInstall | undefined = assertWorkbenchAllowed ? { target, assertAllowed: assertWorkbenchAllowed } : undefined
+    const owner: WorkbenchGitInstall | undefined = assertWorkbenchAllowed ? { target, assertAllowed: assertWorkbenchAllowed, signal } : undefined
     if (owner) {
       const { activeKeys, pendingKeys } = installationQueue.snapshot()
       if (activeKeys.includes('runtime:git') || pendingKeys.includes('runtime:git')) return busy()
       workbenchGitInstalls.set(installationQueue, owner)
     }
     function assertCurrent() {
+      signal?.throwIfAborted()
       if (target.isDestroyed()) throw new Error('当前无法继续安装 Git，请重新检测。')
     }
     const workbench = owner ? {
+      signal,
       assertCurrent,
       async check() {
         assertCurrent()
@@ -538,6 +545,7 @@ export function createRuntimeInstallService(context: ServiceContext, dependencie
       if (workbench) await workbench.check()
       return withDownloadAcceleration(null, () => installGitRuntimeOperation(target, onProgress, workbench))
     }, {
+      signal: workbench?.signal,
       // 跟着 Claude Code 装的那次，进度同时写在 Claude Code 那张卡上（onProgress），排队那句也一样。
       waitNotice: buildRuntimeWaitNotice('正在准备安装 Git', (progress) => {
         if (!target.isDestroyed()) target.send('runtime:git-install-progress', progress)

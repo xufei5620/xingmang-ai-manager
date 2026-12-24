@@ -160,6 +160,32 @@ describe('Git alongside Claude Code in the workbench', () => {
     installed: true, action: 'installed', source: 'official', version: '2.55.0', architecture: 'x64', pathRefreshRequired: true,
   }
 
+  it('interrupts an unresponsive Git download when the workbench transfer is revoked', async () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-git-abort-'))
+    temporaryDirectories.push(directory)
+    const transfer = new AbortController()
+    const reason = new Error('登录状态已变化')
+    const cancel = vi.fn()
+    const downloadFetch = vi.fn<typeof fetch>(async () => new Response(new ReadableStream<Uint8Array>({
+      pull() { setImmediate(() => transfer.abort(reason)) },
+      cancel,
+    }), { headers: { 'content-length': String(21 * 1024 * 1024) } }))
+    const runProcess = vi.fn(async (): Promise<never> => { throw new Error('Unexpected installer') })
+    const { service } = createService({
+      installGitRuntime: options => {
+        if (!options.signal) throw new Error('missing transfer signal')
+        return installGitRuntimeWith('x64', options, {
+          fetch: downloadFetch, expectedSha256: () => '0'.repeat(64), runProcess,
+          createTemporaryDirectory: async () => directory, removeTemporaryDirectory: async () => {},
+        })
+      },
+    })
+    await expect(service.installGitRuntime(target, undefined, vi.fn(), transfer.signal)).rejects.toBe(reason)
+    expect(downloadFetch).toHaveBeenCalledOnce()
+    expect(cancel).toHaveBeenCalledOnce()
+    expect(runProcess).not.toHaveBeenCalled()
+  })
+
   it.each(['permission', 'window'] as const)('stops before acquiring a route when the queued request loses its %s', async (change) => {
     const acquire = vi.fn(async () => ({ endpoint: null, accelerated: false, release: async () => {} }))
     const install = vi.fn(async () => installed)

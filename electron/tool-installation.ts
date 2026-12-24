@@ -375,6 +375,20 @@ export function nativeInstallBinDirectories(
   return uniquePaths([path.join(home, '.local', 'bin')], platform)
 }
 
+/** Orca may place a bundled launcher on PATH. Look through links as well as at the original entry. */
+function isWorkbenchBundledCli(provider: ProviderId, platform: NodeJS.Platform, candidate: string): boolean {
+  const location = candidate.replaceAll('\\', '/')
+  if (provider === 'codex') {
+    if (platform === 'win32' && (isCodexDesktopExecutable(candidate)
+      || /\/WindowsApps\/OpenAI\.ChatGPT-Desktop_[^/]+__2p2nqsd0c76g0\/app\/resources\/(?:codex-cli\/bin\/)?codex(?:\.exe)?$/i.test(location))) {
+      return true
+    }
+    if (platform === 'darwin' && /\/(?:Codex|ChatGPT)\.app\/Contents\/Resources\/(?:codex-cli\/bin\/)?codex$/i.test(location)) return true
+  }
+  const managed = /\/agent-runtimes\/(codex|claude|grok)\/[^/]+\/(?:bin\/)?\1(?:\.exe)?$/i.exec(location)
+  return managed?.[1].toLowerCase() === provider
+}
+
 function commandCandidates(
   provider: ProviderId,
   env: NodeJS.ProcessEnv,
@@ -397,9 +411,10 @@ function commandCandidates(
       // 不支持执行的脚本、同名目录都占着命令位置。继续找其它目录，已确认的安装优先。
       if (!fs.statSync(candidate).isFile() || /\.(bat|ps1)$/i.test(candidate)) {
         incomplete = true
-      } else if (provider === 'codex' && platform === 'win32' && isCodexDesktopExecutable(candidate)) {
-        // 桌面端自带的 codex.exe 不算独立 CLI，也不能挡住排在它后面的另一份。
-        if (path.basename(candidate).toLowerCase() !== 'codex.exe') incomplete = true
+      } else if (isWorkbenchBundledCli(provider, platform, candidate)
+        || isWorkbenchBundledCli(provider, platform, fs.realpathSync(candidate))) {
+        // 内置程序不算独立 CLI，也不能挡住排在后面的另一份。未知脚本仍需要复查。
+        if (platform === 'win32' && !/\.exe$/i.test(candidate)) incomplete = true
       } else {
         candidates.push(candidate)
       }

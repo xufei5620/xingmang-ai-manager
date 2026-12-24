@@ -62,7 +62,10 @@ function fixture(subscribe?: OrcaToolInstallHost['remoteFeatures']['subscribe'])
 }
 
 describe('workbench install without external configuration consent', () => {
-  it.each(['codex', 'claude', 'antigravity'] as const)('stops the %s transfer on session change or window close and releases observers', async id => {
+  it.each([
+    ['codex', 'desktop'], ['claude', 'desktop'], ['antigravity', 'desktop'],
+    ['codex', 'cli'], ['claude', 'cli'], ['grok', 'cli'],
+  ] as const)('stops the %s %s transfer on session change or window close and releases observers', async (id, choice) => {
     vi.useFakeTimers()
     const unsubscribe = vi.fn()
     const f = fixture(() => unsubscribe)
@@ -75,16 +78,76 @@ describe('workbench install without external configuration consent', () => {
     try {
       f.services.workbenchInstall!.codexDesktop = (_target, _check, signal) => transfer(signal)
       f.services.workbenchInstall!.claudeDesktop = (_target, _check, signal) => transfer(signal)
+      f.services.workbenchInstall!.cli = (_id, _target, _check, _installed, signal) => transfer(signal)
       f.services.antigravity!.installForWorkbench = (_part, _check, _progress, _current, signal) => transfer(signal)
-      const done = expect(f.install(id, 'desktop', f.target)).rejects.toThrow('登录状态已变化')
+      const done = f.install(id, choice, f.target).catch(error => error)
       await vi.advanceTimersByTimeAsync(0)
       if (id === 'claude') f.target.isDestroyed.mockReturnValue(true)
       else f.session({ siteId: 'xm', userId: 42, sessionRevision: 2 })
-      await vi.advanceTimersByTimeAsync(500)
-      await done
+      await vi.advanceTimersByTimeAsync(200)
+      expect(await done).toMatchObject({ message: expect.stringContaining('登录状态已变化') })
       expect(unsubscribe).toHaveBeenCalledOnce()
       expect(vi.getTimerCount()).toBe(0)
     } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps a revoked CLI transfer stopped even if the feature is re-enabled before the installer returns', async () => {
+    let notify = () => {}
+    const unsub = vi.fn()
+    const f = fixture(listener => {
+      notify = () => listener(['install:grok'])
+      return unsub
+    })
+    f.services.workbenchInstall!.cli = async (_id, output, _check, _installed, signal) => {
+      f.isOff.mockReturnValue(true)
+      notify()
+      f.isOff.mockReturnValue(false)
+      expect(signal?.aborted).toBe(true)
+      output.send('cli:install-progress', { state: 'success' })
+    }
+    await expect(f.install('grok', 'cli', f.target)).rejects.toThrow('Grok')
+    expect(f.target.send).not.toHaveBeenCalled()
+    expect(unsub).toHaveBeenCalledOnce()
+  })
+
+  it('does not turn a committed Grok installation into a failure during cleanup', async () => {
+    let notify = () => {}
+    const unsubscribe = vi.fn()
+    const f = fixture(listener => {
+      notify = () => listener(['install:grok'])
+      return unsubscribe
+    })
+    f.services.workbenchInstall!.cli = async (_id, output, _check, _installed, signal, committed) => {
+      committed?.()
+      f.session(null)
+      notify()
+      output.send('cli:install-progress', { state: 'success' })
+      expect(signal?.aborted).toBe(false)
+    }
+    await expect(f.install('grok', 'cli', f.target)).resolves.toBeUndefined()
+    expect(f.target.send).not.toHaveBeenCalled()
+    expect(unsubscribe).toHaveBeenCalledOnce()
+  })
+
+  it('releases a revoked CLI transfer without waiting for the shared account check', async () => {
+    vi.useFakeTimers()
+    let release!: () => void
+    const unsubscribe = vi.fn()
+    const f = fixture(() => unsubscribe)
+    f.assertCanInstall.mockReturnValueOnce(new Promise<void>(resolve => { release = resolve }))
+    try {
+      const job = f.install('codex', 'cli', f.target).catch(error => error)
+      await vi.advanceTimersByTimeAsync(0)
+      f.session(null)
+      await vi.advanceTimersByTimeAsync(200)
+      expect(unsubscribe).toHaveBeenCalledOnce()
+      expect(vi.getTimerCount()).toBe(0)
+      expect(await job).toMatchObject({ message: expect.stringContaining('登录状态已变化') })
+      expect(f.calls).toEqual([])
+    } finally {
+      release()
       vi.useRealTimers()
     }
   })

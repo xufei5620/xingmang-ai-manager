@@ -954,18 +954,20 @@ export interface SystemServiceOptions {
    * 把 Windows 上工具所在的目录补进当前用户的 PATH，让用户自己开的终端也能直接
    * 敲工具名。缺省 = 不改（测试与旧行为），只有 main.ts 接真实现。
    */
-  ensureWindowsUserPath?: (directory: string) => Promise<UserPathOutcome>
+  ensureWindowsUserPath?: (
+    directory: string, assertCurrent?: () => void, signal?: AbortSignal, receiptId?: string,
+  ) => Promise<UserPathOutcome>
   /**
-   * Windows 上卸掉 ~/.grok/bin 里的 Grok 后，把这个目录从当前用户的 PATH 里拿掉（官方安装脚本
-   * 加的那一段）。缺省 = 不改（测试里不起 PowerShell），只有 main.ts 接真实现。
+   * Windows 上回滚或卸载 Grok 时，只撤回有记录且仍未变化的 PATH 条目。
+   * 回滚须匹配此次安装的记录。缺省 = 不改（测试里不起 PowerShell），只有 main.ts 接真实现。
    */
-  removeWindowsUserPath?: (directory: string) => Promise<UserPathRemoval>
+  removeWindowsUserPath?: (directory: string, receiptId?: string) => Promise<UserPathRemoval>
   /**
    * Mac 上对应的那一步：往当前用户登录 shell 读的启动文件补几行（zsh 的 ~/.zprofile、
    * bash 的 ~/.bash_profile 或 ~/.profile、fish 的 conf.d 文件），让自己开的终端也能直接敲
    * 工具名。缺省 = 不改（测试与旧行为），只有 main.ts 接真实现。
    */
-  ensureMacosShellProfile?: (reason: 'install' | 'startup') => Promise<MacosShellProfileOutcome>
+  ensureMacosShellProfile?: (reason: 'install' | 'startup', assertCurrent?: () => void) => Promise<MacosShellProfileOutcome>
   /**
    * Linux 上对应的那一步：给星芒装的每个工具放一个小启动器，并往 ~/.bashrc 等文件末尾补
    * 几行；卸掉最后一个时再去掉。缺省 = 不改（测试与旧行为），只有 main.ts 接真实现。

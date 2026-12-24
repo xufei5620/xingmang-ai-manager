@@ -190,6 +190,32 @@ describe('secure command runner', () => {
     }
   })
 
+  it('never spawns when cancelled during command resolution', async () => {
+    const controller = new AbortController()
+    let spawnCount = 0
+    const execution = runCommand({
+      executable: process.execPath,
+      argv: ['--token', 'plain-fake-flag-token'],
+    }, { signal: controller.signal }, {
+      spawnProcess: () => {
+        spawnCount += 1
+        throw new Error('A cancelled command must not start')
+      },
+    })
+    // runCommand has passed its entry check and is awaiting resolveCommandSpec.
+    controller.abort()
+
+    await expect(execution).rejects.toBeInstanceOf(CommandRunnerError)
+    expect(spawnCount).toBe(0)
+    await expect(execution).rejects.toMatchObject({
+      code: 'ABORTED',
+      argv: ['--token', '[REDACTED]'],
+      exitCode: null,
+      signal: null,
+      outputBytes: 0,
+    })
+  })
+
   it('supports AbortSignal cancellation', async () => {
     const controller = new AbortController()
     const execution = runCommand(nodeCommand('setInterval(() => {}, 1_000)'), {

@@ -1,4 +1,5 @@
 import type { AntigravityService } from '../antigravity-service'
+import { raceAbort } from '../bounded-response'
 import { cliCatalog, isActiveProviderId, type ActiveProviderId } from '../catalog'
 import type { InstallAccountCheck } from '../install-account-gate'
 import type { RemoteFeatureGate } from '../remote-feature-gate'
@@ -77,52 +78,50 @@ export function createOrcaToolInstaller(host: OrcaToolInstallHost) {
       const feature = `install:${part}` as const
       const message = toolInstallOffMessage(name)
       // 每个组件只受自己的开关控制，校验和下载期间撤权，临交付时仍能同步停止。
-      const permitted = () => current() && !host.remoteFeatures.isOff(feature)
+      const transfer = new AbortController()
+      // 原生 Grok 在安装文件和 PATH 均核验成功后同步通知。之后只剩清理临时文件，
+      // 这时切号不能再回滚，也不再把已完成的安装报成失败；进度仍只发给本次登录。
+      let committed = false
+      const permitted = () => !transfer.signal.aborted && current() && !host.remoteFeatures.isOff(feature)
       const output: RendererMessageTarget = {
         isDestroyed: () => !permitted(),
         send(channel, payload) { if (permitted()) target.send(channel, payload) },
       }
       function assertCurrent() {
+        transfer.signal.throwIfAborted()
         check()
         if (host.remoteFeatures.isOff(feature)) throw new Error(message)
       }
       async function terminalInstalled() {
         assertCurrent()
-        const status = await host.inspectTerminalForInstall(id)
+        const status = await raceAbort(host.inspectTerminalForInstall(id), transfer.signal)
         assertCurrent()
         if (status === 'installed') return true
         if (status === 'not-detected') return false
         throw new Error(`${name} 检测未完成，请重新检测。`)
       }
       async function assertAllowed() {
+        transfer.signal.throwIfAborted()
         check()
-        await host.remoteFeatures.assertOn(feature, message)
-        check()
-        await host.installAccountCheck.assertCanInstall()
+        const firstRead = host.remoteFeatures.assertOn(feature, message)
+        if (firstRead) await raceAbort(firstRead, transfer.signal)
         assertCurrent()
-      }
-
-      await assertAllowed()
-      check()
-      if (part !== 'antigravityCli' && part !== 'antigravityDesktop' && part !== 'codexDesktop' && part !== 'claudeDesktop') {
-        const install = host.service.workbenchInstall
-        if (!install) throw new Error('安装服务暂不可用，请稍后重试。')
-        await install.cli(part, output, assertAllowed, terminalInstalled)
+        // 余额读取可能和别的任务共用。只结束当前任务的等待。
+        await raceAbort(host.installAccountCheck.assertCanInstall(), transfer.signal)
         assertCurrent()
-        continue
       }
 
       // 远程开关有通知。窗口和租约只有同步查询接口，传输停在等响应时也要能撤销。
       // 这里只查内存中的失效条件，不轮询账号接口或本机进程。
-      const transfer = new AbortController()
       const recheck = () => {
-        if (transfer.signal.aborted) return
+        if (committed || transfer.signal.aborted) return
         try { assertCurrent() } catch (error) { transfer.abort(error) }
       }
       const unsubscribe = host.remoteFeatures.subscribe?.(recheck)
       const watch = setInterval(recheck, 200)
       watch.unref()
       try {
+        await assertAllowed()
         assertCurrent()
         if (part === 'antigravityCli' || part === 'antigravityDesktop') {
           if (!host.service.antigravity) throw new Error('Antigravity 安装服务暂不可用。')
@@ -140,14 +139,17 @@ export function createOrcaToolInstaller(host: OrcaToolInstallHost) {
         } else {
           const install = host.service.workbenchInstall
           if (!install) throw new Error('安装服务暂不可用，请稍后重试。')
-          await install[part](output, assertAllowed, transfer.signal)
+          if (part === 'codexDesktop' || part === 'claudeDesktop') {
+            await install[part](output, assertAllowed, transfer.signal)
+          } else {
+            await install.cli(part, output, assertAllowed, terminalInstalled, transfer.signal, () => { committed = true })
+          }
         }
-        transfer.signal.throwIfAborted()
+        if (!committed) assertCurrent()
       } finally {
         clearInterval(watch)
         unsubscribe?.()
       }
-      assertCurrent()
     }
   }
 

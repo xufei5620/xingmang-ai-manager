@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process'
+import { createHash, randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { promisify } from 'node:util'
@@ -8,9 +9,11 @@ import { trustedCommandEnvironment, windowsSystemExecutable } from './command-ru
 import {
   buildPowerShellConstrainedLanguageBranch,
   buildPowerShellEnvironmentBroadcastStatements,
+  buildPowerShellJsonOutputStatements,
   powerShellMachineEnvironmentKey,
   powerShellReadEnvironmentValueFunction,
   powerShellUserEnvironmentKey,
+  powerShellUtf8OutputStatement,
 } from './powershell-constrained-language'
 import { buildPowerShellModuleImportStatement } from './powershell-module-imports'
 import { assertNoReparseComponents } from './safe-local-data'
@@ -301,9 +304,14 @@ export function parseEnsureUserPathOutput(stdout: string): UserPathOutcome {
 }
 
 export interface EnsureUserPathOptions {
-  /** PATH this process started with; when it already lists the directory, no PowerShell is started. */
+  /** Classic installs can skip PowerShell when this process already inherited the directory. */
   inheritedPath?: string
-  runPowerShell?: (script: string, env: NodeJS.ProcessEnv) => Promise<string>
+  /** Workbench installs must check the current registry, even when the inherited PATH lists the directory. */
+  assertCurrent?: () => void
+  signal?: AbortSignal
+  /** A workbench transaction owns only its own append, identified across processes. */
+  receiptId?: string
+  runPowerShell?: (script: string, env: NodeJS.ProcessEnv, signal?: AbortSignal) => Promise<string>
 }
 
 /** The two System32 programs only the ConstrainedLanguage statements call (I14). */
@@ -314,7 +322,7 @@ function constrainedLanguageExecutables(): NodeJS.ProcessEnv {
   }
 }
 
-async function runPowerShellScript(script: string, env: NodeJS.ProcessEnv): Promise<string> {
+async function runPowerShellScript(script: string, env: NodeJS.ProcessEnv, signal?: AbortSignal): Promise<string> {
   const { stdout } = await execFileAsync(resolveWindowsPowerShellExecutable(), [
     '-NoLogo',
     '-NoProfile',
@@ -323,9 +331,11 @@ async function runPowerShellScript(script: string, env: NodeJS.ProcessEnv): Prom
     script,
   ], {
     env,
+    signal,
     windowsHide: true,
     timeout: userPathTimeoutMs,
-    maxBuffer: 64 * 1024,
+    // ConstrainedLanguage escapes each non-ASCII PATH character as six ASCII bytes.
+    maxBuffer: env.XINGMANG_GROK_ACTION === 'inspect' ? 256 * 1024 : 64 * 1024,
   })
   return stdout
 }
@@ -342,15 +352,192 @@ export async function ensureDirectoryOnWindowsUserPath(
   if (!path.win32.isAbsolute(directory) || directory.includes('\0') || directory.includes(';')) {
     throw new Error('命令行工具目录无效')
   }
+  if (options.receiptId !== undefined) return addOwnedGrokPath(directory, options.receiptId, options)
   const inherited = options.inheritedPath ?? process.env.Path ?? process.env.PATH
-  if (pathListIncludesDirectory(inherited, directory)) return 'present'
+  if (!options.assertCurrent && pathListIncludesDirectory(inherited, directory)) return 'present'
   const run = options.runPowerShell ?? runPowerShellScript
-  const stdout = await run(buildEnsureUserPathScript(), {
+  const script = buildEnsureUserPathScript()
+  const env = {
     ...trustedCommandEnvironment(),
     XINGMANG_ADD_PATH: directory,
     ...constrainedLanguageExecutables(),
-  })
+  }
+  options.signal?.throwIfAborted()
+  options.assertCurrent?.()
+  const stdout = await run(script, env, options.signal)
+  options.signal?.throwIfAborted()
+  options.assertCurrent?.()
   return parseEnsureUserPathOutput(stdout)
+}
+
+// Native Grok and managed npm share the original Grok wire format. Receipts
+// are keyed by directory, not provider: Claude and Codex share one prefix.
+// Rollback always requires this transaction's ID. Only Grok uninstall can
+// rely on the persisted receipt alone. Never store a copy of the user's PATH.
+const grokReceiptRoot = 'HKCU:\\Software\\XingMangAI'
+const grokReceiptId = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/
+const grokPathReceipt = /^v1:([0-9a-f-]{36}):(Absent|String|ExpandString):([0-9a-f]{64}):([0-9a-f]{64})$/
+
+interface GrokPathSnapshot {
+  raw: string
+  kind: 'Absent' | 'String' | 'ExpandString'
+  receipt: string
+}
+
+function pathDigest(value: string): string {
+  return createHash('sha256').update(value, 'utf16le').digest('hex')
+}
+
+// Use the same registry cmdlets under either language mode. Only the trusted
+// host computes digests. Every write compares the exact raw value, its type
+// and the previous receipt again after the PowerShell cold start.
+function buildGrokPathScript(): string {
+  return [
+    powerShellUtf8OutputStatement,
+    '$ErrorActionPreference = "Stop"',
+    buildPowerShellModuleImportStatement(userPathConstrainedModules),
+    ...powerShellReadEnvironmentValueFunction,
+    ...userPathConstrainedFunctions,
+    'function Assert-XingmangGrokPath {',
+    '  $owner = [string](Read-XingmangEnvironmentValue $root $name)',
+    '  if (-not $receipt.Equals($owner, [System.StringComparison]::Ordinal)) { throw "PATH receipt changed" }',
+    '  if ($kind -ne "Absent" -and $kind -ne (Get-XingmangUserPathKind)) { throw "PATH kind changed" }',
+    '  $current = Read-XingmangStoredUserPath',
+    '  if (($kind -eq "Absent") -ne ($null -eq $current) -or -not $raw.Equals([string]$current, [System.StringComparison]::Ordinal)) { throw "PATH changed" }',
+    '}',
+    "$root = '" + grokReceiptRoot + "'",
+    "$environment = '" + powerShellUserEnvironmentKey + "'",
+    '$name = $env:XINGMANG_GROK_NAME',
+    '$action = $env:XINGMANG_GROK_ACTION',
+    '$directory = $env:XINGMANG_GROK_DIRECTORY',
+    '$target = ConvertTo-XingmangDirectory $directory',
+    'if (-not $target -or $name -cnotmatch "^GrokPath-[0-9a-f]{64}$") { throw "Invalid Grok path" }',
+    '$receipt = [string](Read-XingmangEnvironmentValue $root $name)',
+    '$stored = Read-XingmangStoredUserPath',
+    '$raw = [string]$stored',
+    '$kind = "Absent"',
+    'if ($null -ne $stored) {',
+    '  if ($stored -isnot [string]) { throw "Invalid PATH type" }',
+    '  $kind = Get-XingmangUserPathKind',
+    '} elseif ((Test-Path -LiteralPath $environment) -and ((Get-Item -LiteralPath $environment).Property -contains "Path")) {',
+    '  throw "Cannot read PATH"',
+    '}',
+    'if ($action -eq "inspect") {',
+    ...buildPowerShellJsonOutputStatements('@{ raw = $raw; kind = $kind; receipt = $receipt } | ConvertTo-Json -Compress'),
+    '  return',
+    '}',
+    'if (-not ($kind + "|" + $raw).Equals($env:XINGMANG_GROK_EXPECTED_PATH, [System.StringComparison]::Ordinal) -or',
+    '    -not ("|" + $receipt).Equals($env:XINGMANG_GROK_EXPECTED_RECEIPT, [System.StringComparison]::Ordinal)) { throw "PATH changed" }',
+    'if ($action -eq "add") {',
+    "  $machine = Read-XingmangEnvironmentValue '" + powerShellMachineEnvironmentKey + "' 'Path'",
+    '  foreach ($entry in (($raw + ";" + $machine) -split ";")) {',
+    '    if (Test-XingmangIsTarget $entry) {',
+    '      if ($receipt) { Remove-ItemProperty -LiteralPath $root -Name $name }',
+    '      "present"; return',
+    '    }',
+    '  }',
+    '  $next = if ($raw.Length) { $raw + ";" + $directory } else { $directory }',
+    '  if ($next.Length -gt 32000) { throw "PATH too long" }',
+    '  if (-not (Test-Path -LiteralPath $root)) { $null = New-Item -Path $root }',
+    '  if (-not (Test-Path -LiteralPath $environment)) { $null = New-Item -Path $environment }',
+    '  Assert-XingmangGrokPath',
+    // Journal first: a timeout or cancellation can kill the child before stdout.
+    '  $null = New-ItemProperty -LiteralPath $root -Name $name -Value $env:XINGMANG_GROK_RECEIPT -PropertyType String -Force',
+    '  if ($kind -eq "Absent") { $kind = "ExpandString" }',
+    '  $null = New-ItemProperty -LiteralPath $environment -Name Path -Value $next -PropertyType $kind -Force',
+    '  $outcome = "added"',
+    '} elseif ($action -eq "restore" -and $receipt) {',
+    '  $originalKind = $env:XINGMANG_GROK_RESTORE_KIND',
+    '  $split = $raw.LastIndexOf(";", [System.StringComparison]::Ordinal)',
+    '  $original = if ($split -lt 0) { "" } else { $raw.Substring(0, $split) }',
+    '  Assert-XingmangGrokPath',
+    '  if ($originalKind -eq "Absent" -and $split -lt 0) {',
+    '    Remove-ItemProperty -LiteralPath $environment -Name Path',
+    '  } elseif ($originalKind -eq "String" -or $originalKind -eq "ExpandString") {',
+    '    $null = New-ItemProperty -LiteralPath $environment -Name Path -Value $original -PropertyType $originalKind -Force',
+    '  } else { throw "Invalid original PATH type" }',
+    '  Remove-ItemProperty -LiteralPath $root -Name $name',
+    '  $outcome = "removed"',
+    '} elseif ($action -eq "discard" -and $receipt) {',
+    '  Remove-ItemProperty -LiteralPath $root -Name $name',
+    '  "absent"; return',
+    '} else { throw "Invalid Grok PATH action" }',
+    'if ($ExecutionContext.SessionState.LanguageMode -eq "FullLanguage") {',
+    '  [Environment]::SetEnvironmentVariable("XINGMANG_PATH_REFRESH", $null, "User")',
+    '} else {',
+    ...buildPowerShellEnvironmentBroadcastStatements(),
+    '}',
+    '$outcome',
+  ].join('\n')
+}
+
+function parseGrokPathSnapshot(text: string): GrokPathSnapshot {
+  // JSON.parse's diagnostic can quote the raw value; never put it into a log.
+  let value: unknown
+  try { value = JSON.parse(text) } catch { value = null }
+  if (value && typeof value === 'object' && 'raw' in value && 'kind' in value && 'receipt' in value
+    && typeof value.raw === 'string' && !value.raw.includes('\0') && value.raw.length <= 32_000
+    && typeof value.receipt === 'string' && (!value.receipt || grokPathReceipt.test(value.receipt))
+    && (value.kind === 'String' || value.kind === 'ExpandString' || (value.kind === 'Absent' && !value.raw))) {
+    return { raw: value.raw, kind: value.kind, receipt: value.receipt }
+  }
+  throw new Error('无法核对工具目录的 PATH 写入记录')
+}
+
+async function inspectGrokPath(directory: string, options: EnsureUserPathOptions) {
+  const run = options.runPowerShell ?? runPowerShellScript
+  const script = buildGrokPathScript()
+  const env = {
+    ...trustedCommandEnvironment(),
+    ...constrainedLanguageExecutables(),
+    XINGMANG_GROK_NAME: 'GrokPath-' + pathDigest(path.win32.resolve(directory).toLowerCase()),
+    XINGMANG_GROK_DIRECTORY: directory,
+  }
+  options.signal?.throwIfAborted()
+  options.assertCurrent?.()
+  const snapshot = parseGrokPathSnapshot(await run(script, { ...env, XINGMANG_GROK_ACTION: 'inspect' }, options.signal))
+  async function apply(action: 'add' | 'restore' | 'discard', fields: NodeJS.ProcessEnv) {
+    options.signal?.throwIfAborted()
+    options.assertCurrent?.()
+    const result = await run(script, {
+      ...env,
+      XINGMANG_GROK_ACTION: action,
+      XINGMANG_GROK_EXPECTED_PATH: snapshot.kind + '|' + snapshot.raw,
+      XINGMANG_GROK_EXPECTED_RECEIPT: '|' + snapshot.receipt,
+      ...fields,
+    }, options.signal)
+    options.signal?.throwIfAborted()
+    options.assertCurrent?.()
+    return result
+  }
+  return { snapshot, apply }
+}
+
+async function addOwnedGrokPath(directory: string, receiptId: string, options: EnsureUserPathOptions): Promise<UserPathOutcome> {
+  if (!grokReceiptId.test(receiptId)) throw new Error('工具目录的 PATH 写入标识无效')
+  const { snapshot, apply } = await inspectGrokPath(directory, options)
+  const next = snapshot.raw ? snapshot.raw + ';' + directory : directory
+  const receipt = ['v1', receiptId, snapshot.kind, pathDigest(snapshot.raw), pathDigest(next)].join(':')
+  return parseEnsureUserPathOutput(await apply('add', { XINGMANG_GROK_RECEIPT: receipt }))
+}
+
+async function restoreOwnedGrokPath(directory: string, options: RemoveUserPathOptions): Promise<UserPathRemoval> {
+  const { snapshot, apply } = await inspectGrokPath(directory, options)
+  const receipt = grokPathReceipt.exec(snapshot.receipt)
+  if (!receipt || !grokReceiptId.test(receipt[1]) || (options.receiptId !== undefined && options.receiptId !== receipt[1])) return 'absent'
+  const [, , originalKind, before, after] = receipt
+  const split = snapshot.raw.lastIndexOf(';')
+  const original = split < 0 ? '' : snapshot.raw.slice(0, split)
+  const entry = snapshot.raw.slice(split + 1)
+  // Even a malformed receipt must never authorize substituting arbitrary bytes:
+  // only the last literal directory can be stripped, and only from this snapshot.
+  const unchanged = snapshot.kind === (originalKind === 'Absent' ? 'ExpandString' : originalKind)
+    && (originalKind !== 'Absent' || split < 0)
+    && entry.toLowerCase() === directory.toLowerCase()
+    && pathDigest(snapshot.raw) === after && pathDigest(original) === before
+  return parseRemoveUserPathOutput(unchanged
+    ? await apply('restore', { XINGMANG_GROK_RESTORE_KIND: originalKind })
+    : await apply('discard', {}))
 }
 
 function buildRemoveUserPathConstrainedStatements(): string[] {
@@ -426,6 +613,9 @@ export function parseRemoveUserPathOutput(stdout: string): UserPathRemoval {
 
 export interface RemoveUserPathOptions {
   runPowerShell?: (script: string, env: NodeJS.ProcessEnv) => Promise<string>
+  /** Uninstall uses the persisted receipt. Rollback additionally requires the current transaction ID. */
+  onlyOwnedGrok?: boolean
+  receiptId?: string
 }
 
 /**
@@ -441,6 +631,7 @@ export async function removeDirectoryFromWindowsUserPath(
   if (!path.win32.isAbsolute(directory) || directory.includes('\0') || directory.includes(';')) {
     throw new Error('命令行工具目录无效')
   }
+  if (options.onlyOwnedGrok || options.receiptId !== undefined) return restoreOwnedGrokPath(directory, options)
   const run = options.runPowerShell ?? runPowerShellScript
   const stdout = await run(buildRemoveUserPathScript(), {
     ...trustedCommandEnvironment(),
@@ -484,6 +675,10 @@ export function buildCliTerminalAccessPlan(input: CliTerminalAccessInput): CliTe
 export interface CliTerminalAccessTarget {
   provider: ProviderId
   installation: Pick<CliInstallation, 'source' | 'npmPrefix'>
+  /** Supplied only after the workbench installer verified the native Windows Grok executable. */
+  nativeGrokDirectory?: string
+  /** Native Grok or managed npm only. The installer awaits cleanup before abandoning the transaction. */
+  registerRollback?: (rollback: () => Promise<void>) => void
 }
 
 export interface CliTerminalAccessOptions {
@@ -492,15 +687,15 @@ export interface CliTerminalAccessOptions {
   /** Whether an install lives in the app's admin-owned managed prefix; may throw. */
   isManaged: (installation: CliTerminalAccessTarget['installation']) => boolean
   /** Absent = never touch PATH (tests and hosts other than the desktop app). */
-  ensureUserPath?: (directory: string) => Promise<UserPathOutcome>
+  ensureUserPath?: (directory: string, assertCurrent?: () => void, signal?: AbortSignal, receiptId?: string) => Promise<UserPathOutcome>
   /** The way back for `forgetUserPath`. Absent = never touch PATH, as above. */
-  removeUserPath?: (directory: string) => Promise<UserPathRemoval>
+  removeUserPath?: (directory: string, receiptId?: string) => Promise<UserPathRemoval>
   /**
    * macOS counterpart of `ensureUserPath`: makes the user's own terminal find
    * the CLIs. Absent = never touch the shell profile. The outcome string only
    * goes to the log.
    */
-  ensureShellProfile?: (reason: 'install' | 'startup') => Promise<string>
+  ensureShellProfile?: (reason: 'install' | 'startup', assertCurrent?: () => void) => Promise<string>
   /**
    * Linux counterpart (linux-shell-profile.ts): keeps one launcher per CLI the
    * app installed and the marked lines in the shell startup files in step with
@@ -520,8 +715,8 @@ export interface TerminalCommandsSyncResult {
 }
 
 export interface CliTerminalAccess {
-  /** A workbench guard makes the caller wait for all changes. Only revocation rejects; file errors are logged. */
-  prepare(target: CliTerminalAccessTarget, reason: 'install' | 'startup', assertCurrent?: () => void): Promise<void>
+  /** Workbench installs wait for their own check. Revocation and failed transactional PATH updates reject. */
+  prepare(target: CliTerminalAccessTarget, reason: 'install' | 'startup', assertCurrent?: () => void, signal?: AbortSignal): Promise<void>
   /** The first call sweeps every detected install; later calls do nothing. */
   sweepOnce(targets: readonly CliTerminalAccessTarget[]): Promise<void>
   /** After a CLI was uninstalled. Only Linux has anything to undo; never throws. */
@@ -544,14 +739,11 @@ export interface CliTerminalAccess {
  */
 export function createCliTerminalAccess(options: CliTerminalAccessOptions): CliTerminalAccess {
   const describe = options.describeError ?? ((error: unknown) => error instanceof Error ? error.message : String(error))
-  // One directory is checked once per session: the four CLIs usually share a
-  // prefix, and two installs finishing together must not both append it.
-  const userPathChecks = new Map<string, Promise<void>>()
+  // Only classic installs can reuse a check. A workbench install must see
+  // edits made since startup, including a directory the user took off PATH.
+  const classicChecks = new Set<string>()
   let swept = false
-  let shellProfileCheck: Promise<void> | null = null
-  // Linux runs every sync, one after another: each install or uninstall changes
-  // which launchers should exist, and two of them must not append to the same
-  // startup file at once.
+  // Serialize read-modify-write operations on the same profile or registry value.
   let terminalCommandsQueue: Promise<void> = Promise.resolve()
   const linux = options.platform !== 'win32' && options.platform !== 'darwin'
 
@@ -559,55 +751,52 @@ export function createCliTerminalAccess(options: CliTerminalAccessOptions): CliT
     try { return options.isManaged(installation) } catch { return false }
   }
 
-  function syncTerminalCommands(provider: ProviderId, reason: 'install' | 'startup' | 'uninstall', assertCurrent?: () => void) {
-    const sync = options.syncTerminalCommands
-    if (!sync) return
+  function queueTerminalChange(
+    assertCurrent: (() => void) | undefined,
+    change: () => Promise<void>,
+    failed: (error: unknown) => void,
+    classicKey?: string,
+  ) {
+    if (!assertCurrent && classicKey) {
+      if (classicChecks.has(classicKey)) return
+      classicChecks.add(classicKey)
+    }
     const task = terminalCommandsQueue.then(async () => {
       // A startup sweep or uninstall may have held this queue since the last check.
       assertCurrent?.()
       try {
-        const result = await sync(reason)
-        options.log?.('info', result.outcome === 'removed' ? 'cli.shell-profile.removed' : 'cli.shell-profile.checked',
-          result.outcome === 'added'
-            ? '已让新开的终端可以直接敲工具名'
-            : result.outcome === 'removed'
-              ? '星芒装的工具都卸掉了，终端启动设置里加的那几行已去掉'
-              : '终端启动设置无需改动', { provider, reason, outcome: result.outcome })
-        if (result.skipped.length) {
-          options.log?.('warn', 'cli.shell-profile.skipped', '有的终端启动设置没能改，从星芒首页「打开」不受影响', {
-            provider,
-            reason,
-            skipped: [...result.skipped],
-          })
-        }
+        await change()
       } catch (error) {
-        options.log?.('warn', 'cli.shell-profile.failed', '没能让终端直接敲工具名，从星芒首页「打开」不受影响', {
-          provider,
-          reason,
-          error: describe(error),
-        })
+        if (!assertCurrent && classicKey) classicChecks.delete(classicKey)
+        assertCurrent?.()
+        failed(error)
       }
+      assertCurrent?.()
     })
     // A revoked request rejects its own caller, never the next sync in this queue.
     terminalCommandsQueue = task.catch(() => undefined)
     if (assertCurrent) return task
   }
 
-  // The profile block names fixed directories rather than this install's, so
-  // one check per session covers all four CLIs.
-  function checkShellProfile(provider: ProviderId, reason: 'install' | 'startup'): void {
-    const ensureShellProfile = options.ensureShellProfile
-    if (!ensureShellProfile || shellProfileCheck) return
-    shellProfileCheck = ensureShellProfile(reason).then((outcome) => {
-      // 跳过的 shell 要明说，别让客服看成「这一步没问题」。
-      options.log?.('info', 'cli.shell-profile.checked', outcome === 'added'
-        ? '已让新开的终端可以直接敲工具名'
-        : outcome === 'unsupported-shell'
-          ? '登录 shell 不是 zsh、bash、fish，没改终端启动设置'
-          : '终端启动设置无需改动', { provider, reason, outcome })
-    }, (error: unknown) => {
-      // Forget the failure so the next install tries again.
-      shellProfileCheck = null
+  function syncTerminalCommands(provider: ProviderId, reason: 'install' | 'startup' | 'uninstall', assertCurrent?: () => void) {
+    const sync = options.syncTerminalCommands
+    if (!sync) return
+    return queueTerminalChange(assertCurrent, async () => {
+      const result = await sync(reason)
+      options.log?.('info', result.outcome === 'removed' ? 'cli.shell-profile.removed' : 'cli.shell-profile.checked',
+        result.outcome === 'added'
+          ? '已让新开的终端可以直接敲工具名'
+          : result.outcome === 'removed'
+            ? '星芒装的工具都卸掉了，终端启动设置里加的那几行已去掉'
+            : '终端启动设置无需改动', { provider, reason, outcome: result.outcome })
+      if (result.skipped.length) {
+        options.log?.('warn', 'cli.shell-profile.skipped', '有的终端启动设置没能改，从星芒首页「打开」不受影响', {
+          provider,
+          reason,
+          skipped: [...result.skipped],
+        })
+      }
+    }, (error) => {
       options.log?.('warn', 'cli.shell-profile.failed', '没能让终端直接敲工具名，从星芒首页「打开」不受影响', {
         provider,
         reason,
@@ -616,8 +805,71 @@ export function createCliTerminalAccess(options: CliTerminalAccessOptions): CliT
     })
   }
 
-  async function prepare(target: CliTerminalAccessTarget, reason: 'install' | 'startup', assertCurrent?: () => void): Promise<void> {
+  function checkShellProfile(provider: ProviderId, reason: 'install' | 'startup', assertCurrent?: () => void) {
+    const ensureShellProfile = options.ensureShellProfile
+    if (!ensureShellProfile) return
+    return queueTerminalChange(assertCurrent, async () => {
+      const outcome = await (assertCurrent ? ensureShellProfile(reason, assertCurrent) : ensureShellProfile(reason))
+      // 跳过的 shell 要明说，别让客服看成「这一步没问题」。
+      options.log?.('info', 'cli.shell-profile.checked', outcome === 'added'
+        ? '已让新开的终端可以直接敲工具名'
+        : outcome === 'unsupported-shell'
+          ? '登录 shell 不是 zsh、bash、fish，没改终端启动设置'
+          : '终端启动设置无需改动', { provider, reason, outcome })
+    }, (error) => {
+      options.log?.('warn', 'cli.shell-profile.failed', '没能让终端直接敲工具名，从星芒首页「打开」不受影响', {
+        provider,
+        reason,
+        error: describe(error),
+      })
+    }, reason)
+  }
+
+  function checkUserPath(target: CliTerminalAccessTarget, directory: string, assertCurrent?: () => void, signal?: AbortSignal) {
+    const { provider, installation, registerRollback } = target
+    const nativeGrok = provider === 'grok' && installation.source === 'native'
+    const useReceipt = !!assertCurrent && (nativeGrok || !!registerRollback)
+    const ensureUserPath = options.ensureUserPath
+    if (!ensureUserPath) return
+    return queueTerminalChange(assertCurrent, async () => {
+      signal?.throwIfAborted()
+      let outcome: UserPathOutcome
+      if (useReceipt) {
+        // The child may have committed before it timed out, was cancelled or failed to
+        // broadcast the change. Register first, then let the registry prove ownership.
+        const receiptId = randomUUID()
+        let alreadyPresent = false
+        registerRollback?.(async () => {
+          if (alreadyPresent) return
+          const remove = options.removeUserPath
+          if (!remove) throw new Error('无法核对工具目录的 PATH 写入记录')
+          const rollback = terminalCommandsQueue.then(() => remove(directory, receiptId))
+          terminalCommandsQueue = rollback.then(() => undefined, () => undefined)
+          try { await rollback } catch { throw new Error('未能恢复当前用户的 PATH，请检查终端设置。') }
+        })
+        outcome = await ensureUserPath(directory, assertCurrent, signal, receiptId)
+        alreadyPresent = outcome === 'present'
+      } else {
+        outcome = await (assertCurrent ? ensureUserPath(directory, assertCurrent, signal) : ensureUserPath(directory))
+      }
+      signal?.throwIfAborted()
+      options.log?.('info', 'cli.user-path.checked', outcome === 'added'
+        ? '工具目录已加入当前用户的 PATH，新开的终端即可直接使用'
+        : '工具目录已在 PATH 中', { provider, outcome })
+    }, (error) => {
+      signal?.throwIfAborted()
+      options.log?.('warn', 'cli.user-path.failed', '工具目录没有加入当前用户的 PATH', {
+        provider,
+        // A receipt check reads raw PATH. A failing child may quote it in a diagnostic.
+        error: useReceipt ? '无法确认 PATH 写入结果' : describe(error),
+      })
+      if (useReceipt) throw new Error(`没能把 ${nativeGrok ? 'Grok' : cliCatalog[provider].name} 加入当前用户的 PATH，请重试。`)
+    }, path.win32.resolve(directory).toLowerCase())
+  }
+
+  async function prepare(target: CliTerminalAccessTarget, reason: 'install' | 'startup', assertCurrent?: () => void, signal?: AbortSignal): Promise<void> {
     const { provider, installation } = target
+    signal?.throwIfAborted()
     assertCurrent?.()
     if (linux) {
       // Same rule as macOS at startup (Grok as in sweepOnce); after an install the
@@ -633,13 +885,19 @@ export function createCliTerminalAccess(options: CliTerminalAccessOptions): CliT
         try { managed = options.isManaged(installation) } catch { managed = false }
         if (!managed) return
       }
-      checkShellProfile(provider, reason)
-      if (assertCurrent) await shellProfileCheck
-      return
+      return checkShellProfile(provider, reason, assertCurrent)
     }
-    let managed = false
-    if (options.platform === 'win32' && options.executionMode === 'trusted-only') {
-      try { managed = options.isManaged(installation) } catch { managed = false }
+    if (provider === 'grok' && installation.source === 'native' && target.nativeGrokDirectory && reason === 'install' && assertCurrent) {
+      // Only the verified native binary needs this directory. It has no npm shims.
+      return checkUserPath(target, target.nativeGrokDirectory, assertCurrent, signal)
+    }
+    // A rollback hook is not proof of directory ownership. Never fall back to
+    // a best-effort write to a shared prefix if verification fails.
+    const npmTransaction = reason === 'install' && !!assertCurrent && !!target.registerRollback && installation.source === 'npm'
+    const managed = (options.executionMode === 'trusted-only' || npmTransaction) && isManagedSafely(installation)
+    if (npmTransaction && (!managed || !installation.npmPrefix || (provider !== 'claude' && provider !== 'codex')
+      || (options.ensureUserPath && !options.removeUserPath))) {
+      throw new Error('无法确认托管工具目录或安全恢复 PATH，已停止安装。')
     }
     const plan = buildCliTerminalAccessPlan({
       platform: options.platform,
@@ -671,25 +929,7 @@ export function createCliTerminalAccess(options: CliTerminalAccessOptions): CliT
       })
     }
     assertCurrent?.()
-    const ensureUserPath = options.ensureUserPath
-    if (!plan.ensureUserPath || !ensureUserPath) return
-    const key = path.win32.resolve(binDirectory).toLowerCase()
-    const pending = userPathChecks.get(key)
-    if (pending) return assertCurrent ? pending : undefined
-    // Classic installs still report success without waiting for a cold PowerShell start.
-    userPathChecks.set(key, ensureUserPath(binDirectory).then((outcome) => {
-      options.log?.('info', 'cli.user-path.checked', outcome === 'added'
-        ? '工具目录已加入当前用户的 PATH，新开的终端即可直接使用'
-        : '工具目录已在 PATH 中', { provider, outcome })
-    }, (error: unknown) => {
-      // Forget the failure so the next install tries again.
-      userPathChecks.delete(key)
-      options.log?.('warn', 'cli.user-path.failed', '工具目录没有加入当前用户的 PATH', {
-        provider,
-        error: describe(error),
-      })
-    }))
-    if (assertCurrent) await userPathChecks.get(key)
+    if (plan.ensureUserPath) return checkUserPath(target, binDirectory, assertCurrent, signal)
   }
 
   async function sweepOnce(targets: readonly CliTerminalAccessTarget[]): Promise<void> {
@@ -710,13 +950,14 @@ export function createCliTerminalAccess(options: CliTerminalAccessOptions): CliT
     if (linux) syncTerminalCommands(provider, 'uninstall')
   }
 
-  // Not awaited, like ensureUserPath: the files are already gone, so the
-  // "uninstalled" message should not wait for a cold PowerShell start, and a
-  // failure only leaves an entry that points at an empty directory.
+  // The uninstall still returns immediately, but a reinstall must wait for
+  // this removal so the old PowerShell process cannot erase its PATH entry.
   function forgetUserPath(provider: ProviderId, directory: string): void {
     const removeUserPath = options.removeUserPath
     if (options.platform !== 'win32' || !removeUserPath) return
-    void Promise.resolve().then(() => removeUserPath(directory)).then((outcome) => {
+    classicChecks.delete(path.win32.resolve(directory).toLowerCase())
+    queueTerminalChange(undefined, async () => {
+      const outcome = await removeUserPath(directory)
       options.log?.('info', 'cli.user-path.removed', outcome === 'removed'
         ? '工具目录已从当前用户的 PATH 中去掉'
         : '工具目录不在当前用户的 PATH 中', { provider, outcome })
