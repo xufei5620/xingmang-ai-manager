@@ -1,8 +1,8 @@
 import type { AppCenterDomainService } from '../app-center-contract'
 import type { BillingDomainService } from '../billing-contract'
-import type { ChatDomainService } from '../chat-contract'
+import type { ChatConversationSummary, ChatDomainService } from '../chat-contract'
 import type { OrchestrationDomainService } from '../orchestration-contract'
-import type { UiAccountLease, UiClock, UiPlatformId, UiSiteId } from '../common'
+import { uiErr, uiOk, type UiAccountLease, type UiClock, type UiPlatformId, type UiResult, type UiSiteId } from '../common'
 import { createMockAppCenterService, type MockAppCenterController } from './app-center-mock'
 import { createMockBillingService } from './billing-mock'
 import { createMockChatService, type MockChatScenarioId } from './chat-mock'
@@ -113,42 +113,69 @@ export function createMockUiBackend(options?: MockUiBackendOptions): MockUiBacke
     hasAvailableFunds: () => billingController.hasAvailableFunds(),
     now: () => nowClock(),
   })
+  async function listAllChatConversations(): Promise<UiResult<readonly ChatConversationSummary[], string>> {
+    const startRev = revision
+    const items: ChatConversationSummary[] = []
+    let cursor: string | undefined
+    for (let pageIndex = 0; pageIndex < 1000; pageIndex += 1) {
+      if (revision !== startRev) {
+        return uiErr('ACCOUNT_SWITCHED', '账号已切换，已终止过期会话列表读取。')
+      }
+      const pageRes = await chatController.service.listConversations({ limit: 100, cursor })
+      if (revision !== startRev) {
+        return uiErr('ACCOUNT_SWITCHED', '账号已切换，已终止过期会话列表读取。')
+      }
+      if (!pageRes.ok) {
+        return pageRes
+      }
+      items.push(...pageRes.data.items)
+      if (!pageRes.data.hasMore || !pageRes.data.nextCursor) {
+        break
+      }
+      cursor = pageRes.data.nextCursor
+    }
+    return uiOk(items)
+  }
+
   const appCenterController = createMockAppCenterService({
     getLease: () => lease,
     getSessionRevision: () => revision,
     now: () => nowClock(),
     listChatConversations: () => chatController.service.listConversations(),
+    listAllChatConversations: () => listAllChatConversations(),
+    getChatConversation: (conversationId) => chatController.service.getConversation({ conversationId }),
     listOrchestrationRuns: () => orchestrationController.listRunsSnapshot(),
   })
 
-  let transitionSeq = 0
+  let accountTransitionSeq = 0
+  let stateTransitionSeq = 0
 
   function runAccountScopeTransition(targetLease: UiAccountLease | null, previousRevision: number): void {
-    const mySeq = ++transitionSeq
+    const myAccountSeq = ++accountTransitionSeq
     const targetRevision = revision
     chatController.resetStateForAccountSwitch(previousRevision)
     billingController.resetStateForAccountSwitch()
     orchestrationController.resetStateForAccountSwitch(previousRevision)
     appCenterController.resetStateForAccountSwitch(previousRevision)
     chatController.broadcastAccountReset(targetLease, targetRevision)
-    if (transitionSeq === mySeq && revision === targetRevision) {
+    if (accountTransitionSeq === myAccountSeq && revision === targetRevision) {
       billingController.broadcastAccountReset(targetLease, targetRevision)
     }
-    if (transitionSeq === mySeq && revision === targetRevision) {
+    if (accountTransitionSeq === myAccountSeq && revision === targetRevision) {
       orchestrationController.broadcastAccountReset(targetLease, targetRevision)
     }
-    if (transitionSeq === mySeq && revision === targetRevision) {
+    if (accountTransitionSeq === myAccountSeq && revision === targetRevision) {
       appCenterController.broadcastAccountReset(targetLease, targetRevision)
     }
   }
 
   function runStateChangeTransition(): void {
-    const mySeq = ++transitionSeq
+    const myStateSeq = ++stateTransitionSeq
     const targetRevision = revision
     const targetLease = lease
     chatController.resetStateForStateChange()
     billingController.resetStateForStateChange()
-    if (transitionSeq === mySeq && revision === targetRevision) {
+    if (stateTransitionSeq === myStateSeq && revision === targetRevision) {
       chatController.broadcastProvidersChanged(targetLease, targetRevision)
     }
   }

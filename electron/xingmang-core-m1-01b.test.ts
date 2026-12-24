@@ -9,9 +9,12 @@ import {
   ORCHESTRATION_MAX_AUTO_REWORK_ROUNDS,
   ORCHESTRATION_PREVIOUS_VERSION_LOST_NOTICE,
   ORCHESTRATION_WATCHER_IGNORED_DIRS,
+  createMockAppCenterService,
   createMockUiBackend,
+  uiOk,
   type AppCenterDomainEvent,
   type OrchestrationDomainEvent,
+  type UiAccountLease,
 } from '../xingmang/core'
 
 describe('xingmang/core M1-01 PR2 appCenter & orchestration contracts', () => {
@@ -814,5 +817,987 @@ describe('xingmang/core M1-01 PR2 appCenter & orchestration contracts', () => {
     backend.switchAccount({ siteId: 'api', userId: 20002, sessionRevision: 2 })
     const crossRun = await backend.orchestration.getRunDetail({ runId: r2.data.runId })
     expect(!crossRun.ok && crossRun.error.code).toBe('RUN_NOT_FOUND')
+  })
+
+  it('R1-1: isolates cross-account / cross-site / async race state, blocks runId reuse and late message delivery to new account', async () => {
+    const backend = createMockUiBackend({ scenario: 'ready', siteId: 'xm', userId: 10001 })
+    const appEvents: AppCenterDomainEvent[] = []
+    const orcEvents: OrchestrationDomainEvent[] = []
+    backend.appCenter.subscribe((ev) => appEvents.push(ev))
+    backend.orchestration.subscribe((ev) => orcEvents.push(ev))
+
+    // 1. 不等 notifyViewVisibility 返回就从 xm 切到同号 api -> 必须拒绝 ACCOUNT_SWITCHED 且零广播/零改态
+    const inflightVis = backend.appCenter.notifyViewVisibility({ appId: 'canvas', visible: true })
+    backend.switchAccount({ siteId: 'api', userId: 10001, sessionRevision: 2 })
+    const visRes = await inflightVis
+    expect(!visRes.ok && visRes.error.code).toBe('ACCOUNT_SWITCHED')
+    expect(appEvents.some((e) => e.type === 'app-resume-updated' || e.type === 'view-visibility-changed')).toBe(false)
+    expect(appEvents.filter((e) => e.type === 'account-scope-reset' && e.sessionRevision === 2)).toHaveLength(1)
+    const rev2Overview = await backend.appCenter.getOverviewSnapshot()
+    expect(rev2Overview.ok && rev2Overview.data.activeAppId).toBe('chat')
+
+    // 2. 用 delayed reader 验证 getAppResumeSnapshot / getOverviewSnapshot / acknowledgeAlert 跨 await 切号竞争同样拒绝
+    let mockRev = 1
+    let mockLease: UiAccountLease | null = { siteId: 'xm', userId: 10001, sessionRevision: 1 }
+    let releaseRead!: () => void
+    const customEvents: AppCenterDomainEvent[] = []
+    const racedAppCenter = createMockAppCenterService({
+      getLease: () => mockLease,
+      getSessionRevision: () => mockRev,
+      listAllChatConversations: async () => {
+        await new Promise<void>((resolve) => {
+          releaseRead = resolve
+        })
+        return uiOk([])
+      },
+    })
+    racedAppCenter.service.subscribe((ev) => customEvents.push(ev))
+    racedAppCenter.pushBackgroundAlert({
+      alertId: 'a-race-1',
+      appId: 'chat',
+      severity: 'info',
+      customerMessage: '待确认提醒',
+      createdAt: '2026-12-24T10:00:00.000Z',
+    })
+    const overviewPromise = racedAppCenter.service.getOverviewSnapshot()
+    mockRev = 2
+    mockLease = { siteId: 'api', userId: 10001, sessionRevision: 2 }
+    releaseRead()
+    const overviewRes = await overviewPromise
+    expect(!overviewRes.ok && overviewRes.error.code).toBe('ACCOUNT_SWITCHED')
+
+    mockRev = 2
+    const ackPromise = racedAppCenter.service.acknowledgeAlert({ appId: 'chat', alertId: 'a-race-1' })
+    mockRev = 3
+    mockLease = { siteId: 'xm', userId: 10001, sessionRevision: 3 }
+    releaseRead()
+    const ackRace = await ackPromise
+    expect(!ackRace.ok && ackRace.error.code).toBe('ACCOUNT_SWITCHED')
+    expect(customEvents).toHaveLength(0)
+
+    // 3. A 提交计划与传话 -> 切号到 B 后 B 复用 A 的 runId 提交被拒、B 查不到 A 消息、A 迟到回信不得改变 B 或发给 B
+    const pARes = await backend.orchestration.listProjects()
+    expect(pARes.ok).toBe(true)
+    if (!pARes.ok) return
+    const gitProjA = pARes.data.find((p) => p.kind === 'git')!
+    const coordA = gitProjA.sessions[0]!.dispatchTargetHandle
+
+    const planA = await backend.orchestration.submitTaskPlan({
+      projectId: gitProjA.projectId,
+      coordinatorSessionHandle: coordA,
+      items: [
+        {
+          taskId: 'a1',
+          title: 'A 账号任务',
+          ownerRole: 'worker',
+          providerId: 'claude',
+          goal: '调研结构',
+          requirements: '仅属 A',
+          writeScope: { mode: 'readonly', targetFiles: [], onlyListedFiles: false },
+        },
+      ],
+    })
+    expect(planA.ok).toBe(true)
+    if (!planA.ok) return
+
+    const msgA = await backend.orchestration.sendMessageToSession({
+      projectId: gitProjA.projectId,
+      recipientHandle: gitProjA.sessions[1]!.dispatchTargetHandle,
+      text: 'A 的消息正文',
+    })
+    expect(msgA.ok).toBe(true)
+    if (!msgA.ok) return
+
+    backend.switchAccount({ siteId: 'xm', userId: 20002, sessionRevision: 3 })
+    orcEvents.length = 0
+    const pBRes = await backend.orchestration.listProjects()
+    expect(pBRes.ok).toBe(true)
+    if (!pBRes.ok) return
+    const gitProjB = pBRes.data.find((p) => p.kind === 'git')!
+    const coordB = gitProjB.sessions[0]!.dispatchTargetHandle
+
+    const reuseRunIdByB = await backend.orchestration.submitTaskPlan({
+      projectId: gitProjB.projectId,
+      runId: planA.data.runId,
+      coordinatorSessionHandle: coordB,
+      items: [
+        {
+          taskId: 'b1',
+          title: 'B 企图复用 runId',
+          ownerRole: 'worker',
+          providerId: 'claude',
+          goal: '应被拒绝',
+          requirements: '不可覆盖 A',
+          writeScope: { mode: 'readonly', targetFiles: [], onlyListedFiles: false },
+        },
+      ],
+    })
+    expect(!reuseRunIdByB.ok && reuseRunIdByB.error.code).toBe('RUN_NOT_FOUND')
+    expect(orcEvents).toHaveLength(0)
+
+    const crossMsgRead = await backend.orchestration.getMessageStatus({
+      messageId: msgA.data.messageId,
+      recipientHandle: msgA.data.recipientHandle,
+    })
+    expect(!crossMsgRead.ok && crossMsgRead.error.code).toBe('MESSAGE_NOT_FOUND')
+
+    const lateReply = backend.mockOrchestration.updateMessageDeliveryState(
+      msgA.data.messageId,
+      msgA.data.recipientHandle,
+      {
+        state: 'replied',
+        holdReason: null,
+        deliveredWholeConfirmed: true,
+        replyText: 'A 的迟到回信',
+      },
+    )
+    expect(lateReply).toBeNull()
+    expect(orcEvents).toHaveLength(0)
+  })
+
+  it('R1-2: invalidates receipts on stop, round bump, awaiting-review stop, and unconfirmed stop / reopen races', async () => {
+    const backend = createMockUiBackend({ scenario: 'ready', siteId: 'xm' })
+    const projRes = await backend.orchestration.listProjects()
+    if (!projRes.ok) return
+    const gitProj = projRes.data.find((p) => p.kind === 'git')!
+    const coordHandle = gitProj.sessions[0]!.dispatchTargetHandle
+    const coordId = gitProj.sessions[0]!.sessionId
+
+    // 1. 提交计划 -> stopRunOrWorker 已 stopped -> 原 planId + receiptId 不得再启动运行
+    const planStop = await backend.orchestration.submitTaskPlan({
+      projectId: gitProj.projectId,
+      coordinatorSessionHandle: coordHandle,
+      items: [
+        {
+          taskId: 't-stop',
+          title: '待停止计划',
+          ownerRole: 'worker',
+          providerId: 'claude',
+          goal: '改写文件',
+          requirements: '停止后禁止开工',
+          writeScope: { mode: 'targeted', targetFiles: ['src/stop.ts'], onlyListedFiles: false },
+        },
+      ],
+    })
+    expect(planStop.ok).toBe(true)
+    if (!planStop.ok) return
+    const stoppedBeforeConfirm = await backend.orchestration.stopRunOrWorker({
+      runId: planStop.data.runId,
+      includeActiveWorkers: true,
+    })
+    expect(stoppedBeforeConfirm.ok && stoppedBeforeConfirm.data.run.status).toBe('stopped')
+
+    const replayConfirm = await backend.orchestration.confirmTaskPlan({
+      runId: planStop.data.runId,
+      planId: planStop.data.planId,
+      receiptId: planStop.data.pendingReceipt.receiptId,
+      confirmed: true,
+    })
+    expect(!replayConfirm.ok && (replayConfirm.error.code === 'RECEIPT_INVALID_OR_EXPIRED' || replayConfirm.error.code === 'RUN_NOT_FOUND')).toBe(true)
+    const afterReplay = await backend.orchestration.getRunDetail({ runId: planStop.data.runId })
+    expect(afterReplay.ok && afterReplay.data.workers).toHaveLength(0)
+
+    // 2. 退回换轮后旧回执失效；awaiting-coordinator-review 被 includeActiveWorkers 停清后作废；等重开撞锁降为排队
+    const p2 = await backend.orchestration.submitTaskPlan({
+      projectId: gitProj.projectId,
+      coordinatorSessionHandle: coordHandle,
+      items: [
+        {
+          taskId: 'w1',
+          title: '多轮验收任务',
+          ownerRole: 'worker',
+          providerId: 'claude',
+          goal: '写 x.ts',
+          requirements: '严格验收',
+          writeScope: { mode: 'targeted', targetFiles: ['src/x.ts'], onlyListedFiles: false },
+        },
+        {
+          taskId: 'w2',
+          title: '下游依赖 w1',
+          ownerRole: 'worker',
+          providerId: 'codex',
+          goal: '读 x.ts',
+          requirements: '等 w1 完成后',
+          writeScope: { mode: 'targeted', targetFiles: ['src/x.ts'], onlyListedFiles: false },
+          dependsOnTaskIds: ['w1'],
+        },
+        {
+          taskId: 'w3',
+          title: '等候验收后整体停止任务',
+          ownerRole: 'worker',
+          providerId: 'codex',
+          goal: '写 y.ts',
+          requirements: '停清验证',
+          writeScope: { mode: 'targeted', targetFiles: ['src/y.ts'], onlyListedFiles: false },
+        },
+      ],
+    })
+    if (!p2.ok) return
+    const r2 = await backend.orchestration.confirmTaskPlan({
+      runId: p2.data.runId,
+      planId: p2.data.planId,
+      receiptId: p2.data.pendingReceipt.receiptId,
+      confirmed: true,
+    })
+    if (!r2.ok) return
+    const runId = r2.data.runId
+    const w1DispatchId = r2.data.workers.find((w) => w.taskId === 'w1')!.dispatchId
+
+    const staleQReceipt = backend.mockOrchestration.simulateWorkerAskQuestion(runId, 'w1', '第 1 轮普通问题', null)!
+    const staleOtherReport = backend.mockOrchestration.simulateWorkerSubmitResult(runId, 'w1', '第 1 轮初版交回', {
+      reportId: 'r1-dup-a',
+    })!
+    const r1Report = backend.mockOrchestration.simulateWorkerSubmitResult(runId, 'w1', '第 1 轮正式交回', {
+      reportId: 'r1-dup-b',
+    })!
+    const rework1 = await backend.orchestration.handleSubtaskDecision({
+      receiptId: r1Report.receiptId,
+      runId,
+      taskId: 'w1',
+      dispatchId: r1Report.dispatchId,
+      round: 1,
+      coordinatorSessionId: coordId,
+      action: 'rework',
+      decisionSource: 'coordinator-tool',
+      reason: '第 1 轮需要修改',
+    })
+    expect(rework1.ok).toBe(true)
+
+    const replayStaleOtherApprove = await backend.orchestration.handleSubtaskDecision({
+      receiptId: staleOtherReport.receiptId,
+      runId,
+      taskId: 'w1',
+      dispatchId: w1DispatchId,
+      round: 1,
+      coordinatorSessionId: coordId,
+      action: 'approve',
+      decisionSource: 'coordinator-tool',
+    })
+    expect(!replayStaleOtherApprove.ok && replayStaleOtherApprove.error.code).toBe('RECEIPT_INVALID_OR_EXPIRED')
+
+    const replayOldQ = await backend.orchestration.handleSubtaskDecision({
+      receiptId: staleQReceipt.receiptId,
+      runId,
+      taskId: 'w1',
+      dispatchId: w1DispatchId,
+      round: 1,
+      coordinatorSessionId: coordId,
+      questionId: staleQReceipt.questionId,
+      action: 'reply-question',
+      decisionSource: 'coordinator-tool',
+      replyText: '过时答复',
+    })
+    expect(!replayOldQ.ok && replayOldQ.error.code).toBe('RECEIPT_INVALID_OR_EXPIRED')
+
+    const replayOldApprove = await backend.orchestration.handleSubtaskDecision({
+      receiptId: r1Report.receiptId,
+      runId,
+      taskId: 'w1',
+      dispatchId: w1DispatchId,
+      round: 1,
+      coordinatorSessionId: coordId,
+      action: 'approve',
+      decisionSource: 'coordinator-tool',
+    })
+    expect(!replayOldApprove.ok && replayOldApprove.error.code).toBe('RECEIPT_INVALID_OR_EXPIRED')
+
+    // awaiting-coordinator-review 与 stopping-unconfirmed 的停清 + 重开锁检查
+    const w3Report = backend.mockOrchestration.simulateWorkerSubmitResult(runId, 'w3', 'w3 提交等待验收')!
+    const w1R2Report = backend.mockOrchestration.simulateWorkerSubmitResult(runId, 'w1', 'w1 第二轮待验收')!
+    backend.mockOrchestration.simulatePendingFreshReopen(runId, 'w1', 'started-fresh')
+    // w1 正等重开时，之前 w1 第 2 轮待验收回执已失效
+    const approveWhileReopen = await backend.orchestration.handleSubtaskDecision({
+      receiptId: w1R2Report.receiptId,
+      runId,
+      taskId: 'w1',
+      dispatchId: w1R2Report.dispatchId,
+      round: w1R2Report.round,
+      coordinatorSessionId: coordId,
+      action: 'approve',
+      decisionSource: 'coordinator-tool',
+    })
+    expect(!approveWhileReopen.ok && approveWhileReopen.error.code).toBe('RECEIPT_INVALID_OR_EXPIRED')
+
+    // 停 w1 单项前确认整个 run 停止 -> w3 处于 awaiting-coordinator-review 也必须停下并释放写锁且回执作废
+    backend.mockOrchestration.simulateWorkerStoppingUnconfirmed(runId, 'w3')
+    const stopWhileW3Unconfirmed = await backend.orchestration.stopRunOrWorker({ runId, includeActiveWorkers: true })
+    expect(stopWhileW3Unconfirmed.ok && stopWhileW3Unconfirmed.data.allWorkersConfirmedStopped).toBe(false)
+    const w3ApproveAfterUnconfirmed = await backend.orchestration.handleSubtaskDecision({
+      receiptId: w3Report.receiptId,
+      runId,
+      taskId: 'w3',
+      dispatchId: w3Report.dispatchId,
+      round: w3Report.round,
+      coordinatorSessionId: coordId,
+      action: 'approve',
+      decisionSource: 'coordinator-tool',
+    })
+    expect(!w3ApproveAfterUnconfirmed.ok && w3ApproveAfterUnconfirmed.error.code).toBe('RECEIPT_INVALID_OR_EXPIRED')
+
+    // w1 已停下后再调 confirmFreshReopen 应被拒
+    const w1State = stopWhileW3Unconfirmed.ok ? stopWhileW3Unconfirmed.data.run.workers.find((w) => w.taskId === 'w1') : undefined
+    expect(w1State?.status).toBe('stopped-by-customer')
+    const staleReopen = await backend.orchestration.confirmFreshReopen({
+      runId,
+      taskId: 'w1',
+      dispatchId: w1DispatchId,
+      confirmed: true,
+    })
+    expect(!staleReopen.ok).toBe(true)
+  })
+
+  it('R1-3: enforces customer-only grant-permission (blocks reply-question bypass) and revokes receipts after scope violation or rework limit', async () => {
+    const backend = createMockUiBackend({ scenario: 'ready', siteId: 'xm' })
+    const projRes = await backend.orchestration.listProjects()
+    if (!projRes.ok) return
+    const gitProj = projRes.data.find((p) => p.kind === 'git')!
+    const coordHandle = gitProj.sessions[0]!.dispatchTargetHandle
+    const coordId = gitProj.sessions[0]!.sessionId
+
+    const plan = await backend.orchestration.submitTaskPlan({
+      projectId: gitProj.projectId,
+      coordinatorSessionHandle: coordHandle,
+      items: [
+        {
+          taskId: 'perm-1',
+          title: '权限审批测试任务',
+          ownerRole: 'worker',
+          providerId: 'claude',
+          goal: '改 a.ts',
+          requirements: '权限须客户点头',
+          writeScope: { mode: 'targeted', targetFiles: ['src/a.ts'], onlyListedFiles: false },
+        },
+        {
+          taskId: 'strict-1',
+          title: '严格锁越界任务',
+          ownerRole: 'worker',
+          providerId: 'codex',
+          goal: '只改 s.ts',
+          requirements: '不准碰别的',
+          writeScope: { mode: 'targeted', targetFiles: ['src/s.ts'], onlyListedFiles: true },
+        },
+        {
+          taskId: 'rw-limit-1',
+          title: '退回上限作废验收回执任务',
+          ownerRole: 'worker',
+          providerId: 'claude',
+          goal: '写 r.ts',
+          requirements: '最多退两次',
+          writeScope: { mode: 'targeted', targetFiles: ['src/r.ts'], onlyListedFiles: false },
+        },
+      ],
+    })
+    if (!plan.ok) return
+    const run = await backend.orchestration.confirmTaskPlan({
+      runId: plan.data.runId,
+      planId: plan.data.planId,
+      receiptId: plan.data.pendingReceipt.receiptId,
+      confirmed: true,
+    })
+    if (!run.ok) return
+    const runId = run.data.runId
+
+    // 1. permission-approval 停止：只发 grant-permission，reply-question 严禁绕过；客户点 grant-permission 恢复运行
+    const permReceipt = backend.mockOrchestration.simulateWorkerAskQuestion(
+      runId,
+      'perm-1',
+      '请求客户批准修改关键脚本权限',
+      'permission-approval',
+    )!
+    expect(permReceipt.expectedActions).toEqual(['grant-permission'])
+
+    const bypassByReply = await backend.orchestration.handleSubtaskDecision({
+      receiptId: permReceipt.receiptId,
+      runId,
+      taskId: 'perm-1',
+      dispatchId: permReceipt.dispatchId,
+      round: permReceipt.round,
+      coordinatorSessionId: coordId,
+      questionId: permReceipt.questionId,
+      action: 'reply-question',
+      decisionSource: 'coordinator-tool',
+      replyText: '主会话尝试用普通答复跳过审批',
+    })
+    expect(!bypassByReply.ok && (bypassByReply.error.code === 'COORDINATOR_APPROVAL_FORBIDDEN' || bypassByReply.error.code === 'RECEIPT_INVALID_OR_EXPIRED')).toBe(true)
+
+    const coordGrant = await backend.orchestration.handleSubtaskDecision({
+      receiptId: permReceipt.receiptId,
+      runId,
+      taskId: 'perm-1',
+      dispatchId: permReceipt.dispatchId,
+      round: permReceipt.round,
+      coordinatorSessionId: coordId,
+      questionId: permReceipt.questionId,
+      action: 'grant-permission',
+      decisionSource: 'coordinator-tool',
+    })
+    expect(!coordGrant.ok && coordGrant.error.code).toBe('COORDINATOR_APPROVAL_FORBIDDEN')
+
+    const customerGrant = await backend.orchestration.handleSubtaskDecision({
+      receiptId: permReceipt.receiptId,
+      runId,
+      taskId: 'perm-1',
+      dispatchId: permReceipt.dispatchId,
+      round: permReceipt.round,
+      coordinatorSessionId: coordId,
+      questionId: permReceipt.questionId,
+      action: 'grant-permission',
+      decisionSource: 'customer-card',
+    })
+    expect(customerGrant.ok).toBe(true)
+    if (customerGrant.ok) {
+      const resumed = customerGrant.data.run.workers.find((w) => w.taskId === 'perm-1')
+      expect(resumed?.status).toBe('running')
+      expect(resumed?.pendingQuestion).toBeNull()
+    }
+
+    // 2. 严格越界后原验收回执立即失效
+    const strictApproveRcpt = backend.mockOrchestration.simulateWorkerSubmitResult(runId, 'strict-1', '严格任务提交')!
+    backend.mockOrchestration.simulateFileChange(runId, {
+      taskId: 'strict-1',
+      relativeFile: 'src/unlisted-other.ts',
+      attribution: 'task-record',
+    })
+    const staleApproveStrict = await backend.orchestration.handleSubtaskDecision({
+      receiptId: strictApproveRcpt.receiptId,
+      runId,
+      taskId: 'strict-1',
+      dispatchId: strictApproveRcpt.dispatchId,
+      round: strictApproveRcpt.round,
+      coordinatorSessionId: coordId,
+      action: 'approve',
+      decisionSource: 'coordinator-tool',
+    })
+    expect(!staleApproveStrict.ok && staleApproveStrict.error.code).toBe('RECEIPT_INVALID_OR_EXPIRED')
+
+    // 3. 退回达 2 次上限触发 REWORK_LIMIT_REACHED 后，同张回执也不能再改调 approve 放行
+    for (let i = 1; i <= 2; i += 1) {
+      const rep = backend.mockOrchestration.simulateWorkerSubmitResult(runId, 'rw-limit-1', `提交 ${i}`)!
+      await backend.orchestration.handleSubtaskDecision({
+        receiptId: rep.receiptId,
+        runId,
+        taskId: 'rw-limit-1',
+        dispatchId: rep.dispatchId,
+        round: rep.round,
+        coordinatorSessionId: coordId,
+        action: 'rework',
+        decisionSource: 'coordinator-tool',
+        reason: `退回 ${i}`,
+      })
+    }
+    const r3 = backend.mockOrchestration.simulateWorkerSubmitResult(runId, 'rw-limit-1', '第 3 次提交')!
+    const rwLimit = await backend.orchestration.handleSubtaskDecision({
+      receiptId: r3.receiptId,
+      runId,
+      taskId: 'rw-limit-1',
+      dispatchId: r3.dispatchId,
+      round: r3.round,
+      coordinatorSessionId: coordId,
+      action: 'rework',
+      decisionSource: 'coordinator-tool',
+      reason: '第 3 次退回',
+    })
+    expect(!rwLimit.ok && rwLimit.error.code).toBe('REWORK_LIMIT_REACHED')
+    const approveAfterLimit = await backend.orchestration.handleSubtaskDecision({
+      receiptId: r3.receiptId,
+      runId,
+      taskId: 'rw-limit-1',
+      dispatchId: r3.dispatchId,
+      round: r3.round,
+      coordinatorSessionId: coordId,
+      action: 'approve',
+      decisionSource: 'coordinator-tool',
+    })
+    expect(!approveAfterLimit.ok && approveAfterLimit.error.code).toBe('RECEIPT_INVALID_OR_EXPIRED')
+  })
+
+  it('R1-4: re-verifies dsh ask permission, post-plan uninstall/cross-project handles, preflight on dequeue, duplicate IDs, dangling deps, and empty adjusted plans', async () => {
+    const backend = createMockUiBackend({ scenario: 'ready', siteId: 'xm' })
+    const projRes = await backend.orchestration.listProjects()
+    if (!projRes.ok) return
+    const gitProj = projRes.data.find((p) => p.kind === 'git')!
+    const folderProj = projRes.data.find((p) => p.kind === 'folder')!
+    const coordHandle = gitProj.sessions[0]!.dispatchTargetHandle
+    const coordId = gitProj.sessions[0]!.sessionId
+
+    // 1. 拒绝重复 taskId、悬空依赖、跨项目会话
+    const dupPlan = await backend.orchestration.submitTaskPlan({
+      projectId: gitProj.projectId,
+      coordinatorSessionHandle: coordHandle,
+      items: [
+        {
+          taskId: 'dup-1',
+          title: '任务 A',
+          ownerRole: 'worker',
+          providerId: 'claude',
+          goal: '改 a.ts',
+          requirements: '仅改 a',
+          writeScope: { mode: 'targeted', targetFiles: ['src/a.ts'], onlyListedFiles: false },
+        },
+        {
+          taskId: 'dup-1',
+          title: '重复任务 B',
+          ownerRole: 'worker',
+          providerId: 'codex',
+          goal: '改 b.ts',
+          requirements: '编号冲突',
+          writeScope: { mode: 'targeted', targetFiles: ['src/b.ts'], onlyListedFiles: false },
+        },
+      ],
+    })
+    expect(!dupPlan.ok && dupPlan.error.code).toBe('INVALID_INPUT')
+
+    const danglingPlan = await backend.orchestration.submitTaskPlan({
+      projectId: gitProj.projectId,
+      coordinatorSessionHandle: coordHandle,
+      items: [
+        {
+          taskId: 't-dangling',
+          title: '悬空依赖',
+          ownerRole: 'worker',
+          providerId: 'claude',
+          goal: '检查依赖',
+          requirements: '依赖缺失应拒',
+          writeScope: { mode: 'readonly', targetFiles: [], onlyListedFiles: false },
+          dependsOnTaskIds: ['missing-task'],
+        },
+      ],
+    })
+    expect(!danglingPlan.ok && danglingPlan.error.code).toBe('INVALID_INPUT')
+
+    const crossProjSessionPlan = await backend.orchestration.submitTaskPlan({
+      projectId: gitProj.projectId,
+      coordinatorSessionHandle: coordHandle,
+      items: [
+        {
+          taskId: 't-cross',
+          title: '跨项目点名会话',
+          ownerRole: 'worker',
+          providerId: 'codex',
+          goal: '读目录',
+          requirements: '禁止跨项目',
+          writeScope: { mode: 'readonly', targetFiles: [], onlyListedFiles: false },
+          targetSessionHandle: folderProj.sessions[0]!.dispatchTargetHandle,
+        },
+      ],
+    })
+    expect(!crossProjSessionPlan.ok && crossProjSessionPlan.error.code).toBe('OUTSIDE_PROJECT_SCOPE')
+
+    // 2. dsh 询问模式未核实：confirmTaskPlan 必须拦截 PERMISSION_CEILING_UNVERIFIED
+    const dshPlan = await backend.orchestration.submitTaskPlan({
+      projectId: gitProj.projectId,
+      coordinatorSessionHandle: coordHandle,
+      items: [
+        {
+          taskId: 'dsh-w',
+          title: 'dsh 写任务',
+          ownerRole: 'worker',
+          providerId: 'dsh',
+          goal: '写 docs/d.md',
+          requirements: '先实证询问',
+          writeScope: { mode: 'targeted', targetFiles: ['docs/d.md'], onlyListedFiles: false },
+        },
+      ],
+    })
+    expect(dshPlan.ok).toBe(true)
+    if (!dshPlan.ok) return
+    const dshBlocked = await backend.orchestration.confirmTaskPlan({
+      runId: dshPlan.data.runId,
+      planId: dshPlan.data.planId,
+      receiptId: dshPlan.data.pendingReceipt.receiptId,
+      confirmed: true,
+    })
+    expect(!dshBlocked.ok && dshBlocked.error.code).toBe('PERMISSION_CEILING_UNVERIFIED')
+
+    // 删空清单拒绝，删前任保留后任依赖拒绝，补齐实证后成功
+    const emptyAdjust = await backend.orchestration.confirmTaskPlan({
+      runId: dshPlan.data.runId,
+      planId: dshPlan.data.planId,
+      receiptId: dshPlan.data.pendingReceipt.receiptId,
+      confirmed: true,
+      adjustments: [{ taskId: 'dsh-w', removeTask: true }],
+    })
+    expect(!emptyAdjust.ok && emptyAdjust.error.code).toBe('PLAN_MISSING_REQUIRED_FIELDS')
+
+    backend.mockOrchestration.setProviderAskVerified('dsh', true)
+    const dshPass = await backend.orchestration.confirmTaskPlan({
+      runId: dshPlan.data.runId,
+      planId: dshPlan.data.planId,
+      receiptId: dshPlan.data.pendingReceipt.receiptId,
+      confirmed: true,
+    })
+    expect(dshPass.ok && dshPass.data.workers[0]?.status).toBe('running')
+
+    // 3. 出清单后把 Codex 改成未安装（不传 adjustments），确认时必须拦截 TOOL_NOT_INSTALLED
+    const uninstallAfterPlan = await backend.orchestration.submitTaskPlan({
+      projectId: gitProj.projectId,
+      coordinatorSessionHandle: coordHandle,
+      items: [
+        {
+          taskId: 'c1',
+          title: '先置后卸载检测',
+          ownerRole: 'worker',
+          providerId: 'codex',
+          goal: '改写 c.ts',
+          requirements: '重查安装状态',
+          writeScope: { mode: 'targeted', targetFiles: ['src/c.ts'], onlyListedFiles: false },
+        },
+      ],
+    })
+    if (!uninstallAfterPlan.ok) return
+    backend.mockOrchestration.setProviderInstallStatus('codex', 'not-installed')
+    const blockedAfterUninstall = await backend.orchestration.confirmTaskPlan({
+      runId: uninstallAfterPlan.data.runId,
+      planId: uninstallAfterPlan.data.planId,
+      receiptId: uninstallAfterPlan.data.pendingReceipt.receiptId,
+      confirmed: true,
+    })
+    expect(!blockedAfterUninstall.ok && blockedAfterUninstall.error.code).toBe('TOOL_NOT_INSTALLED')
+    backend.mockOrchestration.setProviderInstallStatus('codex', 'installed')
+
+    // 4. 上游完成后模拟预检已变 -> 排队下游 B 不得出队启动
+    const queuePlan = await backend.orchestration.submitTaskPlan({
+      projectId: gitProj.projectId,
+      coordinatorSessionHandle: coordHandle,
+      items: [
+        {
+          taskId: 'qA',
+          title: '前置 A',
+          ownerRole: 'worker',
+          providerId: 'claude',
+          goal: '写 qa.ts',
+          requirements: '完成 A',
+          writeScope: { mode: 'targeted', targetFiles: ['src/qa.ts'], onlyListedFiles: false },
+        },
+        {
+          taskId: 'qB',
+          title: '排队后置 B',
+          ownerRole: 'worker',
+          providerId: 'codex',
+          goal: '读 qa.ts 写 qb.ts',
+          requirements: '预检变时禁启动',
+          writeScope: { mode: 'targeted', targetFiles: ['src/qb.ts'], onlyListedFiles: false },
+          dependsOnTaskIds: ['qA'],
+        },
+      ],
+    })
+    if (!queuePlan.ok) return
+    const queueRun = await backend.orchestration.confirmTaskPlan({
+      runId: queuePlan.data.runId,
+      planId: queuePlan.data.planId,
+      receiptId: queuePlan.data.pendingReceipt.receiptId,
+      confirmed: true,
+    })
+    if (!queueRun.ok) return
+    backend.mockOrchestration.setPreflightContextChanged(queueRun.data.runId, true)
+    const qAReport = backend.mockOrchestration.simulateWorkerSubmitResult(queueRun.data.runId, 'qA', 'A 已完成')!
+    const approveA = await backend.orchestration.handleSubtaskDecision({
+      receiptId: qAReport.receiptId,
+      runId: queueRun.data.runId,
+      taskId: 'qA',
+      dispatchId: qAReport.dispatchId,
+      round: qAReport.round,
+      coordinatorSessionId: coordId,
+      action: 'approve',
+      decisionSource: 'coordinator-tool',
+    })
+    expect(approveA.ok).toBe(true)
+    if (approveA.ok) {
+      expect(approveA.data.startedNextTaskIds).toEqual([])
+      expect(approveA.data.run.workers.find((w) => w.taskId === 'qB')?.status).toBe('queued')
+    }
+  })
+
+  it('R1-5: paginates 21+ conversations, surfaces pre-worker plan-confirm/coordinator-self/stopping-unconfirmed/question vs permission, preserves re-entrant reset ordering, and deep-clones snapshots', async () => {
+    const backend = createMockUiBackend({ scenario: 'ready', siteId: 'xm' })
+
+    // 1. 创建满 21 条以上对话，仅让第 21+ 条处于运行中 -> 总览与 chat 切回快照必须看到
+    for (let i = 0; i < 19; i += 1) {
+      await backend.chat.createConversation({ providerId: 'claude', title: `常规空闲对话 ${i + 1}` })
+    }
+    const conv21 = await backend.chat.createConversation({ providerId: 'claude', title: '第 21 条后台运行中对话' })
+    expect(conv21.ok).toBe(true)
+    if (!conv21.ok) return
+    await backend.chat.sendMessage({ conversationId: conv21.data.conversationId, text: '请保持后台跑着' })
+
+    const chatSnap = await backend.appCenter.getAppResumeSnapshot({ appId: 'chat' })
+    expect(chatSnap.ok).toBe(true)
+    if (chatSnap.ok) {
+      expect(chatSnap.data.activeTasks.some((t) => t.resourceRef === conv21.data.conversationId)).toBe(true)
+    }
+    const ov21 = await backend.appCenter.getOverviewSnapshot()
+    expect(ov21.ok && ov21.data.totalActiveTaskCount).toBeGreaterThanOrEqual(1)
+
+    // 2. orchestration 仅有 awaiting-plan-confirm（workers=[]）时总览也能见到待确认
+    const projRes = await backend.orchestration.listProjects()
+    if (!projRes.ok) return
+    const gitProj = projRes.data.find((p) => p.kind === 'git')!
+    const coordHandle = gitProj.sessions[0]!.dispatchTargetHandle
+    const pendingPlan = await backend.orchestration.submitTaskPlan({
+      projectId: gitProj.projectId,
+      coordinatorSessionHandle: coordHandle,
+      items: [
+        {
+          taskId: 'unconfirmed-1',
+          title: '未确认计划项',
+          ownerRole: 'coordinator-self',
+          providerId: 'claude',
+          goal: '待客户确认',
+          requirements: '总览必显',
+          writeScope: { mode: 'targeted', targetFiles: ['src/p.ts'], onlyListedFiles: false },
+        },
+        {
+          taskId: 'q-worker',
+          title: '提问分支子任务',
+          ownerRole: 'worker',
+          providerId: 'codex',
+          goal: '区分提问和权限',
+          requirements: '类型准确',
+          writeScope: { mode: 'readonly', targetFiles: [], onlyListedFiles: false },
+        },
+      ],
+    })
+    if (!pendingPlan.ok) return
+    const wbBeforeConfirm = await backend.appCenter.getAppResumeSnapshot({ appId: 'workbench' })
+    expect(wbBeforeConfirm.ok && wbBeforeConfirm.data.pendingApprovals.some((a) => a.kind === 'plan-confirm')).toBe(true)
+    const ovPending = await backend.appCenter.getOverviewSnapshot()
+    expect(ovPending.ok && ovPending.data.totalPendingApprovalCount).toBeGreaterThanOrEqual(1)
+
+    // 确认后覆盖 coordinatorSelfNeedsCustomerPrompt、stopping-unconfirmed、普通 question vs 权限 permission
+    await backend.orchestration.confirmTaskPlan({
+      runId: pendingPlan.data.runId,
+      planId: pendingPlan.data.planId,
+      receiptId: pendingPlan.data.pendingReceipt.receiptId,
+      confirmed: true,
+    })
+    backend.mockOrchestration.triggerCoordinatorSelfEndOfTurn(pendingPlan.data.runId, 'unconfirmed-1')
+    backend.mockOrchestration.triggerCoordinatorSelfEndOfTurn(pendingPlan.data.runId, 'unconfirmed-1')
+    backend.mockOrchestration.simulateWorkerAskQuestion(pendingPlan.data.runId, 'q-worker', '普通提问文本', null)
+    const wbWithSelfPrompt = await backend.appCenter.getAppResumeSnapshot({ appId: 'workbench' })
+    expect(wbWithSelfPrompt.ok).toBe(true)
+    if (wbWithSelfPrompt.ok) {
+      expect(wbWithSelfPrompt.data.pendingApprovals.some((a) => a.approvalId.startsWith('orc-coord-self-'))).toBe(true)
+      expect(wbWithSelfPrompt.data.pendingApprovals.some((a) => a.kind === 'question')).toBe(true)
+    }
+
+    backend.mockOrchestration.simulateWorkerStoppingUnconfirmed(pendingPlan.data.runId, 'q-worker')
+    const wbUnconfirmed = await backend.appCenter.getAppResumeSnapshot({ appId: 'workbench' })
+    expect(
+      wbUnconfirmed.ok && wbUnconfirmed.data.activeTasks.some((t) => t.currentStepLabel.includes('停清待确认')),
+    ).toBe(true)
+
+    // 3. 对外快照与提醒深拷贝隔离：修改返回对象不能篡改内部态
+    const pushed = backend.mockAppCenter.pushBackgroundAlert({
+      alertId: 'clone-alert-1',
+      appId: 'mail',
+      severity: 'info',
+      customerMessage: '原始提醒文本',
+      createdAt: '2026-12-24T10:10:00.000Z',
+    })
+    ;(pushed as { customerMessage: string }).customerMessage = '外部篡改文本'
+    const mailSnap1 = await backend.appCenter.getAppResumeSnapshot({ appId: 'mail' })
+    expect(mailSnap1.ok && mailSnap1.data.recentAlerts[0]?.customerMessage).toBe('原始提醒文本')
+    if (mailSnap1.ok && mailSnap1.data.recentAlerts[0]) {
+      ;(mailSnap1.data.recentAlerts[0] as { customerMessage: string }).customerMessage = '二次篡改'
+      const mailSnap2 = await backend.appCenter.getAppResumeSnapshot({ appId: 'mail' })
+      expect(mailSnap2.ok && mailSnap2.data.recentAlerts[0]?.customerMessage).toBe('原始提醒文本')
+    }
+
+    await backend.flushTurns()
+
+    // 4. 切号重入：S1 触发 switchAccount(rev+1) 时，后注册的 S2 不得先收版本 3 再收版本 2；chat 触发 setScenario 不丢 clearRendererDrafts
+    const s2Revs: number[] = []
+    let reentrantOnce = false
+    backend.appCenter.subscribe((ev) => {
+      if (ev.type === 'account-scope-reset' && ev.sessionRevision === 2 && !reentrantOnce) {
+        reentrantOnce = true
+        backend.switchAccount({ siteId: 'api', userId: 30003, sessionRevision: 3 })
+      }
+    })
+    backend.appCenter.subscribe((ev) => {
+      if (ev.type === 'account-scope-reset') {
+        s2Revs.push(ev.sessionRevision)
+      }
+    })
+    backend.switchAccount({ siteId: 'api', userId: 20002, sessionRevision: 2 })
+    expect(s2Revs).toEqual([3])
+
+    let clearedOnScenarioRace = false
+    let racedScenarioOnce = false
+    backend.chat.subscribe((ev) => {
+      if (ev.type === 'account-scope-reset' && ev.sessionRevision === 4 && !racedScenarioOnce) {
+        racedScenarioOnce = true
+        backend.setScenario('zero-balance')
+      }
+    })
+    backend.appCenter.subscribe((ev) => {
+      if (ev.type === 'account-scope-reset' && ev.sessionRevision === 4 && ev.clearRendererDrafts) {
+        clearedOnScenarioRace = true
+      }
+    })
+    backend.switchAccount({ siteId: 'xm', userId: 40004, sessionRevision: 4 })
+    expect(clearedOnScenarioRace).toBe(true)
+  })
+
+  it('R1-6: caps switchProviderContinue at source ceiling, detects spawned terminal channel, increments segmentIndex, filters uninstalled/cross-billing candidates on 402, and holds replied under holdReason', async () => {
+    const backend = createMockUiBackend({ scenario: 'zero-balance', siteId: 'xm' })
+    const projRes = await backend.orchestration.listProjects()
+    if (!projRes.ok) return
+    const gitProj = projRes.data.find((p) => p.kind === 'git')!
+    const coordHandle = gitProj.sessions[0]!.dispatchTargetHandle
+
+    // 1. 原会话权限上限为 ask：请求 full-access 切换 Codex 仍必须收紧到 ask
+    const cappedSwitch = await backend.orchestration.switchProviderContinue({
+      projectId: gitProj.projectId,
+      sourceSessionHandle: coordHandle,
+      fromProviderId: 'claude',
+      toProviderId: 'codex',
+      toBillingSourceKind: 'xingmang-account',
+      requestedPermissionMode: 'full-access',
+      confirmedByCustomer: true,
+    })
+    expect(cappedSwitch.ok).toBe(true)
+    if (cappedSwitch.ok) {
+      expect(cappedSwitch.data.permissionModeApplied).toBe('ask')
+      expect(cappedSwitch.data.permissionDowngraded).toBe(true)
+      expect(cappedSwitch.data.billingSegment.segmentIndex).toBe(2)
+    }
+
+    // 2. 新派活的 embedded-terminal 子任务切 AI 必须识别真实终端通道且连续切换递增段号 (2 -> 3)
+    const termPlan = await backend.orchestration.submitTaskPlan({
+      projectId: gitProj.projectId,
+      coordinatorSessionHandle: coordHandle,
+      items: [
+        {
+          taskId: 'term-new-1',
+          title: '新开终端子任务',
+          ownerRole: 'worker',
+          providerId: 'claude',
+          preferredChannel: 'embedded-terminal',
+          goal: '终端验证',
+          requirements: '保留终端真实通道',
+          writeScope: { mode: 'readonly', targetFiles: [], onlyListedFiles: false },
+        },
+      ],
+    })
+    if (!termPlan.ok) return
+    const termRun = await backend.orchestration.confirmTaskPlan({
+      runId: termPlan.data.runId,
+      planId: termPlan.data.planId,
+      receiptId: termPlan.data.pendingReceipt.receiptId,
+      confirmed: true,
+    })
+    if (!termRun.ok) return
+    const termWorker = termRun.data.workers[0]!
+    expect(termWorker.channel).toBe('embedded-terminal')
+
+    const sw1 = await backend.orchestration.switchProviderContinue({
+      projectId: gitProj.projectId,
+      sourceSessionHandle: termWorker.targetSessionHandle,
+      runId: termRun.data.runId,
+      taskId: termWorker.taskId,
+      fromProviderId: 'claude',
+      toProviderId: 'codex',
+      toBillingSourceKind: 'official-account',
+      requestedPermissionMode: 'full-access',
+      confirmedByCustomer: true,
+    })
+    expect(sw1.ok).toBe(true)
+    if (!sw1.ok) return
+    expect(sw1.data.channel).toBe('embedded-terminal')
+    expect(sw1.data.continuationMode).toBe('new-session-with-summary')
+    expect(sw1.data.permissionModeApplied).toBe('ask')
+    expect(sw1.data.permissionDowngraded).toBe(true)
+    expect(sw1.data.billingSegment.segmentIndex).toBe(2)
+
+    const sw2 = await backend.orchestration.switchProviderContinue({
+      projectId: gitProj.projectId,
+      sourceSessionHandle: sw1.data.targetSessionHandle,
+      runId: termRun.data.runId,
+      taskId: termWorker.taskId,
+      fromProviderId: 'codex',
+      toProviderId: 'claude',
+      toBillingSourceKind: 'official-account',
+      requestedPermissionMode: 'ask',
+      confirmedByCustomer: true,
+    })
+    expect(sw2.ok).toBe(true)
+    if (sw2.ok) {
+      expect(sw2.data.channel).toBe('embedded-terminal')
+      expect(sw2.data.billingSegment.segmentIndex).toBe(3)
+    }
+
+    // 3. 官方账号余额不足（即使星芒账户仍有余额）绝不能推荐扣星芒余额候选；Claude 未安装时不得出现在候选名单
+    backend.setScenario('ready')
+    const official402 = await backend.orchestration.classifyInterruption({
+      category: 'insufficient-balance',
+      detailSummary: '402 quota empty',
+      currentProviderId: 'codex',
+      currentBillingSourceKind: 'official-account',
+    })
+    expect(official402.ok).toBe(true)
+    if (official402.ok) {
+      expect(official402.data.switchCandidates.every((c) => !c.billingSource.deductsXingmangBalance)).toBe(true)
+    }
+
+    backend.mockOrchestration.setProviderInstallStatus('claude', 'not-installed')
+    const xm402NoClaude = await backend.orchestration.classifyInterruption({
+      category: 'insufficient-balance',
+      detailSummary: '402 balance',
+      currentProviderId: 'codex',
+      currentBillingSourceKind: 'xingmang-account',
+    })
+    expect(xm402NoClaude.ok).toBe(true)
+    if (xm402NoClaude.ok) {
+      expect(xm402NoClaude.data.switchCandidates.some((c) => c.providerId === 'claude')).toBe(false)
+      expect(xm402NoClaude.data.allowSwitchProvider).toBe(false)
+    }
+    backend.mockOrchestration.setProviderInstallStatus('claude', 'installed')
+
+    // 4. 传话仅短指针或 busy 未确认全文时即使试图写 replied 也必须留在 queued
+    const msg = await backend.orchestration.sendMessageToSession({
+      projectId: gitProj.projectId,
+      recipientHandle: gitProj.sessions[1]!.dispatchTargetHandle,
+      text: '完整任务上下文说明',
+    })
+    if (!msg.ok) return
+    const busyReply = backend.mockOrchestration.updateMessageDeliveryState(
+      msg.data.messageId,
+      msg.data.recipientHandle,
+      {
+        state: 'replied',
+        holdReason: 'busy',
+        deliveredWholeConfirmed: false,
+        replyText: '过早伪造回复',
+      },
+    )
+    expect(busyReply?.state).toBe('queued')
+    expect(busyReply?.replyText).toBeNull()
+
+    const ptrReply = backend.mockOrchestration.updateMessageDeliveryState(
+      msg.data.messageId,
+      msg.data.recipientHandle,
+      {
+        state: 'replied',
+        holdReason: 'pointer-only',
+        deliveredWholeConfirmed: false,
+        replyText: '短指针回复',
+      },
+    )
+    expect(ptrReply?.state).toBe('queued')
+    expect(ptrReply?.replyText).toBeNull()
+
+    const confirmedReply = backend.mockOrchestration.updateMessageDeliveryState(
+      msg.data.messageId,
+      msg.data.recipientHandle,
+      {
+        state: 'replied',
+        holdReason: null,
+        deliveredWholeConfirmed: true,
+        replyText: '已读全文并回复',
+      },
+    )
+    expect(confirmedReply?.state).toBe('replied')
+    expect(confirmedReply?.replyText).toBe('已读全文并回复')
   })
 })

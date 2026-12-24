@@ -13,6 +13,7 @@ import {
   type OrchestrationConfirmFreshReopenResult,
   type OrchestrationConfirmTaskPlanInput,
   type OrchestrationCustomerStopReason,
+  type OrchestrationDecisionAction,
   type OrchestrationDomainEvent,
   type OrchestrationDomainService,
   type OrchestrationErrorCode,
@@ -79,6 +80,7 @@ interface InternalPlanRecord {
 }
 
 interface InternalRunState {
+  readonly sessionRevision: number
   summary: OrchestrationRunSummary
   coordinatorSelfBusy: boolean
   coordinatorSelfReminderCount: number
@@ -90,7 +92,7 @@ interface InternalRunState {
   receipts: Map<string, OrchestrationHostReceipt>
   fileChanges: OrchestrationFileChangeRecord[]
   messages: OrchestrationMessageRecord[]
-  seenReportKeys: Set<string>
+  seenReportIds: Set<string>
 }
 
 interface InternalProjectState {
@@ -103,6 +105,18 @@ interface InternalProjectState {
   watcherHealth: 'healthy' | 'degraded' | 'unavailable'
   readonly ownerSlot: string
   sessions: OrchestrationTargetSession[]
+}
+
+interface InternalMessageEntry {
+  readonly ownerSlot: string
+  readonly sessionRevision: number
+  record: OrchestrationMessageRecord
+}
+
+interface ContinuedSessionMeta {
+  channel: OrchestrationSessionChannel
+  effectivePermissionCeiling: ChatPermissionMode
+  providerId: string
 }
 
 export interface MockOrchestrationController {
@@ -191,6 +205,21 @@ const PROVIDER_DISPLAY_NAMES: Readonly<Record<string, string>> = {
 const IGNORED_DIR_SET = new Set<string>(ORCHESTRATION_WATCHER_IGNORED_DIRS)
 const EXTERNAL_DESKTOP_PREFIXES = ['claude-desktop:', 'codex-desktop:', 'workbuddy:', 'antigravity-desktop:'] as const
 
+const TERMINAL_WORKER_STATUSES = new Set<OrchestrationWorkerNode['status']>([
+  'completed',
+  'stopped-by-customer',
+  'failed',
+])
+
+const CUSTOMER_ONLY_STOP_REASONS = new Set<OrchestrationCustomerStopReason>([
+  'plan-confirmation',
+  'permission-approval',
+  'provider-or-billing-switch',
+  'fresh-reopen-required',
+  'scope-violation-or-collision',
+  'rework-limit-reached',
+])
+
 function normalizeRelativeFile(raw: string): string {
   return raw.trim().replaceAll('\\', '/').replace(/^\.\//, '').replace(/\/+$/, '')
 }
@@ -209,6 +238,10 @@ function hitsIgnoredDirectory(relativeFile: string): boolean {
   return clean.split('/').some((seg) => IGNORED_DIR_SET.has(seg.toLowerCase()) || IGNORED_DIR_SET.has(seg))
 }
 
+function scopeTouchesIgnoredDir(scope: OrchestrationWriteScope): boolean {
+  return scope.mode !== 'readonly' && scope.targetFiles.some((f) => hitsIgnoredDirectory(f))
+}
+
 function scopesOverlap(a: OrchestrationWriteScope, b: OrchestrationWriteScope): boolean {
   if (a.mode === 'readonly' || b.mode === 'readonly') return false
   if (a.mode === 'project-wide' || b.mode === 'project-wide') return true
@@ -223,6 +256,10 @@ function scopesOverlap(a: OrchestrationWriteScope, b: OrchestrationWriteScope): 
     }
   }
   return false
+}
+
+function minStrictPermission(a: ChatPermissionMode, b: ChatPermissionMode): ChatPermissionMode {
+  return PERMISSION_STRICT_RANK[a] <= PERMISSION_STRICT_RANK[b] ? a : b
 }
 
 function clampPermissionCeiling(
@@ -243,11 +280,107 @@ function clampPermissionCeiling(
   }
 }
 
+function formatSourceChangedNotice(
+  candidateKind: OrchestrationBillingSourceKind,
+  currentKind: OrchestrationBillingSourceKind,
+): string | null {
+  if (candidateKind === currentKind) return null
+  switch (candidateKind) {
+    case 'xingmang-account':
+      return '将改走你的星芒账号（会扣除星芒余额）'
+    case 'official-account':
+      return '将改走你的官方账号（不扣星芒余额）'
+    case 'customer-own-deepseek':
+      return '将改走你的 DeepSeek 凭据（不扣星芒余额）'
+    case 'more-tools-own-account':
+      return '将改走更多工具自己的账号（不扣星芒余额）'
+  }
+}
+
+function cloneReceipt(r: OrchestrationHostReceipt): OrchestrationHostReceipt {
+  return {
+    ...r,
+    expectedActions: [...r.expectedActions],
+  }
+}
+
+function cloneWorker(w: OrchestrationWorkerNode): OrchestrationWorkerNode {
+  return {
+    ...w,
+    billingSource: { ...w.billingSource },
+    claudeModelFallback: w.claudeModelFallback ? { ...w.claudeModelFallback } : null,
+    pendingQuestion: w.pendingQuestion ? { ...w.pendingQuestion } : null,
+    pendingReopenConfirm: w.pendingReopenConfirm ? { ...w.pendingReopenConfirm } : null,
+    extraUnlistedFiles: [...w.extraUnlistedFiles],
+  }
+}
+
+function cloneFileChange(fc: OrchestrationFileChangeRecord): OrchestrationFileChangeRecord {
+  return { ...fc }
+}
+
+function cloneMessage(m: OrchestrationMessageRecord): OrchestrationMessageRecord {
+  return { ...m }
+}
+
+function cloneSession(s: OrchestrationTargetSession): OrchestrationTargetSession {
+  return {
+    ...s,
+    billingSource: { ...s.billingSource },
+    accountOwner: { ...s.accountOwner },
+  }
+}
+
+function clonePlanItem(item: OrchestrationTaskPlanItemAnalysis): OrchestrationTaskPlanItemAnalysis {
+  return {
+    ...item,
+    writeScope: {
+      ...item.writeScope,
+      targetFiles: [...item.writeScope.targetFiles],
+    },
+    dependsOnTaskIds: item.dependsOnTaskIds ? [...item.dependsOnTaskIds] : undefined,
+    installPrecheck: { ...item.installPrecheck },
+    billingSource: { ...item.billingSource },
+    forcedSerialReasons: [...item.forcedSerialReasons],
+  }
+}
+
+function cloneSummary(s: OrchestrationRunSummary): OrchestrationRunSummary {
+  return {
+    ...s,
+    owner: { ...s.owner },
+  }
+}
+
+function hasDependencyCycle(items: readonly OrchestrationTaskPlanItemInput[]): boolean {
+  const depsById = new Map<string, readonly string[]>()
+  for (const item of items) {
+    depsById.set(item.taskId.trim(), item.dependsOnTaskIds ?? [])
+  }
+  // 三态环检测：0=未访、1=访问中、2=已完成
+  const visitState = new Map<string, number>()
+  function dfs(id: string): boolean {
+    const state = visitState.get(id) ?? 0
+    if (state === 1) return true
+    if (state === 2) return false
+    visitState.set(id, 1)
+    for (const dep of depsById.get(id) ?? []) {
+      if (dfs(dep.trim())) return true
+    }
+    visitState.set(id, 2)
+    return false
+  }
+  for (const id of depsById.keys()) {
+    if (dfs(id)) return true
+  }
+  return false
+}
+
 export function createMockOrchestrationService(reader: MockOrchestrationStateReader): MockOrchestrationController {
   const listeners = new Set<(event: OrchestrationDomainEvent) => void>()
   const projects = new Map<string, InternalProjectState>()
   const runs = new Map<string, InternalRunState>()
-  const standaloneMessages = new Map<string, OrchestrationMessageRecord>()
+  const standaloneMessages = new Map<string, InternalMessageEntry>()
   const seededSlots = new Set<string>()
   const providerInstallOverrides = new Map<string, 'installed' | 'not-installed' | 'community-uninstalled'>()
   const providerAskVerified = new Map<string, boolean>([
@@ -257,6 +390,8 @@ export function createMockOrchestrationService(reader: MockOrchestrationStateRea
     ['grok', false],
   ])
   const preflightChangedRuns = new Set<string>()
+  const sessionSegmentCounters = new Map<string, number>()
+  const continuedSessions = new Map<string, ContinuedSessionMeta>()
 
   let seq = 1
   const nextId = (prefix: string) => `${prefix}-${++seq}`
@@ -265,6 +400,16 @@ export function createMockOrchestrationService(reader: MockOrchestrationStateRea
 
   function currentSlot(lease: UiAccountLease | null): string | null {
     return lease ? `${lease.siteId}:${lease.userId}` : null
+  }
+
+  function isRunOwnedByCurrentSession(run: InternalRunState): boolean {
+    const lease = reader.getLease()
+    if (!lease) return false
+    return (
+      run.summary.owner.siteId === lease.siteId &&
+      run.summary.owner.userId === lease.userId &&
+      run.sessionRevision === reader.getSessionRevision()
+    )
   }
 
   function makeBillingInfo(kind: OrchestrationBillingSourceKind, siteId: UiSiteId): OrchestrationBillingSourceInfo {
@@ -300,10 +445,58 @@ export function createMockOrchestrationService(reader: MockOrchestrationStateRea
     }
   }
 
-  function emit(event: OrchestrationDomainEvent): void {
-    for (const listener of listeners) {
+  let activeDispatchRevision: number | null = null
+  let sameRevisionQueue: OrchestrationDomainEvent[] = []
+
+  function dispatchSingleEvent(event: OrchestrationDomainEvent): void {
+    if (event.sessionRevision !== reader.getSessionRevision()) {
+      return
+    }
+    const snapshotListeners = [...listeners]
+    for (const listener of snapshotListeners) {
+      if (event.sessionRevision !== reader.getSessionRevision()) {
+        break
+      }
+      if (!listeners.has(listener)) {
+        continue
+      }
       listener(event)
     }
+  }
+
+  function emitSequence(sessionRevision: number, events: readonly OrchestrationDomainEvent[]): void {
+    if (events.length === 0 || sessionRevision !== reader.getSessionRevision()) {
+      return
+    }
+    const matching = events.filter((event) => event.sessionRevision === sessionRevision)
+    if (matching.length === 0) {
+      return
+    }
+    if (activeDispatchRevision !== null && sessionRevision === activeDispatchRevision) {
+      sameRevisionQueue.push(...matching)
+      return
+    }
+    const prevDispatchRevision = activeDispatchRevision
+    const prevQueue = sameRevisionQueue
+    activeDispatchRevision = sessionRevision
+    sameRevisionQueue = [...matching]
+    try {
+      while (sameRevisionQueue.length > 0) {
+        if (reader.getSessionRevision() !== activeDispatchRevision) {
+          sameRevisionQueue = []
+          break
+        }
+        const next = sameRevisionQueue.shift()!
+        dispatchSingleEvent(next)
+      }
+    } finally {
+      activeDispatchRevision = prevDispatchRevision
+      sameRevisionQueue = prevDispatchRevision === reader.getSessionRevision() ? prevQueue : []
+    }
+  }
+
+  function emit(event: OrchestrationDomainEvent): void {
+    emitSequence(event.sessionRevision, [event])
   }
 
   function buildSplitLayoutInternal(input: OrchestrationComputeSplitLayoutInput): OrchestrationSplitLayoutResult {
@@ -378,7 +571,7 @@ export function createMockOrchestrationService(reader: MockOrchestrationStateRea
       visiblePaneCount,
       presetLabel,
       root,
-      overflowSessionIds,
+      overflowSessionIds: [...overflowSessionIds],
       narrowPaneWarning: visiblePaneCount > 0 && minPaneWidth < 320 ? '窗格过窄，建议改用标签页切换' : null,
     }
   }
@@ -391,6 +584,7 @@ export function createMockOrchestrationService(reader: MockOrchestrationStateRea
     ).length
     const summary: OrchestrationRunSummary = {
       ...run.summary,
+      owner: { ...run.summary.owner },
       runningWorkerCount,
       awaitingCustomerCount,
       abnormalWorkerCount,
@@ -399,16 +593,27 @@ export function createMockOrchestrationService(reader: MockOrchestrationStateRea
     run.summary = summary
     const paneIds = [summary.coordinatorSessionHandle, ...run.workers.map((w) => w.targetSessionHandle)]
     return {
-      ...summary,
-      workers: run.workers.map((w) => ({ ...w })),
-      pendingReceipts: [...run.receipts.values()].filter((r) => !r.consumed),
-      fileChanges: [...run.fileChanges],
-      messages: [...run.messages],
+      ...cloneSummary(summary),
+      workers: run.workers.map(cloneWorker),
+      pendingReceipts: [...run.receipts.values()].filter((r) => !r.consumed).map(cloneReceipt),
+      fileChanges: run.fileChanges.map(cloneFileChange),
+      messages: run.messages.map(cloneMessage),
       lastDecisionNotice: run.lastDecisionNotice,
       coordinatorSelfReminderCount: run.coordinatorSelfReminderCount,
       coordinatorSelfNeedsCustomerPrompt: run.coordinatorSelfNeedsCustomerPrompt,
       allWorkersConfirmedStopped: !run.workers.some((w) => w.status === 'stopping-unconfirmed'),
       splitLayout: buildSplitLayoutInternal({ projectId: summary.projectId, paneSessionIds: paneIds }),
+    }
+  }
+
+  function invalidateReceipts(
+    run: InternalRunState,
+    predicate?: (receipt: OrchestrationHostReceipt) => boolean,
+  ): void {
+    for (const [id, receipt] of run.receipts) {
+      if (!receipt.consumed && (!predicate || predicate(receipt))) {
+        run.receipts.set(id, { ...receipt, consumed: true })
+      }
     }
   }
 
@@ -547,7 +752,13 @@ export function createMockOrchestrationService(reader: MockOrchestrationStateRea
   function resolveOwnedRun(runId: string, lease: UiAccountLease): InternalRunState | null {
     const run = runs.get(runId)
     if (!run) return null
-    if (run.summary.owner.siteId !== lease.siteId || run.summary.owner.userId !== lease.userId) return null
+    if (
+      run.summary.owner.siteId !== lease.siteId ||
+      run.summary.owner.userId !== lease.userId ||
+      run.sessionRevision !== reader.getSessionRevision()
+    ) {
+      return null
+    }
     return run
   }
 
@@ -584,67 +795,426 @@ export function createMockOrchestrationService(reader: MockOrchestrationStateRea
     handle: string,
     lease: UiAccountLease,
   ): { readonly project: InternalProjectState; readonly session: OrchestrationTargetSession } | null {
+    const slot = currentSlot(lease)
     for (const proj of projects.values()) {
-      if (proj.ownerSlot !== currentSlot(lease)) continue
+      if (proj.ownerSlot !== slot) continue
       const match = proj.sessions.find((s) => s.dispatchTargetHandle === handle)
       if (match) return { project: proj, session: match }
     }
     return null
   }
 
+  function isSessionOccupiedByOtherWorker(
+    targetHandle: string,
+    currentRunId: string,
+    currentTaskId: string,
+    lease: UiAccountLease,
+  ): boolean {
+    const curRev = reader.getSessionRevision()
+    for (const otherRun of runs.values()) {
+      if (
+        otherRun.summary.owner.siteId !== lease.siteId ||
+        otherRun.summary.owner.userId !== lease.userId ||
+        otherRun.sessionRevision !== curRev
+      ) {
+        continue
+      }
+      if (
+        otherRun.summary.status === 'stopped' ||
+        otherRun.summary.status === 'completed' ||
+        otherRun.summary.status === 'failed'
+      ) {
+        continue
+      }
+      for (const w of otherRun.workers) {
+        if (otherRun.summary.runId === currentRunId && w.taskId === currentTaskId) continue
+        if (TERMINAL_WORKER_STATUSES.has(w.status) || w.status === 'queued') continue
+        if (w.targetSessionHandle === targetHandle) return true
+      }
+    }
+    return false
+  }
+
+  function collectActiveProjectWorkers(
+    projectId: string,
+    lease: UiAccountLease,
+  ): Array<{ readonly run: InternalRunState; readonly worker: OrchestrationWorkerNode; readonly planItem?: OrchestrationTaskPlanItemAnalysis }> {
+    const out: Array<{
+      readonly run: InternalRunState
+      readonly worker: OrchestrationWorkerNode
+      readonly planItem?: OrchestrationTaskPlanItemAnalysis
+    }> = []
+    const curRev = reader.getSessionRevision()
+    for (const r of runs.values()) {
+      if (
+        r.summary.owner.siteId !== lease.siteId ||
+        r.summary.owner.userId !== lease.userId ||
+        r.sessionRevision !== curRev ||
+        r.summary.projectId !== projectId
+      ) {
+        continue
+      }
+      if (r.summary.status === 'stopped' || r.summary.status === 'completed' || r.summary.status === 'failed') {
+        continue
+      }
+      for (const w of r.workers) {
+        if (
+          w.writeLockHeld ||
+          w.status === 'running' ||
+          w.status === 'reworking' ||
+          w.status === 'stopping-unconfirmed'
+        ) {
+          out.push({ run: r, worker: w, planItem: r.planItemsByTaskId.get(w.taskId) })
+        }
+      }
+    }
+    return out
+  }
+
+  function validatePlanItems(
+    items: readonly OrchestrationTaskPlanItemInput[],
+    proj: InternalProjectState,
+    lease: UiAccountLease,
+  ): UiResult<true, OrchestrationErrorCode> {
+    if (!Array.isArray(items) || items.length === 0) {
+      return uiErr('PLAN_MISSING_REQUIRED_FIELDS', '请先列出至少一项明确目标、要求和文件范围的任务。')
+    }
+
+    const seenTaskIds = new Set<string>()
+    for (const item of items) {
+      const id = item.taskId.trim()
+      if (!id || !item.title.trim() || !item.goal.trim() || !item.requirements.trim()) {
+        return uiErr(
+          'PLAN_MISSING_REQUIRED_FIELDS',
+          `任务「${item.title || item.taskId || '未命名'}」缺少目标或验收要求，请补全后再提交。`,
+        )
+      }
+      if (seenTaskIds.has(id)) {
+        return uiErr('INVALID_INPUT', `任务编号「${id}」重复，同一清单内每个任务编号必须唯一。`)
+      }
+      seenTaskIds.add(id)
+
+      if (item.writeScope.mode === 'targeted' && item.writeScope.targetFiles.length === 0) {
+        return uiErr('PLAN_MISSING_REQUIRED_FIELDS', `任务「${item.title}」未列出目标文件，无法确认改动范围。`)
+      }
+      for (const f of item.writeScope.targetFiles) {
+        if (isOutsideProjectScope(f)) {
+          return uiErr('OUTSIDE_PROJECT_SCOPE', `任务「${item.title}」涉及当前项目以外的位置，已被拦截。`)
+        }
+      }
+      if (item.targetSessionHandle) {
+        if (EXTERNAL_DESKTOP_PREFIXES.some((prefix) => item.targetSessionHandle!.startsWith(prefix))) {
+          return uiErr('CHANNEL_UNSUPPORTED', '外部独立桌面端无法接收派活与传话，请改选星芒内的对话或终端。')
+        }
+        const resolved = resolveSessionByHandle(item.targetSessionHandle, lease)
+        if (!resolved) {
+          return uiErr('SESSION_NOT_FOUND', `未找到指定的目标会话 ${item.targetSessionHandle}。`)
+        }
+        if (resolved.project.projectId !== proj.projectId) {
+          return uiErr('OUTSIDE_PROJECT_SCOPE', `任务「${item.title}」指定了其他项目的会话，禁止跨项目派活。`)
+        }
+        if (resolved.session.busyState === 'closed') {
+          return uiErr('SESSION_NOT_FOUND', `任务「${item.title}」指定的目标会话已关闭，无法接收派活。`)
+        }
+      }
+    }
+
+    for (const item of items) {
+      const id = item.taskId.trim()
+      for (const dep of item.dependsOnTaskIds ?? []) {
+        const depId = dep.trim()
+        if (!depId || depId === id || !seenTaskIds.has(depId)) {
+          return uiErr('INVALID_INPUT', `任务「${item.title}」存在无效或悬空的前置依赖「${dep}」。`)
+        }
+      }
+    }
+
+    if (hasDependencyCycle(items)) {
+      return uiErr('INVALID_INPUT', '任务依赖存在循环引用，请调整顺序后再提交。')
+    }
+
+    return uiOk(true)
+  }
+
+  function analyzePlanItems(
+    items: readonly OrchestrationTaskPlanItemInput[],
+    proj: InternalProjectState,
+    lease: UiAccountLease,
+  ): OrchestrationTaskPlanItemAnalysis[] {
+    return items.map((item, idx) => {
+      const resolvedNamed = item.targetSessionHandle ? resolveSessionByHandle(item.targetSessionHandle, lease) : null
+      const channel: OrchestrationSessionChannel =
+        item.preferredChannel ?? resolvedNamed?.session.channel ?? 'native-chat'
+      const precheck = installStatusFor(item.providerId, channel)
+      const billingKind: OrchestrationBillingSourceKind = item.billingSourceKind ?? 'xingmang-account'
+      const billingSource = makeBillingInfo(billingKind, lease.siteId)
+      const reasons: OrchestrationForcedSerialReason[] = []
+      let waitingForDescription: string | null = null
+
+      if (item.dependsOnTaskIds && item.dependsOnTaskIds.length > 0) {
+        reasons.push('explicit-dependency')
+        waitingForDescription = `等待前置任务（${item.dependsOnTaskIds.join('、')}）完成后开始`
+      }
+      if (scopeTouchesIgnoredDir(item.writeScope)) {
+        reasons.push('ignored-directory')
+        waitingForDescription = waitingForDescription ?? '涉及监控忽略目录内文件，按顺序依次执行'
+      }
+      if (proj.watcherHealth !== 'healthy' && item.writeScope.mode !== 'readonly') {
+        reasons.push('watcher-degraded')
+        waitingForDescription = waitingForDescription ?? '实时监控暂不可用或处于降级状态，写任务已改为依次执行'
+      }
+      if (item.providerId === 'dsh' && item.writeScope.mode !== 'readonly') {
+        reasons.push('provider-serial-only')
+        waitingForDescription = waitingForDescription ?? 'DeepSeek 当前同目录写入默认依次排队执行'
+      }
+
+      const overlappingEarlier = items
+        .slice(0, idx)
+        .find((prev) => scopesOverlap(prev.writeScope, item.writeScope))
+      if (overlappingEarlier) {
+        reasons.push('file-overlap')
+        waitingForDescription = `等待 #${overlappingEarlier.taskId}（${overlappingEarlier.title}）完成并确认后开始`
+      }
+
+      let namedLabel: string | null = null
+      if (resolvedNamed) {
+        namedLabel = `已关联本项目已有对话（${resolvedNamed.session.title}）`
+        const duplicatedNamedEarlier = items
+          .slice(0, idx)
+          .some((prev) => prev.targetSessionHandle === item.targetSessionHandle)
+        if (resolvedNamed.session.busyState === 'busy' || duplicatedNamedEarlier) {
+          reasons.push('named-session-occupied')
+          waitingForDescription = `等待点名会话「${resolvedNamed.session.title}」空闲后开始`
+        }
+      }
+
+      const baseCeiling = resolvedNamed?.session.effectivePermissionCeiling ?? 'ask'
+      const { applied: effectiveCeiling } = clampPermissionCeiling(baseCeiling, item.providerId)
+      const askVerified = providerAskVerified.get(item.providerId) ?? false
+      const askPermissionBlockedReason =
+        !askVerified && item.writeScope.mode !== 'readonly' && effectiveCeiling === 'ask'
+          ? `${PROVIDER_DISPLAY_NAMES[item.providerId] ?? item.providerId} 尚未实证普通写入与用户工具必先询问，暂不能接要求每次询问的写任务。`
+          : null
+
+      return {
+        ...item,
+        preferredChannel: channel,
+        writeScope: {
+          ...item.writeScope,
+          targetFiles: [...item.writeScope.targetFiles],
+        },
+        dependsOnTaskIds: item.dependsOnTaskIds ? [...item.dependsOnTaskIds] : undefined,
+        installPrecheck: precheck,
+        billingSource,
+        executionMode: reasons.length > 0 ? 'serial' : 'parallel',
+        forcedSerialReasons: reasons,
+        waitingForDescription,
+        namedExistingSessionLabel: namedLabel,
+        effectivePermissionCeiling: effectiveCeiling,
+        askPermissionBlockedReason,
+      }
+    })
+  }
+
+  function hasLockConflictForTask(
+    run: InternalRunState,
+    taskId: string,
+    planItem: OrchestrationTaskPlanItemAnalysis,
+    proj: InternalProjectState,
+    lease: UiAccountLease,
+  ): string | null {
+    const activeEntries = collectActiveProjectWorkers(proj.projectId, lease)
+    const touchesIgnored = scopeTouchesIgnoredDir(planItem.writeScope)
+
+    for (const entry of activeEntries) {
+      if (entry.run.summary.runId === run.summary.runId && entry.worker.taskId === taskId) {
+        continue
+      }
+      const otherPlan = entry.planItem
+      if (!otherPlan) continue
+
+      if (scopesOverlap(planItem.writeScope, otherPlan.writeScope)) {
+        return `等待 #${entry.worker.taskId}（${entry.worker.title}）释放文件写锁`
+      }
+      if (
+        planItem.writeScope.mode !== 'readonly' &&
+        otherPlan.writeScope.mode !== 'readonly' &&
+        (touchesIgnored || scopeTouchesIgnoredDir(otherPlan.writeScope))
+      ) {
+        return '涉及监控忽略目录，等待在跑写任务完成后再启动'
+      }
+      if (
+        proj.watcherHealth !== 'healthy' &&
+        planItem.writeScope.mode !== 'readonly' &&
+        otherPlan.writeScope.mode !== 'readonly'
+      ) {
+        return '实时监控降级中，等待前序写任务完成'
+      }
+      if (
+        planItem.providerId === 'dsh' &&
+        planItem.writeScope.mode !== 'readonly' &&
+        entry.worker.providerId === 'dsh' &&
+        otherPlan.writeScope.mode !== 'readonly'
+      ) {
+        return 'DeepSeek 同目录写入依次排队执行中'
+      }
+    }
+    return null
+  }
+
   function startRunnableTasks(run: InternalRunState, lease: UiAccountLease): readonly string[] {
+    if (
+      run.summary.status === 'stopped' ||
+      run.summary.status === 'completed' ||
+      run.summary.status === 'failed'
+    ) {
+      return []
+    }
+
+    const proj = resolveOwnedProject(run.summary.projectId, lease)
+    if (!proj) return []
+
+    if (preflightChangedRuns.has(run.summary.runId)) {
+      const hasReadyQueued = run.workers.some((w) => {
+        if (w.status !== 'queued') return false
+        const item = run.planItemsByTaskId.get(w.taskId)
+        if (!item) return false
+        return (item.dependsOnTaskIds ?? []).every((depId) => {
+          const dep = run.workers.find((d) => d.taskId === depId)
+          return dep && dep.status === 'completed' && !dep.writeLockHeld
+        })
+      })
+      if (hasReadyQueued) {
+        run.lastDecisionNotice = '账号、工作区、计费来源或权限状态已变化，排队中的后续任务已拦截未启动。'
+        const firstQueued = run.workers.find((w) => w.status === 'queued')
+        if (firstQueued) {
+          emit({
+            type: 'customer-attention-required',
+            sessionRevision: reader.getSessionRevision(),
+            runId: run.summary.runId,
+            taskId: firstQueued.taskId,
+            stopReason: 'plan-confirmation',
+            customerMessage: run.lastDecisionNotice,
+          })
+        }
+      }
+      return []
+    }
+
     const started: string[] = []
-    for (const worker of run.workers) {
+    for (let idx = 0; idx < run.workers.length; idx += 1) {
+      const worker = run.workers[idx]!
       if (worker.status !== 'queued') continue
       const planItem = run.planItemsByTaskId.get(worker.taskId)
       if (!planItem) continue
+
       const depsOk = (planItem.dependsOnTaskIds ?? []).every((depId) => {
         const dep = run.workers.find((w) => w.taskId === depId)
         return dep && dep.status === 'completed' && !dep.writeLockHeld
       })
       if (!depsOk) continue
 
-      const activeOverlap = run.workers.some((other) => {
-        if (other.taskId === worker.taskId) return false
-        if (!other.writeLockHeld && other.status !== 'running' && other.status !== 'reworking') return false
-        const otherPlan = run.planItemsByTaskId.get(other.taskId)
-        return otherPlan ? scopesOverlap(planItem.writeScope, otherPlan.writeScope) : false
-      })
-      if (activeOverlap) continue
-
-      const proj = resolveOwnedProject(run.summary.projectId, lease)
-      if (proj && proj.watcherHealth !== 'healthy' && planItem.writeScope.mode !== 'readonly') {
-        const anyActiveWrite = run.workers.some((other) => {
-          if (other.taskId === worker.taskId) return false
-          const op = run.planItemsByTaskId.get(other.taskId)
-          return (other.status === 'running' || other.status === 'reworking') && op?.writeScope.mode !== 'readonly'
-        })
-        if (anyActiveWrite) continue
+      const livePrecheck = installStatusFor(worker.providerId, worker.channel)
+      if (livePrecheck.installStatus !== 'installed') {
+        run.workers[idx] = {
+          ...worker,
+          waitingForLabel: `${livePrecheck.providerDisplayName} 当前未安装，等待安装完成`,
+        }
+        continue
       }
 
-      if (planItem.providerId === 'dsh' && planItem.writeScope.mode !== 'readonly') {
-        const anyOtherDshRunning = run.workers.some(
-          (other) => other.taskId !== worker.taskId && (other.status === 'running' || other.status === 'reworking') && other.providerId === 'dsh',
-        )
-        if (anyOtherDshRunning) continue
+      if (
+        planItem.writeScope.mode !== 'readonly' &&
+        worker.permissionCeiling === 'ask' &&
+        !(providerAskVerified.get(worker.providerId) ?? false)
+      ) {
+        run.workers[idx] = {
+          ...worker,
+          waitingForLabel: `${worker.providerDisplayName} 询问模式尚未核实，暂不可启动写任务`,
+        }
+        continue
       }
 
-      const idx = run.workers.indexOf(worker)
-      run.workers[idx] = {
+      if (worker.namedExistingSession) {
+        const resolved = resolveSessionByHandle(worker.targetSessionHandle, lease)
+        if (
+          !resolved ||
+          resolved.project.projectId !== run.summary.projectId ||
+          resolved.session.busyState === 'closed' ||
+          !resolved.session.supportsMcpInjection
+        ) {
+          run.workers[idx] = {
+            ...worker,
+            waitingForLabel: '点名会话当前不可用或已跨出项目范围',
+          }
+          continue
+        }
+        if (
+          resolved.session.busyState === 'busy' ||
+          isSessionOccupiedByOtherWorker(worker.targetSessionHandle, run.summary.runId, worker.taskId, lease)
+        ) {
+          run.workers[idx] = {
+            ...worker,
+            waitingForLabel: `等待点名会话「${resolved.session.title}」空闲后开始`,
+          }
+          continue
+        }
+      }
+
+      const lockBlockReason = hasLockConflictForTask(run, worker.taskId, planItem, proj, lease)
+      if (lockBlockReason) {
+        run.workers[idx] = {
+          ...worker,
+          waitingForLabel: lockBlockReason,
+        }
+        continue
+      }
+
+      const startedWorker: OrchestrationWorkerNode = {
         ...worker,
         status: 'running',
         writeLockHeld: planItem.writeScope.mode !== 'readonly',
         waitingForLabel: null,
       }
+      run.workers[idx] = startedWorker
       started.push(worker.taskId)
       emit({
         type: 'worker-updated',
         sessionRevision: reader.getSessionRevision(),
         runId: run.summary.runId,
-        worker: run.workers[idx]!,
+        worker: cloneWorker(startedWorker),
       })
     }
     return started
+  }
+
+  function findOwnedWorkerForMessageOrSwitch(
+    projectId: string,
+    handle: string,
+    lease: UiAccountLease,
+    runIdHint?: string,
+    taskIdHint?: string,
+  ): { readonly run: InternalRunState; readonly worker: OrchestrationWorkerNode } | null {
+    if (runIdHint) {
+      const run = resolveOwnedRun(runIdHint, lease)
+      if (!run || run.summary.projectId !== projectId) return null
+      const matched = run.workers.find(
+        (w) =>
+          w.targetSessionHandle === handle &&
+          (taskIdHint === undefined || w.taskId === taskIdHint),
+      )
+      return matched ? { run, worker: matched } : null
+    }
+    for (const run of runs.values()) {
+      if (!isRunOwnedByCurrentSession(run) || run.summary.projectId !== projectId) continue
+      const matched = run.workers.find(
+        (w) =>
+          w.targetSessionHandle === handle &&
+          (taskIdHint === undefined || w.taskId === taskIdHint),
+      )
+      if (matched) return { run, worker: matched }
+    }
+    return null
   }
 
   const service: OrchestrationDomainService = {
@@ -652,13 +1222,20 @@ export function createMockOrchestrationService(reader: MockOrchestrationStateRea
       const lease = requireAuth()
       if (!lease) return unauthErr()
       const slot = currentSlot(lease)!
+      const curRev = reader.getSessionRevision()
       const includeCollapsed = input?.includeCollapsed ?? true
       const out: OrchestrationProjectSummary[] = []
       for (const proj of projects.values()) {
         if (proj.ownerSlot !== slot) continue
         if (!includeCollapsed && proj.collapsed) continue
         const activeRunIds = [...runs.values()]
-          .filter((r) => r.summary.projectId === proj.projectId && r.summary.owner.userId === lease.userId && r.summary.owner.siteId === lease.siteId)
+          .filter(
+            (r) =>
+              r.summary.projectId === proj.projectId &&
+              r.summary.owner.userId === lease.userId &&
+              r.summary.owner.siteId === lease.siteId &&
+              r.sessionRevision === curRev,
+          )
           .map((r) => r.summary.runId)
         out.push({
           projectId: proj.projectId,
@@ -670,7 +1247,7 @@ export function createMockOrchestrationService(reader: MockOrchestrationStateRea
           supportsGitWorktrees: proj.kind === 'git',
           watcherHealth: proj.watcherHealth,
           sessions: proj.sessions.map((s) => ({
-            ...s,
+            ...cloneSession(s),
             askModeVerifiedForWriteAndMcp: providerAskVerified.get(s.providerId) ?? false,
           })),
           activeRunIds,
@@ -692,96 +1269,55 @@ export function createMockOrchestrationService(reader: MockOrchestrationStateRea
       if (!lease) return unauthErr()
       const proj = resolveOwnedProject(input.projectId, lease)
       if (!proj) return uiErr('PROJECT_NOT_FOUND', '未找到对应的项目工作区。')
-      if (!Array.isArray(input.items) || input.items.length === 0) {
-        return uiErr('PLAN_MISSING_REQUIRED_FIELDS', '请先列出至少一项明确目标、要求和文件范围的任务。')
+
+      if (EXTERNAL_DESKTOP_PREFIXES.some((prefix) => input.coordinatorSessionHandle.startsWith(prefix))) {
+        return uiErr('CHANNEL_UNSUPPORTED', '外部独立桌面端无法作为主会话发起派活。')
+      }
+      const coordMatch = resolveSessionByHandle(input.coordinatorSessionHandle, lease)
+      if (!coordMatch) {
+        return uiErr('SESSION_NOT_FOUND', '未找到指定的主会话，无法提交派活清单。')
+      }
+      if (coordMatch.project.projectId !== proj.projectId) {
+        return uiErr('OUTSIDE_PROJECT_SCOPE', '所选主会话不属于当前项目工作区，禁止跨项目派活。')
+      }
+      if (coordMatch.session.busyState === 'closed') {
+        return uiErr('SESSION_NOT_FOUND', '所选主会话已关闭，无法提交派活清单。')
       }
 
-      for (const item of input.items) {
-        if (!item.taskId.trim() || !item.title.trim() || !item.goal.trim() || !item.requirements.trim()) {
-          return uiErr('PLAN_MISSING_REQUIRED_FIELDS', `任务「${item.title || item.taskId || '未命名'}」缺少目标或验收要求，请补全后再提交。`)
+      if (input.runId !== undefined) {
+        if (!input.runId.trim()) {
+          return uiErr('INVALID_INPUT', '任务编号不能为空。')
         }
-        if (item.writeScope.mode === 'targeted' && item.writeScope.targetFiles.length === 0) {
-          return uiErr('PLAN_MISSING_REQUIRED_FIELDS', `任务「${item.title}」未列出目标文件，无法确认改动范围。`)
-        }
-        for (const f of item.writeScope.targetFiles) {
-          if (isOutsideProjectScope(f)) {
-            return uiErr('OUTSIDE_PROJECT_SCOPE', `任务「${item.title}」涉及当前项目以外的位置，已被拦截。`)
+        const existingRun = runs.get(input.runId)
+        if (existingRun) {
+          if (
+            existingRun.summary.owner.siteId !== lease.siteId ||
+            existingRun.summary.owner.userId !== lease.userId ||
+            existingRun.sessionRevision !== reader.getSessionRevision()
+          ) {
+            return uiErr('RUN_NOT_FOUND', '指定的任务编号不属于当前登录账号或已过期，请改用新的任务编号。')
           }
-        }
-        if (item.targetSessionHandle) {
-          if (EXTERNAL_DESKTOP_PREFIXES.some((prefix) => item.targetSessionHandle!.startsWith(prefix))) {
-            return uiErr('CHANNEL_UNSUPPORTED', '外部独立桌面端无法接收派活与传话，请改选星芒内的对话或终端。')
+          if (existingRun.summary.projectId !== proj.projectId) {
+            return uiErr('OUTSIDE_PROJECT_SCOPE', '指定的任务编号不属于当前项目工作区。')
+          }
+          if (
+            existingRun.summary.status === 'stopped' ||
+            existingRun.summary.status === 'completed' ||
+            existingRun.summary.status === 'failed'
+          ) {
+            return uiErr('INVALID_INPUT', '该任务已停止或已结束，请创建新的任务编号重新派活。')
           }
         }
       }
+
+      const validRes = validatePlanItems(input.items, proj, lease)
+      if (!validRes.ok) return validRes
 
       const runId = input.runId ?? nextId('run')
       const planId = nextId('plan')
       const receiptId = nextId('rcpt')
-      const coordMatch = resolveSessionByHandle(input.coordinatorSessionHandle, lease)
-      const coordinatorSessionId = coordMatch?.session.sessionId ?? input.coordinatorSessionHandle
-
-      const analyses: OrchestrationTaskPlanItemAnalysis[] = input.items.map((item, idx) => {
-        const channel: OrchestrationSessionChannel = item.preferredChannel ?? 'native-chat'
-        const precheck = installStatusFor(item.providerId, channel)
-        const billingKind: OrchestrationBillingSourceKind = item.billingSourceKind ?? 'xingmang-account'
-        const billingSource = makeBillingInfo(billingKind, lease.siteId)
-        const reasons: OrchestrationForcedSerialReason[] = []
-        let waitingForDescription: string | null = null
-
-        if (item.dependsOnTaskIds && item.dependsOnTaskIds.length > 0) {
-          reasons.push('explicit-dependency')
-          waitingForDescription = `等待前置任务（${item.dependsOnTaskIds.join('、')}）完成后开始`
-        }
-        if (item.writeScope.targetFiles.some((f: string) => hitsIgnoredDirectory(f))) {
-          reasons.push('ignored-directory')
-          waitingForDescription = waitingForDescription ?? '涉及监控忽略目录内文件，按顺序依次执行'
-        }
-        if (proj.watcherHealth !== 'healthy' && item.writeScope.mode !== 'readonly') {
-          reasons.push('watcher-degraded')
-          waitingForDescription = waitingForDescription ?? '实时监控暂不可用或处于降级状态，写任务已改为依次执行'
-        }
-        if (item.providerId === 'dsh' && item.writeScope.mode !== 'readonly') {
-          reasons.push('provider-serial-only')
-          waitingForDescription = waitingForDescription ?? 'DeepSeek 当前同目录写入默认依次排队执行'
-        }
-
-        const overlappingEarlier = input.items.slice(0, idx).find((prev) => scopesOverlap(prev.writeScope, item.writeScope))
-        if (overlappingEarlier) {
-          reasons.push('file-overlap')
-          waitingForDescription = `等待 #${overlappingEarlier.taskId}（${overlappingEarlier.title}）完成并确认后开始`
-        }
-
-        let namedLabel: string | null = null
-        if (item.targetSessionHandle) {
-          const resolved = resolveSessionByHandle(item.targetSessionHandle, lease)
-          if (resolved) {
-            namedLabel = `已关联本项目已有对话（${resolved.session.title}）`
-            if (resolved.session.busyState === 'busy') {
-              reasons.push('named-session-occupied')
-              waitingForDescription = `等待点名会话「${resolved.session.title}」空闲后开始`
-            }
-          }
-        }
-
-        const askVerified = providerAskVerified.get(item.providerId) ?? false
-        const askPermissionBlockedReason =
-          !askVerified && item.writeScope.mode !== 'readonly'
-            ? `${PROVIDER_DISPLAY_NAMES[item.providerId] ?? item.providerId} 尚未实证普通写入与用户工具必先询问，暂不能接要求每次询问的写任务。`
-            : null
-
-        return {
-          ...item,
-          installPrecheck: precheck,
-          billingSource,
-          executionMode: reasons.length > 0 ? 'serial' : 'parallel',
-          forcedSerialReasons: reasons,
-          waitingForDescription,
-          namedExistingSessionLabel: namedLabel,
-          effectivePermissionCeiling: 'ask',
-          askPermissionBlockedReason,
-        }
-      })
+      const coordinatorSessionId = coordMatch.session.sessionId
+      const analyses = analyzePlanItems(input.items, proj, lease)
 
       const receipt: OrchestrationHostReceipt = {
         receiptId,
@@ -797,7 +1333,9 @@ export function createMockOrchestrationService(reader: MockOrchestrationStateRea
       const worktreesEnabled = proj.kind === 'git' && Boolean(input.enableGitWorktrees)
       const now = nowIso()
 
-      const runState: InternalRunState = runs.get(runId) ?? {
+      const existingOwned = runs.get(runId)
+      const runState: InternalRunState = existingOwned ?? {
+        sessionRevision: reader.getSessionRevision(),
         summary: {
           runId,
           projectId: proj.projectId,
@@ -825,7 +1363,19 @@ export function createMockOrchestrationService(reader: MockOrchestrationStateRea
         receipts: new Map(),
         fileChanges: [],
         messages: [],
-        seenReportKeys: new Set(),
+        seenReportIds: new Set(),
+      }
+
+      if (existingOwned) {
+        invalidateReceipts(existingOwned)
+        existingOwned.summary = {
+          ...existingOwned.summary,
+          coordinatorSessionId,
+          coordinatorSessionHandle: input.coordinatorSessionHandle,
+          title: analyses[0]?.title ?? existingOwned.summary.title,
+          status: 'awaiting-plan-confirm',
+          updatedAt: now,
+        }
       }
 
       runState.latestPlan = {
@@ -840,10 +1390,11 @@ export function createMockOrchestrationService(reader: MockOrchestrationStateRea
       runState.summary = { ...runState.summary, status: 'awaiting-plan-confirm' }
       runs.set(runId, runState)
 
+      const detail = toRunDetail(runState)
       emit({
         type: 'run-updated',
         sessionRevision: reader.getSessionRevision(),
-        run: toRunDetail(runState),
+        run: cloneSummary(detail),
       })
 
       return uiOk<OrchestrationSubmitTaskPlanResult>({
@@ -853,8 +1404,8 @@ export function createMockOrchestrationService(reader: MockOrchestrationStateRea
         stopReason: 'plan-confirmation',
         requiresCustomerConfirm: true,
         worktreesEnabled,
-        items: analyses,
-        pendingReceipt: receipt,
+        items: analyses.map(clonePlanItem),
+        pendingReceipt: cloneReceipt(receipt),
         createdAt: now,
       })
     },
@@ -866,52 +1417,87 @@ export function createMockOrchestrationService(reader: MockOrchestrationStateRea
       if (!run || !run.latestPlan || run.latestPlan.planId !== input.planId) {
         return uiErr('RUN_NOT_FOUND', '未找到待确认的任务清单。')
       }
+      if (run.summary.status !== 'awaiting-plan-confirm') {
+        return uiErr('RECEIPT_INVALID_OR_EXPIRED', '该任务清单已确认或已停止，无法重复操作。')
+      }
       if (preflightChangedRuns.has(input.runId)) {
         return uiErr('PREFLIGHT_CONTEXT_CHANGED', '账号、工作区、计费来源或权限状态已变化，已停止本次派活并保留原会话。')
       }
       const receipt = run.receipts.get(input.receiptId)
-      if (!receipt || receipt.consumed || receipt.taskId !== input.planId) {
+      if (!receipt || receipt.consumed || receipt.taskId !== input.planId || receipt.dispatchId !== input.planId) {
         return uiErr('RECEIPT_INVALID_OR_EXPIRED', '任务清单确认回执无效或已过期，请刷新清单。')
       }
 
       if (!input.confirmed) {
-        run.receipts.set(receipt.receiptId, { ...receipt, consumed: true })
+        invalidateReceipts(run)
+        run.latestPlan = null
         run.workers = []
         run.summary = { ...run.summary, status: 'stopped' }
         run.lastDecisionNotice = '客户已取消本次派活，未创建任何子会话。'
         const detail = toRunDetail(run)
-        emit({ type: 'run-updated', sessionRevision: reader.getSessionRevision(), run: detail })
+        emit({ type: 'run-updated', sessionRevision: reader.getSessionRevision(), run: cloneSummary(detail) })
         return uiOk(detail)
       }
 
-      let items = [...run.latestPlan.items]
+      const proj = resolveOwnedProject(run.summary.projectId, lease)
+      if (!proj) {
+        return uiErr('PROJECT_NOT_FOUND', '未找到对应的项目工作区。')
+      }
+
+      let rawItems: OrchestrationTaskPlanItemInput[] = run.latestPlan.items.map((item) => ({
+        taskId: item.taskId,
+        title: item.title,
+        ownerRole: item.ownerRole,
+        providerId: item.providerId,
+        preferredChannel: item.preferredChannel,
+        billingSourceKind: item.billingSource.kind,
+        goal: item.goal,
+        requirements: item.requirements,
+        writeScope: {
+          ...item.writeScope,
+          targetFiles: [...item.writeScope.targetFiles],
+        },
+        dependsOnTaskIds: item.dependsOnTaskIds ? [...item.dependsOnTaskIds] : undefined,
+        targetSessionHandle: item.targetSessionHandle,
+      }))
+
       if (input.adjustments) {
-        const nextItems: OrchestrationTaskPlanItemAnalysis[] = []
-        for (const item of items) {
+        const planTaskIds = new Set(rawItems.map((i) => i.taskId))
+        for (const adj of input.adjustments) {
+          if (!planTaskIds.has(adj.taskId)) {
+            return uiErr('TASK_NOT_FOUND', `调整清单中指定了不存在的任务编号「${adj.taskId}」。`)
+          }
+        }
+        const nextItems: OrchestrationTaskPlanItemInput[] = []
+        for (const item of rawItems) {
           const adj = input.adjustments.find((a) => a.taskId === item.taskId)
           if (adj?.removeTask) continue
-          const updatedProvider = adj?.providerId ?? item.providerId
-          const updatedChannel: OrchestrationSessionChannel = item.preferredChannel ?? 'native-chat'
-          const precheck = installStatusFor(updatedProvider, updatedChannel)
-          const updatedScope =
+          const updatedScope: OrchestrationWriteScope =
             adj?.onlyListedFiles !== undefined
               ? { ...item.writeScope, onlyListedFiles: adj.onlyListedFiles }
               : item.writeScope
           nextItems.push({
             ...item,
-            providerId: updatedProvider,
+            providerId: adj?.providerId ?? item.providerId,
             requirements: adj?.requirements ?? item.requirements,
             targetSessionHandle:
               adj?.targetSessionHandle === null ? undefined : (adj?.targetSessionHandle ?? item.targetSessionHandle),
             writeScope: updatedScope,
-            installPrecheck: precheck,
           })
         }
-        items = nextItems
+        rawItems = nextItems
       }
 
-      for (const item of items) {
-        if (item.installPrecheck.installStatus === 'not-installed') {
+      const validRes = validatePlanItems(rawItems, proj, lease)
+      if (!validRes.ok) return validRes
+
+      const refreshedItems = analyzePlanItems(rawItems, proj, lease)
+
+      for (const item of refreshedItems) {
+        if (
+          item.installPrecheck.installStatus === 'not-installed' ||
+          item.installPrecheck.installStatus === 'community-uninstalled'
+        ) {
           return uiErr('TOOL_NOT_INSTALLED', `${item.installPrecheck.providerDisplayName} 尚未安装，请先安装或调整清单。`, {
             actionHint: 'install-tool',
           })
@@ -921,6 +1507,12 @@ export function createMockOrchestrationService(reader: MockOrchestrationStateRea
           if (!resolved) {
             return uiErr('SESSION_NOT_FOUND', `未找到指定会话 ${item.targetSessionHandle}。`)
           }
+          if (resolved.project.projectId !== proj.projectId) {
+            return uiErr('OUTSIDE_PROJECT_SCOPE', `指定会话 ${item.targetSessionHandle} 不属于当前项目。`)
+          }
+          if (resolved.session.busyState === 'closed') {
+            return uiErr('SESSION_NOT_FOUND', `指定会话 ${item.targetSessionHandle} 已关闭。`)
+          }
           if (!resolved.session.supportsMcpInjection) {
             return uiErr(
               'CHANNEL_UNSUPPORTED',
@@ -928,16 +1520,31 @@ export function createMockOrchestrationService(reader: MockOrchestrationStateRea
             )
           }
         }
+        if (
+          item.writeScope.mode !== 'readonly' &&
+          item.effectivePermissionCeiling === 'ask' &&
+          !(providerAskVerified.get(item.providerId) ?? false)
+        ) {
+          return uiErr(
+            'PERMISSION_CEILING_UNVERIFIED',
+            `${PROVIDER_DISPLAY_NAMES[item.providerId] ?? item.providerId} 询问模式尚未完成实证，不能以每次询问权限启动写入任务。`,
+          )
+        }
       }
 
       run.receipts.set(receipt.receiptId, { ...receipt, consumed: true })
-
+      run.latestPlan = null
       run.planItemsByTaskId.clear()
-      run.workers = items.map((item) => {
-        run.planItemsByTaskId.set(item.taskId, item)
+
+      run.workers = refreshedItems.map((item) => {
+        run.planItemsByTaskId.set(item.taskId, clonePlanItem(item))
         const namedExisting = Boolean(item.targetSessionHandle)
+        const channel: OrchestrationSessionChannel = item.preferredChannel ?? 'native-chat'
         const handle =
-          item.targetSessionHandle ?? `structured-agent-session-worker-${item.providerId}-${item.taskId}`
+          item.targetSessionHandle ??
+          (channel === 'embedded-terminal'
+            ? `embedded-terminal-worker-${item.providerId}-${item.taskId}-${++seq}`
+            : `structured-agent-session-worker-${item.providerId}-${item.taskId}-${++seq}`)
         return {
           taskId: item.taskId,
           dispatchId: nextId('dsp'),
@@ -945,9 +1552,9 @@ export function createMockOrchestrationService(reader: MockOrchestrationStateRea
           ownerRole: item.ownerRole,
           providerId: item.providerId,
           providerDisplayName: PROVIDER_DISPLAY_NAMES[item.providerId] ?? item.providerId,
-          billingSource: item.billingSource,
-          channel: item.preferredChannel ?? 'native-chat',
-          permissionCeiling: 'ask',
+          billingSource: { ...item.billingSource },
+          channel,
+          permissionCeiling: item.effectivePermissionCeiling,
           targetSessionHandle: handle,
           namedExistingSession: namedExisting,
           namedSessionBadge: namedExisting ? '已关联本项目已有对话' : null,
@@ -974,7 +1581,7 @@ export function createMockOrchestrationService(reader: MockOrchestrationStateRea
       run.summary = { ...run.summary, status: 'running' }
       startRunnableTasks(run, lease)
       const detail = toRunDetail(run)
-      emit({ type: 'run-updated', sessionRevision: reader.getSessionRevision(), run: detail })
+      emit({ type: 'run-updated', sessionRevision: reader.getSessionRevision(), run: cloneSummary(detail) })
       return uiOk(detail)
     },
 
@@ -996,10 +1603,10 @@ export function createMockOrchestrationService(reader: MockOrchestrationStateRea
       return uiOk<OrchestrationProgressSnapshot>({
         runId: run.summary.runId,
         status: run.summary.status,
-        tasks: run.workers.map((w) => ({ ...w })),
+        tasks: run.workers.map(cloneWorker),
         activeLocks,
-        unlistedProjectFileEdits: run.fileChanges.filter((fc) => fc.unlistedInPlan),
-        externalEdits: run.fileChanges.filter((fc) => fc.attribution === 'external-unknown'),
+        unlistedProjectFileEdits: run.fileChanges.filter((fc) => fc.unlistedInPlan).map(cloneFileChange),
+        externalEdits: run.fileChanges.filter((fc) => fc.attribution === 'external-unknown').map(cloneFileChange),
         coordinatorSelfReminderCount: run.coordinatorSelfReminderCount,
         coordinatorSelfNeedsCustomerPrompt: run.coordinatorSelfNeedsCustomerPrompt,
         snapshotAt: nowIso(),
@@ -1016,6 +1623,27 @@ export function createMockOrchestrationService(reader: MockOrchestrationStateRea
         return uiErr('COORDINATOR_APPROVAL_FORBIDDEN', '子任务权限只能由客户本人批准，主会话绝不能代同意。')
       }
 
+      if (
+        run.summary.status === 'stopped' ||
+        run.summary.status === 'completed' ||
+        run.summary.status === 'failed' ||
+        run.summary.status === 'awaiting-plan-confirm'
+      ) {
+        return uiErr('RECEIPT_INVALID_OR_EXPIRED', '当前任务已停止或已结束，旧回执已全部作废。')
+      }
+
+      const workerIdx = run.workers.findIndex((w) => w.taskId === input.taskId)
+      if (workerIdx < 0) return uiErr('TASK_NOT_FOUND', '未找到对应的任务行。')
+      const worker = run.workers[workerIdx]!
+
+      if (
+        worker.pendingQuestion?.stopReason &&
+        CUSTOMER_ONLY_STOP_REASONS.has(worker.pendingQuestion.stopReason) &&
+        input.decisionSource === 'coordinator-tool'
+      ) {
+        return uiErr('COORDINATOR_APPROVAL_FORBIDDEN', '当前任务正等待客户本人拍板，主会话绝不能代为处理或批准。')
+      }
+
       const receipt = run.receipts.get(input.receiptId)
       if (
         !receipt ||
@@ -1025,40 +1653,104 @@ export function createMockOrchestrationService(reader: MockOrchestrationStateRea
         receipt.dispatchId !== input.dispatchId ||
         receipt.round !== input.round ||
         receipt.coordinatorSessionId !== input.coordinatorSessionId ||
-        (input.action === 'reply-question' && receipt.questionId !== input.questionId) ||
+        worker.dispatchId !== input.dispatchId ||
+        worker.currentRound !== input.round ||
+        ((input.action === 'reply-question' || input.action === 'grant-permission') &&
+          receipt.questionId !== input.questionId) ||
         !receipt.expectedActions.includes(input.action)
       ) {
-        return uiErr('RECEIPT_INVALID_OR_EXPIRED', '该审批或验收回执无效、已使用或与当前等待项不匹配，写锁保持锁定。')
+        return uiErr('RECEIPT_INVALID_OR_EXPIRED', '该审批或验收回执无效、已过期或与当前轮次不匹配，写锁保持锁定。')
       }
 
-      const workerIdx = run.workers.findIndex((w) => w.taskId === input.taskId)
-      if (workerIdx < 0) return uiErr('TASK_NOT_FOUND', '未找到对应的任务行。')
-      const worker = run.workers[workerIdx]!
+      if (
+        TERMINAL_WORKER_STATUSES.has(worker.status) ||
+        worker.status === 'stopping-unconfirmed' ||
+        worker.status === 'queued' ||
+        worker.pendingReopenConfirm !== null
+      ) {
+        return uiErr('RECEIPT_INVALID_OR_EXPIRED', '该任务当前处于已停止、停清未确认或等待新开会话状态，旧回执已失效。')
+      }
+
       const planItem = run.planItemsByTaskId.get(worker.taskId)
 
-      if (input.action === 'complete-coordinator-self' || (input.action === 'approve' && worker.ownerRole === 'coordinator-self')) {
+      if (input.action === 'grant-permission') {
+        if (
+          worker.status !== 'awaiting-customer' ||
+          !worker.pendingQuestion ||
+          worker.pendingQuestion.stopReason !== 'permission-approval' ||
+          worker.pendingQuestion.questionId !== input.questionId ||
+          worker.pendingQuestion.dispatchId !== worker.dispatchId ||
+          worker.pendingQuestion.round !== worker.currentRound
+        ) {
+          return uiErr('RECEIPT_INVALID_OR_EXPIRED', '当前没有匹配的权限审批等待项，回执无效。')
+        }
+      } else if (input.action === 'reply-question') {
+        if (
+          !worker.pendingQuestion ||
+          worker.pendingQuestion.stopReason === 'permission-approval' ||
+          worker.pendingQuestion.questionId !== input.questionId ||
+          worker.pendingQuestion.dispatchId !== worker.dispatchId ||
+          worker.pendingQuestion.round !== worker.currentRound
+        ) {
+          return uiErr('RECEIPT_INVALID_OR_EXPIRED', '当前没有匹配的普通提问等待项，无法用普通答复代替客户审批。')
+        }
+        if (!input.replyText?.trim()) {
+          return uiErr('INVALID_INPUT', '答复提问必须提供明确的答复文本。')
+        }
+      } else if (
+        input.action === 'complete-coordinator-self' ||
+        (input.action === 'approve' && worker.ownerRole === 'coordinator-self')
+      ) {
         if (worker.ownerRole !== 'coordinator-self') {
           return uiErr('INVALID_INPUT', '该动作仅适用于主会话自己的自改行。')
+        }
+        if (worker.status !== 'awaiting-coordinator-review' && worker.status !== 'running') {
+          return uiErr('RECEIPT_INVALID_OR_EXPIRED', '主会话自改行当前不在可结束状态，旧回执已失效。')
+        }
+        if (worker.pendingQuestion !== null) {
+          return uiErr('RECEIPT_INVALID_OR_EXPIRED', '当前存在未决提问或确认请求，请先处理后再结束自改行。')
         }
         if (run.coordinatorSelfBusy) {
           return uiErr('COORDINATOR_SELF_ROW_BUSY', '主会话仍有未完成的写入或命令正在执行，暂不能结束该行并放行下游。')
         }
-        if (planItem && !planItem.writeScope.onlyListedFiles && worker.extraUnlistedFiles.length > 0 && !input.extraFilesReason?.trim()) {
+        if (
+          planItem &&
+          !planItem.writeScope.onlyListedFiles &&
+          worker.extraUnlistedFiles.length > 0 &&
+          !input.extraFilesReason?.trim()
+        ) {
           return uiErr('EXTRA_FILES_REASON_REQUIRED', '改了清单以外的空闲文件，结束前必须写明多改原因。')
         }
       } else if (input.action === 'approve') {
+        if (worker.status !== 'awaiting-coordinator-review' || worker.pendingQuestion !== null) {
+          return uiErr('RECEIPT_INVALID_OR_EXPIRED', '该子任务当前不处于等待验收状态，旧验收回执已失效。')
+        }
         if (worker.unconfirmedReportHold && input.decisionSource === 'coordinator-tool') {
           return uiErr('RECEIPT_INVALID_OR_EXPIRED', '正式交回尚在核对保留状态，不能自动放行下游或重跑。')
         }
-        if (planItem && !planItem.writeScope.onlyListedFiles && worker.extraUnlistedFiles.length > 0 && !input.extraFilesReason?.trim()) {
+        if (
+          planItem &&
+          !planItem.writeScope.onlyListedFiles &&
+          worker.extraUnlistedFiles.length > 0 &&
+          !input.extraFilesReason?.trim()
+        ) {
           return uiErr('EXTRA_FILES_REASON_REQUIRED', '子任务改动了清单外空闲文件，验收通过时必须附带理由说明。')
         }
       } else if (input.action === 'rework') {
+        if (worker.status !== 'awaiting-coordinator-review' || worker.pendingQuestion !== null) {
+          return uiErr('RECEIPT_INVALID_OR_EXPIRED', '该子任务当前不处于等待验收状态，无法使用旧回执退回重做。')
+        }
         if (!input.reason?.trim()) {
           return uiErr('INVALID_INPUT', '退回重做必须写明具体修改要求。')
         }
         if (input.decisionSource === 'coordinator-tool' && worker.reworkCount >= ORCHESTRATION_MAX_AUTO_REWORK_ROUNDS) {
-          run.workers[workerIdx] = { ...worker, status: 'awaiting-customer' }
+          invalidateReceipts(run, (r) => r.taskId === worker.taskId)
+          const stalledWorker: OrchestrationWorkerNode = {
+            ...worker,
+            status: 'awaiting-customer',
+            waitingForLabel: '已达 2 次自动退回上限，等待客户拍板',
+          }
+          run.workers[workerIdx] = stalledWorker
           emit({
             type: 'customer-attention-required',
             sessionRevision: reader.getSessionRevision(),
@@ -1069,24 +1761,58 @@ export function createMockOrchestrationService(reader: MockOrchestrationStateRea
           })
           return uiErr('REWORK_LIMIT_REACHED', '同一子任务自动退回已达 2 次上限，请由客户决定后续操作。')
         }
-      } else if (input.action === 'reply-question') {
-        if (!input.replyText?.trim()) {
-          return uiErr('INVALID_INPUT', '答复提问必须提供明确的答复文本。')
-        }
       }
 
       run.receipts.set(receipt.receiptId, { ...receipt, consumed: true })
       const actorLabel = input.decisionSource === 'coordinator-tool' ? '主会话' : '客户'
 
-      if (input.action === 'reply-question') {
-        run.workers[workerIdx] = {
+      if (input.action === 'grant-permission') {
+        const nextWorker: OrchestrationWorkerNode = {
           ...worker,
           status: 'running',
           pendingQuestion: null,
+          waitingForLabel: null,
         }
+        run.workers[workerIdx] = nextWorker
+        run.lastDecisionNotice = `已由客户明确批准 #${worker.taskId} 权限请求并继续执行`
+        const detail = toRunDetail(run)
+        emit({
+          type: 'worker-updated',
+          sessionRevision: reader.getSessionRevision(),
+          runId: run.summary.runId,
+          worker: cloneWorker(nextWorker),
+        })
+        return uiOk<OrchestrationHandleSubtaskDecisionResult>({
+          accepted: true,
+          runId: run.summary.runId,
+          taskId: worker.taskId,
+          dispatchId: worker.dispatchId,
+          action: input.action,
+          decidedByLabel: actorLabel,
+          writeLockReleased: false,
+          startedNextTaskIds: [],
+          reworkCount: worker.reworkCount,
+          reworkLimitReached: false,
+          run: detail,
+        })
+      }
+
+      if (input.action === 'reply-question') {
+        const nextWorker: OrchestrationWorkerNode = {
+          ...worker,
+          status: 'running',
+          pendingQuestion: null,
+          waitingForLabel: null,
+        }
+        run.workers[workerIdx] = nextWorker
         run.lastDecisionNotice = `已由${actorLabel}答复 #${worker.taskId} 提问：${input.replyText!.trim()}`
         const detail = toRunDetail(run)
-        emit({ type: 'worker-updated', sessionRevision: reader.getSessionRevision(), runId: run.summary.runId, worker: run.workers[workerIdx]! })
+        emit({
+          type: 'worker-updated',
+          sessionRevision: reader.getSessionRevision(),
+          runId: run.summary.runId,
+          worker: cloneWorker(nextWorker),
+        })
         return uiOk<OrchestrationHandleSubtaskDecisionResult>({
           accepted: true,
           runId: run.summary.runId,
@@ -1103,18 +1829,26 @@ export function createMockOrchestrationService(reader: MockOrchestrationStateRea
       }
 
       if (input.action === 'rework') {
+        invalidateReceipts(run, (r) => r.taskId === worker.taskId)
         const nextRework = worker.reworkCount + 1
-        run.workers[workerIdx] = {
+        const nextWorker: OrchestrationWorkerNode = {
           ...worker,
           status: 'reworking',
           reworkCount: nextRework,
           currentRound: worker.currentRound + 1,
           formalReportReceived: false,
           informalFallbackReport: false,
+          pendingQuestion: null,
         }
+        run.workers[workerIdx] = nextWorker
         run.lastDecisionNotice = `第 ${nextRework}/2 轮退回原会话重做（${actorLabel}）：${input.reason!.trim()}`
         const detail = toRunDetail(run)
-        emit({ type: 'worker-updated', sessionRevision: reader.getSessionRevision(), runId: run.summary.runId, worker: run.workers[workerIdx]! })
+        emit({
+          type: 'worker-updated',
+          sessionRevision: reader.getSessionRevision(),
+          runId: run.summary.runId,
+          worker: cloneWorker(nextWorker),
+        })
         return uiOk<OrchestrationHandleSubtaskDecisionResult>({
           accepted: true,
           runId: run.summary.runId,
@@ -1130,22 +1864,27 @@ export function createMockOrchestrationService(reader: MockOrchestrationStateRea
         })
       }
 
-      // 验收通过或结束主会话自改行：释放写锁并由宿主推进下游任务
+      // 验收通过或结束主会话自改行：作废同任务其余旧回执、释放写锁并推进下游排队任务
+      invalidateReceipts(run, (r) => r.taskId === worker.taskId)
       run.workers[workerIdx] = {
         ...worker,
         status: 'completed',
         writeLockHeld: false,
         unconfirmedReportHold: false,
+        pendingQuestion: null,
+        waitingForLabel: null,
       }
-      run.coordinatorSelfReminderCount = 0
-      run.coordinatorSelfNeedsCustomerPrompt = false
+      if (worker.ownerRole === 'coordinator-self') {
+        run.coordinatorSelfReminderCount = 0
+        run.coordinatorSelfNeedsCustomerPrompt = false
+      }
       run.lastDecisionNotice = `已由${actorLabel}验收通过 #${worker.taskId}${input.reason ? ` · ${input.reason}` : ''}`
       const startedNext = startRunnableTasks(run, lease)
       if (run.workers.every((w) => w.status === 'completed')) {
         run.summary = { ...run.summary, status: 'completed' }
       }
       const detail = toRunDetail(run)
-      emit({ type: 'run-updated', sessionRevision: reader.getSessionRevision(), run: detail })
+      emit({ type: 'run-updated', sessionRevision: reader.getSessionRevision(), run: cloneSummary(detail) })
       return uiOk<OrchestrationHandleSubtaskDecisionResult>({
         accepted: true,
         runId: run.summary.runId,
@@ -1164,22 +1903,45 @@ export function createMockOrchestrationService(reader: MockOrchestrationStateRea
     async sendMessageToSession(input: OrchestrationSendMessageInput) {
       const lease = requireAuth()
       if (!lease) return unauthErr()
+      const slot = currentSlot(lease)!
+      const proj = resolveOwnedProject(input.projectId, lease)
+      if (!proj) return uiErr('PROJECT_NOT_FOUND', '未找到对应的项目工作区。')
       if (!input.text.trim()) return uiErr('INVALID_INPUT', '传话内容不能为空。')
       if (EXTERNAL_DESKTOP_PREFIXES.some((prefix) => input.recipientHandle.startsWith(prefix))) {
         return uiErr('CHANNEL_UNSUPPORTED', '外部独立桌面端无法接收传话。')
       }
+
       const resolved = resolveSessionByHandle(input.recipientHandle, lease)
-      let channel: OrchestrationSessionChannel = resolved?.session.channel ?? 'native-chat'
-      if (!resolved && input.runId) {
-        const run = resolveOwnedRun(input.runId, lease)
-        const matchedWorker = run?.workers.find((w) => w.targetSessionHandle === input.recipientHandle)
-        if (!matchedWorker) return uiErr('SESSION_NOT_FOUND', '未找到目标会话，传话未发出。')
-        channel = matchedWorker.channel
-      } else if (!resolved) {
-        return uiErr('SESSION_NOT_FOUND', '未找到目标会话，传话未发出。')
+      let channel: OrchestrationSessionChannel = 'native-chat'
+      if (resolved) {
+        if (resolved.project.projectId !== proj.projectId) {
+          return uiErr('OUTSIDE_PROJECT_SCOPE', '收件会话不属于当前项目工作区，禁止跨项目传话。')
+        }
+        if (resolved.session.busyState === 'closed') {
+          return uiErr('SESSION_NOT_FOUND', '收件会话已关闭，传话未发出。')
+        }
+        channel = resolved.session.channel
+      } else {
+        const matched = findOwnedWorkerForMessageOrSwitch(
+          proj.projectId,
+          input.recipientHandle,
+          lease,
+          input.runId,
+          input.taskId,
+        )
+        if (matched) {
+          channel = matched.worker.channel
+        } else {
+          const contMeta = continuedSessions.get(`${slot}:${proj.projectId}:${input.recipientHandle}`)
+          if (!contMeta) {
+            return uiErr('SESSION_NOT_FOUND', '未找到目标会话，传话未发出。')
+          }
+          channel = contMeta.channel
+        }
       }
 
       const now = nowIso()
+      const curRev = reader.getSessionRevision()
       const msg: OrchestrationMessageRecord = {
         messageId: nextId('msg'),
         runId: input.runId ?? null,
@@ -1194,21 +1956,34 @@ export function createMockOrchestrationService(reader: MockOrchestrationStateRea
         createdAt: now,
         updatedAt: now,
       }
-      standaloneMessages.set(`${msg.messageId}:${msg.recipientHandle}`, msg)
+      standaloneMessages.set(`${msg.messageId}:${msg.recipientHandle}`, {
+        ownerSlot: slot,
+        sessionRevision: curRev,
+        record: cloneMessage(msg),
+      })
       if (input.runId) {
         const run = resolveOwnedRun(input.runId, lease)
-        if (run) run.messages.push(msg)
+        if (run && run.summary.projectId === proj.projectId) {
+          run.messages.push(cloneMessage(msg))
+        }
       }
-      emit({ type: 'message-status-changed', sessionRevision: reader.getSessionRevision(), message: msg })
-      return uiOk(msg)
+      emit({
+        type: 'message-status-changed',
+        sessionRevision: curRev,
+        message: cloneMessage(msg),
+      })
+      return uiOk(cloneMessage(msg))
     },
 
     async getMessageStatus(input) {
       const lease = requireAuth()
       if (!lease) return unauthErr()
-      const msg = standaloneMessages.get(`${input.messageId}:${input.recipientHandle}`)
-      if (!msg) return uiErr('MESSAGE_NOT_FOUND', '未找到该条消息对指定收件方的投递状态。')
-      return uiOk({ ...msg })
+      const slot = currentSlot(lease)!
+      const entry = standaloneMessages.get(`${input.messageId}:${input.recipientHandle}`)
+      if (!entry || entry.ownerSlot !== slot || entry.sessionRevision !== reader.getSessionRevision()) {
+        return uiErr('MESSAGE_NOT_FOUND', '未找到该条消息对指定收件方的投递状态。')
+      }
+      return uiOk(cloneMessage(entry.record))
     },
 
     async keepWorkerOpen(input) {
@@ -1231,7 +2006,12 @@ export function createMockOrchestrationService(reader: MockOrchestrationStateRea
         ? { ...worker, autoCloseState: 'retained', autoCloseRemainingMs: null, retainedReason: 'customer-kept' }
         : { ...worker, autoCloseState: 'active-countdown', autoCloseRemainingMs: 120_000, retainedReason: null }
       run.workers[idx] = next
-      emit({ type: 'worker-updated', sessionRevision: reader.getSessionRevision(), runId: input.runId, worker: next })
+      emit({
+        type: 'worker-updated',
+        sessionRevision: reader.getSessionRevision(),
+        runId: input.runId,
+        worker: cloneWorker(next),
+      })
       return uiOk<OrchestrationKeepWorkerOpenResult>({
         runId: input.runId,
         taskId: input.taskId,
@@ -1253,7 +2033,12 @@ export function createMockOrchestrationService(reader: MockOrchestrationStateRea
         ? worker
         : { ...worker, autoCloseState: 'retained', autoCloseRemainingMs: null, retainedReason: 'customer-intervened' }
       run.workers[idx] = next
-      emit({ type: 'worker-updated', sessionRevision: reader.getSessionRevision(), runId: input.runId, worker: next })
+      emit({
+        type: 'worker-updated',
+        sessionRevision: reader.getSessionRevision(),
+        runId: input.runId,
+        worker: cloneWorker(next),
+      })
       return uiOk<OrchestrationInterveneResult>({
         runId: input.runId,
         taskId: input.taskId,
@@ -1278,10 +2063,22 @@ export function createMockOrchestrationService(reader: MockOrchestrationStateRea
         const idx = run.workers.findIndex((w) => w.taskId === input.taskId)
         if (idx < 0) return uiErr('TASK_NOT_FOUND', '未找到要停止的子任务。')
         const worker = run.workers[idx]!
+        invalidateReceipts(run, (r) => r.taskId === worker.taskId)
         if (worker.status === 'stopping-unconfirmed') {
           unconfirmedTaskIds.push(worker.taskId)
         } else {
-          run.workers[idx] = { ...worker, status: 'stopped-by-customer', writeLockHeld: false }
+          run.workers[idx] = {
+            ...worker,
+            status: 'stopped-by-customer',
+            writeLockHeld: false,
+            pendingQuestion: null,
+            pendingReopenConfirm: null,
+            unconfirmedReportHold: false,
+            waitingForLabel: null,
+          }
+          if (worker.ownerRole === 'coordinator-self') {
+            run.coordinatorSelfNeedsCustomerPrompt = false
+          }
           stoppedTaskIds.push(worker.taskId)
           if (worker.namedExistingSession || input.stopDispatchOnlyForBorrowedSession) {
             originalConversationPreserved = true
@@ -1290,23 +2087,48 @@ export function createMockOrchestrationService(reader: MockOrchestrationStateRea
           run.lastDecisionNotice = `#${worker.taskId} 子任务已由客户手动停止（保留已有改动/输出）`
         }
       } else {
+        if (run.latestPlan) {
+          invalidateReceipts(run, (r) => r.taskId === run.latestPlan!.planId)
+          run.latestPlan = null
+        }
         if (input.includeActiveWorkers) {
           for (let i = 0; i < run.workers.length; i += 1) {
             const w = run.workers[i]!
+            invalidateReceipts(run, (r) => r.taskId === w.taskId)
             if (w.status === 'stopping-unconfirmed') {
               unconfirmedTaskIds.push(w.taskId)
-            } else if (w.status === 'running' || w.status === 'reworking' || w.status === 'queued' || w.status === 'awaiting-customer') {
-              run.workers[i] = { ...w, status: 'stopped-by-customer', writeLockHeld: false }
+            } else if (!TERMINAL_WORKER_STATUSES.has(w.status)) {
+              run.workers[i] = {
+                ...w,
+                status: 'stopped-by-customer',
+                writeLockHeld: false,
+                pendingQuestion: null,
+                pendingReopenConfirm: null,
+                unconfirmedReportHold: false,
+                waitingForLabel: null,
+              }
               stoppedTaskIds.push(w.taskId)
               if (w.namedExistingSession || input.stopDispatchOnlyForBorrowedSession) {
                 originalConversationPreserved = true
               }
             }
           }
+          run.coordinatorSelfNeedsCustomerPrompt = false
+        } else {
+          for (const w of run.workers) {
+            if (w.status === 'stopping-unconfirmed') {
+              unconfirmedTaskIds.push(w.taskId)
+              invalidateReceipts(run, (r) => r.taskId === w.taskId)
+            }
+          }
         }
-        run.summary = {
-          ...run.summary,
-          status: unconfirmedTaskIds.length > 0 ? 'running' : 'stopped',
+
+        const hasRemainingUnfinishedWorkers = run.workers.some((w) => !TERMINAL_WORKER_STATUSES.has(w.status))
+        if (unconfirmedTaskIds.length > 0 || (run.workers.length > 0 && hasRemainingUnfinishedWorkers)) {
+          run.summary = { ...run.summary, status: 'running' }
+        } else {
+          invalidateReceipts(run)
+          run.summary = { ...run.summary, status: 'stopped' }
         }
       }
 
@@ -1318,7 +2140,7 @@ export function createMockOrchestrationService(reader: MockOrchestrationStateRea
         : `仍有 ${unconfirmedTaskIds.length} 项子任务处于停清待确认状态，尚未全部停止。`
 
       const detail = toRunDetail(run)
-      emit({ type: 'run-updated', sessionRevision: reader.getSessionRevision(), run: detail })
+      emit({ type: 'run-updated', sessionRevision: reader.getSessionRevision(), run: cloneSummary(detail) })
       return uiOk<OrchestrationStopResult>({
         runId: run.summary.runId,
         stoppedTaskIds,
@@ -1336,16 +2158,44 @@ export function createMockOrchestrationService(reader: MockOrchestrationStateRea
       if (!lease) return unauthErr()
       const run = resolveOwnedRun(input.runId, lease)
       if (!run) return uiErr('RUN_NOT_FOUND', '未找到对应的派活记录。')
+      if (
+        run.summary.status === 'stopped' ||
+        run.summary.status === 'completed' ||
+        run.summary.status === 'failed'
+      ) {
+        return uiErr('RECEIPT_INVALID_OR_EXPIRED', '当前派活任务已停止或已结束，不能再新开子会话。')
+      }
+
       const idx = run.workers.findIndex((w) => w.taskId === input.taskId)
       if (idx < 0) return uiErr('TASK_NOT_FOUND', '未找到对应的子任务。')
       const worker = run.workers[idx]!
-      if (!worker.pendingReopenConfirm || worker.pendingReopenConfirm.dispatchId !== input.dispatchId) {
+      if (
+        worker.status !== 'awaiting-customer' ||
+        !worker.pendingReopenConfirm ||
+        worker.pendingReopenConfirm.dispatchId !== input.dispatchId ||
+        worker.dispatchId !== input.dispatchId
+      ) {
         return uiErr('INVALID_INPUT', '当前没有等待确认的重开新会话请求。')
       }
 
       if (!input.confirmed) {
-        run.workers[idx] = { ...worker, pendingReopenConfirm: null, status: 'stopped-by-customer' }
+        invalidateReceipts(run, (r) => r.taskId === worker.taskId)
+        const stoppedWorker: OrchestrationWorkerNode = {
+          ...worker,
+          pendingReopenConfirm: null,
+          pendingQuestion: null,
+          status: 'stopped-by-customer',
+          writeLockHeld: false,
+          waitingForLabel: null,
+        }
+        run.workers[idx] = stoppedWorker
         const detail = toRunDetail(run)
+        emit({
+          type: 'worker-updated',
+          sessionRevision: reader.getSessionRevision(),
+          runId: input.runId,
+          worker: cloneWorker(stoppedWorker),
+        })
         return uiOk<OrchestrationConfirmFreshReopenResult>({
           runId: input.runId,
           taskId: input.taskId,
@@ -1358,14 +2208,68 @@ export function createMockOrchestrationService(reader: MockOrchestrationStateRea
         })
       }
 
-      run.workers[idx] = {
+      if (preflightChangedRuns.has(run.summary.runId)) {
+        return uiErr('PREFLIGHT_CONTEXT_CHANGED', '账号、工作区、计费来源或权限状态已变化，已拦截重开新会话。')
+      }
+
+      const proj = resolveOwnedProject(run.summary.projectId, lease)
+      if (!proj) return uiErr('PROJECT_NOT_FOUND', '未找到对应的项目工作区。')
+
+      const livePrecheck = installStatusFor(worker.providerId, worker.channel)
+      if (
+        livePrecheck.installStatus === 'not-installed' ||
+        livePrecheck.installStatus === 'community-uninstalled'
+      ) {
+        return uiErr('TOOL_NOT_INSTALLED', `${livePrecheck.providerDisplayName} 当前未安装，无法重开执行。`, {
+          actionHint: 'install-tool',
+        })
+      }
+
+      const planItem = run.planItemsByTaskId.get(worker.taskId)
+      if (
+        planItem &&
+        planItem.writeScope.mode !== 'readonly' &&
+        worker.permissionCeiling === 'ask' &&
+        !(providerAskVerified.get(worker.providerId) ?? false)
+      ) {
+        return uiErr('PERMISSION_CEILING_UNVERIFIED', '询问模式尚未实证，暂不能重开执行写入任务。')
+      }
+
+      invalidateReceipts(run, (r) => r.taskId === worker.taskId)
+
+      const newSessionHandle =
+        worker.channel === 'embedded-terminal'
+          ? `embedded-terminal-reopened-${worker.providerId}-${worker.taskId}-${++seq}`
+          : `structured-agent-session-reopened-${worker.providerId}-${worker.taskId}-${++seq}`
+
+      const lockConflictReason = planItem
+        ? hasLockConflictForTask(run, worker.taskId, planItem, proj, lease)
+        : null
+
+      const nextWorker: OrchestrationWorkerNode = {
         ...worker,
+        targetSessionHandle: newSessionHandle,
+        namedExistingSession: false,
+        namedSessionBadge: null,
         pendingReopenConfirm: null,
-        status: 'reworking',
+        pendingQuestion: null,
+        unconfirmedReportHold: false,
+        formalReportReceived: false,
+        informalFallbackReport: false,
+        status: lockConflictReason ? 'queued' : 'reworking',
+        writeLockHeld: lockConflictReason ? false : Boolean(planItem && planItem.writeScope.mode !== 'readonly'),
+        waitingForLabel: lockConflictReason,
+        currentRound: worker.currentRound + 1,
         reworkCount: worker.reworkCount + 1,
       }
+      run.workers[idx] = nextWorker
       const detail = toRunDetail(run)
-      emit({ type: 'worker-updated', sessionRevision: reader.getSessionRevision(), runId: input.runId, worker: run.workers[idx]! })
+      emit({
+        type: 'worker-updated',
+        sessionRevision: reader.getSessionRevision(),
+        runId: input.runId,
+        worker: cloneWorker(nextWorker),
+      })
       return uiOk<OrchestrationConfirmFreshReopenResult>({
         runId: input.runId,
         taskId: input.taskId,
@@ -1388,47 +2292,69 @@ export function createMockOrchestrationService(reader: MockOrchestrationStateRea
       const lease = requireAuth()
       if (!lease) return unauthErr()
       const hasFunds = reader.hasAvailableFunds ? reader.hasAvailableFunds() : true
-      const ownDeepSeek = reader.isOwnDeepSeekCredentialConfigured ? reader.isOwnDeepSeekCredentialConfigured(lease) : false
+      const ownDeepSeek = reader.isOwnDeepSeekCredentialConfigured
+        ? reader.isOwnDeepSeekCredentialConfigured(lease)
+        : false
 
-      const nonXingmangCandidates: OrchestrationSwitchCandidate[] = [
+      interface RawSwitchCandidate {
+        readonly providerId: string
+        readonly displayName: string
+        readonly channel: OrchestrationSessionChannel
+        readonly billingSource: OrchestrationBillingSourceInfo
+      }
+
+      const rawNonXingmangCandidates: RawSwitchCandidate[] = [
         {
           providerId: 'claude',
           displayName: 'Claude Code',
           channel: 'embedded-terminal',
           billingSource: makeBillingInfo('official-account', lease.siteId),
-          sourceChangedNotice: '将改走你的官方账号（不扣星芒余额）',
         },
       ]
       if (ownDeepSeek) {
-        nonXingmangCandidates.push({
+        rawNonXingmangCandidates.push({
           providerId: 'dsh',
           displayName: 'DeepSeek Harness',
           channel: 'native-chat',
           billingSource: makeBillingInfo('customer-own-deepseek', lease.siteId),
-          sourceChangedNotice: '将改走你的 DeepSeek 凭据（不扣星芒余额）',
         })
       }
 
-      const xingmangCandidatesPool: readonly OrchestrationSwitchCandidate[] = [
+      const rawXingmangPool: readonly RawSwitchCandidate[] = [
         {
           providerId: 'claude',
           displayName: 'Claude Code',
           channel: 'native-chat',
           billingSource: makeBillingInfo('xingmang-account', lease.siteId),
-          sourceChangedNotice: null,
         },
         {
           providerId: 'codex',
           displayName: 'Codex',
           channel: 'native-chat',
           billingSource: makeBillingInfo('xingmang-account', lease.siteId),
-          sourceChangedNotice: null,
         },
-        ...nonXingmangCandidates,
+        ...rawNonXingmangCandidates,
       ]
-      const xingmangSwitchCandidates: OrchestrationSwitchCandidate[] = hasFunds
-        ? xingmangCandidatesPool.filter((c) => c.providerId !== input.currentProviderId)
-        : nonXingmangCandidates.filter((c) => c.providerId !== input.currentProviderId)
+
+      const toPublicCandidate = (c: RawSwitchCandidate): OrchestrationSwitchCandidate => ({
+        providerId: c.providerId,
+        displayName: c.displayName,
+        channel: c.channel,
+        billingSource: { ...c.billingSource },
+        sourceChangedNotice: formatSourceChangedNotice(c.billingSource.kind, input.currentBillingSourceKind),
+      })
+
+      const isInstalledAndDifferent = (c: RawSwitchCandidate): boolean =>
+        c.providerId !== input.currentProviderId &&
+        installStatusFor(c.providerId, c.channel).installStatus === 'installed'
+
+      const nonXingmangCandidates = rawNonXingmangCandidates
+        .filter(isInstalledAndDifferent)
+        .map(toPublicCandidate)
+
+      const generalCandidates = (hasFunds ? rawXingmangPool : rawNonXingmangCandidates)
+        .filter(isInstalledAndDifferent)
+        .map(toPublicCandidate)
 
       const providerLabel = PROVIDER_DISPLAY_NAMES[input.currentProviderId] ?? input.currentProviderId
 
@@ -1449,7 +2375,8 @@ export function createMockOrchestrationService(reader: MockOrchestrationStateRea
 
       if (input.category === 'insufficient-balance') {
         const isXingmang = input.currentBillingSourceKind === 'xingmang-account'
-        const filtered = isXingmang ? nonXingmangCandidates.filter((c) => c.providerId !== input.currentProviderId) : xingmangSwitchCandidates
+        // 规格 §11：余额不足时「换一家」仅列出不扣星芒余额且已安装的候选，无则不列
+        const nonBalanceCandidates = nonXingmangCandidates.filter((c) => !c.billingSource.deductsXingmangBalance)
         return uiOk<OrchestrationInterruptionGuidance>({
           kind: 'insufficient-balance',
           providerId: input.currentProviderId,
@@ -1460,8 +2387,8 @@ export function createMockOrchestrationService(reader: MockOrchestrationStateRea
           lastStepNotice: '已完成部分与历史对话已保留。',
           allowRetry: true,
           allowTopup: isXingmang,
-          allowSwitchProvider: filtered.length > 0,
-          switchCandidates: filtered,
+          allowSwitchProvider: nonBalanceCandidates.length > 0,
+          switchCandidates: nonBalanceCandidates,
           autoSwitched: false,
         })
       }
@@ -1475,8 +2402,8 @@ export function createMockOrchestrationService(reader: MockOrchestrationStateRea
           lastStepNotice: '最后一步状态未确认，不会自动重做。',
           allowRetry: true,
           allowTopup: false,
-          allowSwitchProvider: xingmangSwitchCandidates.length > 0,
-          switchCandidates: xingmangSwitchCandidates,
+          allowSwitchProvider: generalCandidates.length > 0,
+          switchCandidates: generalCandidates,
           autoSwitched: false,
         })
       }
@@ -1496,8 +2423,8 @@ export function createMockOrchestrationService(reader: MockOrchestrationStateRea
         lastStepNotice: '最后一步状态未确认，不会自动补跑。',
         allowRetry: true,
         allowTopup: false,
-        allowSwitchProvider: xingmangSwitchCandidates.length > 0,
-        switchCandidates: xingmangSwitchCandidates,
+        allowSwitchProvider: generalCandidates.length > 0,
+        switchCandidates: generalCandidates,
         autoSwitched: false,
       })
     },
@@ -1505,16 +2432,78 @@ export function createMockOrchestrationService(reader: MockOrchestrationStateRea
     async switchProviderContinue(input: OrchestrationProviderSwitchInput) {
       const lease = requireAuth()
       if (!lease) return unauthErr()
+      const slot = currentSlot(lease)!
+      const proj = resolveOwnedProject(input.projectId, lease)
+      if (!proj) return uiErr('PROJECT_NOT_FOUND', '未找到对应的项目工作区。')
       if (!input.confirmedByCustomer) {
         return uiErr('CUSTOMER_CONFIRMATION_REQUIRED', '必须由客户亲自确认换一家 AI 接着做后才会发起切换。')
       }
       if (input.fromProviderId === input.toProviderId) {
         return uiErr('INVALID_INPUT', '请改选另一家不同的 AI 工具继续执行。')
       }
+      if (EXTERNAL_DESKTOP_PREFIXES.some((prefix) => input.sourceSessionHandle.startsWith(prefix))) {
+        return uiErr('CHANNEL_UNSUPPORTED', '外部独立桌面端不支持跨 AI 切换续接。')
+      }
+
+      let channel: OrchestrationSessionChannel | null = null
+      let sourceCeiling: ChatPermissionMode | null = null
+      let matchedProjectSessionIdx = -1
+      let matchedWorkerMatch: { readonly run: InternalRunState; readonly workerIdx: number } | null = null
+      const continuedSlot = `${slot}:${proj.projectId}:${input.sourceSessionHandle}`
+      const matchedContinued = continuedSessions.get(continuedSlot)
 
       const resolved = resolveSessionByHandle(input.sourceSessionHandle, lease)
-      const channel: OrchestrationSessionChannel = resolved?.session.channel ?? 'native-chat'
-      const { applied, downgraded } = clampPermissionCeiling(input.requestedPermissionMode, input.toProviderId)
+      if (resolved) {
+        if (resolved.project.projectId !== proj.projectId) {
+          return uiErr('OUTSIDE_PROJECT_SCOPE', '所选源会话不属于当前项目工作区。')
+        }
+        if (resolved.session.busyState === 'closed') {
+          return uiErr('SESSION_NOT_FOUND', '原会话已关闭，无法在此会话中继续切换。')
+        }
+        channel = resolved.session.channel
+        sourceCeiling = resolved.session.effectivePermissionCeiling
+        matchedProjectSessionIdx = proj.sessions.findIndex(
+          (s) => s.dispatchTargetHandle === input.sourceSessionHandle,
+        )
+      } else {
+        const workerMatch = findOwnedWorkerForMessageOrSwitch(
+          proj.projectId,
+          input.sourceSessionHandle,
+          lease,
+          input.runId,
+          input.taskId,
+        )
+        if (workerMatch) {
+          const wIdx = workerMatch.run.workers.findIndex((w) => w.taskId === workerMatch.worker.taskId)
+          channel = workerMatch.worker.channel
+          sourceCeiling = workerMatch.worker.permissionCeiling
+          matchedWorkerMatch = { run: workerMatch.run, workerIdx: wIdx }
+        } else if (matchedContinued) {
+          channel = matchedContinued.channel
+          sourceCeiling = matchedContinued.effectivePermissionCeiling
+        }
+      }
+
+      if (!channel || !sourceCeiling) {
+        return uiErr('SESSION_NOT_FOUND', '未找到要换 AI 接着做的原会话，请重新选择有效会话。')
+      }
+
+      const targetPrecheck = installStatusFor(input.toProviderId, channel)
+      if (
+        targetPrecheck.installStatus === 'not-installed' ||
+        targetPrecheck.installStatus === 'community-uninstalled'
+      ) {
+        return uiErr(
+          'TOOL_NOT_INSTALLED',
+          `${targetPrecheck.providerDisplayName} 尚未安装，请先安装或改选其他已装 AI 工具。`,
+          { actionHint: 'install-tool' },
+        )
+      }
+
+      const cappedRequested = minStrictPermission(input.requestedPermissionMode, sourceCeiling)
+      const { applied } = clampPermissionCeiling(cappedRequested, input.toProviderId)
+      const downgraded = applied !== input.requestedPermissionMode
+
       const continuationMode: OrchestrationProviderSwitchResult['continuationMode'] =
         channel === 'native-chat' ? 'same-conversation' : 'new-session-with-summary'
       const omittedEarly = (input.transcriptTotalChars ?? 0) > ORCHESTRATION_HANDOFF_BUDGETS.inlineTranscriptMaxChars
@@ -1538,6 +2527,42 @@ export function createMockOrchestrationService(reader: MockOrchestrationStateRea
           ? input.sourceSessionHandle
           : `embedded-terminal-${input.toProviderId}-continued-${++seq}`
       const toDisplayName = PROVIDER_DISPLAY_NAMES[input.toProviderId] ?? input.toProviderId
+      const billingSource = makeBillingInfo(input.toBillingSourceKind, lease.siteId)
+
+      const sourceSegSlot = `${slot}:${proj.projectId}:${input.sourceSessionHandle}`
+      const nextSegmentIndex = (sessionSegmentCounters.get(sourceSegSlot) ?? 1) + 1
+      const targetSegSlot = `${slot}:${proj.projectId}:${targetHandle}`
+      sessionSegmentCounters.set(sourceSegSlot, nextSegmentIndex)
+      sessionSegmentCounters.set(targetSegSlot, nextSegmentIndex)
+
+      if (matchedProjectSessionIdx >= 0 && continuationMode === 'same-conversation') {
+        const curSession = proj.sessions[matchedProjectSessionIdx]!
+        proj.sessions[matchedProjectSessionIdx] = {
+          ...curSession,
+          providerId: input.toProviderId,
+          providerDisplayName: toDisplayName,
+          billingSource,
+          effectivePermissionCeiling: applied,
+        }
+      }
+      if (matchedWorkerMatch && matchedWorkerMatch.workerIdx >= 0) {
+        const curWorker = matchedWorkerMatch.run.workers[matchedWorkerMatch.workerIdx]!
+        matchedWorkerMatch.run.workers[matchedWorkerMatch.workerIdx] = {
+          ...curWorker,
+          providerId: input.toProviderId,
+          providerDisplayName: toDisplayName,
+          billingSource,
+          permissionCeiling: applied,
+          targetSessionHandle: targetHandle,
+          namedExistingSession: continuationMode === 'same-conversation' ? curWorker.namedExistingSession : false,
+          namedSessionBadge: continuationMode === 'same-conversation' ? curWorker.namedSessionBadge : null,
+        }
+      }
+      continuedSessions.set(`${slot}:${proj.projectId}:${targetHandle}`, {
+        channel,
+        effectivePermissionCeiling: applied,
+        providerId: input.toProviderId,
+      })
 
       return uiOk<OrchestrationProviderSwitchResult>({
         switched: true,
@@ -1548,9 +2573,9 @@ export function createMockOrchestrationService(reader: MockOrchestrationStateRea
         permissionModeApplied: applied,
         permissionDowngraded: downgraded,
         billingSegment: {
-          segmentIndex: 2,
+          segmentIndex: nextSegmentIndex,
           providerId: input.toProviderId,
-          billingSource: makeBillingInfo(input.toBillingSourceKind, lease.siteId),
+          billingSource,
         },
         budgets: ORCHESTRATION_HANDOFF_BUDGETS,
         omittedEarlyHistory: omittedEarly,
@@ -1568,7 +2593,7 @@ export function createMockOrchestrationService(reader: MockOrchestrationStateRea
         droppedItems,
         customerNotice:
           continuationMode === 'same-conversation'
-            ? `已在当前对话内切换至 ${toDisplayName} 接着做${downgraded ? '（权限已按目标工具上限保守收紧）' : ''}。`
+            ? `已在当前对话内切换至 ${toDisplayName} 接着做${downgraded ? '（权限已按原上限与目标工具上限保守收紧）' : ''}。`
             : `将带上本段摘要为你新开一个 ${toDisplayName} 会话（非原对话）继续执行。`,
       })
     },
@@ -1583,44 +2608,67 @@ export function createMockOrchestrationService(reader: MockOrchestrationStateRea
 
   return {
     service,
-    resetStateForAccountSwitch(previousRevision: number) {
+    resetStateForAccountSwitch(_previousRevision: number) {
       for (const run of runs.values()) {
-        for (const receipt of run.receipts.values()) {
-          run.receipts.set(receipt.receiptId, { ...receipt, consumed: true })
-        }
+        invalidateReceipts(run)
+        run.latestPlan = null
+        run.coordinatorSelfReminderCount = 0
+        run.coordinatorSelfNeedsCustomerPrompt = false
         run.workers = run.workers.map((w) =>
-          w.status === 'running' || w.status === 'reworking' || w.status === 'queued' || w.status === 'awaiting-customer'
-            ? { ...w, status: 'stopped-by-customer', writeLockHeld: false }
-            : w,
+          TERMINAL_WORKER_STATUSES.has(w.status)
+            ? w
+            : {
+                ...w,
+                status: 'stopped-by-customer',
+                writeLockHeld: false,
+                pendingQuestion: null,
+                pendingReopenConfirm: null,
+                unconfirmedReportHold: false,
+                waitingForLabel: null,
+              },
         )
         run.summary = {
           ...run.summary,
-          status: run.summary.status === 'completed' ? 'completed' : 'stopped',
+          status:
+            run.summary.status === 'completed' || run.summary.status === 'failed'
+              ? run.summary.status
+              : 'stopped',
           updatedAt: nowIso(),
         }
       }
-      if (previousRevision >= 0) {
-        preflightChangedRuns.clear()
-      }
+      preflightChangedRuns.clear()
+      sessionSegmentCounters.clear()
+      continuedSessions.clear()
+      activeDispatchRevision = null
+      sameRevisionQueue = []
     },
     broadcastAccountReset(lease: UiAccountLease | null, targetRevision: number) {
       if (reader.getSessionRevision() !== targetRevision) return
       emit({
         type: 'account-scope-reset',
         sessionRevision: targetRevision,
-        lease,
+        lease: lease ? { ...lease } : null,
       })
     },
     listRunsSnapshot() {
       const lease = reader.getLease()
       if (!lease) return []
+      const curRev = reader.getSessionRevision()
       return [...runs.values()]
-        .filter((r) => r.summary.owner.siteId === lease.siteId && r.summary.owner.userId === lease.userId)
+        .filter(
+          (r) =>
+            r.summary.owner.siteId === lease.siteId &&
+            r.summary.owner.userId === lease.userId &&
+            r.sessionRevision === curRev,
+        )
         .map((r) => toRunDetail(r))
     },
     setWatcherHealth(projectId, health) {
+      const lease = reader.getLease()
       const proj = projects.get(projectId)
-      if (proj) proj.watcherHealth = health
+      if (proj && (!lease || proj.ownerSlot === currentSlot(lease))) {
+        proj.watcherHealth = health
+      }
     },
     setProviderInstallStatus(providerId, status, channel) {
       const slot = channel ? `${providerId}:${channel}` : providerId
@@ -1630,18 +2678,27 @@ export function createMockOrchestrationService(reader: MockOrchestrationStateRea
       providerAskVerified.set(providerId, verified)
     },
     setPreflightContextChanged(runId, changed) {
-      if (changed) preflightChangedRuns.add(runId)
-      else preflightChangedRuns.delete(runId)
+      const run = runs.get(runId)
+      if (changed) {
+        if (!run || !isRunOwnedByCurrentSession(run)) return
+        preflightChangedRuns.add(runId)
+      } else {
+        preflightChangedRuns.delete(runId)
+      }
     },
     setCoordinatorSelfBusy(runId, busy) {
       const run = runs.get(runId)
-      if (run) run.coordinatorSelfBusy = busy
+      if (!run || !isRunOwnedByCurrentSession(run)) return
+      run.coordinatorSelfBusy = busy
     },
     triggerCoordinatorSelfEndOfTurn(runId, taskId) {
       const run = runs.get(runId)
-      if (!run) return false
+      if (!run || !isRunOwnedByCurrentSession(run)) return false
+      if (run.summary.status === 'stopped' || run.summary.status === 'completed' || run.summary.status === 'failed') {
+        return false
+      }
       const worker = run.workers.find((w) => w.taskId === taskId && w.ownerRole === 'coordinator-self')
-      if (!worker || worker.status === 'completed') return false
+      if (!worker || TERMINAL_WORKER_STATUSES.has(worker.status)) return false
       if (run.coordinatorSelfReminderCount < ORCHESTRATION_MAX_COORDINATOR_SELF_REMINDERS) {
         run.coordinatorSelfReminderCount += 1
         return true
@@ -1659,27 +2716,51 @@ export function createMockOrchestrationService(reader: MockOrchestrationStateRea
     },
     simulateWorkerSubmitResult(runId, taskId, reportSummary, options) {
       const run = runs.get(runId)
-      if (!run) return null
+      if (!run || !isRunOwnedByCurrentSession(run)) return null
+      if (
+        run.summary.status === 'stopped' ||
+        run.summary.status === 'completed' ||
+        run.summary.status === 'failed' ||
+        run.summary.status === 'awaiting-plan-confirm'
+      ) {
+        return null
+      }
       const idx = run.workers.findIndex((w) => w.taskId === taskId)
       if (idx < 0) return null
       const worker = run.workers[idx]!
-      const reportId = options?.reportId ?? nextId('rep')
-      const dedupSlot = `${worker.dispatchId}:${reportId}`
-      if (run.seenReportKeys.has(dedupSlot)) {
+      if (
+        TERMINAL_WORKER_STATUSES.has(worker.status) ||
+        worker.status === 'stopping-unconfirmed' ||
+        worker.status === 'queued'
+      ) {
         return null
       }
-      run.seenReportKeys.add(dedupSlot)
+
+      const reportId = options?.reportId ?? nextId('rep')
+      const dedupId = `${worker.dispatchId}:${reportId}`
+      if (run.seenReportIds.has(dedupId)) {
+        return null
+      }
+      run.seenReportIds.add(dedupId)
 
       const isFormal = options?.formal ?? true
       const alreadyHadFallback = worker.informalFallbackReport
       if (options?.sameSecondRefusal) {
-        run.workers[idx] = {
+        invalidateReceipts(run, (r) => r.taskId === taskId)
+        const nextWorker: OrchestrationWorkerNode = {
           ...worker,
           status: 'awaiting-customer',
           formalReportReceived: false,
           unconfirmedReportHold: true,
           reportSummary,
         }
+        run.workers[idx] = nextWorker
+        emit({
+          type: 'worker-updated',
+          sessionRevision: reader.getSessionRevision(),
+          runId,
+          worker: cloneWorker(nextWorker),
+        })
         return null
       }
 
@@ -1692,6 +2773,7 @@ export function createMockOrchestrationService(reader: MockOrchestrationStateRea
         return null
       }
 
+      invalidateReceipts(run, (r) => r.taskId === taskId)
       const rcpt: OrchestrationHostReceipt = {
         receiptId: nextId('rcpt'),
         runId,
@@ -1699,27 +2781,55 @@ export function createMockOrchestrationService(reader: MockOrchestrationStateRea
         dispatchId: worker.dispatchId,
         round: worker.currentRound,
         coordinatorSessionId: run.summary.coordinatorSessionId,
-        expectedActions: worker.ownerRole === 'coordinator-self' ? ['complete-coordinator-self', 'approve'] : ['approve', 'rework'],
+        expectedActions:
+          worker.ownerRole === 'coordinator-self' ? ['complete-coordinator-self', 'approve'] : ['approve', 'rework'],
         consumed: false,
       }
       run.receipts.set(rcpt.receiptId, rcpt)
-      run.workers[idx] = {
+      const updatedWorker: OrchestrationWorkerNode = {
         ...worker,
         status: 'awaiting-coordinator-review',
+        pendingQuestion: null,
+        waitingForLabel: null,
         formalReportReceived: isFormal,
         informalFallbackReport: !isFormal,
         reportSummary: isFormal ? reportSummary : `${reportSummary}（没有正式交回）`,
       }
-      emit({ type: 'worker-updated', sessionRevision: reader.getSessionRevision(), runId, worker: run.workers[idx]! })
-      return rcpt
+      run.workers[idx] = updatedWorker
+      emit({
+        type: 'worker-updated',
+        sessionRevision: reader.getSessionRevision(),
+        runId,
+        worker: cloneWorker(updatedWorker),
+      })
+      return cloneReceipt(rcpt)
     },
     simulateWorkerAskQuestion(runId, taskId, prompt, stopReason = null) {
       const run = runs.get(runId)
-      if (!run) return null
+      if (!run || !isRunOwnedByCurrentSession(run)) return null
+      if (
+        run.summary.status === 'stopped' ||
+        run.summary.status === 'completed' ||
+        run.summary.status === 'failed' ||
+        run.summary.status === 'awaiting-plan-confirm'
+      ) {
+        return null
+      }
       const idx = run.workers.findIndex((w) => w.taskId === taskId)
       if (idx < 0) return null
       const worker = run.workers[idx]!
+      if (
+        TERMINAL_WORKER_STATUSES.has(worker.status) ||
+        worker.status === 'stopping-unconfirmed' ||
+        worker.status === 'queued'
+      ) {
+        return null
+      }
+
+      invalidateReceipts(run, (r) => r.taskId === taskId)
       const questionId = nextId('q')
+      const expectedActions: readonly OrchestrationDecisionAction[] =
+        stopReason === 'permission-approval' ? ['grant-permission'] : ['reply-question']
       const rcpt: OrchestrationHostReceipt = {
         receiptId: nextId('rcpt'),
         runId,
@@ -1728,13 +2838,13 @@ export function createMockOrchestrationService(reader: MockOrchestrationStateRea
         round: worker.currentRound,
         coordinatorSessionId: run.summary.coordinatorSessionId,
         questionId,
-        expectedActions: ['reply-question'],
+        expectedActions,
         consumed: false,
       }
       run.receipts.set(rcpt.receiptId, rcpt)
-      run.workers[idx] = {
+      const nextWorker: OrchestrationWorkerNode = {
         ...worker,
-        status: stopReason ? 'awaiting-customer' : 'running',
+        status: stopReason ? 'awaiting-customer' : worker.status === 'reworking' ? 'reworking' : 'running',
         pendingQuestion: {
           questionId,
           dispatchId: worker.dispatchId,
@@ -1744,6 +2854,7 @@ export function createMockOrchestrationService(reader: MockOrchestrationStateRea
           createdAt: nowIso(),
         },
       }
+      run.workers[idx] = nextWorker
       if (stopReason) {
         emit({
           type: 'customer-attention-required',
@@ -1753,12 +2864,19 @@ export function createMockOrchestrationService(reader: MockOrchestrationStateRea
           stopReason,
           customerMessage: prompt,
         })
+      } else {
+        emit({
+          type: 'worker-updated',
+          sessionRevision: reader.getSessionRevision(),
+          runId,
+          worker: cloneWorker(nextWorker),
+        })
       }
-      return rcpt
+      return cloneReceipt(rcpt)
     },
     simulateFileChange(runId, input) {
       const run = runs.get(runId)
-      if (!run) return null
+      if (!run || !isRunOwnedByCurrentSession(run)) return null
       const normalized = normalizeRelativeFile(input.relativeFile)
       const inIgnored = hitsIgnoredDirectory(normalized)
       const workerIdx = input.taskId ? run.workers.findIndex((w) => w.taskId === input.taskId) : -1
@@ -1793,16 +2911,18 @@ export function createMockOrchestrationService(reader: MockOrchestrationStateRea
         customerReReadAfterExternalEdit: Boolean(input.customerReReadAfterExternalEdit),
         updatedAt: nowIso(),
       }
-      run.fileChanges.push(record)
+      run.fileChanges.push(cloneFileChange(record))
 
       if (workerIdx >= 0 && unlistedInPlan) {
         const w = run.workers[workerIdx]!
         const nextFiles = [...new Set([...w.extraUnlistedFiles, normalized])]
-        if (planItem?.writeScope.onlyListedFiles) {
+        if (planItem?.writeScope.onlyListedFiles && !TERMINAL_WORKER_STATUSES.has(w.status)) {
+          invalidateReceipts(run, (r) => r.taskId === w.taskId)
           run.workers[workerIdx] = {
             ...w,
             status: 'awaiting-customer',
             extraUnlistedFiles: nextFiles,
+            waitingForLabel: `严格范围越界（改动 ${normalized}），等待客户确认`,
           }
           emit({
             type: 'customer-attention-required',
@@ -1819,29 +2939,47 @@ export function createMockOrchestrationService(reader: MockOrchestrationStateRea
 
       if (input.attribution === 'external-unknown' && !input.customerReReadAfterExternalEdit && workerIdx >= 0) {
         const w = run.workers[workerIdx]!
-        run.workers[workerIdx] = { ...w, status: 'awaiting-customer' }
-        emit({
-          type: 'customer-attention-required',
-          sessionRevision: reader.getSessionRevision(),
-          runId,
-          taskId: w.taskId,
-          stopReason: 'scope-violation-or-collision',
-          customerMessage: `${ORCHESTRATION_EXTERNAL_EDIT_NOTICE}，已先暂停后写任务并保留两版。`,
-        })
+        if (!TERMINAL_WORKER_STATUSES.has(w.status)) {
+          invalidateReceipts(run, (r) => r.taskId === w.taskId)
+          run.workers[workerIdx] = {
+            ...w,
+            status: 'awaiting-customer',
+            waitingForLabel: '检测到外部修改，等待客户确认后继续',
+          }
+          emit({
+            type: 'customer-attention-required',
+            sessionRevision: reader.getSessionRevision(),
+            runId,
+            taskId: w.taskId,
+            stopReason: 'scope-violation-or-collision',
+            customerMessage: `${ORCHESTRATION_EXTERNAL_EDIT_NOTICE}，已先暂停后写任务并保留两版。`,
+          })
+        }
       }
 
-      emit({ type: 'file-change-recorded', sessionRevision: reader.getSessionRevision(), runId, record })
-      return record
+      emit({
+        type: 'file-change-recorded',
+        sessionRevision: reader.getSessionRevision(),
+        runId,
+        record: cloneFileChange(record),
+      })
+      return cloneFileChange(record)
     },
     simulatePendingFreshReopen(runId, taskId, reason) {
       const run = runs.get(runId)
-      if (!run) return
+      if (!run || !isRunOwnedByCurrentSession(run)) return
+      if (run.summary.status === 'stopped' || run.summary.status === 'completed' || run.summary.status === 'failed') {
+        return
+      }
       const idx = run.workers.findIndex((w) => w.taskId === taskId)
       if (idx < 0) return
       const w = run.workers[idx]!
-      run.workers[idx] = {
+      if (TERMINAL_WORKER_STATUSES.has(w.status) || w.status === 'stopping-unconfirmed') return
+      invalidateReceipts(run, (r) => r.taskId === taskId)
+      const nextWorker: OrchestrationWorkerNode = {
         ...w,
         status: 'awaiting-customer',
+        pendingQuestion: null,
         pendingReopenConfirm: {
           dispatchId: w.dispatchId,
           reason,
@@ -1849,18 +2987,19 @@ export function createMockOrchestrationService(reader: MockOrchestrationStateRea
           customerMessage: '原会话已关闭且无法继续原对话，将带上摘要与上次汇报为您新开会话（非原对话），是否继续？',
         },
       }
+      run.workers[idx] = nextWorker
       emit({
         type: 'customer-attention-required',
         sessionRevision: reader.getSessionRevision(),
         runId,
         taskId,
         stopReason: 'fresh-reopen-required',
-        customerMessage: run.workers[idx]!.pendingReopenConfirm!.customerMessage,
+        customerMessage: nextWorker.pendingReopenConfirm!.customerMessage,
       })
     },
     simulateAutoCloseCountdownElapsed(runId, taskId) {
       const run = runs.get(runId)
-      if (!run) return false
+      if (!run || !isRunOwnedByCurrentSession(run)) return false
       const idx = run.workers.findIndex((w) => w.taskId === taskId)
       if (idx < 0) return false
       const w = run.workers[idx]!
@@ -1872,7 +3011,7 @@ export function createMockOrchestrationService(reader: MockOrchestrationStateRea
     },
     simulateClaudeModelFallback(runId, taskId, fromModelId, toModelId) {
       const run = runs.get(runId)
-      if (!run) return false
+      if (!run || !isRunOwnedByCurrentSession(run)) return false
       const idx = run.workers.findIndex((w) => w.taskId === taskId)
       if (idx < 0) return false
       const w = run.workers[idx]!
@@ -1888,24 +3027,48 @@ export function createMockOrchestrationService(reader: MockOrchestrationStateRea
     },
     simulateWorkerStoppingUnconfirmed(runId, taskId) {
       const run = runs.get(runId)
-      if (!run) return false
+      if (!run || !isRunOwnedByCurrentSession(run)) return false
+      if (run.summary.status === 'stopped' || run.summary.status === 'completed' || run.summary.status === 'failed') {
+        return false
+      }
       const idx = run.workers.findIndex((w) => w.taskId === taskId)
       if (idx < 0) return false
-      run.workers[idx] = { ...run.workers[idx]!, status: 'stopping-unconfirmed' }
+      const w = run.workers[idx]!
+      if (TERMINAL_WORKER_STATUSES.has(w.status)) return false
+      invalidateReceipts(run, (r) => r.taskId === taskId)
+      const nextWorker: OrchestrationWorkerNode = {
+        ...w,
+        status: 'stopping-unconfirmed',
+        pendingQuestion: null,
+        pendingReopenConfirm: null,
+      }
+      run.workers[idx] = nextWorker
+      emit({
+        type: 'worker-updated',
+        sessionRevision: reader.getSessionRevision(),
+        runId,
+        worker: cloneWorker(nextWorker),
+      })
       return true
     },
     updateMessageDeliveryState(messageId, recipientHandle, input) {
-      const slot = `${messageId}:${recipientHandle}`
-      const cur = standaloneMessages.get(slot)
-      if (!cur) return null
-      // 按单条消息核对：若仍处于可恢复挂起态（包括 failed-turn）或仅投递了短指针未确认全文，绝不标成 delivered 或 failed
+      const lease = reader.getLease()
+      const slot = currentSlot(lease)
+      if (!slot) return null
+      const messageSlot = `${messageId}:${recipientHandle}`
+      const entry = standaloneMessages.get(messageSlot)
+      if (!entry || entry.ownerSlot !== slot || entry.sessionRevision !== reader.getSessionRevision()) {
+        return null
+      }
+      const cur = entry.record
+      // 按单条消息核对：若仍处于任何可恢复挂起态（包含 busy / pointer-only / failed-turn 等）或未确认全文，绝不标成 delivered / replied / failed
       let safeState: OrchestrationMessageDeliveryState = input.state
-      const holdReason = input.holdReason ?? null
+      const holdReason = input.holdReason !== undefined ? input.holdReason : null
       const wholeConfirmed = input.deliveredWholeConfirmed ?? cur.deliveredWholeConfirmed
-      if (safeState === 'delivered' && (!wholeConfirmed || holdReason === 'pointer-only' || holdReason === 'failed-turn')) {
+      if ((safeState === 'delivered' || safeState === 'replied') && (!wholeConfirmed || holdReason !== null)) {
         safeState = 'queued'
       }
-      if (safeState === 'failed' && holdReason === 'failed-turn') {
+      if (safeState === 'failed' && holdReason !== null) {
         safeState = 'queued'
       }
       const next: OrchestrationMessageRecord = {
@@ -1913,20 +3076,27 @@ export function createMockOrchestrationService(reader: MockOrchestrationStateRea
         state: safeState,
         holdReason,
         deliveredWholeConfirmed: wholeConfirmed,
-        replyText: input.replyText !== undefined ? input.replyText : cur.replyText,
+        replyText:
+          safeState === 'replied' && input.replyText !== undefined ? input.replyText : cur.replyText,
         customerReason: input.customerReason !== undefined ? input.customerReason : cur.customerReason,
         updatedAt: nowIso(),
       }
-      standaloneMessages.set(slot, next)
+      entry.record = cloneMessage(next)
       if (next.runId) {
         const run = runs.get(next.runId)
-        if (run) {
-          const mIdx = run.messages.findIndex((m) => m.messageId === messageId && m.recipientHandle === recipientHandle)
-          if (mIdx >= 0) run.messages[mIdx] = next
+        if (run && isRunOwnedByCurrentSession(run)) {
+          const mIdx = run.messages.findIndex(
+            (m) => m.messageId === messageId && m.recipientHandle === recipientHandle,
+          )
+          if (mIdx >= 0) run.messages[mIdx] = cloneMessage(next)
         }
       }
-      emit({ type: 'message-status-changed', sessionRevision: reader.getSessionRevision(), message: next })
-      return next
+      emit({
+        type: 'message-status-changed',
+        sessionRevision: reader.getSessionRevision(),
+        message: cloneMessage(next),
+      })
+      return cloneMessage(next)
     },
   }
 }
