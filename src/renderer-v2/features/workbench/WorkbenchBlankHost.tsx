@@ -106,8 +106,8 @@ export function createWorkbenchBlankHostController(
     const startActionSeq = ++actionSeq
     try {
       const snapshot = await native.getWorkbenchState()
-      // 2632-11：先收到实时推送、后收到更慢的初始 getWorkbenchState() 时不得被旧快照覆盖
-      if (disposed || pushSeq !== startPushSeq) return
+      // 2632-11：先收到实时推送或已发起新操作，后收到更慢的初始 getWorkbenchState() 时不得被旧快照覆盖
+      if (disposed || pushSeq !== startPushSeq || actionSeq !== startActionSeq) return
       applyIncomingState(snapshot, false)
     } catch (cause) {
       if (disposed || pushSeq !== startPushSeq || actionSeq !== startActionSeq) return
@@ -128,7 +128,7 @@ export function createWorkbenchBlankHostController(
       if (disposed || actionSeq !== startActionSeq || pushSeq !== startPushSeq) return
       applyIncomingState(next, false)
     } catch (cause) {
-      if (disposed || actionSeq !== startActionSeq) return
+      if (disposed || actionSeq !== startActionSeq || pushSeq !== startPushSeq) return
       error = sanitizeWorkbenchUiError(cause, '重新挂载工作台失败，请稍后重试。')
       emit()
     } finally {

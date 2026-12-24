@@ -6,6 +6,7 @@ import {
   ORCA_WORKBENCH_CONTRACT_VERSION,
   type OrcaAdapterLease,
   type OrcaAdapterSiteId,
+  type OrcaDisposedHelperEvidence,
   type OrcaRemoteFeatureId,
   type OrcaWorkbenchAdapterOptions,
 } from './adapters/orca'
@@ -312,6 +313,8 @@ export function createOrcaWorkbenchHost(options: OrcaWorkbenchHostOptions) {
   let desiredLease: OrcaAdapterLease | null = null
   let desiredEpoch = 0
   let disposed = false
+  let disposedCleanly = false
+  let inFlightDispose: Promise<void> | null = null
   let suspendedForQuit = false
   let operationQueue: Promise<void> = Promise.resolve()
 
@@ -331,6 +334,7 @@ export function createOrcaWorkbenchHost(options: OrcaWorkbenchHostOptions) {
     onUnexpectedExit: (exitedLease, detail) => {
       if (disposed || suspendedForQuit) return
       if (!sameLease(snapshot.lease, exitedLease)) return
+      if (snapshot.helper?.pid != null && detail.pid != null && snapshot.helper.pid !== detail.pid) return
       options.log?.('error', 'workbench.helper.unexpected-exit', '工作台隔离后端意外退出', {
         siteId: exitedLease.siteId,
         userId: exitedLease.userId,
@@ -542,7 +546,25 @@ export function createOrcaWorkbenchHost(options: OrcaWorkbenchHostOptions) {
 
     if (disposed || suspendedForQuit || epoch !== desiredEpoch || !options.isFeatureEnabled('orca-workbench')) {
       if (outcome.status === 'ok') {
-        await adapter.dispose().catch(() => undefined)
+        try {
+          await adapter.dispose()
+        } catch (disposeError) {
+          if (!disposed && !suspendedForQuit && epoch === desiredEpoch && !options.isFeatureEnabled('orca-workbench')) {
+            options.log?.('error', 'workbench.disable.dispose-failed', sanitizeWorkbenchLogDetail(disposeError, logRoots), {
+              siteId: target.siteId,
+              userId: target.userId,
+              sessionRevision: target.sessionRevision,
+            })
+            publish({
+              phase: 'failed',
+              lease: target,
+              tenantScopeLabel: scopeLabel,
+              helper: null,
+              reason: sanitizeWorkbenchUserMessage(disposeError, '工作台助手退出异常，请点击重新挂载。'),
+            })
+          }
+          return
+        }
       }
       if (!disposed && !suspendedForQuit && epoch === desiredEpoch && !options.isFeatureEnabled('orca-workbench')) {
         publish({
@@ -641,6 +663,7 @@ export function createOrcaWorkbenchHost(options: OrcaWorkbenchHostOptions) {
     }
     const expectedEnabled = options.isFeatureEnabled('orca-workbench')
     const alreadyConverged =
+      !adapter.hasPendingCleanup() &&
       sameLease(desiredLease, normalized) &&
       (normalized === null
         ? snapshot.phase === 'unauthenticated' && adapter.currentLease() === null
@@ -750,7 +773,16 @@ export function createOrcaWorkbenchHost(options: OrcaWorkbenchHostOptions) {
     await operationQueue
     const pingEpoch = desiredEpoch
     const pingLease = snapshot.lease ? cloneLease(snapshot.lease) : null
-    if (disposed || suspendedForQuit || snapshot.phase !== 'ready' || !pingLease || !adapter.currentLease() || !adapter.isActiveHandleAlive()) {
+    const pingHandleToken = adapter.currentHandleToken()
+    if (
+      disposed ||
+      suspendedForQuit ||
+      snapshot.phase !== 'ready' ||
+      !pingLease ||
+      pingHandleToken === null ||
+      !adapter.currentLease() ||
+      !adapter.isActiveHandleAlive()
+    ) {
       return {
         ok: false,
         phase: snapshot.phase,
@@ -776,6 +808,19 @@ export function createOrcaWorkbenchHost(options: OrcaWorkbenchHostOptions) {
           blockedCloudAttempts: snapshot.helper?.blockedCloudAttempts ?? null,
           dbOpen: null,
           message: '工作台账号或状态已变化，旧探测结果已丢弃。',
+        }
+      }
+      if (snapshot.phase !== 'ready' || adapter.currentHandleToken() !== pingHandleToken || !adapter.isActiveHandleAlive()) {
+        return {
+          ok: false,
+          phase: snapshot.phase,
+          pid: snapshot.helper?.pid ?? null,
+          latencyMs: null,
+          uptimeMs: null,
+          decloudActive: false,
+          blockedCloudAttempts: snapshot.helper?.blockedCloudAttempts ?? null,
+          dbOpen: false,
+          message: sanitizeWorkbenchUserMessage(snapshot.reason, '工作台隔离后端已退出，请点击重新挂载。'),
         }
       }
       if (!result.ok || !result.decloudActive || result.dbOpen !== true) {
@@ -842,7 +887,7 @@ export function createOrcaWorkbenchHost(options: OrcaWorkbenchHostOptions) {
     } catch (error) {
       const stillSameTarget = !disposed && !suspendedForQuit && desiredEpoch === pingEpoch && sameLease(snapshot.lease, pingLease)
       const safeUserReason = sanitizeWorkbenchUserMessage(error, '工作台隔离后端探测失败，请点击重新挂载。')
-      if (stillSameTarget) {
+      if (stillSameTarget && snapshot.phase === 'ready') {
         options.log?.('warn', 'workbench.ping.failed', `工作台探测失败：${sanitizeWorkbenchLogDetail(error, logRoots)}`, {
           siteId: pingLease.siteId,
           userId: pingLease.userId,
@@ -865,15 +910,19 @@ export function createOrcaWorkbenchHost(options: OrcaWorkbenchHostOptions) {
         decloudActive: false,
         blockedCloudAttempts: snapshot.helper?.blockedCloudAttempts ?? null,
         dbOpen: false,
-        message: safeUserReason,
+        message: stillSameTarget && snapshot.phase !== 'ready'
+          ? sanitizeWorkbenchUserMessage(snapshot.reason, safeUserReason)
+          : safeUserReason,
       }
     }
   }
 
-  async function dispose(): Promise<void> {
-    if (disposed) {
-      await operationQueue
-      return
+  function dispose(): Promise<void> {
+    if (disposedCleanly) {
+      return Promise.resolve()
+    }
+    if (inFlightDispose) {
+      return inFlightDispose
     }
     disposed = true
     suspendedForQuit = false
@@ -893,6 +942,7 @@ export function createOrcaWorkbenchHost(options: OrcaWorkbenchHostOptions) {
         })
         throw error
       }
+      disposedCleanly = true
       publish({
         phase: 'unauthenticated',
         lease: null,
@@ -901,8 +951,14 @@ export function createOrcaWorkbenchHost(options: OrcaWorkbenchHostOptions) {
         reason: null,
       })
     })
-    operationQueue = run.catch(() => undefined)
-    await run
+    const trackedRun = run.finally(() => {
+      if (inFlightDispose === trackedRun) {
+        inFlightDispose = null
+      }
+    })
+    inFlightDispose = trackedRun
+    operationQueue = trackedRun.catch(() => undefined)
+    return trackedRun
   }
 
   function getState(): WorkbenchStateSnapshot {
@@ -923,6 +979,10 @@ export function createOrcaWorkbenchHost(options: OrcaWorkbenchHostOptions) {
     return adapter.lastDisposedBlockedCloudAttempts()
   }
 
+  function getLastDisposedHelperEvidence(): OrcaDisposedHelperEvidence | null {
+    return adapter.lastDisposedHelperEvidence()
+  }
+
   return {
     bundlePath: adapter.bundlePath,
     getState,
@@ -935,6 +995,7 @@ export function createOrcaWorkbenchHost(options: OrcaWorkbenchHostOptions) {
     retryMount,
     ping,
     getLastDisposedHelperBlockedCloudAttempts,
+    getLastDisposedHelperEvidence,
     dispose,
   }
 }

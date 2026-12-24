@@ -585,4 +585,127 @@ describe('createOrcaWorkbenchAdapter', () => {
     expect(mountCalls).toEqual([1, 2])
     await adapter.dispose()
   })
+
+  it('2632-3 (adapter): retains lingering startup helper cleanup across concurrent/retried dispose until exit succeeds', async () => {
+    let killCleared = false
+    let cleanupCalls = 0
+    const mountFn = vi.fn(async () => {
+      const err = new Error('启动超时（且旧助手进程未确认退出）')
+      Object.defineProperty(err, 'disposeLingeringHelper', {
+        enumerable: false,
+        value: async () => {
+          cleanupCalls += 1
+          if (!killCleared) {
+            throw new Error('kill() 返回 false 且进程未确认退出')
+          }
+        },
+      })
+      throw err
+    })
+
+    const adapter = createOrcaWorkbenchAdapter({
+      appRoot: '/app-root',
+      exists: () => true,
+      loadBundle: () => ({ mount: mountFn }),
+    })
+
+    const failedMount = await adapter.mount(leaseXm1, baseContext)
+    expect(failedMount.status).toBe('failed')
+    expect(adapter.hasPendingCleanup()).toBe(true)
+
+    const [d1, d2] = await Promise.allSettled([adapter.dispose(), adapter.dispose()])
+    expect(d1.status).toBe('rejected')
+    expect(d2.status).toBe('rejected')
+    expect(cleanupCalls).toBe(1)
+
+    await expect(adapter.dispose()).rejects.toThrow(/未确认退出/)
+    expect(cleanupCalls).toBe(2)
+
+    // 残留未清空前禁止挂载下一个租约
+    const blockedSwitch = await adapter.mount(leaseXm2, baseContext)
+    expect(blockedSwitch.status).toBe('failed')
+    expect(mountFn).toHaveBeenCalledTimes(1)
+
+    killCleared = true
+    await expect(adapter.dispose()).resolves.toBeUndefined()
+    expect(adapter.hasPendingCleanup()).toBe(false)
+
+    await expect(adapter.mount(leaseXm2, baseContext)).resolves.toMatchObject({ status: 'failed' })
+    expect(mountFn).toHaveBeenCalledTimes(2)
+  })
+
+  it('2632-6 & 2632-8 (adapter): rejects ping when onExit fires before settling and validates shutdownAck evidence strictly', async () => {
+    let exitCallback: ((detail: { code: number | null; pid: number | null }) => void) | null = null
+    let withAck = false
+    const adapter = createOrcaWorkbenchAdapter({
+      appRoot: '/app-root',
+      exists: () => true,
+      loadBundle: () => ({
+        mount: async (ctx) => ({
+          contractVersion: ORCA_WORKBENCH_CONTRACT_VERSION,
+          lease: ctx.lease,
+          onExit: (listener) => {
+            exitCallback = listener
+            return () => {
+              if (exitCallback === listener) exitCallback = null
+            }
+          },
+          getDiagnostics: () => ({
+            helperId: 'orca-backend',
+            pid: 8101,
+            alive: true,
+            startedAt: 1,
+            decloudActive: true,
+            blockedCloudAttempts: 0,
+            shutdownAckReceived: withAck,
+            finalBlockedCloudAttempts: withAck ? 3 : null,
+            finalDecloudActive: withAck ? true : null,
+            lease: ctx.lease,
+            tenantStorageRelativePath: 'profiles/default/profile-state.db',
+          }),
+          ping: async () => {
+            const res = {
+              ok: true,
+              pid: 8101,
+              uptimeMs: 10,
+              latencyMs: 1,
+              decloudActive: true,
+              blockedCloudAttempts: 0,
+              dbOpen: true,
+            }
+            exitCallback?.({ code: 1, pid: 8101 })
+            return res
+          },
+          dispose: async () => undefined,
+        }),
+      }),
+    })
+
+    await adapter.mount(leaseXm1, baseContext)
+    await expect(adapter.ping()).rejects.toThrow(/已退出/)
+    expect(adapter.currentLease()).toBeNull()
+
+    // 重新挂载并无回执关停：evidence.verified 必须为 false 且 blockedCloudAttempts 为 null
+    await adapter.mount(leaseXm1, baseContext)
+    await adapter.dispose()
+    expect(adapter.lastDisposedHelperEvidence()).toMatchObject({
+      verified: false,
+      shutdownAckReceived: false,
+      blockedCloudAttempts: null,
+    })
+    expect(adapter.lastDisposedBlockedCloudAttempts()).toBeNull()
+
+    // 收到合法 shutdown-ack 关停：evidence.verified 必须为 true 并返回最终计数 3
+    withAck = true
+    await adapter.mount(leaseXm2, baseContext)
+    await adapter.dispose()
+    expect(adapter.lastDisposedHelperEvidence()).toMatchObject({
+      verified: true,
+      shutdownAckReceived: true,
+      blockedCloudAttempts: 3,
+      decloudActive: true,
+      reason: null,
+    })
+    expect(adapter.lastDisposedBlockedCloudAttempts()).toBe(3)
+  })
 })

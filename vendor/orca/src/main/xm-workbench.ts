@@ -44,6 +44,9 @@ export interface XmWorkbenchDiagnostics {
   readonly startedAt: number
   readonly decloudActive: boolean
   readonly blockedCloudAttempts: number
+  readonly shutdownAckReceived: boolean
+  readonly finalBlockedCloudAttempts: number | null
+  readonly finalDecloudActive: boolean | null
   readonly lease: XmWorkbenchLease
   readonly tenantStorageRelativePath: string
 }
@@ -301,7 +304,12 @@ export async function mount(
   let shutdownSent = false
   let readyPid: number | null = typeof child.pid === 'number' ? child.pid : null
   let lastBlockedCloudAttempts = 0
+  let expectedShutdownRequestId: string | null = null
+  let shutdownAckReceived = false
+  let shutdownAckBlockedCloudAttempts: number | null = null
+  let shutdownAckDecloudActive: boolean | null = null
   let inFlightShutdown: Promise<void> | null = null
+  let inFlightKill: Promise<{ closed: boolean; killError: string | null }> | null = null
   let sequence = 0
 
   const pendingPings = new Map<
@@ -340,29 +348,38 @@ export async function mount(
   }
 
   let trackedRecord: TrackedHelperProcess
-  const killAndAwaitExit = async (timeoutMs: number): Promise<{ closed: boolean; killError: string | null }> => {
-    if (exited) return { closed: true, killError: null }
-    let killError: string | null = null
-    let killReturnedFalse = false
-    try {
-      const killed = child.kill()
-      if (killed === false) {
-        killReturnedFalse = true
+  const killAndAwaitExit = (timeoutMs: number): Promise<{ closed: boolean; killError: string | null }> => {
+    if (exited) return Promise.resolve({ closed: true, killError: null })
+    if (inFlightKill) return inFlightKill
+    const run = (async (): Promise<{ closed: boolean; killError: string | null }> => {
+      let killError: string | null = null
+      let killReturnedFalse = false
+      try {
+        const killed = child.kill()
+        if (killed === false) {
+          killReturnedFalse = true
+        }
+      } catch (err) {
+        killError = err instanceof Error ? err.message : String(err)
       }
-    } catch (err) {
-      killError = err instanceof Error ? err.message : String(err)
-    }
-    const closed = await waitForExit(timeoutMs)
-    if (closed) {
-      return { closed: true, killError: null }
-    }
-    if (killError) {
-      return { closed: false, killError }
-    }
-    if (killReturnedFalse) {
-      return { closed: false, killError: 'kill() 返回 false 且进程未确认退出' }
-    }
-    return { closed: false, killError: `等待进程退出超时（>${timeoutMs}ms）` }
+      const closed = await waitForExit(timeoutMs)
+      if (closed) {
+        return { closed: true, killError: null }
+      }
+      if (killError) {
+        return { closed: false, killError }
+      }
+      if (killReturnedFalse) {
+        return { closed: false, killError: 'kill() 返回 false 且进程未确认退出' }
+      }
+      return { closed: false, killError: `等待进程退出超时（>${timeoutMs}ms）` }
+    })().finally(() => {
+      if (inFlightKill === run) {
+        inFlightKill = null
+      }
+    })
+    inFlightKill = run
+    return run
   }
 
   trackedRecord = {
@@ -407,8 +424,21 @@ export async function mount(
     if (!message || typeof message !== 'object') return
     const type = Reflect.get(message, 'type')
     if (type === 'shutdown-ack') {
+      const ackRequestId = Reflect.get(message, 'requestId')
       const blocked = Reflect.get(message, 'blockedCloudAttempts')
-      if (typeof blocked === 'number' && Number.isInteger(blocked) && blocked >= 0) {
+      const ackDecloudActive = Reflect.get(message, 'decloudActive')
+      if (expectedShutdownRequestId !== null && ackRequestId !== expectedShutdownRequestId) {
+        return
+      }
+      if (
+        typeof blocked === 'number' &&
+        Number.isSafeInteger(blocked) &&
+        blocked >= 0 &&
+        typeof ackDecloudActive === 'boolean'
+      ) {
+        shutdownAckReceived = true
+        shutdownAckBlockedCloudAttempts = blocked
+        shutdownAckDecloudActive = ackDecloudActive
         lastBlockedCloudAttempts = blocked
       }
       return
@@ -420,6 +450,11 @@ export async function mount(
     if (!pending) return
     clearTimeout(pending.timer)
     pendingPings.delete(requestId)
+
+    if (exited || shuttingDown || !alive) {
+      pending.reject(new Error('工作台助手进程已退出'))
+      return
+    }
 
     const reportedPid = Reflect.get(message, 'pid')
     const uptimeMs = Reflect.get(message, 'uptimeMs')
@@ -442,8 +477,8 @@ export async function mount(
       pending.reject(new Error('工作台助手 pong 载荷缺少必需字段或类型非法'))
       return
     }
-    if (reportedLease !== undefined && !sameLeaseExact(reportedLease, context.lease)) {
-      pending.reject(new Error('工作台助手 pong 租约不匹配'))
+    if (!sameLeaseExact(reportedLease, context.lease)) {
+      pending.reject(new Error('工作台助手 pong 缺少有效租约或租约不匹配'))
       return
     }
     if (!decloudActive) {
@@ -550,13 +585,31 @@ export async function mount(
     })
   } catch (error) {
     shuttingDown = true
+    alive = false
     const killResult = await killAndAwaitExit(killWaitMs)
-    if (killResult.closed) {
+    if (killResult.closed || exited) {
       tracker.unregister(trackedRecord)
       throw error
     }
     const baseMsg = error instanceof Error ? error.message : String(error)
-    throw new Error(`${baseMsg}（且旧助手进程未确认退出：${killResult.killError ?? '未收到 exit'}）`)
+    const lingeringError = new Error(
+      `${baseMsg}（且旧助手进程未确认退出：${killResult.killError ?? '未收到 exit'}）`
+    )
+    Object.defineProperty(lingeringError, 'disposeLingeringHelper', {
+      enumerable: false,
+      value: async () => {
+        if (exited) {
+          tracker.unregister(trackedRecord)
+          return
+        }
+        const res = await killAndAwaitExit(killWaitMs)
+        if (!res.closed && !exited) {
+          throw new Error(`工作台助手进程未能确认退出：${res.killError ?? '未收到 exit'}`)
+        }
+        tracker.unregister(trackedRecord)
+      }
+    })
+    throw lingeringError
   }
 
   readyCompleted = true
@@ -572,7 +625,7 @@ export async function mount(
       return Promise.reject(new Error('工作台助手进程尚未挂载或已退出'))
     }
     const requestId = `ping-${++sequence}`
-    return new Promise<XmWorkbenchPingResult>((resolve, reject) => {
+    const requestPromise = new Promise<XmWorkbenchPingResult>((resolve, reject) => {
       const startedPingAt = Date.now()
       const timer = setTimeout(() => {
         pendingPings.delete(requestId)
@@ -593,6 +646,12 @@ export async function mount(
         reject(error instanceof Error ? error : new Error(String(error)))
       }
     })
+    return requestPromise.then((res) => {
+      if (exited || shuttingDown || !alive) {
+        throw new Error('工作台助手进程已退出')
+      }
+      return res
+    })
   }
 
   const getDiagnostics = (): XmWorkbenchDiagnostics => ({
@@ -602,6 +661,9 @@ export async function mount(
     startedAt,
     decloudActive: true,
     blockedCloudAttempts: lastBlockedCloudAttempts,
+    shutdownAckReceived,
+    finalBlockedCloudAttempts: shutdownAckReceived ? shutdownAckBlockedCloudAttempts : null,
+    finalDecloudActive: shutdownAckReceived ? shutdownAckDecloudActive : null,
     lease: { ...leaseCopy },
     tenantStorageRelativePath: helper.tenantStorageRelativePath
   })
@@ -627,8 +689,10 @@ export async function mount(
     inFlightShutdown = (async () => {
       if (!exited && !shutdownSent) {
         shutdownSent = true
+        const shutdownRequestId = `shutdown-${++sequence}`
+        expectedShutdownRequestId = shutdownRequestId
         try {
-          child.postMessage({ type: 'shutdown', requestId: `shutdown-${++sequence}` })
+          child.postMessage({ type: 'shutdown', requestId: shutdownRequestId })
         } catch {
           // Channel already closed; fall through to kill if process still alive
         }
@@ -654,5 +718,31 @@ export async function mount(
     getDiagnostics,
     onExit,
     dispose
+  }
+}
+
+export async function cleanupLingeringHelpers(
+  internal: {
+    readonly helperTracker?: XmUnexitedHelperTracker
+    readonly killWaitMs?: number
+  } = {}
+): Promise<void> {
+  const tracker = internal.helperTracker ?? defaultUnexitedTracker
+  const killWaitMs = internal.killWaitMs ?? DEFAULT_KILL_WAIT_MS
+  let firstFailure: string | null = null
+  for (const lingering of tracker.list()) {
+    if (lingering.isExited()) {
+      tracker.unregister(lingering)
+      continue
+    }
+    const closed = await lingering.terminateAndWait(killWaitMs)
+    if (closed || lingering.isExited()) {
+      tracker.unregister(lingering)
+    } else if (!firstFailure) {
+      firstFailure = '存在尚未退出的残留助手进程'
+    }
+  }
+  if (firstFailure) {
+    throw new Error(`工作台助手进程未能确认退出：${firstFailure}`)
   }
 }

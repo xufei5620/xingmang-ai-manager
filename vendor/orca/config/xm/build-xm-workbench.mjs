@@ -40,9 +40,42 @@ function defaultReadPnpmVersion(orcaDir, env) {
 }
 
 function isWithinDirectory(candidateRealPath, dirRealPath) {
-  const normCandidate = process.platform === 'win32' ? candidateRealPath.toLowerCase() : candidateRealPath
-  const normDir = process.platform === 'win32' ? dirRealPath.toLowerCase() : dirRealPath
-  return normCandidate === normDir || normCandidate.startsWith(normDir + path.sep)
+  const normCandidate = (process.platform === 'win32' ? candidateRealPath.toLowerCase() : candidateRealPath).replace(/[\\/]+$/, '')
+  const normDir = (process.platform === 'win32' ? dirRealPath.toLowerCase() : dirRealPath).replace(/[\\/]+$/, '')
+  if (normCandidate === normDir) return true
+  const prefix = normDir.endsWith(path.sep) ? normDir : normDir + path.sep
+  return normCandidate.startsWith(prefix)
+}
+
+function sameNormalizedPath(left, right) {
+  const normLeft = (process.platform === 'win32' ? left.toLowerCase() : left).replace(/[\\/]+$/, '')
+  const normRight = (process.platform === 'win32' ? right.toLowerCase() : right).replace(/[\\/]+$/, '')
+  return normLeft === normRight
+}
+
+export function parsePnpmModulesMeta(content) {
+  const raw = String(content || '').trim()
+  if (!raw) return {}
+  try {
+    const parsed = JSON.parse(raw)
+    if (parsed && typeof parsed === 'object') {
+      return {
+        storeDir: typeof parsed.storeDir === 'string' ? parsed.storeDir : undefined,
+        virtualStoreDir: typeof parsed.virtualStoreDir === 'string' ? parsed.virtualStoreDir : undefined,
+        packageManager: typeof parsed.packageManager === 'string' ? parsed.packageManager : undefined
+      }
+    }
+  } catch {
+    // Fall back to line-based YAML parsing
+  }
+  const meta = {}
+  for (const line of raw.split(/\r?\n/)) {
+    const match = line.match(/^\s*(storeDir|virtualStoreDir|packageManager)\s*:\s*(.+?)\s*$/)
+    if (!match) continue
+    const value = match[2].trim().replace(/^(['"])(.*)\1$/, '$2')
+    meta[match[1]] = value
+  }
+  return meta
 }
 
 export function verifyOrcaBuildToolchain({
@@ -89,6 +122,47 @@ export function verifyOrcaBuildToolchain({
     )
   }
 
+  const realOrcaDir = fs.realpathSync(orcaDir)
+  const realRepoRoot = fs.realpathSync(repoRoot)
+  const realSubtreeModulesDir = fs.realpathSync(subtreeModulesDir)
+  if (!sameNormalizedPath(realSubtreeModulesDir, path.join(realOrcaDir, 'node_modules'))) {
+    throw new Error('vendor/orca/node_modules 必须位于独立安装根内，禁止指向外部目录')
+  }
+  const realModulesStamp = fs.realpathSync(subtreeModulesStamp)
+  if (!isWithinDirectory(realModulesStamp, realSubtreeModulesDir)) {
+    throw new Error('vendor/orca/node_modules/.modules.yaml 必须位于独立安装根内')
+  }
+
+  const modulesMeta = parsePnpmModulesMeta(fs.readFileSync(subtreeModulesStamp, 'utf8'))
+  if (modulesMeta.packageManager && !modulesMeta.packageManager.startsWith(`pnpm@${EXPECTED_PNPM_VERSION}`)) {
+    throw new Error(
+      `vendor/orca 独立安装根 .modules.yaml packageManager 必须锁定为 pnpm@${EXPECTED_PNPM_VERSION}，实际 ${JSON.stringify(modulesMeta.packageManager)}`
+    )
+  }
+
+  const allowedInstallRoots = [realSubtreeModulesDir]
+  if (modulesMeta.virtualStoreDir) {
+    const candidateVirtualStore = path.resolve(realSubtreeModulesDir, modulesMeta.virtualStoreDir)
+    if (fs.existsSync(candidateVirtualStore)) {
+      const realVirtualStore = fs.realpathSync(candidateVirtualStore)
+      if (isWithinDirectory(realVirtualStore, realSubtreeModulesDir)) {
+        allowedInstallRoots.push(realVirtualStore)
+      } else if (modulesMeta.storeDir) {
+        const candidateStoreDir = path.resolve(realSubtreeModulesDir, modulesMeta.storeDir)
+        if (fs.existsSync(candidateStoreDir)) {
+          const realStoreDir = fs.realpathSync(candidateStoreDir)
+          if (
+            isWithinDirectory(realVirtualStore, realStoreDir) &&
+            path.basename(realVirtualStore).toLowerCase() !== 'node_modules' &&
+            !isWithinDirectory(realVirtualStore, realRepoRoot)
+          ) {
+            allowedInstallRoots.push(realVirtualStore)
+          }
+        }
+      }
+    }
+  }
+
   const lockText = fs.readFileSync(lockPath, 'utf8')
   const expectedEsbuildVersion = parseLockedEsbuildVersion(lockText)
   const subtreeEsbuildPkg = JSON.parse(fs.readFileSync(subtreeEsbuildPkgPath, 'utf8'))
@@ -103,12 +177,21 @@ export function verifyOrcaBuildToolchain({
   const realEsbuildMain = fs.realpathSync(resolvedEsbuildMain)
   const realSubtreeEsbuildPkg = fs.realpathSync(subtreeEsbuildPkgPath)
   if (!isWithinDirectory(realEsbuildMain, path.dirname(realSubtreeEsbuildPkg))) {
-    throw new Error('vendor/orca esbuild 解析脱离子树包边界')
+    throw new Error('vendor/orca esbuild 解析脱离子树包边界（独立安装根校验失败）')
+  }
+  if (
+    !allowedInstallRoots.some((root) => isWithinDirectory(realSubtreeEsbuildPkg, root)) ||
+    !allowedInstallRoots.some((root) => isWithinDirectory(realEsbuildMain, root))
+  ) {
+    throw new Error('vendor/orca esbuild 解析落在受信任独立安装根之外，禁止使用外部工作区依赖')
   }
   const rootNodeModules = path.join(repoRoot, 'node_modules')
   if (fs.existsSync(rootNodeModules)) {
     const realRootNodeModules = fs.realpathSync(rootNodeModules)
-    if (isWithinDirectory(realEsbuildMain, realRootNodeModules)) {
+    if (
+      isWithinDirectory(realSubtreeEsbuildPkg, realRootNodeModules) ||
+      isWithinDirectory(realEsbuildMain, realRootNodeModules)
+    ) {
       throw new Error('禁止从根目录 node_modules 解析 esbuild；必须使用 vendor/orca 独立依赖')
     }
   }

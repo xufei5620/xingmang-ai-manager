@@ -12742,6 +12742,7 @@ describe('Antigravity channels', () => {
       retryMount: vi.fn(async () => snapshot),
       ping: vi.fn(async () => pingResult),
       getLastDisposedHelperBlockedCloudAttempts: vi.fn(() => null),
+      getLastDisposedHelperEvidence: vi.fn(() => null),
       dispose: vi.fn(),
     }
     const accountService = accountServiceStub()

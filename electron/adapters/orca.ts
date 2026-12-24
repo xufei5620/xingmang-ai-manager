@@ -48,8 +48,19 @@ export interface OrcaWorkbenchDiagnosticsSnapshot {
   readonly startedAt: number
   readonly decloudActive: boolean
   readonly blockedCloudAttempts?: number | null
+  readonly shutdownAckReceived?: boolean
+  readonly finalBlockedCloudAttempts?: number | null
+  readonly finalDecloudActive?: boolean | null
   readonly lease: OrcaAdapterLease
   readonly tenantStorageRelativePath: string
+}
+
+export interface OrcaDisposedHelperEvidence {
+  readonly verified: boolean
+  readonly shutdownAckReceived: boolean
+  readonly blockedCloudAttempts: number | null
+  readonly decloudActive: boolean | null
+  readonly reason: string | null
 }
 
 export interface OrcaWorkbenchExitDetail {
@@ -68,6 +79,7 @@ export interface OrcaWorkbenchHandle {
 
 export interface OrcaWorkbenchBundleExports {
   mount: (context: OrcaWorkbenchMountContext) => Promise<OrcaWorkbenchHandle> | OrcaWorkbenchHandle
+  cleanupLingeringHelpers?: () => Promise<void> | void
 }
 
 export type OrcaWorkbenchMountOutcome =
@@ -152,9 +164,13 @@ export function createOrcaWorkbenchAdapter(options: OrcaWorkbenchAdapterOptions)
   let activeHandle: OrcaWorkbenchHandle | null = null
   let activeLease: OrcaAdapterLease | null = null
   let activeHandleExited = false
+  let activeHandleToken = 0
   let detachActiveExitListener: (() => void) | null = null
   let pendingCleanupHandle: OrcaWorkbenchHandle | null = null
+  let lastLoadedBundle: OrcaWorkbenchBundleExports | null = null
+  const pendingLingeringCleanups = new Set<() => Promise<void>>()
   let lastDisposedBlockedAttempts: number | null = null
+  let lastDisposedEvidence: OrcaDisposedHelperEvidence | null = null
   let queue: Promise<void> = Promise.resolve()
   let pendingTail: PendingTail | null = null
 
@@ -172,10 +188,40 @@ export function createOrcaWorkbenchAdapter(options: OrcaWorkbenchAdapterOptions)
       detachActiveExitListener = null
     }
     pendingCleanupHandle = target
+    lastDisposedEvidence = null
+    lastDisposedBlockedAttempts = null
     await Promise.resolve().then(() => target.dispose())
     const diagAfter = target.getDiagnostics?.()
-    if (typeof diagAfter?.blockedCloudAttempts === 'number') {
-      lastDisposedBlockedAttempts = diagAfter.blockedCloudAttempts
+    if (
+      diagAfter?.shutdownAckReceived === true &&
+      typeof diagAfter.finalBlockedCloudAttempts === 'number' &&
+      Number.isInteger(diagAfter.finalBlockedCloudAttempts) &&
+      diagAfter.finalBlockedCloudAttempts >= 0 &&
+      diagAfter.finalDecloudActive === true
+    ) {
+      lastDisposedEvidence = {
+        verified: true,
+        shutdownAckReceived: true,
+        blockedCloudAttempts: diagAfter.finalBlockedCloudAttempts,
+        decloudActive: true,
+        reason: null,
+      }
+      lastDisposedBlockedAttempts = diagAfter.finalBlockedCloudAttempts
+    } else {
+      lastDisposedEvidence = {
+        verified: false,
+        shutdownAckReceived: Boolean(diagAfter?.shutdownAckReceived),
+        blockedCloudAttempts: typeof diagAfter?.finalBlockedCloudAttempts === 'number'
+          ? diagAfter.finalBlockedCloudAttempts
+          : null,
+        decloudActive: typeof diagAfter?.finalDecloudActive === 'boolean'
+          ? diagAfter.finalDecloudActive
+          : null,
+        reason: diagAfter?.shutdownAckReceived
+          ? '助手关停回执缺少有效断云或计数证据'
+          : '助手退出前未收到关停回执（shutdown-ack），最终出网计数未验证',
+      }
+      lastDisposedBlockedAttempts = null
     }
     if (pendingCleanupHandle === target) {
       pendingCleanupHandle = null
@@ -201,8 +247,41 @@ export function createOrcaWorkbenchAdapter(options: OrcaWorkbenchAdapterOptions)
     activeHandle = null
     activeLease = null
     activeHandleExited = false
-    if (!target) return
-    await disposeHandleWithRetention(target)
+    activeHandleToken += 1
+
+    let firstError: unknown = null
+    const captureError = (error: unknown): void => {
+      if (firstError === null) firstError = error
+    }
+
+    if (target) {
+      try {
+        await disposeHandleWithRetention(target)
+      } catch (error) {
+        captureError(error)
+      }
+    }
+
+    for (const cleanup of [...pendingLingeringCleanups]) {
+      try {
+        await cleanup()
+        pendingLingeringCleanups.delete(cleanup)
+      } catch (error) {
+        captureError(error)
+      }
+    }
+
+    if (firstError === null && typeof lastLoadedBundle?.cleanupLingeringHelpers === 'function') {
+      try {
+        await Promise.resolve().then(() => lastLoadedBundle!.cleanupLingeringHelpers!())
+      } catch (error) {
+        captureError(error)
+      }
+    }
+
+    if (firstError !== null) {
+      throw firstError
+    }
   }
 
   async function executeMount(
@@ -210,7 +289,7 @@ export function createOrcaWorkbenchAdapter(options: OrcaWorkbenchAdapterOptions)
     contextInput: Omit<OrcaWorkbenchMountContext, 'contractVersion' | 'lease'>,
   ): Promise<OrcaWorkbenchMountOutcome> {
     try {
-      if (pendingCleanupHandle) {
+      if (pendingCleanupHandle || pendingLingeringCleanups.size > 0) {
         await disposeActive()
       }
 
@@ -242,6 +321,7 @@ export function createOrcaWorkbenchAdapter(options: OrcaWorkbenchAdapterOptions)
       if (!mod || typeof mod.mount !== 'function') {
         throw new Error('工作台子包未导出合法的 mount(context) 入口')
       }
+      lastLoadedBundle = mod
       const handle = await mod.mount(mountContext)
       if (!handle || typeof handle.dispose !== 'function') {
         throw new Error('工作台子包 mount 返回的句柄缺少 dispose() 方法')
@@ -274,11 +354,13 @@ export function createOrcaWorkbenchAdapter(options: OrcaWorkbenchAdapterOptions)
       activeHandle = handle
       activeLease = cloneLease(requestedLease)
       activeHandleExited = false
+      activeHandleToken += 1
       detachActiveExitListener = typeof handle.onExit === 'function'
         ? handle.onExit((detail) => {
             if (activeHandle !== handle || pendingCleanupHandle === handle) return
             const exitedLease = activeLease ? cloneLease(activeLease) : cloneLease(requestedLease)
             activeHandleExited = true
+            activeHandleToken += 1
             if (detachActiveExitListener) {
               detachActiveExitListener()
               detachActiveExitListener = null
@@ -291,9 +373,17 @@ export function createOrcaWorkbenchAdapter(options: OrcaWorkbenchAdapterOptions)
       return { status: 'ok', handle, bundlePath, reused: false }
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error)
+      const lingeringFn =
+        error && typeof error === 'object' ? Reflect.get(error, 'disposeLingeringHelper') : undefined
+      if (typeof lingeringFn === 'function') {
+        pendingLingeringCleanups.add(() =>
+          Promise.resolve().then(() => (lingeringFn as () => Promise<void> | void)()),
+        )
+      }
       activeHandle = null
       activeLease = null
       activeHandleExited = false
+      activeHandleToken += 1
       await Promise.resolve()
         .then(() => options.onRollback?.(cloneLease(requestedLease), reason))
         .catch(() => undefined)
@@ -360,12 +450,26 @@ export function createOrcaWorkbenchAdapter(options: OrcaWorkbenchAdapterOptions)
     return lastDisposedBlockedAttempts
   }
 
+  function lastDisposedHelperEvidence(): OrcaDisposedHelperEvidence | null {
+    return lastDisposedEvidence ? { ...lastDisposedEvidence } : null
+  }
+
+  function currentHandleToken(): number | null {
+    return activeHandle && isHandleAlive(activeHandle) ? activeHandleToken : null
+  }
+
+  function hasPendingCleanup(): boolean {
+    return Boolean(pendingCleanupHandle || pendingLingeringCleanups.size > 0)
+  }
+
   async function ping(): Promise<OrcaWorkbenchPingSnapshot> {
-    if (!activeHandle || !isHandleAlive(activeHandle)) {
+    const targetHandle = activeHandle
+    const targetToken = activeHandleToken
+    if (!targetHandle || !isHandleAlive(targetHandle)) {
       throw new Error('工作台尚未挂载或已退出')
     }
-    if (typeof activeHandle.ping !== 'function') {
-      const diagnostics = activeHandle.getDiagnostics?.()
+    if (typeof targetHandle.ping !== 'function') {
+      const diagnostics = targetHandle.getDiagnostics?.()
       return {
         ok: false,
         pid: diagnostics?.pid ?? null,
@@ -376,7 +480,10 @@ export function createOrcaWorkbenchAdapter(options: OrcaWorkbenchAdapterOptions)
         dbOpen: null,
       }
     }
-    const result = await activeHandle.ping()
+    const result = await targetHandle.ping()
+    if (activeHandle !== targetHandle || activeHandleToken !== targetToken || !isHandleAlive(targetHandle)) {
+      throw new Error('工作台助手进程已退出')
+    }
     if (!result || typeof result !== 'object' || typeof result.ok !== 'boolean' || typeof result.decloudActive !== 'boolean') {
       throw new Error('工作台子包探测返回格式无效')
     }
@@ -388,9 +495,12 @@ export function createOrcaWorkbenchAdapter(options: OrcaWorkbenchAdapterOptions)
     mount,
     dispose,
     currentLease,
+    currentHandleToken,
+    hasPendingCleanup,
     isActiveHandleAlive,
     currentDiagnostics,
     lastDisposedBlockedCloudAttempts,
+    lastDisposedHelperEvidence,
     ping,
   }
 }

@@ -23,6 +23,7 @@ import {
   sanitizeOrcaChildEnv
 } from './xm-decloud-guard'
 import {
+  cleanupLingeringHelpers,
   createUnexitedHelperTracker,
   mount,
   XM_WORKBENCH_CONTRACT_VERSION,
@@ -221,6 +222,7 @@ describe('xm-workbench entry contract and lifecycle', () => {
       type: 'pong',
       requestId: sentPing.requestId,
       pid: 4321,
+      lease: { ...baseContext.lease },
       uptimeMs: 120,
       decloudActive: true,
       blockedCloudAttempts: 0,
@@ -362,16 +364,26 @@ describe('xm-workbench entry contract and lifecycle', () => {
       isFeatureEnabled: () => true
     }
 
-    await expect(
-      mount(ctx, {
+    let preReadyErr: unknown = null
+    try {
+      await mount(ctx, {
         entryPath,
         helperTracker: tracker,
         readyTimeoutMs: 20,
         killWaitMs: 20,
         forkProcess: () => stuckChild
       })
-    ).rejects.toThrow(/未确认退出/)
+    } catch (err) {
+      preReadyErr = err
+    }
+    expect(preReadyErr).toBeInstanceOf(Error)
+    expect((preReadyErr as Error).message).toMatch(/未确认退出/)
     expect(tracker.list()).toHaveLength(1)
+
+    const lingeringDispose = Reflect.get(preReadyErr as object, 'disposeLingeringHelper')
+    expect(typeof lingeringDispose).toBe('function')
+    await expect((lingeringDispose as () => Promise<void>)()).rejects.toThrow(/未能确认退出/)
+    await expect(cleanupLingeringHelpers({ helperTracker: tracker, killWaitMs: 20 })).rejects.toThrow(/未能确认退出/)
 
     const secondFork = vi.fn(() => new FakeUtilityChild(6622))
     await expect(
@@ -386,6 +398,117 @@ describe('xm-workbench entry contract and lifecycle', () => {
 
     stuckChild.emit('exit', 1)
     expect(tracker.list()).toHaveLength(0)
+    await expect((lingeringDispose as () => Promise<void>)()).resolves.toBeUndefined()
+    await expect(cleanupLingeringHelpers({ helperTracker: tracker, killWaitMs: 20 })).resolves.toBeUndefined()
+  })
+
+  it('2632-6: rejects pong missing lease and synchronous pong-then-exit without returning ok', async () => {
+    const entryPath = makeTempEntry()
+    const tracker = createUnexitedHelperTracker()
+    const child = new FakeUtilityChild(5601)
+    const ctx: XmWorkbenchMountContext = {
+      contractVersion: 1,
+      lease: { siteId: 'xm', userId: 34, sessionRevision: 1 },
+      appVersion: '1.0.0',
+      userDataPath: path.dirname(entryPath),
+      isFeatureEnabled: () => true
+    }
+
+    const handle = await mount(ctx, {
+      entryPath,
+      helperTracker: tracker,
+      forkProcess: () => {
+        queueMicrotask(() => child.emit('message', makeReadyPayload(ctx, 5601)))
+        return child
+      }
+    })
+
+    // 缺少 lease 字段的 pong 必须拒绝
+    const pMissingLease = handle.ping()
+    const req1 = child.postedMessages[0] as { requestId: string }
+    child.emit('message', {
+      type: 'pong',
+      requestId: req1.requestId,
+      pid: 5601,
+      uptimeMs: 10,
+      decloudActive: true,
+      blockedCloudAttempts: 0,
+      dbOpen: true
+    })
+    await expect(pMissingLease).rejects.toThrow(/租约/)
+
+    // 同调用栈先发正常 pong 再立刻 exit：handle.ping() 必须拒绝，绝不返回 ok: true
+    const pSyncExit = handle.ping()
+    const req2 = child.postedMessages[1] as { requestId: string }
+    child.emit('message', {
+      type: 'pong',
+      requestId: req2.requestId,
+      pid: 5601,
+      lease: { ...ctx.lease },
+      uptimeMs: 20,
+      decloudActive: true,
+      blockedCloudAttempts: 0,
+      dbOpen: true
+    })
+    child.emit('exit', 1)
+    await expect(pSyncExit).rejects.toThrow(/已退出/)
+    expect(handle.getDiagnostics().alive).toBe(false)
+  })
+
+  it('2632-8: distinguishes verified shutdown-ack final counts from exit without ack', async () => {
+    const entryPath = makeTempEntry()
+    const tracker = createUnexitedHelperTracker()
+    const ctx: XmWorkbenchMountContext = {
+      contractVersion: 1,
+      lease: { siteId: 'xm', userId: 35, sessionRevision: 1 },
+      appVersion: '1.0.0',
+      userDataPath: path.dirname(entryPath),
+      isFeatureEnabled: () => true
+    }
+
+    const childAck = new FakeUtilityChild(5701)
+    const handleAck = await mount(ctx, {
+      entryPath,
+      helperTracker: tracker,
+      forkProcess: () => {
+        queueMicrotask(() => childAck.emit('message', makeReadyPayload(ctx, 5701)))
+        return childAck
+      }
+    })
+    const pAck = handleAck.dispose()
+    const shutdownMsg = childAck.postedMessages[0] as { type: string; requestId: string }
+    expect(shutdownMsg.type).toBe('shutdown')
+    childAck.emit('message', {
+      type: 'shutdown-ack',
+      requestId: shutdownMsg.requestId,
+      blockedCloudAttempts: 1,
+      decloudActive: true
+    })
+    childAck.emit('exit', 0)
+    await expect(pAck).resolves.toBeUndefined()
+    expect(handleAck.getDiagnostics()).toMatchObject({
+      shutdownAckReceived: true,
+      finalBlockedCloudAttempts: 1,
+      finalDecloudActive: true
+    })
+
+    const childNoAck = new FakeUtilityChild(5702)
+    const handleNoAck = await mount(ctx, {
+      entryPath,
+      helperTracker: tracker,
+      gracefulShutdownMs: 20,
+      killWaitMs: 20,
+      forkProcess: () => {
+        queueMicrotask(() => childNoAck.emit('message', makeReadyPayload(ctx, 5702)))
+        return childNoAck
+      }
+    })
+    await expect(handleNoAck.dispose()).resolves.toBeUndefined()
+    expect(handleNoAck.getDiagnostics()).toMatchObject({
+      shutdownAckReceived: false,
+      finalBlockedCloudAttempts: null,
+      finalDecloudActive: null
+    })
   })
 
   it('2632-6: rejects incomplete or mismatched ready/pong payloads and notifies on unexpected exit', async () => {

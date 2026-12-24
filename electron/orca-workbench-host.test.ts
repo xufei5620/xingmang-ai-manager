@@ -459,9 +459,7 @@ describe('createOrcaWorkbenchHost', () => {
       prepareToQuit: async () => {
         await host.suspendForQuit()
       },
-      onUpdateQuitAborted: () => {
-        void host.resumeAfterAbortedQuit(currentLease)
-      },
+      onUpdateQuitAborted: () => undefined,
       flushWindowState: async () => undefined,
       show: () => undefined,
       hide: () => undefined,
@@ -480,11 +478,10 @@ describe('createOrcaWorkbenchHost', () => {
     expect(activeCount).toBe(0)
     expect(host.getState().phase).toBe('unauthenticated')
 
-    // 用户或更新器取消退出：自动恢复工作台，并支持继续切号/重登
+    // 用户或更新器取消退出（按 main.ts:3949-3959 在 abort 返回 true 后恢复）：自动恢复工作台，并支持继续切号/重登
     expect(lifecycle.abortUpdateQuit()).toBe(true)
-    await vi.waitFor(() => {
-      expect(host.getState().phase).toBe('ready')
-    })
+    await host.resumeAfterAbortedQuit(currentLease)
+    expect(host.getState().phase).toBe('ready')
     expect(activeCount).toBe(1)
 
     currentLease = { siteId: 'xm', userId: 7, sessionRevision: ++sessionRev }
@@ -493,13 +490,16 @@ describe('createOrcaWorkbenchHost', () => {
     expect(switched.lease?.sessionRevision).toBe(2)
     expect(activeCount).toBe(1)
 
-    // 真正终局退出：永久 dispose，之后拒绝再挂载新租约
+    // 真正终局退出：quit 回调触发真实清理，必须在测试补调 dispose 之前已收口且拒绝新租约
     await lifecycle.requestQuit()
-    await host.dispose()
-    expect(activeCount).toBe(0)
+    await vi.waitFor(() => {
+      expect(activeCount).toBe(0)
+      expect(host.getState().phase).toBe('unauthenticated')
+    })
     const afterFinalDispose = await host.syncAccount({ siteId: 'xm', userId: 7, sessionRevision: 99 })
     expect(afterFinalDispose.phase).toBe('unauthenticated')
     expect(activeCount).toBe(0)
+    await host.dispose()
     lifecycle.dispose()
   })
 
@@ -563,6 +563,215 @@ describe('createOrcaWorkbenchHost', () => {
     expect(activeHelpers).toBe(1)
     await host.dispose()
     expect(activeHelpers).toBe(0)
+  })
+
+  it('2632-3 (host): cleans up pre-ready lingering helpers on host.dispose and propagates failure to concurrent/retried disposes until exit', async () => {
+    const userDataRoot = makeTempUserDataRoot()
+    let lingeringExited = false
+    let cleanupAttempts = 0
+
+    // ① ready 前失败留存助手：dispose() 未确认退出前必须拒绝并停留在 failed，exit 后才成功转为 unauthenticated
+    const stuckHost = createOrcaWorkbenchHost({
+      appRoot: path.join(userDataRoot, 'app-root'),
+      appVersion: '1.0.0-test',
+      userDataRoot,
+      isFeatureEnabled: () => true,
+      adapterOptions: {
+        exists: () => true,
+        loadBundle: () => ({
+          mount: () => {
+            const err = new Error('工作台助手进程启动超时（且旧助手进程未确认退出）')
+            Object.defineProperty(err, 'disposeLingeringHelper', {
+              enumerable: false,
+              value: async () => {
+                cleanupAttempts += 1
+                if (!lingeringExited) {
+                  throw new Error('工作台助手进程未能确认退出：kill() 返回 false')
+                }
+              },
+            })
+            throw err
+          },
+        }),
+      },
+    })
+
+    const failedMount = await stuckHost.syncAccount({ siteId: 'xm', userId: 10, sessionRevision: 1 })
+    expect(failedMount.phase).toBe('failed')
+
+    await expect(stuckHost.dispose()).rejects.toThrow(/未能确认退出/)
+    expect(stuckHost.getState().phase).toBe('failed')
+    expect(cleanupAttempts).toBe(1)
+
+    await expect(stuckHost.dispose()).rejects.toThrow(/未能确认退出/)
+    expect(stuckHost.getState().phase).toBe('failed')
+    expect(cleanupAttempts).toBe(2)
+
+    lingeringExited = true
+    await expect(stuckHost.dispose()).resolves.toBeUndefined()
+    expect(stuckHost.getState().phase).toBe('unauthenticated')
+    expect(cleanupAttempts).toBe(3)
+
+    // ② 正常挂载后强制关闭失败无 exit：并发 dispose 全拒绝（且仅调用一次），顺序重试仍清理并拒绝，释放 exit 后成功且后续幂等
+    let allowMountedDispose = false
+    let mountedDisposeCalls = 0
+    const disposeGate = deferred<void>()
+    let enteredDispose = false
+
+    const mountedHost = createOrcaWorkbenchHost({
+      appRoot: path.join(userDataRoot, 'app-root'),
+      appVersion: '1.0.0-test',
+      userDataRoot,
+      isFeatureEnabled: () => true,
+      adapterOptions: {
+        exists: () => true,
+        loadBundle: () => ({
+          mount: (context) => ({
+            contractVersion: 1,
+            lease: context.lease,
+            getDiagnostics: () => ({
+              helperId: 'orca-backend',
+              pid: 7101,
+              alive: true,
+              startedAt: 1,
+              decloudActive: true,
+              blockedCloudAttempts: 0,
+              lease: context.lease,
+              tenantStorageRelativePath: 'profiles/default/profile-state.db',
+            }),
+            dispose: async () => {
+              mountedDisposeCalls += 1
+              if (!enteredDispose) {
+                enteredDispose = true
+                await disposeGate.promise
+              }
+              if (!allowMountedDispose) {
+                throw new Error('kill() 返回 false 且进程未确认退出')
+              }
+            },
+          }),
+        }),
+      },
+    })
+
+    expect((await mountedHost.syncAccount({ siteId: 'xm', userId: 11, sessionRevision: 1 })).phase).toBe('ready')
+    const pConcurrent = Promise.allSettled([mountedHost.dispose(), mountedHost.dispose()])
+    disposeGate.resolve()
+    const [r1, r2] = await pConcurrent
+    expect(r1.status).toBe('rejected')
+    expect(r2.status).toBe('rejected')
+    expect(mountedDisposeCalls).toBe(1)
+    expect(mountedHost.getState().phase).toBe('failed')
+
+    await expect(mountedHost.dispose()).rejects.toThrow(/未确认退出|未能确认退出/)
+    expect(mountedDisposeCalls).toBe(2)
+
+    allowMountedDispose = true
+    await expect(mountedHost.dispose()).resolves.toBeUndefined()
+    expect(mountedDisposeCalls).toBe(3)
+    expect(mountedHost.getState().phase).toBe('unauthenticated')
+
+    await expect(mountedHost.dispose()).resolves.toBeUndefined()
+    expect(mountedDisposeCalls).toBe(3)
+  })
+
+  it('2632-6 (host): rejects synchronous pong-then-exit and slow ping after replacement without restoring ready/alive', async () => {
+    const userDataRoot = makeTempUserDataRoot()
+    const slowPingGate = deferred<void>()
+    let mountCount = 0
+    const exitMap = new Map<number, (detail: { code: number | null; pid: number | null }) => void>()
+
+    const host = createOrcaWorkbenchHost({
+      appRoot: path.join(userDataRoot, 'app-root'),
+      appVersion: '1.0.0-test',
+      userDataRoot,
+      isFeatureEnabled: () => true,
+      adapterOptions: {
+        exists: () => true,
+        loadBundle: () => ({
+          mount: (context) => {
+            mountCount += 1
+            const idx = mountCount
+            const pid = 8200 + idx
+            let localAlive = true
+            return {
+              contractVersion: 1,
+              lease: context.lease,
+              onExit: (listener) => {
+                exitMap.set(idx, listener)
+                return () => {
+                  exitMap.delete(idx)
+                }
+              },
+              getDiagnostics: () => ({
+                helperId: 'orca-backend',
+                pid,
+                alive: localAlive,
+                startedAt: 1,
+                decloudActive: true,
+                blockedCloudAttempts: 0,
+                lease: context.lease,
+                tenantStorageRelativePath: 'profiles/default/profile-state.db',
+              }),
+              ping: async () => {
+                if (idx === 1) {
+                  // 同调用栈内先准备好看似成功的 pong，紧接触发 exit
+                  const okSnapshot = {
+                    ok: true,
+                    pid,
+                    uptimeMs: 10,
+                    latencyMs: 1,
+                    decloudActive: true,
+                    blockedCloudAttempts: 0,
+                    dbOpen: true,
+                  }
+                  localAlive = false
+                  exitMap.get(idx)?.({ code: 1, pid })
+                  return okSnapshot
+                }
+                await slowPingGate.promise
+                return {
+                  ok: true,
+                  pid,
+                  uptimeMs: 20,
+                  latencyMs: 2,
+                  decloudActive: true,
+                  blockedCloudAttempts: 0,
+                  dbOpen: true,
+                }
+              },
+              dispose: () => {
+                localAlive = false
+              },
+            }
+          },
+        }),
+      },
+    })
+
+    // ① pong 返回同栈触发 exit：host.ping() 必须返回 ok=false，状态维持 failed 且 alive=false
+    expect((await host.syncAccount({ siteId: 'xm', userId: 12, sessionRevision: 1 })).phase).toBe('ready')
+    const syncExitPing = await host.ping()
+    expect(syncExitPing.ok).toBe(false)
+    expect(syncExitPing.phase).toBe('failed')
+    expect(host.getState().phase).toBe('failed')
+    expect(host.getState().helper?.alive).toBe(false)
+
+    // ② 慢 ping 在途时发生退出或重挂：迟到成功回复不得覆盖已知退出或新句柄
+    expect((await host.retryMount()).phase).toBe('ready')
+    expect(host.getState().helper?.pid).toBe(8202)
+    const pendingSlowPing = host.ping()
+    await new Promise((r) => setTimeout(r, 0))
+    exitMap.get(2)?.({ code: 137, pid: 8202 })
+    expect(host.getState().phase).toBe('failed')
+    expect(host.getState().helper?.alive).toBe(false)
+    slowPingGate.resolve()
+    const slowPingOutcome = await pendingSlowPing
+    expect(slowPingOutcome.ok).toBe(false)
+    expect(host.getState().phase).toBe('failed')
+    expect(host.getState().helper?.alive).toBe(false)
+
+    await host.dispose()
   })
 
   it('2632-7 & 2632-6 & 2632-10 & 2632-5: handles slow off->on remote toggle, real junction & hardlink rejection, unexpected exit, failed ping, and I13 redaction', async () => {

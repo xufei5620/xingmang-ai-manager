@@ -168,3 +168,98 @@ test('2632-9: refuses falling back to root esbuild@0.28.1 when vendor/orca/node_
   assert.equal(executed, true)
   assert.deepEqual(runnerResult, { nodeVersion: 'v24.23.0', pnpmVersion: '12.18.0' })
 })
+
+test('2632-9: enforces real isolated install root ownership across cross-workspace symlinks and valid pnpm virtual store layouts', async () => {
+  const realBuildModPath = path.resolve(__dirname, '..', 'vendor', 'orca', 'config', 'xm', 'build-xm-workbench.mjs')
+  const { verifyOrcaBuildToolchain } = await import(pathToFileURL(realBuildModPath).href)
+  const linkType = process.platform === 'win32' ? 'junction' : 'dir'
+
+  // 1. esbuild 真实链接到另一工作区的同版本包（0.28.2）：必须拒绝，防止跨工作区劫持依赖
+  const crossWs = seedMinimalTree(makeTempTree(), { withSubtreeEsbuild: false })
+  const otherWsPkg = path.join(makeTempTree(), 'other-workspace', 'node_modules', 'esbuild')
+  fs.mkdirSync(otherWsPkg, { recursive: true })
+  fs.writeFileSync(path.join(otherWsPkg, 'package.json'), JSON.stringify({ name: 'esbuild', version: '0.28.2', main: 'index.js' }), 'utf8')
+  fs.writeFileSync(path.join(otherWsPkg, 'index.js'), 'module.exports = { version: "0.28.2", async build() { return {} } };\n', 'utf8')
+  const crossSubModules = path.join(crossWs.orcaDir, 'node_modules')
+  fs.mkdirSync(crossSubModules, { recursive: true })
+  fs.writeFileSync(path.join(crossSubModules, '.modules.yaml'), 'storeDir: local\n', 'utf8')
+  fs.symlinkSync(otherWsPkg, path.join(crossSubModules, 'esbuild'), linkType)
+  assert.throws(() => assertSubtreeEsbuildReady(crossWs.orcaDir), /独立安装根/)
+  assert.throws(
+    () =>
+      verifyOrcaBuildToolchain({
+        orcaDir: crossWs.orcaDir,
+        repoRoot: crossWs.rootDir,
+        nodeVersion: 'v24.23.0',
+        env: { npm_config_user_agent: 'pnpm/12.18.0' },
+      }),
+    /独立安装根/,
+  )
+
+  // 2. vendor/orca/node_modules 本身链接到外部目录：必须拒绝
+  const linkedModulesTree = seedMinimalTree(makeTempTree(), { withSubtreeEsbuild: false })
+  const externalNodeModules = path.join(makeTempTree(), 'ext_modules')
+  fs.mkdirSync(path.join(externalNodeModules, 'esbuild'), { recursive: true })
+  fs.writeFileSync(path.join(externalNodeModules, '.modules.yaml'), 'storeDir: local\n', 'utf8')
+  fs.writeFileSync(path.join(externalNodeModules, 'esbuild', 'package.json'), JSON.stringify({ name: 'esbuild', version: '0.28.2', main: 'index.js' }), 'utf8')
+  fs.writeFileSync(path.join(externalNodeModules, 'esbuild', 'index.js'), 'module.exports = { version: "0.28.2" };\n', 'utf8')
+  fs.symlinkSync(externalNodeModules, path.join(linkedModulesTree.orcaDir, 'node_modules'), linkType)
+  assert.throws(() => assertSubtreeEsbuildReady(linkedModulesTree.orcaDir), /独立安装根/)
+  assert.throws(
+    () =>
+      verifyOrcaBuildToolchain({
+        orcaDir: linkedModulesTree.orcaDir,
+        repoRoot: linkedModulesTree.rootDir,
+        nodeVersion: 'v24.23.0',
+        env: { npm_config_user_agent: 'pnpm/12.18.0' },
+      }),
+    /独立安装根/,
+  )
+
+  // 3. 合法子树 .pnpm 虚拟存储布局（esbuild -> .pnpm/esbuild@0.28.2/node_modules/esbuild）：允许通过
+  const localPnpmTree = seedMinimalTree(makeTempTree(), { withSubtreeEsbuild: false })
+  const localSubModules = path.join(localPnpmTree.orcaDir, 'node_modules')
+  const localPnpmPkg = path.join(localSubModules, '.pnpm', 'esbuild@0.28.2', 'node_modules', 'esbuild')
+  fs.mkdirSync(localPnpmPkg, { recursive: true })
+  fs.writeFileSync(path.join(localSubModules, '.modules.yaml'), JSON.stringify({ virtualStoreDir: '.pnpm', packageManager: 'pnpm@12.18.0' }), 'utf8')
+  fs.writeFileSync(path.join(localPnpmPkg, 'package.json'), JSON.stringify({ name: 'esbuild', version: '0.28.2', main: 'index.js' }), 'utf8')
+  fs.writeFileSync(path.join(localPnpmPkg, 'index.js'), 'module.exports = { version: "0.28.2", async build() { return {} } };\n', 'utf8')
+  fs.symlinkSync(localPnpmPkg, path.join(localSubModules, 'esbuild'), linkType)
+  assertSubtreeEsbuildReady(localPnpmTree.orcaDir)
+  const localVerified = verifyOrcaBuildToolchain({
+    orcaDir: localPnpmTree.orcaDir,
+    repoRoot: localPnpmTree.rootDir,
+    nodeVersion: 'v24.23.0',
+    env: { npm_config_user_agent: 'pnpm/12.18.0' },
+  })
+  assert.equal(localVerified.esbuildVersion, '0.28.2')
+
+  // 4. 合法 pnpm 12 全局虚拟存储布局（.modules.yaml 指向独立 storeDir/links）：允许通过
+  const globalStoreTree = seedMinimalTree(makeTempTree(), { withSubtreeEsbuild: false })
+  const globalStoreDir = path.join(makeTempTree(), 'pnpm-store-v11')
+  const globalVirtualDir = path.join(globalStoreDir, 'links')
+  const globalEsbuildPkg = path.join(globalVirtualDir, '@', 'esbuild', '0.28.2', 'node_modules', 'esbuild')
+  fs.mkdirSync(globalEsbuildPkg, { recursive: true })
+  fs.writeFileSync(path.join(globalEsbuildPkg, 'package.json'), JSON.stringify({ name: 'esbuild', version: '0.28.2', main: 'index.js' }), 'utf8')
+  fs.writeFileSync(path.join(globalEsbuildPkg, 'index.js'), 'module.exports = { version: "0.28.2", async build() { return {} } };\n', 'utf8')
+  const gSubModules = path.join(globalStoreTree.orcaDir, 'node_modules')
+  fs.mkdirSync(gSubModules, { recursive: true })
+  fs.writeFileSync(
+    path.join(gSubModules, '.modules.yaml'),
+    JSON.stringify({
+      storeDir: globalStoreDir,
+      virtualStoreDir: globalVirtualDir,
+      packageManager: 'pnpm@12.18.0',
+    }),
+    'utf8',
+  )
+  fs.symlinkSync(globalEsbuildPkg, path.join(gSubModules, 'esbuild'), linkType)
+  assertSubtreeEsbuildReady(globalStoreTree.orcaDir)
+  const globalVerified = verifyOrcaBuildToolchain({
+    orcaDir: globalStoreTree.orcaDir,
+    repoRoot: globalStoreTree.rootDir,
+    nodeVersion: 'v24.23.0',
+    env: { npm_config_user_agent: 'pnpm/12.18.0' },
+  })
+  assert.equal(globalVerified.esbuildVersion, '0.28.2')
+})

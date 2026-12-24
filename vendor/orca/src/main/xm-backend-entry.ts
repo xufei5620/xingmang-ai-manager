@@ -454,6 +454,7 @@ export function startXmBackendProcess(): void {
     const requestId = Reflect.get(rawMessage, 'requestId')
 
     if (type === 'ping') {
+      if (shuttingDown) return
       sendControlMessage(parentPort, {
         type: 'pong',
         requestId: typeof requestId === 'string' ? requestId : '',
@@ -473,6 +474,8 @@ export function startXmBackendProcess(): void {
     }
 
     if (type === 'shutdown') {
+      if (shuttingDown) return
+      shuttingDown = true
       closeResources()
       sendControlMessage(parentPort, {
         type: 'shutdown-ack',
@@ -480,7 +483,8 @@ export function startXmBackendProcess(): void {
         blockedCloudAttempts: guard.getBlockedAttempts().length,
         decloudActive: guard.isActive()
       })
-      exitCleanly(0)
+      setImmediate(() => process.exit(0))
+      return
     }
   }
 

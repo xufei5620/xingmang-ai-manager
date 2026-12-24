@@ -243,4 +243,116 @@ describe('WorkbenchBlankHost', () => {
 
     controller.dispose()
   })
+
+  it('2632-11: ignores stale retry failures after account switch or logout and blocks late loadInitial after retry/ping', async () => {
+    const pushListeners: Array<(state: WorkbenchStateSnapshot) => void> = []
+    const emitPush = (next: WorkbenchStateSnapshot) => {
+      pushListeners.slice().forEach((cb) => cb(next))
+    }
+    const stateA = makeReadyState('xm', 7, 1001, 1)
+    const stateB = makeReadyState('api', 8, 2002, 2)
+    const guestState: WorkbenchStateSnapshot = {
+      contractVersion: 1,
+      phase: 'unauthenticated',
+      lease: null,
+      tenantScopeLabel: null,
+      helper: null,
+      bundlePresent: true,
+      reason: null,
+      updatedAt: 9,
+    }
+
+    const retrySwitchDeferred = deferred<WorkbenchStateSnapshot>()
+    const retryLogoutDeferred = deferred<WorkbenchStateSnapshot>()
+    const slowInitialForRetryDeferred = deferred<WorkbenchStateSnapshot>()
+    const slowInitialForPingDeferred = deferred<WorkbenchStateSnapshot>()
+
+    const native = {
+      getWorkbenchState: vi
+        .fn()
+        .mockReturnValueOnce(slowInitialForRetryDeferred.promise)
+        .mockReturnValueOnce(slowInitialForPingDeferred.promise)
+        .mockResolvedValueOnce(stateA),
+      retryWorkbenchMount: vi
+        .fn()
+        .mockReturnValueOnce(retrySwitchDeferred.promise)
+        .mockReturnValueOnce(retryLogoutDeferred.promise)
+        .mockResolvedValueOnce(stateA),
+      pingWorkbench: vi.fn().mockResolvedValueOnce({
+        ok: true,
+        phase: 'ready',
+        pid: 1001,
+        latencyMs: 4,
+        uptimeMs: 90,
+        decloudActive: true,
+        blockedCloudAttempts: 0,
+        dbOpen: true,
+        message: '工作台隔离后端连接正常',
+      }),
+      onWorkbenchStateChanged: vi.fn((cb: (next: WorkbenchStateSnapshot) => void) => {
+        pushListeners.push(cb)
+        return () => {
+          const idx = pushListeners.indexOf(cb)
+          if (idx >= 0) pushListeners.splice(idx, 1)
+        }
+      }),
+    }
+
+    let latestUi: WorkbenchBlankHostUiState = {
+      state: stateA,
+      pingResult: null,
+      busy: false,
+      error: null,
+    }
+    const controller = createWorkbenchBlankHostController(
+      native,
+      (next) => {
+        latestUi = next
+      },
+      stateA,
+    )
+
+    // 1. A 点击重试后切到 B，随后 A 的旧重试失败 -> 状态保持 B、error === null、busy === false
+    const retry1 = controller.retry()
+    expect(latestUi.busy).toBe(true)
+    emitPush(stateB)
+    retrySwitchDeferred.reject(new Error('工作台隔离后端响应超时'))
+    await retry1
+    expect(latestUi.state?.lease?.siteId).toBe('api')
+    expect(latestUi.state?.lease?.userId).toBe(8)
+    expect(latestUi.error).toBeNull()
+    expect(latestUi.busy).toBe(false)
+
+    // 2. 点击重试后登出，随后旧重试失败 -> 状态保持 unauthenticated、error === null、busy === false
+    const retry2 = controller.retry()
+    expect(latestUi.busy).toBe(true)
+    emitPush(guestState)
+    retryLogoutDeferred.reject(new Error('工作台隔离后端响应超时'))
+    await retry2
+    expect(latestUi.state?.phase).toBe('unauthenticated')
+    expect(latestUi.error).toBeNull()
+    expect(latestUi.busy).toBe(false)
+
+    // 3. 慢初始加载未回时先触发 retry 并成功为 A（期间无推送），随后迟到 loadInitial 返回 guestState 不得覆盖 A
+    const loadForRetry = controller.loadInitial()
+    await controller.retry()
+    expect(latestUi.state?.phase).toBe('ready')
+    expect(latestUi.state?.lease?.userId).toBe(7)
+    slowInitialForRetryDeferred.resolve(guestState)
+    await loadForRetry
+    expect(latestUi.state?.phase).toBe('ready')
+    expect(latestUi.state?.lease?.userId).toBe(7)
+
+    // 4. 慢初始加载未回时先触发 ping 成功，随后迟到 loadInitial 返回 guestState 不得覆盖 pingResult 或 state
+    const loadForPing = controller.loadInitial()
+    await controller.ping()
+    expect(latestUi.pingResult?.ok).toBe(true)
+    expect(latestUi.state?.phase).toBe('ready')
+    slowInitialForPingDeferred.resolve(guestState)
+    await loadForPing
+    expect(latestUi.state?.phase).toBe('ready')
+    expect(latestUi.pingResult?.ok).toBe(true)
+
+    controller.dispose()
+  })
 })
