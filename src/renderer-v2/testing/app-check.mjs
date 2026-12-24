@@ -8773,6 +8773,34 @@ test('the required-update gate explains a full disk and lets the user retry', as
   } finally { await page.close() }
 })
 
+test('the required-update gate lets users in after a stale check and returns only for a suitable update', async () => {
+  const page = await open()
+  try {
+    await page.getByTestId('page-home').waitFor()
+    const emit = (phase, availableVersion, checkingMinimumVersion = false) => page.evaluate((offer) => window.v2Test.emit('onUpdateState', {
+      ...offer, currentVersion: '1.0.0', requiredVersion: '1.0.3',
+      releaseName: null, releaseNotesText: null, checkedAt: null, progress: null, error: null, development: false,
+    }), { phase, availableVersion, checkingMinimumVersion })
+    const actions = () => page.evaluate(() => window.v2Test.calls.map((call) => call.method)
+      .filter((name) => ['checkForUpdates', 'downloadUpdate', 'installUpdate'].includes(name)))
+    await emit('downloaded', '1.0.2', true)
+    const gate = page.getByTestId('required-update-gate')
+    await expect(gate.getByTestId('required-update-start')).toBeDisabled()
+    await expect(gate.getByTestId('required-update-start')).toHaveText('正在检查新版本…')
+    await expect(gate.getByTestId('required-update-versions')).not.toContainText('1.0.2')
+    await emit('downloaded', '1.0.2')
+    await expect(gate).toHaveCount(0)
+    await emit('available', '1.0.3')
+    await expect(gate.getByTestId('required-update-versions')).toContainText('1.0.3')
+    assert.deepEqual(await actions(), [])
+    await gate.getByTestId('required-update-start').click()
+    await expect.poll(actions).toEqual(['downloadUpdate'])
+    await emit('downloaded', '1.0.3')
+    await expect.poll(actions).toEqual(['downloadUpdate', 'installUpdate'])
+    await clean(page)
+  } finally { await page.close() }
+})
+
 // RC-01：点过「立即更新」以后那层提示收起了（读到文件里撤掉了最低版本），下好了也不替客户接着重启装；
 // 再盖回来要他自己再点。门里的「立即更新」让主进程先看有没有工具在装（askIfInstalling），客户在那一句里
 // 点了「继续安装」，按钮回到「立即更新」，不卡在「正在重启安装…」。

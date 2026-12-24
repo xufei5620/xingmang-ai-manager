@@ -8,7 +8,7 @@ import type { RemoteFeatureId } from './remote-features'
 import { isOlderReleaseGuard, resolveFeaturesOffFor, resolveKnownIssuesFor, resolveMinimumVersionFor, resolveReleaseGuardFor, resolveReleasePlatforms, type KnownIssue, type ReleaseGuard, type ServiceMaintenance, type ServiceRollout, type ServiceStatus, type ServiceSwitches } from './service-status'
 import type { UpdateSignatureVerdict } from './update-package-signature'
 import type { WindowsUpdateHandoffOutcome, WindowsUpdateHandoffPackage } from './windows-update-handoff'
-import { compareVersionsBy, parseUpdateVersion } from './versions'
+import { compareVersionsBy, isUpdateBelowRequiredVersion, parseUpdateVersion } from './versions'
 
 export type UpdatePhase =
   | 'disabled'
@@ -157,6 +157,8 @@ export interface UpdateSnapshot {
    * 盖一层「更新后才能继续用」（见 required-update.ts）。可选＝旧快照，不拦。
    */
   requiredVersion?: string | null
+  /** 正在复查目录，确认有没有达到最低版本的包。保留已下载状态，不让界面把旧包当成安装目标。 */
+  checkingMinimumVersion?: boolean
   /**
    * 开机自动装上次下好的版本前那几秒的预告。系统通知在专注助手、关了通知权限的电脑上
    * 会被静默吞掉，窗口里得同时摆一张卡，不然用户看到的就是窗口自己关掉、凭空弹授权窗。
@@ -1314,6 +1316,11 @@ export function createUpdaterService(
       rollback: merged.rollback === true,
     })
     snapshot = { ...merged, requiredVersion }
+    if (refreshingDownloaded && phase === 'downloaded' && isUpdateBelowRequiredVersion(snapshot)) {
+      snapshot.checkingMinimumVersion = true
+    } else {
+      delete snapshot.checkingMinimumVersion
+    }
     const value = cloneSnapshot(snapshot)
     for (const listener of listeners) listener(value)
   }
@@ -1349,6 +1356,8 @@ export function createUpdaterService(
   // 手里下好的那一版够不上状态文件定的最低版本：装上它也过不了「必须更新」那道门，还得再升一轮。
   const downloadedBelowMinimum = () => minimumRequired !== null
     && isOlderVersion(snapshot.availableVersion ?? '', minimumRequired)
+
+  const belowMinimumMessage = '更新包低于最低版本要求，请重新检查更新。'
 
   // 手里下好的那一版这会儿能不能换掉。正在装、开机装正在倒数的不换。Mac 这次运行已经把它交给 Squirrel
   // 装过一次的也不换：Squirrel 可能已经取走了这一份，之后再装还是它，界面和自动更新记录却会当成装的是新的。
@@ -1432,12 +1441,12 @@ export function createUpdaterService(
     // 快照里的 requiredVersion 由 emit 按 minimumRequired 重算，这里只判断要不要发一次。
     if (Object.keys(patch).length || required !== previouslyRequired) emit(patch)
     // 最低版本是软件开着时才定下的：上一次检查可能已经说过「没有新版本」，界面据此不拦。
-    // 刚变成「必须更新」时补查一次，免得要等到三小时后的例行检查。
+    // 刚变成「必须更新」时按定时检查的规则补查：查完自动更新还开着就接着下，免得再等三小时。
     if (
       required
       && required !== previouslyRequired
       && (snapshot.phase === 'idle' || snapshot.phase === 'not-available' || snapshot.phase === 'error')
-    ) void check().catch(() => undefined)
+    ) void scheduledCheck().catch(() => undefined)
     // 已经下好的那一版够不上刚定的最低版本：同样不等三小时，马上对一次更新目录，换下够得上的那一版。
     if (
       required
@@ -1525,6 +1534,13 @@ export function createUpdaterService(
   }
 
   const reportInstallFailure = (error: unknown) => failInstall(safeError(error, platform))
+
+  // 等待退出清理或安装前复核的过程中，最低版本可能又提高了。交给系统前再看一次。
+  const abortBelowMinimumInstall = (): boolean => {
+    if (!isUpdateBelowRequiredVersion(snapshot)) return false
+    failInstall({ code: 'UPDATE_BELOW_MINIMUM', message: belowMinimumMessage })
+    return true
+  }
 
   const requestInstall = (): boolean => {
     if (development || disposed || installRequest) return false
@@ -1653,6 +1669,7 @@ export function createUpdaterService(
         rejectDownloadedUpdate('UPDATE_PACKAGE_CHANGED', updatePackageChangedMessage, '安装前复核时安装包与下载时核对的 SHA-512 不一致')
         return
       }
+      if (abortBelowMinimumInstall()) return
       let outcome: WindowsUpdateHandoffOutcome
       try {
         outcome = await handoff({ ...updatePackage }, signal)
@@ -1691,6 +1708,7 @@ export function createUpdaterService(
 
   const launchInstaller = (signal: AbortSignal): boolean => {
     if (signal.aborted) return false
+    if (abortBelowMinimumInstall()) return false
     if (systemInstaller) return launchSystemInstaller(signal)
     if (windowsInstallHandoff) return launchWindowsHandoff(windowsInstallHandoff, signal)
     try {
@@ -2130,6 +2148,8 @@ export function createUpdaterService(
 
   const check = async (options: UpdateCheckOptions = {}): Promise<UpdateSnapshot> => {
     requireEnabled()
+    // 手动检查也能找替代包，沿用定时复查对安装交接和 Mac 已接手包的保护。
+    if (snapshot.phase === 'downloaded' && isUpdateBelowRequiredVersion(snapshot)) return refreshDownloaded()
     if (
       snapshot.phase === 'checking'
       || snapshot.phase === 'downloading'
@@ -2481,6 +2501,8 @@ export function createUpdaterService(
     refreshingDownloaded = true
     let withdrawn = false
     try {
+      // 只复用这一次复查。期间不显示旧包的安装按钮，查完仍没有达标版本就收起提示。
+      if (isUpdateBelowRequiredVersion(snapshot)) emit({})
       try { await runtime.feedRoute?.prepare() } catch { /* keep the current feed */ }
       await syncServiceStatus()
       if (disposed) return cloneSnapshot(snapshot)
@@ -2498,6 +2520,7 @@ export function createUpdaterService(
     } finally {
       refreshingDownloaded = false
       refreshFreeDiskBytes = null
+      if (!disposed && snapshot.checkingMinimumVersion) emit({})
     }
     return withdrawn ? check() : cloneSnapshot(snapshot)
   }
@@ -2582,6 +2605,7 @@ export function createUpdaterService(
       if (development) throw new Error('开发环境禁止执行安装更新')
       if (snapshot.phase !== 'downloaded') throw new Error('更新尚未下载并校验完成')
       if (isWithdrawn(snapshot.availableVersion)) throw new Error('该版本已被撤回，请重新检查更新')
+      if (isUpdateBelowRequiredVersion(snapshot)) throw new Error(belowMinimumMessage)
       if (!installRequest && !requestInstall()) {
         throw new Error(snapshot.error?.message || '更新程序未能启动')
       }
