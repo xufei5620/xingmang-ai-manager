@@ -3,9 +3,13 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import * as TOML from '@iarna/toml'
-import { applyEdits, modify } from 'jsonc-parser'
-import { providerBaseUrls, type ProviderId } from './catalog'
-import { relayProviderBaseUrlEquals, relayProviderBaseUrlMatches, relaySiteEndpointIdForBaseUrl, relaySites } from './relay-sites'
+import { applyEdits, modify, parseTree, type Node as JsonNode } from 'jsonc-parser'
+import { isActiveProviderId, providerBaseUrls, type ActiveProviderId, type ProviderId } from './catalog'
+import {
+  relayProviderBaseUrlEquals, relayProviderBaseUrlMatches, relayProviderBaseUrls, relaySiteEndpointChoices,
+  relaySiteEndpointIdForBaseUrl, relaySiteExactEndpointIdForBaseUrl, relaySites,
+} from './relay-sites'
+import { editTomlTableText, removeTomlTableText } from './codex-config-toml'
 import { readEnvLineValue, readJsonString, readTomlBoolean, readTomlString, rewriteEnvValue, rewriteJsonStrings, rewriteTomlStrings, rewriteTomlValues, type StringValueEdit, type ValueEdit } from './tool-route-rewrite'
 import { readBoundedFileSync } from './bounded-file'
 import { type RecordedConfigRead, statStamp } from './config-read-cache'
@@ -96,9 +100,10 @@ import {
   codexRelayModelCatalogOutdated,
   isManagedCodexDeepSeekModelCatalogSetting,
   isManagedCodexModelCatalogSetting,
+  parseCodexModelCatalog,
   removeCodexRelayModelCatalog,
 } from './codex-model-catalog'
-import { deepSeekKeyMessages, deepSeekPlatformBaseUrl, isDeepSeekCodexModel, isDeepSeekPlatformBaseUrl } from './deepseek-platform'
+import { deepSeekKeyMessages, deepSeekPlatformBaseUrl, isDeepSeekCodexModel, isDeepSeekPlatformBaseUrl, normalizeDeepSeekKey } from './deepseek-platform'
 import {
   assertNoReparseComponents,
   ensureSafeDataDirectory,
@@ -1833,6 +1838,38 @@ const defaultCodexDeepSeekReasoningEffort = 'high'
  */
 function isOwnCodexDeepSeekEntry(entry: unknown): entry is Record<string, unknown> {
   return isCodexDeepSeekEntry(entry) && !carriesCodexProviderCredentials(entry)
+}
+
+function canUseWorkbenchCodexAuthFile(parsed: Record<string, unknown>): boolean {
+  return !codexLegacyProfileSelected(parsed)
+    && (parsed.forced_login_method === undefined || parsed.forced_login_method === 'api')
+    && (parsed.cli_auth_credentials_store === undefined || parsed.cli_auth_credentials_store === 'file')
+    && parsed.openai_base_url === undefined
+}
+
+/**
+ * Main process only. The ordinary codexDeepSeek flag also accepts third-party connections.
+ * Check the active table and auth.json from the very same bounded reads as the ownership
+ * fingerprint. The caller still needs a matching manual record and fresh user consent.
+ */
+export function inspectCodexDeepSeekForMigration(roots: ProviderConfigRoots): NativeConfigInspection | null {
+  return withSharedConfigReads(() => {
+    const config = inspectProviderConfig('codex', roots)
+    const name = config.codexProviderName
+    if (!config.codexDeepSeek || !name || reservedCodexProviders.has(name)
+      || config.configBroken || config.codexAuthBroken || config.codexAuthMode !== 'apikey'
+      || config.files.some(file => !file.exists || file.notUtf8)) return null
+    const parsed = readToml(config.files[0].path)
+    const providers = parsed?.model_providers
+    const entry = isJsonRecord(providers) ? providers[name] : null
+    if (parsed?.model_provider !== name || !canUseWorkbenchCodexAuthFile(parsed)
+      || !isOwnCodexDeepSeekEntry(entry) || entry.requires_openai_auth !== true) return null
+    // 旧版只把密钥放在 auth.json。表里连 Codex 不认的 api_key 等字段也不能当成这份旧格式。
+    if (Object.entries(entry).some(([field, value]) => /key|token|password|secret|credential|authorization/i.test(field)
+      || typeof value === 'object' || (typeof value === 'string' && /sk-[\w-]{16}/i.test(value)))) return null
+    const auth = readJson(config.files[1].path)
+    return auth && Object.keys(auth).length === 1 && config.hasApiKey ? config : null
+  })
 }
 
 /** 地址是 DeepSeek 开放平台的表，不管带不带自己的凭据。 */
@@ -3867,6 +3904,350 @@ function createMergePlans(
       return [{ path: paths[0], content: tomlContent(parsed) }]
     }
   }
+}
+
+// 工作台接入外部安装的工具只换连接。经典版保存还会补权限、历史、命令和各类快照，不能在这里复用整份计划。
+// 只有确实不存在的文件才按空配置处理；有损解码、重复键或不明结构都不能借一次接入把原值覆盖掉。
+function workbenchConfigText(file: string, root: string, limit = MAX_NATIVE_CONFIG_BYTES): string | null {
+  assertSafeConfigPath(file, root, 'file')
+  if (!fs.lstatSync(file, { throwIfNoEntry: false })) return null
+  const bytes = readBoundedFileSync(file, limit, '外部工具配置')
+  if (!isUtf8(bytes)) throw new Error('外部工具配置无法读取，未执行修改。')
+  return bytes.toString('utf8')
+}
+
+export function assertWorkbenchClaudeConsoleCompatible(roots: ProviderConfigRoots): void {
+  const root = path.resolve(roots.userHome)
+  const source = workbenchConfigText(path.join(root, '.claude.json'), root, MAX_CLAUDE_ROOT_CONFIG_BYTES)
+  const login = claudeRootConfigJson(source === null ? null : withoutByteOrderMark(source))
+  if (Object.hasOwn(login, 'primaryApiKey')) {
+    throw new Error('Claude Code 已有 Console 密钥，请先核对原登录设置，星芒未做改动。')
+  }
+}
+
+function workbenchConflict(provider: ActiveProviderId): never {
+  throw new Error(describeConfigurationConflict(brokenConfigToolNames[provider]))
+}
+
+function hasRepeatedJsonKeys(node: JsonNode): boolean {
+  if (node.type === 'object') {
+    const names = new Set<unknown>()
+    for (const entry of node.children ?? []) {
+      const name: unknown = entry.children?.[0]?.value
+      if (names.has(name)) return true
+      names.add(name)
+    }
+  }
+  return (node.children ?? []).some(hasRepeatedJsonKeys)
+}
+
+function workbenchJson(source: string, provider: 'codex' | 'claude'): Record<string, unknown> {
+  const parsed = parseJsonRecordOrNull(source)
+  const tree = parsed && parseTree(source)
+  if (!parsed || !tree || hasRepeatedJsonKeys(tree)) workbenchConflict(provider)
+  return parsed
+}
+
+function knownWorkbenchRelay(provider: ActiveProviderId, value: unknown): boolean {
+  return typeof value === 'string' && relaySites.some(site => relaySiteEndpointIdForBaseUrl(site.id, provider, value) !== null)
+}
+
+function workbenchClaudeInputs(source: string | null) {
+  const text = withoutByteOrderMark(source ?? '')
+  const empty = !text.trim()
+  const settings: Record<string, unknown> = empty ? {} : workbenchJson(text, 'claude')
+  if (isClaudeSettingsBroken(Buffer.from(text)) || claudeCloudBackendSwitchedOn(settings)
+    || claudeForeignTopLevelKeys.some(key => Object.hasOwn(settings, key))) workbenchConflict('claude')
+  const env = ensureRecord(settings, 'env')
+  const conflicts = new Set<string>([...claudeForeignEnvKeys, 'ANTHROPIC_CUSTOM_HEADERS', 'CLAUDE_CODE_OAUTH_TOKEN'])
+  for (const key of Object.keys(env)) {
+    const upper = key.toUpperCase()
+    if (conflicts.has(upper) || (key !== upper && claudeForeignEndpointKeys.some(name => name === upper))) {
+      workbenchConflict('claude')
+    }
+  }
+  if ((env.ANTHROPIC_BASE_URL !== undefined || env.ANTHROPIC_AUTH_TOKEN !== undefined)
+    && !knownWorkbenchRelay('claude', env.ANTHROPIC_BASE_URL)) workbenchConflict('claude')
+  if (env.ANTHROPIC_AUTH_TOKEN !== undefined && typeof env.ANTHROPIC_AUTH_TOKEN !== 'string') workbenchConflict('claude')
+  return { text, empty, settings, env }
+}
+
+function workbenchClaudeSettings(source: string | null, apiKey: string, model: string, baseUrl: string): string {
+  const { text, empty, settings, env } = workbenchClaudeInputs(source)
+  env.ANTHROPIC_AUTH_TOKEN = apiKey
+  env.ANTHROPIC_BASE_URL = baseUrl
+  settings.model = model
+  if (empty) return jsonContent(settings)
+  let next = text
+  for (const name of claudeForeignEndpointKeys) next = applyEdits(next, modify(next, ['env', name], env[name], {}))
+  next = applyEdits(next, modify(next, ['model'], model, {}))
+  if (!isDeepStrictEqual(parseJsonRecordOrNull(next), settings)) workbenchConflict('claude')
+  return next
+}
+
+// 对保留的 TOML 逐表定点修改，重新解析后逐项核对。不能可靠定位的写法不退回整份重排。
+function workbenchToml(
+  provider: 'codex' | 'grok',
+  source: string,
+  expected: Record<string, unknown>,
+  tables: readonly string[][],
+): string {
+  const before = TOML.parse(source)
+  let next = source
+  for (const table of tables) {
+    const edited = editTomlTableText(next, table, before, expected)
+    if (edited === null) workbenchConflict(provider)
+    next = edited
+  }
+  if (!isDeepStrictEqual(parseTomlOrNull(next), expected)) workbenchConflict(provider)
+  return next
+}
+
+function workbenchGrokInputs(source: string) {
+  const parsed = TOML.parse(source)
+  if (grokModelListLeavesOutDefault(parsed)) workbenchConflict('grok')
+  const models = fillableRecord(parsed, 'models')
+  const entries = fillableRecord(parsed, 'model')
+  const endpoints = fillableRecord(parsed, 'endpoints')
+  if (!models || !entries || !endpoints) workbenchConflict('grok')
+  if (endpoints.xai_api_base_url !== undefined && !knownWorkbenchRelay('grok', endpoints.xai_api_base_url)) workbenchConflict('grok')
+  const name = models.default === undefined ? 'grok' : models.default
+  if (typeof name !== 'string' || !name.trim() || Object.hasOwn(Object.prototype, name)) workbenchConflict('grok')
+  const entry = entries[name]
+  if (entry === undefined && models.default === undefined) return { parsed, entries, models, name, entry }
+  if (!isJsonRecord(entry) || !knownWorkbenchRelay('grok', entry.base_url)
+    || typeof entry.api_key !== 'string' || typeof entry.model !== 'string'
+    || (entry.api_backend !== undefined && entry.api_backend !== 'responses')) workbenchConflict('grok')
+  return { parsed, entries, models, name, entry }
+}
+
+function workbenchGrokConfig(source: string, apiKey: string, model: string, baseUrl: string): string {
+  const { parsed, entries, models, name, entry } = workbenchGrokInputs(source)
+  if (entry === undefined) {
+    entries[name] = { name: model, model, api_key: apiKey, base_url: baseUrl, api_backend: 'responses' }
+  } else {
+    entry.model = model
+    entry.api_key = apiKey
+    entry.base_url = baseUrl
+    entry.api_backend = 'responses'
+  }
+  models.default = name
+  for (const role of ['web_search', ...grokRelayModelRoles]) {
+    if (models[role] === undefined) models[role] = name
+  }
+  // Grok 画图会把同一把密钥交给这个独立地址，不能让它沿用官方或别家的入口。
+  pointGrokXaiApiAtRelay(parsed, baseUrl)
+  return workbenchToml('grok', source, parsed, [['models'], ['model', name], ['endpoints']])
+}
+
+function assertWorkbenchCodexAuth(auth: Record<string, unknown>, kind: ReturnType<typeof classifyCodexConfigProfile>): void {
+  const keys = Object.keys(auth)
+  if (!keys.length) return
+  const profile = classifyCodexAuthProfile(auth)
+  if (auth.auth_mode != null && auth.auth_mode !== profile) workbenchConflict('codex')
+  if (profile === 'chatgpt' && kind !== 'deepseek' && auth.OPENAI_API_KEY == null
+    && keys.every(key => ['tokens', 'auth_mode', 'OPENAI_API_KEY', 'last_refresh'].includes(key))) return
+  if (profile === 'apikey' && (kind === 'relay' || kind === 'deepseek')
+    && keys.every(key => ['auth_mode', 'OPENAI_API_KEY'].includes(key))) return
+  workbenchConflict('codex')
+}
+
+// 每个表和注释都将原样进入 DeepSeek 快照。任一处另带凭据都放弃这次接入，避免多留一份密钥。
+function assertWorkbenchDeepSeekSnapshot(source: string, oldKey: string, newKey: string | undefined): void {
+  const parsed = TOML.parse(source)
+  const entry = nestedString(parsed, ['model_provider'])
+  if (!entry || reservedCodexProviders.has(entry) || !isJsonRecord(parsed.model_providers)
+    || !isOwnCodexDeepSeekEntry(parsed.model_providers[entry])) workbenchConflict('codex')
+  function sensitive(value: unknown): boolean {
+    if (typeof value === 'string') return value.includes(oldKey) || (newKey !== undefined && value.includes(newKey))
+      || /sk-[\w-]{16}|Bearer\s+\S+/i.test(value)
+    if (Array.isArray(value)) return value.some(sensitive)
+    return isJsonRecord(value) && Object.entries(value).some(([name, child]) =>
+      /(?:api[_-]?key|password|secret|token|credential|authorization|headers|env_key|^auth)$/i.test(name) || sensitive(child))
+  }
+  if (sensitive(source) || sensitive(parsed)) workbenchConflict('codex')
+}
+
+// 工作台不写型号名单。DeepSeek 专用名单不能沿用，星芒账号名单则在能安全读完整份时保留。
+// 只认星芒写的两个精确相对文件名，客户另选的路径仍按 codexOwnModelCatalogUnusable 判断冲突。
+function workbenchCatalogToWithdraw(setting: unknown, roots: ProviderConfigRoots): string | null {
+  if (isManagedCodexDeepSeekModelCatalogSetting(setting)) return codexDeepSeekModelCatalogFileName
+  if (!isManagedCodexModelCatalogSetting(setting)) return null
+  try {
+    const source = workbenchConfigText(codexModelCatalogPath(roots), roots.codexHome)
+    if (source !== null && !parseCodexModelCatalog(source).rejected.length) return null
+  } catch {
+    // 链接、读取失败和无法解析都按不可用处理，只收回引用，原文件不动。
+  }
+  return codexModelCatalogFileName
+}
+
+function workbenchCodexInputs(
+  roots: ProviderConfigRoots,
+  source: string,
+  authText: string | null,
+  baseUrl: string,
+  siteId: string,
+  apiKey?: string,
+) {
+  const paths = codexConfigSnapshotPaths(roots)
+  const parsed = TOML.parse(source)
+  const kind = classifyCodexConfigProfile(parsed, baseUrl)
+  const auth = authText === null ? {} : workbenchJson(authText, 'codex')
+  if (authText !== null && isCodexAuthBroken(Buffer.from(authText))) workbenchConflict('codex')
+  assertWorkbenchCodexAuth(auth, kind)
+  if (isCodexConfigFileBroken(Buffer.from(source)) || !canUseWorkbenchCodexAuthFile(parsed)
+    || codexOwnModelCatalogUnusable(parsed, roots.codexHome, roots.userHome)
+    || nestedString(parsed, ['desktop', 'conversationDetailMode']) === 'STEPS_PROSE') workbenchConflict('codex')
+  const providers = fillableRecord(parsed, 'model_providers')
+  const active = nestedString(parsed, ['model_provider'])
+  if (!providers || (parsed.model_provider !== undefined && (!active || active.trim() !== active))
+    || (active && Object.hasOwn(Object.prototype, active))
+    || (active && reservedCodexProviders.has(active) && Object.hasOwn(providers, active))) workbenchConflict('codex')
+  if (kind === 'official' && active && active !== 'openai' && !isDeepStrictEqual(providers[active], officialCodexAliasEntry())) {
+    workbenchConflict('codex')
+  }
+  // 选名时旧 DeepSeek 表必须还在，否则选择器会把它当作可沿用的空表。
+  const name = kind === 'empty' ? defaultCodexRelayProvider : codexRelayProviderFor(parsed, baseUrl, true)
+  if (kind === 'relay' && name !== active) workbenchConflict('codex')
+  const plans: FilePlan[] = []
+  let text = source
+  if (kind === 'deepseek') {
+    const previous = inspectCodexDeepSeekForMigration(roots)
+    if (!previous || previous.codexProviderName !== active || previous.apiKey !== auth.OPENAI_API_KEY
+      || normalizeDeepSeekKey(previous.apiKey) !== previous.apiKey) workbenchConflict('codex')
+    assertWorkbenchDeepSeekSnapshot(source, previous.apiKey, apiKey)
+    const snapshot = workbenchConfigText(paths.deepseek, roots.codexHome)
+    if (snapshot !== null) assertWorkbenchDeepSeekSnapshot(withoutByteOrderMark(snapshot), previous.apiKey, apiKey)
+    plans.push({ path: paths.deepseek, content: withTrailingNewline(source) })
+    // 旧对话按表名选择连接。新密钥生效后不能让它沿用 DeepSeek 的地址。
+    const removed = removeTomlTableText(source, ['model_providers', active])
+    if (removed === null) workbenchConflict('codex')
+    delete providers[active]
+    text = removed
+  }
+  const withdraw = workbenchCatalogToWithdraw(parsed.model_catalog_json, roots)
+  if (withdraw !== null) {
+    const edited = withoutManagedCodexModelCatalogLine(text, 'Codex 配置', withdraw)
+    if (edited === null) workbenchConflict('codex')
+    text = edited
+    delete parsed.model_catalog_json
+  }
+  // 旧对话按原表名读取 auth.json。非活动表不会随这次接入改写，不能让新密钥发给另一站或退役地址。
+  for (const [id, other] of Object.entries(providers)) {
+    if (id !== name && isJsonRecord(other) && other.requires_openai_auth === true
+      && (typeof other.base_url !== 'string' || relaySiteExactEndpointIdForBaseUrl(siteId, 'codex', other.base_url) === 'other')) {
+      workbenchConflict('codex')
+    }
+  }
+  const entry = fillableRecord(providers, name)
+  if (!entry || carriesCodexProviderCredentials(entry) || (entry.api_key !== undefined)
+    || (entry.name !== undefined && typeof entry.name !== 'string')
+    || (entry.wire_api !== undefined && entry.wire_api !== 'responses')
+    || (entry.requires_openai_auth !== undefined && entry.requires_openai_auth !== true)
+    || (entry.supports_websockets !== undefined && typeof entry.supports_websockets !== 'boolean')) workbenchConflict('codex')
+  return { entry, parsed, kind, text, plans, name, paths }
+}
+
+function workbenchCodexPlans(
+  roots: ProviderConfigRoots,
+  source: string,
+  authText: string | null,
+  apiKey: string,
+  model: string,
+  baseUrl: string,
+  siteId: string,
+): FilePlan[] {
+  const { entry, parsed, kind, text, plans, name, paths } = workbenchCodexInputs(roots, source, authText, baseUrl, siteId, apiKey)
+  entry.name ??= codexRelayDisplayName
+  entry.base_url = baseUrl
+  entry.wire_api = 'responses'
+  entry.requires_openai_auth = true
+  followCodexRelayWebsockets(entry, parsed.model, model)
+  const additions: Record<string, unknown> = {}
+  const changes: StringValueEdit[] = []
+  const fields: Record<string, string> = { model_provider: name, model, review_model: model }
+  // 与经典版切回 GPT 的档位一致。这里只处理 DeepSeek 的 max，快照和外部工具的权限保持原样。
+  if (kind === 'deepseek' && parsed.model_reasoning_effort === 'max' && codexModelUsesRelayWebsockets(model)) {
+    fields.model_reasoning_effort = 'xhigh'
+  }
+  for (const [field, value] of Object.entries(fields)) {
+    if (parsed[field] === undefined) additions[field] = value
+    else changes.push({ path: [field], value })
+    parsed[field] = value
+  }
+  const edited = rewriteTomlStrings(text, changes)
+  if (edited === null) workbenchConflict('codex')
+  const prefix = tomlContent(additions).replace(/\r?\n/g, text.includes('\r\n') ? '\r\n' : '\n')
+  plans.push({ path: paths.active, content: workbenchToml('codex', prefix + edited, parsed, [['model_providers', name]]) })
+  plans.push({ path: codexAuthSnapshotPaths(roots).active, content: jsonContent(buildCodexApiKeyAuth(apiKey)) })
+  return plans
+}
+
+/** Host only. The caller binds consent to the owner and file versions, backs up, then commits the whole plan. */
+/** 签发前只读检查本机冲突。进写入队列后仍要重读文件，按实际密钥、模型和线路重新构建计划。 */
+export function assertWorkbenchConfigCompatible(
+  provider: ActiveProviderId, roots: ProviderConfigRoots, site: Pick<(typeof relaySites)[number], 'id' | 'providerBaseUrls'>,
+): void {
+  const root = providerConfigRoot(provider, roots)
+  const [file, auth] = providerConfigPaths(provider, roots)
+  if (provider === 'claude') assertWorkbenchClaudeConsoleCompatible(roots)
+  const source = workbenchConfigText(file, root)
+  try {
+    switch (provider) {
+      case 'claude':
+        workbenchClaudeInputs(source)
+        break
+      case 'grok':
+        workbenchGrokInputs(withoutByteOrderMark(source ?? ''))
+        break
+      case 'codex':
+        workbenchCodexInputs(roots, withoutByteOrderMark(source ?? ''), workbenchConfigText(auth, root), site.providerBaseUrls.codex, site.id)
+        break
+    }
+  } catch {
+    workbenchConflict(provider)
+  }
+}
+
+export function workbenchConfigPlans(
+  provider: ActiveProviderId,
+  apiKey: string,
+  model: string,
+  roots: ProviderConfigRoots,
+  siteBaseUrls: Record<ProviderId, string>,
+): FilePlan[] {
+  if (!isActiveProviderId(provider) || ![apiKey, model].every(value => typeof value === 'string'
+    && value.length > 0 && value.trim() === value && !/[\u0000-\u001f\u007f]/.test(value))) {
+    throw new Error('工具、密钥或模型名称无效，未执行修改。')
+  }
+  const baseUrl = siteBaseUrls[provider]
+  const site = relaySites.find(candidate => relaySiteEndpointChoices(candidate.id).some(endpoint =>
+    relayProviderBaseUrls(candidate.id, endpoint.id)[provider] === baseUrl))
+  if (!site) workbenchConflict(provider)
+  const root = providerConfigRoot(provider, roots)
+  const [file, auth] = providerConfigPaths(provider, roots)
+  if (provider === 'claude') assertWorkbenchClaudeConsoleCompatible(roots)
+  const source = workbenchConfigText(file, root)
+  let plans: FilePlan[]
+  try {
+    switch (provider) {
+      case 'claude':
+        plans = [{ path: file, content: workbenchClaudeSettings(source, apiKey, model, baseUrl) }]
+        break
+      case 'grok':
+        plans = [{ path: file, content: workbenchGrokConfig(withoutByteOrderMark(source ?? ''), apiKey, model, baseUrl) }]
+        break
+      case 'codex':
+        plans = workbenchCodexPlans(roots, withoutByteOrderMark(source ?? ''), workbenchConfigText(auth, root), apiKey, model, baseUrl, site.id)
+        break
+    }
+  } catch {
+    // TOML and JSON parse exceptions can include nearby credential text.
+    workbenchConflict(provider)
+  }
+  if (plans.some(plan => !('content' in plan) || Buffer.byteLength(plan.content) > MAX_NATIVE_CONFIG_BYTES)) workbenchConflict(provider)
+  return plans
 }
 
 export function saveProviderConfig(

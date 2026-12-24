@@ -2,12 +2,13 @@ import { createHash, randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { readBoundedUtf8FileSync } from './bounded-file'
+import { readBoundedFileSync, readBoundedUtf8FileSync } from './bounded-file'
 import { readDirectoryEntriesSync } from './bounded-directory'
 import { isProviderId, isRetiredProviderId, type ProviderId } from './catalog'
 import { providerConfigRoot, type ProviderConfigRoots } from './codex-home'
-import { inspectProviderConfig } from './config-files'
+import { codexDeepSeekConfigSnapshotName, inspectProviderConfig, providerConfigPaths } from './config-files'
 import { noteToolConfigWrite } from './config-read-cache'
+import { resolveRelocatedPath } from './relocated-folders'
 import { assertNoReparseComponents, ensureSafeDataDirectory, renameWithTransientRetrySync } from './safe-local-data'
 import { measureDirectoryBytes } from './storage-usage'
 
@@ -56,6 +57,8 @@ export interface ConfigBackupManifestV2 {
   createdAt: string
   files: ConfigBackupFileV2[]
   key?: ConfigBackupKeyRecord
+  /** 仅供原地撤销校验。旧备份和普通迁移不要求这一项，清单不存绝对路径。 */
+  sourceRootDigest?: string
 }
 
 export type ConfigBackupManifest = ConfigBackupManifestV1 | ConfigBackupManifestV2
@@ -114,6 +117,21 @@ export interface ConfigRestoreResult {
 export interface ConfigBackupHooks {
   beforeBackupFile?: (targetPath: string, index: number) => void
   beforeRestoreCommit?: (targetPath: string, index: number) => void
+}
+
+interface ConfigBackupOrigin {
+  provider: ProviderId
+  sourceRoot: string
+  includeDeepSeekSnapshot?: boolean
+}
+
+/** Only the in-place undo path opts in. Ordinary backup migration remains root-relative. */
+export interface ConfigRestoreGuard extends ConfigBackupOrigin {
+  preSaveFingerprint: string
+  assertCurrent(): void
+  assertFileVersion(targetPath: string): void
+  /** Retire the undo record only when every file is verified and rollback is still possible. */
+  commit?(): undefined
 }
 
 export interface ConfigBackupStoreOptions {
@@ -289,19 +307,7 @@ function backupDirectory(userDataDirectory: string, id: string): string {
 }
 
 function sha256File(filePath: string): string {
-  const hash = createHash('sha256')
-  const descriptor = fs.openSync(filePath, 'r')
-  try {
-    const buffer = Buffer.allocUnsafe(64 * 1024)
-    let bytesRead = 0
-    do {
-      bytesRead = fs.readSync(descriptor, buffer, 0, buffer.length, null)
-      if (bytesRead) hash.update(buffer.subarray(0, bytesRead))
-    } while (bytesRead)
-  } finally {
-    fs.closeSync(descriptor)
-  }
-  return hash.digest('hex')
+  return createHash('sha256').update(readBoundedFileSync(filePath, MAX_BACKUP_FILE_BYTES, '备份文件')).digest('hex')
 }
 
 function writeDurableJson(filePath: string, value: unknown): void {
@@ -339,7 +345,7 @@ function removeIfPresent(filePath: string, recursiveDirectory = false): void {
 
 function assertRegularFile(filePath: string, label: string): fs.Stats {
   const stats = fs.lstatSync(filePath)
-  if (stats.isSymbolicLink() || !stats.isFile()) throw new Error(`${label}必须是普通文件`)
+  if (stats.isSymbolicLink() || !stats.isFile() || stats.nlink !== 1) throw new Error(`${label}必须是单链接普通文件`)
   return stats
 }
 
@@ -354,7 +360,7 @@ function assertBackupFileMatches(filePath: string, size: number, sha256: string)
 function fileSnapshotIfPresent(filePath: string, label: string): fs.BigIntStats | null {
   try {
     const stats = fs.lstatSync(filePath, { bigint: true })
-    if (stats.isSymbolicLink() || !stats.isFile()) throw new Error(`${label}必须是普通文件`)
+    if (stats.isSymbolicLink() || !stats.isFile() || stats.nlink !== 1n) throw new Error(`${label}必须是单链接普通文件`)
     return stats
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
@@ -522,7 +528,12 @@ function parseManifestValue(value: unknown): ConfigBackupManifest {
   }
   if (version === 1) return { version, ...common, files: files as ConfigBackupFile[] }
   const key = parseKeyRecord(input.key)
-  return { version, ...common, files: files as ConfigBackupFileV2[], ...(key ? { key } : {}) }
+  const sourceRootDigest = typeof input.sourceRootDigest === 'string' && SHA256_PATTERN.test(input.sourceRootDigest)
+    ? input.sourceRootDigest : undefined
+  return {
+    version, ...common, files: files as ConfigBackupFileV2[], ...(key ? { key } : {}),
+    ...(sourceRootDigest ? { sourceRootDigest } : {}),
+  }
 }
 
 function readManifest(directory: string): ConfigBackupManifest {
@@ -558,6 +569,7 @@ function validateBackupManifest(
   userDataDirectory: string,
   roots: ProviderConfigRoots,
   id: string,
+  origin?: ConfigBackupOrigin,
 ): ValidatedBackup {
   const directory = validateBackupDirectory(userDataDirectory, id)
   const manifest = readManifest(directory)
@@ -569,9 +581,9 @@ function validateBackupManifest(
   ) {
     throw new Error('旧版 Codex 备份仅可在默认 ~/.codex 根目录手动恢复')
   }
-  const allowed = manifest.version === 1
-    ? v1AllowedTargetMap(manifest.provider, roots)
-    : v2AllowedTargetMap(manifest.provider, roots)
+  const allowed = origin
+    ? originalPreSaveTargets(manifest, roots, origin)
+    : manifest.version === 1 ? v1AllowedTargetMap(manifest.provider, roots) : v2AllowedTargetMap(manifest.provider, roots)
   const targets = manifest.files.map((file) => {
     const targetKey = manifest.version === 1
       ? normalizedPathKey(file.targetRelativePath)
@@ -596,14 +608,57 @@ function validateBackup(
   userDataDirectory: string,
   roots: ProviderConfigRoots,
   id: string,
+  origin?: ConfigBackupOrigin,
 ): ValidatedBackup {
-  const validated = validateBackupManifest(userDataDirectory, roots, id)
+  const validated = validateBackupManifest(userDataDirectory, roots, id, origin)
   for (const target of validated.targets) {
     if (target.backupPath) {
       assertBackupFileMatches(target.backupPath, target.size, target.sha256!)
     }
   }
   return validated
+}
+
+// A new external CLI home may not exist yet. Bind both the lexical and the
+// resolved paths even then. If it exists also bind its identity across renames.
+function sourceRootDigest(root: string, missing = false): string {
+  const resolved = resolveRelocatedPath(root)
+  const stats = missing ? undefined : fs.lstatSync(resolved, { bigint: true, throwIfNoEntry: false })
+  const identity = stats ? [String(stats.dev), String(stats.ino), String(stats.birthtimeNs)] : null
+  return createHash('sha256').update(JSON.stringify([root, resolved, identity])).digest('hex')
+}
+
+// Never ask the migration mapper to discover targets under a potentially new
+// home. Verify the original root first and require the complete fixed file set.
+function originalPreSaveTargets(
+  manifest: ConfigBackupManifest,
+  roots: ProviderConfigRoots,
+  { provider, sourceRoot, includeDeepSeekSnapshot }: ConfigBackupOrigin,
+): Map<string, AllowedTarget> {
+  if (manifest.version !== 2 || manifest.provider !== provider || manifest.reason !== 'pre-save'
+    || sourceRoot !== providerConfigRoot(provider, roots)
+    || (manifest.sourceRootDigest !== sourceRootDigest(sourceRoot)
+      && (manifest.files.some(file => file.existed) || manifest.sourceRootDigest !== sourceRootDigest(sourceRoot, true)))) {
+    throw new Error('原配置备份与接入时的工具或目录不一致，已停止恢复。')
+  }
+  const paths = providerConfigPaths(provider, roots)
+  if (includeDeepSeekSnapshot) {
+    if (provider !== 'codex') throw new Error('快照与工具不符。')
+    paths.push(path.join(sourceRoot, codexDeepSeekConfigSnapshotName))
+  }
+  const kind = rootKindForProvider(provider)
+  const manifestRoot = rootForKind(kind, roots)
+  if (manifest.files.length !== paths.length || manifest.files.some((file, i) =>
+    file.targetRoot !== kind || file.targetRelativePath !== relativeToRoot(paths[i], manifestRoot))) {
+    throw new Error('原配置备份中的文件列表不一致，已停止恢复。')
+  }
+  return new Map(paths.map((targetPath, i) => [
+    rootRelativeTargetKey(kind, manifest.files[i].targetRelativePath), { targetPath, rootDirectory: sourceRoot },
+  ]))
+}
+
+function manifestFingerprint(manifest: ConfigBackupManifest): string {
+  return createHash('sha256').update(JSON.stringify(manifest)).digest('hex')
 }
 
 function summaryFromManifest(
@@ -719,11 +774,18 @@ export class ConfigBackupStore {
     return { ...summaryFromManifest(validated.manifest, context), files }
   }
 
+  preSaveFingerprint(id: string, provider: ProviderId, sourceRoot: string, includeDeepSeekSnapshot = false): string {
+    const backup = validateBackup(this.userDataDirectory, this.providerRoots, id, { provider, sourceRoot, includeDeepSeekSnapshot })
+    return manifestFingerprint(backup.manifest)
+  }
+
   create(
     provider: ProviderId,
     reason: ConfigBackupReason = 'manual',
     protectId?: string,
     context?: ConfigBackupAccountContext | null,
+    includeDeepSeekSnapshot = false,
+    restoreGuard?: Pick<ConfigRestoreGuard, 'assertCurrent' | 'assertFileVersion'>,
   ): ConfigBackupSummary {
     if (!isProviderId(provider)) throw new Error('未知的配置类型')
     if (!BACKUP_REASONS.includes(reason)) throw new Error('未知的备份原因')
@@ -737,11 +799,21 @@ export class ConfigBackupStore {
     const targetRoot = rootKindForProvider(provider)
     const manifestRoot = rootForKind(targetRoot, this.providerRoots)
     const providerRoot = providerConfigRoot(provider, this.providerRoots)
+    const sourceDigest = reason === 'pre-save' ? sourceRootDigest(providerRoot) : undefined
+    // Only the explicit external Codex transition may replace this extra file.
+    // No renderer input or manifest field can name an additional target.
+    const targets: { path: string }[] = [...inspection.files]
+    if (includeDeepSeekSnapshot) {
+      if (provider !== 'codex' || reason === 'manual' || (reason === 'pre-save' && !inspection.codexDeepSeek)) {
+        throw new Error('无法确认 DeepSeek 配置的来源。')
+      }
+      targets.push({ path: path.join(providerRoot, codexDeepSeekConfigSnapshotName) })
+    }
     ensureSafeDataDirectory(root, '配置备份目录')
     fs.mkdirSync(filesDirectory, { recursive: true, mode: 0o700 })
 
     try {
-      const files = inspection.files.map((file, index): ConfigBackupFileV2 => {
+      const files = targets.map((file, index): ConfigBackupFileV2 => {
         const targetRelativePath = relativeToRoot(file.path, manifestRoot)
         assertSafeTargetPath(file.path, providerRoot)
         if (!fs.existsSync(file.path)) {
@@ -756,6 +828,10 @@ export class ConfigBackupStore {
         }
         this.hooks.beforeBackupFile?.(file.path, index)
         assertSafeTargetPath(file.path, providerRoot)
+        if (restoreGuard) {
+          restoreGuard.assertCurrent()
+          restoreGuard.assertFileVersion(resolveRelocatedPath(file.path))
+        }
         const stats = assertRegularFile(file.path, '配置文件')
         if (stats.size > MAX_BACKUP_FILE_BYTES) {
           throw new Error('配置文件超过 2048 KB 备份安全上限')
@@ -785,6 +861,7 @@ export class ConfigBackupStore {
         reason,
         createdAt: createdAt.toISOString(),
         files,
+        ...(sourceDigest ? { sourceRootDigest: sourceDigest } : {}),
         ...(copiedKey === inspection.apiKey ? { key: buildBackupKeyRecord(inspection.apiKey, context) } : {}),
       }
       writeDurableJson(path.join(temporaryDirectory, 'manifest.json'), manifest)
@@ -793,6 +870,20 @@ export class ConfigBackupStore {
       // （第三十七批 C）。每次试之前照开头那样再查一遍备份目录，等的那一下它可能被换成了联接。
       renameWithTransientRetrySync(temporaryDirectory, finalDirectory, () => {
         ensureSafeDataDirectory(root, '配置备份目录')
+        if (restoreGuard) {
+          // A login may change while another file is being copied. Never publish
+          // its credentials to the previous owner's backup pool, even on retry.
+          restoreGuard.assertCurrent()
+          files.forEach((file, index) => {
+            const source = resolveRelocatedPath(targets[index].path)
+            restoreGuard.assertFileVersion(source)
+            if (file.existed) {
+              assertBackupFileMatches(source, file.size, file.sha256!)
+              assertBackupFileMatches(path.join(temporaryDirectory, file.backupRelativePath!), file.size, file.sha256!)
+            } else assertPathAbsent(source, '配置目标')
+          })
+          restoreGuard.assertCurrent()
+        }
       })
       this.prune(root, protectId)
       return summaryFromManifest(manifest, context)
@@ -865,13 +956,21 @@ export class ConfigBackupStore {
     }
   }
 
-  restore(id: string, context?: ConfigBackupAccountContext | null): ConfigRestoreResult {
-    let validated = validateBackup(this.userDataDirectory, this.providerRoots, id)
+  restore(id: string, context?: ConfigBackupAccountContext | null, guard?: ConfigRestoreGuard): ConfigRestoreResult {
+    const checkedBackup = () => {
+      guard?.assertCurrent()
+      const backup = validateBackup(this.userDataDirectory, this.providerRoots, id, guard)
+      if (guard && manifestFingerprint(backup.manifest) !== guard.preSaveFingerprint) {
+        throw new Error('原配置备份已变化，已停止恢复。')
+      }
+      return backup
+    }
+    let validated = checkedBackup()
     const restoreProvider = validated.manifest.provider
     // 下线的工具（Gemini CLI）星芒不再改它的配置，以前留下的备份也不往回恢复。
     if (isRetiredProviderId(restoreProvider)) throw new Error('未知的配置类型')
-    const preRestore = this.create(restoreProvider, 'pre-restore', id, context)
-    validated = validateBackup(this.userDataDirectory, this.providerRoots, id)
+    const preRestore = this.create(restoreProvider, 'pre-restore', id, context, guard?.includeDeepSeekSnapshot, guard)
+    validated = checkedBackup()
     if (validated.manifest.provider !== restoreProvider) {
       throw new Error('备份清单在恢复期间发生变化')
     }
@@ -882,10 +981,21 @@ export class ConfigBackupStore {
     noteToolConfigWrite()
 
     try {
-      for (const target of validated.targets) {
+      for (const entry of validated.targets) {
+        // Keep rollback paths fixed even if an allowed home junction changes
+        // after the first file has been moved aside.
+        const target = guard ? {
+          ...entry, rootDirectory: resolveRelocatedPath(entry.rootDirectory), targetPath: resolveRelocatedPath(entry.targetPath),
+        } : entry
+        guard?.assertCurrent()
         assertSafeTargetPath(target.targetPath, target.rootDirectory)
-        fs.mkdirSync(path.dirname(target.targetPath), { recursive: true, mode: 0o700 })
-        assertSafeTargetPath(target.targetPath, target.rootDirectory)
+        // A concurrent edit during the pre-restore backup must stop the entire
+        // transaction before any current target is moved aside.
+        if (guard) guard.assertFileVersion(target.targetPath)
+        else {
+          fs.mkdirSync(path.dirname(target.targetPath), { recursive: true, mode: 0o700 })
+          assertSafeTargetPath(target.targetPath, target.rootDirectory)
+        }
         const previousSnapshot = fileSnapshotIfPresent(target.targetPath, '当前配置文件')
         const temporaryPath = target.existed
           ? `${target.targetPath}.xingmang-restore-${randomUUID()}.tmp`
@@ -926,6 +1036,8 @@ export class ConfigBackupStore {
             assertSafeTargetPath(plan.rollbackPath, plan.rootDirectory)
             if (plan.temporaryPath) assertSafeTargetPath(plan.temporaryPath, plan.rootDirectory)
             assertPathAbsent(plan.rollbackPath, '配置回滚路径')
+            guard?.assertCurrent()
+            guard?.assertFileVersion(plan.targetPath)
           }
           const previousSnapshot = plan.previousSnapshot
           if (previousSnapshot) {
@@ -965,12 +1077,23 @@ export class ConfigBackupStore {
               }
               assertFileMatchesSnapshot(temporaryPath, plan.temporarySnapshot, '恢复临时文件')
               assertBackupFileMatches(temporaryPath, plan.desiredSize, plan.desiredSha256)
+              guard?.assertCurrent()
             })
+            const staged = plan.temporarySnapshot
             plan.temporarySnapshot = null
             plan.committedSnapshot = fileSnapshotIfPresent(plan.targetPath, '已恢复配置文件')
             if (!plan.committedSnapshot) throw new Error('恢复配置文件丢失')
+            if (guard) {
+              // Only our own renamed file may be removed during rollback. A
+              // concurrent save can win before even this first post-rename stat.
+              if (!staged || !sameFileContentIdentity(staged, plan.committedSnapshot)) {
+                throw new Error('已恢复配置文件在提交期间发生变化')
+              }
+              assertBackupFileMatches(plan.targetPath, plan.desiredSize, plan.desiredSha256!)
+            }
           } else {
             assertCommitAllowed()
+            guard?.assertCurrent()
             plan.committedSnapshot = null
           }
           committed.push(plan)
@@ -1001,6 +1124,17 @@ export class ConfigBackupStore {
         }
       })
 
+      if (guard) {
+        // Another tool could save the first file while we commit the second.
+        // Validate while rollback copies still exist; never erase a newer edit.
+        guard.assertCurrent()
+        for (const plan of committed) {
+          assertSafeTargetPath(plan.targetPath, plan.rootDirectory)
+          if (plan.committedSnapshot) assertFileMatchesSnapshot(plan.targetPath, plan.committedSnapshot, '已恢复配置文件')
+          else assertPathAbsent(plan.targetPath, '配置目标')
+        }
+        guard.commit?.()
+      }
       for (const plan of committed) {
         if (!plan.rollbackCreated || !plan.rollbackSnapshot) continue
         try {

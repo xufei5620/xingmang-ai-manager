@@ -76,6 +76,58 @@ function writeBackupManifestFixture(
 }
 
 describe('ConfigBackupStore', () => {
+  it('binds a pre-save snapshot to its original root without disabling ordinary migration', () => {
+    const { root, home: userHome, userData } = fixture()
+    const source = { userHome, codexHome: path.join(root, 'source') }
+    const other = { userHome, codexHome: path.join(root, 'other') }
+    const store = new ConfigBackupStore({ userDataDirectory: userData, providerRoots: source })
+    const relocated = new ConfigBackupStore({ userDataDirectory: userData, providerRoots: other })
+    const [config] = providerConfigPaths('codex', source)
+    writeConfig(config, 'model = "original"\n')
+    const backup = store.create('codex', 'pre-save')
+    const manifest = fs.readFileSync(path.join(userData, 'backups', backup.id, 'manifest.json'), 'utf8')
+    expect(manifest).not.toContain(JSON.stringify(source.codexHome))
+    const fingerprint = store.preSaveFingerprint(backup.id, 'codex', source.codexHome)
+    expect(fingerprint).toMatch(/^[0-9a-f]{64}$/)
+    expect(() => store.preSaveFingerprint(backup.id, 'codex', other.codexHome)).toThrow()
+    expect(() => relocated.preSaveFingerprint(backup.id, 'codex', other.codexHome)).toThrow()
+    expect(() => relocated.restore(backup.id, null, {
+      provider: 'codex', sourceRoot: other.codexHome, preSaveFingerprint: fingerprint,
+      assertCurrent() {}, assertFileVersion() {},
+    })).toThrow()
+    expect(fs.existsSync(other.codexHome)).toBe(false)
+    expect(store.list()).toHaveLength(1)
+    relocated.restore(backup.id)
+    expect(fs.readFileSync(providerConfigPaths('codex', other)[0], 'utf8')).toEqual('model = "original"\n')
+  })
+
+  it('refuses an incomplete or unbound pre-save manifest even if its remaining backup files are valid', () => {
+    const { home, userData } = fixture()
+    const roots = fixtureProviderRoots(home)
+    const store = new ConfigBackupStore({ userDataDirectory: userData, providerRoots: roots })
+    const id = store.create('codex', 'pre-save').id
+    const file = path.join(userData, 'backups', id, 'manifest.json')
+    const manifest = JSON.parse(fs.readFileSync(file, 'utf8'))
+    const fingerprint = () => store.preSaveFingerprint(id, 'codex', roots.codexHome)
+    expect(fingerprint()).toMatch(/^[0-9a-f]{64}$/)
+    fs.writeFileSync(file, JSON.stringify({ ...manifest, files: manifest.files.slice(0, 1) }))
+    expect(fingerprint).toThrow()
+    fs.writeFileSync(file, JSON.stringify({ ...manifest, sourceRootDigest: undefined }))
+    expect(fingerprint).toThrow()
+    expect(store.inspect(id).valid).toBe(true)
+  })
+
+  it('rejects a moved home before inspecting the new home for migration targets', () => {
+    const { root, home: userHome, userData } = fixture()
+    const source = new ConfigBackupStore({ userDataDirectory: userData, homeDirectory: userHome })
+    const id = source.create('codex', 'pre-save').id
+    const other = { userHome, codexHome: path.join(root, 'other') }
+    const relocated = new ConfigBackupStore({ userDataDirectory: userData, providerRoots: other })
+    // Ordinary migration would try to inspect this invalid config before deciding where to restore.
+    fs.mkdirSync(path.join(other.codexHome, 'config.toml'), { recursive: true })
+    expect(() => relocated.preSaveFingerprint(id, 'codex', other.codexHome)).toThrow('原配置备份与接入时的工具或目录不一致')
+  })
+
   it('does not consult the OS home directory when provider roots are explicit', () => {
     const { root, home: userHome, userData } = fixture()
     const providerRoots = { userHome, codexHome: path.join(root, 'custom-codex') }
