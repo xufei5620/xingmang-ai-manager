@@ -4,6 +4,9 @@ import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AppSettingsStore } from './app-settings'
 import { createCliUninstallService, type CliUninstallServiceDependencies } from './cli-uninstall-service'
+import * as managedPaths from './managed-cli-paths'
+import * as nativeUninstall from './native-cli-uninstall'
+import * as toolInstallation from './tool-installation'
 import { createServiceContext } from './system-service-context'
 import type { SystemServiceOptions } from './system-service'
 import type { UnelevatedCommandWindowRequest } from './windows-elevation'
@@ -44,6 +47,36 @@ function createService(dependencies: Partial<CliUninstallServiceDependencies> = 
 }
 
 describe('cli uninstall service', () => {
+  it.runIf(process.platform === 'win32')('asks for receipt-checked PATH cleanup after removing a verified managed Grok installation', async () => {
+    const directory = 'C:\\ProgramData\\XingMangAI\\Cli\\native\\grok'
+    const commandPath = path.join(directory, 'grok.exe')
+    const inspectCliTool = vi.fn()
+      .mockResolvedValueOnce({
+        status: {
+          installed: true, version: '1.0.1', path: commandPath, installDirectory: directory,
+          uninstall: { available: true, reason: null, manualCommand: null },
+        },
+        installation: { commandPath, installDirectory: directory, packageRoot: null, npmPrefix: null, source: 'native' },
+      })
+      .mockResolvedValueOnce({ status: { installed: false, version: null, path: null, installDirectory: null }, installation: null })
+    const removeWindowsUserPath = vi.fn(async () => 'absent' as const)
+    const { service } = createService({ inspectCliTool }, { platform: 'win32', windowsExecutionMode: 'trusted-only', removeWindowsUserPath })
+    const roots = vi.spyOn(managedPaths, 'managedNativeProviderRoot').mockReturnValue(directory)
+    const npm = vi.spyOn(toolInstallation, 'findNpmExecutable').mockResolvedValue(null)
+    const uninstall = vi.spyOn(nativeUninstall, 'uninstallVerifiedNativeCliFiles').mockResolvedValue({
+      directory, directoryRemoved: true, removedFiles: [commandPath], retainedQuarantineFiles: [],
+    })
+    try {
+      await expect(service.uninstallCli('grok')).resolves.toMatchObject({ outcome: 'uninstalled' })
+      expect(uninstall).toHaveBeenCalledWith(expect.objectContaining({ actualDirectory: directory, expectedDirectory: directory }))
+      expect(removeWindowsUserPath).toHaveBeenCalledWith(directory)
+    } finally {
+      uninstall.mockRestore()
+      npm.mockRestore()
+      roots.mockRestore()
+    }
+  })
+
   it('answers not installed when the injected tool probe finds no copy', async () => {
     const inspectCliTool = vi.fn(async () => ({
       status: { installed: false, version: null, path: null, installDirectory: null },

@@ -140,6 +140,7 @@ function createFixture(platform: NodeJS.Platform) {
     inspectCodexDesktopUpdate: inspect,
     launchCodexDesktop: launch,
     installCodexDesktop: vi.fn(),
+    installWorkbenchCodexDesktop: vi.fn(),
     cancelCodexDesktopInstall: vi.fn(() => ({ cancelled: true, reason: null })),
     uninstallCodexDesktop: vi.fn(),
     resetCodexDesktop: vi.fn(),
