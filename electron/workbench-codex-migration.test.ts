@@ -99,6 +99,22 @@ describe('Codex DeepSeek import for the workbench', () => {
     expect(f.snapshot()).toEqual(before)
   })
 
+  it.each([
+    { auth_mode: 'apikey' },
+    { auth_mode: 'apikey', tokens: null, last_refresh: null },
+    { auth_mode: null, tokens: null, last_refresh: null },
+  ])('imports a key with Codex login metadata without rewriting auth.json (case %#)', async fields => {
+    const f = await fixture()
+    fs.writeFileSync(f.auth, JSON.stringify({ OPENAI_API_KEY: key, ...fields }))
+    const before = f.snapshot()
+    await expect(f.run()).resolves.toEqual({ status: 'imported' })
+    expect(f.showMessageBox).toHaveBeenCalledTimes(1)
+    expect(f.saveOwnKey).toHaveBeenCalledExactlyOnceWith(
+      { realmId: 'xm-account', userId: '1742' }, key, expect.any(Function),
+    )
+    expect(f.snapshot()).toEqual(before)
+  })
+
   it('binds a historical account separately even when the numeric user ID is the same', async () => {
     const f = await fixture()
     f.setLease({ siteId: 'api', userId: 1742, sessionRevision: 9 })
@@ -200,6 +216,21 @@ describe('Codex DeepSeek import for the workbench', () => {
   ])('rejects a credential-bearing connection even when the ownership digest still matches (case %#)', async line => {
     const f = await fixture()
     f.edit('name = "DeepSeek"', line)
+    const before = f.snapshot()
+    await expect(f.run()).resolves.toEqual(reenter)
+    expect(f.showMessageBox).not.toHaveBeenCalled()
+    expect(f.saveOwnKey).not.toHaveBeenCalled()
+    expect(f.snapshot()).toEqual(before)
+  })
+
+  it.each([
+    { auth_mode: 'chatgpt' },
+    { tokens: { refresh_token: 'another-secret' } },
+    { last_refresh: '2026-12-01T00:00:00Z' },
+    { unknown: null },
+  ])('declines conflicting or unknown auth fields before prompting (case %#)', async fields => {
+    const f = await fixture()
+    fs.writeFileSync(f.auth, JSON.stringify({ OPENAI_API_KEY: key, ...fields }))
     const before = f.snapshot()
     await expect(f.run()).resolves.toEqual(reenter)
     expect(f.showMessageBox).not.toHaveBeenCalled()

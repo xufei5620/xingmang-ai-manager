@@ -7,6 +7,7 @@ import { readDirectoryEntriesSync } from './bounded-directory'
 import { isProviderId, isRetiredProviderId, type ProviderId } from './catalog'
 import { providerConfigRoot, type ProviderConfigRoots } from './codex-home'
 import { codexDeepSeekConfigSnapshotName, inspectProviderConfig, providerConfigPaths } from './config-files'
+import { assertSafeConfigPath } from './config-files-context'
 import { noteToolConfigWrite } from './config-read-cache'
 import { resolveRelocatedPath } from './relocated-folders'
 import { assertNoReparseComponents, ensureSafeDataDirectory, renameWithTransientRetrySync } from './safe-local-data'
@@ -57,7 +58,7 @@ export interface ConfigBackupManifestV2 {
   createdAt: string
   files: ConfigBackupFileV2[]
   key?: ConfigBackupKeyRecord
-  /** 仅供原地撤销校验。旧备份和普通迁移不要求这一项，清单不存绝对路径。 */
+  /** 原地撤销和 DeepSeek 过渡备份的只读预览校验目录身份。普通迁移不要求这一项，清单不存绝对路径。 */
   sourceRootDigest?: string
 }
 
@@ -124,6 +125,8 @@ interface ConfigBackupOrigin {
   sourceRoot: string
   includeDeepSeekSnapshot?: boolean
 }
+
+type BackupAccess = 'read-only' | 'restore' | ConfigBackupOrigin
 
 /** Only the in-place undo path opts in. Ordinary backup migration remains root-relative. */
 export interface ConfigRestoreGuard extends ConfigBackupOrigin {
@@ -564,12 +567,34 @@ function validateBackupDirectory(userDataDirectory: string, id: string): string 
   return directory
 }
 
+function allowedBackupTargets(
+  manifest: ConfigBackupManifest,
+  roots: ProviderConfigRoots,
+  access: BackupAccess,
+): Map<string, AllowedTarget> {
+  if (typeof access !== 'string') return originalSnapshotTargets(manifest, roots, access, 'pre-save')
+  if (manifest.version === 1) return v1AllowedTargetMap(manifest.provider, roots)
+  // A transition manifest can identify its extra file for display only. It must
+  // never grant ordinary restore the right to overwrite or remove that file.
+  if (access === 'read-only' && manifest.provider === 'codex'
+    && (manifest.reason === 'pre-save' || manifest.reason === 'pre-restore')
+    && manifest.files.some(file => file.targetRelativePath === codexDeepSeekConfigSnapshotName)) {
+    const targets = originalSnapshotTargets(manifest, roots, {
+      provider: 'codex', sourceRoot: roots.codexHome, includeDeepSeekSnapshot: true,
+    }, manifest.reason)
+    // Keep the live-file checks that ordinary previews get from inspectProviderConfig.
+    for (const { targetPath, rootDirectory } of targets.values()) assertSafeConfigPath(targetPath, rootDirectory, 'file')
+    return targets
+  }
+  return v2AllowedTargetMap(manifest.provider, roots)
+}
+
 // list() 高频调用，只做清单与存在性校验；SHA-256 留给 inspect()/restore()，避免同步全量哈希阻塞。
 function validateBackupManifest(
   userDataDirectory: string,
   roots: ProviderConfigRoots,
   id: string,
-  origin?: ConfigBackupOrigin,
+  access: BackupAccess,
 ): ValidatedBackup {
   const directory = validateBackupDirectory(userDataDirectory, id)
   const manifest = readManifest(directory)
@@ -581,9 +606,7 @@ function validateBackupManifest(
   ) {
     throw new Error('旧版 Codex 备份仅可在默认 ~/.codex 根目录手动恢复')
   }
-  const allowed = origin
-    ? originalPreSaveTargets(manifest, roots, origin)
-    : manifest.version === 1 ? v1AllowedTargetMap(manifest.provider, roots) : v2AllowedTargetMap(manifest.provider, roots)
+  const allowed = allowedBackupTargets(manifest, roots, access)
   const targets = manifest.files.map((file) => {
     const targetKey = manifest.version === 1
       ? normalizedPathKey(file.targetRelativePath)
@@ -608,9 +631,9 @@ function validateBackup(
   userDataDirectory: string,
   roots: ProviderConfigRoots,
   id: string,
-  origin?: ConfigBackupOrigin,
+  access: BackupAccess,
 ): ValidatedBackup {
-  const validated = validateBackupManifest(userDataDirectory, roots, id, origin)
+  const validated = validateBackupManifest(userDataDirectory, roots, id, access)
   for (const target of validated.targets) {
     if (target.backupPath) {
       assertBackupFileMatches(target.backupPath, target.size, target.sha256!)
@@ -630,12 +653,13 @@ function sourceRootDigest(root: string, missing = false): string {
 
 // Never ask the migration mapper to discover targets under a potentially new
 // home. Verify the original root first and require the complete fixed file set.
-function originalPreSaveTargets(
+function originalSnapshotTargets(
   manifest: ConfigBackupManifest,
   roots: ProviderConfigRoots,
   { provider, sourceRoot, includeDeepSeekSnapshot }: ConfigBackupOrigin,
+  reason: 'pre-save' | 'pre-restore',
 ): Map<string, AllowedTarget> {
-  if (manifest.version !== 2 || manifest.provider !== provider || manifest.reason !== 'pre-save'
+  if (manifest.version !== 2 || manifest.provider !== provider || manifest.reason !== reason
     || sourceRoot !== providerConfigRoot(provider, roots)
     || (manifest.sourceRootDigest !== sourceRootDigest(sourceRoot)
       && (manifest.files.some(file => file.existed) || manifest.sourceRootDigest !== sourceRootDigest(sourceRoot, true)))) {
@@ -753,7 +777,7 @@ export class ConfigBackupStore {
       .filter((entry) => entry.isDirectory() && !entry.isSymbolicLink() && BACKUP_ID_PATTERN.test(entry.name))
       .map((entry): ConfigBackupSummary => {
         try {
-          const validated = validateBackupManifest(this.userDataDirectory, this.providerRoots, entry.name)
+          const validated = validateBackupManifest(this.userDataDirectory, this.providerRoots, entry.name, 'read-only')
           return summaryFromManifest(validated.manifest, context)
         } catch (error) {
           return brokenSummary(entry.name, error, readableManifest(this.userDataDirectory, entry.name))
@@ -763,7 +787,7 @@ export class ConfigBackupStore {
   }
 
   inspect(id: string, context?: ConfigBackupAccountContext | null): ConfigBackupPreview {
-    const validated = validateBackup(this.userDataDirectory, this.providerRoots, id)
+    const validated = validateBackup(this.userDataDirectory, this.providerRoots, id, 'read-only')
     const files = validated.manifest.files.map((file): ConfigBackupFile => ({
       targetRelativePath: file.targetRelativePath,
       backupRelativePath: file.backupRelativePath,
@@ -799,7 +823,6 @@ export class ConfigBackupStore {
     const targetRoot = rootKindForProvider(provider)
     const manifestRoot = rootForKind(targetRoot, this.providerRoots)
     const providerRoot = providerConfigRoot(provider, this.providerRoots)
-    const sourceDigest = reason === 'pre-save' ? sourceRootDigest(providerRoot) : undefined
     // Only the explicit external Codex transition may replace this extra file.
     // No renderer input or manifest field can name an additional target.
     const targets: { path: string }[] = [...inspection.files]
@@ -809,6 +832,7 @@ export class ConfigBackupStore {
       }
       targets.push({ path: path.join(providerRoot, codexDeepSeekConfigSnapshotName) })
     }
+    const sourceDigest = reason === 'pre-save' || includeDeepSeekSnapshot ? sourceRootDigest(providerRoot) : undefined
     ensureSafeDataDirectory(root, '配置备份目录')
     fs.mkdirSync(filesDirectory, { recursive: true, mode: 0o700 })
 
@@ -959,7 +983,7 @@ export class ConfigBackupStore {
   restore(id: string, context?: ConfigBackupAccountContext | null, guard?: ConfigRestoreGuard): ConfigRestoreResult {
     const checkedBackup = () => {
       guard?.assertCurrent()
-      const backup = validateBackup(this.userDataDirectory, this.providerRoots, id, guard)
+      const backup = validateBackup(this.userDataDirectory, this.providerRoots, id, guard ?? 'restore')
       if (guard && manifestFingerprint(backup.manifest) !== guard.preSaveFingerprint) {
         throw new Error('原配置备份已变化，已停止恢复。')
       }

@@ -1,16 +1,21 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import fc from 'fast-check'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { managedKeyQuotaExhaustedMessage } from './account-key-quota'
 import type { OrcaAdapterLease } from './adapters/orca'
 import { ConfigBackupStore } from './backups'
 import { codexDeepSeekConfigSnapshotName, inspectProviderConfig } from './config-files'
 import { ToolConfigOwnershipStore } from './tool-config-ownership'
 import { providerConfigPaths } from './config-files-context'
+import { relayQuotaFailureMessages } from './relay-quota-failure'
 import { createWorkbenchCliAccess, type WorkbenchCliAccessOptions } from './workbench-cli-access'
 import { createWorkbenchRestoreStore } from './workbench-restore-store'
 
 const directories: string[] = []
+const retry = '无法安全地修改外部配置。请检查登录、原配置和备份，确认后重试。'
+const changedConfig = '接入后配置或备份已变化，已停止恢复，请先核对当前配置。'
 afterEach(() => {
   for (const root of directories.splice(0)) fs.rmSync(root, { recursive: true, force: true })
 })
@@ -66,14 +71,75 @@ describe('explicit external CLI consent and undo', () => {
     ['codex', 'model_provider = "unknown"'],
     ['claude', '{"env":{"ANTHROPIC_BASE_URL":"https://custom.invalid"}}'],
     ['grok', '[endpoints]\nxai_api_base_url = "https://custom.invalid"'],
-  ] as const)('does not request a credential for an incompatible %s configuration (%s)', async (provider, contents) => {
+  ] as const)('never prompts or requests a credential for an incompatible %s configuration (%s)', async (provider, contents) => {
     const f = fixture()
     const [file] = providerConfigPaths(provider, f.roots)
     fs.mkdirSync(path.dirname(file), { recursive: true })
     fs.writeFileSync(file, contents)
     expect(await f.app.connect(provider)).toMatchObject({ status: 'blocked' })
+    expect(f.answer).not.toHaveBeenCalled()
     expect(f.resolve).not.toHaveBeenCalled()
     expect(fs.readFileSync(file, 'utf8')).toBe(contents)
+  })
+
+  it('explains a Claude Console conflict before prompting without revealing the key', async () => {
+    const x = fixture()
+    const file = path.join(x.roots.userHome, '.claude.json')
+    const original = '{"primaryApiKey":"sk-console-private"}'
+    fs.writeFileSync(file, original)
+    expect(await x.app.connect('claude')).toEqual({
+      status: 'blocked', message: 'Claude Code 已有 Console 密钥，请先核对原登录设置，星芒未做改动。',
+    })
+    expect(x.answer).not.toHaveBeenCalled()
+    expect(x.resolve).not.toHaveBeenCalled()
+    expect(fs.readFileSync(file, 'utf8')).toBe(original)
+  })
+
+  it.each([
+    relayQuotaFailureMessages.balance,
+    managedKeyQuotaExhaustedMessage,
+    '当前账号没有适用于该工具的可用模型。',
+    '无法验证该工具的账号密钥，请检查密钥状态后重试。',
+  ])('returns the fixed credential explanation without exception details (case %#)', async message => {
+    const x = fixture()
+    x.resolve.mockRejectedValueOnce(new Error(message, { cause: new Error('sk-private') }))
+    expect(await x.app.connect('codex')).toEqual({ status: 'blocked', message })
+    expect(x.answer).toHaveBeenCalledOnce()
+    expect(fs.readdirSync(x.root)).toEqual(['home'])
+  })
+
+  it('never echoes an upstream failure containing a known message with arbitrary extra text', async () => {
+    const x = fixture()
+    await fc.assert(fc.asyncProperty(fc.string({ minLength: 1 }), async extra => {
+      x.resolve.mockRejectedValueOnce(new Error(relayQuotaFailureMessages.balance + extra))
+      expect(await x.app.connect('codex')).toEqual({ status: 'blocked', message: retry })
+    }), { numRuns: 12 })
+    expect(fs.readdirSync(x.root)).toEqual(['home'])
+  })
+
+  it('hides parse and filesystem errors before prompting', async () => {
+    const x = fixture()
+    x.official()
+    fs.writeFileSync(x.files[0], 'model = "sk-private')
+    expect(await x.app.connect('codex')).toEqual({ status: 'blocked', message: retry })
+    vi.spyOn(x.store, 'read').mockImplementationOnce(() => { throw new Error('EACCES ' + x.root) })
+    expect(await x.app.connect('codex')).toEqual({ status: 'blocked', message: retry })
+    expect(x.answer).not.toHaveBeenCalled()
+    expect(x.resolve).not.toHaveBeenCalled()
+  })
+
+  it.each(['before', 'during'])('rechecks route availability %s consent without requesting a credential', async when => {
+    const x = fixture()
+    const message = when === 'before' ? '线路还没检查完，请检查网络后再试' : '账号或线路已变化，请重新确认。'
+    const ready = vi.fn<NonNullable<WorkbenchCliAccessOptions['assertConnectReady']>>(() => {
+      if (when === 'before' || x.answer.mock.calls.length) throw new Error(message)
+    })
+    x.options.assertConnectReady = ready
+    expect(await x.app.connect('codex')).toEqual({ status: 'blocked', message })
+    expect(ready).toHaveBeenNthCalledWith(1, x.lease(), 'codex', expect.any(Function))
+    expect(x.answer).toHaveBeenCalledTimes(when === 'before' ? 0 : 1)
+    expect(x.resolve).not.toHaveBeenCalled()
+    expect(fs.readdirSync(x.root)).toEqual(['home'])
   })
 
   it.each(['user', 'site'])('never takes over a live root after a %s change', async change => {
@@ -83,7 +149,9 @@ describe('explicit external CLI consent and undo', () => {
     expect(await x.app.connect('codex')).toEqual({ status: 'connected' })
     const managed = x.contents()
     x.switchTo({ ...owner, ...(change === 'site' ? { siteId: 'api' as const } : { userId: 902 }), sessionRevision: 2 })
-    expect(await x.app.connect('codex')).toMatchObject({ status: 'blocked' })
+    x.answer.mockClear()
+    expect(await x.app.connect('codex')).toEqual({ status: 'blocked', message: '已有原配置恢复记录，请先撤销接入。' })
+    expect(x.answer).not.toHaveBeenCalled()
     expect(x.resolve).toHaveBeenCalledTimes(1)
     expect(x.contents()).toEqual(managed)
     x.switchTo({ ...owner, sessionRevision: 3 })
@@ -127,7 +195,9 @@ describe('explicit external CLI consent and undo', () => {
     expect(await x.app.connect('codex')).toEqual({ status: 'connected' })
     const managed = x.contents()
     fs.writeFileSync(x.snapshot, '# external edit')
-    expect(await x.app.restore('codex')).toMatchObject({ status: 'blocked' })
+    x.answer.mockClear()
+    expect(await x.app.restore('codex')).toEqual({ status: 'blocked', message: changedConfig })
+    expect(x.answer).not.toHaveBeenCalled()
     expect(x.contents()).toEqual(managed)
     expect(fs.readFileSync(x.snapshot, 'utf8')).toBe('# external edit')
   })
@@ -354,9 +424,49 @@ describe('explicit external CLI consent and undo', () => {
     expect(await x.app.restore('codex')).toMatchObject({ status: 'blocked' })
     x.switchTo({ ...owner, sessionRevision: 3 })
     fs.writeFileSync(x.files[1], 'a newer login')
-    expect(await x.app.restore('codex')).toMatchObject({ status: 'blocked' })
+    x.answer.mockClear()
+    expect(await x.app.restore('codex')).toEqual({ status: 'blocked', message: changedConfig })
+    expect(x.answer).not.toHaveBeenCalled()
     expect(x.contents()[1]).toBe('a newer login')
     expect(x.store.read(owner, 'codex')).toBeTruthy()
+  })
+
+  it('does not offer to restore an unreadable or corrupted backup', async () => {
+    const x = fixture()
+    x.official()
+    expect(await x.app.connect('codex')).toEqual({ status: 'connected' })
+    const managed = x.contents()
+    const point = x.store.read(x.lease(), 'codex')!
+    const backup = x.backups.inspect(point.preSaveBackupId)
+    fs.writeFileSync(path.join(x.backups.rootDirectory(), backup.id, backup.files[0].backupRelativePath!), 'sk-corrupt')
+    x.answer.mockClear()
+    expect(await x.app.restore('codex')).toEqual({ status: 'blocked', message: retry })
+    expect(x.answer).not.toHaveBeenCalled()
+    expect(x.contents()).toEqual(managed)
+    expect(x.store.read(x.lease(), 'codex')).toEqual(point)
+  })
+
+  it.each(['cancel', 'edit during consent', 'edit in queue'])('keeps restore checks read-only through %s', async change => {
+    const x = fixture()
+    x.official()
+    expect(await x.app.connect('codex')).toEqual({ status: 'connected' })
+    const managed = x.contents()
+    const point = x.store.read(x.lease(), 'codex')!
+    const write = x.options.serializeConfigWrite
+    const queued = vi.spyOn(x.options, 'serializeConfigWrite').mockImplementation(operation => {
+      if (change === 'edit in queue') fs.writeFileSync(x.files[0], '# changed')
+      return write(operation)
+    })
+    x.answer.mockImplementationOnce(async () => {
+      if (change === 'edit during consent') fs.writeFileSync(x.files[0], '# changed')
+      return { response: change === 'cancel' ? 0 : 1 }
+    })
+    const expected = change === 'cancel' ? { status: 'cancelled' } : { status: 'blocked', message: changedConfig }
+    expect(await x.app.restore('codex')).toEqual(expected)
+    expect(queued).toHaveBeenCalledTimes(change === 'edit in queue' ? 1 : 0)
+    expect(x.contents()).toEqual(change === 'cancel' ? managed : ['# changed', managed[1]])
+    expect(x.store.read(x.lease(), 'codex')).toEqual(point)
+    expect(x.backups.list().map(backup => backup.id)).toEqual([point.preSaveBackupId])
   })
 })
 

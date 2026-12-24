@@ -1847,6 +1847,16 @@ function canUseWorkbenchCodexAuthFile(parsed: Record<string, unknown>): boolean 
     && parsed.openai_base_url === undefined
 }
 
+const workbenchCodexAuthKeys = new Set(['auth_mode', 'OPENAI_API_KEY', 'tokens', 'last_refresh'])
+
+// 两个入口都先用 isCodexAuthBroken 从原文排除重复键。登录字段为 null 等同于缺省，残缺的令牌仍要拒绝。
+function isWorkbenchCodexApiKeyAuth(auth: Record<string, unknown>): boolean {
+  return classifyCodexAuthProfile(auth) === 'apikey'
+    && (auth.auth_mode == null || auth.auth_mode === 'apikey')
+    && auth.tokens == null && auth.last_refresh == null
+    && Object.keys(auth).every(key => workbenchCodexAuthKeys.has(key))
+}
+
 /**
  * Main process only. The ordinary codexDeepSeek flag also accepts third-party connections.
  * Check the active table and auth.json from the very same bounded reads as the ownership
@@ -1868,7 +1878,7 @@ export function inspectCodexDeepSeekForMigration(roots: ProviderConfigRoots): Na
     if (Object.entries(entry).some(([field, value]) => /key|token|password|secret|credential|authorization/i.test(field)
       || typeof value === 'object' || (typeof value === 'string' && /sk-[\w-]{16}/i.test(value)))) return null
     const auth = readJson(config.files[1].path)
-    return auth && Object.keys(auth).length === 1 && config.hasApiKey ? config : null
+    return auth && isWorkbenchCodexApiKeyAuth(auth) && config.hasApiKey ? config : null
   })
 }
 
@@ -4043,12 +4053,10 @@ function workbenchGrokConfig(source: string, apiKey: string, model: string, base
 function assertWorkbenchCodexAuth(auth: Record<string, unknown>, kind: ReturnType<typeof classifyCodexConfigProfile>): void {
   const keys = Object.keys(auth)
   if (!keys.length) return
-  const profile = classifyCodexAuthProfile(auth)
-  if (auth.auth_mode != null && auth.auth_mode !== profile) workbenchConflict('codex')
-  if (profile === 'chatgpt' && kind !== 'deepseek' && auth.OPENAI_API_KEY == null
-    && keys.every(key => ['tokens', 'auth_mode', 'OPENAI_API_KEY', 'last_refresh'].includes(key))) return
-  if (profile === 'apikey' && (kind === 'relay' || kind === 'deepseek')
-    && keys.every(key => ['auth_mode', 'OPENAI_API_KEY'].includes(key))) return
+  if ((kind === 'relay' || kind === 'deepseek') && isWorkbenchCodexApiKeyAuth(auth)) return
+  if (kind !== 'deepseek' && auth.OPENAI_API_KEY == null && classifyCodexAuthProfile(auth) === 'chatgpt'
+    && (auth.auth_mode == null || auth.auth_mode === 'chatgpt')
+    && keys.every(key => workbenchCodexAuthKeys.has(key))) return
   workbenchConflict('codex')
 }
 

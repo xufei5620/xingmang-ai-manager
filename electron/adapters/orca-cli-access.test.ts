@@ -4,7 +4,7 @@ import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { resolveWorkbenchCliCredential } from '../account-cli-provisioner'
 import { createAccountWorkGate } from '../account-work-gate'
-import { requireRelaySite, type RelayEndpointId } from '../relay-sites'
+import { createToolRouteRoutingSnapshot, requireRelaySite, type RelayEndpointId } from '../relay-sites'
 import { providerConfigPaths } from '../config-files-context'
 import { createOrcaCliAccess, type OrcaCliAccessHost } from './orca-cli-access'
 import type { OrcaAdapterLease } from './orca'
@@ -13,6 +13,7 @@ vi.mock('../account-cli-provisioner', () => ({ resolveWorkbenchCliCredential: vi
 
 const directories: string[] = []
 afterEach(() => {
+  vi.useRealTimers()
   vi.resetAllMocks()
   for (const dir of directories.splice(0)) fs.rmSync(dir, { recursive: true, force: true })
 })
@@ -84,6 +85,59 @@ describe('workbench host external CLI boundary', () => {
     expect(x.credential).toHaveBeenCalledTimes(1)
     expect(fs.existsSync(config)).toBe(false)
     expect(fs.existsSync(auth)).toBe(false)
+  })
+
+  it.each(['', 'other-site'])('resumes automatically once the API route is known (%s)', async origin => {
+    const x = fixture('api')
+    let settled = false
+    if (origin) x.state.oldUrl = requireRelaySite('solov', 'direct').providerBaseUrls.codex
+    x.host.toolRouting = createToolRouteRoutingSnapshot(
+      { 'solov-api': 'auto' },
+      () => ({ 'solov-api': { line: 'primary', settled } }),
+      () => 'direct',
+    )
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] })
+    const result = x.app.connect('codex')
+    expect(vi.getTimerCount()).toBe(1)
+    await vi.advanceTimersByTimeAsync(9_800)
+    expect(x.prompt).not.toHaveBeenCalled()
+    expect(x.credential).not.toHaveBeenCalled()
+    expect(x.queue).not.toHaveBeenCalled()
+    expect(fs.readdirSync(x.root)).toEqual([])
+
+    settled = true
+    await vi.advanceTimersByTimeAsync(200)
+    vi.useRealTimers()
+    expect(await result).toEqual({ status: 'connected' })
+    expect(x.prompt).toHaveBeenCalledOnce()
+    expect(x.credential).toHaveBeenCalledOnce()
+    expect(fs.readFileSync(providerConfigPaths('codex', x.roots)[0], 'utf8'))
+      .toContain(requireRelaySite('solov-api', 'primary').providerBaseUrls.codex)
+  })
+
+  it.each(['timeout', 'account', 'edited'])('stops safely before consent on an API route wait: %s', async reason => {
+    const x = fixture('api')
+    x.state.selection = undefined
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] })
+    const result = x.app.connect('codex')
+    expect(vi.getTimerCount()).toBe(1)
+    if (reason === 'account') x.state.revision++
+    if (reason === 'edited') {
+      fs.mkdirSync(x.roots.codexHome)
+      fs.writeFileSync(providerConfigPaths('codex', x.roots)[0], '# user edit')
+      x.state.selection = 'primary'
+    }
+    await vi.advanceTimersByTimeAsync(reason === 'timeout' ? 10_000 : 200)
+    expect(vi.getTimerCount()).toBe(0)
+    const outcome = await result
+    if (reason === 'timeout') {
+      expect(outcome).toEqual({ status: 'blocked', message: '线路还没检查完，请检查网络后再试' })
+    } else expect(outcome.status).toBe('blocked')
+    expect(x.prompt).not.toHaveBeenCalled()
+    expect(x.credential).not.toHaveBeenCalled()
+    expect(x.queue).not.toHaveBeenCalled()
+    if (reason === 'edited') expect(fs.readFileSync(providerConfigPaths('codex', x.roots)[0], 'utf8')).toBe('# user edit')
+    else expect(fs.readdirSync(x.root)).toEqual([])
   })
 
   it('can retain a current, same-site route while automatic routing starts', async () => {

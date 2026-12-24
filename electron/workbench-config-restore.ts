@@ -33,8 +33,11 @@ interface WorkbenchConfigRestoreOptions {
 }
 
 const invalidPoint = '原配置恢复记录无效，已停止恢复。'
-const changedRoot = '外部工具的配置目录已变化，请核对目录后重试。'
-const changedConfig = '接入后配置或备份已变化，已停止恢复，请先核对当前配置。'
+export const workbenchRestoreMessages = {
+  changedRoot: '外部工具的配置目录已变化，请核对目录后重试。',
+  changedConfig: '接入后配置或备份已变化，已停止恢复，请先核对当前配置。',
+} as const
+const { changedRoot, changedConfig } = workbenchRestoreMessages
 
 function validBackupId(value: unknown): value is string {
   return typeof value === 'string'
@@ -183,17 +186,28 @@ export function captureWorkbenchConfigRestore(
   return checkedSnapshot(options, options.preSaveBackupId, undefined, options.includeDeepSeekSnapshot, options.proof).point
 }
 
-/** Called under the same write queue. The backup store rechecks at each commit, including retries. */
-export function restoreWorkbenchConfig(
-  options: WorkbenchConfigRestoreOptions & {
-    point: unknown
-    context?: ConfigBackupAccountContext | null
-    retirePoint?: () => undefined
-  },
-): ConfigRestoreResult {
+type WorkbenchRestoreRequest = WorkbenchConfigRestoreOptions & { point: unknown }
+
+function checkedRestore(options: WorkbenchRestoreRequest) {
   const point = parseWorkbenchConfigRestorePoint(options.point)
   if (point.provider !== options.provider) throw new Error(invalidPoint)
   const current = checkedSnapshot(options, point.preSaveBackupId, point.root, point.includeDeepSeekSnapshot)
   if (point.fingerprint !== current.point.fingerprint) throw new Error(changedConfig)
-  return options.backups.restore(point.preSaveBackupId, options.context, { ...current.guard, commit: options.retirePoint })
+  return current
+}
+
+/** Read-only. A preview guard must never authorize a write after consent or a queue wait. */
+export function assertWorkbenchConfigRestorable(options: WorkbenchRestoreRequest): void {
+  checkedRestore(options)
+}
+
+/** Called under the same write queue. The backup store rechecks at each commit, including retries. */
+export function restoreWorkbenchConfig(
+  options: WorkbenchRestoreRequest & {
+    context?: ConfigBackupAccountContext | null
+    retirePoint?: () => undefined
+  },
+): ConfigRestoreResult {
+  const { point, guard } = checkedRestore(options)
+  return options.backups.restore(point.preSaveBackupId, options.context, { ...guard, commit: options.retirePoint })
 }

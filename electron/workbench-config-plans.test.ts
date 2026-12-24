@@ -128,8 +128,13 @@ describe('workbench CLI connection plans', () => {
     expect(f.snapshot()).toEqual(before)
   })
 
-  it('saves just the recognized DeepSeek configuration and keeps the original permissions on the selected relay', () => {
-    const f = fixture('codex', oldDeepSeek, deepSeekAuth)
+  it.each([
+    {},
+    { auth_mode: 'apikey' },
+    { auth_mode: 'apikey', tokens: null, last_refresh: null },
+    { auth_mode: null, tokens: null, last_refresh: null },
+  ])('saves just the recognized DeepSeek configuration and keeps the original permissions on the selected relay (case %#)', fields => {
+    const f = fixture('codex', oldDeepSeek, JSON.stringify({ OPENAI_API_KEY: deepSeekKey, ...fields }))
     const snapshot = codexConfigSnapshotPaths(f.roots).deepseek
     fs.writeFileSync(snapshot, oldDeepSeek.replace('deepseek-flash', 'deepseek-v4-pro'))
     const before = f.snapshot()
@@ -137,6 +142,7 @@ describe('workbench CLI connection plans', () => {
     expect(plans.map(p => p.path).sort()).toEqual([...f.paths, snapshot].sort())
     expect(content(plans, snapshot)).toBe(oldDeepSeek)
     expect(JSON.stringify(plans)).not.toContain(deepSeekKey)
+    expect(JSON.parse(content(plans, f.paths[1]))).toEqual({ OPENAI_API_KEY: key })
     const active = content(plans, f.paths[0])
     expect(active).not.toMatch(/deepseek/i)
     expect(TOML.parse(active)).toMatchObject({
@@ -207,6 +213,10 @@ describe('workbench CLI connection plans', () => {
     ['credential comment', oldDeepSeek + '# ' + deepSeekKey, deepSeekAuth],
     ['foreign connection', oldDeepSeek.replace('api.deepseek.com', 'other.invalid'), deepSeekAuth],
     ['foreign auth field', oldDeepSeek, JSON.stringify({ OPENAI_API_KEY: deepSeekKey, unknown: 1 })],
+    ['conflicting auth mode', oldDeepSeek, JSON.stringify({ OPENAI_API_KEY: deepSeekKey, auth_mode: 'chatgpt' })],
+    ['partial tokens', oldDeepSeek, JSON.stringify({ OPENAI_API_KEY: deepSeekKey, tokens: { refresh_token: 'private' } })],
+    ['login timestamp', oldDeepSeek, JSON.stringify({ OPENAI_API_KEY: deepSeekKey, last_refresh: '2026-12-01T00:00:00Z' })],
+    ['duplicate auth mode', oldDeepSeek, `{"OPENAI_API_KEY":"${deepSeekKey}","auth_mode":"chatgpt","auth_mode":"apikey"}`],
     ['unsupported credentials', oldDeepSeek, JSON.stringify({ OPENAI_API_KEY: 'unknown' })],
     ['broken config', 'model = "' + key, deepSeekAuth],
     ['broken login', '', '{"tokens":"' + key],
