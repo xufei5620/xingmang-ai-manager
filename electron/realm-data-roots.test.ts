@@ -1,6 +1,6 @@
 import path from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { resolveRealmDataRoot, resolveRealmDataRoots } from './realm-data-roots'
+import { resolveRealmDataRoots } from './realm-data-roots'
 
 describe('realm data roots', () => {
   const manager = path.join('C:', 'Users', 'tester', 'AppData', 'Roaming', 'xingmang')
@@ -38,7 +38,7 @@ describe('realm data roots', () => {
   })
 
   it('rejects invalid realms and user IDs', () => {
-    expect(() => resolveRealmDataRoot(manager, 'solov')).toThrow('账号数据域无效')
+    expect(() => resolveRealmDataRoots(manager, 'solov')).toThrow('账号数据域无效')
     expect(() => resolveRealmDataRoots(manager, 'solov-api')).toThrow('账号数据域无效')
     const roots = resolveRealmDataRoots(manager, 'api-account')
     expect(() => roots.accountDirectory(0)).toThrow('账号标识无效')

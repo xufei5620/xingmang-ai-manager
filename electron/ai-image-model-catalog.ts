@@ -1,23 +1,12 @@
 // @renderer-importable: bundled into the renderer, so no Node or Electron here or in what it value-imports (I6).
 
 /**
- * 图片模型能力位（参考图编辑 / 蒙版局部重绘）、系列识别与 Nano Banana 显示别名单一真源。
+ * 图片模型的蒙版局部重绘能力、系列识别与 Nano Banana 显示别名。
  * 主进程（ai-chat-protocol、ai-image-service、canvas-image-mask）与渲染层（features/chat/model-names）
  * 共用此零依赖模块，避免能力位与别名规则多处漂移（Phase 3 死结 ④ + G22）。
  */
 
 export type ImageModelFamily = 'gpt-image' | 'gemini-image' | 'jimeng' | 'grok-image' | 'images-api'
-export type ImageEditTransport = 'images-edits' | 'chat-completions' | 'none'
-
-export interface ImageModelCapabilityFlags {
-  family: ImageModelFamily
-  /** 是否支持带参考图编辑（涵盖 GPT Image / Grok Images API 与 Gemini 对话接口改图 #2335）。 */
-  supportsEdits: boolean
-  /** 是否支持蒙版局部重绘（独立能力位 G22，仅已实测透传 mask 的 gpt-image-2 系列）。 */
-  supportsMask: boolean
-  /** 编辑请求走哪条接口：GPT/Grok 走 /v1/images/edits，Gemini 走 /v1/chat/completions。 */
-  editTransport: ImageEditTransport
-}
 
 export const GPT_IMAGE_MODEL_PATTERN = /^gpt-image-[a-z0-9][a-z0-9._-]*$/i
 export const JIMENG_MODEL_PATTERN = /^jimeng_[a-z0-9][a-z0-9_]*$/i
@@ -74,24 +63,6 @@ export function classifyImageModelFamily(model: string): ImageModelFamily | null
 
 export function supportsImageModelMask(model: string): boolean {
   return IMAGE_EDIT_MASK_MODEL_SET.has(normalizeImageModelId(model))
-}
-
-export function supportsImageModelEdits(model: string): boolean {
-  const family = classifyImageModelFamily(model)
-  return family === 'gpt-image' || family === 'gemini-image' || family === 'grok-image'
-}
-
-export function resolveImageModelFlags(model: string): ImageModelCapabilityFlags | null {
-  const family = classifyImageModelFamily(model)
-  if (!family) return null
-  const supportsEdits = family === 'gpt-image' || family === 'gemini-image' || family === 'grok-image'
-  const supportsMask = supportsImageModelMask(model)
-  const editTransport: ImageEditTransport = !supportsEdits
-    ? 'none'
-    : family === 'gemini-image'
-      ? 'chat-completions'
-      : 'images-edits'
-  return { family, supportsEdits, supportsMask, editTransport }
 }
 
 /** 菜单、按钮上给客户看的模型名：谷歌出图模型换成 Nano Banana 系列名，别的照原名。 */

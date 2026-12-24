@@ -557,10 +557,3 @@ export interface CanvasRunAssetLineage {
   projectId?: string
   sourceAssetIds: string[]
 }
-
-export function isCanvasRunEventOwnedBy(
-  event: CanvasRunEvent,
-  ownership: { runId: string; graphRevision: string },
-): boolean {
-  return event.runId === ownership.runId && event.graphRevision === ownership.graphRevision
-}

@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { createSub2ApiRelayBackend } from './sub2api-relay-backend'
 import { parseRealmSavedAccount, RealmAccountError, type RealmSavedAccount } from './realm-account'
 import { sub2ApiManagedCliKeyProfiles } from './catalog'
+import { syncManagedCliKeySummary } from './account-cli-provisioner'
 import { buildManagedCliKeyLimitUpdate, resolveManagedCliKeyLimits, sub2ApiManagedKeyStoppedMessage } from './account-key-quota'
 import { networkFailureMessages } from './network-failure'
 import { loadManagedCliGroups } from './managed-cli-groups'
@@ -893,6 +894,34 @@ describe('Sub2API RelayBackend adapter', () => {
     expect(resolved?.claude).toEqual({ group: 'MAX 专线', source: 'detected' })
     await f.client.provisionCliKey({ name: sub2ApiManagedCliKeyProfiles.claude.keyName, group: resolved!.claude.group })
     expect(f.calls.find((call) => call.init.method === 'POST' && call.url.pathname.endsWith('/keys'))?.body).toMatchObject({ group_id: 21 })
+  })
+
+  it.each(['with', 'without'])('provisions only active CLI keys on login %s a Gemini group', async (availability) => {
+    const f = fixture()
+    f.state.override = ({ url }) => url.pathname.endsWith('/subscriptions') ? json([]) : undefined
+    f.state.available = [
+      { id: 21, name: 'Codex_pro', platform: 'openai', status: 'active', rate_multiplier: 1 },
+      { id: 42, name: 'Claude-MAX(不限客户端)', platform: 'anthropic', status: 'active', rate_multiplier: 1 },
+      { id: 67, name: 'grok-heavy', platform: 'grok', status: 'active', rate_multiplier: 1 },
+    ]
+    if (availability === 'with') {
+      f.state.available.push({ id: 53, name: 'Gemini', platform: 'gemini', status: 'active', rate_multiplier: 1 })
+    }
+    await f.client.login(loginInput)
+    const summary = await syncManagedCliKeySummary(f.client)
+    expect(summary.failed).toEqual([])
+    expect(summary.ready).toEqual([
+      { provider: 'claude', group: 'Claude-MAX(不限客户端)', name: 'xingmang-desktop-claude' },
+      { provider: 'codex', group: 'Codex_pro', name: 'xingmang-desktop-codex' },
+      { provider: 'grok', group: 'grok-heavy', name: 'xingmang-desktop-grok' },
+    ])
+    expect(f.calls.filter(({ init, url }) => init.method === 'POST' && url.pathname === '/api/v1/keys').map(({ body }) => body)).toEqual([
+      { name: 'xingmang-desktop-claude', group_id: 42, quota: 0 },
+      { name: 'xingmang-desktop-codex', group_id: 21, quota: 0 },
+      { name: 'xingmang-desktop-grok', group_id: 67, quota: 0 },
+    ])
+    expect(f.calls.filter(({ init, url }) => init.method === 'GET' && url.pathname.startsWith('/api/v1/keys/')).map(({ url }) => url.pathname))
+      .toEqual(['/api/v1/keys/1', '/api/v1/keys/2', '/api/v1/keys/3'])
   })
 
   it('traverses every key page and reuses only an exact active group/name match', async () => {

@@ -34,7 +34,6 @@ import {
   buildCodexDesktopProcessProbeScript,
   codexDesktopProcessCheckFailedMessage,
   collectCodexDesktopProcesses,
-  buildCodexDesktopWorkspaceLaunchPlan,
   buildCodexDesktopWorkspaceUrl,
   buildCodexDesktopWindowsProbes,
   buildDesktopUpdateStatus,
@@ -46,13 +45,11 @@ import {
   resolveCodexDesktopStartMenuName,
   describeCodexDesktopLaunchWait,
   buildCodexDesktopResetScript,
-  buildCodexDesktopStartAppProbeScript,
   buildCodexDesktopUninstallScript,
   codexDesktopAppxCommandModules,
   codexDesktopPackageInspectionModules,
   codexDesktopPackageProbeModules,
   codexDesktopProcessProbeModules,
-  codexDesktopStartAppProbeModules,
   describeCodexDesktopResetFailure,
   startCodexDesktopLaunchHeartbeat,
   codexDesktopLaunchHeartbeatIntervalMs,
@@ -378,22 +375,6 @@ describe('Codex Desktop launch trust', () => {
     expect(() => buildCodexDesktopWorkspaceUrl('')).toThrow('项目文件夹无效')
     expect(() => buildCodexDesktopWorkspaceUrl('relative\\project')).toThrow('项目文件夹无效')
     expect(() => buildCodexDesktopWorkspaceUrl(`C:\\${'x'.repeat(32_767)}`)).toThrow('项目文件夹无效')
-  })
-
-  it.runIf(process.platform === 'win32')('keeps workspace launch on the trusted Explorer path', () => {
-    const plan = buildCodexDesktopWorkspaceLaunchPlan(
-      'OpenAI.Codex_123!App',
-      'C:\\Users\\tester\\My Project',
-      {
-        ...process.env,
-        PATH: 'C:\\Users\\tester\\AppData\\Roaming\\npm',
-      },
-    )
-
-    expect(path.win32.isAbsolute(plan.executable)).toBe(true)
-    expect(plan.executable.toLowerCase()).toMatch(/\\windows\\explorer\.exe$/)
-    expect(plan.args).toEqual(['codex://threads/new?path=C%3A%5CUsers%5Ctester%5CMy+Project'])
-    expect(plan.env.PATH).not.toContain('C:\\Users\\tester')
   })
 
   it.runIf(process.platform === 'win32')('uses the canonical SystemRoot Explorer and drops user runtime injection variables', () => {
@@ -3507,7 +3488,6 @@ describe('Codex Desktop PowerShell scripts import their modules', () => {
   const packageFullName = 'OpenAI.Codex_26.715.0.0_x64__2p2nqsd0c76g0'
   const scripts: Array<[string, string, readonly string[]]> = [
     ['merged scan probe', buildCodexDesktopCombinedProbeScript(), codexDesktopCombinedProbeModules],
-    ['start menu probe', buildCodexDesktopStartAppProbeScript(), codexDesktopStartAppProbeModules],
     ['scan process probe', buildCodexDesktopProcessProbeScript('roots'), codexDesktopProcessProbeModules],
     ['close process probe', buildCodexDesktopProcessProbeScript('all', new Set([101, 102])), codexDesktopProcessProbeModules],
     ['session process probe', buildCodexDesktopSessionProcessProbeScript(), codexDesktopProcessProbeModules],
