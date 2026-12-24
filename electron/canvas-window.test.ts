@@ -114,6 +114,7 @@ vi.mock('electron', () => ({
 }))
 
 import { buildCanvasProjectPackage, parseCanvasProjectPackage } from './canvas-project-package'
+import { resolveCanvasProjectFileArgument } from './canvas-project-file-launch'
 import { canvasHostChannels } from './canvas-contract'
 import { canvasContentSecurityPolicy } from './canvas-protocol'
 import {
@@ -2194,122 +2195,96 @@ describe('createCanvasWindowController', () => {
       expect(projects.createImported).not.toHaveBeenCalled()
     })
 
-    describe('opening a project file the system handed over (double-click, D92)', () => {
-      function importsNewProject(_userId: unknown, name: unknown, directory: unknown, content: unknown) {
-        return Promise.resolve({ project: summary(newProjectId, String(name)), content, directory })
-      }
+    it('exposes no system file import entry and refuses a path in place of a stored project id', async () => {
+      const { controller, root, projects, forNewWorkspace } = projectController(async () => { throw new Error('should not register') })
+      const file = packageFile([oldAssetId])
 
-      function loadedProjectId(window: Record<string, unknown> | null): string | null {
-        const loadURL = window!.loadURL as ReturnType<typeof vi.fn>
-        return new URL(loadURL.mock.calls.at(-1)![0] as string).searchParams.get('project')
-      }
+      expect(controller).not.toHaveProperty('openProjectFile')
+      await expect(controller.openProject(file)).rejects.toThrow('画布项目标识格式错误')
+      expect(projects.list).not.toHaveBeenCalled()
+      expect(projects.createImported).not.toHaveBeenCalled()
+      expect(forNewWorkspace).not.toHaveBeenCalled()
+      expect(fs.existsSync(root)).toBe(false)
+      expect(electronMocks.browserWindowOptions).toHaveLength(0)
+    })
 
-      function latestCloseRequestId(): string | undefined {
-        const send = electronMocks.latestWebContents!.send as ReturnType<typeof vi.fn>
-        return [...send.mock.calls].reverse().find(([channel]) => channel === canvasHostChannels.closeRequested)?.[1].requestId
-      }
+    it('only accepts a native selection for preview and a preview id for explicit import', async () => {
+      const { projects, forNewWorkspace } = await openedController(async () => { throw new Error('should not register') })
+      const file = packageFile([oldAssetId])
 
-      it('imports the file as a new project and opens the canvas on it, without any dialog', async () => {
-        const { controller, root, projects, contexts } = projectController(importsNewProject)
+      await expect(electronMocks.handlers.get(canvasHostPreviewProjectChannel)!(trustedEvent(), file)).resolves.toBeNull()
+      expect(electronMocks.showOpenDialog).toHaveBeenCalledOnce()
+      await expect(electronMocks.handlers.get(canvasHostImportProjectChannel)!(trustedEvent(), '样稿.xingcanvas')).rejects.toThrow('预览已失效')
+      expect(forNewWorkspace).not.toHaveBeenCalled()
+      expect(projects.createImported).not.toHaveBeenCalled()
+      expect(electronMocks.latestBrowserWindow!.close).not.toHaveBeenCalled()
+    })
 
-        await expect(controller.openProjectFile(packageFile([oldAssetId]))).resolves.toBe(true)
-        const folder = path.join(root, '可移植项目')
-        expect(projects.createImported).toHaveBeenCalledWith(7, '可移植项目', folder, expect.stringContaining(newAssetId))
-        expect(contexts[0]!.media.setSource).toHaveBeenCalledWith(7, newAssetId, 'imported')
-        expect(electronMocks.browserWindowOptions).toHaveLength(1)
-        expect(loadedProjectId(electronMocks.latestBrowserWindow)).toBe(newProjectId)
-        expect(electronMocks.showOpenDialog).not.toHaveBeenCalled()
-        expect(electronMocks.showMessageBox).not.toHaveBeenCalled()
+    it('rejects a broken package before it touches the open canvas', async () => {
+      const { projects } = await openedController(async () => { throw new Error('should not register') })
+      const broken = path.join(temporaryDirectory(), '坏的.xingcanvas')
+      fs.writeFileSync(broken, '{not json', 'utf8')
+      electronMocks.showOpenDialog.mockResolvedValue({ canceled: false, filePaths: [broken] })
+
+      await expect(electronMocks.handlers.get(canvasHostPreviewProjectChannel)!(trustedEvent())).rejects.toThrow('画布项目文件不是有效 JSON')
+      expect(electronMocks.latestBrowserWindow!.close).not.toHaveBeenCalled()
+      expect(projects.createImported).not.toHaveBeenCalled()
+    })
+
+    it('rejects relative and renamed launch arguments and refuses multiple links even in the native picker', async () => {
+      const { projects } = await openedController(async () => { throw new Error('should not register') })
+      const original = packageFile([oldAssetId])
+      const hardLink = path.join(temporaryDirectory(), '硬链接.xingcanvas')
+      fs.linkSync(original, hardLink)
+      const renamed = path.join(temporaryDirectory(), '样稿.json')
+      fs.copyFileSync(original, renamed)
+
+      expect(resolveCanvasProjectFileArgument('样稿.xingcanvas', process.platform)).toBeNull()
+      expect(resolveCanvasProjectFileArgument(renamed, process.platform)).toBeNull()
+      electronMocks.showOpenDialog.mockResolvedValue({ canceled: false, filePaths: [hardLink] })
+      await expect(electronMocks.handlers.get(canvasHostPreviewProjectChannel)!(trustedEvent())).rejects.toThrow('单链接普通文件')
+      expect(projects.createImported).not.toHaveBeenCalled()
+    })
+
+    it('rejects a project reached through a directory link even in the native picker', async () => {
+      const { projects } = await openedController(async () => { throw new Error('should not register') })
+      const original = packageFile([oldAssetId])
+      const linkedFolder = path.join(temporaryDirectory(), 'linked')
+      fs.symlinkSync(path.dirname(original), linkedFolder, process.platform === 'win32' ? 'junction' : 'dir')
+      const throughFolder = path.join(linkedFolder, path.basename(original))
+      electronMocks.showOpenDialog.mockResolvedValue({ canceled: false, filePaths: [throughFolder] })
+
+      await expect(electronMocks.handlers.get(canvasHostPreviewProjectChannel)!(trustedEvent())).rejects.toThrow('不能经过符号链接或目录联接')
+      expect(projects.createImported).not.toHaveBeenCalled()
+    })
+
+    it.runIf(process.platform !== 'win32')('rejects a symlink to a project even in the native picker', async () => {
+      const { projects } = await openedController(async () => { throw new Error('should not register') })
+      const linkedFile = path.join(temporaryDirectory(), '链接.xingcanvas')
+      fs.symlinkSync(packageFile([oldAssetId]), linkedFile)
+      electronMocks.showOpenDialog.mockResolvedValue({ canceled: false, filePaths: [linkedFile] })
+
+      await expect(electronMocks.handlers.get(canvasHostPreviewProjectChannel)!(trustedEvent())).rejects.toThrow('单链接普通文件')
+      expect(projects.createImported).not.toHaveBeenCalled()
+    })
+
+    it('requires sign-in and discards a selection made across an account switch', async () => {
+      let userId: number | null = null
+      const { controller, projects } = projectController(async () => { throw new Error('should not register') }, {
+        accountService: { getSessionState: vi.fn(() => ({ authenticated: userId !== null, account: userId === null ? null : { userId } })) } as never,
       })
+      await controller.open()
+      const preview = electronMocks.handlers.get(canvasHostPreviewProjectChannel)!
+      await expect(preview(trustedEvent())).rejects.toThrow('请先登录账号')
+      expect(electronMocks.showOpenDialog).not.toHaveBeenCalled()
 
-      it('lets an open canvas save and close through its own confirmation before switching to the new project', async () => {
-        const { controller, projects } = await openedController(importsNewProject)
-        const firstWindow = electronMocks.latestBrowserWindow!
-
-        const opening = controller.openProjectFile(packageFile([oldAssetId]))
-        await vi.waitFor(() => expect(latestCloseRequestId()).toBeDefined())
-        expect(projects.createImported).not.toHaveBeenCalled()
-        expect(electronMocks.handlers.get(canvasHostChannels.finishClose)!(trustedEvent(), latestCloseRequestId(), true)).toBe(true)
-
-        await expect(opening).resolves.toBe(true)
-        expect(firstWindow.close).toHaveBeenCalledOnce()
-        expect(projects.createImported).toHaveBeenCalledOnce()
-        expect(electronMocks.latestBrowserWindow).not.toBe(firstWindow)
-        expect(loadedProjectId(electronMocks.latestBrowserWindow)).toBe(newProjectId)
-      })
-
-      it('stays on the open project and imports nothing when the user keeps the canvas open', async () => {
-        const { controller, projects, forNewWorkspace } = await openedController(importsNewProject)
-        const firstWindow = electronMocks.latestBrowserWindow!
-        const shown = (firstWindow.show as ReturnType<typeof vi.fn>).mock.calls.length
-
-        const opening = controller.openProjectFile(packageFile([oldAssetId]))
-        await vi.waitFor(() => expect(latestCloseRequestId()).toBeDefined())
-        electronMocks.handlers.get(canvasHostChannels.finishClose)!(trustedEvent(), latestCloseRequestId(), false)
-
-        await expect(opening).resolves.toBe(false)
-        expect(firstWindow.close).not.toHaveBeenCalled()
-        expect((firstWindow.show as ReturnType<typeof vi.fn>).mock.calls.length).toBeGreaterThan(shown)
-        expect(forNewWorkspace).not.toHaveBeenCalled()
-        expect(projects.createImported).not.toHaveBeenCalled()
-        expect(electronMocks.browserWindowOptions).toHaveLength(1)
-      })
-
-      it('refuses a broken file before it touches the open canvas', async () => {
-        const { controller, projects } = await openedController(importsNewProject)
-        const broken = path.join(temporaryDirectory(), '坏的.xingcanvas')
-        fs.writeFileSync(broken, '{not json', 'utf8')
-
-        await expect(controller.openProjectFile(broken)).rejects.toThrow('画布项目文件不是有效 JSON')
-        expect(latestCloseRequestId()).toBeUndefined()
-        expect(projects.createImported).not.toHaveBeenCalled()
-      })
-
-      it('checks the path the way it checks a dropped file: absolute, the right kind, one link, no links on the way', async () => {
-        const { controller, projects } = projectController(importsNewProject)
-        const original = packageFile([oldAssetId])
-        const hardLink = path.join(temporaryDirectory(), '硬链接.xingcanvas')
-        fs.linkSync(original, hardLink)
-        const renamed = path.join(temporaryDirectory(), '样稿.json')
-        fs.copyFileSync(original, renamed)
-
-        await expect(controller.openProjectFile('样稿.xingcanvas')).rejects.toThrow('画布项目文件路径无效')
-        await expect(controller.openProjectFile(renamed)).rejects.toThrow('画布项目文件路径无效')
-        await expect(controller.openProjectFile(hardLink)).rejects.toThrow('画布项目文件不安全')
-        expect(projects.createImported).not.toHaveBeenCalled()
-        expect(electronMocks.browserWindowOptions).toHaveLength(0)
-      })
-
-      it.runIf(process.platform !== 'win32')('refuses a file reached through a link', async () => {
-        const { controller, projects } = projectController(importsNewProject)
-        const original = packageFile([oldAssetId])
-        const linkedFolder = path.join(temporaryDirectory(), 'linked')
-        fs.symlinkSync(path.dirname(original), linkedFolder)
-        const linkedFile = path.join(temporaryDirectory(), '链接.xingcanvas')
-        fs.symlinkSync(original, linkedFile)
-
-        await expect(controller.openProjectFile(path.join(linkedFolder, path.basename(original)))).rejects.toThrow('不能经过符号链接或目录联接')
-        await expect(controller.openProjectFile(linkedFile)).rejects.toThrow('不能经过符号链接或目录联接')
-        expect(projects.createImported).not.toHaveBeenCalled()
-      })
-
-      it('needs a signed-in account and does not import for an account that changed while the canvas was closing', async () => {
-        const signedOut = projectController(importsNewProject, {
-          accountService: { getSessionState: vi.fn(() => ({ authenticated: false, account: null })) } as never,
-        })
-        await expect(signedOut.controller.openProjectFile(packageFile([oldAssetId]))).rejects.toThrow('请先登录账号')
-
-        let userId = 7
-        const { controller, projects } = await openedController(importsNewProject, {
-          accountService: { getSessionState: vi.fn(() => ({ authenticated: true, account: { userId } })) } as never,
-        })
-        const opening = controller.openProjectFile(packageFile([oldAssetId]))
-        await vi.waitFor(() => expect(latestCloseRequestId()).toBeDefined())
+      userId = 7
+      electronMocks.showOpenDialog.mockImplementationOnce(async () => {
         userId = 9
-        electronMocks.handlers.get(canvasHostChannels.finishClose)!(trustedEvent(), latestCloseRequestId(), true)
-        await expect(opening).rejects.toThrow('账号已切换')
-        expect(projects.createImported).not.toHaveBeenCalled()
+        return { canceled: false, filePaths: [packageFile([oldAssetId])] }
       })
+      await expect(preview(trustedEvent())).rejects.toThrow('账号已切换')
+      expect(projects.createImported).not.toHaveBeenCalled()
     })
   })
 
@@ -2461,6 +2436,26 @@ describe('createCanvasWindowController', () => {
       expect(electronMocks.browserWindowOptions).toHaveLength(1)
       expect(loadedProjectId(electronMocks.latestBrowserWindow)).toBe(secondId)
       expect(electronMocks.showMessageBox).not.toHaveBeenCalled()
+    })
+
+    it('still serializes stored project opens and releases the next one after a failure', async () => {
+      const { controller, projects } = listedController()
+      let release!: () => void
+      const barrier = new Promise<void>((resolve) => { release = resolve })
+      projects.list.mockImplementationOnce(async () => {
+        await barrier
+        throw new Error('读取项目列表失败')
+      })
+      const first = controller.openProject(firstId)
+      const second = controller.openProject(secondId)
+      await Promise.resolve()
+      expect(projects.list).toHaveBeenCalledTimes(1)
+      expect(electronMocks.browserWindowOptions).toHaveLength(0)
+      release()
+      await expect(first).rejects.toThrow('读取项目列表失败')
+      await expect(second).resolves.toBe(true)
+      expect(projects.list).toHaveBeenCalledTimes(2)
+      expect(loadedProjectId(electronMocks.latestBrowserWindow)).toBe(secondId)
     })
 
     it('opens no window for an id that is malformed, unknown to this account or archived', async () => {

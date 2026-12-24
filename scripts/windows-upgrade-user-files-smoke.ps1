@@ -17,15 +17,13 @@ param(
 # upgrade's installer as if it were ours, and deleted by the upgrade after
 # that. The installer now records only what the package itself carries (the
 # list scripts/windows-installer-package-entries.cjs writes at packaging time)
-# plus its uninstaller, and before running an older version's uninstaller it
-# strikes from that version's manifest whatever is not ours.
+# plus its uninstaller. A missing or untrusted manifest must stop both paths
+# before the older uninstaller can wipe the entire directory.
 #
-# Two scenarios:
-#   1. install, add the customer's things, upgrade twice, uninstall: they are
-#      never recorded and are still there at the end, while the app is gone;
-#   2. an install from before this fix that already recorded them (its manifest
-#      has no Format value): upgrading keeps them and records only ours.
-#
+#   1. install, add customer files, try damaged manifests, upgrade twice and
+#      uninstall. The customer files must survive every attempt.
+#   2. simulate an old manifest with customer files and no Format. The new
+#      installer must stop without changing it, even with an old uninstaller.
 # CI only; the finally block removes what it made.
 
 $ErrorActionPreference = 'Stop'
@@ -47,7 +45,7 @@ function Get-Uninstaller([string]$dir) {
 # Runs an installer silently and expects it to finish on its own. A dialog
 # would leave it waiting, so a run that outlives the bound fails the check
 # instead of the step's timeout.
-function Invoke-Installer([string]$stage, [string]$path, [string[]]$switches, [string]$dir) {
+function Invoke-Installer([string]$stage, [string]$path, [string[]]$switches, [string]$dir, [int]$expectedExit = 0) {
   # /D= has to come last: NSIS takes the rest of the command line as the path.
   $process = Start-Process -FilePath $path -ArgumentList (@('/S') + $switches + "/D=$dir") -PassThru
   # Without touching the handle before the process ends, ExitCode stays empty.
@@ -56,17 +54,17 @@ function Invoke-Installer([string]$stage, [string]$path, [string[]]$switches, [s
     Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
     throw "CHECK FAILED: $stage did not finish within 15 minutes (a dialog is probably waiting)"
   }
-  Check ($process.ExitCode -eq 0) "$stage exits 0 (got $($process.ExitCode))"
+  Check ($process.ExitCode -eq $expectedExit) "$stage exits $expectedExit (got $($process.ExitCode))"
   Check ($null -ne (Get-AppExe $dir)) "$stage left the app in place"
 }
 
 # A real uninstall, no --updated. _?= keeps the uninstaller in place so -Wait
 # covers the whole run; for the same reason the uninstaller itself stays behind.
-function Invoke-Uninstall([string]$stage, [string]$dir) {
+function Invoke-Uninstall([string]$stage, [string]$dir, [int]$expectedExit = 0) {
   $uninstaller = Get-Uninstaller $dir
   Check ($null -ne $uninstaller) "$stage found the uninstaller"
   $run = Start-Process -FilePath $uninstaller.FullName -ArgumentList @('/S', "_?=$dir") -Wait -PassThru
-  Check ($run.ExitCode -eq 0) "$stage exits 0 (got $($run.ExitCode))"
+  Check ($run.ExitCode -eq $expectedExit) "$stage exits $expectedExit (got $($run.ExitCode))"
 }
 
 # The manifest the installer leaves under HKLM\Software\<app guid>, found by
@@ -119,6 +117,30 @@ function Assert-CustomerFilesKept([string]$stage, [string]$dir) {
     $path = Join-Path $dir $relative
     $kept = (Test-Path -LiteralPath $path -PathType Leaf) -and ([IO.File]::ReadAllText($path) -eq "the customer's own: $relative")
     Check $kept "$stage kept the customer's $relative"
+  }
+}
+
+function Assert-DamagedManifestStops([string]$dir, [string]$name, $value) {
+  $key = Get-ManifestKey $dir
+  $item = Get-Item -LiteralPath $key
+  $original = $item.GetValue($name)
+  $type = $item.GetValueKind($name)
+  $stage = "damaged manifest ($name = '$value')"
+  try {
+    if ($null -eq $value) {
+      Remove-ItemProperty -LiteralPath $key -Name $name
+    } else {
+      $null = New-ItemProperty -LiteralPath $key -Name $name -Value $value -PropertyType $type -Force
+    }
+    Invoke-Installer "$stage upgrade" $Installer @('--updated') $dir 2
+    Assert-CustomerFilesKept "$stage upgrade" $dir
+    Invoke-Uninstall "$stage uninstall" $dir 2
+    Assert-CustomerFilesKept "$stage uninstall" $dir
+    Check ($null -ne (Get-AppExe $dir)) "$stage still has its application"
+    Check (Test-Path -LiteralPath (Join-Path $dir 'resources\app.asar')) "$stage still has its resources"
+    Check ((Get-Item -LiteralPath $key).GetValue($name, $null) -eq $value) "$stage did not change the manifest"
+  } finally {
+    $null = New-ItemProperty -LiteralPath $key -Name $name -Value $original -PropertyType $type -Force
   }
 }
 
@@ -180,6 +202,14 @@ Invoke-Scenario 'what the customer adds is never recorded and outlives two upgra
   Assert-ManifestIsOurs 'first install' $dir
   $exeName = (Get-AppExe $dir).Name
   Add-CustomerFiles $dir
+  Assert-DamagedManifestStops $dir 'Format' $null
+  Assert-DamagedManifestStops $dir 'Format' 3
+  Assert-DamagedManifestStops $dir 'Count' $null
+  Assert-DamagedManifestStops $dir 'Count' 0
+  Assert-DamagedManifestStops $dir '1' $null
+  Assert-DamagedManifestStops $dir '1' 'customer-notes.txt'
+  Assert-DamagedManifestStops $dir '1' 'resources|locales'
+  Assert-DamagedManifestStops $dir '1' (Get-ManifestEntries $dir)[0]
   # The first upgrade's installer is where the customer's things used to get
   # recorded; the second upgrade's uninstaller is where they then went.
   foreach ($round in 1, 2) {
@@ -199,29 +229,39 @@ Invoke-Scenario 'an install from before this fix recorded the customer''s things
   } else {
     Invoke-Installer 'first install' $Installer @() $dir
   }
-  $exeName = (Get-AppExe $dir).Name
   Add-CustomerFiles $dir
-  # Make the manifest what an installer from before this fix leaves after an
-  # upgrade: the customer's things recorded next to ours, no Format value.
   $key = Get-ManifestKey $dir
-  $count = [int](Get-Item -LiteralPath $key).GetValue('Count')
-  foreach ($name in $customerTopLevel) {
-    $null = New-ItemProperty -LiteralPath $key -Name "$count" -Value $name -PropertyType String -Force
-    $count++
+  $originalCount = [int](Get-Item -LiteralPath $key).GetValue('Count')
+  $originalFormat = Get-ManifestFormat $dir
+  $count = $originalCount
+  try {
+    foreach ($name in $customerTopLevel) {
+      $null = New-ItemProperty -LiteralPath $key -Name "$count" -Value $name -PropertyType String -Force
+      $count++
+    }
+    $null = New-ItemProperty -LiteralPath $key -Name 'Count' -Value $count -PropertyType DWord -Force
+    Remove-ItemProperty -LiteralPath $key -Name 'Format' -ErrorAction SilentlyContinue
+    $entries = Get-ManifestEntries $dir
+    Check (@($customerTopLevel | Where-Object { $entries -notcontains $_ }).Count -eq 0) "the old manifest records the customer's things"
+    Invoke-Installer 'upgrading over the old manifest' $Installer @('--updated') $dir 2
+    Assert-CustomerFilesKept 'refusing the old manifest' $dir
+    Check ($null -eq (Get-ManifestFormat $dir)) 'a missing format is not guessed'
+    Check (((Get-ManifestEntries $dir) -join '|') -eq ($entries -join '|')) 'the old manifest is unchanged'
+  } finally {
+    # Restore the original registry fixture before the scenario cleanup.
+    for ($i = $originalCount; $i -lt $count; $i++) {
+      Remove-ItemProperty -LiteralPath $key -Name "$i" -ErrorAction SilentlyContinue
+    }
+    $null = New-ItemProperty -LiteralPath $key -Name 'Count' -Value $originalCount -PropertyType DWord -Force
+    if ($null -ne $originalFormat) {
+      $null = New-ItemProperty -LiteralPath $key -Name 'Format' -Value $originalFormat -PropertyType DWord -Force
+    }
   }
-  $null = New-ItemProperty -LiteralPath $key -Name 'Count' -Value $count -PropertyType DWord -Force
-  Remove-ItemProperty -LiteralPath $key -Name 'Format' -ErrorAction SilentlyContinue
-  $entries = Get-ManifestEntries $dir
-  Check (@($customerTopLevel | Where-Object { $entries -notcontains $_ }).Count -eq 0) "the old manifest records the customer's things (entries: $($entries -join ', '))"
-
-  # The installed uninstaller moves aside and deletes everything its manifest
-  # names: only the new installer can keep the customer's things out of it.
-  Invoke-Installer 'upgrading over the old manifest' $Installer @('--updated') $dir
-  Assert-CustomerFilesKept 'upgrading over the old manifest' $dir
-  Assert-ManifestIsOurs 'upgrading over the old manifest' $dir
-  Invoke-Uninstall 'uninstalling' $dir
-  Assert-AppRemoved 'uninstalling' $dir $exeName
-  Assert-CustomerFilesKept 'uninstalling' $dir
+  if ($originalFormat -eq 2) {
+    Invoke-Installer 'upgrading the restored manifest' $Installer @('--updated') $dir
+    Assert-ManifestIsOurs 'upgrading the restored manifest' $dir
+    Assert-CustomerFilesKept 'upgrading the restored manifest' $dir
+  }
 }
 
 if ($failures.Count -gt 0) {

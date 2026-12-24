@@ -234,6 +234,7 @@ describe('main process quit cleanup', () => {
     expect(steps.map((step) => step.name)).toEqual([
       // 匿名使用统计最先停：后面那些步骤退出时报的错、窗口没响应都不该再记。
       'usage-stats',
+      'canvas-file-inbox',
       'acceleration-power',
       'cli-hook-events',
       'keep-awake',
@@ -278,6 +279,7 @@ describe('main process quit cleanup', () => {
         'clientVersionReporter?.stop()',
         'noteAccountChangedForVersionReport = null',
       ],
+      'canvas-file-inbox': ['canvasProjectFileInbox.dispose()'],
       'acceleration-power': ["powerMonitor.off('suspend', onSuspend)", "powerMonitor.off('resume', onResume)"],
       'cli-hook-events': ['cliHookEvents.dispose()'],
       'keep-awake': [
@@ -319,6 +321,8 @@ describe('main process quit cleanup', () => {
       'business-services': [
         'systemService.antigravity?.dispose()',
         'accountRestoreRetry.dispose()',
+        'unsubscribeWorkbenchState()',
+        "void orcaWorkbenchHost.dispose().catch((error) => runtimeLog.exception('workbench', 'workbench.shutdown.failed', error))",
         'business.chatService.dispose()',
         'business.imageService.cancelAll()',
         'business.canvasImageService.cancelAll()',
@@ -515,12 +519,17 @@ describe('main process update install handoff', () => {
     expect(handoff.abort).toContain('canvasController.resumeAfterAbortedQuit()')
   })
 
-  it('suspends account retries until an installer quit is either aborted or final', () => {
+  it('suspends account retries and file previews until an installer quit is either aborted or final', () => {
     const { sourceText } = mainSource()
     const lifecycle = sourceText.slice(sourceText.indexOf('const lifecycle = createWindowLifecycle('), sourceText.indexOf('lifecycle.attach(mainWindow, app)'))
-    expect(lifecycle).toContain('accountRestoreRetry.suspendForQuit()')
-    expect(lifecycle).toContain('onUpdateQuitAborted: () => accountRestoreRetry.resumeAfterAbortedQuit()')
-    expect(lifecycle).not.toContain('accountRestoreRetry.dispose()')
+    // Both failed updates and failed Mac uninstalls use this lifecycle callback.
+    const aborted = lifecycle.match(/onUpdateQuitAborted: \(\) => \{([^}]*)\}/)?.[1]
+    const prepare = lifecycle.slice(lifecycle.indexOf('prepareToQuit:'), lifecycle.indexOf('flushWindowState:'))
+    for (const service of ['canvasProjectFileInbox', 'accountRestoreRetry']) {
+      expect(prepare).toContain(service + '.suspendForQuit()')
+      expect(aborted).toContain(service + '.resumeAfterAbortedQuit()')
+      expect(lifecycle).not.toContain(service + '.dispose()')
+    }
   })
 })
 
@@ -950,5 +959,19 @@ describe('main process startup imports', () => {
     // 二维码只在扫码付款、扫码登录时画；检查页那一套只在跑检查、点「点这里就好」时用，都到那时才加载。
     expect(packages.has('qrcode')).toBe(false)
     expect(['diagnostics.ts', 'diagnostic-fixes.ts', 'diagnostics-dns-check.ts'].filter((file) => loaded.has(file))).toEqual([])
+  })
+})
+
+describe('main process orca workbench wiring', () => {
+  it('mounts workbench host through adapter only and preserves canvas project launch intake', () => {
+    const sourceText = readMainWiringSource()
+    expect(sourceText).toContain('createOrcaWorkbenchHost(')
+    expect(sourceText).toContain('await orcaWorkbenchHost.quiesce()')
+    expect(sourceText).toContain('resolveOrcaAccountLeaseFromSession(')
+    expect(sourceText).toContain('orcaWorkbenchHost.syncAccount(')
+    expect(sourceText).toContain('orcaWorkbenchHost.syncRemoteFeatureEnabled()')
+    expect(sourceText).toContain('orcaWorkbenchHost.suspendForQuit()')
+    expect(sourceText).toContain('orcaWorkbenchHost.resumeAfterAbortedQuit(')
+    expect(sourceText).toContain('receiveCanvasProjectFile')
   })
 })

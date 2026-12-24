@@ -118,19 +118,17 @@ test('a Windows package without its app fails the build instead of shipping an i
   assert.equal(fs.existsSync(path.join(buildResourcesDir, PACKAGE_ENTRIES_INCLUDE_NAME)), false)
 })
 
-test('the generated list stays out of git and is included by the installer half only', () => {
+test('the generated list stays out of git and is required by both installer and uninstaller', () => {
   const ignored = fs.readFileSync(path.join(root, '.gitignore'), 'utf8').split('\n')
   assert.ok(ignored.includes(`build/${PACKAGE_ENTRIES_INCLUDE_NAME}`), 'the generated list must be ignored')
 
   const contents = fs.readFileSync(path.join(root, 'build', 'installer.nsh'), 'utf8')
   const include = contents.indexOf(`!include "${PACKAGE_ENTRIES_INCLUDE_NAME}"`)
   assert.notEqual(include, -1, 'installer.nsh does not include the list')
-  // 顶层、只进安装程序：卸载程序用不到它，打包时卸载程序那一遍编译也不该依赖它。
+  // 安装时按名单记录，卸载时必须拿同一份名单复核注册表，不能被编译开关排除。
   assert.ok(include < contents.indexOf('!macro '), 'the list must be included at the top level')
-  const guard = contents.lastIndexOf('!ifndef BUILD_UNINSTALLER', include)
-  assert.notEqual(guard, -1)
-  assert.equal(contents.indexOf('!endif', guard) > include, true)
-  assert.equal(contents.slice(guard, include).includes('!endif'), false, 'the include must stay inside the installer-only guard')
+  const before = contents.slice(0, include)
+  assert.equal((before.match(/^\s*!if(n?def)?\b/gm) ?? []).length, (before.match(/^\s*!endif\b/gm) ?? []).length)
   // 文件在、名字对，但名单是空的：同样编译失败。
   const after = contents.slice(include, contents.indexOf('!macro '))
   assert.match(after, new RegExp(`!ifndef ${PACKAGE_ENTRIES_DEFINE}\\n\\s*!error `))

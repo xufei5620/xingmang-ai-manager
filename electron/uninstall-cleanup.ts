@@ -33,7 +33,7 @@ export const uninstallCleanupExitCodes = {
   loginItemRemains: 2,
   timedOut: 4,
   unsupported: 8,
-  // 登录记录或聊天记录有没删掉的（勾选项把两样一起清）。
+  // 登录记录或手机遥控记录有没删掉的。
   loginRecordsRemain: 16,
   // 跑卸载的不是桌面上登录着的那个人，什么都没动（#498）。
   otherAccount: 32,
@@ -66,7 +66,7 @@ export function hasProxyRecoveryRecords(journalPath: string): boolean {
   })
 }
 
-// 卸载页「同时清除登录记录和聊天记录」里登录那一半删的就是这几样：能让下一个用这台电脑的人重装后
+// 卸载页「同时清除登录记录」清掉的是能让下一个用这台电脑的人重装后
 // 直接进到这个账号的东西——当前登录态、本机保存的账号、记住的密码（两个站点
 // 各一份）。本机 Key 缓存和 CLI 配置里的 Key 不在其内：退出登录也保留本机 Key，
 // 这里跟它一致。名字与 main.ts、realm-account-vault-file.ts、realm-data-roots.ts
@@ -108,14 +108,6 @@ export async function clearLoginRecords(dataDirectory: string, report?: (line: s
   return cleared
 }
 
-// 聊天那一半：新版存在 chat-history，旧版本存在界面的本地存储（Local Storage）
-// 里——新版只在迁移成功后才删那份，没打开过新版聊天的老用户那份一直都在。本地
-// 存储里另有几样界面偏好一起没了，卸载时无所谓。做过的视频（「创作」里和对话排在
-// 一起的那几条）0.2.24 及以前也在本地存储里、随它一起清；0.2.25 起一条一个文件放在
-// video-projects，跟着列进来，勾了这一项清掉的东西不比以前少。名字与 main.ts 里的写法、
-// Chromium 的目录名对应，uninstall-cleanup.test.ts 钉住。
-export const chatHistoryDirectoryNames = ['chat-history', 'Local Storage', 'video-projects']
-
 // 卸载时整个删掉的一个目录：report 是报告行的前缀（只给排查的人看），label 进错误里的
 // 中文，maxDepth 以内才往下删——再深就不是我们写的东西。
 interface OwnedTree {
@@ -123,9 +115,6 @@ interface OwnedTree {
   label: string
   maxDepth: number
 }
-
-// chat-history 和 video-projects 是两层，Local Storage 是 leveldb 下一层。
-const chatHistoryTree: OwnedTree = { report: 'chat history', label: '聊天记录', maxDepth: 6 }
 
 function reportTreeFailure(tree: OwnedTree, report: ((line: string) => void) | undefined, error: unknown): void {
   try { report?.(`${tree.report}: ${describeCleanupFailure(error)}`) } catch { /* Reporting must not change the result. */ }
@@ -186,14 +175,6 @@ async function removeOwnedTree(directory: string, depth: number, tree: OwnedTree
   }
 }
 
-export async function clearChatHistory(dataDirectory: string, report?: (line: string) => void): Promise<boolean> {
-  let cleared = true
-  for (const name of chatHistoryDirectoryNames) {
-    if (!await removeOwnedTree(path.join(dataDirectory, name), 0, chatHistoryTree, report)) cleared = false
-  }
-  return cleared
-}
-
 // 手机遥控目录（bootstrap/codex-remote.ts）：飞书 App Secret、微信机器人令牌（safeStorage 加密）、
 // 绑定的手机账号与工作文件夹（settings.json），以及手机发来暂存的图片（images/）。勾选清除登录记录时
 // 一并删掉，避免下一个用这台电脑的人重装后直接沿用机器人凭据和配对身份。
@@ -204,12 +185,12 @@ export async function clearCodexRemoteRecords(dataDirectory: string, report?: (l
   return removeOwnedTree(path.join(dataDirectory, codexRemoteDirectoryName), 0, codexRemoteTree, report)
 }
 
-// 勾选项的全部内容。几样各清各的，一样失败不耽误别的。
-export async function clearLoginAndChatRecords(dataDirectory: string, report?: (line: string) => void): Promise<boolean> {
+// 两种凭据分别清理，一种失败仍尝试另一种。历史工程、聊天、剪辑和旧版 Local Storage
+// 还要供重装与回退读取，不能随登录记录删除或遍历。
+export async function clearLoginAndRemoteRecords(dataDirectory: string, report?: (line: string) => void): Promise<boolean> {
   const login = await clearLoginRecords(dataDirectory, report)
-  const chat = await clearChatHistory(dataDirectory, report)
   const remote = await clearCodexRemoteRecords(dataDirectory, report)
-  return login && chat && remote
+  return login && remote
 }
 
 // 自动更新的缓存目录：Windows 上每次安装（自动更新也算）安装程序都把自己整份拷进来一份
@@ -410,7 +391,7 @@ export interface UninstallCleanupDependencies {
   removeLoginItem(): boolean
   // 收回写进四家工具配置的提醒设置；缺省 = 不动（旧行为，测试里用）。
   removeCliHooks?: () => boolean | Promise<boolean>
-  // 只有卸载页勾了「同时清除登录记录和聊天记录」才给；缺省 = 两样都保留，跟以前一样。
+  // 只有勾选「同时清除登录记录」才给，默认保留登录和手机遥控记录。
   clearLoginRecords?: () => Promise<boolean>
   // 删掉自动更新留下的安装包；缺省 = 不动（旧行为，测试里用）。
   removeUpdaterCache?: () => Promise<boolean>
@@ -536,7 +517,7 @@ export function startUninstallCleanup(
     recoverProxy: (journalPath) => createWindowsSystemProxy({ journalPath, commandTimeoutMs: proxyCommandTimeoutMs }).recover(),
     removeLoginItem: () => removeWindowsLoginItem({ app, executablePath: process.execPath }),
     removeCliHooks: () => removeCliHooks(dataDirectory),
-    clearLoginRecords: argv.includes(uninstallClearLoginArgument) ? () => clearLoginAndChatRecords(dataDirectory, report) : undefined,
+    clearLoginRecords: argv.includes(uninstallClearLoginArgument) ? () => clearLoginAndRemoteRecords(dataDirectory, report) : undefined,
     removeUpdaterCache,
     report,
   }).then(exit, () => exit(uninstallCleanupExitCodes.proxyNotRestored))

@@ -22,7 +22,7 @@ import { buildImageDownloadHeldNotice, createAiImageService } from '../ai-image-
 import { createAiMediaAssetService, type AiMediaAssetService } from '../ai-media-asset-service'
 import { createAccountWorksTransfer } from '../data-transfer-works'
 import { createCanvasProjectsMigration } from '../data-transfer-canvas'
-import { chooseAiOutputRoot, migrateLegacyAiOutput, resolveLegacyAiOutputRoot } from '../ai-output-location'
+import { resolveAiOutputRoot, type AiOutputPlacement } from '../ai-output-location'
 import { AiUnsavedImageStash, unsavedImageLogEntry, type AiUnsavedImagePlace } from '../ai-unsaved-image-stash'
 import { AiVideoAssetStore } from '../ai-video-asset-store'
 import { createAiVideoService, type AiVideoAssetWriter } from '../ai-video-service'
@@ -159,7 +159,7 @@ const nativeChatImageCodec: ChatImageCodec = {
 
 export interface RealmBusinessesOptions {
   managerDataDirectory: string
-  /** 开发版的 AI 作品默认存在项目目录下（chooseAiOutputRoot），由 main.ts 按它自己所在的位置给。 */
+  /** 开发版的 AI 作品默认存在项目目录下（resolveAiOutputRoot），由 main.ts 按它自己所在的位置给。 */
   projectRoot: string
   accounts: Pick<RealmAccountService, 'client' | 'getSiteId' | 'assertReady'>
   accountWork: AccountWorkGate
@@ -185,28 +185,6 @@ export function createRealmBusinesses(options: RealmBusinessesOptions) {
     managerDataDirectory, projectRoot, accounts, mainWindow, credentialPersistence, systemService,
     readAccountGroupHints, readDocumentsDirectory, canvasProjectsDirectory, runtimeLog, sessionFetch, routedRelayFetch,
   } = options
-  // Each realm moves its own subtree once per launch; a second realm object for
-  // the same subtree must not start a second walk over files already moving.
-  // Moves run one after another: the old folder next to the executable and the
-  // home-folder fallback can both hold the same account, and two walks into one
-  // account folder at once could both find it missing and race to create it.
-  const aiOutputMigrations = new Set<string>()
-  let aiOutputMigrationQueue: Promise<void> = Promise.resolve()
-  function migrateAiOutputOnce(
-    from: string,
-    to: string,
-    mergeMetadata: (userId: number, content: string) => Promise<void>,
-    log: { event: string, failedEvent: string, message: string },
-  ): void {
-    if (aiOutputMigrations.has(from)) return
-    aiOutputMigrations.add(from)
-    aiOutputMigrationQueue = aiOutputMigrationQueue.then(() => migrateLegacyAiOutput(from, to, { mergeMetadata })).then((result) => {
-      if (!result.moved && !result.kept && !result.failed) return
-      // Counts only: support needs to know whether anything stayed behind, not
-      // where the user's files are (I13).
-      runtimeLog.log(result.failed ? 'warn' : 'info', 'ai-chat', log.event, log.message, { ...result })
-    }).catch((error) => runtimeLog.exception('ai-chat', log.failedEvent, error))
-  }
   function createBusiness(siteId: RealmAccountSiteId) {
     // AI 工作区的请求同样按默认线路的地址发，走哪条线路由 routedRelayFetch 换（「自动」会在运行中换线路）。
     const definition = requireSiteRuntimeDefinition(siteId)
@@ -236,25 +214,15 @@ export function createRealmBusinesses(options: RealmBusinessesOptions) {
       store: createHarnessAccountStore({ userDataPath: managerDataDirectory, storage: safeStorage }),
       credentialPersistence, runtime: systemService.harnessRuntime, chatCredentials,
     })
-    // 「文档」不让写时改存到主目录下（ai-output-location.ts），检查页照实说。
-    const aiOutputPlacement = chooseAiOutputRoot({
+    // 1.0 启动和恢复登录时只定位旧作品。即使只是选目录，也不能建目录试写或把旧作品搬回来。
+    // 用户主动生成时仍由对应的服务在扣费前检查写入能力。
+    const aiOutputRoot = roots.assetOutputDirectory(resolveAiOutputRoot({
       isPackaged: app.isPackaged,
       projectRoot,
       documentsDirectory: readDocumentsDirectory(),
       location: { platform: process.platform, home: os.homedir(), env: process.env },
-      scope: (root) => roots.assetOutputDirectory(root),
-    })
-    const aiOutputRoot = aiOutputPlacement.root
-    if (aiOutputPlacement.movedFromDocuments) {
-      runtimeLog.log('warn', 'ai-chat', 'asset.output-directory.moved-from-documents', '「文档」不让写，AI 作品改存到个人文件夹', {
-        earlierWorksLeftInDocuments: aiOutputPlacement.earlierWorksLeftInDocuments,
-      })
-    }
-    if (aiOutputPlacement.earlierWorksLeftInSyncedDocuments) {
-      runtimeLog.log('info', 'ai-chat', 'asset.output-directory.earlier-works-in-synced-documents', '「文档」开了云盘同步，以前的 AI 作品还在「文档」里', {
-        cloud: aiOutputPlacement.earlierWorksLeftInSyncedDocuments,
-      })
-    }
+    }))
+    const aiOutputPlacement: AiOutputPlacement = { root: aiOutputRoot, movedFromDocuments: false, earlierWorksLeftInDocuments: false }
     // 以前这六个菜单出错时一行日志都不记，客服事后查不到；错误框里只说中文（assetMenuFailureDialog）。
     function showAssetMenuFailure(source: 'ai-chat' | 'canvas', mediaType: AssetMenuMediaType, action: string, error: unknown): void {
       runtimeLog.exception(source, 'asset.menu.failed', error, { mediaType, action })
@@ -304,17 +272,6 @@ export function createRealmBusinesses(options: RealmBusinessesOptions) {
         runtimeLog.log(entry.level, 'ai-chat', entry.event, entry.message, entry.detail)
       },
     })
-    // Create the output location at startup and prove it accepts a file, so a
-    // location that cannot be written shows up in the log and on the check page
-    // (AI_OUTPUT) before anyone pays for a generation. Every paid request probes
-    // again, and the write path is still checked by AiAssetStore for each asset.
-    void assetStore.assertWritable().catch((error) => {
-      runtimeLog.log('warn', 'ai-chat', 'asset.output-directory.unavailable', 'AI 作品保存位置写不进去', {
-        // The user-facing message only says "写不进去"; the log keeps the OS
-        // reason (EACCES, EROFS, ENOSPC …) that support needs.
-        reason: error instanceof Error && error.cause instanceof Error ? error.cause.message : String(error),
-      })
-    })
     const videoAssets = new AiVideoAssetStore({
       outputRoot: aiOutputRoot,
       nativeOperations: {
@@ -348,22 +305,6 @@ export function createRealmBusinesses(options: RealmBusinessesOptions) {
       },
     })
     const assetMetadata = new AiAssetMetadataStore({ outputRoot: aiOutputRoot })
-    // 老版本存在可执行文件旁边的 output 里。画布、聊天记录只按作品编号找文件，
-    // 搬的时候布局不变，老作品搬完照样能打开；搬的过程在后台，不拖慢启动。
-    // 元数据合并交给正在用的这个 store，和搬家期间的收藏、新作品写入排同一个队。
-    const legacyAiOutputRoot = resolveLegacyAiOutputRoot({ isPackaged: app.isPackaged, execPath: process.execPath })
-    if (legacyAiOutputRoot) {
-      migrateAiOutputOnce(roots.assetOutputDirectory(legacyAiOutputRoot), aiOutputRoot, (userId, content) => assetMetadata.mergeLegacy(userId, content), {
-        event: 'asset.output.migrated', failedEvent: 'asset.output.migrate-failed', message: '老版本的 AI 作品已搬到新的保存位置',
-      })
-    }
-    // 「文档」又能写了：上次存到个人文件夹的作品挪回来，跟上面同一套搬法（同一块盘只改名、
-    // 不覆盖、不跟链接），作品库、聊天、画布按编号照样找得到（决定单 D107）。
-    if (aiOutputPlacement.worksToMoveBackFrom) {
-      migrateAiOutputOnce(aiOutputPlacement.worksToMoveBackFrom, aiOutputRoot, (userId, content) => assetMetadata.mergeLegacy(userId, content), {
-        event: 'asset.output.moved-back-to-documents', failedEvent: 'asset.output.move-back-failed', message: '「文档」又能写了，个人文件夹里的 AI 作品已挪回「文档」',
-      })
-    }
     // Permanent deletion hands the file to the OS recycle bin rather than
     // unlinking it. The bytes are the user's artwork; the last recoverable copy
     // should not depend on this program being right.
