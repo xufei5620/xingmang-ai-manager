@@ -204,7 +204,9 @@ jobs:
           # script), and the other files are divided between them by measured
           # time. Two halves ran 7 to 10 minutes on 2026-10-06 and each gained
           # about half a minute a day on the slowest runners, so they were
-          # cut into thirds before either came near 18.
+          # cut into thirds before either came near 18, and then into fourths on
+          # 2026-12-24 after shard 2 timed out at 18 minutes on #2648 while shard
+          # 3 reached 15 to 17.1 minutes.
           #
           # That used to be ruled out because app-check was thought to need
           # the other files to warm the shared node_modules/.vite cache, after
@@ -216,7 +218,7 @@ jobs:
           # in the repository and finds each dependency before the first page
           # loads; and run 35420361508 was a lost navigation (test 59, with 58
           # green before it and the next green in 1.9s), which openFixturePage
-          # now retries. When a third nears 18 minutes, deal to a fourth runner
+          # now retries. When a fourth nears 18 minutes, deal to a fifth runner
           # rather than raising the number.
           #
           # The two e2e suites load vite.config.ts with a cacheDir of their
@@ -237,6 +239,9 @@ jobs:
             timeout: 18
           - shard: renderer-v2-browser-3
             command: npm run test:v2:browser:fixture:3
+            timeout: 18
+          - shard: renderer-v2-browser-4
+            command: npm run test:v2:browser:fixture:4
             timeout: 18
           - shard: renderer-v2-e2e-1
             command: npm run test:v2:browser:e2e:1
