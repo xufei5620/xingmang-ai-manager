@@ -937,14 +937,23 @@ test('keyboard refresh keeps the model menu focused, navigable and dismissible w
     const refresh = menu.getByTestId('chat-group-prepare')
     await menu.locator('[role=menuitemradio]:focus').waitFor()
     for (const closeWhileBusy of [false, true]) {
+      const start = (await preparedGroups(page)).length
       await page.keyboard.press('End')
       assert.equal(await refresh.evaluate((button) => button === document.activeElement), true)
       await page.keyboard.press('Enter')
       await menu.locator('[aria-busy=true]').waitFor()
       assert.equal(await refresh.evaluate((button) => button === document.activeElement), true, 'busy refresh keeps keyboard focus')
-      const before = (await calls(page, 'groups')).length
+      // 打开菜单、窗口重新获得焦点也会读分组。手动刷新才会重新准备这两个已有分组。
+      const before = await preparedGroups(page)
+      assert.deepEqual(before.slice(start).sort(), ['group-a', 'group-b'], 'Enter prepares each group once')
+      if (closeWhileBusy) {
+        const reads = (await calls(page, 'groups')).length
+        await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+        await page.waitForFunction((count) => window.chatHarness.calls.filter((entry) => entry.method === 'groups').length > count, reads)
+        assert.equal(await refresh.evaluate((button) => button === document.activeElement), true)
+      }
       await page.keyboard.press('Enter')
-      assert.equal((await calls(page, 'groups')).length, before, 'busy refresh cannot run twice')
+      assert.deepEqual(await preparedGroups(page), before, 'busy refresh cannot run twice')
       await page.keyboard.press('ArrowUp')
       assert.equal(await menu.locator('[role=menuitemradio]:focus').count(), 1)
       await page.keyboard.press('End')
@@ -964,6 +973,7 @@ test('keyboard refresh keeps the model menu focused, navigable and dismissible w
         await page.keyboard.press('Enter')
         await menu.locator('[role=menuitemradio]:focus').waitFor()
       }
+      assert.deepEqual(await preparedGroups(page), before, 'settling the refresh cannot replay the second Enter')
     }
   } finally { await page.close() }
 })
