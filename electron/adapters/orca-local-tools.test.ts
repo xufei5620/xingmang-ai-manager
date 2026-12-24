@@ -36,6 +36,7 @@ function fixture() {
   const absent = { installation: 'not-detected', configuration: 'missing', officialCredentials: 'unknown' } as const
   desktop.mockReset().mockResolvedValue({ codexDesktop: absent, claudeDesktop: absent, workbuddy: absent })
   const installed = vi.fn(async (id: string) => id === 'codex')
+  const inspectForWorkbench = vi.fn(async () => ({ cli: absent, desktop: absent }))
   const assertCanInstall = vi.fn(async () => {})
   const calls: string[] = []
   const opts: OrcaLocalToolsOptions = {
@@ -60,7 +61,7 @@ function fixture() {
         async claudeDesktop() { throw new Error('unexpected') },
       },
       antigravity: {
-        inspectForWorkbench: async () => ({ cli: absent, desktop: absent }),
+        inspectForWorkbench,
         installForWorkbench: async () => { throw new Error('unexpected') },
       },
     },
@@ -69,13 +70,70 @@ function fixture() {
   }
   const tools = createOrcaLocalTools(host, opts)
   return {
-    tools, host, keys, site, read, getSiteId, getConfig, installed, assertCanInstall, calls, lease,
+    tools, host, keys, site, read, getSiteId, getConfig, installed, inspectForWorkbench, assertCanInstall, calls, lease,
     change: (next: OrcaAdapterLease | null) => { current = next },
     target: { isDestroyed: () => false, send: vi.fn() },
   }
 }
 
 describe('native tool services for the active workbench account', () => {
+  it('installs only the missing independent CLI despite a Codex app fallback or Orca-managed launchers', async () => {
+    const f = fixture()
+    f.installed.mockResolvedValue(false)
+    const app = { installation: 'installed', configuration: 'official', officialCredentials: 'present' }
+    desktop.mockResolvedValue({ codexDesktop: app, claudeDesktop: app, workbuddy: app })
+    f.host.refreshAgentsOnHost = async (_host, { onlyTuiAgent }) => ({
+      agents: onlyTuiAgent ? [onlyTuiAgent] : ['codex', 'claude', 'grok'], shellHydrationOk: true,
+    })
+    const snapshot = await f.tools.inspect()
+    expect(snapshot.desktops.codexDesktop).toEqual(app)
+    expect(snapshot.cli.codex).toEqual({ installation: 'not-detected', configuration: 'official', officialCredentials: 'present' })
+    for (const id of ['codex', 'claude', 'grok'] as const) {
+      expect(snapshot.catalog.find(row => row.id === id)?.terminal).toBe('available')
+      expect(snapshot.cli[id].installation).toBe('not-detected')
+      await f.tools.install(id, 'recommended', f.target)
+    }
+    expect(f.calls).toEqual(['codex', 'claude', 'grok'])
+  })
+
+  it('does not let a new ambiguous hit in the queue suppress an otherwise verified missing CLI', async () => {
+    const f = fixture()
+    f.installed.mockResolvedValue(false)
+    f.host.refreshAgentsOnHost = async (_host, { onlyTuiAgent }) => ({
+      agents: onlyTuiAgent ? [onlyTuiAgent] : [], shellHydrationOk: true,
+    })
+    await f.tools.install('codex', 'cli', f.target)
+    expect(f.calls).toEqual(['codex'])
+  })
+
+  it('does not install over an unresolved command, a partial search or an unreadable independent installation', async () => {
+    const f = fixture()
+    f.installed.mockResolvedValue(false)
+    f.host.refreshAgentsOnHost = async () => ({ agents: ['codex'], shellHydrationOk: false })
+    await expect(f.tools.install('codex', 'cli', f.target)).rejects.toThrow('检测未完成')
+    f.host.refreshAgentsOnHost = async () => ({ agents: ['codex'], shellHydrationOk: true })
+    f.installed.mockRejectedValue(new Error('private location'))
+    await expect(f.tools.install('codex', 'cli', f.target)).rejects.toThrow('检测未完成')
+    f.installed.mockResolvedValue(false)
+    f.host.getSettings = () => ({ disabledTuiAgents: [], agentCmdOverrides: { codex: '/custom/codex' } })
+    await expect(f.tools.install('codex', 'cli', f.target)).rejects.toThrow('检测未完成')
+    expect(f.assertCanInstall).not.toHaveBeenCalled()
+    expect(f.calls).toEqual([])
+  })
+
+  it('passes only an unambiguous agy command to the read-only configuration probe', async () => {
+    const f = fixture()
+    f.host.refreshAgentsOnHost = async () => ({ agents: ['antigravity'], shellHydrationOk: true })
+    const native = await f.tools.inspect()
+    expect(f.inspectForWorkbench).toHaveBeenLastCalledWith({ cliOnPath: true })
+    expect(native.cli.antigravity.installation).toBe('installed')
+    expect(native.desktops.antigravity.configuration).toBe('unknown')
+    f.host.getSettings = () => ({ disabledTuiAgents: [], agentCmdOverrides: { antigravity: '/custom/agy' } })
+    const custom = await f.tools.refresh()
+    expect(f.inspectForWorkbench).toHaveBeenLastCalledWith({ cliOnPath: false })
+    expect(custom.cli.antigravity.installation).toBe('unknown')
+  })
+
   it('uses the existing CLI and shares the same Codex login evidence without returning private configuration', async () => {
     expectTypeOf<SystemService>().toMatchTypeOf<OrcaLocalToolsOptions['service']>()
     const f = fixture()
@@ -122,10 +180,12 @@ describe('native tool services for the active workbench account', () => {
 
   it('leaves a terminal discovered just before installation alone and still permits a verified missing CLI', async () => {
     const f = fixture()
-    f.installed.mockResolvedValue(false)
-    f.host.refreshAgentsOnHost = async (_host, selection) => ({
-      agents: selection.onlyTuiAgent === 'codex' ? ['codex'] : [], shellHydrationOk: true,
-    })
+    let installed = false
+    f.installed.mockImplementation(async id => id === 'codex' && installed)
+    f.host.refreshAgentsOnHost = async (_host, selection) => {
+      if (selection.onlyTuiAgent === 'codex') installed = true
+      return { agents: installed && selection.onlyTuiAgent !== 'claude' ? ['codex'] : [], shellHydrationOk: true }
+    }
     await f.tools.install('codex', 'cli', f.target)
     expect(f.calls).toEqual([])
     await f.tools.install('claude', 'cli', f.target)

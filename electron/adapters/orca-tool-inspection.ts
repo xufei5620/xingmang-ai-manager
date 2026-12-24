@@ -24,14 +24,13 @@ export interface LocalOrcaInspection {
   readonly localAvailability: ReadonlyMap<string, OrcaToolHostStatus>
   /** A failed PATH probe is never evidence that a missing command should be installed. */
   readonly terminalDetectionFailed?: boolean
-  /** Orca merges default binaries, managed installs and overrides. A hit does not prove the override can launch. */
-  readonly detectedTerminals?: ReadonlySet<string>
   readCachedKeys(): Promise<readonly StoredManagedCliKey[]>
+  /** Independent CLI files on this host, excluding Orca's own launchers and desktop fallbacks. */
   inspectLocalCli?(id: ActiveProviderId): Promise<boolean>
   getConfig(preview: false, keys: readonly StoredManagedCliKey[]): { providers: HostConfig }
   inspectOfficialLogin?(provider: ActiveProviderId): boolean | null
   inspectDesktops(evidence: SharedCodexEvidence): Promise<WorkbenchDesktopInspection>
-  inspectAntigravity(): Promise<{ cli: WorkbenchToolState; desktop: WorkbenchToolState }>
+  inspectAntigravity(options: { cliOnPath: boolean }): Promise<{ cli: WorkbenchToolState; desktop: WorkbenchToolState }>
   inspectHarness(): Promise<WorkbenchToolState>
 }
 
@@ -73,15 +72,20 @@ export function captureLocalOrcaInspection(deps: Pick<LocalOrcaInspection, 'curr
 }
 
 export function orcaTerminalInstallation(
+  id: ActiveProviderId | 'antigravity',
   status: OrcaToolHostStatus['terminal'] | undefined,
-  detected: boolean,
   detectionFailed: boolean,
+  local?: WorkbenchToolInstallation,
 ): WorkbenchToolInstallation {
   if (status === 'unsupported') return 'unsupported'
   if (!status || status === 'disabled') return 'unknown'
-  if (status === 'available' || detected) return 'installed'
+  if (local && local !== 'not-detected') return local
+  // Only agy has neither an Orca-managed CLI nor an app fallback. An override is
+  // deliberately reported as unknown, so this can only be a native command hit.
+  if (id === 'antigravity' && status === 'available') return 'installed'
   if (detectionFailed) return 'failed'
-  return status === 'not-installed' ? 'not-detected' : 'unknown'
+  if (status === 'unknown') return 'unknown'
+  return status === 'not-installed' || local === 'not-detected' ? 'not-detected' : 'unknown'
 }
 
 export async function inspectLocalOrcaTools(deps: LocalOrcaInspection): Promise<LocalOrcaTools> {
@@ -95,14 +99,8 @@ export async function inspectLocalOrcaTools(deps: LocalOrcaInspection): Promise<
   // The display catalog hides fully unsupported tools. Retain their platform verdict,
   // but never trust a detection for an ID outside this host's catalog.
   const terminals = new Map(deps.catalog.map(({ id }) => [id, deps.localAvailability.get(id)?.terminal]))
-  function installation(id: OrcaBindableToolId, fallback?: WorkbenchToolInstallation): WorkbenchToolInstallation {
-    const status = terminals.get(id)
-    const native = orcaTerminalInstallation(status, deps.detectedTerminals?.has(id) === true, !!deps.terminalDetectionFailed)
-    if (!fallback || status === 'disabled' || native === 'unsupported' || native === 'installed') return native
-    // A local installer can see files not yet on the shell PATH. Neither an incomplete search nor
-    // a broken override can turn its negative answer into permission to reinstall.
-    if (fallback === 'not-detected' && native !== 'not-detected') return native
-    return fallback
+  function installation(id: ActiveProviderId | 'antigravity', local?: WorkbenchToolInstallation): WorkbenchToolInstallation {
+    return orcaTerminalInstallation(id, terminals.get(id), !!deps.terminalDetectionFailed, local)
   }
   const cached = await probe(() => deps.readCachedKeys(), [])
   assertCurrent()
@@ -136,15 +134,15 @@ export async function inspectLocalOrcaTools(deps: LocalOrcaInspection): Promise<
         return status === 'unknown' ? null : status === 'present'
       },
     }), { claudeDesktop: unavailable(), codexDesktop: unavailable(), workbuddy: unavailable() }),
-    probe(() => deps.inspectAntigravity(), { cli: unavailable(), desktop: unavailable() }),
+    probe(() => deps.inspectAntigravity({ cliOnPath: terminals.get('antigravity') === 'available' }),
+      { cli: unavailable(), desktop: unavailable() }),
     probe(() => deps.inspectHarness(), unavailable()),
-    // A shell restart can be required after installation. Use the same local file probe
-    // as the installer, without falsely claiming an unresolved command is launchable.
+    // Orca's terminal can launch an app fallback or its own managed copy. The installer
+    // checks the refreshed native PATH and local files without running the command.
     ...activeProviderIds.map(async id => {
       const status = terminals.get(id)
       const local = deps.inspectLocalCli
-      if (!local || !status || status === 'disabled' || status === 'unsupported'
-        || cli[id].installation === 'installed') return
+      if (!local || !status || status === 'disabled' || status === 'unsupported') return
       const found = await probe<boolean | null>(() => local(id), null)
       const fallback = found === true ? 'installed' : found === false ? 'not-detected' : 'failed'
       cli[id] = { ...cli[id], installation: installation(id, fallback) }
@@ -152,6 +150,7 @@ export async function inspectLocalOrcaTools(deps: LocalOrcaInspection): Promise<
   ])
   assertCurrent()
   const antigravity = project(agy.cli)
+  const desktop = project(agy.desktop)
   return {
     catalog,
     cli: {
@@ -161,7 +160,8 @@ export async function inspectLocalOrcaTools(deps: LocalOrcaInspection): Promise<
     },
     desktops: {
       claudeDesktop: project(desktops.claudeDesktop), codexDesktop: project(desktops.codexDesktop),
-      workbuddy: project(desktops.workbuddy), antigravity: project(agy.desktop),
+      workbuddy: project(desktops.workbuddy),
+      antigravity: desktop.installation === 'installed' ? desktop : { ...desktop, configuration: 'unknown' },
     },
   }
 }

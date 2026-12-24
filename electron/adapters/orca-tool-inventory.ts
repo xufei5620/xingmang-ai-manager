@@ -43,7 +43,7 @@ export interface LocalOrcaInventoryHost<Id extends string = string> {
 }
 
 type LocalHost = { readonly kind: 'local' }
-type LocalFacts = Required<Pick<LocalOrcaInspection, 'localAvailability' | 'terminalDetectionFailed' | 'detectedTerminals'>>
+type LocalFacts = Required<Pick<LocalOrcaInspection, 'localAvailability' | 'terminalDetectionFailed'>>
 type LocalProbes = Omit<LocalOrcaInspection, 'catalog' | keyof LocalFacts>
 type Scan = 'background' | 'refresh' | 'install'
 
@@ -150,8 +150,8 @@ export function createLocalOrcaToolInventory<Id extends string>(host: LocalOrcaI
           : await host.refreshAgentsOnHost(nativeHost, selection, true)
         if (!Array.isArray(result.agents) || !result.agents.every(id => typeof id === 'string')) return null
         if (onlyTuiAgent && result.agents.some(id => id !== onlyTuiAgent)) return null
-        const installed = terminals.filter(id => result.agents.includes(id))
-        return { installed, complete: result.shellHydrationOk === true }
+        const agents = terminals.filter(id => result.agents.includes(id))
+        return { agents, complete: result.shellHydrationOk === true }
       }) : null,
       mode !== 'install' && options ? inspectChats(host, enabled.filter(id => registered.has(id)), options) : null,
     ])
@@ -166,7 +166,9 @@ export function createLocalOrcaToolInventory<Id extends string>(host: LocalOrcaI
       }
     }
     assertSnapshot()
-    const detectedTerminals = new Set(detection?.installed)
+    // This list describes what Orca can launch. It includes desktop fallbacks and
+    // managed copies, so never forward it as independent installation evidence.
+    const detectedTerminals = new Set(detection?.agents)
     const localAvailability = new Map<string, OrcaToolHostStatus>()
     for (const id of onlyTuiAgent ? [onlyTuiAgent] : ids) {
       // A stock/managed hit cannot say whether the custom launch command works.
@@ -176,9 +178,9 @@ export function createLocalOrcaToolInventory<Id extends string>(host: LocalOrcaI
       const chat = !registered.has(id) ? 'unsupported' : disabled.has(id) ? 'disabled' : chats?.get(id) ?? 'unknown'
       localAvailability.set(id, { terminal, chat })
     }
-    const result = await project({ localAvailability, detectedTerminals, terminalDetectionFailed: !detection?.complete })
+    const result = await project({ localAvailability, terminalDetectionFailed: !detection?.complete })
     assertSnapshot()
-    if (latest === ticket && detection?.complete) previous = { owner, agents: detection.installed }
+    if (latest === ticket && detection?.complete) previous = { owner, agents: detection.agents }
     return result
   }
 
@@ -196,9 +198,18 @@ export function createLocalOrcaToolInventory<Id extends string>(host: LocalOrcaI
     async inspectTerminalForInstall(id: ActiveProviderId | 'antigravity'): Promise<WorkbenchToolInstallation> {
       const target = ids.find(candidate => candidate === id)
       if (!target || (!isActiveProviderId(id) && id !== 'antigravity')) return 'unsupported'
-      return scan('install', facts => orcaTerminalInstallation(
-        facts.localAvailability.get(id)?.terminal, facts.detectedTerminals.has(target), facts.terminalDetectionFailed,
-      ), target)
+      return scan('install', async facts => {
+        const status = facts.localAvailability.get(id)?.terminal
+        const local = probes.inspectLocalCli
+        if (id === 'antigravity' || status !== 'available' || !local) {
+          return orcaTerminalInstallation(id, status, facts.terminalDetectionFailed)
+        }
+        // A newly discovered launcher may still be Orca's copy. Only an independent
+        // hit may short-circuit the installer's own final file check.
+        const found = await boundedProbe(() => local(id))
+        return orcaTerminalInstallation(id, status, facts.terminalDetectionFailed,
+          found === true ? 'installed' : found === false ? 'not-detected' : 'failed')
+      }, target)
     },
   }
 }

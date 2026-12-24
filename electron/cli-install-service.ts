@@ -1992,9 +1992,27 @@ export function createCliInstallService(context: ServiceContext, dependencies: C
         throw new Error(`${definition.name} npm 命令已结束，但未在托管目录识别到有效安装和版本`)
       }
       // npm 每次安装都会把 .ps1 启动文件重新写回来，所以装完、更新完都要再清一遍。
-      // 经典版会顺带维护登录脚本、PATH 和命令入口。工作台只补工具，不能把本次授权交给后台任务。
-      if (!workbench && verification?.installation) {
-        await cliTerminalAccess.prepare({ provider, installation: verification.installation }, 'install')
+      if (verification?.installation) {
+        const installed = { provider, installation: verification.installation }
+        if (workbench) {
+          // 程序已通过验证，不能再用会拒绝已有安装的 beforeWorkbenchStep。
+          // 终端入口属于本次安装，留在队列内等它做完，不能把本次授权交给后台任务。
+          const assertCurrent = () => {
+            cancellation?.throwIfCancelled()
+            if (target.isDestroyed()) throw new WorkbenchInstallStopped('安装权限或登录状态已变化，请重新检测工具。')
+          }
+          assertCurrent()
+          try {
+            await workbench.assertAllowed()
+          } catch {
+            throw new WorkbenchInstallStopped('当前无法继续安装，请确认账号和安装权限。')
+          }
+          assertCurrent()
+          await cliTerminalAccess.prepare(installed, 'install', assertCurrent)
+          assertCurrent()
+        } else {
+          await cliTerminalAccess.prepare(installed, 'install')
+        }
       }
       await recordCliUpdate(provider, versionBeforeUpdate, verification?.status.version ?? null, versionChoice.source === 'requested')
       sendInstallProgress(

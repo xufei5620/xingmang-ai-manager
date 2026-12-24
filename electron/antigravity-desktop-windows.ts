@@ -13,6 +13,7 @@ import {
   resolveAntigravityDesktopPlatform,
   type AntigravityDesktopRelease,
 } from './antigravity-desktop-release'
+import { guardAntigravityDownloads, withAntigravityDownloadSource } from './antigravity-download'
 import { discardResponseBody, readBoundedResponseText, requestWithAbort } from './bounded-response'
 import { commandEnvironment, runCommand } from './command-runner'
 import {
@@ -236,7 +237,8 @@ function defaultRunInstaller(installerPath: string): Promise<void> {
   }).then(() => undefined)
 }
 
-export async function installAntigravityDesktopWindows(options: InstallAntigravityDesktopWindowsOptions): Promise<InstalledAntigravityDesktop> {
+export async function installAntigravityDesktopWindows(input: InstallAntigravityDesktopWindowsOptions): Promise<InstalledAntigravityDesktop> {
+  const options = guardAntigravityDownloads(input)
   const platform = options.platform ?? process.platform
   const desktopPlatform = resolveAntigravityDesktopPlatform(platform, options.architecture ?? process.arch)
   if (platform !== 'win32' || !desktopPlatform) throw new Error('当前电脑的系统或处理器不支持 Antigravity')
@@ -313,12 +315,14 @@ export async function installAntigravityDesktopWindows(options: InstallAntigravi
       fetched = fromBucket
     } else {
       try {
-        fetched = await (options.withVendorDownloadRoute ? options.withVendorDownloadRoute(fetchAndVerify) : fetchAndVerify())
+        fetched = await withAntigravityDownloadSource(options, () => options.withVendorDownloadRoute
+          ? options.withVendorDownloadRoute(fetchAndVerify)
+          : fetchAndVerify())
       } catch (error) {
         // 桶只是清单过期才没用上的：谷歌那一路也没走通（国内多半连不上），回头装桶里那一版，不进下载线路。
         // 它也没装成就照旧报谷歌那一路的错。客户点的取消、谷歌给的不是官方签名的包不回头。
         if (fromBucket !== 'stale' || options.signal?.aborted || error instanceof AntigravityDesktopNotOfficialError) throw error
-        const fromStaleBucket = await fetchFromBucket(true)
+        const fromStaleBucket = await withAntigravityDownloadSource(options, () => fetchFromBucket(true))
         if (fromStaleBucket === null || fromStaleBucket === 'stale') throw error
         fetched = fromStaleBucket
       }

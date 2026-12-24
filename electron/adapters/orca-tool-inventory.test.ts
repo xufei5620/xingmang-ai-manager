@@ -11,7 +11,7 @@ function fixture(withChatProbe = true) {
   let lease: OrcaAdapterLease | null = { siteId: 'xm', userId: 2, sessionRevision: 1 }
   const settings = {
     disabledTuiAgents: ['grok'] as Id[],
-    agentCmdOverrides: { codex: '/opt/custom/codex --private', grok: 'hidden', gemini: 'retired' },
+    agentCmdOverrides: { codex: '/opt/custom/codex --private', claude: '', grok: 'hidden', gemini: 'retired' },
     agentDefaultEnv: { codex: { token: 'private-value' } },
   }
   const getSettings = vi.fn(() => settings)
@@ -46,17 +46,18 @@ function fixture(withChatProbe = true) {
   const state = { installation: 'not-detected', configuration: 'missing', officialCredentials: 'unknown' } as const
   const config = { exists: false, hasApiKey: false, matchesRelay: false, actualBaseUrl: '' }
   const readCachedKeys = vi.fn(async () => [])
+  const inspectLocalCli = vi.fn(async (_id: string) => false)
   const inspectHarness = vi.fn(async () => ({ ...state, configuration: 'custom' as const }))
   const inspectDesktops = vi.fn(async () => ({ claudeDesktop: state, codexDesktop: state, workbuddy: state }))
   const inspectAntigravity = vi.fn(async () => ({ cli: state, desktop: state }))
   const getConfig = vi.fn(() => ({ providers: { codex: config, claude: config, grok: config } }))
   const inventory = createLocalOrcaToolInventory(host, {
     currentLease: () => lease,
-    readCachedKeys, getConfig, inspectDesktops, inspectAntigravity, inspectHarness,
+    readCachedKeys, getConfig, inspectLocalCli, inspectDesktops, inspectAntigravity, inspectHarness,
   })
   return {
     ...inventory, getSettings, settings, refreshAgentsOnHost, readLocalChatAvailability,
-    readCachedKeys, getConfig, inspectDesktops, inspectAntigravity, inspectHarness,
+    readCachedKeys, getConfig, inspectLocalCli, inspectDesktops, inspectAntigravity, inspectHarness,
     change(value: OrcaAdapterLease | null) { lease = value },
   }
 }
@@ -66,6 +67,7 @@ describe('local Orca tool inventory', () => {
 
   it('uses only host-native detection options and projects independent chat and terminal facts in launcher order', async () => {
     const f = fixture()
+    f.inspectLocalCli.mockImplementation(async id => id === 'codex')
     const result = await f.inspect()
     expect(f.refreshAgentsOnHost).toHaveBeenCalledExactlyOnceWith({ kind: 'local' }, {
       disabledTuiAgents: ['grok', 'gemini'],
@@ -96,6 +98,7 @@ describe('local Orca tool inventory', () => {
   it('never promotes a background comparison hint or a partial PATH search to fresh installation evidence', async () => {
     const f = fixture()
     await f.inspect()
+    f.inspectLocalCli.mockImplementation(async id => id === 'claude')
     f.refreshAgentsOnHost.mockResolvedValueOnce({ agents: ['claude'], shellHydrationOk: false })
     const result = await f.inspect()
     expect(f.refreshAgentsOnHost).toHaveBeenLastCalledWith({ kind: 'local' }, expect.anything(), false, {
@@ -134,6 +137,7 @@ describe('local Orca tool inventory', () => {
     const f = fixture()
     await f.inspect()
     f.settings.agentCmdOverrides.codex = 'changed'
+    f.inspectLocalCli.mockImplementation(async id => id === 'claude')
     const current = await f.inspectForInstall()
     expect(f.refreshAgentsOnHost).toHaveBeenLastCalledWith({ kind: 'local' }, {
       disabledTuiAgents: expect.arrayContaining(['grok', 'gemini']), agentCmdOverrides: { codex: 'changed' },
@@ -141,12 +145,14 @@ describe('local Orca tool inventory', () => {
     expect(current.cli.codex.installation).toBe('unknown')
     expect(current.cli.claude.installation).toBe('installed')
     expect(Object.keys(current).sort()).toEqual(['cli', 'desktops'])
+    f.inspectLocalCli.mockImplementation(async id => id === 'codex')
     f.refreshAgentsOnHost.mockResolvedValueOnce({ agents: ['codex'], shellHydrationOk: false })
     const partial = await f.inspectForInstall()
     expect(partial.cli.codex.installation).toBe('installed')
     expect(partial.cli.claude.installation).toBe('failed')
     expect(partial.cli.antigravity.installation).toBe('failed')
     expect(partial.cli.grok.installation).toBe('unknown')
+    f.inspectLocalCli.mockResolvedValue(false)
     f.refreshAgentsOnHost.mockRejectedValueOnce(new Error('private-path'))
     expect((await f.inspectForInstall()).cli.codex.installation).toBe('failed')
     expect(f.refreshAgentsOnHost).toHaveBeenCalledTimes(4)
@@ -194,6 +200,7 @@ describe('local Orca tool inventory', () => {
     const pending = f.inspectForInstall()
     await vi.advanceTimersByTimeAsync(10_000)
     expect((await pending).cli.claude.installation).toBe('failed')
+    f.inspectLocalCli.mockImplementation(async id => id === 'claude')
     const next = await f.inspectForInstall()
     finish?.({ agents: ['codex'], shellHydrationOk: true })
     expect(next.cli.claude.installation).toBe('installed')
@@ -216,6 +223,7 @@ describe('local Orca tool inventory', () => {
       'not-installed', 'unknown', 'unsupported', 'disabled', 'unknown', 'unknown',
     ])
     f.readLocalChatAvailability.mockImplementationOnce(() => { throw new Error('private') })
+    f.inspectLocalCli.mockImplementation(async id => id === 'codex')
     const failed = await f.inspect()
     expect(failed.catalog.find(row => row.id === 'dsh')?.chat).toBe('unknown')
     expect(failed.cli.codex.installation).toBe('installed')
@@ -234,6 +242,7 @@ describe('local Orca tool inventory', () => {
     expect(result.catalog.every(row => row.terminal === 'disabled' && row.chat === 'disabled')).toBe(true)
     expect(f.refreshAgentsOnHost).not.toHaveBeenCalled()
     expect(f.readLocalChatAvailability).not.toHaveBeenCalled()
+    expect(f.inspectLocalCli).not.toHaveBeenCalled()
   })
 
   it('does not let a slow background check replace the comparison set saved by an explicit refresh', async () => {
@@ -253,9 +262,12 @@ describe('local Orca tool inventory', () => {
   it('does not confuse a stock CLI match with proof of the selected command, or reinstall under a broken override', async () => {
     const f = fixture()
     f.settings.agentCmdOverrides.codex = '/does/not/exist'
+    f.inspectLocalCli.mockImplementation(async id => id === 'codex')
     const merged = await f.inspect()
     expect(merged.catalog.find(row => row.id === 'codex')?.terminal).toBe('unknown')
     expect(merged.cli.codex.installation).toBe('installed')
+    f.inspectLocalCli.mockResolvedValue(false)
+    expect((await f.inspect()).cli.codex.installation).toBe('unknown')
     const missing = await f.refresh()
     expect(missing.catalog.find(row => row.id === 'codex')?.terminal).toBe('unknown')
     expect(missing.cli.codex.installation).toBe('unknown')
@@ -263,7 +275,7 @@ describe('local Orca tool inventory', () => {
     expect((await f.refresh()).cli.codex.installation).toBe('not-detected')
   })
 
-  it('refreshes only the selected CLI in the install queue without probing files, desktops or chat', async () => {
+  it('refreshes only the selected CLI in the install queue without probing unrelated files, desktops or chat', async () => {
     const f = fixture()
     expect(await f.inspectTerminalForInstall('antigravity')).toBe('not-detected')
     expect(f.refreshAgentsOnHost).toHaveBeenCalledExactlyOnceWith({ kind: 'local' }, {
@@ -274,19 +286,51 @@ describe('local Orca tool inventory', () => {
       onlyTuiAgent: 'codex', disabledTuiAgents: ['grok', 'gemini'], agentCmdOverrides: { codex: '/opt/custom/codex --private' },
     }, true)
     f.refreshAgentsOnHost.mockResolvedValueOnce({ agents: ['codex'], shellHydrationOk: false })
-    expect(await f.inspectTerminalForInstall('codex')).toBe('installed')
+    expect(await f.inspectTerminalForInstall('codex')).toBe('failed')
     f.refreshAgentsOnHost.mockResolvedValueOnce({ agents: [], shellHydrationOk: false })
     expect(await f.inspectTerminalForInstall('antigravity')).toBe('failed')
     f.refreshAgentsOnHost.mockResolvedValueOnce({ agents: ['claude'], shellHydrationOk: true })
     expect(await f.inspectTerminalForInstall('antigravity')).toBe('failed')
     expect(await f.inspectTerminalForInstall('grok')).toBe('unknown')
     expect(f.refreshAgentsOnHost).toHaveBeenCalledTimes(5)
+    expect(f.inspectLocalCli).not.toHaveBeenCalled()
     expect(f.readCachedKeys).not.toHaveBeenCalled()
     expect(f.getConfig).not.toHaveBeenCalled()
     expect(f.inspectDesktops).not.toHaveBeenCalled()
     expect(f.inspectAntigravity).not.toHaveBeenCalled()
     expect(f.inspectHarness).not.toHaveBeenCalled()
     expect(f.readLocalChatAvailability).not.toHaveBeenCalled()
+  })
+
+  it('requires a fresh independent file check before treating an Orca launcher as an installed CLI in the queue', async () => {
+    const f = fixture()
+    f.settings.agentCmdOverrides.codex = ''
+    f.refreshAgentsOnHost.mockResolvedValue({ agents: ['codex'], shellHydrationOk: true })
+    expect(await f.inspectTerminalForInstall('codex')).toBe('not-detected')
+    f.inspectLocalCli.mockResolvedValueOnce(true)
+    expect(await f.inspectTerminalForInstall('codex')).toBe('installed')
+    f.inspectLocalCli.mockRejectedValueOnce(new Error('private file'))
+    expect(await f.inspectTerminalForInstall('codex')).toBe('failed')
+    f.refreshAgentsOnHost.mockResolvedValueOnce({ agents: ['codex'], shellHydrationOk: false })
+    expect(await f.inspectTerminalForInstall('codex')).toBe('failed')
+    expect(f.inspectLocalCli.mock.calls).toEqual([['codex'], ['codex'], ['codex'], ['codex']])
+    expect(f.inspectDesktops).not.toHaveBeenCalled()
+    expect(f.readLocalChatAvailability).not.toHaveBeenCalled()
+  })
+
+  it('discards a queue file check if the account or the selected command changed meanwhile', async () => {
+    const f = fixture()
+    f.inspectLocalCli.mockImplementationOnce(async () => {
+      f.settings.agentCmdOverrides.claude = '/custom/claude'
+      return false
+    })
+    await expect(f.inspectTerminalForInstall('claude')).rejects.toThrow('工具设置已变化')
+    f.settings.agentCmdOverrides.claude = ''
+    f.inspectLocalCli.mockImplementationOnce(async () => {
+      f.change({ siteId: 'xm', userId: 2, sessionRevision: 2 })
+      return true
+    })
+    await expect(f.inspectTerminalForInstall('claude')).rejects.toThrow('登录状态已变化')
   })
 
   it('validates the lease before detection and again before reading local account evidence', async () => {

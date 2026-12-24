@@ -452,6 +452,54 @@ describe('installAntigravityDesktopWindows from the bucket', () => {
     return { ...h, fallbacks, routed }
   }
 
+  it('does not enter the vendor route after losing permission while trying the bucket', async () => {
+    const stopped = new Error('登录状态已变化')
+    let current = true
+    const h = bucketHarness('windows-x64', {
+      beforeDownload: async () => { if (!current) throw stopped },
+    }, { bucketIndex: () => { current = false; return text('missing', 404) } })
+    await expect(installAntigravityDesktopWindows(h.options)).rejects.toBe(stopped)
+    expect(h.routed).toEqual([])
+    expect(requested(h.fetch)).toEqual([bucketIndexUrl])
+    expect(h.ran).toEqual([])
+  })
+
+  it('does not enter the stale bucket after a vendor failure and a window close', async () => {
+    const stopped = new Error('窗口已关闭')
+    let current = true
+    const h = bucketHarness('windows-x64', {
+      beforeDownload: async () => undefined,
+      assertNewInstallCurrent: () => { if (!current) throw stopped },
+    }, {
+      bucketIndex: () => text(bucketIndex('2020-01-01T00:00:00Z')),
+      feed: () => { current = false; throw new TypeError('fetch failed') },
+    })
+    await expect(installAntigravityDesktopWindows(h.options)).rejects.toBe(stopped)
+    expect(requested(h.fetch)).toEqual([bucketIndexUrl, buildAntigravityDesktopFeedUrl('windows-x64')])
+    expect(h.ran).toEqual([])
+    expect(fs.existsSync(cache)).toBe(false)
+  })
+
+  it('stops before the installer request when permission changes after the Google feed', async () => {
+    let allowed = true
+    const stopped = new Error('安装已停用')
+    const h = bucketHarness('windows-x64', {
+      beforeDownload: async () => {
+        if (!allowed) {
+          allowed = true
+          throw stopped
+        }
+      },
+    }, {
+      bucketIndex: () => text(bucketIndex('2020-01-01T00:00:00Z')),
+      feed: () => { allowed = false; return text(feed('windows-x64')) },
+    })
+    await expect(installAntigravityDesktopWindows(h.options)).rejects.toBe(stopped)
+    expect(requested(h.fetch)).toEqual([bucketIndexUrl, buildAntigravityDesktopFeedUrl('windows-x64')])
+    expect(h.verified).toEqual([])
+    expect(h.ran).toEqual([])
+  })
+
   it('installs the Google-signed installer from the bucket without asking Google', async () => {
     const h = bucketHarness()
     await expect(installAntigravityDesktopWindows(h.options)).resolves.toEqual({ version: '2.34.0', executablePath })

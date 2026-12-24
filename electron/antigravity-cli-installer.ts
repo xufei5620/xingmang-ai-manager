@@ -13,6 +13,7 @@ import {
   resolveAntigravityCliPlatform,
   type AntigravityCliPlatform,
 } from './antigravity-cli-release'
+import { guardAntigravityDownloads, withAntigravityDownloadSource } from './antigravity-download'
 import { discardResponseBody, readBoundedResponseText, requestWithAbort } from './bounded-response'
 import { commandEnvironment, runCommand, type CommandResult } from './command-runner'
 import { downloadDesktopBucketPackage } from './desktop-package-bucket'
@@ -93,6 +94,8 @@ export class AntigravityCliInUseError extends Error {
 }
 
 export interface AntigravityNewInstallChecks {
+  /** 工作台在换源、启动线路与每次请求前重新检查下载资格。 */
+  beforeDownload?(): Promise<void>
   /** 工作台只允许新装。下载后再核对资格、目标与运行状态。 */
   beforeNewInstall?(): Promise<void>
   /** 读完整个安装包以后再看一次，也要拦住从别处启动的同名进程。 */
@@ -436,7 +439,8 @@ function createDefaultTemporaryDirectory(platform: NodeJS.Platform): Promise<str
   return createTrustedTemporaryDirectory('antigravity-cli', { platform })
 }
 
-export async function installAntigravityCli(options: InstallAntigravityCliOptions): Promise<InstalledAntigravityCli> {
+export async function installAntigravityCli(input: InstallAntigravityCliOptions): Promise<InstalledAntigravityCli> {
+  const options = guardAntigravityDownloads(input)
   const platform = options.platform ?? process.platform
   const architecture = options.architecture ?? process.arch
   const antigravityPlatform = resolveAntigravityCliPlatform(platform, architecture)
@@ -451,7 +455,9 @@ export async function installAntigravityCli(options: InstallAntigravityCliOption
   try {
     const context: InstallContext = { platform: antigravityPlatform, architecture, directory, fetchImpl: options.fetchImpl ?? fetch, options }
     const staged = await downloadFromBucket(context)
-      ?? await (options.withVendorDownloadRoute ? options.withVendorDownloadRoute(() => downloadFromGoogle(context)) : downloadFromGoogle(context))
+      ?? await withAntigravityDownloadSource(options, () => options.withVendorDownloadRoute
+        ? options.withVendorDownloadRoute(() => downloadFromGoogle(context))
+        : downloadFromGoogle(context))
     options.signal?.throwIfAborted()
     await placeVerifiedExecutable(staged, target, platform, options)
     const installed: InstalledAntigravityCli = { version: staged.version, executablePath: target.executablePath, source: staged.source }

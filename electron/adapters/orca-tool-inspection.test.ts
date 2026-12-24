@@ -25,7 +25,7 @@ function fixture() {
       ['grok', { chat: 'available', terminal: 'disabled' }],
       ['antigravity', { chat: 'available', terminal: 'available' }],
     ]),
-    readCachedKeys, getConfig, inspectOfficialLogin,
+    readCachedKeys, getConfig, inspectOfficialLogin, inspectLocalCli: async id => id === 'codex',
     inspectDesktops: desktop,
     inspectAntigravity: async () => ({ cli: { ...installed, installation: 'not-detected' }, desktop: installed }),
     inspectHarness: async () => installed,
@@ -34,11 +34,26 @@ function fixture() {
 }
 
 describe('local workbench inspection', () => {
+  it('requires independent evidence for a merged terminal hit and preserves uncertain searches', async () => {
+    const { deps } = fixture()
+    const inspectLocalCli = vi.fn(async () => false)
+    const complete = await inspectLocalOrcaTools({ ...deps, inspectLocalCli })
+    expect(complete.cli.codex.installation).toBe('not-detected')
+    expect(complete.catalog.find(row => row.id === 'codex')?.terminal).toBe('available')
+    const partial = await inspectLocalOrcaTools({ ...deps, inspectLocalCli, terminalDetectionFailed: true })
+    expect(partial.cli.codex.installation).toBe('failed')
+    const unreadable = await inspectLocalOrcaTools({ ...deps, inspectLocalCli: async () => { throw new Error('denied') } })
+    expect(unreadable.cli.codex.installation).toBe('failed')
+    expect((await inspectLocalOrcaTools({ ...deps, inspectLocalCli: undefined })).cli.codex.installation).toBe('unknown')
+  })
+
   it('keeps the managed installation even if the login shell has not picked up its command', async () => {
     const { deps } = fixture()
     const inspectLocalCli = vi.fn(async () => true)
     const result = await inspectLocalOrcaTools({ ...deps, inspectLocalCli })
-    expect(inspectLocalCli).toHaveBeenCalledExactlyOnceWith('claude')
+    expect(inspectLocalCli.mock.calls).toHaveLength(2)
+    expect(inspectLocalCli).toHaveBeenCalledWith('claude')
+    expect(inspectLocalCli).toHaveBeenCalledWith('codex')
     expect(result.cli.claude.installation).toBe('installed')
     expect(result.cli.codex.installation).toBe('installed')
     expect(result.cli.grok.installation).toBe('unknown')

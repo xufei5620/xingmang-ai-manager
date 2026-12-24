@@ -7,6 +7,7 @@ import { AppSettingsStore } from './app-settings'
 import { cliCatalog } from './catalog'
 import * as nativePackage from './cli-native-package'
 import { createCliInstallService, type CliInstallServiceDependencies } from './cli-install-service'
+import { resolveCliInstallVersion } from './cli-verified-versions'
 import * as grokInstaller from './grok-installer'
 import { InstallCancelledError } from './install-cancellation'
 import type { InstallProgress } from './ipc-contract'
@@ -132,7 +133,18 @@ describe('cli install service', () => {
 // P1-12：在 Windows 上也能让最后一次异步核对带着已接受的取消回来。用临时目录跑真实的
 // 托管目录替换和 Grok 链接事务，npm、签名/版本探针和终端配置都不碰本机。
 describe('npm install commit', () => {
-  function startInstall(provider: 'codex' | 'grok', platform: 'darwin' | 'linux', cancelAt: 'verify' | 'finish', blockRollback = false) {
+  interface WorkbenchChecks {
+    verified(): void
+    assertAllowed(): Promise<void>
+    prepare(): Promise<void>
+  }
+
+  function startInstall(
+    provider: 'codex' | 'grok', platform: 'darwin' | 'linux',
+    scenario: 'verify' | 'finish' | WorkbenchChecks, blockRollback = false,
+  ) {
+    const workbench = typeof scenario === 'object' ? scenario : undefined
+    const cancelAt = typeof scenario === 'string' ? scenario : undefined
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-npm-commit-'))
     temporaryDirectories.push(root)
     const prefix = path.join(root, 'active')
@@ -140,7 +152,7 @@ describe('npm install commit', () => {
     vi.spyOn(os, 'homedir').mockReturnValue(root)
     vi.spyOn(managedCli, 'ensureManagedNpmLayout').mockResolvedValue({ prefix, cacheRoot: root, userConfig: path.join(root, 'npmrc') })
     const name = cliCatalog[provider].packageName
-    const version = '0.2.112'
+    const version = workbench ? resolveCliInstallVersion(provider).version : '0.2.112'
     const integrity = `sha512-${Buffer.alloc(64, 0x31).toString('base64')}`
     const installedManifest = path.join(prefix, 'lib', 'node_modules', ...name.split('/'), 'package.json')
     // 在支持这套链接布局的主机上，除了检查返回值，也核对两个真实链接最终指向哪一版。
@@ -166,12 +178,21 @@ describe('npm install commit', () => {
         fs.writeFileSync(path.join(bin, 'grok'), 'do not touch')
       }
     }
-    const finish = vi.fn(async () => { if (cancelAt === 'finish') cancel() })
-    const { service } = createService({
-      inspectCliTool: async () => ({
-        status: { installed: true, version, path: prefix, installDirectory: prefix },
-        installation: { commandPath: prefix, installDirectory: prefix, packageRoot: null, npmPrefix: prefix, source: 'npm' },
-      }),
+    const finish = vi.fn(async () => {
+      if (cancelAt === 'finish') cancel()
+      if (workbench) await workbench.prepare()
+    })
+    const { service, takeBackUnreadableCodexModelCatalog } = createService({
+      inspectCliTool: async (_id, _npm, _root, _command, options) => {
+        if (options?.readOnly) return {
+          status: { installed: false, version: null, path: null, installDirectory: null }, installation: null,
+        }
+        workbench?.verified()
+        return {
+          status: { installed: true, version, path: prefix, installDirectory: prefix },
+          installation: { commandPath: prefix, installDirectory: prefix, packageRoot: null, npmPrefix: prefix, source: 'npm' },
+        }
+      },
     }, {
       platform,
       findExecutable: async (command) => command === 'npm' ? path.join(root, 'npm') : null,
@@ -219,8 +240,43 @@ describe('npm install commit', () => {
       })
     }
     const { target, sent } = rendererTarget()
-    return { job: service.installCli(provider, target, version), cancelAnswers, finish, installedManifest, links, sent }
+    const job = workbench
+      ? service.installWorkbenchCli(provider, target, workbench.assertAllowed)
+      : service.installCli(provider, target, version)
+    return { job, cancelAnswers, finish, installedManifest, links, sent, takeBackUnreadableCodexModelCatalog }
   }
+
+  it('rechecks workbench permission after verification and finishes terminal access before reporting success', async () => {
+    const order: string[] = []
+    const run = startInstall('codex', 'linux', {
+      verified: () => { order.push('verified') },
+      assertAllowed: async () => { if (order.length) order.push('allowed') },
+      prepare: async () => {
+        await new Promise<void>((resolve) => setImmediate(resolve))
+        expect(run.sent).not.toContainEqual(expect.objectContaining({ state: 'success' }))
+        order.push('prepared')
+      },
+    })
+    await run.job
+    expect(order).toEqual(['verified', 'allowed', 'prepared'])
+    expect(run.finish).toHaveBeenCalledWith(expect.objectContaining({ provider: 'codex' }), 'install', expect.any(Function))
+    expect(run.sent).toContainEqual(expect.objectContaining({ state: 'success' }))
+    expect(run.takeBackUnreadableCodexModelCatalog).not.toHaveBeenCalled()
+  })
+
+  it('starts no workbench terminal changes after permission was revoked during verification', async () => {
+    let allowed = true
+    const run = startInstall('codex', 'darwin', {
+      verified: () => { allowed = false },
+      assertAllowed: async () => { if (!allowed) throw new Error('/fixture/private') },
+      prepare: async () => {},
+    })
+    await expect(run.job).rejects.toThrow('当前无法继续安装')
+    expect(allowed).toBe(false)
+    expect(run.finish).not.toHaveBeenCalled()
+    expect(JSON.stringify(run.sent)).not.toContain('/fixture/private')
+    expect(run.sent).not.toContainEqual(expect.objectContaining({ state: 'success' }))
+  })
 
   it('reports a failed Grok rollback even after accepting a cancel, without trying another registry', async () => {
     const run = startInstall('grok', 'linux', 'verify', true)

@@ -1401,6 +1401,111 @@ function bucketSetup(
   return { ...f, routed, fallbacks }
 }
 
+describe('macOS workbench download authorization', () => {
+  function workbenchDownload(bucket: BucketOptions = {}) {
+    const f = bucketSetup('codexDesktop', bucket, { beforeDownload: async () => undefined })
+    if (process.platform === 'win32') vi.spyOn(managedPaths, 'managedProductRoot').mockReturnValue(path.join(f.home, 'staging'))
+    return f
+  }
+
+  const index = desktopBucketIndexUrl('codex-macos-arm64')
+  const appcast = `${chatgptRoot}appcast.xml`
+
+  it('keeps the final on-disk check separate from download checks when fallback is allowed', async () => {
+    const f = workbenchDownload({ checkedAt: staleCheckedAt, vendorOffline: true })
+    const place = vi.fn(async () => undefined)
+    f.options.beforeNewInstall = place
+    await expect(installMacosDesktopApp(f.options)).resolves.toMatchObject({ version: bucketCodexVersion })
+    expect(f.requested).toEqual([index, appcast, index, `${desktopPackageBucketOrigin}/${bucketCodexKey('arm64')}`])
+    expect(place).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('ChatGPT.app'))
+  })
+
+  it('does not start the vendor route if authorization changed after a bucket failure', async () => {
+    const f = workbenchDownload({ indexStatus: 503 })
+    const refused = new Error('安装资格已变化')
+    f.options.beforeDownload = async () => {
+      if (f.fallbacks.length) throw refused
+    }
+    await expect(installMacosDesktopApp(f.options)).rejects.toBe(refused)
+    expect(f.requested).toEqual([index])
+    expect(f.routed).toEqual([])
+    expect(stagingLeftovers(f.home)).toEqual([])
+  })
+
+  it('checks the current session again after starting the route, without retrying the stale bucket', async () => {
+    const f = workbenchDownload({ checkedAt: staleCheckedAt })
+    const refused = new Error('登录状态已变化')
+    let changed = false
+    f.options.beforeDownload = async () => { changed = f.routed.includes('start') }
+    f.options.assertNewInstallCurrent = () => {
+      if (changed) throw refused
+    }
+    await expect(installMacosDesktopApp(f.options)).rejects.toBe(refused)
+    expect(f.requested).toEqual([index])
+    expect(f.routed).toEqual(['start', 'end'])
+  })
+
+  it('checks permission on a vendor redirect before dispatching the next request', async () => {
+    const f = workbenchDownload({ indexStatus: 404 })
+    const refused = new Error('安装资格已变化')
+    const fetch = f.options.fetch
+    f.options.fetch = async (input, init) => {
+      if (String(input) !== appcast) return fetch(input, init)
+      f.requested.push(appcast)
+      return redirect(`${chatgptRoot}new-appcast.xml`)
+    }
+    f.options.beforeDownload = async () => {
+      if (f.requested.includes(appcast)) throw refused
+    }
+    await expect(installMacosDesktopApp(f.options)).rejects.toBe(refused)
+    expect(f.requested).toEqual([index, appcast])
+  })
+
+  it('does not revisit the stale bucket after losing permission on the vendor route', async () => {
+    const f = workbenchDownload({ checkedAt: staleCheckedAt, vendorOffline: true })
+    const refused = new Error('工作台已关闭')
+    f.options.beforeDownload = async () => {
+      if (f.routed.includes('end')) throw refused
+    }
+    await expect(installMacosDesktopApp(f.options)).rejects.toBe(refused)
+    expect(f.requested).toEqual([index, appcast])
+    expect(f.fallbacks).toEqual([staleFallback])
+  })
+
+  it.each(['bucket', 'vendor'])('refuses the %s package request after reading its feed, without changing sources', async (source) => {
+    const f = workbenchDownload(source === 'vendor' ? { checkedAt: staleCheckedAt } : {})
+    const refused = new Error('下载资格已变化')
+    f.options.beforeDownload = async () => {
+      if (f.requested.at(-1) === (source === 'vendor' ? appcast : index)) throw refused
+    }
+    await expect(installMacosDesktopApp(f.options)).rejects.toBe(refused)
+    expect(f.requested).toEqual(source === 'vendor' ? [index, appcast] : [index])
+    expect(f.routed).toEqual(source === 'vendor' ? ['start', 'end'] : [])
+    expect(f.fallbacks).toEqual(source === 'vendor' ? [staleFallback] : [])
+    expect(stagingLeftovers(f.home)).toEqual([])
+  })
+
+  it('aborts the active vendor request when the workbench closes and does not switch back', async () => {
+    const f = workbenchDownload({ checkedAt: staleCheckedAt })
+    const closed = new Error('工作台已关闭')
+    const controller = new AbortController()
+    f.options.signal = controller.signal
+    const fetch = f.options.fetch
+    let active: AbortSignal | null | undefined
+    f.options.fetch = async (input, init) => {
+      if (String(input) !== appcast) return fetch(input, init)
+      f.requested.push(appcast)
+      active = init?.signal
+      queueMicrotask(() => controller.abort(closed))
+      return new Promise<Response>(() => undefined)
+    }
+    await expect(installMacosDesktopApp(f.options)).rejects.toBe(closed)
+    expect(active?.reason).toBe(closed)
+    expect(f.requested).toEqual([index, appcast])
+    expect(stagingLeftovers(f.home)).toEqual([])
+  })
+})
+
 describe('macOS installer for the Antigravity desktop app', () => {
   it.each([false, true])('rechecks the live session after the last destination lookup (cross-volume: %s)', async (crossVolume) => {
     if (crossVolume) onAnotherVolume()

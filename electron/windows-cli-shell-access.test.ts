@@ -426,6 +426,65 @@ describe('createCliTerminalAccess', () => {
     return { source: 'npm' as const, npmPrefix: prefix }
   }
 
+  it.each(['win32', 'darwin', 'linux'] as const)('keeps workbench installs pending for the %s terminal changes', async (platform) => {
+    const prefix = npmPrefixWithShims('codex')
+    let release!: () => void
+    const held = new Promise<void>((resolve) => { release = resolve })
+    const entered = vi.fn()
+    const access = createCliTerminalAccess({
+      platform, executionMode: 'same-user', isManaged: () => true,
+      ensureUserPath: async () => { entered('win32'); await held; return 'added' },
+      ensureShellProfile: async () => { entered('darwin'); await held; return 'added' },
+      syncTerminalCommands: async () => { entered('linux'); await held; return { outcome: 'added', skipped: [] } },
+    })
+    const target = { provider: 'codex' as const, installation: npmInstall(prefix) }
+    // The shared Mac profile check can already be running for a classic install.
+    if (platform === 'darwin') await access.prepare(target, 'install')
+    let done = false
+    const job = access.prepare(target, 'install', () => {}).then(() => { done = true })
+    try {
+      await vi.waitFor(() => expect(entered).toHaveBeenCalledWith(platform))
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      expect(done).toBe(false)
+      expect(entered).toHaveBeenCalledOnce()
+    } finally {
+      release()
+      await job
+    }
+    expect(fs.existsSync(path.join(prefix, 'codex.ps1'))).toBe(platform !== 'win32')
+  })
+
+  it('keeps the npm shim and leaves PATH alone if the workbench lease expires during its file checks', async () => {
+    const prefix = npmPrefixWithShims('codex')
+    const ensureUserPath = vi.fn(async () => 'added' as const)
+    const access = createCliTerminalAccess({ platform: 'win32', executionMode: 'same-user', isManaged: () => false, ensureUserPath })
+    let current = true
+    const job = access.prepare({ provider: 'codex', installation: npmInstall(prefix) }, 'install', () => {
+      if (!current) throw new Error('登录状态已变化')
+    })
+    current = false
+    await expect(job).rejects.toThrow('登录状态已变化')
+    expect(fs.readFileSync(path.join(prefix, 'codex.ps1'), 'utf8')).toBe(codexShim)
+    expect(ensureUserPath).not.toHaveBeenCalled()
+  })
+
+  it('rechecks the workbench lease after a queued Linux sync without poisoning later installs', async () => {
+    let release!: () => void
+    const held = new Promise<void>((resolve) => { release = resolve })
+    const sync = vi.fn(async () => { await held; return { outcome: 'added', skipped: [] } })
+    const access = createCliTerminalAccess({ platform: 'linux', executionMode: 'same-user', isManaged: () => true, syncTerminalCommands: sync })
+    const target = { provider: 'codex' as const, installation: npmInstall('/home/ann/npm') }
+    await access.prepare(target, 'install')
+    let current = true
+    const job = access.prepare(target, 'install', () => { if (!current) throw new Error('已停用') })
+    current = false
+    release()
+    await expect(job).rejects.toThrow('已停用')
+    expect(sync).toHaveBeenCalledOnce()
+    await access.prepare(target, 'install', () => {})
+    expect(sync).toHaveBeenCalledTimes(2)
+  })
+
   it('sweeps the shims of detected installs once, without touching PATH', async () => {
     const prefix = npmPrefixWithShims('claude', 'codex')
     const ensureUserPath = vi.fn(async () => 'added' as const)

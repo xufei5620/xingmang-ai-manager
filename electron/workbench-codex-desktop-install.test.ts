@@ -78,7 +78,7 @@ function fixture(overrides: Partial<CodexDesktopServiceOptions> = {}) {
     ...overrides,
   })
   const check = vi.fn(async () => {})
-  const install = () => service.installWorkbenchCodexDesktop(target, check)
+  const install = (requestSignal?: AbortSignal) => service.installWorkbenchCodexDesktop(target, check, requestSignal)
   const phases = () => target.send.mock.calls.map(([, progress]) => progress.phase)
   return { service, queue, target, install, check, phases, unexpected, detectMacosCodexApp, detectWindowsCodexPackage,
     probeDesktopRunning, installMacosDesktopApp, assertInstallDiskSpace, executeCommand, downloadFetch }
@@ -90,7 +90,13 @@ function blockSetup(queue: InstallationQueue) {
   return async () => { release(); await pending }
 }
 
-function offlinePackageFixture() {
+function officialManifest() {
+  return Response.json({
+    schemaVersion: 1, buildVersion: '26.915.1.0', storeProductId: '9PLM9XGG6VKS', packageIdentity: 'OpenAI.Codex',
+  })
+}
+
+function offlinePackageFixture(overrides: Partial<CodexDesktopServiceOptions> = {}) {
   vi.spyOn(windowsElevation, 'resolveWindowsPowerShellExecutable').mockReturnValue('mock-inspection')
   vi.spyOn(bucket, 'readDesktopBucketPackage').mockResolvedValue({
     id: 'codex-windows-x64', version: '26.915.1.0', url: 'https://example.invalid/mock.msix',
@@ -104,6 +110,7 @@ function offlinePackageFixture() {
   const f = fixture({
     platform: 'win32', bucketDownloads: {},
     createInstallTemporaryDirectory: async () => fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-test-msix-')),
+    ...overrides,
   })
   return { ...f, add }
 }
@@ -456,5 +463,202 @@ describe('workbench Codex Desktop install only', () => {
     expect(f.add).not.toHaveBeenCalled()
     expect(f.downloadFetch).not.toHaveBeenCalled()
     expect(f.executeCommand).not.toHaveBeenCalled()
+  })
+
+  it('stops a queued request on account change without consuming a new authorization', async () => {
+    const f = fixture()
+    const release = blockSetup(f.queue)
+    const owner = new AbortController()
+    const install = f.install(owner.signal)
+    const changed = new Error('登录状态已变化')
+    owner.abort(changed)
+    const pending = f.queue.snapshot().pendingKeys
+    await release()
+    await expect(install).rejects.toBe(changed)
+    expect(pending).toEqual([])
+    expect(f.check).not.toHaveBeenCalled()
+    expect(f.installMacosDesktopApp).not.toHaveBeenCalled()
+  })
+
+  it('does not start another manifest probe if the gate closes when the bucket fails', async () => {
+    const fallback = vi.fn()
+    const f = offlinePackageFixture({ bucketDownloads: { onFallback: fallback } })
+    vi.mocked(bucket.readDesktopBucketPackage).mockRejectedValueOnce(new Error('offline'))
+    fallback.mockImplementation(() => f.check.mockRejectedValueOnce(new Error('安装已停用')))
+    await expect(f.install()).rejects.toThrow('安装已停用')
+    expect(bucket.readDesktopBucketPackage).toHaveBeenCalledOnce()
+    expect(f.downloadFetch).not.toHaveBeenCalled()
+    expect(f.executeCommand).not.toHaveBeenCalled()
+    expect(f.add).not.toHaveBeenCalled()
+  })
+
+  it.each(['missing', 'failed'] as const)('rechecks before switching from a %s store to the official package', async (store) => {
+    const route = vi.fn()
+    const f = fixture({
+      platform: 'win32', inspectStoreAvailability: async () => store !== 'missing',
+      withDownloadRoute: async (operation) => { route(); return operation() },
+    })
+    f.check.mockImplementation(async () => {
+      if (store === 'missing' ? f.downloadFetch.mock.calls.length : f.executeCommand.mock.calls.length) throw new Error('安装已停用')
+    })
+    await expect(f.install()).rejects.toThrow('安装已停用')
+    expect(f.executeCommand).toHaveBeenCalledTimes(store === 'missing' ? 0 : 1)
+    expect(f.downloadFetch).toHaveBeenCalledOnce()
+    expect(f.unexpected).not.toHaveBeenCalled()
+    expect(route).not.toHaveBeenCalled()
+  })
+
+  it.each(['directory', 'route', 'manifest'] as const)('rechecks the official download after preparing the %s', async (stage) => {
+    const route = vi.fn()
+    let revoked = false
+    const f = fixture({
+      platform: 'win32', inspectStoreAvailability: async () => false,
+      createInstallTemporaryDirectory: async () => {
+        if (stage === 'directory') revoked = true
+        return fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-test-msix-'))
+      },
+      withDownloadRoute: async (operation) => {
+        route()
+        if (stage === 'route') revoked = true
+        return operation()
+      },
+    })
+    f.check.mockImplementation(async () => { if (revoked) throw new Error('安装已停用') })
+    f.downloadFetch.mockRejectedValueOnce(new Error('offline')).mockImplementationOnce(async () => {
+      if (stage === 'manifest') revoked = true
+      return officialManifest()
+    })
+    await expect(f.install()).rejects.toThrow('安装已停用')
+    expect(route).toHaveBeenCalledTimes(stage === 'directory' ? 0 : 1)
+    expect(f.downloadFetch).toHaveBeenCalledTimes(stage === 'manifest' ? 2 : 1)
+    expect(f.executeCommand).not.toHaveBeenCalled()
+  })
+
+  it.each(['closed', 'revoked'] as const)('does not reenter a stale bucket after the official route when %s', async (reason) => {
+    let readsBeforeExpiry = 0
+    const f = offlinePackageFixture({
+      inspectStoreAvailability: async () => false,
+      withDownloadRoute: async () => {
+        readsBeforeExpiry = vi.mocked(bucket.readDesktopBucketPackage).mock.calls.length
+        if (reason === 'closed') f.target.isDestroyed = () => true
+        else f.check.mockRejectedValueOnce(new Error('登录状态已变化'))
+        throw new Error('offline')
+      },
+    })
+    vi.mocked(bucket.readDesktopBucketPackage).mockRejectedValue(new bucket.DesktopBucketIndexStaleError(undefined))
+    await expect(f.install()).rejects.toThrow('登录状态已变化')
+    expect(readsBeforeExpiry).toBeGreaterThan(0)
+    expect(bucket.readDesktopBucketPackage).toHaveBeenCalledTimes(readsBeforeExpiry)
+    expect(f.add).not.toHaveBeenCalled()
+  })
+
+  it('aborts a pending official manifest on request expiry without trying the store', async () => {
+    const owner = new AbortController()
+    const changed = new Error('登录状态已变化')
+    const f = fixture({ platform: 'win32' })
+    f.downloadFetch.mockImplementationOnce(async () => {
+      owner.abort(changed)
+      throw new Error('offline')
+    })
+    await expect(f.install(owner.signal)).rejects.toBe(changed)
+    expect(f.downloadFetch.mock.calls[0][1]?.signal?.aborted).toBe(true)
+    expect(f.executeCommand).not.toHaveBeenCalled()
+    expect(f.unexpected).not.toHaveBeenCalled()
+  })
+
+  it('aborts an active MSIX body on account change without resuming or installing it', async () => {
+    const owner = new AbortController()
+    const changed = new Error('登录状态已变化')
+    const f = fixture({
+      platform: 'win32', inspectStoreAvailability: async () => false,
+      createInstallTemporaryDirectory: async () => fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-test-msix-')),
+    })
+    f.downloadFetch.mockResolvedValueOnce(officialManifest()).mockResolvedValueOnce(new Response(Buffer.alloc(256 * 1024), {
+      headers: { 'Content-Type': 'application/vnd.ms-appx', 'Content-Length': String(10 * 1024 * 1024) },
+    }))
+    f.target.send.mockImplementation((_channel, event) => {
+      if (event.phase === 'downloading' && event.percent > 0) owner.abort(changed)
+    })
+    await expect(f.install(owner.signal)).rejects.toBe(changed)
+    expect(f.downloadFetch).toHaveBeenCalledTimes(2)
+    expect(f.downloadFetch.mock.calls[1][1]?.signal?.aborted).toBe(true)
+    expect(f.phases()).not.toContain('installing')
+    expect(f.executeCommand).not.toHaveBeenCalled()
+  })
+
+  it('passes request lifetime and download authorization to Mac installation', async () => {
+    const f = fixture()
+    const owner = new AbortController()
+    const changed = new Error('登录状态已变化')
+    f.installMacosDesktopApp.mockImplementationOnce(async (options) => {
+      owner.abort(changed)
+      await options.beforeDownload?.()
+      return { version: '26.915.1', path: '/Applications/ChatGPT.app' }
+    })
+    await expect(f.install(owner.signal)).rejects.toBe(changed)
+    const options = f.installMacosDesktopApp.mock.calls[0][0]
+    expect(options.signal?.aborted).toBe(true)
+    expect(options.beforeDownload).toBeTypeOf('function')
+    expect(f.phases()).not.toContain('completed')
+  })
+
+  it('checks Mac download authorization without scanning its own unpacked staging bundle on every request', async () => {
+    const f = fixture()
+    let checks = 0
+    f.installMacosDesktopApp.mockImplementationOnce(async (options) => {
+      const initial = f.check.mock.calls.length
+      await options.beforeDownload?.()
+      await options.beforeDownload?.()
+      checks = f.check.mock.calls.length - initial
+      return { version: '26.915.1', path: '/Applications/ChatGPT.app' }
+    })
+    await expect(f.install()).resolves.toBeUndefined()
+    expect(checks).toBeGreaterThanOrEqual(2)
+    expect(f.detectMacosCodexApp).toHaveBeenCalledOnce()
+    expect(f.probeDesktopRunning).toHaveBeenCalledOnce()
+  })
+
+  it('checks every bucket request and does not retry after a denied request', async () => {
+    const fallback = vi.fn()
+    const f = offlinePackageFixture({ bucketDownloads: { onFallback: fallback } })
+    const denied = new Error('安装已停用')
+    vi.mocked(bucket.downloadDesktopBucketPackage).mockImplementationOnce(async (_release, _destination, options) => {
+      const url = 'https://example.invalid/mock.msix'
+      await options.fetch(url, { signal: options.signal })
+      f.check.mockRejectedValueOnce(denied)
+      await options.fetch(url, { signal: options.signal, headers: { Range: 'bytes=1-' } })
+      throw new Error('unexpected retry')
+    })
+    f.downloadFetch.mockResolvedValueOnce(new Response(null, { status: 200 }))
+    await expect(f.install()).rejects.toBe(denied)
+    expect(f.downloadFetch).toHaveBeenCalledOnce()
+    expect(fallback).not.toHaveBeenCalled()
+    expect(f.executeCommand).not.toHaveBeenCalled()
+    expect(f.add).not.toHaveBeenCalled()
+  })
+
+  it('does not switch sources when the app starts running after the store exits', async () => {
+    const f = fixture({ platform: 'win32' })
+    f.probeDesktopRunning.mockImplementation(async () => f.executeCommand.mock.calls.length > 0)
+    await expect(f.install()).rejects.toThrow('正在运行')
+    expect(f.executeCommand).toHaveBeenCalledOnce()
+    expect(f.downloadFetch).toHaveBeenCalledOnce()
+    expect(f.unexpected).not.toHaveBeenCalled()
+  })
+
+  it.each(['store', 'appx'] as const)('retains the last authorization check after preparing the %s installer', async (route) => {
+    const offline = route === 'appx' ? offlinePackageFixture() : undefined
+    const resolveStoreInstaller = vi.fn(async () => ({ executable: 'C:\\WindowsApps\\AppInstaller\\winget.exe', reason: null }))
+    const f = offline ?? fixture({ platform: 'win32', resolveStoreInstaller })
+    const denied = new Error('安装已停用')
+    f.probeDesktopRunning.mockImplementation(async () => {
+      const ready = offline ? vi.mocked(bucket.downloadDesktopBucketPackage).mock.calls.length : resolveStoreInstaller.mock.calls.length
+      if (ready) f.check.mockRejectedValueOnce(denied)
+      return false
+    })
+    await expect(f.install()).rejects.toBe(denied)
+    if (offline) expect(offline.add).not.toHaveBeenCalled()
+    expect(f.executeCommand).not.toHaveBeenCalled()
+    expect(f.phases()).not.toContain('installing')
   })
 })

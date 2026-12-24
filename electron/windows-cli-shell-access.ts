@@ -23,8 +23,8 @@ const execFileAsync = promisify(execFile)
 const maximumPowerShellShimBytes = 64 * 1024
 
 // Windows PowerShell starts cold in well over ten seconds on a slow disk with
-// Defender scanning; both PATH steps run after the install or uninstall already
-// reported its result, so a generous budget costs the user nothing.
+// Defender scanning. Classic installs run the check in the background; a
+// workbench install waits for the check within its authorization lifetime.
 const userPathTimeoutMs = 60_000
 
 export type PowerShellShimRemoval = 'removed' | 'absent' | 'kept'
@@ -38,6 +38,8 @@ export interface RemoveNpmPowerShellShimOptions {
   command: string
   /** The package the shim must point into; any other `.ps1` is left alone. */
   packageName: string
+  /** Revalidate the workbench lease after reading the shim, just before unlinking. */
+  assertCurrent?: () => void
 }
 
 /**
@@ -103,6 +105,7 @@ export async function removeNpmPowerShellShim(
   }
   // force: the startup sweep and an install finishing at the same moment may
   // both get here; the loser simply finds the file already gone.
+  options.assertCurrent?.()
   await fs.promises.rm(scriptPath, { force: true })
   return 'removed'
 }
@@ -517,8 +520,8 @@ export interface TerminalCommandsSyncResult {
 }
 
 export interface CliTerminalAccess {
-  /** Never throws; failures only reach the log. */
-  prepare(target: CliTerminalAccessTarget, reason: 'install' | 'startup'): Promise<void>
+  /** A workbench guard makes the caller wait for all changes. Only revocation rejects; file errors are logged. */
+  prepare(target: CliTerminalAccessTarget, reason: 'install' | 'startup', assertCurrent?: () => void): Promise<void>
   /** The first call sweeps every detected install; later calls do nothing. */
   sweepOnce(targets: readonly CliTerminalAccessTarget[]): Promise<void>
   /** After a CLI was uninstalled. Only Linux has anything to undo; never throws. */
@@ -556,32 +559,38 @@ export function createCliTerminalAccess(options: CliTerminalAccessOptions): CliT
     try { return options.isManaged(installation) } catch { return false }
   }
 
-  // Not awaited by the caller, like the macOS check: a slow home folder must not
-  // hold back the "installed" message.
-  function syncTerminalCommands(provider: ProviderId, reason: 'install' | 'startup' | 'uninstall'): void {
+  function syncTerminalCommands(provider: ProviderId, reason: 'install' | 'startup' | 'uninstall', assertCurrent?: () => void) {
     const sync = options.syncTerminalCommands
     if (!sync) return
-    terminalCommandsQueue = terminalCommandsQueue.then(() => sync(reason)).then((result) => {
-      options.log?.('info', result.outcome === 'removed' ? 'cli.shell-profile.removed' : 'cli.shell-profile.checked',
-        result.outcome === 'added'
-          ? '已让新开的终端可以直接敲工具名'
-          : result.outcome === 'removed'
-            ? '星芒装的工具都卸掉了，终端启动设置里加的那几行已去掉'
-            : '终端启动设置无需改动', { provider, reason, outcome: result.outcome })
-      if (result.skipped.length) {
-        options.log?.('warn', 'cli.shell-profile.skipped', '有的终端启动设置没能改，从星芒首页「打开」不受影响', {
+    const task = terminalCommandsQueue.then(async () => {
+      // A startup sweep or uninstall may have held this queue since the last check.
+      assertCurrent?.()
+      try {
+        const result = await sync(reason)
+        options.log?.('info', result.outcome === 'removed' ? 'cli.shell-profile.removed' : 'cli.shell-profile.checked',
+          result.outcome === 'added'
+            ? '已让新开的终端可以直接敲工具名'
+            : result.outcome === 'removed'
+              ? '星芒装的工具都卸掉了，终端启动设置里加的那几行已去掉'
+              : '终端启动设置无需改动', { provider, reason, outcome: result.outcome })
+        if (result.skipped.length) {
+          options.log?.('warn', 'cli.shell-profile.skipped', '有的终端启动设置没能改，从星芒首页「打开」不受影响', {
+            provider,
+            reason,
+            skipped: [...result.skipped],
+          })
+        }
+      } catch (error) {
+        options.log?.('warn', 'cli.shell-profile.failed', '没能让终端直接敲工具名，从星芒首页「打开」不受影响', {
           provider,
           reason,
-          skipped: [...result.skipped],
+          error: describe(error),
         })
       }
-    }, (error: unknown) => {
-      options.log?.('warn', 'cli.shell-profile.failed', '没能让终端直接敲工具名，从星芒首页「打开」不受影响', {
-        provider,
-        reason,
-        error: describe(error),
-      })
     })
+    // A revoked request rejects its own caller, never the next sync in this queue.
+    terminalCommandsQueue = task.catch(() => undefined)
+    if (assertCurrent) return task
   }
 
   // The profile block names fixed directories rather than this install's, so
@@ -607,14 +616,14 @@ export function createCliTerminalAccess(options: CliTerminalAccessOptions): CliT
     })
   }
 
-  async function prepare(target: CliTerminalAccessTarget, reason: 'install' | 'startup'): Promise<void> {
+  async function prepare(target: CliTerminalAccessTarget, reason: 'install' | 'startup', assertCurrent?: () => void): Promise<void> {
     const { provider, installation } = target
+    assertCurrent?.()
     if (linux) {
       // Same rule as macOS at startup (Grok as in sweepOnce); after an install the
       // sync itself looks at what the app installed, whichever CLI triggered it.
       if (reason === 'startup' && provider !== 'grok' && !isManagedSafely(installation)) return
-      syncTerminalCommands(provider, reason)
-      return
+      return syncTerminalCommands(provider, reason, assertCurrent)
     }
     if (options.platform === 'darwin') {
       // At startup only an install the app itself made counts: someone who
@@ -625,6 +634,7 @@ export function createCliTerminalAccess(options: CliTerminalAccessOptions): CliT
         if (!managed) return
       }
       checkShellProfile(provider, reason)
+      if (assertCurrent) await shellProfileCheck
       return
     }
     let managed = false
@@ -647,23 +657,26 @@ export function createCliTerminalAccess(options: CliTerminalAccessOptions): CliT
         binDirectory,
         command: definition.command,
         packageName: definition.packageName,
+        assertCurrent,
       })
       if (removal === 'removed') {
         options.log?.('info', 'cli.powershell-shim.removed', `${definition.name} 的 PowerShell 启动文件已移除，改用 .cmd`, { provider, reason })
       }
     } catch (error) {
+      assertCurrent?.()
       options.log?.('warn', 'cli.powershell-shim.failed', `${definition.name} 的 PowerShell 启动文件没有清理成功`, {
         provider,
         reason,
         error: describe(error),
       })
     }
+    assertCurrent?.()
     const ensureUserPath = options.ensureUserPath
     if (!plan.ensureUserPath || !ensureUserPath) return
     const key = path.win32.resolve(binDirectory).toLowerCase()
-    if (userPathChecks.has(key)) return
-    // Not awaited: a cold PowerShell start takes tens of seconds on a slow
-    // machine, and the "installed" message should not wait for it.
+    const pending = userPathChecks.get(key)
+    if (pending) return assertCurrent ? pending : undefined
+    // Classic installs still report success without waiting for a cold PowerShell start.
     userPathChecks.set(key, ensureUserPath(binDirectory).then((outcome) => {
       options.log?.('info', 'cli.user-path.checked', outcome === 'added'
         ? '工具目录已加入当前用户的 PATH，新开的终端即可直接使用'
@@ -676,6 +689,7 @@ export function createCliTerminalAccess(options: CliTerminalAccessOptions): CliT
         error: describe(error),
       })
     }))
+    if (assertCurrent) await userPathChecks.get(key)
   }
 
   async function sweepOnce(targets: readonly CliTerminalAccessTarget[]): Promise<void> {

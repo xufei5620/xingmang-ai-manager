@@ -68,6 +68,7 @@ import {
   hasWindowsAntigravityEnvironment,
   readWindowsAntigravityEnvironment,
 } from './antigravity-windows-environment'
+import { raceAbort } from './bounded-response'
 import { CommandRunnerError, commandEnvironment, runCommand, trustedCommandEnvironment, windowsSystemExecutable, type CommandResult, type CommandSpec } from './command-runner'
 import { darwinDeepVerificationTimeoutMs, darwinDeveloperIdVerificationArgv } from './macos-code-signing'
 import { installMacosDesktopApp } from './macos-desktop-app-installer'
@@ -800,11 +801,13 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
     }
   }
 
-  async function inspectForWorkbench(): Promise<{ cli: WorkbenchToolState, desktop: WorkbenchToolState }> {
-    const [cli, desktop] = await Promise.all([inspectWorkbenchTarget('cli'), inspectWorkbenchTarget('desktop')])
+  async function inspectForWorkbench(options?: { cliOnPath: boolean }): Promise<{ cli: WorkbenchToolState, desktop: WorkbenchToolState }> {
+    const [localCli, desktop] = await Promise.all([inspectWorkbenchTarget('cli'), inspectWorkbenchTarget('desktop')])
+    // 客户的 agy 可以装在默认目录以外。PATH 命中不越过平台和提权会话的读取限制。
+    const cli = localCli === 'not-detected' && options?.cliOnPath === true ? 'installed' : localCli
     const configuration = cli === 'installed' || desktop === 'installed' ? await workbenchConfiguration() : 'unknown'
     const state = (installation: WorkbenchToolInstallation): WorkbenchToolState => ({
-      installation, configuration, officialCredentials: 'unknown',
+      installation, configuration: installation === 'installed' ? configuration : 'unknown', officialCredentials: 'unknown',
     })
     return { cli: state(cli), desktop: state(desktop) }
   }
@@ -930,7 +933,7 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
     return { environment, outcome }
   }
 
-  async function installCliNow(onProgress?: (progress: AntigravityProgress) => void, checks?: AntigravityNewInstallChecks): Promise<void> {
+  async function installCliNow(onProgress?: (progress: AntigravityProgress) => void, checks?: AntigravityNewInstallChecks, signal = shutdown.signal): Promise<void> {
     const installed = await (deps.installCli ?? installAntigravityCli)({
       executionMode: deps.executionMode,
       platform,
@@ -938,7 +941,7 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
       env,
       homeDirectory: userHome,
       fetchImpl: deps.fetch,
-      signal: shutdown.signal,
+      signal,
       onProgress: (progress) => onProgress?.({ target: 'cli', phase: 'downloading', percent: progress.percent }),
       bucket: { onFallback: (reason) => log('warn', 'antigravity.cli.bucket-fallback', 'Antigravity 命令行存储桶这一路没走通，改去谷歌下载', { reason }) },
       onUserPathFailed: (error) => log('warn', 'antigravity.cli.user-path-failed', 'Antigravity 命令行已装好，没能加进用户 PATH，客户自己开的终端可能找不到 agy', { error }),
@@ -952,7 +955,7 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
     })
   }
 
-  async function installDesktopNow(onProgress?: (progress: AntigravityProgress) => void, checks?: AntigravityNewInstallChecks): Promise<void> {
+  async function installDesktopNow(onProgress?: (progress: AntigravityProgress) => void, checks?: AntigravityNewInstallChecks, signal = shutdown.signal): Promise<void> {
     // 两个平台都先从存储桶下；为什么没走通只进运行日志（detail 开头是桶里那个包的名字）。
     const bucket = { onFallback: (detail: string) => log('warn', 'antigravity.desktop.bucket-fallback', 'Antigravity 桌面端存储桶这一路没走通，改去谷歌下载', { detail }) }
     if (platform === 'win32') {
@@ -963,7 +966,7 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
         env,
         homeDirectory: userHome,
         fetchImpl: deps.fetch,
-        signal: shutdown.signal,
+        signal,
         onProgress: (progress) => onProgress?.({ target: 'desktop', phase: progress.phase, percent: progress.percent }),
         ...checks,
         bucket,
@@ -974,14 +977,19 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
     }
     const installed = await (deps.installDesktopMac ?? installMacosDesktopApp)({
       tool: 'antigravityDesktop',
-      ...(checks ? { beforeNewInstall: checks.beforeNewInstall, assertNewInstallCurrent: checks.assertNewInstallCurrent } : {}),
+      ...(checks ? {
+        beforeDownload: checks.beforeDownload,
+        beforeNewInstall: checks.beforeNewInstall,
+        assertNewInstallCurrent: checks.assertNewInstallCurrent,
+      } : {}),
       architecture,
       userHome,
       environment: env,
       fetch: deps.fetch,
-      signal: shutdown.signal,
+      signal,
       runProcess: (plan) => execute({ executable: plan.executable, argv: [...plan.argv] }, {
         env: commandEnvironment(env), trustedOnly: false, timeoutMs: plan.timeoutMs, maxOutputBytes: 8 * 1024 * 1024,
+        ...(checks ? { signal } : {}),
       }),
       onProgress: (event) => onProgress?.({
         target: 'desktop',
@@ -1002,6 +1010,8 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
       kind: 'workbench'
       assertInstallAllowed: WorkbenchInstallGate
       assertCurrent?: () => void
+      requestSignal?: AbortSignal
+      assertDownloadAllowed: WorkbenchInstallGate
       task: Promise<WorkbenchToolState>
     }>()
   const otherInstallMessage = 'Antigravity 正在安装，请稍后重新检测'
@@ -1011,9 +1021,10 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
     task: () => Promise<T>,
     register: (result: Promise<T>) => void,
     onProgress?: (progress: AntigravityProgress) => void,
+    signal = shutdown.signal,
   ): Promise<T> {
     const enqueue = () => deps.enqueue(antigravityInstallQueueKey(target), task, {
-      signal: shutdown.signal,
+      signal,
       waitNotice: {
         waiting: () => onProgress?.({ target, phase: 'queued', percent: null }),
         started: () => onProgress?.({ target, phase: 'preparing', percent: null }),
@@ -1059,54 +1070,75 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
     if (running) throw new Error('Antigravity 正在运行，请先退出后再安装')
   }
 
-  /** 工作台的安装授权只覆盖程序文件和 Windows 命令入口。检测也不能触发经典版的旧设置迁移。 */
+  /** 工作台的安装授权只覆盖程序文件和终端命令入口。检测也不能触发经典版的旧设置迁移。 */
   function installForWorkbench(
     target: AntigravityTarget,
     assertInstallAllowed: WorkbenchInstallGate,
     onProgress?: (progress: AntigravityProgress) => void,
     assertCurrent?: () => void,
+    requestSignal?: AbortSignal,
+    assertDownloadAllowed: WorkbenchInstallGate = assertInstallAllowed,
   ): Promise<WorkbenchToolState> {
     try {
       if (target !== 'cli' && target !== 'desktop') throw new Error('未知的 Antigravity 安装项')
-      if (typeof assertInstallAllowed !== 'function') throw new Error('无法确认安装资格，请重试')
+      if (typeof assertInstallAllowed !== 'function' || typeof assertDownloadAllowed !== 'function') throw new Error('无法确认安装资格，请重试')
       assertSupported()
       assertSameUser()
-      shutdown.signal.throwIfAborted()
+      const signal = requestSignal ? AbortSignal.any([shutdown.signal, requestSignal]) : shutdown.signal
+      signal.throwIfAborted()
       const active = activeInstalls.get(target)
-      if (active?.kind === 'workbench' && active.assertInstallAllowed === assertInstallAllowed && active.assertCurrent === assertCurrent) return active.task
+      if (active?.kind === 'workbench' && active.assertInstallAllowed === assertInstallAllowed && active.assertDownloadAllowed === assertDownloadAllowed
+        && active.assertCurrent === assertCurrent && active.requestSignal === requestSignal) return active.task
       if (active) throw new Error(otherInstallMessage)
 
+      async function checkEligibility(check: WorkbenchInstallGate): Promise<void> {
+        signal.throwIfAborted()
+        await raceAbort(Promise.resolve(check()), signal)
+        signal.throwIfAborted()
+      }
       async function needsInstall(): Promise<boolean> {
-        shutdown.signal.throwIfAborted()
-        await assertInstallAllowed()
-        shutdown.signal.throwIfAborted()
+        await checkEligibility(assertInstallAllowed)
         const status = await inspectWorkbenchTarget(target)
+        signal.throwIfAborted()
         if (status === 'not-detected') await assertStoppedForNewInstall(target)
         else if (status !== 'installed') throw new Error('未能检测 Antigravity 的安装状态，请重新检测')
         // 探测进程、验证签名都可能耗时数秒。期间切换账号或远端停用，不能沿用上一次许可。
-        shutdown.signal.throwIfAborted()
-        await assertInstallAllowed()
-        shutdown.signal.throwIfAborted()
+        await checkEligibility(assertInstallAllowed)
         return status === 'not-detected'
       }
       async function beforeNewInstall(): Promise<void> {
         if (!await needsInstall()) throw new Error('Antigravity 已安装，请重新检测')
       }
       return queueInstall(target, async () => {
-        if (await needsInstall()) {
+        const installing = await needsInstall()
+        if (installing) {
           const checks: AntigravityNewInstallChecks = {
+            beforeDownload: () => checkEligibility(assertDownloadAllowed),
             beforeNewInstall,
             assertStoppedForNewInstall: () => assertStoppedForNewInstall(target),
             assertNewInstallCurrent: assertCurrent,
           }
-          if (target === 'cli') await installCliNow(onProgress, checks)
-          else await installDesktopNow(onProgress, checks)
+          if (target === 'cli') await installCliNow(onProgress, checks, signal)
+          else await installDesktopNow(onProgress, checks, signal)
         }
-        shutdown.signal.throwIfAborted()
+        signal.throwIfAborted()
         const status = (await inspectForWorkbench())[target]
         if (status.installation !== 'installed') throw new Error('未能确认 Antigravity 已安装，请重新检测')
+        if (installing && target === 'cli' && platform === 'darwin') {
+          // 安装前的命令检测会拒绝刚装好的 agy。使用独立的资格检查，旧调用方沿用同步守卫。
+          signal.throwIfAborted()
+          assertCurrent?.()
+          if (!assertCurrent || assertDownloadAllowed !== assertInstallAllowed) await checkEligibility(assertDownloadAllowed)
+          signal.throwIfAborted()
+          assertCurrent?.()
+          await ensureCliOnPath()
+          signal.throwIfAborted()
+          assertCurrent?.()
+        }
         return status
-      }, (task) => activeInstalls.set(target, { kind: 'workbench', assertInstallAllowed, assertCurrent, task }), onProgress)
+      }, (task) => activeInstalls.set(target, {
+        kind: 'workbench', assertInstallAllowed, assertDownloadAllowed, assertCurrent, requestSignal, task,
+      }), onProgress, signal)
     } catch (error) {
       return Promise.reject(error)
     }

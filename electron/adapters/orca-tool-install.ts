@@ -13,7 +13,7 @@ export interface OrcaToolInstallHost {
   /** 每次都向本机重新探测，不采用页面上次渲染时的状态。 */
   inspect(): Promise<Pick<LocalOrcaTools, 'cli' | 'desktops'>>
   inspectTerminalForInstall(id: ActiveProviderId | 'antigravity'): Promise<WorkbenchToolInstallation>
-  remoteFeatures: Pick<RemoteFeatureGate, 'assertOn' | 'isOff'>
+  remoteFeatures: Pick<RemoteFeatureGate, 'assertOn' | 'isOff'> & Partial<Pick<RemoteFeatureGate, 'subscribe'>>
   installAccountCheck: Pick<InstallAccountCheck, 'assertCanInstall'>
   service: Pick<SystemService, 'workbenchInstall'> & {
     antigravity?: Pick<AntigravityService, 'installForWorkbench'>
@@ -104,22 +104,48 @@ export function createOrcaToolInstaller(host: OrcaToolInstallHost) {
 
       await assertAllowed()
       check()
-      if (part === 'antigravityCli' || part === 'antigravityDesktop') {
-        if (!host.service.antigravity) throw new Error('Antigravity 安装服务暂不可用。')
-        await host.service.antigravity.installForWorkbench(
-          part === 'antigravityCli' ? 'cli' : 'desktop',
-          part === 'antigravityCli' ? async () => {
-            await assertAllowed()
-            if (await terminalInstalled()) throw new Error('已检测到 Antigravity 命令行，请重新检测。')
-          } : assertAllowed,
-          progress => output.send('antigravity:install-progress', progress),
-          assertCurrent,
-        )
-      } else {
+      if (part !== 'antigravityCli' && part !== 'antigravityDesktop' && part !== 'codexDesktop' && part !== 'claudeDesktop') {
         const install = host.service.workbenchInstall
         if (!install) throw new Error('安装服务暂不可用，请稍后重试。')
-        if (part === 'codexDesktop' || part === 'claudeDesktop') await install[part](output, assertAllowed)
-        else await install.cli(part, output, assertAllowed, terminalInstalled)
+        await install.cli(part, output, assertAllowed, terminalInstalled)
+        assertCurrent()
+        continue
+      }
+
+      // 远程开关有通知。窗口和租约只有同步查询接口，传输停在等响应时也要能撤销。
+      // 这里只查内存中的失效条件，不轮询账号接口或本机进程。
+      const transfer = new AbortController()
+      const recheck = () => {
+        if (transfer.signal.aborted) return
+        try { assertCurrent() } catch (error) { transfer.abort(error) }
+      }
+      const unsubscribe = host.remoteFeatures.subscribe?.(recheck)
+      const watch = setInterval(recheck, 200)
+      watch.unref()
+      try {
+        assertCurrent()
+        if (part === 'antigravityCli' || part === 'antigravityDesktop') {
+          if (!host.service.antigravity) throw new Error('Antigravity 安装服务暂不可用。')
+          await host.service.antigravity.installForWorkbench(
+            part === 'antigravityCli' ? 'cli' : 'desktop',
+            part === 'antigravityCli' ? async () => {
+              await assertAllowed()
+              if (await terminalInstalled()) throw new Error('已检测到 Antigravity 命令行，请重新检测。')
+            } : assertAllowed,
+            progress => output.send('antigravity:install-progress', progress),
+            assertCurrent,
+            transfer.signal,
+            assertAllowed,
+          )
+        } else {
+          const install = host.service.workbenchInstall
+          if (!install) throw new Error('安装服务暂不可用，请稍后重试。')
+          await install[part](output, assertAllowed, transfer.signal)
+        }
+        transfer.signal.throwIfAborted()
+      } finally {
+        clearInterval(watch)
+        unsubscribe?.()
       }
       assertCurrent()
     }

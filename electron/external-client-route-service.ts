@@ -509,9 +509,14 @@ export function createExternalClientRouteService(context: ServiceContext, depend
     }
   }
   // 工作台只装应用。经典入口还会放 Claude Code 和工作区、读取配置并更新首页快照，不能借用。
-  async function installWorkbenchClaudeDesktop(target: RendererMessageTarget, assertInstallAllowed: () => void | Promise<void>): Promise<void> {
+  async function installWorkbenchClaudeDesktop(
+    target: RendererMessageTarget,
+    assertInstallAllowed: () => void | Promise<void>,
+    signal?: AbortSignal,
+  ): Promise<void> {
     const status = await externalClientRuntime.install('claudeDesktop', installProgressFor(target), {
       assertInstallAllowed,
+      signal,
       assertInstallCurrent() {
         if (target.isDestroyed()) throw new Error('安装条件已变化，请重新检测工具。')
       },

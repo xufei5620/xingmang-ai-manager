@@ -7,7 +7,7 @@ function state(installation: WorkbenchToolState['installation']): WorkbenchToolS
   return { installation, configuration: 'official', officialCredentials: 'present' }
 }
 
-function fixture() {
+function fixture(subscribe?: OrcaToolInstallHost['remoteFeatures']['subscribe']) {
   let lease: OrcaAdapterLease | null = { siteId: 'xm', userId: 42, sessionRevision: 1 }
   const calls: string[] = []
   const cli = { claude: state('not-detected'), codex: state('not-detected'), grok: state('not-detected'),
@@ -53,7 +53,7 @@ function fixture() {
     currentLease: () => lease,
     inspect,
     inspectTerminalForInstall: terminal,
-    remoteFeatures: { assertOn, isOff },
+    remoteFeatures: { assertOn, isOff, subscribe },
     installAccountCheck: { assertCanInstall },
     service: services,
   })
@@ -62,6 +62,53 @@ function fixture() {
 }
 
 describe('workbench install without external configuration consent', () => {
+  it.each(['codex', 'claude', 'antigravity'] as const)('stops the %s transfer on session change or window close and releases observers', async id => {
+    vi.useFakeTimers()
+    const unsubscribe = vi.fn()
+    const f = fixture(() => unsubscribe)
+    async function transfer(signal?: AbortSignal): Promise<never> {
+      if (!signal) throw new Error('missing request signal')
+      return new Promise((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+      })
+    }
+    try {
+      f.services.workbenchInstall!.codexDesktop = (_target, _check, signal) => transfer(signal)
+      f.services.workbenchInstall!.claudeDesktop = (_target, _check, signal) => transfer(signal)
+      f.services.antigravity!.installForWorkbench = (_part, _check, _progress, _current, signal) => transfer(signal)
+      const done = expect(f.install(id, 'desktop', f.target)).rejects.toThrow('登录状态已变化')
+      await vi.advanceTimersByTimeAsync(0)
+      if (id === 'claude') f.target.isDestroyed.mockReturnValue(true)
+      else f.session({ siteId: 'xm', userId: 42, sessionRevision: 2 })
+      await vi.advanceTimersByTimeAsync(500)
+      await done
+      expect(unsubscribe).toHaveBeenCalledOnce()
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('cancels the active agy CLI immediately when its feature turns off and unsubscribes', async () => {
+    let notify = () => {}
+    const unsub = vi.fn()
+    const f = fixture(listener => {
+      notify = () => listener(['install:antigravityCli'])
+      return unsub
+    })
+    f.services.antigravity!.installForWorkbench = async (_part, _check, _progress, _current, signal, download) => {
+      expect(download).toBeTypeOf('function')
+      await download!()
+      expect(f.terminal).not.toHaveBeenCalled()
+      f.isOff.mockReturnValue(true)
+      notify()
+      expect(signal?.aborted).toBe(true)
+      throw signal!.reason
+    }
+    await expect(f.install('antigravity', 'cli', f.target)).rejects.toThrow(/Antigravity/)
+    expect(unsub).toHaveBeenCalledOnce()
+  })
+
   it.each([
     ['claude', ['claude', 'claudeDesktop']], ['codex', ['codex', 'codexDesktop']],
     ['antigravity', ['antigravityCli', 'antigravityDesktop']], ['grok', ['grok']],

@@ -52,9 +52,9 @@ export function createOrcaLocalTools<Id extends string>(host: LocalOrcaInventory
       if (!current) throw new Error('登录状态已变化，请重新检测工具。')
       return localDesktopInspection({ ...options.desktop, providerBaseUrls: current.site.providerBaseUrls })(evidence)
     },
-    async inspectAntigravity() {
+    async inspectAntigravity(options) {
       if (!service.antigravity) throw new Error('Antigravity 检测暂不可用。')
-      return service.antigravity.inspectForWorkbench()
+      return service.antigravity.inspectForWorkbench(options)
     },
     inspectHarness: () => options.inspectHarness(),
   })

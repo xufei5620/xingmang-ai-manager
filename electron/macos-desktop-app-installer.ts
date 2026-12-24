@@ -41,6 +41,7 @@ import { managedProductRoot } from './managed-cli-paths'
 import { fetchWithRedirectAllowlist } from './redirect-allowlist-fetch'
 import { removeTree } from './remove-tree'
 import { ensureTrustedDirectory } from './trusted-temp'
+import { createWorkbenchDownloadGuard, guardedWorkbenchFetch } from './workbench-download'
 
 /**
  * Mac 上一键装桌面端（yoyo 2026-10-02「macos不是可以下载离线包吗」）。以前 Mac 上这几行
@@ -172,6 +173,8 @@ export interface InstallMacosDesktopAppOptions {
    * 调用方别再把整个安装包进线路：那样存储桶那一路也会走加速。
    */
   withVendorDownloadRoute?<T>(operation: () => Promise<T>): Promise<T>
+  /** 工作台换源、启动下载线路和发每次请求前只复核下载资格，放入应用前另做本机检测。 */
+  beforeDownload?(): Promise<void>
   /** 工作台只新装。每次放入最终位置前复核，跨卷复制后会再调，拒绝原因原样交回。 */
   beforeNewInstall?(stagedBundlePath?: string): Promise<void>
   /** 查询目标路径也会让出事件循环，改名紧前再同步确认一次当前会话。 */
@@ -1187,8 +1190,17 @@ async function unpackFromBucket(
   }
 }
 
-export async function installMacosDesktopApp(options: InstallMacosDesktopAppOptions): Promise<MacosDesktopAppInstallResult> {
-  const freshInstallOnly = Boolean(options.beforeNewInstall || options.assertNewInstallCurrent)
+export async function installMacosDesktopApp(input: InstallMacosDesktopAppOptions): Promise<MacosDesktopAppInstallResult> {
+  // 下载器把普通异常当成断线、换源或测速失败。资格被拒时中止整次下载，连正在并行测速的那一路也要停。
+  const download = input.beforeDownload
+    ? createWorkbenchDownloadGuard(input.signal, input.beforeDownload, input.assertNewInstallCurrent)
+    : null
+  const options = download ? {
+    ...input,
+    signal: download.signal,
+    fetch: guardedWorkbenchFetch(input.fetch, download.signal, download.beforeDownload, download.assertCurrent),
+  } : input
+  const freshInstallOnly = Boolean(options.beforeDownload || options.beforeNewInstall || options.assertNewInstallCurrent)
   if (freshInstallOnly && options.replace) throw new Error('不能同时新装和更新桌面应用')
   const listed = sources[options.tool]
   const architecture = options.architecture
@@ -1333,12 +1345,20 @@ export async function installMacosDesktopApp(options: InstallMacosDesktopAppOpti
     if (fromBucket !== null && fromBucket !== 'stale') {
       unpacked = fromBucket
     } else {
+      if (download) {
+        await download.beforeDownload()
+        download.assertCurrent()
+      }
       try {
         unpacked = await (options.withVendorDownloadRoute ?? runDirectly)(() => downloadFromVendor(stagingDirectory, context))
       } catch (error) {
         // 桶只是清单过期才没用上的：官方那一路也没走通（国内多半连不上），回头用桶里那一版，不进下载线路。
         // 它也没装成就照旧报官方那一路的错。客户点的取消、盘写满了不回头：换一路也一样。
         if (fromBucket !== 'stale' || options.signal?.aborted || isDiskFull(error)) throw error
+        if (download) {
+          await download.beforeDownload()
+          download.assertCurrent()
+        }
         const fromStaleBucket = await unpackFromBucket(source, context.architecture, context, stagingDirectory, options, readSystemVersion, report, true)
         if (fromStaleBucket === null || fromStaleBucket === 'stale') throw error
         unpacked = fromStaleBucket
