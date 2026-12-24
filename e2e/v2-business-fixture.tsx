@@ -12,7 +12,7 @@ import type {
   XingmangPlatformApi,
 } from '../electron/platform/contract'
 import type { AccountPaymentWindowTerminalEvent, AccountSubscriptionPlan, FeedbackMessageCopyRequest, ProviderId } from '../electron/ipc-contract'
-import { usageDetailFixture } from '../src/renderer-v2/testing/usage-fixture'
+import { usageBillingFixtures, usageDetailFixture } from '../src/renderer-v2/testing/usage-fixture'
 import { platformCapabilitiesFor } from '../electron/platform-capabilities'
 import { accountKeyEnableExpiredMessage, inheritedKeyExpiredMessage } from '../electron/account-key-quota'
 import type { KeyRewriteOptions } from '../src/renderer-v2/business-actions'
@@ -1211,6 +1211,10 @@ const apiMethods = {
   getAccountUsage: async (input: Parameters<V2Bridge['getAccountUsage']>[0]) => {
     record('query-usage', input)
     if (fail === 'usage') throw new Error('调用记录服务暂时不可用')
+    if (query.get('usageDetail') === 'billing-sources') {
+      const records = usageBillingFixtures()
+      return { page: 1, pageSize: 20, total: records.length, records, stats: { quota: 0, rpm: 0, tpm: 0 } }
+    }
     // usagePages：三页明细（每页 20 条），看翻页以后换时间范围会不会回第一页。
     if (query.has('usagePages')) return {
       page: input.page ?? 1,
