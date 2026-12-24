@@ -84,13 +84,13 @@ const TENANT_SQLITE_COMPANION_PREFIX = 'profile-state.db'
 export function orcaAdapterSiteIdFromRelaySite(siteId: unknown): OrcaAdapterSiteId {
   if (siteId === accountRealms['xm-account'].siteId) return 'xm'
   if (siteId === accountRealms['api-account'].siteId) return 'api'
-  throw new Error('不支持的账号站点标识')
+  throw new Error('不支持的账号归属标识')
 }
 
 export function orcaRealmDirectoryName(siteId: unknown): AccountRealmId {
   if (siteId === 'xm') return requireAccountRealm('xm-account')
   if (siteId === 'api') return requireAccountRealm('api-account')
-  throw new Error('不支持的工作台站点标识')
+  throw new Error('不支持的工作台归属标识')
 }
 
 export function requireOrcaLeaseUserId(userId: unknown): number {

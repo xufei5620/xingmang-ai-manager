@@ -456,6 +456,9 @@ describe('xm-workbench entry contract and lifecycle', () => {
     expect(() => assertTrustedTenantStorageAndPrepare('\\\\evil-share\\orca\\xm-account\\user-7', 'xm', 7)).toThrow(
       /网络共享/
     )
+    expect(() => assertTrustedTenantStorageAndPrepare('//evil-share/orca/xm-account/user-7', 'xm', 7)).toThrow(
+      /网络共享/
+    )
 
     // 伴随文件如 -wal 为硬链接或符号链接时直接拒绝，且外部金丝雀文件不被改写
     const canary = path.join(realBase, 'external-canary.txt')

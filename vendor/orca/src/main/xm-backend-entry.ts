@@ -68,7 +68,7 @@ function normalizedDarwinSystemAlias(value: string): string {
 
 function assertNotNetworkOrDevicePath(rawPath: string, label: string): void {
   const trimmed = rawPath.trim()
-  if (!trimmed || !path.isAbsolute(trimmed)) {
+  if (!trimmed) {
     throw new Error(`${label}必须为绝对路径`)
   }
   if (
@@ -78,6 +78,9 @@ function assertNotNetworkOrDevicePath(rawPath: string, label: string): void {
     trimmed.split(/[\\/]+/).includes('..')
   ) {
     throw new Error(`${label}不允许使用网络共享、设备前缀或相对跳转路径`)
+  }
+  if (!path.isAbsolute(trimmed)) {
+    throw new Error(`${label}必须为绝对路径`)
   }
 }
 
