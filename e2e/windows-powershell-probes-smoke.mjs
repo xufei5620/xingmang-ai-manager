@@ -725,6 +725,7 @@ for (const [name, limit, run] of trustedProbes) {
 const { buildUpdateSignatureScript } = compiled('update-signature')
 const { buildWindowsCliProcessProbeScript, parseWindowsCliProcessProbeOutput } = compiled('cli-process-probe')
 const { buildWindowsExecutableProductVersionScript } = compiled('system-scan-service')
+const { buildHarnessAclProbeScript } = compiled('harness-windows-acl')
 
 // Where an application-control policy is enforced, the update, install and
 // signature scripts were refused as a whole too (on this runner under
@@ -750,6 +751,40 @@ checks.push(['update, install and signature scripts still answer in ConstrainedL
     const parsed = JSON.parse(await answerConstrained(label, script, extra))
     assert.equal(parsed.status ?? parsed.Status, 'Valid', label)
     return parsed
+  }
+
+  // Exercise real traversal under application control. Mock only ACL data, so the test
+  // needs neither elevation nor a permission change on the runner.
+  const harnessHome = path.join(signedDir, '工具')
+  fs.mkdirSync(harnessHome)
+  const harnessChild = path.join(harnessHome, '启动.js')
+  fs.writeFileSync(harnessChild, '')
+  // Get-Item and Parent expand RUNNER~1 on Windows. Keep the product argument as supplied
+  // so the probe itself must reconcile aliases, but match mock items by their actual names.
+  const harnessAcl = buildHarnessAclProbeScript()
+  const aclReader = 'Microsoft.PowerShell.Security\\Get-Acl -LiteralPath'
+  assert.equal(harnessAcl.split(aclReader).length, 2)
+  const fixtureAcl = `
+    function Read-HarnessAclFixture {
+      param($LiteralPath, $ErrorAction)
+      $sddl = "O:BAG:SYD:PAI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)"
+      if ($LiteralPath -eq $env:XINGMANG_ACL_CHILD) { $sddl = $env:XINGMANG_ACL_RIGHTS }
+      return @{ Sddl = $sddl; AreAccessRulesProtected = ($LiteralPath -ne $env:XINGMANG_ACL_INHERITED) }
+    }
+  ` + harnessAcl.replace(aclReader, 'Read-HarnessAclFixture -LiteralPath')
+  for (const [rights, expected, inherited = false] of [
+    ['O:SYG:BAD:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)', 'trusted'],
+    ['O:SYG:BAD:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)S:AI(AU;SA;FA;;;BU)', 'trusted'],
+    ['O:SYG:BAD:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)', 'untrusted', true],
+    ['O:SYG:BAD:AI(A;ID;FA;;;SY)(A;ID;FA;;;BU)', 'untrusted'],
+    ['O:SYG:BAD:AI(A;ID;FA;;;BA)(A;ID;FA;;;BA)', 'untrusted'],
+    ['O:SYG:BAD:AI(A;ID;FA;;;BA)(A;ID;FA;;;BA)S:AI(AU;SA;FA;;;SY)', 'untrusted'],
+  ]) {
+    assert.equal(await answerConstrained('Harness installation ACL', fixtureAcl, {
+      XINGMANG_HARNESS_PRODUCT: signedDir, XINGMANG_HARNESS_ACTIVE: fs.realpathSync.native(harnessHome),
+      XINGMANG_ACL_CHILD: fs.realpathSync.native(harnessChild), XINGMANG_ACL_RIGHTS: rights,
+      XINGMANG_ACL_INHERITED: inherited ? fs.realpathSync.native(signedDir) : '',
+    }), expected, `Harness installation ACL (inherited=${inherited}, rights=${rights})`)
   }
 
   const update = await signatureFields('update installer', buildUpdateSignatureScript(), {

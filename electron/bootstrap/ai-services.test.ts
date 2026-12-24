@@ -4,6 +4,7 @@ import path from 'node:path'
 import ts from 'typescript'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { app } from 'electron'
+import { createAccountWorkGate } from '../account-work-gate'
 import { AiAssetStore } from '../ai-asset-store'
 import { AiVideoAssetStore } from '../ai-video-asset-store'
 import { aiOutputFolderName } from '../ai-output-location'
@@ -55,11 +56,15 @@ function create(overrides: Partial<RealmBusinessesOptions> = {}) {
     managerDataDirectory: path.join(root, 'data'),
     projectRoot: root,
     accounts,
+    accountWork: createAccountWorkGate({ assertReady: accounts.assertReady, revision: () => 1 }),
     mainWindow: () => null,
     onAccountUsageChanged: vi.fn(),
     sendChatStream: vi.fn(() => false),
     credentialPersistence: 'durable',
-    systemService: { fetchAvailableModels: vi.fn(async () => []) },
+    systemService: {
+      fetchAvailableModels: vi.fn(async () => []),
+      harnessRuntime: { inspect: vi.fn(), install: vi.fn(), launch: vi.fn(), configure: vi.fn() },
+    },
     readAccountGroupHints: async () => null,
     readDocumentsDirectory: () => null,
     canvasProjectsDirectory: () => path.join(root, '星芒画布'),

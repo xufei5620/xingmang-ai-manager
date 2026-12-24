@@ -2375,6 +2375,7 @@ if (!hasSingleInstanceLock) {
     const defaultCanvasProjectsDirectory = () => path.join(app.getPath('documents'), '星芒画布')
     const { businesses, ensureBusiness, subscribeCanvasRuns, flushCanvasRuns } = createRealmBusinesses({
       managerDataDirectory,
+      accountWork,
       projectRoot: path.join(__dirname, '..'),
       accounts,
       mainWindow: () => resolveTrustedMainWindow(managedMainWindow, urlPolicy, mainRendererRelease?.state === 'released'),
