@@ -75,6 +75,7 @@ describe('WorkbenchBlankHost', () => {
     expect(guestMarkup).toContain('data-testid="workbench-back"')
     expect(guestMarkup).toContain(workbenchPhaseTitle('unauthenticated'))
     expect(guestMarkup).toContain('0 个进程')
+    expect(guestMarkup).not.toMatch(/开发态|宿主页|后端产物|契约版本|当前租约|助手进程/)
 
     const readyMarkup = renderToStaticMarkup(
       createElement(WorkbenchBlankHost, {

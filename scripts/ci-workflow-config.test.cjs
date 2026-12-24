@@ -1341,14 +1341,18 @@ test('documentation-only changes do not build and package the app', () => {
   for (const event of ['push', 'pull_request']) {
     assert.equal(triggers[event]?.['paths-ignore'], undefined, 'required checks must trigger on documentation PRs')
   }
-  for (const job of ['windows-test', 'windows-package', 'macos-test', 'linux-test', 'linux-renderer-v2-browser', 'linux-package', 'audit', 'vendor-canvas-build', 'vendor-orca-test']) {
+  for (const job of ['windows-test', 'linux-test', 'linux-renderer-v2-browser', 'audit', 'vendor-canvas-build', 'vendor-orca-build', 'vendor-orca-test']) {
     assert.equal(workflow.jobs[job].needs, 'changes')
+    assert.equal(workflow.jobs[job].if, "needs.changes.outputs.code == 'true'")
+  }
+  for (const job of ['windows-package', 'macos-test', 'linux-package']) {
+    assert.deepEqual(workflow.jobs[job].needs, ['changes', 'vendor-orca-build'])
     assert.equal(workflow.jobs[job].if, "needs.changes.outputs.code == 'true'")
   }
   // Their output is never true where code is false, so they skip on every
   // documentation-only change too.
   for (const job of ['macos-release-rehearsal', 'macos-intel']) {
-    assert.equal(workflow.jobs[job].needs, 'changes')
+    assert.deepEqual(workflow.jobs[job].needs, ['changes', 'vendor-orca-build'])
     assert.equal(workflow.jobs[job].if, "needs.changes.outputs.macPackaging == 'true'")
   }
 })
@@ -1389,7 +1393,7 @@ test('the required aggregate fails for incomplete checks and accepts documentati
   const vm = require('node:vm')
   const gate = workflow.jobs['quality-gate']
   assert.equal(gate.if, 'always()')
-  assert.deepEqual(gate.needs, ['changes', 'test', 'macos-test', 'macos-release-rehearsal', 'macos-intel', 'linux-test', 'linux-renderer-v2-browser', 'linux-package', 'audit', 'cli-config-smoke', 'cli-relay-probe', 'upgrade-smoke', 'uninstall-smoke', 'secret-scan', 'vendor-canvas-build', 'vendor-orca-test'])
+  assert.deepEqual(gate.needs, ['changes', 'test', 'macos-test', 'macos-release-rehearsal', 'macos-intel', 'linux-test', 'linux-renderer-v2-browser', 'linux-package', 'audit', 'cli-config-smoke', 'cli-relay-probe', 'upgrade-smoke', 'uninstall-smoke', 'secret-scan', 'vendor-canvas-build', 'vendor-orca-build', 'vendor-orca-test'])
   const source = gate.steps[0].run.split("node <<'NODE'\n")[1].split('\nNODE')[0]
   const run = (source, jobs) => {
     assert.doesNotThrow(() => JSON.stringify(jobs))
@@ -1401,7 +1405,7 @@ test('the required aggregate fails for incomplete checks and accepts documentati
     const upgradeSmoke = 'upgradeSmoke' in smokes ? smokes.upgradeSmoke : 'false'
     const uninstallSmoke = 'uninstallSmoke' in smokes ? smokes.uninstallSmoke : 'false'
     const jobs = { changes: { outputs: { code, macPackaging, upgradeSmoke, uninstallSmoke }, result: changeResult } }
-    for (const name of ['macos-test', 'macos-release-rehearsal', 'macos-intel', 'linux-test', 'linux-renderer-v2-browser', 'linux-package', 'audit', 'cli-config-smoke', 'vendor-canvas-build', 'vendor-orca-test']) {
+    for (const name of ['macos-test', 'macos-release-rehearsal', 'macos-intel', 'linux-test', 'linux-renderer-v2-browser', 'linux-package', 'audit', 'cli-config-smoke', 'vendor-canvas-build', 'vendor-orca-build', 'vendor-orca-test']) {
       jobs[name] = { result: results[name] || 'success' }
     }
     jobs.test = { result: results.test || 'success' }
@@ -1443,10 +1447,12 @@ test('the required aggregate fails for incomplete checks and accepts documentati
   assert.equal(verify('true', 'success', { 'cli-config-smoke': 'cancelled' }), false)
   assert.equal(verify('true', 'success', { 'vendor-canvas-build': 'failure' }), false)
   assert.equal(verify('true', 'success', { 'vendor-canvas-build': 'skipped' }), false)
+  assert.equal(verify('true', 'success', { 'vendor-orca-build': 'failure' }), false)
+  assert.equal(verify('true', 'success', { 'vendor-orca-build': 'skipped' }), false)
   assert.equal(verify('true', 'success', { 'vendor-orca-test': 'failure' }), false)
   assert.equal(verify('true', 'success', { 'vendor-orca-test': 'skipped' }), false)
   const documentationOnly = Object.fromEntries(
-    ['macos-test', 'macos-release-rehearsal', 'macos-intel', 'linux-test', 'linux-renderer-v2-browser', 'linux-package', 'audit', 'cli-config-smoke', 'vendor-canvas-build', 'vendor-orca-test'].map(name => [name, 'skipped']),
+    ['macos-test', 'macos-release-rehearsal', 'macos-intel', 'linux-test', 'linux-renderer-v2-browser', 'linux-package', 'audit', 'cli-config-smoke', 'vendor-canvas-build', 'vendor-orca-build', 'vendor-orca-test'].map(name => [name, 'skipped']),
   )
   assert.equal(verify('false', 'success', documentationOnly), true)
   // G1: a pull request that leaves the packaging inputs alone skips the two
@@ -1707,8 +1713,9 @@ test('the installer smokes run inside quality on the pull requests that touch th
   for (const [name, [output, file]] of Object.entries(calls)) {
     const job = workflow.jobs[name]
     assert.equal(job.uses, `./.github/workflows/${file}`, name)
-    assert.equal(job.needs, 'changes', name)
+    assert.deepEqual(job.needs, ['changes', 'vendor-orca-build'], name)
     assert.equal(job.if, `needs.changes.outputs.${output} == 'true'`, name)
+    assert.deepEqual(job.with, { orca_artifact: 'dist-orca-main' }, name)
     // No secrets: neither smoke reads one, and a call must not hand them over.
     assert.equal(job.secrets, undefined, name)
 
@@ -1737,8 +1744,13 @@ test('the upgrade smoke lets the Windows package under test install the next ver
   const upgrade = YAML.parse(fs.readFileSync(path.join(root, '.github', 'workflows', 'upgrade-smoke.yml'), 'utf8'))
   const self = upgrade.jobs['windows-self-upgrade']
   assert.ok(self, 'windows-self-upgrade must exist')
-  assert.deepEqual(self.needs, upgrade.jobs['windows-upgrade'].needs)
-  assert.equal(self.if, upgrade.jobs['windows-upgrade'].if, 'it must run whenever the old-to-new Windows upgrade runs')
+  assert.deepEqual(self.needs, [...upgrade.jobs['windows-upgrade'].needs, 'vendor-orca-build'])
+  const baseUpgradeIf = upgrade.jobs['windows-upgrade'].if.replace(/\s*\}\}$/, '')
+  assert.equal(
+    self.if,
+    `${baseUpgradeIf} && (needs.vendor-orca-build.result == 'success' || (needs.vendor-orca-build.result == 'skipped' && (inputs.orca_artifact || '') != '')) }}`,
+    'it must run whenever the old-to-new Windows upgrade runs and dist-orca/main is available',
+  )
   assert.equal(self['runs-on'], 'windows-latest')
   assert.equal(self.environment, undefined)
   const steps = self.steps
@@ -1746,6 +1758,10 @@ test('the upgrade smoke lets the Windows package under test install the next ver
   const expected = upgrade.jobs['windows-upgrade'].steps.find((step) => String(step.uses || '').startsWith('actions/download-artifact@'))
   assert.equal(download.with.name, expected.with.name, 'it must test the very package the other legs test')
   assert.equal(download.with.path, 'under-test')
+  const downloads = steps.filter((step) => String(step.uses || '').startsWith('actions/download-artifact@'))
+  assert.equal(downloads.length, 2)
+  assert.equal(downloads[1].with.name, "${{ inputs.orca_artifact || 'dist-orca-main' }}")
+  assert.equal(downloads[1].with.path, 'dist-orca/main')
   const commands = steps.map((step) => step.run).filter((command) => typeof command === 'string')
   const stamp = commands.findIndex((command) => command.includes('npm pkg set "version=$version"'))
   const compile = commands.indexOf('npm run compile')
@@ -2824,4 +2840,25 @@ test('vendor-canvas-build and 8-shard vendor-orca-test are wired cleanly with pi
   assert.ok(orcaTestStep)
   assert.equal(orcaTestStep.env.ORCA_SHARD, '${{ matrix.shard }}/8')
   assert.ok(orcaJob['timeout-minutes'] > orcaTestStep['timeout-minutes'])
+
+  const orcaBuildJob = workflow.jobs['vendor-orca-build']
+  assert.ok(orcaBuildJob)
+  assert.equal(orcaBuildJob.needs, 'changes')
+  assert.equal(orcaBuildJob.if, "needs.changes.outputs.code == 'true'")
+  assert.equal(orcaBuildJob['runs-on'], 'ubuntu-24.04')
+  const buildSetupNode = orcaBuildJob.steps.find((step) => String(step.uses || '').startsWith('actions/setup-node@'))
+  assert.equal(buildSetupNode.with['node-version'], 24)
+  assert.equal(buildSetupNode.with['package-manager-cache'], false)
+  const buildRuns = orcaBuildJob.steps.map((step) => String(step.run || ''))
+  assert.ok(buildRuns.some((cmd) => cmd.includes('npx --yes pnpm@12.18.0 install --frozen-lockfile --ignore-scripts')))
+  assert.ok(buildRuns.some((cmd) => cmd.includes('node scripts/build-orca-workbench.cjs') && cmd.includes('node scripts/ensure-orca-workbench.cjs')))
+  const orcaUpload = orcaBuildJob.steps.find((step) => String(step.uses || '').startsWith('actions/upload-artifact@'))
+  assert.equal(orcaUpload.with.name, 'dist-orca-main')
+  assert.equal(orcaUpload.with.path, 'dist-orca/main')
+  assert.equal(orcaUpload.with['if-no-files-found'], 'error')
+
+  for (const jobName of ['windows-package', 'macos-test', 'macos-release-rehearsal', 'macos-intel', 'linux-package']) {
+    const downloads = (workflow.jobs[jobName].steps || []).filter((step) => String(step.uses || '').startsWith('actions/download-artifact@'))
+    assert.ok(downloads.some((step) => step.with?.name === 'dist-orca-main' && step.with?.path === 'dist-orca/main'), `${jobName} must download dist-orca-main`)
+  }
 })

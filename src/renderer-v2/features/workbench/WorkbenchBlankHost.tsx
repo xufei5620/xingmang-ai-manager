@@ -5,27 +5,30 @@ import { Button, Notice } from '../../ui'
 export function workbenchPhaseTitle(phase: WorkbenchStateSnapshot['phase']): string {
   switch (phase) {
     case 'unauthenticated':
-      return '未登录账号，工作台后端未启动'
+      return '请先登录账号后再使用工作台'
     case 'disabled':
-      return '工作台已被远程配置停用'
+      return '工作台暂未开放'
     case 'mounting':
-      return '正在启动隔离工作台后端'
+      return '正在准备星芒 AI 工作台'
     case 'ready':
-      return '隔离工作台后端已就绪'
+      return '星芒 AI 工作台已就绪'
     case 'missing-bundle':
-      return '工作台后端产物尚未构建'
+      return '工作台组件尚未就绪'
     case 'failed':
-      return '工作台后端挂载失败'
+      return '工作台暂时无法启动'
   }
 }
 
 export function sanitizeWorkbenchUiError(cause: unknown, fallback: string): string {
   const raw = cause instanceof Error ? cause.message : typeof cause === 'string' ? cause : ''
   if (!raw) return fallback
-  if (raw.includes('尚未确认退出') || raw.includes('未确认退出')) return '上一工作台助手进程尚未完全退出，请点击重新挂载。'
-  if (raw.includes('停用')) return '工作台功能当前已被远程配置停用。'
-  if (raw.includes('尚未挂载') || raw.includes('已退出')) return '工作台隔离后端尚未就绪或已退出，请点击重新挂载。'
-  if (raw.includes('超时')) return '工作台操作响应超时，请点击重新挂载。'
+  if (raw.includes('尚未确认退出') || raw.includes('未确认退出')) return '上一工作台服务正在关闭，请稍后再试。'
+  if (raw.includes('停用')) return '工作台功能当前暂不可用。'
+  if (raw.includes('尚未挂载') || raw.includes('已退出')) return '工作台尚未准备就绪，请点击重新连接。'
+  if (raw.includes('超时')) return '工作台响应超时，请点击重新连接。'
+  if (raw.includes('尚未就绪') || raw.includes('文件缺失') || raw.includes('xm-workbench.js') || raw.includes('产物')) {
+    return '工作台组件尚未就绪或文件缺失，请重新打开后再试。'
+  }
   if (raw.includes('目录') || raw.includes('路径') || raw.includes('符号链接') || raw.includes('联接')) {
     return '工作台本地数据目录安全校验未通过，请检查目录设置。'
   }
@@ -231,9 +234,9 @@ export function WorkbenchBlankHost({ native, onBack, initialState = null }: Work
     <main className="v2-main" data-testid="workbench-blank-host" style={{ maxWidth: 820, margin: '48px auto', padding: '0 24px', display: 'grid', gap: 16 }}>
       <header style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
         <div>
-          <h1 style={{ fontSize: 20, margin: 0 }}>星芒 AI 工作台（开发态隔离宿主页）</h1>
+          <h1 style={{ fontSize: 20, margin: 0 }}>星芒 AI 工作台</h1>
           <p style={{ margin: '6px 0 0', opacity: 0.78 }} data-testid="workbench-phase">
-            当前状态：{workbenchPhaseTitle(phase)}（{phase}）
+            当前状态：{workbenchPhaseTitle(phase)}
           </p>
         </div>
         <div style={{ display: 'flex', gap: 8 }}>
@@ -243,7 +246,7 @@ export function WorkbenchBlankHost({ native, onBack, initialState = null }: Work
             </Button>
           )}
           <Button size="sm" variant="secondary" testId="workbench-retry" loading={busy} onClick={() => void handleRetry()}>
-            重新挂载
+            重新连接
           </Button>
           <Button size="sm" variant="primary" testId="workbench-ping" loading={busy} onClick={() => void handlePing()}>
             连通检测
@@ -260,16 +263,16 @@ export function WorkbenchBlankHost({ native, onBack, initialState = null }: Work
       )}
 
       <section data-testid="workbench-details" style={{ display: 'grid', gap: 8, padding: 16, borderRadius: 12, border: '1px solid var(--border-subtle, rgba(128,128,128,0.25))' }}>
-        <div>契约版本：v{state?.contractVersion ?? 1} · 产物存在：{state?.bundlePresent ? '是' : '否'}</div>
+        <div>组件版本：v{state?.contractVersion ?? 1} · 组件就绪：{state?.bundlePresent ? '是' : '否'}</div>
         <div>
-          当前租约：{state?.lease ? `${state.lease.siteId} / user-${state.lease.userId} / rev-${state.lease.sessionRevision}` : '未绑定账号'}
+          当前账号：{state?.lease ? `${state.lease.siteId} / user-${state.lease.userId} / rev-${state.lease.sessionRevision}` : '未绑定账号'}
         </div>
-        <div>隔离数据目录：{state?.tenantScopeLabel ?? '尚未分配'}</div>
+        <div>数据空间：{state?.tenantScopeLabel ?? '尚未分配'}</div>
         <div>
-          助手进程（{state?.helper?.id ?? 'orca-backend'}）：
+          服务状态：
           {state?.helper
-            ? `PID ${state.helper.pid ?? '-'} · ${state.helper.alive ? '运行中' : '已退出'} · 去云拦截 ${state.helper.decloudActive ? '已开启' : '未开启'}（已拦截 ${state.helper.blockedCloudAttempts ?? 0} 次）`
-            : '0 个进程（未登录或未挂载）'}
+            ? `PID ${state.helper.pid ?? '-'} · ${state.helper.alive ? '运行中' : '已退出'} · 安全防护 ${state.helper.decloudActive ? '已开启' : '未开启'}（已拦截 ${state.helper.blockedCloudAttempts ?? 0} 次）`
+            : '0 个进程（未登录或未启动）'}
         </div>
         {pingResult && (
           <div data-testid="workbench-ping-result">

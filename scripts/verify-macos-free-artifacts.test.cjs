@@ -200,6 +200,10 @@ async function createInspectableZipFixture(t, {
   releaseNotesVersion = packageVersion,
   corruptImageUpscaleModel = false,
   omitImageUpscaleRuntime = false,
+  omitOrcaWorkbench = false,
+  includeOrcaIndex = false,
+  corruptOrcaBundle = false,
+  leakOrcaSnippet = false,
   legacyLaunchChain = false,
 } = {}) {
   const root = temporaryDirectory(t)
@@ -287,6 +291,32 @@ async function createInspectableZipFixture(t, {
         fs.mkdirSync(path.dirname(target), { recursive: true })
         fs.writeFileSync(target, relative === 'package.json' ? JSON.stringify({ name, version: FIXTURE_RUNTIME_VERSION }) : '{}')
       }
+    }
+  }
+  if (!omitOrcaWorkbench) {
+    const orcaDir = path.join(asarSource, 'dist-orca', 'main')
+    fs.mkdirSync(orcaDir, { recursive: true })
+    const wbText = leakOrcaSnippet ? 'const url = "https://stably.ai";\n' : '"use strict"; exports.XM_WORKBENCH_CONTRACT_VERSION = 1;\n'
+    const beText = '"use strict"; console.log("ok");\n'
+    fs.writeFileSync(path.join(orcaDir, 'xm-workbench.js'), corruptOrcaBundle ? 'corrupted' : wbText)
+    fs.writeFileSync(path.join(orcaDir, 'xm-backend-entry.js'), beText)
+    fs.writeFileSync(path.join(orcaDir, 'xm-workbench-manifest.json'), JSON.stringify({
+      schemaVersion: 1,
+      target: 'xingmang-orca-workbench',
+      decloudEnforced: true,
+      files: {
+        'xm-workbench.js': {
+          bytes: Buffer.byteLength(wbText),
+          sha256: crypto.createHash('sha256').update(wbText, 'utf8').digest('hex'),
+        },
+        'xm-backend-entry.js': {
+          bytes: Buffer.byteLength(beText),
+          sha256: crypto.createHash('sha256').update(beText, 'utf8').digest('hex'),
+        },
+      },
+    }))
+    if (includeOrcaIndex) {
+      fs.writeFileSync(path.join(orcaDir, 'index.js'), 'upstream desktop entry')
     }
   }
   fs.writeFileSync(path.join(asarSource, 'package.json'), JSON.stringify({
@@ -1687,6 +1717,10 @@ for (const [label, overrides, expected] of [
   ['stale release notes', { releaseNotesVersion: '0.0.1' }, /随包更新说明版本与应用版本/],
   ['a corrupt upscale model', { corruptImageUpscaleModel: true }, /sha256 不一致/],
   ['a missing upscale runtime', { omitImageUpscaleRuntime: true }, /本机放大运行库/],
+  ['a missing Orca workbench bundle', { omitOrcaWorkbench: true }, /Orca 工作台清单/],
+  ['an upstream Orca index.js entry', { includeOrcaIndex: true }, /dist-orca\/main\/index\.js/],
+  ['a tampered Orca workbench bundle', { corruptOrcaBundle: true }, /xm-workbench\.js 与清单不一致/],
+  ['a leaked upstream Orca URL', { leakOrcaSnippet: true }, /禁止的上游桌面入口或未去云端点标记/],
   ['unlisted runtime packages', { omitRuntimeNotices: true }, /不在第三方许可清单上.*onnxruntime-web/],
 ]) {
   test('macOS packaged resources ' + (expected ? 'reject ' : 'accept ') + label, async (t) => {
@@ -1701,5 +1735,6 @@ for (const [label, overrides, expected] of [
     assert.equal(result.thirdPartyNoticeCount, Object.keys(RUNTIME_FILES).length)
     assert.equal(result.releaseNotesCount, 0)
     assert.ok(result.imageUpscaleRuntimeFiles > 0)
+    assert.equal(result.orcaWorkbenchFiles, 2)
   })
 }

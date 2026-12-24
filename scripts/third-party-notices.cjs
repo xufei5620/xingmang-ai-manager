@@ -330,6 +330,12 @@ function buildBundledExtras(projectRoot) {
   })
   const antigravityChineseDirectory = path.join(projectRoot, 'bundled-catalog', 'antigravity-zh-CN')
   const imageSkillDirectory = path.join(projectRoot, 'bundled-skills', 'xingmang-ai', 'scripts')
+  const orcaDirectory = path.join(projectRoot, 'vendor', 'orca')
+  const orcaPackage = readJsonFile(path.join(orcaDirectory, 'package.json'), 'Orca 的 package.json')
+  if (typeof orcaPackage.version !== 'string' || !orcaPackage.version.trim()) {
+    throw new Error('vendor/orca/package.json 缺少 version')
+  }
+  const orcaLicenseText = readRequiredText(path.join(orcaDirectory, 'LICENSE'), 'Orca 许可')
   return [
     {
       name: 'Electron',
@@ -471,6 +477,17 @@ function buildBundledExtras(projectRoot) {
         'Shipped only when resources/acceleration/ is present. It runs as a separate program;',
         'that directory carries its full license text (LICENSE-mihomo.txt) and the exact version',
         'and corresponding source (THIRD-PARTY-NOTICES.txt).',
+      ],
+    },
+    {
+      name: 'StablyAI Orca',
+      version: orcaPackage.version,
+      license: 'MIT',
+      source: orcaPackage.homepage || 'https://github.com/stablyai/orca',
+      usedIn: ['workbench backend'],
+      texts: [{ name: 'LICENSE', text: orcaLicenseText }],
+      notes: [
+        'Distributed as a declouded utility-process workbench bundle built from vendor/orca (src/main/xm-workbench.ts, src/main/xm-backend-entry.ts).',
       ],
     },
   ]

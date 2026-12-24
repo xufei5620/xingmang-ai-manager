@@ -617,7 +617,7 @@ test('the Linux debs go through their own release gate, one native runner per ar
   assert.equal(String(build.run).trim(), 'npm run release:package:linux -- --arch "$PACKAGE_ARCH"')
   assert.equal(linuxBuildJob.env.PACKAGE_ARCH, '${{ matrix.arch }}')
   // 两个测试作业都过了才出包：任何一片失败或超时，linux-build 就跳过。
-  assert.deepEqual(linuxBuildJob.needs, ['linux-checks', 'linux-renderer-v2-browser'])
+  assert.deepEqual(linuxBuildJob.needs, ['linux-checks', 'linux-renderer-v2-browser', 'vendor-orca-build'])
   // x64 机器装不了 arm64 的包，模拟器里起 Electron 也说明不了真机。
   assert.deepEqual(linuxBuildJob.strategy.matrix.include, [
     { arch: 'x64', runner: 'ubuntu-24.04' },
@@ -788,7 +788,7 @@ test('each platform choice builds exactly its own jobs', () => {
   }
   for (const platforms of workflow.on.workflow_dispatch.inputs.platforms.options) {
     const started = Object.entries(workflow.jobs)
-      .filter(([, job]) => job.if && job.needs === 'release-tag')
+      .filter(([, job]) => job.if && [].concat(job.needs || []).includes('release-tag'))
       .filter(([, job]) => evaluateCondition(job.if, { inputs: { platforms } }))
       .map(([id]) => id)
     assert.deepEqual(started, expected[platforms], platforms)
@@ -950,7 +950,12 @@ function commandLines(script) {
 test('the release tag is reserved before anything is built', () => {
   // 出包作业不等它的话，tag 要到一个多小时之后才建，又回到 0.2.14 的样子。
   assert.equal(tagJob.needs, undefined)
-  for (const job of [windowsJob, macosJob, linuxChecksJob, linuxBrowserJob]) {
+  assert.equal(workflow.jobs['vendor-orca-build'].needs, 'release-tag')
+  for (const job of [windowsJob, macosJob]) {
+    assert.deepEqual(job.needs, ['release-tag', 'vendor-orca-build'])
+    assert.doesNotMatch(String(job.if), /always\(\)|failure\(\)|cancelled\(\)/)
+  }
+  for (const job of [linuxChecksJob, linuxBrowserJob]) {
     assert.equal(job.needs, 'release-tag')
     // if 里写了 always() 之类，占 tag 失败了照样出包。
     assert.doesNotMatch(String(job.if), /always\(\)|failure\(\)|cancelled\(\)/)
@@ -2921,4 +2926,31 @@ test('the publish job only goes on with both sites when the history-site set act
   const mismatch = run({ bothSites: true, apiPrefix: 'xingmang-manager-history' })
   assert.notEqual(mismatch.status, 0)
   assert.match(mismatch.output, /::error::更新目录.*和上传用的前缀.*对不上/)
+})
+
+test('vendor-orca-build runs in isolation without secrets and supplies dist-orca-main to all release build jobs', () => {
+  const orcaBuildJob = workflow.jobs['vendor-orca-build']
+  assert.ok(orcaBuildJob)
+  assert.equal(orcaBuildJob.needs, 'release-tag')
+  assert.equal(orcaBuildJob.environment, undefined)
+  assert.equal(orcaBuildJob.permissions, undefined)
+  assert.doesNotMatch(YAML.stringify(orcaBuildJob), /secrets\./)
+  assert.equal(orcaBuildJob['runs-on'], 'ubuntu-24.04')
+  const setupNode = orcaBuildJob.steps.find((step) => String(step.uses || '').startsWith('actions/setup-node@'))
+  assert.equal(setupNode.with['node-version'], 24)
+  assert.equal(setupNode.with['package-manager-cache'], false)
+  const runs = orcaBuildJob.steps.map((step) => String(step.run || ''))
+  assert.ok(runs.some((cmd) => cmd.includes('npx --yes pnpm@12.18.0 install --frozen-lockfile --ignore-scripts')))
+  assert.ok(runs.some((cmd) => cmd.includes('node scripts/build-orca-workbench.cjs') && cmd.includes('node scripts/ensure-orca-workbench.cjs')))
+  const upload = orcaBuildJob.steps.find((step) => String(step.uses || '').startsWith('actions/upload-artifact@'))
+  assert.equal(upload.with.name, 'dist-orca-main')
+  assert.equal(upload.with.path, 'dist-orca/main')
+  assert.equal(upload.with['if-no-files-found'], 'error')
+
+  for (const job of [windowsJob, macosJob, linuxBuildJob]) {
+    assert.ok([].concat(job.needs).includes('vendor-orca-build'))
+    const download = job.steps.find((step) => String(step.uses || '').startsWith('actions/download-artifact@') && step.with?.name === 'dist-orca-main')
+    assert.ok(download)
+    assert.equal(download.with.path, 'dist-orca/main')
+  }
 })

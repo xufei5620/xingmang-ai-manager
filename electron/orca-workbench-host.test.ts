@@ -17,6 +17,7 @@ import {
 import { createRealmAccountService, type RealmAccountClientHandle } from './realm-account-service'
 import { createSessionRealmAccountVault, type RealmAccountVault } from './realm-account-vault'
 import type { RelayBackendClient } from './relay-backend'
+import { acceptsWindowsRelocationTarget, configureRelocatedFolderAccess, setRelocatedFolderPolicy } from './relocated-folders'
 import { createWindowLifecycle } from './window-lifecycle'
 import type { NewApiAccountProfile, NewApiLoginInput, NewApiLoginResult, NewApiSessionState } from './new-api-client'
 
@@ -31,6 +32,7 @@ function deferred<T>() {
 const tempDirs: string[] = []
 
 afterEach(() => {
+  setRelocatedFolderPolicy(null)
   for (const dir of tempDirs.splice(0)) {
     fs.rmSync(dir, { recursive: true, force: true })
   }
@@ -935,5 +937,134 @@ describe('createOrcaWorkbenchHost', () => {
     expect(sanitizeWorkbenchLogDetail(`token=sk-xyz12345 C:\\Users\\bob\\secret`, { appRoot: realBase, userDataRoot: realBase })).not.toContain('sk-xyz12345')
     expect(sanitizeWorkbenchUserMessage(new Error('raw internal path'), '工作台操作失败')).toBe('工作台操作失败')
     await host.dispose()
+  })
+
+  it('2632-12: follows relocated home folders only in same-user mode, preserves orca/ strictness, and keeps customer-friendly wording', async () => {
+    const linkType = process.platform === 'win32' ? 'junction' : 'dir'
+    const base = makeTempUserDataRoot()
+    const validLease = { siteId: 'xm' as const, userId: 7, sessionRevision: 1 }
+
+    // 1. 构造「C 盘搬家」拓扑：家目录下 AppData 联接到本地搬家盘符目录，且包含 userDataRoot 本身为联接的情况
+    const homeDir = path.join(base, 'Users', 'alice')
+    const movedAppData = path.join(base, 'RelocatedDrive', 'alice-AppData')
+    fs.mkdirSync(homeDir, { recursive: true })
+    fs.mkdirSync(path.join(movedAppData, 'Roaming'), { recursive: true })
+    const linkedAppData = path.join(homeDir, 'AppData')
+    fs.symlinkSync(movedAppData, linkedAppData, linkType)
+    const relocatedUserDataRoot = path.join(linkedAppData, 'Roaming', 'xingmang-app')
+
+    // 2. same-user 策略生效时：祖先搬家联接与叶级搬家联接均放行，并返回已解耦的真实磁盘路径（供 xm-backend-entry 无联接校验使用）
+    setRelocatedFolderPolicy({
+      homeDirectories: [homeDir],
+      acceptsTarget: (target) => {
+        if (process.platform === 'win32') return acceptsWindowsRelocationTarget(target)
+        const s = fs.lstatSync(target)
+        return s.isDirectory() && !s.isSymbolicLink()
+      },
+    })
+    const preparedFromAncestor = prepareVerifiedOrcaTenantDirectory(relocatedUserDataRoot, validLease)
+    const expectedRealRoot = path.join(fs.realpathSync(movedAppData), 'Roaming', 'xingmang-app')
+    const expectedRealTenant = path.join(expectedRealRoot, 'orca', 'xm-account', 'user-7')
+    expect(preparedFromAncestor).toBe(expectedRealTenant)
+    expect(fs.existsSync(path.join(expectedRealTenant, 'profiles', 'default'))).toBe(true)
+
+    const movedLeafTarget = path.join(base, 'RelocatedDrive', 'leaf-target')
+    fs.mkdirSync(movedLeafTarget, { recursive: true })
+    const leafLinkRoot = path.join(homeDir, 'DirectUserDataLink')
+    fs.symlinkSync(movedLeafTarget, leafLinkRoot, linkType)
+    const preparedFromLeaf = prepareVerifiedOrcaTenantDirectory(leafLinkRoot, validLease)
+    expect(preparedFromLeaf).toBe(path.join(fs.realpathSync(movedLeafTarget), 'orca', 'xm-account', 'user-7'))
+
+    if (process.platform === 'win32') {
+      setRelocatedFolderPolicy(null)
+      const activeWinSameUser = configureRelocatedFolderAccess('same-user', { homeDirectory: homeDir })
+      expect(activeWinSameUser).not.toBeNull()
+      expect(prepareVerifiedOrcaTenantDirectory(relocatedUserDataRoot, validLease)).toBe(expectedRealTenant)
+    }
+
+    // 3. trusted-only 或未开启搬家策略：同样路径必须严格拒绝
+    configureRelocatedFolderAccess('trusted-only', { homeDirectory: homeDir, geteuid: () => 1000 })
+    expect(() => prepareVerifiedOrcaTenantDirectory(relocatedUserDataRoot, validLease)).toThrow(/符号链接|目录联接/)
+    setRelocatedFolderPolicy(null)
+    expect(() => prepareVerifiedOrcaTenantDirectory(relocatedUserDataRoot, validLease)).toThrow(/符号链接|目录联接/)
+
+    // 4. 非家目录系统位置（如 SharedRoot）即使在 same-user 下也不得跟随搬家联接
+    setRelocatedFolderPolicy({
+      homeDirectories: [homeDir],
+      acceptsTarget: () => true,
+    })
+    const systemSharedParent = path.join(base, 'ProgramData')
+    const outsideTarget = path.join(base, 'RelocatedDrive', 'system-outside')
+    fs.mkdirSync(systemSharedParent, { recursive: true })
+    fs.mkdirSync(outsideTarget, { recursive: true })
+    const outsideJunction = path.join(systemSharedParent, 'xingmang-shared')
+    fs.symlinkSync(outsideTarget, outsideJunction, linkType)
+    expect(() => prepareVerifiedOrcaTenantDirectory(outsideJunction, validLease)).toThrow(/符号链接|目录联接/)
+
+    // 5. same-user 下搬家目标内部（orca/ 及以下目录或伴随文件）出现任何联接或硬链接，必须严格拒绝
+    const poisonedLeaf = path.join(base, 'RelocatedDrive', 'poisoned-target')
+    const externalDecoy = path.join(base, 'RelocatedDrive', 'external-orca')
+    fs.mkdirSync(poisonedLeaf, { recursive: true })
+    fs.mkdirSync(externalDecoy, { recursive: true })
+    fs.symlinkSync(externalDecoy, path.join(poisonedLeaf, 'orca'), linkType)
+    const poisonedHomeLink = path.join(homeDir, 'PoisonedAppData')
+    fs.symlinkSync(poisonedLeaf, poisonedHomeLink, linkType)
+    expect(() => prepareVerifiedOrcaTenantDirectory(poisonedHomeLink, validLease)).toThrow(/符号链接|目录联接/)
+
+    // 6. 宿主通过 relocated userDataRoot 挂载时，传入 bundle 的 userDataPath 为真实无联接租户目录
+    const mountedPaths: string[] = []
+    const hostRelocated = createOrcaWorkbenchHost({
+      appRoot: path.join(base, 'app-root'),
+      appVersion: '1.0.0-test',
+      userDataRoot: relocatedUserDataRoot,
+      isFeatureEnabled: () => true,
+      adapterOptions: {
+        exists: () => true,
+        loadBundle: () => ({
+          mount(context) {
+            mountedPaths.push(context.userDataPath)
+            return {
+              contractVersion: 1,
+              lease: context.lease,
+              getDiagnostics: () => ({
+                helperId: 'orca-backend',
+                pid: 9901,
+                alive: true,
+                startedAt: 1,
+                decloudActive: true,
+                blockedCloudAttempts: 0,
+                lease: context.lease,
+                tenantStorageRelativePath: 'profiles/default/profile-state.db',
+              }),
+              dispose: () => undefined,
+            }
+          },
+        }),
+      },
+    })
+    const hostReady = await hostRelocated.syncAccount(validLease)
+    expect(hostReady.phase).toBe('ready')
+    expect(mountedPaths).toEqual([expectedRealTenant])
+    await hostRelocated.dispose()
+
+    // 7. 缺包与错误脱敏文案绝不暴露 dist-orca/main/xm-workbench.js 或开发态术语
+    const hostMissing = createOrcaWorkbenchHost({
+      appRoot: path.join(base, 'missing-app'),
+      appVersion: '1.0.0-test',
+      userDataRoot: expectedRealRoot,
+      isFeatureEnabled: () => true,
+      adapterOptions: {
+        exists: () => false,
+        loadBundle: vi.fn(),
+      },
+    })
+    const missingState = await hostMissing.syncAccount(validLease)
+    expect(missingState.phase).toBe('missing-bundle')
+    expect(missingState.reason).toBe('工作台组件尚未就绪或文件缺失，请重新打开后再试。')
+    expect(missingState.reason).not.toMatch(/dist-orca|xm-workbench\.js|产物|后端/)
+    expect(sanitizeWorkbenchUserMessage(new Error('未找到 dist-orca/main/xm-workbench.js，工作台后端产物缺失'), '回退')).toBe(
+      '工作台组件尚未就绪或文件缺失，请重新打开后再试。',
+    )
+    await hostMissing.dispose()
   })
 })
