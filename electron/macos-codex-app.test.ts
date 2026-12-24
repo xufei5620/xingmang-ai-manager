@@ -804,6 +804,35 @@ describe('inspectMacosCodexApp', () => {
     expect(runSystemCommand.mock.calls.some(([executable]) => executable === '/usr/bin/mdfind')).toBe(true)
   })
 
+  it('skips only the current verified staging bundle when Spotlight includes the pending install', async () => {
+    const root = temporaryDirectory()
+    const staging = path.join(root, 'Library', 'Application Support', 'Xingmang', 'DesktopApps', 'staging-xY3AbC')
+    const staged = path.join(staging, 'bucket', 'extract', 'ChatGPT.app')
+    const other = path.join(`${staging}-other`, 'bucket', 'extract', 'ChatGPT.app')
+    const alias = `${path.dirname(staged)}${path.sep}.${path.sep}ChatGPT.app`
+    const stagedInfo = createApp(staged)
+    const otherInfo = createApp(other)
+    let hits = [staged, alias]
+    const runSystemCommand = vi.fn(async (executable: string, argv: readonly string[]) => {
+      const official = officialBundleCommand(executable, argv)
+      if (official !== null) return official
+      if (executable === '/usr/bin/mdfind') return hits.join('\n')
+      if (executable === '/usr/bin/plutil' && (argv.at(-1) === stagedInfo || argv.at(-1) === otherInfo)) {
+        return argv.includes('CFBundleIdentifier') ? 'com.openai.codex\n' : '26.727.51351\n'
+      }
+      if (executable === '/usr/bin/osascript') return 'false\n'
+      throw new Error(`unexpected command: ${executable}`)
+    })
+    const options = { homeDirectory: path.join(root, 'home'), systemApplicationsDirectory: path.join(root, 'Applications'), runSystemCommand }
+    const stagedBundlePath = fs.realpathSync(staged)
+    await expect(inspectMacosCodexApp(options)).resolves.toMatchObject({ app: { path: stagedBundlePath } })
+    const currentInstall = { ...options, stagedBundlePath }
+    await expect(inspectMacosCodexApp(currentInstall)).resolves.toEqual({ app: null, detectionFailed: false, detectionError: null })
+    hits = [...hits, other]
+    await expect(inspectMacosCodexApp(currentInstall)).resolves.toMatchObject({ app: { path: fs.realpathSync(other) } })
+    await expect(inspectMacosCodexApp(options)).resolves.toMatchObject({ app: { path: stagedBundlePath } })
+  })
+
   it('inspects canonical Spotlight duplicates only once before trying later candidates', async () => {
     const root = temporaryDirectory()
     const invalidApp = path.join(root, 'Search Results', 'Other.app')

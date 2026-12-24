@@ -172,6 +172,10 @@ export interface InstallMacosDesktopAppOptions {
    * 调用方别再把整个安装包进线路：那样存储桶那一路也会走加速。
    */
   withVendorDownloadRoute?<T>(operation: () => Promise<T>): Promise<T>
+  /** 工作台只新装。每次放入最终位置前复核，跨卷复制后会再调，拒绝原因原样交回。 */
+  beforeNewInstall?(stagedBundlePath?: string): Promise<void>
+  /** 查询目标路径也会让出事件循环，改名紧前再同步确认一次当前会话。 */
+  assertNewInstallCurrent?(): void
   /**
    * 更新：换掉「应用程序」里已经装着的那一份（yoyo 2026-10-27「桌面端更新改」）。缺省 = 只装新的，
    * 名字被占着就停（旧行为）。
@@ -759,10 +763,14 @@ async function placeBundle(
   bundle: string,
   destination: string,
   runProcess: InstallMacosDesktopAppOptions['runProcess'],
+  beforeNewInstall?: (bundle: string) => Promise<void>,
+  assertNewInstallCurrent?: () => void,
 ): Promise<void> {
   const nameTaken = () => new MacosDesktopInstallError(macosDesktopNameTakenMessage(source.applicationName), `${destination} 在安装过程中出现了`)
   // rename 会把一个空目录直接顶掉，所以动手前再看一次：客户的东西一律不覆盖。
+  if (beforeNewInstall) await beforeNewInstall(bundle)
   if (await lstatOrNull(destination)) throw nameTaken()
+  assertNewInstallCurrent?.()
   try {
     await fs.promises.rename(bundle, destination)
     return
@@ -774,7 +782,9 @@ async function placeBundle(
   const temporary = path.posix.join(path.posix.dirname(destination), `${copyNamePrefix(destination)}${randomBytes(6).toString('hex')}`)
   try {
     await runProcess({ executable: '/usr/bin/ditto', argv: [bundle, temporary], timeoutMs: copyTimeoutMs })
+    if (beforeNewInstall) await beforeNewInstall(bundle)
     if (await lstatOrNull(destination)) throw nameTaken()
+    assertNewInstallCurrent?.()
     await fs.promises.rename(temporary, destination)
   } finally {
     await removeTree(temporary).catch(() => undefined)
@@ -791,16 +801,21 @@ function backupNamePrefix(destination: string): string {
  * 这时把挪开的旧版放回原处，返回 true；应用好好在那儿时只删掉挪开后没删成的旧版。只认 replaceBundle
  * 自己起的那种名字，客户的东西碰不到。
  */
-async function recoverInterruptedReplacement(destination: string): Promise<boolean> {
+async function recoverInterruptedReplacement(destination: string, newInstallOnly = false): Promise<boolean> {
   const directory = path.posix.dirname(destination)
   const prefix = backupNamePrefix(destination)
   let entries: string[]
   try {
     entries = await fs.promises.readdir(directory)
-  } catch {
+  } catch (error) {
+    if (newInstallOnly) throw error
     return false
   }
   const backups = entries.filter((entry) => entry.startsWith(prefix) && /^[0-9a-f]{12}$/.test(entry.slice(prefix.length)))
+  // 工作台只允许新装，已有旧版时不能顺带恢复它、删除备份或另装一份。
+  if (newInstallOnly && backups.length) {
+    throw new MacosDesktopInstallError('发现未完成的更新，请先恢复原来的应用后重新检测', '安装位置留有上次更新的备份')
+  }
   let restored = false
   if (backups.length > 0 && !await lstatOrNull(destination)) {
     await fs.promises.rename(path.posix.join(directory, backups.shift()!), destination)
@@ -1173,6 +1188,8 @@ async function unpackFromBucket(
 }
 
 export async function installMacosDesktopApp(options: InstallMacosDesktopAppOptions): Promise<MacosDesktopAppInstallResult> {
+  const freshInstallOnly = Boolean(options.beforeNewInstall || options.assertNewInstallCurrent)
+  if (freshInstallOnly && options.replace) throw new Error('不能同时新装和更新桌面应用')
   const listed = sources[options.tool]
   const architecture = options.architecture
   if (!listed || (architecture !== 'arm64' && architecture !== 'x64')) {
@@ -1263,6 +1280,21 @@ export async function installMacosDesktopApp(options: InstallMacosDesktopAppOpti
     return { version: release.version, bundle }
   }
   const replace = options.replace
+  let checkingNewInstall = false
+  const check = options.beforeNewInstall
+  async function beforeNewInstall(bundle: string): Promise<void> {
+    checkingNewInstall = true
+    if (options.tool === 'codexDesktop') await check?.(path.normalize(bundle))
+    else await check?.()
+    options.signal?.throwIfAborted()
+    checkingNewInstall = false
+  }
+  function assertNewInstallCurrent(): void {
+    checkingNewInstall = true
+    options.signal?.throwIfAborted()
+    options.assertNewInstallCurrent?.()
+    checkingNewInstall = false
+  }
   try {
     const systemApplications = options.systemApplicationsDirectory ?? '/Applications'
     const applications = replace
@@ -1270,7 +1302,7 @@ export async function installMacosDesktopApp(options: InstallMacosDesktopAppOpti
       : await resolveApplicationsDirectory(options.userHome, systemApplications)
     const destination = path.posix.join(applications, bundleName)
     // 上次更新换到一半被打断、应用不见了的，先把旧版放回去：装的时候这就算装好了，不用再下一遍。
-    if (await recoverInterruptedReplacement(destination) && !replace) {
+    if (await recoverInterruptedReplacement(destination, freshInstallOnly) && !replace) {
       const version = await readBundleVersion(destination, options.runProcess)
       if (version) return { version, path: destination }
     }
@@ -1291,7 +1323,9 @@ export async function installMacosDesktopApp(options: InstallMacosDesktopAppOpti
       context = { architecture: packageArchitecture, systemVersion: version }
     }
     stage = 'download'
-    const stagingDirectory = staging
+    // 只在解压之前解析本次私有临时目录，保留其下确定的相对路径。即使包后来被换成
+    // 指向客户应用的符号链接，也不能把链接目标当成本次暂存包排除掉。
+    const stagingDirectory = options.tool === 'codexDesktop' && check ? await fs.promises.realpath(staging) : staging
     // 先从星芒自己的存储桶下；没走通再问官方，只有问官方那一路接加速线路。桶里按芯片分的包和官方那一路一样按
     // 这台 Mac 的芯片挑（context.architecture，packageForHardware），没设它的那几家这就是星芒自己的芯片。
     const fromBucket = await unpackFromBucket(source, context.architecture, context, stagingDirectory, options, readSystemVersion, report, false)
@@ -1325,9 +1359,11 @@ export async function installMacosDesktopApp(options: InstallMacosDesktopAppOpti
       return { version: unpacked.version, path: destination }
     }
     report('installing', '正在放入「应用程序」')
-    await placeBundle(source, unpacked.bundle, destination, options.runProcess)
+    await placeBundle(source, unpacked.bundle, destination, options.runProcess,
+      check ? beforeNewInstall : undefined, freshInstallOnly ? assertNewInstallCurrent : undefined)
     return { version: unpacked.version, path: destination }
   } catch (error) {
+    if (checkingNewInstall) throw error
     // 取消不是装失败：原样交回去，让调用方说「已取消」而不是「没下载下来」。
     if (options.signal?.aborted) throw error
     // 更新没成：除了那两种另有说法的，旧版都原样在，一律说同一句，原因进 detail。

@@ -150,6 +150,8 @@ export interface MacosCodexAppInspectionOptions {
   architecture?: NodeJS.Architecture
   homeDirectory?: string
   systemApplicationsDirectory?: string
+  /** 仅工作台落位前由安装器传入本次已核验的暂存包规范路径。 */
+  stagedBundlePath?: string
   runSystemCommand?: (
     executable: string,
     argv: readonly string[],
@@ -484,6 +486,9 @@ export async function inspectMacosCodexApp(
   const homeDirectory = options.homeDirectory ?? os.homedir()
   const systemApplicationsDirectory = options.systemApplicationsDirectory ?? '/Applications'
   const inspectedPaths = new Set<string>()
+  // Spotlight 可能已经收录待安装的 ChatGPT.app。只跳过这一份，否则会报已安装，
+  // 随后安装器清理暂存目录，客户手里却没有应用。其他目录的同名包照常核验。
+  if (options.stagedBundlePath) inspectedPaths.add(options.stagedBundlePath)
   // The official macOS bundle has shipped under both names. Its stable
   // identity is CFBundleIdentifier=com.openai.codex; the filename is only a
   // LaunchServices presentation detail and must not decide installation state.

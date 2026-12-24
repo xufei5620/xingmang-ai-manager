@@ -2,10 +2,12 @@ import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { verifyAntigravityNewInstall, type AntigravityNewInstallChecks } from './antigravity-cli-installer'
 import {
   antigravityDesktopArtifactOrigin,
   antigravityDesktopFeedOrigin,
   buildAntigravityDesktopFeedUrl,
+  maximumAntigravityDesktopArtifactBytes,
   maximumAntigravityDesktopFeedBytes,
   parseAntigravityDesktopFeed,
   resolveAntigravityDesktopPlatform,
@@ -24,6 +26,7 @@ import {
   type DesktopBucketPackageId,
 } from './desktop-package-bucket'
 import { downloadWithResume, DownloadStalledError, verifyDownloadedFile } from './download-retry'
+import { assertSafeDataFile } from './safe-local-data'
 import { NativeCliPublisherMismatchError, verifyOfficialNativeCliFile } from './trusted-native-cli'
 import type { WindowsCliExecutionMode } from './windows-elevation'
 
@@ -85,7 +88,7 @@ export class AntigravityDesktopNotOfficialError extends Error {
   }
 }
 
-export interface InstallAntigravityDesktopWindowsOptions {
+export interface InstallAntigravityDesktopWindowsOptions extends AntigravityNewInstallChecks {
   /** 跟 resolveWindowsCliExecutionMode 的结论走。 */
   executionMode: WindowsCliExecutionMode
   platform?: NodeJS.Platform
@@ -323,8 +326,16 @@ export async function installAntigravityDesktopWindows(options: InstallAntigravi
     const { sha256Hex } = fetched
     options.signal?.throwIfAborted()
     // What runs must be the bytes whose signature was just checked.
-    if (await hashFile(installerPath, 'sha256') !== sha256Hex) throw new Error('Antigravity 安装包在校验后被修改，未进行安装')
+    const changedMessage = 'Antigravity 安装包在校验后被修改，未进行安装'
+    const assertCurrent = options.beforeNewInstall
+      ? await verifyAntigravityNewInstall(installerPath, sha256Hex, maximumAntigravityDesktopArtifactBytes, changedMessage, options)
+      : undefined
+    if (!assertCurrent && await hashFile(installerPath, 'sha256') !== sha256Hex) throw new Error(changedMessage)
     options.onProgress?.({ phase: 'installing', percent: null })
+    if (assertCurrent) {
+      if (assertSafeDataFile(executablePath, 'Antigravity 程序')) throw new Error('Antigravity 已安装，请重新检测')
+      assertCurrent()
+    }
     try {
       await (options.runInstaller ?? defaultRunInstaller)(installerPath)
     } catch (error) {

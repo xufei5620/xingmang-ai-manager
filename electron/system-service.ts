@@ -571,6 +571,13 @@ export interface SystemService {
   installPythonRuntime(target: RendererMessageTarget): Promise<PythonRuntimeInstallResult>
   installGitRuntime(target: RendererMessageTarget): Promise<GitRuntimeInstallResult>
   installCli(provider: ProviderId, target: RendererMessageTarget, version?: string): Promise<void>
+  /** 仅供工作台主进程按需补齐，不能沿用经典版安装后自动改配置的步骤。 */
+  workbenchInstall?: {
+    installed: ReturnType<typeof createCliInstallService>['workbenchCliInstalled']
+    cli: ReturnType<typeof createCliInstallService>['installWorkbenchCli']
+    claudeDesktop: ReturnType<typeof createExternalClientRouteService>['installWorkbenchClaudeDesktop']
+    codexDesktop: ReturnType<typeof createCodexDesktopService>['installWorkbenchCodexDesktop']
+  }
   cancelCliInstall(provider: ProviderId): InstallCancellationOutcome
   uninstallCli(provider: ProviderId, options?: CliUninstallOptions): Promise<ToolUninstallResult>
   /** 「一键清理」：只删这个工具上次卸载时记下的那几个文件，删前再核对一遍（已知48）。 */
@@ -1226,6 +1233,7 @@ export function createSystemService(
     cachedExternalClients,
     getLastExternalClients,
     installExternalClient,
+    installWorkbenchClaudeDesktop,
     cancelExternalClientInstall,
     launchExternalClient,
     checkExternalClientConnection,
@@ -1278,6 +1286,7 @@ export function createSystemService(
     inspectCodexDesktop,
     inspectCodexDesktopUpdate,
     installCodexDesktop: installCodexDesktopOperation,
+    installWorkbenchCodexDesktop,
     cancelCodexDesktopInstall,
     uninstallCodexDesktop: uninstallCodexDesktopOperation,
     resetCodexDesktop,
@@ -1425,7 +1434,10 @@ export function createSystemService(
   })
 
   // 装和更新命令行工具那一整段在 cli-install-service.ts（#1070 第 2 步）。
-  const { installCli, cancelCliInstall, cleanupInstallLeftovers, measureInstallLeftoversNow, cleanInstallLeftoversNow } = createCliInstallService(context, {
+  const {
+    installCli, installWorkbenchCli, workbenchCliInstalled, cancelCliInstall,
+    cleanupInstallLeftovers, measureInstallLeftoversNow, cleanInstallLeftoversNow,
+  } = createCliInstallService(context, {
     inspectNetworkRegion,
     withToolCertificateHint,
     inspectCliTool,
@@ -1560,6 +1572,12 @@ export function createSystemService(
     installPythonRuntime,
     installGitRuntime,
     installCli,
+    workbenchInstall: {
+      installed: workbenchCliInstalled,
+      cli: installWorkbenchCli,
+      claudeDesktop: installWorkbenchClaudeDesktop,
+      codexDesktop: installWorkbenchCodexDesktop,
+    },
     cancelCliInstall,
     uninstallCli,
     cleanUninstallLeftovers,

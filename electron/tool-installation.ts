@@ -3,6 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { cliCatalog, type ProviderId } from './catalog'
 import { readBoundedUtf8FileSync } from './bounded-file'
+import { isCodexDesktopExecutable } from './codex-desktop'
 import { releaseStagedDarwinCli } from './darwin-cli-staging'
 import { verifyDarwinClaudeNativeExecutable } from './macos-claude'
 import { DarwinCliProvenanceError } from './macos-code-signing'
@@ -26,6 +27,7 @@ import {
 } from './macos-grok'
 import { resolveNpmHomeDirectory, resolveUserNpmrcPath } from './npm-user-prefix'
 import { sameLocalPathIdentity } from './path-identity'
+import { localPathPresentSync } from './safe-local-data'
 import { stageVerifiedNativeCli } from './trusted-native-cli'
 import { isNewerVersion } from './versions'
 import type { WindowsCliExecutionMode } from './windows-elevation'
@@ -64,6 +66,8 @@ export interface ResolveCliInstallationOptions {
   npmExecutable?: string | null
   npmGlobalRoot?: string | null
   platform?: NodeJS.Platform
+  /** 工作台补装前只看本地证据。查不清命令是否存在时不能按缺失处理。 */
+  readOnly?: boolean
   queryNpmRoot?: (npmExecutable: string, env: NodeJS.ProcessEnv) => Promise<string | null>
 }
 
@@ -372,27 +376,52 @@ export function nativeInstallBinDirectories(
 }
 
 function commandCandidates(
-  command: string,
+  provider: ProviderId,
   env: NodeJS.ProcessEnv,
   platform: NodeJS.Platform,
-  explicitPath?: string | null,
-  extraDirectories: readonly string[] = [],
+  options: ResolveCliInstallationOptions,
 ): string[] {
+  const command = cliCatalog[provider].command
   const extensions = platform === 'win32'
     ? ['.cmd', '.exe', '.com', '']
     : ['']
-  const candidates = [explicitPath]
-  const directories = [
-    ...(env.PATH ?? '').split(path.delimiter).filter(Boolean),
-    ...extraDirectories,
-  ]
-  for (const directory of directories) {
-    for (const extension of extensions) {
-      const candidate = path.join(directory, `${command}${extension}`)
+  if (options.readOnly && platform === 'win32') extensions.push('.bat', '.ps1')
+  const candidates: string[] = []
+  let incomplete = false
+  function probe(candidate: string) {
+    if (!options.readOnly) {
       if (isFile(candidate)) candidates.push(candidate)
+      return
+    }
+    try {
+      // 不支持执行的脚本、同名目录都占着命令位置。继续找其它目录，已确认的安装优先。
+      if (!fs.statSync(candidate).isFile() || /\.(bat|ps1)$/i.test(candidate)) {
+        incomplete = true
+      } else if (provider === 'codex' && platform === 'win32' && isCodexDesktopExecutable(candidate)) {
+        // 桌面端自带的 codex.exe 不算独立 CLI，也不能挡住排在它后面的另一份。
+        if (path.basename(candidate).toLowerCase() !== 'codex.exe') incomplete = true
+      } else {
+        candidates.push(candidate)
+      }
+    } catch (error) {
+      // stat 跟随链接，断链和真正缺失都会报 ENOENT。
+      if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT' || localPathPresentSync(candidate)) incomplete = true
     }
   }
-  return uniquePaths(candidates, platform)
+  if (options.executablePath) {
+    if (options.readOnly) probe(options.executablePath)
+    else candidates.push(options.executablePath)
+  }
+  const directories = [
+    ...(env.PATH ?? '').split(path.delimiter).filter(Boolean),
+    ...nativeInstallBinDirectories(env, platform),
+  ]
+  for (const directory of directories) {
+    for (const extension of extensions) probe(path.join(directory, `${command}${extension}`))
+  }
+  const paths = uniquePaths(candidates, platform)
+  if (!paths.length && incomplete) throw new Error('无法确认命令行工具是否已安装。')
+  return paths
 }
 
 function readManifest(packageRoot: string): PackageManifest | null {
@@ -620,17 +649,10 @@ export async function resolveCliInstallation(
 ): Promise<CliInstallation | null> {
   const platform = options.platform ?? process.platform
   const env = commandEnvironment(options.env ?? process.env)
-  const commands = commandCandidates(
-    cliCatalog[provider].command,
-    env,
-    platform,
-    options.executablePath,
-    nativeInstallBinDirectories(env, platform),
-  )
+  const commands = commandCandidates(provider, env, platform, options)
   if (!commands.length) return null
 
-  const npmExecutable = options.npmExecutable
-    ?? await findNpmExecutable(env, commands)
+  const npmExecutable = options.readOnly ? null : options.npmExecutable ?? await findNpmExecutable(env, commands)
   const npmGlobalRoot = options.npmGlobalRoot
     ?? await resolveNpmGlobalRoot(npmExecutable, env, options.queryNpmRoot)
   for (const candidate of packageRootCandidates(provider, commands, env, npmGlobalRoot, platform)) {
@@ -654,7 +676,11 @@ export async function resolveCliInstallation(
     }
   }
 
-  const commandPath = commands[0]
+  // .cmd 只有上面核对过 npm 包才认。认不出的脚本拦住补装，但不能盖住另一份原生程序。
+  const commandPath = options.readOnly && platform === 'win32'
+    ? commands.find(candidate => path.extname(candidate).toLowerCase() !== '.cmd')
+    : commands[0]
+  if (!commandPath) throw new Error('无法确认命令行工具的安装来源。')
   let installDirectory: string
   try {
     installDirectory = fs.realpathSync.native?.(path.dirname(commandPath))

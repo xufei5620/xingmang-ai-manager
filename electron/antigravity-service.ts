@@ -9,6 +9,8 @@ import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
+import { assertNoReparseComponents, assertSafeDataFile, localPathPresentSync } from './safe-local-data'
+import type { WorkbenchToolConfiguration, WorkbenchToolInstallation, WorkbenchToolState } from './workbench-tool-state'
 import type { AntigravityManagedKey } from './account-cli-provisioner'
 import type { AccountSourceTarget } from './account-source-switch'
 import { staleAccountMessage, type QueuedAccountWork } from './account-work-gate'
@@ -17,6 +19,7 @@ import {
   installAntigravityCli,
   resolveAntigravityCliInstallTarget,
   type AntigravityCliInstallTarget,
+  type AntigravityNewInstallChecks,
 } from './antigravity-cli-installer'
 import { verifyDarwinAntigravityCli, type AntigravityCliDarwinProcess } from './antigravity-cli-macos'
 import { resolveAntigravityCliPlatform } from './antigravity-cli-release'
@@ -72,7 +75,7 @@ import { buildPowerShellJsonOutputStatements, powerShellUtf8OutputStatement } fr
 import { buildPowerShellModuleImportStatement } from './powershell-module-imports'
 import { relayRouteSiteIds, relaySiteEndpointIdForBaseUrl, type RelayEndpointId, type RelayRouteSiteId } from './relay-sites'
 import { verifyOfficialNativeCliFile } from './trusted-native-cli'
-import { encodeWindowsPowerShellCommand, launchCliPowerShell, resolveWindowsPowerShellExecutable, type WindowsCliExecutionMode, type WindowsCliLaunchRequest } from './windows-elevation'
+import { encodeWindowsPowerShellCommand, launchCliPowerShell, powerShellLiteral, resolveWindowsPowerShellExecutable, type WindowsCliExecutionMode, type WindowsCliLaunchRequest } from './windows-elevation'
 import { assertWorkspaceDirectory } from './workspace-access'
 import { launchMacosTerminal, type MacosTerminalLaunchPlan } from './macos-platform'
 
@@ -451,6 +454,19 @@ export function buildAntigravityDesktopWindowsProcessScript(): string {
   ].join('\n')
 }
 
+// NSIS 会关闭已运行的应用。这里按名字查所有进程，路径不可读也要拦住。
+// 先列全再筛，避免 Get-Process -Name 把「没有匹配项」和「查询失败」混在一起。
+export function buildAntigravityWindowsInstallProcessScript(target: AntigravityTarget): string {
+  const name = target === 'cli' ? 'agy' : 'Antigravity'
+  return [
+    powerShellUtf8OutputStatement,
+    buildPowerShellModuleImportStatement(['Microsoft.PowerShell.Utility', 'Microsoft.PowerShell.Management']),
+    "$ErrorActionPreference = 'Stop'",
+    `$found = @(Get-Process -ErrorAction Stop | Where-Object { $_.ProcessName -eq ${powerShellLiteral(name)} } | ForEach-Object { $_.Id })`,
+    ...buildPowerShellJsonOutputStatements('ConvertTo-Json -InputObject @($found) -Compress'),
+  ].join('\n')
+}
+
 // FILETIME 从 1601-01-01 起、以 100 纳秒计；减掉到 1970-01-01 的这段换成毫秒，跟 Date.now() 比。
 const fileTimeTicksPerMillisecond = 10_000
 const fileTimeEpochOffsetMilliseconds = 11_644_473_600_000
@@ -741,6 +757,58 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
     }
   }
 
+  // 1.0 的首次盘点不能调用 inspect()。经典版会在探测时异步迁移旧设置。
+  // 工作台只核对本机缓存，选了 Google 来源也没有证据证明已登录或订阅有效。
+  async function workbenchConfiguration(): Promise<WorkbenchToolConfiguration> {
+    try {
+      const owner = deps.accountOwner?.()
+      const baseUrl = deps.gatewayBaseUrl()
+      const values = await readSettings()
+      if (!antigravityGatewayVariableNames.some((name) => values[name] !== undefined)) {
+        return officialSelected() ? 'official' : 'missing'
+      }
+      if (!antigravityEnvironmentLine(values)) return 'custom'
+      if (!owner || officialSelected() || !deps.cachedAccountKeys || deps.gatewayRouteSettled?.() === false) return 'unknown'
+      const keys = await deps.cachedAccountKeys()
+      if (owner !== deps.accountOwner?.() || baseUrl !== deps.gatewayBaseUrl() || officialSelected()) return 'unknown'
+      return isAntigravityEnvironmentCurrent(values, baseUrl, keys) ? 'xingmang' : 'unknown'
+    } catch {
+      return 'unknown'
+    }
+  }
+
+  async function inspectWorkbenchTarget(target: AntigravityTarget): Promise<WorkbenchToolInstallation> {
+    if (!isAntigravitySupported(platform, architecture)) return 'unsupported'
+    if (platform === 'win32' && deps.executionMode !== 'same-user') return 'failed'
+    try {
+      if (target === 'desktop' && platform === 'darwin') {
+        for (const bundle of antigravityDesktopMacCandidates(userHome, deps.systemApplicationsDirectory)) {
+          if (deps.isPlainDirectory ? !deps.isPlainDirectory(bundle) : !localPathPresentSync(bundle)) continue
+          if (!deps.isPlainDirectory) assertNoReparseComponents(bundle, 'Antigravity 应用')
+          await verifyMacDesktop(bundle)
+          return 'installed'
+        }
+        return 'not-detected'
+      }
+      const file = target === 'cli' ? cliTarget()?.executablePath : resolveAntigravityDesktopWindowsExecutable(platform, env, userHome)
+      if (!file) return 'failed'
+      const installed = deps.isPlainFile ? deps.isPlainFile(file) : assertSafeDataFile(file, 'Antigravity 程序')
+      return installed ? 'installed' : 'not-detected'
+    } catch {
+      // 拒绝访问、无法核验应用身份都不能触发「未安装」的补装流程。
+      return 'failed'
+    }
+  }
+
+  async function inspectForWorkbench(): Promise<{ cli: WorkbenchToolState, desktop: WorkbenchToolState }> {
+    const [cli, desktop] = await Promise.all([inspectWorkbenchTarget('cli'), inspectWorkbenchTarget('desktop')])
+    const configuration = cli === 'installed' || desktop === 'installed' ? await workbenchConfiguration() : 'unknown'
+    const state = (installation: WorkbenchToolInstallation): WorkbenchToolState => ({
+      installation, configuration, officialCredentials: 'unknown',
+    })
+    return { cli: state(cli), desktop: state(desktop) }
+  }
+
   async function inspect(): Promise<AntigravityStatus> {
     if (!isAntigravitySupported(platform, architecture)) {
       return { supported: false, cliInstalled: false, desktopInstalled: false, configured: false }
@@ -862,7 +930,7 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
     return { environment, outcome }
   }
 
-  async function installCliNow(onProgress?: (progress: AntigravityProgress) => void): Promise<void> {
+  async function installCliNow(onProgress?: (progress: AntigravityProgress) => void, checks?: AntigravityNewInstallChecks): Promise<void> {
     const installed = await (deps.installCli ?? installAntigravityCli)({
       executionMode: deps.executionMode,
       platform,
@@ -874,6 +942,7 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
       onProgress: (progress) => onProgress?.({ target: 'cli', phase: 'downloading', percent: progress.percent }),
       bucket: { onFallback: (reason) => log('warn', 'antigravity.cli.bucket-fallback', 'Antigravity 命令行存储桶这一路没走通，改去谷歌下载', { reason }) },
       onUserPathFailed: (error) => log('warn', 'antigravity.cli.user-path-failed', 'Antigravity 命令行已装好，没能加进用户 PATH，客户自己开的终端可能找不到 agy', { error }),
+      ...checks,
       ...(deps.withVendorDownloadRoute ? { withVendorDownloadRoute: deps.withVendorDownloadRoute } : {}),
     })
     log('info', 'antigravity.cli.installed', 'Antigravity 命令行已装好', {
@@ -883,7 +952,7 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
     })
   }
 
-  async function installDesktopNow(onProgress?: (progress: AntigravityProgress) => void): Promise<void> {
+  async function installDesktopNow(onProgress?: (progress: AntigravityProgress) => void, checks?: AntigravityNewInstallChecks): Promise<void> {
     // 两个平台都先从存储桶下；为什么没走通只进运行日志（detail 开头是桶里那个包的名字）。
     const bucket = { onFallback: (detail: string) => log('warn', 'antigravity.desktop.bucket-fallback', 'Antigravity 桌面端存储桶这一路没走通，改去谷歌下载', { detail }) }
     if (platform === 'win32') {
@@ -896,6 +965,7 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
         fetchImpl: deps.fetch,
         signal: shutdown.signal,
         onProgress: (progress) => onProgress?.({ target: 'desktop', phase: progress.phase, percent: progress.percent }),
+        ...checks,
         bucket,
         ...(deps.withVendorDownloadRoute ? { withVendorDownloadRoute: deps.withVendorDownloadRoute } : {}),
       })
@@ -904,6 +974,7 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
     }
     const installed = await (deps.installDesktopMac ?? installMacosDesktopApp)({
       tool: 'antigravityDesktop',
+      ...(checks ? { beforeNewInstall: checks.beforeNewInstall, assertNewInstallCurrent: checks.assertNewInstallCurrent } : {}),
       architecture,
       userHome,
       environment: env,
@@ -924,6 +995,123 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
     log('info', 'antigravity.desktop.installed', 'Antigravity 已装好', { version: installed.version })
   }
 
+  // 两个入口使用同一队列和资源锁，但经典版安装之后会签密钥。不得让经典版复用工作台任务再接着写设置。
+  type WorkbenchInstallGate = () => void | Promise<void>
+  const activeInstalls = new Map<AntigravityTarget,
+    { kind: 'classic', task: Promise<void> } | {
+      kind: 'workbench'
+      assertInstallAllowed: WorkbenchInstallGate
+      assertCurrent?: () => void
+      task: Promise<WorkbenchToolState>
+    }>()
+  const otherInstallMessage = 'Antigravity 正在安装，请稍后重新检测'
+
+  function queueInstall<T>(
+    target: AntigravityTarget,
+    task: () => Promise<T>,
+    register: (result: Promise<T>) => void,
+    onProgress?: (progress: AntigravityProgress) => void,
+  ): Promise<T> {
+    const enqueue = () => deps.enqueue(antigravityInstallQueueKey(target), task, {
+      signal: shutdown.signal,
+      waitNotice: {
+        waiting: () => onProgress?.({ target, phase: 'queued', percent: null }),
+        started: () => onProgress?.({ target, phase: 'preparing', percent: null }),
+      },
+    })
+    // enqueue 会同步通知队列监听器和排队中的卡片，回调有可能立刻发起另一次安装。
+    // 先登记本次授权和结果，再在同一轮入队，既不串用另一种授权，也不推迟排队和退出取消。
+    let start!: () => void
+    const result = new Promise<T>((resolve, reject) => {
+      start = () => {
+        try { resolve(enqueue()) } catch (error) { reject(error) }
+      }
+    }).finally(() => activeInstalls.delete(target))
+    register(result)
+    start()
+    return result
+  }
+
+  async function assertStoppedForNewInstall(target: AntigravityTarget): Promise<void> {
+    let running: boolean
+    try {
+      if (platform === 'win32') {
+        const script = buildAntigravityWindowsInstallProcessScript(target)
+        const result = await execute({
+          executable: deps.resolvePowerShellExecutable?.() ?? resolveWindowsPowerShellExecutable(),
+          argv: ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', encodeWindowsPowerShellCommand(script)],
+        }, { env: trustedCommandEnvironment(), trustedOnly: true, timeoutMs: probeTimeoutMs, maxOutputBytes: maximumProbeBytes, windowsHide: true })
+        const found: unknown = JSON.parse(result.stdout)
+        if (!Array.isArray(found)) throw new Error('进程检测结果格式错误')
+        running = found.length > 0
+      } else {
+        const name = target === 'cli' ? 'agy' : 'Antigravity'
+        const result = await execute({ executable: '/bin/ps', argv: ['-axo', 'pid=,comm='] }, {
+          env: commandEnvironment(env), trustedOnly: false, timeoutMs: probeTimeoutMs, maxOutputBytes: 4 * 1024 * 1024,
+        })
+        const processes = result.stdout.trim().split(/\r?\n/).map((line) => /^\s*\d+\s+(.+?)\s*$/.exec(line)?.[1])
+        if (processes.some((entry) => !entry)) throw new Error('进程检测结果格式错误')
+        running = processes.some((entry) => entry && path.posix.basename(entry).toLowerCase() === name.toLowerCase())
+      }
+    } catch (error) {
+      throw new Error('未能确认 Antigravity 的运行状态，请重新检测', { cause: error })
+    }
+    if (running) throw new Error('Antigravity 正在运行，请先退出后再安装')
+  }
+
+  /** 工作台的安装授权只覆盖程序文件和 Windows 命令入口。检测也不能触发经典版的旧设置迁移。 */
+  function installForWorkbench(
+    target: AntigravityTarget,
+    assertInstallAllowed: WorkbenchInstallGate,
+    onProgress?: (progress: AntigravityProgress) => void,
+    assertCurrent?: () => void,
+  ): Promise<WorkbenchToolState> {
+    try {
+      if (target !== 'cli' && target !== 'desktop') throw new Error('未知的 Antigravity 安装项')
+      if (typeof assertInstallAllowed !== 'function') throw new Error('无法确认安装资格，请重试')
+      assertSupported()
+      assertSameUser()
+      shutdown.signal.throwIfAborted()
+      const active = activeInstalls.get(target)
+      if (active?.kind === 'workbench' && active.assertInstallAllowed === assertInstallAllowed && active.assertCurrent === assertCurrent) return active.task
+      if (active) throw new Error(otherInstallMessage)
+
+      async function needsInstall(): Promise<boolean> {
+        shutdown.signal.throwIfAborted()
+        await assertInstallAllowed()
+        shutdown.signal.throwIfAborted()
+        const status = await inspectWorkbenchTarget(target)
+        if (status === 'not-detected') await assertStoppedForNewInstall(target)
+        else if (status !== 'installed') throw new Error('未能检测 Antigravity 的安装状态，请重新检测')
+        // 探测进程、验证签名都可能耗时数秒。期间切换账号或远端停用，不能沿用上一次许可。
+        shutdown.signal.throwIfAborted()
+        await assertInstallAllowed()
+        shutdown.signal.throwIfAborted()
+        return status === 'not-detected'
+      }
+      async function beforeNewInstall(): Promise<void> {
+        if (!await needsInstall()) throw new Error('Antigravity 已安装，请重新检测')
+      }
+      return queueInstall(target, async () => {
+        if (await needsInstall()) {
+          const checks: AntigravityNewInstallChecks = {
+            beforeNewInstall,
+            assertStoppedForNewInstall: () => assertStoppedForNewInstall(target),
+            assertNewInstallCurrent: assertCurrent,
+          }
+          if (target === 'cli') await installCliNow(onProgress, checks)
+          else await installDesktopNow(onProgress, checks)
+        }
+        shutdown.signal.throwIfAborted()
+        const status = (await inspectForWorkbench())[target]
+        if (status.installation !== 'installed') throw new Error('未能确认 Antigravity 已安装，请重新检测')
+        return status
+      }, (task) => activeInstalls.set(target, { kind: 'workbench', assertInstallAllowed, assertCurrent, task }), onProgress)
+    } catch (error) {
+      return Promise.reject(error)
+    }
+  }
+
   /**
    * 装好以后接着写设置。写设置在安装队列外面做：要问账号、签密钥，不该让排在后面的别的安装干等。
    * 设置没写成不算装失败（程序已经在了），那句话交给界面另说。
@@ -935,16 +1123,14 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
   ): Promise<AntigravityInstallResult> {
     if (target !== 'cli' && target !== 'desktop') throw new Error('未知的 Antigravity 安装项')
     assertSupported()
-    // 桌面端要跑谷歌的安装程序，同一时刻只能有一个系统安装程序在跑：排在别的安装后面时卡片写「排队中」，
-    // 轮到了先换回点下去时那句。
     shutdown.signal.throwIfAborted()
-    await deps.enqueue(antigravityInstallQueueKey(target), () => target === 'cli' ? installCliNow(onProgress) : installDesktopNow(onProgress), {
-      signal: shutdown.signal,
-      waitNotice: {
-        waiting: () => onProgress?.({ target, phase: 'queued', percent: null }),
-        started: () => onProgress?.({ target, phase: 'preparing', percent: null }),
-      },
-    })
+    const active = activeInstalls.get(target)
+    if (active?.kind === 'workbench') throw new Error(otherInstallMessage)
+    await (active?.task ?? queueInstall(target,
+      () => target === 'cli' ? installCliNow(onProgress) : installDesktopNow(onProgress),
+      (task) => activeInstalls.set(target, { kind: 'classic', task }),
+      onProgress,
+    ))
     // 系统安装器已经开始时不打断它，等它回来也不再替已退出的应用签密钥、改配置。
     shutdown.signal.throwIfAborted()
     // Mac 上命令行装好了，让客户自己开的终端能直接敲 agy（同以前，只是那一段不再读设置）。
@@ -1458,7 +1644,7 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
     stopChinese()
   }
 
-  return { inspect, install, configure, switchSource, openDesktop, openCli, bindFollowKey, follow, dispose }
+  return { inspect, inspectForWorkbench, installForWorkbench, install, configure, switchSource, openDesktop, openCli, bindFollowKey, follow, dispose }
 }
 
 export type AntigravityService = ReturnType<typeof createAntigravityService>

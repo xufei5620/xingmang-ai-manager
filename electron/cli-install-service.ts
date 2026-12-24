@@ -12,7 +12,7 @@ import path from 'node:path'
 import { createAwakeClock } from './awake-deadline'
 import { readBoundedUtf8File } from './bounded-file'
 import { readBoundedResponseText } from './bounded-response'
-import { cliCatalog, type ProviderId } from './catalog'
+import { cliCatalog, isActiveProviderId, type ActiveProviderId, type ProviderId } from './catalog'
 import {
   cliNativePackageMissingMessage,
   findMissingCliNativePackage,
@@ -111,6 +111,15 @@ const grokBinarySwapSealReason = '正在替换 Grok CLI 可执行文件，中断
 // Windows 上装完 Claude Code 接着顺带装 Git 的那一段接不上取消（第四十批 C），
 // 用界面上别处「停不下来」时的同一句。
 const gitAlongsideClaudeSealReason = '此步骤已无法取消。'
+
+interface WorkbenchInstall {
+  assertAllowed: () => void | Promise<void>
+  terminalInstalled?: () => Promise<boolean>
+  skipped: boolean
+}
+
+// 资格或本机状态已变，不能被当作镜像故障换源再试。
+class WorkbenchInstallStopped extends Error {}
 
 /**
  * 本工具给 Claude Code / Codex / Gemini CLI 的安装、更新、回滚都走 npm。已经由官方
@@ -894,11 +903,13 @@ export interface CliInstallServiceDependencies {
     npmExecutable?: string | null,
     npmGlobalRoot?: string | null,
     executablePath?: string | null,
+    options?: { readOnly?: boolean },
   ) => Promise<{ status: ToolStatus; installation: CliInstallation | null }>
   invalidateCliUpdateCache: (provider: ProviderId) => void
   installGitRuntime: (
     target: RendererMessageTarget,
     onProgress?: (progress: GitRuntimeInstallProgress) => void,
+    assertWorkbenchAllowed?: WorkbenchInstall['assertAllowed'],
   ) => Promise<GitRuntimeInstallResult>
   /** 装完 Codex 时调：换上的新版读不进随包的型号名单，就把写进去的那份收回。 */
   takeBackUnreadableCodexModelCatalog: (trigger: 'cli-installed') => Promise<void>
@@ -961,6 +972,7 @@ export function createCliInstallService(context: ServiceContext, dependencies: C
     provider: ProviderId,
     target: RendererMessageTarget,
     nodeDirectories: readonly string[],
+    workbench?: { check: () => Promise<void>; signal?: AbortSignal },
   ): Promise<string | null> {
     if (process.platform !== 'win32') {
       return findExecutableForService('npm', {
@@ -988,6 +1000,19 @@ export function createCliInstallService(context: ServiceContext, dependencies: C
       )
     }
 
+    const assertWorkbenchCurrent = () => {
+      workbench?.signal?.throwIfAborted()
+      if (target.isDestroyed()) throw new WorkbenchInstallStopped('安装权限或登录状态已变化，请重新检测工具。')
+    }
+    const checkNodeMissing = async () => {
+      if (!workbench) return
+      await workbench.check()
+      if (await findUsableNpm() || await findInstalledExecutable('npm') || await findInstalledExecutable('node')) {
+        throw new WorkbenchInstallStopped('已检测到 Node.js 或 npm，保留现有安装。请检查运行环境后重试。')
+      }
+      assertWorkbenchCurrent()
+    }
+    if (workbench) await checkNodeMissing()
     sendInstallProgress(
       target,
       provider,
@@ -997,8 +1022,11 @@ export function createCliInstallService(context: ServiceContext, dependencies: C
     if (nodeRuntimeInstall.running) throw new Error('Node.js 正在安装中，请等待当前任务完成')
     nodeRuntimeInstall.running = true
     try {
+      const networkRegion = await inspectNetworkRegion()
+      if (workbench) await checkNodeMissing()
       await installNodeRuntimeLts({
-        networkRegion: await inspectNetworkRegion(),
+        networkRegion,
+        ...(workbench ? { signal: workbench.signal, assertWorkbenchAllowed: checkNodeMissing, assertWorkbenchCurrent } : {}),
         temporaryDirectoryMode: windowsExecutionMode,
         ...(serviceOptions.windowsProcessElevated ? { processElevated: true } : {}),
         dependencies: { fetch: downloadFetch },
@@ -1026,31 +1054,75 @@ export function createCliInstallService(context: ServiceContext, dependencies: C
     target: RendererMessageTarget,
     requestedVersion?: string,
     cancellation?: InstallCancellationHandle,
+    workbench?: WorkbenchInstall,
   ): Promise<void> {
     // 已经在装、排队期间被取消、或磁盘根本不够的，一条线路都不要起。
     if (installing.has(provider)) throw new Error(`${cliCatalog[provider].name} 正在安装中`)
     cancellation?.throwIfCancelled()
-    await assertNpmChannelOwnsCli(provider)
+    if (workbench) {
+      await workbench.assertAllowed()
+      const installed = await inspectWorkbenchInstall(provider, workbench)
+      await workbench.assertAllowed()
+      cancellation?.throwIfCancelled()
+      if (target.isDestroyed()) throw new WorkbenchInstallStopped('安装权限或登录状态已变化，请重新检测工具。')
+      if (installed) {
+        workbench.skipped = true
+        sendInstallProgress(target, provider, 'success', `${cliCatalog[provider].name} 已安装，保留现有版本`)
+        return
+      }
+      if (provider === 'grok' && grokInstallStrategyFor(platform) === 'darwin-official-npm') {
+        assertDarwinGrokCanonicalLinkReplaceable(os.homedir())
+      }
+    } else {
+      await assertNpmChannelOwnsCli(provider)
+    }
     // 磁盘快满时 npm 会跑到一半才报 ENOSPC：用户白等几分钟，旧版本还可能已经被
     // 动过。所以一个字节都还没下之前先看一眼盘（读不到空间照常放行）。
     await assertInstallDiskSpace(`${cliCatalog[provider].name} 安装失败`)
     // 手机遥控开着的那份 Codex 锁着要换掉的文件（Windows）：闲着先停掉，正在干活就不换（#1407 P3-3）。
     // 放在一个字节都没动之前，挡下来时旧版原样能用。
-    await releaseRemoteCodex(provider, 'update')
+    if (workbench) {
+      await workbench.assertAllowed()
+      cancellation?.throwIfCancelled()
+    } else {
+      await releaseRemoteCodex(provider, 'update')
+    }
     try {
       if (provider === 'grok' && grokInstallStrategyFor(platform) === 'windows-native') {
-        await runCliInstall(provider, target, requestedVersion, cancellation)
+        await runCliInstall(provider, target, requestedVersion, cancellation, workbench)
       } else {
         await withDownloadAcceleration(
           (message) => sendInstallProgress(target, provider, 'output', message),
-          () => runCliInstall(provider, target, requestedVersion, cancellation),
+          () => runCliInstall(provider, target, requestedVersion, cancellation, workbench),
         )
       }
     } finally {
       // 命令行可能换了版本（更新、退回，装到一半回滚没回干净的也算）：读不进型号名单的话
       // Codex 起不来。趁还没出队就收回，排在后面的那次打开才不会先撞上。
-      if (provider === 'codex') await takeBackUnreadableCodexModelCatalog('cli-installed')
+      if (!workbench && provider === 'codex') await takeBackUnreadableCodexModelCatalog('cli-installed')
     }
+  }
+
+  // 只补缺失的工具。安装不等于允许修改配置、关闭正在使用的进程或覆盖另一份安装。
+  async function inspectWorkbenchInstall(provider: ProviderId, workbench?: WorkbenchInstall): Promise<boolean> {
+    try {
+      // 进入队列后再核对工作台当前命令。用户可在等待期间切换命令或安装到登录 shell 的路径。
+      if (workbench?.terminalInstalled) {
+        const present = await workbench.terminalInstalled()
+        if (present === true) return true
+        if (present !== false) throw new Error('无法确认工具命令。')
+      }
+      // Only inspect local files here. A regular scan can launch a CLI or repair links.
+      const { status, installation } = await inspectCliTool(provider, null, null, undefined, { readOnly: true })
+      if (!status.detectionFailed && !status.unrecognizedInstall && !status.detectionError) {
+        if (status.installed === true) return true
+        if (status.installed === false && !installation && !status.version && !status.path
+          && !status.installSource && !status.installDirectory) return false
+      }
+    } catch {
+      // 探测失败不是未安装。不要把本机路径和底层命令的错误交给工作台。
+    }
+    throw new WorkbenchInstallStopped(`${cliCatalog[provider].name} 检测未完成，请重新检测。`)
   }
 
   /**
@@ -1110,6 +1182,7 @@ export function createCliInstallService(context: ServiceContext, dependencies: C
     target: RendererMessageTarget,
     requestedVersion?: string,
     cancellation?: InstallCancellationHandle,
+    workbench?: WorkbenchInstall,
   ): Promise<void> {
     const grokInstallStrategy = provider === 'grok' ? grokInstallStrategyFor(platform) : null
     if (installing.has(provider)) throw new Error(`${cliCatalog[provider].name} 正在安装中`)
@@ -1131,6 +1204,22 @@ export function createCliInstallService(context: ServiceContext, dependencies: C
       cancellation?.throwIfCancelled()
       cancellation?.seal(reason)
     }
+    async function beforeWorkbenchStep() {
+      if (!workbench) return
+      cancellation?.throwIfCancelled()
+      try {
+        await workbench.assertAllowed()
+      } catch {
+        throw new WorkbenchInstallStopped('当前无法继续安装，请确认账号和安装权限。')
+      }
+      // Account checks may wait for the network. Recheck the destination after that wait.
+      const present = await inspectWorkbenchInstall(provider, workbench)
+      cancellation?.throwIfCancelled()
+      if (target.isDestroyed()) throw new WorkbenchInstallStopped('登录状态已变化，请重新检测工具。')
+      if (present || (occupancyProbeRoot && fs.existsSync(occupancyProbeRoot))) {
+        throw new WorkbenchInstallStopped(`${definition.name} 安装状态已变化，请重新检测。`)
+      }
+    }
     try {
       // 装哪个版本由主进程决定:调用方点名(回滚)优先,其次看设置里的
       // 「总是安装最新版」,再次才是名单里的推荐版本。名单为空的工具落回
@@ -1143,13 +1232,15 @@ export function createCliInstallService(context: ServiceContext, dependencies: C
       if (provider === 'grok') {
         // Grok 不走下面按 npm 目录读 package.json 的那一套,更新前的版本只能问它自己。
         // 读不出来就不记这一笔,「退回」只是不出现,不影响这次更新。
-        versionBeforeUpdate = await readInstalledCliVersion(provider)
+        if (!workbench) versionBeforeUpdate = await readInstalledCliVersion(provider)
         if (grokInstallStrategy === 'external') {
           throw new Error('当前平台不支持 Grok CLI 一键安装')
         }
         if (grokInstallStrategy === 'windows-native') {
           const sameUserInstall = windowsExecutionMode === 'same-user'
           const installedBefore = await findInstalledExecutable(definition.command)
+          if (workbench && installedBefore) throw new WorkbenchInstallStopped('Grok CLI 安装状态已变化，请重新检测。')
+          if (workbench) await beforeWorkbenchStep()
           sendInstallProgress(
             target,
             provider,
@@ -1215,6 +1306,7 @@ export function createCliInstallService(context: ServiceContext, dependencies: C
           cancellation?.throwIfCancelled()
           // 从换文件到核对装好的这份，一直封着不让取消（B03）：以前换完就放开，核对时点取消，界面说还是旧版，
           // 这边却接着记成新版装好了。核对不过由安装器退回原来的三个文件。
+          if (workbench) await beforeWorkbenchStep()
           cancellation?.seal(grokBinarySwapSealReason)
           sendInstallProgress(
             target,
@@ -1259,12 +1351,14 @@ export function createCliInstallService(context: ServiceContext, dependencies: C
       // 代装的那份 Node.js 旧了，先换成钉的那版再找 npm（D86），这次装工具就用上新的。Windows 上什么都不做。
       // 换的时候没人在用它：单独装 Node.js、装卸别的命令行工具都跟这一项排在同一条道上（npm、runtime）。别的工具
       // 这时可能正在打开（打开不等别家的安装），但交给终端的 PATH 里没有代装的这一份，换的那一下又是目录整体改名。
-      await refreshOutdatedManagedNodeRuntime(cancellation?.signal)
+      if (!workbench) await refreshOutdatedManagedNodeRuntime(cancellation?.signal)
       cancellation?.throwIfCancelled()
       // Mac 上客户自己那份 Node.js 太旧时用代下的那份装：npm 用它自带的，跑 npm 的环境也把它
       // 排最前，npm 和工具的安装脚本都靠 `#!/usr/bin/env node` 找 node（第三十四批 A）。
       const nodeDirectories = await preferredNodeDirectories()
-      const npmExecutable = await findNpmForCliInstall(provider, target, nodeDirectories)
+      const npmExecutable = await findNpmForCliInstall(provider, target, nodeDirectories,
+        workbench ? { check: beforeWorkbenchStep, signal: cancellation?.signal } : undefined)
+      if (workbench) await beforeWorkbenchStep()
       let installPrefix: string | null = null
       if (process.platform === 'win32' && windowsExecutionMode === 'trusted-only') {
         managedNpmLayout = await ensureManagedNpmLayout()
@@ -1315,6 +1409,7 @@ export function createCliInstallService(context: ServiceContext, dependencies: C
             : null
         }
         if (occupancyProbeRoot && fs.existsSync(occupancyProbeRoot)) {
+          if (workbench) throw new WorkbenchInstallStopped(`${definition.name} 安装目录已存在，请重新检测。`)
           updatingExistingInstall = true
           versionBeforeUpdate = await readPackageManifestVersion(
             path.join(occupancyProbeRoot, 'package.json'),
@@ -1347,6 +1442,7 @@ export function createCliInstallService(context: ServiceContext, dependencies: C
         undefined,
         { stage: 'version' },
       )
+      if (workbench) await beforeWorkbenchStep()
       const trustedRelease = await resolveCliInstallRelease(provider, {
         version: versionChoice.version,
         fetchNpmRelease: (registry, packageName, version) => (
@@ -1429,6 +1525,11 @@ export function createCliInstallService(context: ServiceContext, dependencies: C
         const abortSignal = cancellation && signal
           ? AbortSignal.any([cancellation.signal, signal])
           : cancellation?.signal ?? signal
+        const env = {
+          ...await resolveNpmBaseEnvironment(trustedOnly),
+          ...await resolveNpmProxyVariables(),
+        }
+        if (workbench) await beforeWorkbenchStep()
         return executeCommand({
           executable: npmExecutable,
           argv: [
@@ -1440,10 +1541,7 @@ export function createCliInstallService(context: ServiceContext, dependencies: C
           ],
           windowsPackageManager: 'npm',
         }, {
-          env: {
-            ...await resolveNpmBaseEnvironment(trustedOnly),
-            ...await resolveNpmProxyVariables(),
-          },
+          env,
           trustedOnly,
           trustedPaths: managedNpmLayout
             ? [npmUserConfig, transaction]
@@ -1555,7 +1653,7 @@ export function createCliInstallService(context: ServiceContext, dependencies: C
       try {
         await resolveDependencyGraph(npmOfficialRegistry, officialResolution, officialCache)
       } catch (error) {
-        if (isInstallCancelledError(error)) throw error
+        if (error instanceof WorkbenchInstallStopped || isInstallCancelledError(error)) throw error
         cancellation?.throwIfCancelled()
         const raw = describeNpmCommandFailure(error)
         const reason = npmSourceFailure(redactCommandText(raw), { commandFailed: isNpmExitFailure(error) })
@@ -1583,6 +1681,7 @@ export function createCliInstallService(context: ServiceContext, dependencies: C
       let verification: Awaited<ReturnType<typeof inspectCliTool>> | null = null
       for (const [index, registry] of registries.entries()) {
         cancellation?.throwIfCancelled()
+        if (workbench && index > 0) await beforeWorkbenchStep()
         if (index > 0) {
           sendInstallProgress(
             target,
@@ -1702,6 +1801,7 @@ export function createCliInstallService(context: ServiceContext, dependencies: C
             '--offline',
             `--registry=${registry}`,
           ], resolution, cache).then(() => undefined)
+          if (workbench && !attemptPrefix) await beforeWorkbenchStep()
           if (provider === 'grok' && grokInstallStrategy === 'darwin-official-npm') {
             verification = await runDarwinGrokPostInstallTransaction({
               homeDirectory: os.homedir(),
@@ -1765,7 +1865,7 @@ export function createCliInstallService(context: ServiceContext, dependencies: C
           installed = true
           break
         } catch (error) {
-          if (error instanceof GrokLinkRollbackError || isInstallCancelledError(error)) throw error
+          if (error instanceof WorkbenchInstallStopped || error instanceof GrokLinkRollbackError || isInstallCancelledError(error)) throw error
           cancellation?.throwIfCancelled()
           const detail = describeNpmCommandFailure(error)
           const label = registry === npmMirrorRegistry ? '国内 npm 镜像' : 'npm 官方源'
@@ -1824,6 +1924,7 @@ export function createCliInstallService(context: ServiceContext, dependencies: C
       const grokPostInstallVerified = provider === 'grok'
         && (grokInstallStrategy === 'darwin-official-npm' || grokInstallStrategy === 'linux-official-npm')
       if (managedNpmLayout && managedNpmTransaction && installPrefix) {
+        if (workbench) await beforeWorkbenchStep()
         sealCommit(managedPrefixSwapSealReason)
         let promotion: ManagedNpmReplaceResult | null = null
         try {
@@ -1891,7 +1992,10 @@ export function createCliInstallService(context: ServiceContext, dependencies: C
         throw new Error(`${definition.name} npm 命令已结束，但未在托管目录识别到有效安装和版本`)
       }
       // npm 每次安装都会把 .ps1 启动文件重新写回来，所以装完、更新完都要再清一遍。
-      if (verification?.installation) await cliTerminalAccess.prepare({ provider, installation: verification.installation }, 'install')
+      // 经典版会顺带维护登录脚本、PATH 和命令入口。工作台只补工具，不能把本次授权交给后台任务。
+      if (!workbench && verification?.installation) {
+        await cliTerminalAccess.prepare({ provider, installation: verification.installation }, 'install')
+      }
       await recordCliUpdate(provider, versionBeforeUpdate, verification?.status.version ?? null, versionChoice.source === 'requested')
       sendInstallProgress(
         target,
@@ -1937,7 +2041,51 @@ export function createCliInstallService(context: ServiceContext, dependencies: C
     }
   }
 
+  const workbenchInstalls = new Map<ProviderId, { policy: WorkbenchInstall; result: Promise<void> }>()
+
+  function installWorkbenchCli(
+    provider: ActiveProviderId,
+    target: RendererMessageTarget,
+    assertInstallAllowed: WorkbenchInstall['assertAllowed'],
+    terminalInstalled?: WorkbenchInstall['terminalInstalled'],
+  ): Promise<void> {
+    if (!isActiveProviderId(provider) || typeof assertInstallAllowed !== 'function') {
+      return Promise.reject(new Error('当前工具不支持安装。'))
+    }
+    const existing = workbenchInstalls.get(provider)
+    if (existing?.policy.assertAllowed === assertInstallAllowed
+      && existing.policy.terminalInstalled === terminalInstalled) return existing.result
+    const key = `cli:install:${provider}`
+    const queue = installationQueue.snapshot()
+    if (existing || installCancellations.has(key) || queue.activeKeys.includes(key) || queue.pendingKeys.includes(key)) {
+      return Promise.reject(new Error(`${cliCatalog[provider].name} 正在安装中`))
+    }
+    const policy = { assertAllowed: assertInstallAllowed, terminalInstalled, skipped: false }
+    // enqueue 会同步通知队列监听器。通知前先占位，防止回调重入经典安装，借用同一个队列键。
+    // 仍在本轮登记取消句柄，不能延迟到下一个微任务才排队。
+    let start!: () => void
+    const result = new Promise<void>((resolve, reject) => {
+      start = () => {
+        try {
+          resolve(queueCliInstall(provider, target, undefined, policy))
+        } catch (error) {
+          reject(error)
+        }
+      }
+    }).finally(() => workbenchInstalls.delete(provider))
+    workbenchInstalls.set(provider, { policy, result })
+    start()
+    return result
+  }
+
   function installCli(provider: ProviderId, target: RendererMessageTarget, version?: string): Promise<void> {
+    if (workbenchInstalls.has(provider)) return Promise.reject(new Error(`${cliCatalog[provider].name} 正在安装中`))
+    return queueCliInstall(provider, target, version)
+  }
+
+  function queueCliInstall(
+    provider: ProviderId, target: RendererMessageTarget, version?: string, workbench?: WorkbenchInstall,
+  ): Promise<void> {
     // 队列 key 刻意不含版本:同一个工具的两次安装必须串行(I11),
     // 让「更新」和「回到推荐版本」同时跑会互相看到半完成的全局目录。
     const key = `cli:install:${provider}`
@@ -1964,7 +2112,7 @@ export function createCliInstallService(context: ServiceContext, dependencies: C
       key,
       () => {
         started = true
-        return installCliOperation(provider, target, version, cancellation)
+        return installCliOperation(provider, target, version, cancellation, workbench)
       },
       {
         signal: cancellation.signal,
@@ -1984,15 +2132,19 @@ export function createCliInstallService(context: ServiceContext, dependencies: C
     })
     // 装好一次顺手清掉以前中途被打断的残留：这次自己的临时目录已经在 finally 里删了，
     // 剩下的只会是更早的。排在队列末尾，不拖慢这次安装的完成提示。
-    void finished.then(() => cleanupInstallLeftovers(), () => undefined)
+    void finished.then(() => workbench?.skipped ? undefined : cleanupInstallLeftovers(), () => undefined)
     // Windows 上 Claude Code 靠 Git 自带的 bash 跑技能和插件里的命令。Claude Code 自己
     // 那一项出队之后才排 Git：Git 跟装 Claude Code 在队列里占同一条道（npm、runtime），在队列任务里再入队会互相等死。
     if (provider !== 'claude' || platform !== 'win32') return finished.finally(() => cancellation.release())
-    return finishClaudeInstallWithGit(finished, cancellation, () => installGitAlongsideClaude(
-      () => installGitRuntime(target, (progress) => sendInstallProgress(
-        target, provider, 'output', progress.message, progress.percent ?? undefined)),
-      (message) => sendInstallProgress(target, provider, 'output', message),
-    ))
+    return finishClaudeInstallWithGit(finished, cancellation, async () => {
+      if (workbench?.skipped) return
+      if (workbench) await workbench.assertAllowed()
+      await installGitAlongsideClaude(
+        () => installGitRuntime(target, (progress) => sendInstallProgress(
+          target, provider, 'output', progress.message, progress.percent ?? undefined), workbench?.assertAllowed),
+        (message) => sendInstallProgress(target, provider, 'output', message),
+      )
+    })
   }
 
   function resolveInstallLeftoverLocations(): InstallLeftoverLocation[] {
@@ -2084,5 +2236,13 @@ export function createCliInstallService(context: ServiceContext, dependencies: C
     return installCancellations.cancel(`cli:install:${provider}`)
   }
 
-  return { installCli, cancelCliInstall, cleanupInstallLeftovers, measureInstallLeftoversNow, cleanInstallLeftoversNow }
+  async function workbenchCliInstalled(provider: ActiveProviderId): Promise<boolean> {
+    if (!isActiveProviderId(provider)) throw new Error('当前工具不支持检测。')
+    return inspectWorkbenchInstall(provider)
+  }
+
+  return {
+    installCli, installWorkbenchCli, workbenchCliInstalled, cancelCliInstall,
+    cleanupInstallLeftovers, measureInstallLeftoversNow, cleanInstallLeftoversNow,
+  }
 }

@@ -35,6 +35,7 @@ const {
   parseCodexDesktopSessionProcessIds,
 } = compiled('codex-desktop-service')
 const { parseCodexDesktopPackageProbeJson, parseWindowsProcessesJson } = compiled('codex-desktop')
+const { buildAntigravityDesktopWindowsProcessScript, buildAntigravityWindowsInstallProcessScript, parseAntigravityDesktopWindowsProcesses } = compiled('antigravity-service')
 const { windowsExternalClientInventoryScript } = compiled('external-client-runtime')
 const { encodeWindowsPowerShellCommand, resolveWindowsPowerShellExecutable } = compiled('windows-elevation')
 const { trustedCommandEnvironment, windowsSystemExecutable } = compiled('command-runner')
@@ -81,6 +82,69 @@ const constrainedWrapper = "$ExecutionContext.SessionState.LanguageMode = 'Const
 
 function runConstrained(script) {
   return runPowerShell(['-Command', constrainedWrapper], { ...trustedCommandEnvironment(), XINGMANG_CONSTRAINED_SCRIPT: script })
+}
+
+// Installation needs an explicit empty list. A failed query must never look
+// empty, and a package helper or a copy outside the expected folder can still
+// be using the files. Functions shadow both cmdlets after Import-Module too.
+async function checkWorkbenchInstallProcessProbes() {
+  const mocks = String.raw`
+function Get-Process {
+  [CmdletBinding()] param()
+  if ($scenario -eq 'failed') { Write-Error 'mock process listing failed' }
+  if ($scenario -eq 'running') {
+    @{ Id = 301; ProcessName = 'AGY'; Path = $null }
+    @{ Id = 302; ProcessName = 'Antigravity'; Path = 'D:\Elsewhere\Antigravity.exe' }
+    @{ Id = 303; ProcessName = 'antigravity'; Path = $null }
+    @{ Id = 304; ProcessName = 'AntigravityHelper' }
+  }
+}
+function Get-CimInstance {
+  [CmdletBinding()] param([string]$ClassName, [string]$Filter)
+  if ($ClassName -ne 'Win32_Process') { throw 'unexpected query' }
+  if ($Filter -eq "ProcessId=$PID") { return @{ SessionId = 27 } }
+  if ($Filter -notmatch '^SessionId=(\d+)$') { throw 'expected a session filter' }
+  $session = [int]$Matches[1]
+  if ($scenario -eq 'failed') { Write-Error 'mock process listing failed' }
+  if ($scenario -eq 'unknown') { return @{ ProcessId = 405; SessionId = $session; Name = 'ChatGPT.exe' } }
+  if ($scenario -eq 'running') {
+    $app = 'C:\模拟\WindowsApps\OpenAI.Codex_26.715.0.0_x64__id\app\'
+    @{ ProcessId = 401; SessionId = $session; Name = 'ChatGPT.exe'; CommandLine = ('"' + $app + 'ChatGPT.exe" --type=renderer') }
+    @{ ProcessId = 402; SessionId = $session; ExecutablePath = ($app + 'resources\rg.exe') }
+    @{ ProcessId = 403; SessionId = ($session + 1); ExecutablePath = ($app + 'ChatGPT.exe') }
+    @{ ProcessId = 404; SessionId = $session; ExecutablePath = 'C:\Other\unrelated.exe' }
+  }
+}
+`
+  const app = 'C:\\模拟\\WindowsApps\\OpenAI.Codex_26.715.0.0_x64__id\\app\\'
+  for (const [name, probe, running] of [
+    ['agy', buildAntigravityWindowsInstallProcessScript('cli'), [301]],
+    ['Antigravity', buildAntigravityWindowsInstallProcessScript('desktop'), [302, 303]],
+    ['Codex', buildCodexDesktopSessionProcessProbeScript('workbench'), [
+      { ProcessId: 401, ExecutablePath: app + 'ChatGPT.exe' },
+      { ProcessId: 402, ExecutablePath: app + 'resources\\rg.exe' },
+    ]],
+  ]) {
+    const codex = name === 'Codex'
+    const script = `${mocks}
+      foreach ($scenario in @('empty', 'running', 'failed'${codex ? ", 'unknown'" : ''})) {
+        try { & { ${probe} } } catch { 'refused: ' + $_.Exception.Message }
+      }
+    `
+    for (const mode of ['FullLanguage', 'ConstrainedLanguage']) {
+      const label = `${name} in ${mode}`
+      const output = mode === 'ConstrainedLanguage'
+        ? await runConstrained(script)
+        : await runPowerShell(codex ? ['-Command', script] : ['-EncodedCommand', encodeWindowsPowerShellCommand(script)], trustedCommandEnvironment())
+      if (mode === 'ConstrainedLanguage') assert.match(output, /^[\x00-\x7F]+$/, label)
+      const [empty, found, ...errors] = output.trim().split(/\r?\n/)
+      assert.deepEqual(JSON.parse(empty), [], label)
+      assert.deepEqual(JSON.parse(found), running, label)
+      const refused = ['refused: mock process listing failed']
+      if (codex) refused.push('refused: Codex desktop install probe: missing executable path')
+      assert.deepEqual(errors, refused, label)
+    }
+  }
 }
 
 const codexProcessMocks = String.raw`
@@ -142,6 +206,7 @@ const externalClientSubjects = {
 }
 
 const checks = [
+  ['workbench installation distinguishes empty, running and failed process listings in both language modes', checkWorkbenchInstallProcessProbes],
   ['Codex process probe reads this session and emits bounded JSON', async () => {
     const output = await runScript(buildCodexDesktopProcessProbeScript())
     if (output.trim()) assert.doesNotThrow(() => JSON.parse(output))
@@ -1271,8 +1336,6 @@ function runLaunchBroker(shell, script, cwd) {
     child.stdin?.end()
   })
 }
-
-const { buildAntigravityDesktopWindowsProcessScript, parseAntigravityDesktopWindowsProcesses } = compiled('antigravity-service')
 
 // Before opening the Antigravity desktop app the main process asks whether this
 // very Antigravity.exe is already running: a second copy exits at once and the

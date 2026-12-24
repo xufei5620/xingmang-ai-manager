@@ -32,7 +32,7 @@ import {
   macosDesktopUpdateFailedMessage,
   macosLegacyChatgptMessage,
 } from './macos-desktop-install-failure'
-import { managedProductRoot } from './managed-cli-paths'
+import * as managedPaths from './managed-cli-paths'
 
 // The real bucket download runs; the spy only lets a test read back what the installer handed it.
 vi.mock('./desktop-package-bucket', async (importOriginal) => {
@@ -230,7 +230,7 @@ function onAnotherVolume(): void {
 }
 
 function stagingLeftovers(home: string): string[] {
-  const parent = path.posix.join(managedProductRoot({ HOME: home }, 'darwin'), 'DesktopApps')
+  const parent = path.posix.join(managedPaths.managedProductRoot({ HOME: home }, 'darwin'), 'DesktopApps')
   return fs.existsSync(parent) ? fs.readdirSync(parent) : []
 }
 
@@ -330,7 +330,7 @@ describe('macOS desktop app installer', () => {
   it.skipIf(process.platform === 'win32')('downloads the official package, verifies its Developer ID and Gatekeeper verdict, then moves it into Applications', async () => {
     const f = setup()
     // Left behind by an interrupted earlier run: cleaned up before this one starts.
-    const staleParent = path.posix.join(managedProductRoot({ HOME: f.home }, 'darwin'), 'DesktopApps')
+    const staleParent = path.posix.join(managedPaths.managedProductRoot({ HOME: f.home }, 'darwin'), 'DesktopApps')
     fs.mkdirSync(path.posix.join(staleParent, 'staging-stale'), { recursive: true })
 
     const installed = await installMacosDesktopApp(f.options)
@@ -957,6 +957,22 @@ function signingRequirement(plans: MacosDesktopAppProcess[]): string {
 }
 
 describe('macOS installer for Claude Desktop and the Codex desktop app', () => {
+  it.each(['vendor', 'bucket'])('passes the verified %s bundle path to the current Codex pre-placement check', async (source) => {
+    const checked: string[] = []
+    const f = source === 'bucket' ? bucketSetup('codexDesktop') : vendorSetup('codexDesktop')
+    f.options.beforeNewInstall = async (stagedBundlePath) => {
+      const verified = f.plans.find(plan => plan.executable === '/usr/bin/codesign')?.argv.at(-1)
+      expect(verified).toBeDefined()
+      expect(stagedBundlePath).toBe(fs.realpathSync(verified!))
+      expect(stagedBundlePath?.split(path.sep).includes('bucket')).toBe(source === 'bucket')
+      checked.push(stagedBundlePath!)
+    }
+    if (process.platform === 'win32') vi.spyOn(managedPaths, 'managedProductRoot').mockReturnValue(path.join(f.home, 'staging'))
+    await expect(installMacosDesktopApp(f.options)).resolves.toMatchObject({ path: path.posix.join(f.applications, 'ChatGPT.app') })
+    expect(checked).toHaveLength(1)
+    expect(fs.existsSync(checked[0])).toBe(false)
+  })
+
   it('holds each vendor to its own hosts, redirects included', async () => {
     const elsewhere = (async () => redirect('https://example.com/package.zip')) as typeof globalThis.fetch
     await expect(fetchMacosDesktopResource('claudeDesktop', claudePackageUrl(), {}, elsewhere)).rejects.toThrow('example.com')
@@ -1386,6 +1402,63 @@ function bucketSetup(
 }
 
 describe('macOS installer for the Antigravity desktop app', () => {
+  it.each([false, true])('rechecks the live session after the last destination lookup (cross-volume: %s)', async (crossVolume) => {
+    if (crossVolume) onAnotherVolume()
+    const refused = new Error('登录状态已变化')
+    const lookups = vi.spyOn(fs.promises, 'lstat')
+    let checkedAt = 0
+    let attempts = 0
+    const f = vendorSetup('antigravityDesktop', {}, {
+      beforeNewInstall: async () => { checkedAt = lookups.mock.calls.length },
+      assertNewInstallCurrent: () => {
+        expect(lookups.mock.calls.length).toBeGreaterThan(checkedAt)
+        expect(lookups.mock.calls.at(-1)?.[0]).toBe(path.posix.join(f.applications, 'Antigravity.app'))
+        attempts++
+        if (!crossVolume || attempts === 2) throw refused
+      },
+    })
+    // Windows 测试目录是盘符路径，不能当作 Mac 的 HOME，暂存位置仍限于本用例的临时目录。
+    if (process.platform === 'win32') vi.spyOn(managedPaths, 'managedProductRoot').mockReturnValue(path.join(f.home, 'staging'))
+    await expect(installMacosDesktopApp(f.options)).rejects.toBe(refused)
+    expect(attempts).toBe(crossVolume ? 2 : 1)
+    expect(fs.readdirSync(f.applications)).toEqual([])
+    expect(stagingLeftovers(f.home)).toEqual([])
+  })
+
+  it.skipIf(process.platform === 'win32').each([false, true])('forwards the final fresh-install refusal without placing an app (cross-volume: %s)', async (crossVolume) => {
+    if (crossVolume) onAnotherVolume()
+    const refused = new Error('安装资格已变化')
+    const beforeNewInstall = vi.fn(async () => {
+      if (!crossVolume || beforeNewInstall.mock.calls.length === 2) throw refused
+    })
+    const f = vendorSetup('antigravityDesktop', {}, { beforeNewInstall })
+    await expect(installMacosDesktopApp(f.options)).rejects.toBe(refused)
+    expect(beforeNewInstall).toHaveBeenCalledTimes(crossVolume ? 2 : 1)
+    expect(f.plans.some((plan) => plan.executable === '/usr/sbin/spctl')).toBe(true)
+    expect(fs.readdirSync(f.applications)).toEqual([])
+    expect(stagingLeftovers(f.home)).toEqual([])
+  })
+
+  it('refuses to mix a workbench fresh install with an in-place update', async () => {
+    const f = vendorSetup('antigravityDesktop', {}, {
+      beforeNewInstall: async () => undefined,
+      replace: { installedPath: '/Applications/Antigravity.app', installedVersion: '1.0', beforeReplace: async () => undefined },
+    })
+    await expect(installMacosDesktopApp(f.options)).rejects.toThrow('不能同时')
+    expect(f.requested).toEqual([])
+    expect(f.plans).toEqual([])
+  })
+
+  it('leaves an interrupted update intact instead of installing over it or restoring it implicitly', async () => {
+    const f = vendorSetup('antigravityDesktop', {}, { beforeNewInstall: vi.fn() })
+    const backup = '.Antigravity.app.xingmang-old-0123456789ab'
+    fs.mkdirSync(path.join(f.applications, backup))
+    await expect(installMacosDesktopApp(f.options)).rejects.toThrow('未完成的更新')
+    expect(fs.readdirSync(f.applications)).toEqual([backup])
+    expect(f.requested).toEqual([])
+    expect(f.plans).toEqual([])
+  })
+
   const feedFor = (architecture: string) => `${antigravityDesktopFeedOrigin}/manifest/latest-${architecture}-mac.yml`
 
   it('holds Antigravity to Google\'s feed path and package bucket, redirects included', async () => {

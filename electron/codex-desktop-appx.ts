@@ -59,9 +59,15 @@ function validatePackagePath(packagePath: string, product: WindowsAppxProduct): 
   }
 }
 
+// 工作台只获准安装。即使下载或等待授权时客户打开了应用，也让系统报告占用，不能替客户关掉。
+function shutdownArgument(forbidShutdown: boolean): string {
+  return forbidShutdown ? '' : ' -ForceApplicationShutdown'
+}
+
 /** Called only after the download's hash, product, publisher, version and architecture checks. */
 export function buildCodexAppxElevationScript(
   packagePath: string, sha256Base64: string, contentLength?: number, product: WindowsAppxProduct = codexAppxProduct,
+  forbidShutdown = false,
 ): string {
   validatePackagePath(packagePath, product)
   const slug = productSlug(product)
@@ -111,7 +117,7 @@ export function buildCodexAppxElevationScript(
     // Matching bytes bind every pre-UAC metadata check; Add-AppxPackage enforces the
     // Microsoft package signature. No AllowUnsigned, trust-store, or policy bypass.
     "    Import-Module -Name (Join-Path $PSHOME 'Modules\\Appx\\Appx.psd1') -ErrorAction Stop",
-    '    Add-AppxPackage -Path $payload -ForceApplicationShutdown -ErrorAction Stop',
+    `    Add-AppxPackage -Path $payload${shutdownArgument(forbidShutdown)} -ErrorAction Stop`,
     '    $result = 0',
     '  }',
     '} catch { if ($result -ne 13) { $result = 1603 } } finally {',
@@ -128,9 +134,10 @@ export function buildCodexAppxElevationScript(
 
 export function buildCodexAppxUacBrokerScript(
   powershell: string, packagePath: string, sha256Base64: string, contentLength?: number, product: WindowsAppxProduct = codexAppxProduct,
+  forbidShutdown = false,
 ): string {
   if (!path.win32.isAbsolute(powershell) || !/[\\/]powershell\.exe$/i.test(powershell)) throw new Error(`${productSlug(product)} UAC 需要系统 Windows PowerShell`)
-  const installer = buildCodexAppxElevationScript(packagePath, sha256Base64, contentLength, product)
+  const installer = buildCodexAppxElevationScript(packagePath, sha256Base64, contentLength, product, forbidShutdown)
   return [
     "$ErrorActionPreference = 'Stop'",
     '$OutputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)',
@@ -155,7 +162,14 @@ export function buildCodexAppxUacBrokerScript(
   ].join('\n')
 }
 
-interface CodexAppxInstallOptions { sha256Base64: string; contentLength?: number; onElevationRequired?: () => void }
+interface CodexAppxInstallOptions {
+  sha256Base64: string
+  contentLength?: number
+  onElevationRequired?: () => void
+  /** 普通安装返回时，资格或本机状态都可能变了。复核拒绝时不提示授权，也不启动代理。 */
+  beforeElevation?: () => void | Promise<void>
+  forbidShutdown?: boolean
+}
 interface WindowsAppxInstallOptions extends CodexAppxInstallOptions { product: WindowsAppxProduct }
 interface CodexAppxInstallDependencies {
   resolvePowerShell: () => string
@@ -187,14 +201,14 @@ export async function addCodexDesktopPackage(
 export async function addWindowsDesktopAppxPackage(
   packagePath: string, options: WindowsAppxInstallOptions, dependencies: CodexAppxInstallDependencies = defaultDependencies,
 ): Promise<void> {
-  const { product } = options
+  const { product, forbidShutdown = false } = options
   validatePackagePath(packagePath, product)
   const powershell = dependencies.resolvePowerShell()
-  const broker = buildCodexAppxUacBrokerScript(powershell, packagePath, options.sha256Base64, options.contentLength, product)
+  const broker = buildCodexAppxUacBrokerScript(powershell, packagePath, options.sha256Base64, options.contentLength, product, forbidShutdown)
   const script = [
     '$OutputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)',
     "$ErrorActionPreference = 'Stop'",
-    `Add-AppxPackage -Path ${powerShellLiteral(packagePath)} -ForceApplicationShutdown -ErrorAction Stop`,
+    `Add-AppxPackage -Path ${powerShellLiteral(packagePath)}${shutdownArgument(forbidShutdown)} -ErrorAction Stop`,
   ].join('; ')
   try {
     await dependencies.run(powershell, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script])
@@ -202,6 +216,8 @@ export async function addWindowsDesktopAppxPackage(
   } catch (error) {
     if (!requiresCodexAppxElevation(error)) throw new Error(`Add-AppxPackage 安装失败：${errorDetail(error).trim().slice(0, 2000) || 'Windows 未返回错误详情'}`)
   }
+  // 保留调用方的中止类型，不能被当成安装器故障而换来源再试。
+  if (options.beforeElevation) await options.beforeElevation()
   options.onElevationRequired?.()
   try {
     await dependencies.run(powershell, ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', encodeWindowsPowerShellCommand(broker)])

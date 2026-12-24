@@ -122,6 +122,24 @@ export interface RuntimeInstallServiceDependencies {
   addMissingGrokHooks: (trigger: 'runtime-installed') => Promise<boolean>
 }
 
+interface WorkbenchGitInstall {
+  target: RendererMessageTarget
+  assertAllowed: () => void | Promise<void>
+  result?: Promise<GitRuntimeInstallResult>
+}
+
+// Queue keys identify the shared runtime, not who authorized the request. Reserve
+// the owner before enqueue can synchronously notify another installation service.
+const workbenchGitInstalls = new WeakMap<ServiceContext['installationQueue'], WorkbenchGitInstall>()
+
+function assertGitMissing(git: ToolStatus): void {
+  if (git.installed) throw new Error('Git 安装状态已变化，请重新检测。')
+  if (git.installed !== false || git.detectionFailed || git.detectionError
+    || git.path !== null || git.installDirectory !== null || git.version !== null) {
+    throw new Error('Git 检测未完成，请重新检测。')
+  }
+}
+
 export function createRuntimeInstallService(context: ServiceContext, dependencies: RuntimeInstallServiceDependencies) {
   const {
     serviceOptions, windowsExecutionMode, platform, runtimeLog, executeCommand, installPythonRuntimeForService,
@@ -407,9 +425,14 @@ export function createRuntimeInstallService(context: ServiceContext, dependencie
   async function installGitRuntimeOperation(
     target: RendererMessageTarget,
     onProgress?: (progress: GitRuntimeInstallProgress) => void,
+    workbench?: { check: () => Promise<void>; assertCurrent: () => void },
   ): Promise<GitRuntimeInstallResult> {
     if (platform !== 'win32') throw new Error('Git 自动安装当前仅支持 Windows 和 macOS')
     const git = buildToolStatusFromSettled((await Promise.allSettled([inspectGit()]))[0])
+    if (workbench) {
+      await workbench.check()
+      if (!git.installed) assertGitMissing(git)
+    }
     if (git.detectionFailed) throw new Error(git.detectionError ?? 'Git 检测失败，请重新检测后再试')
     const architecture = process.arch === 'arm64' ? 'arm64' : 'x64'
     if (git.installed) {
@@ -430,10 +453,22 @@ export function createRuntimeInstallService(context: ServiceContext, dependencie
         pathRefreshRequired: false,
       }
     }
+    const networkRegion = await inspectNetworkRegion()
+    if (workbench) await workbench.check()
     return installGitRuntimeForService({
-      networkRegion: await inspectNetworkRegion(),
+      networkRegion,
       temporaryDirectoryMode: windowsExecutionMode,
       dependencies: { fetch: downloadFetch },
+      ...(workbench ? {
+        beforeDownload: workbench.check,
+        beforeNewInstall: async () => {
+          await workbench.check()
+          // 授权可能等网络，等的这段时间里客户也能自行装好 Git。
+          assertGitMissing(await inspectGit())
+          workbench.assertCurrent()
+        },
+        assertCurrent: workbench.assertCurrent,
+      } : {}),
       // 安装程序退出 0 不等于装好：被安全软件或公司策略拦了一半时它照样退出 0（#549）。
       // inspectGit 会额外找代装的两个固定目录，本进程的 PATH 没刷新也找得到。
       verifyInstalled: async () => {
@@ -473,20 +508,50 @@ export function createRuntimeInstallService(context: ServiceContext, dependencie
   function installGitRuntime(
     target: RendererMessageTarget,
     onProgress?: (progress: GitRuntimeInstallProgress) => void,
+    assertWorkbenchAllowed?: () => void | Promise<void>,
   ): Promise<GitRuntimeInstallResult> {
     if (platform === 'darwin') return installMacGitRuntimeForService(target)
-    return installationQueue.enqueue('runtime:git',
-      () => withDownloadAcceleration(null, () => installGitRuntimeOperation(target, onProgress)), {
+    const busy = () => Promise.reject<GitRuntimeInstallResult>(new Error('Git 正在安装中，请稍后再试。'))
+    const current = workbenchGitInstalls.get(installationQueue)
+    if (current) {
+      if (current.target === target && current.assertAllowed === assertWorkbenchAllowed && current.result) return current.result
+      return busy()
+    }
+    const owner: WorkbenchGitInstall | undefined = assertWorkbenchAllowed ? { target, assertAllowed: assertWorkbenchAllowed } : undefined
+    if (owner) {
+      const { activeKeys, pendingKeys } = installationQueue.snapshot()
+      if (activeKeys.includes('runtime:git') || pendingKeys.includes('runtime:git')) return busy()
+      workbenchGitInstalls.set(installationQueue, owner)
+    }
+    function assertCurrent() {
+      if (target.isDestroyed()) throw new Error('当前无法继续安装 Git，请重新检测。')
+    }
+    const workbench = owner ? {
+      assertCurrent,
+      async check() {
+        assertCurrent()
+        await owner.assertAllowed()
+        assertCurrent()
+      },
+    } : undefined
+    const job = installationQueue.enqueue('runtime:git', async () => {
+      if (workbench) await workbench.check()
+      return withDownloadAcceleration(null, () => installGitRuntimeOperation(target, onProgress, workbench))
+    }, {
       // 跟着 Claude Code 装的那次，进度同时写在 Claude Code 那张卡上（onProgress），排队那句也一样。
       waitNotice: buildRuntimeWaitNotice('正在准备安装 Git', (progress) => {
         if (!target.isDestroyed()) target.send('runtime:git-install-progress', progress)
         onProgress?.(progress)
       }),
     })
-      .then((result) => {
-        if (result.installed && result.action === 'installed') void refreshGrokHooksForShellChange()
-        return result
-      })
+    if (owner) {
+      owner.result = job.finally(() => workbenchGitInstalls.delete(installationQueue))
+      return owner.result
+    }
+    return job.then((result) => {
+      if (result.installed && result.action === 'installed') void refreshGrokHooksForShellChange()
+      return result
+    })
   }
 
   return {
