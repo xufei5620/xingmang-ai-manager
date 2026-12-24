@@ -2861,4 +2861,15 @@ test('vendor-canvas-build and 8-shard vendor-orca-test are wired cleanly with pi
     const downloads = (workflow.jobs[jobName].steps || []).filter((step) => String(step.uses || '').startsWith('actions/download-artifact@'))
     assert.ok(downloads.some((step) => step.with?.name === 'dist-orca-main' && step.with?.path === 'dist-orca/main'), `${jobName} must download dist-orca-main`)
   }
+
+  const allowedOrcaArtifactDownloadJobs = new Set(['windows-package', 'macos-test', 'macos-release-rehearsal', 'macos-intel', 'linux-package'])
+  for (const [jobName, job] of Object.entries(workflow.jobs)) {
+    if (allowedOrcaArtifactDownloadJobs.has(jobName)) continue
+    const downloads = (job.steps || []).filter((step) => String(step.uses || '').startsWith('actions/download-artifact@'))
+    assert.equal(
+      downloads.some((step) => step.with?.name === 'dist-orca-main'),
+      false,
+      `${jobName} must NOT download dist-orca-main`,
+    )
+  }
 })

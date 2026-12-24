@@ -1007,11 +1007,6 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci --registry=https://registry.npmjs.org/
-      - name: Download built Orca workbench runtime
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: dist-orca-main
-          path: dist-orca/main
       - run: npx --no-install playwright install chromium
       # Reads the apt download cache linux-test writes on main.
       - name: Name the apt download cache after this runner image

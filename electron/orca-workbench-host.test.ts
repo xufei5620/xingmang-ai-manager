@@ -41,7 +41,7 @@ afterEach(() => {
 function makeTempUserDataRoot(): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-wb-host-test-'))
   tempDirs.push(dir)
-  return fs.realpathSync(dir)
+  return fs.realpathSync.native(dir)
 }
 
 describe('createOrcaWorkbenchHost', () => {
@@ -963,7 +963,7 @@ describe('createOrcaWorkbenchHost', () => {
       },
     })
     const preparedFromAncestor = prepareVerifiedOrcaTenantDirectory(relocatedUserDataRoot, validLease)
-    const expectedRealRoot = path.join(fs.realpathSync(movedAppData), 'Roaming', 'xingmang-app')
+    const expectedRealRoot = path.join(fs.realpathSync.native(movedAppData), 'Roaming', 'xingmang-app')
     const expectedRealTenant = path.join(expectedRealRoot, 'orca', 'xm-account', 'user-7')
     expect(preparedFromAncestor).toBe(expectedRealTenant)
     expect(fs.existsSync(path.join(expectedRealTenant, 'profiles', 'default'))).toBe(true)
@@ -973,7 +973,7 @@ describe('createOrcaWorkbenchHost', () => {
     const leafLinkRoot = path.join(homeDir, 'DirectUserDataLink')
     fs.symlinkSync(movedLeafTarget, leafLinkRoot, linkType)
     const preparedFromLeaf = prepareVerifiedOrcaTenantDirectory(leafLinkRoot, validLease)
-    expect(preparedFromLeaf).toBe(path.join(fs.realpathSync(movedLeafTarget), 'orca', 'xm-account', 'user-7'))
+    expect(preparedFromLeaf).toBe(path.join(fs.realpathSync.native(movedLeafTarget), 'orca', 'xm-account', 'user-7'))
 
     if (process.platform === 'win32') {
       setRelocatedFolderPolicy(null)

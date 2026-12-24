@@ -152,7 +152,7 @@ export function prepareVerifiedOrcaTenantDirectory(
 ): string {
   resolveOrcaTenantUserDataPath(userDataRoot, lease)
   const ops: Required<OrcaFsInspectOps> = {
-    realpathSync: opsInput.realpathSync ?? ((t) => fs.realpathSync(t)),
+    realpathSync: opsInput.realpathSync ?? ((t) => fs.realpathSync.native(t)),
     lstatSync: opsInput.lstatSync ?? ((t, opts) => fs.lstatSync(t, opts ?? { bigint: true })),
     mkdirSync: opsInput.mkdirSync ?? ((t, opts) => { fs.mkdirSync(t, opts) }),
     readdirSync: opsInput.readdirSync ?? ((t) => fs.readdirSync(t)),
