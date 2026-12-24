@@ -36,6 +36,7 @@ import {
   quickFilterQuery,
   sub2ApiFilterId,
   sub2ApiUsageFilterFields,
+  usageBillingSource,
   usageCalendarNote,
   usageChartScale,
   usageCost,
@@ -707,10 +708,12 @@ function AccountCalls({
               { key: 'key', label: '密钥' },
               { key: 'tokens', label: '输入 / 输出字数' },
               { key: 'amount', label: '花费' },
+              { key: 'source', label: '扣费来源' },
               { key: 'status', label: '状态' },
             ]}
             rows={records.map((row) => {
               const status = usageStatus(row)
+              const source = usageBillingSource(row)
               return {
                 id: String(row.id),
                 label: `${displayDate(row.createdAt)} ${row.modelName}`,
@@ -720,6 +723,7 @@ function AccountCalls({
                 key: <span className="v2-usage-cell-ellipsis" title={row.tokenName || undefined}>{row.tokenName || '—'}</span>,
                 tokens: <span className="v2-usage-nowrap">{`${row.promptTokens.toLocaleString('en-US')} / ${row.completionTokens.toLocaleString('en-US')}`}</span>,
                 amount: <span className="v2-usage-nowrap">{usageCostShown(row) ? usageQuotaCost(row.quota, balance) : '—'}</span>,
+                source: <span className="v2-usage-cell-ellipsis v2-usage-source" title={source}>{source}</span>,
                 status: <Pill tone={status.tone}>{status.label}</Pill>,
               }
             })}
