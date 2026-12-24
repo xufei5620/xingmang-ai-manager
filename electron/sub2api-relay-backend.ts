@@ -8,6 +8,7 @@ import type {
   NewApiAccountUsageQuery, NewApiAffiliateTransferInput, SubscriptionQuotaPeriod,
 } from './new-api-client'
 import { usageDateRange } from './usage-date-range'
+import { parseUsageBillingSource } from './usage-pricing-parser'
 import { sub2ApiManagedCliKeyProfiles } from './catalog'
 import { managedKeyQuotaExhaustedMessage, sub2ApiManagedKeyStoppedMessage } from './account-key-quota'
 import { summarizeKeySecret } from './key-secret-summary'
@@ -93,13 +94,14 @@ function parseUsage(payload: unknown): NewApiAccountUsagePage {
   const label = (value: unknown, limit = 256): string => str(value).slice(0, limit)
   const records: NewApiAccountUsageRecord[] = items.slice(0, 100).map((value) => {
     const x = record(value)
+    const group = record(x.group)
     const totalCost = amount(x.total_cost)
     const actualCost = amount(x.actual_cost)
     return {
       id: count(x.id), createdAt: iso(x.created_at), type: 2, modelName: label(x.model),
       promptTokens: count(x.input_tokens), completionTokens: count(x.output_tokens),
       quota: actualCost ?? totalCost ?? 0, isStream: x.stream === true,
-      tokenName: label(record(x.api_key).name), group: label(record(x.group).name),
+      tokenName: label(record(x.api_key).name), group: label(group.name),
       useTimeSeconds: (amount(x.duration_ms) ?? 0) / 1000,
       content: '', requestId: label(x.request_id, 512), upstreamRequestId: '',
       details: {
@@ -118,7 +120,10 @@ function parseUsage(payload: unknown): NewApiAccountUsagePage {
           cacheCreation: amount(x.cache_creation_cost), total: totalCost, actual: actualCost,
           imageInput: amount(x.image_input_cost), imageOutput: amount(x.image_output_cost),
         },
-        billingType: x.billing_type === 0 ? 'balance' : x.billing_type === 1 ? 'subscription' : null,
+        ...parseUsageBillingSource(
+          x.billing_type === 0 ? 'balance' : x.billing_type === 1 ? 'subscription' : null,
+          record(record(x.subscription).group).name, group.name,
+        ),
         longContextBillingApplied: typeof x.long_context_billing_applied === 'boolean' ? x.long_context_billing_applied : null,
         serviceTier: label(x.service_tier, 64), imageInputTokens: count(x.image_input_tokens),
         imageOutputTokens: count(x.image_output_tokens), imageCount: count(x.image_count), imageSize: label(x.image_size, 64),

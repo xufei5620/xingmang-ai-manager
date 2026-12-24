@@ -1,5 +1,34 @@
 import type { AccountUsageRecord } from '../../../electron/ipc-contract'
 
+export function usageBillingFixtures(): AccountUsageRecord[] {
+  const wallet = usageDetailFixture('tiered')
+  wallet.details.billingType = 'balance'
+  const named = usageDetailFixture('legacy')
+  named.details.billingType = 'subscription'
+  named.details.subscriptionPlanTitle = '模拟套餐 A'
+  const video = usageDetailFixture('missing')
+  video.modelName = 'fixture-video'
+  const free = usageDetailFixture('missing')
+  free.type = 5
+  free.quota = 0
+  const long = usageDetailFixture('legacy')
+  long.details.billingType = 'subscription'
+  long.details.subscriptionPlanTitle = '<b>模拟套餐</b>'.padEnd(128, '长')
+  const historical = (billingType: 'balance' | 'subscription' | null, actual: 0 | null) => {
+    const row = usageDetailFixture('sub2-missing')
+    row.quota = 0
+    row.details.billingType = billingType
+    if (row.details.costs) row.details.costs.actual = actual
+    return row
+  }
+  return [
+    wallet, named, usageDetailFixture('sub2'), video, usageDetailFixture('refund'), free,
+    historical(null, null), historical('balance', null), historical('subscription', null),
+    historical('subscription', 0), long,
+  ]
+    .map((row, id) => ({ ...row, id: id + 1 }))
+}
+
 export function usageDetailFixture(kind: string): AccountUsageRecord {
   const emptyPrices = { input: null, output: null, cacheRead: null, cacheCreation: null, cacheCreation5m: null, cacheCreation1h: null, imageInput: null, imageOutput: null, audioInput: null, audioOutput: null }
   const record: AccountUsageRecord = {
