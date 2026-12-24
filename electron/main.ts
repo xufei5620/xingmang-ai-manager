@@ -1628,8 +1628,6 @@ if (!hasSingleInstanceLock) {
       readDocumentsDirectory,
       runtimeLog,
       readBillingAccountScope: () => readBillingAccountScope(),
-      currentBusiness: () => currentBusiness(),
-      assetStore: () => assetStore,
     })
     const { diagnosticsService } = diagnostics
     const updateFeed = createUpdateFeed({ applicationPackage, routes: networkRoutes, runtimeLog })
@@ -2213,6 +2211,8 @@ if (!hasSingleInstanceLock) {
     }, {
       userData: managerDataDirectory,
       legacyOutputRoot: () => currentBusiness().aiOutputPlacement.root,
+      windowsExecutionMode: windowsCliExecutionMode,
+      installation: app.isPackaged ? { home: os.homedir(), execPath: process.execPath } : undefined,
     }))
     // 余额跌破 5 美元、余额到了 $0、花费突然变多这几条提醒由主进程判断（balance-alerts.ts），界面关着时也照样提醒。
     const balanceAlerts = createBalanceAlerts({
@@ -3677,9 +3677,12 @@ if (!hasSingleInstanceLock) {
         if (hold) runtimeLog.log('info', 'window', 'shutdown.hold', '关机前先断开加速、还原系统代理')
         return hold
       },
-      onUpdateQuitAborted: () => accountRestoreRetry.resumeAfterAbortedQuit(),
+      onUpdateQuitAborted: () => {
+        canvasProjectFileInbox.resumeAfterAbortedQuit()
+        accountRestoreRetry.resumeAfterAbortedQuit()
+      },
       prepareToQuit: async () => {
-        canvasProjectFileInbox.dispose()
+        canvasProjectFileInbox.suspendForQuit()
         accountRestoreRetry.suspendForQuit()
         // 这里只等两秒，没收完的由加速辅助进程在退出后接着改回（Mac 上可能还要输一次电脑密码）。2026-10-25 客户
         // 日志里打开 Codex 时自动连的那一次只有「已连接」、没有「已断开」：它是重开星芒时在这里收回的，日志里却一个字都没留。

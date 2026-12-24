@@ -517,12 +517,17 @@ describe('main process update install handoff', () => {
     expect(handoff.abort).toContain('canvasController.resumeAfterAbortedQuit()')
   })
 
-  it('suspends account retries until an installer quit is either aborted or final', () => {
+  it('suspends account retries and file previews until an installer quit is either aborted or final', () => {
     const { sourceText } = mainSource()
     const lifecycle = sourceText.slice(sourceText.indexOf('const lifecycle = createWindowLifecycle('), sourceText.indexOf('lifecycle.attach(mainWindow, app)'))
-    expect(lifecycle).toContain('accountRestoreRetry.suspendForQuit()')
-    expect(lifecycle).toContain('onUpdateQuitAborted: () => accountRestoreRetry.resumeAfterAbortedQuit()')
-    expect(lifecycle).not.toContain('accountRestoreRetry.dispose()')
+    // Both failed updates and failed Mac uninstalls use this lifecycle callback.
+    const aborted = lifecycle.match(/onUpdateQuitAborted: \(\) => \{([^}]*)\}/)?.[1]
+    const prepare = lifecycle.slice(lifecycle.indexOf('prepareToQuit:'), lifecycle.indexOf('flushWindowState:'))
+    for (const service of ['canvasProjectFileInbox', 'accountRestoreRetry']) {
+      expect(prepare).toContain(service + '.suspendForQuit()')
+      expect(aborted).toContain(service + '.resumeAfterAbortedQuit()')
+      expect(lifecycle).not.toContain(service + '.dispose()')
+    }
   })
 })
 

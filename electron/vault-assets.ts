@@ -16,6 +16,7 @@ import { accountRealms, realmForExplicitSite, requireRealmUserId } from './realm
 import { resolveRealmDataRoots } from './realm-data-roots'
 import { redactSecretPatterns } from './redaction-patterns'
 import { findReparseComponent } from './safe-local-data'
+import { isInsideOneDrive } from './starter-workspace'
 import type { VaultContext, VaultEntry } from './vault-context'
 
 const projectIdPattern = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/
@@ -37,6 +38,7 @@ interface IndexedFile {
   id: string
   kind: AiAssetMediaType
   extension: string
+  directory: string
   file: string
   date: string
   damaged?: boolean
@@ -97,11 +99,18 @@ async function entries(context: VaultContext, directory: string): Promise<fs.Dir
 }
 
 function assertLocalFolder(value: unknown): asserts value is string {
-  if (typeof value !== 'string' || !path.isAbsolute(value) || value.includes('\0') || value.length > 32_768
+  if (typeof value !== 'string' || !path.isAbsolute(value) || /[\x00-\x1f\x7f]/.test(value) || value.length > 32_768
     || /^[\\/]{2}/.test(value) || value.split(/[\\/]/).includes('..')
     || (process.platform === 'win32' && (!/^[A-Za-z]:[\\/]/.test(value) || value.slice(2).includes(':')))) {
     throw new Error('历史文件夹无效')
   }
+}
+
+// Even a prefix read may hydrate an online-only file. The host omits synced
+// Documents roots. Also reject explicit sync paths in old project bindings.
+function isSyncedFolder(directory: string): boolean {
+  return isInsideOneDrive(directory, process.env)
+    || /[\\/]Library[\\/](?:CloudStorage|Mobile Documents)(?:[\\/]|$)/i.test(path.resolve(directory))
 }
 
 // AiAssetMetadataStore adopts pre-shard files and moves corrupt ones aside on
@@ -128,7 +137,8 @@ async function applyMetadata(context: VaultContext, directory: string, files: Ma
         target.damaged = true
         continue
       }
-      if (target.updatedAt === undefined || updatedAt >= target.updatedAt) {
+      // Equal timestamps cannot prove that the user restored a deleted item.
+      if (target.updatedAt === undefined || updatedAt > target.updatedAt || (updatedAt === target.updatedAt && !target.deleted)) {
         target.updatedAt = updatedAt
         target.deleted = item.deletedAt !== undefined
         if (item.displayName !== undefined) target.name = normalizeAiAssetDisplayName(item.displayName)
@@ -138,13 +148,13 @@ async function applyMetadata(context: VaultContext, directory: string, files: Ma
     context.assertCurrent()
     if (vaultFailureState(error) !== 'missing') {
       for (const row of files.values()) {
-        if (shard === undefined || aiAssetMetadataShardOf(row.id) === shard) row.damaged = true
+        if (row.directory === directory && (shard === undefined || aiAssetMetadataShardOf(row.id) === shard)) row.damaged = true
       }
     }
   }
 }
 
-async function indexFiles(context: VaultContext, directory: string, wanted?: string): Promise<Map<string, IndexedFile>> {
+async function indexDirectory(context: VaultContext, directory: string, wanted?: string): Promise<Map<string, IndexedFile>> {
   const result = new Map<string, IndexedFile>()
   // Newest date wins, as in the original date/filename index. Never use
   // localUrl, a supplied filename, or a metadata record to locate a file.
@@ -156,17 +166,50 @@ async function indexFiles(context: VaultContext, directory: string, wanted?: str
       if (!match || (wanted && match[1] !== wanted) || result.has(match[1])) continue
       const [, id, extension] = match
       const kind = extension === 'mp4' ? 'video' : ['png', 'jpg', 'webp'].includes(extension) ? 'image' : 'audio'
-      result.set(id, { id, kind, extension, date: date.name, file: path.join(folder, entry.name), damaged: !entry.isFile() || entry.isSymbolicLink() })
+      result.set(id, {
+        id, kind, extension, directory, date: date.name, file: path.join(folder, entry.name),
+        damaged: !entry.isFile() || entry.isSymbolicLink(),
+      })
       if (result.size >= MAXIMUM_INDEXED_ASSETS) break
     }
     if ((wanted && result.has(wanted)) || result.size >= MAXIMUM_INDEXED_ASSETS) break
   }
-  if (result.size) {
-    await applyMetadata(context, directory, result)
-    for (const shard of new Set([...result.keys()].map(aiAssetMetadataShardOf))) await applyMetadata(context, directory, result, shard)
-  }
   context.assertCurrent()
   return result
+}
+
+async function indexFiles(context: VaultContext, directories: readonly string[], wanted?: string) {
+  const files = new Map<string, IndexedFile>()
+  const readable: string[] = []
+  for (const directory of directories) {
+    let rows: Map<string, IndexedFile>
+    try {
+      rows = await indexDirectory(context, directory, wanted)
+    } catch {
+      context.assertCurrent()
+      continue
+    }
+    context.assertCurrent()
+    readable.push(directory)
+    for (const [id, row] of rows) {
+      // The old index orders dates within a root, but a second root has
+      // no precedence. Never guess which copy a saved reference meant.
+      const previous = files.get(id)
+      if (previous) previous.damaged = true
+      else if (files.size < MAXIMUM_INDEXED_ASSETS) files.set(id, row)
+    }
+  }
+  // A previous interrupted move may have separated a recycle-bin record
+  // from its file. Apply the old metadata to the combined account index.
+  if (files.size) {
+    const shards = new Set([...files.keys()].map(aiAssetMetadataShardOf))
+    for (const directory of readable) {
+      await applyMetadata(context, directory, files)
+      for (const shard of shards) await applyMetadata(context, directory, files, shard)
+    }
+  }
+  context.assertCurrent()
+  return { files, incomplete: readable.length !== directories.length }
 }
 
 function checkHeader(row: IndexedFile, bytes: Buffer, complete: boolean): void {
@@ -177,17 +220,23 @@ function checkHeader(row: IndexedFile, bytes: Buffer, complete: boolean): void {
   if (format.extension !== row.extension) throw new Error('历史素材格式不匹配')
 }
 
-function mediaFolder(context: VaultContext, directory: string, wanted?: string) {
-  let pending: Promise<Map<string, IndexedFile>> | undefined
+function markIncompleteIndex(results: Map<string, VaultEntry>): void {
+  results.set('index', { kind: 'image', id: 'index', title: '历史作品', state: 'damaged', preview: '部分原作品目录无法读取' })
+}
+
+function mediaFolder(context: VaultContext, directories: readonly string[], wanted?: string) {
+  let pending: ReturnType<typeof indexFiles> | undefined
 
   function index() {
     context.assertCurrent()
-    return pending ??= indexFiles(context, directory, wanted)
+    return pending ??= indexFiles(context, directories, wanted)
   }
 
   async function locate(id: string, kind?: AiAssetMediaType) {
-    const row = (await index()).get(id)
+    const { files, incomplete } = await index()
     context.assertCurrent()
+    const row = files.get(id)
+    if (!row && incomplete) throw new Error('无法读取历史目录')
     if (!row || row.deleted) throw new Missing('历史素材不存在')
     if (row.damaged || (kind !== undefined && kind !== row.kind)) throw new Error('历史素材无效')
     return row
@@ -214,7 +263,10 @@ function mediaFolder(context: VaultContext, directory: string, wanted?: string) 
   }
 
   async function appendTo(results: Map<string, VaultEntry>) {
-    for (const row of (await index()).values()) {
+    const { files, incomplete } = await index()
+    context.assertCurrent()
+    if (incomplete) markIncompleteIndex(results)
+    for (const row of files.values()) {
       context.assertCurrent()
       if (results.size >= MAXIMUM_INDEXED_ASSETS) break
       if (row.deleted || row.kind === 'audio' || results.has(row.id)) continue
@@ -237,9 +289,8 @@ function mediaFolder(context: VaultContext, directory: string, wanted?: string) 
 }
 
 /**
- * Binds the two legacy asset locations to this read only. Project files are
- * the old index: the only non-default root is the workspace of a verified
- * project from the current account. No caller supplies a directory to probe.
+ * Only the host can supply the account's possible output roots. A verified
+ * project with its own workspace stays confined to that workspace.
  */
 export function createVaultLibrary(context: VaultContext, wanted?: string) {
   context.assertCurrent()
@@ -249,15 +300,21 @@ export function createVaultLibrary(context: VaultContext, wanted?: string) {
   if (realm !== identity.realmId || identity.accountOrigin !== accountRealms[realm].origin
     || !Number.isSafeInteger(identity.sessionRevision) || identity.sessionRevision < 0) throw new Error('账号信息不一致，请重新登录。')
   assertLocalFolder(context.userData)
-  assertLocalFolder(context.legacyOutputRoot)
   const roots = resolveRealmDataRoots(context.userData, realm)
-  roots.sharedAssetOutputDirectory(context.legacyOutputRoot)
-  if (realm === 'xm-account' && /[\\/]realms[\\/]api-account$/i.test(path.resolve(context.legacyOutputRoot))) {
-    throw new Error('历史素材目录与当前账号不匹配。')
-  }
   const owner = 'user-' + user
   const projects = path.join(roots.canvasProjectsDirectory, owner)
-  const global = mediaFolder(context, path.join(context.legacyOutputRoot, owner), wanted)
+  const directories: string[] = []
+  for (const root of [context.legacyOutputRoot, ...(context.legacyOutputRoots ?? [])]) {
+    assertLocalFolder(root)
+    roots.sharedAssetOutputDirectory(root)
+    if (realm === 'xm-account' && /[\\/]realms[\\/]api-account$/i.test(path.resolve(root))) {
+      throw new Error('历史素材目录与当前账号不匹配。')
+    }
+    const directory = path.join(root, owner)
+    if (isSyncedFolder(directory) || directories.some((value) => path.relative(value, directory) === '')) continue
+    directories.push(directory)
+  }
+  const global = mediaFolder(context, directories, wanted)
 
   async function projectIds() {
     const files = await entries(context, projects)
@@ -282,10 +339,11 @@ export function createVaultLibrary(context: VaultContext, wanted?: string) {
     if (raw.workspaceDirectory !== undefined) {
       const directory = raw.workspaceDirectory
       assertLocalFolder(directory)
+      if (isSyncedFolder(directory)) throw new Error('请先将历史画布保存到本地普通文件夹')
       const status = await checkedRead(context, directory, () => fs.promises.lstat(directory))
       if (status.isSymbolicLink() || !status.isDirectory()) throw new Error('历史画布目录无效')
       const output = roots.assetOutputDirectory(path.join(directory, 'assets'))
-      folder = mediaFolder(context, path.join(output, owner), wanted)
+      folder = mediaFolder(context, [path.join(output, owner)], wanted)
     }
     context.assertCurrent()
     return { workflow, folder, archived: typeof raw.archivedAt === 'string' }
@@ -324,7 +382,7 @@ export async function inspectVaultAssets(context: VaultContext): Promise<readonl
       await folder.appendTo(results)
     } catch {
       context.assertCurrent()
-      results.set('index', { kind: 'image', id: 'index', title: '历史作品', state: 'damaged', preview: '部分原作品目录无法读取' })
+      markIncompleteIndex(results)
     }
     context.assertCurrent()
     if (results.size >= MAXIMUM_INDEXED_ASSETS) break

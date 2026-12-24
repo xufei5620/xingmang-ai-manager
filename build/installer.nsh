@@ -1,7 +1,7 @@
 # electron-builder 的 NSIS 自定义脚本。本文件被插在生成脚本的最前面，
 # 所以这里只能定义宏和 !define，真正的代码都在宏里，由模板在合适的位置插入。
 #
-# 这里一共做七件事，每一件都对应一个客户机上会真实发生的问题：
+# 这里的每一项都对应一个客户机上会真实发生的问题。
 #
 #   1. customInstall：安装收尾时补齐缺失的快捷方式（见下面那段长注释）。
 #   2. customHeader 里的目录页守卫：不许把程序装进别人的非空目录。
@@ -26,7 +26,7 @@
 # "目录里多出来的一样东西"，而且卸载时还得处理它自己的编码和残留。
 !define XINGMANG_INSTALLED_ENTRIES_KEY "${INSTALL_REGISTRY_KEY}\InstalledEntries"
 
-# 只有格式 2 区分了安装包和用户自己的条目。没有这个标记的旧清单不能用于升级或卸载。
+# 本版卸载器只接受格式 2。升级安装器另外校验旧版的包名和清单，见 xingmangPreviousPackage。
 !define XINGMANG_INSTALLED_ENTRIES_FORMAT 2
 
 # afterPack 按 win-unpacked 生成的「|名字|名字|」名单。两份程序都必须能核对文件归属。
@@ -153,14 +153,73 @@
   ${Loop}
 !macroend
 
+# 旧卸载器按当时的安装包删文件，不能拿新包清单代替。按各发行标签锁定的 Electron
+# Windows 发行包顶层目录及打包时的重命名记录，版本号与卸载命令读同一注册表项。
+# 文件布局变化时在这里保留上一个发行包的名单，不能把不同版的文件名混起来放行。
+!define XINGMANG_HISTORY_43 "|LICENSE.electron.txt|LICENSES.chromium.html|chrome_100_percent.pak|chrome_200_percent.pak|d3dcompiler_47.dll|dxcompiler.dll|dxil.dll|ffmpeg.dll|icudtl.dat|libEGL.dll|libGLESv2.dll|locales|resources|resources.pak|snapshot_blob.bin|v8_context_snapshot.bin|vk_swiftshader.dll|vk_swiftshader_icd.json|vulkan-1.dll|"
+!define XINGMANG_HISTORY_45 "|LICENSE.electron.txt|LICENSES.chromium.html|chrome_100_percent.pak|chrome_200_percent.pak|d3dcompiler_47.dll|dxcompiler.dll|electron_wer.dll|ffmpeg.dll|icudtl.dat|locales|resources|resources.pak|snapshot_blob.bin|v8_context_snapshot.bin|vk_swiftshader.dll|vk_swiftshader_icd.json|vulkan-1.dll|"
+
+!macro xingmangPreviousPackage
+  ${If} $R9 == "0.2.19"
+  ${OrIf} $R9 == "0.2.20"
+  ${OrIf} $R9 == "0.2.21"
+  ${OrIf} $R9 == "0.2.22"
+    StrCpy $R3 "${XINGMANG_HISTORY_43}${APP_EXECUTABLE_FILENAME}|${UNINSTALL_FILENAME}|"
+    StrCpy $R8 "legacy"
+  ${ElseIf} $R9 == "0.2.23"
+  ${OrIf} $R9 == "0.2.24"
+    StrCpy $R3 "${XINGMANG_HISTORY_45}${APP_EXECUTABLE_FILENAME}|${UNINSTALL_FILENAME}|"
+    StrCpy $R8 "legacy"
+  ${ElseIf} $R9 == "0.2.25"
+  ${OrIf} $R9 == "0.2.26"
+  ${OrIf} $R9 == "0.2.27"
+    StrCpy $R3 "${XINGMANG_HISTORY_45}${APP_EXECUTABLE_FILENAME}|${UNINSTALL_FILENAME}|"
+  ${EndIf}
+!macroend
+
+# 0.2.23 以前的卸载器遇到磁盘上已经缺少的文件也会报占用。先说明真实原因并停下，
+# 不给旧清单挖洞，也不创建缺失的文件。只允许用匹配后的包内原名检查。
+!macro xingmangCheckLegacyFile ROOT
+  ${If} $R9 == "0.2.19"
+  ${OrIf} $R9 == "0.2.20"
+  ${OrIf} $R9 == "0.2.21"
+  ${OrIf} $R9 == "0.2.22"
+    ReadRegStr $R0 ${ROOT} "${INSTALL_REGISTRY_KEY}" InstallLocation
+    ${If} $R0 == ""
+      !insertmacro xingmangRejectUnsafeManifest
+    ${EndIf}
+    ${IfNot} ${FileExists} "$R0\$R2"
+      MessageBox MB_OK|MB_ICONSTOP "旧版的安装文件不完整，无法直接升级。请保留原目录，联系客服修复后再升级。" /SD IDOK
+      SetErrorLevel 2
+      Quit
+    ${EndIf}
+  ${EndIf}
+!macroend
+
 # 升级会先调用旧卸载器，旧版缺清单时会整目录删除。因此新安装器和新卸载器都要先核对
-# 完整清单，且不再改写旧记录。清单项所指文件在磁盘上已不存在则无须处理。
+# 完整清单，且不再改写旧记录。0.2.23 起由卸载器自行跳过磁盘上已缺失的文件。
 !macro xingmangRequireInstalledEntries ROOT
-  ClearErrors
-  ReadRegDWORD $R0 ${ROOT} "${XINGMANG_INSTALLED_ENTRIES_KEY}" "Format"
-  ${If} ${Errors}
-  ${OrIf} $R0 != ${XINGMANG_INSTALLED_ENTRIES_FORMAT}
-    !insertmacro xingmangRejectUnsafeManifest
+  StrCpy $R3 "${XINGMANG_PACKAGE_ENTRIES}${UNINSTALL_FILENAME}|"
+  !ifdef UNINSTALLER_ICON
+    StrCpy $R3 "$R3uninstallerIcon.ico|"
+  !endif
+  StrCpy $R8 "current"
+  !ifndef BUILD_UNINSTALLER
+    !insertmacro xingmangPreviousPackage
+  !endif
+  ${If} $R8 == "legacy"
+    ClearErrors
+    ReadRegStr $R0 ${ROOT} "${XINGMANG_INSTALLED_ENTRIES_KEY}" "Format"
+    ${IfNot} ${Errors}
+      !insertmacro xingmangRejectUnsafeManifest
+    ${EndIf}
+  ${Else}
+    ClearErrors
+    ReadRegDWORD $R0 ${ROOT} "${XINGMANG_INSTALLED_ENTRIES_KEY}" "Format"
+    ${If} ${Errors}
+    ${OrIf} $R0 != ${XINGMANG_INSTALLED_ENTRIES_FORMAT}
+      !insertmacro xingmangRejectUnsafeManifest
+    ${EndIf}
   ${EndIf}
   ClearErrors
   ReadRegDWORD $R4 ${ROOT} "${XINGMANG_INSTALLED_ENTRIES_KEY}" "Count"
@@ -171,10 +230,20 @@
 
   # 只认安装包自己的完整顶层名字。逐个取出后从候选名单中移除，重复项和夹在两项
   # 中的竖线都不能命中。名单用尽即拒绝，损坏的 Count 不会导致无限循环。
-  StrCpy $R3 "${XINGMANG_PACKAGE_ENTRIES}${UNINSTALL_FILENAME}|"
-  !ifdef UNINSTALLER_ICON
-    StrCpy $R3 "$R3uninstallerIcon.ico|"
-  !endif
+  # 历史格式只有 Count 和编号项。额外的值（包括类型错误的 Format）也拒绝。
+  ${If} $R8 == "legacy"
+    IntOp $R5 $R4 + 1
+    EnumRegValue $R6 ${ROOT} "${XINGMANG_INSTALLED_ENTRIES_KEY}" $R5
+    ${If} $R6 != ""
+      !insertmacro xingmangRejectUnsafeManifest
+    ${EndIf}
+  ${Else}
+    IntOp $R5 $R4 + 2
+    EnumRegValue $R6 ${ROOT} "${XINGMANG_INSTALLED_ENTRIES_KEY}" $R5
+    ${If} $R6 != ""
+      !insertmacro xingmangRejectUnsafeManifest
+    ${EndIf}
+  ${EndIf}
   StrCpy $R3 $R3 "" 1
   !ifdef BUILD_UNINSTALLER
     StrCpy $xingmangVerifiedEntries ""
@@ -197,6 +266,9 @@
       ${EndIf}
       StrCpy $R1 "$R1$R2|"
     ${Loop}
+    !ifndef BUILD_UNINSTALLER
+      !insertmacro xingmangCheckLegacyFile ${ROOT}
+    !endif
     ${If} $R6 == "${APP_EXECUTABLE_FILENAME}"
       IntOp $R8 $R8 | 1
     ${ElseIf} $R6 == "resources"
@@ -225,9 +297,11 @@
 # 对应模板 uninstallOldVersion 的两个注册表位置。新装时两份记录都没有，不能要求清单。
 !macro xingmangCheckPreviousInstall ROOT
   ReadRegStr $R0 ${ROOT} "${UNINSTALL_REGISTRY_KEY}" UninstallString
+  ReadRegStr $R9 ${ROOT} "${UNINSTALL_REGISTRY_KEY}" DisplayVersion
   !ifdef UNINSTALL_REGISTRY_KEY_2
     ${If} $R0 == ""
       ReadRegStr $R0 ${ROOT} "${UNINSTALL_REGISTRY_KEY_2}" UninstallString
+      ReadRegStr $R9 ${ROOT} "${UNINSTALL_REGISTRY_KEY_2}" DisplayVersion
     ${EndIf}
   !endif
   ReadRegStr $R1 ${ROOT} "${INSTALL_REGISTRY_KEY}" InstallLocation

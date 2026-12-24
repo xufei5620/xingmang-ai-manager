@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { buildCanvasProjectPackage } from './canvas-project-package'
 import { createCanvasProjectFileInbox } from './canvas-project-file-launch'
 import { createVaultFiles, type VaultDialogs } from './vault-files'
+import { configureRelocatedFolderAccess, setRelocatedFolderPolicy } from './relocated-folders'
 
 const folders: string[] = []
 function setup() {
@@ -33,16 +34,82 @@ function setup() {
   const file = path.join(dir, '样例.xingcanvas')
   const content = buildCanvasProjectPackage(JSON.stringify({ schemaVersion: 2, name: '原件', nodes: [], edges: [] }), [])
   fs.writeFileSync(file, content)
-  return { state, inbox, deps, dialogs, file, content, dir }
+  return { state, inbox, deps, dialogs, file, content, dir, account }
 }
 
 afterEach(() => {
+  setRelocatedFolderPolicy(null)
   vi.restoreAllMocks()
   for (const dir of folders.splice(0)) fs.rmSync(dir, { recursive: true, force: true })
 })
 
-describe('系统文件只读预览', () => {
-  it('恢复中不读取，明确确认后才按原站预览，拒绝的文件不读', async () => {
+describe('read-only system file previews', () => {
+  it.each(['solov', 'solov-api'] as const)('checks the home fallback and legacy installation directory for only the active account on %s', async site => {
+    const { state, account, dialogs, dir } = setup()
+    state.site = site
+    const home = path.join(dir, 'home')
+    const exe = path.join(dir, 'program', 'app.exe')
+    const suffix = site === 'solov' ? '' : 'realms/api-account'
+    const preferred = path.join(home, 'Documents', 'XingmangAI', suffix)
+    const add = (root: string, id: string) => {
+      const folder = path.join(root, 'user-7', '2026-12-01')
+      fs.mkdirSync(folder, { recursive: true })
+      fs.writeFileSync(path.join(folder, 'xingmang-' + id.repeat(43) + '.png'),
+        Buffer.from('89504e470d0a1a0a0000000d494844520000000100000001', 'hex'))
+    }
+    const fallback = path.join(home, 'XingmangAI')
+    add(path.join(fallback, suffix), 'A')
+    add(path.join(dir, 'program', 'output', suffix), 'B')
+    add(path.join(fallback, suffix ? '' : 'realms/api-account'), 'C')
+    const options = { userData: path.join(home, 'app'), legacyOutputRoot: () => preferred }
+    const view = createVaultFiles(account, dialogs, { ...options, installation: { home, execPath: exe } }).openHistory()
+    const items = (await view.inspect()).filter(e => e.kind === 'image')
+    expect(items.filter(row => row.state === 'ready')).toHaveLength(2)
+    expect((await createVaultFiles(account, dialogs, options).openHistory().inspect()).filter(e => e.kind === 'image')).toEqual([])
+    expect(fs.existsSync(preferred)).toBe(false)
+    expect(fs.existsSync(options.userData)).toBe(false)
+  })
+
+  it.runIf(process.platform === 'win32')('resolves relocated AppData and Documents only for the same user and rejects nested links and swaps', async () => {
+    const { account, dialogs, dir, content } = setup()
+    const home = path.join(dir, 'home')
+    const moved = path.join(dir, 'moved')
+    fs.mkdirSync(home)
+    fs.mkdirSync(moved)
+    configureRelocatedFolderAccess('same-user', { homeDirectory: home })
+    for (const name of ['AppData', 'Documents']) {
+      const physical = path.join(moved, name)
+      fs.mkdirSync(physical)
+      fs.symlinkSync(physical, path.join(home, name), 'junction')
+    }
+    const file = path.join(home, 'Documents', '项目.xingcanvas')
+    fs.writeFileSync(file, content)
+    const options = {
+      userData: path.join(home, 'AppData', 'Roaming', 'Xingmang'),
+      legacyOutputRoot: () => path.join(home, 'Documents', 'XingmangAI'),
+    }
+    const same = createVaultFiles(account, dialogs, { ...options, windowsExecutionMode: 'same-user' })
+    const elevated = createVaultFiles(account, dialogs, { ...options, windowsExecutionMode: 'trusted-only' })
+    const signal = new AbortController().signal
+    await same.preview(file, same.capture()!, signal)
+    expect(dialogs.preview).toHaveBeenCalledOnce()
+    await expect(elevated.preview(file, elevated.capture()!, signal)).rejects.toThrow()
+    const history = same.openHistory()
+    expect(await history.inspect()).toEqual([])
+    const nested = path.join(home, 'Documents', 'nested')
+    fs.mkdirSync(path.join(moved, 'other'))
+    fs.writeFileSync(path.join(moved, 'other', '项目.xingcanvas'), content)
+    fs.symlinkSync(path.join(moved, 'other'), nested, 'junction')
+    try {
+      await expect(same.preview(path.join(nested, '项目.xingcanvas'), same.capture()!, signal)).rejects.toThrow()
+    } finally { fs.unlinkSync(nested) }
+    fs.unlinkSync(path.join(home, 'AppData'))
+    fs.mkdirSync(path.join(home, 'AppData'))
+    await expect(history.inspect()).rejects.toThrow()
+    expect(dialogs.preview).toHaveBeenCalledOnce()
+  })
+
+  it('waits for consent before reading a queued file and skips rejected files', async () => {
     const { state, inbox, file, dialogs, dir, content } = setup()
     state.busy = true
     const open = vi.spyOn(fs.promises, 'open')
@@ -70,7 +137,7 @@ describe('系统文件只读预览', () => {
     inbox.dispose()
   })
 
-  it('已登录立即绑定，跨站同号、同号重登和身份副本均不接受', async () => {
+  it('pins the source session and rejects account switches, reauthentication and cloned identities', async () => {
     const { deps, state, inbox, dialogs, file } = setup()
     const pinned = deps.capture()!
     expect(() => deps.assertCurrent({ ...pinned })).toThrow()
@@ -86,7 +153,7 @@ describe('系统文件只读预览', () => {
     inbox.dispose()
   })
 
-  it('文件导出与历史浏览都绑定原始会话，预览关闭或切号不再保留授权', async () => {
+  it('expires export and history access when the preview closes or the account changes', async () => {
     const { state, deps, dialogs, file, dir } = setup()
     const view = deps.openHistory()
     const assertActive = vi.fn()
@@ -107,7 +174,7 @@ describe('系统文件只读预览', () => {
     expect(confirm).not.toHaveBeenCalled()
   })
 
-  it('损坏包和未引用的假资产也拒绝，不展示任意文件内容', async () => {
+  it('rejects damaged packages and invalid unreferenced assets without exposing arbitrary content', async () => {
     const { deps, dialogs, file, content } = setup()
     for (const bad of [
       'not json', JSON.stringify({ ...JSON.parse(content), assets: [{ assetId: 'a'.repeat(43) }] }),
@@ -118,7 +185,7 @@ describe('系统文件只读预览', () => {
     expect(dialogs.preview).not.toHaveBeenCalled()
   })
 
-  it('切号发生在打开文件之后，中止旧文件其余读取和展示', async () => {
+  it('aborts the remaining reads and preview if the account changes after opening the file', async () => {
     const { deps, dialogs, file, state } = setup()
     const open = fs.promises.open.bind(fs.promises)
     const read = vi.fn()

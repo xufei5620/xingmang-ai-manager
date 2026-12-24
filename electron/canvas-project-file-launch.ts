@@ -70,6 +70,11 @@ interface PendingFile {
   readonly identity: ActiveIdentity | null
 }
 
+interface FileDrain {
+  controller?: AbortController
+  readonly done: Promise<void>
+}
+
 export interface CanvasProjectFileInbox {
   accept(raw: unknown): boolean
   acceptArguments(argv: readonly string[]): boolean
@@ -77,6 +82,8 @@ export interface CanvasProjectFileInbox {
   connect(deps: CanvasProjectFileInboxDependencies): void
   drain(): Promise<void>
   invalidate(): void
+  suspendForQuit(): void
+  resumeAfterAbortedQuit(): void
   dispose(): void
 }
 
@@ -89,9 +96,9 @@ export function createCanvasProjectFileInbox(platform: NodeJS.Platform, now: () 
   let nextId = 0
   let deps: CanvasProjectFileInboxDependencies | undefined
   let lease: ActiveIdentity | null = null
-  let running: { controller: AbortController; done: Promise<void> } | undefined
+  let running: FileDrain | undefined
   let timer: NodeJS.Timeout | undefined
-  let disposed = false
+  let state: 'active' | 'suspended' | 'disposed' = 'active'
 
   function invalidate() {
     const previous = running
@@ -101,7 +108,7 @@ export function createCanvasProjectFileInbox(platform: NodeJS.Platform, now: () 
     recent.length = 0
     lease = null
     // Abort listeners may synchronously enqueue work for the new session.
-    previous?.controller.abort()
+    previous?.controller?.abort()
   }
 
   function armExpiry() {
@@ -122,8 +129,9 @@ export function createCanvasProjectFileInbox(platform: NodeJS.Platform, now: () 
     const time = now()
     while (recent.length && recent[0].until <= time) recent.shift()
     if (!pending.length || pending[0].expires > time) return
-    if (running) return invalidate()
     while (pending.length && pending[0].expires <= time) pending.shift()
+    // The remaining files still belong to this batch and keep their own deadlines.
+    running?.controller?.abort()
   }
 
   function isCurrent(owner: CanvasProjectFileInboxDependencies, identity: ActiveIdentity): boolean {
@@ -148,11 +156,12 @@ export function createCanvasProjectFileInbox(platform: NodeJS.Platform, now: () 
   }
 
   function accept(raw: unknown): boolean {
-    if (disposed) return false
     const filePath = resolveCanvasProjectFileArgument(raw, platform)
     if (!filePath) return false
     expire()
     if (deps && lease) isCurrent(deps, lease)
+    // Both checks above can synchronously run abort listeners.
+    if (state !== 'active') return false
     const key = platform === 'win32' ? path.win32.normalize(filePath).toLowerCase() : filePath
     if (pending.length >= maximumPendingFiles || recent.some((item) => item.key === key) || pending.some((item) => item.key === key)) return false
     const identity = deps ? capture(deps) : null
@@ -168,56 +177,60 @@ export function createCanvasProjectFileInbox(platform: NodeJS.Platform, now: () 
     return true
   }
 
-  async function consume(owner: CanvasProjectFileInboxDependencies, target: ActiveIdentity, signal: AbortSignal) {
+  async function consume(owner: CanvasProjectFileInboxDependencies, target: ActiveIdentity, run: FileDrain) {
     try {
-      while (!signal.aborted && pending.length) {
+      while (running === run && pending.length) {
         const item = pending[0]
+        run.controller = new AbortController()
+        const { signal } = run.controller
         // A target for the batch prevents a later unbound file from silently
         // following a session switch. Each still needs its own consent.
         const identity = item.identity ?? target
         function valid() {
           if (signal.aborted || pending[0]?.id !== item.id) return false
           if (item.expires <= now()) {
-            invalidate()
+            expire()
+            armExpiry()
             return false
           }
           return isCurrent(owner, identity)
         }
-        if (!valid()) return
-        try {
+        async function open() {
           const approved = item.identity !== null || await owner.confirm(item.filePath, identity, signal)
-          if (!valid()) return
-          if (approved) await owner.preview(item.filePath, identity, signal)
+          if (approved && valid()) await owner.preview(item.filePath, identity, signal)
+        }
+        if (!valid()) continue
+        // An OS dialog may answer long after cancellation. Only that file
+        // loses its turn on expiry; the same drain continues with the next.
+        const stopped = new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve(), { once: true }))
+        try {
+          await Promise.race([open(), stopped])
         } catch (error) {
-          if (!valid()) return
+          if (!valid()) continue
           owner.onError(error)
         }
-        if (!valid()) return
+        if (!valid()) continue
         pending.shift()
         armExpiry()
       }
     } finally {
-      if (running?.controller.signal === signal) running = undefined
+      if (running === run) running = undefined
     }
   }
 
   function drain(): Promise<void> {
     const owner = deps
-    if (!owner || disposed) return Promise.resolve()
+    if (!owner || state !== 'active') return Promise.resolve()
     expire()
     if (!pending.length || (lease && !isCurrent(owner, lease))) return Promise.resolve()
     if (running) return running.done
     const target = lease ?? capture(owner)
     if (!target) return Promise.resolve()
     lease = target
-    const controller = new AbortController()
     // Publish the runner before invoking a potentially reentrant dialog.
-    // A late answer from an uncancellable OS dialog must not hold up a new session.
-    const stopped = new Promise<void>((resolve) => controller.signal.addEventListener('abort', () => resolve(), { once: true }))
-    const work = Promise.resolve().then(() => consume(owner, target, controller.signal))
-    const done = Promise.race([work, stopped])
-    running = { controller, done }
-    return done
+    const run: FileDrain = { done: Promise.resolve().then(() => consume(owner, target, run)) }
+    running = run
+    return run.done
   }
 
   return {
@@ -232,14 +245,23 @@ export function createCanvasProjectFileInbox(platform: NodeJS.Platform, now: () 
       return pending.length > 0
     },
     connect(next) {
-      if (disposed) return
+      if (state === 'disposed') return
       if (deps && deps !== next) invalidate()
       deps = next
     },
     drain,
     invalidate,
+    suspendForQuit() {
+      if (state !== 'active') return
+      state = 'suspended'
+      // An aborted quit allows new double-clicks, never a replay of old consent.
+      invalidate()
+    },
+    resumeAfterAbortedQuit() {
+      if (state === 'suspended') state = 'active'
+    },
     dispose() {
-      disposed = true
+      state = 'disposed'
       deps = undefined
       invalidate()
     },

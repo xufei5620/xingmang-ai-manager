@@ -1,4 +1,5 @@
 import path from 'node:path'
+import { aiOutputFolderName, resolveLegacyAiOutputRoot } from './ai-output-location'
 import { createActiveIdentityReader, type ActiveIdentity, type ActiveIdentityReader, type AccountIdentitySource } from './active-identity'
 import { readBoundedFile } from './bounded-file'
 import { resolveCanvasProjectFileArgument, type CanvasProjectFileInboxDependencies } from './canvas-project-file-launch'
@@ -8,7 +9,9 @@ import type { VaultContext } from './vault-context'
 import type { VaultCopyRecord, VaultCopyTarget } from './vault-copy'
 import { accountRealms, requireRealmUserId } from './realm-account'
 import type { RealmAccountService } from './realm-account-service'
-import { assertNoReparseComponents, findReparseComponent } from './safe-local-data'
+import { resolveRealmDataRoots } from './realm-data-roots'
+import { pinVaultReadPath } from './vault-relocated-roots'
+import type { WindowsCliExecutionMode } from './windows-elevation'
 import { requireSiteRuntimeDefinition } from './site-runtime'
 import { vaultLabel } from './vault-assets'
 
@@ -19,6 +22,8 @@ type VaultAccounts = Pick<RealmAccountService, 'getSiteId' | 'assertReady'> & {
 interface VaultDirectories {
   readonly userData: string
   legacyOutputRoot(): string
+  readonly windowsExecutionMode?: WindowsCliExecutionMode
+  readonly installation?: { readonly home: string; readonly execPath: string }
 }
 
 type SavePreview = (target: VaultCopyTarget, confirm: VaultConfirm) => Promise<VaultCopyRecord | null>
@@ -73,6 +78,7 @@ export function createVaultFiles(
   accounts: VaultAccounts, dialogs: VaultDialogs, directories?: VaultDirectories,
 ): CanvasProjectFileInboxDependencies & { openHistory(): ReturnType<typeof createHistoryVault> } {
   const access = createVaultIdentity(accounts)
+  const mode = directories?.windowsExecutionMode ?? 'trusted-only'
   function check(identity: ActiveIdentity, signal: AbortSignal) {
     if (signal.aborted) throw new Error('预览已取消')
     access.assertCurrent(identity)
@@ -80,9 +86,39 @@ export function createVaultFiles(
   function scope(identity: ActiveIdentity, assertCurrent: () => void): VaultContext {
     assertCurrent()
     if (!directories) throw new Error('历史目录不可用')
-    const legacyOutputRoot = directories.legacyOutputRoot()
-    assertCurrent()
-    return Object.freeze({ identity, userData: directories.userData, legacyOutputRoot, assertCurrent })
+    const data = pinVaultReadPath(directories.userData, 'userData', mode)
+    const roots = resolveRealmDataRoots(data.path, identity.realmId)
+    // The primary path already excludes synchronized Documents. Do not probe
+    // Documents a second time, or let a development build scan installed data.
+    const candidates = new Set([directories.legacyOutputRoot()])
+    if (directories.installation) {
+      const { home, execPath } = directories.installation
+      candidates.add(roots.assetOutputDirectory(path.join(home, aiOutputFolderName)))
+      const legacy = resolveLegacyAiOutputRoot({ isPackaged: true, execPath })
+      if (legacy) candidates.add(roots.assetOutputDirectory(legacy))
+    }
+    const pins = [data]
+    const outputs: string[] = []
+    for (const logical of candidates) {
+      try {
+        const pinned = pinVaultReadPath(logical, 'output', mode)
+        pins.push(pinned)
+        outputs.push(pinned.path)
+      } catch {
+        // The asset reader checks the original path strictly and reports an
+        // inaccessible location separately. Never use an unverified link target.
+        outputs.push(logical)
+      }
+    }
+    const guard = () => {
+      assertCurrent()
+      for (const pin of pins) pin.assertCurrent()
+    }
+    guard()
+    return Object.freeze({
+      identity, userData: data.path, legacyOutputRoot: outputs[0],
+      legacyOutputRoots: Object.freeze([...new Set(outputs)]), assertCurrent: guard,
+    })
   }
 
   return {
@@ -101,16 +137,16 @@ export function createVaultFiles(
       return approved
     },
     async preview(filePath, identity, signal) {
-      const assertCurrent = () => check(identity, signal)
-      assertCurrent()
+      check(identity, signal)
       const label = '画布文件'
-      if (resolveCanvasProjectFileArgument(filePath, process.platform) !== filePath
-        || (process.platform === 'win32' && (!/^[a-z]:[\\/]/i.test(filePath) || filePath.slice(2).includes(':')))
-        || findReparseComponent(filePath)) throw new Error('请先将画布文件保存到本地普通文件夹')
-      assertNoReparseComponents(filePath, label)
-      const data = await readBoundedFile(filePath, maximumCanvasProjectBytes, label, { assertCurrent, originalPath: true })
+      if (resolveCanvasProjectFileArgument(filePath, process.platform) !== filePath) throw new Error('请先将画布文件保存到本地普通文件夹')
+      const pinned = pinVaultReadPath(filePath, 'project', mode)
+      const assertCurrent = () => {
+        check(identity, signal)
+        pinned.assertCurrent()
+      }
+      const data = await readBoundedFile(pinned.path, maximumCanvasProjectBytes, label, { assertCurrent, originalPath: true })
       assertCurrent()
-      if (findReparseComponent(filePath)) throw new Error('文件所在位置已变化')
       const parsed = parseCanvasProjectPackage(new TextDecoder('utf-8', { fatal: true }).decode(data), { verifyUnreferenced: true })
       // No local fallback for absent media. No raw names, paths or package
       // payloads go to the renderer, the importer or the project store.

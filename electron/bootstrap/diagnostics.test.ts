@@ -48,37 +48,35 @@ function create(overrides: Partial<DiagnosticsWiringOptions> = {}) {
     readDocumentsDirectory: () => null,
     runtimeLog: runtimeLog as unknown as RuntimeLogStore,
     readBillingAccountScope: () => 'xm-account:1',
-    currentBusiness: () => ({ aiOutputPlacement: { root: '/tmp', movedFromDocuments: false, earlierWorksLeftInDocuments: false } }) as unknown as ReturnType<DiagnosticsWiringOptions['currentBusiness']>,
-    assetStore: () => ({ assertWritable: async () => undefined }),
     ...overrides,
   })
   return { diagnostics, runtimeLog }
 }
 
 describe('diagnostics wiring', () => {
-  it('offers output and documents write checks only for a manual diagnosis, even after a startup scan miss', async () => {
-    const assertWritable = vi.fn(async () => undefined)
+  it('omits legacy write probes on startup scan misses and manual checks, keeping the manual shell path', async () => {
     const readDocumentsDirectory = vi.fn(() => '/fixture/Documents')
-    const { diagnostics } = create({ ...runnable(), assetStore: () => ({ assertWritable }), readDocumentsDirectory })
+    const { diagnostics } = create({ ...runnable(), readDocumentsDirectory })
     const runs: DiagnosticsDependencies[] = []
     const check = async (dependencies: DiagnosticsDependencies) => {
       runs.push(dependencies)
-      await dependencies.probeAiOutput?.()
       return leakyReport()
     }
     mocks.runDiagnostics.mockImplementationOnce(check).mockImplementationOnce(check)
 
     await diagnostics.diagnosticsService.run({ reuseRecentScan: true })
-    expect(assertWritable).not.toHaveBeenCalled()
     expect(readDocumentsDirectory).not.toHaveBeenCalled()
-    expect(runs[0].probeAiOutput).toBeUndefined()
-    expect(runs[0].documentsDirectory).toBeUndefined()
-    expect(runs[0].aiOutputPlacement).toBeUndefined()
-
     await diagnostics.diagnosticsService.run()
-    expect(assertWritable).toHaveBeenCalledOnce()
-    expect(runs[1].documentsDirectory).toBe('/fixture/Documents')
-    expect(runs[1].aiOutputPlacement?.()).toMatchObject({ movedFromDocuments: false })
+
+    expect(runs).toHaveLength(2)
+    for (const run of runs) {
+      expect(run.probeAiOutput).toBeUndefined()
+      expect(run.aiOutputPlacement).toBeUndefined()
+      expect(run.documentsDirectory).toBeUndefined()
+      expect(run.userDataDirectory).toBe('/tmp')
+    }
+    expect(runs[0].shellDocumentsDirectory).toBeUndefined()
+    expect(runs[1].shellDocumentsDirectory).toBe('/fixture/Documents')
   })
 
   it('has nothing to export or report before the first diagnosis', () => {

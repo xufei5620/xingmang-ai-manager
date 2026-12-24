@@ -3,7 +3,6 @@
 // 生成报告不重跑探测，所以这两样放在一起。
 import path from 'node:path'
 import { app } from 'electron'
-import type { AiAssetStore } from '../ai-asset-store'
 import { providerIds, type ProviderId } from '../catalog'
 import type { CodexHomeContext } from '../codex-home'
 import { createCodexResponsesProbeService } from '../codex-responses-probe'
@@ -24,10 +23,7 @@ import type { RuntimeLogStore } from '../runtime-log'
 import type { SystemService, SystemSnapshot } from '../system-service'
 import { buildToolRouteReport } from '../tool-route-status'
 import type { WindowsCliExecutionModeResolution } from '../windows-elevation'
-import type { createRealmBusinesses } from './ai-services'
 import type { NetworkRoutes } from './network-routes'
-
-type RealmBusiness = ReturnType<ReturnType<typeof createRealmBusinesses>['ensureBusiness']>
 
 export interface DiagnosticsWiringOptions {
   routes: Pick<NetworkRoutes, 'relayRouting' | 'relayRouteController' | 'toolRouting' | 'toolRouteController' | 'latestRouteStatus' | 'latestToolProbes' | 'observedRelayFetch' | 'resolveSystemProxy' | 'systemProxyFetch' | 'siteDirectFetch'>
@@ -43,9 +39,6 @@ export interface DiagnosticsWiringOptions {
   runtimeLog: RuntimeLogStore
   /** 账号服务建得比这里晚，用到时再取。 */
   readBillingAccountScope: () => string
-  /** AI 工作区建得比这里晚，用到时再取当前站点那份。 */
-  currentBusiness: () => Pick<RealmBusiness, 'aiOutputPlacement'>
-  assetStore: () => Pick<AiAssetStore, 'assertWritable'>
 }
 
 export interface FeedbackDescriberOptions {
@@ -83,7 +76,7 @@ export function createDiagnostics(options: DiagnosticsWiringOptions) {
   const {
     routes: { relayRouting, relayRouteController, toolRouting, toolRouteController, latestRouteStatus, latestToolProbes, observedRelayFetch, resolveSystemProxy, systemProxyFetch, siteDirectFetch },
     systemService, rootedOptions, codexContext, managerDataDirectory, windowsCliExecution, readAccelerationBundleStatus, accelerationRunning,
-    readDocumentsDirectory, runtimeLog, readBillingAccountScope, currentBusiness, assetStore,
+    readDocumentsDirectory, runtimeLog, readBillingAccountScope,
   } = options
   const windowsCliExecutionMode = windowsCliExecution.mode
   let latestDiagnostics: DiagnosticsReport | null = null
@@ -188,12 +181,8 @@ export function createDiagnostics(options: DiagnosticsWiringOptions) {
         // 「磁盘空间」那一项要看软件数据目录所在的盘，而 userData 在哪只有宿主
         // 知道；CLI 落点由诊断自己算。
         userDataDirectory: app.getPath('userData'),
-        // 两项都会写临时文件。只有用户手动检测才提供，开机没命中扫描缓存也不能试写旧库。
-        ...(startupCheck ? {} : {
-          probeAiOutput: () => assetStore().assertWritable(),
-          aiOutputPlacement: () => currentBusiness().aiOutputPlacement,
-          documentsDirectory: readDocumentsDirectory(),
-        }),
+        // 旧作品库只读，手动检查也不在作品目录或「文档」试写。只给 PowerShell 配置检查提供实际位置。
+        ...(startupCheck ? {} : { shellDocumentsDirectory: readDocumentsDirectory() }),
         ...await readAccelerationBundleStatus().then((status) => status ? { accelerationBundle: status } : {}),
         windowsExecution: windowsCliExecution,
         windowsProcessor: await systemService.inspectWindowsProcessor(),

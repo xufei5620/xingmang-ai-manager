@@ -89,8 +89,8 @@ function sample(realm: 'xm-account' | 'api-account' = 'xm-account') {
   return { context, state, target, committed, vault, choose, snapshot, owner, customRoot, files, project, asset }
 }
 
-describe('从历史库导出独立副本', () => {
-  it.each(['xm-account', 'api-account'] as const)('%s 只读预览两次，取消零写，确认一次只登记一份', async (realm) => {
+describe('exporting independent vault copies', () => {
+  it.each(['xm-account', 'api-account'] as const)('previews %s twice without writing and registers one confirmed copy', async (realm) => {
     const { vault, files, committed, target, snapshot, owner, context } = sample(realm)
     for (const file of files) fs.chmodSync(file, 0o444)
     try {
@@ -141,7 +141,7 @@ describe('从历史库导出独立副本', () => {
     }
   })
 
-  it.each(['studio', 'image'] as const)('导出 %s 不追踪失联工程', async (kind) => {
+  it.each(['studio', 'image'] as const)('does not follow a missing project when exporting a %s', async (kind) => {
     const { target, owner, choose, vault, snapshot } = sample()
     const before = snapshot()
     const record = await vault.exportCopy(await choose(kind), target, async () => true)
@@ -152,7 +152,7 @@ describe('从历史库导出独立副本', () => {
     expect(snapshot()).toEqual(before)
   })
 
-  it('拒绝复制造出的条目、在途任务、其他站点及目录重叠', async () => {
+  it('rejects cloned entries, pending tasks, other sites and overlapping destinations', async () => {
     const { committed, context, target, owner, choose, vault } = sample()
     const item = await choose()
     const confirm = vi.fn(async () => true)
@@ -166,7 +166,7 @@ describe('从历史库导出独立副本', () => {
     expect(fs.readdirSync(owner)).toEqual([])
   })
 
-  it.each(['account', 'generation', 'lock', 'media'] as const)('确认期间发生 %s 变化不写入', async (failure) => {
+  it.each(['account', 'generation', 'lock', 'media'] as const)('stops when %s changes during confirmation', async (failure) => {
     const { committed, state, target, owner, choose, vault, asset } = sample()
     const entry = await choose()
     await expect(vault.exportCopy(entry, target, async () => {
@@ -180,7 +180,7 @@ describe('从历史库导出独立副本', () => {
     expect(fs.readdirSync(owner)).toEqual([])
   })
 
-  it('并发点击同一项只接受一次，且不允许目标占用时替换已有文件', async () => {
+  it('accepts one concurrent click and never replaces an existing destination', async () => {
     const { committed, vault, choose, target, owner } = sample()
     const item = await choose()
     await expect(vault.exportCopy(item, target, async ({ destination }) => {
@@ -194,7 +194,7 @@ describe('从历史库导出独立副本', () => {
     expect(committed).toEqual([])
   })
 
-  it('拒绝出现在临时文件提交后、正式件首次校验前的内容变更', async () => {
+  it('rejects a changed file between staging and final verification', async () => {
     const { committed, vault, choose, target } = sample()
     const item = await choose('image')
     const link = fs.linkSync.bind(fs)
@@ -215,7 +215,7 @@ describe('从历史库导出独立副本', () => {
     expect(committed).toEqual([])
   })
 
-  it('拒绝原始路径中的联接，包括确认后调换的父目录', async () => {
+  it('refuses a junction in the original path or a swapped parent after confirmation', async () => {
     const { context, target, owner, customRoot, choose, vault, committed } = sample()
     const link = customRoot + '-link'
     fs.symlinkSync(customRoot, link, 'junction')

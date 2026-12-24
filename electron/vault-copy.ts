@@ -3,7 +3,7 @@ import path from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
 import { readBoundedFileDigest } from './bounded-file'
 import { accountRealms, realmForExplicitSite, requireRealmUserId } from './realm-account'
-import { assertNoReparseComponents, assertSafeDataFile, findReparseComponent, writeAtomicSafeBinaryFile } from './safe-local-data'
+import { assertNoReparseComponents, assertSafeDataFile, findReparseComponent } from './safe-local-data'
 import type { VaultContext } from './vault-context'
 import type { buildVaultPayload } from './vault-payload'
 
@@ -51,8 +51,8 @@ function contains(parent: string, child: string): boolean {
 
 function location(directory: string): string {
   const stat = fs.lstatSync(directory, { bigint: true })
-  if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error('副本位置必须是普通目录')
-  return stat.dev + ':' + stat.ino
+  if (!stat.isDirectory() || stat.isSymbolicLink() || !stat.ino) throw new Error('副本位置必须是普通目录')
+  return [stat.dev, stat.ino, stat.birthtimeNs].join(':')
 }
 
 /** Capture before the confirmation dialog. Never accept a root from the window. */
@@ -67,16 +67,17 @@ export function pinVaultCopy(context: VaultContext, target: VaultCopyTarget) {
   assertOriginal(root)
   target.assertActive()
   const canonical = fs.realpathSync.native(root)
-  for (const original of [context.userData, context.legacyOutputRoot]) {
+  for (const original of new Set([context.userData, context.legacyOutputRoot, ...(context.legacyOutputRoots ?? [])])) {
     const value = fs.existsSync(original) ? fs.realpathSync.native(original) : path.resolve(original)
     if (contains(canonical, value) || contains(value, canonical)) throw new Error('副本位置与原数据重叠')
   }
-  const owner = path.join(root, realm, 'user-' + user)
+  const realmDirectory = path.join(root, realm)
+  const owner = path.join(realmDirectory, 'user-' + user)
   const copyId = randomUUID()
   const relative = 'copies/v1/' + copyId
   const destination = path.join(owner, relative)
   assertOriginal(owner)
-  const directories = new Map([[root, location(root)], [owner, location(owner)]])
+  const directories = new Map([[root, location(root)], [realmDirectory, location(realmDirectory)], [owner, location(owner)]])
   let deepest = owner
   function check() {
     context.assertCurrent()
@@ -101,75 +102,159 @@ export function pinVaultCopy(context: VaultContext, target: VaultCopyTarget) {
       || payload.files.length > 64 || payload.files.reduce((total, file) => total + file.bytes.length, 0) > 512 * 1024 * 1024
       || payload.files.some((file) => !assetPath.test(file.path) || !file.bytes.length)) throw new Error('副本内容无效')
     return target.withLock(async (lock) => {
-      const validate = () => { check(); lock.assertHeld() }
+      const validate = () => { lock.assertHeld(); check() }
+      const created: string[] = []
+      const owned = new Map<string, OwnedFile>()
+      let finishLink: (() => void) | undefined
       function directory(folder: string, fresh = false) {
         validate()
         assertOriginal(folder)
-        if (fresh || !fs.existsSync(folder)) fs.mkdirSync(folder, { mode: 0o700 })
+        const create = fresh || !fs.existsSync(folder)
+        if (create) fs.mkdirSync(folder, { mode: 0o700 })
         assertOriginal(folder)
-        deepest = folder
         const id = location(folder)
         if (id.split(':')[0] !== directories.get(root)!.split(':')[0]) throw new Error('副本卷已变更')
         directories.set(folder, id)
+        deepest = folder
+        if (create) created.push(folder)
       }
-      directory(path.join(owner, 'copies'))
-      directory(path.join(owner, 'copies', 'v1'))
-      directory(destination, true)
-      if (payload.files.length) directory(path.join(destination, 'assets'), true)
 
-      const proofs = new Map<string, string>()
-      const files = []
-      for (const file of [...payload.files, { path: 'copy.json', bytes: content }]) {
-        validate()
-        const final = path.join(destination, file.path)
-        const part = path.join(path.dirname(final), '.' + randomUUID() + '.part')
-        const beforeReplace = () => {
-          validate()
-          assertOriginal(part)
-          if (assertSafeDataFile(part, label) || assertSafeDataFile(final, label)) throw new Error('副本位置已占用')
-        }
-        beforeReplace()
-        const sha256 = createHash('sha256').update(file.bytes).digest('hex')
-        await writeAtomicSafeBinaryFile(part, file.bytes, label, { beforeReplace })
-        validate()
-        const staged = fileProof(part)
-        // Same-directory, create-if-absent commit. rename could overwrite an
-        // unrelated file. Unsupported filesystems fail closed. No catalogue
-        // reader can see this copy until every file is single-link again.
-        fs.linkSync(part, final)
-        fs.unlinkSync(part)
-        const proof = fileProof(final)
-        if (proof.identity !== staged.identity) throw new Error('副本文件身份校验失败')
-        const digest = await readBoundedFileDigest(final, file.bytes.length, label, 0, {
+      async function verifyFile(file: string, proof: OwnedFile, action: 'publish' | 'rollback') {
+        const digest = await readBoundedFileDigest(file, Math.max(1, proof.bytes), label, 0, {
           originalPath: true, assertCurrent() { context.assertCurrent(); lock.assertHeld() },
         })
         validate()
-        if (digest.size !== file.bytes.length || digest.sha256 !== sha256 || proof.snapshot !== fileProof(final).snapshot) {
+        if (digest.size !== proof.bytes || digest.sha256 !== proof.sha256 || proof.snapshot !== fileProof(file).snapshot) {
           throw new Error('副本写入校验失败')
         }
-        proofs.set(final, proof.snapshot)
-        files.push({ path: file.path, bytes: file.bytes.length, sha256 })
+        // Returning to an awaiting caller first would leave a microtask gap
+        // between the last path/identity check and the destructive operation.
+        if (action === 'rollback') fs.unlinkSync(file)
       }
-      const body = files.pop()!
-      const record = {
-        copyId, relativePath: relative + '/copy.json', bytes: body.bytes, sha256: body.sha256, assets: files,
+
+      // Stay inside the same lock. Never enumerate a directory to decide what
+      // belongs to us. An unverifiable name or an invalid lease stops cleanup.
+      async function rollback() {
+        finishLink?.()
+        for (const [file, proof] of [...owned].reverse()) {
+          validate()
+          if (fileProof(file).snapshot !== proof.snapshot) return
+          await verifyFile(file, proof, 'rollback')
+        }
+        for (const folder of created.reverse()) {
+          validate()
+          fs.rmdirSync(folder)
+          directories.delete(folder)
+          deepest = path.dirname(folder)
+        }
       }
-      validate()
-      for (const [file, proof] of proofs) {
-        if (proof !== fileProof(file).snapshot) throw new Error('副本内容已更改')
+
+      try {
+        directory(path.join(owner, 'copies'))
+        directory(path.join(owner, 'copies', 'v1'))
+        directory(destination, true)
+        if (payload.files.length) directory(path.join(destination, 'assets'), true)
+
+        const files = []
+        for (const file of [...payload.files, { path: 'copy.json', bytes: content }]) {
+          validate()
+          const final = path.join(destination, file.path)
+          const part = path.join(path.dirname(final), '.' + randomUUID() + '.part')
+          assertOriginal(part)
+          if (assertSafeDataFile(part, label) || assertSafeDataFile(final, label)) throw new Error('副本位置已占用')
+          await stage(part, file.bytes, owned, validate)
+          const staged = owned.get(part)!
+          validate()
+          if (fileProof(part).snapshot !== staged.snapshot) throw new Error('副本临时文件已更改')
+          // Only the exact pair created by our successful link may temporarily
+          // have two names. Never read through it. A failed unlink can be
+          // retried during rollback only while both names still prove the pair.
+          fs.linkSync(part, final)
+          const linked = fileProof(final, 2n)
+          finishLink = () => {
+            validate()
+            if (linked.content !== staged.content || fileProof(final, 2n).snapshot !== linked.snapshot
+              || fileProof(part, 2n).snapshot !== linked.snapshot) throw new Error('副本链接校验失败')
+            fs.unlinkSync(part)
+            finishLink = undefined
+            owned.delete(part)
+            const proof = fileProof(final)
+            if (proof.content !== staged.content) throw new Error('副本文件身份校验失败')
+            owned.set(final, { ...staged, ...proof })
+          }
+          finishLink()
+          await verifyFile(final, owned.get(final)!, 'publish')
+          files.push({ path: file.path, bytes: file.bytes.length, sha256: staged.sha256 })
+        }
+        const body = files.pop()!
+        const record = {
+          copyId, relativePath: relative + '/copy.json', bytes: body.bytes, sha256: body.sha256, assets: files,
+        }
+        validate()
+        for (const [file, proof] of owned) {
+          if (proof.snapshot !== fileProof(file).snapshot) throw new Error('副本内容已更改')
+        }
+        validate()
+        if (lock.register(record) !== true) throw new Error('副本登记未确认')
+        return record
+      } catch (error) {
+        await rollback().catch(() => undefined)
+        throw error
       }
-      validate()
-      if (lock.register(record) !== true) throw new Error('副本登记未确认')
-      return record
     })
   }
   return { destination, copyId, check, publish }
 }
 
-function fileProof(file: string) {
+interface OwnedFile {
+  readonly bytes: number
+  readonly sha256: string
+  readonly content: string
+  readonly snapshot: string
+}
+
+function fileIdentity(stat: fs.BigIntStats, links = 1n): string {
+  if (stat.nlink !== links || !stat.isFile() || stat.isSymbolicLink() || !stat.ino) throw new Error('副本文件身份校验失败')
+  return [stat.dev, stat.ino, stat.birthtimeNs].join(':')
+}
+
+function fileProof(file: string, links = 1n) {
   assertOriginal(file)
   const stat = fs.lstatSync(file, { bigint: true })
-  if (stat.nlink !== 1n || !stat.isFile() || stat.isSymbolicLink()) throw new Error('副本不是单链接普通文件')
-  const identity = [stat.dev, stat.ino, stat.size].join(':')
-  return { identity, snapshot: [identity, stat.mtimeNs, stat.ctimeNs].join(':') }
+  const identity = fileIdentity(stat, links)
+  const content = [identity, stat.size, stat.mtimeNs].join(':')
+  return { identity, size: stat.size, content, snapshot: [content, stat.ctimeNs].join(':') }
+}
+
+// A successful atomic replacement alone does not tell us which inode we
+// created. Pin the exclusive handle before writing and account for short
+// writes so only a verified prefix can be removed on an I/O failure.
+async function stage(part: string, bytes: Buffer, owned: Map<string, OwnedFile>, validate: () => void) {
+  const sha256 = createHash('sha256').update(bytes).digest('hex')
+  const handle = await fs.promises.open(part, 'wx', 0o600)
+  let identity: string | undefined
+  let written = 0
+  try {
+    identity = fileIdentity(await handle.stat({ bigint: true }))
+    validate()
+    const opened = fileProof(part)
+    if (opened.identity !== identity || opened.size !== 0n) throw new Error('副本临时文件已更改')
+    while (written < bytes.length) {
+      const { bytesWritten } = await handle.write(bytes, written, bytes.length - written, written)
+      if (!bytesWritten) throw new Error('副本写入不完整')
+      written += bytesWritten
+    }
+    await handle.sync()
+  } finally {
+    await handle.close()
+    if (identity) {
+      validate()
+      const proof = fileProof(part)
+      if (proof.identity !== identity || proof.size !== BigInt(written)) throw new Error('副本临时文件已更改')
+      owned.set(part, {
+        ...proof, bytes: written,
+        sha256: written === bytes.length ? sha256 : createHash('sha256').update(bytes.subarray(0, written)).digest('hex'),
+      })
+    }
+  }
 }

@@ -278,7 +278,7 @@ describe('canvas project file inbox (S7)', () => {
     inbox.dispose()
   })
 
-  it.each(['confirmation', 'read'])('aborts an outstanding %s on expiry without further input', async (stage) => {
+  it.each(['confirmation', 'read'])('expires only the outstanding %s and continues without waiting for its late answer', async (stage) => {
     vi.useFakeTimers()
     const { deps, login } = fileSession()
     const inbox = createCanvasProjectFileInbox('linux')
@@ -301,16 +301,125 @@ describe('canvas project file inbox (S7)', () => {
     const signal = await started.promise
     await vi.advanceTimersByTimeAsync(10 * 60_000 - 1)
     expect(signal.aborted).toBe(false)
-    inbox.accept(second)
+    const nextRead = deferred<void>()
+    deps.preview.mockImplementationOnce(() => nextRead.promise)
+    expect(inbox.accept(second)).toBe(true)
     await vi.advanceTimersByTimeAsync(1)
     expect(signal.aborted).toBe(true)
-    expect(inbox.hasPending()).toBe(false)
-    await drain
+    expect(inbox.hasPending()).toBe(true)
+    expect(deps.preview.mock.calls.map(([file]) => file)).toEqual(stage === 'read' ? [first, second] : [second])
+    const nextSignal = deps.preview.mock.calls.at(-1)![2]
+    expect(nextSignal.aborted).toBe(false)
     read.resolve()
     await vi.advanceTimersByTimeAsync(0)
-    expect(deps.preview).toHaveBeenCalledTimes(stage === 'read' ? 1 : 0)
+    expect(inbox.drain()).toBe(drain)
+    expect(nextSignal.aborted).toBe(false)
+    nextRead.resolve()
+    await drain
+    expect(inbox.hasPending()).toBe(false)
+    expect(deps.preview.mock.calls.map(([file]) => file)).toEqual(stage === 'read' ? [first, second] : [second])
     expect(deps.onError).not.toHaveBeenCalled()
+    expect(inbox.accept(second)).toBe(false)
+    await vi.advanceTimersByTimeAsync(2_000)
     expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('checks each deadline again when approval arrives before the expiry timer runs', async () => {
+    let time = 0
+    const { deps, login } = fileSession()
+    const inbox = createCanvasProjectFileInbox('linux', () => time)
+    inbox.acceptArguments([first, '/tmp/same-deadline.xingcanvas'])
+    time = 1_000
+    inbox.accept(second)
+    inbox.connect(deps)
+    login(7)
+    deps.confirm.mockImplementationOnce(async () => { time = 10 * 60_000; return true })
+    await inbox.drain()
+    expect(deps.confirm.mock.calls.map(([file]) => file)).toEqual([first, second])
+    expect(deps.confirm.mock.calls[0][2].aborted).toBe(true)
+    expect(deps.confirm.mock.calls[1][1]).toBe(deps.confirm.mock.calls[0][1])
+    expect(deps.preview.mock.calls.map(([file]) => file)).toEqual([second])
+    inbox.dispose()
+  })
+
+  it('does not rebind unexpired requests if the account changes while the first is expiring', async () => {
+    vi.useFakeTimers()
+    const { deps, login } = fileSession()
+    const inbox = createCanvasProjectFileInbox('linux')
+    inbox.accept(first)
+    await vi.advanceTimersByTimeAsync(1_000)
+    inbox.accept(second)
+    inbox.connect(deps)
+    login(7)
+    const answer = deferred<boolean>()
+    deps.confirm.mockImplementationOnce(() => answer.promise)
+    const drain = inbox.drain()
+    await vi.advanceTimersByTimeAsync(0)
+    login(8)
+    await vi.advanceTimersByTimeAsync(10 * 60_000 - 1_000)
+    await drain
+    answer.resolve(true)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(inbox.hasPending()).toBe(false)
+    expect(deps.confirm).toHaveBeenCalledOnce()
+    expect(deps.preview).not.toHaveBeenCalled()
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('revokes old approvals on quit preparation and accepts fresh files only after an aborted quit', async () => {
+    const { deps, login } = fileSession()
+    const inbox = createCanvasProjectFileInbox('darwin')
+    const asked = deferred<AbortSignal>()
+    const answer = deferred<boolean>()
+    deps.confirm.mockImplementationOnce((_file, _identity, signal) => { asked.resolve(signal); return answer.promise })
+    inbox.acceptArguments([first, second])
+    inbox.connect(deps)
+    login(7)
+    const drain = inbox.drain()
+    const signal = await asked.promise
+    inbox.suspendForQuit()
+    expect(signal.aborted).toBe(true)
+    expect(inbox.accept(first)).toBe(false)
+    expect(inbox.hasPending()).toBe(false)
+    await drain
+    inbox.resumeAfterAbortedQuit()
+    inbox.resumeAfterAbortedQuit()
+    await inbox.drain()
+    expect(deps.preview).not.toHaveBeenCalled()
+    expect(inbox.accept(first)).toBe(true)
+    answer.resolve(true)
+    await inbox.drain()
+    expect(deps.preview.mock.calls.map(([file]) => file)).toEqual([first])
+    expect(deps.onError).not.toHaveBeenCalled()
+    inbox.suspendForQuit()
+    inbox.dispose()
+    inbox.resumeAfterAbortedQuit()
+    inbox.connect(deps)
+    expect(inbox.accept(second)).toBe(false)
+  })
+
+  it('does not admit a file when aborting the expired read synchronously starts shutdown', async () => {
+    let time = 0
+    const { deps, login } = fileSession()
+    const inbox = createCanvasProjectFileInbox('linux', () => time)
+    const started = deferred<void>()
+    const read = deferred<void>()
+    deps.preview.mockImplementationOnce((_file, _identity, signal) => {
+      signal.addEventListener('abort', () => inbox.dispose(), { once: true })
+      started.resolve()
+      return read.promise
+    })
+    inbox.connect(deps)
+    login(7)
+    inbox.accept(first)
+    const drain = inbox.drain()
+    await started.promise
+    time = 10 * 60_000
+    expect(inbox.accept(second)).toBe(false)
+    expect(inbox.hasPending()).toBe(false)
+    read.resolve()
+    await drain
+    expect(deps.preview).toHaveBeenCalledOnce()
   })
 
   it('keeps a new drain intact when a cancelled OS dialog resolves late with approval', async () => {

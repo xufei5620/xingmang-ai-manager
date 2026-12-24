@@ -5,6 +5,7 @@ export interface VaultContext {
   readonly identity: ActiveIdentity
   readonly userData: string
   readonly legacyOutputRoot: string
+  readonly legacyOutputRoots?: readonly string[]
   assertCurrent(): void
 }
 

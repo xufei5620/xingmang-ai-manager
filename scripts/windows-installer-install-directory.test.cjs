@@ -193,6 +193,49 @@ test('upgrade preflights both old uninstallers but allows a fresh machine with n
   assert.doesNotMatch(contents, /xingmangForget(?:Foreign|Missing)InstalledEntries/)
 })
 
+test('upgrade matches the old version and its manifest in the same registry view', () => {
+  const contents = readCustomInclude()
+  const previous = bodyOf(contents, '!macro xingmangCheckPreviousInstall ', '!macroend')
+  for (const key of ['UNINSTALL_REGISTRY_KEY', 'UNINSTALL_REGISTRY_KEY_2']) {
+    const section = ' $' + '{ROOT} "$' + '{' + key + '}" '
+    const from = previous.indexOf('ReadRegStr $R0' + section + 'UninstallString')
+    const version = previous.indexOf('ReadRegStr $R9' + section + 'DisplayVersion')
+    assert.ok(from >= 0 && version > from && version < previous.indexOf('!insertmacro xingmangRequireInstalledEntries'))
+  }
+  const check = bodyOf(contents, '!macro xingmangRequireInstalledEntries ', '!macroend')
+  assert.ok(check.indexOf('!ifndef BUILD_UNINSTALLER') < check.indexOf('!insertmacro xingmangPreviousPackage'))
+  assert.ok(check.includes('!insertmacro xingmangPreviousPackage'))
+  assert.match(check, /\$\{If\} \$R8 == "legacy"\s+ClearErrors\s+ReadRegStr [^\n]+"Format"\s+\$\{IfNot\} \$\{Errors\}\s+!insertmacro xingmangRejectUnsafeManifest/)
+  assert.match(check, /\$\{If\} \$R8 == "legacy"\s+IntOp \$R5 \$R4 \+ 1\s+EnumRegValue [^\n]+\$R5\s+\$\{If\} \$R6 != ""\s+!insertmacro xingmangRejectUnsafeManifest/)
+})
+
+test('legacy manifests use the exact historical package list even after Electron drops a library', () => {
+  const contents = readCustomInclude()
+  const previous = bodyOf(contents, '!macro xingmangPreviousPackage', '!macroend')
+  const branches = previous.split(/\$\{(?:If|ElseIf)\} /).slice(1)
+  const names = new Set()
+  for (const group of branches) {
+    const versions = [...group.matchAll(/\$R9 == "([^"]+)"/g)].map(m => m[1])
+    assert.ok(versions.length)
+    for (const version of versions) {
+      const patch = Number(version.split('.')[2])
+      names.add(version)
+      assert.equal(group.includes('StrCpy $R8 "legacy"'), patch <= 24)
+      assert.ok(group.includes('XINGMANG_HISTORY_' + (patch < 23 ? '43' : '45')))
+    }
+  }
+  assert.deepEqual([...names], Array.from({ length: 9 }, (_, n) => '0.2.' + (19 + n)))
+  const list = major => contents.match(new RegExp('!define XINGMANG_HISTORY_' + major + ' "([^"]+)"'))[1].split('|').filter(Boolean)
+  assert.deepEqual(list(43).filter(name => !list(45).includes(name)).sort(), ['dxil.dll', 'libEGL.dll', 'libGLESv2.dll'])
+  assert.deepEqual(list(45).filter(name => !list(43).includes(name)), ['electron_wer.dll'])
+  for (const major of [43, 45]) {
+    const files = list(major)
+    assert.ok(files.includes('resources') && files.includes('locales'))
+    assert.ok(files.every(name => /^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/.test(name)))
+    assert.equal(files.length, new Set(files.map(name => name.toLowerCase())).size)
+  }
+})
+
 test('manifest entries must exactly match distinct package names before destructive operations', () => {
   const check = bodyOf(readCustomInclude(), '!macro xingmangRequireInstalledEntries ', '!macroend')
   assert.match(check, /StrCpy \$R3 "\$\{XINGMANG_PACKAGE_ENTRIES\}\$\{UNINSTALL_FILENAME\}\|"/)
@@ -337,6 +380,14 @@ test('the lock is compiled into the per-machine installer only, never into the u
 test('a missing file never turns a complete manifest into one with a hole', () => {
   const contents = readCustomInclude()
   assert.doesNotMatch(contents, /DeleteRegValue [^\n]*XINGMANG_INSTALLED_ENTRIES_KEY/)
+  const check = bodyOf(contents, '!macro xingmangRequireInstalledEntries ', '!macroend')
+  const where = check.indexOf('!insertmacro xingmangCheckLegacyFile ${ROOT}')
+  assert.ok(where > check.indexOf('${If} $R2 == $R6') && where < check.indexOf('IntOp $R5 $R5 + 1'))
+  const legacy = bodyOf(contents, '!macro xingmangCheckLegacyFile ', '!macroend')
+  assert.deepEqual([...legacy.matchAll(/\$R9 == "([^"]+)"/g)].map(match => match[1]),
+    ['0.2.19', '0.2.20', '0.2.21', '0.2.22'])
+  assert.ok(legacy.includes('${IfNot} ${FileExists} "$R0\\$R2"'))
+  assert.match(legacy, /安装文件不完整[^\n]*\/SD IDOK\s+SetErrorLevel 2\s+Quit/)
 })
 
 test('the uninstaller counts an entry that is already gone as moved aside', () => {
