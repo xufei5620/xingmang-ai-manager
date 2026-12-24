@@ -45,6 +45,7 @@ export interface XmWorkbenchDiagnostics {
   readonly decloudActive: boolean
   readonly blockedCloudAttempts: number
   readonly shutdownAckReceived: boolean
+  readonly shutdownAckConflict: boolean
   readonly finalBlockedCloudAttempts: number | null
   readonly finalDecloudActive: boolean | null
   readonly lease: XmWorkbenchLease
@@ -306,6 +307,7 @@ export async function mount(
   let lastBlockedCloudAttempts = 0
   let expectedShutdownRequestId: string | null = null
   let shutdownAckReceived = false
+  let shutdownAckConflict = false
   let shutdownAckBlockedCloudAttempts: number | null = null
   let shutdownAckDecloudActive: boolean | null = null
   let inFlightShutdown: Promise<void> | null = null
@@ -424,23 +426,60 @@ export async function mount(
     if (!message || typeof message !== 'object') return
     const type = Reflect.get(message, 'type')
     if (type === 'shutdown-ack') {
-      const ackRequestId = Reflect.get(message, 'requestId')
-      const blocked = Reflect.get(message, 'blockedCloudAttempts')
-      const ackDecloudActive = Reflect.get(message, 'decloudActive')
-      if (expectedShutdownRequestId !== null && ackRequestId !== expectedShutdownRequestId) {
+      if (!shutdownSent || expectedShutdownRequestId === null) {
         return
       }
-      if (
-        typeof blocked === 'number' &&
-        Number.isSafeInteger(blocked) &&
-        blocked >= 0 &&
-        typeof ackDecloudActive === 'boolean'
-      ) {
-        shutdownAckReceived = true
-        shutdownAckBlockedCloudAttempts = blocked
-        shutdownAckDecloudActive = ackDecloudActive
-        lastBlockedCloudAttempts = blocked
+      const ackRequestId = Reflect.get(message, 'requestId')
+      if (typeof ackRequestId !== 'string' || ackRequestId !== expectedShutdownRequestId) {
+        return
       }
+      const blocked = Reflect.get(message, 'blockedCloudAttempts')
+      const ackDecloudActive = Reflect.get(message, 'decloudActive')
+      if (
+        typeof blocked !== 'number' ||
+        !Number.isSafeInteger(blocked) ||
+        blocked < 0 ||
+        typeof ackDecloudActive !== 'boolean'
+      ) {
+        shutdownAckConflict = true
+        if (shutdownAckBlockedCloudAttempts === null || lastBlockedCloudAttempts > shutdownAckBlockedCloudAttempts) {
+          shutdownAckBlockedCloudAttempts = lastBlockedCloudAttempts
+        }
+        return
+      }
+      if (blocked < lastBlockedCloudAttempts) {
+        shutdownAckConflict = true
+        shutdownAckBlockedCloudAttempts = Math.max(
+          shutdownAckBlockedCloudAttempts ?? 0,
+          lastBlockedCloudAttempts,
+          blocked
+        )
+        if (shutdownAckDecloudActive === null) {
+          shutdownAckDecloudActive = ackDecloudActive
+        } else if (shutdownAckDecloudActive !== ackDecloudActive) {
+          shutdownAckDecloudActive = false
+        }
+        return
+      }
+      if (shutdownAckReceived || shutdownAckConflict) {
+        if (shutdownAckBlockedCloudAttempts !== blocked || shutdownAckDecloudActive !== ackDecloudActive) {
+          shutdownAckConflict = true
+          shutdownAckBlockedCloudAttempts = Math.max(
+            shutdownAckBlockedCloudAttempts ?? 0,
+            lastBlockedCloudAttempts,
+            blocked
+          )
+          lastBlockedCloudAttempts = Math.max(lastBlockedCloudAttempts, blocked)
+          if (shutdownAckDecloudActive !== ackDecloudActive) {
+            shutdownAckDecloudActive = false
+          }
+        }
+        return
+      }
+      shutdownAckReceived = true
+      shutdownAckBlockedCloudAttempts = blocked
+      shutdownAckDecloudActive = ackDecloudActive
+      lastBlockedCloudAttempts = Math.max(lastBlockedCloudAttempts, blocked)
       return
     }
     if (type !== 'pong') return
@@ -486,7 +525,7 @@ export async function mount(
       return
     }
 
-    lastBlockedCloudAttempts = blockedCloudAttempts
+    lastBlockedCloudAttempts = Math.max(lastBlockedCloudAttempts, blockedCloudAttempts)
     pending.resolve({
       ok: dbOpen,
       pid: reportedPid,
@@ -542,7 +581,7 @@ export async function mount(
         readyPid = reportedPid
         const blocked = Reflect.get(message, 'blockedCloudAttempts')
         if (typeof blocked === 'number' && Number.isInteger(blocked) && blocked >= 0) {
-          lastBlockedCloudAttempts = blocked
+          lastBlockedCloudAttempts = Math.max(lastBlockedCloudAttempts, blocked)
         }
         return null
       }
@@ -654,19 +693,23 @@ export async function mount(
     })
   }
 
-  const getDiagnostics = (): XmWorkbenchDiagnostics => ({
-    helperId: helper.id,
-    pid: readyPid,
-    alive: alive && !exited && !shuttingDown,
-    startedAt,
-    decloudActive: true,
-    blockedCloudAttempts: lastBlockedCloudAttempts,
-    shutdownAckReceived,
-    finalBlockedCloudAttempts: shutdownAckReceived ? shutdownAckBlockedCloudAttempts : null,
-    finalDecloudActive: shutdownAckReceived ? shutdownAckDecloudActive : null,
-    lease: { ...leaseCopy },
-    tenantStorageRelativePath: helper.tenantStorageRelativePath
-  })
+  const getDiagnostics = (): XmWorkbenchDiagnostics => {
+    const ackValid = shutdownAckReceived && !shutdownAckConflict
+    return {
+      helperId: helper.id,
+      pid: readyPid,
+      alive: alive && !exited && !shuttingDown,
+      startedAt,
+      decloudActive: true,
+      blockedCloudAttempts: lastBlockedCloudAttempts,
+      shutdownAckReceived: ackValid,
+      shutdownAckConflict,
+      finalBlockedCloudAttempts: shutdownAckReceived || shutdownAckConflict ? shutdownAckBlockedCloudAttempts : null,
+      finalDecloudActive: shutdownAckReceived || shutdownAckConflict ? shutdownAckDecloudActive : null,
+      lease: { ...leaseCopy },
+      tenantStorageRelativePath: helper.tenantStorageRelativePath
+    }
+  }
 
   const onExit = (listener: (detail: XmWorkbenchExitDetail) => void): (() => void) => {
     exitListeners.add(listener)
@@ -694,7 +737,8 @@ export async function mount(
         try {
           child.postMessage({ type: 'shutdown', requestId: shutdownRequestId })
         } catch {
-          // Channel already closed; fall through to kill if process still alive
+          // 未成功发出关停请求时清空期望 ID，不认可后续到达的任意回执
+          expectedShutdownRequestId = null
         }
         await waitForExit(gracefulShutdownMs)
       }

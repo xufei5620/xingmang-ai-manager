@@ -215,11 +215,53 @@ function makeFakeUtilityChild(pid, onShutdown) {
   return child
 }
 
-async function run() {
+async function runStage1Open({ stageName, loadModules, appRoot, userDataPath, isFeatureEnabled, resetHits }) {
+  if (resetHits) {
+    outboundCloudHits.length = 0
+  }
   // 2632-8：第一段起点必须覆盖宿主/子包模块加载与创建宿主之前，防止加载期隐式出网漏过分段断言
-  const s1Before = outboundCloudHits.length
-  const { createOrcaWorkbenchHost } = require(path.join(repoRoot, 'dist-electron', 'orca-workbench-host.js'))
-  const workbenchBundle = require(path.join(repoRoot, 'dist-orca', 'main', 'xm-workbench.js'))
+  const before = outboundCloudHits.length
+  const { createOrcaWorkbenchHost, workbenchBundle } = await loadModules()
+  const host = createOrcaWorkbenchHost({
+    appRoot,
+    appVersion: '1.0.0-dev-smoke',
+    userDataRoot: userDataPath,
+    isFeatureEnabled,
+  })
+  const state = host.getState()
+  assert.equal(state.phase, 'unauthenticated')
+  assert.equal(state.helper, null)
+  return {
+    createOrcaWorkbenchHost,
+    workbenchBundle,
+    host,
+    state,
+    before,
+    get stageHits() {
+      return outboundCloudHits.length - before
+    },
+    get totalHits() {
+      return outboundCloudHits.length
+    },
+    assertZero: () => assertStageZeroHits(stageName, before, null),
+    assertTotalZero: (label = stageName + '_total') => assertTotalZeroHits(label, outboundCloudHits.length),
+  }
+}
+
+async function run() {
+  let featureEnabled = true
+  const s1 = await runStage1Open({
+    stageName: 'stage1_open',
+    loadModules: () => ({
+      createOrcaWorkbenchHost: require(path.join(repoRoot, 'dist-electron', 'orca-workbench-host.js')).createOrcaWorkbenchHost,
+      workbenchBundle: require(path.join(repoRoot, 'dist-orca', 'main', 'xm-workbench.js')),
+    }),
+    appRoot: repoRoot,
+    userDataPath: userDataRoot,
+    isFeatureEnabled: (id) => (id === 'orca-workbench' ? featureEnabled : true),
+    resetHits: false,
+  })
+  const { createOrcaWorkbenchHost, workbenchBundle, host, state: s1State, before: s1Before } = s1
 
   const evidence = {
     helperRegistry: workbenchBundle.XM_WORKBENCH_HELPER_REGISTRY,
@@ -230,19 +272,8 @@ async function run() {
     negativeControl: {},
   }
 
-  let featureEnabled = true
-  const host = createOrcaWorkbenchHost({
-    appRoot: repoRoot,
-    appVersion: '1.0.0-dev-smoke',
-    userDataRoot,
-    isFeatureEnabled: (id) => (id === 'orca-workbench' ? featureEnabled : true),
-  })
-
   // 阶段 1（打开，含模块加载与宿主创建）：未登录态 0 进程、0 云端请求
-  const s1State = host.getState()
-  assert.equal(s1State.phase, 'unauthenticated')
-  assert.equal(s1State.helper, null)
-  await assertStageZeroHits('stage1_open', s1Before, null)
+  await s1.assertZero()
   evidence.stage1_open = {
     phase: s1State.phase,
     helperCount: 0,
@@ -381,18 +412,56 @@ async function run() {
   }
 
   // 2632-8 四阶段差异化负控（仅覆盖 Orca 自家服务：stably.ai / orca.dev / onorca.dev）：
-  // 负控 1：stage1 仅加载时命中
-  const negS1Before = outboundCloudHits.length
-  let rejected1 = false
-  try {
-    await fetch('https://stably.ai/api/ping')
-  } catch {
-    rejected1 = true
+  // 负控 1：从正式首段入口 runStage1Open 运行加载替身，模拟模块加载阶段 1 次命中，分别验证首段与总量拦截，再恢复零命中通过
+  globalThis.__xmVerifyRealExports = {
+    createOrcaWorkbenchHost,
+    workbenchBundle,
   }
-  assert.equal(rejected1, true)
-  assert.equal(outboundCloudHits.length - negS1Before, 1)
-  await assert.rejects(() => assertStageZeroHits('neg_stage1_load_only', negS1Before, null), /黑名单/)
-  await assert.rejects(() => assertTotalZeroHits('neg_stage1_total', outboundCloudHits.length), /累计主进程黑名单/)
+  const loadHitShimPath = path.join(tempRoot, 'stage1-load-hit-shim.cjs')
+  const loadCleanShimPath = path.join(tempRoot, 'stage1-load-clean-shim.cjs')
+  const nl = String.fromCharCode(10)
+  fs.writeFileSync(
+    loadHitShimPath,
+    [
+      "try { require('node:https').get('https://stably.ai/api/ping') } catch {}",
+      'module.exports = globalThis.__xmVerifyRealExports',
+    ].join(nl) + nl,
+    'utf8',
+  )
+  fs.writeFileSync(
+    loadCleanShimPath,
+    'module.exports = globalThis.__xmVerifyRealExports' + nl,
+    'utf8',
+  )
+
+  const negS1Hit = await runStage1Open({
+    stageName: 'neg_stage1_load_only',
+    loadModules: () => require(loadHitShimPath),
+    appRoot: repoRoot,
+    userDataPath: path.join(tempRoot, 'neg1-hit-userdata'),
+    isFeatureEnabled: () => true,
+    resetHits: true,
+  })
+  assert.equal(negS1Hit.stageHits, 1)
+  assert.equal(negS1Hit.totalHits, 1)
+  await assert.rejects(() => negS1Hit.assertZero(), /黑名单/)
+  await assert.rejects(() => negS1Hit.assertTotalZero('neg_stage1_total'), /累计主进程黑名单/)
+  await negS1Hit.host.dispose()
+
+  const negS1Clean = await runStage1Open({
+    stageName: 'neg_stage1_load_clean',
+    loadModules: () => require(loadCleanShimPath),
+    appRoot: repoRoot,
+    userDataPath: path.join(tempRoot, 'neg1-clean-userdata'),
+    isFeatureEnabled: () => true,
+    resetHits: true,
+  })
+  assert.equal(negS1Clean.stageHits, 0)
+  assert.equal(negS1Clean.totalHits, 0)
+  await negS1Clean.assertZero()
+  await negS1Clean.assertTotalZero('neg_stage1_clean_total')
+  await negS1Clean.host.dispose()
+  delete globalThis.__xmVerifyRealExports
 
   // 负控 2：stage2 待机阶段命中（主进程与助手端）
   const negS2Before = outboundCloudHits.length
@@ -530,6 +599,8 @@ async function run() {
 
   evidence.negativeControl = {
     stage1LoadHitRejected: true,
+    stage1LoadTotalHitRejected: true,
+    stage1LoadCleanPassed: true,
     stage2StandbyHitRejected: true,
     stage3LastHitBeforeExitRejected: true,
     stage4NoShutdownAckRejected: true,

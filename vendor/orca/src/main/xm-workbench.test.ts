@@ -506,8 +506,149 @@ describe('xm-workbench entry contract and lifecycle', () => {
     await expect(handleNoAck.dispose()).resolves.toBeUndefined()
     expect(handleNoAck.getDiagnostics()).toMatchObject({
       shutdownAckReceived: false,
+      shutdownAckConflict: false,
       finalBlockedCloudAttempts: null,
       finalDecloudActive: null
+    })
+
+    // 2632-8 补强 1：关停发出前提前伪造/到达的 shutdown-ack（即使猜中 shutdown-1）必须忽略，无实际回执仍判未验证
+    const childEarlyAck = new FakeUtilityChild(5703)
+    const handleEarlyAck = await mount(ctx, {
+      entryPath,
+      helperTracker: tracker,
+      gracefulShutdownMs: 20,
+      killWaitMs: 20,
+      forkProcess: () => {
+        queueMicrotask(() => childEarlyAck.emit('message', makeReadyPayload(ctx, 5703)))
+        return childEarlyAck
+      }
+    })
+    childEarlyAck.emit('message', {
+      type: 'shutdown-ack',
+      requestId: 'shutdown-1',
+      blockedCloudAttempts: 0,
+      decloudActive: true
+    })
+    await expect(handleEarlyAck.dispose()).resolves.toBeUndefined()
+    expect(handleEarlyAck.getDiagnostics()).toMatchObject({
+      shutdownAckReceived: false,
+      shutdownAckConflict: false,
+      finalBlockedCloudAttempts: null,
+      finalDecloudActive: null
+    })
+
+    // 2632-8 补强 2：同一次关停请求先后收到矛盾计数（1 -> 0 与 0 -> 1）或 decloudActive 翻转，判为冲突未验证且保留非零命中
+    const childConflictDown = new FakeUtilityChild(5704)
+    const handleConflictDown = await mount(ctx, {
+      entryPath,
+      helperTracker: tracker,
+      forkProcess: () => {
+        queueMicrotask(() => childConflictDown.emit('message', makeReadyPayload(ctx, 5704)))
+        return childConflictDown
+      }
+    })
+    const pConflictDown = handleConflictDown.dispose()
+    const msgDown = childConflictDown.postedMessages[0] as { requestId: string }
+    childConflictDown.emit('message', {
+      type: 'shutdown-ack',
+      requestId: msgDown.requestId,
+      blockedCloudAttempts: 1,
+      decloudActive: true
+    })
+    childConflictDown.emit('message', {
+      type: 'shutdown-ack',
+      requestId: msgDown.requestId,
+      blockedCloudAttempts: 0,
+      decloudActive: true
+    })
+    childConflictDown.emit('exit', 0)
+    await expect(pConflictDown).resolves.toBeUndefined()
+    expect(handleConflictDown.getDiagnostics()).toMatchObject({
+      shutdownAckReceived: false,
+      shutdownAckConflict: true,
+      finalBlockedCloudAttempts: 1,
+      blockedCloudAttempts: 1,
+      finalDecloudActive: true
+    })
+
+    const childConflictUp = new FakeUtilityChild(5705)
+    const handleConflictUp = await mount(ctx, {
+      entryPath,
+      helperTracker: tracker,
+      forkProcess: () => {
+        queueMicrotask(() => childConflictUp.emit('message', makeReadyPayload(ctx, 5705)))
+        return childConflictUp
+      }
+    })
+    const pConflictUp = handleConflictUp.dispose()
+    const msgUp = childConflictUp.postedMessages[0] as { requestId: string }
+    childConflictUp.emit('message', {
+      type: 'shutdown-ack',
+      requestId: msgUp.requestId,
+      blockedCloudAttempts: 0,
+      decloudActive: true
+    })
+    childConflictUp.emit('message', {
+      type: 'shutdown-ack',
+      requestId: msgUp.requestId,
+      blockedCloudAttempts: 1,
+      decloudActive: false
+    })
+    childConflictUp.emit('exit', 0)
+    await expect(pConflictUp).resolves.toBeUndefined()
+    expect(handleConflictUp.getDiagnostics()).toMatchObject({
+      shutdownAckReceived: false,
+      shutdownAckConflict: true,
+      finalBlockedCloudAttempts: 1,
+      blockedCloudAttempts: 1,
+      finalDecloudActive: false
+    })
+
+    // 2632-8 补强 3：pong 已记录 1 次拦截后，shutdown-ack 上报 0 必须判冲突且保留 1；requestId 不符被忽略
+    const childPongThenZero = new FakeUtilityChild(5706)
+    const handlePongThenZero = await mount(ctx, {
+      entryPath,
+      helperTracker: tracker,
+      forkProcess: () => {
+        queueMicrotask(() => childPongThenZero.emit('message', makeReadyPayload(ctx, 5706)))
+        return childPongThenZero
+      }
+    })
+    const pPing = handlePongThenZero.ping()
+    const pingMsg = childPongThenZero.postedMessages[0] as { requestId: string }
+    childPongThenZero.emit('message', {
+      type: 'pong',
+      requestId: pingMsg.requestId,
+      pid: 5706,
+      lease: { ...ctx.lease },
+      uptimeMs: 15,
+      decloudActive: true,
+      blockedCloudAttempts: 1,
+      dbOpen: true
+    })
+    await expect(pPing).resolves.toMatchObject({ ok: true, blockedCloudAttempts: 1 })
+    const pZeroAck = handlePongThenZero.dispose()
+    const shutdownMsg6 = childPongThenZero.postedMessages[1] as { requestId: string }
+    childPongThenZero.emit('message', {
+      type: 'shutdown-ack',
+      requestId: 'wrong-shutdown-id',
+      blockedCloudAttempts: 0,
+      decloudActive: true
+    })
+    childPongThenZero.emit('message', {
+      type: 'shutdown-ack',
+      requestId: shutdownMsg6.requestId,
+      blockedCloudAttempts: 0,
+      decloudActive: true
+    })
+    childPongThenZero.emit('exit', 0)
+    await expect(pZeroAck).resolves.toBeUndefined()
+    expect(handlePongThenZero.getDiagnostics()).toMatchObject({
+      shutdownAckReceived: false,
+      shutdownAckConflict: true,
+      finalBlockedCloudAttempts: 1,
+      blockedCloudAttempts: 1,
+      finalDecloudActive: true
     })
   })
 

@@ -707,5 +707,52 @@ describe('createOrcaWorkbenchAdapter', () => {
       reason: null,
     })
     expect(adapter.lastDisposedBlockedCloudAttempts()).toBe(3)
+
+    // 冲突/倒退回执即使外层带着 shutdownAckReceived=true，也必须判 verified=false 并保留非零命中
+    let conflictMode = false
+    const conflictAdapter = createOrcaWorkbenchAdapter({
+      appRoot: '/app-root',
+      exists: () => true,
+      loadBundle: () => ({
+        mount: async (ctx) => ({
+          contractVersion: ORCA_WORKBENCH_CONTRACT_VERSION,
+          lease: ctx.lease,
+          getDiagnostics: () => ({
+            helperId: 'orca-backend',
+            pid: 8102,
+            alive: false,
+            startedAt: 1,
+            decloudActive: true,
+            blockedCloudAttempts: 2,
+            shutdownAckReceived: !conflictMode,
+            shutdownAckConflict: conflictMode,
+            finalBlockedCloudAttempts: conflictMode ? 0 : 0,
+            finalDecloudActive: true,
+            lease: ctx.lease,
+            tenantStorageRelativePath: 'profiles/default/profile-state.db',
+          }),
+          dispose: async () => undefined,
+        }),
+      }),
+    })
+    await conflictAdapter.mount(leaseXm1, baseContext)
+    await conflictAdapter.dispose()
+    expect(conflictAdapter.lastDisposedHelperEvidence()).toMatchObject({
+      verified: false,
+      shutdownAckReceived: false,
+      blockedCloudAttempts: 2,
+      decloudActive: true,
+    })
+    expect(conflictAdapter.lastDisposedBlockedCloudAttempts()).toBeNull()
+
+    conflictMode = true
+    await conflictAdapter.mount(leaseXm2, baseContext)
+    await conflictAdapter.dispose()
+    expect(conflictAdapter.lastDisposedHelperEvidence()).toMatchObject({
+      verified: false,
+      shutdownAckReceived: false,
+      blockedCloudAttempts: 2,
+    })
+    expect(conflictAdapter.lastDisposedBlockedCloudAttempts()).toBeNull()
   })
 })

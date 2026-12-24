@@ -49,6 +49,7 @@ export interface OrcaWorkbenchDiagnosticsSnapshot {
   readonly decloudActive: boolean
   readonly blockedCloudAttempts?: number | null
   readonly shutdownAckReceived?: boolean
+  readonly shutdownAckConflict?: boolean
   readonly finalBlockedCloudAttempts?: number | null
   readonly finalDecloudActive?: boolean | null
   readonly lease: OrcaAdapterLease
@@ -192,28 +193,52 @@ export function createOrcaWorkbenchAdapter(options: OrcaWorkbenchAdapterOptions)
     lastDisposedBlockedAttempts = null
     await Promise.resolve().then(() => target.dispose())
     const diagAfter = target.getDiagnostics?.()
+    const priorBlocked = typeof diagAfter?.blockedCloudAttempts === 'number'
+      && Number.isInteger(diagAfter.blockedCloudAttempts)
+      && diagAfter.blockedCloudAttempts >= 0
+      ? diagAfter.blockedCloudAttempts
+      : null
+    const finalBlocked = typeof diagAfter?.finalBlockedCloudAttempts === 'number'
+      && Number.isInteger(diagAfter.finalBlockedCloudAttempts)
+      && diagAfter.finalBlockedCloudAttempts >= 0
+      ? diagAfter.finalBlockedCloudAttempts
+      : null
+    const hasCountRegression = priorBlocked !== null && finalBlocked !== null && finalBlocked < priorBlocked
+    const hasConflict = diagAfter?.shutdownAckConflict === true || hasCountRegression
+
     if (
+      !hasConflict &&
       diagAfter?.shutdownAckReceived === true &&
-      typeof diagAfter.finalBlockedCloudAttempts === 'number' &&
-      Number.isInteger(diagAfter.finalBlockedCloudAttempts) &&
-      diagAfter.finalBlockedCloudAttempts >= 0 &&
+      finalBlocked !== null &&
       diagAfter.finalDecloudActive === true
     ) {
       lastDisposedEvidence = {
         verified: true,
         shutdownAckReceived: true,
-        blockedCloudAttempts: diagAfter.finalBlockedCloudAttempts,
+        blockedCloudAttempts: finalBlocked,
         decloudActive: true,
         reason: null,
       }
-      lastDisposedBlockedAttempts = diagAfter.finalBlockedCloudAttempts
+      lastDisposedBlockedAttempts = finalBlocked
+    } else if (hasConflict) {
+      const retainedBlocked = priorBlocked === null && finalBlocked === null
+        ? null
+        : Math.max(priorBlocked ?? 0, finalBlocked ?? 0)
+      lastDisposedEvidence = {
+        verified: false,
+        shutdownAckReceived: false,
+        blockedCloudAttempts: retainedBlocked,
+        decloudActive: typeof diagAfter?.finalDecloudActive === 'boolean'
+          ? diagAfter.finalDecloudActive
+          : null,
+        reason: '助手关停回执存在冲突计数，最终出网证据未验证',
+      }
+      lastDisposedBlockedAttempts = null
     } else {
       lastDisposedEvidence = {
         verified: false,
         shutdownAckReceived: Boolean(diagAfter?.shutdownAckReceived),
-        blockedCloudAttempts: typeof diagAfter?.finalBlockedCloudAttempts === 'number'
-          ? diagAfter.finalBlockedCloudAttempts
-          : null,
+        blockedCloudAttempts: finalBlocked,
         decloudActive: typeof diagAfter?.finalDecloudActive === 'boolean'
           ? diagAfter.finalDecloudActive
           : null,
