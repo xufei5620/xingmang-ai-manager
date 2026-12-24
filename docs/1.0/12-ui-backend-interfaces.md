@@ -1,7 +1,7 @@
 # M1-01 界面与后端统一接口契约与假数据说明（第一、二批）
 
 - **契约与矩阵源码**：[`common.ts`](../../xingmang/core/common.ts)、[`chat-contract.ts`](../../xingmang/core/chat-contract.ts)、[`billing-contract.ts`](../../xingmang/core/billing-contract.ts)、[`app-center-contract.ts`](../../xingmang/core/app-center-contract.ts)、[`orchestration-contract.ts`](../../xingmang/core/orchestration-contract.ts)、[`capability-matrix.ts`](../../xingmang/core/capability-matrix.ts)、[`mocks/`](../../xingmang/core/mocks/index.ts)、[`index.ts`](../../xingmang/core/index.ts)。
-- **方法清单与类型能力矩阵**：[`UI_BACKEND_METHOD_IDS`](../../xingmang/core/capability-matrix.ts#L7)（共 64 个方法：对话 19、充值与订阅 17、应用中心 8、主会话派活与续接 20）与 [`UI_BACKEND_CAPABILITY_MATRIX`](../../xingmang/core/capability-matrix.ts#L75)。
+- **方法清单与类型能力矩阵**：[`UI_BACKEND_METHOD_IDS`](../../xingmang/core/capability-matrix.ts#L7)（共 64 个方法：对话 19、充值与订阅 17、应用中心 8、主会话派活与续接 20）与 [`UI_BACKEND_CAPABILITY_MATRIX`](../../xingmang/core/capability-matrix.ts#L80)。
 - **独立类型检查**：`xingmang/core/tsconfig.json` 已接入根 `npm run typecheck`，严禁引入任何 Node 内置模块、Electron 运行时、渲染层或 `vendor/` 源码。
 
 ---
