@@ -1,8 +1,12 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { randomUUID as nodeRandomUUID } from 'node:crypto'
+import { readBoundedFileSync } from './bounded-file'
+import { assertRecoveryPath, ensureRecoveryDirectory, readRecoveryFile } from './recovery-files'
+import { parseStrictJson, validRequestId } from './recovery-inbox-v1'
 import {
   ensureSafeDataDirectory,
+  localPathPresentSync,
   readSafeUtf8File,
   writeAtomicSafeUtf8File,
 } from './safe-local-data'
@@ -12,6 +16,7 @@ const MAXIMUM_FILE_BYTES = 2 * 1024 * 1024
 export const MAXIMUM_VIDEO_TASKS = 200
 export const MAXIMUM_FINISHED_VIDEO_TASKS = 100
 export const MAXIMUM_UNCONFIRMED_VIDEO_REQUESTS = 100
+const MAXIMUM_NOT_SUBMITTED_REQUESTS = 100
 export const AI_VIDEO_TASK_VERSION = 2
 const MAXIMUM_PROMPT_LENGTH = 2_000
 const TASK_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/
@@ -85,12 +90,18 @@ interface AiVideoTaskState {
   tasks: StoredAiVideoTask[]
   finished: FinishedAiVideoTask[]
   unconfirmed: UnconfirmedAiVideoRequest[]
+  /** Only the separate post-takeover queue can prove a request was never accepted. */
+  notSubmitted?: string[]
 }
 
 export interface AiVideoTaskStoreOptions {
   rootDirectory: string
   now?: () => Date
   randomUUID?: () => string
+  /** Only for the separate queue of new requests after takeover. */
+  strict?: boolean
+  /** Recheck ownership before staging, replacing or moving a corrupt classic file. */
+  beforeWrite?: (userId: number) => void
 }
 
 function assertUserId(value: number): void {
@@ -192,6 +203,54 @@ function readUnconfirmed(value: unknown): UnconfirmedAiVideoRequest | null {
   return { requestId: entry.requestId, submittedAt: entry.submittedAt }
 }
 
+export { MAXIMUM_FILE_BYTES as MAXIMUM_VIDEO_TASK_FILE_BYTES }
+
+// The classic reader can drop an invalid receipt, trim a list or rename a bad
+// file. During recovery every row is evidence of a possibly paid request.
+// Only upgrade a v1 task in memory, never repair or write the source.
+export function parseRecoveryVideoTasks(
+  value: unknown,
+  userId: number,
+): Pick<AiVideoTaskState, 'tasks' | 'finished' | 'unconfirmed'> {
+  function invalid(): never {
+    throw new Error('无法核对旧版视频任务记录')
+  }
+  function knownFields(row: unknown, allowed: string[]): row is Record<string, unknown> {
+    return !!row && typeof row === 'object' && !Array.isArray(row)
+      && Object.keys(row).every((name) => allowed.includes(name))
+  }
+  function unchanged<T extends FinishedAiVideoTask | UnconfirmedAiVideoRequest>(row: unknown, parsed: T | null): T {
+    if (!parsed || !knownFields(row, Object.keys(parsed))
+      || Object.entries(parsed).some(([key, field]) => row[key] !== field)
+      || secretOrEndpoint.test(JSON.stringify(parsed))) invalid()
+    const time = 'finishedAt' in parsed ? parsed.finishedAt : parsed.submittedAt
+    if (new Date(time).toISOString() !== time) invalid()
+    return parsed
+  }
+
+  assertUserId(userId)
+  if (!knownFields(value, ['version', 'userId', 'tasks', 'finished', 'unconfirmed'])
+    || (value.version !== 1 && value.version !== AI_VIDEO_TASK_VERSION) || value.userId !== userId) invalid()
+  const { tasks, finished = [], unconfirmed = [] } = value
+  if (!Array.isArray(tasks) || tasks.length > MAXIMUM_VIDEO_TASKS
+    || !Array.isArray(finished) || finished.length > MAXIMUM_FINISHED_VIDEO_TASKS
+    || !Array.isArray(unconfirmed) || unconfirmed.length > MAXIMUM_UNCONFIRMED_VIDEO_REQUESTS) invalid()
+
+  return {
+    tasks: tasks.map((row: unknown) => {
+      if (!knownFields(row, ['version', 'userId', 'taskId', 'group', 'model', 'requestId', 'createdAt',
+        'projectId', 'runId', 'nodeId', 'attemptId', 'graphRevision', 'prompt'])
+        || (row.version === 1 && Object.hasOwn(row, 'prompt'))) invalid()
+      const task = migrateTask(row, userId)
+      if (!task || new Date(task.createdAt).toISOString() !== task.createdAt
+        || secretOrEndpoint.test(JSON.stringify({ ...task, prompt: undefined }))) invalid()
+      return task
+    }),
+    finished: finished.map((row: unknown) => unchanged(row, readFinished(row))),
+    unconfirmed: unconfirmed.map((row: unknown) => unchanged(row, readUnconfirmed(row))),
+  }
+}
+
 function parseState(content: string, userId: number): AiVideoTaskState {
   const value = JSON.parse(content) as Partial<AiVideoTaskState>
   const version = (value as { version?: unknown }).version
@@ -228,6 +287,27 @@ function emptyState(userId: number): AiVideoTaskState {
   return { version: AI_VIDEO_TASK_VERSION, userId, tasks: [], finished: [], unconfirmed: [] }
 }
 
+function parseStrictState(raw: Buffer, userId: number): AiVideoTaskState {
+  const value = parseStrictJson(raw, MAXIMUM_FILE_BYTES)
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('无法核对视频任务记录')
+  // Keep this extension out of the read-only decoder for pre-takeover files.
+  const { notSubmitted = [], ...queue } = value as Record<string, unknown>
+  const lists = parseRecoveryVideoTasks(queue, userId)
+  if (!Array.isArray(notSubmitted) || notSubmitted.length > MAXIMUM_NOT_SUBMITTED_REQUESTS
+    || !notSubmitted.every((id) => validRequestId(id) && id === id.trim())
+    || ('notSubmitted' in value && queue.version !== AI_VIDEO_TASK_VERSION)) {
+    throw new Error('无法核对未提交的视频请求记录')
+  }
+  const known = [...lists.tasks, ...lists.finished]
+  const requests = [...known, ...lists.unconfirmed, ...notSubmitted.map((requestId: string) => ({ requestId }))]
+  if (requests.some(({ requestId }) => !validRequestId(requestId))
+    || new Set(known.map(({ taskId }) => taskId)).size !== known.length
+    || new Set(requests.map(({ requestId }) => requestId)).size !== requests.length) {
+    throw new Error('视频任务记录有冲突，请先核对后再提交。')
+  }
+  return { version: AI_VIDEO_TASK_VERSION, userId, ...lists, notSubmitted }
+}
+
 /** The errno-style code Node puts on a failure from the file system itself, as opposed to our own checks. */
 function fileSystemErrorCode(error: unknown): string | undefined {
   const code = error && typeof error === 'object' ? (error as { code?: unknown }).code : undefined
@@ -242,6 +322,9 @@ export class AiVideoTaskStore {
   private readonly rootDirectory: string
   private readonly now: () => Date
   private readonly randomUUID: () => string
+  private readonly strict: boolean
+  private readonly beforeWrite?: (userId: number) => void
+  private readonly snapshots = new WeakMap<AiVideoTaskState, Buffer | null>()
   private readonly queues = new Map<number, Promise<void>>()
   private readonly reservations = new Map<number, Set<string>>()
   private reservationSequence = 0
@@ -250,6 +333,8 @@ export class AiVideoTaskStore {
     this.rootDirectory = path.resolve(options.rootDirectory)
     this.now = options.now ?? (() => new Date())
     this.randomUUID = options.randomUUID ?? nodeRandomUUID
+    this.strict = options.strict === true
+    this.beforeWrite = options.beforeWrite
   }
 
   async list(userId: number): Promise<StoredAiVideoTask[]> {
@@ -337,6 +422,7 @@ export class AiVideoTaskStore {
       const state = await this.read(task.userId)
       state.tasks = state.tasks.filter((entry) => entry.taskId !== task.taskId)
       const entry = readFinished({ ...asset, requestId: task.requestId, taskId: task.taskId, finishedAt: this.now().toISOString() })
+      if (this.strict && !entry) throw new Error('视频完成记录无效，请先核对。')
       if (entry) {
         state.finished = [entry, ...state.finished.filter((existing) => existing.requestId !== entry.requestId)]
           .slice(0, MAXIMUM_FINISHED_VIDEO_TASKS)
@@ -353,12 +439,28 @@ export class AiVideoTaskStore {
    */
   async markUnconfirmed(userId: number, requestId: string): Promise<boolean> {
     const entry = readUnconfirmed({ requestId, submittedAt: this.now().toISOString() })
-    if (!entry) throw new Error('AI 视频请求标识格式错误')
+    if (!entry || (this.strict && !validRequestId(requestId))) throw new Error('AI 视频请求标识格式错误')
     return this.enqueue(userId, async () => {
       const state = await this.read(userId)
       const earlier = state.unconfirmed.some((existing) => existing.requestId === requestId)
-      state.unconfirmed = [entry, ...state.unconfirmed.filter((existing) => existing.requestId !== requestId)]
-        .slice(0, MAXIMUM_UNCONFIRMED_VIDEO_REQUESTS)
+      if (this.strict) {
+        // A router preflight alone cannot prevent a second window from
+        // registering the same request between the lookup and the write.
+        if (earlier || state.tasks.some((task) => task.requestId === requestId)
+          || state.finished.some((task) => task.requestId === requestId)) {
+          throw new Error('这次视频请求已有记录，请先核对进度，避免重复付费。')
+        }
+        if (state.unconfirmed.length >= MAXIMUM_UNCONFIRMED_VIDEO_REQUESTS) {
+          throw new Error('已有 ' + MAXIMUM_UNCONFIRMED_VIDEO_REQUESTS + ' 条视频请求尚未确认，请先核对后再提交。')
+        }
+        // Replace the earlier refusal in the same commit as the new hold.
+        // A crash at any point after this write must leave the request blocked.
+        state.notSubmitted = state.notSubmitted?.filter((id) => id !== requestId)
+        state.unconfirmed.unshift(entry)
+      } else {
+        state.unconfirmed = [entry, ...state.unconfirmed.filter((existing) => existing.requestId !== requestId)]
+          .slice(0, MAXIMUM_UNCONFIRMED_VIDEO_REQUESTS)
+      }
       await this.write(userId, state)
       return earlier
     })
@@ -371,8 +473,16 @@ export class AiVideoTaskStore {
       const state = await this.read(userId)
       if (!state.unconfirmed.some((entry) => entry.requestId === requestId)) return
       state.unconfirmed = state.unconfirmed.filter((entry) => entry.requestId !== requestId)
+      if (this.strict) {
+        state.notSubmitted = [requestId, ...(state.notSubmitted ?? [])].slice(0, MAXIMUM_NOT_SUBMITTED_REQUESTS)
+      }
       await this.write(userId, state)
     })
+  }
+
+  async isNotSubmitted(userId: number, requestId: string): Promise<boolean> {
+    if (!this.strict || !validRequestId(requestId)) return false
+    return this.enqueue(userId, async () => (await this.read(userId)).notSubmitted?.includes(requestId) === true)
   }
 
   async findUnconfirmed(userId: number, requestId: string): Promise<UnconfirmedAiVideoRequest | null> {
@@ -402,6 +512,12 @@ export class AiVideoTaskStore {
 
   private async read(userId: number): Promise<AiVideoTaskState> {
     const filePath = this.filePath(userId)
+    if (this.strict) {
+      const raw = await readRecoveryFile(filePath, MAXIMUM_FILE_BYTES)
+      const state = raw === null ? emptyState(userId) : parseStrictState(raw, userId)
+      this.snapshots.set(state, raw)
+      return state
+    }
     try {
       const content = await this.readContent(filePath)
       return content === null ? emptyState(userId) : parseState(content, userId)
@@ -413,6 +529,7 @@ export class AiVideoTaskStore {
       // Read in full but unparseable, or refused by the safety checks (a link,
       // a second hard link, over the size cap): it is set aside, never deleted,
       // and the account starts over.
+      this.beforeWrite?.(userId)
       try {
         const backup = `${filePath}.corrupt-${this.now().getTime()}-${this.randomUUID()}.bak`
         await fs.promises.rename(filePath, backup)
@@ -437,14 +554,40 @@ export class AiVideoTaskStore {
 
   private async write(userId: number, state: AiVideoTaskState): Promise<void> {
     const directory = this.userDirectory(userId)
-    ensureSafeDataDirectory(this.rootDirectory, FILE_LABEL)
-    ensureSafeDataDirectory(directory, FILE_LABEL)
+    const file = this.filePath(userId)
+    this.beforeWrite?.(userId)
+    if (this.strict) {
+      ensureRecoveryDirectory(directory)
+    } else {
+      ensureSafeDataDirectory(this.rootDirectory, FILE_LABEL)
+      ensureSafeDataDirectory(directory, FILE_LABEL)
+    }
     // Older builds read only `tasks` and drop the rest when they write, which
     // costs nothing but the shots they never knew to look for.
-    const { finished, unconfirmed, ...rest } = state
-    const content = `${JSON.stringify({ ...rest, ...(finished.length ? { finished } : {}), ...(unconfirmed.length ? { unconfirmed } : {}) }, null, 2)}\n`
+    const { finished, unconfirmed, notSubmitted, ...rest } = state
+    const content = `${JSON.stringify({
+      ...rest,
+      ...(finished.length ? { finished } : {}),
+      ...(unconfirmed.length ? { unconfirmed } : {}),
+      ...(this.strict && notSubmitted?.length ? { notSubmitted } : {}),
+    }, null, 2)}\n`
     if (Buffer.byteLength(content, 'utf8') > MAXIMUM_FILE_BYTES) throw new Error('AI 视频任务记录超过安全上限')
-    await writeAtomicSafeUtf8File(this.filePath(userId), content, FILE_LABEL)
+    if (this.strict) parseStrictState(Buffer.from(content), userId)
+    if (!this.strict && !this.beforeWrite) return writeAtomicSafeUtf8File(file, content, FILE_LABEL)
+    await writeAtomicSafeUtf8File(file, content, FILE_LABEL, {
+      beforeReplace: () => {
+        this.beforeWrite?.(userId)
+        if (!this.strict) return
+        // A damaged or newly created queue during staging must never be
+        // overwritten with the previous snapshot, even after a rename retry.
+        assertRecoveryPath(file)
+        const original = this.snapshots.get(state)
+        if (original === undefined || (original === null ? localPathPresentSync(file)
+          : !readBoundedFileSync(file, MAXIMUM_FILE_BYTES, FILE_LABEL).equals(original))) {
+          throw new Error('视频任务记录已变化，请先核对后再提交。')
+        }
+      },
+    })
   }
 
   private enqueue<T>(userId: number, operation: () => Promise<T>): Promise<T> {

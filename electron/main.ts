@@ -2166,16 +2166,19 @@ if (!hasSingleInstanceLock) {
           const current = ensureBusiness(siteId)
           const userId = state.account.userId
           void accountWork.run(async () => {
+            const recovery = current.recovery.capture(userId)
+            if (!recovery.isClassic()) return
             await current.canvasRuns.initializeUser(userId)
+            if (!recovery.isClassic()) return
             await current.canvasRuns.reconcileAssets(userId)
           }).catch((error) => runtimeLog.exception('canvas', 'runtime.initialize.failed', error))
           // 上次付了钱却没存进作品库、先暂存着的图，登录好了先补存一次（深查 S-1）；补存不了的它自己记日志、过一阵再试。
           void current.unsavedImages.flush(userId)
-          if (siteId === 'solov') {
-            void current.videoService.resumeUser(userId).catch((error) => runtimeLog.exception('canvas', 'video.resume.failed', error))
-            // 视频剪辑页上次关掉时还在出的视频：取回来放进作品库。
-            void current.chatVideoService.resumeUser(userId).catch((error) => runtimeLog.exception('ai-chat', 'video.resume.failed', error))
-          } else {
+          // Both sites can locate their own deliveries. Only the primary site's
+          // queue may generate a new video or fetch a remote result.
+          void current.videoService.resumeUser(userId).catch((error) => runtimeLog.exception('canvas', 'video.resume.failed', error))
+          void current.chatVideoService.resumeUser(userId).catch((error) => runtimeLog.exception('ai-chat', 'video.resume.failed', error))
+          if (siteId !== 'solov') {
             void clearXingmangAiSkillSecrets(os.homedir(), {
               shouldClear: () => accounts.getSiteId() !== 'solov'
                 || (!accounts.client.getSessionState().authenticated && !accounts.restoringAccount() && !accounts.stalledAccount()),
