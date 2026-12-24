@@ -8,6 +8,7 @@ import { ClaudeCodeAdapter, type ClaudeIsolationOptions } from "@codexhost/adapt
 import {
   DeepSeekHarnessAdapter,
   XINGMANG_DSH_AGENT_PRESET,
+  cleanupStaleDeepSeekIsolationPatches,
   type DeepSeekIsolationOptions,
   type DeepSeekMcpServerConfig,
 } from "@codexhost/adapter-deepseek-harness";
@@ -247,8 +248,14 @@ export function selectAdapterApprovalAction(
   return { action: allowOnceAction };
 }
 
+export interface CodexHostWorkerOptions {
+  readonly historyStore?: WorkerHistoryStore;
+  readonly emit?: (event: WorkerEvent) => void;
+}
+
 export class CodexHostWorker {
   readonly #history: WorkerHistoryStore;
+  readonly #writeEvent: (event: WorkerEvent) => void;
   readonly #sessions = new Map<string, ActiveSession>();
   readonly #pendingApprovals = new Map<string, PendingApproval>();
   readonly #bridgeToken = randomBytes(32).toString("hex");
@@ -257,12 +264,18 @@ export class CodexHostWorker {
   #bridgeUrl: string | null = null;
   #shutdownRequested = false;
 
-  constructor(stateDir?: string) {
-    this.#history = new WorkerHistoryStore(stateDir);
+  constructor(stateDir?: string, options: CodexHostWorkerOptions = {}) {
+    this.#history = options.historyStore ?? new WorkerHistoryStore(stateDir);
+    this.#writeEvent =
+      options.emit ??
+      ((event) => {
+        process.stdout.write(`${JSON.stringify(event)}\n`);
+      });
     this.#secrets.add(this.#bridgeToken);
   }
 
   async start(): Promise<void> {
+    await cleanupStaleDeepSeekIsolationPatches(this.#history.dshHomesRoot());
     await this.#startApprovalBridge();
   }
 
@@ -1450,7 +1463,7 @@ export class CodexHostWorker {
   }
 
   #emit(event: WorkerEvent): void {
-    process.stdout.write(`${JSON.stringify(event)}\n`);
+    this.#writeEvent(event);
   }
 
   #redact(text: string): string {

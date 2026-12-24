@@ -59,11 +59,17 @@ export function defaultStateDir(): string {
   return process.env.XINGMANG_CODEXHOST_STATE_DIR?.trim() || join(tmpdir(), "xingmang-codexhost-state");
 }
 
+export interface WorkerHistoryStoreOptions {
+  readonly rm?: typeof rm;
+}
+
 export class WorkerHistoryStore {
   readonly #stateDir: string;
+  readonly #rm: typeof rm;
 
-  constructor(stateDir = defaultStateDir()) {
+  constructor(stateDir = defaultStateDir(), options: WorkerHistoryStoreOptions = {}) {
     this.#stateDir = stateDir;
+    this.#rm = options.rm ?? rm;
   }
 
   get stateDir(): string {
@@ -75,16 +81,22 @@ export class WorkerHistoryStore {
     return join(this.#stateDir, `${safeId}.session.json`);
   }
 
+  dshHomesRoot(): string {
+    return join(this.#stateDir, "dsh-homes");
+  }
+
   dshHomeDir(sessionId: string): string {
     const safeId = assertSafeSessionId(sessionId);
-    return join(this.#stateDir, "dsh-homes", safeId);
+    return join(this.dshHomesRoot(), safeId);
   }
 
   async delete(sessionId: string): Promise<void> {
     const sessionPath = this.#filePath(sessionId);
     const dshHome = this.dshHomeDir(sessionId);
-    await rm(sessionPath, { force: true }).catch(() => undefined);
-    await rm(dshHome, { recursive: true, force: true }).catch(() => undefined);
+    // Delete session directory before metadata file and surface errors (e.g. EBUSY/EPERM on Windows)
+    // so a locked directory keeps the session record intact for retry instead of reporting success.
+    await this.#rm(dshHome, { recursive: true, force: true });
+    await this.#rm(sessionPath, { force: true });
   }
 
   async load(sessionId: string): Promise<StoredSessionRecord | undefined> {

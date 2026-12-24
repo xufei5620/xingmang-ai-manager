@@ -1,8 +1,9 @@
-import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 export const XINGMANG_DSH_AGENT_PRESET = "xingmang";
+export const XINGMANG_DSH_PATCH_FILENAME = "xingmang-isolation.patch.yml";
 export const DEFAULT_DSH_MCP_TOOL_CALL_TIMEOUT_MS = 24 * 60 * 60 * 1000;
 const MAX_DSH_MCP_TOOL_CALL_TIMEOUT_MS = 2_147_483_647;
 
@@ -389,6 +390,32 @@ function resolveMcpToolCallTimeoutMs(value: number | undefined): number {
   return renderYamlDocument(patchRows);
 }
 
+export async function cleanupStaleDeepSeekIsolationPatches(dshHomesRoot: string): Promise<string[]> {
+  let entries;
+  try {
+    entries = await readdir(dshHomesRoot, { withFileTypes: true });
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      return [];
+    }
+    return [];
+  }
+
+  const removed: string[] = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const candidate = join(dshHomesRoot, entry.name, XINGMANG_DSH_PATCH_FILENAME);
+    try {
+      await rm(candidate);
+      removed.push(candidate);
+    } catch {
+      // Skip ENOENT or transient lock so one occupied patch does not block worker startup.
+    }
+  }
+  return removed;
+}
+
 export async function prepareDeepSeekIsolation(
   options: DeepSeekIsolationOptions = {},
 ): Promise<DeepSeekIsolationHandle> {
@@ -399,13 +426,14 @@ export async function prepareDeepSeekIsolation(
     await mkdir(dshHome, { recursive: true, mode: 0o700 });
     await chmod(dshHome, 0o700).catch(() => undefined);
     keepOnDispose = options.keepDshHomeOnDispose ?? true;
+    await rm(join(dshHome, XINGMANG_DSH_PATCH_FILENAME), { force: true }).catch(() => undefined);
   } else {
     const root = options.dshHomeRoot ?? tmpdir();
     await mkdir(root, { recursive: true, mode: 0o700 });
     dshHome = await mkdtemp(join(root, "xingmang-dsh-home-"));
     keepOnDispose = options.keepDshHomeOnDispose ?? false;
   }
-  const patchPath = join(dshHome, "xingmang-isolation.patch.yml");
+  const patchPath = join(dshHome, XINGMANG_DSH_PATCH_FILENAME);
   const patchYaml = buildDeepSeekIsolationPatchYaml(options);
   await writeFile(patchPath, patchYaml, { encoding: "utf8", mode: 0o600 });
 
@@ -418,8 +446,14 @@ export async function prepareDeepSeekIsolation(
       DSH_TELEMETRY_DISABLED: "1",
     },
     async dispose(): Promise<void> {
-      if (disposed || keepOnDispose) return;
+      if (disposed) return;
       disposed = true;
+      if (keepOnDispose) {
+        // Persistent per-session directories retain conversation history, but the startup patch
+        // embeds runtime MCP env/headers and must never remain on disk after session shutdown.
+        await rm(patchPath, { force: true }).catch(() => undefined);
+        return;
+      }
       await rm(dshHome, { recursive: true, force: true }).catch(() => undefined);
     },
   };

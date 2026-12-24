@@ -1,14 +1,19 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { rm as fsRm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { XINGMANG_DSH_PATCH_FILENAME } from "@codexhost/adapter-deepseek-harness";
+import { WorkerHistoryStore } from "../runtime/history-store.js";
+import type { WorkerEvent } from "../runtime/protocol.js";
 import {
+  CodexHostWorker,
   XINGMANG_MCP_TOOL_TIMEOUT_MS,
   buildSubprocessEnvironment,
   selectAdapterApprovalAction,
@@ -613,5 +618,117 @@ test("2651-2: pending approval cancels immediately on user stop without a 2-minu
     await modelServer.close();
     rmSync(stateDir, { recursive: true, force: true });
     rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+test("2651-8: worker startup cleans stale isolation patch files left by an abrupt kill", async () => {
+  const stateDir = mkdtempSync(join(tmpdir(), "xm-worker-stale-patch-"));
+  const staleSessionDir = join(stateDir, "dsh-homes", "killed-session-1");
+  const stalePatchPath = join(staleSessionDir, XINGMANG_DSH_PATCH_FILENAME);
+  const keptTranscript = join(staleSessionDir, "conversation.json");
+  mkdirSync(staleSessionDir, { recursive: true });
+  writeFileSync(stalePatchPath, "- stale-env-and-headers\n", "utf8");
+  writeFileSync(keptTranscript, "{\"messages\":[\"hi\"]}", "utf8");
+
+  const worker = new WorkerClient(stateDir);
+  try {
+    const deletedRes = await worker.request({
+      type: "deleteSession",
+      sessionId: "non-existent-session",
+    });
+    assert.equal(deletedRes.type, "done", JSON.stringify(deletedRes));
+    assert.equal(existsSync(stalePatchPath), false);
+    assert.equal(existsSync(staleSessionDir), true);
+    assert.equal(readFileSync(keptTranscript, "utf8"), "{\"messages\":[\"hi\"]}");
+  } finally {
+    await worker.closeCleanly().catch(() => undefined);
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test("2651-9: deleteSession removes session dir first, reports error on failure, keeps record for retry", async () => {
+  const stateDir = mkdtempSync(join(tmpdir(), "xm-worker-delete-retry-"));
+  const sessionId = "dsh-locked-session-1";
+  const rmCalls: string[] = [];
+  let lockActive = true;
+
+  const historyStore = new WorkerHistoryStore(stateDir, {
+    rm: (async (targetPath, options) => {
+      const target = String(targetPath);
+      rmCalls.push(target);
+      if (lockActive && target === historyStore.dshHomeDir(sessionId)) {
+        const err = new Error("EBUSY: resource busy or locked") as NodeJS.ErrnoException;
+        err.code = "EBUSY";
+        throw err;
+      }
+      return fsRm(targetPath, options);
+    }) as typeof fsRm,
+  });
+
+  const events: WorkerEvent[] = [];
+  const worker = new CodexHostWorker(stateDir, {
+    historyStore,
+    emit: (evt) => events.push(evt),
+  });
+
+  try {
+    await historyStore.save({
+      version: 1,
+      sessionId,
+      engine: "deepseek",
+      cwd: stateDir,
+      profile: "default",
+      allowedTools: [],
+      turns: [
+        {
+          turnId: "turn-1",
+          userText: "hello",
+          assistantText: "world",
+          actions: [],
+          outcome: "completed",
+          createdAtMs: 1_700_000_000_000,
+        },
+      ],
+    });
+    const dshHome = historyStore.dshHomeDir(sessionId);
+    const sessionFile = join(stateDir, `${sessionId}.session.json`);
+    mkdirSync(dshHome, { recursive: true });
+    writeFileSync(join(dshHome, "history.db"), "locked-db", "utf8");
+    await worker.start();
+
+    // First attempt: directory deletion fails -> must emit error and preserve record + files
+    await worker.handleRawLine(
+      JSON.stringify({ id: "del-1", type: "deleteSession", sessionId }),
+    );
+    assert.equal(events.length, 1);
+    const firstAttempt = events[0];
+    assert.equal(firstAttempt?.type, "error");
+    assert.equal(firstAttempt?.requestId, "del-1");
+    assert.equal(firstAttempt?.command, "deleteSession");
+    assert.equal(firstAttempt?.sessionId, sessionId);
+    assert.deepEqual(rmCalls, [dshHome]);
+    assert.equal(existsSync(dshHome), true);
+    assert.equal(existsSync(sessionFile), true);
+    assert.equal((await historyStore.load(sessionId))?.sessionId, sessionId);
+
+    // Retry after unlock: removes dshHome before .session.json and reports done
+    lockActive = false;
+    rmCalls.length = 0;
+    await worker.handleRawLine(
+      JSON.stringify({ id: "del-2", type: "deleteSession", sessionId }),
+    );
+    assert.equal(events.length, 2);
+    const secondAttempt = events[1];
+    assert.equal(secondAttempt?.type, "done");
+    assert.equal(secondAttempt?.requestId, "del-2");
+    assert.equal(secondAttempt?.command, "deleteSession");
+    assert.equal(secondAttempt?.sessionId, sessionId);
+    assert.deepEqual(rmCalls, [dshHome, sessionFile]);
+    assert.equal(existsSync(dshHome), false);
+    assert.equal(existsSync(sessionFile), false);
+    assert.equal(await historyStore.load(sessionId), undefined);
+  } finally {
+    await worker.shutdown().catch(() => undefined);
+    rmSync(stateDir, { recursive: true, force: true });
   }
 });

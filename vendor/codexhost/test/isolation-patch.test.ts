@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -10,7 +11,9 @@ import {
   DSH_DISABLED_PLUGIN_IDS,
   DSH_OFFICIAL_PLUGIN_IDS,
   XINGMANG_DSH_AGENT_PRESET,
+  XINGMANG_DSH_PATCH_FILENAME,
   buildDeepSeekIsolationPatchYaml,
+  cleanupStaleDeepSeekIsolationPatches,
   prepareDeepSeekIsolation,
 } from "@codexhost/adapter-deepseek-harness";
 
@@ -180,21 +183,44 @@ test("buildDeepSeekIsolationPatchYaml scales compaction headroom for smaller con
   assert.equal(compactionCfg.maxTokens, 250);
 });
 
-test("prepareDeepSeekIsolation supports persistent per-session DSH_HOME across restarts", async () => {
+test("2651-8: persistent DSH_HOME removes patch file on dispose while preserving session directory", async () => {
   const baseHandle = await prepareDeepSeekIsolation({
     allowedTools: ["mcp__xingmang__xingmang_list_files"],
   });
   const persistentDir = join(dirname(baseHandle.dshHome), `xm-persist-${Date.now()}`);
   await baseHandle.dispose();
+  const transcriptFile = join(persistentDir, "session-history.db");
   const handle1 = await prepareDeepSeekIsolation({
     dshHomeDir: persistentDir,
     allowedTools: ["mcp__xingmang__xingmang_list_files"],
+    mcpServers: {
+      stdioSvc: {
+        transport: "stdio",
+        command: process.execPath,
+        args: ["bridge.mjs"],
+        env: { BRIDGE_TOKEN: "secret-env-token-001" },
+      },
+      httpSvc: {
+        transport: "streamable-http",
+        url: "http://127.0.0.1:4099/mcp",
+        headers: { Authorization: "Bearer secret-header-token-002" },
+      },
+    },
   });
   try {
+    mkdirSync(persistentDir, { recursive: true });
+    writeFileSync(transcriptFile, "persisted-dsh-conversation", "utf8");
     assert.equal(handle1.dshHome, persistentDir);
     assert.equal(existsSync(handle1.patchPath), true);
+    const livePatch = readFileSync(handle1.patchPath, "utf8");
+    assert.match(livePatch, /secret-env-token-001/);
+    assert.match(livePatch, /secret-header-token-002/);
+
     await handle1.dispose();
     assert.equal(existsSync(persistentDir), true);
+    assert.equal(existsSync(transcriptFile), true);
+    assert.equal(readFileSync(transcriptFile, "utf8"), "persisted-dsh-conversation");
+    assert.equal(existsSync(handle1.patchPath), false);
 
     const handle2 = await prepareDeepSeekIsolation({
       dshHomeDir: persistentDir,
@@ -203,9 +229,37 @@ test("prepareDeepSeekIsolation supports persistent per-session DSH_HOME across r
     const regenerated = readFileSync(handle2.patchPath, "utf8");
     assert.match(regenerated, /xingmang_delete_file/);
     await handle2.dispose();
+    assert.equal(existsSync(persistentDir), true);
+    assert.equal(existsSync(transcriptFile), true);
+    assert.equal(existsSync(handle2.patchPath), false);
   } finally {
-    const fsPromises = await import("node:fs/promises");
-    await fsPromises.rm(persistentDir, { recursive: true, force: true });
+    rmSync(persistentDir, { recursive: true, force: true });
+  }
+});
+
+test("2651-8: cleanupStaleDeepSeekIsolationPatches clears leftover patches without touching session data", async () => {
+  const homesRoot = mkdtempSync(join(tmpdir(), "xm-dsh-stale-patches-"));
+  const sessionA = join(homesRoot, "session-a");
+  const sessionB = join(homesRoot, "session-b");
+  const dataA = join(sessionA, "dsh-data.json");
+  const stalePatchA = join(sessionA, XINGMANG_DSH_PATCH_FILENAME);
+  const dataB = join(sessionB, "dsh-data.json");
+  try {
+    mkdirSync(sessionA, { recursive: true });
+    mkdirSync(sessionB, { recursive: true });
+    writeFileSync(dataA, "{\"ok\":true}", "utf8");
+    writeFileSync(stalePatchA, "- leftover-secret\n", "utf8");
+    writeFileSync(dataB, "{\"keep\":true}", "utf8");
+
+    const removed = await cleanupStaleDeepSeekIsolationPatches(homesRoot);
+    assert.deepEqual(removed, [stalePatchA]);
+    assert.equal(existsSync(stalePatchA), false);
+    assert.equal(existsSync(sessionA), true);
+    assert.equal(existsSync(dataA), true);
+    assert.equal(existsSync(sessionB), true);
+    assert.equal(existsSync(dataB), true);
+  } finally {
+    rmSync(homesRoot, { recursive: true, force: true });
   }
 });
 

@@ -11,7 +11,9 @@ export {
   DSH_DISABLED_PLUGIN_IDS,
   DSH_OFFICIAL_PLUGIN_IDS,
   XINGMANG_DSH_AGENT_PRESET,
+  XINGMANG_DSH_PATCH_FILENAME,
   buildDeepSeekIsolationPatchYaml,
+  cleanupStaleDeepSeekIsolationPatches,
   prepareDeepSeekIsolation,
 } from "./xingmang-isolation.js";
 export type {
