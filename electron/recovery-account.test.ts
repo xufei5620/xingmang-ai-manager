@@ -401,6 +401,7 @@ describe('2571-9 relocated recovery flows and strict boundaries', () => {
     for (const kind of ['home', 'appdata'] as const) {
       await withRecoveryHome(kind, async ({ home, userData, realUserData }) => {
         const f = takeoverFixture(userData, realUserData)
+        const sameUserPolicy = activeRelocatedFolderPolicy()
         configureRelocatedFolderAccess('trusted-only', { homeDirectory: home })
         expect(() => account(userData).capture()).toThrow(/符号链接|目录联接/)
         await expect(f.inbox.images.inspect(7)).resolves.toBe('review')
@@ -408,7 +409,8 @@ describe('2571-9 relocated recovery flows and strict boundaries', () => {
         await expect(f.video.resumeRequest(1, 7, f.task.requestId)).rejects.toThrow(/待核对/)
         expect(f.fetchImpl).not.toHaveBeenCalled()
 
-        configureRelocatedFolderAccess('same-user', { homeDirectory: home, ...(process.platform !== 'win32' ? { geteuid: () => 1000 } : {}) })
+        if (process.platform === 'win32') configureRelocatedFolderAccess('same-user', { homeDirectory: home })
+        else setRelocatedFolderPolicy(sameUserPolicy)
         const session = account(userData).capture()
         configureRelocatedFolderAccess('trusted-only', { homeDirectory: home })
         expect(() => session.assertCurrent()).toThrow()

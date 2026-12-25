@@ -124,7 +124,8 @@ describe('recovery file boundary', () => {
     expect(ownershipProbeRoot(userData)).toBe(userData)
     expect(() => assertRecoveryPath(ownershipProbeRoot(userData))).toThrow(/符号链接|目录联接/)
 
-    configureRelocatedFolderAccess('same-user', { homeDirectory: home, ...(process.platform !== 'win32' ? { geteuid: () => 1000 } : {}) })
+    if (process.platform === 'win32') configureRelocatedFolderAccess('same-user', { homeDirectory: home })
+    else setRelocatedFolderPolicy({ homeDirectories: [home], acceptsTarget: (target) => target === relocated })
     expect(ownershipProbeRoot(userData)).toBe(realUserData)
     expect(() => assertRecoveryPath(ownershipProbeRoot(userData))).not.toThrow()
 
