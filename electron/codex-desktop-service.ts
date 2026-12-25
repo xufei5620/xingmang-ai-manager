@@ -86,6 +86,7 @@ import {
   downloadDesktopBucketPackage,
   measureDesktopDownloadSpeed,
   readDesktopBucketPackage,
+  type CodexWindowsBucketSource,
   type DesktopAlternativeSpeed,
   type DesktopBucketDownloadOptions,
   type DesktopBucketDownloadProgress,
@@ -905,6 +906,8 @@ export interface CodexDesktopOfficialDownloadOptions {
   installedVersion: string | null
   /** 开始装时已经读到的官网版本；null 就在这里再读一次（调用方已经接上星芒下载线路）。 */
   knownVersion: string | null
+  /** 仅限本次安装中因过期让给商店的那一条。 */
+  staleBucketSource?: CodexWindowsBucketSource
   /**
    * 必填：主进程全局 fetch 是 Node 的 undici，不读系统代理，而加速只接管系统代理。默认成全局
    * fetch 会让下载在开着加速时照样直连，这里留成必填项，让漏传变成编译错误而不是一条安静走直连的下载。
@@ -925,6 +928,49 @@ export interface CodexDesktopOfficialDownloadOptions {
 export type CodexDesktopOfficialDownloadResult =
   | { status: 'downloaded'; version: string; download: CodexDesktopDownloadResult }
   | { status: 'not-newer'; version: string }
+  | { status: 'behind-manifest'; version: string }
+
+// A strong validator identifies a representation only at the same URL. The
+// index can never select a request target, nor waive any check on the later GET.
+async function officialPackageStillBehind(
+  source: CodexWindowsBucketSource,
+  architecture: 'x64' | 'arm64',
+  version: string,
+  fetchImplementation: typeof fetch,
+  cancel?: AbortSignal,
+): Promise<boolean> {
+  const url = codexDesktopOfficialPackageUrls[architecture]
+  if (
+    source.architecture !== architecture || source.url !== url
+    || compareWindowsPackageVersions(source.version, version) !== -1
+    || !/^"[\x21\x23-\x7e]{1,254}"$/.test(source.etag)
+    || !Number.isSafeInteger(source.bytes) || source.bytes < minimumCodexDesktopPackageBytes || source.bytes > maximumCodexDesktopPackageBytes
+  ) return false
+
+  const timeout = AbortSignal.timeout(5_000)
+  const signal = cancel ? AbortSignal.any([cancel, timeout]) : timeout
+  try {
+    const response = await fetchTrustedCodexDesktopResource(url, {
+      method: 'HEAD', credentials: 'omit', cache: 'no-store', signal,
+      headers: { Accept: 'application/vnd.ms-appx, application/octet-stream', 'Cache-Control': 'no-cache' },
+    }, fetchImplementation)
+    if (response.body) {
+      discardResponseBody(response.body)
+      return false
+    }
+    const encoding = response.headers.get('content-encoding')
+    return response.status === 200 && !response.redirected && !response.headers.has('content-range')
+      && (encoding === null || encoding.toLowerCase() === 'identity')
+      && isCodexDesktopPackageContentType(response.headers.get('content-type')?.toLowerCase() ?? '', true)
+      && response.headers.get('etag') === source.etag
+      && response.headers.get('content-length') === String(source.bytes)
+  } catch (error) {
+    cancel?.throwIfAborted()
+    if (isInstallCancelledError(error)) throw error
+    // HEAD is optional. A timeout or a CDN that refuses it must not block the original download.
+    return false
+  }
+}
 
 /**
  * 第三路：从 OpenAI 官网下离线安装包。官网不像存储桶那样给一份带 SHA-256 的清单，
@@ -957,6 +1003,12 @@ export async function downloadCodexDesktopOfficialPackage(
     if (comparison >= 0) return { status: 'not-newer', version }
   }
   const expectedVersion = version
+  const source = options.staleBucketSource
+  if (source) {
+    const behind = await officialPackageStillBehind(source, architecture, expectedVersion, fetchImplementation, signal)
+    signal?.throwIfAborted()
+    if (behind) return { status: 'behind-manifest', version: source.version }
+  }
   options.onVersion?.(expectedVersion)
   const download = await downloadCodexDesktopPackage(
     buildCodexDesktopOfficialPackageSource(architecture, options.abandonWhenSlow === true),
@@ -984,6 +1036,7 @@ export interface CodexDesktopBucketDownloadOptions {
   installedVersion: string | null
   /** 清单过期了也照样下（readDesktopBucketPackage 的 allowStale）。缺省 = 过期就抛 DesktopBucketIndexStaleError。 */
   allowStale?: boolean
+  onStaleCodexSource?: (source: CodexWindowsBucketSource) => void
   /** 必填，理由同 CodexDesktopOfficialDownloadOptions.fetchImplementation。 */
   fetchImplementation: typeof fetch
   signal?: AbortSignal
@@ -1019,6 +1072,7 @@ export async function downloadCodexDesktopBucketPackage(
   signal?.throwIfAborted()
   const release = await readDesktopBucketPackage(`codex-windows-${architecture}`, fetchImplementation, signal, {
     allowStale: options.allowStale === true,
+    onStaleCodexSource: options.onStaleCodexSource,
   })
   if (installedVersion) {
     const comparison = compareWindowsPackageVersions(installedVersion, release.version)
@@ -2097,6 +2151,7 @@ export interface CodexDesktopInstallAttempt {
    * 作为最后一路。缺省 = 没过期，或者桶因为别的原因没走通，不回头。
    */
   bucketStale?: boolean
+  staleBucketSource?: CodexWindowsBucketSource
   /** 这次装的是过期清单里的那一版（已经下好、核过）。缺省 = 不是。 */
   bucketPackage?: boolean
   /** 这次读到的存储桶清单里那一版（不管下没下）。缺省 = 没读到清单。 */
@@ -3067,6 +3122,7 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
           destination: packagePath,
           installedVersion: currentPackage?.version ?? null,
           allowStale,
+          onStaleCodexSource: source => { attempt.staleBucketSource = source },
           fetchImplementation: downloadFetch,
           ...(cancellation ? { signal: cancellation.signal } : {}),
           onVersion: (version) => {
@@ -3149,7 +3205,14 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
     }
     // 没有商店时开头那句已经说了先用官网的包；其余情形先把这一行换掉，免得拉线路、
     // 读清单那几秒还停在「正在等微软商店」。
-    if (!attempt.storeUnavailable || knownVersion) {
+    const staleBucketSource = attempt.bucketStale ? attempt.staleBucketSource : undefined
+    if (staleBucketSource) {
+      sendCodexDesktopInstallProgress(target, {
+        phase: 'downloading',
+        percent: null,
+        message: `${describeCodexDesktopStoreOutcome(attempt, true)}，正在核对 OpenAI 官网的离线安装包`,
+      })
+    } else if (!attempt.storeUnavailable || knownVersion) {
       sendCodexDesktopInstallProgress(target, {
         phase: 'downloading',
         percent: knownVersion ? 0 : null,
@@ -3166,11 +3229,12 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
           destination: packagePath,
           installedVersion: previousVersion,
           knownVersion,
+          staleBucketSource,
           fetchImplementation: downloadFetch,
           abandonWhenSlow,
           ...(cancellation ? { signal: cancellation.signal } : {}),
           onVersion: (version) => {
-            if (version === knownVersion) return
+            if (version === knownVersion && !staleBucketSource) return
             sendCodexDesktopInstallProgress(target, {
               phase: 'downloading',
               percent: 0,
@@ -3196,7 +3260,7 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
         attempt.officialFailure = detail || '下载或校验失败'
         return null
       }
-      if (downloaded.status === 'not-newer') return null
+      if (downloaded.status !== 'downloaded') return null
       attempt.officialPackage = true
       return await installDownloadedCodexDesktopPackage(target, packagePath, {
         version: downloaded.version,

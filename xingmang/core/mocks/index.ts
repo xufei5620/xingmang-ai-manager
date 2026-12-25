@@ -2,11 +2,13 @@ import type { AppCenterDomainService } from '../app-center-contract'
 import type { BillingDomainService } from '../billing-contract'
 import type { ChatConversationSummary, ChatDomainService } from '../chat-contract'
 import type { OrchestrationDomainService } from '../orchestration-contract'
+import type { TaskRollbackDomainService } from '../task-rollback-contract'
 import { uiErr, uiOk, type UiAccountLease, type UiClock, type UiPlatformId, type UiResult, type UiSiteId } from '../common'
 import { createMockAppCenterService, type MockAppCenterController } from './app-center-mock'
 import { createMockBillingService } from './billing-mock'
 import { createMockChatService, type MockChatScenarioId } from './chat-mock'
 import { createMockOrchestrationService, type MockOrchestrationController } from './orchestration-mock'
+import { createMockTaskRollbackService, type MockTaskRollbackController } from './task-rollback-mock'
 
 export const MOCK_UI_SCENARIOS = [
   'ready',
@@ -38,8 +40,10 @@ export interface MockUiBackend {
   readonly billing: BillingDomainService
   readonly appCenter: AppCenterDomainService
   readonly orchestration: OrchestrationDomainService
+  readonly taskRollback: TaskRollbackDomainService
   readonly mockAppCenter: MockAppCenterController
   readonly mockOrchestration: MockOrchestrationController
+  readonly mockTaskRollback: MockTaskRollbackController
   getScenario(): MockUiScenarioId
   setScenario(next: MockUiScenarioId): void
   getSiteId(): UiSiteId
@@ -148,6 +152,13 @@ export function createMockUiBackend(options?: MockUiBackendOptions): MockUiBacke
     listOrchestrationRuns: () => orchestrationController.listRunsSnapshot(),
   })
 
+  const taskRollbackController = createMockTaskRollbackService({
+    getLease: () => lease,
+    getSiteId: () => siteId,
+    getSessionRevision: () => revision,
+    now: () => nowClock(),
+  })
+
   let accountTransitionSeq = 0
   let stateTransitionSeq = 0
 
@@ -158,6 +169,7 @@ export function createMockUiBackend(options?: MockUiBackendOptions): MockUiBacke
     billingController.resetStateForAccountSwitch()
     orchestrationController.resetStateForAccountSwitch(previousRevision)
     appCenterController.resetStateForAccountSwitch(previousRevision)
+    taskRollbackController.resetStateForAccountSwitch(previousRevision)
     chatController.broadcastAccountReset(targetLease, targetRevision)
     if (accountTransitionSeq === myAccountSeq && revision === targetRevision) {
       billingController.broadcastAccountReset(targetLease, targetRevision)
@@ -167,6 +179,9 @@ export function createMockUiBackend(options?: MockUiBackendOptions): MockUiBacke
     }
     if (accountTransitionSeq === myAccountSeq && revision === targetRevision) {
       appCenterController.broadcastAccountReset(targetLease, targetRevision)
+    }
+    if (accountTransitionSeq === myAccountSeq && revision === targetRevision) {
+      taskRollbackController.broadcastAccountReset(targetLease, targetRevision)
     }
   }
 
@@ -186,8 +201,10 @@ export function createMockUiBackend(options?: MockUiBackendOptions): MockUiBacke
     billing: billingController.service,
     appCenter: appCenterController.service,
     orchestration: orchestrationController.service,
+    taskRollback: taskRollbackController.service,
     mockAppCenter: appCenterController,
     mockOrchestration: orchestrationController,
+    mockTaskRollback: taskRollbackController,
     getScenario: () => scenario,
     setScenario(next) {
       const wasAuthenticated = lease !== null
@@ -280,8 +297,15 @@ export function createMockUiBackend(options?: MockUiBackendOptions): MockUiBacke
   }
 }
 
-export { createMockAppCenterService, createMockBillingService, createMockChatService, createMockOrchestrationService }
+export {
+  createMockAppCenterService,
+  createMockBillingService,
+  createMockChatService,
+  createMockOrchestrationService,
+  createMockTaskRollbackService,
+}
 export type { MockAppCenterController, MockAppCenterStateReader } from './app-center-mock'
 export type { MockBillingController, MockBillingFundsStatus, MockBillingStateReader } from './billing-mock'
 export type { MockChatController, MockChatScenarioId, MockChatStateReader } from './chat-mock'
 export type { MockOrchestrationController, MockOrchestrationStateReader, MockSessionInterruptionConfig } from './orchestration-mock'
+export type { MockTaskRollbackController, MockTaskRollbackStateReader } from './task-rollback-mock'

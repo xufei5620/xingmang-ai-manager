@@ -110,7 +110,9 @@ test('the command reads the working copy when main has no ledger and refuses a b
 })
 
 test('npm run ci:rerun-ledger runs this script and test:scripts runs this file', () => {
+  const { TEST_SCRIPTS_LIST, readScriptTestList } = require('./run-script-tests.cjs')
   const scripts = require(path.join(root, 'package.json')).scripts
   assert.equal(scripts['ci:rerun-ledger'], 'node scripts/ci-rerun-ledger.cjs')
-  assert.ok(scripts['test:scripts'].split(/\s+/).includes('scripts/ci-rerun-ledger.test.cjs'))
+  assert.equal(scripts['test:scripts'], `node scripts/run-script-tests.cjs --concurrency 1 ${TEST_SCRIPTS_LIST}`)
+  assert.ok(readScriptTestList(TEST_SCRIPTS_LIST).includes('scripts/ci-rerun-ledger.test.cjs'))
 })

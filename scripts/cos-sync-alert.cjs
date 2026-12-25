@@ -13,13 +13,13 @@ const ISSUE_PAGES = 3
 const MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 const MAX_NEEDS_BYTES = 64 * 1024
 const REQUEST_TIMEOUT_MS = 20000
-// 这几样客户端都先从桶里下（electron/desktop-package-bucket.ts 和它的调用方、codex-plugin-catalog-bucket.ts），
+// 这些产品都使用桶里的文件。先查哪一路取决于产品和清单时效（见 electron/desktop-package-bucket.ts 和它的调用方、codex-plugin-catalog-bucket.ts），
 // 所以每样都写自己的「影响」、不给默认句：以前的默认句说一键安装不经过 COS，对两个桌面端是错的（#1084）。
 const WORKFLOWS = Object.freeze({
   'sync-claude-official-cos.yml': Object.freeze({ product: 'Claude 桌面端',
     impact: '星芒替客户装 Claude 桌面端时第一路就从桶里下：失败期间桶里还是上一次同步成功的那一版，新装的客户照样从桶里装到这一版；某个平台在桶里一份都没有时，客户端改走系统自带的安装组件或官网这些原来的路，国内慢，有时要开加速。教程页的下载按钮也停在这一版。' }),
   'sync-chatgpt-official-cos.yml': Object.freeze({ product: 'Codex 桌面端',
-    impact: '星芒替客户装、更新 Codex 桌面端时第一路就从桶里下：失败期间桶里还是上一次同步成功的那一版，新装的客户照样从桶里装到这一版；桶里的不比客户电脑上的新，或者某个平台在桶里一份都没有时，客户端改走微软商店、官网这些原来的路，国内慢，有时要开加速。教程页的下载按钮也停在这一版。' }),
+    impact: 'Windows 新装 Codex 桌面端时，优先使用桶里 24 小时内核验过的包。清单过期后先试微软商店，商店安装失败再试 OpenAI 官网，官网没有可用的新包时再尝试桶里的旧版。如果已安装的版本不低于桶里的版本，首页不提供一键更新，可到微软商店检查更新。若失败码为 package-version-behind，说明更新清单已指向新版，官网安装包仍是旧版，正在等 OpenAI 换包。教程页的下载按钮仍指向上次同步成功的版本。' }),
   'sync-codex-plugins-cos.yml': Object.freeze({ product: 'Codex 插件目录',
     impact: '星芒替客户下 Codex 插件目录时，桶里还是上一次同步成功的那一版：客户照样下得到、装得上插件，只是目录旧一些；桶里一份都没有时客户端照旧去 GitHub 下。' }),
   'sync-grok-cos.yml': Object.freeze({ product: 'Grok CLI（Windows）',

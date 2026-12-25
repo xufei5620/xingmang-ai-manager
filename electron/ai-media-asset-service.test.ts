@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { createAiMediaAssetService, pageAiMediaLibraryRows, type AiMediaLibraryRow } from './ai-media-asset-service'
 import { missingAiAssetMessages } from './ai-asset-missing'
+import { recoveryVideoId } from './recovery-video-id'
 
 function metadataStore(overrides: Record<string, unknown> = {}) {
   return {
@@ -31,6 +32,41 @@ function emptyVideos() {
 }
 
 describe('createAiMediaAssetService', () => {
+  it('reads recovered video details directly and blocks metadata changes and trash operations before lookup', async () => {
+    const id = recoveryVideoId('12345678-9abc-4def-ab12-000000000000')
+    const asset = {
+      assetId: id, localUrl: `xingmang-asset://video/${id}`, fileName: 'asset.mp4', mimeType: 'video/mp4' as const,
+      createdAt: '2026-12-19T12:34:56.000Z', durationSeconds: 12,
+    }
+    const videos = {
+      ...emptyVideos(), resolveOwnedFilePath: vi.fn(), readOwnedMetadata: vi.fn(async () => asset),
+      readOwned: vi.fn(async () => ({ asset, bytes: Buffer.from('recovered') })), saveAs: vi.fn(async () => true),
+    }
+    const images = { readOwned: vi.fn(), listOwnedIndex: vi.fn() }
+    const metadata = metadataStore()
+    const trash = vi.fn()
+    const service = createAiMediaAssetService({ images: images as never, videos, metadata, trashItem: trash })
+    for (const operation of [
+      () => service.rename(7, id, '我的视频'), () => service.markUsed(7, id), () => service.setSource(7, id, 'imported'),
+      () => service.updateMetadata(7, id, { favorite: true }), () => service.softDelete(7, id),
+      () => service.restore(7, id), () => service.purge(7, id),
+    ]) await expect(operation()).rejects.toThrow('只读')
+    expect(trash).not.toHaveBeenCalled()
+    expect(videos.resolveOwnedFilePath).not.toHaveBeenCalled()
+    expect(videos.readOwnedMetadata).not.toHaveBeenCalled()
+    await expect(service.readOwnedDetail(7, id)).resolves.toMatchObject({
+      ...asset, mediaType: 'video', thumbnailUrl: expect.stringContaining(id), tags: [], favorite: false,
+    })
+    await expect(service.readOwned(7, id)).resolves.toMatchObject({ asset, bytes: Buffer.from('recovered') })
+    await expect(service.saveAs(7, id)).resolves.toBe(true)
+    await service.contextMenu(7, id)
+    expect(videos.contextMenu).toHaveBeenCalledOnce()
+    expect(videos.listOwnedIndex).not.toHaveBeenCalled()
+    expect(images.listOwnedIndex).not.toHaveBeenCalled()
+    expect(images.readOwned).not.toHaveBeenCalled()
+    for (const action of Object.values(metadata)) expect(action).not.toHaveBeenCalled()
+  })
+
   it('uses verified metadata for listing and tagging audio and video, and fetches bytes only on request', async () => {
     const videoId = 'v'.repeat(43)
     const audioId = 'a'.repeat(43)

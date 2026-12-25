@@ -29,6 +29,40 @@ npm run selfcheck                                # 提 PR 前的四道自查，�
 
 四道合起来要几十分钟，大头是 `npm test` 的 vitest 段和 `npm run test:v2` 的浏览器段。只想重跑某一道，直接敲那一条命令。
 
+### 1.1 编译客户端前预编译 Orca 工作台（`dist-orca/main`）
+
+`npm run typecheck`、`npm test`、`npm run selfcheck` 不需要 `dist-orca/main`；但执行 `npm run compile`、`npm run verify:app` 或打包命令时会先校验它，缺失且当前为 Node 22 时会报错并给出重编指令。编好一次后，只要不改 `vendor/orca` 源码，切回 Node 22 执行 `npm run compile` 会按输入指纹自动复用：
+
+- **macOS / Linux 本机（先切到 Node 24，如 `nvm use 24`）**：
+
+  ```bash
+  (cd vendor/orca && npx --yes pnpm@12.18.0 install --frozen-lockfile --ignore-scripts) && npm_config_user_agent="pnpm/12.18.0 npm/? node/$(node -v)" node scripts/build-orca-workbench.cjs
+  ```
+
+- **Windows PowerShell（先切到 Node 24，如 `nvm use 24` / `fnm use 24`）**：
+
+  ```powershell
+  Push-Location vendor/orca; npx --yes pnpm@12.18.0 install --frozen-lockfile --ignore-scripts; Pop-Location; $env:npm_config_user_agent = "pnpm/12.18.0"; node scripts/build-orca-workbench.cjs; Remove-Item Env:npm_config_user_agent
+  ```
+
+- **云端 Linux 容器（镜像通常仅带 Node 22）**：沿用第 5 节的官方源签名校验下载一套临时 Node 24 到 `/tmp/node24`，用它完成预编译后再切回容器默认 Node 22 即可（以下载官方最新 v24.x 为例，构建流程已在 CI `ubuntu-24.04` Node 24 `vendor-orca-build` 验过，本节临时下载段沿用第 5 节公式、待在容器里跑 `npm run compile` 时实测）：
+
+  ```bash
+  mkdir -p /tmp/node24 && cd /tmp/node24
+  curl -fsSLO https://raw.githubusercontent.com/nodejs/release-keys/main/gpg/pubring.kbx
+  curl -fsSLO https://nodejs.org/dist/latest-v24.x/SHASUMS256.txt.asc
+  gpgv --keyring ./pubring.kbx SHASUMS256.txt.asc
+  NODE24_TARBALL=$(awk '/linux-x64\.tar\.xz$/ { print $2; exit }' SHASUMS256.txt.asc)
+  curl -fsSLO "https://nodejs.org/dist/latest-v24.x/$NODE24_TARBALL"
+  grep " $NODE24_TARBALL\$" SHASUMS256.txt.asc | sha256sum -c -
+  tar -xJf "$NODE24_TARBALL" -C /tmp/node24 --strip-components=1
+  cd -
+  PATH="/tmp/node24/bin:$PATH" bash -lc '(cd vendor/orca && npx --yes pnpm@12.18.0 install --frozen-lockfile --ignore-scripts) && npm_config_user_agent="pnpm/12.18.0 npm/? node/$(node -v)" node scripts/build-orca-workbench.cjs'
+  node scripts/ensure-orca-workbench.cjs   # 回到容器默认 Node 22 核对输出「复用最新的 dist-orca/main」
+  ```
+
+  已装过 `vendor/orca/node_modules` 时，也可用默认 Node 22 运行 `XINGMANG_ORCA_NODE=/tmp/node24/bin/node npm_config_user_agent=pnpm/12.18.0 node scripts/ensure-orca-workbench.cjs`。
+
 ## 2. 浏览器套件
 
 容器预装的 Chromium 和仓库的 `@playwright/test` 要的版本对不上：`@playwright/test` 1.62.0 要 `chromium-1234`，容器里装的是 `chromium-1243`（11-11 验）。直接跑会报 `Executable doesn't exist`。这是环境问题不是回归，但也不算跑过。
@@ -145,7 +179,7 @@ Linux 目录包把 `--win` 换成 `--linux dir`、加 `XINGMANG_LINUX_PACKAGE=1`
 **直接用 `npm run verify:app`**（11-17 验：编译完一条命令，登录加走完侧栏 13 页 16 秒）。它起的是 `npm run compile` 编出来的真客户端，不是浏览器夹具：
 
 ```bash
-npm run compile                                   # 改了代码就要重编，它不替你编
+npm run compile                                   # 改了代码就要重编，它不替你编（首次缺 dist-orca/main 见第 1.1 节）
 npm run verify:app                                # 侧栏每一页截一张（画布除外）
 npm run verify:app -- settings tap:网络连接 shot:网络连接 "expect:重开星芒后生效，不会切换账号。"
 npm run verify:app -- --account api --theme dark account:keys

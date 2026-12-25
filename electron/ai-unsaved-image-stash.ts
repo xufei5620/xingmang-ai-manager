@@ -8,8 +8,9 @@
 import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
-import { inspectAiImage, type AiImageKeptPlace, type AiStoredAsset } from './ai-asset-store'
-import { ensureSafeDataDirectory, removeSafeDataFile, writeAtomicSafeBinaryFile } from './safe-local-data'
+import { DEFAULT_MAXIMUM_IMAGE_BYTES, inspectAiImage, type AiImageKeptPlace, type AiStoredAsset } from './ai-asset-store'
+import { readBoundedFile } from './bounded-file'
+import { assertNoReparseComponents, ensureSafeDataDirectory, removeSafeDataFile, removeSafeDataFileSync, writeAtomicSafeBinaryFile } from './safe-local-data'
 import { classifyStorageFailure } from './startup-failure'
 
 const FILE_LABEL = '暂存的 AI 图片'
@@ -36,10 +37,27 @@ export interface AiUnsavedImageTarget {
   storeLocalBytes(userId: number, bytes: Buffer): Promise<AiStoredAsset>
 }
 
+type RecoveryDisposition = 'classic' | 'complete' | 'review'
+
+interface ImageRecovery {
+  currentUserId(): number | null
+  capture(userId: number): () => void
+  inspect(userId: number): Promise<RecoveryDisposition>
+  flush(userId: number): Promise<RecoveryDisposition>
+}
+
+interface StashSession {
+  userId: number
+  recovery: ImageRecovery
+  check: () => void
+}
+
 export interface AiUnsavedImageStashOptions {
   /** 软件自己的数据文件夹里的一个子文件夹，按账号再分一层 user-<id>。 */
   root: string
   target: AiUnsavedImageTarget
+  /** 接管后，旧暂存目录只能由跨版本收件箱处理。 */
+  recovery?: ImageRecovery
   log?: (event: AiUnsavedImageEvent) => void
   maximumDiskBytes?: number
   maximumMemoryBytes?: number
@@ -112,7 +130,11 @@ export function stashedImageFileName(bytes: Buffer): string {
   return `${createHash('sha256').update(bytes).digest('hex')}.${extension}`
 }
 
-async function listStashedFiles(directory: string): Promise<Array<{ name: string; size: number }>> {
+async function listStashedFiles(directory: string, session?: StashSession): Promise<Array<{ name: string; size: number }>> {
+  if (session) {
+    session.check()
+    assertNoReparseComponents(directory, FILE_LABEL)
+  }
   let entries: fs.Dirent[]
   try {
     entries = await fs.promises.readdir(directory, { withFileTypes: true })
@@ -120,10 +142,13 @@ async function listStashedFiles(directory: string): Promise<Array<{ name: string
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []
     throw error
   }
+  session?.check()
   const files: Array<{ name: string; size: number }> = []
   for (const entry of entries) {
     if (!entry.isFile() || !STASHED_FILE_PATTERN.test(entry.name)) continue
     const stats = await fs.promises.lstat(path.join(directory, entry.name)).catch(() => null)
+    session?.check()
+    if (session && !stats) throw new Error('暂存图片大小无法确认')
     if (stats?.isFile()) files.push({ name: entry.name, size: stats.size })
   }
   return files.sort((left, right) => left.name.localeCompare(right.name))
@@ -134,8 +159,27 @@ function stopsTheRound(error: unknown): boolean {
   return classifyStorageFailure(error) === 'disk-full'
 }
 
+async function assertClassic(session: StashSession): Promise<void> {
+  session.check()
+  const mode = await session.recovery.inspect(session.userId)
+  session.check()
+  if (mode !== 'classic') throw new Error('暂存图片已转交找回服务，请稍后核对')
+}
+
+async function readStashedImage(filePath: string, session: StashSession): Promise<Buffer> {
+  session.check()
+  const bytes = await readBoundedFile(filePath, DEFAULT_MAXIMUM_IMAGE_BYTES, FILE_LABEL)
+  session.check()
+  if (stashedImageFileName(bytes) !== path.basename(filePath)) throw new Error('暂存图片内容与文件名不符')
+  return bytes
+}
+
 export class AiUnsavedImageStash {
   private readonly root: string
+  private readonly newImageRoot: string
+  private readonly recovery?: ImageRecovery
+  private readonly knownDiskBytes = new Map<string, number>()
+  private retrySession?: StashSession
   private readonly target: AiUnsavedImageTarget
   private readonly log: (event: AiUnsavedImageEvent) => void
   private readonly maximumDiskBytes: number
@@ -149,6 +193,8 @@ export class AiUnsavedImageStash {
 
   constructor(options: AiUnsavedImageStashOptions) {
     this.root = path.resolve(options.root)
+    this.newImageRoot = `${this.root}-after-takeover`
+    this.recovery = options.recovery
     this.target = options.target
     this.log = options.log ?? (() => undefined)
     this.maximumDiskBytes = options.maximumDiskBytes ?? DEFAULT_MAXIMUM_DISK_BYTES
@@ -167,21 +213,22 @@ export class AiUnsavedImageStash {
    * null when they could not be kept anywhere.
    */
   keep(userId: number, bytes: Buffer): Promise<AiUnsavedImagePlace | null> {
+    const session = this.capture(userId)
     return this.enqueue(async () => {
       assertUserId(userId)
       const fileName = stashedImageFileName(bytes)
       let diskError: unknown
       try {
-        await this.keepOnDisk(userId, fileName, bytes)
+        await this.keepOnDisk(userId, fileName, bytes, session)
         this.log({ kind: 'kept', userId, place: 'disk', bytes: bytes.length })
-        this.scheduleRetry()
+        this.scheduleRetry(session)
         return 'disk'
       } catch (error) {
         diskError = error
       }
       if (this.keepInMemory(userId, fileName, bytes)) {
         this.log({ kind: 'kept', userId, place: 'memory', bytes: bytes.length, diskError })
-        this.scheduleRetry()
+        this.scheduleRetry(session)
         return 'memory'
       }
       this.log({ kind: 'dropped', userId, bytes: bytes.length, diskError })
@@ -194,11 +241,48 @@ export class AiUnsavedImageStash {
    * 软件开着时隔一阵接着试，不用等下次重开。
    */
   flush(userId: number): Promise<number> {
+    const session = this.capture(userId)
+    if (session) return this.flushSession(session, 0)
     return this.enqueue(async () => {
-      const restored = await this.flushUser(userId)
+      const { restored } = await this.flushUser(userId)
       const pending = await this.pendingUserIds()
       if (pending.unreadable || pending.users.includes(userId)) this.scheduleRetry()
       return restored
+    }).catch(() => 0)
+  }
+
+  // Bind before enqueueing. A queued callback or timer must not acquire a
+  // fresh lease after A signs out and signs back in as A.
+  private capture(userId: number): StashSession | undefined {
+    const recovery = this.recovery
+    if (!recovery) return
+    try {
+      assertUserId(userId)
+      if (recovery.currentUserId() === userId) return { userId, recovery, check: recovery.capture(userId) }
+    } catch {
+      // A paid result can still be held in memory for its owner until login.
+    }
+    return { userId, recovery, check: () => { throw new Error('暂存图片的账号已切换') } }
+  }
+
+  private flushSession(session: StashSession, attempt: number): Promise<number> {
+    return this.enqueue(async () => {
+      session.check()
+      const { userId, recovery } = session
+      try {
+        const mode = await recovery.flush(userId)
+        session.check()
+        const result = await this.flushUser(userId, session, mode === 'classic')
+        session.check()
+        if (result.pending || mode === 'review') this.scheduleRetry(session, attempt)
+        else this.retrySession = undefined
+        return result.restored
+      } catch {
+        session.check()
+        this.log({ kind: 'restore-failed', userId, place: 'disk', error: new Error('暂存图片找回状态待核对') })
+        this.scheduleRetry(session, attempt)
+        return 0
+      }
     }).catch(() => 0)
   }
 
@@ -208,18 +292,44 @@ export class AiUnsavedImageStash {
     return run
   }
 
-  private userDirectory(userId: number): string {
-    return path.join(this.root, `user-${userId}`)
+  private userDirectory(userId: number, root = this.root): string {
+    return path.join(root, `user-${userId}`)
   }
 
-  private async keepOnDisk(userId: number, fileName: string, bytes: Buffer): Promise<void> {
-    const directory = this.userDirectory(userId)
-    ensureSafeDataDirectory(this.root, FILE_LABEL)
+  // Guarded runs may only measure the signed-in owner's permitted directories.
+  // Keep counting known allocations without rediscovering other users' files.
+  private async measureDirectory(directory: string, session?: StashSession) {
+    const files = await listStashedFiles(directory, session)
+    if (session) {
+      session.check()
+      this.knownDiskBytes.set(directory, files.reduce((sum, file) => sum + file.size, 0))
+    }
+    return files
+  }
+
+  private async keepOnDisk(userId: number, fileName: string, bytes: Buffer, session?: StashSession): Promise<void> {
+    session?.check()
+    const classic = !session || await session.recovery.inspect(userId) === 'classic'
+    session?.check()
+    const root = classic ? this.root : this.newImageRoot
+    const directory = this.userDirectory(userId, root)
+    ensureSafeDataDirectory(root, FILE_LABEL)
     ensureSafeDataDirectory(directory, FILE_LABEL)
-    const files = await listStashedFiles(directory)
-    if (files.some((file) => file.name === fileName)) return
-    if (await this.diskBytesInUse() + bytes.length > this.maximumDiskBytes) throw new Error('暂存的 AI 图片已经太多了')
-    await writeAtomicSafeBinaryFile(path.join(directory, fileName), bytes, FILE_LABEL)
+    const files = await this.measureDirectory(directory, session)
+    session?.check()
+    if (files.some((file) => file.name === fileName)) {
+      if (session) await readStashedImage(path.join(directory, fileName), session)
+      return
+    }
+    if (session && classic) await this.measureDirectory(this.userDirectory(userId, this.newImageRoot), session)
+    const used = session ? [...this.knownDiskBytes.values()].reduce((sum, size) => sum + size, 0) : await this.diskBytesInUse()
+    if (used + bytes.length > this.maximumDiskBytes) throw new Error('暂存的 AI 图片已经太多了')
+    if (session && classic) await assertClassic(session)
+    session?.check()
+    await writeAtomicSafeBinaryFile(path.join(directory, fileName), bytes, FILE_LABEL, {
+      beforeReplace: session && classic ? () => assertClassic(session) : session?.check,
+    })
+    if (session) this.knownDiskBytes.set(directory, (this.knownDiskBytes.get(directory) ?? 0) + bytes.length)
   }
 
   /**
@@ -247,50 +357,76 @@ export class AiUnsavedImageStash {
     return true
   }
 
-  private async flushUser(userId: number): Promise<number> {
+  private async flushUser(userId: number, session?: StashSession, classic = true): Promise<{ restored: number; pending: boolean }> {
     assertUserId(userId)
     let restored = 0
+    let pending = false
     const entries = this.memory.get(userId) ?? []
     for (const entry of [...entries]) {
+      session?.check()
       try {
         const asset = await this.target.storeLocalBytes(userId, entry.bytes)
+        session?.check()
         entries.splice(entries.indexOf(entry), 1)
         restored += 1
         this.log({ kind: 'restored', userId, place: 'memory', assetId: asset.assetId })
       } catch (error) {
+        session?.check()
+        pending = true
         this.log({ kind: 'restore-failed', userId, place: 'memory', error })
-        if (stopsTheRound(error)) return restored
+        if (stopsTheRound(error)) return { restored, pending }
         // 一张存不进又不是盘满：留着它，接着试后面的，免得一张坏的把后面的都堵住。
       }
     }
     if (entries.length === 0) this.memory.delete(userId)
-    const directory = this.userDirectory(userId)
-    let files: Array<{ name: string; size: number }>
-    try {
-      files = await listStashedFiles(directory)
-    } catch (error) {
-      this.log({ kind: 'restore-failed', userId, place: 'disk', error })
-      return restored
-    }
-    for (const file of files) {
-      const filePath = path.join(directory, file.name)
+    // 新作品与待找回的旧图分开。即使找回服务还在核对，已知由本版新建的图也能正常补存。
+    const roots = session ? [this.newImageRoot] : []
+    if (classic) roots.push(this.root)
+    for (const root of roots) {
+      const directory = this.userDirectory(userId, root)
+      const legacy = session && root === this.root ? session : undefined
+      let files: Array<{ name: string; size: number }>
       try {
-        // storeLocalFile reads the file under the store's own checks (no links
-        // or reparse points anywhere on the path, a single-link regular file,
-        // bounded size, stable while read), so nothing planted in this folder
-        // reaches the library unchecked (AGENTS.md I8).
-        const asset = await this.target.storeLocalFile(userId, filePath)
-        restored += 1
-        this.log({ kind: 'restored', userId, place: 'disk', assetId: asset.assetId })
+        if (legacy) await assertClassic(legacy)
+        files = await this.measureDirectory(directory, session)
       } catch (error) {
+        session?.check()
+        pending = true
         this.log({ kind: 'restore-failed', userId, place: 'disk', error })
-        if (stopsTheRound(error)) return restored
         continue
       }
-      // 作品库里已经有了才删：删不掉下次再补存一次，按内容认得出是同一张，不会多出一张。
-      await removeSafeDataFile(filePath, FILE_LABEL).catch(() => undefined)
+      for (const file of files) {
+        const filePath = path.join(directory, file.name)
+        try {
+          if (legacy) await assertClassic(legacy)
+          session?.check()
+          // The classic store enforces I8 itself. The separate directory also
+          // binds the imported bytes to the digest and format in the file name.
+          const bytes = session && !legacy ? await readStashedImage(filePath, session) : undefined
+          session?.check()
+          const asset = bytes
+            ? await this.target.storeLocalBytes(userId, bytes)
+            : await this.target.storeLocalFile(userId, filePath)
+          if (legacy) await assertClassic(legacy)
+          session?.check()
+          if (session) {
+            // Don't yield between the last session check and removing a copy.
+            removeSafeDataFileSync(filePath, FILE_LABEL)
+            this.knownDiskBytes.set(directory, (this.knownDiskBytes.get(directory) ?? 0) - file.size)
+          } else {
+            await removeSafeDataFile(filePath, FILE_LABEL).catch(() => undefined)
+          }
+          restored += 1
+          this.log({ kind: 'restored', userId, place: 'disk', assetId: asset.assetId })
+        } catch (error) {
+          session?.check()
+          pending = true
+          this.log({ kind: 'restore-failed', userId, place: 'disk', error })
+          if (stopsTheRound(error)) return { restored, pending }
+        }
+      }
     }
-    return restored
+    return { restored, pending }
   }
 
   /**
@@ -317,7 +453,29 @@ export class AiUnsavedImageStash {
     return { users: [...users], unreadable }
   }
 
-  private scheduleRetry(): void {
+  private scheduleRetry(session?: StashSession, attempt = 0): void {
+    if (session) {
+      try {
+        session.check()
+      } catch {
+        return
+      }
+      if (this.retrySession) {
+        try {
+          this.retrySession.check()
+          return
+        } catch {
+          // An old timer must neither run for the new session nor block its retries.
+        }
+      }
+      this.retrySession = session
+      this.schedule(async () => {
+        if (this.retrySession !== session) return
+        this.retrySession = undefined
+        await this.flushSession(session, attempt + 1)
+      }, this.retryDelaysMs[Math.min(attempt, this.retryDelaysMs.length - 1)])
+      return
+    }
     if (this.retryPending) return
     this.retryPending = true
     const delay = this.retryDelaysMs[Math.min(this.retryAttempt, this.retryDelaysMs.length - 1)]

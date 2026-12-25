@@ -11,6 +11,8 @@ import { createActiveIdentityReader } from '../active-identity'
 import type { AccountWorkGate } from '../account-work-gate'
 import { createHarnessAccountStore } from '../harness-account-store'
 import { createHarnessService } from '../harness-service'
+import { createRecoveryInbox, type RecoveryInbox } from '../recovery-inbox'
+import { isChatKeyName } from '../new-api-client'
 import { createAiAssetChangeNotifier } from '../ai-asset-change-notifier'
 import { AiAssetMetadataStore } from '../ai-asset-metadata-store'
 import { createAiAssetProtocolHandler } from '../ai-asset-protocol'
@@ -223,6 +225,32 @@ export function createRealmBusinesses(options: RealmBusinessesOptions) {
       location: { platform: process.platform, home: os.homedir(), env: process.env },
     }))
     const aiOutputPlacement: AiOutputPlacement = { root: aiOutputRoot, movedFromDocuments: false, earlierWorksLeftInDocuments: false }
+    const canvasProjects = new CanvasProjectStore(roots.canvasProjectsDirectory)
+    const recovery: RecoveryInbox = createRecoveryInbox({
+      userData: managerDataDirectory, identities, assertReady: accounts.assertReady,
+      media: { excludedRoots: [roots.sharedAssetOutputDirectory(aiOutputRoot)] },
+      async resolveLegacyVideo(userId, source, projectId, assetId) {
+        // forProject() normally creates the output folder. Looking up an
+        // existing delivery must not even create an empty project directory.
+        if (source === 'canvas-video') {
+          if (!projectId) throw new Error('无法核对旧画布项目')
+          const directory = await canvasProjects.getUsableWorkspaceDirectory(userId, projectId)
+          if (directory) {
+            const outputRoot = roots.assetOutputDirectory(path.join(directory, 'assets'))
+            return new AiVideoAssetStore({ outputRoot }).resolveOwnedFilePath(userId, assetId)
+          }
+        }
+        return videoAssets.resolveOwnedFilePath(userId, assetId)
+      },
+    })
+    async function readRecoveryKey(userId: number, group: string) {
+      if (siteId !== 'solov') return undefined
+      const check = recovery.captureAuthorization(userId)
+      const username = accountService.getSessionState().account?.username ?? ''
+      const keys = await chatKeyStore.read(userId)
+      check()
+      return keys.find((entry) => entry.group === group && isChatKeyName(entry.keyName, username, group))?.key
+    }
     // 以前这六个菜单出错时一行日志都不记，客服事后查不到；错误框里只说中文（assetMenuFailureDialog）。
     function showAssetMenuFailure(source: 'ai-chat' | 'canvas', mediaType: AssetMenuMediaType, action: string, error: unknown): void {
       runtimeLog.exception(source, 'asset.menu.failed', error, { mediaType, action })
@@ -264,6 +292,7 @@ export function createRealmBusinesses(options: RealmBusinessesOptions) {
       },
     })
     const unsavedImages: AiUnsavedImageStash = new AiUnsavedImageStash({
+      recovery: recovery.images,
       // 软件自己的数据文件夹（不在「文档」里）：「文档」被拦、画布项目文件夹出状况时这里多半还写得进。
       root: path.join(roots.rootDirectory, 'ai-unsaved-images'),
       target: assetStore,
@@ -273,6 +302,8 @@ export function createRealmBusinesses(options: RealmBusinessesOptions) {
       },
     })
     const videoAssets = new AiVideoAssetStore({
+      resolveRecoveryVideo: recovery.resolveVideo,
+      captureRecoveryAuthorization: recovery.captureAuthorization,
       outputRoot: aiOutputRoot,
       nativeOperations: {
         selectSavePath: async (suggestedFileName) => {
@@ -323,8 +354,7 @@ export function createRealmBusinesses(options: RealmBusinessesOptions) {
       trashItem,
       onChanged: notifyAiAssetsChanged,
     })
-    const canvasProjects = new CanvasProjectStore(roots.canvasProjectsDirectory)
-    const createProjectAssetContext = (outputRoot: string) => {
+    const createProjectAssetContext = (outputRoot: string, projectId?: string) => {
       const images = new AiAssetStore({
         outputRoot,
         keepUnsaved: keepUnsavedImage,
@@ -350,6 +380,8 @@ export function createRealmBusinesses(options: RealmBusinessesOptions) {
       })
       const videos = new AiVideoAssetStore({
         outputRoot,
+        resolveRecoveryVideo: projectId ? (userId, deliveryId) => recovery.resolveVideo(userId, deliveryId, projectId) : undefined,
+        captureRecoveryAuthorization: recovery.captureAuthorization,
         nativeOperations: {
           selectSavePath: async (suggestedFileName) => {
             const result = await dialog.showSaveDialog({ title: '视频另存为', defaultPath: suggestedFileName, filters: [{ name: '视频', extensions: ['mp4'] }] })
@@ -381,6 +413,7 @@ export function createRealmBusinesses(options: RealmBusinessesOptions) {
       projects: canvasProjects,
       global: createCanvasProjectAssetContext(assetStore, videoAssets, audioAssets, assetMetadata, trashItem, notifyAiAssetsChanged),
       create: createProjectAssetContext,
+      createForProject: createProjectAssetContext,
       onAssetChanged: notifyAiAssetsChanged,
       onMetadataError: (error, context) => runtimeLog.log(
         'warn',
@@ -588,10 +621,19 @@ export function createRealmBusinesses(options: RealmBusinessesOptions) {
         addTag: (userId, assetIds, tag, projectId) => canvasProjectAssets.addImageTag(userId, assetIds, tag, projectId),
       },
     })
+    function beforeClassicVideoWrite(userId: number) {
+      if (!recovery.capture(userId).isClassic()) throw new Error('原视频任务已接管，请到找回记录中核对。')
+    }
     const videoTasks = new AiVideoTaskStore({
       rootDirectory: roots.canvasVideoTasksDirectory,
+      beforeWrite: beforeClassicVideoWrite,
     })
     const videoService = createAiVideoService({
+      recovery: {
+        inbox: recovery, source: 'canvas-video', generationEnabled: siteId === 'solov',
+        afterTakeoverDirectory: roots.canvasVideoTasksDirectory + '-after-takeover',
+      },
+      readRecoveryKey,
       onRequestStarted: onAiRequestStarted,
       fetchImpl: routedRelayFetch,
       baseUrl: definition.aiBaseUrl,
@@ -616,22 +658,21 @@ export function createRealmBusinesses(options: RealmBusinessesOptions) {
     // 主窗口（视频剪辑页）出的视频不属于哪个画布项目，存进全局作品库，和对话里出的图片同一处。
     // 画布那份按项目存、没选项目就在扣费前停下，所以另起一份；任务记录也分开放，开机续查时两份各认各的。
     const chatVideoService = createAiVideoService({
+      recovery: {
+        inbox: recovery, source: 'chat-video', generationEnabled: siteId === 'solov',
+        afterTakeoverDirectory: roots.chatVideoTasksDirectory + '-after-takeover',
+      },
+      readRecoveryKey,
       onRequestStarted: onAiRequestStarted,
       fetchImpl: routedRelayFetch,
       baseUrl: definition.aiBaseUrl,
       credentials: chatCredentials,
-      tasks: new AiVideoTaskStore({ rootDirectory: roots.chatVideoTasksDirectory }),
+      tasks: new AiVideoTaskStore({ rootDirectory: roots.chatVideoTasksDirectory, beforeWrite: beforeClassicVideoWrite }),
       assets: createGlobalVideoAssetWriter({
         images: assetStore, videos: videoAssets, media: mediaAssets, references: canvasProjectAssets, log: runtimeLog,
         onChanged: notifyAiAssetsChanged,
       }),
     })
-    if (siteId === 'solov-api') {
-      for (const service of [videoService, chatVideoService]) {
-        service.generate = async () => { throw new Error('当前账号暂不支持视频生成') }
-        service.resumeVideoTask = async () => { throw new Error('当前账号暂不支持视频生成') }
-      }
-    }
     const canvasRunStore = new CanvasRunStore({
       rootDirectory: roots.canvasRuntimeDirectory,
       assets: canvasProjectAssets,
@@ -727,7 +768,7 @@ export function createRealmBusinesses(options: RealmBusinessesOptions) {
       chatService, imageService, canvasImageService, videoService, chatVideoService, canvasRuns, assetProtocol, chatAttachments, aiOutputPlacement,
       // 两个站点共用的那一层作品文件夹（设置页量占用用，A08）：用到时才算，算不出来只让那一行没算出来，不拖垮整个账号的服务。
       aiOutputSharedRoot: () => roots.sharedAssetOutputDirectory(aiOutputRoot),
-      unsavedImages }
+      unsavedImages, recovery }
   }
   const businesses = new Map<RealmAccountSiteId, ReturnType<typeof createBusiness>>()
   type CanvasRunListener = Parameters<ReturnType<typeof createCanvasRunService>['subscribe']>[0]

@@ -89,6 +89,20 @@ XINGMANG_E2E_CHROMIUM=/opt/pw-browsers/chromium npm run test:v2
 
 别的容器路径可能不同，到 `$PLAYWRIGHT_BROWSERS_PATH` 下找 `chromium` 那份。`npm test` 和 `test:v2` 里起浏览器的套件都认这个变量（`e2e/harness.mjs` 的 `launchFixtureBrowser`、各个 `browser-check.mjs` / `app-check.mjs`，以及 vitest 里的 `electron/codex-desktop-cdp.browser.test.ts`、`electron/antigravity-desktop-chinese.browser.test.ts`）；CI 不设它，用 Playwright 自己装的那份。
 
+**预编译 Orca 工作台子包（`npm run compile` 前置）**：仅 `npm run compile`、`npm run verify:app` 与打包命令需要 `dist-orca/main`（单跑 `npm run typecheck`、`npm test` 或 `npm run selfcheck` 不需要）。仓库默认使用 Node 22，而 `vendor/orca` 必须在 Node 24 + `pnpm@12.18.0` 下独立预编译一次；编好后只要不改 `vendor/orca` 源码，切回 Node 22 执行 `npm run compile` 会按输入指纹自动复用：
+
+```bash
+# macOS / Linux（先切到 Node 24，例如 nvm use 24）
+(cd vendor/orca && npx --yes pnpm@12.18.0 install --frozen-lockfile --ignore-scripts) && npm_config_user_agent="pnpm/12.18.0 npm/? node/$(node -v)" node scripts/build-orca-workbench.cjs
+```
+
+```powershell
+# Windows PowerShell（先切到 Node 24，例如 nvm use 24 / fnm use 24）
+Push-Location vendor/orca; npx --yes pnpm@12.18.0 install --frozen-lockfile --ignore-scripts; Pop-Location; $env:npm_config_user_agent = "pnpm/12.18.0"; node scripts/build-orca-workbench.cjs; Remove-Item Env:npm_config_user_agent
+```
+
+（若已装好 `vendor/orca/node_modules`，也可保持 Node 22 并设置 `XINGMANG_ORCA_NODE=<Node 24 可执行文件路径>` 与 `npm_config_user_agent=pnpm/12.18.0` 后执行 `node scripts/ensure-orca-workbench.cjs`。Linux 云端容器若无预装 Node 24，获取步骤见 `docs/CLOUD-SANDBOX.md` 第 1.1 节。）
+
 ---
 
 ## 4. 关键不变量（破坏后不报错，只会静默变成漏洞）
@@ -317,6 +331,8 @@ yoyo 2026-09-19 就 `R-S12` 拍板：legacy 回滚版**保留但冻结**（三�
 **写变更日志**：在 `changes/unreleased/` 下放一个分片文件（`## 用户` 进 `release-notes.md`，`## 开发` 进 `CHANGELOG.md`，写法见该目录 README），发版时 `npm run changelog:collect` 汇总。**不要直接改两份文件的「未发布」段**——并行 PR 都往那一段加行必冲突，而带冲突的 PR GitHub 不触发 CI，CI 会拒绝这种改动。目录里有 `final-user-notes.md` 时，这一版给客户看的那份已经定稿，新分片只写 `## 开发`（`changelog:check` 会拦）。界面改动另要记的那一行（`ui-spec/CHANGELOG.md` 的格式）同样不直接加进那个文件，写在 `ui-spec/changes/` 下这个 PR 自己的文件里（写法见该目录 README），`changelog:collect` 一起汇总，`changelog:check` 一起拦。
 
 **提交**：分支命名与 PR 规范见 `docs/COLLABORATION.md`。要借 GitHub Actions 临时跑一次探测（容器里做不到的核对），边界见同一份文档 §3 的「一次性探测工作流」：只读、不挂 environment、不读 secret、用完删分支。
+
+**审查问题**：审别人的 PR、收到审查意见、定时领活，都照 `docs/COLLABORATION.md` §7.8：问题写清四样，登记在任务板上，修好后由提问题的人或 Nova 复审才算关掉，不推给 Alex。安全问题在公开处怎么写，照 §7.8 第 9 条，不写利用方法。
 
 **合并前**：看一眼 PR 上 `removed-guards` 检查有没有标警告。它只提醒不拦，报的是删掉或改掉的门禁行、变少的测试；是放宽安全校验或少测东西的，要 yoyo 亲手打字同意，其余在 PR 正文里说一句为什么（见 `docs/COLLABORATION.md` §5）。
 

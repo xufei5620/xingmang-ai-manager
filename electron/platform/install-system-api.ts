@@ -212,10 +212,11 @@ export function installPlatformSystemApi(
                 require('electron').shell as typeof import('electron').shell
               ).openExternal(url)),
         })
-        const initial = service.getState()
+        // 首次同步标题栏和画布只需要外观，不必再读设置或查询系统登录项。
+        const initial = service.initialAppearance
         notifyAppearanceChanged({
-          theme: initial.appearance.theme,
-          highContrast: initial.appearance.highContrast,
+          theme: initial.theme,
+          highContrast: initial.highContrast,
         })
         unsubscribe = service.subscribe((state) => {
           notifyAppearanceChanged({

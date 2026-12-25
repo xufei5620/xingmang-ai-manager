@@ -51,6 +51,8 @@ function iconNamesTheMainProcessLoads() {
 
 test('packaging only includes runtime PNG/ICO icons from assets/brand/v3 without duplicating extraResources', () => {
   const { files, extraResources } = loadPackagingConfig()
+  assert.ok(files.includes('dist-canvas/**/*'))
+  assert.ok(files.includes('dist-orca/**/*'))
   assert.ok(files.includes('assets/brand/v3/*.{png,ico}'))
   assert.equal(files.includes('assets/**/*'), false)
   for (const directory of [

@@ -208,20 +208,22 @@ export function verifyOrcaBuildToolchain({
   }
 }
 
-function assertNoUpstreamDesktopLeak(bundlePath, label) {
+function toPosix(value) {
+  return value.replaceAll('\\', '/')
+}
+
+function hashNormalizedInputFile(filePath) {
+  const normalized = fs.readFileSync(filePath, 'utf8').replace(/\r\n/g, '\n')
+  return createHash('sha256').update(normalized, 'utf8').digest('hex')
+}
+
+export const FORBIDDEN_UPSTREAM_SNIPPETS = Object.freeze(
+  JSON.parse(fs.readFileSync(path.join(__dirname, 'forbidden-snippets.json'), 'utf8'))
+)
+
+export function assertNoUpstreamDesktopLeak(bundlePath, label) {
   const source = fs.readFileSync(bundlePath, 'utf8')
-  const forbiddenSnippets = [
-    'handleOpenWorkspaceFile',
-    'initAutoUpdater',
-    'setupSecondInstanceLock',
-    'ORCA_CLOUD_DEV_AUTH',
-    'https://connector.orca.dev',
-    'https://push.onorca.dev',
-    'https://share.onorca.dev',
-    'https://stably.ai',
-    'https://api.stably.ai'
-  ]
-  for (const snippet of forbiddenSnippets) {
+  for (const snippet of FORBIDDEN_UPSTREAM_SNIPPETS) {
     if (source.includes(snippet)) {
       throw new Error(`${label} 包含禁止的上游桌面入口或未去云端点标记: ${snippet}`)
     }
@@ -257,10 +259,12 @@ export async function buildXmWorkbench({
     'xm-backend-entry': path.join(orcaDir, 'src', 'main', 'xm-backend-entry.ts')
   }
 
-  await esbuild.build({
+  const buildResult = await esbuild.build({
     entryPoints,
     outdir: outDir,
+    absWorkingDir: repoRoot,
     bundle: true,
+    metafile: true,
     platform: 'node',
     format: 'cjs',
     target: 'node24',
@@ -274,6 +278,10 @@ export async function buildXmWorkbench({
     outExtension: { '.js': '.js' },
     logLevel: 'silent'
   })
+
+  if (!buildResult?.metafile?.inputs || typeof buildResult.metafile.inputs !== 'object') {
+    throw new Error('esbuild 未返回有效的 metafile.inputs，无法生成输入指纹清单')
+  }
 
   const forbiddenIndex = path.join(outDir, 'index.js')
   if (fs.existsSync(forbiddenIndex)) {
@@ -295,6 +303,37 @@ export async function buildXmWorkbench({
     }
   }
 
+  const realRepoRoot = fs.realpathSync(repoRoot)
+  const collectedRelPaths = new Set()
+  for (const rawInput of Object.keys(buildResult.metafile.inputs)) {
+    const absInput = path.isAbsolute(rawInput) ? path.resolve(rawInput) : path.resolve(repoRoot, rawInput)
+    if (!fs.existsSync(absInput)) {
+      throw new Error(`metafile.inputs 指向不存在的文件: ${rawInput}`)
+    }
+    const realInput = fs.realpathSync(absInput)
+    if (!isWithinDirectory(realInput, realRepoRoot)) continue
+    const rel = toPosix(path.relative(realRepoRoot, realInput))
+    if (!rel || rel.startsWith('..') || rel.includes('/node_modules/') || rel.startsWith('node_modules/')) {
+      continue
+    }
+    collectedRelPaths.add(rel)
+  }
+  for (const fixedRel of [
+    'vendor/orca/config/xm/build-xm-workbench.mjs',
+    'vendor/orca/config/xm/forbidden-snippets.json',
+    'vendor/orca/package.json',
+    'vendor/orca/pnpm-lock.yaml'
+  ]) {
+    if (fs.existsSync(path.join(realRepoRoot, fixedRel))) {
+      collectedRelPaths.add(fixedRel)
+    }
+  }
+
+  const inputs = {}
+  for (const rel of [...collectedRelPaths].sort()) {
+    inputs[rel] = hashNormalizedInputFile(path.join(realRepoRoot, rel))
+  }
+
   const manifest = {
     schemaVersion: 1,
     target: 'xingmang-orca-workbench',
@@ -306,7 +345,8 @@ export async function buildXmWorkbench({
       expectedPackageManager: verified.expectedPackageManager,
       esbuildVersion: verified.esbuildVersion
     },
-    files
+    files,
+    inputs
   }
   fs.writeFileSync(
     path.join(outDir, 'xm-workbench-manifest.json'),

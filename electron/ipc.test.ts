@@ -1457,6 +1457,19 @@ describe('registerIpcHandlers', () => {
       }
     }
 
+    it('forwards the original video request and its retry flag without resubmitting on a recovery error', async () => {
+      const videoService = videoServiceStub()
+      const { dispose } = register(serviceStub(), 'C:\\app-data\\logs', undefined, signedIn(), undefined, undefined, {}, { videoService })
+      const generate = electronMocks.handlers.get('video:generate')!
+      const input = { requestId: 'previous', group: '视频分组', model: 'grok-video', prompt: '海浪', seconds: '6', recoveryRetry: true }
+      const review = '这笔作品待核对，已保留原记录。请勿重新提交，以免重复扣费。'
+      videoService.generate.mockRejectedValueOnce(new Error(review))
+      await expect(generate(trustedEvent(undefined, 17), { ...input, recoveryRetry: 1 })).rejects.toThrow('视频重试标记格式错误')
+      await expect(generate(trustedEvent(undefined, 17), input)).rejects.toThrow(review)
+      expect(videoService.generate).toHaveBeenCalledExactlyOnceWith(17, { ...input, expectedUserId: 7 }, expect.any(Object))
+      dispose()
+    })
+
     it('generates a clip for the signed-in account, forwards progress to the asking window and hands back no paths', async () => {
       const accountService = signedIn()
       const videoService = videoServiceStub()
@@ -12729,7 +12742,7 @@ describe('Antigravity channels', () => {
       decloudActive: true,
       blockedCloudAttempts: null,
       dbOpen: null,
-      message: '工作台尚未挂载就绪',
+      message: '工作台尚未连接就绪',
     }
     const orcaWorkbenchHost = {
       bundlePath: 'C:\\app\\dist-orca\\main\\xm-workbench.js',

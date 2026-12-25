@@ -247,7 +247,7 @@ test('writes every entry with its version, license, source and full license text
 test('registers by hand what no build step can see, each with text read from the repository', () => {
   const extras = buildBundledExtras(projectRoot)
   const byName = Object.fromEntries(extras.map((extra) => [extra.name.split(' ')[0], extra]))
-  assert.deepEqual(Object.keys(byName).sort(), ['@anthropic-ai/claude-agent-sdk', '@lobehub/icons', 'Antigravity', 'BytePioneer-AI/codex-host', 'Chromium', 'DeepSeek', 'Electron', 'Mihomo', 'Nsis7z', 'OpenAI', 'OpenCV', 'Real-ESRGAN', 'jpeg-js', 'onnxruntime-common', 'onnxruntime-web'])
+  assert.deepEqual(Object.keys(byName).sort(), ['@anthropic-ai/claude-agent-sdk', '@lobehub/icons', 'Antigravity', 'BytePioneer-AI/codex-host', 'Chromium', 'DeepSeek', 'Electron', 'Mihomo', 'Nsis7z', 'OpenAI', 'OpenCV', 'Real-ESRGAN', 'StablyAI', 'jpeg-js', 'onnxruntime-common', 'onnxruntime-web'])
   assert.equal(byName.Electron.version, require('../node_modules/electron/package.json').version)
   assert.match(byName.Electron.texts[0].text, /Electron contributors/)
   assert.match(byName['@lobehub/icons'].texts[0].text, /LobeHub/)
@@ -286,6 +286,9 @@ test('registers by hand what no build step can see, each with text read from the
   assert.doesNotMatch(byName['BytePioneer-AI/codex-host'].source, /\/tree\/HEAD\/vendor\/codexhost/)
   assert.match(byName['@anthropic-ai/claude-agent-sdk'].license, /Proprietary/)
   assert.match(byName['@anthropic-ai/claude-agent-sdk'].texts[0].text, /Anthropic PBC/)
+  assert.equal(byName.StablyAI.version, require('../vendor/orca/package.json').version)
+  assert.equal(byName.StablyAI.license, 'MIT')
+  assert.match(byName.StablyAI.texts[0].text, /Lovecast Inc/)
 })
 
 test('refuses to register onnxruntime license files from another version than the installed runtime', (t) => {
@@ -301,6 +304,7 @@ test('refuses to register onnxruntime license files from another version than th
     'node_modules/onnxruntime-web/package.json', 'node_modules/onnxruntime-common/package.json',
     'vendor/codexhost/SOURCE.json', 'vendor/codexhost/package-lock.json',
     'vendor/codexhost/LICENSE', 'vendor/codexhost/COPYING.GPL-3.0',
+    'vendor/orca/package.json', 'vendor/orca/LICENSE',
   ]
   for (const relative of read) {
     fs.mkdirSync(path.dirname(path.join(fixtureRoot, relative)), { recursive: true })
@@ -507,7 +511,9 @@ test('compile writes the notices last, and the canvas is built through the colle
     'node scripts/build-canvas.mjs',
     'node scripts/copy-canvas-assets.mjs',
   ])
-  assert.ok(packageJson.scripts['test:scripts'].includes('scripts/third-party-notices.test.cjs'))
+  const { TEST_SCRIPTS_LIST, readScriptTestList } = require('./run-script-tests.cjs')
+  assert.equal(packageJson.scripts['test:scripts'], `node scripts/run-script-tests.cjs --concurrency 1 ${TEST_SCRIPTS_LIST}`)
+  assert.ok(readScriptTestList(TEST_SCRIPTS_LIST).includes('scripts/third-party-notices.test.cjs'))
   const gitignore = fs.readFileSync(path.join(projectRoot, '.gitignore'), 'utf8').split(/\r?\n/)
   assert.ok(gitignore.includes(`${OUTPUT_DIRECTORY_NAME}/`))
 })

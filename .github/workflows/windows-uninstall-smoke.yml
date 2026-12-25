@@ -32,6 +32,12 @@ name: windows-uninstall-smoke
 
 on:
   workflow_call:
+    inputs:
+      orca_artifact:
+        description: '同一次运行里已经上传的 dist-orca/main（artifact 名）；不给就现出一份'
+        required: false
+        default: ''
+        type: string
   workflow_dispatch:
 
 concurrency:
@@ -44,7 +50,39 @@ permissions:
   contents: read
 
 jobs:
+  vendor-orca-build:
+    if: ${{ (inputs.orca_artifact || '') == '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Install vendor/orca isolated dependencies
+        working-directory: vendor/orca
+        timeout-minutes: 10
+        run: npx --yes pnpm@12.18.0 install --frozen-lockfile --ignore-scripts
+      - name: Build and verify declouded dist-orca/main bundle
+        timeout-minutes: 5
+        run: |
+          npm_config_user_agent="pnpm/12.18.0 npm/? node/$(node -v)" node scripts/build-orca-workbench.cjs
+          node scripts/ensure-orca-workbench.cjs
+          git diff --exit-code -- vendor/orca/pnpm-lock.yaml vendor/orca/pnpm-workspace.yaml vendor/orca/package.json
+      - name: Upload built Orca workbench runtime
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-orca-main
+          path: dist-orca/main
+          retention-days: 1
+          if-no-files-found: error
+
   uninstall-cleanup:
+    needs: vendor-orca-build
+    if: ${{ !cancelled() && (needs.vendor-orca-build.result == 'success' || (needs.vendor-orca-build.result == 'skipped' && (inputs.orca_artifact || '') != '')) }}
     runs-on: windows-latest
     timeout-minutes: 70
     steps:
@@ -61,6 +99,10 @@ jobs:
         with:
           path: ~/AppData/Local/electron/Cache
           key: electron-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('node_modules/electron/package.json') }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ inputs.orca_artifact || 'dist-orca-main' }}
+          path: dist-orca/main
       - run: npm run compile
       - name: Build unsigned NSIS installer (never publishes)
         run: npx --no-install electron-builder --config electron-builder.config.cjs --win --x64 --publish never
