@@ -1,0 +1,8 @@
+@import '@fontsource-variable/noto-sans-sc';
+@import '@fontsource-variable/inter';
+@import './fonts.css';
+@import './tokens.css';
+@import './base.css';
+@import './ui.css';
+@import './shell.css';
+@import './dialog.css';

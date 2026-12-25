@@ -1,0 +1,50 @@
+/* 全部样式都收在 .xm-app 下面，跟现在的界面放在一起也互不影响。 */
+html, body, #xm-root { height: 100%; }
+body { margin: 0; overflow: hidden; }
+
+.xm-app {
+  position: fixed;
+  inset: 0;
+  overflow: hidden;
+  background: var(--window);
+  color: var(--ink);
+  font: 400 15px/1.5 var(--font);
+  -webkit-font-smoothing: antialiased;
+}
+
+/* 一层很淡的纸纹，不挡点击 */
+.xm-app::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  opacity: .5;
+  mix-blend-mode: multiply;
+  background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180'%3E%3Cfilter id='n'%3E%3CfeTurbulence baseFrequency='.8' numOctaves='3'/%3E%3CfeColorMatrix values='0 0 0 0 .3 0 0 0 0 .4 0 0 0 0 .55 0 0 0 .09 0'/%3E%3C/filter%3E%3Crect width='180' height='180' filter='url(%23n)'/%3E%3C/svg%3E");
+}
+
+.xm-app[data-theme='dark']::before { opacity: .25; mix-blend-mode: screen; }
+
+.xm-app *, .xm-app *::before, .xm-app *::after { box-sizing: border-box; }
+.xm-app * { margin: 0; min-width: 0; }
+.xm-app :where(b, h1, h2, h3) { font-weight: 600; }
+.xm-app :where(h1) { font-size: 24px; line-height: 1.3; }
+.xm-app :where(h2) { font-size: 18px; line-height: 1.4; }
+.xm-app :where(button, input, textarea) { font: inherit; color: inherit; background: none; border: 0; padding: 0; text-align: inherit; outline: 0; }
+.xm-app :where(button) { cursor: pointer; }
+.xm-app :where(svg) { display: block; flex: none; }
+.xm-app :where(img) { display: block; }
+.xm-app ::placeholder { color: var(--ink-3); opacity: 1; }
+.xm-app :where(button):focus-visible { outline: 2px solid #4a86d8; outline-offset: 2px; }
+
+.xm-spacer { flex: 1; }
+.xm-nowrap { white-space: nowrap; }
+.xm-visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
+@keyframes xm-rise { from { opacity: 0; translate: 0 8px; } }
+@keyframes xm-fade { from { opacity: 0; } }
+@keyframes xm-spin { to { rotate: 360deg; } }
+
+@media (prefers-reduced-motion: reduce) {
+  .xm-app *, .xm-app *::before, .xm-app *::after { animation: none !important; transition: none !important; }
+}

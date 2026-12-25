@@ -1,0 +1,53 @@
+import { useState, type FormEvent } from 'react'
+import { Avatar } from '../ui/Avatar'
+import { Button } from '../ui/controls'
+import { Dialog } from '../ui/Dialog'
+import { Field } from '../ui/Field'
+
+interface ReloginDialogProps {
+  name: string
+  avatarUrl?: string
+  accountLabel: string
+  error?: string
+  busy?: boolean
+  onSubmit(password: string): void
+  onForgotPassword(): void
+  onSwitchAccount(): void
+}
+
+/** 没有关闭按钮，也不能按 Esc：不重新登录什么都用不了，出路是登录或切换账号。 */
+export function ReloginDialog({ name, avatarUrl, accountLabel, error, busy, onSubmit, onForgotPassword, onSwitchAccount }: ReloginDialogProps) {
+  const [password, setPassword] = useState('')
+
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (password && !busy) onSubmit(password)
+  }
+
+  return (
+    <Dialog label="重新登录" width={440} topPercent={23.34} className="xm-relogin">
+      <form onSubmit={submit}>
+        <div className="xm-relogin-account">
+          <Avatar name={name} imageUrl={avatarUrl} size={46} />
+          <div><h2>登录已过期</h2><span>{accountLabel}</span></div>
+        </div>
+        <Field
+          data-autofocus
+          password
+          icon="lock"
+          label="密码"
+          autoComplete="current-password"
+          value={password}
+          error={error}
+          action={<button type="button" className="xm-link" onClick={onForgotPassword}>忘记密码？</button>}
+          onValueChange={setPassword}
+        />
+        <p>当前页面与未发送的内容会保留</p>
+        <div className="xm-dialog-actions">
+          <Button onClick={onSwitchAccount}>切换账号</Button>
+          <Button variant="primary" type="submit">登录</Button>
+        </div>
+      </form>
+    </Dialog>
+  )
+}

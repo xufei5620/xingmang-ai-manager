@@ -43,6 +43,7 @@ export default defineConfig({
       // 跟 CI 一样（scripts/renderer-single-copy.mjs）。legacy 那组有自己的 React 18 别名，不套。
       { plugins: [react()], resolve: { dedupe: [...rendererSingleCopyPackages] }, test: { name: 'renderer-v2', include: ['src/renderer-v2/**/*.test.{ts,tsx}'] } },
       { plugins: [react()], resolve: { dedupe: [...rendererSingleCopyPackages] }, test: { name: 'canvas', include: ['canvas-v2/src/**/*.test.{ts,tsx}'] } },
+      { plugins: [react()], resolve: { dedupe: [...rendererSingleCopyPackages] }, test: { name: 'panels', include: ['xingmang/panels/**/*.test.{ts,tsx}'] } },
     ],
   },
 })

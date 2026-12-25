@@ -1,0 +1,95 @@
+import { useContext, useLayoutEffect, useRef, useState, createContext, type KeyboardEvent, type ReactNode, type RefObject } from 'react'
+import { createPortal } from 'react-dom'
+import { classNames } from './class-names'
+import { placePopover, type PopoverPlacement } from './popover-placement'
+
+/** 弹出层都画在这个元素里，盖得住主面板，又收在 .xm-app 的样式范围内。 */
+export const OverlayRootContext = createContext<RefObject<HTMLElement | null> | null>(null)
+
+interface PopoverProps {
+  anchor: RefObject<HTMLElement | null>
+  /** 右边不超出谁，缺省是整个窗口。 */
+  boundary?: RefObject<HTMLElement | null>
+  width: number
+  label: string
+  compact?: boolean
+  /** 固定从左下角往上开，左侧栏的账号菜单和消息用。收成图标时开在图标右边。 */
+  fromSidebar?: 'expanded' | 'collapsed'
+  onClose(): void
+  children: ReactNode
+}
+
+const sidebarPositions = { expanded: { left: 12, bottom: 66 }, collapsed: { left: 76, bottom: 14 } } as const
+const focusableSelector = 'button:not([disabled]), input, [tabindex="0"]'
+
+export function Popover({ anchor, boundary, width, label, compact, fromSidebar, onClose, children }: PopoverProps) {
+  const overlayRoot = useContext(OverlayRootContext)
+  const panel = useRef<HTMLDivElement>(null)
+  const [placement, setPlacement] = useState<PopoverPlacement | null>(null)
+
+  useLayoutEffect(() => {
+    const root = overlayRoot?.current
+    const trigger = anchor.current
+    if (!root || !trigger || fromSidebar) return undefined
+    function place() {
+      if (!root || !trigger) return
+      const rootBox = root.getBoundingClientRect()
+      setPlacement(placePopover({
+        root: { width: rootBox.width, height: rootBox.height },
+        anchor: trigger.getBoundingClientRect(),
+        boundaryRight: boundary?.current?.getBoundingClientRect().right,
+        size: { width, height: panel.current?.offsetHeight ?? 0 },
+      }))
+    }
+    place()
+    const observer = new ResizeObserver(place)
+    observer.observe(root)
+    if (panel.current) observer.observe(panel.current)
+    return () => observer.disconnect()
+  }, [anchor, boundary, fromSidebar, overlayRoot, width])
+
+  useLayoutEffect(() => {
+    const trigger = anchor.current
+    panel.current?.focus({ preventScroll: true })
+    return () => trigger?.focus({ preventScroll: true })
+  }, [anchor])
+
+  function moveFocus(event: KeyboardEvent<HTMLDivElement>) {
+    if (event.key === 'Escape') {
+      event.stopPropagation()
+      onClose()
+      return
+    }
+    if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
+    const items = [...(panel.current?.querySelectorAll<HTMLElement>(focusableSelector) ?? [])]
+    if (!items.length) return
+    event.preventDefault()
+    const current = items.indexOf(document.activeElement as HTMLElement)
+    const step = event.key === 'ArrowDown' ? 1 : -1
+    items[current < 0 ? (step > 0 ? 0 : items.length - 1) : (current + step + items.length) % items.length]?.focus()
+  }
+
+  if (!overlayRoot?.current) return null
+  const position = fromSidebar ? sidebarPositions[fromSidebar] : placement ?? { left: 0, top: 0, visibility: 'hidden' as const }
+  return createPortal(
+    <>
+      <div className="xm-popover-scrim" onClick={onClose} />
+      <div
+        ref={panel}
+        role="menu"
+        aria-label={label}
+        tabIndex={-1}
+        className={classNames('xm-popover', compact && 'compact')}
+        style={{ width, outline: 0, ...position }}
+        onKeyDown={moveFocus}
+      >
+        {children}
+      </div>
+    </>,
+    overlayRoot.current,
+  )
+}
+
+export function PopoverCard({ children, className }: { children: ReactNode; className?: string }) {
+  return <div className={classNames('xm-popover-card', className)}>{children}</div>
+}

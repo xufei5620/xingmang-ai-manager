@@ -391,7 +391,7 @@ test('splitting the Windows job did not drop a suite it used to run', () => {
   const scripts = packageJson.scripts
   const shardCommands = windowsShardCommands()
 
-  assert.equal(scripts['test:vitest'], 'vitest run electron src --no-file-parallelism --testTimeout=30000')
+  assert.equal(scripts['test:vitest'], 'vitest run electron src xingmang/panels --no-file-parallelism --testTimeout=30000')
   assert.equal(scripts.test, 'npm run test:vitest && npm run test:scripts && npm run test:browser')
   assert.equal(scripts['test:v2'], 'npm run test:v2:vitest && npm run test:v2:browser')
 

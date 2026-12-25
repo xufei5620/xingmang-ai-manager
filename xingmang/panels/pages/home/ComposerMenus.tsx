@@ -1,0 +1,311 @@
+import { useState, type ReactNode } from 'react'
+import { classNames } from '../../ui/class-names'
+import { Button, MenuRow, Segmented, Switch } from '../../ui/controls'
+import { Icon } from '../../ui/Icon'
+import { ProviderBadge } from '../../ui/ProviderLogo'
+import { SkillTile } from '../../ui/SkillTile'
+import { formatContextSize, resolveComposer } from './composer-state'
+import type { ComposerFolder, ComposerProvider, ComposerSelection, ComposerSkill, VoiceInputState } from './types'
+
+interface ChoiceProps {
+  selected: boolean
+  title: string
+  detail?: string
+  leading?: ReactNode
+  trailing?: ReactNode
+  disabled?: boolean
+  highlight?: boolean
+  onSelect(): void
+}
+
+function Choice({ selected, title, detail, leading, trailing, disabled, highlight = true, onSelect }: ChoiceProps) {
+  return (
+    <button type="button" role="menuitemradio" aria-checked={selected} disabled={disabled} className={classNames('xm-choice', selected && highlight && 'selected')} onClick={onSelect}>
+      {leading}
+      <span className="xm-spacer"><b>{title}</b>{detail && <small>{detail}</small>}</span>
+      {trailing}
+      {(highlight || selected) && <span className="xm-choice-check">{selected && <Icon name="check" size={17} />}</span>}
+    </button>
+  )
+}
+
+interface ProviderMenuProps {
+  providers: ReadonlyArray<ComposerProvider>
+  selectedId: string
+  /** 选的这家当主 AI，能不能把活分给别家。不给就不显示这个开关。 */
+  teamwork?: { enabled: boolean; onChange(enabled: boolean): void }
+  onSelect(id: string): void
+}
+
+export function ProviderMenu({ providers, selectedId, teamwork, onSelect }: ProviderMenuProps) {
+  return (
+    <>
+      {teamwork?.enabled && <div className="composer-menu-heading">主 AI</div>}
+      {providers.map((provider) => (
+        <Choice
+          key={provider.id}
+          selected={provider.id === selectedId}
+          highlight={false}
+          title={provider.name}
+          disabled={provider.unavailable}
+          leading={<ProviderBadge name={provider.logo} />}
+          trailing={provider.stateLabel && <span className="xm-choice-state">{provider.stateLabel}</span>}
+          onSelect={() => onSelect(provider.id)}
+        />
+      ))}
+      {teamwork && (
+        <div className="composer-teamwork">
+          <span>多 AI 分工</span>
+          <Switch label="多 AI 分工" checked={teamwork.enabled} onChange={teamwork.onChange} />
+        </div>
+      )}
+    </>
+  )
+}
+
+interface SelectionMenuProps {
+  provider: ComposerProvider
+  selection: ComposerSelection
+  onChange(change: Partial<ComposerSelection>): void
+}
+
+export function ModelMenu({ provider, selection, onChange }: SelectionMenuProps) {
+  const { model: current } = resolveComposer(provider, selection)
+  const { fastMode } = provider
+  return (
+    <>
+      {provider.models.map((model) => (
+        <Choice
+          key={model.id}
+          selected={model.id === current?.id}
+          title={model.name}
+          detail={model.description}
+          trailing={model.contextThousands !== undefined && <span className="xm-number faint">{formatContextSize(model.contextThousands)}</span>}
+          onSelect={() => onChange({ modelId: model.id })}
+        />
+      ))}
+      {fastMode && (
+        <>
+          <div className="xm-menu-rule" />
+          <div className="composer-menu-option">
+            <span>{fastMode.label}</span>
+            {fastMode.style === 'segmented'
+              ? (
+                <Segmented
+                  label={fastMode.label}
+                  options={[{ value: 'standard', label: '标准' }, { value: 'fast', label: '快速' }]}
+                  value={selection.fast ? 'fast' : 'standard'}
+                  onChange={(value) => onChange({ fast: value === 'fast' })}
+                />
+              )
+              : <Switch label={fastMode.label} checked={Boolean(selection.fast)} onChange={(fast) => onChange({ fast })} />}
+          </div>
+        </>
+      )}
+    </>
+  )
+}
+
+export function EffortMenu({ provider, selection, onChange }: SelectionMenuProps) {
+  const { efforts, effort } = resolveComposer(provider, selection)
+  const current = Math.max(0, efforts.findIndex(({ id }) => id === effort?.id))
+  const step = 100 / Math.max(1, efforts.length)
+  return (
+    <>
+      <div className="composer-effort">
+        <div className="composer-effort-title"><b>{effort?.name}</b><span>{effort?.description}</span></div>
+        <div className="composer-effort-scale" role="group" aria-label="思考强度">
+          <i style={{ left: `${step / 2}%`, right: `${step / 2}%` }} />
+          <i className="filled" style={{ left: `${step / 2}%`, width: `${step * current}%` }} />
+          {efforts.map((option, index) => (
+            <button
+              key={option.id}
+              type="button"
+              role="menuitemradio"
+              aria-checked={index === current}
+              className={classNames(index < current && 'passed', index === current && 'current')}
+              onClick={() => onChange({ effortId: option.id })}
+            >
+              <u /><span>{option.name}</span>
+            </button>
+          ))}
+        </div>
+      </div>
+      {provider.extraEffort && (
+        <>
+          <div className="xm-menu-rule" />
+          <div className="composer-menu-option">
+            <b>{provider.extraEffort.label}</b>
+            <Switch label={provider.extraEffort.label} checked={Boolean(selection.extraEffort)} onChange={(extraEffort) => onChange({ extraEffort })} />
+          </div>
+        </>
+      )}
+    </>
+  )
+}
+
+export function PermissionMenu({ provider, selection, onChange }: SelectionMenuProps) {
+  const { permission: current } = resolveComposer(provider, selection)
+  return provider.permissions.map((permission) => (
+    <Choice
+      key={permission.id}
+      selected={permission.id === current?.id}
+      title={permission.name}
+      detail={permission.description}
+      leading={<span className={classNames('xm-choice-icon', permission.risky && 'risky')}><Icon name={permission.icon} size={18} /></span>}
+      onSelect={() => onChange({ permissionId: permission.id })}
+    />
+  ))
+}
+
+interface ContextMenuProps {
+  contextThousands?: number
+  usedPercent: number | null
+  onCompact(): void
+}
+
+export function ContextMenu({ contextThousands, usedPercent, onCompact }: ContextMenuProps) {
+  if (usedPercent === null || contextThousands === undefined) {
+    return (
+      <div className="composer-context">
+        <b>上下文窗口</b>
+        <div className="composer-context-size">{contextThousands === undefined ? '未知' : formatContextSize(contextThousands)}</div>
+        <div className="composer-context-note">首次回复后显示用量</div>
+      </div>
+    )
+  }
+  return (
+    <div className="composer-context">
+      <div className="composer-context-title"><b>上下文窗口</b><span className="xm-number">{usedPercent}%</span></div>
+      <div className="composer-context-usage">已使用 {Math.round(contextThousands * usedPercent / 100)}K，共 {formatContextSize(contextThousands)}</div>
+      <div className="composer-context-track"><i className={classNames(usedPercent >= 80 && 'nearly-full')} style={{ width: `${usedPercent}%` }} /></div>
+      <Button className="composer-context-action" onClick={onCompact}><Icon name="fold-vertical" size={16} />压缩上下文</Button>
+    </div>
+  )
+}
+
+export interface AddMenuActions {
+  onUpload(): void
+  /** null 是每次新建一个文件夹。 */
+  onFolderChange(id: string | null): void
+  onBrowseFolder(): void
+  onSkillToggle(id: string): void
+  onDesktopControl(): void
+  onInspiration(): void
+}
+
+export interface AddMenuOptions {
+  folders: ReadonlyArray<ComposerFolder>
+  folderId: string | null
+  skills: ReadonlyArray<ComposerSkill>
+  chosenSkillIds: ReadonlyArray<string>
+  /** 没在设置里打开过、已经能用、这次对话正在用。 */
+  desktopControl: 'off' | 'ready' | 'on'
+}
+
+interface AddMenuProps extends AddMenuActions, AddMenuOptions {
+  acceptsImages: boolean
+  modelName: string
+  planMode?: { label: string; enabled: boolean; onChange(enabled: boolean): void }
+}
+
+const newFolderLabel = '新文件夹'
+const desktopControlHints = { off: '未启用', ready: '', on: '已开启' } as const
+
+function SubmenuHeading({ title, onBack }: { title: string; onBack(): void }) {
+  return (
+    <>
+      <button type="button" className="xm-menu-row composer-menu-back" onClick={onBack}><Icon name="chevron-left" size={18} />{title}</button>
+      <div className="xm-menu-rule" />
+    </>
+  )
+}
+
+export function AddMenu(props: AddMenuProps) {
+  const [submenu, setSubmenu] = useState<'folder' | 'skills' | null>(null)
+  const checked = <Icon name="check" size={16} className="xm-menu-check" />
+  if (submenu === 'folder') {
+    return (
+      <>
+        <SubmenuHeading title="工作文件夹" onBack={() => setSubmenu(null)} />
+        <MenuRow icon="folder-plus" label={newFolderLabel} trailing={props.folderId === null && checked} onSelect={() => props.onFolderChange(null)} />
+        {props.folders.map(({ id, name }) => <MenuRow key={id} icon="folder" label={name} trailing={props.folderId === id && checked} onSelect={() => props.onFolderChange(id)} />)}
+        <MenuRow icon="folder-search" label="选择其他文件夹" onSelect={props.onBrowseFolder} />
+      </>
+    )
+  }
+  if (submenu === 'skills') {
+    return (
+      <>
+        <SubmenuHeading title="使用技能" onBack={() => setSubmenu(null)} />
+        <div className="composer-skills">
+          {props.skills.map((skill) => (
+            <button key={skill.id} type="button" role="menuitemcheckbox" aria-checked={props.chosenSkillIds.includes(skill.id)} className="xm-menu-row" onClick={() => props.onSkillToggle(skill.id)}>
+              <SkillTile icon={skill.icon} color={skill.color} background={skill.background} size={26} />
+              <span className="xm-spacer">{skill.name}</span>
+              {props.chosenSkillIds.includes(skill.id) && checked}
+            </button>
+          ))}
+        </div>
+      </>
+    )
+  }
+  const folder = props.folders.find(({ id }) => id === props.folderId)
+  const skillCount = props.chosenSkillIds.length
+  return (
+    <>
+      <MenuRow icon="paperclip" label={props.acceptsImages ? '上传图片和文件' : '上传文件'} onSelect={props.onUpload} />
+      {!props.acceptsImages && <MenuRow icon="image-off" label="图片" hint={`${props.modelName} 不支持图片`} disabled />}
+      <MenuRow icon="folder" label="工作文件夹" hint={folder?.name ?? newFolderLabel} opensMore onSelect={() => setSubmenu('folder')} />
+      <MenuRow icon="wand-sparkles" label="使用技能" hint={skillCount ? `${skillCount} 个` : ''} opensMore onSelect={() => setSubmenu('skills')} />
+      <MenuRow icon="mouse-pointer-click" label="电脑操控" hint={desktopControlHints[props.desktopControl]} opensMore={props.desktopControl === 'off'} onSelect={props.onDesktopControl} />
+      <MenuRow icon="lightbulb" label="从灵感开始" opensMore onSelect={props.onInspiration} />
+      {props.planMode && (
+        <>
+          <div className="xm-menu-rule" />
+          <div className="xm-menu-row composer-plan-mode">
+            <Icon name="list-checks" size={18} />
+            <span className="xm-spacer">{props.planMode.label}</span>
+            <Switch label="计划模式" checked={props.planMode.enabled} onChange={props.planMode.onChange} />
+          </div>
+        </>
+      )}
+    </>
+  )
+}
+
+interface VoiceMenuProps {
+  voice: VoiceInputState
+  onDownload(): void
+  onCancelDownload(): void
+  onOpenSystemSettings(): void
+}
+
+export function VoiceMenu({ voice, onDownload, onCancelDownload, onOpenSystemSettings }: VoiceMenuProps) {
+  if (voice.status === 'downloading') {
+    return (
+      <div className="composer-context">
+        <div className="composer-context-title"><b>正在下载语音包</b><span className="xm-number">{voice.percent}%</span></div>
+        <div className="composer-context-track"><i style={{ width: `${voice.percent}%` }} /></div>
+        <div className="composer-voice-cancel"><Button variant="quiet" small onClick={onCancelDownload}>取消</Button></div>
+      </div>
+    )
+  }
+  if (voice.status === 'no-permission') {
+    return (
+      <div className="composer-context">
+        <b>麦克风未授权</b>
+        <p>请在系统设置中允许星芒 AI 使用麦克风。</p>
+        <Button variant="primary" className="composer-context-action" onClick={onOpenSystemSettings}>打开系统设置</Button>
+      </div>
+    )
+  }
+  if (voice.status !== 'needs-download') return null
+  return (
+    <div className="composer-context">
+      <b>语音输入</b>
+      <p>首次使用需下载语音包（{voice.sizeLabel}），<br />语音在本机识别，无需联网。</p>
+      <Button variant="primary" className="composer-context-action" onClick={onDownload}><Icon name="download" size={16} />下载</Button>
+    </div>
+  )
+}

@@ -1,0 +1,116 @@
+/* 公用部件 */
+.xm-button {
+  height: 36px;
+  padding: 0 14px;
+  border-radius: 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  font-size: 14px;
+  font-weight: 500;
+  white-space: nowrap;
+  flex: none;
+  background: var(--card);
+  box-shadow: 0 0 0 1px var(--line-2), 0 1px 2px #12294d0f;
+  transition: .14s;
+}
+.xm-button:hover { box-shadow: 0 0 0 1px var(--line-2), 0 3px 10px #12294d1f; transform: translateY(-.5px); }
+.xm-button:active { transform: scale(.98); }
+.xm-button.primary { background: var(--primary); color: var(--on-primary); box-shadow: var(--highlight), 0 1px 2px #12294d40, 0 6px 16px #12294d2e; }
+.xm-button.primary:hover { filter: contrast(1.1); }
+.xm-button.quiet { background: none; box-shadow: none; color: var(--ink-2); padding: 0 10px; }
+.xm-button.quiet:hover { background: var(--fill); color: var(--ink); transform: none; }
+.xm-button.danger { color: var(--danger); }
+.xm-button.small { height: 32px; }
+.xm-button[disabled] { background: var(--fill-2); color: var(--ink-3); box-shadow: none; filter: none; transform: none; cursor: default; }
+.xm-app[data-theme='dark'] .xm-button:not(.primary, .quiet) { background: #233149; }
+
+.xm-icon-button {
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  display: grid;
+  place-items: center;
+  color: var(--ink-2);
+  flex: none;
+  transition: .14s;
+  position: relative;
+}
+.xm-icon-button:hover { background: var(--hover); }
+
+.xm-switch { width: 42px; height: 25px; border-radius: 99px; background: #aebaca; position: relative; flex: none; transition: .18s; }
+.xm-switch::after { content: ''; position: absolute; left: 2.5px; top: 2.5px; width: 20px; height: 20px; border-radius: 50%; background: #fff; box-shadow: 0 1px 3px #0004; transition: .18s; }
+.xm-switch[aria-checked='true'] { background: #2f6fce; }
+.xm-switch[aria-checked='true']::after { left: 19.5px; }
+.xm-app[data-theme='dark'] .xm-switch { background: #4a5a74; }
+.xm-app[data-theme='dark'] .xm-switch[aria-checked='true'] { background: #4a86dd; }
+
+.xm-segmented { display: flex; background: var(--fill); border-radius: 12px; padding: 3px; gap: 2px; box-shadow: inset 0 0 0 1px var(--line); }
+.xm-segmented button { height: 30px; padding: 0 13px; border-radius: 9px; font-size: 14px; font-weight: 500; color: var(--ink-2); display: flex; align-items: center; gap: 6px; white-space: nowrap; }
+.xm-segmented button:hover { color: var(--ink); }
+.xm-segmented button[aria-checked='true'] { background: var(--card); color: var(--ink); font-weight: 600; box-shadow: 0 0 0 1px var(--line), 0 1px 4px #12294d1f; }
+.xm-popover .xm-segmented button { height: 28px; }
+.xm-segmented.icons { margin-right: -5px; }
+.xm-segmented.icons button { padding: 0 9px; }
+
+.xm-number { font-size: 13px; font-weight: 500; color: var(--ink-2); font-variant-numeric: tabular-nums; }
+.xm-number.faint { color: var(--ink-3); }
+
+.xm-avatar { border-radius: 50%; background: linear-gradient(160deg, #fff, #d4e3f4); color: #12294d; display: grid; place-items: center; font-weight: 600; box-shadow: 0 0 0 1px var(--line-2); flex: none; }
+img.xm-avatar { object-fit: cover; }
+
+.xm-app-tile { display: grid; place-items: center; color: #fff; flex: none; box-shadow: 0 3px 8px #12294d33, inset 0 1px 0 #ffffff4d; }
+
+.xm-provider-badge { width: 34px; height: 34px; border-radius: 11px; background: var(--card); box-shadow: 0 0 0 1px var(--line-2), var(--shadow-card); display: grid; place-items: center; flex: none; }
+/* 黑色的标志在深色底上要反过来，盖在白圆片上的不用 */
+.xm-app[data-theme='dark'] .xm-provider-logo.monochrome { filter: invert(1); }
+.xm-app[data-theme='dark'] .xm-provider-logo.monochrome.on-light { filter: none; }
+
+/* 弹出层 */
+.xm-popover-scrim { position: absolute; inset: 0; z-index: 59; }
+.xm-popover { position: absolute; z-index: 60; background: var(--popover); border-radius: 22px; padding: 8px; box-shadow: 0 0 0 1px var(--line-2), var(--shadow-popover); animation: xm-rise .16s ease-out; }
+.xm-popover.compact { border-radius: 18px; padding: 6px; }
+.xm-popover-card { background: var(--card); border-radius: 15px; box-shadow: 0 0 0 1px var(--line); }
+.xm-popover.compact > .xm-popover-card { border-radius: 13px; padding: 5px; }
+.xm-popover:not(.compact) > .xm-popover-card { padding: 6px; }
+.xm-popover:not(.compact) > .xm-popover-card + .xm-popover-card { margin-top: 7px; }
+
+.xm-menu-row { width: 100%; height: 40px; border-radius: 10px; padding: 0 9px 0 11px; gap: 12px; display: flex; align-items: center; font-size: 14px; }
+.xm-menu-row svg { color: var(--ink-2); }
+.xm-menu-row:is(button):hover { background: var(--fill); }
+.xm-menu-row .xm-menu-hint { font-size: 13px; color: var(--ink-3); white-space: nowrap; }
+.xm-menu-row .xm-menu-hint.accent { color: var(--blue); font-weight: 500; }
+.xm-menu-row .xm-menu-chevron { color: var(--ink-3); }
+.xm-menu-row[aria-disabled='true'] { color: var(--ink-3); cursor: default; }
+.xm-menu-row[aria-disabled='true']:hover { background: none; }
+.xm-menu-row[aria-disabled='true'] svg { color: var(--ink-3); }
+.xm-menu-rule { height: 1px; background: var(--line); margin: 6px 11px; }
+.xm-menu-check { color: var(--blue) !important; }
+
+.xm-choice { width: 100%; min-height: 42px; padding: 7px 8px 7px 10px; border-radius: 11px; display: flex; align-items: center; gap: 12px; text-align: left; transition: .12s; }
+.xm-choice + .xm-choice { margin-top: 1px; }
+.xm-choice:hover { background: var(--fill); }
+.xm-choice.selected { background: var(--selected); }
+.xm-choice[disabled] { cursor: default; background: none; }
+.xm-choice[disabled] :is(b, .xm-provider-badge) { opacity: .62; }
+.xm-choice b { display: block; font-size: 14px; font-weight: 500; line-height: 1.45; white-space: nowrap; }
+.xm-choice small { display: block; font-size: 13px; color: var(--ink-3); line-height: 1.45; white-space: nowrap; }
+.xm-choice .xm-choice-state { font-size: 13px; color: var(--ink-3); white-space: nowrap; }
+.xm-choice .xm-choice-check { width: 18px; color: var(--blue); flex: none; display: grid; }
+.xm-choice-icon { width: 34px; height: 34px; border-radius: 10px; background: var(--fill); color: var(--ink-2); display: grid; place-items: center; flex: none; }
+.xm-choice-icon.risky { background: var(--gold-fill); color: var(--gold); }
+
+/* 滚动区：滑块浮在内容上面，不占宽度，几个系统上看起来一样 */
+.xm-scroll { position: absolute; inset: 0; }
+.xm-scroll-view { position: absolute; inset: 0; overflow: hidden auto; scrollbar-width: none; }
+.xm-scroll-view::-webkit-scrollbar { display: none; }
+.xm-scroll-thumb { position: absolute; right: 3px; top: 0; width: 6px; border-radius: 6px; background: #14284a59; opacity: 0; transition: opacity .2s; z-index: 20; }
+.xm-app[data-theme='dark'] .xm-scroll-thumb { background: #ffffff4d; }
+.xm-scroll:hover > .xm-scroll-thumb, .xm-scroll-thumb.dragging { opacity: 1; }
+
+.xm-tooltip { position: absolute; transform: translateY(-50%); height: 32px; padding: 0 12px; border-radius: 9px; background: #14284a; color: #fff; font-size: 13px; font-weight: 500; display: flex; align-items: center; white-space: nowrap; z-index: 70; pointer-events: none; box-shadow: 0 6px 18px #12294d40; animation: xm-fade .12s ease-out; }
+
+.xm-skill-tile { display: grid; place-items: center; flex: none; background: var(--tile-background); color: var(--tile-color); }
+.xm-app .xm-skill-tile svg { color: inherit; }
+.xm-app[data-theme='dark'] .xm-skill-tile { background: color-mix(in srgb, var(--tile-color) 34%, #16233b); color: var(--tile-background); }
