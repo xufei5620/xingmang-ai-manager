@@ -3322,4 +3322,219 @@ describe('Nova review follow-up: 6 major + 2 minor items (regression)', () => {
       expect(toChatUiError(normalized).code).toBe(code)
     }
   })
+
+  it('2667-13: single-session close returns closed=true and forced=true with one redacted close.failed log when close rejects but forceTerminate succeeds', async () => {
+    const logSpy = vi.fn()
+    const secret = 'sk-close-secret-value-999'
+    const adapter = makeAdapter({
+      closeError: new Error(`close crashed with token ${secret} at /Users/alice/private`),
+    })
+    const guard = createNativeChatGuard(adapter, {
+      log: logSpy,
+      userHome: '/Users/alice',
+      sensitiveValues: [secret],
+    })
+
+    const opened = await guard.openOrResumeSession({ projectFolder: '/tmp/proj', permissionMode: 'ask' })
+    expect(opened.ok).toBe(true)
+    if (!opened.ok) return
+
+    const closeRes = await guard.close({ nativeSessionId: opened.data.nativeSessionId, timeoutMs: 50 })
+    expect(closeRes).toEqual({
+      ok: true,
+      data: {
+        closed: true,
+        forced: true,
+        timedOut: false,
+      },
+    })
+    expect(adapter.getCalls().forceTerminate).toHaveLength(1)
+
+    const closeFailedLogs = logSpy.mock.calls.filter((call) => call[1] === 'native-chat.close.failed')
+    expect(closeFailedLogs).toHaveLength(1)
+    expect(closeFailedLogs[0]?.[0]).toBe('error')
+    expect(String(closeFailedLogs[0]?.[2])).not.toContain(secret)
+    expect(String(closeFailedLogs[0]?.[2])).not.toContain('/Users/alice')
+  })
+
+  it('2667-13: accountSwitched marks session closed and leaves unclosedSessionIds empty without customer warning when close rejects but forceTerminate succeeds', async () => {
+    const logSpy = vi.fn()
+    const adapter = makeAdapter({
+      closeError: new Error('close socket boom'),
+    })
+    const guard = createNativeChatGuard(adapter, { log: logSpy })
+
+    const opened = await guard.openOrResumeSession({ projectFolder: '/tmp/proj', permissionMode: 'ask' })
+    expect(opened.ok).toBe(true)
+    if (!opened.ok) return
+    const sid = opened.data.nativeSessionId
+
+    const switchRes = await guard.accountSwitched({ timeoutMs: 50 })
+    expect(switchRes.closedSessionIds).toEqual([sid])
+    expect(switchRes.unclosedSessionIds).toEqual([])
+    expect(switchRes.forcedSessionIds).toEqual([sid])
+    expect(switchRes.forced).toBe(true)
+    expect(switchRes.timedOut).toBe(false)
+    expect(switchRes.customerMessage).toBeUndefined()
+    expect(logSpy.mock.calls.filter((call) => call[1] === 'native-chat.close.failed')).toHaveLength(1)
+  })
+
+  it('2667-14: retries closing an unclosed session on reopen and refuses without touching readOptions or openOrResumeSession if retry close still fails', async () => {
+    const adapter = makeAdapter({
+      closeReturnsFalse: true,
+      forceTerminateError: new Error('EPERM'),
+    })
+    const guard = createNativeChatGuard(adapter)
+
+    const opened = await guard.openOrResumeSession({ projectFolder: '/tmp/proj', permissionMode: 'ask' })
+    expect(opened.ok).toBe(true)
+    if (!opened.ok) return
+    const sid = opened.data.nativeSessionId
+
+    const closeFail = await guard.close({ nativeSessionId: sid, timeoutMs: 25 })
+    expect(closeFail.ok).toBe(true)
+    if (closeFail.ok) expect(closeFail.data.closed).toBe(false)
+
+    const readCountBefore = adapter.getCalls().readOptions.length
+    const openCountBefore = adapter.getCalls().openOrResumeSession.length
+    const closeCountBefore = adapter.getCalls().close.length
+
+    const reopenBlocked = await guard.openOrResumeSession({
+      projectFolder: '/tmp/proj',
+      nativeSessionId: sid,
+      permissionMode: 'ask',
+      timeoutMs: 25,
+    })
+    expect(reopenBlocked.ok).toBe(false)
+    if (!reopenBlocked.ok) {
+      expect(reopenBlocked.error.code).toBe('PROVIDER_UNAVAILABLE')
+      expect(reopenBlocked.error.customerMessage).toBe('未能停止，请退出星芒后重新打开。')
+    }
+    expect(adapter.getCalls().close.length).toBe(closeCountBefore + 1)
+    expect(adapter.getCalls().readOptions.length).toBe(readCountBefore)
+    expect(adapter.getCalls().openOrResumeSession.length).toBe(openCountBefore)
+  })
+
+  it('2667-14: clears unclosed tracking and resumes session normally once retry close succeeds on reopen', async () => {
+    const adapter = makeAdapter({
+      closeReturnsFalse: true,
+      forceTerminateError: new Error('transient EPERM'),
+    })
+    const guard = createNativeChatGuard(adapter)
+
+    const opened = await guard.openOrResumeSession({ projectFolder: '/tmp/proj', permissionMode: 'ask' })
+    expect(opened.ok).toBe(true)
+    if (!opened.ok) return
+    const sid = opened.data.nativeSessionId
+
+    const closeFail = await guard.close({ nativeSessionId: sid, timeoutMs: 25 })
+    expect(closeFail.ok).toBe(true)
+    if (closeFail.ok) expect(closeFail.data.closed).toBe(false)
+
+    // 恢复关闭能力：再次 openOrResumeSession 先试关成功 -> 移除追踪 -> 正常打开
+    adapter.setCloseReturnsFalse(false)
+    adapter.setForceTerminateError(null)
+    const closeCountBefore = adapter.getCalls().close.length
+    const openCountBefore = adapter.getCalls().openOrResumeSession.length
+
+    const reopened = await guard.openOrResumeSession({
+      projectFolder: '/tmp/proj',
+      nativeSessionId: sid,
+      permissionMode: 'ask',
+      timeoutMs: 25,
+    })
+    expect(reopened.ok).toBe(true)
+    if (reopened.ok) {
+      expect(reopened.data.nativeSessionId).toBe(sid)
+      expect(reopened.data.resumed).toBe(true)
+    }
+    expect(adapter.getCalls().close.length).toBe(closeCountBefore + 1)
+    expect(adapter.getCalls().openOrResumeSession.length).toBe(openCountBefore + 1)
+
+    // 正常关闭后再打开不应重复触发未关试关
+    await guard.close({ nativeSessionId: sid, timeoutMs: 25 })
+    const closeCallsAfterNormal = adapter.getCalls().close.length
+    const reopenedSecond = await guard.openOrResumeSession({
+      projectFolder: '/tmp/proj',
+      nativeSessionId: sid,
+      permissionMode: 'ask',
+      timeoutMs: 25,
+    })
+    expect(reopenedSecond.ok).toBe(true)
+    expect(adapter.getCalls().close.length).toBe(closeCallsAfterNormal)
+  })
+
+  it('2667-14: tracks unclosed sessions across both stopTurn force-terminate failure and accountSwitched force-terminate failure paths', async () => {
+    // Path 1: stopTurn 强关失败
+    const stopAdapter = makeAdapter({
+      stopReturnsFalse: true,
+      closeReturnsFalse: true,
+      forceTerminateError: new Error('stop force kill failed'),
+    })
+    const stopGuard = createNativeChatGuard(stopAdapter)
+    const s1 = await stopGuard.openOrResumeSession({ projectFolder: '/tmp/proj', permissionMode: 'ask' })
+    expect(s1.ok).toBe(true)
+    if (!s1.ok) return
+    const stopFail = await stopGuard.stopTurn({ nativeSessionId: s1.data.nativeSessionId, timeoutMs: 25 })
+    expect(stopFail.ok).toBe(true)
+    if (stopFail.ok) expect(stopFail.data.stopped).toBe(false)
+
+    const stopReopenBlocked = await stopGuard.openOrResumeSession({
+      projectFolder: '/tmp/proj',
+      nativeSessionId: s1.data.nativeSessionId,
+      permissionMode: 'ask',
+      timeoutMs: 25,
+    })
+    expect(stopReopenBlocked.ok).toBe(false)
+    if (!stopReopenBlocked.ok) {
+      expect(stopReopenBlocked.error.code).toBe('PROVIDER_UNAVAILABLE')
+      expect(stopReopenBlocked.error.customerMessage).toBe('未能停止，请退出星芒后重新打开。')
+    }
+    expect(stopAdapter.getCalls().openOrResumeSession).toHaveLength(1)
+
+    stopAdapter.setCloseReturnsFalse(false)
+    stopAdapter.setForceTerminateError(null)
+    const stopReopenOk = await stopGuard.openOrResumeSession({
+      projectFolder: '/tmp/proj',
+      nativeSessionId: s1.data.nativeSessionId,
+      permissionMode: 'ask',
+      timeoutMs: 25,
+    })
+    expect(stopReopenOk.ok).toBe(true)
+
+    // Path 2: accountSwitched 强关失败
+    const switchAdapter = makeAdapter({
+      closeReturnsFalse: true,
+      forceTerminateError: new Error('switch force kill failed'),
+    })
+    const switchGuard = createNativeChatGuard(switchAdapter)
+    const s2 = await switchGuard.openOrResumeSession({ projectFolder: '/tmp/proj', permissionMode: 'ask' })
+    expect(s2.ok).toBe(true)
+    if (!s2.ok) return
+    const switchRes = await switchGuard.accountSwitched({ timeoutMs: 25 })
+    expect(switchRes.unclosedSessionIds).toEqual([s2.data.nativeSessionId])
+
+    const switchReopenBlocked = await switchGuard.openOrResumeSession({
+      projectFolder: '/tmp/proj',
+      nativeSessionId: s2.data.nativeSessionId,
+      permissionMode: 'ask',
+      timeoutMs: 25,
+    })
+    expect(switchReopenBlocked.ok).toBe(false)
+    if (!switchReopenBlocked.ok) {
+      expect(switchReopenBlocked.error.code).toBe('PROVIDER_UNAVAILABLE')
+      expect(switchReopenBlocked.error.customerMessage).toBe('未能停止，请退出星芒后重新打开。')
+    }
+    expect(switchAdapter.getCalls().openOrResumeSession).toHaveLength(1)
+
+    switchAdapter.setCloseReturnsFalse(false)
+    switchAdapter.setForceTerminateError(null)
+    const switchReopenOk = await switchGuard.openOrResumeSession({
+      projectFolder: '/tmp/proj',
+      nativeSessionId: s2.data.nativeSessionId,
+      permissionMode: 'ask',
+      timeoutMs: 25,
+    })
+    expect(switchReopenOk.ok).toBe(true)
+  })
 })

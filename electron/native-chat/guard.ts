@@ -227,6 +227,7 @@ export function createNativeChatGuard(
   const listeners = new Set<(event: NativeChatGuardEvent) => void>()
   const activeSessions = new Map<string, ActiveSessionState>()
   const inFlightOpens = new Map<string, InFlightOpenEntry>()
+  const unclosedSessionIds = new Set<string>()
   const retiredSessionReasons = new Map<string, 'account-switched' | 'closed'>()
   const terminatedTurnKeys = new Set<string>()
   const terminatedRequestKeys = new Set<string>()
@@ -521,15 +522,14 @@ export function createNativeChatGuard(
     return { terminated: true, timedOut: false }
   }
 
-  async function closeWithTimeoutDetailed(
-    closeOpts: NativeChatCloseOptions,
+  async function runCloseWithTimeoutDetailed(
+    normalizedOpts: NativeChatCloseOptions,
+    timeoutMs: number,
   ): Promise<{ readonly result: NativeChatResult<NativeChatCloseResult>; readonly forceTimedOut: boolean }> {
-    const timeoutMs = normalizeTimeoutMs(closeOpts.timeoutMs, defaultCloseTimeoutMs)
-    const normalizedOpts: NativeChatCloseOptions = { ...closeOpts, timeoutMs }
     const outcome = await raceWithTimeout(Promise.resolve().then(() => adapter.close(normalizedOpts)), timeoutMs)
     if (outcome.kind === 'timeout') {
       logUpstreamFailure('native-chat.close.timeout', new Error('close timed out'), {
-        ...(closeOpts.nativeSessionId ? { nativeSessionId: closeOpts.nativeSessionId } : {}),
+        ...(normalizedOpts.nativeSessionId ? { nativeSessionId: normalizedOpts.nativeSessionId } : {}),
         timeoutMs,
       })
       const force = await invokeForceTerminate(normalizedOpts, timeoutMs)
@@ -547,8 +547,8 @@ export function createNativeChatGuard(
       }
     }
     if (outcome.kind === 'rejected') {
-      const force = await invokeForceTerminate(normalizedOpts, timeoutMs)
       const errRes = toErrorResult(outcome.error, undefined, 'native-chat.close.failed')
+      const force = await invokeForceTerminate(normalizedOpts, timeoutMs)
       if (!force.terminated) {
         return {
           result: {
@@ -561,7 +561,17 @@ export function createNativeChatGuard(
           forceTimedOut: force.timedOut,
         }
       }
-      return { result: errRes, forceTimedOut: false }
+      return {
+        result: {
+          ok: true,
+          data: {
+            closed: true,
+            forced: true,
+            timedOut: false,
+          },
+        },
+        forceTimedOut: false,
+      }
     }
     const settled = outcome.value
     if (settled && typeof settled === 'object' && settled.closed === false) {
@@ -590,6 +600,29 @@ export function createNativeChatGuard(
       },
       forceTimedOut: false,
     }
+  }
+
+  async function closeWithTimeoutDetailed(
+    closeOpts: NativeChatCloseOptions,
+  ): Promise<{ readonly result: NativeChatResult<NativeChatCloseResult>; readonly forceTimedOut: boolean }> {
+    const timeoutMs = normalizeTimeoutMs(closeOpts.timeoutMs, defaultCloseTimeoutMs)
+    const targetSessionId = typeof closeOpts.nativeSessionId === 'string' && closeOpts.nativeSessionId.trim()
+      ? closeOpts.nativeSessionId.trim()
+      : undefined
+    const normalizedOpts: NativeChatCloseOptions = {
+      ...closeOpts,
+      ...(targetSessionId ? { nativeSessionId: targetSessionId } : {}),
+      timeoutMs,
+    }
+    const detailed = await runCloseWithTimeoutDetailed(normalizedOpts, timeoutMs)
+    if (targetSessionId) {
+      if (detailed.result.ok && detailed.result.data.closed) {
+        unclosedSessionIds.delete(targetSessionId)
+      } else {
+        unclosedSessionIds.add(targetSessionId)
+      }
+    }
+    return detailed
   }
 
   async function closeWithTimeout(closeOpts: NativeChatCloseOptions): Promise<NativeChatResult<NativeChatCloseResult>> {
@@ -628,6 +661,11 @@ export function createNativeChatGuard(
         })
       }
       const force = await invokeForceTerminate({ nativeSessionId: session.nativeSessionId, timeoutMs, reason: 'stop-timeout' }, timeoutMs)
+      if (force.terminated) {
+        unclosedSessionIds.delete(session.nativeSessionId)
+      } else {
+        unclosedSessionIds.add(session.nativeSessionId)
+      }
       activeSessions.delete(session.nativeSessionId)
       retireSessionState(session, 'closed')
       return {
@@ -797,6 +835,20 @@ export function createNativeChatGuard(
 
     const entryRevision = sessionRevision
     const openPromise: Promise<NativeChatResult<NativeChatSessionHandle>> = (async () => {
+      if (requestedSessionId && unclosedSessionIds.has(requestedSessionId)) {
+        const retryClose = await closeWithTimeout({
+          nativeSessionId: requestedSessionId,
+          timeoutMs: normalizeTimeoutMs(input.timeoutMs, defaultCloseTimeoutMs),
+          reason: 'close',
+        })
+        if (!retryClose.ok || !retryClose.data.closed) {
+          return makeGuardError('PROVIDER_UNAVAILABLE', NATIVE_CHAT_GUARD_MESSAGES.forceTerminateFailed)
+        }
+        unclosedSessionIds.delete(requestedSessionId)
+        if (closed) return makeGuardError('PROVIDER_UNAVAILABLE', NATIVE_CHAT_GUARD_MESSAGES.serviceClosed)
+        if (entryRevision !== sessionRevision) return makeGuardError('ACCOUNT_SWITCHED', NATIVE_CHAT_GUARD_MESSAGES.oldRevisionBlocked)
+      }
+
       const optionsResult = await fetchNormalizedOptions({
         projectFolder,
         ...(input.modelId ? { modelId: input.modelId } : {}),
@@ -1358,6 +1410,7 @@ export function createNativeChatGuard(
     }
     if (inFlightFullClose) return await inFlightFullClose
 
+    const activeSnapshotIds = !closed ? [...activeSessions.keys()] : []
     if (!closed) {
       closed = true
       invalidateOptionsCache()
@@ -1372,6 +1425,13 @@ export function createNativeChatGuard(
 
     const runClose = closeWithTimeout(normalizedCloseOptions).then((res) => {
       lastCloseSucceeded = res.ok && res.data.closed
+      if (lastCloseSucceeded) {
+        unclosedSessionIds.clear()
+      } else {
+        for (const id of activeSnapshotIds) {
+          unclosedSessionIds.add(id)
+        }
+      }
       return res
     })
     inFlightFullClose = runClose.finally(() => {
