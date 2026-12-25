@@ -491,6 +491,66 @@
     "page": "p-tao",
     "script": "$('[data-dd=\"tmm\"]').click()"
   },
+  "AI提问01_单选": {
+    "page": "p-new",
+    "script": "S.nw.k=1;S.cvs.new.u=2;qnew('new','one')"
+  },
+  "AI提问02_已选择": {
+    "page": "p-new",
+    "script": "S.nw.k=1;S.cvs.new.u=2;qnew('new','one',{a:{0:[0]}})"
+  },
+  "AI提问03_多题多选": {
+    "page": "p-new",
+    "script": "S.nw.k=1;S.cvs.new.u=2;qnew('new','all',{a:{0:[0],1:[0,1]},i:1})"
+  },
+  "AI提问04_其他答案": {
+    "page": "p-new",
+    "script": "S.nw.k=1;S.cvs.new.u=2;qnew('new','one',{t:{0:'网页，可转发链接'}})"
+  },
+  "AI提问05_仅填写": {
+    "page": "p-new",
+    "script": "S.nw.k=1;S.cvs.new.u=2;qnew('new','all',{a:{0:[0],1:[0,1]},i:2})"
+  },
+  "AI提问06_保密内容": {
+    "page": "p-tao",
+    "script": "S.asked='yes';qnew('tao','key',{t:{0:'sk12345678901'}})"
+  },
+  "AI提问07_已回答": {
+    "page": "p-new",
+    "script": "S.nw.k=1;S.cvs.new.u=2;qnew('new','all',{a:{0:[0],1:[0,1]},st:'done'})"
+  },
+  "AI提问08_保密内容已填写": {
+    "page": "p-tao",
+    "script": "S.asked='yes';qnew('tao','key',{t:{0:'x'},st:'done'})"
+  },
+  "AI提问09_已跳过": {
+    "page": "p-new",
+    "script": "S.nw.k=1;S.cvs.new.u=2;qnew('new','one',{st:'skip'})"
+  },
+  "AI提问10_已过期": {
+    "page": "p-new",
+    "script": "S.nw.k=1;S.cvs.new.u=2;qnew('new','one',{st:'exp'})"
+  },
+  "AI提问11_补充回答": {
+    "page": "p-new",
+    "script": "S.nw.k=1;S.cvs.new.u=2;qnew('new','one',{was:'skip',late:1,a:{0:[1]}})"
+  },
+  "AI提问12_智能编程窗口": {
+    "page": "home",
+    "script": "to('c-tao');qnew('tao_cc','re')"
+  },
+  "AI提问13_桌面通知": {
+    "page": "desk",
+    "script": "S.dsk.qn=1;qnew('new','one')"
+  },
+  "AI提问_深色1_单选": {
+    "page": "p-new",
+    "script": "S.theme='dark';S.nw.k=1;S.cvs.new.u=2;qnew('new','one')"
+  },
+  "AI提问_深色2_多题多选": {
+    "page": "p-new",
+    "script": "S.theme='dark';S.nw.k=1;S.cvs.new.u=2;qnew('new','all',{a:{0:[0],1:[0,1]},i:1})"
+  },
   "应用中心": {
     "page": "apps",
     "script": ""
