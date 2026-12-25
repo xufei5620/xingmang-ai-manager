@@ -89,7 +89,8 @@ export function PreviewApp() {
   const systemDark = useMediaQuery(darkQuery)
   const narrow = useMediaQuery(narrowWindowQuery)
   const theme = themeChoice === 'auto' ? (systemDark ? 'dark' : 'light') : themeChoice
-  const account = { ...(scenario.account ?? sidebarAccount), unreadCount: messages.filter(({ unread }) => unread).length }
+  const [balanceReloaded, setBalanceReloaded] = useState(false)
+  const account = { ...((!balanceReloaded && scenario.account) || sidebarAccount), unreadCount: messages.filter(({ unread }) => unread).length }
   const selection = selections[providerId]
 
   useEffect(() => {
@@ -179,6 +180,7 @@ export function PreviewApp() {
         onBrand: () => setActiveId('home'),
         onSearch: () => setDialog('search'),
         onRecharge: notYet,
+        onReloadBalance: () => setBalanceReloaded(true),
         onOpenAccount: () => setPanel('account'),
         onOpenMessages: () => setPanel('messages'),
         onNoticeAction: notYet,

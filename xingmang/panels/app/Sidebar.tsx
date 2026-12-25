@@ -8,6 +8,7 @@ import { AppTile } from '../ui/AppTile'
 import { classNames } from '../ui/class-names'
 import { Button, IconButton } from '../ui/controls'
 import { Icon } from '../ui/Icon'
+import { formatBalance } from './balance'
 import { useSidebarTooltip } from './use-sidebar-tooltip'
 import type { SidebarNotice, SidebarProps } from './types'
 
@@ -38,6 +39,8 @@ export function Sidebar(props: SidebarProps & SidebarRefs) {
   const { entries, apps, account, activeId, collapsed, theme, notice, openPanel } = props
   const tooltip = useSidebarTooltip(collapsed)
   const dark = theme === 'dark'
+  const balance = formatBalance(account.balance)
+  const balanceLow = account.balance !== null && account.balanceLow
   const unread = account.unreadCount > 99 ? '99+' : String(account.unreadCount)
   return (
     <aside className={classNames('xm-sidebar', collapsed && 'collapsed')} {...tooltip.handlers}>
@@ -94,15 +97,16 @@ export function Sidebar(props: SidebarProps & SidebarRefs) {
       >
         <Icon name="bot" size={18} /><span className="xm-nav-label">AI 智能体</span>
       </button>
-      {collapsed ? account.balanceLow && (
-        <button type="button" className="xm-nav-item low-balance" data-tip={`余额 ¥${account.balance}，去充值`} aria-label={`余额 ¥${account.balance}，去充值`} onClick={props.onRecharge}>
+      {collapsed ? balanceLow && (
+        <button type="button" className="xm-nav-item low-balance" data-tip={`余额 ${balance}，去充值`} aria-label={`余额 ${balance}，去充值`} onClick={props.onRecharge}>
           <Icon name="wallet" />
         </button>
       ) : (
-        <div className={classNames('xm-wallet', account.balanceLow && 'low')}>
+        <div className={classNames('xm-wallet', balanceLow && 'low')}>
           <Icon name="wallet" className="xm-wallet-icon" />
-          <b className="xm-spacer">¥{account.balance}{account.balanceLow && <small>余额不足</small>}</b>
-          <Button variant={account.balanceLow ? 'primary' : 'plain'} small onClick={props.onRecharge}><Icon name="plus" size={15} />充值</Button>
+          <b className="xm-spacer">{balance}{balanceLow && <small>余额不足</small>}</b>
+          {account.balance === null && <IconButton icon="refresh-cw" iconSize={16} className="reload" label="余额读取失败，重新读取" onClick={props.onReloadBalance} />}
+          <Button variant={balanceLow ? 'primary' : 'plain'} small onClick={props.onRecharge}><Icon name="plus" size={15} />充值</Button>
         </div>
       )}
       <div className="xm-account-row">

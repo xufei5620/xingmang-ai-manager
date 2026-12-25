@@ -17,8 +17,8 @@ export interface SidebarApp extends SidebarEntry {
 export interface SidebarAccount {
   name: string
   avatarUrl?: string
-  /** 已经排好版的余额，例如 128.50。界面不做换算。 */
-  balance: string
+  /** 已经排好版的余额，例如 128.50。界面不做换算。没读到时给 null，不要拿 0 顶替。 */
+  balance: string | null
   balanceLow?: boolean
   unreadCount: number
 }
@@ -46,6 +46,7 @@ export interface SidebarProps {
   onBrand(): void
   onSearch(): void
   onRecharge(): void
+  onReloadBalance(): void
   onOpenAccount(): void
   onOpenMessages(): void
   onNoticeAction?(): void

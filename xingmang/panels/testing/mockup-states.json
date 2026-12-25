@@ -47,6 +47,10 @@
     "page": "crash",
     "script": ""
   },
+  "状况6_余额读取失败": {
+    "page": "home",
+    "script": "doit(\"gs:nob\")"
+  },
   "首页_深色": {
     "page": "home",
     "script": "S.theme='dark'"
@@ -1431,13 +1435,13 @@
     "page": "set-fp",
     "script": "fpAct('fpn:l');Object.assign(S.fp.e,{n:'青禾陶艺工作室（示例）',x:'91360200MA000000X',bl:1})"
   },
-  "发票09_开具中": {
+  "发票09_待审核": {
     "page": "set-fp",
-    "script": "fpAct('fpz:run')"
+    "script": "fpAct('fpz:wait')"
   },
   "发票10_已开具": {
     "page": "set-fp",
-    "script": "S.fp.o='f0'"
+    "script": "S.fp.o=S.fp.L[0].id"
   },
   "发票11_未通过": {
     "page": "set-fp",
@@ -1445,7 +1449,7 @@
   },
   "发票12_申请重开": {
     "page": "set-fp",
-    "script": "fpAct('fpr:f0')"
+    "script": "fpAct('fpr:'+S.fp.L[0].id)"
   },
   "发票13_暂无记录": {
     "page": "set-fp",
@@ -1459,25 +1463,45 @@
     "page": "set-pay",
     "script": "payo({a:100,w:'支付宝'});payk()"
   },
-  "发票16_每月自动开票": {
+  "发票16_需修改": {
     "page": "set-fp",
-    "script": "fpAct('fpz:auto')"
+    "script": "fpAct('fpz:fix')"
   },
-  "发票17_自动开票未通过": {
+  "发票17_需修改的提醒": {
+    "page": "home",
+    "script": "fpAct('fpz:fix');S.set='';to('msgs')"
+  },
+  "发票18_已红冲": {
     "page": "set-fp",
-    "script": "fpAct('fpz:aubad')"
+    "script": "fpAct('fpz:red')"
   },
-  "发票18_自动开票未通过的提醒": {
-    "page": "home",
-    "script": "fpAct('fpz:aubad');S.set='';to('msgs')"
+  "发票19_未满最低金额": {
+    "page": "set-fp",
+    "script": "fpAct('fpz:low')"
   },
-  "发票19_付款成功_已设自动开票": {
-    "page": "home",
-    "script": "fpAct('fpz:auto');S.set='';to('set-pay');payo({a:100,w:'支付宝'});payk()"
+  "发票20_申请单_未满最低金额": {
+    "page": "set-fp",
+    "script": "fpAct('fpo:'+OL[2].no)"
+  },
+  "发票21_申请单_专用发票": {
+    "page": "set-fp",
+    "script": "Object.assign(S.fp.T[0],{ad:'江西省景德镇市示例路 8 号',tl:'0798-1234567',bk:'示例银行景德镇支行',ac:'6222000000000000'});fpAct('fpo');fpAct('fpty:1')"
+  },
+  "发票22_补充开票信息": {
+    "page": "set-fp",
+    "script": "fpAct('fpo');fpAct('fpty:1')"
+  },
+  "发票23_仅支持普通发票": {
+    "page": "set-fp",
+    "script": "fpAct('fpz:base')"
+  },
+  "发票24_申请单_仅支持普通发票": {
+    "page": "set-fp",
+    "script": "fpAct('fpz:base');fpAct('fpo')"
   },
   "发票_深色1_发票页": {
     "page": "set-fp",
-    "script": "S.theme='dark';S.fp.o='f0'"
+    "script": "S.theme='dark';S.fp.o=S.fp.L[0].id"
   },
   "发票_深色2_申请单": {
     "page": "set-fp",

@@ -2,6 +2,7 @@ import { Avatar } from '../ui/Avatar'
 import { MenuRow, Segmented, type SegmentedOption } from '../ui/controls'
 import { Icon } from '../ui/Icon'
 import { PopoverCard } from '../ui/Popover'
+import { formatBalance } from './balance'
 import type { SidebarAccount, ThemeChoice } from './types'
 
 export type AccountMenuTarget = 'recharge' | 'subscription' | 'usage' | 'orders' | 'invite' | 'settings' | 'help' | 'updates'
@@ -36,7 +37,7 @@ export function AccountMenu(props: AccountMenuProps) {
         <Icon name="chevrons-up-down" size={16} />
       </button>
       <PopoverCard>
-        {props.showBalance && <MenuRow icon="wallet" label="余额充值" hint={`¥${account.balance}`} onSelect={() => onOpen('recharge')} />}
+        {props.showBalance && <MenuRow icon="wallet" label="余额充值" hint={formatBalance(account.balance)} onSelect={() => onOpen('recharge')} />}
         <MenuRow icon="calendar-check" label="订阅套餐" hint={props.subscriptionLabel ?? ''} onSelect={() => onOpen('subscription')} />
         <MenuRow icon="chart-column" label="用量明细" hint="" onSelect={() => onOpen('usage')} />
         <MenuRow icon="receipt" label="订单发票" hint="" onSelect={() => onOpen('orders')} />

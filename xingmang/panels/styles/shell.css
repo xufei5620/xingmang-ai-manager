@@ -63,6 +63,7 @@
 .xm-wallet small { display: block; font-size: 12px; font-weight: 400; line-height: 1.2; }
 .xm-wallet.low b { color: var(--danger); }
 .xm-wallet .xm-button { padding: 0 11px; }
+.xm-wallet .reload { margin-right: -4px; }
 
 .xm-account-row { margin-top: 8px; gap: 2px; display: flex; align-items: center; flex: none; }
 .messages { height: 38px; }

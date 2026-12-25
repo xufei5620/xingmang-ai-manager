@@ -24,6 +24,7 @@ export const sidebarApps: ReadonlyArray<SidebarApp> = [
 
 export const sidebarAccount: SidebarAccount = { name: 'Alex', balance: '128.50', unreadCount: 2 }
 export const lowBalanceAccount: SidebarAccount = { ...sidebarAccount, balance: '0.86', balanceLow: true }
+export const unreadBalanceAccount: SidebarAccount = { ...sidebarAccount, balance: null }
 
 export const offlineNotice: SidebarNotice = { tone: 'offline', icon: 'wifi-off', title: '网络已断开', detail: '正在重新连接', actionLabel: '检测' }
 export const maintenanceNotice: SidebarNotice = { tone: 'maintenance', icon: 'server', title: '服务维护中', detail: '预计 20:30 恢复', actionLabel: '查看' }

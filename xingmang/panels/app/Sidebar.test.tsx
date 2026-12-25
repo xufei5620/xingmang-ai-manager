@@ -1,6 +1,6 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
-import { lowBalanceAccount, offlineNotice, sidebarAccount, sidebarApps, sidebarEntries } from '../fixtures/shell'
+import { lowBalanceAccount, offlineNotice, sidebarAccount, sidebarApps, sidebarEntries, unreadBalanceAccount } from '../fixtures/shell'
 import { Sidebar } from './Sidebar'
 import type { SidebarProps } from './types'
 
@@ -19,6 +19,7 @@ function render(change: Partial<SidebarProps> = {}): string {
       onBrand={doNothing}
       onSearch={doNothing}
       onRecharge={doNothing}
+      onReloadBalance={doNothing}
       onOpenAccount={doNothing}
       onOpenMessages={doNothing}
       {...change}
@@ -48,6 +49,17 @@ describe('sidebar', () => {
     expect(render({ collapsed: true })).not.toContain('去充值')
     expect(render({ collapsed: true, account: lowBalanceAccount })).toContain('余额 ¥0.86，去充值')
     expect(render({ account: lowBalanceAccount })).toContain('余额不足')
+  })
+
+  it('shows a dash with a way to read again when the balance could not be read, never a zero or a low-balance warning', () => {
+    const account = { ...unreadBalanceAccount, balanceLow: true }
+    const html = render({ account })
+    expect(html).toContain('<b class="xm-spacer">—</b>')
+    expect(html).toContain('aria-label="余额读取失败，重新读取"')
+    expect(html).not.toContain('¥')
+    expect(html).not.toContain('余额不足')
+    expect(render({ account, collapsed: true })).not.toContain('去充值')
+    expect(render()).not.toContain('重新读取')
   })
 
   it('announces unread messages and caps the badge', () => {
