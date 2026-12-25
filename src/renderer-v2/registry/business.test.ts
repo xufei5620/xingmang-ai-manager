@@ -31,6 +31,7 @@ import {
   updateInstallNote,
   updateInstallActionLabel,
   updateNewVersion,
+  shellUpdateIndicator,
   updateSidebarEntry,
   updateStatusLabel,
   withdrawnVersionAdvice,
@@ -514,5 +515,40 @@ describe('renderer-v2 sidebar update entry', () => {
     expect(updateSidebarEntry({ ...base, phase: 'available', availableVersion: '0.2.21', rollback: true, currentVersionWithdrawn: true })).toBeNull();
     expect(updateSidebarEntry({ ...base, phase: 'available', availableVersion: '0.2.22' })).toBeNull();
     expect(updateSidebarEntry(null)).toBeNull();
+  });
+
+  it('hides stale below-required offers from sidebar, statusbar, card status, and bubble titles', () => {
+    const staleDownloaded = { ...base, phase: 'downloaded' as const, availableVersion: '1.0.2', requiredVersion: '1.0.3' };
+    const staleChecking = { ...staleDownloaded, checkingMinimumVersion: true };
+    const staleAvailable = { ...base, phase: 'available' as const, availableVersion: '1.0.2', requiredVersion: '1.0.3', installNeedsAdminPassword: false };
+    expect(updateSidebarEntry(staleDownloaded)).toBeNull();
+    expect(shellUpdateIndicator(staleDownloaded)).toBeUndefined();
+    expect(shellUpdateIndicator(staleAvailable)).toBeUndefined();
+    expect(updateCardTitle(staleChecking)).toBe('正在检查更新');
+    expect(updateStatusLabel({ ...staleChecking, installNeedsAdminPassword: false })).toBe('正在检查更新');
+    expect(updateCardTitle(staleDownloaded)).toBe('需要更新版本');
+    expect(updateStatusLabel({ ...staleDownloaded, installNeedsAdminPassword: false })).toBe('需要更新版本');
+    expect(updateBubbleTitle(staleDownloaded)).toBe('需要更新版本');
+    expect(withdrawnVersionAdvice({ ...staleDownloaded, currentVersionWithdrawn: true })).toContain('修复版本就绪后');
+
+    // Downloading below required keeps downloading status/bubble titles while suppressing sidebar/statusbar entries.
+    const staleDownloading = { ...base, phase: 'downloading' as const, availableVersion: '1.0.2', requiredVersion: '1.0.3', progress: { percent: 40, bytesPerSecond: 1024, transferred: 40, total: 100 } };
+    expect(updateCardTitle(staleDownloading)).toBe('正在下载更新…');
+    expect(updateStatusLabel({ ...staleDownloading, installNeedsAdminPassword: false })).toBe('正在下载更新…');
+    expect(updateBubbleTitle(staleDownloading)).toBe('正在下载更新');
+    expect(shellUpdateIndicator(staleDownloading)).toBeUndefined();
+    expect(updateSidebarEntry(staleDownloading)).toBeNull();
+
+    // Control 1: compliant downloaded build restores ready state.
+    const compliant = { ...base, phase: 'downloaded' as const, availableVersion: '1.0.3', requiredVersion: '1.0.3' };
+    expect(updateSidebarEntry(compliant)?.install).toBe(true);
+    expect(shellUpdateIndicator(compliant)).toBe('ready');
+    expect(updateStatusLabel({ ...compliant, installNeedsAdminPassword: false })).toBe('已下载，重启后生效');
+
+    // Control 2: lowered/withdrawn requiredVersion restores ready state.
+    const lowered = { ...staleDownloaded, requiredVersion: null };
+    expect(updateSidebarEntry(lowered)?.install).toBe(true);
+    expect(shellUpdateIndicator(lowered)).toBe('ready');
+    expect(updateStatusLabel({ ...lowered, installNeedsAdminPassword: false })).toBe('已下载，重启后生效');
   });
 });

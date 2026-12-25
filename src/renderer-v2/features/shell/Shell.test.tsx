@@ -3,6 +3,8 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import { Shell, commandShortcutHint, describeBackgroundCapsule, highlightCommandParts, parseCommandPrefix, prepareCommandPaletteResults } from './Shell'
 import { searchCommands } from './command-search'
+import { shellUpdateIndicator, updateSidebarEntry } from '../../registry/business'
+import type { UpdateSnapshot } from '../../../../electron/ipc-contract'
 
 function render(updatableCount?: number): string {
   return renderToStaticMarkup(createElement(Shell, {
@@ -418,5 +420,49 @@ describe('Raycast command palette helpers and Arc background task capsule', () =
       count: 2,
       page: 'chat',
     })
+  })
+
+  it('keeps stale below-required downloads out of Shell status bar and sidebar', () => {
+    const staleDownloaded: UpdateSnapshot = {
+      phase: 'downloaded',
+      currentVersion: '1.0.0',
+      availableVersion: '1.0.2',
+      requiredVersion: '1.0.3',
+      releaseName: null,
+      releaseNotesText: null,
+      checkedAt: null,
+      progress: null,
+      error: null,
+      development: false,
+      rollback: false,
+    }
+    const staleHtml = renderToStaticMarkup(createElement(Shell, {
+      activePage: 'home',
+      platform: 'win',
+      version: '1.0.0',
+      account: { signedIn: true, displayName: '星芒用户' },
+      adapter: {},
+      update: shellUpdateIndicator(staleDownloaded),
+      updateEntry: updateSidebarEntry(staleDownloaded),
+      children: null,
+    }))
+    expect(staleHtml).not.toContain('新版本已下载，点击安装')
+    expect(staleHtml).not.toContain('有新版本')
+    expect(staleHtml).not.toContain('data-testid="nav-update"')
+    expect(staleHtml).toContain('v1.0.0')
+
+    const lowered = { ...staleDownloaded, requiredVersion: null }
+    const readyHtml = renderToStaticMarkup(createElement(Shell, {
+      activePage: 'home',
+      platform: 'win',
+      version: '1.0.0',
+      account: { signedIn: true, displayName: '星芒用户' },
+      adapter: {},
+      update: shellUpdateIndicator(lowered),
+      updateEntry: updateSidebarEntry(lowered),
+      children: null,
+    }))
+    expect(readyHtml).toContain('新版本已下载，点击安装')
+    expect(readyHtml).toContain('data-testid="nav-update"')
   })
 })
