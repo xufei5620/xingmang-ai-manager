@@ -218,21 +218,34 @@ export function resolveRelocatedPath(
   const parsed = path.parse(resolved)
   const segments = resolved.slice(parsed.root.length).split(path.sep).filter(Boolean)
   let lexical = parsed.root
+  let canonicalLexical = parsed.root
+  let followedLink = false
   let current = parsed.root
   for (const [index, segment] of segments.entries()) {
     lexical = path.join(lexical, segment)
+    canonicalLexical = path.join(canonicalLexical, segment)
     current = path.join(current, segment)
     const state = inspectComponent(current)
     if (state.kind === 'missing') return path.join(current, ...segments.slice(index + 1))
-    if (state.kind === 'plain') continue
+    if (state.kind === 'plain') {
+      if (process.platform === 'win32' && !followedLink) {
+        try {
+          canonicalLexical = windowsDrivePath(fs.realpathSync.native(current)) ?? canonicalLexical
+        } catch {
+          return resolved
+        }
+      }
+      continue
+    }
     if (state.kind === 'unreadable' || !state.target) return resolved
     const target = state.target
     // A relocation moves a folder. A link to a file is never one, whatever the
     // policy says, so the single-link-regular-file checks still see it as a link.
     const followed = isDirectoryWithoutLink(target)
-      && policy.homeDirectories.some((home) => isWithinHomeLineage(lexical, home))
+      && policy.homeDirectories.some((home) => isWithinHomeLineage(lexical, home) || isWithinHomeLineage(canonicalLexical, home))
       && policy.acceptsTarget(target)
     if (!followed) return resolved
+    followedLink = true
     current = process.platform === 'win32' ? windowsDrivePath(target) ?? target : target
   }
   return current

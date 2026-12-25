@@ -10,6 +10,8 @@ import { createAccountUsageTracker } from '../account-usage-tracker'
 import { createActiveIdentityReader } from '../active-identity'
 import { createRecoveryInbox, type RecoveryInbox } from '../recovery-inbox'
 import { probeRecoveryOwnership } from '../recovery-account'
+import { ownershipProbeRoot } from '../recovery-files'
+import { resolveRelocatedPath } from '../relocated-folders'
 import { isChatKeyName } from '../new-api-client'
 import { createAiAssetChangeNotifier } from '../ai-asset-change-notifier'
 import { AiAssetMetadataStore } from '../ai-asset-metadata-store'
@@ -249,9 +251,21 @@ export function createRealmBusinesses(options: RealmBusinessesOptions) {
     })
     const aiOutputRoot = aiOutputPlacement.root
     const canvasProjects = new CanvasProjectStore(roots.canvasProjectsDirectory)
+    let recoveryDataDirectory = managerDataDirectory
+    try {
+      recoveryDataDirectory = ownershipProbeRoot(managerDataDirectory)
+    } catch {
+      // Keep the raw path so strict recovery checks reject any invalid link.
+    }
+    const recoveryRoots = resolveRealmDataRoots(recoveryDataDirectory, definition.realmId)
+    const sharedAiOutputRoot = roots.sharedAssetOutputDirectory(aiOutputRoot)
+    const resolvedSharedAiOutputRoot = resolveRelocatedPath(sharedAiOutputRoot)
+    const excludedRoots = resolvedSharedAiOutputRoot !== sharedAiOutputRoot
+      ? [sharedAiOutputRoot, resolvedSharedAiOutputRoot]
+      : [sharedAiOutputRoot]
     const recovery: RecoveryInbox = createRecoveryInbox({
       userData: managerDataDirectory, identities, assertReady: accounts.assertReady,
-      media: { excludedRoots: [roots.sharedAssetOutputDirectory(aiOutputRoot)] },
+      media: { excludedRoots },
       async resolveLegacyVideo(userId, source, projectId, assetId) {
         // forProject() normally creates the output folder. Looking up an
         // existing delivery must not even create an empty project directory.
@@ -691,7 +705,7 @@ export function createRealmBusinesses(options: RealmBusinessesOptions) {
     const videoService = createAiVideoService({
       recovery: {
         inbox: recovery, source: 'canvas-video', generationEnabled: siteId === 'solov',
-        afterTakeoverDirectory: roots.canvasVideoTasksDirectory + '-after-takeover',
+        afterTakeoverDirectory: recoveryRoots.canvasVideoTasksDirectory + '-after-takeover',
       },
       readRecoveryKey,
       onRequestStarted: onAiRequestStarted,
@@ -720,7 +734,7 @@ export function createRealmBusinesses(options: RealmBusinessesOptions) {
     const chatVideoService = createAiVideoService({
       recovery: {
         inbox: recovery, source: 'chat-video', generationEnabled: siteId === 'solov',
-        afterTakeoverDirectory: roots.chatVideoTasksDirectory + '-after-takeover',
+        afterTakeoverDirectory: recoveryRoots.chatVideoTasksDirectory + '-after-takeover',
       },
       readRecoveryKey,
       onRequestStarted: onAiRequestStarted,
