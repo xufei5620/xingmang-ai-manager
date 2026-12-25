@@ -634,3 +634,4 @@ p{text-wrap:pretty}
 .hbz>.r{transform:scale(1.2);transform-origin:50% 100%}
 .fptj{font-style:normal;font-size:12px;font-weight:500;line-height:18px;color:var(--blue);background:var(--sel);border-radius:6px;padding:0 5px}.fpre.err{color:var(--err)}.fplo{display:block;color:var(--ink2);margin-top:2px}.st.off{color:var(--ink3)}.st.pass{color:var(--blue)}.utb.c4.nv{--uc:104px minmax(0,1fr) 92px 96px 16px}
 .soa .nw{line-height:1.25;text-align:left}.soa small{display:block;font-size:12px;font-weight:400;color:var(--ink3)}
+#stage:has([data-k=login]) .toast{left:720px}
