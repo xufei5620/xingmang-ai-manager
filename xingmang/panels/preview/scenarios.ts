@@ -1,4 +1,4 @@
-import { lowBalanceAccount, maintenanceNotice, offlineNotice, unreadBalanceAccount } from '../fixtures/shell'
+import { loadingBalanceAccount, lowBalanceAccount, maintenanceNotice, offlineNotice, unreadBalanceAccount } from '../fixtures/shell'
 import type { SidebarAccount, SidebarNotice } from '../app/types'
 import type { ComposerAttachment, HeroScene, VoiceInputState } from '../pages/home/types'
 import type { ToastMessage } from '../ui/Toast'
@@ -61,6 +61,7 @@ export const scenarios: Readonly<Record<string, PreviewScenario>> = {
   状况4_登录过期: { scene: monday, dialog: 'relogin' },
   状况5_页面加载失败: { pageFailed: true },
   状况6_余额读取失败: { scene: monday, account: unreadBalanceAccount },
+  状况7_余额读取中: { scene: monday, account: loadingBalanceAccount },
   菜单_模型: { scene: monday, open: '模型' },
   菜单_思考强度: { scene: monday, open: '思考强度' },
   菜单_权限: { scene: monday, open: '权限' },

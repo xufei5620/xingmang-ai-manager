@@ -51,6 +51,10 @@
     "page": "home",
     "script": "doit(\"gs:nob\")"
   },
+  "状况7_余额读取中": {
+    "page": "home",
+    "script": "doit(\"gs:balr\");S.gs=\"balr\""
+  },
   "首页_深色": {
     "page": "home",
     "script": "S.theme='dark'"
@@ -215,6 +219,10 @@
     "page": "login",
     "script": "doit('sid:new:late');S.nu.n='小满'"
   },
+  "登录2_注册_注册后未登录": {
+    "page": "login",
+    "script": "doit('sid:in:made')"
+  },
   "登录3_找回密码": {
     "page": "login",
     "script": "doit('sid:fp')"
@@ -241,11 +249,15 @@
   },
   "登录5_历史账号": {
     "page": "login",
-    "script": "doit('sid:old')"
+    "script": "doit('sid:api')"
   },
   "登录6_退出后": {
     "page": "home",
     "script": "doit('outy')"
+  },
+  "登录6_已保存的密码不正确": {
+    "page": "login",
+    "script": "doit('sid:in:sv:bad')"
   },
   "登录_深色": {
     "page": "login",
@@ -306,6 +318,10 @@
   "账号4_忘记原密码": {
     "page": "home",
     "script": "to('set-me');doit('pwo');doit('pwk:lnk')"
+  },
+  "账号4_历史账号修改密码": {
+    "page": "home",
+    "script": "S.api=1;to('set-me');doit('pwo')"
   },
   "账号5_切换账号": {
     "page": "home",
@@ -1598,6 +1614,14 @@
   "第一次打开22_默认AI未开通": {
     "page": "home",
     "script": "S.dsn=1;S.dk=0;f1go(36);clearTimeout(itm);f1set('ok')"
+  },
+  "第一次打开23_发送失败": {
+    "page": "home",
+    "script": "f1go(80);clearTimeout(itm);S.txt=IDEA[0][2];at('home').m=F1S.week[0];doit('start');f1set('fsvc')"
+  },
+  "第一次打开24_发送时网络中断": {
+    "page": "home",
+    "script": "f1go(80);clearTimeout(itm);S.txt=IDEA[0][2];at('home').m=F1S.week[0];doit('start');f1set('fnet')"
   },
   "旧版升级1_提示安装配置的新位置": {
     "page": "home",

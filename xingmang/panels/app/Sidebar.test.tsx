@@ -1,6 +1,6 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
-import { lowBalanceAccount, offlineNotice, sidebarAccount, sidebarApps, sidebarEntries, unreadBalanceAccount } from '../fixtures/shell'
+import { loadingBalanceAccount, lowBalanceAccount, offlineNotice, sidebarAccount, sidebarApps, sidebarEntries, unreadBalanceAccount } from '../fixtures/shell'
 import { Sidebar } from './Sidebar'
 import type { SidebarProps } from './types'
 
@@ -60,6 +60,14 @@ describe('sidebar', () => {
     expect(html).not.toContain('余额不足')
     expect(render({ account, collapsed: true })).not.toContain('去充值')
     expect(render()).not.toContain('重新读取')
+  })
+
+  it('tells a balance that is still being read from one that could not be read, and keeps a known balance while it refreshes', () => {
+    const html = render({ account: loadingBalanceAccount })
+    expect(html).toContain('<b class="xm-spacer">—</b>')
+    expect(html).toContain('role="status" title="正在读取余额"')
+    expect(html).not.toContain('读取失败')
+    expect(render({ account: { ...sidebarAccount, balanceLoading: true } })).toBe(render())
   })
 
   it('announces unread messages and caps the badge', () => {
