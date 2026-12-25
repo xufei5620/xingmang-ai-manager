@@ -243,6 +243,7 @@ export function createFakeNativeChatAdapter(
     readonly projectFolder: string
     readonly childPid: number
     activeTurnId: string | null
+    activeRequestId: string | null
     aborted: boolean
   }>()
   const pendingApprovals = new Map<string, {
@@ -350,6 +351,7 @@ export function createFakeNativeChatAdapter(
       projectFolder: input.projectFolder,
       childPid,
       activeTurnId: null,
+      activeRequestId: null,
       aborted: false,
     })
 
@@ -517,6 +519,12 @@ export function createFakeNativeChatAdapter(
     if (config.onSendMessage) {
       const hookResult = await config.onSendMessage(input, { emit: emitEvent })
       if (hookResult && 'accepted' in hookResult) {
+        const hookedSession = sessions.get(input.nativeSessionId)
+        if (hookedSession && hookResult.accepted) {
+          hookedSession.activeTurnId = hookResult.turnId
+          hookedSession.activeRequestId = hookResult.requestId
+          hookedSession.aborted = false
+        }
         return hookResult
       }
       if (hookResult && !('accepted' in hookResult)) {
@@ -532,6 +540,7 @@ export function createFakeNativeChatAdapter(
     const session = sessions.get(input.nativeSessionId)
     if (session) {
       session.activeTurnId = turnId
+      session.activeRequestId = input.requestId
       session.aborted = false
     }
 
@@ -566,12 +575,14 @@ export function createFakeNativeChatAdapter(
       }
     }
     const session = sessions.get(input.nativeSessionId)
-    const stoppedTurnId = input.turnId ?? session?.activeTurnId ?? null
-    if (session) {
+    const matchesFakeActiveTurn =
+      (!input.turnId || session?.activeTurnId === input.turnId)
+      && (!input.requestId || !session?.activeRequestId || session.activeRequestId === input.requestId)
+    const stoppedTurnId = input.turnId ?? (matchesFakeActiveTurn ? (session?.activeTurnId ?? null) : null)
+    if (session && matchesFakeActiveTurn) {
       session.aborted = true
-      if (!input.turnId || session.activeTurnId === input.turnId) {
-        session.activeTurnId = null
-      }
+      session.activeTurnId = null
+      session.activeRequestId = null
     }
     abortedTurns.push({
       nativeSessionId: input.nativeSessionId,

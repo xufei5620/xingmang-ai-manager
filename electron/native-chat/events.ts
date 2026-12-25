@@ -7,6 +7,7 @@ import {
   mapErrorToNativeChatError,
   type NativeChatAdapterEvent,
   type NativeChatApprovalDecision,
+  type NativeChatGuardEvent,
 } from './types'
 
 const MAX_CONTENT_DEPTH = 10
@@ -120,7 +121,7 @@ export function flushStreamBuffers(
   turnId: string,
   requestId: string | undefined,
   secrets: readonly string[],
-  emit: (event: NativeChatAdapterEvent) => void,
+  emit: (event: NativeChatGuardEvent) => void,
 ): void {
   for (const channel of STREAM_CHANNELS) {
     const buffered = buffers[channel]
@@ -184,7 +185,7 @@ export function buildWhitelistedAdapterEvent(
   raw: NativeChatAdapterEvent,
   buffers: NativeChatStreamBuffers,
   ctx: ContentRedactionContext,
-): NativeChatAdapterEvent | null {
+): NativeChatGuardEvent | null {
   const secrets = ctx.getSensitiveValues()
   const redactText = (text: string) => redactChatContentText(text, secrets)
   const base = {
@@ -282,13 +283,23 @@ export function buildWhitelistedAdapterEvent(
       }
     }
     case 'disconnected': {
-      ctx.logFailure('native-chat.disconnected', raw.error ?? raw.reason, { nativeSessionId: raw.nativeSessionId })
+      const redactedReason = typeof raw.reason === 'string' && raw.reason.trim()
+        ? formatDiagnosticFailure(raw.reason, ctx)
+        : undefined
+      const redactedError = raw.error !== undefined
+        ? formatDiagnosticFailure(raw.error, ctx)
+        : undefined
+      ctx.logFailure('native-chat.disconnected', raw.error ?? raw.reason ?? 'disconnected', {
+        nativeSessionId: raw.nativeSessionId,
+        ...(raw.turnId !== undefined ? { turnId: raw.turnId } : {}),
+        ...(redactedReason !== undefined ? { reason: redactedReason } : {}),
+        ...(redactedError !== undefined ? { error: redactedError } : {}),
+      })
       return {
         ...base,
         type: 'disconnected',
         ...(raw.turnId !== undefined ? { turnId: raw.turnId } : {}),
-        reason: redactText(raw.reason),
-        ...(raw.error !== undefined ? { error: mapErrorToNativeChatError(raw.error, { fallbackCode: 'NETWORK_ERROR', redact: redactText }) } : {}),
+        error: mapErrorToNativeChatError(raw.error ?? raw.reason, { fallbackCode: 'NETWORK_ERROR', redact: redactText }),
       }
     }
   }

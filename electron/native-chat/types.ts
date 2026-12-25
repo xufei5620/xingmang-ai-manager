@@ -322,6 +322,7 @@ export interface NativeChatStopTurnResult {
   readonly stopped?: boolean
   readonly forced?: boolean
   readonly timedOut?: boolean
+  readonly customerMessage?: string
 }
 
 export interface NativeChatRespondApprovalInput {
@@ -350,6 +351,7 @@ export interface NativeChatCloseResult {
   readonly closed: boolean
   readonly forced: boolean
   readonly timedOut: boolean
+  readonly customerMessage?: string
 }
 
 export interface NativeChatAccountSwitchOptions {
@@ -359,9 +361,11 @@ export interface NativeChatAccountSwitchOptions {
 export interface NativeChatAccountSwitchResult {
   readonly sessionRevision: number
   readonly closedSessionIds: readonly string[]
+  readonly unclosedSessionIds: readonly string[]
   readonly forcedSessionIds: readonly string[]
   readonly timedOut: boolean
   readonly forced: boolean
+  readonly customerMessage?: string
 }
 
 /**
@@ -473,17 +477,40 @@ export interface NativeChatTurnFailedEvent {
   readonly timestamp?: string
 }
 
+/** 对话后端入站断连事件；`reason` 仅用于主进程诊断日志，守卫层向渲染层转发前会剥离并保证附带规范化 `error`。 */
+export interface NativeChatAdapterDisconnectedEvent {
+  readonly type: 'disconnected'
+  readonly nativeSessionId: string
+  readonly turnId?: string
+  readonly requestId?: string
+  /** 仅输入使用，不会转发到守卫订阅端。 */
+  readonly reason?: string
+  readonly error?: NativeChatNormalizedError
+  readonly timestamp?: string
+}
+
+/** 守卫出站断连事件：不含原始 `reason`，必带集中规范化中文 `error`。 */
 export interface NativeChatDisconnectedEvent {
   readonly type: 'disconnected'
   readonly nativeSessionId: string
   readonly turnId?: string
   readonly requestId?: string
-  readonly reason: string
-  readonly error?: NativeChatNormalizedError
+  readonly error: NativeChatNormalizedError
   readonly timestamp?: string
 }
 
 export type NativeChatAdapterEvent =
+  | NativeChatTurnStartedEvent
+  | NativeChatTextDeltaEvent
+  | NativeChatActionStartedEvent
+  | NativeChatActionCompletedEvent
+  | NativeChatApprovalRequestedEvent
+  | NativeChatUsageEvent
+  | NativeChatTurnCompletedEvent
+  | NativeChatTurnFailedEvent
+  | NativeChatAdapterDisconnectedEvent
+
+export type NativeChatGuardEvent =
   | NativeChatTurnStartedEvent
   | NativeChatTextDeltaEvent
   | NativeChatActionStartedEvent
@@ -626,12 +653,12 @@ const UPSTREAM_CODE_TO_CHAT_ERROR: Readonly<Record<string, ChatErrorCode>> = {
 }
 
 /**
- * 面向客户展示的集中中文错误文案表；禁止泄露上游英文原文、路径或禁用词。
+ * 面向客户展示的集中中文错误文案表；禁止泄露上游英文原文、路径或内部技术词。
  */
 export const NATIVE_CHAT_CUSTOMER_MESSAGES: Readonly<Record<NativeChatErrorCode, string>> = {
   UNAUTHENTICATED: '当前账号未登录或登录已过期，请重新登录后再试。',
-  ACCOUNT_SWITCHED: '当前账号或会话状态已切换，当前对话已失效。',
-  INVALID_INPUT: '请求参数有误，请检查后重试。',
+  ACCOUNT_SWITCHED: '当前账号已切换，当前对话已失效，请重新打开。',
+  INVALID_INPUT: '操作未完成，请重试。',
   INSUFFICIENT_BALANCE: '当前账号可用余额或订阅额度不足，请先充值或调整扣费方式。',
   BACKEND_GUARD_BLOCKED: '当前操作未通过安全校验或策略拦截，无法继续执行。',
   TOOL_NOT_INSTALLED: '当前对话工具尚未安装或缺少运行文件，请先完成安装。',
@@ -646,49 +673,52 @@ export const NATIVE_CHAT_CUSTOMER_MESSAGES: Readonly<Record<NativeChatErrorCode,
   ATTACHMENT_LIMIT_EXCEEDED: '附带文件数量或体积超出工具限制。',
   ATTACHMENT_NOT_FOUND: '指定的附件不存在或已失效，请重新添加。',
   SKILL_UNSUPPORTED: '当前对话工具不支持以该方式附带技能。',
-  CONVERSATION_NOT_FOUND: '未找到对应的活跃对话，请重新打开后再试。',
-  TURN_ALREADY_RUNNING: '当前对话已有进行中的回答，请等待完成或先停止当前轮次。',
-  TURN_NOT_RUNNING: '当前没有正在运行中的回答轮次。',
-  TURN_MISMATCH: '操作目标轮次与当前活动轮次不一致，请刷新后重试。',
-  INTERACTIVE_REQUEST_EXPIRED: '该授权请求已过期或已处理，无需重复操作。',
+  CONVERSATION_NOT_FOUND: '对话已关闭，请重新打开。',
+  TURN_ALREADY_RUNNING: '正在回答上一条消息，请等待完成或先停止。',
+  TURN_NOT_RUNNING: '当前没有正在回答的内容。',
+  TURN_MISMATCH: '当前回答状态已变化，请重试。',
+  INTERACTIVE_REQUEST_EXPIRED: '这项操作已处理或已过期。',
   CONTEXT_FULL: '当前对话上下文长度已达模型上限，请精简内容或新建对话。',
   NETWORK_ERROR: '网络连接异常或请求超时，请检查网络后重试。',
-  PROVIDER_RESPONSE_FAILED: '上游工具处理或返回失败，请稍后重试。',
+  PROVIDER_RESPONSE_FAILED: '回答中断，请稍后重试。',
   NATIVE_OPEN_UNSUPPORTED: '当前平台或工具暂不支持直接打开原生桌面应用。',
   UNSUPPORTED: '当前工具暂不支持该操作。',
 }
 
 export const NATIVE_CHAT_GUARD_MESSAGES = {
+  operationFailedRetry: '操作未完成，请重试。',
   serviceClosed: '当前对话服务已关闭，无法继续操作。',
-  invalidSessionOptions: '会话参数格式有误。',
-  emptyProjectFolder: '项目目录不能为空。',
-  oldRevisionBlocked: '当前账号或会话版本已切换，无法打开旧版本对话。',
-  emptyRequestId: '发送消息必须提供非空的幂等请求编号。',
-  emptySessionId: '对话会话编号不能为空。',
-  invalidMessageText: '消息正文必须为文本字符串。',
-  emptyModelId: '所选模型编号不能为空。',
+  invalidSessionOptions: '操作未完成，请重试。',
+  emptyProjectFolder: '操作未完成，请重试。',
+  oldRevisionBlocked: '当前账号已切换，请重新打开对话后再试。',
+  emptyRequestId: '操作未完成，请重试。',
+  emptySessionId: '操作未完成，请重试。',
+  invalidMessageText: '操作未完成，请重试。',
+  emptyModelId: '当前未选择有效模型，请重新选择受支持的模型。',
   unsupportedModel: '当前工具不支持所选模型，请重新选择。',
   imagesUnsupportedByModel: '当前所选模型仅支持文字输入，无法附带图片。',
   unsupportedEffort: '当前模型不支持所选思考强度。',
   unsupportedPermissionMode: '当前工具不支持所选权限档位，请重新选择受支持的权限档位。',
   permissionModeRequired: NATIVE_CHAT_CUSTOMER_MESSAGES.PERMISSION_MODE_REQUIRED,
   unsupportedInteractionMode: '当前工具不支持所选交互方式。',
-  missingUpstreamSessionId: '上游工具未返回有效的会话编号。',
-  mismatchedUpstreamPermission: '上游工具返回的权限档位与当前要求不一致，已拒绝使用并关闭对话。',
-  staleRequestAcrossAccount: '当前账号已切换，原请求编号已失效。',
-  duplicateRequestAcrossSession: '该请求编号已用于其他对话，请更换新的请求编号。',
-  stoppedBeforeUpstream: '该轮次已在发送前被停止。',
-  stoppedDuringSend: '该轮次已在发送期间被停止，未再继续执行。',
+  missingUpstreamSessionId: '对话未能成功打开，请重试。',
+  mismatchedUpstreamPermission: '实际权限与所选不一致，已关闭这个对话，请重新选择权限。',
+  staleRequestAcrossAccount: '当前账号已切换，请重新发送消息。',
+  duplicateRequestAcrossSession: '操作未完成，请重试。',
+  stoppedBeforeUpstream: '已停止，这条消息没有继续执行。',
+  stoppedDuringSend: '已停止，这条消息没有继续执行。',
+  stoppingInProgress: '正在停止，请稍候。',
+  forceTerminateFailed: '未能停止，请退出星芒后重新打开。',
   turnAlreadyRunning: NATIVE_CHAT_CUSTOMER_MESSAGES.TURN_ALREADY_RUNNING,
   turnNotRunning: NATIVE_CHAT_CUSTOMER_MESSAGES.TURN_NOT_RUNNING,
-  conversationNotFound: '未找到对应的活跃对话。',
-  invalidStopInput: '停止参数格式有误。',
-  invalidApprovalInput: '授权响应参数格式有误。',
-  emptyApprovalIds: '会话编号与授权请求编号均不能为空。',
+  conversationNotFound: NATIVE_CHAT_CUSTOMER_MESSAGES.CONVERSATION_NOT_FOUND,
+  invalidStopInput: '操作未完成，请重试。',
+  invalidApprovalInput: '操作未完成，请重试。',
+  emptyApprovalIds: '操作未完成，请重试。',
   allowAlwaysUnsupported: '当前操作仅支持单次允许或拒绝，不支持始终允许。',
-  invalidApprovalDecision: '当前授权仅支持单次允许或拒绝。',
-  disallowedApprovalDecision: '当前工具未提供该授权选项，请重新选择允许或拒绝的可用项。',
-  approvalExpired: '该授权请求已过期或不属于当前活跃轮次，无需重复操作。',
+  invalidApprovalDecision: '操作未完成，请重试。',
+  disallowedApprovalDecision: '当前工具未提供该确认选项，请重新选择允许或拒绝。',
+  approvalExpired: NATIVE_CHAT_CUSTOMER_MESSAGES.INTERACTIVE_REQUEST_EXPIRED,
 } as const
 
 const DEFAULT_ACTION_HINT_BY_CODE: Readonly<Partial<Record<NativeChatErrorCode, UiActionHint>>> = {

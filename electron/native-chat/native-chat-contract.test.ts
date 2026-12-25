@@ -20,6 +20,7 @@ import type {
 } from '../../xingmang/core/common'
 import {
   DEFAULT_UNCONSTRAINED_READ_WARNING,
+  DEFAULT_UNCONSTRAINED_WRITE_WARNING,
   NATIVE_CHAT_APPROVAL_DECISIONS,
   NATIVE_CHAT_CUSTOMER_MESSAGES,
   NATIVE_CHAT_EVENT_TYPES,
@@ -43,6 +44,7 @@ import {
   type ChatPermissionSupport,
   type NativeChatAdapterEvent,
   type NativeChatApprovalDecision,
+  type NativeChatGuardEvent,
   type NativeChatPermissionBoundaryEntry,
   type UiActionHint,
   type UiDomainError,
@@ -1845,13 +1847,41 @@ describe('Nova 12-point redesign + 3 small items (TDD)', () => {
     }
     expect(adapterFakeForced.getCalls().forceTerminate).toHaveLength(0)
 
-    // 4c. forceTerminate 本身挂起时也能受 timeoutMs 有界约束，不永久挂死
+    // 4c. forceTerminate 本身挂起时受 timeoutMs 有界约束，且不得谎报 closed: true，写入错误日志，后续 close 也不短路谎报
+    const logSpy4c = vi.fn()
     const adapterHangForce = makeAdapter({ hangClose: true })
-    adapterHangForce.forceTerminate = async () => await new Promise(() => undefined)
-    const guard3 = createNativeChatGuard(adapterHangForce)
+    let shouldHangForce = true
+    adapterHangForce.forceTerminate = async () => {
+      if (shouldHangForce) {
+        return await new Promise(() => undefined)
+      }
+      adapterHangForce.setHangClose(false)
+    }
+    const guard3 = createNativeChatGuard(adapterHangForce, { log: logSpy4c })
     await guard3.openOrResumeSession({ projectFolder: '/tmp/proj', permissionMode: 'ask' })
     const closeRes3 = await guard3.close({ timeoutMs: 25 })
     expect(closeRes3.ok).toBe(true)
+    if (closeRes3.ok) {
+      expect(closeRes3.data.closed).toBe(false)
+      expect(closeRes3.data.forced).toBe(true)
+      expect(closeRes3.data.timedOut).toBe(true)
+      expect(closeRes3.data.customerMessage).toBe('未能停止，请退出星芒后重新打开。')
+    }
+    expect(logSpy4c.mock.calls.some((c) => c[0] === 'error')).toBe(true)
+
+    // 上次强关失败后，再次全量 close() 绝不短路谎报 { closed: true }
+    const closeRetryFailed = await guard3.close({ timeoutMs: 25 })
+    expect(closeRetryFailed.ok).toBe(true)
+    if (closeRetryFailed.ok) {
+      expect(closeRetryFailed.data.closed).toBe(false)
+      expect(closeRetryFailed.data.customerMessage).toBe('未能停止，请退出星芒后重新打开。')
+    }
+    shouldHangForce = false
+    const closeRetrySucceeded = await guard3.close({ timeoutMs: 25 })
+    expect(closeRetrySucceeded.ok).toBe(true)
+    if (closeRetrySucceeded.ok) {
+      expect(closeRetrySucceeded.data.closed).toBe(true)
+    }
   })
 
   it('Item 5: deduplicates requestId globally across accountSwitched, disconnect, and reopen without re-sending upstream', async () => {
@@ -2187,11 +2217,16 @@ describe('Nova 12-point redesign + 3 small items (TDD)', () => {
     expect(rawEnglishErr.customerMessage).not.toContain('ENOENT')
     expect(rawEnglishErr.customerMessage).not.toContain('/secret/path')
 
-    // 12b. 面向客户的集中文案中零禁用词（含 适配器 / requestId / （ask） / 原生会话标识）
+    // 12b. 面向客户的集中文案中零禁用词（含 适配器 / requestId / （ask） / 原生会话标识 及内部技术术语）
     const moduleSources = ['guard.ts', 'types.ts', 'options.ts', 'events.ts'].map((file) =>
       fs.readFileSync(path.join(__dirname, file), 'utf8'),
     )
-    const customerCopyText = JSON.stringify([NATIVE_CHAT_CUSTOMER_MESSAGES, NATIVE_CHAT_GUARD_MESSAGES])
+    const customerCopyText = JSON.stringify([
+      NATIVE_CHAT_CUSTOMER_MESSAGES,
+      NATIVE_CHAT_GUARD_MESSAGES,
+      DEFAULT_UNCONSTRAINED_READ_WARNING,
+      DEFAULT_UNCONSTRAINED_WRITE_WARNING,
+    ])
     for (const banned of ['适配器', '（ask）', '原生会话标识']) {
       for (const src of moduleSources) {
         expect(src).not.toContain(banned)
@@ -2199,6 +2234,7 @@ describe('Nova 12-point redesign + 3 small items (TDD)', () => {
       expect(customerCopyText).not.toContain(banned)
     }
     expect(customerCopyText).not.toContain('requestId')
+    expect(customerCopyText).not.toMatch(/轮次|上游|幂等|会话编号|授权请求编号|活跃对话/)
 
     // 12c. 同账号期内缓存 readOptions，切号后失效重新读取
     const cacheAdapter = makeAdapter()
@@ -2295,5 +2331,934 @@ describe('Nova 12-point redesign + 3 small items (TDD)', () => {
     // 12d. index.ts 不再导出测试辅助 fake-adapter
     const indexModule = await import('./index')
     expect('createFakeNativeChatAdapter' in indexModule).toBe(false)
+  })
+})
+
+describe('Nova review follow-up: 6 major + 2 minor items (regression)', () => {
+  it('Req 1: sendMessage catch stops upstream once after turn-started or uncertain failures, rejects sends while stopping, and skips stopTurn for unsent errors', async () => {
+    // 1a. turn-started 已到达后 sendMessage 报超时 -> 进 stopping、调 1 次 stopTurn、停完前新消息被拒、停完后恢复
+    let rejectSend: ((err: unknown) => void) | null = null
+    let releaseStop: ((res: { nativeSessionId: string; stoppedTurnId: string | null; abortedUpstream: boolean; stopped: boolean }) => void) | null = null
+    const adapter = makeAdapter({
+      onSendMessage: async (input, { emit }) => {
+        if (input.requestId === 'req-catch-timeout') {
+          emit({
+            type: 'turn-started',
+            nativeSessionId: input.nativeSessionId,
+            turnId: 'turn-timeout-1',
+            requestId: input.requestId,
+            permissionMode: input.permissionMode,
+          })
+          return await new Promise((_, reject) => {
+            rejectSend = reject
+          })
+        }
+        return undefined
+      },
+    })
+    const origStopTurn = adapter.stopTurn.bind(adapter)
+    let holdNextStop = true
+    adapter.stopTurn = async (input) => {
+      if (holdNextStop) {
+        holdNextStop = false
+        adapter.getCalls().stopTurn.push(input)
+        return await new Promise((resolve) => {
+          releaseStop = resolve
+        })
+      }
+      return await origStopTurn(input)
+    }
+
+    const guard = createNativeChatGuard(adapter)
+    const opened = await guard.openOrResumeSession({ projectFolder: '/tmp/proj', permissionMode: 'ask' })
+    expect(opened.ok).toBe(true)
+    if (!opened.ok) return
+    const sid = opened.data.nativeSessionId
+
+    const sendPromise = guard.sendMessage({ nativeSessionId: sid, requestId: 'req-catch-timeout', text: 'timeout after start' })
+    await vi.waitFor(() => expect(rejectSend).not.toBeNull())
+    rejectSend!(Object.assign(new Error('request timed out'), { code: 'ETIMEDOUT' }))
+
+    await vi.waitFor(() => expect(releaseStop).not.toBeNull())
+    // 停完前发新消息，必须返回 TURN_ALREADY_RUNNING + 「正在停止，请稍候。」且不锁死该 requestId
+    const busyWhileStopping = await guard.sendMessage({
+      nativeSessionId: sid,
+      requestId: 'req-during-catch-stop',
+      text: 'too early',
+    })
+    expect(busyWhileStopping.ok).toBe(true)
+    if (busyWhileStopping.ok) {
+      expect(busyWhileStopping.data.accepted).toBe(false)
+      if (!busyWhileStopping.data.accepted) {
+        expect(busyWhileStopping.data.code).toBe('TURN_ALREADY_RUNNING')
+        expect(busyWhileStopping.data.customerMessage).toBe('正在停止，请稍候。')
+      }
+    }
+
+    releaseStop!({
+      nativeSessionId: sid,
+      stoppedTurnId: 'turn-timeout-1',
+      abortedUpstream: true,
+      stopped: true,
+    })
+    const failedRes = await sendPromise
+    expect(failedRes.ok).toBe(false)
+    if (!failedRes.ok) expect(failedRes.error.code).toBe('NETWORK_ERROR')
+    expect(adapter.getCalls().stopTurn).toHaveLength(1)
+    expect(adapter.getCalls().stopTurn[0]?.turnId).toBe('turn-timeout-1')
+
+    // 停完后同一会话可直接恢复发送（含刚才在 stopping 期间被拒的 requestId）
+    const retryAfterCatchStop = await guard.sendMessage({
+      nativeSessionId: sid,
+      requestId: 'req-during-catch-stop',
+      text: 'now succeeds on same guard',
+    })
+    expect(retryAfterCatchStop.ok).toBe(true)
+    if (retryAfterCatchStop.ok) expect(retryAfterCatchStop.data.accepted).toBe(true)
+
+    const recoveredAdapter = makeAdapter()
+    const recoveredGuard = createNativeChatGuard(recoveredAdapter)
+    const opened2 = await recoveredGuard.openOrResumeSession({ projectFolder: '/tmp/proj', permissionMode: 'ask' })
+    expect(opened2.ok).toBe(true)
+    if (!opened2.ok) return
+    const sid2 = opened2.data.nativeSessionId
+
+    // 1b. turn-started 未到达但抛 ETIMEDOUT -> 必须也调一次 stopTurn
+    recoveredAdapter.setScriptForRequest('req-unsent-timeout', {
+      rejectWith: Object.assign(new Error('ETIMEDOUT'), { code: 'ETIMEDOUT' }),
+    })
+    const timeoutBeforeStart = await recoveredGuard.sendMessage({
+      nativeSessionId: sid2,
+      requestId: 'req-unsent-timeout',
+      text: 'timeout before turn-started',
+    })
+    expect(timeoutBeforeStart.ok).toBe(false)
+    if (!timeoutBeforeStart.ok) expect(timeoutBeforeStart.error.code).toBe('NETWORK_ERROR')
+    expect(recoveredAdapter.getCalls().stopTurn).toHaveLength(1)
+
+    // 1c. 对比明确未发出（TOOL_NOT_INSTALLED 且无 turn-started）-> 绝不调用 stopTurn，并直接回 idle
+    recoveredAdapter.setScriptForRequest('req-not-installed', {
+      rejectWith: new NativeChatAdapterError('TOOL_NOT_INSTALLED', 'cli missing'),
+    })
+    const unsentRes = await recoveredGuard.sendMessage({
+      nativeSessionId: sid2,
+      requestId: 'req-not-installed',
+      text: 'should not call stop',
+    })
+    expect(unsentRes.ok).toBe(false)
+    if (!unsentRes.ok) expect(unsentRes.error.code).toBe('TOOL_NOT_INSTALLED')
+    expect(recoveredAdapter.getCalls().stopTurn).toHaveLength(1)
+
+    const afterUnsent = await recoveredGuard.sendMessage({
+      nativeSessionId: sid2,
+      requestId: 'req-after-unsent',
+      text: 'succeeds immediately',
+    })
+    expect(afterUnsent.ok).toBe(true)
+  })
+
+  it('Req 2: keeps SessionTurnPhase in stopping until upstream stop settles, blocks sends without locking requestId, and retires on stop timeout', async () => {
+    let releaseStop: ((res: { nativeSessionId: string; stoppedTurnId: string | null; abortedUpstream: boolean; stopped: boolean }) => void) | null = null
+    let holdStop = true
+    const adapter = makeAdapter()
+    const origStop = adapter.stopTurn.bind(adapter)
+    adapter.stopTurn = async (input) => {
+      if (holdStop) {
+        holdStop = false
+        adapter.getCalls().stopTurn.push(input)
+        return await new Promise((resolve) => {
+          releaseStop = resolve
+        })
+      }
+      return await origStop(input)
+    }
+
+    const guard = createNativeChatGuard(adapter)
+    const opened = await guard.openOrResumeSession({ projectFolder: '/tmp/proj', permissionMode: 'ask' })
+    expect(opened.ok).toBe(true)
+    if (!opened.ok) return
+    const sid = opened.data.nativeSessionId
+
+    adapter.setScriptForRequest('req-run-long', {
+      turnId: 'turn-run-long',
+      requireApproval: { approvalId: 'apr-stop', toolName: 'bash', summary: 'hold turn' },
+    })
+    const events: NativeChatGuardEvent[] = []
+    guard.subscribe((e) => events.push(e))
+    const runningSend = guard.sendMessage({ nativeSessionId: sid, requestId: 'req-run-long', text: 'run' })
+    await vi.waitFor(() => expect(events.some((e) => e.type === 'approval-requested')).toBe(true))
+
+    const stop1 = guard.stopTurn({ nativeSessionId: sid, turnId: 'turn-run-long' })
+    const stop2 = guard.stopTurn({ nativeSessionId: sid, turnId: 'turn-run-long' })
+    await vi.waitFor(() => expect(releaseStop).not.toBeNull())
+    expect(adapter.getCalls().stopTurn).toHaveLength(1)
+
+    const sendWhileStopping = await guard.sendMessage({
+      nativeSessionId: sid,
+      requestId: 'req-retry-after-stop',
+      text: 'blocked while stopping',
+    })
+    expect(sendWhileStopping.ok).toBe(true)
+    if (sendWhileStopping.ok) {
+      expect(sendWhileStopping.data.accepted).toBe(false)
+      if (!sendWhileStopping.data.accepted) {
+        expect(sendWhileStopping.data.code).toBe('TURN_ALREADY_RUNNING')
+        expect(sendWhileStopping.data.customerMessage).toBe('正在停止，请稍候。')
+      }
+    }
+
+    releaseStop!({ nativeSessionId: sid, stoppedTurnId: 'turn-run-long', abortedUpstream: true, stopped: true })
+    const [s1, s2] = await Promise.all([stop1, stop2])
+    expect(s1.ok && s2.ok).toBe(true)
+    await runningSend
+
+    // stopTurn 成功后可恢复发送（含刚才在 stopping 期间被拒的 requestId）
+    const sendRecovered = await guard.sendMessage({
+      nativeSessionId: sid,
+      requestId: 'req-retry-after-stop',
+      text: 'now succeeds',
+    })
+    expect(sendRecovered.ok).toBe(true)
+    if (sendRecovered.ok) expect(sendRecovered.data.accepted).toBe(true)
+
+    // stopTurn 超时强关后旧会话关闭
+    adapter.setHangStopTurn(true)
+    const timeoutStop = await guard.stopTurn({ nativeSessionId: sid, timeoutMs: 25 })
+    expect(timeoutStop.ok).toBe(true)
+    if (timeoutStop.ok) {
+      expect(timeoutStop.data.stopped).toBe(true)
+      expect(timeoutStop.data.forced).toBe(true)
+      expect(timeoutStop.data.timedOut).toBe(true)
+    }
+    const postForceSend = await guard.sendMessage({
+      nativeSessionId: sid,
+      requestId: 'req-after-force-stop',
+      text: 'session should be closed',
+    })
+    expect(postForceSend.ok).toBe(false)
+    if (!postForceSend.ok) {
+      expect(postForceSend.error.code).toBe('CONVERSATION_NOT_FOUND')
+      expect(postForceSend.error.customerMessage).toBe('对话已关闭，请重新打开。')
+    }
+  })
+
+  it('Req 3: reports honest failure when forceTerminate errors or times out in close, stopTurn, onForceTerminate, and accountSwitched', async () => {
+    // 3a. onForceTerminate 抛错时同样判定强关失败并记录错误日志
+    const logOnForce = vi.fn()
+    const adapterOnForce = makeAdapter({ hangClose: true })
+    const guardOnForce = createNativeChatGuard(adapterOnForce, {
+      onForceTerminate: async () => {
+        throw new Error('external force kill failed')
+      },
+      log: logOnForce,
+    })
+    await guardOnForce.openOrResumeSession({ projectFolder: '/tmp/proj', permissionMode: 'ask' })
+    const closeOnForceErr = await guardOnForce.close({ timeoutMs: 25 })
+    expect(closeOnForceErr.ok).toBe(true)
+    if (closeOnForceErr.ok) {
+      expect(closeOnForceErr.data.closed).toBe(false)
+      expect(closeOnForceErr.data.forced).toBe(true)
+      expect(closeOnForceErr.data.timedOut).toBe(true)
+      expect(closeOnForceErr.data.customerMessage).toBe('未能停止，请退出星芒后重新打开。')
+    }
+    expect(logOnForce.mock.calls.some((c) => c[0] === 'error')).toBe(true)
+
+    // 3b. stopTurn 强关报错与超时均返回 stopped: false + customerMessage 并注销会话
+    const logStopErr = vi.fn()
+    const adapterStopForceErr = makeAdapter({
+      hangStopTurn: true,
+      forceTerminateError: new Error('kill failed'),
+    })
+    const guardStopErr = createNativeChatGuard(adapterStopForceErr, { log: logStopErr })
+    const openStopErr = await guardStopErr.openOrResumeSession({ projectFolder: '/tmp/proj', permissionMode: 'ask' })
+    expect(openStopErr.ok).toBe(true)
+    if (!openStopErr.ok) return
+    const stopForceErrRes = await guardStopErr.stopTurn({ nativeSessionId: openStopErr.data.nativeSessionId, timeoutMs: 25 })
+    expect(stopForceErrRes.ok).toBe(true)
+    if (stopForceErrRes.ok) {
+      expect(stopForceErrRes.data.stopped).toBe(false)
+      expect(stopForceErrRes.data.forced).toBe(true)
+      expect(stopForceErrRes.data.timedOut).toBe(true)
+      expect(stopForceErrRes.data.customerMessage).toBe('未能停止，请退出星芒后重新打开。')
+    }
+    expect(logStopErr.mock.calls.some((c) => c[0] === 'error')).toBe(true)
+    const sendAfterStopErr = await guardStopErr.sendMessage({
+      nativeSessionId: openStopErr.data.nativeSessionId,
+      requestId: 'req-after-stop-force-err',
+      text: 'should be closed',
+    })
+    expect(sendAfterStopErr.ok).toBe(false)
+    if (!sendAfterStopErr.ok) expect(sendAfterStopErr.error.code).toBe('CONVERSATION_NOT_FOUND')
+
+    const adapterStopForceHang = makeAdapter({
+      stopReturnsFalse: true,
+      hangForceTerminate: true,
+    })
+    const guardStopHang = createNativeChatGuard(adapterStopForceHang)
+    const openStopHang = await guardStopHang.openOrResumeSession({ projectFolder: '/tmp/proj', permissionMode: 'ask' })
+    expect(openStopHang.ok).toBe(true)
+    if (!openStopHang.ok) return
+    const stopForceHangRes = await guardStopHang.stopTurn({ nativeSessionId: openStopHang.data.nativeSessionId, timeoutMs: 25 })
+    expect(stopForceHangRes.ok).toBe(true)
+    if (stopForceHangRes.ok) {
+      expect(stopForceHangRes.data.stopped).toBe(false)
+      expect(stopForceHangRes.data.forced).toBe(true)
+      expect(stopForceHangRes.data.timedOut).toBe(true)
+      expect(stopForceHangRes.data.customerMessage).toBe('未能停止，请退出星芒后重新打开。')
+    }
+
+    // 3c. accountSwitched 强关失败把未关掉的会话列进 unclosedSessionIds 且不放进 closedSessionIds
+    const adapterSwitchFail = makeAdapter()
+    const origClose = adapterSwitchFail.close.bind(adapterSwitchFail)
+    adapterSwitchFail.close = async (opts) => {
+      if (opts?.nativeSessionId === 'sess-fail-close') {
+        return { closed: false, forced: false, timedOut: false }
+      }
+      return await origClose(opts)
+    }
+    adapterSwitchFail.setForceTerminateError(new Error('force kill EPERM'))
+    const guardSwitch = createNativeChatGuard(adapterSwitchFail)
+    const s1 = await guardSwitch.openOrResumeSession({ projectFolder: '/tmp/proj', nativeSessionId: 'sess-ok-close', permissionMode: 'ask' })
+    const s2 = await guardSwitch.openOrResumeSession({ projectFolder: '/tmp/proj', nativeSessionId: 'sess-fail-close', permissionMode: 'ask' })
+    expect(s1.ok && s2.ok).toBe(true)
+
+    const switchRes = await guardSwitch.accountSwitched({ timeoutMs: 25 })
+    expect(switchRes.closedSessionIds).toEqual(['sess-ok-close'])
+    expect(switchRes.unclosedSessionIds).toEqual(['sess-fail-close'])
+    expect(switchRes.forcedSessionIds).toEqual(['sess-fail-close'])
+    expect(switchRes.forced).toBe(true)
+    expect(switchRes.customerMessage).toBe('未能停止，请退出星芒后重新打开。')
+  })
+
+  it('Req 4: deduplicates concurrent openOrResumeSession for the same session and rejects projectFolder mismatches with INVALID_INPUT', async () => {
+    const logSpy = vi.fn()
+    let releaseOpen: (() => void) | null = null
+    let holdOpen = true
+    const adapter = makeAdapter()
+    const origOpen = adapter.openOrResumeSession.bind(adapter)
+    adapter.openOrResumeSession = async (input) => {
+      if (holdOpen) {
+        holdOpen = false
+        await new Promise<void>((resolve) => {
+          releaseOpen = resolve
+        })
+      }
+      return await origOpen(input)
+    }
+
+    const guard = createNativeChatGuard(adapter, { log: logSpy })
+    const openP1 = guard.openOrResumeSession({
+      projectFolder: '/tmp/folder-a',
+      nativeSessionId: 'concurrent-sess-1',
+      permissionMode: 'ask',
+    })
+    await vi.waitFor(() => expect(releaseOpen).not.toBeNull())
+
+    // 并发同会话同文件夹 -> 只调用 1 次适配器 openOrResumeSession
+    const openP2 = guard.openOrResumeSession({
+      projectFolder: '/tmp/folder-a',
+      nativeSessionId: 'concurrent-sess-1',
+      permissionMode: 'ask',
+    })
+    // 并发同会话不同文件夹 -> 写日志并直接返回 INVALID_INPUT + 「操作未完成，请重试。」
+    const openConcurrentMismatch = await guard.openOrResumeSession({
+      projectFolder: '/tmp/folder-b',
+      nativeSessionId: 'concurrent-sess-1',
+      permissionMode: 'ask',
+    })
+    expect(openConcurrentMismatch.ok).toBe(false)
+    if (!openConcurrentMismatch.ok) {
+      expect(openConcurrentMismatch.error.code).toBe('INVALID_INPUT')
+      expect(openConcurrentMismatch.error.customerMessage).toBe('操作未完成，请重试。')
+    }
+
+    releaseOpen!()
+    const [res1, res2] = await Promise.all([openP1, openP2])
+    expect(res1.ok && res2.ok).toBe(true)
+    if (res1.ok && res2.ok) {
+      expect(res1.data.nativeSessionId).toBe('concurrent-sess-1')
+      expect(res2.data.nativeSessionId).toBe('concurrent-sess-1')
+    }
+    expect(adapter.getCalls().openOrResumeSession).toHaveLength(1)
+
+    // 已打开会话换不同文件夹 -> 同样拒绝返回 INVALID_INPUT，绝不交出原会话
+    const openExistingMismatch = await guard.openOrResumeSession({
+      projectFolder: '/tmp/folder-b',
+      nativeSessionId: 'concurrent-sess-1',
+      permissionMode: 'ask',
+    })
+    expect(openExistingMismatch.ok).toBe(false)
+    if (!openExistingMismatch.ok) {
+      expect(openExistingMismatch.error.code).toBe('INVALID_INPUT')
+      expect(openExistingMismatch.error.customerMessage).toBe('操作未完成，请重试。')
+    }
+    expect(adapter.getCalls().openOrResumeSession).toHaveLength(1)
+    expect(logSpy.mock.calls.filter((c) => c[0] === 'warn').length).toBeGreaterThanOrEqual(2)
+  })
+
+  it('Req 5: maps accepted: false to PROVIDER_RESPONSE_FAILED and closes session on turn-started permissionMode mismatch', async () => {
+    // 5a. adapter.sendMessage 返回 accepted: false（未停止/切号）时返回 PROVIDER_RESPONSE_FAILED，不伪装成已停止
+    const adapter5a = makeAdapter({
+      onSendMessage: async (input) => {
+        if (input.requestId === 'req-unaccepted') {
+          return {
+            requestId: input.requestId,
+            nativeSessionId: input.nativeSessionId,
+            turnId: 'turn-unaccepted',
+            accepted: false,
+          }
+        }
+        return undefined
+      },
+    })
+    const guard5a = createNativeChatGuard(adapter5a)
+    const open5a = await guard5a.openOrResumeSession({ projectFolder: '/tmp/proj', permissionMode: 'ask' })
+    expect(open5a.ok).toBe(true)
+    if (!open5a.ok) return
+
+    const unacceptedRes = await guard5a.sendMessage({
+      nativeSessionId: open5a.data.nativeSessionId,
+      requestId: 'req-unaccepted',
+      text: 'will be rejected by adapter',
+    })
+    expect(unacceptedRes.ok).toBe(false)
+    if (!unacceptedRes.ok) {
+      expect(unacceptedRes.error.code).toBe('PROVIDER_RESPONSE_FAILED')
+      expect(unacceptedRes.error.customerMessage).toBe('回答中断，请稍后重试。')
+      expect(unacceptedRes.error.customerMessage).not.toContain('已停止')
+    }
+    const followUp5a = await guard5a.sendMessage({
+      nativeSessionId: open5a.data.nativeSessionId,
+      requestId: 'req-after-unaccepted',
+      text: 'can send again',
+    })
+    expect(followUp5a.ok).toBe(true)
+
+    // 5b. turn-started 返回的 permissionMode 与要求不一致 -> 拒绝转发 turn-started、发 turn-failed、停轮并关闭会话、sendMessage 返回 PERMISSION_MODE_UNSUPPORTED
+    const log5b = vi.fn()
+    let releaseMismatchSend: ((res: { requestId: string; nativeSessionId: string; turnId: string; accepted: true }) => void) | null = null
+    const adapter5b = makeAdapter({
+      onSendMessage: async (input, { emit }) => {
+        emit({
+          type: 'turn-started',
+          nativeSessionId: input.nativeSessionId,
+          turnId: 'turn-perm-mismatch',
+          requestId: input.requestId,
+          permissionMode: 'full-access',
+        })
+        return await new Promise((resolve) => {
+          releaseMismatchSend = resolve
+        })
+      },
+    })
+    const guard5b = createNativeChatGuard(adapter5b, { log: log5b })
+    const events5b: NativeChatGuardEvent[] = []
+    guard5b.subscribe((e) => events5b.push(e))
+
+    const open5b = await guard5b.openOrResumeSession({ projectFolder: '/tmp/proj', permissionMode: 'ask' })
+    expect(open5b.ok).toBe(true)
+    if (!open5b.ok) return
+    const sid5b = open5b.data.nativeSessionId
+
+    const send5bPromise = guard5b.sendMessage({
+      nativeSessionId: sid5b,
+      requestId: 'req-perm-mismatch',
+      text: 'try mismatch',
+    })
+    await vi.waitFor(() => expect(releaseMismatchSend).not.toBeNull())
+    expect(events5b.some((e) => e.type === 'turn-started')).toBe(false)
+    const failedEv = events5b.find((e) => e.type === 'turn-failed')
+    expect(failedEv?.type === 'turn-failed').toBe(true)
+    if (failedEv?.type === 'turn-failed') {
+      expect(failedEv.error.code).toBe('PERMISSION_MODE_UNSUPPORTED')
+      expect(failedEv.error.customerMessage).toBe('实际权限与所选不一致，已关闭这个对话，请重新选择权限。')
+    }
+    expect(log5b.mock.calls.some((c) => c[0] === 'error')).toBe(true)
+
+    releaseMismatchSend!({ requestId: 'req-perm-mismatch', nativeSessionId: sid5b, turnId: 'turn-perm-mismatch', accepted: true })
+    const send5bRes = await send5bPromise
+    expect(send5bRes.ok).toBe(false)
+    if (!send5bRes.ok) {
+      expect(send5bRes.error.code).toBe('PERMISSION_MODE_UNSUPPORTED')
+      expect(send5bRes.error.customerMessage).toBe('实际权限与所选不一致，已关闭这个对话，请重新选择权限。')
+    }
+    expect(adapter5b.getCalls().stopTurn).toHaveLength(1)
+    expect(adapter5b.getCalls().close).toHaveLength(1)
+    expect(adapter5b.getOrphanChildProcessCount()).toBe(0)
+
+    const afterMismatchSend = await guard5b.sendMessage({
+      nativeSessionId: sid5b,
+      requestId: 'req-after-mismatch',
+      text: 'should fail as closed',
+    })
+    expect(afterMismatchSend.ok).toBe(false)
+    if (!afterMismatchSend.ok) expect(afterMismatchSend.error.code).toBe('CONVERSATION_NOT_FOUND')
+
+    // 5b-2. sendMessage 仍在挂起且随后底层 reject 时，也必须返回 PERMISSION_MODE_UNSUPPORTED
+    let rejectMismatchSend: ((err: unknown) => void) | null = null
+    const adapter5bReject = makeAdapter({
+      onSendMessage: async (input, { emit }) => {
+        emit({
+          type: 'turn-started',
+          nativeSessionId: input.nativeSessionId,
+          turnId: 'turn-perm-reject',
+          requestId: input.requestId,
+          permissionMode: 'auto',
+        })
+        return await new Promise((_, reject) => {
+          rejectMismatchSend = reject
+        })
+      },
+    })
+    const guard5bReject = createNativeChatGuard(adapter5bReject)
+    const open5bReject = await guard5bReject.openOrResumeSession({ projectFolder: '/tmp/proj', permissionMode: 'ask' })
+    expect(open5bReject.ok).toBe(true)
+    if (!open5bReject.ok) return
+    const send5bRejectP = guard5bReject.sendMessage({
+      nativeSessionId: open5bReject.data.nativeSessionId,
+      requestId: 'req-perm-reject',
+      text: 'reject after mismatch',
+    })
+    await vi.waitFor(() => expect(rejectMismatchSend).not.toBeNull())
+    rejectMismatchSend!(new Error('aborted by close'))
+    const send5bRejectRes = await send5bRejectP
+    expect(send5bRejectRes.ok).toBe(false)
+    if (!send5bRejectRes.ok) {
+      expect(send5bRejectRes.error.code).toBe('PERMISSION_MODE_UNSUPPORTED')
+      expect(send5bRejectRes.error.customerMessage).toBe('实际权限与所选不一致，已关闭这个对话，请重新选择权限。')
+    }
+    expect(adapter5bReject.getCalls().stopTurn).toHaveLength(1)
+    expect(adapter5bReject.getCalls().close).toHaveLength(1)
+  })
+
+  it('Req 6: ensures exact customer copy and unified INVALID_INPUT retry message with technical reason logged', async () => {
+    const logSpy = vi.fn()
+    const guard = createNativeChatGuard(makeAdapter(), { log: logSpy })
+    const open = await guard.openOrResumeSession({ projectFolder: '/tmp/proj', permissionMode: 'ask' })
+    expect(open.ok).toBe(true)
+    if (!open.ok) return
+
+    const badReqId = await guard.sendMessage({ nativeSessionId: open.data.nativeSessionId, requestId: '   ', text: 'hi' })
+    const badSessId = await guard.sendMessage({ nativeSessionId: '', requestId: 'req-ok', text: 'hi' })
+    const badStop = await guard.stopTurn({ nativeSessionId: ' ' })
+    const badApproval = await guard.respondApproval({
+      nativeSessionId: open.data.nativeSessionId,
+      approvalId: '',
+      decision: 'allow-once',
+    })
+    for (const res of [badReqId, badSessId, badStop, badApproval]) {
+      expect(res.ok).toBe(false)
+      if (!res.ok) {
+        expect(res.error.code).toBe('INVALID_INPUT')
+        expect(res.error.customerMessage).toBe('操作未完成，请重试。')
+      }
+    }
+    expect(logSpy.mock.calls.filter((c) => c[0] === 'warn').length).toBeGreaterThanOrEqual(4)
+
+    expect(NATIVE_CHAT_CUSTOMER_MESSAGES.TURN_ALREADY_RUNNING).toBe('正在回答上一条消息，请等待完成或先停止。')
+    expect(NATIVE_CHAT_CUSTOMER_MESSAGES.CONVERSATION_NOT_FOUND).toBe('对话已关闭，请重新打开。')
+    expect(NATIVE_CHAT_CUSTOMER_MESSAGES.INTERACTIVE_REQUEST_EXPIRED).toBe('这项操作已处理或已过期。')
+    expect(NATIVE_CHAT_CUSTOMER_MESSAGES.PROVIDER_RESPONSE_FAILED).toBe('回答中断，请稍后重试。')
+    expect(NATIVE_CHAT_GUARD_MESSAGES.stoppingInProgress).toBe('正在停止，请稍候。')
+    expect(NATIVE_CHAT_GUARD_MESSAGES.forceTerminateFailed).toBe('未能停止，请退出星芒后重新打开。')
+    expect(NATIVE_CHAT_GUARD_MESSAGES.stoppedDuringSend).toBe('已停止，这条消息没有继续执行。')
+    expect(NATIVE_CHAT_GUARD_MESSAGES.mismatchedUpstreamPermission).toBe('实际权限与所选不一致，已关闭这个对话，请重新选择权限。')
+  })
+
+  it('Req 7: rejects stale readOptions result with ACCOUNT_SWITCHED and avoids poisoning cache when account switches mid-read', async () => {
+    let releaseRead: (() => void) | null = null
+    let callNum = 0
+    const adapter = makeAdapter()
+    const origRead = adapter.readOptions.bind(adapter)
+    adapter.readOptions = async (input) => {
+      callNum += 1
+      if (callNum === 1) {
+        await new Promise<void>((resolve) => {
+          releaseRead = resolve
+        })
+        return {
+          ...(await origRead(input)),
+          models: [
+            {
+              id: 'old-account-only-model',
+              displayName: 'Old Account Model',
+              isDefault: true,
+              supportsImages: false,
+              supportsReasoningEffort: false,
+            },
+          ],
+          defaultModelId: 'old-account-only-model',
+        }
+      }
+      return await origRead(input)
+    }
+
+    const guard = createNativeChatGuard(adapter)
+    const staleReadPromise = guard.readOptions({ projectFolder: '/tmp/proj' })
+    await vi.waitFor(() => expect(releaseRead).not.toBeNull())
+
+    await guard.accountSwitched()
+    releaseRead!()
+    const staleRes = await staleReadPromise
+    expect(staleRes.ok).toBe(false)
+    if (!staleRes.ok) expect(staleRes.error.code).toBe('ACCOUNT_SWITCHED')
+
+    const freshRes = await guard.readOptions({ projectFolder: '/tmp/proj' })
+    expect(freshRes.ok).toBe(true)
+    if (freshRes.ok) {
+      expect(freshRes.data.defaultModelId).toBe('fake-model-standard')
+      expect(freshRes.data.models.some((m) => m.id === 'old-account-only-model')).toBe(false)
+    }
+    expect(callNum).toBe(2)
+  })
+
+  it('Req 8: logs redacted disconnected reason, strips reason from outbound event, and always includes normalized error', async () => {
+    const fakeHome = process.platform === 'win32' ? 'C:\\Users\\AliceDemo' : '/Users/alicedemo'
+    const logSpy = vi.fn()
+    const adapter = makeAdapter()
+    const guard = createNativeChatGuard(adapter, {
+      userHome: fakeHome,
+      sensitiveValues: ['xm-disc-secret-777'],
+      log: logSpy,
+    })
+    const events: NativeChatGuardEvent[] = []
+    guard.subscribe((e) => events.push(e))
+
+    const open1 = await guard.openOrResumeSession({ projectFolder: path.join(fakeHome, 'proj'), permissionMode: 'ask' })
+    expect(open1.ok).toBe(true)
+    if (!open1.ok) return
+
+    // 8a. 仅提供 reason、无 error 时：出站事件剥离 reason 且必带集中中文 error（不透传英文 reason）
+    adapter.emitEvent({
+      type: 'disconnected',
+      nativeSessionId: open1.data.nativeSessionId,
+      reason: `unexpected EOF at ${path.join(fakeHome, 'sock')} with xm-disc-secret-777 and sk-discSecret12345`,
+    })
+    const disc1 = events.find((e): e is Extract<NativeChatGuardEvent, { type: 'disconnected' }> => e.type === 'disconnected')
+    expect(disc1).toBeDefined()
+    if (disc1) {
+      expect('reason' in disc1).toBe(false)
+      expect(disc1.error.code).toBe('NETWORK_ERROR')
+      expect(disc1.error.customerMessage).toBe('网络连接异常或请求超时，请检查网络后重试。')
+      expect(disc1.error.customerMessage).not.toContain('unexpected EOF')
+    }
+    const discLog1 = logSpy.mock.calls.find((c) => c[1] === 'native-chat.disconnected')
+    expect(discLog1).toBeDefined()
+    expect(discLog1?.[0]).toBe('error')
+    const serializedLog1 = JSON.stringify(discLog1)
+    expect(serializedLog1).not.toContain('xm-disc-secret-777')
+    expect(serializedLog1).not.toContain('sk-discSecret12345')
+    expect(serializedLog1).toContain('[REDACTED]')
+    expect(serializedLog1).toContain('~')
+
+    // 8b. 同时提供 reason 与 error 时：两者都写入日志且均脱敏，出站事件仍不含 reason
+    logSpy.mockClear()
+    events.length = 0
+    const open2 = await guard.openOrResumeSession({ projectFolder: path.join(fakeHome, 'proj'), permissionMode: 'ask' })
+    expect(open2.ok).toBe(true)
+    if (!open2.ok) return
+    adapter.emitEvent({
+      type: 'disconnected',
+      nativeSessionId: open2.data.nativeSessionId,
+      reason: 'raw pipe broken sk-reasonKey99999',
+      error: mapErrorToNativeChatError({ code: 'ECONNRESET' }),
+    })
+    const disc2 = events.find((e): e is Extract<NativeChatGuardEvent, { type: 'disconnected' }> => e.type === 'disconnected')
+    expect(disc2).toBeDefined()
+    if (disc2) {
+      expect('reason' in disc2).toBe(false)
+      expect(disc2.error.code).toBe('NETWORK_ERROR')
+    }
+    const discLog2 = logSpy.mock.calls.find((c) => c[1] === 'native-chat.disconnected')
+    expect(discLog2).toBeDefined()
+    const detail2 = discLog2?.[3] as Record<string, unknown> | undefined
+    expect(typeof detail2?.reason).toBe('string')
+    expect(detail2?.reason).toContain('[REDACTED]')
+    expect(detail2?.reason).not.toContain('sk-reasonKey99999')
+    expect(typeof detail2?.error).toBe('string')
+  })
+
+  it('BLOCKED-1: late-resolving stopped sendMessage does not clobber active req-2 stream or turn state', async () => {
+    let releaseReq1: ((res: { requestId: string; nativeSessionId: string; turnId: string; accepted: true }) => void) | null = null
+    let releaseReq2: ((res: { requestId: string; nativeSessionId: string; turnId: string; accepted: true }) => void) | null = null
+    const adapter = makeAdapter({
+      onSendMessage: async (input, { emit }) => {
+        if (input.requestId === 'req-1') {
+          return await new Promise((resolve) => {
+            releaseReq1 = resolve
+          })
+        }
+        if (input.requestId === 'req-2') {
+          emit({
+            type: 'turn-started',
+            nativeSessionId: input.nativeSessionId,
+            turnId: 'turn-2',
+            requestId: 'req-2',
+            permissionMode: input.permissionMode,
+          })
+          emit({
+            type: 'text-delta',
+            nativeSessionId: input.nativeSessionId,
+            turnId: 'turn-2',
+            requestId: 'req-2',
+            delta: 'chunk-1-',
+          })
+          return await new Promise((resolve) => {
+            releaseReq2 = resolve
+          })
+        }
+        return undefined
+      },
+    })
+
+    const guard = createNativeChatGuard(adapter)
+    const events: NativeChatGuardEvent[] = []
+    guard.subscribe((ev) => events.push(ev))
+
+    const opened = await guard.openOrResumeSession({ projectFolder: '/tmp/proj', permissionMode: 'ask' })
+    expect(opened.ok).toBe(true)
+    if (!opened.ok) return
+    const sid = opened.data.nativeSessionId
+
+    // 1. req-1 挂起 -> stopTurn 完成使对话回到空闲
+    const req1Promise = guard.sendMessage({ nativeSessionId: sid, requestId: 'req-1', text: 'first' })
+    await vi.waitFor(() => expect(releaseReq1).not.toBeNull())
+    const stop1Res = await guard.stopTurn({ nativeSessionId: sid })
+    expect(stop1Res.ok).toBe(true)
+
+    // 2. 立即发送 req-2 进入运行并开始接收流式输出
+    const req2Promise = guard.sendMessage({ nativeSessionId: sid, requestId: 'req-2', text: 'second' })
+    await vi.waitFor(() => expect(releaseReq2).not.toBeNull())
+    releaseReq2!({ requestId: 'req-2', nativeSessionId: sid, turnId: 'turn-2', accepted: true })
+    const req2Res = await req2Promise
+    expect(req2Res.ok).toBe(true)
+
+    // 3. 此时前序 req-1 晚到 resolve，不得打断 req-2
+    releaseReq1!({ requestId: 'req-1', nativeSessionId: sid, turnId: 'turn-1', accepted: true })
+    const req1Res = await req1Promise
+    expect(req1Res.ok).toBe(true)
+    if (req1Res.ok) expect(req1Res.data.accepted).toBe(false)
+
+    // 4. req-2 后续继续收到 text-delta 与 turn-completed
+    adapter.emitEvent({
+      type: 'text-delta',
+      nativeSessionId: sid,
+      turnId: 'turn-2',
+      requestId: 'req-2',
+      delta: 'chunk-2',
+    })
+    adapter.emitEvent({
+      type: 'turn-completed',
+      nativeSessionId: sid,
+      turnId: 'turn-2',
+      requestId: 'req-2',
+      text: 'chunk-1-chunk-2',
+    })
+
+    const req2Deltas = events
+      .filter((e): e is Extract<NativeChatGuardEvent, { type: 'text-delta' }> => e.type === 'text-delta' && e.requestId === 'req-2')
+      .map((e) => e.delta)
+      .join('')
+    expect(req2Deltas).toBe('chunk-1-chunk-2')
+    expect(events.some((e) => e.type === 'turn-completed' && e.turnId === 'turn-2' && e.requestId === 'req-2')).toBe(true)
+
+    // stopTurn 仅停过 req-1 / turn-1，从未带 turn-2 或 req-2 打断 req-2
+    const stopCalls = adapter.getCalls().stopTurn
+    expect(stopCalls.some((c) => c.turnId === 'turn-1' && c.requestId === 'req-1')).toBe(true)
+    expect(stopCalls.some((c) => c.turnId === 'turn-2' || c.requestId === 'req-2')).toBe(false)
+  })
+
+  it('Edge fixes: stopTurn requestId mismatch isolation, close retired reason & close-error force timeout, and whitespace nativeSessionId trim', async () => {
+    // Edge 1: stopTurn 传过期 requestId（未传 turnId）绝不误停正在运行的 req-2
+    let releaseReq2Send: ((res: { requestId: string; nativeSessionId: string; turnId: string; accepted: true }) => void) | null = null
+    const adapter1 = makeAdapter({
+      onSendMessage: async (input, { emit }) => {
+        if (input.requestId === 'req-2') {
+          emit({
+            type: 'turn-started',
+            nativeSessionId: input.nativeSessionId,
+            turnId: 'turn-2',
+            requestId: 'req-2',
+            permissionMode: input.permissionMode,
+          })
+          return await new Promise((resolve) => {
+            releaseReq2Send = resolve
+          })
+        }
+        return undefined
+      },
+    })
+    const guard1 = createNativeChatGuard(adapter1)
+    const events1: NativeChatGuardEvent[] = []
+    guard1.subscribe((ev) => events1.push(ev))
+
+    // Edge 3: 纯空白 nativeSessionId 不透传给 adapter.openOrResumeSession
+    const open1 = await guard1.openOrResumeSession({
+      projectFolder: '/tmp/proj',
+      nativeSessionId: '   ',
+      permissionMode: 'ask',
+    })
+    expect(open1.ok).toBe(true)
+    if (!open1.ok) return
+    expect('nativeSessionId' in (adapter1.getCalls().openOrResumeSession[0] ?? {})).toBe(false)
+    const sid1 = open1.data.nativeSessionId
+
+    const req2P = guard1.sendMessage({ nativeSessionId: sid1, requestId: 'req-2', text: 'active' })
+    await vi.waitFor(() => expect(releaseReq2Send).not.toBeNull())
+    releaseReq2Send!({ requestId: 'req-2', nativeSessionId: sid1, turnId: 'turn-2', accepted: true })
+    await req2P
+
+    const staleStop = await guard1.stopTurn({ nativeSessionId: sid1, requestId: 'req-1' })
+    expect(staleStop.ok).toBe(true)
+    adapter1.emitEvent({ type: 'text-delta', nativeSessionId: sid1, turnId: 'turn-2', requestId: 'req-2', delta: 'still-alive' })
+    adapter1.emitEvent({ type: 'turn-completed', nativeSessionId: sid1, turnId: 'turn-2', requestId: 'req-2' })
+    expect(events1.some((e) => e.type === 'text-delta' && e.delta === 'still-alive')).toBe(true)
+    expect(events1.some((e) => e.type === 'turn-completed' && e.turnId === 'turn-2')).toBe(true)
+
+    // Edge 2a: 已切号退役为 account-switched 的会话，后续单会话 close() 不覆盖降级为 closed
+    await guard1.accountSwitched()
+    await guard1.close({ nativeSessionId: sid1 })
+    const sendAfterSwitchAndClose = await guard1.sendMessage({
+      nativeSessionId: sid1,
+      requestId: 'req-post-switch-close',
+      text: 'should stay switched',
+    })
+    expect(sendAfterSwitchAndClose.ok).toBe(false)
+    if (!sendAfterSwitchAndClose.ok) expect(sendAfterSwitchAndClose.error.code).toBe('ACCOUNT_SWITCHED')
+
+    // Edge 2b: adapter.close 抛错且 forceTerminate 超时时，close() 保持 ok: false + 强关失败提示，accountSwitched 也准确报 timedOut: true
+    const adapter2 = makeAdapter({
+      closeError: new Error('close socket boom'),
+      hangForceTerminate: true,
+    })
+    const guard2 = createNativeChatGuard(adapter2)
+    const open2 = await guard2.openOrResumeSession({ projectFolder: '/tmp/proj', permissionMode: 'ask' })
+    expect(open2.ok).toBe(true)
+    if (!open2.ok) return
+    const sid2 = open2.data.nativeSessionId
+
+    const singleCloseErr = await guard2.close({ nativeSessionId: sid2, timeoutMs: 25 })
+    expect(singleCloseErr.ok).toBe(false)
+    if (!singleCloseErr.ok) {
+      expect(singleCloseErr.error.customerMessage).toBe('未能停止，请退出星芒后重新打开。')
+    }
+
+    const open3 = await guard2.openOrResumeSession({ projectFolder: '/tmp/proj', permissionMode: 'ask' })
+    expect(open3.ok).toBe(true)
+    if (!open3.ok) return
+    const sid3 = open3.data.nativeSessionId
+
+    const switchTimeoutRes = await guard2.accountSwitched({ timeoutMs: 25 })
+    expect(switchTimeoutRes.timedOut).toBe(true)
+    expect(switchTimeoutRes.unclosedSessionIds).toEqual([sid3])
+    expect(switchTimeoutRes.customerMessage).toBe('未能停止，请退出星芒后重新打开。')
+  })
+
+  it('Round-2 audit: rechecks turn ownership after awaiting currentTurn.stopPromise so req-1 never disrupts newly started req-2', async () => {
+    let releaseReq1: ((res: { requestId: string; nativeSessionId: string; turnId: string; accepted: true }) => void) | null = null
+    let releaseStop1: ((res: { nativeSessionId: string; stoppedTurnId: string | null; abortedUpstream: boolean; stopped: boolean }) => void) | null = null
+    const adapter = makeAdapter({
+      onSendMessage: async (input, { emit }) => {
+        if (input.requestId === 'req-1') {
+          return await new Promise((resolve) => {
+            releaseReq1 = resolve
+          })
+        }
+        if (input.requestId === 'req-2') {
+          emit({
+            type: 'turn-started',
+            nativeSessionId: input.nativeSessionId,
+            turnId: 'turn-2',
+            requestId: 'req-2',
+            permissionMode: input.permissionMode,
+          })
+          emit({
+            type: 'text-delta',
+            nativeSessionId: input.nativeSessionId,
+            turnId: 'turn-2',
+            requestId: 'req-2',
+            delta: 'r2-part1-',
+          })
+          return {
+            requestId: 'req-2',
+            nativeSessionId: input.nativeSessionId,
+            turnId: 'turn-2',
+            accepted: true,
+          }
+        }
+        return undefined
+      },
+    })
+    const origStopTurn = adapter.stopTurn.bind(adapter)
+    let holdFirstStop = true
+    adapter.stopTurn = async (input) => {
+      if (holdFirstStop) {
+        holdFirstStop = false
+        adapter.getCalls().stopTurn.push(input)
+        return await new Promise((resolve) => {
+          releaseStop1 = resolve
+        })
+      }
+      return await origStopTurn(input)
+    }
+
+    const guard = createNativeChatGuard(adapter)
+    const events: NativeChatGuardEvent[] = []
+    guard.subscribe((ev) => events.push(ev))
+
+    const opened = await guard.openOrResumeSession({ projectFolder: '/tmp/proj', permissionMode: 'ask' })
+    expect(opened.ok).toBe(true)
+    if (!opened.ok) return
+    const sid = opened.data.nativeSessionId
+
+    // 1. req-1 挂起 -> stopTurn 挂起进入 'stopping'
+    const req1Promise = guard.sendMessage({ nativeSessionId: sid, requestId: 'req-1', text: 'first' })
+    await vi.waitFor(() => expect(releaseReq1).not.toBeNull())
+    const stop1Promise = guard.stopTurn({ nativeSessionId: sid })
+    await vi.waitFor(() => expect(releaseStop1).not.toBeNull())
+
+    // 2. 在 stop1 完成后立即发起 req-2；同时在 'stopping' 期间让 req-1 resolve 并进入 await currentTurn.stopPromise
+    const req2Launch = stop1Promise.then(() =>
+      guard.sendMessage({ nativeSessionId: sid, requestId: 'req-2', text: 'second' }),
+    )
+    releaseReq1!({ requestId: 'req-1', nativeSessionId: sid, turnId: 'turn-1', accepted: true })
+    await Promise.resolve()
+    await Promise.resolve()
+
+    // 3. stop1 完成（无 stoppedTurnId）-> req-2 抢先入运行并开始收事件，随后 req-1 醒来补停旧轮 turn-1
+    releaseStop1!({ nativeSessionId: sid, stoppedTurnId: null, abortedUpstream: true, stopped: true })
+    const [req1Res, req2Res] = await Promise.all([req1Promise, req2Launch])
+    expect(req1Res.ok).toBe(true)
+    if (req1Res.ok) expect(req1Res.data.accepted).toBe(false)
+    expect(req2Res.ok).toBe(true)
+    if (req2Res.ok) expect(req2Res.data.accepted).toBe(true)
+
+    // 4. req-2 继续接收后续流式输出与完成事件，未受 req-1 醒来补停干扰
+    adapter.emitEvent({
+      type: 'text-delta',
+      nativeSessionId: sid,
+      turnId: 'turn-2',
+      requestId: 'req-2',
+      delta: 'r2-part2',
+    })
+    adapter.emitEvent({
+      type: 'turn-completed',
+      nativeSessionId: sid,
+      turnId: 'turn-2',
+      requestId: 'req-2',
+      text: 'r2-part1-r2-part2',
+    })
+
+    const req2Text = events
+      .filter((e): e is Extract<NativeChatGuardEvent, { type: 'text-delta' }> => e.type === 'text-delta' && e.requestId === 'req-2')
+      .map((e) => e.delta)
+      .join('')
+    expect(req2Text).toBe('r2-part1-r2-part2')
+    expect(events.some((e) => e.type === 'turn-completed' && e.turnId === 'turn-2' && e.requestId === 'req-2')).toBe(true)
+
+    const stopCalls = adapter.getCalls().stopTurn
+    expect(stopCalls).toHaveLength(2)
+    expect(stopCalls[1]?.turnId).toBe('turn-1')
+    expect(stopCalls.some((c) => c.turnId === 'turn-2' || c.requestId === 'req-2')).toBe(false)
   })
 })
