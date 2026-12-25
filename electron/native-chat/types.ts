@@ -618,7 +618,6 @@ const CHAT_ERROR_CODE_EXHAUSTIVE: Record<ChatErrorCode, true> = {
 }
 
 const UPSTREAM_CODE_TO_CHAT_ERROR: Readonly<Record<string, ChatErrorCode>> = {
-  PERMISSION_MODE_REQUIRED: 'PERMISSION_MODE_REQUIRED',
   privilegeRejected: 'BACKEND_GUARD_BLOCKED',
   bundleMissing: 'TOOL_NOT_INSTALLED',
   executableInvalid: 'TOOL_NOT_INSTALLED',
@@ -691,12 +690,12 @@ export const NATIVE_CHAT_CUSTOMER_MESSAGES: Readonly<Record<NativeChatErrorCode,
   PERMISSION_MODE_UNSUPPORTED: '当前工具不支持所选权限档位，请重新选择受支持的权限档位。',
   PERMISSION_MODE_REQUIRED: '当前工具不支持「每次询问」权限档位，请先选择受支持的权限档位后再发送。',
   INTERACTION_MODE_UNSUPPORTED: '当前工具不支持所选交互方式。',
-  FAST_MODE_UNSUPPORTED: '当前工具或模型不支持快速档。',
+  FAST_MODE_UNSUPPORTED: '当前工具或所选模型不支持快速档，请切换到支持快速档的模型。',
   COMPACTION_UNSUPPORTED: '当前工具暂不支持手动压缩上下文。',
-  COMPACTION_INSTRUCTIONS_UNSUPPORTED: '当前工具压缩上下文时不支持附加说明。',
+  COMPACTION_INSTRUCTIONS_UNSUPPORTED: '当前工具暂不支持在压缩上下文时附带自定义指令，请清空指令后再试。',
   COMPACTION_FAILED: '上下文压缩失败，请稍后重试。',
   VOICE_MODEL_NOT_DOWNLOADED: '本地离线语音模型尚未下载，请先下载模型后再开始语音输入。',
-  VOICE_MODEL_DOWNLOADING: '语音模型正在下载中，请稍候完成后再试。',
+  VOICE_MODEL_DOWNLOADING: '本地离线语音模型正在下载中，请等待下载完成。',
   MICROPHONE_PERMISSION_DENIED: '未获得麦克风访问权限，请先开启权限后再使用语音输入。',
   VOICE_INPUT_UNAVAILABLE: '当前无法启动语音输入，请稍后重试。',
   VOICE_ALREADY_LISTENING: '当前已在语音输入中，请先结束本轮听写。',
@@ -759,6 +758,8 @@ const DEFAULT_ACTION_HINT_BY_CODE: Readonly<Partial<Record<NativeChatErrorCode, 
   TOOL_NOT_INSTALLED: 'install-tool',
   TOOL_NOT_CONFIGURED: 'configure-tool',
   PERMISSION_MODE_REQUIRED: 'configure-tool',
+  COMPACTION_FAILED: 'retry',
+  VOICE_INPUT_UNAVAILABLE: 'retry',
   NETWORK_ERROR: 'retry',
   PROVIDER_RESPONSE_FAILED: 'retry',
 }
@@ -767,6 +768,8 @@ const RETRYABLE_ERROR_CODES = new Set<NativeChatErrorCode>([
   'NETWORK_ERROR',
   'PROVIDER_RESPONSE_FAILED',
   'PROVIDER_UNAVAILABLE',
+  'COMPACTION_FAILED',
+  'VOICE_INPUT_UNAVAILABLE',
 ])
 
 export function isPermissionMode(value: unknown): value is ChatPermissionMode {
