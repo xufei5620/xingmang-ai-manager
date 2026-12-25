@@ -100,6 +100,46 @@ describe('vault copy rollback', () => {
     } finally { setRelocatedFolderPolicy(previous) }
   })
 
+  it.runIf(process.platform === 'win32')('2635-8: validates overlap and TOCTOU swaps for relocated userData without relaxing assertOriginal', async () => {
+    const { root, owner, context, target } = sample()
+    const home = path.join(root, 'home-userdata')
+    const movedUserData = path.join(root, 'moved-drive', '星芒AI管理工具')
+    const logicalUserData = path.join(home, 'AppData', 'Roaming', '星芒AI管理工具')
+    fs.mkdirSync(path.dirname(logicalUserData), { recursive: true })
+    fs.mkdirSync(movedUserData, { recursive: true })
+    fs.symlinkSync(movedUserData, logicalUserData, 'junction')
+    const previous = activeRelocatedFolderPolicy()
+    try {
+      configureRelocatedFolderAccess('same-user', { homeDirectory: home })
+      const pinned = pinVaultReadPath(logicalUserData, 'userData', 'same-user')
+      expect(pinned.path).toBe(fs.realpathSync.native(movedUserData))
+
+      // Overlapping destination inside relocated physical userData must be rejected
+      expect(() => pinVaultCopy({
+        ...context, userData: pinned.path, assertCurrent: pinned.assertCurrent,
+      }, { ...target, customRoot: movedUserData })).toThrow('副本位置与原数据重叠')
+
+      // Unverified logical junction passed directly without pinVaultReadPath is still rejected
+      expect(() => pinVaultCopy({
+        ...context, userData: logicalUserData,
+      }, target)).toThrow('副本位置无效')
+
+      // Non-overlapping destination succeeds, and TOCTOU swap of relocated userData junction aborts publish
+      const copy = pinVaultCopy({
+        ...context, userData: pinned.path, assertCurrent: pinned.assertCurrent,
+      }, target)
+      expect(() => copy.check()).not.toThrow()
+      fs.unlinkSync(logicalUserData)
+      fs.mkdirSync(logicalUserData)
+      expect(() => copy.check()).toThrow('历史记录位置已变化')
+      await expect(copy.publish({
+        files: [{ path: 'assets/' + randomUUID() + '.png', bytes: Buffer.from('img') }],
+        content: JSON.stringify({ copyId: copy.copyId }),
+      })).rejects.toThrow('历史记录位置已变化')
+      expect(fs.readdirSync(owner)).toEqual([])
+    } finally { setRelocatedFolderPolicy(previous) }
+  })
+
   it('refuses an unverified legacy junction even when the last folder is absent', () => {
     const { root, owner, context, target } = sample()
     const alias = path.join(root, 'alias')
