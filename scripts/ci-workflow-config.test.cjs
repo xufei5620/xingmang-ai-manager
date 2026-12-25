@@ -3,6 +3,12 @@ const fs = require('node:fs')
 const path = require('node:path')
 const test = require('node:test')
 const YAML = require('yaml')
+const {
+  POSTTEST_SCRIPTS_LIST,
+  TEST_SCRIPTS_LIST,
+  listAllScriptTestSuites,
+  readScriptTestList,
+} = require('./run-script-tests.cjs')
 
 const root = path.resolve(__dirname, '..')
 const packageJson = require(path.join(root, 'package.json'))
@@ -391,7 +397,7 @@ test('splitting the Windows job did not drop a suite it used to run', () => {
   const scripts = packageJson.scripts
   const shardCommands = windowsShardCommands()
 
-  assert.equal(scripts['test:vitest'], 'vitest run electron src --no-file-parallelism --testTimeout=30000')
+  assert.equal(scripts['test:vitest'], 'vitest run electron src xingmang/panels --no-file-parallelism --testTimeout=30000')
   assert.equal(scripts.test, 'npm run test:vitest && npm run test:scripts && npm run test:browser')
   assert.equal(scripts['test:v2'], 'npm run test:v2:vitest && npm run test:v2:browser')
 
@@ -527,21 +533,27 @@ test('splitting the Windows job did not drop a suite it used to run', () => {
   // they say — the build and release script suites in one, the browser suites
   // in the other.
   const named = (script, pattern) => scripts[script].split(/\s+/).filter((token) => pattern.test(token))
-  assert.deepEqual(named('test:scripts', /\.mjs$/), [])
-  assert.ok(named('test:scripts', /\.test\.cjs$/).length > 0, 'test:scripts must still name its suites')
-  assert.ok(named('test:scripts', /\.test\.cjs$/).every((token) => token.startsWith('scripts/')))
+  assert.equal(scripts['test:scripts'], `node scripts/run-script-tests.cjs --concurrency 1 ${TEST_SCRIPTS_LIST}`)
+  assert.equal(scripts['posttest:scripts'], `node scripts/run-script-tests.cjs ${POSTTEST_SCRIPTS_LIST}`)
+  const manifestSuites = readScriptTestList(TEST_SCRIPTS_LIST, { repoRoot: root })
+  const postManifestSuites = readScriptTestList(POSTTEST_SCRIPTS_LIST, { repoRoot: root })
+  assert.deepEqual(manifestSuites.filter((token) => /\.mjs$/.test(token)), [])
+  assert.ok(manifestSuites.length > 0, 'test-scripts.list must still name its suites')
+  assert.ok(manifestSuites.every((token) => token.startsWith('scripts/') && token.endsWith('.test.cjs')))
+  assert.ok(postManifestSuites.length > 0, 'posttest-scripts.list must still name its suites')
+  assert.ok(postManifestSuites.every((token) => token.startsWith('scripts/') && token.endsWith('.test.cjs')))
   assert.deepEqual(named('test:browser', /\.cjs$/), [])
   assert.ok(named('test:browser', /\.mjs$/).length > 0, 'test:browser must still name its suites')
   assert.ok(named('test:browser', /\.mjs$/).every((token) => token.startsWith('e2e/')))
 })
 
-// test:scripts is a hand-kept list, and a suite missing from it is not reported
-// anywhere: three of them (the installer directory guard and both macOS
-// artifact-name suites) sat in scripts/ for weeks with neither npm test nor CI
-// running them. Every suite has to be named by some npm script; the macOS-only
-// ones count through test:mac:free-signing.
+// test:scripts 与 posttest:scripts 由每行清单文件（test-scripts.list / posttest-scripts.list）
+// 托管，不再把上百个文件名挤在 package.json 的一行里；所有 scripts/*.test.* 必须出现在清单或某条 npm 脚本里。
 test('every script suite is run by some npm script', () => {
-  const named = new Set(Object.values(packageJson.scripts).flatMap((command) => command.split(/\s+/)))
+  const named = new Set([
+    ...Object.values(packageJson.scripts).flatMap((command) => command.split(/\s+/)),
+    ...listAllScriptTestSuites(root).all,
+  ])
   const suites = fs.readdirSync(path.join(root, 'scripts'))
     .filter((name) => /\.test\.[cm]?js$/.test(name))
     .map((name) => `scripts/${name}`)
@@ -852,7 +864,7 @@ test('the advisory job caches nothing because it installs nothing', () => {
   assert.ok(setupNode, 'the audit job still pins its Node version')
   assert.equal(setupNode.with.cache, undefined, 'a job that never runs npm ci must not declare a dependency cache')
   assert.equal(runSteps('audit').some((command) => /npm ci/.test(command)), false)
-  assert.deepEqual(runSteps('audit'), ['npm run audit:production', 'npm run audit:ci'])
+  assert.deepEqual(runSteps('audit'), ['npm run audit:production', 'npm run audit:ci', 'npm run audit:vendor'])
 })
 
 test('setup-node never turns a dependency cache on by itself', () => {
@@ -1353,14 +1365,18 @@ test('documentation-only changes do not build and package the app', () => {
   for (const event of ['push', 'pull_request']) {
     assert.equal(triggers[event]?.['paths-ignore'], undefined, 'required checks must trigger on documentation PRs')
   }
-  for (const job of ['windows-test', 'windows-package', 'macos-test', 'linux-test', 'linux-renderer-v2-browser', 'linux-package', 'audit', 'vendor-canvas-build', 'vendor-orca-test']) {
+  for (const job of ['windows-test', 'linux-test', 'linux-renderer-v2-browser', 'audit', 'vendor-canvas-build', 'vendor-orca-build', 'vendor-orca-test']) {
     assert.equal(workflow.jobs[job].needs, 'changes')
+    assert.equal(workflow.jobs[job].if, "needs.changes.outputs.code == 'true'")
+  }
+  for (const job of ['windows-package', 'macos-test', 'linux-package']) {
+    assert.deepEqual(workflow.jobs[job].needs, ['changes', 'vendor-orca-build'])
     assert.equal(workflow.jobs[job].if, "needs.changes.outputs.code == 'true'")
   }
   // Their output is never true where code is false, so they skip on every
   // documentation-only change too.
   for (const job of ['macos-release-rehearsal', 'macos-intel']) {
-    assert.equal(workflow.jobs[job].needs, 'changes')
+    assert.deepEqual(workflow.jobs[job].needs, ['changes', 'vendor-orca-build'])
     assert.equal(workflow.jobs[job].if, "needs.changes.outputs.macPackaging == 'true'")
   }
 })
@@ -1377,7 +1393,7 @@ test('the change-scope job also gates the unreleased changelog fragments', () =>
   assert.ok(commands.includes('npm run changelog:check'))
   assert.match(packageJson.scripts['changelog:check'], /scripts\/changelog-collect\.cjs --check/)
   assert.match(packageJson.scripts['changelog:collect'], /scripts\/changelog-collect\.cjs/)
-  assert.ok(packageJson.scripts['test:scripts'].includes('scripts/changelog-collect.test.cjs'))
+  assert.ok(readScriptTestList(TEST_SCRIPTS_LIST, { repoRoot: root }).includes('scripts/changelog-collect.test.cjs'))
 
   // The guard diffs both unreleased sections against the pull request base, so
   // the base commit has to be reachable...
@@ -1401,7 +1417,7 @@ test('the required aggregate fails for incomplete checks and accepts documentati
   const vm = require('node:vm')
   const gate = workflow.jobs['quality-gate']
   assert.equal(gate.if, 'always()')
-  assert.deepEqual(gate.needs, ['changes', 'test', 'macos-test', 'macos-release-rehearsal', 'macos-intel', 'linux-test', 'linux-renderer-v2-browser', 'linux-package', 'audit', 'cli-config-smoke', 'cli-relay-probe', 'upgrade-smoke', 'uninstall-smoke', 'secret-scan', 'vendor-canvas-build', 'vendor-orca-test'])
+  assert.deepEqual(gate.needs, ['changes', 'test', 'macos-test', 'macos-release-rehearsal', 'macos-intel', 'linux-test', 'linux-renderer-v2-browser', 'linux-package', 'audit', 'cli-config-smoke', 'cli-relay-probe', 'upgrade-smoke', 'uninstall-smoke', 'secret-scan', 'vendor-canvas-build', 'vendor-orca-build', 'vendor-orca-test'])
   const source = gate.steps[0].run.split("node <<'NODE'\n")[1].split('\nNODE')[0]
   const run = (source, jobs) => {
     assert.doesNotThrow(() => JSON.stringify(jobs))
@@ -1413,7 +1429,7 @@ test('the required aggregate fails for incomplete checks and accepts documentati
     const upgradeSmoke = 'upgradeSmoke' in smokes ? smokes.upgradeSmoke : 'false'
     const uninstallSmoke = 'uninstallSmoke' in smokes ? smokes.uninstallSmoke : 'false'
     const jobs = { changes: { outputs: { code, macPackaging, upgradeSmoke, uninstallSmoke }, result: changeResult } }
-    for (const name of ['macos-test', 'macos-release-rehearsal', 'macos-intel', 'linux-test', 'linux-renderer-v2-browser', 'linux-package', 'audit', 'cli-config-smoke', 'vendor-canvas-build', 'vendor-orca-test']) {
+    for (const name of ['macos-test', 'macos-release-rehearsal', 'macos-intel', 'linux-test', 'linux-renderer-v2-browser', 'linux-package', 'audit', 'cli-config-smoke', 'vendor-canvas-build', 'vendor-orca-build', 'vendor-orca-test']) {
       jobs[name] = { result: results[name] || 'success' }
     }
     jobs.test = { result: results.test || 'success' }
@@ -1455,10 +1471,12 @@ test('the required aggregate fails for incomplete checks and accepts documentati
   assert.equal(verify('true', 'success', { 'cli-config-smoke': 'cancelled' }), false)
   assert.equal(verify('true', 'success', { 'vendor-canvas-build': 'failure' }), false)
   assert.equal(verify('true', 'success', { 'vendor-canvas-build': 'skipped' }), false)
+  assert.equal(verify('true', 'success', { 'vendor-orca-build': 'failure' }), false)
+  assert.equal(verify('true', 'success', { 'vendor-orca-build': 'skipped' }), false)
   assert.equal(verify('true', 'success', { 'vendor-orca-test': 'failure' }), false)
   assert.equal(verify('true', 'success', { 'vendor-orca-test': 'skipped' }), false)
   const documentationOnly = Object.fromEntries(
-    ['macos-test', 'macos-release-rehearsal', 'macos-intel', 'linux-test', 'linux-renderer-v2-browser', 'linux-package', 'audit', 'cli-config-smoke', 'vendor-canvas-build', 'vendor-orca-test'].map(name => [name, 'skipped']),
+    ['macos-test', 'macos-release-rehearsal', 'macos-intel', 'linux-test', 'linux-renderer-v2-browser', 'linux-package', 'audit', 'cli-config-smoke', 'vendor-canvas-build', 'vendor-orca-build', 'vendor-orca-test'].map(name => [name, 'skipped']),
   )
   assert.equal(verify('false', 'success', documentationOnly), true)
   // G1: a pull request that leaves the packaging inputs alone skips the two
@@ -1572,7 +1590,7 @@ test('a red run on main opens an alert issue from the only job that can write is
   assert.doesNotMatch(JSON.stringify(alert), /secrets\./)
   const { ALERT_JOB } = require('./quality-main-alert.cjs')
   assert.equal(ALERT_JOB, 'main-alert')
-  assert.ok(`${packageJson.scripts['test:scripts']} ${packageJson.scripts['posttest:scripts']}`.includes('scripts/quality-main-alert.test.cjs'))
+  assert.ok(listAllScriptTestSuites(root).all.includes('scripts/quality-main-alert.test.cjs'))
 })
 
 test('change classification does not skip code, workflow, or unknown revisions', () => {
@@ -1719,8 +1737,9 @@ test('the installer smokes run inside quality on the pull requests that touch th
   for (const [name, [output, file]] of Object.entries(calls)) {
     const job = workflow.jobs[name]
     assert.equal(job.uses, `./.github/workflows/${file}`, name)
-    assert.equal(job.needs, 'changes', name)
+    assert.deepEqual(job.needs, ['changes', 'vendor-orca-build'], name)
     assert.equal(job.if, `needs.changes.outputs.${output} == 'true'`, name)
+    assert.deepEqual(job.with, { orca_artifact: 'dist-orca-main' }, name)
     // No secrets: neither smoke reads one, and a call must not hand them over.
     assert.equal(job.secrets, undefined, name)
 
@@ -1749,8 +1768,13 @@ test('the upgrade smoke lets the Windows package under test install the next ver
   const upgrade = YAML.parse(fs.readFileSync(path.join(root, '.github', 'workflows', 'upgrade-smoke.yml'), 'utf8'))
   const self = upgrade.jobs['windows-self-upgrade']
   assert.ok(self, 'windows-self-upgrade must exist')
-  assert.deepEqual(self.needs, upgrade.jobs['windows-upgrade'].needs)
-  assert.equal(self.if, upgrade.jobs['windows-upgrade'].if, 'it must run whenever the old-to-new Windows upgrade runs')
+  assert.deepEqual(self.needs, [...upgrade.jobs['windows-upgrade'].needs, 'vendor-orca-build'])
+  const baseUpgradeIf = upgrade.jobs['windows-upgrade'].if.replace(/\s*\}\}$/, '')
+  assert.equal(
+    self.if,
+    `${baseUpgradeIf} && (needs.vendor-orca-build.result == 'success' || (needs.vendor-orca-build.result == 'skipped' && (inputs.orca_artifact || '') != '')) }}`,
+    'it must run whenever the old-to-new Windows upgrade runs and dist-orca/main is available',
+  )
   assert.equal(self['runs-on'], 'windows-latest')
   assert.equal(self.environment, undefined)
   const steps = self.steps
@@ -1758,6 +1782,10 @@ test('the upgrade smoke lets the Windows package under test install the next ver
   const expected = upgrade.jobs['windows-upgrade'].steps.find((step) => String(step.uses || '').startsWith('actions/download-artifact@'))
   assert.equal(download.with.name, expected.with.name, 'it must test the very package the other legs test')
   assert.equal(download.with.path, 'under-test')
+  const downloads = steps.filter((step) => String(step.uses || '').startsWith('actions/download-artifact@'))
+  assert.equal(downloads.length, 2)
+  assert.equal(downloads[1].with.name, "${{ inputs.orca_artifact || 'dist-orca-main' }}")
+  assert.equal(downloads[1].with.path, 'dist-orca/main')
   const commands = steps.map((step) => step.run).filter((command) => typeof command === 'string')
   const stamp = commands.findIndex((command) => command.includes('npm pkg set "version=$version"'))
   const compile = commands.indexOf('npm run compile')
@@ -1936,7 +1964,7 @@ test('every change, documentation included, is scanned for leaked keys before it
   // pattern wants the expression syntax: the script's own name ends in
   // "secrets.cjs".)
   assert.equal(/\$\{\{[^}]*secrets\./.test(JSON.stringify(job)), false)
-  assert.ok(packageJson.scripts['test:scripts'].includes('scripts/scan-new-commits-for-secrets.test.cjs'))
+  assert.ok(readScriptTestList(TEST_SCRIPTS_LIST, { repoRoot: root }).includes('scripts/scan-new-commits-for-secrets.test.cjs'))
 })
 
 test('packaged Markdown and validation data always require code checks', () => {
@@ -2111,6 +2139,7 @@ const fixtureReadinessConsumers = [
   'scripts/audit/renderer-v2-gap-audit.mjs',
   'e2e/account-commerce-interactions.test.mjs',
   'e2e/maintenance-layout.test.mjs',
+  'e2e/panels-overlays.test.mjs',
   // D-12: the dual-site account smoke waits on the same cold Electron start
   // the Windows runner takes ~16s over, three times per run.
   'e2e/realm-account-smoke.mjs',
@@ -2816,8 +2845,8 @@ test('vendor-canvas-build and 8-shard vendor-orca-test are wired cleanly with pi
   assert.equal(canvasSetupNode.with['node-version'], 22)
   assert.equal(canvasSetupNode.with['package-manager-cache'], false)
   const canvasRuns = canvasJob.steps.map((step) => String(step.run || ''))
-  assert.ok(canvasRuns.some((cmd) => cmd.includes('npx --yes pnpm@12.6.0 install --frozen-lockfile')))
-  assert.ok(canvasRuns.some((cmd) => cmd.includes('npx --yes pnpm@12.6.0 run build:xm')))
+  assert.ok(canvasRuns.some((cmd) => cmd.includes('npx --yes pnpm@12.18.0 install --frozen-lockfile')))
+  assert.ok(canvasRuns.some((cmd) => cmd.includes('npx --yes pnpm@12.18.0 run build:xm')))
   assert.ok(canvasRuns.some((cmd) => cmd.includes('xm-ui-manifest.json') && cmd.includes('manifest.files')))
 
   const orcaJob = workflow.jobs['vendor-orca-test']
@@ -2836,4 +2865,36 @@ test('vendor-canvas-build and 8-shard vendor-orca-test are wired cleanly with pi
   assert.ok(orcaTestStep)
   assert.equal(orcaTestStep.env.ORCA_SHARD, '${{ matrix.shard }}/8')
   assert.ok(orcaJob['timeout-minutes'] > orcaTestStep['timeout-minutes'])
+
+  const orcaBuildJob = workflow.jobs['vendor-orca-build']
+  assert.ok(orcaBuildJob)
+  assert.equal(orcaBuildJob.needs, 'changes')
+  assert.equal(orcaBuildJob.if, "needs.changes.outputs.code == 'true'")
+  assert.equal(orcaBuildJob['runs-on'], 'ubuntu-24.04')
+  const buildSetupNode = orcaBuildJob.steps.find((step) => String(step.uses || '').startsWith('actions/setup-node@'))
+  assert.equal(buildSetupNode.with['node-version'], 24)
+  assert.equal(buildSetupNode.with['package-manager-cache'], false)
+  const buildRuns = orcaBuildJob.steps.map((step) => String(step.run || ''))
+  assert.ok(buildRuns.some((cmd) => cmd.includes('npx --yes pnpm@12.18.0 install --frozen-lockfile --ignore-scripts')))
+  assert.ok(buildRuns.some((cmd) => cmd.includes('node scripts/build-orca-workbench.cjs') && cmd.includes('node scripts/ensure-orca-workbench.cjs')))
+  const orcaUpload = orcaBuildJob.steps.find((step) => String(step.uses || '').startsWith('actions/upload-artifact@'))
+  assert.equal(orcaUpload.with.name, 'dist-orca-main')
+  assert.equal(orcaUpload.with.path, 'dist-orca/main')
+  assert.equal(orcaUpload.with['if-no-files-found'], 'error')
+
+  for (const jobName of ['windows-package', 'macos-test', 'macos-release-rehearsal', 'macos-intel', 'linux-package']) {
+    const downloads = (workflow.jobs[jobName].steps || []).filter((step) => String(step.uses || '').startsWith('actions/download-artifact@'))
+    assert.ok(downloads.some((step) => step.with?.name === 'dist-orca-main' && step.with?.path === 'dist-orca/main'), `${jobName} must download dist-orca-main`)
+  }
+
+  const allowedOrcaArtifactDownloadJobs = new Set(['windows-package', 'macos-test', 'macos-release-rehearsal', 'macos-intel', 'linux-package'])
+  for (const [jobName, job] of Object.entries(workflow.jobs)) {
+    if (allowedOrcaArtifactDownloadJobs.has(jobName)) continue
+    const downloads = (job.steps || []).filter((step) => String(step.uses || '').startsWith('actions/download-artifact@'))
+    assert.equal(
+      downloads.some((step) => step.with?.name === 'dist-orca-main'),
+      false,
+      `${jobName} must NOT download dist-orca-main`,
+    )
+  }
 })

@@ -25,7 +25,7 @@ import { classifyDirectFeedDownloadFailure, classifyDirectFeedFailure, locateDir
 import { verifyUpdatePackageDigest } from '../update-package-digest'
 import { shouldVerifyUpdateSignature, verifyUpdateEntrySignature } from '../update-package-signature'
 import { createUpdateRequestGuard } from '../update-request-guard'
-import { buildUpdateDownloadMeasureLog } from '../update-state-log'
+import { buildServiceStatusVersionLogDetail, buildUpdateDownloadMeasureLog } from '../update-state-log'
 import { installStrictUpdateCodeSignatureVerifier } from '../update-signature'
 import { createSharedDirectRetry, createUpdaterService, updateHandoffBlockedCode, updateHandoffBlockedMessage, updatePreviousInstallFailedMessage, type UpdaterRuntime } from '../updater'
 import { resolveWindowsPowerShellExecutable } from '../windows-elevation'
@@ -408,6 +408,7 @@ export function createUpdateFeed(options: UpdateFeedOptions) {
           runtimeLog.log('info', 'updater', 'service-status.changed', status?.maintenance ? '服务状态文件：正在维护' : '服务状态文件：没在维护', {
             maintenance: Boolean(status?.maintenance),
             toolRouteRewrite: toolRouteRewriteMode,
+            ...buildServiceStatusVersionLogDetail(status, updaterService.getState()),
             ...(status?.accountGroups ? { accountGroups: status.accountGroups } : {}),
             ...(status?.cliModels ? { cliModels: status.cliModels } : {}),
             // 撤回名单、放量、最低版本没签名或签名不对，这几项没采用（D85）：排查「撤回了怎么没生效」先看这一项。

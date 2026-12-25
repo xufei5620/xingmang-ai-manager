@@ -7,8 +7,10 @@ import { chatHistoryDirectoryName } from './ai-chat-history-store'
 import { createHistoryVault } from './history-vault'
 import { accountRealms } from './realm-account'
 import { resolveRealmDataRoots } from './realm-data-roots'
+import { configureRelocatedFolderAccess, setRelocatedFolderPolicy } from './relocated-folders'
 import type { VaultContext, VaultEntry } from './vault-context'
 import { pinVaultCopy, type VaultCopyRecord, type VaultCopyTarget } from './vault-copy'
+import { pinVaultReadPath } from './vault-relocated-roots'
 import { clearLoginAndRemoteRecords } from './uninstall-cleanup'
 import { videoStudioProjectsDirectoryName } from './video-studio-project-store'
 
@@ -19,6 +21,7 @@ const date = '2026-12-01T12:30:00.000Z'
 const hash = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex')
 
 afterEach(() => {
+  setRelocatedFolderPolicy(null)
   vi.restoreAllMocks()
   for (const name of temp.splice(0)) fs.rmSync(name, { recursive: true, force: true })
 })
@@ -226,5 +229,80 @@ describe('exporting independent vault copies', () => {
     })).rejects.toThrow()
     expect(fs.existsSync(path.join(context.userData, 'v1'))).toBe(false)
     expect(committed).toEqual([])
+  })
+
+  it.runIf(process.platform === 'win32')('2635-8: inspects and exports legacy works from a relocated userData junction only in same-user mode', async () => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'xm-vault-relocated-history-')))
+    temp.push(root)
+    const home = path.join(root, 'Users', 'alice')
+    const movedDrive = path.join(root, 'D-Drive')
+    const movedUserData = path.join(movedDrive, '星芒AI管理工具')
+    const logicalUserData = path.join(home, 'AppData', 'Roaming', '星芒AI管理工具')
+    const customRoot = path.join(root, 'export-media')
+    const outputRoot = path.join(home, 'Documents', 'XingmangAI')
+    fs.mkdirSync(path.dirname(logicalUserData), { recursive: true })
+    fs.mkdirSync(movedUserData, { recursive: true })
+    fs.mkdirSync(path.join(customRoot, 'xm-account', 'user-7'), { recursive: true })
+    fs.symlinkSync(movedUserData, logicalUserData, 'junction')
+
+    configureRelocatedFolderAccess('same-user', { homeDirectory: home })
+    expect(() => pinVaultReadPath(logicalUserData, 'userData', 'trusted-only')).toThrow()
+    const pinnedUserData = pinVaultReadPath(logicalUserData, 'userData', 'same-user')
+    expect(pinnedUserData.path).toBe(fs.realpathSync.native(movedUserData))
+
+    const { origin, siteId } = accountRealms['xm-account']
+    const paths = resolveRealmDataRoots(pinnedUserData.path, 'xm-account')
+    const id = randomUUID()
+    const projectFile = path.join(paths.canvasProjectsDirectory, 'user-7', `${id}.json`)
+    fs.mkdirSync(path.dirname(projectFile), { recursive: true })
+    fs.writeFileSync(projectFile, JSON.stringify({
+      version: 3, id, createdAt: date, updatedAt: date, lastOpenedAt: date,
+      workflow: {
+        schemaVersion: 2, name: '搬家画布原件', edges: [],
+        nodes: [{
+          id: 'source', kind: 'image-input', definitionVersion: 1, position: { x: 0, y: 0 },
+          data: { model: '', prompt: '', result: { kind: 'image', assetId: image } },
+        }],
+      },
+    }))
+    const assetFile = path.join(outputRoot, 'user-7', '2026-12-01', `xingmang-${image}.png`)
+    fs.mkdirSync(path.dirname(assetFile), { recursive: true })
+    fs.writeFileSync(assetFile, png)
+
+    const committed: VaultCopyRecord[] = []
+    const vault = createHistoryVault({
+      identity: { siteId, realmId: 'xm-account', accountOrigin: origin, userId: '7', sessionRevision: 1 },
+      userData: pinnedUserData.path,
+      legacyOutputRoot: outputRoot,
+      assertCurrent: pinnedUserData.assertCurrent,
+    })
+    const items = await vault.inspect()
+    const canvas = items.find((entry) => entry.kind === 'canvas')!
+    expect(canvas).toMatchObject({ kind: 'canvas', title: '搬家画布原件', state: 'ready' })
+
+    const record = await vault.exportCopy(canvas, {
+      customRoot, siteId, userId: '7',
+      assertActive() {},
+      async withLock(work) {
+        return work({
+          assertHeld() {},
+          register(entry) { committed.push(entry); return true },
+        })
+      },
+    }, async () => true)
+    expect(committed).toEqual([record])
+
+    // Swapping the relocated userData junction mid-confirmation must abort export
+    await expect(vault.exportCopy(canvas, {
+      customRoot, siteId, userId: '7',
+      assertActive() {},
+      async withLock(work) {
+        return work({ assertHeld() {}, register: () => true })
+      },
+    }, async () => {
+      fs.unlinkSync(logicalUserData)
+      fs.mkdirSync(logicalUserData)
+      return true
+    })).rejects.toThrow('历史记录位置已变化')
   })
 })

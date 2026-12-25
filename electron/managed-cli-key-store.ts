@@ -1,14 +1,17 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { currentAccountGroupName, isProviderId, providerIds, resolveManagedCliKeyProfiles, type ProviderId } from './catalog'
 import { isManagedCliGroupName } from './managed-cli-groups'
 import type { SafeStorageLike } from './account-session-store'
 import { inspectSafeStorageBackend, safeStoragePlaintextMessage, type CredentialPersistence } from './safe-storage-backend'
+import { resolveRelocatedPath } from './relocated-folders'
 import {
+  assertSafeDataFile,
   ensureSafeDataDirectory,
   readSafeUtf8File,
   removeSafeDataFile,
+  renameWithTransientRetry,
   writeAtomicSafeUtf8File,
 } from './safe-local-data'
 import { isRecord } from './input-guards'
@@ -18,6 +21,7 @@ const MAX_FILE_BYTES = 64 * 1024
 const MAX_CACHED_ACCOUNTS = 16
 const FILE_LABEL = '托管工具密钥'
 const MAX_QUARANTINED_RECORDS = 3
+const STORAGE_UNAVAILABLE = '系统安全存储不可用，无法保存托管密钥'
 // 换掉的那几把记几条：连着换两次组、中间都没写进配置，也还认得出最早那把。
 const MAX_REPLACED_KEYS = 3
 
@@ -258,9 +262,16 @@ export function isPersistedManagedCliKeys(value: unknown, siteId: 'solov' | 'sol
 
 export function encodePersistedManagedCliKeys(
   data: PersistedManagedCliKeys,
-  storage: Pick<SafeStorageLike, 'encryptString'>,
+  storage: Pick<SafeStorageLike, 'encryptString' | 'decryptString'>,
 ): string {
-  return storage.encryptString(JSON.stringify(data)).toString('base64')
+  const plain = JSON.stringify(data)
+  try {
+    const bytes = storage.encryptString(plain)
+    if (bytes.length > 0 && storage.decryptString(bytes) === plain) return bytes.toString('base64')
+  } catch {
+    // 系统错误可能包含输入内容，不能直接返回。
+  }
+  throw new Error(STORAGE_UNAVAILABLE)
 }
 
 export function decodePersistedManagedCliKeys(
@@ -294,8 +305,10 @@ export function decodePersistedManagedCliKeys(
 export class ManagedCliKeyCacheCorruptError extends Error {}
 
 export class ManagedCliKeyStore {
-  private writeQueue: Promise<void> = Promise.resolve()
+  private operationQueue: Promise<void> = Promise.resolve()
+  // 调用方捕获的是本实例的变更次数。首次读到磁盘版本只建立基线，不能使重启后的首次重试过期。
   private revision = 0
+  private knownDiskRevision?: number
   // Session-only: the record this store would have written, so switching
   // accounts within one run still reuses keys instead of signing new ones.
   private sessionRecord: PersistedManagedCliKeys | null = null
@@ -312,9 +325,7 @@ export class ManagedCliKeyStore {
   }
 
   async read(userId: number): Promise<StoredManagedCliKey[]> {
-    this.assertEncryptionAvailable()
-    await this.writeQueue.catch(() => undefined)
-    const record = await this.readRecord()
+    const record = await this.readQueuedRecord()
     const account = record?.accounts.find((entry) => entry.userId === userId)
     return account ? this.accountKeys(account) : []
   }
@@ -324,9 +335,7 @@ export class ManagedCliKeyStore {
    * 手上的要是上一个账号给这个工具的那把，跟着换。读法同 read。
    */
   async readOtherAccounts(userId: number): Promise<{ userId: number; keys: StoredManagedCliKey[] }[]> {
-    this.assertEncryptionAvailable()
-    await this.writeQueue.catch(() => undefined)
-    const record = await this.readRecord()
+    const record = await this.readQueuedRecord()
     return record?.accounts.filter((entry) => entry.userId !== userId)
       .map((entry) => ({ userId: entry.userId, keys: this.accountKeys(entry) })) ?? []
   }
@@ -352,19 +361,22 @@ export class ManagedCliKeyStore {
     userId: number,
     keys: readonly StoredManagedCliKey[],
     expectedRevision?: number,
+    keepRecovered?: (entry: StoredManagedCliKey) => boolean,
   ): Promise<boolean> {
     return this.enqueue(async () => {
+      // A stale caller must not move any files. Recheck after reading, since a
+      // different instance may have changed the persisted revision as well.
+      if (expectedRevision !== undefined && expectedRevision !== this.revision) return false
       this.assertEncryptionAvailable()
-      let existing: PersistedManagedCliKeys | null = null
-      try {
-        existing = await this.readRecord()
-      } catch (error) {
-        if (!(error instanceof ManagedCliKeyCacheCorruptError)) throw error
-        await this.quarantineCorruptRecord()
-      }
+      const existing = await this.readForSave()
       if (expectedRevision !== undefined && expectedRevision !== this.revision) return false
       const previous = existing?.accounts.find((entry) => entry.userId === userId)
-      const account = persistedAccount(userId, keys, previous, readManagedSkillKeys(previous?.skillKeys))
+      // 只有初次读取失败的调用方才要求保留恢复出来的其他工具。正常保存仍是完整替换。
+      const recovered = previous && keepRecovered
+        ? this.accountKeys(previous).filter((entry) =>
+          !keys.some((key) => key.provider === entry.provider) && keepRecovered(entry))
+        : []
+      const account = persistedAccount(userId, [...keys, ...recovered], previous, readManagedSkillKeys(previous?.skillKeys))
       const accounts = [
         account,
         ...(existing?.accounts.filter((entry) => entry.userId !== userId) ?? []),
@@ -372,11 +384,12 @@ export class ManagedCliKeyStore {
       const record: PersistedManagedCliKeys = {
         version: CURRENT_VERSION,
         siteId: this.siteId,
-        revision: this.revision + 1,
+        revision: (this.knownDiskRevision ?? 0) + 1,
         accounts,
       }
       await this.writeRecord(record)
-      this.revision = record.revision ?? this.revision + 1
+      this.knownDiskRevision = record.revision
+      this.revision += 1
       return true
     })
   }
@@ -384,9 +397,7 @@ export class ManagedCliKeyStore {
   /** 读不到、读坏了、认不出都当这台电脑上还没查过：多问一次服务端而已。 */
   async readGroupCheck(userId: number): Promise<ManagedCliGroupCheck | undefined> {
     try {
-      this.assertEncryptionAvailable()
-      await this.writeQueue.catch(() => undefined)
-      const record = await this.readRecord()
+      const record = await this.readQueuedRecord()
       return readManagedCliGroupCheck(record?.accounts.find((entry) => entry.userId === userId)?.groupCheck)
     } catch {
       return undefined
@@ -413,9 +424,7 @@ export class ManagedCliKeyStore {
   /** 画图技能上次记下的那两把。读不到、读坏了、认不出都当没记过：开机同步照旧取一次明文而已。 */
   async readSkillKeys(userId: number): Promise<ManagedSkillKeys | undefined> {
     try {
-      this.assertEncryptionAvailable()
-      await this.writeQueue.catch(() => undefined)
-      const record = await this.readRecord()
+      const record = await this.readQueuedRecord()
       return readManagedSkillKeys(record?.accounts.find((entry) => entry.userId === userId)?.skillKeys)
     } catch {
       return undefined
@@ -464,50 +473,105 @@ export class ManagedCliKeyStore {
       const updated: PersistedManagedCliKeys = {
         version: CURRENT_VERSION,
         siteId: this.siteId,
-        revision: this.revision + 1,
+        revision: (this.knownDiskRevision ?? 0) + 1,
         accounts: record.accounts.map((entry) => entry.userId === userId
           ? persistedAccount(userId, entry.keys.filter((key) => key.id !== keyId), entry, remainingSkillKeys)
           : entry),
       }
       await this.writeRecord(updated)
-      this.revision = updated.revision ?? this.revision + 1
+      this.knownDiskRevision = updated.revision
+      this.revision += 1
+    })
+  }
+
+  // Reads update knownDiskRevision too. A read finishing after the next save
+  // would otherwise put the previous disk revision back into this instance.
+  private readQueuedRecord(): Promise<PersistedManagedCliKeys | null> {
+    return this.enqueue(() => {
+      this.assertEncryptionAvailable()
+      return this.readRecord()
     })
   }
 
   private async readRecord(): Promise<PersistedManagedCliKeys | null> {
     if (this.persistence === 'session-only') return this.sessionRecord && structuredClone(this.sessionRecord)
     const content = await readSafeUtf8File(this.filePath, FILE_LABEL, MAX_FILE_BYTES)
-    if (content === null) return null
-    const record = decodePersistedManagedCliKeys(content, this.storage, this.siteId)
-    if (!record) throw new ManagedCliKeyCacheCorruptError('本地托管密钥配置已损坏或无法解密')
-    this.revision = Math.max(this.revision, record.revision ?? 0)
+    const record = content === null ? null : decodePersistedManagedCliKeys(content, this.storage, this.siteId)
+    if (content !== null && !record) throw new ManagedCliKeyCacheCorruptError('本地托管密钥配置已损坏或无法解密')
+    const diskRevision = record?.revision ?? 0
+    if (this.knownDiskRevision !== undefined && diskRevision !== this.knownDiskRevision) this.revision += 1
+    this.knownDiskRevision = diskRevision
     return record
   }
 
-  private async quarantineCorruptRecord(): Promise<void> {
+  private async readForSave(): Promise<PersistedManagedCliKeys | null> {
     try {
-      const quarantine = `${this.filePath}.corrupt-${Date.now()}`
-      await fs.promises.rename(this.filePath, quarantine)
-    } catch {
-      // A missing or locked cache is still recoverable on the next save.
+      return await this.readRecord()
+    } catch (error) {
+      if (!(error instanceof ManagedCliKeyCacheCorruptError)) throw error
     }
-    await this.pruneQuarantinedRecords()
+    // A transient OS failure does not establish that the file is corrupt.
+    this.assertEncryptionAvailable()
+    try {
+      const probe = `xingmang-cli-key-probe:${randomUUID()}`
+      if (this.storage.decryptString(this.storage.encryptString(probe)) !== probe) throw new Error()
+    } catch {
+      throw new Error(STORAGE_UNAVAILABLE)
+    }
+    // Pin the file being rechecked. A competing writer can replace it during
+    // the read or while Windows is holding it open between rename attempts.
+    const source = resolveRelocatedPath(this.filePath)
+    const original = assertSafeDataFile(source, FILE_LABEL) ? fs.lstatSync(source, { bigint: true }) : null
+    // The original record may be readable again by the time the probe succeeds.
+    try {
+      return await this.readRecord()
+    } catch (error) {
+      if (!(error instanceof ManagedCliKeyCacheCorruptError)) throw error
+      this.assertEncryptionAvailable()
+      await this.quarantineCorruptRecord(source, original)
+      // Another instance may already have rebuilt the cache during cleanup.
+      return assertSafeDataFile(source, FILE_LABEL) ? this.readRecord() : null
+    }
+  }
+
+  private async quarantineCorruptRecord(source: string, original: fs.BigIntStats | null): Promise<void> {
+    const quarantine = `${source}.corrupt-${Date.now()}-${randomUUID()}`
+    try {
+      await renameWithTransientRetry(source, quarantine, () => {
+        if (!original || resolveRelocatedPath(this.filePath) !== source) throw new Error()
+        if (!assertSafeDataFile(source, FILE_LABEL) || assertSafeDataFile(quarantine, FILE_LABEL)) throw new Error()
+        const current = fs.lstatSync(source, { bigint: true })
+        if (
+          current.dev !== original.dev || current.ino !== original.ino || current.size !== original.size ||
+          current.ctimeNs !== original.ctimeNs || current.mtimeNs !== original.mtimeNs
+        ) throw new Error()
+      })
+    } catch {
+      // Never replace a cache we failed to preserve.
+      throw new Error('本地托管密钥配置暂时无法备份，请稍后重试')
+    }
+    await this.pruneQuarantinedRecords(quarantine)
   }
 
   // Quarantined copies still hold real API Keys, so they are kept for support
   // but never without a bound.
-  private async pruneQuarantinedRecords(): Promise<void> {
+  private async pruneQuarantinedRecords(latest: string): Promise<void> {
     try {
-      const directory = path.dirname(this.filePath)
+      if (!assertSafeDataFile(latest, FILE_LABEL)) return
+      const directory = path.dirname(latest)
+      const latestName = path.basename(latest)
       const prefix = `${path.basename(this.filePath)}.corrupt-`
       const stale = (await fs.promises.readdir(directory))
         .flatMap((name) => {
-          if (!name.startsWith(prefix)) return []
-          const stamp = Number(name.slice(prefix.length))
+          if (!name.startsWith(prefix) || name === latestName) return []
+          // Older builds used only the timestamp. Never prune unrelated files.
+          const match = /^(\d+)(?:-[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12})?$/.exec(name.slice(prefix.length))
+          if (!match) return []
+          const stamp = Number(match[1])
           return Number.isSafeInteger(stamp) && stamp > 0 ? [{ name, stamp }] : []
         })
         .sort((left, right) => right.stamp - left.stamp)
-        .slice(MAX_QUARANTINED_RECORDS)
+        .slice(MAX_QUARANTINED_RECORDS - 1)
       // removeSafeDataFile re-validates the path, so a symlink planted under
       // the quarantine name is left in place rather than followed.
       for (const entry of stale) {
@@ -520,10 +584,13 @@ export class ManagedCliKeyStore {
 
   private assertEncryptionAvailable(): void {
     if (this.persistence === 'session-only') return
-    const backend = inspectSafeStorageBackend(this.storage)
-    if (backend === 'unavailable') {
-      throw new Error('系统安全存储不可用，无法保存托管密钥')
+    let backend: ReturnType<typeof inspectSafeStorageBackend>
+    try {
+      backend = inspectSafeStorageBackend(this.storage)
+    } catch {
+      throw new Error(STORAGE_UNAVAILABLE)
     }
+    if (backend === 'unavailable') throw new Error(STORAGE_UNAVAILABLE)
     if (backend === 'plaintext') throw new Error(safeStoragePlaintextMessage('托管密钥'))
   }
 
@@ -533,17 +600,16 @@ export class ManagedCliKeyStore {
       this.sessionRecord = structuredClone(record)
       return
     }
+    this.assertEncryptionAvailable()
+    const encoded = encodePersistedManagedCliKeys(record, this.storage)
+    this.assertEncryptionAvailable()
     ensureSafeDataDirectory(path.dirname(this.filePath), FILE_LABEL)
-    await writeAtomicSafeUtf8File(
-      this.filePath,
-      encodePersistedManagedCliKeys(record, this.storage),
-      FILE_LABEL,
-    )
+    await writeAtomicSafeUtf8File(this.filePath, encoded, FILE_LABEL)
   }
 
   private enqueue<T>(operation: () => Promise<T>): Promise<T> {
-    const next = this.writeQueue.then(operation, operation)
-    this.writeQueue = next.then(() => undefined, () => undefined)
+    const next = this.operationQueue.then(operation, operation)
+    this.operationQueue = next.then(() => undefined, () => undefined)
     return next
   }
 }

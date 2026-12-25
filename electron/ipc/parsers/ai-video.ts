@@ -37,7 +37,12 @@ function isPlanAspect(value: unknown): value is VideoStudioPlanAspect {
 }
 
 export function parseAiVideoGenerateInput(value: unknown): AiVideoGenerationInput {
-  return parseVideoGenerateInput(value, { video: '视频', miniMax: 'MiniMax', references: 'images' })
+  const labels = { video: '视频', miniMax: 'MiniMax', references: 'images' } as const
+  // 只有主窗口能标记原号重试，画布共用的字段白名单不变。
+  if (!isRecord(value) || !Object.hasOwn(value, 'recoveryRetry')) return parseVideoGenerateInput(value, labels)
+  const { recoveryRetry, ...request } = value
+  if (typeof recoveryRetry !== 'boolean') throw new Error('视频重试标记格式错误')
+  return { ...parseVideoGenerateInput(request, labels), recoveryRetry }
 }
 
 export function parseAiVideoAssetId(value: unknown): string {

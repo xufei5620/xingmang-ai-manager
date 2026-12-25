@@ -591,7 +591,7 @@ const methods = {
     return { startTimestamp: input.startTimestamp ?? 0, endTimestamp: input.endTimestamp ?? 0, buckets: [], models: [], quota, count: quota ? 3 : 0, tokens: quota * 2, discardedCount: 0, coverage: 'range' as const }
   },
   // 个人中心一打开就是账号概览，「我的订阅」卡读一次。这里没有订阅。
-  getAccountSubscriptionSelf: async () => ({ billingPreference: null, activeSubscriptions: [], allSubscriptions: [] }),
+  getAccountSubscriptionSelf: async () => ({ billingPreference: 'subscription_first', activeSubscriptions: [], allSubscriptions: [] }),
   getAccountSubscriptionPlans: async () => [],
   // 主进程替用户绕开连不上的代理：改成直连以后余额照常读得到（只演这一种结果）。
   bypassBrokenProxy: async () => {
@@ -1453,7 +1453,7 @@ const methods = {
     decloudActive: true,
     blockedCloudAttempts: 0,
     dbOpen: session.authenticated ? true : null,
-    message: session.authenticated ? '工作台隔离后端连接正常' : '工作台尚未挂载就绪',
+    message: session.authenticated ? '工作台连接正常' : '工作台尚未连接就绪',
   }),
 } satisfies Partial<XingmangApi>
 const eventNames = new Set(Object.keys(ipcEventChannels))

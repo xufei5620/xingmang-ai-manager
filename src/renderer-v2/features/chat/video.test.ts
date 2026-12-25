@@ -161,6 +161,22 @@ describe('v2 chat video settling', () => {
     expect(chatVideoRetry(failed)).toEqual({ kind: 'resume', requestId: 'request-video-1' })
   })
 
+  it('keeps the original id on recovery errors and marks only requests reusing that id', () => {
+    const requestId = 'request-video-1'
+    const settings = videoConversation().settings
+    const review = '这笔作品待核对，已保留原记录。请勿重新提交，以免重复扣费。'
+    const uncertain = settleChatVideo({ ...waiting(), video: { requestId, unconfirmed: true } }, review)
+    expect(uncertain).toMatchObject({ status: 'error', error: review, video: { requestId, unconfirmed: true } })
+    const retry = chatVideoRetry(uncertain)
+    expect(retry).toEqual({ kind: 'reuse', requestId })
+    expect(buildChatVideoRequest(settings, '橘猫', undefined, requestId, retry)).toMatchObject({ requestId, recoveryRetry: true })
+    const pending = chatVideoRetry(settleChatVideo(waiting(), review))
+    expect(pending).toEqual({ kind: 'resume', requestId })
+    expect(buildChatVideoRequest(settings, '橘猫', undefined, requestId, pending)).toMatchObject({ requestId, recoveryRetry: true })
+    expect(buildChatVideoRequest(settings, '橘猫', undefined, 'fresh', pending)).not.toHaveProperty('recoveryRetry')
+    expect(buildChatVideoRequest(settings, '橘猫', undefined, 'fresh', { kind: 'fresh' })).not.toHaveProperty('recoveryRetry')
+  })
+
   it('forgets the request id once the main process says there is no such job', () => {
     const missing = settleChatVideo(waiting(), chatVideoFailedMessage, true)
     expect(missing).toMatchObject({ status: 'error', error: chatVideoFailedMessage, video: {} })

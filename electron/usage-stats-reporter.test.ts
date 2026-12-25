@@ -12,6 +12,7 @@ beforeEach(async () => {
 })
 
 afterEach(async () => {
+  vi.unstubAllGlobals()
   vi.useRealTimers()
   await fs.promises.rm(directory, { recursive: true, force: true })
 })
@@ -237,18 +238,58 @@ describe('usage stats reporter', () => {
   })
 
   it('waits before the first send and retries sooner after a failure', async () => {
+    const initialDelayMs = 1000
+    const realTimeout = globalThis.setTimeout
+    const realClearTimeout = globalThis.clearTimeout
+    const realTimers = new WeakSet<NodeJS.Timeout>()
     vi.useFakeTimers()
+    const clockTimeout = globalThis.setTimeout
+    const clockClearTimeout = globalThis.clearTimeout
+    // Windows may briefly lock a file. A short rename retry must still run
+    // while the test waits for real I/O with the reporter clock stopped.
+    vi.stubGlobal('setTimeout', (callback: (...args: unknown[]) => void, ms = 0, ...args: unknown[]) => {
+      if (ms >= initialDelayMs) return clockTimeout(callback, ms, ...args)
+      const timer = realTimeout(callback, ms, ...args)
+      realTimers.add(timer)
+      return timer
+    })
+    vi.stubGlobal('clearTimeout', (timer: NodeJS.Timeout) => {
+      const cancel = realTimers.has(timer) ? realClearTimeout : clockClearTimeout
+      cancel(timer)
+    })
     const fetch = fakeFetch((_url, calls) => (calls <= 2 ? new TypeError('fetch failed') : new Response('', { status: 404 })))
-    const { reporter } = reporterWith({ fetchImpl: fetch.fetchImpl, initialDelayMs: 1000, retryDelayMs: 5000, intervalMs: 60_000 })
+    let finishFailures: () => void
+    const bothFailed = new Promise<void>((resolve) => { finishFailures = resolve })
+    const { reporter, filePath } = reporterWith({
+      fetchImpl: fetch.fetchImpl,
+      initialDelayMs,
+      retryDelayMs: 5000,
+      intervalMs: 60_000,
+      onSendFailure: () => { if (fetch.calls.length === 2) finishFailures() },
+    })
+    // idle() waits for queued disk writes, not the fetch. Let ready callbacks
+    // run without stepping past the clock boundary under test.
+    async function advance(ms: number) {
+      await vi.advanceTimersByTimeAsync(ms)
+      await reporter.idle()
+      await vi.advanceTimersByTimeAsync(0)
+    }
     reporter.start()
-    await vi.advanceTimersByTimeAsync(999)
+    await advance(999)
     expect(fetch.calls).toHaveLength(0)
-    await vi.advanceTimersByTimeAsync(1)
-    await vi.waitFor(() => expect(fetch.calls).toHaveLength(2))
-    await vi.advanceTimersByTimeAsync(5000)
-    await vi.waitFor(() => expect(fetch.calls).toHaveLength(3))
+    await advance(1)
+    await bothFailed
+    expect(fetch.calls).toHaveLength(2)
+    // runOnce schedules the retry after the second failure callback returns.
+    await vi.advanceTimersByTimeAsync(0)
+    await advance(4999)
+    expect(fetch.calls).toHaveLength(2)
+    await advance(1)
+    expect(fetch.calls).toHaveLength(3)
+    await reporter.idle()
+    expect(readState(filePath).lastSentDay).toBe('20261027')
     reporter.stop()
-    await vi.advanceTimersByTimeAsync(120_000)
+    await advance(120_000)
     expect(fetch.calls).toHaveLength(3)
   })
 })

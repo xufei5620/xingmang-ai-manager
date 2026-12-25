@@ -313,6 +313,8 @@ module.exports = {
     'dist-canvas/**/*',
     // Standalone LGPL-3.0 utilityProcess worker bundle (scripts/build-codexhost.cjs).
     'dist-codexhost/**/*',
+    // Declouded Orca workbench utilityProcess runtime (scripts/ensure-orca-workbench.cjs).
+    'dist-orca/**/*',
     // 主进程只读这两种图标。SVG 由 Vite 打进渲染产物，.icns 只在构建 Mac 包时使用。
     'assets/brand/v3/*.{png,ico}',
     // 技能、项目说明、状态行和钩子只放在下方 extraResources，避免在 app.asar 里重复收录。

@@ -135,6 +135,12 @@
   Var xingmangVerifiedEntries
 !endif
 
+# 升级校验核对主程序与卸载程序必选项时使用的期望名。本版与卸载器用当前包的
+# ${APP_EXECUTABLE_FILENAME} / ${UNINSTALL_FILENAME}；0.2.19–0.2.27 由
+# xingmangPreviousPackage 改写成当时写死的文件名，不随 1.0 改名变化。
+Var xingmangManifestExecutable
+Var xingmangManifestUninstaller
+
 # 从「名字|名字|」队首取一个完整名字。空项、缺结束符或名单耗尽都不能组成删除路径。
 !macro xingmangTakePackageName SOURCE RESULT
   StrCpy ${RESULT} ""
@@ -154,8 +160,11 @@
 !macroend
 
 # 旧卸载器按当时的安装包删文件，不能拿新包清单代替。按各发行标签锁定的 Electron
-# Windows 发行包顶层目录及打包时的重命名记录，版本号与卸载命令读同一注册表项。
+# Windows 发行包顶层目录及当时实际发布的可执行文件与卸载程序名，版本号与卸载命令读同一注册表项。
+# 老版本的清单写死当时发布的文件名（星芒AI管理工具.exe / Uninstall 星芒AI管理工具.exe），
+# 不要跟着现在的程序名（${APP_EXECUTABLE_FILENAME} / ${UNINSTALL_FILENAME}）变。
 # 文件布局变化时在这里保留上一个发行包的名单，不能把不同版的文件名混起来放行。
+# 0.2.28 发出后把它的清单也加进去，用真实安装包核对。
 !define XINGMANG_HISTORY_43 "|LICENSE.electron.txt|LICENSES.chromium.html|chrome_100_percent.pak|chrome_200_percent.pak|d3dcompiler_47.dll|dxcompiler.dll|dxil.dll|ffmpeg.dll|icudtl.dat|libEGL.dll|libGLESv2.dll|locales|resources|resources.pak|snapshot_blob.bin|v8_context_snapshot.bin|vk_swiftshader.dll|vk_swiftshader_icd.json|vulkan-1.dll|"
 !define XINGMANG_HISTORY_45 "|LICENSE.electron.txt|LICENSES.chromium.html|chrome_100_percent.pak|chrome_200_percent.pak|d3dcompiler_47.dll|dxcompiler.dll|electron_wer.dll|ffmpeg.dll|icudtl.dat|locales|resources|resources.pak|snapshot_blob.bin|v8_context_snapshot.bin|vk_swiftshader.dll|vk_swiftshader_icd.json|vulkan-1.dll|"
 
@@ -164,16 +173,22 @@
   ${OrIf} $R9 == "0.2.20"
   ${OrIf} $R9 == "0.2.21"
   ${OrIf} $R9 == "0.2.22"
-    StrCpy $R3 "${XINGMANG_HISTORY_43}${APP_EXECUTABLE_FILENAME}|${UNINSTALL_FILENAME}|"
+    StrCpy $R3 "${XINGMANG_HISTORY_43}星芒AI管理工具.exe|Uninstall 星芒AI管理工具.exe|"
+    StrCpy $xingmangManifestExecutable "星芒AI管理工具.exe"
+    StrCpy $xingmangManifestUninstaller "Uninstall 星芒AI管理工具.exe"
     StrCpy $R8 "legacy"
   ${ElseIf} $R9 == "0.2.23"
   ${OrIf} $R9 == "0.2.24"
-    StrCpy $R3 "${XINGMANG_HISTORY_45}${APP_EXECUTABLE_FILENAME}|${UNINSTALL_FILENAME}|"
+    StrCpy $R3 "${XINGMANG_HISTORY_45}星芒AI管理工具.exe|Uninstall 星芒AI管理工具.exe|"
+    StrCpy $xingmangManifestExecutable "星芒AI管理工具.exe"
+    StrCpy $xingmangManifestUninstaller "Uninstall 星芒AI管理工具.exe"
     StrCpy $R8 "legacy"
   ${ElseIf} $R9 == "0.2.25"
   ${OrIf} $R9 == "0.2.26"
   ${OrIf} $R9 == "0.2.27"
-    StrCpy $R3 "${XINGMANG_HISTORY_45}${APP_EXECUTABLE_FILENAME}|${UNINSTALL_FILENAME}|"
+    StrCpy $R3 "${XINGMANG_HISTORY_45}星芒AI管理工具.exe|Uninstall 星芒AI管理工具.exe|"
+    StrCpy $xingmangManifestExecutable "星芒AI管理工具.exe"
+    StrCpy $xingmangManifestUninstaller "Uninstall 星芒AI管理工具.exe"
   ${EndIf}
 !macroend
 
@@ -203,6 +218,8 @@
   !ifdef UNINSTALLER_ICON
     StrCpy $R3 "$R3uninstallerIcon.ico|"
   !endif
+  StrCpy $xingmangManifestExecutable "${APP_EXECUTABLE_FILENAME}"
+  StrCpy $xingmangManifestUninstaller "${UNINSTALL_FILENAME}"
   StrCpy $R8 "current"
   !ifndef BUILD_UNINSTALLER
     !insertmacro xingmangPreviousPackage
@@ -269,11 +286,11 @@
     !ifndef BUILD_UNINSTALLER
       !insertmacro xingmangCheckLegacyFile ${ROOT}
     !endif
-    ${If} $R6 == "${APP_EXECUTABLE_FILENAME}"
+    ${If} $R6 == $xingmangManifestExecutable
       IntOp $R8 $R8 | 1
     ${ElseIf} $R6 == "resources"
       IntOp $R8 $R8 | 2
-    ${ElseIf} $R6 == "${UNINSTALL_FILENAME}"
+    ${ElseIf} $R6 == $xingmangManifestUninstaller
       IntOp $R8 $R8 | 4
     ${EndIf}
     !ifdef BUILD_UNINSTALLER
@@ -331,8 +348,11 @@
         ${EndIf}
 
         # 本程序自己的旧版本：升级覆盖必须照常可行，所以先认安装标记。
+        # 老版本（0.2.19–0.2.27）在磁盘上是当时发布的文件名，1.0 改名后覆盖老版本目录时也要放行。
         ${If} ${FileExists} "$R0\${APP_EXECUTABLE_FILENAME}"
         ${OrIf} ${FileExists} "$R0\${UNINSTALL_FILENAME}"
+        ${OrIf} ${FileExists} "$R0\星芒AI管理工具.exe"
+        ${OrIf} ${FileExists} "$R0\Uninstall 星芒AI管理工具.exe"
           !ifdef INSTALL_MODE_PER_ALL_USERS
             Push $R0
             Call xingmangLockInstallDirectory
@@ -540,6 +560,11 @@
       xingmangOldUninstallRetry:
         nsExec::Exec `"$SYSDIR\taskkill.exe" /F /IM "${APP_EXECUTABLE_FILENAME}"`
         Pop $R0
+        !if "${APP_EXECUTABLE_FILENAME}" != "星芒AI管理工具.exe"
+          # 1.0 改名后升级 0.2.19–0.2.27：旧版还开着时进程名仍是当时的星芒AI管理工具.exe。
+          nsExec::Exec `"$SYSDIR\taskkill.exe" /F /IM "星芒AI管理工具.exe"`
+          Pop $R0
+        !endif
         # 被结束的进程占着的文件要等它真退了才放开。
         Sleep 1000
         Push "SHELL_CONTEXT"

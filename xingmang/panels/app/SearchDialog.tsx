@@ -1,0 +1,79 @@
+import { useState, type KeyboardEvent } from 'react'
+import emptyBird from '../assets/illustrations/empty-bird.png'
+import { classNames } from '../ui/class-names'
+import { Dialog } from '../ui/Dialog'
+import { Icon, type IconName } from '../ui/Icon'
+
+export interface SearchEntry {
+  id: string
+  label: string
+  icon: IconName
+  /** 名字里没有、但客户可能会搜的词。 */
+  keywords?: string
+}
+
+const maximumResults = 7
+
+export function matchSearchEntries(entries: ReadonlyArray<SearchEntry>, query: string): ReadonlyArray<SearchEntry> {
+  const wanted = query.trim().toLowerCase()
+  if (!wanted) return entries.slice(0, maximumResults)
+  return entries.filter(({ label, keywords }) => label.toLowerCase().includes(wanted) || keywords?.toLowerCase().includes(wanted)).slice(0, maximumResults)
+}
+
+export function SearchDialog({ entries, onOpen, onClose }: { entries: ReadonlyArray<SearchEntry>; onOpen(id: string): void; onClose(): void }) {
+  const [query, setQuery] = useState('')
+  const [highlighted, setHighlighted] = useState(0)
+  const matches = matchSearchEntries(entries, query)
+  const current = Math.min(highlighted, matches.length - 1)
+
+  function chooseByKeyboard(event: KeyboardEvent<HTMLInputElement>) {
+    if (event.nativeEvent.isComposing || matches.length === 0) return
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault()
+      setHighlighted((current + (event.key === 'ArrowDown' ? 1 : -1) + matches.length) % matches.length)
+    } else if (event.key === 'Enter') {
+      const chosen = matches[current]
+      if (chosen) onOpen(chosen.id)
+    }
+  }
+
+  return (
+    <Dialog label="搜索" width={580} topPercent={13.34} className="xm-search" closeOnScrim onClose={onClose}>
+      <label className="xm-search-input">
+        <Icon name="search" size={19} />
+        <input
+          data-autofocus
+          role="combobox"
+          aria-expanded
+          aria-controls="xm-search-results"
+          aria-activedescendant={matches[current] && `xm-search-${matches[current].id}`}
+          placeholder="搜索页面、设置和对话"
+          value={query}
+          onChange={(event) => {
+            setQuery(event.target.value)
+            setHighlighted(0)
+          }}
+          onKeyDown={chooseByKeyboard}
+        />
+      </label>
+      <div className="xm-search-results" id="xm-search-results" role="listbox" aria-label="搜索结果">
+        {matches.map((entry, index) => (
+          <button
+            key={entry.id}
+            id={`xm-search-${entry.id}`}
+            type="button"
+            role="option"
+            aria-selected={index === current}
+            tabIndex={-1}
+            className={classNames('xm-menu-row', index === current && 'highlighted')}
+            onMouseMove={() => setHighlighted(index)}
+            onClick={() => onOpen(entry.id)}
+          >
+            <Icon name={entry.icon} size={18} />{entry.label}
+          </button>
+        ))}
+        {matches.length === 0 && <div className="xm-search-empty"><img src={emptyBird} alt="" /><b>没有与“{query.trim()}”相关的结果</b></div>}
+      </div>
+    </Dialog>
+  )
+}
