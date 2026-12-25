@@ -304,7 +304,7 @@ yoyo 2026-09-19 就 `R-S12` 拍板：legacy 回滚版**保留但冻结**（三�
 
 ## 8. 开发流程
 
-**分工**（2026-10-10 起）：云端是主开发；Claude·win 只做真机验证、找问题、提 issue，不写功能代码，按 yoyo 触发；发版的两次批准、装机验收、业务取舍归 yoyo。细则见 `docs/COLLABORATION.md` §7。2026-10-17 起另一个云端项目「Claude-mac」与云端轮换开发，规矩相同（见 `docs/COLLABORATION.md` §1）。云端的两条硬要求：**断言仓库或线上状态之前，必须去读**；**Windows 专属的东西（第 4 节 I1~I15）不要盲设计**，由 yoyo 或 Claude·win 主导，云端可以审。
+**分工**：1.0（2026-12-24 起）由 Claude·win 主导，Nova 副主导，Codex 和 Gemini 开发互审，Grok Build 做真机测试。1.0 以外（2026-10-10 起）云端是主开发；Claude·win 只做真机验证、找问题、提 issue，不写功能代码，按 yoyo 触发；发版的两次批准、装机验收、业务取舍归 yoyo。细则见 `docs/COLLABORATION.md` §7。2026-10-17 起另一个云端项目「Claude-mac」与云端轮换开发，规矩相同（见 `docs/COLLABORATION.md` §1）。云端的两条硬要求：**断言仓库或线上状态之前，必须去读**；**Windows 专属的东西（第 4 节 I1~I15）不要盲设计**，由 yoyo 或 Claude·win 主导，云端可以审。
 
 **改动前**：读第 4、5 节（不变量与陷阱）；从最新 `main` 拉分支。多人并行时在对应 Issue 上留言认领。
 
