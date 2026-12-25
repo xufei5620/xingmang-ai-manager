@@ -195,6 +195,7 @@ test('resolveNpmCliPath locates npm-cli.js for shell-free pnpm invocation and pa
 
   const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'))
   assert.equal(pkg.scripts['audit:vendor'], 'node scripts/audit-vendor-dependencies.cjs')
-  const scriptTests = pkg.scripts['test:scripts'].split(/\s+/)
-  assert.ok(scriptTests.includes('scripts/audit-vendor-dependencies.test.cjs'))
+  const { TEST_SCRIPTS_LIST, readScriptTestList } = require('./run-script-tests.cjs')
+  assert.equal(pkg.scripts['test:scripts'], `node scripts/run-script-tests.cjs --concurrency 1 ${TEST_SCRIPTS_LIST}`)
+  assert.ok(readScriptTestList(TEST_SCRIPTS_LIST).includes('scripts/audit-vendor-dependencies.test.cjs'))
 })

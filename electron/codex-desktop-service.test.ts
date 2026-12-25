@@ -2755,6 +2755,118 @@ describe('Codex Desktop official offline package', () => {
     return path.join(directory, 'ChatGPT-x64.msix')
   }
 
+  const staleSource = {
+    url: packageUrl, etag: '"old-msix"', bytes: 10 * 1024 * 1024, version: '26.929.1.0', architecture: 'x64',
+  } as const
+
+  it('sends no package GET or progress when a freshly read manifest is ahead of the same old arm64 MSIX', async () => {
+    const { fetchMock } = officialFetch()
+    const url = buildCodexDesktopOfficialPackageSource('arm64').url
+    const head = vi.fn<typeof fetch>(async () => new Response(null, { headers: {
+      ETag: staleSource.etag, 'Content-Length': String(staleSource.bytes),
+    } }))
+    const destination = officialDestination()
+    const onVersion = vi.fn()
+    const onProgress = vi.fn()
+    await expect(downloadCodexDesktopOfficialPackage({
+      architecture: 'arm64', installedVersion: null, knownVersion: null, destination, onVersion, onProgress,
+      staleBucketSource: { ...staleSource, architecture: 'arm64', url },
+      fetchImplementation: (input, init) => String(input) === manifestUrl ? fetchMock(input) : head(input, init),
+    })).resolves.toMatchObject({ status: 'behind-manifest', version: staleSource.version })
+    expect(head).toHaveBeenCalledExactlyOnceWith(url, expect.objectContaining({
+      method: 'HEAD', redirect: 'manual', credentials: 'omit', cache: 'no-store', signal: expect.any(AbortSignal),
+    }))
+    expect(onVersion).not.toHaveBeenCalled()
+    expect(onProgress).not.toHaveBeenCalled()
+    expect(fs.existsSync(destination)).toBe(false)
+  })
+
+  it('does not probe an unmatched architecture, URL, weak tag or non-older build', async () => {
+    for (const change of [
+      { architecture: 'arm64' as const }, { url: packageUrl + '?token=untrusted' }, { url: 'https://elsewhere.example/a' },
+      { etag: 'W/"weak"' }, { etag: '""' }, { etag: '"a", "b"' }, { etag: 'not-quoted' }, { etag: '"a\nb"' },
+      { bytes: 1 }, { bytes: 2 * 1024 ** 3 }, { bytes: staleSource.bytes + 0.5 },
+      { version: '26.930.1.0' }, { version: '26.931.1.0' }, { version: 'unknown' },
+    ]) {
+      const fetchImplementation = vi.fn<typeof fetch>(async () => new Response(null, { status: 403 }))
+      await expect(downloadCodexDesktopOfficialPackage({
+        architecture: 'x64', installedVersion: null, knownVersion: '26.930.1.0', destination: officialDestination(),
+        staleBucketSource: { ...staleSource, ...change }, fetchImplementation,
+      })).rejects.toThrow('HTTP 403')
+      expect(fetchImplementation).toHaveBeenCalledExactlyOnceWith(packageUrl, expect.not.objectContaining({ method: 'HEAD' }))
+    }
+  })
+
+  it('leaves the original GET in place when the HEAD result is inconclusive or untrusted', async () => {
+    const headers = { ETag: staleSource.etag, 'Content-Length': String(staleSource.bytes) }
+    for (const response of [
+      new Response(null, { headers: { ETag: headers.ETag } }),
+      new Response(null, { headers: { 'Content-Length': headers['Content-Length'] } }),
+      new Response(null, { headers: { ...headers, 'Content-Length': String(staleSource.bytes + 1) } }),
+      new Response(null, { headers: { ...headers, 'Content-Length': '10485760.0' } }),
+      new Response(null, { headers: { ...headers, ETag: 'W/' + headers.ETag } }),
+      new Response(null, { headers: { ...headers, 'Content-Type': 'text/html' } }),
+      new Response(null, { headers: { ...headers, 'Content-Range': 'bytes 0-99/100' } }),
+      new Response(null, { headers: { ...headers, 'Content-Encoding': 'gzip' } }),
+      new Response(null, { status: 206, headers }),
+      new Response(null, { status: 405, headers }),
+      new Response(null, { status: 302, headers: { ...headers, Location: 'https://elsewhere.example/a' } }),
+      Object.defineProperty(new Response(null, { headers }), 'url', { value: packageUrl + '?untrusted' }),
+    ]) {
+      const fetchImplementation = vi.fn<typeof fetch>(async (_input, init) => init?.method === 'HEAD'
+        ? response : new Response(null, { status: 403 }))
+      await expect(downloadCodexDesktopOfficialPackage({
+        architecture: 'x64', installedVersion: null, knownVersion: '26.930.1.0', destination: officialDestination(),
+        staleBucketSource: staleSource, fetchImplementation,
+      })).rejects.toThrow('HTTP 403')
+      expect(fetchImplementation.mock.calls.map(([input, init]) => [input, init?.method ?? 'GET']))
+        .toEqual([[packageUrl, 'HEAD'], [packageUrl, 'GET']])
+    }
+  })
+
+  it('discards an unexpected HEAD body without waiting for its cleanup or skipping the GET', async () => {
+    const cancel = vi.fn(() => new Promise<void>(() => undefined))
+    const fetchImplementation = vi.fn<typeof fetch>(async (_input, init) => init?.method === 'HEAD'
+      ? new Response(new ReadableStream({ cancel }), { headers: { ETag: staleSource.etag, 'Content-Length': String(staleSource.bytes) } })
+      : new Response(null, { status: 403 }))
+    await expect(downloadCodexDesktopOfficialPackage({
+      architecture: 'x64', installedVersion: null, knownVersion: '26.930.1.0', destination: officialDestination(),
+      staleBucketSource: staleSource, fetchImplementation,
+    })).rejects.toThrow('HTTP 403')
+    expect(cancel).toHaveBeenCalledOnce()
+  })
+
+  it('starts a normal GET after the bounded HEAD request times out even if the transport never settles', async () => {
+    const deadline = new AbortController()
+    const timeout = vi.spyOn(AbortSignal, 'timeout').mockReturnValueOnce(deadline.signal)
+    const fetchImplementation = vi.fn<typeof fetch>(async (_input, init) => {
+      if (init?.method !== 'HEAD') return new Response(null, { status: 403 })
+      deadline.abort()
+      return new Promise<Response>(() => undefined)
+    })
+    await expect(downloadCodexDesktopOfficialPackage({
+      architecture: 'x64', installedVersion: null, knownVersion: '26.930.1.0', destination: officialDestination(),
+      staleBucketSource: staleSource, fetchImplementation,
+    })).rejects.toThrow('HTTP 403')
+    expect(timeout).toHaveBeenCalledWith(5_000)
+    expect(fetchImplementation.mock.calls.map(([, init]) => init?.method ?? 'GET')).toEqual(['HEAD', 'GET'])
+  })
+
+  it('propagates cancellation even when the HEAD request never settles', async () => {
+    const controller = new AbortController()
+    const reason = new InstallCancelledError()
+    const fetchImplementation = vi.fn<typeof fetch>(async (_input, init) => {
+      if (init?.method !== 'HEAD') return new Response(null, { status: 403 })
+      controller.abort(reason)
+      return new Promise<Response>(() => undefined)
+    })
+    await expect(downloadCodexDesktopOfficialPackage({
+      architecture: 'x64', installedVersion: null, knownVersion: '26.930.1.0', destination: officialDestination(),
+      staleBucketSource: staleSource, fetchImplementation, signal: controller.signal,
+    })).rejects.toBe(reason)
+    expect(fetchImplementation).toHaveBeenCalledOnce()
+  })
+
   it('keeps a replacement placed during a failed signature inspection', async () => {
     const destination = officialDestination()
     const { fetchMock, requested } = officialFetch()

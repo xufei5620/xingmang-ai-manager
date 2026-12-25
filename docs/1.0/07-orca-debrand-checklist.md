@@ -3,8 +3,8 @@
 - **契约编号**：`M0-07`
 - **责任人**：`G · Gemini (Antigravity)`
 - **主控**：`M · Claude-win`
-- **依据冻结规格**：`docs/XINGMANG-AI-1.0-SPEC.md` @ `99b53f10`（§4.2、§4.3、§8.1 第 7 项，衔接 §2.1、§5.2）
-- **适用版本**：星芒 AI 1.0（Windows & macOS；Linux 按 `platform-capabilities` 同步处理）
+- **依据冻结规格**：`docs/XINGMANG-AI-1.0-SPEC.md` @ `99b53f10`（§2.5、§4.2、§4.3、§7.5、§8.1 第 7 项，衔接 §2.1、§5.2、§5.4），已同步 **Linux 版（`M0-13` `#2615`、`#7993792542`、`08` `#2625`）** 与 **客户自带 DeepSeek 密钥（`M0-14` `#2618`、`M1-04a` `#2633`、`#8013421583`）**
+- **适用版本**：星芒 AI 1.0（Windows & macOS 先发，Linux 仅星芒站 `xm` `.deb` `x64`/`arm64` 验收通过后跟上；Linux 按 `platform-capabilities` 与 `#7993792542` 同步处理）
 - **上游参考基线（只读核对）**：`origin/v1-orca` @ `79806382`、`orca` @ `2c4d6387`
 
 ---
@@ -68,8 +68,8 @@
 
 | 编号 | 模块与精确源码路径 | 原生出网域名 / 冗余载体 | **前置剥离动作（若有混装功能）** | 1.0 处置方法 |
 | :---: | :--- | :--- | :--- | :--- |
-| **N-01** | Android 投屏助手随包内置（**Nova 裁定 3 定案**）：<br>`src/main/emulator/android/scrcpy-server-download.ts:13` | `https://github.com/Genymobile/scrcpy/releases/...`（含重定向追踪） | 保留第三方许可证声明（`THIRD-PARTY-NOTICES`）与固定 SHA-256 摘要校验 | - [ ] **默认随包内置 `scrcpy-server` 资产**，彻底移除 GitHub 直连下载；M1/M2 先实测打包体积增量，若明显变大再提出来讨论是否改受控镜像源 |
-| **N-02** | Orca 自身更新与灰度策略：<br>`src/main/updater/releases/updater-emergency-policy.ts`<br>`src/main/updater/rollout/rollout-flags.ts`<br>及 `src/main/updater/` 目录 | `orca.dev` 更新 Feed / 遥测开关 / 应急下线拉取 | 确认与星芒 `electron/` 更新器无共享函数 | - [ ] **整体关闭 Orca 更新器与后台 Feed/Rollout 轮询**；1.0 客户端更新唯一归属星芒 Ed25519 v2 更新器（M0-08） |
+| **N-01** | Android 投屏助手随包内置（**Nova 裁定 3 + Linux `#7993792542`**）：<br>`src/main/emulator/android/scrcpy-server-download.ts:13` | `https://github.com/Genymobile/scrcpy/releases/...`（含重定向追踪） | 保留第三方许可证声明（`THIRD-PARTY-NOTICES`）与固定 SHA-256 摘要校验 | - [ ] **默认随包内置 `scrcpy-server` 资产**，彻底移除 GitHub 直连下载；M1/M2 先实测打包体积增量；**Linux 不显示 iOS 模拟器，Android 投屏按实测结果缺 H.264 解码即隐藏入口** |
+| **N-02** | Orca 自身更新与灰度策略：<br>`src/main/updater/releases/updater-emergency-policy.ts`<br>`src/main/updater/rollout/rollout-flags.ts`<br>`src/main/updater/linux-package/` 及 `src/main/updater/` 目录 | `orca.dev` 更新 Feed / 遥测开关 / 应急下线拉取 / Linux 原生更新命令行拼装 | 确认与星芒 `electron/` 更新器无共享函数 | - [ ] **整体关闭 Orca 更新器（含 `linux-package/`）与后台 Feed/Rollout 轮询**；1.0 客户端更新唯一归属星芒 Ed25519 更新器（M0-08，Linux 统一走 `electron/linux-deb-update.ts` 先验 `xm` 站 v2 签名再交系统安装） |
 | **N-03** | GitHub 催星弹窗：<br>`src/main/star-nag/`<br>`src/preload/api/onboarding/star-nag-bridge.ts`<br>`src/renderer/src/components/star-nag/` | GitHub Repo Star 检测与催星引导外链 | 无（从 `stats.onAgentStarted` 摘除监听与 IPC 注册） | - [ ] **彻底移除服务启动、Preload 桥、IPC（`star-nag:*`）及全部 UI 组件** |
 | **N-04** | 新手 Feature Wall 英文大媒体与页面：<br>`resources/onboarding/feature-wall/`<br>`src/renderer/src/components/feature-wall/`<br>`src/shared/feature-education/explore/feature-wall-*.ts` | 多枚独立英文动图/媒体与教学向导 | **【硬前置步骤，先迁移再删】**：<br>1. 迁出 `setup/agent-capabilities/use-computer-use-permission-status.ts` & `ComputerUseAccessButton.tsx`（电脑操控权限检测）；<br>2. 迁出 `commit-pr-settings/`（`useAiCommitPrSettings.ts`、`AiCommitPrSettingsCard.tsx` 等 Git AI Commit 选择器） | - [ ] 前置迁移并通过独立设置单测后，删除英文媒体与引导模态弹窗源码 |
 | **N-05** | PostHog 行为遥测：<br>`src/main/telemetry/posthog-client-start.ts`<br>`posthog-transport.ts`、`client.ts` | PostHog 云端采集端点 | 保留公开导出函数签名 `track(...)` 作为 no-op 桩，免改动上百处调用 | - [ ] 清空 PostHog SDK 初始化与网络发送栈；确认运行期 0 遥测包发出 |
@@ -80,6 +80,7 @@
 | **N-10** | 隐蔽出网点补充清单（实码扫描额外检出，必须一并拔除）：<br>① `src/main/agent-cli-update/agent-cli-model-requirements.ts:16`<br>② `src/main/agent-cli-update/agent-cli-latest-release.ts` & `grok-unified-release.ts`<br>③ `src/main/speech/model-download-catalog.ts` & `speech-model-gguf-downloads.ts`<br>④ `src/main/composio/composio-api.ts:31`<br>⑤ `src/renderer/src/components/sidebar/chrome/HelpMenuItems.tsx:30-32` & 账号删除页引用 | ① `raw.githubusercontent.com/stablyai/orca/main/...`<br>② `cdn.agentclientprotocol.com`、`antigravity-cli-auto-updater`、`formulae.brew.sh`、`api.github.com`<br>③ `huggingface.co`（含 `silero-vad`）<br>④ `backend.composio.dev`<br>⑤ `orca.dev/docs`、`orca.dev/changelog`、`github.com/stablyai/orca`、`console.onorca.dev` | ③ 语音模型清单与哈希保留（仅替换下载与校验底座，见 M0-06）；①② CLI 版本托管权收归星芒 `electron/` | - [ ] ①② **彻底关闭 Orca 第二套 CLI 更新检查器**，CLI 管理 100% 归星芒；<br>- [ ] ③ 语音 URL 改为 COS 私有桶票据 / R2；<br>- [ ] ④ 1.0 默认关闭并隐藏 Composio 面板与发包；<br>- [ ] ⑤ 帮助菜单外链与账号页替换/清除 `orca.dev`/`onorca.dev` |
 | **N-11** | 外部图床、第三方 Favicon 与外部视觉 CDN（对齐 SPEC §4.2）：<br>① `src/renderer/src/components/agent/icons/AgentIcon.tsx:87` & `src/shared/repository/appearance/repo-icon.ts:30,106`<br>② `src/shared/native-chat/visuals/native-chat-visual-csp.ts:7-8`<br>③ `src/renderer/src/components/github/github-user-avatar.tsx:16` & `bots/github/GitHubTryItPreview.tsx:51`<br>④ 画布渲染层外部图床直连 | ① `www.google.com/s2/favicons`<br>② `cdn.jsdelivr.net`、`unpkg.com`<br>③ `avatars.githubusercontent.com`<br>④ 任意第三方外部图床直连 | 保留本地静态 SVG / 首字母占位与随包资源渲染路径 | - [ ] 移除外部 Favicon 查询、收紧可视化 CSP 剔除 `cdn.jsdelivr.net`/`unpkg.com`、禁后台自动拉取外部头像，画布预览图仅允许 `bundled://` 或主进程同源验签中转（M0-05 §5.2） |
 | **N-12** | 外部 JSON Schema 在线目录与远端拉取（对齐 SPEC §4.2）：<br>① `src/renderer/src/lib/editor/monaco/monaco-json-schemas.ts:20`<br>② `src/renderer/src/lib/editor/monaco/json-schema-cache.ts:8-11`<br>③ `src/renderer/src/components/settings/editor/EditorJsonSchemasSetting.tsx` | `schemastore.org`、`json.schemastore.org`、`www.schemastore.org`、`json-schema.org`、`www.json-schema.org` | 保留随包本地 JSON 编辑高亮与本地离线 Schema | - [ ] 默认禁用在线 Schema Catalog 与远端 HTTP 拉取；Monaco 仅使用随包本地 Schema，禁止自动外连上述域名 |
+| **N-13** | Linux 沙箱护栏与原生桌面操控清理（`M0-13` `#2615`、`#7993792542`）：<br>① `src/main/startup/configure-process.ts:342-346`<br>② `native/computer-use-linux/runtime.py` & `config/electron-builder.config.cjs` | ① Wayland 非单卡 Intel `i915` 下自动注入 `--disable-gpu-sandbox`；<br>② Linux 原生桌面操控侧车与强绑 `python3-gi`/`xdotool`/`xclip` | 保留主仓 `electron/linux-ime.ts` 注入 `--enable-wayland-ime` 与 `electron/linux-renderer-sandbox.ts` `Seccomp: 2` 强制校验；网页自动化仅走内嵌 CDP | - [ ] ① 屏蔽注入 `--disable-gpu-sandbox` 的开关，任何位置严禁 `--no-sandbox` / `--disable-gpu-sandbox`；<br>- [ ] ② Linux 不打包不运行 `runtime.py`，`deb.depends` 沿用主仓兼容列表不强绑上述包，**桌面操控开关关闭并写明原因** |
 
 ### 3.3 新无限画布（`vendor/infinite-canvas/`）专项清理清单（对齐 SPEC §6.1）
 
@@ -105,14 +106,15 @@
 | 修改项 | 精确路径与现状符号 | 1.0 强制修正目标 | 安全 / 兼容制约说明 |
 | :--- | :--- | :--- | :--- |
 | **生产应用名与 AUMID** | `src/main/startup/profile-startup/dev-instance-identity.ts:5-6`<br>`BASE_APP_NAME = 'Orca'`<br>`BASE_APP_USER_MODEL_ID = 'com.stablyai.orca'` | `BASE_APP_NAME = '星芒 AI'`（英文回退 `Xingmang AI`）<br>`BASE_APP_USER_MODEL_ID = 'com.xingmang.ai.manager'` | Windows 上与历史覆盖升级锚点一致（M0-08） |
-| **Windows `userData` 目录** | `electron` 主入口 `app.getPath('userData')` | **必须锁定纯 ASCII**：`xingmang-ai-manager` | **严禁使用中文 `星芒 AI` 作为磁盘路径名**，防止部分底层原生组件与 SQLite ANSI API 路径失效；沿用 `0.2.27` 路径保障零损升级 |
+| **Windows / Linux 身份锚点与 `userData` 目录** | `electron` 主入口 `app.getPath('userData')`、`package.json.name`、`electron-builder.config.cjs` | **Windows 必须锁定纯 ASCII**：`xingmang-ai-manager`；**Linux 同样固定英文包名与 `productName` `xingmang-ai-manager`**（安装目录 `/opt/xingmang-ai-manager`，桌面菜单展示名保持中文「星芒AI管理工具」，`userData` 以实际目录为准、默认示例 `~/.config/xingmang-ai-manager`、支持自定义配置目录，硬拦截 `root`/`SUDO_UID`/`PKEXEC_UID`，严禁读写 `~/.orca`） | **严禁使用中文 `星芒 AI` 作为磁盘路径名**，防止部分底层原生组件与 SQLite ANSI API 路径失效；沿用 `0.2.27` 路径保障 Win/Linux 零损升级 |
+| **绑定工具去任意地址/密钥与「客户自己的 DeepSeek 密钥」唯一受控入口** | ① 托管 AI 任意服务地址/密钥输入与 `automatic-account-switch.ts` 后台自动换号；<br>② **DeepSeek Harness**：`electron/harness-account-store.ts` & `electron/harness-directories.ts`（`M1-04a` `#2633`） | ① 对绑定星芒的工具**彻底去掉任意服务地址/密钥输入与后台自动换号**（「更多工具」约 40 种工具保留原启动方式，逐项注明「使用该工具自己的账号，不扣星芒余额」）；<br>② **仅对 DeepSeek Harness 保留「客户自己的 DeepSeek 密钥」（`customer-own-deepseek` / `customer-own-credential`）**：经主进程 `safeStorage` 加密存于 `userData/harness-accounts/v1/<owner>/account.dat`（Linux 无密钥环时拒绝明文落盘），按 `(siteId, userId, source)` 分配独立 `DSH_HOME` 并通过本机转发代填真密钥——只填一次、写明「由 DeepSeek 收费，不扣星芒余额」、不生成星芒扣费记录、与星芒账号不自动切换；<br>③ 去掉旧版 Codex 新设「DeepSeek 开放平台」入口（仅按 `#8013421583` 四条件只读识别旧配置供客户确认是否搬入 Harness） | 与画布设置全量去除 `api.openai.com`/自建密钥/本机代理（`IC-06`）严格隔离：**工作台 DeepSeek 自带密钥绝不流向画布、MCP 子进程，也绝不绕过 L2 擅改 Codex 配置** |
 | **语音与 Daemon 重定向本地根路径** | ① `src/main/speech/model-cache-path.ts:59`（`join(root, 'Orca', 'speech-models', ...)`）<br>② `src/main/daemon/executable-host/windows/daemon-host-relocation.ts:47`（`LOCAL_HOST_ROOT_NAME = 'Orca'`） | ① 改用星芒共享非 C 盘目录 / `XingmangAI`<br>② `LOCAL_HOST_ROOT_NAME = 'XingmangAI'`（对齐 NSIS 清理路径与 M0-04） | 保留非 ASCII 用户目录时的 ASCII 回退逻辑，不得留存 `'Orca'` 磁盘目录名 |
 | **macOS CU Bundle ID & 扫码源** | ① `src/main/computer/macos-permissions/macos-computer-use-permissions.ts:21`（`com.stablyai.orca.computer-use`）<br>② `src/main/lark/lark-register-client.ts:15`（`SDK_SOURCE = 'node-sdk/orca'`） | ① 改为 `com.xingmang.ai.manager.computer-use`<br>② 改为 `node-sdk/xingmang-ai`（见 M0-06） | macOS 重签 TCC 身份唯一绑定 |
 | **本地化反向替换脚本修正** | `config/scripts/locale-catalog/locale-brand-mistranslations.mjs` & `src/renderer/src/i18n/locales/{zh,en}.json` | **移除 `Orca: ['虎鲸', '逆戟鲸']` 及其强制回退 `Orca` 规则**；在构建期脚本新增星芒中英品牌词锁定校验（例如将遗留界面里的 “Orca” 品牌文案替换为 “星芒 AI”） | 若不修改该脚本，运行 i18n 工具会把已翻译/改写的中文重新强制改回英文 `Orca` |
 
 ### 4.2 `APP_PROTOCOL_SCHEME = 'xingmang'` 深链协议统一表
 
-统一定义唯一协议常量 `APP_PROTOCOL_SCHEME = 'xingmang'`，**Windows（`orca-protocol-registration.ts` `setAsDefaultProtocolClient`）与 macOS `Info.plist` 均只注册 `xingmang://`，彻底停止注册 `orca://`**；将 Orca 原 `deep-link-state.ts` 路由合并入星芒 `origin/v1-orca:electron/external-deep-links.ts` 的单一严格入口（长度 `<= 2048`、禁空白/反斜杠/控制字符、禁 `username`/`password`/`port`/`hash`、永不直接作导航 URL）：
+统一定义唯一协议常量 `APP_PROTOCOL_SCHEME = 'xingmang'`，**Windows（`orca-protocol-registration.ts` `setAsDefaultProtocolClient`）、macOS `Info.plist` 与 Linux `xingmang-ai-manager.desktop`（仅注册 `x-scheme-handler/xingmang` 与 `.xingcanvas` MIME `application/x-xingcanvas`）均只注册 `xingmang://`，彻底停止注册 `orca://`**；将 Orca 原 `deep-link-state.ts` 路由合并入星芒 `origin/v1-orca:electron/external-deep-links.ts` 的单一严格入口（长度 `<= 2048`、禁空白/反斜杠/控制字符、禁 `username`/`password`/`port`/`hash`、永不直接作导航 URL）：
 
 | 原协议 / 星芒既有路由 | 1.0 统一路由 (`xingmang://...`) | 1.0 运行时处置与安全要求 |
 | :--- | :--- | :--- |
@@ -149,7 +151,7 @@
 | 扫描层级 | 扫描范围 | 运行阶段 |
 | :--- | :--- | :--- |
 | **层 1：源码与资源层** | `electron/`、`xingmang/`、`vendor/orca/src/`（排除 `*.test.*` 与明确批准的夹具）、`vendor/orca/resources/`、`vendor/infinite-canvas/README.md`、`vendor/infinite-canvas/apps/`、`vendor/infinite-canvas/packages/`、`vendor/infinite-canvas/plugins/`、`package.json`、`build/` | 本地 `npm test` 与 PR 代码门槛实时运行 |
-| **层 2：编译与打包产物层** | `out/`、`dist/`、`dist-canvas/`（含 `vendor/infinite-canvas/dist-xm-ui/` 与 `app.asar` 内的 `dist-canvas/` 全部构建输出）、通过 `@electron/asar` 枚举读取 `app.asar` 全量脚本与 HTML/JSON、NSIS 元数据及 macOS `Info.plist` | CI 打包流水线运行（防止编译宏替换漏网或第三方依赖/新画布资源透出） |
+| **层 2：编译与打包产物层** | `out/`、`dist/`、`dist-canvas/`（含 `vendor/infinite-canvas/dist-xm-ui/` 与 `app.asar` 内的 `dist-canvas/` 全部构建输出）、通过 `@electron/asar` 枚举读取 `app.asar` 全量脚本与 HTML/JSON、NSIS 元数据、macOS `Info.plist`，以及 **Linux `.deb` / `linux-unpacked` / `linux-arm64-unpacked`、`xingmang-ai-manager.desktop` 与控制元数据** | CI 打包流水线运行（防止编译宏替换漏网或第三方依赖/新画布资源、`--no-sandbox`、`--disable-gpu-sandbox` 透出） |
 
 ### 5.2 阻断规则清单（4 组硬黑名单）
 
@@ -161,11 +163,11 @@
    - **外部图床 / Favicon / 外部视觉 CDN / 在线 Schema 黑名单（N-11、N-12）**：`www.google.com/s2/favicons`、`cdn.jsdelivr.net`、`unpkg.com`、`avatars.githubusercontent.com`、`schemastore.org`、`json.schemastore.org`、`www.schemastore.org`、`json-schema.org`、`www.json-schema.org`（注：仅白名单放行本地静态 JSON Schema 元数据 `$schema` 声明常量，严禁出现在网络请求、Catalog URL 或 CSP 允许源中）
    - **新画布上游、提示词、插件与统计外源黑名单（§3.3 `IC-02`/`IC-03`/`IC-07`）**：`raw.githubusercontent.com/yukkcat/image-prompts`、`glidea.github.io/banana-prompt-quicker`、`github.com/davidwuw0811-boop/awesome-gpt-image2-prompts`、`github.com/freestylefly/awesome-gpt-image-2`、`github.com/ZeroLu/awesome-gpt-image`、`github.com/ImgEdify/Awesome-GPT4o-Image-Prompts`、`github.com/YouMind-OpenLab/awesome-gpt-image-2`、`github.com/YouMind-OpenLab/awesome-nano-banana-pro-prompts`、`raw.githubusercontent.com/basketikun/infinite-canvas`、`github.com/basketikun/infinite-canvas`、`docs.canvas.best`、`hm.baidu.com`、`www.googletagmanager.com`
    - **赞助商推广域名共享禁用基线（§3.3 `IC-01`）**：清理前先从固定上游基线 `2f64a1b2` 的 `packages/workbench/src/constant/channel-sponsors.ts:11-22` 确定性提取 24 条外链去掉推广参数后的全部 **18 个主机名**，作为源码层、`README.md`、`dist-canvas/`（`dist-xm-ui/`）产物扫测与 `M07-T04b` 5 分钟抓包的共同只读禁用基线，严禁在产物、文档推广段或网络请求中命中任意 1 个主机；
-   - **`dist-canvas/` 画布产物专属清零检查（`IC-01`~`IC-08`，仅作用域 `dist-canvas/` / `dist-xm-ui/`，Orca 部分不受以下画布专属自建渠道与本机代理串影响）**：构建产物 `dist-canvas/`（含 `dist-xm-ui/`）中严禁存在上述 18 个赞助商主机、`sponsors/` 图标路径、`DEFAULT_PLUGIN_REGISTRY`、WebDAV 传输代码、**S3 对象存储配置入口与实际导出函数名 `uploadPublicMedia` / `toPublicMediaUrl`（`packages/model-runtime/src/object-storage` 与 `packages/workbench/src/services/object-storage` `PUT` 直传代码）**、统计域名 **`hm.baidu.com` 与 `www.googletagmanager.com`**，以及画布自带服务地址与本机代理三条专属禁用串：**`api.openai.com`、`127.0.0.1:23210`、`@basketikun/canvas-proxy`**。
+   - **`dist-canvas/` 画布产物专属清零检查（`IC-01`~`IC-08`，仅作用域 `dist-canvas/` / `dist-xm-ui/`，Orca 部分不受以下画布专属自建渠道与本机代理串影响，亦不与工作台 DeepSeek Harness 受控的「客户自己的 DeepSeek 密钥」入口混淆——该密钥在主进程 `harness-account-store.ts` 隔离保管并受零流向画布/MCP 子进程约束）**：构建产物 `dist-canvas/`（含 `dist-xm-ui/`）中严禁存在上述 18 个赞助商主机、`sponsors/` 图标路径、`DEFAULT_PLUGIN_REGISTRY`、WebDAV 传输代码、**S3 对象存储配置入口与实际导出函数名 `uploadPublicMedia` / `toPublicMediaUrl`（`packages/model-runtime/src/object-storage` 与 `packages/workbench/src/services/object-storage` `PUT` 直传代码）**、统计域名 **`hm.baidu.com` 与 `www.googletagmanager.com`**，以及画布自带服务地址与本机代理三条专属禁用串：**`api.openai.com`、`127.0.0.1:23210`、`@basketikun/canvas-proxy`**。
 2. **禁止协议与身份标识黑名单**：
    - `orca://`（仅允许特定安全自检用例明确声明的“拦截测试用例”）
    - `com.stablyai.orca`（涵盖 `.computer-use`、`.serve` 等子标识）
-   - `node-sdk/orca`、`StarNagService`、`star-nag:`
+   - `node-sdk/orca`、`StarNagService`、`star-nag:`、`--no-sandbox`、`--disable-gpu-sandbox`（仅允许守卫正则拒绝串本身）
 3. **禁止危险环境变量与绕过开关（生产生效代码）**：
    - 任何在非测试路径重新放开 `ORCA_CLOUD_API_URL`、`ORCA_CONNECTOR_URL`、`ORCA_PUSH_GATEWAY_URL`、`ORCA_ARTIFACTS_API_URL` 指向非空远端的生产分支。
 4. **用户可见界面文案回流扫描**：
@@ -188,9 +190,9 @@
 
 1. [ ] G-KEEP-01/02/03 三处禁删模块完整存活，本地 Automations、本地多 Profile、Codex/OpenCode 读取器全功能通过构建与单测；`browser-*` Chrome 敏感读取分支已彻底摘除。
 2. [ ] 总开关 `profile-cloud-auth-config.ts` 返回 `{ configured: false }` 且 3 个独立 Origin（`connector.orca.dev` / `push.onorca.dev` / `share.onorca.dev`）及 N-01~N-10 全部完成断云与前置剥离（Computer Use 权限检测 & Git AI Commit 选择器提前迁出无丢失）。
-3. [ ] 身份锚点、非 Orca 本地路径、`com.xingmang.ai.manager.computer-use` 与 `xingmang://` 单协议统一完毕；`locale-brand-mistranslations.mjs` 不再反向改写品牌词。
+3. [ ] 身份锚点、Win/Linux ASCII `userData`、`com.xingmang.ai.manager.computer-use` 与 `xingmang://` 单协议（含 Linux `xingmang-ai-manager.desktop`）统一完毕；`locale-brand-mistranslations.mjs` 不再反向改写品牌词；Linux 屏蔽 `--disable-gpu-sandbox`、关闭桌面操控开关写明原因并隐藏未实测端；DeepSeek Harness 支持「客户自己的 DeepSeek 密钥」并与星芒账号/画布/Codex 严格隔离。
 4. [ ] 未登录星芒账号前启动状态机验证：Orca daemon / MCP / 遥控进程数量为 `0`。
-5. [ ] 双层 `verify-brand-scrub.cjs` 及正反单测落地（含源码与 `dist-canvas/` 扫描、`N-11`/`N-12` 图床与 Schema 域名黑名单、`IC-01..IC-08` 清理检查，含仅面向画布产物的自带服务地址/密钥/本机代理与统计域名清零检查）并在 CI 与本地打包阶段均 `0` 失败；登录后打开工作台与画布交互 5 分钟抓包请求黑名单域名为 `0` 且画布设置无自建渠道/密钥/本机代理入口。
+5. [ ] 双层 `verify-brand-scrub.cjs` 及正反单测落地（含源码、`dist-canvas/` 与 Linux `.deb`/`linux-unpacked` 扫描、`N-11`/`N-12`/`N-13` 黑名单、`IC-01..IC-08` 清理检查，含仅面向画布产物的自带服务地址/密钥/本机代理与统计域名清零检查）并在 CI 与本地打包阶段均 `0` 失败；登录后打开工作台与画布交互 5 分钟抓包请求黑名单域名为 `0` 且画布设置无自建渠道/密钥/本机代理入口（工作台自带 DeepSeek 密钥零泄漏至画布/MCP）。
 
 ### 6.2 `verify-brand-scrub` 与去品牌正反验证矩阵（供 M0-10 直接吸收）
 
@@ -198,11 +200,11 @@
 | :--- | :---: | :--- | :--- |
 | `M07-T01` | 正例 | 对完整改造后的源码树、`dist-canvas/` 与打包 `app.asar` 运行 `node scripts/verify-brand-scrub.cjs` | **通过（退出码 0）**：MIT `LICENSE`/`THIRD-PARTY-NOTICES` 正常放行，无任何黑名单与画布被清模块命中 |
 | `M07-T02` | 反例 | ① 在 `vendor/orca/src/main/`、`dist-canvas/` 或 `app.asar` 临时注入 `share.onorca.dev`、`connector.orca.dev`、`www.schemastore.org`、`www.google.com/s2/favicons`、`docs.canvas.best`；② **无变量名残留反例**：在 `dist-canvas/` 单独留 1 个由 `channel-sponsors.ts` 提取的推广主机、单独留 1 个 7 提示词仓库主页网址（如 `github.com/ZeroLu/awesome-gpt-image`），或在 `vendor/infinite-canvas/README.md` 留推广链接；③ **仅删面板保留 S3 上传实现/调用反例**：删掉 `config-object-storage.tsx` 但保留 `uploadPublicMedia`（`model-runtime/src/object-storage`）或 `toPublicMediaUrl`（`workbench/src/services/object-storage`）；④ **画布产物专属与统计反例**：在 `dist-canvas/` 注入 `api.openai.com`、`127.0.0.1:23210`、`@basketikun/canvas-proxy`、`hm.baidu.com` 或 `www.googletagmanager.com`（另对照 `vendor/orca/` 不因画布专属 `api.openai.com` 检查误报） | **上述各反例分支全部独立红灯阻断（退出码非 0）**，精确报错到文件路径与命中串，绝不依赖变量名是否保留；且 `vendor/orca/` 正常通过不受画布专属三条自建地址规则误伤 |
-| `M07-T03` | 反例 | 在 `zh.json` / `en.json` 或 `index.html` 注入 `"Welcome to Orca"` 或 `orca://session` | **红灯阻断**，拦截 UI 品牌回流与旧协议残留 |
+| `M07-T03` | 反例 | 在 `zh.json` / `en.json`、`index.html`、`xingmang-ai-manager.desktop` 或 Linux 构建启动参数注入 `"Welcome to Orca"`、`orca://session`、`--no-sandbox` 或 `--disable-gpu-sandbox` | **红灯阻断**，拦截 UI 品牌回流、旧协议残留与沙箱破坏参数 |
 | `M07-T04` | 正例/反例 | **冷启动登录页 60 秒抓包与进程树统一判据（`2597-7`）**：① **正例（无自发 GitHub 操作）**：冷启动客户端停留在登录页 60 秒，抓取系统网络请求并检查进程树；② **反例（离线抓包对照）**：向同一 60 秒离线抓包记录注入 1 条未授权出网请求（如向 `github.com` / `raw.githubusercontent.com` / 下载重定向主机 `objects.githubusercontent.com`、`release-assets.githubusercontent.com`、`codeload.github.com` 发起的旧 `scrcpy-server` 直连请求，或任一 `N-10` 旧更新器来源 `cdn.agentclientprotocol.com` / `antigravity-cli-auto-updater` / `formulae.brew.sh` / `api.github.com` / `huggingface.co` / `backend.composio.dev` / `orca.dev` / `onorca.dev` 请求） | ① **正例通过**：`github.com`、`raw.githubusercontent.com`（含 GitHub 下载重定向主机）、全部 `N-10` 旧更新器来源及 §5.2 全部黑名单域名请求次数均为 **`0`**；`orcad` / MCP 子进程数量为 **`0`**；② **反例阻断**：任一注入请求即判本项验收**失败**；*作用域声明：该 `github.com` / `raw.githubusercontent.com` 零请求判据仅约束本验收窗口与 `M07-T04b`，不全局禁用用户在日常开发中的正常 GitHub 操作* |
 | `M07-T04b` | 正例/反例 | **已登录态工作台与画布 5 分钟常规交互统一判据（`2597-7`）**：① **正例（无自发 GitHub 操作）**：已登录态同时打开 Orca 工作台与无限画布面板，连续交互抓包 5 分钟（覆盖设置页检查**确认无服务地址、密钥输入和本机代理入口，仅显示宿主下发模型菜单**、JSON 文件编辑器、画布四视图、提示词/资产、插件/连接器/分享相关入口）；② **反例（离线抓包对照）**：向同一 5 分钟离线抓包记录注入 1 条 `github.com` / `raw.githubusercontent.com` / 下载重定向主机或任一 `N-10` 旧更新器来源请求 | ① **正例通过**：画布设置页**无自建服务地址、密钥与本机代理入口**；5 分钟内向 `github.com`、`raw.githubusercontent.com`（含 `objects.githubusercontent.com` / `release-assets.githubusercontent.com` / `codeload.github.com`）、全部 `N-10` 旧更新器来源（`cdn.agentclientprotocol.com`、`antigravity-cli-auto-updater`、`formulae.brew.sh`、`api.github.com`、`huggingface.co`、`backend.composio.dev`、`orca.dev`、`onorca.dev`）及 §5.2 全部黑名单域名（上游云、图床/Favicon/CDN、Schema、全部 7 个提示词源仓库、`docs.canvas.best`、`hm.baidu.com`、`www.googletagmanager.com` 及提取的 18 个赞助商推广主机）发起网络请求 **`= 0`**；② **反例阻断**：任一注入请求即判本项验收**失败**（同样仅约束规定验收步骤，不全局禁用用户日常 GitHub 功能） |
 | `M07-T05` | 正例 | 先删除 `feature-wall`，验证从设置/工作台触发 Computer Use 权限检测与 Git AI Commit 选择器 | 两项迁出功能 100% 正常工作，无缺失模块报错 |
-| `M07-T06` | 正例/反例 | 系统调起 `xingmang://pay?order=123` 与 `orca://pair?code=abc` | `xingmang://pay` 正常入信箱；`orca://pair` 不被星芒协议端注册接管且解析器拒发任何网络请求 |
+| `M07-T06` | 正例/反例 | 系统（Win/Mac/Linux `.desktop`）调起 `xingmang://pay?order=123` 与 `orca://pair?code=abc`；工作台写入「客户自己的 DeepSeek 密钥」并在工作台与画布交叉核查 | `xingmang://pay` 正常入信箱；`orca://pair` 不被星芒协议端注册接管且解析器拒发任何网络请求；Linux `.deb` 仅声明 `x-scheme-handler/xingmang` 与 `application/x-xingcanvas`；自带 DeepSeek 密钥仅存在于 `harness-accounts` 与独立 `DSH_HOME`，画布与 Codex 配置 `= 0` 读取与改写 |
 | `M07-T07` | 正例/反例 | 禁用 S3（IC-05）后，在**仅系统盘**测试机上按 `M0-04` §3 分别选择合规 C 盘实目录与越界/软链/重解析点目录保存画布素材 | 合规 C 盘实目录可正常选中并保存，`PUT` 外部 S3 请求 `= 0`；越界、移动盘与软链/重解析点目录仍拒绝 |
 
 ---

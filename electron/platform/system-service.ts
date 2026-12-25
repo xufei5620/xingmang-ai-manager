@@ -7,6 +7,7 @@ import type {
   PlatformActivityDetail,
   PlatformNotificationKind,
   PlatformNotificationResult,
+  PlatformPreferences,
   PlatformPrivacyPreference,
   PlatformProxyStatus,
   PlatformSystemState,
@@ -160,6 +161,8 @@ export function removeWindowsLoginItem(
 }
 
 export class PlatformSystemService {
+  // 仅供首次绘制。之后的状态查询和通知仍然读取最新偏好和系统外观。
+  readonly initialAppearance: Readonly<PlatformSystemState['appearance']>
   private readonly listeners = new Set<(state: PlatformSystemState) => void>()
   private queue: Promise<unknown> = Promise.resolve()
   private readonly onThemeUpdate = () => {
@@ -170,8 +173,9 @@ export class PlatformSystemService {
     }
   }
   constructor(private readonly dependencies: PlatformSystemDependencies) {
-    dependencies.nativeTheme.themeSource =
-      dependencies.store.read().themePreference
+    const preferences = dependencies.store.read()
+    dependencies.nativeTheme.themeSource = preferences.themePreference
+    this.initialAppearance = this.resolveAppearance(preferences)
     dependencies.nativeTheme.on('updated', this.onThemeUpdate)
   }
 
@@ -252,8 +256,7 @@ export class PlatformSystemService {
     }
   }
 
-  getState(): PlatformSystemState {
-    const preferences = this.dependencies.store.read()
+  private resolveAppearance(preferences: PlatformPreferences): PlatformSystemState['appearance'] {
     const theme =
       preferences.themePreference === 'system'
         ? this.dependencies.nativeTheme.shouldUseDarkColors
@@ -263,12 +266,17 @@ export class PlatformSystemService {
     const systemHighContrast =
       this.dependencies.nativeTheme.shouldUseHighContrastColors
     return {
+      theme,
+      highContrast: preferences.highContrast || systemHighContrast,
+      systemHighContrast,
+    }
+  }
+
+  getState(): PlatformSystemState {
+    const preferences = this.dependencies.store.read()
+    return {
       preferences,
-      appearance: {
-        theme,
-        highContrast: preferences.highContrast || systemHighContrast,
-        systemHighContrast,
-      },
+      appearance: this.resolveAppearance(preferences),
       startup: this.startup(),
     }
   }

@@ -79,6 +79,16 @@ export function parseUpdateVersion(value: string): [number, number, number] | nu
   return match ? [Number(match[1]), Number(match[2]), Number(match[3])] : null
 }
 
+/** 只拦本机要求已生效、且装完仍过不了最低版本的普通更新。撤回后退回旧版走原来的规则。 */
+export function isUpdateBelowRequiredVersion(update: {
+  availableVersion: string | null
+  requiredVersion?: string | null
+  rollback?: boolean
+}): boolean {
+  if (update.rollback || !update.requiredVersion || !update.availableVersion) return false
+  return (compareVersionsBy(parseUpdateVersion, update.availableVersion, update.requiredVersion) ?? 0) < 0
+}
+
 /** 上次运行版本记录：只认 x.y.z，每段 1 到 6 位数字，不带 v，前后不许有空白或别的字。 */
 export function parseInstalledReleaseVersion(value: string): [number, number, number] | null {
   const match = /^(\d{1,6})\.(\d{1,6})\.(\d{1,6})$/.exec(value)
