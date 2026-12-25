@@ -63,6 +63,19 @@ describe('composer selection', () => {
     expect(findSendBlock(unread, settled, [])).toContain('暂时无法发送')
   })
 
+  it('keeps what the customer chose while the options are still being read', () => {
+    const codex = providerById('codex')
+    const chosen = { modelId: 'GPT-6.3-Astra', effortId: 'persistent', permissionId: 'full-access', usedPercent: null }
+    const reading = { ...codex, models: [], effortsByModel: {}, permissions: [] }
+    const waiting = settleSelection(reading, chosen)
+    expect(waiting).toMatchObject(chosen)
+    expect(findSendBlock(reading, waiting, [])).toBeDefined()
+    expect(settleSelection(codex, waiting)).toMatchObject(chosen)
+
+    const onlyPermissionsMissing = settleSelection({ ...codex, permissions: [] }, { ...chosen, modelId: 'removed-upstream' })
+    expect(onlyPermissionsMissing).toMatchObject({ modelId: 'GPT-6.2-Sol', permissionId: 'full-access' })
+  })
+
   it('shows nothing for a value that is not in the list instead of showing another one', () => {
     const resolved = resolveComposer(providerById('codex'), { modelId: 'GPT-6-Luna', effortId: 'persistent', permissionId: 'removed-upstream', usedPercent: null })
     expect([resolved.effort, resolved.permission]).toEqual([undefined, undefined])

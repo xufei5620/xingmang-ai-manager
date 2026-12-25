@@ -10,7 +10,18 @@ npx vite -c xingmang/panels/vite.config.ts # 浏览器里看，改了马上变
 npm run panels:compare -- --mockup <界面稿文件夹> [--out <放图的文件夹>] [画面名的一部分]
 ```
 
-`?scenario=<画面名>` 直接打开某一张，`&platform=macos` 看 Mac 的排法。
+`?scenario=<画面名>` 直接打开某一张，`&platform=macos` 看 Mac 的排法。云端容器里比对要先设 `XINGMANG_E2E_CHROMIUM=/opt/pw-browsers/chromium`。
+
+界面稿的源码在分支 `claude/project-thread-60tpw4` 的 `design/1.0-mockup`，只给比对用，不合进主线，不要从那里引用文件。取出来放到仓库外面：
+
+```bash
+git fetch origin claude/project-thread-60tpw4
+git archive -o ../mockup.tar FETCH_HEAD design/1.0-mockup
+mkdir ../mockup && tar -xf ../mockup.tar -C ../mockup
+npm run panels:compare -- --mockup ../mockup/design/1.0-mockup 登录1   # 只比名字里带“登录1”的
+```
+
+浏览器打开 `local.html#<页面编号>` 能直接看界面稿。
 
 ## 目录
 
@@ -32,10 +43,53 @@ npm run panels:compare -- --mockup <界面稿文件夹> [--out <放图的文件�
 - 一行几张卡片用 `useFitCount`：放不下的不画，键盘就走不到看不见的地方。
 - **界面显示的就是会发出去的。** 界面不替客户换值：编号在列表里找不到，就当作没选。原来选的已经没有了，由传数据的那一层定好换成什么、存回去、再传进来（写法见 `pages/home/composer-state.ts` 的 `settleSelection`）。
 - 退回时只用工具标明的默认值，不拿列表里的第一个或最后一个顶替。权限只许退回“每次都问”（`ask`），没有就空着，不能发送；不许悄悄调高。
+- **选项还在读、或者没读到时，不许替客户定。** 那时列表是空的，不代表客户选的没有了。先原样留着，读到了再定，不然客户选好的会变成默认的。`settleSelection` 遇到空列表会原样留着，照着写的别处也要这样。
+- 权限列表是空的，一律不能发送。报不出权限档位的工具由主程序标成“暂不可用”，菜单里灰掉。
+- Claude Code 的“计划”在菜单里跟权限放在一起，这是照官方的样子。接数据时它是单独的交互方式（`interactionMode`），不写进 `permissionMode`。
 - 菜单用 `Popover`，弹窗用 `Dialog`，提示条用 `useToast`。它们已经管好焦点、Esc、点空白处关闭和盖住窗口按钮的问题，别自己再写一套。
 - 要客户做决定的弹窗不写 `closeOnScrim`；不能关的不给 `onClose`。
 - 每个只有图标的按钮都要有 `label`。
 - 图标从 `ui/icon-data.ts` 取，缺了就在 `scripts/generate-icons.mjs` 里加名字重新生成，不要从 `lucide-react` 引：仓库里那一版有些图形不一样。
+
+## 做一页的步骤
+
+1. 在 [`testing/mockup-pages.md`](testing/mockup-pages.md) 找到这一页的画面和界面稿里的源码文件。
+2. `testing/mockup-states.json` 已经写好 394 张画面各自怎么打开：`page` 是页面编号，`script` 是打开以后做的动作。
+3. 建 `pages/<页面>/`，照首页分成画面、参数类型、纯逻辑、样式四份，示例数据放 `fixtures/`。
+4. 在 `preview/scenarios.ts` 用同一个画面名登记，写清点哪个按钮打开。软件一打开就要在的弹窗用 `dialog`、`panel`，不要只试点出来的那种。
+5. 跑比对。没通过就看 `--out` 文件夹里的“差别”图，红的地方就是不一样的。
+
+公用部件和公用样式（`app/`、`ui/`、`styles/`）只由界面线程改。不够用先说，不要在自己的页面里另做一套。
+
+## 界面稿里的写法换成什么
+
+| 界面稿 | 这里 |
+|---|---|
+| `class="b"`、`b p`、`b q`、`b d` | `Button` 的 `plain`、`primary`、`quiet`、`danger` |
+| `class="ib"` | `IconButton`，必须给 `label` |
+| `class="sw"`、`class="seg"` | `Switch`、`Segmented` |
+| `class="mr"` | `MenuRow` |
+| `class="pop"`、`layer('pop-…')` | `Popover` |
+| `class="dim"` 加一块居中的卡片 | `Dialog` |
+| `class="scr"`、`class="fo"` 的输入行 | `ScrollArea`、`Field` |
+| `I('名字', 大小)` | `<Icon name size />` |
+| `r`、`c`、`g`、`sb`、`a` 这些排版缩写 | 写进这一页自己的样式，不照搬缩写 |
+
+| 界面稿的颜色名 | 这里 |
+|---|---|
+| `--ink2`、`--ink3`、`--line2`、`--fill2` | `--ink-2`、`--ink-3`、`--line-2`、`--fill-2` |
+| `--win`、`--main`、`--pop` | `--window`、`--panel`、`--popover` |
+| `--pri`、`--prit`、`--sel`、`--nav` | `--primary`、`--on-primary`、`--selected`、`--nav-selected` |
+| `--ok`、`--err`、`--goldbg`、`--goldln`、`--bar` | `--success`、`--danger`、`--gold-fill`、`--gold-line`、`--track` |
+| `--sh`、`--sh2`、`--hi` | `--shadow-card`、`--shadow-popover`、`--highlight` |
+
+## 容易踩的地方
+
+- 界面稿的位置是按 1440×900 写死的数。照着数字抄能通过比对，窗口一变就乱。先按面板的宽高排，再用比对核。
+- 行高漏写最常见：每行只差两像素，几段加起来就过不了。报“位置差”而且越往下越大，先查行高。
+- 改了公用样式，要把已经做好的画面全部重比一遍。
+- `Dialog` 居中会算出半个像素，字会发虚，用 `topPercent` 对到整数。
+- 中文引号由单独一份字体画，不要改 `--font` 的顺序。
 
 ## 做完一页怎么算完
 
@@ -46,3 +100,11 @@ npm run panels:compare -- --mockup <界面稿文件夹> [--out <放图的文件�
 5. `npm run typecheck`、`npx vitest run xingmang/panels`、`node --test scripts/verify-panels-boundary.test.cjs scripts/verify-renderer-style.test.cjs`。
 
 比对脚本不比动画，也不比雨、雪、烟花、花瓣（每次飘的位置都是随机的），这几样要用眼看。
+
+## 还没做的
+
+- 窗口最大化以后按钮换成“还原”：参数（`maximized`）已经留好，接主程序时传进来。
+- 字体、图标、各家标志写进第三方许可清单：第一次进安装包之前。
+- 弹窗盖在画布上面：画布是单独的窗口，盖不住，做画布那一批之前先商量办法。
+- 新建对话和帮助的快捷键（搜索的 Ctrl K 已做）。
+- Windows、Mac 真机上的字体粗细和 125%、150% 缩放：还没人看过。

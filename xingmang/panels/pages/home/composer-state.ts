@@ -30,17 +30,21 @@ export function resolveComposer(provider: ComposerProvider, selection: ComposerS
 /**
  * 原来选的已经没有了，定下换成什么。给传数据的那一层用，结果要存回去再传给界面。
  * 模型和思考强度只退回工具标明的默认值；权限只退回每次都问。退不了就空着，让客户选。
+ *
+ * 选项还在读、或者没读到时列表是空的，那不代表客户选的没有了：空的那一样原样留着，等读到再定。
+ * 不然客户选好的会被清掉，读到以后全变成默认的。留着也不会误发，`findSendBlock` 在列表里找不到就不让发送。
  */
 export function settleSelection(provider: ComposerProvider, selection: ComposerSelection): ComposerSelection {
   const model = provider.models.find(({ id }) => id === selection.modelId) ?? provider.models.find(({ isDefault }) => isDefault)
+  const modelsRead = provider.models.length > 0
   const efforts = effortsOf(provider, model)
   const effort = efforts.find(({ id }) => id === selection.effortId) ?? efforts.find(({ id }) => id === model?.defaultEffortId)
   const permission = provider.permissions.find(({ id }) => id === selection.permissionId) ?? provider.permissions.find(({ id }) => id === askPermissionId)
   return {
     ...selection,
-    modelId: model?.id,
-    effortId: effort?.id,
-    permissionId: permission?.id,
+    modelId: modelsRead ? model?.id : selection.modelId,
+    effortId: modelsRead ? effort?.id : selection.effortId,
+    permissionId: provider.permissions.length > 0 ? permission?.id : selection.permissionId,
     fast: Boolean(provider.fastMode && selection.fast),
     extraEffort: Boolean(provider.extraEffort && selection.extraEffort),
     planMode: Boolean(provider.planModeLabel && selection.planMode),
