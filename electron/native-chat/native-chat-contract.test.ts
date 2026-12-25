@@ -318,7 +318,7 @@ describe('electron/native-chat shared contract, guard, and fake adapter', () => 
     expect(blockedOpen.ok).toBe(false)
     if (!blockedOpen.ok) {
       expect(blockedOpen.error.code).toBe('PERMISSION_MODE_REQUIRED')
-      expect(blockedOpen.error.chatErrorCode).toBe('PERMISSION_MODE_UNSUPPORTED')
+      expect(blockedOpen.error.chatErrorCode).toBe('PERMISSION_MODE_REQUIRED')
       expect(isChatErrorCode(blockedOpen.error.chatErrorCode)).toBe(true)
     }
 
@@ -340,7 +340,7 @@ describe('electron/native-chat shared contract, guard, and fake adapter', () => 
     expect(blockedSend.ok).toBe(false)
     if (!blockedSend.ok) {
       expect(blockedSend.error.code).toBe('PERMISSION_MODE_REQUIRED')
-      expect(blockedSend.error.chatErrorCode).toBe('PERMISSION_MODE_UNSUPPORTED')
+      expect(blockedSend.error.chatErrorCode).toBe('PERMISSION_MODE_REQUIRED')
     }
     expect(adapterWithoutAsk.getCalls().sendMessage).toHaveLength(0)
   })
@@ -823,7 +823,7 @@ describe('electron/native-chat shared contract, guard, and fake adapter', () => 
 
   it('standardizes upstream error codes, app-server kinds, HTTP statuses, and Node errnos onto ChatErrorCode', () => {
     expect(mapToChatErrorCode('MODEL_UNAVAILABLE')).toBe('MODEL_UNAVAILABLE')
-    expect(mapToChatErrorCode('PERMISSION_MODE_REQUIRED')).toBe('PERMISSION_MODE_UNSUPPORTED')
+    expect(mapToChatErrorCode('PERMISSION_MODE_REQUIRED')).toBe('PERMISSION_MODE_REQUIRED')
     expect(mapToChatErrorCode('privilegeRejected')).toBe('BACKEND_GUARD_BLOCKED')
     expect(mapToChatErrorCode('bundleMissing')).toBe('TOOL_NOT_INSTALLED')
     expect(mapToChatErrorCode('pathUnsafe')).toBe('INVALID_INPUT')
@@ -853,9 +853,9 @@ describe('electron/native-chat shared contract, guard, and fake adapter', () => 
       customerMessage: '请先选择权限档位',
     })
     expect(permissionRequiredNormalized.code).toBe('PERMISSION_MODE_REQUIRED')
-    expect(permissionRequiredNormalized.chatErrorCode).toBe('PERMISSION_MODE_UNSUPPORTED')
+    expect(permissionRequiredNormalized.chatErrorCode).toBe('PERMISSION_MODE_REQUIRED')
     expect(toChatUiError(permissionRequiredNormalized)).toEqual({
-      code: 'PERMISSION_MODE_UNSUPPORTED',
+      code: 'PERMISSION_MODE_REQUIRED',
       customerMessage: '请先选择权限档位',
       retryable: false,
       actionHint: 'configure-tool',

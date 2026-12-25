@@ -87,7 +87,18 @@ export type ChatErrorCode =
   | 'MODEL_UNAVAILABLE'
   | 'EFFORT_UNSUPPORTED'
   | 'PERMISSION_MODE_UNSUPPORTED'
+  | 'PERMISSION_MODE_REQUIRED'
   | 'INTERACTION_MODE_UNSUPPORTED'
+  | 'FAST_MODE_UNSUPPORTED'
+  | 'COMPACTION_UNSUPPORTED'
+  | 'COMPACTION_INSTRUCTIONS_UNSUPPORTED'
+  | 'COMPACTION_FAILED'
+  | 'VOICE_MODEL_NOT_DOWNLOADED'
+  | 'VOICE_MODEL_DOWNLOADING'
+  | 'MICROPHONE_PERMISSION_DENIED'
+  | 'VOICE_INPUT_UNAVAILABLE'
+  | 'VOICE_ALREADY_LISTENING'
+  | 'VOICE_NOT_LISTENING'
   | 'ATTACHMENT_IMAGES_UNSUPPORTED'
   | 'ATTACHMENT_LIMIT_EXCEEDED'
   | 'ATTACHMENT_NOT_FOUND'
@@ -107,7 +118,7 @@ export const NATIVE_CHAT_APPROVAL_DECISIONS = ['allow-once', 'deny'] as const
 
 export type NativeChatApprovalDecision = (typeof NATIVE_CHAT_APPROVAL_DECISIONS)[number]
 
-export type NativeChatErrorCode = ChatErrorCode | 'PERMISSION_MODE_REQUIRED'
+export type NativeChatErrorCode = ChatErrorCode
 
 export interface NativeChatNormalizedError extends UiDomainError<NativeChatErrorCode> {
   /** 映射至 xingmang/core/chat-contract.ts 标准 ChatErrorCode。 */
@@ -578,7 +589,18 @@ const CHAT_ERROR_CODE_EXHAUSTIVE: Record<ChatErrorCode, true> = {
   MODEL_UNAVAILABLE: true,
   EFFORT_UNSUPPORTED: true,
   PERMISSION_MODE_UNSUPPORTED: true,
+  PERMISSION_MODE_REQUIRED: true,
   INTERACTION_MODE_UNSUPPORTED: true,
+  FAST_MODE_UNSUPPORTED: true,
+  COMPACTION_UNSUPPORTED: true,
+  COMPACTION_INSTRUCTIONS_UNSUPPORTED: true,
+  COMPACTION_FAILED: true,
+  VOICE_MODEL_NOT_DOWNLOADED: true,
+  VOICE_MODEL_DOWNLOADING: true,
+  MICROPHONE_PERMISSION_DENIED: true,
+  VOICE_INPUT_UNAVAILABLE: true,
+  VOICE_ALREADY_LISTENING: true,
+  VOICE_NOT_LISTENING: true,
   ATTACHMENT_IMAGES_UNSUPPORTED: true,
   ATTACHMENT_LIMIT_EXCEEDED: true,
   ATTACHMENT_NOT_FOUND: true,
@@ -596,7 +618,7 @@ const CHAT_ERROR_CODE_EXHAUSTIVE: Record<ChatErrorCode, true> = {
 }
 
 const UPSTREAM_CODE_TO_CHAT_ERROR: Readonly<Record<string, ChatErrorCode>> = {
-  PERMISSION_MODE_REQUIRED: 'PERMISSION_MODE_UNSUPPORTED',
+  PERMISSION_MODE_REQUIRED: 'PERMISSION_MODE_REQUIRED',
   privilegeRejected: 'BACKEND_GUARD_BLOCKED',
   bundleMissing: 'TOOL_NOT_INSTALLED',
   executableInvalid: 'TOOL_NOT_INSTALLED',
@@ -669,6 +691,16 @@ export const NATIVE_CHAT_CUSTOMER_MESSAGES: Readonly<Record<NativeChatErrorCode,
   PERMISSION_MODE_UNSUPPORTED: '当前工具不支持所选权限档位，请重新选择受支持的权限档位。',
   PERMISSION_MODE_REQUIRED: '当前工具不支持「每次询问」权限档位，请先选择受支持的权限档位后再发送。',
   INTERACTION_MODE_UNSUPPORTED: '当前工具不支持所选交互方式。',
+  FAST_MODE_UNSUPPORTED: '当前工具或模型不支持快速档。',
+  COMPACTION_UNSUPPORTED: '当前工具暂不支持手动压缩上下文。',
+  COMPACTION_INSTRUCTIONS_UNSUPPORTED: '当前工具压缩上下文时不支持附加说明。',
+  COMPACTION_FAILED: '上下文压缩失败，请稍后重试。',
+  VOICE_MODEL_NOT_DOWNLOADED: '本地离线语音模型尚未下载，请先下载模型后再开始语音输入。',
+  VOICE_MODEL_DOWNLOADING: '语音模型正在下载中，请稍候完成后再试。',
+  MICROPHONE_PERMISSION_DENIED: '未获得麦克风访问权限，请先开启权限后再使用语音输入。',
+  VOICE_INPUT_UNAVAILABLE: '当前无法启动语音输入，请稍后重试。',
+  VOICE_ALREADY_LISTENING: '当前已在语音输入中，请先结束本轮听写。',
+  VOICE_NOT_LISTENING: '当前未在进行语音输入。',
   ATTACHMENT_IMAGES_UNSUPPORTED: '当前所选模型仅支持纯文字输入，无法附带图片发送。',
   ATTACHMENT_LIMIT_EXCEEDED: '附带文件数量或体积超出工具限制。',
   ATTACHMENT_NOT_FOUND: '指定的附件不存在或已失效，请重新添加。',
@@ -750,7 +782,7 @@ export function isChatErrorCode(value: unknown): value is ChatErrorCode {
 }
 
 export function isNativeChatErrorCode(value: unknown): value is NativeChatErrorCode {
-  return value === 'PERMISSION_MODE_REQUIRED' || isChatErrorCode(value)
+  return isChatErrorCode(value)
 }
 
 function mapHttpStatusToChatErrorCode(statusCode: number): ChatErrorCode | null {
@@ -946,10 +978,7 @@ export function mapErrorToNativeChatError(
     inferSpecificChatErrorCodeFromMessage(rawMessage)
     ?? (typeof rawCode === 'string' ? inferSpecificChatErrorCodeFromMessage(rawCode) : null)
 
-  if (rawCode === 'PERMISSION_MODE_REQUIRED') {
-    code = 'PERMISSION_MODE_REQUIRED'
-    chatErrorCode = 'PERMISSION_MODE_UNSUPPORTED'
-  } else if (isChatErrorCode(rawCode)) {
+  if (isChatErrorCode(rawCode)) {
     code = rawCode
     chatErrorCode = rawCode
   } else if (rawKind && Object.hasOwn(UPSTREAM_CODE_TO_CHAT_ERROR, rawKind)) {
