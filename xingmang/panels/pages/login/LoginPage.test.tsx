@@ -1,10 +1,10 @@
 import { cloneElement, isValidElement, type ReactElement, type ReactNode } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { loginFixtures } from '../../fixtures/login'
+import { createPreviewLoginHandlers, loginFixtures, previewLegalDocuments } from '../../fixtures/login'
 import { savedPasswordMask } from '../../ui/Field'
 import { buildLegacyTwoFactorError } from './login-state'
-import type { LoginPageProps } from './types'
+import type { LoginActionResult, LoginPageProps } from './types'
 
 interface HookHarness {
   active: boolean
@@ -61,6 +61,7 @@ vi.mock('react', async (importOriginal) => {
 })
 
 const { LoginPage } = await import('./LoginPage')
+const { LoginLegalDialog } = await import('./LoginLegalDialog')
 
 interface ElementProps {
   children?: ReactNode
@@ -68,7 +69,7 @@ interface ElementProps {
   value?: string
   label?: string
   disabled?: boolean
-  onClick?(): void
+  onClick?(event?: { preventDefault(): void }): void
   onSubmit?(event: { preventDefault(): void }): void
   onKeyDown?(event: {
     key: string
@@ -88,6 +89,7 @@ interface ElementProps {
 function expandComponents(node: ReactNode): ReactNode {
   if (Array.isArray(node)) return node.map((child) => expandComponents(child))
   if (!isValidElement<ElementProps>(node)) return node
+  if (node.type === LoginLegalDialog) return node
   if (typeof node.type === 'function') {
     const render = node.type as (props: ElementProps) => ReactNode
     return expandComponents(render(node.props))
@@ -243,9 +245,9 @@ describe('LoginPage', () => {
   })
 
   it('prevents duplicate submissions while in flight and rejects Enter during IME composition', async () => {
-    let resolveSubmit: (() => void) | undefined
+    let resolveSubmit: ((result: LoginActionResult) => void) | undefined
     const onSubmit = vi.fn(
-      () => new Promise<void>((resolve) => {
+      () => new Promise<LoginActionResult>((resolve) => {
         resolveSubmit = resolve
       }),
     )
@@ -269,19 +271,26 @@ describe('LoginPage', () => {
     form?.props.onSubmit?.({ preventDefault() {} })
     expect(onSubmit).toHaveBeenCalledTimes(1)
 
-    // Re-render while in-flight -> button disabled and busy label shown; second submit is ignored.
+    // Re-render while in-flight -> keeps primary styling via busy class + aria-disabled and blocks duplicate submit.
     tree = renderWithHooks({
       initialState: { step: 'in', mode: 'pwd', email: 'alex@example.com', previewDraftDots: 8 },
       onSubmit,
     }, false)
     const busyButton = findElement(tree, (element) => element.type === 'button' && element.props.type === 'submit')
-    expect(busyButton?.props.disabled).toBe(true)
+    expect(busyButton?.props.disabled).toBeUndefined()
+    expect(busyButton?.props['aria-disabled']).toBe(true)
+    expect(busyButton?.props['aria-busy']).toBe(true)
+    expect(String(busyButton?.props.className)).toContain('busy')
+    expect(busyButton?.props.children).toBe('正在登录')
+    const preventBusyClick = vi.fn()
+    busyButton?.props.onClick?.({ preventDefault: preventBusyClick })
+    expect(preventBusyClick).toHaveBeenCalledTimes(1)
     const busyForm = findElement(tree, (element) => element.type === 'form')
     busyForm?.props.onSubmit?.({ preventDefault() {} })
     busyForm?.props.onSubmit?.({ preventDefault() {} })
     expect(onSubmit).toHaveBeenCalledTimes(1)
 
-    resolveSubmit?.()
+    resolveSubmit?.({ ok: true })
     await Promise.resolve()
     await Promise.resolve()
   })
@@ -431,9 +440,11 @@ describe('LoginPage', () => {
   it('clears stale resetToken and resetLinkDraft when returning to forgot-password or changing email', async () => {
     const props: LoginPageProps = {
       initialState: { step: 'fp', email: 'alex@example.com' },
+      ...createPreviewLoginHandlers(),
     }
     let tree = renderWithHooks(props)
     findElement(tree, (element) => element.type === 'form')?.props.onSubmit?.({ preventDefault() {} })
+    await Promise.resolve()
     await Promise.resolve()
     tree = renderWithHooks(props, false)
 
@@ -464,45 +475,105 @@ describe('LoginPage', () => {
     expect(resetHtml).toContain('data-login-field="lnk"')
   })
 
-  it('disables back button while busy and lets host onSubmit handle sample emails in registration', async () => {
-    let resolveSubmit: (() => void) | undefined
-    const onSubmit = vi.fn(
-      () => new Promise<void>((resolve) => {
-        resolveSubmit = resolve
+  it('keeps back button clickable during in-flight requests, keeps new request lock across late stale completions, and rejects empty host returns', async () => {
+    let resolveVerify: ((result: LoginActionResult) => void) | undefined
+    let resolveResendSubmit: ((result: LoginActionResult) => void) | undefined
+    const onNotify = vi.fn()
+    const onVerifyCode = vi.fn(
+      () => new Promise<LoginActionResult>((resolve) => {
+        resolveVerify = resolve
       }),
     )
-    const props: LoginPageProps = {
-      initialState: { step: 'fp', email: 'alex@example.com' },
+    const onSubmit = vi.fn(
+      () => new Promise<LoginActionResult>((resolve) => {
+        resolveResendSubmit = resolve
+      }),
+    )
+    const raceProps: LoginPageProps = {
+      codeLoginEnabled: true,
+      initialState: { step: 'code', email: 'alex@example.com' },
+      onVerifyCode,
       onSubmit,
+      onNotify,
     }
-    let tree = renderWithHooks(props)
-    findElement(tree, (element) => element.type === 'form')?.props.onSubmit?.({ preventDefault() {} })
-    tree = renderWithHooks(props, false)
+    let raceTree = renderWithHooks(raceProps)
+    const codeInput = findElement(raceTree, (element) => element.props['data-login-field'] === 'c6')
+    codeInput?.props.onChange?.({ target: { value: '123456' }, nativeEvent: { inputType: 'insertText' } })
+    raceTree = renderWithHooks(raceProps, false)
 
     const backButton = findElement(
-      tree,
+      raceTree,
       (element) => element.type === 'button' && typeof element.props.className === 'string' && element.props.className.includes('login-back'),
     )
-    expect(backButton?.props.disabled).toBe(true)
+    expect(backButton?.props.disabled).toBeUndefined()
     backButton?.props.onClick?.()
-    tree = renderWithHooks(props, false)
-    expect(renderToStaticMarkup(tree)).toContain('找回密码')
+    raceTree = renderWithHooks(raceProps, false)
+    expect(renderToStaticMarkup(raceTree)).toContain('登录星芒 AI')
 
-    resolveSubmit?.()
+    // Re-request verification code while late P1 is still unresolved.
+    findElement(raceTree, (element) => element.type === 'form')?.props.onSubmit?.({ preventDefault() {} })
+    raceTree = renderWithHooks(raceProps, false)
+    expect(onSubmit).toHaveBeenCalledTimes(1)
+
+    // Late resolution of P1 must neither overwrite page state nor unlock P2's in-flight lock.
+    resolveVerify?.({ ok: true, toast: '欢迎回来' })
     await Promise.resolve()
+    await Promise.resolve()
+    raceTree = renderWithHooks(raceProps, false)
+    expect(renderToStaticMarkup(raceTree)).toContain('正在发送')
+    expect(onNotify).not.toHaveBeenCalled()
 
+    findElement(raceTree, (element) => element.type === 'form')?.props.onSubmit?.({ preventDefault() {} })
+    expect(onSubmit).toHaveBeenCalledTimes(1)
+
+    resolveResendSubmit?.({ nextStep: 'code', startResendCooldown: true })
+    await Promise.resolve()
+    await Promise.resolve()
+    raceTree = renderWithHooks(raceProps, false)
+    expect(renderToStaticMarkup(raceTree)).toContain('输入验证码')
+
+    // While host props.verifyingCode is true on the code step, back button remains clickable and returns cleanly.
+    const verifyingProps: LoginPageProps = {
+      initialState: { step: 'code', email: 'alex@example.com' },
+      verifyingCode: true,
+    }
+    let codeTree = renderWithHooks(verifyingProps)
+    const codeBack = findElement(
+      codeTree,
+      (element) => element.type === 'button' && typeof element.props.className === 'string' && element.props.className.includes('login-back'),
+    )
+    expect(codeBack?.props.disabled).toBeUndefined()
+    codeBack?.props.onClick?.()
+    codeTree = renderWithHooks(verifyingProps, false)
+    const returnedCodeHtml = renderToStaticMarkup(codeTree)
+    expect(returnedCodeHtml).toContain('登录星芒 AI')
+    const submitAfterCodeBack = findElement(codeTree, (element) => element.type === 'button' && element.props.type === 'submit')
+    expect(submitAfterCodeBack?.props['aria-disabled']).toBeUndefined()
+
+    // Host receives sample emails directly in registration and undefined return never simulates success.
+    const missingResult: LoginActionResult = JSON.parse('null')
+    const emptySubmit = vi.fn(async () => missingResult)
+    const emptyNotify = vi.fn()
     const regProps: LoginPageProps = {
       codeLoginEnabled: false,
       initialState: { step: 'in', mode: 'reg', email: 'alex@example.com' },
-      onSubmit: vi.fn(async () => undefined),
+      onSubmit: emptySubmit,
+      onNotify: emptyNotify,
     }
-    const regTree = renderWithHooks(regProps)
+    let regTree = renderWithHooks(regProps)
     findElement(regTree, (element) => element.type === 'form')?.props.onSubmit?.({ preventDefault() {} })
-    expect(regProps.onSubmit).toHaveBeenCalledTimes(1)
+    expect(emptySubmit).toHaveBeenCalledTimes(1)
+    await Promise.resolve()
+    await Promise.resolve()
+    regTree = renderWithHooks(regProps, false)
+    const regHtml = renderToStaticMarkup(regTree)
+    expect(regHtml).toContain('网络连接中断，请重试')
+    expect(regHtml).not.toContain('验证码已发送至')
+    expect(emptyNotify).not.toHaveBeenCalled()
   })
 
   it('clears savedPassword when editing email in forgot-password and guards forgot-password link while busy', async () => {
-    const onSubmit = vi.fn(async () => undefined)
+    const onSubmit = vi.fn(async (): Promise<LoginActionResult> => ({ ok: true }))
     const props: LoginPageProps = {
       ...loginFixtures.登录6_退出后,
       onSubmit,
@@ -541,5 +612,180 @@ describe('LoginPage', () => {
     expect(busyHtml).toContain('value="alex"')
     expect(busyHtml).toContain('登录星芒 AI')
     expect(busyHtml).not.toContain('找回密码')
+  })
+
+  it('shows platform-aware paste shortcut hints and surfaces callback failures without faking success', async () => {
+    const macNotify = vi.fn()
+    const macTree = renderWithHooks({
+      platform: 'macos',
+      initialState: { step: 'lnk', email: 'alex@example.com' },
+      onPasteResetLink: async () => '',
+      onNotify: macNotify,
+    })
+    findElement(macTree, (element) => element.type === 'button' && Array.isArray(element.props.children) && element.props.children.includes('粘贴'))?.props.onClick?.()
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(macNotify).toHaveBeenCalledWith('请按 ⌘V 粘贴')
+
+    const winNotify = vi.fn()
+    const winTree = renderWithHooks({
+      platform: 'windows',
+      initialState: { step: 'lnk', email: 'alex@example.com' },
+      onPasteResetLink: async () => '',
+      onNotify: winNotify,
+    })
+    findElement(winTree, (element) => element.type === 'button' && Array.isArray(element.props.children) && element.props.children.includes('粘贴'))?.props.onClick?.()
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(winNotify).toHaveBeenCalledWith('请按 Ctrl V 粘贴')
+
+    const missingResult: LoginActionResult = JSON.parse('null')
+    const failureCases: Array<{
+      readonly props: LoginPageProps
+      trigger(tree: ReactNode): void
+    }> = [
+      {
+        props: {
+          initialState: { step: 'in', mode: 'pwd', email: 'alex@example.com', previewDraftDots: 8 },
+          onSubmit: async () => {
+            throw new Error('fetch failed')
+          },
+        },
+        trigger(tree) {
+          findElement(tree, (element) => element.type === 'form')?.props.onSubmit?.({ preventDefault() {} })
+        },
+      },
+      {
+        props: {
+          initialState: { step: 'code', email: 'alex@example.com' },
+          onVerifyCode: async () => missingResult,
+        },
+        trigger(tree) {
+          const codeInput = findElement(tree, (element) => element.props['data-login-field'] === 'c6')
+          codeInput?.props.onChange?.({ target: { value: '123456' }, nativeEvent: { inputType: 'insertText' } })
+        },
+      },
+      {
+        props: {
+          initialState: { step: 'code', email: 'alex@example.com', resendCooldownSeconds: 0 },
+          onSendCode: async () => {
+            throw new Error('发送频率受限')
+          },
+        },
+        trigger(tree) {
+          findElement(tree, (element) => element.type === 'button' && element.props.children === '重新发送')?.props.onClick?.()
+        },
+      },
+      {
+        props: {
+          ...loginFixtures.登录6_退出后,
+          onSelectSavedAccount: async () => missingResult,
+        },
+        trigger(tree) {
+          findElement(tree, (element) => element.type === 'button' && typeof element.props.className === 'string' && element.props.className.includes('login-saved-account'))?.props.onClick?.()
+        },
+      },
+      {
+        props: {
+          initialState: { step: 'npw', email: 'alex@example.com' },
+          onSkipSetPassword: async () => {
+            throw new Error('保存会话失败')
+          },
+        },
+        trigger(tree) {
+          findElement(tree, (element) => element.type === 'button' && element.props.children === '跳过')?.props.onClick?.()
+        },
+      },
+    ]
+
+    for (const item of failureCases) {
+      const notify = vi.fn()
+      const propsWithNotify = { ...item.props, onNotify: notify }
+      let tree = renderWithHooks(propsWithNotify)
+      item.trigger(tree)
+      await Promise.resolve()
+      await Promise.resolve()
+      tree = renderWithHooks(propsWithNotify, false)
+      const html = renderToStaticMarkup(tree)
+      expect(html).toContain('role="alert"')
+      expect(html).toContain('网络连接中断，请重试')
+      expect(html).not.toContain('xm-field-box invalid')
+      expect(notify).not.toHaveBeenCalled()
+    }
+  })
+
+  it('forwards useSavedPassword, reset verify purpose, website legal fallback, and configurable password bounds', async () => {
+    const savedOnSubmit = vi.fn(async (): Promise<LoginActionResult> => ({ ok: true }))
+    const savedTree = renderWithHooks({
+      ...loginFixtures.登录6_退出后,
+      onSubmit: savedOnSubmit,
+    })
+    findElement(savedTree, (element) => element.type === 'form')?.props.onSubmit?.({ preventDefault() {} })
+    expect(savedOnSubmit).toHaveBeenCalledWith(expect.objectContaining({ useSavedPassword: true, password: '' }))
+
+    const typedOnSubmit = vi.fn(async (): Promise<LoginActionResult> => ({ ok: true }))
+    const typedTree = renderWithHooks({
+      initialState: { step: 'in', mode: 'pwd', email: 'alex@example.com', previewDraftDots: 8 },
+      onSubmit: typedOnSubmit,
+    })
+    findElement(typedTree, (element) => element.type === 'form')?.props.onSubmit?.({ preventDefault() {} })
+    expect(typedOnSubmit).toHaveBeenCalledWith(expect.objectContaining({ useSavedPassword: false }))
+
+    const onVerifyCode = vi.fn(async (): Promise<LoginActionResult> => ({ nextStep: 'npw' }))
+    const fpCodeTree = renderWithHooks({
+      codeLoginEnabled: true,
+      initialState: { step: 'code', codePurpose: 'fp', email: 'alex@example.com' },
+      onVerifyCode,
+    })
+    findElement(fpCodeTree, (element) => element.props['data-login-field'] === 'c6')
+      ?.props.onChange?.({ target: { value: '123456' }, nativeEvent: { inputType: 'insertText' } })
+    expect(onVerifyCode).toHaveBeenCalledWith('123456', 'reset')
+
+    // Without legalDocuments, links open external website and sample dates never render.
+    const onOpenWebsite = vi.fn()
+    let prodLegalTree = renderWithHooks({
+      ...loginFixtures.登录2_注册,
+      codeLoginEnabled: true,
+      onOpenWebsite,
+    })
+    expect(renderToStaticMarkup(prodLegalTree)).not.toContain('2026 年 12 月 22 日')
+    findElement(prodLegalTree, (element) => element.type === 'button' && element.props.children === '《用户协议》')?.props.onClick?.()
+    expect(onOpenWebsite).toHaveBeenCalledWith('terms', 'alex@example.com')
+    findElement(prodLegalTree, (element) => element.type === 'button' && element.props.children === '《隐私政策》')?.props.onClick?.()
+    expect(onOpenWebsite).toHaveBeenCalledWith('privacy', 'alex@example.com')
+    prodLegalTree = renderWithHooks({ ...loginFixtures.登录2_注册, codeLoginEnabled: true, onOpenWebsite }, false)
+    expect(findElement(prodLegalTree, (element) => element.type === LoginLegalDialog)).toBeNull()
+
+    // With preview legalDocuments, clicking opens the local legal modal.
+    let previewLegalTree = renderWithHooks({
+      ...loginFixtures.登录2_注册,
+      codeLoginEnabled: true,
+      legalDocuments: previewLegalDocuments,
+    })
+    findElement(previewLegalTree, (element) => element.type === 'button' && element.props.children === '《用户协议》')?.props.onClick?.()
+    previewLegalTree = renderWithHooks({ ...loginFixtures.登录2_注册, codeLoginEnabled: true, legalDocuments: previewLegalDocuments }, false)
+    const legalDialog = findElement(previewLegalTree, (element) => element.type === LoginLegalDialog)
+    expect(legalDialog).not.toBeNull()
+    expect(legalDialog?.props.activeId).toBe('terms')
+    expect(legalDialog?.props.documents).toBe(previewLegalDocuments)
+
+    // Custom password bounds replace hardcoded 8-20 rule label & validation.
+    const boundsSubmit = vi.fn(async (): Promise<LoginActionResult> => ({ ok: true }))
+    const boundsHtml = renderToStaticMarkup(
+      <LoginPage
+        initialState={{ step: 'npw', email: 'alex@example.com', previewDraftDots: 6 }}
+        passwordMinLength={6}
+        passwordMaxLength={12}
+      />,
+    )
+    expect(boundsHtml).toContain('6–12 个字符')
+    const boundsTree = renderWithHooks({
+      initialState: { step: 'npw', email: 'alex@example.com', previewDraftDots: 6 },
+      passwordMinLength: 6,
+      passwordMaxLength: 12,
+      onSubmit: boundsSubmit,
+    })
+    findElement(boundsTree, (element) => element.type === 'form')?.props.onSubmit?.({ preventDefault() {} })
+    expect(boundsSubmit).toHaveBeenCalledTimes(1)
   })
 })

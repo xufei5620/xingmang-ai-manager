@@ -1,4 +1,4 @@
-import { useId, useState, type ChangeEvent, type InputHTMLAttributes, type KeyboardEvent, type ReactNode } from 'react'
+import { useId, useRef, useState, type ChangeEvent, type InputHTMLAttributes, type KeyboardEvent, type ReactNode } from 'react'
 import { classNames } from './class-names'
 import { IconButton } from './controls'
 import { Icon, type IconName } from './Icon'
@@ -73,6 +73,7 @@ export function Field({
 }: FieldProps) {
   const [revealed, setRevealed] = useState(false)
   const id = useId()
+  const inputRef = useRef<HTMLInputElement>(null)
   const activeFeedback = resolveFieldFeedback(error, feedback)
   const isError = activeFeedback?.kind === 'error'
   const invalid = Boolean(fieldInvalid || (isError && activeFeedback?.highlightBox !== false))
@@ -126,6 +127,7 @@ export function Field({
       <div className={classNames('xm-field-box', invalid && 'invalid')}>
         <Icon name={icon} size={18} />
         <input
+          ref={inputRef}
           id={id}
           type={isPassword && (!canReveal || !revealed) ? 'password' : 'text'}
           aria-invalid={invalid}
@@ -135,7 +137,26 @@ export function Field({
           {...valueProps}
           {...input}
         />
-        {canReveal && <IconButton icon={revealed ? 'eye-off' : 'eye'} label={revealed ? '隐藏密码' : '显示密码'} onClick={() => setRevealed(!revealed)} />}
+        {canReveal && (
+          <IconButton
+            icon={revealed ? 'eye-off' : 'eye'}
+            label={revealed ? '隐藏密码' : '显示密码'}
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={() => {
+              setRevealed(!revealed)
+              const element = inputRef.current
+              if (element && typeof document !== 'undefined' && document.activeElement !== element) {
+                element.focus({ preventScroll: true })
+                const end = element.value.length
+                try {
+                  element.setSelectionRange(end, end)
+                } catch {
+                  // Password or synthetic inputs may reject selection updates.
+                }
+              }
+            }}
+          />
+        )}
       </div>
       {showFeedback && (
         <div

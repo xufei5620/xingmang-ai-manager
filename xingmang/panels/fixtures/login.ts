@@ -1,4 +1,31 @@
-import type { LoginInitialState, LoginSavedAccount, LoginSite } from '../pages/login/types'
+import { buildPasswordMismatchError, deriveUsernameFromEmail, measurePasswordLength } from '../pages/login/login-state'
+import type { LoginInitialState, LoginLegalDocument, LoginPageProps, LoginSavedAccount, LoginSite } from '../pages/login/types'
+
+export const previewLegalDocuments: ReadonlyArray<LoginLegalDocument> = [
+  {
+    id: 'terms',
+    title: '用户协议',
+    updatedLabel: '更新日期：2026 年 12 月 22 日',
+    sections: [
+      { heading: '一、服务内容', body: '星芒 AI 提供 AI 工具的安装、配置、对话与创作服务。部分功能由第三方服务商提供，使用时还需遵守其条款。' },
+      { heading: '二、账号', body: '请妥善保管账号与密码。发现异常登录时，请立即修改密码并联系客服。' },
+      { heading: '三、充值与扣费', body: '余额按实际用量扣减，订阅按月计费。扣费记录可在用量明细中查看。' },
+      { heading: '四、使用规范', body: '不得使用本服务生成违法内容，或从事侵犯他人权益的活动。' },
+      { heading: '五、生成内容', body: 'AI 生成的内容可能存在错误，用于正式场合前请自行核对。' },
+    ],
+  },
+  {
+    id: 'privacy',
+    title: '隐私政策',
+    updatedLabel: '更新日期：2026 年 12 月 22 日',
+    sections: [
+      { heading: '一、收集的信息', body: '账号信息、订单记录与服务所需的请求记录。对话与文件保存在本机。' },
+      { heading: '二、信息的使用', body: '用于提供服务、计费、排查故障与保障账号安全。' },
+      { heading: '三、第三方服务', body: '对话内容会发送至所选 AI 的服务商用于生成回复。' },
+      { heading: '四、保存与删除', body: '可随时在设置中清理本机数据，或注销账号。' },
+    ],
+  },
+]
 
 export interface LoginFixtureConfig {
   readonly site?: LoginSite
@@ -18,6 +45,127 @@ export const savedLoginAccounts: ReadonlyArray<LoginSavedAccount> = [
 
 const defaultEmail = 'alex@example.com'
 const registeringEmail = 'xiaoman@example.com'
+
+const knownDemoEmails = ['alex@example.com', 'shop@example.com']
+
+/** 仅在离线预览与测试中模拟各家登录接口流转，正式界面不内置这些示例结果。 */
+export function createPreviewLoginHandlers(options?: {
+  readonly site?: LoginSite
+  readonly codeLoginEnabled?: boolean
+}): Pick<LoginPageProps, 'onSubmit' | 'onVerifyCode' | 'onSendCode' | 'onSelectSavedAccount' | 'onSkipSetPassword'> {
+  const site = options?.site ?? 'xingmang'
+  const codeLoginEnabled = site === 'xingmang' && Boolean(options?.codeLoginEnabled)
+  let pendingCodePurpose: '' | 'fp' = ''
+
+  return {
+    onSubmit(payload) {
+      if (payload.step === 'in' && payload.mode !== 'pwd') {
+        if (payload.mode === 'reg' && knownDemoEmails.includes(payload.identifier)) {
+          return {
+            nextMode: 'pwd',
+            hint: { kind: 'registered', message: '该邮箱已注册，请输入密码登录' },
+            error: null,
+            focusField: 'pwd',
+          }
+        }
+        if (payload.mode === 'reg' && !codeLoginEnabled) {
+          return {
+            nextStep: 'new',
+            prefillUsername: deriveUsernameFromEmail(payload.identifier),
+            error: null,
+            startResendCooldown: true,
+            focusField: 'c6',
+          }
+        }
+        pendingCodePurpose = ''
+        return {
+          nextStep: 'code',
+          codePurpose: '',
+          error: null,
+          startResendCooldown: true,
+          focusField: 'c6',
+        }
+      }
+
+      if (payload.step === 'fp') {
+        if (!codeLoginEnabled) {
+          return {
+            nextStep: 'lnk',
+            error: null,
+            startResendCooldown: true,
+            focusField: 'lnk',
+          }
+        }
+        pendingCodePurpose = 'fp'
+        return {
+          nextStep: 'code',
+          codePurpose: 'fp',
+          error: null,
+          startResendCooldown: true,
+          focusField: 'c6',
+        }
+      }
+
+      if (payload.step === 'in') {
+        if (payload.password && measurePasswordLength(payload.password) < 8) {
+          return {
+            error: buildPasswordMismatchError(site, codeLoginEnabled),
+            clearSavedPassword: true,
+            focusField: 'pwd',
+          }
+        }
+        return { ok: true, toast: '欢迎回来' }
+      }
+
+      if (payload.step === 'bak') {
+        return { ok: true, toast: '欢迎回来' }
+      }
+
+      if (payload.step === 'npw' || payload.step === 'lnk') {
+        return { ok: true, toast: '密码已重置' }
+      }
+
+      if (payload.step === 'new') {
+        if (!codeLoginEnabled && payload.code === '000000') {
+          return { error: { message: '验证码错误，请使用最新邮件中的验证码', field: 'c6' }, focusField: 'c6' }
+        }
+        return { ok: true, toast: '注册成功' }
+      }
+
+      return { ok: true, toast: '欢迎回来' }
+    },
+    onVerifyCode(nextCode, purpose) {
+      if (nextCode === '000000') {
+        return { error: { message: '验证码错误，请使用最新邮件中的验证码', field: 'c6' }, focusField: 'c6' }
+      }
+      if (purpose === 'two-factor') {
+        return { ok: true, toast: '欢迎回来' }
+      }
+      if (purpose === 'reset' || pendingCodePurpose === 'fp') {
+        pendingCodePurpose = ''
+        return { nextStep: 'npw', focusField: 'npw' }
+      }
+      if (codeLoginEnabled) {
+        return { nextStep: 'new', focusField: 'nm' }
+      }
+      return { ok: true, toast: '欢迎回来' }
+    },
+    onSendCode(_email, purpose) {
+      return {
+        error: null,
+        startResendCooldown: true,
+        focusField: purpose === 'reset' ? 'lnk' : 'c6',
+        toast: '已重新发送，请使用最新邮件',
+      }
+    },
+    onSelectSavedAccount() {
+      return { ok: true, toast: '欢迎回来' }
+    },
+    onSkipSetPassword() {
+      return { ok: true, toast: '欢迎回来' }
+    },
+  }
+}
 
 export const loginFixtures: Readonly<Record<string, LoginFixtureConfig>> = {
   登录1_登录: {

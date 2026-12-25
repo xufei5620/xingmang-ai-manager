@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import {
   buildLegacyTwoFactorError,
   buildPasswordMismatchError,
+  computeRemainingCooldownSeconds,
   createDraftDots,
   deriveUsernameFromEmail,
   evaluateLocalLoginSubmit,
@@ -14,6 +15,7 @@ import {
   resolveEffectiveMode,
   resolveEffectiveStep,
   resolveMailboxLabel,
+  resolvePasswordLengthBounds,
   sanitizeOtpInput,
   suggestEmailTypo,
 } from './login-state'
@@ -42,7 +44,13 @@ describe('login-state pure helpers', () => {
   })
 
   it('measures Unicode code-point password lengths between 8 and 20', () => {
-    expect(measurePasswordLength('1234567')).toBe(7)
+    expect(isPasswordLengthValid('1234567')).toBe(false)
+    expect(isPasswordLengthValid('12345678')).toBe(true)
+    expect(isPasswordLengthValid('12345', 6, 12)).toBe(false)
+    expect(isPasswordLengthValid('123456', 6, 12)).toBe(true)
+    expect(isPasswordLengthValid('1234567890123', 6, 12)).toBe(false)
+    expect(resolvePasswordLengthBounds(undefined, undefined)).toEqual({ minLength: 8, maxLength: 20 })
+    expect(resolvePasswordLengthBounds(6, 32)).toEqual({ minLength: 6, maxLength: 32 })
     expect(isPasswordLengthValid('1234567')).toBe(false)
     expect(isPasswordLengthValid('12345678')).toBe(true)
     expect(isPasswordLengthValid('a'.repeat(20))).toBe(true)
@@ -96,16 +104,25 @@ describe('login-state pure helpers', () => {
     expect(legacy2fa.action).toEqual({ label: '去官网登录', kind: 'open-website', external: true })
   })
 
-  it('evaluates local submit validation and multi-step transitions cleanly', () => {
+  it('computes deadline-based cooldown seconds cleanly across wake jumps', () => {
+    expect(computeRemainingCooldownSeconds(null, 1000)).toBe(0)
+    expect(computeRemainingCooldownSeconds(5000, 5000)).toBe(0)
+    expect(computeRemainingCooldownSeconds(5000, 6200)).toBe(0)
+    expect(computeRemainingCooldownSeconds(60000, 1000)).toBe(59)
+    expect(computeRemainingCooldownSeconds(60500, 1000)).toBe(60)
+    expect(computeRemainingCooldownSeconds(61000, 46001)).toBe(15)
+  })
+
+  it('evaluates pure local format validation without fabricating host transitions', () => {
     expect(deriveUsernameFromEmail('xiaoman@example.com')).toBe('xiaoman')
     expect(createDraftDots(4)).toBe('••••')
 
-    const registered = evaluateLocalLoginSubmit(
+    const regValid = evaluateLocalLoginSubmit(
       {
         site: 'xingmang',
         step: 'in',
         mode: 'reg',
-        identifier: 'alex@example.com',
+        identifier: '  alex＠example。com  ',
         password: '',
         code: '',
         username: '',
@@ -113,12 +130,14 @@ describe('login-state pure helpers', () => {
         backupCode: '',
         resetToken: '',
         rememberPassword: true,
+        useSavedPassword: false,
       },
-      { codeLoginEnabled: false, savedPasswordActive: false, knownAccountEmails: ['alex@example.com'] },
+      { codeLoginEnabled: false, savedPasswordActive: false },
     )
-    expect(registered.valid).toBe(true)
-    expect(registered.result?.nextMode).toBe('pwd')
-    expect(registered.result?.hint?.message).toBe('该邮箱已注册，请输入密码登录')
+    expect(regValid).toEqual({
+      valid: true,
+      normalizedIdentifier: 'alex@example.com',
+    })
 
     const legacyInvalidEmail = evaluateLocalLoginSubmit(
       {
@@ -133,13 +152,14 @@ describe('login-state pure helpers', () => {
         backupCode: '',
         resetToken: '',
         rememberPassword: true,
+        useSavedPassword: false,
       },
       { codeLoginEnabled: false, savedPasswordActive: false },
     )
     expect(legacyInvalidEmail.valid).toBe(false)
     expect(legacyInvalidEmail.result?.error?.message).toBe('请使用注册邮箱登录')
 
-    const savedLoginOk = evaluateLocalLoginSubmit(
+    const savedLoginValid = evaluateLocalLoginSubmit(
       {
         site: 'xingmang',
         step: 'in',
@@ -152,10 +172,51 @@ describe('login-state pure helpers', () => {
         backupCode: '',
         resetToken: '',
         rememberPassword: true,
+        useSavedPassword: true,
       },
       { codeLoginEnabled: false, savedPasswordActive: true },
     )
-    expect(savedLoginOk.valid).toBe(true)
-    expect(savedLoginOk.result?.ok).toBe(true)
+    expect(savedLoginValid).toEqual({
+      valid: true,
+      normalizedIdentifier: 'alex@example.com',
+    })
+
+    const customBoundsInvalid = evaluateLocalLoginSubmit(
+      {
+        site: 'xingmang',
+        step: 'npw',
+        mode: 'pwd',
+        identifier: 'alex@example.com',
+        password: 'short',
+        code: '',
+        username: '',
+        inviteCode: '',
+        backupCode: '',
+        resetToken: '',
+        rememberPassword: true,
+        useSavedPassword: false,
+      },
+      { codeLoginEnabled: false, savedPasswordActive: false, passwordMinLength: 6, passwordMaxLength: 12 },
+    )
+    expect(customBoundsInvalid.valid).toBe(false)
+
+    const customBoundsValid = evaluateLocalLoginSubmit(
+      {
+        site: 'xingmang',
+        step: 'npw',
+        mode: 'pwd',
+        identifier: 'alex@example.com',
+        password: 'sixchr',
+        code: '',
+        username: '',
+        inviteCode: '',
+        backupCode: '',
+        resetToken: '',
+        rememberPassword: true,
+        useSavedPassword: false,
+      },
+      { codeLoginEnabled: false, savedPasswordActive: false, passwordMinLength: 6, passwordMaxLength: 12 },
+    )
+    expect(customBoundsValid.valid).toBe(true)
   })
 })

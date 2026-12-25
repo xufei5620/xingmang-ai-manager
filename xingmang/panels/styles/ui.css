@@ -107,7 +107,7 @@ img.xm-avatar { object-fit: cover; }
 .xm-scroll-view::-webkit-scrollbar { display: none; }
 .xm-scroll-thumb { position: absolute; right: 3px; top: 0; width: 6px; border-radius: 6px; background: #14284a59; opacity: 0; transition: opacity .2s; z-index: 20; }
 .xm-app[data-theme='dark'] .xm-scroll-thumb { background: #ffffff4d; }
-.xm-scroll:hover > .xm-scroll-thumb, .xm-scroll-thumb.dragging { opacity: 1; }
+.xm-scroll:hover > .xm-scroll-thumb, .xm-scroll-thumb.dragging, .xm-scroll-thumb.visible { opacity: 1; }
 
 .xm-tooltip { position: absolute; transform: translateY(-50%); height: 32px; padding: 0 12px; border-radius: 9px; background: #14284a; color: #fff; font-size: 13px; font-weight: 500; display: flex; align-items: center; white-space: nowrap; z-index: 70; pointer-events: none; box-shadow: 0 6px 18px #12294d40; animation: xm-fade .12s ease-out; }
 

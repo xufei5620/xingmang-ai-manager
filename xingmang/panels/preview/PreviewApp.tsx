@@ -10,6 +10,7 @@ import { SignedOutShell } from '../app/SignedOutShell'
 import type { DesktopPlatform, ThemeChoice } from '../app/types'
 import type { WindowActions } from '../app/WindowControls'
 import { composerFolders, composerProviders, composerSelections, composerSkills, heroCities, heroPreferences, quickStartItems, recentWorks } from '../fixtures/home'
+import { createPreviewLoginHandlers, previewLegalDocuments } from '../fixtures/login'
 import { announcement, loadingBalanceAccount, messages as sampleMessages, searchEntries, sidebarAccount, sidebarApps, sidebarEntries } from '../fixtures/shell'
 import { PageError } from '../pages/error/PageError'
 import { Composer, type ComposerProps } from '../pages/home/Composer'
@@ -169,6 +170,10 @@ export function PreviewApp() {
   }
 
   if (scenario.page === 'login') {
+    const loginHandlers = createPreviewLoginHandlers({
+      site: scenario.login?.site,
+      codeLoginEnabled: scenario.login?.codeLoginEnabled,
+    })
     return (
       <SignedOutShell
         platform={platform}
@@ -179,7 +184,10 @@ export function PreviewApp() {
       >
         <LoginPage
           {...scenario.login}
+          platform={platform}
           dark={theme === 'dark'}
+          legalDocuments={previewLegalDocuments}
+          {...loginHandlers}
           onContactSupport={() => showToast({ text: '已打开帮助与客服' })}
           onOpenWebsite={() => showToast({ text: '已在浏览器中打开' })}
           onNotify={(message) => showToast({ text: message })}

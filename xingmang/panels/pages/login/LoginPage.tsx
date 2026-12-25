@@ -3,14 +3,15 @@ import pinkBirdAvatar from '../../assets/bots/yz_pink_rest.webp'
 import { Avatar } from '../../ui/Avatar'
 import { classNames } from '../../ui/class-names'
 import { Button } from '../../ui/controls'
+import { ScrollArea } from '../../ui/ScrollArea'
 import { Field, type FieldFeedback } from '../../ui/Field'
 import { Icon } from '../../ui/Icon'
 import { LoginCodeInput } from './LoginCodeInput'
 import { LoginLegalDialog } from './LoginLegalDialog'
 import { LoginPals } from './LoginPals'
 import {
+  computeRemainingCooldownSeconds,
   createDraftDots,
-  defaultLegalDocuments,
   deriveUsernameFromEmail,
   evaluateLocalLoginSubmit,
   extractResetToken,
@@ -21,6 +22,7 @@ import {
   resolveEffectiveMode,
   resolveEffectiveStep,
   resolveMailboxLabel,
+  resolvePasswordLengthBounds,
   suggestEmailTypo,
 } from './login-state'
 import type {
@@ -38,8 +40,6 @@ import type {
 } from './types'
 import './login.css'
 
-const knownSampleEmails = ['alex@example.com', 'shop@example.com']
-
 function SavedAccountAvatar({ account }: { readonly account: LoginSavedAccount }) {
   if (account.presetBird === 'pink') {
     return (
@@ -51,17 +51,27 @@ function SavedAccountAvatar({ account }: { readonly account: LoginSavedAccount }
   return <Avatar name={account.name} imageUrl={account.avatarUrl} size={30} />
 }
 
-function PasswordRule({ value, alert = false }: { readonly value: string; readonly alert?: boolean }) {
+function PasswordRule({
+  value,
+  minLength,
+  maxLength,
+  alert = false,
+}: {
+  readonly value: string
+  readonly minLength: number
+  readonly maxLength: number
+  readonly alert?: boolean
+}) {
   const length = measurePasswordLength(value)
-  const valid = isPasswordLengthValid(value)
-  const tooLong = length > 20
+  const valid = isPasswordLengthValid(value, minLength, maxLength)
+  const tooLong = length > maxLength
   return (
     <div
       className={classNames('login-password-rule', valid && 'ok', tooLong && 'no')}
       role={alert ? 'alert' : undefined}
     >
       <Icon name={valid ? 'circle-check' : 'circle'} size={16} />
-      {tooLong ? '最多 20 个字符' : '8–20 个字符'}
+      {tooLong ? `最多 ${maxLength} 个字符` : `${minLength}–${maxLength} 个字符`}
     </div>
   )
 }
@@ -72,7 +82,12 @@ export function LoginPage(props: LoginPageProps) {
   const dark = Boolean(props.dark)
   const initial = props.initialState
   const savedAccounts = props.savedAccounts ?? []
-  const legalDocuments = props.legalDocuments ?? defaultLegalDocuments
+  const legalDocuments = props.legalDocuments
+  const { minLength: passwordMinLength, maxLength: passwordMaxLength } = resolvePasswordLengthBounds(
+    props.passwordMinLength,
+    props.passwordMaxLength,
+  )
+  const passwordInputMaxLength = Math.max(40, passwordMaxLength + 20)
 
   const [step, setStep] = useState<LoginStep>(() => resolveEffectiveStep(site, initial?.step ?? 'in'))
   const [mode, setMode] = useState<LoginAuthMode>(() => resolveEffectiveMode(site, codeLoginEnabled, initial?.mode ?? (codeLoginEnabled ? 'code' : 'pwd')))
@@ -87,6 +102,10 @@ export function LoginPage(props: LoginPageProps) {
   const [code, setCode] = useState(initial?.code ?? '')
   const [codePurpose, setCodePurpose] = useState<'' | 'fp' | '2fa'>(initial?.codePurpose ?? '')
   const [verifyingCode, setVerifyingCode] = useState(Boolean(initial?.verifyingCode))
+  const [resendDeadlineMs, setResendDeadlineMs] = useState<number | null>(() => {
+    const initialSeconds = initial?.resendCooldownSeconds ?? 0
+    return initialSeconds > 0 ? Date.now() + initialSeconds * 1000 : null
+  })
   const [resendSeconds, setResendSeconds] = useState(initial?.resendCooldownSeconds ?? 0)
   const [resetToken, setResetToken] = useState(initial?.resetToken ?? '')
   const [resetLinkDraft, setResetLinkDraft] = useState('')
@@ -101,14 +120,24 @@ export function LoginPage(props: LoginPageProps) {
   const [legalDialogId, setLegalDialogId] = useState<LoginLegalDocument['id'] | null>(null)
 
   const formRef = useRef<HTMLFormElement>(null)
-  const inFlightRef = useRef(false)
+  const inFlightGenerationRef = useRef<number | null>(null)
   const requestGenerationRef = useRef(0)
   const savedPasswordClearedRef = useRef(!initial?.savedPassword)
-  const busy = Boolean(props.submitting || props.verifyingCode || localSubmitting || verifyingCode)
+  const busy = Boolean(props.submitting || localSubmitting || (step === 'code' && (props.verifyingCode || verifyingCode)))
 
   useEffect(() => () => {
     requestGenerationRef.current += 1
   }, [])
+
+  function startResendCooldown(seconds = 60) {
+    if (seconds <= 0) {
+      setResendDeadlineMs(null)
+      setResendSeconds(0)
+      return
+    }
+    setResendDeadlineMs(Date.now() + seconds * 1000)
+    setResendSeconds(seconds)
+  }
 
   function triggerMood(next: LoginPalMood) {
     setMood(next)
@@ -138,13 +167,42 @@ export function LoginPage(props: LoginPageProps) {
   }, [initial?.initialFocus])
 
   useEffect(() => {
-    if (resendSeconds <= 0) return undefined
-    const delay = resendSeconds === initial?.resendCooldownSeconds ? 1800 : 1000
-    const timer = window.setTimeout(() => {
-      setResendSeconds((seconds) => (seconds > 1 ? seconds - 1 : 0))
-    }, delay)
-    return () => window.clearTimeout(timer)
-  }, [initial?.resendCooldownSeconds, resendSeconds])
+    if (resendDeadlineMs === null || typeof window === 'undefined') return undefined
+    const deadlineMs = resendDeadlineMs
+    let timerId: number | undefined
+
+    function syncCooldown() {
+      const now = Date.now()
+      const remaining = computeRemainingCooldownSeconds(deadlineMs, now)
+      setResendSeconds(remaining)
+      if (remaining <= 0) {
+        setResendDeadlineMs(null)
+        return
+      }
+      const remainingMs = Math.max(0, deadlineMs - now)
+      const nextDelay = ((remainingMs - 1) % 1000) + 1
+      timerId = window.setTimeout(syncCooldown, nextDelay)
+    }
+
+    syncCooldown()
+
+    function handleWakeSync() {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+      if (timerId !== undefined) {
+        window.clearTimeout(timerId)
+        timerId = undefined
+      }
+      syncCooldown()
+    }
+
+    window.addEventListener('focus', handleWakeSync)
+    document.addEventListener('visibilitychange', handleWakeSync)
+    return () => {
+      if (timerId !== undefined) window.clearTimeout(timerId)
+      window.removeEventListener('focus', handleWakeSync)
+      document.removeEventListener('visibilitychange', handleWakeSync)
+    }
+  }, [resendDeadlineMs])
 
   useEffect(() => {
     if (typeof window === 'undefined') return undefined
@@ -180,12 +238,20 @@ export function LoginPage(props: LoginPageProps) {
     if (result.clearSavedPassword) {
       clearSavedPasswordState(true)
     }
+    if (result.prefillUsername !== undefined) {
+      setUsername(result.prefillUsername)
+      setNewPassword('')
+    }
     if (result.nextMode) {
       setMode(resolveEffectiveMode(site, codeLoginEnabled, result.nextMode))
     }
     if (result.nextStep) {
-      setStep(resolveEffectiveStep(site, result.nextStep))
+      const resolvedNextStep = resolveEffectiveStep(site, result.nextStep)
+      setStep(resolvedNextStep)
       setCode('')
+      if ((resolvedNextStep === 'npw' || resolvedNextStep === 'new') && resolvedNextStep !== step) {
+        setNewPassword('')
+      }
       if (result.nextStep === 'lnk' || result.nextStep === 'fp' || result.nextStep === 'in') {
         clearResetDraft()
       }
@@ -199,7 +265,7 @@ export function LoginPage(props: LoginPageProps) {
         triggerMood('bad')
       }
     }
-    if (result.startResendCooldown) setResendSeconds(60)
+    if (result.startResendCooldown) startResendCooldown(60)
     if (result.ok) triggerMood('good')
     if (result.toast) props.onNotify?.(result.toast)
     if (result.focusField) focusField(result.focusField)
@@ -208,6 +274,7 @@ export function LoginPage(props: LoginPageProps) {
   function switchAuthMode(next: LoginAuthMode) {
     if (busy) return
     requestGenerationRef.current += 1
+    inFlightGenerationRef.current = null
     const resolved = resolveEffectiveMode(site, codeLoginEnabled, next)
     setStep('in')
     setMode(resolved)
@@ -228,9 +295,15 @@ export function LoginPage(props: LoginPageProps) {
     focusField(resolved === 'pwd' && email ? 'pwd' : 'u')
   }
 
-  function goToStep(nextStep: LoginStep, focus?: LoginFieldId, options?: { readonly purpose?: '' | 'fp' | '2fa'; readonly mode?: LoginAuthMode }) {
-    if (busy) return
+  function goToStep(
+    nextStep: LoginStep,
+    focus?: LoginFieldId,
+    options?: { readonly purpose?: '' | 'fp' | '2fa'; readonly mode?: LoginAuthMode; readonly allowWhileBusy?: boolean },
+  ) {
+    if (busy && !options?.allowWhileBusy) return
     requestGenerationRef.current += 1
+    inFlightGenerationRef.current = null
+    setLocalSubmitting(false)
     setStep(resolveEffectiveStep(site, nextStep))
     if (options?.mode) setMode(resolveEffectiveMode(site, codeLoginEnabled, options.mode))
     if (options?.purpose !== undefined) setCodePurpose(options.purpose)
@@ -293,7 +366,7 @@ export function LoginPage(props: LoginPageProps) {
     )
   }
 
-  function resolveFallbackErrorTarget(): LoginFieldId | undefined {
+  function resolveFallbackErrorTarget(): Exclude<LoginFieldId, 'iv'> | undefined {
     if (step === 'in') return site === 'xingmang' && mode !== 'pwd' ? 'u' : 'pwd'
     if (step === 'bak') return 'bk'
     if (step === 'fp') return 'u'
@@ -362,9 +435,16 @@ export function LoginPage(props: LoginPageProps) {
     return undefined
   }
 
+  function surfaceCallbackFailure(message = '网络连接中断，请重试', field?: Exclude<LoginFieldId, 'iv'>) {
+    const targetField = field ?? resolveFallbackErrorTarget()
+    setError({ message, field: targetField, highlightBox: false })
+    triggerMood('bad')
+  }
+
   async function handleSubmitAction() {
-    if (inFlightRef.current || busy) return
+    if (inFlightGenerationRef.current !== null || busy) return
     const currentPassword = step === 'in' ? password : newPassword
+    const useSavedPassword = step === 'in' && mode === 'pwd' && savedPassword
     const payload = {
       site,
       step,
@@ -377,12 +457,14 @@ export function LoginPage(props: LoginPageProps) {
       backupCode,
       resetToken,
       rememberPassword,
+      useSavedPassword,
     }
     const evaluation = evaluateLocalLoginSubmit(payload, {
       codeLoginEnabled,
       savedPasswordActive: savedPassword,
       resetLinkDraft,
-      knownAccountEmails: props.onSubmit ? [] : knownSampleEmails,
+      passwordMinLength,
+      passwordMaxLength,
     })
     setEmail(evaluation.normalizedIdentifier)
 
@@ -391,26 +473,29 @@ export function LoginPage(props: LoginPageProps) {
       return
     }
 
+    if (!props.onSubmit) {
+      surfaceCallbackFailure('网络连接中断，请重试')
+      return
+    }
+
     const generation = requestGenerationRef.current
-    inFlightRef.current = true
+    inFlightGenerationRef.current = generation
     setLocalSubmitting(true)
     try {
-      if (props.onSubmit) {
-        const hostResult = await props.onSubmit({ ...payload, identifier: evaluation.normalizedIdentifier })
-        if (generation !== requestGenerationRef.current) return
-        if (hostResult) {
-          applyResult(hostResult)
-          return
-        }
-      }
+      const hostResult = await props.onSubmit({ ...payload, identifier: evaluation.normalizedIdentifier })
       if (generation !== requestGenerationRef.current) return
-      if (step === 'in' && mode === 'reg' && !codeLoginEnabled && evaluation.result?.nextStep === 'new') {
-        setUsername(deriveUsernameFromEmail(evaluation.normalizedIdentifier))
-        setNewPassword('')
+      if (!hostResult) {
+        surfaceCallbackFailure('网络连接中断，请重试')
+        return
       }
-      applyResult(evaluation.result)
+      applyResult(hostResult)
+    } catch {
+      if (generation !== requestGenerationRef.current) return
+      surfaceCallbackFailure('网络连接中断，请重试')
     } finally {
-      inFlightRef.current = false
+      if (inFlightGenerationRef.current === generation) {
+        inFlightGenerationRef.current = null
+      }
       if (generation === requestGenerationRef.current) {
         setLocalSubmitting(false)
       }
@@ -418,45 +503,38 @@ export function LoginPage(props: LoginPageProps) {
   }
 
   async function handleVerifyOtp(nextCode: string) {
-    if (inFlightRef.current || busy) return
+    if (inFlightGenerationRef.current !== null || busy) return
+    if (!props.onVerifyCode) {
+      setCode('')
+      surfaceCallbackFailure('网络连接中断，请重试', 'c6')
+      focusField('c6')
+      return
+    }
     const generation = requestGenerationRef.current
-    inFlightRef.current = true
+    inFlightGenerationRef.current = generation
     setVerifyingCode(true)
     setError(null)
     try {
-      if (props.onVerifyCode) {
-        const purpose = codePurpose === '2fa' ? 'two-factor' : 'login'
-        const hostResult = await props.onVerifyCode(nextCode, purpose)
-        if (generation !== requestGenerationRef.current) return
-        if (hostResult) {
-          if (hostResult.error) setCode('')
-          applyResult(hostResult)
-          return
-        }
-      }
+      const purpose = codePurpose === '2fa' ? 'two-factor' : codePurpose === 'fp' ? 'reset' : 'login'
+      const hostResult = await props.onVerifyCode(nextCode, purpose)
       if (generation !== requestGenerationRef.current) return
-      if (nextCode === '000000') {
+      if (!hostResult) {
         setCode('')
-        setError({ message: '验证码错误，请使用最新邮件中的验证码', field: 'c6' })
-        triggerMood('bad')
+        surfaceCallbackFailure('网络连接中断，请重试', 'c6')
         focusField('c6')
         return
       }
-      if (codePurpose === 'fp') {
-        setNewPassword('')
-        goToStep('npw', 'npw')
-        return
-      }
-      if (codePurpose === '2fa') {
-        triggerMood('good')
-        props.onNotify?.('欢迎回来')
-        return
-      }
-      setUsername(deriveUsernameFromEmail(normalizeEmailInput(email)))
-      setNewPassword('')
-      goToStep('new', 'nm')
+      if (hostResult.error) setCode('')
+      applyResult(hostResult)
+    } catch {
+      if (generation !== requestGenerationRef.current) return
+      setCode('')
+      surfaceCallbackFailure('网络连接中断，请重试', 'c6')
+      focusField('c6')
     } finally {
-      inFlightRef.current = false
+      if (inFlightGenerationRef.current === generation) {
+        inFlightGenerationRef.current = null
+      }
       if (generation === requestGenerationRef.current) {
         setVerifyingCode(false)
       }
@@ -464,28 +542,32 @@ export function LoginPage(props: LoginPageProps) {
   }
 
   async function handleResendCode() {
-    if (inFlightRef.current || busy) return
+    if (inFlightGenerationRef.current !== null || busy) return
+    const targetField: Exclude<LoginFieldId, 'iv'> = step === 'lnk' ? 'lnk' : 'c6'
+    if (!props.onSendCode) {
+      surfaceCallbackFailure('网络连接中断，请重试', targetField)
+      return
+    }
     const generation = requestGenerationRef.current
-    inFlightRef.current = true
+    inFlightGenerationRef.current = generation
     setLocalSubmitting(true)
     try {
       const purpose = step === 'lnk' || codePurpose === 'fp' ? 'reset' : step === 'new' ? 'register' : 'login'
-      if (props.onSendCode) {
-        const hostResult = await props.onSendCode(normalizeEmailInput(email), purpose)
-        if (generation !== requestGenerationRef.current) return
-        if (hostResult) {
-          applyResult(hostResult)
-          return
-        }
-      }
+      const hostResult = await props.onSendCode(normalizeEmailInput(email), purpose)
       if (generation !== requestGenerationRef.current) return
-      setError(null)
-      setCode('')
-      setResendSeconds(60)
-      focusField(step === 'lnk' ? 'lnk' : 'c6')
-      props.onNotify?.('已重新发送，请使用最新邮件')
+      if (!hostResult) {
+        surfaceCallbackFailure('网络连接中断，请重试', targetField)
+        return
+      }
+      if (!hostResult.error) setCode('')
+      applyResult(hostResult)
+    } catch {
+      if (generation !== requestGenerationRef.current) return
+      surfaceCallbackFailure('网络连接中断，请重试', targetField)
     } finally {
-      inFlightRef.current = false
+      if (inFlightGenerationRef.current === generation) {
+        inFlightGenerationRef.current = null
+      }
       if (generation === requestGenerationRef.current) {
         setLocalSubmitting(false)
       }
@@ -495,9 +577,15 @@ export function LoginPage(props: LoginPageProps) {
   async function handlePasteResetClick() {
     if (busy) return
     const generation = requestGenerationRef.current
+    const isMac = props.platform === 'macos'
+      || (!props.platform && typeof document !== 'undefined' && Boolean(formRef.current?.closest('[data-platform="macos"]')))
     let text: string | null = null
     if (props.onPasteResetLink) {
-      text = await props.onPasteResetLink()
+      try {
+        text = await props.onPasteResetLink()
+      } catch {
+        text = null
+      }
     } else if (typeof navigator !== 'undefined' && navigator.clipboard?.readText) {
       try {
         text = await navigator.clipboard.readText()
@@ -511,7 +599,7 @@ export function LoginPage(props: LoginPageProps) {
       return
     }
     focusField('lnk')
-    props.onNotify?.('请按 Ctrl V 粘贴')
+    props.onNotify?.(isMac ? '请按 ⌘V 粘贴' : '请按 Ctrl V 粘贴')
   }
 
   function handleResetLinkText(raw: string) {
@@ -532,24 +620,29 @@ export function LoginPage(props: LoginPageProps) {
   }
 
   async function handleSavedAccountSelect(accountId: string) {
-    if (inFlightRef.current || busy) return
+    if (inFlightGenerationRef.current !== null || busy) return
+    if (!props.onSelectSavedAccount) {
+      surfaceCallbackFailure('网络连接中断，请重试', 'pwd')
+      return
+    }
     const generation = requestGenerationRef.current
-    inFlightRef.current = true
+    inFlightGenerationRef.current = generation
     setLocalSubmitting(true)
     try {
-      if (props.onSelectSavedAccount) {
-        const result = await props.onSelectSavedAccount(accountId)
-        if (generation !== requestGenerationRef.current) return
-        if (result) {
-          applyResult(result)
-          return
-        }
-      }
+      const result = await props.onSelectSavedAccount(accountId)
       if (generation !== requestGenerationRef.current) return
-      triggerMood('good')
-      props.onNotify?.('欢迎回来')
+      if (!result) {
+        surfaceCallbackFailure('网络连接中断，请重试', 'pwd')
+        return
+      }
+      applyResult(result)
+    } catch {
+      if (generation !== requestGenerationRef.current) return
+      surfaceCallbackFailure('网络连接中断，请重试', 'pwd')
     } finally {
-      inFlightRef.current = false
+      if (inFlightGenerationRef.current === generation) {
+        inFlightGenerationRef.current = null
+      }
       if (generation === requestGenerationRef.current) {
         setLocalSubmitting(false)
       }
@@ -557,17 +650,29 @@ export function LoginPage(props: LoginPageProps) {
   }
 
   async function handleSkip() {
-    if (inFlightRef.current || busy) return
+    if (inFlightGenerationRef.current !== null || busy) return
+    if (!props.onSkipSetPassword) {
+      surfaceCallbackFailure('网络连接中断，请重试', 'npw')
+      return
+    }
     const generation = requestGenerationRef.current
-    inFlightRef.current = true
+    inFlightGenerationRef.current = generation
     setLocalSubmitting(true)
     try {
-      await props.onSkipSetPassword?.()
+      const result = await props.onSkipSetPassword()
       if (generation !== requestGenerationRef.current) return
-      triggerMood('good')
-      props.onNotify?.('欢迎回来')
+      if (!result) {
+        surfaceCallbackFailure('网络连接中断，请重试', 'npw')
+        return
+      }
+      applyResult(result)
+    } catch {
+      if (generation !== requestGenerationRef.current) return
+      surfaceCallbackFailure('网络连接中断，请重试', 'npw')
     } finally {
-      inFlightRef.current = false
+      if (inFlightGenerationRef.current === generation) {
+        inFlightGenerationRef.current = null
+      }
       if (generation === requestGenerationRef.current) {
         setLocalSubmitting(false)
       }
@@ -649,13 +754,22 @@ export function LoginPage(props: LoginPageProps) {
     )
   }
 
+  function openLegalDocument(id: LoginLegalDocument['id']) {
+    const matched = legalDocuments?.find((doc) => doc.id === id)
+    if (matched) {
+      setLegalDialogId(matched.id)
+      return
+    }
+    props.onOpenWebsite?.(id, normalizeEmailInput(email))
+  }
+
   function renderAgreement(verb: string) {
     return (
       <p className="login-agreement">
         {verb}即表示同意
-        <button type="button" className="xm-link" onClick={() => setLegalDialogId('terms')}>《用户协议》</button>
+        <button type="button" className="xm-link" onClick={() => openLegalDocument('terms')}>《用户协议》</button>
         和
-        <button type="button" className="xm-link" onClick={() => setLegalDialogId('privacy')}>《隐私政策》</button>
+        <button type="button" className="xm-link" onClick={() => openLegalDocument('privacy')}>《隐私政策》</button>
       </p>
     )
   }
@@ -684,7 +798,14 @@ export function LoginPage(props: LoginPageProps) {
 
   function renderSubmitButton(idleLabel: string, busyLabel: string) {
     return (
-      <Button variant="primary" type="submit" className="login-submit" disabled={busy} aria-busy={busy || undefined}>
+      <Button
+        variant="primary"
+        type="submit"
+        className={classNames('login-submit', busy && 'busy')}
+        aria-disabled={busy || undefined}
+        aria-busy={busy || undefined}
+        onClick={busy ? (event) => event.preventDefault() : undefined}
+      >
         {busy ? busyLabel : idleLabel}
       </Button>
     )
@@ -741,7 +862,7 @@ export function LoginPage(props: LoginPageProps) {
             }}
           />
           {renderRememberCheckbox()}
-          {renderSubmitButton('登录', '正在登录…')}
+          {renderSubmitButton('登录', '正在登录')}
           {renderSavedAccounts()}
         </>
       )
@@ -815,7 +936,7 @@ export function LoginPage(props: LoginPageProps) {
 
         {emailOnly ? (
           <>
-            {renderSubmitButton('获取验证码', '正在发送…')}
+            {renderSubmitButton('获取验证码', '正在发送')}
             {codeLoginEnabled && renderAgreement('登录或注册')}
           </>
         ) : (
@@ -858,7 +979,7 @@ export function LoginPage(props: LoginPageProps) {
               }}
             />
             {renderRememberCheckbox()}
-            {renderSubmitButton('登录', '正在登录…')}
+            {renderSubmitButton('登录', '正在登录')}
             {renderSavedAccounts()}
           </>
         )}
@@ -871,7 +992,7 @@ export function LoginPage(props: LoginPageProps) {
     const codeFieldError = errorForTarget('c6')
     return (
       <>
-        <Button variant="quiet" className="login-back" disabled={busy} onClick={() => goToStep('in', mode === 'pwd' ? 'pwd' : 'u', { purpose: '' })}>
+        <Button variant="quiet" className="login-back" onClick={() => goToStep('in', mode === 'pwd' ? 'pwd' : 'u', { purpose: '', allowWhileBusy: true })}>
           <Icon name="chevron-left" size={17} />
           返回
         </Button>
@@ -907,7 +1028,7 @@ export function LoginPage(props: LoginPageProps) {
   function renderBackupCodeStep() {
     return (
       <>
-        <Button variant="quiet" className="login-back" disabled={busy} onClick={() => goToStep('code', 'c6', { purpose: '2fa' })}>
+        <Button variant="quiet" className="login-back" onClick={() => goToStep('code', 'c6', { purpose: '2fa', allowWhileBusy: true })}>
           <Icon name="chevron-left" size={17} />
           返回
         </Button>
@@ -927,7 +1048,7 @@ export function LoginPage(props: LoginPageProps) {
             setBackupCode(value)
           }}
         />
-        {renderSubmitButton('登录', '正在登录…')}
+        {renderSubmitButton('登录', '正在登录')}
       </>
     )
   }
@@ -935,7 +1056,7 @@ export function LoginPage(props: LoginPageProps) {
   function renderForgotPasswordStep() {
     return (
       <>
-        <Button variant="quiet" className="login-back" disabled={busy} onClick={() => goToStep('in', mode === 'pwd' ? 'pwd' : 'u')}>
+        <Button variant="quiet" className="login-back" onClick={() => goToStep('in', mode === 'pwd' ? 'pwd' : 'u', { allowWhileBusy: true })}>
           <Icon name="chevron-left" size={17} />
           返回
         </Button>
@@ -957,7 +1078,7 @@ export function LoginPage(props: LoginPageProps) {
             setEmail(value)
           }}
         />
-        {renderSubmitButton(codeLoginEnabled ? '获取验证码' : '发送邮件', '正在发送…')}
+        {renderSubmitButton(codeLoginEnabled ? '获取验证码' : '发送邮件', '正在发送')}
       </>
     )
   }
@@ -967,7 +1088,7 @@ export function LoginPage(props: LoginPageProps) {
     const lnkInvalid = Boolean(lnkError && lnkError.highlightBox !== false)
     return (
       <>
-        <Button variant="quiet" className="login-back" disabled={busy} onClick={() => goToStep('fp', 'u')}>
+        <Button variant="quiet" className="login-back" onClick={() => goToStep('fp', 'u', { allowWhileBusy: true })}>
           <Icon name="chevron-left" size={17} />
           返回
         </Button>
@@ -986,7 +1107,7 @@ export function LoginPage(props: LoginPageProps) {
               label="新密码"
               password
               autoComplete="new-password"
-              maxLength={40}
+              maxLength={passwordInputMaxLength}
               value={newPassword}
               feedback={resolveFieldFeedback('npw')}
               invalid={isFieldInvalid('npw')}
@@ -998,9 +1119,9 @@ export function LoginPage(props: LoginPageProps) {
                 setNewPassword(value)
               }}
             />
-            <PasswordRule value={newPassword} alert={isSilentInvalid('npw')} />
+            <PasswordRule value={newPassword} minLength={passwordMinLength} maxLength={passwordMaxLength} alert={isSilentInvalid('npw')} />
             <div className="login-submit-gap" />
-            {renderSubmitButton('保存并登录', '正在保存…')}
+            {renderSubmitButton('保存并登录', '正在保存')}
           </>
         ) : (
           <>
@@ -1056,7 +1177,7 @@ export function LoginPage(props: LoginPageProps) {
           label="新密码"
           password
           autoComplete="new-password"
-          maxLength={40}
+          maxLength={passwordInputMaxLength}
           value={newPassword}
           feedback={resolveFieldFeedback('npw')}
           invalid={isFieldInvalid('npw')}
@@ -1068,9 +1189,9 @@ export function LoginPage(props: LoginPageProps) {
             setNewPassword(value)
           }}
         />
-        <PasswordRule value={newPassword} alert={isSilentInvalid('npw')} />
+        <PasswordRule value={newPassword} minLength={passwordMinLength} maxLength={passwordMaxLength} alert={isSilentInvalid('npw')} />
         <div className="login-submit-gap" />
-        {renderSubmitButton('保存并登录', '正在保存…')}
+        {renderSubmitButton('保存并登录', '正在保存')}
         <Button variant="quiet" className="login-skip" disabled={busy} onClick={() => void handleSkip()}>跳过</Button>
       </>
     )
@@ -1082,7 +1203,7 @@ export function LoginPage(props: LoginPageProps) {
 
     return (
       <>
-        <Button variant="quiet" className="login-back" disabled={busy} onClick={() => goToStep('in', mode === 'pwd' ? 'pwd' : 'u')}>
+        <Button variant="quiet" className="login-back" onClick={() => goToStep('in', mode === 'pwd' ? 'pwd' : 'u', { allowWhileBusy: true })}>
           <Icon name="chevron-left" size={17} />
           返回
         </Button>
@@ -1158,7 +1279,7 @@ export function LoginPage(props: LoginPageProps) {
               label="密码"
               password
               autoComplete="new-password"
-              maxLength={40}
+              maxLength={passwordInputMaxLength}
               value={newPassword}
               feedback={resolveFieldFeedback('npw')}
               invalid={isFieldInvalid('npw')}
@@ -1182,7 +1303,7 @@ export function LoginPage(props: LoginPageProps) {
                 setNewPassword(value)
               }}
             />
-            <PasswordRule value={newPassword} alert={isSilentInvalid('npw')} />
+            <PasswordRule value={newPassword} minLength={passwordMinLength} maxLength={passwordMaxLength} alert={isSilentInvalid('npw')} />
           </>
         )}
 
@@ -1205,7 +1326,7 @@ export function LoginPage(props: LoginPageProps) {
         )}
 
         <div className="login-submit-gap" />
-        {renderSubmitButton('注册', '正在注册…')}
+        {renderSubmitButton('注册', '正在注册')}
         {!codeLoginEnabled && renderAgreement('注册')}
         {!codeLoginEnabled && resendSeconds > 0 && (
           <div className="login-already-have">
@@ -1238,15 +1359,17 @@ export function LoginPage(props: LoginPageProps) {
           </Button>
         )}
         <div className="login-panel-body">
-          <form ref={formRef} className="login-form" noValidate onSubmit={handleFormSubmit} onKeyDown={handleFormKeyDown}>
-            {renderStepBody()}
-          </form>
+          <ScrollArea flashOnOverflow flashKey={`${site}:${step}:${mode}:${showSavedAccounts}`}>
+            <form ref={formRef} className="login-form" noValidate onSubmit={handleFormSubmit} onKeyDown={handleFormKeyDown}>
+              {renderStepBody()}
+            </form>
+          </ScrollArea>
         </div>
         <div className="login-footer">
           <Button variant="quiet" onClick={props.onContactSupport}>联系客服</Button>
         </div>
       </section>
-      {legalDialogId && (
+      {legalDialogId && legalDocuments && legalDocuments.some((doc) => doc.id === legalDialogId) && (
         <LoginLegalDialog
           documents={legalDocuments}
           activeId={legalDialogId}

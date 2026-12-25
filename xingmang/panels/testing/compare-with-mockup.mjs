@@ -72,11 +72,16 @@ function readTexts() {
   return rows
 }
 
+function normalizeComparableText(text) {
+  return text.replace(/^\d+ 秒后可重新发送$/, 'N 秒后可重新发送')
+}
+
 function compareTexts(expected, actual) {
   const left = [...actual]
   const problems = []
   for (const want of expected) {
-    const candidates = left.filter(({ text }) => text === want.text)
+    const expectedText = normalizeComparableText(want.text)
+    const candidates = left.filter(({ text }) => normalizeComparableText(text) === expectedText)
     if (candidates.length === 0) {
       problems.push(`少了「${want.text}」`)
       continue

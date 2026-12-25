@@ -1,3 +1,5 @@
+import type { DesktopPlatform } from '../../app/types'
+
 export type LoginSite = 'xingmang' | 'legacy'
 
 export type LoginStep = 'in' | 'code' | 'bak' | 'fp' | 'lnk' | 'npw' | 'new'
@@ -84,6 +86,7 @@ export interface LoginSubmitPayload {
   readonly backupCode: string
   readonly resetToken: string
   readonly rememberPassword: boolean
+  readonly useSavedPassword: boolean
 }
 
 export interface LoginActionResult {
@@ -97,11 +100,15 @@ export interface LoginActionResult {
   readonly clearSavedPassword?: boolean
   readonly startResendCooldown?: boolean
   readonly focusField?: LoginFieldId
+  readonly prefillUsername?: string
 }
 
 export interface LoginPageProps {
   /** 登录所属站点，默认星芒；与历史账号互相隔离、不出现对方名称。 */
   readonly site?: LoginSite
+  readonly platform?: DesktopPlatform
+  readonly passwordMinLength?: number
+  readonly passwordMaxLength?: number
   /** 是否开启邮箱验证码登录方式（控制 5 张验证码方式画面，默认关闭）。 */
   readonly codeLoginEnabled?: boolean
   readonly dark?: boolean
@@ -113,12 +120,12 @@ export interface LoginPageProps {
   readonly verifyingCode?: boolean
   onReturnToAccount?(): void
   onContactSupport?(): void
-  onOpenWebsite?(purpose: 'reset-password' | 'two-factor' | 'mailbox', email?: string): void
+  onOpenWebsite?(purpose: 'reset-password' | 'two-factor' | 'mailbox' | 'terms' | 'privacy', email?: string): void
   onPasteResetLink?(): Promise<string | null> | string | null
-  onSelectSavedAccount?(accountId: string): LoginActionResult | void | Promise<LoginActionResult | void>
-  onSubmit?(payload: LoginSubmitPayload): LoginActionResult | void | Promise<LoginActionResult | void>
-  onSendCode?(email: string, purpose: 'login' | 'register' | 'reset'): LoginActionResult | void | Promise<LoginActionResult | void>
-  onVerifyCode?(code: string, purpose: 'login' | 'two-factor'): LoginActionResult | void | Promise<LoginActionResult | void>
-  onSkipSetPassword?(): void | Promise<void>
+  onSelectSavedAccount?(accountId: string): LoginActionResult | Promise<LoginActionResult>
+  onSubmit?(payload: LoginSubmitPayload): LoginActionResult | Promise<LoginActionResult>
+  onSendCode?(email: string, purpose: 'login' | 'register' | 'reset'): LoginActionResult | Promise<LoginActionResult>
+  onVerifyCode?(code: string, purpose: 'login' | 'two-factor' | 'reset'): LoginActionResult | Promise<LoginActionResult>
+  onSkipSetPassword?(): LoginActionResult | Promise<LoginActionResult>
   onNotify?(message: string): void
 }

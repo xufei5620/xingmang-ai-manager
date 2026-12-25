@@ -60,6 +60,8 @@ test('login screens adapt cleanly across 960x560, 1100x700, 1920x1080 and dark t
         const metrics = await page.evaluate(() => {
           const panel = document.querySelector('.login-panel')
           const body = document.querySelector('.login-panel-body')
+          const scrollView = document.querySelector('.login-panel-body .xm-scroll-view') ?? body
+          const scrollThumb = document.querySelector('.login-panel-body .xm-scroll-thumb')
           const slogan = document.querySelector('.login-slogan')
           const brand = document.querySelector('.login-brand')
           const pals = document.querySelector('.login-pals')
@@ -76,8 +78,13 @@ test('login screens adapt cleanly across 960x560, 1100x700, 1920x1080 and dark t
             docScrollWidth: document.documentElement.scrollWidth,
             innerWidth: window.innerWidth,
             innerHeight: window.innerHeight,
-            bodyScrollWidth: body.scrollWidth,
-            bodyClientWidth: body.clientWidth,
+            bodyScrollWidth: scrollView.scrollWidth,
+            bodyClientWidth: scrollView.clientWidth,
+            bodyOverflowY: getComputedStyle(body).overflowY,
+            scrollHeight: scrollView.scrollHeight,
+            clientHeight: scrollView.clientHeight,
+            hasThumb: Boolean(scrollThumb),
+            thumbVisible: Boolean(scrollThumb?.classList.contains('visible')),
             panelLeft: panelRect.left,
             panelRight: panelRect.right,
             panelBottom: panelRect.bottom,
@@ -97,6 +104,11 @@ test('login screens adapt cleanly across 960x560, 1100x700, 1920x1080 and dark t
         })
         assert.equal(metrics.docScrollWidth <= metrics.innerWidth, true, `${scenario} @ ${viewport.width}x${viewport.height} horizontal scroll`)
         assert.equal(metrics.bodyScrollWidth <= metrics.bodyClientWidth, true, `${scenario} panel body horizontal scroll`)
+        assert.equal(metrics.bodyOverflowY, 'hidden', `${scenario} should use ScrollArea instead of native body scrollbar`)
+        if (viewport.width === 960 && viewport.height === 560 && (scenario === '登录2_注册_填写信息' || scenario === '登录6_退出后')) {
+          assert.equal(metrics.scrollHeight > metrics.clientHeight, true, `${scenario} should overflow vertically at 960x560`)
+          assert.equal(metrics.hasThumb && metrics.thumbVisible, true, `${scenario} should flash custom scrollbar thumb on overflow`)
+        }
         assert.equal(metrics.brandBottom <= metrics.sloganTop, true, `${scenario} brand overlaps slogan`)
         assert.equal(metrics.sloganRight <= metrics.panelLeft, true, `${scenario} slogan overlaps panel`)
         assert.equal(metrics.palsRight <= metrics.panelLeft + 1, true, `${scenario} pals overlap panel`)
@@ -132,6 +144,7 @@ test('keyboard completes login, registration, and password reset flows while blo
   await openLogin('登录1_登录')
   await page.getByRole('button', { name: '注册' }).focus()
   await page.keyboard.press('Enter')
+  await page.getByRole('heading', { name: '创建账号' }).waitFor()
   await page.locator('[data-login-field="u"]').fill('newbie@example.com')
   await page.keyboard.press('Enter')
   await page.locator('[data-login-field="c6"]').waitFor()
@@ -151,10 +164,11 @@ test('keyboard completes login, registration, and password reset flows while blo
   await openLogin('登录1_登录')
   await page.getByRole('button', { name: '忘记密码？' }).focus()
   await page.keyboard.press('Enter')
+  await page.getByRole('heading', { name: '找回密码' }).waitFor()
   await page.locator('[data-login-field="u"]').fill('alex@example.com')
   await page.keyboard.press('Enter')
   await page.locator('[data-login-field="lnk"]').waitFor()
-  await page.locator('.login-code-actions', { hasText: '60 秒后可重新发送' }).waitFor()
+  await page.locator('.login-code-actions .muted', { hasText: /^(?:5[5-9]|60) 秒后可重新发送$/ }).waitFor()
   await page.locator('[data-login-field="lnk"]').fill('https://example.com/user/reset?token=9f2c4be1a07d4c8e')
   await page.locator('[data-login-field="npw"]').waitFor()
   await page.locator('[data-login-field="npw"]').fill('newpass123')
@@ -164,7 +178,46 @@ test('keyboard completes login, registration, and password reset flows while blo
   // 5. Resend double-click idempotency (single toast + immediate 60s cooldown).
   await openLogin('登录3_重新发送')
   await page.getByRole('button', { name: '重新发送' }).dblclick()
-  await page.locator('.login-code-actions', { hasText: '60 秒后可重新发送' }).waitFor()
+  await page.locator('.login-code-actions .muted', { hasText: /^(?:5[5-9]|60) 秒后可重新发送$/ }).waitFor()
   assert.equal(await page.locator('.xm-toast').count(), 1)
   await page.locator('.xm-toast', { hasText: '已重新发送，请使用最新邮件' }).waitFor()
+})
+
+test('password reveal keeps input focused, moves pals left even under reduced motion, and back returns cleanly from verification', async () => {
+  try {
+    await page.emulateMedia({ reducedMotion: 'reduce' })
+    await openLogin('登录1_登录')
+    const pwdInput = page.locator('[data-login-field="pwd"]')
+    await pwdInput.fill('secret12')
+    await pwdInput.focus()
+
+    await page.getByRole('button', { name: '显示密码' }).click()
+    assert.equal(await pwdInput.getAttribute('type'), 'text')
+    const focusAfterMouseClick = await page.evaluate(() => document.activeElement?.getAttribute('data-login-field'))
+    assert.equal(focusAfterMouseClick, 'pwd')
+
+    await page.waitForFunction(() => {
+      const pupil = document.querySelector('svg.login-pals > g:nth-child(1) [data-pal-pupil]')
+      const goldClosed = document.querySelector('svg.login-pals > g:nth-child(2) [data-pal-closed]')
+      const navyClosed = document.querySelector('svg.login-pals > g:nth-child(3) [data-pal-closed]')
+      const match = pupil?.getAttribute('transform')?.match(/translate\(([-\d.]+)\s+/)
+      const x = match ? Number(match[1]) : 0
+      return x < -1 && goldClosed?.getAttribute('opacity') === '1' && navyClosed?.getAttribute('opacity') === '1'
+    })
+
+    const hideBtn = page.getByRole('button', { name: '隐藏密码' })
+    await hideBtn.focus()
+    await page.keyboard.press('Enter')
+    assert.equal(await pwdInput.getAttribute('type'), 'password')
+    const focusAfterKeyboardToggle = await page.evaluate(() => document.activeElement?.getAttribute('data-login-field'))
+    assert.equal(focusAfterKeyboardToggle, 'pwd')
+
+    await openLogin('登录_验证码方式2_输入验证码')
+    const backBtn = page.locator('.login-back')
+    assert.equal(await backBtn.isDisabled(), false)
+    await backBtn.click()
+    await page.locator('h1', { hasText: '登录星芒 AI' }).waitFor()
+  } finally {
+    await page.emulateMedia({ reducedMotion: null })
+  }
 })

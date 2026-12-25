@@ -287,6 +287,11 @@ export function LoginPals({ dark, mood, moodTrigger, formRef, activeField }: Log
     const observer = typeof MutationObserver === 'function' && typeof document !== 'undefined'
       ? new MutationObserver(syncMotionMode)
       : null
+    const inputTypeObserver = typeof MutationObserver === 'function' && formRef.current
+      ? new MutationObserver(() => {
+          applyPoseRef.current(typeof performance !== 'undefined' ? performance.now() : 0, readReducedMotion(rootRef.current))
+        })
+      : null
 
     window.addEventListener('pointermove', handlePointerMove)
     if (typeof document !== 'undefined') {
@@ -306,6 +311,9 @@ export function LoginPals({ dark, mood, moodTrigger, formRef, activeField }: Log
         observer.observe(target, { attributes: true, attributeFilter: reducedMotionAttributes })
       }
     }
+    if (inputTypeObserver && formRef.current) {
+      inputTypeObserver.observe(formRef.current, { attributes: true, attributeFilter: ['type'], subtree: true })
+    }
 
     syncMotionMode()
 
@@ -319,9 +327,10 @@ export function LoginPals({ dark, mood, moodTrigger, formRef, activeField }: Log
       }
       mediaQuery?.removeEventListener?.('change', syncMotionMode)
       observer?.disconnect()
+      inputTypeObserver?.disconnect()
       if (frame) window.cancelAnimationFrame(frame)
     }
-  }, [])
+  }, [formRef])
 
   const skyImage = dark ? loginNight : loginDay
 
