@@ -58,7 +58,37 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  vendor-orca-build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Install vendor/orca isolated dependencies
+        working-directory: vendor/orca
+        timeout-minutes: 10
+        run: npx --yes pnpm@12.18.0 install --frozen-lockfile --ignore-scripts
+      - name: Build and verify declouded dist-orca/main bundle
+        timeout-minutes: 5
+        run: |
+          npm_config_user_agent="pnpm/12.18.0 npm/? node/$(node -v)" node scripts/build-orca-workbench.cjs
+          node scripts/ensure-orca-workbench.cjs
+          git diff --exit-code -- vendor/orca/pnpm-lock.yaml vendor/orca/pnpm-workspace.yaml vendor/orca/package.json
+      - name: Upload built Orca workbench runtime
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-orca-main
+          path: dist-orca/main
+          retention-days: 1
+          if-no-files-found: error
+
   windows-package:
+    needs: vendor-orca-build
     if: ${{ inputs.platforms == 'both' || inputs.platforms == 'windows' }}
     runs-on: windows-latest
     # release:build:unsigned 在 Windows 上要跑完类型检查、四套测试、编译、三个
@@ -107,6 +137,12 @@ jobs:
           ACCELERATION_BUNDLE_DIR: ${{ runner.temp }}\acceleration-win32-x64
         run: node scripts/prepare-acceleration-bundle.cjs --target win32-x64 --output "$env:ACCELERATION_BUNDLE_DIR"
 
+      - name: Download built Orca workbench runtime
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-orca-main
+          path: dist-orca/main
+
       - name: Build the unsigned installer through the full release gate
         # 这一步会在第一分钟内就因为「远端版本必须低于本地」或者
         # 「release-notes.md 第一行与 package.json 不一致」失败 —— 那不是本工作流
@@ -143,6 +179,7 @@ jobs:
           if-no-files-found: error
 
   macos-package:
+    needs: vendor-orca-build
     if: ${{ inputs.platforms == 'both' || inputs.platforms == 'macos' }}
     runs-on: macos-15
     timeout-minutes: 120
@@ -189,6 +226,12 @@ jobs:
       # 没露馅，是因为它的 test:mac:dev-origin 顺带跑了一次 compile —— 一个谁都
       # 看不出来的隐式依赖。少了这一步，electron-builder 会一路打包到最后才报
       # 「app.asar 里找不到 dist-electron/platform/entry.js」，看起来像产物损坏。
+      - name: Download built Orca workbench runtime
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-orca-main
+          path: dist-orca/main
+
       - run: npm run compile
 
       # 两个架构各准备一份：Mac 的资源清单里记着架构，内核也是按架构的 Mach-O，
@@ -255,18 +298,20 @@ jobs:
   # 升上来一次（G13，upgrade-smoke.yml）：下载、核对、安装、重开、数据和设置都还在。
   # 包已经上传了，这一步红了不收回，但它说明这一版的更新链路有问题，不能发。
   upgrade-windows:
-    needs: windows-package
+    needs: [windows-package, vendor-orca-build]
     uses: ./.github/workflows/upgrade-smoke.yml
     with:
       platforms: windows
       windows_artifact: windows-unsigned-${{ needs.windows-package.outputs.version }}
+      orca_artifact: dist-orca-main
 
   upgrade-macos:
-    needs: macos-package
+    needs: [macos-package, vendor-orca-build]
     uses: ./.github/workflows/upgrade-smoke.yml
     with:
       platforms: macos
       macos_artifact: macos-CI-SIGNED-DO-NOT-PUBLISH-${{ needs.macos-package.outputs.version }}
+      orca_artifact: dist-orca-main
 
   # Linux 包的门禁。两个架构共用一份源码，类型检查和测试跑一遍就够，所以单独成
   # 一个作业放在 x64 上，两个出包作业等它过了再开始。与 macOS 一样，这个工作流
@@ -308,7 +353,7 @@ jobs:
       - run: npm test
 
   linux-package:
-    needs: linux-checks
+    needs: [linux-checks, vendor-orca-build]
     strategy:
       fail-fast: false
       matrix:
@@ -336,6 +381,12 @@ jobs:
         run: node -p "'version=' + require('./package.json').version" >> "$GITHUB_OUTPUT"
 
       - run: npm ci --registry=https://registry.npmjs.org/
+
+      - name: Download built Orca workbench runtime
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-orca-main
+          path: dist-orca/main
 
       - name: Build the deb through the Linux release gate
         # 与 publish-release 的 linux-build 同一条：线上这个架构的清单比本次旧（还没发过

@@ -89,6 +89,20 @@ XINGMANG_E2E_CHROMIUM=/opt/pw-browsers/chromium npm run test:v2
 
 别的容器路径可能不同，到 `$PLAYWRIGHT_BROWSERS_PATH` 下找 `chromium` 那份。`npm test` 和 `test:v2` 里起浏览器的套件都认这个变量（`e2e/harness.mjs` 的 `launchFixtureBrowser`、各个 `browser-check.mjs` / `app-check.mjs`，以及 vitest 里的 `electron/codex-desktop-cdp.browser.test.ts`、`electron/antigravity-desktop-chinese.browser.test.ts`）；CI 不设它，用 Playwright 自己装的那份。
 
+**预编译 Orca 工作台子包（`npm run compile` 前置）**：仅 `npm run compile`、`npm run verify:app` 与打包命令需要 `dist-orca/main`（单跑 `npm run typecheck`、`npm test` 或 `npm run selfcheck` 不需要）。仓库默认使用 Node 22，而 `vendor/orca` 必须在 Node 24 + `pnpm@12.18.0` 下独立预编译一次；编好后只要不改 `vendor/orca` 源码，切回 Node 22 执行 `npm run compile` 会按输入指纹自动复用：
+
+```bash
+# macOS / Linux（先切到 Node 24，例如 nvm use 24）
+(cd vendor/orca && npx --yes pnpm@12.18.0 install --frozen-lockfile --ignore-scripts) && npm_config_user_agent="pnpm/12.18.0 npm/? node/$(node -v)" node scripts/build-orca-workbench.cjs
+```
+
+```powershell
+# Windows PowerShell（先切到 Node 24，例如 nvm use 24 / fnm use 24）
+Push-Location vendor/orca; npx --yes pnpm@12.18.0 install --frozen-lockfile --ignore-scripts; Pop-Location; $env:npm_config_user_agent = "pnpm/12.18.0"; node scripts/build-orca-workbench.cjs; Remove-Item Env:npm_config_user_agent
+```
+
+（若已装好 `vendor/orca/node_modules`，也可保持 Node 22 并设置 `XINGMANG_ORCA_NODE=<Node 24 可执行文件路径>` 与 `npm_config_user_agent=pnpm/12.18.0` 后执行 `node scripts/ensure-orca-workbench.cjs`。Linux 云端容器若无预装 Node 24，获取步骤见 `docs/CLOUD-SANDBOX.md` 第 1.1 节。）
+
 ---
 
 ## 4. 关键不变量（破坏后不报错，只会静默变成漏洞）

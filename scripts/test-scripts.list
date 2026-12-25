@@ -19,6 +19,7 @@ scripts/compress-macos-dmg.test.cjs
 scripts/copy-canvas-assets.test.cjs
 scripts/dl-landing-install-guide.test.cjs
 scripts/electron-languages-config.test.cjs
+scripts/ensure-orca-workbench.test.cjs
 scripts/extract-release-notes.test.cjs
 scripts/linux-build-config.test.cjs
 scripts/linux-payload-modes.test.cjs

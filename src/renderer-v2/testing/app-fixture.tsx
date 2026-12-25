@@ -1453,7 +1453,7 @@ const methods = {
     decloudActive: true,
     blockedCloudAttempts: 0,
     dbOpen: session.authenticated ? true : null,
-    message: session.authenticated ? '工作台隔离后端连接正常' : '工作台尚未挂载就绪',
+    message: session.authenticated ? '工作台连接正常' : '工作台尚未连接就绪',
   }),
 } satisfies Partial<XingmangApi>
 const eventNames = new Set(Object.keys(ipcEventChannels))

@@ -74,7 +74,7 @@
     "dist:mac:free": "node scripts/run-macos-free-build.cjs",
     "test:mac:visual": "node e2e/macos-visual-qa.mjs",
     "compile": "cross-env XINGMANG_RENDERER=v2 npm run compile:runtime",
-    "precompile:runtime": "npm run canvas:prepare",
+    "precompile:runtime": "npm run canvas:prepare && node scripts/ensure-orca-workbench.cjs",
     "compile:runtime": "node scripts/clean-electron.mjs && vite build && node scripts/stash-renderer-sourcemaps.cjs && tsc -p tsconfig.electron.json --inlineSourceMap --inlineSources && node scripts/minify-electron.cjs && node scripts/bundle-release-notes.cjs && node scripts/stage-image-upscale-runtime.cjs && node scripts/third-party-notices.cjs",
     "build": "npm run typecheck && npm run test && npm run compile && cross-env XINGMANG_LOCAL_BUILD=1 electron-builder --config electron-builder.config.cjs",
     "build:win:ci": "npm run compile && cross-env XINGMANG_LOCAL_BUILD=1 CSC_IDENTITY_AUTO_DISCOVERY=false electron-builder --config electron-builder.config.cjs --win --x64 --dir --publish never",

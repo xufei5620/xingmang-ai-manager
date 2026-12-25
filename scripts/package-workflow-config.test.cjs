@@ -140,8 +140,9 @@ test('the macOS artifact says in its own name that it cannot be shipped', () => 
   // 下载列表里只看得到名字，而 macOS 包的签名身份是一次性的：发出去既不能自动
   // 更新也无法追溯。Windows 包无签名是产品决定，名字里不必自曝。
   const uploads = allSteps().filter((step) => String(step.uses || '').startsWith('actions/upload-artifact@'))
-  assert.equal(uploads.length, 3)
+  assert.equal(uploads.length, 4)
   const names = uploads.map((step) => step.with.name)
+  assert.ok(names.includes('dist-orca-main'), names.join('、'))
   assert.ok(names.some((name) => name.includes('DO-NOT-PUBLISH')), names.join('、'))
   // Linux 包的报错记在 testing 下，不是发给客户的那份；下载列表里只看得到名字。
   assert.equal(names.filter((name) => name.startsWith('linux-')).length, 1)
@@ -158,7 +159,7 @@ test('selecting one platform skips the other job instead of failing it', () => {
   assert.equal(macosJob.if, "${{ inputs.platforms == 'both' || inputs.platforms == 'macos' }}")
   // both 仍只指发版前要验的 Windows 和 macOS；Linux 还没对客户发布，只在点名时出。
   assert.equal(linuxChecksJob.if, "${{ inputs.platforms == 'linux' }}")
-  assert.equal(linuxJob.needs, 'linux-checks')
+  assert.deepEqual(linuxJob.needs, ['linux-checks', 'vendor-orca-build'])
   assert.equal(linuxJob.if, undefined, 'the packaging jobs inherit the selection from linux-checks')
 })
 
@@ -256,21 +257,41 @@ test('the packages handed out are the ones the upgrade smoke installs over the o
   const upgradeMacos = workflow.jobs['upgrade-macos']
   assert.equal(upgradeWindows.uses, './.github/workflows/upgrade-smoke.yml')
   assert.equal(upgradeMacos.uses, './.github/workflows/upgrade-smoke.yml')
-  assert.equal(upgradeWindows.needs, 'windows-package')
-  assert.equal(upgradeMacos.needs, 'macos-package')
+  assert.deepEqual(upgradeWindows.needs, ['windows-package', 'vendor-orca-build'])
+  assert.deepEqual(upgradeMacos.needs, ['macos-package', 'vendor-orca-build'])
   assert.equal(upgradeWindows.secrets, undefined)
   assert.equal(upgradeMacos.secrets, undefined)
   assert.deepEqual(upgradeWindows.with, {
     platforms: 'windows',
     windows_artifact: 'windows-unsigned-${{ needs.windows-package.outputs.version }}',
+    orca_artifact: 'dist-orca-main',
   })
   assert.deepEqual(upgradeMacos.with, {
     platforms: 'macos',
     macos_artifact: 'macos-CI-SIGNED-DO-NOT-PUBLISH-${{ needs.macos-package.outputs.version }}',
+    orca_artifact: 'dist-orca-main',
   })
   const uploadName = (job) => job.steps.find((step) => String(step.uses || '').includes('upload-artifact')).with.name
   assert.equal(uploadName(windowsJob), 'windows-unsigned-${{ steps.metadata.outputs.version }}')
   assert.equal(uploadName(macosJob), 'macos-CI-SIGNED-DO-NOT-PUBLISH-${{ steps.metadata.outputs.version }}')
   assert.equal(windowsJob.outputs.version, '${{ steps.metadata.outputs.version }}')
   assert.equal(macosJob.outputs.version, '${{ steps.metadata.outputs.version }}')
+})
+
+test('vendor-orca-build builds declouded dist-orca/main once and hands it to all packaging legs', () => {
+  const orcaBuildJob = workflow.jobs['vendor-orca-build']
+  assert.ok(orcaBuildJob)
+  assert.equal(orcaBuildJob['runs-on'], 'ubuntu-24.04')
+  const setupNode = orcaBuildJob.steps.find((step) => String(step.uses || '').startsWith('actions/setup-node@'))
+  assert.equal(setupNode.with['node-version'], 24)
+  assert.equal(setupNode.with['package-manager-cache'], false)
+  const runs = orcaBuildJob.steps.map((step) => String(step.run || ''))
+  assert.ok(runs.some((cmd) => cmd.includes('npx --yes pnpm@12.18.0 install --frozen-lockfile --ignore-scripts')))
+  assert.ok(runs.some((cmd) => cmd.includes('node scripts/build-orca-workbench.cjs') && cmd.includes('node scripts/ensure-orca-workbench.cjs')))
+  for (const job of [windowsJob, macosJob, linuxJob]) {
+    assert.ok([].concat(job.needs).includes('vendor-orca-build'))
+    const download = job.steps.find((step) => String(step.uses || '').startsWith('actions/download-artifact@') && step.with?.name === 'dist-orca-main')
+    assert.ok(download)
+    assert.equal(download.with.path, 'dist-orca/main')
+  }
 })

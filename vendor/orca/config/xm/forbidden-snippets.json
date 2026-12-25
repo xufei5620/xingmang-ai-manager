@@ -1,0 +1,11 @@
+[
+  "handleOpenWorkspaceFile",
+  "initAutoUpdater",
+  "setupSecondInstanceLock",
+  "ORCA_CLOUD_DEV_AUTH",
+  "https://connector.orca.dev",
+  "https://push.onorca.dev",
+  "https://share.onorca.dev",
+  "https://stably.ai",
+  "https://api.stably.ai"
+]
