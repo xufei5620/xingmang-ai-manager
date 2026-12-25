@@ -4,14 +4,19 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 const test = require('node:test')
+const fc = require('fast-check')
 const YAML = require('yaml')
+const { builderArtifactNames, releaseArtifactNames } = require('./macos-artifact-names.cjs')
+const { renameMacosChipArtifacts } = require('./rename-macos-chip-artifacts.cjs')
 const {
   architectureArtifactNames,
+  assertMacosReleaseManifest,
+  buildMergedMetadataDocument,
   mergeMacosFreeArchitectureOutputs,
 } = require('./merge-macos-free-artifacts.cjs')
 const { parseLatestMacMetadata } = require('./verify-macos-free-artifacts.cjs')
 
-const version = '1.2.3'
+const version = '0.2.28'
 
 function temporaryOutputDirectory(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-macos-merge-test-'))
@@ -62,7 +67,7 @@ function bothStages(outputDirectory) {
   ]
 }
 
-test('merges two single-architecture builds into one verifiable release directory', (t) => {
+test('merges two unsigned builder outputs into a classic candidate and preserves its floor through renaming', (t) => {
   const outputDirectory = temporaryOutputDirectory(t)
   const arm64 = writeStage(outputDirectory, 'arm64')
   const x64 = writeStage(outputDirectory, 'x64')
@@ -101,6 +106,120 @@ test('merges two single-architecture builds into one verifiable release director
   const merged = YAML.parse(fs.readFileSync(result.metadataPath, 'utf8'))
   assert.equal(merged.releaseDate, arm64.document.releaseDate)
   assert.deepEqual(merged.files.map((entry) => entry.blockMapSize), [32, 32])
+  assert.equal(merged.minimumSystemVersion, '22.0.0')
+  assert.throws(() => assertMacosReleaseManifest(merged, { requireSignatures: false }), /arm64.*x64/)
+
+  renameMacosChipArtifacts({ outputDirectory, version })
+  const candidate = YAML.parse(fs.readFileSync(result.metadataPath, 'utf8'))
+  assert.equal(candidate.minimumSystemVersion, '22.0.0')
+  assert.doesNotThrow(() => assertMacosReleaseManifest(candidate, { requireSignatures: false }))
+  assert.throws(() => assertMacosReleaseManifest(candidate), /xingmangSignature/)
+})
+
+test('checks both classic minimums before moving files, even when only the second stage conflicts', (t) => {
+  for (const architecture of ['arm64', 'x64']) {
+    for (const minimumSystemVersion of ['22.5.0', '13.0.0', '22.0', '022.0.0', '22.0.0 ', 22, null]) {
+      const outputDirectory = temporaryOutputDirectory(t)
+      for (const arch of ['arm64', 'x64']) {
+        writeStage(outputDirectory, arch, { minimumSystemVersion: arch === architecture ? minimumSystemVersion : '22.0.0' })
+      }
+      assert.throws(() => mergeMacosFreeArchitectureOutputs({
+        outputDirectory, version, stages: bothStages(outputDirectory),
+      }), /minimumSystemVersion/)
+      assert.deepEqual(fs.readdirSync(outputDirectory).sort(), ['arch-arm64', 'arch-x64'])
+    }
+  }
+})
+
+test('refuses to inherit one architecture’s floor or carry a signature over a URL change', (t) => {
+  const outputDirectory = temporaryOutputDirectory(t)
+  const arm64 = writeStage(outputDirectory, 'arm64', { minimumSystemVersion: '22.0.0' })
+  const x64 = writeStage(outputDirectory, 'x64')
+  assert.throws(() => buildMergedMetadataDocument([arm64, x64]), /minimumSystemVersion/)
+  x64.document.minimumSystemVersion = '22.0.0'
+  x64.document.files[0].xingmangSiteSignature = sha512('stale')
+  fs.writeFileSync(path.join(x64.directory, 'latest-mac.yml'), YAML.stringify(x64.document))
+  assert.throws(() => mergeMacosFreeArchitectureOutputs({
+    outputDirectory, version, stages: bothStages(outputDirectory),
+  }), /签名/)
+})
+
+test('never assigns the classic floor to another release and checks both declarations when present', () => {
+  const otherVersion = '1.2.3'
+  const stages = ['arm64', 'x64'].map((architecture) => {
+    const file = { url: builderArtifactNames(otherVersion, architecture).zip, sha512: sha512(architecture) }
+    return { architecture, document: { version: otherVersion, files: [file], path: file.url, sha512: file.sha512 } }
+  })
+  assert.equal(Object.hasOwn(buildMergedMetadataDocument(stages), 'minimumSystemVersion'), false)
+  stages[0].document.minimumSystemVersion = '23.1.0'
+  for (const floor of [undefined, '23.2.0', '23.1', '023.1.0', '23.1.0-alpha', '99999999999999999.0.0']) {
+    stages[1].document.minimumSystemVersion = floor
+    assert.throws(() => buildMergedMetadataDocument(stages), /minimumSystemVersion/)
+  }
+  stages[1].document.minimumSystemVersion = '23.1.0'
+  assert.equal(buildMergedMetadataDocument(stages).minimumSystemVersion, '23.1.0')
+})
+
+function signedShape() {
+  const files = ['arm64', 'x64'].map((arch) => ({
+    url: releaseArtifactNames(version, arch).zip,
+    sha512: sha512(arch),
+    xingmangSignature: sha512(`v1-${arch}`),
+    xingmangSiteSignature: sha512(`v2-${arch}`),
+  }))
+  return { version, minimumSystemVersion: '22.0.0', files, path: files[0].url, sha512: files[0].sha512 }
+}
+
+test('requires both canonical signature fields per final URL unless explicitly checking a candidate', () => {
+  const document = signedShape()
+  document.files.reverse()
+  assert.doesNotThrow(() => assertMacosReleaseManifest(document))
+  for (const index of [0, 1]) {
+    for (const field of ['xingmangSignature', 'xingmangSiteSignature']) {
+      const partial = signedShape()
+      delete partial.files[index][field]
+      assert.doesNotThrow(() => assertMacosReleaseManifest(partial, { requireSignatures: false }))
+      assert.throws(() => assertMacosReleaseManifest(partial, { requireSignatures: null }), new RegExp(field))
+      for (const invalid of [undefined, null, '', ' ', 12, sha512('v1') + '!', Buffer.alloc(63).toString('base64')]) {
+        partial.files[index][field] = invalid
+        assert.throws(() => assertMacosReleaseManifest(partial), new RegExp(field))
+      }
+    }
+  }
+})
+
+test('never normalizes extra characters in an exact release URL or a signed field', () => {
+  fc.assert(fc.property(
+    fc.integer({ min: 0, max: 1 }),
+    fc.constantFrom('url', 'sha512', 'xingmangSignature', 'xingmangSiteSignature'),
+    fc.string({ minLength: 1 }),
+    (index, field, suffix) => {
+      const document = signedShape()
+      document.files[index][field] += suffix
+      assert.throws(() => assertMacosReleaseManifest(document), /arm64.*x64|sha512|xingmangSignature|xingmangSiteSignature/)
+    },
+  ))
+})
+
+test('rejects missing, duplicate, extra or non-final URLs, wrong primary digests and lost classic floors before signing', () => {
+  for (const [change, reason] of [
+    [(doc) => { doc.files.pop() }, /arm64.*x64/],
+    [(doc) => { doc.files[1] = doc.files[0] }, /arm64.*x64/],
+    [(doc) => { doc.files.push({ ...doc.files[0], url: 'extra.dmg' }) }, /arm64.*x64/],
+    [(doc) => { doc.files[1].url = builderArtifactNames(version, 'x64').zip }, /arm64.*x64/],
+    [(doc) => { doc.files[1].url = releaseArtifactNames('1.0.0', 'x64').zip }, /arm64.*x64/],
+    [(doc) => { doc.files[1].url = './' + doc.files[1].url }, /arm64.*x64/],
+    [(doc) => { doc.files[1].sha512 += '!' }, /sha512/],
+    [(doc) => { doc.path = doc.files[1].url }, /path.*sha512/],
+    [(doc) => { doc.path = doc.path.toLowerCase() }, /path.*sha512/],
+    [(doc) => { delete doc.minimumSystemVersion }, /minimumSystemVersion/],
+    [(doc) => { doc.minimumSystemVersion = '22.5.0' }, /minimumSystemVersion/],
+  ]) {
+    const doc = signedShape()
+    change(doc)
+    assert.throws(() => assertMacosReleaseManifest(doc, { requireSignatures: false }), reason)
+    assert.throws(() => assertMacosReleaseManifest(doc), reason)
+  }
 })
 
 test('refuses a staging directory whose manifest describes another build', (t) => {

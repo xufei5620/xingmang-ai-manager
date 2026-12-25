@@ -4,7 +4,6 @@ import { assetThumbnailUrl } from '../../../../electron/asset-thumbnail'
 import type { CanvasProjectListEntry, XingmangApi } from '../../../../electron/ipc-contract'
 import { videoStudioPlanLimits } from '../../../../electron/video-studio-plan'
 import { Button, Confirm, Dialog, Input, Notice, Pill, useToast } from '../../ui'
-import { dollars } from '../../business-common'
 import { useLatestRequest } from '../../latest-request'
 import { useSharedBalanceSelector } from '../app/balance-context'
 import { diagnosticFolderUnavailableMessage } from '../app/diagnostic-folder'
@@ -14,7 +13,7 @@ import type { ChatVideoFilm } from '../chat/ChatVideo'
 import { chatAssetSaveErrorMessage, type ChatSite } from '../chat/state'
 import { createVideoStudioCatalogCache } from '../video-studio/catalog-cache'
 import { cleanVideoStudioItemName, maxVideoStudioItemNameLength, maxVideoStudioProjects, videoStudioItemName, type VideoStudioItem } from '../video-studio/library'
-import { useVideoStudioPriceList, videoStudioPerCallUsd, videoStudioQuoteText } from '../video-studio/prices'
+import { useVideoStudioPriceList, videoStudioPerCallUsd } from '../video-studio/prices'
 import { appendVideoStudioClip, canAddVideoStudioShot, createVideoStudioProjectFromClip, createVideoStudioProjectFromClips, isVideoStudioProjectEmpty, videoStudioDraftProgress, type VideoStudioClipSource } from '../video-studio/project'
 import { videoStudioErrorMessage } from '../video-studio/useVideoStudio'
 import { useVideoStudioLibrary, useVideoStudioSession } from '../video-studio/useVideoStudioLibrary'
@@ -213,7 +212,7 @@ function CreateScope({ bridge, accountScope, active = true, site, videoAccess, o
   pickingRef.current = picking
   // 输入框「生成视频」那一档发送前问价用的价目和余额，同视频工作台的确认框。价目不随这一页露面就读：
   // 切到那一档、打开确认框时对话页来要（refresh），不做视频的客户不用白读一次。
-  const balance = useSharedBalanceSelector((state) => state.scope === accountScope ? state.balance : null)
+  const balance = useSharedBalanceSelector((state) => state.scope === accountScope && !state.error ? state.balance : null)
   const prices = useVideoStudioPriceList(bridge, accountScope, false)
   // 列表的行是 memo 的：同一条视频、同一个项目没变时交出去的还是同一个对象。
   const rows = useRef({ videos: new WeakMap<VideoStudioItem, CreateExtraItem>(), busyVideos: new WeakMap<VideoStudioItem, CreateExtraItem>(), projects: new WeakMap<CanvasProjectListEntry, CreateExtraItem>(), films: new WeakMap<VideoStudioItem, ChatVideoFilm>() })
@@ -553,9 +552,12 @@ function CreateScope({ bridge, accountScope, active = true, site, videoAccess, o
     notes: [...(videosListed && library.status === 'unreadable' ? [{ text: '历史视频读取失败', retry: library.reload }] : []), ...(canvas.status === 'unreadable' ? [{ text: '画布项目读取失败', retry: rereadCanvasProjects }] : [])],
     video: {
       access: videoAccess,
-      quote: (model, group) => videoStudioQuoteText(videoStudioPerCallUsd(prices.list, model, group), 1, true),
+      site,
+      billing: bridge,
+      perCallUsd: (model, group) => videoStudioPerCallUsd(prices.list, model, group),
       refreshPrices: prices.refresh,
-      balance: balance ? dollars(balance.displayAmount) : null,
+      isPriceFresh: prices.isFresh,
+      balance,
       films,
       addClip,
       openFilm: showVideo,

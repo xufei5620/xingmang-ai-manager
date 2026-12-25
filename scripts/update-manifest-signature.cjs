@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// 给 Windows 更新清单 latest.yml 和 Linux 的两份清单（latest-linux.yml、
+// 给 Windows 清单 latest.yml、Mac 双架构清单 latest-mac.yml 和 Linux 的两份清单（latest-linux.yml、
 // latest-linux-arm64.yml）加发布者签名（Ed25519），给 publish-release 与
 // rollback-release 两个工作流调用。每个命令都要带 --site xm|api，说的是这份清单是哪一套包的：
 //
@@ -8,12 +8,14 @@
 //     files[] 里每一项加上两个签名字段，原地写回。签之前先确认这把私钥
 //     对应的公钥就在客户端内置的名单里（electron/update-package-signature.ts）——
 //     secret 里放错一把钥匙，签出来的包每一台新客户端都会拒装，这一步就是挡它的。
+//     Mac 还要对过 package.json 版本和清单同目录的两份发行 ZIP。
 //
 //   verify --manifest <清单> --site <站>
 //     用客户端内置的公钥逐项验两个签名，任何一项缺一个、错一个都失败。
 //
-//   rollback --manifest <备份的清单> --release-dir <目录> --site <站>
-//     回退用。备份已经带两个签名的：验签即可。备份是加签名之前发的老版本、一项签名都
+//   rollback --manifest <备份的清单> --site <站> [--release-dir <目录>]
+//     Mac 和 Windows 0.2.28 只验原件，缺签直接拒绝。其余清单要带 --release-dir，
+//     备份已经带两个签名的验签即可。备份是加签名之前发的老版本、一项签名都
 //     没有的：必须和 GitHub Release 上同版本的安装包逐项对上 SHA-512 才补签——
 //     备份清单和 R2 上的安装包在同一个桶里，拿到上传密钥的人两个都能换；GitHub
 //     Release 不在那个桶里，是独立的第二个来源。对不上就失败，绝不替桶里的东西背书。
@@ -31,19 +33,19 @@
 // 为什么签 Linux：deb 由系统安装程序以 root 装，dpkg 自己不验任何签名（Debian、Ubuntu
 // 默认 no-debsig），清单又和 deb 同放一个桶，跟 Windows 是同一个缺口。
 //
-// 为什么不签 macOS：更新包由 Squirrel.Mac 按已装应用的指定要求验苹果代码签名，指定
-// 要求钉着我们发布证书的指纹，那张证书的私钥同样只在 release 环境里。再加一道
-// Ed25519 挡的是同一件事，却多了一种把 Mac 更新弄坏的方式。
+// Mac 从经典版 0.2.28 起为回退预先双签。两站的应用共用发布证书，Squirrel.Mac 的
+// 原生验签不能区分站点。双架构 ZIP 改成发行名后才签，回退时只接受已冻结的双签清单。
 //
 // 签的内容与 electron/update-package-signature.ts 的 buildUpdateSignaturePayload、
 // buildUpdateSiteSignaturePayload 必须逐字一致，两边由 electron/update-package-signature.test.ts 钉在一起。
 const fs = require('node:fs')
 const path = require('node:path')
 const { createHash, createPrivateKey, createPublicKey, sign, verify } = require('node:crypto')
-const { parseLatestMetadata } = require('./update-release-utils.cjs')
+const { MAX_ARTIFACT_BYTES, parseLatestMetadata, sha512File } = require('./update-release-utils.cjs')
 
 const SIGNATURE_FIELD = 'xingmangSignature'
 const SITE_SIGNATURE_FIELD = 'xingmangSiteSignature'
+const MAC_MANIFEST = 'latest-mac.yml'
 const PAYLOAD_HEADER = 'xingmang-update-signature/v1'
 const SITE_PAYLOAD_HEADER = 'xingmang-update-signature/v2'
 const PACKAGE_SITES = ['xm', 'api']
@@ -120,6 +122,10 @@ function readDocument(text, name) {
   if (!YAML.isSeq(files) || files.items.length !== metadata.files.length) {
     throw new UpdateSignatureError(`${name} 的 files 结构不对`)
   }
+  if (name === MAC_MANIFEST) {
+    // minimumSystemVersion 不在签名载荷内，签发和读回时都要独立核对。
+    require('./merge-macos-free-artifacts.cjs').assertMacosReleaseManifest(document.toJS({ maxAliasCount: 0 }), { requireSignatures: false })
+  }
   return { metadata, document, items: files.items }
 }
 
@@ -195,7 +201,7 @@ function verifyLegacySignatures(metadata, items, keys, name) {
 function verifyManifestText(text, pinnedKeys, { name = 'latest.yml', site } = {}) {
   requireSite(site)
   const keys = pinnedKeyObjects(pinnedKeys)
-  const { metadata, items } = readDocument(text, name)
+  const { metadata, document, items } = readDocument(text, name)
   verifyLegacySignatures(metadata, items, keys, name)
   const otherSite = site === 'api' ? 'xm' : 'api'
   items.forEach((item, index) => {
@@ -208,6 +214,10 @@ function verifyManifestText(text, pinnedKeys, { name = 'latest.yml', site } = {}
     }
     throw new UpdateSignatureError(`${name} 的 ${file.relativePath} 分站签名校验不通过`)
   })
+  if (name === MAC_MANIFEST) {
+    // 先按项验签，缺签、错站仍能说清具体文件和原因；最后核对交付格式。
+    require('./merge-macos-free-artifacts.cjs').assertMacosReleaseManifest(document.toJS({ maxAliasCount: 0 }), { requireSignatures: true })
+  }
   return items.length
 }
 
@@ -231,6 +241,12 @@ function missingReleaseAsset(metadata, releaseDir) {
   return null
 }
 
+// 事故时只能验预先双签的回退档案。按档案自身版本判断，执行回退的代码可能早已升级。
+function isReadOnlyRollback(name, text) {
+  return name === MAC_MANIFEST
+    || (name === 'latest.yml' && parseLatestMetadata(text, name).version === '0.2.28')
+}
+
 /**
  * 回退时处理备份清单。返回 { text, action }：action 为 'verified'（本来就带两个签名）、
  * 'signed'（加签名之前的老版本，对过 GitHub Release 后补签两个）、'site-signed'（只带老格式签名的
@@ -238,11 +254,15 @@ function missingReleaseAsset(metadata, releaseDir) {
  * （这两种老版本在 GitHub Release 上找不到同名安装包，原样退回，missing 是缺的文件名）。
  * 对不上、只签了一部分、签名不对都直接失败：那是备份被动过的迹象。
  *
- * 只有星芒站补签：历史站那套从 0.2.27 起才有，发布时就带两个签名；它的包也不在 GitHub Release 上，
+ * 只有星芒站的 Windows 和 Linux 旧备份能补签：历史站那套从 0.2.27 起才有，发布时就带两个签名；它的包也不在 GitHub Release 上，
  * 拿不到第二个来源。
  */
 function prepareRollbackText(text, { releaseDir, privateKey, pinnedKeys, name = 'latest.yml', site }) {
   requireSite(site)
+  if (isReadOnlyRollback(name, text)) {
+    verifyManifestText(text, pinnedKeys, { name, site })
+    return { text, action: 'verified' }
+  }
   const { metadata, items } = readDocument(text, name)
   const legacySigned = items.filter((item) => entrySignature(item) !== null).length
   const siteSigned = items.filter((item) => entrySignature(item, SITE_SIGNATURE_FIELD) !== null).length
@@ -284,7 +304,30 @@ function parseArguments(argv) {
   return { command, options }
 }
 
-function main(argv, env = process.env) {
+// 只在签发候选时要求安装包在场。回退和独立验签面对的可以是另一版的只读清单。
+async function verifyMacosSigningFiles(text, manifestPath) {
+  const { metadata } = readDocument(text, MAC_MANIFEST)
+  const expected = require('../package.json').version
+  if (metadata.version !== expected) {
+    throw new UpdateSignatureError(`${MAC_MANIFEST} 版本 ${metadata.version} 与当前 package.json 版本 ${expected} 不一致`)
+  }
+  for (const file of metadata.files) {
+    // readDocument 已逐项核对原始 URL 就是最终 ZIP 文件名。
+    const artifact = path.join(path.dirname(manifestPath), file.rawUrl)
+    const stat = fs.lstatSync(artifact, { throwIfNoEntry: false })
+    if (!stat?.isFile() || stat.nlink !== 1) {
+      throw new UpdateSignatureError(`缺少单链接普通 ZIP 文件：${file.rawUrl}`)
+    }
+    if (stat.size !== file.size || stat.size > MAX_ARTIFACT_BYTES) {
+      throw new UpdateSignatureError(`发行 ZIP 大小与 ${MAC_MANIFEST} 不一致或超过上限：${file.rawUrl}`)
+    }
+    if (await sha512File(artifact) !== file.sha512) {
+      throw new UpdateSignatureError(`发行 ZIP 的 SHA-512 与 ${MAC_MANIFEST} 不一致：${file.rawUrl}`)
+    }
+  }
+}
+
+async function main(argv, env = process.env) {
   const { command, options } = parseArguments(argv)
   if (!options.manifest) throw new UpdateSignatureError('用法：update-manifest-signature.cjs sign|verify|rollback --manifest <清单> --site xm|api [--release-dir <目录>]')
   const site = requireSite(options.site)
@@ -293,11 +336,13 @@ function main(argv, env = process.env) {
   const name = path.basename(options.manifest)
   const pinnedKeys = readPinnedPublicKeys()
   if (command === 'sign') {
+    if (name === MAC_MANIFEST) await verifyMacosSigningFiles(text, options.manifest)
     fs.writeFileSync(options.manifest, signManifestText(text, loadSigningKey(env[KEY_ENV]), pinnedKeys, { name, site }))
     console.log(`已给${SITE_LABELS[site]}的 ${options.manifest} 签名`)
     return
   }
-  if (command === 'verify') {
+  // 只读归档不取私钥，不查补签来源，也不把相同内容写回一次。
+  if (command === 'verify' || (command === 'rollback' && isReadOnlyRollback(name, text))) {
     console.log(`${SITE_LABELS[site]}的 ${options.manifest}：${verifyManifestText(text, pinnedKeys, { name, site })} 个文件签名校验通过`)
     return
   }
@@ -331,12 +376,10 @@ function main(argv, env = process.env) {
 }
 
 if (require.main === module) {
-  try {
-    main(process.argv.slice(2))
-  } catch (error) {
+  main(process.argv.slice(2)).catch((error) => {
     console.error(`::error::${error instanceof Error ? error.message : String(error)}`)
-    process.exit(1)
-  }
+    process.exitCode = 1
+  })
 }
 
 module.exports = {

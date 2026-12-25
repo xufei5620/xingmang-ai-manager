@@ -6,6 +6,7 @@ const test = require('node:test')
 const { createHash, generateKeyPairSync } = require('node:crypto')
 const { spawnSync } = require('node:child_process')
 const YAML = require('yaml')
+const { builderArtifactNames, releaseArtifactNames } = require('./macos-artifact-names.cjs')
 const {
   SIGNATURE_FIELD,
   SITE_SIGNATURE_FIELD,
@@ -296,6 +297,115 @@ test('rollback keeps an already signed backup as is and rejects a bad signature'
   )
 })
 
+test('requires the archived Windows 0.2.28 signatures even with the matching installer and key', (t) => {
+  const { privateKey, publicKey } = keyPair()
+  const { text, file, installer } = manifestText('0.2.28')
+  const assets = releaseDirectory({ [file]: installer })
+  t.after(assets.cleanup)
+  for (const site of ['xm', 'api']) {
+    const options = { site, name: 'latest.yml' }
+    const signed = signManifestText(text, privateKey, [publicKey], options)
+    const restore = (backup) => prepareRollbackText(backup, {
+      ...options, privateKey, releaseDir: assets.directory, pinnedKeys: [publicKey],
+    })
+    assert.deepEqual(prepareRollbackText(signed, { site, pinnedKeys: [publicKey] }), { text: signed, action: 'verified' })
+    assert.throws(() => restore(text), /没有发布者签名/)
+    assert.throws(() => restore(legacySigned(text, privateKey, publicKey, options)), /没有分站签名/)
+    const siteOnly = YAML.parse(signed)
+    delete siteOnly.files[0][SIGNATURE_FIELD]
+    assert.throws(() => restore(YAML.stringify(siteOnly)), /没有发布者签名/)
+    const otherSite = site === 'xm' ? 'api' : 'xm'
+    assert.throws(() => restore(signManifestText(text, privateKey, [publicKey], { site: otherSite })), /签的是.*那套包/)
+  }
+})
+
+function macManifest(site) {
+  const version = '0.2.28'
+  const zips = {}
+  // 与双架构更新目录夹具一样，主文件指向 Apple 芯片包。两站同名，安装包内容各自独立。
+  const files = ['arm64', 'x64'].map((architecture) => {
+    const url = releaseArtifactNames(version, architecture).zip
+    const bytes = Buffer.from(`mac-${architecture}-update-fixture-${site}`)
+    zips[url] = bytes
+    return { url, sha512: createHash('sha512').update(bytes).digest('base64'), size: bytes.length }
+  })
+  const text = YAML.stringify({ version, minimumSystemVersion: '22.0.0', files, path: files[0].url, sha512: files[0].sha512 })
+  return { text, zips }
+}
+
+test('verifies both final macOS 0.2.28 ZIP entries and both signatures for each rollback site', () => {
+  const { privateKey, publicKey } = keyPair()
+  const name = 'latest-mac.yml'
+  for (const site of ['xm', 'api']) {
+    const { text: manifest } = macManifest(site)
+    const signed = signManifestText(manifest, privateKey, [publicKey], { name, site })
+    const verify = (text, target = site) => verifyManifestText(text, [publicKey], { name, site: target })
+    // 预先双签的档案原样验过即可，回退时不提供私钥或补签材料。
+    const restore = (text, target = site) => prepareRollbackText(text, { pinnedKeys: [publicKey], name, site: target })
+    assert.equal(verify(signed), 2)
+    assert.deepEqual(restore(signed), { text: signed, action: 'verified' })
+    const otherSite = site === 'xm' ? 'api' : 'xm'
+    assert.throws(() => verify(signed, otherSite), /签的是.*那套包/)
+    assert.throws(() => restore(signed, otherSite), /签的是.*那套包/)
+
+    for (const index of [0, 1]) {
+      for (const [field, reason] of [[SIGNATURE_FIELD, /没有发布者签名/], [SITE_SIGNATURE_FIELD, /没有分站签名/]]) {
+        const partial = YAML.parse(signed)
+        delete partial.files[index][field]
+        const text = YAML.stringify(partial)
+        assert.throws(() => verify(text), reason)
+        assert.throws(() => restore(text), reason)
+      }
+    }
+
+    // 只碰第二项，顶层 path 和 sha512 仍然对得上，必须由逐项验签拦住。
+    const altered = YAML.parse(signed)
+    altered.files[1].sha512 = altered.files[0].sha512
+    const text = YAML.stringify(altered)
+    assert.throws(() => verify(text), /latest-mac\.yml 的 .*x64\.zip 签名校验不通过/)
+    assert.throws(() => restore(text), /latest-mac\.yml 的 .*x64\.zip 签名校验不通过/)
+
+    // Node 解码时能忽略 base64 末尾多余的字符，发布档案仍必须使用规范编码。
+    const noncanonical = YAML.parse(signed)
+    noncanonical.files[1][SITE_SIGNATURE_FIELD] += '!'
+    assert.throws(() => verify(YAML.stringify(noncanonical)), /xingmangSiteSignature/)
+  }
+})
+
+test('requires both final Mac release URLs and the classic Darwin floor before signing, verifying or restoring', () => {
+  const { privateKey, publicKey } = keyPair()
+  const options = { name: 'latest-mac.yml', site: 'xm' }
+  const signed = signManifestText(macManifest('xm').text, privateKey, [publicKey], options)
+  for (const [change, reason] of [
+    [(doc) => { doc.files.pop() }, /arm64.*x64/],
+    [(doc) => { doc.files[1].url = builderArtifactNames(doc.version, 'x64').zip }, /arm64.*x64/],
+    [(doc) => { delete doc.minimumSystemVersion }, /minimumSystemVersion/],
+    [(doc) => { doc.minimumSystemVersion = '22.5.0' }, /minimumSystemVersion/],
+  ]) {
+    const doc = YAML.parse(signed)
+    change(doc)
+    const text = YAML.stringify(doc)
+    assert.throws(() => signManifestText(text, privateKey, [publicKey], options), reason)
+    assert.throws(() => verifyManifestText(text, [publicKey], options), reason)
+    assert.throws(() => prepareRollbackText(text, { ...options, pinnedKeys: [publicKey] }), reason)
+  }
+})
+
+test('never signs a Mac rollback even with both matching ZIPs and a signing key', (t) => {
+  const { privateKey, publicKey } = keyPair()
+  for (const site of ['xm', 'api']) {
+    const { text, zips } = macManifest(site)
+    const assets = releaseDirectory(zips)
+    t.after(assets.cleanup)
+    const options = { name: 'latest-mac.yml', site }
+    const restore = (backup) => prepareRollbackText(backup, {
+      ...options, privateKey, pinnedKeys: [publicKey], releaseDir: assets.directory,
+    })
+    assert.throws(() => restore(text), /没有发布者签名/)
+    assert.throws(() => restore(legacySigned(text, privateKey, publicKey, options)), /没有分站签名/)
+  }
+})
+
 function linuxManifestText(version = '0.2.22', architecture = 'arm64') {
   const file = `xingmang-ai-manager_${version}_${architecture}.deb`
   const deb = Buffer.from(`deb ${version} ${architecture}`)
@@ -318,6 +428,19 @@ function linuxManifestText(version = '0.2.22', architecture = 'arm64') {
   }
 }
 
+test('keeps the existing rollback path for Linux 0.2.28', (t) => {
+  const { privateKey, publicKey } = keyPair()
+  const { text, file, deb } = linuxManifestText('0.2.28')
+  const assets = releaseDirectory({ [file]: deb })
+  t.after(assets.cleanup)
+  const options = { name: 'latest-linux-arm64.yml', site: 'xm' }
+  const result = prepareRollbackText(text, {
+    ...options, privateKey, pinnedKeys: [publicKey], releaseDir: assets.directory,
+  })
+  assert.equal(result.action, 'signed')
+  assert.equal(verifyManifestText(result.text, [publicKey], options), 1)
+})
+
 test('signs a Linux manifest and names that manifest when a signature is missing or wrong', () => {
   const { privateKey, publicKey } = keyPair()
   const { text } = linuxManifestText()
@@ -332,24 +455,126 @@ test('signs a Linux manifest and names that manifest when a signature is missing
   assert.throws(() => verifyManifestText(signed, [other.publicKey], { name, site: 'xm' }), /latest-linux-arm64\.yml 的 .* 签名校验不通过/)
 })
 
+// 真脚本照原样用，只把它读公钥的客户端源码换成一份只钉着本次临时公钥的。
+function copySigningCli(workspace, publicKey, additionalScripts = []) {
+  fs.mkdirSync(path.join(workspace, 'scripts'))
+  fs.mkdirSync(path.join(workspace, 'electron'))
+  for (const name of ['update-manifest-signature.cjs', 'update-release-utils.cjs', 'macos-artifact-names.cjs', 'linux-artifact-names.cjs', ...additionalScripts]) {
+    fs.copyFileSync(path.join(__dirname, name), path.join(workspace, 'scripts', name))
+  }
+  fs.writeFileSync(path.join(workspace, 'electron', 'update-package-signature.ts'), `// update-signing-keys:begin\nexport const keys = [\n  '${publicKey}',\n]\n// update-signing-keys:end\n`)
+  return path.join(workspace, 'scripts', 'update-manifest-signature.cjs')
+}
+
+function cliEnvironment(privateKey) {
+  // 给临时副本定位本仓的 yaml，无需目录联接，也不继承宿主的签名配置。
+  const env = { NODE_PATH: path.join(__dirname, '..', 'node_modules') }
+  if (privateKey) env.XINGMANG_UPDATE_SIGNING_KEY = privateKey.export({ format: 'der', type: 'pkcs8' }).toString('base64')
+  return env
+}
+
+test('the Windows 0.2.28 rollback command reads the original without a private key or release directory', (t) => {
+  const { privateKey, publicKey } = keyPair()
+  const { text, file, installer } = manifestText('0.2.28')
+  const workspace = releaseDirectory({ [file]: installer })
+  t.after(workspace.cleanup)
+  const script = copySigningCli(workspace.directory, publicKey)
+  const manifest = path.join(workspace.directory, 'latest.yml')
+  const run = (site, env, ...extra) => spawnSync(process.execPath, [script, 'rollback', '--manifest', manifest, '--site', site, ...extra], { encoding: 'utf8', env })
+  fs.writeFileSync(manifest, text)
+  const unsigned = run('xm', cliEnvironment(privateKey), '--release-dir', workspace.directory)
+  assert.notEqual(unsigned.status, 0)
+  assert.match(unsigned.stderr, /没有发布者签名/)
+  assert.equal(fs.readFileSync(manifest, 'utf8'), text)
+
+  fs.unlinkSync(path.join(workspace.directory, file))
+  for (const site of ['xm', 'api']) {
+    const signed = signManifestText(text, privateKey, [publicKey], { site })
+    fs.writeFileSync(manifest, signed)
+    fs.utimesSync(manifest, 1_600_000_000, 1_600_000_000)
+    const before = fs.statSync(manifest).mtimeMs
+    const result = run(site, cliEnvironment())
+    assert.equal(result.status, 0, result.stderr)
+    assert.equal(fs.readFileSync(manifest, 'utf8'), signed)
+    assert.equal(fs.statSync(manifest).mtimeMs, before)
+  }
+})
+
+test('the Mac rollback command only reads the archive and requires neither a signing key nor a release directory', (t) => {
+  const { privateKey, publicKey } = keyPair()
+  const { text, zips } = macManifest('xm')
+  const workspace = releaseDirectory(zips)
+  t.after(workspace.cleanup)
+  const script = copySigningCli(workspace.directory, publicKey, ['merge-macos-free-artifacts.cjs'])
+  const manifest = path.join(workspace.directory, 'latest-mac.yml')
+  const packageJson = path.join(workspace.directory, 'package.json')
+  const signingEnv = cliEnvironment(privateKey)
+  const run = (command, env = cliEnvironment(), ...extra) => spawnSync(process.execPath, [script, command, '--manifest', manifest, '--site', 'xm', ...extra], { encoding: 'utf8', env })
+  fs.writeFileSync(manifest, text)
+  const unsigned = run('rollback', signingEnv, '--release-dir', workspace.directory)
+  assert.notEqual(unsigned.status, 0)
+  assert.match(unsigned.stderr, /没有发布者签名/)
+  assert.equal(fs.readFileSync(manifest, 'utf8'), text)
+
+  fs.writeFileSync(packageJson, JSON.stringify({ version: '0.2.28' }))
+  const sign = run('sign', signingEnv)
+  assert.equal(sign.status, 0, sign.stderr)
+  const signed = fs.readFileSync(manifest, 'utf8')
+  assert.equal(verifyManifestText(signed, [publicKey], { name: 'latest-mac.yml', site: 'xm' }), 2)
+  fs.unlinkSync(packageJson)
+  for (const zip of Object.keys(zips)) fs.unlinkSync(path.join(workspace.directory, zip))
+  // 写回相同字节也算破坏冻结档案，固定一个过去的时间来识别这种写入。
+  fs.utimesSync(manifest, 1_600_000_000, 1_600_000_000)
+  const before = fs.statSync(manifest).mtimeMs
+  for (const command of ['verify', 'rollback']) {
+    const result = run(command)
+    assert.equal(result.status, 0, result.stderr)
+    assert.equal(fs.readFileSync(manifest, 'utf8'), signed)
+    assert.equal(fs.statSync(manifest).mtimeMs, before)
+  }
+})
+
+test('checks the release version, size and bytes of each local Mac ZIP before signing', (t) => {
+  const { privateKey, publicKey } = keyPair()
+  const { text, zips } = macManifest('api')
+  const workspace = releaseDirectory(zips)
+  t.after(workspace.cleanup)
+  const script = copySigningCli(workspace.directory, publicKey, ['merge-macos-free-artifacts.cjs'])
+  const manifest = path.join(workspace.directory, 'latest-mac.yml')
+  const packageJson = path.join(workspace.directory, 'package.json')
+  fs.writeFileSync(manifest, text)
+  const expectRefused = (reason) => {
+    const result = spawnSync(process.execPath, [script, 'sign', '--manifest', manifest, '--site', 'api'], {
+      encoding: 'utf8', env: cliEnvironment(privateKey),
+    })
+    assert.notEqual(result.status, 0)
+    assert.match(result.stderr, reason)
+    assert.equal(fs.readFileSync(manifest, 'utf8'), text)
+  }
+  fs.writeFileSync(packageJson, JSON.stringify({ version: '0.2.27' }))
+  expectRefused(/package\.json 版本/)
+  fs.writeFileSync(packageJson, JSON.stringify({ version: '0.2.28' }))
+  for (const [zip, bytes] of Object.entries(zips)) {
+    const artifact = path.join(workspace.directory, zip)
+    fs.unlinkSync(artifact)
+    expectRefused(/缺少.*ZIP/)
+    fs.writeFileSync(artifact, bytes.subarray(1))
+    expectRefused(/大小/)
+    fs.writeFileSync(artifact, Buffer.alloc(bytes.length))
+    expectRefused(/SHA-512/)
+    fs.writeFileSync(artifact, bytes)
+  }
+})
+
 test('the command line signs and verifies a Linux manifest under its own name', () => {
   const { privateKey, publicKey } = keyPair()
   const { text } = linuxManifestText('0.2.22', 'amd64')
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-linux-manifest-'))
   try {
-    // 真脚本照原样用，只把它读公钥的客户端源码换成一份只钉着本次临时公钥的。
-    fs.mkdirSync(path.join(workspace, 'scripts'))
-    fs.mkdirSync(path.join(workspace, 'electron'))
-    for (const name of ['update-manifest-signature.cjs', 'update-release-utils.cjs', 'macos-artifact-names.cjs', 'linux-artifact-names.cjs']) {
-      fs.copyFileSync(path.join(__dirname, name), path.join(workspace, 'scripts', name))
-    }
-    // junction：Windows 上建目录联接不要开发者模式，别的系统忽略这个参数。
-    fs.symlinkSync(path.join(__dirname, '..', 'node_modules'), path.join(workspace, 'node_modules'), 'junction')
-    fs.writeFileSync(path.join(workspace, 'electron', 'update-package-signature.ts'), `// update-signing-keys:begin\nexport const keys = [\n  '${publicKey}',\n]\n// update-signing-keys:end\n`)
+    const script = copySigningCli(workspace, publicKey)
     const manifest = path.join(workspace, 'latest-linux.yml')
     fs.writeFileSync(manifest, text)
-    const script = path.join(workspace, 'scripts', 'update-manifest-signature.cjs')
-    const env = { ...process.env, XINGMANG_UPDATE_SIGNING_KEY: privateKey.export({ format: 'der', type: 'pkcs8' }).toString('base64') }
+    const env = cliEnvironment(privateKey)
     const unsigned = spawnSync(process.execPath, [script, 'verify', '--manifest', manifest, '--site', 'xm'], { encoding: 'utf8', env })
     assert.notEqual(unsigned.status, 0)
     assert.match(unsigned.stderr, /::error::latest-linux\.yml 的 xingmang-ai-manager_0\.2\.22_amd64\.deb 没有发布者签名/)

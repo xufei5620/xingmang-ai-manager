@@ -240,13 +240,22 @@ describe('usage stats reporter', () => {
   it('waits before the first send and retries sooner after a failure', async () => {
     const initialDelayMs = 1000
     const realTimeout = globalThis.setTimeout
+    const realClearTimeout = globalThis.clearTimeout
+    const realTimers = new WeakSet<NodeJS.Timeout>()
     vi.useFakeTimers()
     const clockTimeout = globalThis.setTimeout
+    const clockClearTimeout = globalThis.clearTimeout
     // Windows may briefly lock a file. A short rename retry must still run
     // while the test waits for real I/O with the reporter clock stopped.
     vi.stubGlobal('setTimeout', (callback: (...args: unknown[]) => void, ms = 0, ...args: unknown[]) => {
-      const schedule = ms < initialDelayMs ? realTimeout : clockTimeout
-      return schedule(callback, ms, ...args)
+      if (ms >= initialDelayMs) return clockTimeout(callback, ms, ...args)
+      const timer = realTimeout(callback, ms, ...args)
+      realTimers.add(timer)
+      return timer
+    })
+    vi.stubGlobal('clearTimeout', (timer: NodeJS.Timeout) => {
+      const cancel = realTimers.has(timer) ? realClearTimeout : clockClearTimeout
+      cancel(timer)
     })
     const fetch = fakeFetch((_url, calls) => (calls <= 2 ? new TypeError('fetch failed') : new Response('', { status: 404 })))
     let finishFailures: () => void
@@ -258,9 +267,8 @@ describe('usage stats reporter', () => {
       intervalMs: 60_000,
       onSendFailure: () => { if (fetch.calls.length === 2) finishFailures() },
     })
-    // A timer can already have fired while its attempt is still being written.
-    // Finish that real write and the in-memory fetch before checking either
-    // side of a clock boundary, without advancing the clock any further.
+    // idle() waits for queued disk writes, not the fetch. Let ready callbacks
+    // run without stepping past the clock boundary under test.
     async function advance(ms: number) {
       await vi.advanceTimersByTimeAsync(ms)
       await reporter.idle()
@@ -270,9 +278,9 @@ describe('usage stats reporter', () => {
     await advance(999)
     expect(fetch.calls).toHaveLength(0)
     await advance(1)
-    expect(fetch.calls).toHaveLength(2)
-    // The second request starts before runOnce settles and schedules the retry.
     await bothFailed
+    expect(fetch.calls).toHaveLength(2)
+    // runOnce schedules the retry after the second failure callback returns.
     await vi.advanceTimersByTimeAsync(0)
     await advance(4999)
     expect(fetch.calls).toHaveLength(2)

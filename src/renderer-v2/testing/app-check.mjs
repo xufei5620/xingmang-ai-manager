@@ -5283,12 +5283,13 @@ test('a film opens from the column into its workbench on the right, and is renam
 })
 
 // —— 融合第 2 步：对话里出好的一段视频「添加到视频」，接到左边那一列里的视频上 ——
-async function makeChatVideo(page, prompt) {
+async function makeChatVideo(page, prompt, expectedBilling) {
   const made = (await fixtureCalls(page, 'generateAiVideo')).length
   await page.getByTestId('chat-composer-input').fill(prompt)
   await page.getByTestId('chat-send').click()
   const confirm = page.getByTestId('chat-confirm')
   await confirm.waitFor()
+  if (expectedBilling) await confirm.getByText(expectedBilling).waitFor()
   const said = await confirm.locator('p').first().textContent()
   await confirm.getByRole('button', { name: '开始生成', exact: true }).click()
   await page.waitForFunction((count) => window.v2Test.calls.filter((entry) => entry.method === 'generateAiVideo').length > count, made)
@@ -5317,7 +5318,8 @@ test('a video made in a conversation is priced from the account price list, join
     await page.waitForFunction(() => window.v2Test.calls.some((entry) => entry.method === 'getAccountPriceList'))
 
     // 确认框里的价钱是这个账号价目里的，余额是首页那一个数。
-    assert.equal(await makeChatVideo(page, '橘猫推开家门'), '用「grok-imagine-video-1.5」生成 1 段、5 秒，单独计费，预计约 $0.25（估算）。当前余额 $12.40。')
+    const billing = '预计扣费来源：API。当前余额 $12.40。'
+    assert.equal(await makeChatVideo(page, '橘猫推开家门', billing), '用「grok-imagine-video-1.5」生成 1 段、5 秒，单独计费，预计约 $0.25（估算）。' + billing)
     const firstClip = (await fixtureCalls(page, 'generateAiVideo'))[0][0].requestId.replace(/[^A-Za-z0-9_-]/g, '').padEnd(43, 'c').slice(0, 43)
 
     // 菜单里就是左边那一列的视频：名字、几个镜头。
@@ -8767,6 +8769,34 @@ test('the required-update gate explains a full disk and lets the user retry', as
     await page.waitForFunction(() => window.v2Test.calls.filter((entry) => entry.method === 'downloadUpdate').length >= 2)
     const calls = await page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'downloadUpdate'))
     assert.deepEqual(calls.at(-1).args, [{ ignoreDiskSpace: true }])
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('the required-update gate lets users in after a stale check and returns only for a suitable update', async () => {
+  const page = await open()
+  try {
+    await page.getByTestId('page-home').waitFor()
+    const emit = (phase, availableVersion, checkingMinimumVersion = false) => page.evaluate((offer) => window.v2Test.emit('onUpdateState', {
+      ...offer, currentVersion: '1.0.0', requiredVersion: '1.0.3',
+      releaseName: null, releaseNotesText: null, checkedAt: null, progress: null, error: null, development: false,
+    }), { phase, availableVersion, checkingMinimumVersion })
+    const actions = () => page.evaluate(() => window.v2Test.calls.map((call) => call.method)
+      .filter((name) => ['checkForUpdates', 'downloadUpdate', 'installUpdate'].includes(name)))
+    await emit('downloaded', '1.0.2', true)
+    const gate = page.getByTestId('required-update-gate')
+    await expect(gate.getByTestId('required-update-start')).toBeDisabled()
+    await expect(gate.getByTestId('required-update-start')).toHaveText('正在检查新版本…')
+    await expect(gate.getByTestId('required-update-versions')).not.toContainText('1.0.2')
+    await emit('downloaded', '1.0.2')
+    await expect(gate).toHaveCount(0)
+    await emit('available', '1.0.3')
+    await expect(gate.getByTestId('required-update-versions')).toContainText('1.0.3')
+    assert.deepEqual(await actions(), [])
+    await gate.getByTestId('required-update-start').click()
+    await expect.poll(actions).toEqual(['downloadUpdate'])
+    await emit('downloaded', '1.0.3')
+    await expect.poll(actions).toEqual(['downloadUpdate', 'installUpdate'])
     await clean(page)
   } finally { await page.close() }
 })

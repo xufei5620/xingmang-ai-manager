@@ -5,7 +5,7 @@ import { Button, Dialog, Pill } from '../../ui'
 import { ClockTime, ResultNotice, useOperation } from '../../business-common'
 import { CopyActionButton } from './CopyActionButton'
 import { normalizedUsageTier, usageBillingMode, usageMoney, usageNumber, usagePerMillion, usagePriceFields, usageRatioText, usageSecondsText, usageTierCondition, usageUnitPrice } from './usage-detail-view'
-import { usageFailedFree, usageStatus } from './usage'
+import { usageBillingSource, usageFailedFree, usageStatus } from './usage'
 
 function DetailRows({ rows }: { rows: Array<[string, ReactNode]> }) {
   return <dl className="v2-usage-detail-kv">{rows.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>
@@ -52,8 +52,10 @@ export function UsageDetails({ record, balance, onClose }: { record: AccountUsag
   if ((details.imageOutputTokens ?? 0) > 0) info.push(['其中图片输出 Token', usageNumber(details.imageOutputTokens)])
   if ((details.imageCount ?? 0) > 0) info.push(['图片数量', usageNumber(details.imageCount)])
   if (details.imageSize) info.push(['图片计费尺寸', details.imageSize])
-  const billing: Array<[string, ReactNode]> = [['计费模式', usageBillingMode(record)]]
-  if (details.billingType) billing.push(['扣费来源', details.billingType === 'subscription' ? '订阅额度' : '账号余额'])
+  const billing: Array<[string, ReactNode]> = [
+    ['计费模式', usageBillingMode(record)],
+    ['扣费来源', usageBillingSource(record)],
+  ]
   if (details.matchedTier) billing.push(['命中阶梯', details.matchedTier])
   // 输入、输出的单价写进下面那两行，这里只列别的单价（缓存、图片、音频）。
   if (prices) for (const [field, label] of usagePriceFields) {

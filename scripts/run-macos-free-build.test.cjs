@@ -1,8 +1,12 @@
 const assert = require('node:assert/strict')
+const { createHash } = require('node:crypto')
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 const test = require('node:test')
+const YAML = require('yaml')
+const { builderArtifactNames, releaseArtifactNames } = require('./macos-artifact-names.cjs')
+const { renameMacosChipArtifacts } = require('./rename-macos-chip-artifacts.cjs')
 const {
   parseFreeMacBuildArguments,
   resolveMacosSecurityCommand,
@@ -372,7 +376,9 @@ function validOptions(t, overrides = {}) {
     },
     // 这些用例喂的是假的 commandRunner，目录里没有真产物可改名、可转格式；改名和转格式
     // 本身由「renames … then compresses … before verification」和 compress-macos-dmg.test.cjs 覆盖。
+    prepareDualCandidate: () => {},
     renameArtifacts: async () => {},
+    assertRenamedCandidate: () => {},
     compressDmgs: async () => {},
     ...overrides,
   }
@@ -444,7 +450,7 @@ test('CI ephemeral signing data reaches only the non-publishing builder process'
     skipChecks: true,
     ephemeralSigning: {
       identitySha1: sha1Fingerprint,
-      keychainPath: '/private/tmp/xingmang-ci-signing.keychain-db',
+      keychainPath: path.resolve('/private/tmp/xingmang-ci-signing.keychain-db'),
     },
     verifySigning: (value) => {
       calls.push(['signing', value])
@@ -510,7 +516,7 @@ test('fails before work for unsupported platform, conflicts, invalid identity da
 
   const outside = temporaryProject(t)
   const escaped = path.join(rootOptions.projectRoot, 'escaped')
-  fs.symlinkSync(outside, escaped)
+  fs.symlinkSync(outside, escaped, process.platform === 'win32' ? 'junction' : 'dir')
   assert.throws(() => resolveFreeMacBuildOptions({
     ...rootOptions,
     outputDirectory: path.join(escaped, 'release-free-1.2.3'),
@@ -1002,7 +1008,9 @@ test('a failed build removes the output directory it created so the next run is 
       XINGMANG_MAC_SIGNING_SHA256: fingerprint,
     },
     verifySigning: () => ({ identityName: 'XingMang Free Update Identity', fingerprint }),
+    prepareDualCandidate: () => {},
     renameArtifacts: async () => {},
+    assertRenamedCandidate: () => {},
     compressDmgs: async () => {},
   }
 
@@ -1035,10 +1043,12 @@ test('renames the artifacts to their chip names, then compresses the DMGs, befor
       verifySigning: () => ({ identityName: 'XingMang Free Update Identity', fingerprint }),
       commandRunner: async () => { order.push('build') },
       mergeArtifacts: async () => { order.push('merge') },
+      prepareDualCandidate: () => { order.push('prepare') },
       renameArtifacts: async (value) => {
         order.push('rename')
         renames.push(value)
       },
+      assertRenamedCandidate: () => { order.push('check') },
       compressDmgs: async (value) => {
         order.push('compress')
         compressions.push(value)
@@ -1064,7 +1074,9 @@ test('renames the artifacts to their chip names, then compresses the DMGs, befor
     // 发出去的那一份 DMG。
     assert.deepEqual(
       order,
-      withAcceleration ? ['build', 'build', 'merge', 'rename', 'compress', 'verify'] : ['build', 'rename', 'compress', 'verify'],
+      withAcceleration
+        ? ['build', 'build', 'merge', 'rename', 'check', 'compress', 'verify']
+        : ['build', 'prepare', 'rename', 'check', 'compress', 'verify'],
     )
     assert.deepEqual(renames, [{
       outputDirectory: path.join(options.projectRoot, 'release-free-1.2.3'),
@@ -1074,6 +1086,71 @@ test('renames the artifacts to their chip names, then compresses the DMGs, befor
     assert.equal(compressions[0].outputDirectory, path.join(options.projectRoot, 'release-free-1.2.3'))
     assert.equal(compressions[0].version, '1.2.3')
     assert.equal(compressions[0].env.CSC_NAME, 'XingMang Free Update Identity')
+  }
+})
+
+function writeClassicBuilderOutput({ argv, env }, overrides = {}) {
+  const version = '0.2.28'
+  const directory = env.XINGMANG_OUTPUT_DIR
+  if (!fs.existsSync(directory)) fs.mkdirSync(directory)
+  const files = ['arm64', 'x64'].filter((arch) => argv.includes(`--${arch}`)).map((arch) => {
+    const names = builderArtifactNames(version, arch)
+    for (const name of Object.values(names)) fs.writeFileSync(path.join(directory, name), arch)
+    return { url: names.zip, sha512: createHash('sha512').update(arch).digest('base64') }
+  })
+  const document = { version, files, path: files[0].url, sha512: files[0].sha512, ...overrides }
+  fs.writeFileSync(path.join(directory, 'latest-mac.yml'), YAML.stringify(document))
+}
+
+test('checks the unsigned classic candidate before compression for both build modes and both package sites', async (t) => {
+  for (const site of ['xm', 'api']) {
+    for (const separate of [false, true]) {
+      const options = validOptions(t, {
+        packageVersion: '0.2.28',
+        skipChecks: true,
+        verifySigning: () => {},
+        commandRunner: writeClassicBuilderOutput,
+        accelerationBundles: separate ? {
+          arm64: stageAccelerationBundle(t, 'arm64'),
+          x64: stageAccelerationBundle(t, 'x64'),
+        } : undefined,
+        prepareDualCandidate: undefined,
+        renameArtifacts: undefined,
+        assertRenamedCandidate: undefined,
+        verifyArtifacts: () => ({}),
+      })
+      options.env.XINGMANG_PACKAGE_SITE = site
+      const result = await runFreeMacBuild(options)
+      const candidate = YAML.parse(fs.readFileSync(path.join(result.outputDirectory, 'latest-mac.yml'), 'utf8'))
+      assert.equal(candidate.minimumSystemVersion, '22.0.0')
+      assert.deepEqual(candidate.files.map((file) => file.url), ['arm64', 'x64'].map((arch) => releaseArtifactNames('0.2.28', arch).zip))
+      assert.ok(candidate.files.every((file) => !file.xingmangSignature && !file.xingmangSiteSignature))
+    }
+  }
+})
+
+test('never patches a conflicting classic floor or repairs one dropped by the renamer', async (t) => {
+  for (const lostInRename of [false, true]) {
+    let renamed = false
+    const options = validOptions(t, {
+      packageVersion: '0.2.28',
+      skipChecks: true,
+      verifySigning: () => {},
+      commandRunner: (spec) => writeClassicBuilderOutput(spec, lostInRename ? {} : { minimumSystemVersion: '22.5.0' }),
+      prepareDualCandidate: undefined,
+      renameArtifacts: (input) => {
+        renamed = true
+        const { metadataPath } = renameMacosChipArtifacts(input)
+        const document = YAML.parse(fs.readFileSync(metadataPath, 'utf8'))
+        delete document.minimumSystemVersion
+        fs.writeFileSync(metadataPath, YAML.stringify(document))
+      },
+      assertRenamedCandidate: undefined,
+      compressDmgs: () => assert.fail('invalid candidate reached compression'),
+      verifyArtifacts: () => assert.fail('invalid candidate reached verification'),
+    })
+    await assert.rejects(() => runFreeMacBuild(options), /minimumSystemVersion/)
+    assert.equal(renamed, lostInRename)
   }
 })
 
