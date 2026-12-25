@@ -11,6 +11,8 @@ import type {
 } from 'electron'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { installPlatformSystemApi } from './install-system-api'
+import * as appearanceBridge from './appearance-change-bridge'
+import { PlatformSettingsStore } from './settings-store'
 import { platformChannels } from './contract'
 import { notificationSettingsTarget } from './system-service'
 import { hostNotifier } from './host-notification-bridge'
@@ -108,10 +110,44 @@ function installFixture(
     ...(notificationRuntime ? { notificationRuntime } : {}),
     ...(openExternal ? { openExternal } : {}),
   })
-  return { root, app, handlers, session, frame, contents, window, windowTitle, onError, dispose }
+  return { root, app, nativeTheme, handlers, session, frame, contents, window, windowTitle, onError, dispose }
 }
 
 describe('additional sandbox preload registration', () => {
+  it('reads preferences once for the first appearance without probing login items, then uses fresh state', async () => {
+    const { root, app, nativeTheme, window, contents, onError, dispose } = installFixture()
+    const file = path.join(root, 'platform-settings.json')
+    const read = vi.spyOn(PlatformSettingsStore.prototype, 'read')
+    const notify = vi.spyOn(appearanceBridge, 'notifyAppearanceChanged')
+    try {
+      app.isPackaged = process.platform === 'win32' || process.platform === 'darwin'
+      app.getLoginItemSettings.mockReturnValue({ openAtLogin: false })
+      nativeTheme.shouldUseDarkColors = true
+      nativeTheme.shouldUseHighContrastColors = true
+      fs.writeFileSync(file, JSON.stringify({ version: 1, themePreference: 'system', highContrast: false }))
+      app.emit('browser-window-created', {}, window as unknown as BrowserWindow)
+      await Promise.resolve()
+      expect(onError).not.toHaveBeenCalled()
+      expect(notify).toHaveBeenCalledWith({ theme: 'dark', highContrast: true })
+      expect(read).toHaveBeenCalledTimes(1)
+      expect(app.getLoginItemSettings).not.toHaveBeenCalled()
+
+      fs.writeFileSync(file, JSON.stringify({ version: 1, themePreference: 'light', highContrast: false }))
+      nativeTheme.shouldUseHighContrastColors = false
+      nativeTheme.emit('updated')
+      expect(notify).toHaveBeenLastCalledWith({ theme: 'light', highContrast: false })
+      expect(contents.send).toHaveBeenCalledWith(platformChannels.stateChanged, expect.objectContaining({
+        preferences: expect.objectContaining({ themePreference: 'light' }),
+        appearance: { theme: 'light', highContrast: false, systemHighContrast: false },
+      }))
+      if (app.isPackaged) expect(app.getLoginItemSettings).toHaveBeenCalled()
+    } finally {
+      notify.mockRestore()
+      read.mockRestore()
+      dispose()
+    }
+  })
+
   it('registers before navigation, exposes handlers only to the captured owner, and disposes cleanly', async () => {
     const { root, app, handlers, session, frame, contents, window, onError, dispose } = installFixture()
     expect(session.registerPreloadScript).not.toHaveBeenCalled()

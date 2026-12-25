@@ -3,6 +3,12 @@ const fs = require('node:fs')
 const path = require('node:path')
 const test = require('node:test')
 const YAML = require('yaml')
+const {
+  POSTTEST_SCRIPTS_LIST,
+  TEST_SCRIPTS_LIST,
+  listAllScriptTestSuites,
+  readScriptTestList,
+} = require('./run-script-tests.cjs')
 
 const root = path.resolve(__dirname, '..')
 const packageJson = require(path.join(root, 'package.json'))
@@ -527,21 +533,27 @@ test('splitting the Windows job did not drop a suite it used to run', () => {
   // they say — the build and release script suites in one, the browser suites
   // in the other.
   const named = (script, pattern) => scripts[script].split(/\s+/).filter((token) => pattern.test(token))
-  assert.deepEqual(named('test:scripts', /\.mjs$/), [])
-  assert.ok(named('test:scripts', /\.test\.cjs$/).length > 0, 'test:scripts must still name its suites')
-  assert.ok(named('test:scripts', /\.test\.cjs$/).every((token) => token.startsWith('scripts/')))
+  assert.equal(scripts['test:scripts'], `node scripts/run-script-tests.cjs --concurrency 1 ${TEST_SCRIPTS_LIST}`)
+  assert.equal(scripts['posttest:scripts'], `node scripts/run-script-tests.cjs ${POSTTEST_SCRIPTS_LIST}`)
+  const manifestSuites = readScriptTestList(TEST_SCRIPTS_LIST, { repoRoot: root })
+  const postManifestSuites = readScriptTestList(POSTTEST_SCRIPTS_LIST, { repoRoot: root })
+  assert.deepEqual(manifestSuites.filter((token) => /\.mjs$/.test(token)), [])
+  assert.ok(manifestSuites.length > 0, 'test-scripts.list must still name its suites')
+  assert.ok(manifestSuites.every((token) => token.startsWith('scripts/') && token.endsWith('.test.cjs')))
+  assert.ok(postManifestSuites.length > 0, 'posttest-scripts.list must still name its suites')
+  assert.ok(postManifestSuites.every((token) => token.startsWith('scripts/') && token.endsWith('.test.cjs')))
   assert.deepEqual(named('test:browser', /\.cjs$/), [])
   assert.ok(named('test:browser', /\.mjs$/).length > 0, 'test:browser must still name its suites')
   assert.ok(named('test:browser', /\.mjs$/).every((token) => token.startsWith('e2e/')))
 })
 
-// test:scripts is a hand-kept list, and a suite missing from it is not reported
-// anywhere: three of them (the installer directory guard and both macOS
-// artifact-name suites) sat in scripts/ for weeks with neither npm test nor CI
-// running them. Every suite has to be named by some npm script; the macOS-only
-// ones count through test:mac:free-signing.
+// test:scripts 与 posttest:scripts 由每行清单文件（test-scripts.list / posttest-scripts.list）
+// 托管，不再把上百个文件名挤在 package.json 的一行里；所有 scripts/*.test.* 必须出现在清单或某条 npm 脚本里。
 test('every script suite is run by some npm script', () => {
-  const named = new Set(Object.values(packageJson.scripts).flatMap((command) => command.split(/\s+/)))
+  const named = new Set([
+    ...Object.values(packageJson.scripts).flatMap((command) => command.split(/\s+/)),
+    ...listAllScriptTestSuites(root).all,
+  ])
   const suites = fs.readdirSync(path.join(root, 'scripts'))
     .filter((name) => /\.test\.[cm]?js$/.test(name))
     .map((name) => `scripts/${name}`)
@@ -1365,7 +1377,7 @@ test('the change-scope job also gates the unreleased changelog fragments', () =>
   assert.ok(commands.includes('npm run changelog:check'))
   assert.match(packageJson.scripts['changelog:check'], /scripts\/changelog-collect\.cjs --check/)
   assert.match(packageJson.scripts['changelog:collect'], /scripts\/changelog-collect\.cjs/)
-  assert.ok(packageJson.scripts['test:scripts'].includes('scripts/changelog-collect.test.cjs'))
+  assert.ok(readScriptTestList(TEST_SCRIPTS_LIST, { repoRoot: root }).includes('scripts/changelog-collect.test.cjs'))
 
   // The guard diffs both unreleased sections against the pull request base, so
   // the base commit has to be reachable...
@@ -1560,7 +1572,7 @@ test('a red run on main opens an alert issue from the only job that can write is
   assert.doesNotMatch(JSON.stringify(alert), /secrets\./)
   const { ALERT_JOB } = require('./quality-main-alert.cjs')
   assert.equal(ALERT_JOB, 'main-alert')
-  assert.ok(`${packageJson.scripts['test:scripts']} ${packageJson.scripts['posttest:scripts']}`.includes('scripts/quality-main-alert.test.cjs'))
+  assert.ok(listAllScriptTestSuites(root).all.includes('scripts/quality-main-alert.test.cjs'))
 })
 
 test('change classification does not skip code, workflow, or unknown revisions', () => {
@@ -1924,7 +1936,7 @@ test('every change, documentation included, is scanned for leaked keys before it
   // pattern wants the expression syntax: the script's own name ends in
   // "secrets.cjs".)
   assert.equal(/\$\{\{[^}]*secrets\./.test(JSON.stringify(job)), false)
-  assert.ok(packageJson.scripts['test:scripts'].includes('scripts/scan-new-commits-for-secrets.test.cjs'))
+  assert.ok(readScriptTestList(TEST_SCRIPTS_LIST, { repoRoot: root }).includes('scripts/scan-new-commits-for-secrets.test.cjs'))
 })
 
 test('packaged Markdown and validation data always require code checks', () => {

@@ -252,9 +252,62 @@ test('GitHub refusing the workflow token falls back to one anonymous lookup of t
   }
   const failed = events.find((event) => event.event === 'stage-failed')
   assert.equal(failed.stage, 'source-commit')
+  assert.equal(failed.commitLookup, 'retry-anonymous')
+  assert.equal(failed.diagnostic.commitLookup, 'retry-anonymous')
   assert.deepEqual(failed.diagnostic.failure, { code: 'http-status', method: 'GET', phase: 'response-headers', status: 403, transferredBytes: 0 })
   assert.ok(events.some((event) => event.event === 'stage-complete' && event.stage === 'source-commit-anonymous'))
+  assert.deepEqual(events.filter((event) => event.commitLookup).map((event) => event.commitLookup), ['retry-anonymous', 'anonymous-succeeded'])
   assert.doesNotMatch(JSON.stringify(events), /Bearer|ghs_|allow list/)
+})
+
+test('a first lookup success and recovery from a 401 have distinct outcomes even without a new catalog', async () => {
+  const fixture = createFixture()
+  await fixture.run()
+  for (const [status, outcomes] of [[200, ['initial-succeeded']], [401, ['retry-anonymous', 'anonymous-succeeded']]]) {
+    const events = []
+    githubCommitApi(fixture, (withToken) => withToken && status === 401 ? [401, 'SECRET-BODY'] : [200, COMMIT])
+    const result = await fixture.run({ progress: (event) => events.push(event) })
+    assert.equal(result.changed, false)
+    assert.deepEqual(events.filter((event) => event.commitLookup).map((event) => event.commitLookup), outcomes)
+    assert.doesNotMatch(JSON.stringify(events), /SECRET|Bearer|ghs_|authorization|https:/i)
+  }
+  assert.equal(fixture.pointers.length, 1)
+})
+
+test('commit failures report the decision and preserve the previous pointer without logging request or response data', async () => {
+  const previous = createFixture()
+  await previous.run()
+  for (const [token, first, second, decision] of [
+    [undefined, 403, null, 'blocked-no-token'],
+    ['', 403, null, 'blocked-no-token'],
+    ['SECRET-BAD-TOKEN\r\n', 403, null, 'blocked-invalid-token'],
+    [TOKEN, 429, null, 'blocked-other-status'],
+    [TOKEN, 200, null, 'blocked-no-status'],
+    [TOKEN, 403, 403, 'retry-anonymous'],
+    [TOKEN, 401, 200, 'retry-anonymous'],
+  ]) {
+    const fixture = createFixture()
+    fixture.latest = clone(previous.latest)
+    const events = []
+    githubCommitApi(fixture, () => [fixture.commitRequests.length === 1 ? first : second, 'SECRET-BODY'])
+    await assert.rejects(fixture.run({ token, progress: (event) => events.push(event) }), (error) => {
+      const diagnostic = safeCodexPluginsSyncFailure(error)
+      assert.equal(diagnostic.stage, second ? 'source-commit-anonymous' : 'source-commit')
+      assert.equal(diagnostic.latestState, 'not-written-by-this-run')
+      assert.equal(diagnostic.commitLookup, second ? 'anonymous-failed' : decision)
+      assert.deepEqual(diagnostic, events.at(-1).diagnostic)
+      return true
+    })
+    const failures = events.filter((event) => event.event === 'stage-failed')
+    assert.deepEqual(failures.map((event) => event.commitLookup), second ? [decision, 'anonymous-failed'] : [decision])
+    assert.equal(failures[0].diagnostic.failure.status, first === 200 ? undefined : first)
+    assert.doesNotMatch(JSON.stringify(events), /SECRET|Bearer|ghs_|authorization|https:/i)
+    assert.equal(fixture.commitRequests.length, second ? 2 : 1)
+    assert.equal(fixture.downloads.length, 0)
+    assert.equal(fixture.publications.length, 0)
+    assert.equal(fixture.pointers.length, 0)
+    assert.deepEqual(fixture.latest, previous.latest)
+  }
 })
 
 test('only a refused token is retried without it, and only once', async () => {

@@ -27,6 +27,20 @@ export interface NewApiAccountUsagePricing {
   pricingTiers?: NewApiAccountUsagePricingTier[]
 }
 
+// Only the backend's explicit source can establish a subscription charge.
+// Group names and pricing tiers alone are not evidence of one.
+export function parseUsageBillingSource(billingType: 'balance' | 'subscription' | null, ...titles: unknown[]) {
+  if (billingType === 'subscription') {
+    for (const title of titles) {
+      if (typeof title !== 'string') continue
+      // Do not leave half a surrogate pair at the IPC length limit.
+      const subscriptionPlanTitle = title.trim().slice(0, 128).replace(/[\uD800-\uDBFF]$/, '').trimEnd()
+      if (subscriptionPlanTitle) return { billingType, subscriptionPlanTitle }
+    }
+  }
+  return { billingType }
+}
+
 const priceFields = {
   p: 'input', c: 'output', cr: 'cacheRead', cc: 'cacheCreation',
   cc1h: 'cacheCreation1h', img: 'imageInput', img_o: 'imageOutput',

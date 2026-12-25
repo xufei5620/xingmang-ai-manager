@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { createAssetThumbnailService } from './asset-thumbnail-service'
+import { recoveryVideoId } from './recovery-video-id'
 import { assetThumbnailLargeMaxEdge, assetThumbnailMaxEdge, type AssetThumbnailSizeName } from './asset-thumbnail'
 
 const imageId = 'a'.repeat(43)
@@ -35,6 +36,21 @@ function fixture(overrides: {
 }
 
 describe('createAssetThumbnailService', () => {
+  it('reauthorizes each recovered video without reusing a cached or in-flight thumbnail', async () => {
+    const id = recoveryVideoId('12345678-9abc-4def-ab12-000000000000')
+    const { service, cached, sources, renderer, store } = fixture()
+    cached.set(cacheKey(7, id, 'tile'), { bytes: Buffer.from('stale'), mimeType: 'image/png' })
+    sources.resolveVideoPath.mockResolvedValueOnce('verified.mp4').mockRejectedValueOnce(new Error('找回的视频不可用'))
+    const [a, b] = await Promise.all([service.resolve(7, id, 'video'), service.resolve(7, id, 'video')])
+    expect(a).toEqual({ bytes: Buffer.from('cover-frame'), mimeType: 'image/png' })
+    expect(b).toBeNull()
+    await expect(service.resolve(7, id, 'image')).resolves.toBeNull()
+    expect(sources.resolveVideoPath).toHaveBeenCalledTimes(2)
+    expect(renderer.fromMediaFile).toHaveBeenCalledExactlyOnceWith('verified.mp4')
+    expect(store.read).not.toHaveBeenCalled()
+    expect(store.write).not.toHaveBeenCalled()
+  })
+
   it('derives a still image once and serves the cached copy afterwards', async () => {
     const { service, renderer, store } = fixture()
     await expect(service.resolve(7, imageId, 'image')).resolves.toEqual({ bytes: Buffer.from('derived'), mimeType: 'image/jpeg' })

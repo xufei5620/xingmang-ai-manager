@@ -9,6 +9,7 @@ import { AiAssetStore } from '../ai-asset-store'
 import { AiVideoAssetStore } from '../ai-video-asset-store'
 import * as aiOutputLocation from '../ai-output-location'
 import * as documentsFallback from '../documents-fallback'
+import { recoveryHomeCases, withRecoveryHome } from '../recovery-home.test-support'
 import type { RuntimeLogStore } from '../runtime-log'
 import { createGlobalVideoAssetWriter, createRealmBusinesses, type RealmBusinessesOptions } from './ai-services'
 
@@ -32,6 +33,10 @@ vi.mock('../canvas-run-service', () => ({
   })),
 }))
 
+// Windows runners can return RUNNER~1 and macOS can return /var. Use an
+// unambiguous test root so a parent alias does not prevent the recovery
+// check from ruling out a previous workspace takeover.
+const tempRoot = fs.realpathSync.native(os.tmpdir())
 const directories: string[] = []
 afterEach(() => {
   vi.restoreAllMocks()
@@ -39,7 +44,7 @@ afterEach(() => {
 })
 
 function create(overrides: Partial<RealmBusinessesOptions> = {}) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-ai-services-'))
+  const root = fs.mkdtempSync(path.join(tempRoot, 'xingmang-ai-services-'))
   directories.push(root)
   const accounts = {
     client: {},
@@ -102,7 +107,7 @@ describe('realm businesses', () => {
   })
 
   it('publishes a streamed main-window clip only after a successful finish and keeps its source', async () => {
-    const outputRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-global-video-stream-'))
+    const outputRoot = fs.mkdtempSync(path.join(tempRoot, 'xingmang-global-video-stream-'))
     directories.push(outputRoot)
     const videos = new AiVideoAssetStore({ outputRoot })
     const setSource = vi.fn(async () => { throw new Error('磁盘满了') })
@@ -156,7 +161,7 @@ describe('realm businesses', () => {
     const png = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
     const { ensureBusiness } = create()
     const solov = ensureBusiness('solov')
-    const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-ai-services-workspace-'))
+    const workspace = fs.mkdtempSync(path.join(tempRoot, 'xingmang-ai-services-workspace-'))
     directories.push(workspace)
     const project = (await solov.canvasProjects.create(7, '项目', workspace)).project
     const made = await solov.canvasProjectAssets.storeBase64(7, png, { projectId: project.id })
@@ -192,7 +197,7 @@ describe('realm businesses', () => {
   })
 
   it.each([true, false])('leaves legacy output untouched before and after sign-in (packaged: %s)', async (packaged) => {
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-ai-services-home-'))
+    const home = fs.mkdtempSync(path.join(tempRoot, 'xingmang-ai-services-home-'))
     directories.push(home)
     const documents = path.join(home, 'Documents')
     fs.mkdirSync(documents)
@@ -246,6 +251,57 @@ describe('realm businesses', () => {
       mockedApp.isPackaged = false
     }
   })
+
+  it.each(['recovery-inbox', 'media-roots'])('never probes the output folder at startup, whether or not %s exists for the realm', (marker) => {
+    const outputProbes = vi.spyOn(AiAssetStore.prototype, 'assertWritable')
+    const managerDataDirectory = fs.mkdtempSync(path.join(tempRoot, 'xingmang-takeover-'))
+    directories.push(managerDataDirectory)
+    fs.mkdirSync(path.join(managerDataDirectory, marker, 'v1', 'xm-account'), { recursive: true })
+    const { ensureBusiness } = create({ managerDataDirectory })
+    ensureBusiness('solov')
+    ensureBusiness('solov-api')
+    expect(outputProbes).not.toHaveBeenCalled()
+  })
+
+  for (const kind of recoveryHomeCases) {
+    it(`protects taken-over works during startup through ${kind}`, async ({ skip }) => {
+      const outputProbes = vi.spyOn(AiAssetStore.prototype, 'assertWritable')
+      if (await withRecoveryHome(kind, ({ realUserData, userData }) => {
+        fs.mkdirSync(path.join(realUserData, 'recovery-inbox', 'v1', 'xm-account'), { recursive: true })
+        fs.mkdirSync(path.join(realUserData, 'media-roots', 'v1', 'api-account'), { recursive: true })
+        const { ensureBusiness } = create({ managerDataDirectory: userData })
+        ensureBusiness('solov')
+        ensureBusiness('solov-api')
+        expect(outputProbes).not.toHaveBeenCalled()
+      }) === 'unsupported') skip()
+    })
+
+    // 经典版没接管过时会在启动时试写并把主目录的作品搬回「文档」，1.0 一律不动，等客户自己选。
+    it(`leaves works where they are before takeover through ${kind}`, async ({ skip }) => {
+      if (await withRecoveryHome(kind, async ({ home, userData }) => {
+        const outputProbes = vi.spyOn(AiAssetStore.prototype, 'assertWritable')
+        const documents = path.join(home, 'Documents')
+        fs.mkdirSync(documents)
+        const work = path.join(home, aiOutputLocation.aiOutputFolderName, 'user-7', '2026-11-05', `xingmang-${'b'.repeat(43)}.png`)
+        fs.mkdirSync(path.dirname(work), { recursive: true })
+        fs.writeFileSync(work, 'png')
+        vi.spyOn(os, 'homedir').mockReturnValue(home)
+        vi.spyOn(aiOutputLocation, 'resolveLegacyAiOutputRoot').mockReturnValue(path.join(home, 'legacy-output'))
+        const mockedApp: { isPackaged: boolean } = app
+        mockedApp.isPackaged = true
+        try {
+          const { ensureBusiness } = create({ managerDataDirectory: userData, readDocumentsDirectory: () => documents })
+          expect(ensureBusiness('solov').aiOutputPlacement.root).toBe(path.join(documents, aiOutputLocation.aiOutputFolderName))
+          await new Promise<void>((resolve) => setImmediate(resolve))
+          expect(outputProbes).not.toHaveBeenCalled()
+          expect(fs.readdirSync(documents)).toEqual([])
+          expect(fs.readFileSync(work, 'utf8')).toBe('png')
+        } finally {
+          mockedApp.isPackaged = false
+        }
+      }) === 'unsupported') skip()
+    })
+  }
 
   // 退出前写完每个站点还攒着的画布进度；一个站点写不成，别的照写，退出也不卡住。
   it('flushes canvas run progress on every site it built, even when one of them fails', async () => {
