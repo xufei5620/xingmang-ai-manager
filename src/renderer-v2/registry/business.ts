@@ -2,6 +2,7 @@ import { Archive, Bell, Globe, Play, RefreshCw, Shield, Sun, Terminal, type Luci
 import type { UpdateFailedStep, UpdateSnapshot } from '../../../electron/ipc-contract'
 import type { PlatformNotificationKind } from '../../../electron/platform/contract'
 import { describeUpdateDiskShortfall } from '../../../electron/disk-space-copy'
+import { isUpdateBelowRequiredVersion } from '../../../electron/versions'
 import { connectionRouteSettings } from './connection-routes'
 /**
  * 教程里讲「Mac 上怎么自己装桌面端」的那一章。首页那几行点不动的「安装」要直接跳到
@@ -166,7 +167,20 @@ export function updateFailureLabel(step: UpdateFailedStep | null | undefined) {
  * 定义一次，版本更新卡与首页气泡读同一份。
  */
 type UpdateOfferState = Pick<UpdateSnapshot, 'phase' | 'currentVersion' | 'availableVersion' | 'rollback' | 'currentVersionWithdrawn' | 'diskShortfall' | 'installMethod'>
+  & Partial<Pick<UpdateSnapshot, 'requiredVersion' | 'checkingMinimumVersion' | 'installHandoffLocked'>>
+
+/** 当持有的安装包或候选版本低于最低版本要求，且正在复查目录时为 true。 */
+export function isCheckingRequiredUpdate(
+  update: (Pick<UpdateSnapshot, 'phase' | 'availableVersion' | 'rollback'> & Partial<Pick<UpdateSnapshot, 'requiredVersion' | 'checkingMinimumVersion'>>) | null | undefined,
+): boolean {
+  return Boolean(update && isUpdateBelowRequiredVersion(update) && (update.phase === 'checking' || update.checkingMinimumVersion))
+}
+
 export function updateCardTitle(update: UpdateOfferState): string {
+  if (update.phase === 'downloading') return updateLabels.downloading
+  if (isUpdateBelowRequiredVersion(update)) {
+    return isCheckingRequiredUpdate(update) ? '正在检查更新' : '需要更新版本'
+  }
   if (update.rollback && update.phase === 'available') return '建议回退至稳定版本'
   if (update.currentVersionWithdrawn && (update.phase === 'not-available' || update.phase === 'idle')) return '当前版本存在已知问题'
   return updateLabels[update.phase]
@@ -186,8 +200,11 @@ export function updateBubbleRepeatsUpdatesPage(update: UpdateOfferState & Pick<U
   return update.phase === 'available' && !update.rollback && !update.diskShortfall
 }
 export function updateBubbleTitle(update: UpdateOfferState): string {
-  if (update.phase === 'downloaded') return '更新已下载'
   if (update.phase === 'downloading') return '正在下载更新'
+  if (isUpdateBelowRequiredVersion(update)) {
+    return isCheckingRequiredUpdate(update) ? '正在检查更新' : '需要更新版本'
+  }
+  if (update.phase === 'downloaded') return '更新已下载'
   if (update.phase === 'available' && update.diskShortfall) return '新版本暂不下载'
   if (update.phase === 'available') return update.rollback ? `建议回退至 ${update.availableVersion}` : `新版本 ${update.availableVersion} 可安装`
   return '当前版本存在已知问题'
@@ -285,6 +302,7 @@ export function autoUpdateSettingDescription(installMethod?: UpdateOfferState['i
  * 要输管理员密码，这两种照旧写「更新已下载」，下一步由卡里那条提示和按钮说。
  */
 export function updateStatusLabel(update: UpdateOfferState & Pick<UpdateSnapshot, 'installNeedsAdminPassword'>): string {
+  if (isUpdateBelowRequiredVersion(update)) return updateCardTitle(update)
   const next = update.phase === 'available' && !update.rollback ? updateNewVersion(update) : null
   if (next) return `有新版本 v${next}`
   if (update.phase === 'downloaded' && update.installMethod !== 'system-installer' && !update.installNeedsAdminPassword) return '已下载，重启后生效'
@@ -307,7 +325,7 @@ export interface UpdateSidebarEntry {
   install: boolean;
 }
 export function updateSidebarEntry(update: (UpdateOfferState & Pick<UpdateSnapshot, 'error' | 'progress'>) | null | undefined): UpdateSidebarEntry | null {
-  if (!update || update.error || update.rollback) return null;
+  if (!update || update.error || update.rollback || isUpdateBelowRequiredVersion(update)) return null;
   const version = updateNewVersion(update);
   if (update.phase === 'downloaded') {
     const named = version ? `新版 v${version} ` : '新版';
@@ -329,10 +347,20 @@ export function updateSidebarEntry(update: (UpdateOfferState & Pick<UpdateSnapsh
   }
   return null;
 }
+/** 壳层底栏状态点：仅当存在可用/下载中/已就绪的合格更新且无报错时展示。 */
+export function shellUpdateIndicator(
+  update: (Pick<UpdateSnapshot, 'phase' | 'error' | 'availableVersion' | 'rollback'> & Partial<Pick<UpdateSnapshot, 'requiredVersion'>>) | null | undefined,
+): 'ready' | 'available' | undefined {
+  if (!update || update.error || isUpdateBelowRequiredVersion(update)) return undefined
+  if (update.phase === 'downloaded') return 'ready'
+  if (update.phase === 'available' || update.phase === 'downloading') return 'available'
+  return undefined
+}
 export const updateInstallNote = '安装前请保存工具中未完成的工作。如有工具正在安装，不会中断该安装，将先询问您或推迟到下次安装。';
 export function withdrawnVersionAdvice(update: UpdateOfferState): string {
   const next = update.availableVersion
   if (next && update.rollback) return `发布者已撤回 ${update.currentVersion}。建议回退至 ${next}：请先下载，再点击「${updateInstallActionLabel(update.installMethod)}」。`
+  if (next && isUpdateBelowRequiredVersion(update)) return `发布者已撤回 ${update.currentVersion}。修复版本就绪后，此处将提示您更新。`
   if (next) return `发布者已撤回 ${update.currentVersion}，修复后的 ${next} 已可安装，建议尽快更新。`
   return `发布者已撤回 ${update.currentVersion}。修复版本就绪后，此处将提示您更新。`
 }

@@ -48,12 +48,18 @@ export function ownershipProbeRoot(userData: string): string {
   const policy = activeRelocatedFolderPolicy()
   if (!policy) return userData
   const resolved = resolveRelocatedPath(userData, policy)
-  if (!windows) return resolved
-  // A real 8.3 alias has the same stable, link-free identity as its long name.
+  if (!windows) {
+    assertRecoveryPath(resolved)
+    return resolved
+  }
+  if (!fs.lstatSync(resolved, { bigint: true, throwIfNoEntry: false })) {
+    assertRecoveryPath(resolved)
+    return resolved
+  }
+  // A real 8.3 alias or case variation has the same stable, link-free identity as its long name.
   const native = fs.realpathSync.native(resolved)
-  if (native.toLowerCase() === resolved.toLowerCase()) return resolved
   if (!sameLocalPathIdentity(resolved, native)) changed()
-  return native
+  return native === resolved ? resolved : native
 }
 
 // Walk the *original* components before any helper that resolves a relocated

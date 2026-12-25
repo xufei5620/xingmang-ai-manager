@@ -10897,6 +10897,161 @@ test('the logout prompt says an install in progress keeps going, from either ent
   }
 })
 
+test('holding mouse on logout while an install toast rises above it still opens the dialog on release (#2664)', async () => {
+  const page = await open()
+  try {
+    const row = page.getByTestId('tool-row-grok')
+    await row.getByText('未安装').waitFor()
+    await page.evaluate(() => window.v2Test.holdNextInstall())
+    await page.getByTestId('tool-grok-primary').click()
+    await page.waitForFunction(() => window.v2Test.calls.some((entry) => entry.method === 'installCli'))
+
+    await page.getByTestId('sidebar-account-open').click()
+    const logout = page.getByTestId('account-overview-logout')
+    await logout.waitFor({ state: 'visible' })
+    await page.getByTestId('account-overview-week').waitFor({ state: 'visible' })
+    await page.waitForFunction(() => document.querySelectorAll('[data-testid="page-account"] .v2-business-placeholder').length === 0)
+    await logout.evaluate(async (element) => {
+      const animations = []
+      for (let node = element; node; node = node.parentElement) {
+        for (const animation of node.getAnimations()) {
+          const iterations = animation.effect?.getComputedTiming().iterations
+          if (iterations === undefined || Number.isFinite(iterations)) animations.push(animation.finished)
+        }
+      }
+      await Promise.all(animations)
+      let stableFrames = 0
+      let previous = ''
+      while (stableFrames < 4) {
+        await new Promise((resolve) => requestAnimationFrame(resolve))
+        const rect = element.getBoundingClientRect()
+        const style = getComputedStyle(element)
+        const snapshot = `${rect.x},${rect.y},${rect.width},${rect.height}|${style.opacity}|${style.transform}`
+        if (snapshot === previous) stableFrames += 1
+        else { previous = snapshot; stableFrames = 0 }
+      }
+    })
+
+    const box = await logout.boundingBox()
+    assert.ok(box, 'account-overview-logout boundingBox should exist')
+    const x = box.x + box.width / 2
+    const y = box.y + box.height - 4
+    await page.mouse.move(x, y)
+    await page.mouse.down()
+
+    const toastText = 'Grok CLI 已安装，并已关联您的账号'
+    const readGeometry = () => page.evaluate(({ text, px, py }) => {
+      const hit = document.elementFromPoint(px, py)
+      const toastEl = [...document.querySelectorAll('.xm-toasts .xm-toast')].find((node) => (node.textContent ?? '').includes(text))
+      const logoutEl = document.querySelector('[data-testid="account-overview-logout"]')
+      const toRect = (node) => {
+        if (!node) return null
+        const r = node.getBoundingClientRect()
+        return { x: r.x, y: r.y, width: r.width, height: r.height, left: r.left, top: r.top, right: r.right, bottom: r.bottom }
+      }
+      return {
+        point: { x: px, y: py },
+        logoutRect: toRect(logoutEl),
+        toastRect: toRect(toastEl),
+        toastPointerEvents: toastEl ? getComputedStyle(toastEl).pointerEvents : null,
+        elementFromPoint: hit ? {
+          tag: hit.tagName,
+          className: typeof hit.className === 'string' ? hit.className : '',
+          testId: hit.closest('[data-testid]')?.getAttribute('data-testid') ?? null,
+          insideToast: Boolean(hit.closest('.xm-toast')),
+          insideLogout: Boolean(hit.closest('[data-testid="account-overview-logout"]')),
+        } : null,
+      }
+    }, { text: toastText, px: x, py: y })
+
+    await page.evaluate(() => window.v2Test.releaseInstall())
+    const toast = page.locator('.xm-toasts .xm-toast').filter({ hasText: toastText })
+    await toast.waitFor({ state: 'visible' })
+    await toast.evaluate(async (element) => {
+      await Promise.all(element.getAnimations().map((animation) => animation.finished))
+      let stableFrames = 0
+      let previous = ''
+      while (stableFrames < 4) {
+        await new Promise((resolve) => requestAnimationFrame(resolve))
+        const rect = element.getBoundingClientRect()
+        const style = getComputedStyle(element)
+        const snapshot = `${rect.x},${rect.y},${rect.width},${rect.height}|${style.opacity}|${style.transform}`
+        if (snapshot === previous && style.opacity === '1') stableFrames += 1
+        else { previous = snapshot; stableFrames = 0 }
+      }
+    })
+    try {
+      await page.waitForFunction(({ text, px, py }) => {
+        const match = [...document.querySelectorAll('.xm-toasts .xm-toast')].find((el) => (el.textContent ?? '').includes(text))
+        if (!match) return false
+        const rect = match.getBoundingClientRect()
+        const style = getComputedStyle(match)
+        return style.opacity === '1'
+          && px >= rect.left && px <= rect.right
+          && py >= rect.top && py <= rect.bottom
+      }, { text: toastText, px: x, py: y }, { timeout: 5000 })
+    } catch (error) {
+      throw new Error(`${error.message}\n#2664 toast wait geometry: ${JSON.stringify(await readGeometry())}`, { cause: error })
+    }
+
+    const beforeMouseUp = await readGeometry()
+    assert.equal(beforeMouseUp.toastPointerEvents, 'none')
+    assert.equal(beforeMouseUp.elementFromPoint?.insideToast, false)
+    assert.equal(beforeMouseUp.elementFromPoint?.insideLogout, true)
+    await page.mouse.up()
+    await page.waitForFunction(() => !document.querySelector('.xm-toasts')?.hasAttribute('data-pointer-passthrough'))
+
+    const dialog = page.getByRole('dialog', { name: '退出登录？', exact: true })
+    try {
+      await dialog.waitFor({ timeout: 5000 })
+    } catch (error) {
+      throw new Error(`${error.message}\n#2664 before mouse.up(): ${JSON.stringify(beforeMouseUp)}`, { cause: error })
+    }
+    await dialog.getByRole('button', { name: '取消', exact: true }).click()
+    await dialog.waitFor({ state: 'hidden' })
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('pressing an action button inside a toast still triggers the action without pointer passthrough (#2664)', async () => {
+  const page = await open('inviteLink=XM-7K2Q')
+  try {
+    await page.evaluate(() => {
+      window.__copied = []
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: { writeText: (text) => { window.__copied.push(text); return Promise.resolve() } },
+      })
+    })
+    const toast = page.locator('.xm-toasts .xm-toast').filter({ hasText: '您已登录。邀请码 XM-7K2Q 仅在退出当前账号并注册新账号时可用。' })
+    await toast.waitFor({ state: 'visible' })
+    await toast.evaluate(async (element) => {
+      await Promise.all(element.getAnimations().map((animation) => animation.finished))
+      let stableFrames = 0
+      let previous = ''
+      while (stableFrames < 4) {
+        await new Promise((resolve) => requestAnimationFrame(resolve))
+        const rect = element.getBoundingClientRect()
+        const style = getComputedStyle(element)
+        const snapshot = `${rect.x},${rect.y},${rect.width},${rect.height}|${style.opacity}|${style.transform}`
+        if (snapshot === previous && style.opacity === '1') stableFrames += 1
+        else { previous = snapshot; stableFrames = 0 }
+      }
+    })
+    const copyButton = toast.getByRole('button', { name: '复制邀请码', exact: true })
+    const buttonBox = await copyButton.boundingBox()
+    assert.ok(buttonBox, 'copy button boundingBox should exist')
+    await page.mouse.move(buttonBox.x + buttonBox.width / 2, buttonBox.y + buttonBox.height / 2)
+    await page.mouse.down()
+    assert.equal(await page.evaluate(() => document.querySelector('.xm-toasts')?.getAttribute('data-pointer-passthrough') ?? null), null)
+    await page.mouse.up()
+    await waitForToast(page, '邀请码已复制')
+    assert.deepEqual(await page.evaluate(() => window.__copied), ['XM-7K2Q'])
+    await toast.waitFor({ state: 'detached' })
+    await clean(page)
+  } finally { await page.close() }
+})
+
 test('a history-site package login uses returned account ownership with customer account labels', async () => {
   const page = await open('guest=1&sub2api=1&apiPackage=1')
   try {

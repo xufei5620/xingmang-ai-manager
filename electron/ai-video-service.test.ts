@@ -110,6 +110,7 @@ function setup(
     )),
   }
   const assets = {
+    prepareProject: vi.fn(async (_userId: number, _projectId?: string) => undefined),
     assertWritable: vi.fn(async (_userId: number, _projectId?: string) => undefined),
     storeMp4: vi.fn(async (_userId: number, _bytes: Buffer, metadata: { taskId: string }) => ({
       assetId: 'a'.repeat(43), localUrl: `xingmang-asset://video/${'a'.repeat(43)}`,
@@ -1389,6 +1390,61 @@ describe('createAiVideoService', () => {
     expect(fetchImpl).not.toHaveBeenCalled()
   })
 
+  it.each(['resolve', 'reject'])('cancels video only for the submitting account before credentials %s', async (outcome) => {
+    const fetchImpl = vi.fn(async (url: URL | RequestInfo, init?: RequestInit) => {
+      if (init?.method === 'POST') return jsonResponse({ id: 'video_other', status: 'queued' })
+      if (String(url).endsWith('/content')) return mp4Response()
+      return jsonResponse({ id: 'video_other', status: 'completed' })
+    })
+    const { service, credentials, tasks, assets } = setup(fetchImpl, { finishDispatchedAfterStop: true })
+    let releaseCredential!: () => void
+    const gate = new Promise<void>((resolve) => { releaseCredential = resolve })
+    const resolveCredential = credentials.resolveCredential.getMockImplementation()!
+    credentials.resolveCredential.mockImplementationOnce(async (group) => {
+      await gate
+      if (outcome === 'reject') throw new Error('凭据准备失败')
+      return { ...await resolveCredential(group), userId: 8 }
+    })
+    const input = { group: 'grok', model: 'grok-imagine-video', prompt: '海浪', seconds: '5' }
+    const pending = service.generate(41, {
+      ...input, requestId: 'preparing', expectedUserId: 8, projectId: 'project-8', imageAssetId: 'a'.repeat(43),
+    })
+    const other = service.generate(41, { ...input, requestId: 'other', expectedUserId: 7 })
+    expect(credentials.resolveCredential).toHaveBeenCalledTimes(2)
+
+    expect(service.cancelUser(9)).toBe(0)
+    const canceled = service.cancelUser(8)
+    releaseCredential()
+    const outcomes = await Promise.allSettled([pending, other])
+    expect(canceled).toBe(1)
+    expect(outcomes).toMatchObject([
+      { status: 'rejected', reason: new Error('已取消视频请求') },
+      { status: 'fulfilled', value: { taskId: 'video_other' } },
+    ])
+    await service.whenIdle()
+    expect(assets.prepareProject).toHaveBeenCalledExactlyOnceWith(7, undefined)
+    expect(assets.assertWritable).toHaveBeenCalledExactlyOnceWith(7, undefined)
+    expect(assets.readImageDataUri).not.toHaveBeenCalled()
+    expect(tasks.reserve).toHaveBeenCalledTimes(1)
+    expect(tasks.markUnconfirmed).toHaveBeenCalledWith(7, 'other')
+    expect(fetchImpl.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1)
+  })
+
+  it('requires a known owner for account-scoped stops but still lets the sender stop an unbound video', async () => {
+    const fetchImpl = vi.fn(async () => jsonResponse({ id: 'must-not-run' }))
+    const { service } = setup(fetchImpl)
+    const pending = service.generate(41, {
+      requestId: 'unbound', group: 'grok', model: 'grok-imagine-video', prompt: '海浪', seconds: '5',
+    })
+    expect(service.cancelUser(7)).toBe(0)
+    const scoped = service.cancel(41, 'unbound', 7)
+    const bySender = service.cancel(41, 'unbound')
+    await expect(pending).rejects.toThrow('已取消视频请求')
+    expect(scoped).toEqual({ canceled: false, mayStillComplete: false })
+    expect(bySender).toEqual({ canceled: true, mayStillComplete: false })
+    expect(fetchImpl).not.toHaveBeenCalled()
+  })
+
   it('releases a reservation when cancellation wins before paid dispatch', async () => {
     const fetchImpl = vi.fn() as unknown as typeof fetch
     const { service, tasks } = setup(fetchImpl)
@@ -1763,6 +1819,53 @@ describe('createAiVideoService', () => {
       expect(fetchImpl).toHaveBeenCalledTimes(2)
       expect(assets.storeMp4).not.toHaveBeenCalled()
       expect(tasks.finish).not.toHaveBeenCalled()
+    })
+
+    it.each([false, true])('stops after credentials resolve when takeover changes the route (afterTakeover=%s)', async (afterTakeover) => {
+      const route = videoRoute()
+      const fetchImpl = vi.fn() as unknown as typeof fetch
+      const { service, credentials, assets, tasks } = setup(fetchImpl, {
+        ...route,
+        ...(afterTakeover ? { afterTakeover: true } : {}),
+      })
+      const resolveCredential = credentials.resolveCredential.getMockImplementation()!
+      credentials.resolveCredential.mockImplementationOnce(async (group) => {
+        route.change()
+        return resolveCredential(group)
+      })
+      await expect(service.generate(41, { ...input, expectedUserId: 7 })).rejects.toThrow('视频会话已变化')
+      expect(assets.prepareProject).not.toHaveBeenCalled()
+      expect(assets.assertWritable).not.toHaveBeenCalled()
+      expect(tasks.reserve).not.toHaveBeenCalled()
+      expect(tasks.clearUnconfirmed).not.toHaveBeenCalled()
+      expect(fetchImpl).not.toHaveBeenCalled()
+      if (afterTakeover) expect(await tasks.findUnconfirmed(7, input.requestId)).toBeTruthy()
+    })
+
+    it('clears the post-takeover preflight hold when stopped for the submitting account during credential lookup', async () => {
+      const route = videoRoute()
+      const fetchImpl = vi.fn() as unknown as typeof fetch
+      const { service, credentials, assets, tasks } = setup(fetchImpl, { ...route, afterTakeover: true })
+      let releaseCredential!: () => void
+      const gate = new Promise<void>((resolve) => { releaseCredential = resolve })
+      const resolveCredential = credentials.resolveCredential.getMockImplementation()!
+      credentials.resolveCredential.mockImplementationOnce(async (group) => {
+        await gate
+        return resolveCredential(group)
+      })
+      const pending = service.generate(41, { ...input, expectedUserId: 7 })
+      await vi.waitFor(() => expect(credentials.resolveCredential).toHaveBeenCalledOnce())
+      expect(await tasks.findUnconfirmed(7, input.requestId)).toBeTruthy()
+      expect(service.cancelUser(8)).toBe(0)
+      expect(service.cancelUser(7)).toBe(1)
+      releaseCredential()
+      await expect(pending).rejects.toThrow('已取消视频请求')
+      expect(tasks.clearUnconfirmed).toHaveBeenCalledExactlyOnceWith(7, input.requestId)
+      expect(await tasks.findUnconfirmed(7, input.requestId)).toBeNull()
+      expect(assets.prepareProject).not.toHaveBeenCalled()
+      expect(assets.assertWritable).not.toHaveBeenCalled()
+      expect(tasks.reserve).not.toHaveBeenCalled()
+      expect(fetchImpl).not.toHaveBeenCalled()
     })
   })
 

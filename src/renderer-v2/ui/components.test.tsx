@@ -1,7 +1,7 @@
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import { Search } from 'lucide-react';
-import { enqueueToast, ToastProvider } from './feedback';
+import { bindToastPointerPassthrough, enqueueToast, ToastProvider } from './feedback';
 import { AnimatedMoney, AnimatePresence, MotionRoot, m } from './index';
 import { Button, Card, Chips, ChoiceMenu, Input, Menu, Notice, Pill, Progress, Segment, ShinyText, Slider, Switch, Tabs, Toast, ToolRow, toastDurationMs } from './components';
 import { BrandIcon } from './brand';
@@ -190,5 +190,175 @@ describe('renderer-v2 component contract', () => {
     expect(shiny).toBe('<span class="xm-shiny-text is-active" data-testid="shiny-demo">AI 正在思考…</span>');
     const quiet = renderToStaticMarkup(<ShinyText active={false}>已就绪</ShinyText>);
     expect(quiet).toBe('<span class="xm-shiny-text">已就绪</span>');
+  });
+});
+
+function createFakeEventTarget() {
+  const listeners: Array<{ type: string; listener: EventListenerOrEventListenerObject; capture: boolean }> = [];
+  return {
+    listeners,
+    addEventListener(type: string, listener: EventListenerOrEventListenerObject, options?: boolean | AddEventListenerOptions) {
+      const capture = typeof options === 'boolean' ? options : Boolean(options?.capture);
+      listeners.push({ type, listener, capture });
+    },
+    removeEventListener(type: string, listener: EventListenerOrEventListenerObject, options?: boolean | EventListenerOptions) {
+      const capture = typeof options === 'boolean' ? options : Boolean(options?.capture);
+      const index = listeners.findIndex(item => item.type === type && item.listener === listener && item.capture === capture);
+      if (index >= 0) listeners.splice(index, 1);
+    },
+    dispatch(type: string, event: Record<string, unknown> = {}) {
+      for (const item of [...listeners]) {
+        if (item.type !== type) continue;
+        if (typeof item.listener === 'function') item.listener(event as unknown as Event);
+        else item.listener.handleEvent(event as unknown as Event);
+      }
+    },
+  };
+}
+
+function createFakePassthroughFixture() {
+  const winTarget = createFakeEventTarget();
+  const docTarget = createFakeEventTarget();
+  const insideNode = { nodeType: 1 } as unknown as Node;
+  const outsideNode = { nodeType: 1 } as unknown as Node;
+  const dataset: Record<string, string | undefined> = {};
+  const host = {
+    nodeType: 1,
+    dataset,
+    contains(node: Node | null) {
+      return node === (host as unknown as Node) || node === insideNode;
+    },
+  } as unknown as HTMLElement;
+  let nextTimerId = 1;
+  const timers = new Map<number, () => void>();
+  const win = {
+    addEventListener: winTarget.addEventListener,
+    removeEventListener: winTarget.removeEventListener,
+    setTimeout(callback: TimerHandler) {
+      const id = nextTimerId++;
+      if (typeof callback === 'function') timers.set(id, () => callback());
+      return id;
+    },
+    clearTimeout(id: number) {
+      timers.delete(id);
+    },
+  } as unknown as Window;
+  const doc = {
+    hidden: false,
+    addEventListener: docTarget.addEventListener,
+    removeEventListener: docTarget.removeEventListener,
+  } as unknown as Document & { hidden: boolean };
+  function flushTimers() {
+    for (const [id, fn] of [...timers.entries()]) {
+      timers.delete(id);
+      fn();
+    }
+  }
+  return { host, win, doc, winTarget, docTarget, insideNode, outsideNode, timers, flushTimers };
+}
+
+describe('bindToastPointerPassthrough', () => {
+  it('activates on outside pointerdown+mousedown, waits across mouse pointerup until mouseup, and cancels fallback timer', () => {
+    const fx = createFakePassthroughFixture();
+    const unbind = bindToastPointerPassthrough(fx.host, fx.win, fx.doc);
+    try {
+      fx.winTarget.dispatch('pointerdown', { target: fx.outsideNode, pointerId: 1, pointerType: 'mouse' });
+      fx.winTarget.dispatch('mousedown', { target: fx.outsideNode, buttons: 1 });
+      expect(fx.host.dataset.pointerPassthrough).toBe('true');
+
+      fx.winTarget.dispatch('pointerup', { pointerId: 1, pointerType: 'mouse' });
+      expect(fx.host.dataset.pointerPassthrough).toBe('true');
+      expect(fx.timers.size).toBe(1);
+
+      fx.winTarget.dispatch('mouseup', { buttons: 0 });
+      expect(fx.host.dataset.pointerPassthrough).toBeUndefined();
+      expect(fx.timers.size).toBe(0);
+
+      // Fallback timer recovers if mouseup never arrives after mouse pointerup.
+      fx.winTarget.dispatch('pointerdown', { target: fx.outsideNode, pointerId: 2, pointerType: 'mouse' });
+      fx.winTarget.dispatch('pointerup', { pointerId: 2, pointerType: 'mouse' });
+      expect(fx.host.dataset.pointerPassthrough).toBe('true');
+      fx.flushTimers();
+      expect(fx.host.dataset.pointerPassthrough).toBeUndefined();
+    } finally {
+      unbind();
+    }
+  });
+
+  it('does not activate when pressing inside host, and clears immediately on non-mouse pointerup', () => {
+    const fx = createFakePassthroughFixture();
+    const unbind = bindToastPointerPassthrough(fx.host, fx.win, fx.doc);
+    try {
+      fx.winTarget.dispatch('pointerdown', { target: fx.insideNode, pointerId: 1, pointerType: 'mouse' });
+      fx.winTarget.dispatch('mousedown', { target: fx.insideNode, buttons: 1 });
+      expect(fx.host.dataset.pointerPassthrough).toBeUndefined();
+
+      fx.winTarget.dispatch('pointerdown', { target: fx.outsideNode, pointerId: 7, pointerType: 'touch' });
+      expect(fx.host.dataset.pointerPassthrough).toBe('true');
+      fx.winTarget.dispatch('pointerup', { pointerId: 7, pointerType: 'touch' });
+      expect(fx.host.dataset.pointerPassthrough).toBeUndefined();
+    } finally {
+      unbind();
+    }
+  });
+
+  it('recovers on blur, visibilitychange(hidden), pointercancel, contextmenu, dragend, and mouse pointermove with buttons=0', () => {
+    const fx = createFakePassthroughFixture();
+    const unbind = bindToastPointerPassthrough(fx.host, fx.win, fx.doc);
+    const holdOutside = () => {
+      fx.winTarget.dispatch('pointerdown', { target: fx.outsideNode, pointerId: 1, pointerType: 'mouse' });
+      fx.winTarget.dispatch('mousedown', { target: fx.outsideNode, buttons: 1 });
+      expect(fx.host.dataset.pointerPassthrough).toBe('true');
+    };
+    try {
+      holdOutside();
+      fx.winTarget.dispatch('blur');
+      expect(fx.host.dataset.pointerPassthrough).toBeUndefined();
+
+      holdOutside();
+      fx.doc.hidden = false;
+      fx.docTarget.dispatch('visibilitychange');
+      expect(fx.host.dataset.pointerPassthrough).toBe('true');
+      fx.doc.hidden = true;
+      fx.docTarget.dispatch('visibilitychange');
+      expect(fx.host.dataset.pointerPassthrough).toBeUndefined();
+
+      holdOutside();
+      fx.winTarget.dispatch('pointercancel', { pointerId: 1 });
+      expect(fx.host.dataset.pointerPassthrough).toBeUndefined();
+
+      holdOutside();
+      fx.winTarget.dispatch('contextmenu');
+      expect(fx.host.dataset.pointerPassthrough).toBeUndefined();
+
+      holdOutside();
+      fx.winTarget.dispatch('dragend');
+      expect(fx.host.dataset.pointerPassthrough).toBeUndefined();
+
+      holdOutside();
+      fx.winTarget.dispatch('pointermove', { pointerType: 'mouse', buttons: 1 });
+      expect(fx.host.dataset.pointerPassthrough).toBe('true');
+      fx.winTarget.dispatch('pointermove', { pointerType: 'mouse', buttons: 0 });
+      expect(fx.host.dataset.pointerPassthrough).toBeUndefined();
+    } finally {
+      unbind();
+    }
+  });
+
+  it('clears state, pending timers, and every listener with matching capture flag on cleanup', () => {
+    const fx = createFakePassthroughFixture();
+    const unbind = bindToastPointerPassthrough(fx.host, fx.win, fx.doc);
+    fx.winTarget.dispatch('pointerdown', { target: fx.outsideNode, pointerId: 1, pointerType: 'mouse' });
+    fx.winTarget.dispatch('pointerup', { pointerId: 1, pointerType: 'mouse' });
+    expect(fx.host.dataset.pointerPassthrough).toBe('true');
+    expect(fx.timers.size).toBe(1);
+    expect(fx.winTarget.listeners.length).toBeGreaterThan(0);
+    expect(fx.docTarget.listeners.length).toBeGreaterThan(0);
+
+    unbind();
+    expect(fx.host.dataset.pointerPassthrough).toBeUndefined();
+    expect(fx.timers.size).toBe(0);
+    expect(fx.winTarget.listeners).toEqual([]);
+    expect(fx.docTarget.listeners).toEqual([]);
   });
 });

@@ -804,7 +804,9 @@ test('dark account form controls use readable adaptive surfaces in every interac
 
       const firstInput = controls.first()
       await firstInput.focus()
-      await page.waitForTimeout(180)
+      await firstInput.evaluate(async (element) => {
+        await Promise.all(element.getAnimations().map((animation) => animation.finished.catch(() => undefined)))
+      })
       const focusStyle = await firstInput.evaluate((element) => {
         const style = getComputedStyle(element)
         const swatch = document.createElement('span')

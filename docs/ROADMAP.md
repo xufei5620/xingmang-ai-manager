@@ -400,7 +400,7 @@ if meta.MaxTokens != 0 { preConsumedTokens += meta.MaxTokens }   // max_tokens �
 
 | 谁 | 定位 | 说明 |
 |---|---|---|
-| **开发者 A（你）+ Win/Mac Claude** | 全产品线 | 有 Windows + macOS 双环境，**平台强相关的验证任务优先派给这边**；Claude·win 自 2026-10-10 起只做真机验证、找问题、提 issue |
+| **开发者 A（你）+ Win/Mac Claude** | 全产品线 | 有 Windows + macOS 双环境，**平台强相关的验证任务优先派给这边**；Claude·win 自 2026-12-24 起主导 1.0，其他版本只做真机验证、找问题、提 issue |
 | **开发者 B + Codex** | 全产品线 | 更熟悉现有代码库，**安全边界相关改动优先由这边把关或 review** |
 | **云端 Claude** | 主开发：功能设计与实现、定版与合并、跨仓库方案、规范文档 | Windows 专属的设计由能测的人主导、云端审；分工与两条硬要求见 `COLLABORATION.md` §7 |
 

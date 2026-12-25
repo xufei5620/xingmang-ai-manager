@@ -356,6 +356,7 @@
    The text keeps the toast's own colour whatever the tone; only the mark in front says which kind it is. */
 .xm-toasts .xm-toast { display: flex; align-items: center; gap: 9px; max-width: min(var(--toast-width), calc(100vw - 32px)); pointer-events: auto; padding: 10px 14px; border-radius: 10px; corner-shape: squircle; background: var(--surface-toast-background); color: var(--toast-tx); border: 0; font-size: 13px; line-height: 1.5; box-shadow: var(--surface-toast-shadow); }
 .xm-toasts .xm-toast.is-exiting { pointer-events: none; }
+.xm-toasts[data-pointer-passthrough='true'] .xm-toast { pointer-events: none; }
 .xm-toast > svg { flex: none; color: var(--toast-info); }
 .xm-toast.xm-tone-ok > svg { color: var(--toast-ok); }
 .xm-toast:is(.xm-tone-warn, .xm-tone-bad) > svg { color: var(--toast-warn); }
