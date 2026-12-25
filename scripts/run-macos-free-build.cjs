@@ -13,7 +13,11 @@ const { verifyMacosFreeArtifacts } = require('./verify-macos-free-artifacts.cjs'
 const { createFreeMacSigningCertificate } = require('./create-macos-free-signing-certificate.cjs')
 const { verifyEphemeralMacSigningIdentity } = require('./macos-ephemeral-signing.cjs')
 const { validateManifest } = require('./stage-acceleration-bundle.cjs')
-const { mergeMacosFreeArchitectureOutputs } = require('./merge-macos-free-artifacts.cjs')
+const {
+  assertRenamedMacosCandidate,
+  mergeMacosFreeArchitectureOutputs,
+  prepareDualArchitectureCandidate,
+} = require('./merge-macos-free-artifacts.cjs')
 const { renameMacosChipArtifacts } = require('./rename-macos-chip-artifacts.cjs')
 const { compressMacosDmgArtifacts } = require('./compress-macos-dmg.cjs')
 const { createRehearsalSigningLedger } = require('./macos-published-signing-identity.cjs')
@@ -398,7 +402,9 @@ function resolveFreeMacBuildOptions(options = {}) {
     verifySigning: options.verifySigning || verifyFreeMacSigningIdentity,
     verifyArtifacts: options.verifyArtifacts || verifyMacosFreeArtifacts,
     mergeArtifacts: options.mergeArtifacts || mergeMacosFreeArchitectureOutputs,
+    prepareDualCandidate: options.prepareDualCandidate || prepareDualArchitectureCandidate,
     renameArtifacts: options.renameArtifacts || renameMacosChipArtifacts,
+    assertRenamedCandidate: options.assertRenamedCandidate || assertRenamedMacosCandidate,
     compressDmgs: options.compressDmgs || compressMacosDmgArtifacts,
   }
 }
@@ -470,6 +476,7 @@ async function runFreeMacBuild(options = {}) {
   }
   const outputClaim = claimReleaseOutputDirectory(build.outputDirectory)
   try {
+    const candidate = { outputDirectory: build.outputDirectory, version: build.packageVersion }
     if (build.accelerationTargets) {
       // 带线路时必须一个架构一次构建：Mac 加速资源目录是按架构准备的，
       // 一次 --arm64 --x64 的构建会在不匹配的那个架构上被 beforePack 拒掉。
@@ -487,8 +494,7 @@ async function runFreeMacBuild(options = {}) {
         })
       }
       await build.mergeArtifacts({
-        outputDirectory: build.outputDirectory,
-        version: build.packageVersion,
+        ...candidate,
         stages: build.accelerationTargets.map((target) => ({
           architecture: target.architecture,
           directory: target.stageDirectory,
@@ -502,15 +508,15 @@ async function runFreeMacBuild(options = {}) {
         '--arm64', '--x64',
         '--publish', 'never',
       ], build.builderEnvironment)
+      await build.prepareDualCandidate(candidate)
     }
 
     // electron-builder 只会打出带 -arm64 / -x64 的名字，客户看不懂该装哪个，所以
     // 发行名在这里统一换成带芯片名的那一套。必须在校验之前：产物校验、SHA256SUMS
     // 和更新清单核对认的都是发行名。
-    await build.renameArtifacts({
-      outputDirectory: build.outputDirectory,
-      version: build.packageVersion,
-    })
+    await build.renameArtifacts(candidate)
+    // 构建端只检查改名后的候选。两个签名都绑定最终文件名，由发布环境逐项签发、验签。
+    await build.assertRenamedCandidate(candidate)
 
     // 两个 DMG 换成 LZMA 压缩，客户第一次下载小三成左右（原因见 compress-macos-dmg.cjs）。
     // 必须在校验之前：校验要挂载、检查的是真正发出去的那一份。

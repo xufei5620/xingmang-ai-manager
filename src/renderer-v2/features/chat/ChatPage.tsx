@@ -2,7 +2,10 @@ import { Fragment, isValidElement, memo, useEffect, useMemo, useRef, useState, t
 import { ArrowLeft, ArrowUp, ArrowUpRight, Brush, Check, ChevronDown, Clapperboard, Copy, Download, FileText, Image as ImageIcon, ImagePlus, Images, Infinity as InfinityIcon, MessageSquare, MoreHorizontal, PanelLeftClose, PanelLeftOpen, Pencil, Pin, PinOff, Plus, RefreshCw, SlidersHorizontal, Square, Trash2, Video, X, Paperclip, Bookmark, type LucideIcon } from 'lucide-react'
 import ReactMarkdown, { type Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
-import type { AiChatAsset, AiChatTextFile, XingmangApi } from '../../../../electron/ipc-contract'
+import type { AccountBalance, AiChatAsset, AiChatTextFile, XingmangApi } from '../../../../electron/ipc-contract'
+import type { AccountSiteId } from '../../account-context'
+import { useBillingEstimate, type BillingEstimateBridge } from '../app/use-billing-estimate'
+import { videoStudioQuoteText } from '../video-studio/prices'
 import { AI_CHAT_TEXT_FILE_LIMITS } from '../../../../electron/ai-chat-protocol'
 import { missingAiAssetMessages } from '../../../../electron/ai-asset-missing'
 import { formatDownloadBytes } from '../../registry/business'
@@ -131,12 +134,14 @@ export interface ChatLibraryContext {
 export interface ChatPageVideo {
   /** ready 能用；unsupported 这个账号没有出视频这一项；suspended 远程暂时停用。后两种那一档灰着，悬停说原因。 */
   access: 'ready' | 'unsupported' | 'suspended'
-  /** 确认框里那句「预计约 $x（估算）」；没有按次的价是 null，不编一个数。 */
-  quote: (model: string, group: string) => string | null
+  site: AccountSiteId
+  billing: BillingEstimateBridge
+  /** 比较额度前不要把不足一美分的单价舍入。 */
+  perCallUsd: (model: string, group: string) => number | null
+  isPriceFresh: () => boolean
   /** 打开确认框时再读一次价目（放久了的换新）。 */
   refreshPrices: () => void
-  /** 确认框里「当前余额」后面的数（带 $）；读不到是 null，不写那一句。 */
-  balance: string | null
+  balance: AccountBalance | null
   /** 「添加到视频」菜单里列的视频，新的在前。 */
   films: readonly ChatVideoFilm[]
   /** 把这一段接到这条视频的最后（null 是新建一条）。成了交回那条视频；没成交回一句能上屏的原因。 */
@@ -570,8 +575,10 @@ function ChatView({ api, scope, active, onOpenAccount, openParameters, onParamet
   // 要出视频的那一问（新发的，或者重新生成一条视频回复）：照哪份设置出、多少钱、还剩多少钱。
   const requestedSettings = retryMessage ? retrySettings ?? conversation.settings : undefined
   const videoAsk = confirmation?.kind === 'video' ? conversation.settings : requestedSettings?.mode === 'video' ? requestedSettings : undefined
-  const videoQuote = videoAsk ? videoFeature?.quote(videoAsk.model, videoAsk.group) : null
-  const videoAskLine = videoAsk ? `用「${videoAsk.model}」生成 1 段、${chatVideoSecondsFor(videoAsk)} 秒，单独计费，${videoQuote || '暂时无法估算费用'}。${videoFeature?.balance ? `当前余额 ${videoFeature.balance}。` : ''}` : ''
+  const estimateBilling = useBillingEstimate(videoFeature?.billing, videoFeature?.site, scope, !!videoAsk && videoReady, videoFeature?.balance ?? null)
+  const costUsd = videoAsk ? videoFeature?.perCallUsd(videoAsk.model, videoAsk.group) ?? null : null
+  const videoQuote = videoStudioQuoteText(costUsd, 1, true)
+  const videoAskLine = videoAsk ? `用「${videoAsk.model}」生成 1 段、${chatVideoSecondsFor(videoAsk)} 秒，单独计费，${videoQuote || '暂时无法估算费用'}。${estimateBilling(videoFeature?.isPriceFresh() ? costUsd : null, videoAsk.group)}` : ''
   // 上一次提交结果不明的那一段：再生成可能多扣一次，要先勾「我已了解影响」（同视频工作台）。
   const videoUnconfirmed = Boolean(retryMessage?.video?.unconfirmed)
   // 上一单没等到结果就失败了的那一条：重新生成先拿请求号接回（useChatController 的 resume），查到了不再扣费。

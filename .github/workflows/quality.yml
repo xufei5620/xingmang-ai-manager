@@ -147,6 +147,14 @@ jobs:
           # was killed at 15 with every test it reached passing. Dealt from
           # the table re-measured on those twelve runs, each fifth plans at
           # 8.4 minutes and the same runs come to 6.5 to 10.6.
+          #
+          # Dealt to a sixth on 2026-12-24: the suite had grown to 1,406 files
+          # (~44 median runner-minutes, up to 51 on slower runs), shards
+          # regularly ran 11 to 12.5 minutes (#2642's vitest-5 ran 12.45m),
+          # and #2637's vitest-4 was killed at 15 with 124 files completed and
+          # every test it reached passing. Dealt from the table re-measured on
+          # twelve green main / main-PR runs from 2026-12-24, each sixth plans
+          # at 7.3 minutes and the same twelve runs replay to 5.3 to 9.5.
           - shard: vitest-1
             command: npm run test:vitest:1
             timeout: 15
@@ -167,6 +175,10 @@ jobs:
             command: npm run test:vitest:5
             timeout: 15
             electron: true
+          - shard: vitest-6
+            command: npm run test:vitest:6
+            timeout: 15
+            electron: true
           # The node --test half of `npm test`: the build and release script
           # suites, then the two browser suites that ride along with them. Under
           # a minute together, so they share one runner rather than a shard each.
@@ -179,7 +191,7 @@ jobs:
           # test:v2's vitest half and test:canvas need no runner of their own:
           # vitest keeps every file whose path contains one of its arguments,
           # so the `src` in test:vitest already takes in src/renderer-v2 and
-          # canvas-v2/src, and the five shards above run all of them. A
+          # canvas-v2/src, and the six shards above run all of them. A
           # renderer-v2 shard here ran its 152 files a second time until #1066.
           #
           # The fixture browser-checks, cut in three. app-check.mjs is two
@@ -192,7 +204,9 @@ jobs:
           # script), and the other files are divided between them by measured
           # time. Two halves ran 7 to 10 minutes on 2026-10-06 and each gained
           # about half a minute a day on the slowest runners, so they were
-          # cut into thirds before either came near 18.
+          # cut into thirds before either came near 18, and then into fourths on
+          # 2026-12-24 after shard 2 timed out at 18 minutes on #2648 while shard
+          # 3 reached 15 to 17.1 minutes.
           #
           # That used to be ruled out because app-check was thought to need
           # the other files to warm the shared node_modules/.vite cache, after
@@ -204,7 +218,7 @@ jobs:
           # in the repository and finds each dependency before the first page
           # loads; and run 35420361508 was a lost navigation (test 59, with 58
           # green before it and the next green in 1.9s), which openFixturePage
-          # now retries. When a third nears 18 minutes, deal to a fourth runner
+          # now retries. When a fourth nears 18 minutes, deal to a fifth runner
           # rather than raising the number.
           #
           # The two e2e suites load vite.config.ts with a cacheDir of their
@@ -225,6 +239,9 @@ jobs:
             timeout: 18
           - shard: renderer-v2-browser-3
             command: npm run test:v2:browser:fixture:3
+            timeout: 18
+          - shard: renderer-v2-browser-4
+            command: npm run test:v2:browser:fixture:4
             timeout: 18
           - shard: renderer-v2-e2e-1
             command: npm run test:v2:browser:e2e:1

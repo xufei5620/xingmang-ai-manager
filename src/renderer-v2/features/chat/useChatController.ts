@@ -538,7 +538,7 @@ export function useChatController(api: ChatApi, scope: string, initial: LoadedCh
       const capability = inspectModel(plan.settings.model)
       const imageInput = { requestId: plan.requestId, group: plan.settings.group, model: plan.settings.model, prompt: plan.prompt, size: plan.settings.size, quality: capability.kind === 'image' && capability.qualities.length ? plan.settings.quality : undefined, imageResolution: plan.settings.imageResolution, ...(plan.images.length ? { sourceAssetIds: plan.images.map((image) => image.assetId) } : {}) }
       if (plan.settings.mode === 'video') {
-        const videoInput = (requestId: string) => buildChatVideoRequest(plan.settings, plan.prompt, plan.images[0]?.assetId, requestId)
+        const videoInput = (requestId: string) => buildChatVideoRequest(plan.settings, plan.prompt, plan.images[0]?.assetId, requestId, videoRetry)
         commit((workspace) => saveConversation(workspace, plan.conversation))
         setError(''); setNotice('')
         if (videoRetry.kind !== 'resume') { void submitVideo(videoInput(plan.requestId)); return }

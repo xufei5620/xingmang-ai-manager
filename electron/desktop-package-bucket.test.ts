@@ -607,6 +607,26 @@ describe('desktop package bucket index requests', () => {
     }
   })
 
+  it('offers the original ETag only for a stale Windows entry with a matching source size', async () => {
+    const checkedAt = '2026-10-17T09:59:59.000Z'
+    const source = { url: 'https://persistent.oaistatic.com/codex-app-prod/ChatGPT-x64.msix', bytes: 180 * mib, etag: '"source"' }
+    const index = (extra: Record<string, unknown>) => codexIndex({}, {
+      'windows-x64': codexWindowsEntry('x64', { checkedAt, source, ...extra }),
+    })
+    const onStaleCodexSource = vi.fn()
+    const read = (extra: Record<string, unknown>, allowStale = false) => readDesktopBucketPackage(
+      'codex-windows-x64', indexFetch(index(extra)), undefined, { allowStale, onStaleCodexSource },
+    )
+    for (const invalid of [undefined, {}, { ...source, etag: undefined }, { ...source, bytes: 179 * mib }]) {
+      await expect(read({ source: invalid })).rejects.toBeInstanceOf(DesktopBucketIndexStaleError)
+    }
+    await expect(read({ checkedAt: '2026-10-18T08:00:00.000Z' })).resolves.toMatchObject({ version: windowsVersion })
+    await expect(read({}, true)).resolves.toMatchObject({ version: windowsVersion })
+    expect(onStaleCodexSource).not.toHaveBeenCalled()
+    await expect(read({})).rejects.toBeInstanceOf(DesktopBucketIndexStaleError)
+    expect(onStaleCodexSource).toHaveBeenCalledExactlyOnceWith({ ...source, version: windowsVersion, architecture: 'x64' })
+  })
+
   it('hands over a Codex entry past its day when the caller asks for it anyway', async () => {
     // Windows comes back for it after the Store and the official package, before the third-party mirror.
     for (const id of ['codex-windows-x64', 'codex-macos-arm64'] as const) {
