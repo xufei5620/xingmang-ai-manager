@@ -380,8 +380,11 @@ export interface NativeChatRespondQuestionInput {
   readonly nativeSessionId: string
   readonly questionId: string
   readonly turnId?: string
+  /** 按题号存放选中选项标签；若 answers 与 freeTextAnswers 中均未包含某个题号，即表示该题未回答，底层工具接入须如实告知工具未回答，不得代填推荐项或默认值。 */
   readonly answers?: Readonly<Record<string, readonly string[]>>
+  /** 按题号存放自行输入的文字；若 answers 与 freeTextAnswers 中均未包含某个题号即表示该题未回答（单选题不可同时提交选项与自由输入，多选题允许同时提交）。 */
   readonly freeTextAnswers?: Readonly<Record<string, string>>
+  /** 整组未回答（客户侧仅在组内无必答题时允许传入，守卫超限自动退回时亦会携带；一题未答且未传时由守卫自动补为 true）。 */
   readonly unanswered?: boolean
   readonly reason?: string
   readonly signal?: AbortSignal
@@ -806,9 +809,10 @@ export const NATIVE_CHAT_GUARD_MESSAGES = {
   disallowedApprovalDecision: '当前工具未提供该确认选项，请重新选择允许或拒绝。',
   approvalExpired: NATIVE_CHAT_CUSTOMER_MESSAGES.INTERACTIVE_REQUEST_EXPIRED,
   questionExpired: NATIVE_CHAT_CUSTOMER_MESSAGES.INTERACTIVE_REQUEST_EXPIRED,
-  questionAnswerRequired: '请先完成必答题后再提交，或直接跳过。',
+  questionAnswerRequired: '请先回答必答题。',
   questionInvalidChoice: '所选答案不在可选项范围内，请重新选择。',
   questionSingleSelectOnly: '该问题仅支持单选，请只选择一项。',
+  questionSingleSelectExclusive: '单选题只能选择一项或自行输入文字，不能同时提交。',
   questionFreeTextUnsupported: '该问题不支持自行输入，请从可选项中选择。',
   questionFreeTextTooLong: '输入内容超出长度上限，请精简后再试。',
 } as const

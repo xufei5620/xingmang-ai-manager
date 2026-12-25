@@ -1,12 +1,13 @@
 import os from 'node:os'
 import {
   buildWhitelistedAdapterEvent,
+  buildWhitelistedQuestionEvent,
   clearStreamBuffers,
   createStreamBuffers,
   flushStreamBuffers,
   formatDiagnosticFailure,
   redactChatContentText,
-  validateAndSanitizeQuestionItems,
+  type ContentRedactionContext,
   type NativeChatStreamBuffers,
 } from './events'
 import {
@@ -113,6 +114,8 @@ interface ActiveSessionState {
     readonly cleanupPromise: Promise<void>
   }
   readonly streamBuffers: NativeChatStreamBuffers
+  /** 仅存内存、对话关闭即清的私密反问输入，用于在后续事件与日志中持续脱敏。 */
+  readonly sessionSensitiveValues: Set<string>
 }
 
 interface InFlightOpenEntry {
@@ -137,6 +140,7 @@ interface PendingQuestionRecord {
   readonly turnId?: string
   readonly requestId?: string
   readonly questions: readonly ChatQuestionItem[]
+  readonly rawOptionLabels: readonly (readonly string[])[]
 }
 
 type ExecutedRequestEntry =
@@ -271,28 +275,50 @@ export function createNativeChatGuard(
     cachedOptions.clear()
   }
 
-  function getCurrentSensitiveValues(): readonly string[] {
-    const combined = [...(options.getSensitiveValues?.() ?? []), ...(options.sensitiveValues ?? [])]
+  function getSensitiveValuesForSession(session?: ActiveSessionState): readonly string[] {
+    const combined = [
+      ...(options.getSensitiveValues?.() ?? []),
+      ...(options.sensitiveValues ?? []),
+      ...(session ? session.sessionSensitiveValues : []),
+    ]
     return [...new Set(combined.filter((entry) => typeof entry === 'string' && entry.length >= 3))]
       .sort((a, b) => b.length - a.length)
   }
 
-  function logUpstreamFailure(event: string, error: unknown, detail?: Record<string, unknown>): void {
-    options.log?.('error', event, formatDiagnosticFailure(error, { userHome, codexHome, getSensitiveValues: getCurrentSensitiveValues }), detail)
+  function resolveSessionForRedaction(
+    detail?: Record<string, unknown>,
+    explicitSession?: ActiveSessionState,
+  ): ActiveSessionState | undefined {
+    if (explicitSession) return explicitSession
+    const sid = detail && typeof detail.nativeSessionId === 'string' ? detail.nativeSessionId : ''
+    return sid ? activeSessions.get(sid) : undefined
   }
 
-  const redactionCtx = {
-    userHome,
-    codexHome,
-    getSensitiveValues: getCurrentSensitiveValues,
-    logFailure: logUpstreamFailure,
+  function logUpstreamFailure(
+    event: string,
+    error: unknown,
+    detail?: Record<string, unknown>,
+    session?: ActiveSessionState,
+  ): void {
+    const targetSession = resolveSessionForRedaction(detail, session)
+    options.log?.(
+      'error',
+      event,
+      formatDiagnosticFailure(error, {
+        userHome,
+        codexHome,
+        getSensitiveValues: () => getSensitiveValuesForSession(targetSession),
+      }),
+      detail,
+    )
   }
 
   function makeGuardError(
     code: NativeChatErrorCode,
     customerMessage: string,
+    session?: ActiveSessionState,
   ): { readonly ok: false; readonly error: NativeChatNormalizedError } {
-    const redact = (text: string) => redactChatContentText(text, getCurrentSensitiveValues())
+    const redact = (text: string) => redactChatContentText(text, getSensitiveValuesForSession(session))
     return {
       ok: false,
       error: mapErrorToNativeChatError(
@@ -306,14 +332,20 @@ export function createNativeChatGuard(
     logEvent: string,
     reason: string,
     detail?: Record<string, unknown>,
+    session?: ActiveSessionState,
   ): { readonly ok: false; readonly error: NativeChatNormalizedError } {
+    const targetSession = resolveSessionForRedaction(detail, session)
     options.log?.(
       'warn',
       logEvent,
-      formatDiagnosticFailure(reason, { userHome, codexHome, getSensitiveValues: getCurrentSensitiveValues }),
+      formatDiagnosticFailure(reason, {
+        userHome,
+        codexHome,
+        getSensitiveValues: () => getSensitiveValuesForSession(targetSession),
+      }),
       detail,
     )
-    return makeGuardError('INVALID_INPUT', NATIVE_CHAT_GUARD_MESSAGES.operationFailedRetry)
+    return makeGuardError('INVALID_INPUT', NATIVE_CHAT_GUARD_MESSAGES.operationFailedRetry, targetSession)
   }
 
   function toErrorResult(
@@ -321,10 +353,13 @@ export function createNativeChatGuard(
     fallbackCode?: NativeChatErrorCode,
     logEvent = 'native-chat.error',
     extraSecrets: readonly string[] = [],
+    session?: ActiveSessionState,
   ): { readonly ok: false; readonly error: NativeChatNormalizedError } {
-    const secrets = extraSecrets.length > 0
-      ? [...new Set([...getCurrentSensitiveValues(), ...extraSecrets])].sort((a, b) => b.length - a.length)
-      : getCurrentSensitiveValues()
+    const sessionSecrets = getSensitiveValuesForSession(session)
+    const filteredExtra = extraSecrets.filter((entry) => typeof entry === 'string' && entry.length >= 3)
+    const secrets = filteredExtra.length > 0
+      ? [...new Set([...sessionSecrets, ...filteredExtra])].sort((a, b) => b.length - a.length)
+      : sessionSecrets
     options.log?.(
       'error',
       logEvent,
@@ -391,6 +426,7 @@ export function createNativeChatGuard(
         pendingQuestions.delete(key)
       }
     }
+    session.sessionSensitiveValues.clear()
   }
 
   function emitToListeners(event: NativeChatGuardEvent): void {
@@ -427,22 +463,28 @@ export function createNativeChatGuard(
       || (rawEvent.type === 'turn-failed' && !rawEvent.turnId && !rawEvent.requestId && isTurnActive)
     if (!allowByLifecycle) return
 
-    if (rawEvent.type === 'turn-completed') {
-      flushStreamBuffers(session.streamBuffers, rawEvent.nativeSessionId, rawEvent.turnId, rawEvent.requestId, getCurrentSensitiveValues(), emitToListeners)
+    const sessionRedactionCtx: ContentRedactionContext = {
+      userHome,
+      codexHome,
+      getSensitiveValues: () => getSensitiveValuesForSession(session),
+      logFailure: (ev, err, det) => logUpstreamFailure(ev, err, det, session),
     }
-    const sanitized = buildWhitelistedAdapterEvent(rawEvent, session.streamBuffers, redactionCtx)
-    if (!sanitized) {
-      if (rawEvent.type === 'question-requested') {
+
+    if (rawEvent.type === 'turn-completed') {
+      flushStreamBuffers(session.streamBuffers, rawEvent.nativeSessionId, rawEvent.turnId, rawEvent.requestId, getSensitiveValuesForSession(session), emitToListeners)
+    }
+
+    let sanitized: NativeChatGuardEvent | null = null
+    let rawOptionLabelsForQuestion: readonly (readonly string[])[] = []
+    if (rawEvent.type === 'question-requested') {
+      const builtQuestion = buildWhitelistedQuestionEvent(rawEvent, sessionRedactionCtx)
+      if (!builtQuestion.ok) {
         const rawQuestionId = typeof rawEvent.questionId === 'string' ? rawEvent.questionId.trim() : ''
         if (rawQuestionId) {
-          const validation = validateAndSanitizeQuestionItems(rawEvent.questions, (text) =>
-            redactChatContentText(text, getCurrentSensitiveValues()),
-          )
-          const reason = validation.ok ? 'invalid-question-event' : validation.reason
           const qKey = scopeKey(session.sessionEpoch, rawQuestionId)
           if (!resolvedQuestionKeys.has(qKey) && !inFlightQuestionKeys.has(qKey) && !pendingQuestions.has(qKey)) {
             resolvedQuestionKeys.add(qKey)
-            options.log?.('warn', 'native-chat.question-requested.rejected', reason, {
+            options.log?.('warn', 'native-chat.question-requested.rejected', builtQuestion.reason, {
               nativeSessionId: rawEvent.nativeSessionId,
               questionId: rawQuestionId,
             })
@@ -459,12 +501,17 @@ export function createNativeChatGuard(
                 logUpstreamFailure('native-chat.question-requested.auto-unanswered-failed', err, {
                   nativeSessionId: rawEvent.nativeSessionId,
                   questionId: rawQuestionId,
-                })
+                }, session)
               })
           }
         }
+        return
       }
-      return
+      sanitized = builtQuestion.event
+      rawOptionLabelsForQuestion = builtQuestion.rawOptionLabels
+    } else {
+      sanitized = buildWhitelistedAdapterEvent(rawEvent, session.streamBuffers, sessionRedactionCtx)
+      if (!sanitized) return
     }
 
     // 先完成内部状态收口再通知监听器，确保同步监听器内看到最新会话状态。
@@ -480,6 +527,7 @@ export function createNativeChatGuard(
         const mismatchError = makeGuardError(
           'PERMISSION_MODE_UNSUPPORTED',
           NATIVE_CHAT_GUARD_MESSAGES.mismatchedUpstreamPermission,
+          session,
         )
         logUpstreamFailure(
           'native-chat.turn-started.permission-mismatch',
@@ -489,6 +537,7 @@ export function createNativeChatGuard(
             ...(sanitized.turnId ? { turnId: sanitized.turnId } : {}),
             ...(mismatchRequestId ? { requestId: mismatchRequestId } : {}),
           },
+          session,
         )
         if (sanitized.turnId) terminatedTurnKeys.add(scopeKey(session.sessionEpoch, sanitized.turnId))
         if (mismatchRequestId) terminatedRequestKeys.add(scopeKey(session.sessionEpoch, mismatchRequestId))
@@ -548,6 +597,7 @@ export function createNativeChatGuard(
         ...(sanitized.turnId ? { turnId: sanitized.turnId } : {}),
         ...(reqId ? { requestId: reqId } : {}),
         questions: sanitized.questions,
+        rawOptionLabels: rawOptionLabelsForQuestion,
       })
     } else if (sanitized.type === 'turn-completed' || sanitized.type === 'turn-failed') {
       if (sanitized.type === 'turn-failed') clearStreamBuffers(session.streamBuffers)
@@ -749,16 +799,16 @@ export function createNativeChatGuard(
 
     if (mustForceTerminate) {
       if (outcome.kind === 'rejected') {
-        logUpstreamFailure('native-chat.stop-turn.failed', outcome.error, { nativeSessionId: session.nativeSessionId })
+        logUpstreamFailure('native-chat.stop-turn.failed', outcome.error, { nativeSessionId: session.nativeSessionId }, session)
       } else if (outcome.kind === 'timeout') {
         logUpstreamFailure('native-chat.stop-turn.timeout', new Error('stopTurn timed out'), {
           nativeSessionId: session.nativeSessionId,
           timeoutMs,
-        })
+        }, session)
       } else {
         logUpstreamFailure('native-chat.stop-turn.rejected', new Error('stopTurn returned unstopped'), {
           nativeSessionId: session.nativeSessionId,
-        })
+        }, session)
       }
       const targetSessionId = session.nativeSessionId
       activeSessions.delete(targetSessionId)
@@ -1068,6 +1118,7 @@ export function createNativeChatGuard(
           stopSequence: 0,
           turn: { kind: 'idle' },
           streamBuffers: createStreamBuffers(),
+          sessionSensitiveValues: new Set(),
         }
         activeSessions.set(cleanupSessionId, sessionState)
         return { ok: true, data: toSessionHandle(sessionState, Boolean(handle.resumed)) }
@@ -1282,8 +1333,8 @@ export function createNativeChatGuard(
           logUpstreamFailure('native-chat.send-message.rejected', new Error('adapter.sendMessage returned accepted: false'), {
             nativeSessionId,
             requestId,
-          })
-          const rejectedResult = makeGuardError('PROVIDER_RESPONSE_FAILED', NATIVE_CHAT_CUSTOMER_MESSAGES.PROVIDER_RESPONSE_FAILED)
+          }, session)
+          const rejectedResult = makeGuardError('PROVIDER_RESPONSE_FAILED', NATIVE_CHAT_CUSTOMER_MESSAGES.PROVIDER_RESPONSE_FAILED, session)
           recordExecutedRequest(requestId, { status: 'settled', revision: entryRevision, nativeSessionId, result: rejectedResult })
           return rejectedResult
         }
@@ -1333,7 +1384,7 @@ export function createNativeChatGuard(
           return mismatch.error
         }
 
-        const failed = toErrorResult(error, undefined, 'native-chat.send-message.failed')
+        const failed = toErrorResult(error, undefined, 'native-chat.send-message.failed', [], session)
         const wasSwitched = entryRevision !== sessionRevision
         const sessionRetired = closed || wasSwitched || activeSessions.get(nativeSessionId) !== session
         const wasStoppedBeforeCatch = session.stopSequence !== entryStopSeq
@@ -1507,7 +1558,7 @@ export function createNativeChatGuard(
       resolvedApprovalKeys.add(key)
       return { ok: true, data: result }
     } catch (error) {
-      return toErrorResult(error, undefined, 'native-chat.respond-approval.failed')
+      return toErrorResult(error, undefined, 'native-chat.respond-approval.failed', [], session)
     } finally {
       inFlightApprovalKeys.delete(key)
     }
@@ -1517,6 +1568,15 @@ export function createNativeChatGuard(
     if (!value || typeof value !== 'object' || Array.isArray(value)) return false
     const proto = Object.getPrototypeOf(value)
     return proto === Object.prototype || proto === null
+  }
+
+  function setOwnProperty<T>(target: Record<string, T>, prop: string, value: T): void {
+    Object.defineProperty(target, prop, {
+      value,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    })
   }
 
   async function respondQuestion(input: NativeChatRespondQuestionInput): Promise<NativeChatResult<NativeChatRespondQuestionResult>> {
@@ -1548,12 +1608,12 @@ export function createNativeChatGuard(
 
     const key = scopeKey(session.sessionEpoch, questionId)
     if (resolvedQuestionKeys.has(key) || inFlightQuestionKeys.has(key)) {
-      return makeGuardError('INTERACTIVE_REQUEST_EXPIRED', NATIVE_CHAT_GUARD_MESSAGES.questionExpired)
+      return makeGuardError('INTERACTIVE_REQUEST_EXPIRED', NATIVE_CHAT_GUARD_MESSAGES.questionExpired, session)
     }
     const recorded = pendingQuestions.get(key)
-    if (!recorded) return makeGuardError('INTERACTIVE_REQUEST_EXPIRED', NATIVE_CHAT_GUARD_MESSAGES.questionExpired)
+    if (!recorded) return makeGuardError('INTERACTIVE_REQUEST_EXPIRED', NATIVE_CHAT_GUARD_MESSAGES.questionExpired, session)
     if (recorded.revision !== sessionRevision || recorded.sessionEpoch !== session.sessionEpoch) {
-      return makeGuardError('ACCOUNT_SWITCHED', NATIVE_CHAT_GUARD_MESSAGES.staleRequestAcrossAccount)
+      return makeGuardError('ACCOUNT_SWITCHED', NATIVE_CHAT_GUARD_MESSAGES.staleRequestAcrossAccount, session)
     }
     if (
       session.turn.kind === 'idle'
@@ -1563,84 +1623,112 @@ export function createNativeChatGuard(
       || (recorded.turnId && terminatedTurnKeys.has(scopeKey(session.sessionEpoch, recorded.turnId)))
       || (recorded.requestId && terminatedRequestKeys.has(scopeKey(session.sessionEpoch, recorded.requestId)))
     ) {
-      return makeGuardError('INTERACTIVE_REQUEST_EXPIRED', NATIVE_CHAT_GUARD_MESSAGES.questionExpired)
+      return makeGuardError('INTERACTIVE_REQUEST_EXPIRED', NATIVE_CHAT_GUARD_MESSAGES.questionExpired, session)
     }
 
     const unanswered = input.unanswered === true
     const rawAnswers = input.answers ?? {}
     const rawFreeText = input.freeTextAnswers ?? {}
     const extraSecrets: string[] = []
+    const adapterAnswers: Record<string, readonly string[]> = {}
+    const sanitizedFreeText: Record<string, string> = {}
 
     if (unanswered) {
       for (const val of Object.values(rawAnswers)) {
         if (!Array.isArray(val) || val.length > 0) {
-          return failInvalidInput('native-chat.invalid-input', 'respondQuestion unanswered received non-empty answers', { nativeSessionId })
+          return failInvalidInput('native-chat.invalid-input', 'respondQuestion unanswered received non-empty answers', { nativeSessionId }, session)
         }
       }
       for (const text of Object.values(rawFreeText)) {
         if (typeof text !== 'string' || text.length > 0) {
-          return failInvalidInput('native-chat.invalid-input', 'respondQuestion unanswered received non-empty freeTextAnswers', { nativeSessionId })
+          return failInvalidInput('native-chat.invalid-input', 'respondQuestion unanswered received non-empty freeTextAnswers', { nativeSessionId }, session)
         }
+      }
+      if (recorded.questions.some((question) => question.required === true)) {
+        return makeGuardError('INVALID_INPUT', NATIVE_CHAT_GUARD_MESSAGES.questionAnswerRequired, session)
       }
     } else {
       const questionMap = new Map(recorded.questions.map((item) => [item.id, item]))
+      const answerMap = new Map<string, readonly string[]>()
+      const freeTextMap = new Map<string, string>()
+
       for (const [id, selection] of Object.entries(rawAnswers)) {
         if (!questionMap.has(id) || !Array.isArray(selection) || selection.some((v) => typeof v !== 'string')) {
-          return failInvalidInput('native-chat.invalid-input', 'respondQuestion received unknown questionId or invalid choice array', { nativeSessionId })
+          return failInvalidInput('native-chat.invalid-input', 'respondQuestion received unknown questionId or invalid choice array', { nativeSessionId }, session)
         }
+        answerMap.set(id, selection)
       }
       for (const [id, text] of Object.entries(rawFreeText)) {
         if (!questionMap.has(id) || typeof text !== 'string') {
-          return failInvalidInput('native-chat.invalid-input', 'respondQuestion received unknown questionId or invalid freeText value', { nativeSessionId })
+          return failInvalidInput('native-chat.invalid-input', 'respondQuestion received unknown questionId or invalid freeText value', { nativeSessionId }, session)
         }
+        freeTextMap.set(id, text)
       }
 
-      for (const question of recorded.questions) {
-        const selection = rawAnswers[question.id] ?? []
-        if (!question.multiSelect && selection.length > 1) {
-          return makeGuardError('INVALID_INPUT', NATIVE_CHAT_GUARD_MESSAGES.questionSingleSelectOnly)
-        }
-        const validLabels = new Set(question.options.map((opt) => opt.label))
-        const seen = new Set<string>()
-        for (const choice of selection) {
-          if (!validLabels.has(choice) || seen.has(choice)) {
-            return makeGuardError('INVALID_INPUT', NATIVE_CHAT_GUARD_MESSAGES.questionInvalidChoice)
-          }
-          seen.add(choice)
+      for (let qIdx = 0; qIdx < recorded.questions.length; qIdx += 1) {
+        const question = recorded.questions[qIdx]!
+        const rawLabelsForQuestion = recorded.rawOptionLabels[qIdx] ?? []
+        const sanitizedToRawLabel = new Map<string, string>()
+        for (let optIdx = 0; optIdx < question.options.length; optIdx += 1) {
+          const sanitizedOpt = question.options[optIdx]!
+          sanitizedToRawLabel.set(sanitizedOpt.label, rawLabelsForQuestion[optIdx] ?? sanitizedOpt.label)
         }
 
-        const freeText = rawFreeText[question.id]
+        const selection = answerMap.get(question.id) ?? []
+        if (!question.multiSelect && selection.length > 1) {
+          return makeGuardError('INVALID_INPUT', NATIVE_CHAT_GUARD_MESSAGES.questionSingleSelectOnly, session)
+        }
+        const seen = new Set<string>()
+        const restoredSelection: string[] = []
+        for (const choice of selection) {
+          const rawLabel = sanitizedToRawLabel.get(choice)
+          if (rawLabel === undefined || seen.has(choice)) {
+            return makeGuardError('INVALID_INPUT', NATIVE_CHAT_GUARD_MESSAGES.questionInvalidChoice, session)
+          }
+          seen.add(choice)
+          restoredSelection.push(rawLabel)
+        }
+
+        const freeText = freeTextMap.get(question.id)
         if (freeText !== undefined && freeText.length > 0) {
           if (!question.allowFreeText) {
-            return makeGuardError('INVALID_INPUT', NATIVE_CHAT_GUARD_MESSAGES.questionFreeTextUnsupported)
+            return makeGuardError('INVALID_INPUT', NATIVE_CHAT_GUARD_MESSAGES.questionFreeTextUnsupported, session)
           }
           if (freeText.length > NATIVE_CHAT_QUESTION_LIMITS.maxTextLength) {
-            return makeGuardError('INVALID_INPUT', NATIVE_CHAT_GUARD_MESSAGES.questionFreeTextTooLong)
+            return makeGuardError('INVALID_INPUT', NATIVE_CHAT_GUARD_MESSAGES.questionFreeTextTooLong, session)
           }
+        }
+
+        const hasFreeText = typeof freeText === 'string' && freeText.trim().length > 0
+        if (!question.multiSelect && restoredSelection.length > 0 && hasFreeText) {
+          return makeGuardError('INVALID_INPUT', NATIVE_CHAT_GUARD_MESSAGES.questionSingleSelectExclusive, session)
+        }
+        if (question.required && restoredSelection.length === 0 && !hasFreeText) {
+          return makeGuardError('INVALID_INPUT', NATIVE_CHAT_GUARD_MESSAGES.questionAnswerRequired, session)
+        }
+
+        if (restoredSelection.length > 0) {
+          setOwnProperty(adapterAnswers, question.id, restoredSelection)
+        }
+        if (typeof freeText === 'string' && hasFreeText) {
           if (question.secretInput) {
             extraSecrets.push(freeText)
             const trimmed = freeText.trim()
             if (trimmed) extraSecrets.push(trimmed)
           }
-        }
-
-        const hasFreeText = typeof freeText === 'string' && freeText.trim().length > 0
-        if (question.required && selection.length === 0 && !hasFreeText) {
-          return makeGuardError('INVALID_INPUT', NATIVE_CHAT_GUARD_MESSAGES.questionAnswerRequired)
+          setOwnProperty(sanitizedFreeText, question.id, freeText)
         }
       }
     }
 
-    const sanitizedAnswers: Record<string, readonly string[]> = {}
-    const sanitizedFreeText: Record<string, string> = {}
-    if (!unanswered) {
-      for (const question of recorded.questions) {
-        const sel = rawAnswers[question.id]
-        if (sel && sel.length > 0) sanitizedAnswers[question.id] = [...sel]
-        const ft = rawFreeText[question.id]
-        if (typeof ft === 'string' && ft.length > 0) sanitizedFreeText[question.id] = ft
+    for (const secret of extraSecrets) {
+      if (secret.length >= 3) {
+        session.sessionSensitiveValues.add(secret)
       }
     }
+
+    const hasAnyAnswer = Object.keys(adapterAnswers).length > 0 || Object.keys(sanitizedFreeText).length > 0
+    const effectiveUnanswered = unanswered || !hasAnyAnswer
 
     inFlightQuestionKeys.add(key)
     try {
@@ -1648,9 +1736,9 @@ export function createNativeChatGuard(
         nativeSessionId,
         questionId,
         ...(input.turnId ? { turnId: input.turnId } : recorded.turnId ? { turnId: recorded.turnId } : {}),
-        answers: unanswered ? {} : sanitizedAnswers,
-        ...(!unanswered && Object.keys(sanitizedFreeText).length > 0 ? { freeTextAnswers: sanitizedFreeText } : {}),
-        ...(unanswered ? { unanswered: true } : {}),
+        answers: effectiveUnanswered ? {} : adapterAnswers,
+        ...(!effectiveUnanswered && Object.keys(sanitizedFreeText).length > 0 ? { freeTextAnswers: sanitizedFreeText } : {}),
+        ...(effectiveUnanswered ? { unanswered: true } : {}),
         ...(input.reason !== undefined ? { reason: input.reason } : {}),
         ...(input.signal ? { signal: input.signal } : {}),
       })
@@ -1661,11 +1749,11 @@ export function createNativeChatGuard(
         data: {
           questionId: result.questionId || questionId,
           accepted: result.accepted,
-          unanswered: unanswered ? true : Boolean(result.unanswered),
+          unanswered: effectiveUnanswered ? true : Boolean(result.unanswered),
         },
       }
     } catch (error) {
-      return toErrorResult(error, undefined, 'native-chat.respond-question.failed', extraSecrets)
+      return toErrorResult(error, undefined, 'native-chat.respond-question.failed', extraSecrets, session)
     } finally {
       inFlightQuestionKeys.delete(key)
     }

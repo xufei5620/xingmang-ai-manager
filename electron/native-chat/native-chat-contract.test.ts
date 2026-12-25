@@ -3552,7 +3552,7 @@ describe('Nova review follow-up: 6 major + 2 minor items (regression)', () => {
 })
 
 describe('AI-asks-customer question contract & 2685-1 close-reopen serialization', () => {
-  it('forwards sanitized whitelisted question-requested events, supports choice + freeTextAnswers, and strips private fields', async () => {
+  it('forwards sanitized whitelisted question-requested events, restores redacted option labels, supports multiSelect choice+freeText, and enforces single-select exclusivity', async () => {
     const token = 'sk-question-prompt-token-12345'
     const adapter = makeAdapter({
       defaultScript: {
@@ -3573,6 +3573,13 @@ describe('AI-asks-customer question contract & 2685-1 close-reopen serialization
                 { label: '预发布', description: `先看测试区 ${token}`, recommended: true },
                 { label: `生产 ${token}`, description: '正式环境' },
               ],
+            },
+            {
+              id: 'extra',
+              question: '补充执行范围（多选可附带备注）',
+              multiSelect: true,
+              allowFreeText: true,
+              options: [{ label: '灰度' }, { label: '全量' }],
             },
           ],
         },
@@ -3601,24 +3608,80 @@ describe('AI-asks-customer question contract & 2685-1 close-reopen serialization
     expect(asked.questions[0]?.question).not.toContain(token)
     expect(asked.questions[0]?.header).not.toContain(token)
     expect(asked.questions[0]?.options[0]?.description).not.toContain(token)
-    expect(asked.questions[0]?.options[1]?.label).not.toContain(token)
+    const sanitizedProdLabel = asked.questions[0]?.options[1]?.label ?? ''
+    expect(sanitizedProdLabel).not.toContain(token)
+    expect(sanitizedProdLabel).toContain('[REDACTED]')
 
-    const ansRes = await guard.respondQuestion({
+    // 2686-6: 单选题同时传选项和自由输入必须被拒且仍可重试
+    const badSingleBoth = await guard.respondQuestion({
       nativeSessionId: sid,
       questionId: 'q-1',
       answers: { env: ['预发布'] },
       freeTextAnswers: { env: '补充备注：走灰度' },
+    })
+    expect(badSingleBoth.ok).toBe(false)
+    if (!badSingleBoth.ok) {
+      expect(badSingleBoth.error.code).toBe('INVALID_INPUT')
+      expect(badSingleBoth.error.customerMessage).toBe(NATIVE_CHAT_GUARD_MESSAGES.questionSingleSelectExclusive)
+    }
+    expect(adapter.getCalls().respondQuestion).toHaveLength(0)
+
+    // 2686-4 & 2686-6: 选中脱敏后的选项标签会按位置还原原文给适配器，且多选题允许同时交选项与自由输入
+    const ansRes = await guard.respondQuestion({
+      nativeSessionId: sid,
+      questionId: 'q-1',
+      answers: {
+        env: [sanitizedProdLabel],
+        extra: ['灰度'],
+      },
+      freeTextAnswers: { extra: '先观察十分钟' },
     })
     expect(ansRes).toEqual({
       ok: true,
       data: { questionId: 'q-1', accepted: true, unanswered: false },
     })
     expect(adapter.getCalls().respondQuestion).toHaveLength(1)
-    expect(adapter.getCalls().respondQuestion[0]?.freeTextAnswers).toEqual({ env: '补充备注：走灰度' })
+    expect(adapter.getCalls().respondQuestion[0]?.answers).toEqual({
+      env: [`生产 ${token}`],
+      extra: ['灰度'],
+    })
+    expect(adapter.getCalls().respondQuestion[0]?.freeTextAnswers).toEqual({ extra: '先观察十分钟' })
 
     await vi.waitFor(() => {
       expect(events.some((e) => e.type === 'turn-completed')).toBe(true)
     })
+
+    // 单选 allowFreeText 仅提交自由输入（不选选项）也可正常通过
+    adapter.setScriptForRequest('req-q-free-only', {
+      deltas: [],
+      requireQuestion: {
+        questionId: 'q-free-only',
+        questions: [
+          {
+            id: 'env',
+            question: '请填写自定义环境名称',
+            multiSelect: false,
+            required: true,
+            allowFreeText: true,
+            options: [{ label: '预发布' }],
+          },
+        ],
+      },
+    })
+    const singleFreeOnly = await guard.sendMessage({ requestId: 'req-q-free-only', nativeSessionId: sid, text: 'free only' })
+    expect(singleFreeOnly.ok).toBe(true)
+    await vi.waitFor(() => {
+      expect(events.filter((e) => e.type === 'question-requested')).toHaveLength(2)
+    })
+    const freeOnlyRes = await guard.respondQuestion({
+      nativeSessionId: sid,
+      questionId: 'q-free-only',
+      answers: {},
+      freeTextAnswers: { env: '自定义测试环境' },
+    })
+    expect(freeOnlyRes.ok).toBe(true)
+    expect(adapter.getCalls().respondQuestion[1]?.answers).toEqual({})
+    expect(adapter.getCalls().respondQuestion[1]?.freeTextAnswers).toEqual({ env: '自定义测试环境' })
   })
 
   it('rejects invalid choices, missing required items, unsupported freeText and over-long text without expiring valid retry', async () => {
@@ -3716,24 +3779,8 @@ describe('AI-asks-customer question contract & 2685-1 close-reopen serialization
     expect(adapter.getCalls().respondQuestion).toHaveLength(1)
   })
 
-  it('allows skipping required questions via unanswered:true and rejects unanswered:true combined with non-empty answers', async () => {
-    const adapter = makeAdapter({
-      defaultScript: {
-        deltas: [],
-        requireQuestion: {
-          questionId: 'q-skip',
-          questions: [
-            {
-              id: 'must',
-              question: '必选',
-              multiSelect: false,
-              required: true,
-              options: [{ label: '是' }, { label: '否' }],
-            },
-          ],
-        },
-      },
-    })
+  it('2686-1 & 2686-2: rejects skipping required questions, marks all-unanswered optional groups unanswered:true, and leaves per-question skipped IDs absent', async () => {
+    const adapter = makeAdapter()
     const guard = createNativeChatGuard(adapter)
     const events: NativeChatGuardEvent[] = []
     guard.subscribe((ev) => events.push(ev))
@@ -3742,39 +3789,148 @@ describe('AI-asks-customer question contract & 2685-1 close-reopen serialization
     expect(opened.ok).toBe(true)
     if (!opened.ok) return
     const sid = opened.data.nativeSessionId
-    await guard.sendMessage({ requestId: 'req-skip', nativeSessionId: sid, text: 'ask' })
+
+    // 1. 含 required: true 题目时，unanswered: true 必须退回「请先回答必答题。」
+    adapter.setScriptForRequest('req-req-skip', {
+      deltas: [],
+      requireQuestion: {
+        questionId: 'q-req-skip',
+        questions: [
+          {
+            id: 'must',
+            question: '必选',
+            multiSelect: false,
+            required: true,
+            options: [{ label: '是' }, { label: '否' }],
+          },
+        ],
+      },
+    })
+    await guard.sendMessage({ requestId: 'req-req-skip', nativeSessionId: sid, text: 'ask-req' })
     await vi.waitFor(() => {
       expect(events.some((e) => e.type === 'question-requested')).toBe(true)
     })
 
     const badMixed = await guard.respondQuestion({
       nativeSessionId: sid,
-      questionId: 'q-skip',
+      questionId: 'q-req-skip',
       answers: { must: ['是'] },
       unanswered: true,
     })
     expect(badMixed.ok).toBe(false)
     if (!badMixed.ok) expect(badMixed.error.code).toBe('INVALID_INPUT')
 
-    const skipRes = await guard.respondQuestion({
+    const rejectRequiredSkip = await guard.respondQuestion({
       nativeSessionId: sid,
-      questionId: 'q-skip',
+      questionId: 'q-req-skip',
       answers: {},
       unanswered: true,
     })
-    expect(skipRes).toEqual({
-      ok: true,
-      data: { questionId: 'q-skip', accepted: true, unanswered: true },
+    expect(rejectRequiredSkip.ok).toBe(false)
+    if (!rejectRequiredSkip.ok) {
+      expect(rejectRequiredSkip.error.code).toBe('INVALID_INPUT')
+      expect(rejectRequiredSkip.error.customerMessage).toBe('请先回答必答题。')
+    }
+    expect(adapter.getCalls().respondQuestion).toHaveLength(0)
+
+    const answerRequiredOk = await guard.respondQuestion({
+      nativeSessionId: sid,
+      questionId: 'q-req-skip',
+      answers: { must: ['是'] },
     })
-    expect(adapter.getCalls().respondQuestion[0]).toMatchObject({
-      questionId: 'q-skip',
+    expect(answerRequiredOk.ok).toBe(true)
+    await vi.waitFor(() => {
+      expect(events.filter((e) => e.type === 'turn-completed')).toHaveLength(1)
+    })
+
+    // 2. 无必答题且客户一题未答、未传 unanswered -> 守卫自动带 unanswered: true 给适配器
+    adapter.setScriptForRequest('req-opt-all-empty', {
+      deltas: [],
+      requireQuestion: {
+        questionId: 'q-opt-empty',
+        questions: [
+          { id: 'opt1', question: '可选项 1', multiSelect: false, options: [{ label: '好' }] },
+          { id: 'opt2', question: '可选项 2', multiSelect: false, allowFreeText: true, options: [] },
+        ],
+      },
+    })
+    await guard.sendMessage({ requestId: 'req-opt-all-empty', nativeSessionId: sid, text: 'ask-opt-empty' })
+    await vi.waitFor(() => {
+      expect(events.filter((e) => e.type === 'question-requested')).toHaveLength(2)
+    })
+    const implicitUnanswered = await guard.respondQuestion({
+      nativeSessionId: sid,
+      questionId: 'q-opt-empty',
+      answers: {},
+    })
+    expect(implicitUnanswered).toEqual({
+      ok: true,
+      data: { questionId: 'q-opt-empty', accepted: true, unanswered: true },
+    })
+    expect(adapter.getCalls().respondQuestion[1]).toMatchObject({
+      questionId: 'q-opt-empty',
       answers: {},
       unanswered: true,
     })
     await vi.waitFor(() => {
-      const done = events.find((e) => e.type === 'turn-completed') as Extract<NativeChatGuardEvent, { type: 'turn-completed' }> | undefined
+      const done = events.filter((e) => e.type === 'turn-completed')[1] as Extract<NativeChatGuardEvent, { type: 'turn-completed' }> | undefined
       expect(done?.stopReason).toBe('unanswered')
     })
+
+    // 3. 无必答题显式传 unanswered: true 跳过整组
+    adapter.setScriptForRequest('req-opt-explicit-skip', {
+      deltas: [],
+      requireQuestion: {
+        questionId: 'q-opt-skip',
+        questions: [{ id: 'opt1', question: '可选项', multiSelect: false, options: [{ label: '好' }] }],
+      },
+    })
+    await guard.sendMessage({ requestId: 'req-opt-explicit-skip', nativeSessionId: sid, text: 'ask-opt-skip' })
+    await vi.waitFor(() => {
+      expect(events.filter((e) => e.type === 'question-requested')).toHaveLength(3)
+    })
+    const explicitSkip = await guard.respondQuestion({
+      nativeSessionId: sid,
+      questionId: 'q-opt-skip',
+      answers: {},
+      unanswered: true,
+    })
+    expect(explicitSkip).toEqual({
+      ok: true,
+      data: { questionId: 'q-opt-skip', accepted: true, unanswered: true },
+    })
+    await vi.waitFor(() => {
+      expect(events.filter((e) => e.type === 'turn-completed')).toHaveLength(3)
+    })
+
+    // 4. 多题中跳过单题（answers/freeTextAnswers 不含该题号），仅提交已答题号且不置 unanswered
+    adapter.setScriptForRequest('req-partial-skip', {
+      deltas: [],
+      requireQuestion: {
+        questionId: 'q-partial-skip',
+        questions: [
+          { id: 'q1', question: '第一题', multiSelect: false, required: true, options: [{ label: '甲' }] },
+          { id: 'q2', question: '第二题（可跳过）', multiSelect: false, options: [{ label: '乙' }] },
+        ],
+      },
+    })
+    await guard.sendMessage({ requestId: 'req-partial-skip', nativeSessionId: sid, text: 'ask-partial' })
+    await vi.waitFor(() => {
+      expect(events.filter((e) => e.type === 'question-requested')).toHaveLength(4)
+    })
+    const partialRes = await guard.respondQuestion({
+      nativeSessionId: sid,
+      questionId: 'q-partial-skip',
+      answers: { q1: ['甲'] },
+    })
+    expect(partialRes).toEqual({
+      ok: true,
+      data: { questionId: 'q-partial-skip', accepted: true, unanswered: false },
+    })
+    const partialCall = adapter.getCalls().respondQuestion[3]!
+    expect(Object.hasOwn(partialCall.answers ?? {}, 'q1')).toBe(true)
+    expect(Object.hasOwn(partialCall.answers ?? {}, 'q2')).toBe(false)
+    expect(partialCall.unanswered).toBeUndefined()
   })
 
   it('imposes no internal timeout on pending questions and expires only on stop, turn end, disconnect, or account switch', async () => {
@@ -3865,7 +4021,7 @@ describe('AI-asks-customer question contract & 2685-1 close-reopen serialization
     if (!opened.ok) return
     const sid = opened.data.nativeSessionId
 
-    // 9 道题（超出 8 道上限）
+    // 9 道题（超出 8 道上限，即使带 required: true 仍按超限自动退回）
     adapter.setScriptForRequest('req-over-q', {
       deltas: [],
       requireQuestion: {
@@ -3874,6 +4030,7 @@ describe('AI-asks-customer question contract & 2685-1 close-reopen serialization
           id: `item-${i}`,
           question: `第 ${i + 1} 题`,
           multiSelect: false,
+          required: true as const,
           options: [{ label: '好' }],
         })),
       },
@@ -4010,6 +4167,306 @@ describe('AI-asks-customer question contract & 2685-1 close-reopen serialization
     const errLogs = logSpy.mock.calls.filter((c) => c[1] === 'native-chat.respond-question.failed')
     expect(errLogs).toHaveLength(1)
     expect(JSON.stringify(errLogs)).not.toContain(secretVal)
+  })
+
+  it('2686-3: redacts secretInput values across subsequent chunked deltas, actions, errors, and logs until session close', async () => {
+    const secretVal = 'secret-session-credential-789xyz'
+    const shortSecret = 'ab'
+    const logSpy = vi.fn()
+    let emitSubsequentMode = false
+    const adapter = makeAdapter({
+      onSendMessage(input, { emit }) {
+        if (!emitSubsequentMode) return undefined
+        const turnId = `turn-after-${input.requestId}`
+        emit({
+          type: 'turn-started',
+          nativeSessionId: input.nativeSessionId,
+          turnId,
+          requestId: input.requestId,
+          permissionMode: input.permissionMode,
+        })
+        // 故意将私密口令拆跨两个分片，测试流式增量脱敏 + 规则 >=3 字符不误伤 'abacus'
+        emit({
+          type: 'text-delta',
+          nativeSessionId: input.nativeSessionId,
+          turnId,
+          requestId: input.requestId,
+          delta: `prefix   abacus ${secretVal.slice(0, 12)}`,
+        })
+        emit({
+          type: 'text-delta',
+          nativeSessionId: input.nativeSessionId,
+          turnId,
+          requestId: input.requestId,
+          delta: `${secretVal.slice(12)} suffix`,
+        })
+        emit({
+          type: 'action-started',
+          nativeSessionId: input.nativeSessionId,
+          turnId,
+          requestId: input.requestId,
+          actionId: 'act-1',
+          actionType: 'command',
+          title: `running with ${secretVal}`,
+          arguments: { arg: secretVal },
+        })
+        emit({
+          type: 'action-completed',
+          nativeSessionId: input.nativeSessionId,
+          turnId,
+          requestId: input.requestId,
+          actionId: 'act-1',
+          actionType: 'command',
+          status: 'failed',
+          output: `stdout leaked ${secretVal}`,
+          error: `stderr leaked ${secretVal}`,
+        })
+        emit({
+          type: 'turn-failed',
+          nativeSessionId: input.nativeSessionId,
+          turnId,
+          requestId: input.requestId,
+          error: {
+            code: 'PROVIDER_RESPONSE_FAILED',
+            chatErrorCode: 'PROVIDER_RESPONSE_FAILED',
+            customerMessage: `command failed with ${secretVal}`,
+            retryable: true,
+          },
+        })
+        return {
+          accepted: true,
+          requestId: input.requestId,
+          nativeSessionId: input.nativeSessionId,
+          turnId,
+        }
+      },
+    })
+    adapter.setScriptForRequest('req-sec-submit', {
+      deltas: [],
+      requireQuestion: {
+        questionId: 'q-mem-sec',
+        questions: [
+          {
+            id: 'passphrase',
+            question: '请输入口令',
+            multiSelect: false,
+            allowFreeText: true,
+            secretInput: true,
+            options: [],
+          },
+          {
+            id: 'pin2',
+            question: '两位校验码',
+            multiSelect: false,
+            allowFreeText: true,
+            secretInput: true,
+            options: [],
+          },
+          {
+            id: 'blank3',
+            question: '纯空白输入不入脱敏名单',
+            multiSelect: false,
+            allowFreeText: true,
+            secretInput: true,
+            options: [],
+          },
+        ],
+      },
+    })
+
+    const guard = createNativeChatGuard(adapter, { log: logSpy })
+    const events: NativeChatGuardEvent[] = []
+    guard.subscribe((ev) => events.push(ev))
+
+    const opened1 = await guard.openOrResumeSession({ projectFolder: '/tmp/proj', permissionMode: 'ask' })
+    expect(opened1.ok).toBe(true)
+    if (!opened1.ok) return
+    const sid1 = opened1.data.nativeSessionId
+
+    await guard.sendMessage({ requestId: 'req-sec-submit', nativeSessionId: sid1, text: 'ask' })
+    await vi.waitFor(() => {
+      expect(events.some((e) => e.type === 'question-requested')).toBe(true)
+    })
+
+    const ans = await guard.respondQuestion({
+      nativeSessionId: sid1,
+      questionId: 'q-mem-sec',
+      answers: {},
+      freeTextAnswers: { passphrase: secretVal, pin2: shortSecret, blank3: '   ' },
+    })
+    expect(ans.ok).toBe(true)
+    await vi.waitFor(() => {
+      expect(events.some((e) => e.type === 'turn-completed')).toBe(true)
+    })
+
+    emitSubsequentMode = true
+    const afterStartIdx = events.length
+    const send2 = await guard.sendMessage({ requestId: 'req-sec-leak', nativeSessionId: sid1, text: 'continue' })
+    expect(send2.ok).toBe(true)
+
+    const emittedAfter = events.slice(afterStartIdx)
+    const deltas = emittedAfter.filter((e): e is Extract<NativeChatGuardEvent, { type: 'text-delta' }> => e.type === 'text-delta')
+    const fullText = deltas.map((d) => d.delta).join('')
+    expect(fullText).toContain('prefix   abacus')
+    expect(fullText).toContain('[REDACTED]')
+    expect(fullText).not.toContain(secretVal)
+    expect(JSON.stringify(emittedAfter)).not.toContain(secretVal)
+    expect(JSON.stringify(logSpy.mock.calls)).not.toContain(secretVal)
+
+    // 会话关闭后内存脱敏名单必须清空，不再影响新会话
+    const closed1 = await guard.close({ nativeSessionId: sid1 })
+    expect(closed1.ok && closed1.data.closed).toBe(true)
+
+    emitSubsequentMode = false
+    const opened2 = await guard.openOrResumeSession({ projectFolder: '/tmp/proj', permissionMode: 'ask' })
+    expect(opened2.ok).toBe(true)
+    if (!opened2.ok) return
+    const beforeS2Idx = events.length
+    adapter.setScriptForRequest('req-s2', { deltas: [`fresh ${secretVal}`] })
+    await guard.sendMessage({ requestId: 'req-s2', nativeSessionId: opened2.data.nativeSessionId, text: 'new session' })
+    await vi.waitFor(() => {
+      expect(events.slice(beforeS2Idx).some((e) => e.type === 'turn-completed')).toBe(true)
+    })
+    const s2Text = events
+      .slice(beforeS2Idx)
+      .filter((e): e is Extract<NativeChatGuardEvent, { type: 'text-delta' }> => e.type === 'text-delta')
+      .map((d) => d.delta)
+      .join('')
+    expect(s2Text).toContain(secretVal)
+  })
+
+  it('2686-5: handles unanswered builtin-name question IDs (constructor/toString) without throwing', async () => {
+    const adapter = makeAdapter()
+    const guard = createNativeChatGuard(adapter)
+    const events: NativeChatGuardEvent[] = []
+    guard.subscribe((ev) => events.push(ev))
+
+    const opened = await guard.openOrResumeSession({ projectFolder: '/tmp/proj', permissionMode: 'ask' })
+    expect(opened.ok).toBe(true)
+    if (!opened.ok) return
+    const sid = opened.data.nativeSessionId
+
+    adapter.setScriptForRequest('req-proto-unanswered', {
+      deltas: [],
+      requireQuestion: {
+        questionId: 'q-proto-1',
+        questions: [
+          { id: 'constructor', question: '内置题号 1', multiSelect: false, options: [{ label: '继续' }] },
+          { id: 'toString', question: '内置题号 2', multiSelect: false, options: [{ label: '跳过' }] },
+        ],
+      },
+    })
+    await guard.sendMessage({ requestId: 'req-proto-unanswered', nativeSessionId: sid, text: 'proto1' })
+    await vi.waitFor(() => {
+      expect(events.some((e) => e.type === 'question-requested')).toBe(true)
+    })
+
+    const skipBoth = await guard.respondQuestion({
+      nativeSessionId: sid,
+      questionId: 'q-proto-1',
+      answers: {},
+    })
+    expect(skipBoth).toEqual({
+      ok: true,
+      data: { questionId: 'q-proto-1', accepted: true, unanswered: true },
+    })
+    expect(adapter.getCalls().respondQuestion[0]).toMatchObject({
+      questionId: 'q-proto-1',
+      answers: {},
+      unanswered: true,
+    })
+
+    await vi.waitFor(() => {
+      expect(events.filter((e) => e.type === 'turn-completed')).toHaveLength(1)
+    })
+
+    adapter.setScriptForRequest('req-proto-partial', {
+      deltas: [],
+      requireQuestion: {
+        questionId: 'q-proto-2',
+        questions: [
+          { id: 'constructor', question: '留空内置题号', multiSelect: false, options: [{ label: '甲' }] },
+          { id: 'toString', question: '已答内置题号', multiSelect: false, options: [{ label: '乙' }] },
+        ],
+      },
+    })
+    await guard.sendMessage({ requestId: 'req-proto-partial', nativeSessionId: sid, text: 'proto2' })
+    await vi.waitFor(() => {
+      expect(events.filter((e) => e.type === 'question-requested')).toHaveLength(2)
+    })
+
+    const answerSecondOnly = await guard.respondQuestion({
+      nativeSessionId: sid,
+      questionId: 'q-proto-2',
+      answers: { toString: ['乙'] },
+    })
+    expect(answerSecondOnly).toEqual({
+      ok: true,
+      data: { questionId: 'q-proto-2', accepted: true, unanswered: false },
+    })
+    const secondCall = adapter.getCalls().respondQuestion[1]!
+    expect(Object.hasOwn(secondCall.answers ?? {}, 'toString')).toBe(true)
+    expect(Object.hasOwn(secondCall.answers ?? {}, 'constructor')).toBe(false)
+  })
+
+  it('2686-5: preserves answers and freeTextAnswers as own properties for constructor, toString, and __proto__ IDs without prototype pollution', async () => {
+    const adapter = makeAdapter({
+      defaultScript: {
+        deltas: [],
+        requireQuestion: {
+          questionId: 'q-proto-own',
+          questions: [
+            { id: 'constructor', question: '题 constructor', multiSelect: false, options: [{ label: '选项 C' }] },
+            { id: 'toString', question: '题 toString', multiSelect: false, options: [{ label: '选项 S' }] },
+            { id: '__proto__', question: '题 __proto__', multiSelect: false, allowFreeText: true, options: [] },
+          ],
+        },
+      },
+    })
+    const guard = createNativeChatGuard(adapter)
+    const events: NativeChatGuardEvent[] = []
+    guard.subscribe((ev) => events.push(ev))
+
+    const opened = await guard.openOrResumeSession({ projectFolder: '/tmp/proj', permissionMode: 'ask' })
+    expect(opened.ok).toBe(true)
+    if (!opened.ok) return
+    const sid = opened.data.nativeSessionId
+    await guard.sendMessage({ requestId: 'req-proto-own', nativeSessionId: sid, text: 'proto-own' })
+    await vi.waitFor(() => {
+      expect(events.some((e) => e.type === 'question-requested')).toBe(true)
+    })
+
+    const answersPayload: Record<string, readonly string[]> = {
+      constructor: ['选项 C'],
+      toString: ['选项 S'],
+    }
+    const freeTextPayload: Record<string, string> = {}
+    Object.defineProperty(freeTextPayload, '__proto__', {
+      value: '安全自由文本',
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    })
+
+    const res = await guard.respondQuestion({
+      nativeSessionId: sid,
+      questionId: 'q-proto-own',
+      answers: answersPayload,
+      freeTextAnswers: freeTextPayload,
+    })
+    expect(res).toEqual({
+      ok: true,
+      data: { questionId: 'q-proto-own', accepted: true, unanswered: false },
+    })
+
+    const call = adapter.getCalls().respondQuestion[0]!
+    expect(Object.hasOwn(call.answers ?? {}, 'constructor')).toBe(true)
+    expect(Object.hasOwn(call.answers ?? {}, 'toString')).toBe(true)
+    expect((call.answers as Record<string, readonly string[]>)['constructor']).toEqual(['选项 C'])
+    expect((call.answers as Record<string, readonly string[]>)['toString']).toEqual(['选项 S'])
+    expect(Object.hasOwn(call.freeTextAnswers ?? {}, '__proto__')).toBe(true)
+    expect(Object.getOwnPropertyDescriptor(call.freeTextAnswers ?? {}, '__proto__')?.value).toBe('安全自由文本')
+    expect(({} as Record<string, unknown>)['polluted']).toBeUndefined()
   })
 
   it('2685-1: queues reopen strictly behind an in-flight 50ms close and decides based on whether close succeeded', async () => {

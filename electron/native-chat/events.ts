@@ -185,11 +185,18 @@ function redactStructuredContent(
 
 /**
  * 严格校验并白名单重构提问条目；超过题数、选项数或字数上限时一律拒绝，严禁静默截断。
+ * 成功时同步按位置返回未脱敏的原始选项标签，供守卫向工具回传答案时按位置还原。
  */
 export function validateAndSanitizeQuestionItems(
   rawQuestions: unknown,
   redactText: (text: string) => string,
-): { readonly ok: true; readonly questions: readonly ChatQuestionItem[] } | { readonly ok: false; readonly reason: string } {
+):
+  | {
+      readonly ok: true
+      readonly questions: readonly ChatQuestionItem[]
+      readonly rawOptionLabels: readonly (readonly string[])[]
+    }
+  | { readonly ok: false; readonly reason: string } {
   if (!Array.isArray(rawQuestions) || rawQuestions.length === 0) {
     return { ok: false, reason: 'questions must be a non-empty array' }
   }
@@ -199,6 +206,7 @@ export function validateAndSanitizeQuestionItems(
 
   const seenQuestionIds = new Set<string>()
   const sanitizedQuestions: ChatQuestionItem[] = []
+  const rawOptionLabels: string[][] = []
 
   for (const rawItem of rawQuestions) {
     if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) {
@@ -264,6 +272,7 @@ export function validateAndSanitizeQuestionItems(
 
     const seenLabels = new Set<string>()
     const sanitizedOptions: ChatQuestionOption[] = []
+    const rawLabelsForQuestion: string[] = []
     for (const rawOpt of item.options) {
       if (!rawOpt || typeof rawOpt !== 'object' || Array.isArray(rawOpt)) {
         return { ok: false, reason: 'question option must be an object' }
@@ -301,6 +310,7 @@ export function validateAndSanitizeQuestionItems(
         return { ok: false, reason: 'question option recommended must be a boolean' }
       }
 
+      rawLabelsForQuestion.push(opt.label)
       sanitizedOptions.push({
         label: cleanLabel,
         ...(cleanDescription !== undefined ? { description: cleanDescription } : {}),
@@ -308,6 +318,7 @@ export function validateAndSanitizeQuestionItems(
       })
     }
 
+    rawOptionLabels.push(rawLabelsForQuestion)
     sanitizedQuestions.push({
       id: rawId,
       question: sanitizedQuestionText,
@@ -320,7 +331,42 @@ export function validateAndSanitizeQuestionItems(
     })
   }
 
-  return { ok: true, questions: sanitizedQuestions }
+  return { ok: true, questions: sanitizedQuestions, rawOptionLabels }
+}
+
+export type BuildWhitelistedQuestionEventResult =
+  | {
+      readonly ok: true
+      readonly event: Extract<NativeChatGuardEvent, { readonly type: 'question-requested' }>
+      readonly rawOptionLabels: readonly (readonly string[])[]
+    }
+  | { readonly ok: false; readonly reason: string }
+
+/** 白名单重构提问事件并同步返回原始选项标签映射（不转发任何未声明字段）。 */
+export function buildWhitelistedQuestionEvent(
+  raw: Extract<NativeChatAdapterEvent, { readonly type: 'question-requested' }>,
+  ctx: Pick<ContentRedactionContext, 'getSensitiveValues'>,
+): BuildWhitelistedQuestionEventResult {
+  const questionId = typeof raw.questionId === 'string' ? raw.questionId.trim() : ''
+  if (!questionId) return { ok: false, reason: 'invalid questionId' }
+  const secrets = ctx.getSensitiveValues()
+  const redactText = (text: string) => redactChatContentText(text, secrets)
+  const validated = validateAndSanitizeQuestionItems(raw.questions, redactText)
+  if (!validated.ok) return validated
+  return {
+    ok: true,
+    event: {
+      nativeSessionId: raw.nativeSessionId,
+      ...(raw.requestId !== undefined ? { requestId: raw.requestId } : {}),
+      ...(raw.timestamp !== undefined ? { timestamp: raw.timestamp } : {}),
+      type: 'question-requested',
+      ...(raw.turnId !== undefined ? { turnId: raw.turnId } : {}),
+      questionId,
+      questions: validated.questions,
+      ...(raw.replyAsMessage === true ? { replyAsMessage: true as const } : {}),
+    },
+    rawOptionLabels: validated.rawOptionLabels,
+  }
 }
 
 /** 严格按公开契约白名单重构出站事件，剥离一切未声明私有字段并对文本/参数做内容脱敏。 */
@@ -402,18 +448,8 @@ export function buildWhitelistedAdapterEvent(
       }
     }
     case 'question-requested': {
-      const questionId = typeof raw.questionId === 'string' ? raw.questionId.trim() : ''
-      if (!questionId) return null
-      const validated = validateAndSanitizeQuestionItems(raw.questions, redactText)
-      if (!validated.ok) return null
-      return {
-        ...base,
-        type: 'question-requested',
-        ...(raw.turnId !== undefined ? { turnId: raw.turnId } : {}),
-        questionId,
-        questions: validated.questions,
-        ...(raw.replyAsMessage === true ? { replyAsMessage: true as const } : {}),
-      }
+      const built = buildWhitelistedQuestionEvent(raw, ctx)
+      return built.ok ? built.event : null
     }
     case 'usage': {
       const usage = normalizeNativeChatTokenUsage(raw.usage)

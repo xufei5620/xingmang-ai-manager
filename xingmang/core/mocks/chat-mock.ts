@@ -846,7 +846,7 @@ function buildSeedConversations(
           multiSelect: false,
           allowFreeText: true,
           secretInput: true,
-          options: [{ label: '跳过此项' }],
+          options: [],
         },
       ],
       createdAt: nowIso,
@@ -1138,27 +1138,33 @@ function validateQuestionAnswers(
         }
       }
     }
+    if (request.questions.some((question) => question.required === true)) {
+      return '请先回答必答题。'
+    }
     return null
   }
 
-  for (const questionId of Object.keys(input.answers)) {
+  const answerMap = new Map<string, unknown>(Object.entries(input.answers))
+  const freeTextMap = new Map<string, unknown>(
+    input.freeTextAnswers ? Object.entries(input.freeTextAnswers) : [],
+  )
+
+  for (const questionId of answerMap.keys()) {
     if (!questionIds.has(questionId)) {
       return '回答中包含不存在的问题编号。'
     }
   }
-  if (input.freeTextAnswers) {
-    for (const [questionId, text] of Object.entries(input.freeTextAnswers)) {
-      if (!questionIds.has(questionId)) {
-        return '输入内容中包含不存在的问题编号。'
-      }
-      if (typeof text !== 'string') {
-        return '自由输入内容格式有误。'
-      }
+  for (const [questionId, text] of freeTextMap.entries()) {
+    if (!questionIds.has(questionId)) {
+      return '输入内容中包含不存在的问题编号。'
+    }
+    if (typeof text !== 'string') {
+      return '自由输入内容格式有误。'
     }
   }
 
   for (const question of request.questions) {
-    const rawSelection = input.answers[question.id]
+    const rawSelection = answerMap.get(question.id)
     if (rawSelection !== undefined && !Array.isArray(rawSelection)) {
       return `问题“${question.question}”的回答格式有误。`
     }
@@ -1178,8 +1184,9 @@ function validateQuestionAnswers(
       seen.add(label)
     }
 
-    const freeText = input.freeTextAnswers?.[question.id]
-    if (typeof freeText === 'string' && freeText.length > 0) {
+    const rawFreeText = freeTextMap.get(question.id)
+    const freeText = typeof rawFreeText === 'string' ? rawFreeText : undefined
+    if (freeText !== undefined && freeText.length > 0) {
       if (!question.allowFreeText) {
         return `“${question.question}”不支持自行输入，请从可选项中选择。`
       }
@@ -1189,8 +1196,11 @@ function validateQuestionAnswers(
     }
 
     const hasFreeText = typeof freeText === 'string' && freeText.trim().length > 0
+    if (!question.multiSelect && selection.length > 0 && hasFreeText) {
+      return `“${question.question}”为单选题，不能同时选择选项并填写自定义内容。`
+    }
     if (question.required && selection.length === 0 && !hasFreeText) {
-      return `请先完成必选项“${question.question}”。`
+      return '请先回答必答题。'
     }
   }
   return null
@@ -3474,12 +3484,17 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
       const timestamp = nowIso()
       const turnId = pending.turnId
       // 若题目带遮罩私密输入标记，仅记录固定确认文案，绝不将自由输入内容写入对话记录或事件。
+      const allQuestionsUnanswered =
+        input.kind === 'question'
+        && (Boolean(input.unanswered)
+          || (!Object.values(input.answers).some((selection) => selection.length > 0)
+            && !Object.values(input.freeTextAnswers ?? {}).some((text) => text.trim().length > 0)))
       const replyText =
         input.kind === 'permission'
           ? input.decision === 'deny'
             ? '已按你的要求取消该操作。'
             : '已获得你的授权，操作执行完成。'
-          : input.unanswered
+          : allQuestionsUnanswered
             ? '已按未回答跳过该问题，将继续后续步骤。'
             : '已收到你的选择，将继续执行后续步骤。'
       const assistantMessage: ChatMessageRecord = {

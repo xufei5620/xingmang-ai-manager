@@ -409,11 +409,12 @@ export type ChatInteractiveResponseInput =
       readonly kind: 'question'
       readonly conversationId: string
       readonly requestId: string
+      /** 按题号存放客户选中的选项标签；若 answers 与 freeTextAnswers 中均未包含某个题号，即表示该题未回答（客户端跳过单题时留空该题号，适配器须如实告知工具未回答，不得代选推荐项或默认值）。 */
       readonly answers: Readonly<Record<string, readonly string[]>>
       readonly freeTextNote?: string
-      /** 客户跳过或未回答整组问题；为 true 时 answers 与 freeTextAnswers 必须为空。 */
+      /** 整组问题均未回答（仅当组内不存在 required: true 必答题时允许；含必答题时传入会被拒绝；为 true 时 answers 与 freeTextAnswers 必须为空）。 */
       readonly unanswered?: boolean
-      /** 按题号存放客户自行输入的文字回答（仅用于允许自由输入的题目）。 */
+      /** 按题号存放客户自行输入的文字回答（仅用于允许自由输入的题目；若 answers 与 freeTextAnswers 中均未包含某个题号即表示该题未回答；单选题不可同时提交选项与自由输入，多选题允许同时提交）。 */
       readonly freeTextAnswers?: Readonly<Record<string, string>>
       readonly sessionRevision?: number
     }

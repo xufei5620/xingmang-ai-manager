@@ -2712,7 +2712,7 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
     }
   })
 
-  it('supports allowFreeText/secretInput, unanswered:true skip on required questions, and never leaks freeTextAnswers', async () => {
+  it('supports allowFreeText/secretInput, enforces required questions and single-question skip, and never leaks freeTextAnswers', async () => {
     const privateInput = 'private-free-text-value-xyz'
     const backend = createMockUiBackend({ scenario: 'awaiting-answer' })
     const events: ChatDomainEvent[] = []
@@ -2726,7 +2726,10 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
     expect(detail.ok && detail.data.pendingRequest?.kind === 'question').toBe(true)
     if (!detail.ok || !detail.data.pendingRequest || detail.data.pendingRequest.kind !== 'question') return
     const req = detail.data.pendingRequest
-    expect(req.questions.some((q) => q.id === 'extra-note' && q.allowFreeText && q.secretInput)).toBe(true)
+    const extraNote = req.questions.find((q) => q.id === 'extra-note')
+    expect(extraNote?.allowFreeText).toBe(true)
+    expect(extraNote?.secretInput).toBe(true)
+    expect(extraNote?.options).toEqual([])
 
     // 不允许自由输入的题目传 freeTextAnswers 必须拒收
     const unsupportedFree = await backend.chat.respondInteractiveRequest({
@@ -2749,6 +2752,30 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
     })
     expect(tooLongFree.ok).toBe(false)
 
+    // 2686-1: 含必答题时不允许传 unanswered: true 跳过，提示必须为「请先回答必答题。」
+    const badMixedSkip = await backend.chat.respondInteractiveRequest({
+      kind: 'question',
+      conversationId: qConvId,
+      requestId: req.requestId,
+      answers: { 'target-module': ['对话接入'] },
+      unanswered: true,
+    })
+    expect(badMixedSkip.ok).toBe(false)
+    if (!badMixedSkip.ok) expect(badMixedSkip.error.code).toBe('INVALID_INPUT')
+
+    const rejectRequiredSkip = await backend.chat.respondInteractiveRequest({
+      kind: 'question',
+      conversationId: qConvId,
+      requestId: req.requestId,
+      answers: {},
+      unanswered: true,
+    })
+    expect(rejectRequiredSkip.ok).toBe(false)
+    if (!rejectRequiredSkip.ok) {
+      expect(rejectRequiredSkip.error.code).toBe('INVALID_INPUT')
+      expect(rejectRequiredSkip.error.customerMessage).toBe('请先回答必答题。')
+    }
+
     // 允许自由输入且带 secretInput 时正常提交，但输入文本绝不写入对话记录或事件
     const validFree = await backend.chat.respondInteractiveRequest({
       kind: 'question',
@@ -2762,38 +2789,27 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
     expect(afterDetail.ok).toBe(true)
     if (afterDetail.ok) {
       expect(JSON.stringify(afterDetail.data.messages)).not.toContain(privateInput)
+      expect(afterDetail.data.messages.at(-1)?.content).toContain('已收到')
     }
     expect(JSON.stringify(events)).not.toContain(privateInput)
 
-    // unanswered: true 允许跳过含必答题的整组问题，且混带非空答案时拒收
-    const skipBackend = createMockUiBackend({ scenario: 'awaiting-answer' })
-    const skipList = await skipBackend.chat.listConversations({ providerId: 'codex' })
-    expect(skipList.ok).toBe(true)
-    if (!skipList.ok) return
-    const skipConvId = skipList.data.items[0]!.conversationId
-    const skipDetail = await skipBackend.chat.getConversation({ conversationId: skipConvId })
-    if (!skipDetail.ok || !skipDetail.data.pendingRequest || skipDetail.data.pendingRequest.kind !== 'question') return
+    // 单题跳过非必答题（仅答 target-module，extra-note 留空）可成功提交
+    const partialBackend = createMockUiBackend({ scenario: 'awaiting-answer' })
+    const partialList = await partialBackend.chat.listConversations({ providerId: 'codex' })
+    expect(partialList.ok).toBe(true)
+    if (!partialList.ok) return
+    const pConvId = partialList.data.items[0]!.conversationId
+    const pDetail = await partialBackend.chat.getConversation({ conversationId: pConvId })
+    if (!pDetail.ok || !pDetail.data.pendingRequest || pDetail.data.pendingRequest.kind !== 'question') return
 
-    const badMixedSkip = await skipBackend.chat.respondInteractiveRequest({
+    const partialOk = await partialBackend.chat.respondInteractiveRequest({
       kind: 'question',
-      conversationId: skipConvId,
-      requestId: skipDetail.data.pendingRequest.requestId,
-      answers: { 'target-module': ['对话接入'] },
-      unanswered: true,
+      conversationId: pConvId,
+      requestId: pDetail.data.pendingRequest.requestId,
+      answers: { 'target-module': ['充值订阅'] },
     })
-    expect(badMixedSkip.ok).toBe(false)
-    if (!badMixedSkip.ok) expect(badMixedSkip.error.code).toBe('INVALID_INPUT')
-
-    const validSkip = await skipBackend.chat.respondInteractiveRequest({
-      kind: 'question',
-      conversationId: skipConvId,
-      requestId: skipDetail.data.pendingRequest.requestId,
-      answers: {},
-      unanswered: true,
-    })
-    expect(validSkip.ok).toBe(true)
-    const afterSkip = await skipBackend.chat.getConversation({ conversationId: skipConvId })
-    expect(afterSkip.ok && afterSkip.data.runState).toBe('idle')
-    expect(afterSkip.ok && afterSkip.data.messages.at(-1)?.content).toContain('跳过')
+    expect(partialOk.ok).toBe(true)
+    const afterPartial = await partialBackend.chat.getConversation({ conversationId: pConvId })
+    expect(afterPartial.ok && afterPartial.data.runState).toBe('idle')
   })
 })
