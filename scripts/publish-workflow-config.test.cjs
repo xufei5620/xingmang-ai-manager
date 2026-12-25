@@ -2055,7 +2055,7 @@ test('the Windows manifest is signed before anything is checked or uploaded, and
   const guard = stepIndex(publishJob, /Refuse to overwrite a version that already shipped/)
   const firstUpload = publishJob.steps.findIndex((step) => /aws s3 cp/.test(String(step.run || '')))
   const manifest = stepIndex(publishJob, /Publish the update manifests/)
-  const live = stepIndex(publishJob, /update-manifest-signature\.cjs verify/)
+  const live = stepIndex(publishJob, /Re-verify the publisher signature on the live Windows manifest/)
   assert.ok(sign >= 0 && sign < guard && sign < firstUpload, '签名必须排在同版本检查与第一次上传之前')
   assert.ok(live > manifest, '线上清单的签名复核必须排在清单发布之后')
   const step = publishJob.steps[sign]
@@ -2068,14 +2068,43 @@ test('the Windows manifest is signed before anything is checked or uploaded, and
   const liveWindows = String(publishJob.steps[stepIndex(publishJob, /Re-verify the publisher signature on the live Windows manifest/)].run)
   assert.match(liveWindows, /update-manifest-signature\.cjs verify --manifest "\$RUNNER_TEMP\/live-signed-latest\.yml" --site xm$/m)
   assert.match(liveWindows, /update-manifest-signature\.cjs verify --manifest "\$RUNNER_TEMP\/live-signed-api-latest\.yml" --site api$/m)
-  // macOS 不签：由 Squirrel.Mac 按钉住的发布证书验签。
+  // 不能把 macOS 的条件混进 Windows 的步骤，各平台都可单独发布。
   assert.doesNotMatch(String(step.run), /latest-mac/)
   assert.deepEqual(Object.keys(step.env), ['XINGMANG_UPDATE_SIGNING_KEY'])
-  // 签名私钥只给 Windows 和 Linux 这两步签清单、外加状态文件签撤回名单那一步（D85），别的步骤一个都不许读到。
+  // 签名私钥只给三种平台的签发步骤与状态文件的签发步骤。复核、同步不需要私钥。
+  const macSign = publishJob.steps[stepIndex(publishJob, /Sign the macOS update manifests/)]
   const linuxSign = publishJob.steps[stepIndex(publishJob, /Sign the Linux update manifests/)]
   const statusSign = publishJob.steps[stepIndex(publishJob, /Sign the release guard before it goes up/)]
   const readers = publishJob.steps.filter((item) => /XINGMANG_UPDATE_SIGNING_KEY/.test(YAML.stringify(item)))
-  assert.deepEqual(readers, [step, linuxSign, statusSign])
+  assert.deepEqual(readers, [step, macSign, linuxSign, statusSign])
+})
+
+test('both macOS feeds are signed after artifact collection and checked before any upload, then verified again live', () => {
+  const sign = stepIndex(publishJob, /Sign the macOS update manifests/)
+  const verify = stepIndex(publishJob, /Verify the merged macOS update manifests/)
+  const lastDownload = publishJob.steps.findLastIndex((step) => /actions\/download-artifact@/.test(step.uses || ''))
+  const guard = stepIndex(publishJob, /Refuse to overwrite a version that already shipped/)
+  const manifest = stepIndex(publishJob, /Publish the update manifests/)
+  const live = stepIndex(publishJob, /Re-verify the publisher signatures on the live macOS manifests/)
+  assert.ok(sign > lastDownload && verify > sign && verify < guard)
+  assert.ok(live > manifest && manifest > guard)
+  const signing = publishJob.steps[sign]
+  assert.equal(signing.if, "${{ needs.macos-build.result == 'success' }}")
+  assert.deepEqual(signing.env, { XINGMANG_UPDATE_SIGNING_KEY: '${{ secrets.XINGMANG_UPDATE_SIGNING_KEY }}' })
+  assert.match(signing.run, /set -euo pipefail/)
+  assert.equal(publishJob.steps[verify].env.MACOS_BUILT, signing.if)
+  assert.equal(publishJob.steps[live].if, signing.if)
+  for (const [site, suffix] of [['xm', ''], ['api', '-api']]) {
+    assert.ok(signing.run.includes(`sign --manifest "release-artifacts${suffix}/latest-mac.yml" --site ${site}`))
+    const job = workflow.jobs[`cos-sync${suffix}`]
+    const recover = stepIndex(job, /Read the signed macOS archive/)
+    assert.ok(recover > 0 && recover < stepIndex(job, /sync-manager-release-cos\.cjs/))
+    assert.equal(job.steps[recover].env.EXPECTED_SHA256, '${{ needs.publish.outputs.' + site + '_mac_sha256 }}')
+    assert.match(job.steps[recover].run, new RegExp(`read-macos-manifest\\.sh ${site} archive`))
+  }
+  assert.match(publishJob.steps[verify].run, /update-manifest-signature\.cjs verify --manifest "\$dir\/latest-mac.yml" --site "\$site"/)
+  assert.match(publishJob.steps[live].run, /read-macos-manifest\.sh "\$site" live/)
+  assert.match(publishJob.steps[manifest].run, /read-macos-manifest\.sh "\$site" archive/)
 })
 
 test('both Linux manifests are signed before anything is checked or uploaded, and re-verified live', () => {
@@ -2516,6 +2545,133 @@ const uploadRolloutStep = publishJob.steps.find((step) => /Upload the rollout be
 const { PRESERVE_SYMLINKS, createPinnedWorkspace, createTestSigner } = require('./service-status-signature.test-support.cjs')
 const { inspectStatusSignature, signStatus } = require('./service-status-signature.cjs')
 const rolloutSigner = createTestSigner()
+
+// 受控发布只在 Ubuntu 上跑。显式给出 Git Bash 也可以在 Windows 使用同一份离线夹具。
+const macWorkflowBash = process.platform === 'win32' ? process.env.XINGMANG_TEST_GIT_BASH : SHELL_PATH
+
+test('a two-site macOS publish freezes the signed bytes and both mirrors use those exact archives', {
+  skip: !macWorkflowBash && '需要 Bash，Windows 可指定 XINGMANG_TEST_GIT_BASH',
+}, (t) => {
+  const { createHash } = require('node:crypto')
+  const { releaseArtifactNames } = require('./macos-artifact-names.cjs')
+  const signer = createTestSigner()
+  const workspace = createPinnedWorkspace('xingmang-publish-mac-', [signer.publicKey])
+  t.after(() => fs.rmSync(workspace, { recursive: true, force: true }))
+  const version = '0.2.28'
+  const file = (...parts) => path.join(workspace, ...parts)
+  const hash = (data, algorithm = 'sha256') => createHash(algorithm).update(data).digest(algorithm === 'sha256' ? 'hex' : 'base64')
+  fs.writeFileSync(file('package.json'), JSON.stringify({ version }))
+  const sites = [['xm', ''], ['api', '-api']]
+  for (const [site, suffix] of sites) {
+    const dir = file('release-artifacts' + suffix)
+    fs.mkdirSync(dir)
+    const files = ['arm64', 'x64'].map((arch) => {
+      const url = releaseArtifactNames(version, arch).zip
+      const payload = Buffer.from(site + arch)
+      fs.writeFileSync(path.join(dir, url), payload)
+      return { url, size: payload.length, sha512: hash(payload, 'sha512') }
+    })
+    fs.writeFileSync(path.join(dir, 'latest-mac.yml'), YAML.stringify({
+      version, files, path: files[0].url, sha512: files[0].sha512, minimumSystemVersion: '22.0.0',
+    }))
+  }
+
+  // 子脚本也在离线函数作用域内运行。curl 和 aws 只操作临时目录里的 bucket。
+  const stubs = `
+    set -euo pipefail
+    bash() ( script=$1; shift; source "$script" )
+    node() { "$TEST_NODE" "$@"; }
+    curl() {
+      local dst='' key
+      while [ "$#" -gt 1 ]; do
+        if [ "$1" = --output ]; then dst=$2; shift; fi
+        shift
+      done
+      key=\${1#https://*/}
+      if [ -f "bucket/$key" ]; then cp "bucket/$key" "$dst"; printf 200; else printf 404; fi
+    }
+    aws() {
+      local operation=$2 key='' data='' condition=''
+      if [ "$1 $2" = 's3 cp' ]; then
+        key=\${4#s3://stub/}
+        [[ "$key" != */manifests/* ]] || return 33
+        cp "$3" "bucket/$key"
+        return
+      fi
+      [ "$1" = s3api ] || return 34
+      shift 2
+      while [ "$#" -gt 1 ]; do
+        case "$1" in --key) key=$2 ;; --body) data=$2 ;; --if-none-match) condition=$2 ;; esac
+        shift 2
+      done
+      if [ "$operation" = get-object ]; then cp "bucket/$key" "$1"; return; fi
+      [ "$operation" = put-object ] && [ "$condition" = '*' ] || return 35
+      [ ! -e "bucket/$key" ] || return 36
+      mkdir -p "bucket/$(dirname "$key")"
+      cp "$data" "bucket/$key"
+    }
+  `
+  const env = {
+    PATH: '/usr/bin:/bin', TEST_NODE: process.execPath.replaceAll('\\', '/'), NODE_OPTIONS: PRESERVE_SYMLINKS.join(' '),
+    HOME: workspace, RUNNER_TEMP: '.', GITHUB_OUTPUT: 'out', GITHUB_STEP_SUMMARY: 'summary',
+    GITHUB_SHA: 'test', GITHUB_RUN_ID: '1', GITHUB_RUN_ATTEMPT: '1', PACKAGE_VERSION: version,
+    SITES: 'xm api', OBJECT_PREFIX: 'xingmang-manager', API_OBJECT_PREFIX: 'xingmang-manager-api',
+    R2_ACCOUNT_ID: 'stub', R2_BUCKET: 'stub', PUBLIC_BASE: 'https://example.test/xingmang-manager',
+    API_PUBLIC_BASE: 'https://example.test/xingmang-manager-api', MACOS_BUILT: 'true',
+  }
+  function run(pattern, extra = {}, job = publishJob, shouldPass = true) {
+    const step = job.steps[stepIndex(job, pattern)]
+    const result = spawnSync(macWorkflowBash, ['-c', stubs + '\n' + step.run], {
+      cwd: workspace, encoding: 'utf8', env: { ...env, ...extra }, timeout: 60_000,
+    })
+    assert.ifError(result.error)
+    assert.equal(result.status === 0, shouldPass, result.stdout + result.stderr)
+    return result.stdout + result.stderr
+  }
+  run(/Sign the macOS update manifests/, { XINGMANG_UPDATE_SIGNING_KEY: signer.privateKeyText })
+  run(/Verify the merged macOS update manifests/, { MACOS_BUILT: 'false' }, publishJob, false)
+  run(/Verify the merged macOS update manifests/)
+  const output = fs.readFileSync(file('out'), 'utf8')
+  for (const [site, suffix] of sites) {
+    const digest = hash(fs.readFileSync(file('release-artifacts' + suffix, 'latest-mac.yml')))
+    assert.ok(output.includes(site + '_mac_sha256=' + digest))
+    env[site.toUpperCase() + '_MAC_SHA256'] = digest
+  }
+  const publish = /Publish the update manifests/
+  const upload = /Upload the installers and their blockmaps/
+  run(upload)
+  run(upload)
+  const intel = releaseArtifactNames(version, 'x64').zip
+  const local = file('release-artifacts-api', intel)
+  const original = fs.readFileSync(local)
+  fs.appendFileSync(local, 'different')
+  run(upload, {}, publishJob, false)
+  assert.deepEqual(fs.readFileSync(file('bucket', 'xingmang-manager-api', intel)), original)
+  fs.writeFileSync(local, original)
+  run(publish)
+  run(/Re-verify the publisher signatures on the live macOS manifests/)
+  run(publish) // 同一发布重跑只能读回比对，不能覆盖归档。
+  const archive = (suffix) => file('bucket', 'xingmang-manager' + suffix, 'manifests', version, 'latest-mac.yml')
+  for (const [site, suffix] of sites) {
+    const mirror = workflow.jobs['cos-sync' + suffix]
+    const digest = env[site.toUpperCase() + '_MAC_SHA256']
+    const dir = 'release-artifacts' + suffix
+    assert.ok(mirror.steps.some((step) => step.with?.path === dir && step.with?.name?.startsWith('macos-release')))
+    assert.ok(mirror.steps.some((step) => step.run?.includes('sync-manager-release-cos.cjs --directory ' + dir + ' ')))
+    const dest = file(dir, 'latest-mac.yml')
+    fs.writeFileSync(dest, 'unsigned')
+    run(/Read the signed macOS archive/, { EXPECTED_SHA256: digest }, mirror)
+    assert.deepEqual(fs.readFileSync(dest), fs.readFileSync(archive(suffix)))
+    assert.ok(fs.readFileSync(file('summary'), 'utf8').includes(site + '_mac_sha256=' + digest))
+  }
+  // 归档只改一个空格，文件项签名仍然成立。完整字节摘要与冻结保护都要拒绝它。
+  const target = archive('-api')
+  fs.appendFileSync(target, '\n')
+  const changed = fs.readFileSync(target)
+  run(/Read the signed macOS archive/, { EXPECTED_SHA256: env.API_MAC_SHA256 }, workflow.jobs['cos-sync-api'], false)
+  run(publish, {}, publishJob, false)
+  assert.deepEqual(fs.readFileSync(target), changed)
+})
 const describeRolloutStep = tagJob.steps.find((step) => /Show the approver how far this release will reach/.test(step.name || ''))
 
 test('the rollout is written by the publish job itself, after the installers check out and before the manifests switch', () => {

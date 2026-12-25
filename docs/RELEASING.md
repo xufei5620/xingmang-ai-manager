@@ -445,7 +445,7 @@ yoyo 2026-12-03 选「两包」：每版出星芒站、历史站两套包（第 
 | `R2_BUCKET` | 桶名 | 上传 |
 | `R2_ACCESS_KEY_ID` | R2 凭据 | 上传 |
 | `R2_SECRET_ACCESS_KEY` | R2 凭据 | 上传 |
-| `XINGMANG_UPDATE_SIGNING_KEY` | 更新包签名私钥（Ed25519，PKCS8 DER 的 base64），生成方法见下面「更新包签名」 | 上传前给 Windows 和 Linux 的清单签名、回退时补签；`acceleration-nodes` 给在线加速节点签名；`service-status`、`rollback-release` 和发布作业给状态文件里的撤回名单、分批放量、最低版本签名（`docs/SERVICE-STATUS.md`「发布者签名」） |
+| `XINGMANG_UPDATE_SIGNING_KEY` | 更新包签名私钥（Ed25519，PKCS8 DER 的 base64），生成方法见下面「更新包签名」 | 上传前给 Windows、macOS、Linux 的清单签名，旧版回退按下文限定的范围补签。`acceleration-nodes` 给在线加速节点签名；`service-status`、`rollback-release` 和发布作业给状态文件里的撤回名单、分批放量、最低版本签名（`docs/SERVICE-STATUS.md`「发布者签名」） |
 
 R2 凭据的**权限只给 `xingmang-manager/` 和 `xingmang-manager-api/`（0.2.27 起历史站那套包，见第 5 节「两个站，两套包」）两个前缀的写入**，不要给整桶、不要给删除。
 
@@ -460,17 +460,17 @@ R2 凭据的**权限只给 `xingmang-manager/` 和 `xingmang-manager-api/`（0.2
 
 Windows 安装包没有数字签名，`latest.yml` 又和安装包放在同一个 R2 桶里：只凭清单里的 SHA-512，拿到 R2 上传密钥的人把安装包和清单一起换掉，校验照样通过。Linux 一样：deb 交给系统安装程序以 root 装，dpkg 自己不验签（Debian、Ubuntu 默认 `no-debsig`），`latest-linux.yml`、`latest-linux-arm64.yml` 也和 deb 同放一个桶。所以发布时再加一道我们自己的签名：
 
-- `publish` 作业在上传之前用 `XINGMANG_UPDATE_SIGNING_KEY` 给 `latest.yml` 和 Linux 两份清单的每个文件签名（`scripts/update-manifest-signature.cjs sign --site xm|api`），每一项签两个：
+- `publish` 作业在上传之前用 `XINGMANG_UPDATE_SIGNING_KEY` 给 `latest.yml`、`latest-mac.yml` 和 Linux 两份清单的每个文件签名（`scripts/update-manifest-signature.cjs sign --site xm|api`），每一项签两个：
   - `xingmangSignature`：签「版本号 + 文件地址 + SHA-512」（v1）。0.2.26 及更早的客户端只认它，所以一直照签，老客户端才升得上来。
   - `xingmangSiteSignature`（0.2.27 起）：同样几项再加上站（`xm` 星芒站 / `api` 历史站，v2）。0.2.27 起的客户端只认它，而且只认签着自己那一站的（`package-site.ts`）。两套包版本号、文件名一样，又用同一把钥匙：只签 v1 的话，能往桶里写东西的人把一个站的清单连包拷进另一个站的目录，v1 照样验得过。`--site` 由工作流按目录写死（`release-artifacts` 是 `xm`，`release-artifacts-api` 是 `api`，Linux 只有 `xm`），没给或拼错脚本不签。
 
   签之前先确认这把私钥对应的公钥在客户端内置名单里（`electron/update-package-signature.ts` 的 `updateSigningPublicKeys`），对不上直接失败，免得发出一版全体新客户端都拒装的包。
 - 客户端（Windows 从接上验签的 0.2.18 起，Linux 从第一次对外发的那一版起）下载完先核 SHA-512，再核签名；缺签名、签名不对、本机没配公钥，一律拒装。0.2.27 起只核分站签名：只带 v1 的、签的是另一站的（错误码 `UPDATE_SIGNATURE_OTHER_SITE`，客户看到的字跟签名不对一样）都拒装。线上的清单发完后各自再下载按自己那一站验一次两个签名。
 - 私钥只在 release 环境的 secret 里，从不进桶。所以就算 R2 上传密钥泄露，别人传上去的包也签不出客户端认的签名。
-- macOS 不签：Squirrel.Mac 已经按已装应用钉住的发布证书验苹果签名，那张证书的私钥同样只在 release 环境里，再加一道挡的是同一件事。
+- 0.2.28 起，macOS 在合并并改成最终 ZIP 文件名后，对两站各自清单中的 arm64 和 x64 逐项双签。归档、根清单与 COS 同步都要按站复核双签和完整清单的 SHA-256。0.2.28 客户端仍由 Squirrel.Mac 按已装应用的发布证书验包。
 - Linux 的 deb 本身不另签：dpkg 装包时不看包内签名，签了也没人核；更新这条路由上面的清单签名挡住，客户第一次从教程站下载的 deb 和 Windows 安装包一样，没有发布者签名可核。客户端认不认签名由 `update-package-signature.ts` 的 `shouldVerifyUpdateSignature` 决定。
 - 状态文件 `service-status.json` 里的撤回名单、分批放量、最低版本（连同 `updatedAt`）也用这把钥匙签（D85，2026-11-20 起）：撤回名单能让客户端「退回」旧版，拿到 R2 上传密钥的人不用私钥就能把当前版本写进去、再换上一份真签过名的旧清单。写这份文件的三处（`service-status`、`rollback-release`、`publish` 作业写分批放量那一步）上传前都签，0.2.25 起的客户端验不过就当这几项没读到，细节见 `docs/SERVICE-STATUS.md`「发布者签名」。
-- 回退（`rollback-release`）时，Windows 和 Linux 的备份清单本来就带两个签名的只验签；加签名之前发的老版本备份没有签名，要和 GitHub Release 上同版本的安装包（`*Setup.exe` / `*.deb`）逐字节对上才补签两个。0.2.18～0.2.26 的星芒站备份只带 v1：v1 先验过，再同样对过 GitHub Release（那里只放星芒站那套，对上了也就证明是星芒站的包）才补上 `xm` 的分站签名，原来的 v1 一个字节不动。Linux 从第一次对外发起就带签名，正常只走验签。GitHub Release 上找不到那个安装包时原样退回并给一条黄色提示：老客户端照样退得回去，认签名（或认分站签名）的新客户端停在被撤回的版本上。历史站的备份从 0.2.27 起发布时就带两个签名，只验签、不补签。
+- 回退（`rollback-release`）时，退到 0.2.28 的 Windows 清单和所有要切换的 Mac 清单均只验签，缺签停止。其他版本的 Windows 和 Linux 双签档案也只验签。加签名之前发的老版本备份没有签名，要和 GitHub Release 上同版本的安装包（`*Setup.exe` / `*.deb`）逐字节对上才补签两个。0.2.18～0.2.26 的星芒站备份只带 v1：v1 先验过，再同样对过 GitHub Release（那里只放星芒站那套，对上了也就证明是星芒站的包）才补上 `xm` 的分站签名，原来的 v1 一个字节不动。Linux 从第一次对外发起就带签名，正常只走验签。GitHub Release 上找不到那个安装包时原样退回并给一条黄色提示：老客户端照样退得回去，认签名（或认分站签名）的新客户端停在被撤回的版本上。历史站的备份从 0.2.27 起发布时就带两个签名，只验签、不补签。
 
 **生成密钥（只做一次，在产品所有者自己的电脑上做）。** 私钥绝不能出现在聊天、工单、邮件或仓库里。
 
@@ -543,7 +543,8 @@ Windows 首先按当前用户调用 `Add-AppxPackage`。只有错误详情明确
 
 - 打开后查一次：主界面出来以后才查，不在启动页等。「启动时检查新版本」默认开，关掉的只是这次检查。8 秒没查完，界面说「网络有点慢……在后台接着查」，请求接着跑；一个字节也收不到满 45 秒才掐掉，下次检查重新发。开机自启那次，等用户第一次打开窗口、或者启动满 3 分钟再查。
 - 运行期间每 3 小时查一次，不管「启动时检查新版本」开没开。已经下好一版（包括装失败）时只看更新目录上有没有比它新的：有、而且「自动更新」开着，就丢掉手里那份、在后台下新的（日志 `download.superseded`）。换之前先量盘，按下载前量盘的同一个算法（安装包的 3 倍、至少 300 MB）不够就不换，手里那份照旧能装（日志 `download.skipped.disk`，深查 Z-1）；手里那份够不上最低版本时照样换。一样新、没查成，或者正在装、开机装正在倒数、Mac 这次已经交给 Squirrel 装过、跳框正问着装不装，都原样留着手里那份，界面不闪「正在检查」。撤回名单和分批放量照旧管这一次。以前这时干脆不查，一直开着不退出的电脑拿着最早下好的那一版，退出时、强制更新门里装上的还是它，得再升一轮。
-- 状态文件（`service-status.json`，见 `docs/SERVICE-STATUS.md`）打开时读一次，之后每 15 分钟一次（维护中 5 分钟）。它把 `minimumVersion` 抬到当前版本以上时，马上补查一次；手里已经下好、却够不上新的最低版本的，也马上看一次更新目录，换下够得上的那一版（「自动更新」关着也换，换完由客户在强制更新门里点「立即更新」下）。
+- 状态文件（`service-status.json`，见 `docs/SERVICE-STATUS.md`）打开时读一次，之后每 15 分钟一次（维护中 5 分钟）。它把 `minimumVersion` 抬到当前版本以上时，还没检查、上次没查到新版或更新出错的电脑会马上补查一次。查到新版时「自动更新」还开着就接着下载，关着就等客户点「立即更新」。手里已经下好、却够不上新的最低版本的，也马上看一次更新目录，换下更新的那一版（「自动更新」关着也换，换完由客户在强制更新门里点「立即更新」下）。
+- 本机最低版本要求生效后，普通更新包低于该要求就不交给安装器。开机、退出和闲时都不装，Windows 在安装前复核文件后再核对版本。复查已下载的包时只显示检查进度，没找到符合要求的版本就让客户继续使用，后续手动或定时检查找到达标版本再提示更新。已交给安装器的包不强行撤回。撤回坏版本后退回旧版仍走原规则。
 
 **下载**
 
@@ -629,6 +630,7 @@ npm run update:verify-feed -- http://127.0.0.1:8123/ --allow-local --platform=wi
 另外要知道的：
 
 - 0.2.27 起两个站各有各的清单、备份和状态文件，service-status 和 rollback-release 都多了一项「改哪套包」/「退哪套包」，默认两套一起（`docs/SERVICE-STATUS.md`「两个站各一份」）。历史站的备份从 0.2.27 起才有。
+- 退到 0.2.28 时，Windows、Mac 任一待切换平台缺少该站归档都必须停止。凡需回退 Mac，按站从当时的发布作业摘要查出 `xm_mac_sha256` 和 `api_mac_sha256`，在 `rollback-release` 填写对应值。只填需切换 Mac 的站点。旧 Mac 清单未双签时禁止临时补签。详见[经典版回退验收](ROLLBACK-0.2.28.md)。
 
 - 0.2.18 起的 Windows 客户端只装带发布者签名的包（第 5 节「更新包签名」）。退回到加签名之前发的版本（0.2.15 及更早）时，`rollback-release` 拿 GitHub Release 上同版本的 `Setup.exe` 逐字节对上才补签；Release 上没有那个安装包就原样退回，这些客户端会停在被撤回的版本上等修好版。
 - 安装教程页的下载（腾讯云 COS）跟着撤回名单走（#961）：撤回或回退以后点一次教程站的 `sites`（步骤见 `docs/SERVICE-STATUS.md`「坏版本回退」），新客户会拿到上一个没被撤回的版本；COS 下载清单只记最近 3 个旧版本，一个都不能给时下载页显示「准备中」。不点的话要等下一次定时运行，最长约 12 小时。

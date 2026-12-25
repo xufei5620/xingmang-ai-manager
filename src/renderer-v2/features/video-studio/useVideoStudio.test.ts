@@ -5,6 +5,8 @@ import { createVideoStudioProject, type VideoStudioProject } from './project'
 import {
   canUseVideoStudioStreamCompose,
   runVideoStudioCompose,
+  settleShot,
+  videoStudioErrorMessage,
   type VideoStudioComposeRunOptions,
   type VideoStudioComposeState,
 } from './useVideoStudio'
@@ -88,6 +90,18 @@ function makeStreamBridge(files: ReadonlyMap<string, Uint8Array>, maximumChunkBy
 
   return { bridge, writtenChunks, abortedSessions, finishedSessions, readRanges, readMusicRanges, readAiVideoClip, readVideoStudioMusic, storeVideoStudioExport }
 }
+
+describe('video studio recovery', () => {
+  it('retains the original id and Chinese recovery notice even when the earlier submission is unconfirmed', () => {
+    const shot = { id: 'a', prompt: '橘猫', caption: '', status: 'generating' as const, requestId: 'old' }
+    for (const text of ['这笔作品待核对，已保留原记录。请勿重新提交，以免重复扣费。', '正在找回这笔作品，请稍后查看。无须重新提交。']) {
+      const message = videoStudioErrorMessage(new Error(text))
+      expect(settleShot(shot, message)).toMatchObject({ requestId: 'old', status: 'failed', error: text })
+      expect(settleShot({ ...shot, unconfirmed: true }, message)).toMatchObject({ requestId: 'old', unconfirmed: true, status: 'failed', error: text })
+    }
+    expect(settleShot({ ...shot, unconfirmed: true })).toMatchObject({ requestId: 'old', unconfirmed: true, status: 'failed' })
+  })
+})
 
 describe('useVideoStudio streaming compose wiring (Phase 3 -> Phase 4)', () => {
   it('auto-detects streaming compose capability with and without background music', () => {

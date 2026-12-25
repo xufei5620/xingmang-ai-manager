@@ -30,6 +30,19 @@ describe('main window video request parsers', () => {
       .toMatchObject({ mode: 'i2va', resolution: '720p', aspectRatio: '9:16', promptOptimization: false })
   })
 
+  it('accepts a strict retry flag only in the main window without relaxing the video field list', () => {
+    expect(parseAiVideoGenerateInput(generate)).toStrictEqual(generate)
+    for (const recoveryRetry of [true, false]) {
+      const input = { ...generate, recoveryRetry }
+      expect(parseAiVideoGenerateInput(input)).toStrictEqual(input)
+      expect(() => parseCanvasVideoGenerateInput(input)).toThrow('画布视频请求包含未知字段')
+      expect(() => parseAiVideoGenerateInput({ ...input, expectedUserId: 9 })).toThrow('视频请求包含未知字段')
+    }
+    for (const recoveryRetry of [null, undefined, 'true', 'false', 1, 0, {}, []]) {
+      expect(() => parseAiVideoGenerateInput({ ...generate, recoveryRetry })).toThrow('视频重试标记格式错误')
+    }
+  })
+
   it('refuses the canvas-only references, account fields and bad values with the main window wording', () => {
     for (const [input, message] of [
       [null, '视频请求格式错误'],

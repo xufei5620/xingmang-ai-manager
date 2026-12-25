@@ -10,6 +10,7 @@ const YAML = require('yaml')
 const { spawnSync } = require('node:child_process')
 const { RollbackInputError, inspectBackup, manifestVersion, planPlatform, requirePlainVersion, verifyBackup } = require('./rollback-release.cjs')
 const { SITE_SIGNATURE_FIELD, signManifestText, verifyManifestText } = require('./update-manifest-signature.cjs')
+const { releaseArtifactNames } = require('./macos-artifact-names.cjs')
 const { SIGNATURE_FIELD } = require('./service-status-signature.cjs')
 
 const root = path.resolve(__dirname, '..')
@@ -78,6 +79,19 @@ test('the rollback workflow checks everything first, withdraws the bad version, 
     assert.doesNotMatch(String(step.run ?? ''), /\$\{\{\s*(inputs|github\.event)\./, `${step.name} must read inputs through env`)
     if (step.name && !/Withdraw|Put the backup/.test(step.name)) assert.doesNotMatch(String(step.run ?? ''), /aws s3 cp/)
   }
+})
+
+test('the release environment supplies the expected Mac archive digests to the read-only plan per site', () => {
+  const workflow = YAML.parse(fs.readFileSync(path.join(root, '.github', 'workflows', 'rollback-release.yml'), 'utf8'))
+  const plan = workflow.jobs.rollback.steps.find((step) => step.id === 'plan')
+  for (const site of ['xm', 'api']) {
+    const input = `${site}_mac_sha256`
+    assert.equal(workflow.on.workflow_dispatch.inputs[input]?.type, 'string')
+    assert.equal(workflow.on.workflow_dispatch.inputs[input].required, false)
+    assert.equal(plan.env[input.toUpperCase()], '${{ inputs.' + input + ' }}')
+  }
+  assert.match(plan.run, /node scripts\/update-manifest-signature\.cjs verify --manifest "\$restore\/\$manifest" --site "\$site"/)
+  assert.doesNotMatch(plan.run, /update-manifest-signature\.cjs sign\b/)
 })
 
 // #494：一个假的更新目录，只在本机回环地址上，不碰线上。
@@ -184,8 +198,16 @@ test('a platform already on the target version is skipped instead of blocking th
 
 // 星芒站那套在 xingmang-manager/，历史站那套在 xingmang-manager-api/（0.2.27 起，yoyo 2026-12-03 选「两包」）。
 // 缺省只退星芒站，跟加站以前的用例一样；history* 是历史站那边的线上清单和备份，它的备份缺省带签名。
-// signedBackups 为 true 是 0.2.27 起发的备份（两个签名都有），'legacy' 是 0.2.18～0.2.26 发的（只有老格式签名）。
-function runPlanStep({ live = {}, backups = {}, releaseAssets, signedBackups = false, sites = 'xm', historyLive = {}, historyBackups = {}, historySignedBackups = true }) {
+// Windows/Linux 的 signedBackups 为 true 时带两签，'legacy' 时只有老格式签名。Mac 只允许预签原件。
+// Windows 也能用本机的 Git Bash 跑真实预检步骤，其他依赖 /bin/bash 的用例照旧只在 POSIX 跑。
+const planBash = process.platform === 'win32' ? process.env.XINGMANG_TEST_GIT_BASH : '/bin/bash'
+const planOnly = { skip: planBash ? false : '预检需 Bash，Windows 可指定 XINGMANG_TEST_GIT_BASH' }
+
+function runPlanStep({
+  live = {}, backups = {}, releaseAssets, signedBackups = false, sites = 'xm',
+  historyLive = {}, historyBackups = {}, historySignedBackups = true, target = '0.2.10',
+  macSha256 = {}, editMacBackup = (text) => text,
+}) {
   const workflow = YAML.parse(fs.readFileSync(path.join(root, '.github', 'workflows', 'rollback-release.yml'), 'utf8'))
   const step = workflow.jobs.rollback.steps.find((entry) => /Check the backups/.test(String(entry.name)))
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-rollback-plan-'))
@@ -197,10 +219,8 @@ function runPlanStep({ live = {}, backups = {}, releaseAssets, signedBackups = f
   const electron = path.join(workspace, 'electron')
   const assets = path.join(workspace, 'assets')
   for (const directory of [bin, scripts, feed, historyFeed, electron, assets]) fs.mkdirSync(directory, { recursive: true })
-  fs.symlinkSync(path.join(root, 'node_modules'), path.join(workspace, 'node_modules'))
-  // Windows 和 Linux 的清单在 verify 之后要过更新包签名：真脚本照原样用，只把它读公钥的
-  // 那个客户端源码换成一份只钉着本次临时公钥的，私钥经 secret 同名的环境变量交给它。
-  for (const name of ['update-manifest-signature.cjs', 'update-release-utils.cjs', 'macos-artifact-names.cjs', 'linux-artifact-names.cjs']) {
+  // 真脚本照原样用，只把公钥来源换成本次的临时公钥，私钥经 secret 同名的环境变量交给它。
+  for (const name of ['rollback-release.cjs', 'update-manifest-signature.cjs', 'update-release-utils.cjs', 'macos-artifact-names.cjs', 'linux-artifact-names.cjs', 'merge-macos-free-artifacts.cjs']) {
     fs.copyFileSync(path.join(root, 'scripts', name), path.join(scripts, name))
   }
   const { privateKey, publicKey } = generateKeyPairSync('ed25519')
@@ -214,36 +234,44 @@ function runPlanStep({ live = {}, backups = {}, releaseAssets, signedBackups = f
   const gh = path.join(bin, 'gh')
   const ghLog = path.join(workspace, 'gh.log')
   fs.writeFileSync(gh, `#!/bin/bash
-printf '%s\\n' "$*" >> ${JSON.stringify(ghLog)}
+printf '%s\\n' "$*" >> gh.log
 dir=''
 while [ "$#" -gt 0 ]; do
   if [ "$1" = '--dir' ]; then dir=$2; shift; fi
   shift
 done
 mkdir -p "$dir"
-cp ${JSON.stringify(assets)}/* "$dir"/ 2> /dev/null || exit 1
+cp assets/* "$dir"/ 2> /dev/null || exit 1
 `)
   fs.chmodSync(gh, 0o755)
-  // verify 要从更新目录完整下载安装包，那一半已由上面的用例在本机回环地址上验过；这里
-  // 只看两个平台各自走哪条路，所以 verify 换成记一笔，其余命令照原样交给真脚本。
-  fs.writeFileSync(path.join(scripts, 'rollback-release.cjs'), `const real = ${JSON.stringify(path.join(root, 'scripts', 'rollback-release.cjs'))}
-if (require.main !== module) { module.exports = require(real); return }
-const { spawnSync } = require('node:child_process')
+  // 只替换下载，不替换 verify。两站各自的 ZIP 字节及每一份 blockmap 都要经过发布脚本的原校验。
+  fs.writeFileSync(path.join(workspace, 'fake-fetch.cjs'), `const fs = require('node:fs')
 const args = process.argv.slice(2)
-if (args[0] === 'verify') { console.log('VERIFY ' + args[args.indexOf('--name') + 1] + ' ' + args[args.indexOf('--base') + 1]); process.exit(0) }
-const result = spawnSync(process.execPath, [real, ...args], { stdio: 'inherit' })
-process.exit(result.status ?? 1)
+if (args[0] === 'verify' && args.includes('--name')) console.log('VERIFY ' + args[args.indexOf('--name') + 1] + ' ' + args[args.indexOf('--base') + 1])
+global.fetch = async (url) => {
+  const request = new URL(url)
+  if (request.origin !== 'https://updates.example.test') throw new Error('unexpected host')
+  const file = 'served' + request.pathname
+  const response = fs.existsSync(file) ? new Response(fs.readFileSync(file)) : new Response(null, { status: 404 })
+  return Object.defineProperty(response, 'url', { value: request.href })
+}
 `)
+  const macArchives = {}
   for (const [directory, liveSet, backupSet, signed, site] of [[feed, live, backups, signedBackups, 'xm'], [historyFeed, historyLive, historyBackups, historySignedBackups, 'api']]) {
-    for (const [name, version] of Object.entries(liveSet)) fs.writeFileSync(path.join(directory, name), fs.readFileSync(writeManifestFile(workspace, version, name)))
+    for (const [name, version] of Object.entries(liveSet)) fs.writeFileSync(path.join(directory, name), manifestFixture(version, name, site))
     for (const [name, version] of Object.entries(backupSet)) {
       fs.mkdirSync(path.join(directory, 'manifests', version), { recursive: true })
-      const text = fs.readFileSync(writeManifestFile(workspace, version, name), 'utf8')
-      // 接上签名以后发的版本，备份里存的就是发布时签过名的那一份。
-      const stored = signed && name !== 'latest-mac.yml' ? signManifestText(text, privateKey, [pinned], { name, site }) : text
-      fs.writeFileSync(path.join(directory, 'manifests', version, name), signed === 'legacy' ? withoutSiteSignature(stored) : stored)
+      const text = manifestFixture(version, name, site, directory)
+      let stored = signed || name === 'latest-mac.yml' ? signManifestText(text, privateKey, [pinned], { name, site }) : text
+      if (name === 'latest-mac.yml') {
+        // 先冻结可信记录，再模拟下载时的字节变化。
+        macArchives[site] = stored
+        stored = editMacBackup(stored, site, directory)
+      } else if (signed === 'legacy') stored = withoutSiteSignature(stored)
+      fs.writeFileSync(path.join(directory, 'manifests', version, name), stored)
     }
   }
+  const digest = (site) => macSha256[site] ?? (macArchives[site] ? createHash('sha256').update(macArchives[site]).digest('hex') : '')
   // 最后一个参数是地址，去掉主机后在 served 里按目录找，没有就是 404；每个地址记一笔。
   const curl = path.join(bin, 'curl')
   const curlLog = path.join(workspace, 'curl.log')
@@ -253,23 +281,33 @@ while [ "$#" -gt 1 ]; do
   if [ "$1" = '--output' ]; then output=$2; shift; fi
   shift
 done
-printf '%s\\n' "$1" >> ${JSON.stringify(curlLog)}
-file=${JSON.stringify(served)}/\${1#https://updates.example.test/}
+printf '%s\\n' "$1" >> curl.log
+file=served/\${1#https://updates.example.test/}
 if [ -f "$file" ]; then cp "$file" "$output"; printf 200; else printf 404; fi
 `)
   fs.chmodSync(curl, 0o755)
-  const result = spawnSync('/bin/bash', ['-c', step.run], {
+  // Git Bash 启动时可能把自己的 curl 放到 PATH 最前面。显式绑定本地替身，不向外发请求。
+  const offlinePlan = `curl() { /bin/bash ./bin/curl "$@"; }
+gh() { /bin/bash ./bin/gh "$@"; }
+node() { "$TEST_NODE" "$@"; }
+${step.run}`
+  const result = spawnSync(planBash, ['-c', offlinePlan], {
     cwd: workspace,
     encoding: 'utf8',
     env: {
-      PATH: `${bin}:${path.dirname(process.execPath)}:/usr/bin:/bin`,
+      PATH: process.platform === 'win32' ? path.resolve(path.dirname(planBash), '../usr/bin') : '/usr/bin:/bin',
+      TEST_NODE: process.execPath.replaceAll('\\', '/'),
+      NODE_PATH: path.join(root, 'node_modules'),
+      NODE_OPTIONS: '--require=./fake-fetch.cjs',
       HOME: workspace,
-      RUNNER_TEMP: workspace,
-      GITHUB_OUTPUT: path.join(workspace, 'output'),
+      RUNNER_TEMP: '.',
+      GITHUB_OUTPUT: 'output',
       SITES: sites,
       PUBLIC_BASE: 'https://updates.example.test/xingmang-manager',
       API_PUBLIC_BASE: 'https://updates.example.test/xingmang-manager-api',
-      TO_VERSION: '0.2.10',
+      TO_VERSION: target,
+      XM_MAC_SHA256: digest('xm'),
+      API_MAC_SHA256: digest('api'),
       GITHUB_REPOSITORY: 'xufei5620/xingmang-ai-manager',
       XINGMANG_UPDATE_SIGNING_KEY: privateKey.export({ format: 'der', type: 'pkcs8' }).toString('base64'),
     },
@@ -286,7 +324,7 @@ if [ -f "$file" ]; then cp "$file" "$output"; printf 200; else printf 404; fi
   const requests = fs.existsSync(curlLog) ? fs.readFileSync(curlLog, 'utf8') : ''
   const ghCalls = fs.existsSync(ghLog) ? fs.readFileSync(ghLog, 'utf8').trim().split('\n').filter(Boolean) : []
   fs.rmSync(workspace, { recursive: true, force: true })
-  return { status: result.status, log: result.stdout + result.stderr, outputs, restored: restoredFiles['latest.yml'] ?? null, restoredFiles, historyRestoredFiles, requests, ghCalls, pinned }
+  return { status: result.status, log: result.stdout + result.stderr, outputs, restored: restoredFiles['latest.yml'] ?? null, restoredFiles, historyRestoredFiles, requests, ghCalls, pinned, macArchives }
 }
 
 // 0.2.18～0.2.26 发布时签出来的样子：只有老格式签名。
@@ -298,22 +336,170 @@ function withoutSiteSignature(text) {
 
 const FIXTURE_INSTALLERS = {
   'latest.yml': (version) => `XingMang-AI-Manager-${version}-Setup.exe`,
-  'latest-mac.yml': (version) => `XingMang-AI-Manager-${version}-arm64-mac.zip`,
+  'latest-mac.yml': (version) => releaseArtifactNames(version, 'arm64').zip,
   'latest-linux.yml': (version) => `xingmang-ai-manager_${version}_amd64.deb`,
   'latest-linux-arm64.yml': (version) => `xingmang-ai-manager_${version}_arm64.deb`,
 }
 
-function writeManifestFile(workspace, version, name) {
-  const target = path.join(workspace, `fixture-${version}-${name}`)
-  const file = FIXTURE_INSTALLERS[name](version)
-  const sha512 = createHash('sha512').update(version).digest('base64')
-  fs.writeFileSync(target, YAML.stringify({ version, files: [{ url: file, sha512, size: 10 }], path: file, sha512, releaseDate: '2026-09-23T00:00:00.000Z' }))
-  return target
+function manifestFixture(version, name, site, directory) {
+  const mac = name === 'latest-mac.yml'
+  const urls = mac ? ['arm64', 'x64'].map((arch) => releaseArtifactNames(version, arch).zip) : [FIXTURE_INSTALLERS[name](version)]
+  const files = urls.map((url) => {
+    const bytes = Buffer.from(mac ? `${site} ${url}` : version)
+    if (directory) {
+      fs.writeFileSync(path.join(directory, url), bytes)
+      if (!url.endsWith('.deb')) fs.writeFileSync(path.join(directory, url + '.blockmap'), zlib.gzipSync(JSON.stringify({
+        version: '2', files: [{ name: 'file', offset: 0, sizes: [bytes.length], checksums: ['AAAA'] }],
+      })))
+    }
+    return { url, sha512: createHash('sha512').update(bytes).digest('base64'), size: bytes.length }
+  })
+  return YAML.stringify({
+    version, ...(mac ? { minimumSystemVersion: '22.0.0' } : {}), files,
+    path: files[0].url, sha512: files[0].sha512, releaseDate: '2026-09-23T00:00:00.000Z',
+  })
 }
 
 const posixOnly = { skip: process.platform === 'win32' ? '工作流步骤是 bash，只在 POSIX 上跑' : false }
 
-test('the rollback plan skips a platform already on the target and still rolls back the other', posixOnly, () => {
+const classicMacPlan = {
+  target: '0.2.28',
+  sites: 'xm api',
+  live: { 'latest-mac.yml': '1.0.0' },
+  backups: { 'latest-mac.yml': '0.2.28' },
+  historyLive: { 'latest-mac.yml': '1.0.0' },
+  historyBackups: { 'latest-mac.yml': '0.2.28' },
+}
+
+test('only verifies pre-signed Windows 0.2.28 archives at both sites alongside their Mac archives', planOnly, () => {
+  const live = { 'latest.yml': '1.0.0', ...classicMacPlan.live }
+  const backups = { 'latest.yml': '0.2.28', ...classicMacPlan.backups }
+  const run = runPlanStep({
+    ...classicMacPlan, live, backups, signedBackups: true, historyLive: live, historyBackups: backups,
+  })
+  assert.equal(run.status, 0, run.log)
+  assert.deepEqual(run.ghCalls, [])
+  assert.match(run.outputs, /^platforms= latest\.yml latest-mac\.yml$/m)
+  assert.match(run.outputs, /^api_platforms= latest\.yml latest-mac\.yml$/m)
+  for (const [site, restored] of [['xm', run.restoredFiles], ['api', run.historyRestoredFiles]]) {
+    assert.ok(run.log.includes(`restore/${site}/latest.yml：1 个文件签名校验通过`), run.log)
+    assert.equal(verifyManifestText(restored['latest.yml'], [run.pinned], { site }), 1)
+    assert.equal(restored['latest-mac.yml'], run.macArchives[site])
+  }
+})
+
+test('stops before any write when a Windows 0.2.28 backup or either signature is missing, even with matching GitHub assets', planOnly, () => {
+  const live = { 'latest.yml': '1.0.0' }
+  const backups = { 'latest.yml': '0.2.28' }
+  for (const [options, reason] of [
+    [{ signedBackups: false }, /没有发布者签名/],
+    [{ signedBackups: 'legacy' }, /没有分站签名/],
+    [{ historySignedBackups: false }, /没有发布者签名/],
+    [{ backups: {} }, /::error::没有 0\.2\.28 的 latest\.yml 备份/],
+    [{ historyBackups: {} }, /::error::历史站没有 0\.2\.28 的 latest\.yml 备份/],
+  ]) {
+    const run = runPlanStep({
+      target: '0.2.28', sites: 'xm api', live, backups, signedBackups: true,
+      historyLive: live, historyBackups: backups, ...options,
+    })
+    assert.notEqual(run.status, 0)
+    assert.match(run.log, reason)
+    assert.deepEqual(run.ghCalls, [])
+    assert.equal(run.outputs, '')
+  }
+})
+
+test('restores both classic Mac archives byte for byte after verifying both ZIPs and both signatures per site', planOnly, () => {
+  const run = runPlanStep(classicMacPlan)
+  assert.equal(run.status, 0, run.log)
+  assert.deepEqual(run.ghCalls, [])
+  assert.match(run.outputs, /^platforms= latest-mac\.yml$/m)
+  assert.match(run.outputs, /^api_platforms= latest-mac\.yml$/m)
+  assert.notEqual(run.macArchives.xm, run.macArchives.api)
+  for (const [site, restored] of [['xm', run.restoredFiles], ['api', run.historyRestoredFiles]]) {
+    const name = 'latest-mac.yml'
+    assert.equal(restored[name], run.macArchives[site])
+    assert.equal(verifyManifestText(restored[name], [run.pinned], { name, site }), 2)
+    assert.ok(run.log.includes(`restore/${site}/${name}：2 个文件签名校验通过`), run.log)
+  }
+})
+
+test('requires the trusted digest only for a Mac that needs restoring and never accepts changed YAML bytes', planOnly, () => {
+  const skipped = runPlanStep({
+    ...classicMacPlan, historyLive: { 'latest-mac.yml': '0.2.28' }, historyBackups: {}, macSha256: { api: '' },
+  })
+  assert.equal(skipped.status, 0, skipped.log)
+  assert.match(skipped.outputs, /^api_platforms=$/m)
+  assert.doesNotMatch(skipped.requests, /xingmang-manager-api\/manifests/)
+
+  for (const options of [
+    { macSha256: { xm: '' } },
+    { macSha256: { api: '0'.repeat(64) } },
+    { editMacBackup: (text, site) => site === 'api' ? text + '\n' : text },
+  ]) {
+    const run = runPlanStep({ ...classicMacPlan, ...options })
+    assert.notEqual(run.status, 0)
+    assert.match(run.log, /::error::.*SHA-256/)
+    assert.equal(run.outputs, '')
+    assert.deepEqual(run.ghCalls, [])
+  }
+})
+
+test('stops the entire classic rollback when the second site has no Mac backup', planOnly, () => {
+  const run = runPlanStep({ ...classicMacPlan, historyBackups: {} })
+  assert.notEqual(run.status, 0)
+  assert.match(run.log, /::error::历史站没有 0\.2\.28 的 latest-mac\.yml 备份/)
+  assert.equal(run.outputs, '')
+})
+
+test('never repairs a missing or wrong-site signature or accepts a different classic Darwin floor', planOnly, () => {
+  let xmArchive
+  for (const [editMacBackup, reason] of [
+    [(text) => {
+      const document = YAML.parse(text)
+      delete document.files[1].xingmangSignature
+      return YAML.stringify(document)
+    }, /没有发布者签名/],
+    [(text) => withoutSiteSignature(text), /没有分站签名/],
+    [(text) => text.replace('minimumSystemVersion: 22.0.0', 'minimumSystemVersion: 22.5.0'), /minimumSystemVersion/],
+    [(text, site) => {
+      if (site === 'xm') xmArchive = text
+      return xmArchive
+    }, /签的是星芒站那套包/],
+  ]) {
+    const run = runPlanStep({ ...classicMacPlan, editMacBackup })
+    assert.notEqual(run.status, 0)
+    assert.match(run.log, reason)
+    assert.deepEqual(run.ghCalls, [])
+    assert.equal(run.outputs, '')
+  }
+})
+
+test('rejects a changed Intel ZIP or a missing Intel blockmap even if both site signatures and digests match', planOnly, () => {
+  const intel = releaseArtifactNames('0.2.28', 'x64')
+  for (const [damage, reason] of [
+    [(directory) => {
+      const file = path.join(directory, intel.zip)
+      const bytes = fs.readFileSync(file)
+      bytes[0] ^= 0xff
+      fs.writeFileSync(file, bytes)
+    }, /Intel-x64\.zip 远端 SHA-512 不匹配/],
+    [(directory) => fs.unlinkSync(path.join(directory, intel.blockmap)), /Intel-x64\.zip\.blockmap 返回 HTTP 404/],
+  ]) {
+    const run = runPlanStep({
+      ...classicMacPlan,
+      editMacBackup(text, site, directory) {
+        if (site === 'api') damage(directory)
+        return text
+      },
+    })
+    assert.notEqual(run.status, 0)
+    assert.match(run.log, reason)
+    assert.equal(run.outputs, '')
+  }
+})
+
+test('the rollback plan skips a platform already on the target and still rolls back the other', planOnly, () => {
   const run = runPlanStep({
     live: { 'latest.yml': '0.2.10', 'latest-mac.yml': '0.2.11' },
     backups: { 'latest.yml': '0.2.10', 'latest-mac.yml': '0.2.10' },
@@ -321,13 +507,14 @@ test('the rollback plan skips a platform already on the target and still rolls b
   assert.equal(run.status, 0, run.log)
   assert.match(run.log, /latest\.yml：线上已经是 0\.2\.10，这个平台不用退回/)
   assert.match(run.log, /VERIFY latest-mac\.yml/)
+  assert.match(run.log, /latest-mac\.yml：2 个文件签名校验通过/)
   assert.doesNotMatch(run.log, /VERIFY latest\.yml/)
   assert.match(run.outputs, /^platforms= latest-mac\.yml$/m)
   // 只撤回真正退回的那一边的线上版本。
   assert.match(run.outputs, /^withdrawn=0\.2\.11 $/m)
 })
 
-test('the rollback plan stops when no platform needs rolling back or one is older than the target', posixOnly, () => {
+test('the rollback plan stops when no platform needs rolling back or one is older than the target', planOnly, () => {
   const nothing = runPlanStep({
     live: { 'latest.yml': '0.2.10', 'latest-mac.yml': '0.2.10' },
     backups: { 'latest.yml': '0.2.10', 'latest-mac.yml': '0.2.10' },
@@ -343,7 +530,7 @@ test('the rollback plan stops when no platform needs rolling back or one is olde
   assert.equal(older.outputs, '')
 })
 
-test('the rollback plan rolls Linux back with the others and leaves it alone when it never shipped', posixOnly, () => {
+test('the rollback plan rolls Linux back with the others and leaves it alone when it never shipped', planOnly, () => {
   const all = runPlanStep({
     live: { 'latest.yml': '0.2.11', 'latest-mac.yml': '0.2.11', 'latest-linux.yml': '0.2.11', 'latest-linux-arm64.yml': '0.2.11' },
     backups: { 'latest.yml': '0.2.10', 'latest-mac.yml': '0.2.10', 'latest-linux.yml': '0.2.10', 'latest-linux-arm64.yml': '0.2.10' },
@@ -405,7 +592,7 @@ test('after a rollback each restored platform is re-verified, and Linux is never
   assert.deepEqual(runReverifyStep('', { sites: 'xm api', historyPlatforms: ' latest-mac.yml' }), [verify('macos', 'api')])
 })
 
-test('a Windows rollback to a pre-signature version is re-signed once GitHub Release has the same installer', posixOnly, () => {
+test('a Windows rollback to a pre-signature version is re-signed once GitHub Release has the same installer', planOnly, () => {
   const run = runPlanStep({
     live: { 'latest.yml': '0.2.11', 'latest-mac.yml': '0.2.10' },
     backups: { 'latest.yml': '0.2.10', 'latest-mac.yml': '0.2.10' },
@@ -417,7 +604,7 @@ test('a Windows rollback to a pre-signature version is re-signed once GitHub Rel
   assert.equal(verifyManifestText(run.restored, [run.pinned], { site: 'xm' }), 1)
 })
 
-test('a Windows rollback to an old-format signed version gets the site signature once GitHub Release has the same installer', posixOnly, () => {
+test('a Windows rollback to an old-format signed version gets the site signature once GitHub Release has the same installer', planOnly, () => {
   // 0.2.18～0.2.26 的备份只带老格式签名：0.2.27 起的客户端不认它，退回去之前要补上星芒站的分站签名。
   const run = runPlanStep({
     live: { 'latest.yml': '0.2.11' },
@@ -450,7 +637,7 @@ test('a Windows rollback to an old-format signed version gets the site signature
   assert.equal(swapped.outputs, '')
 })
 
-test('a Linux rollback only verifies backups that already carry the publisher signature', posixOnly, () => {
+test('a Linux rollback only verifies backups that already carry the publisher signature', planOnly, () => {
   const run = runPlanStep({
     live: { 'latest-linux.yml': '0.2.11', 'latest-linux-arm64.yml': '0.2.11' },
     backups: { 'latest-linux.yml': '0.2.10', 'latest-linux-arm64.yml': '0.2.10' },
@@ -465,7 +652,7 @@ test('a Linux rollback only verifies backups that already carry the publisher si
   }
 })
 
-test('a Linux rollback re-signs an unsigned backup only against the same deb on GitHub Release', posixOnly, () => {
+test('a Linux rollback re-signs an unsigned backup only against the same deb on GitHub Release', planOnly, () => {
   const run = runPlanStep({
     live: { 'latest-linux.yml': '0.2.11', 'latest-linux-arm64.yml': '0.2.11' },
     backups: { 'latest-linux.yml': '0.2.10', 'latest-linux-arm64.yml': '0.2.10' },
@@ -486,7 +673,7 @@ test('a Linux rollback re-signs an unsigned backup only against the same deb on 
   assert.equal(swapped.outputs, '')
 })
 
-test('a Windows rollback stops when GitHub Release holds a different installer, and goes ahead unsigned when it holds none', posixOnly, () => {
+test('a Windows rollback stops when GitHub Release holds a different installer, and goes ahead unsigned when it holds none', planOnly, () => {
   const swapped = runPlanStep({
     live: { 'latest.yml': '0.2.11' },
     backups: { 'latest.yml': '0.2.10' },
@@ -506,7 +693,7 @@ test('a Windows rollback stops when GitHub Release holds a different installer, 
 })
 
 // 0.2.27 起每版两套包（yoyo 2026-12-03 选「两包」）：两个站各退各的，结论分开写。
-test('each site is rolled back from its own backups and reported separately', posixOnly, () => {
+test('each site is rolled back from its own backups and reported separately', planOnly, () => {
   const run = runPlanStep({
     sites: 'xm api',
     live: { 'latest.yml': '0.2.11', 'latest-mac.yml': '0.2.11' },
@@ -534,7 +721,7 @@ test('each site is rolled back from its own backups and reported separately', po
   assert.equal(run.historyRestoredFiles['latest-mac.yml'], undefined)
 })
 
-test('the history site only takes backups signed at publish time and never asks GitHub Release', posixOnly, () => {
+test('the history site only takes backups signed at publish time and never asks GitHub Release', planOnly, () => {
   // 历史站那套的安装包不在 GitHub Release 上：没签名的备份补不了签，整次停下，两个站都不写结论。
   const unsigned = runPlanStep({
     sites: 'xm api',
@@ -564,7 +751,7 @@ test('the history site only takes backups signed at publish time and never asks 
   assert.doesNotMatch(signed.outputs, /^platforms=/m)
 })
 
-test('a history-site rollback to a version older than its own directory leaves that site alone', posixOnly, () => {
+test('a history-site rollback to a version older than its own directory leaves that site alone', planOnly, () => {
   // 历史站的备份从 0.2.27 起才有：退到更早的版本时那边报「没有备份」、保持不动，星芒站照退。
   const before = runPlanStep({
     sites: 'xm api',
@@ -601,7 +788,7 @@ function runWithdrawStep({ sites, withdrawn = '', historyWithdrawn = '', live = 
     const uploaded = path.join(workspace, 'uploaded')
     for (const directory of [bin, scripts, electron, path.join(served, 'xingmang-manager'), path.join(served, 'xingmang-manager-api'), uploaded]) fs.mkdirSync(directory, { recursive: true })
     fs.symlinkSync(path.join(root, 'node_modules'), path.join(workspace, 'node_modules'))
-    for (const name of ['service-status.cjs', 'service-status-signature.cjs', 'update-manifest-signature.cjs', 'update-release-utils.cjs', 'macos-artifact-names.cjs', 'linux-artifact-names.cjs']) {
+    for (const name of ['service-status.cjs', 'service-status-signature.cjs', 'update-manifest-signature.cjs', 'update-release-utils.cjs', 'macos-artifact-names.cjs', 'linux-artifact-names.cjs', 'merge-macos-free-artifacts.cjs']) {
       fs.copyFileSync(path.join(root, 'scripts', name), path.join(scripts, name))
     }
     const { privateKey, publicKey } = generateKeyPairSync('ed25519')

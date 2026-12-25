@@ -81,6 +81,15 @@ export type DesktopBucketPackageId =
   | 'antigravity-macos-arm64'
   | 'antigravity-macos-x64'
 
+/** The original MSIX at sync time. Never a download URL or a substitute for package verification. */
+export interface CodexWindowsBucketSource {
+  architecture: 'x64' | 'arm64'
+  version: string
+  url: string
+  bytes: number
+  etag: string
+}
+
 export interface DesktopBucketPackage {
   id: DesktopBucketPackageId
   version: string
@@ -95,6 +104,7 @@ export interface DesktopBucketPackage {
    * 桌面端的清单写，readDesktopBucketPackage 据此判断过期（isDesktopBucketIndexStale）。
    */
   checkedAt?: string
+  codexWindowsSource?: CodexWindowsBucketSource
 }
 
 export interface DesktopBucketOptions {
@@ -132,6 +142,8 @@ export interface ReadDesktopBucketPackageOptions {
    * Windows 首页查 Codex 桌面端「可更新」也传 true：过期的桶是装的时候的最后一路，比本机新就一定拿得到这个包。
    */
   allowStale?: boolean
+  /** 只在这次要因过期退回商店时交出原包信息，不随异常进日志。 */
+  onStaleCodexSource?: (source: CodexWindowsBucketSource) => void
 }
 
 interface CodexWindowsSpec {
@@ -302,8 +314,17 @@ function parseCodexEntry(root: Record<string, unknown>, spec: CodexWindowsSpec |
     || artifact.verification !== verification
     || !isPackageSize(artifact.bytes, maximumBytes)
   ) return null
+  // Old indexes without a source fingerprint are still usable. Only the original
+  // ETag can be compared with OpenAI's response, never the uploaded object's cosEtag.
+  const source = entry.source
+  const codexWindowsSource = entry.platform === 'windows' && isRecord(source)
+    && source.bytes === artifact.bytes && typeof source.url === 'string' && source.url.length <= 256
+    && typeof source.etag === 'string' && source.etag.length <= 256
+    ? { architecture: spec.architecture, version, url: source.url, bytes: artifact.bytes, etag: source.etag }
+    : undefined
   return {
     id, version, url: objectUrl(key), bytes: artifact.bytes, sha256: artifact.sha256, contentType,
+    ...(codexWindowsSource ? { codexWindowsSource } : {}),
     ...(typeof entry.checkedAt === 'string' ? { checkedAt: entry.checkedAt } : {}),
   }
 }
@@ -556,6 +577,7 @@ export async function readDesktopBucketPackage(
       && freshnessTrackedIndexes.has(packageSpecs[id].index)
       && isDesktopBucketIndexStale(release.checkedAt, desktopBucketResponseTime(response))
     ) {
+      if (release.codexWindowsSource) options.onStaleCodexSource?.(release.codexWindowsSource)
       throw new DesktopBucketIndexStaleError(release.checkedAt)
     }
     return release
