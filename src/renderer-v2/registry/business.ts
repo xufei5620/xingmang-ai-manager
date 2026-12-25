@@ -177,6 +177,7 @@ export function isCheckingRequiredUpdate(
 }
 
 export function updateCardTitle(update: UpdateOfferState): string {
+  if (update.phase === 'downloading') return updateLabels.downloading
   if (isUpdateBelowRequiredVersion(update)) {
     return isCheckingRequiredUpdate(update) ? '正在检查更新' : '需要更新版本'
   }
@@ -199,11 +200,11 @@ export function updateBubbleRepeatsUpdatesPage(update: UpdateOfferState & Pick<U
   return update.phase === 'available' && !update.rollback && !update.diskShortfall
 }
 export function updateBubbleTitle(update: UpdateOfferState): string {
+  if (update.phase === 'downloading') return '正在下载更新'
   if (isUpdateBelowRequiredVersion(update)) {
     return isCheckingRequiredUpdate(update) ? '正在检查更新' : '需要更新版本'
   }
   if (update.phase === 'downloaded') return '更新已下载'
-  if (update.phase === 'downloading') return '正在下载更新'
   if (update.phase === 'available' && update.diskShortfall) return '新版本暂不下载'
   if (update.phase === 'available') return update.rollback ? `建议回退至 ${update.availableVersion}` : `新版本 ${update.availableVersion} 可安装`
   return '当前版本存在已知问题'
@@ -346,7 +347,7 @@ export function updateSidebarEntry(update: (UpdateOfferState & Pick<UpdateSnapsh
   }
   return null;
 }
-/** 壳层底栏状态点：仅当存在达标可用/下载中/已就绪更新且无报错时展示。 */
+/** 壳层底栏状态点：仅当存在可用/下载中/已就绪的合格更新且无报错时展示。 */
 export function shellUpdateIndicator(
   update: (Pick<UpdateSnapshot, 'phase' | 'error' | 'availableVersion' | 'rollback'> & Partial<Pick<UpdateSnapshot, 'requiredVersion'>>) | null | undefined,
 ): 'ready' | 'available' | undefined {

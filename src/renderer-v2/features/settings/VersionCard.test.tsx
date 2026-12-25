@@ -124,4 +124,46 @@ describe('VersionCard (2617-1 required version consistency)', () => {
     const loweredRequired = snapshot({ requiredVersion: '1.0.2' })
     expect(resolveVersionCardActionKind(loweredRequired, null)).toEqual({ kind: 'install', label: '重启并安装' })
   })
+
+  it('keeps showing 正在下载 and progress detail when phase is downloading below requiredVersion', () => {
+    const staleDownloading = snapshot({
+      phase: 'downloading',
+      progress: { percent: 45, bytesPerSecond: 2048, transferred: 450_000, total: 1_000_000 },
+    })
+    expect(resolveVersionCardActionKind(staleDownloading, null)).toEqual({ kind: 'downloading' })
+    const html = renderToStaticMarkup(<VersionCardView update={staleDownloading} autoUpdateOn />)
+    expect(html).toContain('正在下载')
+    expect(html).toContain('updates-progress-detail')
+    expect(html).not.toContain('updates-below-required')
+    expect(html).not.toContain('需要更新版本')
+  })
+
+  it('shows non-blocking notice after check finishes below requiredVersion and hides it when checking, downloading, errored, or locked', () => {
+    const readyToUse = snapshot()
+    const html = renderToStaticMarkup(<VersionCardView update={readyToUse} autoUpdateOn />)
+    expect(html).toContain('data-testid="updates-below-required"')
+    expect(html).toContain('新版本尚未就绪，可继续使用，稍后再检查。')
+
+    const availHtml = renderToStaticMarkup(<VersionCardView update={snapshot({ phase: 'available' })} autoUpdateOn />)
+    expect(availHtml).toContain('data-testid="updates-below-required"')
+    expect(availHtml).toContain('新版本尚未就绪，可继续使用，稍后再检查。')
+
+    for (const hiddenState of [
+      snapshot({ checkingMinimumVersion: true }),
+      snapshot({ phase: 'downloading' }),
+      snapshot({ failedStep: 'download', error: { code: 'ERR_NET', message: '下载出错' } }),
+      snapshot({ installHandoffLocked: true }),
+      snapshot({ failedStep: 'install', error: { code: 'UPDATE_SIGNATURE_REJECTED', message: '签名未通过' } }),
+      snapshot({ availableVersion: '1.0.3', requiredVersion: '1.0.3' }),
+      snapshot({ requiredVersion: null }),
+    ]) {
+      const hiddenHtml = renderToStaticMarkup(<VersionCardView update={hiddenState} autoUpdateOn />)
+      expect(hiddenHtml).not.toContain('updates-below-required')
+    }
+
+    const downloadErrBelow = snapshot({ phase: 'error', failedStep: 'download', error: { code: 'ERR_NET', message: '下载失败' } })
+    const downloadErrHtml = renderToStaticMarkup(<VersionCardView update={downloadErrBelow} autoUpdateOn />)
+    expect(downloadErrHtml).toContain('检查更新')
+    expect(downloadErrHtml).not.toContain('重新下载')
+  })
 })

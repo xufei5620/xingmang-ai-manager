@@ -1,5 +1,6 @@
 import type { UpdateFailedStep, UpdateSnapshot } from '../../../../electron/ipc-contract'
 import { isUpdateBelowRequiredVersion } from '../../../../electron/versions'
+import { updateFailureLabel } from '../../registry/business'
 
 /**
  * 更新失败后「再来一次」只有一套走法，版本更新卡的失败提示和首页右上的气泡都调这里，
@@ -48,6 +49,33 @@ const manualReinstallCodes: readonly string[] = ['UPDATE_SIGNATURE_REJECTED', 'U
 export function updateNeedsManualReinstall(update: Pick<UpdateSnapshot, 'error'> | null | undefined): boolean {
   const code = update?.error?.code
   return code !== undefined && manualReinstallCodes.includes(code)
+}
+
+/**
+ * 交接锁定时隐藏失败重试按钮（含手动重装兜底与低于最低版本但正交接的旧包）。
+ * 版本更新卡和首页气泡共用此判断，避免在不能换包的窗口出现无效按钮。
+ */
+export function updateHidesRetryAction(
+  update: Pick<UpdateSnapshot, 'phase' | 'error' | 'availableVersion' | 'rollback' | 'requiredVersion' | 'installHandoffLocked'> | null | undefined,
+  manualReinstall = updateNeedsManualReinstall(update),
+): boolean {
+  return manualReinstall
+    || (Boolean(update && isUpdateBelowRequiredVersion(update))
+      && update?.phase === 'downloaded'
+      && Boolean(update.installHandoffLocked))
+}
+
+/**
+ * 失败提示中的主重试按钮文案：低于最低版本时非 check 失败一律显示「检查更新」，
+ * 避免引导用户去安装或重下不合格的旧包。
+ */
+export function updateRetryButtonLabel(
+  update: Pick<UpdateSnapshot, 'phase' | 'availableVersion' | 'rollback' | 'requiredVersion' | 'failedStep'> | null | undefined,
+): string {
+  if (Boolean(update && isUpdateBelowRequiredVersion(update)) && update?.failedStep !== 'check') {
+    return '检查更新'
+  }
+  return updateFailureLabel(update?.failedStep).retry
 }
 
 /**

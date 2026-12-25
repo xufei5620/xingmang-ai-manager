@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { UpdateSnapshot } from '../../../../electron/ipc-contract'
-import { redownloadUpdate, retryFailedUpdateStep, updateFailureBubbleQuiet, updateFailureTone, updateNeedsManualReinstall, updateOffersDownloadPage } from './update-retry'
+import { redownloadUpdate, retryFailedUpdateStep, updateFailureBubbleQuiet, updateFailureTone, updateHidesRetryAction, updateNeedsManualReinstall, updateOffersDownloadPage, updateRetryButtonLabel } from './update-retry'
 
 function snapshot(patch: Partial<UpdateSnapshot> = {}): UpdateSnapshot {
   return {
@@ -127,5 +127,27 @@ describe('updateOffersDownloadPage', () => {
     expect(updateOffersDownloadPage(snapshot({ phase: 'error', failedStep: 'check', error: { code: 'ENOTFOUND', message: '连不上' } }))).toBe(false)
     expect(updateOffersDownloadPage(snapshot())).toBe(false)
     expect(updateOffersDownloadPage(null)).toBe(false)
+  })
+})
+
+describe('updateHidesRetryAction and updateRetryButtonLabel', () => {
+  it('hides retry for manual reinstall or locked below-required downloads, and keeps it otherwise', () => {
+    expect(updateHidesRetryAction(snapshot({ phase: 'downloaded', error: { code: 'UPDATE_SIGNATURE_REJECTED', message: '签名未通过' } }))).toBe(true)
+    expect(updateHidesRetryAction(snapshot({ phase: 'downloaded', availableVersion: '1.0.2', requiredVersion: '1.0.3', installHandoffLocked: true, error: { code: 'ERR', message: '交接中' } }))).toBe(true)
+    expect(updateHidesRetryAction(snapshot({ phase: 'downloaded', availableVersion: '1.0.2', requiredVersion: '1.0.3', installHandoffLocked: false, error: { code: 'ERR', message: '低于要求' } }))).toBe(false)
+    expect(updateHidesRetryAction(snapshot({ phase: 'available', availableVersion: '1.0.2', requiredVersion: '1.0.3', installHandoffLocked: true, error: { code: 'ERR', message: '出错' } }))).toBe(false)
+    expect(updateHidesRetryAction(snapshot({ phase: 'downloaded', availableVersion: '1.0.3', requiredVersion: '1.0.3', installHandoffLocked: true, error: { code: 'ERR', message: '安装失败' } }))).toBe(false)
+    expect(updateHidesRetryAction(null)).toBe(false)
+  })
+
+  it('uses 检查更新 for non-check failures below requiredVersion and standard labels otherwise', () => {
+    expect(updateRetryButtonLabel(snapshot({ phase: 'error', availableVersion: '1.0.2', requiredVersion: '1.0.3', failedStep: 'download' }))).toBe('检查更新')
+    expect(updateRetryButtonLabel(snapshot({ phase: 'downloaded', availableVersion: '1.0.2', requiredVersion: '1.0.3', failedStep: 'install' }))).toBe('检查更新')
+    expect(updateRetryButtonLabel(snapshot({ phase: 'error', availableVersion: '1.0.2', requiredVersion: '1.0.3', failedStep: undefined }))).toBe('检查更新')
+    expect(updateRetryButtonLabel(snapshot({ phase: 'error', availableVersion: '1.0.2', requiredVersion: '1.0.3', failedStep: 'check' }))).toBe('重试')
+
+    expect(updateRetryButtonLabel(snapshot({ phase: 'error', availableVersion: '1.0.3', requiredVersion: '1.0.3', failedStep: 'download' }))).toBe('重新下载')
+    expect(updateRetryButtonLabel(snapshot({ phase: 'downloaded', availableVersion: '1.0.3', requiredVersion: '1.0.3', failedStep: 'install' }))).toBe('重新安装')
+    expect(updateRetryButtonLabel(snapshot({ phase: 'error', availableVersion: '1.0.3', requiredVersion: '1.0.3', failedStep: 'check' }))).toBe('重试')
   })
 })

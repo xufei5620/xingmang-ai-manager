@@ -17,7 +17,7 @@ import {
 import { updateDiskCleanupDetailFor } from '../../registry/update-disk-cleanup'
 import { releaseNotesSection } from '../app/release-notes'
 import { currentWindowOs } from '../app/window-os'
-import { redownloadUpdate, retryFailedUpdateStep, updateNeedsManualReinstall, updateOffersDownloadPage } from '../app/update-retry'
+import { redownloadUpdate, retryFailedUpdateStep, updateHidesRetryAction, updateNeedsManualReinstall, updateOffersDownloadPage, updateRetryButtonLabel } from '../app/update-retry'
 import { appReleaseDownloadUrlFor } from '../../../../electron/app-download-page'
 import type { UpdateSnapshot } from '../../../../electron/ipc-contract'
 import type { PackageSite } from '../../../../electron/package-site'
@@ -156,6 +156,9 @@ export function resolveVersionCardActionKind(
   busy: string | null | undefined,
   manualReinstall = updateNeedsManualReinstall(update),
 ): VersionCardActionKind {
+  if (update?.phase === 'downloading') {
+    return { kind: 'downloading' }
+  }
   const belowRequired = Boolean(update && isUpdateBelowRequiredVersion(update))
   const checkingRequired = isCheckingRequiredUpdate(update)
   if (belowRequired) {
@@ -169,9 +172,6 @@ export function resolveVersionCardActionKind(
   }
   if (update?.phase === 'available' || update?.phase === 'cancelled') {
     return { kind: 'download', loading: busy === 'download' }
-  }
-  if (update?.phase === 'downloading') {
-    return { kind: 'downloading' }
   }
   if (update?.phase === 'downloaded') {
     // 验签没通过时「重启并安装」和失败卡里去掉的「重新安装」是同一条死路，下一步只在失败卡的「打开下载页」。
@@ -227,6 +227,7 @@ export function VersionCardView({
   manualReinstall?: boolean
 }) {
   const belowRequired = Boolean(update && isUpdateBelowRequiredVersion(update))
+  const checkingRequired = isCheckingRequiredUpdate(update)
   const diskShortfallText = belowRequired ? null : updateDiskShortfallText(update, autoUpdateOn)
   const releaseNotes = releaseNotesSection(update)
   const offerDownloadPage = updateOffersDownloadPage(update)
@@ -234,8 +235,8 @@ export function VersionCardView({
   const checkedAt = update?.checkedAt ? relativeTimeText(update.checkedAt, Date.now()) : ''
   const checkedText = checkedAt ? `${checkedAt}${/\d$/.test(checkedAt) ? ' ' : ''}检查过` : ''
   // 只能去下载页手动装的那两种（Mac 验签不过、Windows 上 PowerShell 不让安装脚本运行）重启也装不上：
-  // 右上角不说「重启后生效」，退回按阶段的那句，用提醒色；低于最低版本要求时同样用提醒色。
-  const statusTone = manualReinstall || belowRequired
+  // 右上角不说「重启后生效」，退回按阶段的那句，用提醒色；低于最低版本要求时同样用提醒色（正在下载除外）。
+  const statusTone = manualReinstall || (belowRequired && update?.phase !== 'downloading')
     ? 'warn'
     : update?.phase === 'available' || update?.phase === 'downloading'
       ? 'accent'
@@ -268,8 +269,8 @@ export function VersionCardView({
         {actionKind.label}
       </Button>
     ) : null
-  const hideRetry = manualReinstall || (belowRequired && update?.phase === 'downloaded' && Boolean(update.installHandoffLocked))
-  const retryLabel = belowRequired && update?.failedStep === 'install' ? '检查更新' : failure.retry
+  const hideRetry = updateHidesRetryAction(update, manualReinstall)
+  const retryLabel = updateRetryButtonLabel(update)
   return (
     <section className="v2-version-card" data-testid="page-updates" aria-labelledby="v2-version-card-title">
       <div className="v2-version-card-head">
@@ -311,6 +312,13 @@ export function VersionCardView({
       {update?.currentVersionWithdrawn && (
         <Notice tone="warn" title="该版本存在已知问题" body={withdrawnVersionAdvice(update)} testId="updates-current-withdrawn" />
       )}
+      {belowRequired
+        && !checkingRequired
+        && update?.phase !== 'downloading'
+        && !update?.error
+        && !(update?.phase === 'downloaded' && (manualReinstall || update.installHandoffLocked)) && (
+          <Notice tone="warn" title="需要更新版本" body="新版本尚未就绪，可继续使用，稍后再检查。" testId="updates-below-required" />
+      )}
       {/* 账号不是管理员的 Windows 电脑：下好的新版本不自动装，就在「重启并安装」旁边说清要谁来点。 */}
       {update?.phase === 'downloaded' && !belowRequired && update.installNeedsAdminPassword && (
         <Notice tone="warn" title={standardAccountUpdateNotice.title} body={standardAccountUpdateNotice.body} testId="updates-admin-password" />
@@ -341,7 +349,7 @@ export function VersionCardView({
           actions={
             <>
               {!hideRetry && (
-                <Button size="sm" icon={!update.failedStep || update.failedStep === 'download' ? Download : RefreshCw} onClick={onRetry}>
+                <Button size="sm" icon={!belowRequired && (!update.failedStep || update.failedStep === 'download') ? Download : RefreshCw} onClick={onRetry}>
                   {retryLabel}
                 </Button>
               )}

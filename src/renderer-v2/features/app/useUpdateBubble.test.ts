@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { AppSettingsV2, UpdateSnapshot } from '../../../../electron/ipc-contract'
+import { updateHidesRetryAction, updateRetryButtonLabel } from './update-retry'
 import { resolveUpdateBubbleState } from './useUpdateBubble'
 
 function snapshot(patch: Partial<UpdateSnapshot> = {}): UpdateSnapshot {
@@ -104,5 +105,25 @@ describe('resolveUpdateBubbleState', () => {
     expect(lowered.belowRequired).toBe(false)
     expect(lowered.showUpdate).toBe(true)
     expect(lowered.offerDownload).toBe(true)
+  })
+
+  it('keeps downloading bubble neutral and shares retry hide/label rules across download/install failures', () => {
+    const downloading = resolveUpdateBubbleState({
+      update: snapshot({ phase: 'downloading', progress: { percent: 60, bytesPerSecond: 1024, transferred: 60, total: 100 } }),
+      settings: manualSettings,
+      page: 'home',
+      settingsGroup: null,
+      dismissedFor: 0,
+    })
+    expect(downloading.belowRequired).toBe(true)
+    expect(downloading.offerInstall).toBe(false)
+    expect(downloading.offerDownload).toBe(false)
+
+    const failedDownload = snapshot({ phase: 'error', failedStep: 'download', error: { code: 'ERR_NET', message: '下载失败' } })
+    expect(updateHidesRetryAction(failedDownload)).toBe(false)
+    expect(updateRetryButtonLabel(failedDownload)).toBe('检查更新')
+
+    const lockedError = snapshot({ phase: 'downloaded', failedStep: 'install', installHandoffLocked: true, error: { code: 'ERR_INSTALL', message: '安装失败' } })
+    expect(updateHidesRetryAction(lockedError)).toBe(true)
   })
 })

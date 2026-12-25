@@ -64,7 +64,7 @@ import { NodeReplaceDialog } from './features/tools/NodeReplaceDialog'
 import { UpdateInstallConfirm } from './features/settings/UpdateInstallDialog'
 import { canReplaceNode } from './features/tools/node-replace'
 import { StartupNotices } from './features/app/StartupNotices'
-import { updateFailureTone, updateNeedsManualReinstall, updateOffersDownloadPage } from './features/app/update-retry'
+import { updateFailureTone, updateHidesRetryAction, updateNeedsManualReinstall, updateOffersDownloadPage, updateRetryButtonLabel } from './features/app/update-retry'
 import { RequiredUpdateGate } from './features/app/RequiredUpdateGate'
 import { KnownIssueNotice, useKnownIssue } from './features/app/KnownIssueNotice'
 import { MaintenanceNotice } from './features/app/MaintenanceNotice'
@@ -527,8 +527,8 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
     readTopupOffers={accountSupports(session, 'supportsBilling') ? () => native.getAccountTopupInfo() : undefined} />}</AccountBalanceSelect>}</>
   const belowRequiredUpdate = Boolean(update && isUpdateBelowRequiredVersion(update))
   const notification = update && showUpdate && <Notice tone={update.error ? updateFailureTone(update) : updateDiskText ? 'warn' : 'accent'} title={update.error ? updateFailureLabel(update.failedStep).title : updateBubbleTitle(update)}
-    body={update.error ? userFacingErrorMessage(update.error) : updateDiskText ?? (belowRequiredUpdate ? '请前往「设置 › 版本更新」点击「检查更新」获取达标版本。' : autoUpdateBubbleBody(update.phase, autoUpdateOn, update.installMethod, update.installNeedsAdminPassword, update.idleInstall))} progress={update.progress?.percent} onDismiss={dismissUpdate}
-    actions={<>{update.error && !updateNeedsManualReinstall(update) && <Button size="sm" variant="primary" testId="update-bubble-retry" loading={updateRetrying} onClick={retryUpdate}>{belowRequiredUpdate && update.failedStep === 'install' ? '检查更新' : updateFailureLabel(update.failedStep).retry}</Button>}
+    body={update.error ? userFacingErrorMessage(update.error) : updateDiskText ?? (belowRequiredUpdate ? '请前往「设置 › 版本更新」点击「检查更新」查看新版本。' : autoUpdateBubbleBody(update.phase, autoUpdateOn, update.installMethod, update.installNeedsAdminPassword, update.idleInstall))} progress={update.progress?.percent} onDismiss={dismissUpdate}
+    actions={<>{update.error && !updateHidesRetryAction(update) && <Button size="sm" variant="primary" testId="update-bubble-retry" loading={updateRetrying} onClick={retryUpdate}>{updateRetryButtonLabel(update)}</Button>}
       {updateOffersDownloadPage(update) && <Button size="sm" variant={updateNeedsManualReinstall(update) ? 'primary' : 'secondary'} onClick={() => void perform('打开下载页', () => app.openExternal(appReleaseDownloadUrlFor(platform?.packageSite)))}>打开下载页</Button>}
       {offerInstall && <Button size="sm" variant="primary" testId="update-bubble-install" onClick={openInstallConfirm}>{updateInstallActionLabel(update.installMethod)}</Button>}
       {offerDownload && <Button size="sm" variant="primary" testId="update-bubble-download" loading={updateRetrying} onClick={downloadUpdate}>下载更新</Button>}

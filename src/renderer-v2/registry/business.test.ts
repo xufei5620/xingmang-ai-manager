@@ -531,6 +531,14 @@ describe('renderer-v2 sidebar update entry', () => {
     expect(updateBubbleTitle(staleDownloaded)).toBe('需要更新版本');
     expect(withdrawnVersionAdvice({ ...staleDownloaded, currentVersionWithdrawn: true })).toContain('修复版本就绪后');
 
+    // Downloading below required keeps downloading status/bubble titles while suppressing sidebar/statusbar entries.
+    const staleDownloading = { ...base, phase: 'downloading' as const, availableVersion: '1.0.2', requiredVersion: '1.0.3', progress: { percent: 40, bytesPerSecond: 1024, transferred: 40, total: 100 } };
+    expect(updateCardTitle(staleDownloading)).toBe('正在下载更新…');
+    expect(updateStatusLabel({ ...staleDownloading, installNeedsAdminPassword: false })).toBe('正在下载更新…');
+    expect(updateBubbleTitle(staleDownloading)).toBe('正在下载更新');
+    expect(shellUpdateIndicator(staleDownloading)).toBeUndefined();
+    expect(updateSidebarEntry(staleDownloading)).toBeNull();
+
     // Control 1: compliant downloaded build restores ready state.
     const compliant = { ...base, phase: 'downloaded' as const, availableVersion: '1.0.3', requiredVersion: '1.0.3' };
     expect(updateSidebarEntry(compliant)?.install).toBe(true);
