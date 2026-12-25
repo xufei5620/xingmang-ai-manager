@@ -467,6 +467,10 @@
     "page": "home",
     "script": "tmAct('tmx:video:undo')"
   },
+  "多AI分工27_设为Bot带记忆": {
+    "page": "home",
+    "script": "tmAct('tmx:week:done');S.tm.qa=tqd();tmAct('tmbot')"
+  },
   "多AI分工_深色1_任务清单": {
     "page": "home",
     "script": "S.theme='dark';tmAct('tmx:week:plan');"
@@ -486,6 +490,10 @@
   "多AI分工_深色5_设为Bot": {
     "page": "home",
     "script": "S.theme='dark';tmAct('tmx:week:done');tmAct('tmbot')"
+  },
+  "多AI分工_深色6_设为Bot带记忆": {
+    "page": "home",
+    "script": "S.theme='dark';tmAct('tmx:week:done');S.tm.qa=tqd();tmAct('tmbot')"
   },
   "对话_更多操作": {
     "page": "p-tao",
@@ -542,6 +550,26 @@
   "AI提问13_桌面通知": {
     "page": "desk",
     "script": "S.dsk.qn=1;qnew('new','one')"
+  },
+  "AI提问14_历史对话待回答": {
+    "page": "project",
+    "script": "S.wq=1;auqs('ask')"
+  },
+  "AI提问15_左侧入口数字": {
+    "page": "home",
+    "script": "S.wq=1"
+  },
+  "AI提问16_分工中的提问": {
+    "page": "home",
+    "script": "tmAct('tmx:week:qst')"
+  },
+  "AI提问17_多个AI同时提问": {
+    "page": "home",
+    "script": "tmAct('tmx:week:qst2')"
+  },
+  "AI提问18_分工中已回答": {
+    "page": "home",
+    "script": "tmAct('tmx:week:qst');qAct('qko:0');qAct('qkgo');tmcl()"
   },
   "AI提问_深色1_单选": {
     "page": "p-new",
@@ -967,9 +995,33 @@
     "page": "apps",
     "script": "to('bots');btAct('bx:sale:ok');to('bt-sale')"
   },
-  "应用7_Bot_对账2待确认": {
+  "应用7_Bot_对账2待回答": {
     "page": "apps",
     "script": "to('bots');to('bt-sale')"
+  },
+  "应用7_Bot_提问1_以后按此处理": {
+    "page": "apps",
+    "script": "to('bots');to('bt-sale');qAct('qko:0');qAct('qkk')"
+  },
+  "应用7_Bot_提问2_本次未运行": {
+    "page": "apps",
+    "script": "to('bots');btAct('bx:sale:ask2');to('bt-sale')"
+  },
+  "应用7_Bot_提问3_重新启动后": {
+    "page": "apps",
+    "script": "to('bots');btAct('bx:sale:askl');to('bt-sale');qAct('qko:0')"
+  },
+  "应用7_Bot_提问4_已停止": {
+    "page": "apps",
+    "script": "to('bots');btAct('bx:sale:stp');to('bt-sale')"
+  },
+  "应用7_Bot_提问5_桌面通知": {
+    "page": "desk",
+    "script": "S.dsk.qid='bt-sale';bqq();S.dsk.qn=1"
+  },
+  "应用7_Bot_提问_深色": {
+    "page": "apps",
+    "script": "S.theme='dark';to('bots');to('bt-sale')"
   },
   "应用7_Bot_对账3余额不足": {
     "page": "apps",
@@ -1006,6 +1058,18 @@
   "自动任务_新建任务_填写中": {
     "page": "auto",
     "script": "doit(\"newauto\");S.ae.say=\"每天整理订单\";S.ae.dirt=1;draw()"
+  },
+  "自动任务_待回答": {
+    "page": "auto",
+    "script": "auqs('ask')"
+  },
+  "自动任务_本次未运行": {
+    "page": "auto",
+    "script": "auqs('skip');draw();document.querySelector('[data-k=au]').scrollTop=9999"
+  },
+  "自动任务_对话中回答": {
+    "page": "auto",
+    "script": "auqs('ask');to('p-sale');qAct('qko:0');qAct('qkk')"
   },
   "技能插件": {
     "page": "skill",

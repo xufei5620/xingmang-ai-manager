@@ -127,7 +127,7 @@ shop:{t:'小店官网',i:'globe',c:'#e6eef0',dir:'D:\\项目\\小店官网',m:'1
 +  border-radius: 20px;
 +}`]],dirs:['images']}}
 // 项目现在的样子：在做、等你、出错、停着、做好了
-const sta=id=>{if(id=='new')return S.nw?.q?{...f1sta(),s:0,n:0,h:''}:S.nw?.nd?{k:'you',t:'待选择文件夹',s:0,n:0,h:''}:S.nw?.tm&&S.tm?{...tsta(),s:0,n:0,h:''}:S.ov.new=='stop'?{k:'wait',t:'已停止',s:0,n:0,h:''}:{k:'run',t:'进行中',s:0,n:0,h:''};const d=PD[id],[s,n]=d.step,o=S.ov[id],a=d.n.find(x=>x.k!='ok')||d.n[0]
+const sta=id=>{if(qon(id)&&!(id=='new'&&S.nw?.tm)){const x=PD[id]?.step||[0,0];return {k:'you',t:'待回答',s:x[0],n:x[1],h:'待回答'}}if(id=='new')return S.nw?.q?{...f1sta(),s:0,n:0,h:''}:S.nw?.nd?{k:'you',t:'待选择文件夹',s:0,n:0,h:''}:S.nw?.tm&&S.tm?{...tsta(),s:0,n:0,h:''}:S.ov.new=='stop'?{k:'wait',t:'已停止',s:0,n:0,h:''}:{k:'run',t:'进行中',s:0,n:0,h:''};const d=PD[id],[s,n]=d.step,o=S.ov[id],a=d.n.find(x=>x.k!='ok')||d.n[0]
  if(o=='pause')return {k:'wait',t:`已暂停`,s,n,h:''}
  if(o=='stop')return {k:'wait',t:'已停止',s,n,h:''}
  if(id=='tao')return S.asked?{k:'run',t:'进行中',s,n,h:d.left}:{k:'you',t:'待确认',s,n,h:'待确认'}

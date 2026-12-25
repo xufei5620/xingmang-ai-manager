@@ -6,7 +6,7 @@ const lo=(k,s=20)=>`<img src="br/${LG[k]}.svg" width="${s}" height="${s}" alt=""
 const lg=(k,z=36,f=.55)=>`<span class="lg" style="width:${z}px;height:${z}px">${lo(k,z*f)}</span>`
 const stack=(a,z=26)=>`<span class="r">${a.map((k,i)=>`<span class="lg" style="width:${z}px;height:${z}px;${i?'margin-left:-6px':''}">${lo(k,z*.58)}</span>`).join('')}</span>`
 const SI={ok:'circle-check',run:'loader-circle',you:'hand',err:'triangle-alert',wait:'clock-3',pass:'check',off:'circle-minus'}
-const st=(k,t)=>`<span class="st ${k}">${k=='run'?`<span class="spin">${I(SI[k],16)}</span>`:I(SI[k],16)}${t}</span>`
+const st=(k,t)=>`<span class="st ${k=='qst'?'you':k}">${k=='run'?`<span class="spin">${I(SI[k],16)}</span>`:I(t=='待回答'?'message-circle-question-mark':SI[k],16)}${t}</span>`
 const go=p=>`data-go="${p}"`, act=p=>`data-act="${p}"`
 const sid=(a,id)=>id||a.join('|').replace(/<[^>]*>/g,'')
 const seg=(a,on=0,id='')=>{const k=sid(a,id);on=S.sg[k]??on;return `<span class="seg" data-seg="${k}">${a.map((t,n)=>`<button class="${n==on?'on':''}">${t}</button>`).join('')}</span>`}
@@ -32,9 +32,9 @@ const NAV=[['apps','layout-grid','应用中心'],['inspo','lightbulb','灵感广
 const tileI=(k,z=30)=>{const a=apd(k);return `<span class="apt ${a.my?'my':''}" style="width:${z}px;height:${z}px;border-radius:${z*.3}px;background:${a.g}">${I(a.i,z*.55)}</span>`}
 // 打开没加到左侧的应用时，它也临时排在最后，离开就走
 const apl=()=>{const c=apk(S.page);return c&&!S.ap.includes(c)?[...S.ap,c]:S.ap}
-const appn=(k,on)=>`<button class="n ap ${on==k?'on':''}" data-k="ap-${k}" data-tip="${apd(k).t}" ${act('apo:'+k)}>${tileI(k)}<span class="nw">${apd(k).t}</span></button>`
+const appn=(k,on)=>`<button class="n ap ${on==k?'on':''}" data-k="ap-${k}" data-tip="${apd(k).t}" ${act('apo:'+k)}>${tileI(k)}<span class="nw">${apd(k).t}</span>${wcb(k)&&`<span class="g"></span>${wcb(k)}`}</button>`
 const HV='home'
-const side=on=>{const rl=!!apk(S.page);return `<div class="side ${rl?'rl':''}" data-k="side">${brand()}<button class="n ${/^home/.test(on)?'on':''}" data-tip="首页" ${go(HV)}>${I('house')}<span class="nw">首页</span></button>${nav('project','history','历史对话',on)}${NAV.map(([p,i,t])=>nav(p,i,t,on)).join('')}<div class="gl apg"><span>我的应用</span></div><div class="apx scr" data-k="apx" data-kd="1">${apl().map(k=>appn(k,on)).join('')}</div>
+const side=on=>{const rl=!!apk(S.page);return `<div class="side ${rl?'rl':''}" data-k="side">${brand()}<button class="n ${/^home/.test(on)?'on':''}" data-tip="首页" ${go(HV)}>${I('house')}<span class="nw">首页</span></button>${nav('project','history','历史对话',on,wcb('project'))}${NAV.map(([p,i,t])=>nav(p,i,t,on,wcb(p))).join('')}<div class="gl apg"><span>我的应用</span></div><div class="apx scr" data-k="apx" data-kd="1">${apl().map(k=>appn(k,on)).join('')}</div>
 <span class="g"></span>${gsc()}<button class="n qt ${on=='tools'?'on':''} ${S.upg&&S.page=='home'?'hl':''}" data-tip="AI 智能体" ${go('tools')}>${I('bot',18)}<span class="nw">AI 智能体</span><span class="g"></span>${f1sd()}</button>${acct(rl)}</div>`}
 const win=()=>`<div class="win">${[['minus',15],['square',11.5],['x',16]].map(([i,z])=>`<button tabindex="-1" aria-label="${{minus:'最小化',square:'最大化',x:'关闭'}[i]}" title="${{minus:'最小化',square:'最大化',x:'关闭'}[i]}" ${i=='x'?act('quit'):i=='minus'?act('qmin'):''}>${I(i,z)}</button>`).join('')}</div>`
 // 主面板不动，只换里面的内容
