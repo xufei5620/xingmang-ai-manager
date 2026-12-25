@@ -17,7 +17,7 @@ function studio(image = catalog, patch: Partial<ShotImageDialogProps['studio']> 
 
 function render(patch: Partial<ShotImageDialogProps> = {}) {
   return renderToStaticMarkup(<ShotImageDialog index={3} prompt="雨夜街头的橘猫" redrawing={false} settings={{ aspect: '9:16', imageModel: '', imageGroup: '' }} accountScope="solov:7"
-    studio={studio()} prices={null} balance={null} onClose={() => undefined} onConfirm={() => undefined} {...patch} />)
+    studio={studio()} prices={null} estimateBilling={() => '扣费来源：不确定，以用量记录为准。'} onClose={() => undefined} onConfirm={() => undefined} {...patch} />)
 }
 
 describe('video studio shot picture dialog', () => {
@@ -65,13 +65,20 @@ describe('video studio shot picture dialog', () => {
     expect(render({ accountScope: 'solov:8' })).toMatch(/data-model="gpt-image-2"[^>]*data-testid="video-image-model"/)
   })
 
-  it('quotes a per-call price and the balance when it has them', () => {
-    expect(render()).toMatch(/data-testid="video-draw-cost">按实际用量计费。<\/span>/)
-    expect(render({ balance: '$12.40' })).toMatch(/data-testid="video-draw-cost">按实际用量计费。当前余额 \$12\.40。<\/span>/)
-    // gpt-image-2 is billed by tokens: no estimate.
-    expect(render({ prices, balance: '$12.40' })).toMatch(/data-testid="video-draw-cost">按实际用量计费。当前余额 \$12\.40。<\/span>/)
-    const perCall = render({ prices, balance: '$12.40', settings: { aspect: '9:16', imageModel: 'grok-imagine-image', imageGroup: 'default' } })
-    expect(perCall).toMatch(/data-testid="video-draw-cost">按实际用量计费，预计约 \$0\.04。当前余额 \$12\.40。<\/span>/)
+  it('quotes the chosen model and gives the raw cost and actual group to the billing estimate', () => {
+    const unknown = '扣费来源：不确定，以用量记录为准。'
+    expect(render()).toContain('按实际用量计费。' + unknown)
+    const token = render({ prices, estimateBilling: (cost, group) => {
+      expect([cost, group]).toEqual([null, '图片模型'])
+      return unknown
+    } })
+    expect(token).toContain('按实际用量计费。' + unknown)
+    const perCall = render({ prices, settings: { aspect: '9:16', imageModel: 'grok-imagine-image', imageGroup: 'default' },
+      estimateBilling: (cost, group) => {
+        expect([cost, group]).toEqual([0.04, 'default'])
+        return '预计扣费来源：API。当前余额 $12.40。'
+      } })
+    expect(perCall).toMatch(/data-testid="video-draw-cost">按实际用量计费，预计约 \$0\.04。预计扣费来源：API。当前余额 \$12\.40。<\/span>/)
   })
 
   it('offers reference pictures only on a model that can edit pictures', () => {

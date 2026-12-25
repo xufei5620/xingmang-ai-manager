@@ -139,6 +139,7 @@ function serviceStub(): SystemService {
     setCodexDesktopLocale: vi.fn() as never,
     launchCodexDesktop: vi.fn() as never,
     fetchAvailableModels: vi.fn() as never,
+    harnessRuntime: { inspect: vi.fn(), install: vi.fn(), launch: vi.fn(), configure: vi.fn() },
     configureExternalTool: vi.fn() as never,
     scanExternalClients: vi.fn(async () => []),
     scanExternalClient: vi.fn(),
@@ -1455,6 +1456,19 @@ describe('registerIpcHandlers', () => {
         cancelAll: vi.fn(() => 0),
       }
     }
+
+    it('forwards the original video request and its retry flag without resubmitting on a recovery error', async () => {
+      const videoService = videoServiceStub()
+      const { dispose } = register(serviceStub(), 'C:\\app-data\\logs', undefined, signedIn(), undefined, undefined, {}, { videoService })
+      const generate = electronMocks.handlers.get('video:generate')!
+      const input = { requestId: 'previous', group: '视频分组', model: 'grok-video', prompt: '海浪', seconds: '6', recoveryRetry: true }
+      const review = '这笔作品待核对，已保留原记录。请勿重新提交，以免重复扣费。'
+      videoService.generate.mockRejectedValueOnce(new Error(review))
+      await expect(generate(trustedEvent(undefined, 17), { ...input, recoveryRetry: 1 })).rejects.toThrow('视频重试标记格式错误')
+      await expect(generate(trustedEvent(undefined, 17), input)).rejects.toThrow(review)
+      expect(videoService.generate).toHaveBeenCalledExactlyOnceWith(17, { ...input, expectedUserId: 7 }, expect.any(Object))
+      dispose()
+    })
 
     it('generates a clip for the signed-in account, forwards progress to the asking window and hands back no paths', async () => {
       const accountService = signedIn()
@@ -12277,6 +12291,8 @@ describe('IPC channel log and account policies', () => {
         'window:report-activity',
         'window:set-mode',
         'window:set-theme',
+        'workbench:get-state',
+        'workbench:ping',
       ],
       'log: polling': [
         'account:get-notice',
@@ -12756,5 +12772,54 @@ describe('Antigravity channels', () => {
     await expect(async () => electronMocks.handlers.get('antigravity:install')!(event, 'desktop')).rejects.toThrow(/^请先登录账号/)
     expect(antigravity.install).not.toHaveBeenCalled()
     expect(installAccountCheck.assertCanInstall).toHaveBeenCalledTimes(2)
+  })
+
+  it('routes workbench state, retry, and ping through orcaWorkbenchHost even before login', async () => {
+    const snapshot = {
+      contractVersion: 1 as const,
+      phase: 'unauthenticated' as const,
+      lease: null,
+      tenantScopeLabel: null,
+      helper: null,
+      bundlePresent: true,
+      reason: null,
+      updatedAt: 1,
+    }
+    const pingResult = {
+      ok: false,
+      phase: 'unauthenticated' as const,
+      pid: null,
+      latencyMs: null,
+      uptimeMs: null,
+      decloudActive: true,
+      blockedCloudAttempts: null,
+      dbOpen: null,
+      message: '工作台尚未连接就绪',
+    }
+    const orcaWorkbenchHost = {
+      bundlePath: 'C:\\app\\dist-orca\\main\\xm-workbench.js',
+      getState: vi.fn(() => snapshot),
+      subscribe: vi.fn(() => () => undefined),
+      syncAccount: vi.fn(),
+      syncRemoteFeatureEnabled: vi.fn(),
+      quiesce: vi.fn(),
+      suspendForQuit: vi.fn(),
+      resumeAfterAbortedQuit: vi.fn(),
+      retryMount: vi.fn(async () => snapshot),
+      ping: vi.fn(async () => pingResult),
+      getLastDisposedHelperBlockedCloudAttempts: vi.fn(() => null),
+      getLastDisposedHelperEvidence: vi.fn(() => null),
+      dispose: vi.fn(),
+    }
+    const accountService = accountServiceStub()
+    vi.mocked(accountService.getSessionState).mockReturnValue({ authenticated: false, account: null })
+    register(serviceStub(), undefined, undefined, accountService, undefined, undefined, {}, { orcaWorkbenchHost })
+    const event = trustedEvent()
+    expect(electronMocks.handlers.get('workbench:get-state')!(event)).toEqual(snapshot)
+    await expect(electronMocks.handlers.get('workbench:retry-mount')!(event)).resolves.toEqual(snapshot)
+    await expect(electronMocks.handlers.get('workbench:ping')!(event)).resolves.toEqual(pingResult)
+    expect(orcaWorkbenchHost.getState).toHaveBeenCalledOnce()
+    expect(orcaWorkbenchHost.retryMount).toHaveBeenCalledOnce()
+    expect(orcaWorkbenchHost.ping).toHaveBeenCalledOnce()
   })
 })

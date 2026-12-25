@@ -1,5 +1,6 @@
 import type { AssetThumbnailStore, StoredAssetThumbnail } from './asset-thumbnail-store'
 import { assetThumbnailMaxEdgeFor, assetThumbnailMimeType, type AssetThumbnailMimeType, type AssetThumbnailSizeName } from './asset-thumbnail'
+import { hasRecoveryVideoPrefix } from './recovery-video-id'
 
 export interface AssetThumbnailSource {
   /** Original media bytes, already ownership checked by the owning store. */
@@ -51,6 +52,15 @@ export function createAssetThumbnailService(options: {
     if (mediaType === 'audio') return null
     // Video covers come from the platform shell at one fixed size.
     if (mediaType === 'video' && size !== 'tile') return null
+    // A previous successful read proves nothing about the current receipt,
+    // project or session. Never share a recovered frame, including in flight.
+    if (hasRecoveryVideoPrefix(assetId)) {
+      if (mediaType !== 'video') return null
+      return enqueue(() => renderVideo(userId, assetId)).catch(() => {
+        options.onFailure?.(assetId, '找回的视频预览不可用')
+        return null
+      })
+    }
     const cached = await options.store.read(userId, assetId, size)
     if (cached) return cached
     const key = `${userId}:${assetId}:${size}`

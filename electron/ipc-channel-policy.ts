@@ -390,4 +390,7 @@ export const ipcChannelPolicies: Readonly<Record<IpcInvokeChannel, IpcChannelPol
   'codex-remote:clear-credentials': { label: '手机遥控清除凭据', log: 'normal', account: 'none' },
   // 入参是飞书 App Secret（I3）：入参从构造上进不了日志，成功照记一行。
   'codex-remote:save-feishu-credentials': { label: '手机遥控保存飞书凭据', log: 'secret-input', account: 'none' },
+  'workbench:get-state': { label: '工作台状态读取', log: 'quiet-success', account: 'none' },
+  'workbench:retry-mount': { label: '工作台重新挂载', log: 'normal', account: 'none' },
+  'workbench:ping': { label: '工作台连通探测', log: 'quiet-success', account: 'none' },
 }

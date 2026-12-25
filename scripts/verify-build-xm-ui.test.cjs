@@ -214,6 +214,26 @@ test('scanJsAst blocks every doc 05 §4 forbidden pattern and malformed JS parse
       code: 'export const h = "heic-to/csp";',
       expectedRule: 'forbidden-heic-to',
     },
+    {
+      name: 'local-api-channels',
+      code: 'export const endpoint = "/api/channels";',
+      expectedRule: 'local-api-channels',
+    },
+    {
+      name: 'local-api-network',
+      code: 'export const endpoint = "/api/network?url=";',
+      expectedRule: 'local-api-network',
+    },
+    {
+      name: 'local-api-plugins',
+      code: 'export const endpoint = "/api/plugins";',
+      expectedRule: 'local-api-plugins',
+    },
+    {
+      name: 'local-http-adapter-path',
+      code: 'export const leak = "services/channels/http";',
+      expectedRule: 'local-http-adapter-path',
+    },
   ]
 
   for (const item of cases) {

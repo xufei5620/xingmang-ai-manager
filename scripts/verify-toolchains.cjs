@@ -116,7 +116,7 @@ function parseAllYamlDocuments(filePath) {
 }
 
 /**
- * 校验 vendor/infinite-canvas 独立工具链（M0-01 §2 / §5）：pnpm@12.6.0、独立锁文件、MIT LICENSE 与 build:xm。
+ * 校验 vendor/infinite-canvas 独立工具链（M0-01 §2 / §5）：pnpm@12.18.0、独立锁文件、MIT LICENSE 与 build:xm。
  */
 function verifyInfiniteCanvasToolchain(icDir) {
   const pkgPath = path.join(icDir, 'package.json')
@@ -131,8 +131,8 @@ function verifyInfiniteCanvasToolchain(icDir) {
   }
 
   const pkg = readJson(pkgPath)
-  if (!pkg.packageManager || pkg.packageManager !== 'pnpm@12.6.0') {
-    throw new Error(`vendor/infinite-canvas packageManager 必须锁定为 "pnpm@12.6.0"，实际: ${JSON.stringify(pkg.packageManager)}`)
+  if (!pkg.packageManager || pkg.packageManager !== 'pnpm@12.18.0') {
+    throw new Error(`vendor/infinite-canvas packageManager 必须锁定为 "pnpm@12.18.0"，实际: ${JSON.stringify(pkg.packageManager)}`)
   }
   if (!pkg.scripts || typeof pkg.scripts['build:xm'] !== 'string' || !pkg.scripts['build:xm'].trim()) {
     throw new Error('vendor/infinite-canvas 缺少独立的 build:xm 构建脚本')

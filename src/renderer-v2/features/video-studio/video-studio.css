@@ -63,7 +63,8 @@
 .video-studio-draw-reference img[data-failed='true'] { visibility: hidden; }
 .video-studio-draw-reference > .xm-btn { position: absolute; top: 2px; right: 2px; background: var(--panel-solid); }
 /* 靠左、把两个按钮挤到右边：跟 business.css 的 .v2-dialog-footer-start 同一个意思，工作台单独摆着（没带那份样式）时也成立。 */
-.video-studio-draw-cost { min-width: 0; margin-right: auto; color: var(--text-3); font-size: 12px; line-height: 1.5; }
+.xm-dialog[data-testid='video-confirm'] .xm-dialog-body { overflow-wrap: anywhere; }
+.video-studio-draw-cost { min-width: 0; margin-right: auto; color: var(--text-3); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
 /* 页面里放不了视频（主窗口不开 media-src），片段用第一帧缩略图代表，点了交给系统播放器。 */
 .video-studio-thumb { position: relative; display: grid; place-items: center; width: 128px; height: 80px; padding: 0; overflow: hidden; border: 0; border-radius: 8px; corner-shape: squircle; background: var(--soft); box-shadow: inset 0 0 0 1px var(--soft-line); color: var(--text-3); cursor: pointer; }
 .video-studio-thumb.is-empty, .video-studio-thumb.is-still { cursor: default; }

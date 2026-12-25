@@ -9,7 +9,7 @@
 - 标准格式、协议、解析、压缩、加密、日期等通用能力优先使用成熟稳定的库，不要手写底层实现，除非用户明确要求或项目已有实现必须沿用。
 - 不要为了“兼容更多场景”写大量分支，只实现当前明确需要的功能。
 - 项目尚未上线，不需要兼容旧数据；本地存储结构调整时直接按新设计修改，不写旧字段兼容或数据迁移兜底，除非用户明确要求。
-- 每次写完代码，不需要检查语法，不需要执行构建，用户会自己做。
+- 每次写完代码，可执行 `pnpm -r --if-present test` 与 `pnpm run build:xm` 验证。
 - 自动化测试只覆盖插件体系（SDK、宿主加载与安装、各插件）和模型调用协议（调用脚本）；其他功能不新增测试，改动导致其他测试过期时直接删除。
 - 自动运行包含工作台插件测试的 Node 行为回归时，使用 `--test-skip-pattern="构建后的插件共享宿主"` 显式跳过临时插件打包，并核对日志中的实际执行项后再报告数量。
 - 不要改无关文件，不要顺手重构。
@@ -26,22 +26,21 @@
 
 - UI 重构按区域交付，开发者根据改动核对浅深主题、键盘、焦点、提示和关闭行为。用户指定统一验收时，记录待确认项后继续下一项。
 
-- 主应用、文档站和 Canvas Agent 统一使用 pnpm 安装依赖和运行脚本，只维护 pnpm 锁文件；前端测试使用 Node.js 原生测试运行器，不依赖 Bun。
+- 主应用与工作台插件统一使用 pnpm（`pnpm@12.18.0`）安装依赖和运行脚本，只维护 pnpm 锁文件；前端测试使用 Node.js 原生测试运行器，不依赖 Bun。
 - 前端使用 Vite、React、React Router、TypeScript、Tailwind CSS 和 Zustand。
 - 工作台和插件共用 SDK 的 shadcn/ui 控件，按需从 `@infinite-canvas/plugin-sdk/ui/<组件名>` 导入。菜单、弹窗等需要直接组合底层交互时，沿用项目现有的 `radix-ui` 用法。
-- 图片、视频、音频和普通文本生成通过 ModelAdapter，渠道保存与模型列表通过 ChannelAdapter；两个启动入口分别注入浏览器或 HTTP 实现。共用脚本执行和内置调用脚本放在 `packages/model-runtime/`（内置调用脚本在 `packages/model-runtime/src/call-scripts/`），本地模型服务放在 `packages/server/src/models/`。业务存储统一通过 StorageAdapter，不在业务模块直接绑定 IndexedDB 或磁盘。
-- 渠道设置的新建渠道视图只按当前渠道是否已有模型判断：没有模型时始终展示赞助商卡片和拉取入口，修改渠道名称、服务地址、API Key 或列表格式都不能切换布局或隐藏赞助商；只有实际拉取或手动添加模型后才显示分组和模型列表。
-- 浏览器专用的本地代理设置只在纯 Web 展示；CLI/Desktop 自动使用自身服务，不读取该代理开关或要求另启代理。WebDAV、远程素材和资源下载通过 NetworkAdapter 选择请求路径，不能只隐藏入口却保留浏览器跨域请求；界面仅对确实不同的设置项按运行环境展示，不新增通用功能装配框架。
-- WebDAV 与对象存储配置通过 WorkspaceConfigAdapter 和独立 store 保存，纯 Web 使用 localforage，本地模式使用工作区私有配置；浏览器偏好不重复持久化这些字段。使用、导入和导出配置前等待保存回执，本地模型执行直接读取工作区配置。
+- 模型与脚本执行通过 ModelAdapter，共用脚本执行和内置调用脚本放在 `packages/model-runtime/`（内置调用脚本在 `packages/model-runtime/src/call-scripts/`），本地模型服务放在 `packages/server/src/models/`。业务存储统一通过 StorageAdapter，不在业务模块直接绑定 IndexedDB 或磁盘。
+- 远程素材和资源下载通过 NetworkAdapter 选择请求路径。
+- 工作区配置通过 WorkspaceConfigAdapter 保存。
 - 存储统计与内容浏览通过 StorageInspectionAdapter，页面使用业务分类，不绑定表名或磁盘路径；本地模式区分工作区文件大小与所在磁盘空间，私有配置只汇总占用，缺少图片预览时不自动读取原图。
 - shared 放跨端公共契约，包括运行配置、通用存储、模型脚本与插件元信息；`shared/src/canvas/` 放画布 schema、工具定义与纯文档操作。shared 禁止 React、DOM、Node 和应用状态依赖；调用方按需显式声明工作区依赖，不跨应用目录引用源码，不保留旧路径转发文件。
 - 工作台插件放在 `plugins/<插件名>/`；面向 Codex、ZCode 等外部 Agent 的插件放在 `agent-plugins/<插件名>/`。
-- 工作台插件使用 API v3；插件或节点通过事务写画布时，等待或返回写入回执，再执行依赖该写入的操作。客户端统一用 `src/plugin.ts` 注册，只放导入和 `export default definePlugin({...})`，通过 `contribute(point, { id, value })` 拼装贡献。命令、节点、页面、侧栏、设置与布局各放同名贡献目录，启动清理放 `src/setup.ts`，公开扩展点与能力契约放 `src/api/`；按实际能力建目录。新增业务扩展点不修改宿主类别白名单，静态与动态注册共用 SDK runtime。详细约定见 `apps/docs/content/docs/development/plugin-development.mdx`。
+- 工作台插件使用 API v3；插件或节点通过事务写画布时，等待或返回写入回执，再执行依赖该写入的操作。客户端统一用 `src/plugin.ts` 注册，只放导入和 `export default definePlugin({...})`，通过 `contribute(point, { id, value })` 拼装贡献。命令、节点、页面、侧栏、设置与布局各放同名贡献目录，启动清理放 `src/setup.ts`，公开扩展点与能力契约放 `src/api/`；按实际能力建目录。新增业务扩展点不修改宿主类别白名单，静态与动态注册共用 SDK runtime。
 - 全局或跨页面状态优先放在 `packages/workbench/src/stores/`。
 - 已经放在全局 store 或全局 hook 中的状态/动作，组件需要时直接使用对应 store/hook，不要为了“纯组件”层层透传 props；避免一个组件传递过多参数。
 - 全局组件、全局常量、全局配置等全局性质的内容不要作为 props 或参数层层传递；哪里需要就在哪里直接从对应全局入口获取。
 - 多个页面重复出现的 UI 副作用动作，例如复制文本并提示、下载并提示、统一确认弹窗，优先抽成 `packages/workbench/src/hooks/` 下的全局 hook；不要放进 store，除非它确实是需要共享/订阅的状态。
-- Web 与 CLI 是独立产品，分别在 `apps/web/src/` 和 `apps/cli/ui/src/` 维护入口、路由、导航及产品页面；共用业务页面、布局、组件和 adapter 放在 `packages/workbench/src/`。CLI 不依赖 Web 的源码目录或构建产物；CLI 日常开发直接运行源码并支持热更新，不能要求先构建，发行时才打包界面。shared 继续保持纯数据与纯逻辑边界。
+- `apps/cli/ui/src/` 维护入口、路由、导航及产品页面；共用业务页面、布局、组件和 adapter 放在 `packages/workbench/src/`。shared 继续保持纯数据与纯逻辑边界。
 - 画布页面放在 `packages/workbench/src/pages/canvas/`，画布组件放在 `packages/workbench/src/components/canvas/`，画布状态放在 `packages/workbench/src/stores/canvas/`，画布工具函数放在 `packages/workbench/src/lib/canvas/`。
 - 页面按目录组织，例如 `packages/workbench/src/pages/image/index.tsx`；页面里只有一个主业务组件时直接写在对应页面入口中，不要单独拆 `Manager` 组件再传一堆 props。
 - 不要新增只做简单转发的组件，例如只 `return <X>{children}</X>` 或只换个名字透传 props；直接在使用处使用真实组件或把逻辑写进当前文件。
@@ -74,25 +73,7 @@
 
 ## 文档规范
 
-- README 保持简洁，只放项目介绍、核心功能、快速开始和文档入口。
-- `apps/docs/index.md` 放给 AI 使用的文档索引，不要再放到 `apps/docs/content/docs/` 内容目录里。
-- 详细功能介绍写到 `apps/docs/content/docs/overview/features.mdx`。
-- 后续待办写到 `apps/docs/content/docs/progress/todo.mdx`。
-- 已实现但还需要用户测试确认的事项写到 `apps/docs/content/docs/progress/pending-test.mdx`。
-- `apps/docs/content/docs/progress/pending-test.mdx` 用来记录这个版本实际做了哪些可测试变更；`CHANGELOG.md` 的 `Unreleased` 只保留对这些变更的版本级归纳，避免逐条照搬实现细节。
-- `CHANGELOG.md` 同一版本的条目逐行排列，条目之间不留空行；版本标题前后保留空行。
-- 每次重大改动（新增/调整/删除功能、接口或工具，影响用户可感知行为）完成后，都要在 `CHANGELOG.md` 的 `Unreleased` 追加一条记录，按 `[新增]` / `[调整]` / `[修复]` / `[优化]` 前缀分类，用一句中文归纳；纯内部重构、格式化、无用户可感知影响的小改动可不记。
-- 每次 todo 事项完成后，先从 `apps/docs/content/docs/progress/todo.mdx` 移到 `apps/docs/content/docs/progress/pending-test.mdx`。用户确认验收后再更新 `apps/docs/content/docs/overview/features.mdx`。
-- 每次任务完成前，都要根据实际变更检查并更新 `apps/docs/content/docs/progress/todo.mdx` 和 `apps/docs/content/docs/progress/pending-test.mdx`；如果功能或待办没有变化，也要确认无需修改。
-- 文档不要写过期日期；除非用户明确要求记录具体时间。
-
-## 发版本流程
-
-- 发版本时，先把 `CHANGELOG.md` 的 `Unreleased` 变更整理成新的版本记录，并保留空的 `Unreleased` 标题。
-- 按当前版本号提升一个版本，更新根目录 `VERSION`。
-- 将当前未提交的代码全部提交到 Git。
-- 提交完成后，给当前提交打最新版本号对应的 tag，例如 `v0.0.5`。
-- 发版本流程中不要执行编译、测试或构建，除非用户明确要求。
+- 文档与注释保持简洁准确，不要写入过期外链或失效相对路径。
 
 ## PR 审查与处理
 
@@ -110,8 +91,7 @@
 - 模型调用失败在网页与本地模式统一由 `packages/model-runtime/src/execute.ts` 的 `toModelError` 映射：尽可能展示上游原始报错，依次取模型服务的错误说明、纯文本响应、请求失败原因（如 `Network Error`、`Request failed with status code 502`），都拿不到时才按 shared 中的错误码显示固定提示，不再额外包装中文说明；本地程序的地址、堆栈与内部异常不展示，诊断写入私有日志。
 - 调用脚本以可读性优先：请求配置、请求体等多字段对象逐字段换行，嵌套内容分层缩进；长条件和链式调用分行，条件与循环使用代码块，不为减少行数压缩源码。内置脚本、新建模板与写脚本说明保持一致。
 - 新增或调整超时、重试次数、大小限制、并发上限等会改变实际行为的边界值前，必须先向用户说明适用环节、默认值和失败后的处理方式，并取得确认；不要把经验值当成纯内部实现静默加入。
-- 纯 Web 模式的业务数据保存在浏览器，CLI server 模式保存在启动时选定的目录；模型渠道凭据分别由浏览器渠道 adapter 或本地私有配置保存。两种模式都不能误写成已支持云同步，断线不能静默切换存储。
-- 纯 Web 的模型密钥在浏览器，由浏览器直接请求模型服务；本地模式由服务保存模型密钥并执行请求，页面只读取模型密钥的配置状态。WebDAV 和对象存储凭据按运行模式保存，认证页面会在内存中读取使用，完整配置备份包含它们；普通画布导出、WebDAV 业务同步和插件包不包含配置凭据。
+- 业务数据与配置由宿主或本地工作区持久化，不包含任何远端提示词拉取、外部网盘同步、第三方对象存储直传或本机中转代理入口。
 - Docker 静态资源路径目前仍是待办项，文档中不要过度承诺生产部署已经完全验证。
 - 内置聊天使用渠道文本模型和 AI SDK Agent Loop 执行网页画布工具；纯 Web 直连模型，本地模式通过服务传输模型请求，工具函数不发送给服务；外部 Agent 通过 MCP 复用同一套工具定义与操作逻辑，不启动或转发本地 Agent 会话，不保留旧 CLI 兼容层。外部连接统一放在顶部设置的「Agent配置」页，不另设连接弹窗。
 - 画布聊天记录按项目和会话通过 StorageAdapter 保存，Web 使用浏览器 localforage，本地模式使用工作区目录；工具调用固定绑定发起网页与项目，切换项目或手动停止时中断当前对话，不能改投其他画布。外部 MCP 断开不影响内置聊天。

@@ -1,7 +1,7 @@
 import type { UiCapabilityMatrixEntry } from './common'
 
 /**
- * M1-01 第一批（对话、充值与订阅）统一接口方法全集。
+ * M1-01 第一、二批与 M1-23a 统一接口方法全集（共 74 项）。
  * 新增方法时必须同步更新本表、`UI_BACKEND_CAPABILITY_MATRIX` 及对照文档。
  */
 export const UI_BACKEND_METHOD_IDS = [
@@ -41,6 +41,44 @@ export const UI_BACKEND_METHOD_IDS = [
   'billing.subscription.createSubscriptionPayment',
   'billing.subscription.purchaseWithBalance',
   'billing.subscription.closePaymentWindow',
+  'appCenter.listApps',
+  'appCenter.setMyApps',
+  'appCenter.getAppResumeSnapshot',
+  'appCenter.getOverviewSnapshot',
+  'appCenter.notifyViewVisibility',
+  'appCenter.setOverlayState',
+  'appCenter.acknowledgeAlert',
+  'appCenter.subscribe',
+  'orchestration.listProjects',
+  'orchestration.setProjectCollapsed',
+  'orchestration.listRuns',
+  'orchestration.getRunDetail',
+  'orchestration.submitTaskPlan',
+  'orchestration.confirmTaskPlan',
+  'orchestration.queryProgress',
+  'orchestration.handleSubtaskDecision',
+  'orchestration.getFileConflictVersions',
+  'orchestration.resolveFileConflict',
+  'orchestration.sendMessageToSession',
+  'orchestration.getMessageStatus',
+  'orchestration.keepWorkerOpen',
+  'orchestration.interveneInWorker',
+  'orchestration.stopRunOrWorker',
+  'orchestration.confirmFreshReopen',
+  'orchestration.computeSplitLayout',
+  'orchestration.getContinueOptions',
+  'orchestration.switchProviderContinue',
+  'orchestration.subscribe',
+  'taskRollback.listTasks',
+  'taskRollback.getTaskSnapshot',
+  'taskRollback.previewRollback',
+  'taskRollback.executeRollback',
+  'taskRollback.undoRollback',
+  'taskRollback.listReviewCandidates',
+  'taskRollback.requestReview',
+  'taskRollback.stopReview',
+  'taskRollback.getReviews',
+  'taskRollback.subscribe',
 ] as const
 
 export type UiBackendMethodId = (typeof UI_BACKEND_METHOD_IDS)[number]
@@ -229,5 +267,195 @@ export const UI_BACKEND_CAPABILITY_MATRIX: Readonly<Record<UiBackendMethodId, Ui
     sites: { xm: 'supported', api: 'supported' },
     platforms: { windows: 'supported', macos: 'supported', linux: 'unverified' },
     note: '与按量充值共用安全结账窗生命周期，关闭只上报当次未关订单一次。',
+  },
+  'appCenter.listApps': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '返回左侧应用中心标识清单（含 compare、companion、mail、remote）与可用性、自选归属及后台保留约定，待主进程总览接入核实。',
+  },
+  'appCenter.setMyApps': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '更新当前账号自选加入「我的应用」的应用标识列表并广播 my-apps-changed，持久化同步归主进程。',
+  },
+  'appCenter.getAppResumeSnapshot': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '切换回指定应用时一次获取进行中任务、当前步骤、待客户点头事项与后台提醒，草稿按账号切换清理。',
+  },
+  'appCenter.getOverviewSnapshot': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '聚合应用中心各页面活跃任务与待确认总数，真实宿主切换调度待主进程接入。',
+  },
+  'appCenter.notifyViewVisibility': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '离开或返回页面仅更新视图可见态，绝不触发任务取消（cancelledCount 恒为 0）。',
+  },
+  'appCenter.setOverlayState': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '充值或设置盖层打开时记录隔离画布让位态且不授予任何额外能力，真实窗口叠加待桌面真机核实。',
+  },
+  'appCenter.acknowledgeAlert': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '确认指定应用后台提醒后返回更新后的切回恢复快照。',
+  },
+  'appCenter.subscribe': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'partial', macos: 'partial', linux: 'partial' },
+    note: '假数据事件总线已覆盖可见性变化、恢复刷新与切号清草稿通知；真实主进程总线待 M1-02/M1-10 接入。',
+  },
+  'orchestration.listProjects': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '按当前登录账号隔离项目与会话，直接输出规范化 dispatchTargetHandle 且仅含原生聊天与内置终端。',
+  },
+  'orchestration.setProjectCollapsed': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '持久化或切换指定项目工作区的展开与收起状态，跨平台持久化桥接归 M1-10。',
+  },
+  'orchestration.listRuns': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '按项目查询含已完成与已停止在内的历史派活任务单分页列表，真库查询归 M1-10。',
+  },
+  'orchestration.getRunDetail': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '获取待确认计划 pendingPlan、主/子会话树与等待列表 waits、待消费回执、文件改动归属与分屏树。',
+  },
+  'orchestration.submitTaskPlan': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '对应专用提交清单工具，强制校验三要素、项目边界、安装状态预检及含主会话自改行的并行串行判定。',
+  },
+  'orchestration.confirmTaskPlan': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '客户点确认并开始派活后，经账号/工作区/计费来源/权限四要素复核再启动可并行任务，始终禁用主会话代批权限。',
+  },
+  'orchestration.queryProgress': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '严格只读查询当前任务进度、等待计时、清单外空闲修改及外部手改标识。',
+  },
+  'orchestration.handleSubtaskDecision': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '界面侧只代表客户本人，绑定单轮 dispatchId 与一次性回执推进通过/返工/答复/批准权限；主会话仅走专用工具入口，身份由主进程定。',
+  },
+  'orchestration.getFileConflictVersions': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '读取同一冲突文件先改或客户版与后改版内容供双版对照；前一版未留住时如实返回不可用提示。',
+  },
+  'orchestration.resolveFileConflict': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '由客户在冲突双版中决定留原来或用新的，并解除对应文件的等待阻塞；真实写盘合回归 M1-10。',
+  },
+  'orchestration.sendMessageToSession': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '按单条消息与精确收件方写入编排投递并拒收外部独立桌面端。',
+  },
+  'orchestration.getMessageStatus': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '按单条消息加精确收件方核对真实五态，未读全文及可恢复失败回合挂起严格留在 queued。',
+  },
+  'orchestration.keepWorkerOpen': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '切换临时子会话自动收起保留状态，点名复用的原会话永不触发自动收起。',
+  },
+  'orchestration.interveneInWorker': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '在临时子会话直接插话发送消息并自动取消其自动收起倒计时。',
+  },
+  'orchestration.stopRunOrWorker': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '单停子任务时补发主会话通知，停借用会话不伤原对话，未停清前绝不宣称全部已停。',
+  },
+  'orchestration.confirmFreshReopen': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '重开失败退回新开前强制拦停并明示非原对话，仅经客户确认后新建会话并保留原任务关联。',
+  },
+  'orchestration.computeSplitLayout': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'partial', macos: 'partial', linux: 'partial' },
+    note: '纯计算 1/2/3/4/5+ 格二叉树排版规则及过窄窗格警告，宿主实际窗格渲染待 M1-10 接入。',
+  },
+  'orchestration.getContinueOptions': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '仅收 sessionHandle，由主进程核实实际中断原因（未断为 null）并签发一次性 candidateId 候选列表，绝不自动切换。',
+  },
+  'orchestration.switchProviderContinue': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '仅收 sessionHandle、一次性 candidateId 与权限档位，候选过期或已用过直接报错，保守收紧权限并披露三层历史边界。',
+  },
+  'orchestration.subscribe': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'partial', macos: 'partial', linux: 'partial' },
+    note: '假数据事件总线支持任务、消息与客户拍板提醒；真实主进程与底层运行时桥接归 M1-10。',
+  },
+  'taskRollback.listTasks': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '按当前登录账号分页列出可查看的任务文件改动与退回状态，真实扫描落库归 M1-23b。',
+  },
+  'taskRollback.getTaskSnapshot': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '返回文件四种操作、执行 AI、能否退回与原因、客户后改标识、命令改动汇总、中断进度与全部 AI 检查结果。',
+  },
+  'taskRollback.previewRollback': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '只收任务与文件改动编号并生成限时 5 分钟的退回确认，列出客户手改、后续 AI 级联与进回收站项，支持对失败文件单独再试。',
+  },
+  'taskRollback.executeRollback': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '按整任务、单文件或失败重试执行退回，核对 5 分钟时限、客户选择与确认，区分全部做成、部分做成与全部失败并记录失败原因；真实写盘归 M1-23b。',
+  },
+  'taskRollback.undoRollback': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '撤销一次已执行退回；若退后客户又改过文件先返回列表让客户逐个选覆盖或跳过，未选不动，支持部分失败与单独再试。',
+  },
+  'taskRollback.listReviewCandidates': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '生成绑定当前账号会话的换 AI 检查一次性可选列表，标记是否同为执行方及是否已查过该任务。',
+  },
+  'taskRollback.requestReview': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '核对一次性可选目标后发起新一轮 AI 检查并记录检查方、等待/进行中/合格/待改等状态与修改位置；真实多 AI 复核链路归 M1-23b。',
+  },
+  'taskRollback.stopReview': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '立即停止处于等待或进行中的 AI 检查并记为已停止（不算通过也不算不通过），防止迟到结果覆盖。',
+  },
+  'taskRollback.getReviews': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '按时间顺序返回当前任务的全部 AI 检查轮次记录与结论列表。',
+  },
+  'taskRollback.subscribe': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'partial', macos: 'partial', linux: 'partial' },
+    note: '假数据事件总线支持退回、撤销退回、复核更新与切号重置；真实主进程持久事件桥接归 M1-23b。',
   },
 }

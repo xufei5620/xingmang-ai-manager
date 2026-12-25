@@ -17,7 +17,7 @@ export function savePromptAssets(item: Prompt, signal?: AbortSignal): Promise<Pr
 
 async function savePromptAssetsOnce(item: Prompt, signal?: AbortSignal): Promise<PromptAssetResult> {
     const store = useAssetStore.getState();
-    const metadata = { source: "prompt-library", promptId: item.id, sourceId: item.sourceId, githubUrl: item.githubUrl };
+    const metadata = { source: "prompt-library", promptId: item.id, sourceId: item.sourceId };
     const existingText = store.assets.find((asset) => asset.kind === "text" && asset.metadata?.source === "prompt-library" && asset.metadata?.promptId === item.id && asset.metadata?.sourceId === item.sourceId);
     const textId = existingText?.id ?? store.addAsset({
         kind: "text", title: item.title, coverUrl: "", source: item.category, data: { content: item.prompt }, metadata,

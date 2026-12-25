@@ -1,7 +1,7 @@
 # electron-builder 的 NSIS 自定义脚本。本文件被插在生成脚本的最前面，
 # 所以这里只能定义宏和 !define，真正的代码都在宏里，由模板在合适的位置插入。
 #
-# 这里一共做七件事，每一件都对应一个客户机上会真实发生的问题：
+# 这里的每一项都对应一个客户机上会真实发生的问题。
 #
 #   1. customInstall：安装收尾时补齐缺失的快捷方式（见下面那段长注释）。
 #   2. customHeader 里的目录页守卫：不许把程序装进别人的非空目录。
@@ -9,10 +9,9 @@
 #   4. customInit：系统太旧（Windows 10 以下）时一开始就说明并退出。
 #   5. customUnInstall：删文件之前先还原加速改过的系统代理、删掉开机项，再删掉第 1 件事
 #      补建在当前用户桌面和开始菜单里的图标。
-#   6. customUnWelcomePage：卸载欢迎页上的「同时清除登录记录和聊天记录」勾选框（默认不勾）。
+#   6. customUnWelcomePage：卸载欢迎页上的「同时清除登录记录」勾选框（默认不勾）。
 #   7. 装到 Program Files 以外时，把安装目录改成只有管理员能改（见 XINGMANG_INSTALL_DIRECTORY_SDDL）。
-#   8. 升级时旧版本的卸载程序挪不走旧文件：先去掉清单里已经不在的项（customInit），还是没挪走
-#      就用中文说清楚、给「重试」（customUnInstallCheck），不再停在模板那句英文上。
+#   8. 升级前先核对旧清单（customInit），旧卸载程序挪不走文件时给「重试」（customUnInstallCheck）。
 #   9. customInstall：把画布项目文件（.xingcanvas）的「打开」命令重写成程序路径带引号的（见
 #      XINGMANG_CANVAS_PROGID 那段）。
 #
@@ -27,30 +26,23 @@
 # "目录里多出来的一样东西"，而且卸载时还得处理它自己的编码和残留。
 !define XINGMANG_INSTALLED_ENTRIES_KEY "${INSTALL_REGISTRY_KEY}\InstalledEntries"
 
-# 清单里的 Format 值。2 = 只记了安装包自己带的东西（这一版起）；没有这个值的是以前的安装程序
-# 写的，那时把安装目录里看到的都记上了，客户自己放进去的文件也在里面，升级前要先划掉，见
-# xingmangForgetForeignInstalledEntries。
+# 本版卸载器只接受格式 2。升级安装器另外校验旧版的包名和清单，见 xingmangPreviousPackage。
 !define XINGMANG_INSTALLED_ENTRIES_FORMAT 2
 
-!ifndef BUILD_UNINSTALLER
-  # 安装包自己带的顶层条目，一串「|名字|名字|」，定义 XINGMANG_PACKAGE_ENTRIES。打包时由
-  # electron-builder.config.cjs 的 afterPack 按 win-unpacked 现场写到 build/ 下（为什么不写死在这里
-  # 见 scripts/windows-installer-package-entries.cjs）。文件不在、名单是空的，都在这里编译失败：
-  # 名单空了，清单就只剩卸载程序一项，下一次升级旧文件一个都挪不走。
-  !include "installer-package-entries.nsh"
-  !ifndef XINGMANG_PACKAGE_ENTRIES
-    !error "installer-package-entries.nsh did not define XINGMANG_PACKAGE_ENTRIES"
-  !endif
-  !if "${XINGMANG_PACKAGE_ENTRIES}" == ""
-    !error "XINGMANG_PACKAGE_ENTRIES is empty"
-  !endif
+# afterPack 按 win-unpacked 生成的「|名字|名字|」名单。两份程序都必须能核对文件归属。
+!include "installer-package-entries.nsh"
+!ifndef XINGMANG_PACKAGE_ENTRIES
+  !error "installer-package-entries.nsh did not define XINGMANG_PACKAGE_ENTRIES"
+!endif
+!if "${XINGMANG_PACKAGE_ENTRIES}" == ""
+  !error "XINGMANG_PACKAGE_ENTRIES is empty"
 !endif
 
 # 与 electron/uninstall-cleanup-entry.ts 的 uninstallCleanupArgument 是同一个值，
 # scripts/windows-installer-uninstall-cleanup.test.cjs 钉住两边一致。
 !define XINGMANG_UNINSTALL_CLEANUP_ARGUMENT "--xingmang-uninstall-cleanup"
 # 与 uninstall-cleanup-entry.ts 的 uninstallClearLoginArgument 是同一个值，同样由那份
-# 测试钉住。卸载页勾了「同时清除登录记录和聊天记录」时跟在上面那个参数后面传给程序；静默卸载
+# 测试钉住。卸载页勾了「同时清除登录记录」时跟在上面那个参数后面传给程序；静默卸载
 # 没有页面可勾，在卸载程序自己的命令行上带同一个参数，效果等于勾上。
 !define XINGMANG_CLEAR_LOGIN_ARGUMENT "--xingmang-clear-login"
 
@@ -111,6 +103,236 @@
   !endif
 !endif
 
+# electron-builder 的模板会把这个参数传给旧卸载程序，或在本次卸载结束时直接删整个
+# 用户目录。只允许星芒自己的清登录选项，两条入口都要在动任何数据前拒绝。
+!macro xingmangProtectAppData
+  !ifdef DELETE_APP_DATA_ON_UNINSTALL
+    !error "Deleting application data on uninstall would destroy the history vault"
+  !endif
+  Push $R0
+  Push $R1
+  ${GetParameters} $R0
+  ClearErrors
+  ${GetOptions} $R0 "--delete-app-data" $R1
+  ${IfNot} ${Errors}
+  ${OrIf} ${isDeleteAppData}
+    MessageBox MB_OK|MB_ICONSTOP "为了保留你的历史作品和聊天记录，星芒不能清空用户数据。请去掉清空数据的参数后重试。" /SD IDOK
+    SetErrorLevel 2
+    Quit
+  ${EndIf}
+  ClearErrors
+  Pop $R1
+  Pop $R0
+!macroend
+
+!macro xingmangRejectUnsafeManifest
+  MessageBox MB_OK|MB_ICONSTOP "无法核对星芒的安装清单。为保护你的文件，已停止操作。请保留原目录并联系客服。" /SD IDOK
+  SetErrorLevel 2
+  Quit
+!macroend
+
+!ifdef BUILD_UNINSTALLER
+  Var xingmangVerifiedEntries
+!endif
+
+# 升级校验核对主程序与卸载程序必选项时使用的期望名。本版与卸载器用当前包的
+# ${APP_EXECUTABLE_FILENAME} / ${UNINSTALL_FILENAME}；0.2.19–0.2.27 由
+# xingmangPreviousPackage 改写成当时写死的文件名，不随 1.0 改名变化。
+Var xingmangManifestExecutable
+Var xingmangManifestUninstaller
+
+# 从「名字|名字|」队首取一个完整名字。空项、缺结束符或名单耗尽都不能组成删除路径。
+!macro xingmangTakePackageName SOURCE RESULT
+  StrCpy ${RESULT} ""
+  ${Do}
+    StrCpy $R7 ${SOURCE} 1
+    StrCpy ${SOURCE} ${SOURCE} "" 1
+    ${If} $R7 == ""
+      !insertmacro xingmangRejectUnsafeManifest
+    ${ElseIf} $R7 == "|"
+      ${If} ${RESULT} == ""
+        !insertmacro xingmangRejectUnsafeManifest
+      ${EndIf}
+      ${ExitDo}
+    ${EndIf}
+    StrCpy ${RESULT} "${RESULT}$R7"
+  ${Loop}
+!macroend
+
+# 旧卸载器按当时的安装包删文件，不能拿新包清单代替。按各发行标签锁定的 Electron
+# Windows 发行包顶层目录及当时实际发布的可执行文件与卸载程序名，版本号与卸载命令读同一注册表项。
+# 老版本的清单写死当时发布的文件名（星芒AI管理工具.exe / Uninstall 星芒AI管理工具.exe），
+# 不要跟着现在的程序名（${APP_EXECUTABLE_FILENAME} / ${UNINSTALL_FILENAME}）变。
+# 文件布局变化时在这里保留上一个发行包的名单，不能把不同版的文件名混起来放行。
+# 0.2.28 发出后把它的清单也加进去，用真实安装包核对。
+!define XINGMANG_HISTORY_43 "|LICENSE.electron.txt|LICENSES.chromium.html|chrome_100_percent.pak|chrome_200_percent.pak|d3dcompiler_47.dll|dxcompiler.dll|dxil.dll|ffmpeg.dll|icudtl.dat|libEGL.dll|libGLESv2.dll|locales|resources|resources.pak|snapshot_blob.bin|v8_context_snapshot.bin|vk_swiftshader.dll|vk_swiftshader_icd.json|vulkan-1.dll|"
+!define XINGMANG_HISTORY_45 "|LICENSE.electron.txt|LICENSES.chromium.html|chrome_100_percent.pak|chrome_200_percent.pak|d3dcompiler_47.dll|dxcompiler.dll|electron_wer.dll|ffmpeg.dll|icudtl.dat|locales|resources|resources.pak|snapshot_blob.bin|v8_context_snapshot.bin|vk_swiftshader.dll|vk_swiftshader_icd.json|vulkan-1.dll|"
+
+!macro xingmangPreviousPackage
+  ${If} $R9 == "0.2.19"
+  ${OrIf} $R9 == "0.2.20"
+  ${OrIf} $R9 == "0.2.21"
+  ${OrIf} $R9 == "0.2.22"
+    StrCpy $R3 "${XINGMANG_HISTORY_43}星芒AI管理工具.exe|Uninstall 星芒AI管理工具.exe|"
+    StrCpy $xingmangManifestExecutable "星芒AI管理工具.exe"
+    StrCpy $xingmangManifestUninstaller "Uninstall 星芒AI管理工具.exe"
+    StrCpy $R8 "legacy"
+  ${ElseIf} $R9 == "0.2.23"
+  ${OrIf} $R9 == "0.2.24"
+    StrCpy $R3 "${XINGMANG_HISTORY_45}星芒AI管理工具.exe|Uninstall 星芒AI管理工具.exe|"
+    StrCpy $xingmangManifestExecutable "星芒AI管理工具.exe"
+    StrCpy $xingmangManifestUninstaller "Uninstall 星芒AI管理工具.exe"
+    StrCpy $R8 "legacy"
+  ${ElseIf} $R9 == "0.2.25"
+  ${OrIf} $R9 == "0.2.26"
+  ${OrIf} $R9 == "0.2.27"
+    StrCpy $R3 "${XINGMANG_HISTORY_45}星芒AI管理工具.exe|Uninstall 星芒AI管理工具.exe|"
+    StrCpy $xingmangManifestExecutable "星芒AI管理工具.exe"
+    StrCpy $xingmangManifestUninstaller "Uninstall 星芒AI管理工具.exe"
+  ${EndIf}
+!macroend
+
+# 0.2.23 以前的卸载器遇到磁盘上已经缺少的文件也会报占用。先说明真实原因并停下，
+# 不给旧清单挖洞，也不创建缺失的文件。只允许用匹配后的包内原名检查。
+!macro xingmangCheckLegacyFile ROOT
+  ${If} $R9 == "0.2.19"
+  ${OrIf} $R9 == "0.2.20"
+  ${OrIf} $R9 == "0.2.21"
+  ${OrIf} $R9 == "0.2.22"
+    ReadRegStr $R0 ${ROOT} "${INSTALL_REGISTRY_KEY}" InstallLocation
+    ${If} $R0 == ""
+      !insertmacro xingmangRejectUnsafeManifest
+    ${EndIf}
+    ${IfNot} ${FileExists} "$R0\$R2"
+      MessageBox MB_OK|MB_ICONSTOP "旧版的安装文件不完整，无法直接升级。请保留原目录，联系客服修复后再升级。" /SD IDOK
+      SetErrorLevel 2
+      Quit
+    ${EndIf}
+  ${EndIf}
+!macroend
+
+# 升级会先调用旧卸载器，旧版缺清单时会整目录删除。因此新安装器和新卸载器都要先核对
+# 完整清单，且不再改写旧记录。0.2.23 起由卸载器自行跳过磁盘上已缺失的文件。
+!macro xingmangRequireInstalledEntries ROOT
+  StrCpy $R3 "${XINGMANG_PACKAGE_ENTRIES}${UNINSTALL_FILENAME}|"
+  !ifdef UNINSTALLER_ICON
+    StrCpy $R3 "$R3uninstallerIcon.ico|"
+  !endif
+  StrCpy $xingmangManifestExecutable "${APP_EXECUTABLE_FILENAME}"
+  StrCpy $xingmangManifestUninstaller "${UNINSTALL_FILENAME}"
+  StrCpy $R8 "current"
+  !ifndef BUILD_UNINSTALLER
+    !insertmacro xingmangPreviousPackage
+  !endif
+  ${If} $R8 == "legacy"
+    ClearErrors
+    ReadRegStr $R0 ${ROOT} "${XINGMANG_INSTALLED_ENTRIES_KEY}" "Format"
+    ${IfNot} ${Errors}
+      !insertmacro xingmangRejectUnsafeManifest
+    ${EndIf}
+  ${Else}
+    ClearErrors
+    ReadRegDWORD $R0 ${ROOT} "${XINGMANG_INSTALLED_ENTRIES_KEY}" "Format"
+    ${If} ${Errors}
+    ${OrIf} $R0 != ${XINGMANG_INSTALLED_ENTRIES_FORMAT}
+      !insertmacro xingmangRejectUnsafeManifest
+    ${EndIf}
+  ${EndIf}
+  ClearErrors
+  ReadRegDWORD $R4 ${ROOT} "${XINGMANG_INSTALLED_ENTRIES_KEY}" "Count"
+  ${If} ${Errors}
+  ${OrIf} $R4 < 1
+    !insertmacro xingmangRejectUnsafeManifest
+  ${EndIf}
+
+  # 只认安装包自己的完整顶层名字。逐个取出后从候选名单中移除，重复项和夹在两项
+  # 中的竖线都不能命中。名单用尽即拒绝，损坏的 Count 不会导致无限循环。
+  # 历史格式只有 Count 和编号项。额外的值（包括类型错误的 Format）也拒绝。
+  ${If} $R8 == "legacy"
+    IntOp $R5 $R4 + 1
+    EnumRegValue $R6 ${ROOT} "${XINGMANG_INSTALLED_ENTRIES_KEY}" $R5
+    ${If} $R6 != ""
+      !insertmacro xingmangRejectUnsafeManifest
+    ${EndIf}
+  ${Else}
+    IntOp $R5 $R4 + 2
+    EnumRegValue $R6 ${ROOT} "${XINGMANG_INSTALLED_ENTRIES_KEY}" $R5
+    ${If} $R6 != ""
+      !insertmacro xingmangRejectUnsafeManifest
+    ${EndIf}
+  ${EndIf}
+  StrCpy $R3 $R3 "" 1
+  !ifdef BUILD_UNINSTALLER
+    StrCpy $xingmangVerifiedEntries ""
+  !endif
+  StrCpy $R5 0
+  StrCpy $R8 0
+  ${DoWhile} $R5 < $R4
+    ClearErrors
+    ReadRegStr $R6 ${ROOT} "${XINGMANG_INSTALLED_ENTRIES_KEY}" "$R5"
+    ${If} ${Errors}
+    ${OrIf} $R6 == ""
+      !insertmacro xingmangRejectUnsafeManifest
+    ${EndIf}
+    StrCpy $R1 ""
+    ${Do}
+      !insertmacro xingmangTakePackageName $R3 $R2
+      ${If} $R2 == $R6
+        StrCpy $R3 "$R1$R3"
+        ${ExitDo}
+      ${EndIf}
+      StrCpy $R1 "$R1$R2|"
+    ${Loop}
+    !ifndef BUILD_UNINSTALLER
+      !insertmacro xingmangCheckLegacyFile ${ROOT}
+    !endif
+    ${If} $R6 == $xingmangManifestExecutable
+      IntOp $R8 $R8 | 1
+    ${ElseIf} $R6 == "resources"
+      IntOp $R8 $R8 | 2
+    ${ElseIf} $R6 == $xingmangManifestUninstaller
+      IntOp $R8 $R8 | 4
+    ${EndIf}
+    !ifdef BUILD_UNINSTALLER
+      # 保存安装包里的原名。清理快捷方式会调用第三方插件，不能跨调用借用它们的栈。
+      StrCpy $xingmangVerifiedEntries "$xingmangVerifiedEntries$R2|"
+    !endif
+    IntOp $R5 $R5 + 1
+  ${Loop}
+  # 主程序、资源和卸载程序是每个包都带的。Count 之外还有条目也说明清单不完整。
+  ${If} $R8 != 7
+    !insertmacro xingmangRejectUnsafeManifest
+  ${EndIf}
+  ClearErrors
+  ReadRegStr $R6 ${ROOT} "${XINGMANG_INSTALLED_ENTRIES_KEY}" "$R4"
+  ${IfNot} ${Errors}
+    !insertmacro xingmangRejectUnsafeManifest
+  ${EndIf}
+  ClearErrors
+!macroend
+
+# 对应模板 uninstallOldVersion 的两个注册表位置。新装时两份记录都没有，不能要求清单。
+!macro xingmangCheckPreviousInstall ROOT
+  ReadRegStr $R0 ${ROOT} "${UNINSTALL_REGISTRY_KEY}" UninstallString
+  ReadRegStr $R9 ${ROOT} "${UNINSTALL_REGISTRY_KEY}" DisplayVersion
+  !ifdef UNINSTALL_REGISTRY_KEY_2
+    ${If} $R0 == ""
+      ReadRegStr $R0 ${ROOT} "${UNINSTALL_REGISTRY_KEY_2}" UninstallString
+      ReadRegStr $R9 ${ROOT} "${UNINSTALL_REGISTRY_KEY_2}" DisplayVersion
+    ${EndIf}
+  !endif
+  ReadRegStr $R1 ${ROOT} "${INSTALL_REGISTRY_KEY}" InstallLocation
+  ${If} $R0 != ""
+  ${OrIf} $R1 != ""
+    ${If} $R0 == ""
+    ${OrIf} $R1 == ""
+      !insertmacro xingmangRejectUnsafeManifest
+    ${EndIf}
+    !insertmacro xingmangRequireInstalledEntries ${ROOT}
+  ${EndIf}
+  ClearErrors
+!macroend
+
 !macro customHeader
   !ifndef BUILD_UNINSTALLER
     !ifdef allowToChangeInstallationDirectory
@@ -126,8 +348,11 @@
         ${EndIf}
 
         # 本程序自己的旧版本：升级覆盖必须照常可行，所以先认安装标记。
+        # 老版本（0.2.19–0.2.27）在磁盘上是当时发布的文件名，1.0 改名后覆盖老版本目录时也要放行。
         ${If} ${FileExists} "$R0\${APP_EXECUTABLE_FILENAME}"
         ${OrIf} ${FileExists} "$R0\${UNINSTALL_FILENAME}"
+        ${OrIf} ${FileExists} "$R0\星芒AI管理工具.exe"
+        ${OrIf} ${FileExists} "$R0\Uninstall 星芒AI管理工具.exe"
           !ifdef INSTALL_MODE_PER_ALL_USERS
             Push $R0
             Call xingmangLockInstallDirectory
@@ -275,8 +500,7 @@
     #
     # 只记 xingmangIsPackageEntry 认得的，不再把目录里看到的都记上：客户或管理员自己放进安装
     # 目录的文件，升级时旧卸载程序本来就不动，这里要是又把它记成软件文件，下一次升级、卸载就会
-    # 当成我们的挪走删掉（11-18 复核 D05）。卸载程序总在，所以清单至少有一项，不会掉进卸载时
-    # 「没有清单就整个目录删掉」的老路。
+    # 当成我们的挪走删掉（11-18 复核 D05）。
     Function xingmangRecordInstalledEntries
       DeleteRegKey SHELL_CONTEXT "${XINGMANG_INSTALLED_ENTRIES_KEY}"
       StrCpy $R2 0
@@ -302,90 +526,11 @@
         Goto xingmangRecordLoop
       xingmangRecordDone:
       FindClose $R3
-      # Count 最后写：写不全就干脆不写，卸载程序会当成"没有清单"按旧办法处理。
+      # Count 最后写。缺少它时，升级和卸载都会在动文件前停止。
       ${If} $R5 == "ok"
         WriteRegDWORD SHELL_CONTEXT "${XINGMANG_INSTALLED_ENTRIES_KEY}" "Format" ${XINGMANG_INSTALLED_ENTRIES_FORMAT}
         WriteRegDWORD SHELL_CONTEXT "${XINGMANG_INSTALLED_ENTRIES_KEY}" "Count" $R2
       ${EndIf}
-    FunctionEnd
-
-    # 升级时模板先跑旧版本的卸载程序（带 --updated），它按清单把每一项挪开，挪不动就把挪开的
-    # 放回去、以退出码 2 放弃。0.2.22 及更早的卸载程序把「清单里有、目录里已经没了」也当成挪不动，
-    # 那个文件不会自己回来，于是这台电脑以后每次升级都停在同一处。所以在跑旧卸载程序之前，先把
-    # 清单里已经不在的那几项删掉：卸载程序读到空项就跳过，升级和真卸载都一样。
-    #
-    # 只删注册表里的记录，不碰任何文件；按旧卸载程序将要用的 InstallLocation 去看，模板也是读它
-    # 来决定把哪个目录交给旧卸载程序。
-    Function xingmangForgetMissingInstalledEntries
-      Push $R0
-      Push $R1
-      Push $R2
-      Push $R3
-      ReadRegStr $R0 SHELL_CONTEXT "${INSTALL_REGISTRY_KEY}" InstallLocation
-      ClearErrors
-      ReadRegDWORD $R1 SHELL_CONTEXT "${XINGMANG_INSTALLED_ENTRIES_KEY}" "Count"
-      ${If} $R0 != ""
-      ${AndIfNot} ${Errors}
-        StrCpy $R2 0
-        ${DoWhile} $R2 < $R1
-          ClearErrors
-          ReadRegStr $R3 SHELL_CONTEXT "${XINGMANG_INSTALLED_ENTRIES_KEY}" "$R2"
-          ${IfNot} ${Errors}
-          ${AndIf} $R3 != ""
-          ${AndIfNot} ${FileExists} "$R0\$R3"
-            DeleteRegValue SHELL_CONTEXT "${XINGMANG_INSTALLED_ENTRIES_KEY}" "$R2"
-          ${EndIf}
-          IntOp $R2 $R2 + 1
-        ${Loop}
-      ${EndIf}
-      Pop $R3
-      Pop $R2
-      Pop $R1
-      Pop $R0
-    FunctionEnd
-
-    # 以前的安装程序把安装目录里看到的都记进了清单，客户自己放进去的文件也在里面（11-18 复核
-    # D05），而升级时最先跑的是那一版的卸载程序，它照清单挪走、删掉。所以跟上面那个函数一样，
-    # 赶在它之前把清单里不是安装包自己的项划掉：卸载程序读到空项就跳过，那个文件原样留着。
-    #
-    # 认不出来的一律当成客户的。旧版本带过、这一版不带了的软件文件因此会留在目录里，卸载后
-    # 目录也删不干净，可总比删掉客户的东西好。这一版起写的清单带 Format，只记安装包自己的
-    # 东西，以后升级照单全收，不再划。
-    #
-    # 只删注册表里的记录，不碰任何文件；Count 不动。
-    Function xingmangForgetForeignInstalledEntries
-      Push $R0
-      Push $R1
-      Push $R2
-      Push $R3
-      ClearErrors
-      ReadRegDWORD $R0 SHELL_CONTEXT "${XINGMANG_INSTALLED_ENTRIES_KEY}" "Format"
-      ${If} ${Errors}
-      ${OrIf} $R0 < ${XINGMANG_INSTALLED_ENTRIES_FORMAT}
-        ClearErrors
-        ReadRegDWORD $R1 SHELL_CONTEXT "${XINGMANG_INSTALLED_ENTRIES_KEY}" "Count"
-        ${IfNot} ${Errors}
-          StrCpy $R2 0
-          ${DoWhile} $R2 < $R1
-            ClearErrors
-            ReadRegStr $R3 SHELL_CONTEXT "${XINGMANG_INSTALLED_ENTRIES_KEY}" "$R2"
-            ${IfNot} ${Errors}
-            ${AndIf} $R3 != ""
-              Push $R3
-              Call xingmangIsPackageEntry
-              Pop $R3
-              ${If} $R3 != "1"
-                DeleteRegValue SHELL_CONTEXT "${XINGMANG_INSTALLED_ENTRIES_KEY}" "$R2"
-              ${EndIf}
-            ${EndIf}
-            IntOp $R2 $R2 + 1
-          ${Loop}
-        ${EndIf}
-      ${EndIf}
-      Pop $R3
-      Pop $R2
-      Pop $R1
-      Pop $R0
     FunctionEnd
 
     # 旧版本的卸载程序还是没把旧文件挪开时（退出码不是 0），模板只弹一句英文「Failed to uninstall
@@ -415,6 +560,11 @@
       xingmangOldUninstallRetry:
         nsExec::Exec `"$SYSDIR\taskkill.exe" /F /IM "${APP_EXECUTABLE_FILENAME}"`
         Pop $R0
+        !if "${APP_EXECUTABLE_FILENAME}" != "星芒AI管理工具.exe"
+          # 1.0 改名后升级 0.2.19–0.2.27：旧版还开着时进程名仍是当时的星芒AI管理工具.exe。
+          nsExec::Exec `"$SYSDIR\taskkill.exe" /F /IM "星芒AI管理工具.exe"`
+          Pop $R0
+        !endif
         # 被结束的进程占着的文件要等它真退了才放开。
         Sleep 1000
         Push "SHELL_CONTEXT"
@@ -607,7 +757,7 @@
     # 起 130u 高），整页 193u 高，勾选框放在正文下面、页面底边之内。背景跟欢迎页
     # 一样是白的，不设就会是一块灰底。
     Function un.xingmangWelcomeShow
-      ${NSD_CreateCheckbox} 120u 178u 195u 12u "同时清除登录记录和聊天记录"
+      ${NSD_CreateCheckbox} 120u 178u 195u 12u "同时清除登录记录"
       Pop $xingmangClearLoginCheckbox
       SetCtlColors $xingmangClearLoginCheckbox "" "${MUI_BGCOLOR}"
       # 从后一页点「上一步」回来，照上次的选择显示。
@@ -628,30 +778,7 @@
     FunctionEnd
 
     Function un.xingmangRemoveInstalledFiles
-      ClearErrors
-      ReadRegDWORD $R4 SHELL_CONTEXT "${XINGMANG_INSTALLED_ENTRIES_KEY}" "Count"
-      ${If} ${Errors}
-      ${OrIf} $R4 < 1
-        # 装这一份的是不写清单的老安装程序（或者当时清单没写成），没有别的
-        # 依据可用，只能沿用 electron-builder 的老做法。
-        ${If} ${isUpdated}
-          CreateDirectory "$PLUGINSDIR\old-install"
-          Push ""
-          Call un.atomicRMDir
-          Pop $R0
-          ${If} $R0 != 0
-            DetailPrint "（排查用代码：$R0）"
-            Push ""
-            Call un.restoreFiles
-            Pop $R0
-            Abort "星芒AI管理工具还在运行，或文件被别的程序占用。请先退出软件（包括右下角托盘里的图标），再重新安装。"
-          ${EndIf}
-        ${EndIf}
-        SetOutPath $TEMP
-        RMDir /r $INSTDIR
-        Return
-      ${EndIf}
-
+      # 只用 customUnInstall 核验后的快照，不在删文件时重新读取注册表。
       ${If} ${isUpdated}
         CreateDirectory "$PLUGINSDIR\old-install"
       ${EndIf}
@@ -659,17 +786,8 @@
       # 先离开安装目录，否则它被当前进程占着删不掉。
       SetOutPath $TEMP
 
-      StrCpy $R5 0
-      xingmangRemoveLoop:
-        ${If} $R5 >= $R4
-          Goto xingmangRemoveDone
-        ${EndIf}
-        ClearErrors
-        ReadRegStr $R6 SHELL_CONTEXT "${XINGMANG_INSTALLED_ENTRIES_KEY}" "$R5"
-        ${If} ${Errors}
-        ${OrIf} $R6 == ""
-          Goto xingmangRemoveNext
-        ${EndIf}
+      ${DoWhile} $xingmangVerifiedEntries != ""
+        !insertmacro xingmangTakePackageName $xingmangVerifiedEntries $R6
         ${If} ${isUpdated}
           Push "\$R6"
           Call un.xingmangMoveAside
@@ -689,10 +807,7 @@
             Delete "$INSTDIR\$R6"
           ${EndIf}
         ${EndIf}
-      xingmangRemoveNext:
-        IntOp $R5 $R5 + 1
-        Goto xingmangRemoveLoop
-      xingmangRemoveDone:
+      ${Loop}
 
       # 不带 /r：目录里还剩着不是我们装的东西就原样留着。
       RMDir "$INSTDIR"
@@ -733,6 +848,11 @@
     MessageBox MB_OK|MB_ICONSTOP "星芒AI管理工具在这台电脑上需要 Windows 11 才能运行（ARM 处理器的 Windows 10 不支持）。$\r$\n$\r$\n这次没有安装任何东西。" /SD IDOK
     Quit
   ${EndIf}
+  !insertmacro xingmangProtectAppData
+  !insertmacro xingmangCheckPreviousInstall SHELL_CONTEXT
+  ${If} $installMode == "all"
+    !insertmacro xingmangCheckPreviousInstall HKCU
+  ${EndIf}
   !ifdef INSTALL_MODE_PER_ALL_USERS
     # 走到这里 $INSTDIR 已经是注册表里记的旧安装位置，或者命令行 /D= 给的位置（更新器
     # 拉起的升级、静默安装都是这两种；/D= 的目录 .onInit 一开头已经建好）。赶在模板执行
@@ -741,10 +861,6 @@
     Push $INSTDIR
     Call xingmangLockInstallDirectory
   !endif
-  # 同样赶在模板执行旧的卸载程序之前，见 xingmangForgetMissingInstalledEntries 和
-  # xingmangForgetForeignInstalledEntries。
-  Call xingmangForgetMissingInstalledEntries
-  Call xingmangForgetForeignInstalledEntries
 !macroend
 
 # 模板跑完旧版本的卸载程序后在这里看结果（installUtil.nsh 的 handleUninstallResult）；定义了这个宏，
@@ -764,6 +880,7 @@
 # 在模板的 un.onInit 最后执行。静默卸载（/S）不显示欢迎页，想清登录记录只能从
 # 命令行说；客服远程协助和 CI 冒烟都走这条。
 !macro customUnInit
+  !insertmacro xingmangProtectAppData
   Push $R0
   Push $R1
   ${GetParameters} $R0
@@ -789,6 +906,12 @@
 # 会被悄悄关掉），也不必动代理（新版启动时会自己恢复），补建的图标也得留着
 # （新版不会再补），所以只在真正卸载时做。
 !macro customUnInstall
+  ReadRegStr $R0 SHELL_CONTEXT "${INSTALL_REGISTRY_KEY}" InstallLocation
+  ${If} $R0 == ""
+  ${OrIf} $R0 != $INSTDIR
+    !insertmacro xingmangRejectUnsafeManifest
+  ${EndIf}
+  !insertmacro xingmangRequireInstalledEntries SHELL_CONTEXT
   ${IfNot} ${isUpdated}
     Call un.xingmangUninstallCleanup
     Call un.xingmangRemoveFallbackShortcuts

@@ -23,6 +23,8 @@
 // 核对安装包里有这份清单、有 Electron 与 Chromium 的许可文件、app.asar 里的每个包都在清单上。
 const fs = require('node:fs')
 const path = require('node:path')
+const { execFileSync } = require('node:child_process')
+const { createHash } = require('node:crypto')
 
 const PROJECT_ROOT = path.resolve(__dirname, '..')
 const OUTPUT_DIRECTORY_NAME = 'dist-third-party'
@@ -31,6 +33,16 @@ const ELECTRON_LICENSE_FILE_NAME = 'LICENSE.electron.txt'
 const CHROMIUM_LICENSE_FILE_NAME = 'LICENSES.chromium.html'
 const MANIFEST_SCHEMA_VERSION = 1
 const NOTICES_HEADING = '星芒AI管理工具 第三方组件许可清单 / XingMang AI Manager Third-Party Notices'
+const CODEXHOST_DIR_NAME = 'dist-codexhost'
+const CODEXHOST_WORKER_NAME = 'worker.cjs'
+const CODEXHOST_MANIFEST_NAME = 'codexhost-manifest.json'
+const CODEXHOST_UPSTREAM_REPO = 'https://github.com/BytePioneer-AI/codex-host'
+const CODEXHOST_XINGMANG_REPO = 'https://github.com/xufei5620/xingmang-ai-manager'
+const CODEXHOST_XINGMANG_HEAD_SOURCE = `${CODEXHOST_XINGMANG_REPO}/tree/HEAD/vendor/codexhost`
+const FULL_COMMIT_SHA_RE = /^[0-9a-f]{40}$/i
+const UPSTREAM_COMMIT_SHA_RE = /^[0-9a-f]{7,40}$/i
+const ANTHROPIC_AGENT_SDK_FALLBACK_NOTICE = '© Anthropic PBC. All rights reserved. Use is subject to the Legal Agreements outlined here: https://code.claude.com/docs/en/legal-and-compliance.'
+const NATIVE_CLAUDE_SDK_RE = /(?:^|\/)@anthropic-ai\/claude-agent-sdk-(?:win32|darwin|linux)(?:[-/]|$)/i
 
 // 名单里每一份对应一次构建：界面打进 dist/，画布先打进 canvas-v2/dist/，
 // 再由 copy-canvas-assets.mjs 整目录拷成 dist-canvas/ 进安装包。
@@ -330,6 +342,12 @@ function buildBundledExtras(projectRoot) {
   })
   const antigravityChineseDirectory = path.join(projectRoot, 'bundled-catalog', 'antigravity-zh-CN')
   const imageSkillDirectory = path.join(projectRoot, 'bundled-skills', 'xingmang-ai', 'scripts')
+  const orcaDirectory = path.join(projectRoot, 'vendor', 'orca')
+  const orcaPackage = readJsonFile(path.join(orcaDirectory, 'package.json'), 'Orca 的 package.json')
+  if (typeof orcaPackage.version !== 'string' || !orcaPackage.version.trim()) {
+    throw new Error('vendor/orca/package.json 缺少 version')
+  }
+  const orcaLicenseText = readRequiredText(path.join(orcaDirectory, 'LICENSE'), 'Orca 许可')
   return [
     {
       name: 'Electron',
@@ -473,6 +491,143 @@ function buildBundledExtras(projectRoot) {
         'and corresponding source (THIRD-PARTY-NOTICES.txt).',
       ],
     },
+    {
+      name: 'StablyAI Orca',
+      version: orcaPackage.version,
+      license: 'MIT',
+      source: orcaPackage.homepage || 'https://github.com/stablyai/orca',
+      usedIn: ['workbench backend'],
+      texts: [{ name: 'LICENSE', text: orcaLicenseText }],
+      notes: [
+        'Distributed as a declouded utility-process workbench bundle built from vendor/orca (src/main/xm-workbench.ts, src/main/xm-backend-entry.ts).',
+      ],
+    },
+    ...buildCodexhostExtras(projectRoot),
+  ]
+}
+
+function readGitHeadCommit(projectRoot) {
+  try {
+    const execOptions = {
+      cwd: projectRoot,
+      encoding: 'utf8',
+      timeout: 3_000,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }
+    const topLevel = execFileSync('git', ['rev-parse', '--show-toplevel'], execOptions).trim()
+    const realRoot = typeof fs.realpathSync?.native === 'function'
+      ? fs.realpathSync.native(projectRoot)
+      : fs.realpathSync(projectRoot)
+    const realTop = typeof fs.realpathSync?.native === 'function'
+      ? fs.realpathSync.native(topLevel)
+      : fs.realpathSync(topLevel)
+    if (path.resolve(realRoot).toLowerCase() !== path.resolve(realTop).toLowerCase()) {
+      return null
+    }
+    const sha = execFileSync('git', ['rev-parse', 'HEAD'], execOptions).trim()
+    return FULL_COMMIT_SHA_RE.test(sha) ? sha : null
+  } catch {
+    return null
+  }
+}
+
+function resolveCodexhostXingmangSource(projectRoot = PROJECT_ROOT, options = {}) {
+  const resolvedRoot = path.resolve(projectRoot)
+  const env = options.env !== undefined
+    ? options.env
+    : (resolvedRoot === path.resolve(PROJECT_ROOT) ? process.env : undefined)
+  const envSha = env && typeof env.GITHUB_SHA === 'string' ? env.GITHUB_SHA.trim() : ''
+  if (FULL_COMMIT_SHA_RE.test(envSha)) {
+    return `${CODEXHOST_XINGMANG_REPO}/tree/${envSha}/vendor/codexhost`
+  }
+
+  const rawHead = typeof options.readGitHead === 'function'
+    ? options.readGitHead(projectRoot)
+    : readGitHeadCommit(projectRoot)
+  const headSha = typeof rawHead === 'string' ? rawHead.trim() : ''
+  if (FULL_COMMIT_SHA_RE.test(headSha)) {
+    return `${CODEXHOST_XINGMANG_REPO}/tree/${headSha}/vendor/codexhost`
+  }
+
+  const candidatePackageJson = [path.join(projectRoot, 'package.json')]
+  if (options.allowRootVersionFallback !== false && resolvedRoot !== path.resolve(PROJECT_ROOT)) {
+    candidatePackageJson.push(path.join(PROJECT_ROOT, 'package.json'))
+  }
+  for (const packageJsonPath of candidatePackageJson) {
+    if (!fs.existsSync(packageJsonPath)) continue
+    const pkg = readJsonFile(packageJsonPath, '项目根 package.json')
+    const rawVersion = typeof pkg?.version === 'string' ? pkg.version.trim().replace(/^v/i, '') : ''
+    if (rawVersion) {
+      return `${CODEXHOST_XINGMANG_REPO}/tree/v${rawVersion}/vendor/codexhost`
+    }
+  }
+
+  throw new Error('无法解析 vendor/codexhost 对应的星芒源码版本 tag 或提交号')
+}
+
+function buildCodexhostExtras(projectRoot) {
+  const codexhostDir = path.join(projectRoot, 'vendor', 'codexhost')
+  const sourceManifest = readJsonFile(path.join(codexhostDir, 'SOURCE.json'), 'CodexHost 来源清单')
+  const lockfile = readJsonFile(path.join(codexhostDir, 'package-lock.json'), 'CodexHost 依赖锁文件')
+  const lgplText = readRequiredText(path.join(codexhostDir, 'LICENSE'), 'CodexHost LGPL-3.0 许可')
+  const gplText = readRequiredText(path.join(codexhostDir, 'COPYING.GPL-3.0'), 'CodexHost GPL-3.0 许可')
+  if (!/GNU LESSER GENERAL PUBLIC LICENSE/i.test(lgplText) || !/\bVersion 3\b/i.test(lgplText)) {
+    throw new Error('vendor/codexhost/LICENSE 缺少 LGPL-3.0 全文')
+  }
+  if (!/GNU GENERAL PUBLIC LICENSE/i.test(gplText) || !/\bVersion 3\b/i.test(gplText)) {
+    throw new Error('vendor/codexhost/COPYING.GPL-3.0 缺少 GPL-3.0 全文')
+  }
+
+  const rawUpstreamCommit = typeof sourceManifest?.upstream?.commit === 'string' ? sourceManifest.upstream.commit.trim() : ''
+  const upstreamCommit = rawUpstreamCommit || 'unknown'
+  const upstreamSource = UPSTREAM_COMMIT_SHA_RE.test(upstreamCommit)
+    ? `${CODEXHOST_UPSTREAM_REPO}/tree/${upstreamCommit}`
+    : CODEXHOST_UPSTREAM_REPO
+  const xingmangSource = resolveCodexhostXingmangSource(projectRoot)
+  const sdkPkg = lockfile?.packages?.['node_modules/@anthropic-ai/claude-agent-sdk']
+  const sdkVersion = typeof sdkPkg?.version === 'string' && sdkPkg.version ? sdkPkg.version : '0.3.273'
+  const installedSdkLicensePath = path.join(
+    codexhostDir,
+    'node_modules',
+    '@anthropic-ai',
+    'claude-agent-sdk',
+    'LICENSE.md',
+  )
+  const sdkLicenseText = fs.existsSync(installedSdkLicensePath)
+    ? readRequiredText(installedSdkLicensePath, '@anthropic-ai/claude-agent-sdk LICENSE.md')
+    : ANTHROPIC_AGENT_SDK_FALLBACK_NOTICE
+
+  return [
+    {
+      name: 'BytePioneer-AI/codex-host',
+      version: upstreamCommit,
+      license: 'LGPL-3.0-only (bundled with GPL-3.0 text per LGPL-3.0 §4)',
+      source: `${upstreamSource} ; ${xingmangSource}`,
+      usedIn: [`codexhost utility process (${CODEXHOST_DIR_NAME}/${CODEXHOST_WORKER_NAME})`],
+      texts: [
+        { name: 'LICENSE (GNU Lesser General Public License v3.0)', text: lgplText },
+        { name: 'COPYING.GPL-3.0 (GNU General Public License v3.0)', text: gplText },
+      ],
+      notes: [
+        'Copyright (C) BytePioneer-AI/codex-host contributors.',
+        'Modifications Copyright (C) XingMang AI.',
+        'Executed out-of-process in an isolated Electron utilityProcess communicating over typed IPC.',
+        `Upstream source: ${upstreamSource} (commit ${upstreamCommit}).`,
+        `Corresponding XingMang modified source: ${xingmangSource}`,
+      ],
+    },
+    {
+      name: '@anthropic-ai/claude-agent-sdk',
+      version: sdkVersion,
+      license: 'Proprietary (Anthropic Commercial Terms; SEE LICENSE IN README.md)',
+      source: `https://www.npmjs.com/package/@anthropic-ai/claude-agent-sdk/v/${sdkVersion}`,
+      usedIn: [`codexhost utility process (${CODEXHOST_DIR_NAME}/${CODEXHOST_WORKER_NAME})`],
+      texts: [{ name: 'LICENSE.md', text: sdkLicenseText }],
+      notes: [
+        'Bundled JavaScript SDK wrapper only; all optional platform-specific @anthropic-ai/claude-agent-sdk-* binaries are excluded.',
+        'Executes against the customer-installed Claude Code binary resolved by Xingmang main process.',
+      ],
+    },
   ]
 }
 
@@ -498,6 +653,36 @@ function assertExpectedPackages(bundle, manifest, entries) {
   }
 }
 
+function collectCodexhostWorkerPackageDirectories(projectRoot) {
+  const manifestPath = path.join(projectRoot, CODEXHOST_DIR_NAME, CODEXHOST_MANIFEST_NAME)
+  const manifest = readJsonFile(manifestPath, 'CodexHost worker 构建清单')
+  const workerPath = path.join(projectRoot, CODEXHOST_DIR_NAME, CODEXHOST_WORKER_NAME)
+  assertNonEmptyRegularFile(workerPath, 'CodexHost worker 产物')
+  const actualSha = createHash('sha256').update(fs.readFileSync(workerPath)).digest('hex')
+  if (typeof manifest.workerSha256 !== 'string' || manifest.workerSha256.toLowerCase() !== actualSha.toLowerCase()) {
+    throw new Error(`${CODEXHOST_DIR_NAME}/${CODEXHOST_WORKER_NAME} 与 ${CODEXHOST_MANIFEST_NAME} SHA-256 不一致，请重新 npm run codexhost:prepare`)
+  }
+  if (!Array.isArray(manifest.bundledPackages)) {
+    throw new Error(`${CODEXHOST_DIR_NAME}/${CODEXHOST_MANIFEST_NAME} 缺少 bundledPackages`)
+  }
+  const directories = []
+  for (const pkg of manifest.bundledPackages) {
+    if (!pkg || typeof pkg.name !== 'string' || typeof pkg.directory !== 'string') {
+      throw new Error(`${CODEXHOST_DIR_NAME}/${CODEXHOST_MANIFEST_NAME} bundledPackages 项无效`)
+    }
+    if (NATIVE_CLAUDE_SDK_RE.test(pkg.name) || pkg.name.toLowerCase().startsWith('@anthropic-ai/claude-agent-sdk-')) {
+      throw new Error(`禁止将平台原生可选包 ${pkg.name} 打入 ${CODEXHOST_DIR_NAME}`)
+    }
+    if (pkg.name === '@anthropic-ai/claude-agent-sdk') continue
+    const resolvedDir = path.resolve(projectRoot, pkg.directory)
+    if (!resolvedDir.startsWith(path.resolve(projectRoot, 'vendor', 'codexhost') + path.sep)) {
+      throw new Error(`CodexHost 依赖路径越界：${pkg.directory}`)
+    }
+    directories.push(resolvedDir)
+  }
+  return directories
+}
+
 /** 把各块来源合成一张表，每个包只出现一次，并标出它在哪几块里用到。 */
 function collectThirdPartyEntries(projectRoot = PROJECT_ROOT) {
   const entries = new Map()
@@ -513,6 +698,7 @@ function collectThirdPartyEntries(projectRoot = PROJECT_ROOT) {
     assertExpectedPackages(bundle, manifest, entries)
   }
   for (const directory of collectProductionPackageDirectories(projectRoot)) addPackage(entries, directory, 'main process')
+  for (const directory of collectCodexhostWorkerPackageDirectories(projectRoot)) addPackage(entries, directory, 'codexhost worker')
   const problems = []
   for (const entry of entries.values()) {
     if (!isAcceptedLicense(entry.license)) {
@@ -669,7 +855,43 @@ function assertPackagedThirdPartyNotices({ resourcesDirectory, electronLicenseDi
   const listed = new Set(notices.split('\n').filter((line, index, lines) => line && lines[index - 1] === RULE))
   const missing = listAsarPackages(asarModule, asarPath).filter((entry) => !listed.has(entry))
   if (missing.length > 0) throw new Error(`app.asar 里这些包不在第三方许可清单上：${missing.join('、')}`)
+  const hasPackagedCodexhost = asarModule
+    .listPackage(asarPath)
+    .some((entry) => toPosix(entry.replace(/^[\\/]+/, '')) === `${CODEXHOST_DIR_NAME}/${CODEXHOST_WORKER_NAME}`)
+  if (hasPackagedCodexhost) {
+    assertCodexhostNoticesPresent(notices)
+  }
   return { noticesPath, listedCount: listed.size }
+}
+
+function assertCodexhostNoticesPresent(notices) {
+  const requiredMarkers = [
+    ['BytePioneer-AI/codex-host', 'BytePioneer-AI/codex-host'],
+    ['LGPL-3.0 标题', 'GNU LESSER GENERAL PUBLIC LICENSE'],
+    ['GPL-3.0 标题', 'GNU GENERAL PUBLIC LICENSE'],
+    ['Version 3 条款', 'Version 3'],
+    ['上游源码地址', CODEXHOST_UPSTREAM_REPO],
+    ['@anthropic-ai/claude-agent-sdk', '@anthropic-ai/claude-agent-sdk'],
+  ]
+  for (const [label, marker] of requiredMarkers) {
+    if (!notices.includes(marker)) {
+      throw new Error(`第三方许可清单缺少 CodexHost 必需声明（${label}）`)
+    }
+  }
+  if (notices.includes(CODEXHOST_XINGMANG_HEAD_SOURCE)) {
+    throw new Error('第三方许可清单中 CodexHost 星芒源码链接不得使用变动引用 tree/HEAD')
+  }
+  const upstreamPinnedRe = /https:\/\/github\.com\/BytePioneer-AI\/codex-host\/tree\/[0-9a-f]{7,40}\b/i
+  if (!upstreamPinnedRe.test(notices)) {
+    throw new Error('第三方许可清单缺少 CodexHost 必需声明（上游固定提交源码地址）')
+  }
+  const xingmangPinnedRe = /https:\/\/github\.com\/xufei5620\/xingmang-ai-manager\/tree\/(?:[0-9a-f]{40}|v\d+\.\d+\.\d+(?:[-+][0-9A-Za-z._-]+)?)\/vendor\/codexhost\b/i
+  if (!xingmangPinnedRe.test(notices)) {
+    throw new Error('第三方许可清单缺少 CodexHost 必需声明（星芒固定版本或提交源码地址）')
+  }
+  if (/claude-agent-sdk-(?:win32|darwin|linux)/i.test(notices)) {
+    throw new Error('第三方许可清单不应包含任何 @anthropic-ai/claude-agent-sdk-* 平台原生二进制声明')
+  }
 }
 
 if (require.main === module) {
@@ -691,6 +913,7 @@ module.exports = {
   NOTICES_FILE_NAME,
   NOTICES_HEADING,
   OUTPUT_DIRECTORY_NAME,
+  assertCodexhostNoticesPresent,
   assertPackagedThirdPartyNotices,
   buildBundleManifest,
   buildBundledExtras,
@@ -707,6 +930,7 @@ module.exports = {
   normalizeLicenseField,
   normalizeRepositoryUrl,
   readBundleManifest,
+  resolveCodexhostXingmangSource,
   resolvePackageDirectoryFromModuleId,
   resolveToolchainPackageFromModuleId,
   writeBundleManifest,

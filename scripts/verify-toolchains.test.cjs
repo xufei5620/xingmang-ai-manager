@@ -34,7 +34,7 @@ test('real repository passes root, vendor/infinite-canvas, and vendor/orca toolc
   const report = runVerifyToolchains(repoRoot, { requireOrca: true })
   assert.equal(report.root.nvmrc, '22')
   assert.equal(report.root.electronVersion, '45.7.0')
-  assert.equal(report.infiniteCanvas.packageManager, 'pnpm@12.6.0')
+  assert.equal(report.infiniteCanvas.packageManager, 'pnpm@12.18.0')
   assert.equal(report.orca.status, 'verified')
   assert.equal(report.orca.patchCount, 32)
   assert.ok(report.orca.packageManager.startsWith('pnpm@12.18.0+'))
@@ -148,7 +148,7 @@ test('verifyOrcaPatchesAndLock and runVerifyToolchains enforce audited 32-patch 
   const icDir = path.join(dir, 'vendor', 'infinite-canvas')
   fs.mkdirSync(icDir, { recursive: true })
   fs.writeFileSync(path.join(icDir, 'LICENSE'), 'MIT License\n')
-  fs.writeFileSync(path.join(icDir, 'package.json'), JSON.stringify({ packageManager: 'pnpm@12.6.0', scripts: { 'build:xm': 'node scripts/build-xm-ui.mjs' } }))
+  fs.writeFileSync(path.join(icDir, 'package.json'), JSON.stringify({ packageManager: 'pnpm@12.18.0', scripts: { 'build:xm': 'node scripts/build-xm-ui.mjs' } }))
   fs.writeFileSync(path.join(icDir, 'pnpm-workspace.yaml'), 'packages:\n  - apps/*\n')
   const importersYaml = REQUIRED_IC_IMPORTERS.map((imp) => `  '${imp}':\n    dependencies:\n      react: 19.0.0`).join('\n')
   fs.writeFileSync(path.join(icDir, 'pnpm-lock.yaml'), `lockfileVersion: '9.0'\nimporters:\n${importersYaml}\npackages:\n  react@19.0.0: {}\nsnapshots:\n  react@19.0.0: {}\n`)
@@ -173,7 +173,7 @@ test('verifyInfiniteCanvasToolchain rejects lockfile missing application lock do
   const scaffoldIc = () => {
     const dir = makeTempDir('xm-tc-ic-')
     fs.writeFileSync(path.join(dir, 'LICENSE'), 'MIT License\n')
-    fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ packageManager: 'pnpm@12.6.0', scripts: { 'build:xm': 'node scripts/build-xm-ui.mjs' } }))
+    fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ packageManager: 'pnpm@12.18.0', scripts: { 'build:xm': 'node scripts/build-xm-ui.mjs' } }))
     fs.writeFileSync(path.join(dir, 'pnpm-workspace.yaml'), 'packages:\n  - apps/*\n')
     return dir
   }
@@ -182,7 +182,7 @@ test('verifyInfiniteCanvasToolchain rejects lockfile missing application lock do
   const icOnlyPm = scaffoldIc()
   fs.writeFileSync(
     path.join(icOnlyPm, 'pnpm-lock.yaml'),
-    "---\nlockfileVersion: '9.0'\nimporters:\n  .:\n    packageManagerDependencies:\n      pnpm:\n        version: 12.6.0\n",
+    "---\nlockfileVersion: '9.0'\nimporters:\n  .:\n    packageManagerDependencies:\n      pnpm:\n        version: 12.18.0\n",
   )
   assert.throws(() => verifyInfiniteCanvasToolchain(icOnlyPm), /应用锁文档/)
 
@@ -194,7 +194,7 @@ test('verifyInfiniteCanvasToolchain rejects lockfile missing application lock do
     .join('\n')
   fs.writeFileSync(
     path.join(icMissingWb, 'pnpm-lock.yaml'),
-    `---\nlockfileVersion: '9.0'\nimporters:\n  .:\n    packageManagerDependencies:\n      pnpm:\n        version: 12.6.0\n---\nlockfileVersion: '9.0'\nimporters:\n${partialImporters}\npackages:\n  react@19.0.0: {}\nsnapshots:\n  react@19.0.0: {}\n`,
+    `---\nlockfileVersion: '9.0'\nimporters:\n  .:\n    packageManagerDependencies:\n      pnpm:\n        version: 12.18.0\n---\nlockfileVersion: '9.0'\nimporters:\n${partialImporters}\npackages:\n  react@19.0.0: {}\nsnapshots:\n  react@19.0.0: {}\n`,
   )
   assert.throws(() => verifyInfiniteCanvasToolchain(icMissingWb), /packages\/workbench/)
 })

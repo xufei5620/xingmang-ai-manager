@@ -3,7 +3,6 @@ import assert from "node:assert/strict";
 import { after, test, type TestContext } from "node:test";
 import localforage from "localforage";
 import { gzipSync } from "node:zlib";
-import { createHash } from "node:crypto";
 import { packTar } from "modern-tar";
 import { PluginScope } from "@infinite-canvas/plugin-sdk/scope";
 import * as points from "@infinite-canvas/plugin-sdk/builtin";
@@ -56,7 +55,8 @@ test("构建后的插件共享宿主 React、Hooks 和标准 JSX 运行时", asy
     const { buildPlugin } = await import("@infinite-canvas/plugin-sdk/build");
     const directory = await mkdtemp(join(tmpdir(), "canvas-plugin-react-"));
     t.after(() => rm(directory, { recursive: true, force: true }));
-    await writeFile(join(directory, "package.json"), JSON.stringify({ infiniteCanvas: { client: "client.js" } }));
+    await writeFile(join(directory, "package.json"), JSON.stringify({ name: "canvas-plugin-react", version: "1.0.0" }));
+    await writeFile(join(directory, "plugin.json"), JSON.stringify({ name: "React 测试", description: "测试插件", version: "1.0.0", author: "test" }));
     await writeFile(join(directory, "entry.tsx"), `import React, { useState } from "react";
 import { jsxDEV } from "react/jsx-dev-runtime";
 export const shared = React;
@@ -67,7 +67,7 @@ export default function Content() { const [value] = useState("shared"); return <
     const previous = target.InfiniteCanvasRuntime;
     target.InfiniteCanvasRuntime = { React, jsxRuntime: await import("react/jsx-runtime"), jsxDevRuntime: await import("react/jsx-dev-runtime") };
     try {
-        const source = await readFile(join(directory, "client.js"), "utf8");
+        const source = await readFile(join(directory, "dist", "client.js"), "utf8");
         const plugin = await import(`data:text/javascript;base64,${Buffer.from(source).toString("base64")}`);
         assert.equal(plugin.shared, React);
         assert.match(renderToString(React.createElement(plugin.default)), /shared/);
@@ -516,26 +516,23 @@ test("跨项目操作不能写回；订阅自动清理，模型响应不能跨�
     assert.equal(other.getSnapshot().revision, 0);
 });
 
-test("浏览器从 npm 解析版本、验证包与完整性；失败保留原安装", async (t) => {
+test("浏览器拒绝保留插件 id，并通过上传安装读取源码与资源及停用卸载", async (t) => {
     assert.equal(pluginPackageSchema.safeParse({ ...pkg, infiniteCanvas: { ...pkg.infiniteCanvas, id: "plugin-manager" } }).success, false);
     const metadata = { ...pkg, infiniteCanvas: { ...pkg.infiniteCanvas, icon: "icon.svg", readme: "GUIDE.md" } };
     const guide = "# 使用说明\n\n测试教程";
     const icon = '<svg xmlns="http://www.w3.org/2000/svg"/>';
     const source = "export default {};";
     const files = { "package/package.json": JSON.stringify(metadata), "package/dist/client.js": source, "package/icon.svg": icon, "package/GUIDE.md": guide };
-    const tar = gzipSync(await packTar(Object.entries(files).map(([name, body]) => ({ header: { name, size: Buffer.byteLength(body), type: "file" }, body }))));
-    let integrity = `sha512-${createHash("sha512").update(tar).digest("base64")}`;
-    t.mock.method(globalThis, "fetch", async (url: string) => url.endsWith("test.tgz") ? new Response(tar) : Response.json({ version: 1, plugins: [{ name: pkg.name, title: "测试", versions: { "1.0.0": { tarball: "test.tgz", integrity, host: ">=1.0.0", pluginApi: 3 } } }] }));
-    await adapter.configure({ registry: "https://registry.example/index.json" });
-    await adapter.install({ name: pkg.name, version: "^1", host: "1.0.0" });
+    const tar = gzipSync(await packTar(Object.entries(files).map(([name, body]) => ({ header: { name, size: Buffer.byteLength(body), type: "file" as const }, body }))));
+    t.after(() => adapter.remove("test").catch(() => {}));
+    const installed = await adapter.installPackage(tar);
+    assert.equal(installed.uploaded, true);
+    assert.equal(installed.registry, "");
     assert.equal(await adapter.source("test", "1.0.0"), source);
     await assert.rejects(adapter.source("test", "2.0.0"));
     assert.equal(await adapter.asset("test", "1.0.0", "readme"), guide);
     assert.equal(await adapter.asset("test", "1.0.0", "icon"), `data:image/svg+xml;base64,${Buffer.from(icon).toString("base64")}`);
     await assert.rejects(adapter.asset("test", "2.0.0", "readme"));
-    integrity = "sha512-invalid";
-    await assert.rejects(adapter.install({ name: pkg.name, version: "latest", host: "1.0.0" }));
-    assert.equal((await adapter.list()).find((item) => item.package.name === pkg.name)?.package.version, "1.0.0");
     await adapter.enable("test", false);
     assert.equal((await adapter.list()).find((item) => item.package.name === pkg.name)?.enabled, false);
     assert.equal(await adapter.asset("test", "1.0.0", "readme"), guide);
@@ -648,60 +645,47 @@ test("工作台布局明确选择，其他提供者登记不抢占，停用回�
 });
 
 
-test("导演台和同步插件可分别停用，旧实例不能读写文件，另一个插件继续工作", async (t) => {
+test("导演台和同行插件可分别停用，旧实例不能读写文件，另一个插件继续工作", async () => {
     const director = { ...pkg, name: "canvas-plugin-director-desk", infiniteCanvas: { ...pkg.infiniteCanvas, id: "director-desk" } };
-    const sync = { ...pkg, name: "canvas-plugin-webdav-sync", infiniteCanvas: { ...pkg.infiniteCanvas, id: "webdav-sync" } };
+    const companion = { ...pkg, name: "canvas-plugin-companion-tool", infiniteCanvas: { ...pkg.infiniteCanvas, id: "companion-tool" } };
     const studio = 'export default {contributions:[{point:globalThis.pluginTestPoints.panels,id:"director-desk:studio",value:{id:"director-desk:studio",title:"工作室",Content(){return null}}}]}';
-    const { webdavTransport } = await import("../../../plugins/webdav-sync/src/transports/webdav");
-    Object.assign(globalThis, { testWebdavTransport: webdavTransport });
-    t.after(() => Reflect.deleteProperty(globalThis, "testWebdavTransport"));
-    const syncSource = 'export default {contributions:[{point:globalThis.pluginTestPoints.syncTransports,id:"webdav-sync:transport",value:globalThis.testWebdavTransport}]}';
+    const companionSource = 'export default {contributions:[{point:globalThis.pluginTestPoints.settings,id:"companion-tool:prefs",value:{id:"companion-tool:prefs",title:"设置",Content(){return null}}}]}';
     await activate(studio, director);
-    await activate(syncSource, sync);
+    await activate(companionSource, companion);
     const desk = getPluginContext("director-desk")!;
-    const dav = getPluginContext("webdav-sync")!;
+    const other = getPluginContext("companion-tool")!;
     const session = canvasFixture("director-panel");
     setPluginCanvas(session);
-    t.after(async () => { setPluginCanvas(null); await session.close(); });
     try {
-        const entry = pluginRegistry.query(points.syncTransports, workspaceBinding).find((item) => item.pluginId === dav.id)!;
         await desk.files.write("same-key", new Blob(["scene"]));
-        assert.equal(await dav.files.read("same-key"), null);
+        assert.equal(await other.files.read("same-key"), null);
         const action = resolvePluginMenu({ location: "canvas.extensions" }, []).items.find((item) => item.id === "panel:director-desk:studio");
         assert.ok(action?.type === "action");
         await action.run();
         const opened = usePluginStore.getState().panel!;
         assert.equal(opened.id, "director-desk:studio");
-        let started!: () => void;
-        const startedRequest = new Promise<void>(resolve => { started = resolve; });
-        t.mock.method(globalThis, "fetch", async (_url, init) => new Promise<Response>((_, reject) => {
-            init!.signal!.addEventListener("abort", () => reject(init!.signal!.reason), { once: true });
-            started();
-        }));
-        const { openSyncSettings } = await import("../src/lib/plugins/sync-transport");
-        const settingsView = new PluginScope();
-        t.after(() => settingsView.close());
-        const ui = openSyncSettings(entry, settingsView);
-        const config = { ...await ui.load(), url: "https://example.test/dav" };
-        const cancelled = assert.rejects(ui.run("test", config), { code: "PLUGIN_INACTIVE" });
-        await startedRequest;
-        await deactivatePlugin("webdav-sync");
-        await cancelled;
+        await deactivatePlugin("companion-tool");
+        assert.equal(other.signal.aborted, true);
         assert.equal(usePluginStore.getState().panel, opened);
         assert.equal(desk.signal.aborted, false);
         assert.equal(await (await desk.files.read("same-key"))!.text(), "scene");
-        await assert.rejects(dav.files.remove("same-key"), { code: "PLUGIN_INACTIVE" });
-        await activate(syncSource, sync);
-        const reopened = getPluginContext("webdav-sync")!;
+        await assert.rejects(other.files.remove("same-key"), { code: "PLUGIN_INACTIVE" });
+        await activate(companionSource, companion);
+        const reopened = getPluginContext("companion-tool")!;
         await deactivatePlugin("director-desk");
         assert.equal(opened.signal.aborted, true);
         assert.equal(usePluginStore.getState().panel, null);
         await assert.rejects(desk.files.write("same-key", new Blob()), { code: "PLUGIN_INACTIVE" });
         assert.equal(reopened.signal.aborted, false);
-        assert.equal(getPluginContributions(points.syncTransports).some(entry => entry.ctx === reopened), true);
+        assert.equal(getPluginContributions(points.settings).some(entry => entry.ctx === reopened), true);
         await activate(studio, director);
         assert.equal(await (await getPluginContext("director-desk")!.files.read("same-key"))!.text(), "scene");
-    } finally { await deactivatePlugin("director-desk"); await deactivatePlugin("webdav-sync"); }
+    } finally {
+        setPluginCanvas(null);
+        await session.close();
+        await deactivatePlugin("director-desk");
+        await deactivatePlugin("companion-tool");
+    }
 });
 
 test("手动清理失败保留真实失败，固定错误文案不使用可变message", async () => {
@@ -812,39 +796,55 @@ test("主题仅恢复明确选择的提供者，停用保留选择且基础主�
     await deactivatePlugin("theme-a");
 });
 
-test("下载不阻塞配置和停用，提交保留最新意愿，卸载取消迟到安装", async (t) => {
-    const { installPlugin, uninstallPlugin, refreshPlugins } = await import("../src/lib/plugins/manager");
+test("停用保留最新启用状态，上传覆盖不重置停用意愿，卸载清理记录", async (t) => {
+    const { installPluginPackage, uninstallPlugin, refreshPlugins, setPluginEnabled } = await import("../src/lib/plugins/manager");
+    const { usePluginStore } = await import("../src/stores/use-plugin-store");
+    const { PluginError } = await import("@infinite-canvas/shared/plugins");
     const manifest = { ...pkg, name: "canvas-plugin-download", infiniteCanvas: { ...pkg.infiniteCanvas, id: "download" } };
-    const bytes = gzipSync(await packTar(Object.entries({ "package/package.json": JSON.stringify(manifest), "package/dist/client.js": "export default {};" }).map(([name, body]) => ({ header: { name, size: Buffer.byteLength(body), type: "file" }, body }))));
-    const index = { version: 1, plugins: [{ name: manifest.name, title: "下载", versions: { "1.0.0": { tarball: "download.tgz", integrity: `sha512-${createHash("sha512").update(bytes).digest("base64")}`, host: ">=1.0.0", pluginApi: 3 } } }] };
-    let pause = false;
-    let requested = deferred();
-    let finish = deferred();
-    t.mock.method(globalThis, "fetch", async (url: string) => {
-        if (!url.endsWith(".tgz")) return Response.json(index);
-        if (pause) { requested.resolve(); await finish.promise; }
-        return new Response(bytes);
+    const archive = async (version: string) => gzipSync(await packTar(Object.entries({ "package/package.json": JSON.stringify({ ...manifest, version }), "package/dist/client.js": "export default {};" }).map(([name, body]) => ({ header: { name, size: Buffer.byteLength(body), type: "file" as const }, body }))));
+    t.mock.method(URL, "createObjectURL", () => `data:text/javascript;base64,${Buffer.from("export default {};").toString("base64")}#${Math.random()}`);
+    const first = await installPluginPackage(await archive("1.0.0"));
+    assert.equal(first.enabled, true);
+    assert.equal((await adapter.config()).skipThirdPartyPlugins, undefined);
+
+    const originalInstall = adapter.installPackage.bind(adapter);
+    let gate: ReturnType<typeof deferred<void>> | null = null;
+    let entered: ReturnType<typeof deferred<void>> | null = null;
+    t.mock.method(adapter, "installPackage", async (bytes: Uint8Array, signal?: AbortSignal) => {
+        if (entered) {
+            const currentEntered = entered;
+            entered = null;
+            currentEntered.resolve();
+        }
+        if (gate) {
+            await gate.promise;
+        }
+        return originalInstall(bytes, signal);
     });
-    const request = { name: manifest.name, version: "latest", host: "1.0.0" };
-    await adapter.install(request);
-    pause = true;
-    const updating = adapter.install(request);
-    await requested.promise;
-    await adapter.configure({ registry: "https://updated.example/index.json" });
-    await adapter.enable("download", false);
-    assert.equal((await adapter.config()).registry, "https://updated.example/index.json");
-    finish.resolve();
-    assert.equal((await updating).enabled, false);
-    requested = deferred();
-    finish = deferred();
-    await refreshPlugins();
-    const pending = installPlugin(request);
-    const cancelled = assert.rejects(pending, { code: "PLUGIN_INACTIVE" });
-    await requested.promise;
+
+    gate = deferred<void>();
+    entered = deferred<void>();
+    const pendingUpdate = installPluginPackage(await archive("2.0.0"));
+    await entered.promise;
+    await setPluginEnabled(first, false);
+    gate.resolve();
+    gate = null;
+    const updated = await pendingUpdate;
+    assert.equal(updated.package.version, "2.0.0");
+    assert.equal(updated.enabled, false);
+    assert.equal((await adapter.list()).find((item) => item.package.infiniteCanvas.id === "download")?.enabled, false);
+
+    gate = deferred<void>();
+    entered = deferred<void>();
+    const pendingBeforeUninstall = installPluginPackage(await archive("3.0.0"));
+    await entered.promise;
     await uninstallPlugin("download");
-    finish.resolve();
-    await cancelled;
+    gate.resolve();
+    gate = null;
+    await assert.rejects(pendingBeforeUninstall, (error) => error instanceof PluginError && error.code === "PLUGIN_INACTIVE");
+    await refreshPlugins();
     assert.equal((await adapter.list()).some((item) => item.package.infiniteCanvas.id === "download"), false);
+    assert.equal(usePluginStore.getState().plugins.some((item) => item.package.infiniteCanvas.id === "download"), false);
 });
 
 test("媒体资源采用正式贡献并精确选择槽位，提供者退出或项目取消后不继续解析", async (t) => {

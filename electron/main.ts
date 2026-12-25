@@ -15,6 +15,7 @@ import {
   screen,
   session,
   shell,
+  utilityProcess,
   webContents,
   type BaseWindow,
   type WebContents,
@@ -80,6 +81,7 @@ import { readWindowsTextScaleFactor } from './windows-text-scale'
 import type { TrayAccelerationCoordinator } from './tray-acceleration'
 import { createExternalDeepLinkInbox } from './external-deep-links'
 import { buildCanvasProjectFileOpenFailurePrompt, createCanvasProjectFileInbox, withoutCanvasProjectFileArguments } from './canvas-project-file-launch'
+import { createVaultFiles } from './vault-files'
 import { createDesktopNotificationController } from './desktop-notifications'
 import { inspectDeviceHardware, isLowEndDevice } from './device-profile'
 import { buildUnexpectedExitRelaunchArgs, describeUnexpectedExitError, recordUnexpectedExit, takeUnexpectedExitNotice, unexpectedExitRecordPath } from './unexpected-exit'
@@ -170,8 +172,13 @@ import { createPaymentWindowController, resolvePaymentAccountOwner, resolvePayme
 import { createInvoicePortalWindowController, type InvoicePortalIdentity } from './invoice-portal-window'
 import { createPaymentOrderStatusReader } from './payment-status-reader'
 import { registerIpcHandlers, type AppWindowMode, type IpcRegistrationOptions } from './ipc'
+import {
+  createOrcaWorkbenchHost,
+  resolveOrcaAccountLeaseFromSession,
+} from './orca-workbench-host'
+import { createCodexhostHost } from './codexhost-host'
 import { removeMacLoginItem, removeMacManagedTools, resolveMacAppBundlePath, runMacUninstall } from './macos-uninstall'
-import { clearLoginAndChatRecords, clearUpdaterCache, removeCliHooksRememberingRestore, resolveUpdaterCacheDirectory } from './uninstall-cleanup'
+import { clearLoginAndRemoteRecords, clearUpdaterCache, removeCliHooksRememberingRestore, resolveUpdaterCacheDirectory } from './uninstall-cleanup'
 import {
   clearXingmangAiSkillSecrets,
   installXingmangAiSkillFiles,
@@ -364,7 +371,7 @@ function readDocumentsDirectory(): string | null {
   try {
     return app.getPath('documents')
   } catch {
-    // 拿不到「文档」时由 resolveAiOutputRoot（经 chooseAiOutputRoot）退到用户主目录。
+    // 无法读取「文档」时只解析原来的回退位置，不试写旧作品目录。
     return null
   }
 }
@@ -968,7 +975,7 @@ if (!hasSingleInstanceLock) {
   for (const argument of process.argv) receiveDeepLink(argument)
   app.on('open-url', (event, url) => { event.preventDefault(); receiveDeepLink(url) })
   // 双击画布项目文件（D92）：Windows、Linux 的文件路径在启动参数里，Mac 发 open-file（第一次启动时
-  // 在 ready 之前就发，所以这里就得接住）。窗口和画布都还没建好之前先存着，建好以后换成真的打开。
+  // 在 ready 之前就发）。只收下事件，登录后再逐份确认预览。
   const canvasProjectFileInbox = createCanvasProjectFileInbox(process.platform)
   let receiveCanvasProjectFile = (raw: string): boolean => canvasProjectFileInbox.accept(raw)
   let openPendingCanvasProjectFile = (): void => {}
@@ -985,7 +992,7 @@ if (!hasSingleInstanceLock) {
       // 已经开着的时候开机项又拉起一次（比如注销再登录没关进程），那不是用户
       // 要看窗口，别把它顶到最前面。
       if (hasLoginLaunchArgument(argv)) return
-      // 双击的是画布项目：顶到最前面的是画布（没登录才露出主窗口，见 openPendingCanvasProjectFile）。
+      // 双击的画布项目由主窗口确认和预览。
       if (openedCanvasProjectFile) return
       if (!focusExistingWindow()) focusWhenWindowIsReady = true
     })
@@ -1627,8 +1634,6 @@ if (!hasSingleInstanceLock) {
       readDocumentsDirectory,
       runtimeLog,
       readBillingAccountScope: () => readBillingAccountScope(),
-      currentBusiness: () => currentBusiness(),
-      assetStore: () => assetStore,
     })
     const { diagnosticsService } = diagnostics
     const updateFeed = createUpdateFeed({ applicationPackage, routes: networkRoutes, runtimeLog })
@@ -1699,8 +1704,23 @@ if (!hasSingleInstanceLock) {
       ? inspectWindowsElevationCapability({ timeoutMs: 3_000 })
       : Promise.resolve('unknown')
     let updateAccount: WindowsElevationCapability | null = null
-    // 退出时自动装写下的「试过了」：Mac 关机抢在安装器装完之前时撤回（见 onPowerOff）。
+    // 关机可能打断退出时的自动安装，甚至抢在「试过了」写完之前。撤回要排在原写入之后。
     let quitInstallAttempt: QuitInstallAttempt | null = null
+    let quitInstallWrite = Promise.resolve()
+    const saveQuitInstallRecord = (record: typeof pendingUpdateRecord) => {
+      pendingUpdateRecord = record
+      quitInstallWrite = quitInstallWrite.then(() => pendingUpdateStore.write(record)).catch((cause: unknown) => {
+        runtimeLog.exception('updater', 'pending.record-failed', cause)
+      })
+      return quitInstallWrite
+    }
+    const undoInterruptedQuitInstall = () => {
+      const undone = undoQuitInstallAttempt(pendingUpdateRecord, quitInstallAttempt)
+      quitInstallAttempt = null
+      if (!undone) return quitInstallWrite
+      runtimeLog.log('info', 'updater', 'install.quit-interrupted', '关机打断了退出时的安装，下次打开再装')
+      return saveQuitInstallRecord(undone)
+    }
     const { updaterService, serviceStatusMonitor, accelerationNodes, cliModelsAtLaunch, hiddenPaymentMethods } = updateFeed.createUpdater({
       managerDataDirectory,
       runtimeLog,
@@ -2055,6 +2075,7 @@ if (!hasSingleInstanceLock) {
       onVaultRecovered: () => sendToMainWindow('onAccountVaultRecovered', undefined),
     })
     const accountIdentity = createAccountIdentityTracker()
+    let canvasFileHasOwner = false
     let acceleration: ReturnType<typeof createAccelerationService> | undefined
     // 加速宿主建好才有（见下面 createAccelerationHostLoader），多数时候这次运行里一直是空的。
     let developmentAcceleration: AccelerationDevelopmentHost | undefined
@@ -2073,6 +2094,39 @@ if (!hasSingleInstanceLock) {
     const createAccountClient = createAccountClientFactory({ vault, routes: networkRoutes, runtimeLog })
     // 画布控制器在下面才建（它要用到这里建的账号服务）。换账号一开始就要叫停它正等着的关闭确认，所以先留个空位，建好再接上。
     let cancelPendingCanvasClose: (() => void) | undefined
+    const orcaWorkbenchHost = createOrcaWorkbenchHost({
+      appRoot: app.getAppPath(),
+      appVersion: app.getVersion(),
+      userDataRoot: managerDataDirectory,
+      isFeatureEnabled: (featureId) => !remoteFeatures.isOff(featureId),
+      log: (level, event, message, detail) => runtimeLog.log(level, 'workbench', event, message, detail),
+    })
+    const unsubscribeWorkbenchState = orcaWorkbenchHost.subscribe((snapshot) => sendToMainWindow('onWorkbenchStateChanged', snapshot))
+    const codexhostHost = createCodexhostHost({
+      appRoot: app.getAppPath(),
+      stateDir: path.join(managerDataDirectory, 'codexhost'),
+      isPackaged: app.isPackaged,
+      windowsCliExecution,
+      forkWorker: (entry, args, opts) => utilityProcess.fork(entry, args, opts),
+      resolveHarnessLaunch: async () => {
+        const controller = new AbortController()
+        return await systemService.harnessRuntime.launch(
+          {
+            signal: controller.signal,
+            run: (operation) => operation(),
+            isCurrent: () => {
+              const hostStatus = codexhostHost.getState().status
+              return hostStatus !== 'disposed' && hostStatus !== 'suspended' && hostStatus !== 'stopping'
+            },
+          },
+          async (runtime) => ({
+            nodeExecutable: runtime.nodeExecutable,
+            entrypoint: runtime.entrypoint,
+          }),
+        )
+      },
+      log: (level, event, message, detail) => runtimeLog.log(level, 'codexhost', event, message, detail),
+    })
     const accounts = createRealmAccountService({
       vault,
       createClient: createAccountClient,
@@ -2083,6 +2137,7 @@ if (!hasSingleInstanceLock) {
       legacy: credentialPersistence === 'durable' ? { list: () => savedAccounts.list(), getSession: (id, origin) => savedAccounts.getSession(id, origin),
         readActive: () => accountSessionStore.read() } : undefined,
       quiesce: async () => {
+        if (canvasFileHasOwner) canvasProjectFileInbox.invalidate()
         // 付款窗口最先关：下面等加速停下要是等过了期限，账号这一次已经做完（没换成），窗口却晚一步才关，
         // 界面又停在「等待支付结果」。记下是谁的，没换成时由 onTransitionSettled 补报一次「已关闭」。
         paymentWindow.suspend(resolvePaymentAccountOwner(accounts.getSiteId(), accounts.client.getSessionState()))
@@ -2091,6 +2146,8 @@ if (!hasSingleInstanceLock) {
         // 主窗口点开另一个画布项目时，画布在问「要不要关掉当前项目」，这次点击占着账号工作（canvas:open-project）。
         // 不当场取消，下面等账号工作做完就要陪它等到关闭确认超时（60 秒），换账号、退出登录一直转圈。
         cancelPendingCanvasClose?.()
+        await orcaWorkbenchHost.quiesce()
+        await codexhostHost.quiesce()
         await acceleration?.stopAll()
         const previous = businesses.get(accounts.getSiteId())
         previous?.chatService.cancelAll()
@@ -2112,19 +2169,37 @@ if (!hasSingleInstanceLock) {
           resumeTemplateFill?.()
         }
       },
-      // 输错密码、两步验证、切换失败、点的就是当前账号：账号没换成，付款窗口那一笔照客户自己关窗那样报一次（复查第 2 块第 7 条）。
-      onTransitionSettled: () => paymentWindow.resume(resolvePaymentAccountOwner(accounts.getSiteId(), accounts.client.getSessionState())),
+      // 输错密码、两步验证、切换失败、点的就是当前账号：账号没换成，付款窗口那一笔照客户自己关窗那样报一次（复查第 2 块第 7 条），
+      // 且工作台须按真实在用账号会话重新收敛（不能在 quiesce 后永久停在未登录态）。
+      onTransitionSettled: () => {
+        const currentSiteId = accounts.getSiteId()
+        const currentSession = accounts.client.getSessionState()
+        paymentWindow.resume(resolvePaymentAccountOwner(currentSiteId, currentSession))
+        const currentLease = resolveOrcaAccountLeaseFromSession(
+          currentSiteId,
+          currentSession,
+          accounts.client.getSessionRevision!(),
+        )
+        void orcaWorkbenchHost.syncAccount(currentLease).catch((error) => runtimeLog.exception('workbench', 'workbench.sync-account.failed', error))
+        openPendingCanvasProjectFile()
+      },
       onChanged: (siteId, state) => {
         // 历史账号的线路用上了才开始查（性能体检第 11 条，relay-route-controller.ts 文件头）：登上了，或者开机恢复它
         // 没连上、正等着重试（这时当前的站还是开机时那个没登录的星芒账号）。
         relayRouteController.ensureWatching(siteId)
         if (state.restoring) relayRouteController.ensureWatching(state.restoring.account.siteId)
-        const identity = buildAccountIdentity(siteId, state.account?.userId, accounts.client.getSessionRevision!())
+        const sessionRevision = accounts.client.getSessionRevision!()
+        const identity = buildAccountIdentity(siteId, state.account?.userId, sessionRevision)
         sendToMainWindow('onAccountSessionChanged', state)
         noteAccountChangedForVersionReport?.()
         // 换了人或退出：开票窗口关掉，上一个人的开票登录清掉；续期这类同一个人的变化它自己会略过。
         invoicePortalWindow.setAccount(invoicePortalIdentity(siteId, state))
         if (!accountIdentity.advance(identity)) return
+        if (canvasFileHasOwner) canvasProjectFileInbox.invalidate()
+        canvasFileHasOwner = !!(state.authenticated && state.account)
+        void orcaWorkbenchHost.syncAccount(
+          resolveOrcaAccountLeaseFromSession(siteId, state, sessionRevision),
+        ).catch((error) => runtimeLog.exception('workbench', 'workbench.sync-account.failed', error))
         // 只在换了人时才让加速作废在路上的请求：续期换凭据、付款后刷新也会走到这里，
         // 那时推进加速的代数会让正在查的状态报「账号已变更」，查询途中还会把正在跑的加速停掉。
         void acceleration?.onAccountChanged().catch((error) => runtimeLog.exception('network', 'acceleration.account-change.failed', error))
@@ -2148,25 +2223,16 @@ if (!hasSingleInstanceLock) {
         canvasController.setAccountUser(null)
         canvasController.setAccountUser(state.account?.userId ?? null)
         if (state.authenticated && state.account) {
-          const current = ensureBusiness(siteId)
-          const userId = state.account.userId
-          void accountWork.run(async () => {
-            await current.canvasRuns.initializeUser(userId)
-            await current.canvasRuns.reconcileAssets(userId)
-          }).catch((error) => runtimeLog.exception('canvas', 'runtime.initialize.failed', error))
-          // 上次付了钱却没存进作品库、先暂存着的图，登录好了先补存一次（深查 S-1）；补存不了的它自己记日志、过一阵再试。
-          void current.unsavedImages.flush(userId)
-          if (siteId === 'solov') {
-            void current.videoService.resumeUser(userId).catch((error) => runtimeLog.exception('canvas', 'video.resume.failed', error))
-            // 视频剪辑页上次关掉时还在出的视频：取回来放进作品库。
-            void current.chatVideoService.resumeUser(userId).catch((error) => runtimeLog.exception('ai-chat', 'video.resume.failed', error))
-          } else {
+          // 登录只绑定服务。旧画布、未存图片和视频任务由原账号只读接收，
+          // 不在登录时修补旧库、重启任务或更新 lastOpenedAt。
+          ensureBusiness(siteId)
+          if (siteId !== 'solov') {
             void clearXingmangAiSkillSecrets(os.homedir(), {
               shouldClear: () => accounts.getSiteId() !== 'solov'
                 || (!accounts.client.getSessionState().authenticated && !accounts.restoringAccount() && !accounts.stalledAccount()),
             }).catch((error) => runtimeLog.log('warn', 'account', 'xingmang-ai-skill.clear', error instanceof Error ? error.message : '星芒AI Skill 配置清理失败'))
           }
-          // 没登录时双击的画布项目文件，登录好了接着打开。
+          // 未登录时收到的文件仍需逐个确认目标账号。
           openPendingCanvasProjectFile()
           // Antigravity 的设置写在它自己的设置文件（~/.gemini/config/config.json，0.2.27 起；以前是用户环境变量）里，
           // 客户从开始菜单、程序坞打开它也读：星芒替上一个账号写的那份换成这个账号的（复查 A 第 1 轮第 3 条）。
@@ -2189,6 +2255,34 @@ if (!hasSingleInstanceLock) {
       fetch: networkRoutes.codexStartupTicketFetch,
     })
     const accountService = accounts.client
+    // Start binding incoming events now, before restore. Do not drain them
+    // until the main window exists and the account transition has settled.
+    canvasProjectFileInbox.connect(createVaultFiles(accounts, {
+      async confirm(detail, signal) {
+        const choice = await dialog.showMessageBox(mainWindow, {
+          type: 'question', title: '画布预览', message: '确认预览账号', detail, signal,
+          buttons: ['预览', '取消'], cancelId: 1, defaultId: 1, noLink: true,
+        })
+        return !signal.aborted && choice.response === 0
+      },
+      async preview(detail, signal) {
+        await dialog.showMessageBox(mainWindow, {
+          type: 'info', title: '画布预览', message: '画布项目', detail, signal,
+          buttons: ['关闭'], cancelId: 0, noLink: true,
+        })
+      },
+      onError() {
+        // Paths and package fields may contain private data.
+        const prompt = buildCanvasProjectFileOpenFailurePrompt(new Error('请确认文件完整，并保存在本机普通文件夹中。'))
+        void dialog.showMessageBox(mainWindow, { type: 'error', ...prompt, noLink: true })
+          .catch(() => runtimeLog.log('warn', 'canvas', 'project-file.prompt.failed', '无法显示预览提示'))
+      },
+    }, {
+      userData: managerDataDirectory,
+      legacyOutputRoot: () => currentBusiness().aiOutputPlacement.root,
+      windowsExecutionMode: windowsCliExecutionMode,
+      installation: app.isPackaged ? { home: os.homedir(), execPath: process.execPath } : undefined,
+    }))
     // 余额跌破 5 美元、余额到了 $0、花费突然变多这几条提醒由主进程判断（balance-alerts.ts），界面关着时也照样提醒。
     const balanceAlerts = createBalanceAlerts({
       notify: (kind, eventKey, notice) => { hostNotifier()({ activity: kind, eventKey, ...(notice ? { detail: notice } : {}) }) },
@@ -2369,12 +2463,14 @@ if (!hasSingleInstanceLock) {
       clientVersionReporter?.stop()
       noteAccountChangedForVersionReport = null
     })
+    quitCleanup.add('canvas-file-inbox', () => canvasProjectFileInbox.dispose())
     let lastUpdateForUsage: UsageUpdateView | null = null
     const accountWork = createAccountWorkGate({ assertReady: accounts.assertReady, revision: () => accountService.getSessionRevision!() })
     // 新建画布项目默认放这里（Mac 的访达里叫「文稿」）；读到 Documents 要的系统授权说明在 electron-builder 的 NSDocumentsFolderUsageDescription。
     const defaultCanvasProjectsDirectory = () => path.join(app.getPath('documents'), '星芒画布')
     const { businesses, ensureBusiness, subscribeCanvasRuns, flushCanvasRuns } = createRealmBusinesses({
       managerDataDirectory,
+      accountWork,
       projectRoot: path.join(__dirname, '..'),
       accounts,
       mainWindow: () => resolveTrustedMainWindow(managedMainWindow, urlPolicy, mainRendererRelease?.state === 'released'),
@@ -2888,6 +2984,7 @@ if (!hasSingleInstanceLock) {
     // 状态文件关掉、放开了哪样：开着的遥控当场停（设置页跟着换那句话），「下好了」那句和托盘加速那一行跟着改。
     const unsubscribeRemoteFeatureFollowers = remoteFeatures.subscribe(() => {
       void codexRemote.applyAvailability().catch((cause: unknown) => runtimeLog.exception('codex-remote', 'remote.suspend.failed', cause))
+      void orcaWorkbenchHost.syncRemoteFeatureEnabled().catch((cause: unknown) => runtimeLog.exception('workbench', 'workbench.feature-sync.failed', cause))
       refreshIdleInstall()
       applicationTray?.updateSnapshot()
     })
@@ -2919,6 +3016,7 @@ if (!hasSingleInstanceLock) {
       })
     }
     const unregisterIpcHandlers = registerIpcHandlers({
+      orcaWorkbenchHost,
       storageUsage,
       acceleration: userAcceleration,
       sensitiveClipboard,
@@ -3217,6 +3315,9 @@ if (!hasSingleInstanceLock) {
     quitCleanup.add('business-services', () => {
       systemService.antigravity?.dispose()
       accountRestoreRetry.dispose()
+      unsubscribeWorkbenchState()
+      void orcaWorkbenchHost.dispose().catch((error) => runtimeLog.exception('workbench', 'workbench.shutdown.failed', error))
+      void codexhostHost.dispose().catch((error) => runtimeLog.exception('codexhost', 'codexhost.shutdown.failed', error))
       for (const business of businesses.values()) {
         business.chatService.dispose()
         business.imageService.cancelAll()
@@ -3482,31 +3583,18 @@ if (!hasSingleInstanceLock) {
       showMainWindow()
       deliverToMainWindow('onExternalDeepLink', undefined)
     }
-    // 没登录先露出主窗口（登录页），文件留着，登录好了由上面账号变化那里再来一次。打不开就弹框说清楚，
-    // 原因进运行日志。
     openPendingCanvasProjectFile = () => {
-      if (!canvasProjectFileInbox.hasPending()) return
-      const session = accountService.getSessionState()
-      if (!session.authenticated || !session.account) {
-        showMainWindow()
-        return
-      }
-      const filePath = canvasProjectFileInbox.take()
-      if (!filePath) return
-      canvasController.openProjectFile(filePath).then((opened) => {
-        if (!opened) runtimeLog.log('info', 'canvas', 'project-file.kept-open', '画布开着、用户没关，双击的画布项目文件没有导入')
-      }, async (error: unknown) => {
-        runtimeLog.exception('canvas', 'project-file.open.failed', error)
-        const prompt = buildCanvasProjectFileOpenFailurePrompt(error)
-        await dialog.showMessageBox({ type: 'error', ...prompt, noLink: true })
-      }).catch((error: unknown) => runtimeLog.exception('canvas', 'project-file.prompt.failed', error))
+      if (!canvasProjectFileInbox.hasPending() || mainWindow.isDestroyed()) return
+      showMainWindow()
+      void canvasProjectFileInbox.drain()
+        .catch(() => runtimeLog.log('warn', 'canvas', 'project-file.preview.failed', '预览已中止'))
     }
     receiveCanvasProjectFile = (raw) => {
       if (!canvasProjectFileInbox.accept(raw)) return false
       openPendingCanvasProjectFile()
       return true
     }
-    // 启动参数里带着的那个（双击文件把星芒拉起来的情况），和窗口建好之前 Mac 发来的 open-file。
+    // 顺序处理冷启动、再次启动和 macOS open-file 留下的事件。
     openPendingCanvasProjectFile()
     let trayHintShown = false
     const lifecycle = createWindowLifecycle({
@@ -3605,10 +3693,7 @@ if (!hasSingleInstanceLock) {
           // 这条记录认出「没装上」，不再每次退出都弹授权窗口。写不进去也照装，最多多问一次。
           // 记在等完通知之后：等的那一下系统开始关机的话，这条记录会让下次打开不再自动装。
           quitInstallAttempt = { version, previous: pendingUpdateRecord.quitAttemptedVersion ?? null }
-          pendingUpdateRecord = { ...pendingUpdateRecord, quitAttemptedVersion: version }
-          await pendingUpdateStore.write(pendingUpdateRecord).catch((cause: unknown) => {
-            runtimeLog.exception('updater', 'pending.record-failed', cause)
-          })
+          await saveQuitInstallRecord({ ...pendingUpdateRecord, quitAttemptedVersion: version })
           return 'install-update'
         }
         runtimeLog.log('info', 'window', 'quit.update-downloaded', `退出前确认安装更新：${update.version ?? '版本未知'}`)
@@ -3658,14 +3743,19 @@ if (!hasSingleInstanceLock) {
         runtimeLog.log('info', 'updater', 'install.quit-wait', '退出前等 Mac 安装器准备好新版本，最多 20 秒')
         return waitForUpdateInstallFailure(updaterService)
       },
+      onShutdownQuit: undoInterruptedQuitInstall,
       // 开着加速时系统代理指着本机端口：关机前不还原，下次开机整台电脑上不了网。
       needsShutdownCleanup: () => {
         const hold = acceleration?.hasPossibleSession() === true
         if (hold) runtimeLog.log('info', 'window', 'shutdown.hold', '关机前先断开加速、还原系统代理')
         return hold
       },
-      onUpdateQuitAborted: () => accountRestoreRetry.resumeAfterAbortedQuit(),
+      onUpdateQuitAborted: () => {
+        canvasProjectFileInbox.resumeAfterAbortedQuit()
+        accountRestoreRetry.resumeAfterAbortedQuit()
+      },
       prepareToQuit: async () => {
+        canvasProjectFileInbox.suspendForQuit()
         accountRestoreRetry.suspendForQuit()
         // 这里只等两秒，没收完的由加速辅助进程在退出后接着改回（Mac 上可能还要输一次电脑密码）。2026-10-25 客户
         // 日志里打开 Codex 时自动连的那一次只有「已连接」、没有「已断开」：它是重开星芒时在这里收回的，日志里却一个字都没留。
@@ -3676,7 +3766,7 @@ if (!hasSingleInstanceLock) {
         // 开着手机遥控的跟手机说一句「星芒关了」，最多等 1.5 秒（打磨 B8，比 prepareToQuit 那 2 秒的清理预算短）；will-quit 里的 dispose 来不及等网络。
         // 刚复制的密钥还没到 60 秒也现在清掉：剪贴板要异步读回来比对，will-quit 里来不及。
         // 画布运行进度攒 2 秒才写一次（定时器不挡退出），最后那一段现在写下去，重开画布时进度不倒退。
-        await Promise.all([acceleration?.stopAll(), chatHistoryFlush.request().then(() => Promise.all([chatHistoryStore.idle(), videoStudioProjectStore.idle()])), codexRemote.farewell(), sensitiveClipboard.flush(), flushCanvasRuns()])
+        await Promise.all([acceleration?.stopAll(), chatHistoryFlush.request().then(() => Promise.all([chatHistoryStore.idle(), videoStudioProjectStore.idle()])), codexRemote.farewell(), sensitiveClipboard.flush(), flushCanvasRuns(), orcaWorkbenchHost.suspendForQuit(), codexhostHost.suspendForQuit()])
       },
       flushWindowState: () => windowPreferenceFlushers.get(mainWindow.webContents)?.() ?? Promise.resolve(),
       show: showMainWindow,
@@ -3686,6 +3776,8 @@ if (!hasSingleInstanceLock) {
         // hook still cannot trap an explicitly requested force quit.
         const forceExitTimer = setTimeout(() => app.exit(0), 2_000)
         forceExitTimer.unref()
+        try { void orcaWorkbenchHost.dispose().catch((cause) => runtimeLog.exception('workbench', 'workbench.shutdown.failed', cause)) } catch (cause) { runtimeLog.exception('workbench', 'workbench.shutdown.failed', cause) }
+        try { void codexhostHost.dispose().catch((cause) => runtimeLog.exception('codexhost', 'codexhost.shutdown.failed', cause)) } catch (cause) { runtimeLog.exception('codexhost', 'codexhost.shutdown.failed', cause) }
         try { canvasController.dispose() } catch (cause) { runtimeLog.exception('canvas', 'shutdown.failed', cause) }
         try { paymentWindow.destroy() } catch (cause) { runtimeLog.exception('payment', 'shutdown.failed', cause) }
         try { invoicePortalWindow.destroy() } catch (cause) { runtimeLog.exception('invoice', 'shutdown.failed', cause) }
@@ -3766,14 +3858,7 @@ if (!hasSingleInstanceLock) {
         lifecycle.noteSystemPowerOff()
         // 刚退出、自动装已经记下「试过了」，安装器还没装完（装完它会自己结束进程）：关机会把
         // 它一起结束。撤回这条记录，下次打开照常自动装；没来得及写成，就和以前一样提示上次没装上。
-        const undone = undoQuitInstallAttempt(pendingUpdateRecord, quitInstallAttempt)
-        quitInstallAttempt = null
-        if (!undone) return
-        pendingUpdateRecord = undone
-        runtimeLog.log('info', 'updater', 'install.quit-interrupted', '关机打断了退出时的安装，下次打开再装')
-        void pendingUpdateStore.write(pendingUpdateRecord).catch((cause: unknown) => {
-          runtimeLog.exception('updater', 'pending.record-failed', cause)
-        })
+        void undoInterruptedQuitInstall()
       }
       powerMonitor.on('shutdown', onPowerOff)
       quitCleanup.add('power-off-watch', () => { powerMonitor.off('shutdown', onPowerOff) })
@@ -3860,20 +3945,28 @@ if (!hasSingleInstanceLock) {
         prepareQuit: async () => { await lifecycle.prepareUpdateQuit() },
         abortQuit: () => {
           lifecycle.abortUpdateQuit()
+          const currentLease = resolveOrcaAccountLeaseFromSession(
+            accounts.getSiteId(),
+            accounts.client.getSessionState(),
+            accounts.client.getSessionRevision!(),
+          )
+          void orcaWorkbenchHost.resumeAfterAbortedQuit(currentLease).catch((error) => runtimeLog.exception('workbench', 'workbench.resume-after-abort.failed', error))
+          codexhostHost.resumeAfterAbortedQuit()
           // 退出前已经跟手机说过「星芒关了」，没退成要补一句（打磨 B8）。
           void codexRemote.quitAborted().catch(() => undefined)
         },
         removeUpdaterCache: () => clearUpdaterCache(resolveUpdaterCacheDirectory(), report),
         clearLoginRecords: async () => {
-          // 遥控连接和界面的本地存储还开着，先停掉、清掉，免得退出前这一下把刚删的凭据或设置写回来。
+          // 先停止遥控，防止退出前写回凭据。旧版聊天存在本地存储里，卸载时保留。
           codexRemote.dispose()
-          await session.defaultSession.clearStorageData({ storages: ['localstorage'] }).catch(() => undefined)
-          return clearLoginAndChatRecords(managerDataDirectory, report)
+          return clearLoginAndRemoteRecords(managerDataDirectory, report)
         },
         quit: () => {
           relaunchRequested = false
           const forceExitTimer = setTimeout(() => app.exit(0), 2_000)
           forceExitTimer.unref()
+          try { void orcaWorkbenchHost.dispose().catch((cause) => runtimeLog.exception('workbench', 'workbench.shutdown.failed', cause)) } catch (cause) { runtimeLog.exception('workbench', 'workbench.shutdown.failed', cause) }
+          try { void codexhostHost.dispose().catch((cause) => runtimeLog.exception('codexhost', 'codexhost.shutdown.failed', cause)) } catch (cause) { runtimeLog.exception('codexhost', 'codexhost.shutdown.failed', cause) }
           try { canvasController.dispose() } catch (cause) { runtimeLog.exception('canvas', 'shutdown.failed', cause) }
           try { paymentWindow.destroy() } catch (cause) { runtimeLog.exception('payment', 'shutdown.failed', cause) }
           try { invoicePortalWindow.destroy() } catch (cause) { runtimeLog.exception('invoice', 'shutdown.failed', cause) }
@@ -3911,6 +4004,13 @@ if (!hasSingleInstanceLock) {
         // 是对的，这里不放回什么，也不补「未退出」。只有更新页「重启并安装」这类由安装发起的退出才真撤回。
         if (!lifecycle.abortUpdateQuit()) return
         canvasController.resumeAfterAbortedQuit()
+        const currentLease = resolveOrcaAccountLeaseFromSession(
+          accounts.getSiteId(),
+          accounts.client.getSessionState(),
+          accounts.client.getSessionRevision!(),
+        )
+        void orcaWorkbenchHost.resumeAfterAbortedQuit(currentLease).catch((error) => runtimeLog.exception('workbench', 'workbench.resume-after-abort.failed', error))
+        codexhostHost.resumeAfterAbortedQuit()
         // 安装器没启动起来（Windows 提权框点了「否」、包不在了）：星芒还开着，退出前跟手机说的「星芒关了」要补一句（打磨 B8）。
         void codexRemote.quitAborted().catch(() => undefined)
       },

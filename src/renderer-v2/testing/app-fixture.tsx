@@ -591,7 +591,7 @@ const methods = {
     return { startTimestamp: input.startTimestamp ?? 0, endTimestamp: input.endTimestamp ?? 0, buckets: [], models: [], quota, count: quota ? 3 : 0, tokens: quota * 2, discardedCount: 0, coverage: 'range' as const }
   },
   // 个人中心一打开就是账号概览，「我的订阅」卡读一次。这里没有订阅。
-  getAccountSubscriptionSelf: async () => ({ billingPreference: null, activeSubscriptions: [], allSubscriptions: [] }),
+  getAccountSubscriptionSelf: async () => ({ billingPreference: 'subscription_first', activeSubscriptions: [], allSubscriptions: [] }),
   getAccountSubscriptionPlans: async () => [],
   // 主进程替用户绕开连不上的代理：改成直连以后余额照常读得到（只演这一种结果）。
   bypassBrokenProxy: async () => {
@@ -1391,6 +1391,70 @@ const methods = {
     if (query.has('externalBlocked')) throw new Error(`Error invoking remote method 'external:open': ${new ExternalUrlBlockedError().toString()}`)
     return true
   },
+  getWorkbenchState: async () => ({
+    contractVersion: 1,
+    phase: query.get('workbenchPhase') === 'missing-bundle' ? 'missing-bundle'
+      : query.get('workbenchPhase') === 'disabled' ? 'disabled'
+        : session.authenticated ? 'ready' : 'unauthenticated',
+    lease: session.authenticated && session.account
+      ? { siteId: session.siteId === 'solov-api' ? 'api' : 'xm', userId: session.account.userId, sessionRevision: 1 }
+      : null,
+    tenantScopeLabel: session.authenticated && session.account
+      ? `orca/${session.siteId === 'solov-api' ? 'solov-api' : 'solov'}/user-${session.account.userId}`
+      : null,
+    helper: session.authenticated && query.get('workbenchPhase') !== 'missing-bundle' && query.get('workbenchPhase') !== 'disabled'
+      ? {
+          id: 'orca-backend',
+          runtime: 'utility-process',
+          pid: 4242,
+          alive: true,
+          decloudActive: true,
+          blockedCloudAttempts: 0,
+          tenantStorageRelativePath: 'profiles/default/profile-state.db',
+        }
+      : null,
+    bundlePresent: query.get('workbenchPhase') !== 'missing-bundle',
+    reason: query.get('workbenchPhase') === 'missing-bundle' ? '未找到 dist-orca/main/xm-workbench.js，工作台子包尚未构建（安全停留在宿主可恢复界面）' : null,
+    updatedAt: 1,
+  }),
+  retryWorkbenchMount: async () => ({
+    contractVersion: 1,
+    phase: query.get('workbenchPhase') === 'missing-bundle' ? 'missing-bundle'
+      : session.authenticated ? 'ready' : 'unauthenticated',
+    lease: session.authenticated && session.account
+      ? { siteId: session.siteId === 'solov-api' ? 'api' : 'xm', userId: session.account.userId, sessionRevision: 1 }
+      : null,
+    tenantScopeLabel: session.authenticated && session.account
+      ? `orca/${session.siteId === 'solov-api' ? 'solov-api' : 'solov'}/user-${session.account.userId}`
+      : null,
+    helper: session.authenticated && query.get('workbenchPhase') !== 'missing-bundle'
+      ? {
+          id: 'orca-backend',
+          runtime: 'utility-process',
+          pid: 4242,
+          alive: true,
+          decloudActive: true,
+          blockedCloudAttempts: 0,
+          tenantStorageRelativePath: 'profiles/default/profile-state.db',
+        }
+      : null,
+    bundlePresent: query.get('workbenchPhase') !== 'missing-bundle',
+    reason: query.get('workbenchPhase') === 'missing-bundle' ? '未找到 dist-orca/main/xm-workbench.js，工作台子包尚未构建（安全停留在宿主可恢复界面）' : null,
+    updatedAt: 2,
+  }),
+  pingWorkbench: async () => ({
+    ok: session.authenticated && query.get('workbenchPhase') !== 'missing-bundle' && query.get('workbenchPhase') !== 'disabled',
+    phase: query.get('workbenchPhase') === 'missing-bundle' ? 'missing-bundle'
+      : query.get('workbenchPhase') === 'disabled' ? 'disabled'
+        : session.authenticated ? 'ready' : 'unauthenticated',
+    pid: session.authenticated ? 4242 : null,
+    latencyMs: session.authenticated ? 1 : null,
+    uptimeMs: session.authenticated ? 500 : null,
+    decloudActive: true,
+    blockedCloudAttempts: 0,
+    dbOpen: session.authenticated ? true : null,
+    message: session.authenticated ? '工作台连接正常' : '工作台尚未连接就绪',
+  }),
 } satisfies Partial<XingmangApi>
 const eventNames = new Set(Object.keys(ipcEventChannels))
 const api = new Proxy(methods, { get(target, name) {

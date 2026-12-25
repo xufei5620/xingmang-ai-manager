@@ -725,6 +725,55 @@ for (const [name, limit, run] of trustedProbes) {
 const { buildUpdateSignatureScript } = compiled('update-signature')
 const { buildWindowsCliProcessProbeScript, parseWindowsCliProcessProbeOutput } = compiled('cli-process-probe')
 const { buildWindowsExecutableProductVersionScript } = compiled('system-scan-service')
+const { buildHarnessAclProbeScript } = compiled('harness-windows-acl')
+const { windowsVolumesScript } = compiled('recovery-media-root')
+
+// A virtual runner may have no qualifying disks. Exercise the real CIM import
+// and query, then force a positive result without requiring a physical disk.
+checks.push(['recovery sees only verified internal drive letters in ConstrainedLanguage', async () => {
+  const actual = (await runConstrained(windowsVolumesScript)).trim()
+  if (actual) assert.match(actual, /^[A-Z](?:\r?\n[A-Z])*$/)
+  const listing = String.raw`
+function Get-CimInstance {
+  param($ClassName)
+  switch ($ClassName) {
+    'Win32_DiskDrive' { foreach ($n in 0..4) { @{ Index=$n; PNPDeviceID="disk$n" } } }
+    'Win32_PnPEntity' { foreach ($n in 0..4) { @{ DeviceID="disk$n" } } }
+    'MSFT_Disk' {
+      @{ Number=0; BusType=17; IsOffline=$false }
+      @{ Number=1; BusType=7; IsOffline=$false }
+      @{ Number=2; BusType=11; IsOffline=$true }
+      @{ Number=3; BusType=11; IsOffline=$false }
+      @{ Number=4; BusType=11; IsOffline=$false }
+    }
+    default { throw 'unexpected disk query' }
+  }
+}
+function Invoke-CimMethod {
+  param($InputObject, $MethodName, $Arguments)
+  if ($MethodName -ne 'GetDeviceProperties' -or $Arguments.devicePropertyKeys[0] -ne 'DEVPKEY_Device_RemovalPolicy') { throw 'unexpected property query' }
+  if ($InputObject.DeviceID -eq 'disk4') { return }
+  $policy = if ($InputObject.DeviceID -eq 'disk3') { 2 } else { 1 }
+  @{ ReturnValue=0; deviceProperties=@(@{ Data=$policy }) }
+}
+function Get-CimAssociatedInstance {
+  param($InputObject, $Association)
+  if ($Association -eq 'MSFT_DiskToPartition') {
+    if ($InputObject.Number -ne 0) { throw 'unexpected partition lookup' }
+    foreach ($letter in 'C','D','E','F','G','H','I','') { @{ DriveLetter=$letter } }
+  } elseif ($Association -eq 'MSFT_PartitionToVolume') {
+    $letter = $InputObject.DriveLetter
+    if (!$letter) { throw 'unexpected volume lookup' }
+    $type = if ($letter -eq 'E') { 2 } elseif ($letter -eq 'F') { 4 } else { 3 }
+    $fs = if ($letter -eq 'G') { '' } elseif ($letter -eq 'H') { 'RAW' } else { 'NTFS' }
+    if ($letter -eq 'I') { $letter = 'J' }
+    @{ DriveLetter=$letter; DriveType=$type; FileSystem=$fs }
+  } else { throw 'unexpected association' }
+}
+`
+  const output = await runConstrained(`${listing}\n${windowsVolumesScript}`)
+  assert.deepEqual(output.trim().split(/\r?\n/), ['C', 'D'])
+}])
 
 // Where an application-control policy is enforced, the update, install and
 // signature scripts were refused as a whole too (on this runner under
@@ -750,6 +799,40 @@ checks.push(['update, install and signature scripts still answer in ConstrainedL
     const parsed = JSON.parse(await answerConstrained(label, script, extra))
     assert.equal(parsed.status ?? parsed.Status, 'Valid', label)
     return parsed
+  }
+
+  // Exercise real traversal under application control. Mock only ACL data, so the test
+  // needs neither elevation nor a permission change on the runner.
+  const harnessHome = path.join(signedDir, '工具')
+  fs.mkdirSync(harnessHome)
+  const harnessChild = path.join(harnessHome, '启动.js')
+  fs.writeFileSync(harnessChild, '')
+  // Get-Item and Parent expand RUNNER~1 on Windows. Keep the product argument as supplied
+  // so the probe itself must reconcile aliases, but match mock items by their actual names.
+  const harnessAcl = buildHarnessAclProbeScript()
+  const aclReader = 'Microsoft.PowerShell.Security\\Get-Acl -LiteralPath'
+  assert.equal(harnessAcl.split(aclReader).length, 2)
+  const fixtureAcl = `
+    function Read-HarnessAclFixture {
+      param($LiteralPath, $ErrorAction)
+      $sddl = "O:BAG:SYD:PAI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)"
+      if ($LiteralPath -eq $env:XINGMANG_ACL_CHILD) { $sddl = $env:XINGMANG_ACL_RIGHTS }
+      return @{ Sddl = $sddl; AreAccessRulesProtected = ($LiteralPath -ne $env:XINGMANG_ACL_INHERITED) }
+    }
+  ` + harnessAcl.replace(aclReader, 'Read-HarnessAclFixture -LiteralPath')
+  for (const [rights, expected, inherited = false] of [
+    ['O:SYG:BAD:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)', 'trusted'],
+    ['O:SYG:BAD:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)S:AI(AU;SA;FA;;;BU)', 'trusted'],
+    ['O:SYG:BAD:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)', 'untrusted', true],
+    ['O:SYG:BAD:AI(A;ID;FA;;;SY)(A;ID;FA;;;BU)', 'untrusted'],
+    ['O:SYG:BAD:AI(A;ID;FA;;;BA)(A;ID;FA;;;BA)', 'untrusted'],
+    ['O:SYG:BAD:AI(A;ID;FA;;;BA)(A;ID;FA;;;BA)S:AI(AU;SA;FA;;;SY)', 'untrusted'],
+  ]) {
+    assert.equal(await answerConstrained('Harness installation ACL', fixtureAcl, {
+      XINGMANG_HARNESS_PRODUCT: signedDir, XINGMANG_HARNESS_ACTIVE: fs.realpathSync.native(harnessHome),
+      XINGMANG_ACL_CHILD: fs.realpathSync.native(harnessChild), XINGMANG_ACL_RIGHTS: rights,
+      XINGMANG_ACL_INHERITED: inherited ? fs.realpathSync.native(signedDir) : '',
+    }), expected, `Harness installation ACL (inherited=${inherited}, rights=${rights})`)
   }
 
   const update = await signatureFields('update installer', buildUpdateSignatureScript(), {

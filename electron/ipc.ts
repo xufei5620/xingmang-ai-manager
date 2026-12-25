@@ -108,6 +108,8 @@ import type { VideoStudioToCanvasOpener } from './video-studio-to-canvas-migrati
 import type { ImageUpscaleService } from './image-upscale-service'
 import { registerCodexRemoteHandlers } from './ipc/handlers/codex-remote'
 import { registerCodexRemoteWeixinHandlers } from './ipc/handlers/codex-remote-weixin'
+import { registerWorkbenchHandlers } from './ipc/handlers/workbench'
+import type { OrcaWorkbenchHost } from './orca-workbench-host'
 
 export type AppWindowMode = 'onboarding' | 'dashboard'
 
@@ -344,6 +346,7 @@ export interface IpcRegistrationOptions {
   chatHistory?: AiChatHistoryStore
   // 视频的分镜一条一个文件（总单 #79，video-studio-project-store.ts）。出片交给服务端之前先等它写完。
   videoStudioProjects?: VideoStudioProjectStore
+  orcaWorkbenchHost?: OrcaWorkbenchHost
   // 退出前问聊天页要的那一次存盘，回执交给它（chat-history-flush.ts）。缺省 = 回执不理。
   chatHistoryFlush?: Pick<ChatHistoryFlush, 'acknowledge'>
   chatAttachments?: ChatAttachmentService
@@ -521,6 +524,7 @@ export function registerIpcHandlers(options: IpcRegistrationOptions): () => void
   const disposeDataTransfer = registerDataTransferHandlers(ctx)
   registerCodexRemoteHandlers(ctx)
   registerCodexRemoteWeixinHandlers(ctx)
+  registerWorkbenchHandlers(ctx)
 
   return () => {
     disposeConfig()

@@ -6,6 +6,18 @@ import type { MiniMaxVideoAspectRatio, MiniMaxVideoMode, MiniMaxVideoResolution 
 import type { VideoStudioPlan, VideoStudioPlanRequest } from './video-studio-plan'
 export type { VideoStudioPlan, VideoStudioPlanAspect, VideoStudioPlanShot } from './video-studio-plan'
 import type { ExternalDeepLink } from './external-deep-links'
+import type {
+  OrcaWorkbenchHostPhase,
+  WorkbenchHelperState,
+  WorkbenchPingResult,
+  WorkbenchStateSnapshot,
+} from './orca-workbench-host'
+export type {
+  OrcaWorkbenchHostPhase,
+  WorkbenchHelperState,
+  WorkbenchPingResult,
+  WorkbenchStateSnapshot,
+} from './orca-workbench-host'
 import type { SavedAccountSummary } from './saved-accounts'
 import type { WeixinLoginPollInput, WeixinLoginSnapshot } from './codex-remote-weixin-login-state'
 import type { ClosedProxyHint, StaleProxyClearResult } from './stale-proxy-environment'
@@ -286,7 +298,7 @@ export interface UnexpectedExitNotice {
 }
 /** 设置里「卸载星芒」（目前只有 Mac）。两项都默认不勾。 */
 export interface AppUninstallRequest {
-  /** 同时清除登录记录和聊天记录（和 Windows 卸载页那一项同一口径）。 */
+  /** 清除登录和遥控凭据，保留聊天与作品。 */
   clearLoginRecords: boolean
   /** 连同星芒替你装的命令行工具一起删。 */
   removeManagedTools: boolean
@@ -1080,12 +1092,14 @@ export interface AiChatCancelResult {
 }
 
 /**
- * 主窗口出一段 AI 视频（video:generate），现在只有视频剪辑页在用。参考图可以是对话里选的图片
+ * 主窗口聊天和视频剪辑出一段 AI 视频（video:generate）。参考图可以是对话里选的图片
  * （chat:pick-images 回的编号），它们和出的图片在同一个作品库里。不收账号、项目这类字段：账号按
  * 当前登录算，片段存进全局作品库。
  */
 export interface AiVideoGenerateInput {
   requestId: string
+  /** 沿用旧请求号重试。接管后只许找回原单，缺省仍按主进程核实的记录判定。 */
+  recoveryRetry?: boolean
   group: string
   model: string
   prompt: string
@@ -2000,6 +2014,12 @@ export interface XingmangInvokeContract {
   clearCodexRemoteCredentials: IpcInvokeDefinition<'codex-remote:clear-credentials', [channel: RemoteChannelId], CodexRemoteSnapshot>
   /** 入参带着 App Secret：只走这一条，成功不记日志（I3、I13）；主进程先拿它去飞书验一遍再存。 */
   saveCodexRemoteFeishuCredentials: IpcInvokeDefinition<'codex-remote:save-feishu-credentials', [request: CodexRemoteFeishuCredentialRequest], CodexRemoteSnapshot>
+  /** 读取隔离的 Orca 工作台挂载与助手进程状态（租户路径已脱敏）。 */
+  getWorkbenchState: IpcInvokeDefinition<'workbench:get-state', [], WorkbenchStateSnapshot>
+  /** 当工作台子包恢复或重试挂载时触发重挂载。 */
+  retryWorkbenchMount: IpcInvokeDefinition<'workbench:retry-mount', [], WorkbenchStateSnapshot>
+  /** 对隔离的 Orca 工作台助手进程发起只读存活与去云拦截状态探测。 */
+  pingWorkbench: IpcInvokeDefinition<'workbench:ping', [], WorkbenchPingResult>
 }
 
 export interface CodexRemoteFeishuCredentialRequest {
@@ -2083,6 +2103,7 @@ export interface XingmangEventContract {
    */
   onRelayRouteChanged: IpcEventDefinition<'network:relay-route-changed', undefined>
   onCodexRemoteStateChanged: IpcEventDefinition<'codex-remote:state-changed', CodexRemoteSnapshot>
+  onWorkbenchStateChanged: IpcEventDefinition<'workbench:state-changed', WorkbenchStateSnapshot>
 }
 
 export type XingmangApi = {
@@ -2364,6 +2385,9 @@ export const ipcInvokeChannels = {
   unbindCodexRemotePeer: 'codex-remote:unbind',
   clearCodexRemoteCredentials: 'codex-remote:clear-credentials',
   saveCodexRemoteFeishuCredentials: 'codex-remote:save-feishu-credentials',
+  getWorkbenchState: 'workbench:get-state',
+  retryWorkbenchMount: 'workbench:retry-mount',
+  pingWorkbench: 'workbench:ping',
 } as const satisfies {
   [Method in keyof XingmangInvokeContract]: XingmangInvokeContract[Method]['channel']
 }
@@ -2397,6 +2421,7 @@ export const ipcEventChannels = {
   onProxyBypassEnded: 'network:proxy-bypass-ended',
   onRelayRouteChanged: 'network:relay-route-changed',
   onCodexRemoteStateChanged: 'codex-remote:state-changed',
+  onWorkbenchStateChanged: 'workbench:state-changed',
 } as const satisfies {
   [Method in keyof XingmangEventContract]: XingmangEventContract[Method]['channel']
 }

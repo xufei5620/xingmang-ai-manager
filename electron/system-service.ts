@@ -155,6 +155,7 @@ import { createAntigravityService, type AntigravityService } from './antigravity
 import { codexRemoteLaunchQueueKey, createProviderLaunchService, interactiveTerminalEnvironment, providerCommandEnvironment, sameUserTerminalEnvironment } from './provider-launch-service'
 import { createSystemScanService } from './system-scan-service'
 import { createRuntimeInstallService } from './runtime-install-service'
+import { createHarnessRuntimeService, type HarnessRuntimeService } from './harness-runtime-service'
 import { createCliUninstallService } from './cli-uninstall-service'
 import { inspectClaudeDesktopStoreVirtualization } from './claude-desktop-manifest'
 
@@ -471,6 +472,8 @@ export interface RendererMessageTarget {
 export type CodexDesktopLaunchMode = 'open' | 'restart'
 
 export interface SystemService {
+  /** 1.0 工作台主进程专用。这里没有新增可由渲染层直接调用的通道。 */
+  readonly harnessRuntime: HarnessRuntimeService
   readStoredConfig(): AppSettings
   updateStoredConfig(update: AppSettingsUpdate): Promise<AppSettings>
   inspectCodexReadiness(previewOnboarding: boolean): CodexReadinessStatus
@@ -1413,7 +1416,7 @@ export function createSystemService(
   // 装运行环境和重启 Windows 那一段在 runtime-install-service.ts（#1070 第 3 步）。
   const {
     installNodeRuntime, inspectWindowsProcessor, restartWindows, installPythonRuntime, installGitRuntime,
-    refreshOutdatedManagedNodeRuntime,
+    refreshOutdatedManagedNodeRuntime, installHarnessNodeInQueue,
   } = createRuntimeInstallService(context, {
     inspectNetworkRegion,
     inspectTool,
@@ -1554,6 +1557,11 @@ export function createSystemService(
     refreshNetworkLocation,
     refreshOfficialChatGptUsage,
     inspectCodexSetupStatus,
+    harnessRuntime: createHarnessRuntimeService(context, {
+      userDataPath: serviceOptions.managerDataDirectory,
+      inspectNetworkRegion,
+      installNodeInQueue: installHarnessNodeInQueue,
+    }),
     installNodeRuntime,
     inspectWindowsProcessor,
     restartWindows,

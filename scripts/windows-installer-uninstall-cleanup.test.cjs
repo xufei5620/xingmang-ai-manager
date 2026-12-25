@@ -81,7 +81,7 @@ test('the uninstall welcome page carries an unticked clear-login box', () => {
   // electron-builder inserts this macro in place of its own MUI_UNPAGE_WELCOME.
   assert.match(page, /!define MUI_PAGE_CUSTOMFUNCTION_SHOW un\.xingmangWelcomeShow\s+!define MUI_PAGE_CUSTOMFUNCTION_LEAVE un\.xingmangWelcomeLeave\s+!insertmacro MUI_UNPAGE_WELCOME/)
   const show = functionBody('un.xingmangWelcomeShow')
-  assert.match(show, /\$\{NSD_CreateCheckbox\} [^\n]*"同时清除登录记录和聊天记录"/)
+  assert.match(show, /\$\{NSD_CreateCheckbox\} [^\n]*"同时清除登录记录"/)
   // Default is keep: the box is ticked only when coming back to a page already ticked.
   assert.match(show, /\$\{If\} \$xingmangClearLogin == "1"\s+\$\{NSD_Check\} \$xingmangClearLoginCheckbox\s+\$\{EndIf\}/)
   assert.match(functionBody('un.xingmangWelcomeLeave'), /\$\{NSD_GetState\} \$xingmangClearLoginCheckbox/)
@@ -103,4 +103,1245 @@ test('the uninstall details the user reads are Chinese and the other-account cod
     .match(/^\s*otherAccount: (\d+),$/m)?.[1]
   assert.ok(otherAccount)
   assert.match(functionBody('un.xingmangUninstallCleanup'), new RegExp(`\\$\\{ElseIf\\} \\$R0 == ${otherAccount}\\n`))
+})
+
+const HISTORY_43_FILES = [
+  'LICENSE.electron.txt',
+  'LICENSES.chromium.html',
+  'chrome_100_percent.pak',
+  'chrome_200_percent.pak',
+  'd3dcompiler_47.dll',
+  'dxcompiler.dll',
+  'dxil.dll',
+  'ffmpeg.dll',
+  'icudtl.dat',
+  'libEGL.dll',
+  'libGLESv2.dll',
+  'locales',
+  'resources',
+  'resources.pak',
+  'snapshot_blob.bin',
+  'v8_context_snapshot.bin',
+  'vk_swiftshader.dll',
+  'vk_swiftshader_icd.json',
+  'vulkan-1.dll',
+]
+
+const HISTORY_45_FILES = [
+  'LICENSE.electron.txt',
+  'LICENSES.chromium.html',
+  'chrome_100_percent.pak',
+  'chrome_200_percent.pak',
+  'd3dcompiler_47.dll',
+  'dxcompiler.dll',
+  'electron_wer.dll',
+  'ffmpeg.dll',
+  'icudtl.dat',
+  'locales',
+  'resources',
+  'resources.pak',
+  'snapshot_blob.bin',
+  'v8_context_snapshot.bin',
+  'vk_swiftshader.dll',
+  'vk_swiftshader_icd.json',
+  'vulkan-1.dll',
+]
+
+const HISTORICAL_EXECUTABLE = '星芒AI管理工具.exe'
+const HISTORICAL_UNINSTALLER = 'Uninstall 星芒AI管理工具.exe'
+
+function parseNsisArguments(text) {
+  const args = []
+  let index = 0
+  while (index < text.length) {
+    while (index < text.length && /\s/.test(text[index])) index += 1
+    if (index >= text.length) break
+    const quote = text[index]
+    if (quote === '"' || quote === "'" || quote === '`') {
+      index += 1
+      let token = ''
+      while (index < text.length && text[index] !== quote) {
+        token += text[index]
+        index += 1
+      }
+      assert.equal(text[index], quote, `unclosed ${quote} in NSIS line: ${text}`)
+      index += 1
+      args.push(token)
+    } else {
+      let token = ''
+      while (index < text.length && !/\s/.test(text[index])) {
+        token += text[index]
+        index += 1
+      }
+      args.push(token)
+    }
+  }
+  return args
+}
+
+function unquoteNsis(token) {
+  if (token.length >= 2) {
+    const first = token[0]
+    const last = token[token.length - 1]
+    if ((first === '"' || first === "'" || first === '`') && first === last) {
+      return token.slice(1, -1)
+    }
+  }
+  return token
+}
+
+function expandCompileDefines(text, defines) {
+  return text.replace(/\$\{([A-Za-z0-9_]+)\}/g, (whole, name) => (
+    defines.has(name) ? defines.get(name) : whole
+  ))
+}
+
+function compileNsisScript(source, initialDefines) {
+  const defines = new Map(Object.entries(initialDefines))
+  const macros = new Map()
+  const declaredVars = new Set()
+  const topLines = []
+  const lines = source.split(/\r?\n/)
+  const ifStack = []
+  let currentMacro = null
+
+  const isActive = () => ifStack.every((frame) => frame.active)
+
+  for (const rawLine of lines) {
+    const stripped = rawLine.replace(/^\s*#.*$/, '').trim()
+    if (!stripped || stripped.startsWith(';')) continue
+
+    const directive = stripped.match(/^!(ifdef|ifndef|if|else|endif|define|macro|macroend|error)\b(.*)$/)
+    if (directive) {
+      const [, kind, restRaw] = directive
+      const rest = restRaw.trim()
+      if (kind === 'ifdef' || kind === 'ifndef') {
+        const names = rest.split('&').map((part) => part.trim())
+        const cond = kind === 'ifdef'
+          ? names.every((name) => defines.has(name))
+          : names.every((name) => !defines.has(name))
+        ifStack.push({ active: isActive() && cond, matched: cond, parentActive: isActive() })
+        continue
+      }
+      if (kind === 'if') {
+        const expanded = expandCompileDefines(rest, defines)
+        const cmp = expanded.match(/^"([^"]*)"\s*(==|!=)\s*"([^"]*)"$/)
+        assert.ok(cmp, `unsupported !if expression: ${stripped}`)
+        const cond = cmp[2] === '=='
+          ? cmp[1].toLowerCase() === cmp[3].toLowerCase()
+          : cmp[1].toLowerCase() !== cmp[3].toLowerCase()
+        ifStack.push({ active: isActive() && cond, matched: cond, parentActive: isActive() })
+        continue
+      }
+      if (kind === 'else') {
+        const frame = ifStack[ifStack.length - 1]
+        assert.ok(frame, 'unmatched !else')
+        frame.active = frame.parentActive && !frame.matched
+        frame.matched = true
+        continue
+      }
+      if (kind === 'endif') {
+        assert.ok(ifStack.pop(), 'unmatched !endif')
+        continue
+      }
+      if (!isActive()) continue
+      if (kind === 'define') {
+        const args = parseNsisArguments(rest)
+        const name = args[0]
+        const value = args.length > 1 ? expandCompileDefines(args[1], defines) : ''
+        defines.set(name, value)
+        continue
+      }
+      if (kind === 'error') {
+        throw new Error(`NSIS !error: ${expandCompileDefines(rest, defines)}`)
+      }
+      if (kind === 'macro') {
+        const parts = rest.split(/\s+/).filter(Boolean)
+        assert.equal(currentMacro, null, `nested macro ${parts[0]}`)
+        currentMacro = { name: parts[0], params: parts.slice(1), body: [] }
+        continue
+      }
+      if (kind === 'macroend') {
+        assert.ok(currentMacro, 'unmatched !macroend')
+        macros.set(currentMacro.name, currentMacro)
+        currentMacro = null
+        continue
+      }
+    }
+
+    if (!isActive()) continue
+    if (currentMacro) {
+      currentMacro.body.push(rawLine)
+    } else {
+      topLines.push(rawLine)
+    }
+  }
+  assert.equal(ifStack.length, 0, 'unclosed !if block in build/installer.nsh')
+
+  function expandMacroLines(macroName, argValues, depth = 0) {
+    assert.ok(depth < 20, `macro recursion overflow at ${macroName}`)
+    const macro = macros.get(macroName)
+    assert.ok(macro, `missing macro ${macroName}`)
+    assert.equal(argValues.length, macro.params.length, `wrong arg count for ${macroName}`)
+    const localDefines = new Map(defines)
+    for (let i = 0; i < macro.params.length; i += 1) {
+      localDefines.set(macro.params[i], argValues[i])
+    }
+    const output = []
+    const macroIfStack = []
+    const active = () => macroIfStack.every((frame) => frame.active)
+
+    for (const rawLine of macro.body) {
+      const stripped = rawLine.replace(/^\s*#.*$/, '').trim()
+      if (!stripped || stripped.startsWith(';')) continue
+      const dir = stripped.match(/^!(ifdef|ifndef|if|else|endif|insertmacro|error)\b(.*)$/)
+      if (dir) {
+        const [, kind, restRaw] = dir
+        const rest = restRaw.trim()
+        if (kind === 'ifdef' || kind === 'ifndef') {
+          const names = rest.split('&').map((part) => part.trim())
+          const cond = kind === 'ifdef'
+            ? names.every((name) => localDefines.has(name))
+            : names.every((name) => !localDefines.has(name))
+          macroIfStack.push({ active: active() && cond, matched: cond, parentActive: active() })
+          continue
+        }
+        if (kind === 'if') {
+          const expanded = expandCompileDefines(rest, localDefines)
+          const cmp = expanded.match(/^"([^"]*)"\s*(==|!=)\s*"([^"]*)"$/)
+          assert.ok(cmp, `unsupported !if inside macro ${macroName}: ${stripped}`)
+          const cond = cmp[2] === '=='
+            ? cmp[1].toLowerCase() === cmp[3].toLowerCase()
+            : cmp[1].toLowerCase() !== cmp[3].toLowerCase()
+          macroIfStack.push({ active: active() && cond, matched: cond, parentActive: active() })
+          continue
+        }
+        if (kind === 'else') {
+          const frame = macroIfStack[macroIfStack.length - 1]
+          frame.active = frame.parentActive && !frame.matched
+          frame.matched = true
+          continue
+        }
+        if (kind === 'endif') {
+          macroIfStack.pop()
+          continue
+        }
+        if (!active()) continue
+        if (kind === 'insertmacro') {
+          const args = parseNsisArguments(expandCompileDefines(rest, localDefines))
+          output.push(...expandMacroLines(args[0], args.slice(1), depth + 1))
+          continue
+        }
+        if (kind === 'error') {
+          throw new Error(`NSIS !error: ${expandCompileDefines(rest, localDefines)}`)
+        }
+      }
+      if (!active()) continue
+      const expanded = expandCompileDefines(stripped, localDefines)
+      const varMatch = expanded.match(/^Var\s+([A-Za-z0-9_]+)$/)
+      if (varMatch) {
+        declaredVars.add(varMatch[1])
+        continue
+      }
+      output.push(expanded)
+    }
+    return output
+  }
+
+  for (const line of topLines) {
+    const varMatch = line.trim().match(/^Var\s+([A-Za-z0-9_]+)$/)
+    if (varMatch) declaredVars.add(varMatch[1])
+  }
+
+  const functions = new Map()
+  const headerLines = expandMacroLines('customHeader', [])
+  let currentFn = null
+  for (const line of headerLines) {
+    const fnStart = line.match(/^Function\s+([A-Za-z0-9_.]+)$/)
+    if (fnStart) {
+      currentFn = { name: fnStart[1], lines: [] }
+      continue
+    }
+    if (line === 'FunctionEnd') {
+      assert.ok(currentFn)
+      functions.set(currentFn.name, currentFn.lines)
+      currentFn = null
+      continue
+    }
+    if (currentFn) currentFn.lines.push(line)
+  }
+
+  return { defines, macros, declaredVars, functions, expandMacroLines }
+}
+
+function createNsisRuntime({
+  appExecutableFilename = HISTORICAL_EXECUTABLE,
+  uninstallFilename = HISTORICAL_UNINSTALLER,
+  appFilename = 'xingmang-ai-manager',
+  packageEntries = [...HISTORY_45_FILES, appExecutableFilename],
+  buildUninstaller = false,
+  uninstallerIcon = false,
+  installDir = 'C:\\Program Files\\xingmang-ai-manager',
+  installMode = 'all',
+  registry = {},
+  disk = new Map(),
+  uninstallOldVersionImpl = () => ({ exitCode: 0, errors: false }),
+  messageBoxReply = null,
+} = {}) {
+  const initialDefines = {
+    APP_EXECUTABLE_FILENAME: appExecutableFilename,
+    UNINSTALL_FILENAME: uninstallFilename,
+    APP_FILENAME: appFilename,
+    XINGMANG_PACKAGE_ENTRIES: `|${packageEntries.join('|')}|`,
+    INSTALL_REGISTRY_KEY: 'Software\\com.xingmang.ai.manager',
+    UNINSTALL_REGISTRY_KEY: 'Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\com.xingmang.ai.manager',
+    INSTALL_MODE_PER_ALL_USERS: '1',
+    allowToChangeInstallationDirectory: '1',
+    SYSDIR: 'C:\\Windows\\System32',
+    NSIS_MAX_STRLEN: '1024',
+  }
+  if (buildUninstaller) initialDefines.BUILD_UNINSTALLER = '1'
+  if (uninstallerIcon) initialDefines.UNINSTALLER_ICON = '1'
+
+  const compiled = compileNsisScript(include, initialDefines)
+  const vars = new Map([
+    ['INSTDIR', installDir],
+    ['installMode', installMode],
+    ['SYSDIR', 'C:\\Windows\\System32'],
+    ['xingmangClearLogin', '0'],
+  ])
+  for (const name of compiled.declaredVars) vars.set(name, '')
+  for (let i = 0; i <= 9; i += 1) {
+    vars.set(String(i), '')
+    vars.set(`R${i}`, '')
+  }
+
+  const stack = []
+  const execCalls = []
+  const messageBoxes = []
+  const detailPrints = []
+  const findHandles = new Map()
+  let nextFindId = 1
+  let errorFlag = false
+  let errorLevel = 0
+
+  const expandVars = (text) => text.replace(/\$(R[0-9]|[0-9]|[A-Za-z_][A-Za-z0-9_.]*)/g, (whole, name) => (
+    vars.has(name) ? vars.get(name) : whole
+  ))
+
+  const evalAtom = (token) => expandVars(unquoteNsis(token.trim()))
+
+  const resolveRootKey = (root) => (root === 'SHELL_CONTEXT' ? (vars.get('installMode') === 'all' ? 'HKLM' : 'HKCU') : root)
+
+  const readRegEntry = (root, subkey, valueName) => {
+    const rootMap = registry[resolveRootKey(root)]
+    const keyEntries = rootMap?.[subkey]
+    if (!keyEntries || !Object.hasOwn(keyEntries, valueName)) return null
+    return keyEntries[valueName]
+  }
+
+  const writeRegEntry = (root, subkey, valueName, type, value) => {
+    const rk = resolveRootKey(root)
+    if (!registry[rk]) registry[rk] = {}
+    if (!registry[rk][subkey]) registry[rk][subkey] = {}
+    registry[rk][subkey][valueName] = { type, value }
+  }
+
+  const normalizeWinPath = (p) => p.replace(/\\+$/, '')
+
+  const fileExists = (rawPattern) => {
+    const pattern = expandVars(rawPattern)
+    if (pattern.endsWith('\\*.*')) {
+      const dir = normalizeWinPath(pattern.slice(0, -4))
+      return Array.isArray(disk.get(dir))
+    }
+    const idx = pattern.lastIndexOf('\\')
+    if (idx === -1) return false
+    const dir = normalizeWinPath(pattern.slice(0, idx))
+    const name = pattern.slice(idx + 1).toLowerCase()
+    const entries = disk.get(dir)
+    return Array.isArray(entries) && entries.some((entry) => entry.toLowerCase() === name)
+  }
+
+  const evalCondition = (condRaw) => {
+    const cond = condRaw.trim()
+    if (cond === '${Errors}') return errorFlag
+    const fe = cond.match(/^\$\{FileExists\}\s+(.+)$/)
+    if (fe) return fileExists(unquoteNsis(fe[1]))
+    const m = cond.match(/^(.+?)\s+(==|!=|<|>|<=|>=|=)\s+(.+)$/)
+    assert.ok(m, `unsupported NSIS condition: ${cond}`)
+    const left = evalAtom(m[1])
+    const right = evalAtom(m[3])
+    switch (m[2]) {
+      case '==':
+        return String(left).toLowerCase() === String(right).toLowerCase()
+      case '!=':
+        return String(left).toLowerCase() !== String(right).toLowerCase()
+      case '=':
+        return Number(left) === Number(right)
+      case '<':
+        return Number(left) < Number(right)
+      case '>':
+        return Number(left) > Number(right)
+      case '<=':
+        return Number(left) <= Number(right)
+      case '>=':
+        return Number(left) >= Number(right)
+      default:
+        throw new Error(`unexpected operator ${m[2]}`)
+    }
+  }
+
+  const buildAst = (flatLines) => {
+    const labels = new Map()
+    const statements = []
+    for (const line of flatLines) {
+      const label = line.match(/^([A-Za-z0-9_.]+):$/)
+      if (label) {
+        labels.set(label[1], statements.length)
+      } else {
+        statements.push(line)
+      }
+    }
+    return { statements, labels }
+  }
+
+  const findMatchingEndIf = (statements, startIndex) => {
+    let depth = 0
+    for (let i = startIndex; i < statements.length; i += 1) {
+      if (/^\$\{If(?:Not)?\}(?:\s|$)/.test(statements[i])) depth += 1
+      else if (/^\$\{EndIf\}$/.test(statements[i])) {
+        depth -= 1
+        if (depth === 0) return i
+      }
+    }
+    throw new Error(`unclosed \${If} at ${startIndex}`)
+  }
+
+  const findMatchingLoop = (statements, startIndex) => {
+    let depth = 0
+    for (let i = startIndex; i < statements.length; i += 1) {
+      if (/^\$\{Do(?:While)?\}(?:\s|$)/.test(statements[i])) depth += 1
+      else if (/^\$\{Loop\}$/.test(statements[i])) {
+        depth -= 1
+        if (depth === 0) return i
+      }
+    }
+    throw new Error(`unclosed \${Do} at ${startIndex}`)
+  }
+
+  const executeStatements = (flatLines) => {
+    const { statements, labels } = buildAst(flatLines)
+    const loopStack = []
+    let ip = 0
+    let steps = 0
+
+    const evalCompoundCondition = (headerLine, nextStart) => {
+      const ifNotMatch = headerLine.match(/^\$\{IfNot\}\s+(.+)$/)
+      const ifMatch = headerLine.match(/^\$\{(?:If|ElseIf)\}\s+(.+)$/)
+      let result = ifNotMatch ? !evalCondition(ifNotMatch[1]) : evalCondition(ifMatch[1])
+      let cursor = nextStart
+      while (cursor < statements.length) {
+        const sub = statements[cursor]
+        const orMatch = sub.match(/^\$\{OrIf\}\s+(.+)$/)
+        const andMatch = sub.match(/^\$\{AndIf\}\s+(.+)$/)
+        const andNotMatch = sub.match(/^\$\{AndIfNot\}\s+(.+)$/)
+        if (orMatch) {
+          result = result || evalCondition(orMatch[1])
+          cursor += 1
+        } else if (andMatch) {
+          result = result && evalCondition(andMatch[1])
+          cursor += 1
+        } else if (andNotMatch) {
+          result = result && !evalCondition(andNotMatch[1])
+          cursor += 1
+        } else {
+          break
+        }
+      }
+      return { result, bodyStart: cursor }
+    }
+
+    while (ip < statements.length) {
+      steps += 1
+      assert.ok(steps < 50000, 'NSIS execution exceeded step limit')
+      const line = statements[ip]
+
+      if (/^\$\{If(?:Not)?\}(?:\s|$)/.test(line)) {
+        const endIf = findMatchingEndIf(statements, ip)
+        let cursor = ip
+        let taken = false
+        while (cursor < endIf) {
+          const curLine = statements[cursor]
+          if (curLine === '${Else}') {
+            ip = cursor + 1
+            taken = true
+            break
+          }
+          const { result, bodyStart } = evalCompoundCondition(curLine, cursor + 1)
+          let nextBranch = endIf
+          let depth = 0
+          for (let j = cursor + 1; j < endIf; j += 1) {
+            if (/^\$\{If(?:Not)?\}(?:\s|$)/.test(statements[j])) depth += 1
+            else if (/^\$\{EndIf\}$/.test(statements[j])) depth -= 1
+            else if (depth === 0 && (/^\$\{ElseIf\}(?:\s|$)/.test(statements[j]) || statements[j] === '${Else}')) {
+              nextBranch = j
+              break
+            }
+          }
+          if (result) {
+            ip = bodyStart
+            taken = true
+            break
+          }
+          cursor = nextBranch
+        }
+        if (!taken) ip = endIf + 1
+        continue
+      }
+
+      if (/^\$\{ElseIf\}(?:\s|$)/.test(line) || line === '${Else}') {
+        // Reached the end of a taken branch; jump to matching ${EndIf}
+        let depth = 1
+        let j = ip + 1
+        while (j < statements.length && depth > 0) {
+          if (/^\$\{If(?:Not)?\}(?:\s|$)/.test(statements[j])) depth += 1
+          else if (/^\$\{EndIf\}$/.test(statements[j])) depth -= 1
+          j += 1
+        }
+        ip = j
+        continue
+      }
+
+      if (line === '${EndIf}') {
+        ip += 1
+        continue
+      }
+
+      if (line === '${Do}') {
+        const loopEnd = findMatchingLoop(statements, ip)
+        loopStack.push({ start: ip, end: loopEnd, whileCond: null })
+        ip += 1
+        continue
+      }
+
+      const doWhileMatch = line.match(/^\$\{DoWhile\}\s+(.+)$/)
+      if (doWhileMatch) {
+        const loopEnd = findMatchingLoop(statements, ip)
+        if (evalCondition(doWhileMatch[1])) {
+          loopStack.push({ start: ip, end: loopEnd, whileCond: doWhileMatch[1] })
+          ip += 1
+        } else {
+          ip = loopEnd + 1
+        }
+        continue
+      }
+
+      if (line === '${ExitDo}') {
+        const loop = loopStack.pop()
+        assert.ok(loop, '${ExitDo} outside loop')
+        ip = loop.end + 1
+        continue
+      }
+
+      if (line === '${Loop}') {
+        const loop = loopStack[loopStack.length - 1]
+        assert.ok(loop, '${Loop} outside loop')
+        if (loop.whileCond === null || evalCondition(loop.whileCond)) {
+          ip = loop.start + 1
+        } else {
+          loopStack.pop()
+          ip += 1
+        }
+        continue
+      }
+
+      if (line === 'ClearErrors') {
+        errorFlag = false
+        ip += 1
+        continue
+      }
+      if (line === 'SetErrors') {
+        errorFlag = true
+        ip += 1
+        continue
+      }
+      if (line === 'Return') return { outcome: 'return', errorLevel, vars }
+      if (line === 'Quit') return { outcome: 'quit', errorLevel, vars }
+      if (line === 'Abort' || line.startsWith('Abort ')) return { outcome: 'abort', errorLevel, vars }
+
+      const setErrMatch = line.match(/^SetErrorLevel\s+(\d+)$/)
+      if (setErrMatch) {
+        errorLevel = Number(setErrMatch[1])
+        ip += 1
+        continue
+      }
+
+      const msgMatch = line.match(/^MessageBox\s+([^\s]+)\s+"([^"]*)"(.*)$/)
+      if (msgMatch) {
+        messageBoxes.push({ flags: msgMatch[1], text: expandVars(msgMatch[2]) })
+        const tailArgs = parseNsisArguments(msgMatch[3].trim())
+        if (messageBoxReply && tailArgs.length >= 2) {
+          const replyIdx = tailArgs.indexOf(messageBoxReply)
+          if (replyIdx !== -1 && tailArgs[replyIdx + 1]) {
+            const label = tailArgs[replyIdx + 1]
+            assert.ok(labels.has(label), `unknown MessageBox label ${label}`)
+            ip = labels.get(label)
+            continue
+          }
+        }
+        ip += 1
+        continue
+      }
+
+      const detailMatch = line.match(/^DetailPrint\s+"([^"]*)"/)
+      if (detailMatch) {
+        detailPrints.push(expandVars(detailMatch[1]))
+        ip += 1
+        continue
+      }
+
+      if (line.startsWith('Sleep ')) {
+        ip += 1
+        continue
+      }
+
+      const gotoMatch = line.match(/^Goto\s+([A-Za-z0-9_.]+)$/)
+      if (gotoMatch) {
+        assert.ok(labels.has(gotoMatch[1]), `unknown label ${gotoMatch[1]}`)
+        ip = labels.get(gotoMatch[1])
+        continue
+      }
+
+      const strCmpMatch = line.match(/^StrCmp\s+(.+)$/)
+      if (strCmpMatch) {
+        const args = parseNsisArguments(strCmpMatch[1])
+        const left = evalAtom(args[0])
+        const right = evalAtom(args[1])
+        const jumpTrue = args[2]
+        const jumpFalse = args[3]
+        const target = String(left).toLowerCase() === String(right).toLowerCase() ? jumpTrue : jumpFalse
+        if (target && target !== '0') {
+          assert.ok(labels.has(target), `unknown StrCmp label ${target}`)
+          ip = labels.get(target)
+          continue
+        }
+        ip += 1
+        continue
+      }
+
+      const strCpyMatch = line.match(/^StrCpy\s+(.+)$/)
+      if (strCpyMatch) {
+        const args = parseNsisArguments(strCpyMatch[1])
+        const targetVar = args[0].slice(1)
+        let val = evalAtom(args[1])
+        const maxLenRaw = args[2] !== undefined ? evalAtom(args[2]) : ''
+        const offsetRaw = args[3] !== undefined ? evalAtom(args[3]) : ''
+        const offset = offsetRaw === '' ? 0 : Number(offsetRaw)
+        const start = offset < 0 ? Math.max(0, val.length + offset) : offset
+        val = val.slice(start)
+        if (maxLenRaw !== '') {
+          const maxLen = Number(maxLenRaw)
+          val = maxLen < 0 ? val.slice(0, Math.max(0, val.length + maxLen)) : val.slice(0, maxLen)
+        }
+        vars.set(targetVar, val)
+        ip += 1
+        continue
+      }
+
+      const intOpMatch = line.match(/^IntOp\s+\$([A-Za-z0-9_]+)\s+([^\s]+)\s+([+\-|&])\s+([^\s]+)$/)
+      if (intOpMatch) {
+        const [, targetVar, leftRaw, op, rightRaw] = intOpMatch
+        const left = Number(evalAtom(leftRaw))
+        const right = Number(evalAtom(rightRaw))
+        const computed = op === '+' ? left + right : op === '-' ? left - right : op === '|' ? (left | right) : (left & right)
+        vars.set(targetVar, String(computed))
+        ip += 1
+        continue
+      }
+
+      const strContainsMatch = line.match(/^\$\{StrContains\}\s+\$([A-Za-z0-9_]+)\s+(.+)$/)
+      if (strContainsMatch) {
+        const args = parseNsisArguments(strContainsMatch[2])
+        const needle = evalAtom(args[0])
+        const haystack = evalAtom(args[1])
+        const matched = String(haystack).toLowerCase().includes(String(needle).toLowerCase())
+        vars.set(strContainsMatch[1], matched ? needle : '')
+        ip += 1
+        continue
+      }
+
+      const readRegStrMatch = line.match(/^ReadRegStr\s+\$([A-Za-z0-9_]+)\s+([^\s]+)\s+(.+)$/)
+      if (readRegStrMatch) {
+        const [, outVar, root, rest] = readRegStrMatch
+        const args = parseNsisArguments(rest)
+        const entry = readRegEntry(root, expandVars(args[0]), expandVars(args[1]))
+        if (!entry || entry.type !== 'REG_SZ') {
+          errorFlag = true
+          vars.set(outVar, '')
+        } else {
+          vars.set(outVar, String(entry.value))
+        }
+        ip += 1
+        continue
+      }
+
+      const readRegDwordMatch = line.match(/^ReadRegDWORD\s+\$([A-Za-z0-9_]+)\s+([^\s]+)\s+(.+)$/)
+      if (readRegDwordMatch) {
+        const [, outVar, root, rest] = readRegDwordMatch
+        const args = parseNsisArguments(rest)
+        const entry = readRegEntry(root, expandVars(args[0]), expandVars(args[1]))
+        if (!entry || entry.type !== 'REG_DWORD') {
+          errorFlag = true
+          vars.set(outVar, '')
+        } else {
+          vars.set(outVar, String(entry.value))
+        }
+        ip += 1
+        continue
+      }
+
+      const enumRegMatch = line.match(/^EnumRegValue\s+\$([A-Za-z0-9_]+)\s+([^\s]+)\s+(.+)$/)
+      if (enumRegMatch) {
+        const [, outVar, root, rest] = enumRegMatch
+        const args = parseNsisArguments(rest)
+        const subkey = expandVars(args[0])
+        const idx = Number(evalAtom(args[1]))
+        const keyEntries = registry[resolveRootKey(root)]?.[subkey]
+        const names = keyEntries ? Object.keys(keyEntries) : []
+        vars.set(outVar, idx >= 0 && idx < names.length ? names[idx] : '')
+        ip += 1
+        continue
+      }
+
+      const writeRegMatch = line.match(/^WriteReg(Str|DWORD)\s+([^\s]+)\s+(.+)$/)
+      if (writeRegMatch) {
+        const [, kind, root, rest] = writeRegMatch
+        const args = parseNsisArguments(rest)
+        const subkey = expandVars(args[0])
+        const name = expandVars(args[1])
+        const val = kind === 'DWORD' ? Number(evalAtom(args[2])) : expandVars(args[2])
+        writeRegEntry(root, subkey, name, kind === 'DWORD' ? 'REG_DWORD' : 'REG_SZ', val)
+        ip += 1
+        continue
+      }
+
+      const deleteRegMatch = line.match(/^DeleteRegKey\s+([^\s]+)\s+(.+)$/)
+      if (deleteRegMatch) {
+        const rk = resolveRootKey(deleteRegMatch[1])
+        const subkey = expandVars(unquoteNsis(deleteRegMatch[2].trim()))
+        if (registry[rk]) delete registry[rk][subkey]
+        ip += 1
+        continue
+      }
+
+      const findFirstMatch = line.match(/^FindFirst\s+\$([A-Za-z0-9_]+)\s+\$([A-Za-z0-9_]+)\s+(.+)$/)
+      if (findFirstMatch) {
+        const [, handleVar, outVar, patternRaw] = findFirstMatch
+        const pattern = expandVars(unquoteNsis(patternRaw.trim()))
+        const dir = normalizeWinPath(pattern.replace(/\\\*\.?\*?$/, ''))
+        const entries = disk.get(dir) ? [...disk.get(dir)] : []
+        const handle = String(nextFindId++)
+        findHandles.set(handle, { entries, index: 0 })
+        vars.set(handleVar, handle)
+        vars.set(outVar, entries.length > 0 ? entries[0] : '')
+        if (entries.length > 0) findHandles.get(handle).index = 1
+        ip += 1
+        continue
+      }
+
+      const findNextMatch = line.match(/^FindNext\s+\$([A-Za-z0-9_]+)\s+\$([A-Za-z0-9_]+)$/)
+      if (findNextMatch) {
+        const state = findHandles.get(vars.get(findNextMatch[1]))
+        if (state && state.index < state.entries.length) {
+          vars.set(findNextMatch[2], state.entries[state.index])
+          state.index += 1
+        } else {
+          vars.set(findNextMatch[2], '')
+        }
+        ip += 1
+        continue
+      }
+
+      const findCloseMatch = line.match(/^FindClose\s+\$([A-Za-z0-9_]+)$/)
+      if (findCloseMatch) {
+        findHandles.delete(vars.get(findCloseMatch[1]))
+        ip += 1
+        continue
+      }
+
+      const createDirMatch = line.match(/^CreateDirectory\s+(.+)$/)
+      if (createDirMatch) {
+        const dir = normalizeWinPath(expandVars(unquoteNsis(createDirMatch[1].trim())))
+        if (!disk.has(dir)) disk.set(dir, [])
+        ip += 1
+        continue
+      }
+
+      const pushMatch = line.match(/^Push\s+(.+)$/)
+      if (pushMatch) {
+        stack.push(evalAtom(pushMatch[1]))
+        ip += 1
+        continue
+      }
+
+      const popMatch = line.match(/^Pop\s+\$([A-Za-z0-9_]+)$/)
+      if (popMatch) {
+        assert.ok(stack.length > 0, `Pop from empty stack on: ${line}`)
+        vars.set(popMatch[1], stack.pop())
+        ip += 1
+        continue
+      }
+
+      const exchMatch = line.match(/^Exch\s+\$([A-Za-z0-9_]+)$/)
+      if (exchMatch) {
+        assert.ok(stack.length > 0, `Exch on empty stack on: ${line}`)
+        const top = stack.pop()
+        stack.push(vars.get(exchMatch[1]))
+        vars.set(exchMatch[1], top)
+        ip += 1
+        continue
+      }
+
+      const nsExecMatch = line.match(/^nsExec::Exec\s+`([^`]*)`$/)
+      if (nsExecMatch) {
+        const cmd = expandVars(nsExecMatch[1])
+        execCalls.push(cmd)
+        stack.push('0')
+        ip += 1
+        continue
+      }
+
+      const callMatch = line.match(/^Call\s+([A-Za-z0-9_.]+)$/)
+      if (callMatch) {
+        const fnName = callMatch[1]
+        if (fnName === 'xingmangLockInstallDirectory') {
+          stack.pop()
+          ip += 1
+          continue
+        }
+        if (fnName === 'uninstallOldVersion') {
+          stack.pop()
+          const res = uninstallOldVersionImpl()
+          errorFlag = Boolean(res.errors)
+          vars.set('R0', String(res.exitCode ?? 0))
+          ip += 1
+          continue
+        }
+        const fnBody = compiled.functions.get(fnName)
+        assert.ok(fnBody, `missing function ${fnName}`)
+        const subResult = executeStatements(fnBody)
+        if (subResult.outcome !== 'return' && subResult.outcome !== 'done') return subResult
+        ip += 1
+        continue
+      }
+
+      throw new Error(`unhandled NSIS statement: ${line}`)
+    }
+    return { outcome: 'done', errorLevel, vars }
+  }
+
+  return {
+    vars,
+    registry,
+    disk,
+    execCalls,
+    messageBoxes,
+    detailPrints,
+    compiled,
+    runMacro: (name, args = []) => executeStatements(compiled.expandMacroLines(name, args)),
+    runFunction: (name) => {
+      const fnBody = compiled.functions.get(name)
+      assert.ok(fnBody, `missing function ${name}`)
+      return executeStatements(fnBody)
+    },
+  }
+}
+
+function buildRegistryForVersion({
+  version,
+  installDir = 'C:\\Program Files\\xingmang-ai-manager',
+  executableName = HISTORICAL_EXECUTABLE,
+  uninstallerName = HISTORICAL_UNINSTALLER,
+  extraEntries = [],
+  omitEntries = [],
+  formatValue,
+  includeLegacyFormatString = false,
+  extraRegistryValues = {},
+} = {}) {
+  const patch = Number(version.split('.')[2])
+  const baseList = version.startsWith('0.2.') && patch < 23 ? HISTORY_43_FILES : HISTORY_45_FILES
+  const omitted = new Set(omitEntries)
+  const entries = [
+    ...baseList.filter((name) => !omitted.has(name)),
+    ...(omitted.has(executableName) ? [] : [executableName]),
+    ...(omitted.has(uninstallerName) ? [] : [uninstallerName]),
+    ...extraEntries,
+  ]
+  const manifestKey = { Count: { type: 'REG_DWORD', value: entries.length } }
+  if (formatValue !== undefined) {
+    manifestKey.Format = { type: 'REG_DWORD', value: formatValue }
+  } else if (includeLegacyFormatString) {
+    manifestKey.Format = { type: 'REG_SZ', value: '2' }
+  } else if (version.startsWith('1.') || (version.startsWith('0.2.') && patch >= 25)) {
+    manifestKey.Format = { type: 'REG_DWORD', value: 2 }
+  }
+  entries.forEach((entry, index) => {
+    manifestKey[String(index)] = { type: 'REG_SZ', value: entry }
+  })
+  for (const [k, v] of Object.entries(extraRegistryValues)) {
+    manifestKey[k] = v
+  }
+  return {
+    HKLM: {
+      'Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\com.xingmang.ai.manager': {
+        UninstallString: { type: 'REG_SZ', value: `"${installDir}\\${uninstallerName}" /allusers` },
+        DisplayVersion: { type: 'REG_SZ', value: version },
+      },
+      'Software\\com.xingmang.ai.manager': {
+        InstallLocation: { type: 'REG_SZ', value: installDir },
+      },
+      'Software\\com.xingmang.ai.manager\\InstalledEntries': manifestKey,
+    },
+    HKCU: {},
+  }
+}
+
+function buildDiskForVersion(version, installDir = 'C:\\Program Files\\xingmang-ai-manager', filesOverride) {
+  const patch = Number(version.split('.')[2])
+  const baseList = version.startsWith('0.2.') && patch < 23 ? HISTORY_43_FILES : HISTORY_45_FILES
+  const files = filesOverride ?? [...baseList, HISTORICAL_EXECUTABLE, HISTORICAL_UNINSTALLER]
+  return new Map([[installDir, files]])
+}
+
+test('xingmangPreviousPackage freezes historical executable and uninstaller names without current build variables', () => {
+  const previous = include.match(/^!macro xingmangPreviousPackage$([\s\S]*?)^!macroend$/m)?.[1]
+  assert.ok(previous, 'build/installer.nsh must define xingmangPreviousPackage')
+  for (const forbidden of ['APP_EXECUTABLE_FILENAME', 'UNINSTALL_FILENAME', 'PRODUCT_FILENAME', 'APP_FILENAME']) {
+    assert.equal(previous.includes(forbidden), false, `xingmangPreviousPackage must not reference ${forbidden}`)
+  }
+  for (const macroName of ['XINGMANG_HISTORY_43', 'XINGMANG_HISTORY_45']) {
+    const define = include.match(new RegExp(`^!define ${macroName} "([^"]+)"$`, 'm'))?.[1]
+    assert.ok(define && !define.includes('${'))
+  }
+
+  const branches = previous.split(/\$\{(?:If|ElseIf)\} /).slice(1)
+  const covered = new Set()
+  for (const branch of branches) {
+    const versions = [...branch.matchAll(/\$R9 == "([^"]+)"/g)].map((m) => m[1])
+    assert.ok(versions.length > 0)
+    assert.ok(branch.includes(`${HISTORICAL_EXECUTABLE}|${HISTORICAL_UNINSTALLER}|`), branch)
+    assert.ok(branch.includes(`StrCpy $xingmangManifestExecutable "${HISTORICAL_EXECUTABLE}"`), branch)
+    assert.ok(branch.includes(`StrCpy $xingmangManifestUninstaller "${HISTORICAL_UNINSTALLER}"`), branch)
+    for (const version of versions) covered.add(version)
+  }
+  assert.deepEqual([...covered], Array.from({ length: 9 }, (_, n) => `0.2.${19 + n}`))
+
+  const check = include.match(/^!macro xingmangRequireInstalledEntries ROOT$([\s\S]*?)^!macroend$/m)?.[1]
+  assert.ok(check)
+  assert.match(check, /\$\{If\} \$R6 == \$xingmangManifestExecutable/)
+  assert.match(check, /\$\{ElseIf\} \$R6 == \$xingmangManifestUninstaller/)
+  assert.doesNotMatch(check, /\$\{If\} \$R6 == "\$\{APP_EXECUTABLE_FILENAME\}"/)
+  assert.doesNotMatch(check, /\$\{ElseIf\} \$R6 == "\$\{UNINSTALL_FILENAME\}"/)
+
+  const legacyCheck = include.match(/^!macro xingmangCheckLegacyFile ROOT$([\s\S]*?)^!macroend$/m)?.[1]
+  assert.ok(legacyCheck)
+  assert.ok(!legacyCheck.includes('APP_EXECUTABLE_FILENAME') && !legacyCheck.includes('UNINSTALL_FILENAME'))
+  assert.match(legacyCheck, /\$\{IfNot\} \$\{FileExists\} "\$R0\\\$R2"/)
+  assert.match(include, /0\.2\.28 发出后把它的清单也加进去，用真实安装包核对/)
+})
+
+test('renamed current build upgrades 0.2.19-0.2.27 using frozen historical filenames and rejects masquerading or tampering', () => {
+  const renamedExe = '星芒 AI.exe'
+  const renamedUninstaller = 'Uninstall 星芒 AI.exe'
+  const renamedEntries = [...HISTORY_45_FILES, renamedExe]
+
+  for (let patch = 19; patch <= 27; patch += 1) {
+    const version = `0.2.${patch}`
+    const runtime = createNsisRuntime({
+      appExecutableFilename: renamedExe,
+      uninstallFilename: renamedUninstaller,
+      packageEntries: renamedEntries,
+      uninstallerIcon: true,
+      registry: buildRegistryForVersion({ version }),
+      disk: buildDiskForVersion(version),
+    })
+    const result = runtime.runMacro('xingmangCheckPreviousInstall', ['SHELL_CONTEXT'])
+    assert.equal(result.outcome, 'done', `legitimate ${version} upgrade failed: ${JSON.stringify(runtime.messageBoxes)}`)
+    assert.equal(runtime.messageBoxes.length, 0)
+  }
+
+  // Renamed exe/uninstaller masquerading inside 0.2.19-0.2.27 manifests must be rejected.
+  for (const version of ['0.2.19', '0.2.22', '0.2.23', '0.2.24', '0.2.25', '0.2.27']) {
+    for (const tampered of [
+      { executableName: renamedExe },
+      { uninstallerName: renamedUninstaller },
+      { extraEntries: [renamedExe] },
+      { extraEntries: [renamedUninstaller] },
+      { extraEntries: ['uninstallerIcon.ico'] },
+      { extraEntries: ['customer-notes.txt'] },
+      { omitEntries: [HISTORICAL_EXECUTABLE] },
+      { omitEntries: [HISTORICAL_UNINSTALLER] },
+      { omitEntries: ['resources'] },
+      { extraEntries: ['locales'] },
+    ]) {
+      const runtime = createNsisRuntime({
+        appExecutableFilename: renamedExe,
+        uninstallFilename: renamedUninstaller,
+        packageEntries: renamedEntries,
+        uninstallerIcon: true,
+        registry: buildRegistryForVersion({ version, ...tampered }),
+        disk: buildDiskForVersion(version),
+      })
+      const result = runtime.runMacro('xingmangCheckPreviousInstall', ['SHELL_CONTEXT'])
+      assert.equal(result.outcome, 'quit', `expected ${version} tampering ${JSON.stringify(tampered)} to quit`)
+      assert.equal(result.errorLevel, 2)
+      assert.match(runtime.messageBoxes[0]?.text ?? '', /无法核对星芒的安装清单/)
+    }
+  }
+
+  // 0.2.19-0.2.22 vs 0.2.23-0.2.27 Electron layout & Format tampering checks.
+  const wrong43Extra = createNsisRuntime({
+    appExecutableFilename: renamedExe,
+    uninstallFilename: renamedUninstaller,
+    packageEntries: renamedEntries,
+    registry: buildRegistryForVersion({ version: '0.2.22', extraEntries: ['electron_wer.dll'] }),
+    disk: buildDiskForVersion('0.2.22'),
+  })
+  assert.equal(wrong43Extra.runMacro('xingmangCheckPreviousInstall', ['SHELL_CONTEXT']).outcome, 'quit')
+
+  const wrong45Extra = createNsisRuntime({
+    appExecutableFilename: renamedExe,
+    uninstallFilename: renamedUninstaller,
+    packageEntries: renamedEntries,
+    registry: buildRegistryForVersion({ version: '0.2.27', extraEntries: ['dxil.dll'] }),
+    disk: buildDiskForVersion('0.2.27'),
+  })
+  assert.equal(wrong45Extra.runMacro('xingmangCheckPreviousInstall', ['SHELL_CONTEXT']).outcome, 'quit')
+
+  const legacyWithFormat = createNsisRuntime({
+    appExecutableFilename: renamedExe,
+    uninstallFilename: renamedUninstaller,
+    packageEntries: renamedEntries,
+    registry: buildRegistryForVersion({ version: '0.2.24', formatValue: 2 }),
+    disk: buildDiskForVersion('0.2.24'),
+  })
+  assert.equal(legacyWithFormat.runMacro('xingmangCheckPreviousInstall', ['SHELL_CONTEXT']).outcome, 'quit')
+
+  const modernMissingFormat = createNsisRuntime({
+    appExecutableFilename: renamedExe,
+    uninstallFilename: renamedUninstaller,
+    packageEntries: renamedEntries,
+    registry: {
+      HKLM: (() => {
+        const reg = buildRegistryForVersion({ version: '0.2.27' }).HKLM
+        delete reg['Software\\com.xingmang.ai.manager\\InstalledEntries'].Format
+        return reg
+      })(),
+      HKCU: {},
+    },
+    disk: buildDiskForVersion('0.2.27'),
+  })
+  assert.equal(modernMissingFormat.runMacro('xingmangCheckPreviousInstall', ['SHELL_CONTEXT']).outcome, 'quit')
+
+  const legacyWithExtraRegValue = createNsisRuntime({
+    appExecutableFilename: renamedExe,
+    uninstallFilename: renamedUninstaller,
+    packageEntries: renamedEntries,
+    registry: buildRegistryForVersion({
+      version: '0.2.22',
+      extraRegistryValues: { Rogue: { type: 'REG_SZ', value: 'x' } },
+    }),
+    disk: buildDiskForVersion('0.2.22'),
+  })
+  assert.equal(legacyWithExtraRegValue.runMacro('xingmangCheckPreviousInstall', ['SHELL_CONTEXT']).outcome, 'quit')
+
+  // Missing historical exe on disk (even if renamed exe exists) fails 0.2.19-0.2.22 disk check.
+  const installDir = 'C:\\Program Files\\xingmang-ai-manager'
+  const missingHistoricalDisk = createNsisRuntime({
+    appExecutableFilename: renamedExe,
+    uninstallFilename: renamedUninstaller,
+    packageEntries: renamedEntries,
+    registry: buildRegistryForVersion({ version: '0.2.21' }),
+    disk: buildDiskForVersion('0.2.21', installDir, [...HISTORY_43_FILES, renamedExe, HISTORICAL_UNINSTALLER]),
+  })
+  const missingResult = missingHistoricalDisk.runMacro('xingmangCheckPreviousInstall', ['SHELL_CONTEXT'])
+  assert.equal(missingResult.outcome, 'quit')
+  assert.equal(missingResult.errorLevel, 2)
+  assert.match(missingHistoricalDisk.messageBoxes[0]?.text ?? '', /旧版的安装文件不完整/)
+
+  // HKCU legacy 0.2.27 under per-machine installer also validates frozen filenames and rejects masquerading.
+  const hkcuAllowed = createNsisRuntime({
+    appExecutableFilename: renamedExe,
+    uninstallFilename: renamedUninstaller,
+    packageEntries: renamedEntries,
+    registry: { HKLM: {}, HKCU: buildRegistryForVersion({ version: '0.2.27' }).HKLM },
+    disk: buildDiskForVersion('0.2.27'),
+  })
+  assert.equal(hkcuAllowed.runMacro('xingmangCheckPreviousInstall', ['HKCU']).outcome, 'done')
+
+  const hkcuMasquerade = createNsisRuntime({
+    appExecutableFilename: renamedExe,
+    uninstallFilename: renamedUninstaller,
+    packageEntries: renamedEntries,
+    registry: {
+      HKLM: {},
+      HKCU: buildRegistryForVersion({ version: '0.2.27', executableName: renamedExe }).HKLM,
+    },
+    disk: buildDiskForVersion('0.2.27'),
+  })
+  assert.equal(hkcuMasquerade.runMacro('xingmangCheckPreviousInstall', ['HKCU']).outcome, 'quit')
+})
+
+test('renamed current build allows legacy directory upgrade, closes legacy process on retry, and keeps 1.0 manifest intact', () => {
+  const renamedExe = '星芒 AI.exe'
+  const renamedUninstaller = 'Uninstall 星芒 AI.exe'
+  const renamedEntries = [...HISTORY_45_FILES, renamedExe]
+  const legacyDir = 'D:\\Apps\\xingmang-ai-manager'
+
+  // Directory page accepts 0.2.27 directory when renamed 1.0 installer runs interactively, including parent browse.
+  const dirAllow = createNsisRuntime({
+    appExecutableFilename: renamedExe,
+    uninstallFilename: renamedUninstaller,
+    packageEntries: renamedEntries,
+    installDir: legacyDir,
+    disk: buildDiskForVersion('0.2.27', legacyDir),
+  })
+  assert.equal(dirAllow.runFunction('xingmangVerifyInstallDirectory').outcome, 'return')
+  assert.equal(dirAllow.messageBoxes.length, 0)
+
+  const parentAllow = createNsisRuntime({
+    appExecutableFilename: renamedExe,
+    uninstallFilename: renamedUninstaller,
+    packageEntries: renamedEntries,
+    installDir: 'D:\\Apps',
+    disk: buildDiskForVersion('0.2.27', legacyDir),
+  })
+  assert.equal(parentAllow.runFunction('xingmangVerifyInstallDirectory').outcome, 'return')
+  assert.equal(parentAllow.messageBoxes.length, 0)
+
+  // Foreign non-empty directory is still refused.
+  const foreignDir = 'D:\\Downloads\\xingmang-ai-manager'
+  const dirRefuse = createNsisRuntime({
+    appExecutableFilename: renamedExe,
+    uninstallFilename: renamedUninstaller,
+    packageEntries: renamedEntries,
+    installDir: foreignDir,
+    disk: new Map([[foreignDir, ['customer-notes.txt']]]),
+  })
+  assert.equal(dirRefuse.runFunction('xingmangVerifyInstallDirectory').outcome, 'abort')
+  assert.match(dirRefuse.messageBoxes[0]?.text ?? '', /已经有别的文件/)
+
+  // Retry force-closes both current renamed exe and historical 0.2.19-0.2.27 exe.
+  const retryRuntime = createNsisRuntime({
+    appExecutableFilename: renamedExe,
+    uninstallFilename: renamedUninstaller,
+    packageEntries: renamedEntries,
+    messageBoxReply: 'IDRETRY',
+    uninstallOldVersionImpl: () => ({ exitCode: 0, errors: false }),
+  })
+  retryRuntime.vars.set('R0', '2')
+  const retryResult = retryRuntime.runFunction('xingmangHandleOldUninstallResult')
+  assert.equal(retryResult.outcome, 'return')
+  assert.deepEqual(retryRuntime.execCalls, [
+    `"C:\\Windows\\System32\\taskkill.exe" /F /IM "${renamedExe}"`,
+    `"C:\\Windows\\System32\\taskkill.exe" /F /IM "${HISTORICAL_EXECUTABLE}"`,
+  ])
+
+  // Unchanged build only kills once (no duplicate taskkill).
+  const unchangedRetry = createNsisRuntime({
+    appExecutableFilename: HISTORICAL_EXECUTABLE,
+    uninstallFilename: HISTORICAL_UNINSTALLER,
+    messageBoxReply: 'IDRETRY',
+    uninstallOldVersionImpl: () => ({ exitCode: 0, errors: false }),
+  })
+  unchangedRetry.vars.set('R0', '2')
+  assert.equal(unchangedRetry.runFunction('xingmangHandleOldUninstallResult').outcome, 'return')
+  assert.deepEqual(unchangedRetry.execCalls, [
+    `"C:\\Windows\\System32\\taskkill.exe" /F /IM "${HISTORICAL_EXECUTABLE}"`,
+  ])
+
+  // Both installer and uninstaller reference the manifest name variables (-WX safety).
+  for (const buildUninstaller of [false, true]) {
+    const rt = createNsisRuntime({
+      appExecutableFilename: renamedExe,
+      uninstallFilename: renamedUninstaller,
+      packageEntries: renamedEntries,
+      buildUninstaller,
+    })
+    const expanded = rt.compiled.expandMacroLines('xingmangRequireInstalledEntries', ['SHELL_CONTEXT']).join('\n')
+    for (const variable of ['xingmangManifestExecutable', 'xingmangManifestUninstaller']) {
+      assert.ok(rt.compiled.declaredVars.has(variable), `missing Var ${variable} for buildUninstaller=${buildUninstaller}`)
+      assert.ok(expanded.includes(`$${variable}`), `unused Var ${variable} for buildUninstaller=${buildUninstaller}`)
+    }
+  }
+
+  // 1.0 records its own manifest, validates it on 1.0 -> 1.0 upgrade and uninstall, and rejects old exe masquerading as 1.0.
+  const currentDir = 'C:\\Program Files\\xingmang-ai-manager'
+  const installer10 = createNsisRuntime({
+    appExecutableFilename: renamedExe,
+    uninstallFilename: renamedUninstaller,
+    packageEntries: renamedEntries,
+    installDir: currentDir,
+    disk: new Map([[currentDir, [...renamedEntries, renamedUninstaller, 'customer-notes.txt']]]),
+  })
+  assert.equal(installer10.runFunction('xingmangRecordInstalledEntries').outcome, 'done')
+  const written = installer10.registry.HKLM['Software\\com.xingmang.ai.manager\\InstalledEntries']
+  assert.equal(written.Format.value, 2)
+  assert.equal(written.Count.value, renamedEntries.length + 1)
+  const recordedNames = Array.from({ length: written.Count.value }, (_, i) => written[String(i)].value)
+  assert.ok(recordedNames.includes(renamedExe) && recordedNames.includes(renamedUninstaller))
+  assert.equal(recordedNames.includes('customer-notes.txt'), false)
+
+  const upgrade10 = createNsisRuntime({
+    appExecutableFilename: renamedExe,
+    uninstallFilename: renamedUninstaller,
+    packageEntries: renamedEntries,
+    installDir: currentDir,
+    registry: {
+      HKLM: {
+        'Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\com.xingmang.ai.manager': {
+          UninstallString: { type: 'REG_SZ', value: `"${currentDir}\\${renamedUninstaller}" /allusers` },
+          DisplayVersion: { type: 'REG_SZ', value: '1.0.0' },
+        },
+        'Software\\com.xingmang.ai.manager': {
+          InstallLocation: { type: 'REG_SZ', value: currentDir },
+        },
+        'Software\\com.xingmang.ai.manager\\InstalledEntries': written,
+      },
+      HKCU: {},
+    },
+  })
+  assert.equal(upgrade10.runMacro('xingmangCheckPreviousInstall', ['SHELL_CONTEXT']).outcome, 'done')
+
+  const masqueradeOldIn10 = createNsisRuntime({
+    appExecutableFilename: renamedExe,
+    uninstallFilename: renamedUninstaller,
+    packageEntries: renamedEntries,
+    installDir: currentDir,
+    registry: buildRegistryForVersion({
+      version: '1.0.0',
+      executableName: HISTORICAL_EXECUTABLE,
+      uninstallerName: renamedUninstaller,
+    }),
+  })
+  assert.equal(masqueradeOldIn10.runMacro('xingmangCheckPreviousInstall', ['SHELL_CONTEXT']).outcome, 'quit')
+
+  const uninstaller10 = createNsisRuntime({
+    appExecutableFilename: renamedExe,
+    uninstallFilename: renamedUninstaller,
+    packageEntries: renamedEntries,
+    buildUninstaller: true,
+    installDir: currentDir,
+    registry: {
+      HKLM: {
+        'Software\\com.xingmang.ai.manager': { InstallLocation: { type: 'REG_SZ', value: currentDir } },
+        'Software\\com.xingmang.ai.manager\\InstalledEntries': written,
+      },
+      HKCU: {},
+    },
+  })
+  assert.equal(uninstaller10.runMacro('xingmangRequireInstalledEntries', ['SHELL_CONTEXT']).outcome, 'done')
+  const verified = uninstaller10.vars.get('xingmangVerifiedEntries').split('|').filter(Boolean)
+  assert.deepEqual(verified, recordedNames)
 })

@@ -98,7 +98,9 @@ test('Sub2API usage submits calendar dates, IDs and timezone with unsupported fi
     await usage.getByLabel('结束日期', { exact: true }).fill('2026-09-08')
     await usage.getByLabel('密钥编号', { exact: true }).fill('4')
     await usage.getByLabel('分组编号', { exact: true }).fill('5')
-    await usage.getByLabel('计费来源', { exact: true }).selectOption('0')
+    const source = usage.getByLabel('扣费来源', { exact: true })
+    assert.deepEqual(await source.locator('option').allTextContents(), ['全部来源', 'API', '订阅'])
+    await source.selectOption('0')
     await usage.getByRole('button', { name: '查询', exact: true }).click()
     await page.waitForFunction(() => JSON.parse(document.documentElement.dataset.calls || '[]').some((call) => call.name === 'query-usage' && call.args.apiKeyId === 4))
     const last = (await calls(page)).filter((call) => call.name === 'query-usage').at(-1).args
@@ -281,6 +283,47 @@ test('sub-cent calls, bars and the daily average show the fraction of a cent the
   } finally { await page.close() }
 })
 
+test('call list and details agree on billing sources without wrapping time or cost', async () => {
+  const page = await fixture('page=account&accountTab=usage&usageDetail=billing-sources')
+  try {
+    const section = page.getByTestId('account-usage-section')
+    const rows = section.locator('tbody tr')
+    await rows.first().waitFor()
+    const labels = await section.locator('thead th').allTextContents()
+    const cost = labels.indexOf('花费')
+    assert.ok(cost > 0)
+    assert.equal(labels[cost + 1], '扣费来源')
+    const sources = [
+      'API', '订阅 · 模拟套餐 A', '订阅', '不确定', '—', '—',
+      '不确定', 'API', '订阅', '—', '订阅 · ' + '<b>模拟套餐</b>'.padEnd(128, '长'),
+    ]
+    assert.equal(await rows.count(), sources.length)
+    for (const [index, source] of sources.entries()) {
+      const row = rows.nth(index)
+      const cell = row.locator('td').nth(cost + 1)
+      assert.equal(await cell.innerText(), source)
+      assert.equal(await cell.locator('span').getAttribute('title'), source)
+      await row.click()
+      const dialog = page.getByTestId('usage-detail-dialog')
+      const entry = dialog.locator('dt').filter({ hasText: /^扣费来源$/ }).locator('..').locator('dd')
+      assert.equal(await entry.textContent(), source)
+      assert.equal(await entry.locator('b').count(), 0)
+      await dialog.getByRole('button', { name: '关闭', exact: true }).last().click()
+      await dialog.waitFor({ state: 'hidden' })
+    }
+    await page.setViewportSize({ width: 840, height: 760 })
+    const long = rows.last().locator('td')
+    assert.ok(await long.nth(cost + 1).locator('span').evaluate((el) =>
+      el.scrollWidth > el.clientWidth && getComputedStyle(el).textOverflow === 'ellipsis'))
+    for (const column of [labels.indexOf('时间'), cost]) {
+      assert.equal(await long.nth(column).locator('span').first().evaluate((el) => getComputedStyle(el).whiteSpace), 'nowrap')
+    }
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
+    await section.getByTestId('account-filters-toggle').click()
+    assert.equal(await section.getByLabel('扣费来源', { exact: true }).count(), 0)
+  } finally { await page.close() }
+})
+
 test('refund rows in the call list leave the cost cell as a dash', async () => {
   // 余额审查 F5：退款记录里记着退回的额度，「花费」一格以前写成「$0.50」，看着像又扣了一笔；不是消费的行跟没扣费的失败行一样写「—」。
   const page = await fixture('page=account&accountTab=usage&usageDetail=refund')
@@ -379,7 +422,7 @@ test('usage details retain ordinary cache prices and distinguish missing prices 
         assert.equal(await dialog.locator('.is-matched').count(), 0)
         if (kind === 'missing') assert.doesNotMatch(text, /未提供 秒/)
       } else if (kind === 'sub2') {
-        assert.match(await billing.innerText(), /订阅额度[\s\S]*0\.5×[\s\S]*已触发[\s\S]*\$0\.7360[\s\S]*\$0\.0000[\s\S]*\$0\.7726[\s\S]*输入[\s\S]*\$0\.013275[\s\S]*输出[\s\S]*\$0\.023325[\s\S]*合计\s*\$0\.3863/)
+        assert.match(await billing.innerText(), /扣费来源\s*订阅[\s\S]*0\.5×[\s\S]*已触发[\s\S]*\$0\.7360[\s\S]*\$0\.0000[\s\S]*\$0\.7726[\s\S]*输入[\s\S]*\$0\.013275[\s\S]*输出[\s\S]*\$0\.023325[\s\S]*合计\s*\$0\.3863/)
         assert.equal(await dialog.getByRole('table').count(), 0)
         assert.doesNotMatch(await billing.innerText(), /\/M|百万/)
       } else if (kind === 'sub2-missing') {

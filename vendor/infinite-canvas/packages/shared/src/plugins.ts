@@ -1,7 +1,5 @@
 import { z } from "zod";
-import { maxSatisfying, satisfies } from "semver";
 
-export const DEFAULT_PLUGIN_REGISTRY = "https://raw.githubusercontent.com/basketikun/infinite-canvas/plugins-dist-v1/index.json";
 /** 宿主提供的插件 API 版本；插件版本声明的 pluginApi 必须与之相等才可安装。 */
 export const PLUGIN_API_VERSION = 3;
 export const PLUGIN_PACKAGE_MAX_BYTES = 30 * 1024 * 1024;
@@ -37,30 +35,16 @@ export const pluginPackageSchema = z.object({
 /** 插件目录里的 plugin.json：展示用元信息，不需要启动插件即可读取。 */
 export const pluginMetaSchema = z.object({ name: z.string().min(1), description: z.string().optional(), version: z.string().optional(), author: z.string().optional() });
 
-/** host 为当前软件版本，用于挑选适配的插件版本。 */
-export const pluginInstallSchema = z.object({ name: z.string().min(1), version: z.string().min(1), host: z.string().min(1) }).strict();
-const pluginVersionSchema = z.object({ tarball: z.string().min(1), integrity: z.string().min(1), host: z.string().min(1), pluginApi: z.number().int().positive() }).strict();
-/** 下载源 index.json：插件市场列表，也是安装依据；tarball 与 icon 可写完整地址，或相对 index.json 所在目录的路径。 */
-export const pluginIndexSchema = z.object({
-    version: z.literal(1),
-    plugins: z.array(z.object({ name: z.string().min(1), title: z.string().min(1), description: z.string().optional(), author: z.string().optional(), icon: z.string().optional(), versions: z.record(z.string(), pluginVersionSchema) }).strict()),
-}).strict();
-export const pluginRegistrySchema = z.object({ registry: z.string().url().refine((value) => ["http:", "https:"].includes(new URL(value).protocol) && new URL(value).pathname.endsWith(".json")) }).strict();
-
 export type PluginManifest = z.infer<typeof pluginManifestSchema>;
 export type PluginPackage = z.infer<typeof pluginPackageSchema>;
 export type PluginMeta = z.infer<typeof pluginMetaSchema>;
 export type PluginPackageInfo = { id: string; name: string; version: string };
-export type PluginInstall = z.infer<typeof pluginInstallSchema>;
-export type PluginIndex = z.infer<typeof pluginIndexSchema>;
-export type PluginIndexEntry = PluginIndex["plugins"][number];
-export type PluginRegistryConfig = z.infer<typeof pluginRegistrySchema>;
 export type PluginScopeKind = z.infer<typeof scopeSchema>;
 
 export type PluginRuntimeStatus = "starting" | "active" | "disabled" | "failed";
 
 export type PluginJsonValue = null | boolean | number | string | PluginJsonValue[] | { [key: string]: PluginJsonValue };
-export const pluginJsonSchema: z.ZodType<PluginJsonValue> = z.lazy(() => z.union([z.null(), z.boolean(), z.number().finite(), z.string(), z.array(pluginJsonSchema), z.custom<Record<string, PluginJsonValue>>((value) => value !== null && typeof value === "object" && (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null)).pipe(z.record(pluginJsonSchema))]));
+export const pluginJsonSchema: z.ZodType<PluginJsonValue, PluginJsonValue> = z.lazy(() => z.union([z.null(), z.boolean(), z.number().finite(), z.string(), z.array(pluginJsonSchema), z.custom<Record<string, PluginJsonValue>>((value) => value !== null && typeof value === "object" && (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null)).pipe(z.record(z.string(), pluginJsonSchema))]));
 
 const clientPath = z.string().min(1).refine(path => !/[\\%:?#\p{Cc}]/u.test(path) && path.split("/").every(part => part && part !== "." && part !== ".."));
 const clientIndex = z.object({ files: z.array(clientPath), styles: z.array(clientPath) }).strict();
@@ -143,12 +127,7 @@ export function getPluginErrorMessage(error: unknown) {
  */
 export interface PluginAdapter {
     list(): Promise<InstalledPlugin[]>;
-    config(): Promise<PluginRegistryConfig & { skipThirdPartyPlugins?: boolean }>;
-    /** 读取当前下载源的插件市场列表。 */
-    index(): Promise<PluginIndex>;
-    configure(config: PluginRegistryConfig): Promise<void>;
-    /** 同名插件再次安装即更新；失败直接报错，不回滚。 */
-    install(request: PluginInstall, signal?: AbortSignal): Promise<InstalledPlugin>;
+    config(): Promise<{ skipThirdPartyPlugins?: boolean }>;
     /** 读取上传的 npm 插件包，仅供管理操作识别目标插件，不写入安装记录。 */
     inspectPackage(bytes: Uint8Array): Promise<PluginPackageInfo>;
     installPackage(bytes: Uint8Array, signal?: AbortSignal): Promise<InstalledPlugin>;
@@ -214,36 +193,4 @@ export function readPluginArchive(files: Map<string, Uint8Array>) {
         return createPluginPackage(read("package.json"), (file) => files.has(file), undefined, files.has("plugin.json") ? pluginMetaSchema.parse(read("plugin.json")) : undefined);
     }
     catch (error) { throw error instanceof PluginError ? error : new PluginError("PLUGIN_PACKAGE_INVALID", { cause: error }); }
-}
-
-type FetchResource = (url: string, signal?: AbortSignal) => Promise<Response>;
-
-/** 读取下载源 index.json；图标路径转为完整地址。 */
-export async function fetchPluginIndex(fetchResource: FetchResource, registry: string, signal?: AbortSignal) {
-    const result = pluginIndexSchema.safeParse(await (await fetchResource(registry, signal)).json());
-    if (!result.success) throw new PluginError("PLUGIN_DOWNLOAD_FAILED", { cause: result.error });
-    return { ...result.data, plugins: result.data.plugins.map((entry) => ({ ...entry, icon: entry.icon && new URL(entry.icon, registry).href })) };
-}
-
-/** 插件版本是否适配当前软件版本与插件 API。 */
-export const isPluginVersionCompatible = (entry: PluginIndexEntry["versions"][string], host: string) => entry.pluginApi === PLUGIN_API_VERSION && satisfies(host, entry.host, { includePrerelease: true });
-
-/** 在适配当前软件的版本中选择最新版本；version 为 latest 或 semver 范围，没有则返回 undefined。 */
-export function selectPluginVersion(entry: PluginIndexEntry, version: string, host: string) {
-    const compatible = Object.keys(entry.versions).filter((item) => isPluginVersionCompatible(entry.versions[item], host));
-    return maxSatisfying(compatible, version === "latest" ? "*" : version) ?? undefined;
-}
-
-/** 按 index.json 下载并校验指定版本的包（tgz 字节）。 */
-export async function fetchPluginTarball(fetchResource: FetchResource, registry: string, request: PluginInstall, signal?: AbortSignal) {
-    const entry = (await fetchPluginIndex(fetchResource, registry, signal)).plugins.find((item) => item.name === request.name);
-    if (!entry) throw new PluginError("PLUGIN_INVALID");
-    const version = selectPluginVersion(entry, request.version, request.host);
-    if (!version) throw new PluginError("PLUGIN_INCOMPATIBLE");
-    const selected = entry.versions[version];
-    const bytes = new Uint8Array(await (await fetchResource(new URL(selected.tarball, registry).href, signal)).arrayBuffer());
-    if (bytes.byteLength > PLUGIN_PACKAGE_MAX_BYTES) throw new PluginError("PLUGIN_PACKAGE_TOO_LARGE");
-    const digest = new Uint8Array(await crypto.subtle.digest("SHA-512", bytes));
-    if (selected.integrity !== `sha512-${btoa(String.fromCharCode(...digest))}`) throw new PluginError("PLUGIN_INVALID");
-    return { bytes, version };
 }

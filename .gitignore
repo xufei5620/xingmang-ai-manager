@@ -4,6 +4,7 @@ dist-legacy/
 dist-electron/
 dist-native/
 dist-canvas/
+dist-panels/
 # 「变清晰」的运行库：compile 时从 onnxruntime-web 挑出来（scripts/stage-image-upscale-runtime.cjs）
 dist-image-upscale/
 # 随包的第三方许可清单与生成它用的包名单（scripts/third-party-notices.cjs），compile 时生成
@@ -52,6 +53,7 @@ dl-landing/latest.json
 
 # 星芒 AI 1.0 分层并存隔离区构建产物与子包依赖（M0-01 / M0-02）
 dist-orca/
+dist-codexhost/
 vendor/orca/node_modules/
 vendor/orca/**/node_modules/
 vendor/orca/out/
@@ -62,3 +64,7 @@ vendor/infinite-canvas/dist-xm-ui/
 vendor/infinite-canvas/.dist-xm-ui.staging-*/
 vendor/infinite-canvas/**/dist/
 vendor/infinite-canvas/.cache/
+vendor/codexhost/node_modules/
+vendor/codexhost/**/node_modules/
+vendor/codexhost/**/dist/
+vendor/codexhost/**/*.tsbuildinfo

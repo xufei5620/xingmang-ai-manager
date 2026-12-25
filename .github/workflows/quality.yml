@@ -323,7 +323,7 @@ jobs:
   # rather than joining the matrix above because each smoke carries its own
   # step timeout, and because every step here depends on the compile before it.
   windows-package:
-    needs: changes
+    needs: [changes, vendor-orca-build]
     if: needs.changes.outputs.code == 'true'
     runs-on: windows-latest
     timeout-minutes: 25
@@ -366,6 +366,11 @@ jobs:
       # No `npx playwright install chromium` here on purpose: every smoke below
       # drives the application through _electron.launch, which uses the
       # Electron binary installed above, not a downloaded Chromium.
+      - name: Download built Orca workbench runtime
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-orca-main
+          path: dist-orca/main
       - run: npm run typecheck
       - run: npm run compile
       - name: Verify the default compile selected renderer v2
@@ -560,7 +565,7 @@ jobs:
           NODE
 
   macos-test:
-    needs: changes
+    needs: [changes, vendor-orca-build]
     if: needs.changes.outputs.code == 'true'
     runs-on: macos-15
     # 35 until the packaged app was actually launched at the end of the job;
@@ -613,6 +618,11 @@ jobs:
       - name: Verify the Electron main process reads system root certificates
         timeout-minutes: 3
         run: node e2e/system-ca-smoke.mjs
+      - name: Download built Orca workbench runtime
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-orca-main
+          path: dist-orca/main
       - run: npx --no-install playwright install chromium
       - run: npm run typecheck
       - run: npm test
@@ -682,7 +692,7 @@ jobs:
         run: node e2e/macos-launch-smoke.mjs
 
   macos-release-rehearsal:
-    needs: changes
+    needs: [changes, vendor-orca-build]
     # G1: only when a pull request touches what packaging is built from (the
     # list and its reasons are in scripts/ci-change-scope.cjs), and on every
     # push to main. macos-test still builds and starts a package on every
@@ -736,6 +746,11 @@ jobs:
         run: |
           node scripts/prepare-acceleration-bundle.cjs --target darwin-arm64 --output "$ACCELERATION_ARM64"
           node scripts/prepare-acceleration-bundle.cjs --target darwin-x64 --output "$ACCELERATION_X64"
+      - name: Download built Orca workbench runtime
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-orca-main
+          path: dist-orca/main
       # 排练不重跑 typecheck 与 npm test（macos-test 与 Windows 分片已经跑过），但
       # electron-builder 打的是编译产物。发布那条路径由 dist:mac:free 自己跑这一步，
       # 排练跳过了检查，所以要自己补上。
@@ -764,7 +779,7 @@ jobs:
   # （docs/CODEX-OFFICIAL-PLUGIN-BUNDLE-PLAN.md），所以这里在 GitHub 的 Intel 机器上
   # 原生出包、原生启动。出包与 macos-test 是同一条命令。
   macos-intel:
-    needs: changes
+    needs: [changes, vendor-orca-build]
     # Same trigger as macos-release-rehearsal (G1).
     if: needs.changes.outputs.macPackaging == 'true'
     runs-on: macos-15-intel
@@ -796,6 +811,11 @@ jobs:
         with:
           path: ~/Library/Caches/electron
           key: electron-${{ runner.os }}-arm64-x64-${{ hashFiles('node_modules/electron/package.json') }}
+      - name: Download built Orca workbench runtime
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-orca-main
+          path: dist-orca/main
       # --ci-temporary-signing 不替调用方编译（见 package-for-testing.yml 那一步的说明），
       # macos-test 是靠 test:mac:dev-origin 顺带编译的，这里没有那一步。
       - run: npm run compile
@@ -944,6 +964,21 @@ jobs:
       # the rollback is needed. The bundle is thrown away; what is being
       # asserted is that the build still completes.
       - run: npm run check:legacy
+      # 2651-6: vendor/codexhost 类型检查与离线单元测试在此验证（.npmrc 已锁定
+      # omit=optional，不安装 @anthropic-ai/claude-agent-sdk-* 原生可选包）。
+      # 注：@deepseek-ai/dsh@0.3.0-rc.4 的 engines.node 锁定为 `^24.22.3 || >=26.13.1`，
+      # 因此含真实 DSH 的 `npm run test:real` 不在本 Node 22 作业中运行，改由 Node 24+ 核验。
+      - name: Install vendor/codexhost dependencies (offline-isolated)
+        working-directory: vendor/codexhost
+        run: npm ci --registry=https://registry.npmjs.org/
+      - name: Typecheck vendor/codexhost
+        working-directory: vendor/codexhost
+        run: npm run typecheck
+      - name: Run vendor/codexhost offline tests
+        working-directory: vendor/codexhost
+        run: npm test
+      - name: Verify vendor/codexhost source manifest and optional binary exclusion
+        run: node scripts/verify-codexhost-source.cjs --check
       - name: Fail if the test run left files in the working tree
         # Windows path math evaluated on a POSIX host yields a backslash
         # relative name, which lands as a stray directory in the repository
@@ -1031,7 +1066,7 @@ jobs:
   # 的包，模拟器里起 Electron 也说明不了真机。typecheck 与 npm test 不在这里重跑，
   # linux-test 已经跑过；这里只管 Linux 包本身。
   linux-package:
-    needs: changes
+    needs: [changes, vendor-orca-build]
     if: needs.changes.outputs.code == 'true'
     strategy:
       fail-fast: false
@@ -1074,6 +1109,11 @@ jobs:
         with:
           path: ~/.cache/electron
           key: electron-${{ runner.os }}-arm64-x64-${{ hashFiles('node_modules/electron/package.json') }}
+      - name: Download built Orca workbench runtime
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-orca-main
+          path: dist-orca/main
       - name: Build the deb for this runner's architecture
         # Compile, then electron-builder's xz-compressed deb. A few minutes;
         # the bound names this step if a download it makes ever hangs.
@@ -1207,14 +1247,18 @@ jobs:
   # 该跑就必须绿；没碰到那些文件的 PR 报「跳过」，不占打包机器。package-for-testing 发版前
   # 调用升级冒烟的那条路照旧。两份工作流都不读 secret、不挂 environment、只读权限。
   upgrade-smoke:
-    needs: changes
+    needs: [changes, vendor-orca-build]
     if: needs.changes.outputs.upgradeSmoke == 'true'
     uses: ./.github/workflows/upgrade-smoke.yml
+    with:
+      orca_artifact: dist-orca-main
 
   uninstall-smoke:
-    needs: changes
+    needs: [changes, vendor-orca-build]
     if: needs.changes.outputs.uninstallSmoke == 'true'
     uses: ./.github/workflows/windows-uninstall-smoke.yml
+    with:
+      orca_artifact: dist-orca-main
 
   audit:
     needs: changes
@@ -1235,6 +1279,8 @@ jobs:
       - run: npm run audit:production
       - name: Report development dependency advisories
         run: npm run audit:ci
+      - name: Audit vendor workspace dependencies
+        run: npm run audit:vendor
 
   # 仓库是公开的，一把 Key 推上来就等于公开了，没有哪道检查能把它收回来。这个作业
   # 只扫这次改动新加的提交，挡两类：对方平台核实过、现在还能用的密钥，和星芒 Key
@@ -1277,11 +1323,11 @@ jobs:
       - name: Install vendor/infinite-canvas dependencies
         working-directory: vendor/infinite-canvas
         timeout-minutes: 8
-        run: npx --yes pnpm@12.6.0 install --frozen-lockfile
+        run: npx --yes pnpm@12.18.0 install --frozen-lockfile
       - name: Build pure UI canvas bundle
         working-directory: vendor/infinite-canvas
         timeout-minutes: 5
-        run: npx --yes pnpm@12.6.0 run build:xm
+        run: npx --yes pnpm@12.18.0 run build:xm
       - name: Verify pure UI bundle and unchanged manifests
         timeout-minutes: 2
         run: |
@@ -1328,9 +1374,40 @@ jobs:
         timeout-minutes: 2
         run: git diff --exit-code -- vendor/orca/pnpm-lock.yaml vendor/orca/pnpm-workspace.yaml vendor/orca/package.json
 
+  vendor-orca-build:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Install vendor/orca isolated dependencies
+        working-directory: vendor/orca
+        timeout-minutes: 10
+        run: npx --yes pnpm@12.18.0 install --frozen-lockfile --ignore-scripts
+      - name: Build and verify declouded dist-orca/main bundle
+        timeout-minutes: 5
+        run: |
+          npm_config_user_agent="pnpm/12.18.0 npm/? node/$(node -v)" node scripts/build-orca-workbench.cjs
+          node scripts/ensure-orca-workbench.cjs
+          git diff --exit-code -- vendor/orca/pnpm-lock.yaml vendor/orca/pnpm-workspace.yaml vendor/orca/package.json
+      - name: Upload built Orca workbench runtime
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-orca-main
+          path: dist-orca/main
+          retention-days: 1
+          if-no-files-found: error
+
   quality-gate:
     if: always()
-    needs: [changes, test, macos-test, macos-release-rehearsal, macos-intel, linux-test, linux-renderer-v2-browser, linux-package, audit, cli-config-smoke, cli-relay-probe, upgrade-smoke, uninstall-smoke, secret-scan, vendor-canvas-build, vendor-orca-test]
+    needs: [changes, test, macos-test, macos-release-rehearsal, macos-intel, linux-test, linux-renderer-v2-browser, linux-package, audit, cli-config-smoke, cli-relay-probe, upgrade-smoke, uninstall-smoke, secret-scan, vendor-canvas-build, vendor-orca-build, vendor-orca-test]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -1343,7 +1420,7 @@ jobs:
           const code = jobs.changes.outputs.code
           if (jobs.changes.result !== 'success' || !['true', 'false'].includes(code)) process.exit(1)
           const expected = code === 'true' ? 'success' : 'skipped'
-          if (['macos-test', 'linux-test', 'linux-renderer-v2-browser', 'linux-package', 'audit', 'cli-config-smoke', 'vendor-canvas-build', 'vendor-orca-test'].some(name => jobs[name].result !== expected)) process.exit(1)
+          if (['macos-test', 'linux-test', 'linux-renderer-v2-browser', 'linux-package', 'audit', 'cli-config-smoke', 'vendor-canvas-build', 'vendor-orca-build', 'vendor-orca-test'].some(name => jobs[name].result !== expected)) process.exit(1)
           // The two packaging-only macOS jobs follow their own output, which
           // can only be true where code is. Whichever it says, they must have
           // done exactly that: a skip where they were due is a failure.

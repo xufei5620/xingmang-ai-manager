@@ -81,11 +81,15 @@ describe('video studio prices', () => {
     cache.refresh('xm:7', read)
     await settle()
     fail = true
+    expect(cache.isFresh('xm:7')).toBe(true)
+    expect(cache.isFresh('xm:8')).toBe(false)
     now += videoStudioPriceListMaxAgeMs
     cache.refresh('xm:7', read)
+    expect(cache.isFresh('xm:7')).toBe(false)
     await settle()
     expect(reads).toBe(2)
     expect(cache.current('xm:7')).toBe(list)
+    expect(cache.isFresh('xm:7')).toBe(false)
     now += videoStudioPriceListRetryMs - 1
     cache.refresh('xm:7', read)
     expect(reads).toBe(2)
@@ -94,6 +98,7 @@ describe('video studio prices', () => {
     cache.refresh('xm:7', read)
     await settle()
     expect(reads).toBe(3)
+    expect(cache.isFresh('xm:7')).toBe(true)
   })
 
   it('never shows one account the list read for another', async () => {

@@ -64,7 +64,9 @@ describe('app uninstall dialog', () => {
     const markup = dialog()
     expect(markup).toContain('卸载星芒')
     expect(markup).toContain('工具配置及 Claude Code、Codex 等工具均保留，可继续使用。卸载完成后星芒将退出。')
-    expect(markup).toContain('同时清除登录记录和聊天记录')
+    expect(markup).toContain('同时清除登录记录')
+    expect(markup).toContain('聊天记录和作品会保留')
+    expect(markup).not.toContain('清除登录记录和聊天记录')
     expect(markup).toContain('同时删除星芒安装的命令行工具')
     expect(markup).not.toContain('卸载并退出')
     expect(markup).not.toMatch(/type="checkbox"[^>]*checked/)
@@ -104,7 +106,7 @@ describe('appUninstallNotice', () => {
       '无法将星芒移至废纸篓。请退出星芒，在访达「应用程序」中将其拖入废纸篓。通知设置已移除。',
     )
     expect(appUninstallNotice({ trashed: false, leftovers: ['cli-hooks', 'records'] })).toContain(
-      '另外，部分工具的通知设置未能移除、登录记录和聊天记录未清除。',
+      '另外，部分工具的通知设置未能移除、登录记录未清除。',
     )
   })
 })

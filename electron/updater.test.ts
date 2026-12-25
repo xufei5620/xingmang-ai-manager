@@ -1793,12 +1793,43 @@ describe('minimum version from the update feed', () => {
     expect(resolveRequiredVersion('dev', '0.2.13')).toBeNull()
   })
 
+  it.each(['idle', 'not-available', 'error'] as const)('downloads once when a new minimum prompts a recheck from %s', async (phase) => {
+    const client = new FakeUpdater()
+    const service = createUpdaterService(client, { currentVersion: '1.0.0', isPackaged: true })
+    if (phase === 'not-available') {
+      client.checkForUpdates.mockImplementationOnce(async () => {
+        client.emit('update-not-available', updateInfo('1.0.0'))
+      })
+    } else if (phase === 'error') {
+      client.checkForUpdates.mockResolvedValueOnce(null)
+    }
+    if (phase !== 'idle') await service.check()
+    expect(service.getState().phase).toBe(phase)
+
+    client.checkForUpdates.mockImplementationOnce(async () => {
+      client.emit('update-available', updateInfo('1.1.0'))
+    })
+    client.downloadUpdate.mockImplementationOnce(async () => {
+      client.emit('update-downloaded', updateInfo('1.1.0'))
+    })
+    const status = { maintenance: null, minimumVersion: '1.1.0' }
+    service.setServiceStatus(status)
+    service.setServiceStatus(status)
+    await vi.waitFor(() => expect(service.getState()).toMatchObject({
+      phase: 'downloaded', availableVersion: '1.1.0', requiredVersion: '1.1.0',
+    }))
+    expect(client.checkForUpdates).toHaveBeenCalledTimes(phase === 'idle' ? 1 : 2)
+    expect(client.downloadUpdate).toHaveBeenCalledOnce()
+    expect(client.quitAndInstall).not.toHaveBeenCalled()
+    service.dispose()
+  })
+
   it('marks the snapshot and checks at once when the minimum appears after a quiet check', async () => {
     const client = new FakeUpdater()
     client.checkForUpdates.mockImplementation(async () => {
       client.emit('update-not-available', updateInfo('1.0.0'))
     })
-    const service = createUpdaterService(client, { currentVersion: '1.0.0', isPackaged: true })
+    const service = createUpdaterService(client, { currentVersion: '1.0.0', isPackaged: true, readAutoUpdate: () => false })
     await service.check()
     expect(client.checkForUpdates).toHaveBeenCalledTimes(1)
     expect(service.getState().requiredVersion).toBeNull()
@@ -1811,12 +1842,27 @@ describe('minimum version from the update feed', () => {
     await vi.waitFor(() => expect(service.getState().phase).toBe('available'))
     expect(client.checkForUpdates).toHaveBeenCalledTimes(2)
     expect(service.getState()).toMatchObject({ requiredVersion: '1.1.0', availableVersion: '1.1.0' })
+    expect(client.downloadUpdate).not.toHaveBeenCalled()
 
     // 一次没读到不放人（RC-01）；读到了、文件里撤掉了才放。
     service.setServiceStatus(null)
     expect(service.getState().requiredVersion).toBe('1.1.0')
     service.setServiceStatus({ maintenance: null, minimumVersion: null })
     expect(service.getState().requiredVersion).toBeNull()
+    service.dispose()
+  })
+
+  it('respects auto-update being switched off while the minimum recheck is running', async () => {
+    const client = new FakeUpdater()
+    let autoUpdate = true
+    const service = createUpdaterService(client, { currentVersion: '1.0.0', isPackaged: true, readAutoUpdate: () => autoUpdate })
+    client.checkForUpdates.mockImplementationOnce(async () => {
+      autoUpdate = false
+      client.emit('update-available', updateInfo('1.1.0'))
+    })
+    service.setServiceStatus({ maintenance: null, minimumVersion: '1.1.0' })
+    await vi.waitFor(() => expect(service.getState()).toMatchObject({ phase: 'available', requiredVersion: '1.1.0' }))
+    expect(client.downloadUpdate).not.toHaveBeenCalled()
     service.dispose()
   })
 
@@ -2679,6 +2725,206 @@ describe('downloaded package digest verification', () => {
     // 旧调用方不传时快照里是 null，界面照旧只显示待下载版本的说明。
     expect(createUpdaterService(new FakeUpdater(), { currentVersion: '1.0.0', isPackaged: true }).getState().installedRelease).toBeNull()
     service.dispose()
+  })
+})
+
+describe('Mac system requirements when leaving the classic app', () => {
+  function setup(readMacSystemVersion: () => string | null, overrides: Partial<UpdaterRuntime> = {}) {
+    const client = new FakeUpdater()
+    const service = createUpdaterService(client, {
+      currentVersion: '0.2.28', isPackaged: true, platform: 'darwin', readMacSystemVersion, ...overrides,
+    })
+    client.checkForUpdates.mockImplementation(async () => { client.emit('update-available', updateInfo('1.0.0')) })
+    return { client, service }
+  }
+
+  it.each([
+    ['startup', 'update-available', '13.0', 'arm64'],
+    ['scheduled', 'update-not-available', '13.2.1', 'x64'],
+    ['manual', 'update-available', '13.3.9', 'x64'],
+    ['manual', 'update-not-available', '13.3', 'arm64'],
+  ])('explains why %s checks cannot download %s on macOS %s (%s)', async (mode, event, systemVersion, arch) => {
+    const { client, service } = setup(() => systemVersion, { arch })
+    client.checkForUpdates.mockImplementation(async () => {
+      // The native updater may have already declined the feed's minimumSystemVersion.
+      client.emit(event, { ...updateInfo('1.0.0'), ...(event === 'update-not-available' ? { minimumSystemVersion: '22.5.0' } : {}) })
+    })
+    const phases: string[] = []
+    service.subscribe((state) => phases.push(state.phase))
+    const result = await (mode === 'startup' ? service.startup() : mode === 'scheduled' ? service.scheduledCheck() : service.check({ manual: true }))
+    expect(result).toMatchObject({
+      phase: 'error', failedStep: 'check', availableVersion: null, requiredVersion: null,
+      error: { code: 'UPDATE_MACOS_TOO_OLD', message: expect.stringMatching(/macOS 13\.4.*继续使用.*0\.2\.28/) },
+    })
+    expect(result.error?.message).toContain(systemVersion)
+    expect(result.error?.automatic).toBe(mode === 'manual' ? undefined : true)
+    expect(phases).not.toContain('available')
+    await service.autoUpdateChanged()
+    await expect(service.download({ ignoreDiskSpace: true })).rejects.toThrow()
+    expect(client.downloadUpdate).not.toHaveBeenCalled()
+    service.dispose()
+  })
+
+  it.each([
+    { version: '13.3.1', code: 'UPDATE_MACOS_TOO_OLD' },
+    { version: null, code: 'UPDATE_MACOS_VERSION_UNKNOWN' },
+  ])('keeps the classic app usable when a required Mac upgrade fails with $code', async ({ version, code }) => {
+    let systemVersion = version
+    const status = { maintenance: null, minimumVersion: '1.0.0' }
+    const { client, service } = setup(() => systemVersion, {
+      refreshServiceStatus: vi.fn(async (): Promise<ServiceStatus | null> => null).mockResolvedValueOnce(status),
+    })
+    await expect(service.startup()).resolves.toMatchObject({
+      phase: 'error', failedStep: 'check', error: { code }, availableVersion: null, requiredVersion: null,
+    })
+    expect(client.downloadUpdate).not.toHaveBeenCalled()
+    service.setServiceStatus({ ...status, maintenance: { message: '维护中' } })
+    expect(service.getState()).toMatchObject({ phase: 'error', error: { code }, requiredVersion: null })
+
+    const manual = await service.check({ manual: true })
+    expect(manual).toMatchObject({ phase: 'error', requiredVersion: null, error: { code, message: expect.stringContaining('macOS 13.4') } })
+    expect(manual.error?.automatic).toBeUndefined()
+
+    client.checkForUpdates.mockRejectedValueOnce(Object.assign(new Error('offline'), { code: 'ERR_INTERNET_DISCONNECTED' }))
+    const offlineCheck = service.scheduledCheck()
+    expect(service.getState()).toMatchObject({ phase: 'checking', requiredVersion: null })
+    await expect(offlineCheck).resolves.toMatchObject({
+      phase: 'error', requiredVersion: null, error: { code: 'ERR_INTERNET_DISCONNECTED', automatic: true },
+    })
+
+    // 重新检查时状态文件没读到，兼容性恢复后仍应沿用上次读到的最低版本。
+    systemVersion = '13.4'
+    const retry = service.check({ manual: true })
+    expect(service.getState()).toMatchObject({ phase: 'checking', requiredVersion: '1.0.0' })
+    await expect(retry).resolves.toMatchObject({
+      phase: 'available', error: null, availableVersion: '1.0.0', requiredVersion: '1.0.0',
+    })
+    service.dispose()
+  })
+
+  it.each(['13.3.1', null])('never gates macOS %s before a manifest arrives, including during a feed retry', async (version) => {
+    const { client, service } = setup(() => version, {
+      feedRoute: { prepare: () => undefined, fallBack: () => true },
+    })
+    const manifestError = Object.assign(new Error('not found'), { code: 'ERR_UPDATER_CHANNEL_FILE_NOT_FOUND' })
+    client.checkForUpdates.mockImplementation(async () => {
+      // electron-updater 先发 error 再拒绝检查，换线路之前那次也会把快照送到首页。
+      client.emit('error', manifestError)
+      throw manifestError
+    })
+    const seen: Array<[string, string | null | undefined]> = []
+    const quiet: Array<boolean | undefined> = []
+    service.subscribe(({ phase, requiredVersion, error }) => {
+      seen.push([phase, requiredVersion])
+      if (error) quiet.push(error.automatic)
+    })
+
+    // 先到的是状态文件。这次检查连清单都没拿到，不能等见过一次兼容性错误才收起强制更新。
+    service.setServiceStatus({ maintenance: null, minimumVersion: '2.0.0' })
+    await vi.waitFor(() => expect(service.getState().phase).toBe('error'))
+    expect(client.checkForUpdates).toHaveBeenCalledTimes(2)
+    expect(service.getState().error?.code).toBe('ERR_UPDATER_CHANNEL_FILE_NOT_FOUND')
+    expect(seen).toEqual([['idle', null], ['checking', null], ['error', null], ['checking', null], ['error', null], ['error', null]])
+    expect(quiet).toEqual([true, true, true])
+
+    quiet.length = 0
+    await service.check({ manual: true })
+    expect(quiet).toEqual([undefined, undefined, undefined])
+    service.dispose()
+  })
+
+  it('still requires a classic patch without consulting the Mac system version', async () => {
+    const read = vi.fn(() => null)
+    const { client, service } = setup(read, {
+      refreshServiceStatus: async () => ({ maintenance: null, minimumVersion: '0.2.29' }),
+    })
+    client.checkForUpdates.mockImplementationOnce(async () => { client.emit('update-available', updateInfo('0.2.29')) })
+    await expect(service.check()).resolves.toMatchObject({ phase: 'available', requiredVersion: '0.2.29' })
+    expect(read).not.toHaveBeenCalled()
+    service.dispose()
+  })
+
+  it.each(['darwin', 'win32'] as const)('still requires the major upgrade on a compatible %s host', async (platform) => {
+    const { service } = setup(() => '13.4', {
+      platform, refreshServiceStatus: async () => ({ maintenance: null, minimumVersion: '1.0.0' }),
+    })
+    await expect(service.check()).resolves.toMatchObject({
+      phase: 'available', error: null, availableVersion: '1.0.0', requiredVersion: '1.0.0',
+    })
+    service.dispose()
+  })
+
+  it.each(['13.4', '13.4.0', '13.5', '13.10.1', '14.0', '26.0'])('keeps automatic updates on macOS %s', async (systemVersion) => {
+    const { client, service } = setup(() => systemVersion)
+    client.downloadUpdate.mockImplementation(async () => { client.emit('update-downloaded', updateInfo('1.0.0')) })
+    await expect(service.startup()).resolves.toMatchObject({ phase: 'downloaded', availableVersion: '1.0.0', error: null })
+    expect(client.downloadUpdate).toHaveBeenCalledOnce()
+    service.dispose()
+  })
+
+  it('does not mistake an unavailable release for an unsupported Mac on a compatible system', async () => {
+    const { client, service } = setup(() => '13.4')
+    client.emit('update-not-available', { ...updateInfo('1.0.0'), minimumSystemVersion: '22.5.0' })
+    expect(service.getState()).toMatchObject({ phase: 'not-available', error: null })
+    service.dispose()
+  })
+
+  it.each([null, '', '13', '13.4oops', 'Darwin 22.5.0'])('does not guess from an invalid product version (%s)', async (version) => {
+    const { client, service } = setup(() => version)
+    await expect(service.scheduledCheck()).resolves.toMatchObject({
+      phase: 'error', availableVersion: null, requiredVersion: null,
+      error: { code: 'UPDATE_MACOS_VERSION_UNKNOWN', message: expect.stringMatching(/无法确认.*macOS 13\.4.*0\.2\.28/), automatic: true },
+    })
+    expect(client.downloadUpdate).not.toHaveBeenCalled()
+    service.dispose()
+  })
+
+  it('allows a manual retry after the native product version becomes readable', async () => {
+    const { client, service } = setup(vi.fn(() => '13.4.1').mockImplementationOnce(() => { throw new Error('private details') }))
+    const result = await service.startup()
+    expect(result.error?.code).toBe('UPDATE_MACOS_VERSION_UNKNOWN')
+    expect(result.error?.message).not.toContain('private details')
+    expect(client.downloadUpdate).not.toHaveBeenCalled()
+    await expect(service.check({ manual: true })).resolves.toMatchObject({ phase: 'available', error: null })
+    await service.download()
+    expect(client.downloadUpdate).toHaveBeenCalledOnce()
+    service.dispose()
+  })
+
+  it('keeps an already downloaded classic patch when a new major release cannot run', async () => {
+    const { client, service } = setup(() => '13.3')
+    client.emit('update-downloaded', updateInfo('0.2.29'))
+    await expect(service.scheduledCheck()).resolves.toMatchObject({ phase: 'downloaded', availableVersion: '0.2.29', error: null })
+    expect(client.downloadUpdate).not.toHaveBeenCalled()
+    service.dispose()
+  })
+
+  it('rechecks the target when switching download feeds and rejects a late incompatible cache event', async () => {
+    const { client, service } = setup(() => '13.3', {
+      feedRoute: { prepare: () => undefined, fallBack: () => false, fallBackDownload: () => true },
+    })
+    client.emit('update-available', updateInfo('0.2.29'))
+    client.downloadUpdate.mockRejectedValueOnce(new Error('feed unavailable'))
+    await expect(service.download()).resolves.toMatchObject({ phase: 'error', error: { code: 'UPDATE_MACOS_TOO_OLD' } })
+    expect(service.getState().error?.automatic).toBeUndefined()
+    expect(client.downloadUpdate).toHaveBeenCalledOnce()
+    client.emit('update-downloaded', updateInfo('v1.0.1'))
+    expect(() => service.install()).toThrow()
+    expect(client.quitAndInstall).not.toHaveBeenCalled()
+    service.dispose()
+  })
+
+  it('does not query the Mac version for classic releases or on other platforms', async () => {
+    for (const platform of ['darwin', 'win32', 'linux'] as const) {
+      const read = vi.fn(() => '13.3')
+      const { client, service } = setup(read, { platform })
+      const version = platform === 'darwin' ? '0.2.29' : '1.0.0'
+      client.emit('update-available', updateInfo(version))
+      await service.download()
+      expect(client.downloadUpdate).toHaveBeenCalledOnce()
+      expect(read).not.toHaveBeenCalled()
+      service.dispose()
+    }
   })
 })
 
@@ -5178,6 +5424,89 @@ describe('a downloaded version the feed has moved past', () => {
     service.dispose()
   })
 
+  it.each(['win32', 'darwin'] as const)('refuses a download left below the new minimum and lets the user recheck on %s', async (platform) => {
+    const client = new FakeUpdater()
+    const feed = { version: '1.0.2' }
+    serveFeed(client, feed)
+    const service = createUpdaterService(client, { currentVersion: '1.0.0', platform, isPackaged: true })
+    client.downloadUpdate.mockImplementationOnce(async () => {
+      service.setServiceStatus({ maintenance: null, minimumVersion: '1.0.3' })
+      client.emit('update-downloaded', updateInfo(feed.version))
+    })
+    await service.scheduledCheck()
+    expect(service.getState()).toMatchObject({ phase: 'downloaded', availableVersion: '1.0.2', requiredVersion: '1.0.3' })
+    expect(() => service.install()).toThrow(/最低版本/)
+    expect(client.quitAndInstall).not.toHaveBeenCalled()
+
+    await expect(service.check({ manual: true })).resolves.toMatchObject({ phase: 'downloaded', availableVersion: '1.0.2' })
+    feed.version = '1.0.3'
+    await expect(service.check({ manual: true })).resolves.toMatchObject({ phase: 'available', availableVersion: '1.0.3' })
+    await service.download()
+    expect(service.install()).toEqual({ accepted: true })
+    expect(client.quitAndInstall).toHaveBeenCalledOnce()
+    service.dispose()
+  })
+
+  it('rechecks the minimum after quit preparation and before handing off the installer', async () => {
+    const client = new FakeUpdater()
+    let release!: () => void
+    const service = createUpdaterService(client, {
+      currentVersion: '1.0.0', isPackaged: true, platform: 'win32',
+      prepareInstallQuit: () => new Promise<void>((resolve) => { release = resolve }),
+    })
+    client.emit('update-downloaded', updateInfo('1.0.2'))
+    expect(service.install()).toEqual({ accepted: true })
+    service.setServiceStatus({ maintenance: null, minimumVersion: '1.0.3' })
+    release()
+    await Promise.resolve()
+    expect(client.quitAndInstall).not.toHaveBeenCalled()
+    expect(service.getState()).toMatchObject({ phase: 'downloaded', failedStep: 'install', requiredVersion: '1.0.3' })
+    service.dispose()
+  })
+
+  it('checks once for a replacement before allowing use and reopens the gate when the feed catches up', async () => {
+    const client = new FakeUpdater()
+    const feed = { version: '1.0.2' }
+    serveFeed(client, feed)
+    const service = createUpdaterService(client, { currentVersion: '1.0.0', isPackaged: true, readAutoUpdate: () => true })
+    const status = { maintenance: null, minimumVersion: '1.0.3' }
+    client.emit('update-downloaded', updateInfo('1.0.2'))
+    service.setServiceStatus(status)
+    expect(service.getState()).toMatchObject({ phase: 'downloaded', checkingMinimumVersion: true })
+    expect(() => service.install()).toThrow(/最低版本/)
+    service.setServiceStatus(status)
+    await vi.waitFor(() => expect(service.getState().checkingMinimumVersion).not.toBe(true))
+    expect(service.getState()).toMatchObject({ phase: 'downloaded', requiredVersion: '1.0.3', availableVersion: '1.0.2' })
+    service.setServiceStatus(status)
+    expect(client.checkForUpdates).toHaveBeenCalledOnce()
+    expect(client.downloadUpdate).not.toHaveBeenCalled()
+    expect(client.quitAndInstall).not.toHaveBeenCalled()
+
+    feed.version = '1.0.3'
+    await expect(service.scheduledCheck()).resolves.toMatchObject({
+      phase: 'downloaded', availableVersion: '1.0.3', requiredVersion: '1.0.3',
+    })
+    expect(service.getState().checkingMinimumVersion).not.toBe(true)
+    expect(client.checkForUpdates).toHaveBeenCalledTimes(2)
+    expect(client.downloadUpdate).toHaveBeenCalledOnce()
+    expect(client.quitAndInstall).not.toHaveBeenCalled()
+    service.dispose()
+  })
+
+  it('ends the minimum recheck when the feed cannot be reached without handing off the stale package', async () => {
+    const client = new FakeUpdater()
+    serveFeed(client, { version: '1.0.2', error: new Error('test feed unavailable') })
+    const service = createUpdaterService(client, { currentVersion: '1.0.0', isPackaged: true })
+    client.emit('update-downloaded', updateInfo('1.0.2'))
+    service.setServiceStatus({ maintenance: null, minimumVersion: '1.0.3' })
+    expect(service.getState().checkingMinimumVersion).toBe(true)
+    await vi.waitFor(() => expect(service.getState().checkingMinimumVersion).not.toBe(true))
+    expect(client.checkForUpdates).toHaveBeenCalledOnce()
+    expect(() => service.install()).toThrow(/最低版本/)
+    expect(client.quitAndInstall).not.toHaveBeenCalled()
+    service.dispose()
+  })
+
   it('never swaps a version that is being installed, counting down to install, or already handed to Squirrel', async () => {
     const installing = new FakeUpdater()
     const installingFeed = { version: '1.1.0' }
@@ -5217,6 +5546,12 @@ describe('a downloaded version the feed has moved past', () => {
     expect(macService.getState()).toMatchObject({ phase: 'downloaded', availableVersion: '1.1.0', failedStep: 'install' })
     macFeed.version = '1.2.0'
     await expect(macService.scheduledCheck()).resolves.toMatchObject({ phase: 'downloaded', availableVersion: '1.1.0', failedStep: 'install' })
+    expect(mac.checkForUpdates).toHaveBeenCalledOnce()
+    macService.setServiceStatus({ maintenance: null, minimumVersion: '1.2.0' })
+    await expect(macService.check()).resolves.toMatchObject({
+      phase: 'downloaded', requiredVersion: '1.2.0', availableVersion: '1.1.0',
+    })
+    expect(macService.getState().checkingMinimumVersion).not.toBe(true)
     expect(mac.checkForUpdates).toHaveBeenCalledOnce()
     macService.dispose()
   })
@@ -5692,6 +6027,27 @@ describe('Windows install handoff (S01)', () => {
     expect(runtime.installQuitAborted).not.toHaveBeenCalled()
     expect(service.getState()).toMatchObject({ phase: 'downloaded', error: null })
     service.dispose()
+  })
+
+  it('does not hand Windows a package that fell below the minimum during the final digest check', async () => {
+    const runtime = windowsRuntime()
+    const { service } = await downloaded(runtime)
+    try {
+      runtime.verifyPackageDigest.mockImplementationOnce(async () => {
+        service.setServiceStatus({ maintenance: null, minimumVersion: '1.2.0' })
+        return true
+      })
+      clickInstall(service)
+      await new Promise((resolve) => setImmediate(resolve))
+      expect(runtime.windowsInstallHandoff).not.toHaveBeenCalled()
+      expect(runtime.quitForInstall).not.toHaveBeenCalled()
+      expect(runtime.installQuitAborted).toHaveBeenCalledOnce()
+      expect(service.getState()).toMatchObject({
+        phase: 'downloaded', failedStep: 'install', error: { code: 'UPDATE_BELOW_MINIMUM' },
+      })
+    } finally {
+      service.dispose()
+    }
   })
 
   it('stops before any elevation prompt when the package no longer matches what was verified, and goes back to downloading', async () => {

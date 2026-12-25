@@ -29,7 +29,7 @@ export type CameraLayout<P = any> = {
 export const cameraLayouts = defineExtensionPoint<CameraLayout>({
     id: "director-desk:camera-layouts",
     schema: z.object({
-        title: z.string(), parametersSchema: z.custom<z.ZodType>((value) => typeof value?.safeParse === "function"),
+        title: z.string(), parametersSchema: z.custom<z.ZodType>((value) => typeof (value as { safeParse?: unknown } | null)?.safeParse === "function"),
         Parameters: z.custom<ComponentType<CameraLayoutParametersProps<any>>>(isValidElementType).optional(),
         generate: z.custom<CameraLayout["generate"]>((value) => typeof value === "function"),
     }),
@@ -53,6 +53,6 @@ export const sceneTargets = defineCommand({
 
 export const applySceneLayout = defineCommand({
     id: "director-desk:apply-layout", scope: "project",
-    input: z.object({ sceneId: z.string(), layoutId: z.string(), parameters: z.record(z.unknown()) }).strict(),
+    input: z.object({ sceneId: z.string(), layoutId: z.string(), parameters: z.record(z.string(), z.unknown()) }).strict(),
     output: z.object({ sceneId: z.string(), addedShots: z.number().int() }),
 });

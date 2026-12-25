@@ -52,10 +52,10 @@ import { nodeVersionStatus } from './versions'
  * 用 .tar.gz 不用 .tar.xz：解压只用到系统必带的 gzip，不依赖 xz。抬了以后，已经代装过的电脑在下次装或
  * 更新工具时顺手换成新钉的这版（D86，runtime-install-service.ts 的 refreshOutdatedManagedNodeRuntime）。
  */
-export const linuxNodeRuntimeVersion = 'v24.22.1'
+export const linuxNodeRuntimeVersion = 'v24.22.3'
 const linuxNodeRuntimeSha256: Readonly<Record<NodeRuntimeArchitecture, string>> = {
-  x64: 'eb6728e77c576a35162c122c45ccadf224d89ff00abc8dae46cc2897c6002d7c',
-  arm64: '33c37be234ba8bee041961047b19160f4d7d0f164e8e246f78bdd10feff148b3',
+  x64: '061ec3e3062115705b56b51fa9cc330ab50d34b6969387d4e4b1a50c6809acc2',
+  arm64: '261af2af250dfd7e9f25cf151d1b2713a0adf8f10a9ad116c4947f68627affe8',
 }
 
 export interface LinuxNodeRuntimeRelease {

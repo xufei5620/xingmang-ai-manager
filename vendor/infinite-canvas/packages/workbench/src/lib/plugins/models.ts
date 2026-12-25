@@ -15,7 +15,7 @@ function modelConfig(capability: ModelCapability, model: string | undefined, ove
     const config = { ...buildGenerationConfig({ ...state.config, channelMode: "local" }, undefined, capability), ...(model === undefined ? {} : { model }), ...overrides };
     const issue = getModelConfigIssue(config, config.model);
     if (issue) {
-        state.openConfigDialog(true, "builtin:channels", config.model);
+        state.openConfigDialog(true, "builtin:preferences", config.model);
         throw new Error(issue.message);
     }
     return config;

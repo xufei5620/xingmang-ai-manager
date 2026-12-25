@@ -138,7 +138,7 @@ test('the alert body names the product, streak, Beijing time, run link and how t
   assert.equal(formatBeijingTime('2026-10-10T16:30:00Z'), '2026-10-11 00:30')
 })
 
-test('every alerted product names its own impact because the client downloads each one from the bucket first', () => {
+test('every alerted product explains how a sync failure affects its downloads', () => {
   const workflowDirectory = path.join(__dirname, '..', '.github', 'workflows')
   const alerted = fs.readdirSync(workflowDirectory).filter((name) => name.endsWith('.yml'))
     .map((name) => /SYNC_WORKFLOW_FILE: (\S+)/.exec(fs.readFileSync(path.join(workflowDirectory, name), 'utf8'))?.[1])
@@ -151,9 +151,15 @@ test('every alerted product names its own impact because the client downloads ea
     // The old default told maintainers one-click installs never touch COS, which is false for every product here.
     assert.doesNotMatch(impact, /不经过 COS|不受影响/, file)
   }
-  for (const file of ['sync-chatgpt-official-cos.yml', 'sync-claude-official-cos.yml']) {
-    assert.match(readAlertEnvironment(env(failedNeeds, { SYNC_WORKFLOW_FILE: file })).impact, /第一路就从桶里下.*改走.*原来的路/)
-  }
+  assert.match(readAlertEnvironment(env(failedNeeds, { SYNC_WORKFLOW_FILE: 'sync-claude-official-cos.yml' })).impact, /第一路就从桶里下.*改走.*原来的路/)
+})
+
+test('Codex explains a stale Windows mirror and distinguishes a delayed official package from other failures', () => {
+  const { impact } = readAlertEnvironment(env(failedNeeds, { SYNC_WORKFLOW_FILE: 'sync-chatgpt-official-cos.yml' }))
+  assert.match(impact, /Windows.*优先使用桶里.*24 小时.*过期.*微软商店.*官网.*桶里/)
+  assert.match(impact, /package-version-behind.*清单.*安装包.*OpenAI.*换包/)
+  assert.match(impact, /已安装.*一键更新.*微软商店/)
+  assert.doesNotMatch(impact, /新装的客户照样从桶里装到这一版/)
 })
 
 test('one failure stays quiet, the second opens the alert, later failures edit it and a success closes it', () => {

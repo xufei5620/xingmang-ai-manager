@@ -114,7 +114,9 @@ export function RequiredUpdateGate({ update, windows, linux = false, mac = false
     <header><Download size={20} aria-hidden="true" /><div><h2 id="required-update-title">当前版本需更新后才能继续使用</h2></div></header>
     <div className="xm-modal-content">
       <div className="xm-dialog-body">
-        {update?.installMethod === 'system-installer'
+        {gate.belowMinimum
+          ? <p>为确保工具和账号正常使用，请更新至 {gate.minimumVersion} 或更高版本。</p>
+          : update?.installMethod === 'system-installer'
           ? <p data-testid="required-update-system-installer">为确保工具和账号正常使用，请更新至 {gate.minimumVersion} 或更高版本。点击「立即更新」后，新版本下载完成时星芒将关闭并打开安装窗口，请按窗口中的提示操作并输入开机密码。安装完成后重新打开星芒即可，账号和设置均将保留。</p>
           : <p>为确保工具和账号正常使用，请更新至 {gate.minimumVersion} 或更高版本。点击「立即更新」后将自动下载并安装，期间软件会重启一次，账号和设置均将保留。</p>}
         {/* 账号不在管理员组时授权窗口要的是管理员密码，「点「是」」对他没用。 */}

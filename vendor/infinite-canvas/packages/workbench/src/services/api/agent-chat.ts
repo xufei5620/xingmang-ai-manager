@@ -112,7 +112,7 @@ async function runAgentMessage(projectId: string, threadId: string, options: Age
     const toolItemIds = new Map<string, string>();
     let assistantId = "";
     let compacted = false;
-    let failureMessage = "请在渠道设置中选择可用的文本模型，再发送消息。";
+    let failureMessage = "当前暂无可用文本模型，请稍后重试或重新选择模型。";
     agent.setAgentState({ runningThreadId: threadId, controller, liveItems: items, activeTab: "chat" });
     const updateItem = (id: string, patch: Partial<AgentChatItem>) => {
         items = items.map((item) => item.id === id ? { ...item, ...patch } : item);
@@ -124,7 +124,7 @@ async function runAgentMessage(projectId: string, threadId: string, options: Age
         const config = useConfigStore.getState().config;
         const requestConfig = resolveModelRequestConfig(config, config.textModel);
         requestConfig.reasoningEffort = requestConfig.agentSettings?.reasoningEffort ?? config.reasoningEffort;
-        failureMessage = "本次回复未完成，请稍后重试，或在渠道设置中检查模型与调用方式。";
+        failureMessage = "本次回复未完成，请稍后重试，或切换其他可用模型。";
         const result = await runModelCall<TextAgentResult>({
             capability: "text",
             script: requestConfig.script,
@@ -193,14 +193,14 @@ async function runAgentMessage(projectId: string, threadId: string, options: Age
             return;
         }
         if (typeof result === "string" || !result.messages || !assistantId) {
-            failureMessage = "当前调用方式尚未支持画布操作，请在渠道设置中选择支持工具调用的文本调用方式。";
+            failureMessage = "当前模型暂不支持画布操作工具，请更换支持工具调用的文本模型。";
             throw new Error("TEXT_TOOLS_UNSUPPORTED");
         }
         signal.throwIfAborted();
         if (!result.text) throw new Error("TEXT_EMPTY");
     } catch (error) {
-        if (error instanceof Error && error.message === "TEXT_PROXY_FAILED") failureMessage = "使用本地代理的请求未能完成，请确认代理已启动，并在设置的「本地代理」中测试连接。";
-        if (error instanceof Error && error.message === "TEXT_NETWORK_FAILED") failureMessage = "无法连接所选渠道，请检查网络与渠道地址；如果服务不允许网页直接访问，可在设置中配置本地代理后重试。";
+        if (error instanceof Error && error.message === "TEXT_PROXY_FAILED") failureMessage = "网络请求未能完成，请检查网络或线路状态后重试。";
+        if (error instanceof Error && error.message === "TEXT_NETWORK_FAILED") failureMessage = "无法连接模型服务，请检查网络与登录线路状态后重试。";
         if (error instanceof Error && error.message === "CHAT_COMPACTION_FAILED") failureMessage = "上下文压缩未完成，本次发送已停止。原有内容仍保留，请重试压缩后继续。";
         if (error instanceof Error && error.message === "CHAT_CONTEXT_TOO_RECENT") failureMessage = "最近两轮内容需要保留，目前没有更早的内容可以压缩。请新建对话，或选择上下文容量更大的模型。";
         if (error instanceof Error && error.message === "CHAT_REFERENCE_MISSING") failureMessage = "参考图暂时无法读取，请重新添加图片后发送。";

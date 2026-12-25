@@ -1,0 +1,162 @@
+/* 左侧栏、主面板和窗口按钮 */
+.xm-sidebar {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 236px;
+  padding: 14px 12px 12px;
+  display: flex;
+  flex-direction: column;
+  transition: width .28s var(--ease-slide);
+  -webkit-app-region: drag;
+}
+.xm-sidebar :is(button, .xm-wallet, .xm-notice, .xm-sidebar-scroll) { -webkit-app-region: no-drag; }
+
+.xm-brand-row { height: 46px; padding: 0 4px 0 6px; margin-bottom: 10px; display: flex; align-items: center; flex: none; overflow: hidden; }
+.xm-brand { display: flex; align-items: center; border-radius: 12px; margin: -4px -8px -4px -6px; padding: 4px 8px 4px 6px; transition: background .15s; }
+.xm-brand:hover { background: var(--hover-soft); }
+.xm-brand img { flex: none; }
+.xm-wordmark { margin-left: -1px; transition: opacity .2s .06s; }
+
+.xm-sidebar-scroll { flex: 0 1 auto; min-height: 0; margin: 0 -12px; padding: 0 12px; overflow-y: auto; scrollbar-width: none; }
+.xm-sidebar-scroll::-webkit-scrollbar { display: none; }
+/* 下面还有没露出来的入口时，底边淡出去，看得出能往下滚 */
+.xm-sidebar-scroll { container-type: scroll-state; }
+.xm-sidebar-scroll::after { content: ''; display: block; position: sticky; bottom: 0; height: 28px; margin: -28px -12px 0; background: linear-gradient(transparent, var(--window-fade)); opacity: 0; transition: opacity .15s; pointer-events: none; }
+@container scroll-state(scrollable: bottom) { .xm-sidebar-scroll::after { opacity: 1; } }
+
+.xm-nav-item {
+  width: 100%;
+  height: 41px;
+  border-radius: 11px;
+  padding: 0 11px;
+  gap: 12px;
+  display: flex;
+  align-items: center;
+  font-size: 15px;
+  color: var(--ink);
+  flex: none;
+  overflow: hidden;
+  transition: background .14s, color .18s, padding .28s var(--ease-slide);
+}
+.xm-nav-item > svg { color: var(--ink-2); }
+.xm-nav-item:hover { background: var(--hover-soft); }
+.xm-nav-item[aria-current] { background: var(--nav-selected); font-weight: 600; }
+.xm-nav-item[aria-current] > svg { color: var(--blue); }
+.xm-nav-item.app { height: 47px; padding: 0 9px; gap: 11px; }
+.xm-nav-item.minor { height: 38px; font-size: 14px; color: var(--ink-3); margin-bottom: 8px; }
+.xm-nav-item.minor > svg { color: var(--ink-3); }
+.xm-nav-item.minor:is(:hover, [aria-current]) { color: var(--ink); }
+.xm-nav-item.account { width: auto; flex: 1; height: 50px; padding: 0 6px; gap: 11px; }
+.xm-nav-item.account b { font-size: 15px; flex: 1; overflow: hidden; text-overflow: ellipsis; }
+.xm-nav-item.account[aria-expanded='true'], .messages[aria-expanded='true'] { background: var(--card); }
+.xm-nav-label { white-space: nowrap; transition: opacity .2s .06s; }
+
+.xm-sidebar-heading { position: relative; font-size: 13px; color: var(--ink-3); padding: 17px 11px 6px; white-space: nowrap; overflow: hidden; }
+.xm-sidebar-heading span { transition: opacity .2s .06s; }
+.xm-sidebar-heading::after { content: ''; position: absolute; left: 10px; right: 10px; top: 27px; height: 1px; background: var(--line-2); opacity: 0; transition: opacity .2s; }
+
+.xm-wallet { height: 50px; border-radius: 14px; padding: 0 9px 0 13px; gap: 10px; background: var(--card); box-shadow: 0 0 0 1px var(--line), var(--shadow-card); display: flex; align-items: center; flex: none; }
+.xm-wallet-icon { color: var(--blue); }
+.xm-wallet b { font-size: 16px; }
+.xm-wallet small { display: block; font-size: 12px; font-weight: 400; line-height: 1.2; }
+.xm-wallet.low b { color: var(--danger); }
+.xm-wallet .xm-button { padding: 0 11px; }
+.xm-wallet .reload { margin-right: -4px; }
+
+.xm-account-row { margin-top: 8px; gap: 2px; display: flex; align-items: center; flex: none; }
+.messages { height: 38px; }
+.xm-unread { position: absolute; right: 1px; top: 1px; min-width: 16px; height: 16px; padding: 0 3px; border-radius: 9px; background: #cf3f33; color: #fff; font-style: normal; font-size: 12px; font-weight: 600; display: grid; place-items: center; }
+
+.xm-notice { display: flex; align-items: center; gap: 10px; padding: 10px 8px 10px 12px; border-radius: 14px; margin-bottom: 8px; background: var(--gold-fill); box-shadow: inset 0 0 0 1px var(--gold-line); color: var(--gold); line-height: 1.35; animation: xm-rise .2s ease-out; flex: none; }
+.xm-notice b { display: block; font-size: 14px; color: var(--ink); white-space: nowrap; }
+.xm-notice small { font-size: 12px; color: var(--ink-2); white-space: nowrap; }
+.xm-notice > button { height: 30px; padding: 0 10px; border-radius: 9px; background: var(--card); box-shadow: 0 0 0 1px var(--line-2); font-size: 13px; font-weight: 500; color: var(--ink); white-space: nowrap; flex: none; }
+
+/* 收成图标 */
+.xm-sidebar.collapsed { width: 68px; }
+.collapsed :is(.xm-nav-label, .xm-wordmark, .xm-brand-row > .xm-icon-button, .xm-sidebar-heading span) { opacity: 0; visibility: hidden; transition: opacity .1s; }
+.collapsed .xm-brand-row { padding: 0; }
+.collapsed .xm-brand img:first-child { transform: scale(.88); margin-left: -2px; }
+.collapsed .xm-nav-item { padding: 0 12px; }
+.collapsed .xm-nav-item.app { padding: 0 7px; }
+.collapsed .xm-nav-item.account { flex: none; width: 44px; padding: 0 4px; }
+.collapsed .xm-sidebar-heading::after { opacity: 1; }
+.collapsed .xm-account-row { flex-direction: column-reverse; gap: 4px; }
+.xm-nav-item.low-balance > svg { color: var(--danger); }
+.collapsed .xm-notice { padding: 0; height: 41px; justify-content: center; border-radius: 11px; }
+
+.xm-main {
+  position: absolute;
+  left: 236px;
+  right: 8px;
+  top: 8px;
+  bottom: 8px;
+  border-radius: 18px;
+  background: var(--panel);
+  box-shadow: 0 0 0 1px var(--line), 0 10px 34px #12294d12;
+  overflow: hidden;
+  isolation: isolate;
+  container: xm-main / size;
+  transition: left .28s var(--ease-slide);
+}
+.xm-main.wide { left: 68px; }
+
+.xm-drag-strip { position: absolute; left: 0; right: 0; top: 0; height: 56px; -webkit-app-region: drag; }
+.xm-main :is(button, input, textarea, label, a) { -webkit-app-region: no-drag; }
+
+.xm-window-controls { position: absolute; right: 10px; top: 17px; z-index: 9; display: flex; transition: .15s; border-radius: 12px; }
+.xm-window-controls button { width: 42px; height: 34px; display: grid; place-items: center; border-radius: 9px; color: var(--ink-2); }
+.xm-window-controls button:hover { background: var(--hover); }
+.over-hero .xm-window-controls { background: #0c2a5847; border-radius: 11px; }
+.over-hero .xm-window-controls button { color: #fff; }
+.over-hero .xm-window-controls button:hover { background: #fff3; }
+.xm-window-controls button.close:hover { background: #cf3f33; color: #fff; }
+
+/* Mac：系统的三个按钮在左上角，标志让到下面一行 */
+[data-platform='macos'] .xm-sidebar { padding-top: 40px; }
+
+.xm-overlay-root { position: absolute; inset: 0; pointer-events: none; z-index: 40; }
+.xm-overlay-root > * { pointer-events: auto; }
+.xm-overlay-root > .xm-tooltip { pointer-events: none; }
+
+/* 窗口矮的时候，左侧栏的间距收紧一点 */
+@media (max-height: 700px) {
+  .xm-nav-item { height: 37px; }
+  .xm-nav-item.app { height: 41px; }
+  .xm-sidebar-heading { padding-top: 11px; }
+  .xm-sidebar-heading::after { top: 20px; }
+  .xm-nav-item.minor { height: 34px; margin-bottom: 4px; }
+}
+
+/* 账号菜单和消息 */
+.xm-account-switch { width: 100%; height: 62px; padding: 0 13px !important; gap: 12px; display: flex; align-items: center; }
+.xm-account-switch b { flex: 1; font-size: 16px; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.xm-account-switch svg { color: var(--ink-3); }
+.xm-theme-row { height: 46px; }
+.xm-messages-title { height: 42px; padding: 0 4px 0 12px; display: flex; align-items: center; justify-content: space-between; }
+.xm-messages-title b { font-size: 16px; }
+.xm-messages-title .xm-button { font-size: 13px; }
+.xm-messages-all { width: 100%; height: 40px; margin-top: 4px; }
+.xm-message { width: 100%; display: flex; align-items: center; gap: 12px; text-align: left; padding: 9px 10px; border-radius: 12px; position: relative; }
+.xm-message:hover { background: var(--fill); }
+.xm-message-heading { display: flex; align-items: center; }
+.xm-message b { font-size: 14px; flex: 1; white-space: nowrap; }
+.xm-message em { font-style: normal; font-size: 12px; color: var(--ink-3); flex: none; margin-left: 10px; }
+.xm-message small { display: block; font-size: 13px; color: var(--ink-2); line-height: 1.5; white-space: nowrap; }
+.xm-message.unread b::after { content: ''; display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: #cf3f33; margin-left: 7px; vertical-align: 2px; }
+.xm-message-icon { width: 36px; height: 36px; border-radius: 11px; display: grid; place-items: center; flex: none; }
+.xm-message-icon.project { color: #22375a; }
+.xm-message-icon.system { background: var(--selected); color: var(--blue); }
+/* 收成图标时，最矮的窗口也要放得下全部入口 */
+@media (max-height: 659px) {
+  .collapsed .xm-brand-row { height: 40px; margin-bottom: 4px; }
+  .collapsed .xm-nav-item:not(.account) { height: 31px; }
+  .collapsed .xm-nav-item.app + .app { margin-top: 1px; }
+  .collapsed .xm-sidebar-heading { height: 14px; padding: 0; }
+  .collapsed .xm-sidebar-heading::after { top: 6px; }
+  .collapsed .xm-account-row .messages { height: 32px; }
+  .collapsed .xm-app-tile { transform: scale(.87); }
+  .collapsed .xm-account-row { margin-top: 2px; gap: 0; }
+}

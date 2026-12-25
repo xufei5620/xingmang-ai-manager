@@ -16,7 +16,7 @@ const projectRoot = path.resolve(__dirname, '..')
 // §6 说的「行尾分号」。只有语句结尾的 `;` 恰好是该行最后一个非空字符时才算。
 //
 // 画布（`canvas-v2/`）不在扫描范围内：它按项目约定暂时整体不动（含风格），单独一条口径。
-const scannedRoots = ['src', 'electron']
+const scannedRoots = ['src', 'electron', 'xingmang/panels']
 
 // v2 的组件层与注册表是照 ui-spec 原型抄下来的，通篇带分号；那是既成事实，全量重排会
 // 摧毁 git blame（AGENTS.md §7 明令不做），所以这里承认它、但把它框住：只有这几处可以

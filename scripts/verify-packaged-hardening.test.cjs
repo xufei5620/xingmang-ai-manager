@@ -5,7 +5,7 @@ const path = require('node:path')
 const test = require('node:test')
 const { createSettledPackage } = require('./asar-fixture.test-support.cjs')
 const { createHash } = require('node:crypto')
-const { SYSTEM_SERVICE_FILES, assertNoDefaultAppFallback, assertWindowsUpdateHandoffScript, inspectPackagedImageUpscale, inspectPackagedLaunchBoundary, inspectPackagedReleaseNotes, readImageUpscaleManifest, resolvePackagedExecutable } = require('./verify-packaged-hardening.cjs')
+const { SYSTEM_SERVICE_FILES, assertNoDefaultAppFallback, assertWindowsUpdateHandoffScript, inspectPackagedCodexhost, inspectPackagedImageUpscale, inspectPackagedLaunchBoundary, inspectPackagedOrcaWorkbench, inspectPackagedReleaseNotes, readImageUpscaleManifest, resolvePackagedExecutable } = require('./verify-packaged-hardening.cjs')
 
 const currentLaunchBoundary = [
   'WindowsPowerShell',
@@ -272,4 +272,117 @@ test('finds the one platform executable in an unpacked directory', async (t) => 
   // would verify a binary that may not be the one being shipped.
   await fs.writeFile(path.join(linux, '星芒AI管理工具.exe'), '')
   assert.throws(() => resolvePackagedExecutable(linux), /多个平台的主程序/)
+})
+
+test('inspectPackagedCodexhost verifies worker sha256 and blocks platform SDK binaries or raw vendor sources', async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'xingmang-hardening-codexhost-'))
+  t.after(() => fs.rm(root, { recursive: true, force: true }))
+  const makeArchive = async (name, extraFiles = {}, workerBytes = 'worker code') => {
+    const src = path.join(root, name)
+    const files = {
+      'package.json': '{}',
+      'dist-codexhost/worker.cjs': workerBytes,
+      ...extraFiles,
+    }
+    for (const [rel, text] of Object.entries(files)) {
+      await fs.mkdir(path.dirname(path.join(src, rel)), { recursive: true })
+      await fs.writeFile(path.join(src, rel), text, 'utf8')
+    }
+    const asar = path.join(root, `${name}.asar`)
+    await createSettledPackage(src, asar)
+    return asar
+  }
+  const manifest = {
+    workerSha256: createHash('sha256').update('worker code').digest('hex'),
+    bundledPackages: [{ name: 'zod', version: '4.6.7' }],
+  }
+  const cleanAsar = await makeArchive('clean')
+  assert.deepEqual(inspectPackagedCodexhost(cleanAsar, manifest), { workerBytes: 11, bundledPackages: 1 })
+
+  const tamperedAsar = await makeArchive('tampered', {}, 'tampered worker')
+  assert.throws(() => inspectPackagedCodexhost(tamperedAsar, manifest), /sha256 不一致/)
+
+  const nativeAsar = await makeArchive('native', {
+    'node_modules/@anthropic-ai/claude-agent-sdk-win32-x64/cli.exe': 'bin',
+  })
+  assert.throws(() => inspectPackagedCodexhost(nativeAsar, manifest), /禁止携带平台原生 SDK 二进制/)
+
+  const rawSourceAsar = await makeArchive('rawsrc', {
+    'vendor/codexhost/runtime/worker.ts': 'export {}',
+  })
+  assert.throws(() => inspectPackagedCodexhost(rawSourceAsar, manifest), /不应包含未编译源码/)
+})
+
+async function createOrcaWorkbenchFixture(t, { omit = [], wbText = '"use strict"; exports.XM_WORKBENCH_CONTRACT_VERSION = 1;\n', beText = '"use strict"; console.log("ok");\n', includeIndex = false, shaMismatch = false, extraFiles = {} } = {}) {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'xingmang-hardening-orca-'))
+  t.after(() => fs.rm(root, { recursive: true, force: true }))
+  const source = path.join(root, 'app')
+  const manifest = {
+    schemaVersion: 1,
+    target: 'xingmang-orca-workbench',
+    decloudEnforced: true,
+    files: {
+      'xm-workbench.js': {
+        bytes: Buffer.byteLength(wbText),
+        sha256: createHash('sha256').update(shaMismatch ? 'tampered' : wbText, 'utf8').digest('hex'),
+      },
+      'xm-backend-entry.js': {
+        bytes: Buffer.byteLength(beText),
+        sha256: createHash('sha256').update(beText, 'utf8').digest('hex'),
+      },
+    },
+  }
+  const files = {
+    'package.json': '{}',
+    'dist-orca/main/xm-workbench.js': wbText,
+    'dist-orca/main/xm-backend-entry.js': beText,
+    'dist-orca/main/xm-workbench-manifest.json': JSON.stringify(manifest),
+    ...extraFiles,
+  }
+  if (includeIndex) files['dist-orca/main/index.js'] = 'desktop entry'
+  for (const [relative, text] of Object.entries(files)) {
+    if (omit.includes(relative)) continue
+    await fs.mkdir(path.dirname(path.join(source, relative)), { recursive: true })
+    await fs.writeFile(path.join(source, relative), text, 'utf8')
+  }
+  const archive = path.join(root, 'app.asar')
+  await createSettledPackage(source, archive)
+  return archive
+}
+
+test('accepts a package that carries declouded dist-orca/main bundles and rejects missing, tampered, index.js, or leaked bundles', async (t) => {
+  const valid = await createOrcaWorkbenchFixture(t)
+  const info = inspectPackagedOrcaWorkbench(valid)
+  assert.equal(info.fileCount, 2)
+  assert.ok(info.totalBytes > 0)
+
+  for (const relative of [
+    'dist-orca/main/xm-workbench-manifest.json',
+    'dist-orca/main/xm-workbench.js',
+    'dist-orca/main/xm-backend-entry.js',
+  ]) {
+    const missing = await createOrcaWorkbenchFixture(t, { omit: [relative] })
+    assert.throws(() => inspectPackagedOrcaWorkbench(missing), new RegExp(`打包产物缺少.*${relative.replaceAll('.', '\\.')}`))
+  }
+
+  const mismatched = await createOrcaWorkbenchFixture(t, { shaMismatch: true })
+  assert.throws(() => inspectPackagedOrcaWorkbench(mismatched), /dist-orca\/main\/xm-workbench\.js 与清单不一致/)
+
+  const withIndex = await createOrcaWorkbenchFixture(t, { includeIndex: true })
+  assert.throws(() => inspectPackagedOrcaWorkbench(withIndex), /dist-orca\/main\/index\.js/)
+
+  const leaked = await createOrcaWorkbenchFixture(t, { wbText: 'const u = "https://stably.ai";\n' })
+  assert.throws(() => inspectPackagedOrcaWorkbench(leaked), /禁止的上游桌面入口或未去云端点标记/)
+
+  const strayInMain = await createOrcaWorkbenchFixture(t, { extraFiles: { 'dist-orca/main/stray.js': 'extra\n' } })
+  assert.throws(() => inspectPackagedOrcaWorkbench(strayInMain), /清单之外的多余文件.*dist-orca\/main\/stray\.js/)
+
+  const strayTopLevel = await createOrcaWorkbenchFixture(t, { extraFiles: { 'dist-orca/top-level.js': 'extra\n' } })
+  assert.throws(() => inspectPackagedOrcaWorkbench(strayTopLevel), /清单之外的多余文件.*dist-orca\/top-level\.js/)
+
+  const strayPreloadDir = await createOrcaWorkbenchFixture(t, { extraFiles: { 'dist-orca/preload/bridge.js': 'extra\n' } })
+  assert.throws(() => inspectPackagedOrcaWorkbench(strayPreloadDir), /清单之外的多余目录.*dist-orca\/preload/)
+
+  const strayNestedDir = await createOrcaWorkbenchFixture(t, { extraFiles: { 'dist-orca/main/chunks/chunk.js': 'extra\n' } })
+  assert.throws(() => inspectPackagedOrcaWorkbench(strayNestedDir), /清单之外的多余目录.*dist-orca\/main\/chunks/)
 })

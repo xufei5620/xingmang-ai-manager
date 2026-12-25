@@ -3,10 +3,16 @@ const fs = require('node:fs')
 const path = require('node:path')
 const asarModule = require('@electron/asar')
 const { EXPECTED_FUSES, assertElectronFuseHardening } = require('./electron-fuse-hardening.cjs')
+const { ALLOWED_DIST_ORCA_DIRS, ALLOWED_DIST_ORCA_FILES, EXPECTED_BUNDLE_FILES, FORBIDDEN_UPSTREAM_SNIPPETS } = require('./ensure-orca-workbench.cjs')
 const { OUTPUT_DIRECTORY_NAME: IMAGE_UPSCALE_RUNTIME_DIRECTORY, RUNTIME_FILES: IMAGE_UPSCALE_RUNTIME_FILES } = require('./stage-image-upscale-runtime.cjs')
+const {
+  MANIFEST_FILENAME: CODEXHOST_MANIFEST_FILENAME,
+  OUTPUT_DIRECTORY_NAME: CODEXHOST_OUTPUT_DIRECTORY,
+  WORKER_OUTPUT_NAME: CODEXHOST_WORKER_NAME,
+} = require('./build-codexhost.cjs')
 const { assertPackagedThirdPartyNotices } = require('./third-party-notices.cjs')
 
-const { extractFile, statFile } = asarModule
+const { extractFile, listPackage, statFile } = asarModule
 
 // #1070 第 2、3 步把整份 system-service.js 拆成了门面、共用上下文、九个业务簇和三个共用的叶子模块。
 // 拆之前下面那两条「旧启动链不许回来」读的是整份 system-service.js，所以拆出来的每一份都要查（#1333）。
@@ -184,6 +190,108 @@ function inspectPackagedImageUpscale(asarPath, manifest = readImageUpscaleManife
   return { modelBytes: model.byteLength, runtimeFiles: count }
 }
 
+function collectPackagedDistOrcaTree(asarPath) {
+  let rootStat = null
+  try {
+    rootStat = statFile(asarPath, archiveEntry('dist-orca'))
+  } catch {
+    return null
+  }
+  if (!rootStat || !rootStat.files || typeof rootStat.files !== 'object') {
+    throw new Error('打包产物里的 dist-orca 必须是目录')
+  }
+  const unexpectedDirs = []
+  const foundFiles = []
+  const walk = (dirNode, relPrefix) => {
+    for (const [name, entry] of Object.entries(dirNode.files)) {
+      const rel = `${relPrefix}/${name}`
+      if (entry && typeof entry === 'object' && entry.files && typeof entry.files === 'object') {
+        if (!ALLOWED_DIST_ORCA_DIRS.has(rel)) {
+          unexpectedDirs.push(rel)
+        }
+        walk(entry, rel)
+      } else {
+        foundFiles.push(rel)
+      }
+    }
+  }
+  walk(rootStat, 'dist-orca')
+  return { unexpectedDirs, foundFiles }
+}
+
+function inspectPackagedOrcaWorkbench(asarPath) {
+  const distOrcaTree = collectPackagedDistOrcaTree(asarPath)
+  if (distOrcaTree) {
+    if (distOrcaTree.foundFiles.includes('dist-orca/main/index.js')) {
+      throw new Error('打包产物禁止包含上游 Orca 桌面入口 dist-orca/main/index.js')
+    }
+  } else {
+    let strayIndex = false
+    try {
+      extractFile(asarPath, archiveEntry('dist-orca/main/index.js'))
+      strayIndex = true
+    } catch {
+      strayIndex = false
+    }
+    if (strayIndex) {
+      throw new Error('打包产物禁止包含上游 Orca 桌面入口 dist-orca/main/index.js')
+    }
+  }
+  if (distOrcaTree) {
+    if (distOrcaTree.unexpectedDirs.length > 0) {
+      throw new Error(`打包产物的 dist-orca 包含清单之外的多余目录：${distOrcaTree.unexpectedDirs.sort().join(', ')}`)
+    }
+    const unexpectedFiles = distOrcaTree.foundFiles.filter((rel) => !ALLOWED_DIST_ORCA_FILES.has(rel)).sort()
+    if (unexpectedFiles.length > 0) {
+      throw new Error(`打包产物的 dist-orca 包含清单之外的多余文件：${unexpectedFiles.join(', ')}`)
+    }
+  }
+
+  const manifestRaw = packagedBytes(asarPath, 'dist-orca/main/xm-workbench-manifest.json', 'Orca 工作台清单').toString('utf8')
+  let manifest
+  try {
+    manifest = JSON.parse(manifestRaw)
+  } catch {
+    throw new Error('打包后的 Orca 工作台清单不是有效的 JSON')
+  }
+  if (
+    !manifest ||
+    typeof manifest !== 'object' ||
+    Array.isArray(manifest) ||
+    manifest.schemaVersion !== 1 ||
+    manifest.target !== 'xingmang-orca-workbench' ||
+    manifest.decloudEnforced !== true
+  ) {
+    throw new Error('打包后的 Orca 工作台清单元数据或去云标记无效，请重新编译')
+  }
+  if (!manifest.files || typeof manifest.files !== 'object' || Array.isArray(manifest.files)) {
+    throw new Error('打包后的 Orca 工作台清单缺少 files 记录')
+  }
+  const declaredKeys = Object.keys(manifest.files).sort()
+  const expectedKeys = [...EXPECTED_BUNDLE_FILES].sort()
+  if (JSON.stringify(declaredKeys) !== JSON.stringify(expectedKeys)) {
+    throw new Error(`打包后的 Orca 工作台文件名单不匹配：期望 ${expectedKeys.join(', ')}，实际 ${declaredKeys.join(', ')}`)
+  }
+
+  let totalBytes = 0
+  for (const fileName of EXPECTED_BUNDLE_FILES) {
+    const bytes = packagedBytes(asarPath, `dist-orca/main/${fileName}`, 'Orca 工作台子包')
+    const declared = manifest.files[fileName]
+    const actualSha = createHash('sha256').update(bytes).digest('hex')
+    if (!declared || typeof declared !== 'object' || declared.bytes !== bytes.byteLength || declared.sha256 !== actualSha) {
+      throw new Error(`打包产物里的 dist-orca/main/${fileName} 与清单不一致，请重新编译`)
+    }
+    const text = bytes.toString('utf8')
+    for (const snippet of FORBIDDEN_UPSTREAM_SNIPPETS) {
+      if (text.includes(snippet)) {
+        throw new Error(`打包产物里的 dist-orca/main/${fileName} 包含禁止的上游桌面入口或未去云端点标记: ${snippet}`)
+      }
+    }
+    totalBytes += bytes.byteLength
+  }
+  return { fileCount: EXPECTED_BUNDLE_FILES.length, totalBytes }
+}
+
 /**
  * Electron falls back to its bundled welcome page whenever it cannot load the
  * application archive, and that page can create windows and spawn a browser
@@ -192,6 +300,30 @@ function inspectPackagedImageUpscale(asarPath, manifest = readImageUpscaleManife
  * around that nothing in this repository ever wants loaded -- including in a
  * helper process, where a stray window is the first thing a user sees.
  */
+function readCodexhostManifest(manifestPath = path.resolve(__dirname, '..', CODEXHOST_OUTPUT_DIRECTORY, CODEXHOST_MANIFEST_FILENAME)) {
+  return JSON.parse(fs.readFileSync(manifestPath, 'utf8'))
+}
+
+function inspectPackagedCodexhost(asarPath, manifest = readCodexhostManifest()) {
+  for (const rawEntry of listPackage(asarPath)) {
+    const normalized = rawEntry.replace(/^[\\/]+/, '').replaceAll('\\', '/')
+    if (normalized === 'vendor/codexhost' || normalized.startsWith('vendor/codexhost/')) {
+      throw new Error(`打包产物 app.asar 不应包含未编译源码 ${normalized}`)
+    }
+    if (/claude-agent-sdk-(?:win32|darwin|linux)/i.test(normalized)) {
+      throw new Error(`打包产物 app.asar 禁止携带平台原生 SDK 二进制: ${normalized}`)
+    }
+  }
+  const worker = packagedBytes(asarPath, `${CODEXHOST_OUTPUT_DIRECTORY}/${CODEXHOST_WORKER_NAME}`, 'CodexHost worker 运行文件')
+  if (typeof manifest.workerSha256 !== 'string' || createHash('sha256').update(worker).digest('hex') !== manifest.workerSha256) {
+    throw new Error(`打包产物里的 CodexHost worker 与 ${CODEXHOST_OUTPUT_DIRECTORY}/${CODEXHOST_MANIFEST_FILENAME} 记的 sha256 不一致`)
+  }
+  return {
+    workerBytes: worker.byteLength,
+    bundledPackages: Array.isArray(manifest.bundledPackages) ? manifest.bundledPackages.length : 0,
+  }
+}
+
 function assertNoDefaultAppFallback(resourcesDirectory) {
   const fallback = path.join(resourcesDirectory, 'default_app.asar')
   if (fs.existsSync(fallback)) {
@@ -260,6 +392,8 @@ async function main() {
   inspectPackagedLaunchBoundary(asar)
   const releaseNotes = inspectPackagedReleaseNotes(asar)
   const imageUpscale = inspectPackagedImageUpscale(asar)
+  const codexhost = inspectPackagedCodexhost(asar)
+  const orcaWorkbench = inspectPackagedOrcaWorkbench(asar)
   // Windows、Linux 的 Electron 与 Chromium 许可文件由 electron-builder 留在安装目录根上，
   // 第三方许可清单在 resources 里（D97）。
   const notices = assertPackagedThirdPartyNotices({
@@ -271,7 +405,7 @@ async function main() {
 
   const fuseCount = await assertElectronFuseHardening(executable, '打包主程序')
 
-  console.log(`Electron 加固校验通过：${path.basename(executable)}，${fuseCount} 项 fuse、app.asar、无默认应用回落与普通用户 CLI 启动边界均符合要求；随包更新说明 ${releaseNotes.version}（${releaseNotes.count} 条）；第三方许可清单 ${notices.listedCount} 项；本机放大模型与 ${imageUpscale.runtimeFiles} 个运行库文件`)
+  console.log(`Electron 加固校验通过：${path.basename(executable)}，${fuseCount} 项 fuse、app.asar、无默认应用回落与普通用户 CLI 启动边界均符合要求；随包更新说明 ${releaseNotes.version}（${releaseNotes.count} 条）；第三方许可清单 ${notices.listedCount} 项；本机放大模型与 ${imageUpscale.runtimeFiles} 个运行库文件；Orca 工作台子包 ${orcaWorkbench.fileCount} 个文件（${orcaWorkbench.totalBytes} 字节）；CodexHost worker (${(codexhost.workerBytes / 1024).toFixed(1)} KiB)`)
 }
 
 if (require.main === module) {
@@ -281,4 +415,4 @@ if (require.main === module) {
   })
 }
 
-module.exports = { EXPECTED_FUSES, SYSTEM_SERVICE_FILES, assertNoDefaultAppFallback, assertWindowsUpdateHandoffScript, inspectPackagedImageUpscale, inspectPackagedLaunchBoundary, inspectPackagedReleaseNotes, main, readImageUpscaleManifest, resolvePackagedExecutable }
+module.exports = { EXPECTED_FUSES, SYSTEM_SERVICE_FILES, assertNoDefaultAppFallback, assertWindowsUpdateHandoffScript, inspectPackagedCodexhost, inspectPackagedImageUpscale, inspectPackagedLaunchBoundary, inspectPackagedOrcaWorkbench, inspectPackagedReleaseNotes, main, readCodexhostManifest, readImageUpscaleManifest, resolvePackagedExecutable }
