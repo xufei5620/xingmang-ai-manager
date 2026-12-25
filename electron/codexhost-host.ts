@@ -783,13 +783,14 @@ export function assertCodexhostPathSafe(
     if (options.allowAsarInner) {
       const asarMatch = ASAR_COMPONENT_RE.exec(targetPath)
       if (asarMatch) {
+        const pathFlavor = platform === 'win32' ? path.win32 : path.posix
         const archivePath = asarMatch[1]
         const innerRelative = asarMatch[3] ?? ''
         const innerSegments = innerRelative.split(/[\\/]+/u).filter(Boolean)
         if (innerSegments.some((segment) => segment === '.' || segment === '..')) {
           throw new CodexhostHostError('pathUnsafe', `${label}包含越界路径段`)
         }
-        const parentDir = path.dirname(archivePath)
+        const parentDir = pathFlavor.dirname(archivePath)
         assertNoReparseComponents(parentDir, label)
         const realFs = loadUnpatchedFs()
         let archiveStat: fs.Stats
@@ -815,7 +816,7 @@ export function assertCodexhostPathSafe(
           : realFs.realpathSync
         const realArchive = realpathNative(archivePath)
         const realParent = realpathNative(parentDir)
-        const expectedArchive = path.join(realParent, path.basename(archivePath))
+        const expectedArchive = pathFlavor.join(realParent, pathFlavor.basename(archivePath))
         if (!sameNormalizedPath(realArchive, expectedArchive, platform)) {
           throw new CodexhostHostError('pathUnsafe', `${label}不能经过符号链接或目录联接`)
         }
@@ -870,7 +871,7 @@ function resolveAndValidateExecutablePath(
     }
     pathCheck(executablePath, label)
   } else {
-    const parentDir = path.dirname(executablePath)
+    const parentDir = (platform === 'win32' ? path.win32 : path.posix).dirname(executablePath)
     if (parentDir && parentDir !== executablePath) {
       pathCheck(parentDir, label)
     }
@@ -968,7 +969,7 @@ export async function resolveCodexhostEngineExecutable(
         }
       }
       if (resolved.argv.length === 1) {
-        const base = path.basename(resolved.executable)
+        const base = (platform === 'win32' ? path.win32 : path.posix).basename(resolved.executable)
         if (!NODE_EXECUTABLE_BASENAME_RE.test(base)) {
           throw new CodexhostHostError('executableInvalid', 'Claude Code 包装启动仅允许通过 Node.js 运行受信任脚本')
         }

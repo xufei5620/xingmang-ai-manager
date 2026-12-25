@@ -1024,6 +1024,7 @@ describe('codexhost-host', () => {
 
     for (const op of ['open', 'resume'] as const) {
       for (const gate of ['ordinaryUser', 'harnessDirs', 'resolveExe', 'ensureWorker'] as const) {
+        const isWindowsOrdinaryGate = gate === 'ordinaryUser' || gate === 'ensureWorker'
         const { appRoot, stateDir, workDir } = createFixtureDirs()
         const ordinaryGate = createDeferred<{ mode: 'same-user'; elapsedMs: number; highIntegrity: boolean }>()
         const dirsGate = createDeferred<{ dshHome: string; sessionsDirectory: string; sessionArgs: string[] }>()
@@ -1037,6 +1038,12 @@ describe('codexhost-host', () => {
         const host = createCodexhostHost({
           appRoot,
           stateDir,
+          ...(isWindowsOrdinaryGate
+            ? {
+                platform: 'win32' as const,
+                assertPathSafe: () => undefined,
+              }
+            : {}),
           resolveWindowsExecution: async () => {
             ordinaryCalls += 1
             if (gate === 'ordinaryUser' && ordinaryCalls === 1) {
@@ -1063,7 +1070,11 @@ describe('codexhost-host', () => {
               exeEntered = true
               return await exeGate.promise
             }
-            return { executable: process.execPath, argv: [], release: releaseSpy }
+            return {
+              executable: isWindowsOrdinaryGate ? 'C:\\codexhost-nonexistent-gate\\claude.exe' : process.execPath,
+              argv: [],
+              release: releaseSpy,
+            }
           },
           resolveHarnessLaunch: async () => ({
             nodeExecutable: process.execPath,
@@ -1076,11 +1087,12 @@ describe('codexhost-host', () => {
         })
 
         const isDeepseekGate = gate === 'harnessDirs'
+        const targetCwd = isWindowsOrdinaryGate ? 'C:\\codexhost-nonexistent-gate\\work' : workDir
         const promise = op === 'open'
           ? host.open({
               sessionId: `g4-${op}-${gate}`,
               engine: isDeepseekGate ? 'deepseek' : 'claude',
-              cwd: workDir,
+              cwd: targetCwd,
               sessionScope: 'home',
               harnessAccount: {
                 userDataPath: stateDir,
@@ -1092,7 +1104,7 @@ describe('codexhost-host', () => {
           : host.resume({
               sessionId: `g4-${op}-${gate}`,
               engine: isDeepseekGate ? 'deepseek' : 'claude',
-              cwd: workDir,
+              cwd: targetCwd,
               sessionScope: 'home',
               harnessAccount: {
                 userDataPath: stateDir,
@@ -1246,68 +1258,99 @@ describe('codexhost-host', () => {
   })
 
   it('resolves validated Windows CLAUDE_CODE_GIT_BASH_PATH without widening worker PATH (2657-10)', () => {
-    const dir = makeTempDir('codexhost-git-bash-')
-    const customGitCmd = path.join(dir, 'CustomDriveGit', 'cmd')
-    const customGitBin = path.join(dir, 'CustomDriveGit', 'bin')
-    const customBash = path.join(customGitBin, 'bash.exe')
-    const wslTrapDir = path.join(dir, 'FakeSystem32')
-    const wslTrapBash = path.join(wslTrapDir, 'bash.exe')
-    fs.mkdirSync(customGitCmd, { recursive: true })
-    fs.mkdirSync(customGitBin, { recursive: true })
-    fs.mkdirSync(wslTrapDir, { recursive: true })
-    fs.writeFileSync(path.join(customGitCmd, 'git.exe'), 'git-stub', 'utf8')
-    fs.writeFileSync(customBash, 'bash-stub', 'utf8')
-    fs.writeFileSync(wslTrapBash, 'wsl-trap', 'utf8')
-
     // Non-win32 returns undefined
-    expect(resolveWindowsGitBashPath({ PATH: customGitCmd }, 'linux')).toBeUndefined()
+    expect(resolveWindowsGitBashPath({ PATH: 'C:\\Git\\cmd' }, 'linux')).toBeUndefined()
 
-    // Discovers non-default Git\bin\bash.exe via git.exe in PATH while keeping worker PATH minimal
-    const env = buildCodexhostWorkerEnvironment({
-      stateDir: path.join(dir, 'state'),
+    // Strict path.win32.isAbsolute check rejects POSIX paths even when target platform is win32
+    expect(resolveWindowsGitBashPath({
+      CLAUDE_CODE_GIT_BASH_PATH: '/usr/bin/bash.exe',
+      PATH: '/usr/bin',
+    }, 'win32')).toBeUndefined()
+
+    // Worker environment always keeps minimal Windows PATH regardless of host platform
+    const minimalWinEnv = buildCodexhostWorkerEnvironment({
+      stateDir: 'C:\\codexhost-mock-state',
       platform: 'win32',
       baseEnv: {
         SystemRoot: 'C:\\Windows',
-        PATH: `${wslTrapDir};${customGitCmd}`,
+        PATH: 'C:\\NonExistentGit\\cmd',
       },
     })
-    expect(env.PATH).toBe('C:\\Windows\\System32;C:\\Windows')
-    expect(env.CLAUDE_CODE_GIT_BASH_PATH?.toLowerCase()).toBe(fs.realpathSync.native(customBash).toLowerCase())
+    expect(minimalWinEnv.PATH).toBe('C:\\Windows\\System32;C:\\Windows')
+    expect(minimalWinEnv.CLAUDE_CODE_GIT_BASH_PATH).toBeUndefined()
 
-    // Explicit valid CLAUDE_CODE_GIT_BASH_PATH wins; invalid hardlink/non-bash falls back safely
-    const explicitBash = path.join(dir, 'ExplicitGit', 'usr', 'bin', 'bash.exe')
-    fs.mkdirSync(path.dirname(explicitBash), { recursive: true })
-    fs.writeFileSync(explicitBash, 'explicit-bash', 'utf8')
+    // Invalid Windows candidate shapes (non-bash.exe, .cmd wrapper, missing path) return undefined on all platforms
     expect(resolveWindowsGitBashPath({
-      CLAUDE_CODE_GIT_BASH_PATH: explicitBash,
-      PATH: customGitCmd,
-    }, 'win32')?.toLowerCase()).toBe(fs.realpathSync.native(explicitBash).toLowerCase())
-
-    const nonBashExe = path.join(dir, 'Invalid', 'not-bash.exe')
-    fs.mkdirSync(path.dirname(nonBashExe), { recursive: true })
-    fs.writeFileSync(nonBashExe, 'not-bash', 'utf8')
+      CLAUDE_CODE_GIT_BASH_PATH: 'C:\\Invalid\\not-bash.exe',
+    }, 'win32')).toBeUndefined()
     expect(resolveWindowsGitBashPath({
-      CLAUDE_CODE_GIT_BASH_PATH: nonBashExe,
+      CLAUDE_CODE_GIT_BASH_PATH: 'C:\\InvalidCmd\\bash.exe.cmd',
+    }, 'win32')).toBeUndefined()
+    expect(resolveWindowsGitBashPath({
+      CLAUDE_CODE_GIT_BASH_PATH: 'C:\\Missing\\bash.exe',
     }, 'win32')).toBeUndefined()
 
-    const cmdBash = path.join(dir, 'InvalidCmd', 'bash.exe.cmd')
-    fs.mkdirSync(path.dirname(cmdBash), { recursive: true })
-    fs.writeFileSync(cmdBash, '@echo off\n', 'utf8')
-    expect(resolveWindowsGitBashPath({
-      CLAUDE_CODE_GIT_BASH_PATH: cmdBash,
-    }, 'win32')).toBeUndefined()
+    if (process.platform === 'win32') {
+      const dir = makeTempDir('codexhost-git-bash-')
+      const customGitCmd = path.join(dir, 'CustomDriveGit', 'cmd')
+      const customGitBin = path.join(dir, 'CustomDriveGit', 'bin')
+      const customBash = path.join(customGitBin, 'bash.exe')
+      const wslTrapDir = path.join(dir, 'FakeSystem32')
+      const wslTrapBash = path.join(wslTrapDir, 'bash.exe')
+      fs.mkdirSync(customGitCmd, { recursive: true })
+      fs.mkdirSync(customGitBin, { recursive: true })
+      fs.mkdirSync(wslTrapDir, { recursive: true })
+      fs.writeFileSync(path.join(customGitCmd, 'git.exe'), 'git-stub', 'utf8')
+      fs.writeFileSync(customBash, 'bash-stub', 'utf8')
+      fs.writeFileSync(wslTrapBash, 'wsl-trap', 'utf8')
 
-    expect(resolveWindowsGitBashPath({
-      CLAUDE_CODE_GIT_BASH_PATH: path.join(dir, 'Missing', 'bash.exe'),
-    }, 'win32')).toBeUndefined()
+      // Discovers non-default Git\bin\bash.exe via git.exe in PATH while keeping worker PATH minimal
+      const env = buildCodexhostWorkerEnvironment({
+        stateDir: path.join(dir, 'state'),
+        platform: 'win32',
+        baseEnv: {
+          SystemRoot: 'C:\\Windows',
+          PATH: `${wslTrapDir};${customGitCmd}`,
+        },
+      })
+      expect(env.PATH).toBe('C:\\Windows\\System32;C:\\Windows')
+      expect(env.CLAUDE_CODE_GIT_BASH_PATH?.toLowerCase()).toBe(fs.realpathSync.native(customBash).toLowerCase())
 
-    // LocalAppData\Programs\Git fallback works too
-    const localAppData = path.join(dir, 'LocalApp')
-    const userBash = path.join(localAppData, 'Programs', 'Git', 'usr', 'bin', 'bash.exe')
-    fs.mkdirSync(path.dirname(userBash), { recursive: true })
-    fs.writeFileSync(userBash, 'user-bash', 'utf8')
-    expect(resolveWindowsGitBashPath({
-      LocalAppData: localAppData,
-    }, 'win32')?.toLowerCase()).toBe(fs.realpathSync.native(userBash).toLowerCase())
+      // Explicit valid CLAUDE_CODE_GIT_BASH_PATH wins; invalid real-disk candidates still fail
+      const explicitBash = path.join(dir, 'ExplicitGit', 'usr', 'bin', 'bash.exe')
+      fs.mkdirSync(path.dirname(explicitBash), { recursive: true })
+      fs.writeFileSync(explicitBash, 'explicit-bash', 'utf8')
+      expect(resolveWindowsGitBashPath({
+        CLAUDE_CODE_GIT_BASH_PATH: explicitBash,
+        PATH: customGitCmd,
+      }, 'win32')?.toLowerCase()).toBe(fs.realpathSync.native(explicitBash).toLowerCase())
+
+      const nonBashExe = path.join(dir, 'Invalid', 'not-bash.exe')
+      fs.mkdirSync(path.dirname(nonBashExe), { recursive: true })
+      fs.writeFileSync(nonBashExe, 'not-bash', 'utf8')
+      expect(resolveWindowsGitBashPath({
+        CLAUDE_CODE_GIT_BASH_PATH: nonBashExe,
+      }, 'win32')).toBeUndefined()
+
+      const cmdBash = path.join(dir, 'InvalidCmd', 'bash.exe.cmd')
+      fs.mkdirSync(path.dirname(cmdBash), { recursive: true })
+      fs.writeFileSync(cmdBash, '@echo off\n', 'utf8')
+      expect(resolveWindowsGitBashPath({
+        CLAUDE_CODE_GIT_BASH_PATH: cmdBash,
+      }, 'win32')).toBeUndefined()
+
+      expect(resolveWindowsGitBashPath({
+        CLAUDE_CODE_GIT_BASH_PATH: path.join(dir, 'Missing', 'bash.exe'),
+      }, 'win32')).toBeUndefined()
+
+      // LocalAppData\Programs\Git fallback works too
+      const localAppData = path.join(dir, 'LocalApp')
+      const userBash = path.join(localAppData, 'Programs', 'Git', 'usr', 'bin', 'bash.exe')
+      fs.mkdirSync(path.dirname(userBash), { recursive: true })
+      fs.writeFileSync(userBash, 'user-bash', 'utf8')
+      expect(resolveWindowsGitBashPath({
+        LocalAppData: localAppData,
+      }, 'win32')?.toLowerCase()).toBe(fs.realpathSync.native(userBash).toLowerCase())
+    }
   })
 })
