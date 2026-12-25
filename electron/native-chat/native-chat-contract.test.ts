@@ -318,7 +318,7 @@ describe('electron/native-chat shared contract, guard, and fake adapter', () => 
     expect(blockedOpen.ok).toBe(false)
     if (!blockedOpen.ok) {
       expect(blockedOpen.error.code).toBe('PERMISSION_MODE_REQUIRED')
-      expect(blockedOpen.error.chatErrorCode).toBe('PERMISSION_MODE_UNSUPPORTED')
+      expect(blockedOpen.error.chatErrorCode).toBe('PERMISSION_MODE_REQUIRED')
       expect(isChatErrorCode(blockedOpen.error.chatErrorCode)).toBe(true)
     }
 
@@ -340,7 +340,7 @@ describe('electron/native-chat shared contract, guard, and fake adapter', () => 
     expect(blockedSend.ok).toBe(false)
     if (!blockedSend.ok) {
       expect(blockedSend.error.code).toBe('PERMISSION_MODE_REQUIRED')
-      expect(blockedSend.error.chatErrorCode).toBe('PERMISSION_MODE_UNSUPPORTED')
+      expect(blockedSend.error.chatErrorCode).toBe('PERMISSION_MODE_REQUIRED')
     }
     expect(adapterWithoutAsk.getCalls().sendMessage).toHaveLength(0)
   })
@@ -823,7 +823,7 @@ describe('electron/native-chat shared contract, guard, and fake adapter', () => 
 
   it('standardizes upstream error codes, app-server kinds, HTTP statuses, and Node errnos onto ChatErrorCode', () => {
     expect(mapToChatErrorCode('MODEL_UNAVAILABLE')).toBe('MODEL_UNAVAILABLE')
-    expect(mapToChatErrorCode('PERMISSION_MODE_REQUIRED')).toBe('PERMISSION_MODE_UNSUPPORTED')
+    expect(mapToChatErrorCode('PERMISSION_MODE_REQUIRED')).toBe('PERMISSION_MODE_REQUIRED')
     expect(mapToChatErrorCode('privilegeRejected')).toBe('BACKEND_GUARD_BLOCKED')
     expect(mapToChatErrorCode('bundleMissing')).toBe('TOOL_NOT_INSTALLED')
     expect(mapToChatErrorCode('pathUnsafe')).toBe('INVALID_INPUT')
@@ -853,9 +853,9 @@ describe('electron/native-chat shared contract, guard, and fake adapter', () => 
       customerMessage: '请先选择权限档位',
     })
     expect(permissionRequiredNormalized.code).toBe('PERMISSION_MODE_REQUIRED')
-    expect(permissionRequiredNormalized.chatErrorCode).toBe('PERMISSION_MODE_UNSUPPORTED')
+    expect(permissionRequiredNormalized.chatErrorCode).toBe('PERMISSION_MODE_REQUIRED')
     expect(toChatUiError(permissionRequiredNormalized)).toEqual({
-      code: 'PERMISSION_MODE_UNSUPPORTED',
+      code: 'PERMISSION_MODE_REQUIRED',
       customerMessage: '请先选择权限档位',
       retryable: false,
       actionHint: 'configure-tool',
@@ -3260,5 +3260,66 @@ describe('Nova review follow-up: 6 major + 2 minor items (regression)', () => {
     expect(stopCalls).toHaveLength(2)
     expect(stopCalls[1]?.turnId).toBe('turn-1')
     expect(stopCalls.some((c) => c.turnId === 'turn-2' || c.requestId === 'req-2')).toBe(false)
+  })
+
+  it('covers every CoreChatErrorCode end-to-end with customerMessage and direct identity passthrough', () => {
+    const allCoreChatErrorCodes: Record<CoreChatErrorCode, true> = {
+      UNAUTHENTICATED: true,
+      ACCOUNT_SWITCHED: true,
+      INVALID_INPUT: true,
+      INSUFFICIENT_BALANCE: true,
+      BACKEND_GUARD_BLOCKED: true,
+      TOOL_NOT_INSTALLED: true,
+      TOOL_NOT_CONFIGURED: true,
+      PROVIDER_UNAVAILABLE: true,
+      MODEL_UNAVAILABLE: true,
+      EFFORT_UNSUPPORTED: true,
+      PERMISSION_MODE_UNSUPPORTED: true,
+      PERMISSION_MODE_REQUIRED: true,
+      INTERACTION_MODE_UNSUPPORTED: true,
+      FAST_MODE_UNSUPPORTED: true,
+      COMPACTION_UNSUPPORTED: true,
+      COMPACTION_INSTRUCTIONS_UNSUPPORTED: true,
+      COMPACTION_FAILED: true,
+      VOICE_MODEL_NOT_DOWNLOADED: true,
+      VOICE_MODEL_DOWNLOADING: true,
+      MICROPHONE_PERMISSION_DENIED: true,
+      VOICE_INPUT_UNAVAILABLE: true,
+      VOICE_ALREADY_LISTENING: true,
+      VOICE_NOT_LISTENING: true,
+      ATTACHMENT_IMAGES_UNSUPPORTED: true,
+      ATTACHMENT_LIMIT_EXCEEDED: true,
+      ATTACHMENT_NOT_FOUND: true,
+      SKILL_UNSUPPORTED: true,
+      CONVERSATION_NOT_FOUND: true,
+      TURN_ALREADY_RUNNING: true,
+      TURN_NOT_RUNNING: true,
+      TURN_MISMATCH: true,
+      INTERACTIVE_REQUEST_EXPIRED: true,
+      CONTEXT_FULL: true,
+      NETWORK_ERROR: true,
+      PROVIDER_RESPONSE_FAILED: true,
+      NATIVE_OPEN_UNSUPPORTED: true,
+      UNSUPPORTED: true,
+    }
+
+    const coreCodes = (Object.keys(allCoreChatErrorCodes) as CoreChatErrorCode[]).sort()
+    const messageKeys = Object.keys(NATIVE_CHAT_CUSTOMER_MESSAGES).sort()
+    expect(messageKeys).toEqual(coreCodes)
+
+    for (const code of coreCodes) {
+      expect(isChatErrorCode(code)).toBe(true)
+      expect(NATIVE_CHAT_CUSTOMER_MESSAGES[code].trim().length).toBeGreaterThan(0)
+      expect(mapToChatErrorCode(code)).toBe(code)
+
+      const normalized = mapErrorToNativeChatError({ code })
+      expect(normalized.code).toBe(code)
+      expect(normalized.chatErrorCode).toBe(code)
+      expect(normalized.customerMessage.trim().length).toBeGreaterThan(0)
+      if (code !== 'INSUFFICIENT_BALANCE') {
+        expect(normalized.customerMessage).toBe(NATIVE_CHAT_CUSTOMER_MESSAGES[code])
+      }
+      expect(toChatUiError(normalized).code).toBe(code)
+    }
   })
 })
