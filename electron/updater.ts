@@ -160,6 +160,11 @@ export interface UpdateSnapshot {
   /** 正在复查目录，确认有没有达到最低版本的包。保留已下载状态，不让界面把旧包当成安装目标。 */
   checkingMinimumVersion?: boolean
   /**
+   * 已经开始安装交接（正在请求退出/启动安装器、开机倒数安装、或 Mac 已经交给 Squirrel）。
+   * 只在锁定时设为 true，未锁定或离开 downloaded 阶段时省略该属性，保持快照最小语义。
+   */
+  installHandoffLocked?: boolean
+  /**
    * 开机自动装上次下好的版本前那几秒的预告。系统通知在专注助手、关了通知权限的电脑上
    * 会被静默吞掉，窗口里得同时摆一张卡，不然用户看到的就是窗口自己关掉、凭空弹授权窗。
    * 只在 phase 为 downloaded 时有值，阶段一变就清掉。可选＝旧快照，界面照旧不显示。
@@ -1207,6 +1212,14 @@ export function createUpdaterService(
   let latestCheck = 0
   // 正在拿手里下好的那一版跟更新目录对一对（见 refreshDownloaded）。
   let refreshingDownloaded = false
+  // 最低版本补查次数上限，避免目录长期滞后时无限循环。
+  const maxMinimumFollowUpChecks = 1
+  let minimumFollowUp: { required: string; count: number } | null = null
+  let inFlightCheck: { checkId: number; manual: boolean; promise: Promise<UpdateSnapshot> } | null = null
+  let inFlightRefresh: Promise<UpdateSnapshot> | null = null
+  let downloadInFlight: { version: string | null; ignoreDiskSpace: boolean; promise: Promise<UpdateSnapshot> } | null = null
+  let lastOfferedInfo: UpdateInfo | null = null
+  let minimumFollowUpPromise: Promise<void> | null = null
   // 安装包在直连那份上没下成、换回默认更新地址以后的那一次重查（见 downloadOnFallbackFeed）；version 是
   // 在下的那一版。没在重查时为 null。
   let feedRecheck: { version: string | null } | null = null
@@ -1260,23 +1273,59 @@ export function createUpdaterService(
   // 撤回名单与分批放量都在 electron-updater 判断「有没有可用更新」的那一步生效：
   // 被拦下的版本对它来说就是没有更新，后面的下载、安装根本不会开始。
   const defaultRolloutCheck = client.isUserWithinRollout
-  client.isUserWithinRollout = async (info: UpdateInfo) => {
+  const isOfferWithinRollout = async (info: UpdateInfo, manual: boolean): Promise<boolean> => {
     const guard = resolveReleaseGuardFor(releaseGuard, releasePlatforms)
     const decision = decideUpdateOffer({
       version: info.version,
       currentVersion: runtime.currentVersion,
       badVersions: guard.badVersions,
       rollout: guard.rollout,
-      // 被要求必须更新的电脑不受分批放量限制：放量挡住它，它就只能停在要淘汰的版本上。
-      // 看的是本机低不低于最低版本，不是那道门亮没亮：Linux 的门要等有了提议才亮。
-      // 换地址重查的是已经在下的那一版：它当初是手动检查找到的也不能被放量收回去，下到一半变成「没有新版本」。
-      manual: checkMode === 'manual' || Boolean(minimumRequired) || (feedRecheck !== null && feedRecheck.version === info.version),
+      manual,
     })
     if (!decision.offer) return false
     if (!defaultRolloutCheck) return true
     return defaultRolloutCheck(decision.stagingPercentage === undefined
       ? info
       : { ...info, stagingPercentage: decision.stagingPercentage })
+  }
+
+  client.isUserWithinRollout = async (info: UpdateInfo) => isOfferWithinRollout(
+    info,
+    // 被要求必须更新的电脑不受分批放量限制：放量挡住它，它就只能停在要淘汰的版本上。
+    // 看的是本机低不低于最低版本，不是那道门亮没亮：Linux 的门要等有了提议才亮。
+    // 换地址重查的是已经在下的那一版：它当初是手动检查找到的也不能被放量收回去，下到一半变成「没有新版本」。
+    checkMode === 'manual' || Boolean(minimumRequired) || (feedRecheck !== null && feedRecheck.version === info.version),
+  )
+
+  const macUpgradeBlocked = () => platform === 'darwin' && minimumRequired !== null
+    && resolveMacosUpdateBlock(runtime.currentVersion, minimumRequired, runtime.readMacSystemVersion) !== null
+
+  const effectiveMinimum = (): string | null => (macUpgradeBlocked() ? null : minimumRequired)
+
+  const isMinimumRaised = (next: string | null, previous: string | null): next is string =>
+    next !== null && (previous === null || isOlderVersion(previous, next))
+
+  const candidateBelowMinimum = (
+    state: Pick<UpdateSnapshot, 'availableVersion' | 'rollback'> = snapshot,
+    required: string | null = effectiveMinimum(),
+  ): boolean => {
+    if (!required || state.rollback || !state.availableVersion) return false
+    return isOlderVersion(state.availableVersion, required)
+  }
+
+  const resetMinimumFollowUp = () => {
+    minimumFollowUp = null
+  }
+
+  const takeMinimumFollowUp = (required: string | null): boolean => {
+    if (!required || disposed) return false
+    if (minimumFollowUp?.required !== required) {
+      minimumFollowUp = { required, count: 1 }
+      return true
+    }
+    if (minimumFollowUp.count >= maxMinimumFollowUpChecks) return false
+    minimumFollowUp.count += 1
+    return true
   }
 
   const emit = (patch: Partial<UpdateSnapshot>) => {
@@ -1302,15 +1351,14 @@ export function createUpdaterService(
     // 这里统一重算，不用每个改 availableVersion 的地方各补一句。
     // 最低版本可能比清单先到，断网时甚至一直拿不到清单。用这台 Mac 能否运行最低版本
     // 决定是否拦人，保留原要求，升级 macOS 后重新检查仍生效。
-    const macUpgradeBlocked = platform === 'darwin' && minimumRequired !== null
-      && resolveMacosUpdateBlock(runtime.currentVersion, minimumRequired, runtime.readMacSystemVersion) !== null
+    const macBlocked = macUpgradeBlocked()
     // 清单失败时，electron-updater 在换线路重试或 reportCheckFailure 之前就发了 error。
     // 装不了最低版本的 Mac 在自动检查中收到的这些中间错误也别弹气泡。
-    if (macUpgradeBlocked && checkMode === 'automatic' && patch.failedStep === 'check' && patch.error) {
+    if (macBlocked && checkMode === 'automatic' && patch.failedStep === 'check' && patch.error) {
       merged.error = { ...patch.error, automatic: true }
     }
     const requiredVersion = resolveGatedRequiredVersion({
-      minimumRequired: macUpgradeBlocked ? null : minimumRequired,
+      minimumRequired: macBlocked ? null : minimumRequired,
       installMethod,
       availableVersion: merged.availableVersion,
       rollback: merged.rollback === true,
@@ -1320,6 +1368,13 @@ export function createUpdaterService(
       snapshot.checkingMinimumVersion = true
     } else {
       delete snapshot.checkingMinimumVersion
+    }
+    const installLocked = phase === 'downloaded'
+      && Boolean(installRequest || merged.launchInstallNotice || macInstallHandoffRegistered)
+    if (installLocked) {
+      snapshot.installHandoffLocked = true
+    } else {
+      delete snapshot.installHandoffLocked
     }
     const value = cloneSnapshot(snapshot)
     for (const listener of listeners) listener(value)
@@ -1342,6 +1397,7 @@ export function createUpdaterService(
   // 已经找到或下载好的版本刚被撤回：收回这个提议，界面回到「没有可装的更新」。
   const withdrawOffer = () => {
     verifiedPackage = null
+    lastOfferedInfo = null
     emit({
       phase: 'idle',
       availableVersion: null,
@@ -1354,8 +1410,7 @@ export function createUpdaterService(
   }
 
   // 手里下好的那一版够不上状态文件定的最低版本：装上它也过不了「必须更新」那道门，还得再升一轮。
-  const downloadedBelowMinimum = () => minimumRequired !== null
-    && isOlderVersion(snapshot.availableVersion ?? '', minimumRequired)
+  const downloadedBelowMinimum = () => candidateBelowMinimum()
 
   const belowMinimumMessage = '更新包低于最低版本要求，请重新检查更新。'
 
@@ -1438,27 +1493,31 @@ export function createUpdaterService(
         : null
     const previouslyRequired = minimumRequired
     minimumRequired = required
+    if (required !== previouslyRequired) resetMinimumFollowUp()
     // 快照里的 requiredVersion 由 emit 按 minimumRequired 重算，这里只判断要不要发一次。
     if (Object.keys(patch).length || required !== previouslyRequired) emit(patch)
-    // 最低版本是软件开着时才定下的：上一次检查可能已经说过「没有新版本」，界面据此不拦。
-    // 刚变成「必须更新」时按定时检查的规则补查：查完自动更新还开着就接着下，免得再等三小时。
-    if (
-      required
-      && required !== previouslyRequired
-      && (snapshot.phase === 'idle' || snapshot.phase === 'not-available' || snapshot.phase === 'error')
-    ) void scheduledCheck().catch(() => undefined)
-    // 已经下好的那一版够不上刚定的最低版本：同样不等三小时，马上对一次更新目录，换下够得上的那一版。
-    if (
-      required
-      && required !== previouslyRequired
-      && snapshot.phase === 'downloaded'
-      && downloadedBelowMinimum()
-    ) void scheduledCheck().catch(() => undefined)
     if (
       !installRequest
       && isWithdrawn(snapshot.availableVersion)
       && (snapshot.phase === 'available' || snapshot.phase === 'downloaded' || snapshot.phase === 'cancelled')
     ) withdrawOffer()
+    // 最低版本是软件开着时才定下的：上一次检查可能已经说过「没有新版本」或拿着不够格的候选/已下包，
+    // 刚变成「必须更新」时按定时检查的规则补查：查完自动更新还开着就接着下，免得再等三小时。
+    // 失败不再静默吞掉，统一上报后台错误；手里如果还留着旧包则保留现状。
+    const shouldFollowUp = Boolean(required)
+      && required !== previouslyRequired
+      && (
+        snapshot.phase === 'idle'
+        || snapshot.phase === 'not-available'
+        || snapshot.phase === 'error'
+        || (
+          (snapshot.phase === 'downloaded' || snapshot.phase === 'available' || snapshot.phase === 'cancelled')
+          && candidateBelowMinimum(snapshot)
+        )
+      )
+    if (shouldFollowUp) {
+      void scheduledCheck().catch((error: unknown) => runtime.reportBackgroundError?.(error))
+    }
   }
 
   const syncServiceStatus = async () => {
@@ -1727,6 +1786,9 @@ export function createUpdaterService(
         } finally {
           macInstallHandoffRegistered = macInstallHandoffRegistered
             || macInstallHandoff.nativeUpdateDownloadedListenerCount() > listenerCount
+          if (!disposed && snapshot.phase === 'downloaded' && macInstallHandoffRegistered && snapshot.installHandoffLocked !== true) {
+            emit({})
+          }
         }
       })
     } catch (error) {
@@ -1745,6 +1807,7 @@ export function createUpdaterService(
   // 或下次一打开时再装（auto-update-install.ts），同样不打断正在用的人。
   const acceptDownloadedUpdate = (info: UpdateInfo) => {
     clearDownloadRetry()
+    lastOfferedInfo = null
     // 下载途中被撤回的版本：下好了也不留，免得用户一点「重启安装」装上它。
     if (isWithdrawn(info.version)) {
       withdrawOffer()
@@ -1755,6 +1818,10 @@ export function createUpdaterService(
     applyInfo('downloaded', info, previousFailure
       ? { error: typeof previousFailure === 'string' ? { code: 'UPDATE_PREVIOUS_AUTO_INSTALL_FAILED', message: previousFailure } : previousFailure, failedStep: 'install' }
       : {})
+    const required = effectiveMinimum()
+    if (candidateBelowMinimum(snapshot, required) && takeMinimumFollowUp(required)) {
+      scheduleMinimumFollowUp()
+    }
   }
 
   // 安装包校验不过时要重来的是下载，不是安装：本地这一份已经不可信了。
@@ -1852,6 +1919,7 @@ export function createUpdaterService(
     // 后台复查不得挤掉手里已经下好的兼容版本。
     if (probingDownloaded()) return true
     verifiedPackage = null
+    lastOfferedInfo = null
     clearDownloadRetry()
     emit({
       phase: 'error',
@@ -1875,6 +1943,7 @@ export function createUpdaterService(
     },
     'update-not-available': (info) => {
       if (probingDownloaded() || blockIncompatibleMacUpdate(info)) return
+      lastOfferedInfo = null
       applyInfo('not-available', info)
     },
     'update-available': (info) => {
@@ -1903,6 +1972,7 @@ export function createUpdaterService(
       // updateInfoAndProvider 里），换个新对象它看不见，只能就地改。
       if (intelMac) Object.assign(info, buildIntelMacUpdateInfo(info))
       offeredPackageBytes = resolveUpdatePackageBytes(info)
+      lastOfferedInfo = info
       // 换地址重查时阶段留在「正在下载」，接着就下：闪回「有新版本」的那一下，「必须更新」那道门和
       // 自动更新都会当成还没开始下，再起一次下载。
       applyInfo(feedRecheck ? 'downloading' : 'available', info, { diskShortfall: null })
@@ -1977,6 +2047,7 @@ export function createUpdaterService(
       if (probingDownloaded()) return
       clearInstallWatchdog()
       endInstallRequest()
+      lastOfferedInfo = null
       // electron-updater 的 error 事件不说自己来自哪一步，只能按当前阶段倒推。
       // 这里永远不标 'install'：这条分支会把阶段推到 error，安装包不再可用，界面
       // 给出的「重新安装」会当场被主进程以「更新尚未下载并校验完成」顶回来。真正
@@ -2134,6 +2205,7 @@ export function createUpdaterService(
   const reportCheckFailure = (error: unknown, failedCheck: number, manual: boolean) => {
     const stalledCheck = error instanceof UpdateCheckAborted
     if (stalledCheck && (failedCheck !== latestCheck || snapshot.error?.code === 'STARTUP_UPDATE_TIMEOUT')) return
+    lastOfferedInfo = null
     const failure = stalledCheck
       ? { code: 'UPDATE_CHECK_STALLED', message: updateNetworkFailureMessages.timeout }
       : safeError(error, platform)
@@ -2149,7 +2221,10 @@ export function createUpdaterService(
   const check = async (options: UpdateCheckOptions = {}): Promise<UpdateSnapshot> => {
     requireEnabled()
     // 手动检查也能找替代包，沿用定时复查对安装交接和 Mac 已接手包的保护。
-    if (snapshot.phase === 'downloaded' && isUpdateBelowRequiredVersion(snapshot)) return refreshDownloaded()
+    // Linux system-installer 在旧候选下 requiredVersion 为 null，也须沿用 downloadedBelowMinimum 进入复查，避免丢掉检查入口。
+    if (snapshot.phase === 'downloaded' && (isUpdateBelowRequiredVersion(snapshot) || downloadedBelowMinimum())) {
+      return refreshDownloaded()
+    }
     if (
       snapshot.phase === 'checking'
       || snapshot.phase === 'downloading'
@@ -2158,40 +2233,61 @@ export function createUpdaterService(
       || (snapshot.phase === 'downloaded' && !snapshot.error)
     ) return cloneSnapshot(snapshot)
     const thisCheck = ++latestCheck
-    emit({ phase: 'checking', error: null, progress: null })
-    // 先定这次走哪个更新地址，下面读的状态文件也在同一个目录里。换不了就照旧用上次那个地址，
-    // 不能让选线路这一步变成查不了更新的原因。
-    try { await runtime.feedRoute?.prepare() } catch { /* keep the current feed */ }
-    await syncServiceStatus()
-    if (disposed) return cloneSnapshot(snapshot)
-    // 降级开关在真去查的那一刻按撤回名单重设（checkWatched）。
-    checkMode = options.manual === true ? 'manual' : 'automatic'
-    let result: unknown
-    try {
-      result = await checkWithFallback(() => emit({ phase: 'checking', error: null, progress: null }))
-    } catch (error) {
-      reportCheckFailure(error, thisCheck, options.manual === true)
-    } finally {
-      if (thisCheck === latestCheck) checkMode = null
-    }
-    // electron-updater resolves null without emitting a single event when it
-    // considers this install unable to update itself (on Linux: an AppImage
-    // started without $APPIMAGE, a snap, an unpacked or tar.gz build). Every
-    // later check() returns early while the phase is 'checking', so without this
-    // the updater would sit in '正在检查' for the rest of the session. A packaged
-    // Windows or macOS build is always active, so this never fires there.
-    if (result === null && currentPhase() === 'checking' && !disposed) {
-      emit({
-        phase: 'error',
-        error: {
-          code: 'UPDATE_INACTIVE',
-          message: '本机的星芒无法自动更新。请前往下载页下载新版本安装包，安装后打开即可；如需协助，请联系客服。',
-        },
-        failedStep: 'check',
-        progress: null,
-      })
-    }
-    return cloneSnapshot(snapshot)
+    const runCheck = (async (): Promise<UpdateSnapshot> => {
+      try {
+        emit({ phase: 'checking', error: null, progress: null })
+        // 先定这次走哪个更新地址，下面读的状态文件也在同一个目录里。换不了就照旧用上次那个地址，
+        // 不能让选线路这一步变成查不了更新的原因。
+        try { await runtime.feedRoute?.prepare() } catch { /* keep the current feed */ }
+        await syncServiceStatus()
+        if (disposed) return cloneSnapshot(snapshot)
+        const checkedWithMinimum = effectiveMinimum()
+        // 降级开关在真去查的那一刻按撤回名单重设（checkWatched）。
+        checkMode = options.manual === true ? 'manual' : 'automatic'
+        let result: unknown
+        try {
+          result = await checkWithFallback(() => emit({ phase: 'checking', error: null, progress: null }))
+        } catch (error) {
+          reportCheckFailure(error, thisCheck, options.manual === true)
+        } finally {
+          if (thisCheck === latestCheck) checkMode = null
+        }
+        // electron-updater resolves null without emitting a single event when it
+        // considers this install unable to update itself (on Linux: an AppImage
+        // started without $APPIMAGE, a snap, an unpacked or tar.gz build). Every
+        // later check() returns early while the phase is 'checking', so without this
+        // the updater would sit in '正在检查' for the rest of the session. A packaged
+        // Windows or macOS build is always active, so this never fires there.
+        if (result === null && currentPhase() === 'checking' && !disposed) {
+          lastOfferedInfo = null
+          emit({
+            phase: 'error',
+            error: {
+              code: 'UPDATE_INACTIVE',
+              message: '本机的星芒无法自动更新。请前往下载页下载新版本安装包，安装后打开即可；如需协助，请联系客服。',
+            },
+            failedStep: 'check',
+            progress: null,
+          })
+        }
+        if (disposed) return cloneSnapshot(snapshot)
+        const currentMinimum = effectiveMinimum()
+        const staleBelowNewMinimum = isMinimumRaised(currentMinimum, checkedWithMinimum) && (
+          currentPhase() === 'idle'
+          || currentPhase() === 'not-available'
+          || ((currentPhase() === 'available' || currentPhase() === 'cancelled') && candidateBelowMinimum(snapshot, currentMinimum))
+        )
+        if (staleBelowNewMinimum && takeMinimumFollowUp(currentMinimum)) {
+          if (inFlightCheck?.checkId === thisCheck) inFlightCheck = null
+          return scheduledCheckInternal(false)
+        }
+        return cloneSnapshot(snapshot)
+      } finally {
+        if (inFlightCheck?.checkId === thisCheck) inFlightCheck = null
+      }
+    })()
+    inFlightCheck = { checkId: thisCheck, manual: options.manual === true, promise: runCheck }
+    return runCheck
   }
 
   // 量不出来就是 null，当够：量盘只为省掉注定失败的下载，不能自己变成更新下不来的原因。
@@ -2409,81 +2505,112 @@ export function createUpdaterService(
 
   const download = async (options: UpdateDownloadOptions = {}): Promise<UpdateSnapshot> => {
     requireEnabled()
+    const matchingDownload = downloadInFlight
+    if (
+      matchingDownload
+      && matchingDownload.version === snapshot.availableVersion
+      && (options.ignoreDiskSpace !== true || matchingDownload.ignoreDiskSpace)
+    ) {
+      return matchingDownload.promise
+    }
     if (snapshot.phase === 'downloading') return cloneSnapshot(snapshot)
     if (snapshot.phase !== 'available') throw new Error('当前没有可下载的新版本')
-    if (options.ignoreDiskSpace !== true) {
-      const shortfall = await measureShortfall()
-      if (disposed) return cloneSnapshot(snapshot)
-      // 量盘是异步的，这段时间里阶段可能已经变了（另一处已经开始下、版本被撤回）。
-      if (snapshot.phase !== 'available') return cloneSnapshot(snapshot)
-      if (shortfall) {
-        emit({ diskShortfall: shortfall, progress: null, error: null })
-        try {
-          runtime.diskShortfallSkipped?.(shortfall, snapshot.availableVersion)
-        } catch {
-          // 记日志失败不影响给用户的那句话。
-        }
-        return cloneSnapshot(snapshot)
-      }
-    }
-    progressSamples = []
-    verifiedPackage = null
-    downloadedPackageBytes = null
-    const startedAt = Date.now()
-    const receivedAtStart = readReceivedBytes()
-    emit({ phase: 'downloading', progress: null, error: null })
-    try {
-      await downloadWatched(false)
-      noteDownloadMeasured(startedAt, receivedAtStart, false)
-    } catch (error) {
-      const stall = error instanceof UpdateDownloadStalled ? error : null
-      // 换直连再下只有一次（走直连那份更新地址的，下面还会换地址再下一次），再不行就照实报下载失败，
-      // 重下的按钮界面上都有。停住的那次多半是这条路不通了（代理软件不转发、换了网络旧连接没断干净），
-      // 和代理连不上一样换直连，而且重下整个安装包：只有一个请求，取消令牌就停得下来，不靠宿主掐请求。
-      // 这一次按 updateDownloadRetryStallMs 多等一会儿才算停住。
-      // electron-updater 那次一直没收尾时不重下：再下只会接回同一次，白等一轮。
-      const retry = stall
-        ? !stall.unsettled
-        : retryWithoutProxy !== undefined && isProxyConnectionFailure(error)
-      if (stall) noteDownloadStall(stall, retry)
-      let failure: unknown = error
-      if (retry) {
-        try {
-          await retryOffProxy(async () => {
-            progressSamples = []
-            emit({ phase: 'downloading', error: null, progress: null })
-            await downloadWatched(stall !== null, updateDownloadRetryStallMs)
-          })
-          noteDownloadMeasured(startedAt, receivedAtStart, true)
+    const targetVersion = snapshot.availableVersion
+    const ignoreDiskSpace = options.ignoreDiskSpace === true
+    let inFlightEntry: { version: string | null; ignoreDiskSpace: boolean; promise: Promise<UpdateSnapshot> } | null = null
+    const runAttempt = async (): Promise<UpdateSnapshot> => {
+      if (!ignoreDiskSpace) {
+        const shortfall = await measureShortfall()
+        if (disposed) return cloneSnapshot(snapshot)
+        // 量盘是异步的，这段时间里阶段可能已经变了（另一处已经开始下、版本被撤回）。
+        if (snapshot.phase !== 'available' || snapshot.availableVersion !== targetVersion) return cloneSnapshot(snapshot)
+        if (shortfall) {
+          emit({ diskShortfall: shortfall, progress: null, error: null })
+          try {
+            runtime.diskShortfallSkipped?.(shortfall, snapshot.availableVersion)
+          } catch {
+            // 记日志失败不影响给用户的那句话。
+          }
           return cloneSnapshot(snapshot)
-        } catch (retryError) {
-          failure = retryError
         }
       }
-      // 「自动」线路走的是直连那份更新地址、安装包在那里下不动（D84）：上面那次重下管的是代理那条路，这一次
-      // 换的是更新地址，宿主换回包里那份就在那里再查一次、再下一次。代理已经确定连不上的，这一次照样绕开它，
-      // 不然换了地址还是撞同一个代理。手动选了线路2、换了也白换的失败，宿主不换，照旧报下载失败。
-      const switchingFeed = feedFallBackForDownload(failure)
-      if (retry && failure instanceof UpdateDownloadStalled) noteDownloadStall(failure, switchingFeed, switchingFeed)
-      if (switchingFeed) {
-        const fullPackage = failure instanceof UpdateDownloadStalled
-        const proxyFailed = retry && !stall
-        let downloaded = false
-        const run = async () => { downloaded = await downloadOnFallbackFeed(fullPackage) }
-        try {
-          if (proxyFailed) await retryOffProxy(run)
-          else await run()
-          if (downloaded) noteDownloadMeasured(startedAt, receivedAtStart, true)
-          return cloneSnapshot(snapshot)
-        } catch (fallbackError) {
-          if (fallbackError instanceof UpdateDownloadStalled) noteDownloadStall(fallbackError, false)
-          failure = fallbackError
+      progressSamples = []
+      verifiedPackage = null
+      downloadedPackageBytes = null
+      const startedAt = Date.now()
+      const receivedAtStart = readReceivedBytes()
+      emit({ phase: 'downloading', progress: null, error: null })
+      try {
+        await downloadWatched(false)
+        noteDownloadMeasured(startedAt, receivedAtStart, false)
+      } catch (error) {
+        const stall = error instanceof UpdateDownloadStalled ? error : null
+        // 换直连再下只有一次（走直连那份更新地址的，下面还会换地址再下一次），再不行就照实报下载失败，
+        // 重下的按钮界面上都有。停住的那次多半是这条路不通了（代理软件不转发、换了网络旧连接没断干净），
+        // 和代理连不上一样换直连，而且重下整个安装包：只有一个请求，取消令牌就停得下来，不靠宿主掐请求。
+        // 这一次按 updateDownloadRetryStallMs 多等一会儿才算停住。
+        // electron-updater 那次一直没收尾时不重下：再下只会接回同一次，白等一轮。
+        const retry = stall
+          ? !stall.unsettled
+          : retryWithoutProxy !== undefined && isProxyConnectionFailure(error)
+        if (stall) noteDownloadStall(stall, retry)
+        let failure: unknown = error
+        if (retry) {
+          try {
+            await retryOffProxy(async () => {
+              progressSamples = []
+              emit({ phase: 'downloading', error: null, progress: null })
+              await downloadWatched(stall !== null, updateDownloadRetryStallMs)
+            })
+            noteDownloadMeasured(startedAt, receivedAtStart, true)
+            return cloneSnapshot(snapshot)
+          } catch (retryError) {
+            failure = retryError
+          }
         }
+        // 「自动」线路走的是直连那份更新地址、安装包在那里下不动（D84）：上面那次重下管的是代理那条路，这一次
+        // 换的是更新地址，宿主换回包里那份就在那里再查一次、再下一次。代理已经确定连不上的，这一次照样绕开它，
+        // 不然换了地址还是撞同一个代理。手动选了线路2、换了也白换的失败，宿主不换，照旧报下载失败。
+        const switchingFeed = feedFallBackForDownload(failure)
+        if (retry && failure instanceof UpdateDownloadStalled) noteDownloadStall(failure, switchingFeed, switchingFeed)
+        if (switchingFeed) {
+          const fullPackage = failure instanceof UpdateDownloadStalled
+          const proxyFailed = retry && !stall
+          let downloaded = false
+          const run = async () => { downloaded = await downloadOnFallbackFeed(fullPackage) }
+          try {
+            if (proxyFailed) await retryOffProxy(run)
+            else await run()
+            if (downloaded) noteDownloadMeasured(startedAt, receivedAtStart, true)
+            return cloneSnapshot(snapshot)
+          } catch (fallbackError) {
+            if (fallbackError instanceof UpdateDownloadStalled) noteDownloadStall(fallbackError, false)
+            failure = fallbackError
+          }
+        }
+        lastOfferedInfo = null
+        emit({ phase: 'error', error: downloadFailure(failure), failedStep: 'download', progress: null })
+        scheduleDownloadRetry(failure, 'download')
       }
-      emit({ phase: 'error', error: downloadFailure(failure), failedStep: 'download', progress: null })
-      scheduleDownloadRetry(failure, 'download')
+      return cloneSnapshot(snapshot)
     }
-    return cloneSnapshot(snapshot)
+    const runTracked = (async (): Promise<UpdateSnapshot> => {
+      try {
+        return await runAttempt()
+      } finally {
+        if (downloadInFlight === inFlightEntry) downloadInFlight = null
+      }
+    })()
+    inFlightEntry = { version: targetVersion, ignoreDiskSpace, promise: runTracked }
+    downloadInFlight = inFlightEntry
+    const followUpBefore = minimumFollowUpPromise
+    const result = await runTracked
+    const followUp = minimumFollowUpPromise
+    if (followUp && followUp !== followUpBefore) {
+      await followUp
+      return cloneSnapshot(snapshot)
+    }
+    return result
   }
 
   function downloadInBackground(): void {
@@ -2497,40 +2624,113 @@ export function createUpdaterService(
   // 手里那份，「重启并安装」和退出时装照旧；没查成的错误抛给调用方记日志，下一次定时检查再来。
   const refreshDownloaded = async (): Promise<UpdateSnapshot> => {
     requireEnabled()
-    if (refreshingDownloaded || !mayReplaceDownloaded()) return cloneSnapshot(snapshot)
-    refreshingDownloaded = true
-    let withdrawn = false
-    try {
-      // 只复用这一次复查。期间不显示旧包的安装按钮，查完仍没有达标版本就收起提示。
-      if (isUpdateBelowRequiredVersion(snapshot)) emit({})
-      try { await runtime.feedRoute?.prepare() } catch { /* keep the current feed */ }
-      await syncServiceStatus()
-      if (disposed) return cloneSnapshot(snapshot)
-      // 状态文件刚说手里这一版撤回了，withdrawOffer 已经把它收回：下面照平常那样查一次，换下替它的那一版。
-      if (currentPhase() !== 'downloaded') withdrawn = true
-      else if (mayReplaceDownloaded()) {
-        // 查到更新的版本时要当场决定换不换（见 supersedeShortfall），事件处理里等不了量盘，先量好。
-        refreshFreeDiskBytes = await readFreeDiskBytes()
+    if (inFlightRefresh) return inFlightRefresh
+    if (!mayReplaceDownloaded()) return cloneSnapshot(snapshot)
+    let runRefresh!: Promise<UpdateSnapshot>
+    runRefresh = (async (): Promise<UpdateSnapshot> => {
+      refreshingDownloaded = true
+      let withdrawn = false
+      let checkedWithMinimum: string | null = effectiveMinimum()
+      try {
+        // 只复用这一次复查。期间不显示旧包的安装按钮，查完仍没有达标版本就收起提示。
+        if (isUpdateBelowRequiredVersion(snapshot)) emit({})
+        try { await runtime.feedRoute?.prepare() } catch { /* keep the current feed */ }
+        await syncServiceStatus()
         if (disposed) return cloneSnapshot(snapshot)
+        checkedWithMinimum = effectiveMinimum()
+        // 状态文件刚说手里这一版撤回了，withdrawOffer 已经把它收回：下面照平常那样查一次，换下替它的那一版。
         if (currentPhase() !== 'downloaded') withdrawn = true
         else if (mayReplaceDownloaded()) {
-          await checkWithFallback(() => undefined)
+          // 查到更新的版本时要当场决定换不换（见 supersedeShortfall），事件处理里等不了量盘，先量好。
+          refreshFreeDiskBytes = await readFreeDiskBytes()
+          if (disposed) return cloneSnapshot(snapshot)
+          if (currentPhase() !== 'downloaded') withdrawn = true
+          else if (mayReplaceDownloaded()) {
+            await checkWithFallback(() => undefined)
+          }
         }
+      } finally {
+        refreshingDownloaded = false
+        refreshFreeDiskBytes = null
+        if (inFlightRefresh === runRefresh) inFlightRefresh = null
+        if (!disposed && snapshot.checkingMinimumVersion) emit({})
       }
-    } finally {
-      refreshingDownloaded = false
-      refreshFreeDiskBytes = null
-      if (!disposed && snapshot.checkingMinimumVersion) emit({})
-    }
-    return withdrawn ? check() : cloneSnapshot(snapshot)
+      if (withdrawn) return check()
+      const currentMinimum = effectiveMinimum()
+      if (
+        !disposed
+        && isMinimumRaised(currentMinimum, checkedWithMinimum)
+        && (currentPhase() === 'downloaded' || currentPhase() === 'available')
+        && candidateBelowMinimum(snapshot, currentMinimum)
+        && takeMinimumFollowUp(currentMinimum)
+      ) {
+        return scheduledCheckInternal(false)
+      }
+      return cloneSnapshot(snapshot)
+    })()
+    inFlightRefresh = runRefresh
+    return runRefresh
   }
 
-  // 定时检查：手里已经下好一版时只对比（refreshDownloaded），没有时照常查。找到新版本、自动更新开着就接着下。
-  const scheduledCheck = async (): Promise<UpdateSnapshot> => {
-    const checked = currentPhase() === 'downloaded' ? await refreshDownloaded() : await check()
-    if (checked.phase !== 'available' || !autoDownload()) return checked
+  async function autoDownloadCandidate(allowFollowUp: boolean, developmentDeferred = false): Promise<UpdateSnapshot> {
+    if (currentPhase() !== 'available' || !autoDownload()) return cloneSnapshot(snapshot)
+    if (isUpdateBelowRequiredVersion(snapshot)) {
+      if (allowFollowUp && takeMinimumFollowUp(effectiveMinimum())) {
+        return scheduledCheckInternal(false)
+      }
+      return cloneSnapshot(snapshot)
+    }
+    if (developmentDeferred) {
+      downloadInBackground()
+      return cloneSnapshot(snapshot)
+    }
     return download()
   }
+
+  // 定时检查：手里已经下好一版时只对比（refreshDownloaded），没有时照常查；若正在手动/定时检查或复查则等待其落地后再裁决。
+  // 找到新版本、自动更新开着且满足当前最低版本要求时才下；撞上在途手动检查时仍保留定时检查自己的放量判断。
+  async function scheduledCheckInternal(allowFollowUp = true): Promise<UpdateSnapshot> {
+    requireEnabled()
+    let checked: UpdateSnapshot
+    if (inFlightRefresh) {
+      checked = await inFlightRefresh
+    } else if (snapshot.phase === 'checking' && inFlightCheck) {
+      const running = inFlightCheck
+      checked = await running.promise
+      if (
+        running.manual
+        && checked.phase === 'available'
+        && currentPhase() === 'available'
+        && lastOfferedInfo
+        && !(await isOfferWithinRollout(lastOfferedInfo, Boolean(minimumRequired)))
+      ) {
+        return cloneSnapshot(snapshot)
+      }
+    } else {
+      checked = currentPhase() === 'downloaded' ? await refreshDownloaded() : await check()
+    }
+    if (checked.phase !== 'available' || currentPhase() !== 'available') return cloneSnapshot(snapshot)
+    return autoDownloadCandidate(allowFollowUp)
+  }
+
+  function scheduleMinimumFollowUp(): void {
+    if (disposed || minimumFollowUpPromise) return
+    let pending!: Promise<void>
+    pending = Promise.resolve()
+      .then(async () => {
+        if (disposed) return
+        await scheduledCheckInternal(false)
+      })
+      .catch((error: unknown) => {
+        runtime.reportBackgroundError?.(error)
+      })
+      .finally(() => {
+        if (minimumFollowUpPromise === pending) minimumFollowUpPromise = null
+      })
+    minimumFollowUpPromise = pending
+  }
+
+  const scheduledCheck = async (): Promise<UpdateSnapshot> => scheduledCheckInternal(true)
 
   return {
     getState: () => cloneSnapshot(snapshot),
@@ -2555,11 +2755,7 @@ export function createUpdaterService(
           if (snapshot.phase !== 'checking') {
             const eventSnapshot = cloneSnapshot(snapshot)
             if (eventSnapshot.phase === 'available' && autoDownload()) {
-              if (development) {
-                downloadInBackground()
-                return eventSnapshot
-              }
-              return download()
+              return autoDownloadCandidate(true, development)
             }
             return eventSnapshot
           }
@@ -2568,8 +2764,11 @@ export function createUpdaterService(
           // 下不下按查完那一刻的设置定（D23）：超时到查完之间客户关掉了自动更新，这次就不下，停在「有新版本」
           // 等客户自己点；反过来这段时间里刚打开的，autoUpdateChanged 那时还没有可下的版本，这里接着下。
           void checkPromise.then((lateSnapshot) => {
-            if (lateSnapshot.phase === 'available' && autoDownload()) downloadInBackground()
-          }, (error: unknown) => runtime.reportBackgroundError?.(error))
+            if (lateSnapshot.phase === 'available' && autoDownload()) {
+              return autoDownloadCandidate(true, true)
+            }
+            return undefined
+          }).catch((error: unknown) => runtime.reportBackgroundError?.(error))
           emit({
             phase: 'error',
             checkedAt: now().toISOString(),
@@ -2584,11 +2783,7 @@ export function createUpdaterService(
           return cloneSnapshot(snapshot)
         }
         if (checked.value.phase !== 'available' || !autoDownload()) return checked.value
-        if (development) {
-          downloadInBackground()
-          return checked.value
-        }
-        return download()
+        return autoDownloadCandidate(true, development)
       })()
       return startupPromise
     },
@@ -2596,7 +2791,7 @@ export function createUpdaterService(
     scheduledCheck,
     async autoUpdateChanged() {
       if (!enabled || snapshot.phase !== 'available' || !autoDownload()) return cloneSnapshot(snapshot)
-      return download()
+      return autoDownloadCandidate(true)
     },
     autoUpdateEnabled: () => enabled && !development && autoDownload(),
     download,
@@ -2640,6 +2835,12 @@ export function createUpdaterService(
     },
     dispose() {
       disposed = true
+      inFlightCheck = null
+      inFlightRefresh = null
+      downloadInFlight = null
+      lastOfferedInfo = null
+      minimumFollowUpPromise = null
+      resetMinimumFollowUp()
       endInstallRequest()
       listeners.clear()
       clearInstallWatchdog()

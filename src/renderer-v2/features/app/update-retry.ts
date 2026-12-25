@@ -1,4 +1,5 @@
 import type { UpdateFailedStep, UpdateSnapshot } from '../../../../electron/ipc-contract'
+import { isUpdateBelowRequiredVersion } from '../../../../electron/versions'
 
 /**
  * 更新失败后「再来一次」只有一套走法，版本更新卡的失败提示和首页右上的气泡都调这里，
@@ -29,7 +30,9 @@ interface UpdateRetryApi {
 
 export async function redownloadUpdate(api: UpdateRetryApi): Promise<UpdateSnapshot> {
   const checked = await api.checkForUpdates()
-  return checked.phase === 'available' ? api.downloadUpdate() : checked
+  return checked.phase === 'available' && !isUpdateBelowRequiredVersion(checked)
+    ? api.downloadUpdate()
+    : checked
 }
 
 /**

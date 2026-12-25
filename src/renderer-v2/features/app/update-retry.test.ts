@@ -64,6 +64,13 @@ describe('redownloadUpdate', () => {
     await expect(redownloadUpdate(api)).resolves.toBe(failed)
     expect(api.downloadUpdate).not.toHaveBeenCalled()
   })
+
+  it('never downloads an available candidate that is below requiredVersion', async () => {
+    const below = snapshot({ phase: 'available', availableVersion: '1.0.2', requiredVersion: '1.0.3' })
+    const api = { checkForUpdates: vi.fn(async () => below), downloadUpdate: vi.fn(async () => snapshot()) }
+    await expect(redownloadUpdate(api)).resolves.toBe(below)
+    expect(api.downloadUpdate).not.toHaveBeenCalled()
+  })
 })
 
 describe('updateFailureBubbleQuiet', () => {
