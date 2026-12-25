@@ -1,0 +1,78 @@
+name: v1-orca-check
+
+on:
+  push:
+    branches: [v1-orca]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  v1-orca-linux-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci --registry=https://registry.npmjs.org/
+      - name: Restore the Electron download for this version
+        id: electron-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/electron
+          key: electron-${{ runner.os }}-arm64-x64-${{ hashFiles('node_modules/electron/package.json') }}
+          restore-keys: electron-${{ runner.os }}-
+      - name: Install the Electron binary before any test loads it
+        id: install-electron
+        timeout-minutes: 20
+        run: node scripts/ci-ensure-electron-binary.cjs
+      - run: npx --no-install playwright install chromium
+      - name: Name the apt download cache after this runner image
+        id: apt-image
+        run: |
+          echo "os=${ImageOS:-unknown}" >> "$GITHUB_OUTPUT"
+          echo "version=${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
+      - name: Restore the apt downloads for Chromium's system libraries
+        id: apt-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ci-apt-archives
+          key: chromium-apt-${{ runner.arch }}-${{ steps.apt-image.outputs.os }}-${{ steps.apt-image.outputs.version }}-${{ hashFiles('node_modules/playwright-core/package.json') }}
+          restore-keys: chromium-apt-${{ runner.arch }}-${{ steps.apt-image.outputs.os }}-
+      - name: Install Chromium's system libraries
+        id: chromium-deps
+        timeout-minutes: 18
+        run: |
+          printf '%s\n' 'Acquire::Retries "3";' 'Acquire::http::Timeout "30";' 'Acquire::https::Timeout "30";' \
+            'APT::Keep-Downloaded-Packages "true";' \
+            | sudo tee /etc/apt/apt.conf.d/99ci-network-timeouts > /dev/null
+          CI_APT_DEB_CACHE_DIR="$HOME/.cache/ci-apt-archives" bash scripts/ci-install-chromium-deps.sh
+      - name: Run full typecheck
+        id: typecheck
+        run: npm run typecheck
+      - name: Run electron and xingmang unit tests
+        id: unit-tests
+        if: ${{ !cancelled() && steps.chromium-deps.outcome == 'success' }}
+        run: npm run test:vitest
+      - name: Record failed check summary
+        if: failure()
+        shell: bash
+        run: |
+          cat >> "$GITHUB_STEP_SUMMARY" <<'EOF'
+          ## v1-orca 自动类型与单元测试未通过
+
+          - 分支：`${{ github.ref_name }}`
+          - 提交：`${{ github.sha }}`
+          - `typecheck`：`${{ steps.typecheck.outcome }}`
+          - `unit-tests`：`${{ steps.unit-tests.outcome }}`
+          - 运行详情：${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          EOF
