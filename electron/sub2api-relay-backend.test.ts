@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
+import { createBillingAdapter } from './adapters/billing'
+import { createAccountWorkGate } from './account-work-gate'
 import { createSub2ApiRelayBackend } from './sub2api-relay-backend'
 import { parseRealmSavedAccount, RealmAccountError, type RealmSavedAccount } from './realm-account'
 import { sub2ApiManagedCliKeyProfiles } from './catalog'
@@ -77,6 +79,14 @@ function fixture(options: { onCredentialRotation?: (saved: RealmSavedAccount) =>
     },
   })
   return { ...backend, state, calls, onSessionChange, onCredentialRotation }
+}
+
+function workbench(client: ReturnType<typeof fixture>['client']) {
+  const assertReady = () => {}
+  return createBillingAdapter({
+    client, assertReady, accountWork: createAccountWorkGate({ assertReady, revision: () => client.getSessionRevision!() }),
+    paymentWindow: { open: vi.fn(), openUrl: vi.fn(), close: vi.fn(), isOpen: () => false },
+  }).service
 }
 
 describe('Sub2API account data contracts', () => {
@@ -536,6 +546,60 @@ describe('Sub2API RelayBackend adapter', () => {
       longContextBillingApplied: null, costs: { input: null, output: null, cacheRead: null, cacheCreation: null, total: null, actual: null } } })
   })
 
+  it('does not invent a subscription title when the catalog omits a name', async () => {
+    const f = fixture()
+    f.state.override = ({ url }) => url.pathname.endsWith('/payment/plans')
+      ? json([{ id: 5, group_id: 9, group_name: 'Codex', validity_days: 30, price: 2 },
+        { id: 6, name: '订阅套餐', group_id: 9, validity_days: 30, price: 3 }])
+      : undefined
+    await f.client.login(loginInput)
+    const service = workbench(f.client)
+    const [plans, existing] = await Promise.all([service.subscription.listPlans(), f.client.listSubscriptionPlans()])
+    expect(plans).toMatchObject({ ok: true, data: [{ id: 5, title: '' }, { id: 6, title: '订阅套餐' }] })
+    expect(existing.map(plan => plan.title)).toEqual(['订阅套餐', '订阅套餐'])
+  })
+
+  it('skips malformed sub2api plans without failing valid or explicit zero-price entries', async () => {
+    const f = fixture()
+    f.state.override = ({ url }) => url.pathname.endsWith('/payment/plans')
+      ? json([
+        null,
+        { id: 1, name: '缺价格', validity_days: 30 },
+        { id: 2, name: '负价格', validity_days: 30, price: -1 },
+        { id: 3, name: '字符串价格', validity_days: 30, price: '0' },
+        { id: 4, name: '空价格', validity_days: 30, price: null },
+        { name: '缺ID', validity_days: 30, price: 10 },
+        { id: 0, name: '零ID', validity_days: 30, price: 10 },
+        { id: '7', name: '字符串ID', validity_days: 30, price: 10 },
+        { id: 8, name: '缺天数', price: 10 },
+        { id: 9, name: '零天数', validity_days: 0, price: 10 },
+        { id: 10, name: '负天数', validity_days: -5, price: 10 },
+        { id: 11, name: '字符串天数', validity_days: '30', price: 10 },
+        { id: 12, name: '合法零元', validity_days: 30, price: 0 },
+        { id: 13, name: '合法收费', validity_days: 30, price: 15.5 },
+      ])
+      : url.pathname.endsWith('/payment/checkout-info')
+        ? json({ methods: { alipay: { display_name: '支付宝', single_min: 0 } }, global_min: 0 })
+        : url.pathname.endsWith('/payment/orders')
+          ? json({ out_trade_no: 'sub-zero-1', pay_url: 'https://pay.example.test/zero' })
+          : undefined
+    await f.client.login(loginInput)
+    const service = workbench(f.client)
+    const [plans, classic] = await Promise.all([service.subscription.listPlans(), f.client.listSubscriptionPlans()])
+    expect(plans).toMatchObject({ ok: true, data: [
+      { id: 12, title: '合法零元', priceAmount: 0, durationValue: 30 },
+      { id: 13, title: '合法收费', priceAmount: 15.5, durationValue: 30 },
+    ] })
+    expect(classic.map(item => ({ id: item.id, priceAmount: item.priceAmount }))).toEqual([
+      { id: 12, priceAmount: 0 },
+      { id: 13, priceAmount: 15.5 },
+    ])
+    expect(await service.subscription.createSubscriptionPayment({ planId: 1, provider: 'epay', paymentMethod: 'alipay' }))
+      .toMatchObject({ ok: false, error: { code: 'PLAN_NOT_FOUND' } })
+    expect(await service.subscription.createSubscriptionPayment({ planId: 12, provider: 'epay', paymentMethod: 'alipay' }))
+      .toMatchObject({ ok: true, data: { opened: true, tradeNo: 'sub-zero-1' } })
+  })
+
   it('maps account-center reads from native endpoints without exposing credentials', async () => {
     const f = fixture()
     f.state.override = ({ url }) => {
@@ -591,6 +655,72 @@ describe('Sub2API RelayBackend adapter', () => {
     expect(f.calls.filter(({ url }) => url.pathname.endsWith('/redeem'))).toHaveLength(1)
     expect(f.client.getSessionState().authenticated).toBe(true)
   })
+  it('distinguishes a confirmed full-balance mismatch from missing affiliate data before sending money', async () => {
+    const f = fixture()
+    await f.client.login(loginInput)
+    const service = workbench(f.client)
+    for (const available of [1.25, 0, undefined, '1.25', -1]) {
+      f.state.override = ({ url }) => url.pathname.endsWith('/user/aff') ? json({ aff_quota: available }) : undefined
+      const result = await service.topup.transferAffiliateQuota({ quota: available === 0 ? 1e-10 : 1.2 })
+      const code = available === 1.25 || available === 0 ? 'AFFILIATE_TRANSFER_REJECTED' : 'SERVER_ERROR'
+      expect(result).toMatchObject({ ok: false, error: { code, retryable: false } })
+    }
+    expect(f.calls.some(({ url }) => url.pathname.endsWith('/user/aff/transfer'))).toBe(false)
+  })
+
+  it('keeps the invite code during a concurrent rejected transfer against a zero balance', async () => {
+    const f = fixture()
+    await f.client.login(loginInput)
+    f.state.override = ({ url }) => url.pathname.endsWith('/user/aff')
+      ? json({ aff_code: 'invite7', aff_count: 2, aff_quota: 0, aff_history_quota: 3.4 }) : undefined
+    const [transfer, profile] = await Promise.all([
+      workbench(f.client).topup.transferAffiliateQuota({ quota: 1e-10 }), f.client.getProfile(),
+    ])
+    expect(transfer).toMatchObject({ error: { code: 'AFFILIATE_TRANSFER_REJECTED' } })
+    expect(profile).toMatchObject({ affCode: 'invite7', affCount: 2, affQuota: 0, affHistoryQuota: 3.4 })
+    expect(f.calls.some(({ url }) => url.pathname.endsWith('/user/aff/transfer'))).toBe(false)
+  })
+
+  it('transfers an exact fractional balance with one empty POST and no client-side quota fields', async () => {
+    const f = fixture()
+    await f.client.login(loginInput)
+    let available = 1.254321
+    f.state.override = ({ url }) => {
+      if (url.pathname.endsWith('/user/aff')) return json({ aff_quota: available })
+      if (url.pathname.endsWith('/user/aff/transfer')) {
+        available = 0
+        return json({ transferred: 1.254321 })
+      }
+    }
+    const service = workbench(f.client)
+    const result = await service.topup.transferAffiliateQuota({ quota: 1.254321 })
+    expect(result).toMatchObject({ ok: true, data: { transferred: true } })
+    expect(await service.topup.transferAffiliateQuota({ quota: 1.254321 })).toMatchObject({
+      ok: false, error: { code: 'AFFILIATE_TRANSFER_REJECTED' },
+    })
+    const transfers = f.calls.filter(({ url }) => url.pathname.endsWith('/user/aff/transfer'))
+    expect(transfers).toHaveLength(1)
+    expect(transfers[0].init.method).toBe('POST')
+    expect(transfers[0].body).toEqual({})
+    expect(transfers[0].url.search).toBe('')
+  })
+
+  it.each(['401', 'disconnected'] as const)('sends the fractional full balance once without retrying a %s response', async failure => {
+    const f = fixture()
+    await f.client.login(loginInput)
+    f.state.override = ({ url }) => {
+      if (url.pathname.endsWith('/user/aff')) return json({ aff_quota: 1.254321 })
+      if (url.pathname.endsWith('/user/aff/transfer')) {
+        if (failure === '401') return unauthorized()
+        throw new Error('connection lost')
+      }
+    }
+    const result = await workbench(f.client).topup.transferAffiliateQuota({ quota: 1.254321 })
+    expect(result).toMatchObject({ ok: false, error: { retryable: false } })
+    expect(!result.ok && result.error.code).not.toBe('AFFILIATE_TRANSFER_REJECTED')
+    expect(f.calls.filter(({ url }) => url.pathname.endsWith('/user/aff/transfer'))).toHaveLength(1)
+  })
+
   it('creates a Sub2API recharge order and supports QR-only providers', async () => {
     const f = fixture()
     f.state.override = ({ url, init, body }) => {

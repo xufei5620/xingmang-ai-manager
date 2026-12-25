@@ -1,0 +1,425 @@
+import type { BrowserWindow } from 'electron'
+import type { AccountWorkGate } from '../account-work-gate'
+import { openSubscriptionCheckout, openTopupCheckout, type BillingPaymentWindow } from '../billing-checkout'
+import { isRecord } from '../input-guards'
+import type { InvoicePortalWindowController } from '../invoice-portal-window'
+import {
+  parseAccountAffiliateTransferInput, parseAccountBillingPreference, parseAccountSubscriptionPaymentInput,
+  parseAccountTopupAmountInput, parseAccountTopupOrdersQuery, parseAccountTopupPaymentInput, parsePositiveSafeInteger,
+} from '../ipc/parsers/account-billing'
+import { requiredString } from '../ipc/parsers/common'
+import {
+  withRawNewApiSubscriptionQuotas,
+  type NewApiSubscriptionPaymentProvider, type NewApiTopupInfo, type NewApiTopupPaymentMethod,
+} from '../new-api-client'
+import { subscriptionPaymentType, withoutHiddenPaymentMethods } from '../payment-methods-off'
+import type { PaymentWindowController, PaymentWindowTerminalEvent } from '../payment-window'
+import type { RelayBackendClient, RelayBackendCapabilities } from '../relay-backend'
+import { withSub2ApiBillingCheck } from '../sub2api-billing-check'
+import { createBillingBalance, type BillingReadObservers } from './billing-balance'
+import { createBillingScope, parseBilling, rejectBilling, rejectChangedPlan, toBillingFailure, type BillingLease, type BillingSite } from './billing-scope'
+import { toUiSubscriptionPlans, toUiSubscriptionSelf } from './billing-subscriptions'
+
+type BillingClient = Pick<RelayBackendClient,
+  | 'getActiveSiteId' | 'getSessionState' | 'getSessionRevision' | 'getBalance'
+  | 'getTopupInfo' | 'quoteTopupAmount' | 'createTopupPayment' | 'listTopupOrders' | 'redeemTopupCode'
+  | 'transferAffiliateQuota' | 'listSubscriptionPlans' | 'getSubscriptionSelf'
+  | 'updateSubscriptionPreference' | 'createSubscriptionPayment' | 'purchaseSubscriptionWithBalance'
+> & {
+  readonly capabilities: Pick<RelayBackendCapabilities,
+    | 'supportsBilling' | 'supportsSubscriptions' | 'supportsSubscriptionPreference'
+    | 'supportsSubscriptionPayment' | 'supportsSubscriptionBalancePurchase'
+  >
+}
+
+export interface BillingAdapterOptions extends BillingReadObservers {
+  client: BillingClient
+  assertReady(): void
+  accountWork: Pick<AccountWorkGate, 'run'>
+  paymentWindow: BillingPaymentWindow & Pick<PaymentWindowController, 'close' | 'isOpen'>
+  invoicePortalWindow?: Pick<InvoicePortalWindowController, 'open'>
+  hiddenPaymentMethods?(): Promise<readonly string[]>
+  parent?(): BrowserWindow | undefined
+}
+
+function fields(value: unknown, keys: readonly string[]) {
+  if (!isRecord(value) || Object.keys(value).some(key => !keys.includes(key))) rejectBilling('INVALID_INPUT')
+  return value
+}
+function methodEnabled(info: NewApiTopupInfo, provider: NewApiTopupPaymentMethod['provider']) {
+  switch (provider) {
+    case 'epay': return info.onlineTopupEnabled
+    case 'stripe': return info.stripeTopupEnabled
+    case 'creem': return info.creemTopupEnabled
+    case 'waffo-pancake': return info.waffoPancakeTopupEnabled
+    case 'waffo': return false
+  }
+}
+function topupInfo(info: NewApiTopupInfo) {
+  return {
+    onlineTopupEnabled: info.onlineTopupEnabled, stripeTopupEnabled: info.stripeTopupEnabled,
+    creemTopupEnabled: info.creemTopupEnabled, waffoPancakeTopupEnabled: info.waffoPancakeTopupEnabled,
+    redemptionEnabled: info.redemptionEnabled, paymentComplianceConfirmed: info.paymentComplianceConfirmed,
+    paymentComplianceTermsVersion: info.paymentComplianceTermsVersion, minTopup: info.minTopup,
+    amountOptions: [...info.amountOptions], discounts: { ...info.discounts },
+    ...(info.creditMultiplier !== undefined ? { creditMultiplier: info.creditMultiplier } : {}),
+    paymentMethods: info.paymentMethods.map(({ type, name, provider, minTopup }) => ({
+      type, displayName: name, provider, minTopup,
+    })),
+  }
+}
+
+// 只在主进程创建。客户切号时主程序调用 onSessionChanged，付款终态来自既有独立窗口。
+// 业务层只拿 service。用正式的 1.0 契约在测试中检查整个接口，主进程构建不跨 rootDir。
+export function createBillingAdapter(options: BillingAdapterOptions) {
+  const { client, paymentWindow } = options
+  const scope = createBillingScope(client, options.assertReady, options.accountWork)
+  const { check, run } = scope
+
+  function capabilities(siteId: BillingSite) {
+    const flags = client.capabilities
+    const xm = siteId === 'xm'
+    const online = flags.supportsSubscriptions && flags.supportsSubscriptionPayment === true
+    const supportedSubscriptionProviders: NewApiSubscriptionPaymentProvider[] =
+      !online ? [] : xm ? ['epay', 'stripe', 'creem', 'waffo-pancake'] : ['epay']
+    return {
+      siteId, supportsTopup: flags.supportsBilling, supportsRedemption: flags.supportsBilling,
+      supportsAffiliateTransfer: flags.supportsBilling, affiliateTransferFullBalanceOnly: !xm,
+      supportsInvoicePortal: !!options.invoicePortalWindow, supportsSubscriptions: flags.supportsSubscriptions,
+      supportsSubscriptionPreference: flags.supportsSubscriptions && xm && flags.supportsSubscriptionPreference === true,
+      supportsSubscriptionOnlinePayment: online,
+      supportsSubscriptionBalancePurchase: flags.supportsSubscriptions && xm && flags.supportsSubscriptionBalancePurchase === true,
+      supportedSubscriptionProviders,
+    }
+  }
+  function requireBilling() {
+    if (!client.capabilities.supportsBilling) rejectBilling('UNSUPPORTED')
+  }
+  async function paymentInfo(lease: BillingLease) {
+    // 与经典版相同，状态文件缺失不等于暂停全部付款渠道。
+    const info = await client.getTopupInfo()
+    check(lease)
+    let hidden: readonly string[] = []
+    try { hidden = await options.hiddenPaymentMethods?.() ?? [] } catch { /* 沿用服务端列表 */ }
+    check(lease)
+    const visible = withoutHiddenPaymentMethods(info, hidden)
+    return { ...visible, paymentMethods: visible.paymentMethods.filter(method =>
+      (lease.siteId === 'xm' || method.provider === 'epay') && methodEnabled(info, method.provider)) }
+  }
+  function readPlans(lease: BillingLease) {
+    const read = () => client.listSubscriptionPlans()
+    return lease.siteId === 'api' ? withSub2ApiBillingCheck(lease.userId, { kind: 'plans' }, read) : read()
+  }
+
+  async function visiblePlans(lease: BillingLease) {
+    const cap = capabilities(lease.siteId)
+    if (!cap.supportsSubscriptions) rejectBilling('UNSUPPORTED')
+    const raw = await readPlans(lease)
+    check(lease)
+    return toUiSubscriptionPlans(lease.siteId, raw).map(plan => ({
+      ...plan,
+      allowBalancePay: cap.supportsSubscriptionBalancePurchase && plan.allowBalancePay,
+      supportedProviders: plan.supportedProviders.filter(p => cap.supportedSubscriptionProviders.includes(p)),
+    }))
+  }
+
+  // 后端按编号决定实扣价，不能用下单前的重读偷偷替换用户看到的内容。
+  let catalogRead: object | undefined
+  let shown: { lease: BillingLease; plans: Map<number, string> } | undefined
+  async function showPlans(lease: BillingLease) {
+    const request = catalogRead = {}
+    const plans = await visiblePlans(lease)
+    check(lease)
+    if (catalogRead !== request) return plans
+    const entries = new Map(plans.map(plan => [plan.id, JSON.stringify(plan)]))
+    if (entries.size !== plans.length) {
+      shown = undefined
+      rejectChangedPlan()
+    }
+    shown = { lease, plans: entries }
+    return plans
+  }
+  function checkPlan(seen: typeof shown, plan: Awaited<ReturnType<typeof visiblePlans>>[number]) {
+    if (!seen || !scope.active(seen.lease) || seen !== shown || seen.plans.get(plan.id) !== JSON.stringify(plan)) {
+      rejectChangedPlan()
+    }
+  }
+
+  const balances = createBillingBalance(scope, () => client.getBalance(), options)
+  let subscriptionRead: object | undefined
+  let lastSubscription: string | undefined
+  async function readSubscription(lease: BillingLease) {
+    if (!client.capabilities.supportsSubscriptions) rejectBilling('UNSUPPORTED')
+    const request = subscriptionRead = {}
+    const readSelf = () => client.getSubscriptionSelf()
+    const [self, plans] = await Promise.all([
+      lease.siteId === 'xm' ? withRawNewApiSubscriptionQuotas(readSelf) : readSelf(),
+      readPlans(lease),
+    ])
+    check(lease)
+    const data = toUiSubscriptionSelf(lease.siteId, self, plans)
+    const signature = JSON.stringify(data)
+    if (subscriptionRead === request && signature !== lastSubscription) {
+      lastSubscription = signature
+      scope.emit(lease, { type: 'subscription-changed', sessionRevision: lease.sessionRevision, subscription: data })
+    }
+    return data
+  }
+  async function refresh(lease: BillingLease, balance: boolean, subscription: boolean) {
+    // 已完成的购买、兑换或转入不可因刷新失败被当成失败重试。
+    check(lease)
+    await Promise.allSettled([balance && balances.read(lease, true), subscription && readSubscription(lease)])
+    check(lease)
+  }
+
+  let writing: object | null = null
+  type PaymentTicket = { lease: BillingLease; tradeNo: string | null; closed: boolean; owner: object }
+  let pending: PaymentTicket | null = null
+  let windowOwner: object | null = null
+  function checkoutTradeNo(checkout: unknown): string | null {
+    if (!isRecord(checkout)) rejectBilling('PAYMENT_WINDOW_REJECTED')
+    return typeof checkout.tradeNo === 'string' ? checkout.tradeNo : null
+  }
+  function mutate<T>(work: (lease: BillingLease) => Promise<T>, checkout = false) {
+    return run(async lease => {
+      if (writing || (checkout && ((pending && !pending.closed) || paymentWindow.isOpen()))) {
+        rejectBilling('BACKEND_GUARD_BLOCKED')
+      }
+      const token = writing = {}
+      try { return await work(lease) } finally { if (writing === token) writing = null }
+    })
+  }
+  async function present<T>(lease: BillingLease, tradeNo: string | null, open: () => Promise<T>) {
+    check(lease)
+    const owner = windowOwner = {}
+    const ticket: PaymentTicket = pending = { lease, tradeNo, closed: false, owner }
+    let result: T
+    try {
+      result = await open()
+    } catch {
+      if (pending === ticket && !ticket.closed) pending = null
+      if (windowOwner === owner) windowOwner = null
+      check(lease)
+      return rejectBilling('PAYMENT_WINDOW_REJECTED')
+    }
+    if (!scope.active(lease)) {
+      if (pending === ticket && !ticket.closed) pending = null
+      if (windowOwner === owner) {
+        windowOwner = null
+        try { paymentWindow.close() } catch { /* 失效会话关窗失败不掩盖账号变化错误 */ }
+      }
+      rejectBilling('ACCOUNT_SWITCHED')
+    }
+    return result
+  }
+  function onPaymentTerminal(event: PaymentWindowTerminalEvent) {
+    const ticket = pending
+    if (!ticket || ticket.tradeNo !== event.tradeNo || !scope.active(ticket.lease)) return
+    const { lease } = ticket
+    const { status, tradeNo } = event
+    if (status === 'closed' && ticket.closed) return
+    if (windowOwner === ticket.owner) windowOwner = null
+    const confirming = status === 'closed' && !!tradeNo && event.confirming === true
+    if (confirming) ticket.closed = true
+    else pending = null
+    scope.emit(lease, {
+      type: 'payment-window-terminal', sessionRevision: lease.sessionRevision,
+      event: { status, tradeNo, ...(confirming ? { confirming: true } : {}) },
+    })
+    if (status === 'success' && scope.active(lease)) void run(() => refresh(lease, true, true), true)
+  }
+  function closePaymentWindow() {
+    return run(async () => {
+      // 用户主动关窗仍可在后台确认已付款订单。换号的静默关闭由主程序负责。
+      const ticket = pending
+      if (ticket && !ticket.closed && scope.active(ticket.lease)) {
+        if (windowOwner === ticket.owner) windowOwner = null
+        paymentWindow.close()
+        // 无查询器的窗口在主动关闭时不回调。仅对仍然属于这张票的窗口补一次关闭。
+        if (pending === ticket && !ticket.closed && !paymentWindow.isOpen()) {
+          onPaymentTerminal({ status: 'closed', tradeNo: ticket.tradeNo })
+        }
+      }
+      return { closed: true as const }
+    })
+  }
+  const topup = {
+    getTopupInfo: () => run(async lease => {
+      requireBilling()
+      return topupInfo(await paymentInfo(lease))
+    }, true),
+    quoteTopupAmount: (input: unknown) => run(async () => {
+      requireBilling()
+      const amount = parseBilling(() => parseAccountTopupAmountInput(fields(input, ['amount'])))
+      const quote = await client.quoteTopupAmount(amount)
+      return { amount: quote.amount, payableAmount: quote.payableAmount }
+    }, true),
+    createTopupPayment: (input: unknown) => mutate(async lease => {
+      requireBilling()
+      const parsed = parseBilling(() => parseAccountTopupPaymentInput(input))
+      const info = await paymentInfo(lease)
+      // 余额试算和下单只走易支付。其余渠道供支持它们的订阅套餐使用。
+      const method = info.paymentMethods.find(m => m.provider === 'epay' && m.type === parsed.paymentMethod)
+      if (!method) return rejectBilling('PAYMENT_METHOD_UNAVAILABLE')
+      if (parsed.amount < Math.max(info.minTopup, method.minTopup)) rejectBilling('INVALID_INPUT')
+      check(lease)
+      const checkout = await client.createTopupPayment(parsed)
+      check(lease)
+      return present(lease, checkoutTradeNo(checkout), () => openTopupCheckout(checkout, paymentWindow, options.parent?.()))
+    }, true),
+    closePaymentWindow,
+    listTopupOrders: (query?: unknown) => run(async () => {
+      requireBilling()
+      const input = parseBilling(() => parseAccountTopupOrdersQuery(
+        query === undefined ? undefined : fields(query, ['page', 'pageSize', 'keyword']),
+      ))
+      const { page, pageSize, total, orders } = await client.listTopupOrders(input)
+      return { page, pageSize, total, orders: orders.map(order => ({
+        id: order.id, amount: order.amount, paidAmount: order.money,
+        tradeNo: order.tradeNo, paymentMethod: order.paymentMethod, paymentProvider: order.paymentProvider,
+        createdAt: order.createdAt, completedAt: order.completedAt, status: order.status,
+      })) }
+    }, true),
+    redeemTopupCode: (input: unknown) => mutate(async lease => {
+      requireBilling()
+      const code = parseBilling(() => requiredString(fields(input, ['code']).code, '兑换码', 256))
+      const info = await client.getTopupInfo()
+      check(lease)
+      if (!info.redemptionEnabled) rejectBilling('UNSUPPORTED')
+      const result = await client.redeemTopupCode(code)
+      await refresh(lease, true, result.type === 'subscription')
+      scope.emit(lease, { type: 'usage-changed', sessionRevision: lease.sessionRevision, scope: 'redemption' })
+      return { quotaAdded: result.quotaAdded, ...(result.type ? { type: result.type } : {}) }
+    }),
+    transferAffiliateQuota: (input: unknown) => mutate(async lease => {
+      requireBilling()
+      const parsed = parseBilling(() => parseAccountAffiliateTransferInput(fields(input, ['quota']), lease.siteId === 'api'))
+      // 历史账号的客户端在同一会话读取并核对全额；这里不能先取整。
+      const transfer = () => client.transferAffiliateQuota(parsed)
+      if (lease.siteId === 'api') await withSub2ApiBillingCheck(lease.userId, { kind: 'transfer', quota: parsed.quota }, transfer)
+      else await transfer()
+      await refresh(lease, true, false)
+      return { transferred: true as const }
+    }),
+    openInvoicePortal: () => run(async lease => {
+      if (!options.invoicePortalWindow) return rejectBilling('INVOICE_PORTAL_UNAVAILABLE')
+      try {
+        await options.invoicePortalWindow.open({ siteId: lease.siteId === 'xm' ? 'solov' : 'solov-api', userId: lease.userId })
+        return { opened: true as const }
+      } catch { return rejectBilling('INVOICE_PORTAL_UNAVAILABLE') }
+    }),
+  }
+
+  const subscription = {
+    listPlans: () => run(showPlans, true),
+    getSelf: () => run(readSubscription, true),
+    updateBillingPreference: (input: unknown) => mutate(async lease => {
+      if (!capabilities(lease.siteId).supportsSubscriptionPreference) rejectBilling('UNSUPPORTED')
+      const preference = parseBilling(() => parseAccountBillingPreference(fields(input, ['preference']).preference))
+      const billingPreference = await client.updateSubscriptionPreference(preference)
+      await refresh(lease, false, true)
+      return { billingPreference }
+    }),
+    createSubscriptionPayment: (input: unknown) => mutate(async lease => {
+      const parsed = parseBilling(() => parseAccountSubscriptionPaymentInput(input))
+      const cap = capabilities(lease.siteId)
+      if (!cap.supportsSubscriptionOnlinePayment) rejectBilling('UNSUPPORTED')
+      const seen = shown
+      const plan = (await visiblePlans(lease)).find(p => p.id === parsed.planId)
+      check(lease)
+      if (!plan) return rejectBilling('PLAN_NOT_FOUND')
+      if (!plan.supportedProviders.includes(parsed.provider)) rejectBilling('PAYMENT_METHOD_UNAVAILABLE')
+      const info = await paymentInfo(lease)
+      if (!info.paymentMethods.some(method => method.provider === parsed.provider &&
+        (parsed.provider !== 'epay' || method.type === subscriptionPaymentType(parsed)))) {
+        rejectBilling('PAYMENT_METHOD_UNAVAILABLE')
+      }
+      check(lease)
+      checkPlan(seen, plan)
+      const checkout = await client.createSubscriptionPayment(parsed)
+      check(lease)
+      return present(lease, checkoutTradeNo(checkout), () => openSubscriptionCheckout(checkout, paymentWindow, options.parent?.()))
+    }, true),
+    purchaseWithBalance: (input: unknown) => mutate(async lease => {
+      if (!capabilities(lease.siteId).supportsSubscriptionBalancePurchase) rejectBilling('UNSUPPORTED')
+      const id = parseBilling(() => parsePositiveSafeInteger(fields(input, ['planId']).planId, '订阅方案'))
+      const seen = shown
+      const plan = (await visiblePlans(lease)).find(p => p.id === id)
+      check(lease)
+      if (!plan) return rejectBilling('PLAN_NOT_FOUND')
+      if (!plan.allowBalancePay) rejectBilling('UNSUPPORTED')
+      checkPlan(seen, plan)
+      if (plan.currency.toUpperCase() === 'USD') {
+        const balance = await client.getBalance()
+        check(lease)
+        if (balance.quotaPerUnit > 0 && balance.quota / balance.quotaPerUnit < plan.priceAmount) {
+          rejectBilling('INSUFFICIENT_BALANCE')
+        }
+      }
+      checkPlan(seen, plan)
+      const result = await client.purchaseSubscriptionWithBalance(id)
+      if (!result.purchased) rejectBilling('SERVER_ERROR')
+      await refresh(lease, true, true)
+      return { purchased: true as const }
+    }),
+    closePaymentWindow,
+  }
+
+  function clear() {
+    catalogRead = shown = undefined
+    writing = pending = null
+    subscriptionRead = undefined
+    lastSubscription = undefined
+  }
+  // 续期也会通知宿主，只有站点、本人或登录代次变化才清空已确认的操作。
+  const stamp = () => JSON.stringify([scope.site(), scope.current()?.userId, scope.revision()])
+  let account = stamp()
+  function onSessionChanged() {
+    const next = stamp()
+    if (next !== account) {
+      account = next
+      clear()
+      balances.reset()
+      scope.reset()
+    }
+    balances.bind()
+  }
+  // 主程序在 paymentWindow.suspend / resume 之前调用。切号未成功时，原窗口已经关闭，
+  // 控制器会按相同站点和用户重建查询器。只接回这笔订单，不接回其他旧会话操作。
+  let suspended: PaymentTicket | null = null
+  function suspendPayment() {
+    balances.suspend()
+    suspended = pending && (pending.closed || paymentWindow.isOpen()) ? pending : null
+    pending = null
+  }
+  function resumePayment() {
+    onSessionChanged()
+    const held = suspended
+    suspended = null
+    const lease = scope.current()
+    if (!pending && held && lease && held.lease.siteId === lease.siteId && held.lease.userId === lease.userId) {
+      pending = { ...held, lease }
+    }
+    balances.resume()
+  }
+
+  return {
+    service: {
+      getCapabilities: async () => {
+        try {
+          return { ok: true as const, data: capabilities(scope.site()) }
+        } catch (cause) {
+          return toBillingFailure(cause, true)
+        }
+      },
+      getBalance: () => run(balances.read, true),
+      topup, subscription, subscribe: scope.subscribe,
+    },
+    onPaymentTerminal, onSessionChanged, suspendPayment, resumePayment,
+    startBalanceRefresh: balances.startBalanceRefresh,
+    setForeground: balances.setForeground,
+    onOnline: balances.onOnline,
+    onAccountUsageChanged: balances.onAccountUsageChanged,
+    dispose() { suspended = null; balances.dispose(); clear(); scope.dispose() },
+  }
+}

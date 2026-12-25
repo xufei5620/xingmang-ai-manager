@@ -13,7 +13,7 @@ import { sub2ApiManagedCliKeyProfiles } from './catalog'
 import { managedKeyQuotaExhaustedMessage, sub2ApiManagedKeyStoppedMessage } from './account-key-quota'
 import { summarizeKeySecret } from './key-secret-summary'
 import { sub2ApiAnnouncementNotice } from './sub2api-announcements'
-import { parseRealmSavedAccount, RealmAccountError, type RealmSavedAccount } from './realm-account'
+import { isRealmRecord, parseRealmSavedAccount, RealmAccountError, type RealmSavedAccount } from './realm-account'
 import {
   createSub2ApiAccountClient, createSub2ApiSessionExecutor,
   Sub2ApiIdentityError,
@@ -172,12 +172,40 @@ function parseOrders(payload: unknown): NewApiTopupOrdersPage {
 }
 function parsePlans(payload: unknown): NewApiSubscriptionPlan[] {
   if (!Array.isArray(payload)) throw new RealmAccountError('PROTOCOL')
-  return payload.slice(0, 100).map((value) => {
-    const x = record(value)
-    const rawUnit = str(x.validity_unit, 'day').toLowerCase()
+  const plans: NewApiSubscriptionPlan[] = []
+  for (const value of payload.slice(0, 100)) {
+    if (!isRealmRecord(value)) continue
+    const id = value.id
+    const price = value.price
+    const validityDays = value.validity_days
+    if (typeof id !== 'number' || !Number.isSafeInteger(id) || id <= 0) continue
+    if (typeof price !== 'number' || !Number.isFinite(price) || price < 0) continue
+    if (typeof validityDays !== 'number' || !Number.isFinite(validityDays) || validityDays <= 0) continue
+    const rawUnit = str(value.validity_unit, 'day').toLowerCase()
     const durationUnit = rawUnit.startsWith('year') ? 'year' : rawUnit.startsWith('month') ? 'month' : rawUnit.startsWith('hour') ? 'hour' : 'day'
-    return { id: num(x.id), title: str(x.name, '订阅套餐'), subtitle: str(x.description), priceAmount: num(x.price), currency: str(x.currency, 'USD'), durationUnit, durationValue: num(x.validity_days), customSeconds: 0, allowBalancePay: false, allowWalletOverflow: false, maxPurchasePerUser: 0, totalAmount: null, upgradeGroup: str(x.group_name), downgradeGroup: '', quotaResetPeriod: 'never', quotaResetCustomSeconds: 0, stripePriceId: null, creemProductId: null, waffoPancakeProductId: null }
-  })
+    plans.push({
+      id,
+      title: str(value.name, '订阅套餐'),
+      subtitle: str(value.description),
+      priceAmount: price === 0 ? 0 : price,
+      currency: str(value.currency, 'USD'),
+      durationUnit,
+      durationValue: validityDays,
+      customSeconds: 0,
+      allowBalancePay: false,
+      allowWalletOverflow: false,
+      maxPurchasePerUser: 0,
+      totalAmount: null,
+      upgradeGroup: str(value.group_name),
+      downgradeGroup: '',
+      quotaResetPeriod: 'never',
+      quotaResetCustomSeconds: 0,
+      stripePriceId: null,
+      creemProductId: null,
+      waffoPancakeProductId: null,
+    })
+  }
+  return plans
 }
 function parseSubscriptionSelf(payload: unknown): NewApiSubscriptionSelf {
   if (!Array.isArray(payload)) throw new RealmAccountError('PROTOCOL')

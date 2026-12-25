@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { BillingRejection } from './billing-rejection'
 import {
   buildCliKeyName,
   computeBalanceDisplay,
@@ -49,6 +50,7 @@ import {
   parseSubscriptionPlans,
   parseSubscriptionCheckout,
   parseSubscriptionSelf,
+  withRawNewApiSubscriptionQuotas,
   parseTopupAmountQuote,
   parseTopupInfo,
   parseTopupOrdersPage,
@@ -63,6 +65,7 @@ import { accountKeyEnableExpiredMessage, accountKeyEnableUsedUpMessage, buildMan
 import { matchAccountErrorMessage } from '../src/renderer-v2/features/auth/account-errors'
 import { classifyOperationError } from '../src/renderer-v2/operation-error'
 import { noteRequestDiagnostics, requestDiagnosticsOf } from './request-diagnostics'
+import { toUiSubscriptionSelf } from './adapters/billing-subscriptions'
 
 function registerAckResponse(): Response {
   // RECON never confirmed a response shape for /api/user/register beyond the
@@ -1816,6 +1819,59 @@ describe('billing, subscription, and login-session parsers', () => {
     })).toThrow('支付表单字段内容异常')
   })
 
+  it('distinguishes missing subscription quota from an explicit zero', async () => {
+    const plan = { title: '月卡', price_amount: 10, duration_unit: 'month' }
+    expect(parseSubscriptionPlans([
+      { plan: { ...plan, id: 1 } },
+      { plan: { ...plan, id: 2, total_amount: 0 } },
+    ]).map((item) => item.totalAmount)).toEqual([null, 0])
+    const payload = { subscriptions: [
+      { subscription: { id: 1, plan_id: 1, status: 'active', start_time: 1_700_000_000, end_time: 1_800_000_000 } },
+      { subscription: { id: 2, plan_id: 2, status: 'active', amount_total: 0, amount_used: 0, start_time: 1_700_000_000, end_time: 1_800_000_000 } },
+    ] }
+    const rawSelf = await withRawNewApiSubscriptionQuotas(async () => parseSubscriptionSelf(payload))
+    expect(rawSelf.activeSubscriptions).toMatchObject([
+      { amountTotal: null, amountUsed: null },
+      { amountTotal: 0, amountUsed: 0 },
+    ])
+    const uiSelf = toUiSubscriptionSelf('xm', rawSelf, [], 1_750_000_000 * 1_000)
+    expect(uiSelf.activeSubscriptions).toMatchObject([
+      { remainingQuotaStatus: 'unknown', remainingAmount: null },
+      { remainingQuotaStatus: 'unlimited', remainingAmount: null },
+    ])
+    const defaultSelf = parseSubscriptionSelf(payload)
+    expect(defaultSelf.billingDataIncomplete).toBe(true)
+    expect(defaultSelf.activeSubscriptions).toMatchObject([
+      { amountTotal: 0, amountUsed: 0 },
+      { amountTotal: 0, amountUsed: 0 },
+    ])
+  })
+
+  it('skips plans with missing, non-numeric, or negative prices while keeping explicit zero-price plans', () => {
+    const base = { title: '套餐', duration_unit: 'month', duration_value: 1, quota_reset_period: 'never' }
+    const plans = parseSubscriptionPlans([
+      { plan: { ...base, id: 1, title: '缺价格' } },
+      { plan: { ...base, id: 2, title: '空价格', price_amount: null } },
+      { plan: { ...base, id: 3, title: '字符串价格', price_amount: '10' } },
+      { plan: { ...base, id: 4, title: '字符串零', price_amount: '0' } },
+      { plan: { ...base, id: 5, title: '免费文案', price_amount: 'free' } },
+      { plan: { ...base, id: 6, title: '布尔价格', price_amount: true } },
+      { plan: { ...base, id: 7, title: 'NaN价格', price_amount: Number.NaN } },
+      { plan: { ...base, id: 8, title: '无穷价格', price_amount: Number.POSITIVE_INFINITY } },
+      { plan: { ...base, id: 9, title: '负价格', price_amount: -1 } },
+      { plan: { ...base, id: Number.MAX_SAFE_INTEGER + 1, title: '越界ID', price_amount: 5 } },
+      { plan: { ...base, id: 10, title: '零元套餐', price_amount: 0 } },
+      { plan: { ...base, id: 11, title: '负零套餐', price_amount: -0 } },
+      { plan: { ...base, id: 12, title: '正常套餐', price_amount: 19.9 } },
+    ])
+    expect(plans.map((item) => ({ id: item.id, title: item.title, priceAmount: item.priceAmount }))).toEqual([
+      { id: 10, title: '零元套餐', priceAmount: 0 },
+      { id: 11, title: '负零套餐', priceAmount: 0 },
+      { id: 12, title: '正常套餐', priceAmount: 19.9 },
+    ])
+    expect(Object.is(plans[1]!.priceAmount, -0)).toBe(false)
+  })
+
   it('whitelists order, subscription, and session fields', () => {
     const orders = parseTopupOrdersPage({
       page: '2',
@@ -2106,6 +2162,90 @@ describe('billing and subscription requests', () => {
     }
   })
 
+  it('marks only explicit billing refusals and keeps the existing translated messages and diagnostics', async () => {
+    const fetchImpl = vi.fn<NewApiFetch>()
+    const client = await authenticatedClient(fetchImpl)
+    fetchImpl
+      .mockResolvedValueOnce(jsonResponse({ success: false, message: '兑换码无效或已使用' }))
+      .mockResolvedValueOnce(englishFailureResponse('Invitation quota is insufficient!'))
+      .mockResolvedValueOnce(jsonResponse({
+        success: false, message: 'Minimum transfer quota is 500!', message_key: 'Minimum transfer quota is {{min}}!',
+        message_params: { min: 500 },
+      }))
+      .mockResolvedValueOnce(englishFailureResponse('Insufficient balance'))
+    const rejected = [
+      [await client.redeemTopupCode('CODE-123').catch((error: unknown) => error), 'REDEMPTION_INVALID', '兑换码无效或已使用'],
+      [await client.transferAffiliateQuota({ quota: 500 }).catch((error: unknown) => error), 'AFFILIATE_TRANSFER_REJECTED', '邀请额度不足！'],
+      [await client.transferAffiliateQuota({ quota: 10 }).catch((error: unknown) => error), 'AFFILIATE_TRANSFER_REJECTED', '转移额度最小为500！'],
+      [await client.purchaseSubscriptionWithBalance(3).catch((error: unknown) => error), 'INSUFFICIENT_BALANCE', '余额不足'],
+    ] as const
+    for (const [error, code, message] of rejected) {
+      expect(error).toBeInstanceOf(BillingRejection)
+      expect(error).toMatchObject({ code, message })
+      expect(requestDiagnosticsOf(error)?.status).toBe(200)
+    }
+    expect(fetchImpl).toHaveBeenCalledTimes(4)
+  })
+
+  it.each(['500000', '＄1.000000', '¥7.300000', '¤0.010000', '€1.000000'])(
+    'recognizes the formatted minimum from the transfer endpoint (%s)', async min => {
+      const fetchImpl = vi.fn<NewApiFetch>()
+      const client = await authenticatedClient(fetchImpl)
+      fetchImpl.mockResolvedValueOnce(jsonResponse({
+        success: false, message: `Minimum transfer quota is ${min}!`,
+        message_key: 'Minimum transfer quota is {{min}}!', message_params: { min },
+      }))
+      const error = await client.transferAffiliateQuota({ quota: 10 }).catch((reason: unknown) => reason)
+      expect(error).toBeInstanceOf(BillingRejection)
+      expect(error).toMatchObject({ code: 'AFFILIATE_TRANSFER_REJECTED' })
+      expect(requestDiagnosticsOf(error)?.status).toBe(200)
+      expect(fetchImpl).toHaveBeenCalledTimes(1)
+    },
+  )
+
+  it.each([
+    ['0', '0'], ['-1', '-1'], ['0.000000', '0.000000'], ['500000', '400000'], ['1e6', '1e6'],
+    ['¥1.00', '¥1.00'], ['＄1.000000 EXTRA', '＄1.000000 EXTRA'], ['1\n', '1\n'],
+  ])('does not classify an ambiguous minimum (%s) as a confirmed refusal', async (min, rendered) => {
+    const fetchImpl = vi.fn<NewApiFetch>()
+    const client = await authenticatedClient(fetchImpl)
+    fetchImpl.mockResolvedValueOnce(jsonResponse({
+      success: false, message: `Minimum transfer quota is ${rendered}!`,
+      message_key: 'Minimum transfer quota is {{min}}!', message_params: { min },
+    }))
+    const error = await client.transferAffiliateQuota({ quota: 10 }).catch((reason: unknown) => reason)
+    expect(error).toBeInstanceOf(Error)
+    expect(error).not.toBeInstanceOf(BillingRejection)
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not infer a billing rejection from another operation, an ambiguous reply, or a lost response', async () => {
+    const fetchImpl = vi.fn<NewApiFetch>()
+    const client = await authenticatedClient(fetchImpl)
+    fetchImpl
+      .mockResolvedValueOnce(englishFailureResponse('Redemption failed, please try again later'))
+      .mockResolvedValueOnce(jsonResponse({ success: true, message: '兑换码无效或已使用', data: {} }))
+      .mockResolvedValueOnce(jsonResponse({ success: false, message: '兑换码无效或已使用', data: 500_000 }))
+      .mockResolvedValueOnce(jsonResponse({ message: '兑换码无效或已使用' }))
+      .mockResolvedValueOnce(jsonResponse({ success: false, message: '兑换码无效或已使用 CODE-123 test-access-token-abc' }))
+      .mockResolvedValueOnce(englishFailureResponse('Insufficient balance'))
+      .mockResolvedValueOnce(jsonResponse({ success: false, message: '余额不足' }, { status: 503 }))
+      .mockRejectedValueOnce(new Error('余额不足'))
+    const errors = []
+    for (let i = 0; i < 5; i++) {
+      errors.push(await client.redeemTopupCode('CODE-123').catch((error: unknown) => error))
+    }
+    errors.push(await client.transferAffiliateQuota({ quota: 500 }).catch((error: unknown) => error))
+    errors.push(await client.purchaseSubscriptionWithBalance(3).catch((error: unknown) => error))
+    errors.push(await client.purchaseSubscriptionWithBalance(3).catch((error: unknown) => error))
+    for (const error of errors) {
+      expect(error).toBeInstanceOf(Error)
+      expect(error).not.toBeInstanceOf(BillingRejection)
+      expect(String(error)).not.toMatch(/CODE-123|test-access-token-abc/)
+    }
+    expect(fetchImpl).toHaveBeenCalledTimes(8)
+  })
+
   it('lists subscriptions, reads current subscriptions, and purchases a plan with balance', async () => {
     const fetchImpl = vi.fn<NewApiFetch>()
     const client = await authenticatedClient(fetchImpl)
@@ -2113,6 +2253,7 @@ describe('billing and subscription requests', () => {
       .mockResolvedValueOnce(jsonResponse({ success: true, message: '', data: [{ plan: {
         id: 3,
         title: '月度套餐',
+        price_amount: 19.9,
         duration_unit: 'month',
         duration_value: 1,
         quota_reset_period: 'monthly',

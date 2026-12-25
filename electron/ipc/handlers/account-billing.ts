@@ -1,15 +1,8 @@
 // 主窗口业务通道的处理器：余额、充值、兑换码、邀请额度、订阅购买，付款页交给独立的支付窗口。
 // #1070 第 7 步从 ipc.ts 原样搬来：按域一个文件，ipc.ts 只管组装，各域共用的东西在 context.ts。
 import { BrowserWindow } from 'electron'
-import {
-  PaymentCheckoutRejected,
-  paymentFormLimits,
-  paymentQrLimits,
-  toCustomerPaymentError,
-  validatePaymentForm,
-  validatePaymentQrCode,
-  validatePaymentUrl,
-} from '../../payment-window'
+import { openSubscriptionCheckout, openTopupCheckout } from '../../billing-checkout'
+import { toCustomerPaymentError } from '../../payment-window'
 import { invoicePortalOpenFailedMessage } from '../../invoice-portal-window'
 import { assertPaymentMethodShown, subscriptionPaymentType, withoutHiddenPaymentMethods } from '../../payment-methods-off'
 import { requiredString } from '../parsers/common'
@@ -24,15 +17,6 @@ import {
 } from '../parsers/account-billing'
 import type { IpcHandlerContext } from './context'
 
-function validateCheckoutMetadata({ tradeNo, expiresAt }: { tradeNo: unknown; expiresAt: unknown }): void {
-  if (tradeNo !== null && (typeof tradeNo !== 'string' || tradeNo.length > paymentFormLimits.tradeNoLength)) {
-    throw new PaymentCheckoutRejected('支付订单号格式异常')
-  }
-  if (expiresAt !== null && (typeof expiresAt !== 'string' || expiresAt.length > paymentQrLimits.expiresAtLength || Number.isNaN(Date.parse(expiresAt)))) {
-    throw new PaymentCheckoutRejected('支付到期时间格式异常')
-  }
-}
-
 export function registerAccountBillingHandlers(ctx: IpcHandlerContext): void {
   const { options, registerTrustedHandler, accountService } = ctx
   // 状态文件读不到只是不藏，充值照常。
@@ -41,6 +25,29 @@ export function registerAccountBillingHandlers(ctx: IpcHandlerContext): void {
       return await options.hiddenPaymentMethods?.() ?? []
     } catch {
       return []
+    }
+  }
+  // 查渠道、下单和开窗期间都可能换账号。不能替新账号下单、替旧账号弹窗或把旧订单交给新账号。
+  async function createAndOpenPayment<Checkout, Receipt>(
+    method: string,
+    createOrder: () => Promise<Checkout>,
+    open: (checkout: Checkout) => Promise<Receipt>,
+  ): Promise<Receipt> {
+    const revision = accountService.getSessionRevision?.()
+    function assertCurrentAccount(): void {
+      if (accountService.getSessionRevision?.() !== revision) throw new Error('账号刚刚切换，请重试')
+    }
+    try {
+      const hidden = await hiddenPaymentMethods()
+      assertCurrentAccount()
+      assertPaymentMethodShown(method, hidden)
+      const checkout = await createOrder()
+      assertCurrentAccount()
+      const receipt = await open(checkout)
+      assertCurrentAccount()
+      return receipt
+    } catch (error) {
+      throw toCustomerPaymentError(error)
     }
   }
   registerTrustedHandler('account:get-balance', async () => {
@@ -58,34 +65,11 @@ export function registerAccountBillingHandlers(ctx: IpcHandlerContext): void {
   registerTrustedHandler('account:create-topup-payment', (event, input: unknown) => {
     const parsed = parseAccountTopupPaymentInput(input)
     const parent = BrowserWindow.fromWebContents(event.sender) ?? undefined
-    const revision = accountService.getSessionRevision?.()
-    return hiddenPaymentMethods().then((hidden) => {
-      assertPaymentMethodShown(parsed.paymentMethod, hidden)
-      return accountService.createTopupPayment(parsed)
-    }).then(async (checkout) => {
-      if (accountService.getSessionRevision?.() !== revision) throw new Error('账号刚刚切换，请重试')
-      // Validate the service result before handing it to the window and before
-      // exposing the order number. This keeps the IPC result a strict,
-      // renderer-safe DTO even if a backend adapter returns malformed data.
-      if (checkout && typeof checkout === 'object' && 'kind' in checkout) {
-        if (checkout.kind === 'url') {
-          const validated = validatePaymentUrl(checkout.url)
-          validateCheckoutMetadata(checkout)
-          await options.paymentWindow.openUrl(validated.url, parent, checkout.tradeNo)
-          return { opened: true as const, tradeNo: checkout.tradeNo }
-        }
-        if (checkout.kind === 'qrcode') {
-          const validated = validatePaymentQrCode(checkout)
-          if (!options.paymentWindow.openQrCode) throw new PaymentCheckoutRejected('当前版本不支持二维码支付')
-          await options.paymentWindow.openQrCode(validated, parent)
-          return { opened: true as const, tradeNo: validated.tradeNo }
-        }
-        throw new PaymentCheckoutRejected('支付结果类型不支持')
-      }
-      const validated = validatePaymentForm(checkout)
-      await options.paymentWindow.open(checkout, parent)
-      return { opened: true as const, tradeNo: validated.tradeNo }
-    }).catch((error: unknown) => { throw toCustomerPaymentError(error) })
+    return createAndOpenPayment(
+      parsed.paymentMethod,
+      () => accountService.createTopupPayment(parsed),
+      (checkout) => openTopupCheckout(checkout, options.paymentWindow, parent),
+    )
   })
   registerTrustedHandler('account:close-payment-window', () => {
     // 和点支付窗口右上角的 × 一样：付过款的订单在后台接着确认到账。
@@ -121,27 +105,11 @@ export function registerAccountBillingHandlers(ctx: IpcHandlerContext): void {
   registerTrustedHandler('account:create-subscription-payment', (event, input: unknown) => {
     const parsed = parseAccountSubscriptionPaymentInput(input)
     const parent = BrowserWindow.fromWebContents(event.sender) ?? undefined
-    const revision = accountService.getSessionRevision?.()
-    return hiddenPaymentMethods().then((hidden) => {
-      assertPaymentMethodShown(subscriptionPaymentType(parsed), hidden)
-      return accountService.createSubscriptionPayment(parsed)
-    }).then(async (checkout) => {
-      // 同充值那条：下单期间换了账号，这张订单是上一个账号的，不弹付款页，免得客户替别的账号付钱。
-      if (accountService.getSessionRevision?.() !== revision) throw new Error('账号刚刚切换，请重试')
-      validateCheckoutMetadata(checkout)
-      if (checkout.kind === 'form') await options.paymentWindow.open(checkout.form, parent)
-      else if (checkout.kind === 'qrcode') {
-        // 同充值那条：二维码内容先按白名单校验，再交给支付窗口。
-        const validated = validatePaymentQrCode(checkout)
-        if (!options.paymentWindow.openQrCode) throw new PaymentCheckoutRejected('当前版本不支持二维码支付')
-        await options.paymentWindow.openQrCode(validated, parent)
-      } else await options.paymentWindow.openUrl(checkout.url, parent, checkout.tradeNo)
-      return {
-        opened: true as const,
-        tradeNo: checkout.tradeNo,
-        expiresAt: checkout.expiresAt,
-      }
-    }).catch((error: unknown) => { throw toCustomerPaymentError(error) })
+    return createAndOpenPayment(
+      subscriptionPaymentType(parsed),
+      () => accountService.createSubscriptionPayment(parsed),
+      (checkout) => openSubscriptionCheckout(checkout, options.paymentWindow, parent),
+    )
   })
   registerTrustedHandler('account:purchase-subscription-balance', (_event, planId: unknown) => (
     accountService.purchaseSubscriptionWithBalance(parsePositiveSafeInteger(planId, '订阅方案 ID'))

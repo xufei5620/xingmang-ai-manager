@@ -7,6 +7,7 @@ import { summarizeKeySecret } from './key-secret-summary'
 import { parseSub2ApiAnnouncements, type Sub2ApiAnnouncement } from './sub2api-announcements'
 import { isJsonContentType, isServiceUnavailableResponse } from './network-failure'
 import { readBoundedResponseBytes } from './bounded-response'
+import { checkSub2ApiTransfer, sub2ApiBillingPlans } from './sub2api-billing-check'
 
 export interface Sub2ApiAccountClientOptions {
   /** Required injection; no default production fetch and no renderer-provided base URL. */
@@ -644,12 +645,17 @@ export function createSub2ApiAccountClient(options: Sub2ApiAccountClientOptions)
       return request('/redeem', 'POST', { code: code.trim() }, session.credential.accessToken, signal)
     },
     listPaymentOrders: async (saved: RealmSavedAccount, query: Record<string, unknown>, signal: AbortSignal) => authedRequest(saved, `/payment/orders/my${queryString(query)}`, signal),
-    listSubscriptionPlans: async (saved: RealmSavedAccount, signal: AbortSignal) => authedRequest(saved, '/payment/plans', signal),
+    listSubscriptionPlans: async (saved: RealmSavedAccount, signal: AbortSignal) =>
+      sub2ApiBillingPlans(saved, await authedRequest(saved, '/payment/plans', signal)),
     getSubscriptions: async (saved: RealmSavedAccount, path: 'active' | 'all' | 'progress' | 'summary', signal: AbortSignal) => {
       const route = path === 'all' ? '/subscriptions' : path === 'active' ? '/subscriptions/active' : `/subscriptions/${path}`
       return authedRequest(saved, route, signal)
     },
-    getAffiliate: async (saved: RealmSavedAccount, signal: AbortSignal) => authedRequest(saved, '/user/aff', signal),
+    getAffiliate: async (saved: RealmSavedAccount, signal: AbortSignal) => {
+      const raw = await authedRequest(saved, '/user/aff', signal)
+      checkSub2ApiTransfer(saved, raw)
+      return raw
+    },
     listAnnouncements: async (saved: RealmSavedAccount, signal: AbortSignal) => {
       const session = apiSession(saved)
       // Like new-api rich notices, Sub2API content can contain inline images.
