@@ -54,7 +54,7 @@ npm run panels:compare -- --mockup ../mockup/design/1.0-mockup 登录1   # 只�
 ## 做一页的步骤
 
 1. 在 [`testing/mockup-pages.md`](testing/mockup-pages.md) 找到这一页的画面和界面稿里的源码文件。
-2. `testing/mockup-states.json` 已经写好 400 张画面各自怎么打开：`page` 是页面编号，`script` 是打开以后做的动作。
+2. `testing/mockup-states.json` 已经写好 406 张画面各自怎么打开：`page` 是页面编号，`script` 是打开以后做的动作。
 3. 建 `pages/<页面>/`，照首页分成画面、参数类型、纯逻辑、样式四份，示例数据放 `fixtures/`。
 4. 在 `preview/scenarios.ts` 用同一个画面名登记，写清点哪个按钮打开。软件一打开就要在的弹窗用 `dialog`、`panel`，不要只试点出来的那种。
 5. 跑比对。没通过就看 `--out` 文件夹里的“差别”图，红的地方就是不一样的。
@@ -88,7 +88,7 @@ npm run panels:compare -- --mockup ../mockup/design/1.0-mockup 登录1   # 只�
 - 界面稿的位置是按 1440×900 写死的数。照着数字抄能通过比对，窗口一变就乱。先按面板的宽高排，再用比对核。
 - 行高漏写最常见：每行只差两像素，几段加起来就过不了。报“位置差”而且越往下越大，先查行高。
 - 改了公用样式，要把已经做好的画面全部重比一遍。
-- 余额这类从服务器读来的数，没读到就传 `null`，画面写“—”并给重新读取的按钮。不要用 0 顶替，客户会以为钱没了。
+- 余额这类从服务器读来的数，还没读到或读失败都传 `null`，画面写“—”。正在读时另传 `balanceLoading: true`，画面转圈；读失败不传，画面给重新读取的按钮。不要用 0 顶替，客户会以为钱没了。
 - `Dialog` 居中会算出半个像素，字会发虚，用 `topPercent` 对到整数。
 - 中文引号由单独一份字体画，不要改 `--font` 的顺序。
 

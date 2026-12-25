@@ -17,8 +17,10 @@ export interface SidebarApp extends SidebarEntry {
 export interface SidebarAccount {
   name: string
   avatarUrl?: string
-  /** 已经排好版的余额，例如 128.50。界面不做换算。没读到时给 null，不要拿 0 顶替。 */
+  /** 已经排好版的余额，例如 128.50。界面不做换算。还没读到或读失败时给 null，不要拿 0 顶替。 */
   balance: string | null
+  /** 正在读。只在 balance 是 null 时有用：true 转圈，不给就是读失败，出重新读取的按钮。已有余额时后台刷新照旧显示原来的数。 */
+  balanceLoading?: boolean
   balanceLow?: boolean
   unreadCount: number
 }

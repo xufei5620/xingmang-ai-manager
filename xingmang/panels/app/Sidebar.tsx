@@ -105,7 +105,9 @@ export function Sidebar(props: SidebarProps & SidebarRefs) {
         <div className={classNames('xm-wallet', balanceLow && 'low')}>
           <Icon name="wallet" className="xm-wallet-icon" />
           <b className="xm-spacer">{balance}{balanceLow && <small>余额不足</small>}</b>
-          {account.balance === null && <IconButton icon="refresh-cw" iconSize={16} className="reload" label="余额读取失败，重新读取" onClick={props.onReloadBalance} />}
+          {account.balance === null && (account.balanceLoading
+            ? <span className="loading" role="status" title="正在读取余额" aria-label="正在读取余额"><Icon name="loader-circle" size={16} /></span>
+            : <IconButton icon="refresh-cw" iconSize={16} className="reload" label="余额读取失败，重新读取" onClick={props.onReloadBalance} />)}
           <Button variant={balanceLow ? 'primary' : 'plain'} small onClick={props.onRecharge}><Icon name="plus" size={15} />充值</Button>
         </div>
       )}

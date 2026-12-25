@@ -9,7 +9,7 @@ import { SearchDialog } from '../app/SearchDialog'
 import type { DesktopPlatform, ThemeChoice } from '../app/types'
 import type { WindowActions } from '../app/WindowControls'
 import { composerFolders, composerProviders, composerSelections, composerSkills, heroCities, heroPreferences, quickStartItems, recentWorks } from '../fixtures/home'
-import { announcement, messages as sampleMessages, searchEntries, sidebarAccount, sidebarApps, sidebarEntries } from '../fixtures/shell'
+import { announcement, loadingBalanceAccount, messages as sampleMessages, searchEntries, sidebarAccount, sidebarApps, sidebarEntries } from '../fixtures/shell'
 import { PageError } from '../pages/error/PageError'
 import { Composer, type ComposerProps } from '../pages/home/Composer'
 import { settleSelection } from '../pages/home/composer-state'
@@ -89,9 +89,16 @@ export function PreviewApp() {
   const systemDark = useMediaQuery(darkQuery)
   const narrow = useMediaQuery(narrowWindowQuery)
   const theme = themeChoice === 'auto' ? (systemDark ? 'dark' : 'light') : themeChoice
-  const [balanceReloaded, setBalanceReloaded] = useState(false)
-  const account = { ...((!balanceReloaded && scenario.account) || sidebarAccount), unreadCount: messages.filter(({ unread }) => unread).length }
+  const [balanceReload, setBalanceReload] = useState<'none' | 'loading' | 'done'>('none')
+  const balanceAccount = balanceReload === 'loading' ? loadingBalanceAccount : balanceReload === 'done' ? sidebarAccount : scenario.account ?? sidebarAccount
+  const account = { ...balanceAccount, unreadCount: messages.filter(({ unread }) => unread).length }
   const selection = selections[providerId]
+
+  useEffect(() => {
+    if (balanceReload !== 'loading') return
+    const timer = window.setTimeout(() => setBalanceReload('done'), 900)
+    return () => window.clearTimeout(timer)
+  }, [balanceReload])
 
   useEffect(() => {
     if (scenario.toast) showToast(scenario.toast)
@@ -180,7 +187,7 @@ export function PreviewApp() {
         onBrand: () => setActiveId('home'),
         onSearch: () => setDialog('search'),
         onRecharge: notYet,
-        onReloadBalance: () => setBalanceReloaded(true),
+        onReloadBalance: () => setBalanceReload('loading'),
         onOpenAccount: () => setPanel('account'),
         onOpenMessages: () => setPanel('messages'),
         onNoticeAction: notYet,
