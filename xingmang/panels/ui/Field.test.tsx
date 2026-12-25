@@ -203,6 +203,39 @@ describe('Field', () => {
     expect(precedence).toEqual({ kind: 'error', content: '密码错误' })
   })
 
+  it('keeps error alert semantics without highlighting the input box when highlightBox is false', () => {
+    const html = renderToStaticMarkup(
+      <Field
+        icon="lock"
+        label="密码"
+        password
+        value="12345678"
+        feedback={{ kind: 'error', content: '网络未连接，请检查后重试', highlightBox: false }}
+        onValueChange={doNothing}
+      />,
+    )
+    expect(html).toContain('<div class="xm-field-box">')
+    expect(html).not.toContain('xm-field-box invalid')
+    expect(html).toContain('aria-invalid="false"')
+    expect(html).toMatch(/<div class="xm-field-error" id="[^"]+" role="alert">网络未连接，请检查后重试<\/div>/)
+    expect(html).not.toContain('xm-field-error warning')
+    expect(html).not.toContain('xm-field-error info')
+    expect(html).not.toContain('xm-field-error loading')
+
+    const highlighted = renderToStaticMarkup(
+      <Field
+        icon="lock"
+        label="密码"
+        password
+        value="1234"
+        feedback={{ kind: 'error', content: '账号或密码错误', highlightBox: true }}
+        onValueChange={doNothing}
+      />,
+    )
+    expect(highlighted).toContain('<div class="xm-field-box invalid">')
+    expect(highlighted).toContain('aria-invalid="true"')
+  })
+
   it('omits the reserved feedback row only when reserveFeedbackSpace is false and there is no feedback', () => {
     const collapsed = renderToStaticMarkup(
       <Field icon="mail" label="邮箱" reserveFeedbackSpace={false} onValueChange={doNothing} />,
@@ -331,5 +364,23 @@ describe('Field', () => {
     expect(isSavedPasswordBoundaryDelete('Backspace', 0, 8, 8)).toBe(false)
     expect(isSavedPasswordBoundaryDelete('Backspace', 0, 0, 8, true)).toBe(false)
     expect(isSavedPasswordBoundaryDelete('a', 0, 0, 8)).toBe(false)
+  })
+
+  it('supports invalid prop to highlight box and mark aria-invalid without rendering an empty error line', () => {
+    const html = renderToStaticMarkup(
+      <Field
+        icon="lock"
+        label="新密码"
+        password
+        invalid
+        reserveFeedbackSpace={false}
+        value="1234"
+        onValueChange={doNothing}
+      />,
+    )
+    expect(html).toContain('xm-field-box invalid')
+    expect(html).toContain('aria-invalid="true"')
+    expect(html).not.toContain('aria-describedby=')
+    expect(html).not.toContain('xm-field-error')
   })
 })

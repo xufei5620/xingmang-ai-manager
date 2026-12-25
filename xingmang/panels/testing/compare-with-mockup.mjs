@@ -17,7 +17,7 @@ const viewport = { width: 1440, height: 900 }
 const channelTolerance = 24
 const maximumDifference = 0.5
 const maximumOffset = 1
-const contentTypes = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.webp': 'image/webp', '.png': 'image/png', '.woff2': 'font/woff2' }
+const contentTypes = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.webp': 'image/webp', '.jpg': 'image/jpeg', '.png': 'image/png', '.woff2': 'font/woff2' }
 
 function readArguments(argv) {
   const options = { names: [], mockup: process.env.XINGMANG_MOCKUP_DIR, out: undefined }

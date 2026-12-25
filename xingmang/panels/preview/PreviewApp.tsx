@@ -6,6 +6,7 @@ import { MessagesPanel } from '../app/MessagesPanel'
 import { NewConversationDialog } from '../app/NewConversationDialog'
 import { ReloginDialog } from '../app/ReloginDialog'
 import { SearchDialog } from '../app/SearchDialog'
+import { SignedOutShell } from '../app/SignedOutShell'
 import type { DesktopPlatform, ThemeChoice } from '../app/types'
 import type { WindowActions } from '../app/WindowControls'
 import { composerFolders, composerProviders, composerSelections, composerSkills, heroCities, heroPreferences, quickStartItems, recentWorks } from '../fixtures/home'
@@ -14,6 +15,7 @@ import { PageError } from '../pages/error/PageError'
 import { Composer, type ComposerProps } from '../pages/home/Composer'
 import { settleSelection } from '../pages/home/composer-state'
 import { HomePage } from '../pages/home/HomePage'
+import { LoginPage } from '../pages/login/LoginPage'
 import type { ComposerAttachment, VoiceInputState } from '../pages/home/types'
 import { Button } from '../ui/controls'
 import { Popover } from '../ui/Popover'
@@ -164,6 +166,26 @@ export function PreviewApp() {
   const openFromSearch = (id: string) => {
     closeDialog()
     setActiveId(id)
+  }
+
+  if (scenario.page === 'login') {
+    return (
+      <SignedOutShell
+        platform={platform}
+        theme={theme}
+        windowActions={host}
+        toast={toast}
+        onToastDismiss={dismissToast}
+      >
+        <LoginPage
+          {...scenario.login}
+          dark={theme === 'dark'}
+          onContactSupport={() => showToast({ text: '已打开帮助与客服' })}
+          onOpenWebsite={() => showToast({ text: '已在浏览器中打开' })}
+          onNotify={(message) => showToast({ text: message })}
+        />
+      </SignedOutShell>
+    )
   }
 
   return (
