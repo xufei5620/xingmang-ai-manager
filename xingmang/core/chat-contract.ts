@@ -359,6 +359,12 @@ export interface ChatPermissionPromptRequest {
   readonly createdAt: string
 }
 
+export const CHAT_QUESTION_LIMITS = {
+  maxQuestions: 8,
+  maxOptionsPerQuestion: 20,
+  maxTextLength: 2_000,
+} as const
+
 export interface ChatQuestionOption {
   readonly label: string
   readonly description?: string
@@ -372,6 +378,10 @@ export interface ChatQuestionItem {
   readonly multiSelect: boolean
   readonly required?: true
   readonly options: readonly ChatQuestionOption[]
+  /** 是否允许客户自行输入文字回答。 */
+  readonly allowFreeText?: boolean
+  /** 私密输入标记：界面输入时遮罩展示，不进日志也不进对话记录。 */
+  readonly secretInput?: boolean
 }
 
 export interface ChatQuestionPromptRequest {
@@ -401,6 +411,10 @@ export type ChatInteractiveResponseInput =
       readonly requestId: string
       readonly answers: Readonly<Record<string, readonly string[]>>
       readonly freeTextNote?: string
+      /** 客户跳过或未回答整组问题；为 true 时 answers 与 freeTextAnswers 必须为空。 */
+      readonly unanswered?: boolean
+      /** 按题号存放客户自行输入的文字回答（仅用于允许自由输入的题目）。 */
+      readonly freeTextAnswers?: Readonly<Record<string, string>>
       readonly sessionRevision?: number
     }
 

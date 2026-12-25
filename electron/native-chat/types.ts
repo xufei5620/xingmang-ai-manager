@@ -129,12 +129,36 @@ export type NativeChatResult<TData> =
   | { readonly ok: true; readonly data: TData }
   | { readonly ok: false; readonly error: NativeChatNormalizedError }
 
+export const NATIVE_CHAT_QUESTION_LIMITS = {
+  maxQuestions: 8,
+  maxOptionsPerQuestion: 20,
+  maxTextLength: 2_000,
+} as const
+
+export interface ChatQuestionOption {
+  readonly label: string
+  readonly description?: string
+  readonly recommended?: true
+}
+
+export interface ChatQuestionItem {
+  readonly id: string
+  readonly question: string
+  readonly header?: string
+  readonly multiSelect: boolean
+  readonly required?: true
+  readonly options: readonly ChatQuestionOption[]
+  readonly allowFreeText?: boolean
+  readonly secretInput?: boolean
+}
+
 export const NATIVE_CHAT_EVENT_TYPES = [
   'turn-started',
   'text-delta',
   'action-started',
   'action-completed',
   'approval-requested',
+  'question-requested',
   'usage',
   'turn-completed',
   'turn-failed',
@@ -352,6 +376,23 @@ export interface NativeChatRespondApprovalResult {
   readonly accepted: boolean
 }
 
+export interface NativeChatRespondQuestionInput {
+  readonly nativeSessionId: string
+  readonly questionId: string
+  readonly turnId?: string
+  readonly answers?: Readonly<Record<string, readonly string[]>>
+  readonly freeTextAnswers?: Readonly<Record<string, string>>
+  readonly unanswered?: boolean
+  readonly reason?: string
+  readonly signal?: AbortSignal
+}
+
+export interface NativeChatRespondQuestionResult {
+  readonly questionId: string
+  readonly accepted: boolean
+  readonly unanswered: boolean
+}
+
 export interface NativeChatCloseOptions {
   readonly nativeSessionId?: string
   readonly timeoutMs?: number
@@ -459,6 +500,17 @@ export interface NativeChatApprovalRequestedEvent {
   readonly timestamp?: string
 }
 
+export interface NativeChatQuestionRequestedEvent {
+  readonly type: 'question-requested'
+  readonly nativeSessionId: string
+  readonly turnId?: string
+  readonly requestId?: string
+  readonly questionId: string
+  readonly questions: readonly ChatQuestionItem[]
+  readonly replyAsMessage?: true
+  readonly timestamp?: string
+}
+
 export interface NativeChatUsageEvent {
   readonly type: 'usage'
   readonly nativeSessionId: string
@@ -516,6 +568,7 @@ export type NativeChatAdapterEvent =
   | NativeChatActionStartedEvent
   | NativeChatActionCompletedEvent
   | NativeChatApprovalRequestedEvent
+  | NativeChatQuestionRequestedEvent
   | NativeChatUsageEvent
   | NativeChatTurnCompletedEvent
   | NativeChatTurnFailedEvent
@@ -527,6 +580,7 @@ export type NativeChatGuardEvent =
   | NativeChatActionStartedEvent
   | NativeChatActionCompletedEvent
   | NativeChatApprovalRequestedEvent
+  | NativeChatQuestionRequestedEvent
   | NativeChatUsageEvent
   | NativeChatTurnCompletedEvent
   | NativeChatTurnFailedEvent
@@ -539,6 +593,7 @@ export interface NativeChatProviderAdapter {
   sendMessage(input: NativeChatAdapterSendMessageInput): Promise<NativeChatAdapterSendMessageResult>
   stopTurn(input: NativeChatStopTurnInput): Promise<NativeChatStopTurnResult>
   respondApproval(input: NativeChatRespondApprovalInput): Promise<NativeChatRespondApprovalResult>
+  respondQuestion(input: NativeChatRespondQuestionInput): Promise<NativeChatRespondQuestionResult>
   close(options?: NativeChatCloseOptions): Promise<NativeChatCloseResult | void>
   forceTerminate(options?: NativeChatCloseOptions): Promise<void> | void
   subscribe(listener: (event: NativeChatAdapterEvent) => void): UiUnsubscribe
@@ -750,6 +805,12 @@ export const NATIVE_CHAT_GUARD_MESSAGES = {
   invalidApprovalDecision: '操作未完成，请重试。',
   disallowedApprovalDecision: '当前工具未提供该确认选项，请重新选择允许或拒绝。',
   approvalExpired: NATIVE_CHAT_CUSTOMER_MESSAGES.INTERACTIVE_REQUEST_EXPIRED,
+  questionExpired: NATIVE_CHAT_CUSTOMER_MESSAGES.INTERACTIVE_REQUEST_EXPIRED,
+  questionAnswerRequired: '请先完成必答题后再提交，或直接跳过。',
+  questionInvalidChoice: '所选答案不在可选项范围内，请重新选择。',
+  questionSingleSelectOnly: '该问题仅支持单选，请只选择一项。',
+  questionFreeTextUnsupported: '该问题不支持自行输入，请从可选项中选择。',
+  questionFreeTextTooLong: '输入内容超出长度上限，请精简后再试。',
 } as const
 
 const DEFAULT_ACTION_HINT_BY_CODE: Readonly<Partial<Record<NativeChatErrorCode, UiActionHint>>> = {

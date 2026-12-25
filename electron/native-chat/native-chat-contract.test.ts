@@ -5,12 +5,15 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   CHAT_INTERACTION_MODES,
   CHAT_PERMISSION_MODES,
+  CHAT_QUESTION_LIMITS,
   type ChatErrorCode as CoreChatErrorCode,
   type ChatInteractionMode as CoreChatInteractionMode,
   type ChatInteractionModeSupport as CoreChatInteractionModeSupport,
   type ChatMessageAttachmentInput as CoreChatMessageAttachmentInput,
   type ChatPermissionMode as CoreChatPermissionMode,
   type ChatPermissionSupport as CoreChatPermissionSupport,
+  type ChatQuestionItem as CoreChatQuestionItem,
+  type ChatQuestionOption as CoreChatQuestionOption,
 } from '../../xingmang/core/chat-contract'
 import type {
   UiActionHint as CoreUiActionHint,
@@ -27,6 +30,7 @@ import {
   NATIVE_CHAT_GUARD_MESSAGES,
   NATIVE_CHAT_INTERACTION_MODES,
   NATIVE_CHAT_PERMISSION_MODES,
+  NATIVE_CHAT_QUESTION_LIMITS,
   NativeChatAdapterError,
   createNativeChatGuard,
   isChatErrorCode,
@@ -42,6 +46,8 @@ import {
   type ChatMessageAttachmentInput,
   type ChatPermissionMode,
   type ChatPermissionSupport,
+  type ChatQuestionItem,
+  type ChatQuestionOption,
   type NativeChatAdapterEvent,
   type NativeChatApprovalDecision,
   type NativeChatGuardEvent,
@@ -69,6 +75,8 @@ const _verifyActionHintParity: AssertEqual<UiActionHint, CoreUiActionHint> = tru
 const _verifyDomainErrorParity: AssertEqual<UiDomainError<ChatErrorCode>, CoreUiDomainError<CoreChatErrorCode>> = true
 const _verifyUiResultParity: AssertEqual<UiResult<string, ChatErrorCode>, CoreUiResult<string, CoreChatErrorCode>> = true
 const _verifyUnsubscribeParity: AssertEqual<UiUnsubscribe, CoreUiUnsubscribe> = true
+const _verifyQuestionOptionParity: AssertEqual<ChatQuestionOption, CoreChatQuestionOption> = true
+const _verifyQuestionItemParity: AssertEqual<ChatQuestionItem, CoreChatQuestionItem> = true
 void [
   _verifyChatErrorCodeParity,
   _verifyPermissionModeParity,
@@ -80,6 +88,8 @@ void [
   _verifyDomainErrorParity,
   _verifyUiResultParity,
   _verifyUnsubscribeParity,
+  _verifyQuestionOptionParity,
+  _verifyQuestionItemParity,
 ]
 
 const trackedAdapters: FakeNativeChatAdapter[] = []
@@ -107,11 +117,13 @@ describe('electron/native-chat shared contract, guard, and fake adapter', () => 
       'action-started',
       'action-completed',
       'approval-requested',
+      'question-requested',
       'usage',
       'turn-completed',
       'turn-failed',
       'disconnected',
     ])
+    expect(NATIVE_CHAT_QUESTION_LIMITS).toEqual(CHAT_QUESTION_LIMITS)
   })
 
   it('represents unreadable contextWindowTokens and effort options honestly as null/undefined without inventing fake numbers', async () => {
@@ -3536,5 +3548,559 @@ describe('Nova review follow-up: 6 major + 2 minor items (regression)', () => {
       timeoutMs: 25,
     })
     expect(switchReopenOk.ok).toBe(true)
+  })
+})
+
+describe('AI-asks-customer question contract & 2685-1 close-reopen serialization', () => {
+  it('forwards sanitized whitelisted question-requested events, supports choice + freeTextAnswers, and strips private fields', async () => {
+    const token = 'sk-question-prompt-token-12345'
+    const adapter = makeAdapter({
+      defaultScript: {
+        deltas: [],
+        requireQuestion: {
+          questionId: 'q-1',
+          replyAsMessage: true,
+          rawEventExtras: { internalSecretField: 'leaked-private-prop' },
+          questions: [
+            {
+              id: 'env',
+              question: `使用哪个环境？（别带 ${token}）`,
+              header: `部署环境 ${token}`,
+              multiSelect: false,
+              required: true,
+              allowFreeText: true,
+              options: [
+                { label: '预发布', description: `先看测试区 ${token}`, recommended: true },
+                { label: `生产 ${token}`, description: '正式环境' },
+              ],
+            },
+          ],
+        },
+      },
+    })
+    const guard = createNativeChatGuard(adapter, { sensitiveValues: [token] })
+    const events: NativeChatGuardEvent[] = []
+    guard.subscribe((ev) => events.push(ev))
+
+    const opened = await guard.openOrResumeSession({ projectFolder: '/tmp/proj', permissionMode: 'ask' })
+    expect(opened.ok).toBe(true)
+    if (!opened.ok) return
+    const sid = opened.data.nativeSessionId
+
+    const sendRes = await guard.sendMessage({ requestId: 'req-q-1', nativeSessionId: sid, text: 'deploy' })
+    expect(sendRes.ok).toBe(true)
+
+    const asked = await vi.waitFor(() => {
+      const match = events.find((e) => e.type === 'question-requested')
+      expect(match).toBeDefined()
+      return match as Extract<NativeChatGuardEvent, { type: 'question-requested' }>
+    })
+    expect(asked.questionId).toBe('q-1')
+    expect(asked.replyAsMessage).toBe(true)
+    expect('internalSecretField' in asked).toBe(false)
+    expect(asked.questions[0]?.question).not.toContain(token)
+    expect(asked.questions[0]?.header).not.toContain(token)
+    expect(asked.questions[0]?.options[0]?.description).not.toContain(token)
+    expect(asked.questions[0]?.options[1]?.label).not.toContain(token)
+
+    const ansRes = await guard.respondQuestion({
+      nativeSessionId: sid,
+      questionId: 'q-1',
+      answers: { env: ['预发布'] },
+      freeTextAnswers: { env: '补充备注：走灰度' },
+    })
+    expect(ansRes).toEqual({
+      ok: true,
+      data: { questionId: 'q-1', accepted: true, unanswered: false },
+    })
+    expect(adapter.getCalls().respondQuestion).toHaveLength(1)
+    expect(adapter.getCalls().respondQuestion[0]?.freeTextAnswers).toEqual({ env: '补充备注：走灰度' })
+
+    await vi.waitFor(() => {
+      expect(events.some((e) => e.type === 'turn-completed')).toBe(true)
+    })
+  })
+
+  it('rejects invalid choices, missing required items, unsupported freeText and over-long text without expiring valid retry', async () => {
+    const adapter = makeAdapter({
+      defaultScript: {
+        deltas: [],
+        requireQuestion: {
+          questionId: 'q-val',
+          questions: [
+            {
+              id: 'single',
+              question: '选一项',
+              multiSelect: false,
+              required: true,
+              allowFreeText: false,
+              options: [{ label: 'A' }, { label: 'B' }],
+            },
+            {
+              id: 'note',
+              question: '补充说明',
+              multiSelect: false,
+              allowFreeText: true,
+              options: [{ label: '无' }],
+            },
+          ],
+        },
+      },
+    })
+    const guard = createNativeChatGuard(adapter)
+    const events: NativeChatGuardEvent[] = []
+    guard.subscribe((ev) => events.push(ev))
+
+    const opened = await guard.openOrResumeSession({ projectFolder: '/tmp/proj', permissionMode: 'ask' })
+    expect(opened.ok).toBe(true)
+    if (!opened.ok) return
+    const sid = opened.data.nativeSessionId
+    await guard.sendMessage({ requestId: 'req-val', nativeSessionId: sid, text: 'ask' })
+    await vi.waitFor(() => {
+      expect(events.some((e) => e.type === 'question-requested')).toBe(true)
+    })
+
+    const badMulti = await guard.respondQuestion({
+      nativeSessionId: sid,
+      questionId: 'q-val',
+      answers: { single: ['A', 'B'] },
+    })
+    expect(badMulti.ok).toBe(false)
+    if (!badMulti.ok) expect(badMulti.error.code).toBe('INVALID_INPUT')
+
+    const badChoice = await guard.respondQuestion({
+      nativeSessionId: sid,
+      questionId: 'q-val',
+      answers: { single: ['C'] },
+    })
+    expect(badChoice.ok).toBe(false)
+
+    const badReq = await guard.respondQuestion({
+      nativeSessionId: sid,
+      questionId: 'q-val',
+      answers: {},
+    })
+    expect(badReq.ok).toBe(false)
+
+    const badFreeText = await guard.respondQuestion({
+      nativeSessionId: sid,
+      questionId: 'q-val',
+      answers: { single: ['A'] },
+      freeTextAnswers: { single: '强行手填' },
+    })
+    expect(badFreeText.ok).toBe(false)
+
+    const tooLongFreeText = await guard.respondQuestion({
+      nativeSessionId: sid,
+      questionId: 'q-val',
+      answers: { single: ['A'] },
+      freeTextAnswers: { note: '字'.repeat(2001) },
+    })
+    expect(tooLongFreeText.ok).toBe(false)
+
+    const badUnknownId = await guard.respondQuestion({
+      nativeSessionId: sid,
+      questionId: 'q-val',
+      answers: { nope: ['A'] },
+    })
+    expect(badUnknownId.ok).toBe(false)
+
+    // 多次校验失败后问题仍保留待答，正确回答依旧成功
+    const okRes = await guard.respondQuestion({
+      nativeSessionId: sid,
+      questionId: 'q-val',
+      answers: { single: ['B'] },
+      freeTextAnswers: { note: '合法备注' },
+    })
+    expect(okRes.ok).toBe(true)
+    expect(adapter.getCalls().respondQuestion).toHaveLength(1)
+  })
+
+  it('allows skipping required questions via unanswered:true and rejects unanswered:true combined with non-empty answers', async () => {
+    const adapter = makeAdapter({
+      defaultScript: {
+        deltas: [],
+        requireQuestion: {
+          questionId: 'q-skip',
+          questions: [
+            {
+              id: 'must',
+              question: '必选',
+              multiSelect: false,
+              required: true,
+              options: [{ label: '是' }, { label: '否' }],
+            },
+          ],
+        },
+      },
+    })
+    const guard = createNativeChatGuard(adapter)
+    const events: NativeChatGuardEvent[] = []
+    guard.subscribe((ev) => events.push(ev))
+
+    const opened = await guard.openOrResumeSession({ projectFolder: '/tmp/proj', permissionMode: 'ask' })
+    expect(opened.ok).toBe(true)
+    if (!opened.ok) return
+    const sid = opened.data.nativeSessionId
+    await guard.sendMessage({ requestId: 'req-skip', nativeSessionId: sid, text: 'ask' })
+    await vi.waitFor(() => {
+      expect(events.some((e) => e.type === 'question-requested')).toBe(true)
+    })
+
+    const badMixed = await guard.respondQuestion({
+      nativeSessionId: sid,
+      questionId: 'q-skip',
+      answers: { must: ['是'] },
+      unanswered: true,
+    })
+    expect(badMixed.ok).toBe(false)
+    if (!badMixed.ok) expect(badMixed.error.code).toBe('INVALID_INPUT')
+
+    const skipRes = await guard.respondQuestion({
+      nativeSessionId: sid,
+      questionId: 'q-skip',
+      answers: {},
+      unanswered: true,
+    })
+    expect(skipRes).toEqual({
+      ok: true,
+      data: { questionId: 'q-skip', accepted: true, unanswered: true },
+    })
+    expect(adapter.getCalls().respondQuestion[0]).toMatchObject({
+      questionId: 'q-skip',
+      answers: {},
+      unanswered: true,
+    })
+    await vi.waitFor(() => {
+      const done = events.find((e) => e.type === 'turn-completed') as Extract<NativeChatGuardEvent, { type: 'turn-completed' }> | undefined
+      expect(done?.stopReason).toBe('unanswered')
+    })
+  })
+
+  it('imposes no internal timeout on pending questions and expires only on stop, turn end, disconnect, or account switch', async () => {
+    const adapter1 = makeAdapter({
+      defaultScript: {
+        deltas: [],
+        requireQuestion: {
+          questionId: 'q-wait',
+          questions: [{ id: 'a', question: '请决定', multiSelect: false, options: [{ label: '继续' }] }],
+        },
+      },
+    })
+    const guard1 = createNativeChatGuard(adapter1)
+    const events1: NativeChatGuardEvent[] = []
+    guard1.subscribe((ev) => events1.push(ev))
+    const o1 = await guard1.openOrResumeSession({ projectFolder: '/tmp/proj', permissionMode: 'ask' })
+    expect(o1.ok).toBe(true)
+    if (!o1.ok) return
+
+    vi.useFakeTimers()
+    try {
+      await guard1.sendMessage({ requestId: 'req-wait', nativeSessionId: o1.data.nativeSessionId, text: 'wait' })
+      await vi.advanceTimersByTimeAsync(24 * 60 * 60 * 1000)
+      expect(events1.some((e) => e.type === 'question-requested')).toBe(true)
+
+      const lateAnswer = await guard1.respondQuestion({
+        nativeSessionId: o1.data.nativeSessionId,
+        questionId: 'q-wait',
+        answers: { a: ['继续'] },
+      })
+      expect(lateAnswer.ok).toBe(true)
+    } finally {
+      vi.useRealTimers()
+    }
+
+    // stopTurn 令提问失效
+    await guard1.sendMessage({ requestId: 'req-stop-q', nativeSessionId: o1.data.nativeSessionId, text: 'stop' })
+    await vi.waitFor(() => {
+      expect(events1.filter((e) => e.type === 'question-requested')).toHaveLength(2)
+    })
+    await guard1.stopTurn({ nativeSessionId: o1.data.nativeSessionId })
+    const afterStop = await guard1.respondQuestion({
+      nativeSessionId: o1.data.nativeSessionId,
+      questionId: 'q-wait',
+      answers: { a: ['继续'] },
+    })
+    expect(afterStop.ok).toBe(false)
+    if (!afterStop.ok) expect(afterStop.error.code).toBe('INTERACTIVE_REQUEST_EXPIRED')
+
+    // accountSwitched 令提问返回 ACCOUNT_SWITCHED
+    const adapter2 = makeAdapter({
+      defaultScript: {
+        deltas: [],
+        requireQuestion: {
+          questionId: 'q-sw',
+          questions: [{ id: 'a', question: '请决定', multiSelect: false, options: [{ label: '继续' }] }],
+        },
+      },
+    })
+    const guard2 = createNativeChatGuard(adapter2)
+    const events2: NativeChatGuardEvent[] = []
+    guard2.subscribe((ev) => events2.push(ev))
+    const o2 = await guard2.openOrResumeSession({ projectFolder: '/tmp/proj', permissionMode: 'ask' })
+    expect(o2.ok).toBe(true)
+    if (!o2.ok) return
+    await guard2.sendMessage({ requestId: 'req-sw', nativeSessionId: o2.data.nativeSessionId, text: 'sw' })
+    await vi.waitFor(() => {
+      expect(events2.some((e) => e.type === 'question-requested')).toBe(true)
+    })
+    await guard2.accountSwitched()
+    const afterSwitch = await guard2.respondQuestion({
+      nativeSessionId: o2.data.nativeSessionId,
+      questionId: 'q-sw',
+      answers: { a: ['继续'] },
+    })
+    expect(afterSwitch.ok).toBe(false)
+    if (!afterSwitch.ok) expect(afterSwitch.error.code).toBe('ACCOUNT_SWITCHED')
+  })
+
+  it('auto-responds unanswered:true without truncating when questions/options/text exceed limits, while allowing exact max bounds', async () => {
+    const adapter = makeAdapter()
+    const guard = createNativeChatGuard(adapter)
+    const events: NativeChatGuardEvent[] = []
+    guard.subscribe((ev) => events.push(ev))
+
+    const opened = await guard.openOrResumeSession({ projectFolder: '/tmp/proj', permissionMode: 'ask' })
+    expect(opened.ok).toBe(true)
+    if (!opened.ok) return
+    const sid = opened.data.nativeSessionId
+
+    // 9 道题（超出 8 道上限）
+    adapter.setScriptForRequest('req-over-q', {
+      deltas: [],
+      requireQuestion: {
+        questionId: 'q-over-9',
+        questions: Array.from({ length: 9 }, (_, i) => ({
+          id: `item-${i}`,
+          question: `第 ${i + 1} 题`,
+          multiSelect: false,
+          options: [{ label: '好' }],
+        })),
+      },
+    })
+    await guard.sendMessage({ requestId: 'req-over-q', nativeSessionId: sid, text: '9q' })
+    await vi.waitFor(() => {
+      expect(adapter.getCalls().respondQuestion).toHaveLength(1)
+    })
+    expect(events.some((e) => e.type === 'question-requested')).toBe(false)
+    expect(adapter.getCalls().respondQuestion[0]).toMatchObject({
+      questionId: 'q-over-9',
+      answers: {},
+      unanswered: true,
+    })
+
+    // 单题 21 个选项（超出 20 上限）
+    adapter.setScriptForRequest('req-over-opt', {
+      deltas: [],
+      requireQuestion: {
+        questionId: 'q-over-21',
+        questions: [
+          {
+            id: 'opt',
+            question: '选项过多',
+            multiSelect: false,
+            options: Array.from({ length: 21 }, (_, i) => ({ label: `项-${i}` })),
+          },
+        ],
+      },
+    })
+    await guard.sendMessage({ requestId: 'req-over-opt', nativeSessionId: sid, text: '21opt' })
+    await vi.waitFor(() => {
+      expect(adapter.getCalls().respondQuestion).toHaveLength(2)
+    })
+    expect(events.some((e) => e.type === 'question-requested')).toBe(false)
+    expect(adapter.getCalls().respondQuestion[1]).toMatchObject({
+      questionId: 'q-over-21',
+      answers: {},
+      unanswered: true,
+    })
+
+    // 单段文字 2001 字（超出 2000 上限）
+    adapter.setScriptForRequest('req-over-text', {
+      deltas: [],
+      requireQuestion: {
+        questionId: 'q-over-text',
+        questions: [
+          {
+            id: 'long',
+            question: '文'.repeat(2001),
+            multiSelect: false,
+            options: [{ label: '确认' }],
+          },
+        ],
+      },
+    })
+    await guard.sendMessage({ requestId: 'req-over-text', nativeSessionId: sid, text: '2001ch' })
+    await vi.waitFor(() => {
+      expect(adapter.getCalls().respondQuestion).toHaveLength(3)
+    })
+    expect(events.some((e) => e.type === 'question-requested')).toBe(false)
+
+    // 刚好踩上限（8 题 / 20 选项 / 2000 字）应当完整透出并正常回答
+    adapter.setScriptForRequest('req-exact-max', {
+      deltas: [],
+      requireQuestion: {
+        questionId: 'q-exact-max',
+        questions: Array.from({ length: 8 }, (_, i) => ({
+          id: `max-${i}`,
+          question: i === 0 ? '正'.repeat(2000) : `题 ${i + 1}`,
+          header: i === 0 ? '头'.repeat(2000) : undefined,
+          multiSelect: false,
+          options: i === 0
+            ? Array.from({ length: 20 }, (_, j) => ({ label: `选-${j}`, description: j === 0 ? '述'.repeat(2000) : undefined }))
+            : [{ label: '确定' }],
+        })),
+      },
+    })
+    await guard.sendMessage({ requestId: 'req-exact-max', nativeSessionId: sid, text: '8q20o' })
+    await vi.waitFor(() => {
+      expect(events.some((e) => e.type === 'question-requested')).toBe(true)
+    })
+    const maxAnswer = await guard.respondQuestion({
+      nativeSessionId: sid,
+      questionId: 'q-exact-max',
+      answers: { 'max-0': ['选-0'] },
+    })
+    expect(maxAnswer.ok).toBe(true)
+  })
+
+  it('redacts secretInput freeTextAnswers from diagnostic logs and customer errors if upstream rejects', async () => {
+    const secretVal = 'secret-passphrase-abc987'
+    const logSpy = vi.fn()
+    const adapter = makeAdapter({
+      defaultScript: {
+        deltas: [],
+        requireQuestion: {
+          questionId: 'q-sec',
+          questions: [
+            {
+              id: 'tokenInput',
+              question: '请输入授权口令',
+              multiSelect: false,
+              required: true,
+              allowFreeText: true,
+              secretInput: true,
+              options: [],
+            },
+          ],
+        },
+      },
+    })
+    adapter.setRespondQuestionError(new Error(`upstream failed while handling ${secretVal}`))
+    const guard = createNativeChatGuard(adapter, { log: logSpy })
+    const events: NativeChatGuardEvent[] = []
+    guard.subscribe((ev) => events.push(ev))
+
+    const opened = await guard.openOrResumeSession({ projectFolder: '/tmp/proj', permissionMode: 'ask' })
+    expect(opened.ok).toBe(true)
+    if (!opened.ok) return
+    await guard.sendMessage({ requestId: 'req-sec', nativeSessionId: opened.data.nativeSessionId, text: 'sec' })
+    await vi.waitFor(() => {
+      expect(events.some((e) => e.type === 'question-requested')).toBe(true)
+    })
+
+    const res = await guard.respondQuestion({
+      nativeSessionId: opened.data.nativeSessionId,
+      questionId: 'q-sec',
+      answers: {},
+      freeTextAnswers: { tokenInput: secretVal },
+    })
+    expect(res.ok).toBe(false)
+    if (!res.ok) expect(res.error.customerMessage).not.toContain(secretVal)
+    const errLogs = logSpy.mock.calls.filter((c) => c[1] === 'native-chat.respond-question.failed')
+    expect(errLogs).toHaveLength(1)
+    expect(JSON.stringify(errLogs)).not.toContain(secretVal)
+  })
+
+  it('2685-1: queues reopen strictly behind an in-flight 50ms close and decides based on whether close succeeded', async () => {
+    // Path 1: 50ms 关闭成功 -> 打开排在关闭完成后执行且成功
+    const okTimeline: string[] = []
+    const baseOk = makeAdapter({ closeDelayMs: 50 })
+    const okAdapter: FakeNativeChatAdapter = {
+      ...baseOk,
+      async readOptions(input) {
+        okTimeline.push('readOptions')
+        return await baseOk.readOptions(input)
+      },
+      async openOrResumeSession(input) {
+        okTimeline.push('openOrResumeSession')
+        return await baseOk.openOrResumeSession(input)
+      },
+      async close(opts) {
+        okTimeline.push('close:start')
+        const r = await baseOk.close(opts)
+        okTimeline.push('close:end')
+        return r
+      },
+    }
+    const okGuard = createNativeChatGuard(okAdapter)
+    const opened1 = await okGuard.openOrResumeSession({ projectFolder: '/tmp/proj', permissionMode: 'ask' })
+    expect(opened1.ok).toBe(true)
+    if (!opened1.ok) return
+    const sid1 = opened1.data.nativeSessionId
+    okTimeline.length = 0
+
+    const closeP = okGuard.close({ nativeSessionId: sid1, timeoutMs: 300 })
+    const reopenP = okGuard.openOrResumeSession({
+      projectFolder: '/tmp/proj',
+      nativeSessionId: sid1,
+      permissionMode: 'ask',
+      timeoutMs: 300,
+    })
+    const [closeRes1, reopenRes1] = await Promise.all([closeP, reopenP])
+    expect(closeRes1.ok && closeRes1.data.closed).toBe(true)
+    expect(reopenRes1.ok).toBe(true)
+    expect(okTimeline).toEqual(['close:start', 'close:end', 'openOrResumeSession'])
+
+    // Path 2: 50ms 关闭失败 -> 打开等待关闭失败结束后直接拒绝，不碰 readOptions / openOrResumeSession
+    const failTimeline: string[] = []
+    const baseFail = makeAdapter({
+      closeDelayMs: 50,
+      closeReturnsFalse: true,
+      forceTerminateError: new Error('force kill failed'),
+    })
+    const failAdapter: FakeNativeChatAdapter = {
+      ...baseFail,
+      async readOptions(input) {
+        failTimeline.push('readOptions')
+        return await baseFail.readOptions(input)
+      },
+      async openOrResumeSession(input) {
+        failTimeline.push('openOrResumeSession')
+        return await baseFail.openOrResumeSession(input)
+      },
+      async close(opts) {
+        failTimeline.push('close:start')
+        const r = await baseFail.close(opts)
+        failTimeline.push('close:end')
+        return r
+      },
+      async forceTerminate(opts) {
+        failTimeline.push('forceTerminate')
+        return await baseFail.forceTerminate(opts)
+      },
+    }
+    const failGuard = createNativeChatGuard(failAdapter)
+    const opened2 = await failGuard.openOrResumeSession({ projectFolder: '/tmp/proj', permissionMode: 'ask' })
+    expect(opened2.ok).toBe(true)
+    if (!opened2.ok) return
+    const sid2 = opened2.data.nativeSessionId
+    failTimeline.length = 0
+
+    const closeFailP = failGuard.close({ nativeSessionId: sid2, timeoutMs: 300 })
+    const reopenFailP = failGuard.openOrResumeSession({
+      projectFolder: '/tmp/proj',
+      nativeSessionId: sid2,
+      permissionMode: 'ask',
+      timeoutMs: 300,
+    })
+    const [closeRes2, reopenRes2] = await Promise.all([closeFailP, reopenFailP])
+    expect(closeRes2.ok && closeRes2.data.closed).toBe(false)
+    expect(reopenRes2.ok).toBe(false)
+    if (!reopenRes2.ok) {
+      expect(reopenRes2.error.code).toBe('PROVIDER_UNAVAILABLE')
+      expect(reopenRes2.error.customerMessage).toBe('未能停止，请退出星芒后重新打开。')
+    }
+    expect(failTimeline).toEqual(['close:start', 'close:end', 'forceTerminate'])
   })
 })

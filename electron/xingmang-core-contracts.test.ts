@@ -2711,4 +2711,89 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
       expect(afterSecond.ok && afterSecond.data.messages.filter((m) => m.role === 'assistant' && m.status === 'completed')).toHaveLength(2)
     }
   })
+
+  it('supports allowFreeText/secretInput, unanswered:true skip on required questions, and never leaks freeTextAnswers', async () => {
+    const privateInput = 'private-free-text-value-xyz'
+    const backend = createMockUiBackend({ scenario: 'awaiting-answer' })
+    const events: ChatDomainEvent[] = []
+    backend.chat.subscribe((ev) => events.push(ev))
+
+    const list = await backend.chat.listConversations({ providerId: 'codex' })
+    expect(list.ok).toBe(true)
+    if (!list.ok) return
+    const qConvId = list.data.items[0]!.conversationId
+    const detail = await backend.chat.getConversation({ conversationId: qConvId })
+    expect(detail.ok && detail.data.pendingRequest?.kind === 'question').toBe(true)
+    if (!detail.ok || !detail.data.pendingRequest || detail.data.pendingRequest.kind !== 'question') return
+    const req = detail.data.pendingRequest
+    expect(req.questions.some((q) => q.id === 'extra-note' && q.allowFreeText && q.secretInput)).toBe(true)
+
+    // 不允许自由输入的题目传 freeTextAnswers 必须拒收
+    const unsupportedFree = await backend.chat.respondInteractiveRequest({
+      kind: 'question',
+      conversationId: qConvId,
+      requestId: req.requestId,
+      answers: { 'target-module': ['对话接入'] },
+      freeTextAnswers: { 'target-module': '不可手填' },
+    })
+    expect(unsupportedFree.ok).toBe(false)
+    if (!unsupportedFree.ok) expect(unsupportedFree.error.code).toBe('INVALID_INPUT')
+
+    // 自由输入超长 2001 字必须拒收
+    const tooLongFree = await backend.chat.respondInteractiveRequest({
+      kind: 'question',
+      conversationId: qConvId,
+      requestId: req.requestId,
+      answers: { 'target-module': ['对话接入'] },
+      freeTextAnswers: { 'extra-note': '文'.repeat(2001) },
+    })
+    expect(tooLongFree.ok).toBe(false)
+
+    // 允许自由输入且带 secretInput 时正常提交，但输入文本绝不写入对话记录或事件
+    const validFree = await backend.chat.respondInteractiveRequest({
+      kind: 'question',
+      conversationId: qConvId,
+      requestId: req.requestId,
+      answers: { 'target-module': ['对话接入'] },
+      freeTextAnswers: { 'extra-note': privateInput },
+    })
+    expect(validFree.ok).toBe(true)
+    const afterDetail = await backend.chat.getConversation({ conversationId: qConvId })
+    expect(afterDetail.ok).toBe(true)
+    if (afterDetail.ok) {
+      expect(JSON.stringify(afterDetail.data.messages)).not.toContain(privateInput)
+    }
+    expect(JSON.stringify(events)).not.toContain(privateInput)
+
+    // unanswered: true 允许跳过含必答题的整组问题，且混带非空答案时拒收
+    const skipBackend = createMockUiBackend({ scenario: 'awaiting-answer' })
+    const skipList = await skipBackend.chat.listConversations({ providerId: 'codex' })
+    expect(skipList.ok).toBe(true)
+    if (!skipList.ok) return
+    const skipConvId = skipList.data.items[0]!.conversationId
+    const skipDetail = await skipBackend.chat.getConversation({ conversationId: skipConvId })
+    if (!skipDetail.ok || !skipDetail.data.pendingRequest || skipDetail.data.pendingRequest.kind !== 'question') return
+
+    const badMixedSkip = await skipBackend.chat.respondInteractiveRequest({
+      kind: 'question',
+      conversationId: skipConvId,
+      requestId: skipDetail.data.pendingRequest.requestId,
+      answers: { 'target-module': ['对话接入'] },
+      unanswered: true,
+    })
+    expect(badMixedSkip.ok).toBe(false)
+    if (!badMixedSkip.ok) expect(badMixedSkip.error.code).toBe('INVALID_INPUT')
+
+    const validSkip = await skipBackend.chat.respondInteractiveRequest({
+      kind: 'question',
+      conversationId: skipConvId,
+      requestId: skipDetail.data.pendingRequest.requestId,
+      answers: {},
+      unanswered: true,
+    })
+    expect(validSkip.ok).toBe(true)
+    const afterSkip = await skipBackend.chat.getConversation({ conversationId: skipConvId })
+    expect(afterSkip.ok && afterSkip.data.runState).toBe('idle')
+    expect(afterSkip.ok && afterSkip.data.messages.at(-1)?.content).toContain('跳过')
+  })
 })
