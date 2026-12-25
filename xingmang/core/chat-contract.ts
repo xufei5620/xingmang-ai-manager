@@ -359,6 +359,12 @@ export interface ChatPermissionPromptRequest {
   readonly createdAt: string
 }
 
+export const CHAT_QUESTION_LIMITS = {
+  maxQuestions: 8,
+  maxOptionsPerQuestion: 20,
+  maxTextLength: 2_000,
+} as const
+
 export interface ChatQuestionOption {
   readonly label: string
   readonly description?: string
@@ -372,6 +378,10 @@ export interface ChatQuestionItem {
   readonly multiSelect: boolean
   readonly required?: true
   readonly options: readonly ChatQuestionOption[]
+  /** 是否允许客户自行输入文字回答。 */
+  readonly allowFreeText?: boolean
+  /** 私密输入标记：界面输入时遮罩展示，不进日志也不进对话记录。 */
+  readonly secretInput?: boolean
 }
 
 export interface ChatQuestionPromptRequest {
@@ -399,8 +409,13 @@ export type ChatInteractiveResponseInput =
       readonly kind: 'question'
       readonly conversationId: string
       readonly requestId: string
+      /** 按题号存放客户选中的选项标签；若 answers 与 freeTextAnswers 中均未包含某个题号，即表示该题未回答（客户端跳过单题时留空该题号，适配器须如实告知工具未回答，不得代选推荐项或默认值）。 */
       readonly answers: Readonly<Record<string, readonly string[]>>
       readonly freeTextNote?: string
+      /** 整组问题均未回答（仅当组内不存在 required: true 必答题时允许；含必答题时传入会被拒绝；为 true 时 answers 与 freeTextAnswers 必须为空）。 */
+      readonly unanswered?: boolean
+      /** 按题号存放客户自行输入的文字回答（仅用于允许自由输入的题目；若 answers 与 freeTextAnswers 中均未包含某个题号即表示该题未回答；单选题不可同时提交选项与自由输入，多选题允许同时提交）。 */
+      readonly freeTextAnswers?: Readonly<Record<string, string>>
       readonly sessionRevision?: number
     }
 

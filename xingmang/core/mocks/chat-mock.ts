@@ -1,5 +1,6 @@
 import {
   CHAT_BUILTIN_DEFAULT_PROVIDER_ID,
+  CHAT_QUESTION_LIMITS,
   CHAT_VOICE_INPUT_STATES,
   type ChatAttachmentCompatibilityWarning,
   type ChatAttachmentKind,
@@ -838,6 +839,15 @@ function buildSeedConversations(
             { label: '充值订阅', description: '优先核对账户购买与兑换' },
           ],
         },
+        {
+          id: 'extra-note',
+          question: '若有补充说明或口令，请填写（可选）',
+          header: '补充信息',
+          multiSelect: false,
+          allowFreeText: true,
+          secretInput: true,
+          options: [],
+        },
       ],
       createdAt: nowIso,
     }
@@ -1092,19 +1102,73 @@ function buildSeedConversations(
   ]
 }
 
+function isPlainObjectMap(value: unknown): value is Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const proto = Object.getPrototypeOf(value)
+  return proto === Object.prototype || proto === null
+}
+
 function validateQuestionAnswers(
   request: ChatQuestionPromptRequest,
-  answers: Readonly<Record<string, readonly string[]>>,
+  input: {
+    readonly answers: Readonly<Record<string, readonly string[]>>
+    readonly unanswered?: boolean
+    readonly freeTextAnswers?: Readonly<Record<string, string>>
+  },
 ): string | null {
+  if (!isPlainObjectMap(input.answers)) {
+    return '回答数据的格式有误。'
+  }
+  if (input.freeTextAnswers !== undefined && !isPlainObjectMap(input.freeTextAnswers)) {
+    return '自由输入内容的格式有误。'
+  }
+
+  const questionIds = new Set(request.questions.map((question) => question.id))
+
+  if (input.unanswered) {
+    for (const value of Object.values(input.answers)) {
+      if (!Array.isArray(value) || value.length > 0) {
+        return '选择跳过时不能同时提交已选答案。'
+      }
+    }
+    if (input.freeTextAnswers) {
+      for (const text of Object.values(input.freeTextAnswers)) {
+        if (typeof text !== 'string' || text.length > 0) {
+          return '选择跳过时不能同时提交输入内容。'
+        }
+      }
+    }
+    if (request.questions.some((question) => question.required === true)) {
+      return '请先回答必答题。'
+    }
+    return null
+  }
+
+  const answerMap = new Map<string, unknown>(Object.entries(input.answers))
+  const freeTextMap = new Map<string, unknown>(
+    input.freeTextAnswers ? Object.entries(input.freeTextAnswers) : [],
+  )
+
+  for (const questionId of answerMap.keys()) {
+    if (!questionIds.has(questionId)) {
+      return '回答中包含不存在的问题编号。'
+    }
+  }
+  for (const [questionId, text] of freeTextMap.entries()) {
+    if (!questionIds.has(questionId)) {
+      return '输入内容中包含不存在的问题编号。'
+    }
+    if (typeof text !== 'string') {
+      return '自由输入内容格式有误。'
+    }
+  }
+
   for (const question of request.questions) {
-    const rawSelection = answers[question.id]
+    const rawSelection = answerMap.get(question.id)
     if (rawSelection !== undefined && !Array.isArray(rawSelection)) {
       return `问题“${question.question}”的回答格式有误。`
     }
     const selection = rawSelection ?? []
-    if (question.required && selection.length === 0) {
-      return `请先完成必选项“${question.question}”。`
-    }
     if (!question.multiSelect && selection.length > 1) {
       return `“${question.question}”仅支持单选，请只选择一项。`
     }
@@ -1118,6 +1182,25 @@ function validateQuestionAnswers(
         return `“${question.question}”存在重复选项，请重新选择。`
       }
       seen.add(label)
+    }
+
+    const rawFreeText = freeTextMap.get(question.id)
+    const freeText = typeof rawFreeText === 'string' ? rawFreeText : undefined
+    if (freeText !== undefined && freeText.length > 0) {
+      if (!question.allowFreeText) {
+        return `“${question.question}”不支持自行输入，请从可选项中选择。`
+      }
+      if (freeText.length > CHAT_QUESTION_LIMITS.maxTextLength) {
+        return `“${question.question}”输入内容超出长度上限，请精简后再试。`
+      }
+    }
+
+    const hasFreeText = typeof freeText === 'string' && freeText.trim().length > 0
+    if (!question.multiSelect && selection.length > 0 && hasFreeText) {
+      return `“${question.question}”为单选题，不能同时选择选项并填写自定义内容。`
+    }
+    if (question.required && selection.length === 0 && !hasFreeText) {
+      return '请先回答必答题。'
     }
   }
   return null
@@ -3385,7 +3468,11 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
         if (pending.kind !== 'question') {
           return uiErr('INTERACTIVE_REQUEST_EXPIRED', '请求类型不匹配。')
         }
-        const validationError = validateQuestionAnswers(pending, input.answers)
+        const validationError = validateQuestionAnswers(pending, {
+          answers: input.answers,
+          ...(input.unanswered !== undefined ? { unanswered: input.unanswered } : {}),
+          ...(input.freeTextAnswers !== undefined ? { freeTextAnswers: input.freeTextAnswers } : {}),
+        })
         if (validationError) {
           return uiErr('INVALID_INPUT', validationError)
         }
@@ -3396,12 +3483,20 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
       const rev = lease.sessionRevision
       const timestamp = nowIso()
       const turnId = pending.turnId
+      // 若题目带遮罩私密输入标记，仅记录固定确认文案，绝不将自由输入内容写入对话记录或事件。
+      const allQuestionsUnanswered =
+        input.kind === 'question'
+        && (Boolean(input.unanswered)
+          || (!Object.values(input.answers).some((selection) => selection.length > 0)
+            && !Object.values(input.freeTextAnswers ?? {}).some((text) => text.trim().length > 0)))
       const replyText =
         input.kind === 'permission'
           ? input.decision === 'deny'
             ? '已按你的要求取消该操作。'
             : '已获得你的授权，操作执行完成。'
-          : '已收到你的选择，将继续执行后续步骤。'
+          : allQuestionsUnanswered
+            ? '已按未回答跳过该问题，将继续后续步骤。'
+            : '已收到你的选择，将继续执行后续步骤。'
       const assistantMessage: ChatMessageRecord = {
         messageId: `msg-resolved-r${rev}-${sequence}`,
         turnId,

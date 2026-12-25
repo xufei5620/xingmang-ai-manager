@@ -1,6 +1,7 @@
 import {
   DEFAULT_UNCONSTRAINED_READ_WARNING,
   type ChatPermissionMode,
+  type ChatQuestionItem,
   type NativeChatAdapterEvent,
   type NativeChatAdapterOpenOrResumeSessionInput,
   type NativeChatAdapterSendMessageInput,
@@ -15,6 +16,8 @@ import {
   type NativeChatReadOptionsInput,
   type NativeChatRespondApprovalInput,
   type NativeChatRespondApprovalResult,
+  type NativeChatRespondQuestionInput,
+  type NativeChatRespondQuestionResult,
   type NativeChatSessionHandle,
   type NativeChatStopTurnInput,
   type NativeChatStopTurnResult,
@@ -49,6 +52,12 @@ export interface FakeTurnScript {
     readonly arguments?: unknown
     readonly allowedDecisions?: readonly NativeChatApprovalDecision[]
   }
+  readonly requireQuestion?: {
+    readonly questionId: string
+    readonly questions: readonly ChatQuestionItem[]
+    readonly replyAsMessage?: true
+    readonly rawEventExtras?: Readonly<Record<string, unknown>>
+  }
   readonly usageMode?: FakeTurnUsageMode
   readonly usage?: NativeChatTokenUsage
   readonly completionText?: string
@@ -74,6 +83,7 @@ export interface FakeNativeChatAdapterConfig {
   readonly hangStopTurn?: boolean
   readonly stopReturnsFalse?: boolean
   readonly respondApprovalError?: unknown
+  readonly respondQuestionError?: unknown
   readonly hangClose?: boolean
   readonly closeDelayMs?: number
   readonly closeError?: unknown
@@ -95,6 +105,7 @@ export interface FakeNativeChatAdapterCalls {
   readonly sendMessage: NativeChatAdapterSendMessageInput[]
   readonly stopTurn: NativeChatStopTurnInput[]
   readonly respondApproval: NativeChatRespondApprovalInput[]
+  readonly respondQuestion: NativeChatRespondQuestionInput[]
   readonly close: NativeChatCloseOptions[]
   readonly forceTerminate: NativeChatCloseOptions[]
 }
@@ -108,6 +119,7 @@ export interface FakeNativeChatAdapter extends NativeChatProviderAdapter {
   setHangStopTurn(hang: boolean): void
   setStopReturnsFalse(returnsFalse: boolean): void
   setRespondApprovalError(error: unknown | null): void
+  setRespondQuestionError(error: unknown | null): void
   setHangClose(hang: boolean): void
   setCloseError(error: unknown | null): void
   setCloseReturnsFalse(returnsFalse: boolean): void
@@ -230,6 +242,7 @@ export function createFakeNativeChatAdapter(
   let hangStopTurn = Boolean(config.hangStopTurn)
   let stopReturnsFalse = Boolean(config.stopReturnsFalse)
   let respondApprovalError: unknown = config.respondApprovalError ?? null
+  let respondQuestionError: unknown = config.respondQuestionError ?? null
   let hangClose = Boolean(config.hangClose)
   let closeError: unknown = config.closeError ?? null
   let closeReturnsFalse = Boolean(config.closeReturnsFalse)
@@ -250,6 +263,14 @@ export function createFakeNativeChatAdapter(
     readonly nativeSessionId: string
     readonly resolve: (decision: NativeChatApprovalDecision) => void
   }>()
+  const pendingQuestions = new Map<string, {
+    readonly nativeSessionId: string
+    readonly resolve: (outcome: {
+      readonly answers: Readonly<Record<string, readonly string[]>>
+      readonly freeTextAnswers?: Readonly<Record<string, string>>
+      readonly unanswered: boolean
+    }) => void
+  }>()
   const scriptsByRequestId = new Map<string, FakeTurnScript>(
     Object.entries(config.scriptsByRequestId ?? {}),
   )
@@ -262,6 +283,7 @@ export function createFakeNativeChatAdapter(
     sendMessage: [],
     stopTurn: [],
     respondApproval: [],
+    respondQuestion: [],
     close: [],
     forceTerminate: [],
   }
@@ -466,6 +488,44 @@ export function createFakeNativeChatAdapter(
       }
     }
 
+    if (script.requireQuestion) {
+      const q = script.requireQuestion
+      const answerPromise = new Promise<{
+        readonly answers: Readonly<Record<string, readonly string[]>>
+        readonly freeTextAnswers?: Readonly<Record<string, string>>
+        readonly unanswered: boolean
+      }>((resolve) => {
+        pendingQuestions.set(q.questionId, {
+          nativeSessionId: input.nativeSessionId,
+          resolve,
+        })
+      })
+      const baseEvent: NativeChatAdapterEvent = {
+        type: 'question-requested',
+        nativeSessionId: input.nativeSessionId,
+        turnId,
+        requestId: input.requestId,
+        questionId: q.questionId,
+        questions: q.questions,
+        ...(q.replyAsMessage ? { replyAsMessage: true } : {}),
+      }
+      emitEvent(q.rawEventExtras ? ({ ...q.rawEventExtras, ...baseEvent } as NativeChatAdapterEvent) : baseEvent)
+      const outcome = await answerPromise
+      if (session?.aborted) {
+        return
+      }
+      if (outcome.unanswered) {
+        emitEvent({
+          type: 'turn-completed',
+          nativeSessionId: input.nativeSessionId,
+          turnId,
+          requestId: input.requestId,
+          stopReason: 'unanswered',
+        })
+        return
+      }
+    }
+
     if (script.emitDisconnected) {
       emitEvent({
         type: 'disconnected',
@@ -544,7 +604,7 @@ export function createFakeNativeChatAdapter(
       session.aborted = false
     }
 
-    if (script.requireApproval || (script.delayMs && script.delayMs > 0)) {
+    if (script.requireApproval || script.requireQuestion || (script.delayMs && script.delayMs > 0)) {
       void runTurnScript(input, turnId, script)
     } else {
       await runTurnScript(input, turnId, script)
@@ -595,6 +655,12 @@ export function createFakeNativeChatAdapter(
         pending.resolve('deny')
       }
     }
+    for (const [questionId, pending] of pendingQuestions.entries()) {
+      if (pending.nativeSessionId === input.nativeSessionId) {
+        pendingQuestions.delete(questionId)
+        pending.resolve({ answers: {}, unanswered: true })
+      }
+    }
     return {
       nativeSessionId: input.nativeSessionId,
       stoppedTurnId,
@@ -619,6 +685,30 @@ export function createFakeNativeChatAdapter(
       approvalId: input.approvalId,
       decision: input.decision,
       accepted: true,
+    }
+  }
+
+  async function respondQuestion(
+    input: NativeChatRespondQuestionInput,
+  ): Promise<NativeChatRespondQuestionResult> {
+    calls.respondQuestion.push(input)
+    if (respondQuestionError !== null && respondQuestionError !== undefined) {
+      throw respondQuestionError
+    }
+    const unanswered = Boolean(input.unanswered)
+    const pending = pendingQuestions.get(input.questionId)
+    if (pending) {
+      pendingQuestions.delete(input.questionId)
+      pending.resolve({
+        answers: input.answers ?? {},
+        ...(input.freeTextAnswers !== undefined ? { freeTextAnswers: input.freeTextAnswers } : {}),
+        unanswered,
+      })
+    }
+    return {
+      questionId: input.questionId,
+      accepted: true,
+      unanswered,
     }
   }
 
@@ -653,12 +743,22 @@ export function createFakeNativeChatAdapter(
           pending.resolve('deny')
         }
       }
+      for (const [questionId, pending] of pendingQuestions.entries()) {
+        if (pending.nativeSessionId === options.nativeSessionId) {
+          pendingQuestions.delete(questionId)
+          pending.resolve({ answers: {}, unanswered: true })
+        }
+      }
     } else {
       sessions.clear()
       simulatedChildPids.clear()
       for (const [approvalId, pending] of pendingApprovals.entries()) {
         pendingApprovals.delete(approvalId)
         pending.resolve('deny')
+      }
+      for (const [questionId, pending] of pendingQuestions.entries()) {
+        pendingQuestions.delete(questionId)
+        pending.resolve({ answers: {}, unanswered: true })
       }
       disposeTimers()
     }
@@ -692,12 +792,22 @@ export function createFakeNativeChatAdapter(
           pending.resolve('deny')
         }
       }
+      for (const [questionId, pending] of pendingQuestions.entries()) {
+        if (pending.nativeSessionId === options.nativeSessionId) {
+          pendingQuestions.delete(questionId)
+          pending.resolve({ answers: {}, unanswered: true })
+        }
+      }
     } else {
       sessions.clear()
       simulatedChildPids.clear()
       for (const [approvalId, pending] of pendingApprovals.entries()) {
         pendingApprovals.delete(approvalId)
         pending.resolve('deny')
+      }
+      for (const [questionId, pending] of pendingQuestions.entries()) {
+        pendingQuestions.delete(questionId)
+        pending.resolve({ answers: {}, unanswered: true })
       }
       disposeTimers()
     }
@@ -724,6 +834,7 @@ export function createFakeNativeChatAdapter(
     sendMessage,
     stopTurn,
     respondApproval,
+    respondQuestion,
     close,
     forceTerminate,
     subscribe,
@@ -753,6 +864,9 @@ export function createFakeNativeChatAdapter(
     },
     setRespondApprovalError(error) {
       respondApprovalError = error
+    },
+    setRespondQuestionError(error) {
+      respondQuestionError = error
     },
     setHangClose(hang) {
       hangClose = hang
