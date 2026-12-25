@@ -147,6 +147,7 @@ import type {
 
 export interface ClaudeCodeAdapterOptions {
   command?: string;
+  nodeRuntimePath?: string;
   environment?: NodeJS.ProcessEnv;
   isolation?: ClaudeIsolationOptions;
   closeTimeoutMs?: number;
@@ -3441,6 +3442,7 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
         new ClaudeSdkModelInspector({
           ...input,
           ...(options.command ? { command: options.command } : {}),
+          ...(options.nodeRuntimePath ? { nodeRuntimePath: options.nodeRuntimePath } : {}),
           environment: input.environment ?? this.#effectiveEnvironment(),
           closeTimeoutMs: this.#closeTimeoutMs,
         }),
@@ -3448,6 +3450,7 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
         new ClaudeSdkTransport({
           ...input,
           ...(options.command ? { command: options.command } : {}),
+          ...(options.nodeRuntimePath ? { nodeRuntimePath: options.nodeRuntimePath } : {}),
           ...(options.isolation ? { isolation: options.isolation } : {}),
           environment: input.environment ?? this.#effectiveEnvironment(),
           closeTimeoutMs: this.#closeBudgetMs,

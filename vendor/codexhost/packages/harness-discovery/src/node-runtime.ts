@@ -9,12 +9,16 @@ import path from "node:path";
  */
 export function withNodeRuntimeOnPath(
   environment: NodeJS.ProcessEnv,
-  runtimeExecutable = process.execPath,
+  runtimeExecutable: string | undefined = process.versions.electron ? undefined : process.execPath,
   platform = process.platform,
 ): NodeJS.ProcessEnv {
+  if (!runtimeExecutable || !runtimeExecutable.trim()) {
+    return { ...environment };
+  }
+  const pathFlavor = platform === "win32" ? path.win32 : path.posix;
   const pathKey = Object.keys(environment).find((name) => name.toLowerCase() === "path") ?? "PATH";
   const delimiter = platform === "win32" ? ";" : ":";
-  const runtimeDirectory = path.dirname(runtimeExecutable);
+  const runtimeDirectory = pathFlavor.dirname(runtimeExecutable);
   const directories = (environment[pathKey] ?? "").split(delimiter).filter(Boolean);
   const equal =
     platform === "win32" ? (value: string) => value.toLowerCase() : (value: string) => value;

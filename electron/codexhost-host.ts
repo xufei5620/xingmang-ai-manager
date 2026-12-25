@@ -1,0 +1,1999 @@
+import { execFile } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import type { ForkOptions } from 'electron'
+import { resolveCodexhostModelContext } from './codexhost-model-context'
+import { windowsSystemExecutable } from './command-runner'
+import { redactDiagnosticText } from './diagnostics-redaction'
+import { prepareHarnessDirectories } from './harness-directories'
+import type { RuntimeLogLevel } from './runtime-log'
+import { assertNoReparseComponents, ensureSafeDataDirectory } from './safe-local-data'
+import { resolveCliCommand } from './tool-installation'
+import { resolveWindowsCliExecutionModeDetailed } from './windows-elevation'
+
+export type CodexhostEngine = 'claude' | 'deepseek'
+export type CodexhostProfile = 'default' | 'read-only'
+export type CodexhostSessionScope = 'home' | 'subagent'
+export type CodexhostWorkerCommandType =
+  | 'ping'
+  | 'check'
+  | 'open'
+  | 'resume'
+  | 'send'
+  | 'stop'
+  | 'respondApproval'
+  | 'close'
+  | 'deleteSession'
+
+export type CodexhostMcpServerConfig =
+  | {
+      readonly transport: 'stdio'
+      readonly command: string
+      readonly args?: readonly string[]
+      readonly env?: Readonly<Record<string, string>>
+      readonly cwd?: string
+    }
+  | {
+      readonly transport: 'streamable-http'
+      readonly url: string
+      readonly headers?: Readonly<Record<string, string>>
+    }
+
+export interface CodexhostTextDeltaEvent {
+  readonly type: 'textDelta'
+  readonly sessionId: string
+  readonly requestId?: string
+  readonly turnId?: string
+  readonly delta: string
+}
+
+export interface CodexhostActionEvent {
+  readonly type: 'action'
+  readonly sessionId: string
+  readonly requestId?: string
+  readonly turnId?: string
+  readonly itemId: string
+  readonly phase: 'started' | 'updated' | 'completed'
+  readonly itemType: string
+  readonly title?: string
+  readonly server?: string
+  readonly tool?: string
+  readonly arguments?: unknown
+  readonly output?: unknown
+  readonly status?: string
+  readonly error?: string
+}
+
+export interface CodexhostApprovalRequestEvent {
+  readonly type: 'approvalRequest'
+  readonly approvalId: string
+  readonly sessionId: string
+  readonly requestId?: string
+  readonly toolName: string
+  readonly server?: string
+  readonly arguments?: unknown
+  readonly summary: string
+  readonly source: 'xingmang-mcp' | 'adapter'
+}
+
+export interface CodexhostWorkerErrorEvent {
+  readonly type: 'error'
+  readonly requestId?: string
+  readonly command?: CodexhostWorkerCommandType
+  readonly sessionId?: string
+  readonly code: string
+  readonly message: string
+}
+
+export interface CodexhostWorkerCrashedEvent {
+  readonly type: 'workerCrashed'
+  readonly pid: number | null
+  readonly code: number | null
+  readonly message: string
+}
+
+export type CodexhostHostEvent =
+  | CodexhostTextDeltaEvent
+  | CodexhostActionEvent
+  | CodexhostApprovalRequestEvent
+  | CodexhostWorkerErrorEvent
+  | CodexhostWorkerCrashedEvent
+
+export type CodexhostErrorCode =
+  | 'privilegeRejected'
+  | 'bundleMissing'
+  | 'executableInvalid'
+  | 'pathUnsafe'
+  | 'workerStartFailed'
+  | 'workerCrashed'
+  | 'workerTimeout'
+  | 'workerDisposed'
+  | 'workerSuspended'
+  | 'invalidRequest'
+  | (string & {})
+
+export class CodexhostHostError extends Error {
+  readonly code: CodexhostErrorCode
+  readonly command?: CodexhostWorkerCommandType
+  readonly sessionId?: string
+  readonly cause?: unknown
+
+  constructor(
+    code: CodexhostErrorCode,
+    message: string,
+    options: {
+      readonly command?: CodexhostWorkerCommandType
+      readonly sessionId?: string
+      readonly cause?: unknown
+    } = {},
+  ) {
+    super(message)
+    this.name = 'CodexhostHostError'
+    this.code = code
+    if (options.command !== undefined) this.command = options.command
+    if (options.sessionId !== undefined) this.sessionId = options.sessionId
+    if (options.cause !== undefined) this.cause = options.cause
+  }
+}
+
+export interface CodexhostWorkerProcess {
+  readonly pid?: number
+  readonly stdout?: NodeJS.ReadableStream | null
+  readonly stderr?: NodeJS.ReadableStream | null
+  postMessage(message: unknown): void
+  kill(): boolean
+  on(event: 'message', listener: (message: unknown) => void): unknown
+  on(event: 'exit', listener: (code: number) => void): unknown
+  on(event: 'error', listener: (type: string, location: string, report: string) => void): unknown
+  off?(event: string, listener: (...args: any[]) => void): unknown
+  removeListener?(event: string, listener: (...args: any[]) => void): unknown
+}
+
+export type CodexhostForkWorker = (
+  modulePath: string,
+  args?: string[],
+  options?: ForkOptions,
+) => CodexhostWorkerProcess
+
+export type CodexhostWindowsExecutionInfo = Awaited<ReturnType<typeof resolveWindowsCliExecutionModeDetailed>>
+
+export interface CodexhostHarnessLaunch {
+  readonly nodeExecutable: string
+  readonly entrypoint: string
+}
+
+export type CodexhostHarnessDirectoryInput = Parameters<typeof prepareHarnessDirectories>[0]
+export type CodexhostHarnessDirectoryOutput = Awaited<ReturnType<typeof prepareHarnessDirectories>>
+
+export interface CodexhostHarnessAccountScope {
+  readonly userDataPath: string
+  readonly owner: CodexhostHarnessDirectoryInput['owner']
+  readonly source: CodexhostHarnessDirectoryInput['source']
+  readonly isCurrent: CodexhostHarnessDirectoryInput['isCurrent']
+  readonly env?: NodeJS.ProcessEnv
+  readonly homeDirectory?: string
+}
+
+export interface CodexhostResolvedEngineExecutable {
+  readonly command: string
+  readonly commandArgs?: readonly string[]
+  readonly nodeRuntimePath?: string
+  readonly release?: () => Promise<void>
+}
+
+export interface CodexhostCheckInput {
+  readonly engine: CodexhostEngine
+  readonly cwd?: string
+  readonly endpoint?: string
+  readonly environment?: Readonly<Record<string, string>>
+  readonly executablePath?: string | null
+  readonly harnessLaunch?: CodexhostHarnessLaunch | null
+  readonly timeoutMs?: number
+  readonly signal?: AbortSignal
+}
+
+export interface CodexhostCheckResult {
+  readonly engine: CodexhostEngine
+  readonly status: string
+  readonly models?: readonly string[]
+  readonly message?: string
+}
+
+export interface CodexhostOpenInput {
+  readonly sessionId?: string
+  readonly engine: CodexhostEngine
+  readonly cwd: string
+  readonly profile?: CodexhostProfile
+  readonly sessionScope?: CodexhostSessionScope
+  readonly model?: string
+  readonly contextWindow?: number
+  readonly maxTokens?: number
+  readonly provider?: string
+  readonly apiKey?: string
+  readonly baseUrl?: string
+  readonly apiProtocol?: 'openai-completions' | 'anthropic-messages'
+  readonly mcpServers?: Readonly<Record<string, CodexhostMcpServerConfig>>
+  readonly allowedTools?: readonly string[]
+  readonly systemPrompt?: string
+  readonly endpoint?: string
+  readonly environment?: Readonly<Record<string, string>>
+  readonly timeoutMs?: number
+  readonly requestTimeoutMs?: number
+  readonly signal?: AbortSignal
+  readonly executablePath?: string | null
+  readonly harnessLaunch?: CodexhostHarnessLaunch | null
+  readonly harnessAccount?: CodexhostHarnessAccountScope
+  readonly dshHomeDir?: string
+  readonly sessionsDir?: string
+}
+
+export interface CodexhostResumeInput {
+  readonly sessionId: string
+  readonly engine: CodexhostEngine
+  readonly cwd?: string
+  readonly profile?: CodexhostProfile
+  readonly sessionScope?: CodexhostSessionScope
+  readonly model?: string
+  readonly contextWindow?: number
+  readonly maxTokens?: number
+  readonly provider?: string
+  readonly apiKey?: string
+  readonly baseUrl?: string
+  readonly apiProtocol?: 'openai-completions' | 'anthropic-messages'
+  readonly mcpServers?: Readonly<Record<string, CodexhostMcpServerConfig>>
+  readonly allowedTools?: readonly string[]
+  readonly systemPrompt?: string
+  readonly endpoint?: string
+  readonly environment?: Readonly<Record<string, string>>
+  readonly timeoutMs?: number
+  readonly requestTimeoutMs?: number
+  readonly signal?: AbortSignal
+  readonly executablePath?: string | null
+  readonly harnessLaunch?: CodexhostHarnessLaunch | null
+  readonly harnessAccount?: CodexhostHarnessAccountScope
+  readonly dshHomeDir?: string
+  readonly sessionsDir?: string
+}
+
+export interface CodexhostSessionResult {
+  readonly sessionId: string
+  readonly engine: CodexhostEngine
+  readonly profile: CodexhostProfile
+  readonly allowedTools?: readonly string[]
+  readonly priorTurnCount?: number
+  readonly cwd?: string
+  readonly sessionScope?: CodexhostSessionScope
+  readonly vendorSessionId?: string
+}
+
+export interface CodexhostSendInput {
+  readonly sessionId: string
+  readonly text: string
+  readonly timeoutMs?: number
+  readonly signal?: AbortSignal
+}
+
+export interface CodexhostSendResult {
+  readonly sessionId: string
+  readonly turnId: string
+  readonly outcome?: string
+  readonly text: string
+  readonly actions?: readonly Record<string, unknown>[]
+}
+
+export interface CodexhostApprovalDecisionInput {
+  readonly approvalId: string
+  readonly decision: 'allow' | 'deny'
+  readonly reason?: string
+  readonly timeoutMs?: number
+  readonly signal?: AbortSignal
+}
+
+export interface CodexhostPingResult {
+  readonly ok: true
+  readonly pid: number
+  readonly uptimeMs: number
+  readonly activeSessions: number
+  readonly latencyMs: number
+}
+
+export type CodexhostHostStatus =
+  | 'idle'
+  | 'starting'
+  | 'ready'
+  | 'stopping'
+  | 'suspended'
+  | 'disposed'
+  | 'crashed'
+
+export interface CodexhostHostState {
+  readonly status: CodexhostHostStatus
+  readonly pid: number | null
+  readonly activeSessions: readonly string[]
+  readonly lastError: string | null
+}
+
+export interface CodexhostHostOptions {
+  readonly appRoot: string
+  readonly stateDir: string
+  readonly isPackaged?: boolean
+  readonly platform?: NodeJS.Platform
+  readonly baseEnv?: NodeJS.ProcessEnv
+  readonly userHome?: string
+  readonly windowsCliExecution?: CodexhostWindowsExecutionInfo
+  readonly resolveWindowsExecution?: () => Promise<CodexhostWindowsExecutionInfo> | CodexhostWindowsExecutionInfo
+  readonly processElevated?: boolean
+  readonly isProcessElevated?: () => boolean
+  readonly getuid?: () => number | undefined
+  readonly geteuid?: () => number | undefined
+  readonly exists?: (targetPath: string) => boolean
+  readonly ensureSafeDirectory?: (directory: string, label: string) => void
+  readonly assertPathSafe?: (targetPath: string, label: string, options?: { readonly allowAsarInner?: boolean }) => void
+  readonly forkWorker?: CodexhostForkWorker
+  readonly killProcessTree?: (pid: number) => Promise<void> | void
+  readonly resolveClaudeCommand?: (options: {
+    readonly executablePath?: string | null
+    readonly env?: NodeJS.ProcessEnv
+  }) => Promise<{ readonly executable: string; readonly argv: readonly string[]; readonly release?: () => Promise<void> }>
+  readonly resolveHarnessLaunch?: () => Promise<CodexhostHarnessLaunch | null> | CodexhostHarnessLaunch | null
+  readonly prepareHarnessDirs?: (input: CodexhostHarnessDirectoryInput) => Promise<CodexhostHarnessDirectoryOutput>
+  readonly readyTimeoutMs?: number
+  readonly shutdownTimeoutMs?: number
+  readonly controlCommandTimeoutMs?: number
+  readonly checkCommandTimeoutMs?: number
+  readonly log?: (level: RuntimeLogLevel, event: string, message: string, detail?: unknown) => void
+}
+
+const DEFAULT_READY_TIMEOUT_MS = 15_000
+const DEFAULT_SHUTDOWN_TIMEOUT_MS = 4_000
+const DEFAULT_CONTROL_TIMEOUT_MS = 10_000
+const DEFAULT_CHECK_TIMEOUT_MS = 30_000
+const STDERR_TAIL_LIMIT_BYTES = 8 * 1024
+
+const BASE_WORKER_ENV_ALLOWLIST = new Set([
+  'lang',
+  'lc_all',
+  'lc_ctype',
+  'tz',
+  'tmpdir',
+  'tmp',
+  'temp',
+  'home',
+  'user',
+  'logname',
+  'http_proxy',
+  'https_proxy',
+  'all_proxy',
+  'no_proxy',
+])
+
+const WINDOWS_WORKER_ENV_ALLOWLIST = new Set([
+  'systemroot',
+  'windir',
+  'systemdrive',
+  'os',
+  'pathext',
+  'processor_architecture',
+  'number_of_processors',
+  'userprofile',
+  'homedrive',
+  'homepath',
+  'appdata',
+  'localappdata',
+  'programdata',
+  'programfiles',
+  'programfiles(x86)',
+  'commonprogramfiles',
+  'commonprogramfiles(x86)',
+  'public',
+  'username',
+  'userdomain',
+])
+
+const BLOCKED_INJECTION_ENV_KEYS = new Set([
+  'comspec',
+  'node_options',
+  'electron_run_as_node',
+  'node_path',
+  'node_extra_ca_certs',
+  'node_use_system_ca',
+  'openssl_conf',
+  'ssl_cert_file',
+  'ssl_cert_dir',
+  'ld_preload',
+  'ld_library_path',
+  'git_askpass',
+  'ssh_askpass',
+  'psmodulepath',
+  'pythonpath',
+  'pythonhome',
+  'pythonstartup',
+  'rubyopt',
+  'rubylib',
+  'perl5opt',
+  'perl5lib',
+  'java_tool_options',
+  'jdk_java_options',
+  '_java_options',
+  'browser',
+  'npm_config_node_options',
+  'bash_env',
+  'env',
+  'zdotdir',
+])
+
+const ASAR_COMPONENT_RE = /^(.+?\.asar)(?:([\\/])(.*))?$/iu
+const WINDOWS_BATCH_EXTENSION_RE = /\.(?:cmd|bat|ps1)$/iu
+const NODE_EXECUTABLE_BASENAME_RE = /^node(?:\.exe)?$/iu
+
+function isBlockedEnvKey(key: string): boolean {
+  const lowered = key.toLowerCase()
+  return BLOCKED_INJECTION_ENV_KEYS.has(lowered) || lowered.startsWith('dyld_')
+}
+
+function readCaseInsensitiveEnvValue(env: NodeJS.ProcessEnv, name: string): string | undefined {
+  const target = name.toLowerCase()
+  for (const [key, value] of Object.entries(env)) {
+    if (key.toLowerCase() === target && typeof value === 'string') {
+      return value
+    }
+  }
+  return undefined
+}
+
+function mergeLoopbackNoProxy(rawValue: string | undefined): string {
+  const entries = new Set<string>()
+  if (rawValue) {
+    for (const part of rawValue.split(',')) {
+      const trimmed = part.trim()
+      if (trimmed) entries.add(trimmed)
+    }
+  }
+  entries.add('127.0.0.1')
+  entries.add('localhost')
+  return [...entries].join(',')
+}
+
+function isAbsoluteForPlatform(targetPath: string, platform: NodeJS.Platform): boolean {
+  if (!targetPath || /\0/u.test(targetPath)) return false
+  return platform === 'win32'
+    ? path.win32.isAbsolute(targetPath)
+    : path.posix.isAbsolute(targetPath)
+}
+
+export function sanitizeCodexhostMessage(
+  input: unknown,
+  options: {
+    readonly userHome?: string
+    readonly sensitiveValues?: readonly string[]
+  } = {},
+): string {
+  const raw = input instanceof Error
+    ? input.message
+    : typeof input === 'string'
+      ? input
+      : String(input ?? '')
+  return redactDiagnosticText(raw, {
+    userHome: options.userHome ?? os.homedir(),
+    sensitiveValues: options.sensitiveValues,
+  })
+}
+
+export function resolveCodexhostWorkerBundlePath(appRoot: string): string {
+  const normalizedRoot = path.resolve(appRoot)
+  const expectedDir = path.resolve(normalizedRoot, 'dist-codexhost')
+  const candidate = path.resolve(normalizedRoot, 'dist-codexhost', 'worker.cjs')
+  if (path.dirname(candidate) !== expectedDir || path.basename(candidate) !== 'worker.cjs') {
+    throw new CodexhostHostError('bundleMissing', '非法的 CodexHost worker 入口路径')
+  }
+  return candidate
+}
+
+/**
+ * 在 Windows 与 POSIX 上强制核验宿主与 worker 仅运行在普通用户权限下。
+ */
+export async function assertCodexhostOrdinaryUser(options: {
+  readonly isPackaged?: boolean
+  readonly platform?: NodeJS.Platform
+  readonly windowsCliExecution?: CodexhostWindowsExecutionInfo
+  readonly resolveWindowsExecution?: () => Promise<CodexhostWindowsExecutionInfo> | CodexhostWindowsExecutionInfo
+  readonly processElevated?: boolean
+  readonly isProcessElevated?: () => boolean
+  readonly env?: NodeJS.ProcessEnv
+  readonly getuid?: () => number | undefined
+  readonly geteuid?: () => number | undefined
+} = {}): Promise<void> {
+  const platform = options.platform ?? process.platform
+  if (platform === 'win32') {
+    if (options.processElevated === true || options.isProcessElevated?.() === true) {
+      throw new CodexhostHostError('privilegeRejected', 'CodexHost 仅允许在普通用户权限下运行，已拒绝在提权会话中启动')
+    }
+    const execution = options.windowsCliExecution ?? await (
+      options.resolveWindowsExecution
+        ? options.resolveWindowsExecution()
+        : resolveWindowsCliExecutionModeDetailed({
+            isPackaged: options.isPackaged ?? false,
+            platform,
+          })
+    )
+    if (execution.mode !== 'same-user' || execution.highIntegrity === true) {
+      throw new CodexhostHostError('privilegeRejected', 'CodexHost 仅允许在普通用户权限下运行，已拒绝在高完整性或仅限提权模式下启动')
+    }
+    return
+  }
+
+  const uid = options.getuid ? options.getuid() : process.getuid?.()
+  const euid = options.geteuid ? options.geteuid() : process.geteuid?.()
+  if (uid === 0 || euid === 0) {
+    throw new CodexhostHostError('privilegeRejected', 'CodexHost 仅允许在普通用户权限下运行，已拒绝以 root 权限启动')
+  }
+}
+
+/**
+ * 从空对象 `{}` 起步构建 worker 进程环境变量，严防凭证与注入键透传（I2）。
+ */
+export function buildCodexhostWorkerEnvironment(options: {
+  readonly stateDir: string
+  readonly platform?: NodeJS.Platform
+  readonly baseEnv?: NodeJS.ProcessEnv
+}): NodeJS.ProcessEnv {
+  const platform = options.platform ?? process.platform
+  const baseEnv = options.baseEnv ?? process.env
+  const env: NodeJS.ProcessEnv = {}
+
+  for (const [key, value] of Object.entries(baseEnv)) {
+    if (typeof value !== 'string') continue
+    const lowered = key.toLowerCase()
+    if (isBlockedEnvKey(key)) continue
+    const allowed = BASE_WORKER_ENV_ALLOWLIST.has(lowered)
+      || (platform === 'win32' && WINDOWS_WORKER_ENV_ALLOWLIST.has(lowered))
+    if (allowed) {
+      env[key] = value
+    }
+  }
+
+  if (platform === 'win32') {
+    const systemRoot = readCaseInsensitiveEnvValue(baseEnv, 'SystemRoot')
+      ?? readCaseInsensitiveEnvValue(baseEnv, 'windir')
+    for (const existingKey of Object.keys(env)) {
+      if (existingKey.toLowerCase() === 'path') {
+        delete env[existingKey]
+      }
+    }
+    if (systemRoot && /^[A-Za-z]:[\\/]/u.test(systemRoot) && !/[\r\n\0]/u.test(systemRoot)) {
+      const cleanRoot = systemRoot.replace(/[\\/]+$/u, '')
+      env.PATH = `${path.win32.join(cleanRoot, 'System32')}${path.win32.delimiter}${cleanRoot}`
+    }
+  } else {
+    const inheritedPath = readCaseInsensitiveEnvValue(baseEnv, 'PATH')
+    for (const existingKey of Object.keys(env)) {
+      if (existingKey.toLowerCase() === 'path') {
+        delete env[existingKey]
+      }
+    }
+    env.PATH = inheritedPath && !/[\r\n\0]/u.test(inheritedPath)
+      ? inheritedPath
+      : '/usr/local/bin:/usr/bin:/bin'
+  }
+
+  let existingNoProxy: string | undefined
+  for (const existingKey of Object.keys(env)) {
+    if (existingKey.toLowerCase() === 'no_proxy') {
+      existingNoProxy = env[existingKey]
+      delete env[existingKey]
+    }
+  }
+  const mergedNoProxy = mergeLoopbackNoProxy(existingNoProxy)
+  env.NO_PROXY = mergedNoProxy
+  env.no_proxy = mergedNoProxy
+
+  env.XINGMANG_CODEXHOST_STATE_DIR = options.stateDir
+  env.XINGMANG_CODEXHOST_REQUIRE_ABSOLUTE_EXECUTABLES = '1'
+  return env
+}
+
+function loadUnpatchedFs(): typeof fs {
+  try {
+    // Electron 主进程会对 node:fs 打上 ASAR 补丁，导致 *.asar 文件在 realpath/lstat 下表现为虚拟目录。
+    // 校验 .asar 本体时使用 original-fs 读取真实磁盘节点；非 Electron 环境回退 node:fs。
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    return require('original-fs' as string) as typeof fs
+  } catch {
+    return fs
+  }
+}
+
+function sameNormalizedPath(left: string, right: string, platform: NodeJS.Platform): boolean {
+  const pathFlavor = platform === 'win32' ? path.win32 : path.posix
+  const resolvedLeft = pathFlavor.normalize(left)
+  const resolvedRight = pathFlavor.normalize(right)
+  return platform === 'win32'
+    ? resolvedLeft.toLowerCase() === resolvedRight.toLowerCase()
+    : resolvedLeft === resolvedRight
+}
+
+/**
+ * 校验文件或目录路径为绝对路径且不含符号链接/目录联接；对包内 app.asar 仅放行 `.asar` 内逻辑子路径。
+ */
+export function assertCodexhostPathSafe(
+  targetPath: string,
+  label: string,
+  options: {
+    readonly allowAsarInner?: boolean
+    readonly platform?: NodeJS.Platform
+    readonly userHome?: string
+    readonly sensitiveValues?: readonly string[]
+  } = {},
+): void {
+  const platform = options.platform ?? process.platform
+  if (!isAbsoluteForPlatform(targetPath, platform)) {
+    throw new CodexhostHostError('pathUnsafe', `${label}必须是绝对路径`)
+  }
+  try {
+    if (options.allowAsarInner) {
+      const asarMatch = ASAR_COMPONENT_RE.exec(targetPath)
+      if (asarMatch) {
+        const archivePath = asarMatch[1]
+        const innerRelative = asarMatch[3] ?? ''
+        const innerSegments = innerRelative.split(/[\\/]+/u).filter(Boolean)
+        if (innerSegments.some((segment) => segment === '.' || segment === '..')) {
+          throw new CodexhostHostError('pathUnsafe', `${label}包含越界路径段`)
+        }
+        const parentDir = path.dirname(archivePath)
+        assertNoReparseComponents(parentDir, label)
+        const realFs = loadUnpatchedFs()
+        let archiveStat: fs.Stats
+        try {
+          archiveStat = realFs.lstatSync(archivePath)
+        } catch (lstatError) {
+          if ((lstatError as NodeJS.ErrnoException).code === 'ENOENT') {
+            return
+          }
+          throw lstatError
+        }
+        if (archiveStat.isSymbolicLink()) {
+          throw new CodexhostHostError('pathUnsafe', `${label}不能经过符号链接或目录联接`)
+        }
+        if (!archiveStat.isFile()) {
+          throw new CodexhostHostError('pathUnsafe', `${label}对应的归档路径不是普通文件`)
+        }
+        if (typeof archiveStat.nlink === 'number' && archiveStat.nlink > 1) {
+          throw new CodexhostHostError('pathUnsafe', `${label}不能经过硬链接`)
+        }
+        const realpathNative = typeof realFs.realpathSync?.native === 'function'
+          ? realFs.realpathSync.native
+          : realFs.realpathSync
+        const realArchive = realpathNative(archivePath)
+        const realParent = realpathNative(parentDir)
+        const expectedArchive = path.join(realParent, path.basename(archivePath))
+        if (!sameNormalizedPath(realArchive, expectedArchive, platform)) {
+          throw new CodexhostHostError('pathUnsafe', `${label}不能经过符号链接或目录联接`)
+        }
+        return
+      }
+    }
+    assertNoReparseComponents(targetPath, label)
+  } catch (error) {
+    if (error instanceof CodexhostHostError) throw error
+    throw new CodexhostHostError(
+      'pathUnsafe',
+      sanitizeCodexhostMessage(error, {
+        userHome: options.userHome,
+        sensitiveValues: options.sensitiveValues,
+      }),
+      { cause: error },
+    )
+  }
+}
+
+function validateExecutablePath(
+  executablePath: string,
+  label: string,
+  platform: NodeJS.Platform,
+  pathCheck: (targetPath: string, pathLabel: string) => void,
+): void {
+  if (!isAbsoluteForPlatform(executablePath, platform)) {
+    throw new CodexhostHostError('executableInvalid', `${label}必须是绝对路径`)
+  }
+  if (platform === 'win32' && WINDOWS_BATCH_EXTENSION_RE.test(executablePath)) {
+    throw new CodexhostHostError('executableInvalid', `${label}禁止使用 .cmd/.bat/.ps1 包装脚本`)
+  }
+  pathCheck(executablePath, label)
+}
+
+/**
+ * 在宿主侧提前解析并核验引擎可执行文件；禁止将 PATH 查找留给 worker 或子进程。
+ */
+export async function resolveCodexhostEngineExecutable(
+  engine: CodexhostEngine,
+  options: {
+    readonly platform?: NodeJS.Platform
+    readonly env?: NodeJS.ProcessEnv
+    readonly executablePath?: string | null
+    readonly harnessLaunch?: CodexhostHarnessLaunch | null
+    readonly resolveClaudeCommand?: CodexhostHostOptions['resolveClaudeCommand']
+    readonly resolveHarnessLaunch?: CodexhostHostOptions['resolveHarnessLaunch']
+    readonly assertPathSafe?: (targetPath: string, label: string) => void
+    readonly userHome?: string
+    readonly sensitiveValues?: readonly string[]
+  } = {},
+): Promise<CodexhostResolvedEngineExecutable> {
+  const platform = options.platform ?? process.platform
+  const checkPath = options.assertPathSafe
+    ?? ((targetPath: string, pathLabel: string) =>
+      assertCodexhostPathSafe(targetPath, pathLabel, {
+        platform,
+        userHome: options.userHome,
+        sensitiveValues: options.sensitiveValues,
+      }))
+
+  if (engine === 'claude') {
+    let resolved: { readonly executable: string; readonly argv: readonly string[]; readonly release?: () => Promise<void> }
+    try {
+      resolved = options.resolveClaudeCommand
+        ? await options.resolveClaudeCommand({ executablePath: options.executablePath, env: options.env })
+        : await resolveCliCommand('claude', options.env ?? {}, 'same-user', {
+            platform,
+            ...(options.executablePath !== undefined ? { executablePath: options.executablePath } : {}),
+          })
+    } catch (error) {
+      if (error instanceof CodexhostHostError) throw error
+      throw new CodexhostHostError(
+        'executableInvalid',
+        sanitizeCodexhostMessage(error, {
+          userHome: options.userHome,
+          sensitiveValues: options.sensitiveValues,
+        }),
+        { cause: error },
+      )
+    }
+
+    try {
+      validateExecutablePath(resolved.executable, 'Claude Code 可执行文件', platform, checkPath)
+      if (resolved.argv.length === 0) {
+        return {
+          command: resolved.executable,
+          ...(resolved.release ? { release: resolved.release } : {}),
+        }
+      }
+      if (resolved.argv.length === 1) {
+        const base = path.basename(resolved.executable)
+        if (!NODE_EXECUTABLE_BASENAME_RE.test(base)) {
+          throw new CodexhostHostError('executableInvalid', 'Claude Code 包装启动仅允许通过 Node.js 运行受信任脚本')
+        }
+        const cliScript = resolved.argv[0]
+        validateExecutablePath(cliScript, 'Claude Code 入口脚本', platform, checkPath)
+        return {
+          command: resolved.executable,
+          commandArgs: [cliScript],
+          nodeRuntimePath: resolved.executable,
+          ...(resolved.release ? { release: resolved.release } : {}),
+        }
+      }
+      throw new CodexhostHostError('executableInvalid', 'Claude Code 仅允许绝对可执行路径或 [node, cliScript] 包装')
+    } catch (error) {
+      await resolved.release?.().catch(() => undefined)
+      throw error
+    }
+  }
+
+  let launch: CodexhostHarnessLaunch | null | undefined
+  try {
+    launch = options.harnessLaunch ?? await options.resolveHarnessLaunch?.()
+  } catch (error) {
+    if (error instanceof CodexhostHostError) throw error
+    throw new CodexhostHostError(
+      'executableInvalid',
+      sanitizeCodexhostMessage(error, {
+        userHome: options.userHome,
+        sensitiveValues: options.sensitiveValues,
+      }),
+      { cause: error },
+    )
+  }
+
+  if (!launch || !launch.nodeExecutable || !launch.entrypoint) {
+    throw new CodexhostHostError('executableInvalid', '未找到已就绪的 DeepSeek Harness 或 Node.js 运行时')
+  }
+
+  validateExecutablePath(launch.nodeExecutable, 'DeepSeek Harness Node.js 运行时', platform, checkPath)
+  validateExecutablePath(launch.entrypoint, 'DeepSeek Harness 入口脚本', platform, checkPath)
+  return {
+    command: launch.nodeExecutable,
+    commandArgs: ['--no-global-search-paths', launch.entrypoint],
+    nodeRuntimePath: launch.nodeExecutable,
+  }
+}
+
+function defaultForkWorker(
+  modulePath: string,
+  args: string[] = [],
+  options: ForkOptions = {},
+): CodexhostWorkerProcess {
+  // 按需加载 Electron，避免无 Electron 环境的纯单测在模块顶层报错。
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const electron = require('electron') as typeof import('electron')
+  if (!electron?.utilityProcess || typeof electron.utilityProcess.fork !== 'function') {
+    throw new CodexhostHostError('workerStartFailed', '当前运行时缺少 Electron utilityProcess.fork 能力')
+  }
+  return electron.utilityProcess.fork(modulePath, args, options)
+}
+
+async function defaultKillProcessTree(
+  pid: number,
+  platform: NodeJS.Platform,
+  baseEnv: NodeJS.ProcessEnv,
+): Promise<void> {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return
+
+  if (platform === 'win32') {
+    let taskkillPath: string
+    try {
+      taskkillPath = windowsSystemExecutable('taskkill.exe', baseEnv, platform)
+    } catch {
+      taskkillPath = windowsSystemExecutable('taskkill.exe', process.env, platform)
+    }
+    const cleanEnv = buildCodexhostWorkerEnvironment({
+      stateDir: process.cwd(),
+      platform,
+      baseEnv,
+    })
+    delete cleanEnv.XINGMANG_CODEXHOST_STATE_DIR
+    delete cleanEnv.XINGMANG_CODEXHOST_REQUIRE_ABSOLUTE_EXECUTABLES
+    await new Promise<void>((resolve) => {
+      execFile(
+        taskkillPath,
+        ['/PID', String(pid), '/T', '/F'],
+        {
+          env: cleanEnv,
+          windowsHide: true,
+          timeout: 5_000,
+        },
+        () => resolve(),
+      )
+    })
+    return
+  }
+
+  try {
+    process.kill(-pid, 'SIGKILL')
+    return
+  } catch {
+    // 非独立进程组时回退为单 PID 强杀。
+  }
+  try {
+    process.kill(pid, 'SIGKILL')
+  } catch {
+    // 进程已退出时忽略 ESRCH。
+  }
+}
+
+interface PendingRequest {
+  readonly id: string
+  readonly command: CodexhostWorkerCommandType
+  readonly sessionId?: string
+  readonly startedAtMs: number
+  readonly resolve: (value: any) => void
+  readonly reject: (reason: CodexhostHostError) => void
+  readonly timer: ReturnType<typeof setTimeout> | null
+  readonly abortCleanup: (() => void) | null
+}
+
+interface ActiveWorker {
+  readonly child: CodexhostWorkerProcess
+  readonly pid: number | null
+  readonly detachListeners: () => void
+}
+
+function detachListener(
+  child: CodexhostWorkerProcess,
+  event: string,
+  listener: (...args: any[]) => void,
+): void {
+  if (typeof child.off === 'function') {
+    child.off(event, listener)
+  } else if (typeof child.removeListener === 'function') {
+    child.removeListener(event, listener)
+  }
+}
+
+export function createCodexhostHost(options: CodexhostHostOptions) {
+  const platform = options.platform ?? process.platform
+  const baseEnv = options.baseEnv ?? process.env
+  const userHome = options.userHome ?? os.homedir()
+  const exists = options.exists ?? ((targetPath: string) => fs.existsSync(targetPath))
+  const ensureSafeDirectory = options.ensureSafeDirectory ?? ensureSafeDataDirectory
+  const assertPathSafe = options.assertPathSafe
+    ?? ((targetPath: string, label: string, pathOpts?: { readonly allowAsarInner?: boolean }) =>
+      assertCodexhostPathSafe(targetPath, label, {
+        ...pathOpts,
+        platform,
+        userHome,
+        sensitiveValues: getSensitiveValues(),
+      }))
+  const forkWorker = options.forkWorker ?? defaultForkWorker
+  const prepareHarnessDirs = options.prepareHarnessDirs ?? prepareHarnessDirectories
+  const readyTimeoutMs = options.readyTimeoutMs ?? DEFAULT_READY_TIMEOUT_MS
+  const shutdownTimeoutMs = options.shutdownTimeoutMs ?? DEFAULT_SHUTDOWN_TIMEOUT_MS
+  const controlCommandTimeoutMs = options.controlCommandTimeoutMs ?? DEFAULT_CONTROL_TIMEOUT_MS
+  const checkCommandTimeoutMs = options.checkCommandTimeoutMs ?? DEFAULT_CHECK_TIMEOUT_MS
+
+  const listeners = new Set<(event: CodexhostHostEvent) => void>()
+  const pendingRequests = new Map<string, PendingRequest>()
+  const activeSessions = new Set<string>()
+  const sessionReleasers = new Map<string, () => Promise<void>>()
+  const sensitiveSecrets = new Set<string>()
+
+  let status: CodexhostHostStatus = 'idle'
+  let lastError: string | null = null
+  let activeWorker: ActiveWorker | null = null
+  let startPromise: Promise<ActiveWorker> | null = null
+  let shutdownPromise: Promise<void> | null = null
+  let disposed = false
+  let disposedCleanly = false
+  let inFlightDispose: Promise<void> | null = null
+  let suspendedForQuit = false
+  let workerEpoch = 0
+
+  function getSensitiveValues(): readonly string[] {
+    return [...sensitiveSecrets]
+  }
+
+  function registerSensitiveSecret(secret: string | undefined): void {
+    if (typeof secret === 'string' && secret.trim().length >= 6) {
+      sensitiveSecrets.add(secret)
+    }
+  }
+
+  function sanitize(input: unknown): string {
+    return sanitizeCodexhostMessage(input, {
+      userHome,
+      sensitiveValues: getSensitiveValues(),
+    })
+  }
+
+  function sanitizeDetailObject<T extends Record<string, unknown>>(raw: T): Record<string, unknown> {
+    const out: Record<string, unknown> = {}
+    for (const [key, value] of Object.entries(raw)) {
+      out[key] = typeof value === 'string' ? sanitize(value) : value
+    }
+    return out
+  }
+
+  function emitEvent(event: CodexhostHostEvent): void {
+    for (const listener of [...listeners]) {
+      try {
+        listener(event)
+      } catch {
+        // 订阅者异常不得影响宿主与正在运行的请求。
+      }
+    }
+  }
+
+  async function releaseSessionResources(sessionId?: string): Promise<void> {
+    if (sessionId) {
+      const release = sessionReleasers.get(sessionId)
+      sessionReleasers.delete(sessionId)
+      activeSessions.delete(sessionId)
+      if (release) {
+        await release().catch(() => undefined)
+      }
+      return
+    }
+    const releasers = [...sessionReleasers.values()]
+    sessionReleasers.clear()
+    activeSessions.clear()
+    await Promise.allSettled(releasers.map((fn) => fn()))
+  }
+
+  function clearPendingRequest(id: string): PendingRequest | undefined {
+    const entry = pendingRequests.get(id)
+    if (!entry) return undefined
+    pendingRequests.delete(id)
+    if (entry.timer) clearTimeout(entry.timer)
+    entry.abortCleanup?.()
+    return entry
+  }
+
+  function rejectAllPending(code: CodexhostErrorCode, message: string): void {
+    for (const id of [...pendingRequests.keys()]) {
+      const entry = clearPendingRequest(id)
+      if (!entry) continue
+      entry.reject(new CodexhostHostError(code, message, {
+        command: entry.command,
+        sessionId: entry.sessionId,
+      }))
+    }
+  }
+
+  async function forceKillWorkerTree(child: CodexhostWorkerProcess, pid: number | null): Promise<void> {
+    try {
+      child.kill()
+    } catch {
+      // 忽略 kill 调用本身抛出的已退出错误。
+    }
+    if (pid !== null && pid > 0) {
+      try {
+        if (options.killProcessTree) {
+          await options.killProcessTree(pid)
+        } else {
+          await defaultKillProcessTree(pid, platform, baseEnv)
+        }
+      } catch (error) {
+        options.log?.('warn', 'codexhost.kill-tree.failed', sanitize(error), { pid })
+      }
+    }
+  }
+
+  function sanitizeIncomingEvent(raw: Record<string, unknown>): CodexhostHostEvent | null {
+    const type = raw.type
+    if (type === 'textDelta' && typeof raw.sessionId === 'string' && typeof raw.delta === 'string') {
+      return {
+        type: 'textDelta',
+        sessionId: raw.sessionId,
+        ...(typeof raw.requestId === 'string' ? { requestId: raw.requestId } : {}),
+        ...(typeof raw.turnId === 'string' ? { turnId: raw.turnId } : {}),
+        delta: raw.delta,
+      }
+    }
+    if (type === 'action' && typeof raw.sessionId === 'string' && typeof raw.itemId === 'string') {
+      return {
+        type: 'action',
+        sessionId: raw.sessionId,
+        ...(typeof raw.requestId === 'string' ? { requestId: raw.requestId } : {}),
+        ...(typeof raw.turnId === 'string' ? { turnId: raw.turnId } : {}),
+        itemId: raw.itemId,
+        phase: raw.phase === 'updated' || raw.phase === 'completed' ? raw.phase : 'started',
+        itemType: typeof raw.itemType === 'string' ? raw.itemType : 'unknown',
+        ...(typeof raw.title === 'string' ? { title: sanitize(raw.title) } : {}),
+        ...(typeof raw.server === 'string' ? { server: raw.server } : {}),
+        ...(typeof raw.tool === 'string' ? { tool: raw.tool } : {}),
+        ...(raw.arguments !== undefined ? { arguments: raw.arguments } : {}),
+        ...(raw.output !== undefined ? { output: raw.output } : {}),
+        ...(typeof raw.status === 'string' ? { status: raw.status } : {}),
+        ...(typeof raw.error === 'string' ? { error: sanitize(raw.error) } : {}),
+      }
+    }
+    if (
+      type === 'approvalRequest' &&
+      typeof raw.approvalId === 'string' &&
+      typeof raw.sessionId === 'string' &&
+      typeof raw.toolName === 'string'
+    ) {
+      return {
+        type: 'approvalRequest',
+        approvalId: raw.approvalId,
+        sessionId: raw.sessionId,
+        ...(typeof raw.requestId === 'string' ? { requestId: raw.requestId } : {}),
+        toolName: raw.toolName,
+        ...(typeof raw.server === 'string' ? { server: raw.server } : {}),
+        ...(raw.arguments !== undefined ? { arguments: raw.arguments } : {}),
+        summary: sanitize(typeof raw.summary === 'string' ? raw.summary : raw.toolName),
+        source: raw.source === 'xingmang-mcp' ? 'xingmang-mcp' : 'adapter',
+      }
+    }
+    if (type === 'error' && typeof raw.code === 'string' && typeof raw.message === 'string') {
+      return {
+        type: 'error',
+        ...(typeof raw.requestId === 'string' ? { requestId: raw.requestId } : {}),
+        ...(typeof raw.command === 'string' ? { command: raw.command as CodexhostWorkerCommandType } : {}),
+        ...(typeof raw.sessionId === 'string' ? { sessionId: raw.sessionId } : {}),
+        code: raw.code,
+        message: sanitize(raw.message),
+      }
+    }
+    return null
+  }
+
+  function handleWorkerCrash(epoch: number, pid: number | null, code: number | null, rawReason: string): void {
+    if (epoch !== workerEpoch) return
+    const worker = activeWorker
+    activeWorker = null
+    worker?.detachListeners()
+
+    const safeReason = sanitize(rawReason)
+    lastError = safeReason
+    if (!disposed && !suspendedForQuit) {
+      status = 'crashed'
+    }
+
+    options.log?.('error', 'codexhost.worker.crashed', safeReason, { pid, code })
+    rejectAllPending('workerCrashed', safeReason)
+    void releaseSessionResources()
+    emitEvent({
+      type: 'workerCrashed',
+      pid,
+      code,
+      message: safeReason,
+    })
+  }
+
+  function ensureWorker(): Promise<ActiveWorker> {
+    if (disposed) {
+      return Promise.reject(new CodexhostHostError('workerDisposed', 'CodexHost 宿主已停止工作'))
+    }
+    if (suspendedForQuit) {
+      return Promise.reject(new CodexhostHostError('workerSuspended', '应用正在准备退出，已暂停 CodexHost 启动'))
+    }
+    if (activeWorker) {
+      return Promise.resolve(activeWorker)
+    }
+    if (startPromise) {
+      return startPromise
+    }
+
+    const startRun = (async (): Promise<ActiveWorker> => {
+      if (shutdownPromise) {
+        await shutdownPromise.catch(() => undefined)
+      }
+      if (disposed) {
+        throw new CodexhostHostError('workerDisposed', 'CodexHost 宿主已停止工作')
+      }
+      if (suspendedForQuit) {
+        throw new CodexhostHostError('workerSuspended', '应用正在准备退出，已暂停 CodexHost 启动')
+      }
+      if (activeWorker) {
+        return activeWorker
+      }
+
+      status = 'starting'
+      lastError = null
+
+      await assertCodexhostOrdinaryUser({
+        isPackaged: options.isPackaged,
+        platform,
+        windowsCliExecution: options.windowsCliExecution,
+        resolveWindowsExecution: options.resolveWindowsExecution,
+        processElevated: options.processElevated,
+        isProcessElevated: options.isProcessElevated,
+        env: baseEnv,
+        getuid: options.getuid,
+        geteuid: options.geteuid,
+      })
+
+      const bundlePath = resolveCodexhostWorkerBundlePath(options.appRoot)
+      assertPathSafe(bundlePath, 'CodexHost worker 产物', { allowAsarInner: true })
+      if (!exists(bundlePath)) {
+        throw new CodexhostHostError('bundleMissing', '未找到 CodexHost worker 产物（dist-codexhost/worker.cjs）')
+      }
+
+      try {
+        ensureSafeDirectory(options.stateDir, 'CodexHost 状态目录')
+      } catch (error) {
+        if (error instanceof CodexhostHostError) throw error
+        throw new CodexhostHostError('pathUnsafe', sanitize(error), { cause: error })
+      }
+
+      const workerEnv = buildCodexhostWorkerEnvironment({
+        stateDir: options.stateDir,
+        platform,
+        baseEnv,
+      })
+
+      const currentEpoch = ++workerEpoch
+      let child: CodexhostWorkerProcess
+      try {
+        child = forkWorker(bundlePath, [], {
+          cwd: options.stateDir,
+          env: workerEnv,
+          stdio: 'pipe',
+          serviceName: 'xingmang-codexhost-worker',
+          allowLoadingUnsignedLibraries: false,
+        })
+      } catch (error) {
+        status = 'crashed'
+        const safe = sanitize(error)
+        lastError = safe
+        throw new CodexhostHostError('workerStartFailed', safe, { cause: error })
+      }
+
+      let stderrTail = ''
+      let resolvedReady = false
+      let readySettled = false
+      let pendingReadyResolve: (() => void) | null = null
+      let pendingReadyReject: ((error: CodexhostHostError) => void) | null = null
+      let readyTimer: ReturnType<typeof setTimeout> | null = null
+
+      const settleReadySuccess = () => {
+        if (readySettled) return
+        readySettled = true
+        if (readyTimer) clearTimeout(readyTimer)
+        readyTimer = null
+        resolvedReady = true
+        pendingReadyResolve?.()
+      }
+
+      const settleReadyError = (err: CodexhostHostError) => {
+        if (readySettled) return
+        readySettled = true
+        if (readyTimer) clearTimeout(readyTimer)
+        readyTimer = null
+        pendingReadyReject?.(err)
+      }
+
+      let observedPid: number | null = typeof child.pid === 'number' && Number.isSafeInteger(child.pid) ? child.pid : null
+
+      const onStdoutData = () => undefined
+      const onStderrData = (chunk: Buffer | string) => {
+        const text = Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk)
+        stderrTail = `${stderrTail}${text}`
+        if (stderrTail.length > STDERR_TAIL_LIMIT_BYTES) {
+          stderrTail = stderrTail.slice(stderrTail.length - STDERR_TAIL_LIMIT_BYTES)
+        }
+        const safeLine = sanitize(text.trim())
+        if (safeLine) {
+          options.log?.('warn', 'codexhost.worker.stderr', safeLine, { pid: observedPid })
+        }
+      }
+
+      const onMessage = (rawMessage: unknown) => {
+        const payload =
+          typeof rawMessage === 'object' && rawMessage !== null && 'data' in rawMessage
+            ? (rawMessage as { data?: unknown }).data
+            : rawMessage
+        if (!payload || typeof payload !== 'object') return
+        const msg = payload as Record<string, unknown>
+
+        if (msg.type === 'ready') {
+          if (typeof msg.pid === 'number' && Number.isSafeInteger(msg.pid) && msg.pid > 0) {
+            observedPid = msg.pid
+          }
+          settleReadySuccess()
+          return
+        }
+
+        if (msg.type === 'pong' && typeof msg.id === 'string') {
+          const entry = clearPendingRequest(msg.id)
+          if (entry) {
+            entry.resolve({
+              ok: true,
+              pid: typeof msg.pid === 'number' ? msg.pid : (observedPid ?? 0),
+              uptimeMs: typeof msg.uptimeMs === 'number' ? msg.uptimeMs : 0,
+              activeSessions: typeof msg.activeSessions === 'number' ? msg.activeSessions : activeSessions.size,
+              latencyMs: Math.max(0, Date.now() - entry.startedAtMs),
+            } satisfies CodexhostPingResult)
+          }
+          return
+        }
+
+        if (msg.type === 'done' && typeof msg.requestId === 'string') {
+          const entry = clearPendingRequest(msg.requestId)
+          if (entry) {
+            const resolvedSessionId = typeof msg.sessionId === 'string' ? msg.sessionId : entry.sessionId
+            if (entry.command === 'stop') {
+              entry.resolve({
+                sessionId: resolvedSessionId ?? '',
+                stopped: true,
+              })
+            } else if (entry.command === 'close') {
+              entry.resolve({
+                ...(resolvedSessionId ? { sessionId: resolvedSessionId } : {}),
+                closed: true,
+              })
+            } else if (entry.command === 'deleteSession') {
+              entry.resolve({
+                sessionId: resolvedSessionId ?? '',
+                deleted: true,
+              })
+            } else if (entry.command === 'send' && msg.result && typeof msg.result === 'object') {
+              entry.resolve({
+                ...(resolvedSessionId ? { sessionId: resolvedSessionId } : {}),
+                ...(msg.result as Record<string, unknown>),
+              })
+            } else {
+              entry.resolve(msg.result)
+            }
+          }
+          return
+        }
+
+        if (msg.type === 'error') {
+          const safeMessage = sanitize(typeof msg.message === 'string' ? msg.message : 'CodexHost worker 执行失败')
+          const code = typeof msg.code === 'string' ? msg.code : 'internalError'
+          const requestId = typeof msg.requestId === 'string' ? msg.requestId : undefined
+          if (requestId) {
+            const entry = clearPendingRequest(requestId)
+            if (entry) {
+              entry.reject(new CodexhostHostError(code, safeMessage, {
+                command: entry.command,
+                sessionId: typeof msg.sessionId === 'string' ? msg.sessionId : entry.sessionId,
+              }))
+            }
+          }
+          const sanitized = sanitizeIncomingEvent({ ...msg, message: safeMessage })
+          if (sanitized) emitEvent(sanitized)
+          return
+        }
+
+        const hostEvent = sanitizeIncomingEvent(msg)
+        if (hostEvent) {
+          emitEvent(hostEvent)
+        }
+      }
+
+      const onError = (type: string, _location: string, report: string) => {
+        const message = sanitize(`CodexHost worker 进程异常（${type}）：${report || stderrTail || 'unknown error'}`)
+        if (!resolvedReady) {
+          settleReadyError(new CodexhostHostError('workerStartFailed', message))
+          return
+        }
+        handleWorkerCrash(currentEpoch, observedPid, null, message)
+      }
+
+      const onExit = (code: number) => {
+        const tailHint = stderrTail.trim() ? `: ${stderrTail.trim().split(/\r?\n/u).slice(-3).join(' | ')}` : ''
+        const message = `CodexHost worker 已意外退出（退出码 ${String(code)}${tailHint}）`
+        if (!resolvedReady) {
+          settleReadyError(new CodexhostHostError('workerStartFailed', sanitize(message)))
+          return
+        }
+        handleWorkerCrash(currentEpoch, observedPid, Number.isFinite(code) ? code : null, message)
+      }
+
+      const detachListeners = () => {
+        detachListener(child, 'message', onMessage)
+        detachListener(child, 'exit', onExit)
+        detachListener(child, 'error', onError)
+        child.stdout?.removeListener?.('data', onStdoutData)
+        child.stderr?.removeListener?.('data', onStderrData)
+      }
+
+      child.stdout?.on('data', onStdoutData)
+      child.stderr?.on('data', onStderrData)
+      child.on('message', onMessage)
+      child.on('error', onError)
+      child.on('exit', onExit)
+
+      try {
+        await new Promise<void>((resolve, reject) => {
+          pendingReadyResolve = resolve
+          pendingReadyReject = reject
+          readyTimer = setTimeout(() => {
+            settleReadyError(new CodexhostHostError('workerStartFailed', '等待 CodexHost worker 启动就绪超时'))
+          }, readyTimeoutMs)
+        })
+      } catch (error) {
+        detachListeners()
+        await forceKillWorkerTree(child, observedPid)
+        status = 'crashed'
+        const safe = sanitize(error)
+        lastError = safe
+        if (error instanceof CodexhostHostError) throw error
+        throw new CodexhostHostError('workerStartFailed', safe, { cause: error })
+      }
+
+      if (disposed || suspendedForQuit || currentEpoch !== workerEpoch) {
+        detachListeners()
+        await forceKillWorkerTree(child, observedPid)
+        throw new CodexhostHostError(
+          disposed ? 'workerDisposed' : 'workerSuspended',
+          disposed ? 'CodexHost 宿主已停止工作' : '应用正在准备退出，已中止 CodexHost 启动',
+        )
+      }
+
+      const worker: ActiveWorker = {
+        child,
+        pid: observedPid,
+        detachListeners,
+      }
+      activeWorker = worker
+      status = 'ready'
+      lastError = null
+      options.log?.('info', 'codexhost.worker.ready', 'CodexHost worker 已就绪', { pid: observedPid })
+      return worker
+    })().finally(() => {
+      if (startPromise === startRun) {
+        startPromise = null
+      }
+    })
+
+    startPromise = startRun
+    return startRun
+  }
+
+  async function shutdownWorker(reason: 'quiesce' | 'suspend' | 'dispose'): Promise<void> {
+    if (shutdownPromise) {
+      await shutdownPromise
+      return
+    }
+    if (!activeWorker && !startPromise) {
+      await releaseSessionResources()
+      return
+    }
+
+    const run = (async () => {
+      if (startPromise) {
+        await startPromise.catch(() => undefined)
+      }
+      const worker = activeWorker
+      if (!worker) {
+        await releaseSessionResources()
+        return
+      }
+
+      workerEpoch += 1
+      activeWorker = null
+      status = 'stopping'
+
+      const { child, pid, detachListeners } = worker
+      detachListeners()
+
+      const shutdownId = randomUUID()
+      let acked = false
+      let exited = false
+
+      const exitWaiter = new Promise<boolean>((resolve) => {
+        const timeout = setTimeout(() => {
+          cleanup()
+          resolve(exited)
+        }, shutdownTimeoutMs)
+
+        const onAckMessage = (rawMessage: unknown) => {
+          const payload =
+            typeof rawMessage === 'object' && rawMessage !== null && 'data' in rawMessage
+              ? (rawMessage as { data?: unknown }).data
+              : rawMessage
+          if (!payload || typeof payload !== 'object') return
+          const msg = payload as Record<string, unknown>
+          if (msg.type === 'shutdown-ack' && (msg.id === undefined || msg.id === shutdownId)) {
+            acked = true
+          }
+        }
+
+        const onExitDone = () => {
+          exited = true
+          cleanup()
+          resolve(true)
+        }
+
+        const cleanup = () => {
+          clearTimeout(timeout)
+          detachListener(child, 'message', onAckMessage)
+          detachListener(child, 'exit', onExitDone)
+        }
+
+        child.on('message', onAckMessage)
+        child.on('exit', onExitDone)
+
+        try {
+          child.postMessage({ type: 'shutdown', id: shutdownId })
+        } catch {
+          cleanup()
+          resolve(false)
+        }
+      })
+
+      const cleanlyExited = await exitWaiter
+      if (!cleanlyExited) {
+        options.log?.('warn', 'codexhost.worker.force-kill', 'CodexHost worker 未在时限内优雅退出，强杀进程树', {
+          pid,
+          acked,
+          reason,
+        })
+        await forceKillWorkerTree(child, pid)
+      }
+
+      rejectAllPending('workerCrashed', 'CodexHost worker 已关闭')
+      await releaseSessionResources()
+    })().finally(() => {
+      shutdownPromise = null
+    })
+
+    shutdownPromise = run
+    await run
+  }
+
+  async function sendCommand<TResult>(params: {
+    readonly command: CodexhostWorkerCommandType
+    readonly sessionId?: string
+    readonly payload: Record<string, unknown>
+    readonly timeoutMs?: number
+    readonly signal?: AbortSignal
+  }): Promise<TResult> {
+    if (params.signal?.aborted) {
+      throw new CodexhostHostError('workerTimeout', 'CodexHost 请求在发送前已取消', {
+        command: params.command,
+        sessionId: params.sessionId,
+      })
+    }
+
+    const worker = await ensureWorker()
+    if (!activeWorker || activeWorker !== worker) {
+      throw new CodexhostHostError('workerCrashed', 'CodexHost worker 未就绪', {
+        command: params.command,
+        sessionId: params.sessionId,
+      })
+    }
+
+    const requestId = randomUUID()
+    const message = {
+      id: requestId,
+      type: params.command,
+      ...params.payload,
+    }
+
+    return await new Promise<TResult>((resolve, reject) => {
+      let abortCleanup: (() => void) | null = null
+      const timer = params.timeoutMs && params.timeoutMs > 0
+        ? setTimeout(() => {
+            const removed = clearPendingRequest(requestId)
+            if (removed) {
+              removed.reject(new CodexhostHostError('workerTimeout', `CodexHost ${params.command} 请求超时`, {
+                command: params.command,
+                sessionId: params.sessionId,
+              }))
+            }
+          }, params.timeoutMs)
+        : null
+
+      if (params.signal) {
+        const onAbort = () => {
+          const removed = clearPendingRequest(requestId)
+          if (removed) {
+            removed.reject(new CodexhostHostError('workerTimeout', `CodexHost ${params.command} 请求已取消`, {
+              command: params.command,
+              sessionId: params.sessionId,
+            }))
+          }
+        }
+        params.signal.addEventListener('abort', onAbort, { once: true })
+        abortCleanup = () => params.signal?.removeEventListener('abort', onAbort)
+      }
+
+      pendingRequests.set(requestId, {
+        id: requestId,
+        command: params.command,
+        sessionId: params.sessionId,
+        startedAtMs: Date.now(),
+        resolve,
+        reject,
+        timer,
+        abortCleanup,
+      })
+
+      try {
+        worker.child.postMessage(message)
+      } catch (error) {
+        clearPendingRequest(requestId)
+        reject(new CodexhostHostError('workerCrashed', sanitize(error), {
+          command: params.command,
+          sessionId: params.sessionId,
+          cause: error,
+        }))
+      }
+    })
+  }
+
+  async function resolveHarnessDirsForSession(
+    engine: CodexhostEngine,
+    sessionScope: CodexhostSessionScope,
+    input: Pick<CodexhostOpenInput, 'harnessAccount' | 'dshHomeDir' | 'sessionsDir'>,
+  ): Promise<{ readonly dshHomeDir?: string; readonly sessionsDir?: string }> {
+    if (engine !== 'deepseek') {
+      return {}
+    }
+    if (sessionScope === 'home' && input.harnessAccount) {
+      try {
+        const prepared = await prepareHarnessDirs({
+          userDataPath: input.harnessAccount.userDataPath,
+          owner: input.harnessAccount.owner,
+          source: input.harnessAccount.source,
+          isCurrent: input.harnessAccount.isCurrent,
+          ...(input.harnessAccount.env ? { env: input.harnessAccount.env } : {}),
+          ...(input.harnessAccount.homeDirectory ? { homeDirectory: input.harnessAccount.homeDirectory } : {}),
+        })
+        ensureSafeDirectory(prepared.dshHome, 'DeepSeek Harness 主目录')
+        ensureSafeDirectory(prepared.sessionsDirectory, 'DeepSeek Harness 会话目录')
+        return {
+          dshHomeDir: prepared.dshHome,
+          sessionsDir: prepared.sessionsDirectory,
+        }
+      } catch (error) {
+        if (error instanceof CodexhostHostError) throw error
+        throw new CodexhostHostError('pathUnsafe', sanitize(error), { cause: error })
+      }
+    }
+
+    const resolved: { dshHomeDir?: string; sessionsDir?: string } = {}
+    if (input.dshHomeDir) {
+      try {
+        ensureSafeDirectory(input.dshHomeDir, 'DeepSeek Harness 目录')
+        resolved.dshHomeDir = input.dshHomeDir
+      } catch (error) {
+        if (error instanceof CodexhostHostError) throw error
+        throw new CodexhostHostError('pathUnsafe', sanitize(error), { cause: error })
+      }
+    }
+    if (input.sessionsDir) {
+      try {
+        ensureSafeDirectory(input.sessionsDir, 'DeepSeek Harness 会话目录')
+        resolved.sessionsDir = input.sessionsDir
+      } catch (error) {
+        if (error instanceof CodexhostHostError) throw error
+        throw new CodexhostHostError('pathUnsafe', sanitize(error), { cause: error })
+      }
+    }
+    return resolved
+  }
+
+  async function ping(): Promise<CodexhostPingResult> {
+    return await sendCommand<CodexhostPingResult>({
+      command: 'ping',
+      payload: {},
+      timeoutMs: controlCommandTimeoutMs,
+    })
+  }
+
+  async function check(input: CodexhostCheckInput): Promise<CodexhostCheckResult> {
+    await assertCodexhostOrdinaryUser({
+      isPackaged: options.isPackaged,
+      platform,
+      windowsCliExecution: options.windowsCliExecution,
+      resolveWindowsExecution: options.resolveWindowsExecution,
+      processElevated: options.processElevated,
+      isProcessElevated: options.isProcessElevated,
+      env: baseEnv,
+      getuid: options.getuid,
+      geteuid: options.geteuid,
+    })
+
+    if (input.cwd !== undefined) {
+      assertPathSafe(input.cwd, 'CodexHost 检查工作目录')
+    }
+
+    const resolvedExe = await resolveCodexhostEngineExecutable(input.engine, {
+      platform,
+      env: baseEnv,
+      executablePath: input.executablePath,
+      harnessLaunch: input.harnessLaunch,
+      resolveClaudeCommand: options.resolveClaudeCommand,
+      resolveHarnessLaunch: options.resolveHarnessLaunch,
+      assertPathSafe: (targetPath, label) => assertPathSafe(targetPath, label),
+      userHome,
+      sensitiveValues: getSensitiveValues(),
+    })
+
+    try {
+      const result = await sendCommand<CodexhostCheckResult>({
+        command: 'check',
+        payload: {
+          engine: input.engine,
+          command: resolvedExe.command,
+          ...(resolvedExe.commandArgs ? { commandArgs: [...resolvedExe.commandArgs] } : {}),
+          ...(resolvedExe.nodeRuntimePath ? { nodeRuntimePath: resolvedExe.nodeRuntimePath } : {}),
+          ...(input.endpoint ? { endpoint: input.endpoint } : {}),
+          ...(input.environment ? { environment: { ...input.environment } } : {}),
+          ...(input.cwd ? { cwd: input.cwd } : {}),
+        },
+        timeoutMs: input.timeoutMs ?? checkCommandTimeoutMs,
+        signal: input.signal,
+      })
+      return {
+        ...result,
+        ...(result.message ? { message: sanitize(result.message) } : {}),
+      }
+    } finally {
+      await resolvedExe.release?.().catch(() => undefined)
+    }
+  }
+
+  async function open(input: CodexhostOpenInput): Promise<CodexhostSessionResult> {
+    registerSensitiveSecret(input.apiKey)
+    await assertCodexhostOrdinaryUser({
+      isPackaged: options.isPackaged,
+      platform,
+      windowsCliExecution: options.windowsCliExecution,
+      resolveWindowsExecution: options.resolveWindowsExecution,
+      processElevated: options.processElevated,
+      isProcessElevated: options.isProcessElevated,
+      env: baseEnv,
+      getuid: options.getuid,
+      geteuid: options.geteuid,
+    })
+
+    assertPathSafe(input.cwd, 'CodexHost 会话工作目录')
+
+    const sessionScope: CodexhostSessionScope = input.sessionScope ?? 'subagent'
+    const harnessDirs = await resolveHarnessDirsForSession(input.engine, sessionScope, input)
+    const modelContext = resolveCodexhostModelContext(input.model, {
+      appRoot: options.appRoot,
+      explicitContextWindow: input.contextWindow,
+      explicitMaxTokens: input.maxTokens,
+    })
+
+    const resolvedExe = await resolveCodexhostEngineExecutable(input.engine, {
+      platform,
+      env: baseEnv,
+      executablePath: input.executablePath,
+      harnessLaunch: input.harnessLaunch,
+      resolveClaudeCommand: options.resolveClaudeCommand,
+      resolveHarnessLaunch: options.resolveHarnessLaunch,
+      assertPathSafe: (targetPath, label) => assertPathSafe(targetPath, label),
+      userHome,
+      sensitiveValues: getSensitiveValues(),
+    })
+
+    try {
+      const result = await sendCommand<CodexhostSessionResult>({
+        command: 'open',
+        sessionId: input.sessionId,
+        payload: {
+          ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+          engine: input.engine,
+          cwd: input.cwd,
+          profile: input.profile ?? 'default',
+          sessionScope,
+          ...(input.model ? { model: input.model } : {}),
+          ...(modelContext.contextWindow !== undefined ? { contextWindow: modelContext.contextWindow } : {}),
+          ...(modelContext.maxTokens !== undefined ? { maxTokens: modelContext.maxTokens } : {}),
+          ...(input.provider ? { provider: input.provider } : {}),
+          ...(input.apiKey ? { apiKey: input.apiKey } : {}),
+          ...(input.baseUrl ? { baseUrl: input.baseUrl } : {}),
+          ...(input.apiProtocol ? { apiProtocol: input.apiProtocol } : {}),
+          ...(input.mcpServers ? { mcpServers: input.mcpServers } : {}),
+          ...(input.allowedTools ? { allowedTools: [...input.allowedTools] } : {}),
+          ...(input.systemPrompt !== undefined ? { systemPrompt: input.systemPrompt } : {}),
+          command: resolvedExe.command,
+          ...(resolvedExe.commandArgs ? { commandArgs: [...resolvedExe.commandArgs] } : {}),
+          ...(resolvedExe.nodeRuntimePath ? { nodeRuntimePath: resolvedExe.nodeRuntimePath } : {}),
+          ...(harnessDirs.dshHomeDir ? { dshHomeDir: harnessDirs.dshHomeDir } : {}),
+          ...(harnessDirs.sessionsDir ? { sessionsDir: harnessDirs.sessionsDir } : {}),
+          ...(input.endpoint ? { endpoint: input.endpoint } : {}),
+          ...(input.environment ? { environment: { ...input.environment } } : {}),
+          ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
+        },
+        timeoutMs: input.requestTimeoutMs,
+        signal: input.signal,
+      })
+
+      activeSessions.add(result.sessionId)
+      if (resolvedExe.release) {
+        sessionReleasers.set(result.sessionId, resolvedExe.release)
+      }
+      return result
+    } catch (error) {
+      await resolvedExe.release?.().catch(() => undefined)
+      throw error
+    }
+  }
+
+  async function resume(input: CodexhostResumeInput): Promise<CodexhostSessionResult> {
+    registerSensitiveSecret(input.apiKey)
+    await assertCodexhostOrdinaryUser({
+      isPackaged: options.isPackaged,
+      platform,
+      windowsCliExecution: options.windowsCliExecution,
+      resolveWindowsExecution: options.resolveWindowsExecution,
+      processElevated: options.processElevated,
+      isProcessElevated: options.isProcessElevated,
+      env: baseEnv,
+      getuid: options.getuid,
+      geteuid: options.geteuid,
+    })
+
+    if (input.cwd !== undefined) {
+      assertPathSafe(input.cwd, 'CodexHost 会话工作目录')
+    }
+
+    const sessionScope: CodexhostSessionScope | undefined = input.sessionScope
+    const harnessDirs = await resolveHarnessDirsForSession(
+      input.engine,
+      sessionScope ?? 'subagent',
+      input,
+    )
+    const modelContext = resolveCodexhostModelContext(input.model, {
+      appRoot: options.appRoot,
+      explicitContextWindow: input.contextWindow,
+      explicitMaxTokens: input.maxTokens,
+    })
+
+    const resolvedExe = await resolveCodexhostEngineExecutable(input.engine, {
+      platform,
+      env: baseEnv,
+      executablePath: input.executablePath,
+      harnessLaunch: input.harnessLaunch,
+      resolveClaudeCommand: options.resolveClaudeCommand,
+      resolveHarnessLaunch: options.resolveHarnessLaunch,
+      assertPathSafe: (targetPath, label) => assertPathSafe(targetPath, label),
+      userHome,
+      sensitiveValues: getSensitiveValues(),
+    })
+
+    try {
+      const result = await sendCommand<CodexhostSessionResult>({
+        command: 'resume',
+        sessionId: input.sessionId,
+        payload: {
+          sessionId: input.sessionId,
+          ...(input.cwd ? { cwd: input.cwd } : {}),
+          ...(input.profile ? { profile: input.profile } : {}),
+          ...(sessionScope ? { sessionScope } : {}),
+          ...(input.model ? { model: input.model } : {}),
+          ...(modelContext.contextWindow !== undefined ? { contextWindow: modelContext.contextWindow } : {}),
+          ...(modelContext.maxTokens !== undefined ? { maxTokens: modelContext.maxTokens } : {}),
+          ...(input.provider ? { provider: input.provider } : {}),
+          ...(input.apiKey ? { apiKey: input.apiKey } : {}),
+          ...(input.baseUrl ? { baseUrl: input.baseUrl } : {}),
+          ...(input.apiProtocol ? { apiProtocol: input.apiProtocol } : {}),
+          ...(input.mcpServers ? { mcpServers: input.mcpServers } : {}),
+          ...(input.allowedTools ? { allowedTools: [...input.allowedTools] } : {}),
+          ...(input.systemPrompt !== undefined ? { systemPrompt: input.systemPrompt } : {}),
+          command: resolvedExe.command,
+          ...(resolvedExe.commandArgs ? { commandArgs: [...resolvedExe.commandArgs] } : {}),
+          ...(resolvedExe.nodeRuntimePath ? { nodeRuntimePath: resolvedExe.nodeRuntimePath } : {}),
+          ...(harnessDirs.dshHomeDir ? { dshHomeDir: harnessDirs.dshHomeDir } : {}),
+          ...(harnessDirs.sessionsDir ? { sessionsDir: harnessDirs.sessionsDir } : {}),
+          ...(input.endpoint ? { endpoint: input.endpoint } : {}),
+          ...(input.environment ? { environment: { ...input.environment } } : {}),
+          ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
+        },
+        timeoutMs: input.requestTimeoutMs,
+        signal: input.signal,
+      })
+
+      activeSessions.add(result.sessionId)
+      if (resolvedExe.release) {
+        sessionReleasers.set(result.sessionId, resolvedExe.release)
+      }
+      return result
+    } catch (error) {
+      await resolvedExe.release?.().catch(() => undefined)
+      throw error
+    }
+  }
+
+  async function send(input: CodexhostSendInput): Promise<CodexhostSendResult> {
+    return await sendCommand<CodexhostSendResult>({
+      command: 'send',
+      sessionId: input.sessionId,
+      payload: {
+        sessionId: input.sessionId,
+        text: input.text,
+      },
+      timeoutMs: input.timeoutMs,
+      signal: input.signal,
+    })
+  }
+
+  async function stop(sessionId: string, timeoutMs = controlCommandTimeoutMs): Promise<{ readonly sessionId: string; readonly stopped: boolean }> {
+    return await sendCommand({
+      command: 'stop',
+      sessionId,
+      payload: { sessionId },
+      timeoutMs,
+    })
+  }
+
+  async function respondApproval(input: CodexhostApprovalDecisionInput): Promise<{ readonly approvalId: string; readonly decision: 'allow' | 'deny' }> {
+    return await sendCommand({
+      command: 'respondApproval',
+      payload: {
+        approvalId: input.approvalId,
+        decision: input.decision,
+        ...(input.reason !== undefined ? { reason: input.reason } : {}),
+      },
+      timeoutMs: input.timeoutMs ?? controlCommandTimeoutMs,
+      signal: input.signal,
+    })
+  }
+
+  async function close(sessionId?: string, timeoutMs = controlCommandTimeoutMs): Promise<{ readonly sessionId?: string; readonly closed: boolean }> {
+    try {
+      return await sendCommand({
+        command: 'close',
+        sessionId,
+        payload: sessionId ? { sessionId } : {},
+        timeoutMs,
+      })
+    } finally {
+      await releaseSessionResources(sessionId)
+    }
+  }
+
+  async function deleteSession(sessionId: string, timeoutMs = controlCommandTimeoutMs): Promise<{ readonly sessionId: string; readonly deleted: boolean }> {
+    try {
+      return await sendCommand({
+        command: 'deleteSession',
+        sessionId,
+        payload: { sessionId },
+        timeoutMs,
+      })
+    } finally {
+      await releaseSessionResources(sessionId)
+    }
+  }
+
+  async function quiesce(): Promise<void> {
+    if (disposed) return
+    await shutdownWorker('quiesce')
+    if (!disposed && !suspendedForQuit) {
+      status = 'idle'
+    }
+  }
+
+  async function suspendForQuit(): Promise<void> {
+    if (disposed) return
+    suspendedForQuit = true
+    await shutdownWorker('suspend')
+    if (!disposed) {
+      status = 'suspended'
+    }
+  }
+
+  function resumeAfterAbortedQuit(): void {
+    if (disposed) return
+    suspendedForQuit = false
+    if (status === 'suspended' || status === 'stopping') {
+      status = activeWorker ? 'ready' : 'idle'
+    }
+  }
+
+  function dispose(): Promise<void> {
+    if (disposedCleanly) {
+      return Promise.resolve()
+    }
+    if (inFlightDispose) {
+      return inFlightDispose
+    }
+    disposed = true
+    suspendedForQuit = false
+    const run = shutdownWorker('dispose')
+      .then(() => {
+        disposedCleanly = true
+        status = 'disposed'
+      })
+      .catch((error) => {
+        const safe = sanitize(error)
+        lastError = safe
+        status = 'disposed'
+        options.log?.('error', 'codexhost.dispose.failed', safe, sanitizeDetailObject({ stateDir: options.stateDir }))
+        throw error
+      })
+      .finally(() => {
+        if (inFlightDispose === run) {
+          inFlightDispose = null
+        }
+      })
+    inFlightDispose = run
+    return run
+  }
+
+  function getState(): CodexhostHostState {
+    return {
+      status,
+      pid: activeWorker?.pid ?? null,
+      activeSessions: [...activeSessions],
+      lastError,
+    }
+  }
+
+  function subscribe(listener: (event: CodexhostHostEvent) => void): () => void {
+    listeners.add(listener)
+    return () => {
+      listeners.delete(listener)
+    }
+  }
+
+  return {
+    bundlePath: resolveCodexhostWorkerBundlePath(options.appRoot),
+    getState,
+    subscribe,
+    ping,
+    check,
+    open,
+    resume,
+    send,
+    stop,
+    respondApproval,
+    close,
+    deleteSession,
+    quiesce,
+    suspendForQuit,
+    resumeAfterAbortedQuit,
+    dispose,
+  }
+}
+
+export type CodexhostHost = ReturnType<typeof createCodexhostHost>

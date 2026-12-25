@@ -4,9 +4,14 @@ const path = require('node:path')
 const asarModule = require('@electron/asar')
 const { EXPECTED_FUSES, assertElectronFuseHardening } = require('./electron-fuse-hardening.cjs')
 const { OUTPUT_DIRECTORY_NAME: IMAGE_UPSCALE_RUNTIME_DIRECTORY, RUNTIME_FILES: IMAGE_UPSCALE_RUNTIME_FILES } = require('./stage-image-upscale-runtime.cjs')
+const {
+  MANIFEST_FILENAME: CODEXHOST_MANIFEST_FILENAME,
+  OUTPUT_DIRECTORY_NAME: CODEXHOST_OUTPUT_DIRECTORY,
+  WORKER_OUTPUT_NAME: CODEXHOST_WORKER_NAME,
+} = require('./build-codexhost.cjs')
 const { assertPackagedThirdPartyNotices } = require('./third-party-notices.cjs')
 
-const { extractFile, statFile } = asarModule
+const { extractFile, listPackage, statFile } = asarModule
 
 // #1070 第 2、3 步把整份 system-service.js 拆成了门面、共用上下文、九个业务簇和三个共用的叶子模块。
 // 拆之前下面那两条「旧启动链不许回来」读的是整份 system-service.js，所以拆出来的每一份都要查（#1333）。
@@ -192,6 +197,30 @@ function inspectPackagedImageUpscale(asarPath, manifest = readImageUpscaleManife
  * around that nothing in this repository ever wants loaded -- including in a
  * helper process, where a stray window is the first thing a user sees.
  */
+function readCodexhostManifest(manifestPath = path.resolve(__dirname, '..', CODEXHOST_OUTPUT_DIRECTORY, CODEXHOST_MANIFEST_FILENAME)) {
+  return JSON.parse(fs.readFileSync(manifestPath, 'utf8'))
+}
+
+function inspectPackagedCodexhost(asarPath, manifest = readCodexhostManifest()) {
+  for (const rawEntry of listPackage(asarPath)) {
+    const normalized = rawEntry.replace(/^[\\/]+/, '').replaceAll('\\', '/')
+    if (normalized === 'vendor/codexhost' || normalized.startsWith('vendor/codexhost/')) {
+      throw new Error(`打包产物 app.asar 不应包含未编译源码 ${normalized}`)
+    }
+    if (/claude-agent-sdk-(?:win32|darwin|linux)/i.test(normalized)) {
+      throw new Error(`打包产物 app.asar 禁止携带平台原生 SDK 二进制: ${normalized}`)
+    }
+  }
+  const worker = packagedBytes(asarPath, `${CODEXHOST_OUTPUT_DIRECTORY}/${CODEXHOST_WORKER_NAME}`, 'CodexHost worker 运行文件')
+  if (typeof manifest.workerSha256 !== 'string' || createHash('sha256').update(worker).digest('hex') !== manifest.workerSha256) {
+    throw new Error(`打包产物里的 CodexHost worker 与 ${CODEXHOST_OUTPUT_DIRECTORY}/${CODEXHOST_MANIFEST_FILENAME} 记的 sha256 不一致`)
+  }
+  return {
+    workerBytes: worker.byteLength,
+    bundledPackages: Array.isArray(manifest.bundledPackages) ? manifest.bundledPackages.length : 0,
+  }
+}
+
 function assertNoDefaultAppFallback(resourcesDirectory) {
   const fallback = path.join(resourcesDirectory, 'default_app.asar')
   if (fs.existsSync(fallback)) {
@@ -260,6 +289,7 @@ async function main() {
   inspectPackagedLaunchBoundary(asar)
   const releaseNotes = inspectPackagedReleaseNotes(asar)
   const imageUpscale = inspectPackagedImageUpscale(asar)
+  const codexhost = inspectPackagedCodexhost(asar)
   // Windows、Linux 的 Electron 与 Chromium 许可文件由 electron-builder 留在安装目录根上，
   // 第三方许可清单在 resources 里（D97）。
   const notices = assertPackagedThirdPartyNotices({
@@ -271,7 +301,7 @@ async function main() {
 
   const fuseCount = await assertElectronFuseHardening(executable, '打包主程序')
 
-  console.log(`Electron 加固校验通过：${path.basename(executable)}，${fuseCount} 项 fuse、app.asar、无默认应用回落与普通用户 CLI 启动边界均符合要求；随包更新说明 ${releaseNotes.version}（${releaseNotes.count} 条）；第三方许可清单 ${notices.listedCount} 项；本机放大模型与 ${imageUpscale.runtimeFiles} 个运行库文件`)
+  console.log(`Electron 加固校验通过：${path.basename(executable)}，${fuseCount} 项 fuse、app.asar、无默认应用回落与普通用户 CLI 启动边界均符合要求；随包更新说明 ${releaseNotes.version}（${releaseNotes.count} 条）；第三方许可清单 ${notices.listedCount} 项；本机放大模型与 ${imageUpscale.runtimeFiles} 个运行库文件；CodexHost worker (${(codexhost.workerBytes / 1024).toFixed(1)} KiB)`)
 }
 
 if (require.main === module) {
@@ -281,4 +311,4 @@ if (require.main === module) {
   })
 }
 
-module.exports = { EXPECTED_FUSES, SYSTEM_SERVICE_FILES, assertNoDefaultAppFallback, assertWindowsUpdateHandoffScript, inspectPackagedImageUpscale, inspectPackagedLaunchBoundary, inspectPackagedReleaseNotes, main, readImageUpscaleManifest, resolvePackagedExecutable }
+module.exports = { EXPECTED_FUSES, SYSTEM_SERVICE_FILES, assertNoDefaultAppFallback, assertWindowsUpdateHandoffScript, inspectPackagedCodexhost, inspectPackagedImageUpscale, inspectPackagedLaunchBoundary, inspectPackagedReleaseNotes, main, readCodexhostManifest, readImageUpscaleManifest, resolvePackagedExecutable }

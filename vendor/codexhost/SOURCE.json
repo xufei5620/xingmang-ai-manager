@@ -34,6 +34,10 @@
       "sha256": "dc65afa6b4088bedde7fc1ab69f7f4e2136c277f3eaa353a8bf48fdb33fba278",
       "origin": "xingmang-added"
     },
+    "COPYING.GPL-3.0": {
+      "sha256": "e57f1c320b8cf8798a7d2ff83a6f9e06a33a03585f6e065fea97f1d86db84052",
+      "origin": "xingmang-added"
+    },
     "LICENSE": {
       "sha256": "e3a994d82e644b03a792a930f574002658412f62407f5fee083f2555c5f23118",
       "origin": "upstream-unmodified"
@@ -67,7 +71,7 @@
       "origin": "upstream-unmodified"
     },
     "packages/adapters/claude-code/src/claude-code-adapter.ts": {
-      "sha256": "8679c8e9798c428b8163fa04ef7fdab573984a6408bc551d69637a65fd96bf4f",
+      "sha256": "de8c17df42d97ac22ae0ce61bf47728c4e142184185d041fe6f71cdc0ce2051a",
       "origin": "upstream-modified"
     },
     "packages/adapters/claude-code/src/claude-history.ts": {
@@ -139,7 +143,7 @@
       "origin": "upstream-unmodified"
     },
     "packages/adapters/claude-code/src/sdk-transport.ts": {
-      "sha256": "5e54080c5134cacd8f9f2ce02b207904a38db92848249b5b9c37cf8c833499e3",
+      "sha256": "286041a99034c4293a45b056a14bb9e2a35e37b2f62a9e8e51f0e81d25b19644",
       "origin": "upstream-modified"
     },
     "packages/adapters/claude-code/src/shell-approval-preview.ts": {
@@ -195,15 +199,15 @@
       "origin": "upstream-modified"
     },
     "packages/adapters/deepseek-harness/src/deepseek-harness-adapter.ts": {
-      "sha256": "1252f634c8ae6031b2f0df1b4f3db94a9b24c791edb475de66168e4fafb61e2a",
+      "sha256": "5a5115e4bcbe3bbafb37b8182e2067ec5b3d22f6e0bc9294ab8c21c1fa832fbc",
       "origin": "upstream-modified"
     },
     "packages/adapters/deepseek-harness/src/executable.ts": {
-      "sha256": "6cebf6dd56fb53043ec6c37fb3af88c5931fa8e932ad2b7fd268dae2741e3bd0",
+      "sha256": "13ed3a8532cd6d941926a1e0ce2b272e4669a16dc05b7e791fc85c7d96accaaf",
       "origin": "upstream-modified"
     },
     "packages/adapters/deepseek-harness/src/generation-selector.ts": {
-      "sha256": "b99b6ceaf6503410357a53767d5628a9183ff41361199b6517211833ad6df37d",
+      "sha256": "5bc563831de27019f1af5d4beee08556966c69e332cdbfe522011c702c71cbb4",
       "origin": "upstream-modified"
     },
     "packages/adapters/deepseek-harness/src/harness-commands.ts": {
@@ -211,7 +215,7 @@
       "origin": "upstream-unmodified"
     },
     "packages/adapters/deepseek-harness/src/index.ts": {
-      "sha256": "ba4de157462af026a0e63182d813ab37360a68ab26af91b2b1a198a0ac0b8c6d",
+      "sha256": "d045686e95be0b5bbca9c8505906a85d071d4c1608ad25a8dcda322d05e583f5",
       "origin": "upstream-modified"
     },
     "packages/adapters/deepseek-harness/src/model-catalog.ts": {
@@ -263,7 +267,7 @@
       "origin": "upstream-unmodified"
     },
     "packages/adapters/deepseek-harness/src/modern/remote-connection.ts": {
-      "sha256": "b1e1db9ee670e4330c4f144945731bed4e0bd2452a8e92e30dd8c439a74fd6d8",
+      "sha256": "47b2519f66dd6f2df21676971fe8e70c59648ac5abd14e2543368508ff870232",
       "origin": "upstream-modified"
     },
     "packages/adapters/deepseek-harness/src/modern/session-directory.ts": {
@@ -311,8 +315,8 @@
       "origin": "upstream-unmodified"
     },
     "packages/adapters/deepseek-harness/src/xingmang-isolation.ts": {
-      "sha256": "33ff3aed8540eda9b15c05fc44f8ecda5de006391f3a6012538a79e83a9f3a21",
-      "origin": "xingmang-added"
+      "sha256": "15b2287bbf89ce4e54830fe111580d6abe5002a1f24b5f1dcc78adc94f253207",
+      "origin": "upstream-modified"
     },
     "packages/adapters/deepseek-harness/tsconfig.json": {
       "sha256": "97bdc25efef721c25a74b889f10874687819105a58a0d7743a089bf06d8df329",
@@ -403,8 +407,8 @@
       "origin": "upstream-modified"
     },
     "packages/harness-discovery/src/node-runtime.ts": {
-      "sha256": "23ca9dc1584e33354e5757aebfa3692e7bcec491beb8302fd18d94f3c6883cb6",
-      "origin": "upstream-unmodified"
+      "sha256": "ffc1d02d915a4323e399130f7b10f2a84580ba9dc8f2cc89d17670f028ed7a7a",
+      "origin": "upstream-modified"
     },
     "packages/harness-discovery/src/resolve.ts": {
       "sha256": "de4ebddd8a68b33ca5f6ce5fef891370da563e6c07c15e2c96d4106aa5989bd5",
@@ -483,15 +487,15 @@
       "origin": "upstream-unmodified"
     },
     "runtime/history-store.ts": {
-      "sha256": "a35b569e4252dea79e80c82d15c4ce3da50f4c68507f4ce79ccf8b794e05cc7c",
+      "sha256": "4cee3144e7cbe25ecbb5f834931748ccfdff296af8695f251a4314a030cac0cb",
       "origin": "xingmang-added"
     },
     "runtime/protocol.ts": {
-      "sha256": "6161e2c085b2add492c01fc1c25129c3d669bc7f4680ddcd4db49adcb2edbc02",
+      "sha256": "608857a20fdcf78dfeb191cc8e532469609b57ca1637e830c366b2c63899855f",
       "origin": "xingmang-added"
     },
     "runtime/worker.ts": {
-      "sha256": "8e594b7d1e24d91121fbe3bb02b414a5c3a1c3a6213273d37b6746fb8fd369e0",
+      "sha256": "3de563c3e18e666e1faa4cf092e7b5a5d1412d70f3720811f83e7a172f16180c",
       "origin": "xingmang-added"
     },
     "test/fake-claude-cli.mjs": {
@@ -507,15 +511,15 @@
       "origin": "xingmang-added"
     },
     "test/isolation-patch.test.ts": {
-      "sha256": "8871c73c5cd27fcdaa99a1422280a3c68820050abb07b361df0fe9f8a06a4e4a",
+      "sha256": "263591c1609ce5341a0343c49ee294b575da5060270b651936886ac1ac90c6e5",
       "origin": "xingmang-added"
     },
     "test/real-dsh-fake-model.real.test.ts": {
-      "sha256": "7fbd6a38330d6433f003f5367c4c9c4b3d803e9d201ddc41501760b5e0969805",
+      "sha256": "fc31d008a72fae3aacfd0c817b3b28bbe90f9edbed25116792583424976ee55a",
       "origin": "xingmang-added"
     },
     "test/worker-requirements.test.ts": {
-      "sha256": "e868449d15d7bbee875b33aa7782360e92dda992489d766f983b49b1a060daf7",
+      "sha256": "4aeaed3639acb94883ac9cf78cdb394272a91913688ced6182fba1d4cddb67cd",
       "origin": "xingmang-added"
     },
     "tsconfig.base.json": {

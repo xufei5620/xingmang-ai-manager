@@ -14,6 +14,7 @@ export {
   XINGMANG_DSH_PATCH_FILENAME,
   buildDeepSeekIsolationPatchYaml,
   cleanupStaleDeepSeekIsolationPatches,
+  cleanupStaleDeepSeekIsolationPatchesInDir,
   prepareDeepSeekIsolation,
 } from "./xingmang-isolation.js";
 export type {

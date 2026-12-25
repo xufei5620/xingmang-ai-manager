@@ -57,6 +57,8 @@ export class DeepSeekGenerationProbeError extends Error {
 
 export interface ProbeDeepSeekGenerationOptions {
   readonly command?: string;
+  readonly commandArguments?: readonly string[];
+  readonly nodeRuntimePath?: string;
   readonly environment?: NodeJS.ProcessEnv;
   readonly signal?: AbortSignal;
   readonly timeoutMs?: number;
@@ -552,15 +554,25 @@ export async function probeDeepSeekExecutableGeneration(
   if (!command) {
     throw probeError("notInstalled", "No local DeepSeek Harness executable was found");
   }
+  const resolvedArguments = [...command.arguments, ...(options.commandArguments ?? [])];
+  const resolvedCommand: DeepSeekCommandInvocation = {
+    ...command,
+    arguments: resolvedArguments,
+  };
   const invocation = deepSeekProcessInvocation(
-    command.command,
-    [...command.arguments, "--version"],
+    resolvedCommand.command,
+    [...resolvedArguments, "--version"],
     environment,
   );
   let child: ChildProcess;
   try {
     child = dependencies.spawn(invocation.command, invocation.arguments, {
-      env: deepSeekEnvironment(command.command, environment),
+      env: deepSeekEnvironment(
+        resolvedCommand.command,
+        environment,
+        process.platform,
+        options.nodeRuntimePath,
+      ),
       detached: process.platform !== "win32",
       stdio: "pipe",
       windowsHide: true,
@@ -574,7 +586,7 @@ export async function probeDeepSeekExecutableGeneration(
   const output = await captureVersionOutput(
     child,
     {
-      invocationKind: command.kind,
+      invocationKind: resolvedCommand.kind,
       ...(options.signal ? { signal: options.signal } : {}),
       timeoutMs,
       cleanupTimeoutMs,
@@ -596,8 +608,8 @@ export async function probeDeepSeekExecutableGeneration(
   }
   return {
     ...classifyDeepSeekVersionOutput(output.stdout, {
-      ...(command.desktopBundle ? { desktopBundle: true } : {}),
+      ...(resolvedCommand.desktopBundle ? { desktopBundle: true } : {}),
     }),
-    command,
+    command: resolvedCommand,
   };
 }

@@ -732,3 +732,93 @@ test("2651-9: deleteSession removes session dir first, reports error on failure,
     rmSync(stateDir, { recursive: true, force: true });
   }
 });
+
+test("M1-22 Step 2: ping returns pong, strictAbsoluteExecutables rejects bad commands, external dshHomeDir is preserved on delete", async () => {
+  const stateDir = mkdtempSync(join(tmpdir(), "xm-worker-step2-"));
+  const externalHome = join(stateDir, "caller-owned-dsh-home");
+  const sharedSessions = join(stateDir, "caller-shared-sessions");
+  const keepAuthFile = join(externalHome, "account.json");
+  const keepJsonlFile = join(sharedSessions, "session.jsonl");
+  mkdirSync(externalHome, { recursive: true });
+  mkdirSync(sharedSessions, { recursive: true });
+  writeFileSync(keepAuthFile, "{\"keep\":true}", "utf8");
+  writeFileSync(keepJsonlFile, "{\"msg\":\"hello\"}\n", "utf8");
+  writeFileSync(join(externalHome, "xingmang-isolation-ext-sess-1.patch.yml"), "- stale\n", "utf8");
+
+  const events: WorkerEvent[] = [];
+  const historyStore = new WorkerHistoryStore(stateDir);
+  const worker = new CodexHostWorker(stateDir, {
+    historyStore,
+    strictAbsoluteExecutables: true,
+    emit: (evt) => events.push(evt),
+  });
+  try {
+    await worker.start();
+    await worker.handleCommandObject({ id: "ping-1", type: "ping" });
+    const pong = events.find((evt) => evt.type === "pong" && evt.id === "ping-1");
+    assert.ok(pong && pong.type === "pong");
+    assert.equal(pong.pid, process.pid);
+    assert.equal(pong.activeSessions, 0);
+
+    // Reject missing or relative command when strictAbsoluteExecutables is on
+    await worker.handleCommandObject({
+      id: "chk-missing",
+      type: "check",
+      engine: "claude",
+    });
+    const missingErr = events.find((evt) => evt.type === "error" && evt.requestId === "chk-missing");
+    assert.ok(missingErr && missingErr.type === "error");
+    assert.equal(missingErr.code, "invalidRequest");
+
+    await worker.handleCommandObject({
+      id: "chk-rel",
+      type: "check",
+      engine: "deepseek",
+      command: "dsh",
+    });
+    const relErr = events.find((evt) => evt.type === "error" && evt.requestId === "chk-rel");
+    assert.ok(relErr && relErr.type === "error");
+    assert.equal(relErr.code, "invalidRequest");
+
+    if (process.platform === "win32") {
+      await worker.handleCommandObject({
+        id: "chk-cmd",
+        type: "check",
+        engine: "deepseek",
+        command: "C:\\tools\\dsh.cmd",
+      });
+      const cmdErr = events.find((evt) => evt.type === "error" && evt.requestId === "chk-cmd");
+      assert.ok(cmdErr && cmdErr.type === "error");
+      assert.equal(cmdErr.code, "invalidRequest");
+    }
+
+    // Deleting a session with caller-owned external dshHomeDir must remove patch + metadata without deleting external dirs
+    await historyStore.save({
+      version: 1,
+      sessionId: "ext-sess-1",
+      engine: "deepseek",
+      cwd: stateDir,
+      profile: "default",
+      sessionScope: "home",
+      dshHomeDir: externalHome,
+      sessionsDir: sharedSessions,
+      ownsDshHome: false,
+      allowedTools: [],
+      turns: [],
+    });
+    await worker.handleCommandObject({
+      id: "del-ext",
+      type: "deleteSession",
+      sessionId: "ext-sess-1",
+    });
+    const delDone = events.find((evt) => evt.type === "done" && evt.requestId === "del-ext");
+    assert.ok(delDone);
+    assert.equal(await historyStore.load("ext-sess-1"), undefined);
+    assert.equal(existsSync(join(externalHome, "xingmang-isolation-ext-sess-1.patch.yml")), false);
+    assert.equal(existsSync(keepAuthFile), true);
+    assert.equal(existsSync(keepJsonlFile), true);
+  } finally {
+    await worker.shutdown().catch(() => undefined);
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});

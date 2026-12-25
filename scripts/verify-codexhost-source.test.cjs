@@ -33,6 +33,7 @@ function scaffoldCleanCodexhostRoot() {
   const base = path.join(root, 'vendor', 'codexhost')
   fs.mkdirSync(path.join(base, 'runtime'), { recursive: true })
   fs.writeFileSync(path.join(base, 'LICENSE'), 'GNU LESSER GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007\n')
+  fs.writeFileSync(path.join(base, 'COPYING.GPL-3.0'), 'GNU GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007\n')
   fs.writeFileSync(path.join(base, '.npmrc'), 'omit=optional\n')
   fs.writeFileSync(path.join(base, '.gitignore'), 'node_modules/\n**/dist/\n')
   fs.writeFileSync(path.join(base, 'package.json'), JSON.stringify({ name: '@xingmang/codexhost-vendor' }))
@@ -103,4 +104,22 @@ test('detects hash tampering, unlisted files, missing omit=optional, non-optiona
   badMeta.upstream.repository = UPSTREAM_REPO + '-fork'
   fs.writeFileSync(path.join(dirMeta, 'vendor', 'codexhost', MANIFEST_NAME), JSON.stringify(badMeta, null, 2))
   assert.throws(() => verifyCodexhostSource(dirMeta), /upstream\.repository/)
+
+  const dirMissingGpl = scaffoldCleanCodexhostRoot()
+  fs.rmSync(path.join(dirMissingGpl, 'vendor', 'codexhost', 'COPYING.GPL-3.0'))
+  const updatedManifest4 = buildCodexhostSourceManifest(path.join(dirMissingGpl, 'vendor', 'codexhost'))
+  fs.writeFileSync(path.join(dirMissingGpl, 'vendor', 'codexhost', MANIFEST_NAME), JSON.stringify(updatedManifest4, null, 2))
+  assert.throws(() => verifyCodexhostSource(dirMissingGpl), /缺少 COPYING\.GPL-3\.0/)
+
+  const dirPreserveOrigin = scaffoldCleanCodexhostRoot()
+  const basePreserve = path.join(dirPreserveOrigin, 'vendor', 'codexhost')
+  const unchangedPkg = path.join(basePreserve, PORTED_PACKAGES[0], 'src', 'index.ts')
+  const manifestBefore = JSON.parse(fs.readFileSync(path.join(basePreserve, MANIFEST_NAME), 'utf8'))
+  manifestBefore.files[`${PORTED_PACKAGES[0]}/src/index.ts`].origin = 'upstream-unmodified'
+  fs.writeFileSync(path.join(basePreserve, MANIFEST_NAME), JSON.stringify(manifestBefore, null, 2))
+  const rebuiltPreserve = buildCodexhostSourceManifest(basePreserve)
+  assert.equal(rebuiltPreserve.files[`${PORTED_PACKAGES[0]}/src/index.ts`].origin, 'upstream-unmodified')
+  fs.writeFileSync(unchangedPkg, 'export const modified = true\n')
+  const rebuiltModified = buildCodexhostSourceManifest(basePreserve, { existingManifest: rebuiltPreserve })
+  assert.equal(rebuiltModified.files[`${PORTED_PACKAGES[0]}/src/index.ts`].origin, 'upstream-modified')
 })

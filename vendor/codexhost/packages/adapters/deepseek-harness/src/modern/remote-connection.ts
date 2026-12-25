@@ -64,6 +64,8 @@ export interface ModernRemoteConnectionOptions {
   readonly command: string;
   /** Raw arguments placed before the managed Web invocation. */
   readonly commandArguments?: readonly string[];
+  /** Verified Node.js executable placed on child PATH when needed (avoids Electron execPath). */
+  readonly nodeRuntimePath?: string;
   readonly environment?: NodeJS.ProcessEnv;
   /** Xingmang DSH isolation settings (clean DSH_HOME, Cordis patch, telemetry off, MCP allowlist). */
   readonly isolation?: DeepSeekIsolationOptions;
@@ -864,11 +866,16 @@ export class ModernRemoteConnection {
     try {
       child = this.#dependencies.spawn(invocation.command, invocation.arguments, {
         cwd: this.#isolation.dshHome,
-        env: deepSeekEnvironment(this.#options.command, {
-          ...this.#environment,
-          ...this.#isolation.env,
-          DSH_TELEMETRY_DISABLED: "1",
-        }),
+        env: deepSeekEnvironment(
+          this.#options.command,
+          {
+            ...this.#environment,
+            ...this.#isolation.env,
+            DSH_TELEMETRY_DISABLED: "1",
+          },
+          this.#dependencies.platform,
+          this.#options.nodeRuntimePath,
+        ),
         stdio: "pipe",
         windowsHide: true,
         windowsVerbatimArguments: invocation.windowsVerbatimArguments,

@@ -133,6 +133,7 @@ interface AutonomousSegment {
 
 export interface ClaudeSdkTransportOptions {
   command?: string;
+  nodeRuntimePath?: string;
   environment?: NodeJS.ProcessEnv;
   cwd: string;
   sessionId: string;
@@ -158,11 +159,18 @@ export interface ClaudeSdkTransportOptions {
 
 export interface ClaudeSdkModelInspectorOptions {
   command?: string;
+  nodeRuntimePath?: string;
   environment?: NodeJS.ProcessEnv;
   cwd: string;
   closeTimeoutMs: number;
   inspectTimeoutMs?: number;
   queryFactory?: typeof query;
+}
+
+function resolveSpawnNodeExecutable(command: string, nodeRuntimePath?: string): string {
+  if (!nodeRuntimePath) return command;
+  const baseName = command.split(/[\\/]/u).pop() ?? command;
+  return /^node(?:\.exe)?$/iu.test(baseName) ? nodeRuntimePath : command;
 }
 
 const DEFAULT_MODEL_INSPECT_TIMEOUT_MS = 60_000;
@@ -386,6 +394,7 @@ export class ClaudeSdkTransport implements ClaudeTurnTransport {
   readonly #abortTimeoutMs: number;
   readonly #closeTimeoutMs: number;
   readonly #command: string | undefined;
+  readonly #nodeRuntimePath: string | undefined;
   readonly #cwd: string;
   readonly #environment: NodeJS.ProcessEnv;
   readonly #input = new PushableInput<SDKUserMessage>();
@@ -456,6 +465,7 @@ export class ClaudeSdkTransport implements ClaudeTurnTransport {
       options.awaitingTaskNotificationTimeoutMs ?? DEFAULT_AWAITING_TASK_NOTIFICATION_TIMEOUT_MS;
     this.#closeTimeoutMs = options.closeTimeoutMs;
     this.#command = options.command;
+    this.#nodeRuntimePath = options.nodeRuntimePath;
     this.#environment = options.environment ?? process.env;
     this.#model = options.model;
     this.#currentModel = options.model;
@@ -551,7 +561,7 @@ export class ClaudeSdkTransport implements ClaudeTurnTransport {
           CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
           CLAUDE_CODE_ENTRYPOINT: entrypoint,
           CLAUDE_AGENT_SDK_CLIENT_APP: CLIENT_APP,
-        }),
+        }, this.#nodeRuntimePath),
         spawnClaudeCodeProcess: (options) => this.#spawn(options),
       },
     });
@@ -1500,7 +1510,8 @@ export class ClaudeSdkTransport implements ClaudeTurnTransport {
 
   #spawn(options: SpawnOptions): ChildProcessWithoutNullStreams {
     if (this.#closing) throw new Error("Claude SDK transport is closing");
-    const child = spawn(options.command, options.args, {
+    const spawnCommand = resolveSpawnNodeExecutable(options.command, this.#nodeRuntimePath);
+    const child = spawn(spawnCommand, options.args, {
       cwd: options.cwd,
       env: options.env,
       signal: options.signal,
@@ -1529,6 +1540,7 @@ export class ClaudeSdkModelInspector implements ClaudeModelInspector {
   readonly #closeTimeoutMs: number;
   readonly #inspectTimeoutMs: number;
   readonly #command: string | undefined;
+  readonly #nodeRuntimePath: string | undefined;
   readonly #cwd: string;
   readonly #environment: NodeJS.ProcessEnv;
   readonly #input = new PushableInput<SDKUserMessage>();
@@ -1544,6 +1556,7 @@ export class ClaudeSdkModelInspector implements ClaudeModelInspector {
     this.#closeTimeoutMs = options.closeTimeoutMs;
     this.#inspectTimeoutMs = options.inspectTimeoutMs ?? DEFAULT_MODEL_INSPECT_TIMEOUT_MS;
     this.#command = options.command;
+    this.#nodeRuntimePath = options.nodeRuntimePath;
     this.#cwd = options.cwd;
     this.#environment = options.environment ?? process.env;
     this.#queryFactory = options.queryFactory;
@@ -1577,7 +1590,7 @@ export class ClaudeSdkModelInspector implements ClaudeModelInspector {
           DISABLE_AUTOUPDATER: "1",
           CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
           CLAUDE_AGENT_SDK_CLIENT_APP: CLIENT_APP,
-        }),
+        }, this.#nodeRuntimePath),
         spawnClaudeCodeProcess: (options) => this.#spawn(options),
       },
     });
@@ -1652,7 +1665,8 @@ export class ClaudeSdkModelInspector implements ClaudeModelInspector {
   }
 
   #spawn(options: SpawnOptions): ChildProcessWithoutNullStreams {
-    const child = spawn(options.command, options.args, {
+    const spawnCommand = resolveSpawnNodeExecutable(options.command, this.#nodeRuntimePath);
+    const child = spawn(spawnCommand, options.args, {
       cwd: options.cwd,
       env: options.env,
       signal: options.signal,

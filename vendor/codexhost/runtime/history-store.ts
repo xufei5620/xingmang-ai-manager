@@ -1,14 +1,21 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 
 import {
   SAFE_SESSION_ID_REGEX,
   type WorkerEngine,
   type WorkerMcpServerConfig,
   type WorkerProfile,
+  type WorkerSessionScope,
 } from "./protocol.js";
+
+function pathEqual(left: string, right: string): boolean {
+  const a = resolve(left);
+  const b = resolve(right);
+  return process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
 
 export interface StoredActionRecord {
   readonly itemId: string;
@@ -33,6 +40,7 @@ export interface StoredSessionRecord {
   readonly engine: WorkerEngine;
   readonly cwd: string;
   readonly profile: WorkerProfile;
+  readonly sessionScope?: WorkerSessionScope;
   readonly model?: string;
   readonly contextWindow?: number;
   readonly maxTokens?: number;
@@ -43,6 +51,11 @@ export interface StoredSessionRecord {
   readonly allowedTools: readonly string[];
   readonly systemPrompt?: string;
   readonly command?: string;
+  readonly commandArgs?: readonly string[];
+  readonly nodeRuntimePath?: string;
+  readonly dshHomeDir?: string;
+  readonly sessionsDir?: string;
+  readonly ownsDshHome?: boolean;
   readonly endpoint?: string;
   readonly vendorSessionId?: string;
   readonly turns: readonly StoredTurnRecord[];
@@ -91,11 +104,30 @@ export class WorkerHistoryStore {
   }
 
   async delete(sessionId: string): Promise<void> {
-    const sessionPath = this.#filePath(sessionId);
-    const dshHome = this.dshHomeDir(sessionId);
-    // Delete session directory before metadata file and surface errors (e.g. EBUSY/EPERM on Windows)
-    // so a locked directory keeps the session record intact for retry instead of reporting success.
-    await this.#rm(dshHome, { recursive: true, force: true });
+    const safeId = assertSafeSessionId(sessionId);
+    const sessionPath = this.#filePath(safeId);
+    const managedDshHome = this.dshHomeDir(safeId);
+    let existing: StoredSessionRecord | undefined;
+    try {
+      existing = await this.load(safeId);
+    } catch {
+      // Fall back to conservative check below if session metadata is unreadable.
+    }
+    const ownsDshHome =
+      existing === undefined
+        ? true
+        : (existing.ownsDshHome ??
+          (!existing.dshHomeDir || pathEqual(existing.dshHomeDir, managedDshHome)));
+    if (ownsDshHome) {
+      // Delete session directory before metadata file and surface errors (e.g. EBUSY/EPERM on Windows)
+      // so a locked directory keeps the session record intact for retry instead of reporting success.
+      await this.#rm(managedDshHome, { recursive: true, force: true });
+    } else if (existing?.dshHomeDir) {
+      // Caller-owned persistent home/shared JSONL dirs must never be recursively wiped on single-session deletion.
+      await this.#rm(join(existing.dshHomeDir, `xingmang-isolation-${safeId}.patch.yml`), {
+        force: true,
+      }).catch(() => undefined);
+    }
     await this.#rm(sessionPath, { force: true });
   }
 

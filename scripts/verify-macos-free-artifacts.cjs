@@ -25,6 +25,7 @@ const {
 } = require('./third-party-notices.cjs')
 const {
   assertNoDefaultAppFallback,
+  inspectPackagedCodexhost,
   inspectPackagedImageUpscale,
   inspectPackagedLaunchBoundary,
   inspectPackagedReleaseNotes,
@@ -894,6 +895,7 @@ async function inspectPackagedApplication(
     inspectPackagedLaunchBoundary(asarPath)
     const releaseNotes = inspectPackagedReleaseNotes(asarPath)
     const imageUpscale = inspectPackagedImageUpscale(asarPath)
+    const codexhost = inspectPackagedCodexhost(asarPath)
     const notices = verifyPackagedThirdPartyNotices(appPath, asarPath)
     assertBundleIdentity()
     return {
@@ -905,6 +907,7 @@ async function inspectPackagedApplication(
       thirdPartyNoticeCount: notices.listedCount,
       releaseNotesCount: releaseNotes.count,
       imageUpscaleRuntimeFiles: imageUpscale.runtimeFiles,
+      codexhostWorkerBytes: codexhost.workerBytes,
       entitlementKeys: mainEntitlements,
       helperEntitlements,
       ...requirement,

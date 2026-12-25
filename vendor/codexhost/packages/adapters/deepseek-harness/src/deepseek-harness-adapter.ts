@@ -31,6 +31,8 @@ const EXTERNAL_MODERN_WEB_MESSAGE =
 
 export interface DeepSeekHarnessAdapterOptions {
   readonly command?: string;
+  readonly commandArguments?: readonly string[];
+  readonly nodeRuntimePath?: string;
   readonly endpoint?: string;
   readonly environment?: NodeJS.ProcessEnv;
   readonly isolation?: DeepSeekIsolationOptions;
@@ -239,6 +241,8 @@ export class DeepSeekHarnessAdapter implements HarnessAdapter {
     try {
       executable = await this.#probeExecutable({
         ...(this.#options.command ? { command: this.#options.command } : {}),
+        ...(this.#options.commandArguments ? { commandArguments: this.#options.commandArguments } : {}),
+        ...(this.#options.nodeRuntimePath ? { nodeRuntimePath: this.#options.nodeRuntimePath } : {}),
         ...(this.#options.environment ? { environment: this.#options.environment } : {}),
         signal,
       });
@@ -370,7 +374,10 @@ export class DeepSeekHarnessAdapter implements HarnessAdapter {
       ...modernOptions(this.#options),
       version: executable.version,
       command: executable.command.command,
-      commandArguments: executable.command.arguments,
+      commandArguments:
+        executable.command.arguments.length > 0
+          ? executable.command.arguments
+          : (this.#options.commandArguments ?? []),
       onFault: (error, retire) => this.#handleDelegateFault(owner, error, retire),
     });
     const owner: DelegateOwner = {
@@ -555,6 +562,7 @@ function modernOptions(
   options: DeepSeekHarnessAdapterOptions,
 ): Omit<ModernDeepSeekHarnessAdapterOptions, "command" | "commandArguments" | "version"> {
   return {
+    ...(options.nodeRuntimePath ? { nodeRuntimePath: options.nodeRuntimePath } : {}),
     ...(options.environment ? { environment: options.environment } : {}),
     ...(options.isolation ? { isolation: options.isolation } : {}),
     ...(options.startupTimeoutMs === undefined
