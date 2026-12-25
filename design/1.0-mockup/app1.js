@@ -5,7 +5,7 @@ const NM={cc:'Claude Code',cx:'Codex',gk:'Grok',ag:'Antigravity',ds:'DeepSeek'}
 const lo=(k,s=20)=>`<img src="br/${LG[k]}.svg" width="${s}" height="${s}" alt="">`
 const lg=(k,z=36,f=.55)=>`<span class="lg" style="width:${z}px;height:${z}px">${lo(k,z*f)}</span>`
 const stack=(a,z=26)=>`<span class="r">${a.map((k,i)=>`<span class="lg" style="width:${z}px;height:${z}px;${i?'margin-left:-6px':''}">${lo(k,z*.58)}</span>`).join('')}</span>`
-const SI={ok:'circle-check',run:'loader-circle',you:'hand',err:'triangle-alert',wait:'clock-3'}
+const SI={ok:'circle-check',run:'loader-circle',you:'hand',err:'triangle-alert',wait:'clock-3',pass:'check',off:'circle-minus'}
 const st=(k,t)=>`<span class="st ${k}">${k=='run'?`<span class="spin">${I(SI[k],16)}</span>`:I(SI[k],16)}${t}</span>`
 const go=p=>`data-go="${p}"`, act=p=>`data-act="${p}"`
 const sid=(a,id)=>id||a.join('|').replace(/<[^>]*>/g,'')
@@ -14,9 +14,11 @@ const seg2=(a,on)=>`<span class="seg">${a.map(([t,p,i])=>`<button class="${p==on
 const sw=on=>`<button class="sw ${on?'on':''}" data-sw aria-label="开关"></button>`
 const S={theme:'light',ann:false,pop:'',upd:true,read:false,asked:false,txt:'',set:'',toast:null,q:'',page:'home',sg:{},pk:{},tg:{},ov:{},ag:{},said:{},fi:{},seen:{},tb:{},pf:{},wd:{},rs:{},rf:{},big:{},hs:{},hz:[],mg:[],pa:{},ct:{},hid:{},nr:{},px:{},tyo:{},hot:'',fl:{},fx:{},sep:{},nsep:0,cc:0,cs:{},gx:{},rc:['tao','sale','shop'],all:0,fq:'',dd:null}
 // 左侧栏
-const unr=()=>S.read||S.fresh?0:(S.asked?0:1)+(sta('price').k=='err'?1:0)+(fpaub()?1:0)
+const unr=()=>S.read||S.fresh?0:(S.asked?0:1)+(sta('price').k=='err'?1:0)+(fpfix()?1:0)
 const bub=()=>!unr()?'':'<i style="position:absolute;right:1px;top:1px;min-width:16px;height:16px;border-radius:9px;background:#cf3f33;color:#fff;font-style:normal;font-size:12px;font-weight:600;display:grid;place-items:center">'+unr()+'</i>'
-const acct=rl=>`<div class="r wal ${balv()<1&&!S.fresh?'low':''}" ${rl?`role="button" tabindex="0" data-tip="余额 ¥${balv()}，去充值" ${go('set-pay')}`:''}><span style="color:var(--blue)">${I('wallet',19)}</span><b class="g ${balv()<1&&!S.fresh?'err':''}" style="font-size:16px">¥${balv()}${balv()<1&&!S.fresh?'<small>余额不足</small>':''}</b><button class="b ${balv()<1?'p':''}" style="height:32px;padding:0 11px;font-size:14px" ${go('set-pay')}>${I('plus',15)}充值</button></div>
+// 读不到余额时显示“—”，不当成 0，也不拦发送
+const nobal=()=>S.gs=='nob',baltx=()=>nobal()?'—':'¥'+balv(),ballo=()=>!nobal()&&balv()<1
+const acct=rl=>`<div class="r wal ${ballo()&&!S.fresh?'low':''}" ${rl?`role="button" tabindex="0" data-tip="${nobal()?'余额读取失败':'余额 ¥'+balv()+'，去充值'}" ${go('set-pay')}`:''}><span style="color:var(--blue)">${I('wallet',19)}</span><b class="g ${ballo()&&!S.fresh?'err':''}" style="font-size:16px">${baltx()}${ballo()&&!S.fresh?'<small>余额不足</small>':''}</b>${nobal()?`<button class="ib" style="margin-right:-4px" title="余额读取失败，重新读取" aria-label="余额读取失败，重新读取" ${act('balr')}>${I('refresh-cw',16)}</button>`:''}<button class="b ${ballo()?'p':''}" style="height:32px;padding:0 11px;font-size:14px" ${go('set-pay')}>${I('plus',15)}充值</button></div>
 <div class="r acr"><button class="n g acn" style="${S.pop=='menu'?'background:var(--card)':''}" data-tip="${esc(S.mi.n)} 的账号" ${act('menu')}>${uav(36)}<b class="g nw" style="font-size:15px">${esc(S.mi.n)}</b></button><button class="ib" ${rl?'data-tip="消息"':'title="消息"'} style="width:36px;height:38px;${S.pop=='bell'?'background:var(--card)':''}" ${act('bell')}>${I('bell',19)}${bub()}</button></div>`
 const nav=(p,i,t,on,x='')=>`<button class="n ${on==p?'on':''}" data-tip="${t}" ${go(p)}>${I(i)}<span class="nw">${t}</span><span class="g"></span>${x}</button>`
 const brand=()=>`<div class="r br"><button class="brb" title="首页" data-tip="首页" ${act('brand')}><img src="br/symbol-${S.theme=='dark'?'dark':'standard'}.svg" height="42" alt=""><img src="br/wordmark-${S.theme=='dark'?'white':'navy'}.svg" height="32" alt="星芒 AI" style="margin-left:-1px"></button><span class="g"></span><button class="ib" title="搜索 Ctrl K" ${act('search')}>${I('search',18)}</button></div>`
