@@ -37,8 +37,9 @@ export function chatVideoSecondsChoices(model: string): number[] {
 }
 
 /** 交给主进程的那一单。带了图就从这张图开始出（只收一张，planTurn 已经拦过多的）。 */
-export function buildChatVideoRequest(settings: ChatSettings, prompt: string, imageAssetId: string | undefined, requestId: string): AiVideoGenerateInput {
-  return buildVideoClipRequest({ requestId, group: settings.group, model: settings.model, prompt, seconds: chatVideoSecondsFor(settings), aspect: chatVideoAspect(settings), ...(imageAssetId ? { imageAssetId } : {}) })
+export function buildChatVideoRequest(settings: ChatSettings, prompt: string, imageAssetId: string | undefined, requestId: string, retry?: ChatVideoRetry): AiVideoGenerateInput {
+  const previousRequestId = retry && retry.kind !== 'fresh' ? retry.requestId : undefined
+  return buildVideoClipRequest({ requestId, previousRequestId, group: settings.group, model: settings.model, prompt, seconds: chatVideoSecondsFor(settings), aspect: chatVideoAspect(settings), ...(imageAssetId ? { imageAssetId } : {}) })
 }
 
 /** 片段回来了。 */
@@ -78,7 +79,7 @@ export function pendingChatVideos(state: ChatWorkspace): PendingChatVideo[] {
 
 /**
  * 「重新生成」一条视频回复时拿上一单怎么办：
- * reuse：上一次提交结果不明，沿用原来的请求号重新交（MiniMax 拿它去重，服务端其实收下过就不会再出一份）；
+ * reuse：上一次提交结果不明，沿用原来的请求号。主进程已接管时只找回原单。
  * resume：上一单没等到结果就失败了，先拿请求号接回，接得回来不用再付一次钱，主进程确实没有这一单才重新交；
  * fresh：新的一单。
  */

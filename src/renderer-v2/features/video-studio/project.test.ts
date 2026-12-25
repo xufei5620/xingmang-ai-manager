@@ -114,6 +114,14 @@ describe('video studio project', () => {
     expect(buildVideoStudioClipRequest(settings, { id: 'a', prompt: '橘猫\u000c回家', caption: '', status: 'idle' }, 'r1').prompt).toBe('橘猫回家')
   })
 
+  it('marks only a shot that reuses its original request id for recovery', () => {
+    const shot = { id: 'a', prompt: '橘猫', caption: '', status: 'failed' as const, requestId: 'old' }
+    const settings = { ...defaultVideoStudioSettings(), videoModel: 'minimax-h3-fast', videoGroup: '图片模型' }
+    expect(buildVideoStudioClipRequest(settings, { ...shot, unconfirmed: true }, 'old')).toMatchObject({ requestId: 'old', recoveryRetry: true })
+    expect(buildVideoStudioClipRequest(settings, shot, 'old')).toMatchObject({ requestId: 'old', recoveryRetry: true })
+    expect(buildVideoStudioClipRequest(settings, shot, 'fresh')).not.toHaveProperty('recoveryRetry')
+  })
+
   it('asks Grok for its own frame sizes and MiniMax for its aspect ratio', () => {
     const shot = { id: 'a', prompt: '  橘猫  ', caption: '', status: 'idle' as const }
     const grok = { ...defaultVideoStudioSettings(), videoModel: 'grok-imagine-video-1.5', videoGroup: '图片模型', secondsPerShot: 6 }

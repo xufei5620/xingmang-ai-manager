@@ -20,6 +20,24 @@ function snapshot(patch: Partial<UpdateSnapshot> = {}): UpdateSnapshot {
 }
 
 describe('requiredUpdateGate', () => {
+  it.each(['available', 'cancelled', 'downloading', 'downloaded'] as const)('lets the user in while the %s offer is below the minimum', (phase) => {
+    const stale = snapshot({ phase, currentVersion: '1.0.0', availableVersion: '1.0.2', requiredVersion: '1.0.3' })
+    expect(requiredUpdateGate(stale)).toBeNull()
+    expect(requiredUpdateFollowUp(stale)).toBeNull()
+    const ready = { ...stale, availableVersion: '1.0.3', phase: 'available' as const }
+    expect(requiredUpdateGate(ready)).toMatchObject({ action: 'download', availableVersion: '1.0.3' })
+    expect(requiredUpdateFollowUp(ready)).toBe('download')
+    expect(requiredUpdateFollowUp({ ...ready, phase: 'downloaded' })).toBe('install')
+  })
+
+  it('only shows progress while checking for a replacement and never follows a stale installation', () => {
+    const update = snapshot({ phase: 'downloaded', requiredVersion: '0.2.14', checkingMinimumVersion: true })
+    expect(requiredUpdateGate(update)).toMatchObject({ action: null, label: '正在检查新版本…', availableVersion: null })
+    expect(requiredUpdateFollowUp(update)).toBeNull()
+    expect(requiredUpdateGate({ ...update, checkingMinimumVersion: false, failedStep: 'install',
+      error: { code: 'UPDATE_SIGNATURE_REJECTED', message: '请打开下载页' } })).toBeNull()
+  })
+
   it('stays out of the way unless the feed requires a newer version', () => {
     expect(requiredUpdateGate(null)).toBeNull()
     expect(requiredUpdateGate(snapshot({ requiredVersion: null }))).toBeNull()

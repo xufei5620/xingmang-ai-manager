@@ -14,6 +14,7 @@ import { chatModelDisplayName } from '../chat/model-names'
 import { customImageSizeRule, isChatImageGroup, pickChatGroup, type ChatCatalogEntry } from '../chat/state'
 import { videoStudioImageModelChoice, videoStudioImageOptions, videoStudioImageSettingsToShare, videoStudioPlainText, type VideoStudioImageDraft, type VideoStudioSettings } from './project'
 import { videoStudioPerCallUsd, videoStudioQuoteText } from './prices'
+import type { EstimateBilling } from '../app/use-billing-estimate'
 import { videoStudioErrorMessage, type VideoStudioController } from './useVideoStudio'
 
 export interface ShotImageDialogProps {
@@ -27,8 +28,7 @@ export interface ShotImageDialogProps {
   accountScope: string
   studio: Pick<VideoStudioController, 'catalogs' | 'groups' | 'site' | 'catalogLoading' | 'catalogError' | 'preparations' | 'refreshModels' | 'pickReferenceImages'>
   prices: AccountPriceList | null
-  /** 当前余额，已经写成「$12.40」的样子；读不到就不写那半句。 */
-  balance: string | null
+  estimateBilling: EstimateBilling
   onClose(): void
   onConfirm(draft: VideoStudioImageDraft): void
 }
@@ -48,7 +48,7 @@ function imageCapabilityOf(model: string): ImageModelCapability | null {
  * 用的是同一排（ImageOptionMenus），记的也是同一份（image-settings.ts）；交出去走的是同一条 chat:generate-image，
  * 画好的图进作品库。以前这里是一个只问「画不画」的确认框，型号在「想法」卡的「画镜头图」里选。
  */
-export function ShotImageDialog({ index, prompt, redrawing, settings, accountScope, studio, prices, balance, onClose, onConfirm }: ShotImageDialogProps) {
+export function ShotImageDialog({ index, prompt, redrawing, settings, accountScope, studio, prices, estimateBilling, onClose, onConfirm }: ShotImageDialogProps) {
   const catalog = studio.catalogs.image
   const shared = readSharedImageSettings(accountScope)
   const [text, setText] = useState(prompt)
@@ -113,13 +113,14 @@ export function ShotImageDialog({ index, prompt, redrawing, settings, accountSco
     writeSharedImageSettings(accountScope, videoStudioImageSettingsToShare(draft, shared, touched.size !== undefined))
     onConfirm(draft)
   }
-  const quote = videoStudioQuoteText(videoStudioPerCallUsd(prices, model, group), 1, false)
+  const costUsd = videoStudioPerCallUsd(prices, model, group)
+  const quote = videoStudioQuoteText(costUsd, 1, false)
   const showSizeRule = Boolean(sizeRule) && (sizeRuleShown || !customSize)
 
   return <Dialog open width={640} title={`为第 ${index + 1} 个镜头生成图片`} onClose={onClose} testId="video-draw-dialog"
     subtitle={`与对话中的「图片生成」共用同一设置，生成的图片将保存至作品库。${redrawing ? '生成后将替换此镜头当前的图片，原图仍保留在作品库中。' : ''}`}
     footer={<>
-      <span className="v2-dialog-footer-start video-studio-draw-cost" data-testid="video-draw-cost">按实际用量计费{quote ? `，${quote}` : ''}。{balance ? `当前余额 ${balance}。` : ''}</span>
+      <span className="v2-dialog-footer-start video-studio-draw-cost" data-testid="video-draw-cost">按实际用量计费{quote ? `，${quote}` : ''}。{estimateBilling(costUsd, group)}</span>
       <Button onClick={onClose} testId="video-draw-cancel">取消</Button>
       <Button variant="primary" icon={ImageIcon} disabled={!ready} onClick={confirm} testId="video-draw-ok">生成图片</Button>
     </>}>

@@ -1,4 +1,5 @@
 import type { UpdateDiskShortfall, UpdateSnapshot } from '../../../../electron/ipc-contract'
+import { isUpdateBelowRequiredVersion } from '../../../../electron/versions'
 import { updateDownloadDetail, updateFailureLabel } from '../../registry/business'
 import { updateNeedsManualReinstall } from './update-retry'
 
@@ -7,6 +8,7 @@ export type RequiredUpdateAction = 'check' | 'download' | 'install'
 
 export interface RequiredUpdateGateState {
   minimumVersion: string
+  belowMinimum: boolean
   currentVersion: string
   availableVersion: string | null
   /** 主按钮；null＝正在忙（检查、下载、重启安装），按钮只显示进度、点不了。 */
@@ -31,7 +33,7 @@ export interface RequiredUpdateGateState {
   manualReinstall: boolean
 }
 
-type GateSnapshot = Pick<UpdateSnapshot, 'phase' | 'currentVersion' | 'availableVersion' | 'error' | 'failedStep' | 'development' | 'rollback' | 'progress' | 'requiredVersion' | 'diskShortfall' | 'installMethod'>
+type GateSnapshot = Pick<UpdateSnapshot, 'phase' | 'currentVersion' | 'availableVersion' | 'error' | 'failedStep' | 'development' | 'rollback' | 'progress' | 'requiredVersion' | 'diskShortfall' | 'installMethod' | 'checkingMinimumVersion'>
 
 /**
  * 状态文件说本机低于最低版本时，那层关不掉的提示该长什么样；不该拦时返回 null。
@@ -45,16 +47,24 @@ export function requiredUpdateGate(update: GateSnapshot | null | undefined, inst
   const minimumVersion = update?.requiredVersion
   if (!update || !minimumVersion || update.development) return null
   if (update.phase === 'disabled' || update.phase === 'not-available' || update.rollback) return null
+  const belowMinimum = isUpdateBelowRequiredVersion(update)
   const base = {
     minimumVersion,
+    belowMinimum,
     currentVersion: update.currentVersion,
-    availableVersion: update.availableVersion ?? null,
+    availableVersion: belowMinimum ? null : update.availableVersion ?? null,
     percent: null,
     progressDetail: null,
     failure: null,
     failureTitle: null,
     diskShortfall: null,
     manualReinstall: false,
+  }
+  // 手里这版装完还得再升一次。只在复查目录时显示进度，查不到能装的版本就让用户继续用。
+  if (belowMinimum) {
+    return update.phase === 'checking' || (update.phase === 'downloaded' && update.checkingMinimumVersion)
+      ? { ...base, action: null, label: '正在检查新版本…' }
+      : null
   }
   switch (update.phase) {
     case 'checking':
@@ -107,7 +117,9 @@ function gateFailure(update: GateSnapshot): Pick<RequiredUpdateGateState, 'label
  * 底下的界面，下好了不能不打招呼就重启装（RC-01）。
  */
 export function requiredUpdateFollowUp(update: GateSnapshot | null | undefined): Exclude<RequiredUpdateAction, 'check'> | null {
-  if (!update || update.error || !requiredUpdateGate(update)) return null
+  if (!update || update.error) return null
+  const gate = requiredUpdateGate(update)
+  if (!gate || gate.action === null || gate.action === 'check') return null
   // 空间不够时不替他接着点：再量一次结果多半一样，等他清出空间自己点「重试」。
   if (update.phase === 'available') return update.diskShortfall ? null : 'download'
   if (update.phase === 'downloaded') return 'install'

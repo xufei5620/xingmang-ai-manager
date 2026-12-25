@@ -1,13 +1,14 @@
 import type { UpdateFileInfo, UpdateInfo } from 'builder-util-runtime'
 import type { autoUpdater } from 'electron-updater'
 import { isChineseSentence } from './chinese-sentence'
+import { resolveMacosUpdateBlock } from './macos-update-compatibility'
 import { classifyNetworkFailure, isProxyConnectionFailure, isServiceUnavailableResponse, updateNetworkFailureMessages } from './network-failure'
 import { redactSecretQueryParameters, redactSecretShapes } from './redaction-patterns'
 import type { RemoteFeatureId } from './remote-features'
 import { isOlderReleaseGuard, resolveFeaturesOffFor, resolveKnownIssuesFor, resolveMinimumVersionFor, resolveReleaseGuardFor, resolveReleasePlatforms, type KnownIssue, type ReleaseGuard, type ServiceMaintenance, type ServiceRollout, type ServiceStatus, type ServiceSwitches } from './service-status'
 import type { UpdateSignatureVerdict } from './update-package-signature'
 import type { WindowsUpdateHandoffOutcome, WindowsUpdateHandoffPackage } from './windows-update-handoff'
-import { compareVersionsBy, parseUpdateVersion } from './versions'
+import { compareVersionsBy, isUpdateBelowRequiredVersion, parseUpdateVersion } from './versions'
 
 export type UpdatePhase =
   | 'disabled'
@@ -156,6 +157,8 @@ export interface UpdateSnapshot {
    * 盖一层「更新后才能继续用」（见 required-update.ts）。可选＝旧快照，不拦。
    */
   requiredVersion?: string | null
+  /** 正在复查目录，确认有没有达到最低版本的包。保留已下载状态，不让界面把旧包当成安装目标。 */
+  checkingMinimumVersion?: boolean
   /**
    * 开机自动装上次下好的版本前那几秒的预告。系统通知在专注助手、关了通知权限的电脑上
    * 会被静默吞掉，窗口里得同时摆一张卡，不然用户看到的就是窗口自己关掉、凭空弹授权窗。
@@ -440,6 +443,8 @@ export interface UpdaterRuntime {
    * 自己挑（旧行为）。
    */
   macRunsArm64?: boolean
+  /** macOS 产品版本。缺省用 Electron 的 process.getSystemVersion()。 */
+  readMacSystemVersion?: () => string | null
   installedRelease?: InstalledRelease | null
   /**
    * 每次检查前重读一遍更新目录上的状态文件，撤回名单与分批放量都以最新的为准。
@@ -778,8 +783,8 @@ export function resolveRequiredVersion(currentVersion: string, minimumVersion: s
 /**
  * 「必须更新」那道门此刻该不该亮出来：返回要求的最低版本，不拦时返回 null。
  *
- * Windows、Mac 低于最低版本就拦（旧行为）：它们的更新包和发布一起出，拦下来就有东西
- * 可装。交给系统安装器的那条路（Linux）不一样：Linux 的更新包可能还没上架、这台电脑
+ * Windows、Mac 低于最低版本就拦（Mac 系统不兼容时，调用方先收起这次装不了的升级要求）。
+ * 交给系统安装器的那条路（Linux）不一样：Linux 的更新包可能还没上架、这台电脑
  * 的架构可能没有包，最低版本却是对所有平台写的。拦了也装不上，付费客户就被整个关在
  * 门外（摸底明细 U1）。所以 Linux 只在更新目录真的给了这台电脑一个够得上最低版本的
  * 新版本时才拦；退回（找到的版本比本机还旧）不算。
@@ -1180,7 +1185,8 @@ export function createUpdaterService(
   let rememberedReleaseGuard: string | null = JSON.stringify(releaseGuard)
   // 这次打开以后状态文件读成功过没有：读成功过，开机时记下的已知问题提示和关掉的功能就不再拿来用（D83）。
   let serviceStatusRead = false
-  let manualCheck = false
+  // 下载换线路时也会收到检查结果，只有自动检查的兼容性提示需要静默。
+  let checkMode: 'manual' | 'automatic' | null = null
   let lastProgressPercent = -1
   let progressSamples: DownloadProgressSample[] = []
   let offeredPackageBytes: number | null = null
@@ -1264,7 +1270,7 @@ export function createUpdaterService(
       // 被要求必须更新的电脑不受分批放量限制：放量挡住它，它就只能停在要淘汰的版本上。
       // 看的是本机低不低于最低版本，不是那道门亮没亮：Linux 的门要等有了提议才亮。
       // 换地址重查的是已经在下的那一版：它当初是手动检查找到的也不能被放量收回去，下到一半变成「没有新版本」。
-      manual: manualCheck || Boolean(minimumRequired) || (feedRecheck !== null && feedRecheck.version === info.version),
+      manual: checkMode === 'manual' || Boolean(minimumRequired) || (feedRecheck !== null && feedRecheck.version === info.version),
     })
     if (!decision.offer) return false
     if (!defaultRolloutCheck) return true
@@ -1294,13 +1300,27 @@ export function createUpdaterService(
     const merged = { ...snapshot, ...patch, failedStep, diskShortfall, launchInstallNotice }
     // 那道门跟着提议走（见 resolveGatedRequiredVersion），提议在这里统一落地，门也就在
     // 这里统一重算，不用每个改 availableVersion 的地方各补一句。
+    // 最低版本可能比清单先到，断网时甚至一直拿不到清单。用这台 Mac 能否运行最低版本
+    // 决定是否拦人，保留原要求，升级 macOS 后重新检查仍生效。
+    const macUpgradeBlocked = platform === 'darwin' && minimumRequired !== null
+      && resolveMacosUpdateBlock(runtime.currentVersion, minimumRequired, runtime.readMacSystemVersion) !== null
+    // 清单失败时，electron-updater 在换线路重试或 reportCheckFailure 之前就发了 error。
+    // 装不了最低版本的 Mac 在自动检查中收到的这些中间错误也别弹气泡。
+    if (macUpgradeBlocked && checkMode === 'automatic' && patch.failedStep === 'check' && patch.error) {
+      merged.error = { ...patch.error, automatic: true }
+    }
     const requiredVersion = resolveGatedRequiredVersion({
-      minimumRequired,
+      minimumRequired: macUpgradeBlocked ? null : minimumRequired,
       installMethod,
       availableVersion: merged.availableVersion,
       rollback: merged.rollback === true,
     })
     snapshot = { ...merged, requiredVersion }
+    if (refreshingDownloaded && phase === 'downloaded' && isUpdateBelowRequiredVersion(snapshot)) {
+      snapshot.checkingMinimumVersion = true
+    } else {
+      delete snapshot.checkingMinimumVersion
+    }
     const value = cloneSnapshot(snapshot)
     for (const listener of listeners) listener(value)
   }
@@ -1336,6 +1356,8 @@ export function createUpdaterService(
   // 手里下好的那一版够不上状态文件定的最低版本：装上它也过不了「必须更新」那道门，还得再升一轮。
   const downloadedBelowMinimum = () => minimumRequired !== null
     && isOlderVersion(snapshot.availableVersion ?? '', minimumRequired)
+
+  const belowMinimumMessage = '更新包低于最低版本要求，请重新检查更新。'
 
   // 手里下好的那一版这会儿能不能换掉。正在装、开机装正在倒数的不换。Mac 这次运行已经把它交给 Squirrel
   // 装过一次的也不换：Squirrel 可能已经取走了这一份，之后再装还是它，界面和自动更新记录却会当成装的是新的。
@@ -1419,12 +1441,12 @@ export function createUpdaterService(
     // 快照里的 requiredVersion 由 emit 按 minimumRequired 重算，这里只判断要不要发一次。
     if (Object.keys(patch).length || required !== previouslyRequired) emit(patch)
     // 最低版本是软件开着时才定下的：上一次检查可能已经说过「没有新版本」，界面据此不拦。
-    // 刚变成「必须更新」时补查一次，免得要等到三小时后的例行检查。
+    // 刚变成「必须更新」时按定时检查的规则补查：查完自动更新还开着就接着下，免得再等三小时。
     if (
       required
       && required !== previouslyRequired
       && (snapshot.phase === 'idle' || snapshot.phase === 'not-available' || snapshot.phase === 'error')
-    ) void check().catch(() => undefined)
+    ) void scheduledCheck().catch(() => undefined)
     // 已经下好的那一版够不上刚定的最低版本：同样不等三小时，马上对一次更新目录，换下够得上的那一版。
     if (
       required
@@ -1512,6 +1534,13 @@ export function createUpdaterService(
   }
 
   const reportInstallFailure = (error: unknown) => failInstall(safeError(error, platform))
+
+  // 等待退出清理或安装前复核的过程中，最低版本可能又提高了。交给系统前再看一次。
+  const abortBelowMinimumInstall = (): boolean => {
+    if (!isUpdateBelowRequiredVersion(snapshot)) return false
+    failInstall({ code: 'UPDATE_BELOW_MINIMUM', message: belowMinimumMessage })
+    return true
+  }
 
   const requestInstall = (): boolean => {
     if (development || disposed || installRequest) return false
@@ -1640,6 +1669,7 @@ export function createUpdaterService(
         rejectDownloadedUpdate('UPDATE_PACKAGE_CHANGED', updatePackageChangedMessage, '安装前复核时安装包与下载时核对的 SHA-512 不一致')
         return
       }
+      if (abortBelowMinimumInstall()) return
       let outcome: WindowsUpdateHandoffOutcome
       try {
         outcome = await handoff({ ...updatePackage }, signal)
@@ -1678,6 +1708,7 @@ export function createUpdaterService(
 
   const launchInstaller = (signal: AbortSignal): boolean => {
     if (signal.aborted) return false
+    if (abortBelowMinimumInstall()) return false
     if (systemInstaller) return launchSystemInstaller(signal)
     if (windowsInstallHandoff) return launchWindowsHandoff(windowsInstallHandoff, signal)
     try {
@@ -1812,6 +1843,30 @@ export function createUpdaterService(
     acceptDownloadedUpdate(event)
   }
 
+  // electron-updater 在放量检查之前就可能按清单的 minimumSystemVersion 拒绝，
+  // 这时只有 update-not-available 事件。两个结果都要看本机产品版本，避免误报「已经是最新版本」。
+  const blockIncompatibleMacUpdate = (info: UpdateInfo): boolean => {
+    if (platform !== 'darwin') return false
+    const error = resolveMacosUpdateBlock(runtime.currentVersion, info.version, runtime.readMacSystemVersion)
+    if (!error) return false
+    // 后台复查不得挤掉手里已经下好的兼容版本。
+    if (probingDownloaded()) return true
+    verifiedPackage = null
+    clearDownloadRetry()
+    emit({
+      phase: 'error',
+      failedStep: 'check',
+      error: checkMode === 'automatic' ? { ...error, automatic: true } : error,
+      checkedAt: now().toISOString(),
+      availableVersion: null,
+      releaseName: null,
+      releaseNotesText: null,
+      rollback: false,
+      progress: null,
+    })
+    return true
+  }
+
   const eventHandlers: UpdateEventHandlers = {
     // 拿手里那一版对比的那一趟，「正在检查」「没有新版本」都不进快照：手里那份照样摆着等装。
     'checking-for-update': () => {
@@ -1819,10 +1874,11 @@ export function createUpdaterService(
       emit({ phase: 'checking', progress: null, error: null })
     },
     'update-not-available': (info) => {
-      if (probingDownloaded()) return
+      if (probingDownloaded() || blockIncompatibleMacUpdate(info)) return
       applyInfo('not-available', info)
     },
     'update-available': (info) => {
+      if (blockIncompatibleMacUpdate(info)) return
       if (probingDownloaded()) {
         // 一样新（多半就是手里这份）、比它旧的都不换。比它新的顶掉它：旧的那份不再装，下面照找到新版本那样落进快照。
         if (!mayReplaceDownloaded() || !isOlderVersion(snapshot.availableVersion ?? '', info.version)) return
@@ -1852,7 +1908,7 @@ export function createUpdaterService(
       applyInfo(feedRecheck ? 'downloading' : 'available', info, { diskShortfall: null })
     },
     'update-downloaded': (event) => {
-      if (disposed) return
+      if (disposed || blockIncompatibleMacUpdate(event)) return
       downloadedPackageBytes = resolveDownloadedPackageBytes(intelMac ? buildIntelMacUpdateInfo(event) : event, event.downloadedFile)
       if (!verifyPackageDigest && !verifyPackageSignature) {
         acceptDownloadedUpdate(event)
@@ -2092,6 +2148,8 @@ export function createUpdaterService(
 
   const check = async (options: UpdateCheckOptions = {}): Promise<UpdateSnapshot> => {
     requireEnabled()
+    // 手动检查也能找替代包，沿用定时复查对安装交接和 Mac 已接手包的保护。
+    if (snapshot.phase === 'downloaded' && isUpdateBelowRequiredVersion(snapshot)) return refreshDownloaded()
     if (
       snapshot.phase === 'checking'
       || snapshot.phase === 'downloading'
@@ -2107,14 +2165,14 @@ export function createUpdaterService(
     await syncServiceStatus()
     if (disposed) return cloneSnapshot(snapshot)
     // 降级开关在真去查的那一刻按撤回名单重设（checkWatched）。
-    manualCheck = options.manual === true
+    checkMode = options.manual === true ? 'manual' : 'automatic'
     let result: unknown
     try {
       result = await checkWithFallback(() => emit({ phase: 'checking', error: null, progress: null }))
     } catch (error) {
       reportCheckFailure(error, thisCheck, options.manual === true)
     } finally {
-      manualCheck = false
+      if (thisCheck === latestCheck) checkMode = null
     }
     // electron-updater resolves null without emitting a single event when it
     // considers this install unable to update itself (on Linux: an AppImage
@@ -2443,6 +2501,8 @@ export function createUpdaterService(
     refreshingDownloaded = true
     let withdrawn = false
     try {
+      // 只复用这一次复查。期间不显示旧包的安装按钮，查完仍没有达标版本就收起提示。
+      if (isUpdateBelowRequiredVersion(snapshot)) emit({})
       try { await runtime.feedRoute?.prepare() } catch { /* keep the current feed */ }
       await syncServiceStatus()
       if (disposed) return cloneSnapshot(snapshot)
@@ -2460,6 +2520,7 @@ export function createUpdaterService(
     } finally {
       refreshingDownloaded = false
       refreshFreeDiskBytes = null
+      if (!disposed && snapshot.checkingMinimumVersion) emit({})
     }
     return withdrawn ? check() : cloneSnapshot(snapshot)
   }
@@ -2544,6 +2605,7 @@ export function createUpdaterService(
       if (development) throw new Error('开发环境禁止执行安装更新')
       if (snapshot.phase !== 'downloaded') throw new Error('更新尚未下载并校验完成')
       if (isWithdrawn(snapshot.availableVersion)) throw new Error('该版本已被撤回，请重新检查更新')
+      if (isUpdateBelowRequiredVersion(snapshot)) throw new Error(belowMinimumMessage)
       if (!installRequest && !requestInstall()) {
         throw new Error(snapshot.error?.message || '更新程序未能启动')
       }

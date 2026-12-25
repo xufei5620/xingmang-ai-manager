@@ -1,4 +1,5 @@
 import path from 'node:path'
+import { hasRecoveryVideoPrefix } from './recovery-video-id'
 import type { AiAssetMetadata, AiAssetStore, AiOwnedAssetRead, AiRemoteDownloadOptions, AiStoredAsset } from './ai-asset-store'
 import type { AiAudioAssetStore, AiAudioOwnedAssetRead } from './ai-audio-asset-store'
 import type { AiAssetMetadataStore } from './ai-asset-metadata-store'
@@ -34,6 +35,7 @@ export interface CanvasProjectAssetManagerOptions {
   projects: Pick<CanvasProjectStore, 'list' | 'getUsableWorkspaceDirectory'> & Partial<Pick<CanvasProjectStore, 'listLibrarySources'>>
   global: CanvasProjectAssetContext
   create(outputRoot: string): CanvasProjectAssetContext
+  createForProject?(outputRoot: string, projectId: string): CanvasProjectAssetContext
   onMetadataError?(error: unknown, context: { userId: number; assetId: string; source: 'generated' }): void
   /** Fires after a committed project asset write so the main window refreshes without waiting for the 5s snapshot TTL. */
   onAssetChanged?(event: AiAssetsChangedEvent): void
@@ -92,6 +94,7 @@ export class CanvasProjectAssetManager {
   private readonly projects: CanvasProjectAssetManagerOptions['projects']
   private readonly global: CanvasProjectAssetContext
   private readonly createContext: CanvasProjectAssetManagerOptions['create']
+  private readonly createForProject: CanvasProjectAssetManagerOptions['createForProject']
   private readonly onMetadataError: CanvasProjectAssetManagerOptions['onMetadataError']
   private readonly onAssetChanged: CanvasProjectAssetManagerOptions['onAssetChanged']
   private readonly contexts = new Map<string, Promise<CanvasProjectAssetContext>>()
@@ -107,6 +110,7 @@ export class CanvasProjectAssetManager {
     this.projects = options.projects
     this.global = options.global
     this.createContext = options.create
+    this.createForProject = options.createForProject
     this.onMetadataError = options.onMetadataError
     this.onAssetChanged = options.onAssetChanged
     this.now = options.now ?? Date.now
@@ -120,7 +124,7 @@ export class CanvasProjectAssetManager {
     if (existing) return existing
     const pending = this.projects.getUsableWorkspaceDirectory(userId, projectId).then((workspaceDirectory) => {
       if (!workspaceDirectory) return this.global
-      return this.forWorkspace(workspaceDirectory)
+      return this.forWorkspace(workspaceDirectory, { projectId })
     }).catch((error) => {
       this.contexts.delete(key)
       throw error
@@ -140,13 +144,15 @@ export class CanvasProjectAssetManager {
     return this.forWorkspace(workspaceDirectory, { ensureDirectory: true })
   }
 
-  private forWorkspace(workspaceDirectory: string, options?: { ensureDirectory?: boolean }): CanvasProjectAssetContext {
+  private forWorkspace(workspaceDirectory: string, { projectId, ensureDirectory }: { projectId?: string, ensureDirectory?: boolean }): CanvasProjectAssetContext {
     const outputRoot = this.realmId === 'api-account'
       ? path.join(workspaceDirectory, 'assets', 'realms', 'api-account')
       : path.join(workspaceDirectory, 'assets')
-    const context = this.createContext(outputRoot)
+    const context = projectId && this.createForProject
+      ? this.createForProject(outputRoot, projectId)
+      : this.createContext(outputRoot)
     this.contextRoots.set(context, outputRoot)
-    if (options?.ensureDirectory) context.images.ensureOutputDirectory()
+    if (ensureDirectory) context.images.ensureOutputDirectory()
     return context
   }
 
@@ -509,6 +515,7 @@ export class CanvasProjectAssetManager {
     assetId: string,
     read: (context: CanvasProjectAssetContext) => Promise<T>,
   ): Promise<T> {
+    if (kind === 'video' && hasRecoveryVideoPrefix(assetId)) return read(this.global)
     const key = locationKey(userId, kind, assetId)
     const remembered = this.locations.get(key)
     let rememberedError: unknown

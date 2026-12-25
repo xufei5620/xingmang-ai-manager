@@ -400,7 +400,9 @@ test('compile writes the notices last, and the canvas is built through the colle
     'node scripts/build-canvas.mjs',
     'node scripts/copy-canvas-assets.mjs',
   ])
-  assert.ok(packageJson.scripts['test:scripts'].includes('scripts/third-party-notices.test.cjs'))
+  const { TEST_SCRIPTS_LIST, readScriptTestList } = require('./run-script-tests.cjs')
+  assert.equal(packageJson.scripts['test:scripts'], `node scripts/run-script-tests.cjs --concurrency 1 ${TEST_SCRIPTS_LIST}`)
+  assert.ok(readScriptTestList(TEST_SCRIPTS_LIST).includes('scripts/third-party-notices.test.cjs'))
   const gitignore = fs.readFileSync(path.join(projectRoot, '.gitignore'), 'utf8').split(/\r?\n/)
   assert.ok(gitignore.includes(`${OUTPUT_DIRECTORY_NAME}/`))
 })

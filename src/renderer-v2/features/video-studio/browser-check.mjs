@@ -875,13 +875,13 @@ test('makes every queued clip with the model the person confirmed, even if the m
   await page.close()
 })
 
-// #1406 P2-1：确认框「每段单独计费」后面报当前余额（yoyo 回「余额改」）。读不到余额不写这句；仓库里的余额是别的账号的（换账号那一下）也不写。
+// #2578：预计从 API 扣时显示当前账号的余额。没读到余额时只报来源。
 test('tells the current balance when confirming clips, and leaves it out when there is none for this account', async () => {
-  const plain = '用「grok-imagine-video-1.5」生成 2 段、每段 6 秒，每段单独计费。'
-  for (const [search, sentence] of [['?balance=1234.5', `${plain}当前余额 $1,234.50。`], ['', plain], ['?balance=1234.5&balanceScope=xm-account:8', plain]]) {
+  const plain = '用「grok-imagine-video-1.5」生成 2 段、每段 6 秒，每段单独计费，预计约 $1.60（估算）。预计扣费来源：API。'
+  for (const [search, sentence] of [['?prices=1&balance=1234.5', `${plain}当前余额 $1,234.50。`], ['?prices=1', plain], ['?prices=1&balance=1234.5&balanceScope=xm-account:8', plain]]) {
     const { page, errors } = await openStudio(search)
     // 仓库读回来以后再看确认框，别让「还没读到」把「别的账号的不报」那一种蒙混过去。
-    if (search) await page.waitForFunction(() => window.videoStudioPage.balance() === 1234.5)
+    if (search.includes('balance=')) await page.waitForFunction(() => window.videoStudioPage.balance() === 1234.5)
     await writeStoryboard(page, '咖啡馆', { title: '咖啡', shots: [{ prompt: '拉花' }, { prompt: '窗外' }] })
     await page.getByTestId('video-generate-all').click()
     const confirm = page.getByTestId('video-confirm')
@@ -903,7 +903,7 @@ test('quotes the price of the chosen model and group before the balance, from on
   const confirm = page.getByTestId('video-confirm')
 
   await page.getByTestId('video-generate-all').click()
-  await confirm.getByText('用「grok-imagine-video-1.5」生成 2 段、每段 6 秒，每段单独计费，预计约 $1.60（估算）。当前余额 $12.50。', { exact: true }).waitFor()
+  await confirm.getByText('用「grok-imagine-video-1.5」生成 2 段、每段 6 秒，每段单独计费，预计约 $1.60（估算）。预计扣费来源：API。当前余额 $12.50。', { exact: true }).waitFor()
   await confirm.getByRole('button', { name: '取消' }).click()
   await confirm.waitFor({ state: 'detached' })
 
@@ -911,16 +911,16 @@ test('quotes the price of the chosen model and group before the balance, from on
   await page.getByTestId('video-shot-draw-0').click()
   const drawDialog = page.getByTestId('video-draw-dialog')
   await drawDialog.locator('[data-testid="video-image-model"][data-model="gpt-image-2"]').waitFor()
-  await drawDialog.getByTestId('video-draw-cost').getByText('按实际用量计费，预计不到 $0.01。当前余额 $12.50。', { exact: true }).waitFor()
-  // 换一个价目里没有的型号：不写「预计」那半句。
+  await drawDialog.getByTestId('video-draw-cost').getByText('按实际用量计费，预计不到 $0.01。预计扣费来源：API。当前余额 $12.50。', { exact: true }).waitFor()
+  // 换到没有报价的型号，仍然没有可用订阅，扣费来源不变。
   await pickChoice(page, 'video-image-model', '模型', 'Nano Banana 2')
-  await drawDialog.getByTestId('video-draw-cost').getByText('按实际用量计费。当前余额 $12.50。', { exact: true }).waitFor()
+  await drawDialog.getByTestId('video-draw-cost').getByText('按实际用量计费。预计扣费来源：API。当前余额 $12.50。', { exact: true }).waitFor()
   await drawDialog.getByTestId('video-draw-cancel').click()
   await drawDialog.waitFor({ state: 'detached' })
 
   // 只生成第一段，生成好了再点重新生成：报的是一段的价。
   await page.getByTestId('video-shot-generate-0').click()
-  await confirm.getByText('用「grok-imagine-video-1.5」生成 1 段、每段 6 秒，每段单独计费，预计约 $0.80（估算）。当前余额 $12.50。', { exact: true }).waitFor()
+  await confirm.getByText('用「grok-imagine-video-1.5」生成 1 段、每段 6 秒，每段单独计费，预计约 $0.80（估算）。预计扣费来源：API。当前余额 $12.50。', { exact: true }).waitFor()
   await confirm.getByRole('button', { name: '开始生成' }).click()
   await page.waitForFunction(() => window.videoStudioPage.pendingClips().length === 1)
   const [first] = await page.evaluate(() => window.videoStudioPage.pendingClips())
@@ -928,10 +928,80 @@ test('quotes the price of the chosen model and group before the balance, from on
   await page.getByTestId('video-shot-0').getByText('已生成').waitFor()
   await page.getByTestId('video-shot-generate-0').click()
   await confirm.getByText('是否重新生成此片段？').waitFor()
-  await confirm.getByText('用「grok-imagine-video-1.5」重新生成 1 段（每段 6 秒），将再次扣费，预计约 $0.80（估算）。当前余额 $12.50。新片段生成后将替换当前片段，原片段仍保留在作品库中。', { exact: true }).waitFor()
+  await confirm.getByText('用「grok-imagine-video-1.5」重新生成 1 段（每段 6 秒），将再次扣费，预计约 $0.80（估算）。预计扣费来源：API。当前余额 $12.50。新片段生成后将替换当前片段，原片段仍保留在作品库中。', { exact: true }).waitFor()
   await confirm.getByRole('button', { name: '取消' }).click()
 
   assert.equal((await studioCalls(page, 'prices')).length, reads, 'opening the dialogs again within ten minutes does not read the price list again')
+  assert.deepEqual(errors, [])
+  await page.close()
+})
+
+// 读到订阅后才会查套餐名。两种确认框的首帧都是「不确定」，等本次应答绘制完再核对。
+async function waitForStudioSubscription(page, previousPlans) {
+  await page.waitForFunction((before) => window.videoStudioPage.calls.filter((call) => call.method === 'subscription-plans').length > before, previousPlans)
+  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+}
+
+test('allows a subscription to pay for a shot picture and clips at zero balance, but still waits for each confirmation', async () => {
+  for (const [billing, source] of [
+    ['subscription', '预计扣费来源：订阅 · 模拟套餐 A。'],
+    ['unnamed', '预计扣费来源：订阅。'],
+    ['incomplete', '扣费来源：不确定，以用量记录为准。'],
+    ['subscription&long-title=1', `预计扣费来源：订阅 · ${'MockPlan'.repeat(16)}。`],
+  ]) {
+    const { page, errors } = await openStudio(`?prices=1&billing=${billing}`)
+    await page.waitForFunction(() => window.videoStudioPage.balance() === 0)
+    await writeStoryboard(page, '咖啡馆', { title: '咖啡', shots: [{ prompt: '拉花' }, { prompt: '窗外' }] })
+    assert.equal((await studioCalls(page, 'subscription')).length, 0)
+    assert.equal((await studioCalls(page, 'subscription-plans')).length, 0)
+
+    await page.getByTestId('video-shot-draw-0').click()
+    const draw = page.getByTestId('video-draw-dialog')
+    await waitForStudioSubscription(page, 0)
+    await draw.getByTestId('video-draw-cost').getByText(`按实际用量计费，预计不到 $0.01。${source}`, { exact: true }).waitFor()
+    assert.ok(await draw.locator('footer').evaluate((el) => el.scrollWidth <= el.clientWidth + 1))
+    assert.equal((await studioCalls(page, 'image')).length, 0)
+    assert.equal(await draw.getByTestId('video-draw-ok').isEnabled(), true)
+    await draw.getByTestId('video-draw-ok').click()
+    await page.waitForFunction(() => window.videoStudioPage.pendingDrawings().length === 1)
+    const [drawing] = await studioCalls(page, 'image')
+    await page.evaluate((id) => window.videoStudioPage.finishDrawing(id, 'd'.repeat(43)), drawing.requestId)
+    await page.getByTestId('video-shot-image-thumb-0').waitFor()
+
+    const reads = (await studioCalls(page, 'subscription')).length
+    const planReads = (await studioCalls(page, 'subscription-plans')).length
+    await page.getByTestId('video-generate-all').click()
+    const confirm = page.getByTestId('video-confirm')
+    await waitForStudioSubscription(page, planReads)
+    await confirm.getByText(`用「grok-imagine-video-1.5」生成 2 段、每段 6 秒，每段单独计费，预计约 $1.60（估算）。${source}`, { exact: true }).waitFor()
+    assert.ok(await confirm.locator('.xm-dialog-body').evaluate((el) => el.scrollWidth <= el.clientWidth + 1))
+    assert.ok((await studioCalls(page, 'subscription')).length > reads, 'the clip confirmation gets a fresh subscription')
+    assert.equal((await studioCalls(page, 'generate')).length, 0)
+    const start = confirm.getByRole('button', { name: '开始生成' })
+    assert.equal(await start.isEnabled(), true)
+    await start.click()
+    await page.waitForFunction(() => window.videoStudioPage.pendingClips().length === 2)
+    assert.deepEqual(errors, [])
+    await page.close()
+  }
+})
+
+test('reads the subscription again on every confirmation and never reuses an earlier source after a failure', async () => {
+  const { page, errors } = await openStudio('?prices=1&balance=12.4&billing=failed')
+  await page.waitForFunction(() => window.videoStudioPage.balance() === 12.4)
+  await writeStoryboard(page, '咖啡馆', { title: '咖啡', shots: [{ prompt: '拉花' }, { prompt: '窗外' }] })
+  const confirm = page.getByTestId('video-confirm')
+  for (const failed of [true, false, true]) {
+    await page.evaluate((value) => window.videoStudioPage.failSubscriptionReads(value), failed)
+    const reads = (await studioCalls(page, 'subscription')).length
+    await page.getByTestId('video-generate-all').click()
+    await page.waitForFunction((before) => window.videoStudioPage.calls.filter((call) => call.method === 'subscription').length > before, reads)
+    const source = failed ? '扣费来源：不确定，以用量记录为准。' : '预计扣费来源：API。当前余额 $12.40。'
+    await confirm.getByText(`用「grok-imagine-video-1.5」生成 2 段、每段 6 秒，每段单独计费，预计约 $1.60（估算）。${source}`, { exact: true }).waitFor()
+    await confirm.getByRole('button', { name: '取消' }).click()
+    await confirm.waitFor({ state: 'detached' })
+  }
+  assert.equal((await studioCalls(page, 'generate')).length, 0)
   assert.deepEqual(errors, [])
   await page.close()
 })
@@ -1116,7 +1186,7 @@ test('draws a shot picture with AI in the shared picture dialog before paying fo
   assert.equal(await dialog.getByTestId('video-draw-size').getAttribute('data-value'), '720x1280')
   assert.equal(await dialog.getByTestId('video-draw-quality').textContent(), '画质：低')
   assert.equal(await dialog.getByTestId('video-draw-resolution').textContent(), '分辨率：1K')
-  assert.equal(await dialog.getByTestId('video-draw-cost').textContent(), '按实际用量计费。当前余额 $12.50。')
+  await dialog.getByTestId('video-draw-cost').getByText('按实际用量计费。预计扣费来源：API。当前余额 $12.50。', { exact: true }).waitFor()
   assert.equal(await dialog.getByTestId('video-draw-ok').textContent(), '生成图片')
   // 取消：什么都不交。
   await dialog.getByTestId('video-draw-cancel').click()
@@ -1267,8 +1337,8 @@ test('remembers what the picture dialog chose in the settings shared with chat, 
   assert.equal(await shared(), null)
 
   await page.getByTestId('video-shot-draw-0').click()
-  // 读不到余额：左下角只说怎么计费。
-  assert.equal(await dialog.getByTestId('video-draw-cost').textContent(), '按实际用量计费。')
+  // 没有报价也读不到余额，仍可确定从 API 扣费。
+  await dialog.getByTestId('video-draw-cost').getByText('按实际用量计费。预计扣费来源：API。', { exact: true }).waitFor()
   await dialog.getByTestId('video-draw-prompt').fill('水杯在桌上，逆光')
   await pickChoice(page, 'video-draw-quality', '画质', '高')
   await pickChoice(page, 'video-draw-resolution', '分辨率', '2K')
@@ -1450,7 +1520,7 @@ test('lets one shot be longer than the rest and asks the video model for each le
   await page.getByText('3 个镜头 · 共约 22 秒').waitFor()
   await page.getByTestId('video-generate-all').click()
   const confirm = page.getByTestId('video-confirm')
-  await confirm.getByText('用「grok-imagine-video-1.5」生成 3 段、共 22 秒，每段单独计费。', { exact: true }).waitFor()
+  await confirm.getByText('用「grok-imagine-video-1.5」生成 3 段、共 22 秒，每段单独计费。预计扣费来源：API。', { exact: true }).waitFor()
   await confirm.getByRole('button', { name: '取消' }).click()
 
   // 改「每段时长」：没单独定的跟着走，定过的不动。
@@ -1462,7 +1532,7 @@ test('lets one shot be longer than the rest and asks the video model for each le
   await page.locator('[data-testid="video-video-model"][data-model="grok-imagine-video-1.5"]').waitFor()
   assert.equal(await page.getByTestId('video-shot-seconds-2').inputValue(), '10')
   await page.getByTestId('video-generate-all').click()
-  await confirm.getByText('用「grok-imagine-video-1.5」生成 3 段、共 26 秒，每段单独计费。', { exact: true }).waitFor()
+  await confirm.getByText('用「grok-imagine-video-1.5」生成 3 段、共 26 秒，每段单独计费。预计扣费来源：API。', { exact: true }).waitFor()
   await confirm.getByRole('button', { name: '开始生成' }).click()
   await page.waitForFunction(() => window.videoStudioPage.pendingClips().length === 3)
   assert.deepEqual((await studioCalls(page, 'generate')).map((input) => input.seconds), ['8', '8', '10'])
