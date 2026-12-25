@@ -49,7 +49,7 @@ describe('update state log', () => {
     const client = new FakeUpdater()
     const service = createUpdaterService(client, { currentVersion: '0.2.11', isPackaged: true, platform: 'win32' })
     try {
-      client.checkForUpdates.mockImplementationOnce(async () => { client.emit('update-available', updateInfo) })
+      client.checkForUpdates.mockImplementationOnce(async () => { client.emit('update-available', { ...updateInfo, version: '0.2.13' }) })
       await service.check()
       const shouldLog = createUpdateStateLogFilter()
       const logged: UpdateSnapshot[] = []
