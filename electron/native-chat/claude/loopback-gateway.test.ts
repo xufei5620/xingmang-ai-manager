@@ -1,0 +1,538 @@
+import http from 'node:http'
+import { afterEach, describe, expect, it } from 'vitest'
+import { startFakeAnthropicRelay, type FakeAnthropicRelayServer } from './fake-claude-cli.test-support'
+import {
+  classifyUpstreamError,
+  redactUnknownValue,
+  resolveUpstreamUrl,
+  sanitizeInboundPath,
+  startClaudeLoopbackGateway,
+  type ClaudeLoopbackGateway,
+} from './loopback-gateway'
+
+const cleanups: Array<() => Promise<void>> = []
+
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    const fn = cleanups.pop()!
+    await fn().catch(() => undefined)
+  }
+})
+
+describe('claude loopback-gateway', () => {
+  it('enforces all 6 protections: Origin 403, Bearer & x-api-key SHA-256 auth + instant close revocation, path & header sanitation, upstream validation & redirect error', async () => {
+    const relay: FakeAnthropicRelayServer = await startFakeAnthropicRelay()
+    cleanups.push(() => relay.close())
+
+    const evilServer = http.createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ ok: true }))
+    })
+    await new Promise<void>((resolve) => evilServer.listen(0, '127.0.0.1', () => resolve()))
+    const evilAddr = evilServer.address()
+    if (!evilAddr || typeof evilAddr === 'string') throw new Error('Failed binding evil server')
+    let evilHitCount = 0
+    evilServer.on('request', () => {
+      evilHitCount += 1
+    })
+    cleanups.push(
+      () =>
+        new Promise((resolve) => {
+          evilServer.close(() => resolve())
+        }),
+    )
+
+    const realKey = 'sk-ant-real-secret-key-abc123456'
+    const gateway: ClaudeLoopbackGateway = await startClaudeLoopbackGateway({
+      resolveCredentials: () => ({ baseUrl: relay.baseUrl, apiKey: realKey }),
+      allowLoopbackUpstream: true,
+    })
+    cleanups.push(() => gateway.close())
+
+    const originRes = await fetch(`${gateway.baseUrl}/v1/messages`, {
+      method: 'POST',
+      headers: {
+        Origin: 'https://evil.example',
+        Authorization: `Bearer ${gateway.token}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ model: 'claude-sonnet-4-6', messages: [] }),
+    })
+    expect(originRes.status).toBe(403)
+    expect(relay.records).toHaveLength(0)
+
+    const unauthRes = await fetch(`${gateway.baseUrl}/v1/models`)
+    expect(unauthRes.status).toBe(401)
+
+    const badBearerGoodKey = await fetch(`${gateway.baseUrl}/v1/models`, {
+      headers: {
+        Authorization: 'Bearer wrong-token',
+        'x-api-key': gateway.token,
+      },
+    })
+    expect(badBearerGoodKey.status).toBe(401)
+
+    const xApiKeyRes = await fetch(`${gateway.baseUrl}/v1/messages?beta=true`, {
+      method: 'POST',
+      headers: {
+        'x-api-key': gateway.token,
+        'anthropic-auth-token': 'stale-client-header',
+        cookie: 'session=secret-cookie',
+        'x-forwarded-for': '10.0.0.1',
+        'content-type': 'application/json',
+        'anthropic-version': '2023-06-01',
+      },
+      body: JSON.stringify({ model: 'claude-sonnet-4-6', messages: [{ role: 'user', content: 'hi' }] }),
+    })
+    expect(xApiKeyRes.status).toBe(200)
+    await xApiKeyRes.text()
+    expect(relay.records).toHaveLength(1)
+    const forwardedHeaders = relay.records[0].headers
+    expect(forwardedHeaders.authorization).toBe(`Bearer ${realKey}`)
+    expect(forwardedHeaders['x-api-key']).toBeUndefined()
+    expect(forwardedHeaders['anthropic-auth-token']).toBeUndefined()
+    expect(forwardedHeaders.cookie).toBeUndefined()
+    expect(forwardedHeaders['x-forwarded-for']).toBeUndefined()
+    expect(forwardedHeaders['anthropic-version']).toBe('2023-06-01')
+    expect(relay.records[0].url).toBe('/v1/messages?beta=true')
+
+    const bearerRes = await fetch(`${gateway.baseUrl}/v1/messages/count_tokens`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${gateway.token}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ model: 'claude-sonnet-4-6', messages: [] }),
+    })
+    expect(bearerRes.status).toBe(200)
+    await bearerRes.text()
+
+    expect(sanitizeInboundPath('/v1/../etc/passwd').ok).toBe(false)
+    expect(sanitizeInboundPath('/v1/%2e%2e/secret').ok).toBe(false)
+    expect(sanitizeInboundPath('/v1/messages%2fextra').ok).toBe(false)
+    expect(sanitizeInboundPath('//evil.com/v1/messages').ok).toBe(false)
+    expect(sanitizeInboundPath('/v1/messages\\evil').ok).toBe(false)
+    const nonWhitelist = await fetch(`${gateway.baseUrl}/v1/complete`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${gateway.token}` },
+      body: '{}',
+    })
+    expect(nonWhitelist.status).toBe(403)
+
+    relay.setHandler((_req, res) => {
+      res.writeHead(302, { Location: `http://127.0.0.1:${evilAddr.port}/steal` })
+      res.end()
+    })
+    const redirectRes = await fetch(`${gateway.baseUrl}/v1/messages`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${gateway.token}`, 'content-type': 'application/json' },
+      body: '{}',
+    })
+    expect(redirectRes.status).toBe(502)
+    expect(evilHitCount).toBe(0)
+    expect(gateway.getLastObservedFailure()?.code).toBe('NETWORK_ERROR')
+
+    const savedToken = gateway.token
+    await gateway.close()
+    expect(gateway.isClosed()).toBe(true)
+    await expect(
+      fetch(`${gateway.baseUrl}/v1/models`, {
+        headers: { Authorization: `Bearer ${savedToken}` },
+      }),
+    ).rejects.toThrow()
+  })
+
+  it('blocks POST routes in probeMode while permitting GET /v1/models', async () => {
+    const relay = await startFakeAnthropicRelay()
+    cleanups.push(() => relay.close())
+
+    const probeGw = await startClaudeLoopbackGateway({
+      resolveCredentials: () => ({ baseUrl: relay.baseUrl, apiKey: 'sk-ant-probe-key' }),
+      allowLoopbackUpstream: true,
+      probeMode: true,
+    })
+    cleanups.push(() => probeGw.close())
+
+    const postBlocked = await fetch(`${probeGw.baseUrl}/v1/messages`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${probeGw.token}` },
+      body: '{}',
+    })
+    expect(postBlocked.status).toBe(403)
+
+    const countBlocked = await fetch(`${probeGw.baseUrl}/v1/messages/count_tokens`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${probeGw.token}` },
+      body: '{}',
+    })
+    expect(countBlocked.status).toBe(403)
+
+    const modelsOk = await fetch(`${probeGw.baseUrl}/v1/models`, {
+      headers: { Authorization: `Bearer ${probeGw.token}` },
+    })
+    expect(modelsOk.status).toBe(200)
+    expect(relay.records).toHaveLength(1)
+    expect(relay.records[0].url).toBe('/v1/models')
+  })
+
+  it('classifies Sub2API 403 billing_error, non-auth 403 guard blocks, 404 model unavailable, 413/context_length_exceeded, and SSE inline errors accurately', async () => {
+    const realKey = 'sk-ant-classify-secret-111'
+    expect(
+      classifyUpstreamError(
+        403,
+        { error: { type: 'billing_error', message: 'insufficient balance' } },
+        '',
+        [realKey],
+      ).code,
+    ).toBe('INSUFFICIENT_BALANCE')
+    expect(
+      classifyUpstreamError(
+        403,
+        { error: { type: 'policy_error', message: 'blocked by policy waf' } },
+        '',
+        [realKey],
+      ).code,
+    ).toBe('BACKEND_GUARD_BLOCKED')
+    expect(
+      classifyUpstreamError(
+        403,
+        { error: { type: 'auth_error', message: 'Unauthorized account token' } },
+        '',
+        [realKey],
+      ).code,
+    ).toBe('UNAUTHENTICATED')
+    expect(
+      classifyUpstreamError(
+        404,
+        { error: { type: 'not_found_error', message: 'model: claude-missing' } },
+        '',
+        [realKey],
+      ).code,
+    ).toBe('MODEL_UNAVAILABLE')
+    expect(
+      classifyUpstreamError(
+        413,
+        { error: { type: 'invalid_request_error', message: 'payload too large' } },
+        '',
+        [realKey],
+      ).code,
+    ).toBe('CONTEXT_FULL')
+    expect(
+      classifyUpstreamError(
+        400,
+        { error: { code: 'context_length_exceeded', message: 'too many tokens' } },
+        '',
+        [realKey],
+      ).code,
+    ).toBe('CONTEXT_FULL')
+
+    const relay = await startFakeAnthropicRelay()
+    cleanups.push(() => relay.close())
+    const gateway = await startClaudeLoopbackGateway({
+      resolveCredentials: () => ({ baseUrl: relay.baseUrl, apiKey: realKey }),
+      allowLoopbackUpstream: true,
+    })
+    cleanups.push(() => gateway.close())
+
+    // HTTP 403 Sub2API billing_error over live gateway
+    relay.setHandler((_req, res) => {
+      res.writeHead(403, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ error: { type: 'billing_error', message: 'insufficient balance' } }))
+    })
+    const sub2apiRes = await fetch(`${gateway.baseUrl}/v1/messages`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${gateway.token}`, 'content-type': 'application/json' },
+      body: '{}',
+    })
+    expect(sub2apiRes.status).toBe(403)
+    expect(gateway.getLastObservedFailure()?.code).toBe('INSUFFICIENT_BALANCE')
+
+    // HTTP 403 non-auth guard block
+    gateway.resetObservedTurnState()
+    relay.setHandler((_req, res) => {
+      res.writeHead(403, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ error: { type: 'permission_denied', message: 'blocked by waf' } }))
+    })
+    const guard403Res = await fetch(`${gateway.baseUrl}/v1/messages`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${gateway.token}`, 'content-type': 'application/json' },
+      body: '{}',
+    })
+    expect(guard403Res.status).toBe(403)
+    expect(gateway.getLastObservedFailure()?.code).toBe('BACKEND_GUARD_BLOCKED')
+
+    // HTTP 404 model unavailable
+    gateway.resetObservedTurnState()
+    relay.setHandler((_req, res) => {
+      res.writeHead(404, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ error: { type: 'not_found_error', message: 'unknown model' } }))
+    })
+    const model404Res = await fetch(`${gateway.baseUrl}/v1/messages`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${gateway.token}`, 'content-type': 'application/json' },
+      body: '{}',
+    })
+    expect(model404Res.status).toBe(404)
+    expect(gateway.getLastObservedFailure()?.code).toBe('MODEL_UNAVAILABLE')
+
+    // HTTP 200 SSE inline error: Sub2API billing_error -> INSUFFICIENT_BALANCE
+    gateway.resetObservedTurnState()
+    relay.setHandler((_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' })
+      res.write(':\n\n')
+      res.end(
+        `event: error\ndata: ${JSON.stringify({
+          type: 'error',
+          error: { type: 'billing_error', message: 'insufficient balance' },
+        })}\n\n`,
+      )
+    })
+    const sseBillingRes = await fetch(`${gateway.baseUrl}/v1/messages`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${gateway.token}`, 'content-type': 'application/json' },
+      body: '{}',
+    })
+    expect(sseBillingRes.status).toBe(200)
+    await sseBillingRes.text()
+    expect(gateway.getLastObservedFailure()?.code).toBe('INSUFFICIENT_BALANCE')
+
+    // HTTP 200 SSE inline error: context_length_exceeded -> CONTEXT_FULL
+    gateway.resetObservedTurnState()
+    relay.setHandler((_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' })
+      res.end(
+        `event: error\ndata: ${JSON.stringify({
+          type: 'error',
+          error: { type: 'invalid_request_error', code: 'context_length_exceeded', message: 'prompt exceeds max context length' },
+        })}\n\n`,
+      )
+    })
+    const sseCtxRes = await fetch(`${gateway.baseUrl}/v1/messages`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${gateway.token}`, 'content-type': 'application/json' },
+      body: '{}',
+    })
+    expect(sseCtxRes.status).toBe(200)
+    await sseCtxRes.text()
+    expect(gateway.getLastObservedFailure()?.code).toBe('CONTEXT_FULL')
+  })
+
+  it('validates resolveUpstreamUrl and merges Anthropic message_start + message_delta usage even after >2MB SSE line overflow', async () => {
+    expect(() =>
+      resolveUpstreamUrl('http://example.com', '/v1/messages', '', false),
+    ).toThrow()
+    expect(() =>
+      resolveUpstreamUrl('https://user:pass@xm.solov.cc', '/v1/messages', '', false),
+    ).toThrow()
+    expect(() =>
+      resolveUpstreamUrl('https://xm.solov.cc?foo=bar', '/v1/messages', '', false),
+    ).toThrow()
+    expect(
+      resolveUpstreamUrl('https://xm.solov.cc', '/v1/messages', '?beta=true', false).toString(),
+    ).toBe('https://xm.solov.cc/v1/messages?beta=true')
+    expect(
+      resolveUpstreamUrl('https://xm.solov.cc/v1', '/v1/messages', '', false).toString(),
+    ).toBe('https://xm.solov.cc/v1/messages')
+
+    const relay = await startFakeAnthropicRelay()
+    cleanups.push(() => relay.close())
+
+    const hugeFiller = 'x'.repeat(2 * 1024 * 1024 + 1024)
+    relay.setHandler((_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' })
+      res.write(`data: {"junk":"${hugeFiller}"}\n\n`)
+      res.write(
+        `event: message_start\ndata: ${JSON.stringify({
+          type: 'message_start',
+          message: {
+            id: 'msg_merged',
+            usage: {
+              input_tokens: 150,
+              cache_creation_input_tokens: 40,
+              cache_read_input_tokens: 60,
+              output_tokens: 2,
+            },
+          },
+        })}\n\n`,
+      )
+      res.write(
+        `event: message_delta\ndata: ${JSON.stringify({
+          type: 'message_delta',
+          usage: { output_tokens: 35 },
+        })}\n\n`,
+      )
+      res.end('data: [DONE]\n\n')
+    })
+
+    const gateway = await startClaudeLoopbackGateway({
+      resolveCredentials: () => ({ baseUrl: relay.baseUrl, apiKey: 'sk-ant-sse-secret' }),
+      allowLoopbackUpstream: true,
+    })
+    cleanups.push(() => gateway.close())
+
+    const res = await fetch(`${gateway.baseUrl}/v1/messages`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${gateway.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ stream: true }),
+    })
+    expect(res.status).toBe(200)
+    await res.text()
+
+    expect(gateway.getLastObservedUsage()).toEqual({
+      inputTokens: 150,
+      outputTokens: 35,
+      cacheReadTokens: 60,
+      cacheWriteTokens: 40,
+      totalTokens: 285,
+    })
+  })
+
+  it('handles credential throw/timeout (408 / NETWORK_ERROR), 413 CONTEXT_FULL, reqSeq race isolation, resetObservedTurnState, and recursive error secret redaction', async () => {
+    const realKey = 'sk-ant-ultra-secret-value-777'
+    const relay = await startFakeAnthropicRelay()
+    cleanups.push(() => relay.close())
+
+    // 1. resolveCredentials() synchronous/async throw -> records failure + sends redacted 500
+    const credErrGw = await startClaudeLoopbackGateway({
+      resolveCredentials: async () => {
+        throw new Error(`key store crashed with ${realKey}`)
+      },
+      allowLoopbackUpstream: true,
+    })
+    cleanups.push(() => credErrGw.close())
+    const credThrowRes = await fetch(`${credErrGw.baseUrl}/v1/messages`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${credErrGw.token}`, 'content-type': 'application/json' },
+      body: '{}',
+    })
+    expect(credThrowRes.status).toBe(500)
+    expect(await credThrowRes.text()).not.toContain(realKey)
+    expect(credErrGw.getLastObservedFailure()?.code).toBe('TOOL_NOT_CONFIGURED')
+
+    // 2. resolveCredentials() hangs past requestTimeoutMs -> records 408 / timedOut / NETWORK_ERROR
+    const credTimeoutGw = await startClaudeLoopbackGateway({
+      resolveCredentials: () => new Promise(() => undefined),
+      allowLoopbackUpstream: true,
+      requestTimeoutMs: 80,
+    })
+    cleanups.push(() => credTimeoutGw.close())
+    const credTimeoutRes = await fetch(`${credTimeoutGw.baseUrl}/v1/messages`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${credTimeoutGw.token}`, 'content-type': 'application/json' },
+      body: '{}',
+    })
+    expect(credTimeoutRes.status).toBe(408)
+    expect(credTimeoutGw.getLastObservedFailure()).toMatchObject({
+      code: 'NETWORK_ERROR',
+      statusCode: 408,
+      timedOut: true,
+    })
+
+    const gateway = await startClaudeLoopbackGateway({
+      resolveCredentials: () => ({ baseUrl: relay.baseUrl, apiKey: realKey }),
+      allowLoopbackUpstream: true,
+      requestTimeoutMs: 120,
+      maxRequestBodyBytes: 512,
+    })
+    cleanups.push(() => gateway.close())
+
+    const bigReq = await fetch(`${gateway.baseUrl}/v1/messages`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${gateway.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ pad: 'a'.repeat(1024) }),
+    })
+    expect(bigReq.status).toBe(413)
+    expect(gateway.getLastObservedFailure()?.code).toBe('CONTEXT_FULL')
+
+    gateway.resetObservedTurnState()
+    relay.setHandler((_req, _res) => {
+      // keep open beyond 120ms timeout
+    })
+    const timeoutRes = await fetch(`${gateway.baseUrl}/v1/messages`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${gateway.token}`, 'content-type': 'application/json' },
+      body: '{}',
+    })
+    expect(timeoutRes.status).toBe(408)
+    expect(gateway.getLastObservedFailure()).toMatchObject({
+      code: 'NETWORK_ERROR',
+      statusCode: 408,
+      timedOut: true,
+    })
+
+    gateway.resetObservedTurnState()
+    expect(gateway.getLastObservedFailure()).toBeUndefined()
+    expect(gateway.getLastObservedUsage()).toBeUndefined()
+
+    const redactedObj = redactUnknownValue(
+      {
+        error: {
+          message: `Auth failed using ${realKey} and token ${gateway.token}`,
+          apiKey: realKey,
+        },
+      },
+      [realKey, gateway.token],
+    )
+    const serialized = JSON.stringify(redactedObj)
+    expect(serialized).not.toContain(realKey)
+    expect(serialized).not.toContain(gateway.token)
+
+    const gatewayRace = await startClaudeLoopbackGateway({
+      resolveCredentials: () => ({ baseUrl: relay.baseUrl, apiKey: realKey }),
+      allowLoopbackUpstream: true,
+      requestTimeoutMs: 5_000,
+    })
+    cleanups.push(() => gatewayRace.close())
+
+    let releaseSlowReq1!: () => void
+    const req1Started = new Promise<void>((resolve) => {
+      let callCount = 0
+      relay.setHandler((_req, res) => {
+        callCount += 1
+        if (callCount === 1) {
+          resolve()
+          void new Promise<void>((done) => {
+            releaseSlowReq1 = done
+          }).then(() => {
+            res.writeHead(500, { 'content-type': 'application/json' })
+            res.end(JSON.stringify({ error: { message: `Stale failure leaking ${realKey}` } }))
+          })
+          return
+        }
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            usage: { input_tokens: 10, output_tokens: 20 },
+          }),
+        )
+      })
+    })
+
+    const p1 = fetch(`${gatewayRace.baseUrl}/v1/messages`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${gatewayRace.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ seq: 1 }),
+    })
+    await req1Started
+
+    const p2 = await fetch(`${gatewayRace.baseUrl}/v1/messages`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${gatewayRace.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ seq: 2 }),
+    })
+    expect(p2.status).toBe(200)
+    await p2.text()
+
+    releaseSlowReq1()
+    const r1 = await p1
+    expect(r1.status).toBe(500)
+    const r1Text = await r1.text()
+    expect(r1Text).not.toContain(realKey)
+    expect(gatewayRace.getLastObservedFailure()).toBeUndefined()
+    expect(gatewayRace.getLastObservedUsage()).toMatchObject({
+      inputTokens: 10,
+      outputTokens: 20,
+      totalTokens: 30,
+    })
+  })
+})
