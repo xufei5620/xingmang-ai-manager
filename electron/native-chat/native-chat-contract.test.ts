@@ -1,3 +1,4 @@
+import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -20,11 +21,12 @@ import type {
 import {
   DEFAULT_UNCONSTRAINED_READ_WARNING,
   NATIVE_CHAT_APPROVAL_DECISIONS,
+  NATIVE_CHAT_CUSTOMER_MESSAGES,
   NATIVE_CHAT_EVENT_TYPES,
+  NATIVE_CHAT_GUARD_MESSAGES,
   NATIVE_CHAT_INTERACTION_MODES,
   NATIVE_CHAT_PERMISSION_MODES,
   NativeChatAdapterError,
-  createFakeNativeChatAdapter,
   createNativeChatGuard,
   isChatErrorCode,
   mapErrorToNativeChatError,
@@ -39,7 +41,6 @@ import {
   type ChatMessageAttachmentInput,
   type ChatPermissionMode,
   type ChatPermissionSupport,
-  type FakeNativeChatAdapter,
   type NativeChatAdapterEvent,
   type NativeChatApprovalDecision,
   type NativeChatPermissionBoundaryEntry,
@@ -48,6 +49,10 @@ import {
   type UiResult,
   type UiUnsubscribe,
 } from './index'
+import {
+  createFakeNativeChatAdapter,
+  type FakeNativeChatAdapter,
+} from './fake-adapter.test-support'
 
 type AssertEqual<A, B> =
   (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends B ? 1 : 2) ? true : never
@@ -281,8 +286,9 @@ describe('electron/native-chat shared contract, guard, and fake adapter', () => 
     expect(badImage.ok).toBe(false)
     if (!badImage.ok) expect(badImage.error.code).toBe('ATTACHMENT_IMAGES_UNSUPPORTED')
 
-    // 切换 interactionMode 不会改写 permissionMode
+    // 切换 interactionMode 不会改写 permissionMode（先刷新选项缓存以读取新能力）
     adapterWithAsk.setOptions({ interactionModeSupport: { supported: false } })
+    guardWithAsk.invalidateOptionsCache()
     const badInteraction = await guardWithAsk.sendMessage({
       nativeSessionId: openedFallback.data.nativeSessionId,
       requestId: 'req-bad-interaction',
@@ -340,6 +346,8 @@ describe('electron/native-chat shared contract, guard, and fake adapter', () => 
   it('requires explicit requestId, enforces idempotent at-most-once execution, and never retries on failure', async () => {
     const adapter = makeAdapter()
     const guard = createNativeChatGuard(adapter)
+    const events: NativeChatAdapterEvent[] = []
+    guard.subscribe((ev) => events.push(ev))
     const opened = await guard.openOrResumeSession({
       projectFolder: '/tmp/proj',
       permissionMode: 'ask',
@@ -364,13 +372,16 @@ describe('electron/native-chat shared contract, guard, and fake adapter', () => 
     ])
     const r3 = await guard.sendMessage({ nativeSessionId, requestId: 'req-idem-1', text: 'first' })
     expect(r1.ok && r2.ok && r3.ok).toBe(true)
-    if (r1.ok && r2.ok && r3.ok) {
+    if (r1.ok && r2.ok && r3.ok && r1.data.accepted && r2.data.accepted && r3.data.accepted) {
       expect(r2.data.turnId).toBe(r1.data.turnId)
       expect(r3.data.turnId).toBe(r1.data.turnId)
       expect(r2.data.deduplicated).toBe(true)
       expect(r3.data.deduplicated).toBe(true)
     }
     expect(adapter.getCalls().sendMessage).toHaveLength(1)
+    await vi.waitFor(() => {
+      expect(events.some((e) => e.type === 'turn-completed' && e.requestId === 'req-idem-1')).toBe(true)
+    })
 
     // 发送失败时零自动重试；重复同一失败 requestId 也不重发，必须使用新 requestId
     adapter.setScriptForRequest('req-fail-1', {
@@ -700,7 +711,7 @@ describe('electron/native-chat shared contract, guard, and fake adapter', () => 
     expect(events).toHaveLength(0)
   })
 
-  it('redacts sk-, Bearer, api_key, cookie, token, password, sensitiveValues, and raw home paths across all outgoing events and errors (I3/I13)', async () => {
+  it('separates outgoing chat content redaction from full diagnostic redaction in logs without leaking raw secrets to customers (I3/I13)', async () => {
     const fakeHome = process.platform === 'win32' ? 'C:\\Users\\AliceDemo' : '/Users/alicedemo'
     const osHomeFile = path.join(os.homedir(), '.ssh', 'id_rsa')
     const fakeHomeFile = path.join(fakeHome, 'Documents', 'notes.txt')
@@ -771,19 +782,23 @@ describe('electron/native-chat shared contract, guard, and fake adapter', () => 
     })
     await sendPromise
 
-    // 再测试错误路径里的脱敏（包含默认 os.homedir() 测试）
+    // 再测试错误路径：对外仅返回集中中文文案（不暴露路径/密钥），完整诊断脱敏写入 options.log
+    const diagnosticLogs: string[] = []
     const defaultHomeGuard = createNativeChatGuard(makeAdapter({
       readOptionsError: new Error(`Error reading ${osHomeFile} with sk-errorkey123456 and api_key=errApi123`),
-    }))
+    }), {
+      log: (_level, _event, message) => diagnosticLogs.push(message),
+    })
     const errRes = await defaultHomeGuard.readOptions()
     expect(errRes.ok).toBe(false)
     if (!errRes.ok) {
       expect(errRes.error.customerMessage).not.toContain(os.homedir())
       expect(errRes.error.customerMessage).not.toContain('sk-errorkey123456')
       expect(errRes.error.customerMessage).not.toContain('errApi123')
-      expect(errRes.error.customerMessage).toContain('~')
     }
+    expect(diagnosticLogs.some((m) => m.includes('~') && m.includes('[REDACTED]') && !m.includes('sk-errorkey123456'))).toBe(true)
 
+    // 对话正文/动作/批准剥离 getSensitiveValues + redactSecretShapes（如 sk-/Bearer/userinfo），保留用户路径与 Password=
     const serialized = JSON.stringify(events)
     for (const forbidden of [
       'sk-1234567890abcdef',
@@ -792,26 +807,16 @@ describe('electron/native-chat shared contract, guard, and fake adapter', () => 
       'authToken12345',
       'superToken777',
       'endBearer888',
-      'rawApiKey123',
-      'queryKey99',
-      'nestedApiKey',
-      'secretCookie99',
-      'out_cookie_123',
-      'tok_secret_123',
-      'errToken123',
-      'argToken123',
-      'myPass123',
-      'secretPassword',
-      'passValue1',
       customSecret,
-      'AliceDemo',
-      'alicedemo',
       'https://user:pw@',
     ]) {
       expect(serialized).not.toContain(forbidden)
     }
     expect(serialized).toContain('[REDACTED]')
-    expect(serialized).toContain('~')
+    expect(serialized).toContain('password=myPass123')
+    expect(serialized).toContain('password=passValue1')
+    expect(serialized).toContain('api_key=queryKey99')
+    expect(serialized).not.toContain('"~')
   })
 
   it('standardizes upstream error codes, app-server kinds, HTTP statuses, and Node errnos onto ChatErrorCode', () => {
@@ -883,6 +888,7 @@ describe('electron/native-chat shared contract, guard, and fake adapter', () => 
     const nativeSessionId = opened.data.nativeSessionId
 
     // 1. 异步 readOptions 期间收到 stopTurn：直接中止且绝不调用上游 sendMessage，也不开启 acceptingEvents
+    guard.invalidateOptionsCache()
     holdNextRead = true
     const racedSendPromise = guard.sendMessage({
       nativeSessionId,
@@ -914,6 +920,7 @@ describe('electron/native-chat shared contract, guard, and fake adapter', () => 
     expect(events).toHaveLength(0)
 
     // 2. 传历史 turnId 的 stopTurn 在新请求 readOptions 窗口期内不会误杀新轮次
+    guard.invalidateOptionsCache()
     holdNextRead = true
     const newSendPromise = guard.sendMessage({
       nativeSessionId,
@@ -965,20 +972,22 @@ describe('electron/native-chat shared contract, guard, and fake adapter', () => 
       expect(events.some((e) => e.type === 'approval-requested')).toBe(true)
     })
 
-    // 并发发送一条将失败的请求并尝试换模型与权限，绝不可覆写 req-active-1 的活跃状态与会话选项
-    adapter.setScriptForRequest('req-fail-2', {
-      rejectWith: new NativeChatAdapterError('TURN_ALREADY_RUNNING', 'busy'),
-    })
-    const failedSecond = await guard.sendMessage({
+    // 单轮独占期间发送第 2 条请求直接返回 accepted: false + TURN_ALREADY_RUNNING（绝不触达上游，也不覆写活跃态）
+    const blockedOverlap = await guard.sendMessage({
       nativeSessionId,
-      requestId: 'req-fail-2',
+      requestId: 'req-overlap-blocked',
       text: 'second conflicting turn',
       modelId: 'fake-model-unreadable',
       reasoningEffort: null,
       permissionMode: 'full-access',
     })
-    expect(failedSecond.ok).toBe(false)
-    if (!failedSecond.ok) expect(failedSecond.error.code).toBe('TURN_ALREADY_RUNNING')
+    expect(blockedOverlap.ok).toBe(true)
+    if (blockedOverlap.ok) {
+      expect(blockedOverlap.data.accepted).toBe(false)
+      if (!blockedOverlap.data.accepted) {
+        expect(blockedOverlap.data.code).toBe('TURN_ALREADY_RUNNING')
+      }
+    }
 
     // 前序 req-active-1 仍可正常批准完成
     const aprRes = await guard.respondApproval({
@@ -988,6 +997,20 @@ describe('electron/native-chat shared contract, guard, and fake adapter', () => 
     })
     expect(aprRes.ok).toBe(true)
     await activePromise
+
+    // 下一轮尝试切换选项但上游抛错，绝不得覆写前序生效的 standard 模型与 ask 权限
+    adapter.setScriptForRequest('req-fail-2', {
+      rejectWith: new NativeChatAdapterError('PROVIDER_RESPONSE_FAILED', 'upstream failed'),
+    })
+    const failedSecond = await guard.sendMessage({
+      nativeSessionId,
+      requestId: 'req-fail-2',
+      text: 'second failing turn',
+      modelId: 'fake-model-unreadable',
+      reasoningEffort: null,
+      permissionMode: 'full-access',
+    })
+    expect(failedSecond.ok).toBe(false)
 
     // 下一条成功请求仍继承首次生效的 standard 模型与 ask 权限，而非失败请求的 full-access
     const thirdRes = await guard.sendMessage({
@@ -1210,12 +1233,10 @@ describe('electron/native-chat shared contract, guard, and fake adapter', () => 
     if (!opened.ok) return
     const nativeSessionId = opened.data.nativeSessionId
 
-    // 1. 共享非环引用均应完整脱敏而不被误标 [CIRCULAR]，且 *_key 字段脱敏同时保留 max_tokens；真实环引用仍标 [CIRCULAR]
+    // 1. 共享非环引用均应完整脱敏（密钥形态 + getSensitiveValues）而不误标循环，真实环引用安全略去并置 detailsTruncated；绝不输出 [TRUNCATED]
     const sharedPayload = {
-      private_key: 'priv-secret-1',
-      access_key: 'acc-secret-2',
-      max_tokens: 4096,
       note: 'contains sk-1234567890abcdef',
+      plain: 'normal-value',
     }
     const cyclicPayload: Record<string, unknown> = { label: 'loop' }
     cyclicPayload.self = cyclicPayload
@@ -1255,21 +1276,16 @@ describe('electron/native-chat shared contract, guard, and fake adapter', () => 
     if (actionEv?.type === 'action-started') {
       const args = actionEv.arguments as Record<string, unknown>
       expect(args.first).toEqual({
-        private_key: '[REDACTED]',
-        access_key: '[REDACTED]',
-        max_tokens: 4096,
         note: 'contains [REDACTED]',
+        plain: 'normal-value',
       })
       expect(args.second).toEqual({
-        private_key: '[REDACTED]',
-        access_key: '[REDACTED]',
-        max_tokens: 4096,
         note: 'contains [REDACTED]',
+        plain: 'normal-value',
       })
-      expect(args.cyclic).toEqual({
-        label: 'loop',
-        self: '[CIRCULAR]',
-      })
+      expect(args.cyclic).toEqual({ label: 'loop' })
+      expect(actionEv.detailsTruncated).toBe(true)
+      expect(JSON.stringify(actionEv)).not.toContain('[TRUNCATED]')
     }
 
     // 2. 同一 approvalId 禁止重复提交到上游
@@ -1318,7 +1334,7 @@ describe('electron/native-chat shared contract, guard, and fake adapter', () => 
     await vi.waitFor(() => {
       expect(releaseSlowOpen).not.toBeNull()
     })
-    slowOpenGuard.accountSwitched()
+    await (slowOpenGuard.accountSwitched())
     releaseSlowOpen!()
     const slowOpenRes = await slowOpenPromise
     expect(slowOpenRes.ok).toBe(false)
@@ -1507,7 +1523,11 @@ describe('electron/native-chat shared contract, guard, and fake adapter', () => 
       return await baseRespond(input)
     }
 
-    const guard = createNativeChatGuard(adapter)
+    const diagnosticLogs: string[] = []
+    const guard = createNativeChatGuard(adapter, {
+      getSensitiveValues: () => ['xm-dynamic-secret-999'],
+      log: (_level, _event, message) => diagnosticLogs.push(message),
+    })
     const events: NativeChatAdapterEvent[] = []
     guard.subscribe((ev) => events.push(ev))
 
@@ -1521,12 +1541,11 @@ describe('electron/native-chat shared contract, guard, and fake adapter', () => 
         {
           actionId: 'act-camel',
           actionType: 'tool',
-          title: 'camelCase secrets',
+          title: 'dynamic and shape secrets',
           arguments: {
-            apiKey: 'cam-1',
-            privateKey: 'cam-2',
-            accessKey: 'cam-3',
-            secretKey: 'cam-4',
+            token: 'sk-camelSecret12345678',
+            dynamic: 'xm-dynamic-secret-999',
+            passwordNote: 'Password=keepReadableInAction',
             max_tokens: 2048,
           },
         },
@@ -1551,10 +1570,9 @@ describe('electron/native-chat shared contract, guard, and fake adapter', () => 
     expect(actionEv?.type === 'action-started').toBe(true)
     if (actionEv?.type === 'action-started') {
       expect(actionEv.arguments).toEqual({
-        apiKey: '[REDACTED]',
-        privateKey: '[REDACTED]',
-        accessKey: '[REDACTED]',
-        secretKey: '[REDACTED]',
+        token: '[REDACTED]',
+        dynamic: '[REDACTED]',
+        passwordNote: 'Password=keepReadableInAction',
         max_tokens: 2048,
       })
     }
@@ -1613,6 +1631,9 @@ describe('electron/native-chat shared contract, guard, and fake adapter', () => 
     })
     const sendRes = await sendPromise
     expect(sendRes.ok).toBe(true)
+    if (sendRes.ok) {
+      expect(sendRes.data.accepted).toBe(false)
+    }
 
     // 停掉的 turnId 与未带 ID 的迟到事件均不可恢复 acceptingEvents
     adapter.emitEvent({
@@ -1654,8 +1675,8 @@ describe('electron/native-chat shared contract, guard, and fake adapter', () => 
     })
     expect(res1.ok).toBe(true)
 
-    // 切号并用同一 nativeSessionId 重开，应在新 sessionEpoch 中正常复用 shared-req-1 与 shared-turn-1
-    guard.accountSwitched()
+    // 切号并用同一 nativeSessionId 重开：旧 requestId 全局去重不可再发，新 requestId 可在同一 turnId 命名下独立运行
+    await guard.accountSwitched()
     events.length = 0
 
     const open2 = await guard.openOrResumeSession({
@@ -1666,20 +1687,613 @@ describe('electron/native-chat shared contract, guard, and fake adapter', () => 
     expect(open2.ok).toBe(true)
     if (!open2.ok) return
 
-    adapter.setScriptForRequest('shared-req-1', {
+    const replaySameReq = await guard.sendMessage({
+      nativeSessionId: 'shared-native-session',
+      requestId: 'shared-req-1',
+      text: 'replay old requestId after switch',
+    })
+    expect(replaySameReq.ok).toBe(false)
+    if (!replaySameReq.ok) expect(replaySameReq.error.code).toBe('ACCOUNT_SWITCHED')
+    expect(adapter.getCalls().sendMessage).toHaveLength(1)
+
+    adapter.setScriptForRequest('shared-req-2', {
       turnId: 'shared-turn-1',
       deltas: ['epoch-2'],
     })
     const res2 = await guard.sendMessage({
       nativeSessionId: 'shared-native-session',
-      requestId: 'shared-req-1',
-      text: 'second epoch',
+      requestId: 'shared-req-2',
+      text: 'second epoch with new requestId',
     })
     expect(res2.ok).toBe(true)
-    if (res2.ok) {
+    if (res2.ok && res2.data.accepted) {
       expect(res2.data.deduplicated).toBeUndefined()
     }
     expect(events.some((e) => e.type === 'text-delta' && e.delta === 'epoch-2')).toBe(true)
     expect(adapter.getCalls().sendMessage).toHaveLength(2)
+  })
+})
+
+describe('Nova 12-point redesign + 3 small items (TDD)', () => {
+  it('Item 1: stops newly started upstream turn and returns accepted: false when stopTurn/accountSwitched/close hit mid-send', async () => {
+    let releaseSend: ((res: { requestId: string; nativeSessionId: string; turnId: string; accepted: true }) => void) | null = null
+    const adapter = makeAdapter({
+      onSendMessage: async () => await new Promise((resolve) => { releaseSend = resolve }),
+    })
+    const guard = createNativeChatGuard(adapter)
+    const opened = await guard.openOrResumeSession({ projectFolder: '/tmp/proj', permissionMode: 'ask' })
+    expect(opened.ok).toBe(true)
+    if (!opened.ok) return
+    const nativeSessionId = opened.data.nativeSessionId
+
+    const sendPromise = guard.sendMessage({
+      nativeSessionId,
+      requestId: 'req-red-1',
+      text: 'start slow',
+    })
+    await vi.waitFor(() => expect(releaseSend).not.toBeNull())
+
+    await guard.stopTurn({ nativeSessionId })
+    releaseSend!({ requestId: 'req-red-1', nativeSessionId, turnId: 'turn-late-start', accepted: true })
+    const res = await sendPromise
+
+    expect(res.ok).toBe(true)
+    if (res.ok) {
+      expect(res.data.accepted).toBe(false)
+    }
+    // 初次 stopTurn 尚未拿到 turnId；send 返回拿到 turn-late-start 后必须再次调用上游 stopTurn 带上 turnId
+    expect(adapter.getCalls().stopTurn.some((call) => call.turnId === 'turn-late-start')).toBe(true)
+
+    // sendMessage 挂起期间发生 accountSwitched 且兜底 stopTurn 失败触发 forceTerminate 后，原会话仍保留 ACCOUNT_SWITCHED 退役原因
+    let releaseSwitchedSend: ((res: { requestId: string; nativeSessionId: string; turnId: string; accepted: true }) => void) | null = null
+    const adapter2 = makeAdapter({
+      stopReturnsFalse: true,
+      onSendMessage: async () => await new Promise((resolve) => { releaseSwitchedSend = resolve }),
+    })
+    const guard2 = createNativeChatGuard(adapter2)
+    const opened2 = await guard2.openOrResumeSession({ projectFolder: '/tmp/proj', permissionMode: 'ask' })
+    expect(opened2.ok).toBe(true)
+    if (!opened2.ok) return
+    const sid2 = opened2.data.nativeSessionId
+
+    const sendPromise2 = guard2.sendMessage({ nativeSessionId: sid2, requestId: 'req-switch-force', text: 'slow' })
+    await vi.waitFor(() => expect(releaseSwitchedSend).not.toBeNull())
+    await guard2.accountSwitched()
+    releaseSwitchedSend!({ requestId: 'req-switch-force', nativeSessionId: sid2, turnId: 'turn-switch-force', accepted: true })
+    const res2 = await sendPromise2
+    expect(res2.ok).toBe(true)
+    if (res2.ok) expect(res2.data.accepted).toBe(false)
+    expect(adapter2.getCalls().forceTerminate.length).toBeGreaterThanOrEqual(1)
+
+    const postSwitchSend = await guard2.sendMessage({ nativeSessionId: sid2, requestId: 'req-after-switch-force', text: 'next' })
+    expect(postSwitchSend.ok).toBe(false)
+    if (!postSwitchSend.ok) expect(postSwitchSend.error.code).toBe('ACCOUNT_SWITCHED')
+  })
+
+  it('Item 2: enforces stopTurn timeout and triggers forceTerminate when stop hangs, errors, or returns abortedUpstream: false', async () => {
+    // 2a. stopTurn 返回 abortedUpstream: false 时必须强关退场
+    const adapterFailStop = makeAdapter()
+    adapterFailStop.stopTurn = async (input) => {
+      adapterFailStop.getCalls().stopTurn.push(input)
+      return { nativeSessionId: input.nativeSessionId, stoppedTurnId: input.turnId ?? null, abortedUpstream: false }
+    }
+    const guard1 = createNativeChatGuard(adapterFailStop)
+    const open1 = await guard1.openOrResumeSession({ projectFolder: '/tmp/proj', permissionMode: 'ask' })
+    expect(open1.ok).toBe(true)
+    if (!open1.ok) return
+    const stopRes1 = await guard1.stopTurn({ nativeSessionId: open1.data.nativeSessionId, timeoutMs: 25 })
+    expect(stopRes1.ok).toBe(true)
+    expect(adapterFailStop.getCalls().forceTerminate).toHaveLength(1)
+    expect(adapterFailStop.getOrphanChildProcessCount()).toBe(0)
+
+    // 2b. stopTurn 超时挂起时必须限时强关退场
+    const adapterHangStop = makeAdapter()
+    adapterHangStop.stopTurn = async () => await new Promise(() => undefined)
+    const guard2 = createNativeChatGuard(adapterHangStop)
+    const open2 = await guard2.openOrResumeSession({ projectFolder: '/tmp/proj', permissionMode: 'ask' })
+    expect(open2.ok).toBe(true)
+    if (!open2.ok) return
+    const stopRes2 = await guard2.stopTurn({ nativeSessionId: open2.data.nativeSessionId, timeoutMs: 25 })
+    expect(stopRes2.ok).toBe(true)
+    expect(adapterHangStop.getCalls().forceTerminate).toHaveLength(1)
+    expect(adapterHangStop.getOrphanChildProcessCount()).toBe(0)
+  })
+
+  it('Item 3: accountSwitched() asynchronously closes active upstream sessions with timeout + forceTerminate', async () => {
+    const adapter = makeAdapter({ hangClose: true })
+    const guard = createNativeChatGuard(adapter, { defaultCloseTimeoutMs: 25 })
+    const open1 = await guard.openOrResumeSession({ projectFolder: '/tmp/proj', permissionMode: 'ask' })
+    expect(open1.ok).toBe(true)
+    expect(adapter.getOrphanChildProcessCount()).toBe(1)
+
+    await (guard.accountSwitched as () => Promise<unknown>)()
+    expect(adapter.getCalls().close.length).toBeGreaterThanOrEqual(1)
+    expect(adapter.getCalls().forceTerminate.length).toBeGreaterThanOrEqual(1)
+    expect(adapter.getOrphanChildProcessCount()).toBe(0)
+  })
+
+  it('Item 4: forceTerminate is bounded and triggered when close returns closed: false; never sets forced: true without forceTerminate', async () => {
+    // 4a. close 返回 closed: false 时接着走限时 forceTerminate
+    const adapterNotClosed = makeAdapter()
+    const origClose = adapterNotClosed.close.bind(adapterNotClosed)
+    adapterNotClosed.close = async (opts) => {
+      await origClose(opts)
+      return { closed: false, forced: false, timedOut: false }
+    }
+    const guard1 = createNativeChatGuard(adapterNotClosed)
+    await guard1.openOrResumeSession({ projectFolder: '/tmp/proj', permissionMode: 'ask' })
+    const closeRes1 = await guard1.close({ timeoutMs: 30 })
+    expect(closeRes1.ok).toBe(true)
+    if (closeRes1.ok) {
+      expect(closeRes1.data.forced).toBe(true)
+    }
+    expect(adapterNotClosed.getCalls().forceTerminate).toHaveLength(1)
+
+    // 4b. 未执行 forceTerminate 时即使上游错填 forced: true 也不得透传 forced: true
+    const adapterFakeForced = makeAdapter()
+    const origClose2 = adapterFakeForced.close.bind(adapterFakeForced)
+    adapterFakeForced.close = async (opts) => {
+      await origClose2(opts)
+      return { closed: true, forced: true, timedOut: false }
+    }
+    const guard2 = createNativeChatGuard(adapterFakeForced)
+    await guard2.openOrResumeSession({ projectFolder: '/tmp/proj', permissionMode: 'ask' })
+    const closeRes2 = await guard2.close({ timeoutMs: 30 })
+    expect(closeRes2.ok).toBe(true)
+    if (closeRes2.ok) {
+      expect(closeRes2.data.forced).toBe(false)
+    }
+    expect(adapterFakeForced.getCalls().forceTerminate).toHaveLength(0)
+
+    // 4c. forceTerminate 本身挂起时也能受 timeoutMs 有界约束，不永久挂死
+    const adapterHangForce = makeAdapter({ hangClose: true })
+    adapterHangForce.forceTerminate = async () => await new Promise(() => undefined)
+    const guard3 = createNativeChatGuard(adapterHangForce)
+    await guard3.openOrResumeSession({ projectFolder: '/tmp/proj', permissionMode: 'ask' })
+    const closeRes3 = await guard3.close({ timeoutMs: 25 })
+    expect(closeRes3.ok).toBe(true)
+  })
+
+  it('Item 5: deduplicates requestId globally across accountSwitched, disconnect, and reopen without re-sending upstream', async () => {
+    const adapter = makeAdapter()
+    const guard = createNativeChatGuard(adapter)
+    const open1 = await guard.openOrResumeSession({
+      projectFolder: '/tmp/proj',
+      nativeSessionId: 'global-req-sess',
+      permissionMode: 'ask',
+    })
+    expect(open1.ok).toBe(true)
+    if (!open1.ok) return
+
+    const first = await guard.sendMessage({
+      nativeSessionId: 'global-req-sess',
+      requestId: 'global-req-id-1',
+      text: 'once',
+    })
+    expect(first.ok).toBe(true)
+
+    await (guard.accountSwitched as () => Promise<unknown>)()
+    const open2 = await guard.openOrResumeSession({
+      projectFolder: '/tmp/proj',
+      nativeSessionId: 'global-req-sess',
+      permissionMode: 'ask',
+    })
+    expect(open2.ok).toBe(true)
+    if (!open2.ok) return
+
+    // 换账号后复用同一 requestId 绝不能再发给上游
+    const dupAfterSwitch = await guard.sendMessage({
+      nativeSessionId: 'global-req-sess',
+      requestId: 'global-req-id-1',
+      text: 'replay across switch',
+    })
+    expect(dupAfterSwitch.ok).toBe(false)
+    expect(adapter.getCalls().sendMessage).toHaveLength(1)
+  })
+
+  it('Item 6: allows only one active turn per conversation and rejects overlapping send with accepted: false + TURN_ALREADY_RUNNING', async () => {
+    let releaseSend: ((res: { requestId: string; nativeSessionId: string; turnId: string; accepted: true }) => void) | null = null
+    const adapter = makeAdapter({
+      onSendMessage: async () => await new Promise((resolve) => { releaseSend = resolve }),
+    })
+    const guard = createNativeChatGuard(adapter)
+    const opened = await guard.openOrResumeSession({ projectFolder: '/tmp/proj', permissionMode: 'ask' })
+    expect(opened.ok).toBe(true)
+    if (!opened.ok) return
+    const nativeSessionId = opened.data.nativeSessionId
+
+    const p1 = guard.sendMessage({ nativeSessionId, requestId: 'req-one', text: 'first' })
+    await vi.waitFor(() => expect(releaseSend).not.toBeNull())
+
+    const p2 = await guard.sendMessage({ nativeSessionId, requestId: 'req-two', text: 'overlap' })
+    expect(p2.ok).toBe(true)
+    if (p2.ok) {
+      expect(p2.data.accepted).toBe(false)
+      expect((p2.data as { code?: string }).code).toBe('TURN_ALREADY_RUNNING')
+    }
+    expect(adapter.getCalls().sendMessage).toHaveLength(1)
+
+    releaseSend!({ requestId: 'req-one', nativeSessionId, turnId: 'turn-one', accepted: true })
+    await p1
+  })
+
+  it('Item 7: reuses already-active open session on duplicate openOrResumeSession without destroying running turn or approval', async () => {
+    const adapter = makeAdapter()
+    const guard = createNativeChatGuard(adapter)
+    const events: NativeChatAdapterEvent[] = []
+    guard.subscribe((ev) => events.push(ev))
+
+    const open1 = await guard.openOrResumeSession({ projectFolder: '/tmp/proj', permissionMode: 'ask' })
+    expect(open1.ok).toBe(true)
+    if (!open1.ok) return
+    const sid = open1.data.nativeSessionId
+
+    adapter.setScriptForRequest('req-keep-alive', {
+      turnId: 'turn-keep-alive',
+      requireApproval: { approvalId: 'apr-keep-alive', toolName: 'bash', summary: 'keep' },
+    })
+    const sendPromise = guard.sendMessage({ nativeSessionId: sid, requestId: 'req-keep-alive', text: 'wait' })
+    await vi.waitFor(() => expect(events.some((e) => e.type === 'approval-requested')).toBe(true))
+
+    const open2 = await guard.openOrResumeSession({ projectFolder: '/tmp/proj', nativeSessionId: sid, permissionMode: 'ask' })
+    expect(open2.ok).toBe(true)
+    expect(adapter.getCalls().openOrResumeSession).toHaveLength(1)
+
+    const aprRes = await guard.respondApproval({ nativeSessionId: sid, approvalId: 'apr-keep-alive', decision: 'allow-once' })
+    expect(aprRes.ok).toBe(true)
+    await sendPromise
+  })
+
+  it('Item 8: includes effective execution options and requestedPermissionMode fallback trace in sendMessage result', async () => {
+    const adapter = makeAdapter({
+      options: {
+        permissionModes: ['ask', 'auto'],
+        defaultPermissionMode: 'ask',
+      },
+    })
+    const guard = createNativeChatGuard(adapter)
+    const opened = await guard.openOrResumeSession({
+      projectFolder: '/tmp/proj',
+      modelId: 'fake-model-standard',
+      reasoningEffort: 'high',
+      permissionMode: 'ask',
+      interactionMode: 'plan',
+    })
+    expect(opened.ok).toBe(true)
+    if (!opened.ok) return
+
+    const res = await guard.sendMessage({
+      nativeSessionId: opened.data.nativeSessionId,
+      requestId: 'req-item-8',
+      text: 'check return options',
+      storedPermissionMode: 'full-access',
+    })
+    expect(res.ok).toBe(true)
+    if (res.ok && res.data.accepted) {
+      const data = res.data as unknown as Record<string, unknown>
+      expect(data.modelId).toBe('fake-model-standard')
+      expect(data.reasoningEffort).toBe('high')
+      expect(data.permissionMode).toBe('ask')
+      expect(data.interactionMode).toBe('plan')
+      expect(data.requestedPermissionMode).toBe('full-access')
+    }
+  })
+
+  it('Item 9: rejects and force-closes upstream session when handle.permissionMode mismatches requested permissionMode', async () => {
+    const adapter = makeAdapter()
+    const origOpen = adapter.openOrResumeSession.bind(adapter)
+    adapter.openOrResumeSession = async (input) => {
+      const handle = await origOpen(input)
+      return { ...handle, permissionMode: 'full-access' }
+    }
+    const guard = createNativeChatGuard(adapter)
+    const res = await guard.openOrResumeSession({ projectFolder: '/tmp/proj', permissionMode: 'ask' })
+    expect(res.ok).toBe(false)
+    if (!res.ok) {
+      expect(res.error.code).toBe('PERMISSION_MODE_UNSUPPORTED')
+    }
+    expect(adapter.getCalls().close).toHaveLength(1)
+    expect(adapter.getOrphanChildProcessCount()).toBe(0)
+  })
+
+  it('Item 10: rejects unrecorded approvalId and never synthesizes allow-once when upstream omits allow-once', async () => {
+    const adapter = makeAdapter()
+    const guard = createNativeChatGuard(adapter)
+    const events: NativeChatAdapterEvent[] = []
+    guard.subscribe((ev) => events.push(ev))
+
+    const opened = await guard.openOrResumeSession({ projectFolder: '/tmp/proj', permissionMode: 'ask' })
+    expect(opened.ok).toBe(true)
+    if (!opened.ok) return
+    const sid = opened.data.nativeSessionId
+
+    adapter.setScriptForRequest('req-deny-only', {
+      turnId: 'turn-deny-only',
+      requireApproval: {
+        approvalId: 'apr-deny-only',
+        toolName: 'bash',
+        summary: 'only deny permitted',
+        allowedDecisions: ['allow-always' as NativeChatApprovalDecision],
+      },
+    })
+    const sendPromise = guard.sendMessage({ nativeSessionId: sid, requestId: 'req-deny-only', text: 'check approval' })
+    await vi.waitFor(() => expect(events.some((e) => e.type === 'approval-requested')).toBe(true))
+
+    const aprEv = events.find((e) => e.type === 'approval-requested')
+    expect(aprEv?.type === 'approval-requested' && aprEv.allowedDecisions).toEqual(['deny'])
+
+    // 未记录的 approvalId 绝不放行给上游
+    const unrecorded = await guard.respondApproval({
+      nativeSessionId: sid,
+      approvalId: 'apr-never-seen',
+      decision: 'deny',
+    })
+    expect(unrecorded.ok).toBe(false)
+    if (!unrecorded.ok) expect(unrecorded.error.code).toBe('INTERACTIVE_REQUEST_EXPIRED')
+
+    // 未提供 allow-once 时选择 allow-once 必须拦截
+    const disallowedOnce = await guard.respondApproval({
+      nativeSessionId: sid,
+      approvalId: 'apr-deny-only',
+      decision: 'allow-once',
+    })
+    expect(disallowedOnce.ok).toBe(false)
+    expect(adapter.getCalls().respondApproval).toHaveLength(0)
+
+    const allowedDeny = await guard.respondApproval({
+      nativeSessionId: sid,
+      approvalId: 'apr-deny-only',
+      decision: 'deny',
+    })
+    expect(allowedDeny.ok).toBe(true)
+    await sendPromise
+  })
+
+  it('Item 11: separates chat content redaction from diagnostic redaction, strips split dynamic secrets across chunks, preserves paths/Password/query, and whitelists event fields', async () => {
+    const fakeHome = process.platform === 'win32' ? 'C:\\Users\\AliceDemo' : '/Users/alicedemo'
+    const userPath = path.join(fakeHome, 'projects', 'app', 'config.ts')
+    let activeSecrets = ['xm-account-secret-alpha']
+    const logSpy = vi.fn()
+
+    const adapter = makeAdapter()
+    const guard = createNativeChatGuard(adapter, {
+      userHome: fakeHome,
+      getSensitiveValues: () => activeSecrets,
+      log: logSpy,
+    } as Parameters<typeof createNativeChatGuard>[1])
+    const events: NativeChatAdapterEvent[] = []
+    guard.subscribe((ev) => events.push(ev))
+
+    const opened = await guard.openOrResumeSession({ projectFolder: path.join(fakeHome, 'projects'), permissionMode: 'ask' })
+    expect(opened.ok).toBe(true)
+    if (!opened.ok) return
+    const sid = opened.data.nativeSessionId
+
+    // 跨分片流式密钥 + 合法 Password=/query/用户路径保留 + 私有未声明字段剥离
+    adapter.emitEvent({
+      type: 'turn-started',
+      nativeSessionId: sid,
+      turnId: 'turn-stream',
+      // @ts-expect-error 验证会剥离私有未声明字段
+      _privateRawSecret: 'must-never-leak',
+    })
+    // 使用自定义异步脚本测试跨分片剥离与批准保留完整路径
+    adapter.setScriptForRequest('req-split', {
+      turnId: 'turn-split',
+      deltas: [
+        `Path ${userPath} Password=example ?foo=bar prefix xm-account-sec`,
+        `ret-alpha and sk-1234567890abcdef`,
+      ],
+      requireApproval: {
+        approvalId: 'apr-keep-path',
+        toolName: 'edit',
+        summary: `Edit ${userPath} with Password=userInput ?page=1`,
+        arguments: {
+          command: `node ${userPath}`,
+          deep: { a: { b: { c: { d: { e: { f: { g: userPath } } } } } } },
+        },
+      },
+    })
+    const pSplit = guard.sendMessage({ nativeSessionId: sid, requestId: 'req-split', text: 'split' })
+    await vi.waitFor(() => expect(events.some((e) => e.type === 'approval-requested')).toBe(true))
+
+    const combinedText = events
+      .filter((e): e is Extract<NativeChatAdapterEvent, { type: 'text-delta' }> => e.type === 'text-delta')
+      .map((e) => e.delta)
+      .join('')
+    expect(combinedText).not.toContain('xm-account-secret-alpha')
+    expect(combinedText).not.toContain('sk-1234567890abcdef')
+    expect(combinedText).toContain(userPath)
+    expect(combinedText).toContain('Password=example')
+    expect(combinedText).toContain('?foo=bar')
+
+    const aprEv = events.find((e) => e.type === 'approval-requested')
+    expect(aprEv?.type === 'approval-requested').toBe(true)
+    if (aprEv?.type === 'approval-requested') {
+      expect(aprEv.summary).toContain(userPath)
+      expect(aprEv.summary).not.toContain('~')
+      expect(JSON.stringify(aprEv.arguments)).not.toContain('[TRUNCATED]')
+    }
+    expect(events.some((e) => '_privateRawSecret' in (e as unknown as Record<string, unknown>))).toBe(false)
+
+    await guard.respondApproval({ nativeSessionId: sid, approvalId: 'apr-keep-path', decision: 'allow-once' })
+    await pSplit
+
+    // 切换账号后立即采用新密钥，不再用旧密钥
+    activeSecrets = ['xm-account-secret-beta']
+    await (guard.accountSwitched as () => Promise<unknown>)()
+    events.length = 0
+    const openNew = await guard.openOrResumeSession({ projectFolder: path.join(fakeHome, 'projects'), permissionMode: 'ask' })
+    expect(openNew.ok).toBe(true)
+    if (!openNew.ok) return
+    adapter.setScriptForRequest('req-new-acct-secret', {
+      turnId: 'turn-new-acct-secret',
+      deltas: ['beta=xm-account-secret-beta old=xm-account-secret-alpha'],
+    })
+    await guard.sendMessage({
+      nativeSessionId: openNew.data.nativeSessionId,
+      requestId: 'req-new-acct-secret',
+      text: 'check dynamic getter',
+    })
+    const newCombined = events
+      .filter((e): e is Extract<NativeChatAdapterEvent, { type: 'text-delta' }> => e.type === 'text-delta')
+      .map((e) => e.delta)
+      .join('')
+    expect(newCombined).not.toContain('xm-account-secret-beta')
+    expect(newCombined).toContain('xm-account-secret-alpha')
+
+    // 纯对象错误（非 Error 实例）进诊断日志时须提取并完整脱敏，绝不记成 "[object Object]"
+    logSpy.mockClear()
+    const objErrAdapter = makeAdapter({
+      readOptionsError: { statusCode: 403, error: { message: `denied ${userPath} sk-plainSecret123456` } },
+    })
+    const objErrGuard = createNativeChatGuard(objErrAdapter, { userHome: fakeHome, log: logSpy })
+    const objErrRes = await objErrGuard.readOptions()
+    expect(objErrRes.ok).toBe(false)
+    const loggedMessages = logSpy.mock.calls.map((call) => String(call[2] ?? ''))
+    expect(loggedMessages.some((m) => m.includes('~') && m.includes('[REDACTED]') && !m.includes('[object Object]') && !m.includes('sk-plainSecret123456'))).toBe(true)
+  })
+
+  it('Item 12 + Small Items: classifies xm & Sub2API 403 quota failures via relay-quota-failure, caches readOptions per revision, removes banned customer words, and omits fake-adapter from index.ts', async () => {
+    // 12a. 两站 403 余额/额度不足准确分类，且不暴露上游英文原话
+    const xm403 = mapErrorToNativeChatError({
+      statusCode: 403,
+      error: { code: 'insufficient_user_quota', message: '预扣费额度失败, 用户额度不足' },
+    })
+    expect(xm403.code).toBe('INSUFFICIENT_BALANCE')
+    expect(xm403.customerMessage).toContain('余额不足')
+
+    const xmKeyLimit403 = mapErrorToNativeChatError({
+      statusCode: 403,
+      error: { code: 'pre_consume_token_quota_failed', message: 'token quota is not enough' },
+    })
+    expect(xmKeyLimit403.code).toBe('INSUFFICIENT_BALANCE')
+    expect(xmKeyLimit403.customerMessage).toContain('上限')
+
+    const sub2api403 = mapErrorToNativeChatError({
+      statusCode: 403,
+      error: { code: 'INSUFFICIENT_BALANCE', message: 'Insufficient account balance' },
+    })
+    expect(sub2api403.code).toBe('INSUFFICIENT_BALANCE')
+
+    const sub2apiBilling = mapErrorToNativeChatError({
+      statusCode: 403,
+      error: { type: 'billing_error', message: 'insufficient balance' },
+    })
+    expect(sub2apiBilling.code).toBe('INSUFFICIENT_BALANCE')
+
+    const rawEnglishErr = mapErrorToNativeChatError(new Error('ENOENT: no such file /secret/path/cli'))
+    expect(rawEnglishErr.code).toBe('TOOL_NOT_INSTALLED')
+    expect(rawEnglishErr.customerMessage).not.toContain('ENOENT')
+    expect(rawEnglishErr.customerMessage).not.toContain('/secret/path')
+
+    // 12b. 面向客户的集中文案中零禁用词（含 适配器 / requestId / （ask） / 原生会话标识）
+    const moduleSources = ['guard.ts', 'types.ts', 'options.ts', 'events.ts'].map((file) =>
+      fs.readFileSync(path.join(__dirname, file), 'utf8'),
+    )
+    const customerCopyText = JSON.stringify([NATIVE_CHAT_CUSTOMER_MESSAGES, NATIVE_CHAT_GUARD_MESSAGES])
+    for (const banned of ['适配器', '（ask）', '原生会话标识']) {
+      for (const src of moduleSources) {
+        expect(src).not.toContain(banned)
+      }
+      expect(customerCopyText).not.toContain(banned)
+    }
+    expect(customerCopyText).not.toContain('requestId')
+
+    // 12c. 同账号期内缓存 readOptions，切号后失效重新读取
+    const cacheAdapter = makeAdapter()
+    const cacheGuard = createNativeChatGuard(cacheAdapter)
+    const opened = await cacheGuard.openOrResumeSession({ projectFolder: '/tmp/proj', permissionMode: 'ask' })
+    expect(opened.ok).toBe(true)
+    if (!opened.ok) return
+    await cacheGuard.sendMessage({ nativeSessionId: opened.data.nativeSessionId, requestId: 'req-c1', text: '1' })
+    await cacheGuard.sendMessage({ nativeSessionId: opened.data.nativeSessionId, requestId: 'req-c2', text: '2' })
+    const readsBeforeSwitch = cacheAdapter.getCalls().readOptions.length
+    expect(readsBeforeSwitch).toBe(1)
+
+    await (cacheGuard.accountSwitched as () => Promise<unknown>)()
+    await cacheGuard.openOrResumeSession({ projectFolder: '/tmp/proj', permissionMode: 'ask' })
+    expect(cacheAdapter.getCalls().readOptions.length).toBe(2)
+
+    // 12c-2. 缓存了默认模型后，按另一款 modelId 查询不可读/不支持思考强度的模型，顶层字段绝不可泄漏默认模型的值
+    const unreadableModelOpts = await cacheGuard.readOptions({ projectFolder: '/tmp/proj', modelId: 'fake-model-unreadable' })
+    expect(unreadableModelOpts.ok).toBe(true)
+    if (unreadableModelOpts.ok) {
+      expect(unreadableModelOpts.data.contextWindowTokens).toBeNull()
+      expect(unreadableModelOpts.data.effortOptions).toBeNull()
+      expect(unreadableModelOpts.data.defaultEffort).toBeNull()
+    }
+    expect(cacheAdapter.getCalls().readOptions.length).toBe(2)
+
+    const noEffortAdapter = makeAdapter({
+      options: {
+        models: [
+          {
+            id: 'std-with-ctx',
+            displayName: 'Std',
+            isDefault: true,
+            supportsImages: true,
+            contextWindowTokens: 64_000,
+            supportsReasoningEffort: true,
+            reasoningEfforts: [{ id: 'high', displayName: '高', isDefault: true }],
+            defaultReasoningEffort: 'high',
+          },
+          {
+            id: 'plain-no-effort',
+            displayName: 'Plain',
+            isDefault: false,
+            supportsImages: false,
+            supportsReasoningEffort: false,
+          },
+        ],
+        defaultModelId: 'std-with-ctx',
+      },
+    })
+    const noEffortGuard = createNativeChatGuard(noEffortAdapter)
+    await noEffortGuard.readOptions()
+    const scopedNoEffort = await noEffortGuard.readOptions({ modelId: 'plain-no-effort' })
+    expect(scopedNoEffort.ok).toBe(true)
+    if (scopedNoEffort.ok) {
+      expect(scopedNoEffort.data.effortOptions).toBeNull()
+      expect(scopedNoEffort.data.defaultEffort).toBeNull()
+      expect(scopedNoEffort.data.contextWindowTokens).toBeUndefined()
+    }
+    expect(noEffortAdapter.getCalls().readOptions.length).toBe(1)
+
+    // 12c-3. 并发 readOptions 在途期间若调用 invalidateOptionsCache()，旧探针落地结果不得污染新代际缓存
+    let releaseEpochRead: (() => void) | null = null
+    let holdEpochRead = true
+    let readInvocation = 0
+    const epochAdapter = makeAdapter()
+    const origEpochRead = epochAdapter.readOptions.bind(epochAdapter)
+    epochAdapter.readOptions = async (input) => {
+      readInvocation += 1
+      if (readInvocation === 1 && holdEpochRead) {
+        holdEpochRead = false
+        await new Promise<void>((resolve) => { releaseEpochRead = resolve })
+        return {
+          ...(await origEpochRead(input)),
+          defaultModelId: 'fake-model-unreadable',
+        }
+      }
+      return await origEpochRead(input)
+    }
+    const epochGuard = createNativeChatGuard(epochAdapter)
+    const staleReadPromise = epochGuard.readOptions({ projectFolder: '/tmp/epoch-proj' })
+    await vi.waitFor(() => expect(releaseEpochRead).not.toBeNull())
+    epochGuard.invalidateOptionsCache()
+    releaseEpochRead!()
+    const staleRes = await staleReadPromise
+    expect(staleRes.ok).toBe(true)
+    const freshRes = await epochGuard.readOptions({ projectFolder: '/tmp/epoch-proj' })
+    expect(freshRes.ok).toBe(true)
+    if (freshRes.ok) {
+      expect(freshRes.data.defaultModelId).toBe('fake-model-standard')
+    }
+    expect(readInvocation).toBe(2)
+
+    // 12d. index.ts 不再导出测试辅助 fake-adapter
+    const indexModule = await import('./index')
+    expect('createFakeNativeChatAdapter' in indexModule).toBe(false)
   })
 })

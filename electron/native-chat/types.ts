@@ -1,3 +1,10 @@
+import {
+  classifyRelayQuotaFailure,
+  classifySub2apiBillingFailure,
+  extractRelayErrorDetail,
+  relayQuotaFailureMessages,
+} from '../relay-quota-failure'
+
 /**
  * 与 xingmang/core/common.ts 及 xingmang/core/chat-contract.ts 保持同构一致：
  * 受 tsconfig.electron.json rootDir=electron 约束，electron/ 生产文件不可跨 rootDir 导入 xingmang/core/*；
@@ -133,7 +140,7 @@ export type NativeChatAccessScopeKind =
   | 'none'
 
 /**
- * 各权限档位的真实读写边界说明，供 DeepSeek / Claude / Codex 等适配器按实测与源码依据声明。
+ * 各权限档位的真实读写边界说明，供 DeepSeek / Claude / Codex 等实现按实测与源码依据声明。
  */
 export interface NativeChatPermissionBoundaryEntry {
   readonly mode: ChatPermissionMode
@@ -143,7 +150,7 @@ export interface NativeChatPermissionBoundaryEntry {
   readonly writeScopeDescription: string
   /** 实测或源码依据引用，例如具体实现文件或真机验收编号。 */
   readonly evidenceRef: string
-  /** 当读写范围可能越出当前项目目录（如 unconstrained-machine）时的诚实风险提示；受限时为 null。 */
+  /** 当读写范围可能越出当前项目目录时的诚实风险提示；受限时为 null。 */
   readonly unconstrainedWarning: string | null
 }
 
@@ -173,6 +180,7 @@ export interface NativeChatModelOption {
 export interface NativeChatReadOptionsInput {
   readonly projectFolder?: string
   readonly modelId?: string | null
+  readonly refresh?: boolean
   readonly signal?: AbortSignal
   readonly timeoutMs?: number
 }
@@ -198,10 +206,10 @@ export interface NativeChatOpenOrResumeSessionInput {
   readonly modelId?: string | null
   readonly reasoningEffort?: string | null
   readonly permissionMode?: ChatPermissionMode | null
-  /** 来自持久化记录或设置的已保存权限档位；缺失或失效时严格回落到 'ask'。 */
+  /** 来自持久化记录或设置的已保存权限档位；缺失或失效时严格回落到每次询问档位。 */
   readonly storedPermissionMode?: unknown
   readonly interactionMode?: ChatInteractionMode | null
-  /** 可选已有原生会话 ID，用于续接工具自身既有会话。 */
+  /** 可选已有会话编号，用于续接工具自身既有对话。 */
   readonly nativeSessionId?: string | null
   readonly sessionRevision?: number
   readonly signal?: AbortSignal
@@ -230,7 +238,7 @@ export interface NativeChatSessionHandle {
 }
 
 export interface NativeChatSendMessageInput {
-  /** 必填非空幂等请求 ID；相同 requestId 最多向上游执行一次。 */
+  /** 必填非空幂等请求编号；相同请求编号全局最多向上游执行一次。 */
   readonly requestId: string
   readonly nativeSessionId: string
   readonly text: string
@@ -238,7 +246,7 @@ export interface NativeChatSendMessageInput {
   readonly modelId?: string | null
   readonly reasoningEffort?: string | null
   readonly permissionMode?: ChatPermissionMode | null
-  /** 来自持久化记录或设置的已保存权限档位；缺失或失效时严格回落到 'ask'。 */
+  /** 来自持久化记录或设置的已保存权限档位；缺失或失效时严格回落到每次询问档位。 */
   readonly storedPermissionMode?: unknown
   readonly interactionMode?: ChatInteractionMode | null
   readonly attachments?: readonly ChatMessageAttachmentInput[]
@@ -262,13 +270,42 @@ export interface NativeChatAdapterSendMessageInput {
   readonly timeoutMs?: number
 }
 
-export interface NativeChatSendMessageResult {
+export interface NativeChatAdapterSendMessageResult {
   readonly requestId: string
   readonly nativeSessionId: string
   readonly turnId: string
-  readonly accepted: true
-  readonly deduplicated?: boolean
+  readonly accepted: boolean
 }
+
+export type NativeChatSendMessageResult =
+  | {
+      readonly accepted: true
+      readonly requestId: string
+      readonly nativeSessionId: string
+      readonly turnId: string
+      readonly modelId: string | null
+      readonly reasoningEffort: string | null
+      readonly permissionMode: ChatPermissionMode
+      readonly interactionMode: ChatInteractionMode | null
+      /** 当缺失或失效的权限档位退回默认安全档时记录原来的请求/存储值。 */
+      readonly requestedPermissionMode?: string | null
+      readonly deduplicated?: boolean
+    }
+  | {
+      readonly accepted: false
+      readonly reason: 'stopped' | 'turn-already-running'
+      readonly code: 'TURN_NOT_RUNNING' | 'TURN_ALREADY_RUNNING' | 'ACCOUNT_SWITCHED'
+      readonly requestId: string
+      readonly nativeSessionId: string
+      readonly turnId?: string
+      readonly customerMessage: string
+      readonly modelId?: string | null
+      readonly reasoningEffort?: string | null
+      readonly permissionMode?: ChatPermissionMode
+      readonly interactionMode?: ChatInteractionMode | null
+      readonly requestedPermissionMode?: string | null
+      readonly deduplicated?: boolean
+    }
 
 export interface NativeChatStopTurnInput {
   readonly nativeSessionId: string
@@ -282,6 +319,9 @@ export interface NativeChatStopTurnResult {
   readonly nativeSessionId: string
   readonly stoppedTurnId: string | null
   readonly abortedUpstream: boolean
+  readonly stopped?: boolean
+  readonly forced?: boolean
+  readonly timedOut?: boolean
 }
 
 export interface NativeChatRespondApprovalInput {
@@ -303,13 +343,25 @@ export interface NativeChatRespondApprovalResult {
 export interface NativeChatCloseOptions {
   readonly nativeSessionId?: string
   readonly timeoutMs?: number
-  readonly reason?: 'close' | 'shutdown' | 'account-switched'
+  readonly reason?: 'close' | 'shutdown' | 'account-switched' | 'stop-timeout'
 }
 
 export interface NativeChatCloseResult {
   readonly closed: boolean
   readonly forced: boolean
   readonly timedOut: boolean
+}
+
+export interface NativeChatAccountSwitchOptions {
+  readonly timeoutMs?: number
+}
+
+export interface NativeChatAccountSwitchResult {
+  readonly sessionRevision: number
+  readonly closedSessionIds: readonly string[]
+  readonly forcedSessionIds: readonly string[]
+  readonly timedOut: boolean
+  readonly forced: boolean
 }
 
 /**
@@ -357,6 +409,7 @@ export interface NativeChatActionStartedEvent {
   readonly toolName?: string
   readonly server?: string
   readonly arguments?: unknown
+  readonly detailsTruncated?: boolean
   readonly timestamp?: string
 }
 
@@ -372,6 +425,7 @@ export interface NativeChatActionCompletedEvent {
   readonly status: 'completed' | 'failed' | 'canceled'
   readonly output?: unknown
   readonly error?: string
+  readonly detailsTruncated?: boolean
   readonly timestamp?: string
 }
 
@@ -385,6 +439,7 @@ export interface NativeChatApprovalRequestedEvent {
   readonly summary: string
   readonly server?: string
   readonly arguments?: unknown
+  readonly detailsTruncated?: boolean
   readonly allowedDecisions: readonly NativeChatApprovalDecision[]
   readonly timestamp?: string
 }
@@ -443,11 +498,11 @@ export interface NativeChatProviderAdapter {
   readonly providerId: string
   readOptions(input?: NativeChatReadOptionsInput): Promise<NativeChatProviderOptions>
   openOrResumeSession(input: NativeChatAdapterOpenOrResumeSessionInput): Promise<NativeChatSessionHandle>
-  sendMessage(input: NativeChatAdapterSendMessageInput): Promise<NativeChatSendMessageResult>
+  sendMessage(input: NativeChatAdapterSendMessageInput): Promise<NativeChatAdapterSendMessageResult>
   stopTurn(input: NativeChatStopTurnInput): Promise<NativeChatStopTurnResult>
   respondApproval(input: NativeChatRespondApprovalInput): Promise<NativeChatRespondApprovalResult>
   close(options?: NativeChatCloseOptions): Promise<NativeChatCloseResult | void>
-  forceTerminate?(options?: NativeChatCloseOptions): Promise<void> | void
+  forceTerminate(options?: NativeChatCloseOptions): Promise<void> | void
   subscribe(listener: (event: NativeChatAdapterEvent) => void): UiUnsubscribe
 }
 
@@ -515,7 +570,6 @@ const CHAT_ERROR_CODE_EXHAUSTIVE: Record<ChatErrorCode, true> = {
 
 const UPSTREAM_CODE_TO_CHAT_ERROR: Readonly<Record<string, ChatErrorCode>> = {
   PERMISSION_MODE_REQUIRED: 'PERMISSION_MODE_UNSUPPORTED',
-  // CodexhostHostError codes
   privilegeRejected: 'BACKEND_GUARD_BLOCKED',
   bundleMissing: 'TOOL_NOT_INSTALLED',
   executableInvalid: 'TOOL_NOT_INSTALLED',
@@ -528,16 +582,20 @@ const UPSTREAM_CODE_TO_CHAT_ERROR: Readonly<Record<string, ChatErrorCode>> = {
   accountSwitched: 'ACCOUNT_SWITCHED',
   invalidRequest: 'INVALID_INPUT',
   internalError: 'PROVIDER_RESPONSE_FAILED',
-  // AppServer / RPC kinds & provider codes
   modelProviderNotConfigured: 'TOOL_NOT_CONFIGURED',
   contextWindowExceeded: 'CONTEXT_FULL',
   context_length_exceeded: 'CONTEXT_FULL',
   usageLimitExceeded: 'INSUFFICIENT_BALANCE',
   insufficient_quota: 'INSUFFICIENT_BALANCE',
+  insufficient_user_quota: 'INSUFFICIENT_BALANCE',
   insufficientBalance: 'INSUFFICIENT_BALANCE',
+  INSUFFICIENT_BALANCE: 'INSUFFICIENT_BALANCE',
   unauthorized: 'UNAUTHENTICATED',
   authentication_error: 'UNAUTHENTICATED',
   invalid_api_key: 'TOOL_NOT_CONFIGURED',
+  INVALID_API_KEY: 'TOOL_NOT_CONFIGURED',
+  API_KEY_DISABLED: 'TOOL_NOT_CONFIGURED',
+  API_KEY_EXPIRED: 'TOOL_NOT_CONFIGURED',
   modelNotFound: 'MODEL_UNAVAILABLE',
   model_not_found: 'MODEL_UNAVAILABLE',
   turnAlreadyRunning: 'TURN_ALREADY_RUNNING',
@@ -552,7 +610,6 @@ const UPSTREAM_CODE_TO_CHAT_ERROR: Readonly<Record<string, ChatErrorCode>> = {
   permissionModeUnsupported: 'PERMISSION_MODE_UNSUPPORTED',
   interactionModeUnsupported: 'INTERACTION_MODE_UNSUPPORTED',
   effortUnsupported: 'EFFORT_UNSUPPORTED',
-  // Node / network error codes
   ENOENT: 'TOOL_NOT_INSTALLED',
   EACCES: 'BACKEND_GUARD_BLOCKED',
   EPERM: 'BACKEND_GUARD_BLOCKED',
@@ -568,25 +625,28 @@ const UPSTREAM_CODE_TO_CHAT_ERROR: Readonly<Record<string, ChatErrorCode>> = {
   ABORT_ERR: 'TURN_NOT_RUNNING',
 }
 
-const DEFAULT_CUSTOMER_MESSAGE_BY_CODE: Readonly<Record<NativeChatErrorCode, string>> = {
+/**
+ * 面向客户展示的集中中文错误文案表；禁止泄露上游英文原文、路径或禁用词。
+ */
+export const NATIVE_CHAT_CUSTOMER_MESSAGES: Readonly<Record<NativeChatErrorCode, string>> = {
   UNAUTHENTICATED: '当前账号未登录或登录已过期，请重新登录后再试。',
-  ACCOUNT_SWITCHED: '账号或会话状态已切换，当前对话已失效。',
+  ACCOUNT_SWITCHED: '当前账号或会话状态已切换，当前对话已失效。',
   INVALID_INPUT: '请求参数有误，请检查后重试。',
   INSUFFICIENT_BALANCE: '当前账号可用余额或订阅额度不足，请先充值或调整扣费方式。',
   BACKEND_GUARD_BLOCKED: '当前操作未通过安全校验或策略拦截，无法继续执行。',
-  TOOL_NOT_INSTALLED: '当前对话工具尚未安装或缺少运行时文件，请先完成安装。',
-  TOOL_NOT_CONFIGURED: '当前对话工具尚未完成配置，请检查账号配置或自有凭据。',
-  PROVIDER_UNAVAILABLE: '当前对话工具服务暂不可用，请稍后再试。',
+  TOOL_NOT_INSTALLED: '当前对话工具尚未安装或缺少运行文件，请先完成安装。',
+  TOOL_NOT_CONFIGURED: '当前对话工具尚未完成配置，请检查当前账号配置或自有凭据。',
+  PROVIDER_UNAVAILABLE: '当前对话服务暂不可用，请稍后再试。',
   MODEL_UNAVAILABLE: '所选模型当前不可用，请重新选择受支持的模型。',
   EFFORT_UNSUPPORTED: '所选思考强度不被当前模型支持，请更换选项。',
-  PERMISSION_MODE_UNSUPPORTED: '当前工具不支持所选权限档位，请换选受支持的权限档位。',
-  PERMISSION_MODE_REQUIRED: '当前工具不支持默认询问档位（ask），请先选择受支持的权限档位后再发送。',
+  PERMISSION_MODE_UNSUPPORTED: '当前工具不支持所选权限档位，请重新选择受支持的权限档位。',
+  PERMISSION_MODE_REQUIRED: '当前工具不支持「每次询问」权限档位，请先选择受支持的权限档位后再发送。',
   INTERACTION_MODE_UNSUPPORTED: '当前工具不支持所选交互方式。',
   ATTACHMENT_IMAGES_UNSUPPORTED: '当前所选模型仅支持纯文字输入，无法附带图片发送。',
   ATTACHMENT_LIMIT_EXCEEDED: '附带文件数量或体积超出工具限制。',
   ATTACHMENT_NOT_FOUND: '指定的附件不存在或已失效，请重新添加。',
   SKILL_UNSUPPORTED: '当前对话工具不支持以该方式附带技能。',
-  CONVERSATION_NOT_FOUND: '未找到对应的原生对话会话，请重新打开会话后再试。',
+  CONVERSATION_NOT_FOUND: '未找到对应的活跃对话，请重新打开后再试。',
   TURN_ALREADY_RUNNING: '当前对话已有进行中的回答，请等待完成或先停止当前轮次。',
   TURN_NOT_RUNNING: '当前没有正在运行中的回答轮次。',
   TURN_MISMATCH: '操作目标轮次与当前活动轮次不一致，请刷新后重试。',
@@ -597,6 +657,39 @@ const DEFAULT_CUSTOMER_MESSAGE_BY_CODE: Readonly<Record<NativeChatErrorCode, str
   NATIVE_OPEN_UNSUPPORTED: '当前平台或工具暂不支持直接打开原生桌面应用。',
   UNSUPPORTED: '当前工具暂不支持该操作。',
 }
+
+export const NATIVE_CHAT_GUARD_MESSAGES = {
+  serviceClosed: '当前对话服务已关闭，无法继续操作。',
+  invalidSessionOptions: '会话参数格式有误。',
+  emptyProjectFolder: '项目目录不能为空。',
+  oldRevisionBlocked: '当前账号或会话版本已切换，无法打开旧版本对话。',
+  emptyRequestId: '发送消息必须提供非空的幂等请求编号。',
+  emptySessionId: '对话会话编号不能为空。',
+  invalidMessageText: '消息正文必须为文本字符串。',
+  emptyModelId: '所选模型编号不能为空。',
+  unsupportedModel: '当前工具不支持所选模型，请重新选择。',
+  imagesUnsupportedByModel: '当前所选模型仅支持文字输入，无法附带图片。',
+  unsupportedEffort: '当前模型不支持所选思考强度。',
+  unsupportedPermissionMode: '当前工具不支持所选权限档位，请重新选择受支持的权限档位。',
+  permissionModeRequired: NATIVE_CHAT_CUSTOMER_MESSAGES.PERMISSION_MODE_REQUIRED,
+  unsupportedInteractionMode: '当前工具不支持所选交互方式。',
+  missingUpstreamSessionId: '上游工具未返回有效的会话编号。',
+  mismatchedUpstreamPermission: '上游工具返回的权限档位与当前要求不一致，已拒绝使用并关闭对话。',
+  staleRequestAcrossAccount: '当前账号已切换，原请求编号已失效。',
+  duplicateRequestAcrossSession: '该请求编号已用于其他对话，请更换新的请求编号。',
+  stoppedBeforeUpstream: '该轮次已在发送前被停止。',
+  stoppedDuringSend: '该轮次已在发送期间被停止，未再继续执行。',
+  turnAlreadyRunning: NATIVE_CHAT_CUSTOMER_MESSAGES.TURN_ALREADY_RUNNING,
+  turnNotRunning: NATIVE_CHAT_CUSTOMER_MESSAGES.TURN_NOT_RUNNING,
+  conversationNotFound: '未找到对应的活跃对话。',
+  invalidStopInput: '停止参数格式有误。',
+  invalidApprovalInput: '授权响应参数格式有误。',
+  emptyApprovalIds: '会话编号与授权请求编号均不能为空。',
+  allowAlwaysUnsupported: '当前操作仅支持单次允许或拒绝，不支持始终允许。',
+  invalidApprovalDecision: '当前授权仅支持单次允许或拒绝。',
+  disallowedApprovalDecision: '当前工具未提供该授权选项，请重新选择允许或拒绝的可用项。',
+  approvalExpired: '该授权请求已过期或不属于当前活跃轮次，无需重复操作。',
+} as const
 
 const DEFAULT_ACTION_HINT_BY_CODE: Readonly<Partial<Record<NativeChatErrorCode, UiActionHint>>> = {
   UNAUTHENTICATED: 'sign-in',
@@ -658,7 +751,12 @@ function inferSpecificChatErrorCodeFromMessage(message: string): ChatErrorCode |
     return 'CONTEXT_FULL'
   }
   if (
-    lower.includes('insufficient balance')
+    lower.includes('insufficient_user_quota')
+    || lower.includes('用户额度不足')
+    || lower.includes('预扣费额度失败')
+    || lower.includes('订阅额度不足')
+    || lower.includes('insufficient account balance')
+    || lower.includes('insufficient balance')
     || lower.includes('insufficient_quota')
     || lower.includes('insufficient quota')
     || lower.includes('余额不足')
@@ -679,6 +777,7 @@ function inferSpecificChatErrorCodeFromMessage(message: string): ChatErrorCode |
   if (
     lower.includes('not configured')
     || lower.includes('missing api key')
+    || lower.includes('invalid api key')
     || lower.includes('尚未完成配置')
   ) {
     return 'TOOL_NOT_CONFIGURED'
@@ -757,8 +856,14 @@ export function mapErrorToNativeChatError(
     } else if (typeof rec.status === 'number' && Number.isFinite(rec.status)) {
       statusCode = rec.status
     }
-    if (typeof rec.customerMessage === 'string' && rec.customerMessage.trim()) {
-      explicitCustomerMessage = rec.customerMessage
+    if (
+      (error instanceof NativeChatAdapterError || rec.customerSafe === true)
+      && typeof rec.customerMessage === 'string'
+      && rec.customerMessage.trim()
+    ) {
+      explicitCustomerMessage = rec.customerMessage.trim()
+    } else if (typeof rec.customerMessage === 'string' && rec.customerMessage.trim() && rec.code === 'PERMISSION_MODE_REQUIRED') {
+      explicitCustomerMessage = rec.customerMessage.trim()
     }
     if (typeof rec.message === 'string' && rec.message.trim()) {
       rawMessage = rec.message
@@ -773,12 +878,42 @@ export function mapErrorToNativeChatError(
     rawMessage = error
   }
 
+  // 优先复用 electron/relay-quota-failure.ts 识别两站 401/402/403/429 配额与计费故障，避免误判为安全拦截。
+  const relayDetail = [
+    extractRelayErrorDetail(error),
+    rawMessage,
+    typeof rawCode === 'string' ? rawCode : '',
+    rawKind ?? '',
+  ].filter(Boolean).join(' ')
+  // Step 1 共享契约层尚未绑定账号站点域上下文，先兼容两站计费/额度格式；Step 2 接入站点上下文后按历史账号域收窄 classifySub2apiBillingFailure。
+  const sub2apiBilling = classifySub2apiBillingFailure(error)
+  const relayQuota = sub2apiBilling ?? (
+    statusCode !== undefined
+      ? classifyRelayQuotaFailure(statusCode, relayDetail)
+      : (/insufficient_user_quota|用户额度不足|预扣费额度失败|订阅额度不足|pre_consume_token_quota_failed|INSUFFICIENT_BALANCE|Insufficient account balance/i.test(relayDetail)
+          ? classifyRelayQuotaFailure(403, relayDetail)
+          : null)
+  )
+
+  if (relayQuota !== null) {
+    const code: ChatErrorCode =
+      relayQuota === 'keyInvalid' ? 'TOOL_NOT_CONFIGURED' : 'INSUFFICIENT_BALANCE'
+    const actionHint: UiActionHint =
+      explicitActionHint ?? (relayQuota === 'balance' ? 'topup' : relayQuota === 'keyLimit' ? 'configure-tool' : 'retry')
+    return {
+      code,
+      chatErrorCode: code,
+      customerMessage: explicitCustomerMessage ?? relayQuotaFailureMessages[relayQuota],
+      retryable: explicitRetryable ?? false,
+      actionHint,
+    }
+  }
+
   let code: NativeChatErrorCode
   let chatErrorCode: ChatErrorCode
 
   const inferredFromMessage =
     inferSpecificChatErrorCodeFromMessage(rawMessage)
-    ?? (explicitCustomerMessage ? inferSpecificChatErrorCodeFromMessage(explicitCustomerMessage) : null)
     ?? (typeof rawCode === 'string' ? inferSpecificChatErrorCodeFromMessage(rawCode) : null)
 
   if (rawCode === 'PERMISSION_MODE_REQUIRED') {
@@ -807,8 +942,9 @@ export function mapErrorToNativeChatError(
     code = chatErrorCode
   }
 
-  const candidateMessage = explicitCustomerMessage ?? (rawMessage ? rawMessage : DEFAULT_CUSTOMER_MESSAGE_BY_CODE[code])
-  const sanitizedMessage = redact(candidateMessage).trim() || DEFAULT_CUSTOMER_MESSAGE_BY_CODE[code]
+  // 上游原始错误消息绝不直接透传给客户；仅采用集中中文文案或显式受控客户文案。
+  const candidateMessage = explicitCustomerMessage ?? NATIVE_CHAT_CUSTOMER_MESSAGES[code]
+  const sanitizedMessage = redact(candidateMessage).trim() || NATIVE_CHAT_CUSTOMER_MESSAGES[code]
   const retryable = explicitRetryable ?? RETRYABLE_ERROR_CODES.has(code)
   const actionHint = explicitActionHint ?? DEFAULT_ACTION_HINT_BY_CODE[code]
 

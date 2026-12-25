@@ -1,8 +1,10 @@
 import {
   DEFAULT_UNCONSTRAINED_READ_WARNING,
+  type ChatPermissionMode,
   type NativeChatAdapterEvent,
   type NativeChatAdapterOpenOrResumeSessionInput,
   type NativeChatAdapterSendMessageInput,
+  type NativeChatAdapterSendMessageResult,
   type NativeChatApprovalDecision,
   type NativeChatCloseOptions,
   type NativeChatCloseResult,
@@ -13,7 +15,6 @@ import {
   type NativeChatReadOptionsInput,
   type NativeChatRespondApprovalInput,
   type NativeChatRespondApprovalResult,
-  type NativeChatSendMessageResult,
   type NativeChatSessionHandle,
   type NativeChatStopTurnInput,
   type NativeChatStopTurnResult,
@@ -58,7 +59,7 @@ export interface FakeTurnScript {
     readonly error?: NativeChatNormalizedError
   }
   readonly rejectWith?: unknown
-  /** 若为 true，在脚本结束或被 stop 后额外延迟吐出一条滞后事件，用于测试终态闸门。 */
+  /** 若设置，在脚本结束或被 stop 后额外延迟吐出滞后事件，用于测试终态闸门。 */
   readonly postStopLateEvents?: readonly DistributiveOmit<NativeChatAdapterEvent, 'nativeSessionId'>[]
 }
 
@@ -67,17 +68,25 @@ export interface FakeNativeChatAdapterConfig {
   readonly options?: Partial<NativeChatProviderOptions>
   readonly readOptionsError?: unknown
   readonly openError?: unknown
+  readonly openDelayMs?: number
+  readonly openPermissionModeOverride?: ChatPermissionMode | null
   readonly stopError?: unknown
+  readonly hangStopTurn?: boolean
+  readonly stopReturnsFalse?: boolean
   readonly respondApprovalError?: unknown
   readonly hangClose?: boolean
   readonly closeDelayMs?: number
   readonly closeError?: unknown
+  readonly closeReturnsFalse?: boolean
+  readonly hangForceTerminate?: boolean
+  readonly forceTerminateDelayMs?: number
+  readonly forceTerminateError?: unknown
   readonly defaultScript?: FakeTurnScript
   readonly scriptsByRequestId?: Readonly<Record<string, FakeTurnScript>>
   readonly onSendMessage?: (
     input: NativeChatAdapterSendMessageInput,
     controls: { emit: (event: NativeChatAdapterEvent) => void },
-  ) => Promise<NativeChatSendMessageResult | void> | FakeTurnScript | void
+  ) => Promise<NativeChatAdapterSendMessageResult | void> | FakeTurnScript | void
 }
 
 export interface FakeNativeChatAdapterCalls {
@@ -94,14 +103,21 @@ export interface FakeNativeChatAdapter extends NativeChatProviderAdapter {
   setOptions(next: Partial<NativeChatProviderOptions>): void
   setReadOptionsError(error: unknown | null): void
   setOpenError(error: unknown | null): void
+  setOpenPermissionModeOverride(mode: ChatPermissionMode | null): void
   setStopError(error: unknown | null): void
+  setHangStopTurn(hang: boolean): void
+  setStopReturnsFalse(returnsFalse: boolean): void
   setRespondApprovalError(error: unknown | null): void
   setHangClose(hang: boolean): void
   setCloseError(error: unknown | null): void
+  setCloseReturnsFalse(returnsFalse: boolean): void
+  setHangForceTerminate(hang: boolean): void
+  setForceTerminateError(error: unknown | null): void
   setScriptForRequest(requestId: string, script: FakeTurnScript): void
   getCalls(): FakeNativeChatAdapterCalls
   getAbortedTurns(): readonly { readonly nativeSessionId: string; readonly turnId: string | null; readonly reason?: string }[]
   getOrphanChildProcessCount(): number
+  getActiveSessionIds(): readonly string[]
   emitEvent(event: NativeChatAdapterEvent): void
   scheduleLateEvent(delayMs: number, event: NativeChatAdapterEvent): void
   disposeTimers(): void
@@ -209,16 +225,23 @@ export function createFakeNativeChatAdapter(
   let currentOptions = buildDefaultOptions(providerId, config.options)
   let readOptionsError: unknown = config.readOptionsError ?? null
   let openError: unknown = config.openError ?? null
+  let openPermissionModeOverride: ChatPermissionMode | null = config.openPermissionModeOverride ?? null
   let stopError: unknown = config.stopError ?? null
+  let hangStopTurn = Boolean(config.hangStopTurn)
+  let stopReturnsFalse = Boolean(config.stopReturnsFalse)
   let respondApprovalError: unknown = config.respondApprovalError ?? null
   let hangClose = Boolean(config.hangClose)
   let closeError: unknown = config.closeError ?? null
+  let closeReturnsFalse = Boolean(config.closeReturnsFalse)
+  let hangForceTerminate = Boolean(config.hangForceTerminate)
+  let forceTerminateError: unknown = config.forceTerminateError ?? null
 
   const listeners = new Set<(event: NativeChatAdapterEvent) => void>()
   const timers = new Set<ReturnType<typeof setTimeout>>()
   const sessions = new Map<string, {
     readonly nativeSessionId: string
     readonly projectFolder: string
+    readonly childPid: number
     activeTurnId: string | null
     aborted: boolean
   }>()
@@ -306,6 +329,9 @@ export function createFakeNativeChatAdapter(
     input: NativeChatAdapterOpenOrResumeSessionInput,
   ): Promise<NativeChatSessionHandle> {
     calls.openOrResumeSession.push(input)
+    if (config.openDelayMs && config.openDelayMs > 0) {
+      await new Promise<void>((resolve) => scheduleTimer(config.openDelayMs!, resolve))
+    }
     if (openError !== null && openError !== undefined) {
       throw openError
     }
@@ -315,13 +341,17 @@ export function createFakeNativeChatAdapter(
       ? input.nativeSessionId!.trim()
       : `${providerId}-session-${++sessionCounter}`
 
+    const existing = sessions.get(nativeSessionId)
+    const childPid = existing?.childPid ?? ++childPidCounter
+    simulatedChildPids.add(childPid)
+
     sessions.set(nativeSessionId, {
       nativeSessionId,
       projectFolder: input.projectFolder,
+      childPid,
       activeTurnId: null,
       aborted: false,
     })
-    simulatedChildPids.add(++childPidCounter)
 
     return {
       nativeSessionId,
@@ -329,7 +359,7 @@ export function createFakeNativeChatAdapter(
       projectFolder: input.projectFolder,
       modelId: input.modelId ?? null,
       reasoningEffort: input.reasoningEffort ?? null,
-      permissionMode: input.permissionMode,
+      permissionMode: openPermissionModeOverride ?? input.permissionMode,
       interactionMode: input.interactionMode ?? null,
     }
   }
@@ -481,12 +511,12 @@ export function createFakeNativeChatAdapter(
 
   async function sendMessage(
     input: NativeChatAdapterSendMessageInput,
-  ): Promise<NativeChatSendMessageResult> {
+  ): Promise<NativeChatAdapterSendMessageResult> {
     calls.sendMessage.push(input)
     let script = scriptsByRequestId.get(input.requestId) ?? config.defaultScript ?? {}
     if (config.onSendMessage) {
       const hookResult = await config.onSendMessage(input, { emit: emitEvent })
-      if (hookResult && 'accepted' in hookResult && hookResult.accepted) {
+      if (hookResult && 'accepted' in hookResult) {
         return hookResult
       }
       if (hookResult && !('accepted' in hookResult)) {
@@ -524,6 +554,17 @@ export function createFakeNativeChatAdapter(
     if (stopError !== null && stopError !== undefined) {
       throw stopError
     }
+    if (hangStopTurn) {
+      return await new Promise<NativeChatStopTurnResult>(() => undefined)
+    }
+    if (stopReturnsFalse) {
+      return {
+        nativeSessionId: input.nativeSessionId,
+        stoppedTurnId: input.turnId ?? sessions.get(input.nativeSessionId)?.activeTurnId ?? null,
+        abortedUpstream: false,
+        stopped: false,
+      }
+    }
     const session = sessions.get(input.nativeSessionId)
     const stoppedTurnId = input.turnId ?? session?.activeTurnId ?? null
     if (session) {
@@ -547,6 +588,7 @@ export function createFakeNativeChatAdapter(
       nativeSessionId: input.nativeSessionId,
       stoppedTurnId,
       abortedUpstream: true,
+      stopped: true,
     }
   }
 
@@ -581,15 +623,32 @@ export function createFakeNativeChatAdapter(
     if (config.closeDelayMs && config.closeDelayMs > 0) {
       await new Promise<void>((resolve) => scheduleTimer(config.closeDelayMs!, resolve))
     }
+    if (closeReturnsFalse) {
+      return {
+        closed: false,
+        forced: false,
+        timedOut: false,
+      }
+    }
     if (options.nativeSessionId) {
+      const target = sessions.get(options.nativeSessionId)
       sessions.delete(options.nativeSessionId)
-      const firstPid = simulatedChildPids.values().next().value
-      if (typeof firstPid === 'number') {
-        simulatedChildPids.delete(firstPid)
+      if (target) {
+        simulatedChildPids.delete(target.childPid)
+      }
+      for (const [approvalId, pending] of pendingApprovals.entries()) {
+        if (pending.nativeSessionId === options.nativeSessionId) {
+          pendingApprovals.delete(approvalId)
+          pending.resolve('deny')
+        }
       }
     } else {
       sessions.clear()
       simulatedChildPids.clear()
+      for (const [approvalId, pending] of pendingApprovals.entries()) {
+        pendingApprovals.delete(approvalId)
+        pending.resolve('deny')
+      }
       disposeTimers()
     }
     return {
@@ -601,17 +660,36 @@ export function createFakeNativeChatAdapter(
 
   async function forceTerminate(options: NativeChatCloseOptions = {}): Promise<void> {
     calls.forceTerminate.push(options)
+    if (forceTerminateError !== null && forceTerminateError !== undefined) {
+      throw forceTerminateError
+    }
+    if (hangForceTerminate) {
+      return await new Promise<void>(() => undefined)
+    }
+    if (config.forceTerminateDelayMs && config.forceTerminateDelayMs > 0) {
+      await new Promise<void>((resolve) => scheduleTimer(config.forceTerminateDelayMs!, resolve))
+    }
     if (options.nativeSessionId) {
+      const target = sessions.get(options.nativeSessionId)
       sessions.delete(options.nativeSessionId)
+      if (target) {
+        simulatedChildPids.delete(target.childPid)
+      }
+      for (const [approvalId, pending] of pendingApprovals.entries()) {
+        if (pending.nativeSessionId === options.nativeSessionId) {
+          pendingApprovals.delete(approvalId)
+          pending.resolve('deny')
+        }
+      }
     } else {
       sessions.clear()
+      simulatedChildPids.clear()
+      for (const [approvalId, pending] of pendingApprovals.entries()) {
+        pendingApprovals.delete(approvalId)
+        pending.resolve('deny')
+      }
+      disposeTimers()
     }
-    simulatedChildPids.clear()
-    for (const [approvalId, pending] of pendingApprovals.entries()) {
-      pendingApprovals.delete(approvalId)
-      pending.resolve('deny')
-    }
-    disposeTimers()
   }
 
   function subscribe(listener: (event: NativeChatAdapterEvent) => void): UiUnsubscribe {
@@ -650,8 +728,17 @@ export function createFakeNativeChatAdapter(
     setOpenError(error) {
       openError = error
     },
+    setOpenPermissionModeOverride(mode) {
+      openPermissionModeOverride = mode
+    },
     setStopError(error) {
       stopError = error
+    },
+    setHangStopTurn(hang) {
+      hangStopTurn = hang
+    },
+    setStopReturnsFalse(returnsFalse) {
+      stopReturnsFalse = returnsFalse
     },
     setRespondApprovalError(error) {
       respondApprovalError = error
@@ -662,12 +749,22 @@ export function createFakeNativeChatAdapter(
     setCloseError(error) {
       closeError = error
     },
+    setCloseReturnsFalse(returnsFalse) {
+      closeReturnsFalse = returnsFalse
+    },
+    setHangForceTerminate(hang) {
+      hangForceTerminate = hang
+    },
+    setForceTerminateError(error) {
+      forceTerminateError = error
+    },
     setScriptForRequest(requestId, script) {
       scriptsByRequestId.set(requestId, script)
     },
     getCalls: () => calls,
     getAbortedTurns: () => [...abortedTurns],
     getOrphanChildProcessCount: () => simulatedChildPids.size,
+    getActiveSessionIds: () => [...sessions.keys()],
     emitEvent,
     scheduleLateEvent,
     disposeTimers,
