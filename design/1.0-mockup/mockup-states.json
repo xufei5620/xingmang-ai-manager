@@ -1,0 +1,1670 @@
+{
+  "首页1_首页": {
+    "page": "home",
+    "script": ""
+  },
+  "首页2_选择厂商": {
+    "page": "home",
+    "script": "document.querySelector('[data-dd=\"vv\"]').click()"
+  },
+  "首页3_公告": {
+    "page": "home",
+    "script": "S.ann=true"
+  },
+  "首页4_账号菜单": {
+    "page": "home",
+    "script": "S.pop='menu'"
+  },
+  "首页5_消息": {
+    "page": "home",
+    "script": "S.pop='bell'"
+  },
+  "首页6_搜索": {
+    "page": "home",
+    "script": "S.pop='search'"
+  },
+  "首页7_新建对话": {
+    "page": "home",
+    "script": "S.pop='new'"
+  },
+  "状况1_网络断开": {
+    "page": "home",
+    "script": "doit(\"gs:net\")"
+  },
+  "状况2_服务维护": {
+    "page": "home",
+    "script": "doit(\"gs:mnt\")"
+  },
+  "状况3_余额不足": {
+    "page": "home",
+    "script": "doit(\"gs:low\")"
+  },
+  "状况4_登录过期": {
+    "page": "home",
+    "script": "doit(\"gs:exp0\")"
+  },
+  "状况5_页面加载失败": {
+    "page": "crash",
+    "script": ""
+  },
+  "状况6_余额读取失败": {
+    "page": "home",
+    "script": "doit(\"gs:nob\")"
+  },
+  "状况7_余额读取中": {
+    "page": "home",
+    "script": "doit(\"gs:balr\");S.gs=\"balr\""
+  },
+  "首页_深色": {
+    "page": "home",
+    "script": "S.theme='dark'"
+  },
+  "首页8_更换背景": {
+    "page": "home",
+    "script": "S.bx={d:4};draw();document.querySelector('[data-dd=\"bg\"]').click()"
+  },
+  "首页9_选择城市": {
+    "page": "home",
+    "script": "S.bx={d:4};draw();S.bg.cl=1;document.querySelector('[data-dd=\"bg\"]').click()"
+  },
+  "首页背景_1周一_折纸鸟": {
+    "page": "home",
+    "script": "S.bx={d:1}"
+  },
+  "首页背景_2周二_纸飞机": {
+    "page": "home",
+    "script": "S.bx={d:2}"
+  },
+  "首页背景_3周三_白鹤": {
+    "page": "home",
+    "script": "S.bx={d:3}"
+  },
+  "首页背景_4周四_纸鸢": {
+    "page": "home",
+    "script": "S.bx={d:4}"
+  },
+  "首页背景_5周五_晚霞": {
+    "page": "home",
+    "script": "S.bx={d:5}"
+  },
+  "首页背景_6周六_热气球": {
+    "page": "home",
+    "script": "S.bx={d:6}"
+  },
+  "首页背景_7周日_日出": {
+    "page": "home",
+    "script": "S.bx={d:7}"
+  },
+  "首页背景_时间1清晨": {
+    "page": "home",
+    "script": "S.bx={d:3,t:'dawn'}"
+  },
+  "首页背景_时间2傍晚": {
+    "page": "home",
+    "script": "S.bx={d:4,t:'dusk'}"
+  },
+  "首页背景_时间3夜晚": {
+    "page": "home",
+    "script": "S.bx={d:1,t:'night'}"
+  },
+  "首页背景_天气1雨": {
+    "page": "home",
+    "script": "S.bx={d:2,w:'rain'}"
+  },
+  "首页背景_天气2雪": {
+    "page": "home",
+    "script": "S.bx={d:6,w:'snow'};draw();for(let i=0;i<1100;i++)wxStep(.03)"
+  },
+  "首页背景_节日1圣诞": {
+    "page": "home",
+    "script": "S.bx={d:4,t:'night',f:'xmas'};draw();for(let i=0;i<1100;i++)wxStep(.03)"
+  },
+  "首页背景_节日2元旦": {
+    "page": "home",
+    "script": "S.bx={d:4,t:'night',f:'ny'}"
+  },
+  "首页背景_节日3春节": {
+    "page": "home",
+    "script": "S.bx={t:'night',f:'cny'}"
+  },
+  "首页背景_节日4中秋": {
+    "page": "home",
+    "script": "S.bx={t:'night',f:'moon'}"
+  },
+  "首页背景_深色1周六": {
+    "page": "home",
+    "script": "S.theme='dark';S.bx={d:6}"
+  },
+  "首页背景_深色2圣诞": {
+    "page": "home",
+    "script": "S.theme='dark';S.bx={d:2,f:'xmas'};draw();for(let i=0;i<1100;i++)wxStep(.03)"
+  },
+  "菜单_模型": {
+    "page": "home",
+    "script": "document.querySelector('[data-dd=\"vm\"]').click()"
+  },
+  "菜单_思考强度": {
+    "page": "home",
+    "script": "document.querySelector('[data-dd=\"ve\"]').click()"
+  },
+  "菜单_权限": {
+    "page": "home",
+    "script": "document.querySelector('[data-dd=\"vp\"]').click()"
+  },
+  "菜单_添加内容": {
+    "page": "home",
+    "script": "document.querySelector('[data-dd=\"va\"]').click()"
+  },
+  "菜单_上下文": {
+    "page": "home",
+    "script": "document.querySelector('[data-dd=\"vc\"]').click()"
+  },
+  "输入_附件": {
+    "page": "home",
+    "script": "S.at.home={f:[0,1],s:[],d:'陶艺课预约'};S.txt='你好'"
+  },
+  "菜单_工作文件夹": {
+    "page": "home",
+    "script": "document.querySelector('[data-dd=va]').click();document.querySelector('[data-act=\"va:dir\"]').click()"
+  },
+  "菜单_使用技能": {
+    "page": "home",
+    "script": "document.querySelector('[data-dd=va]').click();document.querySelector('[data-act=\"va:sk\"]').click()"
+  },
+  "菜单_语音输入": {
+    "page": "home",
+    "script": "document.querySelector('[data-dd=\"mk\"]').click()"
+  },
+  "菜单_正在听写": {
+    "page": "home",
+    "script": "S.spk=2;S.vo.on=1;S.txt='将'"
+  },
+  "提示条": {
+    "page": "home",
+    "script": "toast('语音包已删除，释放 241 MB|撤销')"
+  },
+  "登录1_登录": {
+    "page": "login",
+    "script": ""
+  },
+  "登录1_密码错误": {
+    "page": "login",
+    "script": "doit('sid:in:pwd:bad')"
+  },
+  "登录1_网络中断": {
+    "page": "login",
+    "script": "doit('sid:in:pwd:net')"
+  },
+  "登录2_注册": {
+    "page": "login",
+    "script": "doit('sim:reg')"
+  },
+  "登录2_注册_邮箱拼写提示": {
+    "page": "login",
+    "script": "doit('sim:reg');S.si.e='alex@gmial.com'"
+  },
+  "登录2_注册_邮箱已注册": {
+    "page": "login",
+    "script": "doit('sid:in:hit')"
+  },
+  "登录2_注册_填写信息": {
+    "page": "login",
+    "script": "doit('sid:new');S.nu.av={b:'pink'};S.nu.n='小满'"
+  },
+  "登录2_注册_验证码错误": {
+    "page": "login",
+    "script": "doit('sid:new:bad')"
+  },
+  "登录2_注册_重新发送": {
+    "page": "login",
+    "script": "doit('sid:new:late');S.nu.n='小满'"
+  },
+  "登录2_注册_注册后未登录": {
+    "page": "login",
+    "script": "doit('sid:in:made')"
+  },
+  "登录3_找回密码": {
+    "page": "login",
+    "script": "doit('sid:fp')"
+  },
+  "登录3_粘贴重置链接": {
+    "page": "login",
+    "script": "doit('sid:lnk')"
+  },
+  "登录3_重新发送": {
+    "page": "login",
+    "script": "doit('sid:lnk:late')"
+  },
+  "登录3_链接已过期": {
+    "page": "login",
+    "script": "doit('sid:lnk:bad')"
+  },
+  "登录3_设置新密码": {
+    "page": "login",
+    "script": "doit('sid:lnk');lnkin('https://example.com/user/reset?token=9f2c4be1a07d4c8e');S.pt.npw='taoyi2026'"
+  },
+  "登录4_两步验证": {
+    "page": "login",
+    "script": "doit('sid:2fa')"
+  },
+  "登录5_历史账号": {
+    "page": "login",
+    "script": "doit('sid:api')"
+  },
+  "登录6_退出后": {
+    "page": "home",
+    "script": "doit('outy')"
+  },
+  "登录6_已保存的密码不正确": {
+    "page": "login",
+    "script": "doit('sid:in:sv:bad')"
+  },
+  "登录_深色": {
+    "page": "login",
+    "script": "S.theme='dark';doit('sid:in:pwd')"
+  },
+  "登录2_深色": {
+    "page": "login",
+    "script": "S.theme='dark';doit('sid:new')"
+  },
+  "登录_验证码方式1_登录": {
+    "page": "login",
+    "script": "doit('scl:1')"
+  },
+  "登录_验证码方式2_输入验证码": {
+    "page": "login",
+    "script": "doit('scl:1');doit('sid:code')"
+  },
+  "登录_验证码方式3_验证码错误": {
+    "page": "login",
+    "script": "doit('scl:1');doit('sid:code:bad')"
+  },
+  "登录_验证码方式4_首次注册": {
+    "page": "login",
+    "script": "doit('scl:1');doit('sid:new');S.nu.av={b:'pink'};S.nu.n='小满'"
+  },
+  "登录_验证码方式5_设置新密码": {
+    "page": "login",
+    "script": "doit('scl:1');doit('sid:npw')"
+  },
+  "登录_验证码方式6_未设置密码": {
+    "page": "home",
+    "script": "S.cl=1;S.mi.pw=0;to('set-me')"
+  },
+  "首页_消息中心": {
+    "page": "msgs",
+    "script": ""
+  },
+  "账号1_账号资料": {
+    "page": "home",
+    "script": "to('set-me')"
+  },
+  "账号2_修改昵称": {
+    "page": "home",
+    "script": "to('set-me');doit('mno')"
+  },
+  "账号3_更换头像": {
+    "page": "home",
+    "script": "to('set-me');doit('avo')"
+  },
+  "账号3_上传照片": {
+    "page": "home",
+    "script": "to('set-me');S.avd={a:avc({s:'img/p_wheel.jpg',w:1100,h:733,z:1.3,x:.1,y:0})};S.pop='av'"
+  },
+  "账号4_修改密码": {
+    "page": "home",
+    "script": "to('set-me');doit('pwo');S.pt={pow:'12345678',pnw:'taoyi2026'}"
+  },
+  "账号4_忘记原密码": {
+    "page": "home",
+    "script": "to('set-me');doit('pwo');doit('pwk:lnk')"
+  },
+  "账号4_历史账号修改密码": {
+    "page": "home",
+    "script": "S.api=1;to('set-me');doit('pwo')"
+  },
+  "账号5_切换账号": {
+    "page": "home",
+    "script": "S.pop='acc'"
+  },
+  "账号6_退出登录": {
+    "page": "home",
+    "script": "S.pop='out'"
+  },
+  "账号7_注销账号": {
+    "page": "set-me",
+    "script": "doit(\"delac\")"
+  },
+  "账号_深色": {
+    "page": "home",
+    "script": "S.theme='dark';to('set-me')"
+  },
+  "历史对话": {
+    "page": "project",
+    "script": ""
+  },
+  "历史对话_更多操作": {
+    "page": "project",
+    "script": "$('[data-dd=\"hm:sale\"]').click()"
+  },
+  "历史对话_重命名": {
+    "page": "project",
+    "script": "S.hrn=\"sale\";S.fo=\"#hrn\""
+  },
+  "对话1_陶艺课预约": {
+    "page": "p-tao",
+    "script": ""
+  },
+  "对话2_网络中断": {
+    "page": "p-price",
+    "script": ""
+  },
+  "对话3_新对话": {
+    "page": "p-new",
+    "script": ""
+  },
+  "多AI分工01_拆分任务": {
+    "page": "home",
+    "script": "tmAct('tmx:week:think');"
+  },
+  "多AI分工02_任务清单": {
+    "page": "home",
+    "script": "tmAct('tmx:week:plan');"
+  },
+  "多AI分工03_更换AI": {
+    "page": "home",
+    "script": "tmAct('tmx:week:plan');S.dd={k:'ta:b',x:1040,y:390}"
+  },
+  "多AI分工04_补充要求": {
+    "page": "home",
+    "script": "tmAct('tmx:week:plan');S.tm.ev=[['u','评价只看差评'],['m','已添加到“整理客户评价”。']];S.tm.nt={b:'评价只看差评'}"
+  },
+  "多AI分工05_分配任务": {
+    "page": "home",
+    "script": "tmAct('tmx:week:run');S.tm.st={};S.tm.ev=[];S.tm.fl=[['m-a',1,0],['m-b',2,0],['m-c',3,0]];stage.classList.add('fz')"
+  },
+  "多AI分工06_进行中": {
+    "page": "home",
+    "script": "tmAct('tmx:week:run');"
+  },
+  "多AI分工07_删除待确认": {
+    "page": "home",
+    "script": "tmAct('tmx:week:ask');"
+  },
+  "多AI分工08_连接中断": {
+    "page": "home",
+    "script": "tmAct('tmx:week:cut');"
+  },
+  "多AI分工09_检查退回": {
+    "page": "home",
+    "script": "tmAct('tmx:week:back');S.tm.fl=[['m-c',1,1]];stage.classList.add('fz')"
+  },
+  "多AI分工10_交接到下一步": {
+    "page": "home",
+    "script": "tmAct('tmx:week:last');S.tm.st.d={s:'wait',p:0};S.tm.fl=[['a-d',1,0],['b-d',2,0],['c-d',3,0]];stage.classList.add('fz')"
+  },
+  "多AI分工11_完成": {
+    "page": "home",
+    "script": "tmAct('tmx:week:done');"
+  },
+  "多AI分工12_任务详情": {
+    "page": "home",
+    "script": "tmAct('tmx:week:done');tmAct('tms:c')"
+  },
+  "多AI分工13_由其他AI检查": {
+    "page": "home",
+    "script": "tmAct('tmx:week:done');tmAct('tms:c');S.dd={k:'tc:c',x:1120,y:460}"
+  },
+  "多AI分工14_文件": {
+    "page": "home",
+    "script": "tmAct('tmx:week:done');tmAct('tmt:2')"
+  },
+  "多AI分工15_撤销本次修改": {
+    "page": "home",
+    "script": "tmAct('tmx:week:undo');"
+  },
+  "多AI分工16_已撤销": {
+    "page": "home",
+    "script": "tmAct('tmx:week:done');tuni();tmAct('tmu:1')"
+  },
+  "多AI分工17_设为Bot": {
+    "page": "home",
+    "script": "tmAct('tmx:week:done');tmAct('tmbot')"
+  },
+  "多AI分工18_已启用的Bot": {
+    "page": "home",
+    "script": "tmAct('tmx:week:done');tmAct('tmbot');tmAct('tbgo');to('bt-week');document.querySelector('.toast')?.remove()"
+  },
+  "多AI分工19_已停止": {
+    "page": "home",
+    "script": "tmAct('tmx:week:stop');"
+  },
+  "多AI分工20_制作网页完成": {
+    "page": "home",
+    "script": "tmAct('tmx:web:done')"
+  },
+  "多AI分工21_照片整理完成": {
+    "page": "home",
+    "script": "tmAct('tmx:photo:done')"
+  },
+  "多AI分工22_记账工具进行中": {
+    "page": "home",
+    "script": "tmAct('tmx:book:run')"
+  },
+  "多AI分工23_历史对话的分工": {
+    "page": "p-tao",
+    "script": "S.sg['res-tao']=3"
+  },
+  "多AI分工24_查看命令": {
+    "page": "p-tao",
+    "script": "S.sg.cx=1"
+  },
+  "多AI分工25_大文件确认": {
+    "page": "home",
+    "script": "tmAct('tmx:video:ask')"
+  },
+  "多AI分工26_大文件无法撤销": {
+    "page": "home",
+    "script": "tmAct('tmx:video:undo')"
+  },
+  "多AI分工_深色1_任务清单": {
+    "page": "home",
+    "script": "S.theme='dark';tmAct('tmx:week:plan');"
+  },
+  "多AI分工_深色2_删除待确认": {
+    "page": "home",
+    "script": "S.theme='dark';tmAct('tmx:week:ask');"
+  },
+  "多AI分工_深色3_检查退回": {
+    "page": "home",
+    "script": "S.theme='dark';tmAct('tmx:week:back');"
+  },
+  "多AI分工_深色4_完成": {
+    "page": "home",
+    "script": "S.theme='dark';tmAct('tmx:week:done');"
+  },
+  "多AI分工_深色5_设为Bot": {
+    "page": "home",
+    "script": "S.theme='dark';tmAct('tmx:week:done');tmAct('tmbot')"
+  },
+  "对话_更多操作": {
+    "page": "p-tao",
+    "script": "$('[data-dd=\"tmm\"]').click()"
+  },
+  "应用中心": {
+    "page": "apps",
+    "script": ""
+  },
+  "应用中心_未连接邮箱": {
+    "page": "apps",
+    "script": "apAct('apx:0')"
+  },
+  "应用中心_添加作品": {
+    "page": "apps",
+    "script": "document.querySelector('.apy.add').click()"
+  },
+  "应用中心_深色": {
+    "page": "apps",
+    "script": "S.theme='dark'"
+  },
+  "电脑操控01_从首页开启": {
+    "page": "home",
+    "script": "S.cu.on=1;at('home').pc=1;S.txt='将订单表格录入进销存'"
+  },
+  "电脑操控02_请求允许": {
+    "page": "home",
+    "script": "doit('cuz:ask')"
+  },
+  "电脑操控03_操作中": {
+    "page": "home",
+    "script": "doit('cuz:run')"
+  },
+  "电脑操控04_动鼠标自动暂停": {
+    "page": "home",
+    "script": "doit('cuz:pause')"
+  },
+  "电脑操控05_提交前确认": {
+    "page": "home",
+    "script": "doit('cuz:sub')"
+  },
+  "电脑操控06_已停止": {
+    "page": "home",
+    "script": "doit('cuz:stop')"
+  },
+  "电脑操控07_禁止的应用": {
+    "page": "home",
+    "script": "doit('cuz:block')"
+  },
+  "电脑操控08_不允许": {
+    "page": "home",
+    "script": "doit('cuz:no');S.cr.im=1"
+  },
+  "电脑操控09_完成": {
+    "page": "home",
+    "script": "doit('cuz:done')"
+  },
+  "电脑操控_深色1_请求允许": {
+    "page": "home",
+    "script": "S.theme='dark';doit('cuz:ask')"
+  },
+  "电脑操控_深色2_操作中": {
+    "page": "home",
+    "script": "S.theme='dark';doit('cuz:run')"
+  },
+  "语音输入1_正在听写": {
+    "page": "home",
+    "script": "S.spk=2;S.vo={on:1,n:7,no:0,b:''};S.txt=VOT[6]"
+  },
+  "语音输入2_麦克风未授权": {
+    "page": "home",
+    "script": "S.spk=2;S.vo.no=1;draw();$('[data-dd=mk]').click()"
+  },
+  "应用1_智能编程": {
+    "page": "home",
+    "script": "to('c-tao')"
+  },
+  "应用1_智能编程_收起项目": {
+    "page": "home",
+    "script": "to('c-tao');S.pjo=0"
+  },
+  "应用1_智能编程_左栏收起": {
+    "page": "home",
+    "script": "S.cc=1;to('c-tao')"
+  },
+  "应用1_智能编程_一个AI": {
+    "page": "c-sale",
+    "script": "S.tb.sale=['cc']"
+  },
+  "应用1_智能编程_网页预览": {
+    "page": "home",
+    "script": "to('c-tao');S.rs.tao='web'"
+  },
+  "应用1_编程工具": {
+    "page": "code",
+    "script": "S.pjm=0"
+  },
+  "应用1_正在运行": {
+    "page": "home",
+    "script": "to('runs')"
+  },
+  "应用1_任务清单": {
+    "page": "home",
+    "script": "to('tasks')"
+  },
+  "应用1_合并请求": {
+    "page": "home",
+    "script": "to('pr')"
+  },
+  "应用1_远程电脑": {
+    "page": "home",
+    "script": "to('remote')"
+  },
+  "应用1_添加设备1_另一台电脑": {
+    "page": "home",
+    "script": "to('remote');doit('addpc')"
+  },
+  "应用1_添加设备2_服务器": {
+    "page": "home",
+    "script": "to('remote');doit('addpc');doit('rpk:1');Object.assign(S.rp,{h:'192.0.2.10',u:'deploy',w:'demo-pass',n:'门店服务器'})"
+  },
+  "应用1_添加设备3_密码错误": {
+    "page": "home",
+    "script": "to('remote');doit('rpz:er')"
+  },
+  "应用1_添加设备4_核对指纹": {
+    "page": "home",
+    "script": "to('remote');doit('rpz:fp')"
+  },
+  "应用1_添加设备5_已连接": {
+    "page": "home",
+    "script": "to('remote');doit('rpz:ok')"
+  },
+  "应用2_无限画布": {
+    "page": "home",
+    "script": "to('b-0')"
+  },
+  "应用2_全部画布": {
+    "page": "home",
+    "script": "to('b-all')"
+  },
+  "应用2_无限画布_更多操作": {
+    "page": "b-0",
+    "script": "$('[data-dd=cm]').click()"
+  },
+  "应用2_生成图片": {
+    "page": "home",
+    "script": "to('gen')"
+  },
+  "应用2_生成图片_未通过审核": {
+    "page": "gen",
+    "script": "S.gst=\"mod\""
+  },
+  "应用2_生成图片_失败": {
+    "page": "gen",
+    "script": "S.gst=\"bad\""
+  },
+  "应用2_生成视频": {
+    "page": "home",
+    "script": "to('video')"
+  },
+  "应用2_修改图片1_圈选": {
+    "page": "home",
+    "script": "to('edit')"
+  },
+  "应用2_修改图片2_裁剪": {
+    "page": "home",
+    "script": "to('edit');doit('edm:4')"
+  },
+  "应用2_修改图片3_已裁剪": {
+    "page": "home",
+    "script": "to('edit');doit('edm:4');S.ed.cd={...S.ed.c}"
+  },
+  "应用2_修改图片4_调整角度": {
+    "page": "home",
+    "script": "to('edit');doit('edm:5')"
+  },
+  "应用2_修改图片5_更换背景": {
+    "page": "home",
+    "script": "to('edit');doit('edm:1')"
+  },
+  "应用2_修改图片6_扩展画面": {
+    "page": "home",
+    "script": "to('edit');doit('edm:3')"
+  },
+  "应用2_修改图片_深色": {
+    "page": "home",
+    "script": "S.theme='dark';to('edit');doit('edm:0');S.ed.t='bru'"
+  },
+  "应用2_商品套图": {
+    "page": "home",
+    "script": "to('kit')"
+  },
+  "应用2_高清放大": {
+    "page": "home",
+    "script": "to('up')"
+  },
+  "应用2_我的素材": {
+    "page": "home",
+    "script": "to('asset')"
+  },
+  "应用2_我的素材_查看大图": {
+    "page": "asset",
+    "script": "doit(\"as:3\")"
+  },
+  "应用2_提示词库": {
+    "page": "home",
+    "script": "to('prompt')"
+  },
+  "应用2_画布模板": {
+    "page": "home",
+    "script": "to('tpl')"
+  },
+  "应用2_新建画布": {
+    "page": "home",
+    "script": "to('b-new')"
+  },
+  "应用2_创作助手1_打开": {
+    "page": "home",
+    "script": "to('b-0');S.hb={o:true,s:0,q:''}"
+  },
+  "应用2_创作助手2_规划": {
+    "page": "home",
+    "script": "to('b-0');S.hb={o:true,s:1,q:''}"
+  },
+  "应用2_创作助手3_添加到画布": {
+    "page": "home",
+    "script": "to('b-0');S.hb={o:true,s:2,q:''}"
+  },
+  "应用2_创作助手4_已生成": {
+    "page": "home",
+    "script": "to('b-0');S.hb={o:true,s:3,q:''}"
+  },
+  "应用3_AI群聊_1新建": {
+    "page": "apps",
+    "script": "to('gc');gscn('new')"
+  },
+  "应用3_AI群聊_2文件夹过大": {
+    "page": "apps",
+    "script": "to('gc');gscn('big')"
+  },
+  "应用3_AI群聊_2含密钥文件": {
+    "page": "apps",
+    "script": "to('gc');gscn('env')"
+  },
+  "应用3_AI群聊_3准备文件": {
+    "page": "apps",
+    "script": "to('gc');gscn('prep')"
+  },
+  "应用3_AI群聊_4进行中": {
+    "page": "apps",
+    "script": "to('gc');gscn('run')"
+  },
+  "应用3_AI群聊_5已完成": {
+    "page": "apps",
+    "script": "to('gc');gscn('done')"
+  },
+  "应用3_AI群聊_6已采用": {
+    "page": "apps",
+    "script": "to('gc');gscn('pick')"
+  },
+  "应用3_AI群聊_7文件冲突": {
+    "page": "apps",
+    "script": "to('gc');gscn('both')"
+  },
+  "应用3_AI群聊_8撤销结果": {
+    "page": "apps",
+    "script": "to('gc');gscn('undo')"
+  },
+  "应用3_AI群聊_9生成失败": {
+    "page": "apps",
+    "script": "to('gc');gscn('bad')"
+  },
+  "应用3_AI群聊_仅提问": {
+    "page": "apps",
+    "script": "to('gc');gscn('ask')"
+  },
+  "应用3_AI群聊_选择文件夹": {
+    "page": "apps",
+    "script": "to('gc');document.querySelector('.gfb').click()"
+  },
+  "应用3_AI群聊_展开对话": {
+    "page": "apps",
+    "script": "to('gc');gscn('done');S.gu[GHL[0][0]]=1;S.gg.每日销售报表=1"
+  },
+  "应用3_AI群聊_全屏查看": {
+    "page": "apps",
+    "script": "to('gc');gscn('done');S.gc.z='cc'"
+  },
+  "应用3_AI群聊_深色": {
+    "page": "apps",
+    "script": "S.theme='dark';to('gc');gscn('run');S.gu[GHL[0][0]]=1"
+  },
+  "应用4_邮件汇报_1未连接": {
+    "page": "apps",
+    "script": "apAct('apx:0');to('mail')"
+  },
+  "应用4_邮件汇报_2获取授权码": {
+    "page": "apps",
+    "script": "apAct('apx:0');mlAct('mlb:qq')"
+  },
+  "应用4_邮件汇报_3隐私过滤": {
+    "page": "apps",
+    "script": "apAct('apx:0');S.ml.bx=['qq'];S.ml.s=2;to('mail-add')"
+  },
+  "应用4_邮件汇报_4今日汇报": {
+    "page": "apps",
+    "script": "to('mail')"
+  },
+  "应用4_邮件汇报_5查看原文与回复": {
+    "page": "apps",
+    "script": "to('mail');mlAct('mlo:chen')"
+  },
+  "应用4_邮件汇报_6无重要邮件": {
+    "page": "apps",
+    "script": "to('mail');mlAct('mld:quiet')"
+  },
+  "应用4_邮件汇报_7连接失败": {
+    "page": "apps",
+    "script": "to('mail');mlAct('mld:code')"
+  },
+  "应用4_邮件汇报_8设置": {
+    "page": "apps",
+    "script": "to('mail');to('mail-set')"
+  },
+  "应用4_邮件汇报_设置_深色": {
+    "page": "apps",
+    "script": "S.theme='dark';to('mail');to('mail-set')"
+  },
+  "应用5_手机遥控": {
+    "page": "apps",
+    "script": "to('phone')"
+  },
+  "应用6_我的作品_记账": {
+    "page": "apps",
+    "script": "to('my-book')"
+  },
+  "应用6_我的作品_添加": {
+    "page": "p-sign",
+    "script": ""
+  },
+  "应用6_我的作品_报名表": {
+    "page": "apps",
+    "script": "S.my=['book','sign'];to('my-sign')"
+  },
+  "应用7_Bot_首次打开": {
+    "page": "apps",
+    "script": "btAct('bx:hi');to('bots');"
+  },
+  "应用7_Bot_全部Bot": {
+    "page": "apps",
+    "script": "to('bots');"
+  },
+  "应用7_Bot_执行中": {
+    "page": "apps",
+    "script": "btAct('bx:busy');to('bots');"
+  },
+  "应用7_Bot_深色": {
+    "page": "apps",
+    "script": "S.theme='dark';to('bots');"
+  },
+  "应用7_Bot_资讯1设置主题": {
+    "page": "apps",
+    "script": "to('bots');btAct('bx:news:new');to('bt-news')"
+  },
+  "应用7_Bot_资讯2今日资讯": {
+    "page": "apps",
+    "script": "to('bots');to('bt-news')"
+  },
+  "应用7_Bot_资讯3内容较少": {
+    "page": "apps",
+    "script": "to('bots');btAct('bx:news:few');to('bt-news')"
+  },
+  "应用7_Bot_资讯4补充执行": {
+    "page": "apps",
+    "script": "to('bots');btAct('bx:news:late');to('bt-news')"
+  },
+  "应用7_Bot_整理1选择文件夹": {
+    "page": "apps",
+    "script": "to('bots');btAct('bx:tidy:new');to('bt-tidy')"
+  },
+  "应用7_Bot_整理2确认清单": {
+    "page": "apps",
+    "script": "to('bots');to('bt-tidy')"
+  },
+  "应用7_Bot_整理3移动中": {
+    "page": "apps",
+    "script": "to('bots');btAct('bx:tidy:run');to('bt-tidy')"
+  },
+  "应用7_Bot_整理4已完成": {
+    "page": "apps",
+    "script": "to('bots');btAct('bx:tidy:done');to('bt-tidy')"
+  },
+  "应用7_Bot_整理5部分未还原": {
+    "page": "apps",
+    "script": "to('bots');btAct('bx:tidy:back');to('bt-tidy')"
+  },
+  "应用7_Bot_新建1描述需求": {
+    "page": "apps",
+    "script": "to('bots');S.bn={s:'say',k:'sale'};to('bt-new')"
+  },
+  "应用7_Bot_新建2配置": {
+    "page": "apps",
+    "script": "to('bots');btAct('bx:bn:scard');to('bt-new')"
+  },
+  "应用7_Bot_新建3试运行": {
+    "page": "apps",
+    "script": "to('bots');btAct('bx:bn:sdone');to('bt-new')"
+  },
+  "应用7_Bot_新建3口算题": {
+    "page": "apps",
+    "script": "to('bots');btAct('bx:bn:qdone');to('bt-new')"
+  },
+  "应用7_Bot_新建2_深色": {
+    "page": "apps",
+    "script": "S.theme='dark';to('bots');btAct('bx:bn:son');to('bt-new')"
+  },
+  "应用7_Bot_对账1已完成": {
+    "page": "apps",
+    "script": "to('bots');btAct('bx:sale:ok');to('bt-sale')"
+  },
+  "应用7_Bot_对账2待确认": {
+    "page": "apps",
+    "script": "to('bots');to('bt-sale')"
+  },
+  "应用7_Bot_对账3余额不足": {
+    "page": "apps",
+    "script": "to('bots');btAct('bx:sale:bal');to('bt-sale')"
+  },
+  "应用7_Bot_对账4执行失败": {
+    "page": "apps",
+    "script": "to('bots');btAct('bx:sale:bad');to('bt-sale')"
+  },
+  "应用7_Bot_对账5更换AI": {
+    "page": "apps",
+    "script": "to('bots');btAct('bx:sale:bad');to('bt-sale');S.dd={k:'btv:sale',x:380,y:150,u:0,r:1428}"
+  },
+  "应用7_Bot_对账6已暂停": {
+    "page": "apps",
+    "script": "to('bots');btAct('bx:sale:ok');to('bt-sale');btAct('boff:sale')"
+  },
+  "应用7_Bot_新建2授权文件": {
+    "page": "apps",
+    "script": "to('bots');btAct('bx:bn:son');to('bt-new')"
+  },
+  "应用7_Bot_对账2新文件待确认": {
+    "page": "apps",
+    "script": "to('bots');btAct('bx:sale:newf');to('bt-sale')"
+  },
+  "自动任务": {
+    "page": "auto",
+    "script": ""
+  },
+  "自动任务_新建任务": {
+    "page": "auto",
+    "script": "doit('rec:8')"
+  },
+  "自动任务_新建任务_填写中": {
+    "page": "auto",
+    "script": "doit(\"newauto\");S.ae.say=\"每天整理订单\";S.ae.dirt=1;draw()"
+  },
+  "技能插件": {
+    "page": "skill",
+    "script": ""
+  },
+  "技能插件_详情": {
+    "page": "skill",
+    "script": "doit('pdet:figma')"
+  },
+  "灵感广场": {
+    "page": "inspo",
+    "script": ""
+  },
+  "灵感广场_详情": {
+    "page": "inspo",
+    "script": "doit('ig:card')"
+  },
+  "AI智能体": {
+    "page": "tools",
+    "script": ""
+  },
+  "AI智能体_安装中": {
+    "page": "tools",
+    "script": "doit(\"tli:m0\");doit(\"tli:m1\");S.ins.m0.p=38;clearTimeout(itm)"
+  },
+  "AI智能体_工具详情": {
+    "page": "tools",
+    "script": "doit(\"tl:cx\")"
+  },
+  "AI智能体_工具详情_切换账号来源": {
+    "page": "tools",
+    "script": "doit(\"tl:cc\");doit(\"tls:cc:of\")"
+  },
+  "AI智能体_工具详情_卸载": {
+    "page": "tools",
+    "script": "doit(\"tl:cc\");S.tun=\"cc\""
+  },
+  "AI智能体_工具详情_安装中": {
+    "page": "tools",
+    "script": "doit(\"tl:agd\")"
+  },
+  "AI智能体_工具详情_空间不足": {
+    "page": "tools",
+    "script": "doit(\"tl:ag\")"
+  },
+  "AI智能体_工具详情_未安装": {
+    "page": "tools",
+    "script": "S.miss=\"ds\";doit(\"tl:ds\")"
+  },
+  "AI智能体_工具详情_更多工具": {
+    "page": "tools",
+    "script": "doit(\"tl:m0\")"
+  },
+  "AI智能体_工具详情_深色": {
+    "page": "tools",
+    "script": "S.theme=\"dark\";doit(\"tl:cx\")"
+  },
+  "帮助与客服1_首页": {
+    "page": "help",
+    "script": ""
+  },
+  "帮助与客服2_搜索问题": {
+    "page": "help",
+    "script": "S.hp.q=\"连不上网\""
+  },
+  "帮助与客服3_解决步骤": {
+    "page": "help-a",
+    "script": "S.hp.a=\"key\""
+  },
+  "帮助与客服4_服务异常": {
+    "page": "help",
+    "script": "S.svc=\"img\""
+  },
+  "帮助与客服5_联系客服": {
+    "page": "help",
+    "script": "doit(\"cs:paid\")"
+  },
+  "帮助与客服5_联系客服_诊断报告": {
+    "page": "help",
+    "script": "doit(\"cs:key\");S.cs0.pv=1;S.cs0.img=1"
+  },
+  "帮助与客服5_联系客服_已复制": {
+    "page": "help",
+    "script": "doit(\"cs:paid\");S.cs0.cp=1"
+  },
+  "帮助与客服_深色": {
+    "page": "help",
+    "script": "S.theme=\"dark\""
+  },
+  "检测修复1_检测中": {
+    "page": "check",
+    "script": "S.ck.st=\"run\";S.ck.n=9"
+  },
+  "检测修复2_需要处理": {
+    "page": "check",
+    "script": ""
+  },
+  "检测修复3_已修复": {
+    "page": "check",
+    "script": "S.ck.fx={proxy:1,key:1}"
+  },
+  "检测修复_深色": {
+    "page": "check",
+    "script": "S.theme=\"dark\""
+  },
+  "运行日志": {
+    "page": "log",
+    "script": "S.lg0.o=2"
+  },
+  "关闭窗口": {
+    "page": "home",
+    "script": "doit(\"quit\")"
+  },
+  "关闭窗口_托盘提醒": {
+    "page": "home",
+    "script": "doit(\"qmin\")"
+  },
+  "关闭窗口_托盘菜单": {
+    "page": "home",
+    "script": "doit(\"qmin\");doit(\"dkt\")"
+  },
+  "设置_余额充值": {
+    "page": "home",
+    "script": "to('set-pay')"
+  },
+  "设置_余额充值_自定义金额": {
+    "page": "set-pay",
+    "script": "S.amt=\"自定义金额\";S.am2=\"80\""
+  },
+  "设置_订阅套餐_1未订阅": {
+    "page": "home",
+    "script": "to('set-sub')"
+  },
+  "设置_订阅套餐_2使用中": {
+    "page": "home",
+    "script": "doit('sbs:on');to('set-sub')"
+  },
+  "设置_订阅套餐_3即将到期": {
+    "page": "home",
+    "script": "doit('sbs:soon');to('set-sub')"
+  },
+  "设置_订阅套餐_4额度用完": {
+    "page": "home",
+    "script": "doit('sbs:out');to('set-sub')"
+  },
+  "设置_订阅套餐_5已到期": {
+    "page": "home",
+    "script": "doit('sbs:end');to('set-sub')"
+  },
+  "设置_订阅套餐_6暂无套餐": {
+    "page": "home",
+    "script": "doit('nopl:1');to('set-sub')"
+  },
+  "设置_订阅套餐_深色": {
+    "page": "home",
+    "script": "S.theme='dark';doit('sbs:on');to('set-sub')"
+  },
+  "付款1_等待支付": {
+    "page": "set-pay",
+    "script": "doit(\"pay\");doit(\"pys:wait\")"
+  },
+  "付款2_支付成功": {
+    "page": "set-pay",
+    "script": "doit(\"pay\");doit(\"pys:ok\")"
+  },
+  "付款2_支付成功_返回对话": {
+    "page": "p-price",
+    "script": "doit(\"cutk:bal\");to(\"set-pay\");doit(\"pay\");doit(\"pys:ok\")"
+  },
+  "付款3_未到账": {
+    "page": "set-pay",
+    "script": "doit(\"pay\");doit(\"pys:late\")"
+  },
+  "付款4_失败": {
+    "page": "set-pay",
+    "script": "doit(\"pay\");doit(\"pys:err\")"
+  },
+  "付款5_订阅已开通": {
+    "page": "set-sub",
+    "script": "doit('buy');doit('pys:ok')"
+  },
+  "付款6_用余额购买订阅": {
+    "page": "set-sub",
+    "script": "S.balx='300.00';S.pw='余额'"
+  },
+  "充值码1_使用": {
+    "page": "set-pay",
+    "script": "doit(\"code\");S.cdo.v=\"XMAI-OLD-2026\";doit(\"cdgo\")"
+  },
+  "充值码2_已到账": {
+    "page": "set-pay",
+    "script": "doit(\"code\");S.cdo.v=\"XMAI-2026-8F3K\";doit(\"cdgo\")"
+  },
+  "设置_用量明细": {
+    "page": "home",
+    "script": "to('set-use')"
+  },
+  "邀请好友1_首页": {
+    "page": "invite",
+    "script": ""
+  },
+  "邀请好友2_新好友加入": {
+    "page": "invite",
+    "script": "doit(\"ivs:1\")"
+  },
+  "邀请好友3_暂无邀请": {
+    "page": "invite",
+    "script": "doit(\"ivs:2\")"
+  },
+  "邀请好友4_历史账号": {
+    "page": "invite",
+    "script": "doit(\"ivs:3\")"
+  },
+  "邀请好友5_更换背景和文字": {
+    "page": "invite",
+    "script": "doit(\"ivb:5\");S.vi.t=\"周末一起来试试\";draw()"
+  },
+  "邀请好友6_转入余额": {
+    "page": "invite",
+    "script": "doit(\"ivt\")"
+  },
+  "邀请好友6_转入余额_超出": {
+    "page": "invite",
+    "script": "doit(\"ivt\");S.vi.v=\"99\";doit(\"ivg\")"
+  },
+  "邀请好友7_入口": {
+    "page": "inspo",
+    "script": "$(\"[data-act=menu]\").click()"
+  },
+  "邀请好友_深色": {
+    "page": "invite",
+    "script": "S.theme=\"dark\""
+  },
+  "设置_API Key": {
+    "page": "home",
+    "script": "to('set-key')"
+  },
+  "设置_API Key_新建": {
+    "page": "set-key",
+    "script": "doit(\"nk\");S.nk.n=\"翻译软件\";S.nk.e=2"
+  },
+  "设置_API Key_已创建": {
+    "page": "set-key",
+    "script": "doit(\"nk\");S.nk.n=\"翻译软件\";doit(\"nkgo\")"
+  },
+  "设置_对话偏好": {
+    "page": "home",
+    "script": "to('set-ai')"
+  },
+  "设置_对话偏好_自定义指令": {
+    "page": "set-ai",
+    "script": "doit(\"edit\")"
+  },
+  "设置_电脑操控_1未启用": {
+    "page": "home",
+    "script": "to('set-pc')"
+  },
+  "设置_电脑操控_2下载组件": {
+    "page": "home",
+    "script": "to('set-pc');doit('cuz:dl')"
+  },
+  "设置_电脑操控_3下载失败": {
+    "page": "home",
+    "script": "to('set-pc');doit('cuz:err')"
+  },
+  "设置_电脑操控_4Mac授权": {
+    "page": "home",
+    "script": "to('set-pc');doit('cuz:mac')"
+  },
+  "设置_电脑操控_5管理员身份": {
+    "page": "home",
+    "script": "to('set-pc');doit('cuz:adm')"
+  },
+  "设置_电脑操控_6已启用": {
+    "page": "home",
+    "script": "to('set-pc');doit('cuz:on')"
+  },
+  "设置_电脑操控_7添加应用": {
+    "page": "home",
+    "script": "to('set-pc');doit('cuz:on');draw();$('[data-dd=cua]').click()"
+  },
+  "设置_电脑操控_深色": {
+    "page": "home",
+    "script": "S.theme='dark';to('set-pc');doit('cuz:on')"
+  },
+  "设置_通用设置": {
+    "page": "home",
+    "script": "to('set-gen')"
+  },
+  "设置_外观设置": {
+    "page": "home",
+    "script": "to('set-look')"
+  },
+  "设置_按键设置": {
+    "page": "home",
+    "script": "to('set-kbd')"
+  },
+  "设置_按键设置_语音快捷键": {
+    "page": "set-kbd",
+    "script": "doit(\"key\");S.hk.n=\"Ctrl Shift V\""
+  },
+  "设置_按键设置_麦克风未授权": {
+    "page": "home",
+    "script": "doit('vod:no');to('set-kbd')"
+  },
+  "设置_网络设置": {
+    "page": "home",
+    "script": "to('set-net')"
+  },
+  "设置_数据隐私": {
+    "page": "home",
+    "script": "to('set-data')"
+  },
+  "设置_数据隐私_配置备份": {
+    "page": "set-data",
+    "script": "doit(\"bak\");doit(\"bkq:1\")"
+  },
+  "设置_数据隐私_导出": {
+    "page": "set-data",
+    "script": "doit(\"exp\")"
+  },
+  "设置_数据隐私_导入": {
+    "page": "set-data",
+    "script": "doit(\"imp\");doit(\"ims\")"
+  },
+  "设置_数据隐私_用户协议": {
+    "page": "set-data",
+    "script": "doit(\"law:0\")"
+  },
+  "设置_版本更新": {
+    "page": "home",
+    "script": "to('set-ver')"
+  },
+  "设置_版本更新_1下载中": {
+    "page": "set-ver",
+    "script": "doit(\"uvs:down\")"
+  },
+  "设置_版本更新_2重启确认": {
+    "page": "set-ver",
+    "script": "doit(\"uvs:ready\");doit(\"update\")"
+  },
+  "设置_版本更新_3正在更新": {
+    "page": "set-ver",
+    "script": "S.uv.go=1;S.pop=\"upr\""
+  },
+  "设置_版本更新_4下载失败": {
+    "page": "set-ver",
+    "script": "doit(\"uvs:bad\")"
+  },
+  "设置_版本更新_5必须更新": {
+    "page": "home",
+    "script": "doit(\"uvs:must\")"
+  },
+  "设置_版本更新_6更新内容": {
+    "page": "set-ver",
+    "script": "doit(\"vers\")"
+  },
+  "设置_版本更新_卸载": {
+    "page": "set-ver",
+    "script": "doit(\"unin\")"
+  },
+  "返回1_消息里打开对话": {
+    "page": "home",
+    "script": "to(\"msgs\");to(\"p-order\")"
+  },
+  "返回2_应用到首页": {
+    "page": "home",
+    "script": "to('gen');to('home')"
+  },
+  "返回3_应用到技能插件": {
+    "page": "home",
+    "script": "to('code');to('skill')"
+  },
+  "返回4_设置里打开运行日志": {
+    "page": "home",
+    "script": "to(\"set-data\");to(\"log\")"
+  },
+  "返回5_新建任务找插件": {
+    "page": "auto",
+    "script": "doit(\"newauto\");S.ae.say=\"每天整理订单\";S.ae.dirt=1;to(\"skill\")"
+  },
+  "返回6_写到一半关闭": {
+    "page": "auto",
+    "script": "doit(\"newauto\");S.ae.say=\"每天整理订单\";S.ae.dirt=1;draw();shut()"
+  },
+  "返回7_再新建时恢复": {
+    "page": "auto",
+    "script": "doit(\"newauto\");S.ae.say=\"每天整理订单\";S.ae.dirt=1;shut();doit(\"newauto\")"
+  },
+  "返回8_付款中关闭": {
+    "page": "home",
+    "script": "to(\"set-pay\");doit(\"pay\");shut()"
+  },
+  "返回9_弹窗上打开客服": {
+    "page": "home",
+    "script": "to(\"set-pay\");doit(\"pay\");doit(\"cs:pay\")"
+  },
+  "返回10_必须更新时联系客服": {
+    "page": "home",
+    "script": "S.pop=\"must\";draw();doit(\"cs:up\")"
+  },
+  "返回11_网络检测": {
+    "page": "home",
+    "script": "to(\"set-net\");to(\"check\")"
+  },
+  "返回_深色": {
+    "page": "home",
+    "script": "S.theme=\"dark\";to(\"code\");to(\"skill\")"
+  },
+  "设置_用量明细_2近30天": {
+    "page": "set-use",
+    "script": "S.us.r='30';S.sg.umd=1"
+  },
+  "设置_用量明细_3使用记录": {
+    "page": "set-use",
+    "script": "S.us.tab=1"
+  },
+  "设置_用量明细_4展开一条": {
+    "page": "set-use",
+    "script": "S.us.tab=1;S.us.o='c0'"
+  },
+  "设置_用量明细_5按请求": {
+    "page": "set-use",
+    "script": "S.us.tab=1;S.us.r='30';S.sg.uvw=1;S.us.o=urq(UL[0])[1].id"
+  },
+  "设置_用量明细_6选择日期": {
+    "page": "set-use",
+    "script": "S.us.tab=1;S.us.r=[4,16];S.dd={k:'ur:us',x:415,y:140,r:1428}"
+  },
+  "设置_用量明细_7按AI筛选": {
+    "page": "set-use",
+    "script": "S.us.tab=1;S.us.r='30';S.us.a='cv'"
+  },
+  "设置_用量明细_8翻页": {
+    "page": "set-use",
+    "script": "S.us.tab=1;S.us.r='30';S.us.p=3;draw();document.querySelector('.dlg .dc').scrollTop=9999"
+  },
+  "设置_用量明细_9没有结果": {
+    "page": "set-use",
+    "script": "S.us.tab=1;S.us.q='会员海报'"
+  },
+  "设置_用量明细_状态1加载中": {
+    "page": "set-use",
+    "script": "S.us.tab=1;S.bsim='load'"
+  },
+  "设置_用量明细_状态2加载失败": {
+    "page": "set-use",
+    "script": "S.us.tab=1;S.bsim='err'"
+  },
+  "设置_用量明细_状态3暂无记录": {
+    "page": "set-use",
+    "script": "S.bsim='none'"
+  },
+  "设置_用量明细_深色": {
+    "page": "set-use",
+    "script": "S.theme='dark';S.us.tab=1;S.us.r='30'"
+  },
+  "设置_订单发票_1订单": {
+    "page": "set-bill",
+    "script": ""
+  },
+  "设置_订单发票_2订单详情": {
+    "page": "set-bill",
+    "script": "S.os.o=OL[1].no"
+  },
+  "设置_订单发票_3按状态筛选": {
+    "page": "set-bill",
+    "script": "S.dd={k:'ob',x:640,y:140,r:1428}"
+  },
+  "设置_订单发票_深色": {
+    "page": "set-bill",
+    "script": "S.theme='dark';S.os.o=OL[5].no"
+  },
+  "发票01_发票页": {
+    "page": "set-fp",
+    "script": ""
+  },
+  "发票02_申请单": {
+    "page": "set-fp",
+    "script": "fpAct('fpo')"
+  },
+  "发票03_展开某月订单": {
+    "page": "set-fp",
+    "script": "fpAct('fpo');fpAct('fpop:202612');fpAct('fpsm:202610')"
+  },
+  "发票04_选择抬头": {
+    "page": "set-fp",
+    "script": "fpAct('fpo');S.dd={k:'fpt',x:760,y:400,r:1012}"
+  },
+  "发票05_抬头管理": {
+    "page": "set-fp",
+    "script": "fpAct('fpl')"
+  },
+  "发票06_新增抬头": {
+    "page": "set-fp",
+    "script": "fpAct('fpn:l')"
+  },
+  "发票07_粘贴自动填写": {
+    "page": "set-fp",
+    "script": "fpAct('fpn:l');S.fp.e.raw='名称：青禾陶艺工作室（示例）\\n税号：91360200MA0000000X\\n地址、电话：江西省景德镇市示例路 8 号 0798-1234567\\n开户行及账号：示例银行景德镇支行 6222 0000 0000 0000';Object.assign(S.fp.e,fpread(S.fp.e.raw),{hit:6,mo:1})"
+  },
+  "发票08_税号有误": {
+    "page": "set-fp",
+    "script": "fpAct('fpn:l');Object.assign(S.fp.e,{n:'青禾陶艺工作室（示例）',x:'91360200MA000000X',bl:1})"
+  },
+  "发票09_待审核": {
+    "page": "set-fp",
+    "script": "fpAct('fpz:wait')"
+  },
+  "发票10_已开具": {
+    "page": "set-fp",
+    "script": "S.fp.o=S.fp.L[0].id"
+  },
+  "发票11_未通过": {
+    "page": "set-fp",
+    "script": "fpAct('fpz:bad')"
+  },
+  "发票12_申请重开": {
+    "page": "set-fp",
+    "script": "fpAct('fpr:'+S.fp.L[0].id)"
+  },
+  "发票13_暂无记录": {
+    "page": "set-fp",
+    "script": "S.bsim='none'"
+  },
+  "发票14_订单里开发票": {
+    "page": "set-bill",
+    "script": "S.os.o=OL[1].no"
+  },
+  "发票15_付款成功后开票": {
+    "page": "set-pay",
+    "script": "payo({a:100,w:'支付宝'});payk()"
+  },
+  "发票16_需修改": {
+    "page": "set-fp",
+    "script": "fpAct('fpz:fix')"
+  },
+  "发票17_需修改的提醒": {
+    "page": "home",
+    "script": "fpAct('fpz:fix');S.set='';to('msgs')"
+  },
+  "发票18_已红冲": {
+    "page": "set-fp",
+    "script": "fpAct('fpz:red')"
+  },
+  "发票19_未满最低金额": {
+    "page": "set-fp",
+    "script": "fpAct('fpz:low')"
+  },
+  "发票20_申请单_未满最低金额": {
+    "page": "set-fp",
+    "script": "fpAct('fpo:'+OL[2].no)"
+  },
+  "发票21_申请单_专用发票": {
+    "page": "set-fp",
+    "script": "Object.assign(S.fp.T[0],{ad:'江西省景德镇市示例路 8 号',tl:'0798-1234567',bk:'示例银行景德镇支行',ac:'6222000000000000'});fpAct('fpo');fpAct('fpty:1')"
+  },
+  "发票22_补充开票信息": {
+    "page": "set-fp",
+    "script": "fpAct('fpo');fpAct('fpty:1')"
+  },
+  "发票23_仅支持普通发票": {
+    "page": "set-fp",
+    "script": "fpAct('fpz:base')"
+  },
+  "发票24_申请单_仅支持普通发票": {
+    "page": "set-fp",
+    "script": "fpAct('fpz:base');fpAct('fpo')"
+  },
+  "发票_深色1_发票页": {
+    "page": "set-fp",
+    "script": "S.theme='dark';S.fp.o=S.fp.L[0].id"
+  },
+  "发票_深色2_申请单": {
+    "page": "set-fp",
+    "script": "S.theme='dark';fpAct('fpo');fpAct('fpop:202612')"
+  },
+  "发票_深色3_新增抬头": {
+    "page": "set-fp",
+    "script": "S.theme='dark';fpAct('fpn:l')"
+  },
+  "第一次打开01_首页安装中": {
+    "page": "home",
+    "script": "f1go(36);clearTimeout(itm)"
+  },
+  "第一次打开02_选好任务附示例数据": {
+    "page": "home",
+    "script": "f1go(36);clearTimeout(itm);S.txt=IDEA[0][2];at('home').m=F1S.week[0]"
+  },
+  "第一次打开03_等待Windows授权": {
+    "page": "home",
+    "script": "f1go(36);clearTimeout(itm);f1set('ua')"
+  },
+  "第一次打开04_网络中断": {
+    "page": "home",
+    "script": "f1go(36);clearTimeout(itm);f1set('net')"
+  },
+  "第一次打开05_被安全软件拦截": {
+    "page": "home",
+    "script": "f1go(36);clearTimeout(itm);f1set('av')"
+  },
+  "第一次打开06_空间不足": {
+    "page": "home",
+    "script": "f1go(36);clearTimeout(itm);f1set('disk')"
+  },
+  "第一次打开07_安装完成": {
+    "page": "home",
+    "script": "f1go(80);clearTimeout(itm);S.no1=['cx','cc','gk','ag'];S.ins={};S.f1={ok:'ds',t:performance.now()+2300}"
+  },
+  "第一次打开08_安装前已发送": {
+    "page": "home",
+    "script": "f1go(80);clearTimeout(itm);S.txt=IDEA[0][2];at('home').m=F1S.week[0];doit('start')"
+  },
+  "第一次打开09_修改和补充": {
+    "page": "home",
+    "script": "f1go(80);clearTimeout(itm);S.txt=IDEA[0][2];at('home').m=F1S.week[0];doit('start');S.nw.q.push('销售额按商品分类');S.nw.ed=0"
+  },
+  "第一次打开10_安装中先充值": {
+    "page": "home",
+    "script": "f1go(80);clearTimeout(itm);S.txt=IDEA[0][2];at('home').m=F1S.week[0];doit('start');S.balx='100.00'"
+  },
+  "第一次打开11_未获得授权": {
+    "page": "home",
+    "script": "f1go(80);clearTimeout(itm);S.txt=IDEA[0][2];at('home').m=F1S.week[0];doit('start');f1set('uac')"
+  },
+  "第一次打开12_被安全软件拦截": {
+    "page": "home",
+    "script": "f1go(80);clearTimeout(itm);S.txt=IDEA[0][2];at('home').m=F1S.week[0];doit('start');f1set('av')"
+  },
+  "第一次打开13_余额不足": {
+    "page": "home",
+    "script": "f1go(80);clearTimeout(itm);S.txt=IDEA[0][2];at('home').m=F1S.week[0];doit('start');f1set('bal')"
+  },
+  "第一次打开14_充值后由您发送": {
+    "page": "home",
+    "script": "f1go(80);clearTimeout(itm);S.txt=IDEA[0][2];at('home').m=F1S.week[0];doit('start');f1set('bal');S.balx='100.00'"
+  },
+  "第一次打开15_选择文件夹或示例": {
+    "page": "home",
+    "script": "f1go(80);clearTimeout(itm);S.txt=IDEA[0][2];doit('start');S.balx='100.00';S.no1=['cx','cc','gk','ag'];S.ins={};f1send(S.nw)"
+  },
+  "第一次打开16_任务清单": {
+    "page": "home",
+    "script": "f1go(80);clearTimeout(itm);S.txt=IDEA[0][2];at('home').m=F1S.week[0];doit('start');S.balx='100.00';S.no1=['cx','cc','gk','ag'];S.ins={};f1send(S.nw);S.tm.s='plan'"
+  },
+  "第一次打开17_安装其他AI": {
+    "page": "home",
+    "script": "f1go(80);clearTimeout(itm);S.txt=IDEA[0][2];at('home').m=F1S.week[0];doit('start');S.balx='100.00';S.no1=['cx','cc','gk','ag'];S.ins={};f1send(S.nw);S.tm.s='plan';insq(f1ms());S.ins.cc.p=58;S.ins.cc.w=0;clearTimeout(itm)"
+  },
+  "第一次打开18_第一个结果": {
+    "page": "home",
+    "script": "f1go(80);clearTimeout(itm);S.txt=IDEA[0][2];at('home').m=F1S.week[0];doit('start');S.balx='100.00';S.no1=['cx','cc','gk','ag'];S.ins={};f1send(S.nw);S.tm.s='plan';tmcl();tks().forEach(x=>{tset(x[0],'ok',3);S.tm.v[x[0]]='ds';S.tm.ev.push(['ok',x[0]])});S.tm.ck=0;S.tm.s='done';S.tm.tb=1"
+  },
+  "第一次打开19_离开首页仍有进度": {
+    "page": "home",
+    "script": "f1go(36);clearTimeout(itm);to('inspo')"
+  },
+  "第一次打开20_历史对话等待安装": {
+    "page": "home",
+    "script": "f1go(36);clearTimeout(itm);S.txt=IDEA[0][2];at('home').m=F1S.week[0];doit('start');to('project');S.fr=null"
+  },
+  "第一次打开21_处理步骤": {
+    "page": "home",
+    "script": "f1go(36);clearTimeout(itm);helpAct('ha:avblk')"
+  },
+  "第一次打开22_默认AI未开通": {
+    "page": "home",
+    "script": "S.dsn=1;S.dk=0;f1go(36);clearTimeout(itm);f1set('ok')"
+  },
+  "第一次打开23_发送失败": {
+    "page": "home",
+    "script": "f1go(80);clearTimeout(itm);S.txt=IDEA[0][2];at('home').m=F1S.week[0];doit('start');f1set('fsvc')"
+  },
+  "第一次打开24_发送时网络中断": {
+    "page": "home",
+    "script": "f1go(80);clearTimeout(itm);S.txt=IDEA[0][2];at('home').m=F1S.week[0];doit('start');f1set('fnet')"
+  },
+  "旧版升级1_提示安装配置的新位置": {
+    "page": "home",
+    "script": "f1up()"
+  },
+  "旧版升级2_AI智能体": {
+    "page": "home",
+    "script": "f1up();f1Act('upv')"
+  },
+  "第一次打开_深色1_首页": {
+    "page": "home",
+    "script": "S.theme='dark';f1go(36);clearTimeout(itm)"
+  },
+  "第一次打开_深色2_安装前已发送": {
+    "page": "home",
+    "script": "S.theme='dark';f1go(80);clearTimeout(itm);S.txt=IDEA[0][2];at('home').m=F1S.week[0];doit('start')"
+  },
+  "第一次打开_深色3_空间不足": {
+    "page": "home",
+    "script": "S.theme='dark';f1go(36);clearTimeout(itm);f1set('disk')"
+  },
+  "旧版升级_深色": {
+    "page": "home",
+    "script": "S.theme='dark';f1up()"
+  },
+  "停下1_Bot运行满1小时": {
+    "page": "home",
+    "script": "S.bt.on=1;S.bt.st.sale='hour';to('bt-sale');S.fr=null"
+  },
+  "停下2_Bot连续3次未完成": {
+    "page": "home",
+    "script": "S.bt.on=1;S.bt.st.sale='bad';to('bt-sale');S.fr=null"
+  },
+  "停下3_全部Bot待处理": {
+    "page": "home",
+    "script": "S.bt.on=1;S.bt.st.sale='hour';to('bots');S.fr=null"
+  },
+  "停下4_自动任务记录": {
+    "page": "home",
+    "script": "to('auto');S.fr=null;draw();document.querySelector('[data-k=au]').scrollTop=9999"
+  },
+  "停下5_生成图片排队中": {
+    "page": "home",
+    "script": "S.gst='queue';to('gen');S.fr=null"
+  }
+}

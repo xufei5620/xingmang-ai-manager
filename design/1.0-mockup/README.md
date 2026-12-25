@@ -14,3 +14,5 @@ tar -xf ../mockup.tar -C ../mockup
 ```
 
 里面的人名、金额、邮件、订单都是示例。`fonts/` 是 Fontsource 打包的 Inter、JetBrains Mono、Noto Sans SC、Noto Serif SC，都是 OFL 许可，许可证在各自文件夹里。各家标志归各自的公司。
+
+`mockup-states.json` 和 `mockup-pages.md` 是跟这份源码对应的画面清单和分批表，以这里的为准，照抄到 `xingmang/panels/testing/` 用。

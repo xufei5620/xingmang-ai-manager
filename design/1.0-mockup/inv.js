@@ -25,7 +25,7 @@ function invAct(a){const [v,k]=a.split(':'),o=S.vi,D=()=>{draw();return 1}
  if(a=='ivup'){toast('选择一张图片作为背景');return 1}
  if(v=='ivb'){o.bg=+k;return D()} if(a=='ivt'){o.v=o.a.toFixed(2);o.er='';S.pop='ivt';S.fo=o.his?'':'#ivv';return D()} if(a=='iva'){o.v=o.a.toFixed(2);o.er='';S.fo='#ivv';return D()}
  if(a=='ivg'){const n=o.his?o.a:Math.round(+o.v*100)/100;if(!(n>0)){o.er='请输入金额';S.fo='#ivv';return D()}if(n>o.a){o.er='不能超过可用返利';S.fo='#ivv';return D()}S.balx=(+balv()+n).toFixed(2);o.a=Math.round((o.a-n)*100)/100;S.pop='';draw();toast(`已转入 ¥${n.toFixed(2)}`);return 1}
- if(v=='ivs'){Object.assign(o,[{n:3,a:12,h:36,his:0,nw:0},{n:4,a:15,h:39,his:0,nw:1},{n:0,a:0,h:0,his:0,nw:0},{n:3,a:12,h:36,his:1,nw:0}][k]);o.k=+k;return D()}
+ if(v=='ivs'){S.api=+(k==3);Object.assign(o,[{n:3,a:12,h:36,his:0,nw:0},{n:4,a:15,h:39,his:0,nw:1},{n:0,a:0,h:0,his:0,nw:0},{n:3,a:12,h:36,his:1,nw:0}][k]);o.k=+k;return D()}
  return 0}
 document.addEventListener('input',e=>{const o=S.vi;if(e.target.id=='ivx'){o.t=e.target.value;$('#ivm').textContent=o.t||'\u00a0';$('#ivz').textContent=o.t.length+'/16'}if(e.target.id=='ivv'){o.v=e.target.value;if(o.er){o.er='';draw()}else $('#ivaf').textContent=ivaf(+o.v||0)}})
 const ivalt=()=>`<div class="alt" style="left:560px"><span>邀请</span>${['已邀请','新好友加入','暂无邀请','历史账号'].map((t,i)=>`<button class="${i==(S.vi.k||0)?'on':''}" style="width:auto;padding:0 11px" ${act('ivs:'+i)}>${t}</button>`).join('')}</div>`
