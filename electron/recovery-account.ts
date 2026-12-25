@@ -1,3 +1,4 @@
+import fs from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import type { ActiveIdentityReader } from './active-identity'
@@ -9,6 +10,7 @@ import {
 import {
   assertRecoveryPath, ensureRecoveryDirectory, ownershipProbeRoot, readRecoveryFile, recoveryDirectoryExists, writeRecoveryJson,
 } from './recovery-files'
+import { activeRelocatedFolderPolicy } from './relocated-folders'
 import { tryRecoveryLock } from './recovery-lock'
 import { readRecoveryIndex, recoveryRecordPath, type RecoveryIndex } from './recovery-record-index'
 import { listRecoveryImages, readRecoverySources, type RecoverySources } from './recovery-sources'
@@ -54,11 +56,37 @@ export interface RecoveryAccountOptions {
   media?: RecoveryRootOptions
 }
 
+function directoryIdentity(dir: string): fs.BigIntStats | null {
+  const stats = fs.lstatSync(dir, { bigint: true, throwIfNoEntry: false }) ?? null
+  if (!stats) return null
+  requireEvidence(stats.isDirectory())
+  return stats
+}
+
+function sameDirectoryIdentity(left: fs.BigIntStats | null, right: fs.BigIntStats | null): boolean {
+  return left !== null && right !== null && left.isDirectory() && right.isDirectory()
+    && left.dev === right.dev && left.ino === right.ino
+}
+
+function inboxChainDirectories(userData: string, realmId: string, ownerId: string): string[] {
+  const base = path.join(userData, 'recovery-inbox')
+  const v1 = path.join(base, 'v1')
+  const realm = path.join(v1, realmId)
+  return [base, v1, realm, path.join(realm, 'user-' + ownerId)]
+}
+
 // Before login probe only the realm. Once authenticated, check one owner in it.
 export function probeRecoveryOwnership(userData: string, suffix: string): 'inbox' | 'media' | 'classic' {
   const root = ownershipProbeRoot(userData)
-  if (recoveryDirectoryExists(path.join(root, 'recovery-inbox', suffix))) return 'inbox'
-  if (recoveryDirectoryExists(path.join(root, 'media-roots', suffix))) return 'media'
+  assertRecoveryPath(root)
+  if (recoveryDirectoryExists(path.join(root, 'recovery-inbox', suffix))) {
+    requireEvidence(ownershipProbeRoot(userData) === root)
+    return 'inbox'
+  }
+  if (recoveryDirectoryExists(path.join(root, 'media-roots', suffix))) {
+    requireEvidence(ownershipProbeRoot(userData) === root)
+    return 'media'
+  }
   if (root !== userData) requireEvidence(recoveryDirectoryExists(root) && ownershipProbeRoot(userData) === root)
   return 'classic'
 }
@@ -76,19 +104,62 @@ export function createRecoveryAccount(options: RecoveryAccountOptions) {
     requireEvidence(realmId === (siteId === 'solov' ? 'xm-account' : 'api-account'))
     const owner: RecoveryOwner = { siteId, userId: identity.userId }
     requireEvidence(isRecoveryOwner(owner) && (userId === undefined || userId === Number(owner.userId)))
-    const { userData } = options
+    const requestedUserData = options.userData
+    const userData = ownershipProbeRoot(requestedUserData)
+    assertRecoveryPath(userData)
+    const initialUserData = directoryIdentity(userData)
+    if (!initialUserData) requireEvidence(userData === requestedUserData)
     const oldRoot = resolveRealmDataRoots(userData, realmId).rootDirectory
     const suffix = path.join('v1', realmId, 'user-' + owner.userId)
-    const inbox = path.join(userData, 'recovery-inbox', suffix)
+    const inboxChain = inboxChainDirectories(userData, realmId, owner.userId)
+    const inbox = inboxChain[inboxChain.length - 1]
+    assertRecoveryPath(inbox)
+    const initialInbox = inboxChain.map(directoryIdentity)
+    let activeLockedUserData: fs.BigIntStats | null = null
+    let activeLockedInbox: Array<fs.BigIntStats | null> | null = null
+
+    function verifyPinnedPaths(): void {
+      if (activeRelocatedFolderPolicy() !== null || userData !== requestedUserData) {
+        requireEvidence(ownershipProbeRoot(requestedUserData) === userData)
+      }
+      const pinnedUserData = activeLockedUserData ?? initialUserData
+      const currentUserData = directoryIdentity(userData)
+      if (pinnedUserData) {
+        requireEvidence(sameDirectoryIdentity(currentUserData, pinnedUserData))
+      } else {
+        requireEvidence(userData === requestedUserData)
+      }
+      const pinnedInbox = activeLockedInbox ?? initialInbox
+      let deepestExisting = currentUserData ? userData : null
+      for (let i = 0; i < inboxChain.length; i += 1) {
+        const current = directoryIdentity(inboxChain[i])
+        const expected = pinnedInbox[i]
+        if (expected) requireEvidence(sameDirectoryIdentity(current, expected))
+        if (current) deepestExisting = inboxChain[i]
+      }
+      if (deepestExisting) {
+        const native = fs.realpathSync.native(deepestExisting)
+        if (process.platform === 'win32' ? native.toLowerCase() !== deepestExisting.toLowerCase() : native !== deepestExisting) {
+          requireEvidence(false)
+        }
+      } else {
+        assertRecoveryPath(inbox)
+      }
+    }
+
     function assertCurrent(): void {
       options.assertReady()
       options.identities.assertCurrent(identity)
+      verifyPinnedPaths()
     }
     function isClassic(): boolean {
       assertCurrent()
+      assertRecoveryPath(userData)
+      assertRecoveryPath(inbox)
       // An incomplete takeover, or a missing inbox next to an existing account
       // root, is never evidence that a paid request was not submitted.
-      const marker = probeRecoveryOwnership(userData, suffix)
+      const marker = probeRecoveryOwnership(requestedUserData, suffix)
+      assertCurrent()
       if (marker === 'inbox') {
         takenOver.add(inbox)
         return false
@@ -99,17 +170,42 @@ export function createRecoveryAccount(options: RecoveryAccountOptions) {
     function locked<T>(operation: () => Promise<T>, mediaDirectory?: string): Promise<T> {
       const work = tail.then(async () => {
         assertCurrent()
+        assertRecoveryPath(inbox)
         requireEvidence(recoveryDirectoryExists(inbox))
-        const unlockRoot = mediaDirectory ? tryRecoveryLock(path.join(mediaDirectory, '.canvas.lock')) : undefined
+        const lockedUserData = directoryIdentity(userData)
+        requireEvidence(lockedUserData !== null)
+        const lockedInbox = inboxChain.map(directoryIdentity)
+        requireEvidence(lockedInbox.every((entry) => entry !== null))
+        let lockedMedia: fs.BigIntStats | null = null
+        if (mediaDirectory !== undefined) {
+          assertRecoveryPath(mediaDirectory)
+          lockedMedia = directoryIdentity(mediaDirectory)
+          requireEvidence(lockedMedia !== null)
+        }
+        const assertLockedMedia = () => {
+          if (mediaDirectory === undefined) return
+          assertRecoveryPath(mediaDirectory)
+          requireEvidence(sameDirectoryIdentity(directoryIdentity(mediaDirectory), lockedMedia))
+        }
+        const unlockRoot = mediaDirectory !== undefined ? tryRecoveryLock(path.join(mediaDirectory, '.canvas.lock')) : undefined
         if (unlockRoot === null) throw new RecoveryBusy()
         try {
           const unlock = tryRecoveryLock(path.join(inbox, '.inbox.lock'))
           if (!unlock) throw new RecoveryBusy()
           try {
+            activeLockedUserData = lockedUserData
+            activeLockedInbox = lockedInbox
+            assertCurrent()
+            assertLockedMedia()
             const result = await operation()
             assertCurrent()
+            assertLockedMedia()
             return result
-          } finally { unlock() }
+          } finally {
+            activeLockedUserData = null
+            activeLockedInbox = null
+            unlock()
+          }
         } finally { unlockRoot?.() }
       })
       tail = work.then(() => undefined, () => undefined)

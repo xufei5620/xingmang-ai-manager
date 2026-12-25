@@ -4,10 +4,10 @@ import os from 'node:os'
 import path from 'node:path'
 import fc from 'fast-check'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { activeRelocatedFolderPolicy, setRelocatedFolderPolicy } from './relocated-folders'
+import { activeRelocatedFolderPolicy, configureRelocatedFolderAccess, setRelocatedFolderPolicy } from './relocated-folders'
 import {
-  assertRecoveryPath, createRecoveryPart, discardRecoveryPart, ensureRecoveryDirectory, hashRecoveryFile, publishRecoveryFile,
-  readRecoveryFile, recoveryDirectoryExists, streamRecoveryVideoPart, writeRecoveryJson,
+  assertRecoveryPath, createRecoveryPart, discardRecoveryPart, ensureRecoveryDirectory, hashRecoveryFile, ownershipProbeRoot,
+  publishRecoveryFile, readRecoveryFile, recoveryDirectoryExists, streamRecoveryVideoPart, writeRecoveryJson,
 } from './recovery-files'
 
 const directories: string[] = []
@@ -107,6 +107,33 @@ describe('recovery file boundary', () => {
     const read = readRecoveryFile(file, 100)
     fs.unlinkSync(file)
     await expect(read).rejects.toThrow()
+  })
+
+  it('resolves only verified physical userData roots for ownershipProbeRoot and stays strict in trusted-only mode', () => {
+    const root = directory()
+    const home = path.join(root, 'Users', 'alice')
+    const relocated = path.join(root, 'MovedAppData')
+    const realUserData = path.join(relocated, 'Roaming', 'Manager')
+    fs.mkdirSync(home, { recursive: true })
+    fs.mkdirSync(realUserData, { recursive: true })
+    const appData = path.join(home, 'AppData')
+    fs.symlinkSync(relocated, appData, process.platform === 'win32' ? 'junction' : 'dir')
+    const userData = path.join(appData, 'Roaming', 'Manager')
+
+    configureRelocatedFolderAccess('trusted-only', { homeDirectory: home })
+    expect(ownershipProbeRoot(userData)).toBe(userData)
+    expect(() => assertRecoveryPath(ownershipProbeRoot(userData))).toThrow(/符号链接|目录联接/)
+
+    configureRelocatedFolderAccess('same-user', { homeDirectory: home, ...(process.platform !== 'win32' ? { geteuid: () => 1000 } : {}) })
+    expect(ownershipProbeRoot(userData)).toBe(realUserData)
+    expect(() => assertRecoveryPath(ownershipProbeRoot(userData))).not.toThrow()
+
+    const missingPlain = path.join(root, 'plain-missing', 'Manager')
+    fs.mkdirSync(path.join(root, 'plain-missing'))
+    expect(ownershipProbeRoot(missingPlain)).toBe(missingPlain)
+    expect(() => ownershipProbeRoot(path.join(root, 'outside-link', 'Manager'))).not.toThrow()
+    fs.symlinkSync(relocated, path.join(root, 'outside-link'), process.platform === 'win32' ? 'junction' : 'dir')
+    expect(() => ownershipProbeRoot(path.join(root, 'outside-link', 'Manager'))).toThrow(/符号链接|目录联接/)
   })
 })
 
