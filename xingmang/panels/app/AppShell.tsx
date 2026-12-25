@@ -1,7 +1,7 @@
-import { useEffect, useState, useSyncExternalStore, type ReactNode, type RefObject } from 'react'
+import { useEffect, useRef, useSyncExternalStore, type ReactNode, type RefObject } from 'react'
 import { classNames } from '../ui/class-names'
-import { OverlayRootContext } from '../ui/Popover'
-import { Toast, type ToastMessage } from '../ui/Toast'
+import type { ToastMessage } from '../ui/Toast'
+import { ShellOverlayRoot } from './ShellOverlayRoot'
 import { Sidebar } from './Sidebar'
 import type { DesktopPlatform, SidebarProps } from './types'
 import { WindowControls, type WindowActions } from './WindowControls'
@@ -41,10 +41,8 @@ function readNarrowOnServer(): boolean {
   return false
 }
 
-function ignoreDismiss() {}
-
 export function AppShell(props: AppShellProps) {
-  const [overlayRoot, setOverlayRoot] = useState<HTMLDivElement | null>(null)
+  const overlayRoot = useRef<HTMLDivElement | null>(null)
   const narrow = useSyncExternalStore(subscribeToWidth, readNarrow, readNarrowOnServer)
   const collapsed = Boolean(props.insideApp) || narrow
   const macos = props.platform === 'macos'
@@ -54,31 +52,33 @@ export function AppShell(props: AppShellProps) {
     function openSearch(event: KeyboardEvent) {
       const command = macos ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey
       // 弹窗开着时不再叠一个搜索上去。
-      if (!command || event.altKey || event.shiftKey || event.key.toLowerCase() !== 'k' || overlayRoot?.querySelector('[role="dialog"]')) return
+      if (!command || event.altKey || event.shiftKey || event.key.toLowerCase() !== 'k' || overlayRoot.current?.querySelector('[role="dialog"]')) return
       event.preventDefault()
       onSearch()
     }
     window.addEventListener('keydown', openSearch)
     return () => window.removeEventListener('keydown', openSearch)
-  }, [macos, onSearch, overlayRoot])
+  }, [macos, onSearch])
 
   return (
-    <OverlayRootContext.Provider value={overlayRoot}>
-      <div className="xm-app" data-theme={props.theme} data-platform={props.platform}>
-        <Sidebar {...props.sidebar} accountRef={props.accountRef} messagesRef={props.messagesRef} collapsed={collapsed} theme={props.theme} searchShortcut={macos ? '⌘K' : 'Ctrl K'} />
-        <main className={classNames('xm-main', collapsed && 'wide', props.overHero && 'over-hero')}>
-          <div className="xm-drag-strip" />
-          {props.children}
-          {!macos && <WindowControls actions={props.windowActions} maximized={props.maximized} />}
-        </main>
-        <div className="xm-overlay-root" ref={setOverlayRoot} data-collapsed={collapsed}>
-          <div className={classNames('xm-dialog-window', props.overHero && 'over-hero')}>
-            {!macos && <WindowControls actions={props.windowActions} maximized={props.maximized} />}
-          </div>
-          {props.overlays}
-          {props.toast && <Toast key={props.toast.key} message={props.toast} onDismiss={props.onToastDismiss ?? ignoreDismiss} />}
-        </div>
-      </div>
-    </OverlayRootContext.Provider>
+    <ShellOverlayRoot
+      platform={props.platform}
+      theme={props.theme}
+      collapsed={collapsed}
+      overHero={props.overHero}
+      windowActions={props.windowActions}
+      maximized={props.maximized}
+      overlayRef={overlayRoot}
+      overlays={props.overlays}
+      toast={props.toast}
+      onToastDismiss={props.onToastDismiss}
+    >
+      <Sidebar {...props.sidebar} accountRef={props.accountRef} messagesRef={props.messagesRef} collapsed={collapsed} theme={props.theme} searchShortcut={macos ? '⌘K' : 'Ctrl K'} />
+      <main className={classNames('xm-main', collapsed && 'wide', props.overHero && 'over-hero')}>
+        <div className="xm-drag-strip" />
+        {props.children}
+        {!macos && <WindowControls actions={props.windowActions} maximized={props.maximized} />}
+      </main>
+    </ShellOverlayRoot>
   )
 }
