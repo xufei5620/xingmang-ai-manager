@@ -1,7 +1,7 @@
 import type { UiCapabilityMatrixEntry } from './common'
 
 /**
- * M1-01 第一、二批（对话、充值与订阅、应用中心、主会话派活与续接）统一接口方法全集（共 64 项）。
+ * M1-01 第一、二批与 M1-23a 统一接口方法全集（共 73 项）。
  * 新增方法时必须同步更新本表、`UI_BACKEND_CAPABILITY_MATRIX` 及对照文档。
  */
 export const UI_BACKEND_METHOD_IDS = [
@@ -69,6 +69,15 @@ export const UI_BACKEND_METHOD_IDS = [
   'orchestration.getContinueOptions',
   'orchestration.switchProviderContinue',
   'orchestration.subscribe',
+  'taskRollback.listTasks',
+  'taskRollback.getTaskSnapshot',
+  'taskRollback.previewRollback',
+  'taskRollback.executeRollback',
+  'taskRollback.undoRollback',
+  'taskRollback.listReviewCandidates',
+  'taskRollback.requestReview',
+  'taskRollback.getReviews',
+  'taskRollback.subscribe',
 ] as const
 
 export type UiBackendMethodId = (typeof UI_BACKEND_METHOD_IDS)[number]
@@ -397,5 +406,50 @@ export const UI_BACKEND_CAPABILITY_MATRIX: Readonly<Record<UiBackendMethodId, Ui
     sites: { xm: 'supported', api: 'supported' },
     platforms: { windows: 'partial', macos: 'partial', linux: 'partial' },
     note: '假数据事件总线支持任务、消息与客户拍板提醒；真实主进程与底层运行时桥接归 M1-10。',
+  },
+  'taskRollback.listTasks': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '按当前登录账号分页列出可查看的任务文件改动与退回状态，真实扫描落库归 M1-23b。',
+  },
+  'taskRollback.getTaskSnapshot': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '返回文件四种操作、执行 AI、能否退回与原因、客户后改标识、命令改动汇总、中断进度与全部 AI 检查结果。',
+  },
+  'taskRollback.previewRollback': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '只收任务与文件改动编号并签发绑定会话版本的确认凭证，明确列出需确认的客户手改项、后续 AI 级联项与回收站项。',
+  },
+  'taskRollback.executeRollback': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '按整个任务或单个文件执行退回，强制核对客户手改决策、多 AI 级联与进回收站确认并在退前留份供反悔；真实文件恢复归 M1-23b。',
+  },
+  'taskRollback.undoRollback': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '撤销一次已执行的退回并按退前副本恢复文件状态，禁止重复撤销同一记录。',
+  },
+  'taskRollback.listReviewCandidates': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '签发绑定当前账号会话的换 AI 检查一次性候选列表，标记是否同为执行方及是否已查过该任务。',
+  },
+  'taskRollback.requestReview': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '核对一次性候选编号后发起新一轮 AI 检查并记录检查方、合格或待改结论与具体修改位置；真实多 AI 复核链路归 M1-23b。',
+  },
+  'taskRollback.getReviews': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '按时间顺序返回当前任务的全部 AI 检查轮次记录与结论列表。',
+  },
+  'taskRollback.subscribe': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'partial', macos: 'partial', linux: 'partial' },
+    note: '假数据事件总线支持退回、撤销退回、复核更新与切号重置；真实主进程持久事件桥接归 M1-23b。',
   },
 }
