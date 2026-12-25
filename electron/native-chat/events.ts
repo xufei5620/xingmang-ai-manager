@@ -4,7 +4,10 @@ import { extractRelayErrorDetail } from '../relay-quota-failure'
 import { normalizeNativeChatTokenUsage } from './options'
 import {
   NATIVE_CHAT_APPROVAL_DECISIONS,
+  NATIVE_CHAT_QUESTION_LIMITS,
   mapErrorToNativeChatError,
+  type ChatQuestionItem,
+  type ChatQuestionOption,
   type NativeChatAdapterEvent,
   type NativeChatApprovalDecision,
   type NativeChatGuardEvent,
@@ -180,6 +183,192 @@ function redactStructuredContent(
   }
 }
 
+/**
+ * 严格校验并白名单重构提问条目；超过题数、选项数或字数上限时一律拒绝，严禁静默截断。
+ * 成功时同步按位置返回未脱敏的原始选项标签，供守卫向工具回传答案时按位置还原。
+ */
+export function validateAndSanitizeQuestionItems(
+  rawQuestions: unknown,
+  redactText: (text: string) => string,
+):
+  | {
+      readonly ok: true
+      readonly questions: readonly ChatQuestionItem[]
+      readonly rawOptionLabels: readonly (readonly string[])[]
+    }
+  | { readonly ok: false; readonly reason: string } {
+  if (!Array.isArray(rawQuestions) || rawQuestions.length === 0) {
+    return { ok: false, reason: 'questions must be a non-empty array' }
+  }
+  if (rawQuestions.length > NATIVE_CHAT_QUESTION_LIMITS.maxQuestions) {
+    return { ok: false, reason: 'question count exceeds limit' }
+  }
+
+  const seenQuestionIds = new Set<string>()
+  const sanitizedQuestions: ChatQuestionItem[] = []
+  const rawOptionLabels: string[][] = []
+
+  for (const rawItem of rawQuestions) {
+    if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) {
+      return { ok: false, reason: 'question entry must be an object' }
+    }
+    const item = rawItem as Record<string, unknown>
+    const rawId = typeof item.id === 'string' ? item.id.trim() : ''
+    if (!rawId || rawId.length > NATIVE_CHAT_QUESTION_LIMITS.maxTextLength || seenQuestionIds.has(rawId)) {
+      return { ok: false, reason: 'invalid or duplicate question id' }
+    }
+    seenQuestionIds.add(rawId)
+
+    if (typeof item.question !== 'string') {
+      return { ok: false, reason: 'question prompt must be a string' }
+    }
+    const rawQuestionText = item.question.trim()
+    if (!rawQuestionText || item.question.length > NATIVE_CHAT_QUESTION_LIMITS.maxTextLength) {
+      return { ok: false, reason: 'question prompt empty or exceeds limit' }
+    }
+    const sanitizedQuestionText = redactText(item.question).trim()
+    if (!sanitizedQuestionText || sanitizedQuestionText.length > NATIVE_CHAT_QUESTION_LIMITS.maxTextLength) {
+      return { ok: false, reason: 'sanitized question prompt empty or exceeds limit' }
+    }
+
+    let sanitizedHeader: string | undefined
+    if (item.header !== undefined) {
+      if (typeof item.header !== 'string') {
+        return { ok: false, reason: 'question header must be a string' }
+      }
+      if (item.header.length > NATIVE_CHAT_QUESTION_LIMITS.maxTextLength) {
+        return { ok: false, reason: 'question header exceeds limit' }
+      }
+      const cleanHeader = redactText(item.header)
+      if (cleanHeader.length > NATIVE_CHAT_QUESTION_LIMITS.maxTextLength) {
+        return { ok: false, reason: 'sanitized question header exceeds limit' }
+      }
+      sanitizedHeader = cleanHeader
+    }
+
+    if (typeof item.multiSelect !== 'boolean') {
+      return { ok: false, reason: 'question multiSelect must be a boolean' }
+    }
+    if (item.required !== undefined && typeof item.required !== 'boolean') {
+      return { ok: false, reason: 'question required must be a boolean' }
+    }
+    if (item.allowFreeText !== undefined && typeof item.allowFreeText !== 'boolean') {
+      return { ok: false, reason: 'question allowFreeText must be a boolean' }
+    }
+    if (item.secretInput !== undefined && typeof item.secretInput !== 'boolean') {
+      return { ok: false, reason: 'question secretInput must be a boolean' }
+    }
+
+    const allowFreeText = item.allowFreeText === true
+    if (!Array.isArray(item.options)) {
+      return { ok: false, reason: 'question options must be an array' }
+    }
+    if (item.options.length > NATIVE_CHAT_QUESTION_LIMITS.maxOptionsPerQuestion) {
+      return { ok: false, reason: 'question options count exceeds limit' }
+    }
+    if (!allowFreeText && item.options.length === 0) {
+      return { ok: false, reason: 'choice question requires at least one option' }
+    }
+
+    const seenLabels = new Set<string>()
+    const sanitizedOptions: ChatQuestionOption[] = []
+    const rawLabelsForQuestion: string[] = []
+    for (const rawOpt of item.options) {
+      if (!rawOpt || typeof rawOpt !== 'object' || Array.isArray(rawOpt)) {
+        return { ok: false, reason: 'question option must be an object' }
+      }
+      const opt = rawOpt as Record<string, unknown>
+      if (typeof opt.label !== 'string') {
+        return { ok: false, reason: 'question option label must be a string' }
+      }
+      if (!opt.label.trim() || opt.label.length > NATIVE_CHAT_QUESTION_LIMITS.maxTextLength) {
+        return { ok: false, reason: 'question option label empty or exceeds limit' }
+      }
+      const cleanLabel = redactText(opt.label)
+      if (!cleanLabel.trim() || cleanLabel.length > NATIVE_CHAT_QUESTION_LIMITS.maxTextLength) {
+        return { ok: false, reason: 'sanitized question option label empty or exceeds limit' }
+      }
+      if (seenLabels.has(opt.label) || seenLabels.has(cleanLabel)) {
+        return { ok: false, reason: 'duplicate question option label' }
+      }
+      seenLabels.add(opt.label)
+      seenLabels.add(cleanLabel)
+
+      let cleanDescription: string | undefined
+      if (opt.description !== undefined) {
+        if (typeof opt.description !== 'string' || opt.description.length > NATIVE_CHAT_QUESTION_LIMITS.maxTextLength) {
+          return { ok: false, reason: 'question option description invalid or exceeds limit' }
+        }
+        const redactedDesc = redactText(opt.description)
+        if (redactedDesc.length > NATIVE_CHAT_QUESTION_LIMITS.maxTextLength) {
+          return { ok: false, reason: 'sanitized question option description exceeds limit' }
+        }
+        cleanDescription = redactedDesc
+      }
+
+      if (opt.recommended !== undefined && typeof opt.recommended !== 'boolean') {
+        return { ok: false, reason: 'question option recommended must be a boolean' }
+      }
+
+      rawLabelsForQuestion.push(opt.label)
+      sanitizedOptions.push({
+        label: cleanLabel,
+        ...(cleanDescription !== undefined ? { description: cleanDescription } : {}),
+        ...(opt.recommended === true ? { recommended: true as const } : {}),
+      })
+    }
+
+    rawOptionLabels.push(rawLabelsForQuestion)
+    sanitizedQuestions.push({
+      id: rawId,
+      question: sanitizedQuestionText,
+      ...(sanitizedHeader !== undefined ? { header: sanitizedHeader } : {}),
+      multiSelect: item.multiSelect,
+      ...(item.required === true ? { required: true as const } : {}),
+      options: sanitizedOptions,
+      ...(item.allowFreeText !== undefined ? { allowFreeText: item.allowFreeText } : {}),
+      ...(item.secretInput !== undefined ? { secretInput: item.secretInput } : {}),
+    })
+  }
+
+  return { ok: true, questions: sanitizedQuestions, rawOptionLabels }
+}
+
+export type BuildWhitelistedQuestionEventResult =
+  | {
+      readonly ok: true
+      readonly event: Extract<NativeChatGuardEvent, { readonly type: 'question-requested' }>
+      readonly rawOptionLabels: readonly (readonly string[])[]
+    }
+  | { readonly ok: false; readonly reason: string }
+
+/** 白名单重构提问事件并同步返回原始选项标签映射（不转发任何未声明字段）。 */
+export function buildWhitelistedQuestionEvent(
+  raw: Extract<NativeChatAdapterEvent, { readonly type: 'question-requested' }>,
+  ctx: Pick<ContentRedactionContext, 'getSensitiveValues'>,
+): BuildWhitelistedQuestionEventResult {
+  const questionId = typeof raw.questionId === 'string' ? raw.questionId.trim() : ''
+  if (!questionId) return { ok: false, reason: 'invalid questionId' }
+  const secrets = ctx.getSensitiveValues()
+  const redactText = (text: string) => redactChatContentText(text, secrets)
+  const validated = validateAndSanitizeQuestionItems(raw.questions, redactText)
+  if (!validated.ok) return validated
+  return {
+    ok: true,
+    event: {
+      nativeSessionId: raw.nativeSessionId,
+      ...(raw.requestId !== undefined ? { requestId: raw.requestId } : {}),
+      ...(raw.timestamp !== undefined ? { timestamp: raw.timestamp } : {}),
+      type: 'question-requested',
+      ...(raw.turnId !== undefined ? { turnId: raw.turnId } : {}),
+      questionId,
+      questions: validated.questions,
+      ...(raw.replyAsMessage === true ? { replyAsMessage: true as const } : {}),
+    },
+    rawOptionLabels: validated.rawOptionLabels,
+  }
+}
+
 /** 严格按公开契约白名单重构出站事件，剥离一切未声明私有字段并对文本/参数做内容脱敏。 */
 export function buildWhitelistedAdapterEvent(
   raw: NativeChatAdapterEvent,
@@ -257,6 +446,10 @@ export function buildWhitelistedAdapterEvent(
         ...(args?.truncated ? { detailsTruncated: true } : {}),
         allowedDecisions: filtered.length > 0 ? filtered : ['deny'],
       }
+    }
+    case 'question-requested': {
+      const built = buildWhitelistedQuestionEvent(raw, ctx)
+      return built.ok ? built.event : null
     }
     case 'usage': {
       const usage = normalizeNativeChatTokenUsage(raw.usage)
