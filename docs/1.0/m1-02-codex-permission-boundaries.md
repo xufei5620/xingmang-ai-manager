@@ -17,14 +17,19 @@
 
 - **对应契约档位**：`ask`（默认安全档位；Codex 适配器仅暴露 `['ask', 'full-access']`，不暴露 `'accept-edits'` 与 `'auto'`）。
 - **底层下发参数**：
-  - 启动 `-c` 覆写：`sandbox_workspace_write.network_access=false`、`sandbox_workspace_write.writable_roots=[]`（见 `electron/native-chat/codex/launch-config.ts` `buildCodexLaunchPrefixArgs`）。
+  - 启动 `-c` 覆写：`sandbox_workspace_write.network_access=false`、`sandbox_workspace_write.writable_roots=[]`，并显式设置 `model_providers.<provider>.request_max_retries=0` 与 `stream_max_retries=0`，禁止 Codex 在上游 500/403/断流后自动重试造成重复扣费（见 `electron/native-chat/codex/launch-config.ts` `buildCodexLaunchPrefixArgs`）。
   - `thread/start` / `thread/resume`：`approvalPolicy: "on-request"`、`approvalsReviewer: "user"`、`sandbox: "workspace-write"`，并通过 `config` 关闭 `features.apps` / `features.plugins` 及压平 `sandbox_workspace_write`。
   - 每轮 `turn/start`：`approvalPolicy: "on-request"`、`approvalsReviewer: "user"`、`sandboxPolicy: { type: "workspaceWrite", writableRoots: [projectFolder], networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false }`。
 - **为什么 `readScope` 诚实标为 `unconstrained-machine`**：
   - `on-request` + `workspace-write` 仅限制写目录范围与默认禁用出站联网；**在沙箱范围以内的只读命令和读取操作不会每次弹窗询问用户**，且部分平台/未开启强沙箱条件下仍可读取项目目录之外的其他文件。因此界面必须显示 `DEFAULT_UNCONSTRAINED_READ_WARNING`。
-- **单次审批与防提权校验**：
-  - `assessAppliedCodexPermission` 与 `electron/native-chat/guard.ts` 在 `thread/start`、`thread/resume` 与 `turn/started` 三处硬核对实际生效 `approvalPolicy`、`approvalsReviewer`、`sandboxPolicy.type`、`networkAccess` 与 `writableRoots`；若检测到静默放宽为 `never`、`dangerFullAccess`、`networkAccess: true` 或越界可写目录，立即拒收并强杀子进程（`electron/native-chat/codex/adapter.test.ts` 已实测覆证）。
-  - `respondApproval` 覆盖 `item/commandExecution/requestApproval`、`item/fileChange/requestApproval`、`execCommandApproval`、`applyPatchApproval`、`item/permissions/requestApproval`、`mcpServer/elicitation/request`、`item/tool/requestUserInput` 全部 7 类请求：仅允许单次 `accept`/`approved`/`decline`/`denied`，严禁 `acceptForSession` 与 `persist: 'session'`，`permissions` 固定 `scope: 'turn'`。
+- **单次审批、反问客户与 fail-closed 防提权校验**：
+  - `assessAppliedCodexPermission` 与 `electron/native-chat/guard.ts` 在 `thread/start`、`thread/resume` 与每次 `thread/settings/updated` 均执行严格 fail-closed 核验：缺字段、非对象、`approvalsReviewer !== 'user'`、`networkAccess !== false` 或越界 `writableRoots`（经 `realpathSync.native` / `\\?\` 剥离 / `/private` 规范化后不在项目目录内）一律判失配并强杀子进程（`forceKill(timeoutMs)` 限时必抛错，不吞错）。在 Windows 未启用系统沙箱时，真实 Codex 在 `thread/start` 可能收紧回报 `readOnly (networkAccess: false)`，因严格窄于 `workspaceWrite` 而放行。
+  - `thread/resume` 与 `thread/start` 同步校验 `cwd` 与当前项目目录匹配；恢复时缺失或错目录立即拒收。
+  - `respondApproval` 覆盖 `item/commandExecution/requestApproval`、`item/fileChange/requestApproval`、`execCommandApproval`、`applyPatchApproval`、`item/permissions/requestApproval`、`mcpServer/elicitation/request` 全部 6 类单次授权请求：仅允许单次 `accept`/`approved`/`decline`/`denied`，严禁 `acceptForSession` 与 `persist: 'session'`，`permissions` 固定 `scope: 'turn'`。
+  - `item/tool/requestUserInput` 走共享「AI 反问客户」通道（`question-requested` / `respondQuestion`）：跳过或未答题目绝不代填推荐项或默认值，无题号直接回 `{ answers: {} }`。
+- **附件、技能、用量与双阶段超时**：
+  - 回环网关使用连接超时（60s）与分片空闲超时（180s），移除 2 分钟总响应时长封顶；
+  - 附件一律经主进程 `resolveAttachment`（按 `attachmentId` 读取），`$skillId` 与 `modelId` 均在设置活动轮次前完成校验，协议 `thread/tokenUsage/updated` 优先于网关旁路用量。
 
 ### Codex: full-access (`never` + `danger-full-access`) {#codex-full-access}
 

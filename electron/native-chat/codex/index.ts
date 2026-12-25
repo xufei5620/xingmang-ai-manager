@@ -13,6 +13,7 @@ export {
   detectCodexModelProviderFromConfig,
   escapeTomlBasicString,
   formatTomlKeySegment,
+  isReservedCodexModelProvider,
   resolveCodexCliCommand,
   resolveCodexHomeContext,
   resolveCodexLaunchHome,

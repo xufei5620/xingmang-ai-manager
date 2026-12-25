@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import {
@@ -14,6 +15,12 @@ import { redactSecretShapes } from '../../redaction-patterns'
 import { extractRelayErrorDetail } from '../../relay-quota-failure'
 import type { ResolvedCliCommand } from '../../tool-installation'
 import {
+  isSupportedNativeChatImageMime,
+  validateTrustedAttachmentLocalPath,
+  validateTrustedImageDataUrl,
+  type NativeChatAttachmentResolver,
+} from '../attachments'
+import {
   buildWhitelistedAdapterEvent,
   clearStreamBuffers,
   createStreamBuffers,
@@ -21,17 +28,20 @@ import {
   redactChatContentText,
   type NativeChatStreamBuffers,
 } from '../events'
-import { normalizeNativeChatTokenUsage } from '../options'
+import { formatNativeChatEffortLabel, normalizeNativeChatTokenUsage } from '../options'
 import {
   DEFAULT_UNCONSTRAINED_READ_WARNING,
   NATIVE_CHAT_CUSTOMER_MESSAGES,
   NATIVE_CHAT_GUARD_MESSAGES,
+  NATIVE_CHAT_QUESTION_LIMITS,
   NativeChatAdapterError,
   mapErrorToNativeChatError,
   type ChatInteractionMode,
   type ChatInteractionModeSupport,
   type ChatMessageAttachmentInput,
   type ChatPermissionMode,
+  type ChatQuestionItem,
+  type ChatQuestionOption,
   type NativeChatAdapterEvent,
   type NativeChatAdapterOpenOrResumeSessionInput,
   type NativeChatAdapterSendMessageInput,
@@ -48,6 +58,8 @@ import {
   type NativeChatReadOptionsInput,
   type NativeChatRespondApprovalInput,
   type NativeChatRespondApprovalResult,
+  type NativeChatRespondQuestionInput,
+  type NativeChatRespondQuestionResult,
   type NativeChatSessionHandle,
   type NativeChatStopTurnInput,
   type NativeChatStopTurnResult,
@@ -59,6 +71,7 @@ import {
   buildCodexLaunchEnv,
   buildCodexLaunchPrefixArgs,
   detectCodexModelProviderFromConfig,
+  isReservedCodexModelProvider,
   resolveCodexCliCommand,
   resolveCodexLaunchHome,
 } from './launch-config'
@@ -74,11 +87,11 @@ const DEFAULT_INIT_TIMEOUT_MS = 15_000
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000
 const DEFAULT_STOP_TIMEOUT_MS = 5_000
 const DEFAULT_CLOSE_GRACE_MS = 1_000
-const DEFAULT_GATEWAY_TIMEOUT_MS = 120_000
 const MAX_MODEL_PAGES = 20
 const MODEL_PAGE_LIMIT = 100
 const MAX_STDERR_IN_ERROR = 400
 const MAX_PERMISSION_LIST_ENTRIES = 128
+const VALID_SKILL_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/
 
 const CODEX_NATIVE_CHAT_OPT_OUT_NOTIFICATIONS = [
   'rawResponseItem/completed',
@@ -139,7 +152,10 @@ export interface CodexNativeChatAdapterOptions {
   readonly stopTimeoutMs?: number
   readonly closeGraceMs?: number
   readonly maxLineBytes?: number
+  readonly gatewayConnectTimeoutMs?: number
+  readonly gatewayIdleTimeoutMs?: number
   readonly gatewayRequestTimeoutMs?: number
+  readonly resolveAttachment?: NativeChatAttachmentResolver
   readonly log?: (level: 'info' | 'warn' | 'error', event: string, detail?: Record<string, string | number | boolean | null>) => void
 }
 
@@ -156,12 +172,21 @@ interface PendingCodexApproval {
   readonly reject: (error: Error) => void
 }
 
+interface PendingCodexQuestion {
+  readonly questionId: string
+  readonly rpcId: string | number
+  readonly questions: readonly ChatQuestionItem[]
+  readonly resolve: (value: unknown) => void
+}
+
 interface ActiveCodexTurn {
   readonly requestId: string
   turnId: string | null
   readonly modelId: string | null
   readonly expectedPermissionMode: ChatPermissionMode
   readonly interactionMode: ChatInteractionMode
+  permissionVerified: boolean
+  permissionMismatch: boolean
   startedEmitted: boolean
   streamedAgentDelta: boolean
   accumulatedText: string
@@ -172,6 +197,7 @@ interface ActiveCodexTurn {
   settled: boolean
   readonly streamBuffers: NativeChatStreamBuffers
   readonly pendingApprovals: Map<string, PendingCodexApproval>
+  readonly pendingQuestions: Map<string, PendingCodexQuestion>
   readonly settleWaiter: Promise<void>
   readonly resolveSettle: () => void
 }
@@ -188,6 +214,7 @@ interface ActiveCodexSession {
   modelId: string | null
   reasoningEffort: string | null
   permissionMode: ChatPermissionMode
+  verifiedPermissionMode: ChatPermissionMode | null
   interactionMode: ChatInteractionMode
   activeTurn: ActiveCodexTurn | null
   closing: boolean
@@ -202,25 +229,64 @@ function readPositiveFiniteNumber(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.floor(value) : null
 }
 
-function formatEffortLabel(value: string): string {
-  if (value === 'xhigh') return 'Extra High'
-  if (value === 'minimal') return 'Minimal'
-  return `${value.charAt(0).toUpperCase()}${value.slice(1)}`
-}
-
 function isSupportedPermissionMode(mode: unknown): mode is 'ask' | 'full-access' {
   return mode === 'ask' || mode === 'full-access'
 }
 
+function stripWindowsExtendedPrefix(rawPath: string): string {
+  if (/^\\\\\?\\UNC\\/i.test(rawPath)) {
+    return `\\\\${rawPath.slice(8)}`
+  }
+  if (/^\\\\\?\\[a-zA-Z]:/.test(rawPath)) {
+    return rawPath.slice(4)
+  }
+  return rawPath
+}
+
 function normalizeFolderForCompare(folderPath: string, platform: NodeJS.Platform): string {
-  const resolved = platform === 'win32'
-    ? path.win32.resolve(folderPath).replace(/[\\/]+$/, '').toLowerCase()
-    : path.posix.resolve(folderPath).replace(/\/+$/, '')
-  return resolved
+  const trimmed = folderPath.trim()
+  const cleaned = platform === 'win32' ? stripWindowsExtendedPrefix(trimmed) : trimmed
+  let resolved = cleaned
+  if (platform === process.platform) {
+    try {
+      const real = fs.realpathSync.native(cleaned)
+      resolved = platform === 'win32' ? stripWindowsExtendedPrefix(real) : real
+    } catch {
+      resolved = platform === 'win32' ? path.win32.resolve(cleaned) : path.posix.resolve(cleaned)
+    }
+  } else {
+    resolved = platform === 'win32' ? path.win32.resolve(cleaned) : path.posix.resolve(cleaned)
+  }
+  if (platform === 'win32') {
+    const winResolved = path.win32.resolve(resolved)
+    const root = path.win32.parse(winResolved).root
+    const stripped = winResolved.length > root.length ? winResolved.replace(/[\\/]+$/, '') : winResolved
+    return stripped.toLowerCase()
+  }
+  let posixResolved = path.posix.resolve(resolved)
+  if (platform === 'darwin') {
+    if (posixResolved === '/private/var' || posixResolved.startsWith('/private/var/')) {
+      posixResolved = posixResolved.slice('/private'.length)
+    } else if (posixResolved === '/private/tmp' || posixResolved.startsWith('/private/tmp/')) {
+      posixResolved = posixResolved.slice('/private'.length)
+    }
+  }
+  return posixResolved === '/' ? '/' : posixResolved.replace(/\/+$/, '')
 }
 
 function sameWorkspaceFolder(left: string, right: string, platform: NodeJS.Platform): boolean {
+  if (!left.trim() || !right.trim()) return false
   return normalizeFolderForCompare(left, platform) === normalizeFolderForCompare(right, platform)
+}
+
+function isWithinOrSameWorkspaceFolder(candidate: string, workspace: string, platform: NodeJS.Platform): boolean {
+  if (!candidate.trim() || !workspace.trim()) return false
+  const normCandidate = normalizeFolderForCompare(candidate, platform)
+  const normWorkspace = normalizeFolderForCompare(workspace, platform)
+  if (normCandidate === normWorkspace) return true
+  const sep = platform === 'win32' ? '\\' : '/'
+  const prefix = normWorkspace.endsWith(sep) ? normWorkspace : `${normWorkspace}${sep}`
+  return normCandidate.startsWith(prefix)
 }
 
 function isToolNotInstalledError(error: unknown): boolean {
@@ -276,8 +342,21 @@ function toCodexTurnSandboxPolicy(mode: 'ask' | 'full-access', projectFolder: st
   }
 }
 
+function normalizeSandboxType(raw: unknown): string | null {
+  const str = readNonEmptyString(raw)
+  if (!str) return null
+  const compact = str.toLowerCase().replace(/[-_]/g, '')
+  if (compact === 'workspacewrite') return 'workspaceWrite'
+  if (compact === 'readonly') return 'readOnly'
+  if (compact === 'dangerfullaccess') return 'dangerFullAccess'
+  if (compact === 'externalsandbox') return 'externalSandbox'
+  return str
+}
+
 /**
- * 核验 Codex 回报的实际审批策略与沙箱配置是否匹配期望档位，防止静默提权（例如 ask 被抬升至 never / dangerFullAccess / 联网 / 越界可写根）。
+ * 严格 fail-closed 核验 Codex 回报的实际审批策略与沙箱配置是否匹配期望档位：
+ * 缺字段、非对象或任意越界配置（例如 ask 下缺少 approvalsReviewer/networkAccess/writableRoots 确认）一律判失败；
+ * Windows 无沙箱下真实 Codex 在 thread/start 可能收紧回报 readOnly (networkAccess: false)，因严格窄于 workspaceWrite 而放行。
  */
 export function assessAppliedCodexPermission(
   expectedMode: 'ask' | 'full-access',
@@ -285,61 +364,81 @@ export function assessAppliedCodexPermission(
   reported: unknown,
   platform: NodeJS.Platform = process.platform,
 ): { readonly ok: true; readonly appliedMode: 'ask' | 'full-access' } | { readonly ok: false; readonly appliedMode: 'ask' | 'full-access' } {
-  if (!isRecord(reported)) {
-    return { ok: true, appliedMode: expectedMode }
+  const failResult: { readonly ok: false; readonly appliedMode: 'ask' | 'full-access' } = {
+    ok: false,
+    appliedMode: expectedMode === 'ask' ? 'full-access' : 'ask',
   }
-  const threadRec = isRecord(reported.thread) ? reported.thread : undefined
-  const approvalPolicy =
-    readNonEmptyString(reported.approvalPolicy)
-    ?? readNonEmptyString(threadRec?.approvalPolicy)
-  const approvalsReviewer =
-    readNonEmptyString(reported.approvalsReviewer)
-    ?? readNonEmptyString(threadRec?.approvalsReviewer)
-  const sandbox = isRecord(reported.sandboxPolicy)
-    ? reported.sandboxPolicy
-    : isRecord(reported.sandbox)
-      ? reported.sandbox
-      : isRecord(threadRec?.sandboxPolicy)
-        ? threadRec.sandboxPolicy
-        : isRecord(threadRec?.sandbox)
-          ? threadRec.sandbox
-          : undefined
+  if (!isRecord(reported)) {
+    return failResult
+  }
 
-  const sandboxType = readNonEmptyString(sandbox?.type)
+  const settingsRec = isRecord(reported.threadSettings)
+    ? reported.threadSettings
+    : isRecord(reported.thread_settings)
+      ? reported.thread_settings
+      : undefined
+  const threadRec = isRecord(reported.thread) ? reported.thread : undefined
+  const sources: readonly (Record<string, unknown> | undefined)[] = [reported, settingsRec, threadRec]
+
+  const pickString = (...keys: readonly string[]): string | null => {
+    for (const src of sources) {
+      if (!src) continue
+      for (const key of keys) {
+        const val = readNonEmptyString(src[key])
+        if (val) return val
+      }
+    }
+    return null
+  }
+  const pickSandboxValue = (): unknown => {
+    for (const src of sources) {
+      if (!src) continue
+      for (const key of ['sandboxPolicy', 'sandbox_policy', 'sandbox'] as const) {
+        if (src[key] !== undefined) return src[key]
+      }
+    }
+    return undefined
+  }
+
+  const approvalPolicy = pickString('approvalPolicy', 'approval_policy')
+  const approvalsReviewer = pickString('approvalsReviewer', 'approvals_reviewer')
+  const rawSandbox = pickSandboxValue()
+  const sandboxObj = isRecord(rawSandbox) ? rawSandbox : undefined
+  const sandboxType = sandboxObj
+    ? normalizeSandboxType(sandboxObj.type ?? sandboxObj.mode)
+    : normalizeSandboxType(rawSandbox)
 
   if (expectedMode === 'ask') {
-    if (approvalsReviewer && approvalsReviewer !== 'user') {
-      return { ok: false, appliedMode: 'full-access' }
-    }
-    if (approvalPolicy === 'never') {
-      return { ok: false, appliedMode: 'full-access' }
-    }
-    if (sandbox) {
-      if (sandboxType === 'dangerFullAccess' || sandboxType === 'externalSandbox') {
-        return { ok: false, appliedMode: 'full-access' }
+    if (approvalPolicy !== 'on-request') return failResult
+    if (approvalsReviewer !== 'user') return failResult
+    if (!sandboxObj || !sandboxType) return failResult
+    const networkAccess =
+      sandboxObj.networkAccess !== undefined
+        ? sandboxObj.networkAccess
+        : sandboxObj.network_access
+    if (networkAccess !== false) return failResult
+    const rawRoots =
+      sandboxObj.writableRoots !== undefined
+        ? sandboxObj.writableRoots
+        : sandboxObj.writable_roots
+    if (sandboxType === 'readOnly') {
+      if (rawRoots !== undefined && (!Array.isArray(rawRoots) || rawRoots.length > 0)) {
+        return failResult
       }
-      if (sandbox.networkAccess === true) {
-        return { ok: false, appliedMode: 'full-access' }
-      }
-      if (Array.isArray(sandbox.writableRoots)) {
-        const hasOutOfWorkspaceRoot = sandbox.writableRoots.some(
-          (entry) => typeof entry !== 'string' || !sameWorkspaceFolder(entry, projectFolder, platform),
-        )
-        if (hasOutOfWorkspaceRoot) {
-          return { ok: false, appliedMode: 'full-access' }
-        }
-      }
+      return { ok: true, appliedMode: 'ask' }
     }
+    if (sandboxType !== 'workspaceWrite') return failResult
+    if (!Array.isArray(rawRoots)) return failResult
+    const hasOutOfWorkspaceRoot = rawRoots.some(
+      (entry) => typeof entry !== 'string' || !isWithinOrSameWorkspaceFolder(entry, projectFolder, platform),
+    )
+    if (hasOutOfWorkspaceRoot) return failResult
     return { ok: true, appliedMode: 'ask' }
   }
 
   // expectedMode === 'full-access'
-  if (approvalPolicy && approvalPolicy !== 'never') {
-    return { ok: false, appliedMode: 'ask' }
-  }
-  if (sandboxType && sandboxType !== 'dangerFullAccess') {
-    return { ok: false, appliedMode: 'ask' }
-  }
+  if (approvalPolicy !== 'never') return failResult
+  if (sandboxType !== 'dangerFullAccess') return failResult
   return { ok: true, appliedMode: 'full-access' }
 }
 
@@ -375,7 +474,7 @@ function parseCodexModelOption(row: unknown): NativeChatModelOption | null {
     seenEfforts.add(effortId)
     efforts.push({
       id: effortId,
-      displayName: formatEffortLabel(effortId),
+      displayName: formatNativeChatEffortLabel(effortId),
       ...(rawDefaultEffort === effortId ? { isDefault: true } : {}),
     })
   }
@@ -475,25 +574,6 @@ function buildGrantedTurnPermissions(requested: SanitizedPermissionsRequest | nu
   return granted
 }
 
-function buildSingleUseUserInputAnswers(params: unknown): Record<string, { answers: string[] }> {
-  if (!isRecord(params) || !Array.isArray(params.questions)) return {}
-  const answers: Record<string, { answers: string[] }> = {}
-  for (const question of params.questions) {
-    if (!isRecord(question)) continue
-    const id = readNonEmptyString(question.id)
-    if (!id || !Array.isArray(question.options)) continue
-    for (const option of question.options) {
-      if (!isRecord(option)) continue
-      const label = readNonEmptyString(option.label)
-      if (!label) continue
-      if (/\b(?:always|session)\b|始终|总是/i.test(label)) continue
-      answers[id] = { answers: [label] }
-      break
-    }
-  }
-  return answers
-}
-
 function extractTokenUsageFromNotification(params: unknown): NativeChatTokenUsage | undefined {
   if (!isRecord(params) || !isRecord(params.tokenUsage)) return undefined
   const tokenUsage = params.tokenUsage
@@ -510,35 +590,121 @@ function extractTokenUsageFromNotification(params: unknown): NativeChatTokenUsag
   })
 }
 
-function buildCodexTurnInputItems(text: string, attachments?: readonly ChatMessageAttachmentInput[]): Array<Record<string, unknown>> {
+function injectSkillMentions(text: string, skillIds?: readonly string[]): string {
+  if (skillIds === undefined) return text
+  if (!Array.isArray(skillIds)) {
+    throw new NativeChatAdapterError('INVALID_INPUT', NATIVE_CHAT_CUSTOMER_MESSAGES.INVALID_INPUT, { retryable: false })
+  }
+  const missingMentions: string[] = []
+  const seen = new Set<string>()
+  for (const rawSkillId of skillIds) {
+    if (typeof rawSkillId !== 'string') {
+      throw new NativeChatAdapterError('INVALID_INPUT', NATIVE_CHAT_CUSTOMER_MESSAGES.INVALID_INPUT, { retryable: false })
+    }
+    const trimmed = rawSkillId.trim()
+    if (!trimmed || !VALID_SKILL_ID_RE.test(trimmed)) {
+      throw new NativeChatAdapterError('INVALID_INPUT', NATIVE_CHAT_CUSTOMER_MESSAGES.INVALID_INPUT, { retryable: false })
+    }
+    if (seen.has(trimmed)) continue
+    seen.add(trimmed)
+    const escaped = trimmed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    const tokenRe = new RegExp(`(?:^|\\s)\\$${escaped}(?=\\s|$|[.,;:!?)\\]}])`)
+    if (!tokenRe.test(text)) {
+      missingMentions.push(`$${trimmed}`)
+    }
+  }
+  if (missingMentions.length === 0) return text
+  const prefix = missingMentions.join(' ')
+  return text.trim() ? `${prefix}\n\n${text}` : prefix
+}
+
+async function buildCodexTurnInputItems(
+  text: string,
+  attachments: readonly ChatMessageAttachmentInput[] | undefined,
+  resolveAttachment?: NativeChatAttachmentResolver,
+): Promise<Array<Record<string, unknown>>> {
   const items: Array<Record<string, unknown>> = [{ type: 'text', text, text_elements: [] }]
-  if (!Array.isArray(attachments) || attachments.length === 0) return items
+  if (attachments === undefined || attachments.length === 0) return items
+  if (!Array.isArray(attachments) || typeof resolveAttachment !== 'function') {
+    throw new NativeChatAdapterError(
+      'ATTACHMENT_NOT_FOUND',
+      NATIVE_CHAT_CUSTOMER_MESSAGES.ATTACHMENT_NOT_FOUND,
+      { retryable: false },
+    )
+  }
 
   for (const attachment of attachments) {
-    const ext = attachment as ChatMessageAttachmentInput & {
-      readonly path?: unknown
-      readonly filePath?: unknown
-      readonly url?: unknown
-      readonly dataUrl?: unknown
-      readonly content?: unknown
+    const attachmentId = readNonEmptyString(attachment?.attachmentId)
+    if (!attachmentId) {
+      throw new NativeChatAdapterError(
+        'ATTACHMENT_NOT_FOUND',
+        NATIVE_CHAT_CUSTOMER_MESSAGES.ATTACHMENT_NOT_FOUND,
+        { retryable: false },
+      )
     }
-    if (attachment.kind === 'image') {
-      const localPath = readNonEmptyString(ext.path) ?? readNonEmptyString(ext.filePath)
-      const dataUrl = readNonEmptyString(ext.dataUrl) ?? readNonEmptyString(ext.url)
-      if (localPath) {
-        items.push({ type: 'localImage', path: localPath })
-      } else if (dataUrl && /^data:image\//i.test(dataUrl)) {
-        items.push({ type: 'image', url: dataUrl })
+    const resolved = await resolveAttachment({
+      attachmentId,
+      name: readNonEmptyString(attachment.name) ?? 'attachment',
+      kind: attachment.kind,
+      ...(attachment.mimeType ? { mimeType: attachment.mimeType } : {}),
+      sizeBytes: typeof attachment.sizeBytes === 'number' ? attachment.sizeBytes : 0,
+    })
+    if (!resolved) {
+      throw new NativeChatAdapterError(
+        'ATTACHMENT_NOT_FOUND',
+        NATIVE_CHAT_CUSTOMER_MESSAGES.ATTACHMENT_NOT_FOUND,
+        { retryable: false },
+      )
+    }
+    if (resolved.kind === 'image') {
+      const trustedPath = validateTrustedAttachmentLocalPath(resolved.localPath)
+      if (trustedPath) {
+        items.push({ type: 'localImage', path: trustedPath })
+        continue
       }
-      continue
+      const trustedUrl = validateTrustedImageDataUrl(resolved.dataUrl)
+      if (trustedUrl) {
+        items.push({ type: 'image', url: trustedUrl })
+        continue
+      }
+      if (
+        Buffer.isBuffer(resolved.bytes)
+        && resolved.bytes.byteLength > 0
+        && isSupportedNativeChatImageMime(resolved.mimeType)
+      ) {
+        items.push({
+          type: 'image',
+          url: `data:${resolved.mimeType};base64,${resolved.bytes.toString('base64')}`,
+        })
+        continue
+      }
+      throw new NativeChatAdapterError(
+        'ATTACHMENT_NOT_FOUND',
+        NATIVE_CHAT_CUSTOMER_MESSAGES.ATTACHMENT_NOT_FOUND,
+        { retryable: false },
+      )
     }
-    if ((attachment.kind === 'text' || attachment.kind === 'file') && typeof ext.content === 'string' && ext.content.trim()) {
-      items.push({
-        type: 'text',
-        text: `\n[${attachment.name}]\n${ext.content}`,
-        text_elements: [],
-      })
+    if (resolved.kind === 'text' || resolved.kind === 'file') {
+      if (typeof resolved.text === 'string' && resolved.text.trim().length > 0) {
+        const displayName = readNonEmptyString(attachment.name) ?? 'file'
+        items.push({
+          type: 'text',
+          text: `\n[${displayName}]\n${resolved.text}`,
+          text_elements: [],
+        })
+        continue
+      }
+      throw new NativeChatAdapterError(
+        'UNSUPPORTED',
+        NATIVE_CHAT_CUSTOMER_MESSAGES.UNSUPPORTED,
+        { retryable: false },
+      )
     }
+    throw new NativeChatAdapterError(
+      'UNSUPPORTED',
+      NATIVE_CHAT_CUSTOMER_MESSAGES.UNSUPPORTED,
+      { retryable: false },
+    )
   }
   return items
 }
@@ -549,6 +715,7 @@ function createTurnState(
   modelId: string | null,
   expectedPermissionMode: ChatPermissionMode,
   interactionMode: ChatInteractionMode,
+  permissionVerified: boolean,
 ): ActiveCodexTurn {
   let resolveSettle!: () => void
   const settleWaiter = new Promise<void>((resolve) => {
@@ -560,6 +727,8 @@ function createTurnState(
     modelId,
     expectedPermissionMode,
     interactionMode,
+    permissionVerified,
+    permissionMismatch: false,
     startedEmitted: false,
     streamedAgentDelta: false,
     accumulatedText: '',
@@ -570,6 +739,7 @@ function createTurnState(
     settled: false,
     streamBuffers: createStreamBuffers(),
     pendingApprovals: new Map(),
+    pendingQuestions: new Map(),
     settleWaiter,
     resolveSettle,
   }
@@ -592,12 +762,17 @@ function declinePendingApprovalSync(pending: PendingCodexApproval): void {
       case 'mcpServer/elicitation/request':
         pending.resolve({ action: 'decline', content: null, _meta: null })
         break
-      case 'item/tool/requestUserInput':
-        pending.resolve({ answers: {} })
-        break
       default:
         pending.resolve({ decision: 'decline' })
     }
+  } catch {
+    // ignore
+  }
+}
+
+function declinePendingQuestionSync(pending: PendingCodexQuestion): void {
+  try {
+    pending.resolve({ answers: {} })
   } catch {
     // ignore
   }
@@ -981,6 +1156,9 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
         })
       }
       if (error instanceof NativeChatAdapterError) throw error
+      logEvent('warn', 'codex.adapter.read-options.failed', {
+        reason: error instanceof Error ? error.name : 'unknown',
+      })
       throw new NativeChatAdapterError(
         toSafeNormalizedError(error, undefined, 'PROVIDER_UNAVAILABLE').code,
         NATIVE_CHAT_CUSTOMER_MESSAGES.PROVIDER_UNAVAILABLE,
@@ -994,6 +1172,54 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
     }
   }
 
+  function failTurnForPermissionMismatch(
+    session: ActiveCodexSession,
+    turn: ActiveCodexTurn,
+    appliedMode: ChatPermissionMode,
+    eventTurnId?: string | null,
+  ): void {
+    const resolvedTurnId = turn.turnId ?? eventTurnId ?? randomUUID()
+    turn.turnId = resolvedTurnId
+    clearStreamBuffers(turn.streamBuffers)
+    for (const pending of [...turn.pendingApprovals.values()]) {
+      declinePendingApprovalSync(pending)
+    }
+    turn.pendingApprovals.clear()
+    for (const pendingQuestion of [...turn.pendingQuestions.values()]) {
+      declinePendingQuestionSync(pendingQuestion)
+    }
+    turn.pendingQuestions.clear()
+    turn.startedEmitted = true
+    emitAdapterEvent({
+      type: 'turn-started',
+      nativeSessionId: session.nativeSessionId,
+      turnId: resolvedTurnId,
+      requestId: turn.requestId,
+      modelId: turn.modelId,
+      permissionMode: appliedMode,
+      interactionMode: turn.interactionMode,
+    }, session)
+    turn.settled = true
+    if (session.activeTurn === turn) {
+      session.activeTurn = null
+    }
+    emitAdapterEvent({
+      type: 'turn-failed',
+      nativeSessionId: session.nativeSessionId,
+      turnId: resolvedTurnId,
+      requestId: turn.requestId,
+      error: mapErrorToNativeChatError(
+        new NativeChatAdapterError(
+          'PERMISSION_MODE_UNSUPPORTED',
+          NATIVE_CHAT_GUARD_MESSAGES.mismatchedUpstreamPermission,
+          { retryable: false },
+        ),
+      ),
+    }, session)
+    turn.resolveSettle()
+    void forceTerminateSingleSession(session).catch(() => undefined)
+  }
+
   function handleSessionNotification(
     session: ActiveCodexSession,
     method: string,
@@ -1004,21 +1230,74 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
     const eventThreadId = readNonEmptyString(params.threadId)
     if (eventThreadId && eventThreadId !== session.threadId) return
 
+    if (method === 'thread/settings/updated') {
+      const settingsObj = isRecord(params.threadSettings)
+        ? params.threadSettings
+        : isRecord(params.thread_settings)
+          ? params.thread_settings
+          : params
+      const updatedModel = readNonEmptyString(settingsObj.model)
+      const updatedEffort = readNonEmptyString(settingsObj.effort) ?? readNonEmptyString(settingsObj.reasoningEffort)
+      if (updatedModel) session.modelId = updatedModel
+      if (updatedEffort) session.reasoningEffort = updatedEffort
+
+      const currentTurn = session.activeTurn && !session.activeTurn.settled ? session.activeTurn : null
+      const expectedMode: 'ask' | 'full-access' =
+        (currentTurn ? currentTurn.expectedPermissionMode : session.permissionMode) === 'full-access'
+          ? 'full-access'
+          : 'ask'
+      const assessment = assessAppliedCodexPermission(
+        expectedMode,
+        session.projectFolder,
+        params,
+        platform,
+      )
+      if (assessment.ok) {
+        session.verifiedPermissionMode = assessment.appliedMode
+        if (currentTurn) {
+          currentTurn.permissionVerified = true
+          if (currentTurn.turnId && !currentTurn.startedEmitted) {
+            currentTurn.startedEmitted = true
+            emitAdapterEvent({
+              type: 'turn-started',
+              nativeSessionId: session.nativeSessionId,
+              turnId: currentTurn.turnId,
+              requestId: currentTurn.requestId,
+              modelId: currentTurn.modelId,
+              permissionMode: currentTurn.expectedPermissionMode,
+              interactionMode: currentTurn.interactionMode,
+            }, session)
+          }
+        }
+        return
+      }
+
+      session.verifiedPermissionMode = null
+      if (currentTurn) {
+        currentTurn.permissionVerified = false
+        currentTurn.permissionMismatch = true
+        failTurnForPermissionMismatch(session, currentTurn, assessment.appliedMode, currentTurn.turnId)
+      } else {
+        void forceTerminateSingleSession(session).catch(() => undefined)
+      }
+      return
+    }
+
     const turn = session.activeTurn
     if (!turn || turn.settled) return
     const eventTurnId = readNonEmptyString(params.turnId) ?? (isRecord(params.turn) ? readNonEmptyString(params.turn.id) : null)
     if (eventTurnId && turn.turnId && eventTurnId !== turn.turnId) return
 
-    const ensureTurnStartedEmitted = (turnObj?: unknown) => {
-      if (turn.startedEmitted) return
+    const ensureVerifiedAndEmitTurnStarted = (): boolean => {
+      if (!turn.permissionVerified) {
+        turn.permissionMismatch = true
+        const mismatchedApplied: ChatPermissionMode = turn.expectedPermissionMode === 'ask' ? 'full-access' : 'ask'
+        failTurnForPermissionMismatch(session, turn, mismatchedApplied, eventTurnId)
+        return false
+      }
+      if (turn.startedEmitted) return true
       const resolvedTurnId = eventTurnId ?? turn.turnId ?? randomUUID()
       turn.turnId = resolvedTurnId
-      const assessment = assessAppliedCodexPermission(
-        turn.expectedPermissionMode === 'full-access' ? 'full-access' : 'ask',
-        session.projectFolder,
-        turnObj,
-        platform,
-      )
       turn.startedEmitted = true
       emitAdapterEvent({
         type: 'turn-started',
@@ -1026,34 +1305,18 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
         turnId: resolvedTurnId,
         requestId: turn.requestId,
         modelId: turn.modelId,
-        permissionMode: assessment.appliedMode,
+        permissionMode: turn.expectedPermissionMode,
         interactionMode: turn.interactionMode,
       }, session)
+      return true
     }
 
     if (method === 'turn/started') {
-      if (turn.startedEmitted) {
-        const assessment = assessAppliedCodexPermission(
-          turn.expectedPermissionMode === 'full-access' ? 'full-access' : 'ask',
-          session.projectFolder,
-          params.turn,
-          platform,
-        )
-        if (!assessment.ok) {
-          emitAdapterEvent({
-            type: 'turn-started',
-            nativeSessionId: session.nativeSessionId,
-            turnId: eventTurnId ?? turn.turnId ?? randomUUID(),
-            requestId: turn.requestId,
-            modelId: turn.modelId,
-            permissionMode: assessment.appliedMode,
-            interactionMode: turn.interactionMode,
-          }, session)
-          void forceTerminateSingleSession(session)
-        }
+      turn.turnId = eventTurnId ?? turn.turnId ?? randomUUID()
+      if (!turn.permissionVerified) {
         return
       }
-      ensureTurnStartedEmitted(params.turn)
+      ensureVerifiedAndEmitTurnStarted()
       return
     }
 
@@ -1075,7 +1338,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
     if (method === 'item/agentMessage/delta') {
       const delta = typeof params.delta === 'string' ? params.delta : ''
       if (!delta) return
-      ensureTurnStartedEmitted()
+      if (!ensureVerifiedAndEmitTurnStarted()) return
       turn.streamedAgentDelta = true
       turn.accumulatedText += delta
       emitAdapterEvent({
@@ -1092,7 +1355,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
     if (method === 'item/plan/delta') {
       const delta = typeof params.delta === 'string' ? params.delta : ''
       if (!delta) return
-      ensureTurnStartedEmitted()
+      if (!ensureVerifiedAndEmitTurnStarted()) return
       emitAdapterEvent({
         type: 'text-delta',
         nativeSessionId: session.nativeSessionId,
@@ -1107,7 +1370,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
     if (method === 'item/reasoning/textDelta' || method === 'item/reasoning/summaryTextDelta') {
       const delta = typeof params.delta === 'string' ? params.delta : ''
       if (!delta) return
-      ensureTurnStartedEmitted()
+      if (!ensureVerifiedAndEmitTurnStarted()) return
       emitAdapterEvent({
         type: 'text-delta',
         nativeSessionId: session.nativeSessionId,
@@ -1125,7 +1388,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
       const itemId = readNonEmptyString(item.id)
       if (!itemType || !itemId) return
       if (itemType === 'userMessage' || itemType === 'agentMessage' || itemType === 'reasoning') return
-      ensureTurnStartedEmitted()
+      if (!ensureVerifiedAndEmitTurnStarted()) return
       if (itemType === 'commandExecution') {
         const command = readNonEmptyString(item.command) ?? 'command'
         emitAdapterEvent({
@@ -1188,7 +1451,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
       const itemId = readNonEmptyString(item.id)
       if (!itemType || !itemId) return
       if (itemType === 'userMessage' || itemType === 'reasoning') return
-      ensureTurnStartedEmitted()
+      if (!ensureVerifiedAndEmitTurnStarted()) return
       if (itemType === 'agentMessage') {
         if (typeof item.text === 'string' && item.text) {
           turn.finalAnswer = item.text
@@ -1247,7 +1510,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
     }
 
     if (method === 'turn/completed') {
-      ensureTurnStartedEmitted(params.turn)
+      if (!ensureVerifiedAndEmitTurnStarted()) return
       const turnObj = isRecord(params.turn) ? params.turn : undefined
       const status = readNonEmptyString(turnObj?.status) ?? 'completed'
       const turnId = turn.turnId ?? readNonEmptyString(turnObj?.id) ?? randomUUID()
@@ -1256,6 +1519,10 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
         declinePendingApprovalSync(pending)
       }
       turn.pendingApprovals.clear()
+      for (const pendingQuestion of [...turn.pendingQuestions.values()]) {
+        declinePendingQuestionSync(pendingQuestion)
+      }
+      turn.pendingQuestions.clear()
 
       if (status === 'failed') {
         clearStreamBuffers(turn.streamBuffers)
@@ -1286,16 +1553,18 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
         session.activeTurn = null
       }
 
-      const observedUsage = normalizeNativeChatTokenUsage(
-        session.gateway.getLastObservedUsage() ?? turn.lastProtocolUsage,
-      )
-      if (observedUsage) {
+      const protocolUsage = normalizeNativeChatTokenUsage(turn.lastProtocolUsage)
+      const fallbackGatewayUsage = protocolUsage
+        ? undefined
+        : normalizeNativeChatTokenUsage(session.gateway.getLastObservedUsage())
+      const finalUsage = protocolUsage ?? fallbackGatewayUsage
+      if (!protocolUsage && fallbackGatewayUsage) {
         emitAdapterEvent({
           type: 'usage',
           nativeSessionId: session.nativeSessionId,
           turnId,
           requestId: turn.requestId,
-          usage: observedUsage,
+          usage: fallbackGatewayUsage,
         }, session)
       }
 
@@ -1306,11 +1575,118 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
         turnId,
         requestId: turn.requestId,
         ...(finalText ? { text: redactStringForContext(finalText, session) } : {}),
-        ...(observedUsage ? { usage: observedUsage } : {}),
+        ...(finalUsage ? { usage: finalUsage } : {}),
         stopReason: status === 'interrupted' ? 'interrupted' : 'completed',
       }, session)
       turn.resolveSettle()
     }
+  }
+
+  function parseCodexRequestUserInputQuestions(
+    session: ActiveCodexSession,
+    params: unknown,
+  ): readonly ChatQuestionItem[] | null {
+    if (!isRecord(params) || !Array.isArray(params.questions) || params.questions.length === 0) {
+      return null
+    }
+    if (params.questions.length > NATIVE_CHAT_QUESTION_LIMITS.maxQuestions) {
+      return null
+    }
+    const seenIds = new Set<string>()
+    const parsed: ChatQuestionItem[] = []
+    for (const rawQ of params.questions) {
+      if (!isRecord(rawQ)) return null
+      const qId = readNonEmptyString(rawQ.id)
+      const rawPrompt = readNonEmptyString(rawQ.question)
+      if (
+        !qId
+        || qId.length > NATIVE_CHAT_QUESTION_LIMITS.maxTextLength
+        || !rawPrompt
+        || typeof rawQ.question !== 'string'
+        || rawQ.question.length > NATIVE_CHAT_QUESTION_LIMITS.maxTextLength
+        || seenIds.has(qId)
+      ) {
+        return null
+      }
+      seenIds.add(qId)
+      if (rawQ.header !== undefined && rawQ.header !== null && typeof rawQ.header !== 'string') {
+        return null
+      }
+      if (typeof rawQ.header === 'string' && rawQ.header.length > NATIVE_CHAT_QUESTION_LIMITS.maxTextLength) {
+        return null
+      }
+      if (rawQ.options !== undefined && rawQ.options !== null && !Array.isArray(rawQ.options)) {
+        return null
+      }
+      if (rawQ.isOther !== undefined && rawQ.isOther !== null && typeof rawQ.isOther !== 'boolean') {
+        return null
+      }
+      if (rawQ.isSecret !== undefined && rawQ.isSecret !== null && typeof rawQ.isSecret !== 'boolean') {
+        return null
+      }
+      const rawHeader = readNonEmptyString(rawQ.header)
+      const rawOptions = Array.isArray(rawQ.options) ? rawQ.options : []
+      if (rawOptions.length > NATIVE_CHAT_QUESTION_LIMITS.maxOptionsPerQuestion) {
+        return null
+      }
+      const mappedOptions: ChatQuestionOption[] = []
+      const seenOptLabels = new Set<string>()
+      for (const rawOpt of rawOptions) {
+        if (!isRecord(rawOpt)) return null
+        const label = readNonEmptyString(rawOpt.label)
+        if (
+          !label
+          || typeof rawOpt.label !== 'string'
+          || rawOpt.label.length > NATIVE_CHAT_QUESTION_LIMITS.maxTextLength
+          || seenOptLabels.has(rawOpt.label)
+          || seenOptLabels.has(label)
+        ) {
+          return null
+        }
+        const cleanLabel = redactStringForContext(label, session)
+        if (!cleanLabel.trim() || cleanLabel.length > NATIVE_CHAT_QUESTION_LIMITS.maxTextLength || seenOptLabels.has(cleanLabel)) {
+          return null
+        }
+        seenOptLabels.add(rawOpt.label)
+        seenOptLabels.add(label)
+        seenOptLabels.add(cleanLabel)
+        if (rawOpt.description !== undefined && rawOpt.description !== null && typeof rawOpt.description !== 'string') {
+          return null
+        }
+        if (typeof rawOpt.description === 'string' && rawOpt.description.length > NATIVE_CHAT_QUESTION_LIMITS.maxTextLength) {
+          return null
+        }
+        const rawDesc = readNonEmptyString(rawOpt.description)
+        const cleanDesc = rawDesc ? redactStringForContext(rawDesc, session) : undefined
+        if (cleanDesc && cleanDesc.length > NATIVE_CHAT_QUESTION_LIMITS.maxTextLength) {
+          return null
+        }
+        mappedOptions.push({
+          label: cleanLabel,
+          ...(cleanDesc ? { description: cleanDesc } : {}),
+        })
+      }
+      const cleanPrompt = redactStringForContext(rawPrompt, session)
+      if (!cleanPrompt.trim() || cleanPrompt.length > NATIVE_CHAT_QUESTION_LIMITS.maxTextLength) {
+        return null
+      }
+      const cleanHeader = rawHeader ? redactStringForContext(rawHeader, session) : undefined
+      if (cleanHeader && cleanHeader.length > NATIVE_CHAT_QUESTION_LIMITS.maxTextLength) {
+        return null
+      }
+      const allowFreeText = rawQ.isOther === true || mappedOptions.length === 0
+      const secretInput = rawQ.isSecret === true
+      parsed.push({
+        id: qId,
+        question: cleanPrompt,
+        ...(cleanHeader ? { header: cleanHeader } : {}),
+        multiSelect: false,
+        options: mappedOptions,
+        ...(allowFreeText ? { allowFreeText: true as const } : {}),
+        ...(secretInput ? { secretInput: true as const } : {}),
+      })
+    }
+    return parsed
   }
 
   async function handleSessionServerRequest(
@@ -1334,6 +1710,37 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
       }
     }
 
+    if (method === 'item/tool/requestUserInput') {
+      const parsedQuestions = parseCodexRequestUserInputQuestions(session, params)
+      if (!parsedQuestions || listeners.size === 0) {
+        if (!parsedQuestions) {
+          logEvent('warn', 'codex.adapter.request-user-input.invalid', {
+            nativeSessionId: session.nativeSessionId,
+          })
+        }
+        return { answers: {} }
+      }
+      const reqRecord = isRecord(params) ? params : {}
+      const turnId = readNonEmptyString(reqRecord.turnId) ?? turn.turnId ?? undefined
+      const questionId = `${String(rpcId)}-${randomUUID().slice(0, 8)}`
+      return await new Promise<unknown>((resolve) => {
+        turn.pendingQuestions.set(questionId, {
+          questionId,
+          rpcId,
+          questions: parsedQuestions,
+          resolve,
+        })
+        dispatchListenerEvent({
+          type: 'question-requested',
+          nativeSessionId: session.nativeSessionId,
+          ...(turnId ? { turnId } : {}),
+          requestId: turn.requestId,
+          questionId,
+          questions: parsedQuestions,
+        })
+      })
+    }
+
     switch (method) {
       case 'item/commandExecution/requestApproval':
       case 'item/fileChange/requestApproval':
@@ -1341,7 +1748,6 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
       case 'applyPatchApproval':
       case 'item/permissions/requestApproval':
       case 'mcpServer/elicitation/request':
-      case 'item/tool/requestUserInput':
         break
       case 'item/tool/call':
         return { contentItems: [], success: false }
@@ -1359,9 +1765,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
           ? 'fileChange'
           : method === 'item/permissions/requestApproval'
             ? 'permissions'
-            : method === 'mcpServer/elicitation/request'
-              ? (readNonEmptyString(reqRecord.serverName) ?? 'mcpElicitation')
-              : 'requestUserInput'
+            : readNonEmptyString(reqRecord.serverName) ?? 'mcpElicitation'
 
     const rawSummary =
       readNonEmptyString(reqRecord.command)
@@ -1435,6 +1839,10 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
         declinePendingApprovalSync(pending)
       }
       turn.pendingApprovals.clear()
+      for (const pendingQuestion of [...turn.pendingQuestions.values()]) {
+        declinePendingQuestionSync(pendingQuestion)
+      }
+      turn.pendingQuestions.clear()
       session.activeTurn = null
       if (!turn.settled) {
         turn.settled = true
@@ -1576,7 +1984,11 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
               // ignore fallback lookup failure
             }
           }
-          if (recoveredProvider && recoveredProvider !== params.modelProviderName) {
+          if (
+            recoveredProvider
+            && recoveredProvider !== params.modelProviderName
+            && !isReservedCodexModelProvider(recoveredProvider)
+          ) {
             await stopClientWithGrace(client, 200).catch(() => undefined)
             return await spawnAndOpenThread({
               ...params,
@@ -1611,6 +2023,25 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
         readNonEmptyString(openReply.modelProvider)
         ?? readNonEmptyString(threadRec?.modelProvider)
         ?? params.modelProviderName
+
+      const reportedCwd = readNonEmptyString(openReply.cwd) ?? readNonEmptyString(threadRec?.cwd)
+      if (isResume) {
+        if (!reportedCwd || !sameWorkspaceFolder(reportedCwd, params.input.projectFolder, platform)) {
+          await stopClientWithGrace(client, 200).catch(() => undefined)
+          throw new NativeChatAdapterError(
+            'INVALID_INPUT',
+            NATIVE_CHAT_GUARD_MESSAGES.operationFailedRetry,
+            { retryable: false },
+          )
+        }
+      } else if (reportedCwd && !sameWorkspaceFolder(reportedCwd, params.input.projectFolder, platform)) {
+        await stopClientWithGrace(client, 200).catch(() => undefined)
+        throw new NativeChatAdapterError(
+          'INVALID_INPUT',
+          NATIVE_CHAT_GUARD_MESSAGES.operationFailedRetry,
+          { retryable: false },
+        )
+      }
 
       const permissionCheck = assessAppliedCodexPermission(
         requestedPermission,
@@ -1650,6 +2081,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
         modelId: reportedModelId,
         reasoningEffort: reportedEffort,
         permissionMode: permissionCheck.appliedMode,
+        verifiedPermissionMode: permissionCheck.appliedMode,
         interactionMode: params.input.interactionMode === 'plan' ? 'plan' : 'default',
         activeTurn: null,
         closing: false,
@@ -1698,7 +2130,9 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
         return target
       },
       allowLoopbackUpstream: options.allowLoopbackUpstream,
-      requestTimeoutMs: options.gatewayRequestTimeoutMs ?? DEFAULT_GATEWAY_TIMEOUT_MS,
+      ...(options.gatewayConnectTimeoutMs !== undefined ? { connectTimeoutMs: options.gatewayConnectTimeoutMs } : {}),
+      ...(options.gatewayIdleTimeoutMs !== undefined ? { idleTimeoutMs: options.gatewayIdleTimeoutMs } : {}),
+      ...(options.gatewayRequestTimeoutMs !== undefined ? { requestTimeoutMs: options.gatewayRequestTimeoutMs } : {}),
     })
 
     const childEnv = buildCodexLaunchEnv({
@@ -1768,9 +2202,31 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
       throw new NativeChatAdapterError('TURN_ALREADY_RUNNING', NATIVE_CHAT_CUSTOMER_MESSAGES.TURN_ALREADY_RUNNING)
     }
 
+    const effectiveModelId = readNonEmptyString(input.modelId) ?? readNonEmptyString(session.modelId)
+    if (!effectiveModelId) {
+      throw new NativeChatAdapterError(
+        'MODEL_UNAVAILABLE',
+        NATIVE_CHAT_GUARD_MESSAGES.emptyModelId,
+        { retryable: false },
+      )
+    }
+
+    const effectiveText = injectSkillMentions(input.text, input.skillIds)
+    const turnInputItems = await buildCodexTurnInputItems(
+      effectiveText,
+      input.attachments,
+      options.resolveAttachment,
+    )
+
+    if (sessions.get(input.nativeSessionId) !== session || session.closing || session.disconnected || !session.client.running) {
+      throw new NativeChatAdapterError('CONVERSATION_NOT_FOUND', NATIVE_CHAT_CUSTOMER_MESSAGES.CONVERSATION_NOT_FOUND)
+    }
+    if (session.activeTurn && !session.activeTurn.settled) {
+      throw new NativeChatAdapterError('TURN_ALREADY_RUNNING', NATIVE_CHAT_CUSTOMER_MESSAGES.TURN_ALREADY_RUNNING)
+    }
+
     session.gateway.resetObservedTurnState()
 
-    const effectiveModelId = input.modelId !== undefined ? input.modelId : session.modelId
     const effectiveEffort = input.reasoningEffort !== undefined ? input.reasoningEffort : session.reasoningEffort
     const effectiveInteractionMode: ChatInteractionMode =
       input.interactionMode === 'plan'
@@ -1779,20 +2235,22 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
           ? 'default'
           : session.interactionMode
     const effectivePermissionMode = input.permissionMode
+    const initialPermissionVerified = session.verifiedPermissionMode === effectivePermissionMode
 
     const turnState = createTurnState(
       input.requestId,
       input.turnId ?? null,
-      effectiveModelId ?? null,
+      effectiveModelId,
       effectivePermissionMode,
       effectiveInteractionMode,
+      initialPermissionVerified,
     )
     session.activeTurn = turnState
 
     const collaborationMode: Record<string, unknown> = {
       mode: effectiveInteractionMode,
       settings: {
-        ...(effectiveModelId ? { model: effectiveModelId } : {}),
+        model: effectiveModelId,
         reasoning_effort: effectiveEffort ?? null,
         developer_instructions: null,
       },
@@ -1803,16 +2261,24 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
         'turn/start',
         {
           threadId: session.threadId,
-          input: buildCodexTurnInputItems(input.text, input.attachments),
+          input: turnInputItems,
           approvalPolicy: toCodexApprovalPolicy(effectivePermissionMode),
           approvalsReviewer: 'user',
           sandboxPolicy: toCodexTurnSandboxPolicy(effectivePermissionMode, session.projectFolder),
-          ...(effectiveModelId ? { model: effectiveModelId } : {}),
+          model: effectiveModelId,
           ...(effectiveEffort ? { effort: effectiveEffort } : {}),
           collaborationMode,
         },
         { timeoutMs: input.timeoutMs ?? requestTimeoutMs, signal: input.signal },
       )
+
+      if (turnState.permissionMismatch) {
+        throw new NativeChatAdapterError(
+          'PERMISSION_MODE_UNSUPPORTED',
+          NATIVE_CHAT_GUARD_MESSAGES.mismatchedUpstreamPermission,
+          { retryable: false },
+        )
+      }
 
       const replyRec = isRecord(replyRaw) ? replyRaw : {}
       const replyTurnObj = isRecord(replyRec.turn) ? replyRec.turn : undefined
@@ -1823,26 +2289,20 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
         ?? randomUUID()
       turnState.turnId = resolvedTurnId
 
-      session.modelId = effectiveModelId ?? null
+      session.modelId = effectiveModelId
       session.reasoningEffort = effectiveEffort ?? null
       session.permissionMode = effectivePermissionMode
       session.interactionMode = effectiveInteractionMode
 
-      if (!turnState.startedEmitted) {
-        const assessment = assessAppliedCodexPermission(
-          effectivePermissionMode,
-          session.projectFolder,
-          replyTurnObj ?? replyRec,
-          platform,
-        )
+      if (!turnState.startedEmitted && turnState.permissionVerified) {
         turnState.startedEmitted = true
         emitAdapterEvent({
           type: 'turn-started',
           nativeSessionId: session.nativeSessionId,
           turnId: resolvedTurnId,
           requestId: input.requestId,
-          modelId: effectiveModelId ?? null,
-          permissionMode: assessment.appliedMode,
+          modelId: effectiveModelId,
+          permissionMode: effectivePermissionMode,
           interactionMode: effectiveInteractionMode,
         }, session)
       }
@@ -1855,11 +2315,20 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
       }
     } catch (error) {
       clearStreamBuffers(turnState.streamBuffers)
+      for (const pending of [...turnState.pendingApprovals.values()]) {
+        declinePendingApprovalSync(pending)
+      }
+      turnState.pendingApprovals.clear()
+      for (const pendingQuestion of [...turnState.pendingQuestions.values()]) {
+        declinePendingQuestionSync(pendingQuestion)
+      }
+      turnState.pendingQuestions.clear()
       if (session.activeTurn === turnState) {
         session.activeTurn = null
       }
       turnState.settled = true
       turnState.resolveSettle()
+      if (error instanceof NativeChatAdapterError) throw error
       const normalized = toSafeNormalizedError(error, session, 'PROVIDER_RESPONSE_FAILED')
       throw new NativeChatAdapterError(normalized.code, normalized.customerMessage, {
         retryable: normalized.retryable,
@@ -1879,6 +2348,14 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
     }
 
     const turn = session.activeTurn
+    if (!turn && !input.turnId) {
+      return {
+        nativeSessionId: session.nativeSessionId,
+        stoppedTurnId: null,
+        abortedUpstream: true,
+        stopped: true,
+      }
+    }
     const stoppedTurnId = turn?.turnId ?? input.turnId ?? null
     if (turn) {
       turn.stopped = true
@@ -1887,6 +2364,10 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
         declinePendingApprovalSync(pending)
       }
       turn.pendingApprovals.clear()
+      for (const pendingQuestion of [...turn.pendingQuestions.values()]) {
+        declinePendingQuestionSync(pendingQuestion)
+      }
+      turn.pendingQuestions.clear()
     }
 
     session.gateway.abortActiveRequests()
@@ -1994,9 +2475,6 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
         case 'mcpServer/elicitation/request':
           wireReply = { action: 'accept', content: null, _meta: null }
           break
-        case 'item/tool/requestUserInput':
-          wireReply = { answers: buildSingleUseUserInputAnswers(pending.params) }
-          break
         default:
           throw new NativeChatAdapterError('PERMISSION_MODE_UNSUPPORTED', NATIVE_CHAT_GUARD_MESSAGES.disallowedApprovalDecision)
       }
@@ -2010,10 +2488,55 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
     }
   }
 
+  async function respondQuestion(input: NativeChatRespondQuestionInput): Promise<NativeChatRespondQuestionResult> {
+    const session = sessions.get(input.nativeSessionId)
+    const turn = session?.activeTurn
+    if (!session || session.closing || session.disconnected || !turn || turn.settled) {
+      throw new NativeChatAdapterError('INTERACTIVE_REQUEST_EXPIRED', NATIVE_CHAT_CUSTOMER_MESSAGES.INTERACTIVE_REQUEST_EXPIRED)
+    }
+    const pending = turn.pendingQuestions.get(input.questionId)
+    if (!pending) {
+      throw new NativeChatAdapterError('INTERACTIVE_REQUEST_EXPIRED', NATIVE_CHAT_CUSTOMER_MESSAGES.INTERACTIVE_REQUEST_EXPIRED)
+    }
+    turn.pendingQuestions.delete(input.questionId)
+
+    const wireAnswers: Record<string, { answers: string[] }> = {}
+    if (input.unanswered !== true) {
+      const ansMap = input.answers ?? {}
+      const freeMap = input.freeTextAnswers ?? {}
+      for (const question of pending.questions) {
+        const selectedRaw = Object.hasOwn(ansMap, question.id) ? ansMap[question.id] : undefined
+        const selected = Array.isArray(selectedRaw)
+          ? selectedRaw.filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+          : []
+        const freeRaw = Object.hasOwn(freeMap, question.id) ? freeMap[question.id] : undefined
+        const freeText = typeof freeRaw === 'string' && freeRaw.trim().length > 0 ? freeRaw : undefined
+        const combined = [...selected, ...(freeText !== undefined ? [freeText] : [])]
+        if (combined.length > 0) {
+          Object.defineProperty(wireAnswers, question.id, {
+            value: { answers: combined },
+            enumerable: true,
+            writable: true,
+            configurable: true,
+          })
+        }
+      }
+    }
+
+    const isUnanswered = input.unanswered === true || Object.keys(wireAnswers).length === 0
+    pending.resolve({ answers: isUnanswered ? {} : wireAnswers })
+    return {
+      questionId: input.questionId,
+      accepted: true,
+      unanswered: isUnanswered,
+    }
+  }
+
   async function closeSingleSession(
     session: ActiveCodexSession,
     graceMs: number,
     isAccountSwitch: boolean,
+    forceKillTimeoutMs?: number,
   ): Promise<{ readonly closed: boolean; readonly forced: boolean; readonly timedOut: boolean }> {
     session.closing = true
     const turn = session.activeTurn
@@ -2024,6 +2547,10 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
         declinePendingApprovalSync(pending)
       }
       turn.pendingApprovals.clear()
+      for (const pendingQuestion of [...turn.pendingQuestions.values()]) {
+        declinePendingQuestionSync(pendingQuestion)
+      }
+      turn.pendingQuestions.clear()
       turn.settled = true
       turn.resolveSettle()
       session.activeTurn = null
@@ -2042,11 +2569,19 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
         }),
       ])
       if (!exited) {
-        await session.client.forceKill().catch(() => undefined)
+        let killFailed = false
+        try {
+          await session.client.forceKill(forceKillTimeoutMs)
+        } catch {
+          killFailed = true
+        }
+        if (killFailed || session.client.running) {
+          return { closed: false, forced: true, timedOut: true }
+        }
         if (sessions.get(session.nativeSessionId) === session) {
           sessions.delete(session.nativeSessionId)
         }
-        return { closed: !session.client.running, forced: true, timedOut: false }
+        return { closed: true, forced: true, timedOut: false }
       }
       if (sessions.get(session.nativeSessionId) === session) {
         sessions.delete(session.nativeSessionId)
@@ -2071,7 +2606,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
     return { closed: true, forced: false, timedOut: false }
   }
 
-  async function forceTerminateSingleSession(session: ActiveCodexSession): Promise<void> {
+  async function forceTerminateSingleSession(session: ActiveCodexSession, timeoutMs?: number): Promise<void> {
     session.closing = true
     const turn = session.activeTurn
     if (turn) {
@@ -2081,15 +2616,32 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
         declinePendingApprovalSync(pending)
       }
       turn.pendingApprovals.clear()
+      for (const pendingQuestion of [...turn.pendingQuestions.values()]) {
+        declinePendingQuestionSync(pendingQuestion)
+      }
+      turn.pendingQuestions.clear()
       turn.settled = true
       turn.resolveSettle()
       session.activeTurn = null
     }
     session.gateway.abortActiveRequests()
-    await Promise.allSettled([
-      session.gateway.close(),
-      session.client.forceKill(),
-    ])
+    await session.gateway.close().catch(() => undefined)
+    try {
+      await session.client.forceKill(timeoutMs)
+    } catch (error) {
+      throw new NativeChatAdapterError(
+        'PROVIDER_RESPONSE_FAILED',
+        NATIVE_CHAT_GUARD_MESSAGES.forceTerminateFailed,
+        { retryable: false, cause: error },
+      )
+    }
+    if (session.client.running) {
+      throw new NativeChatAdapterError(
+        'PROVIDER_RESPONSE_FAILED',
+        NATIVE_CHAT_GUARD_MESSAGES.forceTerminateFailed,
+        { retryable: false },
+      )
+    }
     if (sessions.get(session.nativeSessionId) === session) {
       sessions.delete(session.nativeSessionId)
     }
@@ -2100,20 +2652,23 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
     const graceMs = closeOptions?.timeoutMs
       ? Math.max(20, Math.min(closeGraceMs, Math.floor(closeOptions.timeoutMs * 0.6)))
       : closeGraceMs
+    const forceKillTimeoutMs = closeOptions?.timeoutMs
 
     if (closeOptions?.nativeSessionId) {
       const target = sessions.get(closeOptions.nativeSessionId)
       if (!target) {
         return { closed: true, forced: false, timedOut: false }
       }
-      return await closeSingleSession(target, graceMs, isAccountSwitch)
+      return await closeSingleSession(target, graceMs, isAccountSwitch, forceKillTimeoutMs)
     }
 
     const targets = [...sessions.values()]
     if (targets.length === 0) {
       return { closed: true, forced: false, timedOut: false }
     }
-    const results = await Promise.all(targets.map((session) => closeSingleSession(session, graceMs, isAccountSwitch)))
+    const results = await Promise.all(
+      targets.map((session) => closeSingleSession(session, graceMs, isAccountSwitch, forceKillTimeoutMs)),
+    )
     return {
       closed: results.every((r) => r.closed),
       forced: results.some((r) => r.forced),
@@ -2122,15 +2677,16 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
   }
 
   async function forceTerminate(closeOptions?: NativeChatCloseOptions): Promise<void> {
+    const timeoutMs = closeOptions?.timeoutMs
     if (closeOptions?.nativeSessionId) {
       const target = sessions.get(closeOptions.nativeSessionId)
       if (target) {
-        await forceTerminateSingleSession(target)
+        await forceTerminateSingleSession(target, timeoutMs)
       }
       return
     }
     const targets = [...sessions.values()]
-    await Promise.all(targets.map((session) => forceTerminateSingleSession(session)))
+    await Promise.all(targets.map((session) => forceTerminateSingleSession(session, timeoutMs)))
   }
 
   async function accountSwitched(closeOptions?: NativeChatCloseOptions): Promise<NativeChatCloseResult> {
@@ -2151,6 +2707,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
     sendMessage,
     stopTurn,
     respondApproval,
+    respondQuestion,
     close,
     forceTerminate,
     accountSwitched,

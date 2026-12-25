@@ -304,4 +304,30 @@ describe('codex-remote-app-server extensions', () => {
     procFast.emit('exit', null, 'SIGKILL')
     await fastClient.whenExited()
   })
+
+  it('forceKill(timeoutMs) throws AppServerTimeoutError without leaking exitWaiters when process never exits', async () => {
+    const stubProc = new MockClientProcess()
+    stubProc.autoExitOnSigkill = false
+    const client = new CodexAppServerClient({
+      spawn: async () => stubProc,
+      clientVersion: '1.0.0',
+      log: () => undefined,
+    })
+    const startP = client.start({
+      onNotification: () => undefined,
+      onServerRequest: async () => ({}),
+      onExit: () => undefined,
+    })
+    await vi.waitFor(() => expect(stubProc.stdinChunks.length).toBe(1))
+    const initMsg = JSON.parse(stubProc.stdinChunks[0]!) as { id: string }
+    stubProc.stdout.emit('data', `${JSON.stringify({ id: initMsg.id, result: {} })}\n`)
+    await startP
+
+    await expect(client.forceKill(50)).rejects.toThrow(AppServerTimeoutError)
+    expect(client.running).toBe(true)
+
+    stubProc.emit('exit', null, 'SIGKILL')
+    await client.whenExited()
+    expect(client.running).toBe(false)
+  })
 })

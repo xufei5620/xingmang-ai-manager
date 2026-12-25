@@ -72,6 +72,18 @@ describe('codex launch-config', () => {
     fs.writeFileSync(path.join(corruptDir, 'config.toml'), '[[[[unclosed broken config', 'utf8')
     expect(detectCodexModelProviderFromConfig(corruptDir)).toBe(DEFAULT_CODEX_MODEL_PROVIDER)
 
+    for (const reserved of ['openai', 'OpenAI', 'ollama', 'lmstudio']) {
+      const reservedDir = makeTempDir('xm-codex-reserved-')
+      fs.writeFileSync(path.join(reservedDir, 'config.toml'), `model_provider = "${reserved}"\n`, 'utf8')
+      expect(detectCodexModelProviderFromConfig(reservedDir)).toBe(DEFAULT_CODEX_MODEL_PROVIDER)
+      expect(
+        resolveCodexModelProviderName({
+          codexHome: customDir,
+          resumeModelProviderName: reserved,
+        }),
+      ).toBe('sub2api-relay')
+    }
+
     expect(
       resolveCodexModelProviderName({
         codexHome: customDir,
@@ -113,6 +125,8 @@ describe('codex launch-config', () => {
       supports_websockets: false,
       requires_openai_auth: false,
       env_key: CODEX_LOOPBACK_ENV_KEY,
+      request_max_retries: 0,
+      stream_max_retries: 0,
     })
 
     expect(escapeTomlBasicString('a\nb"c\\d')).toBe('"a\\nb\\"c\\\\d"')
@@ -125,6 +139,13 @@ describe('codex launch-config', () => {
         modelProviderName: 'bad\nprovider',
       }),
     ).toThrow(/invalid/)
+
+    const reservedPrefixArgs = buildCodexLaunchPrefixArgs({
+      baseUrl: 'http://127.0.0.1:43123/v1',
+      modelProviderName: 'openai',
+    })
+    expect(reservedPrefixArgs).toContain(`model_provider="${DEFAULT_CODEX_MODEL_PROVIDER}"`)
+    expect(reservedPrefixArgs.some((arg) => arg.includes('model_providers.openai.'))).toBe(false)
   })
 
   it('buildCodexLaunchEnv strips OPENAI_*, dangerous CODEX_*, third-party keys case-insensitively and injects loopback token + NO_PROXY', () => {
@@ -186,5 +207,33 @@ describe('codex launch-config', () => {
     })
     expect(delegatedRes).toEqual({ executable: 'node', argv: ['codex.js'] })
     expect(calls[0]).toMatchObject({ provider: 'codex', mode: 'same-user' })
+  })
+
+  it('buildCodexLaunchEnv supports win32 trustedOnly mode cleanly with synthetic machinePaths', () => {
+    const codexHome = makeTempDir('xm-codex-trusted-')
+    const env = buildCodexLaunchEnv({
+      codexHome,
+      loopbackToken: 'xm-lb-trusted-token-1234',
+      platform: 'win32',
+      trustedOnly: true,
+      machinePaths: {
+        systemRoot: 'C:\\Windows',
+        system32: 'C:\\Windows\\System32',
+        programFiles: 'C:\\Program Files',
+        programFilesX86: 'C:\\Program Files (x86)',
+        programData: 'C:\\ProgramData',
+      },
+      baseEnv: {
+        NODE_OPTIONS: '--require=evil.js',
+        PSModulePath: 'C:\\evil-ps',
+        OPENAI_API_KEY: 'sk-should-be-stripped',
+        SAFE_LOCALE: 'zh-CN',
+      },
+    })
+    expect(env.NODE_OPTIONS).toBeUndefined()
+    expect(env.PSModulePath).toBe('C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\Modules')
+    expect(env.OPENAI_API_KEY).toBeUndefined()
+    expect(env[CODEX_LOOPBACK_ENV_KEY]).toBe('xm-lb-trusted-token-1234')
+    expect(env.CODEX_HOME).toBe(path.resolve(codexHome))
   })
 })

@@ -16,10 +16,14 @@ export interface FakeCodexScenario {
   readonly configEffort?: string
   readonly configContextWindow?: number
   readonly resumeExpectedProvider?: string
+  readonly resumeCwd?: string | null
+  readonly omitResumeModel?: boolean
   readonly openOverridePermission?: Record<string, unknown>
-  readonly turnStartedOverridePermission?: Record<string, unknown>
+  readonly skipSettingsUpdatedOnTurn?: boolean
+  readonly turnSettingsOverride?: Record<string, unknown>
   readonly hangInterrupt?: boolean
   readonly ignoreSigterm?: boolean
+  readonly ignoreSigkill?: boolean
   readonly exitUnexpectedlyOnTurn?: { readonly stderr: string; readonly code?: number }
   readonly hitGatewayOnTurn?: boolean
   readonly approvalSequence?: ReadonlyArray<{
@@ -102,11 +106,16 @@ if (scenario.ignoreSigterm) {
     appendLog({ type: 'sigterm-ignored' })
   })
 }
+if (scenario.ignoreSigkill) {
+  // Note: SIGKILL cannot be caught on POSIX; on Windows/test harness we log marker and block stdin exit
+  process.stdin.resume()
+}
 
 let nextServerId = 1
 const pendingServerReplies = new Map()
 let activeThreadId = 'thr_fake_1'
 let activeTurnCounter = 0
+let startedCwd = process.cwd()
 
 function send(msg) {
   process.stdout.write(JSON.stringify(msg) + '\\n')
@@ -192,20 +201,24 @@ rl.on('line', async (line) => {
   if (method === 'thread/start') {
     appendLog({ type: 'thread/start', params })
     activeThreadId = 'thr_' + String(Date.now())
+    if (typeof params?.cwd === 'string') startedCwd = params.cwd
     send({
       id,
       result: {
         thread: {
           id: activeThreadId,
+          cwd: params?.cwd ?? startedCwd,
           modelProvider: activeModelProvider,
           model: params?.model ?? null,
         },
+        cwd: params?.cwd ?? startedCwd,
+        model: params?.model ?? null,
         modelProvider: activeModelProvider,
         approvalPolicy: params?.approvalPolicy,
         approvalsReviewer: params?.approvalsReviewer,
         sandbox: {
           type: params?.sandbox === 'danger-full-access' ? 'dangerFullAccess' : 'workspaceWrite',
-          writableRoots: [params?.cwd],
+          writableRoots: [params?.cwd ?? startedCwd],
           networkAccess: params?.sandbox === 'danger-full-access',
         },
         ...(scenario.openOverridePermission ?? {}),
@@ -228,10 +241,19 @@ rl.on('line', async (line) => {
       return
     }
     activeThreadId = params?.threadId || activeThreadId
+    const resumeCwd = scenario.resumeCwd === undefined ? startedCwd : scenario.resumeCwd
+    const resumeModel = scenario.omitResumeModel ? undefined : (params?.model ?? 'gpt-5')
     send({
       id,
       result: {
-        thread: { id: activeThreadId, modelProvider: activeModelProvider },
+        thread: {
+          id: activeThreadId,
+          ...(resumeCwd ? { cwd: resumeCwd } : {}),
+          modelProvider: activeModelProvider,
+          ...(resumeModel !== undefined ? { model: resumeModel } : {}),
+        },
+        ...(resumeCwd ? { cwd: resumeCwd } : {}),
+        ...(resumeModel !== undefined ? { model: resumeModel } : {}),
         modelProvider: activeModelProvider,
         approvalPolicy: params?.approvalPolicy,
         approvalsReviewer: params?.approvalsReviewer,
@@ -257,19 +279,41 @@ rl.on('line', async (line) => {
       return
     }
 
+    if (!scenario.skipSettingsUpdatedOnTurn) {
+      const defaultThreadSettings = {
+        cwd: startedCwd,
+        approvalPolicy: params?.approvalPolicy ?? 'on-request',
+        approvalsReviewer: params?.approvalsReviewer ?? 'user',
+        sandboxPolicy: params?.sandboxPolicy ?? {
+          type: 'workspaceWrite',
+          writableRoots: [],
+          networkAccess: false,
+        },
+        model: params?.model ?? null,
+        effort: params?.effort ?? null,
+        ...(scenario.turnSettingsOverride ?? {}),
+      }
+      send({
+        method: 'thread/settings/updated',
+        params: {
+          threadId: activeThreadId,
+          threadSettings: defaultThreadSettings,
+        },
+      })
+    }
+
     send({
       method: 'turn/started',
       params: {
         threadId: activeThreadId,
         turn: {
           id: turnId,
-          ...(scenario.turnStartedOverridePermission ?? {}),
         },
       },
     })
     send({ id, result: { turn: { id: turnId } } })
 
-    if (scenario.turnStartedOverridePermission) {
+    if (scenario.turnSettingsOverride) {
       return
     }
 

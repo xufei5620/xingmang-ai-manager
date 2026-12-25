@@ -5,9 +5,15 @@ import {
   discardResponseBody,
   readBoundedResponseChunks,
   readBoundedResponseText,
+  requestWithAbort,
 } from '../../bounded-response'
 import { redactSecretShapes } from '../../redaction-patterns'
 import { extractRelayErrorDetail } from '../../relay-quota-failure'
+import {
+  createLoopbackRequestTimeout,
+  DEFAULT_LOOPBACK_CONNECT_TIMEOUT_MS,
+  DEFAULT_LOOPBACK_IDLE_TIMEOUT_MS,
+} from '../loopback-timeout'
 import { normalizeNativeChatTokenUsage } from '../options'
 import type { NativeChatTokenUsage } from '../types'
 
@@ -16,7 +22,6 @@ const DEFAULT_MAX_RESPONSE_BYTES = 64 * 1024 * 1024
 const DEFAULT_MAX_ERROR_BODY_BYTES = 64 * 1024
 const DEFAULT_MAX_SSE_LINE_BYTES = 2 * 1024 * 1024
 const DEFAULT_MAX_JSON_INSPECT_BYTES = 2 * 1024 * 1024
-const DEFAULT_REQUEST_TIMEOUT_MS = 120_000
 
 const ALLOWED_POST_PATHS = new Set(['/v1/responses', '/v1/responses/compact'])
 const ALLOWED_GET_PATHS = new Set(['/v1/models'])
@@ -63,6 +68,8 @@ export interface CodexLoopbackGatewayOptions {
   readonly maxResponseBytes?: number
   readonly maxErrorBodyBytes?: number
   readonly maxSseLineBytes?: number
+  readonly connectTimeoutMs?: number
+  readonly idleTimeoutMs?: number
   readonly requestTimeoutMs?: number
   readonly fetchImpl?: typeof fetch
 }
@@ -343,7 +350,10 @@ export async function startCodexLoopbackGateway(
   const maxResponseBytes = options.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES
   const maxErrorBodyBytes = options.maxErrorBodyBytes ?? DEFAULT_MAX_ERROR_BODY_BYTES
   const maxSseLineBytes = options.maxSseLineBytes ?? DEFAULT_MAX_SSE_LINE_BYTES
-  const requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS
+  const connectTimeoutMs =
+    options.connectTimeoutMs ?? options.requestTimeoutMs ?? DEFAULT_LOOPBACK_CONNECT_TIMEOUT_MS
+  const idleTimeoutMs =
+    options.idleTimeoutMs ?? options.requestTimeoutMs ?? DEFAULT_LOOPBACK_IDLE_TIMEOUT_MS
   const allowedModels = [...(options.allowedModels ?? [])]
   const probeOnly = options.probeOnly === true
 
@@ -436,7 +446,6 @@ export async function startCodexLoopbackGateway(
     lastObservedUsage = undefined
     lastUpstreamError = undefined
 
-    let timedOut = false
     let recordedThisRequestError = false
 
     const setUsageForRequest = (usage: NativeChatTokenUsage) => {
@@ -453,11 +462,11 @@ export async function startCodexLoopbackGateway(
 
     const controller = new AbortController()
     activeRequests.set(controller, res)
-    const timeoutTimer = setTimeout(() => {
-      timedOut = true
-      controller.abort(new Error('Upstream request timed out'))
-    }, requestTimeoutMs)
-    timeoutTimer.unref?.()
+    const timeout = createLoopbackRequestTimeout({
+      connectTimeoutMs,
+      idleTimeoutMs,
+      parentSignal: controller.signal,
+    })
 
     const onResponseClose = () => {
       if (!res.writableEnded) {
@@ -469,7 +478,7 @@ export async function startCodexLoopbackGateway(
     let targetApiKey: string | undefined
     try {
       const target = await options.resolveUpstream()
-      controller.signal.throwIfAborted()
+      timeout.signal.throwIfAborted()
       if (closed) {
         writeJsonResponse(res, 503, { error: { message: 'Gateway closed', type: 'service_unavailable' } })
         return
@@ -500,13 +509,16 @@ export async function startCodexLoopbackGateway(
       outboundHeaders.set('authorization', `Bearer ${target.apiKey}`)
 
       const fetchFn = target.fetchImpl ?? options.fetchImpl ?? globalThis.fetch
-      const upstreamResponse = await fetchFn(upstreamUrl, {
-        method: 'POST',
-        headers: outboundHeaders,
-        body: bodyRead.text,
-        redirect: 'error',
-        signal: controller.signal,
-      })
+      const upstreamResponse = await requestWithAbort(timeout.signal, () =>
+        fetchFn(upstreamUrl, {
+          method: 'POST',
+          headers: outboundHeaders,
+          body: bodyRead.text,
+          redirect: 'error',
+          signal: timeout.signal,
+        }),
+      )
+      timeout.onHeadersReceived()
 
       if ((upstreamResponse.status >= 300 && upstreamResponse.status < 400) || upstreamResponse.type === 'opaqueredirect') {
         discardResponseBody(upstreamResponse.body)
@@ -526,7 +538,7 @@ export async function startCodexLoopbackGateway(
           upstreamResponse,
           maxErrorBodyBytes,
           'Codex upstream error body',
-          { guard: { signal: controller.signal } },
+          { guard: { signal: timeout.signal, onChunk: () => timeout.onChunk() } },
         ).catch(() => '')
         const recorded = buildUpstreamErrorRecord(upstreamResponse.status, errText, targetApiKey)
         setErrorForRequest(recorded)
@@ -613,9 +625,9 @@ export async function startCodexLoopbackGateway(
             }
           }
 
-          await writeChunkWithBackpressure(res, chunk, controller.signal)
+          await writeChunkWithBackpressure(res, chunk, timeout.signal)
         },
-        { guard: { signal: controller.signal } },
+        { guard: { signal: timeout.signal, onChunk: () => timeout.onChunk() } },
       )
 
       if (isSse && sseDecoder) {
@@ -639,12 +651,14 @@ export async function startCodexLoopbackGateway(
         res.end()
       }
     } catch (error) {
+      const timedOut = timeout.isTimedOut()
       if (!(controller.signal.aborted && !timedOut) && !recordedThisRequestError) {
         if (timedOut) {
+          const timeoutPhase = timeout.getTimedOutPhase()
           setErrorForRequest({
             statusCode: 408,
             code: 'NETWORK_ERROR',
-            message: 'Upstream request timed out',
+            message: timeoutPhase === 'connect' ? 'Upstream connection timed out' : 'Upstream idle timed out',
           })
         } else if (isRedirectError(error)) {
           setErrorForRequest({
@@ -686,7 +700,7 @@ export async function startCodexLoopbackGateway(
         res.destroy()
       }
     } finally {
-      clearTimeout(timeoutTimer)
+      timeout.dispose()
       res.removeListener('close', onResponseClose)
       activeRequests.delete(controller)
     }

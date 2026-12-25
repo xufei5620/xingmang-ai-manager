@@ -82,6 +82,7 @@ export interface AppServerClientOptions {
   optOutNotificationMethods?: readonly string[]
   clientInfo?: AppServerClientInfo
   stopGraceMs?: number
+  forceKillTimeoutMs?: number
   log(level: 'info' | 'warn' | 'error', event: string, detail?: Record<string, string | number | boolean | null>): void
 }
 
@@ -105,6 +106,7 @@ const defaultRequestTimeoutMs = 60_000
 const defaultMaxLineBytes = 16 * 1024 * 1024
 const stderrTailBytes = 4096
 const defaultStopGraceMs = 5000
+const defaultForceKillTimeoutMs = 5000
 
 function toAbortError(reason: unknown, fallbackMessage: string): Error {
   if (reason instanceof Error) return reason
@@ -301,7 +303,7 @@ export class CodexAppServerClient {
     this.escalateTimer.unref?.()
   }
 
-  async forceKill(): Promise<void> {
+  async forceKill(timeoutMs?: number): Promise<void> {
     const child = this.child
     if (!child) return
     this.stopping = true
@@ -316,13 +318,45 @@ export class CodexAppServerClient {
       // Already closed.
     }
     if (this.exited) return
-    const exitedPromise = this.whenExited()
+
+    const effectiveTimeoutMs =
+      typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0
+        ? Math.max(1, Math.floor(timeoutMs))
+        : (typeof this.options.forceKillTimeoutMs === 'number'
+            && Number.isFinite(this.options.forceKillTimeoutMs)
+            && this.options.forceKillTimeoutMs > 0
+            ? Math.max(1, Math.floor(this.options.forceKillTimeoutMs))
+            : defaultForceKillTimeoutMs)
+
+    let resolveExit!: () => void
+    const exitPromise = new Promise<void>((resolve) => {
+      resolveExit = resolve
+    })
+    this.exitWaiters.push(resolveExit)
+    let timer: ReturnType<typeof setTimeout> | null = null
+    const timeoutPromise = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, effectiveTimeoutMs)
+      timer.unref?.()
+    })
+
     try {
-      child.kill('SIGKILL')
-    } catch {
-      // Process may have exited concurrently.
+      try {
+        child.kill('SIGKILL')
+      } catch {
+        // Process may have exited concurrently.
+      }
+      await Promise.race([exitPromise, timeoutPromise])
+    } finally {
+      if (timer) clearTimeout(timer)
+      const idx = this.exitWaiters.indexOf(resolveExit)
+      if (idx >= 0) {
+        this.exitWaiters.splice(idx, 1)
+      }
     }
-    await exitedPromise
+
+    if (!this.exited) {
+      throw new AppServerTimeoutError(`Codex 强制终止超时（${String(effectiveTimeoutMs)}ms）`)
+    }
   }
 
   private write(message: Record<string, unknown>): void {

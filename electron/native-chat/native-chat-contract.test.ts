@@ -4560,4 +4560,133 @@ describe('AI-asks-customer question contract & 2685-1 close-reopen serialization
     }
     expect(failTimeline).toEqual(['close:start', 'close:end', 'forceTerminate'])
   })
+
+  it('2686-7: keeps secretInput redaction active during close, full shutdown, accountSwitched, and stopTurn forceTerminate errors before clearing memory', async () => {
+    const setupWithSecret = async (
+      overrides: {
+        readonly closeError?: string
+        readonly forceError?: string
+        readonly stopError?: string
+        readonly closeReturnsFalse?: boolean
+      },
+      secretVal: string,
+    ) => {
+      const logSpy = vi.fn()
+      const base = makeAdapter({
+        ...(overrides.forceError ? { forceTerminateError: new Error(overrides.forceError) } : {}),
+        ...(overrides.closeReturnsFalse ? { closeReturnsFalse: true } : {}),
+      })
+      const wrapped: FakeNativeChatAdapter = {
+        ...base,
+        async close(opts) {
+          if (overrides.closeError) throw new Error(overrides.closeError)
+          return await base.close(opts)
+        },
+        async stopTurn(input) {
+          if (overrides.stopError) throw new Error(overrides.stopError)
+          return await base.stopTurn(input)
+        },
+      }
+      const guard = createNativeChatGuard(wrapped, { log: logSpy })
+      const events: NativeChatGuardEvent[] = []
+      guard.subscribe((ev) => events.push(ev))
+      const opened = await guard.openOrResumeSession({ projectFolder: '/tmp/proj', permissionMode: 'ask' })
+      expect(opened.ok).toBe(true)
+      if (!opened.ok) throw new Error('open failed')
+      const sid = opened.data.nativeSessionId
+
+      base.setScriptForRequest('req-sec-init', {
+        deltas: [],
+        requireQuestion: {
+          questionId: 'q-sec-2686-7',
+          questions: [
+            {
+              id: 'pass',
+              question: '请输入口令',
+              multiSelect: false,
+              allowFreeText: true,
+              secretInput: true,
+              options: [],
+            },
+          ],
+        },
+      })
+      await guard.sendMessage({ requestId: 'req-sec-init', nativeSessionId: sid, text: 'ask' })
+      await vi.waitFor(() => {
+        expect(events.some((e) => e.type === 'question-requested')).toBe(true)
+      })
+      const answered = await guard.respondQuestion({
+        nativeSessionId: sid,
+        questionId: 'q-sec-2686-7',
+        answers: {},
+        freeTextAnswers: { pass: secretVal },
+      })
+      expect(answered.ok).toBe(true)
+      return { guard, sid, logSpy, base, events }
+    }
+
+    // 1. 单会话 close 抛错 + forceTerminate 抛错，两者均携带 secretVal -> 日志与返回均 0 明文，且完成后清内存
+    const sec1 = 'secret-close-force-leak-001'
+    const c1 = await setupWithSecret(
+      { closeError: `close boom ${sec1}`, forceError: `force boom ${sec1}` },
+      sec1,
+    )
+    const closeRes1 = await c1.guard.close({ nativeSessionId: c1.sid, timeoutMs: 200 })
+    expect(closeRes1.ok).toBe(false)
+    if (!closeRes1.ok) expect(closeRes1.error.customerMessage).not.toContain(sec1)
+    expect(c1.logSpy.mock.calls.some((c) => c[1] === 'native-chat.close.failed')).toBe(true)
+    expect(c1.logSpy.mock.calls.some((c) => c[1] === 'native-chat.force-terminate.failed')).toBe(true)
+    expect(JSON.stringify(c1.logSpy.mock.calls)).not.toContain(sec1)
+
+    // 确认结束后已清空该密文（新开会话带同样文本不再被前一次遗留误脱敏）
+    const openNext = await c1.guard.openOrResumeSession({ projectFolder: '/tmp/proj', permissionMode: 'ask' })
+    expect(openNext.ok).toBe(true)
+    if (openNext.ok) {
+      const beforeIdx = c1.events.length
+      c1.base.setScriptForRequest('req-after-clear', { deltas: [`fresh ${sec1}`] })
+      await c1.guard.sendMessage({ requestId: 'req-after-clear', nativeSessionId: openNext.data.nativeSessionId, text: 'hi' })
+      await vi.waitFor(() => {
+        expect(c1.events.slice(beforeIdx).some((e) => e.type === 'turn-completed')).toBe(true)
+      })
+      const deltaText = c1.events
+        .slice(beforeIdx)
+        .filter((e): e is Extract<NativeChatGuardEvent, { type: 'text-delta' }> => e.type === 'text-delta')
+        .map((e) => e.delta)
+        .join('')
+      expect(deltaText).toContain(sec1)
+    }
+
+    // 2. 全量 close() + accountSwitched() + stopTurn() 超时/失败转 forceTerminate 携带密文 -> 全部 0 明文
+    const sec2 = 'secret-full-close-leak-002'
+    const c2 = await setupWithSecret(
+      { closeReturnsFalse: true, forceError: `full force boom ${sec2}` },
+      sec2,
+    )
+    const fullClose = await c2.guard.close({ timeoutMs: 200 })
+    expect(fullClose.ok && fullClose.data.closed).toBe(false)
+    expect(JSON.stringify(c2.logSpy.mock.calls)).not.toContain(sec2)
+
+    const sec3 = 'secret-account-switch-leak-003'
+    const c3 = await setupWithSecret(
+      { closeError: `switch close boom ${sec3}`, forceError: `switch force boom ${sec3}` },
+      sec3,
+    )
+    const swRes = await c3.guard.accountSwitched({ timeoutMs: 200 })
+    expect(swRes.unclosedSessionIds).toContain(c3.sid)
+    expect(JSON.stringify(c3.logSpy.mock.calls)).not.toContain(sec3)
+
+    const sec4 = 'secret-stop-force-leak-004'
+    const c4 = await setupWithSecret(
+      { stopError: `stop boom ${sec4}`, forceError: `stop force boom ${sec4}` },
+      sec4,
+    )
+    await vi.waitFor(() => {
+      expect(c4.events.some((e) => e.type === 'turn-completed')).toBe(true)
+    })
+    const stopRes = await c4.guard.stopTurn({ nativeSessionId: c4.sid, timeoutMs: 200 })
+    expect(stopRes.ok && stopRes.data.stopped).toBe(false)
+    expect(c4.logSpy.mock.calls.some((c) => c[1] === 'native-chat.stop-turn.failed')).toBe(true)
+    expect(c4.logSpy.mock.calls.some((c) => c[1] === 'native-chat.force-terminate.failed')).toBe(true)
+    expect(JSON.stringify(c4.logSpy.mock.calls)).not.toContain(sec4)
+  })
 })

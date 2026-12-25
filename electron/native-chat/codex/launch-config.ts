@@ -14,6 +14,11 @@ const MAX_CODEX_CONFIG_BYTES = 2 * 1024 * 1024
 const MAX_MODEL_PROVIDER_LENGTH = 128
 const BARE_TOML_KEY_RE = /^[A-Za-z0-9_-]+$/
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/
+const RESERVED_CODEX_MODEL_PROVIDERS = new Set(['openai', 'ollama', 'lmstudio'])
+
+export function isReservedCodexModelProvider(name: string): boolean {
+  return RESERVED_CODEX_MODEL_PROVIDERS.has(name.trim().toLowerCase())
+}
 
 const DANGEROUS_CODEX_ENV_EXACT = new Set([
   'codex_api_key',
@@ -258,7 +263,8 @@ export function detectCodexModelProviderFromConfig(codexHome: string): string {
   }
   if (!candidate) return DEFAULT_CODEX_MODEL_PROVIDER
   try {
-    return validateModelProviderName(candidate)
+    const validated = validateModelProviderName(candidate)
+    return isReservedCodexModelProvider(validated) ? DEFAULT_CODEX_MODEL_PROVIDER : validated
   } catch {
     return DEFAULT_CODEX_MODEL_PROVIDER
   }
@@ -269,13 +275,19 @@ export function resolveCodexModelProviderName(options: {
   resumeModelProviderName?: string | null
 }): string {
   if (typeof options.resumeModelProviderName === 'string' && options.resumeModelProviderName.trim()) {
-    return validateModelProviderName(options.resumeModelProviderName)
+    const validated = validateModelProviderName(options.resumeModelProviderName)
+    if (!isReservedCodexModelProvider(validated)) {
+      return validated
+    }
   }
   return detectCodexModelProviderFromConfig(options.codexHome)
 }
 
 export function buildCodexLaunchPrefixArgs(options: CodexLaunchPrefixArgsOptions): string[] {
-  const providerName = validateModelProviderName(options.modelProviderName ?? DEFAULT_CODEX_MODEL_PROVIDER)
+  const validatedName = validateModelProviderName(options.modelProviderName ?? DEFAULT_CODEX_MODEL_PROVIDER)
+  const providerName = isReservedCodexModelProvider(validatedName)
+    ? DEFAULT_CODEX_MODEL_PROVIDER
+    : validatedName
   const providerSegment = formatTomlKeySegment(providerName)
   const safeBaseUrl = assertLoopbackGatewayBaseUrl(options.baseUrl)
 
@@ -287,6 +299,8 @@ export function buildCodexLaunchPrefixArgs(options: CodexLaunchPrefixArgsOptions
     [`model_providers.${providerSegment}.supports_websockets`, 'false'],
     [`model_providers.${providerSegment}.requires_openai_auth`, 'false'],
     [`model_providers.${providerSegment}.env_key`, escapeTomlBasicString(CODEX_LOOPBACK_ENV_KEY)],
+    [`model_providers.${providerSegment}.request_max_retries`, '0'],
+    [`model_providers.${providerSegment}.stream_max_retries`, '0'],
     ['cli_auth_credentials_store', '"file"'],
     ['check_for_update_on_startup', 'false'],
     ['otel.metrics_exporter', '"none"'],

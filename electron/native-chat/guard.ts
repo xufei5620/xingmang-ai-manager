@@ -275,11 +275,26 @@ export function createNativeChatGuard(
     cachedOptions.clear()
   }
 
-  function getSensitiveValuesForSession(session?: ActiveSessionState): readonly string[] {
+  function normalizeSessionRedactionList(
+    session?: ActiveSessionState | readonly ActiveSessionState[],
+  ): readonly ActiveSessionState[] {
+    if (!session) return []
+    return Array.isArray(session) ? session : [session]
+  }
+
+  function getSensitiveValuesForSession(
+    session?: ActiveSessionState | readonly ActiveSessionState[],
+  ): readonly string[] {
+    const sessionSecrets: string[] = []
+    for (const entry of normalizeSessionRedactionList(session)) {
+      for (const secret of entry.sessionSensitiveValues) {
+        sessionSecrets.push(secret)
+      }
+    }
     const combined = [
       ...(options.getSensitiveValues?.() ?? []),
       ...(options.sensitiveValues ?? []),
-      ...(session ? session.sessionSensitiveValues : []),
+      ...sessionSecrets,
     ]
     return [...new Set(combined.filter((entry) => typeof entry === 'string' && entry.length >= 3))]
       .sort((a, b) => b.length - a.length)
@@ -287,8 +302,8 @@ export function createNativeChatGuard(
 
   function resolveSessionForRedaction(
     detail?: Record<string, unknown>,
-    explicitSession?: ActiveSessionState,
-  ): ActiveSessionState | undefined {
+    explicitSession?: ActiveSessionState | readonly ActiveSessionState[],
+  ): ActiveSessionState | readonly ActiveSessionState[] | undefined {
     if (explicitSession) return explicitSession
     const sid = detail && typeof detail.nativeSessionId === 'string' ? detail.nativeSessionId : ''
     return sid ? activeSessions.get(sid) : undefined
@@ -298,7 +313,7 @@ export function createNativeChatGuard(
     event: string,
     error: unknown,
     detail?: Record<string, unknown>,
-    session?: ActiveSessionState,
+    session?: ActiveSessionState | readonly ActiveSessionState[],
   ): void {
     const targetSession = resolveSessionForRedaction(detail, session)
     options.log?.(
@@ -334,14 +349,15 @@ export function createNativeChatGuard(
     detail?: Record<string, unknown>,
     session?: ActiveSessionState,
   ): { readonly ok: false; readonly error: NativeChatNormalizedError } {
-    const targetSession = resolveSessionForRedaction(detail, session)
+    const resolved = resolveSessionForRedaction(detail, session)
+    const targetSession = Array.isArray(resolved) ? resolved[0] : (resolved as ActiveSessionState | undefined)
     options.log?.(
       'warn',
       logEvent,
       formatDiagnosticFailure(reason, {
         userHome,
         codexHome,
-        getSensitiveValues: () => getSensitiveValuesForSession(targetSession),
+        getSensitiveValues: () => getSensitiveValuesForSession(resolved),
       }),
       detail,
     )
@@ -353,7 +369,7 @@ export function createNativeChatGuard(
     fallbackCode?: NativeChatErrorCode,
     logEvent = 'native-chat.error',
     extraSecrets: readonly string[] = [],
-    session?: ActiveSessionState,
+    session?: ActiveSessionState | readonly ActiveSessionState[],
   ): { readonly ok: false; readonly error: NativeChatNormalizedError } {
     const sessionSecrets = getSensitiveValuesForSession(session)
     const filteredExtra = extraSecrets.filter((entry) => typeof entry === 'string' && entry.length >= 3)
@@ -399,7 +415,11 @@ export function createNativeChatGuard(
     }
   }
 
-  function retireSessionState(session: ActiveSessionState, reason: 'account-switched' | 'closed'): void {
+  function retireSessionState(
+    session: ActiveSessionState,
+    reason: 'account-switched' | 'closed',
+    retireOptions?: { readonly keepSensitiveValues?: boolean },
+  ): void {
     session.acceptingEvents = false
     session.stopSequence += 1
     clearStreamBuffers(session.streamBuffers)
@@ -426,7 +446,9 @@ export function createNativeChatGuard(
         pendingQuestions.delete(key)
       }
     }
-    session.sessionSensitiveValues.clear()
+    if (!retireOptions?.keepSensitiveValues) {
+      session.sessionSensitiveValues.clear()
+    }
   }
 
   function emitToListeners(event: NativeChatGuardEvent): void {
@@ -542,17 +564,21 @@ export function createNativeChatGuard(
         if (sanitized.turnId) terminatedTurnKeys.add(scopeKey(session.sessionEpoch, sanitized.turnId))
         if (mismatchRequestId) terminatedRequestKeys.add(scopeKey(session.sessionEpoch, mismatchRequestId))
         activeSessions.delete(session.nativeSessionId)
-        retireSessionState(session, 'closed')
+        retireSessionState(session, 'closed', { keepSensitiveValues: true })
         const cleanupPromise = (async () => {
-          await stopSessionTurnUpstream(session, {
-            ...(sanitized.turnId ? { turnId: sanitized.turnId } : {}),
-            ...(mismatchRequestId ? { requestId: mismatchRequestId } : {}),
-            reason: 'permission-mode-mismatch',
-          }).catch(() => undefined)
-          await closeWithTimeout({
-            nativeSessionId: session.nativeSessionId,
-            reason: 'close',
-          }).catch(() => undefined)
+          try {
+            await stopSessionTurnUpstream(session, {
+              ...(sanitized.turnId ? { turnId: sanitized.turnId } : {}),
+              ...(mismatchRequestId ? { requestId: mismatchRequestId } : {}),
+              reason: 'permission-mode-mismatch',
+            }, true).catch(() => undefined)
+            await closeWithTimeout({
+              nativeSessionId: session.nativeSessionId,
+              reason: 'close',
+            }, session).catch(() => undefined)
+          } finally {
+            session.sessionSensitiveValues.clear()
+          }
         })()
         session.permissionMismatch = {
           ...(mismatchRequestId ? { requestId: mismatchRequestId } : {}),
@@ -627,6 +653,7 @@ export function createNativeChatGuard(
   async function invokeForceTerminate(
     closeOpts?: NativeChatCloseOptions,
     timeoutMs = defaultForceTimeoutMs,
+    redactionSessions?: ActiveSessionState | readonly ActiveSessionState[],
   ): Promise<{ readonly terminated: boolean; readonly timedOut: boolean }> {
     const effectiveTimeoutMs = normalizeTimeoutMs(timeoutMs, defaultForceTimeoutMs)
     const work = Promise.allSettled([
@@ -639,17 +666,17 @@ export function createNativeChatGuard(
       timeoutMs: effectiveTimeoutMs,
     }
     if (outcome.kind === 'timeout') {
-      logUpstreamFailure('native-chat.force-terminate.timeout', new Error('forceTerminate timed out'), detail)
+      logUpstreamFailure('native-chat.force-terminate.timeout', new Error('forceTerminate timed out'), detail, redactionSessions)
       return { terminated: false, timedOut: true }
     }
     if (outcome.kind === 'rejected') {
-      logUpstreamFailure('native-chat.force-terminate.failed', outcome.error, detail)
+      logUpstreamFailure('native-chat.force-terminate.failed', outcome.error, detail, redactionSessions)
       return { terminated: false, timedOut: false }
     }
     const rejected = outcome.value.filter((entry): entry is PromiseRejectedResult => entry.status === 'rejected')
     if (rejected.length > 0) {
       for (const entry of rejected) {
-        logUpstreamFailure('native-chat.force-terminate.failed', entry.reason, detail)
+        logUpstreamFailure('native-chat.force-terminate.failed', entry.reason, detail, redactionSessions)
       }
       return { terminated: false, timedOut: false }
     }
@@ -659,14 +686,15 @@ export function createNativeChatGuard(
   async function runCloseWithTimeoutDetailed(
     normalizedOpts: NativeChatCloseOptions,
     timeoutMs: number,
+    redactionSessions?: ActiveSessionState | readonly ActiveSessionState[],
   ): Promise<{ readonly result: NativeChatResult<NativeChatCloseResult>; readonly forceTimedOut: boolean }> {
     const outcome = await raceWithTimeout(Promise.resolve().then(() => adapter.close(normalizedOpts)), timeoutMs)
     if (outcome.kind === 'timeout') {
       logUpstreamFailure('native-chat.close.timeout', new Error('close timed out'), {
         ...(normalizedOpts.nativeSessionId ? { nativeSessionId: normalizedOpts.nativeSessionId } : {}),
         timeoutMs,
-      })
-      const force = await invokeForceTerminate(normalizedOpts, timeoutMs)
+      }, redactionSessions)
+      const force = await invokeForceTerminate(normalizedOpts, timeoutMs, redactionSessions)
       return {
         result: {
           ok: true,
@@ -681,8 +709,8 @@ export function createNativeChatGuard(
       }
     }
     if (outcome.kind === 'rejected') {
-      const errRes = toErrorResult(outcome.error, undefined, 'native-chat.close.failed')
-      const force = await invokeForceTerminate(normalizedOpts, timeoutMs)
+      const errRes = toErrorResult(outcome.error, undefined, 'native-chat.close.failed', [], redactionSessions)
+      const force = await invokeForceTerminate(normalizedOpts, timeoutMs, redactionSessions)
       if (!force.terminated) {
         return {
           result: {
@@ -709,7 +737,7 @@ export function createNativeChatGuard(
     }
     const settled = outcome.value
     if (settled && typeof settled === 'object' && settled.closed === false) {
-      const force = await invokeForceTerminate(normalizedOpts, timeoutMs)
+      const force = await invokeForceTerminate(normalizedOpts, timeoutMs, redactionSessions)
       return {
         result: {
           ok: true,
@@ -738,6 +766,7 @@ export function createNativeChatGuard(
 
   async function closeWithTimeoutDetailed(
     closeOpts: NativeChatCloseOptions,
+    redactionSessions?: ActiveSessionState | readonly ActiveSessionState[],
   ): Promise<{ readonly result: NativeChatResult<NativeChatCloseResult>; readonly forceTimedOut: boolean }> {
     const timeoutMs = normalizeTimeoutMs(closeOpts.timeoutMs, defaultCloseTimeoutMs)
     const targetSessionId = typeof closeOpts.nativeSessionId === 'string' && closeOpts.nativeSessionId.trim()
@@ -753,7 +782,7 @@ export function createNativeChatGuard(
       if (previousClose) {
         await previousClose.catch(() => undefined)
       }
-      const detailed = await runCloseWithTimeoutDetailed(normalizedOpts, timeoutMs)
+      const detailed = await runCloseWithTimeoutDetailed(normalizedOpts, timeoutMs, redactionSessions)
       if (targetSessionId) {
         if (detailed.result.ok && detailed.result.data.closed) {
           unclosedSessionIds.delete(targetSessionId)
@@ -775,13 +804,17 @@ export function createNativeChatGuard(
     return await runPromise
   }
 
-  async function closeWithTimeout(closeOpts: NativeChatCloseOptions): Promise<NativeChatResult<NativeChatCloseResult>> {
-    return (await closeWithTimeoutDetailed(closeOpts)).result
+  async function closeWithTimeout(
+    closeOpts: NativeChatCloseOptions,
+    redactionSessions?: ActiveSessionState | readonly ActiveSessionState[],
+  ): Promise<NativeChatResult<NativeChatCloseResult>> {
+    return (await closeWithTimeoutDetailed(closeOpts, redactionSessions)).result
   }
 
   async function stopSessionTurnUpstream(
     session: ActiveSessionState,
     input: { readonly turnId?: string; readonly requestId?: string; readonly reason?: string; readonly timeoutMs?: number },
+    deferSensitiveClear = false,
   ): Promise<NativeChatResult<NativeChatStopTurnResult>> {
     const timeoutMs = normalizeTimeoutMs(input.timeoutMs, defaultStopTimeoutMs)
     const outcome = await raceWithTimeout(
@@ -812,15 +845,21 @@ export function createNativeChatGuard(
       }
       const targetSessionId = session.nativeSessionId
       activeSessions.delete(targetSessionId)
-      retireSessionState(session, 'closed')
+      retireSessionState(session, 'closed', { keepSensitiveValues: true })
       const forcePromise = (async () => {
-        const force = await invokeForceTerminate({ nativeSessionId: targetSessionId, timeoutMs, reason: 'stop-timeout' }, timeoutMs)
-        if (force.terminated) {
-          unclosedSessionIds.delete(targetSessionId)
-        } else {
-          unclosedSessionIds.add(targetSessionId)
+        try {
+          const force = await invokeForceTerminate({ nativeSessionId: targetSessionId, timeoutMs, reason: 'stop-timeout' }, timeoutMs, session)
+          if (force.terminated) {
+            unclosedSessionIds.delete(targetSessionId)
+          } else {
+            unclosedSessionIds.add(targetSessionId)
+          }
+          return force
+        } finally {
+          if (!deferSensitiveClear) {
+            session.sessionSensitiveValues.clear()
+          }
         }
-        return force
       })()
       let trackedForceClose!: Promise<NativeChatResult<NativeChatCloseResult>>
       trackedForceClose = forcePromise.then((force): NativeChatResult<NativeChatCloseResult> => ({
@@ -1775,11 +1814,15 @@ export function createNativeChatGuard(
       const session = activeSessions.get(targetSessionId)
       if (session) {
         activeSessions.delete(targetSessionId)
-        retireSessionState(session, retireReason)
+        retireSessionState(session, retireReason, { keepSensitiveValues: true })
       } else if (!(retiredSessionReasons.get(targetSessionId) === 'account-switched' && retireReason === 'closed')) {
         retiredSessionReasons.set(targetSessionId, retireReason)
       }
-      return await closeWithTimeout(normalizedCloseOptions)
+      try {
+        return await closeWithTimeout(normalizedCloseOptions, session)
+      } finally {
+        session?.sessionSensitiveValues.clear()
+      }
     }
 
     if (closed && !inFlightFullClose && lastCloseSucceeded) {
@@ -1787,13 +1830,14 @@ export function createNativeChatGuard(
     }
     if (inFlightFullClose) return await inFlightFullClose
 
-    const activeSnapshotIds = !closed ? [...activeSessions.keys()] : []
+    const retiredSessions = !closed ? [...activeSessions.values()] : []
+    const activeSnapshotIds = retiredSessions.map((entry) => entry.nativeSessionId)
     if (!closed) {
       closed = true
       invalidateOptionsCache()
       inFlightOpens.clear()
-      for (const session of activeSessions.values()) {
-        retireSessionState(session, closeOptions?.reason === 'account-switched' ? 'account-switched' : 'closed')
+      for (const session of retiredSessions) {
+        retireSessionState(session, closeOptions?.reason === 'account-switched' ? 'account-switched' : 'closed', { keepSensitiveValues: true })
       }
       activeSessions.clear()
       pendingApprovals.clear()
@@ -1801,7 +1845,7 @@ export function createNativeChatGuard(
       unsubscribeUpstream()
     }
 
-    const runClose = closeWithTimeout(normalizedCloseOptions).then((res) => {
+    const runClose = closeWithTimeout(normalizedCloseOptions, retiredSessions).then((res) => {
       lastCloseSucceeded = res.ok && res.data.closed
       if (lastCloseSucceeded) {
         unclosedSessionIds.clear()
@@ -1811,6 +1855,10 @@ export function createNativeChatGuard(
         }
       }
       return res
+    }).finally(() => {
+      for (const session of retiredSessions) {
+        session.sessionSensitiveValues.clear()
+      }
     })
     inFlightFullClose = runClose.finally(() => {
       inFlightFullClose = null
@@ -1834,7 +1882,9 @@ export function createNativeChatGuard(
 
     const activeSnapshot = [...activeSessions.values()]
     activeSessions.clear()
-    for (const session of activeSnapshot) retireSessionState(session, 'account-switched')
+    for (const session of activeSnapshot) {
+      retireSessionState(session, 'account-switched', { keepSensitiveValues: true })
+    }
     pendingApprovals.clear()
     pendingQuestions.clear()
 
@@ -1846,18 +1896,22 @@ export function createNativeChatGuard(
 
     await Promise.all(
       activeSnapshot.map(async (session) => {
-        const { result: res, forceTimedOut } = await closeWithTimeoutDetailed({
-          nativeSessionId: session.nativeSessionId,
-          timeoutMs,
-          reason: 'account-switched',
-        })
-        if (res.ok && res.data.closed) {
-          closedSessionIds.push(session.nativeSessionId)
-        } else {
-          unclosedSessionIds.push(session.nativeSessionId)
+        try {
+          const { result: res, forceTimedOut } = await closeWithTimeoutDetailed({
+            nativeSessionId: session.nativeSessionId,
+            timeoutMs,
+            reason: 'account-switched',
+          }, session)
+          if (res.ok && res.data.closed) {
+            closedSessionIds.push(session.nativeSessionId)
+          } else {
+            unclosedSessionIds.push(session.nativeSessionId)
+          }
+          if (!res.ok || res.data.forced) forcedSessionIds.push(session.nativeSessionId)
+          if ((res.ok && res.data.timedOut) || forceTimedOut) timedOut = true
+        } finally {
+          session.sessionSensitiveValues.clear()
         }
-        if (!res.ok || res.data.forced) forcedSessionIds.push(session.nativeSessionId)
-        if ((res.ok && res.data.timedOut) || forceTimedOut) timedOut = true
       }),
     )
 

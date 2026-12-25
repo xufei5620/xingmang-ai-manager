@@ -491,4 +491,155 @@ describe('codex loopback-gateway (6 defenses + Responses SSE/JSON)', () => {
     })
     expect(res.status).toBe(413)
   })
+
+  it('never retries upstream 500, 403 balance error, or mid-stream drop, and allows slow continuous chunked streams past both connectTimeoutMs and idleTimeoutMs', async () => {
+    // 1. 500, 403, mid-stream drop each hit upstream strictly once
+    let scenario: '500' | '403' | 'drop' = '500'
+    let upstreamHits = 0
+    const upstream = await startFakeUpstream(async (_req, _body, res) => {
+      upstreamHits += 1
+      if (scenario === '500') {
+        res.writeHead(500, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: { message: 'internal boom', type: 'server_error' } }))
+        return
+      }
+      if (scenario === '403') {
+        res.writeHead(403, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: { message: '余额不足，请充值', type: 'billing_error' } }))
+        return
+      }
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.write('data: {"type":"response.output_text.delta","delta":"partial"}\n\n')
+      await new Promise((r) => setTimeout(r, 15))
+      res.socket?.destroy()
+    })
+
+    const gateway = await startCodexLoopbackGateway({
+      allowLoopbackUpstream: true,
+      resolveUpstream: async () => ({
+        baseUrl: upstream.baseUrl,
+        apiKey: 'sk-single-hit-test',
+      }),
+    })
+    openGateways.push(gateway)
+
+    const r500 = await fetch(`${gateway.baseUrl}/responses`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${gateway.token}`, 'content-type': 'application/json' },
+      body: '{}',
+    })
+    expect(r500.status).toBe(500)
+    expect(upstreamHits).toBe(1)
+
+    scenario = '403'
+    const r403 = await fetch(`${gateway.baseUrl}/responses`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${gateway.token}`, 'content-type': 'application/json' },
+      body: '{}',
+    })
+    expect(r403.status).toBe(403)
+    expect(upstreamHits).toBe(2)
+
+    scenario = 'drop'
+    try {
+      const rDrop = await fetch(`${gateway.baseUrl}/responses`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${gateway.token}`, 'content-type': 'application/json' },
+        body: '{}',
+      })
+      await rDrop.text()
+    } catch {
+      // Mid-stream socket destruction is expected to surface as stream error.
+    }
+    expect(upstreamHits).toBe(3)
+
+    // 2. Slow continuous stream exceeding both connectTimeoutMs (60ms) and idleTimeoutMs (90ms) completes 200
+    const slowChunkUpstream = await startFakeUpstream(async (_req, _body, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      for (let i = 0; i < 6; i += 1) {
+        await new Promise((r) => setTimeout(r, 40))
+        res.write(`data: {"type":"response.output_text.delta","delta":"c${String(i)}"}\n\n`)
+      }
+      res.write(
+        'data: '
+        + JSON.stringify({
+          type: 'response.completed',
+          response: { usage: { input_tokens: 11, output_tokens: 6, total_tokens: 17 } },
+        })
+        + '\n\n',
+      )
+      res.end()
+    })
+    const longStreamGateway = await startCodexLoopbackGateway({
+      allowLoopbackUpstream: true,
+      connectTimeoutMs: 60,
+      idleTimeoutMs: 90,
+      resolveUpstream: async () => ({
+        baseUrl: slowChunkUpstream.baseUrl,
+        apiKey: 'sk-long-stream',
+      }),
+    })
+    openGateways.push(longStreamGateway)
+
+    const longRes = await fetch(`${longStreamGateway.baseUrl}/responses`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${longStreamGateway.token}`, 'content-type': 'application/json' },
+      body: '{}',
+    })
+    expect(longRes.status).toBe(200)
+    const longBody = await longRes.text()
+    expect(longBody).toContain('c5')
+    expect(longStreamGateway.getLastObservedUsage()).toEqual({
+      inputTokens: 11,
+      outputTokens: 6,
+      totalTokens: 17,
+    })
+
+    // 3. Connect timeout before headers -> 408; idle stall after headers -> aborted + recorded 408
+    const neverHeadersUpstream = await startFakeUpstream(() => {
+      // Hold without headers
+    })
+    const connectFailGateway = await startCodexLoopbackGateway({
+      allowLoopbackUpstream: true,
+      connectTimeoutMs: 50,
+      idleTimeoutMs: 500,
+      resolveUpstream: async () => ({ baseUrl: neverHeadersUpstream.baseUrl, apiKey: 'sk-conn-to' }),
+    })
+    openGateways.push(connectFailGateway)
+    const connRes = await fetch(`${connectFailGateway.baseUrl}/responses`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${connectFailGateway.token}`, 'content-type': 'application/json' },
+      body: '{}',
+    })
+    expect(connRes.status).toBe(408)
+    expect(connectFailGateway.getLastUpstreamError()?.message).toContain('connection timed out')
+
+    const idleStallUpstream = await startFakeUpstream((_req, _body, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.write('data: {"type":"response.output_text.delta","delta":"start"}\n\n')
+      // Stall after headers & first chunk
+    })
+    const idleFailGateway = await startCodexLoopbackGateway({
+      allowLoopbackUpstream: true,
+      connectTimeoutMs: 500,
+      idleTimeoutMs: 60,
+      resolveUpstream: async () => ({ baseUrl: idleStallUpstream.baseUrl, apiKey: 'sk-idle-to' }),
+    })
+    openGateways.push(idleFailGateway)
+    try {
+      const idleRes = await fetch(`${idleFailGateway.baseUrl}/responses`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${idleFailGateway.token}`, 'content-type': 'application/json' },
+        body: '{}',
+      })
+      await idleRes.text()
+    } catch {
+      // Truncated stream after idle timeout
+    }
+    expect(idleFailGateway.getLastUpstreamError()).toMatchObject({
+      statusCode: 408,
+      code: 'NETWORK_ERROR',
+    })
+    expect(idleFailGateway.getLastUpstreamError()?.message).toContain('idle timed out')
+  })
 })
