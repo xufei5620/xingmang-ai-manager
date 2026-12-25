@@ -1,0 +1,66 @@
+/* 颜色、阴影、字体。整套界面只从这里取值，深色只换这一张表。 */
+.xm-app {
+  --window: linear-gradient(165deg, #e4edf6 0%, #edf2f8 46%, #f4f1ea 100%);
+  --window-fade: #ecf1f6;
+  --panel: #fbfcfe;
+  --card: #fff;
+  --popover: #eef3f9;
+  --ink: #16243d;
+  --ink-2: #4c5b74;
+  --ink-3: #5c6a82;
+  --line: #14284a14;
+  --line-2: #14284a24;
+  --fill: #f1f5fa;
+  --fill-2: #e6edf6;
+  --primary: linear-gradient(180deg, #21467b, #12294d);
+  --on-primary: #fff;
+  --blue: #2560b8;
+  --selected: #2560b814;
+  --nav-selected: #2560b81c;
+  --gold: #80530c;
+  --gold-fill: #fcf5e6;
+  --gold-line: #e6cc98;
+  --success: #187452;
+  --danger: #b5352b;
+  --track: #dfe7f1;
+  --ring-track: #c3cfde;
+  --hover: #12294d12;
+  --hover-soft: #12294d0d;
+  --shadow-card: 0 1px 2px #12294d0d, 0 6px 18px #12294d0b;
+  --shadow-popover: 0 2px 6px #12294d14, 0 22px 54px #12294d29;
+  --highlight: inset 0 1px 0 #ffffff33;
+  --scrollbar: #14284a26;
+  --font: 'Xingmang Chinese Quotes', 'Inter Variable', Inter, 'Noto Sans SC Variable', 'Noto Sans SC', sans-serif;
+  --font-cjk: 'Noto Sans SC Variable', 'Noto Sans SC', sans-serif;
+  --ease-slide: cubic-bezier(.3, .7, .2, 1);
+}
+
+.xm-app[data-theme='dark'] {
+  --window: linear-gradient(165deg, #0c1524, #0e1828 50%, #141c29);
+  --window-fade: #0f1928;
+  --panel: #121c2c;
+  --card: #1a2639;
+  --popover: #152033;
+  --ink: #e8eef8;
+  --ink-2: #b3c0d5;
+  --ink-3: #9aa8bf;
+  --line: #ffffff14;
+  --line-2: #ffffff24;
+  --fill: #202e44;
+  --fill-2: #2a3a54;
+  --primary: linear-gradient(180deg, #3f7ad0, #2c63b6);
+  --blue: #8cb8f5;
+  --selected: #6ea4ea24;
+  --nav-selected: #6ea4ea2b;
+  --gold: #f0cf93;
+  --gold-fill: #33291a;
+  --gold-line: #6d5630;
+  --success: #6fd0a4;
+  --danger: #ff9c92;
+  --track: #2c3b54;
+  --ring-track: #465671;
+  --hover: #ffffff14;
+  --hover-soft: #ffffff0f;
+  --shadow-card: 0 1px 2px #0006, 0 8px 22px #0003;
+  --shadow-popover: 0 2px 6px #0007, 0 24px 60px #0009;
+}

@@ -76,6 +76,7 @@ scripts/verify-linux-deb.test.cjs
 scripts/verify-main-ownership.test.cjs
 scripts/verify-package-site.test.cjs
 scripts/verify-packaged-hardening.test.cjs
+scripts/verify-panels-boundary.test.cjs
 scripts/verify-release-artifacts.test.cjs
 scripts/verify-release-environment.test.cjs
 scripts/verify-renderer-boundary.test.cjs
