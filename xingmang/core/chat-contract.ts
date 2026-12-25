@@ -1,4 +1,4 @@
-import type { UiAccountLease, UiDomainError, UiResult, UiSiteId, UiSupportLevel, UiUnsubscribe } from './common'
+import type { UiAccountLease, UiDomainError, UiPlatformId, UiResult, UiSiteId, UiSupportLevel, UiUnsubscribe } from './common'
 
 /**
  * 原生对话可选权限档位（与底层工作台能力一一对应，具体支持子集由各工具在运行时返回）。
@@ -562,6 +562,8 @@ export interface ChatCompactContextResult {
 
 export interface ChatVoiceInputSnapshot {
   readonly state: ChatVoiceInputState
+  readonly modelSizeBytes: number
+  readonly modelSizeLabel: string
   readonly downloadProgressPercent?: number
   readonly partialTranscript?: string
   readonly customerMessage: string
@@ -569,6 +571,17 @@ export interface ChatVoiceInputSnapshot {
 
 export interface ChatDownloadVoiceModelResult {
   readonly snapshot: ChatVoiceInputSnapshot
+}
+
+export interface ChatCancelVoiceModelDownloadResult {
+  readonly cancelled: boolean
+  readonly snapshot: ChatVoiceInputSnapshot
+}
+
+export interface ChatOpenSystemMicrophoneSettingsResult {
+  readonly opened: boolean
+  readonly platform: UiPlatformId
+  readonly customerMessage: string
 }
 
 export interface ChatStartVoiceInputInput {
@@ -783,6 +796,8 @@ export interface ChatDomainService {
   compactContext(input: ChatCompactContextInput): Promise<UiResult<ChatCompactContextResult, ChatErrorCode>>
   getVoiceInputState(): Promise<UiResult<ChatVoiceInputSnapshot, ChatErrorCode>>
   downloadVoiceModel(): Promise<UiResult<ChatDownloadVoiceModelResult, ChatErrorCode>>
+  cancelVoiceModelDownload(): Promise<UiResult<ChatCancelVoiceModelDownloadResult, ChatErrorCode>>
+  openSystemMicrophoneSettings(): Promise<UiResult<ChatOpenSystemMicrophoneSettingsResult, ChatErrorCode>>
   startVoiceInput(input?: ChatStartVoiceInputInput): Promise<UiResult<ChatStartVoiceInputResult, ChatErrorCode>>
   stopVoiceInput(input?: ChatStopVoiceInputInput): Promise<UiResult<ChatStopVoiceInputResult, ChatErrorCode>>
   subscribe(listener: (event: ChatDomainEvent) => void): UiUnsubscribe

@@ -1,4 +1,4 @@
-import type { ChatBillingSourceKind } from './chat-contract'
+import type { ChatBillingSourceKind, ChatInteractionMode, ChatPermissionMode } from './chat-contract'
 import type { UiAccountLease, UiActionHint, UiResult, UiUnsubscribe } from './common'
 
 export type FirstRunErrorCode =
@@ -7,6 +7,7 @@ export type FirstRunErrorCode =
   | 'INVALID_INPUT'
   | 'NO_DEFAULT_TOOL'
   | 'TOOL_ALREADY_READY'
+  | 'TOOL_NOT_INSTALLING'
   | 'INSTALL_ALREADY_RUNNING'
   | 'ELEVATION_CONFIRMATION_REQUIRED'
   | 'INSTALL_FAILED'
@@ -44,6 +45,7 @@ export interface FirstRunDefaultToolResolution {
 
 export const FIRST_RUN_INSTALL_PHASES = [
   'idle',
+  'waiting-elevation',
   'checking',
   'queued',
   'installing-runtime',
@@ -89,6 +91,7 @@ export const FIRST_RUN_PENDING_SEND_PHASES = [
   'editing',
   'auto-dispatching',
   'dispatched',
+  'dispatch-failed',
   'withdrawn',
   'paused-on-install-failed',
   'discarded-on-account-change',
@@ -103,6 +106,11 @@ export interface FirstRunPendingSendDraft {
   readonly attachmentIds: readonly string[]
   readonly skillIds: readonly string[]
   readonly folderId: string | null
+  readonly modelId: string | null
+  readonly reasoningEffort: string | null
+  readonly permissionMode: ChatPermissionMode | null
+  readonly interactionMode: ChatInteractionMode | null
+  readonly fastMode: boolean | null
 }
 
 export interface FirstRunPendingSendSnapshot {
@@ -114,6 +122,12 @@ export interface FirstRunPendingSendSnapshot {
   readonly canEdit: boolean
   readonly canWithdraw: boolean
   readonly canRetryInstall: boolean
+  readonly canRetryDispatch: boolean
+  readonly failureCode: string | null
+  readonly failureMessage: string | null
+  readonly actionHint: UiActionHint
+  /** 因切换首页工具或准备其他工具自动撤回时为 true，供界面将原草稿回填输入框。 */
+  readonly restoreToComposer: boolean
   readonly customerMessage: string
 }
 
@@ -124,6 +138,11 @@ export interface FirstRunEnqueuePendingSendInput {
   readonly attachmentIds?: readonly string[]
   readonly skillIds?: readonly string[]
   readonly folderId?: string | null
+  readonly modelId?: string | null
+  readonly reasoningEffort?: string | null
+  readonly permissionMode?: ChatPermissionMode | null
+  readonly interactionMode?: ChatInteractionMode | null
+  readonly fastMode?: boolean | null
 }
 
 export interface FirstRunCommitEditPendingSendInput {
@@ -132,6 +151,11 @@ export interface FirstRunCommitEditPendingSendInput {
   readonly attachmentIds?: readonly string[]
   readonly skillIds?: readonly string[]
   readonly folderId?: string | null
+  readonly modelId?: string | null
+  readonly reasoningEffort?: string | null
+  readonly permissionMode?: ChatPermissionMode | null
+  readonly interactionMode?: ChatInteractionMode | null
+  readonly fastMode?: boolean | null
 }
 
 export interface FirstRunWithdrawPendingSendResult {
@@ -156,10 +180,12 @@ export interface FirstRunUpgradeNoticeSnapshot {
   readonly seenAt: string | null
   readonly relocationLinks: readonly FirstRunRelocationLink[]
   readonly rollbackWindowDays: number
+  readonly rollbackTargetVersion: string | null
   readonly customerMessage: string
 }
 
 export interface FirstRunRetryInstallInput {
+  readonly providerId?: string
   readonly elevationConfirmed?: boolean
 }
 
@@ -239,6 +265,7 @@ export interface FirstRunDomainService {
   enqueuePendingSend(input: FirstRunEnqueuePendingSendInput): Promise<UiResult<FirstRunPendingSendSnapshot, FirstRunErrorCode>>
   beginEditPendingSend(input: { readonly pendingSendId: string }): Promise<UiResult<FirstRunPendingSendSnapshot, FirstRunErrorCode>>
   commitEditPendingSend(input: FirstRunCommitEditPendingSendInput): Promise<UiResult<FirstRunPendingSendSnapshot, FirstRunErrorCode>>
+  retryDispatchPendingSend(input?: { readonly pendingSendId?: string }): Promise<UiResult<FirstRunPendingSendSnapshot, FirstRunErrorCode>>
   withdrawPendingSend(input: { readonly pendingSendId: string }): Promise<UiResult<FirstRunWithdrawPendingSendResult, FirstRunErrorCode>>
   dismissUpgradeNotice(input?: FirstRunDismissUpgradeNoticeInput): Promise<UiResult<FirstRunUpgradeNoticeSnapshot, FirstRunErrorCode>>
   openArtifact(input: FirstRunOpenArtifactInput): Promise<UiResult<FirstRunOpenArtifactResult, FirstRunErrorCode>>

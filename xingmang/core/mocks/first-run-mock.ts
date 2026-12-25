@@ -1,6 +1,8 @@
 import {
   CHAT_BUILTIN_DEFAULT_PROVIDER_ID,
   type ChatBillingSourceKind,
+  type ChatInteractionMode,
+  type ChatPermissionMode,
   type ChatProviderAvailability,
   type ChatProviderOption,
 } from '../chat-contract'
@@ -38,14 +40,39 @@ export interface FirstRunCustomerProfileConfig {
   readonly lastUsedProviderId?: string | null
   readonly providerAvailabilityOverrides?: Readonly<Record<string, ChatProviderAvailability>>
   readonly upgradedFromVersion?: '0.2.19' | '0.2.27' | null
+  readonly rollbackTargetVersion?: string | null
 }
+
+export type FirstRunDispatchOutcome =
+  | {
+      readonly ok: true
+      readonly conversationId: string
+      readonly turnId: string
+    }
+  | {
+      readonly ok: false
+      readonly code: string
+      readonly customerMessage: string
+      readonly actionHint: UiActionHint
+    }
 
 export interface MockFirstRunStateReader {
   getLease(): UiAccountLease | null
   getSiteId(): UiSiteId
   getSessionRevision(): number
   listProvidersSnapshot(lease: UiAccountLease): readonly ChatProviderOption[]
-  dispatchApprovedPendingSend(draft: FirstRunPendingSendDraft): Promise<{ readonly conversationId: string; readonly turnId: string }>
+  dispatchApprovedPendingSend(draft: FirstRunPendingSendDraft): Promise<FirstRunDispatchOutcome>
+  getProviderOptionsSnapshot?(
+    lease: UiAccountLease,
+    providerId: string,
+  ): {
+    readonly modelId: string | null
+    readonly reasoningEffort: string | null
+    readonly permissionMode: ChatPermissionMode | null
+    readonly interactionMode: ChatInteractionMode | null
+    readonly fastMode: boolean | null
+  } | null
+  onExplicitProviderSelected?(providerId: string): void
   now?(): Date
 }
 
@@ -53,6 +80,7 @@ export interface MockFirstRunController {
   readonly service: FirstRunDomainService
   resetStateForAccountSwitch(previousRevision: number): void
   broadcastAccountReset(lease: UiAccountLease | null, targetRevision: number): void
+  syncDefaultToolChanged(nextProviderId: string): void
   configureCustomerProfile(config: FirstRunCustomerProfileConfig): void
   setInstallState(patch: Partial<FirstRunInstallState>): void
   requireElevationBeforeInstall(reason?: string, declineImpact?: string): void
@@ -77,7 +105,27 @@ interface StoredPendingSendState {
   draft: FirstRunPendingSendDraft
   dispatchedConversationId: string | null
   dispatchedTurnId: string | null
+  failureCode: string | null
+  failureMessage: string | null
+  actionHint: UiActionHint
+  restoreToComposer: boolean
   customerMessage: string
+}
+
+const ACTIVELY_INSTALLING_PHASES = new Set<FirstRunInstallPhase>([
+  'checking',
+  'queued',
+  'installing-runtime',
+  'installing-tool',
+  'verifying',
+])
+
+function cloneDraft(draft: FirstRunPendingSendDraft): FirstRunPendingSendDraft {
+  return {
+    ...draft,
+    attachmentIds: [...draft.attachmentIds],
+    skillIds: [...draft.skillIds],
+  }
 }
 
 interface StoredArtifactRecord {
@@ -159,16 +207,23 @@ export function createMockFirstRunService(reader: MockFirstRunStateReader): Mock
     lastUsedProviderId: null,
     providerAvailabilityOverrides: {},
     upgradedFromVersion: null,
+    rollbackTargetVersion: null,
   }
   let requiresElevationConfirmation = false
   let elevationReason = '需要先安装默认工具所需的系统运行环境。'
   let elevationDeclineImpact = '若暂不授权，不影响留在首页输入或换用本机其他已安装工具。'
   let installOverride: Partial<FirstRunInstallState> | null = null
   let activePendingSend: StoredPendingSendState | null = null
+  let pendingComposerRestore: {
+    readonly pendingSendId: string
+    readonly draft: FirstRunPendingSendDraft
+    readonly customerMessage: string
+  } | null = null
   let pendingSeq = 0
   let dispatchCount = 0
   let machineUpgradeSeen = false
   let machineUpgradeSeenAt: string | null = null
+  let machineRestartRequired = false
   let asyncGate: FirstRunMockGateHook | null = null
   let nextFailureMethod: string | null = null
   let nextFailureCode: FirstRunErrorCode = 'SERVER_ERROR'
@@ -346,6 +401,12 @@ export function createMockFirstRunService(reader: MockFirstRunStateReader): Mock
     if (target?.availability === 'ready') {
       phase = 'ready'
       customerMessage = `${target.displayName} 已就绪，可以直接发送消息。`
+    } else if (requiresElevationConfirmation) {
+      phase = 'waiting-elevation'
+      customerMessage = `${elevationReason}${elevationDeclineImpact}`
+    } else if (machineRestartRequired) {
+      phase = 'needs-restart'
+      customerMessage = '运行环境主文件已安装，需要重启电脑后生效。'
     } else if (target?.availability === 'not-installed') {
       if (resolution.resolutionTier === 'returning-explicit-uninstalled-awaiting-install') {
         phase = 'idle'
@@ -364,17 +425,43 @@ export function createMockFirstRunService(reader: MockFirstRunStateReader): Mock
       elevationPrompt: requiresElevationConfirmation
         ? { reason: elevationReason, declineImpact: elevationDeclineImpact }
         : null,
-      restartRequired: false,
+      restartRequired: machineRestartRequired,
       retryable: false,
       actionHint: 'none',
       customerMessage,
       updatedAt: nowIso(),
     }
-    return installOverride ? { ...base, ...installOverride } : base
+    if (!installOverride) return base
+    if (installOverride.providerId && installOverride.providerId !== resolution.effectiveProviderId) {
+      return base
+    }
+    return {
+      ...base,
+      ...installOverride,
+      restartRequired: machineRestartRequired || installOverride.restartRequired === true,
+    }
   }
 
   function buildPendingSendSnapshot(): FirstRunPendingSendSnapshot {
     if (!activePendingSend) {
+      if (pendingComposerRestore) {
+        return {
+          pendingSendId: pendingComposerRestore.pendingSendId,
+          phase: 'withdrawn',
+          draft: cloneDraft(pendingComposerRestore.draft),
+          dispatchedConversationId: null,
+          dispatchedTurnId: null,
+          canEdit: false,
+          canWithdraw: false,
+          canRetryInstall: false,
+          canRetryDispatch: false,
+          failureCode: null,
+          failureMessage: null,
+          actionHint: 'none',
+          restoreToComposer: true,
+          customerMessage: pendingComposerRestore.customerMessage,
+        }
+      }
       return {
         pendingSendId: null,
         phase: 'none',
@@ -384,30 +471,41 @@ export function createMockFirstRunService(reader: MockFirstRunStateReader): Mock
         canEdit: false,
         canWithdraw: false,
         canRetryInstall: false,
+        canRetryDispatch: false,
+        failureCode: null,
+        failureMessage: null,
+        actionHint: 'none',
+        restoreToComposer: false,
         customerMessage: '',
       }
     }
     const phase = activePendingSend.phase
-    const mutable = phase === 'queued-for-install' || phase === 'paused-on-install-failed'
+    const mutable =
+      phase === 'queued-for-install' ||
+      phase === 'paused-on-install-failed' ||
+      phase === 'dispatch-failed'
     return {
       pendingSendId: activePendingSend.pendingSendId,
       phase,
-      draft: {
-        ...activePendingSend.draft,
-        attachmentIds: [...activePendingSend.draft.attachmentIds],
-        skillIds: [...activePendingSend.draft.skillIds],
-      },
+      draft: cloneDraft(activePendingSend.draft),
       dispatchedConversationId: activePendingSend.dispatchedConversationId,
       dispatchedTurnId: activePendingSend.dispatchedTurnId,
       canEdit: mutable,
       canWithdraw: mutable || phase === 'editing',
       canRetryInstall: phase === 'paused-on-install-failed',
+      canRetryDispatch: phase === 'dispatch-failed',
+      failureCode: activePendingSend.failureCode,
+      failureMessage: activePendingSend.failureMessage,
+      actionHint: activePendingSend.actionHint,
+      restoreToComposer: activePendingSend.restoreToComposer,
       customerMessage: activePendingSend.customerMessage,
     }
   }
 
   function buildUpgradeNoticeSnapshot(): FirstRunUpgradeNoticeSnapshot {
     const prevVersion = customerProfile.upgradedFromVersion ?? null
+    const rollbackTargetVersion = prevVersion ? (customerProfile.rollbackTargetVersion ?? '0.2.28') : null
+    const rollbackWindowDays = 7
     const visible = Boolean(prevVersion && !machineUpgradeSeen)
     return {
       visible,
@@ -416,9 +514,10 @@ export function createMockFirstRunService(reader: MockFirstRunStateReader): Mock
       seen: machineUpgradeSeen,
       seenAt: machineUpgradeSeenAt,
       relocationLinks: prevVersion ? DEFAULT_RELOCATION_LINKS : [],
-      rollbackWindowDays: 7,
-      customerMessage: visible
-        ? `你原来的工具配置、登录与历史作品均已完整保留未删；如需退回，7 天内仍可无损回到经典版 ${prevVersion === '0.2.19' ? '0.2.28' : '0.2.28'}。`
+      rollbackWindowDays,
+      rollbackTargetVersion,
+      customerMessage: visible && rollbackTargetVersion
+        ? `你原来的工具配置、登录与历史作品（来自 ${prevVersion}）均已完整保留未删；如需退回，${rollbackWindowDays} 天内仍可无损回到经典版 ${rollbackTargetVersion}。`
         : '',
     }
   }
@@ -475,6 +574,106 @@ export function createMockFirstRunService(reader: MockFirstRunStateReader): Mock
     return uiErr(code, '首次启动状态操作失败，请稍后重试。', { retryable: true, actionHint: 'retry' })
   }
 
+  function withdrawActivePendingSendForToolSwitch(reasonMessage: string): void {
+    if (!activePendingSend) return
+    const p = activePendingSend.phase
+    if (
+      p !== 'queued-for-install' &&
+      p !== 'editing' &&
+      p !== 'paused-on-install-failed' &&
+      p !== 'dispatch-failed'
+    ) {
+      return
+    }
+    const restoredDraft = cloneDraft(activePendingSend.draft)
+    const id = activePendingSend.pendingSendId
+    const rev = currentRevision()
+    activePendingSend = null
+    pendingComposerRestore = {
+      pendingSendId: id,
+      draft: restoredDraft,
+      customerMessage: reasonMessage,
+    }
+    emit({
+      type: 'pending-send-changed',
+      sessionRevision: rev,
+      pendingSend: buildPendingSendSnapshot(),
+    })
+  }
+
+  async function executeDispatch(pending: StoredPendingSendState, lease: UiAccountLease): Promise<void> {
+    const rev = currentRevision()
+    if (
+      pending.ownerSiteId !== lease.siteId ||
+      pending.ownerUserId !== lease.userId ||
+      pending.sessionRevision !== rev
+    ) {
+      return
+    }
+    if (dispatchedPendingIds.has(pending.pendingSendId) || pending.phase === 'auto-dispatching') {
+      return
+    }
+
+    pending.phase = 'auto-dispatching'
+    pending.failureCode = null
+    pending.failureMessage = null
+    pending.actionHint = 'none'
+    pending.restoreToComposer = false
+    pending.customerMessage = '工具已就绪，正在为你发出消息…'
+    emit({
+      type: 'pending-send-changed',
+      sessionRevision: rev,
+      pendingSend: buildPendingSendSnapshot(),
+    })
+
+    let outcome: FirstRunDispatchOutcome
+    try {
+      outcome = await reader.dispatchApprovedPendingSend(pending.draft)
+    } catch {
+      outcome = {
+        ok: false,
+        code: 'DISPATCH_FAILED',
+        customerMessage: '消息未能发出，原内容与选项已完整保留，请检查后手动点击重试发送。',
+        actionHint: 'retry',
+      }
+    }
+
+    if (currentRevision() !== rev || activePendingSend !== pending) {
+      return
+    }
+
+    if (!outcome.ok) {
+      pending.phase = 'dispatch-failed'
+      pending.dispatchedConversationId = null
+      pending.dispatchedTurnId = null
+      pending.failureCode = outcome.code
+      pending.failureMessage = outcome.customerMessage
+      pending.actionHint = outcome.actionHint
+      pending.customerMessage = outcome.customerMessage
+      emit({
+        type: 'pending-send-changed',
+        sessionRevision: rev,
+        pendingSend: buildPendingSendSnapshot(),
+      })
+      return
+    }
+
+    dispatchedPendingIds.add(pending.pendingSendId)
+    dispatchCount += 1
+    pending.phase = 'dispatched'
+    pending.dispatchedConversationId = outcome.conversationId
+    pending.dispatchedTurnId = outcome.turnId
+    pending.failureCode = null
+    pending.failureMessage = null
+    pending.actionHint = 'none'
+    pending.customerMessage = '已自动发出。'
+    emit({
+      type: 'pending-send-changed',
+      sessionRevision: rev,
+      pendingSend: buildPendingSendSnapshot(),
+    })
+  }
+
   async function dispatchPendingIfAllChecksPass(lease: UiAccountLease): Promise<void> {
     if (!activePendingSend) return
     const pending = activePendingSend
@@ -487,7 +686,7 @@ export function createMockFirstRunService(reader: MockFirstRunStateReader): Mock
     ) {
       return
     }
-    // 第 2 道：必须处于 queued-for-install（editing / withdrawn / paused-on-install-failed 绝不抢发）
+    // 第 2 道：必须处于 queued-for-install（editing / withdrawn / paused-on-install-failed / dispatch-failed 绝不抢发）
     if (pending.phase !== 'queued-for-install') {
       return
     }
@@ -501,29 +700,7 @@ export function createMockFirstRunService(reader: MockFirstRunStateReader): Mock
       return
     }
 
-    dispatchedPendingIds.add(pending.pendingSendId)
-    pending.phase = 'auto-dispatching'
-    pending.customerMessage = '工具已就绪，正在为你自动发出刚才的消息…'
-    emit({
-      type: 'pending-send-changed',
-      sessionRevision: rev,
-      pendingSend: buildPendingSendSnapshot(),
-    })
-
-    const dispatched = await reader.dispatchApprovedPendingSend(pending.draft)
-    if (currentRevision() !== rev || activePendingSend !== pending) {
-      return
-    }
-    dispatchCount += 1
-    pending.phase = 'dispatched'
-    pending.dispatchedConversationId = dispatched.conversationId
-    pending.dispatchedTurnId = dispatched.turnId
-    pending.customerMessage = '已自动发出。'
-    emit({
-      type: 'pending-send-changed',
-      sessionRevision: rev,
-      pendingSend: buildPendingSendSnapshot(),
-    })
+    await executeDispatch(pending, lease)
   }
 
   const service: FirstRunDomainService = {
@@ -552,11 +729,39 @@ export function createMockFirstRunService(reader: MockFirstRunStateReader): Mock
     async retryDefaultToolInstall(input?: FirstRunRetryInstallInput) {
       const lease = requireLease()
       if (!lease) return unauthenticatedErr()
+      if (input?.providerId !== undefined && (typeof input.providerId !== 'string' || !input.providerId.trim())) {
+        return uiErr('INVALID_INPUT', '指定的目标工具标识格式不正确。')
+      }
       const startRev = currentRevision()
       await waitGate('retryDefaultToolInstall')
       if (currentRevision() !== startRev || !requireLease()) return switchedErr()
       const injected = consumeInjectedFailure('retryDefaultToolInstall')
       if (injected) return injected
+
+      const requestedProviderId = input?.providerId?.trim()
+      if (requestedProviderId) {
+        const providers = effectiveProviders(lease)
+        const target = providers.find((p) => p.id === requestedProviderId)
+        if (!target || target.availability === 'unavailable' || target.availability === 'unsupported-on-platform' || target.availability === 'not-configured') {
+          return uiErr('NO_DEFAULT_TOOL', '指定工具当前不可安装或暂不可用，请换选其他工具。')
+        }
+        const currentResolution = resolveDefaultTool(lease)
+        if (currentResolution.effectiveProviderId !== target.id) {
+          withdrawActivePendingSendForToolSwitch('你已准备其他工具，原待发消息已自动撤回并退回输入框保留。')
+          customerProfile = {
+            ...customerProfile,
+            explicitDefaultProviderId: target.id,
+          }
+          installOverride = null
+          requiresElevationConfirmation = false
+          reader.onExplicitProviderSelected?.(target.id)
+          emit({
+            type: 'default-tool-changed',
+            sessionRevision: currentRevision(),
+            defaultTool: resolveDefaultTool(lease),
+          })
+        }
+      }
 
       const resolution = resolveDefaultTool(lease)
       if (!resolution.effectiveProviderId) {
@@ -573,13 +778,7 @@ export function createMockFirstRunService(reader: MockFirstRunStateReader): Mock
           { retryable: true, actionHint: 'install-tool' },
         )
       }
-      if (
-        currentInstall.phase === 'checking' ||
-        currentInstall.phase === 'queued' ||
-        currentInstall.phase === 'installing-runtime' ||
-        currentInstall.phase === 'installing-tool' ||
-        currentInstall.phase === 'verifying'
-      ) {
+      if (ACTIVELY_INSTALLING_PHASES.has(currentInstall.phase)) {
         return uiErr('INSTALL_ALREADY_RUNNING', '默认工具正在准备中，无需重复点击安装。')
       }
 
@@ -590,7 +789,7 @@ export function createMockFirstRunService(reader: MockFirstRunStateReader): Mock
         failureKind: null,
         requiresElevationConfirmation: false,
         elevationPrompt: null,
-        restartRequired: false,
+        restartRequired: machineRestartRequired,
         retryable: false,
         actionHint: 'none',
         customerMessage: '正在重新准备默认工具…（现在就可以先在输入框打字）',
@@ -623,6 +822,9 @@ export function createMockFirstRunService(reader: MockFirstRunStateReader): Mock
       if (!input || typeof input.text !== 'string') {
         return uiErr('INVALID_INPUT', '请输入要发送的消息内容。')
       }
+      if (input.providerId !== undefined && (typeof input.providerId !== 'string' || !input.providerId.trim())) {
+        return uiErr('INVALID_INPUT', '目标工具标识格式不正确。')
+      }
       const trimmed = input.text.trim()
       const attachmentIds = input.attachmentIds ? [...input.attachmentIds] : []
       if (!trimmed && attachmentIds.length === 0) {
@@ -640,6 +842,14 @@ export function createMockFirstRunService(reader: MockFirstRunStateReader): Mock
         return uiErr('NO_DEFAULT_TOOL', '当前暂无可用工具，请先选择或配置默认工具。')
       }
       const install = buildInstallState(lease)
+      const requestedProviderId = input.providerId?.trim()
+      if (requestedProviderId && requestedProviderId !== install.providerId) {
+        return uiErr(
+          'TOOL_NOT_INSTALLING',
+          '所选工具不是当前正在安装的工具，只有正在安装中的工具才能排队待发（文案已保留在输入框）。',
+          { actionHint: 'install-tool' },
+        )
+      }
       if (install.phase === 'ready') {
         return uiErr('TOOL_ALREADY_READY', '默认工具已经就绪，请直接发送消息。')
       }
@@ -648,19 +858,30 @@ export function createMockFirstRunService(reader: MockFirstRunStateReader): Mock
           actionHint: 'install-tool',
         })
       }
+      if (!ACTIVELY_INSTALLING_PHASES.has(install.phase) || install.requiresElevationConfirmation) {
+        return uiErr(
+          'TOOL_NOT_INSTALLING',
+          '当前工具尚未开始安装，请先点击安装后再发送（已输入内容保留在输入框中）。',
+          { actionHint: 'install-tool' },
+        )
+      }
 
       if (
         activePendingSend &&
         (activePendingSend.phase === 'queued-for-install' ||
           activePendingSend.phase === 'editing' ||
-          activePendingSend.phase === 'paused-on-install-failed')
+          activePendingSend.phase === 'paused-on-install-failed' ||
+          activePendingSend.phase === 'dispatch-failed')
       ) {
         return uiErr('PENDING_SEND_SLOT_OCCUPIED', '已有一条消息正在等待安装完成后自动发出，可先「修改」或「撤回」。')
       }
 
       pendingSeq += 1
+      pendingComposerRestore = null
       const rev = currentRevision()
       const pendingSendId = `pending-send-r${rev}-${pendingSeq}`
+      const targetProviderId = requestedProviderId ?? resolution.effectiveProviderId
+      const currentOptions = reader.getProviderOptionsSnapshot?.(lease, targetProviderId) ?? null
       activePendingSend = {
         pendingSendId,
         ownerSiteId: lease.siteId,
@@ -668,15 +889,27 @@ export function createMockFirstRunService(reader: MockFirstRunStateReader): Mock
         sessionRevision: rev,
         phase: 'queued-for-install',
         draft: {
-          providerId: input.providerId ?? resolution.effectiveProviderId,
+          providerId: targetProviderId,
           billingSourceKind: input.billingSourceKind ?? resolution.billingSourceKind,
           text: input.text,
           attachmentIds,
           skillIds: input.skillIds ? [...input.skillIds] : [],
           folderId: input.folderId ?? null,
+          modelId: input.modelId !== undefined ? input.modelId : (currentOptions?.modelId ?? null),
+          reasoningEffort:
+            input.reasoningEffort !== undefined ? input.reasoningEffort : (currentOptions?.reasoningEffort ?? null),
+          permissionMode:
+            input.permissionMode !== undefined ? input.permissionMode : (currentOptions?.permissionMode ?? null),
+          interactionMode:
+            input.interactionMode !== undefined ? input.interactionMode : (currentOptions?.interactionMode ?? null),
+          fastMode: input.fastMode !== undefined ? input.fastMode : (currentOptions?.fastMode ?? null),
         },
         dispatchedConversationId: null,
         dispatchedTurnId: null,
+        failureCode: null,
+        failureMessage: null,
+        actionHint: 'none',
+        restoreToComposer: false,
         customerMessage: '默认工具安装中，装好后将自动发送；在此期间可以随时修改或撤回。',
       }
 
@@ -706,12 +939,16 @@ export function createMockFirstRunService(reader: MockFirstRunStateReader): Mock
       }
       if (
         activePendingSend.phase !== 'queued-for-install' &&
-        activePendingSend.phase !== 'paused-on-install-failed'
+        activePendingSend.phase !== 'paused-on-install-failed' &&
+        activePendingSend.phase !== 'dispatch-failed'
       ) {
         return uiErr('PENDING_SEND_INVALID_STATE', '当前状态的待发消息无法进入修改模式。')
       }
 
       activePendingSend.phase = 'editing'
+      activePendingSend.failureCode = null
+      activePendingSend.failureMessage = null
+      activePendingSend.actionHint = 'none'
       activePendingSend.customerMessage = '正在修改待发内容；修改完成前即使后台安装好也不会提前发出。'
       const snap = buildPendingSendSnapshot()
       emit({
@@ -755,6 +992,11 @@ export function createMockFirstRunService(reader: MockFirstRunStateReader): Mock
         ...(input.attachmentIds !== undefined ? { attachmentIds } : {}),
         ...(input.skillIds !== undefined ? { skillIds: [...input.skillIds] } : {}),
         ...(input.folderId !== undefined ? { folderId: input.folderId } : {}),
+        ...(input.modelId !== undefined ? { modelId: input.modelId } : {}),
+        ...(input.reasoningEffort !== undefined ? { reasoningEffort: input.reasoningEffort } : {}),
+        ...(input.permissionMode !== undefined ? { permissionMode: input.permissionMode } : {}),
+        ...(input.interactionMode !== undefined ? { interactionMode: input.interactionMode } : {}),
+        ...(input.fastMode !== undefined ? { fastMode: input.fastMode } : {}),
       }
 
       const install = buildInstallState(lease)
@@ -786,6 +1028,39 @@ export function createMockFirstRunService(reader: MockFirstRunStateReader): Mock
       return uiOk(buildPendingSendSnapshot())
     },
 
+    async retryDispatchPendingSend(input?: { readonly pendingSendId?: string }) {
+      const lease = requireLease()
+      if (!lease) return unauthenticatedErr()
+      if (input?.pendingSendId !== undefined && (typeof input.pendingSendId !== 'string' || !input.pendingSendId.trim())) {
+        return uiErr('INVALID_INPUT', '待发消息编号格式不正确。')
+      }
+      const startRev = currentRevision()
+      await waitGate('retryDispatchPendingSend')
+      if (currentRevision() !== startRev || !requireLease()) return switchedErr()
+      const injected = consumeInjectedFailure('retryDispatchPendingSend')
+      if (injected) return injected
+
+      if (!activePendingSend) {
+        return uiErr('PENDING_SEND_NOT_FOUND', '未找到需要重试发送的待发消息。')
+      }
+      if (input?.pendingSendId && activePendingSend.pendingSendId !== input.pendingSendId.trim()) {
+        return uiErr('PENDING_SEND_NOT_FOUND', '未找到对应的待发消息。')
+      }
+      if (activePendingSend.phase !== 'dispatch-failed') {
+        return uiErr('PENDING_SEND_INVALID_STATE', '只有发送失败的待发消息才可以手动重试发送。')
+      }
+      const install = buildInstallState(lease)
+      if (install.phase !== 'ready' || install.providerId !== activePendingSend.draft.providerId) {
+        return uiErr('INSTALL_FAILED', '目标工具当前尚未就绪，请先完成安装后再试。', {
+          actionHint: 'install-tool',
+        })
+      }
+
+      await executeDispatch(activePendingSend, lease)
+      if (currentRevision() !== startRev || !requireLease()) return switchedErr()
+      return uiOk(buildPendingSendSnapshot())
+    },
+
     async withdrawPendingSend(input: { readonly pendingSendId: string }) {
       const lease = requireLease()
       if (!lease) return unauthenticatedErr()
@@ -804,21 +1079,23 @@ export function createMockFirstRunService(reader: MockFirstRunStateReader): Mock
       if (
         activePendingSend.phase !== 'queued-for-install' &&
         activePendingSend.phase !== 'editing' &&
-        activePendingSend.phase !== 'paused-on-install-failed'
+        activePendingSend.phase !== 'paused-on-install-failed' &&
+        activePendingSend.phase !== 'dispatch-failed'
       ) {
         return uiErr('PENDING_SEND_INVALID_STATE', '当前消息已发出或已作废，无法撤回。')
       }
 
-      const returnedDraft: FirstRunPendingSendDraft = {
-        ...activePendingSend.draft,
-        attachmentIds: [...activePendingSend.draft.attachmentIds],
-        skillIds: [...activePendingSend.draft.skillIds],
-      }
+      const returnedDraft = cloneDraft(activePendingSend.draft)
       const id = activePendingSend.pendingSendId
       activePendingSend.phase = 'withdrawn'
+      activePendingSend.restoreToComposer = true
+      activePendingSend.failureCode = null
+      activePendingSend.failureMessage = null
+      activePendingSend.actionHint = 'none'
       activePendingSend.customerMessage = '已撤回自动发送，原内容已退回输入框保留。'
       const snap = buildPendingSendSnapshot()
       activePendingSend = null
+      pendingComposerRestore = null
 
       emit({
         type: 'pending-send-changed',
@@ -927,8 +1204,10 @@ export function createMockFirstRunService(reader: MockFirstRunStateReader): Mock
       if (activePendingSend) {
         activePendingSend = null
       }
+      pendingComposerRestore = null
       installOverride = null
       requiresElevationConfirmation = false
+      // machineRestartRequired 与 machineUpgradeSeen 均为整机级状态，切换账号不得清除。
     },
     broadcastAccountReset(lease, targetRevision) {
       if (currentRevision() !== targetRevision) return
@@ -938,13 +1217,44 @@ export function createMockFirstRunService(reader: MockFirstRunStateReader): Mock
         lease: lease ? { ...lease } : null,
       })
     },
+    syncDefaultToolChanged(nextProviderId) {
+      const lease = requireLease()
+      if (!lease) return
+      if (activePendingSend && activePendingSend.draft.providerId !== nextProviderId) {
+        withdrawActivePendingSendForToolSwitch('你已切换首页默认工具，原待发消息已自动撤回并退回输入框保留。')
+      }
+      customerProfile = {
+        ...customerProfile,
+        explicitDefaultProviderId: nextProviderId,
+      }
+      if (installOverride && installOverride.providerId !== nextProviderId) {
+        installOverride = null
+        requiresElevationConfirmation = false
+      }
+      const rev = currentRevision()
+      emit({
+        type: 'default-tool-changed',
+        sessionRevision: rev,
+        defaultTool: resolveDefaultTool(lease),
+      })
+      emit({
+        type: 'install-state-changed',
+        sessionRevision: rev,
+        installState: buildInstallState(lease),
+      })
+    },
     configureCustomerProfile(config) {
+      const previousLease = requireLease()
+      const previousEffective = previousLease ? resolveDefaultTool(previousLease).effectiveProviderId : null
+      installOverride = null
+      requiresElevationConfirmation = false
       customerProfile = {
         customerKind: config.customerKind,
         explicitDefaultProviderId: config.explicitDefaultProviderId ?? null,
         lastUsedProviderId: config.lastUsedProviderId ?? null,
         providerAvailabilityOverrides: config.providerAvailabilityOverrides ? { ...config.providerAvailabilityOverrides } : {},
         upgradedFromVersion: config.upgradedFromVersion ?? null,
+        rollbackTargetVersion: config.rollbackTargetVersion ?? null,
       }
       if (config.upgradedFromVersion) {
         machineUpgradeSeen = false
@@ -952,19 +1262,32 @@ export function createMockFirstRunService(reader: MockFirstRunStateReader): Mock
       }
       const lease = requireLease()
       if (lease) {
+        const nextResolution = resolveDefaultTool(lease)
+        if (
+          activePendingSend &&
+          nextResolution.effectiveProviderId &&
+          previousEffective !== nextResolution.effectiveProviderId &&
+          activePendingSend.draft.providerId !== nextResolution.effectiveProviderId
+        ) {
+          withdrawActivePendingSendForToolSwitch('默认工具已切换，原待发消息已自动撤回并退回输入框保留。')
+        }
         emit({
           type: 'default-tool-changed',
           sessionRevision: currentRevision(),
-          defaultTool: resolveDefaultTool(lease),
+          defaultTool: nextResolution,
         })
       }
     },
     setInstallState(patch) {
       const lease = requireLease()
       const current = lease ? buildInstallState(lease) : null
+      if (patch.restartRequired !== undefined) {
+        machineRestartRequired = patch.restartRequired
+      }
       installOverride = {
         ...(current ?? {}),
         ...patch,
+        restartRequired: machineRestartRequired,
         updatedAt: nowIso(),
       }
       if (lease) {
@@ -983,7 +1306,7 @@ export function createMockFirstRunService(reader: MockFirstRunStateReader): Mock
       elevationReason = reason
       elevationDeclineImpact = declineImpact
       installOverride = {
-        phase: 'idle',
+        phase: 'waiting-elevation',
         requiresElevationConfirmation: true,
         elevationPrompt: { reason, declineImpact },
         failureKind: null,
@@ -1021,7 +1344,7 @@ export function createMockFirstRunService(reader: MockFirstRunStateReader): Mock
         failureKind: null,
         requiresElevationConfirmation: false,
         elevationPrompt: null,
-        restartRequired: false,
+        restartRequired: machineRestartRequired,
         retryable: false,
         actionHint: 'none',
         customerMessage: '默认工具已就绪，可以直接发送消息。',
@@ -1041,10 +1364,13 @@ export function createMockFirstRunService(reader: MockFirstRunStateReader): Mock
       const rev = currentRevision()
       const copy = buildFailureCopy(failureKind)
       const needsRestart = options?.needsRestart === true
+      if (needsRestart) {
+        machineRestartRequired = true
+      }
       installOverride = {
         phase: needsRestart ? 'needs-restart' : 'failed',
         failureKind: needsRestart ? null : failureKind,
-        restartRequired: needsRestart,
+        restartRequired: machineRestartRequired,
         retryable: !needsRestart,
         actionHint: copy.actionHint,
         customerMessage:
@@ -1079,7 +1405,7 @@ export function createMockFirstRunService(reader: MockFirstRunStateReader): Mock
       })
     },
     getDispatchCount: () => dispatchCount,
-    getPendingSendPhase: () => activePendingSend?.phase ?? 'none',
+    getPendingSendPhase: () => activePendingSend?.phase ?? (pendingComposerRestore ? 'withdrawn' : 'none'),
     setAsyncGate(gate) {
       asyncGate = gate
     },

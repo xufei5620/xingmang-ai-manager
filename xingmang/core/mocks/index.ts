@@ -15,7 +15,11 @@ import {
   type MockChatController,
   type MockChatScenarioId,
 } from './chat-mock'
-import { createMockFirstRunService, type MockFirstRunController } from './first-run-mock'
+import {
+  createMockFirstRunService,
+  type FirstRunDispatchOutcome,
+  type MockFirstRunController,
+} from './first-run-mock'
 import { createMockOrchestrationService, type MockOrchestrationController } from './orchestration-mock'
 import { createMockTaskRollbackService, type MockTaskRollbackController } from './task-rollback-mock'
 
@@ -92,7 +96,6 @@ export function createMockUiBackend(options?: MockUiBackendOptions): MockUiBacke
   const defaultUserId = options?.userId ?? 10001
   const nowClock: UiClock = options?.now ?? (() => new Date())
   const stepDelayMs = Math.max(0, options?.turnStepDelayMs ?? 20)
-  let firstRunDispatchSeq = 0
 
   let lease: UiAccountLease | null =
     scenario === 'unauthenticated'
@@ -126,6 +129,7 @@ export function createMockUiBackend(options?: MockUiBackendOptions): MockUiBacke
     ...stateReader,
     hasAvailableFunds: () => billingController.hasAvailableFunds(),
     getFundsStatus: () => billingController.getFundsStatus(),
+    onDefaultProviderChanged: (providerId) => firstRunController.syncDefaultToolChanged(providerId),
   })
   const orchestrationController = createMockOrchestrationService({
     getLease: () => lease,
@@ -186,42 +190,227 @@ export function createMockUiBackend(options?: MockUiBackendOptions): MockUiBacke
     getSessionRevision: () => revision,
     listProvidersSnapshot: () => chatController.getProvidersSnapshot(true),
     dispatchApprovedPendingSend: (draft) => dispatchApprovedPendingSendImpl(draft),
+    getProviderOptionsSnapshot: (_targetLease, providerId) => chatController.getEffectiveOptionsSnapshot(providerId),
+    onExplicitProviderSelected: (providerId) => chatController.syncDefaultProviderFromFirstRun(providerId),
     now: () => nowClock(),
   })
 
   async function dispatchApprovedPendingSendImpl(
     draft: FirstRunPendingSendDraft,
-  ): Promise<{ readonly conversationId: string; readonly turnId: string }> {
-    const startRev = revision
+  ): Promise<FirstRunDispatchOutcome> {
+    if (!lease) {
+      return {
+        ok: false,
+        code: 'UNAUTHENTICATED',
+        customerMessage: '当前登录状态已失效，请重新登录后再发送。',
+        actionHint: 'sign-in',
+      }
+    }
+
+    const provider = chatController.getProvidersSnapshot(true).find((p) => p.id === draft.providerId)
+    if (!provider) {
+      return {
+        ok: false,
+        code: 'PROVIDER_UNAVAILABLE',
+        customerMessage: '所选对话工具已不可用，请重新选择后再发送。',
+        actionHint: 'none',
+      }
+    }
+    if (provider.availability === 'not-installed') {
+      return {
+        ok: false,
+        code: 'TOOL_NOT_INSTALLED',
+        customerMessage: '所选对话工具尚未安装，请先完成安装后再发送。',
+        actionHint: 'install-tool',
+      }
+    }
+    if (provider.availability === 'not-configured') {
+      return {
+        ok: false,
+        code: 'TOOL_NOT_CONFIGURED',
+        customerMessage: provider.unavailableReason ?? '该工具尚未完成配置，请先配置后再发送。',
+        actionHint: 'configure-tool',
+      }
+    }
+    if (provider.availability !== 'ready') {
+      return {
+        ok: false,
+        code: 'PROVIDER_UNAVAILABLE',
+        customerMessage: provider.unavailableReason ?? '所选对话工具当前不可用，请检查后再试。',
+        actionHint: 'none',
+      }
+    }
+
+    if (draft.permissionMode === null || draft.permissionMode === undefined) {
+      return {
+        ok: false,
+        code: 'PERMISSION_MODE_REQUIRED',
+        customerMessage: '待发消息未选择权限档位，请先选择权限档位后再发送。',
+        actionHint: 'none',
+      }
+    }
+    if (!provider.permissionSupport.supported || !provider.permissionSupport.modes.includes(draft.permissionMode)) {
+      return {
+        ok: false,
+        code: 'PERMISSION_MODE_UNSUPPORTED',
+        customerMessage: '待发消息选定的权限档位当前不可用，请重新选择后再发送。',
+        actionHint: 'none',
+      }
+    }
+
+    const model = draft.modelId ? provider.models.find((m) => m.id === draft.modelId) : undefined
+    if (!model) {
+      return {
+        ok: false,
+        code: 'MODEL_UNAVAILABLE',
+        customerMessage: '待发消息选定的模型不可用或已下线，请重新选择模型后再发送。',
+        actionHint: 'none',
+      }
+    }
+
+    if (!model.supportsReasoningEffort) {
+      if (draft.reasoningEffort !== null) {
+        return {
+          ok: false,
+          code: 'EFFORT_UNSUPPORTED',
+          customerMessage: '当前模型不支持所选思考强度，请调整后再发送。',
+          actionHint: 'none',
+        }
+      }
+    } else if (
+      draft.reasoningEffort === null ||
+      !model.reasoningEfforts?.some((e) => e.id === draft.reasoningEffort)
+    ) {
+      return {
+        ok: false,
+        code: 'EFFORT_UNSUPPORTED',
+        customerMessage: '待发消息选定的思考强度不可用或未选择，请重新选择后再发送。',
+        actionHint: 'none',
+      }
+    }
+
+    if (!provider.interactionModeSupport.supported) {
+      if (draft.interactionMode !== null) {
+        return {
+          ok: false,
+          code: 'INTERACTION_MODE_UNSUPPORTED',
+          customerMessage: '当前工具不支持所选交互方式，请调整后再发送。',
+          actionHint: 'none',
+        }
+      }
+    } else if (
+      draft.interactionMode === null ||
+      !provider.interactionModeSupport.modes.includes(draft.interactionMode)
+    ) {
+      return {
+        ok: false,
+        code: 'INTERACTION_MODE_UNSUPPORTED',
+        customerMessage: '待发消息选定的交互方式不可用，请重新选择后再发送。',
+        actionHint: 'none',
+      }
+    }
+
+    if (!provider.fastModeSupport.supported) {
+      if (draft.fastMode !== null) {
+        return {
+          ok: false,
+          code: 'FAST_MODE_UNSUPPORTED',
+          customerMessage: '当前工具不支持快速档设置，请调整后再发送。',
+          actionHint: 'none',
+        }
+      }
+    } else if (draft.fastMode === true && !model.supportsFastMode) {
+      return {
+        ok: false,
+        code: 'FAST_MODE_UNSUPPORTED',
+        customerMessage: '所选模型不支持快速档，请关闭快速档或更换模型后再发送。',
+        actionHint: 'none',
+      }
+    }
+
+    if (draft.folderId !== null) {
+      const folderCheck = chatController.hasValidProjectFolder(draft.folderId)
+      if (!folderCheck.ok) {
+        return {
+          ok: false,
+          code: folderCheck.error.code,
+          customerMessage: folderCheck.error.customerMessage,
+          actionHint: folderCheck.error.actionHint ?? 'none',
+        }
+      }
+    }
+
+    const attachmentCheck = chatController.inspectStagedAttachmentsStrict(draft.attachmentIds)
+    if (!attachmentCheck.ok) {
+      return {
+        ok: false,
+        code: attachmentCheck.error.code,
+        customerMessage: attachmentCheck.error.customerMessage,
+        actionHint: attachmentCheck.error.actionHint ?? 'none',
+      }
+    }
+
     const created = await chatController.service.createConversation({
       providerId: draft.providerId,
       billingSourceKind: draft.billingSourceKind,
-      ...(draft.folderId !== null && (draft.folderId === 'workspace-default' || chatController.hasStagedFolder(draft.folderId))
-        ? { projectFolderId: draft.folderId }
-        : {}),
+      modelId: model.id,
+      reasoningEffort: draft.reasoningEffort,
+      permissionMode: draft.permissionMode,
+      ...(draft.interactionMode !== null ? { interactionMode: draft.interactionMode } : {}),
+      ...(draft.fastMode !== null ? { fastMode: draft.fastMode } : {}),
+      ...(draft.folderId !== null ? { projectFolderId: draft.folderId } : {}),
     })
     if (!created.ok) {
-      firstRunDispatchSeq += 1
       return {
-        conversationId: `conv-firstrun-r${startRev}-${firstRunDispatchSeq}`,
-        turnId: `turn-firstrun-r${startRev}-${firstRunDispatchSeq}`,
+        ok: false,
+        code: created.error.code,
+        customerMessage: created.error.customerMessage,
+        actionHint: created.error.actionHint ?? (created.error.code === 'INSUFFICIENT_BALANCE' ? 'topup' : 'retry'),
       }
     }
-    const stagedAttachments = chatController.resolveStagedAttachmentInputs(draft.attachmentIds)
-    const sent = await chatController.service.sendMessage({
-      conversationId: created.data.conversationId,
-      text: draft.text,
-      ...(draft.skillIds.length > 0 ? { skillIds: draft.skillIds } : {}),
-      ...(stagedAttachments.length > 0 ? { attachments: stagedAttachments } : {}),
-    })
-    if (!sent.ok || !sent.data.accepted) {
-      firstRunDispatchSeq += 1
-      return {
+
+    let sent: Awaited<ReturnType<typeof chatController.service.sendMessage>>
+    try {
+      sent = await chatController.service.sendMessage({
         conversationId: created.data.conversationId,
-        turnId: `turn-firstrun-r${startRev}-${firstRunDispatchSeq}`,
+        text: draft.text,
+        ...(draft.skillIds.length > 0 ? { skillIds: draft.skillIds } : {}),
+        ...(attachmentCheck.data.length > 0 ? { attachments: attachmentCheck.data } : {}),
+        modelId: model.id,
+        reasoningEffort: draft.reasoningEffort,
+        permissionMode: draft.permissionMode,
+        ...(draft.interactionMode !== null ? { interactionMode: draft.interactionMode } : {}),
+        ...(draft.fastMode !== null ? { fastMode: draft.fastMode } : {}),
+      })
+    } catch {
+      chatController.discardEmptyConversation(created.data.conversationId)
+      return {
+        ok: false,
+        code: 'DISPATCH_FAILED',
+        customerMessage: '消息未能发出，原内容与选项已完整保留，请检查后手动点击重试发送。',
+        actionHint: 'retry',
+      }
+    }
+    if (!sent.ok) {
+      chatController.discardEmptyConversation(created.data.conversationId)
+      return {
+        ok: false,
+        code: sent.error.code,
+        customerMessage: sent.error.customerMessage,
+        actionHint: sent.error.actionHint ?? (sent.error.code === 'INSUFFICIENT_BALANCE' ? 'topup' : 'retry'),
+      }
+    }
+    if (!sent.data.accepted) {
+      chatController.discardEmptyConversation(created.data.conversationId)
+      return {
+        ok: false,
+        code: sent.data.blocked.code,
+        customerMessage: sent.data.blocked.customerMessage,
+        actionHint: sent.data.blocked.actionHint,
       }
     }
     return {
+      ok: true,
       conversationId: sent.data.conversationId,
       turnId: sent.data.turnId,
     }
@@ -433,6 +622,12 @@ export type { AccountMockGateHook, AccountTransitionRequest, MockAccountControll
 export type { MockAppCenterController, MockAppCenterStateReader } from './app-center-mock'
 export type { MockBillingController, MockBillingFundsStatus, MockBillingStateReader } from './billing-mock'
 export type { ChatMockAsyncGateHook, MockChatController, MockChatScenarioId, MockChatStateReader } from './chat-mock'
-export type { FirstRunCustomerProfileConfig, FirstRunMockGateHook, MockFirstRunController, MockFirstRunStateReader } from './first-run-mock'
+export type {
+  FirstRunCustomerProfileConfig,
+  FirstRunDispatchOutcome,
+  FirstRunMockGateHook,
+  MockFirstRunController,
+  MockFirstRunStateReader,
+} from './first-run-mock'
 export type { MockOrchestrationController, MockOrchestrationStateReader, MockSessionInterruptionConfig } from './orchestration-mock'
 export type { MockTaskRollbackController, MockTaskRollbackStateReader } from './task-rollback-mock'

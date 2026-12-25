@@ -1,7 +1,7 @@
 import type { UiCapabilityMatrixEntry } from './common'
 
 /**
- * M1-01 界面与后端统一接口方法全集（共 107 项：对话 24、充值与订阅 17、应用中心 8、主会话派活与续接 20、任务一键退回与换 AI 检查 10、登录与账号 18、第一次打开 10）。
+ * M1-01 界面与后端统一接口方法全集（共 114 项：对话 26、充值与订阅 17、应用中心 8、主会话派活与续接 20、任务一键退回与换 AI 检查 10、登录与账号 22、第一次打开 11）。
  * 新增方法时必须同步更新本表、`UI_BACKEND_CAPABILITY_MATRIX` 及对照文档。
  */
 export const UI_BACKEND_METHOD_IDS = [
@@ -26,6 +26,8 @@ export const UI_BACKEND_METHOD_IDS = [
   'chat.compactContext',
   'chat.getVoiceInputState',
   'chat.downloadVoiceModel',
+  'chat.cancelVoiceModelDownload',
+  'chat.openSystemMicrophoneSettings',
   'chat.startVoiceInput',
   'chat.stopVoiceInput',
   'chat.subscribe',
@@ -89,6 +91,8 @@ export const UI_BACKEND_METHOD_IDS = [
   'account.login',
   'account.submitTwoFactorCode',
   'account.reauthenticate',
+  'account.getRememberedLogin',
+  'account.clearRememberedLogin',
   'account.sendRegistrationCode',
   'account.register',
   'account.sendPasswordResetCode',
@@ -99,8 +103,10 @@ export const UI_BACKEND_METHOD_IDS = [
   'account.logout',
   'account.getProfile',
   'account.updateDisplayName',
-  'account.updateAvatar',
   'account.changePassword',
+  'account.listLoginDevices',
+  'account.revokeLoginDevice',
+  'account.revokeOtherLoginDevices',
   'account.subscribe',
   'firstRun.getState',
   'firstRun.getDefaultToolResolution',
@@ -108,6 +114,7 @@ export const UI_BACKEND_METHOD_IDS = [
   'firstRun.enqueuePendingSend',
   'firstRun.beginEditPendingSend',
   'firstRun.commitEditPendingSend',
+  'firstRun.retryDispatchPendingSend',
   'firstRun.withdrawPendingSend',
   'firstRun.dismissUpgradeNotice',
   'firstRun.openArtifact',
@@ -449,12 +456,22 @@ export const UI_BACKEND_CAPABILITY_MATRIX: Readonly<Record<UiBackendMethodId, Ui
   'chat.getVoiceInputState': {
     sites: { xm: 'supported', api: 'supported' },
     platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
-    note: '返回本地离线语音输入五态快照，主进程统一通道待后续接入。',
+    note: '返回本地离线语音输入五态快照与语音包大小字段，主进程统一通道待后续接入。',
   },
   'chat.downloadVoiceModel': {
     sites: { xm: 'supported', api: 'supported' },
     platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
     note: '下载本地离线语音模型并广播下载状态变化，主进程统一通道待后续接入。',
+  },
+  'chat.cancelVoiceModelDownload': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '取消正在进行中的本地离线语音模型下载并恢复未下载状态，主进程统一通道待后续接入。',
+  },
+  'chat.openSystemMicrophoneSettings': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '引导或打开系统麦克风权限设置入口，三端系统跳转细节待真机核实。',
   },
   'chat.startVoiceInput': {
     sites: { xm: 'supported', api: 'supported' },
@@ -519,7 +536,7 @@ export const UI_BACKEND_CAPABILITY_MATRIX: Readonly<Record<UiBackendMethodId, Ui
   'account.getCapabilities': {
     sites: { xm: 'supported', api: 'supported' },
     platforms: { windows: 'supported', macos: 'supported', linux: 'unverified' },
-    note: '返回当前账号后端支持能力标志（注册、找回口令、两步验证等），验证码登录开关默认关闭。',
+    note: '返回安装包账号域类型、口令长度上下限与当前账号服务能力开关（未登录可读，不含域名）。',
   },
   'account.getSession': {
     sites: { xm: 'supported', api: 'supported' },
@@ -529,7 +546,7 @@ export const UI_BACKEND_CAPABILITY_MATRIX: Readonly<Record<UiBackendMethodId, Ui
   'account.login': {
     sites: { xm: 'supported', api: 'supported' },
     platforms: { windows: 'supported', macos: 'supported', linux: 'unverified' },
-    note: '凭用户名或邮箱与口令登录，如需两步验证返回不透明验证票据而不返回账号凭据。',
+    note: '凭用户名或邮箱与口令登录（或使用主进程内部记住凭据），如需两步验证返回不透明验证票据而不返回账号凭据。',
   },
   'account.submitTwoFactorCode': {
     sites: { xm: 'supported', api: 'unsupported' },
@@ -539,32 +556,42 @@ export const UI_BACKEND_CAPABILITY_MATRIX: Readonly<Record<UiBackendMethodId, Ui
   'account.reauthenticate': {
     sites: { xm: 'supported', api: 'supported' },
     platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
-    note: '登录过期后原号重验口令（现有后端暂无独立重验通道，复用了普通登录链路）。',
+    note: '登录过期后原号重验口令并支持两步验证，返回与普通登录一致的联合结果。',
+  },
+  'account.getRememberedLogin': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'supported', macos: 'supported', linux: 'unsupported' },
+    note: '仅返回脱敏账号标识与是否存在已存凭据标志，绝不回传明文口令；Linux 缺系统保管服务时返回 UNSUPPORTED。',
+  },
+  'account.clearRememberedLogin': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'supported', macos: 'supported', linux: 'unsupported' },
+    note: '清除本机加密保管的记住登录凭据；Linux 缺系统保管服务时返回 UNSUPPORTED。',
   },
   'account.sendRegistrationCode': {
     sites: { xm: 'supported', api: 'unsupported' },
     platforms: { windows: 'supported', macos: 'supported', linux: 'unverified' },
-    note: '仅星芒账号域支持发送邮箱注册验证码，历史账号域不支持。',
+    note: '仅星芒账号域支持发送邮箱注册验证码；默认对已注册邮箱防枚举受理且不签发可用码，历史账号域不支持。',
   },
   'account.register': {
     sites: { xm: 'supported', api: 'unsupported' },
     platforms: { windows: 'supported', macos: 'supported', linux: 'unverified' },
-    note: '仅星芒账号域支持新用户注册，入参口令与验证码仅作单向提交。',
+    note: '仅星芒账号域支持注册并在内部自动完成登录，明确区分直接登录成功与注册已成但自动登录未完成。',
   },
   'account.sendPasswordResetCode': {
     sites: { xm: 'supported', api: 'unsupported' },
     platforms: { windows: 'supported', macos: 'supported', linux: 'unverified' },
-    note: '仅星芒账号域支持发送找回口令邮箱验证码，历史账号域不支持。',
+    note: '仅星芒账号域支持发送找回口令邮箱重置邮件，历史账号域不支持。',
   },
   'account.resetPassword': {
     sites: { xm: 'supported', api: 'unsupported' },
     platforms: { windows: 'supported', macos: 'supported', linux: 'unverified' },
-    note: '仅星芒账号域支持邮箱验证重置口令；新接口不返回明文新口令，不复用旧版复制明文设计。',
+    note: '单方法接收重置链接或邮件正文与客户自定新口令并在主进程内存完成临时登录与换密，临时口令零下放。',
   },
   'account.listSavedAccounts': {
     sites: { xm: 'supported', api: 'supported' },
     platforms: { windows: 'supported', macos: 'supported', linux: 'unverified' },
-    note: '列出本机已保存的账号切换条目（脱敏展示名与登录态，不含凭据）。',
+    note: '仅列出本安装包账号域对应的已保存账号切换条目（脱敏展示名与登录态，不含凭据）。',
   },
   'account.switchSavedAccount': {
     sites: { xm: 'supported', api: 'supported' },
@@ -591,15 +618,25 @@ export const UI_BACKEND_CAPABILITY_MATRIX: Readonly<Record<UiBackendMethodId, Ui
     platforms: { windows: 'supported', macos: 'supported', linux: 'unverified' },
     note: '更新当前账号展示名称并广播资料变更事件。',
   },
-  'account.updateAvatar': {
-    sites: { xm: 'unsupported', api: 'unsupported' },
-    platforms: { windows: 'unsupported', macos: 'unsupported', linux: 'unsupported' },
-    note: '当前两套账号后端均未开放头像修改能力，统一诚实返回不支持。',
-  },
   'account.changePassword': {
     sites: { xm: 'supported', api: 'supported' },
     platforms: { windows: 'supported', macos: 'supported', linux: 'unverified' },
-    note: '修改账号口令；一旦请求可能生效或失败，强制清理旧会话并要求使用新口令重新登录。',
+    note: '修改账号口令并按真实结果返回是否需要重登：星芒确认成功保持登录且代际不变，历史成功或未确认强制退登。',
+  },
+  'account.listLoginDevices': {
+    sites: { xm: 'supported', api: 'unsupported' },
+    platforms: { windows: 'supported', macos: 'supported', linux: 'unverified' },
+    note: '仅星芒账号域支持查询当前账号已登录设备列表，历史账号域返回 UNSUPPORTED。',
+  },
+  'account.revokeLoginDevice': {
+    sites: { xm: 'supported', api: 'unsupported' },
+    platforms: { windows: 'supported', macos: 'supported', linux: 'unverified' },
+    note: '仅星芒账号域支持下线指定登录设备（若为当前设备则同步清理本地会话），历史账号域返回 UNSUPPORTED。',
+  },
+  'account.revokeOtherLoginDevices': {
+    sites: { xm: 'supported', api: 'unsupported' },
+    platforms: { windows: 'supported', macos: 'supported', linux: 'unverified' },
+    note: '仅星芒账号域支持一键下线除当前设备外的其余登录设备，历史账号域返回 UNSUPPORTED。',
   },
   'account.subscribe': {
     sites: { xm: 'supported', api: 'supported' },
@@ -609,7 +646,7 @@ export const UI_BACKEND_CAPABILITY_MATRIX: Readonly<Record<UiBackendMethodId, Ui
   'firstRun.getState': {
     sites: { xm: 'supported', api: 'supported' },
     platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
-    note: '返回第一次打开全量快照（默认工具解析、安装态、待发送单槽与整机一次性升级提示），主进程暂无独立通道。',
+    note: '返回第一次打开全量快照（含整机一次性升级提示与整机级重启标记），主进程暂无独立通道。',
   },
   'firstRun.getDefaultToolResolution': {
     sites: { xm: 'supported', api: 'supported' },
@@ -619,22 +656,27 @@ export const UI_BACKEND_CAPABILITY_MATRIX: Readonly<Record<UiBackendMethodId, Ui
   'firstRun.retryDefaultToolInstall': {
     sites: { xm: 'supported', api: 'supported' },
     platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
-    note: '驱动默认工具按需安装状态机与 Windows 提权前确认闸门，未确认不自动触发系统弹窗。',
+    note: '驱动默认工具按需安装状态机与授权前确认闸门，切去准备其他工具时自动撤回旧工具待发消息。',
   },
   'firstRun.enqueuePendingSend': {
     sites: { xm: 'supported', api: 'supported' },
     platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
-    note: '暂存工具安装期间的第一条首页消息；同一时刻仅允许一条待发送消息排队。',
+    note: '暂存正在安装中的唯一目标工具的第一条首页消息（含模型、思考强度、权限、交互方式与快速档），未真正在安装中拒收。',
   },
   'firstRun.beginEditPendingSend': {
     sites: { xm: 'supported', api: 'supported' },
     platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
-    note: '客户点编辑后锁定草稿；编辑未点保存或重新发送前，即使安装完成也不自动发出。',
+    note: '客户点编辑后锁定草稿；支持等待安装、安装失败暂停与发送失败状态，编辑未确认前绝不自动发出。',
   },
   'firstRun.commitEditPendingSend': {
     sites: { xm: 'supported', api: 'supported' },
     platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
-    note: '提交编辑后草稿；若此时工具已就绪则立即发出，未就绪则恢复安装完成自动发送排队。',
+    note: '提交编辑后草稿（含五项对话选项）；若此时工具已就绪则立即派发，未就绪则恢复排队。',
+  },
+  'firstRun.retryDispatchPendingSend': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '自动发出失败进入 dispatch-failed 后，仅允许由客户手动触发重发；绝不因再次安装完成而自动重发。',
   },
   'firstRun.withdrawPendingSend': {
     sites: { xm: 'supported', api: 'supported' },

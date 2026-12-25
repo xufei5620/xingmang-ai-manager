@@ -571,7 +571,8 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
       ...Object.keys(backend.firstRun).map((m) => `firstRun.${m}`),
     ].sort()
 
-    expect(UI_BACKEND_METHOD_IDS).toHaveLength(107)
+    expect(UI_BACKEND_METHOD_IDS).toHaveLength(114)
+    expect(Object.keys(backend.taskRollback)).toHaveLength(10)
     expect([...UI_BACKEND_METHOD_IDS].sort()).toEqual(runtimeMethodIds)
     expect(Object.keys(UI_BACKEND_CAPABILITY_MATRIX).sort()).toEqual(runtimeMethodIds)
     expect(UI_BACKEND_CAPABILITY_MATRIX['chat.subscribe']?.platforms).toEqual({
@@ -586,6 +587,9 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
     })
 
     const docContent = fs.readFileSync(path.join(repoRoot, 'docs', '1.0', '12-ui-backend-interfaces.md'), 'utf8')
+    expect(docContent.includes('`account.updateAvatar`')).toBe(false)
+    expect(docContent.includes('account:copy-reset-password')).toBe(true)
+    expect(docContent.includes('1.0 不需要')).toBe(true)
     for (const methodId of UI_BACKEND_METHOD_IDS) {
       expect(docContent.includes(`\`${methodId}\``), `doc missing ${methodId}`).toBe(true)
     }

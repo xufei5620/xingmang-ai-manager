@@ -6,6 +6,7 @@ import {
   type ChatAttachmentLimits,
   type ChatAttachmentSource,
   type ChatBillingSourceKind,
+  type ChatCancelVoiceModelDownloadResult,
   type ChatCompactionSupport,
   type ChatCompactContextInput,
   type ChatCompactContextResult,
@@ -32,6 +33,7 @@ import {
   type ChatMissingDefaultNotice,
   type ChatModelOption,
   type ChatOpenInNativeAppResult,
+  type ChatOpenSystemMicrophoneSettingsResult,
   type ChatPermissionMode,
   type ChatPermissionSupport,
   type ChatProjectFolderRef,
@@ -102,6 +104,7 @@ export interface MockChatStateReader {
   getFundsStatus?(): MockBillingFundsStatus
   now?(): Date
   getTurnStepDelayMs?(): number
+  onDefaultProviderChanged?(providerId: string): void
 }
 
 interface StagedAttachmentState {
@@ -152,6 +155,9 @@ const DEFAULT_PROJECT_FOLDER: ChatProjectFolderRef = {
   displayName: '默认工作目录',
   isDefaultWorkspace: true,
 }
+
+const DEFAULT_VOICE_MODEL_SIZE_BYTES = 740_000_000
+const DEFAULT_VOICE_MODEL_SIZE_LABEL = '740 MB'
 
 const DEFAULT_ATTACHMENT_LIMITS: ChatAttachmentLimits = {
   maxCount: 6,
@@ -1155,7 +1161,18 @@ export interface MockChatController {
   readonly service: ChatDomainService
   getProvidersSnapshot(includeUnverified?: boolean): readonly ChatProviderOption[]
   resolveStagedAttachmentInputs(attachmentIds: readonly string[]): readonly ChatMessageAttachmentInput[]
+  inspectStagedAttachmentsStrict(attachmentIds: readonly string[]): UiResult<readonly ChatMessageAttachmentInput[], ChatErrorCode>
   hasStagedFolder(folderId: string): boolean
+  hasValidProjectFolder(folderId: string): UiResult<true, ChatErrorCode>
+  getEffectiveOptionsSnapshot(providerId: string): {
+    readonly modelId: string | null
+    readonly reasoningEffort: string | null
+    readonly permissionMode: ChatPermissionMode | null
+    readonly interactionMode: ChatInteractionMode | null
+    readonly fastMode: boolean | null
+  } | null
+  syncDefaultProviderFromFirstRun(providerId: string): void
+  discardEmptyConversation(conversationId: string): void
   resetStateForStateChange(): void
   broadcastProvidersChanged(lease: UiAccountLease | null, targetRevision: number): void
   resetStateForAccountSwitch(previousRevision: number): void
@@ -1166,11 +1183,17 @@ export interface MockChatController {
   emitAccountReset(lease: UiAccountLease | null): void
   setVoiceInputState(
     state: ChatVoiceInputState,
-    options?: { readonly downloadProgressPercent?: number; readonly partialTranscript?: string },
+    options?: {
+      readonly downloadProgressPercent?: number
+      readonly partialTranscript?: string
+      readonly modelSizeBytes?: number
+      readonly modelSizeLabel?: string
+    },
   ): void
   setVoiceSimulatedTranscript(text: string): void
   setAsyncGate(hook: ChatMockAsyncGateHook | null): void
   setNextFailure(operation: string, error: UiDomainError<ChatErrorCode> | null): void
+  setNextTurnFailure(error: UiDomainError<ChatErrorCode> | null): void
   flushTurns(): Promise<void>
 }
 
@@ -1192,8 +1215,11 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
   const retiredConversations = new Map<string, number>()
   const retiredRequests = new Map<string, number>()
   const nextFailures = new Map<string, UiDomainError<ChatErrorCode>>()
+  let nextTurnFailure: UiDomainError<ChatErrorCode> | null = null
   let asyncGate: ChatMockAsyncGateHook | null = null
   let voiceState: ChatVoiceInputState = 'not-downloaded'
+  let voiceModelSizeBytes = DEFAULT_VOICE_MODEL_SIZE_BYTES
+  let voiceModelSizeLabel = DEFAULT_VOICE_MODEL_SIZE_LABEL
   let voiceDownloadPercent: number | undefined
   let voicePartialTranscript = ''
   let voiceSimulatedTranscript = '帮我检查今天的发布清单并生成摘要。'
@@ -1217,6 +1243,8 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
   function buildVoiceSnapshot(): ChatVoiceInputSnapshot {
     return {
       state: voiceState,
+      modelSizeBytes: voiceModelSizeBytes,
+      modelSizeLabel: voiceModelSizeLabel,
       ...(voiceState === 'downloading' && voiceDownloadPercent !== undefined
         ? { downloadProgressPercent: voiceDownloadPercent }
         : {}),
@@ -1949,6 +1977,7 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
           stillValid: () => currentRevision() === rev && requireAuthenticated()?.userId === lease.userId,
         },
       ])
+      reader.onDefaultProviderChanged?.(provider.id)
       return uiOk(snapshot)
     },
 
@@ -2421,6 +2450,8 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
       }
       const lease = requireAuthenticated()
       if (!lease) return unauthenticatedErr()
+      const injectedErr = takeNextFailure('createConversation')
+      if (injectedErr) return injectedErr
       const provider = findProvider(input.providerId)
       if (!provider) return uiErr('PROVIDER_UNAVAILABLE', '未找到指定的对话工具。')
       if (provider.availability === 'not-installed') {
@@ -2641,6 +2672,8 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
       }
       const lease = requireAuthenticated()
       if (!lease) return unauthenticatedErr()
+      const injectedErr = takeNextFailure('sendMessage')
+      if (injectedErr) return injectedErr
       const scenario = reader.getScenario()
       const lookup = resolveOwnedConversation(input.conversationId, lease)
       if (!lookup.ok) return lookup.error
@@ -3047,6 +3080,49 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
 
       const step1 = (): void => {
         if (!isStillActive()) return
+        if (nextTurnFailure) {
+          const turnErr = nextTurnFailure
+          nextTurnFailure = null
+          clearHandle(handle)
+          const failAt = nowIso()
+          const failMsg: ChatMessageRecord = {
+            messageId: `msg-turn-fail-r${rev}-${sequence}`,
+            turnId,
+            role: 'system',
+            content: turnErr.customerMessage,
+            createdAt: failAt,
+            status: 'failed',
+            failure: turnErr,
+          }
+          entry.detail = {
+            ...entry.detail,
+            runState: 'failed',
+            activeTurnId: null,
+            updatedAt: failAt,
+            messages: [...entry.detail.messages, failMsg],
+          }
+          emitSequence(rev, [
+            {
+              event: {
+                type: 'turn-failed',
+                sessionRevision: rev,
+                conversationId: entry.detail.conversationId,
+                turnId,
+                error: turnErr,
+              },
+              stillValid: isSameScope,
+            },
+            {
+              event: {
+                type: 'conversation-updated',
+                sessionRevision: rev,
+                conversation: toSummary(entry.detail),
+              },
+              stillValid: isSameScope,
+            },
+          ])
+          return
+        }
         if (modelCheck.reasoningEffort) {
           emit({
             type: 'reasoning-delta',
@@ -3647,6 +3723,64 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
       return uiOk<ChatDownloadVoiceModelResult>({ snapshot: readySnapshot })
     },
 
+    async cancelVoiceModelDownload(): Promise<UiResult<ChatCancelVoiceModelDownloadResult, ChatErrorCode>> {
+      const lease = requireAuthenticated()
+      if (!lease) return unauthenticatedErr()
+      const revBefore = lease.sessionRevision
+      const gateErr = await passAsyncGate('cancelVoiceModelDownload', revBefore, lease.userId)
+      if (gateErr) return gateErr
+      const injectedErr = takeNextFailure('cancelVoiceModelDownload')
+      if (injectedErr) return injectedErr
+
+      if (voiceState !== 'downloading') {
+        return uiOk<ChatCancelVoiceModelDownloadResult>({
+          cancelled: false,
+          snapshot: buildVoiceSnapshot(),
+        })
+      }
+
+      voiceState = 'not-downloaded'
+      voiceDownloadPercent = undefined
+      const snapshot = buildVoiceSnapshot()
+      emitSequence(revBefore, [
+        {
+          event: { type: 'voice-input-state-changed', sessionRevision: revBefore, snapshot },
+          stillValid: () => currentRevision() === revBefore && requireAuthenticated()?.userId === lease.userId,
+        },
+      ])
+      return uiOk<ChatCancelVoiceModelDownloadResult>({
+        cancelled: true,
+        snapshot,
+      })
+    },
+
+    async openSystemMicrophoneSettings(): Promise<UiResult<ChatOpenSystemMicrophoneSettingsResult, ChatErrorCode>> {
+      const lease = requireAuthenticated()
+      if (!lease) return unauthenticatedErr()
+      const revBefore = lease.sessionRevision
+      const gateErr = await passAsyncGate('openSystemMicrophoneSettings', revBefore, lease.userId)
+      if (gateErr) return gateErr
+      const injectedErr = takeNextFailure('openSystemMicrophoneSettings')
+      if (injectedErr) return injectedErr
+
+      if (reader.getScenario() === 'failure') {
+        return uiErr('VOICE_INPUT_UNAVAILABLE', '无法打开系统麦克风权限设置，请手动前往系统隐私与安全设置中开启。', {
+          retryable: true,
+          actionHint: 'retry',
+        })
+      }
+      const platform = reader.getPlatform()
+      const customerMessage =
+        platform === 'linux'
+          ? '已尝试打开系统音频与麦克风权限设置；如桌面环境未自动跳转，请在系统隐私或音频设置中允许麦克风访问。'
+          : '已打开系统麦克风权限设置，请在系统设置中允许星芒访问麦克风后再试。'
+      return uiOk<ChatOpenSystemMicrophoneSettingsResult>({
+        opened: true,
+        platform,
+        customerMessage,
+      })
+    },
+
     async startVoiceInput(input?: ChatStartVoiceInputInput): Promise<UiResult<ChatStartVoiceInputResult, ChatErrorCode>> {
       if (input !== undefined && (input === null || typeof input !== 'object')) {
         return uiErr('INVALID_INPUT', '语音输入参数格式有误。')
@@ -3823,11 +3957,69 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
       }
       return collected
     },
+    inspectStagedAttachmentsStrict(attachmentIds) {
+      const lease = requireAuthenticated()
+      if (!lease) return unauthenticatedErr()
+      const res = inspectStagedAttachments(lease, null, attachmentIds)
+      if (!res.ok) return res.error
+      return uiOk(res.items)
+    },
     hasStagedFolder(folderId) {
       const lease = requireAuthenticated()
       if (!lease) return false
       const staged = stagedFolders.get(folderId)
       return Boolean(staged && staged.ownerSlot === accountSlot(lease))
+    },
+    hasValidProjectFolder(folderId) {
+      const lease = requireAuthenticated()
+      if (!lease) return unauthenticatedErr()
+      const cleanFolderId = typeof folderId === 'string' ? folderId.trim() : ''
+      if (!cleanFolderId) {
+        return uiErr('INVALID_INPUT', '所选项目文件夹标识无效，请重新选择文件夹。')
+      }
+      if (retiredFolders.has(cleanFolderId)) {
+        return uiErr('ACCOUNT_SWITCHED', '当前账号会话状态已变更，原项目文件夹选择已失效。', { actionHint: 'none' })
+      }
+      if (cleanFolderId === DEFAULT_PROJECT_FOLDER.folderId) {
+        return uiOk(true)
+      }
+      const staged = stagedFolders.get(cleanFolderId)
+      if (!staged) {
+        return uiErr('INVALID_INPUT', '指定的项目文件夹已失效或不存在，请重新选择文件夹后再发送。')
+      }
+      if (staged.ownerSlot !== accountSlot(lease)) {
+        return uiErr('ACCOUNT_SWITCHED', '该项目文件夹选择属于其他账号会话，当前账号无权使用。', { actionHint: 'none' })
+      }
+      return uiOk(true)
+    },
+    getEffectiveOptionsSnapshot(providerId) {
+      const lease = requireAuthenticated()
+      if (!lease) return null
+      const provider = findProvider(providerId)
+      if (!provider) return null
+      const defaults = resolveProviderDefaults(lease, provider)
+      return {
+        modelId: defaults.modelId,
+        reasoningEffort: defaults.reasoningEffort,
+        permissionMode: defaults.permissionMode,
+        interactionMode: defaults.interactionMode,
+        fastMode: defaults.fastMode,
+      }
+    },
+    syncDefaultProviderFromFirstRun(providerId) {
+      const lease = requireAuthenticated()
+      if (!lease) return
+      const provider = findProvider(providerId)
+      if (!provider || provider.availability === 'unavailable' || provider.availability === 'unsupported-on-platform') {
+        return
+      }
+      savedDefaultProvider.set(accountSlot(lease), { providerId: provider.id, updatedAt: nowIso() })
+    },
+    discardEmptyConversation(conversationId) {
+      const entry = conversations.get(conversationId)
+      if (entry && entry.detail.messages.length === 0 && entry.detail.activeTurnId === null) {
+        conversations.delete(conversationId)
+      }
     },
     resetStateForStateChange: resetStateForStateChangeImpl,
     broadcastProvidersChanged: broadcastProvidersChangedImpl,
@@ -3892,6 +4084,12 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
       voiceDownloadPercent = state === 'downloading' ? (options?.downloadProgressPercent ?? 45) : undefined
       voicePartialTranscript = state === 'listening' ? (options?.partialTranscript ?? '') : ''
       voiceListeningRevision = state === 'listening' ? currentRevision() : null
+      if (options?.modelSizeBytes !== undefined) {
+        voiceModelSizeBytes = options.modelSizeBytes
+      }
+      if (options?.modelSizeLabel !== undefined) {
+        voiceModelSizeLabel = options.modelSizeLabel
+      }
     },
     setVoiceSimulatedTranscript(text) {
       voiceSimulatedTranscript = text
@@ -3905,6 +4103,9 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
       } else {
         nextFailures.set(operation, error)
       }
+    },
+    setNextTurnFailure(error) {
+      nextTurnFailure = error
     },
     async flushTurns() {
       const handles = [...activeTurns.values()]

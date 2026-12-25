@@ -17,19 +17,24 @@ export type AccountErrorCode =
   | 'SAVED_ACCOUNT_EXPIRED'
   | 'ACTIVE_ACCOUNT_CANNOT_REMOVE'
   | 'PASSWORD_CHANGE_UNCONFIRMED'
+  | 'LOGIN_DEVICE_NOT_FOUND'
   | 'SESSION_EXPIRED'
   | 'UNSUPPORTED'
   | 'BUSY'
   | 'NETWORK_ERROR'
   | 'SERVER_ERROR'
 
+/** 安装包认定的账号归属类型（绝不透出域名）。 */
+export type AccountKind = 'xingmang' | 'legacy'
+
 /**
  * 当前账号服务支持的能力开关。
  * 界面一律读取此表决定显示或隐藏入口，绝不自行判断账号服务类型。
  */
 export interface AccountCapabilities {
+  readonly accountKind: AccountKind
   readonly supportsPasswordLogin: boolean
-  /** 验证码登录开关：默认 false（当前后端尚未接入登录验证码接口）。 */
+  /** 验证码登录开关：默认 false（当前账号服务尚未接入登录验证码接口）。 */
   readonly supportsVerificationCodeLogin: boolean
   readonly supportsRegistration: boolean
   readonly requiresRegistrationEmailCode: boolean
@@ -37,11 +42,15 @@ export interface AccountCapabilities {
   readonly supportsTwoFactorLogin: boolean
   readonly supportsSavedAccountSwitch: boolean
   readonly supportsDisplayNameUpdate: boolean
-  /** 改头像能力：当前两套账号后端均未提供头像接口，默认 false。 */
-  readonly supportsAvatarUpdate: boolean
   readonly supportsChangePassword: boolean
-  /** Windows / macOS 默认持久保存；Linux 缺系统保管后端时为 false（仅当次会话有效）。 */
+  /** Windows / macOS 默认持久保存；Linux 缺系统保管服务时为 false（仅当次会话有效）。 */
   readonly supportsPersistentSession: boolean
+  /** Windows / macOS 支持本机安全记住登录凭据；Linux 缺系统保管服务时为 false。 */
+  readonly supportsRememberLogin: boolean
+  /** 星芒账号支持查看与移除登录设备；历史账号为 false。 */
+  readonly supportsLoginDevices: boolean
+  readonly passwordMinLength: number
+  readonly passwordMaxLength: number
 }
 
 export interface AccountCapabilitiesSnapshot {
@@ -62,8 +71,6 @@ export interface AccountProfileSnapshot {
   readonly displayName: string | null
   readonly email: string | null
   readonly group: string | null
-  readonly avatarSupported: boolean
-  readonly avatarVersion: string | null
   readonly updatedAt: string
 }
 
@@ -116,9 +123,42 @@ export interface AccountSavedEntry {
 
 /** 口令字段仅作为入参接收，严禁回显或写入返回体/事件。 */
 export interface AccountLoginInput {
-  readonly identifier: string
-  readonly loginPassword: string
+  readonly identifier?: string
+  readonly loginPassword?: string
+  readonly rememberLogin?: boolean
+  readonly useStoredCredential?: true
   readonly turnstileToken?: string
+}
+
+/** 记住登录状态快照：只返回账号标识与是否已存凭据，绝不透出明文口令。 */
+export interface AccountRememberedLoginSnapshot {
+  readonly identifier: string | null
+  readonly hasStoredCredential: boolean
+}
+
+export interface AccountLoginDevice {
+  readonly deviceSessionId: string
+  readonly current: boolean
+  readonly loginMethod: string
+  readonly ip: string
+  readonly userAgent: string
+  readonly createdAt: string
+  readonly lastActiveAt: string
+  readonly expiresAt: string
+}
+
+export interface AccountRevokeLoginDeviceInput {
+  readonly deviceSessionId: string
+}
+
+export interface AccountRevokeLoginDeviceResult {
+  readonly revokedDeviceSessionId: string
+  readonly current: boolean
+  readonly sessionRevision: number
+}
+
+export interface AccountRevokeOtherLoginDevicesResult {
+  readonly revokedCount: number
 }
 
 export type AccountLoginOutcome =
@@ -161,47 +201,62 @@ export interface AccountRegisterInput {
   readonly inviteCode?: string
 }
 
-export interface AccountRegisterResult {
-  readonly registered: true
-  readonly customerMessage: string
-}
+export type AccountRegisterResult =
+  | {
+      readonly status: 'signed-in'
+      readonly session: AccountSessionSnapshot
+      readonly customerMessage: string
+    }
+  | {
+      readonly status: 'registered-login-failed'
+      readonly identifier: string
+      readonly failureCode: AccountErrorCode
+      readonly customerMessage: string
+    }
 
 export interface AccountResetPasswordInput {
   readonly email: string
-  readonly verificationCode: string
+  /** 客户粘贴的重置链接、完整邮件正文或重置口令文本；由主进程提取并在内存中完成换密。 */
+  readonly resetInput: string
+  readonly newLoginPassword: string
+  readonly rememberLogin?: boolean
 }
 
-/** 按 I3 口径，找回密码返回结果绝不携带明文新密码。 */
-export interface AccountResetPasswordResult {
-  readonly reset: true
-  readonly requiresRelogin: true
-  readonly customerMessage: string
-}
+/** 按 I3 口径，找回口令结果绝不携带任何临时口令或新口令明文。 */
+export type AccountResetPasswordResult =
+  | {
+      readonly status: 'signed-in'
+      readonly session: AccountSessionSnapshot
+      readonly customerMessage: string
+    }
+  | {
+      readonly status: 'needs-two-factor'
+      readonly expiresAt: string
+      readonly customerMessage: string
+    }
+  | {
+      readonly status: 'newPasswordApplyFailed'
+      readonly activeCredentialKind: 'temporary' | 'new' | 'unknown'
+      readonly authenticated: boolean
+      readonly session: AccountSessionSnapshot | null
+      readonly canRetryApplyNewPassword: boolean
+      readonly customerMessage: string
+    }
 
 export interface AccountUpdateDisplayNameInput {
   readonly displayName: string
 }
 
-/** 改头像只收不透明素材编号或清空标记，绝不从界面传递本机目录。 */
-export interface AccountUpdateAvatarInput {
-  readonly assetRef?: string
-  readonly clear?: boolean
-}
-
-export interface AccountUpdateAvatarResult {
-  readonly updated: true
-  readonly avatarVersion: string | null
-  readonly customerMessage: string
-}
-
 export interface AccountChangePasswordInput {
-  readonly currentPassword: string
+  readonly currentPassword?: string
   readonly newPassword: string
+  /** 若找回流程临时登录已通过但改设新口令失败，可由主进程用内存暂存的临时凭据补完改密。 */
+  readonly useResetTemporaryCredential?: true
 }
 
 export interface AccountChangePasswordResult {
   readonly changed: true
-  readonly requiresRelogin: true
+  readonly requiresRelogin: boolean
   readonly sessionRevision: number
   readonly customerMessage: string
 }
@@ -256,7 +311,9 @@ export interface AccountDomainService {
   getSession(): Promise<UiResult<AccountSessionSnapshot, AccountErrorCode>>
   login(input: AccountLoginInput): Promise<UiResult<AccountLoginOutcome, AccountErrorCode>>
   submitTwoFactorCode(input: AccountTwoFactorInput): Promise<UiResult<AccountSessionSnapshot, AccountErrorCode>>
-  reauthenticate(input: AccountReauthenticateInput): Promise<UiResult<AccountSessionSnapshot, AccountErrorCode>>
+  reauthenticate(input: AccountReauthenticateInput): Promise<UiResult<AccountLoginOutcome, AccountErrorCode>>
+  getRememberedLogin(): Promise<UiResult<AccountRememberedLoginSnapshot, AccountErrorCode>>
+  clearRememberedLogin(): Promise<UiResult<{ readonly cleared: true }, AccountErrorCode>>
   sendRegistrationCode(input: AccountEmailCodeInput): Promise<UiResult<AccountCodeSentResult, AccountErrorCode>>
   register(input: AccountRegisterInput): Promise<UiResult<AccountRegisterResult, AccountErrorCode>>
   sendPasswordResetCode(input: AccountEmailCodeInput): Promise<UiResult<AccountCodeSentResult, AccountErrorCode>>
@@ -267,7 +324,9 @@ export interface AccountDomainService {
   logout(): Promise<UiResult<AccountLogoutResult, AccountErrorCode>>
   getProfile(): Promise<UiResult<AccountProfileSnapshot, AccountErrorCode>>
   updateDisplayName(input: AccountUpdateDisplayNameInput): Promise<UiResult<AccountProfileSnapshot, AccountErrorCode>>
-  updateAvatar(input: AccountUpdateAvatarInput): Promise<UiResult<AccountUpdateAvatarResult, AccountErrorCode>>
   changePassword(input: AccountChangePasswordInput): Promise<UiResult<AccountChangePasswordResult, AccountErrorCode>>
+  listLoginDevices(): Promise<UiResult<readonly AccountLoginDevice[], AccountErrorCode>>
+  revokeLoginDevice(input: AccountRevokeLoginDeviceInput): Promise<UiResult<AccountRevokeLoginDeviceResult, AccountErrorCode>>
+  revokeOtherLoginDevices(): Promise<UiResult<AccountRevokeOtherLoginDevicesResult, AccountErrorCode>>
   subscribe(listener: (event: AccountDomainEvent) => void): UiUnsubscribe
 }
