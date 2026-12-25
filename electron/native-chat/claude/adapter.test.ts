@@ -1,11 +1,14 @@
 import { spawn } from 'node:child_process'
+import { EventEmitter } from 'node:events'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { PassThrough } from 'node:stream'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createNativeChatGuard } from '../guard'
 import {
   DEFAULT_UNCONSTRAINED_READ_WARNING,
+  NATIVE_CHAT_GUARD_MESSAGES,
   NativeChatAdapterError,
   type NativeChatGuardEvent,
 } from '../types'
@@ -339,11 +342,22 @@ describe('claude native-chat adapter (offline + guard integration)', () => {
     expect(envSnap.IS_SANDBOX).toBeUndefined()
     expect(envSnap.CLAUDE_CONFIG_DIR).toBe(sb.claudeConfigDir)
     expect(envSnap.DISABLE_TELEMETRY).toBe('1')
+    expect(envSnap.CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK).toBe('1')
+    expect(envSnap.CLAUDE_CODE_MAX_RETRIES).toBe('0')
+    expect(sessionLaunchTrace!.args).toContain('--setting-sources=')
+    expect(sessionLaunchTrace!.args).toContain('--strict-mcp-config')
     const loadedSettings = sessionLaunchTrace!.settingsLoaded as {
-      env: { ANTHROPIC_AUTH_TOKEN: string; ANTHROPIC_API_KEY: string }
+      env: {
+        ANTHROPIC_AUTH_TOKEN: string
+        ANTHROPIC_API_KEY: string
+        CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK: string
+        CLAUDE_CODE_MAX_RETRIES: string
+      }
       permissions: { defaultMode: string }
     }
     expect(loadedSettings.env.ANTHROPIC_API_KEY).toBe('')
+    expect(loadedSettings.env.CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK).toBe('1')
+    expect(loadedSettings.env.CLAUDE_CODE_MAX_RETRIES).toBe('0')
     expect(JSON.stringify(sessionLaunchTrace!.args)).not.toContain(loadedSettings.env.ANTHROPIC_AUTH_TOKEN)
 
     const sendRes = await guard.sendMessage({
@@ -672,13 +686,13 @@ describe('claude native-chat adapter (offline + guard integration)', () => {
     await vi.waitFor(() => {
       expect(cancelEvents.some((e) => e.type === 'turn-completed')).toBe(true)
     })
-    const askEv = cancelEvents.find((e) => e.type === 'approval-requested')
+    const askEv = cancelEvents.find((e) => e.type === 'question-requested')
     expect(askEv).toBeDefined()
-    if (askEv && askEv.type === 'approval-requested') {
-      const staleReply = await cancelGuard.respondApproval({
+    if (askEv && askEv.type === 'question-requested') {
+      const staleReply = await cancelGuard.respondQuestion({
         nativeSessionId: openCancel.data.nativeSessionId,
-        approvalId: askEv.approvalId,
-        decision: 'allow-once',
+        questionId: askEv.questionId,
+        answers: { [askEv.questions[0]!.id]: ['A'] },
       })
       expect(staleReply.ok).toBe(false)
       if (!staleReply.ok) {
@@ -719,20 +733,16 @@ describe('claude native-chat adapter (offline + guard integration)', () => {
     })
 
     await vi.waitFor(() => {
-      expect(
-        interactiveEvents.some((e) => e.type === 'approval-requested' && e.toolName === 'AskUserQuestion'),
-      ).toBe(true)
+      expect(interactiveEvents.some((e) => e.type === 'question-requested')).toBe(true)
     })
-    const askReq = interactiveEvents.find(
-      (e) => e.type === 'approval-requested' && e.toolName === 'AskUserQuestion',
-    )
-    if (!askReq || askReq.type !== 'approval-requested') throw new Error('missing AskUserQuestion')
-    await interactiveGuard.respondApproval({
+    const askReq = interactiveEvents.find((e) => e.type === 'question-requested')
+    if (!askReq || askReq.type !== 'question-requested') throw new Error('missing AskUserQuestion')
+    const ansRes = await interactiveGuard.respondQuestion({
       nativeSessionId: openInteractive.data.nativeSessionId,
-      approvalId: askReq.approvalId,
-      decision: 'allow-once',
-      reason: 'Staging',
+      questionId: askReq.questionId,
+      answers: { [askReq.questions[0]!.id]: ['Staging'] },
     })
+    expect(ansRes).toEqual({ ok: true, data: { questionId: askReq.questionId, accepted: true, unanswered: false } })
 
     await vi.waitFor(() => {
       expect(
@@ -958,5 +968,379 @@ describe('claude native-chat adapter (offline + guard integration)', () => {
     await hangForeverEnvAdapter.forceTerminate()
     await stopGuard2.close({ reason: 'shutdown' })
     expect(fs.readdirSync(sb.tempRootDir)).toEqual([])
+  })
+
+  it('deduplicates canonical resolvedModel IDs, strips default alias, unifies 5 Chinese effort labels, resolves attachments, and rejects skillIds', async () => {
+    const sb = makeSandbox()
+    const relay = await startFakeAnthropicRelay()
+    cleanups.push(() => relay.close())
+
+    const resolvedIdsRequested: string[] = []
+    const adapter = createClaudeNativeChatAdapter({
+      resolveCredentials: () => ({ baseUrl: relay.baseUrl, apiKey: 'sk-ant-models-attach-key' }),
+      allowLoopbackUpstream: true,
+      tempRootDir: sb.tempRootDir,
+      resolveCommand: async () => ({ executable: process.execPath, argv: [sb.scriptPath] }),
+      resolveAttachment: async (att) => {
+        resolvedIdsRequested.push(att.attachmentId)
+        if (att.attachmentId === 'att-img') {
+          return {
+            kind: 'image',
+            mimeType: 'image/png',
+            bytes: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64'),
+          }
+        }
+        if (att.attachmentId === 'att-doc') {
+          return { kind: 'text', text: 'Document body text' }
+        }
+        return null
+      },
+      env: {
+        ...process.env,
+        HOME: sb.homeDir,
+        USERPROFILE: sb.homeDir,
+        CLAUDE_CONFIG_DIR: sb.claudeConfigDir,
+        FAKE_CLAUDE_ALIAS_MODELS: '1',
+        FAKE_CLAUDE_SCENARIO: 'echo-content-blocks',
+      },
+    })
+    cleanups.push(() => adapter.forceTerminate())
+
+    const opts = await adapter.readOptions({ projectFolder: sb.projectFolder })
+    expect(opts.models.map((m) => m.id)).toEqual(['claude-opus-5-6', 'claude-fable-5-2', 'claude-sonnet-5-6'])
+    expect(opts.models.map((m) => m.displayName)).toEqual(['claude-opus-5-6', 'claude-fable-5-2', 'claude-sonnet-5-6'])
+    expect(opts.models.some((m) => m.id === 'default')).toBe(false)
+    expect(opts.defaultModelId).toBe('claude-opus-5-6')
+    expect(opts.effortOptions).toEqual([
+      { id: 'low', displayName: '低' },
+      { id: 'medium', displayName: '中', isDefault: true },
+      { id: 'high', displayName: '高' },
+      { id: 'xhigh', displayName: '极高' },
+      { id: 'max', displayName: '最高' },
+    ])
+
+    const guard = createNativeChatGuard(adapter, { userHome: sb.homeDir })
+    cleanups.push(() => guard.close({ reason: 'shutdown' }).then(() => undefined))
+    const events: NativeChatGuardEvent[] = []
+    guard.subscribe((e) => events.push(e))
+
+    const openRes = await guard.openOrResumeSession({ projectFolder: sb.projectFolder, permissionMode: 'ask' })
+    expect(openRes.ok).toBe(true)
+    if (!openRes.ok) throw new Error('open failed')
+    const sid = openRes.data.nativeSessionId
+
+    const skillRejected = await guard.sendMessage({
+      requestId: 'req-skill-reject',
+      nativeSessionId: sid,
+      text: 'use skill',
+      skillIds: ['my-skill'],
+      permissionMode: 'ask',
+    })
+    expect(skillRejected.ok).toBe(false)
+    if (!skillRejected.ok) expect(skillRejected.error.code).toBe('SKILL_UNSUPPORTED')
+
+    const missingAttRejected = await guard.sendMessage({
+      requestId: 'req-att-missing',
+      nativeSessionId: sid,
+      text: 'missing att',
+      attachments: [{ attachmentId: 'missing-id', name: 'gone.png', kind: 'image', mimeType: 'image/png', sizeBytes: 12 }],
+      permissionMode: 'ask',
+    })
+    expect(missingAttRejected.ok).toBe(false)
+    if (!missingAttRejected.ok) expect(missingAttRejected.error.code).toBe('ATTACHMENT_NOT_FOUND')
+
+    const validSend = await guard.sendMessage({
+      requestId: 'req-att-ok',
+      nativeSessionId: sid,
+      text: 'with files',
+      attachments: [
+        { attachmentId: 'att-img', name: 'pic.png', kind: 'image', mimeType: 'image/png', sizeBytes: 68 },
+        { attachmentId: 'att-doc', name: 'note.txt', kind: 'text', mimeType: 'text/plain', sizeBytes: 18 },
+      ],
+      permissionMode: 'ask',
+    })
+    expect(validSend.ok).toBe(true)
+    await vi.waitFor(() => expect(events.some((e) => e.type === 'turn-completed')).toBe(true))
+    const doneEvt = events.find((e) => e.type === 'turn-completed')
+    expect(doneEvt && doneEvt.type === 'turn-completed' ? doneEvt.text : '').toBe('text:with files|image:image/png|document:text/plain')
+    expect(resolvedIdsRequested).toEqual(['missing-id', 'att-img', 'att-doc'])
+  })
+
+  it('never fabricates AskUserQuestion answers on partial skip/unanswered/malformed, enforces plan per turn while allowing ExitPlanMode exit+reenter, and fails closed when forceKill stays alive', async () => {
+    const sb = makeSandbox()
+    const relay = await startFakeAnthropicRelay()
+    cleanups.push(() => relay.close())
+
+    // 1. Plan mode silent fallback to 'default' or null must fail closed
+    for (const badScenario of ['turn-plan-silent-default', 'turn-null-permission']) {
+      const badAdapter = createClaudeNativeChatAdapter({
+        resolveCredentials: () => ({ baseUrl: relay.baseUrl, apiKey: 'sk-ant-plan-guard' }),
+        allowLoopbackUpstream: true,
+        tempRootDir: sb.tempRootDir,
+        resolveCommand: async () => ({ executable: process.execPath, argv: [sb.scriptPath] }),
+        env: {
+          ...process.env,
+          HOME: sb.homeDir,
+          USERPROFILE: sb.homeDir,
+          CLAUDE_CONFIG_DIR: sb.claudeConfigDir,
+          FAKE_CLAUDE_SCENARIO: badScenario,
+        },
+      })
+      const badGuard = createNativeChatGuard(badAdapter, { userHome: sb.homeDir })
+      const badEvents: NativeChatGuardEvent[] = []
+      badGuard.subscribe((e) => badEvents.push(e))
+      const openBad = await badGuard.openOrResumeSession({
+        projectFolder: sb.projectFolder,
+        permissionMode: 'ask',
+        interactionMode: 'plan',
+      })
+      if (!openBad.ok) throw new Error(`openBad failed for ${badScenario}`)
+      await badGuard.sendMessage({
+        requestId: `req-${badScenario}`,
+        nativeSessionId: openBad.data.nativeSessionId,
+        text: 'check plan',
+        permissionMode: 'ask',
+        interactionMode: 'plan',
+      })
+      await vi.waitFor(() => {
+        expect(badEvents.some((e) => e.type === 'turn-failed' && e.error.code === 'PERMISSION_MODE_UNSUPPORTED')).toBe(true)
+      })
+      await badGuard.close({ reason: 'shutdown' })
+    }
+
+    // 2. ExitPlanMode approved exit in Turn 1 + re-entering plan mode in Turn 2
+    const planAdapter = createClaudeNativeChatAdapter({
+      resolveCredentials: () => ({ baseUrl: relay.baseUrl, apiKey: 'sk-ant-plan-reenter' }),
+      allowLoopbackUpstream: true,
+      tempRootDir: sb.tempRootDir,
+      resolveCommand: async () => ({ executable: process.execPath, argv: [sb.scriptPath] }),
+      env: {
+        ...process.env,
+        HOME: sb.homeDir,
+        USERPROFILE: sb.homeDir,
+        CLAUDE_CONFIG_DIR: sb.claudeConfigDir,
+        FAKE_CLAUDE_SCENARIO: 'plan-exit-and-reenter',
+      },
+    })
+    const planGuard = createNativeChatGuard(planAdapter, { userHome: sb.homeDir })
+    cleanups.push(() => planGuard.close({ reason: 'shutdown' }).then(() => undefined))
+    const planEvents: NativeChatGuardEvent[] = []
+    planGuard.subscribe((e) => planEvents.push(e))
+    const openPlan = await planGuard.openOrResumeSession({
+      projectFolder: sb.projectFolder,
+      permissionMode: 'ask',
+      interactionMode: 'plan',
+    })
+    if (!openPlan.ok) throw new Error('openPlan failed')
+    await planGuard.sendMessage({
+      requestId: 'req-plan-t1',
+      nativeSessionId: openPlan.data.nativeSessionId,
+      text: 'exit-plan',
+      permissionMode: 'ask',
+      interactionMode: 'plan',
+    })
+    await vi.waitFor(() => expect(planEvents.some((e) => e.type === 'approval-requested')).toBe(true))
+    const epReq = planEvents.find((e) => e.type === 'approval-requested')
+    if (!epReq || epReq.type !== 'approval-requested') throw new Error('missing ExitPlanMode')
+    await planGuard.respondApproval({
+      nativeSessionId: openPlan.data.nativeSessionId,
+      approvalId: epReq.approvalId,
+      decision: 'allow-once',
+    })
+    await vi.waitFor(() => expect(planEvents.some((e) => e.type === 'turn-completed' && e.requestId === 'req-plan-t1')).toBe(true))
+
+    await planGuard.sendMessage({
+      requestId: 'req-plan-t2',
+      nativeSessionId: openPlan.data.nativeSessionId,
+      text: 'second-plan-turn',
+      permissionMode: 'ask',
+      interactionMode: 'plan',
+    })
+    await vi.waitFor(() => expect(planEvents.some((e) => e.type === 'turn-completed' && e.requestId === 'req-plan-t2')).toBe(true))
+    const t2Done = planEvents.find((e) => e.type === 'turn-completed' && e.requestId === 'req-plan-t2')
+    expect(t2Done && t2Done.type === 'turn-completed' ? t2Done.text : '').toBe('turn-mode:plan')
+
+    // 3. AskUserQuestion partial skip, full unanswered, malformed options/exceed limits, and constructor key
+    const qScript = path.join(sb.root, 'fake-q-cli.cjs')
+    fs.writeFileSync(
+      qScript,
+      String.raw`
+const readline = require('node:readline');
+let reqIdx = 0;
+const replies = [];
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('close', () => process.exit(0));
+function send(f) { process.stdout.write(JSON.stringify(f) + '\n'); }
+const waiters = new Map();
+rl.on('line', async (line) => {
+  if (!line.trim()) return;
+  const f = JSON.parse(line);
+  if (f.type === 'control_response') {
+    const r = f.response || {};
+    replies.push(r.response);
+    const w = waiters.get(r.request_id);
+    if (w) { waiters.delete(r.request_id); w(r.response); }
+    return;
+  }
+  if (f.type === 'control_request') {
+    const sub = f.request.subtype;
+    if (sub === 'initialize') return send({ type: 'control_response', response: { subtype: 'success', request_id: f.request_id, response: { current_permission_mode: 'default' } } });
+    if (sub === 'list_models') return send({ type: 'control_response', response: { subtype: 'success', request_id: f.request_id, response: { models: [{ value: 'claude-sonnet-5-6', displayName: 'claude-sonnet-5-6' }] } } });
+    if (sub === 'get_settings') return send({ type: 'control_response', response: { subtype: 'success', request_id: f.request_id, response: { effective: { permissions: { defaultMode: 'default' } }, applied: {} } } });
+    return send({ type: 'control_response', response: { subtype: 'success', request_id: f.request_id, response: {} } });
+  }
+  if (f.type === 'user') {
+    send({ type: 'system', subtype: 'init', session_id: 'sq1', model: 'claude-sonnet-5-6', permissionMode: 'default' });
+    const ask = (input) => new Promise((resolve) => {
+      const id = 'qr_' + (++reqIdx);
+      waiters.set(id, resolve);
+      send({ type: 'control_request', request_id: id, request: { subtype: 'can_use_tool', tool_name: 'AskUserQuestion', tool_use_id: 'tu_' + id, input } });
+    });
+    // 1. Valid multi-question incl built-in key 'constructor'
+    const r1 = await ask({ questions: [
+      { id: 'constructor', question: 'Q Builtin?', options: [{ label: 'Opt1' }, { label: 'Opt2' }] },
+      { id: 'q-skip', question: 'Q Skipped?', options: [{ label: 'DefaultOpt1' }, { label: 'DefaultOpt2' }] },
+    ] });
+    // 2. Valid single question -> full skip unanswered
+    const r2 = await ask({ questions: [{ question: 'Skip whole?', options: [{ label: 'FirstChoice' }] }] });
+    // 3. Malformed options ('invalid') -> rejected directly as deny
+    const r3 = await ask({ questions: [{ question: 'Malformed?', options: 'invalid' }] });
+    send({ type: 'result', subtype: 'success', is_error: false, result: JSON.stringify({ r1, r2, r3 }), session_id: 'sq1' });
+  }
+});
+`,
+      'utf8',
+    )
+    const qAdapter = createClaudeNativeChatAdapter({
+      resolveCredentials: () => ({ baseUrl: relay.baseUrl, apiKey: 'sk-ant-q-contract' }),
+      allowLoopbackUpstream: true,
+      tempRootDir: sb.tempRootDir,
+      resolveCommand: async () => ({ executable: process.execPath, argv: [qScript] }),
+      env: { ...process.env, HOME: sb.homeDir, USERPROFILE: sb.homeDir, CLAUDE_CONFIG_DIR: sb.claudeConfigDir },
+    })
+    const qGuard = createNativeChatGuard(qAdapter, { userHome: sb.homeDir })
+    cleanups.push(() => qGuard.close({ reason: 'shutdown' }).then(() => undefined))
+    const qEvents: NativeChatGuardEvent[] = []
+    qGuard.subscribe((e) => qEvents.push(e))
+    const openQ = await qGuard.openOrResumeSession({ projectFolder: sb.projectFolder, permissionMode: 'ask' })
+    if (!openQ.ok) throw new Error('openQ failed')
+    await qGuard.sendMessage({
+      requestId: 'req-q-multi',
+      nativeSessionId: openQ.data.nativeSessionId,
+      text: 'ask questions',
+      permissionMode: 'ask',
+    })
+
+    await vi.waitFor(() => expect(qEvents.filter((e) => e.type === 'question-requested')).toHaveLength(1))
+    const q1 = qEvents.find((e) => e.type === 'question-requested')
+    if (!q1 || q1.type !== 'question-requested') throw new Error('missing q1')
+    await qGuard.respondQuestion({
+      nativeSessionId: openQ.data.nativeSessionId,
+      questionId: q1.questionId,
+      answers: { constructor: ['Opt2'] },
+    })
+
+    await vi.waitFor(() => expect(qEvents.filter((e) => e.type === 'question-requested')).toHaveLength(2))
+    const q2 = qEvents.filter((e) => e.type === 'question-requested')[1]
+    if (!q2 || q2.type !== 'question-requested') throw new Error('missing q2')
+    await qGuard.respondQuestion({
+      nativeSessionId: openQ.data.nativeSessionId,
+      questionId: q2.questionId,
+      unanswered: true,
+    })
+
+    await vi.waitFor(() => expect(qEvents.some((e) => e.type === 'turn-completed')).toBe(true))
+    expect(qEvents.filter((e) => e.type === 'question-requested')).toHaveLength(2)
+    const qDone = qEvents.find((e) => e.type === 'turn-completed')
+    const parsedSummary = JSON.parse(qDone && qDone.type === 'turn-completed' ? qDone.text ?? '{}' : '{}') as {
+      r1: { behavior: string; updatedInput: { answers: Record<string, string> } }
+      r2: { behavior: string }
+      r3: { behavior: string }
+    }
+    expect(parsedSummary.r1.behavior).toBe('allow')
+    expect(parsedSummary.r1.updatedInput.answers).toEqual({ 'Q Builtin?': 'Opt2' })
+    expect(Object.hasOwn(parsedSummary.r1.updatedInput.answers, 'Q Skipped?')).toBe(false)
+    expect(parsedSummary.r2.behavior).toBe('deny')
+    expect(parsedSummary.r3.behavior).toBe('deny')
+
+    // 4. Unkillable process: stopTurn / close / forceTerminate never lie (2667-13)
+    let fakeMode: 'probe' | 'session' = 'probe'
+    const fakeSessionChild = new EventEmitter() as EventEmitter & {
+      pid: number
+      stdin: PassThrough
+      stdout: PassThrough
+      stderr: PassThrough
+      kill: () => boolean
+    }
+    fakeSessionChild.pid = 717171
+    fakeSessionChild.stdin = new PassThrough()
+    fakeSessionChild.stdout = new PassThrough()
+    fakeSessionChild.stderr = new PassThrough()
+    fakeSessionChild.kill = () => false
+    fakeSessionChild.stdin.on('data', (chunk: Buffer) => {
+      for (const line of chunk.toString('utf8').split('\n').filter(Boolean)) {
+        const f = JSON.parse(line) as { type?: string; request_id?: string; request?: { subtype?: string } }
+        if (f.type === 'control_request' && f.request?.subtype === 'initialize') {
+          fakeSessionChild.stdout.write(`${JSON.stringify({
+            type: 'control_response',
+            response: { subtype: 'success', request_id: f.request_id, response: { current_permission_mode: 'default' } },
+          })}\n`)
+        } else if (f.type === 'control_request') {
+          fakeSessionChild.stdout.write(`${JSON.stringify({
+            type: 'control_response',
+            response: { subtype: 'success', request_id: f.request_id, response: {} },
+          })}\n`)
+        } else if (f.type === 'user') {
+          fakeSessionChild.stdout.write(`${JSON.stringify({
+            type: 'system',
+            subtype: 'init',
+            session_id: 'unkillable_1',
+            model: 'claude-sonnet-4-6',
+            permissionMode: 'default',
+          })}\n`)
+        }
+      }
+    })
+
+    const unkillableAdapter = createClaudeNativeChatAdapter({
+      resolveCredentials: () => ({ baseUrl: relay.baseUrl, apiKey: 'sk-ant-unkillable' }),
+      allowLoopbackUpstream: true,
+      platform: 'win32',
+      windowsExecutionMode: 'same-user',
+      stopGracefulTimeoutMs: 60,
+      tempRootDir: sb.tempRootDir,
+      resolveCommand: async () => ({ executable: process.execPath, argv: [sb.scriptPath] }),
+      spawnProcess: (exe, args, opts) => {
+        if (fakeMode === 'probe') {
+          fakeMode = 'session'
+          return spawn(exe, [...args], opts)
+        }
+        return fakeSessionChild as unknown as import('node:child_process').ChildProcess
+      },
+      execTaskkill: async () => undefined,
+      env: { ...process.env, HOME: sb.homeDir, USERPROFILE: sb.homeDir, CLAUDE_CONFIG_DIR: sb.claudeConfigDir },
+    })
+    const unkillableGuard = createNativeChatGuard(unkillableAdapter, { userHome: sb.homeDir, defaultForceTerminateTimeoutMs: 120 })
+    const openUnkillable = await unkillableGuard.openOrResumeSession({ projectFolder: sb.projectFolder, permissionMode: 'ask' })
+    if (!openUnkillable.ok) throw new Error('openUnkillable failed')
+    await unkillableGuard.sendMessage({
+      requestId: 'req-unkillable',
+      nativeSessionId: openUnkillable.data.nativeSessionId,
+      text: 'hang',
+      permissionMode: 'ask',
+    })
+    const stopFail = await unkillableGuard.stopTurn({ nativeSessionId: openUnkillable.data.nativeSessionId, timeoutMs: 60 })
+    expect(stopFail.ok).toBe(true)
+    if (stopFail.ok) {
+      expect(stopFail.data.stopped).toBe(false)
+      expect(stopFail.data.customerMessage).toBe(NATIVE_CHAT_GUARD_MESSAGES.forceTerminateFailed)
+    }
+    const closeFail = await unkillableAdapter.close()
+    expect(closeFail.closed).toBe(false)
+    expect(closeFail.customerMessage).toBe(NATIVE_CHAT_GUARD_MESSAGES.forceTerminateFailed)
+    await expect(unkillableAdapter.forceTerminate()).rejects.toThrow()
+    fakeSessionChild.emit('close', 0, null)
+    const closeRecovered = await unkillableAdapter.close()
+    expect(closeRecovered.closed).toBe(true)
   })
 })

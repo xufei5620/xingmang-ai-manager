@@ -56,8 +56,8 @@
   1. `get_settings` 返回 `disableBypassPermissionsMode` 启用禁用时自动剔除；
   2. 非 Windows 平台检测到 `process.geteuid?.() === 0`（经 `getEffectiveEuid` 注入或真机 root）且子进程环境未设置 `IS_SANDBOX`（本适配器净化环境固定清除 `IS_SANDBOX`）时自动剔除；
   3. 仅当策略允许时方可使用；即使在此档位下，`AskUserQuestion` 与 `ExitPlanMode` 收到 `can_use_tool` 仍需等待客户显式回应，绝不盲目放行。
-- **权限不一致强杀证据**：
-  - 若 CLI 在 `openOrResumeSession`（`initialize.current_permission_mode`）或运行期（`system/init` / `system/status` / `set_permission_mode`）上报的实际模式与客户端所选不一致（包括静默提权至 `bypassPermissions`、静默降级或出现 `dontAsk`），适配器按真实观测模式通过 `turn-started` 或会话句柄报告给 `guard.ts`，立即触发 `stopTurn` + `close` + 进程树强杀与临时 `--settings` 清理。
+- **权限与进程强杀强一致**：若 CLI 在 `openOrResumeSession`（`initialize.current_permission_mode`）或运行期（每轮首帧 `system/init`、`system/status`、`set_permission_mode`）上报的实际模式与客户端所选不一致（包括 `null`/缺失档位、计划模式未批准退出却回报普通档、静默提权至 `bypassPermissions` 或出现 `dontAsk`），适配器严格 fail-closed 立即触发强杀并报告 `PERMISSION_MODE_UNSUPPORTED`；当客户在计划模式下明确批准 `ExitPlanMode` 后允许工具切回基础档位并在后续轮次重新切回 `plan`。若 `forceKill`/停轮超时后子进程仍未退出，严禁返回 `stopped: true` / `closed: true`，必须留在残留集合重试并透出 `PROVIDER_RESPONSE_FAILED`（提示「未能停止，请退出星芒后重新打开。」）。
+- **配置与重试隔离**：启动参数在 probe 与会话模式下均强制携带 `--setting-sources=` 与 `--strict-mcp-config`，屏蔽项目 `.claude/`、`CLAUDE.md` 与 `.mcp.json`；子进程环境与 `--settings` 同步注入 `CLAUDE_CODE_MAX_RETRIES=0` 与 `CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK=1`，网关采用 60 秒建连 + 180 秒分片空闲双阶段超时（不设总时长硬封顶）。
 - **源码与测试实证**：
   - `electron/native-chat/claude/adapter.ts` & `electron/native-chat/claude/adapter.test.ts`；
-  - `electron/native-chat/claude/settings-config.test.ts`、`loopback-gateway.test.ts`、`stream-client.test.ts`。
+  - `electron/native-chat/claude/settings-config.test.ts`、`loopback-gateway.test.ts`、`stream-client.test.ts`、`scripts/native-chat-real-check/claude-real-check.mjs`。

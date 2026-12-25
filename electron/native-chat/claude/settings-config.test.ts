@@ -121,6 +121,13 @@ describe('claude settings-config', () => {
   it('sanitizes inherited child environment defaulting to trusted-only (and allows explicit same-user), disables telemetry, preserves CLAUDE_CONFIG_DIR, and sets NO_PROXY/PYTHONIOENCODING', () => {
     const winEnv = buildClaudeChildEnvironment({
       platform: 'win32',
+      machinePaths: {
+        systemRoot: 'C:\\Windows',
+        system32: 'C:\\Windows\\System32',
+        programFiles: 'C:\\Program Files',
+        programFilesX86: 'C:\\Program Files (x86)',
+        programData: 'C:\\ProgramData',
+      },
       baseEnv: {
         PATH: 'C:\\Windows\\System32;C:\\evil\\bin',
         SystemRoot: 'C:\\Windows',
@@ -163,6 +170,8 @@ describe('claude settings-config', () => {
     expect(winEnv.PSModulePath ?? '').not.toContain('C:\\evil\\ps')
 
     expect(winEnv.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC).toBe('1')
+    expect(winEnv.CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK).toBe('1')
+    expect(winEnv.CLAUDE_CODE_MAX_RETRIES).toBe('0')
     expect(winEnv.DISABLE_TELEMETRY).toBe('1')
     expect(winEnv.DISABLE_ERROR_REPORTING).toBe('1')
     expect(winEnv.CLAUDE_CODE_ENABLE_TELEMETRY).toBe('0')
@@ -176,10 +185,13 @@ describe('claude settings-config', () => {
       baseEnv: {
         PATH: 'C:\\custom-user-node',
         ANTHROPIC_API_KEY: 'sk-ant-strip',
+        CLAUDE_CODE_MAX_RETRIES: '9',
       },
     })
     expect(sameUserEnv.PATH).toContain('C:\\custom-user-node')
     expect(sameUserEnv.ANTHROPIC_API_KEY).toBeUndefined()
+    expect(sameUserEnv.CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK).toBe('1')
+    expect(sameUserEnv.CLAUDE_CODE_MAX_RETRIES).toBe('0')
 
     const posixEnv = buildClaudeChildEnvironment({
       platform: 'linux',
@@ -187,12 +199,15 @@ describe('claude settings-config', () => {
         PATH: '/usr/bin:/bin',
         HOME: '/tmp/home',
         ANTHROPIC_API_KEY: 'sk-ant-leak',
+        CLAUDE_CODE_MAX_RETRIES: '5',
         LD_PRELOAD: '/tmp/evil.so',
         DYLD_LIBRARY_PATH: '/tmp/evil',
         IS_SANDBOX: '1',
       },
     })
     expect(posixEnv.ANTHROPIC_API_KEY).toBeUndefined()
+    expect(posixEnv.CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK).toBe('1')
+    expect(posixEnv.CLAUDE_CODE_MAX_RETRIES).toBe('0')
     expect(posixEnv.LD_PRELOAD).toBeUndefined()
     expect(posixEnv.DYLD_LIBRARY_PATH).toBeUndefined()
     expect(posixEnv.IS_SANDBOX).toBeUndefined()
@@ -294,6 +309,8 @@ describe('claude settings-config', () => {
         ANTHROPIC_BASE_URL: 'http://127.0.0.1:43210',
         ANTHROPIC_AUTH_TOKEN: 'loopback-secret-token-xyz',
         ANTHROPIC_API_KEY: '',
+        CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK: '1',
+        CLAUDE_CODE_MAX_RETRIES: '0',
       },
       permissions: {
         defaultMode: 'acceptEdits',

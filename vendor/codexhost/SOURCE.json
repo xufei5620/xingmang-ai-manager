@@ -143,7 +143,7 @@
       "origin": "upstream-unmodified"
     },
     "packages/adapters/claude-code/src/sdk-transport.ts": {
-      "sha256": "a3f51669f605853e8a08eae98c3254d6b3bb7425da70b73930a1249c3fff7aba",
+      "sha256": "1251fb204f3b4514a02859b336d178be46634eae60c82fdc7a7d9fda666e9423",
       "origin": "upstream-modified"
     },
     "packages/adapters/claude-code/src/shell-approval-preview.ts": {
@@ -495,7 +495,7 @@
       "origin": "xingmang-added"
     },
     "runtime/worker.ts": {
-      "sha256": "dd7ce49c5dc56d418a5690d55185bec2db7a4a3f04a1235053b729598f5a5f0e",
+      "sha256": "61deba09b9540339a9a12a569adb9eef25cfda093a33b139f7bb81c01d373ee6",
       "origin": "xingmang-added"
     },
     "test/fake-claude-cli.mjs": {
@@ -511,7 +511,7 @@
       "origin": "xingmang-added"
     },
     "test/isolation-patch.test.ts": {
-      "sha256": "263591c1609ce5341a0343c49ee294b575da5060270b651936886ac1ac90c6e5",
+      "sha256": "992ca626accf14c7313d5eb9650630fcaf9c1ccb68b83e562f6adf8881b85f82",
       "origin": "xingmang-added"
     },
     "test/real-dsh-fake-model.real.test.ts": {

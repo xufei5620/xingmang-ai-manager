@@ -1,10 +1,16 @@
 import { randomUUID } from 'node:crypto'
+import { CHAT_ATTACHMENT_LIMITS } from '../../ai-chat-attachments'
 import {
   classifyRelayQuotaFailure,
   classifySub2apiBillingFailure,
 } from '../../relay-quota-failure'
 import type { ResolveCliCommandOptions } from '../../tool-installation'
 import type { WindowsCliExecutionMode } from '../../windows-elevation'
+import {
+  isSupportedNativeChatImageMime,
+  validateTrustedImageDataUrl,
+  type NativeChatAttachmentResolver,
+} from '../attachments'
 import {
   buildWhitelistedAdapterEvent,
   clearStreamBuffers,
@@ -13,15 +19,20 @@ import {
   type ContentRedactionContext,
   type NativeChatStreamBuffers,
 } from '../events'
-import { normalizeNativeChatTokenUsage } from '../options'
+import { formatNativeChatEffortLabel, normalizeNativeChatTokenUsage } from '../options'
 import {
   DEFAULT_UNCONSTRAINED_READ_WARNING,
   NATIVE_CHAT_CUSTOMER_MESSAGES,
+  NATIVE_CHAT_GUARD_MESSAGES,
+  NATIVE_CHAT_QUESTION_LIMITS,
   NativeChatAdapterError,
   mapErrorToNativeChatError,
   normalizePermissionBoundaryEntry,
   type ChatInteractionMode,
+  type ChatMessageAttachmentInput,
   type ChatPermissionMode,
+  type ChatQuestionItem,
+  type ChatQuestionOption,
   type NativeChatActionCompletedEvent,
   type NativeChatActionStartedEvent,
   type NativeChatAdapterEvent,
@@ -37,9 +48,12 @@ import {
   type NativeChatPermissionBoundaryEntry,
   type NativeChatProviderAdapter,
   type NativeChatProviderOptions,
+  type NativeChatQuestionRequestedEvent,
   type NativeChatReadOptionsInput,
   type NativeChatRespondApprovalInput,
   type NativeChatRespondApprovalResult,
+  type NativeChatRespondQuestionInput,
+  type NativeChatRespondQuestionResult,
   type NativeChatSessionHandle,
   type NativeChatStopTurnInput,
   type NativeChatStopTurnResult,
@@ -123,12 +137,6 @@ const CLAUDE_BOUNDARY_BY_MODE = new Map<ChatPermissionMode, NativeChatPermission
 const DEFAULT_PROBE_TIMEOUT_MS = 15_000
 const DEFAULT_CONTROL_TIMEOUT_MS = 15_000
 const DEFAULT_STOP_GRACEFUL_TIMEOUT_MS = 1_500
-const EFFORT_DISPLAY_LABELS: Record<string, string> = {
-  low: '低',
-  medium: '中',
-  high: '高',
-  max: '极高',
-}
 
 export interface ClaudeNativeChatAdapterDependencies {
   resolveCredentials: () => Promise<ClaudeUpstreamCredentials | null> | ClaudeUpstreamCredentials | null
@@ -146,7 +154,9 @@ export interface ClaudeNativeChatAdapterDependencies {
   spawnProcess?: SpawnClaudeStreamClientOptions['spawnProcess']
   execTaskkill?: SpawnClaudeStreamClientOptions['execTaskkill']
   fetchImpl?: typeof fetch
-  gatewayRequestTimeoutMs?: number
+  gatewayConnectTimeoutMs?: number
+  gatewayIdleTimeoutMs?: number
+  resolveAttachment?: NativeChatAttachmentResolver
   probeTimeoutMs?: number
   turnControlTimeoutMs?: number
   stopGracefulTimeoutMs?: number
@@ -154,6 +164,7 @@ export interface ClaudeNativeChatAdapterDependencies {
 }
 
 export interface ClaudeNativeChatAdapter extends NativeChatProviderAdapter {
+  close(options?: NativeChatCloseOptions): Promise<NativeChatCloseResult>
   accountSwitched(options?: NativeChatCloseOptions): Promise<NativeChatCloseResult>
   refreshContextUsage?(nativeSessionId: string): Promise<number | null>
 }
@@ -175,12 +186,29 @@ interface PendingApprovalEntry {
   cancelled: boolean
 }
 
+interface ParsedClaudeQuestionEntry {
+  item: ChatQuestionItem
+  wireKey: string
+}
+
+interface PendingQuestionEntry {
+  questionId: string
+  turnId: string
+  requestId: string
+  toolUseId: string
+  input: Record<string, unknown>
+  entries: readonly ParsedClaudeQuestionEntry[]
+  cancelled: boolean
+}
+
 interface ActiveTurnState {
   turnId: string
   requestId: string
   expectedPermissionMode: ChatPermissionMode
   expectedInteractionMode: ChatInteractionMode
   resolvedModelId: string | null
+  turnStartModeVerified: boolean
+  planExitApproved: boolean
   emittedStarted: boolean
   settled: boolean
   stopping: boolean
@@ -218,6 +246,7 @@ interface ClaudeSessionRuntime {
   closingPromise: Promise<NativeChatCloseResult> | null
   activeTurn: ActiveTurnState | null
   pendingApprovals: Map<string, PendingApprovalEntry>
+  pendingQuestions: Map<string, PendingQuestionEntry>
   observedCredentialsSecrets: Set<string>
 }
 
@@ -280,30 +309,32 @@ function resolveReportedPermissionModeForGuard(
   wireMode: unknown,
   expectedPermissionMode: ChatPermissionMode,
   expectedInteractionMode: ChatInteractionMode,
-): { matched: boolean; reportedMode: ChatPermissionMode | undefined } {
+  options?: { allowExitedPlan?: boolean },
+): { matched: boolean; reportedMode: ChatPermissionMode } {
+  const mismatchMode: ChatPermissionMode = expectedPermissionMode === 'ask' ? 'full-access' : 'ask'
   const mapped = mapClaudeWireModeToPermissionMode(wireMode)
-  if (mapped === null) {
-    return { matched: true, reportedMode: expectedPermissionMode }
-  }
-  if (mapped === 'dontAsk') {
+  if (mapped === null || mapped === 'dontAsk') {
     return {
       matched: false,
-      reportedMode: expectedPermissionMode === 'ask' ? 'full-access' : 'ask',
+      reportedMode: mismatchMode,
     }
   }
-  if (mapped === 'plan') {
-    if (expectedInteractionMode === 'plan') {
+  if (expectedInteractionMode === 'plan') {
+    if (mapped === 'plan') {
+      return { matched: true, reportedMode: expectedPermissionMode }
+    }
+    if (options?.allowExitedPlan === true && mapped === expectedPermissionMode) {
       return { matched: true, reportedMode: expectedPermissionMode }
     }
     return {
       matched: false,
-      reportedMode: expectedPermissionMode === 'ask' ? 'full-access' : 'ask',
+      reportedMode: mapped === expectedPermissionMode ? mismatchMode : mapped,
     }
   }
-  if (expectedInteractionMode === 'plan') {
+  if (mapped === 'plan') {
     return {
-      matched: mapped === expectedPermissionMode,
-      reportedMode: mapped,
+      matched: false,
+      reportedMode: mismatchMode,
     }
   }
   return {
@@ -375,6 +406,25 @@ function readSettingsPermissionFlags(getSettingsPayload: Record<string, unknown>
   }
 }
 
+function extractModelArrayFromPayloads(
+  initPayload: Record<string, unknown> | null,
+  listModelsPayload: Record<string, unknown> | null,
+): unknown[] {
+  if (Array.isArray(listModelsPayload?.models)) {
+    return listModelsPayload.models
+  }
+  if (Array.isArray(listModelsPayload?.supported_models)) {
+    return listModelsPayload.supported_models
+  }
+  if (Array.isArray(initPayload?.models)) {
+    return initPayload.models
+  }
+  if (Array.isArray(initPayload?.supported_models)) {
+    return initPayload.supported_models
+  }
+  return []
+}
+
 function detectSupportsAutoMode(
   initPayload: Record<string, unknown> | null,
   listModelsPayload: Record<string, unknown> | null,
@@ -386,11 +436,7 @@ function detectSupportsAutoMode(
   if (listModelsPayload?.supportsAutoMode === true) {
     return true
   }
-  const rawModels = Array.isArray(listModelsPayload?.models)
-    ? listModelsPayload.models
-    : Array.isArray(initPayload?.models)
-      ? initPayload.models
-      : []
+  const rawModels = extractModelArrayFromPayloads(initPayload, listModelsPayload)
   return rawModels.some(
     (entry) =>
       isPlainRecord(entry) &&
@@ -431,17 +477,30 @@ function mapEffortOptions(rawLevels: unknown, defaultEffort: string | null): Nat
       continue
     }
     seen.add(id)
-    const displayName =
-      isPlainRecord(item) && typeof item.displayName === 'string' && item.displayName.trim()
-        ? item.displayName.trim()
-        : (EFFORT_DISPLAY_LABELS[id.toLowerCase()] ?? id)
+    const fallbackDisplayName =
+      isPlainRecord(item) && typeof item.displayName === 'string' ? item.displayName : null
     out.push({
       id,
-      displayName,
+      displayName: formatNativeChatEffortLabel(id, fallbackDisplayName),
       ...(defaultEffort && id === defaultEffort ? { isDefault: true } : {}),
     })
   }
   return out.length > 0 ? out : null
+}
+
+function readModelContextWindow(
+  entry: Record<string, unknown>,
+  canonicalId: string,
+  rawValue: string,
+  observedContextWindows: ReadonlyMap<string, number>,
+): number | null {
+  if (typeof entry.contextWindowTokens === 'number' && Number.isFinite(entry.contextWindowTokens) && entry.contextWindowTokens > 0) {
+    return Math.floor(entry.contextWindowTokens)
+  }
+  if (typeof entry.contextWindow === 'number' && Number.isFinite(entry.contextWindow) && entry.contextWindow > 0) {
+    return Math.floor(entry.contextWindow)
+  }
+  return observedContextWindows.get(canonicalId) ?? observedContextWindows.get(rawValue) ?? null
 }
 
 function normalizeClaudeModelsFromProbe(params: {
@@ -457,68 +516,138 @@ function normalizeClaudeModelsFromProbe(params: {
   defaultEffort: string | null
   contextWindowTokens: number | null
 } {
-  const rawModels = Array.isArray(params.listModelsPayload?.models)
-    ? params.listModelsPayload.models
-    : Array.isArray(params.initPayload?.models)
-      ? params.initPayload.models
-      : []
+  const rawModels = extractModelArrayFromPayloads(params.initPayload, params.listModelsPayload)
 
-  const seen = new Set<string>()
-  const parsed: Array<{
+  interface ParsedModelCandidate {
     id: string
     displayName: string
+    fromAlias: boolean
     supportsImages: boolean
     supportsEffort: boolean
     efforts: NativeChatEffortOption[] | null
     contextWindow: number | null
     isDefaultFlag: boolean
-  }> = []
+  }
+
+  const byId = new Map<string, ParsedModelCandidate>()
+  const defaultAliasFallbackById = new Map<string, ParsedModelCandidate>()
+  const aliasToCanonicalId = new Map<string, string>()
+  let defaultFromAlias: string | null = null
 
   for (const entry of rawModels) {
     if (!isPlainRecord(entry) || entry.disabled === true) {
       continue
     }
-    const idRaw = typeof entry.value === 'string'
-      ? entry.value
-      : typeof entry.id === 'string'
-        ? entry.id
-        : ''
-    const id = idRaw.trim()
-    if (!id || seen.has(id)) {
+    const rawValue = (
+      typeof entry.value === 'string'
+        ? entry.value
+        : typeof entry.id === 'string'
+          ? entry.id
+          : ''
+    ).trim()
+    if (!rawValue) {
       continue
     }
-    seen.add(id)
-    const displayName =
-      typeof entry.displayName === 'string' && entry.displayName.trim()
-        ? entry.displayName.trim()
-        : id
+    const resolved = (
+      typeof entry.resolvedModel === 'string'
+        ? entry.resolvedModel
+        : typeof entry.resolved_model === 'string'
+          ? entry.resolved_model
+          : ''
+    ).trim()
+
     const supportsImages = typeof entry.supportsImages === 'boolean' ? entry.supportsImages : true
     const supportsEffort = Boolean(entry.supportsEffort)
     const efforts = supportsEffort
       ? mapEffortOptions(entry.supportedEffortLevels, params.defaultEffortHint)
       : null
-    const probeCtxWindow =
-      typeof entry.contextWindowTokens === 'number' && Number.isFinite(entry.contextWindowTokens) && entry.contextWindowTokens > 0
-        ? Math.floor(entry.contextWindowTokens)
-        : typeof entry.contextWindow === 'number' && Number.isFinite(entry.contextWindow) && entry.contextWindow > 0
-          ? Math.floor(entry.contextWindow)
-          : null
-    const observedCtx = params.observedContextWindows.get(id) ?? null
 
-    parsed.push({
-      id,
-      displayName,
-      supportsImages,
-      supportsEffort,
-      efforts,
-      contextWindow: probeCtxWindow ?? observedCtx,
-      isDefaultFlag: entry.isDefault === true,
-    })
+    if (rawValue.toLowerCase() === 'default') {
+      if (!resolved || resolved.toLowerCase() === 'default') {
+        continue
+      }
+      if (!defaultFromAlias) {
+        defaultFromAlias = resolved
+      }
+      aliasToCanonicalId.set('default', resolved)
+      const fallbackCtx = readModelContextWindow(entry, resolved, rawValue, params.observedContextWindows)
+      if (!defaultAliasFallbackById.has(resolved)) {
+        defaultAliasFallbackById.set(resolved, {
+          id: resolved,
+          displayName: resolved,
+          fromAlias: true,
+          supportsImages,
+          supportsEffort,
+          efforts,
+          contextWindow: fallbackCtx,
+          isDefaultFlag: true,
+        })
+      }
+      continue
+    }
+
+    const canonicalId = resolved && resolved.toLowerCase() !== 'default' ? resolved : rawValue
+    if (canonicalId.toLowerCase() === 'default') {
+      continue
+    }
+    aliasToCanonicalId.set(rawValue.toLowerCase(), canonicalId)
+    aliasToCanonicalId.set(canonicalId.toLowerCase(), canonicalId)
+
+    const isAliasRow = Boolean(resolved && resolved.toLowerCase() !== rawValue.toLowerCase())
+    const rawDisplay = typeof entry.displayName === 'string' ? entry.displayName.trim() : ''
+    const isGenericDefaultDisplay = /^default(\b|\s*\()/i.test(rawDisplay)
+    const displayName =
+      isAliasRow || !rawDisplay || isGenericDefaultDisplay ? canonicalId : rawDisplay
+    const contextWindow = readModelContextWindow(entry, canonicalId, rawValue, params.observedContextWindows)
+
+    const existing = byId.get(canonicalId)
+    if (existing) {
+      byId.set(canonicalId, {
+        id: canonicalId,
+        displayName:
+          !existing.fromAlias
+            ? existing.displayName
+            : !isAliasRow
+              ? displayName
+              : existing.displayName,
+        fromAlias: existing.fromAlias && isAliasRow,
+        supportsImages: existing.supportsImages && supportsImages,
+        supportsEffort: existing.supportsEffort || supportsEffort,
+        efforts: existing.efforts ?? efforts,
+        contextWindow: existing.contextWindow ?? contextWindow,
+        isDefaultFlag: existing.isDefaultFlag || entry.isDefault === true,
+      })
+    } else {
+      byId.set(canonicalId, {
+        id: canonicalId,
+        displayName,
+        fromAlias: isAliasRow,
+        supportsImages,
+        supportsEffort,
+        efforts,
+        contextWindow,
+        isDefaultFlag: entry.isDefault === true,
+      })
+    }
   }
 
+  for (const [id, fallback] of defaultAliasFallbackById.entries()) {
+    if (!byId.has(id)) {
+      byId.set(id, fallback)
+    }
+  }
+
+  const parsed = [...byId.values()]
+  const rawHint = params.defaultModelHint?.trim() || null
+  const resolvedHint = rawHint
+    ? (aliasToCanonicalId.get(rawHint.toLowerCase()) ?? (byId.has(rawHint) ? rawHint : null))
+    : null
+
   let defaultModelId: string | null = null
-  if (params.defaultModelHint && parsed.some((m) => m.id === params.defaultModelHint)) {
-    defaultModelId = params.defaultModelHint
+  if (resolvedHint && byId.has(resolvedHint)) {
+    defaultModelId = resolvedHint
+  } else if (defaultFromAlias && byId.has(defaultFromAlias)) {
+    defaultModelId = defaultFromAlias
   } else {
     const flagged = parsed.find((m) => m.isDefaultFlag)
     defaultModelId = flagged?.id ?? parsed[0]?.id ?? null
@@ -619,47 +748,201 @@ function classifySyntheticOrResultTextCode(
   return undefined
 }
 
-function buildAskUserQuestionUpdatedInput(
-  originalInput: Record<string, unknown>,
-  reason: string | undefined,
-): Record<string, unknown> {
-  const cloned = clonePlainObject(originalInput)
-  if (reason && reason.trim()) {
-    try {
-      const parsed = JSON.parse(reason) as unknown
-      if (isPlainRecord(parsed) && isPlainRecord(parsed.answers)) {
-        const sanitizedAnswers: Record<string, string> = {}
-        for (const [k, v] of Object.entries(parsed.answers)) {
-          if (typeof v === 'string') {
-            sanitizedAnswers[k] = v
-          }
-        }
-        return {
-          ...cloned,
-          answers: sanitizedAnswers,
-        }
-      }
-    } catch {
-      // treat non-JSON reason as plain-text answer
-    }
+async function buildClaudeUserMessageContent(
+  text: string,
+  attachments: readonly ChatMessageAttachmentInput[] | undefined,
+  resolveAttachment: NativeChatAttachmentResolver | undefined,
+): Promise<Array<Record<string, unknown>>> {
+  const blocks: Array<Record<string, unknown>> = []
+  if (text.length > 0) {
+    blocks.push({ type: 'text', text })
+  }
+  const items = Array.isArray(attachments) ? attachments : []
+  if (items.length === 0) {
+    return blocks.length > 0 ? blocks : [{ type: 'text', text }]
+  }
+  if (!resolveAttachment) {
+    throw new NativeChatAdapterError(
+      'ATTACHMENT_NOT_FOUND',
+      NATIVE_CHAT_CUSTOMER_MESSAGES.ATTACHMENT_NOT_FOUND,
+      { retryable: false },
+    )
   }
 
-  const questions = Array.isArray(cloned.questions) ? cloned.questions : []
-  const answers: Record<string, string> = {}
-  for (const item of questions) {
-    if (!isPlainRecord(item) || typeof item.question !== 'string') {
+  for (const att of items) {
+    const safeRequest: ChatMessageAttachmentInput = {
+      attachmentId: att.attachmentId,
+      name: att.name,
+      kind: att.kind,
+      ...(att.mimeType !== undefined ? { mimeType: att.mimeType } : {}),
+      sizeBytes: typeof att.sizeBytes === 'number' && Number.isFinite(att.sizeBytes) ? att.sizeBytes : 0,
+    }
+    let resolved: Awaited<ReturnType<NativeChatAttachmentResolver>>
+    try {
+      resolved = await resolveAttachment(safeRequest)
+    } catch (error) {
+      if (error instanceof NativeChatAdapterError) {
+        throw error
+      }
+      throw new NativeChatAdapterError(
+        'ATTACHMENT_NOT_FOUND',
+        NATIVE_CHAT_CUSTOMER_MESSAGES.ATTACHMENT_NOT_FOUND,
+        { retryable: false },
+      )
+    }
+    if (!resolved) {
+      throw new NativeChatAdapterError(
+        'ATTACHMENT_NOT_FOUND',
+        NATIVE_CHAT_CUSTOMER_MESSAGES.ATTACHMENT_NOT_FOUND,
+        { retryable: false },
+      )
+    }
+
+    if (resolved.kind === 'image') {
+      if (!isSupportedNativeChatImageMime(resolved.mimeType)) {
+        throw new NativeChatAdapterError(
+          'UNSUPPORTED',
+          NATIVE_CHAT_CUSTOMER_MESSAGES.UNSUPPORTED,
+          { retryable: false },
+        )
+      }
+      let mediaType: string = resolved.mimeType
+      let base64Data = ''
+      if (Buffer.isBuffer(resolved.bytes)) {
+        if (resolved.bytes.byteLength <= 0) {
+          throw new NativeChatAdapterError(
+            'ATTACHMENT_NOT_FOUND',
+            NATIVE_CHAT_CUSTOMER_MESSAGES.ATTACHMENT_NOT_FOUND,
+            { retryable: false },
+          )
+        }
+        if (resolved.bytes.byteLength > CHAT_ATTACHMENT_LIMITS.storedBytes) {
+          throw new NativeChatAdapterError(
+            'ATTACHMENT_LIMIT_EXCEEDED',
+            NATIVE_CHAT_CUSTOMER_MESSAGES.ATTACHMENT_LIMIT_EXCEEDED,
+            { retryable: false },
+          )
+        }
+        base64Data = resolved.bytes.toString('base64')
+      } else {
+        const cleanDataUrl = validateTrustedImageDataUrl(resolved.dataUrl)
+        if (!cleanDataUrl) {
+          throw new NativeChatAdapterError(
+            'ATTACHMENT_NOT_FOUND',
+            NATIVE_CHAT_CUSTOMER_MESSAGES.ATTACHMENT_NOT_FOUND,
+            { retryable: false },
+          )
+        }
+        const commaIdx = cleanDataUrl.indexOf(',')
+        const headerPart = cleanDataUrl.slice(5, commaIdx)
+        const mimeRaw = headerPart.split(';')[0]?.trim().toLowerCase() ?? ''
+        const normalizedMime = mimeRaw === 'image/jpg' ? 'image/jpeg' : mimeRaw
+        if (!isSupportedNativeChatImageMime(normalizedMime)) {
+          throw new NativeChatAdapterError(
+            'UNSUPPORTED',
+            NATIVE_CHAT_CUSTOMER_MESSAGES.UNSUPPORTED,
+            { retryable: false },
+          )
+        }
+        const b64 = cleanDataUrl.slice(commaIdx + 1)
+        const decodedBytes = Buffer.from(b64, 'base64').byteLength
+        if (decodedBytes <= 0) {
+          throw new NativeChatAdapterError(
+            'ATTACHMENT_NOT_FOUND',
+            NATIVE_CHAT_CUSTOMER_MESSAGES.ATTACHMENT_NOT_FOUND,
+            { retryable: false },
+          )
+        }
+        if (decodedBytes > CHAT_ATTACHMENT_LIMITS.storedBytes) {
+          throw new NativeChatAdapterError(
+            'ATTACHMENT_LIMIT_EXCEEDED',
+            NATIVE_CHAT_CUSTOMER_MESSAGES.ATTACHMENT_LIMIT_EXCEEDED,
+            { retryable: false },
+          )
+        }
+        mediaType = normalizedMime
+        base64Data = b64
+      }
+      blocks.push({
+        type: 'image',
+        source: {
+          type: 'base64',
+          media_type: mediaType,
+          data: base64Data,
+        },
+      })
       continue
     }
-    if (reason && reason.trim()) {
-      answers[item.question] = reason.trim()
-    } else if (Array.isArray(item.options) && isPlainRecord(item.options[0]) && typeof item.options[0].label === 'string') {
-      answers[item.question] = item.options[0].label
+
+    if (resolved.kind === 'text') {
+      if (typeof resolved.text !== 'string') {
+        throw new NativeChatAdapterError(
+          'ATTACHMENT_NOT_FOUND',
+          NATIVE_CHAT_CUSTOMER_MESSAGES.ATTACHMENT_NOT_FOUND,
+          { retryable: false },
+        )
+      }
+      blocks.push({
+        type: 'document',
+        source: {
+          type: 'text',
+          media_type: 'text/plain',
+          data: resolved.text,
+        },
+        ...(att.name ? { title: att.name } : {}),
+      })
+      continue
     }
+
+    if (resolved.kind === 'file') {
+      if (resolved.mimeType === 'application/pdf' && Buffer.isBuffer(resolved.bytes)) {
+        if (resolved.bytes.byteLength <= 0) {
+          throw new NativeChatAdapterError(
+            'ATTACHMENT_NOT_FOUND',
+            NATIVE_CHAT_CUSTOMER_MESSAGES.ATTACHMENT_NOT_FOUND,
+            { retryable: false },
+          )
+        }
+        if (resolved.bytes.byteLength > CHAT_ATTACHMENT_LIMITS.storedBytes) {
+          throw new NativeChatAdapterError(
+            'ATTACHMENT_LIMIT_EXCEEDED',
+            NATIVE_CHAT_CUSTOMER_MESSAGES.ATTACHMENT_LIMIT_EXCEEDED,
+            { retryable: false },
+          )
+        }
+        blocks.push({
+          type: 'document',
+          source: {
+            type: 'base64',
+            media_type: 'application/pdf',
+            data: resolved.bytes.toString('base64'),
+          },
+          ...(att.name ? { title: att.name } : {}),
+        })
+        continue
+      }
+      if (typeof resolved.text === 'string') {
+        blocks.push({
+          type: 'document',
+          source: {
+            type: 'text',
+            media_type: 'text/plain',
+            data: resolved.text,
+          },
+          ...(att.name ? { title: att.name } : {}),
+        })
+        continue
+      }
+    }
+
+    throw new NativeChatAdapterError(
+      'UNSUPPORTED',
+      NATIVE_CHAT_CUSTOMER_MESSAGES.UNSUPPORTED,
+      { retryable: false },
+    )
   }
-  if (Object.keys(answers).length > 0 || !cloned.answers) {
-    cloned.answers = answers
-  }
-  return cloned
+
+  return blocks
 }
 
 export function createClaudeNativeChatAdapter(
@@ -675,11 +958,22 @@ export function createClaudeNativeChatAdapter(
 
   const listeners = new Set<(event: NativeChatAdapterEvent) => void>()
   const sessions = new Map<string, ClaudeSessionRuntime>()
+  const lingeringSessions = new Map<string, ClaudeSessionRuntime>()
   const inFlightClosings = new Map<string, Promise<NativeChatCloseResult>>()
   const observedModelContextWindows = new Map<string, number>()
   const globalKnownSecrets = new Set<string>()
   let cachedCapabilities: ProbedCapabilitiesSnapshot | null = null
   let accountEpoch = 0
+
+  const dispatchQuestionRequestedRaw = (event: NativeChatQuestionRequestedEvent) => {
+    for (const listener of listeners) {
+      try {
+        listener(event)
+      } catch {
+        // isolate subscriber errors
+      }
+    }
+  }
 
   const emitRawEvent = (
     session: ClaudeSessionRuntime | null,
@@ -771,6 +1065,7 @@ export function createClaudeNativeChatAdapter(
     turn.settled = true
     flushBufferedStreamText(session, turn)
     session.activeTurn = null
+    cancelPendingInteractivesForTurn(session, turn.turnId)
     for (const waiter of turn.settleWaiters) {
       waiter()
     }
@@ -856,7 +1151,8 @@ export function createClaudeNativeChatAdapter(
         resolveCredentials: wrapCredentialResolver(),
         probeMode: true,
         allowLoopbackUpstream: deps.allowLoopbackUpstream,
-        requestTimeoutMs: deps.gatewayRequestTimeoutMs,
+        connectTimeoutMs: deps.gatewayConnectTimeoutMs,
+        idleTimeoutMs: deps.gatewayIdleTimeoutMs,
         fetchImpl: deps.fetchImpl,
         onLog: deps.onLog,
       })
@@ -967,6 +1263,32 @@ export function createClaudeNativeChatAdapter(
     }
   }
 
+  const cancelPendingInteractives = (session: ClaudeSessionRuntime) => {
+    for (const pending of session.pendingApprovals.values()) {
+      pending.cancelled = true
+    }
+    session.pendingApprovals.clear()
+    for (const pendingQ of session.pendingQuestions.values()) {
+      pendingQ.cancelled = true
+    }
+    session.pendingQuestions.clear()
+  }
+
+  const cancelPendingInteractivesForTurn = (session: ClaudeSessionRuntime, turnId: string) => {
+    for (const [approvalId, pending] of session.pendingApprovals.entries()) {
+      if (pending.turnId === turnId) {
+        pending.cancelled = true
+        session.pendingApprovals.delete(approvalId)
+      }
+    }
+    for (const [questionId, pendingQ] of session.pendingQuestions.entries()) {
+      if (pendingQ.turnId === turnId) {
+        pendingQ.cancelled = true
+        session.pendingQuestions.delete(questionId)
+      }
+    }
+  }
+
   const closeSessionRuntime = async (
     session: ClaudeSessionRuntime,
     options: { timeoutMs?: number; forced?: boolean; reason?: string },
@@ -977,13 +1299,10 @@ export function createClaudeNativeChatAdapter(
     session.closed = true
     sessions.delete(session.nativeSessionId)
 
+    let closing!: Promise<NativeChatCloseResult>
     const run = async (): Promise<NativeChatCloseResult> => {
       session.gateway.abortActiveRequests()
-
-      for (const pending of session.pendingApprovals.values()) {
-        pending.cancelled = true
-      }
-      session.pendingApprovals.clear()
+      cancelPendingInteractives(session)
 
       let forced = Boolean(options.forced)
       let timedOut = false
@@ -1000,6 +1319,15 @@ export function createClaudeNativeChatAdapter(
         await session.client.forceKill().catch(() => undefined)
       }
 
+      const exited = session.client.hasExited()
+      if (!exited) {
+        forced = true
+        timedOut = true
+        lingeringSessions.set(session.nativeSessionId, session)
+      } else {
+        lingeringSessions.delete(session.nativeSessionId)
+      }
+
       if (session.activeTurn && !session.activeTurn.settled) {
         if (options.reason === 'account-switched') {
           settleTurnFailed(
@@ -1007,6 +1335,20 @@ export function createClaudeNativeChatAdapter(
             session.activeTurn,
             NATIVE_CHAT_CUSTOMER_MESSAGES.ACCOUNT_SWITCHED,
             'ACCOUNT_SWITCHED',
+          )
+        } else if (options.reason === 'permission-mode-mismatch') {
+          settleTurnFailed(
+            session,
+            session.activeTurn,
+            NATIVE_CHAT_CUSTOMER_MESSAGES.PERMISSION_MODE_UNSUPPORTED,
+            'PERMISSION_MODE_UNSUPPORTED',
+          )
+        } else if (options.reason === 'stop-timeout') {
+          settleTurnFailed(
+            session,
+            session.activeTurn,
+            NATIVE_CHAT_CUSTOMER_MESSAGES.PROVIDER_RESPONSE_FAILED,
+            'PROVIDER_RESPONSE_FAILED',
           )
         } else {
           settleTurnFailed(
@@ -1022,6 +1364,15 @@ export function createClaudeNativeChatAdapter(
       await session.settingsHandle.cleanup().catch(() => undefined)
       await session.resolvedCommand.release?.().catch(() => undefined)
 
+      if (!exited) {
+        return {
+          closed: false,
+          forced: true,
+          timedOut: true,
+          customerMessage: NATIVE_CHAT_GUARD_MESSAGES.forceTerminateFailed,
+        }
+      }
+
       return {
         closed: true,
         forced,
@@ -1029,7 +1380,10 @@ export function createClaudeNativeChatAdapter(
       }
     }
 
-    const closing = run().finally(() => {
+    closing = run().finally(() => {
+      if (session.closingPromise === closing && !session.client.hasExited()) {
+        session.closingPromise = null
+      }
       if (inFlightClosings.get(session.nativeSessionId) === closing) {
         inFlightClosings.delete(session.nativeSessionId)
       }
@@ -1037,6 +1391,65 @@ export function createClaudeNativeChatAdapter(
     session.closingPromise = closing
     inFlightClosings.set(session.nativeSessionId, closing)
     return closing
+  }
+
+  const verifyPermissionFrame = (
+    session: ClaudeSessionRuntime,
+    rawWireMode: unknown,
+    isInitFrame: boolean,
+  ): boolean => {
+    session.observedWirePermissionMode = typeof rawWireMode === 'string' ? rawWireMode : null
+    const activeTurn = session.activeTurn
+    if (!activeTurn || activeTurn.settled) {
+      return true
+    }
+    const allowExitedPlan = activeTurn.turnStartModeVerified ? activeTurn.planExitApproved : false
+    const checked = resolveReportedPermissionModeForGuard(
+      rawWireMode,
+      activeTurn.expectedPermissionMode,
+      activeTurn.expectedInteractionMode,
+      { allowExitedPlan },
+    )
+    if (checked.matched) {
+      const mapped = mapClaudeWireModeToPermissionMode(rawWireMode)
+      if (
+        allowExitedPlan &&
+        activeTurn.expectedInteractionMode === 'plan' &&
+        mapped === activeTurn.expectedPermissionMode
+      ) {
+        session.currentInteractionMode = 'default'
+      }
+      if (isInitFrame || !activeTurn.emittedStarted) {
+        activeTurn.turnStartModeVerified = true
+      }
+      if (!activeTurn.emittedStarted) {
+        activeTurn.emittedStarted = true
+        emitRawEvent(session, {
+          type: 'turn-started',
+          nativeSessionId: session.nativeSessionId,
+          turnId: activeTurn.turnId,
+          requestId: activeTurn.requestId,
+          modelId: activeTurn.resolvedModelId,
+          permissionMode: checked.reportedMode,
+          interactionMode: activeTurn.expectedInteractionMode,
+        })
+      }
+      return true
+    }
+
+    activeTurn.stopping = true
+    session.permissionMismatchDetected = true
+    activeTurn.emittedStarted = true
+    emitRawEvent(session, {
+      type: 'turn-started',
+      nativeSessionId: session.nativeSessionId,
+      turnId: activeTurn.turnId,
+      requestId: activeTurn.requestId,
+      modelId: activeTurn.resolvedModelId,
+      permissionMode: checked.reportedMode,
+      interactionMode: activeTurn.expectedInteractionMode,
+    })
+    return false
   }
 
   const handleSessionFrame = (session: ClaudeSessionRuntime, frame: Record<string, unknown>) => {
@@ -1052,34 +1465,10 @@ export function createClaudeNativeChatAdapter(
 
     if (frameType === 'system') {
       const subtype = typeof frame.subtype === 'string' ? frame.subtype : ''
-      if (subtype === 'init' || subtype === 'status') {
-        if (typeof frame.permissionMode === 'string') {
-          session.observedWirePermissionMode = frame.permissionMode
-          const activeTurn = session.activeTurn
-          if (activeTurn && !activeTurn.settled) {
-            const checked = resolveReportedPermissionModeForGuard(
-              frame.permissionMode,
-              activeTurn.expectedPermissionMode,
-              activeTurn.expectedInteractionMode,
-            )
-            if (!checked.matched || !activeTurn.emittedStarted) {
-              activeTurn.emittedStarted = true
-              if (!checked.matched) {
-                activeTurn.stopping = true
-                session.permissionMismatchDetected = true
-              }
-              emitRawEvent(session, {
-                type: 'turn-started',
-                nativeSessionId: session.nativeSessionId,
-                turnId: activeTurn.turnId,
-                requestId: activeTurn.requestId,
-                modelId: activeTurn.resolvedModelId,
-                permissionMode: checked.reportedMode ?? activeTurn.expectedPermissionMode,
-                interactionMode: activeTurn.expectedInteractionMode,
-              })
-            }
-          }
-        }
+      if (subtype === 'init') {
+        verifyPermissionFrame(session, frame.permissionMode, true)
+      } else if (subtype === 'status' && Object.hasOwn(frame, 'permissionMode')) {
+        verifyPermissionFrame(session, frame.permissionMode, false)
       }
       return
     }
@@ -1090,6 +1479,11 @@ export function createClaudeNativeChatAdapter(
     }
 
     if (parentToolUseId !== null) {
+      return
+    }
+
+    if (!turn.turnStartModeVerified) {
+      verifyPermissionFrame(session, session.observedWirePermissionMode, false)
       return
     }
 
@@ -1447,6 +1841,7 @@ export function createClaudeNativeChatAdapter(
       turn.settled = true
       flushBufferedStreamText(session, turn)
       session.activeTurn = null
+      cancelPendingInteractivesForTurn(session, turn.turnId)
       for (const waiter of turn.settleWaiters) {
         waiter()
       }
@@ -1485,6 +1880,151 @@ export function createClaudeNativeChatAdapter(
     }
   }
 
+  const parseClaudeAskUserQuestionItems = (
+    session: ClaudeSessionRuntime,
+    rawInput: Record<string, unknown>,
+  ): readonly ParsedClaudeQuestionEntry[] | null => {
+    if (!Array.isArray(rawInput.questions) || rawInput.questions.length === 0) {
+      return null
+    }
+    if (rawInput.questions.length > NATIVE_CHAT_QUESTION_LIMITS.maxQuestions) {
+      return null
+    }
+    const secrets = [
+      ...globalKnownSecrets,
+      session.gateway.token,
+      ...session.observedCredentialsSecrets,
+    ]
+    const redact = (value: string) => redactClaudeDiagnosticString(value, secrets)
+    const seenIds = new Set<string>()
+    const seenWireKeys = new Set<string>()
+    const parsed: ParsedClaudeQuestionEntry[] = []
+
+    for (let idx = 0; idx < rawInput.questions.length; idx += 1) {
+      const rawQ = rawInput.questions[idx]
+      if (!isPlainRecord(rawQ)) {
+        return null
+      }
+      if (typeof rawQ.question !== 'string') {
+        return null
+      }
+      const rawPrompt = rawQ.question
+      if (!rawPrompt.trim() || rawPrompt.length > NATIVE_CHAT_QUESTION_LIMITS.maxTextLength) {
+        return null
+      }
+      if (seenWireKeys.has(rawPrompt)) {
+        return null
+      }
+      seenWireKeys.add(rawPrompt)
+      const cleanPrompt = redact(rawPrompt).trim()
+      if (!cleanPrompt || cleanPrompt.length > NATIVE_CHAT_QUESTION_LIMITS.maxTextLength) {
+        return null
+      }
+
+      let qId = ''
+      if (rawQ.id !== undefined && rawQ.id !== null) {
+        if (typeof rawQ.id !== 'string') {
+          return null
+        }
+        const trimmedId = rawQ.id.trim()
+        if (!trimmedId || trimmedId.length > NATIVE_CHAT_QUESTION_LIMITS.maxTextLength) {
+          return null
+        }
+        qId = trimmedId
+      } else {
+        qId = `q-${idx + 1}`
+      }
+      if (seenIds.has(qId)) {
+        return null
+      }
+      seenIds.add(qId)
+
+      let cleanHeader: string | undefined
+      if (rawQ.header !== undefined && rawQ.header !== null) {
+        if (typeof rawQ.header !== 'string' || rawQ.header.length > NATIVE_CHAT_QUESTION_LIMITS.maxTextLength) {
+          return null
+        }
+        const redactedHeader = redact(rawQ.header).trim()
+        if (redactedHeader.length > NATIVE_CHAT_QUESTION_LIMITS.maxTextLength) {
+          return null
+        }
+        if (redactedHeader.length > 0) {
+          cleanHeader = redactedHeader
+        }
+      }
+
+      if (rawQ.multiSelect !== undefined && rawQ.multiSelect !== null && typeof rawQ.multiSelect !== 'boolean') {
+        return null
+      }
+      const multiSelect = rawQ.multiSelect === true
+
+      if (rawQ.options !== undefined && rawQ.options !== null && !Array.isArray(rawQ.options)) {
+        return null
+      }
+      const rawOptions = Array.isArray(rawQ.options) ? rawQ.options : []
+      if (rawOptions.length > NATIVE_CHAT_QUESTION_LIMITS.maxOptionsPerQuestion) {
+        return null
+      }
+
+      const mappedOptions: ChatQuestionOption[] = []
+      const seenLabels = new Set<string>()
+      for (const rawOpt of rawOptions) {
+        if (!isPlainRecord(rawOpt) || typeof rawOpt.label !== 'string') {
+          return null
+        }
+        const rawLabel = rawOpt.label.trim()
+        if (!rawLabel || rawOpt.label.length > NATIVE_CHAT_QUESTION_LIMITS.maxTextLength) {
+          return null
+        }
+        const cleanLabel = redact(rawOpt.label).trim()
+        if (
+          !cleanLabel ||
+          cleanLabel.length > NATIVE_CHAT_QUESTION_LIMITS.maxTextLength ||
+          seenLabels.has(rawOpt.label) ||
+          seenLabels.has(rawLabel) ||
+          seenLabels.has(cleanLabel)
+        ) {
+          return null
+        }
+        seenLabels.add(rawOpt.label)
+        seenLabels.add(rawLabel)
+        seenLabels.add(cleanLabel)
+
+        let cleanDesc: string | undefined
+        if (rawOpt.description !== undefined && rawOpt.description !== null) {
+          if (typeof rawOpt.description !== 'string' || rawOpt.description.length > NATIVE_CHAT_QUESTION_LIMITS.maxTextLength) {
+            return null
+          }
+          const redactedDesc = redact(rawOpt.description).trim()
+          if (redactedDesc.length > NATIVE_CHAT_QUESTION_LIMITS.maxTextLength) {
+            return null
+          }
+          if (redactedDesc.length > 0) {
+            cleanDesc = redactedDesc
+          }
+        }
+        mappedOptions.push({
+          label: cleanLabel,
+          ...(cleanDesc ? { description: cleanDesc } : {}),
+        })
+      }
+
+      parsed.push({
+        wireKey: rawPrompt,
+        item: {
+          id: qId,
+          question: cleanPrompt,
+          ...(cleanHeader ? { header: cleanHeader } : {}),
+          multiSelect,
+          options: mappedOptions,
+          allowFreeText: true,
+        },
+      })
+    }
+
+    return parsed
+  }
+
   const handleInboundControlRequest = async (
     session: ClaudeSessionRuntime,
     req: ClaudeInboundControlRequest,
@@ -1517,6 +2057,60 @@ export function createClaudeNativeChatAdapter(
         behavior: 'deny',
         message: 'No active turn for tool approval',
         toolUseID: toolUseId,
+      })
+      return
+    }
+    if (!turn.turnStartModeVerified) {
+      verifyPermissionFrame(session, session.observedWirePermissionMode, false)
+      await session.client.sendControlResponseSuccess(req.requestId, {
+        behavior: 'deny',
+        message: 'Turn permission mode has not been verified',
+        toolUseID: toolUseId,
+      })
+      return
+    }
+
+    if (toolName === 'AskUserQuestion') {
+      const parsedEntries = parseClaudeAskUserQuestionItems(session, rawInput)
+      if (!parsedEntries || listeners.size === 0) {
+        if (!parsedEntries) {
+          deps.onLog?.('warn', 'claude-ask-user-question-invalid', {
+            nativeSessionId: session.nativeSessionId,
+            turnId: turn.turnId,
+          })
+        }
+        await session.client.sendControlResponseSuccess(req.requestId, {
+          behavior: 'deny',
+          message: 'User did not answer the interactive question. Please ask in chat directly.',
+          toolUseID: toolUseId,
+        })
+        return
+      }
+      const qEntry: PendingQuestionEntry = {
+        questionId: req.requestId,
+        turnId: turn.turnId,
+        requestId: turn.requestId,
+        toolUseId,
+        input: rawInput,
+        entries: parsedEntries,
+        cancelled: false,
+      }
+      session.pendingQuestions.set(req.requestId, qEntry)
+      req.signal.addEventListener(
+        'abort',
+        () => {
+          qEntry.cancelled = true
+          session.pendingQuestions.delete(req.requestId)
+        },
+        { once: true },
+      )
+      dispatchQuestionRequestedRaw({
+        type: 'question-requested',
+        nativeSessionId: session.nativeSessionId,
+        turnId: turn.turnId,
+        requestId: turn.requestId,
+        questionId: req.requestId,
+        questions: parsedEntries.map((item) => item.item),
       })
       return
     }
@@ -1626,7 +2220,8 @@ export function createClaudeNativeChatAdapter(
         resolveCredentials: wrapCredentialResolver(observedSecrets),
         probeMode: false,
         allowLoopbackUpstream: deps.allowLoopbackUpstream,
-        requestTimeoutMs: deps.gatewayRequestTimeoutMs,
+        connectTimeoutMs: deps.gatewayConnectTimeoutMs,
+        idleTimeoutMs: deps.gatewayIdleTimeoutMs,
         fetchImpl: deps.fetchImpl,
         onLog: deps.onLog,
       })
@@ -1693,12 +2288,19 @@ export function createClaudeNativeChatAdapter(
               entry.cancelled = true
               sessionRuntime.pendingApprovals.delete(reqId)
             }
+            const questionEntry = sessionRuntime.pendingQuestions.get(reqId)
+            if (questionEntry) {
+              questionEntry.cancelled = true
+              sessionRuntime.pendingQuestions.delete(reqId)
+            }
           },
           onExit: ({ exitCode, unexpected }) => {
             if (!sessionRuntime) {
               return
             }
             const s = sessionRuntime
+            lingeringSessions.delete(s.nativeSessionId)
+            cancelPendingInteractives(s)
             const stderr = s.client.getStderrTail()
             void s.settingsHandle.cleanup().catch(() => undefined)
             void s.gateway.close().catch(() => undefined)
@@ -1771,6 +2373,7 @@ export function createClaudeNativeChatAdapter(
         closingPromise: null,
         activeTurn: null,
         pendingApprovals: new Map(),
+        pendingQuestions: new Map(),
         observedCredentialsSecrets: observedSecrets,
       }
 
@@ -1797,6 +2400,7 @@ export function createClaudeNativeChatAdapter(
         observedModeRaw,
         input.permissionMode,
         expectedInteractionMode,
+        { allowExitedPlan: false },
       )
 
       sessions.set(nativeSessionId, sessionRuntime)
@@ -1813,6 +2417,7 @@ export function createClaudeNativeChatAdapter(
           interactionMode: expectedInteractionMode,
         }
       }
+      sessionRuntime.observedWirePermissionMode = observedModeRaw
 
       return {
         nativeSessionId,
@@ -1872,6 +2477,37 @@ export function createClaudeNativeChatAdapter(
       )
     }
 
+    if (Array.isArray(input.skillIds) && input.skillIds.length > 0) {
+      throw new NativeChatAdapterError(
+        'SKILL_UNSUPPORTED',
+        NATIVE_CHAT_CUSTOMER_MESSAGES.SKILL_UNSUPPORTED,
+        { retryable: false },
+      )
+    }
+
+    const userContentBlocks = await buildClaudeUserMessageContent(
+      input.text,
+      input.attachments,
+      deps.resolveAttachment,
+    )
+
+    if (
+      sessions.get(input.nativeSessionId) !== session ||
+      session.closed ||
+      !session.client.isRunning()
+    ) {
+      throw new NativeChatAdapterError(
+        'CONVERSATION_NOT_FOUND',
+        NATIVE_CHAT_CUSTOMER_MESSAGES.CONVERSATION_NOT_FOUND,
+      )
+    }
+    if (session.activeTurn && !session.activeTurn.settled) {
+      throw new NativeChatAdapterError(
+        'TURN_ALREADY_RUNNING',
+        NATIVE_CHAT_CUSTOMER_MESSAGES.TURN_ALREADY_RUNNING,
+      )
+    }
+
     const turnId = input.turnId?.trim() || `turn_${randomUUID()}`
     const targetModel = input.modelId !== undefined ? input.modelId : session.currentModelId
     const targetEffort =
@@ -1888,6 +2524,8 @@ export function createClaudeNativeChatAdapter(
       expectedPermissionMode,
       expectedInteractionMode,
       resolvedModelId: targetModel ?? null,
+      turnStartModeVerified: false,
+      planExitApproved: false,
       emittedStarted: false,
       settled: false,
       stopping: false,
@@ -1913,7 +2551,8 @@ export function createClaudeNativeChatAdapter(
 
       if (
         expectedPermissionMode !== session.currentPermissionMode ||
-        expectedInteractionMode !== session.currentInteractionMode
+        expectedInteractionMode !== session.currentInteractionMode ||
+        session.observedWirePermissionMode !== targetWireMode
       ) {
         const permResp = await session.client.setPermissionMode(targetWireMode, controlTimeout)
         const reportedWire =
@@ -1921,31 +2560,36 @@ export function createClaudeNativeChatAdapter(
             ? permResp.mode
             : typeof permResp.permissionMode === 'string'
               ? permResp.permissionMode
-              : targetWireMode
-        const checked = resolveReportedPermissionModeForGuard(
-          reportedWire,
-          expectedPermissionMode,
-          expectedInteractionMode,
-        )
-        if (!checked.matched) {
-          activeTurn.emittedStarted = true
-          emitRawEvent(session, {
-            type: 'turn-started',
-            nativeSessionId: session.nativeSessionId,
-            turnId,
-            requestId: input.requestId,
-            modelId: targetModel ?? null,
-            permissionMode: checked.reportedMode,
-            interactionMode: expectedInteractionMode,
-          })
-          throw new NativeChatAdapterError(
-            'PERMISSION_MODE_UNSUPPORTED',
-            NATIVE_CHAT_CUSTOMER_MESSAGES.PERMISSION_MODE_UNSUPPORTED,
+              : null
+        if (reportedWire !== null) {
+          const checked = resolveReportedPermissionModeForGuard(
+            reportedWire,
+            expectedPermissionMode,
+            expectedInteractionMode,
+            { allowExitedPlan: false },
           )
+          if (!checked.matched) {
+            activeTurn.emittedStarted = true
+            emitRawEvent(session, {
+              type: 'turn-started',
+              nativeSessionId: session.nativeSessionId,
+              turnId,
+              requestId: input.requestId,
+              modelId: targetModel ?? null,
+              permissionMode: checked.reportedMode,
+              interactionMode: expectedInteractionMode,
+            })
+            throw new NativeChatAdapterError(
+              'PERMISSION_MODE_UNSUPPORTED',
+              NATIVE_CHAT_CUSTOMER_MESSAGES.PERMISSION_MODE_UNSUPPORTED,
+            )
+          }
+          session.observedWirePermissionMode = reportedWire
+        } else {
+          session.observedWirePermissionMode = null
         }
         session.currentPermissionMode = expectedPermissionMode
         session.currentInteractionMode = expectedInteractionMode
-        session.observedWirePermissionMode = reportedWire
       }
 
       if (targetModel && targetModel !== session.currentModelId) {
@@ -1962,39 +2606,6 @@ export function createClaudeNativeChatAdapter(
         session.currentReasoningEffort = targetEffort
       }
 
-      const startupCheck = resolveReportedPermissionModeForGuard(
-        session.observedWirePermissionMode,
-        expectedPermissionMode,
-        expectedInteractionMode,
-      )
-      if (!startupCheck.matched) {
-        activeTurn.emittedStarted = true
-        emitRawEvent(session, {
-          type: 'turn-started',
-          nativeSessionId: session.nativeSessionId,
-          turnId,
-          requestId: input.requestId,
-          modelId: targetModel ?? null,
-          permissionMode: startupCheck.reportedMode,
-          interactionMode: expectedInteractionMode,
-        })
-        throw new NativeChatAdapterError(
-          'PERMISSION_MODE_UNSUPPORTED',
-          NATIVE_CHAT_CUSTOMER_MESSAGES.PERMISSION_MODE_UNSUPPORTED,
-        )
-      }
-
-      activeTurn.emittedStarted = true
-      emitRawEvent(session, {
-        type: 'turn-started',
-        nativeSessionId: session.nativeSessionId,
-        turnId,
-        requestId: input.requestId,
-        modelId: targetModel ?? null,
-        permissionMode: expectedPermissionMode,
-        interactionMode: expectedInteractionMode,
-      })
-
       await session.client.sendUserMessage({
         type: 'user',
         session_id: session.nativeSessionId,
@@ -2002,7 +2613,7 @@ export function createClaudeNativeChatAdapter(
         uuid: randomUUID(),
         message: {
           role: 'user',
-          content: [{ type: 'text', text: input.text }],
+          content: userContentBlocks,
         },
       })
 
@@ -2023,6 +2634,38 @@ export function createClaudeNativeChatAdapter(
   const stopTurn = async (
     input: NativeChatStopTurnInput,
   ): Promise<NativeChatStopTurnResult> => {
+    const pendingClose = inFlightClosings.get(input.nativeSessionId)
+    if (pendingClose) {
+      const closeResult = await pendingClose
+      return {
+        nativeSessionId: input.nativeSessionId,
+        stoppedTurnId: input.turnId ?? null,
+        abortedUpstream: closeResult.closed,
+        stopped: closeResult.closed,
+        forced: closeResult.forced,
+        timedOut: closeResult.timedOut,
+        ...(closeResult.customerMessage ? { customerMessage: closeResult.customerMessage } : {}),
+      }
+    }
+
+    const lingering = lingeringSessions.get(input.nativeSessionId)
+    if (lingering && !sessions.has(input.nativeSessionId)) {
+      const retryClose = await closeSessionRuntime(lingering, {
+        forced: true,
+        timeoutMs: input.timeoutMs,
+        reason: input.reason ?? 'stop-timeout',
+      })
+      return {
+        nativeSessionId: input.nativeSessionId,
+        stoppedTurnId: input.turnId ?? null,
+        abortedUpstream: retryClose.closed,
+        stopped: retryClose.closed,
+        forced: true,
+        timedOut: retryClose.timedOut,
+        ...(retryClose.customerMessage ? { customerMessage: retryClose.customerMessage } : {}),
+      }
+    }
+
     const session = sessions.get(input.nativeSessionId)
     if (!session || session.closed) {
       return {
@@ -2036,7 +2679,9 @@ export function createClaudeNativeChatAdapter(
     const turn = session.activeTurn
     const targetTurnId = turn?.turnId ?? input.turnId ?? null
     if (!turn || turn.settled) {
-      session.gateway.abortActiveRequests()
+      if (input.turnId) {
+        session.gateway.abortActiveRequests()
+      }
       return {
         nativeSessionId: session.nativeSessionId,
         stoppedTurnId: targetTurnId,
@@ -2059,30 +2704,37 @@ export function createClaudeNativeChatAdapter(
         })
       }
     }
+    for (const [questionId, pendingQ] of session.pendingQuestions.entries()) {
+      if (pendingQ.turnId === turn.turnId) {
+        pendingQ.cancelled = true
+        session.pendingQuestions.delete(questionId)
+        void session.client.sendControlResponseSuccess(questionId, {
+          behavior: 'deny',
+          message: 'Turn stopped by user',
+          toolUseID: pendingQ.toolUseId,
+        })
+      }
+    }
 
     if (session.permissionMismatchDetected || input.reason === 'permission-mode-mismatch') {
-      await session.client.forceKill().catch(() => undefined)
-      await session.settingsHandle.cleanup().catch(() => undefined)
-      settleTurnFailed(
-        session,
-        turn,
-        NATIVE_CHAT_CUSTOMER_MESSAGES.PERMISSION_MODE_UNSUPPORTED,
-        'PERMISSION_MODE_UNSUPPORTED',
-      )
+      const mismatchClose = await closeSessionRuntime(session, {
+        forced: true,
+        timeoutMs: input.timeoutMs,
+        reason: 'permission-mode-mismatch',
+      })
       return {
         nativeSessionId: session.nativeSessionId,
         stoppedTurnId: targetTurnId,
-        abortedUpstream: true,
-        stopped: true,
+        abortedUpstream: mismatchClose.closed,
+        stopped: mismatchClose.closed,
         forced: true,
-        timedOut: false,
+        timedOut: mismatchClose.timedOut,
+        ...(mismatchClose.customerMessage ? { customerMessage: mismatchClose.customerMessage } : {}),
       }
     }
 
     const timeoutMs = input.timeoutMs ?? stopGracefulTimeoutMs
     const waitBudgetMs = Math.max(20, Math.floor(timeoutMs * 0.4))
-    let forced = false
-    let timedOut = false
 
     try {
       await session.client.interrupt(Math.min(waitBudgetMs, turnControlTimeoutMs))
@@ -2107,16 +2759,20 @@ export function createClaudeNativeChatAdapter(
     }
 
     if (!turn.settled) {
-      timedOut = true
-      forced = true
-      await session.client.forceKill().catch(() => undefined)
-      await session.settingsHandle.cleanup().catch(() => undefined)
-      settleTurnFailed(
-        session,
-        turn,
-        NATIVE_CHAT_CUSTOMER_MESSAGES.PROVIDER_RESPONSE_FAILED,
-        'PROVIDER_RESPONSE_FAILED',
-      )
+      const timeoutClose = await closeSessionRuntime(session, {
+        forced: true,
+        timeoutMs,
+        reason: 'stop-timeout',
+      })
+      return {
+        nativeSessionId: session.nativeSessionId,
+        stoppedTurnId: targetTurnId,
+        abortedUpstream: timeoutClose.closed,
+        stopped: timeoutClose.closed,
+        forced: true,
+        timedOut: true,
+        ...(timeoutClose.customerMessage ? { customerMessage: timeoutClose.customerMessage } : {}),
+      }
     }
 
     return {
@@ -2124,8 +2780,8 @@ export function createClaudeNativeChatAdapter(
       stoppedTurnId: targetTurnId,
       abortedUpstream: true,
       stopped: true,
-      forced,
-      timedOut,
+      forced: false,
+      timedOut: false,
     }
   }
 
@@ -2156,10 +2812,7 @@ export function createClaudeNativeChatAdapter(
     session.pendingApprovals.delete(input.approvalId)
 
     if (input.decision === 'allow-once') {
-      const updatedInput =
-        pending.toolName === 'AskUserQuestion'
-          ? buildAskUserQuestionUpdatedInput(pending.input, input.reason)
-          : clonePlainObject(pending.input)
+      const updatedInput = clonePlainObject(pending.input)
       const sent = await session.client.sendControlResponseSuccess(pending.approvalId, {
         behavior: 'allow',
         updatedInput,
@@ -2171,13 +2824,19 @@ export function createClaudeNativeChatAdapter(
           NATIVE_CHAT_CUSTOMER_MESSAGES.INTERACTIVE_REQUEST_EXPIRED,
         )
       }
+      if (
+        pending.toolName === 'ExitPlanMode' &&
+        session.activeTurn &&
+        session.activeTurn.turnId === pending.turnId &&
+        !session.activeTurn.settled
+      ) {
+        session.activeTurn.planExitApproved = true
+      }
     } else {
       const denyMessage =
         typeof input.reason === 'string' && input.reason.trim()
           ? input.reason.trim()
-          : pending.toolName === 'AskUserQuestion'
-            ? 'User declined question'
-            : 'User denied tool execution'
+          : 'User denied tool execution'
       const sent = await session.client.sendControlResponseSuccess(pending.approvalId, {
         behavior: 'deny',
         message: denyMessage,
@@ -2198,6 +2857,83 @@ export function createClaudeNativeChatAdapter(
     }
   }
 
+  const respondQuestion = async (
+    input: NativeChatRespondQuestionInput,
+  ): Promise<NativeChatRespondQuestionResult> => {
+    const session = sessions.get(input.nativeSessionId)
+    if (!session || session.closed) {
+      throw new NativeChatAdapterError(
+        'INTERACTIVE_REQUEST_EXPIRED',
+        NATIVE_CHAT_CUSTOMER_MESSAGES.INTERACTIVE_REQUEST_EXPIRED,
+      )
+    }
+    const pending = session.pendingQuestions.get(input.questionId)
+    if (!pending || pending.cancelled) {
+      throw new NativeChatAdapterError(
+        'INTERACTIVE_REQUEST_EXPIRED',
+        NATIVE_CHAT_CUSTOMER_MESSAGES.INTERACTIVE_REQUEST_EXPIRED,
+      )
+    }
+    session.pendingQuestions.delete(input.questionId)
+
+    const wireAnswers: Record<string, string> = {}
+    if (input.unanswered !== true) {
+      for (const entry of pending.entries) {
+        const qId = entry.item.id
+        const selectedRaw =
+          input.answers && Object.hasOwn(input.answers, qId) ? input.answers[qId] : undefined
+        const selected = Array.isArray(selectedRaw)
+          ? selectedRaw.filter((val): val is string => typeof val === 'string' && val.trim().length > 0).map((val) => val.trim())
+          : []
+        const freeTextRaw =
+          input.freeTextAnswers && Object.hasOwn(input.freeTextAnswers, qId)
+            ? input.freeTextAnswers[qId]
+            : undefined
+        const freeText = typeof freeTextRaw === 'string' && freeTextRaw.trim().length > 0
+          ? freeTextRaw.trim()
+          : ''
+        const combined = [...selected, ...(freeText ? [freeText] : [])]
+        if (combined.length > 0) {
+          Object.defineProperty(wireAnswers, entry.wireKey, {
+            value: combined.join(', '),
+            enumerable: true,
+            writable: true,
+            configurable: true,
+          })
+        }
+      }
+    }
+
+    const unanswered = input.unanswered === true || Object.keys(wireAnswers).length === 0
+    const sent = unanswered
+      ? await session.client.sendControlResponseSuccess(pending.questionId, {
+          behavior: 'deny',
+          message: 'User skipped interactive question without answering. Ask in chat directly if needed.',
+          toolUseID: pending.toolUseId,
+        })
+      : await session.client.sendControlResponseSuccess(pending.questionId, {
+          behavior: 'allow',
+          updatedInput: {
+            ...clonePlainObject(pending.input),
+            answers: wireAnswers,
+          },
+          toolUseID: pending.toolUseId,
+        })
+
+    if (!sent) {
+      throw new NativeChatAdapterError(
+        'INTERACTIVE_REQUEST_EXPIRED',
+        NATIVE_CHAT_CUSTOMER_MESSAGES.INTERACTIVE_REQUEST_EXPIRED,
+      )
+    }
+
+    return {
+      questionId: input.questionId,
+      accepted: true,
+      unanswered,
+    }
+  }
+
   const close = async (options?: NativeChatCloseOptions): Promise<NativeChatCloseResult> => {
     const isAccountSwitch = options?.reason === 'account-switched'
     if (isAccountSwitch) {
@@ -2206,11 +2942,12 @@ export function createClaudeNativeChatAdapter(
     }
 
     if (options?.nativeSessionId) {
-      const target = sessions.get(options.nativeSessionId)
+      const target =
+        sessions.get(options.nativeSessionId) ?? lingeringSessions.get(options.nativeSessionId)
       if (target) {
         return closeSessionRuntime(target, {
           timeoutMs: options.timeoutMs,
-          forced: isAccountSwitch || options.reason === 'stop-timeout',
+          forced: isAccountSwitch || options.reason === 'stop-timeout' || lingeringSessions.has(options.nativeSessionId),
           reason: options.reason,
         })
       }
@@ -2221,16 +2958,26 @@ export function createClaudeNativeChatAdapter(
       return { closed: true, forced: false, timedOut: false }
     }
 
-    const targets = [...sessions.values()]
-    const activePromises = targets.map((target) =>
+    const activeTargets = [...sessions.values()]
+    const lingeringTargets = [...lingeringSessions.values()].filter(
+      (s) => !sessions.has(s.nativeSessionId),
+    )
+    const activePromises = activeTargets.map((target) =>
       closeSessionRuntime(target, {
         timeoutMs: options?.timeoutMs,
         forced: isAccountSwitch || options?.reason === 'stop-timeout',
         reason: options?.reason,
       }),
     )
+    const lingeringPromises = lingeringTargets.map((target) =>
+      closeSessionRuntime(target, {
+        timeoutMs: options?.timeoutMs,
+        forced: true,
+        reason: options?.reason ?? 'shutdown',
+      }),
+    )
     const pendingInFlight = [...inFlightClosings.values()]
-    const allPromises = [...activePromises, ...pendingInFlight]
+    const allPromises = [...activePromises, ...lingeringPromises, ...pendingInFlight]
     if (allPromises.length === 0) {
       return { closed: true, forced: false, timedOut: false }
     }
@@ -2239,6 +2986,9 @@ export function createClaudeNativeChatAdapter(
       closed: results.every((r) => r.closed),
       forced: results.some((r) => r.forced),
       timedOut: results.some((r) => r.timedOut),
+      ...(results.some((r) => !r.closed)
+        ? { customerMessage: NATIVE_CHAT_GUARD_MESSAGES.forceTerminateFailed }
+        : {}),
     }
   }
 
@@ -2248,24 +2998,49 @@ export function createClaudeNativeChatAdapter(
       cachedCapabilities = null
     }
     if (options?.nativeSessionId) {
-      const target = sessions.get(options.nativeSessionId)
+      const target =
+        sessions.get(options.nativeSessionId) ?? lingeringSessions.get(options.nativeSessionId)
       if (target) {
-        await closeSessionRuntime(target, {
+        const res = await closeSessionRuntime(target, {
           forced: true,
           timeoutMs: options.timeoutMs,
           reason: options.reason ?? 'shutdown',
         })
+        if (!res.closed || !target.client.hasExited()) {
+          throw new NativeChatAdapterError(
+            'PROVIDER_RESPONSE_FAILED',
+            NATIVE_CHAT_GUARD_MESSAGES.forceTerminateFailed,
+            { retryable: false },
+          )
+        }
         return
       }
       const inFlight = inFlightClosings.get(options.nativeSessionId)
       if (inFlight) {
-        await inFlight
+        const res = await inFlight
+        if (!res.closed) {
+          throw new NativeChatAdapterError(
+            'PROVIDER_RESPONSE_FAILED',
+            NATIVE_CHAT_GUARD_MESSAGES.forceTerminateFailed,
+            { retryable: false },
+          )
+        }
       }
       return
     }
-    const targets = [...sessions.values()]
-    await Promise.all([
-      ...targets.map((target) =>
+    const activeTargets = [...sessions.values()]
+    const lingeringTargets = [...lingeringSessions.values()].filter(
+      (s) => !sessions.has(s.nativeSessionId),
+    )
+    const results = await Promise.all([
+      ...activeTargets.map((target) =>
+        closeSessionRuntime(target, {
+          forced: true,
+          timeoutMs: options?.timeoutMs,
+          reason: options?.reason ?? 'shutdown',
+        }),
+      ),
+      ...lingeringTargets.map((target) =>
         closeSessionRuntime(target, {
           forced: true,
           timeoutMs: options?.timeoutMs,
@@ -2274,6 +3049,13 @@ export function createClaudeNativeChatAdapter(
       ),
       ...inFlightClosings.values(),
     ])
+    if (results.some((r) => !r.closed) || lingeringSessions.size > 0) {
+      throw new NativeChatAdapterError(
+        'PROVIDER_RESPONSE_FAILED',
+        NATIVE_CHAT_GUARD_MESSAGES.forceTerminateFailed,
+        { retryable: false },
+      )
+    }
   }
 
   return {
@@ -2286,6 +3068,7 @@ export function createClaudeNativeChatAdapter(
     sendMessage,
     stopTurn,
     respondApproval,
+    respondQuestion,
     close,
     forceTerminate,
     accountSwitched(options?: NativeChatCloseOptions) {

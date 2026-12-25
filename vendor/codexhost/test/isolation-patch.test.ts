@@ -384,3 +384,19 @@ test("M1-22 Step 2: session-query-sqlite memory/openAt=never, shared sessionsDir
     Object.defineProperty(process, "versions", { value: originalVersions, configurable: true });
   }
 });
+
+test("PR #2684: vendor/codexhost disables Claude Code implicit retries across transport, inspector, and worker", () => {
+  const sdkTransport = readFileSync(
+    join(VENDOR_ROOT, "packages", "adapters", "claude-code", "src", "sdk-transport.ts"),
+    "utf8",
+  );
+  const workerSrc = readFileSync(join(VENDOR_ROOT, "runtime", "worker.ts"), "utf8");
+  const sdkMatches = sdkTransport.match(/CLAUDE_CODE_MAX_RETRIES:\s*"0"/gu) ?? [];
+  const workerMatches = workerSrc.match(/CLAUDE_CODE_MAX_RETRIES:\s*"0"/gu) ?? [];
+  const sdkFallbackMatches = sdkTransport.match(/CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK:\s*"1"/gu) ?? [];
+  const workerFallbackMatches = workerSrc.match(/CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK:\s*"1"/gu) ?? [];
+  assert.equal(sdkMatches.length, 2, "Expected start() and inspector #createQuery() to set CLAUDE_CODE_MAX_RETRIES=\"0\"");
+  assert.equal(workerMatches.length, 2, "Expected #handleCheck() and #createClaudeAdapter() to set CLAUDE_CODE_MAX_RETRIES=\"0\"");
+  assert.equal(sdkFallbackMatches.length, 2, "Expected start() and inspector #createQuery() to disable nonstreaming fallback");
+  assert.equal(workerFallbackMatches.length, 2, "Expected #handleCheck() and #createClaudeAdapter() to disable nonstreaming fallback");
+});

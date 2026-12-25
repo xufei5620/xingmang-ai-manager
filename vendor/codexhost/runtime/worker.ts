@@ -581,6 +581,8 @@ export class CodexHostWorker {
               DISABLE_ERROR_REPORTING: "1",
               DISABLE_AUTOUPDATER: "1",
               CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+              CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK: "1",
+              CLAUDE_CODE_MAX_RETRIES: "0",
             }),
           })
         : new DeepSeekHarnessAdapter({
@@ -980,6 +982,8 @@ export class CodexHostWorker {
       DISABLE_ERROR_REPORTING: "1",
       DISABLE_AUTOUPDATER: "1",
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+      CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK: "1",
+      CLAUDE_CODE_MAX_RETRIES: "0",
     });
 
     const isolation: ClaudeIsolationOptions = {

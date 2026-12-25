@@ -20,6 +20,7 @@ import {
   type ResolvedCliCommand,
 } from '../../tool-installation'
 import type { WindowsCliExecutionMode } from '../../windows-elevation'
+import type { WindowsMachinePaths } from '../../windows-machine-paths'
 import {
   NATIVE_CHAT_CUSTOMER_MESSAGES,
   NativeChatAdapterError,
@@ -83,6 +84,8 @@ const BLOCKED_ENV_EXACT_UPPER = new Set([
 
 const TELEMETRY_DISABLE_ENV = {
   CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+  CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK: '1',
+  CLAUDE_CODE_MAX_RETRIES: '0',
   DISABLE_TELEMETRY: '1',
   DISABLE_ERROR_REPORTING: '1',
   CLAUDE_CODE_ENABLE_TELEMETRY: '0',
@@ -110,6 +113,7 @@ export interface BuildClaudeChildEnvironmentOptions {
   baseEnv?: NodeJS.ProcessEnv
   windowsExecutionMode?: WindowsCliExecutionMode
   platform?: NodeJS.Platform
+  machinePaths?: WindowsMachinePaths
   extraEnv?: Record<string, string | undefined>
 }
 
@@ -133,6 +137,8 @@ export interface ClaudeTempSettingsPayload {
     ANTHROPIC_BASE_URL: string
     ANTHROPIC_AUTH_TOKEN: string
     ANTHROPIC_API_KEY: ''
+    CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK: '1'
+    CLAUDE_CODE_MAX_RETRIES: '0'
   }
   permissions: {
     defaultMode: ClaudeWirePermissionMode
@@ -386,7 +392,7 @@ export function buildClaudeChildEnvironment(
   const base =
     executionMode === 'same-user'
       ? commandEnvironment(sourceEnv)
-      : trustedCommandEnvironment(sourceEnv, undefined, platform)
+      : trustedCommandEnvironment(sourceEnv, options.machinePaths, platform)
 
   const sanitized: NodeJS.ProcessEnv = {}
   for (const [key, value] of Object.entries(base)) {
@@ -694,6 +700,8 @@ export async function writeClaudeSettingsFile(
       ANTHROPIC_BASE_URL: normalizeLoopbackOriginUrl(options.loopbackBaseUrl),
       ANTHROPIC_AUTH_TOKEN: options.loopbackToken,
       ANTHROPIC_API_KEY: '',
+      CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK: '1',
+      CLAUDE_CODE_MAX_RETRIES: '0',
     },
     permissions: {
       defaultMode: options.defaultMode,

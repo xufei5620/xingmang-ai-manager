@@ -1,6 +1,8 @@
+import { EventEmitter } from 'node:events'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { PassThrough } from 'node:stream'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { resolveClaudeVersionCapabilities, parseClaudeVersionOutput } from './settings-config'
 import {
@@ -43,6 +45,7 @@ describe('claude stream-client', () => {
     expect(probeArgsOld).toContain('--permission-prompt-tool')
     expect(probeArgsOld).toContain('stdio')
     expect(probeArgsOld).toContain('--strict-mcp-config')
+    expect(probeArgsOld).toContain('--setting-sources=')
     expect(probeArgsOld).not.toContain('--no-session-persistence')
 
     const probeArgsNew = buildClaudeStreamArgs({
@@ -53,6 +56,7 @@ describe('claude stream-client', () => {
     })
     expect(probeArgsNew).toContain('--no-session-persistence')
     expect(probeArgsNew).toContain('--strict-mcp-config')
+    expect(probeArgsNew).toContain('--setting-sources=')
 
     const sessionArgs = buildClaudeStreamArgs({
       settingsPath: '/tmp/session-settings.json',
@@ -76,6 +80,8 @@ describe('claude stream-client', () => {
       '--replay-user-messages',
       '--settings',
       '/tmp/session-settings.json',
+      '--setting-sources=',
+      '--strict-mcp-config',
       '--session-id',
       'sess-123',
       '--model',
@@ -265,5 +271,50 @@ process.stdin.resume();
     await Promise.all([client.forceKill(), client.forceKill()])
     expect(taskkillCalls).toHaveLength(1)
     expect(client.isRunning()).toBe(false)
+    expect(client.hasExited()).toBe(true)
+  })
+
+  it('rejects forceKill and close when child process stays alive after kill timeout, and clears cached promise for retry', async () => {
+    const fakeChild = new EventEmitter() as EventEmitter & {
+      pid: number
+      stdin: PassThrough
+      stdout: PassThrough
+      stderr: PassThrough
+      kill: () => boolean
+    }
+    fakeChild.pid = 424242
+    fakeChild.stdin = new PassThrough()
+    fakeChild.stdout = new PassThrough()
+    fakeChild.stderr = new PassThrough()
+    fakeChild.kill = () => false
+
+    let taskkillAttempt = 0
+    const client = await spawnClaudeStreamClient({
+      resolvedCommand: { executable: process.execPath, baseArgv: ['unused.cjs'] },
+      args: ['--dummy'],
+      env: {},
+      platform: 'win32',
+      gracefulExitTimeoutMs: 30,
+      forceKillTimeoutMs: 50,
+      spawnProcess: () => fakeChild as unknown as import('node:child_process').ChildProcess,
+      execTaskkill: async () => {
+        taskkillAttempt += 1
+        if (taskkillAttempt >= 3) {
+          queueMicrotask(() => fakeChild.emit('close', 0, null))
+        }
+      },
+    })
+
+    await expect(client.forceKill()).rejects.toThrow(/did not exit/i)
+    expect(client.hasExited()).toBe(false)
+    expect(taskkillAttempt).toBe(1)
+
+    await expect(client.close(20)).rejects.toThrow(/did not exit/i)
+    expect(client.hasExited()).toBe(false)
+    expect(taskkillAttempt).toBe(2)
+
+    await expect(client.forceKill()).resolves.toBeUndefined()
+    expect(client.hasExited()).toBe(true)
+    expect(taskkillAttempt).toBe(3)
   })
 })

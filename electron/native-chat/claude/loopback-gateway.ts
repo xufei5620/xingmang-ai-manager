@@ -13,10 +13,16 @@ import {
   classifySub2apiBillingFailure,
   extractRelayErrorDetail,
 } from '../../relay-quota-failure'
+import {
+  DEFAULT_LOOPBACK_CONNECT_TIMEOUT_MS,
+  DEFAULT_LOOPBACK_IDLE_TIMEOUT_MS,
+  createLoopbackRequestTimeout,
+} from '../loopback-timeout'
 import { normalizeNativeChatTokenUsage } from '../options'
 import type { NativeChatErrorCode, NativeChatTokenUsage } from '../types'
 
-export const CLAUDE_LOOPBACK_DEFAULT_TIMEOUT_MS = 120_000
+export const CLAUDE_LOOPBACK_DEFAULT_CONNECT_TIMEOUT_MS = DEFAULT_LOOPBACK_CONNECT_TIMEOUT_MS
+export const CLAUDE_LOOPBACK_DEFAULT_IDLE_TIMEOUT_MS = DEFAULT_LOOPBACK_IDLE_TIMEOUT_MS
 export const CLAUDE_LOOPBACK_MAX_REQUEST_BODY_BYTES = 16 * 1024 * 1024
 export const CLAUDE_LOOPBACK_MAX_RESPONSE_BODY_BYTES = 16 * 1024 * 1024
 export const CLAUDE_LOOPBACK_MAX_ERROR_BODY_BYTES = 64 * 1024
@@ -40,7 +46,8 @@ export interface ClaudeLoopbackGatewayOptions {
   resolveCredentials: () => Promise<ClaudeUpstreamCredentials | null> | ClaudeUpstreamCredentials | null
   probeMode?: boolean
   allowLoopbackUpstream?: boolean
-  requestTimeoutMs?: number
+  connectTimeoutMs?: number
+  idleTimeoutMs?: number
   maxRequestBodyBytes?: number
   maxResponseBodyBytes?: number
   maxErrorBodyBytes?: number
@@ -709,7 +716,8 @@ export async function startClaudeLoopbackGateway(
   const token = randomBytes(32).toString('base64url')
   const probeMode = Boolean(options.probeMode)
   const allowLoopbackUpstream = Boolean(options.allowLoopbackUpstream)
-  const requestTimeoutMs = options.requestTimeoutMs ?? CLAUDE_LOOPBACK_DEFAULT_TIMEOUT_MS
+  const connectTimeoutMs = options.connectTimeoutMs ?? DEFAULT_LOOPBACK_CONNECT_TIMEOUT_MS
+  const idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_LOOPBACK_IDLE_TIMEOUT_MS
   const maxRequestBodyBytes = options.maxRequestBodyBytes ?? CLAUDE_LOOPBACK_MAX_REQUEST_BODY_BYTES
   const maxResponseBodyBytes = options.maxResponseBodyBytes ?? CLAUDE_LOOPBACK_MAX_RESPONSE_BODY_BYTES
   const maxErrorBodyBytes = options.maxErrorBodyBytes ?? CLAUDE_LOOPBACK_MAX_ERROR_BODY_BYTES
@@ -783,18 +791,18 @@ export async function startClaudeLoopbackGateway(
       }
     }
 
-    const controller = new AbortController()
-    activeControllers.set(reqSeq, controller)
+    const parentController = new AbortController()
+    activeControllers.set(reqSeq, parentController)
 
-    let timedOut = false
-    const timeoutHandle = setTimeout(() => {
-      timedOut = true
-      controller.abort(new Error('UPSTREAM_REQUEST_TIMEOUT'))
-    }, requestTimeoutMs)
+    const timeout = createLoopbackRequestTimeout({
+      connectTimeoutMs,
+      idleTimeoutMs,
+      parentSignal: parentController.signal,
+    })
 
     const onClientClose = () => {
       if (!res.writableEnded) {
-        controller.abort(new Error('DOWNSTREAM_CLIENT_CLOSED'))
+        parentController.abort(new Error('DOWNSTREAM_CLIENT_CLOSED'))
       }
     }
     res.on('close', onClientClose)
@@ -804,10 +812,10 @@ export async function startClaudeLoopbackGateway(
       try {
         resolvedCredentials = await raceWithAbort(
           Promise.resolve().then(() => options.resolveCredentials()),
-          controller.signal,
+          timeout.signal,
         )
       } catch (credErr) {
-        if (timedOut) {
+        if (timeout.isTimedOut()) {
           const failure: ClaudeObservedFailure = {
             code: 'NETWORK_ERROR',
             statusCode: 408,
@@ -820,7 +828,7 @@ export async function startClaudeLoopbackGateway(
           sendJsonError(res, 408, 'timeout_error', failure.message, 'NETWORK_ERROR')
           return
         }
-        if (controller.signal.aborted || closed) {
+        if (timeout.signal.aborted || closed) {
           return
         }
         const safeMsg = redactClaudeDiagnosticString(
@@ -880,9 +888,9 @@ export async function startClaudeLoopbackGateway(
       let inboundBody: Buffer | undefined
       if (method === 'POST') {
         try {
-          inboundBody = await readBoundedInboundBody(req, maxRequestBodyBytes, controller.signal)
+          inboundBody = await readBoundedInboundBody(req, maxRequestBodyBytes, timeout.signal)
         } catch (err) {
-          if (timedOut) {
+          if (timeout.isTimedOut()) {
             const failure: ClaudeObservedFailure = {
               code: 'NETWORK_ERROR',
               statusCode: 408,
@@ -895,7 +903,7 @@ export async function startClaudeLoopbackGateway(
             sendJsonError(res, 408, 'timeout_error', failure.message, 'NETWORK_ERROR')
             return
           }
-          if (controller.signal.aborted || closed) {
+          if (timeout.signal.aborted || closed) {
             return
           }
           const status =
@@ -917,8 +925,8 @@ export async function startClaudeLoopbackGateway(
         }
       }
 
-      if (controller.signal.aborted || closed) {
-        if (timedOut) {
+      if (timeout.signal.aborted || closed) {
+        if (timeout.isTimedOut()) {
           const failure: ClaudeObservedFailure = {
             code: 'NETWORK_ERROR',
             statusCode: 408,
@@ -945,10 +953,11 @@ export async function startClaudeLoopbackGateway(
           headers: upstreamHeaders,
           ...(inboundBody !== undefined ? { body: new Uint8Array(inboundBody) } : {}),
           redirect: 'error',
-          signal: controller.signal,
+          signal: timeout.signal,
         })
+        timeout.onHeadersReceived()
       } catch (err) {
-        if (timedOut) {
+        if (timeout.isTimedOut()) {
           const failure: ClaudeObservedFailure = {
             code: 'NETWORK_ERROR',
             statusCode: 408,
@@ -961,7 +970,7 @@ export async function startClaudeLoopbackGateway(
           sendJsonError(res, 408, 'timeout_error', failure.message, 'NETWORK_ERROR')
           return
         }
-        if (controller.signal.aborted || closed) {
+        if (timeout.signal.aborted || closed) {
           return
         }
         const rawMessage = err instanceof Error ? err.message : String(err)
@@ -1004,10 +1013,10 @@ export async function startClaudeLoopbackGateway(
             upstreamResponse,
             maxErrorBodyBytes,
             'claude-loopback-upstream-error',
-            { guard: { signal: controller.signal } },
+            { guard: { signal: timeout.signal, onChunk: () => timeout.onChunk() } },
           )
         } catch (readErr) {
-          if (timedOut) {
+          if (timeout.isTimedOut()) {
             const failure: ClaudeObservedFailure = {
               code: 'NETWORK_ERROR',
               statusCode: 408,
@@ -1166,7 +1175,7 @@ export async function startClaudeLoopbackGateway(
               res.write(chunk)
               consumeSseChunk(decoder.write(chunk))
             },
-            { guard: { signal: controller.signal } },
+            { guard: { signal: timeout.signal, onChunk: () => timeout.onChunk() } },
           )
           const trailing = decoder.end()
           if (trailing) {
@@ -1176,7 +1185,7 @@ export async function startClaudeLoopbackGateway(
             processSseLine(sseBuffer)
           }
         } catch (streamErr) {
-          if (timedOut) {
+          if (timeout.isTimedOut()) {
             recordFailureOnce({
               code: 'NETWORK_ERROR',
               statusCode: 408,
@@ -1185,7 +1194,7 @@ export async function startClaudeLoopbackGateway(
               retryable: true,
               timedOut: true,
             })
-          } else if (!controller.signal.aborted && !closed) {
+          } else if (!timeout.signal.aborted && !closed) {
             const detail = redactClaudeDiagnosticString(
               streamErr instanceof Error ? streamErr.message : String(streamErr),
               secrets,
@@ -1212,10 +1221,10 @@ export async function startClaudeLoopbackGateway(
           upstreamResponse,
           maxResponseBodyBytes,
           'claude-loopback-json-response',
-          { guard: { signal: controller.signal } },
+          { guard: { signal: timeout.signal, onChunk: () => timeout.onChunk() } },
         )
       } catch (readErr) {
-        if (timedOut) {
+        if (timeout.isTimedOut()) {
           const failure: ClaudeObservedFailure = {
             code: 'NETWORK_ERROR',
             statusCode: 408,
@@ -1228,7 +1237,7 @@ export async function startClaudeLoopbackGateway(
           sendJsonError(res, 408, 'timeout_error', failure.message, 'NETWORK_ERROR')
           return
         }
-        if (controller.signal.aborted || closed) {
+        if (timeout.signal.aborted || closed) {
           return
         }
         const detail = redactClaudeDiagnosticString(
@@ -1283,7 +1292,7 @@ export async function startClaudeLoopbackGateway(
         res.end(responseText)
       }
     } finally {
-      clearTimeout(timeoutHandle)
+      timeout.dispose()
       res.removeListener('close', onClientClose)
       activeControllers.delete(reqSeq)
     }

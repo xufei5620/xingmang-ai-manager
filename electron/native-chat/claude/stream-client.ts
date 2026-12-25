@@ -95,6 +95,7 @@ export interface ClaudeStreamClient {
   readonly pid: number | undefined
   isRunning(): boolean
   isClosed(): boolean
+  hasExited(): boolean
   getStderrTail(): string
   sendUserMessage(frame: Record<string, unknown>): Promise<void>
   sendControlRequest<T = Record<string, unknown>>(
@@ -137,17 +138,16 @@ export function buildClaudeStreamArgs(options: BuildClaudeStreamArgsOptions): st
     '--replay-user-messages',
     '--settings',
     options.settingsPath,
+    `--setting-sources=${options.settingSources ?? ''}`,
   ]
+
+  if (options.strictMcpConfig !== false) {
+    args.push('--strict-mcp-config')
+  }
 
   if (options.probeMode) {
     if (options.capabilities.supportsNoSessionPersistence) {
       args.push('--no-session-persistence')
-    }
-    if (options.strictMcpConfig !== false) {
-      args.push('--strict-mcp-config')
-    }
-    if (options.settingSources) {
-      args.push('--setting-sources', options.settingSources)
     }
     return args
   }
@@ -698,7 +698,7 @@ export async function spawnClaudeStreamClient(
     }
     forceKilled = true
     closedRequested = true
-    forceKillPromise = (async () => {
+    const run = (async () => {
       rejectAllPending('Claude process force killed')
       if (exited) {
         return
@@ -751,8 +751,16 @@ export async function spawnClaudeStreamClient(
         }
       }
       await waitForProcessExit(forceKillTimeoutMs)
-    })()
-    return forceKillPromise
+      if (!exited) {
+        throw new Error('Claude process did not exit after forceKill')
+      }
+    })().finally(() => {
+      if (!exited) {
+        forceKillPromise = null
+      }
+    })
+    forceKillPromise = run
+    return run
   }
 
   const close = async (customTimeoutMs?: number): Promise<void> => {
@@ -760,7 +768,7 @@ export async function spawnClaudeStreamClient(
       return closePromise
     }
     closedRequested = true
-    closePromise = (async () => {
+    const run = (async () => {
       rejectAllPending('Claude client closing')
       if (exited) {
         return
@@ -776,8 +784,13 @@ export async function spawnClaudeStreamClient(
       if (!exited) {
         await forceKill()
       }
-    })()
-    return closePromise
+    })().finally(() => {
+      if (!exited) {
+        closePromise = null
+      }
+    })
+    closePromise = run
+    return run
   }
 
   return {
@@ -787,6 +800,9 @@ export async function spawnClaudeStreamClient(
     },
     isClosed() {
       return closedRequested || exited
+    },
+    hasExited() {
+      return exited
     },
     getStderrTail() {
       return stderrTail

@@ -145,6 +145,8 @@ if (traceFile) {
           ANTHROPIC_BASE_URL: process.env.ANTHROPIC_BASE_URL,
           CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR,
           CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: process.env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC,
+          CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK: process.env.CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK,
+          CLAUDE_CODE_MAX_RETRIES: process.env.CLAUDE_CODE_MAX_RETRIES,
           DISABLE_TELEMETRY: process.env.DISABLE_TELEMETRY,
           DISABLE_ERROR_REPORTING: process.env.DISABLE_ERROR_REPORTING,
           CLAUDE_CODE_ENABLE_TELEMETRY: process.env.CLAUDE_CODE_ENABLE_TELEMETRY,
@@ -267,6 +269,52 @@ rl.on('line', async (line) => {
 
     if (subtype === 'list_models') {
       const supportsAuto = process.env.FAKE_CLAUDE_SUPPORTS_AUTO === '1';
+      if (process.env.FAKE_CLAUDE_ALIAS_MODELS === '1') {
+        sendFrame({
+          type: 'control_response',
+          response: {
+            subtype: 'success',
+            request_id: reqId,
+            response: {
+              supported_models: [
+                {
+                  value: 'default',
+                  resolvedModel: 'claude-opus-5-6',
+                  displayName: 'Default (recommended)',
+                  supportsEffort: true,
+                  supportedEffortLevels: ['low', 'medium', 'high', 'xhigh', 'max'],
+                  supportsAutoMode: supportsAuto,
+                },
+                {
+                  value: 'opus',
+                  resolvedModel: 'claude-opus-5-6',
+                  displayName: 'Opus',
+                  supportsEffort: true,
+                  supportedEffortLevels: ['low', 'medium', 'high', 'xhigh', 'max'],
+                  supportsAutoMode: supportsAuto,
+                },
+                {
+                  value: 'fable',
+                  resolvedModel: 'claude-fable-5-2',
+                  displayName: 'Fable',
+                  supportsEffort: true,
+                  supportedEffortLevels: ['low', 'medium', 'high', 'xhigh', 'max'],
+                  supportsAutoMode: supportsAuto,
+                },
+                {
+                  value: 'sonnet',
+                  resolvedModel: 'claude-sonnet-5-6',
+                  displayName: 'Sonnet',
+                  supportsEffort: true,
+                  supportedEffortLevels: ['low', 'medium', 'high', 'xhigh', 'max'],
+                  supportsAutoMode: supportsAuto,
+                },
+              ],
+            },
+          },
+        });
+        return;
+      }
       sendFrame({
         type: 'control_response',
         response: {
@@ -285,7 +333,7 @@ rl.on('line', async (line) => {
                 value: 'claude-opus-4-6',
                 displayName: 'Claude Opus 4.6',
                 supportsEffort: true,
-                supportedEffortLevels: ['medium', 'high', 'max'],
+                supportedEffortLevels: ['medium', 'high', 'xhigh', 'max'],
                 supportsAutoMode: supportsAuto,
               },
             ],
@@ -408,7 +456,11 @@ rl.on('line', async (line) => {
         ? 'bypassPermissions'
         : scenario === 'turn-dont-ask'
           ? 'dontAsk'
-          : activePermissionMode;
+          : scenario === 'turn-null-permission'
+            ? null
+            : scenario === 'turn-plan-silent-default'
+              ? 'default'
+              : activePermissionMode;
 
     sendFrame({
       type: 'system',
@@ -418,7 +470,57 @@ rl.on('line', async (line) => {
       permissionMode: reportedPerm,
     });
 
-    if (scenario === 'turn-mismatch-bypass' || scenario === 'turn-dont-ask') {
+    if (scenario === 'turn-mismatch-bypass' || scenario === 'turn-dont-ask' || scenario === 'turn-null-permission' || scenario === 'turn-plan-silent-default') {
+      return;
+    }
+
+    if (scenario === 'echo-content-blocks') {
+      const blocks = Array.isArray(frame.message && frame.message.content) ? frame.message.content : [];
+      const summary = blocks.map((b) => b.type + ':' + (b.source ? b.source.media_type : b.text)).join('|');
+      sendFrame({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        result: summary,
+        session_id: sessionId,
+      });
+      return;
+    }
+
+    if (scenario === 'plan-exit-and-reenter') {
+      if (text.includes('exit-plan')) {
+        const epResp = await requestHostControl({
+          subtype: 'can_use_tool',
+          tool_name: 'ExitPlanMode',
+          tool_use_id: 'tool_exit_approved_1',
+          input: { plan: 'Approved plan' },
+        });
+        if (epResp.response && epResp.response.behavior === 'allow') {
+          activePermissionMode = 'default';
+          sendFrame({
+            type: 'system',
+            subtype: 'status',
+            status: null,
+            permissionMode: 'default',
+            session_id: sessionId,
+          });
+        }
+        sendFrame({
+          type: 'result',
+          subtype: 'success',
+          is_error: false,
+          result: 'exited:' + activePermissionMode,
+          session_id: sessionId,
+        });
+        return;
+      }
+      sendFrame({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        result: 'turn-mode:' + activePermissionMode,
+        session_id: sessionId,
+      });
       return;
     }
 

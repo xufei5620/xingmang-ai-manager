@@ -409,11 +409,11 @@ describe('claude loopback-gateway', () => {
     expect(await credThrowRes.text()).not.toContain(realKey)
     expect(credErrGw.getLastObservedFailure()?.code).toBe('TOOL_NOT_CONFIGURED')
 
-    // 2. resolveCredentials() hangs past requestTimeoutMs -> records 408 / timedOut / NETWORK_ERROR
+    // 2. resolveCredentials() hangs past connectTimeoutMs -> records 408 / timedOut / NETWORK_ERROR
     const credTimeoutGw = await startClaudeLoopbackGateway({
       resolveCredentials: () => new Promise(() => undefined),
       allowLoopbackUpstream: true,
-      requestTimeoutMs: 80,
+      connectTimeoutMs: 80,
     })
     cleanups.push(() => credTimeoutGw.close())
     const credTimeoutRes = await fetch(`${credTimeoutGw.baseUrl}/v1/messages`, {
@@ -431,7 +431,8 @@ describe('claude loopback-gateway', () => {
     const gateway = await startClaudeLoopbackGateway({
       resolveCredentials: () => ({ baseUrl: relay.baseUrl, apiKey: realKey }),
       allowLoopbackUpstream: true,
-      requestTimeoutMs: 120,
+      connectTimeoutMs: 120,
+      idleTimeoutMs: 120,
       maxRequestBodyBytes: 512,
     })
     cleanups.push(() => gateway.close())
@@ -480,7 +481,8 @@ describe('claude loopback-gateway', () => {
     const gatewayRace = await startClaudeLoopbackGateway({
       resolveCredentials: () => ({ baseUrl: relay.baseUrl, apiKey: realKey }),
       allowLoopbackUpstream: true,
-      requestTimeoutMs: 5_000,
+      connectTimeoutMs: 5_000,
+      idleTimeoutMs: 5_000,
     })
     cleanups.push(() => gatewayRace.close())
 
@@ -534,5 +536,107 @@ describe('claude loopback-gateway', () => {
       outputTokens: 20,
       totalTokens: 30,
     })
+  })
+
+  it('keeps long active SSE streams alive past connectTimeoutMs/idleTimeoutMs without total duration cap, aborts silent mid-stream stalls, and makes zero retries on 500/403', async () => {
+    const relay = await startFakeAnthropicRelay()
+    cleanups.push(() => relay.close())
+
+    let streamHits = 0
+    relay.setHandler((_req, res) => {
+      streamHits += 1
+      res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' })
+      const chunks = [
+        'event: message_start\ndata: {"type":"message_start","message":{"id":"m_long","usage":{"input_tokens":5}}}\n\n',
+        'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"A"}}\n\n',
+        'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"B"}}\n\n',
+        'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"C"}}\n\n',
+        'event: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":3}}\n\n',
+      ]
+      let idx = 0
+      const timer = setInterval(() => {
+        if (idx >= chunks.length) {
+          clearInterval(timer)
+          res.end()
+          return
+        }
+        res.write(chunks[idx]!)
+        idx += 1
+      }, 45)
+    })
+
+    const longGw = await startClaudeLoopbackGateway({
+      resolveCredentials: () => ({ baseUrl: relay.baseUrl, apiKey: 'sk-ant-long-stream-key' }),
+      allowLoopbackUpstream: true,
+      connectTimeoutMs: 70,
+      idleTimeoutMs: 110,
+    })
+    cleanups.push(() => longGw.close())
+
+    // 5 chunks * 45ms = ~225ms total (> 3x connectTimeoutMs & > 2x idleTimeoutMs), each chunk < 110ms
+    const longRes = await fetch(`${longGw.baseUrl}/v1/messages`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${longGw.token}`, 'content-type': 'application/json' },
+      body: '{}',
+    })
+    expect(longRes.status).toBe(200)
+    const longBody = await longRes.text()
+    expect(longBody).toContain('"text":"A"')
+    expect(longBody).toContain('"text":"C"')
+    expect(streamHits).toBe(1)
+    expect(longGw.getLastObservedFailure()).toBeUndefined()
+    expect(longGw.getLastObservedUsage()).toMatchObject({ inputTokens: 5, outputTokens: 3, totalTokens: 8 })
+
+    // Mid-stream stall > idleTimeoutMs aborts and records NETWORK_ERROR timedOut
+    longGw.resetObservedTurnState()
+    let stallHits = 0
+    const stallResHolder: { current: import('node:http').ServerResponse | null } = { current: null }
+    relay.setHandler((_req, res) => {
+      stallHits += 1
+      stallResHolder.current = res
+      res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' })
+      res.write('event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial"}}\n\n')
+    })
+
+    const stallRes = await fetch(`${longGw.baseUrl}/v1/messages`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${longGw.token}`, 'content-type': 'application/json' },
+      body: '{}',
+    })
+    expect(stallRes.status).toBe(200)
+    await stallRes.text()
+    stallResHolder.current?.destroy()
+    expect(stallHits).toBe(1)
+    expect(longGw.getLastObservedFailure()).toMatchObject({
+      code: 'NETWORK_ERROR',
+      statusCode: 408,
+      timedOut: true,
+    })
+
+    // 500 & 403 hit upstream once each (no implicit gateway retries)
+    longGw.resetObservedTurnState()
+    let errHits = 0
+    relay.setHandler((_req, res) => {
+      errHits += 1
+      res.writeHead(errHits === 1 ? 500 : 403, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ error: errHits === 1 ? { message: 'boom' } : { code: 'insufficient_user_quota', message: 'Insufficient account balance' } }))
+    })
+    const res500 = await fetch(`${longGw.baseUrl}/v1/messages`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${longGw.token}`, 'content-type': 'application/json' },
+      body: '{}',
+    })
+    expect(res500.status).toBe(500)
+    expect(errHits).toBe(1)
+
+    longGw.resetObservedTurnState()
+    const res403 = await fetch(`${longGw.baseUrl}/v1/messages`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${longGw.token}`, 'content-type': 'application/json' },
+      body: '{}',
+    })
+    expect(res403.status).toBe(403)
+    expect(errHits).toBe(2)
+    expect(longGw.getLastObservedFailure()?.code).toBe('INSUFFICIENT_BALANCE')
   })
 })
