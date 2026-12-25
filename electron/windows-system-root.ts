@@ -38,14 +38,40 @@ function systemRootFromObjectManager(realpathSystemRoot?: (devicePath: string) =
   }
 }
 
+type ProcessReportWithExcludeNetwork = NodeJS.ProcessReport & {
+  excludeNetwork?: boolean
+}
+
+let cachedSystemRoot: string | null = null
+
 function loadedSharedObjects(): readonly string[] {
+  const reportApi = process.report as ProcessReportWithExcludeNetwork | undefined
+  if (!reportApi || typeof reportApi.getReport !== 'function') return []
+  const hadOwnExcludeNetwork = Object.prototype.hasOwnProperty.call(reportApi, 'excludeNetwork')
+  const previousExcludeNetwork = reportApi.excludeNetwork
+  let excludeNetworkChanged = false
   try {
-    const report = process.report.getReport() as { sharedObjects?: unknown }
+    if (previousExcludeNetwork !== true) {
+      // 跳过 libuv 活跃 TCP 端点的同步反向域名解析，避免无 PTR 时长时间阻塞主线程。
+      reportApi.excludeNetwork = true
+      excludeNetworkChanged = true
+    }
+    const report = reportApi.getReport() as { sharedObjects?: unknown }
     return Array.isArray(report.sharedObjects)
       ? report.sharedObjects.filter((entry): entry is string => typeof entry === 'string')
       : []
   } catch {
     return []
+  } finally {
+    if (excludeNetworkChanged) {
+      if (typeof previousExcludeNetwork === 'boolean') {
+        reportApi.excludeNetwork = previousExcludeNetwork
+      } else if (!hadOwnExcludeNetwork) {
+        delete reportApi.excludeNetwork
+      } else {
+        reportApi.excludeNetwork = previousExcludeNetwork
+      }
+    }
   }
 }
 
@@ -80,13 +106,19 @@ export function deriveWindowsSystemRoot(
 export function resolveWindowsSystemRoot(options: WindowsSystemRootOptions = {}): string {
   const platform = options.platform ?? process.platform
   if (platform !== 'win32') throw new Error('Windows 真实系统目录解析仅支持 Windows')
+  const useCache = options.platform === undefined
+    && options.sharedObjects === undefined
+    && options.realpathSystemRoot === undefined
+  if (useCache && cachedSystemRoot !== null) return cachedSystemRoot
   let systemRoot: string
   try {
     systemRoot = deriveWindowsSystemRoot(options)
   } catch {
     systemRoot = systemRootFromObjectManager(options.realpathSystemRoot)
   }
-  return absoluteWindowsDirectory(systemRoot, 'SystemRoot')
+  const resolved = absoluteWindowsDirectory(systemRoot, 'SystemRoot')
+  if (useCache) cachedSystemRoot = resolved
+  return resolved
 }
 
 export function pathWithinWindowsRoot(candidate: string, root: string): boolean {
