@@ -1,0 +1,494 @@
+import http from 'node:http'
+import { afterEach, describe, expect, it } from 'vitest'
+import {
+  redactUnknownValue,
+  sanitizeInboundPath,
+  startCodexLoopbackGateway,
+  validateAndResolveUpstreamUrl,
+  type CodexLoopbackGateway,
+} from './loopback-gateway'
+
+const openServers: http.Server[] = []
+const openGateways: CodexLoopbackGateway[] = []
+
+async function startFakeUpstream(
+  handler: (req: http.IncomingMessage, body: string, res: http.ServerResponse) => void | Promise<void>,
+): Promise<{ baseUrl: string; server: http.Server }> {
+  const server = http.createServer((req, res) => {
+    const chunks: Buffer[] = []
+    req.on('data', (chunk) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)))
+    req.on('end', () => {
+      void handler(req, Buffer.concat(chunks).toString('utf8'), res)
+    })
+  })
+  openServers.push(server)
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()))
+  const addr = server.address() as { port: number }
+  return { baseUrl: `http://127.0.0.1:${addr.port}/v1`, server }
+}
+
+afterEach(async () => {
+  await Promise.all(openGateways.splice(0).map((g) => g.close()))
+  await Promise.all(
+    openServers.splice(0).map(
+      (s) => new Promise<void>((resolve) => s.close(() => resolve())),
+    ),
+  )
+})
+
+describe('codex loopback-gateway (6 defenses + Responses SSE/JSON)', () => {
+  it('enforces Origin reject (403), Bearer timing-safe check (401), path sanitization, whitelist, and close() revocation', async () => {
+    let upstreamCalled = false
+    const gateway = await startCodexLoopbackGateway({
+      allowedModels: ['gpt-5', 'o3'],
+      resolveUpstream: async () => {
+        upstreamCalled = true
+        return { baseUrl: 'https://api.example.com/v1', apiKey: 'sk-real-secret-001' }
+      },
+    })
+    openGateways.push(gateway)
+
+    // Defense 1: Origin header rejected with 403
+    const originRes = await fetch(`${gateway.baseUrl}/models`, {
+      headers: {
+        Origin: 'https://evil.example',
+        Authorization: `Bearer ${gateway.token}`,
+      },
+    })
+    expect(originRes.status).toBe(403)
+
+    // Defense 2: Invalid/missing Bearer token rejected with 401
+    const unauthRes = await fetch(`${gateway.baseUrl}/models`, {
+      headers: { Authorization: 'Bearer wrong-token' },
+    })
+    expect(unauthRes.status).toBe(401)
+
+    // Defense 3: Path traversal / protocol-relative // / query / non-whitelisted path rejected
+    expect(sanitizeInboundPath('/v1/../etc/passwd')).toBeNull()
+    expect(sanitizeInboundPath('/v1/responses?foo=1')).toBeNull()
+    expect(sanitizeInboundPath('/v1/%2e%2e/responses')).toBeNull()
+    expect(sanitizeInboundPath('//evil.example/v1/responses')).toBeNull()
+    expect(sanitizeInboundPath('///evil.example/v1/responses')).toBeNull()
+
+    const badPathRes = await fetch(`${gateway.baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${gateway.token}`, 'content-type': 'application/json' },
+      body: '{}',
+    })
+    expect(badPathRes.status).toBe(404)
+
+    const traversalStatus = await new Promise<number>((resolve, reject) => {
+      const req = http.request(
+        {
+          host: '127.0.0.1',
+          port: gateway.port,
+          path: '/v1/%2e%2e/responses',
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${gateway.token}`,
+            'content-type': 'application/json',
+            'content-length': '2',
+          },
+        },
+        (res) => {
+          res.resume()
+          res.on('end', () => resolve(res.statusCode ?? 0))
+        },
+      )
+      req.on('error', reject)
+      req.end('{}')
+    })
+    expect(traversalStatus).toBe(400)
+
+    const protocolRelativeStatus = await new Promise<number>((resolve, reject) => {
+      const req = http.request(
+        {
+          host: '127.0.0.1',
+          port: gateway.port,
+          path: '//evil.example/v1/responses',
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${gateway.token}`,
+            'content-type': 'application/json',
+            'content-length': '2',
+          },
+        },
+        (res) => {
+          res.resume()
+          res.on('end', () => resolve(res.statusCode ?? 0))
+        },
+      )
+      req.on('error', reject)
+      req.end('{}')
+    })
+    expect(protocolRelativeStatus).toBe(400)
+
+    // Allowed GET /v1/models
+    const modelsRes = await fetch(`${gateway.baseUrl}/models`, {
+      headers: { Authorization: `Bearer ${gateway.token}` },
+    })
+    expect(modelsRes.status).toBe(200)
+    const modelsJson = (await modelsRes.json()) as { data: Array<{ id: string }> }
+    expect(modelsJson.data.map((m) => m.id)).toEqual(['gpt-5', 'o3'])
+    expect(upstreamCalled).toBe(false)
+
+    // Instant token revocation on close()
+    await gateway.close()
+    await expect(
+      fetch(`${gateway.baseUrl}/models`, {
+        headers: { Authorization: `Bearer ${gateway.token}` },
+      }),
+    ).rejects.toThrow()
+  })
+
+  it('probeOnly rejects POST /v1/responses and /v1/responses/compact without calling resolveUpstream', async () => {
+    let resolveCount = 0
+    const gateway = await startCodexLoopbackGateway({
+      probeOnly: true,
+      allowedModels: ['gpt-5'],
+      resolveUpstream: async () => {
+        resolveCount += 1
+        return { baseUrl: 'https://api.example.com/v1', apiKey: 'sk-never-used' }
+      },
+    })
+    openGateways.push(gateway)
+
+    const postResp = await fetch(`${gateway.baseUrl}/responses`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${gateway.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'gpt-5', input: 'hi' }),
+    })
+    expect(postResp.status).toBe(403)
+
+    const compactResp = await fetch(`${gateway.baseUrl}/responses/compact`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${gateway.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'gpt-5' }),
+    })
+    expect(compactResp.status).toBe(403)
+    expect(resolveCount).toBe(0)
+  })
+
+  it('strips inbound auth/hop headers, proxies /v1/responses + /v1/responses/compact, and parses SSE response.completed + JSON usage', async () => {
+    const seenRequests: Array<{ url: string | undefined; auth: string | undefined; cookie: string | undefined; xApiKey: string | undefined }> = []
+    const realApiKey = 'sk-real-upstream-secret-token-xyz123456'
+
+    const upstream = await startFakeUpstream((req, _body, res) => {
+      seenRequests.push({
+        url: req.url,
+        auth: req.headers.authorization,
+        cookie: req.headers.cookie,
+        xApiKey: req.headers['x-api-key'] as string | undefined,
+      })
+      if (req.url?.endsWith('/responses/compact')) {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({
+          id: 'cmp_1',
+          usage: { input_tokens: 80, output_tokens: 20, total_tokens: 100 },
+        }))
+        return
+      }
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.write('event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"hello "}\n\n')
+      res.write(
+        'event: response.completed\ndata: '
+        + JSON.stringify({
+          type: 'response.completed',
+          response: {
+            id: 'resp_1',
+            status: 'completed',
+            usage: {
+              input_tokens: 120,
+              input_tokens_details: { cached_tokens: 30 },
+              output_tokens: 45,
+              total_tokens: 165,
+            },
+          },
+        })
+        + '\n\n',
+      )
+      res.end()
+    })
+
+    const gateway = await startCodexLoopbackGateway({
+      allowLoopbackUpstream: true,
+      resolveUpstream: async () => ({
+        baseUrl: upstream.baseUrl,
+        apiKey: realApiKey,
+      }),
+    })
+    openGateways.push(gateway)
+
+    const resp = await fetch(`${gateway.baseUrl}/responses`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${gateway.token}`,
+        Cookie: 'session=attacker-cookie',
+        'x-api-key': 'spoofed-key',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ model: 'gpt-5', stream: true, input: 'hi' }),
+    })
+    expect(resp.status).toBe(200)
+    await resp.text()
+
+    expect(seenRequests[0]).toEqual({
+      url: '/v1/responses',
+      auth: `Bearer ${realApiKey}`,
+      cookie: undefined,
+      xApiKey: undefined,
+    })
+    expect(gateway.getLastObservedUsage()).toEqual({
+      inputTokens: 120,
+      outputTokens: 45,
+      totalTokens: 165,
+      cacheReadTokens: 30,
+    })
+
+    const compactRes = await fetch(`${gateway.baseUrl}/responses/compact`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${gateway.token}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ previous_response_id: 'resp_1' }),
+    })
+    expect(compactRes.status).toBe(200)
+    await compactRes.json()
+    expect(seenRequests[1]?.url).toBe('/v1/responses/compact')
+    expect(gateway.getLastObservedUsage()).toEqual({
+      inputTokens: 80,
+      outputTokens: 20,
+      totalTokens: 100,
+    })
+  })
+
+  it('recovers from >2MB SSE single line overflow without stalling or OOM and still extracts subsequent usage', async () => {
+    const upstream = await startFakeUpstream((_req, _body, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      // Emit a single >2MB line without newline split across chunks, then normal tail line
+      const bigPadding = 'x'.repeat(2_200_000)
+      res.write(`data: {"padding":"${bigPadding.slice(0, 1_100_000)}`)
+      res.write(`${bigPadding.slice(1_100_000)}"}\n\n`)
+      res.write(
+        'data: '
+        + JSON.stringify({
+          type: 'response.completed',
+          response: { usage: { input_tokens: 15, output_tokens: 9, total_tokens: 24 } },
+        })
+        + '\n\n',
+      )
+      res.end()
+    })
+
+    const gateway = await startCodexLoopbackGateway({
+      allowLoopbackUpstream: true,
+      resolveUpstream: async () => ({
+        baseUrl: upstream.baseUrl,
+        apiKey: 'sk-test-overflow',
+      }),
+    })
+    openGateways.push(gateway)
+
+    const res = await fetch(`${gateway.baseUrl}/responses`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${gateway.token}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ model: 'gpt-5', stream: true }),
+    })
+    expect(res.status).toBe(200)
+    const text = await res.text()
+    expect(text.length).toBeGreaterThan(2_200_000)
+    expect(gateway.getLastObservedUsage()).toEqual({
+      inputTokens: 15,
+      outputTokens: 9,
+      totalTokens: 24,
+    })
+  })
+
+  it('validates upstream URLs, blocks 3xx redirects (redirect: error), maps timeout -> 408 NETWORK_ERROR, and redacts structured upstream errors', async () => {
+    expect(() => validateAndResolveUpstreamUrl('http://evil.example/v1', '/v1/responses', false)).toThrow()
+    expect(() => validateAndResolveUpstreamUrl('https://user:pass@api.example.com/v1', '/v1/responses', false)).toThrow()
+    expect(() => validateAndResolveUpstreamUrl('https://api.example.com/v1?q=1', '/v1/responses', false)).toThrow()
+    expect(validateAndResolveUpstreamUrl('https://xm.solov.cc/v1', '/v1/responses/compact', false)).toBe(
+      'https://xm.solov.cc/v1/responses/compact',
+    )
+
+    // 1. Mock fetch verifies redirect: 'error' is passed and rejects 3xx responses
+    let capturedRedirect: RequestRedirect | undefined
+    const redirectGateway = await startCodexLoopbackGateway({
+      resolveUpstream: async () => ({
+        baseUrl: 'https://api.example.com/v1',
+        apiKey: 'sk-secret-redirect-999',
+        fetchImpl: (async (_url, init) => {
+          capturedRedirect = init?.redirect
+          return new Response(null, { status: 302, headers: { location: 'https://attacker.example/' } })
+        }) as typeof fetch,
+      }),
+    })
+    openGateways.push(redirectGateway)
+
+    const redirRes = await fetch(`${redirectGateway.baseUrl}/responses`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${redirectGateway.token}`, 'content-type': 'application/json' },
+      body: '{}',
+    })
+    expect(capturedRedirect).toBe('error')
+    expect(redirRes.status).toBe(502)
+    expect(redirectGateway.getLastUpstreamError()).toMatchObject({
+      statusCode: 502,
+      code: 'NETWORK_ERROR',
+    })
+
+    // 2. Timeout -> 408 / NETWORK_ERROR
+    const slowUpstream = await startFakeUpstream(() => {
+      // Never respond within timeoutMs
+    })
+    const timeoutGateway = await startCodexLoopbackGateway({
+      allowLoopbackUpstream: true,
+      requestTimeoutMs: 60,
+      resolveUpstream: async () => ({
+        baseUrl: slowUpstream.baseUrl,
+        apiKey: 'sk-secret-timeout-999',
+      }),
+    })
+    openGateways.push(timeoutGateway)
+
+    const timeoutRes = await fetch(`${timeoutGateway.baseUrl}/responses`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${timeoutGateway.token}`, 'content-type': 'application/json' },
+      body: '{}',
+    })
+    expect(timeoutRes.status).toBe(408)
+    expect(timeoutGateway.getLastUpstreamError()).toMatchObject({
+      statusCode: 408,
+      code: 'NETWORK_ERROR',
+    })
+
+    // 3. Structured upstream error recursive redaction
+    const realKey = 'sk-real-secret-key-abcdef123456'
+    const errorGateway = await startCodexLoopbackGateway({
+      resolveUpstream: async () => ({
+        baseUrl: 'https://api.example.com/v1',
+        apiKey: realKey,
+        fetchImpl: (async () =>
+          new Response(
+            JSON.stringify({
+              error: {
+                code: 'insufficient_quota',
+                type: 'billing_error',
+                message: `Denied for key ${realKey} and sk-anotherFakeShapeKey9876543210`,
+                nested: { raw: `Bearer ${realKey}` },
+              },
+            }),
+            { status: 402, headers: { 'content-type': 'application/json' } },
+          )) as typeof fetch,
+      }),
+    })
+    openGateways.push(errorGateway)
+
+    const errRes = await fetch(`${errorGateway.baseUrl}/responses`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${errorGateway.token}`, 'content-type': 'application/json' },
+      body: '{}',
+    })
+    expect(errRes.status).toBe(402)
+    const errBody = await errRes.text()
+    expect(errBody).not.toContain(realKey)
+    expect(errBody).not.toContain('sk-anotherFakeShapeKey9876543210')
+
+    const recorded = errorGateway.getLastUpstreamError()
+    expect(recorded?.statusCode).toBe(402)
+    expect(recorded?.code).toBe('insufficient_quota')
+    expect(JSON.stringify(recorded)).not.toContain(realKey)
+    expect(redactUnknownValue({ list: [realKey] }, realKey)).toEqual({ list: ['[REDACTED]'] })
+  })
+
+  it('prevents concurrent reqSeq races and cleans up via resetObservedTurnState / abortActiveRequests', async () => {
+    let resolveSlowFetch!: (res: Response) => void
+    let callNum = 0
+    const gateway = await startCodexLoopbackGateway({
+      resolveUpstream: async () => {
+        callNum += 1
+        if (callNum === 1) {
+          return {
+            baseUrl: 'https://api.example.com/v1',
+            apiKey: 'sk-race-1',
+            fetchImpl: (async () =>
+              await new Promise<Response>((resolve) => {
+                resolveSlowFetch = resolve
+              })) as typeof fetch,
+          }
+        }
+        return {
+          baseUrl: 'https://api.example.com/v1',
+          apiKey: 'sk-race-2',
+          fetchImpl: (async () =>
+            new Response(
+              JSON.stringify({
+                usage: { input_tokens: 50, output_tokens: 10, total_tokens: 60 },
+              }),
+              { status: 200, headers: { 'content-type': 'application/json' } },
+            )) as typeof fetch,
+        }
+      },
+    })
+    openGateways.push(gateway)
+
+    const slowReq = fetch(`${gateway.baseUrl}/responses`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${gateway.token}`, 'content-type': 'application/json' },
+      body: '{}',
+    })
+    await new Promise((r) => setTimeout(r, 30))
+
+    // Start newer request #2
+    const fastRes = await fetch(`${gateway.baseUrl}/responses`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${gateway.token}`, 'content-type': 'application/json' },
+      body: '{}',
+    })
+    expect(fastRes.status).toBe(200)
+    await fastRes.json()
+    expect(gateway.getLastObservedUsage()).toEqual({
+      inputTokens: 50,
+      outputTokens: 10,
+      totalTokens: 60,
+    })
+
+    // Now stale request #1 completes late with huge usage -> MUST NOT overwrite request #2
+    resolveSlowFetch(
+      new Response(
+        JSON.stringify({ usage: { input_tokens: 9999, output_tokens: 9999, total_tokens: 19998 } }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+    )
+    await slowReq
+    expect(gateway.getLastObservedUsage()).toEqual({
+      inputTokens: 50,
+      outputTokens: 10,
+      totalTokens: 60,
+    })
+
+    gateway.resetObservedTurnState()
+    expect(gateway.getLastObservedUsage()).toBeUndefined()
+    expect(gateway.getLastUpstreamError()).toBeUndefined()
+  })
+
+  it('rejects oversized request bodies (413)', async () => {
+    const gateway = await startCodexLoopbackGateway({
+      maxRequestBytes: 64,
+      resolveUpstream: async () => ({ baseUrl: 'https://api.example.com/v1', apiKey: 'sk-limit-test' }),
+    })
+    openGateways.push(gateway)
+
+    const res = await fetch(`${gateway.baseUrl}/responses`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${gateway.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ pad: 'a'.repeat(128) }),
+    })
+    expect(res.status).toBe(413)
+  })
+})
