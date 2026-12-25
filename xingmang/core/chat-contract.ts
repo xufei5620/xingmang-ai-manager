@@ -1,4 +1,4 @@
-import type { UiAccountLease, UiDomainError, UiResult, UiSiteId, UiSupportLevel, UiUnsubscribe } from './common'
+import type { UiAccountLease, UiDomainError, UiPlatformId, UiResult, UiSiteId, UiSupportLevel, UiUnsubscribe } from './common'
 
 /**
  * 原生对话可选权限档位（与底层工作台能力一一对应，具体支持子集由各工具在运行时返回）。
@@ -30,6 +30,36 @@ export type ChatInteractionModeSupport =
     }
   | { readonly supported: false }
 
+export type ChatFastModeState = 'off' | 'cooldown' | 'on'
+
+/** 快速档能力：由工具与模型共同决定；不支持的工具返回 supported: false，界面不展示入口。 */
+export type ChatFastModeSupport =
+  | {
+      readonly supported: true
+      readonly defaultEnabled: boolean
+      readonly perModel: true
+    }
+  | { readonly supported: false }
+
+/** 手动压缩上下文能力：不支持的工具返回 supported: false，界面不展示入口。 */
+export type ChatCompactionSupport =
+  | {
+      readonly supported: true
+      readonly supportsCustomInstructions: boolean
+    }
+  | { readonly supported: false }
+
+/** 首页语音输入 5 态：没下载、下载中、没有麦克风权限、可以用、正在听。 */
+export const CHAT_VOICE_INPUT_STATES = [
+  'not-downloaded',
+  'downloading',
+  'no-microphone-permission',
+  'ready',
+  'listening',
+] as const
+
+export type ChatVoiceInputState = (typeof CHAT_VOICE_INPUT_STATES)[number]
+
 /** 首页与新对话内置默认工具标识，显式指定而不依赖列表排序。 */
 export const CHAT_BUILTIN_DEFAULT_PROVIDER_ID = 'dsh' as const
 
@@ -51,6 +81,8 @@ export interface ChatModelOption {
   /** 当 supportsReasoningEffort 为 false 时缺省，界面不显示思考强度选择项。 */
   readonly reasoningEfforts?: readonly ChatReasoningEffortOption[]
   readonly defaultReasoningEffort?: string
+  /** 当前模型是否支持快速档；不支持快速档的厂商可缺省或为 false。 */
+  readonly supportsFastMode?: boolean
 }
 
 export type ChatProviderAvailability =
@@ -116,6 +148,8 @@ export interface ChatProviderOption {
   readonly models: readonly ChatModelOption[]
   readonly permissionSupport: ChatPermissionSupport
   readonly interactionModeSupport: ChatInteractionModeSupport
+  readonly fastModeSupport: ChatFastModeSupport
+  readonly compactionSupport: ChatCompactionSupport
   readonly skillSupport: ChatSkillInvocationSupport
   readonly billingSource: ChatProviderBillingSourceInfo
   readonly nativeAppAccess: ChatNativeAppAccessInfo
@@ -225,18 +259,28 @@ export interface ChatProviderOptionsSnapshot {
   readonly selectedPermissionMode: ChatPermissionMode | null
   readonly interactionModeSupport: ChatInteractionModeSupport
   readonly selectedInteractionMode: ChatInteractionMode | null
+  readonly fastModeSupport: ChatFastModeSupport
+  readonly selectedFastMode: boolean | null
+  readonly fastModeState?: ChatFastModeState
+  readonly compactionSupport: ChatCompactionSupport
   readonly skillSupport: ChatSkillInvocationSupport
   readonly attachmentLimits: ChatAttachmentLimits
   readonly attachmentWarnings: readonly ChatAttachmentCompatibilityWarning[]
   readonly nativeAppAccess: ChatNativeAppAccessInfo
 }
 
-export type ChatMissingDefaultField = 'provider' | 'model' | 'reasoningEffort' | 'permissionMode' | 'interactionMode'
+export type ChatMissingDefaultField =
+  | 'provider'
+  | 'model'
+  | 'reasoningEffort'
+  | 'permissionMode'
+  | 'interactionMode'
+  | 'fastMode'
 
 export interface ChatMissingDefaultNotice {
   readonly field: ChatMissingDefaultField
   readonly previousValue: string
-  /** 权限档位失效回落时绝不静默提权至高于 ask。 */
+  /** 权限档位失效回落时绝不静默提权至高于 ask；无 ask 时回落为 null 留空由客户重选。 */
   readonly fallbackValue: string | null
   readonly customerMessage: string
 }
@@ -247,6 +291,7 @@ export interface ChatConversationDefaultsSnapshot {
   readonly reasoningEffort: string | null
   readonly permissionMode: ChatPermissionMode | null
   readonly interactionMode: ChatInteractionMode | null
+  readonly fastMode: boolean | null
   readonly missingNotices: readonly ChatMissingDefaultNotice[]
   readonly attachmentWarnings: readonly ChatAttachmentCompatibilityWarning[]
   readonly updatedAt: string
@@ -265,6 +310,7 @@ export interface ChatUpdateDefaultsInput {
   readonly reasoningEffort?: string | null
   readonly permissionMode?: ChatPermissionMode | null
   readonly interactionMode?: ChatInteractionMode | null
+  readonly fastMode?: boolean | null
   readonly pendingAttachmentIds?: readonly string[]
 }
 
@@ -390,7 +436,18 @@ export type ChatErrorCode =
   | 'MODEL_UNAVAILABLE'
   | 'EFFORT_UNSUPPORTED'
   | 'PERMISSION_MODE_UNSUPPORTED'
+  | 'PERMISSION_MODE_REQUIRED'
   | 'INTERACTION_MODE_UNSUPPORTED'
+  | 'FAST_MODE_UNSUPPORTED'
+  | 'COMPACTION_UNSUPPORTED'
+  | 'COMPACTION_INSTRUCTIONS_UNSUPPORTED'
+  | 'COMPACTION_FAILED'
+  | 'VOICE_MODEL_NOT_DOWNLOADED'
+  | 'VOICE_MODEL_DOWNLOADING'
+  | 'MICROPHONE_PERMISSION_DENIED'
+  | 'VOICE_INPUT_UNAVAILABLE'
+  | 'VOICE_ALREADY_LISTENING'
+  | 'VOICE_NOT_LISTENING'
   | 'ATTACHMENT_IMAGES_UNSUPPORTED'
   | 'ATTACHMENT_LIMIT_EXCEEDED'
   | 'ATTACHMENT_NOT_FOUND'
@@ -433,6 +490,7 @@ export interface ChatConversationSummary {
   readonly reasoningEffort: string | null
   readonly permissionMode: ChatPermissionMode | null
   readonly interactionMode: ChatInteractionMode | null
+  readonly fastMode: boolean | null
   readonly contextUsage: ChatContextUsage
   readonly hasPendingRequest: boolean
   readonly nativeAppAccess: ChatNativeAppAccessInfo
@@ -459,6 +517,7 @@ export interface ChatCreateConversationInput {
   readonly reasoningEffort?: string | null
   readonly permissionMode?: ChatPermissionMode
   readonly interactionMode?: ChatInteractionMode
+  readonly fastMode?: boolean
   readonly projectLabel?: string | null
   readonly projectFolderId?: string | null
 }
@@ -469,6 +528,7 @@ export interface ChatUpdateConversationOptionsInput {
   readonly reasoningEffort?: string | null
   readonly permissionMode?: ChatPermissionMode
   readonly interactionMode?: ChatInteractionMode
+  readonly fastMode?: boolean
   readonly pendingAttachmentIds?: readonly string[]
 }
 
@@ -482,6 +542,64 @@ export interface ChatSendMessageInput {
   readonly reasoningEffort?: string | null
   readonly permissionMode?: ChatPermissionMode
   readonly interactionMode?: ChatInteractionMode
+  readonly fastMode?: boolean
+}
+
+export interface ChatCompactContextInput {
+  readonly conversationId: string
+  readonly instructions?: string
+}
+
+export interface ChatCompactContextResult {
+  readonly conversationId: string
+  readonly compacted: true
+  readonly tokensBefore: number | null
+  readonly tokensAfter: number | null
+  readonly contextUsage: ChatContextUsage
+  readonly summaryMessageId: string
+  readonly customerMessage: string
+}
+
+export interface ChatVoiceInputSnapshot {
+  readonly state: ChatVoiceInputState
+  readonly modelSizeBytes: number
+  readonly modelSizeLabel: string
+  readonly downloadProgressPercent?: number
+  readonly partialTranscript?: string
+  readonly customerMessage: string
+}
+
+export interface ChatDownloadVoiceModelResult {
+  readonly snapshot: ChatVoiceInputSnapshot
+}
+
+export interface ChatCancelVoiceModelDownloadResult {
+  readonly cancelled: boolean
+  readonly snapshot: ChatVoiceInputSnapshot
+}
+
+export interface ChatOpenSystemMicrophoneSettingsResult {
+  readonly opened: boolean
+  readonly platform: UiPlatformId
+  readonly customerMessage: string
+}
+
+export interface ChatStartVoiceInputInput {
+  readonly conversationId?: string
+}
+
+export interface ChatStartVoiceInputResult {
+  readonly snapshot: ChatVoiceInputSnapshot
+}
+
+export interface ChatStopVoiceInputInput {
+  readonly cancel?: boolean
+}
+
+export interface ChatStopVoiceInputResult {
+  readonly snapshot: ChatVoiceInputSnapshot
+  readonly transcript: string
+  readonly cancelled: boolean
 }
 
 export interface ChatBlockedDecision {
@@ -616,6 +734,17 @@ export type ChatDomainEvent =
       readonly turnId: string
       readonly error: UiDomainError<ChatErrorCode>
     }
+  | {
+      readonly type: 'voice-input-state-changed'
+      readonly sessionRevision: number
+      readonly snapshot: ChatVoiceInputSnapshot
+    }
+  | {
+      readonly type: 'voice-input-transcript'
+      readonly sessionRevision: number
+      readonly text: string
+      readonly final: boolean
+    }
   | { readonly type: 'account-scope-reset'; readonly sessionRevision: number; readonly lease: UiAccountLease | null }
 
 export interface ChatDomainService {
@@ -664,5 +793,12 @@ export interface ChatDomainService {
   forkConversationToCli(input: {
     readonly conversationId: string
   }): Promise<UiResult<ChatForkToCliResult, ChatErrorCode>>
+  compactContext(input: ChatCompactContextInput): Promise<UiResult<ChatCompactContextResult, ChatErrorCode>>
+  getVoiceInputState(): Promise<UiResult<ChatVoiceInputSnapshot, ChatErrorCode>>
+  downloadVoiceModel(): Promise<UiResult<ChatDownloadVoiceModelResult, ChatErrorCode>>
+  cancelVoiceModelDownload(): Promise<UiResult<ChatCancelVoiceModelDownloadResult, ChatErrorCode>>
+  openSystemMicrophoneSettings(): Promise<UiResult<ChatOpenSystemMicrophoneSettingsResult, ChatErrorCode>>
+  startVoiceInput(input?: ChatStartVoiceInputInput): Promise<UiResult<ChatStartVoiceInputResult, ChatErrorCode>>
+  stopVoiceInput(input?: ChatStopVoiceInputInput): Promise<UiResult<ChatStopVoiceInputResult, ChatErrorCode>>
   subscribe(listener: (event: ChatDomainEvent) => void): UiUnsubscribe
 }
