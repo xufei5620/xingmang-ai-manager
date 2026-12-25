@@ -2,7 +2,7 @@
 
 - **契约编号**：`M1-01c`（只读盘点与迁移边界；仅新增本文档，不写界面样式/布局，不改业务代码）
 - **责任人**：`G · Gemini (Antigravity)`（盘点） / `W · Codex-win`（复核） / `Nova`（验收与排单）
-- **依据要求**：任务板 `#2562`、[M1-01c 派单（`#8023400114`）](https://github.com/xufei5620/xingmang-ai-manager/issues/2562#issuecomment-8023400114)、[M1-04d 分界裁定（`#8024091691`）](https://github.com/xufei5620/xingmang-ai-manager/issues/2562#issuecomment-8024091691)、[应用中心五条规则（`#8024092591`）](https://github.com/xufei5620/xingmang-ai-manager/issues/2562#issuecomment-8024092591)、[W 复核意见（#8025757363）](https://github.com/xufei5620/xingmang-ai-manager/pull/2639#issuecomment-8025757363)
+- **依据要求**：任务板 `#2562`、[M1-01c 派单（`#8023400114`）](https://github.com/xufei5620/xingmang-ai-manager/issues/2562#issuecomment-8023400114)、[M1-04d 分界裁定（`#8024091691`）](https://github.com/xufei5620/xingmang-ai-manager/issues/2562#issuecomment-8024091691)、[应用中心五条规则（`#8024092591`）](https://github.com/xufei5620/xingmang-ai-manager/issues/2562#issuecomment-8024092591)、[W 复核意见（#8025757363）](https://github.com/xufei5620/xingmang-ai-manager/pull/2639#issuecomment-8025757363)、[Nova 验收改判（#8029899686）](https://github.com/xufei5620/xingmang-ai-manager/pull/2639#issuecomment-8029899686)与[1.0 取消花费上限口径（#8039116539）](https://github.com/xufei5620/xingmang-ai-manager/issues/2562#issuecomment-8039116539)
 - **对齐基线**：`origin/v1-orca @ 7e4cb757f05af47680331e7d61d337e35fd73a58`
 - **关联 1.0 契约**：[01 工具链与分层](01-monorepo-toolchain.md)、[02 三区目录与门禁](02-directory-and-gates.md)、[04 存储与 I8 契约](04-storage-and-i8-contract.md)、[06 诊断包与遥控边界](06-mcp-and-remote-control.md)、[AGENTS.md](../../AGENTS.md)
 
@@ -79,7 +79,7 @@ console.log({
 ## 2. 高危隐藏契约预警（1.0 新界面漏接即事故）
 
 1. **`native.reportWindowActivity`（`window:report-activity`）就绪握手与防误杀（`App.tsx:495-504`、`features/app/useRendererRelease.ts:82-164`）**：绝不能「组件挂载即调」，必须严格等到 **`boot !== 'loading'`、页面恢复完成（`pageRestored`）且工具检测落定（`toolboxSettled`）** 才首次上报；首次上报同时充当主进程「渲染层已就绪」握手信号，过早触发会提前放行托盘快启与启动排队，漏发则导致待跳页队列不吐出、托盘省内存失灵或在途弹窗/安装被强杀。
-2. **旧聊天退役必须同步摘除主进程退出刷盘等待（`App.tsx:507` → `features/chat/storage.ts:545`）**：旧内置聊天在 1.0 退场，若不同步清理主进程 `electron/chat-history-flush.ts` 等待 `confirmAiChatHistoryFlushed` 的屏障，每次退出软件都会硬等超时才关闭。
+2. **旧聊天退出刷盘等待已降为普通清理（`#8029899686` 改判，不再属卡死高危项）**：`electron/chat-history-flush.ts` 最多等 1.5 秒，窗口答不了时根本不问，不会卡死。旧内置聊天退场后，**谁删旧聊天页，谁顺手一起删掉这段**即可。
 3. **强制最低版本门禁 `RequiredUpdateGate` 防 3 次 `Esc` 绕过与放行分支（`required-update.ts:37-47`、`RequiredUpdateGate.tsx:90-92, 151-183`、`App.tsx:749`）**：Chromium 原生 `<dialog>` 连按 3 次 `Esc` 会强制关闭，必须保留 `keydown` 拦截 + `close` 自动重开 + 内部重叠打开客服弹窗能力；同时须完整承接 `required-update.ts:37-47` 五类放行分支（无要求版本、开发态 `development`、`phase === 'disabled'`、`phase === 'not-available'`、退回 `rollback`），触发安装须传 `update:install({ askIfInstalling: true })`，当在途有安装被客户推迟（`outcome?.postponed`）时必须恢复按钮可点。
 4. **`subscriptionUnknown` / `subscriptionOnly` 防 `$0` 钱包误拦（`features/app/balance-context.tsx:86-134`、`balance-runway.ts:34-72`）**：订阅客户钱包余额常为 `$0`，漏接或读订阅失败未标 `subscriptionUnknown` 会导致开屏即误报「余额用尽」并触发 `installGate` 拦截装工具。
 5. **双站安装包客服与外链门禁（`features/app/useSupportContact.ts:29-54`、`02 §5 L61-62`）**：**未登录按安装包（`packageSite`），登录后按当前会话站点（`session`）**决定客服二维码与客服链接；点开帮助/客服（`external:open`）**只传允许的固定白名单链接**，用户身份与最近报错**仅由客户点复制（`copySupportIdentity`）写入剪贴板，绝不要拼进外链 URL**；[02 §5](02-directory-and-gates.md) L61 校验未登录欢迎页客服二维码与复制链接（L62 校验同站登录后工作台反馈），下载页须严格匹配 `packageSite`（`xm` vs `api`），混装即阻塞发版。
@@ -101,20 +101,20 @@ console.log({
 | 5 | `features/extensions/PluginsHub.tsx:513-517` | 首次访问有 Codex 且未注册市场时自动拉取 Codex 官方目录 | `M1-05` | 迁入主进程扩展服务初始化或 `listPlugins` 按需兜底，不再依赖组件 `useEffect` |
 | 6 | `features/settings/codex-remote/WeixinRemoteSection.tsx:89,147-166` | 微信扫码登录 `while` 轮询、`retryAfterMs` 退避与关窗取消 | `M1-08` | 扫码状态机、轮询与超时清理全部下沉主进程，按 `onCodexRemoteStateChanged` 推送快照 |
 
-### 3.2 尚未排单的主进程迁移清单（`9` 项迁移 + `1` 项主进程必做清理，请 `Nova` 排单）
+### 3.2 尚未排单的主进程迁移清单（按 `#8029899686` 改判：`8` 项主进程迁移 + `1` 项随删旧页普通清理 + `1` 项 `1.0 不做`，请 `Nova` 排单）
 
 | 序号 | 建议优先级 | 原位置（`src/renderer-v2/`） | 需迁入主进程的核心职责 | 为什么必须搬进主进程 / 不搬的后果 | 需关联的新界面出口 |
 | :---: | :---: | :--- | :--- | :--- | :--- |
 | 1 | **P0** | `features/app/useAccountBootstrap.ts:235-264`<br>`features/tools/account-bootstrap.ts`<br>`features/tools/online-resync.ts:45-99`<br>`features/tools/useToolInstall.tsx:176-192, 273-284`<br>`features/tools/launch-wait.ts:25`<br>`features/tools/source-marker.ts` | **一键自动配 Key 引擎、CLI 装完补写、断网自动补跑与来源归属持久化**：登录/开机恢复/CLI 装完补写（`useToolInstall.tsx:176-192, 273-284`，受理取消 `cancel.accepted` 或切号/登出 `scope !== latestScope.current` 后不再写）/历史站订阅换分组/断网自动补跑（`online-resync.ts:45-99` 同账号 `scope`、全量纯网络失败、在途 `running` 去重，对应 `useAccountBootstrap.ts:235-264` `window.online` 与代理/门户恢复 `offline` `true → false` 两种触发）后规划、签发托管 Key、写入与复核；将手填标记从 `localStorage` 迁入主进程；原生同步队列取代 250ms `setTimeout` 轮询（仅纯地址跟随归 `M1-04d`） | 星芒最核心价值链路；旧版写在渲染层导致 250ms 轮询等待、切号/断网恢复竞态复杂、托盘释放易中断、`localStorage` 易清空。Nova 已在 `#8024091691` 明确「登录/开机/装后补钥等 `M1-01c` 表出来再排单」 | 工具中心订阅引导进度/结果事件 + 保留过期 Key 确认/点名重写触发按钮 |
 | 2 | **P0** | `features/app/template-fill-retry.ts:57, 79, 81-83` | **开机模板缺省项补齐重试**：开机/联网补跑 `fillToolTemplateDefaults` 返回 `pending` 后由 **`L79`（`follow`）首排**、`L57`（`settle`）续排，仅在恢复后仍欠着时每 10 分钟（最多 6 次）重试；窗口回前台再试**至少隔 2 分钟（`templateFillForegroundGapMs`）**，**没有直接监听工具退出** | 依赖前端 `setTimeout` 极易因窗口缩托盘释放丢失重试状态，导致升级后老配置永久缺失推荐模板与模型校验 | 仅订阅主进程完成后的提示状态 |
 | 3 | **P0** | `account-switch-sync.ts`<br>`pages-account.tsx:1543-1546` | **切号同步 CLI Key 与撤销在用 Key 自动换新**：切号校验跨站未变/循环切 Key 写入、以及在密钥页撤销 CLI 正在使用的托管 Key 后自动换新 Key 并记录待确认的过期 Key 签名（`KEY-04`） | 目前在前端逐个工具循环等待 `getAccountSession`，撤销后客户若立刻切页或关窗会导致 CLI 滞留已撤销 Key 直接报 401 | 切号弹窗展示可同步工具勾选与结果/需重开工具提示；过期 Key 展示「确认更换」出口 |
-| 4 | **P0（清理）** | `App.tsx:507`<br>`features/chat/storage.ts:545`（对应主进程 `electron/chat-history-flush.ts`） | **同步摘除主进程旧聊天退出刷盘等待**：下线旧内置聊天后，主进程不再发 `onAiChatHistoryFlushRequested` 并等待回执 | 否则每次退出软件主进程都要等待 `confirmAiChatHistoryFlushed` 超时才能关闭，表现为关闭卡死 | 无（仅移除旧握手） |
+| 4 | **普通清理（`#8029899686` 改判）** | `App.tsx:507`<br>`features/chat/storage.ts:545`（对应主进程 `electron/chat-history-flush.ts`） | **随删旧聊天页顺手摘除旧聊天退出刷盘等待**：下线旧内置聊天后，不再发 `onAiChatHistoryFlushRequested` 等待回执 | `electron/chat-history-flush.ts` 最多等 1.5 秒，窗口答不了时根本不问，不会卡死；**谁删旧聊天页，谁一起删掉这段**（不单独占高危卡点） | 无（仅移除旧握手） |
 | 5 | **P1** | `features/tools/useToolInstall.tsx:337-380`<br>`external-client-auto-connect.ts` | **外部桌面端自动连接**（单列，CLI 装完补写已归一第 1 项）：涵盖登录后（不含开机恢复/切号）自动连、发现新装 WorkBuddy 自动连，以及外部客户端安装完成后的 **`autoConnectExternal(status, 'install', epoch)`**（`useToolInstall.tsx:337-369`，受理取消 `cancelExternalInstall` 成功、切号 `!epoch()`、未登录、已配他家或运行中均不再写，按 `autoConnectAttempts` 去重） | 依赖组件挂载或事件时序触发易在切换窗口/页面销毁时漏执行或取消/切号后误写入 | 仅消费 `external-clients:scan` / `config:get` 状态结果 |
 | 6 | **P1** | `features/app/balance-store.ts:118,129`<br>`features/shell/Announcement.tsx:1256-1352`<br>`newapi-announcements.ts`<br>`promo-announcements.ts` | **全应用唯一余额心跳与后台公告/活动/系统通知去重**：统一把前台 60s / 后台 10min 余额拉取（与 `electron/balance-alerts.ts` 合一）、2s 活动刷新、公告时间线缓存、北京时间活动截止解析与桌面系统通知/活动已读暂缓去重迁入主进程；**本地公告已读（`account:sync-local-notice-reads`）已交主进程持久化，远端站点公告已读（`account:mark-notice-read`）单独处理** | 目前余额+公告+活动通知全部寄生于前端 `balance-store` 定时器和 `localStorage`；窗口释放后或跨主窗/画布窗无法共享同一份低频请求心跳 | 顶栏/个人中心订阅主进程余额与公告快照事件，保留安全渲染与远端/本地已读调用 |
 | 7 | **P1** | `features/app/useActivityNotices.ts:17-37`（`useToolUpdateNotice`） | **工具可更新桌面系统通知与去重**：非缓存真实扫描完发现可内更新工具后发桌面通知并主进程记录已提醒版本 | 对齐 `electron/balance-alerts.ts` 先例；当前依赖浏览器 `localStorage` 去重且渲染层卸载不可达 | 新界面保留可更新工具计数角标 |
 | 8 | **P1** | `features/tools/restart-reminder.ts` | **Windows 运行环境 MSI 3010 待重启标志**：将本次开机内需重启 Windows 的内存状态迁至主进程（不落盘，随进程退出与开机自然归零） | 渲染进程一旦托盘释放重建会丢状态，导致用户忽略 3010 后装 CLI 失败 | 顶栏/工具页订阅待重启提示并触发 `restartWindows` |
 | 9 | **P2** | `features/settings/SettingsPage.tsx:510-511` | **关窗行为 `closeBehavior` 变更事件推送**：主进程关窗弹框写盘后主动向渲染层推送设置变更 | 替代前端靠 `window.focus` + `visibilitychange` 猜测重读导致的竞态与闪烁 | 新设置页订阅设置变更事件 |
-| 10 | **P2** | `features/shell/network-controller.ts` | **网络出口位置自动探测状态机**：伴随网络恢复/开机由主进程探测当前出口地区与 IP 并校验字段 | `acceleration` 下线后仍需展示当前网络出口用于排查代理/分流故障；放主进程避免前端维护连接状态机 | 新状态栏消费出口状态并提供手动「重新检测」 |
+| 10 | **1.0 不做（`#8029899686` 改判）** | `features/shell/network-controller.ts` | **1.0 取消网络出口位置开机与平时自动探测状态机**（仅保留客户手动点检查时查一次） | 1.0 不做后台自动探测——安装时要不要走国内下载，主进程自己会判断，不靠这个；**1.0 只在客户手动点检查时查一次**，少一次对外请求 | 新界面仅在排查页/状态栏提供客户手动点「重新检测 / 检查」触发一次（不再开机和平时自动查） |
 
 ---
 
@@ -166,11 +166,11 @@ console.log({
 | 40 | `src/renderer-v2/features/app/useUpdateBubble.ts:22` | `useUpdateBubble` | 管理更新气泡显示/24h 重弹、维护告示、开机装更新倒数条及触发安装确认 | 关一次气泡后永久错过重要版本更新；维护期无全站公告 | **`新界面必须接`** | 消费 `update` 状态，调用 `update:check`/`download`/`install` |
 | 41 | `src/renderer-v2/features/auth/useCooldown.ts:4` | `useCooldown` | `250ms` `setInterval` 驱动验证码与重置邮件 60s 冷却倒计时 | 用户狂点发送验证码触发服务端限流或无反馈 | **`新界面必须接`** | 1.0 注册与找回密码表单必须保留冷却倒计时 |
 | 42 | `src/renderer-v2/features/auth/useGuideLaunch.ts:20` | `useGuideLaunch` | 为旧版 4 步新手引导读取最近对话目录并执行打开 | 无（旧 4 步命令行向导随 v2 页面一起淘汰） | **`1.0 不要了`** | 绑定旧 `StartGuide` 向导；1.0 引导按新工作台重做 |
-| 43 | `src/renderer-v2/features/chat/useChatController.ts:31` | `useChatController` | 旧内置对话/生图/生视频控制器、历史 2s 防抖保存、流监听与退出刷盘握手 | 无（旧内置对话在 1.0 由 Orca 工作台替代） | **`1.0 不要了`** | 1.0 旧聊天转只读保险箱（⚠️须按表 3.2 第 4 项同步摘除主进程 `chat-history-flush.ts` 等待） |
+| 43 | `src/renderer-v2/features/chat/useChatController.ts:31` | `useChatController` | 旧内置对话/生图/生视频控制器、历史 2s 防抖保存、流监听与退出刷盘握手 | 无（旧内置对话在 1.0 由 Orca 工作台替代） | **`1.0 不要了`** | 1.0 旧聊天转只读保险箱（按表 3.2 第 4 项及 `#8029899686` 降为普通清理：谁删旧聊天页，谁一起删掉 `chat-history-flush.ts` 握手） |
 | 44 | `src/renderer-v2/features/create/image-upscale.tsx:50` | `useImageUpscale` | 旧创作/对话界面调本机 `chat:upscale-asset` 超分并刷新旧作品库 | 无（超分能力由新画布隔离桥与 `canvas_batch_edit_images` 直接接） | **`1.0 不要了`** | v2 旧作品菜单胶水层退场；主进程 `chat:upscale-asset` 属主窗，**画布独立窗口不共享主窗口 IPC 也不因此获得主窗口接口**（守 I15） |
 | 45 | `src/renderer-v2/features/create/useCreateLibrary.ts:77` | `useCreateLibrary` | 旧创作作品库分页查询、`onAiAssetsChanged` 120ms 防抖与焦点刷新 | 无（旧创作页下线） | **`1.0 不要了`** | 新画布自有资产面板直接接 `ai-assets:*` 与 `onAiAssetsChanged` |
 | 46 | `src/renderer-v2/features/settings/codex-remote/useCodexRemoteActive.ts:11` | `useCodexRemoteActive` | 全局订阅 `onCodexRemoteStateChanged` 向顶栏/状态栏透出「手机遥控中」警戒灯 | 电脑前客户不知道开启了手机遥控或开机自启遥控仍在运行，存在安全盲区 | **`新界面必须接`** | 新外壳常驻挂载调 `codex-remote:get-state` + `onCodexRemoteStateChanged` |
-| 47 | `src/renderer-v2/features/shell/useNetworkLocation.ts:8` | `useNetworkLocation` | 联网/焦点 30s 节流刷新出口位置，供状态栏显示地区与 IP | 状态栏看不到当前网络出口国家/IP，排查本地代理与网络切换困难 | **`新界面必须接`** | 调 `system:refresh-network-location`（去掉原 `acceleration.snapshot.state` 依赖；后台自动探测见表 3.2 第 10 项） |
+| 47 | `src/renderer-v2/features/shell/useNetworkLocation.ts:8` | `useNetworkLocation` | 仅保留客户手动点检查时调 `system:refresh-network-location` 查一次（去掉开机/联网/焦点自动探测） | 不做自动探测；若无手动触发则缺少按需查一次入口 | **`新界面必须接`**（仅手动点检查触发） | 按表 3.2 第 10 项及 `#8029899686`：1.0 不做开机和平时自动探测，仅在客户点击检查时调 `system:refresh-network-location` 查一次（去掉原 `acceleration.snapshot.state` 依赖） |
 | 48 | `src/renderer-v2/features/shell/useOnlineStatus.ts:24` | `useOnlineStatus` | 把浏览器离线、代理故障计数合并输出统一 `offline` 与原因枚举 | 断网与坏代理表现混乱，按钮不能秒拦并给出设置引导 | **`新界面必须接`** | 全局顶栏/按钮离线门控唯一状态源 |
 | 49 | `src/renderer-v2/features/shell/useOnlineStatus.ts:46` | `useBrowserOnline` | 监听 `window.online`/`offline` 响应系统网卡通断 | 网卡恢复在线时无法第一时间自动重新检测并恢复登录/账号页 | **`新界面必须接`** | 新界面基础在线监听器 |
 | 50 | `src/renderer-v2/features/tools/restart-reminder.ts:39` | `useRestartPending` | 订阅本次启动期内 Windows MSI 3010 待重启内存标志 | 关掉提示框后忘记需重启电脑，继而装 CLI 必败 | **`搬进主进程`** | 表 3.2 第 8 项：标志迁主进程内存，新界面只读状态条并调 `runtime:restart-windows` |
@@ -180,7 +180,7 @@ console.log({
 | 54 | `src/renderer-v2/features/tools/useToolInstall.tsx:68` | `useToolInstall` | CLI/桌面端/Node/Python/Git 安装更新退回卸载交互与 3010 重启，及 CLI 装完写 Key（L273-284）与外部端安装自动连（L337-369） | 装 CLI 缺环境全挂、MSI 3010 无提示；受理取消或切号后误写 Key/配置 | **`新界面必须接`** | 交互主体归新界面；其中 CLI 装完写 Key（受 `cancel.accepted` 与切号/登出守卫）单归表 3.2 第 1 项，外部端装完 **`autoConnectExternal(..., 'install', epoch)`**（受切号 `!epoch()`/取消守卫）单归表 3.2 第 5 项 |
 | 55 | `src/renderer-v2/features/tools/useToolLaunch.ts:50` | `useToolLaunch` | 统一打开闸门（等同步、修 Codex、坏配置引导、默认模型核对、选/建目录、Codex 运行中确认、切号取消） | 带着旧 Key/停用模型打开报 401/404，缺目录直接报错，快捷键/托盘/续聊不一致 | **`新界面必须接`** | 托盘/快捷键/工具中心/会话续接共用，调 `tools:check-models`/`workspace:choose`/`cli:launch`/`desktop:launch-codex` |
 | 56 | `src/renderer-v2/features/tools/useToolbox.ts:110` | `useToolbox` | 挂载 12 个工具/运行环境进度监听、冷启动「先缓存后实扫」、2min/10s 焦点增量刷新、任务锁与后台安装通知 | 装卸无进度且不可取消、冷启动卡死、切出 CC Switch/装 WorkBuddy 回来不刷新 | **`新界面必须接`** | 工具中心总控状态源（12 路进度事件详见 §6） |
-| 57 | `src/renderer-v2/features/video-studio/prices.ts:126` | `useVideoStudioPriceList` | WeakMap 10min 缓存服务端价目表在前端估算旧分镜视频费用 | 无（1.0 禁止渲染层前端估算价，估价与单价未知停问归主进程） | **`1.0 不要了`** | 遵循 `05`/`06` 契约由主进程 `MainBudgetGuard` 统一核价与确认 |
+| 57 | `src/renderer-v2/features/video-studio/prices.ts:126` | `useVideoStudioPriceList` | WeakMap 10min 缓存服务端价目表在前端估算旧分镜视频费用 | 无（1.0 已取消费用预估与花前确认卡，由站点直返余额不足错误） | **`1.0 不要了`** | 对齐 `05 §7` 与 `#8039116539`：1.0 不预估费用也不做花前确认，余额不足由站点返回错误（旧页 `useVideoStudioPriceList` 不带进新界面） |
 | 58 | `src/renderer-v2/features/video-studio/useVideoStudio.ts:503` | `useVideoStudio` | 旧分镜视频工作台生成/恢复/合成状态机与 `onAiVideoProgress` 监听 | 无（旧分镜页面退场，由新画布工作流替代） | **`1.0 不要了`** | 旧分镜页面退场（先落盘再扣费原则由新画布主进程账本继承） |
 | 59 | `src/renderer-v2/features/video-studio/useVideoStudioLibrary.ts:82` | `useVideoStudioLibrary` | 旧分镜工程列表读写、`400ms` 自动保存与 `pagehide`/退出刷盘 | 无（旧分镜工程不再写入新工程） | **`1.0 不要了`** | 对齐 `04 §5`：旧视频工程在 1.0 只读，不写回 |
 | 60 | `src/renderer-v2/features/video-studio/useVideoStudioLibrary.ts:309` | `useVideoStudioSession` | 管理多旧分镜项目后台挂载保活与项目级忙碌锁 | 无（旧分镜页面退场） | **`1.0 不要了`** | 同上 |
@@ -268,7 +268,7 @@ console.log({
 | 12 | `src/renderer-v2/features/app/useRelayRouteSync.ts:45` | `onRelayRouteChanged` | 监听 `network:relay-route-changed` 刷新设置与外部端；同站托管、线路已落定且实际地址确需变更时跟随地址（保留自选 Key） | 换线后工具配置未迁移或未弹出「需重开工具」提示 | **`搬进主进程`**（仅地址跟随进 `M1-04d`，登录/安装补钥另排；新界面留轻监听刷 UI 与重开提示） |
 | 13 | `src/renderer-v2/features/chat/api.ts:23` | `onAiChatStream` | 包装旧聊天文本流与出图状态推送 | 无（旧内置对话由 Orca 取代） | **`1.0 不要了`** |
 | 14 | `src/renderer-v2/features/chat/api.ts:47` | `onAiVideoProgress` | 包装旧聊天内生视频进度与 `unrecorded` 紧迫落盘 | 无（旧内置视频由新画布取代） | **`1.0 不要了`** |
-| 15 | `src/renderer-v2/features/chat/storage.ts:545` | `onAiChatHistoryFlushRequested` | 退出应用前刷出旧聊天未保存草稿并回执 `confirmAiChatHistoryFlushed` | ⚠️ **高危**：下线旧聊天而不清理主进程等待会导致每次关软件卡超时 | **`1.0 不要了`**（须与表 3.2 第 4 项同步清理主进程退出等待） |
+| 15 | `src/renderer-v2/features/chat/storage.ts:545` | `onAiChatHistoryFlushRequested` | 退出应用前刷出旧聊天未保存草稿并回执 `confirmAiChatHistoryFlushed` | 无卡死风险（最多等 1.5s 且窗口无应答不阻塞，已按 `#8029899686` 降为普通清理） | **`1.0 不要了`**（按表 3.2 第 4 项：谁删旧聊天页谁一起删 `chat-history-flush.ts` 握手） |
 | 16 | `src/renderer-v2/features/create/useCreateLibrary.ts:24` | `onAiAssetsChanged` | 资产生成/删除后经 120ms 防抖刷新旧创作作品列表 | 无（旧创作页退场；新画布可直接订阅同一事件更新资产区） | **`1.0 不要了`** |
 | 17 | `src/renderer-v2/features/health/HealthPage.tsx:542` | `onAccountSessionChanged` | 切换或退出账号时作废在途连接/Codex 验证请求并清空上次自检结论 | 切号后检查页仍显示上一账号的「验证通过」或慢回包串号 | **`新界面必须接`** |
 | 18 | `src/renderer-v2/features/settings/SettingsPage.tsx:328` | `onUpdateState` | 设置页同步主进程更新开关支持情况与「需管理员密码」提示 | 设置页内自动更新开关显隐与权限提示滞后 | **`新界面必须接`** |
@@ -304,7 +304,7 @@ console.log({
 | `App.tsx:336-344,402-405` `installGate` & `dataset.rendererReady` | 未登录/非订阅 `$0` 钱包拦安装并导登录或充值；渲染完成挂 `rendererReady='true'` | `$0` 客户空装工具引发退款；CI E2E 冒烟脚本死等超时 | **`新界面必须接`** |
 | `App.tsx:748-822` `<RequiredUpdateGate>` / `<StartupNotices>` / 业务弹窗群 | `required-update.ts:37-47` 五类放行分支、强更三按 Esc 锁门（`askIfInstalling: true` + `postponed` 恢复按钮）、维护（角落与登录框 L697 均可见）/已知问题/倒数卡、Login/Auth/客服（仅固定链接）/Node/3010 重启弹窗 | 紧急版本止血门误拦或失效、维护提示缺位或弹窗按钮卡死 | **`新界面必须接`**（随新外壳弹窗体系逐项映射承接） |
 | `App.tsx:674-693,306,479-480` 旧 `StartGuide` / `tourDeferred` | v2 旧版 4 步向导、聚焦补放旧首页气泡导览 | 无（1.0 全新工作台布局，旧首页气泡无效） | **`1.0 不要了`** |
-| `App.tsx:238-242,584,731` 旧加速入口 & `507,517` 旧聊天刷盘/迁移 | 原全平台已停用加速页/弹窗 + 旧聊天退出刷盘与作品迁移 `flushSync` | 下线旧聊天时须按表 3.2 第 4 项摘除主进程等待 | **`1.0 不要了`** |
+| `App.tsx:238-242,584,731` 旧加速入口 & `507,517` 旧聊天刷盘/迁移 | 原全平台已停用加速页/弹窗 + 旧聊天退出刷盘与作品迁移 `flushSync` | 下线旧聊天时按表 3.2 第 4 项及 `#8029899686` 降为普通清理，谁删旧聊天页谁顺手摘除 `chat-history-flush.ts` 等待 | **`1.0 不要了`** |
 | `features/tools/account-bootstrap.ts` & `source-marker.ts` | 登录/恢复/换组/断网恢复（`online-resync` + `useAccountBootstrap:235-264`）配 Key 规划、`staleAccountKeys`、`localStorage` 手动标记（地址跟随仅限同站托管/线路落定/地址确需变更且保留自选 Key，归 `M1-04d`） | 客户核心开箱即用链路断掉 | **`搬进主进程`**（表 3.2 第 1 项，含 `source-marker` 迁移；地址跟随归 `M1-04d`） |
 | `features/tools/Home.tsx:833,802` 焦点重刷最近会话 & `resumeRecent` | 窗口回前台重读 `provider-sessions:list`（60s TTL）；点「继续对话」前复核防误续刚聊完的新对话 | 从终端切回显示旧记录，或误接错误对话 | **`新界面必须接`** |
 | `features/tools/Home.tsx:725-761,983-1825` 余额用量关联 & 全套工具自修分发 | `balanceUsage` + 7 日自然日 `weekSpend` 缓存算可用天数；Hooks 自修一次性 Toast 去重；故障修复/CC Switch/非星芒重装/画图技能升级/运行环境检测 | 余额可用天数失真、工具故障找不到一键修复与托管重装出路 | **`新界面必须接`**（**仅工具中心业务状态机必接**；Hero 大卡、2 槽配额、微聚光灯、「运行第一条命令」、推荐井、L927 收起横幅定时属 **`1.0 不要了`**） |
@@ -313,7 +313,7 @@ console.log({
 | `features/auth/StartGuide.tsx` & `Welcome.tsx` | v2 旧 4 步命令行向导与星空星轨未登录页（含失焦停动画与 `MutationObserver`） | 无（由 1.0 新工作台未登录入口与新引导替代） | **`1.0 不要了`** |
 | `features/shell/OfflineBanner.tsx` & `online-status.ts` | 真断网/坏代理/代理认证/校园网门户 5 态判定，顶栏显示设置与重检入口 | 离线/校园网时全应用盲等超时 | **`新界面必须接`** |
 | `features/shell/Announcement.tsx`（含 `newapi-announcements.ts` / `promo-announcements.ts`） | 公告中心 UI、`NativeAnnouncementFrame` HTML/SVG 严格消毒与图片代理 + 后台拉取/北京时间活动解析/系统通知（**本地已读 `account:sync-local-notice-reads` 已交主进程持久化，远端已读 `account:mark-notice-read` 单独处理**） | 后台漏通知、客服收不到促销公告、直接渲染 HTML 引入 XSS 风险 | **展示/安全消毒层与已读调用 `新界面必须接`**；**后台拉取、活动解析与原前端去重 `搬进主进程`**（表 3.2 第 6 项）；L1128 Popover 退场实现 **`1.0 不要了`** |
-| `features/shell/Shell.tsx` | 顶栏/状态栏业务状态（余额、健康灯、遥控中、更新、网络位置）、后台胶囊（L395）、快捷键（`Alt+←`/`Ctrl+K`/`/`）；旧双段导航与加速口令兑换（L476） | 丢失全局状态可见性与快捷键；加速口令兑换已随加速停用 | **业务状态入口、后台胶囊与快捷键 `新界面必须接`**；**旧双段导航/窄窗展开/滚顶记忆/`Coachmark` 与加速口令兑换 `1.0 不要了`** |
+| `features/shell/Shell.tsx` | 顶栏/状态栏业务状态（余额、健康灯、遥控中、更新、网络位置按需手动检查）、后台胶囊（L395）、快捷键（`Alt+←`/`Ctrl+K`/`/`）；旧双段导航与加速口令兑换（L476） | 丢失全局状态可见性与快捷键；加速口令兑换已随加速停用；网络位置按表 3.2 第 10 项与 `#8029899686` 仅保留客户手动点检查时查一次 | **业务状态入口、手动点检网络位置、后台胶囊与快捷键 `新界面必须接`**；**旧双段导航/窄窗展开/滚顶记忆/`Coachmark`、开机自动查网络位置与加速口令兑换 `1.0 不要了`** |
 | `features/account/AccountOverview.tsx`, `AccountUsage.tsx`, `AccountSecurity.tsx`, `ToolKeyLimits.tsx`, `AccountRecharge.tsx`, `AccountOrders` | 概览、用量明细/价目表/任务表、改密与设备下线、工具限额、充值档位/兑码/买订阅/扣费顺序/开票/订单搜索（L277 前台 60s 保鲜 + L1330 订单刷新）；**在线支付/余额购/兑换码开通订阅后，仅历史站切订阅分组 Key、星芒站刷新并提示扣费顺序** | 商业充值、订阅、发票、账单核对与密钥安全管理瘫痪 | **全部业务页与订单/保鲜监听 `新界面必须接`**；**`AccountRecharge` 支付终态缓冲与历史站订阅切 Key `搬进主进程`**（表 3.1 第 2 项）；`AccountUsage` L781 刷新表格 diff 通知与 `CopyActionButton` **`1.0 不要了`** |
 | `pages-account.tsx` (`AccountPage`/`AccountKeys`/`AccountInvite`) | 密钥 CRUD/防覆盖先读再改/显隐/复制 1 分钟清/配置到 CLI/邀请返利与转余额；L969-971 弹框内 30s 刷新分组防静默漂移；L435 对账纠偏；L1543 撤销后自动换 Key | 密钥、邀请返利、分组安全失灵；撤销在用 Key 后挂死 CLI | **界面能力与分组弹框刷新 `新界面必须接`**；**L435 对账与 L1543 撤销换新编排 `搬进主进程`**（表 3.1 第 3 项 + 表 3.2 第 3 项） |
 | `features/settings/SettingsPage.tsx` & `VersionCard.tsx` & `CodexRemotePage.tsx` | 8 大设置分组（外观/启动/工具边界与长期嘱咐/线路镜像/通知/CLI 备份与空间清理/日志隐私/版本关于）、软件更新卡片、飞书与微信手机遥控配置（含 `codex-remote` 全部操作） | 系统设置、CLI 备份、更新安装、飞书/微信遥控彻底不可配 | **核心设置/更新/遥控 `新界面必须接`**；**L510 `closeBehavior` 与微信扫码轮询 `搬进主进程`**；**旧聊天作品迁移导入与 L423 胶囊动效 `1.0 不要了`** |
@@ -329,4 +329,4 @@ console.log({
 
 - 本文档严格执行「只盘点不写代码、不画界面布局」边界，仅新增 [docs/1.0/14-renderer-duties.md](14-renderer-duties.md)。
 - 全部 **31** 个 `use*.ts(x)` 文件、**68** 个导出 `use*` Hook、**44** 处定时器、**36** 处 Preload `on*` 事件订阅（覆盖 **29/29** 通道）及根入口/页面职责已全部实名入表且与 §1.1 脚本实跑结果完全吻合。
-- 归属「搬进主进程」的职责已全部区分为 **6 项已有任务关联**（§3.1）与 **9 项待排单迁移 + 1 项主进程退出等待摘除**（§3.2），供 `Nova` 排单与 `W` 实施 `M1-04d` 参考。
+- 归属「搬进主进程」的职责已全部区分为 **6 项已有任务关联**（§3.1）与 **8 项待排单主进程迁移 + 1 项随删旧页普通清理 + 1 项 1.0 不做**（§3.2，已同步 `#8029899686` 改判），供 `Nova` 排单与 `W` 实施 `M1-04d` 参考。

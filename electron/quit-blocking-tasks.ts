@@ -3,6 +3,7 @@ import { externalClientNames, isExternalToolId } from './external-client-contrac
 import type { InstallationQueueSnapshot } from './installation-queue'
 import type { RendererRestartWork } from './ipc-contract'
 import { updateInstallLaunchTimeoutCode, type UpdateSnapshot } from './updater'
+import { isUpdateBelowRequiredVersion } from './versions'
 
 export interface InterruptibleInstallTask {
   /** 队列 key，只用于日志与测试，不面向用户。 */
@@ -236,6 +237,7 @@ export interface InstallableUpdateOnQuit {
  */
 export function resolveInstallableUpdateOnQuit(snapshot: UpdateSnapshot): InstallableUpdateOnQuit | null {
   if (snapshot.phase !== 'downloaded' || snapshot.error || snapshot.development) return null
+  if (isUpdateBelowRequiredVersion(snapshot)) return null
   return { version: snapshot.availableVersion, rollback: snapshot.rollback === true }
 }
 

@@ -9,6 +9,8 @@ import { inspectIsoBmffMediaMetadata, readIsoBmffMetadataBoxes, readTopLevelBoxH
 import { indexOwnedAssetFiles, type AiAssetIndexEntry } from './ai-asset-index'
 import { OwnedAssetLocator } from './ai-asset-locator'
 import { missingAiAssetMessages } from './ai-asset-missing'
+import { assertRecoveryPath } from './recovery-files'
+import { assertMutableAssetId, hasRecoveryVideoPrefix, recoveryDeliveryId } from './recovery-video-id'
 import type { ByteRange } from './byte-range'
 
 const FILE_LABEL = 'AI 视频资产'
@@ -88,6 +90,10 @@ export interface AiVideoAssetStoreOptions {
   now?: () => Date
   randomBytes?: (size: number) => Buffer
   maximumVideoBytes?: number
+  /** Main process only. Recheck the active owner, original project, receipt, manifest and digest on every read. */
+  resolveRecoveryVideo?: (userId: number, deliveryId: string) => Promise<string>
+  /** Captures the session revision as well as the owner, so a re-login invalidates outstanding reads and dialogs. */
+  captureRecoveryAuthorization?: (userId: number) => () => void
   nativeOperations?: {
     selectSavePath(suggestedFileName: string): Promise<string | null>
     revealInFolder(filePath: string): void | Promise<void>
@@ -101,6 +107,33 @@ function assertUserId(value: number): void {
 
 function assertAssetId(value: string): void {
   if (typeof value !== 'string' || !ASSET_ID_PATTERN.test(value)) throw new Error('AI 视频资产标识无效')
+}
+
+function assertSameRecoveryVideo(expected: fs.BigIntStats, actual: fs.BigIntStats): void {
+  if (!actual.isFile() || actual.nlink !== 1n || actual.ino !== expected.ino || actual.dev !== expected.dev
+    || actual.size !== expected.size || actual.mtimeNs !== expected.mtimeNs || actual.ctimeNs !== expected.ctimeNs) {
+    throw videoReadFailed('找回的视频在读取过程中发生变化')
+  }
+}
+
+// Native Save As can also be invoked for a classic clip. Neither source may
+// overwrite a delivered file (including a different delivery) in the v1 tree.
+function assertVideoCopyDestination(target: string, original: fs.BigIntStats | undefined): void {
+  const resolved = resolveRelocatedPath(target)
+  if (/[\\/]recovered[\\/]v1[\\/][\da-f-]{36}[\\/]/i.test(resolved)) {
+    throw new Error('找回的视频为只读，请选择其他保存位置')
+  }
+  if (!original) return
+  // Case-folding filesystems and alternate spellings can name the same file.
+  let existing: fs.BigIntStats | undefined
+  try {
+    existing = fs.lstatSync(resolved, { bigint: true, throwIfNoEntry: false })
+  } catch (error) {
+    throw new Error('视频另存地址无效', { cause: error })
+  }
+  if (existing && existing.ino === original.ino && existing.dev === original.dev) {
+    throw new Error('找回的视频为只读，请选择其他保存位置')
+  }
 }
 
 function dateDirectoryName(date: Date): string {
@@ -246,7 +279,11 @@ async function writeExactly(handle: fs.promises.FileHandle, position: number, bu
  * bound; the read is rejected if the file changed while it ran. Whole-file and
  * ranged reads share this, so a ranged read never skips a check.
  */
-async function withVerifiedVideo<T>(requestedPath: string, maximumBytes: number, read: (handle: fs.promises.FileHandle, size: number) => Promise<T>): Promise<T> {
+async function withVerifiedVideo<T>(
+  requestedPath: string,
+  maximumBytes: number,
+  read: (handle: fs.promises.FileHandle, size: number, stats: fs.BigIntStats) => Promise<T>,
+): Promise<T> {
   // 「文档」被搬到别的盘时按实际位置核对，否则 realpath 与原路径永远对不上（relocated-folders.ts）。
   const filePath = resolveRelocatedPath(requestedPath)
   assertPlainVideoPath(filePath)
@@ -262,7 +299,7 @@ async function withVerifiedVideo<T>(requestedPath: string, maximumBytes: number,
       || current.dev !== before.dev || current.ino !== before.ino || !sameLocalPathIdentity(canonical, filePath)) {
       throw videoReadFailed('AI 视频资产文件在读取前发生变化')
     }
-    const result = await read(handle, Number(before.size))
+    const result = await read(handle, Number(before.size), before)
     const after = await handle.stat({ bigint: true })
     if (after.size !== before.size || after.mtimeNs !== before.mtimeNs || after.ctimeNs !== before.ctimeNs) {
       throw videoReadFailed('AI 视频资产文件在读取过程中发生变化')
@@ -293,15 +330,16 @@ async function readExactly(handle: fs.promises.FileHandle, position: number, len
  * The ranged counterpart of readBoundedVideo: the same checks, the same MP4
  * signature check on the file's first bytes, then only the selected range.
  */
-async function readBoundedVideoRange(requestedPath: string, maximumBytes: number, select: (totalBytes: number) => ByteRange | null): Promise<{ totalBytes: number, bytes: Buffer }> {
-  return withVerifiedVideo(requestedPath, maximumBytes, async (handle, totalBytes) => {
-    inspectMp4Video(await readExactly(handle, 0, Math.min(16, totalBytes)))
-    const range = select(totalBytes)
-    if (range && (!Number.isSafeInteger(range.start) || !Number.isSafeInteger(range.end) || range.start < 0 || range.end < range.start || range.end >= totalBytes)) {
-      throw new Error('AI 视频资产读取范围无效')
-    }
-    return { totalBytes, bytes: range ? await readExactly(handle, range.start, range.end - range.start + 1) : Buffer.alloc(0) }
-  })
+async function readVideoRange(handle: fs.promises.FileHandle, totalBytes: number, select: (totalBytes: number) => ByteRange | null): Promise<AiVideoOwnedRangeRead> {
+  inspectMp4Video(await readExactly(handle, 0, Math.min(16, totalBytes)))
+  const range = select(totalBytes)
+  if (range && (!Number.isSafeInteger(range.start) || !Number.isSafeInteger(range.end) || range.start < 0 || range.end < range.start || range.end >= totalBytes)) {
+    throw new Error('AI 视频资产读取范围无效')
+  }
+  return {
+    asset: { mimeType: 'video/mp4' }, totalBytes,
+    bytes: range ? await readExactly(handle, range.start, range.end - range.start + 1) : Buffer.alloc(0),
+  }
 }
 
 export class AiVideoAssetStore {
@@ -310,6 +348,8 @@ export class AiVideoAssetStore {
   private readonly randomBytes: (size: number) => Buffer
   private readonly maximumVideoBytes: number
   private readonly nativeOperations: AiVideoAssetStoreOptions['nativeOperations']
+  private readonly resolveRecoveryVideo: AiVideoAssetStoreOptions['resolveRecoveryVideo']
+  private readonly captureRecoveryAuthorization: AiVideoAssetStoreOptions['captureRecoveryAuthorization']
   private readonly locator: OwnedAssetLocator
 
   constructor(options: AiVideoAssetStoreOptions) {
@@ -319,6 +359,8 @@ export class AiVideoAssetStore {
     this.randomBytes = options.randomBytes ?? nodeRandomBytes
     this.maximumVideoBytes = options.maximumVideoBytes ?? DEFAULT_MAXIMUM_VIDEO_BYTES
     this.nativeOperations = options.nativeOperations
+    this.resolveRecoveryVideo = options.resolveRecoveryVideo
+    this.captureRecoveryAuthorization = options.captureRecoveryAuthorization
     if (!Number.isSafeInteger(this.maximumVideoBytes) || this.maximumVideoBytes < 1
       || this.maximumVideoBytes > DEFAULT_MAXIMUM_VIDEO_BYTES) throw new Error('AI 视频大小上限配置无效')
   }
@@ -363,6 +405,7 @@ export class AiVideoAssetStore {
     assertUserId(userId)
     const assetId = this.randomBytes(32).toString('base64url')
     assertAssetId(assetId)
+    assertMutableAssetId(assetId)
     const fileName = `xingmang-${assetId}.mp4`
     const accountRoot = path.join(this.outputRoot, `user-${userId}`)
     const directory = path.join(accountRoot, dateDirectoryName(this.now()))
@@ -500,6 +543,7 @@ export class AiVideoAssetStore {
   ): Promise<AiStoredVideoAsset> {
     const assetId = preferredAssetId ?? this.randomBytes(32).toString('base64url')
     assertAssetId(assetId)
+    assertMutableAssetId(assetId)
     if (preferredAssetId) {
       const existing = await this.readMatchingContent(userId, assetId, bytes)
       if (existing) return existing
@@ -559,37 +603,76 @@ export class AiVideoAssetStore {
     }
   }
 
-  async readOwnedMetadata(userId: number, assetId: string): Promise<AiStoredVideoAsset> {
+  // A recovered location is not an entry in the classic library. Never put it
+  // in the locator, reuse it on another request, or return it to the renderer.
+  private async withOwnedVideo<T>(
+    userId: number,
+    assetId: string,
+    read: (handle: fs.promises.FileHandle, size: number, filePath: string, original?: fs.BigIntStats) => Promise<T>,
+  ): Promise<T> {
     assertUserId(userId)
     assertAssetId(assetId)
-    const filePath = await this.locateOwned(userId, assetId)
+    const recovery = hasRecoveryVideoPrefix(assetId)
+    const assertCurrent = recovery ? this.captureRecoveryAuthorization?.(userId) : undefined
+    let filePath: string
+    let original: fs.BigIntStats | undefined
+    if (recovery) {
+      const deliveryId = recoveryDeliveryId(assetId)
+      if (!deliveryId || !this.resolveRecoveryVideo) throw new Error(MISSING_ASSET_MESSAGE)
+      try {
+        filePath = await this.resolveRecoveryVideo(userId, deliveryId)
+        assertCurrent?.()
+        if (path.extname(filePath) !== '.mp4') throw new Error('找回的视频文件格式无效')
+        assertRecoveryPath(filePath)
+        original = fs.lstatSync(filePath, { bigint: true })
+      } catch (error) {
+        assertCurrent?.()
+        throw videoReadFailed(error)
+      }
+    } else {
+      filePath = await this.locateOwned(userId, assetId)
+    }
     try {
-      const metadata = await withVerifiedVideo(filePath, this.maximumVideoBytes, inspectMp4VideoMetadataFromHandle)
-      return { assetId, localUrl: `xingmang-asset://video/${assetId}`, mimeType: 'video/mp4', fileName: path.basename(filePath), ...metadata }
+      const result = await withVerifiedVideo(filePath, this.maximumVideoBytes, (handle, size, stats) => {
+        assertCurrent?.()
+        if (original) assertSameRecoveryVideo(original, stats)
+        return read(handle, size, filePath, original)
+      })
+      if (original) {
+        assertRecoveryPath(filePath)
+        assertSameRecoveryVideo(original, fs.lstatSync(filePath, { bigint: true }))
+      }
+      assertCurrent?.()
+      return result
     } catch (error) {
+      if (original) {
+        assertCurrent?.()
+        if (error instanceof Error && 'code' in error) throw videoReadFailed(error)
+      }
       throw this.missingIfGone(assetId, error)
     }
   }
 
+  async readOwnedMetadata(userId: number, assetId: string): Promise<AiStoredVideoAsset & { createdAt?: string }> {
+    return this.withOwnedVideo(userId, assetId, async (handle, size, filePath, original) => ({
+      assetId, localUrl: `xingmang-asset://video/${assetId}`, mimeType: 'video/mp4' as const, fileName: path.basename(filePath),
+      ...(original ? { createdAt: original.birthtime.toISOString() } : {}),
+      ...await inspectMp4VideoMetadataFromHandle(handle, size),
+    }))
+  }
+
+  private readOwnedBytes(userId: number, assetId: string) {
+    return this.withOwnedVideo(userId, assetId, async (handle, size, filePath, original) => {
+      const bytes = await readExactly(handle, 0, size)
+      inspectMp4Video(bytes)
+      return { bytes, fileName: path.basename(filePath), original }
+    })
+  }
+
   async readOwned(userId: number, assetId: string): Promise<AiVideoOwnedAssetRead> {
-    assertUserId(userId)
-    assertAssetId(assetId)
-    const filePath = await this.locateOwned(userId, assetId)
-    let bytes: Buffer
-    try {
-      bytes = await readBoundedVideo(filePath, this.maximumVideoBytes)
-    } catch (error) {
-      throw this.missingIfGone(assetId, error)
-    }
-    inspectMp4Video(bytes)
+    const { bytes, fileName } = await this.readOwnedBytes(userId, assetId)
     return {
-      asset: {
-        assetId,
-        localUrl: `xingmang-asset://video/${assetId}`,
-        mimeType: 'video/mp4',
-        fileName: path.basename(filePath),
-        ...inspectMp4VideoMetadata(bytes),
-      },
+      asset: { assetId, localUrl: `xingmang-asset://video/${assetId}`, mimeType: 'video/mp4', fileName, ...inspectMp4VideoMetadata(bytes) },
       bytes,
     }
   }
@@ -601,14 +684,7 @@ export class AiVideoAssetStore {
    * file checks are the ones readOwned applies; no metadata is parsed.
    */
   async readOwnedRange(userId: number, assetId: string, select: (totalBytes: number) => ByteRange | null): Promise<AiVideoOwnedRangeRead> {
-    assertUserId(userId)
-    assertAssetId(assetId)
-    const filePath = await this.locateOwned(userId, assetId)
-    try {
-      return { asset: { mimeType: 'video/mp4' }, ...await readBoundedVideoRange(filePath, this.maximumVideoBytes, select) }
-    } catch (error) {
-      throw this.missingIfGone(assetId, error)
-    }
+    return this.withOwnedVideo(userId, assetId, (handle, size) => readVideoRange(handle, size, select))
   }
 
   /**
@@ -618,6 +694,12 @@ export class AiVideoAssetStore {
    * the main process: no renderer ever receives one.
    */
   async resolveOwnedFilePath(userId: number, assetId: string): Promise<string> {
+    if (hasRecoveryVideoPrefix(assetId)) {
+      return this.withOwnedVideo(userId, assetId, async (handle, size, filePath) => {
+        inspectMp4Video(await readExactly(handle, 0, Math.min(16, size)))
+        return filePath
+      })
+    }
     assertUserId(userId)
     assertAssetId(assetId)
     const filePath = await this.locateOwned(userId, assetId)
@@ -652,6 +734,7 @@ export class AiVideoAssetStore {
   }
 
   async removeOwned(userId: number, assetId: string): Promise<void> {
+    assertMutableAssetId(assetId)
     const filePath = await this.resolveOwnedFilePath(userId, assetId)
     await readBoundedVideo(filePath, this.maximumVideoBytes)
     await removeSafeDataFile(filePath, FILE_LABEL)
@@ -660,13 +743,16 @@ export class AiVideoAssetStore {
 
   async listOwnedIndex(userId: number): Promise<AiAssetIndexEntry[]> {
     assertUserId(userId)
-    return indexOwnedAssetFiles({
+    const entries = await indexOwnedAssetFiles({
       accountRoot: path.join(this.outputRoot, `user-${userId}`),
       mediaType: 'video',
       filePattern: /^xingmang-([A-Za-z0-9_-]{43})\.(mp4)$/,
       label: FILE_LABEL,
-      onFile: (assetId, filePath) => this.locator.remember(userId, assetId, filePath),
+      onFile: (assetId, filePath) => {
+        if (!hasRecoveryVideoPrefix(assetId)) this.locator.remember(userId, assetId, filePath)
+      },
     })
+    return entries.filter(({ assetId }) => !hasRecoveryVideoPrefix(assetId))
   }
 
   async listOwned(userId: number, maximum = 500): Promise<AiStoredVideoAssetListItem[]> {
@@ -693,7 +779,7 @@ export class AiVideoAssetStore {
       if (files.length > 4_096) throw new Error('AI 视频资产目录条目过多')
       for (const file of files.sort((left, right) => right.name.localeCompare(left.name))) {
         const match = file.name.match(/^xingmang-([A-Za-z0-9_-]{43})\.mp4$/)
-        if (!match || !file.isFile() || file.isSymbolicLink()) continue
+        if (!match || hasRecoveryVideoPrefix(match[1]) || !file.isFile() || file.isSymbolicLink()) continue
         try {
           const filePath = path.join(directory, file.name)
           const bytes = await readBoundedVideo(filePath, this.maximumVideoBytes)
@@ -726,33 +812,65 @@ export class AiVideoAssetStore {
   /** suggestedFileName 只是系统对话框里的默认文件名（调用方先洗干净），存到哪儿由用户在对话框里点。 */
   async saveAs(userId: number, assetId: string, authorize?: () => void | Promise<void>, suggestedFileName?: string): Promise<boolean> {
     if (!this.nativeOperations) throw new Error('当前环境不支持视频另存为')
-    const owned = await this.readOwned(userId, assetId)
-    const target = await this.nativeOperations.selectSavePath(suggestedFileName ?? owned.asset.fileName)
+    const recovery = hasRecoveryVideoPrefix(assetId)
+    const assertCurrent = recovery ? this.captureRecoveryAuthorization?.(userId) : undefined
+    // A dialog may stay open while another version moves or deletes this
+    // delivery. Verify before showing it, then read the current receipt anew.
+    const classic = recovery ? null : await this.readOwnedBytes(userId, assetId)
+    const fileName = classic?.fileName ?? path.basename(await this.resolveOwnedFilePath(userId, assetId))
+    assertCurrent?.()
+    const target = await this.nativeOperations.selectSavePath(suggestedFileName ?? fileName)
     if (!target) return false
     await authorize?.()
+    assertCurrent?.()
     if (!path.isAbsolute(target) || target.includes('\0')) throw new Error('视频另存地址无效')
-    await writeAtomicSafeBinaryFile(target, owned.bytes, '视频另存文件', { mode: SAVED_COPY_FILE_MODE })
-      .catch((error: unknown) => { throw new Error('视频另存失败，请检查目标目录写入权限', { cause: error }) })
+    const { bytes, original } = classic ?? await this.readOwnedBytes(userId, assetId)
+    const beforeReplace = () => {
+      assertCurrent?.()
+      assertVideoCopyDestination(target, original)
+    }
+    beforeReplace()
+    await writeAtomicSafeBinaryFile(target, bytes, '视频另存文件', { mode: SAVED_COPY_FILE_MODE, beforeReplace })
+      .catch((error: unknown) => {
+        assertCurrent?.()
+        throw new Error('视频另存失败，请检查目标目录写入权限', { cause: error })
+      })
+    assertCurrent?.()
     return true
   }
 
   async revealInFolder(userId: number, assetId: string, authorize?: () => void | Promise<void>): Promise<void> {
     if (!this.nativeOperations) throw new Error('当前环境不支持在文件夹中定位')
-    await this.readOwnedMetadata(userId, assetId)
+    const recovery = hasRecoveryVideoPrefix(assetId)
+    const assertCurrent = recovery ? this.captureRecoveryAuthorization?.(userId) : undefined
+    if (!recovery) await this.readOwnedMetadata(userId, assetId)
     // The path handed to the OS gets the same checks as every other one,
     // instead of a second pass over the date folders with a synchronous
     // exists check in each.
     const filePath = await this.resolveOwnedFilePath(userId, assetId)
     await authorize?.()
+    assertCurrent?.()
     await this.nativeOperations.revealInFolder(filePath)
   }
 
   async contextMenu(userId: number, assetId: string, authorize?: () => void | Promise<void>): Promise<void> {
     if (!this.nativeOperations) throw new Error('当前环境不支持视频右键菜单')
+    const assertCurrent = hasRecoveryVideoPrefix(assetId) ? this.captureRecoveryAuthorization?.(userId) : undefined
     await this.readOwnedMetadata(userId, assetId)
+    assertCurrent?.()
     await this.nativeOperations.showContextMenu([
-      { id: 'save-as', label: '视频另存为', run: async () => { await this.saveAs(userId, assetId, authorize) } },
-      { id: 'reveal-in-folder', label: '在文件夹中显示', run: () => this.revealInFolder(userId, assetId, authorize) },
+      {
+        id: 'save-as', label: '视频另存为', run: async () => {
+          assertCurrent?.()
+          await this.saveAs(userId, assetId, authorize)
+        },
+      },
+      {
+        id: 'reveal-in-folder', label: '在文件夹中显示', run: async () => {
+          assertCurrent?.()
+          await this.revealInFolder(userId, assetId, authorize)
+        },
+      },
     ])
   }
 }

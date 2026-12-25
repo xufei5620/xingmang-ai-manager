@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import fc from 'fast-check'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AI_IMAGE_KEPT_IN_MEMORY_ERROR_CODE, AI_IMAGE_KEPT_UNSAVED_ERROR_CODE, AiAssetStore, type AiImageKeptPlace, type AiStoredAsset } from './ai-asset-store'
 import {
@@ -386,6 +387,200 @@ describe('AiUnsavedImageStash', () => {
     })
     expect(unsavedImageLogEntry({ kind: 'dropped', userId: 42, bytes: 24 }).event).toBe('asset.unsaved.dropped')
     expect(unsavedImageLogEntry({ kind: 'restore-failed', userId: 42, place: 'disk', error: diskFull() }).level).toBe('warn')
+  })
+})
+
+describe('AiUnsavedImageStash with cross-version recovery', () => {
+  function guardedSetup() {
+    const fixture = setup()
+    const scheduled: Array<{ run: () => Promise<void>; delayMs: number }> = []
+    let user: number | null = 42
+    let revision = 0
+    let mode: 'classic' | 'review' | 'complete' = 'classic'
+    const recovery = {
+      currentUserId: () => user,
+      capture: (userId: number) => {
+        const captured = revision
+        return () => {
+          if (user !== userId || captured !== revision) throw new Error('stale session')
+        }
+      },
+      inspect: vi.fn(async (_userId: number) => mode),
+      flush: vi.fn(async (_userId: number) => mode),
+    }
+    const create = (maximumDiskBytes?: number) => new AiUnsavedImageStash({
+      root: fixture.root, target: fixture.library, recovery, maximumDiskBytes,
+      scheduleRetry: (run, delayMs) => { scheduled.push({ run, delayMs }) },
+    })
+    return {
+      ...fixture, create, scheduled, recovery,
+      signIn: (next: number | null) => { user = next; revision += 1 },
+      changeMode: (next: typeof mode) => { mode = next },
+    }
+  }
+
+  it('checks takeover on login and every timer without reading or deleting the legacy stash', async () => {
+    const { root, stash, outputRoot, create, changeMode, recovery, scheduled } = guardedSetup()
+    await stash.keep(42, png())
+    await stash.keep(7, png(7))
+    const readdir = vi.spyOn(fs.promises, 'readdir')
+    const guarded = create()
+    changeMode('review')
+    await expect(guarded.flush(7)).resolves.toBe(0)
+    await expect(guarded.flush(42)).resolves.toBe(0)
+    for (const minutes of [1, 5, 15, 30, 30]) {
+      expect(scheduled.map((timer) => timer.delayMs)).toEqual([minutes * 60_000])
+      await scheduled.shift()?.run()
+    }
+    changeMode('complete')
+    await scheduled.shift()?.run()
+    expect(scheduled).toEqual([])
+    expect(recovery.flush.mock.calls).toEqual(Array.from({ length: 7 }, () => [42]))
+    expect(readdir.mock.calls.every(([directory]) => !String(directory).startsWith(root + path.sep) && directory !== root)).toBe(true)
+    expect(fs.readFileSync(path.join(root, 'user-42', stashedImageFileName(png())))).toEqual(png())
+    expect(fs.readFileSync(path.join(root, 'user-7', stashedImageFileName(png(7))))).toEqual(png(7))
+    expect(libraryFiles(outputRoot, 42)).toEqual([])
+  })
+
+  it('retries only the current classic account and rechecks takeover before the next attempt', async () => {
+    const { root, stash, outputRoot, create, changeMode, scheduled } = guardedSetup()
+    await stash.keep(7, png(7))
+    const guarded = create()
+    const readdir = vi.spyOn(fs.promises, 'readdir')
+    await expect(guarded.keep(42, png())).resolves.toBe('disk')
+    expect(readdir.mock.calls.every(([directory]) => directory !== root && directory !== path.join(root, 'user-7'))).toBe(true)
+    expect(scheduled.map((timer) => timer.delayMs)).toEqual([60_000])
+    changeMode('complete')
+    await scheduled.shift()?.run()
+    expect(scheduled).toEqual([])
+    expect(libraryFiles(outputRoot, 42)).toEqual([])
+    expect(fs.existsSync(path.join(root, 'user-42', stashedImageFileName(png())))).toBe(true)
+    expect(libraryFiles(outputRoot, 7)).toEqual([])
+  })
+
+  it('preserves a new paid image after takeover across a restart independently of the old copy', async () => {
+    const { root, stash, outputRoot, create, changeMode } = guardedSetup()
+    await stash.keep(42, png())
+    changeMode('complete')
+    const readdir = vi.spyOn(fs.promises, 'readdir')
+    await expect(create().keep(42, png())).resolves.toBe('disk')
+    const restarted = create()
+    await expect(restarted.flush(42)).resolves.toBe(1)
+    await expect(restarted.flush(42)).resolves.toBe(0)
+    expect(readdir.mock.calls.every(([directory]) => directory !== root && !String(directory).startsWith(root + path.sep))).toBe(true)
+    expect(fs.readFileSync(path.join(root, 'user-42', stashedImageFileName(png())))).toEqual(png())
+    expect(libraryFiles(outputRoot, 42)).toHaveLength(1)
+  })
+
+  it('retains both memory and disk entries when a queued sign-in and timer outlive their session', async () => {
+    const { create, signIn, recovery, scheduled, outputRoot } = guardedSetup()
+    const guarded = create(24)
+    await expect(guarded.keep(42, png(1))).resolves.toBe('disk')
+    await expect(guarded.keep(42, png(2))).resolves.toBe('memory')
+    const queued = guarded.flush(42)
+    signIn(7)
+    signIn(42)
+    await expect(queued).resolves.toBe(0)
+    await scheduled.shift()?.run()
+    expect(recovery.flush).not.toHaveBeenCalled()
+    expect(libraryFiles(outputRoot, 42)).toEqual([])
+    await expect(guarded.flush(42)).resolves.toBe(2)
+    expect(libraryFiles(outputRoot, 42)).toHaveLength(2)
+    expect(scheduled).toEqual([])
+  })
+
+  it('does not delete a file or continue a batch if the session changes while storing', async () => {
+    const { root, stash, create, library, signIn, scheduled } = guardedSetup()
+    await stash.keep(42, png(1))
+    await stash.keep(42, png(2))
+    const guarded = create()
+    const store = vi.spyOn(library, 'storeLocalFile').mockImplementationOnce(async () => {
+      signIn(null)
+      signIn(42)
+      return { assetId: 'x'.repeat(43) } as AiStoredAsset
+    })
+    await expect(guarded.flush(42)).resolves.toBe(0)
+    expect(store).toHaveBeenCalledTimes(1)
+    expect(fs.readdirSync(path.join(root, 'user-42'))).toHaveLength(2)
+    expect(scheduled).toEqual([])
+    await expect(guarded.flush(42)).resolves.toBe(2)
+  })
+
+  it('leaves the legacy copy in place if takeover starts during a classic import', async () => {
+    const { root, stash, create, changeMode, library, scheduled } = guardedSetup()
+    await stash.keep(42, png())
+    await stash.keep(42, png(6))
+    const store = vi.spyOn(library, 'storeLocalFile').mockImplementationOnce(async () => {
+      changeMode('review')
+      return { assetId: 'x'.repeat(43) } as AiStoredAsset
+    })
+    await expect(create().flush(42)).resolves.toBe(0)
+    expect(store).toHaveBeenCalledTimes(1)
+    expect(fs.readdirSync(path.join(root, 'user-42'))).toHaveLength(2)
+    expect(scheduled.map(({ delayMs }) => delayMs)).toEqual([60_000])
+  })
+
+  it('keeps the known disk budget across takeover and lets a new session schedule its own retry', async () => {
+    const { root, outputRoot, create, signIn, changeMode, recovery, scheduled } = guardedSetup()
+    const guarded = create(48)
+    await expect(guarded.keep(42, png(1))).resolves.toBe('disk')
+    changeMode('review')
+    await expect(guarded.keep(42, png(2))).resolves.toBe('disk')
+    await expect(guarded.keep(42, png(3))).resolves.toBe('memory')
+    signIn(7)
+    await expect(guarded.keep(7, png(7))).resolves.toBe('memory')
+    expect(scheduled.map(({ delayMs }) => delayMs)).toEqual([60_000, 60_000])
+    await scheduled.shift()?.run()
+    expect(recovery.flush).not.toHaveBeenCalled()
+    await scheduled.shift()?.run()
+    expect(recovery.flush.mock.calls).toEqual([[7]])
+    expect(libraryFiles(outputRoot, 7)).toHaveLength(1)
+    expect(libraryFiles(outputRoot, 42)).toEqual([])
+    signIn(42)
+    changeMode('complete')
+    await expect(guarded.flush(42)).resolves.toBe(2)
+    expect(fs.readdirSync(path.join(root, 'user-42'))).toEqual([stashedImageFileName(png(1))])
+  })
+
+  it('does not accept a same-named but corrupt copy as durable storage for a paid image', async () => {
+    const { root, create, changeMode, outputRoot } = guardedSetup()
+    changeMode('complete')
+    const directory = path.join(`${root}-after-takeover`, 'user-42')
+    fs.mkdirSync(directory, { recursive: true })
+    const other = path.join(directory, stashedImageFileName(png(1)))
+    fs.writeFileSync(other, png(2))
+    const guarded = create()
+    await expect(guarded.keep(42, png(1))).resolves.toBe('memory')
+    await expect(guarded.flush(42)).resolves.toBe(1)
+    expect(libraryFiles(outputRoot, 42)).toHaveLength(1)
+    expect(fs.readFileSync(other)).toEqual(png(2))
+  })
+
+  it('invalidates queued work across arbitrary sign-in changes, including re-login as the same owner', async () => {
+    const { create, signIn, recovery } = guardedSetup()
+    const guarded = create()
+    await fc.assert(fc.asyncProperty(fc.array(fc.option(fc.integer({ min: 1 })), { minLength: 1, maxLength: 8 }), async (users) => {
+      const queued = guarded.flush(42)
+      for (const user of users) signIn(user)
+      signIn(42)
+      await expect(queued).resolves.toBe(0)
+      expect(recovery.flush).not.toHaveBeenCalled()
+    }))
+  })
+
+  it('fails closed on an unavailable guard, then recovers on a fresh check', async () => {
+    const { root, stash, create, recovery, scheduled, outputRoot } = guardedSetup()
+    await stash.keep(42, png())
+    const guarded = create()
+    recovery.inspect.mockRejectedValueOnce(new Error('unavailable'))
+    await expect(guarded.keep(42, png(8))).resolves.toBe('memory')
+    recovery.flush.mockRejectedValueOnce(new Error('unavailable'))
+    await scheduled.shift()?.run()
+    expect(fs.readdirSync(path.join(root, 'user-42'))).toEqual([stashedImageFileName(png())])
+    expect(scheduled.map((timer) => timer.delayMs)).toEqual([300_000])
+    await scheduled.shift()?.run()
+    expect(libraryFiles(outputRoot, 42)).toHaveLength(2)
+    expect(scheduled).toEqual([])
   })
 })
 
