@@ -105,6 +105,7 @@ describe('atlas-rebuild context recreation', () => {
       await vi.advanceTimersByTimeAsync(16)
       expect(attaches.count).toBe(frame)
     }
+    expect(fakes.every((fake) => fake.raw.webglAddon)).toBe(true)
   })
 
   it('creates no context while the user types, clicks or scrolls, then resumes', async () => {
@@ -123,6 +124,7 @@ describe('atlas-rebuild context recreation', () => {
     expect(attaches.count).toBe(2)
     await vi.advanceTimersByTimeAsync(16)
     expect(attaches.count).toBe(3)
+    expect(fakes.every((fake) => fake.raw.webglAddon)).toBe(true)
   })
 
   it('decides each pane on its own frame: hidden ones drop their context, one revealed meanwhile gets a new one', async () => {
@@ -140,6 +142,7 @@ describe('atlas-rebuild context recreation', () => {
     expect(hidden.raw.webglAddon).toBeNull()
     expect(revealed.raw.webglAddon).toBeTruthy()
     expect(attaches.count).toBe(2)
+    expect(shown.raw.webglAddon).toBeTruthy()
   })
 
   it('lets panes behind one mid synchronized-output frame go first, and recreates it once its frame closes', async () => {
@@ -157,6 +160,8 @@ describe('atlas-rebuild context recreation', () => {
     framed.raw.terminal.modes.synchronizedOutputMode = false
     await vi.advanceTimersByTimeAsync(300)
     expect(attaches.count).toBe(2)
+    expect(framed.raw.webglAddon).toBeTruthy()
+    expect(plain.raw.webglAddon).toBeTruthy()
   })
 
   it('never paints a pane mid-frame: after 10 s of an open frame it keeps its old context and the queue ends', async () => {
@@ -183,6 +188,7 @@ describe('atlas-rebuild context recreation', () => {
     parked.resume?.()
     await vi.advanceTimersByTimeAsync(16 * 2)
     expect(attaches.count).toBe(3)
+    expect(fakes.every((fake) => fake.raw.webglAddon)).toBe(true)
   })
 
   it('runs overlapping rebuilds through one queue: still one context per frame', async () => {
@@ -194,6 +200,8 @@ describe('atlas-rebuild context recreation', () => {
       await vi.advanceTimersByTimeAsync(16)
       expect(attaches.count).toBe(frame)
     }
+    expect(first.every((fake) => fake.raw.webglAddon)).toBe(true)
+    expect(second.every((fake) => fake.raw.webglAddon)).toBe(true)
   })
 
   it.each([300, 3_000])(
@@ -210,6 +218,7 @@ describe('atlas-rebuild context recreation', () => {
       }
       await vi.advanceTimersByTimeAsync(16)
       expect(verdicts).toBe(1)
+      expect(fakes.at(-1)?.raw.webglAddon).toBeTruthy()
     }
   )
 
@@ -220,5 +229,6 @@ describe('atlas-rebuild context recreation', () => {
     lost.raw.webglAddon = null
     await vi.advanceTimersByTimeAsync(16 * 4)
     expect(attaches.count).toBe(1)
+    expect(first.raw.webglAddon).toBeTruthy()
   })
 })

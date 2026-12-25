@@ -4,7 +4,7 @@ CLI 提供工作台本地服务端与构建入口，通过 `workbench` 复用画
 
 ## 从源码启动（在仓库根目录）
 
-需要 Node.js 22 或更高版本与 `pnpm@12.6.0`：
+需要 Node.js 22 或更高版本与 `pnpm@12.18.0`：
 
 ```bash
 pnpm install --frozen-lockfile

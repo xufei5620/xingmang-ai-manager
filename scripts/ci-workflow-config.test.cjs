@@ -397,7 +397,7 @@ test('splitting the Windows job did not drop a suite it used to run', () => {
   const scripts = packageJson.scripts
   const shardCommands = windowsShardCommands()
 
-  assert.equal(scripts['test:vitest'], 'vitest run electron src --no-file-parallelism --testTimeout=30000')
+  assert.equal(scripts['test:vitest'], 'vitest run electron src xingmang/panels --no-file-parallelism --testTimeout=30000')
   assert.equal(scripts.test, 'npm run test:vitest && npm run test:scripts && npm run test:browser')
   assert.equal(scripts['test:v2'], 'npm run test:v2:vitest && npm run test:v2:browser')
 
@@ -864,7 +864,7 @@ test('the advisory job caches nothing because it installs nothing', () => {
   assert.ok(setupNode, 'the audit job still pins its Node version')
   assert.equal(setupNode.with.cache, undefined, 'a job that never runs npm ci must not declare a dependency cache')
   assert.equal(runSteps('audit').some((command) => /npm ci/.test(command)), false)
-  assert.deepEqual(runSteps('audit'), ['npm run audit:production', 'npm run audit:ci'])
+  assert.deepEqual(runSteps('audit'), ['npm run audit:production', 'npm run audit:ci', 'npm run audit:vendor'])
 })
 
 test('setup-node never turns a dependency cache on by itself', () => {
@@ -2139,6 +2139,7 @@ const fixtureReadinessConsumers = [
   'scripts/audit/renderer-v2-gap-audit.mjs',
   'e2e/account-commerce-interactions.test.mjs',
   'e2e/maintenance-layout.test.mjs',
+  'e2e/panels-overlays.test.mjs',
   // D-12: the dual-site account smoke waits on the same cold Electron start
   // the Windows runner takes ~16s over, three times per run.
   'e2e/realm-account-smoke.mjs',
@@ -2844,8 +2845,8 @@ test('vendor-canvas-build and 8-shard vendor-orca-test are wired cleanly with pi
   assert.equal(canvasSetupNode.with['node-version'], 22)
   assert.equal(canvasSetupNode.with['package-manager-cache'], false)
   const canvasRuns = canvasJob.steps.map((step) => String(step.run || ''))
-  assert.ok(canvasRuns.some((cmd) => cmd.includes('npx --yes pnpm@12.6.0 install --frozen-lockfile')))
-  assert.ok(canvasRuns.some((cmd) => cmd.includes('npx --yes pnpm@12.6.0 run build:xm')))
+  assert.ok(canvasRuns.some((cmd) => cmd.includes('npx --yes pnpm@12.18.0 install --frozen-lockfile')))
+  assert.ok(canvasRuns.some((cmd) => cmd.includes('npx --yes pnpm@12.18.0 run build:xm')))
   assert.ok(canvasRuns.some((cmd) => cmd.includes('xm-ui-manifest.json') && cmd.includes('manifest.files')))
 
   const orcaJob = workflow.jobs['vendor-orca-test']
