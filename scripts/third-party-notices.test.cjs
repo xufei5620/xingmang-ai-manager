@@ -228,7 +228,7 @@ test('writes every entry with its version, license, source and full license text
 test('registers by hand what no build step can see, each with text read from the repository', () => {
   const extras = buildBundledExtras(projectRoot)
   const byName = Object.fromEntries(extras.map((extra) => [extra.name.split(' ')[0], extra]))
-  assert.deepEqual(Object.keys(byName).sort(), ['@lobehub/icons', 'Antigravity', 'Chromium', 'DeepSeek', 'Electron', 'Mihomo', 'Nsis7z', 'OpenAI', 'OpenCV', 'Real-ESRGAN', 'jpeg-js', 'onnxruntime-common', 'onnxruntime-web'])
+  assert.deepEqual(Object.keys(byName).sort(), ['@lobehub/icons', 'Antigravity', 'Chromium', 'DeepSeek', 'Electron', 'Mihomo', 'Nsis7z', 'OpenAI', 'OpenCV', 'Real-ESRGAN', 'StablyAI', 'jpeg-js', 'onnxruntime-common', 'onnxruntime-web'])
   assert.equal(byName.Electron.version, require('../node_modules/electron/package.json').version)
   assert.match(byName.Electron.texts[0].text, /Electron contributors/)
   assert.match(byName['@lobehub/icons'].texts[0].text, /LobeHub/)
@@ -255,6 +255,9 @@ test('registers by hand what no build step can see, each with text read from the
   assert.equal(byName['jpeg-js'].version, '0.4.4')
   assert.equal(byName['jpeg-js'].license, 'BSD-3-Clause')
   assert.match(byName['jpeg-js'].texts[0].text, /Eugene Ware/)
+  assert.equal(byName.StablyAI.version, require('../vendor/orca/package.json').version)
+  assert.equal(byName.StablyAI.license, 'MIT')
+  assert.match(byName.StablyAI.texts[0].text, /Lovecast Inc/)
 })
 
 test('refuses to register onnxruntime license files from another version than the installed runtime', (t) => {
@@ -268,6 +271,7 @@ test('refuses to register onnxruntime license files from another version than th
     'bundled-catalog/image-upscale/manifest.json', 'bundled-catalog/image-upscale/LICENSE',
     'bundled-catalog/image-upscale/LICENSE.onnxruntime', 'bundled-catalog/image-upscale/ThirdPartyNotices.onnxruntime.txt',
     'node_modules/onnxruntime-web/package.json', 'node_modules/onnxruntime-common/package.json',
+    'vendor/orca/package.json', 'vendor/orca/LICENSE',
   ]
   for (const relative of read) {
     fs.mkdirSync(path.dirname(path.join(fixtureRoot, relative)), { recursive: true })

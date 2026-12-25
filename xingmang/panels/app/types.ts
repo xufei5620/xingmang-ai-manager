@@ -1,0 +1,53 @@
+import type { IconName } from '../ui/Icon'
+
+export type ThemeChoice = 'light' | 'dark' | 'auto'
+export type DesktopPlatform = 'windows' | 'macos' | 'linux'
+
+export interface SidebarEntry {
+  id: string
+  label: string
+  icon: IconName
+}
+
+export interface SidebarApp extends SidebarEntry {
+  /** 应用图标的底色，一段 CSS 渐变。 */
+  background: string
+}
+
+export interface SidebarAccount {
+  name: string
+  avatarUrl?: string
+  /** 已经排好版的余额，例如 128.50。界面不做换算。没读到时给 null，不要拿 0 顶替。 */
+  balance: string | null
+  balanceLow?: boolean
+  unreadCount: number
+}
+
+export interface SidebarNotice {
+  tone: 'offline' | 'maintenance'
+  icon: IconName
+  title: string
+  detail: string
+  actionLabel: string
+}
+
+export interface SidebarProps {
+  entries: ReadonlyArray<SidebarEntry>
+  apps: ReadonlyArray<SidebarApp>
+  account: SidebarAccount
+  activeId: string
+  collapsed: boolean
+  theme: 'light' | 'dark'
+  notice?: SidebarNotice
+  openPanel?: 'account' | 'messages'
+  /** 搜索的快捷键怎么写，Mac 和别的系统不一样。 */
+  searchShortcut?: string
+  onNavigate(id: string): void
+  onBrand(): void
+  onSearch(): void
+  onRecharge(): void
+  onReloadBalance(): void
+  onOpenAccount(): void
+  onOpenMessages(): void
+  onNoticeAction?(): void
+}

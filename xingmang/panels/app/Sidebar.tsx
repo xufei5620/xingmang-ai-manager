@@ -1,0 +1,143 @@
+import type { RefObject } from 'react'
+import symbolDark from '../assets/brand/symbol-dark.svg'
+import symbolStandard from '../assets/brand/symbol-standard.svg'
+import wordmarkNavy from '../assets/brand/wordmark-navy.svg'
+import wordmarkWhite from '../assets/brand/wordmark-white.svg'
+import { Avatar } from '../ui/Avatar'
+import { AppTile } from '../ui/AppTile'
+import { classNames } from '../ui/class-names'
+import { Button, IconButton } from '../ui/controls'
+import { Icon } from '../ui/Icon'
+import { formatBalance } from './balance'
+import { useSidebarTooltip } from './use-sidebar-tooltip'
+import type { SidebarNotice, SidebarProps } from './types'
+
+interface SidebarRefs {
+  accountRef?: RefObject<HTMLButtonElement | null>
+  messagesRef?: RefObject<HTMLButtonElement | null>
+}
+
+function Notice({ notice, collapsed, onAction }: { notice: SidebarNotice; collapsed: boolean; onAction?(): void }) {
+  if (collapsed) {
+    const hint = `${notice.title}，${notice.actionLabel}`
+    return (
+      <button type="button" className={classNames('xm-notice', notice.tone)} data-tip={hint} aria-label={hint} onClick={onAction}>
+        <Icon name={notice.icon} />
+      </button>
+    )
+  }
+  return (
+    <div className={classNames('xm-notice', notice.tone)} role="status">
+      <Icon name={notice.icon} />
+      <span className="xm-spacer"><b>{notice.title}</b><small>{notice.detail}</small></span>
+      <button type="button" onClick={onAction}>{notice.actionLabel}</button>
+    </div>
+  )
+}
+
+export function Sidebar(props: SidebarProps & SidebarRefs) {
+  const { entries, apps, account, activeId, collapsed, theme, notice, openPanel } = props
+  const tooltip = useSidebarTooltip(collapsed)
+  const dark = theme === 'dark'
+  const balance = formatBalance(account.balance)
+  const balanceLow = account.balance !== null && account.balanceLow
+  const unread = account.unreadCount > 99 ? '99+' : String(account.unreadCount)
+  return (
+    <aside className={classNames('xm-sidebar', collapsed && 'collapsed')} {...tooltip.handlers}>
+      <div className="xm-brand-row">
+        <button type="button" className="xm-brand" title={collapsed ? undefined : '首页'} aria-label="星芒 AI，返回首页" data-tip="首页" onClick={props.onBrand}>
+          <img src={dark ? symbolDark : symbolStandard} height={42} alt="" />
+          <img src={dark ? wordmarkWhite : wordmarkNavy} height={32} alt="" className="xm-wordmark" />
+        </button>
+        <span className="xm-spacer" />
+        <IconButton icon="search" label="搜索" title={`搜索 ${props.searchShortcut ?? 'Ctrl K'}`} onClick={props.onSearch} />
+      </div>
+      <div className="xm-sidebar-scroll">
+        <nav aria-label="页面">
+          {entries.map((entry) => (
+            <button
+              key={entry.id}
+              type="button"
+              className="xm-nav-item"
+              aria-current={entry.id === activeId ? 'page' : undefined}
+              aria-label={entry.label}
+              data-tip={entry.label}
+              onClick={() => props.onNavigate(entry.id)}
+            >
+              <Icon name={entry.icon} /><span className="xm-nav-label">{entry.label}</span>
+            </button>
+          ))}
+        </nav>
+        <div className="xm-sidebar-heading"><span>我的应用</span></div>
+        <nav aria-label="我的应用">
+          {apps.map((app) => (
+            <button
+              key={app.id}
+              type="button"
+              className="xm-nav-item app"
+              aria-current={app.id === activeId ? 'page' : undefined}
+              aria-label={app.label}
+              data-tip={app.label}
+              onClick={() => props.onNavigate(app.id)}
+            >
+              <AppTile icon={app.icon} background={app.background} size={30} /><span className="xm-nav-label">{app.label}</span>
+            </button>
+          ))}
+        </nav>
+      </div>
+      <span className="xm-spacer" />
+      {notice && <Notice notice={notice} collapsed={collapsed} onAction={props.onNoticeAction} />}
+      <button
+        type="button"
+        className="xm-nav-item minor"
+        aria-current={activeId === 'tools' ? 'page' : undefined}
+        aria-label="AI 智能体"
+        data-tip="AI 智能体"
+        onClick={() => props.onNavigate('tools')}
+      >
+        <Icon name="bot" size={18} /><span className="xm-nav-label">AI 智能体</span>
+      </button>
+      {collapsed ? balanceLow && (
+        <button type="button" className="xm-nav-item low-balance" data-tip={`余额 ${balance}，去充值`} aria-label={`余额 ${balance}，去充值`} onClick={props.onRecharge}>
+          <Icon name="wallet" />
+        </button>
+      ) : (
+        <div className={classNames('xm-wallet', balanceLow && 'low')}>
+          <Icon name="wallet" className="xm-wallet-icon" />
+          <b className="xm-spacer">{balance}{balanceLow && <small>余额不足</small>}</b>
+          {account.balance === null && <IconButton icon="refresh-cw" iconSize={16} className="reload" label="余额读取失败，重新读取" onClick={props.onReloadBalance} />}
+          <Button variant={balanceLow ? 'primary' : 'plain'} small onClick={props.onRecharge}><Icon name="plus" size={15} />充值</Button>
+        </div>
+      )}
+      <div className="xm-account-row">
+        <button
+          ref={props.accountRef}
+          type="button"
+          className="xm-nav-item account"
+          aria-haspopup="menu"
+          aria-expanded={openPanel === 'account'}
+          aria-label={`${account.name} 的账号`}
+          data-tip={`${account.name} 的账号`}
+          onClick={props.onOpenAccount}
+        >
+          <Avatar name={account.name} size={36} imageUrl={account.avatarUrl} /><b className="xm-nav-label">{account.name}</b>
+        </button>
+        <button
+          ref={props.messagesRef}
+          type="button"
+          className="xm-icon-button messages"
+          title={collapsed ? undefined : '消息'}
+          aria-haspopup="menu"
+          aria-expanded={openPanel === 'messages'}
+          aria-label={account.unreadCount ? `消息，${account.unreadCount} 条未读` : '消息'}
+          data-tip="消息"
+          onClick={props.onOpenMessages}
+        >
+          <Icon name="bell" />
+          {account.unreadCount > 0 && <i className="xm-unread">{unread}</i>}
+        </button>
+      </div>
+      {tooltip.element}
+    </aside>
+  )
+}

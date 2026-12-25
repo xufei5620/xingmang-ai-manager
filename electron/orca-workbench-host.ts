@@ -14,6 +14,7 @@ import { redactDiagnosticText } from './diagnostics-redaction'
 import { sameLocalPathIdentity } from './path-identity'
 import { accountRealms, requireAccountRealm, requireRealmUserId, type AccountRealmId } from './realm-account'
 import { maskEmailAddresses } from './redaction-patterns'
+import { resolveRelocatedPath } from './relocated-folders'
 import { assertNoReparseComponents } from './safe-local-data'
 
 export type OrcaWorkbenchHostPhase =
@@ -149,28 +150,51 @@ export function prepareVerifiedOrcaTenantDirectory(
   lease: OrcaAdapterLease,
   opsInput: OrcaFsInspectOps = {},
 ): string {
-  const expectedTenant = resolveOrcaTenantUserDataPath(userDataRoot, lease)
+  resolveOrcaTenantUserDataPath(userDataRoot, lease)
   const ops: Required<OrcaFsInspectOps> = {
-    realpathSync: opsInput.realpathSync ?? ((t) => fs.realpathSync(t)),
+    realpathSync: opsInput.realpathSync ?? ((t) => fs.realpathSync.native(t)),
     lstatSync: opsInput.lstatSync ?? ((t, opts) => fs.lstatSync(t, opts ?? { bigint: true })),
     mkdirSync: opsInput.mkdirSync ?? ((t, opts) => { fs.mkdirSync(t, opts) }),
     readdirSync: opsInput.readdirSync ?? ((t) => fs.readdirSync(t)),
   }
 
   const normalizedRoot = path.resolve(userDataRoot)
+  let verifiedTargetRoot = normalizedRoot
   if (!opsInput.lstatSync) {
-    assertNoReparseComponents(normalizedRoot, '工作台应用数据目录')
-    fs.mkdirSync(normalizedRoot, { recursive: true })
-    assertNoReparseComponents(normalizedRoot, '工作台应用数据目录')
+    // 2632-12：仅在 userDataRoot 自身及其祖先目录层面遵循 C 盘搬家联接策略（same-user 且在家目录线内）；
+    // 一旦到达真实盘符上的目标根目录，后续 orca/ 及所有子目录/数据库文件均严格禁止任何联接或符号链接。
+    const resolvedBefore = path.resolve(resolveRelocatedPath(normalizedRoot))
+    assertNoReparseComponents(resolvedBefore, '工作台应用数据目录')
+    fs.mkdirSync(resolvedBefore, { recursive: true })
+    const resolvedAfter = path.resolve(resolveRelocatedPath(normalizedRoot))
+    if (!sameLocalPathIdentity(resolvedBefore, resolvedAfter)) {
+      throw new Error('工作台应用数据目录在准备期间发生变化')
+    }
+    assertNoReparseComponents(resolvedAfter, '工作台应用数据目录')
+    verifiedTargetRoot = resolvedAfter
   } else {
     ops.mkdirSync(normalizedRoot, { recursive: true })
   }
-  const rootStats = ops.lstatSync(normalizedRoot, { bigint: true })
+  const rootStats = ops.lstatSync(verifiedTargetRoot, { bigint: true })
   if (!rootStats.isDirectory() || rootStats.isSymbolicLink()) {
     throw new Error('工作台应用数据目录必须是普通目录')
   }
 
-  const realRoot = ops.realpathSync(normalizedRoot)
+  const realRoot = ops.realpathSync(verifiedTargetRoot)
+  if (!opsInput.lstatSync) {
+    if (!sameLocalPathIdentity(realRoot, verifiedTargetRoot)) {
+      throw new Error('工作台应用数据目录禁止经过符号链接或目录联接')
+    }
+    const postRootStats = ops.lstatSync(realRoot, { bigint: true })
+    if (
+      !postRootStats.isDirectory() ||
+      postRootStats.isSymbolicLink() ||
+      postRootStats.dev !== rootStats.dev ||
+      postRootStats.ino !== rootStats.ino
+    ) {
+      throw new Error('工作台应用数据目录在验证期间发生变化')
+    }
+  }
   const realm = orcaRealmDirectoryName(lease.siteId)
   const userId = requireOrcaLeaseUserId(lease.userId)
   const ensureChildDir = (parentReal: string, segment: string, label: string): string => {
@@ -246,25 +270,27 @@ export function prepareVerifiedOrcaTenantDirectory(
     checkRegularSingleLinkFile(realDefaultProfile, fileName, 'Orca 租户数据库文件')
   }
 
-  return normalizePathForCompare(realTenant) === normalizePathForCompare(expectedTenant) ? expectedTenant : realTenant
+  return realTenant
 }
 
 export function sanitizeWorkbenchUserMessage(input: unknown, fallback: string): string {
   const raw = input instanceof Error ? input.message : typeof input === 'string' ? input : ''
   if (!raw) return fallback
-  if (raw.includes('尚未确认退出')) return '上一工作台助手进程尚未完全退出，请点击重新挂载。'
-  if (raw.includes('未能确认退出') || raw.includes('未确认退出')) return '工作台助手退出异常，请点击重新挂载。'
+  if (raw.includes('尚未确认退出')) return '上一工作台服务尚未完全关闭，请点击重新连接。'
+  if (raw.includes('未能确认退出') || raw.includes('未确认退出')) return '工作台服务关闭异常，请点击重新连接。'
   if (raw.includes('远端开关') || raw.includes('远程配置停用')) return '工作台功能当前已通过远程配置停用，恢复后可重新启用。'
-  if (raw.includes('xm-workbench.js') || raw.includes('入口文件')) return '工作台组件尚未就绪或文件缺失，请重新打开后再试。'
-  if (raw.includes('契约版本') || raw.includes('租约') || raw.includes('作用域')) return '工作台账号校验未通过，请重新挂载或重新登录。'
+  if (raw.includes('xm-workbench.js') || raw.includes('入口文件') || raw.includes('工作台后端产物') || raw.includes('工作台组件')) {
+    return '工作台组件尚未就绪或文件缺失，请重新打开后再试。'
+  }
+  if (raw.includes('契约版本') || raw.includes('租约') || raw.includes('作用域')) return '工作台账号校验未通过，请点击重新连接或重新登录。'
   if (raw.includes('目录') || raw.includes('路径') || raw.includes('符号链接') || raw.includes('联接') || raw.includes('单链接') || raw.includes('越界') || raw.includes('数据库')) {
     return '工作台本地数据目录安全校验未通过，已阻止访问外部位置，请检查目录设置。'
   }
-  if (raw.includes('超时')) return '工作台隔离后端响应超时，请点击重新挂载。'
-  if (raw.includes('断云守卫')) return '工作台隔离安全守卫未激活，已拒绝运行，请点击重新挂载。'
-  if (raw.includes('意外退出') || raw.includes('已退出') || raw.includes('异常退出')) return '工作台隔离后端已退出，请点击重新挂载。'
-  if (raw.includes('缺少探测能力') || raw.includes('无法验证数据库')) return '当前工作台助手缺少完整连通探测能力，无法确认数据库状态。'
-  if (raw.includes('尚未挂载')) return '工作台尚未挂载就绪。'
+  if (raw.includes('超时')) return '工作台响应超时，请点击重新连接。'
+  if (raw.includes('断云守卫')) return '工作台安全校验未通过，已停止运行，请点击重新连接。'
+  if (raw.includes('意外退出') || raw.includes('已退出') || raw.includes('异常退出')) return '工作台连接已断开，请点击重新连接。'
+  if (raw.includes('缺少探测能力') || raw.includes('无法验证数据库')) return '当前工作台暂不支持完整连通检测，无法确认数据状态。'
+  if (raw.includes('尚未挂载') || raw.includes('尚未连接')) return '工作台尚未连接就绪。'
   return fallback
 }
 
@@ -329,7 +355,7 @@ export function createOrcaWorkbenchHost(options: OrcaWorkbenchHostOptions) {
         userId: lease.userId,
         sessionRevision: lease.sessionRevision,
       })
-      return options.adapterOptions?.onRollback?.(lease, sanitizeWorkbenchUserMessage(reason, '工作台隔离后端挂载失败，请点击重新挂载。'))
+      return options.adapterOptions?.onRollback?.(lease, sanitizeWorkbenchUserMessage(reason, '工作台启动失败，请点击重新连接。'))
     },
     onUnexpectedExit: (exitedLease, detail) => {
       if (disposed || suspendedForQuit) return
@@ -347,7 +373,7 @@ export function createOrcaWorkbenchHost(options: OrcaWorkbenchHostOptions) {
         lease: snapshot.lease,
         tenantScopeLabel: snapshot.tenantScopeLabel,
         helper: snapshot.helper ? { ...snapshot.helper, alive: false } : null,
-        reason: '工作台隔离后端意外退出，请点击重新挂载。',
+        reason: '工作台连接意外断开，请点击重新连接。',
       })
     },
   })
@@ -405,7 +431,7 @@ export function createOrcaWorkbenchHost(options: OrcaWorkbenchHostOptions) {
           lease: null,
           tenantScopeLabel: null,
           helper: null,
-          reason: sanitizeWorkbenchUserMessage(disposeError, '工作台助手退出异常，请点击重新挂载。'),
+          reason: sanitizeWorkbenchUserMessage(disposeError, '工作台服务关闭异常，请点击重新连接。'),
         })
         return
       }
@@ -450,7 +476,7 @@ export function createOrcaWorkbenchHost(options: OrcaWorkbenchHostOptions) {
           lease: target,
           tenantScopeLabel: scopeLabel,
           helper: null,
-          reason: sanitizeWorkbenchUserMessage(disposeError, '工作台助手退出异常，请点击重新挂载。'),
+          reason: sanitizeWorkbenchUserMessage(disposeError, '工作台服务关闭异常，请点击重新连接。'),
         })
         return
       }
@@ -483,7 +509,7 @@ export function createOrcaWorkbenchHost(options: OrcaWorkbenchHostOptions) {
           lease: target,
           tenantScopeLabel: scopeLabel,
           helper: null,
-          reason: sanitizeWorkbenchUserMessage(disposeError, '上一工作台助手进程尚未完全退出，请点击重新挂载。'),
+          reason: sanitizeWorkbenchUserMessage(disposeError, '上一工作台服务尚未完全关闭，请点击重新连接。'),
         })
         return
       }
@@ -514,7 +540,7 @@ export function createOrcaWorkbenchHost(options: OrcaWorkbenchHostOptions) {
         lease: target,
         tenantScopeLabel: scopeLabel,
         helper: null,
-        reason: '未找到工作台后端产物（dist-orca/main/xm-workbench.js），安全停留在可恢复界面。',
+        reason: '工作台组件尚未就绪或文件缺失，请重新打开后再试。',
       })
       return
     }
@@ -560,7 +586,7 @@ export function createOrcaWorkbenchHost(options: OrcaWorkbenchHostOptions) {
               lease: target,
               tenantScopeLabel: scopeLabel,
               helper: null,
-              reason: sanitizeWorkbenchUserMessage(disposeError, '工作台助手退出异常，请点击重新挂载。'),
+              reason: sanitizeWorkbenchUserMessage(disposeError, '工作台服务关闭异常，请点击重新连接。'),
             })
           }
           return
@@ -589,7 +615,7 @@ export function createOrcaWorkbenchHost(options: OrcaWorkbenchHostOptions) {
         lease: target,
         tenantScopeLabel: scopeLabel,
         helper: null,
-        reason: sanitizeWorkbenchUserMessage(outcome.reason, '未找到工作台后端产物，安全停留在可恢复界面。'),
+        reason: sanitizeWorkbenchUserMessage(outcome.reason, '工作台组件尚未就绪或文件缺失，请重新打开后再试。'),
       })
       return
     }
@@ -605,7 +631,7 @@ export function createOrcaWorkbenchHost(options: OrcaWorkbenchHostOptions) {
         lease: target,
         tenantScopeLabel: scopeLabel,
         helper: null,
-        reason: sanitizeWorkbenchUserMessage(outcome.reason, '工作台隔离后端挂载失败，请点击重新挂载。'),
+        reason: sanitizeWorkbenchUserMessage(outcome.reason, '工作台启动失败，请点击重新连接。'),
       })
       return
     }
@@ -618,7 +644,7 @@ export function createOrcaWorkbenchHost(options: OrcaWorkbenchHostOptions) {
         lease: target,
         tenantScopeLabel: scopeLabel,
         helper: null,
-        reason: '工作台隔离后端就绪自检未通过，请点击重新挂载。',
+        reason: '工作台启动自检未通过，请点击重新连接。',
       })
       return
     }
@@ -701,7 +727,7 @@ export function createOrcaWorkbenchHost(options: OrcaWorkbenchHostOptions) {
             lease: null,
             tenantScopeLabel: null,
             helper: null,
-            reason: sanitizeWorkbenchUserMessage(error, '工作台助手退出异常，请点击重新挂载。'),
+            reason: sanitizeWorkbenchUserMessage(error, '工作台服务关闭异常，请点击重新连接。'),
           })
         }
         return
@@ -735,7 +761,7 @@ export function createOrcaWorkbenchHost(options: OrcaWorkbenchHostOptions) {
             lease: desiredLease ? cloneLease(desiredLease) : null,
             tenantScopeLabel: desiredLease ? resolveOrcaTenantScopeLabel(desiredLease) : null,
             helper: null,
-            reason: sanitizeWorkbenchUserMessage(error, '工作台助手退出异常，请点击重新挂载。'),
+            reason: sanitizeWorkbenchUserMessage(error, '工作台服务关闭异常，请点击重新连接。'),
           })
         }
         throw error
@@ -792,7 +818,7 @@ export function createOrcaWorkbenchHost(options: OrcaWorkbenchHostOptions) {
         decloudActive: false,
         blockedCloudAttempts: snapshot.helper?.blockedCloudAttempts ?? null,
         dbOpen: null,
-        message: sanitizeWorkbenchUserMessage(snapshot.reason, '工作台尚未挂载就绪'),
+        message: sanitizeWorkbenchUserMessage(snapshot.reason, '工作台尚未连接就绪。'),
       }
     }
     try {
@@ -820,15 +846,15 @@ export function createOrcaWorkbenchHost(options: OrcaWorkbenchHostOptions) {
           decloudActive: false,
           blockedCloudAttempts: snapshot.helper?.blockedCloudAttempts ?? null,
           dbOpen: false,
-          message: sanitizeWorkbenchUserMessage(snapshot.reason, '工作台隔离后端已退出，请点击重新挂载。'),
+          message: sanitizeWorkbenchUserMessage(snapshot.reason, '工作台连接已断开，请点击重新连接。'),
         }
       }
       if (!result.ok || !result.decloudActive || result.dbOpen !== true) {
         const failureReason = !result.decloudActive
-          ? '工作台隔离安全守卫未激活，已拒绝运行，请点击重新挂载。'
+          ? '工作台安全校验未通过，已停止运行，请点击重新连接。'
           : result.dbOpen === null
-            ? '当前工作台助手缺少完整连通探测能力，无法确认数据库状态。'
-            : '工作台隔离后端未响应或数据库未打开，请点击重新挂载。'
+            ? '当前工作台暂不支持完整连通检测，无法确认数据状态。'
+            : '工作台未响应或本地数据未打开，请点击重新连接。'
         const isAlive = result.ok && adapter.isActiveHandleAlive()
         publish({
           phase: 'failed',
@@ -882,11 +908,11 @@ export function createOrcaWorkbenchHost(options: OrcaWorkbenchHostOptions) {
         decloudActive: result.decloudActive,
         blockedCloudAttempts: result.blockedCloudAttempts,
         dbOpen: result.dbOpen,
-        message: '工作台隔离后端连接正常',
+        message: '工作台连接正常',
       }
     } catch (error) {
       const stillSameTarget = !disposed && !suspendedForQuit && desiredEpoch === pingEpoch && sameLease(snapshot.lease, pingLease)
-      const safeUserReason = sanitizeWorkbenchUserMessage(error, '工作台隔离后端探测失败，请点击重新挂载。')
+      const safeUserReason = sanitizeWorkbenchUserMessage(error, '工作台连通检测失败，请点击重新连接。')
       if (stillSameTarget && snapshot.phase === 'ready') {
         options.log?.('warn', 'workbench.ping.failed', `工作台探测失败：${sanitizeWorkbenchLogDetail(error, logRoots)}`, {
           siteId: pingLease.siteId,
@@ -938,7 +964,7 @@ export function createOrcaWorkbenchHost(options: OrcaWorkbenchHostOptions) {
           lease: null,
           tenantScopeLabel: null,
           helper: null,
-          reason: sanitizeWorkbenchUserMessage(error, '工作台助手退出异常'),
+          reason: sanitizeWorkbenchUserMessage(error, '工作台服务关闭异常，请点击重新连接。'),
         })
         throw error
       }

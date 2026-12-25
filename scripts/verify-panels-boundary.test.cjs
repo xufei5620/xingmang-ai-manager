@@ -1,0 +1,93 @@
+const assert = require('node:assert/strict')
+const fs = require('node:fs')
+const path = require('node:path')
+const test = require('node:test')
+
+const repoRoot = path.resolve(__dirname, '..')
+const panelsRoot = path.join(repoRoot, 'xingmang', 'panels')
+/** 会进安装包的目录。preview、testing、scripts、fixtures 只在开发时用。 */
+const shippedDirectories = ['app', 'ui', 'pages', 'styles']
+const allowedPackages = new Set(['react', 'react-dom'])
+
+function walk(directory) {
+  return fs.readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
+    const file = path.join(directory, entry.name)
+    return entry.isDirectory() ? walk(file) : [file]
+  })
+}
+
+function shippedFiles(pattern) {
+  return shippedDirectories.flatMap((name) => walk(path.join(panelsRoot, name))).filter((file) => pattern.test(file) && !/\.test\.tsx?$/.test(file))
+}
+
+function readImports(source) {
+  return [...source.matchAll(/(?:^|[\n;])\s*(?:import|export)\b\s*(type\b\s*)?(?:[^'"`;]*?\bfrom\s*)?(['"])([^'"]+)\2|\bimport\s*\(\s*(['"`])([^'"`]+)\4/g)]
+    .map((match) => ({ specifier: match[3] ?? match[5], typeOnly: Boolean(match[1]) }))
+}
+
+function relative(file) {
+  return path.relative(repoRoot, file).replaceAll('\\', '/')
+}
+
+test('imports are found whichever quotes and spacing they are written with', () => {
+  const source = [
+    "import { a } from './a'",
+    'import { b } from "./b"',
+    'import type { C } from "./c"',
+    'import "./d.css"',
+    'export * from "./e"',
+    'import{f}from"./f"; import * as g from "./g"',
+    'const h = import("./h")',
+    'const i = import(`./i`)',
+    "export const label = 'not-an-import'",
+  ].join('\n')
+  assert.deepEqual(readImports(source).map(({ specifier }) => specifier), ['./a', './b', './c', './d.css', './e', './f', './g', './h', './i'])
+  assert.deepEqual(readImports(source).filter(({ typeOnly }) => typeOnly).map(({ specifier }) => specifier), ['./c'])
+})
+
+test('panels only import React, each other, and types from xingmang/core', () => {
+  const files = shippedFiles(/\.tsx?$/)
+  assert.ok(files.length > 0, 'xingmang/panels 里应当有界面源码')
+  for (const file of files) {
+    for (const { specifier, typeOnly } of readImports(fs.readFileSync(file, 'utf8'))) {
+      if (!specifier.startsWith('.')) {
+        const core = specifier.startsWith('@xingmang/core/') || specifier === '@xingmang/core'
+        assert.ok(allowedPackages.has(specifier) || (core && typeOnly), `${relative(file)} 不许引入 ${specifier}`)
+        continue
+      }
+      const target = path.relative(panelsRoot, path.resolve(path.dirname(file), specifier)).replaceAll('\\', '/')
+      const [area] = target.split('/')
+      if (target.startsWith('../core/')) assert.ok(typeOnly, `${relative(file)} 只许从 xingmang/core 引入类型`)
+      else assert.ok([...shippedDirectories, 'assets'].includes(area), `${relative(file)} 不许引入 ${target}`)
+    }
+  }
+})
+
+test('shared parts in ui/ do not depend on any page', () => {
+  for (const file of walk(path.join(panelsRoot, 'ui')).filter((name) => /\.tsx?$/.test(name))) {
+    for (const { specifier } of readImports(fs.readFileSync(file, 'utf8'))) {
+      assert.equal(/\.\.\/(?:app|pages)\//.test(specifier), false, `${relative(file)} 是公用部件，不许引入 ${specifier}`)
+    }
+  }
+})
+
+test('panels never touch the network, storage, the host bridge, or credentials directly', () => {
+  const forbidden = [
+    { label: '直接联网', pattern: /\b(?:fetch|sendBeacon)\s*\(|\bnew\s+(?:XMLHttpRequest|WebSocket|EventSource)\b/ },
+    { label: '浏览器存储', pattern: /\b(?:localStorage|sessionStorage|indexedDB)\b/ },
+    { label: '宿主桥', pattern: /\bwindow\.xingmang\b|\bipcRenderer\b/ },
+    { label: '密钥', pattern: /\b(?:apiKey|accessToken|refreshToken)\b|Bearer\s/ },
+    { label: '直接写 HTML', pattern: /\bdangerouslySetInnerHTML\b|\.innerHTML\b/ },
+  ]
+  for (const file of shippedFiles(/\.tsx?$/)) {
+    const source = fs.readFileSync(file, 'utf8')
+    for (const { label, pattern } of forbidden) assert.equal(pattern.test(source), false, `${relative(file)} 不许${label}`)
+  }
+})
+
+test('panels styles load nothing from the internet', () => {
+  for (const file of shippedFiles(/\.css$/)) {
+    const source = fs.readFileSync(file, 'utf8')
+    assert.equal(/url\(\s*['"]?(?:https?:)?\/\//.test(source), false, `${relative(file)} 不许从网上加载图片或字体`)
+  }
+})

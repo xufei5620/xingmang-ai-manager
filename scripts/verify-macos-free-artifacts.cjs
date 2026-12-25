@@ -27,6 +27,7 @@ const {
   assertNoDefaultAppFallback,
   inspectPackagedImageUpscale,
   inspectPackagedLaunchBoundary,
+  inspectPackagedOrcaWorkbench,
   inspectPackagedReleaseNotes,
 } = require('./verify-packaged-hardening.cjs')
 
@@ -894,6 +895,7 @@ async function inspectPackagedApplication(
     inspectPackagedLaunchBoundary(asarPath)
     const releaseNotes = inspectPackagedReleaseNotes(asarPath)
     const imageUpscale = inspectPackagedImageUpscale(asarPath)
+    const orcaWorkbench = inspectPackagedOrcaWorkbench(asarPath)
     const notices = verifyPackagedThirdPartyNotices(appPath, asarPath)
     assertBundleIdentity()
     return {
@@ -905,6 +907,7 @@ async function inspectPackagedApplication(
       thirdPartyNoticeCount: notices.listedCount,
       releaseNotesCount: releaseNotes.count,
       imageUpscaleRuntimeFiles: imageUpscale.runtimeFiles,
+      orcaWorkbenchFiles: orcaWorkbench.fileCount,
       entitlementKeys: mainEntitlements,
       helperEntitlements,
       ...requirement,

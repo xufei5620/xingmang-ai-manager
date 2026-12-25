@@ -1,7 +1,7 @@
 import type { UiCapabilityMatrixEntry } from './common'
 
 /**
- * M1-01 界面与后端统一接口方法全集（共 97 项：对话 24、充值与订阅 17、应用中心 8、主会话派活与续接 20、登录与账号 18、第一次打开 10）。
+ * M1-01 界面与后端统一接口方法全集（共 107 项：对话 24、充值与订阅 17、应用中心 8、主会话派活与续接 20、任务一键退回与换 AI 检查 10、登录与账号 18、第一次打开 10）。
  * 新增方法时必须同步更新本表、`UI_BACKEND_CAPABILITY_MATRIX` 及对照文档。
  */
 export const UI_BACKEND_METHOD_IDS = [
@@ -74,6 +74,16 @@ export const UI_BACKEND_METHOD_IDS = [
   'orchestration.getContinueOptions',
   'orchestration.switchProviderContinue',
   'orchestration.subscribe',
+  'taskRollback.listTasks',
+  'taskRollback.getTaskSnapshot',
+  'taskRollback.previewRollback',
+  'taskRollback.executeRollback',
+  'taskRollback.undoRollback',
+  'taskRollback.listReviewCandidates',
+  'taskRollback.requestReview',
+  'taskRollback.stopReview',
+  'taskRollback.getReviews',
+  'taskRollback.subscribe',
   'account.getCapabilities',
   'account.getSession',
   'account.login',
@@ -455,6 +465,56 @@ export const UI_BACKEND_CAPABILITY_MATRIX: Readonly<Record<UiBackendMethodId, Ui
     sites: { xm: 'supported', api: 'supported' },
     platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
     note: '结束或取消当前语音听写，确认结束时返回最终识别文本。',
+  },
+  'taskRollback.listTasks': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '按当前登录账号分页列出可查看的任务文件改动与退回状态，真实扫描落库归 M1-23b。',
+  },
+  'taskRollback.getTaskSnapshot': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '返回文件四种操作、执行 AI、能否退回与原因、客户后改标识、命令改动汇总、中断进度与全部 AI 检查结果。',
+  },
+  'taskRollback.previewRollback': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '只收任务与文件改动编号并生成限时 5 分钟的退回确认，列出客户手改、后续 AI 级联与进回收站项，支持对失败文件单独再试。',
+  },
+  'taskRollback.executeRollback': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '按整任务、单文件或失败重试执行退回，核对 5 分钟时限、客户选择与确认，区分全部做成、部分做成与全部失败并记录失败原因；真实写盘归 M1-23b。',
+  },
+  'taskRollback.undoRollback': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '撤销一次已执行退回；若退后客户又改过文件先返回列表让客户逐个选覆盖或跳过，未选不动，支持部分失败与单独再试。',
+  },
+  'taskRollback.listReviewCandidates': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '生成绑定当前账号会话的换 AI 检查一次性可选列表，标记是否同为执行方及是否已查过该任务。',
+  },
+  'taskRollback.requestReview': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '核对一次性可选目标后发起新一轮 AI 检查并记录检查方、等待/进行中/合格/待改等状态与修改位置；真实多 AI 复核链路归 M1-23b。',
+  },
+  'taskRollback.stopReview': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '立即停止处于等待或进行中的 AI 检查并记为已停止（不算通过也不算不通过），防止迟到结果覆盖。',
+  },
+  'taskRollback.getReviews': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '按时间顺序返回当前任务的全部 AI 检查轮次记录与结论列表。',
+  },
+  'taskRollback.subscribe': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'partial', macos: 'partial', linux: 'partial' },
+    note: '假数据事件总线支持退回、撤销退回、复核更新与切号重置；真实主进程持久事件桥接归 M1-23b。',
   },
   'account.getCapabilities': {
     sites: { xm: 'supported', api: 'supported' },

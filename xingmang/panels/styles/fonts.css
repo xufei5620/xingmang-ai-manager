@@ -1,0 +1,8 @@
+/* 中文引号要用中文字体画：Inter 里也有这四个字符，排在前面就会变成窄窄的英文引号 */
+@font-face {
+  font-family: 'Xingmang Chinese Quotes';
+  font-weight: 100 900;
+  font-display: swap;
+  src: url('@fontsource-variable/noto-sans-sc/files/noto-sans-sc-117-wght-normal.woff2') format('woff2-variations');
+  unicode-range: U+2018-2019, U+201C-201D;
+}

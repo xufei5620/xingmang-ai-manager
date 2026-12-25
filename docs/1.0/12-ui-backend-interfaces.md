@@ -1,7 +1,7 @@
 # M1-01 界面与后端统一接口契约与假数据说明（第一至三批）
 
-- **契约与矩阵源码**：[`common.ts`](../../xingmang/core/common.ts)、[`chat-contract.ts`](../../xingmang/core/chat-contract.ts)、[`billing-contract.ts`](../../xingmang/core/billing-contract.ts)、[`app-center-contract.ts`](../../xingmang/core/app-center-contract.ts)、[`orchestration-contract.ts`](../../xingmang/core/orchestration-contract.ts)、[`account-contract.ts`](../../xingmang/core/account-contract.ts)、[`first-run-contract.ts`](../../xingmang/core/first-run-contract.ts)、[`capability-matrix.ts`](../../xingmang/core/capability-matrix.ts)、[`mocks/`](../../xingmang/core/mocks/index.ts)、[`index.ts`](../../xingmang/core/index.ts)。
-- **方法清单与类型能力矩阵**：[`UI_BACKEND_METHOD_IDS`](../../xingmang/core/capability-matrix.ts#L7)（共 97 个方法：对话 24、充值与订阅 17、应用中心 8、主会话派活与续接 20、登录与账号 18、第一次打开 10）与 [`UI_BACKEND_CAPABILITY_MATRIX`](../../xingmang/core/capability-matrix.ts#L113)。
+- **契约与矩阵源码**：[`common.ts`](../../xingmang/core/common.ts)、[`chat-contract.ts`](../../xingmang/core/chat-contract.ts)、[`billing-contract.ts`](../../xingmang/core/billing-contract.ts)、[`app-center-contract.ts`](../../xingmang/core/app-center-contract.ts)、[`orchestration-contract.ts`](../../xingmang/core/orchestration-contract.ts)、[`task-rollback-contract.ts`](../../xingmang/core/task-rollback-contract.ts)、[`account-contract.ts`](../../xingmang/core/account-contract.ts)、[`first-run-contract.ts`](../../xingmang/core/first-run-contract.ts)、[`capability-matrix.ts`](../../xingmang/core/capability-matrix.ts)、[`mocks/`](../../xingmang/core/mocks/index.ts)、[`index.ts`](../../xingmang/core/index.ts)。
+- **方法清单与类型能力矩阵**：[`UI_BACKEND_METHOD_IDS`](../../xingmang/core/capability-matrix.ts#L7)（共 107 个方法：对话 24、充值与订阅 17、应用中心 8、主会话派活与续接 20、任务一键退回与换 AI 检查 10、登录与账号 18、第一次打开 10）与 [`UI_BACKEND_CAPABILITY_MATRIX`](../../xingmang/core/capability-matrix.ts#L121)。
 - **独立类型检查**：`xingmang/core/tsconfig.json` 已接入根 `npm run typecheck`，严禁引入任何 Node 内置模块、Electron 运行时、渲染层或 `vendor/` 源码。
 
 ---
@@ -132,7 +132,26 @@
 
 ---
 
-## 6. 登录与账号域方法对照表（`AccountDomainService`，18 项）
+## 6. 任务一键退回与换 AI 检查域方法对照表（`TaskRollbackDomainService`，10 项）
+
+依据：[`#8038307205`](https://github.com/xufei5620/xingmang-ai-manager/issues/2562#issuecomment-8038307205) §四 与 [`#8039116539`](https://github.com/xufei5620/xingmang-ai-manager/issues/2562#issuecomment-8039116539) §五。界面仅传不透明任务、文件、预览、历史与可选目标编号（严禁传递本地路径），真实先留副本后改文件、命令差异只读标示、退前留份、回收站删新建文件、失败原因与单独重试、退后手改逐个选覆盖或跳过、停止检查、单文件 `200 MB` / 总副本 `5 GB` / 保留 `30` 天及跨断电清单恢复等主进程实现归 `M1-23b`。
+
+| 接口方法名 | 入参 / 返回值（类型链接） | 现有实现模块 | 两站能力（xm / api） | 三平台能力（Windows / macOS / Linux） | 错误码 | 推送事件 |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `taskRollback.listTasks` | 入参：[`TaskRollbackListTasksInput`](../../xingmang/core/task-rollback-contract.ts)；返回：[`UiResult`](../../xingmang/core/common.ts#L34)&lt;[`TaskRollbackTaskListPage`](../../xingmang/core/task-rollback-contract.ts), [`TaskRollbackErrorCode`](../../xingmang/core/task-rollback-contract.ts)&gt; | [`task-rollback-mock.ts`](../../xingmang/core/mocks/task-rollback-mock.ts)（主进程副本库查询归 M1-23b） | xm: `supported`<br>api: `supported` | Windows: `待核实`（unverified）<br>macOS: `待核实`（unverified）<br>Linux: `待核实`（unverified） | `UNAUTHENTICATED`、`INVALID_INPUT` | 无 |
+| `taskRollback.getTaskSnapshot` | 入参：`{ taskId: string }`；返回：[`UiResult`](../../xingmang/core/common.ts#L34)&lt;[`TaskRollbackSnapshot`](../../xingmang/core/task-rollback-contract.ts), [`TaskRollbackErrorCode`](../../xingmang/core/task-rollback-contract.ts)&gt; | [`task-rollback-mock.ts`](../../xingmang/core/mocks/task-rollback-mock.ts) | xm: `supported`<br>api: `supported` | Windows: `待核实`（unverified）<br>macOS: `待核实`（unverified）<br>Linux: `待核实`（unverified） | `UNAUTHENTICATED`、`INVALID_INPUT`、`TASK_NOT_FOUND` | 无 |
+| `taskRollback.previewRollback` | 入参：[`TaskRollbackPreviewInput`](../../xingmang/core/task-rollback-contract.ts)；返回：[`UiResult`](../../xingmang/core/common.ts#L34)&lt;[`TaskRollbackPreviewResult`](../../xingmang/core/task-rollback-contract.ts), [`TaskRollbackErrorCode`](../../xingmang/core/task-rollback-contract.ts)&gt; | [`task-rollback-mock.ts`](../../xingmang/core/mocks/task-rollback-mock.ts) | xm: `supported`<br>api: `supported` | Windows: `待核实`（unverified）<br>macOS: `待核实`（unverified）<br>Linux: `待核实`（unverified） | `UNAUTHENTICATED`、`INVALID_INPUT`、`TASK_NOT_FOUND`、`TASK_STILL_RUNNING`、`FILE_CHANGE_NOT_FOUND`、`FILE_NOT_ROLLBACKABLE`、`ROLLBACK_RECORD_NOT_FOUND`、`NOTHING_TO_ROLLBACK` | 无 |
+| `taskRollback.executeRollback` | 入参：[`TaskRollbackExecuteInput`](../../xingmang/core/task-rollback-contract.ts)；返回：[`UiResult`](../../xingmang/core/common.ts#L34)&lt;[`TaskRollbackExecuteResult`](../../xingmang/core/task-rollback-contract.ts), [`TaskRollbackErrorCode`](../../xingmang/core/task-rollback-contract.ts)&gt; | [`task-rollback-mock.ts`](../../xingmang/core/mocks/task-rollback-mock.ts) | xm: `supported`<br>api: `supported` | Windows: `待核实`（unverified）<br>macOS: `待核实`（unverified）<br>Linux: `待核实`（unverified） | `UNAUTHENTICATED`、`INVALID_INPUT`、`TASK_NOT_FOUND`、`TASK_STILL_RUNNING`、`PREVIEW_INVALID_OR_EXPIRED`、`FILE_CHANGE_NOT_FOUND`、`FILE_NOT_ROLLBACKABLE`、`CUSTOMER_FILE_CHOICE_REQUIRED`、`CASCADE_CONFIRMATION_REQUIRED`、`RECYCLE_BIN_CONFIRMATION_REQUIRED`、`NOTHING_TO_ROLLBACK` | `rollback-completed`、`task-updated` |
+| `taskRollback.undoRollback` | 入参：[`TaskUndoRollbackInput`](../../xingmang/core/task-rollback-contract.ts)；返回：[`UiResult`](../../xingmang/core/common.ts#L34)&lt;[`TaskUndoRollbackResult`](../../xingmang/core/task-rollback-contract.ts), [`TaskRollbackErrorCode`](../../xingmang/core/task-rollback-contract.ts)&gt; | [`task-rollback-mock.ts`](../../xingmang/core/mocks/task-rollback-mock.ts) | xm: `supported`<br>api: `supported` | Windows: `待核实`（unverified）<br>macOS: `待核实`（unverified）<br>Linux: `待核实`（unverified） | `UNAUTHENTICATED`、`INVALID_INPUT`、`TASK_NOT_FOUND`、`ROLLBACK_RECORD_NOT_FOUND`、`ROLLBACK_ALREADY_UNDONE`、`ROLLBACK_CANNOT_BE_UNDONE`、`NOTHING_TO_ROLLBACK` | `rollback-undone`、`task-updated` |
+| `taskRollback.listReviewCandidates` | 入参：`{ taskId: string }`；返回：[`UiResult`](../../xingmang/core/common.ts#L34)&lt;`readonly ` [`TaskReviewCandidate`](../../xingmang/core/task-rollback-contract.ts)`[]`, [`TaskRollbackErrorCode`](../../xingmang/core/task-rollback-contract.ts)&gt; | [`task-rollback-mock.ts`](../../xingmang/core/mocks/task-rollback-mock.ts) | xm: `supported`<br>api: `supported` | Windows: `待核实`（unverified）<br>macOS: `待核实`（unverified）<br>Linux: `待核实`（unverified） | `UNAUTHENTICATED`、`INVALID_INPUT`、`TASK_NOT_FOUND` | 无 |
+| `taskRollback.requestReview` | 入参：[`TaskRequestReviewInput`](../../xingmang/core/task-rollback-contract.ts)；返回：[`UiResult`](../../xingmang/core/common.ts#L34)&lt;[`TaskRequestReviewResult`](../../xingmang/core/task-rollback-contract.ts), [`TaskRollbackErrorCode`](../../xingmang/core/task-rollback-contract.ts)&gt; | [`task-rollback-mock.ts`](../../xingmang/core/mocks/task-rollback-mock.ts) | xm: `supported`<br>api: `supported` | Windows: `待核实`（unverified）<br>macOS: `待核实`（unverified）<br>Linux: `待核实`（unverified） | `UNAUTHENTICATED`、`INVALID_INPUT`、`TASK_NOT_FOUND`、`CANDIDATE_INVALID_OR_EXPIRED`、`REVIEWER_UNAVAILABLE` | `review-updated`、`task-updated` |
+| `taskRollback.stopReview` | 入参：[`TaskStopReviewInput`](../../xingmang/core/task-rollback-contract.ts)；返回：[`UiResult`](../../xingmang/core/common.ts#L34)&lt;[`TaskStopReviewResult`](../../xingmang/core/task-rollback-contract.ts), [`TaskRollbackErrorCode`](../../xingmang/core/task-rollback-contract.ts)&gt; | [`task-rollback-mock.ts`](../../xingmang/core/mocks/task-rollback-mock.ts) | xm: `supported`<br>api: `supported` | Windows: `待核实`（unverified）<br>macOS: `待核实`（unverified）<br>Linux: `待核实`（unverified） | `UNAUTHENTICATED`、`INVALID_INPUT`、`TASK_NOT_FOUND`、`REVIEW_NOT_FOUND`、`REVIEW_NOT_STOPPABLE` | `review-updated`、`task-updated` |
+| `taskRollback.getReviews` | 入参：`{ taskId: string }`；返回：[`UiResult`](../../xingmang/core/common.ts#L34)&lt;`readonly ` [`TaskReviewRecord`](../../xingmang/core/task-rollback-contract.ts)`[]`, [`TaskRollbackErrorCode`](../../xingmang/core/task-rollback-contract.ts)&gt; | [`task-rollback-mock.ts`](../../xingmang/core/mocks/task-rollback-mock.ts) | xm: `supported`<br>api: `supported` | Windows: `待核实`（unverified）<br>macOS: `待核实`（unverified）<br>Linux: `待核实`（unverified） | `UNAUTHENTICATED`、`INVALID_INPUT`、`TASK_NOT_FOUND` | 无 |
+| `taskRollback.subscribe` | 入参：`(event: ` [`TaskRollbackDomainEvent`](../../xingmang/core/task-rollback-contract.ts) `) => void`；返回：[`UiUnsubscribe`](../../xingmang/core/common.ts#L38) | [`task-rollback-mock.ts`](../../xingmang/core/mocks/task-rollback-mock.ts)（真实主进程事件总线归 M1-23b） | xm: `supported`<br>api: `supported` | Windows: `部分完成`（partial）<br>macOS: `部分完成`（partial）<br>Linux: `部分完成`（partial） | 无 | 全量 [`TaskRollbackDomainEvent`](../../xingmang/core/task-rollback-contract.ts) |
+
+---
+
+## 7. 登录与账号域方法对照表（`AccountDomainService`，18 项）
 
 依据：[`account-contract.ts`](../../xingmang/core/account-contract.ts) 与现有主进程 [`ipc-contract.ts`](../../electron/ipc-contract.ts) / [`new-api-client.ts`](../../electron/new-api-client.ts) / [`sub2api-relay-backend.ts`](../../electron/sub2api-relay-backend.ts)。**关键现实差距与 I3 边界**：
 1. 现有主进程 `electron/ipc-contract.ts` **没有** `account.updateAvatar` 通道，两套账号后端亦均不支持头像上传/修改（诚实标 `unsupported`）。
@@ -162,7 +181,7 @@
 
 ---
 
-## 7. 第一次打开域方法对照表（`FirstRunDomainService`，10 项）
+## 8. 第一次打开域方法对照表（`FirstRunDomainService`，10 项）
 
 依据：[`16-first-run.md`](./16-first-run.md) §10、[`first-run-contract.ts`](../../xingmang/core/first-run-contract.ts) 与 `#2655` 裁定。**现有主进程状况**：[`electron/ipc-contract.ts`](../../electron/ipc-contract.ts) 目前**没有**专门的第一屏默认工具解析、安装进度状态机、单槽待发送排队、整机一次性升级提示或不透明成果打开通道（后续在主进程按需安装接入 [`cli-install-service.ts`](../../electron/cli-install-service.ts)、[`runtime-install-service.ts`](../../electron/runtime-install-service.ts) 与 `InstallationQueue`），因此三端平台能力均如实标注 `待核实`（`unverified`）。
 
@@ -181,7 +200,7 @@
 
 ---
 
-## 8. 关键口径、安全红线与延后范围
+## 9. 关键口径、安全红线与延后范围
 
 1. **订阅剩余额度口径（对齐 [`subscription-summary.ts`](../../electron/subscription-summary.ts#L102)）**：
    - 历史账号按日/周/月限额窗口取最小正余量（`min(max(0, limit - used))`），例如日限 20 已用 3.4 + 周不限量时，`remainingQuotaStatus === 'known'`、`remainingAmount === 16.6`；全窗口不限额才为 `unlimited`；窗口规则或用量缺失为 `unknown`。

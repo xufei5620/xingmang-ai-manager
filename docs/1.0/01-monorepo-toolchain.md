@@ -17,7 +17,7 @@
 | --- | --- | --- |
 | 根 | [`.nvmrc`](https://github.com/xufei5620/xingmang-ai-manager/blob/798063824c3382a7dc6574ec89616e591c3941f8/.nvmrc) Node 22、npm ci、`package-lock.json` 锁 Electron 45.7.0，`package.json` 声明 ^45.7.0 | `tsconfig.electron.json` 保持 rootDir=electron、CommonJS → `dist-electron/`。原有 renderer、legacy、签名、更新、四连检照留。记录实际 Node/npm 补丁版，锁漂移拒绝 |
 | `vendor/orca/` | [v1.4.316 @ 2c4d6387](https://github.com/stablyai/orca/blob/2c4d6387ff75d332e5c5189f6b1e575cd877dfef/package.json#L327-L432)，Node 24、pnpm 12.18.0（保留 packageManager 完整校验串）、Electron 45.6.1、独立 workspace/lock、32 个补丁 | `electron.vite.config.ts` 与 `config/build-plugins/main-build-entry-points.ts` 增加专用构建目标，保留必需 worker、CLI、daemon。输出 `out/main/xm-workbench.js`、依赖块、preload 与 renderer。白名单拷入 `dist-orca/`，排除上游桌面 index、独立 Electron 及发布器 |
-| `vendor/infinite-canvas/` | [v1.1.0 @ 8f53e360](https://github.com/basketikun/infinite-canvas/blob/8f53e3604398534558bf799d9eeb67c7b6e80e0e/package.json)，另用 pnpm 12.6.0 和自身锁，建议独立 Node 24 作业验证 | 从 `apps/cli/ui` 单建纯渲染目标，输出 `dist-canvas/`。禁止直接带入 CLI 服务、`apps/web`、独立桌面壳或模型脚本。CLI 的 zod 3、lucide-react 1 与工作台 zod 4、lucide-react 0.577 各自解析 |
+| `vendor/infinite-canvas/` | [v1.1.0 @ 8f53e360](https://github.com/basketikun/infinite-canvas/blob/8f53e3604398534558bf799d9eeb67c7b6e80e0e/package.json)，另用 pnpm 12.18.0 和自身锁，建议独立 Node 24 作业验证 | 从 `apps/cli/ui` 单建纯渲染目标，输出 `dist-canvas/`。禁止直接带入 CLI 服务、`apps/web`、独立桌面壳或模型脚本。工作区统一至 zod 4，CLI 的 lucide-react 1 与工作台 lucide-react 0.577 各自解析 |
 
 - 三个工作目录各自安装，禁止根通配 workspace、共用 node_modules、跨树 hoist、跨树 React 实例或把上游移动端独立锁并入。用隔离作业或子 shell，进入目录后核验 Node、包管理器版本与解析根。根和子树锁在冻结安装后均须干净。拟新增的 `scripts/verify-toolchains.cjs` 输出输入 SHA、锁摘要、实际工具版本、补丁清单、目标平台/架构、产物清单与摘要。缺件、重复键、链接越界、非清单输入即失败。
 - [Orca workspace](https://github.com/stablyai/orca/blob/2c4d6387ff75d332e5c5189f6b1e575cd877dfef/pnpm-workspace.yaml#L153-L185) 的键、相对路径、文件内容分别钉住。读取 [pnpm-lock.yaml](https://github.com/stablyai/orca/blob/2c4d6387ff75d332e5c5189f6b1e575cd877dfef/pnpm-lock.yaml#L183-L236) **全部 YAML 文档**，唯一含应用补丁表的文档与 workspace、受审基线逐键相等，校验锁内补丁标识和独立文件摘要，再冻结安装。禁止仅断言数量或只读第一段。少一个、等量替换、改一字节、补丁未应用都要红。上游升级经重新审计才改基线。
@@ -51,7 +51,7 @@ npm run typecheck && npm test && npm run check:v2 && npm run test:v2
 node -v && pnpm -v && pnpm install --frozen-lockfile
 pnpm run typecheck && pnpm run test
 pnpm run build:xm  # 拟新增，electron-vite 专用目标及原生 staging
-# vendor/infinite-canvas，独立 pnpm 12.6.0
+# vendor/infinite-canvas，独立 pnpm 12.18.0
 pnpm -v && pnpm install --frozen-lockfile
 pnpm run build:xm  # 拟新增，仅建画布 UI
 # 回根 Node 22，以下 verify 命令为拟新增门禁

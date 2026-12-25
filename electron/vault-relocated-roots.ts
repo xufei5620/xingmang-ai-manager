@@ -16,11 +16,20 @@ function localPath(value: string): string {
   return path.resolve(value)
 }
 
-// The general relocation policy also accepts links *inside* a profile. Never
-// give it the application directory, realm suffix, project parent tree or file.
+const xingmangUserDataFolderNames = new Set(['星芒ai管理工具', 'xingmang-ai-manager'])
+
+function isXingmangUserDataFolderName(segment: string): boolean {
+  return xingmangUserDataFolderNames.has(segment.toLowerCase())
+}
+
+// The general relocation policy also accepts links *inside* a profile. For
+// userData, follow links only up to Xingmang's own userData root folder (never
+// into children such as realms/, ai-chat/, canvas/, recovery-inbox/, etc.).
+// Never give it the output root, realm suffix, project parent tree or file.
 function relocationPrefix(file: string, kind: Source, homes: readonly string[]): string | null {
   for (const home of homes) {
-    const relative = path.relative(home, file)
+    const base = path.resolve(home)
+    const relative = path.relative(base, file)
     if (!relative || path.isAbsolute(relative)) continue
     const parts = relative.split(path.sep)
     const first = parts[0].toLowerCase()
@@ -28,14 +37,29 @@ function relocationPrefix(file: string, kind: Source, homes: readonly string[]):
     if (kind === 'output') {
       const tail = parts.slice(first === 'documents' ? 1 : 0).join(path.sep)
       if (tail !== aiOutputFolderName && tail !== path.join(aiOutputFolderName, 'realms', 'api-account')) return null
-      return first === 'documents' ? path.join(home, parts[0]) : home
+      return first === 'documents' ? path.join(base, parts[0]) : base
     }
-    if (kind === 'userData' && first === 'appdata' && parts.length > 1) {
-      const roaming = parts.length > 2 && /^(roaming|local)$/i.test(parts[1])
-      return path.join(home, ...parts.slice(0, roaming ? 2 : 1))
+    if (kind === 'userData') {
+      if (first === 'appdata') {
+        if (parts.length === 1) return base
+        if (/^(roaming|local)$/i.test(parts[1])) {
+          if (parts.length > 2) {
+            return path.join(base, ...parts.slice(0, isXingmangUserDataFolderName(parts[2]) ? 3 : 2))
+          }
+          return path.join(base, parts[0])
+        }
+        if (!/^locallow$/i.test(parts[1]) && isXingmangUserDataFolderName(parts[1])) {
+          return path.join(base, ...parts.slice(0, 2))
+        }
+        return path.join(base, parts[0])
+      }
+      if (isXingmangUserDataFolderName(parts[0])) {
+        return path.join(base, parts[0])
+      }
+      return base
     }
-    if (kind === 'project' && (first === 'desktop' || first === 'documents')) return path.join(home, parts[0])
-    return home
+    if (kind === 'project' && (first === 'desktop' || first === 'documents')) return path.join(base, parts[0])
+    return base
   }
   return null
 }
