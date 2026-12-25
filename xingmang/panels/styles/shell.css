@@ -105,8 +105,16 @@
 }
 .xm-main.wide { left: 68px; }
 
+.xm-signed-out {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  isolation: isolate;
+  container: xm-main / size;
+}
+
 .xm-drag-strip { position: absolute; left: 0; right: 0; top: 0; height: 56px; -webkit-app-region: drag; }
-.xm-main :is(button, input, textarea, label, a) { -webkit-app-region: no-drag; }
+.xm-main :is(button, input, textarea, label, a), .xm-signed-out :is(button, input, textarea, label, a), .xm-window-controls button { -webkit-app-region: no-drag; }
 
 .xm-window-controls { position: absolute; right: 10px; top: 17px; z-index: 9; display: flex; transition: .15s; border-radius: 12px; }
 .xm-window-controls button { width: 42px; height: 34px; display: grid; place-items: center; border-radius: 9px; color: var(--ink-2); }

@@ -13,6 +13,7 @@
 /* 弹窗开着时窗口按钮和拖动条照样能用：它们看上去是模糊的，移上去才显出来 */
 .xm-dialog-window { display: none; position: absolute; right: 8px; top: 8px; left: 0; height: 44px; z-index: 46; -webkit-app-region: drag; }
 .xm-overlay-root:has(.xm-dialog-layer) > .xm-dialog-window { display: block; }
+.xm-overlay-root[data-signed-out='true'] > .xm-dialog-window { right: 0; top: 0; }
 .xm-dialog-window .xm-window-controls { opacity: 0; transition: opacity .15s; }
 .xm-dialog-window .xm-window-controls:is(:hover, :focus-within) { opacity: 1; }
 .xm-dialog-layer:has(> .xm-announcement) { z-index: 47; }
@@ -26,10 +27,16 @@
 .xm-field-box > input { flex: 1; min-width: 0; height: 100%; color: var(--ink); }
 .xm-field-box > input:-webkit-autofill { -webkit-text-fill-color: var(--ink); box-shadow: 0 0 0 40px var(--card) inset; }
 .xm-field-box.invalid { box-shadow: 0 0 0 1.5px var(--danger); }
-.xm-field-error { min-height: 21px; margin: 7px 0 13px 2px; font-size: 14px; line-height: 21px; color: var(--danger); }
+.xm-field-error { min-height: 21px; margin: 7px 0 13px 2px; font-size: 14px; line-height: 21px; color: var(--danger); display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.xm-field-error.warning { color: var(--gold); }
+.xm-field-error.info { color: var(--ink-2); }
+.xm-field-error.loading { color: var(--ink-3); }
+.xm-field-error :is(.xm-link, button) { color: var(--blue); font-size: inherit; font-weight: 500; line-height: inherit; border-radius: 6px; display: inline-flex; align-items: center; gap: 2px; }
+.xm-field-error :is(.xm-link, button):hover { text-decoration: underline; text-underline-offset: 4px; }
 
 .xm-toast { position: absolute; top: 12px; left: calc(50% + 114px); transform: translateX(-50%); z-index: 80; height: 44px; max-width: calc(100% - 32px); white-space: nowrap; border-radius: 14px; background: #14284af2; color: #fff; padding: 0 8px 0 18px; display: flex; align-items: center; gap: 14px; font-size: 14px; box-shadow: var(--shadow-popover); animation: xm-drop .18s ease-out; font-family: var(--font-cjk); pointer-events: auto; }
 .xm-overlay-root[data-collapsed='true'] > .xm-toast { left: calc(50% + 30px); }
+.xm-overlay-root[data-signed-out='true'] > .xm-toast { left: 50%; }
 .xm-toast > span { overflow: hidden; text-overflow: ellipsis; }
 .xm-toast > i { width: 10px; }
 .xm-toast > button { height: 32px; padding: 0 12px; border-radius: 9px; background: #ffffff24; font-weight: 600; flex: none; }

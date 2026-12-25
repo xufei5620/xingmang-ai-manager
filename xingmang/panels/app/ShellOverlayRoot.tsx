@@ -1,0 +1,55 @@
+import { useCallback, useState, type KeyboardEvent, type ReactNode, type RefObject } from 'react'
+import { classNames } from '../ui/class-names'
+import { OverlayRootContext } from '../ui/Popover'
+import { Toast, type ToastMessage } from '../ui/Toast'
+import type { DesktopPlatform } from './types'
+import { WindowControls, type WindowActions } from './WindowControls'
+
+export interface ShellOverlayRootProps {
+  platform: DesktopPlatform
+  theme: 'light' | 'dark'
+  collapsed?: boolean
+  signedOut?: boolean
+  overHero?: boolean
+  windowActions: WindowActions
+  maximized?: boolean
+  overlayRef?: RefObject<HTMLDivElement | null>
+  onKeyDown?(event: KeyboardEvent<HTMLDivElement>): void
+  children: ReactNode
+  overlays?: ReactNode
+  toast?: ToastMessage & { key: number }
+  onToastDismiss?(): void
+}
+
+function ignoreDismiss() {}
+
+export function ShellOverlayRoot(props: ShellOverlayRootProps) {
+  const [overlayRoot, setOverlayRoot] = useState<HTMLDivElement | null>(null)
+  const macos = props.platform === 'macos'
+  const { overlayRef } = props
+
+  const attachOverlayRoot = useCallback((node: HTMLDivElement | null) => {
+    setOverlayRoot(node)
+    if (overlayRef) overlayRef.current = node
+  }, [overlayRef])
+
+  return (
+    <OverlayRootContext.Provider value={overlayRoot}>
+      <div className="xm-app" data-theme={props.theme} data-platform={props.platform} onKeyDown={props.onKeyDown}>
+        {props.children}
+        <div
+          className="xm-overlay-root"
+          ref={attachOverlayRoot}
+          data-collapsed={props.collapsed}
+          data-signed-out={props.signedOut ? 'true' : undefined}
+        >
+          <div className={classNames('xm-dialog-window', props.overHero && 'over-hero')}>
+            {!macos && <WindowControls actions={props.windowActions} maximized={props.maximized} />}
+          </div>
+          {props.overlays}
+          {props.toast && <Toast key={props.toast.key} message={props.toast} onDismiss={props.onToastDismiss ?? ignoreDismiss} />}
+        </div>
+      </div>
+    </OverlayRootContext.Provider>
+  )
+}
