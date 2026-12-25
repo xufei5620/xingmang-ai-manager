@@ -13,6 +13,11 @@ const REQUIRED_MANIFEST_INPUTS = Object.freeze([
   'vendor/orca/src/main/xm-backend-entry.ts',
   'vendor/orca/config/xm/build-xm-workbench.mjs',
 ])
+const ALLOWED_DIST_ORCA_DIRS = new Set(['dist-orca/main'])
+const ALLOWED_DIST_ORCA_FILES = new Set([
+  'dist-orca/main/xm-workbench-manifest.json',
+  ...EXPECTED_BUNDLE_FILES.map((name) => `dist-orca/main/${name}`),
+])
 
 function toPosix(value) {
   return value.replaceAll('\\', '/')
@@ -56,15 +61,70 @@ function isWithinDirectory(candidateRealPath, dirRealPath) {
   return normCandidate.startsWith(prefix)
 }
 
+function formatOrcaWorkbenchGuidance(staleReason, buildErrorMessage) {
+  return [
+    `无法自动构建 dist-orca/main（${buildErrorMessage}；前置检查原因：${staleReason}）。`,
+    '仓库默认使用 Node 22，而 vendor/orca 需在 Node 24 + pnpm@12.18.0 下独立预编译一次；编好后只要不改动 vendor/orca 源码，切回 Node 22 执行 npm run compile 会按输入指纹自动复用 dist-orca/main。',
+    '',
+    '请按当前系统先切换到 Node 24（如 nvm use 24），然后直接执行以下命令之一：',
+    '- macOS / Linux（bash/zsh）：',
+    '  (cd vendor/orca && npx --yes pnpm@12.18.0 install --frozen-lockfile --ignore-scripts) && npm_config_user_agent="pnpm/12.18.0 npm/? node/$(node -v)" node scripts/build-orca-workbench.cjs',
+    '- Windows PowerShell：',
+    '  Push-Location vendor/orca; npx --yes pnpm@12.18.0 install --frozen-lockfile --ignore-scripts; Pop-Location; $env:npm_config_user_agent = "pnpm/12.18.0"; node scripts/build-orca-workbench.cjs; Remove-Item Env:npm_config_user_agent',
+    '',
+    '若已装过 vendor/orca/node_modules，也可保留 Node 22 并设置 XINGMANG_ORCA_NODE=<Node 24 可执行文件路径> 与 npm_config_user_agent=pnpm/12.18.0 后直接运行 node scripts/ensure-orca-workbench.cjs。',
+    '详见 AGENTS.md 第 3 节与 docs/CLOUD-SANDBOX.md。',
+  ].join('\n')
+}
+
+function collectUnexpectedDistOrcaEntries(distOrcaDir) {
+  if (!fs.existsSync(distOrcaDir)) return
+  const rootStat = fs.lstatSync(distOrcaDir)
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+    throw new Error('dist-orca 必须是普通目录')
+  }
+  const unexpectedDirs = []
+  const unexpectedFiles = []
+  const walk = (absDir, relPrefix) => {
+    for (const entry of fs.readdirSync(absDir, { withFileTypes: true })) {
+      const absChild = path.join(absDir, entry.name)
+      const relChild = `${relPrefix}/${entry.name}`
+      if (entry.isSymbolicLink()) {
+        unexpectedFiles.push(relChild)
+        continue
+      }
+      if (entry.isDirectory()) {
+        if (!ALLOWED_DIST_ORCA_DIRS.has(relChild)) {
+          unexpectedDirs.push(relChild)
+        }
+        walk(absChild, relChild)
+      } else {
+        if (!ALLOWED_DIST_ORCA_FILES.has(relChild)) {
+          unexpectedFiles.push(relChild)
+        }
+      }
+    }
+  }
+  walk(distOrcaDir, 'dist-orca')
+  if (unexpectedDirs.length > 0) {
+    throw new Error(`dist-orca 中包含清单之外的多余目录: ${unexpectedDirs.sort().join(', ')}`)
+  }
+  if (unexpectedFiles.length > 0) {
+    throw new Error(`dist-orca 中包含清单之外的多余文件: ${unexpectedFiles.sort().join(', ')}`)
+  }
+}
+
 function verifyBuiltOrcaWorkbench(repoRoot = defaultRepoRoot) {
   const realRepoRoot = fs.realpathSync(path.resolve(repoRoot))
-  const outDir = path.join(realRepoRoot, 'dist-orca', 'main')
+  const distOrcaDir = path.join(realRepoRoot, 'dist-orca')
+  const outDir = path.join(distOrcaDir, 'main')
   const manifestPath = path.join(outDir, 'xm-workbench-manifest.json')
   const forbiddenIndex = path.join(outDir, 'index.js')
 
   if (fs.existsSync(forbiddenIndex)) {
     throw new Error('dist-orca/main 中禁止出现上游桌面入口 index.js')
   }
+  collectUnexpectedDistOrcaEntries(distOrcaDir)
   if (!fs.existsSync(manifestPath) || fs.lstatSync(manifestPath).isSymbolicLink() || !fs.lstatSync(manifestPath).isFile()) {
     throw new Error('缺少 dist-orca/main/xm-workbench-manifest.json，请先在 Node 24 下构建 vendor/orca')
   }
@@ -154,13 +214,19 @@ function ensureOrcaWorkbench(options = {}) {
     return { status: 'reused', outDir: reused.outDir, manifest: reused.manifest }
   } catch (staleError) {
     const staleReason = staleError instanceof Error ? staleError.message : String(staleError)
-    const buildResult = builder({
-      orcaDir: path.join(repoRoot, 'vendor', 'orca'),
-      env: options.env || process.env,
-      readNodeVersion: options.readNodeVersion || null,
-      readPnpmVersion: options.readPnpmVersion || null,
-      execRunner: options.execRunner || null,
-    })
+    let buildResult
+    try {
+      buildResult = builder({
+        orcaDir: path.join(repoRoot, 'vendor', 'orca'),
+        env: options.env || process.env,
+        readNodeVersion: options.readNodeVersion || null,
+        readPnpmVersion: options.readPnpmVersion || null,
+        execRunner: options.execRunner || null,
+      })
+    } catch (buildError) {
+      const buildMessage = buildError instanceof Error ? buildError.message : String(buildError)
+      throw new Error(formatOrcaWorkbenchGuidance(staleReason, buildMessage), { cause: buildError })
+    }
     const verified = verifier(repoRoot)
     return {
       status: 'built',
@@ -186,11 +252,15 @@ if (require.main === module) {
 }
 
 module.exports = {
+  ALLOWED_DIST_ORCA_DIRS,
+  ALLOWED_DIST_ORCA_FILES,
   EXPECTED_BUNDLE_FILES,
   FORBIDDEN_UPSTREAM_SNIPPETS,
   REQUIRED_MANIFEST_INPUTS,
   assertNoForbiddenSnippetsInSource,
+  collectUnexpectedDistOrcaEntries,
   ensureOrcaWorkbench,
+  formatOrcaWorkbenchGuidance,
   sha256NormalizedFile,
   verifyBuiltOrcaWorkbench,
 }

@@ -3,7 +3,7 @@ const fs = require('node:fs')
 const path = require('node:path')
 const asarModule = require('@electron/asar')
 const { EXPECTED_FUSES, assertElectronFuseHardening } = require('./electron-fuse-hardening.cjs')
-const { EXPECTED_BUNDLE_FILES, FORBIDDEN_UPSTREAM_SNIPPETS } = require('./ensure-orca-workbench.cjs')
+const { ALLOWED_DIST_ORCA_DIRS, ALLOWED_DIST_ORCA_FILES, EXPECTED_BUNDLE_FILES, FORBIDDEN_UPSTREAM_SNIPPETS } = require('./ensure-orca-workbench.cjs')
 const { OUTPUT_DIRECTORY_NAME: IMAGE_UPSCALE_RUNTIME_DIRECTORY, RUNTIME_FILES: IMAGE_UPSCALE_RUNTIME_FILES } = require('./stage-image-upscale-runtime.cjs')
 const { assertPackagedThirdPartyNotices } = require('./third-party-notices.cjs')
 
@@ -185,25 +185,61 @@ function inspectPackagedImageUpscale(asarPath, manifest = readImageUpscaleManife
   return { modelBytes: model.byteLength, runtimeFiles: count }
 }
 
+function collectPackagedDistOrcaTree(asarPath) {
+  let rootStat = null
+  try {
+    rootStat = statFile(asarPath, archiveEntry('dist-orca'))
+  } catch {
+    return null
+  }
+  if (!rootStat || !rootStat.files || typeof rootStat.files !== 'object') {
+    throw new Error('打包产物里的 dist-orca 必须是目录')
+  }
+  const unexpectedDirs = []
+  const foundFiles = []
+  const walk = (dirNode, relPrefix) => {
+    for (const [name, entry] of Object.entries(dirNode.files)) {
+      const rel = `${relPrefix}/${name}`
+      if (entry && typeof entry === 'object' && entry.files && typeof entry.files === 'object') {
+        if (!ALLOWED_DIST_ORCA_DIRS.has(rel)) {
+          unexpectedDirs.push(rel)
+        }
+        walk(entry, rel)
+      } else {
+        foundFiles.push(rel)
+      }
+    }
+  }
+  walk(rootStat, 'dist-orca')
+  return { unexpectedDirs, foundFiles }
+}
+
 function inspectPackagedOrcaWorkbench(asarPath) {
-  let dirStat = null
-  try {
-    dirStat = statFile(asarPath, archiveEntry('dist-orca/main'))
-  } catch {
-    dirStat = null
+  const distOrcaTree = collectPackagedDistOrcaTree(asarPath)
+  if (distOrcaTree) {
+    if (distOrcaTree.foundFiles.includes('dist-orca/main/index.js')) {
+      throw new Error('打包产物禁止包含上游 Orca 桌面入口 dist-orca/main/index.js')
+    }
+  } else {
+    let strayIndex = false
+    try {
+      extractFile(asarPath, archiveEntry('dist-orca/main/index.js'))
+      strayIndex = true
+    } catch {
+      strayIndex = false
+    }
+    if (strayIndex) {
+      throw new Error('打包产物禁止包含上游 Orca 桌面入口 dist-orca/main/index.js')
+    }
   }
-  if (dirStat?.files && Object.hasOwn(dirStat.files, 'index.js')) {
-    throw new Error('打包产物禁止包含上游 Orca 桌面入口 dist-orca/main/index.js')
-  }
-  let strayIndex = false
-  try {
-    extractFile(asarPath, archiveEntry('dist-orca/main/index.js'))
-    strayIndex = true
-  } catch {
-    strayIndex = false
-  }
-  if (strayIndex) {
-    throw new Error('打包产物禁止包含上游 Orca 桌面入口 dist-orca/main/index.js')
+  if (distOrcaTree) {
+    if (distOrcaTree.unexpectedDirs.length > 0) {
+      throw new Error(`打包产物的 dist-orca 包含清单之外的多余目录：${distOrcaTree.unexpectedDirs.sort().join(', ')}`)
+    }
+    const unexpectedFiles = distOrcaTree.foundFiles.filter((rel) => !ALLOWED_DIST_ORCA_FILES.has(rel)).sort()
+    if (unexpectedFiles.length > 0) {
+      throw new Error(`打包产物的 dist-orca 包含清单之外的多余文件：${unexpectedFiles.join(', ')}`)
+    }
   }
 
   const manifestRaw = packagedBytes(asarPath, 'dist-orca/main/xm-workbench-manifest.json', 'Orca 工作台清单').toString('utf8')

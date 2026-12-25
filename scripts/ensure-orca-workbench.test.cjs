@@ -124,7 +124,7 @@ test('detects modified source input and triggers rebuild; rejects Node 22 when s
   assert.equal(rebuilt, true)
   assert.equal(outcome.status, 'built')
 
-  // 缺失 dist-orca 且不传有效 Node 24 时必须明确拒绝，绝不静默跳过
+  // 缺失 dist-orca 且不传有效 Node 24 时必须明确拒绝，并给出可照抄命令与文档入口，绝不静默跳过
   const staleMissing = makeTempRepo()
   assert.throws(
     () =>
@@ -133,11 +133,20 @@ test('detects modified source input and triggers rebuild; rejects Node 22 when s
         env: {},
         readNodeVersion: () => 'v22.20.0',
       }),
-    /Node 24/,
+    (err) => {
+      const msg = err instanceof Error ? err.message : String(err)
+      assert.match(msg, /Node 24/)
+      assert.match(msg, /npx --yes pnpm@12\.18\.0 install --frozen-lockfile --ignore-scripts/)
+      assert.match(msg, /node scripts\/build-orca-workbench\.cjs/)
+      assert.match(msg, /PowerShell/)
+      assert.match(msg, /AGENTS\.md/)
+      assert.match(msg, /docs\/CLOUD-SANDBOX\.md/)
+      return true
+    },
   )
 })
 
-test('rejects tampered bundle bytes, upstream leak snippets, or unexpected index.js', () => {
+test('rejects tampered bundle bytes, upstream leak snippets, unexpected index.js, or extra files/dirs under dist-orca', () => {
   const tampered = seedValidBuiltRepo()
   fs.writeFileSync(path.join(tampered.outDir, 'xm-workbench.js'), '"use strict"; // swapped\n', 'utf8')
   assert.throws(() => verifyBuiltOrcaWorkbench(tampered.root), /SHA-256 不一致/)
@@ -150,6 +159,20 @@ test('rejects tampered bundle bytes, upstream leak snippets, or unexpected index
   const extraIndex = seedValidBuiltRepo()
   fs.writeFileSync(path.join(extraIndex.outDir, 'index.js'), 'bad\n', 'utf8')
   assert.throws(() => verifyBuiltOrcaWorkbench(extraIndex.root), /index\.js/)
+
+  const extraInMain = seedValidBuiltRepo()
+  fs.writeFileSync(path.join(extraInMain.outDir, 'extra.js'), 'bad\n', 'utf8')
+  assert.throws(() => verifyBuiltOrcaWorkbench(extraInMain.root), /多余文件.*dist-orca\/main\/extra\.js/)
+
+  const extraTopLevel = seedValidBuiltRepo()
+  fs.writeFileSync(path.join(extraTopLevel.root, 'dist-orca', 'extra.js'), 'bad\n', 'utf8')
+  assert.throws(() => verifyBuiltOrcaWorkbench(extraTopLevel.root), /多余文件.*dist-orca\/extra\.js/)
+
+  const extraSubdir = seedValidBuiltRepo()
+  const extraPreloadDir = path.join(extraSubdir.root, 'dist-orca', 'preload')
+  fs.mkdirSync(extraPreloadDir, { recursive: true })
+  fs.writeFileSync(path.join(extraPreloadDir, 'bridge.js'), 'bad\n', 'utf8')
+  assert.throws(() => verifyBuiltOrcaWorkbench(extraSubdir.root), /多余目录.*dist-orca\/preload/)
 
   // 测试 build-xm-workbench.mjs 与 ensure-orca-workbench.cjs 使用同一个禁词数组真相源
   assert.ok(FORBIDDEN_UPSTREAM_SNIPPETS.includes('https://stably.ai'))

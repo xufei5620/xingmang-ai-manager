@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import ts from 'typescript'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { OrcaRemoteFeatureId, OrcaWorkbenchBundleExports, OrcaWorkbenchMountContext } from './adapters/orca'
 import {
@@ -1066,5 +1067,233 @@ describe('createOrcaWorkbenchHost', () => {
       '工作台组件尚未就绪或文件缺失，请重新打开后再试。',
     )
     await hostMissing.dispose()
+  })
+
+  it('2652-2: uses 重新连接 consistently across host user-facing messages and keeps 挂载/后端/守卫 out of customer copy', async () => {
+    const technicalCopyPattern = /挂载|后端|守卫/
+    const retryableSamples = [
+      '上一进程尚未确认退出',
+      '子进程未能确认退出',
+      '租约校验失败',
+      '操作超时',
+      '断云守卫未激活',
+      '子进程意外退出',
+    ]
+    for (const rawInput of retryableSamples) {
+      const msg = sanitizeWorkbenchUserMessage(new Error(rawInput), '工作台启动失败，请点击重新连接。')
+      expect(msg).toContain('重新连接')
+      expect(msg).not.toMatch(technicalCopyPattern)
+    }
+    const nonRetryableSamples = [
+      '已被远程配置停用',
+      '未找到 dist-orca/main/xm-workbench.js，工作台后端产物缺失',
+      '工作台目录符号链接不允许',
+      '缺少探测能力',
+      '尚未挂载',
+      '未名异常',
+    ]
+    for (const rawInput of nonRetryableSamples) {
+      const msg = sanitizeWorkbenchUserMessage(new Error(rawInput), '工作台尚未连接就绪。')
+      expect(msg).not.toMatch(technicalCopyPattern)
+    }
+
+    const userDataRoot = makeTempUserDataRoot()
+    const validLease = { siteId: 'xm' as const, userId: 19, sessionRevision: 1 }
+    const collectedMessages: string[] = []
+
+    // 1. 缺包 host：unauthenticated ping 与 missing-bundle reason
+    const hostMissing = createOrcaWorkbenchHost({
+      appRoot: path.join(userDataRoot, 'missing-app'),
+      appVersion: '1.0.0-test',
+      userDataRoot,
+      isFeatureEnabled: () => true,
+      adapterOptions: { exists: () => false, loadBundle: vi.fn() },
+    })
+    const guestPing = await hostMissing.ping()
+    collectedMessages.push(guestPing.message)
+    const missingSnapshot = await hostMissing.syncAccount(validLease)
+    if (missingSnapshot.reason) collectedMessages.push(missingSnapshot.reason)
+    await hostMissing.dispose()
+
+    // 2. 启动失败（含 onRollback）与自检失败
+    let allowReady = false
+    let diagDecloudActive = false
+    let pingMode: 'ok' | 'decloud-off' | 'db-null' | 'db-closed' | 'throw' = 'ok'
+    let failDispose = false
+    const exitListeners: Array<(detail: { code: number | null; pid: number | null }) => void> = []
+    const rollbackMessages: string[] = []
+
+    const hostMounted = createOrcaWorkbenchHost({
+      appRoot: path.join(userDataRoot, 'app-root'),
+      appVersion: '1.0.0-test',
+      userDataRoot,
+      isFeatureEnabled: () => true,
+      adapterOptions: {
+        exists: () => true,
+        onRollback: (_lease, reason) => {
+          rollbackMessages.push(reason)
+        },
+        loadBundle: () => ({
+          mount: (context) => {
+            if (!allowReady) {
+              throw new Error('raw launch error')
+            }
+            return {
+              contractVersion: 1,
+              lease: context.lease,
+              onExit: (listener) => {
+                exitListeners.push(listener)
+                return () => {
+                  const pos = exitListeners.indexOf(listener)
+                  if (pos >= 0) exitListeners.splice(pos, 1)
+                }
+              },
+              getDiagnostics: () => ({
+                helperId: 'orca-backend',
+                pid: 4099,
+                alive: true,
+                startedAt: 1,
+                decloudActive: diagDecloudActive,
+                blockedCloudAttempts: 0,
+                lease: context.lease,
+                tenantStorageRelativePath: 'profiles/default/profile-state.db',
+              }),
+              ping: async () => {
+                if (pingMode === 'throw') throw new Error('raw ping error')
+                return {
+                  ok: true,
+                  pid: 4099,
+                  uptimeMs: 10,
+                  latencyMs: 1,
+                  decloudActive: pingMode !== 'decloud-off',
+                  blockedCloudAttempts: 0,
+                  dbOpen: pingMode === 'db-null' ? null : pingMode !== 'db-closed',
+                }
+              },
+              dispose: async () => {
+                if (failDispose) throw new Error('raw dispose error')
+              },
+            }
+          },
+        }),
+      },
+    })
+
+    const mountFailed = await hostMounted.syncAccount(validLease)
+    expect(mountFailed.phase).toBe('failed')
+    expect(mountFailed.reason).toContain('重新连接')
+    collectedMessages.push(mountFailed.reason ?? '')
+
+    allowReady = true
+    diagDecloudActive = false
+    const selfCheckFailed = await hostMounted.retryMount()
+    expect(selfCheckFailed.phase).toBe('failed')
+    expect(selfCheckFailed.reason).toContain('重新连接')
+    collectedMessages.push(selfCheckFailed.reason ?? '')
+
+    diagDecloudActive = true
+    expect((await hostMounted.retryMount()).phase).toBe('ready')
+    const okPing = await hostMounted.ping()
+    expect(okPing.ok).toBe(true)
+    expect(okPing.message).toBe('工作台连接正常')
+    collectedMessages.push(okPing.message)
+
+    for (const mode of ['decloud-off', 'db-null', 'db-closed', 'throw'] as const) {
+      expect((await hostMounted.retryMount()).phase).toBe('ready')
+      pingMode = mode
+      const pingRes = await hostMounted.ping()
+      expect(pingRes.ok).toBe(false)
+      collectedMessages.push(pingRes.message)
+      if (hostMounted.getState().reason) collectedMessages.push(hostMounted.getState().reason!)
+      if (mode !== 'db-null') {
+        expect(pingRes.message).toContain('重新连接')
+      }
+    }
+    pingMode = 'ok'
+
+    expect((await hostMounted.retryMount()).phase).toBe('ready')
+    expect(exitListeners.length).toBeGreaterThan(0)
+    exitListeners.slice().forEach((listener) => listener({ code: 1, pid: 4099 }))
+    expect(hostMounted.getState().phase).toBe('failed')
+    expect(hostMounted.getState().reason).toContain('重新连接')
+    collectedMessages.push(hostMounted.getState().reason ?? '')
+
+    expect((await hostMounted.retryMount()).phase).toBe('ready')
+    failDispose = true
+    await hostMounted.quiesce()
+    expect(hostMounted.getState().phase).toBe('failed')
+    expect(hostMounted.getState().reason).toContain('重新连接')
+    collectedMessages.push(hostMounted.getState().reason ?? '')
+
+    failDispose = false
+    await hostMounted.dispose()
+
+    for (const text of [...collectedMessages, ...rollbackMessages]) {
+      expect(text).not.toMatch(technicalCopyPattern)
+    }
+
+    // 3. 源码静态 AST 扫描：主机端返回给用户的文案、reason/message/fallback 以及渲染层 UI 提示均不得含「挂载/后端/守卫」
+    const collectStringLiterals = (node: ts.Node, source: ts.SourceFile, sink: Array<{ line: number; text: string }>) => {
+      const visit = (cur: ts.Node) => {
+        if (ts.isStringLiteral(cur) || ts.isNoSubstitutionTemplateLiteral(cur) || ts.isTemplateHead(cur) || ts.isTemplateMiddle(cur) || ts.isTemplateTail(cur)) {
+          sink.push({ line: source.getLineAndCharacterOfPosition(cur.getStart(source)).line + 1, text: cur.text })
+        }
+        ts.forEachChild(cur, visit)
+      }
+      visit(node)
+    }
+
+    const inspectUserCopyAst = (relativePath: string): string[] => {
+      const absPath = path.resolve(__dirname, '..', relativePath)
+      const sourceText = fs.readFileSync(absPath, 'utf8')
+      const source = ts.createSourceFile(absPath, sourceText, ts.ScriptTarget.Latest, true)
+      const hits: Array<{ line: number; text: string }> = []
+
+      const walk = (node: ts.Node) => {
+        if (
+          ts.isFunctionDeclaration(node)
+          && (node.name?.text === 'sanitizeWorkbenchUserMessage' || node.name?.text === 'sanitizeWorkbenchUiError')
+        ) {
+          const findReturns = (sub: ts.Node) => {
+            if (ts.isReturnStatement(sub) && sub.expression) {
+              collectStringLiterals(sub.expression, source, hits)
+            }
+            ts.forEachChild(sub, findReturns)
+          }
+          findReturns(node)
+        }
+        if (
+          ts.isPropertyAssignment(node)
+          && (ts.isIdentifier(node.name) || ts.isStringLiteral(node.name))
+          && (node.name.text === 'reason' || node.name.text === 'message')
+        ) {
+          collectStringLiterals(node.initializer, source, hits)
+        }
+        if (
+          ts.isCallExpression(node)
+          && ts.isIdentifier(node.expression)
+          && (node.expression.text === 'sanitizeWorkbenchUserMessage' || node.expression.text === 'sanitizeWorkbenchUiError')
+          && node.arguments.length >= 2
+        ) {
+          collectStringLiterals(node.arguments[1], source, hits)
+        }
+        if (ts.isJsxText(node)) {
+          const trimmed = node.getText(source).trim()
+          if (trimmed) hits.push({ line: source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1, text: trimmed })
+        }
+        if (ts.isJsxAttribute(node) && node.initializer && ['title', 'body', 'aria-label'].includes(node.name.getText(source))) {
+          collectStringLiterals(node.initializer, source, hits)
+        }
+        ts.forEachChild(node, walk)
+      }
+      walk(source)
+
+      return hits
+        .filter((item) => technicalCopyPattern.test(item.text))
+        .map((item) => `${relativePath}:${item.line} ${item.text}`)
+    }
+
+    expect(inspectUserCopyAst('electron/orca-workbench-host.ts')).toEqual([])
+    expect(inspectUserCopyAst('src/renderer-v2/features/workbench/WorkbenchBlankHost.tsx')).toEqual([])
   })
 })

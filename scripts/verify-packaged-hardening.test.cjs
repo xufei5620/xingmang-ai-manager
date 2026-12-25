@@ -274,7 +274,7 @@ test('finds the one platform executable in an unpacked directory', async (t) => 
   assert.throws(() => resolvePackagedExecutable(linux), /多个平台的主程序/)
 })
 
-async function createOrcaWorkbenchFixture(t, { omit = [], wbText = '"use strict"; exports.XM_WORKBENCH_CONTRACT_VERSION = 1;\n', beText = '"use strict"; console.log("ok");\n', includeIndex = false, shaMismatch = false } = {}) {
+async function createOrcaWorkbenchFixture(t, { omit = [], wbText = '"use strict"; exports.XM_WORKBENCH_CONTRACT_VERSION = 1;\n', beText = '"use strict"; console.log("ok");\n', includeIndex = false, shaMismatch = false, extraFiles = {} } = {}) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'xingmang-hardening-orca-'))
   t.after(() => fs.rm(root, { recursive: true, force: true }))
   const source = path.join(root, 'app')
@@ -298,6 +298,7 @@ async function createOrcaWorkbenchFixture(t, { omit = [], wbText = '"use strict"
     'dist-orca/main/xm-workbench.js': wbText,
     'dist-orca/main/xm-backend-entry.js': beText,
     'dist-orca/main/xm-workbench-manifest.json': JSON.stringify(manifest),
+    ...extraFiles,
   }
   if (includeIndex) files['dist-orca/main/index.js'] = 'desktop entry'
   for (const [relative, text] of Object.entries(files)) {
@@ -333,4 +334,16 @@ test('accepts a package that carries declouded dist-orca/main bundles and reject
 
   const leaked = await createOrcaWorkbenchFixture(t, { wbText: 'const u = "https://stably.ai";\n' })
   assert.throws(() => inspectPackagedOrcaWorkbench(leaked), /禁止的上游桌面入口或未去云端点标记/)
+
+  const strayInMain = await createOrcaWorkbenchFixture(t, { extraFiles: { 'dist-orca/main/stray.js': 'extra\n' } })
+  assert.throws(() => inspectPackagedOrcaWorkbench(strayInMain), /清单之外的多余文件.*dist-orca\/main\/stray\.js/)
+
+  const strayTopLevel = await createOrcaWorkbenchFixture(t, { extraFiles: { 'dist-orca/top-level.js': 'extra\n' } })
+  assert.throws(() => inspectPackagedOrcaWorkbench(strayTopLevel), /清单之外的多余文件.*dist-orca\/top-level\.js/)
+
+  const strayPreloadDir = await createOrcaWorkbenchFixture(t, { extraFiles: { 'dist-orca/preload/bridge.js': 'extra\n' } })
+  assert.throws(() => inspectPackagedOrcaWorkbench(strayPreloadDir), /清单之外的多余目录.*dist-orca\/preload/)
+
+  const strayNestedDir = await createOrcaWorkbenchFixture(t, { extraFiles: { 'dist-orca/main/chunks/chunk.js': 'extra\n' } })
+  assert.throws(() => inspectPackagedOrcaWorkbench(strayNestedDir), /清单之外的多余目录.*dist-orca\/main\/chunks/)
 })

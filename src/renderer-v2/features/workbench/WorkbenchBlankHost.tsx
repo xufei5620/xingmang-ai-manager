@@ -24,7 +24,7 @@ export function sanitizeWorkbenchUiError(cause: unknown, fallback: string): stri
   if (!raw) return fallback
   if (raw.includes('尚未确认退出') || raw.includes('未确认退出')) return '上一工作台服务正在关闭，请稍后再试。'
   if (raw.includes('停用')) return '工作台功能当前暂不可用。'
-  if (raw.includes('尚未挂载') || raw.includes('已退出')) return '工作台尚未准备就绪，请点击重新连接。'
+  if (raw.includes('尚未挂载') || raw.includes('尚未连接') || raw.includes('已退出') || raw.includes('已断开')) return '工作台尚未准备就绪，请点击重新连接。'
   if (raw.includes('超时')) return '工作台响应超时，请点击重新连接。'
   if (raw.includes('尚未就绪') || raw.includes('文件缺失') || raw.includes('xm-workbench.js') || raw.includes('产物')) {
     return '工作台组件尚未就绪或文件缺失，请重新打开后再试。'
@@ -132,7 +132,7 @@ export function createWorkbenchBlankHostController(
       applyIncomingState(next, false)
     } catch (cause) {
       if (disposed || actionSeq !== startActionSeq || pushSeq !== startPushSeq) return
-      error = sanitizeWorkbenchUiError(cause, '重新挂载工作台失败，请稍后重试。')
+      error = sanitizeWorkbenchUiError(cause, '重新连接工作台失败，请稍后重试。')
       emit()
     } finally {
       if (!disposed && actionSeq === startActionSeq) {
@@ -166,7 +166,7 @@ export function createWorkbenchBlankHostController(
         return
       }
       pingResult = null
-      error = sanitizeWorkbenchUiError(cause, '工作台连通检测失败，请点击重新挂载。')
+      error = sanitizeWorkbenchUiError(cause, '工作台连通检测失败，请点击重新连接。')
       emit()
     } finally {
       if (!disposed && actionSeq === startActionSeq) {
@@ -228,7 +228,7 @@ export function WorkbenchBlankHost({ native, onBack, initialState = null }: Work
   const { state, pingResult, busy, error } = uiState
   const phase = state?.phase ?? 'unauthenticated'
   const showWarning = phase === 'missing-bundle' || phase === 'failed' || phase === 'disabled'
-  const safeReason = state?.reason ? sanitizeWorkbenchUiError(state.reason, '工作台状态异常，请点击重新挂载。') : null
+  const safeReason = state?.reason ? sanitizeWorkbenchUiError(state.reason, '工作台状态异常，请点击重新连接。') : null
 
   return (
     <main className="v2-main" data-testid="workbench-blank-host" style={{ maxWidth: 820, margin: '48px auto', padding: '0 24px', display: 'grid', gap: 16 }}>

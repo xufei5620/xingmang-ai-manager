@@ -12729,7 +12729,7 @@ describe('Antigravity channels', () => {
       decloudActive: true,
       blockedCloudAttempts: null,
       dbOpen: null,
-      message: '工作台尚未挂载就绪',
+      message: '工作台尚未连接就绪',
     }
     const orcaWorkbenchHost = {
       bundlePath: 'C:\\app\\dist-orca\\main\\xm-workbench.js',

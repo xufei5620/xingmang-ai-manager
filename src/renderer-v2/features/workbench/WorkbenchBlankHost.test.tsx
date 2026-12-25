@@ -111,12 +111,13 @@ describe('WorkbenchBlankHost', () => {
             ...baseState,
             phase,
             bundlePresent: phase !== 'missing-bundle',
-            reason: `工作台隔离后端响应超时 (${phase})`,
+            reason: `工作台响应超时 (${phase})`,
           },
         }),
       )
       expect(warningMarkup).toContain(workbenchPhaseTitle(phase))
       expect(warningMarkup).toContain('响应超时')
+      expect(warningMarkup).not.toMatch(/挂载|后端|守卫/)
     }
   })
 
@@ -159,7 +160,7 @@ describe('WorkbenchBlankHost', () => {
           decloudActive: true,
           blockedCloudAttempts: 0,
           dbOpen: true,
-          message: '工作台隔离后端连接正常',
+          message: '工作台连接正常',
         })
         .mockReturnValueOnce(slowPingDeferred.promise),
       onWorkbenchStateChanged: vi.fn((cb: (next: WorkbenchStateSnapshot) => void) => {
@@ -212,7 +213,7 @@ describe('WorkbenchBlankHost', () => {
       decloudActive: true,
       blockedCloudAttempts: 0,
       dbOpen: true,
-      message: '工作台隔离后端连接正常',
+      message: '工作台连接正常',
     })
     await pendingSlowPing
     expect(latestUi.state?.lease?.siteId).toBe('api')
@@ -288,7 +289,7 @@ describe('WorkbenchBlankHost', () => {
         decloudActive: true,
         blockedCloudAttempts: 0,
         dbOpen: true,
-        message: '工作台隔离后端连接正常',
+        message: '工作台连接正常',
       }),
       onWorkbenchStateChanged: vi.fn((cb: (next: WorkbenchStateSnapshot) => void) => {
         pushListeners.push(cb)
@@ -317,7 +318,7 @@ describe('WorkbenchBlankHost', () => {
     const retry1 = controller.retry()
     expect(latestUi.busy).toBe(true)
     emitPush(stateB)
-    retrySwitchDeferred.reject(new Error('工作台隔离后端响应超时'))
+    retrySwitchDeferred.reject(new Error('工作台响应超时'))
     await retry1
     expect(latestUi.state?.lease?.siteId).toBe('api')
     expect(latestUi.state?.lease?.userId).toBe(8)
@@ -328,7 +329,7 @@ describe('WorkbenchBlankHost', () => {
     const retry2 = controller.retry()
     expect(latestUi.busy).toBe(true)
     emitPush(guestState)
-    retryLogoutDeferred.reject(new Error('工作台隔离后端响应超时'))
+    retryLogoutDeferred.reject(new Error('工作台响应超时'))
     await retry2
     expect(latestUi.state?.phase).toBe('unauthenticated')
     expect(latestUi.error).toBeNull()
