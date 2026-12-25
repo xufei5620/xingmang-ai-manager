@@ -68,6 +68,28 @@ function readScriptTestList(listPath, { repoRoot = defaultRepoRoot, requireExist
   return suites
 }
 
+function compareSuiteNames(a, b) {
+  return a < b ? -1 : a > b ? 1 : 0
+}
+
+function assertScriptTestListSorted(suites, listLabel = 'scripts/*.list') {
+  if (!Array.isArray(suites) || suites.length <= 1) {
+    return
+  }
+  for (let i = 1; i < suites.length; i += 1) {
+    if (compareSuiteNames(suites[i - 1], suites[i]) > 0) {
+      const entry = suites[i]
+      const sorted = [...suites].sort(compareSuiteNames)
+      const targetIndex = sorted.indexOf(entry)
+      if (targetIndex === 0) {
+        throw new Error(`脚本测试清单 ${listLabel} 未按字母顺序排列：${entry} 应插在清单第一行（${sorted[1]} 之前）`)
+      }
+      const prevEntry = sorted[targetIndex - 1]
+      throw new Error(`脚本测试清单 ${listLabel} 未按字母顺序排列：${entry} 应插在 ${prevEntry} 后面`)
+    }
+  }
+}
+
 function listAllScriptTestSuites(repoRoot = defaultRepoRoot, options = {}) {
   const testScripts = readScriptTestList(TEST_SCRIPTS_LIST, { repoRoot, ...options })
   const posttestScripts = readScriptTestList(POSTTEST_SCRIPTS_LIST, { repoRoot, ...options })
@@ -172,7 +194,9 @@ module.exports = {
   ALLOWED_SUITE_LINE,
   POSTTEST_SCRIPTS_LIST,
   TEST_SCRIPTS_LIST,
+  assertScriptTestListSorted,
   buildNodeTestArgs,
+  compareSuiteNames,
   listAllScriptTestSuites,
   parseCliArgs,
   readScriptTestList,

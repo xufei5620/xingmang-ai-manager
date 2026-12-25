@@ -9,7 +9,9 @@ const test = require('node:test')
 const {
   POSTTEST_SCRIPTS_LIST,
   TEST_SCRIPTS_LIST,
+  assertScriptTestListSorted,
   buildNodeTestArgs,
+  compareSuiteNames,
   listAllScriptTestSuites,
   parseCliArgs,
   readScriptTestList,
@@ -133,7 +135,40 @@ test('parseCliArgs and runScriptTests invoke process.execPath without shell:true
   assert.equal(exitSignal, 1)
 })
 
-test('real repository manifests hold disjoint existing suites and package.json wires test:scripts cleanly', () => {
+test('assertScriptTestListSorted enforces ASCII alphabetical order and points to exact insert position', () => {
+  assert.equal(compareSuiteNames('scripts/a.test.cjs', 'scripts/b.test.cjs'), -1)
+  assert.equal(compareSuiteNames('scripts/b.test.cjs', 'scripts/a.test.cjs'), 1)
+  assert.equal(compareSuiteNames('scripts/a.test.cjs', 'scripts/a.test.cjs'), 0)
+
+  assert.doesNotThrow(() => assertScriptTestListSorted([], TEST_SCRIPTS_LIST))
+  assert.doesNotThrow(() => assertScriptTestListSorted(['scripts/a.test.cjs'], TEST_SCRIPTS_LIST))
+  assert.doesNotThrow(() =>
+    assertScriptTestListSorted(
+      ['scripts/a.test.cjs', 'scripts/b.test.cjs', 'scripts/c.test.cjs'],
+      TEST_SCRIPTS_LIST,
+    ),
+  )
+
+  assert.throws(
+    () =>
+      assertScriptTestListSorted(
+        ['scripts/a.test.cjs', 'scripts/c.test.cjs', 'scripts/b.test.cjs'],
+        TEST_SCRIPTS_LIST,
+      ),
+    /scripts\/b\.test\.cjs.*应插在 scripts\/a\.test\.cjs 后面/,
+  )
+
+  assert.throws(
+    () =>
+      assertScriptTestListSorted(
+        ['scripts/b.test.cjs', 'scripts/a.test.cjs'],
+        POSTTEST_SCRIPTS_LIST,
+      ),
+    /scripts\/a\.test\.cjs.*应插在清单第一行（scripts\/b\.test\.cjs 之前）/,
+  )
+})
+
+test('real repository manifests hold disjoint sorted existing suites and package.json wires test:scripts cleanly', () => {
   const packageJson = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8'))
   assert.equal(packageJson.scripts['test:scripts'], `node scripts/run-script-tests.cjs --concurrency 1 ${TEST_SCRIPTS_LIST}`)
   assert.equal(packageJson.scripts['posttest:scripts'], `node scripts/run-script-tests.cjs ${POSTTEST_SCRIPTS_LIST}`)
@@ -142,4 +177,6 @@ test('real repository manifests hold disjoint existing suites and package.json w
   assert.ok(testScripts.includes('scripts/run-script-tests.test.cjs'))
   assert.ok(posttestScripts.includes('scripts/self-check.test.cjs'))
   assert.equal(new Set(all).size, testScripts.length + posttestScripts.length, 'test-scripts.list 与 posttest-scripts.list 不能重复包含同一套件')
+  assertScriptTestListSorted(testScripts, TEST_SCRIPTS_LIST)
+  assertScriptTestListSorted(posttestScripts, POSTTEST_SCRIPTS_LIST)
 })
