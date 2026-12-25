@@ -1,10 +1,14 @@
 import {
   CHAT_BUILTIN_DEFAULT_PROVIDER_ID,
+  CHAT_VOICE_INPUT_STATES,
   type ChatAttachmentCompatibilityWarning,
   type ChatAttachmentKind,
   type ChatAttachmentLimits,
   type ChatAttachmentSource,
   type ChatBillingSourceKind,
+  type ChatCompactionSupport,
+  type ChatCompactContextInput,
+  type ChatCompactContextResult,
   type ChatContextUsage,
   type ChatConversationDetail,
   type ChatConversationDefaultsSnapshot,
@@ -14,7 +18,10 @@ import {
   type ChatDefaultProviderSnapshot,
   type ChatDomainEvent,
   type ChatDomainService,
+  type ChatDownloadVoiceModelResult,
   type ChatErrorCode,
+  type ChatFastModeState,
+  type ChatFastModeSupport,
   type ChatForkToCliResult,
   type ChatInteractionMode,
   type ChatInteractiveRequest,
@@ -26,6 +33,7 @@ import {
   type ChatModelOption,
   type ChatOpenInNativeAppResult,
   type ChatPermissionMode,
+  type ChatPermissionSupport,
   type ChatProjectFolderRef,
   type ChatProviderCatalogSnapshot,
   type ChatProviderOption,
@@ -41,14 +49,21 @@ import {
   type ChatSendMessageResult,
   type ChatSkillInvocationSupport,
   type ChatStagedAttachmentDraft,
+  type ChatStartVoiceInputInput,
+  type ChatStartVoiceInputResult,
   type ChatStopTurnResult,
+  type ChatStopVoiceInputInput,
+  type ChatStopVoiceInputResult,
   type ChatUpdateConversationOptionsInput,
   type ChatUpdateDefaultsInput,
+  type ChatVoiceInputSnapshot,
+  type ChatVoiceInputState,
 } from '../chat-contract'
 import {
   uiErr,
   uiOk,
   type UiAccountLease,
+  type UiDomainError,
   type UiPlatformId,
   type UiResult,
   type UiSiteId,
@@ -70,6 +85,8 @@ export type MockChatScenarioId =
   | 'awaiting-answer'
   | 'failure'
 
+export type ChatMockAsyncGateHook = (operation: string) => Promise<void>
+
 export interface MockChatStateReader {
   getScenario(): MockChatScenarioId
   getLease(): UiAccountLease | null
@@ -78,6 +95,7 @@ export interface MockChatStateReader {
   getSessionRevision(): number
   getRemovedProviders?(): readonly string[]
   getUnsupportedSkillProviders?(): readonly string[]
+  getPermissionSupportOverrides?(): Readonly<Record<string, ChatPermissionSupport>>
   isOwnDeepSeekCredentialConfigured?(lease: UiAccountLease | null): boolean
   isSiteDeepSeekAvailable?(): boolean
   hasAvailableFunds?(): boolean
@@ -108,6 +126,7 @@ interface StoredProviderDefaults {
   reasoningEffort: string | null
   permissionMode: string | null
   interactionMode: string | null
+  fastMode: boolean | null
   updatedAt: string
 }
 
@@ -222,6 +241,7 @@ function buildProviderCatalog(
   ownDeepSeekConfigured = false,
   siteDeepSeekAvailable = scenario !== 'no-deepseek',
   unsupportedSkillProviders: readonly string[] = [],
+  permissionSupportOverrides: Readonly<Record<string, ChatPermissionSupport>> = {},
 ): readonly ChatProviderOption[] {
   const reportWindow = scenario !== 'context-unknown'
   const unsupportedSkillSet = new Set(unsupportedSkillProviders)
@@ -309,6 +329,7 @@ function buildProviderCatalog(
         { id: 'max', displayName: '最高' },
       ],
       defaultReasoningEffort: 'medium',
+      supportsFastMode: true,
     },
     {
       id: 'claude-opus-4-6',
@@ -323,6 +344,7 @@ function buildProviderCatalog(
         { id: 'high', displayName: '高', isDefault: true },
       ],
       defaultReasoningEffort: 'high',
+      supportsFastMode: true,
     },
     {
       id: 'claude-haiku-4-5',
@@ -331,6 +353,7 @@ function buildProviderCatalog(
       supportsImages: true,
       ...(reportWindow ? { contextWindowTokens: 200_000 } : {}),
       supportsReasoningEffort: false,
+      supportsFastMode: false,
     },
   ]
 
@@ -349,6 +372,7 @@ function buildProviderCatalog(
         { id: 'xhigh', displayName: '超高' },
       ],
       defaultReasoningEffort: 'medium',
+      supportsFastMode: true,
     },
     {
       id: 'gpt-5.3-codex',
@@ -363,6 +387,7 @@ function buildProviderCatalog(
         { id: 'high', displayName: '高', isDefault: true },
       ],
       defaultReasoningEffort: 'high',
+      supportsFastMode: true,
     },
     {
       id: 'gpt-4.1-mini',
@@ -370,6 +395,7 @@ function buildProviderCatalog(
       isDefault: false,
       supportsImages: true,
       supportsReasoningEffort: false,
+      supportsFastMode: false,
     },
   ]
 
@@ -388,6 +414,7 @@ function buildProviderCatalog(
         { id: 'max', displayName: '最高' },
       ],
       defaultReasoningEffort: 'high',
+      supportsFastMode: false,
     },
     {
       id: 'deepseek-v4-pro',
@@ -402,6 +429,7 @@ function buildProviderCatalog(
         { id: 'max', displayName: '最高' },
       ],
       defaultReasoningEffort: 'high',
+      supportsFastMode: false,
     },
   ]
 
@@ -415,12 +443,18 @@ function buildProviderCatalog(
       availability: dshAvailability,
       ...(dshUnavailableReason ? { unavailableReason: dshUnavailableReason } : {}),
       models: dshModels,
-      permissionSupport: {
+      permissionSupport: permissionSupportOverrides[CHAT_BUILTIN_DEFAULT_PROVIDER_ID] ?? {
         supported: true,
         modes: ['ask', 'full-access'],
         defaultMode: 'ask',
       },
       interactionModeSupport: {
+        supported: false,
+      },
+      fastModeSupport: {
+        supported: false,
+      },
+      compactionSupport: {
         supported: false,
       },
       skillSupport: resolveSkillSupport(CHAT_BUILTIN_DEFAULT_PROVIDER_ID, 'DeepSeek', '/'),
@@ -462,7 +496,7 @@ function buildProviderCatalog(
       availability,
       ...(unavailableReason ? { unavailableReason } : {}),
       models: codexModels,
-      permissionSupport: {
+      permissionSupport: permissionSupportOverrides.codex ?? {
         supported: true,
         modes: ['ask', 'auto', 'full-access'],
         defaultMode: 'ask',
@@ -471,6 +505,15 @@ function buildProviderCatalog(
         supported: true,
         modes: ['default', 'plan'],
         defaultMode: 'default',
+      },
+      fastModeSupport: {
+        supported: true,
+        defaultEnabled: false,
+        perModel: true,
+      },
+      compactionSupport: {
+        supported: true,
+        supportsCustomInstructions: false,
       },
       skillSupport: resolveSkillSupport('codex', 'Codex', '$'),
       billingSource: xingmangAccountBillingSource,
@@ -492,7 +535,7 @@ function buildProviderCatalog(
       availability,
       ...(unavailableReason ? { unavailableReason } : {}),
       models: claudeModels,
-      permissionSupport: {
+      permissionSupport: permissionSupportOverrides.claude ?? {
         supported: true,
         modes: ['ask', 'accept-edits', 'auto', 'full-access'],
         defaultMode: 'ask',
@@ -501,6 +544,15 @@ function buildProviderCatalog(
         supported: true,
         modes: ['default', 'plan'],
         defaultMode: 'default',
+      },
+      fastModeSupport: {
+        supported: true,
+        defaultEnabled: false,
+        perModel: true,
+      },
+      compactionSupport: {
+        supported: true,
+        supportsCustomInstructions: true,
       },
       skillSupport: resolveSkillSupport('claude', 'Claude Code', '/'),
       billingSource: xingmangAccountBillingSource,
@@ -522,12 +574,18 @@ function buildProviderCatalog(
       availability: 'unavailable',
       unavailableReason: 'Grok 原生对话接入尚未完成，当前暂不可用；目前可先使用 DeepSeek、Codex 或 Claude Code。',
       models: [],
-      permissionSupport: {
+      permissionSupport: permissionSupportOverrides.grok ?? {
         supported: true,
         modes: ['ask', 'full-access'],
         defaultMode: 'ask',
       },
       interactionModeSupport: {
+        supported: false,
+      },
+      fastModeSupport: {
+        supported: false,
+      },
+      compactionSupport: {
         supported: false,
       },
       skillSupport: {
@@ -564,12 +622,18 @@ function buildProviderCatalog(
       availability: 'unavailable',
       unavailableReason: 'Antigravity 原生对话接入及星芒账号兼容性待核实，当前暂不可用；目前可先使用 DeepSeek、Codex 或 Claude Code。',
       models: [],
-      permissionSupport: {
+      permissionSupport: permissionSupportOverrides.antigravity ?? {
         supported: true,
         modes: ['ask', 'accept-edits', 'auto', 'full-access'],
         defaultMode: 'ask',
       },
       interactionModeSupport: {
+        supported: false,
+      },
+      fastModeSupport: {
+        supported: false,
+      },
+      compactionSupport: {
         supported: false,
       },
       skillSupport: {
@@ -652,6 +716,7 @@ function buildSeedConversations(
           reasoningEffort: claude.models[0] ? resolveDefaultEffort(claude.models[0]) : null,
           permissionMode: 'ask',
           interactionMode: 'default',
+          fastMode: false,
           contextUsage: { status: 'unknown', reason: 'before-first-reply' },
           hasPendingRequest: false,
           nativeAppAccess: claude.nativeAppAccess,
@@ -685,6 +750,7 @@ function buildSeedConversations(
           reasoningEffort: codex.models[0] ? resolveDefaultEffort(codex.models[0]) : null,
           permissionMode: 'ask',
           interactionMode: 'default',
+          fastMode: false,
           contextUsage: { status: 'window-only', windowTokens: 200_000, reason: 'usage-unreported' },
           hasPendingRequest: false,
           nativeAppAccess: codex.nativeAppAccess,
@@ -718,6 +784,7 @@ function buildSeedConversations(
           reasoningEffort: codex.models[0] ? resolveDefaultEffort(codex.models[0]) : null,
           permissionMode: 'ask',
           interactionMode: 'plan',
+          fastMode: false,
           contextUsage: { status: 'unknown', reason: 'provider-unreported' },
           hasPendingRequest: false,
           nativeAppAccess: codex.nativeAppAccess,
@@ -785,6 +852,7 @@ function buildSeedConversations(
           reasoningEffort: claude.models[0] ? resolveDefaultEffort(claude.models[0]) : null,
           permissionMode: 'ask',
           interactionMode: 'default',
+          fastMode: false,
           contextUsage: {
             status: 'known',
             usedTokens: 18_400,
@@ -826,6 +894,7 @@ function buildSeedConversations(
           reasoningEffort: 'high',
           permissionMode: 'auto',
           interactionMode: 'plan',
+          fastMode: false,
           contextUsage: { status: 'unknown', reason: 'before-first-reply' },
           hasPendingRequest: true,
           nativeAppAccess: codex.nativeAppAccess,
@@ -871,6 +940,7 @@ function buildSeedConversations(
           reasoningEffort: claude.models[0] ? resolveDefaultEffort(claude.models[0]) : null,
           permissionMode: 'ask',
           interactionMode: 'default',
+          fastMode: false,
           contextUsage: { status: 'unknown', reason: 'provider-unreported' },
           hasPendingRequest: false,
           nativeAppAccess: claude.nativeAppAccess,
@@ -913,6 +983,7 @@ function buildSeedConversations(
           reasoningEffort: codex.models[0] ? resolveDefaultEffort(codex.models[0]) : null,
           permissionMode: 'ask',
           interactionMode: 'default',
+          fastMode: false,
           contextUsage: { status: 'unknown', reason: 'before-first-reply' },
           hasPendingRequest: false,
           nativeAppAccess: codex.nativeAppAccess,
@@ -941,6 +1012,7 @@ function buildSeedConversations(
         reasoningEffort: claude.models[0] ? resolveDefaultEffort(claude.models[0]) : null,
         permissionMode: 'ask',
         interactionMode: 'default',
+        fastMode: false,
         contextUsage: {
           status: 'known',
           usedTokens: 24_000,
@@ -993,6 +1065,7 @@ function buildSeedConversations(
         reasoningEffort: codex.models[0] ? resolveDefaultEffort(codex.models[0]) : null,
         permissionMode: 'ask',
         interactionMode: 'default',
+        fastMode: false,
         contextUsage: {
           status: 'known',
           usedTokens: 32_000,
@@ -1080,6 +1153,9 @@ function buildPostReplyContextUsage(
 
 export interface MockChatController {
   readonly service: ChatDomainService
+  getProvidersSnapshot(includeUnverified?: boolean): readonly ChatProviderOption[]
+  resolveStagedAttachmentInputs(attachmentIds: readonly string[]): readonly ChatMessageAttachmentInput[]
+  hasStagedFolder(folderId: string): boolean
   resetStateForStateChange(): void
   broadcastProvidersChanged(lease: UiAccountLease | null, targetRevision: number): void
   resetStateForAccountSwitch(previousRevision: number): void
@@ -1088,6 +1164,13 @@ export interface MockChatController {
   refreshCatalog(): void
   refreshCatalogWithDefault(): void
   emitAccountReset(lease: UiAccountLease | null): void
+  setVoiceInputState(
+    state: ChatVoiceInputState,
+    options?: { readonly downloadProgressPercent?: number; readonly partialTranscript?: string },
+  ): void
+  setVoiceSimulatedTranscript(text: string): void
+  setAsyncGate(hook: ChatMockAsyncGateHook | null): void
+  setNextFailure(operation: string, error: UiDomainError<ChatErrorCode> | null): void
   flushTurns(): Promise<void>
 }
 
@@ -1108,6 +1191,68 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
   const activeTurns = new Map<string, ActiveTurnHandle>()
   const retiredConversations = new Map<string, number>()
   const retiredRequests = new Map<string, number>()
+  const nextFailures = new Map<string, UiDomainError<ChatErrorCode>>()
+  let asyncGate: ChatMockAsyncGateHook | null = null
+  let voiceState: ChatVoiceInputState = 'not-downloaded'
+  let voiceDownloadPercent: number | undefined
+  let voicePartialTranscript = ''
+  let voiceSimulatedTranscript = '帮我检查今天的发布清单并生成摘要。'
+  let voiceListeningRevision: number | null = null
+
+  function voiceCustomerMessageFor(state: ChatVoiceInputState): string {
+    switch (state) {
+      case 'not-downloaded':
+        return '本地离线语音模型尚未下载，下载完成后即可语音输入。'
+      case 'downloading':
+        return '正在下载本地离线语音模型，请稍候...'
+      case 'no-microphone-permission':
+        return '未获得麦克风访问权限，请在系统设置中开启后重试。'
+      case 'ready':
+        return '语音输入已就绪，点击麦克风即可开始说话。'
+      case 'listening':
+        return '正在聆听语音输入...'
+    }
+  }
+
+  function buildVoiceSnapshot(): ChatVoiceInputSnapshot {
+    return {
+      state: voiceState,
+      ...(voiceState === 'downloading' && voiceDownloadPercent !== undefined
+        ? { downloadProgressPercent: voiceDownloadPercent }
+        : {}),
+      ...(voiceState === 'listening' && voicePartialTranscript
+        ? { partialTranscript: voicePartialTranscript }
+        : {}),
+      customerMessage: voiceCustomerMessageFor(voiceState),
+    }
+  }
+
+  function currentPermissionSupportOverrides(): Readonly<Record<string, ChatPermissionSupport>> {
+    return reader.getPermissionSupportOverrides ? reader.getPermissionSupportOverrides() : {}
+  }
+
+  function takeNextFailure(operation: string): UiResult<never, ChatErrorCode> | null {
+    const err = nextFailures.get(operation)
+    if (!err) return null
+    nextFailures.delete(operation)
+    return { ok: false, error: err }
+  }
+
+  async function passAsyncGate(
+    operation: string,
+    expectedRevision: number,
+    expectedUserId: number,
+  ): Promise<UiResult<never, ChatErrorCode> | null> {
+    if (!asyncGate) return null
+    await asyncGate(operation)
+    const activeLease = requireAuthenticated()
+    if (currentRevision() !== expectedRevision || !activeLease || activeLease.userId !== expectedUserId) {
+      return uiErr('ACCOUNT_SWITCHED', '操作过程中当前账号状态已变更，请确认当前账号后重试。', {
+        actionHint: 'none',
+      })
+    }
+    return null
+  }
 
   function nowDate(): Date {
     return reader.now ? reader.now() : new Date()
@@ -1260,6 +1405,7 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
       currentOwnDeepSeekConfigured(lease),
       currentSiteDeepSeekAvailable(),
       currentUnsupportedSkillProviders(),
+      currentPermissionSupportOverrides(),
     )
     conversations = new Map()
 
@@ -1291,6 +1437,7 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
               reasoningEffort: 'retired-max',
               permissionMode: 'retired-bypass',
               interactionMode: 'retired-mode',
+              fastMode: null,
               updatedAt: defaultTime,
             })
           }
@@ -1321,6 +1468,7 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
       currentOwnDeepSeekConfigured(lease),
       currentSiteDeepSeekAvailable(),
       currentUnsupportedSkillProviders(),
+      currentPermissionSupportOverrides(),
     )
     return includeUnverified ? all : all.filter((p) => p.homepageFeatured)
   }
@@ -1573,6 +1721,39 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
     return { ok: true, mode: nextMode }
   }
 
+  function validateFastMode(
+    provider: ChatProviderOption,
+    model: ChatModelOption | null,
+    requested: boolean | undefined,
+    fallback: boolean | null,
+  ): { ok: true; fastMode: boolean | null } | { ok: false; error: UiResult<never, ChatErrorCode> } {
+    if (!provider.fastModeSupport.supported) {
+      if (requested !== undefined) {
+        return { ok: false, error: uiErr('FAST_MODE_UNSUPPORTED', `${provider.displayName} 当前不支持快速档。`) }
+      }
+      return { ok: true, fastMode: null }
+    }
+    if (requested !== undefined && typeof requested !== 'boolean') {
+      return { ok: false, error: uiErr('INVALID_INPUT', '快速档开关参数格式有误。') }
+    }
+    if (requested === true && !model?.supportsFastMode) {
+      return {
+        ok: false,
+        error: uiErr(
+          'FAST_MODE_UNSUPPORTED',
+          `当前所选模型（${model?.displayName ?? '未选模型'}）不支持快速档，请切换到支持快速档的模型。`,
+        ),
+      }
+    }
+    if (requested !== undefined) {
+      return { ok: true, fastMode: requested }
+    }
+    if (!model?.supportsFastMode) {
+      return { ok: true, fastMode: false }
+    }
+    return { ok: true, fastMode: fallback ?? provider.fastModeSupport.defaultEnabled }
+  }
+
   function resolveProviderDefaults(lease: UiAccountLease, provider: ChatProviderOption): ChatConversationDefaultsSnapshot {
     const stored = savedDefaults.get(defaultsSlot(lease, provider.id))
     const defaultModel = provider.models.find((m) => m.isDefault) ?? provider.models[0] ?? null
@@ -1616,18 +1797,25 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
         provider.permissionSupport.modes.includes(stored.permissionMode as ChatPermissionMode)
       ) {
         resolvedPermission = stored.permissionMode as ChatPermissionMode
-      } else {
-        const conservative = provider.permissionSupport.supported
-          ? provider.permissionSupport.modes.includes(CONSERVATIVE_MAX_PERMISSION)
-            ? CONSERVATIVE_MAX_PERMISSION
-            : provider.permissionSupport.defaultMode
-          : null
+      } else if (provider.permissionSupport.supported) {
+        const hasAsk = provider.permissionSupport.modes.includes(CONSERVATIVE_MAX_PERMISSION)
+        const conservative: ChatPermissionMode | null = hasAsk ? CONSERVATIVE_MAX_PERMISSION : null
         resolvedPermission = conservative
         notices.push({
           field: 'permissionMode',
           previousValue: stored.permissionMode,
           fallbackValue: conservative,
-          customerMessage: '原默认权限档位在工具更新后不可用，为保障安全已自动回落至“每次询问”。',
+          customerMessage: hasAsk
+            ? '原默认权限档位在工具更新后不可用，为保障安全已自动回落至“每次询问”。'
+            : '原默认权限档位在工具更新后不可用，且当前工具未提供“每次询问”档位，已留空请重新选择权限档位。',
+        })
+      } else {
+        resolvedPermission = null
+        notices.push({
+          field: 'permissionMode',
+          previousValue: stored.permissionMode,
+          fallbackValue: null,
+          customerMessage: '原默认权限档位在工具更新后不可用，当前工具不支持设置权限档位。',
         })
       }
     }
@@ -1651,12 +1839,40 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
       }
     }
 
+    let resolvedFastMode: boolean | null = provider.fastModeSupport.supported
+      ? resolvedModel?.supportsFastMode
+        ? provider.fastModeSupport.defaultEnabled
+        : false
+      : null
+    if (stored?.fastMode !== null && stored?.fastMode !== undefined) {
+      if (!provider.fastModeSupport.supported) {
+        resolvedFastMode = null
+        notices.push({
+          field: 'fastMode',
+          previousValue: String(stored.fastMode),
+          fallbackValue: null,
+          customerMessage: '当前工具已不再支持快速档设置，已清除原默认快速档。',
+        })
+      } else if (stored.fastMode === true && !resolvedModel?.supportsFastMode) {
+        resolvedFastMode = false
+        notices.push({
+          field: 'fastMode',
+          previousValue: 'true',
+          fallbackValue: 'false',
+          customerMessage: '当前默认模型不支持快速档，已自动关闭默认快速档。',
+        })
+      } else {
+        resolvedFastMode = stored.fastMode
+      }
+    }
+
     return {
       providerId: provider.id,
       modelId: resolvedModel?.id ?? null,
       reasoningEffort: resolvedEffort,
       permissionMode: resolvedPermission,
       interactionMode: resolvedInteraction,
+      fastMode: resolvedFastMode,
       missingNotices: notices,
       attachmentWarnings: [],
       updatedAt: stored?.updatedAt ?? nowIso(),
@@ -1760,6 +1976,11 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
       )
       if (!attachmentInspect.ok) return attachmentInspect.error
       const selectedModel = provider.models.find((m) => m.id === selectedModelId) ?? null
+      const selectedFastMode: boolean | null = !provider.fastModeSupport.supported
+        ? null
+        : selectedModel?.supportsFastMode
+          ? (sameProvider ? sameProvider.detail.fastMode : defaults.fastMode) ?? provider.fastModeSupport.defaultEnabled
+          : false
       return uiOk<ChatProviderOptionsSnapshot>({
         providerId: provider.id,
         availability: provider.availability,
@@ -1770,6 +1991,12 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
         selectedPermissionMode,
         interactionModeSupport: provider.interactionModeSupport,
         selectedInteractionMode,
+        fastModeSupport: provider.fastModeSupport,
+        selectedFastMode,
+        ...(provider.fastModeSupport.supported
+          ? { fastModeState: (selectedFastMode ? 'on' : 'off') as ChatFastModeState }
+          : {}),
+        compactionSupport: provider.compactionSupport,
         skillSupport: provider.skillSupport,
         attachmentLimits: DEFAULT_ATTACHMENT_LIMITS,
         attachmentWarnings: buildAttachmentWarnings(selectedModel, attachmentInspect.items),
@@ -1853,6 +2080,18 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
         }
       }
 
+      // 5. 解析并校验快速档变更（未传原样保留，显式 null 恢复工具默认，传值须同时满足工具与模型支持）
+      let nextStoredFastMode: boolean | null = prevStored?.fastMode ?? null
+      if ('fastMode' in input && input.fastMode !== undefined) {
+        if (input.fastMode === null) {
+          nextStoredFastMode = null
+        } else {
+          const fastCheck = validateFastMode(provider, targetModel, input.fastMode, resolvedCurrent.fastMode)
+          if (!fastCheck.ok) return fastCheck.error
+          nextStoredFastMode = fastCheck.fastMode
+        }
+      }
+
       const inspectResult = inspectStagedAttachments(lease, null, input.pendingAttachmentIds)
       if (!inspectResult.ok) return inspectResult.error
 
@@ -1862,6 +2101,7 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
         reasoningEffort: nextStoredEffort,
         permissionMode: nextStoredPermission,
         interactionMode: nextStoredInteraction,
+        fastMode: nextStoredFastMode,
         updatedAt,
       })
 
@@ -2256,10 +2496,16 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
         defaults.reasoningEffort,
       )
       if (!modelCheck.ok) return modelCheck.error
+      if (provider.permissionSupport.supported && input.permissionMode === undefined && defaults.permissionMode === null) {
+        return uiErr('PERMISSION_MODE_REQUIRED', '原默认权限档位已失效且未自动选中，请明确选择权限档位后再新建对话。')
+      }
       const permCheck = validatePermissionMode(provider, input.permissionMode, defaults.permissionMode)
       if (!permCheck.ok) return permCheck.error
       const interCheck = validateInteractionMode(provider, input.interactionMode, defaults.interactionMode)
       if (!interCheck.ok) return interCheck.error
+      const targetModel = provider.models.find((m) => m.id === modelCheck.modelId) ?? null
+      const fastCheck = validateFastMode(provider, targetModel, input.fastMode, defaults.fastMode)
+      if (!fastCheck.ok) return fastCheck.error
 
       sequence += 1
       const rev = lease.sessionRevision
@@ -2279,6 +2525,7 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
         reasoningEffort: modelCheck.reasoningEffort,
         permissionMode: permCheck.mode,
         interactionMode: interCheck.mode,
+        fastMode: fastCheck.fastMode,
         contextUsage: { status: 'unknown', reason: 'before-first-reply' },
         hasPendingRequest: false,
         nativeAppAccess: provider.nativeAppAccess,
@@ -2321,6 +2568,8 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
       )
       if (!attachmentInspect.ok) return attachmentInspect.error
       const nextModel = provider.models.find((m) => m.id === modelCheck.modelId) ?? null
+      const fastCheck = validateFastMode(provider, nextModel, input.fastMode, entry.detail.fastMode)
+      if (!fastCheck.ok) return fastCheck.error
       const modelChanged = modelCheck.modelId !== entry.detail.modelId
       const nextContextUsage = modelChanged
         ? buildModelSwitchedContextUsage(nextModel)
@@ -2332,6 +2581,7 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
         reasoningEffort: modelCheck.reasoningEffort,
         permissionMode: permCheck.mode,
         interactionMode: interCheck.mode,
+        fastMode: fastCheck.fastMode,
         contextUsage: nextContextUsage,
         updatedAt: nowIso(),
       }
@@ -2372,6 +2622,12 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
         selectedPermissionMode: entry.detail.permissionMode,
         interactionModeSupport: provider.interactionModeSupport,
         selectedInteractionMode: entry.detail.interactionMode,
+        fastModeSupport: provider.fastModeSupport,
+        selectedFastMode: entry.detail.fastMode,
+        ...(provider.fastModeSupport.supported
+          ? { fastModeState: (entry.detail.fastMode ? 'on' : 'off') as ChatFastModeState }
+          : {}),
+        compactionSupport: provider.compactionSupport,
         skillSupport: provider.skillSupport,
         attachmentLimits: DEFAULT_ATTACHMENT_LIMITS,
         attachmentWarnings: buildAttachmentWarnings(nextModel, attachmentInspect.items),
@@ -2587,12 +2843,17 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
         entry.detail.reasoningEffort,
       )
       if (!modelCheck.ok) return modelCheck.error
+      if (provider.permissionSupport.supported && input.permissionMode === undefined && entry.detail.permissionMode === null) {
+        return uiErr('PERMISSION_MODE_REQUIRED', '当前对话权限档位未指定，请先选择权限档位后再发送消息。')
+      }
       const permCheck = validatePermissionMode(provider, input.permissionMode, entry.detail.permissionMode)
       if (!permCheck.ok) return permCheck.error
       const interCheck = validateInteractionMode(provider, input.interactionMode, entry.detail.interactionMode)
       if (!interCheck.ok) return interCheck.error
 
       const targetModel = provider.models.find((m) => m.id === modelCheck.modelId) ?? null
+      const fastCheck = validateFastMode(provider, targetModel, input.fastMode, entry.detail.fastMode)
+      if (!fastCheck.ok) return fastCheck.error
       if (attachments?.some((item) => isImageAttachment(item)) && targetModel && !targetModel.supportsImages) {
         return uiErr(
           'ATTACHMENT_IMAGES_UNSUPPORTED',
@@ -2641,6 +2902,7 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
         reasoningEffort: modelCheck.reasoningEffort,
         permissionMode: permCheck.mode,
         interactionMode: interCheck.mode,
+        fastMode: fastCheck.fastMode,
         contextUsage: switchedContextUsage,
         updatedAt: timestamp,
         messages: [...entry.detail.messages, userMessage],
@@ -3211,6 +3473,292 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
       })
     },
 
+    async compactContext(input: ChatCompactContextInput): Promise<UiResult<ChatCompactContextResult, ChatErrorCode>> {
+      if (!input || typeof input !== 'object' || typeof input.conversationId !== 'string' || !input.conversationId.trim()) {
+        return uiErr('INVALID_INPUT', '请指定要压缩上下文的对话。')
+      }
+      if (input.instructions !== undefined && typeof input.instructions !== 'string') {
+        return uiErr('INVALID_INPUT', '压缩指令格式有误，请输入文本。')
+      }
+      const lease = requireAuthenticated()
+      if (!lease) return unauthenticatedErr()
+      const revBefore = lease.sessionRevision
+      const gateErr = await passAsyncGate('compactContext', revBefore, lease.userId)
+      if (gateErr) return gateErr
+      const injectedErr = takeNextFailure('compactContext')
+      if (injectedErr) return injectedErr
+
+      const lookup = resolveOwnedConversation(input.conversationId, lease)
+      if (!lookup.ok) return lookup.error
+      const entry = lookup.entry
+      const provider = findProvider(entry.detail.providerId)
+      if (!provider) return uiErr('PROVIDER_UNAVAILABLE', '当前对话工具暂不可用。')
+      if (!provider.compactionSupport.supported) {
+        return uiErr('COMPACTION_UNSUPPORTED', `${provider.displayName} 暂不支持手动压缩上下文。`)
+      }
+      const trimmedInstructions = typeof input.instructions === 'string' ? input.instructions.trim() : ''
+      if (trimmedInstructions.length > 0 && !provider.compactionSupport.supportsCustomInstructions) {
+        return uiErr(
+          'COMPACTION_INSTRUCTIONS_UNSUPPORTED',
+          `${provider.displayName} 暂不支持在压缩上下文时附带自定义指令，请清空指令后再试。`,
+        )
+      }
+      if (
+        entry.detail.runState === 'running' ||
+        entry.detail.runState === 'awaiting-answer' ||
+        entry.detail.runState === 'stopping' ||
+        entry.detail.activeTurnId !== null
+      ) {
+        return uiErr('TURN_ALREADY_RUNNING', '当前对话正在执行中，请等待本轮结束或停止后再压缩上下文。')
+      }
+      if (reader.getScenario() === 'failure') {
+        return uiErr('COMPACTION_FAILED', '上下文压缩失败，请稍后重试。', { retryable: true, actionHint: 'retry' })
+      }
+
+      const prevUsage = entry.detail.contextUsage
+      const tokensBefore = prevUsage.status === 'known' ? prevUsage.usedTokens : null
+      const tokensAfter = tokensBefore !== null ? Math.max(800, Math.round(tokensBefore * 0.35)) : null
+      const nextContextUsage: ChatContextUsage =
+        prevUsage.status === 'known' && tokensAfter !== null
+          ? (() => {
+              const pct = Math.round((tokensAfter / prevUsage.windowTokens) * 1000) / 10
+              return {
+                status: 'known',
+                usedTokens: tokensAfter,
+                windowTokens: prevUsage.windowTokens,
+                percentage: pct,
+                estimated: false,
+                critical: pct >= 85,
+                breakdown: [{ name: '压缩后上下文摘要', tokens: tokensAfter, percentage: pct }],
+              }
+            })()
+          : prevUsage
+
+      sequence += 1
+      const summaryMessageId = `msg-compact-r${revBefore}-${sequence}`
+      const summaryTurnId = `turn-compact-r${revBefore}-${sequence}`
+      const timestamp = nowIso()
+      const customerMessage = trimmedInstructions
+        ? `已按你的重点要求完成上下文压缩：${trimmedInstructions}`
+        : '已完成历史上下文压缩，保留关键结论以便继续对话。'
+      const summaryMessage: ChatMessageRecord = {
+        messageId: summaryMessageId,
+        turnId: summaryTurnId,
+        role: 'system',
+        content: customerMessage,
+        createdAt: timestamp,
+        status: 'completed',
+      }
+
+      entry.detail = {
+        ...entry.detail,
+        contextUsage: nextContextUsage,
+        updatedAt: timestamp,
+        messages: [...entry.detail.messages, summaryMessage],
+      }
+
+      const isSameScope = (): boolean =>
+        currentRevision() === revBefore &&
+        requireAuthenticated()?.userId === lease.userId &&
+        conversations.get(entry.detail.conversationId) === entry
+
+      emitSequence(revBefore, [
+        {
+          event: {
+            type: 'context-usage-updated',
+            sessionRevision: revBefore,
+            conversationId: entry.detail.conversationId,
+            contextUsage: nextContextUsage,
+          },
+          stillValid: isSameScope,
+        },
+        {
+          event: {
+            type: 'conversation-updated',
+            sessionRevision: revBefore,
+            conversation: toSummary(entry.detail),
+          },
+          stillValid: isSameScope,
+        },
+      ])
+
+      return uiOk<ChatCompactContextResult>({
+        conversationId: entry.detail.conversationId,
+        compacted: true,
+        tokensBefore,
+        tokensAfter,
+        contextUsage: nextContextUsage,
+        summaryMessageId,
+        customerMessage,
+      })
+    },
+
+    async getVoiceInputState(): Promise<UiResult<ChatVoiceInputSnapshot, ChatErrorCode>> {
+      const lease = requireAuthenticated()
+      if (!lease) return unauthenticatedErr()
+      const revBefore = lease.sessionRevision
+      const gateErr = await passAsyncGate('getVoiceInputState', revBefore, lease.userId)
+      if (gateErr) return gateErr
+      const injectedErr = takeNextFailure('getVoiceInputState')
+      if (injectedErr) return injectedErr
+      return uiOk(buildVoiceSnapshot())
+    },
+
+    async downloadVoiceModel(): Promise<UiResult<ChatDownloadVoiceModelResult, ChatErrorCode>> {
+      const lease = requireAuthenticated()
+      if (!lease) return unauthenticatedErr()
+      const revBefore = lease.sessionRevision
+      const gateErr = await passAsyncGate('downloadVoiceModel', revBefore, lease.userId)
+      if (gateErr) return gateErr
+      const injectedErr = takeNextFailure('downloadVoiceModel')
+      if (injectedErr) return injectedErr
+
+      if (voiceState === 'downloading') {
+        return uiErr('VOICE_MODEL_DOWNLOADING', '本地离线语音模型正在下载中，请等待下载完成。')
+      }
+      if (reader.getScenario() === 'failure' && voiceState === 'not-downloaded') {
+        return uiErr('VOICE_INPUT_UNAVAILABLE', '本地离线语音模型下载失败，请检查网络后重试。', {
+          retryable: true,
+          actionHint: 'retry',
+        })
+      }
+      if (voiceState !== 'not-downloaded') {
+        return uiOk<ChatDownloadVoiceModelResult>({ snapshot: buildVoiceSnapshot() })
+      }
+
+      voiceState = 'downloading'
+      voiceDownloadPercent = 50
+      const downloadingSnapshot = buildVoiceSnapshot()
+      voiceState = 'ready'
+      voiceDownloadPercent = undefined
+      const readySnapshot = buildVoiceSnapshot()
+
+      emitSequence(revBefore, [
+        {
+          event: { type: 'voice-input-state-changed', sessionRevision: revBefore, snapshot: downloadingSnapshot },
+          stillValid: () => currentRevision() === revBefore && requireAuthenticated()?.userId === lease.userId,
+        },
+        {
+          event: { type: 'voice-input-state-changed', sessionRevision: revBefore, snapshot: readySnapshot },
+          stillValid: () => currentRevision() === revBefore && requireAuthenticated()?.userId === lease.userId,
+        },
+      ])
+
+      return uiOk<ChatDownloadVoiceModelResult>({ snapshot: readySnapshot })
+    },
+
+    async startVoiceInput(input?: ChatStartVoiceInputInput): Promise<UiResult<ChatStartVoiceInputResult, ChatErrorCode>> {
+      if (input !== undefined && (input === null || typeof input !== 'object')) {
+        return uiErr('INVALID_INPUT', '语音输入参数格式有误。')
+      }
+      const lease = requireAuthenticated()
+      if (!lease) return unauthenticatedErr()
+      if (input?.conversationId !== undefined) {
+        if (typeof input.conversationId !== 'string' || !input.conversationId.trim()) {
+          return uiErr('INVALID_INPUT', '指定的对话标识无效。')
+        }
+        const lookup = resolveOwnedConversation(input.conversationId, lease)
+        if (!lookup.ok) return lookup.error
+      }
+      const revBefore = lease.sessionRevision
+      const gateErr = await passAsyncGate('startVoiceInput', revBefore, lease.userId)
+      if (gateErr) return gateErr
+      const injectedErr = takeNextFailure('startVoiceInput')
+      if (injectedErr) return injectedErr
+
+      if (voiceState === 'not-downloaded') {
+        return uiErr('VOICE_MODEL_NOT_DOWNLOADED', '本地离线语音模型尚未下载，请先下载模型后再开始语音输入。')
+      }
+      if (voiceState === 'downloading') {
+        return uiErr('VOICE_MODEL_DOWNLOADING', '语音模型正在下载中，请稍候完成后再试。')
+      }
+      if (voiceState === 'no-microphone-permission') {
+        return uiErr('MICROPHONE_PERMISSION_DENIED', '未获得麦克风访问权限，请先开启权限后再使用语音输入。')
+      }
+      if (voiceState === 'listening') {
+        return uiErr('VOICE_ALREADY_LISTENING', '当前已在语音输入中，请先结束本轮听写。')
+      }
+      if (reader.getScenario() === 'failure') {
+        return uiErr('VOICE_INPUT_UNAVAILABLE', '当前无法启动语音输入，请稍后重试。', {
+          retryable: true,
+          actionHint: 'retry',
+        })
+      }
+
+      voiceState = 'listening'
+      voiceListeningRevision = revBefore
+      voicePartialTranscript = voiceSimulatedTranscript
+      const snapshot = buildVoiceSnapshot()
+
+      emitSequence(revBefore, [
+        {
+          event: { type: 'voice-input-state-changed', sessionRevision: revBefore, snapshot },
+          stillValid: () => currentRevision() === revBefore && requireAuthenticated()?.userId === lease.userId,
+        },
+        {
+          event: {
+            type: 'voice-input-transcript',
+            sessionRevision: revBefore,
+            text: voicePartialTranscript,
+            final: false,
+          },
+          stillValid: () => currentRevision() === revBefore && requireAuthenticated()?.userId === lease.userId,
+        },
+      ])
+
+      return uiOk<ChatStartVoiceInputResult>({ snapshot })
+    },
+
+    async stopVoiceInput(input?: ChatStopVoiceInputInput): Promise<UiResult<ChatStopVoiceInputResult, ChatErrorCode>> {
+      if (input !== undefined && (input === null || typeof input !== 'object')) {
+        return uiErr('INVALID_INPUT', '停止语音输入参数格式有误。')
+      }
+      const lease = requireAuthenticated()
+      if (!lease) return unauthenticatedErr()
+      const revBefore = lease.sessionRevision
+      const gateErr = await passAsyncGate('stopVoiceInput', revBefore, lease.userId)
+      if (gateErr) return gateErr
+      const injectedErr = takeNextFailure('stopVoiceInput')
+      if (injectedErr) return injectedErr
+
+      if (voiceState !== 'listening') {
+        return uiErr('VOICE_NOT_LISTENING', '当前未在进行语音输入。')
+      }
+      const cancelled = Boolean(input?.cancel)
+      const transcript = cancelled ? '' : voicePartialTranscript || voiceSimulatedTranscript
+      voiceState = 'ready'
+      voicePartialTranscript = ''
+      voiceListeningRevision = null
+      const snapshot = buildVoiceSnapshot()
+
+      const isSameScope = (): boolean => currentRevision() === revBefore && requireAuthenticated()?.userId === lease.userId
+      emitSequence(revBefore, [
+        ...(!cancelled
+          ? [
+              {
+                event: {
+                  type: 'voice-input-transcript' as const,
+                  sessionRevision: revBefore,
+                  text: transcript,
+                  final: true,
+                },
+                stillValid: isSameScope,
+              },
+            ]
+          : []),
+        {
+          event: { type: 'voice-input-state-changed', sessionRevision: revBefore, snapshot },
+          stillValid: isSameScope,
+        },
+      ])
+
+      return uiOk<ChatStopVoiceInputResult>({
+        snapshot,
+        transcript,
+        cancelled,
+      })
+    },
+
     subscribe(listener): UiUnsubscribe {
       listeners.add(listener)
       return () => {
@@ -3233,6 +3781,11 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
   }
 
   function resetStateForAccountSwitchImpl(previousRevision: number): void {
+    if (voiceState === 'listening') {
+      voiceState = 'ready'
+      voicePartialTranscript = ''
+      voiceListeningRevision = null
+    }
     seedScenarioRecords(false, previousRevision)
   }
 
@@ -3254,6 +3807,28 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
 
   return {
     service,
+    getProvidersSnapshot(includeUnverified = true) {
+      return currentCatalog(includeUnverified)
+    },
+    resolveStagedAttachmentInputs(attachmentIds) {
+      const lease = requireAuthenticated()
+      if (!lease) return []
+      const ownerSlot = accountSlot(lease)
+      const collected: ChatMessageAttachmentInput[] = []
+      for (const id of attachmentIds) {
+        const staged = stagedAttachments.get(id)
+        if (staged && staged.ownerSlot === ownerSlot) {
+          collected.push({ ...staged.ref })
+        }
+      }
+      return collected
+    },
+    hasStagedFolder(folderId) {
+      const lease = requireAuthenticated()
+      if (!lease) return false
+      const staged = stagedFolders.get(folderId)
+      return Boolean(staged && staged.ownerSlot === accountSlot(lease))
+    },
     resetStateForStateChange: resetStateForStateChangeImpl,
     broadcastProvidersChanged: broadcastProvidersChangedImpl,
     resetStateForAccountSwitch: resetStateForAccountSwitchImpl,
@@ -3308,6 +3883,28 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
       const prevRev = lease ? Math.max(1, lease.sessionRevision - 1) : targetRev
       resetStateForAccountSwitchImpl(prevRev)
       broadcastAccountResetImpl(lease, targetRev)
+    },
+    setVoiceInputState(state, options) {
+      if (!CHAT_VOICE_INPUT_STATES.includes(state)) {
+        throw new Error(`Invalid voice state: ${String(state)}`)
+      }
+      voiceState = state
+      voiceDownloadPercent = state === 'downloading' ? (options?.downloadProgressPercent ?? 45) : undefined
+      voicePartialTranscript = state === 'listening' ? (options?.partialTranscript ?? '') : ''
+      voiceListeningRevision = state === 'listening' ? currentRevision() : null
+    },
+    setVoiceSimulatedTranscript(text) {
+      voiceSimulatedTranscript = text
+    },
+    setAsyncGate(hook) {
+      asyncGate = hook
+    },
+    setNextFailure(operation, error) {
+      if (error === null) {
+        nextFailures.delete(operation)
+      } else {
+        nextFailures.set(operation, error)
+      }
     },
     async flushTurns() {
       const handles = [...activeTurns.values()]

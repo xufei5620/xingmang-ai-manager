@@ -566,9 +566,11 @@ describe('xingmang/core M1-01 PR1 contracts and mocks', () => {
       ...Object.keys(backend.billing.subscription).map((m) => `billing.subscription.${m}`),
       ...Object.keys(backend.appCenter).map((m) => `appCenter.${m}`),
       ...Object.keys(backend.orchestration).map((m) => `orchestration.${m}`),
+      ...Object.keys(backend.account).map((m) => `account.${m}`),
+      ...Object.keys(backend.firstRun).map((m) => `firstRun.${m}`),
     ].sort()
 
-    expect(UI_BACKEND_METHOD_IDS).toHaveLength(64)
+    expect(UI_BACKEND_METHOD_IDS).toHaveLength(97)
     expect([...UI_BACKEND_METHOD_IDS].sort()).toEqual(runtimeMethodIds)
     expect(Object.keys(UI_BACKEND_CAPABILITY_MATRIX).sort()).toEqual(runtimeMethodIds)
     expect(UI_BACKEND_CAPABILITY_MATRIX['chat.subscribe']?.platforms).toEqual({
