@@ -12,7 +12,10 @@ export interface PreviewScenario {
   attachments?: ReadonlyArray<ComposerAttachment>
   /** 打开画面以后依次点哪些按钮，按它们的读屏名字或字找。 */
   open?: string | ReadonlyArray<string>
+  /** 软件一打开就在的弹窗，不是点出来的。 */
   dialog?: 'announcement' | 'search' | 'new-conversation' | 'relogin'
+  /** 一打开就在的左下角面板。 */
+  panel?: 'account' | 'messages'
   pageFailed?: boolean
   folderId?: string
   voice?: VoiceInputState
@@ -28,7 +31,7 @@ export const scenarios: Readonly<Record<string, PreviewScenario>> = {
   首页2_选择厂商: { scene: monday, open: '切换 AI，当前：DeepSeek' },
   首页3_公告: { scene: monday, dialog: 'announcement' },
   首页4_账号菜单: { scene: monday, open: 'Alex 的账号' },
-  首页5_消息: { scene: monday, open: '消息' },
+  首页5_消息: { scene: monday, panel: 'messages' },
   首页6_搜索: { scene: monday, dialog: 'search' },
   首页7_新建对话: { scene: monday, dialog: 'new-conversation' },
   首页8_更换背景: { scene: { ...weekday, scene: 'kites' }, open: '更换背景' },

@@ -8,6 +8,10 @@ export interface ComposerModel {
   /** 单位是千。工具没报出来就是 undefined，界面不写数。 */
   contextThousands?: number
   acceptsImages: boolean
+  /** 原来选的模型没有了，就换成标了这个的。都没标就让客户自己选。 */
+  isDefault?: boolean
+  /** 这个模型默认的思考强度。工具没报就不写，不拿列表里的第一档或最高档顶替。 */
+  defaultEffortId?: string
 }
 
 export interface ComposerEffort {
@@ -45,10 +49,18 @@ export interface ComposerProvider {
   imageNotice?: string
 }
 
+/**
+ * 会发出去的那一份选择。界面照着它显示，不自己换值：找不到的一律当作没选。
+ * 换 AI、换模型、重新读到选项以后，由传数据的那一层用 `settleSelection` 定好再传进来。
+ */
 export interface ComposerSelection {
-  modelId: string
+  modelId?: string
+  /** 没选时按工具自己的默认设置发送。 */
   effortId?: string
-  permissionId: string
+  /** 没选时不能发送。权限不能悄悄调高：原来那一档没有了，只许退回 `ask`，没有 `ask` 就空着。 */
+  permissionId?: string
+  /** 要告诉客户的一句，例如原来的模型已下架、换成了哪个。 */
+  notice?: string
   fast?: boolean
   extraEffort?: boolean
   planMode?: boolean

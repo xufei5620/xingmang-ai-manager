@@ -14,14 +14,13 @@ export function useSidebarTooltip(enabled: boolean) {
 
   function show(target: EventTarget, keyboardOnly: boolean) {
     const item = target instanceof Element ? target.closest<HTMLElement>('[data-tip]') : null
-    const root = overlayRoot?.current
-    if (!enabled || !item || !root || (keyboardOnly && !item.matches(':focus-visible'))) return setTooltip(null)
+    if (!enabled || !item || !overlayRoot || (keyboardOnly && !item.matches(':focus-visible'))) return setTooltip(null)
     const box = item.getBoundingClientRect()
-    setTooltip({ text: item.dataset.tip ?? '', top: box.top + box.height / 2 - root.getBoundingClientRect().top })
+    setTooltip({ text: item.dataset.tip ?? '', top: box.top + box.height / 2 - overlayRoot.getBoundingClientRect().top })
   }
 
-  const element = enabled && tooltip && overlayRoot?.current
-    ? createPortal(<div className="xm-tooltip" aria-hidden="true" style={{ left: 72, top: tooltip.top }}>{tooltip.text}</div>, overlayRoot.current)
+  const element = enabled && tooltip && overlayRoot
+    ? createPortal(<div className="xm-tooltip" aria-hidden="true" style={{ left: 72, top: tooltip.top }}>{tooltip.text}</div>, overlayRoot)
     : null
   return {
     element,

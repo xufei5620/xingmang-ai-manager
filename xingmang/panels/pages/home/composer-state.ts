@@ -1,6 +1,9 @@
 import type { IconName } from '../../ui/Icon'
 import type { ComposerAttachment, ComposerEffort, ComposerFolder, ComposerModel, ComposerPermission, ComposerProvider, ComposerSelection, ComposerSkill } from './types'
 
+/** 各家给“每次都问”起的名字不一样，编号都是它。 */
+const askPermissionId = 'ask'
+
 export interface ResolvedComposer {
   model: ComposerModel | undefined
   efforts: ReadonlyArray<ComposerEffort>
@@ -8,16 +11,51 @@ export interface ResolvedComposer {
   permission: ComposerPermission | undefined
 }
 
-/** 换了模型以后，原来的思考强度可能没有了，就落到这个模型最高的那一档。 */
+function effortsOf(provider: ComposerProvider, model: ComposerModel | undefined): ReadonlyArray<ComposerEffort> {
+  return model ? provider.effortsByModel[model.id] ?? [] : []
+}
+
+/** 只按编号找，找不到就是没选。在这里换成别的值，界面显示的就跟发出去的不一样了。 */
 export function resolveComposer(provider: ComposerProvider, selection: ComposerSelection): ResolvedComposer {
-  const model = provider.models.find(({ id }) => id === selection.modelId) ?? provider.models[0]
-  const efforts = model ? provider.effortsByModel[model.id] ?? [] : []
+  const model = provider.models.find(({ id }) => id === selection.modelId)
+  const efforts = effortsOf(provider, model)
   return {
     model,
     efforts,
-    effort: efforts.find(({ id }) => id === selection.effortId) ?? efforts.at(-1),
-    permission: provider.permissions.find(({ id }) => id === selection.permissionId) ?? provider.permissions[0],
+    effort: efforts.find(({ id }) => id === selection.effortId),
+    permission: provider.permissions.find(({ id }) => id === selection.permissionId),
   }
+}
+
+/**
+ * 原来选的已经没有了，定下换成什么。给传数据的那一层用，结果要存回去再传给界面。
+ * 模型和思考强度只退回工具标明的默认值；权限只退回每次都问。退不了就空着，让客户选。
+ */
+export function settleSelection(provider: ComposerProvider, selection: ComposerSelection): ComposerSelection {
+  const model = provider.models.find(({ id }) => id === selection.modelId) ?? provider.models.find(({ isDefault }) => isDefault)
+  const efforts = effortsOf(provider, model)
+  const effort = efforts.find(({ id }) => id === selection.effortId) ?? efforts.find(({ id }) => id === model?.defaultEffortId)
+  const permission = provider.permissions.find(({ id }) => id === selection.permissionId) ?? provider.permissions.find(({ id }) => id === askPermissionId)
+  return {
+    ...selection,
+    modelId: model?.id,
+    effortId: effort?.id,
+    permissionId: permission?.id,
+    fast: Boolean(provider.fastMode && selection.fast),
+    extraEffort: Boolean(provider.extraEffort && selection.extraEffort),
+    planMode: Boolean(provider.planModeLabel && selection.planMode),
+  }
+}
+
+/** 现在为什么不能发送。能发送时是 undefined。 */
+export function findSendBlock(provider: ComposerProvider | undefined, selection: ComposerSelection, attachments: ReadonlyArray<ComposerAttachment>): string | undefined {
+  if (!provider) return '请选择 AI 后再发送'
+  const { model, permission } = resolveComposer(provider, selection)
+  if (!model) return provider.models.length ? '请选择模型后再发送' : `${provider.name} 暂无可用模型`
+  // 读不到权限选项时，发出去会按工具自己的默认来，可能就是不问直接做。
+  if (!permission) return provider.permissions.length ? '请选择权限后再发送' : `未读取到 ${provider.name} 的权限选项，暂时无法发送`
+  if (!model.acceptsImages && attachments.some(({ image }) => image)) return `${model.name} 不支持图片，请移除图片或更换模型`
+  return undefined
 }
 
 export interface ComposerChip {

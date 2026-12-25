@@ -85,6 +85,8 @@
 .composer-toolbar { display: flex; align-items: center; gap: 6px; margin-top: 8px; }
 .composer-add { width: 36px; height: 36px; border-radius: 50%; display: grid; place-items: center; flex: none; color: var(--ink-3); transition: .16s; }
 .composer-add:is(:hover, [aria-expanded='true']) { background: var(--fill-2); }
+.composer-notice { display: flex; align-items: center; gap: 7px; padding: 0 8px; margin: 0 0 10px; font-size: 13px; color: var(--ink-3); }
+.composer-notice.blocked { color: var(--gold); }
 .composer-permission { height: 36px; padding: 0 10px; border-radius: 11px; display: inline-flex; align-items: center; gap: 8px; font-size: 14px; font-weight: 500; white-space: nowrap; flex: none; color: var(--ink-2); transition: .14s; }
 .composer-permission:is(:hover, [aria-expanded='true']) { background: var(--fill); }
 .composer-permission.risky { color: var(--gold); background: var(--gold-fill); }

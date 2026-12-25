@@ -32,10 +32,9 @@ export function Dialog({ label, width, topPercent, className, bare, closeOnScrim
   const panel = useRef<HTMLDivElement>(null)
 
   useLayoutEffect(() => {
-    const root = overlayRoot?.current
-    if (!root) return undefined
+    if (!overlayRoot) return undefined
     const previous = document.activeElement
-    const restore = silenceBackground(root)
+    const restore = silenceBackground(overlayRoot)
     const first = panel.current?.querySelector<HTMLElement>('[data-autofocus]') ?? panel.current
     first?.focus({ preventScroll: true })
     return () => {
@@ -50,7 +49,7 @@ export function Dialog({ label, width, topPercent, className, bare, closeOnScrim
     onClose()
   }
 
-  if (!overlayRoot?.current) return null
+  if (!overlayRoot) return null
   const style: CSSProperties = topPercent === undefined ? { justifyContent: 'center' } : { paddingTop: `${topPercent}cqb` }
   return createPortal(
     <div className="xm-dialog-layer" style={style} onKeyDown={closeOnEscape}>
@@ -59,6 +58,6 @@ export function Dialog({ label, width, topPercent, className, bare, closeOnScrim
         {children}
       </div>
     </div>,
-    overlayRoot.current,
+    overlayRoot,
   )
 }

@@ -10,7 +10,7 @@ const composer: ComposerProps = {
   text: '',
   providers: composerProviders,
   providerId: 'deepseek',
-  selection: composerSelections['deepseek'] ?? { modelId: '', permissionId: '', usedPercent: null },
+  selection: composerSelections['deepseek'] ?? { usedPercent: null },
   attachments: [],
   folders: composerFolders,
   folderId: null,
@@ -76,6 +76,27 @@ describe('home page', () => {
     const file = { id: '1', name: '上课时间表.xlsx', icon: 'table-2' } as const
     expect(render({ attachments: [file] })).not.toContain('图片仅在星芒中可见')
     expect(render({ attachments: [file, { id: '2', name: '照片.jpg', icon: 'image', image: true }] })).toContain('图片仅在星芒中可见')
+  })
+
+  it('shows a lost permission as unchosen and cannot send, instead of showing the first one', () => {
+    const html = render({ text: '制作网页', selection: { modelId: 'DeepSeek Flash', effortId: 'high', permissionId: 'removed-upstream', usedPercent: null } })
+    expect(html).toContain('选择权限')
+    expect(html).not.toContain('每次询问')
+    expect(html).toMatch(/role="status">.*请选择权限后再发送/)
+    expect(html).toMatch(/aria-label="开始"[^>]*disabled/)
+  })
+
+  it('says so when the effort is left to the tool, and can still send', () => {
+    const html = render({ text: '制作网页', selection: { modelId: 'DeepSeek Flash', permissionId: 'ask', usedPercent: null } })
+    expect(html).toContain('思考强度未选择，将使用 DeepSeek 的默认设置')
+    expect(html).not.toMatch(/aria-label="开始"[^>]*disabled/)
+  })
+
+  it('never shows another tool in place of one it does not know', () => {
+    const html = render({ text: '制作网页', providerId: 'removed-upstream', selection: { usedPercent: null } })
+    expect(html).toContain('请选择 AI 后再发送')
+    expect(html).not.toContain('向 DeepSeek 描述你的任务')
+    expect(html).toMatch(/aria-label="开始"[^>]*disabled/)
   })
 
   it('replaces the microphone with the dictation bar while listening', () => {

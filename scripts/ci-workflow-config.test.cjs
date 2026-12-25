@@ -2099,6 +2099,7 @@ const fixtureReadinessConsumers = [
   'scripts/audit/renderer-v2-gap-audit.mjs',
   'e2e/account-commerce-interactions.test.mjs',
   'e2e/maintenance-layout.test.mjs',
+  'e2e/panels-overlays.test.mjs',
   // D-12: the dual-site account smoke waits on the same cold Electron start
   // the Windows runner takes ~16s over, three times per run.
   'e2e/realm-account-smoke.mjs',

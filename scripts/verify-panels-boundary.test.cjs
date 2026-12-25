@@ -21,13 +21,29 @@ function shippedFiles(pattern) {
 }
 
 function readImports(source) {
-  return [...source.matchAll(/(?:^|\n)\s*(import|export)\s+(type\s+)?(?:[^'";]*?\sfrom\s+)?'([^']+)'|import\(\s*'([^']+)'\s*\)/g)]
-    .map((match) => ({ specifier: match[3] ?? match[4], typeOnly: Boolean(match[2]) }))
+  return [...source.matchAll(/(?:^|[\n;])\s*(?:import|export)\b\s*(type\b\s*)?(?:[^'"`;]*?\bfrom\s*)?(['"])([^'"]+)\2|\bimport\s*\(\s*(['"`])([^'"`]+)\4/g)]
+    .map((match) => ({ specifier: match[3] ?? match[5], typeOnly: Boolean(match[1]) }))
 }
 
 function relative(file) {
   return path.relative(repoRoot, file).replaceAll('\\', '/')
 }
+
+test('imports are found whichever quotes and spacing they are written with', () => {
+  const source = [
+    "import { a } from './a'",
+    'import { b } from "./b"',
+    'import type { C } from "./c"',
+    'import "./d.css"',
+    'export * from "./e"',
+    'import{f}from"./f"; import * as g from "./g"',
+    'const h = import("./h")',
+    'const i = import(`./i`)',
+    "export const label = 'not-an-import'",
+  ].join('\n')
+  assert.deepEqual(readImports(source).map(({ specifier }) => specifier), ['./a', './b', './c', './d.css', './e', './f', './g', './h', './i'])
+  assert.deepEqual(readImports(source).filter(({ typeOnly }) => typeOnly).map(({ specifier }) => specifier), ['./c'])
+})
 
 test('panels only import React, each other, and types from xingmang/core', () => {
   const files = shippedFiles(/\.tsx?$/)

@@ -3,8 +3,11 @@ import { createPortal } from 'react-dom'
 import { classNames } from './class-names'
 import { placePopover, type PopoverPlacement } from './popover-placement'
 
-/** 弹出层都画在这个元素里，盖得住主面板，又收在 .xm-app 的样式范围内。 */
-export const OverlayRootContext = createContext<RefObject<HTMLElement | null> | null>(null)
+/**
+ * 弹出层都画在这个元素里，盖得住主面板，又收在 .xm-app 的样式范围内。
+ * 传元素本身，不传 ref：它挂上的那一刻，已经等着的弹窗要能跟着画出来。
+ */
+export const OverlayRootContext = createContext<HTMLElement | null>(null)
 
 interface PopoverProps {
   anchor: RefObject<HTMLElement | null>
@@ -28,7 +31,7 @@ export function Popover({ anchor, boundary, width, label, compact, fromSidebar, 
   const [placement, setPlacement] = useState<PopoverPlacement | null>(null)
 
   useLayoutEffect(() => {
-    const root = overlayRoot?.current
+    const root = overlayRoot
     const trigger = anchor.current
     if (!root || !trigger || fromSidebar) return undefined
     function place() {
@@ -49,10 +52,11 @@ export function Popover({ anchor, boundary, width, label, compact, fromSidebar, 
   }, [anchor, boundary, fromSidebar, overlayRoot, width])
 
   useLayoutEffect(() => {
+    if (!overlayRoot) return undefined
     const trigger = anchor.current
     panel.current?.focus({ preventScroll: true })
     return () => trigger?.focus({ preventScroll: true })
-  }, [anchor])
+  }, [anchor, overlayRoot])
 
   function moveFocus(event: KeyboardEvent<HTMLDivElement>) {
     if (event.key === 'Escape') {
@@ -69,7 +73,7 @@ export function Popover({ anchor, boundary, width, label, compact, fromSidebar, 
     items[current < 0 ? (step > 0 ? 0 : items.length - 1) : (current + step + items.length) % items.length]?.focus()
   }
 
-  if (!overlayRoot?.current) return null
+  if (!overlayRoot) return null
   const position = fromSidebar ? sidebarPositions[fromSidebar] : placement ?? { left: 0, top: 0, visibility: 'hidden' as const }
   return createPortal(
     <>
@@ -86,7 +90,7 @@ export function Popover({ anchor, boundary, width, label, compact, fromSidebar, 
         {children}
       </div>
     </>,
-    overlayRoot.current,
+    overlayRoot,
   )
 }
 

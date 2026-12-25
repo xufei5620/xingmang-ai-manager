@@ -30,6 +30,8 @@ npm run panels:compare -- --mockup <界面稿文件夹> [--out <放图的文件�
 - 主面板是一个容器（`container: xm-main / size`）。按面板的宽高排版，用 `@container` 和 `cqi`、`cqb`，不要按整个窗口算，左侧栏展开和收起时宽度不一样。
 - 最小窗口 960×560：不许横向滚动，主要按钮不许掉出去。窗口窄于 1180 时左侧栏自动收成图标。
 - 一行几张卡片用 `useFitCount`：放不下的不画，键盘就走不到看不见的地方。
+- **界面显示的就是会发出去的。** 界面不替客户换值：编号在列表里找不到，就当作没选。原来选的已经没有了，由传数据的那一层定好换成什么、存回去、再传进来（写法见 `pages/home/composer-state.ts` 的 `settleSelection`）。
+- 退回时只用工具标明的默认值，不拿列表里的第一个或最后一个顶替。权限只许退回“每次都问”（`ask`），没有就空着，不能发送；不许悄悄调高。
 - 菜单用 `Popover`，弹窗用 `Dialog`，提示条用 `useToast`。它们已经管好焦点、Esc、点空白处关闭和盖住窗口按钮的问题，别自己再写一套。
 - 要客户做决定的弹窗不写 `closeOnScrim`；不能关的不给 `onClose`。
 - 每个只有图标的按钮都要有 `label`。
@@ -40,7 +42,7 @@ npm run panels:compare -- --mockup <界面稿文件夹> [--out <放图的文件�
 1. 在 `preview/scenarios.ts` 加上这一页的画面，键用 `testing/mockup-states.json` 里的名字。
 2. `npm run panels:compare` 通过：字的位置差不超过 1 像素，字号、粗细、颜色一样，明显不同的点不超过 0.5%（首页实测最多 0.21%）。
 3. 960×560、1100×700、1920×1080 各看一张，没有切掉、没有重叠；深色看一张。
-4. 有逻辑的写成纯函数加用例，页面用 `renderToStaticMarkup`。
+4. 有逻辑的写成纯函数加用例，页面用 `renderToStaticMarkup`。要真的点、要看焦点的，加到 `e2e/panels-overlays.test.mjs`。
 5. `npm run typecheck`、`npx vitest run xingmang/panels`、`node --test scripts/verify-panels-boundary.test.cjs scripts/verify-renderer-style.test.cjs`。
 
 比对脚本不比动画，也不比雨、雪、烟花、花瓣（每次飘的位置都是随机的），这几样要用眼看。

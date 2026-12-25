@@ -1,4 +1,4 @@
-import { useEffect, useRef, useSyncExternalStore, type ReactNode, type RefObject } from 'react'
+import { useEffect, useState, useSyncExternalStore, type ReactNode, type RefObject } from 'react'
 import { classNames } from '../ui/class-names'
 import { OverlayRootContext } from '../ui/Popover'
 import { Toast, type ToastMessage } from '../ui/Toast'
@@ -44,7 +44,7 @@ function readNarrowOnServer(): boolean {
 function ignoreDismiss() {}
 
 export function AppShell(props: AppShellProps) {
-  const overlayRoot = useRef<HTMLDivElement>(null)
+  const [overlayRoot, setOverlayRoot] = useState<HTMLDivElement | null>(null)
   const narrow = useSyncExternalStore(subscribeToWidth, readNarrow, readNarrowOnServer)
   const collapsed = Boolean(props.insideApp) || narrow
   const macos = props.platform === 'macos'
@@ -54,13 +54,13 @@ export function AppShell(props: AppShellProps) {
     function openSearch(event: KeyboardEvent) {
       const command = macos ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey
       // 弹窗开着时不再叠一个搜索上去。
-      if (!command || event.altKey || event.shiftKey || event.key.toLowerCase() !== 'k' || overlayRoot.current?.querySelector('[role="dialog"]')) return
+      if (!command || event.altKey || event.shiftKey || event.key.toLowerCase() !== 'k' || overlayRoot?.querySelector('[role="dialog"]')) return
       event.preventDefault()
       onSearch()
     }
     window.addEventListener('keydown', openSearch)
     return () => window.removeEventListener('keydown', openSearch)
-  }, [macos, onSearch])
+  }, [macos, onSearch, overlayRoot])
 
   return (
     <OverlayRootContext.Provider value={overlayRoot}>
@@ -71,7 +71,7 @@ export function AppShell(props: AppShellProps) {
           {props.children}
           {!macos && <WindowControls actions={props.windowActions} maximized={props.maximized} />}
         </main>
-        <div className="xm-overlay-root" ref={overlayRoot} data-collapsed={collapsed}>
+        <div className="xm-overlay-root" ref={setOverlayRoot} data-collapsed={collapsed}>
           <div className={classNames('xm-dialog-window', props.overHero && 'over-hero')}>
             {!macos && <WindowControls actions={props.windowActions} maximized={props.maximized} />}
           </div>

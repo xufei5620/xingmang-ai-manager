@@ -6,7 +6,7 @@ import { Icon } from '../../ui/Icon'
 import { Popover, PopoverCard } from '../../ui/Popover'
 import { ProviderLogo } from '../../ui/ProviderLogo'
 import { AddMenu, ContextMenu, EffortMenu, ModelMenu, PermissionMenu, ProviderMenu, VoiceMenu, type AddMenuActions, type AddMenuOptions } from './ComposerMenus'
-import { buildComposerChips, formatContextSize, resolveComposer, type ComposerChip } from './composer-state'
+import { buildComposerChips, findSendBlock, formatContextSize, resolveComposer, type ComposerChip, type ResolvedComposer } from './composer-state'
 import type { ComposerAttachment, ComposerProvider, ComposerSelection, VoiceInputState } from './types'
 
 export interface ComposerActions extends AddMenuActions {
@@ -38,6 +38,7 @@ export interface ComposerProps extends ComposerActions, AddMenuOptions {
 
 type ComposerMenu = 'add' | 'permission' | 'provider' | 'model' | 'effort' | 'context' | 'voice'
 
+const nothingResolved: ResolvedComposer = { model: undefined, efforts: [], effort: undefined, permission: undefined }
 const menuWidths: Readonly<Record<ComposerMenu, number>> = { add: 288, permission: 396, provider: 288, model: 372, effort: 350, context: 316, voice: 300 }
 const menuLabels: Readonly<Record<ComposerMenu, string>> = { add: '添加内容', permission: '权限', provider: '切换 AI', model: '模型', effort: '思考强度', context: '上下文窗口', voice: '语音输入' }
 
@@ -58,12 +59,16 @@ export function Composer(props: ComposerProps) {
   const ownContainer = useRef<HTMLDivElement>(null)
   const container = props.containerRef ?? ownContainer
   const anchor = useRef<HTMLButtonElement>(null)
-  const provider = props.providers.find(({ id }) => id === props.providerId) ?? props.providers[0]
-  if (!provider) return null
-  const { model, efforts, effort, permission } = resolveComposer(provider, props.selection)
+  const provider = props.providers.find(({ id }) => id === props.providerId)
+  const { model, efforts, effort, permission } = provider ? resolveComposer(provider, props.selection) : nothingResolved
   const { voice } = props
-  const chips = buildComposerChips({ ...props, planMode: provider.planModeLabel !== undefined && Boolean(props.selection.planMode) })
-  const ready = props.text.trim().length > 0
+  const chips = buildComposerChips({ ...props, planMode: Boolean(props.selection.planMode) })
+  const sendBlock = findSendBlock(provider, props.selection, props.attachments)
+  const ready = props.text.trim().length > 0 && sendBlock === undefined
+  const effortNotice = provider && efforts.length > 0 && !effort ? `思考强度未选择，将使用 ${provider.name} 的默认设置` : undefined
+  const notice = sendBlock ?? props.selection.notice ?? effortNotice
+  const providerLabel = provider ? `切换 AI，当前：${provider.name}` : '选择 AI'
+  const prompt = provider ? `向 ${provider.name} 描述你的任务` : '描述你的任务'
 
   function trigger(name: ComposerMenu) {
     return {
@@ -112,45 +117,48 @@ export function Composer(props: ComposerProps) {
               <button type="button" title="移除" aria-label={`移除 ${chip.label}`} onClick={() => removeChip(chip)}><Icon name="x" size={13} /></button>
             </span>
           ))}
-          {provider.imageNotice && props.attachments.some(({ image }) => image) && <small>{provider.imageNotice}</small>}
+          {provider?.imageNotice && !sendBlock && props.attachments.some(({ image }) => image) && <small>{provider.imageNotice}</small>}
         </div>
       )}
       <div className="composer-input">
         <textarea
           value={props.text}
-          placeholder={`向 ${provider.name} 描述你的任务`}
-          aria-label={`向 ${provider.name} 描述你的任务`}
+          placeholder={prompt}
+          aria-label={prompt}
           onChange={(event) => props.onTextChange(event.target.value)}
           onKeyDown={sendOnEnter}
         />
       </div>
+      {notice && <div className={classNames('composer-notice', sendBlock !== undefined && 'blocked')} role="status"><Icon name="info" size={15} />{notice}</div>}
       <div className="composer-toolbar">
         <button {...trigger('add')} className="composer-add" aria-label="添加内容"><Icon name="plus" size={20} /></button>
-        {permission && (
-          <button {...trigger('permission')} className={classNames('composer-permission', permission.risky && 'risky')}>
-            <Icon name={permission.icon} size={17} />{permission.name}<Icon name="chevron-down" size={14} />
+        {provider && provider.permissions.length > 0 && (
+          <button {...trigger('permission')} className={classNames('composer-permission', (!permission || permission.risky) && 'risky')}>
+            <Icon name={permission?.icon ?? 'hand'} size={17} />{permission?.name ?? '选择权限'}<Icon name="chevron-down" size={14} />
           </button>
         )}
         <span className="xm-spacer" />
         <span className="composer-model-bar">
-          <button {...trigger('provider')} className="provider" title={`切换 AI，当前：${provider.name}`} aria-label={`切换 AI，当前：${provider.name}`}>
-            <ProviderLogo name={provider.logo} /><Icon name="chevron-down" size={14} />
+          <button {...trigger('provider')} className="provider" title={providerLabel} aria-label={providerLabel}>
+            {provider ? <ProviderLogo name={provider.logo} /> : '选择 AI'}<Icon name="chevron-down" size={14} />
           </button>
-          {model && (
+          {provider && provider.models.length > 0 && (
             <button {...trigger('model')} className="model">
-              <span>{model.name}</span>{props.selection.fast && <Icon name="zap" size={14} className="fast" />}<Icon name="chevron-down" size={14} />
+              <span>{model?.name ?? '选择模型'}</span>{props.selection.fast && <Icon name="zap" size={14} className="fast" />}<Icon name="chevron-down" size={14} />
             </button>
           )}
-          {efforts.length > 0 && effort && <button {...trigger('effort')}>{effort.name}<Icon name="chevron-down" size={14} /></button>}
-          <button {...trigger('context')} className="context">
-            <ContextRing usedPercent={props.selection.usedPercent} />
-            {model?.contextThousands !== undefined && <span className="xm-number">{formatContextSize(model.contextThousands)}</span>}
-          </button>
+          {efforts.length > 0 && <button {...trigger('effort')}>{effort?.name ?? '思考强度'}<Icon name="chevron-down" size={14} /></button>}
+          {model && (
+            <button {...trigger('context')} className="context">
+              <ContextRing usedPercent={props.selection.usedPercent} />
+              {model.contextThousands !== undefined && <span className="xm-number">{formatContextSize(model.contextThousands)}</span>}
+            </button>
+          )}
         </span>
         {voice.status === 'listening'
           ? <Listening elapsedSeconds={voice.elapsedSeconds} onFinish={props.onVoiceFinish} />
           : <IconButton {...trigger('voice')} icon="mic" iconSize={19} label="语音输入" onClick={voice.status === 'ready' ? props.onVoiceStart : trigger('voice').onClick} />}
-        <button type="button" className="composer-send" title="开始" aria-label="开始" disabled={!ready} onClick={props.onSend}><Icon name="arrow-up" size={20} /></button>
+        <button type="button" className="composer-send" title={sendBlock ?? '开始'} aria-label="开始" disabled={!ready} onClick={props.onSend}><Icon name="arrow-up" size={20} /></button>
       </div>
       {menu && (
         <Popover key={menu} compact anchor={anchor} boundary={container} width={menuWidths[menu]} label={menuLabels[menu]} onClose={() => setMenu(null)}>
@@ -158,25 +166,25 @@ export function Composer(props: ComposerProps) {
             {menu === 'provider' && (
               <ProviderMenu
                 providers={props.providers}
-                selectedId={provider.id}
+                selectedId={provider?.id}
                 teamwork={{ enabled: props.teamworkEnabled, onChange: props.onTeamworkChange }}
                 onSelect={(id) => act(() => props.onProviderChange(id))}
               />
             )}
-            {menu === 'model' && <ModelMenu provider={provider} selection={props.selection} onChange={(change) => choose(change, change.fast !== undefined)} />}
-            {menu === 'effort' && <EffortMenu provider={provider} selection={props.selection} onChange={(change) => choose(change, true)} />}
-            {menu === 'permission' && <PermissionMenu provider={provider} selection={props.selection} onChange={(change) => choose(change)} />}
+            {menu === 'model' && provider && <ModelMenu provider={provider} selection={props.selection} onChange={(change) => choose(change, change.fast !== undefined)} />}
+            {menu === 'effort' && provider && <EffortMenu provider={provider} selection={props.selection} onChange={(change) => choose(change, true)} />}
+            {menu === 'permission' && provider && <PermissionMenu provider={provider} selection={props.selection} onChange={(change) => choose(change)} />}
             {menu === 'context' && <ContextMenu contextThousands={model?.contextThousands} usedPercent={props.selection.usedPercent} onCompact={() => act(props.onCompact)} />}
             {menu === 'add' && (
               <AddMenu
-                acceptsImages={model?.acceptsImages ?? false}
-                modelName={model?.name ?? provider.name}
+                acceptsImages={model?.acceptsImages ?? true}
+                modelName={model?.name ?? ''}
                 folders={props.folders}
                 folderId={props.folderId}
                 skills={props.skills}
                 chosenSkillIds={props.chosenSkillIds}
                 desktopControl={props.desktopControl}
-                planMode={provider.planModeLabel === undefined ? undefined : { label: provider.planModeLabel, enabled: Boolean(props.selection.planMode), onChange: (planMode) => props.onSelectionChange({ planMode }) }}
+                planMode={provider?.planModeLabel === undefined ? undefined : { label: provider.planModeLabel, enabled: Boolean(props.selection.planMode), onChange: (planMode) => props.onSelectionChange({ planMode }) }}
                 onUpload={() => act(props.onUpload)}
                 onFolderChange={(id) => act(() => props.onFolderChange(id))}
                 onBrowseFolder={() => act(props.onBrowseFolder)}

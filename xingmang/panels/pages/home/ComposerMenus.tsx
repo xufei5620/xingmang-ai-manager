@@ -31,7 +31,7 @@ function Choice({ selected, title, detail, leading, trailing, disabled, highligh
 
 interface ProviderMenuProps {
   providers: ReadonlyArray<ComposerProvider>
-  selectedId: string
+  selectedId: string | undefined
   /** 选的这家当主 AI，能不能把活分给别家。不给就不显示这个开关。 */
   teamwork?: { enabled: boolean; onChange(enabled: boolean): void }
   onSelect(id: string): void
@@ -108,15 +108,15 @@ export function ModelMenu({ provider, selection, onChange }: SelectionMenuProps)
 
 export function EffortMenu({ provider, selection, onChange }: SelectionMenuProps) {
   const { efforts, effort } = resolveComposer(provider, selection)
-  const current = Math.max(0, efforts.findIndex(({ id }) => id === effort?.id))
+  const current = efforts.findIndex(({ id }) => id === effort?.id)
   const step = 100 / Math.max(1, efforts.length)
   return (
     <>
       <div className="composer-effort">
-        <div className="composer-effort-title"><b>{effort?.name}</b><span>{effort?.description}</span></div>
+        <div className="composer-effort-title"><b>{effort?.name ?? '未选择'}</b><span>{effort?.description ?? `使用 ${provider.name} 的默认设置`}</span></div>
         <div className="composer-effort-scale" role="group" aria-label="思考强度">
           <i style={{ left: `${step / 2}%`, right: `${step / 2}%` }} />
-          <i className="filled" style={{ left: `${step / 2}%`, width: `${step * current}%` }} />
+          <i className="filled" style={{ left: `${step / 2}%`, width: `${step * Math.max(0, current)}%` }} />
           {efforts.map((option, index) => (
             <button
               key={option.id}

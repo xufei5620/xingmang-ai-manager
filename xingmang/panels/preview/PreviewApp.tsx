@@ -12,12 +12,13 @@ import { composerFolders, composerProviders, composerSelections, composerSkills,
 import { announcement, messages as sampleMessages, searchEntries, sidebarAccount, sidebarApps, sidebarEntries } from '../fixtures/shell'
 import { PageError } from '../pages/error/PageError'
 import { Composer, type ComposerProps } from '../pages/home/Composer'
+import { settleSelection } from '../pages/home/composer-state'
 import { HomePage } from '../pages/home/HomePage'
 import type { ComposerAttachment, VoiceInputState } from '../pages/home/types'
 import { Button } from '../ui/controls'
 import { Popover } from '../ui/Popover'
 import { useToast } from '../ui/Toast'
-import { scenarios, type PreviewScenario } from './scenarios'
+import { scenarios } from './scenarios'
 
 interface PreviewHost extends WindowActions {
   platform: DesktopPlatform
@@ -65,7 +66,7 @@ export function PreviewApp() {
   const platform = requested === 'macos' || requested === 'linux' ? requested : host.platform
 
   const [themeChoice, setThemeChoice] = useState<ThemeChoice>(scenario.theme ?? 'light')
-  const [panel, setPanel] = useState<'account' | 'messages'>()
+  const [panel, setPanel] = useState(scenario.panel)
   const [activeId, setActiveId] = useState('home')
   const [text, setText] = useState(scenario.text ?? '')
   const [attachments, setAttachments] = useState<ReadonlyArray<ComposerAttachment>>(scenario.attachments ?? [])
@@ -74,7 +75,7 @@ export function PreviewApp() {
   const [hero, setHero] = useState(heroPreferences)
   const [messages, setMessages] = useState(sampleMessages)
   const [now] = useState(() => new Date())
-  const [dialog, setDialog] = useState<PreviewScenario['dialog']>()
+  const [dialog, setDialog] = useState(scenario.dialog)
   const [pageFailed, setPageFailed] = useState(scenario.pageFailed ?? false)
   const [loginError, setLoginError] = useState<string>()
   const [teamworkEnabled, setTeamworkEnabled] = useState(true)
@@ -92,7 +93,6 @@ export function PreviewApp() {
   const selection = selections[providerId]
 
   useEffect(() => {
-    if (scenario.dialog) setDialog(scenario.dialog)
     if (scenario.toast) showToast(scenario.toast)
     const steps = scenario.open === undefined ? [] : [scenario.open].flat()
     let next = 0
@@ -119,7 +119,7 @@ export function PreviewApp() {
     text,
     providers: composerProviders,
     providerId,
-    selection: selection ?? { modelId: '', permissionId: '', usedPercent: null },
+    selection: selection ?? { usedPercent: null },
     attachments,
     folders: composerFolders,
     folderId,
@@ -132,7 +132,8 @@ export function PreviewApp() {
     onProviderChange: setProviderId,
     onSelectionChange: (change) => setSelections((current) => {
       const previous = current[providerId]
-      return previous ? { ...current, [providerId]: { ...previous, ...change } } : current
+      const provider = composerProviders.find(({ id }) => id === providerId)
+      return previous && provider ? { ...current, [providerId]: settleSelection(provider, { ...previous, ...change }) } : current
     }),
     onSend: () => setText(''),
     onUpload: () => setAttachments((current) => [...current, { id: String(current.length), name: '上课时间表.xlsx', icon: 'table-2' }]),

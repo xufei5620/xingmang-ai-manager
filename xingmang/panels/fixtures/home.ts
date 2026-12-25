@@ -40,6 +40,10 @@ function model(name: string, contextThousands?: number, description?: string, ac
   return { id: name, name, contextThousands, description, acceptsImages }
 }
 
+function withDefaults(models: ReadonlyArray<ComposerModel>, defaultModelId: string, defaultEffortId: string): ReadonlyArray<ComposerModel> {
+  return models.map((item) => ({ ...item, isDefault: item.id === defaultModelId, defaultEffortId }))
+}
+
 function effortsFor(entries: ReadonlyArray<readonly [ComposerModel, number]>, efforts: ReadonlyArray<ComposerEffort>) {
   return Object.fromEntries(entries.map(([{ id }, count]) => [id, efforts.slice(0, count)]))
 }
@@ -65,7 +69,7 @@ export const composerProviders: ReadonlyArray<ComposerProvider> = [
     id: 'deepseek',
     name: 'DeepSeek',
     logo: 'deepseek',
-    models: deepseekModels,
+    models: withDefaults(deepseekModels, 'DeepSeek Flash', 'high'),
     effortsByModel: effortsFor(deepseekModels.map((item) => [item, 4]), deepseekEfforts),
     permissions: [{ ...askFirst, name: '每次询问' }, fullAccess('完全访问')],
     imageNotice: '图片仅在星芒中可见',
@@ -74,7 +78,7 @@ export const composerProviders: ReadonlyArray<ComposerProvider> = [
     id: 'codex',
     name: 'Codex',
     logo: 'openai',
-    models: codexModels,
+    models: withDefaults(codexModels, 'GPT-6.2-Sol', 'medium'),
     effortsByModel: effortsFor([[codexModels[0], 7], [codexModels[1], 6], [codexModels[2], 6], [codexModels[3], 5]], codexEfforts),
     permissions: [
       { id: 'ask', name: '请求审批', description: '联网或访问外部文件时需要确认', icon: 'hand' },
@@ -88,7 +92,7 @@ export const composerProviders: ReadonlyArray<ComposerProvider> = [
     id: 'claude-code',
     name: 'Claude Code',
     logo: 'claude-code',
-    models: claudeModels,
+    models: withDefaults(claudeModels, 'Opus 5.6', 'medium'),
     effortsByModel: effortsFor(claudeModels.map((item) => [item, 5]), commonEfforts),
     permissions: [
       { id: 'ask', name: '手动', description: '修改文件和运行命令前需要确认', icon: 'hand' },
@@ -104,7 +108,7 @@ export const composerProviders: ReadonlyArray<ComposerProvider> = [
     id: 'grok',
     name: 'Grok',
     logo: 'grok',
-    models: grokModels,
+    models: withDefaults(grokModels, 'Grok 4.7', 'high'),
     effortsByModel: effortsFor(grokModels.map((item) => [item, 4]), commonEfforts),
     permissions: [askFirst, fullAccess('完全访问')],
   },
@@ -112,7 +116,7 @@ export const composerProviders: ReadonlyArray<ComposerProvider> = [
     id: 'antigravity',
     name: 'Antigravity',
     logo: 'antigravity',
-    models: antigravityModels,
+    models: withDefaults(antigravityModels, 'Gemini 4 Neon', 'medium'),
     effortsByModel: effortsFor([[antigravityModels[0], 4], [antigravityModels[1], 3], [antigravityModels[2], 3]], commonEfforts),
     permissions: [askFirst, acceptEdits, fullAccess('完全访问')],
     stateLabel: '未安装',
