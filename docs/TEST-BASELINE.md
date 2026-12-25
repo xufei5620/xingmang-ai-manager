@@ -45,7 +45,7 @@ Caused by: Error: Worker exited unexpectedly
 ## CI 的 Windows 分片：丢导航，不是慢
 
 本机基线之外还有一条只在 CI 上出现的：`quality` 工作流的 `windows-test (renderer-v2-browser-1)` 到
-`(renderer-v2-browser-3)` 三片（2026-10-06 先拆两片、当天又拆三片，之前是一片 `renderer-v2-browser`）偶发单条用例红。
+`(renderer-v2-browser-4)` 四片（2026-10-06 先拆两片、当天又拆三片，2026-12-24 按「整步超时」拆四片，之前是一片 `renderer-v2-browser`）偶发单条用例红。
 **判定方法是看形状，不是看名字**——挂的用例每轮都不一样，但形状固定：
 
 | 指纹 | 含义 |
