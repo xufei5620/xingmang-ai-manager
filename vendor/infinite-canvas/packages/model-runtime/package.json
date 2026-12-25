@@ -8,7 +8,7 @@
   },
   "dependencies": {
     "@infinite-canvas/shared": "workspace:*",
-    "axios": "^1.16.0",
+    "axios": "^1.22.0",
     "eventsource-parser": "^3.1.0",
     "marked": "18.1.0",
     "mime": "^4.1.1",

@@ -92,6 +92,7 @@
     "audit:official": "npm audit --registry=https://registry.npmjs.org/",
     "audit:ci": "node scripts/audit-development-dependencies.cjs",
     "audit:production": "npm audit --omit=dev --registry=https://registry.npmjs.org/",
+    "audit:vendor": "node scripts/audit-vendor-dependencies.cjs",
     "update:serve": "node scripts/serve-update-feed.cjs",
     "update:verify-feed": "node scripts/verify-update-feed.cjs",
     "preview": "vite preview",

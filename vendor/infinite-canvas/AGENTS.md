@@ -26,7 +26,7 @@
 
 - UI 重构按区域交付，开发者根据改动核对浅深主题、键盘、焦点、提示和关闭行为。用户指定统一验收时，记录待确认项后继续下一项。
 
-- 主应用与工作台插件统一使用 pnpm（`pnpm@12.6.0`）安装依赖和运行脚本，只维护 pnpm 锁文件；前端测试使用 Node.js 原生测试运行器，不依赖 Bun。
+- 主应用与工作台插件统一使用 pnpm（`pnpm@12.18.0`）安装依赖和运行脚本，只维护 pnpm 锁文件；前端测试使用 Node.js 原生测试运行器，不依赖 Bun。
 - 前端使用 Vite、React、React Router、TypeScript、Tailwind CSS 和 Zustand。
 - 工作台和插件共用 SDK 的 shadcn/ui 控件，按需从 `@infinite-canvas/plugin-sdk/ui/<组件名>` 导入。菜单、弹窗等需要直接组合底层交互时，沿用项目现有的 `radix-ui` 用法。
 - 模型与脚本执行通过 ModelAdapter，共用脚本执行和内置调用脚本放在 `packages/model-runtime/`（内置调用脚本在 `packages/model-runtime/src/call-scripts/`），本地模型服务放在 `packages/server/src/models/`。业务存储统一通过 StorageAdapter，不在业务模块直接绑定 IndexedDB 或磁盘。

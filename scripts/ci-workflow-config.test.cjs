@@ -864,7 +864,7 @@ test('the advisory job caches nothing because it installs nothing', () => {
   assert.ok(setupNode, 'the audit job still pins its Node version')
   assert.equal(setupNode.with.cache, undefined, 'a job that never runs npm ci must not declare a dependency cache')
   assert.equal(runSteps('audit').some((command) => /npm ci/.test(command)), false)
-  assert.deepEqual(runSteps('audit'), ['npm run audit:production', 'npm run audit:ci'])
+  assert.deepEqual(runSteps('audit'), ['npm run audit:production', 'npm run audit:ci', 'npm run audit:vendor'])
 })
 
 test('setup-node never turns a dependency cache on by itself', () => {
@@ -2844,8 +2844,8 @@ test('vendor-canvas-build and 8-shard vendor-orca-test are wired cleanly with pi
   assert.equal(canvasSetupNode.with['node-version'], 22)
   assert.equal(canvasSetupNode.with['package-manager-cache'], false)
   const canvasRuns = canvasJob.steps.map((step) => String(step.run || ''))
-  assert.ok(canvasRuns.some((cmd) => cmd.includes('npx --yes pnpm@12.6.0 install --frozen-lockfile')))
-  assert.ok(canvasRuns.some((cmd) => cmd.includes('npx --yes pnpm@12.6.0 run build:xm')))
+  assert.ok(canvasRuns.some((cmd) => cmd.includes('npx --yes pnpm@12.18.0 install --frozen-lockfile')))
+  assert.ok(canvasRuns.some((cmd) => cmd.includes('npx --yes pnpm@12.18.0 run build:xm')))
   assert.ok(canvasRuns.some((cmd) => cmd.includes('xm-ui-manifest.json') && cmd.includes('manifest.files')))
 
   const orcaJob = workflow.jobs['vendor-orca-test']

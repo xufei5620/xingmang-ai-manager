@@ -1279,6 +1279,8 @@ jobs:
       - run: npm run audit:production
       - name: Report development dependency advisories
         run: npm run audit:ci
+      - name: Audit vendor workspace dependencies
+        run: npm run audit:vendor
 
   # 仓库是公开的，一把 Key 推上来就等于公开了，没有哪道检查能把它收回来。这个作业
   # 只扫这次改动新加的提交，挡两类：对方平台核实过、现在还能用的密钥，和星芒 Key
@@ -1321,11 +1323,11 @@ jobs:
       - name: Install vendor/infinite-canvas dependencies
         working-directory: vendor/infinite-canvas
         timeout-minutes: 8
-        run: npx --yes pnpm@12.6.0 install --frozen-lockfile
+        run: npx --yes pnpm@12.18.0 install --frozen-lockfile
       - name: Build pure UI canvas bundle
         working-directory: vendor/infinite-canvas
         timeout-minutes: 5
-        run: npx --yes pnpm@12.6.0 run build:xm
+        run: npx --yes pnpm@12.18.0 run build:xm
       - name: Verify pure UI bundle and unchanged manifests
         timeout-minutes: 2
         run: |

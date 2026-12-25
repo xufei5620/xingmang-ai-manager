@@ -2,6 +2,7 @@
 # 新增 scripts/*.test.cjs 时请按文件名字母顺序（ASCII 字典序）插到对应位置，避免多人加在末尾引发合并冲突
 scripts/acceleration-nodes.test.cjs
 scripts/audit-development-dependencies.test.cjs
+scripts/audit-vendor-dependencies.test.cjs
 scripts/build-macos-system-proxy.test.cjs
 scripts/build-orca-workbench.test.cjs
 scripts/build-plugin-icons.test.cjs
