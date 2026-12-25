@@ -1,6 +1,10 @@
 const { spawnSync } = require('node:child_process')
 const fs = require('node:fs')
 const path = require('node:path')
+const {
+  validateDevelopmentAuditReport,
+  validatePackageLockSources,
+} = require('./audit-development-dependencies.cjs')
 
 const PINNED_VENDOR_PNPM = '12.18.0'
 const MAX_LOCKFILE_BYTES = 16 * 1024 * 1024
@@ -8,8 +12,9 @@ const auditSeverityNames = ['info', 'low', 'moderate', 'high', 'critical']
 const severityRank = { info: 0, low: 1, moderate: 2, high: 3, critical: 4 }
 
 const VENDOR_TARGETS = Object.freeze([
-  { name: 'vendor/infinite-canvas', relDir: path.join('vendor', 'infinite-canvas') },
-  { name: 'vendor/orca', relDir: path.join('vendor', 'orca') },
+  { name: 'vendor/infinite-canvas', relDir: path.join('vendor', 'infinite-canvas'), manager: 'pnpm' },
+  { name: 'vendor/orca', relDir: path.join('vendor', 'orca'), manager: 'pnpm' },
+  { name: 'vendor/codexhost', relDir: path.join('vendor', 'codexhost'), manager: 'npm' },
 ])
 
 // 这里放宽的是安全校验：每加一条、每延一次期，都要 yoyo 亲手打字同意，并写明到期日。
@@ -218,6 +223,36 @@ function readAndValidateVendorPnpmLock(workspaceDir, label) {
   return validatePnpmLockSources(fs.readFileSync(lockPath, 'utf8'), label)
 }
 
+function validateNpmLockSources(lockText, label = 'package-lock.json') {
+  if (typeof lockText !== 'string' || !lockText.trim()) {
+    throw new Error(`${label} 的 package-lock.json 内容为空`)
+  }
+  let lockfile
+  try {
+    lockfile = JSON.parse(lockText)
+  } catch {
+    throw new Error(`${label} 的 package-lock.json 不是有效的 JSON`)
+  }
+  try {
+    return validatePackageLockSources(lockfile)
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    throw new Error(message.startsWith(label) ? message : `${label} ${message}`)
+  }
+}
+
+function readAndValidateVendorNpmLock(workspaceDir, label) {
+  const lockPath = path.join(workspaceDir, 'package-lock.json')
+  const stat = fs.lstatSync(lockPath, { throwIfNoEntry: false })
+  if (!stat) {
+    throw new Error(`${label} 缺少 package-lock.json`)
+  }
+  if (stat.isSymbolicLink() || !stat.isFile() || stat.size > MAX_LOCKFILE_BYTES) {
+    throw new Error(`${label} 的 package-lock.json 不是普通文件或超过 16 MiB 安全上限`)
+  }
+  return validateNpmLockSources(fs.readFileSync(lockPath, 'utf8'), label)
+}
+
 function formatSeveritySummary(counts) {
   return [...auditSeverityNames, 'total']
     .map((name) => `${name} ${String(counts[name])}`)
@@ -232,6 +267,33 @@ function advisoryUrlsFromPnpmReport(report) {
     }
   }
   return sorted(urls)
+}
+
+function validateVendorExceptions(exceptions, label = 'vendor') {
+  if (!Array.isArray(exceptions)) {
+    throw new Error(`${label} 临时例外配置无效：exceptions 必须是数组`)
+  }
+  for (let index = 0; index < exceptions.length; index += 1) {
+    const ex = exceptions[index]
+    if (!ex || typeof ex !== 'object' || Array.isArray(ex)) {
+      throw new Error(`${label} 临时例外配置无效：第 ${index} 项必须是对象`)
+    }
+    if (typeof ex.workspace !== 'string' || !ex.workspace.trim()) {
+      throw new Error(`${label} 临时例外配置无效：第 ${index} 项缺少有效的 workspace`)
+    }
+    if (typeof ex.packageName !== 'string' || !ex.packageName.trim()) {
+      throw new Error(`${label} 临时例外配置无效：第 ${index} 项缺少有效的 packageName`)
+    }
+    if (typeof ex.url !== 'string' || !ex.url.trim()) {
+      throw new Error(`${label} 临时例外配置无效：第 ${index} 项缺少有效的 url`)
+    }
+    if (typeof ex.maxSeverity !== 'string' || !Object.hasOwn(severityRank, ex.maxSeverity)) {
+      throw new Error(`${label} 临时例外配置无效：第 ${index} 项的 maxSeverity 非法`)
+    }
+    if (typeof ex.expiresAt !== 'string' || !Number.isFinite(Date.parse(ex.expiresAt))) {
+      throw new Error(`${label} 临时例外配置无效：第 ${index} 项的 expiresAt 非法`)
+    }
+  }
 }
 
 function matchVendorException(advisory, workspaceName, exceptions) {
@@ -258,6 +320,7 @@ function validatePnpmAuditReport(report, options = {}) {
   const workspaceName = options.workspaceName ?? 'vendor'
   const exceptions = options.exceptions ?? temporaryVendorAdvisoryExceptions
   const now = options.now ?? new Date()
+  validateVendorExceptions(exceptions, workspaceName)
 
   const rawCounts = report?.metadata?.vulnerabilities
   if (
@@ -368,6 +431,151 @@ function validatePnpmAuditReport(report, options = {}) {
   }
 }
 
+function validateNpmAuditReport(report, options = {}) {
+  const workspaceName = options.workspaceName ?? 'vendor'
+  const exceptions = options.exceptions ?? temporaryVendorAdvisoryExceptions
+  const now = options.now ?? new Date()
+  validateVendorExceptions(exceptions, workspaceName)
+
+  if (!report || typeof report !== 'object' || Array.isArray(report)) {
+    throw new Error(`${workspaceName} 的 npm audit 返回了不受支持的 JSON 结构`)
+  }
+  if (report.error !== undefined && report.error !== null) {
+    const detail = typeof report.error === 'object'
+      ? (report.error.summary || report.error.detail || report.error.code || JSON.stringify(report.error))
+      : String(report.error)
+    throw new Error(`${workspaceName} 的 npm audit 查询失败${detail ? `：${detail}` : ''}`)
+  }
+
+  const rawCounts = report.metadata?.vulnerabilities
+  if (
+    report.auditReportVersion !== 2
+    || !rawCounts
+    || typeof rawCounts !== 'object'
+    || Array.isArray(rawCounts)
+    || !report.vulnerabilities
+    || typeof report.vulnerabilities !== 'object'
+    || Array.isArray(report.vulnerabilities)
+  ) {
+    throw new Error(`${workspaceName} 的 npm audit 返回了不受支持的 JSON 结构`)
+  }
+
+  const counts = {}
+  const actualBySeverity = { info: 0, low: 0, moderate: 0, high: 0, critical: 0 }
+  let sumSeverityCounts = 0
+  for (const severity of auditSeverityNames) {
+    const val = rawCounts[severity]
+    if (!Number.isInteger(val) || val < 0) {
+      throw new Error(`${workspaceName} 的 npm audit 严重级别计数非法：${severity}=${String(val)}`)
+    }
+    counts[severity] = val
+    sumSeverityCounts += val
+  }
+  if (!Number.isInteger(rawCounts.total) || rawCounts.total < 0) {
+    throw new Error(`${workspaceName} 的 npm audit 严重级别计数非法：total=${String(rawCounts.total)}`)
+  }
+  counts.total = rawCounts.total
+
+  const vulnerabilityEntries = Object.entries(report.vulnerabilities)
+  const affectedPackages = new Set()
+  const directAdvisories = []
+  for (const [pkgName, node] of vulnerabilityEntries) {
+    if (
+      !node
+      || typeof node !== 'object'
+      || Array.isArray(node)
+      || !Array.isArray(node.via)
+      || !Object.prototype.hasOwnProperty.call(severityRank, node.severity)
+    ) {
+      throw new Error(`${workspaceName} 的 npm audit 包含格式异常的漏洞条目：${pkgName}`)
+    }
+    actualBySeverity[node.severity] += 1
+    affectedPackages.add(pkgName)
+    for (const source of node.via) {
+      if (typeof source === 'string') continue
+      if (
+        !source
+        || typeof source !== 'object'
+        || Array.isArray(source)
+        || typeof source.url !== 'string'
+        || source.url.length === 0
+        || typeof source.name !== 'string'
+        || source.name.length === 0
+        || !Object.hasOwn(severityRank, source.severity)
+      ) {
+        throw new Error(`${workspaceName} 的 npm audit 包含格式异常的漏洞来源条目：${pkgName}`)
+      }
+      directAdvisories.push({
+        url: source.url,
+        name: source.name,
+        severity: source.severity,
+      })
+    }
+  }
+
+  const sortedAffected = sorted(affectedPackages)
+  for (const severity of auditSeverityNames) {
+    if (counts[severity] !== actualBySeverity[severity]) {
+      throw vendorVulnerabilityError(
+        workspaceName,
+        sortedAffected,
+        counts,
+        `严重级别 ${severity} 计数 (${counts[severity]}) 与明细条目数 (${actualBySeverity[severity]}) 不一致`,
+      )
+    }
+  }
+  if (counts.total !== sumSeverityCounts || counts.total !== vulnerabilityEntries.length) {
+    throw vendorVulnerabilityError(
+      workspaceName,
+      sortedAffected,
+      counts,
+      `漏洞总数 (${counts.total}) 与明细条目数 (${vulnerabilityEntries.length}) 不一致`,
+    )
+  }
+
+  const workspaceExceptions = exceptions.filter((ex) => ex.workspace === workspaceName)
+
+  let validated
+  try {
+    validated = validateDevelopmentAuditReport(report, {
+      exceptions: workspaceExceptions,
+      now,
+    })
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    throw new Error(message.replace(/^构建依赖存在漏洞/, `${workspaceName} 依赖存在安全告警`))
+  }
+
+  const usedExceptions = new Set()
+  if (validated.exceptedAdvisories.length > 0) {
+    for (const source of directAdvisories) {
+      const matched = workspaceExceptions.find((ex) => (
+        ex.url === source.url
+        && ex.packageName === source.name
+        && severityRank[source.severity] <= severityRank[ex.maxSeverity]
+      ))
+      if (matched) {
+        usedExceptions.add(matched)
+      }
+    }
+  }
+  const exceptedPackages = sorted([...new Set([...usedExceptions].map((ex) => ex.packageName))])
+  const unusedExceptions = sorted(
+    workspaceExceptions
+      .filter((ex) => !usedExceptions.has(ex))
+      .map((ex) => `${ex.packageName}@${ex.maxSeverity}`),
+  )
+
+  return {
+    workspace: workspaceName,
+    advisories: validated.advisories,
+    affectedPackages: validated.affectedPackages,
+    counts,
+    exceptedPackages,
+    unusedExceptions,
+  }
+}
+
 function resolveNpmCliPath(options = {}) {
   const execPath = options.execPath ?? process.execPath
   const env = options.env ?? process.env
@@ -385,10 +593,11 @@ function resolveNpmCliPath(options = {}) {
   throw new Error(`找不到 npm-cli.js，无法无 shell 调度 pnpm@${PINNED_VENDOR_PNPM}`)
 }
 
-function runPnpmAuditForTarget(rootDir, target) {
+function runPnpmAuditForTarget(rootDir, target, options = {}) {
   const workspaceDir = path.join(rootDir, target.relDir)
   const verifiedLockPackages = readAndValidateVendorPnpmLock(workspaceDir, target.name)
-  const npmCli = resolveNpmCliPath()
+  const npmCli = (options.resolveNpmCliPath ?? resolveNpmCliPath)()
+  const spawn = options.spawnSync ?? spawnSync
   const argv = [
     npmCli,
     'exec',
@@ -401,7 +610,7 @@ function runPnpmAuditForTarget(rootDir, target) {
     '--ignore-pnpmfile',
     '--registry=https://registry.npmjs.org/',
   ]
-  const result = spawnSync(process.execPath, argv, {
+  const result = spawn(process.execPath, argv, {
     cwd: workspaceDir,
     encoding: 'utf8',
     windowsHide: true,
@@ -424,15 +633,80 @@ function runPnpmAuditForTarget(rootDir, target) {
     const detail = (result.stderr || result.stdout || '').trim().slice(0, 500)
     throw new Error(`${target.name} pnpm audit JSON 读取失败${detail ? `：${detail}` : ''}`)
   }
-  return { ...validatePnpmAuditReport(report, { workspaceName: target.name }), verifiedLockPackages }
+  return {
+    ...validatePnpmAuditReport(report, {
+      workspaceName: target.name,
+      exceptions: options.exceptions,
+      now: options.now,
+    }),
+    verifiedLockPackages,
+    manager: 'pnpm',
+  }
 }
 
-function runVendorAudit(rootDir = process.cwd(), targets = VENDOR_TARGETS) {
+function runNpmAuditForTarget(rootDir, target, options = {}) {
+  const workspaceDir = path.join(rootDir, target.relDir)
+  const verifiedLockPackages = readAndValidateVendorNpmLock(workspaceDir, target.name)
+  const npmCli = (options.resolveNpmCliPath ?? resolveNpmCliPath)()
+  const spawn = options.spawnSync ?? spawnSync
+  const argv = [
+    npmCli,
+    'audit',
+    '--json',
+    '--registry=https://registry.npmjs.org/',
+  ]
+  const result = spawn(process.execPath, argv, {
+    cwd: workspaceDir,
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: 240_000,
+    maxBuffer: 32 * 1024 * 1024,
+  })
+  if (result.error) {
+    if (result.error.code === 'ETIMEDOUT') {
+      throw new Error(`${target.name} npm audit 执行超时：${result.error.message}`)
+    }
+    throw new Error(`${target.name} npm audit 执行失败：${result.error.message}`)
+  }
+  if (result.signal) {
+    throw new Error(`${target.name} npm audit 被信号中断：${result.signal}`)
+  }
+  if (result.status !== 0 && result.status !== 1) {
+    const detail = (result.stderr || result.stdout || '').trim().slice(0, 500)
+    throw new Error(`${target.name} npm audit 异常退出 (${String(result.status)})${detail ? `：${detail}` : ''}`)
+  }
+
+  let report
+  try {
+    report = JSON.parse(result.stdout)
+  } catch {
+    const detail = (result.stderr || result.stdout || '').trim().slice(0, 500)
+    throw new Error(`${target.name} npm audit JSON 读取失败${detail ? `：${detail}` : ''}`)
+  }
+  return {
+    ...validateNpmAuditReport(report, {
+      workspaceName: target.name,
+      exceptions: options.exceptions,
+      now: options.now,
+    }),
+    verifiedLockPackages,
+    manager: 'npm',
+  }
+}
+
+function runVendorAudit(rootDir = process.cwd(), targets = VENDOR_TARGETS, options = {}) {
   const results = []
   const errors = []
   for (const target of targets) {
     try {
-      results.push(runPnpmAuditForTarget(rootDir, target))
+      const manager = target.manager ?? 'pnpm'
+      if (manager === 'npm') {
+        results.push(runNpmAuditForTarget(rootDir, target, options))
+      } else if (manager === 'pnpm') {
+        results.push(runPnpmAuditForTarget(rootDir, target, options))
+      } else {
+        throw new Error(`${target.name} 使用了不受支持的包管理器类型：${String(manager)}`)
+      }
     } catch (error) {
       errors.push(error instanceof Error ? error.message : String(error))
     }
@@ -447,9 +721,10 @@ if (require.main === module) {
   try {
     const results = runVendorAudit(process.cwd())
     for (const item of results) {
+      const auditTool = item.manager === 'npm' ? 'npm' : 'pnpm'
       const auditSummary = item.exceptedPackages.length
-        ? `pnpm audit 仅命中临时放行包：${item.exceptedPackages.join(', ')}`
-        : 'pnpm audit 未发现漏洞'
+        ? `${auditTool} audit 仅命中临时放行包：${item.exceptedPackages.join(', ')}`
+        : `${auditTool} audit 未发现漏洞`
       console.log(
         `${item.workspace} 依赖审计通过：${item.verifiedLockPackages} 个锁定包均来自 npm 官方源并带 SHA-512；${auditSummary}`,
       )
@@ -464,11 +739,16 @@ if (require.main === module) {
 }
 
 module.exports = {
+  MAX_LOCKFILE_BYTES,
   PINNED_VENDOR_PNPM,
   VENDOR_TARGETS,
   temporaryVendorAdvisoryExceptions,
   validatePnpmLockSources,
+  validateNpmLockSources,
+  readAndValidateVendorNpmLock,
   validatePnpmAuditReport,
+  validateNpmAuditReport,
   resolveNpmCliPath,
+  runNpmAuditForTarget,
   runVendorAudit,
 }

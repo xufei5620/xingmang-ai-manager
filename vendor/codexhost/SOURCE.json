@@ -47,7 +47,7 @@
       "origin": "upstream-modified"
     },
     "package-lock.json": {
-      "sha256": "174321f75e6b82926d25e4d80f0014f15500a0df2150e61e9b798ae31cff4242",
+      "sha256": "a38f366e58c3d2ba1a1f3a807d3d71036e9563be9dc7663c27eae036ecff3dd0",
       "origin": "upstream-modified"
     },
     "package.json": {
@@ -195,7 +195,7 @@
       "origin": "upstream-modified"
     },
     "packages/adapters/deepseek-harness/package.json": {
-      "sha256": "f859689d3776b6e3da18506cc3748ea2bb4edcb540377a4085844b67099c4b57",
+      "sha256": "2b1fb656ff2b214609754d2c94235468b93194d819ba374d54c077f5c4d09291",
       "origin": "upstream-modified"
     },
     "packages/adapters/deepseek-harness/src/deepseek-harness-adapter.ts": {
