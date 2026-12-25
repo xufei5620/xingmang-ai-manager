@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import fc from 'fast-check'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { configureRelocatedFolderAccess, setRelocatedFolderPolicy } from './relocated-folders'
 import { canCreateSymbolicLink } from './symlink-capability.test-support'
 import { pinVaultReadPath } from './vault-relocated-roots'
@@ -21,6 +21,7 @@ function profile() {
 }
 
 afterEach(() => {
+  vi.restoreAllMocks()
   setRelocatedFolderPolicy(null)
   for (const directory of temporaryDirectories.splice(0)) fs.rmSync(directory, { recursive: true, force: true })
 })
@@ -155,6 +156,172 @@ describe.runIf(process.platform === 'win32')('Windows relocated vault roots', ()
     fs.mkdirSync(path.dirname(scoped), { recursive: true })
     fs.symlinkSync(target, scoped, 'junction')
     expect(() => pinVaultReadPath(scoped, 'output', 'same-user')).toThrow()
+  })
+
+  it('2635-8: follows relocated Xingmang userData folder junctions only in same-user mode', () => {
+    const { home, moved } = profile()
+    const cases = [
+      ['AppData', 'Roaming', '星芒AI管理工具'],
+      ['AppData', 'Roaming', 'xingmang-ai-manager'],
+      ['AppData', 'Local', '星芒AI管理工具'],
+      ['AppData', 'Local', 'xingmang-ai-manager'],
+      ['AppData', '星芒AI管理工具'],
+      ['AppData', 'xingmang-ai-manager'],
+      ['星芒AI管理工具'],
+      ['xingmang-ai-manager'],
+    ] as const
+    for (const [index, segments] of cases.entries()) {
+      const logical = path.join(home, ...segments)
+      const target = path.join(moved, `target-${index}`)
+      fs.mkdirSync(path.dirname(logical), { recursive: true })
+      fs.mkdirSync(target, { recursive: true })
+      fs.symlinkSync(target, logical, 'junction')
+      const pin = pinVaultReadPath(logical, 'userData', 'same-user')
+      expect(pin.path).toBe(target)
+      expect(pin.assertCurrent).not.toThrow()
+      expect(() => pinVaultReadPath(logical, 'userData', 'trusted-only')).toThrow()
+    }
+    const primary = path.join(home, 'AppData', 'Roaming', '星芒AI管理工具')
+    setRelocatedFolderPolicy({ homeDirectories: [home], acceptsTarget: () => false })
+    expect(() => pinVaultReadPath(primary, 'userData', 'same-user')).toThrow()
+    setRelocatedFolderPolicy(null)
+    expect(() => pinVaultReadPath(primary, 'userData', 'same-user')).toThrow()
+  })
+
+  it('2635-8: rejects junctions or symlinks inside children of a relocated userData directory', () => {
+    const { base, home, moved } = profile()
+    const movedUserData = path.join(moved, 'xingmang-data')
+    const decoy = path.join(base, 'decoy')
+    fs.mkdirSync(movedUserData, { recursive: true })
+    fs.mkdirSync(decoy, { recursive: true })
+    const roamingUserData = path.join(home, 'AppData', 'Roaming', '星芒AI管理工具')
+    fs.mkdirSync(path.dirname(roamingUserData), { recursive: true })
+    fs.symlinkSync(movedUserData, roamingUserData, 'junction')
+
+    for (const child of ['realms', 'ai-chat', 'canvas', 'recovery-inbox', 'chat-history', 'canvas-projects']) {
+      const childPath = path.join(movedUserData, child)
+      fs.symlinkSync(decoy, childPath, 'junction')
+      try {
+        expect(() => pinVaultReadPath(path.join(roamingUserData, child), 'userData', 'same-user')).toThrow()
+        expect(() => pinVaultReadPath(path.join(roamingUserData, child, 'nested'), 'userData', 'same-user')).toThrow()
+      } finally {
+        fs.unlinkSync(childPath)
+      }
+    }
+
+    const nestedRealm = path.join(movedUserData, 'realms', 'api-account')
+    fs.mkdirSync(path.dirname(nestedRealm), { recursive: true })
+    fs.symlinkSync(decoy, nestedRealm, 'junction')
+    expect(() => pinVaultReadPath(path.join(roamingUserData, 'realms', 'api-account'), 'userData', 'same-user')).toThrow()
+
+    const devRoamingUserData = path.join(home, 'AppData', 'Roaming', 'xingmang-ai-manager')
+    fs.symlinkSync(movedUserData, devRoamingUserData, 'junction')
+    expect(() => pinVaultReadPath(path.join(devRoamingUserData, 'realms', 'api-account'), 'userData', 'same-user')).toThrow()
+
+    const homeDirectUserData = path.join(home, '星芒AI管理工具')
+    fs.symlinkSync(movedUserData, homeDirectUserData, 'junction')
+    expect(() => pinVaultReadPath(path.join(homeDirectUserData, 'realms', 'api-account'), 'userData', 'same-user')).toThrow()
+
+    if (canCreateSymbolicLink) {
+      const symChild = path.join(movedUserData, 'sym-child')
+      fs.symlinkSync(decoy, symChild, 'dir')
+      expect(() => pinVaultReadPath(path.join(roamingUserData, 'sym-child'), 'userData', 'same-user')).toThrow()
+    }
+  })
+
+  it('2635-8: rejects relocated unrelated paths, second-hop links, missing or non-local or relative targets, and runtime TOCTOU swaps', () => {
+    const { base, home, moved } = profile()
+
+    // 1. Outside home directory (ProgramData)
+    const outsideParent = path.join(base, 'ProgramData')
+    const outsideLink = path.join(outsideParent, '星芒AI管理工具')
+    fs.mkdirSync(outsideParent, { recursive: true })
+    fs.symlinkSync(moved, outsideLink, 'junction')
+    expect(() => pinVaultReadPath(outsideLink, 'userData', 'same-user')).toThrow()
+
+    // 2. Unrelated paths directly under home / AppData, nested paths, and AppData\LocalLow
+    for (const unrelatedSegments of [
+      ['unrelated'],
+      ['DirectUserDataLink'],
+      ['AppData', 'Roaming', 'unrelated'],
+      ['AppData', 'Local', 'unrelated'],
+      ['AppData', 'unrelated'],
+      ['AppData', 'LocalLow', '星芒AI管理工具'],
+    ] as const) {
+      const unrelatedPath = path.join(home, ...unrelatedSegments)
+      fs.mkdirSync(path.dirname(unrelatedPath), { recursive: true })
+      fs.symlinkSync(moved, unrelatedPath, 'junction')
+      expect(() => pinVaultReadPath(unrelatedPath, 'userData', 'same-user')).toThrow()
+      expect(() => pinVaultReadPath(path.join(unrelatedPath, 'nested'), 'userData', 'same-user')).toThrow()
+    }
+
+    // 3. Second-hop link inside relocation target
+    const roaming = path.join(home, 'AppData', 'Roaming')
+    fs.mkdirSync(roaming, { recursive: true })
+    const intermediate = path.join(base, 'intermediate-userdata')
+    fs.symlinkSync(moved, intermediate, 'junction')
+    const devUserDataLink = path.join(roaming, 'xingmang-ai-manager')
+    fs.symlinkSync(intermediate, devUserDataLink, 'junction')
+    expect(() => pinVaultReadPath(devUserDataLink, 'userData', 'same-user')).toThrow()
+
+    // 4. Missing target for a valid Xingmang userData junction must hit missing-target check
+    fs.unlinkSync(devUserDataLink)
+    fs.symlinkSync(path.join(base, 'does-not-exist'), devUserDataLink, 'junction')
+    expect(() => pinVaultReadPath(devUserDataLink, 'userData', 'same-user')).toThrow('历史记录位置不存在')
+    fs.unlinkSync(devUserDataLink)
+
+    // 5. Non-local UNC target and relative link target rejected
+    const target = path.join(moved, 'real-userdata')
+    fs.mkdirSync(target, { recursive: true })
+    const userDataLink = path.join(roaming, '星芒AI管理工具')
+    fs.symlinkSync(target, userDataLink, 'junction')
+    const readlinkOriginal = fs.readlinkSync.bind(fs)
+    const uncSpy = vi.spyOn(fs, 'readlinkSync').mockImplementation((file, ...rest) => {
+      if (path.resolve(String(file)) === path.resolve(userDataLink)) return '\\\\server\\share\\xingmang'
+      return readlinkOriginal(file, ...(rest as []))
+    })
+    expect(() => pinVaultReadPath(userDataLink, 'userData', 'same-user')).toThrow('历史记录路径无效')
+    uncSpy.mockRestore()
+
+    const relativeSpy = vi.spyOn(fs, 'readlinkSync').mockImplementation((file, ...rest) => {
+      if (path.resolve(String(file)) === path.resolve(userDataLink)) return '..\\real-userdata'
+      return readlinkOriginal(file, ...(rest as []))
+    })
+    expect(() => pinVaultReadPath(userDataLink, 'userData', 'same-user')).toThrow('历史记录路径无效')
+    relativeSpy.mockRestore()
+
+    if (canCreateSymbolicLink) {
+      const relativeTarget = path.relative(path.dirname(devUserDataLink), target)
+      fs.symlinkSync(relativeTarget, devUserDataLink, 'dir')
+      expect(() => pinVaultReadPath(devUserDataLink, 'userData', 'same-user')).toThrow('历史记录路径无效')
+      fs.unlinkSync(devUserDataLink)
+    }
+
+    // 6. Runtime TOCTOU swaps invalidate pinned userData handle
+    const another = path.join(base, 'another-userdata')
+    fs.mkdirSync(another, { recursive: true })
+    const pinSwapTarget = pinVaultReadPath(userDataLink, 'userData', 'same-user')
+    expect(pinSwapTarget.path).toBe(target)
+    expect(pinSwapTarget.assertCurrent).not.toThrow()
+    fs.unlinkSync(userDataLink)
+    fs.symlinkSync(another, userDataLink, 'junction')
+    expect(() => pinSwapTarget.assertCurrent()).toThrow()
+
+    const pinReplaceDir = pinVaultReadPath(userDataLink, 'userData', 'same-user')
+    fs.unlinkSync(userDataLink)
+    fs.mkdirSync(userDataLink)
+    expect(() => pinReplaceDir.assertCurrent()).toThrow()
+
+    fs.rmdirSync(userDataLink)
+    fs.symlinkSync(target, userDataLink, 'junction')
+    const pinRenameDest = pinVaultReadPath(userDataLink, 'userData', 'same-user')
+    fs.renameSync(target, target + '-moved')
+    fs.mkdirSync(target)
+    expect(() => pinRenameDest.assertCurrent()).toThrow()
+
+    const pinPolicyChange = pinVaultReadPath(userDataLink, 'userData', 'same-user')
+    setRelocatedFolderPolicy(null)
+    expect(() => pinPolicyChange.assertCurrent()).toThrow()
   })
 
   it('pins a relocated Documents folder without creating output and rejects retargeting or policy changes', () => {
