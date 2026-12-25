@@ -414,6 +414,58 @@ test('a warning stays under a held pointer while the temporary toast above it ex
     await close.waitFor({ state: 'detached', timeout: 2000 });
   } finally { await page.close(); }
 });
+test('Toast restores pointer interaction after blur swallows a held release outside', async () => {
+  const page = await gallery();
+  const pageErrors = [];
+  page.on('pageerror', error => pageErrors.push(error));
+  try {
+    await page.getByRole('button', { name: '长提示' }).click();
+    const toasts = page.getByTestId('gallery-toasts');
+    const warning = toasts.getByRole('status').filter({ hasText: '模型没换成' });
+    const close = warning.getByRole('button', { name: '关闭' });
+    await warning.waitFor({ state: 'visible' });
+    await warning.evaluate(async (element) => {
+      await Promise.all(element.getAnimations().map((animation) => animation.finished));
+      let stableFrames = 0;
+      let previous = '';
+      while (stableFrames < 4) {
+        await new Promise((resolve) => requestAnimationFrame(resolve));
+        const rect = element.getBoundingClientRect();
+        const style = getComputedStyle(element);
+        const snapshot = `${rect.x},${rect.y},${rect.width},${rect.height}|${style.opacity}|${style.transform}`;
+        if (snapshot === previous && style.opacity === '1') stableFrames += 1;
+        else { previous = snapshot; stableFrames = 0; }
+      }
+    });
+    const textBox = await warning.locator('span').boundingBox();
+    const closeBox = await close.boundingBox();
+    assert.ok(textBox && closeBox);
+    const textPoint = { x: textBox.x + textBox.width / 2, y: textBox.y + textBox.height / 2 };
+    const closePoint = { x: closeBox.x + closeBox.width / 2, y: closeBox.y + closeBox.height / 2 };
+
+    await page.mouse.move(20, 20);
+    await page.mouse.down();
+    assert.equal(await toasts.getAttribute('data-pointer-passthrough'), 'true');
+    const hitDuringHold = await page.evaluate(({ textPos, closePos }) => ({
+      textInsideToast: Boolean(document.elementFromPoint(textPos.x, textPos.y)?.closest('.xm-toast')),
+      closeInsideToast: Boolean(document.elementFromPoint(closePos.x, closePos.y)?.closest('.xm-toast')),
+    }), { textPos: textPoint, closePos: closePoint });
+    assert.deepEqual(hitDuringHold, { textInsideToast: false, closeInsideToast: false });
+
+    await page.evaluate(() => window.dispatchEvent(new Event('blur')));
+    assert.equal(await toasts.getAttribute('data-pointer-passthrough'), null);
+    const hitAfterBlur = await page.evaluate(({ closePos }) => {
+      const hit = document.elementFromPoint(closePos.x, closePos.y);
+      return Boolean(hit?.closest('.xm-toast-close'));
+    }, { closePos: closePoint });
+    assert.equal(hitAfterBlur, true);
+
+    await page.mouse.up();
+    await close.click();
+    await warning.waitFor({ state: 'detached', timeout: 2000 });
+    assert.deepEqual(pageErrors, []);
+  } finally { await page.close(); }
+});
 test('ToolRow uses six fixed columns, real brands and exact theme tokens across Win/Mac light/dark', async () => {
   await fs.mkdir('artifacts/renderer-v2-components', { recursive: true });
   for (const os of ['win', 'mac']) for (const theme of ['light', 'dark']) {

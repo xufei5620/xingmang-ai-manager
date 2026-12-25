@@ -43,6 +43,121 @@ export function toastDurationMs(text: string, tone: Tone = 'neutral', withAction
   const characters = Array.from(text.replace(/\s+/g, '')).length;
   return Math.min(toastMaxMs, toastBaseMs + Math.max(0, characters - toastBaseCharacters) * toastPerCharacterMs);
 }
+/**
+ * 按住页面其他控件期间让提示条整体不接鼠标事件，防止按下与松开之间刚落位的新提示截走 mouseup/click；
+ * 只有按下起点就在提示条内部（本体、操作按钮或关闭按钮）时才保持交互。
+ */
+export function bindToastPointerPassthrough(host: HTMLElement, win: Window = window, doc: Document = document): () => void {
+  const outsidePointers = new Set<number>();
+  let mouseDownOutside = false;
+  let mouseReleaseTimer: number | null = null;
+
+  function isInsideHost(target: EventTarget | null): boolean {
+    if (!target || typeof (target as Node).nodeType !== 'number') return false;
+    return host.contains(target as Node);
+  }
+
+  function clearReleaseTimer() {
+    if (mouseReleaseTimer !== null) {
+      win.clearTimeout(mouseReleaseTimer);
+      mouseReleaseTimer = null;
+    }
+  }
+
+  function sync() {
+    if (mouseDownOutside || outsidePointers.size > 0) {
+      host.dataset.pointerPassthrough = 'true';
+    } else {
+      delete host.dataset.pointerPassthrough;
+    }
+  }
+
+  function reset() {
+    clearReleaseTimer();
+    outsidePointers.clear();
+    mouseDownOutside = false;
+    delete host.dataset.pointerPassthrough;
+  }
+
+  function onPointerDown(event: PointerEvent) {
+    if (isInsideHost(event.target)) return;
+    clearReleaseTimer();
+    outsidePointers.add(event.pointerId);
+    if (event.pointerType === 'mouse') mouseDownOutside = true;
+    sync();
+  }
+
+  function onMouseDown(event: MouseEvent) {
+    if (isInsideHost(event.target)) return;
+    clearReleaseTimer();
+    mouseDownOutside = true;
+    sync();
+  }
+
+  function onPointerUp(event: PointerEvent) {
+    outsidePointers.delete(event.pointerId);
+    if (event.pointerType === 'mouse') {
+      clearReleaseTimer();
+      // pointerup 先于 mouseup -> click 派发：保留穿透直到随后的 mouseup，仅在丢失 mouseup 时兜底恢复。
+      mouseReleaseTimer = win.setTimeout(() => {
+        mouseReleaseTimer = null;
+        mouseDownOutside = false;
+        sync();
+      }, 0);
+      sync();
+      return;
+    }
+    sync();
+  }
+
+  function onMouseUp(event: MouseEvent) {
+    clearReleaseTimer();
+    mouseDownOutside = false;
+    if (event.buttons === 0) outsidePointers.clear();
+    sync();
+  }
+
+  function onPointerCancel(event: PointerEvent) {
+    clearReleaseTimer();
+    outsidePointers.delete(event.pointerId);
+    mouseDownOutside = false;
+    sync();
+  }
+
+  function onPointerMove(event: PointerEvent) {
+    if (!mouseDownOutside && outsidePointers.size === 0) return;
+    if (event.pointerType === 'mouse' && event.buttons === 0) reset();
+  }
+
+  function onVisibilityChange() {
+    if (doc.hidden) reset();
+  }
+
+  win.addEventListener('pointerdown', onPointerDown, true);
+  win.addEventListener('mousedown', onMouseDown, true);
+  win.addEventListener('pointerup', onPointerUp, false);
+  win.addEventListener('mouseup', onMouseUp, false);
+  win.addEventListener('pointercancel', onPointerCancel, false);
+  win.addEventListener('pointermove', onPointerMove, true);
+  win.addEventListener('blur', reset, false);
+  win.addEventListener('contextmenu', reset, true);
+  win.addEventListener('dragend', reset, true);
+  doc.addEventListener('visibilitychange', onVisibilityChange, false);
+
+  return () => {
+    reset();
+    win.removeEventListener('pointerdown', onPointerDown, true);
+    win.removeEventListener('mousedown', onMouseDown, true);
+    win.removeEventListener('pointerup', onPointerUp, false);
+    win.removeEventListener('mouseup', onMouseUp, false);
+    win.removeEventListener('pointercancel', onPointerCancel, false);
+    win.removeEventListener('pointermove', onPointerMove, true);
+    win.removeEventListener('blur', reset, false);
+    win.removeEventListener('contextmenu', reset, true);
+    win.removeEventListener('dragend', reset, true);
+    doc.removeEventListener('visibilitychange', onVisibilityChange, false);
+  };
+}
 export function ToastProvider({ children, testId }: BaseProps & { children: ReactNode }) {
   const insideMotion = useInsideMotionRoot();
   const [items, setItems] = useState<ToastItem[]>([]);
@@ -85,6 +200,11 @@ export function ToastProvider({ children, testId }: BaseProps & { children: Reac
       element.hidePopover();
     }
   }, [items]);
+  useEffect(() => {
+    const element = hostRef.current;
+    if (!element) return;
+    return bindToastPointerPassthrough(element);
+  }, []);
   useEffect(() => () => {
     const element = hostRef.current;
     if (element && typeof element.hidePopover === 'function' && element.matches(':popover-open')) element.hidePopover();
