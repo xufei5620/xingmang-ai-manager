@@ -15,6 +15,7 @@ import {
   screen,
   session,
   shell,
+  utilityProcess,
   webContents,
   type BaseWindow,
   type WebContents,
@@ -175,6 +176,7 @@ import {
   createOrcaWorkbenchHost,
   resolveOrcaAccountLeaseFromSession,
 } from './orca-workbench-host'
+import { createCodexhostHost } from './codexhost-host'
 import { removeMacLoginItem, removeMacManagedTools, resolveMacAppBundlePath, runMacUninstall } from './macos-uninstall'
 import { clearLoginAndRemoteRecords, clearUpdaterCache, removeCliHooksRememberingRestore, resolveUpdaterCacheDirectory } from './uninstall-cleanup'
 import {
@@ -2100,6 +2102,31 @@ if (!hasSingleInstanceLock) {
       log: (level, event, message, detail) => runtimeLog.log(level, 'workbench', event, message, detail),
     })
     const unsubscribeWorkbenchState = orcaWorkbenchHost.subscribe((snapshot) => sendToMainWindow('onWorkbenchStateChanged', snapshot))
+    const codexhostHost = createCodexhostHost({
+      appRoot: app.getAppPath(),
+      stateDir: path.join(managerDataDirectory, 'codexhost'),
+      isPackaged: app.isPackaged,
+      windowsCliExecution,
+      forkWorker: (entry, args, opts) => utilityProcess.fork(entry, args, opts),
+      resolveHarnessLaunch: async () => {
+        const controller = new AbortController()
+        return await systemService.harnessRuntime.launch(
+          {
+            signal: controller.signal,
+            run: (operation) => operation(),
+            isCurrent: () => {
+              const hostStatus = codexhostHost.getState().status
+              return hostStatus !== 'disposed' && hostStatus !== 'suspended' && hostStatus !== 'stopping'
+            },
+          },
+          async (runtime) => ({
+            nodeExecutable: runtime.nodeExecutable,
+            entrypoint: runtime.entrypoint,
+          }),
+        )
+      },
+      log: (level, event, message, detail) => runtimeLog.log(level, 'codexhost', event, message, detail),
+    })
     const accounts = createRealmAccountService({
       vault,
       createClient: createAccountClient,
@@ -2120,6 +2147,7 @@ if (!hasSingleInstanceLock) {
         // 不当场取消，下面等账号工作做完就要陪它等到关闭确认超时（60 秒），换账号、退出登录一直转圈。
         cancelPendingCanvasClose?.()
         await orcaWorkbenchHost.quiesce()
+        await codexhostHost.quiesce()
         await acceleration?.stopAll()
         const previous = businesses.get(accounts.getSiteId())
         previous?.chatService.cancelAll()
@@ -3289,6 +3317,7 @@ if (!hasSingleInstanceLock) {
       accountRestoreRetry.dispose()
       unsubscribeWorkbenchState()
       void orcaWorkbenchHost.dispose().catch((error) => runtimeLog.exception('workbench', 'workbench.shutdown.failed', error))
+      void codexhostHost.dispose().catch((error) => runtimeLog.exception('codexhost', 'codexhost.shutdown.failed', error))
       for (const business of businesses.values()) {
         business.chatService.dispose()
         business.imageService.cancelAll()
@@ -3737,7 +3766,7 @@ if (!hasSingleInstanceLock) {
         // 开着手机遥控的跟手机说一句「星芒关了」，最多等 1.5 秒（打磨 B8，比 prepareToQuit 那 2 秒的清理预算短）；will-quit 里的 dispose 来不及等网络。
         // 刚复制的密钥还没到 60 秒也现在清掉：剪贴板要异步读回来比对，will-quit 里来不及。
         // 画布运行进度攒 2 秒才写一次（定时器不挡退出），最后那一段现在写下去，重开画布时进度不倒退。
-        await Promise.all([acceleration?.stopAll(), chatHistoryFlush.request().then(() => Promise.all([chatHistoryStore.idle(), videoStudioProjectStore.idle()])), codexRemote.farewell(), sensitiveClipboard.flush(), flushCanvasRuns(), orcaWorkbenchHost.suspendForQuit()])
+        await Promise.all([acceleration?.stopAll(), chatHistoryFlush.request().then(() => Promise.all([chatHistoryStore.idle(), videoStudioProjectStore.idle()])), codexRemote.farewell(), sensitiveClipboard.flush(), flushCanvasRuns(), orcaWorkbenchHost.suspendForQuit(), codexhostHost.suspendForQuit()])
       },
       flushWindowState: () => windowPreferenceFlushers.get(mainWindow.webContents)?.() ?? Promise.resolve(),
       show: showMainWindow,
@@ -3748,6 +3777,7 @@ if (!hasSingleInstanceLock) {
         const forceExitTimer = setTimeout(() => app.exit(0), 2_000)
         forceExitTimer.unref()
         try { void orcaWorkbenchHost.dispose().catch((cause) => runtimeLog.exception('workbench', 'workbench.shutdown.failed', cause)) } catch (cause) { runtimeLog.exception('workbench', 'workbench.shutdown.failed', cause) }
+        try { void codexhostHost.dispose().catch((cause) => runtimeLog.exception('codexhost', 'codexhost.shutdown.failed', cause)) } catch (cause) { runtimeLog.exception('codexhost', 'codexhost.shutdown.failed', cause) }
         try { canvasController.dispose() } catch (cause) { runtimeLog.exception('canvas', 'shutdown.failed', cause) }
         try { paymentWindow.destroy() } catch (cause) { runtimeLog.exception('payment', 'shutdown.failed', cause) }
         try { invoicePortalWindow.destroy() } catch (cause) { runtimeLog.exception('invoice', 'shutdown.failed', cause) }
@@ -3921,6 +3951,7 @@ if (!hasSingleInstanceLock) {
             accounts.client.getSessionRevision!(),
           )
           void orcaWorkbenchHost.resumeAfterAbortedQuit(currentLease).catch((error) => runtimeLog.exception('workbench', 'workbench.resume-after-abort.failed', error))
+          codexhostHost.resumeAfterAbortedQuit()
           // 退出前已经跟手机说过「星芒关了」，没退成要补一句（打磨 B8）。
           void codexRemote.quitAborted().catch(() => undefined)
         },
@@ -3935,6 +3966,7 @@ if (!hasSingleInstanceLock) {
           const forceExitTimer = setTimeout(() => app.exit(0), 2_000)
           forceExitTimer.unref()
           try { void orcaWorkbenchHost.dispose().catch((cause) => runtimeLog.exception('workbench', 'workbench.shutdown.failed', cause)) } catch (cause) { runtimeLog.exception('workbench', 'workbench.shutdown.failed', cause) }
+          try { void codexhostHost.dispose().catch((cause) => runtimeLog.exception('codexhost', 'codexhost.shutdown.failed', cause)) } catch (cause) { runtimeLog.exception('codexhost', 'codexhost.shutdown.failed', cause) }
           try { canvasController.dispose() } catch (cause) { runtimeLog.exception('canvas', 'shutdown.failed', cause) }
           try { paymentWindow.destroy() } catch (cause) { runtimeLog.exception('payment', 'shutdown.failed', cause) }
           try { invoicePortalWindow.destroy() } catch (cause) { runtimeLog.exception('invoice', 'shutdown.failed', cause) }
@@ -3978,6 +4010,7 @@ if (!hasSingleInstanceLock) {
           accounts.client.getSessionRevision!(),
         )
         void orcaWorkbenchHost.resumeAfterAbortedQuit(currentLease).catch((error) => runtimeLog.exception('workbench', 'workbench.resume-after-abort.failed', error))
+        codexhostHost.resumeAfterAbortedQuit()
         // 安装器没启动起来（Windows 提权框点了「否」、包不在了）：星芒还开着，退出前跟手机说的「星芒关了」要补一句（打磨 B8）。
         void codexRemote.quitAborted().catch(() => undefined)
       },

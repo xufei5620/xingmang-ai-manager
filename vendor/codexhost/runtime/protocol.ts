@@ -10,6 +10,9 @@ export type WorkerEngine = z.infer<typeof engineSchema>;
 export const profileSchema = z.enum(["default", "read-only"]);
 export type WorkerProfile = z.infer<typeof profileSchema>;
 
+export const sessionScopeSchema = z.enum(["home", "subagent"]);
+export type WorkerSessionScope = z.infer<typeof sessionScopeSchema>;
+
 export const sessionIdSchema = z
   .string()
   .regex(SAFE_SESSION_ID_REGEX, "Invalid sessionId format");
@@ -44,12 +47,21 @@ export const mcpServersMapSchema = z.record(
 
 const environmentMapSchema = z.record(z.string(), z.string());
 
+export const pingCommandSchema = z
+  .object({
+    id: nonEmptyIdSchema,
+    type: z.literal("ping"),
+  })
+  .strict();
+
 export const checkCommandSchema = z
   .object({
     id: nonEmptyIdSchema,
     type: z.literal("check"),
     engine: engineSchema,
     command: z.string().min(1).optional(),
+    commandArgs: z.array(z.string()).optional(),
+    nodeRuntimePath: z.string().min(1).optional(),
     endpoint: z.string().url().optional(),
     environment: environmentMapSchema.optional(),
     cwd: z.string().min(1).optional(),
@@ -64,6 +76,7 @@ export const openCommandSchema = z
     engine: engineSchema,
     cwd: z.string().min(1),
     profile: profileSchema.default("default"),
+    sessionScope: sessionScopeSchema.optional(),
     model: z.string().min(1).optional(),
     contextWindow: z.number().int().positive().max(10_000_000).optional(),
     maxTokens: z.number().int().positive().max(1_000_000).optional(),
@@ -75,6 +88,10 @@ export const openCommandSchema = z
     allowedTools: z.array(z.string().min(1)).optional(),
     systemPrompt: z.string().optional(),
     command: z.string().min(1).optional(),
+    commandArgs: z.array(z.string()).optional(),
+    nodeRuntimePath: z.string().min(1).optional(),
+    dshHomeDir: z.string().min(1).optional(),
+    sessionsDir: z.string().min(1).optional(),
     endpoint: z.string().url().optional(),
     environment: environmentMapSchema.optional(),
     timeoutMs: z.number().int().positive().max(600_000).optional(),
@@ -88,6 +105,7 @@ export const resumeCommandSchema = z
     sessionId: sessionIdSchema,
     cwd: z.string().min(1).optional(),
     profile: profileSchema.optional(),
+    sessionScope: sessionScopeSchema.optional(),
     model: z.string().min(1).optional(),
     contextWindow: z.number().int().positive().max(10_000_000).optional(),
     maxTokens: z.number().int().positive().max(1_000_000).optional(),
@@ -99,6 +117,10 @@ export const resumeCommandSchema = z
     allowedTools: z.array(z.string().min(1)).optional(),
     systemPrompt: z.string().optional(),
     command: z.string().min(1).optional(),
+    commandArgs: z.array(z.string()).optional(),
+    nodeRuntimePath: z.string().min(1).optional(),
+    dshHomeDir: z.string().min(1).optional(),
+    sessionsDir: z.string().min(1).optional(),
     endpoint: z.string().url().optional(),
     environment: environmentMapSchema.optional(),
     timeoutMs: z.number().int().positive().max(600_000).optional(),
@@ -149,6 +171,7 @@ export const deleteSessionCommandSchema = z
   .strict();
 
 export const workerCommandSchema = z.discriminatedUnion("type", [
+  pingCommandSchema,
   checkCommandSchema,
   openCommandSchema,
   resumeCommandSchema,
@@ -208,6 +231,25 @@ export interface WorkerDoneEvent {
   readonly result?: unknown;
 }
 
+export interface WorkerReadyEvent {
+  readonly type: "ready";
+  readonly pid: number;
+}
+
+export interface WorkerShutdownAckEvent {
+  readonly type: "shutdown-ack";
+  readonly id?: string;
+  readonly pid: number;
+}
+
+export interface WorkerPongEvent {
+  readonly type: "pong";
+  readonly id: string;
+  readonly pid: number;
+  readonly uptimeMs: number;
+  readonly activeSessions: number;
+}
+
 export interface WorkerErrorEvent {
   readonly type: "error";
   readonly requestId?: string;
@@ -217,9 +259,24 @@ export interface WorkerErrorEvent {
   readonly message: string;
 }
 
+export interface WorkerChildProcessEvent {
+  readonly type: "childProcess";
+  readonly phase: "spawned" | "exited";
+  readonly pid: number;
+  readonly engine: WorkerEngine;
+  readonly detached: boolean;
+  readonly command: string;
+  readonly startedAtMs: number;
+  readonly sessionId?: string;
+}
+
 export type WorkerEvent =
+  | WorkerReadyEvent
+  | WorkerShutdownAckEvent
+  | WorkerPongEvent
   | WorkerTextDeltaEvent
   | WorkerActionEvent
   | WorkerApprovalRequestEvent
+  | WorkerChildProcessEvent
   | WorkerDoneEvent
   | WorkerErrorEvent;

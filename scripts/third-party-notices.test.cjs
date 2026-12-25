@@ -3,6 +3,7 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 const test = require('node:test')
+const { createHash } = require('node:crypto')
 const asar = require('@electron/asar')
 const { createSettledPackage } = require('./asar-fixture.test-support.cjs')
 const {
@@ -11,6 +12,7 @@ const {
   NOTICES_FILE_NAME,
   NOTICES_HEADING,
   OUTPUT_DIRECTORY_NAME,
+  assertCodexhostNoticesPresent,
   assertPackagedThirdPartyNotices,
   buildBundleManifest,
   buildBundledExtras,
@@ -24,6 +26,7 @@ const {
   listAsarPackages,
   normalizeLicenseField,
   normalizeRepositoryUrl,
+  resolveCodexhostXingmangSource,
   resolvePackageDirectoryFromModuleId,
   resolveToolchainPackageFromModuleId,
   writeBundleManifest,
@@ -83,6 +86,21 @@ function createFixtureProject(t, { rendererPackages = ['react', 'mediabunny'], c
     packageDirectories: canvasPackages.map((name) => path.join(root, 'node_modules', name)),
     toolchainPackages: [],
   }))
+  const workerFile = path.join(root, 'dist-codexhost', 'worker.cjs')
+  writeFile(workerFile, 'console.log("worker")\n')
+  installPackage(root, 'vendor/codexhost/node_modules/zod', { name: 'zod', version: '4.6.7', license: 'MIT' })
+  writeFile(
+    path.join(root, 'dist-codexhost', 'codexhost-manifest.json'),
+    JSON.stringify({
+      schemaVersion: 1,
+      workerFile: 'worker.cjs',
+      workerBytes: fs.statSync(workerFile).size,
+      workerSha256: createHash('sha256').update(fs.readFileSync(workerFile)).digest('hex'),
+      bundledPackages: [
+        { name: 'zod', version: '4.6.7', license: 'MIT', directory: 'vendor/codexhost/node_modules/zod' },
+      ],
+    }),
+  )
   return root
 }
 
@@ -146,11 +164,12 @@ test('merges the interface, canvas and main process packages into one sorted lis
   const root = createFixtureProject(t, { canvasPackages: ['@xyflow/react', 'react'] })
   const entries = collectThirdPartyEntries(root)
   assert.deepEqual(entries.map((entry) => `${entry.name}@${entry.version}`), [
-    '@xyflow/react@12.11.3', 'main-dep@1.0.0', 'mediabunny@1.61.4', 'nested-dep@2.0.0', 'react@19.2.8',
+    '@xyflow/react@12.11.3', 'main-dep@1.0.0', 'mediabunny@1.61.4', 'nested-dep@2.0.0', 'react@19.2.8', 'zod@4.6.7',
   ])
   const byName = Object.fromEntries(entries.map((entry) => [entry.name, entry]))
   assert.deepEqual([...byName.react.usedIn].sort(), ['canvas', 'interface'])
   assert.deepEqual([...byName['nested-dep'].usedIn], ['main process'])
+  assert.deepEqual([...byName.zod.usedIn], ['codexhost worker'])
   assert.equal(byName.react.source, 'https://github.com/facebook/react/tree/HEAD/packages/react')
   assert.match(byName.react.texts[0].text, /react authors/)
 })
@@ -218,7 +237,7 @@ test('writes every entry with its version, license, source and full license text
     extras: [{ name: 'Electron', version: '45.1.0', license: 'MIT', source: 'https://github.com/electron/electron', usedIn: ['application runtime'], texts: [{ name: 'LICENSE', text: 'Copyright (c) Electron contributors\r\n' }], notes: [] }],
   })
   assert.ok(text.startsWith(`${NOTICES_HEADING}\n`))
-  assert.match(text, /Components: 6\n/)
+  assert.match(text, /Components: 7\n/)
   assert.match(text, /\n={80}\nElectron 45\.1\.0\nLicense: MIT\nSource: https:\/\/github\.com\/electron\/electron\nUsed in: application runtime\n-{80}\nLICENSE:\n\nCopyright \(c\) Electron contributors\n/)
   assert.match(text, /\nmediabunny 1\.61\.4\nLicense: MPL-2\.0\nSource: https:\/\/github\.com\/Vanilagy\/mediabunny\nUsed in: interface\nDistributed unmodified\. Source of this exact version: https:\/\/www\.npmjs\.com\/package\/mediabunny\/v\/1\.61\.4\n/)
   assert.doesNotMatch(text, /\r/)
@@ -228,7 +247,7 @@ test('writes every entry with its version, license, source and full license text
 test('registers by hand what no build step can see, each with text read from the repository', () => {
   const extras = buildBundledExtras(projectRoot)
   const byName = Object.fromEntries(extras.map((extra) => [extra.name.split(' ')[0], extra]))
-  assert.deepEqual(Object.keys(byName).sort(), ['@lobehub/icons', 'Antigravity', 'Chromium', 'DeepSeek', 'Electron', 'Mihomo', 'Nsis7z', 'OpenAI', 'OpenCV', 'Real-ESRGAN', 'StablyAI', 'jpeg-js', 'onnxruntime-common', 'onnxruntime-web'])
+  assert.deepEqual(Object.keys(byName).sort(), ['@anthropic-ai/claude-agent-sdk', '@lobehub/icons', 'Antigravity', 'BytePioneer-AI/codex-host', 'Chromium', 'DeepSeek', 'Electron', 'Mihomo', 'Nsis7z', 'OpenAI', 'OpenCV', 'Real-ESRGAN', 'StablyAI', 'jpeg-js', 'onnxruntime-common', 'onnxruntime-web'])
   assert.equal(byName.Electron.version, require('../node_modules/electron/package.json').version)
   assert.match(byName.Electron.texts[0].text, /Electron contributors/)
   assert.match(byName['@lobehub/icons'].texts[0].text, /LobeHub/)
@@ -255,6 +274,18 @@ test('registers by hand what no build step can see, each with text read from the
   assert.equal(byName['jpeg-js'].version, '0.4.4')
   assert.equal(byName['jpeg-js'].license, 'BSD-3-Clause')
   assert.match(byName['jpeg-js'].texts[0].text, /Eugene Ware/)
+  assert.match(byName['BytePioneer-AI/codex-host'].license, /LGPL-3\.0/)
+  assert.deepEqual(
+    byName['BytePioneer-AI/codex-host'].texts.map((t) => t.name),
+    ['LICENSE (GNU Lesser General Public License v3.0)', 'COPYING.GPL-3.0 (GNU General Public License v3.0)'],
+  )
+  assert.match(byName['BytePioneer-AI/codex-host'].texts[0].text, /GNU LESSER GENERAL PUBLIC LICENSE\s+Version 3/)
+  assert.match(byName['BytePioneer-AI/codex-host'].texts[1].text, /GNU GENERAL PUBLIC LICENSE\s+Version 3/)
+  assert.match(byName['BytePioneer-AI/codex-host'].source, /github\.com\/BytePioneer-AI\/codex-host\/tree\/[0-9a-f]{7,40}/i)
+  assert.match(byName['BytePioneer-AI/codex-host'].source, /github\.com\/xufei5620\/xingmang-ai-manager\/tree\/(?:[0-9a-f]{40}|v\d+\.\d+\.\d+(?:[-+][0-9A-Za-z._-]+)?)\/vendor\/codexhost/i)
+  assert.doesNotMatch(byName['BytePioneer-AI/codex-host'].source, /\/tree\/HEAD\/vendor\/codexhost/)
+  assert.match(byName['@anthropic-ai/claude-agent-sdk'].license, /Proprietary/)
+  assert.match(byName['@anthropic-ai/claude-agent-sdk'].texts[0].text, /Anthropic PBC/)
   assert.equal(byName.StablyAI.version, require('../vendor/orca/package.json').version)
   assert.equal(byName.StablyAI.license, 'MIT')
   assert.match(byName.StablyAI.texts[0].text, /Lovecast Inc/)
@@ -271,6 +302,8 @@ test('refuses to register onnxruntime license files from another version than th
     'bundled-catalog/image-upscale/manifest.json', 'bundled-catalog/image-upscale/LICENSE',
     'bundled-catalog/image-upscale/LICENSE.onnxruntime', 'bundled-catalog/image-upscale/ThirdPartyNotices.onnxruntime.txt',
     'node_modules/onnxruntime-web/package.json', 'node_modules/onnxruntime-common/package.json',
+    'vendor/codexhost/SOURCE.json', 'vendor/codexhost/package-lock.json',
+    'vendor/codexhost/LICENSE', 'vendor/codexhost/COPYING.GPL-3.0',
     'vendor/orca/package.json', 'vendor/orca/LICENSE',
   ]
   for (const relative of read) {
@@ -362,6 +395,80 @@ for (const name of [NOTICES_FILE_NAME, 'LICENSE.electron.txt', 'LICENSES.chromiu
 test('rejects a Chromium license file that no longer carries the LGPL-2.1 text the Nsis7z entry points to', async (t) => {
   const fixture = await createPackagedFixture(t, { chromium: '<html>credits</html>\n' })
   assert.throws(() => checkPackaged(fixture), /不再附 LGPL-2\.1 全文/)
+})
+
+test('requires LGPL-3.0, GPL-3.0, source URLs, and Claude Agent SDK notices whenever app.asar ships dist-codexhost/worker.cjs', async (t) => {
+  const missingNotice = await createPackagedFixture(t, {
+    extraPackages: { 'dist-codexhost': null },
+  })
+  // Inject dist-codexhost/worker.cjs directly into a new asar
+  const root = temporaryDirectory(t, 'xingmang-codexhost-notices-')
+  const unpacked = path.join(root, 'unpacked')
+  const resources = path.join(unpacked, 'resources')
+  const source = path.join(root, 'app')
+  writeFile(path.join(source, 'package.json'), JSON.stringify({ name: 'app', version: '1.0.0' }))
+  writeFile(path.join(source, 'dist-codexhost', 'worker.cjs'), 'module.exports = {}\n')
+  const asarPath = path.join(resources, 'app.asar')
+  await createSettledPackage(source, asarPath)
+  writeFile(path.join(unpacked, 'LICENSE.electron.txt'), 'Electron')
+  writeFile(path.join(unpacked, 'LICENSES.chromium.html'), 'GNU LESSER GENERAL PUBLIC LICENSE\nVersion 2.1, February 1999\n')
+  writeFile(path.join(resources, NOTICES_FILE_NAME), `${NOTICES_HEADING}\n`)
+
+  assert.throws(
+    () =>
+      assertPackagedThirdPartyNotices({
+        resourcesDirectory: resources,
+        electronLicenseDirectory: unpacked,
+        asarPath,
+        asarModule: asar,
+      }),
+    /缺少 CodexHost 必需声明/,
+  )
+  assert.equal(Boolean(missingNotice), true)
+
+  writeFile(
+    path.join(resources, NOTICES_FILE_NAME),
+    [
+      NOTICES_HEADING,
+      'BytePioneer-AI/codex-host',
+      'GNU LESSER GENERAL PUBLIC LICENSE Version 3',
+      'GNU GENERAL PUBLIC LICENSE Version 3',
+      'https://github.com/BytePioneer-AI/codex-host/tree/3d04f87800000000000000000000000000000000',
+      'https://github.com/xufei5620/xingmang-ai-manager/tree/HEAD/vendor/codexhost',
+      '@anthropic-ai/claude-agent-sdk',
+    ].join('\n'),
+  )
+  assert.throws(
+    () =>
+      assertPackagedThirdPartyNotices({
+        resourcesDirectory: resources,
+        electronLicenseDirectory: unpacked,
+        asarPath,
+        asarModule: asar,
+      }),
+    /不得使用变动引用|tree\/HEAD/,
+  )
+
+  writeFile(
+    path.join(resources, NOTICES_FILE_NAME),
+    [
+      NOTICES_HEADING,
+      'BytePioneer-AI/codex-host',
+      'GNU LESSER GENERAL PUBLIC LICENSE Version 3',
+      'GNU GENERAL PUBLIC LICENSE Version 3',
+      'https://github.com/BytePioneer-AI/codex-host/tree/3d04f87800000000000000000000000000000000',
+      'https://github.com/xufei5620/xingmang-ai-manager/tree/v0.2.27/vendor/codexhost',
+      '@anthropic-ai/claude-agent-sdk',
+    ].join('\n'),
+  )
+  assert.doesNotThrow(() =>
+    assertPackagedThirdPartyNotices({
+      resourcesDirectory: resources,
+      electronLicenseDirectory: unpacked,
+      asarPath,
+      asarModule: asar,
+    }),
+  )
 })
 
 test('copies the Electron and Chromium licenses into the macOS bundle before electron-builder deletes them', (t) => {
@@ -474,4 +581,52 @@ test('installed motion and @number-flow/react runtime packages carry accepted MI
     assert.ok(info.texts.length > 0 && info.texts.every((entry) => entry.text.trim().length > 0), `${name} must ship a non-empty license file`)
     assert.deepEqual(walkWasm(directory), [], `${name} must not ship WASM binaries`)
   }
+})
+
+test('pins CodexHost XingMang source to GITHUB_SHA, git HEAD, or release tag and rejects floating tree/HEAD (2657-9)', (t) => {
+  const fixtureRoot = temporaryDirectory(t, 'xingmang-notices-pin-')
+  writeFile(path.join(fixtureRoot, 'package.json'), JSON.stringify({ name: 'fixture', version: '0.2.28-rc.1' }))
+
+  const shaFromEnv = '0123456789abcdef0123456789abcdef01234567'
+  assert.equal(
+    resolveCodexhostXingmangSource(fixtureRoot, { env: { GITHUB_SHA: shaFromEnv }, readGitHead: () => null }),
+    `https://github.com/xufei5620/xingmang-ai-manager/tree/${shaFromEnv}/vendor/codexhost`,
+  )
+
+  const shaFromGit = 'fedcba9876543210fedcba9876543210fedcba98'
+  assert.equal(
+    resolveCodexhostXingmangSource(fixtureRoot, { env: {}, readGitHead: () => shaFromGit }),
+    `https://github.com/xufei5620/xingmang-ai-manager/tree/${shaFromGit}/vendor/codexhost`,
+  )
+
+  assert.equal(
+    resolveCodexhostXingmangSource(fixtureRoot, { env: {}, readGitHead: () => null }),
+    'https://github.com/xufei5620/xingmang-ai-manager/tree/v0.2.28-rc.1/vendor/codexhost',
+  )
+
+  assert.throws(
+    () =>
+      assertCodexhostNoticesPresent([
+        'BytePioneer-AI/codex-host',
+        'GNU LESSER GENERAL PUBLIC LICENSE Version 3',
+        'GNU GENERAL PUBLIC LICENSE Version 3',
+        'https://github.com/BytePioneer-AI/codex-host/tree/3d04f87',
+        'https://github.com/xufei5620/xingmang-ai-manager/tree/HEAD/vendor/codexhost',
+        '@anthropic-ai/claude-agent-sdk',
+      ].join('\n')),
+    /tree\/HEAD/,
+  )
+
+  assert.throws(
+    () =>
+      assertCodexhostNoticesPresent([
+        'BytePioneer-AI/codex-host',
+        'GNU LESSER GENERAL PUBLIC LICENSE Version 3',
+        'GNU GENERAL PUBLIC LICENSE Version 3',
+        'https://github.com/BytePioneer-AI/codex-host',
+        'https://github.com/xufei5620/xingmang-ai-manager/tree/v0.2.27/vendor/codexhost',
+        '@anthropic-ai/claude-agent-sdk',
+      ].join('\n')),
+    /上游固定提交源码地址/,
+  )
 })

@@ -3,6 +3,7 @@
 scripts/acceleration-nodes.test.cjs
 scripts/audit-development-dependencies.test.cjs
 scripts/audit-vendor-dependencies.test.cjs
+scripts/build-codexhost.test.cjs
 scripts/build-macos-system-proxy.test.cjs
 scripts/build-orca-workbench.test.cjs
 scripts/build-plugin-icons.test.cjs
@@ -20,6 +21,7 @@ scripts/compress-macos-dmg.test.cjs
 scripts/copy-canvas-assets.test.cjs
 scripts/dl-landing-install-guide.test.cjs
 scripts/electron-languages-config.test.cjs
+scripts/ensure-codexhost.test.cjs
 scripts/ensure-orca-workbench.test.cjs
 scripts/extract-release-notes.test.cjs
 scripts/linux-build-config.test.cjs

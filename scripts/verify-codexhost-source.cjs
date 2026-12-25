@@ -70,12 +70,22 @@ function walkCodexhostTree(codexhostDir) {
   return files
 }
 
-function classifyOrigin(relPosix, bytes, upstreamDir) {
+function classifyOrigin(relPosix, bytes, upstreamDir, existingEntry) {
+  const digest = sha256(bytes)
   if (upstreamDir) {
     const upstreamPath = path.join(upstreamDir, ...relPosix.split('/'))
     if (fs.existsSync(upstreamPath) && fs.statSync(upstreamPath).isFile()) {
       const upstreamHash = sha256(fs.readFileSync(upstreamPath))
-      return sha256(bytes) === upstreamHash ? 'upstream-unmodified' : 'upstream-modified'
+      return digest === upstreamHash ? 'upstream-unmodified' : 'upstream-modified'
+    }
+    return 'xingmang-added'
+  }
+  if (existingEntry && ALLOWED_ORIGINS.has(existingEntry.origin) && typeof existingEntry.sha256 === 'string') {
+    if (existingEntry.sha256.toLowerCase() === digest.toLowerCase()) {
+      return existingEntry.origin
+    }
+    if (existingEntry.origin === 'upstream-unmodified' || existingEntry.origin === 'upstream-modified' || relPosix.startsWith('packages/')) {
+      return 'upstream-modified'
     }
     return 'xingmang-added'
   }
@@ -84,15 +94,30 @@ function classifyOrigin(relPosix, bytes, upstreamDir) {
   return 'xingmang-added'
 }
 
+function readExistingManifest(codexhostDir) {
+  const manifestPath = path.join(codexhostDir, MANIFEST_NAME)
+  if (!fs.existsSync(manifestPath)) return null
+  try {
+    return JSON.parse(fs.readFileSync(manifestPath, 'utf8'))
+  } catch {
+    return null
+  }
+}
+
 function buildCodexhostSourceManifest(codexhostDir, options = {}) {
   const filesMap = walkCodexhostTree(codexhostDir)
+  const existingManifest = options.existingManifest !== undefined ? options.existingManifest : readExistingManifest(codexhostDir)
+  const existingFiles =
+    existingManifest && typeof existingManifest.files === 'object' && !Array.isArray(existingManifest.files)
+      ? existingManifest.files
+      : null
   const files = {}
   const sortedPaths = [...filesMap.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
   for (const relPosix of sortedPaths) {
     const bytes = filesMap.get(relPosix)
     files[relPosix] = {
       sha256: sha256(bytes),
-      origin: classifyOrigin(relPosix, bytes, options.upstreamDir),
+      origin: classifyOrigin(relPosix, bytes, options.upstreamDir, existingFiles?.[relPosix]),
     }
   }
 
@@ -212,6 +237,16 @@ function verifyCodexhostSource(rootDir) {
     const licText = fs.readFileSync(licensePath, 'utf8')
     if (!/GNU LESSER GENERAL PUBLIC LICENSE/i.test(licText) || !/\bVersion 3\b/i.test(licText)) {
       violations.push('vendor/codexhost/LICENSE 必须保持 LGPL-3.0 协议')
+    }
+  }
+
+  const gplLicensePath = path.join(codexhostDir, 'COPYING.GPL-3.0')
+  if (!fs.existsSync(gplLicensePath)) {
+    violations.push('vendor/codexhost 缺少 COPYING.GPL-3.0')
+  } else {
+    const gplText = fs.readFileSync(gplLicensePath, 'utf8')
+    if (!/GNU GENERAL PUBLIC LICENSE/i.test(gplText) || !/\bVersion 3\b/i.test(gplText)) {
+      violations.push('vendor/codexhost/COPYING.GPL-3.0 必须保持 GPL-3.0 全文')
     }
   }
 

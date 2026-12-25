@@ -311,6 +311,8 @@ module.exports = {
     'dist-electron/**/*',
     // Generated canvas-v2 build (scripts/copy-canvas-assets.mjs).
     'dist-canvas/**/*',
+    // Standalone LGPL-3.0 utilityProcess worker bundle (scripts/build-codexhost.cjs).
+    'dist-codexhost/**/*',
     // Declouded Orca workbench utilityProcess runtime (scripts/ensure-orca-workbench.cjs).
     'dist-orca/**/*',
     // 主进程只读这两种图标。SVG 由 Vite 打进渲染产物，.icns 只在构建 Mac 包时使用。
