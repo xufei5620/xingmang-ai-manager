@@ -53,6 +53,7 @@ dl-landing/latest.json
 
 # 星芒 AI 1.0 分层并存隔离区构建产物与子包依赖（M0-01 / M0-02）
 dist-orca/
+dist-codexhost/
 vendor/orca/node_modules/
 vendor/orca/**/node_modules/
 vendor/orca/out/

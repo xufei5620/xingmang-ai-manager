@@ -25,6 +25,7 @@ const {
 } = require('./third-party-notices.cjs')
 const {
   assertNoDefaultAppFallback,
+  inspectPackagedCodexhost,
   inspectPackagedImageUpscale,
   inspectPackagedLaunchBoundary,
   inspectPackagedOrcaWorkbench,
@@ -795,6 +796,7 @@ async function inspectPackagedApplication(
   expectedUpdateUrl,
   expectedVersion,
   commandRunner,
+  { codexhostManifest } = {},
 ) {
   const applicationIdentity = captureDirectoryIdentity(appPath, '应用目录')
   const updateConfig = verifyPackagedUpdateConfig(appPath, expectedUpdateUrl)
@@ -895,6 +897,7 @@ async function inspectPackagedApplication(
     inspectPackagedLaunchBoundary(asarPath)
     const releaseNotes = inspectPackagedReleaseNotes(asarPath)
     const imageUpscale = inspectPackagedImageUpscale(asarPath)
+    const codexhost = inspectPackagedCodexhost(asarPath, codexhostManifest)
     const orcaWorkbench = inspectPackagedOrcaWorkbench(asarPath)
     const notices = verifyPackagedThirdPartyNotices(appPath, asarPath)
     assertBundleIdentity()
@@ -907,6 +910,7 @@ async function inspectPackagedApplication(
       thirdPartyNoticeCount: notices.listedCount,
       releaseNotesCount: releaseNotes.count,
       imageUpscaleRuntimeFiles: imageUpscale.runtimeFiles,
+      codexhostWorkerBytes: codexhost.workerBytes,
       orcaWorkbenchFiles: orcaWorkbench.fileCount,
       entitlementKeys: mainEntitlements,
       helperEntitlements,
@@ -947,6 +951,7 @@ async function verifyZipApplication(zipPath, architecture, options) {
       options.expectedUpdateUrl || DEFAULT_UPDATE_URL,
       options.expectedVersion,
       commandRunner,
+      { codexhostManifest: options.codexhostManifest },
     )
   } finally {
     fs.rmSync(temporaryDirectory, { recursive: true, force: true })
@@ -1039,6 +1044,7 @@ async function verifyDmgApplication(dmgPath, architecture, options) {
       options.expectedUpdateUrl || DEFAULT_UPDATE_URL,
       options.expectedVersion,
       commandRunner,
+      { codexhostManifest: options.codexhostManifest },
     )
   } catch (error) {
     inspectionError = error

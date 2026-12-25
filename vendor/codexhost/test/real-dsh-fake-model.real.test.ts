@@ -575,12 +575,96 @@ test(
       assert.ok(compactionCount >= 1, `Expected compaction-basic to run at least once; count=${String(compactionCount)}`);
       assert.equal(sawCompactedCheckpointInFollowUp, true);
 
+      // M1-22 Step 2 (A): home session shares JSONL sessionsDir while isolating credentials/settings in DSH_HOME and writing 0 SQLite files
+      const sessionHome = "dsh-real-home-shared-1";
+      const isolatedHomeDir = join(stateDir, "caller-home-dsh", "xm-account");
+      const sharedSessionsDir = join(stateDir, "official-dsh-sessions");
+      mkdirSync(isolatedHomeDir, { recursive: true });
+      mkdirSync(sharedSessionsDir, { recursive: true });
+      writeFileSync(join(isolatedHomeDir, "xingmang-marker.txt"), "account-only", "utf8");
+      modelServer.resetRequests();
+      modelServer.setResponder(() => ({
+        type: "text",
+        text: "DSH_HOME_SHARED_OK",
+      }));
+      const realDshEntry = REAL_DSH_BIN.toLowerCase().endsWith(".cmd")
+        ? resolve(dirname(REAL_DSH_BIN), "..", "@deepseek-ai", "dsh", "lib", "bin.js")
+        : REAL_DSH_BIN;
+      const openHome = await worker.request({
+        type: "open",
+        sessionId: sessionHome,
+        engine: "deepseek",
+        cwd: workspace,
+        profile: "default",
+        sessionScope: "home",
+        dshHomeDir: isolatedHomeDir,
+        sessionsDir: sharedSessionsDir,
+        provider: "xingmang-gateway",
+        model: "deepseek-chat",
+        contextWindow: 1_048_576,
+        maxTokens: 8192,
+        apiKey: "sk-xingmang-home-secret-111",
+        baseUrl: modelServer.openAiBaseUrl,
+        apiProtocol: "openai-completions",
+        command: realDshEntry.endsWith(".js") ? process.execPath : realDshEntry,
+        ...(realDshEntry.endsWith(".js") ? { commandArgs: [realDshEntry] } : {}),
+        nodeRuntimePath: process.execPath,
+        mcpServers: realMcpServers(),
+        allowedTools: EXPECTED_TOOLS,
+        timeoutMs: 90_000,
+      });
+      assert.equal(openHome.type, "done", JSON.stringify(openHome));
+
+      const turnHome = await worker.request(
+        {
+          type: "send",
+          sessionId: sessionHome,
+          text: "Confirm shared sessions dir works without SQLite.",
+        },
+        60_000,
+      );
+      assert.equal(turnHome.type, "done", JSON.stringify(turnHome));
+      assert.equal((turnHome.result as { text: string }).text, "DSH_HOME_SHARED_OK");
+
+      const closeHome = await worker.request({ type: "close", sessionId: sessionHome });
+      assert.equal(closeHome.type, "done", JSON.stringify(closeHome));
+
+      const collectTree = (dir: string): string[] => {
+        const out: string[] = [];
+        if (!existsSync(dir)) return out;
+        for (const entry of readdirSync(dir, { withFileTypes: true })) {
+          const full = join(dir, entry.name);
+          if (entry.isDirectory()) out.push(...collectTree(full));
+          else out.push(full);
+        }
+        return out;
+      };
+      const sharedFiles = collectTree(sharedSessionsDir);
+      const isolatedFiles = collectTree(isolatedHomeDir);
+      assert.ok(
+        sharedFiles.some((file) => /\.jsonl(?:\.zstd)?$/iu.test(file)),
+        `Expected JSONL in sharedSessionsDir, got: ${JSON.stringify(sharedFiles)}`,
+      );
+      assert.equal(
+        [...sharedFiles, ...isolatedFiles].some((file) => /\.(sqlite|db|sqlite3)$/iu.test(file)),
+        false,
+        `Unexpected SQLite files: ${JSON.stringify([...sharedFiles, ...isolatedFiles])}`,
+      );
+      assert.equal(existsSync(join(isolatedHomeDir, `xingmang-isolation-${sessionHome}.patch.yml`)), false);
+
+      // Deleting home session metadata must preserve caller isolatedHomeDir & sharedSessionsDir
+      const delHome = await worker.request({ type: "deleteSession", sessionId: sessionHome });
+      assert.equal(delHome.type, "done", JSON.stringify(delHome));
+      assert.equal(existsSync(join(isolatedHomeDir, "xingmang-marker.txt")), true);
+      assert.ok(collectTree(sharedSessionsDir).some((file) => /\.jsonl(?:\.zstd)?$/iu.test(file)));
+
       // Req 6: host ~/.dsh untouched & secret key redacted from stderr
       if (hostDshFilesBefore !== null) {
         assert.deepStrictEqual(readdirSync(hostDshDir).sort(), hostDshFilesBefore);
       }
       assert.equal(worker.stderrText.includes("sk-xingmang-real-test-secret"), false);
       assert.equal(worker.stderrText.includes("sk-xingmang-compaction-secret-999"), false);
+      assert.equal(worker.stderrText.includes("sk-xingmang-home-secret-111"), false);
     } finally {
       await worker.closeCleanly().catch(() => undefined);
       await modelServer.close();

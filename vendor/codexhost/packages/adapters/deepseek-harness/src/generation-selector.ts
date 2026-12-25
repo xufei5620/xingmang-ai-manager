@@ -55,13 +55,24 @@ export class DeepSeekGenerationProbeError extends Error {
   }
 }
 
+export interface DeepSeekChildProcessEvent {
+  readonly phase: "spawned" | "exited";
+  readonly pid: number;
+  readonly detached: boolean;
+  readonly command: string;
+  readonly startedAtMs: number;
+}
+
 export interface ProbeDeepSeekGenerationOptions {
   readonly command?: string;
+  readonly commandArguments?: readonly string[];
+  readonly nodeRuntimePath?: string;
   readonly environment?: NodeJS.ProcessEnv;
   readonly signal?: AbortSignal;
   readonly timeoutMs?: number;
   readonly cleanupTimeoutMs?: number;
   readonly outputLimitBytes?: number;
+  readonly onChildProcess?: (event: DeepSeekChildProcessEvent) => void;
 }
 
 export interface DeepSeekGenerationProbeDependencies {
@@ -552,16 +563,27 @@ export async function probeDeepSeekExecutableGeneration(
   if (!command) {
     throw probeError("notInstalled", "No local DeepSeek Harness executable was found");
   }
+  const resolvedArguments = [...command.arguments, ...(options.commandArguments ?? [])];
+  const resolvedCommand: DeepSeekCommandInvocation = {
+    ...command,
+    arguments: resolvedArguments,
+  };
   const invocation = deepSeekProcessInvocation(
-    command.command,
-    [...command.arguments, "--version"],
+    resolvedCommand.command,
+    [...resolvedArguments, "--version"],
     environment,
   );
   let child: ChildProcess;
+  const detached = process.platform !== "win32";
   try {
     child = dependencies.spawn(invocation.command, invocation.arguments, {
-      env: deepSeekEnvironment(command.command, environment),
-      detached: process.platform !== "win32",
+      env: deepSeekEnvironment(
+        resolvedCommand.command,
+        environment,
+        process.platform,
+        options.nodeRuntimePath,
+      ),
+      detached,
       stdio: "pipe",
       windowsHide: true,
       windowsVerbatimArguments: invocation.windowsVerbatimArguments,
@@ -571,10 +593,37 @@ export async function probeDeepSeekExecutableGeneration(
       ? probeError("notInstalled", "DeepSeek Harness executable is not installed")
       : probeError("processExited", "DeepSeek Harness --version could not start");
   }
+  if (typeof child.pid === "number" && Number.isSafeInteger(child.pid) && child.pid > 0) {
+    const pid = child.pid;
+    const startedAtMs = Date.now();
+    options.onChildProcess?.({
+      phase: "spawned",
+      pid,
+      detached,
+      command: invocation.command,
+      startedAtMs,
+    });
+    let exitedNotified = false;
+    const notifyExited = (): void => {
+      if (exitedNotified) return;
+      exitedNotified = true;
+      options.onChildProcess?.({
+        phase: "exited",
+        pid,
+        detached,
+        command: invocation.command,
+        startedAtMs,
+      });
+    };
+    child.once("exit", notifyExited);
+    child.once("error", () => {
+      if (child.exitCode !== null || child.signalCode !== null) notifyExited();
+    });
+  }
   const output = await captureVersionOutput(
     child,
     {
-      invocationKind: command.kind,
+      invocationKind: resolvedCommand.kind,
       ...(options.signal ? { signal: options.signal } : {}),
       timeoutMs,
       cleanupTimeoutMs,
@@ -596,8 +645,8 @@ export async function probeDeepSeekExecutableGeneration(
   }
   return {
     ...classifyDeepSeekVersionOutput(output.stdout, {
-      ...(command.desktopBundle ? { desktopBundle: true } : {}),
+      ...(resolvedCommand.desktopBundle ? { desktopBundle: true } : {}),
     }),
-    command,
+    command: resolvedCommand,
   };
 }

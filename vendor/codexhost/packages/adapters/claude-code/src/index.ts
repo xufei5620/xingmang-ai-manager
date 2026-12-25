@@ -3,6 +3,7 @@ import { WORKSPACE_CONTRACT_VERSION } from "@codexhost/shared-contracts";
 
 export { ClaudeCodeAdapter } from "./claude-code-adapter.js";
 export type { ClaudeCodeAdapterOptions } from "./claude-code-adapter.js";
+export type { ClaudeChildProcessEvent } from "./sdk-transport.js";
 export type { ClaudeIsolationOptions } from "./transport.js";
 
 export const packageMetadata = {

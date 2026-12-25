@@ -111,7 +111,7 @@ import {
   encodeClaudePermissionModeId,
   type ClaudePermissionMode,
 } from "./permission-modes.js";
-import { ClaudeSdkModelInspector, ClaudeSdkTransport } from "./sdk-transport.js";
+import { ClaudeSdkModelInspector, ClaudeSdkTransport, type ClaudeChildProcessEvent } from "./sdk-transport.js";
 import { DEFAULT_WINDOWS_CLOSE_TIMEOUT_MS } from "./process-fence.js";
 import {
   CLAUDE_DEFAULT_THINKING_OPTION_ID,
@@ -147,12 +147,14 @@ import type {
 
 export interface ClaudeCodeAdapterOptions {
   command?: string;
+  nodeRuntimePath?: string;
   environment?: NodeJS.ProcessEnv;
   isolation?: ClaudeIsolationOptions;
   closeTimeoutMs?: number;
   cancelTimeoutMs?: number;
   toolOutputLimit?: number;
   continuationQuiescenceMs?: number;
+  onChildProcess?: (event: ClaudeChildProcessEvent) => void;
 }
 
 type SessionPhase = "open" | "closing" | "closed" | "faulted";
@@ -3441,6 +3443,8 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
         new ClaudeSdkModelInspector({
           ...input,
           ...(options.command ? { command: options.command } : {}),
+          ...(options.nodeRuntimePath ? { nodeRuntimePath: options.nodeRuntimePath } : {}),
+          ...(options.onChildProcess ? { onChildProcess: options.onChildProcess } : {}),
           environment: input.environment ?? this.#effectiveEnvironment(),
           closeTimeoutMs: this.#closeTimeoutMs,
         }),
@@ -3448,7 +3452,9 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
         new ClaudeSdkTransport({
           ...input,
           ...(options.command ? { command: options.command } : {}),
+          ...(options.nodeRuntimePath ? { nodeRuntimePath: options.nodeRuntimePath } : {}),
           ...(options.isolation ? { isolation: options.isolation } : {}),
+          ...(options.onChildProcess ? { onChildProcess: options.onChildProcess } : {}),
           environment: input.environment ?? this.#effectiveEnvironment(),
           closeTimeoutMs: this.#closeBudgetMs,
           abortTimeoutMs: this.#cancelTimeoutMs,

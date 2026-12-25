@@ -5,7 +5,7 @@ const path = require('node:path')
 const test = require('node:test')
 const { createSettledPackage } = require('./asar-fixture.test-support.cjs')
 const { createHash } = require('node:crypto')
-const { SYSTEM_SERVICE_FILES, assertNoDefaultAppFallback, assertWindowsUpdateHandoffScript, inspectPackagedImageUpscale, inspectPackagedLaunchBoundary, inspectPackagedOrcaWorkbench, inspectPackagedReleaseNotes, readImageUpscaleManifest, resolvePackagedExecutable } = require('./verify-packaged-hardening.cjs')
+const { SYSTEM_SERVICE_FILES, assertNoDefaultAppFallback, assertWindowsUpdateHandoffScript, inspectPackagedCodexhost, inspectPackagedImageUpscale, inspectPackagedLaunchBoundary, inspectPackagedOrcaWorkbench, inspectPackagedReleaseNotes, readImageUpscaleManifest, resolvePackagedExecutable } = require('./verify-packaged-hardening.cjs')
 
 const currentLaunchBoundary = [
   'WindowsPowerShell',
@@ -272,6 +272,45 @@ test('finds the one platform executable in an unpacked directory', async (t) => 
   // would verify a binary that may not be the one being shipped.
   await fs.writeFile(path.join(linux, '星芒AI管理工具.exe'), '')
   assert.throws(() => resolvePackagedExecutable(linux), /多个平台的主程序/)
+})
+
+test('inspectPackagedCodexhost verifies worker sha256 and blocks platform SDK binaries or raw vendor sources', async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'xingmang-hardening-codexhost-'))
+  t.after(() => fs.rm(root, { recursive: true, force: true }))
+  const makeArchive = async (name, extraFiles = {}, workerBytes = 'worker code') => {
+    const src = path.join(root, name)
+    const files = {
+      'package.json': '{}',
+      'dist-codexhost/worker.cjs': workerBytes,
+      ...extraFiles,
+    }
+    for (const [rel, text] of Object.entries(files)) {
+      await fs.mkdir(path.dirname(path.join(src, rel)), { recursive: true })
+      await fs.writeFile(path.join(src, rel), text, 'utf8')
+    }
+    const asar = path.join(root, `${name}.asar`)
+    await createSettledPackage(src, asar)
+    return asar
+  }
+  const manifest = {
+    workerSha256: createHash('sha256').update('worker code').digest('hex'),
+    bundledPackages: [{ name: 'zod', version: '4.6.7' }],
+  }
+  const cleanAsar = await makeArchive('clean')
+  assert.deepEqual(inspectPackagedCodexhost(cleanAsar, manifest), { workerBytes: 11, bundledPackages: 1 })
+
+  const tamperedAsar = await makeArchive('tampered', {}, 'tampered worker')
+  assert.throws(() => inspectPackagedCodexhost(tamperedAsar, manifest), /sha256 不一致/)
+
+  const nativeAsar = await makeArchive('native', {
+    'node_modules/@anthropic-ai/claude-agent-sdk-win32-x64/cli.exe': 'bin',
+  })
+  assert.throws(() => inspectPackagedCodexhost(nativeAsar, manifest), /禁止携带平台原生 SDK 二进制/)
+
+  const rawSourceAsar = await makeArchive('rawsrc', {
+    'vendor/codexhost/runtime/worker.ts': 'export {}',
+  })
+  assert.throws(() => inspectPackagedCodexhost(rawSourceAsar, manifest), /不应包含未编译源码/)
 })
 
 async function createOrcaWorkbenchFixture(t, { omit = [], wbText = '"use strict"; exports.XM_WORKBENCH_CONTRACT_VERSION = 1;\n', beText = '"use strict"; console.log("ok");\n', includeIndex = false, shaMismatch = false, extraFiles = {} } = {}) {

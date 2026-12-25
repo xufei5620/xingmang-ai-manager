@@ -18,6 +18,28 @@ const REAL_IMAGE_UPSCALE_MODEL_BYTES = fs.readFileSync(
   path.resolve(__dirname, '..', 'bundled-catalog', 'image-upscale', REAL_IMAGE_UPSCALE_MANIFEST.onnx.file),
 )
 const FIXTURE_RUNTIME_VERSION = '1.0.0'
+const FIXTURE_CODEXHOST_WORKER = 'module.exports = {}\n'
+const FIXTURE_CODEXHOST_MANIFEST = {
+  workerSha256: crypto.createHash('sha256').update(FIXTURE_CODEXHOST_WORKER).digest('hex'),
+  bundledPackages: [],
+}
+const FIXTURE_CODEXHOST_NOTICE_COUNT = 2
+const FIXTURE_CODEXHOST_NOTICES = [
+  [
+    '='.repeat(80),
+    'BytePioneer-AI/codex-host 52fc58dc6618bbd53e3c15e3086efa5ac8466582',
+    'License: LGPL-3.0-only',
+    'Source: https://github.com/BytePioneer-AI/codex-host/tree/52fc58dc6618bbd53e3c15e3086efa5ac8466582 ; https://github.com/xufei5620/xingmang-ai-manager/tree/v1.2.3/vendor/codexhost',
+    'GNU LESSER GENERAL PUBLIC LICENSE',
+    'GNU GENERAL PUBLIC LICENSE',
+    'Version 3',
+  ].join('\n'),
+  [
+    '='.repeat(80),
+    '@anthropic-ai/claude-agent-sdk 0.2.74',
+    'License: MIT',
+  ].join('\n'),
+]
 const VALID_LAUNCH_BOUNDARY = 'WindowsPowerShell v1.0 powershell.exe pwsh.exe 系统 PowerShell 路径必须是绝对路径'
 
 // 夹具直接用仓库登记的那张已发布证书，好让跨版本连续性核对在每条用例里都真的跑
@@ -200,6 +222,11 @@ async function createInspectableZipFixture(t, {
   releaseNotesVersion = packageVersion,
   corruptImageUpscaleModel = false,
   omitImageUpscaleRuntime = false,
+  omitCodexhostWorker = false,
+  corruptCodexhostWorker = false,
+  includeCodexhostVendorSource = false,
+  includeCodexhostNativeSdk = false,
+  omitCodexhostNotices = false,
   omitOrcaWorkbench = false,
   includeOrcaIndex = false,
   corruptOrcaBundle = false,
@@ -250,8 +277,9 @@ async function createInspectableZipFixture(t, {
   // The real bundle carries these in Contents/Resources (electron-builder.config.cjs afterExtract and extraResources).
   const runtimeNotices = omitRuntimeNotices ? [] : Object.keys(RUNTIME_FILES).map((name) =>
     ['='.repeat(80), name + ' ' + FIXTURE_RUNTIME_VERSION, 'License: MIT'].join('\n'))
+  const codexhostNotices = omitCodexhostNotices ? [] : FIXTURE_CODEXHOST_NOTICES
   const licenseFiles = {
-    'THIRD-PARTY-NOTICES.txt': [NOTICES_HEADING, ...runtimeNotices, ''].join('\n'),
+    'THIRD-PARTY-NOTICES.txt': [NOTICES_HEADING, ...runtimeNotices, ...codexhostNotices, ''].join('\n'),
     'LICENSE.electron.txt': 'Copyright (c) Electron contributors\n',
     'LICENSES.chromium.html': '<pre>GNU LESSER GENERAL PUBLIC LICENSE\nVersion 2.1, February 1999</pre>\n',
   }
@@ -293,6 +321,22 @@ async function createInspectableZipFixture(t, {
       }
     }
   }
+  if (!omitCodexhostWorker) {
+    fs.mkdirSync(path.join(asarSource, 'dist-codexhost'), { recursive: true })
+    fs.writeFileSync(
+      path.join(asarSource, 'dist-codexhost', 'worker.cjs'),
+      corruptCodexhostWorker ? 'corrupt worker\n' : FIXTURE_CODEXHOST_WORKER,
+    )
+  }
+  if (includeCodexhostVendorSource) {
+    fs.mkdirSync(path.join(asarSource, 'vendor', 'codexhost', 'runtime'), { recursive: true })
+    fs.writeFileSync(path.join(asarSource, 'vendor', 'codexhost', 'runtime', 'worker.ts'), 'export {}\n')
+  }
+  if (includeCodexhostNativeSdk) {
+    const nativeDir = path.join(asarSource, 'node_modules', '@anthropic-ai', 'claude-agent-sdk-darwin-arm64')
+    fs.mkdirSync(nativeDir, { recursive: true })
+    fs.writeFileSync(path.join(nativeDir, 'cli'), 'bin')
+  }
   if (!omitOrcaWorkbench) {
     const orcaDir = path.join(asarSource, 'dist-orca', 'main')
     fs.mkdirSync(orcaDir, { recursive: true })
@@ -329,7 +373,7 @@ async function createInspectableZipFixture(t, {
   const certificate = Buffer.from('fixture self-signed certificate')
   const zipPath = path.join(root, 'fixture.zip')
   fs.writeFileSync(zipPath, 'fixture zip bytes')
-  return { certificate, infoPlist, sourceApp, zipPath }
+  return { certificate, infoPlist, sourceApp, zipPath, codexhostManifest: FIXTURE_CODEXHOST_MANIFEST }
 }
 
 function entitlementsPlist(keys) {
@@ -1040,6 +1084,7 @@ for (const [field, value] of [
     await assert.rejects(() => verifyZipApplication(fixture.zipPath, 'arm64', {
       expectedCertificateSha256: certificateSha256,
       expectedVersion: '1.2.3',
+      codexhostManifest: fixture.codexhostManifest,
       commandRunner: inspectableZipCommandRunner(fixture.sourceApp, fixture.certificate, fixture.infoPlist),
     }), new RegExp(field))
   })
@@ -1061,6 +1106,7 @@ for (const key of UNUSED_ELECTRON_USAGE_DESCRIPTION_KEYS) {
     await assert.rejects(() => verifyZipApplication(fixture.zipPath, 'arm64', {
       expectedCertificateSha256: certificateSha256,
       expectedVersion: '1.2.3',
+      codexhostManifest: fixture.codexhostManifest,
       commandRunner: inspectableZipCommandRunner(fixture.sourceApp, fixture.certificate, fixture.infoPlist),
     }), new RegExp(key))
   })
@@ -1083,6 +1129,7 @@ test('rejects a signed free ZIP whose packaged metadata marks it as a local buil
   await assert.rejects(() => verifyZipApplication(fixture.zipPath, 'arm64', {
     expectedCertificateSha256: certificateSha256,
     expectedVersion: '1.2.3',
+    codexhostManifest: fixture.codexhostManifest,
     commandRunner: inspectableZipCommandRunner(fixture.sourceApp, fixture.certificate, fixture.infoPlist),
   }), /xingmangLocalBuild/)
 })
@@ -1093,6 +1140,7 @@ test('rejects a signed free ZIP whose packaged package version is not bound to t
   await assert.rejects(() => verifyZipApplication(fixture.zipPath, 'arm64', {
     expectedCertificateSha256: certificateSha256,
     expectedVersion: '1.2.3',
+    codexhostManifest: fixture.codexhostManifest,
     commandRunner: inspectableZipCommandRunner(fixture.sourceApp, fixture.certificate, fixture.infoPlist),
   }), /package\.json.*version|version.*预期版本/)
 })
@@ -1248,6 +1296,7 @@ for (const [name, runnerOptions, expected] of [
     await assert.rejects(() => verifyZipApplication(fixture.zipPath, 'arm64', {
       expectedCertificateSha256: certificateSha256,
       expectedVersion: '1.2.3',
+      codexhostManifest: fixture.codexhostManifest,
       commandRunner: inspectableZipCommandRunner(
         fixture.sourceApp,
         fixture.certificate,
@@ -1264,6 +1313,7 @@ test('rejects a signed free ZIP that ships no nested helper application', async 
   await assert.rejects(() => verifyZipApplication(fixture.zipPath, 'arm64', {
     expectedCertificateSha256: certificateSha256,
     expectedVersion: '1.2.3',
+    codexhostManifest: fixture.codexhostManifest,
     commandRunner: inspectableZipCommandRunner(fixture.sourceApp, fixture.certificate, fixture.infoPlist),
   }), /helper/)
 })
@@ -1274,6 +1324,7 @@ test('reports the verified entitlements of the application and of every helper',
   const result = await verifyZipApplication(fixture.zipPath, 'arm64', {
     expectedCertificateSha256: certificateSha256,
     expectedVersion: '1.2.3',
+    codexhostManifest: fixture.codexhostManifest,
     commandRunner: inspectableZipCommandRunner(fixture.sourceApp, fixture.certificate, fixture.infoPlist),
   })
   assert.deepEqual(result.entitlementKeys, [...SELF_SIGNED_ENTITLEMENT_KEYS])
@@ -1291,9 +1342,10 @@ test('accepts a macOS bundle that carries the third-party notices and the Electr
   const result = await verifyZipApplication(fixture.zipPath, 'arm64', {
     expectedCertificateSha256: certificateSha256,
     expectedVersion: '1.2.3',
+    codexhostManifest: fixture.codexhostManifest,
     commandRunner: inspectableZipCommandRunner(fixture.sourceApp, fixture.certificate, fixture.infoPlist),
   })
-  assert.equal(result.thirdPartyNoticeCount, Object.keys(RUNTIME_FILES).length)
+  assert.equal(result.thirdPartyNoticeCount, Object.keys(RUNTIME_FILES).length + FIXTURE_CODEXHOST_NOTICE_COUNT)
 })
 
 // electron-builder deletes the last two from every macOS bundle on its own
@@ -1305,6 +1357,7 @@ for (const name of ['THIRD-PARTY-NOTICES.txt', 'LICENSE.electron.txt', 'LICENSES
     await assert.rejects(() => verifyZipApplication(fixture.zipPath, 'arm64', {
       expectedCertificateSha256: certificateSha256,
       expectedVersion: '1.2.3',
+      codexhostManifest: fixture.codexhostManifest,
       commandRunner: inspectableZipCommandRunner(fixture.sourceApp, fixture.certificate, fixture.infoPlist),
     }), new RegExp(name.replaceAll('.', '\\.')))
   })
@@ -1316,6 +1369,7 @@ test('asserts the packaged Electron fuses of the macOS bundle, not only of the W
   const result = await verifyZipApplication(fixture.zipPath, 'arm64', {
     expectedCertificateSha256: certificateSha256,
     expectedVersion: '1.2.3',
+    codexhostManifest: fixture.codexhostManifest,
     commandRunner: inspectableZipCommandRunner(fixture.sourceApp, fixture.certificate, fixture.infoPlist),
   })
   assert.equal(result.fuseCount, EXPECTED_FUSES.size)
@@ -1343,6 +1397,7 @@ for (const [name, fuseStates, expected] of [
     await assert.rejects(() => verifyZipApplication(fixture.zipPath, 'arm64', {
       expectedCertificateSha256: certificateSha256,
       expectedVersion: '1.2.3',
+      codexhostManifest: fixture.codexhostManifest,
       commandRunner: inspectableZipCommandRunner(fixture.sourceApp, fixture.certificate, fixture.infoPlist),
     }), expected)
   })
@@ -1356,6 +1411,7 @@ test('rejects a packaged application whose Electron Framework carries no readabl
   await assert.rejects(() => verifyZipApplication(fixture.zipPath, 'arm64', {
     expectedCertificateSha256: certificateSha256,
     expectedVersion: '1.2.3',
+    codexhostManifest: fixture.codexhostManifest,
     commandRunner: inspectableZipCommandRunner(fixture.sourceApp, fixture.certificate, fixture.infoPlist),
   }), /未找到 Electron fuse 线缆/)
 })
@@ -1395,6 +1451,7 @@ test('inspects an already-private ZIP in place instead of copying it a second ti
   const result = await verifyZipApplication(fixture.zipPath, 'arm64', {
     expectedCertificateSha256: certificateSha256,
     expectedVersion: '1.2.3',
+    codexhostManifest: fixture.codexhostManifest,
     commandRunner: runner,
     privateSource: true,
   })
@@ -1415,6 +1472,7 @@ test('treats an injected command runner that resolves with a non-zero exit code 
   await assert.rejects(() => verifyZipApplication(fixture.zipPath, 'arm64', {
     expectedCertificateSha256: certificateSha256,
     expectedVersion: '1.2.3',
+    codexhostManifest: fixture.codexhostManifest,
     commandRunner: runner,
   }), /codesign 完整性验证 退出码为 1/)
 })
@@ -1438,6 +1496,7 @@ test('mounts a DMG read-only, runs the packaged inspection, and detaches it', as
   const result = await verifyDmgApplication(dmgPathFor(fixture), 'arm64', {
     expectedCertificateSha256: certificateSha256,
     expectedVersion: '1.2.3',
+    codexhostManifest: fixture.codexhostManifest,
     commandRunner,
   })
   assert.equal(result.architecture, 'arm64')
@@ -1461,6 +1520,7 @@ test('rejects a DMG whose packaged application fails inspection and still detach
   await assert.rejects(() => verifyDmgApplication(dmgPathFor(fixture), 'arm64', {
     expectedCertificateSha256: certificateSha256,
     expectedVersion: '1.2.3',
+    codexhostManifest: fixture.codexhostManifest,
     commandRunner,
   }), /CFBundleShortVersionString/)
   assert.equal(commandRunner.detached().length, 1)
@@ -1476,6 +1536,7 @@ test('rejects a DMG that mounts more than one volume and detaches all of them', 
   await assert.rejects(() => verifyDmgApplication(dmgPathFor(fixture), 'arm64', {
     expectedCertificateSha256: certificateSha256,
     expectedVersion: '1.2.3',
+    codexhostManifest: fixture.codexhostManifest,
     commandRunner,
   }), /恰好挂载出一个/)
   assert.equal(commandRunner.detached().length, 2)
@@ -1495,6 +1556,7 @@ test('rejects a DMG whose drag-install link does not match the background hint',
     await assert.rejects(() => verifyDmgApplication(dmgPathFor(fixture), 'arm64', {
       expectedCertificateSha256: certificateSha256,
       expectedVersion: '1.2.3',
+      codexhostManifest: fixture.codexhostManifest,
       commandRunner,
     }), expected)
     assert.equal(commandRunner.detached().length, 1, 'a rejected DMG is still detached')
@@ -1511,6 +1573,7 @@ test('reports a DMG that stays mounted after a successful inspection', async (t)
   await assert.rejects(() => verifyDmgApplication(dmgPathFor(fixture), 'arm64', {
     expectedCertificateSha256: certificateSha256,
     expectedVersion: '1.2.3',
+    codexhostManifest: fixture.codexhostManifest,
     commandRunner,
   }), /DMG 卸载失败.*需人工清理/)
 })
@@ -1722,19 +1785,26 @@ for (const [label, overrides, expected] of [
   ['a tampered Orca workbench bundle', { corruptOrcaBundle: true }, /xm-workbench\.js 与清单不一致/],
   ['a leaked upstream Orca URL', { leakOrcaSnippet: true }, /禁止的上游桌面入口或未去云端点标记/],
   ['unlisted runtime packages', { omitRuntimeNotices: true }, /不在第三方许可清单上.*onnxruntime-web/],
+  ['a missing codexhost worker', { omitCodexhostWorker: true }, /CodexHost worker/],
+  ['a corrupt codexhost worker', { corruptCodexhostWorker: true }, /CodexHost worker.*sha256 不一致/],
+  ['raw codexhost vendor source', { includeCodexhostVendorSource: true }, /不应包含未编译源码/],
+  ['native codexhost SDK binaries', { includeCodexhostNativeSdk: true }, /禁止携带平台原生 SDK 二进制/],
+  ['missing codexhost third-party notices', { omitCodexhostNotices: true }, /CodexHost 必需声明/],
 ]) {
   test('macOS packaged resources ' + (expected ? 'reject ' : 'accept ') + label, async (t) => {
     const fixture = await createInspectableZipFixture(t, { ...overrides, linkFramework: false })
     const check = verifyZipApplication(fixture.zipPath, 'arm64', {
       expectedCertificateSha256: crypto.createHash('sha256').update(fixture.certificate).digest('hex'),
       expectedVersion: '1.2.3',
+      codexhostManifest: fixture.codexhostManifest,
       commandRunner: inspectableZipCommandRunner(fixture.sourceApp, fixture.certificate, fixture.infoPlist),
     })
     if (expected) return assert.rejects(check, expected)
     const result = await check
-    assert.equal(result.thirdPartyNoticeCount, Object.keys(RUNTIME_FILES).length)
+    assert.equal(result.thirdPartyNoticeCount, Object.keys(RUNTIME_FILES).length + FIXTURE_CODEXHOST_NOTICE_COUNT)
     assert.equal(result.releaseNotesCount, 0)
     assert.ok(result.imageUpscaleRuntimeFiles > 0)
+    assert.equal(result.codexhostWorkerBytes, Buffer.byteLength(FIXTURE_CODEXHOST_WORKER))
     assert.equal(result.orcaWorkbenchFiles, 2)
   })
 }

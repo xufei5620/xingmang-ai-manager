@@ -140,6 +140,8 @@ export interface DeepSeekIsolationOptions {
   readonly agentPreset?: string;
   readonly dshHomeDir?: string;
   readonly dshHomeRoot?: string;
+  readonly sessionsDir?: string;
+  readonly patchFilename?: string;
   readonly mcpServers?: Readonly<Record<string, DeepSeekMcpServerConfig>>;
   readonly allowedTools?: readonly string[];
   readonly customProvider?: DeepSeekCustomProviderConfig;
@@ -166,6 +168,16 @@ function assertValidServerName(serverName: string): void {
   if (!SERVER_NAME_PATTERN.test(serverName)) {
     throw new Error(`DeepSeek isolation invalid MCP server name: ${JSON.stringify(serverName)}`);
   }
+}
+
+const PATCH_FILENAME_PATTERN = /^xingmang-isolation(?:-[A-Za-z0-9._-]+)?\.patch\.yml$/u;
+const STALE_PATCH_FILENAME_PATTERN = /^xingmang-isolation(?:-[A-Za-z0-9._-]+)?\.patch\.ya?ml$/u;
+
+function assertValidPatchFilename(value: string): string {
+  if (!PATCH_FILENAME_PATTERN.test(value) || value.includes("..")) {
+    throw new Error(`DeepSeek isolation invalid patchFilename: ${JSON.stringify(value)}`);
+  }
+  return value;
 }
 
 function assertValidId(value: string, label: string): void {
@@ -221,6 +233,20 @@ export function buildDeepSeekIsolationPatchYaml(options: DeepSeekIsolationOption
     id: "system-prompt",
     config: { personaPrefix: systemPromptPrefix },
   });
+  // Keep dsh-api-session-controller satisfied via ctx.sessionQuery without loading node:sqlite or writing SQLite on disk.
+  patchRows.push({
+    id: "session-query-sqlite",
+    disabled: false,
+    config: { path: ":memory:", openAt: "never" },
+  });
+  if (options.sessionsDir !== undefined && options.sessionsDir.trim() !== "") {
+    assertValidId(options.sessionsDir, "sessionsDir");
+    patchRows.push({
+      id: "session-persistence-jsonl",
+      disabled: false,
+      config: { root: options.sessionsDir },
+    });
+  }
 
   const defaultModel =
     options.defaultModel ??
@@ -390,6 +416,37 @@ function resolveMcpToolCallTimeoutMs(value: number | undefined): number {
   return renderYamlDocument(patchRows);
 }
 
+export async function cleanupStaleDeepSeekIsolationPatchesInDir(
+  directory: string,
+  options: { readonly shouldKeepFilename?: (filename: string) => boolean } = {},
+): Promise<string[]> {
+  let entries;
+  try {
+    entries = await readdir(directory, { withFileTypes: true });
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      return [];
+    }
+    return [];
+  }
+
+  const removed: string[] = [];
+  for (const entry of entries) {
+    if (!entry.isFile() && !entry.isSymbolicLink()) continue;
+    if (!STALE_PATCH_FILENAME_PATTERN.test(entry.name)) continue;
+    if (options.shouldKeepFilename?.(entry.name)) continue;
+    const candidate = join(directory, entry.name);
+    try {
+      await rm(candidate);
+      removed.push(candidate);
+    } catch {
+      // Skip ENOENT or transient lock so one occupied patch does not block worker startup.
+    }
+  }
+  return removed;
+}
+
 export async function cleanupStaleDeepSeekIsolationPatches(dshHomesRoot: string): Promise<string[]> {
   let entries;
   try {
@@ -405,13 +462,7 @@ export async function cleanupStaleDeepSeekIsolationPatches(dshHomesRoot: string)
   const removed: string[] = [];
   for (const entry of entries) {
     if (!entry.isDirectory()) continue;
-    const candidate = join(dshHomesRoot, entry.name, XINGMANG_DSH_PATCH_FILENAME);
-    try {
-      await rm(candidate);
-      removed.push(candidate);
-    } catch {
-      // Skip ENOENT or transient lock so one occupied patch does not block worker startup.
-    }
+    removed.push(...(await cleanupStaleDeepSeekIsolationPatchesInDir(join(dshHomesRoot, entry.name))));
   }
   return removed;
 }
@@ -419,6 +470,9 @@ export async function cleanupStaleDeepSeekIsolationPatches(dshHomesRoot: string)
 export async function prepareDeepSeekIsolation(
   options: DeepSeekIsolationOptions = {},
 ): Promise<DeepSeekIsolationHandle> {
+  const patchFilename = options.patchFilename
+    ? assertValidPatchFilename(options.patchFilename)
+    : XINGMANG_DSH_PATCH_FILENAME;
   let dshHome: string;
   let keepOnDispose: boolean;
   if (options.dshHomeDir) {
@@ -426,14 +480,14 @@ export async function prepareDeepSeekIsolation(
     await mkdir(dshHome, { recursive: true, mode: 0o700 });
     await chmod(dshHome, 0o700).catch(() => undefined);
     keepOnDispose = options.keepDshHomeOnDispose ?? true;
-    await rm(join(dshHome, XINGMANG_DSH_PATCH_FILENAME), { force: true }).catch(() => undefined);
+    await rm(join(dshHome, patchFilename), { force: true }).catch(() => undefined);
   } else {
     const root = options.dshHomeRoot ?? tmpdir();
     await mkdir(root, { recursive: true, mode: 0o700 });
     dshHome = await mkdtemp(join(root, "xingmang-dsh-home-"));
     keepOnDispose = options.keepDshHomeOnDispose ?? false;
   }
-  const patchPath = join(dshHome, XINGMANG_DSH_PATCH_FILENAME);
+  const patchPath = join(dshHome, patchFilename);
   const patchYaml = buildDeepSeekIsolationPatchYaml(options);
   await writeFile(patchPath, patchYaml, { encoding: "utf8", mode: 0o600 });
 

@@ -6,6 +6,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { ClaudeCodeAdapter } from "@codexhost/adapter-claude-code";
+import { withNodeRuntimeOnPath } from "@codexhost/harness-discovery";
 import {
   DEFAULT_DSH_MCP_TOOL_CALL_TIMEOUT_MS,
   DSH_DISABLED_PLUGIN_IDS,
@@ -14,6 +15,7 @@ import {
   XINGMANG_DSH_PATCH_FILENAME,
   buildDeepSeekIsolationPatchYaml,
   cleanupStaleDeepSeekIsolationPatches,
+  cleanupStaleDeepSeekIsolationPatchesInDir,
   prepareDeepSeekIsolation,
 } from "@codexhost/adapter-deepseek-harness";
 
@@ -305,6 +307,80 @@ test("vendor/codexhost source hygiene: zero shell:true, ComSpec, npx, or Claude 
     assert.equal(/shell:\s*true/u.test(text), false, `Forbidden shell:true in ${file}`);
     assert.equal(/\bComSpec\b/u.test(text), false, `Forbidden ComSpec in ${file}`);
     assert.equal(/CLAUDE_CODE_ENABLE_TODO_TOOLS/u.test(text), false, `Forbidden TODO env in ${file}`);
-    assert.equal(/deepSeekNpx/u.test(text), false, `Forbidden npx launcher in ${file}`);
+  assert.equal(/deepSeekNpx/u.test(text), false, `Forbidden npx launcher in ${file}`);
+  }
+});
+
+test("M1-22 Step 2: session-query-sqlite memory/openAt=never, shared sessionsDir, scoped patches, and Electron node PATH guard", async () => {
+  const sharedSessions = join(tmpdir(), "xm-shared-dsh-sessions");
+  const rows = parsePatchRows(
+    buildDeepSeekIsolationPatchYaml({
+      sessionsDir: sharedSessions,
+      allowedTools: ["mcp__xingmang__xingmang_list_files"],
+    }),
+  );
+  const sqliteRow = rows.find((row) => row.id === "session-query-sqlite");
+  assert.deepStrictEqual(sqliteRow, {
+    id: "session-query-sqlite",
+    disabled: false,
+    config: { path: ":memory:", openAt: "never" },
+  });
+  const jsonlRow = rows.find((row) => row.id === "session-persistence-jsonl");
+  assert.deepStrictEqual(jsonlRow, {
+    id: "session-persistence-jsonl",
+    disabled: false,
+    config: { root: sharedSessions },
+  });
+
+  // Scoped patch filename in a shared DSH_HOME keeps parallel sessions isolated from each other
+  const sharedHome = mkdtempSync(join(tmpdir(), "xm-dsh-shared-home-"));
+  const authMarker = join(sharedHome, "credentials.json");
+  writeFileSync(authMarker, "{\"account\":\"isolated\"}", "utf8");
+  try {
+    const h1 = await prepareDeepSeekIsolation({
+      dshHomeDir: sharedHome,
+      patchFilename: "xingmang-isolation-sess-1.patch.yml",
+      sessionsDir: sharedSessions,
+      allowedTools: ["tool_a"],
+    });
+    const h2 = await prepareDeepSeekIsolation({
+      dshHomeDir: sharedHome,
+      patchFilename: "xingmang-isolation-sess-2.patch.yml",
+      sessionsDir: sharedSessions,
+      allowedTools: ["tool_b"],
+    });
+    assert.equal(existsSync(h1.patchPath), true);
+    assert.equal(existsSync(h2.patchPath), true);
+    await h1.dispose();
+    assert.equal(existsSync(h1.patchPath), false);
+    assert.equal(existsSync(h2.patchPath), true);
+    assert.equal(existsSync(authMarker), true);
+    const cleaned = await cleanupStaleDeepSeekIsolationPatchesInDir(sharedHome);
+    assert.deepEqual(cleaned, [h2.patchPath]);
+    assert.equal(existsSync(authMarker), true);
+    await h2.dispose();
+  } finally {
+    rmSync(sharedHome, { recursive: true, force: true });
+  }
+
+  // Invalid patchFilename rejected
+  await assert.rejects(
+    () => prepareDeepSeekIsolation({ patchFilename: "../escape.patch.yml" }),
+    /invalid patchFilename/u,
+  );
+
+  // withNodeRuntimeOnPath skips Electron process.execPath when runtimeExecutable is omitted
+  const originalVersions = process.versions;
+  try {
+    Object.defineProperty(process, "versions", {
+      value: { ...originalVersions, electron: "43.0.0" },
+      configurable: true,
+    });
+    const omittedEnv = withNodeRuntimeOnPath({ PATH: "/usr/bin" }, undefined, "linux");
+    assert.equal(omittedEnv.PATH, "/usr/bin");
+    const explicitEnv = withNodeRuntimeOnPath({ PATH: "/usr/bin" }, "/opt/node22/bin/node", "linux");
+    assert.equal(explicitEnv.PATH, "/usr/bin:/opt/node22/bin");
+  } finally {
+    Object.defineProperty(process, "versions", { value: originalVersions, configurable: true });
   }
 });

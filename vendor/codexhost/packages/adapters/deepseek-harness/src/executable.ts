@@ -274,6 +274,7 @@ export function deepSeekEnvironment(
   command: string,
   environment: NodeJS.ProcessEnv,
   platform = process.platform,
+  nodeRuntimePath?: string,
 ): NodeJS.ProcessEnv {
   const pathFlavor = platform === "win32" ? path.win32 : path.posix;
   const key = Object.keys(environment).find((name) => name.toLowerCase() === "path") ?? "PATH";
@@ -293,7 +294,7 @@ export function deepSeekEnvironment(
   if (linkedDirectory && linkedDirectory !== directory) directories.unshift(linkedDirectory);
   return withNodeRuntimeOnPath(
     { ...environment, [key]: directories.join(pathFlavor.delimiter) },
-    process.execPath,
+    nodeRuntimePath,
     platform,
   );
 }

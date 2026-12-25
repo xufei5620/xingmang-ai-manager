@@ -342,6 +342,7 @@ describe('main process quit cleanup', () => {
         'accountRestoreRetry.dispose()',
         'unsubscribeWorkbenchState()',
         "void orcaWorkbenchHost.dispose().catch((error) => runtimeLog.exception('workbench', 'workbench.shutdown.failed', error))",
+        "void codexhostHost.dispose().catch((error) => runtimeLog.exception('codexhost', 'codexhost.shutdown.failed', error))",
         'business.chatService.dispose()',
         'business.imageService.cancelAll()',
         'business.canvasImageService.cancelAll()',
