@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -11,8 +12,10 @@ import {
   buildCodexhostWorkerEnvironment,
   CodexhostHostError,
   createCodexhostHost,
+  matchesTrackedChildIdentity,
   resolveCodexhostEngineExecutable,
   resolveCodexhostWorkerBundlePath,
+  resolveWindowsGitBashPath,
   type CodexhostHostEvent,
   type CodexhostWorkerProcess,
 } from './codexhost-host'
@@ -374,7 +377,7 @@ describe('codexhost-host', () => {
         typeof msg === 'object' && msg !== null && (msg as Record<string, unknown>).type === 'open',
     )!
     expect(openMsg.contextWindow).toBe(1_048_576)
-    expect(openMsg.maxTokens).toBe(8_192)
+    expect(openMsg.maxTokens).toBe(393_216)
     expect(openMsg.sessionScope).toBe('home')
     expect(openMsg.dshHomeDir).toBe(preparedDshHome)
     expect(openMsg.sessionsDir).toBe(preparedSessionsDir)
@@ -620,5 +623,691 @@ describe('codexhost-host', () => {
       'CodexHost worker 产物',
       { allowAsarInner: true },
     )).toThrowError(/硬链接/)
+  })
+
+  it('tracks real OS child processes across graceful exit, hung force-kill (<1.5s), and worker crash while refusing reused PIDs (2657-2)', async () => {
+    const isPidAlive = (pid: number): boolean => {
+      try {
+        process.kill(pid, 0)
+        return true
+      } catch (error) {
+        return (error as NodeJS.ErrnoException).code === 'EPERM'
+      }
+    }
+
+    const waitForPidDead = async (pid: number, timeoutMs = 2_000): Promise<boolean> => {
+      const deadline = Date.now() + timeoutMs
+      while (Date.now() < deadline) {
+        if (!isPidAlive(pid)) return true
+        await new Promise((r) => setTimeout(r, 30))
+      }
+      return !isPidAlive(pid)
+    }
+
+    const createRealWorkerBridge = (scriptPath: string, workerMode: string): {
+      forkWorker: () => CodexhostWorkerProcess
+      spawnedChildPids: number[]
+      workerPids: number[]
+    } => {
+      const spawnedChildPids: number[] = []
+      const workerPids: number[] = []
+      const forkWorker = (): CodexhostWorkerProcess => {
+        const proc = spawn(process.execPath, [scriptPath, workerMode], {
+          stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
+          windowsHide: true,
+        })
+        if (proc.pid) workerPids.push(proc.pid)
+        const emitter = new EventEmitter() as CodexhostWorkerProcess & EventEmitter & {
+          stdout: PassThrough
+          stderr: PassThrough
+        }
+        const wrapped: CodexhostWorkerProcess = {
+          get pid() {
+            return proc.pid
+          },
+          stdout: proc.stdout,
+          stderr: proc.stderr,
+          postMessage(msg: unknown) {
+            if (proc.connected) {
+              proc.send(msg as Record<string, unknown>)
+            }
+          },
+          kill() {
+            return proc.kill('SIGKILL')
+          },
+          on(event: string, listener: (...args: any[]) => void) {
+            emitter.on(event, listener)
+            return wrapped
+          },
+          off(event: string, listener: (...args: any[]) => void) {
+            emitter.off(event, listener)
+            return wrapped
+          },
+          removeListener(event: string, listener: (...args: any[]) => void) {
+            emitter.removeListener(event, listener)
+            return wrapped
+          },
+        }
+        proc.on('message', (payload: unknown) => {
+          const rec = payload as Record<string, unknown>
+          if (rec?.type === 'childProcess' && rec.phase === 'spawned' && typeof rec.pid === 'number') {
+            spawnedChildPids.push(rec.pid)
+          }
+          emitter.emit('message', { data: payload })
+        })
+        proc.on('exit', (code) => {
+          emitter.emit('exit', code ?? 1)
+        })
+        return wrapped
+      }
+      return { forkWorker, spawnedChildPids, workerPids }
+    }
+
+    const work = makeTempDir('codexhost-2657-2-')
+    const appRoot = path.join(work, 'app')
+    const stateDir = path.join(work, 'state')
+    const fakeWorkerScript = path.join(work, 'fake-worker.cjs')
+    const fakeChildScript = path.join(work, 'fake-child.cjs')
+    fs.mkdirSync(path.join(appRoot, 'dist-codexhost'), { recursive: true })
+    fs.mkdirSync(stateDir, { recursive: true })
+    fs.writeFileSync(path.join(appRoot, 'dist-codexhost', 'worker.cjs'), '// stub\n', 'utf8')
+    fs.writeFileSync(fakeChildScript, 'setInterval(() => {}, 5000);\n', 'utf8')
+    fs.writeFileSync(
+      fakeWorkerScript,
+      [
+        'const { spawn } = require("node:child_process");',
+        'const mode = process.argv[2];',
+        'const childScript = ' + JSON.stringify(fakeChildScript) + ';',
+        'const children = [];',
+        'const spawnEngineChild = (engine, sessionId) => {',
+        '  const detached = process.platform !== "win32";',
+        '  const child = spawn(process.execPath, [childScript, engine], { detached, stdio: "ignore", windowsHide: true });',
+        '  child.unref();',
+        '  children.push(child);',
+        '  process.send({ type: "childProcess", phase: "spawned", pid: child.pid, engine, detached, command: process.execPath, startedAtMs: Date.now(), sessionId });',
+        '  child.once("exit", () => {',
+        '    process.send({ type: "childProcess", phase: "exited", pid: child.pid, engine, detached, command: process.execPath, startedAtMs: Date.now(), sessionId });',
+        '  });',
+        '  return child;',
+        '};',
+        'process.send({ type: "ready", pid: process.pid });',
+        'process.on("message", (msg) => {',
+        '  if (!msg || typeof msg !== "object") return;',
+        '  if (msg.type === "open") {',
+        '    spawnEngineChild(msg.engine || "claude", msg.sessionId);',
+        '    process.send({ type: "done", requestId: msg.id, command: "open", sessionId: msg.sessionId, result: { sessionId: msg.sessionId, engine: msg.engine || "claude", profile: "default" } });',
+        '    if (mode === "crash-after-open") {',
+        '      setTimeout(() => process.exit(137), 50);',
+        '    }',
+        '    return;',
+        '  }',
+        '  if (msg.type === "shutdown") {',
+        '    if (mode === "hang-shutdown") return;',
+        '    for (const child of children) {',
+        '      try { if (process.platform !== "win32") process.kill(-child.pid, "SIGKILL"); else child.kill("SIGKILL"); } catch {}',
+        '    }',
+        '    setTimeout(() => {',
+        '      process.send({ type: "shutdown-ack", id: msg.id });',
+        '      process.exit(0);',
+        '    }, 40);',
+        '  }',
+        '});',
+      ].join('\n'),
+      'utf8',
+    )
+
+    const cleanTrackedLeftovers: number[] = []
+    try {
+      // Scenario 1: graceful shutdown leaves 0 child processes and completes fast
+      const bridge1 = createRealWorkerBridge(fakeWorkerScript, 'graceful')
+      const host1 = createCodexhostHost({
+        appRoot,
+        stateDir,
+        windowsCliExecution: { mode: 'same-user', elapsedMs: 1, highIntegrity: false },
+        forkWorker: bridge1.forkWorker,
+        resolveClaudeCommand: async () => ({ executable: process.execPath, argv: [] }),
+        resolveHarnessLaunch: async () => ({ nodeExecutable: process.execPath, entrypoint: fakeChildScript }),
+      })
+      await host1.open({ sessionId: 'g-claude', engine: 'claude', cwd: work })
+      await host1.open({ sessionId: 'g-dsh', engine: 'deepseek', cwd: work })
+      cleanTrackedLeftovers.push(...bridge1.spawnedChildPids)
+      expect(bridge1.spawnedChildPids.length).toBe(2)
+      const gStart = Date.now()
+      await host1.dispose()
+      expect(Date.now() - gStart).toBeLessThan(1_500)
+      for (const pid of bridge1.spawnedChildPids) {
+        expect(await waitForPidDead(pid)).toBe(true)
+      }
+
+      // Scenario 2: worker hangs on shutdown -> host force-kills both detached children under 1.5s using real default inspector+killer
+      const bridge2 = createRealWorkerBridge(fakeWorkerScript, 'hang-shutdown')
+      const host2 = createCodexhostHost({
+        appRoot,
+        stateDir,
+        windowsCliExecution: { mode: 'same-user', elapsedMs: 1, highIntegrity: false },
+        forkWorker: bridge2.forkWorker,
+        resolveClaudeCommand: async () => ({ executable: process.execPath, argv: [] }),
+        resolveHarnessLaunch: async () => ({ nodeExecutable: process.execPath, entrypoint: fakeChildScript }),
+      })
+      await host2.open({ sessionId: 'h-claude', engine: 'claude', cwd: work })
+      await host2.open({ sessionId: 'h-dsh', engine: 'deepseek', cwd: work })
+      cleanTrackedLeftovers.push(...bridge2.spawnedChildPids)
+      expect(bridge2.spawnedChildPids.length).toBe(2)
+      const fStart = Date.now()
+      await host2.dispose()
+      expect(Date.now() - fStart).toBeLessThan(1_500)
+      for (const pid of bridge2.spawnedChildPids) {
+        expect(await waitForPidDead(pid)).toBe(true)
+      }
+
+      // Scenario 3: worker crashes leaving detached child orphaned -> host cleans up orphaned child
+      const bridge3 = createRealWorkerBridge(fakeWorkerScript, 'crash-after-open')
+      const host3 = createCodexhostHost({
+        appRoot,
+        stateDir,
+        windowsCliExecution: { mode: 'same-user', elapsedMs: 1, highIntegrity: false },
+        forkWorker: bridge3.forkWorker,
+        resolveClaudeCommand: async () => ({ executable: process.execPath, argv: [] }),
+      })
+      const crashedEvents: CodexhostHostEvent[] = []
+      host3.subscribe((evt) => crashedEvents.push(evt))
+      await host3.open({ sessionId: 'c-claude', engine: 'claude', cwd: work })
+      cleanTrackedLeftovers.push(...bridge3.spawnedChildPids)
+      await vi.waitFor(() => {
+        expect(crashedEvents.some((e) => e.type === 'workerCrashed')).toBe(true)
+      })
+      await host3.dispose()
+      for (const pid of bridge3.spawnedChildPids) {
+        expect(await waitForPidDead(pid)).toBe(true)
+      }
+
+      // Scenario 4: PID reuse identity checks reject stale startTimeId, mismatched command, or missing identity fields
+      const childMeta = {
+        pid: 99123,
+        engine: 'claude' as const,
+        detached: true,
+        command: process.execPath,
+        startedAtMs: 1_750_000_000_000,
+      }
+      expect(matchesTrackedChildIdentity(childMeta, {
+        pid: 99123,
+        exists: true,
+        startTimeId: '1750000001000',
+        commandLine: process.execPath,
+      })).toBe(true)
+      expect(matchesTrackedChildIdentity(childMeta, {
+        pid: 99123,
+        exists: true,
+        startTimeId: '1750000060000',
+        commandLine: process.execPath,
+      })).toBe(false)
+      expect(matchesTrackedChildIdentity(childMeta, {
+        pid: 99123,
+        exists: true,
+        startTimeId: '1750000001000',
+        commandLine: 'unrelated-app.exe --daemon',
+      })).toBe(false)
+      expect(matchesTrackedChildIdentity(childMeta, {
+        pid: 99123,
+        exists: true,
+      })).toBe(false)
+
+      // Host must never kill an unrelated live PID on mismatch
+      const bystander = spawn(process.execPath, [fakeChildScript], { stdio: 'ignore', windowsHide: true })
+      try {
+        const killSpy = vi.fn()
+        let hostChild!: MockUtilityChild
+        const hostReuse = createCodexhostHost({
+          appRoot,
+          stateDir,
+          windowsCliExecution: { mode: 'same-user', elapsedMs: 1, highIntegrity: false },
+          forkWorker: () => {
+            hostChild = new MockUtilityChild(90500)
+            hostChild.postMessage = (msg: unknown) => {
+              hostChild.sentMessages.push(msg)
+              const req = msg as Record<string, unknown>
+              if (req.type === 'shutdown') {
+                hostChild.emitWorkerMessage({ type: 'shutdown-ack', id: req.id })
+                hostChild.emit('exit', 0)
+              }
+            }
+            queueMicrotask(() => hostChild.emitReady())
+            return hostChild
+          },
+          inspectProcessIdentity: async (pid) => ({
+            pid,
+            exists: true,
+            startTimeId: '1000000000000',
+            commandLine: 'other-unrelated-tool.exe',
+          }),
+          killTrackedChild: killSpy,
+        })
+        await hostReuse.ping().catch(() => undefined)
+        hostChild.emitWorkerMessage({
+          type: 'childProcess',
+          phase: 'spawned',
+          pid: bystander.pid!,
+          engine: 'claude',
+          detached: false,
+          command: 'claude.exe',
+          startedAtMs: Date.now(),
+        })
+        await hostReuse.dispose()
+        expect(killSpy).not.toHaveBeenCalled()
+        expect(isPidAlive(bystander.pid!)).toBe(true)
+      } finally {
+        try { bystander.kill('SIGKILL') } catch {}
+      }
+    } finally {
+      for (const pid of cleanTrackedLeftovers) {
+        try { process.kill(pid, 'SIGKILL') } catch {}
+      }
+    }
+  })
+
+  it('dispatches stop for aborted/timed-out send and close for aborted/timed-out open & resume without further upstream commands (2657-3)', async () => {
+    const { appRoot, stateDir, workDir } = createFixtureDirs()
+    const releaseSpies: Array<ReturnType<typeof vi.fn<() => Promise<void>>>> = []
+    let workerChild!: MockUtilityChild
+
+    const host = createCodexhostHost({
+      appRoot,
+      stateDir,
+      windowsCliExecution: { mode: 'same-user', elapsedMs: 1, highIntegrity: false },
+      forkWorker: () => {
+        workerChild = new MockUtilityChild(91001)
+        workerChild.postMessage = (msg: unknown) => {
+          workerChild.sentMessages.push(msg)
+          const req = msg as Record<string, unknown>
+          if (req.type === 'ping') {
+            queueMicrotask(() => workerChild.emitWorkerMessage({
+              type: 'pong',
+              id: req.id,
+              pid: workerChild.pid,
+              uptimeMs: 1,
+              activeSessions: 0,
+            }))
+          } else if (req.type === 'shutdown') {
+            workerChild.emitWorkerMessage({ type: 'shutdown-ack', id: req.id })
+            workerChild.emit('exit', 0)
+          }
+        }
+        queueMicrotask(() => workerChild.emitReady())
+        return workerChild
+      },
+      resolveClaudeCommand: async () => {
+        const release = vi.fn(async () => undefined)
+        releaseSpies.push(release)
+        return { executable: process.execPath, argv: [], release }
+      },
+    })
+
+    await host.ping()
+
+    // 1. Aborted send -> emits stop for sessionId
+    const sendAbort = new AbortController()
+    const sendPromise = host.send({
+      sessionId: 'sess-abort-send',
+      text: 'long query',
+      signal: sendAbort.signal,
+    })
+    await vi.waitFor(() => {
+      expect(workerChild.sentMessages.some((m) => (m as Record<string, unknown>).type === 'send')).toBe(true)
+    })
+    sendAbort.abort()
+    await expect(sendPromise).rejects.toMatchObject({ code: 'workerTimeout' })
+    expect(workerChild.sentMessages.some((m) => {
+      const r = m as Record<string, unknown>
+      return r.type === 'stop' && r.sessionId === 'sess-abort-send'
+    })).toBe(true)
+
+    // 2. Timed-out send -> emits stop
+    await expect(host.send({
+      sessionId: 'sess-timeout-send',
+      text: 'timeout query',
+      timeoutMs: 25,
+    })).rejects.toMatchObject({ code: 'workerTimeout' })
+    expect(workerChild.sentMessages.some((m) => {
+      const r = m as Record<string, unknown>
+      return r.type === 'stop' && r.sessionId === 'sess-timeout-send'
+    })).toBe(true)
+
+    // 3. Aborted open (even when sessionId omitted by caller) -> generates sessionId and emits close(sessionId) + releases resource
+    const openAbort = new AbortController()
+    const openPromise = host.open({
+      engine: 'claude',
+      cwd: workDir,
+      signal: openAbort.signal,
+    })
+    await vi.waitFor(() => {
+      expect(workerChild.sentMessages.some((m) => (m as Record<string, unknown>).type === 'open')).toBe(true)
+    })
+    const openSent = workerChild.sentMessages.find((m) => (m as Record<string, unknown>).type === 'open') as Record<string, unknown>
+    expect(typeof openSent.sessionId).toBe('string')
+    openAbort.abort()
+    await expect(openPromise).rejects.toMatchObject({ code: 'workerTimeout' })
+    expect(workerChild.sentMessages.some((m) => {
+      const r = m as Record<string, unknown>
+      return r.type === 'close' && r.sessionId === openSent.sessionId
+    })).toBe(true)
+    expect(releaseSpies[0]).toHaveBeenCalledTimes(1)
+
+    // 4. Timed-out resume -> emits close(sessionId) + releases resource
+    await expect(host.resume({
+      sessionId: 'sess-timeout-resume',
+      engine: 'claude',
+      cwd: workDir,
+      requestTimeoutMs: 25,
+    })).rejects.toMatchObject({ code: 'workerTimeout' })
+    expect(workerChild.sentMessages.some((m) => {
+      const r = m as Record<string, unknown>
+      return r.type === 'close' && r.sessionId === 'sess-timeout-resume'
+    })).toBe(true)
+    expect(releaseSpies[1]).toHaveBeenCalledTimes(1)
+    expect(host.getState().activeSessions).toEqual([])
+
+    const countBeforeEnd = workerChild.sentMessages.length
+    await new Promise((r) => setTimeout(r, 40))
+    expect(workerChild.sentMessages.length).toBe(countBeforeEnd)
+
+    await host.dispose()
+  })
+
+  it('aborts in-flight open and resume at every await gate when quiesce switches accounts, without spawning worker or posting commands (2657-4)', async () => {
+    const createDeferred = <T>() => {
+      let resolve!: (value: T) => void
+      const promise = new Promise<T>((res) => {
+        resolve = res
+      })
+      return { promise, resolve }
+    }
+
+    for (const op of ['open', 'resume'] as const) {
+      for (const gate of ['ordinaryUser', 'harnessDirs', 'resolveExe', 'ensureWorker'] as const) {
+        const { appRoot, stateDir, workDir } = createFixtureDirs()
+        const ordinaryGate = createDeferred<{ mode: 'same-user'; elapsedMs: number; highIntegrity: boolean }>()
+        const dirsGate = createDeferred<{ dshHome: string; sessionsDirectory: string; sessionArgs: string[] }>()
+        const exeGate = createDeferred<{ executable: string; argv: readonly string[]; release: () => Promise<void> }>()
+        const releaseSpy = vi.fn(async () => undefined)
+        const forkSpy = vi.fn()
+        let ordinaryCalls = 0
+        let harnessEntered = false
+        let exeEntered = false
+
+        const host = createCodexhostHost({
+          appRoot,
+          stateDir,
+          resolveWindowsExecution: async () => {
+            ordinaryCalls += 1
+            if (gate === 'ordinaryUser' && ordinaryCalls === 1) {
+              return await ordinaryGate.promise
+            }
+            if (gate === 'ensureWorker' && ordinaryCalls >= 2) {
+              return await ordinaryGate.promise
+            }
+            return { mode: 'same-user', elapsedMs: 1, highIntegrity: false }
+          },
+          prepareHarnessDirs: async () => {
+            if (gate === 'harnessDirs') {
+              harnessEntered = true
+              return await dirsGate.promise
+            }
+            const dshHome = path.join(stateDir, 'dsh-home')
+            const sessionsDirectory = path.join(stateDir, 'dsh-sessions')
+            fs.mkdirSync(dshHome, { recursive: true })
+            fs.mkdirSync(sessionsDirectory, { recursive: true })
+            return { dshHome, sessionsDirectory, sessionArgs: [] }
+          },
+          resolveClaudeCommand: async () => {
+            if (gate === 'resolveExe') {
+              exeEntered = true
+              return await exeGate.promise
+            }
+            return { executable: process.execPath, argv: [], release: releaseSpy }
+          },
+          resolveHarnessLaunch: async () => ({
+            nodeExecutable: process.execPath,
+            entrypoint: path.join(workDir, 'dsh-bin.js'),
+          }),
+          forkWorker: () => {
+            forkSpy()
+            return new MockUtilityChild(92000)
+          },
+        })
+
+        const isDeepseekGate = gate === 'harnessDirs'
+        const promise = op === 'open'
+          ? host.open({
+              sessionId: `g4-${op}-${gate}`,
+              engine: isDeepseekGate ? 'deepseek' : 'claude',
+              cwd: workDir,
+              sessionScope: 'home',
+              harnessAccount: {
+                userDataPath: stateDir,
+                owner: { realmId: 'xm-account', userId: '1' },
+                source: 'xingmang-account',
+                isCurrent: () => true,
+              },
+            })
+          : host.resume({
+              sessionId: `g4-${op}-${gate}`,
+              engine: isDeepseekGate ? 'deepseek' : 'claude',
+              cwd: workDir,
+              sessionScope: 'home',
+              harnessAccount: {
+                userDataPath: stateDir,
+                owner: { realmId: 'xm-account', userId: '1' },
+                source: 'xingmang-account',
+                isCurrent: () => true,
+              },
+            })
+
+        await vi.waitFor(() => {
+          if (gate === 'ordinaryUser') expect(ordinaryCalls).toBeGreaterThanOrEqual(1)
+          else if (gate === 'harnessDirs') expect(harnessEntered).toBe(true)
+          else if (gate === 'resolveExe') expect(exeEntered).toBe(true)
+          else expect(ordinaryCalls).toBeGreaterThanOrEqual(2)
+        })
+        const quiescePromise = host.quiesce()
+
+        ordinaryGate.resolve({ mode: 'same-user', elapsedMs: 1, highIntegrity: false })
+        const dshHome = path.join(stateDir, 'dsh-home')
+        const sessionsDirectory = path.join(stateDir, 'dsh-sessions')
+        fs.mkdirSync(dshHome, { recursive: true })
+        fs.mkdirSync(sessionsDirectory, { recursive: true })
+        dirsGate.resolve({ dshHome, sessionsDirectory, sessionArgs: [] })
+        exeGate.resolve({ executable: process.execPath, argv: [], release: releaseSpy })
+
+        await quiescePromise
+        const caught = await promise.then(
+          () => null,
+          (err: unknown) => err,
+        )
+        expect(caught).toBeInstanceOf(CodexhostHostError)
+        expect((caught as CodexhostHostError).code).toBe('accountSwitched')
+        expect((caught as CodexhostHostError).message).toContain('账号已切换')
+        expect(forkSpy).not.toHaveBeenCalled()
+        if (gate === 'resolveExe' || gate === 'ensureWorker') {
+          if (!isDeepseekGate) expect(releaseSpy).toHaveBeenCalled()
+        }
+        await host.dispose()
+      }
+    }
+  })
+
+  it('keeps a no-op error listener attached after detachListeners so late worker errors never crash host (2657-5)', async () => {
+    const { appRoot, stateDir } = createFixtureDirs()
+    let child!: MockUtilityChild
+    const host = createCodexhostHost({
+      appRoot,
+      stateDir,
+      windowsCliExecution: { mode: 'same-user', elapsedMs: 1, highIntegrity: false },
+      forkWorker: () => {
+        child = new MockUtilityChild(93001)
+        child.postMessage = (msg: unknown) => {
+          const req = msg as Record<string, unknown>
+          if (req.type === 'ping') {
+            queueMicrotask(() => child.emitWorkerMessage({ type: 'pong', id: req.id, pid: child.pid, uptimeMs: 1, activeSessions: 0 }))
+          } else if (req.type === 'shutdown') {
+            child.emitWorkerMessage({ type: 'shutdown-ack', id: req.id })
+            child.emit('exit', 0)
+          }
+        }
+        queueMicrotask(() => child.emitReady())
+        return child
+      },
+    })
+
+    await host.ping()
+    await host.quiesce()
+    expect(() => {
+      child.emit('error', 'late-pipe-error', 'unknown', 'pipe closed after shutdown')
+    }).not.toThrow()
+    await host.dispose()
+  })
+
+  it('resolves symlink executables safely, allows npm hardlink executables, and rejects directories, .cmd, and dangling links (2657-8)', async () => {
+    const dir = makeTempDir('codexhost-exe-resolve-')
+    const realBinDir = path.join(dir, 'real-share', 'versions')
+    const linkBinDir = path.join(dir, 'local-bin')
+    fs.mkdirSync(realBinDir, { recursive: true })
+    fs.mkdirSync(linkBinDir, { recursive: true })
+
+    const realExe = path.join(realBinDir, process.platform === 'win32' ? 'claude-real.exe' : 'claude-real')
+    fs.writeFileSync(realExe, 'binary-stub', 'utf8')
+
+    // Directory cannot pass as executable
+    await expect(resolveCodexhostEngineExecutable('claude', {
+      platform: process.platform,
+      resolveClaudeCommand: async () => ({ executable: realBinDir, argv: [] }),
+    })).rejects.toMatchObject({ code: 'executableInvalid' })
+
+    // Package managers / @anthropic-ai/claude-code install.cjs link optional native binaries via hardlink (nlink === 2): must succeed
+    const hardlinkExe = path.join(linkBinDir, process.platform === 'win32' ? 'claude-hard.exe' : 'claude-hard')
+    fs.linkSync(realExe, hardlinkExe)
+    const resolvedHardlink = await resolveCodexhostEngineExecutable('claude', {
+      platform: process.platform,
+      resolveClaudeCommand: async () => ({ executable: hardlinkExe, argv: [] }),
+    })
+    expect(resolvedHardlink.command).toBe(fs.realpathSync.native(hardlinkExe))
+
+    // Windows batch extensions must be rejected
+    const cmdFile = path.join(realBinDir, 'evil.cmd')
+    fs.writeFileSync(cmdFile, '@echo off\n', 'utf8')
+    await expect(resolveCodexhostEngineExecutable('claude', {
+      platform: 'win32',
+      resolveClaudeCommand: async () => ({ executable: cmdFile, argv: [] }),
+    })).rejects.toMatchObject({ code: 'executableInvalid' })
+
+    // Symlink resolution assertions (skipped on unprivileged Windows hosts lacking SeCreateSymbolicLinkPrivilege)
+    const validLink = path.join(linkBinDir, process.platform === 'win32' ? 'claude.exe' : 'claude')
+    let canSymlink = true
+    try {
+      fs.symlinkSync(realExe, validLink)
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (process.platform === 'win32' && (code === 'EPERM' || code === 'EACCES')) {
+        canSymlink = false
+      } else {
+        throw error
+      }
+    }
+
+    if (canSymlink) {
+      const resolvedValid = await resolveCodexhostEngineExecutable('claude', {
+        platform: process.platform,
+        resolveClaudeCommand: async () => ({ executable: validLink, argv: [] }),
+      })
+      expect(resolvedValid.command).toBe(fs.realpathSync.native(realExe))
+
+      const danglingLink = path.join(linkBinDir, 'dangling-claude')
+      fs.symlinkSync(path.join(realBinDir, 'does-not-exist'), danglingLink)
+      await expect(resolveCodexhostEngineExecutable('claude', {
+        platform: process.platform,
+        resolveClaudeCommand: async () => ({ executable: danglingLink, argv: [] }),
+      })).rejects.toMatchObject({ code: 'executableInvalid' })
+
+      const dirLink = path.join(linkBinDir, 'dir-link')
+      fs.symlinkSync(realBinDir, dirLink, process.platform === 'win32' ? 'junction' : undefined)
+      await expect(resolveCodexhostEngineExecutable('claude', {
+        platform: process.platform,
+        resolveClaudeCommand: async () => ({ executable: dirLink, argv: [] }),
+      })).rejects.toMatchObject({ code: 'executableInvalid' })
+
+      if (process.platform === 'win32') {
+        const cmdLink = path.join(linkBinDir, 'to-cmd.exe')
+        fs.symlinkSync(cmdFile, cmdLink)
+        await expect(resolveCodexhostEngineExecutable('claude', {
+          platform: 'win32',
+          resolveClaudeCommand: async () => ({ executable: cmdLink, argv: [] }),
+        })).rejects.toMatchObject({ code: 'executableInvalid' })
+      }
+    }
+  })
+
+  it('resolves validated Windows CLAUDE_CODE_GIT_BASH_PATH without widening worker PATH (2657-10)', () => {
+    const dir = makeTempDir('codexhost-git-bash-')
+    const customGitCmd = path.join(dir, 'CustomDriveGit', 'cmd')
+    const customGitBin = path.join(dir, 'CustomDriveGit', 'bin')
+    const customBash = path.join(customGitBin, 'bash.exe')
+    const wslTrapDir = path.join(dir, 'FakeSystem32')
+    const wslTrapBash = path.join(wslTrapDir, 'bash.exe')
+    fs.mkdirSync(customGitCmd, { recursive: true })
+    fs.mkdirSync(customGitBin, { recursive: true })
+    fs.mkdirSync(wslTrapDir, { recursive: true })
+    fs.writeFileSync(path.join(customGitCmd, 'git.exe'), 'git-stub', 'utf8')
+    fs.writeFileSync(customBash, 'bash-stub', 'utf8')
+    fs.writeFileSync(wslTrapBash, 'wsl-trap', 'utf8')
+
+    // Non-win32 returns undefined
+    expect(resolveWindowsGitBashPath({ PATH: customGitCmd }, 'linux')).toBeUndefined()
+
+    // Discovers non-default Git\bin\bash.exe via git.exe in PATH while keeping worker PATH minimal
+    const env = buildCodexhostWorkerEnvironment({
+      stateDir: path.join(dir, 'state'),
+      platform: 'win32',
+      baseEnv: {
+        SystemRoot: 'C:\\Windows',
+        PATH: `${wslTrapDir};${customGitCmd}`,
+      },
+    })
+    expect(env.PATH).toBe('C:\\Windows\\System32;C:\\Windows')
+    expect(env.CLAUDE_CODE_GIT_BASH_PATH?.toLowerCase()).toBe(fs.realpathSync.native(customBash).toLowerCase())
+
+    // Explicit valid CLAUDE_CODE_GIT_BASH_PATH wins; invalid hardlink/non-bash falls back safely
+    const explicitBash = path.join(dir, 'ExplicitGit', 'usr', 'bin', 'bash.exe')
+    fs.mkdirSync(path.dirname(explicitBash), { recursive: true })
+    fs.writeFileSync(explicitBash, 'explicit-bash', 'utf8')
+    expect(resolveWindowsGitBashPath({
+      CLAUDE_CODE_GIT_BASH_PATH: explicitBash,
+      PATH: customGitCmd,
+    }, 'win32')?.toLowerCase()).toBe(fs.realpathSync.native(explicitBash).toLowerCase())
+
+    const nonBashExe = path.join(dir, 'Invalid', 'not-bash.exe')
+    fs.mkdirSync(path.dirname(nonBashExe), { recursive: true })
+    fs.writeFileSync(nonBashExe, 'not-bash', 'utf8')
+    expect(resolveWindowsGitBashPath({
+      CLAUDE_CODE_GIT_BASH_PATH: nonBashExe,
+    }, 'win32')).toBeUndefined()
+
+    const cmdBash = path.join(dir, 'InvalidCmd', 'bash.exe.cmd')
+    fs.mkdirSync(path.dirname(cmdBash), { recursive: true })
+    fs.writeFileSync(cmdBash, '@echo off\n', 'utf8')
+    expect(resolveWindowsGitBashPath({
+      CLAUDE_CODE_GIT_BASH_PATH: cmdBash,
+    }, 'win32')).toBeUndefined()
+
+    expect(resolveWindowsGitBashPath({
+      CLAUDE_CODE_GIT_BASH_PATH: path.join(dir, 'Missing', 'bash.exe'),
+    }, 'win32')).toBeUndefined()
+
+    // LocalAppData\Programs\Git fallback works too
+    const localAppData = path.join(dir, 'LocalApp')
+    const userBash = path.join(localAppData, 'Programs', 'Git', 'usr', 'bin', 'bash.exe')
+    fs.mkdirSync(path.dirname(userBash), { recursive: true })
+    fs.writeFileSync(userBash, 'user-bash', 'utf8')
+    expect(resolveWindowsGitBashPath({
+      LocalAppData: localAppData,
+    }, 'win32')?.toLowerCase()).toBe(fs.realpathSync.native(userBash).toLowerCase())
   })
 })

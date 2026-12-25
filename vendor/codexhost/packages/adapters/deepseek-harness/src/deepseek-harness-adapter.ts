@@ -16,6 +16,7 @@ import {
   hasDeepSeekModernAuthenticationFingerprint,
   parseDeepSeekEndpoint,
   probeDeepSeekExecutableGeneration,
+  type DeepSeekChildProcessEvent,
   type DeepSeekExecutableGeneration,
   type ProbeDeepSeekGenerationOptions,
 } from "./generation-selector.js";
@@ -40,6 +41,7 @@ export interface DeepSeekHarnessAdapterOptions {
   readonly closeTimeoutMs?: number;
   readonly idleCloseMs?: number;
   readonly toolOutputLimit?: number;
+  readonly onChildProcess?: (event: DeepSeekChildProcessEvent) => void;
 }
 
 export interface DeepSeekHarnessAdapterDependencies {
@@ -244,6 +246,7 @@ export class DeepSeekHarnessAdapter implements HarnessAdapter {
         ...(this.#options.commandArguments ? { commandArguments: this.#options.commandArguments } : {}),
         ...(this.#options.nodeRuntimePath ? { nodeRuntimePath: this.#options.nodeRuntimePath } : {}),
         ...(this.#options.environment ? { environment: this.#options.environment } : {}),
+        ...(this.#options.onChildProcess ? { onChildProcess: this.#options.onChildProcess } : {}),
         signal,
       });
     } catch (error) {
@@ -571,6 +574,7 @@ function modernOptions(
     ...(options.closeTimeoutMs === undefined ? {} : { closeTimeoutMs: options.closeTimeoutMs }),
     ...(options.idleCloseMs === undefined ? {} : { idleCloseMs: options.idleCloseMs }),
     ...(options.toolOutputLimit === undefined ? {} : { toolOutputLimit: options.toolOutputLimit }),
+    ...(options.onChildProcess ? { onChildProcess: options.onChildProcess } : {}),
   };
 }
 

@@ -168,6 +168,13 @@ const BASE_ALLOWED_INHERITED_ENV_KEYS = new Set([
   "no_proxy",
 ]);
 
+interface OpeningSession {
+  readonly sessionId: string;
+  readonly dshHomeDir?: string;
+  adapter?: HarnessAdapter;
+  cancelled: boolean;
+}
+
 const WINDOWS_ALLOWED_INHERITED_ENV_KEYS = new Set([
   "systemroot",
   "windir",
@@ -189,6 +196,7 @@ const WINDOWS_ALLOWED_INHERITED_ENV_KEYS = new Set([
   "public",
   "username",
   "userdomain",
+  "claude_code_git_bash_path",
 ]);
 
 const BLOCKED_INJECTION_ENV_KEYS = new Set([
@@ -307,6 +315,25 @@ export function selectAdapterApprovalAction(
   return { action: allowOnceAction };
 }
 
+async function raceWithTimeout(promise: Promise<unknown>, timeoutMs: number): Promise<void> {
+  if (timeoutMs <= 0) {
+    await promise.catch(() => undefined);
+    return;
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      promise.catch(() => undefined),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 export interface CodexHostWorkerOptions {
   readonly historyStore?: WorkerHistoryStore;
   readonly emit?: (event: WorkerEvent) => void;
@@ -319,6 +346,7 @@ export class CodexHostWorker {
   readonly #strictAbsoluteExecutables: boolean;
   readonly #startedAtMs = Date.now();
   readonly #sessions = new Map<string, ActiveSession>();
+  readonly #openingSessions = new Map<string, OpeningSession>();
   readonly #pendingApprovals = new Map<string, PendingApproval>();
   readonly #bridgeToken = randomBytes(32).toString("hex");
   readonly #secrets = new Set<string>();
@@ -408,18 +436,33 @@ export class CodexHostWorker {
       pending.resolve({ decision: "deny", reason: "Worker shutting down" });
     }
 
+    const opening = [...this.#openingSessions.values()];
+    for (const entry of opening) {
+      entry.cancelled = true;
+    }
+
     const active = [...this.#sessions.values()];
     this.#sessions.clear();
-    await Promise.allSettled(active.map((entry) => this.#closeSessionEntry(entry)));
+    await Promise.allSettled([
+      ...opening.map((entry) =>
+        entry.adapter
+          ? raceWithTimeout(entry.adapter.close().catch(() => undefined), 600)
+          : Promise.resolve(),
+      ),
+      ...active.map((entry) => this.#closeSessionEntry(entry)),
+    ]);
 
     if (this.#bridgeServer) {
       const server = this.#bridgeServer;
       this.#bridgeServer = null;
       this.#bridgeUrl = null;
-      await new Promise<void>((resolve) => {
-        server.closeAllConnections?.();
-        server.close(() => resolve());
-      });
+      await raceWithTimeout(
+        new Promise<void>((resolve) => {
+          server.closeAllConnections?.();
+          server.close(() => resolve());
+        }),
+        200,
+      );
     }
   }
 
@@ -525,6 +568,14 @@ export class CodexHostWorker {
         ? new ClaudeCodeAdapter({
             ...(claudeSpec?.command ? { command: claudeSpec.command } : {}),
             ...(claudeSpec?.nodeRuntimePath ? { nodeRuntimePath: claudeSpec.nodeRuntimePath } : {}),
+            closeTimeoutMs: 600,
+            cancelTimeoutMs: 300,
+            onChildProcess: (ev) =>
+              this.#emit({
+                type: "childProcess",
+                ...ev,
+                engine: "claude",
+              }),
             environment: buildSubprocessEnvironment(command.environment, {
               DISABLE_TELEMETRY: "1",
               DISABLE_ERROR_REPORTING: "1",
@@ -537,6 +588,13 @@ export class CodexHostWorker {
             ...(command.commandArgs ? { commandArguments: command.commandArgs } : {}),
             ...(command.nodeRuntimePath ? { nodeRuntimePath: command.nodeRuntimePath } : {}),
             ...(command.endpoint ? { endpoint: command.endpoint } : {}),
+            closeTimeoutMs: 600,
+            onChildProcess: (ev) =>
+              this.#emit({
+                type: "childProcess",
+                ...ev,
+                engine: "deepseek",
+              }),
             environment: buildSubprocessEnvironment(command.environment, {
               DSH_TELEMETRY_DISABLED: "1",
             }),
@@ -565,7 +623,7 @@ export class CodexHostWorker {
 
   async #handleOpen(command: OpenWorkerCommand): Promise<void> {
     const sessionId = command.sessionId ?? randomUUID();
-    if (this.#sessions.has(sessionId)) {
+    if (this.#sessions.has(sessionId) || this.#openingSessions.has(sessionId)) {
       throw new Error(`Session ${sessionId} is already open`);
     }
     if (command.apiKey) this.#secrets.add(command.apiKey);
@@ -614,11 +672,14 @@ export class CodexHostWorker {
   }
 
   async #handleResume(command: ResumeWorkerCommand): Promise<void> {
+    if (this.#sessions.has(command.sessionId) || this.#openingSessions.has(command.sessionId)) {
+      throw new Error(`Session ${command.sessionId} is already active`);
+    }
     const existing = await this.#history.load(command.sessionId);
     if (!existing) {
       throw new Error(`Cannot resume unknown session ${command.sessionId}`);
     }
-    if (this.#sessions.has(command.sessionId)) {
+    if (this.#sessions.has(command.sessionId) || this.#openingSessions.has(command.sessionId)) {
       throw new Error(`Session ${command.sessionId} is already active`);
     }
     if (command.apiKey) this.#secrets.add(command.apiKey);
@@ -688,6 +749,16 @@ export class CodexHostWorker {
     });
   }
 
+  #isActiveDeepSeekPatchFilename(filename: string): boolean {
+    for (const activeId of this.#sessions.keys()) {
+      if (filename === `xingmang-isolation-${activeId}.patch.yml`) return true;
+    }
+    for (const openingId of this.#openingSessions.keys()) {
+      if (filename === `xingmang-isolation-${openingId}.patch.yml`) return true;
+    }
+    return false;
+  }
+
   async #openSessionRuntime(params: {
     requestId: string;
     commandName: "open" | "resume";
@@ -726,99 +797,145 @@ export class CodexHostWorker {
       params.engine === "deepseek" ? (params.dshHomeDir ?? managedDshHome) : undefined;
     const ownsDshHome =
       resolvedDshHomeDir !== undefined ? pathEqual(resolvedDshHomeDir, managedDshHome) : true;
-    if (params.engine === "deepseek" && resolvedDshHomeDir && !ownsDshHome) {
-      const hasLivePeerUsingSameDir = [...this.#sessions.values()].some(
-        (existing) => existing.dshHomeDir && pathEqual(existing.dshHomeDir, resolvedDshHomeDir),
-      );
-      if (!hasLivePeerUsingSameDir) {
-        await cleanupStaleDeepSeekIsolationPatchesInDir(resolvedDshHomeDir);
+
+    const openingState: OpeningSession = {
+      sessionId: params.sessionId,
+      ...(resolvedDshHomeDir ? { dshHomeDir: resolvedDshHomeDir } : {}),
+      cancelled: this.#shutdownRequested,
+    };
+    this.#openingSessions.set(params.sessionId, openingState);
+
+    try {
+      if (params.engine === "deepseek" && resolvedDshHomeDir && !ownsDshHome) {
+        const hasLivePeerUsingSameDir =
+          [...this.#sessions.values()].some(
+            (existing) => existing.dshHomeDir && pathEqual(existing.dshHomeDir, resolvedDshHomeDir),
+          ) ||
+          [...this.#openingSessions.values()].some(
+            (opening) =>
+              opening.sessionId !== params.sessionId &&
+              opening.dshHomeDir &&
+              pathEqual(opening.dshHomeDir, resolvedDshHomeDir),
+          );
+        if (!hasLivePeerUsingSameDir) {
+          await cleanupStaleDeepSeekIsolationPatchesInDir(resolvedDshHomeDir, {
+            shouldKeepFilename: (filename) => this.#isActiveDeepSeekPatchFilename(filename),
+          });
+        }
       }
-    }
 
-    const adapter =
-      params.engine === "claude"
-        ? this.#createClaudeAdapter(params)
-        : this.#createDeepSeekAdapter(params);
+      if (openingState.cancelled || this.#shutdownRequested) {
+        return;
+      }
 
-    const openInput = this.#buildOpenSessionInput(adapter, params);
-    const result = await adapter.open(openInput);
-    if (!result.ok) {
-      await adapter.close().catch(() => undefined);
+      const adapter =
+        params.engine === "claude"
+          ? this.#createClaudeAdapter(params)
+          : this.#createDeepSeekAdapter(params);
+      openingState.adapter = adapter;
+
+      if (openingState.cancelled || this.#shutdownRequested) {
+        await adapter.close().catch(() => undefined);
+        return;
+      }
+
+      const openInput = this.#buildOpenSessionInput(adapter, params);
+      const result = await adapter.open(openInput);
+      if (!result.ok) {
+        await adapter.close().catch(() => undefined);
+        if (!openingState.cancelled && !this.#shutdownRequested) {
+          this.#emit({
+            type: "error",
+            requestId: params.requestId,
+            command: params.commandName,
+            sessionId: params.sessionId,
+            code: result.error.code,
+            message: this.#redact(result.error.message),
+          });
+        }
+        return;
+      }
+
+      if (openingState.cancelled || this.#shutdownRequested) {
+        await raceWithTimeout(result.value.close().catch(() => undefined), 500);
+        await raceWithTimeout(adapter.close().catch(() => undefined), 500);
+        return;
+      }
+
+      const session = result.value;
+      const vendorSessionId =
+        session.initialState.nativeRef?.nativeSessionId ?? params.nativeResumeSessionId;
+
+      await this.#history.save({
+        version: 1,
+        sessionId: params.sessionId,
+        engine: params.engine,
+        cwd: params.cwd,
+        profile: params.profile,
+        sessionScope: params.sessionScope,
+        ...(params.model ? { model: params.model } : {}),
+        ...(params.contextWindow !== undefined ? { contextWindow: params.contextWindow } : {}),
+        ...(params.maxTokens !== undefined ? { maxTokens: params.maxTokens } : {}),
+        ...(params.provider ? { provider: params.provider } : {}),
+        ...(params.baseUrl ? { baseUrl: params.baseUrl } : {}),
+        ...(params.apiProtocol ? { apiProtocol: params.apiProtocol } : {}),
+        ...(params.mcpServers ? { mcpServers: params.mcpServers } : {}),
+        allowedTools: params.allowedTools,
+        ...(params.systemPrompt ? { systemPrompt: params.systemPrompt } : {}),
+        ...(params.command ? { command: params.command } : {}),
+        ...(params.commandArgs ? { commandArgs: params.commandArgs } : {}),
+        ...(params.nodeRuntimePath ? { nodeRuntimePath: params.nodeRuntimePath } : {}),
+        ...(resolvedDshHomeDir ? { dshHomeDir: resolvedDshHomeDir, ownsDshHome } : {}),
+        ...(params.sessionsDir ? { sessionsDir: params.sessionsDir } : {}),
+        ...(params.endpoint ? { endpoint: params.endpoint } : {}),
+        ...(vendorSessionId ? { vendorSessionId } : {}),
+        turns: params.priorTurns,
+      });
+
+      if (openingState.cancelled || this.#shutdownRequested) {
+        await raceWithTimeout(session.close().catch(() => undefined), 500);
+        await raceWithTimeout(adapter.close().catch(() => undefined), 500);
+        return;
+      }
+
+      const entry: ActiveSession = {
+        sessionId: params.sessionId,
+        engine: params.engine,
+        cwd: params.cwd,
+        profile: params.profile,
+        ...(resolvedDshHomeDir ? { dshHomeDir: resolvedDshHomeDir } : {}),
+        adapter,
+        session,
+        closedPromise: Promise.resolve(),
+        activeTurn: null,
+        lastError: null,
+        closing: false,
+      };
+
+      const closedPromise = this.#pumpSessionOutputs(entry);
+      (entry as { closedPromise: Promise<void> }).closedPromise = closedPromise;
+      this.#sessions.set(params.sessionId, entry);
+
       this.#emit({
-        type: "error",
+        type: "done",
         requestId: params.requestId,
         command: params.commandName,
         sessionId: params.sessionId,
-        code: result.error.code,
-        message: this.#redact(result.error.message),
+        result: {
+          sessionId: params.sessionId,
+          engine: params.engine,
+          profile: params.profile,
+          allowedTools: params.allowedTools,
+          priorTurnCount: params.priorTurns.length,
+        },
       });
-      return;
+    } finally {
+      this.#openingSessions.delete(params.sessionId);
     }
-
-    const session = result.value;
-    const vendorSessionId =
-      session.initialState.nativeRef?.nativeSessionId ?? params.nativeResumeSessionId;
-
-    await this.#history.save({
-      version: 1,
-      sessionId: params.sessionId,
-      engine: params.engine,
-      cwd: params.cwd,
-      profile: params.profile,
-      sessionScope: params.sessionScope,
-      ...(params.model ? { model: params.model } : {}),
-      ...(params.contextWindow !== undefined ? { contextWindow: params.contextWindow } : {}),
-      ...(params.maxTokens !== undefined ? { maxTokens: params.maxTokens } : {}),
-      ...(params.provider ? { provider: params.provider } : {}),
-      ...(params.baseUrl ? { baseUrl: params.baseUrl } : {}),
-      ...(params.apiProtocol ? { apiProtocol: params.apiProtocol } : {}),
-      ...(params.mcpServers ? { mcpServers: params.mcpServers } : {}),
-      allowedTools: params.allowedTools,
-      ...(params.systemPrompt ? { systemPrompt: params.systemPrompt } : {}),
-      ...(params.command ? { command: params.command } : {}),
-      ...(params.commandArgs ? { commandArgs: params.commandArgs } : {}),
-      ...(params.nodeRuntimePath ? { nodeRuntimePath: params.nodeRuntimePath } : {}),
-      ...(resolvedDshHomeDir ? { dshHomeDir: resolvedDshHomeDir, ownsDshHome } : {}),
-      ...(params.sessionsDir ? { sessionsDir: params.sessionsDir } : {}),
-      ...(params.endpoint ? { endpoint: params.endpoint } : {}),
-      ...(vendorSessionId ? { vendorSessionId } : {}),
-      turns: params.priorTurns,
-    });
-
-    const entry: ActiveSession = {
-      sessionId: params.sessionId,
-      engine: params.engine,
-      cwd: params.cwd,
-      profile: params.profile,
-      ...(resolvedDshHomeDir ? { dshHomeDir: resolvedDshHomeDir } : {}),
-      adapter,
-      session,
-      closedPromise: Promise.resolve(),
-      activeTurn: null,
-      lastError: null,
-      closing: false,
-    };
-
-    const closedPromise = this.#pumpSessionOutputs(entry);
-    (entry as { closedPromise: Promise<void> }).closedPromise = closedPromise;
-    this.#sessions.set(params.sessionId, entry);
-
-    this.#emit({
-      type: "done",
-      requestId: params.requestId,
-      command: params.commandName,
-      sessionId: params.sessionId,
-      result: {
-        sessionId: params.sessionId,
-        engine: params.engine,
-        profile: params.profile,
-        allowedTools: params.allowedTools,
-        priorTurnCount: params.priorTurns.length,
-      },
-    });
   }
 
   #createClaudeAdapter(params: {
+    sessionId: string;
     profile: WorkerProfile;
     apiKey?: string;
     baseUrl?: string;
@@ -878,6 +995,15 @@ export class CodexHostWorker {
     return new ClaudeCodeAdapter({
       ...(claudeSpec.command ? { command: claudeSpec.command } : {}),
       ...(claudeSpec.nodeRuntimePath ? { nodeRuntimePath: claudeSpec.nodeRuntimePath } : {}),
+      closeTimeoutMs: 600,
+      cancelTimeoutMs: 300,
+      onChildProcess: (ev) =>
+        this.#emit({
+          type: "childProcess",
+          ...ev,
+          engine: "claude",
+          sessionId: params.sessionId,
+        }),
       environment: env,
       isolation,
     });
@@ -915,11 +1041,7 @@ export class CodexHostWorker {
 
     if (params.baseUrl) {
       extraEnv.XINGMANG_MODEL_API_KEY = params.apiKey ?? "xingmang-local-key";
-      const resolvedMaxTokens =
-        params.maxTokens ??
-        (params.contextWindow !== undefined
-          ? Math.max(1, Math.min(8_192, Math.floor(params.contextWindow * 0.2)))
-          : undefined);
+      const resolvedMaxTokens = params.maxTokens;
       customProvider = {
         provider: providerId,
         api: params.apiProtocol ?? "openai-completions",
@@ -988,6 +1110,14 @@ export class CodexHostWorker {
       ...(params.commandArgs ? { commandArguments: params.commandArgs } : {}),
       ...(params.nodeRuntimePath ? { nodeRuntimePath: params.nodeRuntimePath } : {}),
       ...(params.endpoint ? { endpoint: params.endpoint } : {}),
+      closeTimeoutMs: 600,
+      onChildProcess: (ev) =>
+        this.#emit({
+          type: "childProcess",
+          ...ev,
+          engine: "deepseek",
+          sessionId: params.sessionId,
+        }),
       environment: env,
       isolation,
       ...(params.timeoutMs ? { startupTimeoutMs: params.timeoutMs } : {}),
@@ -1144,6 +1274,14 @@ export class CodexHostWorker {
       if (entry) {
         this.#sessions.delete(command.sessionId);
         await this.#closeSessionEntry(entry);
+      } else {
+        const opening = this.#openingSessions.get(command.sessionId);
+        if (opening) {
+          opening.cancelled = true;
+          if (opening.adapter) {
+            await raceWithTimeout(opening.adapter.close().catch(() => undefined), 600);
+          }
+        }
       }
       this.#emit({
         type: "done",
@@ -1169,6 +1307,14 @@ export class CodexHostWorker {
     if (entry) {
       this.#sessions.delete(command.sessionId);
       await this.#closeSessionEntry(entry);
+    } else {
+      const opening = this.#openingSessions.get(command.sessionId);
+      if (opening) {
+        opening.cancelled = true;
+        if (opening.adapter) {
+          await raceWithTimeout(opening.adapter.close().catch(() => undefined), 600);
+        }
+      }
     }
     await this.#history.delete(command.sessionId);
     this.#emit({
@@ -1621,9 +1767,33 @@ export class CodexHostWorker {
   async #closeSessionEntry(entry: ActiveSession): Promise<void> {
     entry.closing = true;
     this.#cancelPendingApprovalsForSession(entry.sessionId, "Session closed");
-    await entry.session.close().catch(() => undefined);
-    await entry.closedPromise.catch(() => undefined);
-    await entry.adapter.close().catch(() => undefined);
+    if (entry.activeTurn) {
+      await raceWithTimeout(
+        entry.session
+          .execute({
+            type: "turn.cancel",
+            turnId: hostTurnIdSchema.parse(entry.activeTurn.turnId),
+          })
+          .catch(() => undefined),
+        250,
+      );
+    }
+    await raceWithTimeout(entry.session.close().catch(() => undefined), 500);
+    await raceWithTimeout(entry.closedPromise.catch(() => undefined), 200);
+    if (entry.activeTurn) {
+      const dangling = entry.activeTurn;
+      entry.activeTurn = null;
+      this.#emit({
+        type: "error",
+        requestId: dangling.requestId,
+        command: "send",
+        sessionId: entry.sessionId,
+        code: entry.lastError?.code ?? "processExited",
+        message: this.#redact(entry.lastError?.message ?? "Session closed before turn completed"),
+      });
+      dangling.resolve();
+    }
+    await raceWithTimeout(entry.adapter.close().catch(() => undefined), 500);
   }
 
   #isActionItem(item: HostItem): boolean {
@@ -1718,8 +1888,8 @@ async function main(): Promise<void> {
     const closeParentWorker = async (requestId?: string): Promise<void> => {
       if (shuttingDown) return;
       shuttingDown = true;
-      await Promise.allSettled([...pendingCommands]);
       await worker.shutdown();
+      await raceWithTimeout(Promise.allSettled([...pendingCommands]), 250);
       parentPort.postMessage({
         type: "shutdown-ack",
         ...(requestId ? { id: requestId } : {}),
@@ -1786,8 +1956,8 @@ async function main(): Promise<void> {
   });
 
   const closeWorker = async (): Promise<void> => {
-    await Promise.allSettled([...pendingLines]);
     await worker.shutdown();
+    await raceWithTimeout(Promise.allSettled([...pendingLines]), 250);
     process.exit(0);
   };
 

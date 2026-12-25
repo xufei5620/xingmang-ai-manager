@@ -1,8 +1,11 @@
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
+import { createRequire } from 'node:module'
 import os from 'node:os'
 import path from 'node:path'
+
+const moduleRequire = createRequire(__filename)
 import type { ForkOptions } from 'electron'
 import { resolveCodexhostModelContext } from './codexhost-model-context'
 import { windowsSystemExecutable } from './command-runner'
@@ -111,8 +114,25 @@ export type CodexhostErrorCode =
   | 'workerTimeout'
   | 'workerDisposed'
   | 'workerSuspended'
+  | 'accountSwitched'
   | 'invalidRequest'
   | (string & {})
+
+export interface CodexhostProcessIdentity {
+  readonly pid: number
+  readonly exists: boolean
+  readonly startTimeId?: string
+  readonly commandLine?: string
+}
+
+export interface CodexhostTrackedChildProcess {
+  readonly pid: number
+  readonly engine: CodexhostEngine
+  readonly detached: boolean
+  readonly command: string
+  readonly startedAtMs: number
+  readonly sessionId?: string
+}
 
 export class CodexhostHostError extends Error {
   readonly code: CodexhostErrorCode
@@ -333,6 +353,10 @@ export interface CodexhostHostOptions {
   readonly assertPathSafe?: (targetPath: string, label: string, options?: { readonly allowAsarInner?: boolean }) => void
   readonly forkWorker?: CodexhostForkWorker
   readonly killProcessTree?: (pid: number) => Promise<void> | void
+  readonly inspectProcessIdentity?: (
+    pid: number,
+  ) => Promise<CodexhostProcessIdentity | null> | CodexhostProcessIdentity | null
+  readonly killTrackedChild?: (child: CodexhostTrackedChildProcess) => Promise<void> | void
   readonly resolveClaudeCommand?: (options: {
     readonly executablePath?: string | null
     readonly env?: NodeJS.ProcessEnv
@@ -347,10 +371,13 @@ export interface CodexhostHostOptions {
 }
 
 const DEFAULT_READY_TIMEOUT_MS = 15_000
-const DEFAULT_SHUTDOWN_TIMEOUT_MS = 4_000
+const DEFAULT_SHUTDOWN_TIMEOUT_MS = 750
 const DEFAULT_CONTROL_TIMEOUT_MS = 10_000
 const DEFAULT_CHECK_TIMEOUT_MS = 30_000
 const STDERR_TAIL_LIMIT_BYTES = 8 * 1024
+const PROCESS_IDENTITY_TIME_TOLERANCE_MS = 5_000
+const WINDOWS_BASH_BASENAME_RE = /^bash\.exe$/iu
+const GIT_DIR_HINT_RE = /(?:^|[\\/])git(?:[\\/]|$)/iu
 
 const BASE_WORKER_ENV_ALLOWLIST = new Set([
   'lang',
@@ -531,18 +558,119 @@ export async function assertCodexhostOrdinaryUser(options: {
   }
 }
 
-/**
- * 从空对象 `{}` 起步构建 worker 进程环境变量，严防凭证与注入键透传（I2）。
- */
-export function buildCodexhostWorkerEnvironment(options: {
-  readonly stateDir: string
-  readonly platform?: NodeJS.Platform
-  readonly baseEnv?: NodeJS.ProcessEnv
-}): NodeJS.ProcessEnv {
-  const platform = options.platform ?? process.platform
-  const baseEnv = options.baseEnv ?? process.env
-  const env: NodeJS.ProcessEnv = {}
+function tryValidateExistingGitBash(candidate: string, platform: NodeJS.Platform): string | undefined {
+  if (platform !== 'win32') return undefined
+  const trimmed = candidate.trim()
+  if (!trimmed || /[\r\n\0]/u.test(trimmed)) return undefined
+  if (!path.win32.isAbsolute(trimmed)) return undefined
+  if (!WINDOWS_BASH_BASENAME_RE.test(path.win32.basename(trimmed))) return undefined
+  try {
+    return resolveAndValidateExecutablePath(
+      trimmed,
+      'Git Bash 可执行文件',
+      platform,
+      (targetPath, pathLabel) => assertCodexhostPathSafe(targetPath, pathLabel, { platform }),
+      { requireExisting: true },
+    )
+  } catch {
+    return undefined
+  }
+}
 
+function appendGitBashCandidatesFromDir(dir: string, target: string[]): void {
+  target.push(
+    path.win32.join(dir, 'bash.exe'),
+    path.win32.join(dir, '..', 'bin', 'bash.exe'),
+    path.win32.join(dir, '..', 'usr', 'bin', 'bash.exe'),
+    path.win32.join(dir, '..', '..', 'bin', 'bash.exe'),
+    path.win32.join(dir, '..', '..', 'usr', 'bin', 'bash.exe'),
+  )
+}
+
+/**
+ * 在 Windows 上解析并安全核验可用的 Git Bash（`bash.exe`），供隔离 worker 透传 `CLAUDE_CODE_GIT_BASH_PATH`；
+ * 只读取传入的 `baseEnv`，保持 worker 自身 `PATH` 仅含系统目录（I2 / 2657-10）。
+ */
+export function resolveWindowsGitBashPath(
+  baseEnv: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): string | undefined {
+  if (platform !== 'win32') return undefined
+
+  const explicit = readCaseInsensitiveEnvValue(baseEnv, 'CLAUDE_CODE_GIT_BASH_PATH')
+  if (explicit) {
+    const validatedExplicit = tryValidateExistingGitBash(explicit, platform)
+    if (validatedExplicit) return validatedExplicit
+  }
+
+  const candidates: string[] = []
+  const rawPath = readCaseInsensitiveEnvValue(baseEnv, 'PATH')
+  if (rawPath && !/[\r\n\0]/u.test(rawPath)) {
+    for (const rawEntry of rawPath.split(path.win32.delimiter)) {
+      const entry = rawEntry.trim().replace(/^"(.*)"$/u, '$1')
+      if (!entry || !path.win32.isAbsolute(entry)) continue
+      const gitExe = path.win32.join(entry, 'git.exe')
+      let hasGitExe = false
+      try {
+        const gitStat = fs.lstatSync(gitExe)
+        hasGitExe = gitStat.isFile() || gitStat.isSymbolicLink()
+      } catch {
+        hasGitExe = false
+      }
+      if (hasGitExe) {
+        appendGitBashCandidatesFromDir(entry, candidates)
+        try {
+          const realpathNative = typeof fs.realpathSync?.native === 'function'
+            ? fs.realpathSync.native
+            : fs.realpathSync
+          const realGitDir = path.win32.dirname(realpathNative(gitExe))
+          if (!sameNormalizedPath(realGitDir, entry, platform)) {
+            appendGitBashCandidatesFromDir(realGitDir, candidates)
+          }
+        } catch {
+          // 无法解析真实路径时仅使用原始目录推算候选。
+        }
+      } else if (GIT_DIR_HINT_RE.test(entry)) {
+        // 避免误拾 C:\Windows\System32\bash.exe 等非 Git 目录下的 bash 启动器。
+        candidates.push(path.win32.join(entry, 'bash.exe'))
+      }
+    }
+  }
+
+  for (const envKey of ['ProgramFiles', 'ProgramFiles(x86)'] as const) {
+    const root = readCaseInsensitiveEnvValue(baseEnv, envKey)?.trim()
+    if (root && path.win32.isAbsolute(root) && !/[\r\n\0]/u.test(root)) {
+      candidates.push(
+        path.win32.join(root, 'Git', 'bin', 'bash.exe'),
+        path.win32.join(root, 'Git', 'usr', 'bin', 'bash.exe'),
+      )
+    }
+  }
+
+  const localAppData = readCaseInsensitiveEnvValue(baseEnv, 'LocalAppData')?.trim()
+  if (localAppData && path.win32.isAbsolute(localAppData) && !/[\r\n\0]/u.test(localAppData)) {
+    candidates.push(
+      path.win32.join(localAppData, 'Programs', 'Git', 'bin', 'bash.exe'),
+      path.win32.join(localAppData, 'Programs', 'Git', 'usr', 'bin', 'bash.exe'),
+    )
+  }
+
+  const seen = new Set<string>()
+  for (const candidate of candidates) {
+    const key = candidate.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    const validated = tryValidateExistingGitBash(candidate, platform)
+    if (validated) return validated
+  }
+  return undefined
+}
+
+function buildMinimalSystemCommandEnvironment(
+  platform: NodeJS.Platform,
+  baseEnv: NodeJS.ProcessEnv,
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {}
   for (const [key, value] of Object.entries(baseEnv)) {
     if (typeof value !== 'string') continue
     const lowered = key.toLowerCase()
@@ -577,6 +705,27 @@ export function buildCodexhostWorkerEnvironment(options: {
       ? inheritedPath
       : '/usr/local/bin:/usr/bin:/bin'
   }
+  return env
+}
+
+/**
+ * 从空对象 `{}` 起步构建 worker 进程环境变量，严防凭证与注入键透传（I2）。
+ */
+export function buildCodexhostWorkerEnvironment(options: {
+  readonly stateDir: string
+  readonly platform?: NodeJS.Platform
+  readonly baseEnv?: NodeJS.ProcessEnv
+}): NodeJS.ProcessEnv {
+  const platform = options.platform ?? process.platform
+  const baseEnv = options.baseEnv ?? process.env
+  const env = buildMinimalSystemCommandEnvironment(platform, baseEnv)
+
+  if (platform === 'win32') {
+    const gitBashPath = resolveWindowsGitBashPath(baseEnv, platform)
+    if (gitBashPath) {
+      env.CLAUDE_CODE_GIT_BASH_PATH = gitBashPath
+    }
+  }
 
   let existingNoProxy: string | undefined
   for (const existingKey of Object.keys(env)) {
@@ -598,8 +747,7 @@ function loadUnpatchedFs(): typeof fs {
   try {
     // Electron 主进程会对 node:fs 打上 ASAR 补丁，导致 *.asar 文件在 realpath/lstat 下表现为虚拟目录。
     // 校验 .asar 本体时使用 original-fs 读取真实磁盘节点；非 Electron 环境回退 node:fs。
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    return require('original-fs' as string) as typeof fs
+    return moduleRequire('original-fs') as typeof fs
   } catch {
     return fs
   }
@@ -688,19 +836,75 @@ export function assertCodexhostPathSafe(
   }
 }
 
-function validateExecutablePath(
+function resolveAndValidateExecutablePath(
   executablePath: string,
   label: string,
   platform: NodeJS.Platform,
   pathCheck: (targetPath: string, pathLabel: string) => void,
-): void {
+  options: { readonly requireExisting?: boolean } = {},
+): string {
   if (!isAbsoluteForPlatform(executablePath, platform)) {
     throw new CodexhostHostError('executableInvalid', `${label}必须是绝对路径`)
   }
   if (platform === 'win32' && WINDOWS_BATCH_EXTENSION_RE.test(executablePath)) {
     throw new CodexhostHostError('executableInvalid', `${label}禁止使用 .cmd/.bat/.ps1 包装脚本`)
   }
-  pathCheck(executablePath, label)
+
+  let initialStat: fs.Stats
+  try {
+    initialStat = fs.lstatSync(executablePath)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      if (options.requireExisting) {
+        throw new CodexhostHostError('executableInvalid', `${label}不存在`, { cause: error })
+      }
+      pathCheck(executablePath, label)
+      return executablePath
+    }
+    throw new CodexhostHostError('executableInvalid', `${label}无法访问`, { cause: error })
+  }
+
+  if (!initialStat.isSymbolicLink()) {
+    if (!initialStat.isFile()) {
+      throw new CodexhostHostError('executableInvalid', `${label}必须是普通文件`)
+    }
+    pathCheck(executablePath, label)
+  } else {
+    const parentDir = path.dirname(executablePath)
+    if (parentDir && parentDir !== executablePath) {
+      pathCheck(parentDir, label)
+    }
+  }
+
+  let realTarget: string
+  try {
+    const realpathNative = typeof fs.realpathSync?.native === 'function'
+      ? fs.realpathSync.native
+      : fs.realpathSync
+    realTarget = realpathNative(executablePath)
+  } catch (error) {
+    throw new CodexhostHostError('executableInvalid', `${label}符号链接目标不存在或无法解析`, { cause: error })
+  }
+
+  if (!isAbsoluteForPlatform(realTarget, platform)) {
+    throw new CodexhostHostError('executableInvalid', `${label}真实路径必须是绝对路径`)
+  }
+  if (platform === 'win32' && WINDOWS_BATCH_EXTENSION_RE.test(realTarget)) {
+    throw new CodexhostHostError('executableInvalid', `${label}真实目标禁止使用 .cmd/.bat/.ps1 包装脚本`)
+  }
+
+  let targetStat: fs.Stats
+  try {
+    targetStat = fs.lstatSync(realTarget)
+  } catch (error) {
+    throw new CodexhostHostError('executableInvalid', `${label}真实目标不可访问`, { cause: error })
+  }
+  if (!targetStat.isFile() || targetStat.isSymbolicLink()) {
+    throw new CodexhostHostError('executableInvalid', `${label}真实目标必须是普通文件`)
+  }
+
+  pathCheck(realTarget, label)
+  return realTarget
 }
 
 /**
@@ -751,10 +955,15 @@ export async function resolveCodexhostEngineExecutable(
     }
 
     try {
-      validateExecutablePath(resolved.executable, 'Claude Code 可执行文件', platform, checkPath)
+      const validatedExecutable = resolveAndValidateExecutablePath(
+        resolved.executable,
+        'Claude Code 可执行文件',
+        platform,
+        checkPath,
+      )
       if (resolved.argv.length === 0) {
         return {
-          command: resolved.executable,
+          command: validatedExecutable,
           ...(resolved.release ? { release: resolved.release } : {}),
         }
       }
@@ -763,12 +972,16 @@ export async function resolveCodexhostEngineExecutable(
         if (!NODE_EXECUTABLE_BASENAME_RE.test(base)) {
           throw new CodexhostHostError('executableInvalid', 'Claude Code 包装启动仅允许通过 Node.js 运行受信任脚本')
         }
-        const cliScript = resolved.argv[0]
-        validateExecutablePath(cliScript, 'Claude Code 入口脚本', platform, checkPath)
+        const validatedScript = resolveAndValidateExecutablePath(
+          resolved.argv[0],
+          'Claude Code 入口脚本',
+          platform,
+          checkPath,
+        )
         return {
-          command: resolved.executable,
-          commandArgs: [cliScript],
-          nodeRuntimePath: resolved.executable,
+          command: validatedExecutable,
+          commandArgs: [validatedScript],
+          nodeRuntimePath: validatedExecutable,
           ...(resolved.release ? { release: resolved.release } : {}),
         }
       }
@@ -798,12 +1011,22 @@ export async function resolveCodexhostEngineExecutable(
     throw new CodexhostHostError('executableInvalid', '未找到已就绪的 DeepSeek Harness 或 Node.js 运行时')
   }
 
-  validateExecutablePath(launch.nodeExecutable, 'DeepSeek Harness Node.js 运行时', platform, checkPath)
-  validateExecutablePath(launch.entrypoint, 'DeepSeek Harness 入口脚本', platform, checkPath)
+  const validatedNode = resolveAndValidateExecutablePath(
+    launch.nodeExecutable,
+    'DeepSeek Harness Node.js 运行时',
+    platform,
+    checkPath,
+  )
+  const validatedEntrypoint = resolveAndValidateExecutablePath(
+    launch.entrypoint,
+    'DeepSeek Harness 入口脚本',
+    platform,
+    checkPath,
+  )
   return {
-    command: launch.nodeExecutable,
-    commandArgs: ['--no-global-search-paths', launch.entrypoint],
-    nodeRuntimePath: launch.nodeExecutable,
+    command: validatedNode,
+    commandArgs: ['--no-global-search-paths', validatedEntrypoint],
+    nodeRuntimePath: validatedNode,
   }
 }
 
@@ -813,8 +1036,7 @@ function defaultForkWorker(
   options: ForkOptions = {},
 ): CodexhostWorkerProcess {
   // 按需加载 Electron，避免无 Electron 环境的纯单测在模块顶层报错。
-  // eslint-disable-next-line @typescript-eslint/no-require-imports
-  const electron = require('electron') as typeof import('electron')
+  const electron = moduleRequire('electron') as typeof import('electron')
   if (!electron?.utilityProcess || typeof electron.utilityProcess.fork !== 'function') {
     throw new CodexhostHostError('workerStartFailed', '当前运行时缺少 Electron utilityProcess.fork 能力')
   }
@@ -835,13 +1057,7 @@ async function defaultKillProcessTree(
     } catch {
       taskkillPath = windowsSystemExecutable('taskkill.exe', process.env, platform)
     }
-    const cleanEnv = buildCodexhostWorkerEnvironment({
-      stateDir: process.cwd(),
-      platform,
-      baseEnv,
-    })
-    delete cleanEnv.XINGMANG_CODEXHOST_STATE_DIR
-    delete cleanEnv.XINGMANG_CODEXHOST_REQUIRE_ABSOLUTE_EXECUTABLES
+    const cleanEnv = buildMinimalSystemCommandEnvironment(platform, baseEnv)
     await new Promise<void>((resolve) => {
       execFile(
         taskkillPath,
@@ -849,7 +1065,7 @@ async function defaultKillProcessTree(
         {
           env: cleanEnv,
           windowsHide: true,
-          timeout: 5_000,
+          timeout: 1_500,
         },
         () => resolve(),
       )
@@ -867,6 +1083,292 @@ async function defaultKillProcessTree(
     process.kill(pid, 'SIGKILL')
   } catch {
     // 进程已退出时忽略 ESRCH。
+  }
+}
+
+function escapeRegExpForToken(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
+}
+
+function matchesCommandToken(normalizedActual: string, token: string): boolean {
+  if (!token) return false
+  if (normalizedActual === token) return true
+  const pattern = new RegExp(`(?:^|[\\s/"'\\\\])${escapeRegExpForToken(token)}(?:$|[\\s"'\\\\])`, 'iu')
+  return pattern.test(normalizedActual)
+}
+
+export function matchesTrackedChildIdentity(
+  child: CodexhostTrackedChildProcess,
+  identity: CodexhostProcessIdentity | null | undefined,
+): boolean {
+  if (!identity || !identity.exists) return false
+
+  let verifiedFieldCount = 0
+  if (identity.startTimeId !== undefined) {
+    const raw = identity.startTimeId.trim()
+    const parsedMs = /^\d+(?:\.\d+)?$/u.test(raw) ? Number(raw) : Date.parse(raw)
+    if (!Number.isFinite(parsedMs) || parsedMs <= 0) {
+      return false
+    }
+    if (Math.abs(parsedMs - child.startedAtMs) > PROCESS_IDENTITY_TIME_TOLERANCE_MS) {
+      return false
+    }
+    verifiedFieldCount += 1
+  }
+
+  if (identity.commandLine !== undefined) {
+    const normalizedActual = identity.commandLine.trim().replace(/\\/gu, '/').toLowerCase()
+    if (!normalizedActual) {
+      return false
+    }
+    const normalizedExpected = child.command.trim().replace(/\\/gu, '/').toLowerCase()
+    const expectedBase = path.posix.basename(normalizedExpected)
+    const expectedStem = expectedBase.replace(/\.exe$/iu, '')
+    const matches =
+      normalizedActual.includes(normalizedExpected)
+      || matchesCommandToken(normalizedActual, expectedBase)
+      || (expectedStem.length >= 2 && matchesCommandToken(normalizedActual, expectedStem))
+    if (!matches) {
+      return false
+    }
+    verifiedFieldCount += 1
+  }
+
+  return verifiedFieldCount > 0
+}
+
+function inspectLinuxProcessIdentity(pid: number): CodexhostProcessIdentity | null {
+  try {
+    const rawStat = fs.readFileSync(`/proc/${String(pid)}/stat`, 'utf8')
+    const rightParen = rawStat.lastIndexOf(')')
+    if (rightParen < 0) return null
+    const fields = rawStat.slice(rightParen + 2).trim().split(/\s+/u)
+    const state = fields[0]
+    if (state === 'Z') {
+      return { pid, exists: false }
+    }
+    const startTicks = Number(fields[19])
+    const rawProcStat = fs.readFileSync('/proc/stat', 'utf8')
+    const btimeMatch = /^btime\s+(\d+)/mu.exec(rawProcStat)
+    if (!Number.isFinite(startTicks) || !btimeMatch) return null
+    const btimeSeconds = Number(btimeMatch[1])
+    const startTimeMs = Math.round(btimeSeconds * 1000 + startTicks * 10)
+
+    let commandLine = ''
+    try {
+      const cmdBuf = fs.readFileSync(`/proc/${String(pid)}/cmdline`)
+      commandLine = cmdBuf.toString('utf8').split('\0').filter(Boolean).join(' ').trim()
+    } catch {
+      // 回退至 /proc/<pid>/comm。
+    }
+    if (!commandLine) {
+      try {
+        commandLine = fs.readFileSync(`/proc/${String(pid)}/comm`, 'utf8').trim()
+      } catch {
+        // 忽略 comm 读取失败。
+      }
+    }
+    return {
+      pid,
+      exists: true,
+      startTimeId: String(startTimeMs),
+      ...(commandLine ? { commandLine } : {}),
+    }
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
+    if (code === 'ENOENT' || code === 'ESRCH') {
+      return { pid, exists: false }
+    }
+    return null
+  }
+}
+
+async function inspectDarwinProcessIdentity(pid: number): Promise<CodexhostProcessIdentity | null> {
+  return await new Promise<CodexhostProcessIdentity | null>((resolve) => {
+    execFile(
+      '/bin/ps',
+      ['-p', String(pid), '-o', 'lstart=,args='],
+      {
+        env: {
+          PATH: '/bin:/usr/bin',
+          TZ: 'UTC',
+          LANG: 'C',
+          LC_ALL: 'C',
+        },
+        timeout: 500,
+      },
+      (error, stdout) => {
+        const trimmed = String(stdout ?? '').trim()
+        if (!trimmed) {
+          resolve(error ? { pid, exists: false } : { pid, exists: false })
+          return
+        }
+        const firstLine = trimmed.split(/\r?\n/u)[0]?.trim() ?? ''
+        const match = /^([A-Z][a-z]{2}\s+[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s+(.*)$/u.exec(firstLine)
+        if (!match) {
+          resolve(null)
+          return
+        }
+        const parsedMs = Date.parse(`${match[1].replace(/\s+/gu, ' ')} UTC`)
+        if (!Number.isFinite(parsedMs) || parsedMs <= 0) {
+          resolve(null)
+          return
+        }
+        resolve({
+          pid,
+          exists: true,
+          startTimeId: String(parsedMs),
+          commandLine: match[2].trim(),
+        })
+      },
+    )
+  })
+}
+
+async function inspectWindowsProcessIdentitiesBatch(
+  pids: readonly number[],
+  platform: NodeJS.Platform,
+  baseEnv: NodeJS.ProcessEnv,
+): Promise<Map<number, CodexhostProcessIdentity | null>> {
+  const results = new Map<number, CodexhostProcessIdentity | null>()
+  const validPids = pids.filter((pid) => Number.isSafeInteger(pid) && pid > 0)
+  if (validPids.length === 0) return results
+
+  let psPath: string
+  try {
+    psPath = windowsSystemExecutable('powershell.exe', baseEnv, platform)
+  } catch {
+    psPath = windowsSystemExecutable('powershell.exe', process.env, platform)
+  }
+  const cleanEnv = buildMinimalSystemCommandEnvironment(platform, baseEnv)
+  const idList = validPids.join(',')
+  const script = [
+    "$epoch = [datetime]'1970-01-01'",
+    `$out = foreach ($id in @(${idList})) {`,
+    '  try {',
+    '    $p = [System.Diagnostics.Process]::GetProcessById($id)',
+    '    $exe = $null',
+    '    try { $exe = $p.MainModule.FileName } catch { $exe = $p.ProcessName }',
+    '    $ms = [long]($p.StartTime.ToUniversalTime() - $epoch).TotalMilliseconds',
+    '    [pscustomobject]@{ pid = $id; exists = $true; startTimeId = [string]$ms; commandLine = [string]$exe }',
+    '  } catch {',
+    '    [pscustomobject]@{ pid = $id; exists = $false }',
+    '  }',
+    '}',
+    'ConvertTo-Json -InputObject @($out) -Compress',
+  ].join('; ')
+
+  await new Promise<void>((resolve) => {
+    execFile(
+      psPath,
+      ['-NoProfile', '-NonInteractive', '-Command', script],
+      {
+        env: cleanEnv,
+        windowsHide: true,
+        timeout: 1_500,
+      },
+      (error, stdout) => {
+        if (error && !String(stdout ?? '').trim()) {
+          resolve()
+          return
+        }
+        try {
+          const parsed = JSON.parse(String(stdout ?? '').trim()) as unknown
+          const list = Array.isArray(parsed) ? parsed : [parsed]
+          for (const item of list) {
+            if (!item || typeof item !== 'object') continue
+            const rec = item as Record<string, unknown>
+            const pid = typeof rec.pid === 'number' && Number.isSafeInteger(rec.pid) ? rec.pid : null
+            if (pid === null) continue
+            const exists = rec.exists === true
+            if (!exists) {
+              results.set(pid, { pid, exists: false })
+              continue
+            }
+            const startTimeId = typeof rec.startTimeId === 'string' && rec.startTimeId.trim()
+              ? rec.startTimeId.trim()
+              : undefined
+            const commandLine = typeof rec.commandLine === 'string' && rec.commandLine.trim()
+              ? rec.commandLine.trim()
+              : undefined
+            results.set(pid, {
+              pid,
+              exists: true,
+              ...(startTimeId ? { startTimeId } : {}),
+              ...(commandLine ? { commandLine } : {}),
+            })
+          }
+        } catch {
+          // 解析失败时默认返回空映射，宁可不杀也不误杀无关进程。
+        }
+        resolve()
+      },
+    )
+  })
+  return results
+}
+
+async function defaultInspectProcessIdentitiesBatch(
+  pids: readonly number[],
+  platform: NodeJS.Platform,
+  baseEnv: NodeJS.ProcessEnv,
+): Promise<Map<number, CodexhostProcessIdentity | null>> {
+  const results = new Map<number, CodexhostProcessIdentity | null>()
+  const validPids = [...new Set(pids.filter((pid) => Number.isSafeInteger(pid) && pid > 0))]
+  if (validPids.length === 0) return results
+
+  if (platform === 'win32') {
+    return await inspectWindowsProcessIdentitiesBatch(validPids, platform, baseEnv)
+  }
+  if (platform === 'linux') {
+    for (const pid of validPids) {
+      results.set(pid, inspectLinuxProcessIdentity(pid))
+    }
+    return results
+  }
+  if (platform === 'darwin') {
+    await Promise.all(
+      validPids.map(async (pid) => {
+        results.set(pid, await inspectDarwinProcessIdentity(pid))
+      }),
+    )
+    return results
+  }
+  return results
+}
+
+async function defaultKillTrackedChild(
+  child: CodexhostTrackedChildProcess,
+  platform: NodeJS.Platform,
+  baseEnv: NodeJS.ProcessEnv,
+): Promise<void> {
+  if (!Number.isSafeInteger(child.pid) || child.pid <= 0) return
+
+  if (platform === 'win32') {
+    await defaultKillProcessTree(child.pid, platform, baseEnv)
+    try {
+      process.kill(child.pid, 'SIGKILL')
+    } catch {
+      // 进程已退出时忽略 ESRCH。
+    }
+    return
+  }
+
+  let groupSignaled = false
+  if (child.detached) {
+    try {
+      process.kill(-child.pid, 'SIGKILL')
+      groupSignaled = true
+    } catch {
+      // 若子进程已非组长则回退单 PID。
+    }
+  }
+  try {
+    process.kill(child.pid, 'SIGKILL')
+  } catch {
+    if (!groupSignaled) {
+      // 进程已退出时忽略 ESRCH。
+    }
   }
 }
 
@@ -925,6 +1427,8 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
   const activeSessions = new Set<string>()
   const sessionReleasers = new Map<string, () => Promise<void>>()
   const sensitiveSecrets = new Set<string>()
+  const trackedChildren = new Map<number, { readonly workerEpoch: number; readonly info: CodexhostTrackedChildProcess }>()
+  const pendingCrashCleanups = new Set<Promise<void>>()
 
   let status: CodexhostHostStatus = 'idle'
   let lastError: string | null = null
@@ -936,6 +1440,119 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
   let inFlightDispose: Promise<void> | null = null
   let suspendedForQuit = false
   let workerEpoch = 0
+  let hostGeneration = 0
+
+  function assertGenerationActive(
+    expectedGeneration: number | undefined,
+    command: CodexhostWorkerCommandType,
+    sessionId?: string,
+  ): void {
+    if (disposed) {
+      throw new CodexhostHostError('workerDisposed', 'CodexHost 宿主已停止工作', { command, sessionId })
+    }
+    if (suspendedForQuit) {
+      throw new CodexhostHostError('workerSuspended', '应用正在准备退出，已暂停 CodexHost 启动', { command, sessionId })
+    }
+    if (expectedGeneration !== undefined && expectedGeneration !== hostGeneration) {
+      throw new CodexhostHostError('accountSwitched', '账号已切换，已中止本次 CodexHost 操作', { command, sessionId })
+    }
+  }
+
+  function recordChildProcessMessage(epoch: number, msg: Record<string, unknown>): boolean {
+    if (msg.type !== 'childProcess') return false
+    const pid = typeof msg.pid === 'number' && Number.isSafeInteger(msg.pid) && msg.pid > 0 ? msg.pid : null
+    if (pid === null) return true
+    const phase = msg.phase === 'exited' ? 'exited' : msg.phase === 'spawned' ? 'spawned' : null
+    if (!phase) return true
+    const startedAtMs = typeof msg.startedAtMs === 'number' && Number.isFinite(msg.startedAtMs)
+      ? msg.startedAtMs
+      : Date.now()
+    if (phase === 'spawned') {
+      const engine: CodexhostEngine = msg.engine === 'deepseek' ? 'deepseek' : 'claude'
+      const detached = msg.detached === true
+      const command = typeof msg.command === 'string' ? msg.command : engine
+      const sessionId = typeof msg.sessionId === 'string' ? msg.sessionId : undefined
+      trackedChildren.set(pid, {
+        workerEpoch: epoch,
+        info: {
+          pid,
+          engine,
+          detached,
+          command,
+          startedAtMs,
+          ...(sessionId ? { sessionId } : {}),
+        },
+      })
+      return true
+    }
+
+    const existing = trackedChildren.get(pid)
+    if (existing && existing.info.startedAtMs <= startedAtMs) {
+      trackedChildren.delete(pid)
+    }
+    return true
+  }
+
+  async function cleanupTrackedChildren(filterEpoch?: number): Promise<void> {
+    const entries: CodexhostTrackedChildProcess[] = []
+    for (const [pid, tracked] of [...trackedChildren.entries()]) {
+      if (filterEpoch !== undefined && tracked.workerEpoch !== filterEpoch) continue
+      trackedChildren.delete(pid)
+      entries.push(tracked.info)
+    }
+    if (entries.length === 0) return
+
+    const identities = options.inspectProcessIdentity
+      ? new Map<number, CodexhostProcessIdentity | null>(
+          await Promise.all(
+            entries.map(async (entry): Promise<[number, CodexhostProcessIdentity | null]> => {
+              try {
+                return [entry.pid, await options.inspectProcessIdentity!(entry.pid)]
+              } catch {
+                return [entry.pid, null]
+              }
+            }),
+          ),
+        )
+      : await defaultInspectProcessIdentitiesBatch(
+          entries.map((entry) => entry.pid),
+          platform,
+          baseEnv,
+        )
+
+    await Promise.allSettled(
+      entries.map(async (entry) => {
+        const identity = identities.get(entry.pid) ?? null
+        if (!matchesTrackedChildIdentity(entry, identity)) {
+          if (identity?.exists) {
+            options.log?.('warn', 'codexhost.child.cleanup.skipped-mismatch', '进程身份校验未通过（疑似 PID 复用），已跳过强杀', {
+              pid: entry.pid,
+              engine: entry.engine,
+            })
+          }
+          return
+        }
+        try {
+          if (options.killTrackedChild) {
+            await options.killTrackedChild(entry)
+          } else {
+            await defaultKillTrackedChild(entry, platform, baseEnv)
+          }
+        } catch (error) {
+          options.log?.('warn', 'codexhost.child.cleanup.failed', sanitize(error), {
+            pid: entry.pid,
+            engine: entry.engine,
+          })
+        }
+      }),
+    )
+  }
+
+  async function awaitPendingCrashCleanups(): Promise<void> {
+    const pending = [...pendingCrashCleanups]
+    if (pending.length === 0) return
+    await Promise.allSettled(pending)
+  }
 
   function getSensitiveValues(): readonly string[] {
     return [...sensitiveSecrets]
@@ -1102,6 +1719,12 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
     options.log?.('error', 'codexhost.worker.crashed', safeReason, { pid, code })
     rejectAllPending('workerCrashed', safeReason)
     void releaseSessionResources()
+    const crashCleanup = cleanupTrackedChildren(epoch)
+      .catch(() => undefined)
+      .finally(() => {
+        pendingCrashCleanups.delete(crashCleanup)
+      })
+    pendingCrashCleanups.add(crashCleanup)
     emitEvent({
       type: 'workerCrashed',
       pid,
@@ -1110,12 +1733,15 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
     })
   }
 
-  function ensureWorker(): Promise<ActiveWorker> {
+  function ensureWorker(expectedGeneration?: number): Promise<ActiveWorker> {
     if (disposed) {
       return Promise.reject(new CodexhostHostError('workerDisposed', 'CodexHost 宿主已停止工作'))
     }
     if (suspendedForQuit) {
       return Promise.reject(new CodexhostHostError('workerSuspended', '应用正在准备退出，已暂停 CodexHost 启动'))
+    }
+    if (expectedGeneration !== undefined && expectedGeneration !== hostGeneration) {
+      return Promise.reject(new CodexhostHostError('accountSwitched', '账号已切换，已中止本次 CodexHost 启动'))
     }
     if (activeWorker) {
       return Promise.resolve(activeWorker)
@@ -1124,16 +1750,12 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
       return startPromise
     }
 
+    const startGeneration = hostGeneration
     const startRun = (async (): Promise<ActiveWorker> => {
       if (shutdownPromise) {
         await shutdownPromise.catch(() => undefined)
       }
-      if (disposed) {
-        throw new CodexhostHostError('workerDisposed', 'CodexHost 宿主已停止工作')
-      }
-      if (suspendedForQuit) {
-        throw new CodexhostHostError('workerSuspended', '应用正在准备退出，已暂停 CodexHost 启动')
-      }
+      assertGenerationActive(startGeneration, 'open')
       if (activeWorker) {
         return activeWorker
       }
@@ -1152,6 +1774,8 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
         getuid: options.getuid,
         geteuid: options.geteuid,
       })
+
+      assertGenerationActive(startGeneration, 'open')
 
       const bundlePath = resolveCodexhostWorkerBundlePath(options.appRoot)
       assertPathSafe(bundlePath, 'CodexHost worker 产物', { allowAsarInner: true })
@@ -1235,6 +1859,10 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
             : rawMessage
         if (!payload || typeof payload !== 'object') return
         const msg = payload as Record<string, unknown>
+
+        if (recordChildProcessMessage(currentEpoch, msg)) {
+          return
+        }
 
         if (msg.type === 'ready') {
           if (typeof msg.pid === 'number' && Number.isSafeInteger(msg.pid) && msg.pid > 0) {
@@ -1332,10 +1960,14 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
         handleWorkerCrash(currentEpoch, observedPid, Number.isFinite(code) ? code : null, message)
       }
 
+      const noopErrorListener = () => undefined
+
       const detachListeners = () => {
         detachListener(child, 'message', onMessage)
         detachListener(child, 'exit', onExit)
         detachListener(child, 'error', onError)
+        detachListener(child, 'error', noopErrorListener)
+        child.on('error', noopErrorListener)
         child.stdout?.removeListener?.('data', onStdoutData)
         child.stderr?.removeListener?.('data', onStderrData)
       }
@@ -1356,7 +1988,10 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
         })
       } catch (error) {
         detachListeners()
-        await forceKillWorkerTree(child, observedPid)
+        await Promise.allSettled([
+          forceKillWorkerTree(child, observedPid),
+          cleanupTrackedChildren(currentEpoch),
+        ])
         status = 'crashed'
         const safe = sanitize(error)
         lastError = safe
@@ -1364,13 +1999,19 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
         throw new CodexhostHostError('workerStartFailed', safe, { cause: error })
       }
 
-      if (disposed || suspendedForQuit || currentEpoch !== workerEpoch) {
+      if (disposed || suspendedForQuit || currentEpoch !== workerEpoch || startGeneration !== hostGeneration) {
         detachListeners()
-        await forceKillWorkerTree(child, observedPid)
-        throw new CodexhostHostError(
-          disposed ? 'workerDisposed' : 'workerSuspended',
-          disposed ? 'CodexHost 宿主已停止工作' : '应用正在准备退出，已中止 CodexHost 启动',
-        )
+        await Promise.allSettled([
+          forceKillWorkerTree(child, observedPid),
+          cleanupTrackedChildren(currentEpoch),
+        ])
+        if (disposed) {
+          throw new CodexhostHostError('workerDisposed', 'CodexHost 宿主已停止工作')
+        }
+        if (suspendedForQuit) {
+          throw new CodexhostHostError('workerSuspended', '应用正在准备退出，已中止 CodexHost 启动')
+        }
+        throw new CodexhostHostError('accountSwitched', '账号已切换，已中止 CodexHost 启动')
       }
 
       const worker: ActiveWorker = {
@@ -1396,10 +2037,14 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
   async function shutdownWorker(reason: 'quiesce' | 'suspend' | 'dispose'): Promise<void> {
     if (shutdownPromise) {
       await shutdownPromise
+      await cleanupTrackedChildren()
+      await awaitPendingCrashCleanups()
       return
     }
     if (!activeWorker && !startPromise) {
       await releaseSessionResources()
+      await cleanupTrackedChildren()
+      await awaitPendingCrashCleanups()
       return
     }
 
@@ -1410,9 +2055,12 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
       const worker = activeWorker
       if (!worker) {
         await releaseSessionResources()
+        await cleanupTrackedChildren()
+        await awaitPendingCrashCleanups()
         return
       }
 
+      const shutdownEpoch = workerEpoch
       workerEpoch += 1
       activeWorker = null
       status = 'stopping'
@@ -1437,6 +2085,9 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
               : rawMessage
           if (!payload || typeof payload !== 'object') return
           const msg = payload as Record<string, unknown>
+          if (recordChildProcessMessage(shutdownEpoch, msg)) {
+            return
+          }
           if (msg.type === 'shutdown-ack' && (msg.id === undefined || msg.id === shutdownId)) {
             acked = true
           }
@@ -1467,16 +2118,26 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
 
       const cleanlyExited = await exitWaiter
       if (!cleanlyExited) {
-        options.log?.('warn', 'codexhost.worker.force-kill', 'CodexHost worker 未在时限内优雅退出，强杀进程树', {
+        options.log?.('warn', 'codexhost.worker.force-kill', 'CodexHost worker 未在时限内优雅退出，强杀进程树与托管子进程', {
           pid,
           acked,
           reason,
         })
-        await forceKillWorkerTree(child, pid)
+        await Promise.allSettled([
+          forceKillWorkerTree(child, pid),
+          cleanupTrackedChildren(shutdownEpoch),
+        ])
+      } else {
+        await cleanupTrackedChildren(shutdownEpoch)
       }
 
-      rejectAllPending('workerCrashed', 'CodexHost worker 已关闭')
+      if (reason === 'quiesce') {
+        rejectAllPending('accountSwitched', '账号已切换，已关闭当前 CodexHost worker')
+      } else {
+        rejectAllPending('workerCrashed', 'CodexHost worker 已关闭')
+      }
       await releaseSessionResources()
+      await awaitPendingCrashCleanups()
     })().finally(() => {
       shutdownPromise = null
     })
@@ -1485,13 +2146,55 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
     await run
   }
 
+  function dispatchCancelForAbortedCommand(
+    targetWorker: ActiveWorker,
+    command: CodexhostWorkerCommandType,
+    sessionId: string | undefined,
+  ): void {
+    if (!sessionId) return
+    if (activeWorker !== targetWorker || disposed || suspendedForQuit) return
+    if (command === 'send') {
+      try {
+        targetWorker.child.postMessage({
+          id: randomUUID(),
+          type: 'stop',
+          sessionId,
+        })
+      } catch {
+        // 忽略已退出 worker 的停止投递错误。
+      }
+      return
+    }
+    if (command === 'open' || command === 'resume') {
+      activeSessions.delete(sessionId)
+      const release = sessionReleasers.get(sessionId)
+      if (release) {
+        sessionReleasers.delete(sessionId)
+        void release().catch(() => undefined)
+      }
+      try {
+        targetWorker.child.postMessage({
+          id: randomUUID(),
+          type: 'close',
+          sessionId,
+        })
+      } catch {
+        // 忽略已退出 worker 的关闭投递错误。
+      }
+    }
+  }
+
   async function sendCommand<TResult>(params: {
     readonly command: CodexhostWorkerCommandType
     readonly sessionId?: string
     readonly payload: Record<string, unknown>
     readonly timeoutMs?: number
     readonly signal?: AbortSignal
+    readonly expectedGeneration?: number
   }): Promise<TResult> {
+    if (params.expectedGeneration !== undefined) {
+      assertGenerationActive(params.expectedGeneration, params.command, params.sessionId)
+    }
     if (params.signal?.aborted) {
       throw new CodexhostHostError('workerTimeout', 'CodexHost 请求在发送前已取消', {
         command: params.command,
@@ -1499,7 +2202,30 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
       })
     }
 
-    const worker = await ensureWorker()
+    let worker: ActiveWorker
+    try {
+      worker = await ensureWorker(params.expectedGeneration)
+    } catch (error) {
+      if (
+        error instanceof CodexhostHostError
+        && error.code === 'accountSwitched'
+        && (params.expectedGeneration === undefined || params.expectedGeneration === hostGeneration)
+      ) {
+        worker = await ensureWorker(params.expectedGeneration)
+      } else {
+        throw error
+      }
+    }
+
+    if (params.expectedGeneration !== undefined) {
+      assertGenerationActive(params.expectedGeneration, params.command, params.sessionId)
+    }
+    if (params.signal?.aborted) {
+      throw new CodexhostHostError('workerTimeout', 'CodexHost 请求在发送前已取消', {
+        command: params.command,
+        sessionId: params.sessionId,
+      })
+    }
     if (!activeWorker || activeWorker !== worker) {
       throw new CodexhostHostError('workerCrashed', 'CodexHost worker 未就绪', {
         command: params.command,
@@ -1520,6 +2246,7 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
         ? setTimeout(() => {
             const removed = clearPendingRequest(requestId)
             if (removed) {
+              dispatchCancelForAbortedCommand(worker, params.command, params.sessionId)
               removed.reject(new CodexhostHostError('workerTimeout', `CodexHost ${params.command} 请求超时`, {
                 command: params.command,
                 sessionId: params.sessionId,
@@ -1532,6 +2259,7 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
         const onAbort = () => {
           const removed = clearPendingRequest(requestId)
           if (removed) {
+            dispatchCancelForAbortedCommand(worker, params.command, params.sessionId)
             removed.reject(new CodexhostHostError('workerTimeout', `CodexHost ${params.command} 请求已取消`, {
               command: params.command,
               sessionId: params.sessionId,
@@ -1627,6 +2355,12 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
   }
 
   async function check(input: CodexhostCheckInput): Promise<CodexhostCheckResult> {
+    const entryGeneration = hostGeneration
+    assertGenerationActive(entryGeneration, 'check')
+    if (input.signal?.aborted) {
+      throw new CodexhostHostError('workerTimeout', 'CodexHost check 请求在发送前已取消', { command: 'check' })
+    }
+
     await assertCodexhostOrdinaryUser({
       isPackaged: options.isPackaged,
       platform,
@@ -1639,6 +2373,7 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
       geteuid: options.geteuid,
     })
 
+    assertGenerationActive(entryGeneration, 'check')
     if (input.cwd !== undefined) {
       assertPathSafe(input.cwd, 'CodexHost 检查工作目录')
     }
@@ -1656,6 +2391,7 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
     })
 
     try {
+      assertGenerationActive(entryGeneration, 'check')
       const result = await sendCommand<CodexhostCheckResult>({
         command: 'check',
         payload: {
@@ -1669,7 +2405,9 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
         },
         timeoutMs: input.timeoutMs ?? checkCommandTimeoutMs,
         signal: input.signal,
+        expectedGeneration: entryGeneration,
       })
+      assertGenerationActive(entryGeneration, 'check')
       return {
         ...result,
         ...(result.message ? { message: sanitize(result.message) } : {}),
@@ -1680,6 +2418,16 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
   }
 
   async function open(input: CodexhostOpenInput): Promise<CodexhostSessionResult> {
+    const entryGeneration = hostGeneration
+    const effectiveSessionId = input.sessionId ?? randomUUID()
+    assertGenerationActive(entryGeneration, 'open', effectiveSessionId)
+    if (input.signal?.aborted) {
+      throw new CodexhostHostError('workerTimeout', 'CodexHost open 请求在发送前已取消', {
+        command: 'open',
+        sessionId: effectiveSessionId,
+      })
+    }
+
     registerSensitiveSecret(input.apiKey)
     await assertCodexhostOrdinaryUser({
       isPackaged: options.isPackaged,
@@ -1693,10 +2441,12 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
       geteuid: options.geteuid,
     })
 
+    assertGenerationActive(entryGeneration, 'open', effectiveSessionId)
     assertPathSafe(input.cwd, 'CodexHost 会话工作目录')
 
     const sessionScope: CodexhostSessionScope = input.sessionScope ?? 'subagent'
     const harnessDirs = await resolveHarnessDirsForSession(input.engine, sessionScope, input)
+    assertGenerationActive(entryGeneration, 'open', effectiveSessionId)
     const modelContext = resolveCodexhostModelContext(input.model, {
       appRoot: options.appRoot,
       explicitContextWindow: input.contextWindow,
@@ -1716,11 +2466,12 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
     })
 
     try {
+      assertGenerationActive(entryGeneration, 'open', effectiveSessionId)
       const result = await sendCommand<CodexhostSessionResult>({
         command: 'open',
-        sessionId: input.sessionId,
+        sessionId: effectiveSessionId,
         payload: {
-          ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+          sessionId: effectiveSessionId,
           engine: input.engine,
           cwd: input.cwd,
           profile: input.profile ?? 'default',
@@ -1746,8 +2497,10 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
         },
         timeoutMs: input.requestTimeoutMs,
         signal: input.signal,
+        expectedGeneration: entryGeneration,
       })
 
+      assertGenerationActive(entryGeneration, 'open', result.sessionId)
       activeSessions.add(result.sessionId)
       if (resolvedExe.release) {
         sessionReleasers.set(result.sessionId, resolvedExe.release)
@@ -1760,6 +2513,15 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
   }
 
   async function resume(input: CodexhostResumeInput): Promise<CodexhostSessionResult> {
+    const entryGeneration = hostGeneration
+    assertGenerationActive(entryGeneration, 'resume', input.sessionId)
+    if (input.signal?.aborted) {
+      throw new CodexhostHostError('workerTimeout', 'CodexHost resume 请求在发送前已取消', {
+        command: 'resume',
+        sessionId: input.sessionId,
+      })
+    }
+
     registerSensitiveSecret(input.apiKey)
     await assertCodexhostOrdinaryUser({
       isPackaged: options.isPackaged,
@@ -1773,6 +2535,7 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
       geteuid: options.geteuid,
     })
 
+    assertGenerationActive(entryGeneration, 'resume', input.sessionId)
     if (input.cwd !== undefined) {
       assertPathSafe(input.cwd, 'CodexHost 会话工作目录')
     }
@@ -1783,6 +2546,7 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
       sessionScope ?? 'subagent',
       input,
     )
+    assertGenerationActive(entryGeneration, 'resume', input.sessionId)
     const modelContext = resolveCodexhostModelContext(input.model, {
       appRoot: options.appRoot,
       explicitContextWindow: input.contextWindow,
@@ -1802,6 +2566,7 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
     })
 
     try {
+      assertGenerationActive(entryGeneration, 'resume', input.sessionId)
       const result = await sendCommand<CodexhostSessionResult>({
         command: 'resume',
         sessionId: input.sessionId,
@@ -1831,8 +2596,10 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
         },
         timeoutMs: input.requestTimeoutMs,
         signal: input.signal,
+        expectedGeneration: entryGeneration,
       })
 
+      assertGenerationActive(entryGeneration, 'resume', result.sessionId)
       activeSessions.add(result.sessionId)
       if (resolvedExe.release) {
         sessionReleasers.set(result.sessionId, resolvedExe.release)
@@ -1845,6 +2612,7 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
   }
 
   async function send(input: CodexhostSendInput): Promise<CodexhostSendResult> {
+    const entryGeneration = hostGeneration
     return await sendCommand<CodexhostSendResult>({
       command: 'send',
       sessionId: input.sessionId,
@@ -1854,6 +2622,7 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
       },
       timeoutMs: input.timeoutMs,
       signal: input.signal,
+      expectedGeneration: entryGeneration,
     })
   }
 
@@ -1906,6 +2675,7 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
   }
 
   async function quiesce(): Promise<void> {
+    hostGeneration += 1
     if (disposed) return
     await shutdownWorker('quiesce')
     if (!disposed && !suspendedForQuit) {
@@ -1914,6 +2684,7 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
   }
 
   async function suspendForQuit(): Promise<void> {
+    hostGeneration += 1
     if (disposed) return
     suspendedForQuit = true
     await shutdownWorker('suspend')

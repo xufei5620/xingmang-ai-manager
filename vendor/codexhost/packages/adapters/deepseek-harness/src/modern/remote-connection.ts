@@ -12,6 +12,7 @@ import {
   deepSeekProcessInvocation,
   killDeepSeekProcessTree,
 } from "../executable.js";
+import type { DeepSeekChildProcessEvent } from "../generation-selector.js";
 
 import {
   prepareDeepSeekIsolation,
@@ -78,6 +79,7 @@ export interface ModernRemoteConnectionOptions {
   readonly maxQueuedStreamFrames?: number;
   readonly maxQueuedStreamBytes?: number;
   readonly maxReadinessBytes?: number;
+  readonly onChildProcess?: (event: DeepSeekChildProcessEvent) => void;
 }
 
 export interface ModernRemoteCallOptions {
@@ -863,6 +865,7 @@ export class ModernRemoteConnection {
       this.#dependencies.platform,
     );
     let child: ChildProcess;
+    const detached = this.#dependencies.platform !== "win32";
     try {
       child = this.#dependencies.spawn(invocation.command, invocation.arguments, {
         cwd: this.#isolation.dshHome,
@@ -879,12 +882,39 @@ export class ModernRemoteConnection {
         stdio: "pipe",
         windowsHide: true,
         windowsVerbatimArguments: invocation.windowsVerbatimArguments,
-        detached: this.#dependencies.platform !== "win32",
+        detached,
       });
     } catch (error) {
       throw this.#spawnFailure(error);
     }
     this.#child = child;
+    if (typeof child.pid === "number" && Number.isSafeInteger(child.pid) && child.pid > 0) {
+      const pid = child.pid;
+      const startedAtMs = Date.now();
+      this.#options.onChildProcess?.({
+        phase: "spawned",
+        pid,
+        detached,
+        command: invocation.command,
+        startedAtMs,
+      });
+      let exitedNotified = false;
+      const notifyExited = (): void => {
+        if (exitedNotified) return;
+        exitedNotified = true;
+        this.#options.onChildProcess?.({
+          phase: "exited",
+          pid,
+          detached,
+          command: invocation.command,
+          startedAtMs,
+        });
+      };
+      child.once("exit", notifyExited);
+      child.once("error", () => {
+        if (child.exitCode !== null || child.signalCode !== null) notifyExited();
+      });
+    }
     child.stderr?.on("data", (chunk: Buffer | string) => {
       const truncated =
         typeof chunk === "string"

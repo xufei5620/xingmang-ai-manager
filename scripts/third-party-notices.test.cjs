@@ -12,6 +12,7 @@ const {
   NOTICES_FILE_NAME,
   NOTICES_HEADING,
   OUTPUT_DIRECTORY_NAME,
+  assertCodexhostNoticesPresent,
   assertPackagedThirdPartyNotices,
   buildBundleManifest,
   buildBundledExtras,
@@ -25,6 +26,7 @@ const {
   listAsarPackages,
   normalizeLicenseField,
   normalizeRepositoryUrl,
+  resolveCodexhostXingmangSource,
   resolvePackageDirectoryFromModuleId,
   resolveToolchainPackageFromModuleId,
   writeBundleManifest,
@@ -279,8 +281,9 @@ test('registers by hand what no build step can see, each with text read from the
   )
   assert.match(byName['BytePioneer-AI/codex-host'].texts[0].text, /GNU LESSER GENERAL PUBLIC LICENSE\s+Version 3/)
   assert.match(byName['BytePioneer-AI/codex-host'].texts[1].text, /GNU GENERAL PUBLIC LICENSE\s+Version 3/)
-  assert.match(byName['BytePioneer-AI/codex-host'].source, /github\.com\/BytePioneer-AI\/codex-host/)
-  assert.match(byName['BytePioneer-AI/codex-host'].source, /github\.com\/xufei5620\/xingmang-ai-manager/)
+  assert.match(byName['BytePioneer-AI/codex-host'].source, /github\.com\/BytePioneer-AI\/codex-host\/tree\/[0-9a-f]{7,40}/i)
+  assert.match(byName['BytePioneer-AI/codex-host'].source, /github\.com\/xufei5620\/xingmang-ai-manager\/tree\/(?:[0-9a-f]{40}|v\d+\.\d+\.\d+(?:[-+][0-9A-Za-z._-]+)?)\/vendor\/codexhost/i)
+  assert.doesNotMatch(byName['BytePioneer-AI/codex-host'].source, /\/tree\/HEAD\/vendor\/codexhost/)
   assert.match(byName['@anthropic-ai/claude-agent-sdk'].license, /Proprietary/)
   assert.match(byName['@anthropic-ai/claude-agent-sdk'].texts[0].text, /Anthropic PBC/)
 })
@@ -426,8 +429,31 @@ test('requires LGPL-3.0, GPL-3.0, source URLs, and Claude Agent SDK notices when
       'BytePioneer-AI/codex-host',
       'GNU LESSER GENERAL PUBLIC LICENSE Version 3',
       'GNU GENERAL PUBLIC LICENSE Version 3',
-      'https://github.com/BytePioneer-AI/codex-host',
+      'https://github.com/BytePioneer-AI/codex-host/tree/3d04f87800000000000000000000000000000000',
       'https://github.com/xufei5620/xingmang-ai-manager/tree/HEAD/vendor/codexhost',
+      '@anthropic-ai/claude-agent-sdk',
+    ].join('\n'),
+  )
+  assert.throws(
+    () =>
+      assertPackagedThirdPartyNotices({
+        resourcesDirectory: resources,
+        electronLicenseDirectory: unpacked,
+        asarPath,
+        asarModule: asar,
+      }),
+    /不得使用变动引用|tree\/HEAD/,
+  )
+
+  writeFile(
+    path.join(resources, NOTICES_FILE_NAME),
+    [
+      NOTICES_HEADING,
+      'BytePioneer-AI/codex-host',
+      'GNU LESSER GENERAL PUBLIC LICENSE Version 3',
+      'GNU GENERAL PUBLIC LICENSE Version 3',
+      'https://github.com/BytePioneer-AI/codex-host/tree/3d04f87800000000000000000000000000000000',
+      'https://github.com/xufei5620/xingmang-ai-manager/tree/v0.2.27/vendor/codexhost',
       '@anthropic-ai/claude-agent-sdk',
     ].join('\n'),
   )
@@ -549,4 +575,52 @@ test('installed motion and @number-flow/react runtime packages carry accepted MI
     assert.ok(info.texts.length > 0 && info.texts.every((entry) => entry.text.trim().length > 0), `${name} must ship a non-empty license file`)
     assert.deepEqual(walkWasm(directory), [], `${name} must not ship WASM binaries`)
   }
+})
+
+test('pins CodexHost XingMang source to GITHUB_SHA, git HEAD, or release tag and rejects floating tree/HEAD (2657-9)', (t) => {
+  const fixtureRoot = temporaryDirectory(t, 'xingmang-notices-pin-')
+  writeFile(path.join(fixtureRoot, 'package.json'), JSON.stringify({ name: 'fixture', version: '0.2.28-rc.1' }))
+
+  const shaFromEnv = '0123456789abcdef0123456789abcdef01234567'
+  assert.equal(
+    resolveCodexhostXingmangSource(fixtureRoot, { env: { GITHUB_SHA: shaFromEnv }, readGitHead: () => null }),
+    `https://github.com/xufei5620/xingmang-ai-manager/tree/${shaFromEnv}/vendor/codexhost`,
+  )
+
+  const shaFromGit = 'fedcba9876543210fedcba9876543210fedcba98'
+  assert.equal(
+    resolveCodexhostXingmangSource(fixtureRoot, { env: {}, readGitHead: () => shaFromGit }),
+    `https://github.com/xufei5620/xingmang-ai-manager/tree/${shaFromGit}/vendor/codexhost`,
+  )
+
+  assert.equal(
+    resolveCodexhostXingmangSource(fixtureRoot, { env: {}, readGitHead: () => null }),
+    'https://github.com/xufei5620/xingmang-ai-manager/tree/v0.2.28-rc.1/vendor/codexhost',
+  )
+
+  assert.throws(
+    () =>
+      assertCodexhostNoticesPresent([
+        'BytePioneer-AI/codex-host',
+        'GNU LESSER GENERAL PUBLIC LICENSE Version 3',
+        'GNU GENERAL PUBLIC LICENSE Version 3',
+        'https://github.com/BytePioneer-AI/codex-host/tree/3d04f87',
+        'https://github.com/xufei5620/xingmang-ai-manager/tree/HEAD/vendor/codexhost',
+        '@anthropic-ai/claude-agent-sdk',
+      ].join('\n')),
+    /tree\/HEAD/,
+  )
+
+  assert.throws(
+    () =>
+      assertCodexhostNoticesPresent([
+        'BytePioneer-AI/codex-host',
+        'GNU LESSER GENERAL PUBLIC LICENSE Version 3',
+        'GNU GENERAL PUBLIC LICENSE Version 3',
+        'https://github.com/BytePioneer-AI/codex-host',
+        'https://github.com/xufei5620/xingmang-ai-manager/tree/v0.2.27/vendor/codexhost',
+        '@anthropic-ai/claude-agent-sdk',
+      ].join('\n')),
+    /上游固定提交源码地址/,
+  )
 })

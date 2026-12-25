@@ -22,16 +22,12 @@ const CATALOG_RELATIVE_PATHS = [
   path.join('bundled-catalog', 'codex-models', 'models.json'),
 ] as const
 
+// 官方价格与限制文档出处：https://api-docs.deepseek.com/quick_start/pricing/ （核对日期：2026-12-25）
+// deepseek-flash 与 deepseek-v4-pro 均为上下文 1M（1,048,576）、最大输出 384K（393,216）。
+// 查不到明确最大输出的型号保留缺省（不自己估小上限），不再传递 maxTokens。
 const KNOWN_MODEL_CONTEXTS: Readonly<Record<string, CodexhostModelContext>> = {
-  'deepseek-chat': { contextWindow: 131_072, maxTokens: 8_192 },
-  'deepseek-reasoner': { contextWindow: 131_072, maxTokens: 8_192 },
-  'deepseek-v3': { contextWindow: 131_072, maxTokens: 8_192 },
-  'deepseek-v3.2': { contextWindow: 131_072, maxTokens: 8_192 },
-  'deepseek-r1': { contextWindow: 131_072, maxTokens: 8_192 },
-  'deepseek-flash': { contextWindow: 1_048_576, maxTokens: 8_192 },
-  'deepseek-v4-pro': { contextWindow: 1_048_576, maxTokens: 8_192 },
-  'gpt-4.1': { contextWindow: 1_047_576, maxTokens: 32_768 },
-  'gpt-4o': { contextWindow: 128_000, maxTokens: 16_384 },
+  'deepseek-flash': { contextWindow: 1_048_576, maxTokens: 393_216 },
+  'deepseek-v4-pro': { contextWindow: 1_048_576, maxTokens: 393_216 },
 }
 
 const KNOWN_MODEL_PREFIXES: readonly (readonly [string, CodexhostModelContext])[] = [
@@ -42,8 +38,6 @@ const KNOWN_MODEL_PREFIXES: readonly (readonly [string, CodexhostModelContext])[
   ['claude-3-5-sonnet', { contextWindow: 200_000 }],
   ['claude-3-5-haiku', { contextWindow: 200_000 }],
   ['gpt-5', { contextWindow: 400_000 }],
-  ['o3', { contextWindow: 200_000 }],
-  ['o4', { contextWindow: 200_000 }],
 ]
 
 const catalogCache = new Map<string, ReadonlyMap<string, CodexhostModelContext>>()

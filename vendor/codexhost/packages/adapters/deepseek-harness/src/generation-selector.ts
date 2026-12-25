@@ -55,6 +55,14 @@ export class DeepSeekGenerationProbeError extends Error {
   }
 }
 
+export interface DeepSeekChildProcessEvent {
+  readonly phase: "spawned" | "exited";
+  readonly pid: number;
+  readonly detached: boolean;
+  readonly command: string;
+  readonly startedAtMs: number;
+}
+
 export interface ProbeDeepSeekGenerationOptions {
   readonly command?: string;
   readonly commandArguments?: readonly string[];
@@ -64,6 +72,7 @@ export interface ProbeDeepSeekGenerationOptions {
   readonly timeoutMs?: number;
   readonly cleanupTimeoutMs?: number;
   readonly outputLimitBytes?: number;
+  readonly onChildProcess?: (event: DeepSeekChildProcessEvent) => void;
 }
 
 export interface DeepSeekGenerationProbeDependencies {
@@ -565,6 +574,7 @@ export async function probeDeepSeekExecutableGeneration(
     environment,
   );
   let child: ChildProcess;
+  const detached = process.platform !== "win32";
   try {
     child = dependencies.spawn(invocation.command, invocation.arguments, {
       env: deepSeekEnvironment(
@@ -573,7 +583,7 @@ export async function probeDeepSeekExecutableGeneration(
         process.platform,
         options.nodeRuntimePath,
       ),
-      detached: process.platform !== "win32",
+      detached,
       stdio: "pipe",
       windowsHide: true,
       windowsVerbatimArguments: invocation.windowsVerbatimArguments,
@@ -582,6 +592,33 @@ export async function probeDeepSeekExecutableGeneration(
     throw isMissingExecutableError(error)
       ? probeError("notInstalled", "DeepSeek Harness executable is not installed")
       : probeError("processExited", "DeepSeek Harness --version could not start");
+  }
+  if (typeof child.pid === "number" && Number.isSafeInteger(child.pid) && child.pid > 0) {
+    const pid = child.pid;
+    const startedAtMs = Date.now();
+    options.onChildProcess?.({
+      phase: "spawned",
+      pid,
+      detached,
+      command: invocation.command,
+      startedAtMs,
+    });
+    let exitedNotified = false;
+    const notifyExited = (): void => {
+      if (exitedNotified) return;
+      exitedNotified = true;
+      options.onChildProcess?.({
+        phase: "exited",
+        pid,
+        detached,
+        command: invocation.command,
+        startedAtMs,
+      });
+    };
+    child.once("exit", notifyExited);
+    child.once("error", () => {
+      if (child.exitCode !== null || child.signalCode !== null) notifyExited();
+    });
   }
   const output = await captureVersionOutput(
     child,

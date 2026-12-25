@@ -418,6 +418,7 @@ function resolveMcpToolCallTimeoutMs(value: number | undefined): number {
 
 export async function cleanupStaleDeepSeekIsolationPatchesInDir(
   directory: string,
+  options: { readonly shouldKeepFilename?: (filename: string) => boolean } = {},
 ): Promise<string[]> {
   let entries;
   try {
@@ -434,6 +435,7 @@ export async function cleanupStaleDeepSeekIsolationPatchesInDir(
   for (const entry of entries) {
     if (!entry.isFile() && !entry.isSymbolicLink()) continue;
     if (!STALE_PATCH_FILENAME_PATTERN.test(entry.name)) continue;
+    if (options.shouldKeepFilename?.(entry.name)) continue;
     const candidate = join(directory, entry.name);
     try {
       await rm(candidate);

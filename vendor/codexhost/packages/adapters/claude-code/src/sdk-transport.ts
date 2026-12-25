@@ -131,6 +131,14 @@ interface AutonomousSegment {
   live: boolean;
 }
 
+export interface ClaudeChildProcessEvent {
+  readonly phase: "spawned" | "exited";
+  readonly pid: number;
+  readonly detached: boolean;
+  readonly command: string;
+  readonly startedAtMs: number;
+}
+
 export interface ClaudeSdkTransportOptions {
   command?: string;
   nodeRuntimePath?: string;
@@ -153,6 +161,7 @@ export interface ClaudeSdkTransportOptions {
   onPermissionModeChanged(permissionMode: ClaudePermissionMode): void;
   onFault(error: unknown): void;
   onPlanLimit(planLimit: ClaudePlanLimitEvent): void;
+  onChildProcess?: (event: ClaudeChildProcessEvent) => void;
   isolation?: import("./transport.js").ClaudeIsolationOptions;
   queryFactory?: typeof query;
 }
@@ -164,6 +173,7 @@ export interface ClaudeSdkModelInspectorOptions {
   cwd: string;
   closeTimeoutMs: number;
   inspectTimeoutMs?: number;
+  onChildProcess?: (event: ClaudeChildProcessEvent) => void;
   queryFactory?: typeof query;
 }
 
@@ -404,6 +414,7 @@ export class ClaudeSdkTransport implements ClaudeTurnTransport {
   readonly #onFault: (error: unknown) => void;
   readonly #onPermissionModeChanged: (permissionMode: ClaudePermissionMode) => void;
   readonly #onPlanLimit: (planLimit: ClaudePlanLimitEvent) => void;
+  readonly #onChildProcess: ((event: ClaudeChildProcessEvent) => void) | undefined;
   readonly #openMode: "create" | "resume";
   #permissionMode: ClaudePermissionMode;
   readonly #allowDangerouslySkipPermissions: boolean;
@@ -472,6 +483,7 @@ export class ClaudeSdkTransport implements ClaudeTurnTransport {
     this.#onFault = options.onFault;
     this.#onPermissionModeChanged = options.onPermissionModeChanged;
     this.#onPlanLimit = options.onPlanLimit;
+    this.#onChildProcess = options.onChildProcess;
     this.#openMode = options.openMode;
     this.#permissionMode = options.permissionMode;
     this.#allowDangerouslySkipPermissions = options.allowDangerouslySkipPermissions ?? false;
@@ -1511,14 +1523,42 @@ export class ClaudeSdkTransport implements ClaudeTurnTransport {
   #spawn(options: SpawnOptions): ChildProcessWithoutNullStreams {
     if (this.#closing) throw new Error("Claude SDK transport is closing");
     const spawnCommand = resolveSpawnNodeExecutable(options.command, this.#nodeRuntimePath);
+    const detached = process.platform !== "win32";
     const child = spawn(spawnCommand, options.args, {
       cwd: options.cwd,
       env: options.env,
       signal: options.signal,
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
-      detached: process.platform !== "win32",
+      detached,
     });
+    if (typeof child.pid === "number" && Number.isSafeInteger(child.pid) && child.pid > 0) {
+      const pid = child.pid;
+      const startedAtMs = Date.now();
+      this.#onChildProcess?.({
+        phase: "spawned",
+        pid,
+        detached,
+        command: spawnCommand,
+        startedAtMs,
+      });
+      let exitedNotified = false;
+      const notifyExited = (): void => {
+        if (exitedNotified) return;
+        exitedNotified = true;
+        this.#onChildProcess?.({
+          phase: "exited",
+          pid,
+          detached,
+          command: spawnCommand,
+          startedAtMs,
+        });
+      };
+      child.once("exit", notifyExited);
+      child.once("error", () => {
+        if (child.exitCode !== null || child.signalCode !== null) notifyExited();
+      });
+    }
     child.stderr.on("data", (chunk: Buffer | string) => {
       this.#stderrTail = sanitizeDiagnosticTail(`${this.#stderrTail}${chunk.toString()}`);
     });
@@ -1543,6 +1583,7 @@ export class ClaudeSdkModelInspector implements ClaudeModelInspector {
   readonly #nodeRuntimePath: string | undefined;
   readonly #cwd: string;
   readonly #environment: NodeJS.ProcessEnv;
+  readonly #onChildProcess: ((event: ClaudeChildProcessEvent) => void) | undefined;
   readonly #input = new PushableInput<SDKUserMessage>();
   readonly #queryFactory: typeof query | undefined;
   #closePromise: Promise<void> | null = null;
@@ -1559,6 +1600,7 @@ export class ClaudeSdkModelInspector implements ClaudeModelInspector {
     this.#nodeRuntimePath = options.nodeRuntimePath;
     this.#cwd = options.cwd;
     this.#environment = options.environment ?? process.env;
+    this.#onChildProcess = options.onChildProcess;
     this.#queryFactory = options.queryFactory;
   }
 
@@ -1666,13 +1708,42 @@ export class ClaudeSdkModelInspector implements ClaudeModelInspector {
 
   #spawn(options: SpawnOptions): ChildProcessWithoutNullStreams {
     const spawnCommand = resolveSpawnNodeExecutable(options.command, this.#nodeRuntimePath);
+    const detached = process.platform !== "win32";
     const child = spawn(spawnCommand, options.args, {
       cwd: options.cwd,
       env: options.env,
       signal: options.signal,
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
+      detached,
     });
+    if (typeof child.pid === "number" && Number.isSafeInteger(child.pid) && child.pid > 0) {
+      const pid = child.pid;
+      const startedAtMs = Date.now();
+      this.#onChildProcess?.({
+        phase: "spawned",
+        pid,
+        detached,
+        command: spawnCommand,
+        startedAtMs,
+      });
+      let exitedNotified = false;
+      const notifyExited = (): void => {
+        if (exitedNotified) return;
+        exitedNotified = true;
+        this.#onChildProcess?.({
+          phase: "exited",
+          pid,
+          detached,
+          command: spawnCommand,
+          startedAtMs,
+        });
+      };
+      child.once("exit", notifyExited);
+      child.once("error", () => {
+        if (child.exitCode !== null || child.signalCode !== null) notifyExited();
+      });
+    }
     child.stderr.on("data", (chunk: Buffer | string) => {
       this.#stderrTail = sanitizeDiagnosticTail(`${this.#stderrTail}${chunk.toString()}`);
     });

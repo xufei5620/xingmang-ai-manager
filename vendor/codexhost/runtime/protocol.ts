@@ -259,6 +259,17 @@ export interface WorkerErrorEvent {
   readonly message: string;
 }
 
+export interface WorkerChildProcessEvent {
+  readonly type: "childProcess";
+  readonly phase: "spawned" | "exited";
+  readonly pid: number;
+  readonly engine: WorkerEngine;
+  readonly detached: boolean;
+  readonly command: string;
+  readonly startedAtMs: number;
+  readonly sessionId?: string;
+}
+
 export type WorkerEvent =
   | WorkerReadyEvent
   | WorkerShutdownAckEvent
@@ -266,5 +277,6 @@ export type WorkerEvent =
   | WorkerTextDeltaEvent
   | WorkerActionEvent
   | WorkerApprovalRequestEvent
+  | WorkerChildProcessEvent
   | WorkerDoneEvent
   | WorkerErrorEvent;

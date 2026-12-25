@@ -6,6 +6,7 @@ export type {
   DeepSeekHarnessAdapterDependencies,
   DeepSeekHarnessAdapterOptions,
 } from "./deepseek-harness-adapter.js";
+export type { DeepSeekChildProcessEvent } from "./generation-selector.js";
 export {
   DEFAULT_DSH_MCP_TOOL_CALL_TIMEOUT_MS,
   DSH_DISABLED_PLUGIN_IDS,
