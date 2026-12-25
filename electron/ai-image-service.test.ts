@@ -992,6 +992,59 @@ describe('AI image service', () => {
     expect(fetchImpl).not.toHaveBeenCalled()
   })
 
+  it.each(['resolve', 'reject'])('cancels preparing and queued pictures only for the submitting account before credentials %s', async (outcome) => {
+    const fetchImpl = vi.fn(async () => response({ data: [{ b64_json: 'aGVsbG8=' }] }))
+    const { service, credentials, assets } = setup(fetchImpl, { maxActive: 1, maxQueued: 2 })
+    assets.prepareProject = vi.fn(async () => undefined)
+    assets.assertWritable = vi.fn(async () => undefined)
+    let releaseCredential!: () => void
+    const gate = new Promise<void>((resolve) => { releaseCredential = resolve })
+    const resolveCredential = credentials.resolveCredential.getMockImplementation()!
+    credentials.resolveCredential.mockImplementationOnce(async (group) => {
+      await gate
+      if (outcome === 'reject') throw new Error('凭据准备失败')
+      return { ...await resolveCredential(group), userId: 8 }
+    })
+    const input = { group: '生图分组', model: 'gpt-image-2', prompt: '图', expectedUserId: 8 }
+    const preparing = service.edit(4, { ...input, requestId: 'preparing', projectId: 'project-8', sourceAssetIds: ['a'.repeat(43)] })
+    const queued = service.generate(4, { ...input, requestId: 'queued' })
+    const other = service.generate(4, { ...input, requestId: 'other', expectedUserId: 7 })
+    await vi.waitFor(() => expect(credentials.resolveCredential).toHaveBeenCalledTimes(1))
+
+    expect(service.cancelUser(9)).toBe(0)
+    const canceled = service.cancelUser(8)
+    releaseCredential()
+    const outcomes = await Promise.allSettled([preparing, queued, other])
+    expect(canceled).toBe(2)
+    expect(outcomes).toMatchObject([
+      { status: 'rejected', reason: new Error('已取消生图请求') },
+      { status: 'rejected', reason: new Error('已取消生图请求') },
+      { status: 'fulfilled', value: [{ assetId: 'asset-b64' }] },
+    ])
+    await service.whenIdle()
+    expect(credentials.resolveCredential).toHaveBeenCalledTimes(2)
+    expect(assets.prepareProject).toHaveBeenCalledExactlyOnceWith(7, undefined)
+    expect(assets.assertWritable).toHaveBeenCalledExactlyOnceWith(7, undefined)
+    expect(assets.readOwned).not.toHaveBeenCalled()
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
+    expect(assets.storeBase64).toHaveBeenCalledWith(7, 'aGVsbG8=', { prompt: '图' })
+  })
+
+  it('requires a known owner for account-scoped stops but still lets the sender stop an unbound picture', async () => {
+    const fetchImpl = vi.fn(async () => response({ data: [] }))
+    const { service } = setup(fetchImpl)
+    const pending = service.generate(4, { requestId: 'unbound', group: '生图分组', model: 'gpt-image-2', prompt: '图' })
+    expect(service.cancelUser(7)).toBe(0)
+    const scoped = service.cancel(4, 'unbound', 7)
+    const bySender = service.cancel(4, 'unbound')
+    const [outcome] = await Promise.allSettled([pending])
+    expect(scoped).toEqual({ canceled: false, mayStillComplete: false })
+    expect(bySender).toEqual({ canceled: true, mayStillComplete: false })
+    expect(outcome).toMatchObject({ status: 'rejected', reason: new Error('已取消生图请求') })
+    await service.whenIdle()
+    expect(fetchImpl).not.toHaveBeenCalled()
+  })
+
   it('rejects work beyond maxQueued without starting credentials or fetch', async () => {
     const fetchImpl = vi.fn((_url: URL | RequestInfo, init?: RequestInit) => new Promise<Response>((_resolve, reject) => {
       init?.signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')), { once: true })

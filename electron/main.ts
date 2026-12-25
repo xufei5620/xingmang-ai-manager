@@ -169,7 +169,7 @@ import { createManualRedirectFetch } from './manual-redirect-fetch'
 import { createPaymentWindowController, resolvePaymentAccountOwner, resolvePaymentAppLaunchScheme, type PaymentWindowProxyMode } from './payment-window'
 import { createInvoicePortalWindowController, type InvoicePortalIdentity } from './invoice-portal-window'
 import { createPaymentOrderStatusReader } from './payment-status-reader'
-import { registerIpcHandlers, type AppWindowMode, type IpcRegistrationOptions } from './ipc'
+import { createVideoStudioRequests, registerIpcHandlers, type AppWindowMode, type IpcRegistrationOptions } from './ipc'
 import { removeMacLoginItem, removeMacManagedTools, resolveMacAppBundlePath, runMacUninstall } from './macos-uninstall'
 import { clearLoginAndChatRecords, clearUpdaterCache, removeCliHooksRememberingRestore, resolveUpdaterCacheDirectory } from './uninstall-cleanup'
 import {
@@ -2088,6 +2088,7 @@ if (!hasSingleInstanceLock) {
     const createAccountClient = createAccountClientFactory({ vault, routes: networkRoutes, runtimeLog })
     // 画布控制器在下面才建（它要用到这里建的账号服务）。换账号一开始就要叫停它正等着的关闭确认，所以先留个空位，建好再接上。
     let cancelPendingCanvasClose: (() => void) | undefined
+    const videoStudioRequests = createVideoStudioRequests()
     const accounts = createRealmAccountService({
       vault,
       createClient: createAccountClient,
@@ -2103,6 +2104,8 @@ if (!hasSingleInstanceLock) {
         paymentWindow.suspend(resolvePaymentAccountOwner(accounts.getSiteId(), accounts.client.getSessionState()))
         // 排在安装后面还没轮到的「打开」当场出队，不陪前面的安装等到超时（#1085）。
         accountWork.abortQueued()
+        // 等功能开关或草稿保存的那一单也占着账号工作，先叫停它再等其余任务收尾。
+        videoStudioRequests.cancelPending()
         // 主窗口点开另一个画布项目时，画布在问「要不要关掉当前项目」，这次点击占着账号工作（canvas:open-project）。
         // 不当场取消，下面等账号工作做完就要陪它等到关闭确认超时（60 秒），换账号、退出登录一直转圈。
         cancelPendingCanvasClose?.()
@@ -2140,6 +2143,7 @@ if (!hasSingleInstanceLock) {
         // 换了人或退出：开票窗口关掉，上一个人的开票登录清掉；续期这类同一个人的变化它自己会略过。
         invoicePortalWindow.setAccount(invoicePortalIdentity(siteId, state))
         if (!accountIdentity.advance(identity)) return
+        videoStudioRequests.cancelPending()
         // 只在换了人时才让加速作废在路上的请求：续期换凭据、付款后刷新也会走到这里，
         // 那时推进加速的代数会让正在查的状态报「账号已变更」，查询途中还会把正在跑的加速停掉。
         void acceleration?.onAccountChanged().catch((error) => runtimeLog.exception('network', 'acceleration.account-change.failed', error))
@@ -2937,6 +2941,7 @@ if (!hasSingleInstanceLock) {
       })
     }
     const unregisterIpcHandlers = registerIpcHandlers({
+      videoStudioRequests,
       storageUsage,
       acceleration: userAcceleration,
       sensitiveClipboard,
@@ -3682,6 +3687,7 @@ if (!hasSingleInstanceLock) {
       },
       onUpdateQuitAborted: () => accountRestoreRetry.resumeAfterAbortedQuit(),
       prepareToQuit: async () => {
+        videoStudioRequests.cancelPending()
         accountRestoreRetry.suspendForQuit()
         // 这里只等两秒，没收完的由加速辅助进程在退出后接着改回（Mac 上可能还要输一次电脑密码）。2026-10-25 客户
         // 日志里打开 Codex 时自动连的那一次只有「已连接」、没有「已断开」：它是重开星芒时在这里收回的，日志里却一个字都没留。

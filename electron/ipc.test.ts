@@ -70,7 +70,7 @@ vi.mock('electron', () => ({
   clipboard: { writeText: electronMocks.writeText, readText: electronMocks.readText, clear: electronMocks.clearClipboard },
 }))
 
-import { registerIpcHandlers } from './ipc'
+import { createVideoStudioRequests, registerIpcHandlers } from './ipc'
 import { accelerationStateLogKey } from './ipc/handler-log'
 import { parseAppUninstallRequest, parseDiagnosticsRunOptions, parseExternalClientScanOptions, parseNodeRuntimeInstallRequest, parseUpdateDownloadOptions } from './ipc/parsers/system'
 import { parseRunningToolsProviders } from './ipc/parsers/tools'
@@ -816,8 +816,9 @@ describe('registerIpcHandlers', () => {
       const savedAccounts = { list: vi.fn(async () => []), getSession: vi.fn(async () => ({ userId: 2, cookies: ['refresh_token=saved-private-cookie'] })), remove: vi.fn(async () => undefined) }
       const chatService = { cancelUser: vi.fn(() => 1), cancelAll: vi.fn(() => 2), dispose: vi.fn() }
       const imageService = { cancelUser: vi.fn(() => 1), cancelAll: vi.fn(() => 2) }
-      const registered = register(serviceStub(), 'C:\\app-data\\logs', undefined, accountService, undefined, undefined, { savedAccounts, chatService, imageService } as never)
-      return { ...registered, savedAccounts, chatService, imageService, handler: electronMocks.handlers.get('account:switch-saved')! }
+      const videoService = { cancelUser: vi.fn(() => 1), cancelAll: vi.fn(() => 2) }
+      const registered = register(serviceStub(), 'C:\\app-data\\logs', undefined, accountService, undefined, undefined, { savedAccounts, chatService, imageService, videoService } as never)
+      return { ...registered, savedAccounts, chatService, imageService, videoService, handler: electronMocks.handlers.get('account:switch-saved')! }
     }
 
     it.each(['invalid-session', 'network-failure', 'encrypted-index-failure'] as const)('does not cancel A or close its payment window when switching fails: %s', async (failure) => {
@@ -830,6 +831,8 @@ describe('registerIpcHandlers', () => {
       expect(h.chatService.cancelAll).not.toHaveBeenCalled()
       expect(h.imageService.cancelUser).not.toHaveBeenCalled()
       expect(h.imageService.cancelAll).not.toHaveBeenCalled()
+      expect(h.videoService.cancelUser).not.toHaveBeenCalled()
+      expect(h.videoService.cancelAll).not.toHaveBeenCalled()
       expect(h.paymentWindow.destroy).not.toHaveBeenCalled()
       expect(h.accountService.logout).not.toHaveBeenCalled()
     })
@@ -842,6 +845,7 @@ describe('registerIpcHandlers', () => {
       const duplicate = h.handler(trustedEvent(), id)
       await vi.waitFor(() => expect(h.accountService.switchSession).toHaveBeenCalledOnce())
       expect(h.chatService.cancelUser).not.toHaveBeenCalled()
+      expect(h.videoService.cancelUser).not.toHaveBeenCalled()
       expect(h.paymentWindow.destroy).not.toHaveBeenCalled()
       expect(() => h.handler(trustedEvent(), savedAccountId(origin, 3))).toThrow('正在切换账号')
       vi.mocked(h.accountService.getSessionState).mockReturnValue(accountB)
@@ -851,6 +855,8 @@ describe('registerIpcHandlers', () => {
       expect(h.savedAccounts.getSession).toHaveBeenCalledWith(id, origin)
       expect(h.chatService.cancelUser).toHaveBeenCalledExactlyOnceWith(1)
       expect(h.imageService.cancelUser).toHaveBeenCalledExactlyOnceWith(1)
+      expect(h.videoService.cancelUser).toHaveBeenCalledExactlyOnceWith(1)
+      expect(h.videoService.cancelAll).not.toHaveBeenCalled()
       expect(h.chatService.cancelAll).not.toHaveBeenCalled()
       expect(h.imageService.cancelAll).not.toHaveBeenCalled()
       expect(h.paymentWindow.destroy).toHaveBeenCalledOnce()
@@ -1258,7 +1264,7 @@ describe('registerIpcHandlers', () => {
 
     const ownerEvent = trustedEvent(undefined, 17)
     expect(start(ownerEvent, input)).toEqual({ requestId: 'request-1', accepted: true })
-    expect(chatService.start).toHaveBeenCalledWith(expect.objectContaining({ senderId: 17, ...input }))
+    expect(chatService.start).toHaveBeenCalledWith(expect.objectContaining({ senderId: 17, ...input, expectedUserId: 7 }))
     expect(JSON.stringify(await start(trustedEvent(undefined, 18), input))).not.toMatch(/apiKey|Authorization|Bearer|sk-secret/i)
 
     const generateImage = electronMocks.handlers.get('chat:generate-image')!
@@ -1331,8 +1337,13 @@ describe('registerIpcHandlers', () => {
       canceled: true,
       mayStillComplete: true,
     })
-    expect(chatService.cancel).toHaveBeenCalledWith(22, 'request-1')
-    expect(imageService.cancel).toHaveBeenCalledWith(22, 'request-1')
+    expect(chatService.cancel).toHaveBeenCalledWith(22, 'request-1', 7)
+    expect(imageService.cancel).toHaveBeenCalledWith(22, 'request-1', 7)
+    vi.mocked(accountService.getSessionState).mockReturnValue({ authenticated: false, account: null })
+    expect(() => start(ownerEvent, input)).toThrow('请先登录账号')
+    expect(cancel(ownerEvent, 'request-1')).toEqual({ canceled: false, mayStillComplete: false })
+    expect(chatService.cancel).toHaveBeenCalledOnce()
+    expect(imageService.cancel).toHaveBeenCalledOnce()
 
     const destroyed = vi.mocked(ownerEvent.sender.once).mock.calls.find(([event]) => event === 'destroyed')?.[1]
     expect(destroyed).toBeTypeOf('function')
@@ -1452,6 +1463,7 @@ describe('registerIpcHandlers', () => {
         }),
         cancel: vi.fn(() => ({ canceled: true, mayStillComplete: true })),
         cancelSender: vi.fn(() => 0),
+        cancelUser: vi.fn(() => 0),
         cancelAll: vi.fn(() => 0),
       }
     }
@@ -1521,6 +1533,8 @@ describe('registerIpcHandlers', () => {
       const second = register(serviceStub(), 'C:\\app-data\\logs', undefined, signedIn(null), undefined, undefined, {}, { videoService: signedOut })
       await expect(electronMocks.handlers.get('video:generate')!(trustedEvent(), input)).rejects.toThrow('请先登录账号')
       expect(signedOut.generate).not.toHaveBeenCalled()
+      expect(electronMocks.handlers.get('video:cancel')!(trustedEvent(), 'video-1')).toEqual({ canceled: false, mayStillComplete: false })
+      expect(signedOut.cancel).not.toHaveBeenCalled()
       second.dispose()
     })
 
@@ -1568,6 +1582,260 @@ describe('registerIpcHandlers', () => {
       dispose()
     })
 
+    it('stops a storyboard and a clip before the video studio switch has been checked', async () => {
+      let finishCheck!: () => void
+      const checking = new Promise<void>((resolve) => { finishCheck = resolve })
+      const remoteFeatures = { assertOn: vi.fn(() => checking) }
+      const videoService = videoServiceStub()
+      videoService.cancel.mockReturnValue({ canceled: false, mayStillComplete: false })
+      const chatService = { completeOnce: vi.fn(async () => '{}'), dispose: vi.fn() }
+      const { dispose } = register(serviceStub(), undefined, undefined, signedIn(), undefined, undefined, { chatService } as never, { videoService, remoteFeatures })
+      const event = trustedEvent()
+      const cancel = electronMocks.handlers.get('video:cancel')!
+      const plan = electronMocks.handlers.get('video-studio:plan')!(event, {
+        requestId: 'plan-1', group: '文字分组', model: 'gpt-6-astra', idea: '一只橘猫回家', shotCount: 1, secondsPerShot: 6, aspect: '9:16', captions: true,
+      })
+      const video = electronMocks.handlers.get('video:generate')!(event, {
+        requestId: 'video-1', group: '视频分组', model: 'grok-video', prompt: '海浪', seconds: '6',
+      })
+      expect(remoteFeatures.assertOn).toHaveBeenCalledTimes(2)
+      const stops = ['plan-1', 'video-1'].map((id) => cancel(event, id))
+      finishCheck()
+      await Promise.all([
+        expect(plan).rejects.toThrow('已停止生成分镜'),
+        expect(video).rejects.toThrow('已取消视频请求'),
+      ])
+      expect(stops).toEqual(Array(2).fill({ canceled: true, mayStillComplete: false }))
+      expect(chatService.completeOnce).not.toHaveBeenCalled()
+      expect(videoService.generate).not.toHaveBeenCalled()
+      expect(videoService.cancel).not.toHaveBeenCalled()
+      dispose()
+    })
+
+    it.each(['stop', 'close'])('does not submit a clip after %s while its storyboard is being saved', async (action) => {
+      let saved!: () => void
+      const saving = new Promise<void>((resolve) => { saved = resolve })
+      const videoStudioProjects = { read: vi.fn(), write: vi.fn(), idle: vi.fn(async () => {}).mockReturnValueOnce(saving) }
+      const videoService = videoServiceStub()
+      videoService.cancel.mockReturnValue({ canceled: false, mayStillComplete: false })
+      const account = signedIn()
+      const { dispose } = register(serviceStub(), undefined, undefined, account, undefined, undefined, {}, { videoService, videoStudioProjects })
+      const generate = electronMocks.handlers.get('video:generate')!
+      const cancel = electronMocks.handlers.get('video:cancel')!
+      const input = { requestId: 'video-1', group: '视频分组', model: 'grok-video', prompt: '海浪', seconds: '6' }
+      const event = trustedEvent(undefined, 17)
+      const video = generate(event, input)
+      await vi.waitFor(() => expect(videoStudioProjects.idle).toHaveBeenCalledOnce())
+      if (action === 'stop') {
+        expect(cancel(trustedEvent(undefined, 18), input.requestId)).toEqual({ canceled: false, mayStillComplete: false })
+        vi.mocked(account.getSessionState).mockReturnValue(signedIn(8).getSessionState())
+        expect(cancel(event, input.requestId)).toEqual({ canceled: false, mayStillComplete: false })
+        vi.mocked(account.getSessionState).mockReturnValue(signedIn(7).getSessionState())
+        expect(cancel(event, input.requestId)).toEqual({ canceled: true, mayStillComplete: false })
+      } else {
+        const destroyed = event.sender.once.mock.calls.find(([name]) => name === 'destroyed')?.[1]
+        ;(destroyed as () => void)()
+      }
+      await expect(video).rejects.toThrow('已取消视频请求')
+      saved()
+      expect(videoService.generate).not.toHaveBeenCalled()
+      if (action === 'stop') await expect(generate(event, input)).resolves.toEqual(clip)
+      dispose()
+    })
+
+    describe('video session isolation', () => {
+      const sid = '123e4567-e89b-42d3-a456-426614174000'
+      const origin = new URL(resolveRelaySite(undefined).accountBaseUrl!).origin
+      const storyboard = { title: '回家', shots: [{ prompt: '橘猫在雨里', caption: '下雨了' }] }
+      const stoppedClip = { status: 'rejected', reason: { message: '已取消视频请求' } }
+      const stoppedPlan = { status: 'rejected', reason: { message: '已停止生成分镜' } }
+      const stoppedRequests = [stoppedClip, stoppedPlan, stoppedClip]
+      const nextTurn = () => new Promise<void>((resolve) => setImmediate(resolve))
+
+      function deferred() {
+        let resolve!: () => void
+        const promise = new Promise<void>((done) => { resolve = done })
+        return { promise, resolve }
+      }
+
+      function setup(options: Pick<Parameters<typeof registerIpcHandlers>[0], 'accountWork' | 'videoStudioRequests'> = {}) {
+        const account = signedIn()
+        const initial = account.getSessionState()
+        let revision = 0
+        const changeSession = (userId: number | null) => {
+          // 回到 A 时连公开资料的对象都不变，只有本次登录的版本号能区分。
+          vi.mocked(account.getSessionState).mockReturnValue(userId === 7 ? initial : signedIn(userId).getSessionState())
+          vi.mocked(account.getSessionRevision).mockReturnValue(++revision)
+        }
+        vi.mocked(account.logout).mockImplementation(() => changeSession(null))
+        vi.mocked(account.switchSession).mockImplementation(async ({ userId }) => {
+          changeSession(userId)
+          return true
+        })
+        const savedAccounts = { list: vi.fn(), getSession: vi.fn(async () => ({ userId: 8, cookies: [] })), remove: vi.fn() }
+        const chatService = {
+          completeOnce: vi.fn(async () => JSON.stringify(storyboard)),
+          cancelUser: vi.fn(), cancelAll: vi.fn(), dispose: vi.fn(),
+        }
+        const videoService = videoServiceStub()
+        const assertOn = vi.fn(async () => {})
+        const idle = vi.fn(async () => {})
+        const { dispose } = register(serviceStub(), undefined, undefined, account, undefined, undefined, {
+          savedAccounts, chatService: chatService as never, videoService,
+        }, { ...options, remoteFeatures: { assertOn }, videoStudioProjects: { read: vi.fn(), write: vi.fn(), idle } })
+        const event = trustedEvent()
+        const invoke = (channel: string, ...args: unknown[]) => electronMocks.handlers.get(channel)!(event, ...args)
+        const plan = () => invoke('video-studio:plan', {
+          requestId: 'plan', group: '文字分组', model: 'gpt-6-astra', idea: '橘猫回家', shotCount: 1, secondsPerShot: 6, aspect: '9:16', captions: true,
+        })
+        const generate = (requestId: string) => invoke('video:generate', { requestId, group: '视频分组', model: 'grok-video', prompt: '海浪', seconds: '6' })
+        const revoke = (current: boolean) => {
+          vi.mocked(account.revokeLoginSession).mockImplementationOnce(async () => {
+            if (current) changeSession(null)
+            return { revokedSid: sid, current }
+          })
+          return invoke('account:revoke-login-session', sid)
+        }
+        const holdRequests = async () => {
+          // 一段已经在等草稿落盘，另两单仍在等远端开关。两个等待都不依赖计时器。
+          const saving = deferred()
+          const checking = deferred()
+          idle.mockReturnValueOnce(saving.promise)
+          const first = generate('saving')
+          await nextTurn()
+          expect(idle).toHaveBeenCalledOnce()
+          assertOn.mockReturnValueOnce(checking.promise).mockReturnValueOnce(checking.promise)
+          const pending = Promise.allSettled([first, plan(), generate('checking')])
+          expect(assertOn).toHaveBeenCalledTimes(3)
+          return { pending, release() { saving.resolve(); checking.resolve() } }
+        }
+        return { invoke, changeSession, revoke, holdRequests, assertOn, plan, generate, chatService, videoService, dispose }
+      }
+
+      it.each(['switch-saved', 'logout', 'revoke-current'])('frees pending requests on %s before either wait finishes', async (action) => {
+        const h = setup()
+        const old = await h.holdRequests()
+        if (action === 'switch-saved') await h.invoke('account:switch-saved', savedAccountId(origin, 8))
+        else if (action === 'logout') await h.invoke('account:logout')
+        else await h.revoke(true)
+        const stopped = await Promise.race([old.pending, nextTurn()])
+        if (action !== 'switch-saved') h.changeSession(7)
+
+        // 新登录复用同一窗口的请求号，旧等待晚到也不能删掉新请求或补交旧单。
+        const replacement = deferred()
+        h.assertOn.mockReturnValue(replacement.promise)
+        const fresh = Promise.allSettled([h.generate('saving'), h.plan(), h.generate('checking')])
+        old.release()
+        await nextTurn()
+        expect(stopped).toMatchObject(stoppedRequests)
+        expect(h.chatService.completeOnce).not.toHaveBeenCalled()
+        expect(h.videoService.generate).not.toHaveBeenCalled()
+        expect(h.invoke('video:cancel', 'saving')).toEqual({ canceled: true, mayStillComplete: false })
+        expect(h.videoService.cancel).not.toHaveBeenCalled()
+        replacement.resolve()
+        await expect(fresh).resolves.toMatchObject([
+          stoppedClip, { status: 'fulfilled', value: storyboard }, { status: 'fulfilled', value: clip },
+        ])
+        const expectedUserId = action === 'switch-saved' ? 8 : 7
+        expect(h.chatService.completeOnce).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ expectedUserId }))
+        expect(h.videoService.generate).toHaveBeenCalledExactlyOnceWith(101, expect.objectContaining({ requestId: 'checking', expectedUserId }), expect.any(Object))
+        h.dispose()
+      })
+
+      it('drains the account work gate during quiesce without waiting for the feature check or project save', async () => {
+        const accountWork = createAccountWorkGate({ revision: () => 0, assertReady: () => undefined })
+        const videoStudioRequests = createVideoStudioRequests()
+        const h = setup({ accountWork, videoStudioRequests })
+        const old = await h.holdRequests()
+        const idle = () => Promise.race([accountWork.whenIdle().then(() => true), nextTurn()])
+        expect(await idle()).toBeUndefined()
+        // 主进程先让旧账号的工作结束，才真正换账号。这里故意不推进登录版本号。
+        videoStudioRequests.cancelPending()
+        expect(await idle()).toBe(true)
+        await expect(old.pending).resolves.toMatchObject(stoppedRequests)
+        old.release()
+        await nextTurn()
+        expect(h.chatService.completeOnce).not.toHaveBeenCalled()
+        expect(h.videoService.generate).not.toHaveBeenCalled()
+        h.dispose()
+      })
+
+      it.each(['A-B-A', 'same-account reauthentication'])('blocks a silent revision change before handoff: %s', async (action) => {
+        const h = setup()
+        const old = await h.holdRequests()
+        h.changeSession(action === 'A-B-A' ? 8 : null)
+        h.changeSession(7)
+        old.release()
+        await expect(old.pending).resolves.toMatchObject(stoppedRequests)
+        expect(h.chatService.completeOnce).not.toHaveBeenCalled()
+        expect(h.videoService.generate).not.toHaveBeenCalled()
+        h.dispose()
+      })
+
+      it('keeps pending requests when another login is revoked', async () => {
+        const h = setup()
+        const work = await h.holdRequests()
+        await h.revoke(false)
+        work.release()
+        await expect(work.pending).resolves.toMatchObject([
+          { status: 'fulfilled', value: clip }, { status: 'fulfilled', value: storyboard }, { status: 'fulfilled', value: clip },
+        ])
+        h.dispose()
+      })
+
+      it('does not pay for a storyboard retry after the login changed during the first answer', async () => {
+        const h = setup()
+        h.chatService.completeOnce.mockImplementationOnce(async () => {
+          h.changeSession(7)
+          return '无法解析'
+        })
+        await expect(h.plan()).rejects.toThrow('已停止生成分镜')
+        expect(h.chatService.completeOnce).toHaveBeenCalledOnce()
+        h.dispose()
+      })
+
+      it('leaves a submitted clip to the service when switching accounts', async () => {
+        const h = setup()
+        const canceled = new Error('视频服务已停止等待')
+        const submitting = deferred()
+        h.videoService.generate.mockImplementationOnce(async () => { await submitting.promise; throw canceled })
+        const submitted = h.generate('submitted')
+        await nextTurn()
+        expect(h.videoService.generate).toHaveBeenCalledOnce()
+        await h.invoke('account:switch-saved', savedAccountId(origin, 8))
+        expect(h.videoService.cancelUser).toHaveBeenCalledExactlyOnceWith(7)
+        expect(h.videoService.cancel).not.toHaveBeenCalled()
+        expect(h.videoService.cancelAll).not.toHaveBeenCalled()
+        submitting.resolve()
+        await expect(submitted).rejects.toBe(canceled)
+        h.dispose()
+      })
+    })
+
+    it('rejects a duplicate clip and keeps service cancellation authoritative after handoff', async () => {
+      let saved!: () => void
+      const saving = new Promise<void>((resolve) => { saved = resolve })
+      const videoStudioProjects = { read: vi.fn(), write: vi.fn(), idle: vi.fn(async () => {}).mockReturnValueOnce(saving) }
+      const videoService = videoServiceStub()
+      const { dispose } = register(serviceStub(), undefined, undefined, signedIn(), undefined, undefined, {}, { videoService, videoStudioProjects })
+      const generate = electronMocks.handlers.get('video:generate')!
+      const cancel = electronMocks.handlers.get('video:cancel')!
+      const event = trustedEvent(undefined, 17)
+      const input = { requestId: 'video-1', group: '视频分组', model: 'grok-video', prompt: '海浪', seconds: '6' }
+      const video = generate(event, input)
+      await expect(generate(event, input)).rejects.toThrow('该视频请求正在处理中')
+      videoService.generate.mockImplementationOnce(async () => {
+        await expect(generate(event, input)).rejects.toThrow('该视频请求正在处理中')
+        expect(cancel(event, input.requestId)).toEqual({ canceled: true, mayStillComplete: true })
+        return storedClip
+      })
+      saved()
+      await expect(video).resolves.toEqual(clip)
+      expect(videoService.generate).toHaveBeenCalledOnce()
+      expect(videoService.cancel).toHaveBeenCalledWith(17, input.requestId, 7)
+      dispose()
+    })
+
     it('picks a clip back up by request id for the signed-in account and the asking window only', async () => {
       const videoService = videoServiceStub()
       const { runtimeLog, dispose } = register(serviceStub(), 'C:\\app-data\\logs', undefined, signedIn(), undefined, undefined, {}, { videoService })
@@ -1607,7 +1875,8 @@ describe('registerIpcHandlers', () => {
           .mockResolvedValueOnce(answer),
         dispose: vi.fn(),
       }
-      const { dispose } = register(serviceStub(), 'C:\\app-data\\logs', undefined, signedIn(), undefined, undefined, { chatService } as never)
+      const accountService = signedIn()
+      const { dispose } = register(serviceStub(), 'C:\\app-data\\logs', undefined, accountService, undefined, undefined, { chatService } as never)
       const planHandler = electronMocks.handlers.get('video-studio:plan')!
       const input = { requestId: 'plan-1', group: '文字分组', model: 'gpt-6-astra', idea: '一只橘猫回家', shotCount: 1, secondsPerShot: 6, aspect: '9:16', captions: true }
 
@@ -1615,6 +1884,7 @@ describe('registerIpcHandlers', () => {
       await expect(planHandler(trustedEvent(), input)).resolves.toEqual({ title: '回家', shots: [{ prompt: '橘猫在雨里', caption: '下雨了' }] })
       expect(chatService.completeOnce).toHaveBeenCalledTimes(2)
       expect(chatService.completeOnce).toHaveBeenCalledWith({
+        expectedUserId: 7,
         group: '文字分组',
         model: 'gpt-6-astra',
         messages: [{ role: 'system', content: expect.stringContaining('shots 正好 1 个') }, { role: 'user', content: '一只橘猫回家' }],
@@ -1642,8 +1912,13 @@ describe('registerIpcHandlers', () => {
       await vi.waitFor(() => expect(chatService.completeOnce).toHaveBeenCalledOnce())
       const cancel = electronMocks.handlers.get('video:cancel')!
       expect(cancel(trustedEvent(undefined, 32), 'plan-1')).toEqual({ canceled: false, mayStillComplete: false })
-      expect(cancel(trustedEvent(undefined, 31), 'plan-1')).toEqual({ canceled: true, mayStillComplete: false })
+      vi.mocked(accountService.getSessionState).mockReturnValue(signedIn(8).getSessionState())
+      const otherAccount = cancel(trustedEvent(undefined, 31), 'plan-1')
+      vi.mocked(accountService.getSessionState).mockReturnValue(signedIn(7).getSessionState())
+      const owner = cancel(trustedEvent(undefined, 31), 'plan-1')
       await expect(pending).rejects.toThrow('已停止生成分镜')
+      expect(otherAccount).toEqual({ canceled: false, mayStillComplete: false })
+      expect(owner).toEqual({ canceled: true, mayStillComplete: false })
       dispose()
     })
 
@@ -10457,7 +10732,7 @@ describe('hand-written parse validators in ipc.ts (issue #15)', () => {
       vi.mocked(accountService.revokeLoginSession).mockResolvedValue({ revokedSid: sid, current: true })
       const chatService = { cancelAll: vi.fn(() => 2), dispose: vi.fn() }
       const imageService = { cancelAll: vi.fn(() => 1) }
-      const videoService = { generate: vi.fn(), resumeRequest: vi.fn(), cancel: vi.fn(), cancelSender: vi.fn(), cancelAll: vi.fn(() => 1) }
+      const videoService = { generate: vi.fn(), resumeRequest: vi.fn(), cancel: vi.fn(), cancelSender: vi.fn(), cancelUser: vi.fn(), cancelAll: vi.fn(() => 1) }
       for (const root of [['.agents', 'skills'], ['.claude', 'skills'], ['.grok', 'skills']] as const) {
         const directory = path.join(userHome, ...root, 'images')
         fs.mkdirSync(directory, { recursive: true })
@@ -10515,7 +10790,7 @@ describe('hand-written parse validators in ipc.ts (issue #15)', () => {
       vi.mocked(accountService.revokeLoginSession).mockResolvedValue({ revokedSid: sid, current: false })
       const chatService = { cancelAll: vi.fn(() => 0), dispose: vi.fn() }
       const imageService = { cancelAll: vi.fn(() => 0) }
-      const videoService = { generate: vi.fn(), resumeRequest: vi.fn(), cancel: vi.fn(), cancelSender: vi.fn(), cancelAll: vi.fn(() => 0) }
+      const videoService = { generate: vi.fn(), resumeRequest: vi.fn(), cancel: vi.fn(), cancelSender: vi.fn(), cancelUser: vi.fn(), cancelAll: vi.fn(() => 0) }
       const skillDirectory = path.join(userHome, '.agents', 'skills', 'images')
       fs.mkdirSync(skillDirectory, { recursive: true })
       fs.writeFileSync(path.join(skillDirectory, '.xingmang-managed.json'), '{"version":1,"files":{}}\n', 'utf8')

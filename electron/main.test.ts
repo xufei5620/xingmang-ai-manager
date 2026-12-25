@@ -564,6 +564,13 @@ describe('main process account switch', () => {
     expect(cancel).toBeGreaterThan(-1)
     expect(cancel).toBeLessThan(bodies[0].indexOf('accountWork.whenIdle()'))
   })
+
+  it('cancels video preparation before the first account switch wait', () => {
+    const [quiesce] = quiesceBodies()
+    const cancel = quiesce.indexOf('videoStudioRequests.cancelPending()')
+    expect(cancel).toBeGreaterThan(-1)
+    expect(cancel).toBeLessThan(quiesce.indexOf('await '))
+  })
 })
 
 describe('main process unexpected exit', () => {

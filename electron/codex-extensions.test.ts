@@ -523,7 +523,7 @@ describe('Codex MCP without the Codex CLI', () => {
     return { service, configPath }
   }
 
-  it('lists the user config.toml entries the way the CLI shapes them, without running a command', async () => {
+  it('lists and gets the user config.toml entries the way the CLI shapes them, without running a command', async () => {
     const home = temporaryDirectory()
     const { service, configPath } = desktopOnly(home)
     write(configPath, [
@@ -558,6 +558,17 @@ describe('Codex MCP without the Codex CLI', () => {
     ])
     expect(servers[0]).toMatchObject({ command: 'npx', args: ['-y', '@modelcontextprotocol/server-filesystem'], envNames: ['TOKEN'] })
     expect(JSON.stringify(servers)).not.toContain('sk-env-secret')
+    await expect(service.getMcpServer('files')).resolves.toEqual(servers[0])
+    await expect(service.getMcpServer('github')).resolves.toEqual(servers[1])
+  })
+
+  it('rejects a missing server without running a command or changing the config', async () => {
+    const { service, configPath } = desktopOnly(temporaryDirectory())
+    const original = '[mcp_servers.docs]\ncommand = "node"\n'
+    write(configPath, original)
+
+    await expect(service.getMcpServer('Docs')).rejects.toThrow('没有找到这个外接工具')
+    expect(fs.readFileSync(configPath, 'utf8')).toBe(original)
   })
 
   it('writes a new server after the existing lines, the way `codex mcp add` lays it out', async () => {

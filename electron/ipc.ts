@@ -98,7 +98,7 @@ import { registerAccountUsageHandlers } from './ipc/handlers/account-usage'
 import { registerAccountKeyHandlers } from './ipc/handlers/account-keys'
 import { registerAiChatHandlers } from './ipc/handlers/ai-chat'
 import { registerAiLibraryHandlers } from './ipc/handlers/ai-library'
-import { registerAiVideoHandlers } from './ipc/handlers/ai-video'
+import { createVideoStudioRequests, registerAiVideoHandlers } from './ipc/handlers/ai-video'
 import { registerDataTransferHandlers } from './ipc/handlers/data-transfer'
 import type { AccountWorksTransfer } from './data-transfer-works'
 import type { BlankCanvasProjectCreator } from './canvas-blank-project'
@@ -122,6 +122,8 @@ export interface AccountAssetLookup {
     videos: Pick<AiVideoAssetStore, 'readOwned' | 'resolveOwnedFilePath' | 'saveAs'> & Partial<Pick<AiVideoAssetStore, 'readOwnedRange'>>
   }>
 }
+
+export { createVideoStudioRequests }
 
 export interface IpcRegistrationOptions {
   realmAccounts?: import('./realm-account-service').RealmAccountService
@@ -344,13 +346,14 @@ export interface IpcRegistrationOptions {
   chatHistory?: AiChatHistoryStore
   // 视频的分镜一条一个文件（总单 #79，video-studio-project-store.ts）。出片交给服务端之前先等它写完。
   videoStudioProjects?: VideoStudioProjectStore
+  videoStudioRequests?: ReturnType<typeof createVideoStudioRequests>
   // 退出前问聊天页要的那一次存盘，回执交给它（chat-history-flush.ts）。缺省 = 回执不理。
   chatHistoryFlush?: Pick<ChatHistoryFlush, 'acknowledge'>
   chatAttachments?: ChatAttachmentService
   /** Text files a chat message carries: the picker and the read happen here, the renderer only gets the text. */
   chatTextFiles?: ChatTextFileService
   // 视频剪辑页出视频片段；片段和拼好的成片都放进这个全局作品库（画布的全局素材也是它）。
-  videoService?: Pick<AiVideoService, 'generate' | 'resumeRequest' | 'cancel' | 'cancelSender' | 'cancelAll'>
+  videoService?: Pick<AiVideoService, 'generate' | 'resumeRequest' | 'cancel' | 'cancelSender' | 'cancelUser' | 'cancelAll'>
   videoAssets?: Pick<AiVideoAssetStore, 'readOwned' | 'storeComposed' | 'resolveOwnedFilePath' | 'saveAs'>
     & Partial<Pick<AiVideoAssetStore, 'readOwnedRange' | 'beginComposedWrite'>>
   // 「创作 › 作品库」列当前账号做过的图片和视频（融合第 3 步）。只用它不读文件的那一个列法；改名、删除这些主窗口不碰。
@@ -510,19 +513,21 @@ export function registerIpcHandlers(options: IpcRegistrationOptions): () => void
   registerBackupHandlers(ctx)
   registerStorageHandlers(ctx)
   registerExtensionHandlers(ctx)
-  registerAccountHandlers(ctx)
+  const videoStudioRequests = options.videoStudioRequests ?? createVideoStudioRequests()
+  registerAccountHandlers(ctx, videoStudioRequests.cancelPending)
   registerAccelerationHandlers(ctx)
   registerAccountBillingHandlers(ctx)
   registerAccountUsageHandlers(ctx)
   registerAccountKeyHandlers(ctx)
   registerAiChatHandlers(ctx)
-  registerAiVideoHandlers(ctx)
+  registerAiVideoHandlers(ctx, videoStudioRequests)
   registerAiLibraryHandlers(ctx)
   const disposeDataTransfer = registerDataTransferHandlers(ctx)
   registerCodexRemoteHandlers(ctx)
   registerCodexRemoteWeixinHandlers(ctx)
 
   return () => {
+    videoStudioRequests.cancelPending()
     disposeConfig()
     disposeAntigravity()
     disposeRuntimeLog()

@@ -107,6 +107,8 @@ export type AiChatStreamLogEntry = {
 
 export type StartAiChatStreamInput = {
   senderId: number
+  /** 主进程接单时的账号，在凭据准备期间也能按账号停掉请求。 */
+  expectedUserId?: number
   requestId: string
   group: string
   model: string
@@ -126,6 +128,7 @@ export interface AiChatServiceClock {
 }
 
 export interface CompleteAiChatOnceInput {
+  expectedUserId?: number
   group: string
   model: string
   messages: readonly AiChatMessage[]
@@ -144,7 +147,7 @@ export interface CompleteAiChatOnceInput {
 export interface AiChatService {
   start(input: StartAiChatStreamInput): StartAiChatStreamResult
   completeOnce(input: CompleteAiChatOnceInput): Promise<string>
-  cancel(senderId: number, requestId: string): boolean
+  cancel(senderId: number, requestId: string, expectedUserId?: number): boolean
   cancelSender(senderId: number): number
   cancelUser(userId: number): number
   cancelAll(): number
@@ -696,7 +699,7 @@ export function createAiChatService(options: AiChatServiceOptions): AiChatServic
   const active = new Map<string, ActiveRequest>()
   // completeOnce 没有窗口、不进 active；换账号、退出登录时 cancelAll 照样要把它们停下，
   // 不然换账号得等一段写到一半的回答（视频剪辑的分镜、画布的文字节点）写完。
-  const onceControllers = new Set<AbortController>()
+  const onceControllers = new Map<AbortController, number | undefined>()
   const idleWaiters = new Set<() => void>()
   let disposed = false
 
@@ -884,6 +887,9 @@ export function createAiChatService(options: AiChatServiceOptions): AiChatServic
         throw credentialFailure(error)
       }
       if (request.completed) return
+      if (request.userId !== null && request.userId !== credential.userId) {
+        throw new StreamFailure('credential-error', '账号已切换，请重新发起聊天')
+      }
       request.userId = credential.userId
       if (!credential.models.includes(request.body.model)) {
         throw new StreamFailure('model-unavailable', SAFE_ERROR_MESSAGES['model-unavailable'])
@@ -1016,7 +1022,7 @@ export function createAiChatService(options: AiChatServiceOptions): AiChatServic
     if (input.signal?.aborted) throw new Error('已取消')
     input.signal?.addEventListener('abort', onAbort, { once: true })
     controller.signal.addEventListener('abort', () => { void reader?.cancel().catch(() => undefined) }, { once: true })
-    onceControllers.add(controller)
+    onceControllers.set(controller, input.expectedUserId)
     // 与流式聊天同一套三道时限：等响应头、两次收到数据之间、总时长。只有总时长时，
     // 放宽到半小时后一个不出声的连接会把画布节点挂住半小时。
     let timedOut: 'connection-timeout' | StreamTimeoutCode | null = null
@@ -1040,12 +1046,17 @@ export function createAiChatService(options: AiChatServiceOptions): AiChatServic
       try {
         credential = await options.credentialCoordinator.resolveCredential(input.group)
       } catch (error) {
+        controller.signal.throwIfAborted()
         throw credentialFailure(error)
       }
+      if (controller.signal.aborted) throw controller.signal.reason
+      if (input.expectedUserId !== undefined && input.expectedUserId !== credential.userId) {
+        throw new StreamFailure('credential-error', '账号已切换，请重新发起请求')
+      }
+      onceControllers.set(controller, credential.userId)
       if (!credential.models.includes(body.model)) {
         throw new StreamFailure('model-unavailable', SAFE_ERROR_MESSAGES['model-unavailable'])
       }
-      if (controller.signal.aborted) throw controller.signal.reason
       // Ids without a reader stay unresolved, and toChatCompletionsWireBody
       // refuses them rather than send a literal asset id to the relay.
       let images: ReadonlyMap<string, string> = new Map()
@@ -1175,7 +1186,7 @@ export function createAiChatService(options: AiChatServiceOptions): AiChatServic
       key,
       senderId,
       requestId,
-      userId: null,
+      userId: input.expectedUserId ?? null,
       body,
       group: input.group,
       controller,
@@ -1222,11 +1233,12 @@ export function createAiChatService(options: AiChatServiceOptions): AiChatServic
     return true
   }
 
-  function cancel(senderIdInput: number, requestIdInput: string): boolean {
+  function cancel(senderIdInput: number, requestIdInput: string, expectedUserId?: number): boolean {
     const senderId = requireSenderId(senderIdInput)
     const requestId = requireRequestId(requestIdInput, limits.requestIdLength)
     const request = active.get(operationKey(senderId, requestId))
-    return request ? cancelRequest(request) : false
+    if (!request || (expectedUserId !== undefined && request.userId !== expectedUserId)) return false
+    return cancelRequest(request)
   }
 
   function cancelWhere(predicate: (request: ActiveRequest) => boolean): number {
@@ -1242,19 +1254,24 @@ export function createAiChatService(options: AiChatServiceOptions): AiChatServic
     return cancelWhere((request) => request.senderId === senderId)
   }
 
-  function cancelUser(userId: number): number {
-    requirePositiveSafeInteger(userId, '用户标识')
-    return cancelWhere((request) => request.userId === userId)
-  }
-
-  function cancelAll(): number {
+  function cancelOnce(userId?: number): number {
     let canceled = 0
-    for (const controller of [...onceControllers]) {
+    for (const [controller, owner] of [...onceControllers]) {
+      if (userId !== undefined && userId !== owner) continue
       if (controller.signal.aborted) continue
       controller.abort()
       canceled += 1
     }
-    return canceled + cancelWhere(() => true)
+    return canceled
+  }
+
+  function cancelUser(userId: number): number {
+    requirePositiveSafeInteger(userId, '用户标识')
+    return cancelOnce(userId) + cancelWhere((request) => request.userId === userId)
+  }
+
+  function cancelAll(): number {
+    return cancelOnce() + cancelWhere(() => true)
   }
 
   function whenIdle(): Promise<void> {

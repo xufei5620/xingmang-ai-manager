@@ -27,7 +27,7 @@ import {
 } from '../parsers/account'
 import type { IpcHandlerContext } from './context'
 
-export function registerAccountHandlers(ctx: IpcHandlerContext): void {
+export function registerAccountHandlers(ctx: IpcHandlerContext, cancelPendingVideos: (userId?: number) => void): void {
   const {
     options, registerTrustedHandler, startupGate, accountSessionReady, service, accountService,
     sensitiveClipboard,
@@ -143,6 +143,7 @@ export function registerAccountHandlers(ctx: IpcHandlerContext): void {
     return result
   })
   registerTrustedHandler('account:logout', async () => {
+    cancelPendingVideos()
     options.chatService?.cancelAll()
     options.imageService?.cancelAll()
     options.videoService?.cancelAll()
@@ -204,8 +205,10 @@ export function registerAccountHandlers(ctx: IpcHandlerContext): void {
       if (!candidate) throw new Error('账号记录已不存在，请重新登录')
       if (!await accountService.switchSession(candidate)) throw new Error('目标账号登录已过期，当前账号已保留，请重新登录目标账号')
       if (previous.authenticated && previous.account) {
+        cancelPendingVideos(previous.account.userId)
         options.chatService?.cancelUser(previous.account.userId)
         options.imageService?.cancelUser(previous.account.userId)
+        options.videoService?.cancelUser(previous.account.userId)
       }
       options.paymentWindow.destroy()
       await finishSavedSwitch(id, previousOwner, accountService.getSessionState())
@@ -344,6 +347,7 @@ export function registerAccountHandlers(ctx: IpcHandlerContext): void {
       validateLoginSessionId(requiredString(sid, '登录会话 ID', 64)),
     )
     if (result.current) {
+      cancelPendingVideos()
       options.chatService?.cancelAll()
       options.imageService?.cancelAll()
       options.videoService?.cancelAll()

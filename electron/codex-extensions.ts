@@ -1339,6 +1339,11 @@ export class CodexExtensionService {
 
   async getMcpServer(name: string): Promise<McpServerDto> {
     assertSimpleName(name, 'MCP 名称')
+    if (!await this.cliInstalled()) {
+      const server = this.listConfiguredMcpServers().find((entry) => entry.name === name)
+      if (!server) throw new Error('没有找到这个外接工具，请刷新列表后再试。')
+      return server
+    }
     const output = await this.invoke(['mcp', 'get', name, '--json'])
     const userNames = mcpUserNames(this.configPath)
     let pluginNames = new Set<string>()
