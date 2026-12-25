@@ -21,7 +21,7 @@ type BillingEvent =
   | { type: 'account-scope-reset'; sessionRevision: number; lease: BillingLease | null }
 
 const messages = {
-  UNAUTHENTICATED: '请先登录星芒账号。',
+  UNAUTHENTICATED: '请先登录。',
   ACCOUNT_SWITCHED: '账号已变化，请在原账号中核对操作结果。',
   INVALID_INPUT: '请检查填写的内容。',
   UNSUPPORTED: '当前账号暂不支持这项操作。',
@@ -65,6 +65,15 @@ export function mapBillingError(cause: unknown): Code {
     }
   }
   return 'SERVER_ERROR'
+}
+
+export function toBillingFailure(cause: unknown, readOnly = false): {
+  ok: false
+  error: { code: Code; customerMessage: string; retryable: boolean }
+} {
+  const code = mapBillingError(cause)
+  const customerMessage = cause instanceof BillingError && cause.code === code ? cause.message : messages[code]
+  return { ok: false, error: { code, customerMessage, retryable: readOnly && code === 'NETWORK_ERROR' } }
 }
 
 export function parseBilling<T>(read: () => T): T {
@@ -137,9 +146,8 @@ export function createBillingScope(
       check(lease)
       return { ok: true, data }
     } catch (cause) {
-      const code = lease && !active(lease) ? 'ACCOUNT_SWITCHED' : mapBillingError(cause)
-      const customerMessage = cause instanceof BillingError && cause.code === code ? cause.message : messages[code]
-      return { ok: false, error: { code, customerMessage, retryable: readOnly && code === 'NETWORK_ERROR' } }
+      if (lease && !active(lease)) return toBillingFailure(new BillingError('ACCOUNT_SWITCHED'), readOnly)
+      return toBillingFailure(cause, readOnly)
     }
   }
 

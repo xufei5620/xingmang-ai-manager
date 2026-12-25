@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { createHash, randomUUID } from 'node:crypto'
 import { readBoundedResponseText } from './bounded-response'
 import { BillingRejection, type BillingRejectionCode } from './billing-rejection'
@@ -1992,14 +1993,18 @@ export function parseSubscriptionPlan(payload: unknown): NewApiSubscriptionPlan 
   const plan = payload.plan
   const id = finiteNumberFromWire(plan.id)
   const title = asString(plan.title, '').trim()
+  const priceAmount = plan.price_amount
   const durationUnit = asString(plan.duration_unit, '')
   const quotaResetPeriod = asString(plan.quota_reset_period, 'never')
   if (
     id === null
-    || !Number.isInteger(id)
+    || !Number.isSafeInteger(id)
     || id <= 0
     || !title
     || title.length > 128
+    || typeof priceAmount !== 'number'
+    || !Number.isFinite(priceAmount)
+    || priceAmount < 0
     || !subscriptionDurationUnits.has(durationUnit)
     || !subscriptionResetPeriods.has(quotaResetPeriod)
   ) return null
@@ -2007,7 +2012,7 @@ export function parseSubscriptionPlan(payload: unknown): NewApiSubscriptionPlan 
     id,
     title,
     subtitle: asString(plan.subtitle, '').slice(0, 255),
-    priceAmount: finiteNumberFromWire(plan.price_amount) ?? 0,
+    priceAmount: priceAmount === 0 ? 0 : priceAmount,
     currency: asString(plan.currency, 'USD').slice(0, 8),
     durationUnit: durationUnit as NewApiSubscriptionPlan['durationUnit'],
     durationValue: finiteNumberFromWire(plan.duration_value) ?? 0,
@@ -2088,6 +2093,17 @@ function parseSubscriptionCollection(payload: unknown): NewApiSubscription[] {
   return subscriptions
 }
 
+const rawSubscriptionQuotaScope = new AsyncLocalStorage<{ active: boolean }>()
+
+export async function withRawNewApiSubscriptionQuotas<T>(run: () => Promise<T>): Promise<T> {
+  const scope = { active: true }
+  try {
+    return await rawSubscriptionQuotaScope.run(scope, run)
+  } finally {
+    scope.active = false
+  }
+}
+
 export function parseSubscriptionSelf(payload: unknown): NewApiSubscriptionSelf {
   if (!isRecord(payload)) throw new Error('当前订阅响应格式异常')
   const billingPreference = normalizeBillingPreference(payload.billing_preference)
@@ -2099,11 +2115,14 @@ export function parseSubscriptionSelf(payload: unknown): NewApiSubscriptionSelf 
     || active.some((item) => !item.status.trim() || !item.startedAt || !item.endsAt
       || item.amountTotal === null || item.amountTotal < 0
       || item.amountUsed === null || item.amountUsed < 0)
+  const project = rawSubscriptionQuotaScope.getStore()?.active === true
+    ? (item: NewApiSubscription) => item
+    : withSubscriptionDefaults
   return {
     billingPreference,
     ...(incomplete ? { billingDataIncomplete: true } : {}),
-    activeSubscriptions: active.map(withSubscriptionDefaults),
-    allSubscriptions: parseSubscriptionCollection(payload.all_subscriptions).map(withSubscriptionDefaults),
+    activeSubscriptions: active.map(project),
+    allSubscriptions: parseSubscriptionCollection(payload.all_subscriptions).map(project),
   }
 }
 

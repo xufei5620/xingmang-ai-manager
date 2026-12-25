@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { BillingDomainEvent, BillingDomainService } from '../../xingmang/core/billing-contract'
-import type { NewApiSubscriptionPlan, NewApiTopupInfo, NewApiTopupPaymentInput } from '../new-api-client'
+import { parseSubscriptionSelf, type NewApiSubscriptionPlan, type NewApiSubscriptionSelf, type NewApiTopupInfo, type NewApiTopupPaymentInput } from '../new-api-client'
 import { RealmAccountError } from '../realm-account'
 import { createAccountWorkGate } from '../account-work-gate'
 import { BillingRejection } from '../billing-rejection'
@@ -57,7 +57,7 @@ function fixture(site: 'solov' | 'solov-api' = 'solov', observers: BillingReadOb
     redeemTopupCode: vi.fn(async () => ({ quotaAdded: 20, type: 'balance' as const, extra: 'sensitive' })),
     transferAffiliateQuota: vi.fn(async () => undefined),
     listSubscriptionPlans: vi.fn(async () => [plan]),
-    getSubscriptionSelf: vi.fn(async () => ({ billingPreference: null, activeSubscriptions: [], allSubscriptions: [] })),
+    getSubscriptionSelf: vi.fn(async (): Promise<NewApiSubscriptionSelf> => ({ billingPreference: null, activeSubscriptions: [], allSubscriptions: [] })),
     updateSubscriptionPreference: vi.fn(async () => 'wallet_first' as const),
     createSubscriptionPayment: vi.fn(async () => checkout),
     purchaseSubscriptionWithBalance: vi.fn(async () => ({ purchased: true as const, raw: 'sensitive' })),
@@ -173,6 +173,41 @@ describe('billing adapter balance refresh', () => {
     expect(await service.getBalance()).toMatchObject({ ok: true, data: { displayAmount: 10 } })
     expect(onBalanceRead).toHaveBeenCalledTimes(2)
     expect(onBalanceError).toHaveBeenCalledTimes(1)
+    adapter.dispose()
+  })
+
+  it('retries once automatically when onOnline hits an in-flight read that fails', async () => {
+    const { adapter, client, events, onBalanceRead, onBalanceError } = observedFixture()
+    const old = holdNextBalance(client)
+    adapter.startBalanceRefresh()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(client.getBalance).toHaveBeenCalledTimes(1)
+    adapter.onOnline()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(client.getBalance).toHaveBeenCalledTimes(1)
+    old.reject(new RealmAccountError('NETWORK'))
+    await vi.advanceTimersByTimeAsync(0)
+    expect(client.getBalance).toHaveBeenCalledTimes(2)
+    expect(onBalanceRead).toHaveBeenCalledTimes(1)
+    expect(onBalanceError).not.toHaveBeenCalled()
+    expect(events.map(e => e.type)).toEqual(['balance-changed'])
+    adapter.dispose()
+  })
+
+  it('reuses a succeeding in-flight read without sending a second request when onOnline fires', async () => {
+    const { adapter, client, events, balance, onBalanceRead, onBalanceError } = observedFixture()
+    const old = holdNextBalance(client)
+    adapter.startBalanceRefresh()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(client.getBalance).toHaveBeenCalledTimes(1)
+    adapter.onOnline()
+    await vi.advanceTimersByTimeAsync(0)
+    old.resolve(balance)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(client.getBalance).toHaveBeenCalledTimes(1)
+    expect(onBalanceRead).toHaveBeenCalledTimes(1)
+    expect(onBalanceError).not.toHaveBeenCalled()
+    expect(events.map(e => e.type)).toEqual(['balance-changed'])
     adapter.dispose()
   })
 
@@ -293,7 +328,7 @@ describe('billing adapter in an account-scoped host', () => {
     } })
     for (const read of [service.getBalance, service.topup.getTopupInfo, service.topup.openInvoicePortal,
       service.subscription.listPlans, service.subscription.getSelf, service.topup.closePaymentWindow]) {
-      expect(await read()).toMatchObject({ ok: false, error: { code: 'UNAUTHENTICATED' } })
+      expect(await read()).toMatchObject({ ok: false, error: { code: 'UNAUTHENTICATED', customerMessage: '请先登录。' } })
     }
     expect(client.getBalance).not.toHaveBeenCalled()
     expect(invoice.open).not.toHaveBeenCalled()
@@ -699,5 +734,159 @@ describe('billing adapter in an account-scoped host', () => {
     expect(errors.map(item => !item.ok && item.error.code))
       .toEqual(['INVOICE_PORTAL_UNAVAILABLE', 'NETWORK_ERROR', 'SERVER_ERROR'])
     expect(JSON.stringify(errors)).not.toContain('sensitive')
+  })
+
+  it('preserves a confirming ticket when closed while the payment page is still loading and refreshes on late settlement', async () => {
+    const { service, client, window, adapter, events, accountWork } = fixture()
+    let rejectOpen!: (cause: Error) => void
+    window.openUrl.mockImplementationOnce(() => new Promise<undefined>((_resolve, reject) => { rejectOpen = reject }))
+    const opening = service.topup.createTopupPayment(topup)
+    await vi.waitFor(() => expect(window.openUrl).toHaveBeenCalledOnce())
+    adapter.onPaymentTerminal({ status: 'closed', tradeNo: 'order-1', confirming: true })
+    rejectOpen(new Error('window destroyed while loading'))
+    expect(await opening).toMatchObject({ ok: false, error: { code: 'PAYMENT_WINDOW_REJECTED' } })
+    adapter.onPaymentTerminal({ status: 'success', tradeNo: 'order-1' })
+    await accountWork.whenIdle()
+    expect(events.filter(e => e.type === 'payment-window-terminal')).toEqual([
+      { type: 'payment-window-terminal', sessionRevision: 8, event: { status: 'closed', tradeNo: 'order-1', confirming: true } },
+      { type: 'payment-window-terminal', sessionRevision: 8, event: { status: 'success', tradeNo: 'order-1' } },
+    ])
+    expect(client.getBalance).toHaveBeenCalledTimes(1)
+    expect(client.getSubscriptionSelf).toHaveBeenCalledTimes(1)
+  })
+
+  it.each([true, false])('closes an orphaned untracked window when the session invalidates during loading (onSessionChanged: %s)', async (notify) => {
+    const { service, client, window, state, adapter } = fixture()
+    client.createTopupPayment.mockResolvedValueOnce({ ...checkout, tradeNo: null })
+    let resolveOpen!: () => void
+    window.openUrl.mockImplementationOnce(() => new Promise<undefined>((resolve) => { resolveOpen = () => resolve(undefined) }))
+    const opening = service.topup.createTopupPayment(topup)
+    await vi.waitFor(() => expect(window.openUrl).toHaveBeenCalledOnce())
+    state.authenticated = false
+    state.revision++
+    if (notify) adapter.onSessionChanged()
+    resolveOpen()
+    expect(await opening).toMatchObject({ ok: false, error: { code: 'ACCOUNT_SWITCHED' } })
+    expect(window.close).toHaveBeenCalledTimes(1)
+  })
+
+  it('never closes another account window opened after switching while an untracked checkout was loading', async () => {
+    const { service, client, window, state, adapter, events } = fixture()
+    client.createTopupPayment
+      .mockResolvedValueOnce({ ...checkout, tradeNo: null })
+      .mockResolvedValueOnce({ ...checkout, tradeNo: 'order-b' })
+    let resolveFirst!: () => void
+    window.openUrl
+      .mockImplementationOnce(() => new Promise<undefined>((resolve) => { resolveFirst = () => resolve(undefined) }))
+      .mockResolvedValueOnce(undefined)
+    const first = service.topup.createTopupPayment(topup)
+    await vi.waitFor(() => expect(window.openUrl).toHaveBeenCalledTimes(1))
+
+    state.userId = 4
+    state.revision++
+    adapter.onSessionChanged()
+    expect(await service.topup.createTopupPayment(topup))
+      .toEqual({ ok: true, data: { opened: true, tradeNo: 'order-b' } })
+
+    resolveFirst()
+    expect(await first).toMatchObject({ ok: false, error: { code: 'ACCOUNT_SWITCHED' } })
+    expect(window.close).not.toHaveBeenCalled()
+
+    adapter.onPaymentTerminal({ status: 'success', tradeNo: 'order-b' })
+    expect(events.filter(e => e.type === 'payment-window-terminal')).toEqual([
+      { type: 'payment-window-terminal', sessionRevision: 9, event: { status: 'success', tradeNo: 'order-b' } },
+    ])
+  })
+
+  it('rejects non-object checkout payloads with PAYMENT_WINDOW_REJECTED instead of crashing with SERVER_ERROR', async () => {
+    const { service, client, window } = fixture()
+    await service.subscription.listPlans()
+    for (const invalid of [null, 'bad']) {
+      client.createTopupPayment.mockResolvedValueOnce(invalid as never)
+      expect(await service.topup.createTopupPayment(topup)).toMatchObject({ ok: false, error: { code: 'PAYMENT_WINDOW_REJECTED' } })
+      client.createSubscriptionPayment.mockResolvedValueOnce(invalid as never)
+      expect(await service.subscription.createSubscriptionPayment(sub)).toMatchObject({ ok: false, error: { code: 'PAYMENT_WINDOW_REJECTED' } })
+    }
+    expect(window.openUrl).not.toHaveBeenCalled()
+    expect(window.open).not.toHaveBeenCalled()
+  })
+
+  it('returns structured failure from getCapabilities instead of rejecting when site lookup throws', async () => {
+    const { service, client } = fixture()
+    client.getActiveSiteId = () => 'unknown' as never
+    await expect(service.getCapabilities()).resolves.toMatchObject({ ok: false, error: { code: 'UNSUPPORTED', retryable: false } })
+    client.getActiveSiteId = () => { throw new Error('sensitive') }
+    const serverError = await service.getCapabilities()
+    expect(serverError).toMatchObject({ ok: false, error: { code: 'SERVER_ERROR', retryable: false } })
+    expect(JSON.stringify(serverError)).not.toContain('sensitive')
+    client.getActiveSiteId = () => { throw new RealmAccountError('NETWORK') }
+    await expect(service.getCapabilities()).resolves.toMatchObject({ ok: false, error: { code: 'NETWORK_ERROR', retryable: true } })
+  })
+
+  it.each(['first-first', 'second-first'] as const)('allows concurrent listPlans reads without failing and validates purchase against the latest request (%s)', async (order) => {
+    const { service, client } = fixture()
+    const v1 = { ...plan, priceAmount: 3 }
+    const v2 = { ...plan, priceAmount: 5 }
+    let r1!: (plans: NewApiSubscriptionPlan[]) => void
+    let r2!: (plans: NewApiSubscriptionPlan[]) => void
+    client.listSubscriptionPlans
+      .mockImplementationOnce(() => new Promise((resolve) => { r1 = resolve }))
+      .mockImplementationOnce(() => new Promise((resolve) => { r2 = resolve }))
+    const p1 = service.subscription.listPlans()
+    const p2 = service.subscription.listPlans()
+    if (order === 'first-first') {
+      r1([v1])
+      expect(await p1).toMatchObject({ ok: true, data: [{ id: 9, priceAmount: 3 }] })
+      r2([v2])
+      expect(await p2).toMatchObject({ ok: true, data: [{ id: 9, priceAmount: 5 }] })
+    } else {
+      r2([v2])
+      expect(await p2).toMatchObject({ ok: true, data: [{ id: 9, priceAmount: 5 }] })
+      r1([v1])
+      expect(await p1).toMatchObject({ ok: true, data: [{ id: 9, priceAmount: 3 }] })
+    }
+    client.listSubscriptionPlans.mockResolvedValue([v1])
+    expect(await service.subscription.purchaseWithBalance({ planId: 9 }))
+      .toMatchObject({ ok: false, error: { code: 'BACKEND_GUARD_BLOCKED' } })
+    client.listSubscriptionPlans.mockResolvedValue([v2])
+    expect(await service.subscription.purchaseWithBalance({ planId: 9 })).toEqual({ ok: true, data: { purchased: true } })
+  })
+
+  it.each(['solov', 'solov-api'] as const)('skips invalid subscription plans at the %s adapter boundary while keeping explicit zero-price plans purchasable', async (site) => {
+    const { service, client } = fixture(site)
+    const zeroPlan = { ...plan, id: 10, title: '零元方案', priceAmount: 0 }
+    client.listSubscriptionPlans.mockResolvedValue([
+      { ...plan, id: 1, priceAmount: -1 },
+      { ...plan, id: 2, priceAmount: Number.NaN },
+      { ...plan, id: 3, priceAmount: '10' as never },
+      ...(site === 'solov-api' ? [{ ...plan, id: 4, durationValue: 0 }] : []),
+      zeroPlan,
+    ])
+    const listed = await service.subscription.listPlans()
+    expect(listed).toMatchObject({ ok: true, data: [{ id: 10, title: '零元方案', priceAmount: 0 }] })
+    expect(await service.subscription.createSubscriptionPayment({ planId: 1, provider: 'epay', paymentMethod: 'alipay' }))
+      .toMatchObject({ ok: false, error: { code: 'PLAN_NOT_FOUND' } })
+    expect(await service.subscription.createSubscriptionPayment({ planId: 10, provider: 'epay', paymentMethod: 'alipay' }))
+      .toMatchObject({ ok: true, data: { opened: true } })
+  })
+
+  it('reads raw xm subscription quotas inside getSelf so missing quotas stay unknown instead of unlimited', async () => {
+    const { service, client } = fixture('solov')
+    client.getSubscriptionSelf.mockImplementationOnce(async () => parseSubscriptionSelf({
+      billing_preference: 'subscription_first',
+      subscriptions: [
+        { subscription: { id: 1, plan_id: 9, status: 'active', start_time: 1_700_000_000, end_time: 1_900_000_000 } },
+        { subscription: { id: 2, plan_id: 9, status: 'active', amount_total: 0, amount_used: 0, start_time: 1_700_000_000, end_time: 1_900_000_000 } },
+      ],
+    }))
+    expect(await service.subscription.getSelf()).toMatchObject({
+      ok: true,
+      data: {
+        activeSubscriptions: [
+          { id: 1, remainingQuotaStatus: 'unknown', remainingAmount: null },
+          { id: 2, remainingQuotaStatus: 'unlimited', remainingAmount: null },
+        ],
+      },
+    })
   })
 })

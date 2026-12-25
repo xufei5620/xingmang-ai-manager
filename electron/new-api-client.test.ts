@@ -50,6 +50,7 @@ import {
   parseSubscriptionPlans,
   parseSubscriptionCheckout,
   parseSubscriptionSelf,
+  withRawNewApiSubscriptionQuotas,
   parseTopupAmountQuote,
   parseTopupInfo,
   parseTopupOrdersPage,
@@ -64,6 +65,7 @@ import { accountKeyEnableExpiredMessage, accountKeyEnableUsedUpMessage, buildMan
 import { matchAccountErrorMessage } from '../src/renderer-v2/features/auth/account-errors'
 import { classifyOperationError } from '../src/renderer-v2/operation-error'
 import { noteRequestDiagnostics, requestDiagnosticsOf } from './request-diagnostics'
+import { toUiSubscriptionSelf } from './adapters/billing-subscriptions'
 
 function registerAckResponse(): Response {
   // RECON never confirmed a response shape for /api/user/register beyond the
@@ -1817,20 +1819,57 @@ describe('billing, subscription, and login-session parsers', () => {
     })).toThrow('支付表单字段内容异常')
   })
 
-  it('distinguishes missing subscription quota from an explicit zero', () => {
-    const plan = { title: '月卡', duration_unit: 'month' }
+  it('distinguishes missing subscription quota from an explicit zero', async () => {
+    const plan = { title: '月卡', price_amount: 10, duration_unit: 'month' }
     expect(parseSubscriptionPlans([
       { plan: { ...plan, id: 1 } },
       { plan: { ...plan, id: 2, total_amount: 0 } },
     ]).map((item) => item.totalAmount)).toEqual([null, 0])
-    const self = parseSubscriptionSelf({ subscriptions: [
-      { subscription: { id: 1, plan_id: 1 } },
-      { subscription: { id: 2, plan_id: 2, amount_total: 0, amount_used: 0 } },
-    ] })
-    expect(self.activeSubscriptions).toMatchObject([
+    const payload = { subscriptions: [
+      { subscription: { id: 1, plan_id: 1, status: 'active', start_time: 1_700_000_000, end_time: 1_800_000_000 } },
+      { subscription: { id: 2, plan_id: 2, status: 'active', amount_total: 0, amount_used: 0, start_time: 1_700_000_000, end_time: 1_800_000_000 } },
+    ] }
+    const rawSelf = await withRawNewApiSubscriptionQuotas(async () => parseSubscriptionSelf(payload))
+    expect(rawSelf.activeSubscriptions).toMatchObject([
       { amountTotal: null, amountUsed: null },
       { amountTotal: 0, amountUsed: 0 },
     ])
+    const uiSelf = toUiSubscriptionSelf('xm', rawSelf, [], 1_750_000_000 * 1_000)
+    expect(uiSelf.activeSubscriptions).toMatchObject([
+      { remainingQuotaStatus: 'unknown', remainingAmount: null },
+      { remainingQuotaStatus: 'unlimited', remainingAmount: null },
+    ])
+    const defaultSelf = parseSubscriptionSelf(payload)
+    expect(defaultSelf.billingDataIncomplete).toBe(true)
+    expect(defaultSelf.activeSubscriptions).toMatchObject([
+      { amountTotal: 0, amountUsed: 0 },
+      { amountTotal: 0, amountUsed: 0 },
+    ])
+  })
+
+  it('skips plans with missing, non-numeric, or negative prices while keeping explicit zero-price plans', () => {
+    const base = { title: '套餐', duration_unit: 'month', duration_value: 1, quota_reset_period: 'never' }
+    const plans = parseSubscriptionPlans([
+      { plan: { ...base, id: 1, title: '缺价格' } },
+      { plan: { ...base, id: 2, title: '空价格', price_amount: null } },
+      { plan: { ...base, id: 3, title: '字符串价格', price_amount: '10' } },
+      { plan: { ...base, id: 4, title: '字符串零', price_amount: '0' } },
+      { plan: { ...base, id: 5, title: '免费文案', price_amount: 'free' } },
+      { plan: { ...base, id: 6, title: '布尔价格', price_amount: true } },
+      { plan: { ...base, id: 7, title: 'NaN价格', price_amount: Number.NaN } },
+      { plan: { ...base, id: 8, title: '无穷价格', price_amount: Number.POSITIVE_INFINITY } },
+      { plan: { ...base, id: 9, title: '负价格', price_amount: -1 } },
+      { plan: { ...base, id: Number.MAX_SAFE_INTEGER + 1, title: '越界ID', price_amount: 5 } },
+      { plan: { ...base, id: 10, title: '零元套餐', price_amount: 0 } },
+      { plan: { ...base, id: 11, title: '负零套餐', price_amount: -0 } },
+      { plan: { ...base, id: 12, title: '正常套餐', price_amount: 19.9 } },
+    ])
+    expect(plans.map((item) => ({ id: item.id, title: item.title, priceAmount: item.priceAmount }))).toEqual([
+      { id: 10, title: '零元套餐', priceAmount: 0 },
+      { id: 11, title: '负零套餐', priceAmount: 0 },
+      { id: 12, title: '正常套餐', priceAmount: 19.9 },
+    ])
+    expect(Object.is(plans[1]!.priceAmount, -0)).toBe(false)
   })
 
   it('whitelists order, subscription, and session fields', () => {
@@ -2214,6 +2253,7 @@ describe('billing and subscription requests', () => {
       .mockResolvedValueOnce(jsonResponse({ success: true, message: '', data: [{ plan: {
         id: 3,
         title: '月度套餐',
+        price_amount: 19.9,
         duration_unit: 'month',
         duration_value: 1,
         quota_reset_period: 'monthly',

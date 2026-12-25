@@ -57,6 +57,36 @@ describe('toUiSubscriptionPlans', () => {
     }])
     expect(toUiSubscriptionPlans('xm', [])).toEqual([])
   })
+
+  it('skips plans with invalid id, price, or history duration while preserving valid zero-price plans', () => {
+    const invalidXm = [
+      plan({ id: 0 }),
+      plan({ id: 1, priceAmount: -1 }),
+      plan({ id: 2, priceAmount: Number.NaN }),
+      plan({ id: 3, priceAmount: Number.POSITIVE_INFINITY }),
+      plan({ id: 4, priceAmount: '10' as never }),
+      plan({ id: 5, priceAmount: null as never }),
+      plan({ id: 6, priceAmount: undefined as never }),
+    ]
+    const xm = toUiSubscriptionPlans('xm', [...invalidXm, plan({ id: 10, priceAmount: -0 }), plan({ id: 11, priceAmount: 9.9 })])
+    expect(xm.map((item) => ({ id: item.id, priceAmount: item.priceAmount }))).toEqual([
+      { id: 10, priceAmount: 0 },
+      { id: 11, priceAmount: 9.9 },
+    ])
+    expect(Object.is(xm[0]!.priceAmount, -0)).toBe(false)
+
+    const api = toUiSubscriptionPlans('api', [
+      plan({ id: 1, durationValue: 0 }),
+      plan({ id: 2, durationValue: -1 }),
+      plan({ id: 3, durationValue: Number.NaN }),
+      plan({ id: 4, priceAmount: -0.01 }),
+      plan({ id: 20, priceAmount: 0, durationValue: 30 }),
+    ])
+    expect(api.map((item) => ({ id: item.id, priceAmount: item.priceAmount, durationValue: item.durationValue }))).toEqual([
+      { id: 20, priceAmount: 0, durationValue: 30 },
+    ])
+    expect(snapshot('xm', [], invalidXm).state).toBe('no-subscription')
+  })
 })
 
 describe('toUiSubscriptionSelf', () => {

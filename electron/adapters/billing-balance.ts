@@ -3,7 +3,8 @@ import { createBillingRefreshClock } from './billing-refresh-clock'
 import { mapBillingError, rejectBilling, type BillingLease, type createBillingScope } from './billing-scope'
 
 type BalanceSnapshot = NewApiBalance & { siteId: BillingLease['siteId'] }
-type Flight = { lease: BillingLease; repeat: boolean; result: Promise<BalanceSnapshot> }
+type Flight = { lease: BillingLease; repeat: boolean; repeatOnError: boolean; result: Promise<BalanceSnapshot> }
+type ReadRepeat = boolean | 'on-error'
 export type BillingReadObservers = {
   onBalanceRead?(lease: BillingLease, balance: BalanceSnapshot): void
   onBalanceError?(lease: BillingLease, network: boolean): void
@@ -28,7 +29,8 @@ export function createBillingBalance(
   const clock = createBillingRefreshClock(async reason => {
     const requested = scope.current()
     if (!requested || disposed || suspended || !scope.active(requested)) return
-    await scope.run(() => read(requested, reason === 'activity'), true)
+    const repeat: ReadRepeat = reason === 'activity' ? true : reason === 'online' ? 'on-error' : false
+    await scope.run(() => read(requested, repeat), true)
   })
 
   function bind() {
@@ -49,15 +51,16 @@ export function createBillingBalance(
       for (;;) {
         check(current)
         current.repeat = false
+        current.repeatOnError = false
         let data: BalanceSnapshot
         try {
           data = projectBalance(lease, await getBalance())
         } catch (error) {
           check(current)
-          if (current.repeat) continue
+          if (current.repeat || current.repeatOnError) continue
           clock.onRead(false)
           try { observers.onBalanceError?.({ ...lease }, mapBillingError(error) === 'NETWORK_ERROR') } catch { /* 观察者不修改结果。 */ }
-          if (current.repeat) continue
+          if (current.repeat || current.repeatOnError) continue
           throw error
         }
         check(current)
@@ -79,12 +82,13 @@ export function createBillingBalance(
     }
   }
 
-  async function read(lease: BillingLease, changed = false): Promise<BalanceSnapshot> {
+  async function read(lease: BillingLease, repeat: ReadRepeat = false): Promise<BalanceSnapshot> {
     scope.check(lease)
     // 仅挂起付款窗口时，仍由账号工作门禁决定能否手动读取。
     if (started && suspended) rejectBilling('ACCOUNT_SWITCHED')
     if (flight && scope.active(flight.lease)) {
-      if (changed) flight.repeat = true
+      if (repeat === true) flight.repeat = true
+      else if (repeat === 'on-error') flight.repeatOnError = true
       return { ...await flight.result }
     }
     // 在发请求前就登记同一份 Promise，允许读取方同步触发其他订阅者。
@@ -92,7 +96,7 @@ export function createBillingBalance(
     const result = new Promise<BalanceSnapshot>((resolve, reject) => {
       start = () => { void drain(current).then(resolve, reject) }
     })
-    const current: Flight = { lease, repeat: false, result }
+    const current: Flight = { lease, repeat: false, repeatOnError: false, result }
     flight = current
     start()
     return { ...await current.result }

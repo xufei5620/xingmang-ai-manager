@@ -8,15 +8,16 @@ import {
   parseAccountTopupAmountInput, parseAccountTopupOrdersQuery, parseAccountTopupPaymentInput, parsePositiveSafeInteger,
 } from '../ipc/parsers/account-billing'
 import { requiredString } from '../ipc/parsers/common'
-import type {
-  NewApiSubscriptionPaymentProvider, NewApiTopupInfo, NewApiTopupPaymentMethod,
+import {
+  withRawNewApiSubscriptionQuotas,
+  type NewApiSubscriptionPaymentProvider, type NewApiTopupInfo, type NewApiTopupPaymentMethod,
 } from '../new-api-client'
 import { subscriptionPaymentType, withoutHiddenPaymentMethods } from '../payment-methods-off'
 import type { PaymentWindowController, PaymentWindowTerminalEvent } from '../payment-window'
 import type { RelayBackendClient, RelayBackendCapabilities } from '../relay-backend'
 import { withSub2ApiBillingCheck } from '../sub2api-billing-check'
 import { createBillingBalance, type BillingReadObservers } from './billing-balance'
-import { createBillingScope, parseBilling, rejectBilling, rejectChangedPlan, type BillingLease, type BillingSite } from './billing-scope'
+import { createBillingScope, parseBilling, rejectBilling, rejectChangedPlan, toBillingFailure, type BillingLease, type BillingSite } from './billing-scope'
 import { toUiSubscriptionPlans, toUiSubscriptionSelf } from './billing-subscriptions'
 
 type BillingClient = Pick<RelayBackendClient,
@@ -129,7 +130,7 @@ export function createBillingAdapter(options: BillingAdapterOptions) {
     const request = catalogRead = {}
     const plans = await visiblePlans(lease)
     check(lease)
-    if (catalogRead !== request) rejectChangedPlan()
+    if (catalogRead !== request) return plans
     const entries = new Map(plans.map(plan => [plan.id, JSON.stringify(plan)]))
     if (entries.size !== plans.length) {
       shown = undefined
@@ -150,7 +151,11 @@ export function createBillingAdapter(options: BillingAdapterOptions) {
   async function readSubscription(lease: BillingLease) {
     if (!client.capabilities.supportsSubscriptions) rejectBilling('UNSUPPORTED')
     const request = subscriptionRead = {}
-    const [self, plans] = await Promise.all([client.getSubscriptionSelf(), readPlans(lease)])
+    const readSelf = () => client.getSubscriptionSelf()
+    const [self, plans] = await Promise.all([
+      lease.siteId === 'xm' ? withRawNewApiSubscriptionQuotas(readSelf) : readSelf(),
+      readPlans(lease),
+    ])
     check(lease)
     const data = toUiSubscriptionSelf(lease.siteId, self, plans)
     const signature = JSON.stringify(data)
@@ -168,8 +173,13 @@ export function createBillingAdapter(options: BillingAdapterOptions) {
   }
 
   let writing: object | null = null
-  type PaymentTicket = { lease: BillingLease; tradeNo: string | null; closed: boolean }
+  type PaymentTicket = { lease: BillingLease; tradeNo: string | null; closed: boolean; owner: object }
   let pending: PaymentTicket | null = null
+  let windowOwner: object | null = null
+  function checkoutTradeNo(checkout: unknown): string | null {
+    if (!isRecord(checkout)) rejectBilling('PAYMENT_WINDOW_REJECTED')
+    return typeof checkout.tradeNo === 'string' ? checkout.tradeNo : null
+  }
   function mutate<T>(work: (lease: BillingLease) => Promise<T>, checkout = false) {
     return run(async lease => {
       if (writing || (checkout && ((pending && !pending.closed) || paymentWindow.isOpen()))) {
@@ -181,15 +191,26 @@ export function createBillingAdapter(options: BillingAdapterOptions) {
   }
   async function present<T>(lease: BillingLease, tradeNo: string | null, open: () => Promise<T>) {
     check(lease)
-    const ticket = pending = { lease, tradeNo, closed: false }
+    const owner = windowOwner = {}
+    const ticket: PaymentTicket = pending = { lease, tradeNo, closed: false, owner }
+    let result: T
     try {
-      const result = await open()
-      check(lease)
-      return result
+      result = await open()
     } catch {
-      if (pending === ticket) pending = null
+      if (pending === ticket && !ticket.closed) pending = null
+      if (windowOwner === owner) windowOwner = null
+      check(lease)
       return rejectBilling('PAYMENT_WINDOW_REJECTED')
     }
+    if (!scope.active(lease)) {
+      if (pending === ticket && !ticket.closed) pending = null
+      if (windowOwner === owner) {
+        windowOwner = null
+        try { paymentWindow.close() } catch { /* 失效会话关窗失败不掩盖账号变化错误 */ }
+      }
+      rejectBilling('ACCOUNT_SWITCHED')
+    }
+    return result
   }
   function onPaymentTerminal(event: PaymentWindowTerminalEvent) {
     const ticket = pending
@@ -197,6 +218,7 @@ export function createBillingAdapter(options: BillingAdapterOptions) {
     const { lease } = ticket
     const { status, tradeNo } = event
     if (status === 'closed' && ticket.closed) return
+    if (windowOwner === ticket.owner) windowOwner = null
     const confirming = status === 'closed' && !!tradeNo && event.confirming === true
     if (confirming) ticket.closed = true
     else pending = null
@@ -211,6 +233,7 @@ export function createBillingAdapter(options: BillingAdapterOptions) {
       // 用户主动关窗仍可在后台确认已付款订单。换号的静默关闭由主程序负责。
       const ticket = pending
       if (ticket && !ticket.closed && scope.active(ticket.lease)) {
+        if (windowOwner === ticket.owner) windowOwner = null
         paymentWindow.close()
         // 无查询器的窗口在主动关闭时不回调。仅对仍然属于这张票的窗口补一次关闭。
         if (pending === ticket && !ticket.closed && !paymentWindow.isOpen()) {
@@ -241,7 +264,8 @@ export function createBillingAdapter(options: BillingAdapterOptions) {
       if (parsed.amount < Math.max(info.minTopup, method.minTopup)) rejectBilling('INVALID_INPUT')
       check(lease)
       const checkout = await client.createTopupPayment(parsed)
-      return present(lease, checkout.tradeNo, () => openTopupCheckout(checkout, paymentWindow, options.parent?.()))
+      check(lease)
+      return present(lease, checkoutTradeNo(checkout), () => openTopupCheckout(checkout, paymentWindow, options.parent?.()))
     }, true),
     closePaymentWindow,
     listTopupOrders: (query?: unknown) => run(async () => {
@@ -313,7 +337,8 @@ export function createBillingAdapter(options: BillingAdapterOptions) {
       check(lease)
       checkPlan(seen, plan)
       const checkout = await client.createSubscriptionPayment(parsed)
-      return present(lease, checkout.tradeNo, () => openSubscriptionCheckout(checkout, paymentWindow, options.parent?.()))
+      check(lease)
+      return present(lease, checkoutTradeNo(checkout), () => openSubscriptionCheckout(checkout, paymentWindow, options.parent?.()))
     }, true),
     purchaseWithBalance: (input: unknown) => mutate(async lease => {
       if (!capabilities(lease.siteId).supportsSubscriptionBalancePurchase) rejectBilling('UNSUPPORTED')
@@ -380,7 +405,13 @@ export function createBillingAdapter(options: BillingAdapterOptions) {
 
   return {
     service: {
-      getCapabilities: async () => ({ ok: true as const, data: capabilities(scope.site()) }),
+      getCapabilities: async () => {
+        try {
+          return { ok: true as const, data: capabilities(scope.site()) }
+        } catch (cause) {
+          return toBillingFailure(cause, true)
+        }
+      },
       getBalance: () => run(balances.read, true),
       topup, subscription, subscribe: scope.subscribe,
     },

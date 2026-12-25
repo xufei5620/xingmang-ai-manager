@@ -33,23 +33,35 @@ function rawQuota(value: number | null): number | null {
   return value !== null && Number.isSafeInteger(value) && value >= 0 ? value : null
 }
 
+function isValidPlan(siteId: UiSiteId, plan: NewApiSubscriptionPlan): boolean {
+  if (!plan || typeof plan !== 'object') return false
+  if (typeof plan.id !== 'number' || !Number.isSafeInteger(plan.id) || plan.id <= 0) return false
+  if (typeof plan.priceAmount !== 'number' || !Number.isFinite(plan.priceAmount) || plan.priceAmount < 0) return false
+  if (siteId === 'api' && (typeof plan.durationValue !== 'number' || !Number.isFinite(plan.durationValue) || plan.durationValue <= 0)) {
+    return false
+  }
+  return true
+}
+
 export function toUiSubscriptionPlans(siteId: UiSiteId, plans: readonly NewApiSubscriptionPlan[]): readonly UiPlan[] {
-  return plans.map((plan) => {
+  return plans.flatMap((plan) => {
+    if (!isValidPlan(siteId, plan)) return []
     const supportedProviders: NewApiSubscriptionPaymentProvider[] = ['epay']
     if (siteId === 'xm') {
       if (plan.stripePriceId?.trim()) supportedProviders.push('stripe')
       if (plan.creemProductId?.trim()) supportedProviders.push('creem')
       if (plan.waffoPancakeProductId?.trim()) supportedProviders.push('waffo-pancake')
     }
-    return {
-      id: plan.id, title: plan.title, subtitle: plan.subtitle, priceAmount: plan.priceAmount, currency: plan.currency,
+    return [{
+      id: plan.id, title: plan.title, subtitle: plan.subtitle,
+      priceAmount: plan.priceAmount === 0 ? 0 : plan.priceAmount, currency: plan.currency,
       durationUnit: plan.durationUnit, durationValue: plan.durationValue, customSeconds: plan.customSeconds,
       allowBalancePay: siteId === 'xm' && plan.allowBalancePay,
       allowWalletOverflow: siteId === 'xm' && plan.allowWalletOverflow,
       maxPurchasePerUser: plan.maxPurchasePerUser, totalAmount: siteId === 'xm' ? rawQuota(plan.totalAmount) : null,
       upgradeGroup: plan.upgradeGroup, downgradeGroup: plan.downgradeGroup, quotaResetPeriod: plan.quotaResetPeriod,
       quotaResetCustomSeconds: plan.quotaResetCustomSeconds, supportedProviders,
-    }
+    }]
   })
 }
 
@@ -81,8 +93,9 @@ export function toUiSubscriptionSelf(
   plans: readonly NewApiSubscriptionPlan[],
   nowMs = Date.now(),
 ): UiSubscriptionSelf {
+  const validPlans = plans.filter((plan) => isValidPlan(siteId, plan))
   // 历史站的 planId 来自 group_id，即便碰巧与商品编号相同，也不能拿它查套餐名。
-  const titles = new Map(siteId === 'xm' ? plans.map((plan) => [plan.id, plan.title] as const) : [])
+  const titles = new Map(siteId === 'xm' ? validPlans.map((plan) => [plan.id, plan.title] as const) : [])
 
   function toRecord(row: NewApiSubscription): UiSubscription {
     const amountTotal = siteId === 'xm' ? rawQuota(row.amountTotal) : null
@@ -108,7 +121,7 @@ export function toUiSubscriptionSelf(
   }).map(toRecord)
   // 已下架的套餐仍可能有生效中的订阅，不能用可购商品列表抹掉客户已有的权益。
   return {
-    state: activeSubscriptions.length ? 'subscribed' : plans.length ? 'unsubscribed' : 'no-subscription',
+    state: activeSubscriptions.length ? 'subscribed' : validPlans.length ? 'unsubscribed' : 'no-subscription',
     billingPreference: siteId === 'xm' ? self.billingPreference : null,
     activeSubscriptions,
     allSubscriptions: self.allSubscriptions.map(toRecord),

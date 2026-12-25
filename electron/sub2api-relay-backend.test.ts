@@ -559,6 +559,47 @@ describe('Sub2API RelayBackend adapter', () => {
     expect(existing.map(plan => plan.title)).toEqual(['订阅套餐', '订阅套餐'])
   })
 
+  it('skips malformed sub2api plans without failing valid or explicit zero-price entries', async () => {
+    const f = fixture()
+    f.state.override = ({ url }) => url.pathname.endsWith('/payment/plans')
+      ? json([
+        null,
+        { id: 1, name: '缺价格', validity_days: 30 },
+        { id: 2, name: '负价格', validity_days: 30, price: -1 },
+        { id: 3, name: '字符串价格', validity_days: 30, price: '0' },
+        { id: 4, name: '空价格', validity_days: 30, price: null },
+        { name: '缺ID', validity_days: 30, price: 10 },
+        { id: 0, name: '零ID', validity_days: 30, price: 10 },
+        { id: '7', name: '字符串ID', validity_days: 30, price: 10 },
+        { id: 8, name: '缺天数', price: 10 },
+        { id: 9, name: '零天数', validity_days: 0, price: 10 },
+        { id: 10, name: '负天数', validity_days: -5, price: 10 },
+        { id: 11, name: '字符串天数', validity_days: '30', price: 10 },
+        { id: 12, name: '合法零元', validity_days: 30, price: 0 },
+        { id: 13, name: '合法收费', validity_days: 30, price: 15.5 },
+      ])
+      : url.pathname.endsWith('/payment/checkout-info')
+        ? json({ methods: { alipay: { display_name: '支付宝', single_min: 0 } }, global_min: 0 })
+        : url.pathname.endsWith('/payment/orders')
+          ? json({ out_trade_no: 'sub-zero-1', pay_url: 'https://pay.example.test/zero' })
+          : undefined
+    await f.client.login(loginInput)
+    const service = workbench(f.client)
+    const [plans, classic] = await Promise.all([service.subscription.listPlans(), f.client.listSubscriptionPlans()])
+    expect(plans).toMatchObject({ ok: true, data: [
+      { id: 12, title: '合法零元', priceAmount: 0, durationValue: 30 },
+      { id: 13, title: '合法收费', priceAmount: 15.5, durationValue: 30 },
+    ] })
+    expect(classic.map(item => ({ id: item.id, priceAmount: item.priceAmount }))).toEqual([
+      { id: 12, priceAmount: 0 },
+      { id: 13, priceAmount: 15.5 },
+    ])
+    expect(await service.subscription.createSubscriptionPayment({ planId: 1, provider: 'epay', paymentMethod: 'alipay' }))
+      .toMatchObject({ ok: false, error: { code: 'PLAN_NOT_FOUND' } })
+    expect(await service.subscription.createSubscriptionPayment({ planId: 12, provider: 'epay', paymentMethod: 'alipay' }))
+      .toMatchObject({ ok: true, data: { opened: true, tradeNo: 'sub-zero-1' } })
+  })
+
   it('maps account-center reads from native endpoints without exposing credentials', async () => {
     const f = fixture()
     f.state.override = ({ url }) => {
