@@ -69,6 +69,7 @@ scripts/verify-canvas-kernel-source.test.cjs
 scripts/verify-canvas-network-boundary.test.cjs
 scripts/verify-canvas-provenance.test.cjs
 scripts/verify-canvas-renderer-boundary.test.cjs
+scripts/verify-codexhost-source.test.cjs
 scripts/verify-drama-parse-parity.test.cjs
 scripts/verify-linux-deb.test.cjs
 scripts/verify-main-ownership.test.cjs

@@ -711,6 +711,18 @@ test('the Linux suite type-checks and runs the common test command', () => {
   assert.equal(job['runs-on'], 'ubuntu-latest')
   assert.ok(commands.includes('npm run typecheck'), 'linux-test must run npm run typecheck')
   assert.ok(commands.includes('npm test'), 'linux-test must run npm test')
+  const codexhostSteps = job.steps.filter((step) => step['working-directory'] === 'vendor/codexhost')
+  assert.deepEqual(
+    codexhostSteps.map((step) => step.run),
+    ['npm ci --registry=https://registry.npmjs.org/', 'npm run typecheck', 'npm test'],
+    'linux-test must install, typecheck, and run offline tests for vendor/codexhost',
+  )
+  const dirtyCheckIndex = job.steps.findIndex((step) => step.name === 'Fail if the test run left files in the working tree')
+  assert.ok(dirtyCheckIndex !== -1)
+  for (const step of codexhostSteps) {
+    assert.ok(job.steps.indexOf(step) < dirtyCheckIndex, 'vendor/codexhost checks must precede dirty-tree guard')
+  }
+  assert.ok(commands.includes('node scripts/verify-codexhost-source.cjs --check'), 'linux-test must verify codexhost source manifest')
   // Regression coverage for #4: cross-platform breakage (e.g. #2's tmpfs inode
   // reuse) only surfaces on a real Linux filesystem, so this job must run the
   // unmodified common suite rather than a Windows- or macOS-flavored variant.
