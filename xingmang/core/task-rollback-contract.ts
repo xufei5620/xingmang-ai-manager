@@ -18,6 +18,38 @@ export type TaskFileOperation = (typeof TASK_FILE_OPERATIONS)[number]
 /** 文件改动来源：受控文件工具、AI 自带改文件工具，或任务前后扫描到的命令diff。 */
 export type TaskFileChangeSource = 'managed-file-tool' | 'ai-native-tool' | 'command-diff-scan'
 
+/** 退回或撤销退回时的可用操作范围。 */
+export type TaskRollbackScope = 'whole-task' | 'single-file' | 'retry-failed'
+
+/** 单文件退回或撤销退回未能成功时的显式原因分类。 */
+export const TASK_ROLLBACK_FAILURE_REASONS = [
+  'file-in-use',
+  'permission-denied',
+  'insufficient-space',
+  'other',
+] as const
+
+export type TaskRollbackFailureReason = (typeof TASK_ROLLBACK_FAILURE_REASONS)[number]
+
+/** 整次退回或撤销退回的最终完成情况分类。 */
+export const TASK_ROLLBACK_EXECUTION_OUTCOMES = [
+  'all-succeeded',
+  'partial-succeeded',
+  'all-failed',
+] as const
+
+export type TaskRollbackExecutionOutcome = (typeof TASK_ROLLBACK_EXECUTION_OUTCOMES)[number]
+
+/** 单个没做成的文件明细与重试能力说明。 */
+export interface TaskRollbackFailedFile {
+  readonly fileChangeId: string
+  readonly displayName: string
+  readonly relativeLocation: string
+  readonly reasonCode: TaskRollbackFailureReason
+  readonly reasonMessage: string
+  readonly retryable: boolean
+}
+
 /** 无法退回的显式原因分类。 */
 export const TASK_ROLLBACK_BLOCK_REASONS = [
   'ran-by-command',
@@ -53,6 +85,8 @@ export type TaskRollbackErrorCode =
   | 'ROLLBACK_ALREADY_UNDONE'
   | 'CANDIDATE_INVALID_OR_EXPIRED'
   | 'REVIEWER_UNAVAILABLE'
+  | 'REVIEW_NOT_FOUND'
+  | 'REVIEW_NOT_STOPPABLE'
 
 /** 同一个文件在本任务完成之后又被另一个 AI 任务改动过的记录。 */
 export interface TaskFileSubsequentEdit {
@@ -81,6 +115,8 @@ export interface TaskRollbackFileItem {
   readonly cannotRollbackReason: string | null
   readonly modifiedByCustomerAfterTask: boolean
   readonly customerModifiedNotice: string | null
+  readonly modifiedByCustomerAfterRollback: boolean
+  readonly customerModifiedAfterRollbackNotice: string | null
   readonly subsequentAiEdits: readonly TaskFileSubsequentEdit[]
   readonly oversizedBackupSkipped: boolean
   readonly sizeBytes: number | null
@@ -119,17 +155,23 @@ export interface TaskInterruptionProgress {
 export interface TaskRollbackRecordSummary {
   readonly rollbackRecordId: string
   readonly taskId: string
-  readonly scope: 'whole-task' | 'single-file'
+  readonly scope: TaskRollbackScope
+  readonly outcome: TaskRollbackExecutionOutcome
   readonly affectedFileChangeIds: readonly string[]
   readonly skippedFileChangeIds: readonly string[]
   readonly recycleBinFileChangeIds: readonly string[]
+  readonly failedFiles: readonly TaskRollbackFailedFile[]
+  readonly canRetryFailedFiles: boolean
   readonly canUndoRollback: boolean
   readonly undoUnavailableReason: string | null
   readonly undone: boolean
+  readonly undoOutcome: TaskRollbackExecutionOutcome | null
+  readonly undoFailedFiles: readonly TaskRollbackFailedFile[]
+  readonly canRetryUndoFailedFiles: boolean
   readonly createdAt: string
 }
 
-export type TaskReviewVerdict = 'pending' | 'running' | 'passed' | 'needs-changes' | 'failed'
+export type TaskReviewVerdict = 'pending' | 'running' | 'passed' | 'needs-changes' | 'failed' | 'stopped'
 
 export type TaskReviewBillingSourceKind = 'xingmang-account' | 'customer-own-credential' | 'official-account'
 
@@ -158,7 +200,7 @@ export interface TaskReviewRecord {
   readonly completedAt: string | null
 }
 
-/** 主进程签发的一次性换 AI 检查候选项。 */
+/** 主进程签发的一次性换 AI 检查可选目标。 */
 export interface TaskReviewCandidate {
   readonly candidateId: string
   readonly providerId: string
@@ -217,14 +259,16 @@ export interface TaskRollbackListTasksInput {
 
 export interface TaskRollbackPreviewInput {
   readonly taskId: string
-  readonly scope: 'whole-task' | 'single-file'
+  readonly scope: TaskRollbackScope
   readonly fileChangeId?: string
+  readonly rollbackRecordId?: string
+  readonly retryFileChangeIds?: readonly string[]
 }
 
 export interface TaskRollbackPreviewResult {
   readonly previewId: string
   readonly taskId: string
-  readonly scope: 'whole-task' | 'single-file'
+  readonly scope: TaskRollbackScope
   readonly canProceed: boolean
   readonly rollbackableFiles: readonly TaskRollbackFileItem[]
   readonly nonRollbackableFiles: readonly TaskRollbackFileItem[]
@@ -243,18 +287,22 @@ export interface TaskRollbackCustomerFileChoice {
 export interface TaskRollbackExecuteInput {
   readonly taskId: string
   readonly previewId: string
-  readonly scope: 'whole-task' | 'single-file'
+  readonly scope: TaskRollbackScope
   readonly fileChangeId?: string
+  readonly rollbackRecordId?: string
+  readonly retryFileChangeIds?: readonly string[]
   readonly customerFileChoices?: readonly TaskRollbackCustomerFileChoice[]
   readonly confirmCascadeLaterAiEdits?: boolean
   readonly confirmRecycleBinDelete?: boolean
 }
 
 export interface TaskRollbackExecuteResult {
+  readonly outcome: TaskRollbackExecutionOutcome
   readonly record: TaskRollbackRecordSummary
   readonly restoredFileChangeIds: readonly string[]
   readonly skippedFileChangeIds: readonly string[]
   readonly recycleBinFileChangeIds: readonly string[]
+  readonly failedFiles: readonly TaskRollbackFailedFile[]
   readonly snapshot: TaskRollbackSnapshot
   readonly customerNotice: string
 }
@@ -262,14 +310,31 @@ export interface TaskRollbackExecuteResult {
 export interface TaskUndoRollbackInput {
   readonly taskId: string
   readonly rollbackRecordId: string
+  readonly customerFileChoices?: readonly TaskRollbackCustomerFileChoice[]
+  readonly retryFileChangeIds?: readonly string[]
 }
 
-export interface TaskUndoRollbackResult {
-  readonly undoneRecord: TaskRollbackRecordSummary
-  readonly restoredToPreRollbackFileChangeIds: readonly string[]
-  readonly snapshot: TaskRollbackSnapshot
-  readonly customerNotice: string
-}
+export type TaskUndoRollbackResult =
+  | {
+      readonly executed: false
+      readonly requiresCustomerChoice: true
+      readonly customerModifiedFiles: readonly TaskRollbackFileItem[]
+      readonly undoneRecord: TaskRollbackRecordSummary
+      readonly snapshot: TaskRollbackSnapshot
+      readonly customerNotice: string
+    }
+  | {
+      readonly executed: true
+      readonly requiresCustomerChoice: false
+      readonly outcome: TaskRollbackExecutionOutcome
+      readonly undoneRecord: TaskRollbackRecordSummary
+      readonly restoredToPreRollbackFileChangeIds: readonly string[]
+      readonly skippedFileChangeIds: readonly string[]
+      readonly failedFiles: readonly TaskRollbackFailedFile[]
+      readonly customerModifiedFiles: readonly TaskRollbackFileItem[]
+      readonly snapshot: TaskRollbackSnapshot
+      readonly customerNotice: string
+    }
 
 export interface TaskRequestReviewInput {
   readonly taskId: string
@@ -280,6 +345,17 @@ export interface TaskRequestReviewInput {
 export interface TaskRequestReviewResult {
   readonly review: TaskReviewRecord
   readonly snapshot: TaskRollbackSnapshot
+}
+
+export interface TaskStopReviewInput {
+  readonly taskId: string
+  readonly reviewId: string
+}
+
+export interface TaskStopReviewResult {
+  readonly review: TaskReviewRecord
+  readonly snapshot: TaskRollbackSnapshot
+  readonly customerNotice: string
 }
 
 export type TaskRollbackDomainEvent =
@@ -296,7 +372,7 @@ export type TaskRollbackDomainEvent =
   | {
       readonly type: 'rollback-undone'
       readonly sessionRevision: number
-      readonly result: TaskUndoRollbackResult
+      readonly result: Extract<TaskUndoRollbackResult, { readonly executed: true }>
     }
   | {
       readonly type: 'review-updated'
@@ -312,8 +388,8 @@ export type TaskRollbackDomainEvent =
     }
 
 /**
- * 任务文件一键退回与换 AI 检查结果域接口（M1-23a 契约，共 9 项方法）。
- * 界面侧严禁传入本地绝对目录位置，全部操作只通过不透明任务/文件/预览/候选编号与租约核验执行。
+ * 任务文件一键退回与换 AI 检查结果域接口（M1-23a 契约，共 10 项方法）。
+ * 界面侧严禁传入本地绝对目录位置，全部操作只通过不透明任务、文件、预览与可选目标编号及租约核验执行。
  */
 export interface TaskRollbackDomainService {
   listTasks(
@@ -337,6 +413,9 @@ export interface TaskRollbackDomainService {
   requestReview(
     input: TaskRequestReviewInput,
   ): Promise<UiResult<TaskRequestReviewResult, TaskRollbackErrorCode>>
+  stopReview(
+    input: TaskStopReviewInput,
+  ): Promise<UiResult<TaskStopReviewResult, TaskRollbackErrorCode>>
   getReviews(input: {
     readonly taskId: string
   }): Promise<UiResult<readonly TaskReviewRecord[], TaskRollbackErrorCode>>

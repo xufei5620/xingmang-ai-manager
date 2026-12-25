@@ -1,7 +1,7 @@
 import type { UiCapabilityMatrixEntry } from './common'
 
 /**
- * M1-01 第一、二批与 M1-23a 统一接口方法全集（共 73 项）。
+ * M1-01 第一、二批与 M1-23a 统一接口方法全集（共 74 项）。
  * 新增方法时必须同步更新本表、`UI_BACKEND_CAPABILITY_MATRIX` 及对照文档。
  */
 export const UI_BACKEND_METHOD_IDS = [
@@ -76,6 +76,7 @@ export const UI_BACKEND_METHOD_IDS = [
   'taskRollback.undoRollback',
   'taskRollback.listReviewCandidates',
   'taskRollback.requestReview',
+  'taskRollback.stopReview',
   'taskRollback.getReviews',
   'taskRollback.subscribe',
 ] as const
@@ -420,27 +421,32 @@ export const UI_BACKEND_CAPABILITY_MATRIX: Readonly<Record<UiBackendMethodId, Ui
   'taskRollback.previewRollback': {
     sites: { xm: 'supported', api: 'supported' },
     platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
-    note: '只收任务与文件改动编号并签发绑定会话版本的确认凭证，明确列出需确认的客户手改项、后续 AI 级联项与回收站项。',
+    note: '只收任务与文件改动编号并生成限时 5 分钟的退回确认，列出客户手改、后续 AI 级联与进回收站项，支持对失败文件单独再试。',
   },
   'taskRollback.executeRollback': {
     sites: { xm: 'supported', api: 'supported' },
     platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
-    note: '按整个任务或单个文件执行退回，强制核对客户手改决策、多 AI 级联与进回收站确认并在退前留份供反悔；真实文件恢复归 M1-23b。',
+    note: '按整任务、单文件或失败重试执行退回，核对 5 分钟时限、客户选择与确认，区分全部做成、部分做成与全部失败并记录失败原因；真实写盘归 M1-23b。',
   },
   'taskRollback.undoRollback': {
     sites: { xm: 'supported', api: 'supported' },
     platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
-    note: '撤销一次已执行的退回并按退前副本恢复文件状态，禁止重复撤销同一记录。',
+    note: '撤销一次已执行退回；若退后客户又改过文件先返回列表让客户逐个选覆盖或跳过，未选不动，支持部分失败与单独再试。',
   },
   'taskRollback.listReviewCandidates': {
     sites: { xm: 'supported', api: 'supported' },
     platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
-    note: '签发绑定当前账号会话的换 AI 检查一次性候选列表，标记是否同为执行方及是否已查过该任务。',
+    note: '生成绑定当前账号会话的换 AI 检查一次性可选列表，标记是否同为执行方及是否已查过该任务。',
   },
   'taskRollback.requestReview': {
     sites: { xm: 'supported', api: 'supported' },
     platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
-    note: '核对一次性候选编号后发起新一轮 AI 检查并记录检查方、合格或待改结论与具体修改位置；真实多 AI 复核链路归 M1-23b。',
+    note: '核对一次性可选目标后发起新一轮 AI 检查并记录检查方、等待/进行中/合格/待改等状态与修改位置；真实多 AI 复核链路归 M1-23b。',
+  },
+  'taskRollback.stopReview': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '立即停止处于等待或进行中的 AI 检查并记为已停止（不算通过也不算不通过），防止迟到结果覆盖。',
   },
   'taskRollback.getReviews': {
     sites: { xm: 'supported', api: 'supported' },
