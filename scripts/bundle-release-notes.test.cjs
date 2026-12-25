@@ -124,7 +124,9 @@ test('compile writes the bundled notes after the main process build', () => {
   const bundleStep = steps.indexOf('node scripts/bundle-release-notes.cjs')
   assert.ok(bundleStep > steps.findIndex((step) => step.startsWith('node scripts/clean-electron.mjs')))
   assert.ok(bundleStep > steps.findIndex((step) => step.startsWith('tsc -p tsconfig.electron.json')))
-  assert.ok(packageJson.scripts['test:scripts'].includes('scripts/bundle-release-notes.test.cjs'))
+  const { TEST_SCRIPTS_LIST, readScriptTestList } = require('./run-script-tests.cjs')
+  assert.equal(packageJson.scripts['test:scripts'], `node scripts/run-script-tests.cjs --concurrency 1 ${TEST_SCRIPTS_LIST}`)
+  assert.ok(readScriptTestList(TEST_SCRIPTS_LIST).includes('scripts/bundle-release-notes.test.cjs'))
 })
 
 test('the real release-notes.md produces a well-formed file for the current version', () => {
