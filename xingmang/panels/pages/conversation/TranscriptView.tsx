@@ -66,7 +66,7 @@ function isReopenable({ questions, settled }: QuestionLogEntry): boolean {
   return !settled && canAnswerLater(questions)
 }
 
-function Item({ item, actions, canReopen }: ItemProps) {
+export function Item({ item, actions, canReopen }: ItemProps) {
   switch (item.type) {
     case 'text': return <Markdown text={item.text} streaming={item.streaming} onOpenLink={actions.onOpenLink} onCopy={actions.onCopy} />
     case 'thinking': return <Thinking item={item} />

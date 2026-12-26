@@ -58,15 +58,20 @@ export default function register({ check, open }) {
     assert.equal(await row(page, '不要的名字').count(), 0)
   })
 
-  check('deleting can be undone, and filters, search and AI narrow the list together', async (page) => {
+  check('removing asks first and is not offered while the conversation is running, and filters, search and AI narrow the list together', async (page) => {
     await openHistory()
     const count = () => page.locator('li.history-row').count()
     await row(page, '照片整理').hover()
     await page.getByRole('button', { name: '照片整理，更多' }).click()
-    await page.getByRole('menuitem', { name: '删除' }).click()
-    assert.equal(await count(), 8)
-    await page.getByRole('button', { name: '撤销' }).click()
+    await page.getByRole('menuitem', { name: '从列表移除' }).click()
+    // 光标先落在“取消”上，按得太快也不会移走。
+    await page.getByRole('dialog', { name: '从列表移除' }).getByText('不会删除 Claude Code 中的记录').waitFor()
+    await page.keyboard.press('Enter')
     assert.equal(await count(), 9)
+    await page.getByRole('button', { name: '每日销售报表，更多' }).focus()
+    await page.keyboard.press('Enter')
+    assert.equal(await page.getByRole('menuitem', { name: '从列表移除' }).getAttribute('aria-disabled'), 'true')
+    await page.keyboard.press('Escape')
 
     await page.getByRole('radio', { name: '进行中' }).click()
     assert.equal(await count(), 2)
@@ -78,27 +83,21 @@ export default function register({ check, open }) {
     await page.getByText('未找到相关对话').waitFor()
   })
 
-  check('deleting the last conversation of the chosen AI goes back to all AIs, and undo keeps what changed in between', async (page) => {
+  check('removing the last conversation of the chosen AI goes back to all AIs', async (page) => {
     await openHistory()
-    const count = () => page.locator('li.history-row').count()
-    async function pick(title, item) {
+    async function remove(title) {
       await row(page, title).hover()
       await page.getByRole('button', { name: `${title}，更多` }).click()
-      await page.getByRole('menuitem', { name: item }).click()
+      await page.getByRole('menuitem', { name: '从列表移除' }).click()
+      await page.getByRole('button', { name: '移除', exact: true }).click()
     }
     await page.getByRole('button', { name: '全部 AI' }).click()
     await page.getByRole('menuitemradio', { name: 'DeepSeek' }).click()
-    assert.equal(await count(), 2)
-    await pick('订单表格', '删除')
-    await pick('录入订单', '删除')
-    assert.equal(await count(), 7)
-
-    await pick('小店官网', '重命名')
-    await page.getByLabel('对话名称').fill('香水店官网')
-    await page.keyboard.press('Enter')
-    await page.getByRole('button', { name: '撤销' }).click()
-    assert.equal(await count(), 8)
-    assert.equal(await row(page, '香水店官网').count(), 1)
+    assert.equal(await page.locator('li.history-row').count(), 2)
+    await remove('订单表格')
+    await remove('录入订单')
+    assert.equal(await page.locator('li.history-row').count(), 7)
+    await page.getByRole('button', { name: '全部 AI' }).waitFor()
   })
 
   check('history fits a 960x560 window and every row can be reached', async (page) => {

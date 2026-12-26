@@ -61,7 +61,7 @@ const stopLabels: Readonly<Record<ChatTurnStopReason, string>> = {
 
 type SummaryState = Pick<ChatConversationSummary, 'runState' | 'hasPendingRequest' | 'lastStopReason'>
 
-/** 列表接口只说有没有在等客户，不说等什么；知道是哪一种的再传进来。 */
+/** 没说在等什么时只写“待处理”，不猜。 */
 export function describeStatus({ runState, hasPendingRequest, lastStopReason }: SummaryState, pending?: 'permission' | 'plan' | 'question'): HistoryStatus | undefined {
   if (hasPendingRequest || runState === 'awaiting-answer') {
     const answer = pending === 'question'
@@ -72,6 +72,25 @@ export function describeStatus({ runState, hasPendingRequest, lastStopReason }: 
   if (lastStopReason === 'user-stopped') return { kind: 'stopped', label: stopLabels[lastStopReason] }
   if (lastStopReason) return { kind: 'failed', label: stopLabels[lastStopReason] }
   return runState === 'failed' ? { kind: 'failed', label: '未完成' } : undefined
+}
+
+/** 主程序给的一条对话，变成列表里的一行。后三样是新加的，老的主程序不给。 */
+export type HistorySummary = ChatConversationSummary & {
+  pendingRequestKind?: 'permission' | 'question' | 'plan'
+  lastMessagePreview?: string
+  pinned?: boolean
+}
+
+export function buildHistoryEntry(summary: HistorySummary, provider: HistoryEntry['provider']): HistoryEntry {
+  return {
+    id: summary.conversationId,
+    title: summary.title,
+    summary: summary.lastMessagePreview?.trim() || undefined,
+    provider,
+    status: describeStatus(summary, summary.pendingRequestKind),
+    updatedAt: summary.updatedAt,
+    pinned: summary.pinned,
+  }
 }
 
 function dayNumber(date: Date): number {
@@ -92,7 +111,7 @@ export function formatUpdatedAt(updatedAt: string, now: Date): string {
   return date.getFullYear() === now.getFullYear() ? day : `${date.getFullYear()} 年 ${day}`
 }
 
-export const maximumTitleLength = 40
+export const maximumTitleLength = 60
 
 /** 没改、改成空的都当没改。 */
 export function readNewTitle(written: string, current: string): string | undefined {

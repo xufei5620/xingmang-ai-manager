@@ -118,4 +118,26 @@ export default function register({ check, open }) {
     await page.getByRole('button', { name: /已运行 2 条命令/ }).waitFor()
     assert.ok(Math.abs((await process.boundingBox()).y - before) <= 1)
   })
+
+  check('the side panel lists the changed files and the steps, and never squeezes the conversation in a small window', async (page) => {
+    await openConversation('对话状态08_回答完成')
+    assert.equal(await page.locator('.conversation-panel').count(), 0)
+    await page.getByRole('button', { name: '文件和过程' }).click()
+    const panel = page.locator('.conversation-panel')
+    assert.deepEqual(await panel.locator('.conversation-file-name').allInnerTexts(), ['客户汇总.xlsx', '合并说明.md', '客户名单.csv', '客户汇总_旧.xlsx'])
+    await panel.getByRole('button', { name: /客户名单/ }).click()
+    await panel.getByText('小满工作室').waitFor()
+    await panel.getByRole('radio', { name: '过程' }).click()
+    await panel.getByText('已运行 2 条命令').waitFor()
+
+    await page.setViewportSize({ width: 960, height: 560 })
+    assert.equal(await panel.isVisible(), false)
+    assert.equal(await page.getByRole('button', { name: '文件和过程' }).isVisible(), false)
+    assert.ok(await page.locator('.conversation-column').evaluate((element) => element.clientWidth) > 600)
+  })
+
+  check('a conversation without changed files has no side panel to open', async (page) => {
+    await openConversation('对话3_新对话')
+    assert.equal(await page.getByRole('button', { name: '文件和过程' }).count(), 0)
+  })
 }
