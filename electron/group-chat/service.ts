@@ -377,8 +377,8 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
       if (changed) await save(scope, group).catch((error: unknown) => log('save', error))
       // 退回去要等别的 AI 让出这个文件夹，不能让客户等着它才看见群聊。写入、撤销、删除都排在它后面。
       if (record.pendingAdoption) {
+        track(group, exclusively(group, () => settlePending(scope, group)).then(() => undefined, (error: unknown) => log('recover-adoption', error)))
       }
-      track(group, exclusively(group, () => settlePending(scope, group)).then(() => undefined, (error: unknown) => log('recover-adoption', error)))
       void refreshFolder(scope, group)
     }
   }
