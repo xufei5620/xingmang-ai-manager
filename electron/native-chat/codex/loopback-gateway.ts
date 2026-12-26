@@ -14,6 +14,14 @@ import {
   DEFAULT_LOOPBACK_CONNECT_TIMEOUT_MS,
   DEFAULT_LOOPBACK_IDLE_TIMEOUT_MS,
 } from '../loopback-timeout'
+import {
+  buildLoopbackTurnGateRejectErrorBody,
+  createLoopbackTurnGate,
+  LOOPBACK_TURN_GATE_REJECT_HEADERS,
+  LOOPBACK_TURN_GATE_REJECT_STATUS,
+  type LoopbackTurnGate,
+  type LoopbackTurnGateAcquireAllowed,
+} from '../loopback-turn-gate'
 import { normalizeNativeChatTokenUsage } from '../options'
 import type { NativeChatTokenUsage } from '../types'
 
@@ -23,8 +31,17 @@ const DEFAULT_MAX_ERROR_BODY_BYTES = 64 * 1024
 const DEFAULT_MAX_SSE_LINE_BYTES = 2 * 1024 * 1024
 const DEFAULT_MAX_JSON_INSPECT_BYTES = 2 * 1024 * 1024
 
-const ALLOWED_POST_PATHS = new Set(['/v1/responses', '/v1/responses/compact'])
+const ALLOWED_POST_PATHS = new Set(['/v1/responses', '/v1/responses/compact', '/v1/alpha/search', '/alpha/search'])
 const ALLOWED_GET_PATHS = new Set(['/v1/models'])
+const FORWARDED_EXACT_REQUEST_HEADERS = new Set([
+  'accept',
+  'user-agent',
+  'x-client-request-id',
+  'session-id',
+  'thread-id',
+  'originator',
+])
+const SENSITIVE_REQUEST_HEADER_NAME_RE = /(?:authorization|cookie|api[-_]?key)/i
 const STRIPPED_REQUEST_HEADERS = new Set([
   'authorization',
   'host',
@@ -61,6 +78,7 @@ export interface CodexLoopbackUpstreamError {
 
 export interface CodexLoopbackGatewayOptions {
   readonly resolveUpstream: () => Promise<CodexLoopbackUpstreamTarget>
+  readonly turnGate?: LoopbackTurnGate
   readonly allowedModels?: readonly string[]
   readonly allowLoopbackUpstream?: boolean
   readonly probeOnly?: boolean
@@ -118,6 +136,54 @@ export function sanitizeInboundPath(rawUrl: string | undefined): string | null {
   return parsed.pathname
 }
 
+function isAlphaSearchPath(pathname: string): boolean {
+  return pathname === '/v1/alpha/search' || pathname === '/alpha/search'
+}
+
+function hasHeaderControlChars(value: string): boolean {
+  return /[\r\n\0]/.test(value)
+}
+
+function parseConnectionHopHeaders(connectionHeader: string | string[] | undefined): Set<string> {
+  const hopHeaders = new Set<string>()
+  const values = Array.isArray(connectionHeader) ? connectionHeader : [connectionHeader]
+  for (const entry of values) {
+    if (typeof entry !== 'string') continue
+    for (const part of entry.split(',')) {
+      const token = part.trim().toLowerCase()
+      if (token) hopHeaders.add(token)
+    }
+  }
+  return hopHeaders
+}
+
+function isAllowedForwardedRequestHeader(lowerName: string, extraStripped: ReadonlySet<string>): boolean {
+  if (STRIPPED_REQUEST_HEADERS.has(lowerName) || extraStripped.has(lowerName)) return false
+  if (SENSITIVE_REQUEST_HEADER_NAME_RE.test(lowerName)) return false
+  return (
+    FORWARDED_EXACT_REQUEST_HEADERS.has(lowerName)
+    || lowerName.startsWith('x-openai-')
+    || lowerName.startsWith('x-codex-')
+  )
+}
+
+function extractForwardableTurnState(upstreamResponse: Response, apiKey?: string): string | null {
+  const raw = upstreamResponse.headers.get('x-codex-turn-state')
+  if (typeof raw !== 'string' || !raw.trim() || hasHeaderControlChars(raw)) {
+    return null
+  }
+  if (apiKey && apiKey.length >= 3 && raw.includes(apiKey)) {
+    return null
+  }
+  return raw
+}
+
+function writeTurnGateRejectedResponse(res: ServerResponse): void {
+  if (res.writableEnded || res.destroyed) return
+  res.writeHead(LOOPBACK_TURN_GATE_REJECT_STATUS, LOOPBACK_TURN_GATE_REJECT_HEADERS)
+  res.end(buildLoopbackTurnGateRejectErrorBody())
+}
+
 export function validateAndResolveUpstreamUrl(
   baseUrl: string,
   incomingPath: string,
@@ -145,10 +211,27 @@ export function validateAndResolveUpstreamUrl(
     throw new Error('Upstream URL must use HTTPS unless loopback is explicitly permitted')
   }
 
-  const suffix = incomingPath === '/v1/responses/compact' ? 'responses/compact' : 'responses'
+  const searchPath = isAlphaSearchPath(incomingPath)
+  const suffix = searchPath
+    ? 'alpha/search'
+    : incomingPath === '/v1/responses/compact'
+      ? 'responses/compact'
+      : 'responses'
   const trimmedPath = parsed.pathname.replace(/\/+$/, '')
   let nextPath: string
-  if (trimmedPath.endsWith('/responses/compact')) {
+  if (searchPath) {
+    if (trimmedPath.endsWith('/alpha/search')) {
+      nextPath = trimmedPath
+    } else if (trimmedPath.endsWith('/responses/compact')) {
+      nextPath = `${trimmedPath.slice(0, -'/responses/compact'.length)}/alpha/search`
+    } else if (trimmedPath.endsWith('/responses')) {
+      nextPath = `${trimmedPath.slice(0, -'/responses'.length)}/alpha/search`
+    } else if (trimmedPath === '') {
+      nextPath = incomingPath
+    } else {
+      nextPath = `${trimmedPath}/alpha/search`
+    }
+  } else if (trimmedPath.endsWith('/responses/compact')) {
     nextPath = incomingPath === '/v1/responses/compact' ? trimmedPath : trimmedPath.slice(0, -'/compact'.length)
   } else if (trimmedPath.endsWith('/responses')) {
     nextPath = incomingPath === '/v1/responses/compact' ? `${trimmedPath}/compact` : trimmedPath
@@ -356,6 +439,7 @@ export async function startCodexLoopbackGateway(
     options.idleTimeoutMs ?? options.requestTimeoutMs ?? DEFAULT_LOOPBACK_IDLE_TIMEOUT_MS
   const allowedModels = [...(options.allowedModels ?? [])]
   const probeOnly = options.probeOnly === true
+  const turnGate = options.turnGate ?? createLoopbackTurnGate()
 
   let closed = false
   let requestCounter = 0
@@ -423,286 +507,330 @@ export async function startCodexLoopbackGateway(
     req: IncomingMessage,
     res: ServerResponse,
     pathname: string,
+    turnLease: LoopbackTurnGateAcquireAllowed,
   ): Promise<void> {
-    const bodyRead = await readBoundedRequestBody(req, maxRequestBytes)
-    if (!bodyRead.ok) {
-      writeJsonResponse(res, bodyRead.status, { error: { message: bodyRead.message, type: 'invalid_request_error' } })
-      return
-    }
-    let parsedBody: unknown
-    try {
-      parsedBody = JSON.parse(bodyRead.text)
-    } catch {
-      writeJsonResponse(res, 400, { error: { message: 'Invalid JSON request body', type: 'invalid_request_error' } })
-      return
-    }
-    if (!isPlainObject(parsedBody)) {
-      writeJsonResponse(res, 400, { error: { message: 'Request body must be a JSON object', type: 'invalid_request_error' } })
-      return
-    }
-
-    const reqSeq = ++requestCounter
-    activeRequestSeq = reqSeq
-    lastObservedUsage = undefined
-    lastUpstreamError = undefined
-
-    let recordedThisRequestError = false
-
-    const setUsageForRequest = (usage: NativeChatTokenUsage) => {
-      if (reqSeq === activeRequestSeq) {
-        lastObservedUsage = usage
-      }
-    }
-    const setErrorForRequest = (errRecord: CodexLoopbackUpstreamError) => {
-      recordedThisRequestError = true
-      if (reqSeq === activeRequestSeq) {
-        lastUpstreamError = errRecord
-      }
-    }
-
     const controller = new AbortController()
-    activeRequests.set(controller, res)
-    const timeout = createLoopbackRequestTimeout({
-      connectTimeoutMs,
-      idleTimeoutMs,
-      parentSignal: controller.signal,
-    })
-
-    const onResponseClose = () => {
-      if (!res.writableEnded) {
-        controller.abort(new Error('Loopback client disconnected'))
+    const onGateAbort = () => {
+      if (!controller.signal.aborted) {
+        controller.abort(turnLease.signal.reason ?? new Error('Turn is no longer active'))
       }
     }
-    res.on('close', onResponseClose)
+    if (turnLease.signal.aborted) {
+      onGateAbort()
+    } else {
+      turnLease.signal.addEventListener('abort', onGateAbort, { once: true })
+    }
 
-    let targetApiKey: string | undefined
     try {
-      const target = await options.resolveUpstream()
-      timeout.signal.throwIfAborted()
-      if (closed) {
-        writeJsonResponse(res, 503, { error: { message: 'Gateway closed', type: 'service_unavailable' } })
+      const bodyRead = await readBoundedRequestBody(req, maxRequestBytes)
+      if (!bodyRead.ok) {
+        writeJsonResponse(res, bodyRead.status, { error: { message: bodyRead.message, type: 'invalid_request_error' } })
         return
       }
-      if (typeof target.apiKey !== 'string' || !target.apiKey.trim()) {
-        throw new Error('Upstream credential is missing')
+      let parsedBody: unknown
+      try {
+        parsedBody = JSON.parse(bodyRead.text)
+      } catch {
+        writeJsonResponse(res, 400, { error: { message: 'Invalid JSON request body', type: 'invalid_request_error' } })
+        return
       }
-      targetApiKey = target.apiKey
+      if (!isPlainObject(parsedBody)) {
+        writeJsonResponse(res, 400, { error: { message: 'Request body must be a JSON object', type: 'invalid_request_error' } })
+        return
+      }
+      if (turnLease.signal.aborted || controller.signal.aborted) {
+        writeTurnGateRejectedResponse(res)
+        return
+      }
 
-      const allowLoopback = target.allowLoopbackUpstream ?? options.allowLoopbackUpstream ?? false
-      const upstreamUrl = validateAndResolveUpstreamUrl(target.baseUrl, pathname, allowLoopback)
+      const tracksTurnMetrics = !isAlphaSearchPath(pathname)
+      let reqSeq = 0
+      if (tracksTurnMetrics) {
+        reqSeq = ++requestCounter
+        activeRequestSeq = reqSeq
+        lastObservedUsage = undefined
+        lastUpstreamError = undefined
+      }
 
-      const outboundHeaders = new Headers()
-      if (target.headers) {
-        for (const [k, v] of Object.entries(target.headers)) {
-          if (!STRIPPED_REQUEST_HEADERS.has(k.toLowerCase()) && typeof v === 'string') {
-            outboundHeaders.set(k, v)
+      let recordedThisRequestError = false
+
+      const setUsageForRequest = (usage: NativeChatTokenUsage) => {
+        if (tracksTurnMetrics && reqSeq === activeRequestSeq) {
+          lastObservedUsage = usage
+        }
+      }
+      const setErrorForRequest = (errRecord: CodexLoopbackUpstreamError) => {
+        recordedThisRequestError = true
+        if (tracksTurnMetrics && reqSeq === activeRequestSeq) {
+          lastUpstreamError = errRecord
+        }
+      }
+
+      activeRequests.set(controller, res)
+      const timeout = createLoopbackRequestTimeout({
+        connectTimeoutMs,
+        idleTimeoutMs,
+        parentSignal: controller.signal,
+      })
+
+      const onResponseClose = () => {
+        if (!res.writableEnded) {
+          controller.abort(new Error('Loopback client disconnected'))
+        }
+      }
+      res.on('close', onResponseClose)
+
+      let targetApiKey: string | undefined
+      try {
+        const target = await options.resolveUpstream()
+        timeout.signal.throwIfAborted()
+        if (closed) {
+          writeJsonResponse(res, 503, { error: { message: 'Gateway closed', type: 'service_unavailable' } })
+          return
+        }
+        if (typeof target.apiKey !== 'string' || !target.apiKey.trim()) {
+          throw new Error('Upstream credential is missing')
+        }
+        targetApiKey = target.apiKey
+
+        const allowLoopback = target.allowLoopbackUpstream ?? options.allowLoopbackUpstream ?? false
+        const upstreamUrl = validateAndResolveUpstreamUrl(target.baseUrl, pathname, allowLoopback)
+
+        const extraStripped = parseConnectionHopHeaders(req.headers.connection)
+        const outboundHeaders = new Headers()
+        if (target.headers) {
+          for (const [k, v] of Object.entries(target.headers)) {
+            const lower = k.toLowerCase()
+            if (
+              !STRIPPED_REQUEST_HEADERS.has(lower)
+              && !extraStripped.has(lower)
+              && !SENSITIVE_REQUEST_HEADER_NAME_RE.test(lower)
+              && typeof v === 'string'
+              && !hasHeaderControlChars(v)
+            ) {
+              outboundHeaders.set(k, v)
+            }
           }
         }
-      }
-      for (const headerName of ['accept', 'user-agent'] as const) {
-        const val = req.headers[headerName]
-        if (typeof val === 'string' && val.trim() && !outboundHeaders.has(headerName)) {
-          outboundHeaders.set(headerName, val)
+        for (const [rawKey, rawVal] of Object.entries(req.headers)) {
+          const lower = rawKey.toLowerCase()
+          if (!isAllowedForwardedRequestHeader(lower, extraStripped)) continue
+          if (outboundHeaders.has(lower)) continue
+          const joined = Array.isArray(rawVal) ? rawVal.join(', ') : rawVal
+          if (typeof joined === 'string' && joined.trim() && !hasHeaderControlChars(joined)) {
+            outboundHeaders.set(lower, joined)
+          }
         }
-      }
-      outboundHeaders.set('content-type', 'application/json')
-      outboundHeaders.set('authorization', `Bearer ${target.apiKey}`)
+        outboundHeaders.set('content-type', 'application/json')
+        outboundHeaders.set('authorization', `Bearer ${target.apiKey}`)
 
-      const fetchFn = target.fetchImpl ?? options.fetchImpl ?? globalThis.fetch
-      const upstreamResponse = await requestWithAbort(timeout.signal, () =>
-        fetchFn(upstreamUrl, {
-          method: 'POST',
-          headers: outboundHeaders,
-          body: bodyRead.text,
-          redirect: 'error',
-          signal: timeout.signal,
-        }),
-      )
-      timeout.onHeadersReceived()
+        timeout.signal.throwIfAborted()
+        const fetchFn = target.fetchImpl ?? options.fetchImpl ?? globalThis.fetch
+        const upstreamResponse = await requestWithAbort(timeout.signal, () =>
+          fetchFn(upstreamUrl, {
+            method: 'POST',
+            headers: outboundHeaders,
+            body: bodyRead.text,
+            redirect: 'error',
+            signal: timeout.signal,
+          }),
+        )
+        timeout.onHeadersReceived()
 
-      if ((upstreamResponse.status >= 300 && upstreamResponse.status < 400) || upstreamResponse.type === 'opaqueredirect') {
-        discardResponseBody(upstreamResponse.body)
-        setErrorForRequest({
-          statusCode: 502,
-          code: 'NETWORK_ERROR',
-          message: `Upstream redirect refused (HTTP ${String(upstreamResponse.status || 302)})`,
-        })
-        writeJsonResponse(res, 502, {
-          error: { message: 'Upstream redirect refused', type: 'network_error', code: 'NETWORK_ERROR' },
-        })
-        return
-      }
+        if ((upstreamResponse.status >= 300 && upstreamResponse.status < 400) || upstreamResponse.type === 'opaqueredirect') {
+          discardResponseBody(upstreamResponse.body)
+          setErrorForRequest({
+            statusCode: 502,
+            code: 'NETWORK_ERROR',
+            message: `Upstream redirect refused (HTTP ${String(upstreamResponse.status || 302)})`,
+          })
+          writeJsonResponse(res, 502, {
+            error: { message: 'Upstream redirect refused', type: 'network_error', code: 'NETWORK_ERROR' },
+          })
+          return
+        }
 
-      if (!upstreamResponse.ok) {
-        const errText = await readBoundedResponseText(
-          upstreamResponse,
-          maxErrorBodyBytes,
-          'Codex upstream error body',
-          { guard: { signal: timeout.signal, onChunk: () => timeout.onChunk() } },
-        ).catch(() => '')
-        const recorded = buildUpstreamErrorRecord(upstreamResponse.status, errText, targetApiKey)
-        setErrorForRequest(recorded)
-        const safeOutText = redactSecret(errText, targetApiKey)
+        const forwardedTurnState = extractForwardableTurnState(upstreamResponse, targetApiKey)
+
+        if (!upstreamResponse.ok) {
+          const errText = await readBoundedResponseText(
+            upstreamResponse,
+            maxErrorBodyBytes,
+            'Codex upstream error body',
+            { guard: { signal: timeout.signal, onChunk: () => timeout.onChunk() } },
+          ).catch(() => '')
+          const recorded = buildUpstreamErrorRecord(upstreamResponse.status, errText, targetApiKey)
+          setErrorForRequest(recorded)
+          const safeOutText = redactSecret(errText, targetApiKey)
+          if (!res.writableEnded && !res.destroyed) {
+            const contentType = upstreamResponse.headers.get('content-type') || 'application/json; charset=utf-8'
+            res.writeHead(upstreamResponse.status, {
+              'content-type': contentType,
+              'cache-control': 'no-store',
+              ...(forwardedTurnState ? { 'x-codex-turn-state': forwardedTurnState } : {}),
+            })
+            res.end(safeOutText || JSON.stringify({ error: { message: recorded.message } }))
+          }
+          return
+        }
+
+        const contentType = upstreamResponse.headers.get('content-type') || 'application/json; charset=utf-8'
+        const isSse = contentType.toLowerCase().includes('text/event-stream')
         if (!res.writableEnded && !res.destroyed) {
-          const contentType = upstreamResponse.headers.get('content-type') || 'application/json; charset=utf-8'
           res.writeHead(upstreamResponse.status, {
             'content-type': contentType,
             'cache-control': 'no-store',
+            ...(forwardedTurnState ? { 'x-codex-turn-state': forwardedTurnState } : {}),
           })
-          res.end(safeOutText || JSON.stringify({ error: { message: recorded.message } }))
         }
-        return
-      }
 
-      const contentType = upstreamResponse.headers.get('content-type') || 'application/json; charset=utf-8'
-      const isSse = contentType.toLowerCase().includes('text/event-stream')
-      if (!res.writableEnded && !res.destroyed) {
-        res.writeHead(upstreamResponse.status, {
-          'content-type': contentType,
-          'cache-control': 'no-store',
-        })
-      }
+        const sseDecoder = isSse ? new StringDecoder('utf8') : null
+        let sseBuffer = ''
+        let sseLineOverflow = false
+        const jsonChunks: Buffer[] = []
+        let jsonBytes = 0
+        let jsonInspectOverflow = false
 
-      const sseDecoder = isSse ? new StringDecoder('utf8') : null
-      let sseBuffer = ''
-      let sseLineOverflow = false
-      const jsonChunks: Buffer[] = []
-      let jsonBytes = 0
-      let jsonInspectOverflow = false
-
-      const processSseLine = (rawLine: string) => {
-        const line = rawLine.trim()
-        if (!line || !line.startsWith('data:')) return
-        const payload = line.slice(5).trim()
-        if (!payload || payload === '[DONE]') return
-        try {
-          recordUsageFromParsed(JSON.parse(payload), targetApiKey, setUsageForRequest, setErrorForRequest)
-        } catch {
-          // Ignore malformed or partial JSON lines in stream metadata extraction.
-        }
-      }
-
-      await readBoundedResponseChunks(
-        upstreamResponse,
-        maxResponseBytes,
-        'Codex upstream stream',
-        async (chunk) => {
-          if (isSse && sseDecoder) {
-            let remaining = sseDecoder.write(chunk)
-            if (sseLineOverflow) {
-              const nl = remaining.indexOf('\n')
-              if (nl === -1) {
-                remaining = ''
-              } else {
-                sseLineOverflow = false
-                sseBuffer = ''
-                remaining = remaining.slice(nl + 1)
-              }
-            }
-            if (!sseLineOverflow && remaining.length > 0) {
-              sseBuffer += remaining
-              let newlineIndex = sseBuffer.indexOf('\n')
-              while (newlineIndex !== -1) {
-                const line = sseBuffer.slice(0, newlineIndex)
-                sseBuffer = sseBuffer.slice(newlineIndex + 1)
-                if (Buffer.byteLength(line, 'utf8') <= maxSseLineBytes) {
-                  processSseLine(line)
-                }
-                newlineIndex = sseBuffer.indexOf('\n')
-              }
-              if (Buffer.byteLength(sseBuffer, 'utf8') > maxSseLineBytes) {
-                sseBuffer = ''
-                sseLineOverflow = true
-              }
-            }
-          } else if (!jsonInspectOverflow) {
-            if (jsonBytes + chunk.byteLength <= DEFAULT_MAX_JSON_INSPECT_BYTES) {
-              jsonChunks.push(Buffer.from(chunk))
-              jsonBytes += chunk.byteLength
-            } else {
-              jsonChunks.length = 0
-              jsonInspectOverflow = true
-            }
+        const processSseLine = (rawLine: string) => {
+          const line = rawLine.trim()
+          if (!line || !line.startsWith('data:')) return
+          const payload = line.slice(5).trim()
+          if (!payload || payload === '[DONE]') return
+          try {
+            recordUsageFromParsed(JSON.parse(payload), targetApiKey, setUsageForRequest, setErrorForRequest)
+          } catch {
+            // Ignore malformed or partial JSON lines in stream metadata extraction.
           }
-
-          await writeChunkWithBackpressure(res, chunk, timeout.signal)
-        },
-        { guard: { signal: timeout.signal, onChunk: () => timeout.onChunk() } },
-      )
-
-      if (isSse && sseDecoder) {
-        const tail = sseDecoder.end()
-        const finalText = sseLineOverflow ? '' : sseBuffer + tail
-        if (finalText.trim()) processSseLine(finalText)
-      } else if (!jsonInspectOverflow && jsonChunks.length > 0) {
-        try {
-          recordUsageFromParsed(
-            JSON.parse(Buffer.concat(jsonChunks, jsonBytes).toString('utf8')),
-            targetApiKey,
-            setUsageForRequest,
-            setErrorForRequest,
-          )
-        } catch {
-          // Non-JSON response body does not block pass-through.
         }
-      }
 
-      if (!res.writableEnded && !res.destroyed) {
-        res.end()
-      }
-    } catch (error) {
-      const timedOut = timeout.isTimedOut()
-      if (!(controller.signal.aborted && !timedOut) && !recordedThisRequestError) {
-        if (timedOut) {
-          const timeoutPhase = timeout.getTimedOutPhase()
-          setErrorForRequest({
-            statusCode: 408,
-            code: 'NETWORK_ERROR',
-            message: timeoutPhase === 'connect' ? 'Upstream connection timed out' : 'Upstream idle timed out',
-          })
-        } else if (isRedirectError(error)) {
-          setErrorForRequest({
-            statusCode: 502,
-            code: 'NETWORK_ERROR',
-            message: 'Upstream redirect refused',
-          })
-        } else {
-          const rawCode =
-            (typeof (error as { code?: unknown } | undefined)?.code === 'string' && (error as { code: string }).code)
-            || (typeof (error as { cause?: { code?: unknown } } | undefined)?.cause?.code === 'string'
-              && (error as { cause: { code: string } }).cause.code)
-            || undefined
-          const detailParts = [
-            error instanceof Error ? error.message : String(error),
-            error instanceof Error && (error as { cause?: unknown }).cause instanceof Error
-              ? (error as { cause: Error }).cause.message
-              : '',
-          ].filter(Boolean)
-          const msg = redactSecret(detailParts.join(': '), targetApiKey)
-          setErrorForRequest({
-            statusCode: 502,
-            code: rawCode ?? 'NETWORK_ERROR',
-            message: msg || 'Upstream request failed',
-          })
+        await readBoundedResponseChunks(
+          upstreamResponse,
+          maxResponseBytes,
+          'Codex upstream stream',
+          async (chunk) => {
+            if (isSse && sseDecoder) {
+              let remaining = sseDecoder.write(chunk)
+              if (sseLineOverflow) {
+                const nl = remaining.indexOf('\n')
+                if (nl === -1) {
+                  remaining = ''
+                } else {
+                  sseLineOverflow = false
+                  sseBuffer = ''
+                  remaining = remaining.slice(nl + 1)
+                }
+              }
+              if (!sseLineOverflow && remaining.length > 0) {
+                sseBuffer += remaining
+                let newlineIndex = sseBuffer.indexOf('\n')
+                while (newlineIndex !== -1) {
+                  const line = sseBuffer.slice(0, newlineIndex)
+                  sseBuffer = sseBuffer.slice(newlineIndex + 1)
+                  if (Buffer.byteLength(line, 'utf8') <= maxSseLineBytes) {
+                    processSseLine(line)
+                  }
+                  newlineIndex = sseBuffer.indexOf('\n')
+                }
+                if (Buffer.byteLength(sseBuffer, 'utf8') > maxSseLineBytes) {
+                  sseBuffer = ''
+                  sseLineOverflow = true
+                }
+              }
+            } else if (!jsonInspectOverflow) {
+              if (jsonBytes + chunk.byteLength <= DEFAULT_MAX_JSON_INSPECT_BYTES) {
+                jsonChunks.push(Buffer.from(chunk))
+                jsonBytes += chunk.byteLength
+              } else {
+                jsonChunks.length = 0
+                jsonInspectOverflow = true
+              }
+            }
+
+            await writeChunkWithBackpressure(res, chunk, timeout.signal)
+          },
+          { guard: { signal: timeout.signal, onChunk: () => timeout.onChunk() } },
+        )
+
+        if (isSse && sseDecoder) {
+          const tail = sseDecoder.end()
+          const finalText = sseLineOverflow ? '' : sseBuffer + tail
+          if (finalText.trim()) processSseLine(finalText)
+        } else if (!jsonInspectOverflow && jsonChunks.length > 0) {
+          try {
+            recordUsageFromParsed(
+              JSON.parse(Buffer.concat(jsonChunks, jsonBytes).toString('utf8')),
+              targetApiKey,
+              setUsageForRequest,
+              setErrorForRequest,
+            )
+          } catch {
+            // Non-JSON response body does not block pass-through.
+          }
         }
-      }
-      if (!res.headersSent && !res.writableEnded && !res.destroyed) {
-        if (timedOut) {
-          writeJsonResponse(res, 408, {
-            error: { message: 'Upstream request timed out', type: 'timeout_error', code: 'NETWORK_ERROR' },
-          })
-        } else {
-          writeJsonResponse(res, 502, {
-            error: { message: 'Upstream gateway failure', type: 'network_error', code: 'NETWORK_ERROR' },
-          })
+
+        if (!res.writableEnded && !res.destroyed) {
+          res.end()
         }
-      } else if (!res.writableEnded && !res.destroyed) {
-        res.destroy()
+      } catch (error) {
+        const timedOut = timeout.isTimedOut()
+        const blockedByTurnGate = turnLease.signal.aborted && !timedOut
+        if (!(controller.signal.aborted && !timedOut) && !recordedThisRequestError) {
+          if (timedOut) {
+            const timeoutPhase = timeout.getTimedOutPhase()
+            setErrorForRequest({
+              statusCode: 408,
+              code: 'NETWORK_ERROR',
+              message: timeoutPhase === 'connect' ? 'Upstream connection timed out' : 'Upstream idle timed out',
+            })
+          } else if (isRedirectError(error)) {
+            setErrorForRequest({
+              statusCode: 502,
+              code: 'NETWORK_ERROR',
+              message: 'Upstream redirect refused',
+            })
+          } else {
+            const rawCode =
+              (typeof (error as { code?: unknown } | undefined)?.code === 'string' && (error as { code: string }).code)
+              || (typeof (error as { cause?: { code?: unknown } } | undefined)?.cause?.code === 'string'
+                && (error as { cause: { code: string } }).cause.code)
+              || undefined
+            const detailParts = [
+              error instanceof Error ? error.message : String(error),
+              error instanceof Error && (error as { cause?: unknown }).cause instanceof Error
+                ? (error as { cause: Error }).cause.message
+                : '',
+            ].filter(Boolean)
+            const msg = redactSecret(detailParts.join(': '), targetApiKey)
+            setErrorForRequest({
+              statusCode: 502,
+              code: rawCode ?? 'NETWORK_ERROR',
+              message: msg || 'Upstream request failed',
+            })
+          }
+        }
+        if (!res.headersSent && !res.writableEnded && !res.destroyed) {
+          if (blockedByTurnGate) {
+            writeTurnGateRejectedResponse(res)
+          } else if (timedOut) {
+            writeJsonResponse(res, 408, {
+              error: { message: 'Upstream request timed out', type: 'timeout_error', code: 'NETWORK_ERROR' },
+            })
+          } else {
+            writeJsonResponse(res, 502, {
+              error: { message: 'Upstream gateway failure', type: 'network_error', code: 'NETWORK_ERROR' },
+            })
+          }
+        } else if (!res.writableEnded && !res.destroyed) {
+          res.destroy()
+        }
+      } finally {
+        timeout.dispose()
+        res.removeListener('close', onResponseClose)
+        activeRequests.delete(controller)
       }
     } finally {
-      timeout.dispose()
-      res.removeListener('close', onResponseClose)
-      activeRequests.delete(controller)
+      turnLease.signal.removeEventListener('abort', onGateAbort)
+      turnLease.release()
     }
   }
 
@@ -759,7 +887,12 @@ export async function startCodexLoopbackGateway(
         })
         return
       }
-      void handleResponsesPost(req, res, pathname)
+      const turnLease = turnGate.tryAcquire()
+      if (!turnLease.allowed) {
+        writeTurnGateRejectedResponse(res)
+        return
+      }
+      void handleResponsesPost(req, res, pathname, turnLease)
       return
     }
 
@@ -813,6 +946,7 @@ export async function startCodexLoopbackGateway(
     close: async () => {
       if (closed) return
       closed = true
+      turnGate.dispose('gateway-closed')
       for (const [controller, res] of activeRequests) {
         try {
           controller.abort(new Error('Gateway closed'))

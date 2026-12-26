@@ -2,7 +2,11 @@ import path from 'node:path'
 import * as TOML from '@iarna/toml'
 import { readBoundedUtf8FileSync } from '../../bounded-file'
 import { resolveCodexHomeContext } from '../../codex-home'
-import { commandEnvironment, trustedCommandEnvironment } from '../../command-runner'
+import {
+  commandEnvironment,
+  trustedCommandEnvironment,
+  type TrustedCommandEnvironmentDependencies,
+} from '../../command-runner'
 import { resolveCliCommand, type ResolveCliCommandOptions, type ResolvedCliCommand } from '../../tool-installation'
 import type { WindowsMachinePaths } from '../../windows-machine-paths'
 
@@ -17,7 +21,7 @@ const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/
 const RESERVED_CODEX_MODEL_PROVIDERS = new Set(['openai', 'ollama', 'lmstudio'])
 
 export function isReservedCodexModelProvider(name: string): boolean {
-  return RESERVED_CODEX_MODEL_PROVIDERS.has(name.trim().toLowerCase())
+  return RESERVED_CODEX_MODEL_PROVIDERS.has(name.trim())
 }
 
 const DANGEROUS_CODEX_ENV_EXACT = new Set([
@@ -117,6 +121,7 @@ export interface CodexLaunchEnvOptions {
   platform?: NodeJS.Platform
   trustedOnly?: boolean
   machinePaths?: WindowsMachinePaths
+  trustedEnvDeps?: TrustedCommandEnvironmentDependencies
 }
 
 export interface CodexCliCommandOptions {
@@ -305,6 +310,7 @@ export function buildCodexLaunchPrefixArgs(options: CodexLaunchPrefixArgsOptions
     ['check_for_update_on_startup', 'false'],
     ['otel.metrics_exporter', '"none"'],
     ['features.daemon_auto_start', 'false'],
+    ['features.goals', 'false'],
     ['sandbox_workspace_write.network_access', 'false'],
     ['sandbox_workspace_write.writable_roots', '[]'],
   ]
@@ -353,7 +359,7 @@ export function buildCodexLaunchEnv(options: CodexLaunchEnvOptions): NodeJS.Proc
   const platform = options.platform ?? process.platform
   const sourceEnv = options.baseEnv ?? process.env
   const baseSanitized = options.trustedOnly
-    ? trustedCommandEnvironment(sourceEnv, options.machinePaths, platform)
+    ? trustedCommandEnvironment(sourceEnv, options.machinePaths, platform, options.trustedEnvDeps)
     : commandEnvironment(sourceEnv)
 
   const sanitized: NodeJS.ProcessEnv = {}

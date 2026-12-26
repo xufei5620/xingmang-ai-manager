@@ -1,9 +1,18 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { createLoopbackRequestTimeout } from './loopback-timeout'
+import {
+  createLoopbackRequestTimeout,
+  DEFAULT_LOOPBACK_CONNECT_TIMEOUT_MS,
+  DEFAULT_LOOPBACK_IDLE_TIMEOUT_MS,
+} from './loopback-timeout'
 
 describe('createLoopbackRequestTimeout', () => {
   afterEach(() => {
     vi.useRealTimers()
+  })
+
+  it('defaults both connect and idle timeouts to 180 seconds', () => {
+    expect(DEFAULT_LOOPBACK_CONNECT_TIMEOUT_MS).toBe(180_000)
+    expect(DEFAULT_LOOPBACK_IDLE_TIMEOUT_MS).toBe(180_000)
   })
 
   it('aborts with connect phase when response headers never arrive', () => {

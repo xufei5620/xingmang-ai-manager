@@ -42,6 +42,9 @@ export interface FakeCodexScenario {
   readonly emitActionItem?: boolean
   readonly protocolUsage?: Record<string, unknown>
   readonly failTurnError?: Record<string, unknown>
+  readonly postTurnLoopbackPing?: boolean
+  readonly spawnSubagentTurn?: { readonly subThreadId?: string; readonly subTurnId?: string }
+  readonly searchBeforeTurnComplete?: boolean
 }
 
 export function writeFakeCodexCliScript(dir: string, logFilePath: string, scenario: FakeCodexScenario): string {
@@ -427,11 +430,86 @@ rl.on('line', async (line) => {
         return
       }
 
+      if (scenario.searchBeforeTurnComplete && gatewayBaseUrl && process.env.XINGMANG_CODEX_LOOPBACK_TOKEN) {
+        try {
+          const searchRes = await fetch(gatewayBaseUrl + '/alpha/search', {
+            method: 'POST',
+            headers: {
+              Authorization: 'Bearer ' + process.env.XINGMANG_CODEX_LOOPBACK_TOKEN,
+              'content-type': 'application/json',
+              'x-client-request-id': 'codex-search-1',
+            },
+            body: JSON.stringify({ query: 'latest docs' }),
+          })
+          const searchBody = await searchRes.text()
+          appendLog({ type: 'alpha-search-result', status: searchRes.status, body: searchBody })
+        } catch (err) {
+          appendLog({ type: 'alpha-search-error', error: String(err) })
+        }
+      }
+
+      if (scenario.spawnSubagentTurn) {
+        const subThreadId = scenario.spawnSubagentTurn.subThreadId || 'thr_sub_1'
+        const subTurnId = scenario.spawnSubagentTurn.subTurnId || 'turn_sub_1'
+        send({
+          method: 'thread/started',
+          params: {
+            thread: {
+              id: subThreadId,
+              parentThreadId: activeThreadId,
+              modelProvider: activeModelProvider,
+              cwd: startedCwd,
+            },
+          },
+        })
+        send({
+          method: 'item/started',
+          params: {
+            threadId: activeThreadId,
+            turnId,
+            item: {
+              id: 'collab_1',
+              type: 'collabAgentToolCall',
+              tool: 'spawnAgent',
+              status: 'inProgress',
+              senderThreadId: activeThreadId,
+              receiverThreadIds: [subThreadId],
+            },
+          },
+        })
+        send({
+          method: 'turn/started',
+          params: {
+            threadId: subThreadId,
+            turn: { id: subTurnId },
+          },
+        })
+      }
+
       if (!scenario.hangInterrupt) {
         send({
           method: 'turn/completed',
           params: { threadId: activeThreadId, turn: { id: turnId, status: 'completed' } },
         })
+      }
+
+      if (scenario.postTurnLoopbackPing && gatewayBaseUrl && process.env.XINGMANG_CODEX_LOOPBACK_TOKEN) {
+        setTimeout(async () => {
+          try {
+            const pingRes = await fetch(gatewayBaseUrl + '/responses', {
+              method: 'POST',
+              headers: {
+                Authorization: 'Bearer ' + process.env.XINGMANG_CODEX_LOOPBACK_TOKEN,
+                'content-type': 'application/json',
+              },
+              body: JSON.stringify({ model: params?.model ?? 'gpt-5', input: 'autonomous background goal ping' }),
+            })
+            const pingBody = await pingRes.text()
+            appendLog({ type: 'post-turn-gateway-ping', status: pingRes.status, body: pingBody })
+          } catch (err) {
+            appendLog({ type: 'post-turn-gateway-ping-error', error: String(err) })
+          }
+        }, 50)
       }
     })
     return
@@ -442,11 +520,12 @@ rl.on('line', async (line) => {
     if (scenario.hangInterrupt) {
       return
     }
+    const interruptThreadId = params?.threadId || activeThreadId
     send({ id, result: {} })
     send({
       method: 'turn/completed',
       params: {
-        threadId: activeThreadId,
+        threadId: interruptThreadId,
         turn: { id: params?.turnId || 'turn_1', status: 'interrupted' },
       },
     })

@@ -28,6 +28,7 @@ import {
   redactChatContentText,
   type NativeChatStreamBuffers,
 } from '../events'
+import { createLoopbackTurnGate, type LoopbackTurnGate } from '../loopback-turn-gate'
 import { formatNativeChatEffortLabel, normalizeNativeChatTokenUsage } from '../options'
 import {
   DEFAULT_UNCONSTRAINED_READ_WARNING,
@@ -119,7 +120,7 @@ export const CODEX_PERMISSION_BOUNDARIES: readonly NativeChatPermissionBoundaryE
     readScope: 'unconstrained-machine',
     readScopeDescription: 'Codex on-request + workspace-write 仅约束写边界于项目目录，沙箱内只读命令不会逐条弹窗，AI 仍可读取这台电脑上的其他文件',
     writeScope: 'workspace-only',
-    writeScopeDescription: '对应 approvalPolicy="on-request" + workspace-write（writableRoots 仅限当前项目目录，networkAccess=false）：越界写入、联网及高风险执行先经单次确认',
+    writeScopeDescription: '对应 approvalPolicy="on-request" + workspace-write（writableRoots 仅限当前项目目录，系统临时目录可写，networkAccess=false；曾在 Codex 里点过「总是允许」的命令不再询问）：越界写入、联网及高风险执行先经单次确认',
     evidenceRef: 'docs/1.0/m1-02-codex-permission-boundaries.md#codex-ask',
     unconstrainedWarning: DEFAULT_UNCONSTRAINED_READ_WARNING,
   },
@@ -210,6 +211,8 @@ interface ActiveCodexSession {
   readonly modelProviderName: string
   readonly client: CodexAppServerClient
   readonly gateway: CodexLoopbackGateway
+  readonly turnGate: LoopbackTurnGate
+  readonly subagentThreads: Map<string, string | null>
   readonly knownSensitiveValues: Set<string>
   modelId: string | null
   reasoningEffort: string | null
@@ -316,6 +319,7 @@ function buildThreadConfigOverrides(): Record<string, unknown> {
   return {
     'features.apps': false,
     'features.plugins': false,
+    'features.goals': false,
     'sandbox_workspace_write.network_access': false,
     'sandbox_workspace_write.writable_roots': [],
   }
@@ -1172,12 +1176,28 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
     }
   }
 
+  function cancelTrackedSubagents(session: ActiveCodexSession): void {
+    if (session.closing || session.disconnected || !session.client.running) return
+    for (const [subThreadId, subTurnId] of session.subagentThreads.entries()) {
+      if (!subTurnId) continue
+      void session.client
+        .request(
+          'turn/interrupt',
+          { threadId: subThreadId, turnId: subTurnId },
+          { timeoutMs: Math.min(2_000, stopTimeoutMs) },
+        )
+        .catch(() => undefined)
+    }
+  }
+
   function failTurnForPermissionMismatch(
     session: ActiveCodexSession,
     turn: ActiveCodexTurn,
     appliedMode: ChatPermissionMode,
     eventTurnId?: string | null,
   ): void {
+    session.turnGate.closeTurn('permission-mismatch', turn.requestId)
+    cancelTrackedSubagents(session)
     const resolvedTurnId = turn.turnId ?? eventTurnId ?? randomUUID()
     turn.turnId = resolvedTurnId
     clearStreamBuffers(turn.streamBuffers)
@@ -1228,7 +1248,63 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
     if (session.closing || session.disconnected) return
     if (!isRecord(params)) return
     const eventThreadId = readNonEmptyString(params.threadId)
-    if (eventThreadId && eventThreadId !== session.threadId) return
+
+    if (method === 'thread/started' && isRecord(params.thread)) {
+      const startedThread = params.thread
+      const subThreadId = readNonEmptyString(startedThread.id)
+      const parentThreadId =
+        readNonEmptyString(startedThread.parentThreadId) ?? readNonEmptyString(startedThread.parent_thread_id)
+      if (
+        subThreadId
+        && subThreadId !== session.threadId
+        && (parentThreadId === session.threadId
+          || (parentThreadId !== null && session.subagentThreads.has(parentThreadId)))
+        && !session.subagentThreads.has(subThreadId)
+      ) {
+        session.subagentThreads.set(subThreadId, null)
+      }
+    } else if (
+      (method === 'item/started' || method === 'item/completed')
+      && isRecord(params.item)
+      && params.item.type === 'collabAgentToolCall'
+      && (eventThreadId === null || eventThreadId === session.threadId || session.subagentThreads.has(eventThreadId))
+    ) {
+      const receiverIds = Array.isArray(params.item.receiverThreadIds) ? params.item.receiverThreadIds : []
+      for (const rawReceiver of receiverIds) {
+        const subThreadId = readNonEmptyString(rawReceiver)
+        if (subThreadId && subThreadId !== session.threadId && !session.subagentThreads.has(subThreadId)) {
+          session.subagentThreads.set(subThreadId, null)
+        }
+      }
+    } else if (method === 'thread/closed' && eventThreadId && eventThreadId !== session.threadId) {
+      session.subagentThreads.delete(eventThreadId)
+      return
+    }
+
+    if (eventThreadId && eventThreadId !== session.threadId) {
+      if (session.subagentThreads.has(eventThreadId)) {
+        if (method === 'turn/started') {
+          const subTurnObj = isRecord(params.turn) ? params.turn : undefined
+          const subTurnId = readNonEmptyString(params.turnId) ?? readNonEmptyString(subTurnObj?.id)
+          if (subTurnId) {
+            if (!session.activeTurn || session.activeTurn.settled || session.activeTurn.stopped) {
+              void session.client
+                .request(
+                  'turn/interrupt',
+                  { threadId: eventThreadId, turnId: subTurnId },
+                  { timeoutMs: Math.min(2_000, stopTimeoutMs) },
+                )
+                .catch(() => undefined)
+            } else {
+              session.subagentThreads.set(eventThreadId, subTurnId)
+            }
+          }
+        } else if (method === 'turn/completed') {
+          session.subagentThreads.set(eventThreadId, null)
+        }
+      }
+      return
+    }
 
     if (method === 'thread/settings/updated') {
       const settingsObj = isRecord(params.threadSettings)
@@ -1530,6 +1606,8 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
         if (session.activeTurn === turn) {
           session.activeTurn = null
         }
+        session.turnGate.closeTurn('turn-failed', turn.requestId)
+        cancelTrackedSubagents(session)
         const failure = sanitizeTurnFailureMessage(turnObj?.error ?? turn.lastError, session)
         emitAdapterEvent({
           type: 'turn-failed',
@@ -1552,6 +1630,8 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
       if (session.activeTurn === turn) {
         session.activeTurn = null
       }
+      session.turnGate.closeTurn(status === 'interrupted' ? 'turn-interrupted' : 'turn-completed', turn.requestId)
+      cancelTrackedSubagents(session)
 
       const protocolUsage = normalizeNativeChatTokenUsage(turn.lastProtocolUsage)
       const fallbackGatewayUsage = protocolUsage
@@ -1831,6 +1911,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
   ): void {
     if (session.disconnected) return
     session.disconnected = true
+    session.turnGate.dispose('unexpected-exit')
     void session.gateway.close().catch(() => undefined)
     const turn = session.activeTurn
     if (turn) {
@@ -1886,6 +1967,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
     childEnv: NodeJS.ProcessEnv
     command: ResolvedCliCommand
     gateway: CodexLoopbackGateway
+    turnGate: LoopbackTurnGate
     modelProviderName: string
     knownSensitiveValues: Set<string>
   }): Promise<{
@@ -2077,6 +2159,8 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
         modelProviderName: actualModelProvider,
         client,
         gateway: params.gateway,
+        turnGate: params.turnGate,
+        subagentThreads: new Map(),
         knownSensitiveValues: params.knownSensitiveValues,
         modelId: reportedModelId,
         reasoningEffort: reportedEffort,
@@ -2122,8 +2206,10 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
     })
     const command = await resolveCodexExecutableOrThrow()
     const knownSensitiveValues = new Set<string>()
+    const turnGate = createLoopbackTurnGate()
 
     const gateway = await startCodexLoopbackGateway({
+      turnGate,
       resolveUpstream: async () => {
         const target = await options.resolveUpstream()
         if (target.apiKey) knownSensitiveValues.add(target.apiKey)
@@ -2155,6 +2241,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
         childEnv,
         command,
         gateway,
+        turnGate,
         modelProviderName: initialProviderName,
         knownSensitiveValues,
       })
@@ -2246,6 +2333,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
       initialPermissionVerified,
     )
     session.activeTurn = turnState
+    session.turnGate.openTurn(input.requestId)
 
     const collaborationMode: Record<string, unknown> = {
       mode: effectiveInteractionMode,
@@ -2327,6 +2415,8 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
         session.activeTurn = null
       }
       turnState.settled = true
+      session.turnGate.closeTurn('turn-start-failed', turnState.requestId)
+      cancelTrackedSubagents(session)
       turnState.resolveSettle()
       if (error instanceof NativeChatAdapterError) throw error
       const normalized = toSafeNormalizedError(error, session, 'PROVIDER_RESPONSE_FAILED')
@@ -2370,6 +2460,8 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
       turn.pendingQuestions.clear()
     }
 
+    session.turnGate.closeTurn('turn-stopped', turn?.requestId)
+    cancelTrackedSubagents(session)
     session.gateway.abortActiveRequests()
 
     const totalBudget = (input.timeoutMs ?? stopTimeoutMs) + 250
@@ -2539,6 +2631,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
     forceKillTimeoutMs?: number,
   ): Promise<{ readonly closed: boolean; readonly forced: boolean; readonly timedOut: boolean }> {
     session.closing = true
+    session.turnGate.dispose('session-closing')
     const turn = session.activeTurn
     if (turn) {
       turn.stopped = true
@@ -2556,6 +2649,8 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
       session.activeTurn = null
     }
 
+    session.turnGate.closeTurn('turn-stopped', turn?.requestId)
+    cancelTrackedSubagents(session)
     session.gateway.abortActiveRequests()
     await session.gateway.close().catch(() => undefined)
 
@@ -2608,6 +2703,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
 
   async function forceTerminateSingleSession(session: ActiveCodexSession, timeoutMs?: number): Promise<void> {
     session.closing = true
+    session.turnGate.dispose('session-force-terminating')
     const turn = session.activeTurn
     if (turn) {
       turn.stopped = true
@@ -2624,6 +2720,8 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
       turn.resolveSettle()
       session.activeTurn = null
     }
+    session.turnGate.closeTurn('turn-stopped', turn?.requestId)
+    cancelTrackedSubagents(session)
     session.gateway.abortActiveRequests()
     await session.gateway.close().catch(() => undefined)
     try {

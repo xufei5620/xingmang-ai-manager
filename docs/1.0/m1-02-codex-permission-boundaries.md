@@ -17,9 +17,10 @@
 
 - **对应契约档位**：`ask`（默认安全档位；Codex 适配器仅暴露 `['ask', 'full-access']`，不暴露 `'accept-edits'` 与 `'auto'`）。
 - **底层下发参数**：
-  - 启动 `-c` 覆写：`sandbox_workspace_write.network_access=false`、`sandbox_workspace_write.writable_roots=[]`，并显式设置 `model_providers.<provider>.request_max_retries=0` 与 `stream_max_retries=0`，禁止 Codex 在上游 500/403/断流后自动重试造成重复扣费（见 `electron/native-chat/codex/launch-config.ts` `buildCodexLaunchPrefixArgs`）。
-  - `thread/start` / `thread/resume`：`approvalPolicy: "on-request"`、`approvalsReviewer: "user"`、`sandbox: "workspace-write"`，并通过 `config` 关闭 `features.apps` / `features.plugins` 及压平 `sandbox_workspace_write`。
+  - 启动 `-c` 覆写：`sandbox_workspace_write.network_access=false`、`sandbox_workspace_write.writable_roots=[]`、`features.goals=false`，并显式设置 `model_providers.<provider>.request_max_retries=0` 与 `stream_max_retries=0`，禁止 Codex 在上游 500/403/断流后自动重试造成重复扣费（见 `electron/native-chat/codex/launch-config.ts` `buildCodexLaunchPrefixArgs`）。
+  - `thread/start` / `thread/resume`：`approvalPolicy: "on-request"`、`approvalsReviewer: "user"`、`sandbox: "workspace-write"`，并通过 `config` 关闭 `features.apps` / `features.plugins` / `features.goals` 及压平 `sandbox_workspace_write`。
   - 每轮 `turn/start`：`approvalPolicy: "on-request"`、`approvalsReviewer: "user"`、`sandboxPolicy: { type: "workspaceWrite", writableRoots: [projectFolder], networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false }`。
+  - **额外放行说明**：选「每次询问」时，因 `excludeTmpdirEnvVar: false` 与 `excludeSlashTmp: false`，系统的临时文件夹也能直接写；客户以前在 Codex 自己的客户端里点过「总是允许」的命令不会再问。
 - **为什么 `readScope` 诚实标为 `unconstrained-machine`**：
   - `on-request` + `workspace-write` 仅限制写目录范围与默认禁用出站联网；**在沙箱范围以内的只读命令和读取操作不会每次弹窗询问用户**，且部分平台/未开启强沙箱条件下仍可读取项目目录之外的其他文件。因此界面必须显示 `DEFAULT_UNCONSTRAINED_READ_WARNING`。
 - **单次审批、反问客户与 fail-closed 防提权校验**：
@@ -27,8 +28,10 @@
   - `thread/resume` 与 `thread/start` 同步校验 `cwd` 与当前项目目录匹配；恢复时缺失或错目录立即拒收。
   - `respondApproval` 覆盖 `item/commandExecution/requestApproval`、`item/fileChange/requestApproval`、`execCommandApproval`、`applyPatchApproval`、`item/permissions/requestApproval`、`mcpServer/elicitation/request` 全部 6 类单次授权请求：仅允许单次 `accept`/`approved`/`decline`/`denied`，严禁 `acceptForSession` 与 `persist: 'session'`，`permissions` 固定 `scope: 'turn'`。
   - `item/tool/requestUserInput` 走共享「AI 反问客户」通道（`question-requested` / `respondQuestion`）：跳过或未答题目绝不代填推荐项或默认值，无题号直接回 `{ answers: {} }`。
-- **附件、技能、用量与双阶段超时**：
-  - 回环网关使用连接超时（60s）与分片空闲超时（180s），移除 2 分钟总响应时长封顶；
+- **附件、技能、用量、搜索与双阶段超时**：
+  - 回环网关使用连接超时（180s）与分片空闲超时（180s），移除 2 分钟总响应时长封顶；默认关闭并在仅在客户主动发起的那一轮进行中通过 `LoopbackTurnGate` 放行转发，轮次结束/停止/失败后本机直接拒绝（403 `TURN_NOT_ACTIVE`），主轮次结束时同步中断未完成的子代理轮次；
+  - 转发 Codex/OpenAI 协议头（`x-openai-*`、`x-codex-*`、`x-client-request-id`、`session-id`、`thread-id`、`originator`）并回传 `x-codex-turn-state`，开放 `/v1/alpha/search`（不计入轮次用量且搜索失败不拖垮主轮次）；
+  - 保留用户原 `config.toml` 中区分大小写的自定义 `OpenAI` 服务商表名，确保与老客户历史对话连续；
   - 附件一律经主进程 `resolveAttachment`（按 `attachmentId` 读取），`$skillId` 与 `modelId` 均在设置活动轮次前完成校验，协议 `thread/tokenUsage/updated` 优先于网关旁路用量。
 
 ### Codex: full-access (`never` + `danger-full-access`) {#codex-full-access}

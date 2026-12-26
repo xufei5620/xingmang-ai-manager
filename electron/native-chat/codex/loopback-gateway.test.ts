@@ -1,5 +1,6 @@
 import http from 'node:http'
 import { afterEach, describe, expect, it } from 'vitest'
+import { createLoopbackTurnGate, LOOPBACK_TURN_GATE_REJECT_CODE } from '../loopback-turn-gate'
 import {
   redactUnknownValue,
   sanitizeInboundPath,
@@ -10,6 +11,12 @@ import {
 
 const openServers: http.Server[] = []
 const openGateways: CodexLoopbackGateway[] = []
+
+function makeOpenTurnGate(turnKey = 'turn-1') {
+  const gate = createLoopbackTurnGate()
+  gate.openTurn(turnKey)
+  return gate
+}
 
 async function startFakeUpstream(
   handler: (req: http.IncomingMessage, body: string, res: http.ServerResponse) => void | Promise<void>,
@@ -211,6 +218,7 @@ describe('codex loopback-gateway (6 defenses + Responses SSE/JSON)', () => {
     })
 
     const gateway = await startCodexLoopbackGateway({
+      turnGate: makeOpenTurnGate(),
       allowLoopbackUpstream: true,
       resolveUpstream: async () => ({
         baseUrl: upstream.baseUrl,
@@ -282,6 +290,7 @@ describe('codex loopback-gateway (6 defenses + Responses SSE/JSON)', () => {
     })
 
     const gateway = await startCodexLoopbackGateway({
+      turnGate: makeOpenTurnGate(),
       allowLoopbackUpstream: true,
       resolveUpstream: async () => ({
         baseUrl: upstream.baseUrl,
@@ -319,6 +328,7 @@ describe('codex loopback-gateway (6 defenses + Responses SSE/JSON)', () => {
     // 1. Mock fetch verifies redirect: 'error' is passed and rejects 3xx responses
     let capturedRedirect: RequestRedirect | undefined
     const redirectGateway = await startCodexLoopbackGateway({
+      turnGate: makeOpenTurnGate(),
       resolveUpstream: async () => ({
         baseUrl: 'https://api.example.com/v1',
         apiKey: 'sk-secret-redirect-999',
@@ -347,6 +357,7 @@ describe('codex loopback-gateway (6 defenses + Responses SSE/JSON)', () => {
       // Never respond within timeoutMs
     })
     const timeoutGateway = await startCodexLoopbackGateway({
+      turnGate: makeOpenTurnGate(),
       allowLoopbackUpstream: true,
       requestTimeoutMs: 60,
       resolveUpstream: async () => ({
@@ -370,6 +381,7 @@ describe('codex loopback-gateway (6 defenses + Responses SSE/JSON)', () => {
     // 3. Structured upstream error recursive redaction
     const realKey = 'sk-real-secret-key-abcdef123456'
     const errorGateway = await startCodexLoopbackGateway({
+      turnGate: makeOpenTurnGate(),
       resolveUpstream: async () => ({
         baseUrl: 'https://api.example.com/v1',
         apiKey: realKey,
@@ -410,6 +422,7 @@ describe('codex loopback-gateway (6 defenses + Responses SSE/JSON)', () => {
     let resolveSlowFetch!: (res: Response) => void
     let callNum = 0
     const gateway = await startCodexLoopbackGateway({
+      turnGate: makeOpenTurnGate(),
       resolveUpstream: async () => {
         callNum += 1
         if (callNum === 1) {
@@ -479,6 +492,7 @@ describe('codex loopback-gateway (6 defenses + Responses SSE/JSON)', () => {
 
   it('rejects oversized request bodies (413)', async () => {
     const gateway = await startCodexLoopbackGateway({
+      turnGate: makeOpenTurnGate(),
       maxRequestBytes: 64,
       resolveUpstream: async () => ({ baseUrl: 'https://api.example.com/v1', apiKey: 'sk-limit-test' }),
     })
@@ -515,6 +529,7 @@ describe('codex loopback-gateway (6 defenses + Responses SSE/JSON)', () => {
     })
 
     const gateway = await startCodexLoopbackGateway({
+      turnGate: makeOpenTurnGate(),
       allowLoopbackUpstream: true,
       resolveUpstream: async () => ({
         baseUrl: upstream.baseUrl,
@@ -571,6 +586,7 @@ describe('codex loopback-gateway (6 defenses + Responses SSE/JSON)', () => {
       res.end()
     })
     const longStreamGateway = await startCodexLoopbackGateway({
+      turnGate: makeOpenTurnGate(),
       allowLoopbackUpstream: true,
       connectTimeoutMs: 60,
       idleTimeoutMs: 90,
@@ -600,6 +616,7 @@ describe('codex loopback-gateway (6 defenses + Responses SSE/JSON)', () => {
       // Hold without headers
     })
     const connectFailGateway = await startCodexLoopbackGateway({
+      turnGate: makeOpenTurnGate(),
       allowLoopbackUpstream: true,
       connectTimeoutMs: 50,
       idleTimeoutMs: 500,
@@ -620,6 +637,7 @@ describe('codex loopback-gateway (6 defenses + Responses SSE/JSON)', () => {
       // Stall after headers & first chunk
     })
     const idleFailGateway = await startCodexLoopbackGateway({
+      turnGate: makeOpenTurnGate(),
       allowLoopbackUpstream: true,
       connectTimeoutMs: 500,
       idleTimeoutMs: 60,
@@ -641,5 +659,251 @@ describe('codex loopback-gateway (6 defenses + Responses SSE/JSON)', () => {
       code: 'NETWORK_ERROR',
     })
     expect(idleFailGateway.getLastUpstreamError()?.message).toContain('idle timed out')
+  })
+
+  it('2682-10 enforces fail-closed per-turn gating on POST paths without touching upstream or metrics', async () => {
+    let resolveCount = 0
+    let upstreamCount = 0
+    let holdMidflight!: () => void
+    const upstream = await startFakeUpstream(async (req, _body, res) => {
+      upstreamCount += 1
+      if (req.url === '/v1/responses') {
+        if (upstreamCount === 1) {
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ usage: { input_tokens: 40, output_tokens: 12, total_tokens: 52 } }))
+          return
+        }
+        res.writeHead(200, { 'content-type': 'text/event-stream' })
+        res.write('data: {"type":"response.output_text.delta","delta":"mid"}\n\n')
+        await new Promise<void>((resolve) => {
+          holdMidflight = resolve
+        })
+        if (!res.destroyed) res.end()
+      }
+    })
+
+    // Default (no openTurn) must reject fail-closed with 403 TURN_NOT_ACTIVE and x-should-retry: false
+    const turnGate = createLoopbackTurnGate()
+    const gateway = await startCodexLoopbackGateway({
+      turnGate,
+      allowLoopbackUpstream: true,
+      resolveUpstream: async () => {
+        resolveCount += 1
+        return { baseUrl: upstream.baseUrl, apiKey: 'sk-turn-gate-001' }
+      },
+    })
+    openGateways.push(gateway)
+
+    for (const reqPath of ['/responses', '/responses/compact', '/alpha/search']) {
+      const idleRes = await fetch(`${gateway.baseUrl}${reqPath}`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${gateway.token}`, 'content-type': 'application/json' },
+        body: '{}',
+      })
+      expect(idleRes.status).toBe(403)
+      expect(idleRes.headers.get('x-should-retry')).toBe('false')
+      const body = (await idleRes.json()) as { error?: { code?: string } }
+      expect(body.error?.code).toBe(LOOPBACK_TURN_GATE_REJECT_CODE)
+    }
+    expect(resolveCount).toBe(0)
+    expect(upstreamCount).toBe(0)
+
+    // Opening turn allows forwarding and records usage
+    turnGate.openTurn('t-1')
+    const okRes = await fetch(`${gateway.baseUrl}/responses`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${gateway.token}`, 'content-type': 'application/json' },
+      body: '{}',
+    })
+    expect(okRes.status).toBe(200)
+    await okRes.json()
+    expect(gateway.getLastObservedUsage()).toEqual({ inputTokens: 40, outputTokens: 12, totalTokens: 52 })
+
+    // Closing turn rejects subsequent calls and leaves lastObservedUsage intact
+    turnGate.closeTurn('completed', 't-1')
+    const afterClose = await fetch(`${gateway.baseUrl}/responses`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${gateway.token}`, 'content-type': 'application/json' },
+      body: '{}',
+    })
+    expect(afterClose.status).toBe(403)
+    expect(upstreamCount).toBe(1)
+    expect(gateway.getLastObservedUsage()).toEqual({ inputTokens: 40, outputTokens: 12, totalTokens: 52 })
+
+    // Closing turn mid-flight aborts active stream immediately
+    turnGate.openTurn('t-2')
+    const midflightPromise = fetch(`${gateway.baseUrl}/responses`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${gateway.token}`, 'content-type': 'application/json' },
+      body: '{}',
+    }).then((r) => r.text())
+    await new Promise((r) => setTimeout(r, 40))
+    turnGate.closeTurn('stopped', 't-2')
+    await expect(midflightPromise).rejects.toThrow()
+    holdMidflight?.()
+  })
+
+  it('2682-11 forwards Codex/OpenAI headers, strips sensitive/hop headers, and returns x-codex-turn-state verbatim', async () => {
+    const capturedHeaders: Array<http.IncomingHttpHeaders> = []
+    const realApiKey = 'sk-real-account-auth-key-0001'
+    const opaqueTurnState = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.turn-state-payload-9876543210.signature'
+    const upstream = await startFakeUpstream((req, _body, res) => {
+      capturedHeaders.push({ ...req.headers })
+      const isSecond = capturedHeaders.length >= 2
+      res.writeHead(isSecond ? 429 : 200, {
+        'content-type': 'application/json',
+        'x-codex-turn-state': isSecond ? opaqueTurnState : opaqueTurnState,
+      })
+      res.end(
+        isSecond
+          ? JSON.stringify({ error: { message: 'rate limited' } })
+          : JSON.stringify({ usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 } }),
+      )
+    })
+
+    const gateway = await startCodexLoopbackGateway({
+      turnGate: makeOpenTurnGate('t-headers'),
+      allowLoopbackUpstream: true,
+      resolveUpstream: async () => ({ baseUrl: upstream.baseUrl, apiKey: realApiKey }),
+    })
+    openGateways.push(gateway)
+
+    const res1 = await fetch(`${gateway.baseUrl}/responses`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${gateway.token}`,
+        'content-type': 'application/json',
+        accept: 'text/event-stream',
+        'user-agent': 'codex_cli_rs/0.177.4',
+        'x-openai-internal-codex-responses-lite': '1',
+        'x-openai-beta': 'responses=v2',
+        'x-codex-turn-state': 'client-state-prev',
+        'x-codex-session-mode': 'interactive',
+        'x-client-request-id': 'cli-req-123',
+        'session-id': 'sess-abc',
+        'thread-id': 'thr-xyz',
+        originator: 'codex_cli_rs',
+        'x-openai-api-key': 'must-be-stripped',
+        'x-codex-authorization': 'must-be-stripped',
+        'x-codex-cookie': 'must-be-stripped',
+        cookie: 'bad=cookie',
+        'x-api-key': 'bad-key',
+      },
+      body: '{}',
+    })
+    expect(res1.status).toBe(200)
+    expect(res1.headers.get('x-codex-turn-state')).toBe(opaqueTurnState)
+    await res1.json()
+
+    const hdrs = capturedHeaders[0]!
+    expect(hdrs.authorization).toBe(`Bearer ${realApiKey}`)
+    expect(hdrs['x-openai-internal-codex-responses-lite']).toBe('1')
+    expect(hdrs['x-openai-beta']).toBe('responses=v2')
+    expect(hdrs['x-codex-turn-state']).toBe('client-state-prev')
+    expect(hdrs['x-codex-session-mode']).toBe('interactive')
+    expect(hdrs['x-client-request-id']).toBe('cli-req-123')
+    expect(hdrs['session-id']).toBe('sess-abc')
+    expect(hdrs['thread-id']).toBe('thr-xyz')
+    expect(hdrs.originator).toBe('codex_cli_rs')
+    expect(hdrs['x-openai-api-key']).toBeUndefined()
+    expect(hdrs['x-codex-authorization']).toBeUndefined()
+    expect(hdrs['x-codex-cookie']).toBeUndefined()
+    expect(hdrs.cookie).toBeUndefined()
+    expect(hdrs['x-api-key']).toBeUndefined()
+
+    const res2 = await fetch(`${gateway.baseUrl}/responses`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${gateway.token}`,
+        'content-type': 'application/json',
+        'x-codex-turn-state': opaqueTurnState,
+      },
+      body: '{}',
+    })
+    expect(res2.status).toBe(429)
+    expect(res2.headers.get('x-codex-turn-state')).toBe(opaqueTurnState)
+    expect(capturedHeaders[1]?.['x-codex-turn-state']).toBe(opaqueTurnState)
+  })
+
+  it('2682-12 proxies /v1/alpha/search and /alpha/search while isolating usage and HTTP 500 errors from the turn', async () => {
+    expect(validateAndResolveUpstreamUrl('https://xm.solov.cc/v1', '/v1/alpha/search', false)).toBe(
+      'https://xm.solov.cc/v1/alpha/search',
+    )
+    expect(validateAndResolveUpstreamUrl('https://xm.solov.cc', '/v1/alpha/search', false)).toBe(
+      'https://xm.solov.cc/v1/alpha/search',
+    )
+    expect(validateAndResolveUpstreamUrl('https://xm.solov.cc', '/alpha/search', false)).toBe(
+      'https://xm.solov.cc/alpha/search',
+    )
+    expect(validateAndResolveUpstreamUrl('https://proxy.example/openai/v1', '/v1/alpha/search', false)).toBe(
+      'https://proxy.example/openai/v1/alpha/search',
+    )
+    expect(validateAndResolveUpstreamUrl('https://xm.solov.cc/v1/responses', '/v1/alpha/search', false)).toBe(
+      'https://xm.solov.cc/v1/alpha/search',
+    )
+
+    let searchMode: 'ok' | '500' = 'ok'
+    const upstreamRequests: Array<{ url: string | undefined; xClientReqId: unknown }> = []
+    const upstream = await startFakeUpstream((req, _body, res) => {
+      upstreamRequests.push({ url: req.url, xClientReqId: req.headers['x-client-request-id'] })
+      if (req.url === '/v1/alpha/search') {
+        if (searchMode === '500') {
+          res.writeHead(500, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ error: { message: 'search engine down' } }))
+          return
+        }
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({
+          results: [{ title: 'doc', url: 'https://example.com' }],
+          usage: { input_tokens: 999, output_tokens: 888, total_tokens: 1887 },
+        }))
+        return
+      }
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ usage: { input_tokens: 55, output_tokens: 15, total_tokens: 70 } }))
+    })
+
+    const gateway = await startCodexLoopbackGateway({
+      turnGate: makeOpenTurnGate('t-search'),
+      allowLoopbackUpstream: true,
+      resolveUpstream: async () => ({ baseUrl: upstream.baseUrl, apiKey: 'sk-search-secret-001' }),
+    })
+    openGateways.push(gateway)
+
+    const respOk = await fetch(`${gateway.baseUrl}/responses`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${gateway.token}`, 'content-type': 'application/json' },
+      body: '{}',
+    })
+    expect(respOk.status).toBe(200)
+    await respOk.json()
+    expect(gateway.getLastObservedUsage()).toEqual({ inputTokens: 55, outputTokens: 15, totalTokens: 70 })
+
+    // Successful /alpha/search reaches upstream and does NOT overwrite turn usage
+    const searchOkRes = await fetch(`${gateway.baseUrl}/alpha/search`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${gateway.token}`,
+        'content-type': 'application/json',
+        'x-client-request-id': 'search-req-1',
+      },
+      body: JSON.stringify({ query: 'weather' }),
+    })
+    expect(searchOkRes.status).toBe(200)
+    await searchOkRes.json()
+    expect(upstreamRequests[1]).toEqual({ url: '/v1/alpha/search', xClientReqId: 'search-req-1' })
+    expect(gateway.getLastObservedUsage()).toEqual({ inputTokens: 55, outputTokens: 15, totalTokens: 70 })
+
+    // 500 on /alpha/search returns 500 to Codex WITHOUT poisoning lastUpstreamError or wiping usage
+    searchMode = '500'
+    const searchErrRes = await fetch(`${gateway.baseUrl}/alpha/search`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${gateway.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ query: 'fail search' }),
+    })
+    expect(searchErrRes.status).toBe(500)
+    await searchErrRes.json()
+    expect(gateway.getLastUpstreamError()).toBeUndefined()
+    expect(gateway.getLastObservedUsage()).toEqual({ inputTokens: 55, outputTokens: 15, totalTokens: 70 })
   })
 })

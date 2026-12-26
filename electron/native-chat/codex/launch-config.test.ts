@@ -10,6 +10,7 @@ import {
   buildCodexLaunchPrefixArgs,
   detectCodexModelProviderFromConfig,
   escapeTomlBasicString,
+  isReservedCodexModelProvider,
   resolveCodexCliCommand,
   resolveCodexLaunchHome,
   resolveCodexModelProviderName,
@@ -72,10 +73,11 @@ describe('codex launch-config', () => {
     fs.writeFileSync(path.join(corruptDir, 'config.toml'), '[[[[unclosed broken config', 'utf8')
     expect(detectCodexModelProviderFromConfig(corruptDir)).toBe(DEFAULT_CODEX_MODEL_PROVIDER)
 
-    for (const reserved of ['openai', 'OpenAI', 'ollama', 'lmstudio']) {
+    for (const reserved of ['openai', 'ollama', 'lmstudio']) {
       const reservedDir = makeTempDir('xm-codex-reserved-')
       fs.writeFileSync(path.join(reservedDir, 'config.toml'), `model_provider = "${reserved}"\n`, 'utf8')
       expect(detectCodexModelProviderFromConfig(reservedDir)).toBe(DEFAULT_CODEX_MODEL_PROVIDER)
+      expect(isReservedCodexModelProvider(reserved)).toBe(true)
       expect(
         resolveCodexModelProviderName({
           codexHome: customDir,
@@ -83,6 +85,24 @@ describe('codex launch-config', () => {
         }),
       ).toBe('sub2api-relay')
     }
+
+    // 2682-14: uppercase OpenAI is a distinct case-sensitive custom provider table and MUST stay "OpenAI"
+    const upperOpenAiDir = makeTempDir('xm-codex-openai-upper-')
+    fs.writeFileSync(path.join(upperOpenAiDir, 'config.toml'), 'model_provider = "OpenAI"\n', 'utf8')
+    expect(isReservedCodexModelProvider('OpenAI')).toBe(false)
+    expect(detectCodexModelProviderFromConfig(upperOpenAiDir)).toBe('OpenAI')
+    expect(
+      resolveCodexModelProviderName({
+        codexHome: upperOpenAiDir,
+        resumeModelProviderName: 'OpenAI',
+      }),
+    ).toBe('OpenAI')
+    const upperPrefixArgs = buildCodexLaunchPrefixArgs({
+      baseUrl: 'http://127.0.0.1:43123/v1',
+      modelProviderName: 'OpenAI',
+    })
+    expect(upperPrefixArgs).toContain('model_provider="OpenAI"')
+    expect(upperPrefixArgs.some((arg) => arg.startsWith('model_providers.OpenAI.base_url='))).toBe(true)
 
     expect(
       resolveCodexModelProviderName({
@@ -112,6 +132,7 @@ describe('codex launch-config', () => {
     expect(parsed.check_for_update_on_startup).toBe(false)
     expect((parsed.otel as Record<string, unknown>).metrics_exporter).toBe('none')
     expect((parsed.features as Record<string, unknown>).daemon_auto_start).toBe(false)
+    expect((parsed.features as Record<string, unknown>).goals).toBe(false)
     expect(parsed.sandbox_workspace_write).toEqual({
       network_access: false,
       writable_roots: [],
@@ -223,6 +244,10 @@ describe('codex launch-config', () => {
         programFilesX86: 'C:\\Program Files (x86)',
         programData: 'C:\\ProgramData',
       },
+      trustedEnvDeps: {
+        isTrustedMachinePath: (candidate) =>
+          candidate.toLowerCase() === 'c:\\windows\\system32\\windowspowershell\\v1.0\\modules',
+      },
       baseEnv: {
         NODE_OPTIONS: '--require=evil.js',
         PSModulePath: 'C:\\evil-ps',
@@ -235,5 +260,23 @@ describe('codex launch-config', () => {
     expect(env.OPENAI_API_KEY).toBeUndefined()
     expect(env[CODEX_LOOPBACK_ENV_KEY]).toBe('xm-lb-trusted-token-1234')
     expect(env.CODEX_HOME).toBe(path.resolve(codexHome))
+
+    const untrustedEnv = buildCodexLaunchEnv({
+      codexHome,
+      loopbackToken: 'xm-lb-trusted-token-1234',
+      platform: 'win32',
+      trustedOnly: true,
+      machinePaths: {
+        systemRoot: 'C:\\Windows',
+        system32: 'C:\\Windows\\System32',
+        programFiles: 'C:\\Program Files',
+        programFilesX86: 'C:\\Program Files (x86)',
+        programData: 'C:\\ProgramData',
+      },
+      trustedEnvDeps: {
+        isTrustedMachinePath: () => false,
+      },
+    })
+    expect(untrustedEnv.PSModulePath).toBe('')
   })
 })

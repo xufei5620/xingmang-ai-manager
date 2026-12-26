@@ -1,4 +1,4 @@
-export const DEFAULT_LOOPBACK_CONNECT_TIMEOUT_MS = 60_000
+export const DEFAULT_LOOPBACK_CONNECT_TIMEOUT_MS = 180_000
 export const DEFAULT_LOOPBACK_IDLE_TIMEOUT_MS = 180_000
 
 export type LoopbackTimeoutPhase = 'connect' | 'idle'

@@ -1322,4 +1322,157 @@ describe('codex native-chat adapter + createNativeChatGuard integration', () => 
       unauthResolver({ attachmentId: 'a1', name: 'img.png', kind: 'image', sizeBytes: 10 }),
     ).rejects.toMatchObject({ code: 'UNAUTHENTICATED' })
   })
+
+  it('2682-10 disables features.goals, blocks post-turn loopback requests (0 upstream hits), and interrupts active subagent turns on parent completion', async () => {
+    const projectDir = trackTempDir('xm-codex-goals-subagent-')
+    let upstreamHits = 0
+    const upstreamBaseUrl = await startMockResponsesUpstream((_req, _body, res) => {
+      upstreamHits += 1
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 } }))
+    })
+
+    const { adapter, logFile } = makeAdapterForScenario({
+      upstreamBaseUrl,
+      scenario: {
+        spawnSubagentTurn: { subThreadId: 'thr_sub_99', subTurnId: 'turn_sub_99' },
+        postTurnLoopbackPing: true,
+      },
+    })
+    const guard = createNativeChatGuard(adapter)
+    try {
+      const events: NativeChatGuardEvent[] = []
+      guard.subscribe((evt) => events.push(evt))
+
+      const openRes = await guard.openOrResumeSession({
+        projectFolder: projectDir,
+        modelId: 'gpt-5',
+        permissionMode: 'ask',
+      })
+      expect(openRes.ok).toBe(true)
+      if (!openRes.ok) return
+
+      const sendRes = await guard.sendMessage({
+        requestId: 'req-subagent-1',
+        nativeSessionId: openRes.data.nativeSessionId,
+        text: 'run work and finish',
+      })
+      expect(sendRes.ok).toBe(true)
+      await vi.waitFor(() => expect(events.some((e) => e.type === 'turn-completed')).toBe(true))
+
+      await vi.waitFor(() => {
+        const logs = readJsonLines(logFile)
+        expect(logs.some((l) => l.type === 'post-turn-gateway-ping')).toBe(true)
+        expect(
+          logs.some(
+            (l) =>
+              l.type === 'turn/interrupt'
+              && (l.params as { threadId?: string; turnId?: string } | undefined)?.threadId === 'thr_sub_99',
+          ),
+        ).toBe(true)
+      })
+
+      const logs = readJsonLines(logFile)
+      const boot = logs.find((l) => l.type === 'boot') as { argv?: string[] } | undefined
+      expect(boot?.argv).toContain('features.goals=false')
+      const threadStart = logs.find((l) => l.type === 'thread/start') as
+        | { params?: { config?: Record<string, unknown> } }
+        | undefined
+      expect(threadStart?.params?.config?.['features.goals']).toBe(false)
+
+      const ping = logs.find((l) => l.type === 'post-turn-gateway-ping') as
+        | { status?: number; body?: string }
+        | undefined
+      expect(ping?.status).toBe(403)
+      expect(ping?.body).toContain('TURN_NOT_ACTIVE')
+      expect(upstreamHits).toBe(0)
+
+      const interrupts = logs.filter((l) => l.type === 'turn/interrupt') as Array<{
+        params?: { threadId?: string; turnId?: string }
+      }>
+      expect(interrupts.some((i) => i.params?.threadId === 'thr_sub_99' && i.params?.turnId === 'turn_sub_99')).toBe(true)
+    } finally {
+      await guard.close()
+    }
+  })
+
+  it('2682-12 completes turn when /alpha/search returns HTTP 500 without corrupting turn usage or status', async () => {
+    const projectDir = trackTempDir('xm-codex-search-500-')
+    let seenSearchHits = 0
+    const upstreamBaseUrl = await startMockResponsesUpstream((req, _body, res) => {
+      if (req.url === '/v1/alpha/search') {
+        seenSearchHits += 1
+        res.writeHead(500, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: { message: 'search upstream failed' } }))
+        return
+      }
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ usage: { input_tokens: 20, output_tokens: 10, total_tokens: 30 } }))
+    })
+
+    const { adapter, logFile } = makeAdapterForScenario({
+      upstreamBaseUrl,
+      scenario: {
+        searchBeforeTurnComplete: true,
+        hitGatewayOnTurn: true,
+      },
+    })
+    const guard = createNativeChatGuard(adapter)
+    try {
+      const events: NativeChatGuardEvent[] = []
+      guard.subscribe((evt) => events.push(evt))
+
+      const openRes = await guard.openOrResumeSession({
+        projectFolder: projectDir,
+        modelId: 'gpt-5',
+        permissionMode: 'ask',
+      })
+      expect(openRes.ok).toBe(true)
+      if (!openRes.ok) return
+
+      const sendRes = await guard.sendMessage({
+        requestId: 'req-search-500',
+        nativeSessionId: openRes.data.nativeSessionId,
+        text: 'search something',
+      })
+      expect(sendRes.ok).toBe(true)
+      await vi.waitFor(() => expect(events.some((e) => e.type === 'turn-completed')).toBe(true))
+      expect(events.some((e) => e.type === 'turn-failed')).toBe(false)
+      expect(seenSearchHits).toBe(1)
+      const logs = readJsonLines(logFile)
+      expect(logs.find((l) => l.type === 'alpha-search-result')).toMatchObject({ status: 500 })
+    } finally {
+      await guard.close()
+    }
+  })
+
+  it('2682-14 preserves exact-case OpenAI model_provider from config.toml on start and resume', async () => {
+    const projectDir = trackTempDir('xm-codex-upper-openai-proj-')
+    const userHome = trackTempDir('xm-codex-upper-openai-home-')
+    const codexHome = path.join(userHome, '.codex')
+    fs.mkdirSync(codexHome, { recursive: true })
+    fs.writeFileSync(path.join(codexHome, 'config.toml'), 'model_provider = "OpenAI"\n', 'utf8')
+
+    const { adapter, logFile } = makeAdapterForScenario({
+      userHome,
+      scenario: {},
+    })
+    const guard = createNativeChatGuard(adapter)
+    try {
+      const openRes = await guard.openOrResumeSession({
+        projectFolder: projectDir,
+        modelId: 'gpt-5',
+        permissionMode: 'ask',
+      })
+      expect(openRes.ok).toBe(true)
+
+      const boots = readJsonLines(logFile).filter((l) => l.type === 'boot') as Array<{
+        activeModelProvider?: string
+      }>
+      expect(boots.some((b) => b.activeModelProvider === 'OpenAI')).toBe(true)
+      expect(boots.some((b) => b.activeModelProvider === 'XingmangAI')).toBe(false)
+    } finally {
+      await guard.close()
+    }
+  })
 })
