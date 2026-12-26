@@ -1,14 +1,17 @@
 import { randomUUID } from 'node:crypto'
-import { WebContentsView, type BrowserWindow, type WebContents, type WebContentsViewConstructorOptions } from 'electron'
+import { WebContentsView, type BrowserWindow, type Session, type WebContents, type WebContentsViewConstructorOptions } from 'electron'
 import { parseSingleByteRange, type ByteRange } from './byte-range'
 import { workContentType, type WorkPackage } from './work-package'
+import { watchWorkStorage, workHost, workPartition } from './work-storage'
 
 // 作品是 AI 写的、或者客户从别处拿来的网页，跟画布一样当成不可信的代码（I15）。它单独一层：没有 preload，
-// 主窗口和主程序的东西一样都摸不到；每次一个新的内存分区，看不到登录状态和别的作品；上不了网，跳不走，
-// 开不了新窗口，下载和权限全部拒绝。就算整页被换掉，它也只能画自己这一块、骗不出任何东西去。
+// 主窗口和主程序的东西一样都摸不到；存东西的地方一个账号的一个作品一份，看不到登录状态和别的作品；上不了网，
+// 跳不走，开不了新窗口，下载和权限全部拒绝。就算整页被换掉，它也只能画自己这一块、骗不出任何东西去。
 
 export interface WebWorkContent {
   readonly kind: 'web'
+  /** 填的内容存在哪一份里，由主程序按账号和作品算好（work-storage.ts），界面交不进来。 */
+  readonly storageKey: string
   readonly work: WorkPackage
 }
 
@@ -38,11 +41,14 @@ export interface WorkViewOptions {
   onOpen(): void
   /** 打不开，或者开着的时候它自己崩了。之后这一层已经收掉。 */
   onFailed(reason: string): void
+  /** 往这台电脑上存得太多，已经收掉。存进去的都还在。 */
+  onStorageFull(): void
 }
 
 type CreateView = (options: WebContentsViewConstructorOptions) => WebContentsView
 
 const cornerRadius = 18
+const closeWaitMs = 1_000
 /** 连不上任何地方的代理。请求本来就在下面几道被拦掉了，漏过去的也走不出这台电脑。 */
 const deadProxy = 'socks5://127.0.0.1:9'
 
@@ -76,7 +82,8 @@ function mediaPage(kind: 'image' | 'video', title: string): string {
 /** 这一层里发出的每个请求都到这里：只有作品自己那个地址有东西，别的一律没有。 */
 export function createWorkResponder(host: string, content: WorkContent): (request: Pick<Request, 'url' | 'method' | 'headers'>) => Promise<Response> {
   return async (request) => {
-    if (!URL.canParse(request.url)) return respond(404, null)
+    // 后台脚本装上以后会一直留着，还能自己拼一个不带下面那些规定的网页出来，所以不给它拿到脚本。
+    if (!URL.canParse(request.url) || request.headers.has('service-worker')) return respond(404, null)
     const url = new URL(request.url)
     if (url.protocol !== 'https:' || url.host !== host || request.method !== 'GET') return respond(404, null)
     if (content.kind === 'web') {
@@ -122,8 +129,31 @@ export function isWorkAddress(address: string, host: string): boolean {
   return url.protocol === 'https:' && url.host === host
 }
 
-function lockDown(contents: WebContents, host: string, content: WorkContent): void {
-  const { session } = contents
+interface OpenedWork {
+  readonly host: string
+  readonly respondTo: ReturnType<typeof createWorkResponder>
+}
+
+const lockedSessions = new WeakMap<Session, { opened: OpenedWork | null }>()
+
+/**
+ * 同一个作品再开一次，拿到的还是同一个 Session。锁只上一次、关掉作品也不拆，每次只换里面放着的是哪个作品：
+ * 拆了再装，中间那一下它就能上网。回一个收起来的办法，收起来以后一个字节都拿不到。
+ */
+function putInSession(session: Session, work: OpenedWork): () => void {
+  const known = lockedSessions.get(session)
+  const slot = known ?? { opened: null }
+  slot.opened = work
+  if (!known) {
+    lockedSessions.set(session, slot)
+    lockSession(session, () => slot.opened)
+  }
+  return () => {
+    if (slot.opened === work) slot.opened = null
+  }
+}
+
+function lockSession(session: Session, current: () => OpenedWork | null): void {
   session.setPermissionRequestHandler((_contents, _permission, callback) => callback(false))
   session.setPermissionCheckHandler(() => false)
   session.setDevicePermissionHandler(() => false)
@@ -131,11 +161,15 @@ function lockDown(contents: WebContents, host: string, content: WorkContent): vo
   session.on('will-download', (event) => event.preventDefault())
   // 网页里写的外面的地址先在这里断掉，ws 也算；后面两道只为这里漏了的。
   session.webRequest.onBeforeRequest((details, callback) => {
-    callback({ cancel: !isWorkAddress(details.url, host) && !/^(?:data|blob):/i.test(details.url) })
+    const work = current()
+    callback({ cancel: !(work && isWorkAddress(details.url, work.host)) && !/^(?:data|blob):/i.test(details.url) })
   })
-  const respondTo = createWorkResponder(host, content)
+  const respondTo = (request: Request) => current()?.respondTo(request) ?? respond(404, null)
   session.protocol.handle('https', respondTo)
   session.protocol.handle('http', respondTo)
+}
+
+function lockContents(contents: WebContents, host: string): void {
   contents.setWebRTCIPHandlingPolicy('disable_non_proxied_udp')
   contents.setWindowOpenHandler(() => ({ action: 'deny' }))
   contents.on('will-attach-webview', (event) => event.preventDefault())
@@ -151,15 +185,16 @@ function lockDown(contents: WebContents, host: string, content: WorkContent): vo
 }
 
 export function openWorkView(options: WorkViewOptions, createView: CreateView = (view) => new WebContentsView(view)): WorkView {
-  const { window } = options
-  const host = `work-${randomUUID()}.invalid`
+  const { window, content } = options
+  // 图片和视频没有能填的东西，照旧每次一个新的内存分区，关掉以后什么都不剩。
+  const once = `work-${randomUUID()}`
+  const host = content.kind === 'web' ? workHost(content.storageKey) : `${once}.invalid`
   let place = options.place
   let ready = false
   let closed = false
   const view = createView({
     webPreferences: {
-      // 名字不带 persist: 就只在内存里，关掉以后什么都不剩。
-      partition: `work-${randomUUID()}`,
+      partition: content.kind === 'web' ? workPartition(content.storageKey) : once,
       sandbox: true,
       contextIsolation: true,
       nodeIntegration: false,
@@ -174,6 +209,7 @@ export function openWorkView(options: WorkViewOptions, createView: CreateView = 
     },
   })
   const contents = view.webContents
+  const { session } = contents
 
   function apply(): void {
     if (closed || window.isDestroyed()) return
@@ -193,7 +229,15 @@ export function openWorkView(options: WorkViewOptions, createView: CreateView = 
       window.webContents.removeListener('render-process-gone', close)
       window.contentView.removeChildView(view)
     }
-    if (!contents.isDestroyed()) contents.close()
+    stopWatching()
+    takeOut()
+    if (contents.isDestroyed()) return
+    // 刚填的还在内存里，关掉以后马上写到硬盘上。
+    contents.once('destroyed', () => session.flushStorageData())
+    // 有的网页离开时才存，等它存完；它不肯走，或者卡死了，到点照样关。
+    contents.on('will-prevent-unload', (event) => event.preventDefault())
+    contents.close({ waitForBeforeUnload: true })
+    setTimeout(() => { if (!contents.isDestroyed()) contents.close() }, closeWaitMs).unref()
   }
 
   // 主界面重新载入或者崩了，就没有人管这一层摆在哪了，不收掉会一直盖在上面。
@@ -207,7 +251,13 @@ export function openWorkView(options: WorkViewOptions, createView: CreateView = 
     options.onFailed(reason)
   }
 
-  lockDown(contents, host, options.content)
+  const takeOut = putInSession(session, { host, respondTo: createWorkResponder(host, content) })
+  lockContents(contents, host)
+  const stopWatching = session.storagePath === null ? () => undefined : watchWorkStorage(session.storagePath, () => {
+    if (closed) return
+    close()
+    options.onStorageFull()
+  })
   window.once('closed', close)
   window.webContents.on('did-start-navigation', closeWhenPageLeaves)
   window.webContents.on('render-process-gone', close)
@@ -218,7 +268,7 @@ export function openWorkView(options: WorkViewOptions, createView: CreateView = 
   window.contentView.addChildView(view)
   apply()
 
-  void contents.session.setProxy({ mode: 'fixed_servers', proxyRules: deadProxy, proxyBypassRules: '<-loopback>' })
+  void session.setProxy({ mode: 'fixed_servers', proxyRules: deadProxy, proxyBypassRules: '<-loopback>' })
     .then(() => (closed ? undefined : contents.loadURL(`https://${host}/`)))
     .then(() => {
       if (closed) return

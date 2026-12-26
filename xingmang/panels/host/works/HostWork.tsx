@@ -90,6 +90,15 @@ export function runWork(readApi: () => ViewApi, workId: string, slot: WorkSlot, 
   }
 }
 
+const told = new Set<string>()
+
+/** 每个作品在软件开着的时候只说一次，天天记账的人不用每次打开都看。 */
+export function tellOnce(workId: string, tell: () => void): void {
+  if (told.has(workId)) return
+  told.add(workId)
+  tell()
+}
+
 export interface HostWorkProps extends Pick<WorkPageProps, 'back' | 'title' | 'onContinue'> {
   readonly api: WorksApi
   readonly workId: string
@@ -121,9 +130,8 @@ export function HostWork({ api, workId, kind, showToast, ...page }: HostWorkProp
 
   const interactive = kind === 'web' && state.status === 'open'
   useEffect(() => {
-    // 作品每次都在全新的地方打开，不说清楚的话，客户记了一天的账一关就没了。
-    if (interactive) showToast({ text: '在作品里填的内容，关闭后不会保留' })
-  }, [interactive, showToast])
+    if (interactive) tellOnce(workId, () => showToast({ text: '填写的内容只保存在这台电脑上，删除作品时一起删除' }))
+  }, [interactive, showToast, workId])
 
   return (
     <WorkPage {...page} {...workLooks[kind]} state={state} onReload={reopen}>

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { WorksDomainEvent } from '../../../core/works-contract'
-import { runWork, watchWorkView, type WorkSlot } from './HostWork'
+import { runWork, tellOnce, watchWorkView, type WorkSlot } from './HostWork'
 
 const place = { bounds: { x: 88, y: 66, width: 900, height: 600 }, visible: true }
 
@@ -85,5 +85,11 @@ describe('host work', () => {
     listener({ type: 'view', workId: 'page-1', state: 'open', sessionRevision: 1 })
     expect(states).toHaveBeenCalledTimes(2)
     expect(unsubscribe).toHaveBeenCalledOnce()
+  })
+
+  it('says where the content is kept once for each work', () => {
+    const tell = vi.fn()
+    for (const id of ['page-1', 'page-1', 'page-2', 'page-1']) tellOnce(id, () => tell(id))
+    expect(tell.mock.calls).toEqual([['page-1'], ['page-2']])
   })
 })

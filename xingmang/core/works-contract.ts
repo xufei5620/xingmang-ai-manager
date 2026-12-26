@@ -48,7 +48,7 @@ export interface WorksDomainService {
   addWork(input: { readonly workId: string }): Promise<UiResult<{ readonly workId: string }, WorksErrorCode>>
   /** 客户在系统的选择框里挑一个网页文件或网页文件夹，抄一份放进来。workId 为 null 表示没选。 */
   importPage(input: { readonly from: 'file' | 'folder' }): Promise<UiResult<{ readonly workId: string | null }, WorksErrorCode>>
-  /** 只从应用中心拿掉。原来的图片、视频、网页文件都不动。 */
+  /** 从应用中心拿掉，在网页作品里填的内容一起删掉、找不回来，点之前要告诉客户。原来的图片、视频、网页文件都不动。 */
   removeWork(input: { readonly workId: string }): Promise<UiResult<{ readonly removed: true }, WorksErrorCode>>
   setInSidebar(input: { readonly workId: string; readonly inSidebar: boolean }): Promise<UiResult<{ readonly inSidebar: boolean }, WorksErrorCode>>
   /** 在隔离、断网的一层里打开。登记好就回，打开了没有走 view 事件。同一时间只开一个。 */

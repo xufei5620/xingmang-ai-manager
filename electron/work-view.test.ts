@@ -1,6 +1,7 @@
 import { EventEmitter } from 'node:events'
 import { describe, expect, it, vi } from 'vitest'
 import type { WebContentsViewConstructorOptions } from 'electron'
+import { buildWorkStorageKey } from './work-storage'
 import { createWorkResponder, isWorkAddress, openWorkView, type MediaWorkContent, type WorkContent, type WorkViewOptions } from './work-view'
 
 vi.mock('electron', () => ({ WebContentsView: class {} }))
@@ -8,6 +9,7 @@ vi.mock('electron', () => ({ WebContentsView: class {} }))
 const host = 'work-1.invalid'
 const page: WorkContent = {
   kind: 'web',
+  storageKey: buildWorkStorageKey({ siteId: 'xm', userId: 7 }, `page-${'a'.repeat(24)}`),
   work: { entry: 'index.html', files: new Map([['index.html', Buffer.from('<p>hi</p>')], ['js/应用.js', Buffer.from('1')], ['about/index.html', Buffer.from('about')]]) },
 }
 
@@ -29,6 +31,8 @@ describe('work responder', () => {
       expect((await respond(get(path))).status, path).toBe(404)
     }
     expect((await respond(get('/', {}, 'POST'))).status).toBe(404)
+    // 后台脚本装不上：它会一直留着，还能拼出不带上面那些规定的网页。
+    expect((await respond(get('/js/%E5%BA%94%E7%94%A8.js', { 'service-worker': 'script' }))).status).toBe(404)
   })
 
   it('plays a video piece by piece and hides why a file is gone', async () => {
@@ -50,13 +54,13 @@ describe('work responder', () => {
   })
 })
 
-function createFakes(load: () => Promise<void> = async () => undefined) {
+function createFakes(load: () => Promise<void> = async () => undefined, content: WorkContent = page) {
   const requests: Array<(details: { url: string }, callback: (answer: { cancel?: boolean }) => void) => void> = []
   const session = Object.assign(new EventEmitter(), {
     setPermissionRequestHandler: vi.fn(), setPermissionCheckHandler: vi.fn(), setDevicePermissionHandler: vi.fn(), setDisplayMediaRequestHandler: vi.fn(),
     webRequest: { onBeforeRequest: (listener: (typeof requests)[number]) => { requests.push(listener) } },
     protocol: { handle: vi.fn() },
-    setProxy: vi.fn(async () => undefined),
+    setProxy: vi.fn(async () => undefined), flushStorageData: vi.fn(), storagePath: null,
   })
   const contents = Object.assign(new EventEmitter(), {
     session, isDestroyed: () => false, close: vi.fn(), loadURL: vi.fn(load), setZoomFactor: vi.fn(),
@@ -71,22 +75,63 @@ function createFakes(load: () => Promise<void> = async () => undefined) {
   const created: WebContentsViewConstructorOptions[] = []
   const onOpen = vi.fn()
   const onFailed = vi.fn()
+  const onStorageFull = vi.fn()
   const open = () => openWorkView({
-    window: window as never, content: page, place: { bounds: { x: 80, y: 40, width: 800, height: 400 }, visible: true }, onOpen, onFailed,
+    window: window as never, content, place: { bounds: { x: 80, y: 40, width: 800, height: 400 }, visible: true }, onOpen, onFailed, onStorageFull,
   } satisfies WorkViewOptions, (options) => { created.push(options); return view as never })
   return { session, contents, view, window, created, requests, onOpen, onFailed, open }
 }
 
 describe('isolated work view', () => {
-  it('has no preload and a fresh in-memory partition every time', () => {
-    const { created, open } = createFakes()
-    open()
+  it('has no preload and keeps what was typed in one local place per work', async () => {
+    const { created, contents, session, open } = createFakes()
+    const work = open()
+    work.close()
     open()
     const [first, second] = created.map(({ webPreferences }) => webPreferences!)
     expect(first).toMatchObject({ sandbox: true, contextIsolation: true, nodeIntegration: false, webviewTag: false, devTools: false, webSecurity: true })
     expect(first).not.toHaveProperty('preload')
-    expect(first.partition).not.toBe(second.partition)
-    expect(first.partition).not.toMatch(/^persist:/)
+    expect(first.partition).toMatch(/^persist:work-[0-9a-f]{32}$/)
+    expect(second.partition).toBe(first.partition)
+    await vi.waitFor(() => expect(contents.loadURL).toHaveBeenCalled())
+    // 浏览器按地址分存储，地址变了就读不到上次填的。
+    expect(contents.loadURL.mock.calls).toEqual([[`https://${first.partition!.slice('persist:'.length)}.invalid/`]])
+    contents.emit('destroyed')
+    expect(session.flushStorageData).toHaveBeenCalled()
+
+    const someoneElse = createFakes(undefined, { ...page, storageKey: buildWorkStorageKey({ siteId: 'xm', userId: 8 }, `page-${'a'.repeat(24)}`) })
+    someoneElse.open()
+    expect(someoneElse.created[0].webPreferences!.partition).not.toBe(first.partition)
+  })
+
+  it('keeps nothing of a picture or a video', () => {
+    const { created, open } = createFakes(undefined, { kind: 'image', title: '图', read: async () => ({ bytes: Buffer.alloc(0), totalBytes: 0, mimeType: 'image/png' }) })
+    open()
+    open()
+    const [first, second] = created.map(({ webPreferences }) => webPreferences!.partition)
+    expect(first).not.toMatch(/^persist:/)
+    expect(second).not.toBe(first)
+  })
+
+  it('stays locked when the same work is opened again, and serves nothing once it is closed', async () => {
+    const { session, requests, open } = createFakes()
+    open().close()
+    const cancelled = (url: string) => {
+      let answer: boolean | undefined
+      requests[0]({ url }, ({ cancel }) => { answer = cancel })
+      return answer
+    }
+    const own = `https://work-${(page as { storageKey: string }).storageKey}.invalid/`
+    const respond = session.protocol.handle.mock.calls[0][1] as (request: ReturnType<typeof get>) => Promise<Response>
+    expect(cancelled(own)).toBe(true)
+    expect((await respond(get(own))).status).toBe(404)
+    open()
+    expect(cancelled(own)).toBe(false)
+    expect((await respond(get(own))).status).toBe(200)
+    expect(cancelled('https://example.com/')).toBe(true)
+    // 锁只上一次，中间没有拆下来的时候。
+    expect(session.protocol.handle.mock.calls.map(([scheme]) => scheme)).toEqual(['https', 'http'])
+    expect([requests.length, session.listenerCount('will-download')]).toEqual([1, 1])
   })
 
   it('refuses permissions, downloads, windows, the network, and leaving', () => {
@@ -129,12 +174,28 @@ describe('isolated work view', () => {
     const work = open()
     expect(view.setVisible).not.toHaveBeenCalledWith(true)
     await vi.waitFor(() => expect(onOpen).toHaveBeenCalledOnce())
-    expect(contents.loadURL).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/^https:\/\/work-[0-9a-f-]+\.invalid\/$/))
+    expect(contents.loadURL).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/^https:\/\/work-[0-9a-f]{32}\.invalid\/$/))
     expect(view.setBounds).toHaveBeenLastCalledWith({ x: 100, y: 50, width: 1000, height: 500 })
     expect(view.setVisible).toHaveBeenLastCalledWith(true)
     work.place({ bounds: { x: 0, y: 0, width: 400, height: 200 }, visible: false })
     expect(view.setBounds).toHaveBeenLastCalledWith({ x: 0, y: 0, width: 500, height: 250 })
     expect(view.setVisible).toHaveBeenLastCalledWith(false)
+  })
+
+  it('gives a page a moment to save when it is closed, but does not let it refuse', () => {
+    vi.useFakeTimers()
+    try {
+      const { contents, open } = createFakes()
+      open().close()
+      expect(contents.close.mock.calls).toEqual([[{ waitForBeforeUnload: true }]])
+      const refusing = { preventDefault: vi.fn() }
+      contents.emit('will-prevent-unload', refusing)
+      expect(refusing.preventDefault).toHaveBeenCalledOnce()
+      vi.advanceTimersByTime(1_000)
+      expect(contents.close.mock.calls).toEqual([[{ waitForBeforeUnload: true }], []])
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('goes away when closed, when it crashes, and when the main page reloads', async () => {

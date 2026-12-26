@@ -5,12 +5,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AiMediaLibraryEntry } from '../../ai-media-asset-service'
 import type { WorksDomainEvent, WorksOverview } from '../../ui-bridge/core/works-contract'
 import { worksDomain } from '../../ui-bridge/domains/works'
+import { buildWorkStorageKey } from '../../work-storage'
 import type { MediaWorkContent, WebWorkContent, WorkViewOptions } from '../../work-view'
 import { createDomainFixture, deferred } from './domain-fixture.test-support'
 import { createWorksRuntime, titleOfAsset, type WorksDependencies } from './works'
-import { createWorksStore, parseSavedWorks } from './works-store'
+import { createWorksStore, listWorksAccounts, parseWorksList } from './works-store'
 
-vi.mock('electron', () => ({ ipcMain: { handle: vi.fn(), removeHandler: vi.fn() }, dialog: {}, WebContentsView: class {} }))
+vi.mock('electron', () => ({ ipcMain: { handle: vi.fn(), removeHandler: vi.fn() }, app: {}, dialog: {}, session: {}, WebContentsView: class {} }))
 
 const imageId = `image-${'A'.repeat(43)}`
 const videoId = `video-${'B'.repeat(43)}`
@@ -33,10 +34,15 @@ describe('works domain', () => {
       const range = select(4)
       return { bytes: range ? Buffer.from('data').subarray(range.start, range.end + 1) : Buffer.alloc(0), totalBytes: 4, mimeType: 'image/png' }
     })
+    const clearStorage = vi.fn(async (_storageKey: string) => undefined)
+    const deleteStorage = vi.fn(async (_storageKey: string) => undefined)
     const dependencies: WorksDependencies = {
       listLibrary: async () => library,
       readMedia,
       store: (account) => createWorksStore(data, account),
+      accounts: () => listWorksAccounts(data),
+      clearStorage,
+      deleteStorage,
       choose: async () => null,
       openView(options) {
         const view = { options, place: vi.fn(), close: vi.fn() }
@@ -47,7 +53,7 @@ describe('works domain', () => {
     }
     const fixture = createDomainFixture({ definition: worksDomain, create: (environment) => createWorksRuntime(environment, dependencies) })
     return {
-      ...fixture, views, data, readMedia,
+      ...fixture, views, data, readMedia, clearStorage, deleteStorage,
       viewEvents: () => (fixture.events() as WorksDomainEvent[]).filter((event) => event.type === 'view'),
       overview: async () => (await fixture.call('getWorks') as { data: WorksOverview }).data,
     }
@@ -96,8 +102,92 @@ describe('works domain', () => {
     const stored = path.join(fixture.data, 'ui-works', 'xm-7', `${workId}.json`)
     expect(fs.existsSync(stored)).toBe(true)
     await fixture.call('removeWork', { workId })
-    expect(fs.existsSync(stored)).toBe(false)
+    await vi.waitFor(() => expect(fs.existsSync(stored)).toBe(false))
     expect(fs.existsSync(path.join(folder, 'index.html'))).toBe(true)
+  })
+
+  async function importPage(fixture: ReturnType<typeof createFixture>): Promise<string> {
+    const { data } = await fixture.call('importPage', { from: 'folder' }) as { data: { workId: string } }
+    return data.workId
+  }
+
+  async function storageKeyOf(fixture: ReturnType<typeof createFixture>, workId: string): Promise<string> {
+    const before = fixture.views.length
+    await fixture.call('openWork', { workId, ...place })
+    await vi.waitFor(() => expect(fixture.views).toHaveLength(before + 1))
+    await fixture.call('closeWork')
+    return (fixture.views[before].options.content as WebWorkContent).storageKey
+  }
+
+  it('opens a work with the same storage every time, and another one for the next person', async () => {
+    const folder = writePage()
+    const fixture = createFixture({ choose: async () => folder })
+    const workId = await importPage(fixture)
+    const mine = await storageKeyOf(fixture, workId)
+    expect(await storageKeyOf(fixture, workId)).toBe(mine)
+    expect(await storageKeyOf(createFixture(), workId)).toBe(mine)
+
+    // 就算编号一样，换个人也是另外一份。
+    fs.cpSync(path.join(fixture.data, 'ui-works', 'xm-7'), path.join(fixture.data, 'ui-works', 'xm-8'), { recursive: true })
+    fixture.beginSwitch()
+    fixture.finishSwitch({ siteId: 'xm', userId: 8, sessionRevision: 3 })
+    expect(await storageKeyOf(fixture, workId)).not.toBe(mine)
+  })
+
+  it('clears what was typed when a work is removed, and an imported again page starts empty', async () => {
+    const folder = writePage()
+    const fixture = createFixture({ choose: async () => folder })
+    const workId = await importPage(fixture)
+    const mine = await storageKeyOf(fixture, workId)
+    await fixture.call('addWork', { workId: imageId })
+    await fixture.call('openWork', { workId, ...place })
+    await vi.waitFor(() => expect(fixture.views).toHaveLength(2))
+    await fixture.call('removeWork', { workId })
+    expect(fixture.views[1].close).toHaveBeenCalledOnce()
+    await vi.waitFor(() => expect(fixture.clearStorage).toHaveBeenCalledExactlyOnceWith(mine))
+    await fixture.call('removeWork', { workId: imageId })
+    expect(fixture.clearStorage).toHaveBeenCalledOnce()
+    expect(await storageKeyOf(fixture, await importPage(fixture))).not.toBe(mine)
+  })
+
+  it('finishes clearing at the next start, and never clears a work that is still there', async () => {
+    const folder = writePage()
+    const first = createFixture({ choose: async () => folder })
+    const kept = await importPage(first)
+    const removed = await importPage(first)
+    first.clearStorage.mockRejectedValue(new Error('EBUSY'))
+    expect(await first.call('removeWork', { workId: removed })).toEqual({ ok: true, data: { removed: true } })
+    const removedKey = buildWorkStorageKey({ siteId: 'xm', userId: 7 }, removed)
+
+    const busy = createFixture({ deleteStorage: async () => { throw new Error('EBUSY') } })
+    expect((await busy.overview()).added.map(({ id }) => id)).toEqual([kept])
+    const next = createFixture()
+    await next.overview()
+    expect(next.deleteStorage.mock.calls).toEqual([[removedKey]])
+    const after = createFixture()
+    expect((await after.overview()).added.map(({ id }) => id)).toEqual([kept])
+    expect(after.deleteStorage).not.toHaveBeenCalled()
+  })
+
+  it('keeps working when the list of another account is broken', async () => {
+    const other = path.join(root, 'data', 'ui-works', 'api-3')
+    fs.mkdirSync(other, { recursive: true })
+    fs.writeFileSync(path.join(other, 'works.json'), '{')
+    fs.mkdirSync(path.join(root, 'data', 'ui-works', 'xm-../7'), { recursive: true })
+    const fixture = createFixture()
+    expect((await fixture.overview()).added).toEqual([])
+    expect(await listWorksAccounts(fixture.data)).toEqual([{ siteId: 'api', userId: 3 }])
+    expect(await listWorksAccounts(path.join(root, 'nothing'))).toEqual([])
+  })
+
+  it('says what happened when a work stored too much', async () => {
+    const folder = writePage()
+    const fixture = createFixture({ choose: async () => folder })
+    const workId = await importPage(fixture)
+    await fixture.call('openWork', { workId, ...place })
+    await vi.waitFor(() => expect(fixture.views).toHaveLength(1))
+    fixture.views[0].options.onStorageFull()
+    expect(fixture.viewEvents()).toMatchObject([{ workId, state: 'failed', message: '这个作品存的内容太多，已关闭。填写的内容还在' }])
   })
 
   it('says plainly why a folder cannot be used and keeps raw errors to itself', async () => {
@@ -217,9 +307,13 @@ describe('works domain', () => {
 
   it('drops broken saved entries one by one and names untitled pictures by time', () => {
     const good = { id: imageId, title: '猫', inSidebar: true }
-    expect(parseSavedWorks(JSON.stringify({ works: [good, good, { ...good, id: 'page-../x' }, { ...good, id: videoId, title: 1 }, null] })))
-      .toEqual([{ ...good, kind: 'image' }])
-    expect(() => parseSavedWorks('[]')).toThrow('作品记录格式错误')
+    expect(parseWorksList(JSON.stringify({ works: [good, good, { ...good, id: 'page-../x' }, { ...good, id: videoId, title: 1 }, null] })))
+      .toEqual({ works: [{ ...good, kind: 'image' }], clearing: [] })
+    const page = `page-${'a'.repeat(24)}`
+    const gone = `page-${'b'.repeat(24)}`
+    // 名单上还有的绝不清，编号不对的不拿去拼路径。
+    expect(parseWorksList(JSON.stringify({ works: [{ ...good, id: page }], clearing: [page, gone, gone, 'page-../x', imageId, 1] })).clearing).toEqual([gone])
+    expect(() => parseWorksList('[]')).toThrow('作品记录格式错误')
     const at = new Date(2026, 11, 26, 9, 5).toISOString()
     expect(titleOfAsset({ mediaType: 'image', createdAt: at })).toBe('图片 12月26日 09:05')
     expect(titleOfAsset({ mediaType: 'video', createdAt: 'bad', prompt: '' })).toBe('视频')

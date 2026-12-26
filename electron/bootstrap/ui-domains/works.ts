@@ -1,20 +1,26 @@
 import { randomBytes } from 'node:crypto'
 import path from 'node:path'
-import { dialog, type BrowserWindow, type OpenDialogOptions } from 'electron'
+import { app, dialog, session, type BrowserWindow, type OpenDialogOptions } from 'electron'
 import type { AiMediaLibraryEntry } from '../../ai-media-asset-service'
 import { assetThumbnailUrl } from '../../asset-thumbnail'
 import type { ByteRange } from '../../byte-range'
 import type { UiResult } from '../../ui-bridge/core/common'
 import type { RecentWork, WorksDomainEvent, WorksDomainService, WorksErrorCode } from '../../ui-bridge/core/works-contract'
 import { cleanWorkTitle, collectWorkFile, collectWorkFolder, readPageTitle, WorkPackageRejected } from '../../work-package'
+import { buildWorkStorageKey, clearWorkStorage, deleteWorkStorage } from '../../work-storage'
 import { openWorkView, type WorkContent, type WorkView, type WorkViewOptions } from '../../work-view'
 import type { UiAccountTicket, UiDomainEnvironment, UiDomainRuntime } from './types'
-import { createWorksStore, type SavedWork, type WorksStore } from './works-store'
+import { createWorksStore, listWorksAccounts, type SavedWork, type WorksAccount, type WorksStore } from './works-store'
 
 export interface WorksDependencies {
   listLibrary(userId: number, limit: number): Promise<readonly AiMediaLibraryEntry[]>
   readMedia(userId: number, kind: 'image' | 'video', assetId: string, select: (totalBytes: number) => ByteRange | null): Promise<{ readonly bytes: Buffer; readonly totalBytes: number; readonly mimeType: string }>
-  store(account: UiAccountTicket['lease']): WorksStore
+  store(account: WorksAccount): WorksStore
+  accounts(): Promise<readonly WorksAccount[]>
+  /** 刚删掉的：先清空，再删文件夹。这次运行里开过的，文件夹要等下次启动才删得掉。 */
+  clearStorage(storageKey: string): Promise<void>
+  /** 启动时还没有人用它，直接删文件夹。 */
+  deleteStorage(storageKey: string): Promise<void>
   choose(from: 'file' | 'folder'): Promise<string | null>
   openView(options: WorkViewOptions): WorkView
 }
@@ -40,6 +46,9 @@ function createDependencies(environment: UiDomainEnvironment): WorksDependencies
       return { bytes: range ? bytes.subarray(range.start, range.end + 1) : Buffer.alloc(0), totalBytes: bytes.byteLength, mimeType: asset.mimeType }
     },
     store: (account) => createWorksStore(environment.userDataDirectory, account),
+    accounts: () => listWorksAccounts(environment.userDataDirectory),
+    clearStorage: (storageKey) => clearWorkStorage(app.getPath('sessionData'), storageKey, (partition) => session.fromPartition(partition)),
+    deleteStorage: (storageKey) => deleteWorkStorage(app.getPath('sessionData'), storageKey),
     async choose(from) {
       const options: OpenDialogOptions = from === 'file'
         ? { title: '选择网页文件', properties: ['openFile'], filters: [{ name: '网页', extensions: ['html', 'htm'] }] }
@@ -94,11 +103,15 @@ export function createWorksRuntime(
     return account
   }
 
-  function change<T>(account: UiAccountTicket, run: (works: SavedWork[], store: WorksStore) => Promise<UiResult<T, WorksErrorCode>>): Promise<UiResult<T, WorksErrorCode>> {
+  function change<T>(
+    account: UiAccountTicket,
+    run: (works: readonly SavedWork[], save: (works: readonly SavedWork[], removed?: string) => Promise<void>, store: WorksStore) => Promise<UiResult<T, WorksErrorCode>>,
+  ): Promise<UiResult<T, WorksErrorCode>> {
     const work = tail.then(async () => {
       const store = dependencies.store(account.lease)
       try {
-        const result = await run(await store.read(), store)
+        const { works, clearing } = await store.read()
+        const result = await run(works, (next, removed) => store.write({ works: next, clearing: removed ? [...clearing, removed] : clearing }), store)
         if (result.ok && account.isCurrent()) emit({ type: 'changed', sessionRevision: account.lease.sessionRevision })
         return result
       } catch (error) {
@@ -110,6 +123,31 @@ export function createWorksRuntime(
     return work
   }
 
+  /** 上次删了没清干净的，趁还没有人用接着清。清不掉的还记着，下次再来。 */
+  async function clearLeftovers(): Promise<void> {
+    for (const account of await dependencies.accounts()) {
+      try {
+        const store = dependencies.store(account)
+        const { works, clearing } = await store.read()
+        const left: string[] = []
+        for (const workId of clearing) {
+          try {
+            await store.removePage(workId)
+            await dependencies.deleteStorage(buildWorkStorageKey(account, workId))
+          } catch (error) {
+            left.push(workId)
+            runtimeLog.exception('main', 'works.clear-failed', error)
+          }
+        }
+        if (left.length < clearing.length) await store.write({ works, clearing: left })
+      } catch (error) {
+        runtimeLog.exception('main', 'works.clear-failed', error)
+      }
+    }
+  }
+
+  tail = clearLeftovers().catch((error: unknown) => runtimeLog.exception('main', 'works.clear-failed', error))
+
   function closeView(): void {
     const closing = opened
     opened = null
@@ -118,7 +156,7 @@ export function createWorksRuntime(
 
   async function loadContent(account: UiAccountTicket, work: SavedWork): Promise<WorkContent> {
     const { kind } = work
-    if (kind === 'web') return { kind, work: await dependencies.store(account.lease).readPage(work.id) }
+    if (kind === 'web') return { kind, storageKey: buildWorkStorageKey(account.lease, work.id), work: await dependencies.store(account.lease).readPage(work.id) }
     const { userId } = account.lease
     // 先确认还在：删掉的作品不要开出一个空白页来。
     await dependencies.readMedia(userId, kind, assetIdOf(work), () => null)
@@ -157,6 +195,7 @@ export function createWorksRuntime(
         place: mine.place,
         onOpen: () => { if (isMine()) emit({ type: 'view', workId: work.id, state: 'open', sessionRevision: account.lease.sessionRevision }) },
         onFailed: (reason) => fail(reason, '作品没有打开，请重新打开'),
+        onStorageFull: () => fail('storage full', '这个作品存的内容太多，已关闭。填写的内容还在'),
       })
     } catch (error) {
       fail(error, '作品没有打开，请重新打开')
@@ -167,10 +206,10 @@ export function createWorksRuntime(
     service: {
       async getWorks() {
         const account = requireAccount()
-        let saved: SavedWork[]
+        let saved: readonly SavedWork[]
         try {
           await tail
-          saved = await dependencies.store(account.lease).read()
+          saved = (await dependencies.store(account.lease).read()).works
         } catch (error) {
           runtimeLog.exception('main', 'works.read-failed', error)
           return failure('FAILED', '我的作品暂时读不到，请重新读取', true)
@@ -199,11 +238,11 @@ export function createWorksRuntime(
             runtimeLog.exception('main', 'works.library-failed', error)
             return []
           })).map(toRecent).find(({ id }) => id === workId)
-        return change<{ readonly workId: string }>(account, async (works, store) => {
+        return change<{ readonly workId: string }>(account, async (works, save) => {
           if (works.some(({ id }) => id === workId)) return { ok: true, data: { workId } }
           if (!entry) return failure('NOT_FOUND', '这个作品已经不在了，请重新读取')
           if (works.length >= maximumWorks) return failure('TOO_MANY', `最多放 ${maximumWorks} 个作品，请先移除几个`)
-          await store.write([...works, { ...entry, inSidebar: false }])
+          await save([...works, { ...entry, inSidebar: false }])
           return { ok: true, data: { workId } }
         })
       },
@@ -217,11 +256,11 @@ export function createWorksRuntime(
           const page = from === 'file' ? await collectWorkFile(chosen) : await collectWorkFolder(chosen)
           if (!account.isCurrent()) return failure('FAILED', '账号已经切换，请重新添加')
           const workId = `page-${randomBytes(12).toString('hex')}`
-          return await change<{ readonly workId: string }>(account, async (works, store) => {
+          return await change<{ readonly workId: string }>(account, async (works, save, store) => {
             if (works.length >= maximumWorks) return failure('TOO_MANY', `最多放 ${maximumWorks} 个作品，请先移除几个`)
             await store.writePage(workId, page)
             try {
-              await store.write([...works, { id: workId, kind: 'web', title: readPageTitle(page, path.parse(chosen).name), inSidebar: false }])
+              await save([...works, { id: workId, kind: 'web', title: readPageTitle(page, path.parse(chosen).name), inSidebar: false }])
             } catch (error) {
               // 名单没写进去，抄进来的这份就没人认得了。
               await store.removePage(workId).catch(() => undefined)
@@ -239,19 +278,26 @@ export function createWorksRuntime(
       },
       removeWork({ workId }) {
         if (opened?.workId === workId) closeView()
-        return change(requireAccount(), async (works, store) => {
+        const account = requireAccount()
+        return change(account, async (works, save, store) => {
           if (works.some(({ id }) => id === workId)) {
-            await store.write(works.filter(({ id }) => id !== workId))
-            // 删的是抄进来的那份，客户自己的原文件不碰。删不掉只是多占一点地方。
-            if (workId.startsWith('page-')) await store.removePage(workId).catch((error: unknown) => runtimeLog.exception('main', 'works.remove-page-failed', error))
+            const isPage = workId.startsWith('page-')
+            // 先记下要清，再动手清。清完也先不划掉：这次运行里开过的，关软件时还会往那个文件夹里写一点，下次启动再收干净。
+            await save(works.filter(({ id }) => id !== workId), isPage ? workId : undefined)
+            // 删的是抄进来的那份和在里面填的内容，客户自己的原文件不碰。
+            if (isPage) {
+              const notCleared = (error: unknown) => runtimeLog.exception('main', 'works.clear-failed', error)
+              void store.removePage(workId).catch(notCleared)
+              void dependencies.clearStorage(buildWorkStorageKey(account.lease, workId)).catch(notCleared)
+            }
           }
           return { ok: true, data: { removed: true } }
         })
       },
       setInSidebar({ workId, inSidebar }) {
-        return change<{ readonly inSidebar: boolean }>(requireAccount(), async (works, store) => {
+        return change<{ readonly inSidebar: boolean }>(requireAccount(), async (works, save) => {
           if (!works.some(({ id }) => id === workId)) return failure('NOT_FOUND', '这个作品已经不在了，请重新读取')
-          await store.write(works.map((work) => (work.id === workId ? { ...work, inSidebar } : work)))
+          await save(works.map((work) => (work.id === workId ? { ...work, inSidebar } : work)))
           return { ok: true, data: { inSidebar } }
         })
       },
@@ -262,7 +308,7 @@ export function createWorksRuntime(
         opened = mine
         let work: SavedWork | undefined
         try {
-          work = (await dependencies.store(account.lease).read()).find(({ id }) => id === workId)
+          work = (await dependencies.store(account.lease).read()).works.find(({ id }) => id === workId)
         } catch (error) {
           runtimeLog.exception('main', 'works.read-failed', error)
         }
