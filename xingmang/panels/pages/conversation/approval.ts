@@ -72,8 +72,9 @@ function tagsFor(details: ChatApprovalDetails): ReadonlyArray<ApprovalTag> {
     if (reason.code === 'requires-elevation') return [{ label: '需要管理员权限', warning: true }]
     return reason.code === 'outside-project-folder' ? [{ label: '涉及项目以外的文件夹', warning: true }] : []
   })
+  const overwrites = details.files.some(({ overwritesExisting }) => overwritesExisting) ? [{ label: '将覆盖已有文件', warning: true }] : []
   const marked = details.showCommandReasons.some(({ code }) => code === 'outside-project-folder')
-  return !marked && details.files.some(({ outsideProjectFolder }) => outsideProjectFolder) ? [...tags, { label: '涉及项目以外的文件夹', warning: true }] : tags
+  return !marked && details.files.some(({ outsideProjectFolder }) => outsideProjectFolder) ? [...tags, ...overwrites, { label: '涉及项目以外的文件夹', warning: true }] : [...tags, ...overwrites]
 }
 
 export function describeApproval(details: ChatApprovalDetails): ApprovalView {

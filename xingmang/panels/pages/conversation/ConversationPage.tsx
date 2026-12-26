@@ -11,7 +11,7 @@ import { ClockContext } from './elapsed'
 import type { FileDiff } from './FileChanges'
 import { findLast } from './find-last'
 import { writeLateAnswer, type QuestionResponse } from './question-draft'
-import type { QuestionLogEntry } from './question-log'
+import { mergeQuestionRecords, type QuestionLogEntry } from './question-log'
 import { QuestionCard } from './QuestionCard'
 import type { NoticeActionId } from './stop-notice'
 import { Shimmer, StopCard, TurnView, type StopProgress, type TranscriptActions } from './TranscriptView'
@@ -22,7 +22,8 @@ import { collectChanges } from './work-panel'
 
 export type ConversationState =
   | { status: 'loading' }
-  | { status: 'failed' }
+  /** 主程序说得出原因时带上，例如这段记录已经被那家工具删掉。 */
+  | { status: 'failed'; customerMessage?: string }
   | { status: 'ready'; detail: ChatConversationDetail }
 
 /** 点了发送、工具还没有接下来的那一句。接下来以后就在对话里了，这一份要清掉。 */
@@ -104,10 +105,11 @@ function Skeleton() {
   return <div className="conversation-skeleton" role="status" aria-label="正在读取对话"><i className="bubble" /><i /><i /><i /><i className="bubble second" /><i /><i /></div>
 }
 
-function ReadFailed({ onReload }: { onReload(): void }) {
+function ReadFailed({ customerMessage, onReload }: { customerMessage?: string; onReload(): void }) {
   return (
     <div className="conversation-unreadable" role="alert">
       <Icon name="message-circle-x" size={30} /><b>对话内容读取失败</b>
+      {customerMessage && <small>{customerMessage}</small>}
       <Button variant="primary" onClick={onReload}><Icon name="refresh-cw" size={16} />重新读取</Button>
     </div>
   )
@@ -172,12 +174,13 @@ export function ConversationPage(props: ConversationPageProps) {
   const request = detail?.pendingRequest ?? undefined
   const stopping = detail?.runState === 'stopping'
   const running = outgoing?.status.kind === 'sending' || stopping || detail?.runState === 'running' || detail?.runState === 'awaiting-answer'
+  const questionLog = useMemo(() => mergeQuestionRecords(detail?.messages ?? [], props.questionLog), [detail?.messages, props.questionLog])
+  const questionsByTurn = useMemo(() => groupQuestions(questionLog), [questionLog])
   // 补答的卡片也占输入框的位置；又来了要客户处理的事，或者又开始做事了，就先让开。
-  const reopened = running || request ? undefined : props.questionLog?.find(({ requestId, settled }) => requestId === reopenedId && !settled)
-  const questionsByTurn = useMemo(() => groupQuestions(props.questionLog), [props.questionLog])
+  const reopened = running || request ? undefined : questionLog.find(({ requestId, settled }) => requestId === reopenedId && !settled)
   const usage = detail?.contextUsage
-  const { lastStopReason, lastStopHasProgress } = detail ?? {}
-  const lastStop = useMemo(() => ({ lastStopReason, lastStopHasProgress }), [lastStopReason, lastStopHasProgress])
+  const { lastStopReason, lastStopHasProgress, lastStopRequestSent } = detail ?? {}
+  const lastStop = useMemo(() => ({ lastStopReason, lastStopHasProgress, lastStopRequestSent }), [lastStopReason, lastStopHasProgress, lastStopRequestSent])
   const stable = useStableActions(actions, () => setMenu('model'), setReopenedId)
   const hasEarlier = Boolean(detail?.historyPagination?.hasEarlier)
   const sentCount = (findLast(detail?.messages ?? [], ({ role }) => role === 'user')?.messageId ?? '') + (outgoing ? `:${outgoing.text}` : '')
@@ -243,7 +246,7 @@ export function ConversationPage(props: ConversationPageProps) {
         floating={detail && away && <button type="button" onClick={jumpToLatest}><Icon name="arrow-down" size={16} />回到最新{running && <i />}</button>}
       >
         {state.status === 'loading' && <Skeleton />}
-        {state.status === 'failed' && <ReadFailed onReload={actions.onReload} />}
+        {state.status === 'failed' && <ReadFailed customerMessage={state.customerMessage} onReload={actions.onReload} />}
         {detail && earlier === 'loading' && <div className="conversation-earlier" role="status"><Icon name="loader-circle" size={16} className="conversation-spin" />正在读取较早的内容</div>}
         {detail && earlier === 'failed' && <div className="conversation-earlier" role="status">较早的内容读取失败<Button variant="quiet" onClick={actions.onLoadEarlier}>重新读取</Button></div>}
         {detail && turns.map(({ turnId, messages }, index) => {

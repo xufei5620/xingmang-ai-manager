@@ -17,6 +17,7 @@ export interface StopCause {
   reason?: ChatTurnStopReason
   customerMessage?: string
   hasProgress: boolean
+  requestSent?: boolean
   providerName: string
   modelName?: string
 }
@@ -44,7 +45,7 @@ export function resumeAction(hasProgress: boolean): 'continue' | 'retry' {
   return hasProgress ? 'continue' : 'retry'
 }
 
-export function describeStop(cause: StopCause): StopNotice {
+function describeCause(cause: StopCause): StopNotice {
   const { hasProgress, providerName } = cause
   const resume = resumeAction(hasProgress)
   switch (cause.code ?? (cause.reason && codesByReason[cause.reason])) {
@@ -71,12 +72,19 @@ export function describeStop(cause: StopCause): StopNotice {
       return { tone: 'warning', icon: 'fold-vertical', title: '上下文已满', detail: '压缩后可继续，较早的内容将保留摘要', actions: actions('compact', 'new-conversation') }
     case 'MODEL_UNAVAILABLE':
       return { tone: 'warning', icon: 'box', title: cause.modelName ? `${cause.modelName} 暂不可用` : '模型暂不可用', detail: '更换模型后可重试', actions: actions('change-model') }
-    case 'BACKEND_GUARD_BLOCKED':
+    case 'SEND_UNCONFIRMED':
       // 不知道上一次到底收没收到，给“重试”就可能发两遍，所以没有按钮。
       return { tone: 'warning', icon: 'circle-alert', title: '发送结果未确认', detail: cause.customerMessage ?? '请先核对对话内容', actions: [] }
     default:
       return { tone: 'danger', icon: 'circle-alert', title: hasProgress ? '回答已中断' : '回答失败', detail: '未返回具体原因', actions: actions(resume) }
   }
+}
+
+/** 什么都没做、请求却已经发出去的，重试之前要说清可能再扣一次。 */
+export function describeStop(cause: StopCause): StopNotice {
+  const notice = describeCause(cause)
+  if (!cause.requestSent || !notice.actions.some(({ id }) => id === 'retry')) return notice
+  return { ...notice, detail: notice.detail === undefined ? '重试可能再次扣费' : `${notice.detail}，重试可能再次扣费` }
 }
 
 export function describeRecharged(balanceLabel: string, hasProgress: boolean): StopNotice {

@@ -92,7 +92,7 @@ export interface TurnViewProps extends TranscriptProviderInfo, StopProgress {
   active: boolean
   /** 只有最后一轮给“继续”“重试”这些按钮，前面的只留文字。 */
   latest: boolean
-  lastStop?: Pick<ChatConversationDetail, 'lastStopReason' | 'lastStopHasProgress'>
+  lastStop?: Pick<ChatConversationDetail, 'lastStopReason' | 'lastStopHasProgress' | 'lastStopRequestSent'>
   /** 正在等客户：批准一步操作、确认计划，还是回答问题。 */
   waiting?: 'approval' | 'plan' | 'question'
   /** 计划还没写进消息时，先用请求里带的那一份。 */

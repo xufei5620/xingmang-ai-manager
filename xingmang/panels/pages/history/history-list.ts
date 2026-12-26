@@ -74,14 +74,8 @@ export function describeStatus({ runState, hasPendingRequest, lastStopReason }: 
   return runState === 'failed' ? { kind: 'failed', label: '未完成' } : undefined
 }
 
-/** 主程序给的一条对话，变成列表里的一行。后三样是新加的，老的主程序不给。 */
-export type HistorySummary = ChatConversationSummary & {
-  pendingRequestKind?: 'permission' | 'question' | 'plan'
-  lastMessagePreview?: string
-  pinned?: boolean
-}
-
-export function buildHistoryEntry(summary: HistorySummary, provider: HistoryEntry['provider']): HistoryEntry {
+/** 主程序给的一条对话，变成列表里的一行。 */
+export function buildHistoryEntry(summary: ChatConversationSummary, provider: HistoryEntry['provider']): HistoryEntry {
   return {
     id: summary.conversationId,
     title: summary.title,

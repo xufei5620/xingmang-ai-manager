@@ -13,13 +13,15 @@ import './history.css'
 
 export type HistoryState =
   | { status: 'loading' }
-  | { status: 'failed' }
+  /** `canStartOver`：记录坏了，重新读多少次都一样，只能留着旧的重新开始。 */
+  | { status: 'failed'; canStartOver?: boolean }
   | { status: 'ready'; entries: ReadonlyArray<HistoryEntry>; hasMore?: boolean }
 
 export interface HistoryPageActions {
   onOpen(id: string): void
   onNewConversation(): void
   onReload(): void
+  onStartOver?(): void
   /** 快翻到底时会叫，读的时候不会重复叫。 */
   onLoadMore?(): void
   /** 下面几样没给的不显示。 */
@@ -256,7 +258,7 @@ export function HistoryPage({ state, loadingMore = false, actions, now = () => n
         <ScrollArea>
           <div className="history-content">
             {state.status === 'loading' && <div className="history-card history-skeleton" role="status" aria-label="正在读取历史对话">{Array.from({ length: skeletonRows }, (_, index) => <div key={index} className="history-row"><i /><span><i /><i /></span></div>)}</div>}
-            {state.status === 'failed' && <div className="history-card history-empty" role="alert"><Icon name="message-circle-x" size={30} /><b>历史对话读取失败</b><Button variant="primary" onClick={actions.onReload}><Icon name="refresh-cw" size={16} />重新读取</Button></div>}
+            {state.status === 'failed' && <div className="history-card history-empty" role="alert"><Icon name="message-circle-x" size={30} /><b>历史对话读取失败</b>{state.canStartOver && actions.onStartOver && <><small>重新开始后，旧记录仍保留在这台电脑上，列表从空白开始</small><Button onClick={actions.onStartOver}>重新开始</Button></>}<Button variant="primary" onClick={actions.onReload}><Icon name="refresh-cw" size={16} />重新读取</Button></div>}
             {shown && (
               <div className="history-card">
                 {shown.length > 0

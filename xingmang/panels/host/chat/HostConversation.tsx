@@ -2,7 +2,7 @@ import { useEffect } from 'react'
 import type { OpenFeatures } from '../../app/features'
 import { ConversationPage } from '../../pages/conversation/ConversationPage'
 import type { BackTarget } from '../../ui/BackButton'
-import type { ChatSession, ChatSessionState } from './chat-session'
+import { toComposerAttachment, type ChatSession, type ChatSessionState } from './chat-session'
 import { unfinishedComposerProps, usedPercentOf } from './composer-props'
 import { describeMissingProvider, toSelection } from './provider-options'
 
@@ -46,7 +46,7 @@ export function HostConversation(props: HostConversationProps) {
 
   return (
     <ConversationPage
-      state={detail ? { status: 'ready', detail } : { status: view?.status === 'failed' ? 'failed' : 'loading' }}
+      state={detail ? { status: 'ready', detail } : view?.status === 'failed' ? { status: 'failed', customerMessage: view.failedMessage } : { status: 'loading' }}
       header={{ title: detail?.title ?? '对话', back: props.back }}
       outgoing={view?.outgoing}
       earlier={view?.earlier ?? 'idle'}
@@ -60,6 +60,9 @@ export function HostConversation(props: HostConversationProps) {
         openFeatures: props.openFeatures,
         provider,
         text: view?.text ?? '',
+        attachments: (view?.attachments ?? []).map(toComposerAttachment),
+        ...(state.acceptsAttachments ? { onUpload: () => void chat.addAttachments(id, 'dialog'), onPasteFiles: () => void chat.addAttachments(id, 'paste') } : {}),
+        onRemoveAttachment: (attachmentId) => chat.removeAttachment(id, attachmentId),
         selection: toSelection(provider, chat.choiceFor(id), usedPercentOf(detail?.contextUsage)),
         folders: [],
         folderId: null,

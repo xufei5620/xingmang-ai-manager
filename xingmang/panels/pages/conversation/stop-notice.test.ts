@@ -16,8 +16,8 @@ describe('why an answer stopped', () => {
   })
 
   it('never offers to resend when it is unknown whether the message arrived', () => {
-    expect(buttons('BACKEND_GUARD_BLOCKED', false)).toEqual([])
-    expect(buttons('BACKEND_GUARD_BLOCKED', true)).toEqual([])
+    expect(buttons('SEND_UNCONFIRMED', false)).toEqual([])
+    expect(buttons('SEND_UNCONFIRMED', true)).toEqual([])
   })
 
   it('goes by the stop reason when there is no error code', () => {
@@ -31,5 +31,12 @@ describe('why an answer stopped', () => {
       const { title, detail = '' } = describeStop({ code, hasProgress: false, providerName: 'Codex' })
       expect(`${title}${detail}`).not.toMatch(/[A-Z]{3,}|_/)
     }
+  })
+
+  it('warns about a second charge only where trying again is offered', () => {
+    const cause = { code: 'NETWORK_ERROR', providerName: 'Codex', requestSent: true } as const
+    expect(describeStop({ ...cause, hasProgress: false }).detail).toBe('重试可能再次扣费')
+    expect(describeStop({ ...cause, hasProgress: true }).detail).not.toContain('扣费')
+    expect(describeStop({ ...cause, requestSent: undefined, hasProgress: false }).detail).toBeUndefined()
   })
 })

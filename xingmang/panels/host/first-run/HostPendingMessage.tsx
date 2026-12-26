@@ -49,6 +49,8 @@ export function HostPendingMessage({ home, chat, state, platform, openFeatures, 
           {...unfinishedComposerProps}
           openFeatures={openFeatures}
           text={text}
+          attachments={[]}
+          onRemoveAttachment={() => undefined}
           placeholder="补充要求"
           provider={provider}
           selection={toSelection(provider, state.choices[providerId] ?? emptyChoice, null)}
