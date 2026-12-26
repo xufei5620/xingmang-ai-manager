@@ -11,6 +11,8 @@ const { publishedSigningCertificateSha256 } = require('./macos-published-signing
 const { NOTICES_HEADING } = require('./third-party-notices.cjs')
 const { applicationsLinkName } = require('./macos-dmg-layout.cjs')
 const { OUTPUT_DIRECTORY_NAME, RUNTIME_FILES } = require('./stage-image-upscale-runtime.cjs')
+const { readLockedPackage } = require('./stage-speech-engine.cjs')
+const { fakeNativeBinary, writePackagedSpeechEngine } = require('./speech-engine-fixture.test-support.cjs')
 const { SYSTEM_SERVICE_FILES, readImageUpscaleManifest } = require('./verify-packaged-hardening.cjs')
 
 const REAL_IMAGE_UPSCALE_MANIFEST = readImageUpscaleManifest()
@@ -50,6 +52,7 @@ const { EXPECTED_FUSES, describeFuseMismatches, readFuseWires } = require('./ele
 const {
   BASE_ENTITLEMENT_KEYS,
   LIBRARY_VALIDATION_EXCEPTION_KEY,
+  MICROPHONE_USAGE_DESCRIPTION,
   UNUSED_ELECTRON_USAGE_DESCRIPTION_KEYS,
   expectedEntitlementKeys,
   expectedFreeArtifactNames,
@@ -208,6 +211,7 @@ async function createInspectableZipFixture(t, {
     CFBundleIdentifier: 'com.xingmang.ai.manager',
     CFBundleShortVersionString: '1.2.3',
     CFBundleVersion: '1.2.3',
+    NSMicrophoneUsageDescription: MICROPHONE_USAGE_DESCRIPTION,
   },
   packageVersion = '1.2.3',
   xingmangLocalBuild = false,
@@ -232,6 +236,8 @@ async function createInspectableZipFixture(t, {
   corruptOrcaBundle = false,
   leakOrcaSnippet = false,
   legacyLaunchChain = false,
+  packageUi = null,
+  speechEngineTarget = null,
 } = {}) {
   const root = temporaryDirectory(t)
   const sourceApp = path.join(root, 'Fixture.app')
@@ -248,8 +254,11 @@ async function createInspectableZipFixture(t, {
     '</dict></plist>',
   ].join('\n')
   fs.writeFileSync(path.join(contentsDirectory, 'Info.plist'), infoPlistContents)
-  fs.writeFileSync(path.join(executableDirectory, 'Fixture'), '#!/bin/sh\n')
+  fs.writeFileSync(path.join(executableDirectory, 'Fixture'), packageUi ? fakeNativeBinary('darwin-arm64') : '#!/bin/sh\n')
   fs.chmodSync(path.join(executableDirectory, 'Fixture'), 0o755)
+  if (speechEngineTarget) {
+    writePackagedSpeechEngine(resourcesDirectory, speechEngineTarget, (name) => readLockedPackage(path.resolve(__dirname, '..'), name).version)
+  }
   if (helperName) {
     fs.mkdirSync(path.join(contentsDirectory, 'Frameworks', helperName, 'Contents', 'MacOS'), { recursive: true })
   } else {
@@ -367,6 +376,7 @@ async function createInspectableZipFixture(t, {
     name: 'fixture',
     version: packageVersion,
     xingmangLocalBuild,
+    ...(packageUi ? { xingmangUi: packageUi } : {}),
   }))
   await createSettledPackage(asarSource, path.join(resourcesDirectory, 'app.asar'))
 
@@ -411,6 +421,8 @@ function inspectableZipCommandRunner(sourceApp, certificate, infoPlist, {
   helperEntitlements = [...SELF_SIGNED_ENTITLEMENT_KEYS],
   teamIdentifier = 'not set',
   helperTeamIdentifier = teamIdentifier,
+  unsignedFile = null,
+  verifiedFiles = [],
 } = {}) {
   const certificateSha1 = crypto.createHash('sha1').update(certificate).digest('hex')
   return async (command, args) => {
@@ -427,6 +439,13 @@ function inspectableZipCommandRunner(sourceApp, certificate, infoPlist, {
       return { stdout: JSON.stringify(infoPlist) }
     }
     if (command === '/usr/bin/lipo') return { stdout: 'arm64\n' }
+    if (command === '/usr/bin/codesign' && args[0] === '--verify' && args.includes('-R')) {
+      assert.equal(args[args.indexOf('-R') + 1], `=certificate leaf = H"${certificateSha1}"`)
+      const name = path.basename(args.at(-1))
+      if (name === unsignedFile) throw new Error(`${name}: test-requirement: code failed to satisfy specified code requirement(s)`)
+      verifiedFiles.push(name)
+      return { stdout: '' }
+    }
     if (command === '/usr/bin/codesign' && args[0] === '--verify') return { stdout: '' }
     if (command === '/usr/bin/codesign' && args.includes('--entitlements')) {
       const keys = isHelperTarget(args.at(-1)) ? helperEntitlements : entitlements
@@ -1112,12 +1131,36 @@ for (const key of UNUSED_ELECTRON_USAGE_DESCRIPTION_KEYS) {
   })
 }
 
-test('the packaged Info.plist check names exactly the microphone, camera and audio capture descriptions', () => {
+// Electron's English sentence would still bring up a prompt that works, so only
+// the text itself shows that the packaging config's Chinese one reached the bundle.
+for (const [label, description] of [
+  ["still carries Electron's English microphone description", 'This app needs access to the microphone'],
+  ['has no microphone description at all', undefined],
+]) {
+  test(`rejects a signed free ZIP whose Info.plist ${label}`, async (t) => {
+    const fixture = await createInspectableZipFixture(t, {
+      infoPlist: {
+        CFBundleIdentifier: 'com.xingmang.ai.manager',
+        CFBundleShortVersionString: '1.2.3',
+        CFBundleVersion: '1.2.3',
+        ...(description ? { NSMicrophoneUsageDescription: description } : {}),
+      },
+      linkFramework: false,
+    })
+    await assert.rejects(() => verifyZipApplication(fixture.zipPath, 'arm64', {
+      expectedCertificateSha256: crypto.createHash('sha256').update(fixture.certificate).digest('hex'),
+      expectedVersion: '1.2.3',
+      codexhostManifest: fixture.codexhostManifest,
+      commandRunner: inspectableZipCommandRunner(fixture.sourceApp, fixture.certificate, fixture.infoPlist),
+    }), /NSMicrophoneUsageDescription/)
+  })
+}
+
+test('the packaged Info.plist check names exactly the camera and audio capture descriptions', () => {
   // Bluetooth stays on purpose: Web Bluetooth reaches CoreBluetooth without
   // passing the session permission handler, and with no description macOS
   // would end the whole app instead of asking (electron-builder.config.cjs).
   assert.deepEqual(UNUSED_ELECTRON_USAGE_DESCRIPTION_KEYS, [
-    'NSMicrophoneUsageDescription',
     'NSCameraUsageDescription',
     'NSAudioCaptureUsageDescription',
   ])
@@ -1604,6 +1647,7 @@ test('macOS ZIP integration rejects an extracted unsigned application', {
     '<key>CFBundleIdentifier</key><string>com.xingmang.ai.manager</string>',
     '<key>CFBundleShortVersionString</key><string>1.2.3</string>',
     '<key>CFBundleVersion</key><string>1.2.3</string>',
+    `<key>NSMicrophoneUsageDescription</key><string>${MICROPHONE_USAGE_DESCRIPTION}</string>`,
     '</dict></plist>',
   ].join('\n'))
   fs.writeFileSync(path.join(appDirectory, 'Contents', 'MacOS', 'Fixture'), '#!/bin/sh\n')
@@ -1790,6 +1834,9 @@ for (const [label, overrides, expected] of [
   ['raw codexhost vendor source', { includeCodexhostVendorSource: true }, /不应包含未编译源码/],
   ['native codexhost SDK binaries', { includeCodexhostNativeSdk: true }, /禁止携带平台原生 SDK 二进制/],
   ['missing codexhost third-party notices', { omitCodexhostNotices: true }, /CodexHost 必需声明/],
+  ['a speech recognizer in the classic package', { speechEngineTarget: 'darwin-arm64' }, /经典界面/],
+  ['a 1.0 package without its speech recognizer', { packageUi: '1.0' }, /语音识别库缺/],
+  ['the speech recognizer of the other architecture', { packageUi: '1.0', speechEngineTarget: 'darwin-x64' }, /语音识别库缺 .*darwin-arm64/],
 ]) {
   test('macOS packaged resources ' + (expected ? 'reject ' : 'accept ') + label, async (t) => {
     const fixture = await createInspectableZipFixture(t, { ...overrides, linkFramework: false })
@@ -1808,3 +1855,20 @@ for (const [label, overrides, expected] of [
     assert.equal(result.orcaWorkbenchFiles, 2)
   })
 }
+
+test('every native file of the packaged speech recognizer has to carry the certificate of the application', async (t) => {
+  // The seal of the application covers their bytes, not their own signatures, and the upstream files
+  // arrive with an ad-hoc one, so a file the signing step skipped would pass every other check here.
+  const fixture = await createInspectableZipFixture(t, { packageUi: '1.0', speechEngineTarget: 'darwin-arm64', linkFramework: false })
+  const verifiedFiles = []
+  const verify = (runnerOptions) => verifyZipApplication(fixture.zipPath, 'arm64', {
+    expectedCertificateSha256: crypto.createHash('sha256').update(fixture.certificate).digest('hex'),
+    expectedVersion: '1.2.3',
+    codexhostManifest: fixture.codexhostManifest,
+    commandRunner: inspectableZipCommandRunner(fixture.sourceApp, fixture.certificate, fixture.infoPlist, runnerOptions),
+  })
+  const result = await verify({ verifiedFiles })
+  assert.ok(result.speechEngineFiles > 0)
+  assert.deepEqual(verifiedFiles.sort(), ['koffi.node', 'libggml.0.dylib', 'libtranscribe.dylib'])
+  await assert.rejects(verify({ unsignedFile: 'libggml.0.dylib' }), /libggml\.0\.dylib/)
+})

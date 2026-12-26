@@ -16,6 +16,7 @@ const { buildReleaseCopyright } = require('./scripts/release-copyright.cjs')
 const { feedReleaseNotes } = require('./scripts/extract-release-notes.cjs')
 const { NOTICES_FILE_NAME, OUTPUT_DIRECTORY_NAME: THIRD_PARTY_DIRECTORY, copyMacElectronLicenses } = require('./scripts/third-party-notices.cjs')
 const macDmgLayout = require('./scripts/macos-dmg-layout.cjs')
+const { stageSpeechEngine } = require('./scripts/stage-speech-engine.cjs')
 const accelerationBundle = resolveAccelerationBundleResources(process.env.XINGMANG_ACCELERATION_BUNDLE_DIR)
 
 // 哪个站的包（yoyo 2026-12-03 选「两包」）：不写是星芒站那套，跟以前一样；XINGMANG_PACKAGE_SITE=api 是历史站那套。
@@ -223,23 +224,25 @@ const macPrivacyUsageDescriptions = {
   NSDownloadsFolderUsageDescription: '你放在“下载”里的项目，星芒要读得到才能帮你用 AI 工具打开。',
   NSRemovableVolumesUsageDescription: '你放在 U 盘、移动硬盘上的项目，星芒要读得到才能帮你用 AI 工具打开。',
   NSNetworkVolumesUsageDescription: '你放在共享盘上的项目，星芒要读得到才能帮你用 AI 工具打开。',
+  NSMicrophoneUsageDescription: '语音输入要用麦克风。你说的话只在这台 Mac 上识别，不会传出去。',
 }
 
 // Electron 自带的 Info.plist 写着麦克风、摄像头、录音、蓝牙五条英文用途说明（「This app needs
 // access to the microphone」这类），electron-builder 只往里合并不删，值写成 null 的键它才删
-// （26.15.3 的 macPackager.js applyCommonInfo）。星芒用不到的三条在这里删掉（SP-2）：
-// - 麦克风、摄像头、录音：主窗口和画布共用的会话把 media 一律拒（main.ts 的权限白名单），付款、
-//   开票窗口什么都拒，也没设 setDisplayMediaRequestHandler，网页碰不到这几样设备，Chromium
-//   就不会去问系统；主进程也没有 desktopCapturer、systemPreferences.askForMediaAccess。
-// - 删了以后谁碰这几样设备，macOS 不弹询问框，直接结束碰它的那个进程。所以以后要加语音输入、
-//   拍照这类功能，放开 main.ts 那张白名单的同一个改动里，必须把中文说明加回这里。星芒直接拉起
-//   的子进程（手机遥控的 codex app-server，以及它跑的命令和客户配的 MCP）也算在星芒头上；
-//   Codex 自己的命令在沙箱里碰不到这些设备，沙箱外的那部分以前是弹英文询问框，现在是被结束。
+// （26.15.3 的 macPackager.js applyCommonInfo）。星芒用不到的两条在这里删掉（SP-2），麦克风那条
+// 换成上面的中文（语音输入要用，2026-12-26 用户同意）：
+// - 摄像头、录音：主窗口和画布共用的会话把 media 一律拒（main.ts 的权限白名单，麦克风在那里也照旧
+//   拒，只有听写时那个看不见的录音窗口用自己单独的分区拿得到），付款、开票窗口什么都拒，也没设
+//   setDisplayMediaRequestHandler，网页碰不到这两样设备，Chromium 就不会去问系统；主进程也没有
+//   desktopCapturer。
+// - 删了以后谁碰这两样设备，macOS 不弹询问框，直接结束碰它的那个进程。所以以后要加拍照这类功能，
+//   放开权限的同一个改动里，必须把中文说明加回上面那张表。星芒直接拉起的子进程（手机遥控的 codex
+//   app-server，以及它跑的命令和客户配的 MCP）也算在星芒头上：它们碰这两样是被结束，碰麦克风则会
+//   弹上面那句中文，客户点了允许才拿得到。
 // - 蓝牙两条留着：网页蓝牙（navigator.bluetooth.requestDevice）不过权限白名单，Electron 45
 //   的 MayUseBluetooth 恒为 true，Chromium 在发现没人接 select-bluetooth-device 之前已经建了
 //   CBCentralManager。删掉说明，任何窗口里的网页点一下就能让整个星芒被系统结束。
 const macUnusedElectronUsageDescriptions = {
-  NSMicrophoneUsageDescription: null,
   NSCameraUsageDescription: null,
   NSAudioCaptureUsageDescription: null,
 }
@@ -402,7 +405,21 @@ module.exports = {
   // Windows 这一步只读 win-unpacked：列出安装包自己带的顶层条目，写成 build/installer.nsh
   // 要 !include 的名单。安装程序只把名单上的记进清单，客户自己放进安装目录的文件升级、卸载
   // 都不动（11-18 复核 D05）。名单写不出来就让打包失败，installer.nsh 少了它也编译不过。
+  //
+  // 语音输入的识别库也在这一步放进 resources/node_modules，只有 1.0 的包带（scripts/stage-speech-engine.cjs）。
+  // 要排在最前面：Linux 的权限收口得管到它，Mac 在这一步之后才签名，里面的 .dylib 和 .node 由
+  // @electron/osx-sign 从最深一层起逐个签上，再签整个应用，跟 Electron 自己的原生文件一样。
   afterPack: async (context) => {
+    if (packageUi === '1.0') {
+      const engine = await stageSpeechEngine({
+        projectRoot: __dirname,
+        resourcesDirectory: context.packager.getResourcesDir(context.appOutDir),
+        platform: context.electronPlatformName,
+        arch: Arch[context.arch],
+      })
+      const runtimeNote = engine.windowsRuntime ? `，带微软 VC++ 运行库 ${engine.windowsRuntime}` : ''
+      console.log(`  • 语音识别库 ${engine.packages.map(({ name, version, downloaded }) => `${name}@${version}${downloaded ? '（按锁文件从 npm 取）' : ''}`).join('、')}，${engine.files} 个文件 ${(engine.bytes / 1024 / 1024).toFixed(1)} MB${runtimeNote}`)
+    }
     if (context.electronPlatformName === 'win32') {
       writePackageEntriesInclude({
         appOutDir: context.appOutDir,
@@ -448,7 +465,7 @@ module.exports = {
     fileAssociations: [{ ext: canvasProjectExtension, name: canvasProjectTypeName, role: 'Editor', rank: 'Owner' }],
     // macOS 第一次碰「文稿」「桌面」「下载」、U 盘、共享盘时弹的隐私询问框，标题是系统写的，
     // 下面那行说明取这几项；不写就只有「不允许」「好」两个按钮，客户不知道为什么要给（已知34）。
-    // 后面那三个 null 是删掉 Electron 自带的英文说明，理由见 macUnusedElectronUsageDescriptions。
+    // 后面那两个 null 是删掉 Electron 自带的英文说明，理由见 macUnusedElectronUsageDescriptions。
     extendInfo: { ...macPrivacyUsageDescriptions, ...macUnusedElectronUsageDescriptions },
     // 同上面的 electronLanguages，换成 .lproj 的写法：下划线，en-US 在盘上就叫 en。带
     // _FEMININE 这类后缀的是 Chromium 按语法性别分出来的目录，这三种语言的都只是 18 字节的
