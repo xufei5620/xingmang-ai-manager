@@ -29,11 +29,16 @@ export function ConnectServerDialog({ onConnect, onClose }: ConnectServerDialogP
     inFlight.current = true
     setSubmitting(true)
     setError(null)
-    const problem = await onConnect(connection)
-    inFlight.current = false
-    setSubmitting(false)
-    if (problem === null) onClose()
-    else setError({ field: 'url', message: problem })
+    try {
+      const problem = await onConnect(connection)
+      if (problem === null) onClose()
+      else setError({ field: 'url', message: problem })
+    } catch {
+      setError({ field: 'url', message: '没有收到结果，请先在“我的”里查看是否已连接' })
+    } finally {
+      inFlight.current = false
+      setSubmitting(false)
+    }
   }
 
   return (

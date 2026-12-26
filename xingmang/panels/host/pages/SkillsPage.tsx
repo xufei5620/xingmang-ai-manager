@@ -50,6 +50,7 @@ export function toExtensionItem(item: SkillItem): ExtensionItem {
 }
 
 export function toExtensionsState(overview: SkillsOverview | null, loadError: string | null): ExtensionsState {
+  // 成套的内容还没有核实过，先不列。
   if (overview?.ready) return { status: 'ready', items: overview.items.map(toExtensionItem), bundles: [], problems: overview.problems }
   return loadError === null ? { status: 'loading' } : { status: 'failed', message: loadError }
 }
@@ -103,7 +104,7 @@ export async function connectServer(api: Pick<SkillsApi, 'connectServer'>, conne
   }
 }
 
-function SkillsHostPage({ domains, showToast }: HostPageProps<'skills'>) {
+function SkillsHostPage({ domains, showToast, fillComposer }: HostPageProps<'skills'>) {
   const api = domains.skills
   const [overview, setOverview] = useState<SkillsOverview | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
@@ -129,10 +130,10 @@ function SkillsHostPage({ domains, showToast }: HostPageProps<'skills'>) {
         else act(() => api.refresh())
       }}
       onAdd={(itemId) => act(() => api.addItem({ itemId }))}
-      // 成套添加还没有核实过的内容，不会显示出来。
-      onAddBundle={() => undefined}
+      onAddTogether={(itemIds) => { for (const itemId of itemIds) act(() => api.addItem({ itemId })) }}
       onToggle={(itemId, installIds, enabled) => act(() => api.setEnabled({ itemId, installIds, enabled }))}
       onRemove={(itemId, installIds) => act(() => api.removeItem({ itemId, installIds }))}
+      onUseExample={fillComposer}
       onImportFolder={canCustomize ? () => act(() => api.importSkill({ from: 'folder' })) : undefined}
       onImportArchive={canCustomize ? () => act(() => api.importSkill({ from: 'archive' })) : undefined}
       onConnectServer={canCustomize ? (connection) => connectServer(api, connection) : undefined}

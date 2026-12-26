@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Button, Switch } from '../../ui/controls'
 import { Dialog } from '../../ui/Dialog'
 import { Icon } from '../../ui/Icon'
@@ -32,6 +32,11 @@ function RemoveDialog({ item, installIds, onRemove, onClose }: { item: Extension
 
 export function ExtensionDetail({ item, onAdd, onToggle, onRemove, onUseExample, onClose }: ExtensionDetailProps) {
   const [removing, setRemoving] = useState<ReadonlyArray<string> | null>(null)
+  const close = useRef<HTMLButtonElement>(null)
+  // 点过的“添加”“移除”会从弹窗里消失，光标跟着没了，Esc 就关不掉弹窗。这时把它放回关闭按钮上。
+  useEffect(() => {
+    if (document.activeElement === document.body) close.current?.focus({ preventScroll: true })
+  })
   const added = item.installs.length > 0
   const removable = removableInstalls(item)
   const canAdd = item.addsTo.length > 0
@@ -40,7 +45,7 @@ export function ExtensionDetail({ item, onAdd, onToggle, onRemove, onUseExample,
 
   return (
     <Dialog label={item.name} width={660} topPercent={16.67} className="plugins-detail" closeOnScrim onClose={onClose}>
-      <button type="button" className="plugins-close" title="关闭 Esc" aria-label="关闭" onClick={onClose}><Icon name="x" size={19} /></button>
+      <button ref={close} type="button" className="plugins-close" title="关闭 Esc" aria-label="关闭" onClick={onClose}><Icon name="x" size={19} /></button>
       <header>
         <ExtensionArtwork art={item.art} size={74} />
         <div><h1>{item.name}</h1><span>{item.summary}</span>{item.publisher && <small>{item.publisher}</small>}</div>
@@ -53,7 +58,7 @@ export function ExtensionDetail({ item, onAdd, onToggle, onRemove, onUseExample,
       )}
       {item.examples.length > 0 && (
         <>
-          <h2 className="examples">示例</h2>
+          <h2 className="plugins-examples-title">示例</h2>
           <div className="plugins-examples">
             {item.examples.map((text) => onUseExample
               ? <button key={text} type="button" onClick={() => onUseExample(text)}><span>{text}</span><Icon name="arrow-up-right" size={17} /></button>
@@ -79,9 +84,9 @@ export function ExtensionDetail({ item, onAdd, onToggle, onRemove, onUseExample,
       <footer>
         {added && <span className="plugins-added"><Icon name="circle-check" size={18} />已添加</span>}
         <span className="xm-spacer" />
-        {added && removable.length > 0 && <Button className="remove" disabled={item.busy} onClick={() => setRemoving(removable)}>{removable.length > 1 ? '全部移除' : '移除'}</Button>}
+        {added && removable.length > 0 && <Button className="plugins-remove-button" disabled={item.busy} onClick={() => setRemoving(removable)}>{removable.length > 1 ? '全部移除' : '移除'}</Button>}
         {!added && !canAdd && <span className="plugins-unavailable">请先在“AI 智能体”中安装能使用它的工具</span>}
-        {canAdd && <Button variant="primary" className="add" disabled={item.busy} onClick={onAdd}>{addLabel(item)}</Button>}
+        {canAdd && <Button variant="primary" className="plugins-add-button" disabled={item.busy} onClick={() => { close.current?.focus({ preventScroll: true }); onAdd() }}>{addLabel(item)}</Button>}
       </footer>
       {removing && <RemoveDialog item={item} installIds={removing} onClose={() => setRemoving(null)} onRemove={() => { setRemoving(null); onRemove(removing) }} />}
     </Dialog>

@@ -69,7 +69,7 @@
 .plugins-detail > header small { display: block; margin-top: 2px; font-size: 13px; color: var(--ink-3); }
 /* 跟界面稿一样：详情里的小标题是 20，不是 16 */
 .plugins-detail > h2 { margin: 28px 0 10px; font-size: 16px; }
-.plugins-detail > h2.examples { margin: 22px 0 11px; }
+.plugins-detail > h2.plugins-examples-title { margin: 22px 0 11px; }
 .plugins-detail > ul { list-style: none; padding: 0; }
 .plugins-detail > ul > li { display: flex; align-items: center; gap: 11px; min-height: 36px; }
 .plugins-detail > ul svg { color: var(--success); }
@@ -87,8 +87,8 @@
 .plugins-installs small { display: block; font-size: 13px; color: var(--ink-3); }
 .plugins-caution { font-size: 14px; line-height: 1.65; color: var(--ink-2); }
 .plugins-detail > footer { display: flex; align-items: center; gap: 10px; margin-top: 28px; }
-.plugins-detail > footer .remove { height: 40px; }
-.plugins-detail > footer .add { height: 44px; padding: 0 26px; font-size: 15px; }
+.plugins-detail > footer .plugins-remove-button { height: 40px; }
+.plugins-detail > footer .plugins-add-button { height: 44px; padding: 0 26px; font-size: 15px; }
 .plugins-added { display: flex; align-items: center; gap: 7px; font-weight: 500; color: var(--success); }
 .plugins-unavailable { font-size: 14px; color: var(--ink-3); }
 
@@ -96,6 +96,15 @@
 .plugins-remove p { margin-top: 8px; color: var(--ink-2); }
 .plugins-connect .xm-field:first-of-type { margin-top: 18px; }
 .plugins-connect form > p { font-size: 14px; color: var(--ink-3); }
+
+.xm-dialog.plugins-look-first { padding: 28px 28px 24px; }
+.plugins-look { display: flex; flex-direction: column; gap: 9px; margin-top: 16px; }
+.plugins-look > button { display: flex; align-items: center; gap: 14px; padding: 11px 14px; border-radius: 13px; background: var(--fill); text-align: left; transition: .15s; }
+.plugins-look > button:hover { background: var(--selected); }
+.plugins-look-text { flex: 1; min-width: 0; }
+.plugins-look b { display: block; font-weight: 500; }
+.plugins-look small { display: block; font-size: 13px; line-height: 1.55; color: var(--ink-2); }
+.plugins-look svg { flex: none; color: var(--ink-3); }
 
 @container xm-main (max-width: 940px) {
   .plugins-grid { grid-template-columns: repeat(2, 1fr); }

@@ -21,6 +21,7 @@ function draw(state: InviteState): string {
       onSaveImage={doNothingLater}
       onImageFailed={doNothing}
       onTransfer={async () => ({ status: 'done' })}
+      onTransferLost={doNothing}
       onReload={doNothing}
     />,
   )

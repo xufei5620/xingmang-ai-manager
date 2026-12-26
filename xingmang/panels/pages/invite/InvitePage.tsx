@@ -31,12 +31,16 @@ export interface InvitePageProps {
   onCopyLink(): void
   onCopyImage(image: Blob): Promise<void>
   onSaveImage(image: Blob): Promise<void>
-  /** 图片没画出来，或者选的文件不是图片。 */
+  /** 图片没画出来、没复制成、没保存成，或者选的文件不是图片。 */
   onImageFailed(message: string): void
   onTransfer(request: TransferRequest): Promise<TransferOutcome>
+  /** 转入的请求抛错：弹窗已经关掉，这里提示客户核对余额，并重新读取。 */
+  onTransferLost(): void
   onReload(): void
 }
 
+export const imageNotCopied = '图片没有复制成功，请重试'
+export const imageNotSaved = '图片没有保存成功，请重试'
 const uploadTypes = ['image/png', 'image/jpeg', 'image/webp']
 
 const emptySummary: InviteSummary = {
@@ -57,7 +61,7 @@ function RewardCard({ state, summary, onTransfer, onReload }: { state: InviteSta
   return (
     <section className="invite-reward" aria-label="返利" aria-busy={state.status === 'loading'}>
       <div className="invite-available">
-        <span><small>可用返利</small><b className={ready && canTransfer(summary) ? undefined : 'empty'}>{value(formatReward(summary.availableReward))}</b></span>
+        <span><small>可用返利</small><b className={ready && canTransfer(summary) ? undefined : 'invite-nothing'}>{value(formatReward(summary.availableReward))}</b></span>
         {state.status === 'failed'
           ? <Button onClick={onReload}><Icon name="refresh-cw" size={16} />重新读取</Button>
           : ready && <Button variant={canTransfer(summary) ? 'primary' : 'plain'} disabled={!canTransfer(summary)} onClick={onTransfer}>{transferButtonLabel(summary)}</Button>}
@@ -107,13 +111,16 @@ export function InvitePage(props: InvitePageProps) {
   const picture = backgroundPicture(background)
   const canShare = code !== null && qr !== null && !working
 
-  async function shareImage(send: (image: Blob) => Promise<void>) {
+  async function shareImage(send: (image: Blob) => Promise<void>, failedText: string) {
     if (code === null || qr === null || working) return
     setWorking(true)
+    let problem = '图片生成失败，请重试'
     try {
-      await send(await drawInviteImage({ background, text, name, avatarUrl, code, qr }))
+      const image = await drawInviteImage({ background, text, name, avatarUrl, code, qr })
+      problem = failedText
+      await send(image)
     } catch {
-      props.onImageFailed('图片生成失败，请重试')
+      props.onImageFailed(problem)
     } finally {
       setWorking(false)
     }
@@ -162,7 +169,7 @@ export function InvitePage(props: InvitePageProps) {
                 {inviteBackgrounds.map(({ id, label }) => (
                   <button key={id} type="button" role="radio" aria-checked={background.kind === 'scene' && background.id === id} aria-label={label} title={label} style={{ backgroundImage: `url("${sceneImages[id].dayThumbnail}")` }} onClick={() => setBackground({ kind: 'scene', id })} />
                 ))}
-                <button type="button" className={customUrl ? 'custom' : 'upload'} role={customUrl ? 'radio' : undefined} aria-checked={customUrl ? true : undefined} title="上传图片" aria-label="上传图片" style={customUrl ? { backgroundImage: `url("${customUrl}")` } : undefined} onClick={() => upload.current?.click()}>
+                <button type="button" className={customUrl ? undefined : 'invite-upload'} role={customUrl ? 'radio' : undefined} aria-checked={customUrl ? true : undefined} title="上传图片" aria-label="上传图片" style={customUrl ? { backgroundImage: `url("${customUrl}")` } : undefined} onClick={() => upload.current?.click()}>
                   {!customUrl && <Icon name="plus" size={20} />}
                 </button>
                 <input ref={upload} type="file" hidden accept={uploadTypes.join(',')} onChange={(event) => { chooseFile(event.target.files?.[0]); event.target.value = '' }} />
@@ -174,8 +181,8 @@ export function InvitePage(props: InvitePageProps) {
               </label>
               <span className="xm-spacer" />
               <div className="invite-actions">
-                <Button variant="primary" disabled={!canShare} onClick={() => void shareImage(props.onCopyImage)}><Icon name="copy" size={17} />复制图片</Button>
-                <Button disabled={!canShare} onClick={() => void shareImage(props.onSaveImage)}><Icon name="download" size={17} />保存</Button>
+                <Button variant="primary" disabled={!canShare} onClick={() => void shareImage(props.onCopyImage, imageNotCopied)}><Icon name="copy" size={17} />复制图片</Button>
+                <Button disabled={!canShare} onClick={() => void shareImage(props.onSaveImage, imageNotSaved)}><Icon name="download" size={17} />保存</Button>
               </div>
             </div>
           </section>
@@ -189,6 +196,10 @@ export function InvitePage(props: InvitePageProps) {
           initialText={props.initialTransfer?.text}
           initialError={props.initialTransfer?.error}
           onTransfer={props.onTransfer}
+          onLost={() => {
+            setTransferOpen(false)
+            props.onTransferLost()
+          }}
           onClose={() => setTransferOpen(false)}
         />
       )}

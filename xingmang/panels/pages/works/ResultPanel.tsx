@@ -36,18 +36,18 @@ export function ResultPanel({ preview, files, process, onAddToApps, onOpenApp, o
   const [chosen, setChosen] = useState<ResultTab>('preview')
   const tab = tabs.find(({ value }) => value === chosen)?.value ?? tabs[0].value
   return (
-    <section className="work-result" aria-label="成果">
-      <div className="work-result-bar">
+    <section className="works-result" aria-label="成果">
+      <div className="works-result-bar">
         <Segmented label="看什么" options={tabs} value={tab} onChange={(next) => setChosen(next)} />
         <span className="xm-spacer" />
         {tab === 'preview' && onOpenApp && <Button variant="quiet" onClick={onOpenApp}><Icon name="layout-grid" size={16} />打开应用</Button>}
         {tab === 'preview' && !onOpenApp && onAddToApps && <Button variant="quiet" onClick={onAddToApps}><Icon name="layout-grid" size={16} />添加到应用中心</Button>}
-        {onOpenFolder && <Button className="folder" onClick={onOpenFolder}><Icon name="folder-open" size={16} />打开文件夹</Button>}
+        {onOpenFolder && <Button className="works-folder" onClick={onOpenFolder}><Icon name="folder-open" size={16} />打开文件夹</Button>}
       </div>
-      {tab === 'preview' && <div className="work-result-preview">{preview}</div>}
-      {tab === 'process' && <div className="work-result-list">{process}</div>}
+      {tab === 'preview' && <div className="works-result-preview">{preview}</div>}
+      {tab === 'process' && <div className="works-result-list">{process}</div>}
       {tab === 'files' && (
-        <div className="work-result-list">
+        <div className="works-result-list">
           {files.map(({ id, name, folder, changedLabel }) => (
             <button key={id} type="button" className="xm-menu-row" onClick={() => onOpenFile(id)}><Icon name={folder ? 'folder' : 'file'} size={17} /><span className="xm-nowrap">{name}</span><span className="xm-spacer" />{changedLabel && <small>{changedLabel}</small>}</button>
           ))}

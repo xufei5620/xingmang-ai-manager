@@ -8,7 +8,8 @@ import { ScrollArea } from '../../ui/ScrollArea'
 import { ConnectServerDialog } from './ConnectServerDialog'
 import { ExtensionArtwork } from './ExtensionArtwork'
 import { ExtensionDetail } from './ExtensionDetail'
-import { addedItems, categoryPreviewCount, combinedSwitch, filledCategories, installsToToggle, listedItems, searchItems, visibleTabs } from './plugins-state'
+import { LookFirstDialog } from './LookFirstDialog'
+import { addedItems, categoryPreviewCount, combinedSwitch, filledCategories, installsToToggle, listedItems, planBundle, reasonToLook, searchItems, visibleTabs } from './plugins-state'
 import type { ExtensionBundle, ExtensionItem, ExtensionsState, PluginCategoryId, PluginsTab, ServerConnection } from './types'
 import './plugins.css'
 
@@ -18,7 +19,8 @@ export interface PluginsPageProps {
   initialItemId?: string
   onReload(): void
   onAdd(itemId: string): void
-  onAddBundle(bundleId: string): void
+  /** 成套添加。只有不用先看什么、可以直接加的那几个。 */
+  onAddTogether(itemIds: ReadonlyArray<string>): void
   onToggle(itemId: string, installIds: ReadonlyArray<string>, enabled: boolean): void
   onRemove(itemId: string, installIds: ReadonlyArray<string>): void
   /** 下面几个没接通就不传，菜单里那一行跟着不出现。 */
@@ -68,12 +70,15 @@ export function PluginsPage(props: PluginsPageProps) {
   const [category, setCategory] = useState<PluginCategoryId | null>(null)
   const [query, setQuery] = useState('')
   const [openItemId, setOpenItemId] = useState<string | null>(props.initialItemId ?? null)
+  const [lookBundleId, setLookBundleId] = useState<string | null>(null)
   const [menuOpen, setMenuOpen] = useState(false)
   const [connecting, setConnecting] = useState(false)
   const customize = useRef<HTMLButtonElement>(null)
   // 选过的那一页可能因为没有推荐内容不在了，退回第一页，不留一块空白。
   const tab = tabs.find(({ value }) => value === chosenTab)?.value ?? tabs[0].value
   const openItem = items.find(({ id }) => id === openItemId)
+  const lookBundle = state.status === 'ready' ? state.bundles.find(({ id }) => id === lookBundleId) : undefined
+  const toLook = lookBundle ? planBundle(lookBundle, items).toLook : []
   const canCustomize = Boolean(onCreateByConversation || onImportFolder || onImportArchive || onConnectServer)
 
   function pickFromMenu(run: () => void) {
@@ -83,8 +88,15 @@ export function PluginsPage(props: PluginsPageProps) {
 
   /** 有要先看的话，或者还要选文件夹，就先打开详情。 */
   function add(item: ExtensionItem) {
-    if (item.caution || item.needsFolder || item.addsTo.length === 0) setOpenItemId(item.id)
+    if (reasonToLook(item) !== null) setOpenItemId(item.id)
     else props.onAdd(item.id)
+  }
+
+  /** 不用看什么的一起加上，剩下的列出来，由客户看过再一个个加。 */
+  function addBundle(bundle: ExtensionBundle) {
+    const plan = planBundle(bundle, items)
+    if (plan.ready.length > 0) props.onAddTogether(plan.ready)
+    if (plan.toLook.length > 0) setLookBundleId(bundle.id)
   }
 
   function addAction(item: ExtensionItem) {
@@ -129,7 +141,7 @@ export function PluginsPage(props: PluginsPageProps) {
         {current && grid(listed.filter((item) => item.category === current.id), addAction)}
         {!current && bundles.length > 0 && (
           <div className="plugins-grid">
-            {bundles.map((bundle) => <BundleCard key={bundle.id} bundle={bundle} items={items} onOpen={setOpenItemId} onAdd={() => props.onAddBundle(bundle.id)} />)}
+            {bundles.map((bundle) => <BundleCard key={bundle.id} bundle={bundle} items={items} onOpen={setOpenItemId} onAdd={() => addBundle(bundle)} />)}
           </div>
         )}
         {!current && categories.map(({ id, title }) => (
@@ -182,6 +194,7 @@ export function PluginsPage(props: PluginsPageProps) {
           </div>
         </Popover>
       )}
+      {toLook.length > 0 && !openItem && <LookFirstDialog entries={toLook} onOpen={setOpenItemId} onClose={() => setLookBundleId(null)} />}
       {openItem && (
         <ExtensionDetail
           item={openItem}

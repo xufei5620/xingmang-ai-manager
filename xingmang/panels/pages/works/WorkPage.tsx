@@ -27,14 +27,14 @@ export interface WorkPageProps {
 
 export function WorkPage({ back, title, icon, background, state, onContinue, onReload, children }: WorkPageProps) {
   return (
-    <div className="work-page">
+    <div className="works-page">
       <PageHeader back={back} media={<AppTile icon={icon} background={background} size={28} />} title={title}>
         {onContinue && <Button onClick={onContinue}><Icon name="message-circle" size={16} />继续编辑</Button>}
       </PageHeader>
-      <div className="work-frame">
+      <div className="works-frame">
         {state.status !== 'failed' && children}
-        {state.status === 'opening' && <div className="work-message" role="status"><span className="work-busy"><Icon name="loader-circle" size={22} /></span><span>正在打开</span></div>}
-        {state.status === 'failed' && <div className="work-message" role="alert"><img src={emptyBird} height={150} alt="" /><b>{state.message}</b><Button onClick={onReload}><Icon name="refresh-cw" size={16} />重新打开</Button></div>}
+        {state.status === 'opening' && <div className="works-message" role="status"><span className="works-busy"><Icon name="loader-circle" size={22} /></span><span>正在打开</span></div>}
+        {state.status === 'failed' && <div className="works-message" role="alert"><img src={emptyBird} height={150} alt="" /><b>{state.message}</b><Button onClick={onReload}><Icon name="refresh-cw" size={16} />重新打开</Button></div>}
       </div>
     </div>
   )

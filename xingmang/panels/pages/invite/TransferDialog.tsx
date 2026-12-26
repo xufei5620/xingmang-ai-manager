@@ -11,10 +11,12 @@ interface TransferDialogProps {
   initialText?: string
   initialError?: string
   onTransfer(request: TransferRequest): Promise<TransferOutcome>
+  /** 请求抛错，没等到结果。钱可能已经转了，弹窗由外面关掉，不留着让客户再点一次。 */
+  onLost(): void
   onClose(): void
 }
 
-export function TransferDialog({ summary, balance, initialText, initialError = '', onTransfer, onClose }: TransferDialogProps) {
+export function TransferDialog({ summary, balance, initialText, initialError = '', onTransfer, onLost, onClose }: TransferDialogProps) {
   const whole = wholeAmountText(summary.availableReward)
   const [typed, setTyped] = useState(initialText ?? whole)
   const [error, setError] = useState(initialError)
@@ -38,11 +40,16 @@ export function TransferDialog({ summary, balance, initialText, initialError = '
     inFlight.current = true
     setSubmitting(true)
     setError('')
-    const outcome = await onTransfer(request)
-    inFlight.current = false
-    setSubmitting(false)
-    if (outcome.status === 'done') onClose()
-    else setError(outcome.message)
+    try {
+      const outcome = await onTransfer(request)
+      if (outcome.status === 'done') onClose()
+      else setError(outcome.message)
+    } catch {
+      onLost()
+    } finally {
+      inFlight.current = false
+      setSubmitting(false)
+    }
   }
 
   return (

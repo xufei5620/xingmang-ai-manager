@@ -6,6 +6,7 @@ import { HomePage } from '../pages/home/HomePage'
 import type { HeroPreferences } from '../pages/home/types'
 import { useToast } from '../ui/Toast'
 import { readXingmangUiBridge, type XingmangUiBridgeApi } from './bridge'
+import { addToDraft } from './composer-draft'
 import {
   applyBalanceSnapshot,
   createInitialHostState,
@@ -160,6 +161,10 @@ export function HostApp(props: HostAppProps) {
             openFeatures,
             showToast,
             navigate: handleNavigate,
+            fillComposer: (offered) => {
+              setText((current) => addToDraft(current, offered))
+              setActiveId('home')
+            },
           })}
         </Fragment>
       ) : <HomePage

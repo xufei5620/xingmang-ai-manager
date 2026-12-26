@@ -75,4 +75,26 @@ export default function register({ check, open }) {
     await page.locator('.invite-backgrounds input').setInputFiles({ name: 'notes.txt', mimeType: 'text/plain', buffer: Buffer.from('hello') })
     await page.locator('.xm-toast', { hasText: '请选择 PNG、JPG 或 WebP 图片' }).waitFor()
   })
+
+  check('a transfer that gets no answer closes the dialog instead of inviting a second try', async (page) => {
+    await openInvite('邀请好友_请求没有结果')
+    await page.getByRole('button', { name: '转入余额', exact: true }).click()
+    const dialog = page.getByRole('dialog', { name: '转入余额' })
+    await dialog.getByRole('button', { name: '转入', exact: true }).click()
+    await dialog.waitFor({ state: 'detached' })
+    await page.locator('.xm-toast', { hasText: '没收到结果，返利可能已经转入，请核对余额' }).waitFor()
+    assert.equal(await page.getByRole('button', { name: '复制图片' }).isEnabled(), true)
+  })
+
+  check('a picture that could not be copied or saved is not called a failed picture', async (page) => {
+    await openInvite('邀请好友_请求没有结果')
+    for (const [name, text] of [['复制图片', '图片没有复制成功，请重试'], ['保存', '图片没有保存成功，请重试']]) {
+      await page.getByRole('button', { name, exact: true }).click()
+      await page.locator('.xm-toast', { hasText: text }).waitFor()
+      assert.equal(await page.getByRole('button', { name, exact: true }).isEnabled(), true)
+    }
+    await page.evaluate(() => { HTMLCanvasElement.prototype.toBlob = function (done) { done(null) } })
+    await page.getByRole('button', { name: '复制图片' }).click()
+    await page.locator('.xm-toast', { hasText: '图片生成失败，请重试' }).waitFor()
+  })
 }

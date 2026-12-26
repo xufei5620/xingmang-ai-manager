@@ -12,7 +12,7 @@ function draw(props: Partial<PluginsPageProps> = {}): string {
       state={{ status: 'ready', items: [...samplePlugins, ...sampleSkills], bundles: sampleBundles, problems: [] }}
       onReload={doNothing}
       onAdd={doNothing}
-      onAddBundle={doNothing}
+      onAddTogether={doNothing}
       onToggle={doNothing}
       onRemove={doNothing}
       {...props}

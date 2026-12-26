@@ -1,4 +1,4 @@
-import type { ExtensionItem, ExtensionsState, PluginCategoryId, PluginsTab, ServerConnection } from './types'
+import type { ExtensionBundle, ExtensionItem, ExtensionsState, PluginCategoryId, PluginsTab, ServerConnection } from './types'
 
 export const pluginCategories: ReadonlyArray<{ id: PluginCategoryId; label: string; title: string }> = [
   { id: 'office', label: '办公', title: '办公协作' },
@@ -70,6 +70,32 @@ export function addLabel({ installs, addsTo, busy, needsFolder }: Pick<Extension
   if (installs.length > 0) return `添加到 ${addsTo.join('、')}`
   if (busy) return '正在添加'
   return needsFolder ? '选择文件夹并添加' : '添加'
+}
+
+/** 添加之前要客户先看一眼的是什么。回 null 才能直接添加，单个加和成套加都照这一条。 */
+export function reasonToLook({ addsTo, caution, needsFolder }: Pick<ExtensionItem, 'addsTo' | 'caution' | 'needsFolder'>): string | null {
+  if (addsTo.length === 0) return '请先在“AI 智能体”中安装能使用它的工具'
+  if (caution) return caution
+  return needsFolder ? '添加时需要选择文件夹' : null
+}
+
+export interface BundlePlan {
+  /** 不用看什么，可以直接加的。 */
+  ready: ReadonlyArray<string>
+  /** 要客户看过再一个个加的。 */
+  toLook: ReadonlyArray<{ item: ExtensionItem; reason: string }>
+}
+
+/** 成套添加：已经有的不动，要先看的留给客户自己加。 */
+export function planBundle(bundle: Pick<ExtensionBundle, 'itemIds'>, items: ReadonlyArray<ExtensionItem>): BundlePlan {
+  const missing = items.filter(({ id, installs, busy }) => bundle.itemIds.includes(id) && installs.length === 0 && !busy)
+  return {
+    ready: missing.filter((item) => reasonToLook(item) === null).map(({ id }) => id),
+    toLook: missing.flatMap((item) => {
+      const reason = reasonToLook(item)
+      return reason === null ? [] : [{ item, reason }]
+    }),
+  }
 }
 
 /** 名字会写进工具自己的配置，工具只认这几种字符。返回一句话就是不对，返回对象就是能发出去的。 */

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { InvitesDomainService, InvitesSummary } from '../../../core/invites-contract'
-import { InvitePage as InviteView } from '../../pages/invite/InvitePage'
+import { imageNotCopied, imageNotSaved, InvitePage as InviteView } from '../../pages/invite/InvitePage'
 import type { InviteSummary, TransferOutcome, TransferRequest } from '../../pages/invite/types'
 import type { UiDomainApi } from '../bridge'
 import { defineHostPage, type HostPageProps } from './define'
@@ -32,25 +32,20 @@ export function toInviteSummary(summary: InvitesSummary, now: Date): InviteSumma
   }
 }
 
-/** 只有明确没转成的才留在弹窗里给客户改；说不准的关掉弹窗、说清楚，不留着让人再点一次。 */
+/**
+ * 只有明确没转成的才留在弹窗里给客户改；说不准的关掉弹窗、说清楚，不留着让人再点一次。
+ * 请求本身抛错也是说不准，照样往外抛，由页面关掉弹窗。
+ */
 export async function requestTransfer(
   api: Pick<InvitesApi, 'transferReward'>,
   request: TransferRequest,
   notify: (text: string) => void,
 ): Promise<TransferOutcome> {
-  try {
-    const result = await api.transferReward(request)
-    if (result.ok) {
-      notify('返利已转入余额')
-      return { status: 'done' }
-    }
-    if (result.error.code === 'TRANSFER_REJECTED' || result.error.code === 'INVALID_INPUT') {
-      return { status: 'rejected', message: result.error.customerMessage }
-    }
-    notify(result.error.customerMessage)
-  } catch {
-    notify('没收到结果，返利可能已经转入，请核对余额')
+  const result = await api.transferReward(request)
+  if (!result.ok && (result.error.code === 'TRANSFER_REJECTED' || result.error.code === 'INVALID_INPUT')) {
+    return { status: 'rejected', message: result.error.customerMessage }
   }
+  notify(result.ok ? '返利已转入余额' : result.error.customerMessage)
   return { status: 'done' }
 }
 
@@ -112,18 +107,22 @@ function InviteHostPage({ domains, dark, showToast, navigate }: HostPageProps<'i
       justJoined={justJoined}
       onCopyCode={() => { void share(() => api.copyCode(), '邀请码已复制', '没有复制成功，请再试一次') }}
       onCopyLink={() => { void share(() => api.copyLink(), '邀请链接已复制', '没有复制成功，请再试一次') }}
-      onCopyImage={(image) => share(async () => api.copyImage(await readImage(image)), '图片已复制', '图片没有复制成功，请再试一次')}
+      onCopyImage={(image) => share(async () => api.copyImage(await readImage(image)), '图片已复制', imageNotCopied)}
       onSaveImage={async (image) => {
         let saved = false
         const text = await shareResult(async () => {
           const result = await api.saveImage(await readImage(image))
           saved = result.ok && result.data.saved
           return result
-        }, null, '图片没有保存成功，请再试一次')
+        }, null, imageNotSaved)
         if (text ?? saved) showToast({ text: text ?? '图片已保存' })
       }}
       onImageFailed={(text) => showToast({ text })}
       onTransfer={(request) => requestTransfer(api, request, (text) => showToast({ text }))}
+      onTransferLost={() => {
+        showToast({ text: '没收到结果，返利可能已经转入，请核对余额' })
+        reload()
+      }}
       onReload={() => {
         setState({ status: 'loading' })
         reload()

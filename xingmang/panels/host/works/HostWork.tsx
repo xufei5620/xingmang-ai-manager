@@ -127,7 +127,7 @@ export function HostWork({ api, workId, kind, showToast, ...page }: HostWorkProp
 
   return (
     <WorkPage {...page} {...workLooks[kind]} state={state} onReload={reopen}>
-      <div ref={slot} className="work-slot" />
+      <div ref={slot} className="works-slot" />
     </WorkPage>
   )
 }

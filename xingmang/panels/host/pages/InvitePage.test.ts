@@ -26,12 +26,14 @@ describe('invite host page', () => {
       .mockResolvedValueOnce(refused('TRANSFER_REJECTED', '没有转入'))
       .mockResolvedValueOnce(refused('TRANSFER_UNCERTAIN', '可能已经转入'))
       .mockResolvedValueOnce(refused('ACCOUNT_SWITCHED', '账号已变化'))
-      .mockRejectedValueOnce(new Error('spawn EPERM'))
+      .mockRejectedValueOnce(new Error('connection lost'))
     const api = { transferReward }
     expect(await requestTransfer(api, { kind: 'all' }, notify)).toEqual({ status: 'done' })
     expect(await requestTransfer(api, { kind: 'all' }, notify)).toEqual({ status: 'rejected', message: '没有转入' })
-    for (let index = 0; index < 3; index += 1) expect(await requestTransfer(api, { kind: 'all' }, notify)).toEqual({ status: 'done' })
-    expect(notify.mock.calls.map(([text]) => text)).toEqual(['返利已转入余额', '可能已经转入', '账号已变化', '没收到结果，返利可能已经转入，请核对余额'])
+    for (let index = 0; index < 2; index += 1) expect(await requestTransfer(api, { kind: 'all' }, notify)).toEqual({ status: 'done' })
+    // 没等到结果的交给页面：关掉弹窗、提示核对余额、重新读取。
+    await expect(requestTransfer(api, { kind: 'all' }, notify)).rejects.toThrow()
+    expect(notify.mock.calls.map(([text]) => text)).toEqual(['返利已转入余额', '可能已经转入', '账号已变化'])
     expect(transferReward).toHaveBeenCalledTimes(5)
   })
 

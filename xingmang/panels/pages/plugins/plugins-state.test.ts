@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { samplePlugins, sampleSkills } from '../../fixtures/plugins'
-import { addLabel, addedItems, combinedSwitch, filledCategories, installsToToggle, readServerConnection, removableInstalls, searchItems, visibleTabs } from './plugins-state'
+import { addLabel, addedItems, combinedSwitch, filledCategories, installsToToggle, planBundle, readServerConnection, reasonToLook, removableInstalls, searchItems, visibleTabs } from './plugins-state'
 import type { ExtensionInstall, ExtensionItem } from './types'
 
 const install = (id: string, change: Partial<ExtensionInstall> = {}): ExtensionInstall => ({ id, toolName: 'Codex', enabled: true, canToggle: true, canRemove: true, ...change })
@@ -47,6 +47,28 @@ describe('plugins state', () => {
     expect(addLabel({ ...missing, installs: [] })).toBe('添加')
     expect(addLabel({ ...missing, installs: [], needsFolder: true })).toBe('选择文件夹并添加')
     expect(addLabel({ ...missing, installs: [], busy: true })).toBe('正在添加')
+  })
+
+  it('leaves everything that needs a look out of adding a whole bundle', () => {
+    const [plain, cautious, unusable, folder] = samplePlugins.filter(({ installs }) => installs.length === 0)
+    const added = withInstalls(install('a'))
+    const items = [
+      plain, added,
+      { ...cautious, caution: '会在您的电脑上运行' },
+      { ...unusable, addsTo: [] },
+      { ...folder, needsFolder: true },
+    ]
+    const itemIds = items.map(({ id }) => id)
+    const plan = planBundle({ itemIds }, items)
+    expect(plan.ready).toEqual([plain.id])
+    expect(plan.toLook.map(({ item, reason }) => [item.id, reason])).toEqual([
+      [cautious.id, '会在您的电脑上运行'],
+      [unusable.id, '请先在“AI 智能体”中安装能使用它的工具'],
+      [folder.id, '添加时需要选择文件夹'],
+    ])
+    expect(reasonToLook(plain)).toBeNull()
+    expect(planBundle({ itemIds }, items.map((item) => ({ ...item, busy: true })))).toEqual({ ready: [], toLook: [] })
+    expect(planBundle({ itemIds: ['nobody'] }, items)).toEqual({ ready: [], toLook: [] })
   })
 
   it('checks a server before anything is sent', () => {
