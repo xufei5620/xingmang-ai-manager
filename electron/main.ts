@@ -3398,8 +3398,8 @@ if (!hasSingleInstanceLock) {
         })
         return result.response === 0 ? 'restart' : 'quit'
       },
-      restart: () => { void requestRelaunch?.() },
-      quit: () => app.quit(),
+      restart: async () => await requestRelaunch?.() ?? false,
+      quit: async () => await lifecycle.requestQuit() === 'quit-requested',
       whenWindowVisible: (run) => {
         const window = managedMainWindow
         if (!window || window.isDestroyed() || window.isVisible()) { run(); return () => {} }
@@ -4088,6 +4088,7 @@ if (!hasSingleInstanceLock) {
         const queue = systemService.inspectInstallationQueue()
         if (queue.activeKeys.length > 0 || queue.pendingKeys.length > 0) return 'installing'
         if (paymentWindow.isOpen()) return 'payment'
+        if ((uiServices?.activeWork().length ?? 0) > 0) return 'working'
         if (remoteFeatures.isOff('tray-release')) return 'feature-off'
         return null
       },

@@ -557,6 +557,13 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
     if (!always && !chatPaused && owner === chatOwner) return
     chatPaused = false
     chatOwner = owner
+    // 登录过期、退出以后没有人：只停着，不说换了人。同一个人回来能接着聊，换成别人时对话服务自己会清。
+    if (options.accountClient.getSessionState().account == null || !options.accountClient.getSessionState().authenticated) {
+      chatStopped = chat.quiesce().catch((error) => {
+        options.runtimeLog.exception('ipc', 'ui-chat.quiesce.failed', error)
+      })
+      return
+    }
     void chat.accountSwitched().catch((error) => {
       options.runtimeLog.exception('ipc', 'ui-chat.account-switched.failed', error)
     })

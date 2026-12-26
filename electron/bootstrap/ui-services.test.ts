@@ -404,13 +404,20 @@ describe('ui-services bootstrap host', () => {
     userId = null
     revision = 3
     host.onAccountChanged()
-    expect(calls.at(-1)).toBe('switched:null')
+    expect(calls.at(-1)).toBe('quiesce')
+    expect(calls).not.toContain('switched:null')
 
     // 退到一半没退成，对话要能接着用；没停过的不用再说。
     await host.prepareToQuit()
     host.resumeAfterAbortedQuit()
     host.resumeAfterAbortedQuit()
-    expect(calls.slice(-2)).toEqual(['quiesce', 'switched:null'])
+    expect(calls.slice(-2)).toEqual(['quiesce', 'quiesce'])
+
+    // 登回来不一定走切换那一段，也要放开。
+    userId = 8
+    revision = 4
+    host.onAccountChanged()
+    expect(calls.at(-1)).toBe('switched:8')
 
     await host.prepareToQuit()
     host.dispose()
