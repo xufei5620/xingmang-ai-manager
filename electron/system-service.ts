@@ -3,9 +3,10 @@ import { type AppSettings, type AppSettingsUpdate, AppSettingsStore, type RelayT
 import type { RuntimeLogLike } from './account-session-store'
 import type { ClaudeCommandConfirmationChoice, ClaudeCommandConfirmationResult, ClaudeToggleResult, LegacyManualSourceMarker, NodeRuntimeInstallRequest } from './ipc-contract'
 import { migrateLegacyManualSourceMarkers } from './tool-route-source-marker'
+import { createAccountToolSetup, type AccountToolSetup } from './account-tool-setup-service'
 import type { XingmangAiSkillRouteAccount } from './xingmang-ai-skill'
 import type { LoopbackProbe } from './stale-proxy-environment'
-import type { ProviderId } from './catalog'
+import { isActiveProviderId, type ProviderId } from './catalog'
 import {
   type CliVersionAdvice,
 } from './cli-verified-versions'
@@ -642,6 +643,10 @@ export interface SystemService {
    * 上就提示重开 Codex、返回 true；不在返回 false。可选 = 旧实现不提供。
    */
   noteCodexPayloadRestart?(stillCurrent?: () => boolean): Promise<boolean>
+  /** 自动写密钥（M1-04e）。新界面接好以后由它 start；没 start 之前一个字都不写。可选 = 旧实现不提供。 */
+  accountToolSetup?: AccountToolSetup
+  /** 命令行工具、桌面端装好、卸掉、换了账号来源以后叫一声，返回取消函数。 */
+  subscribeToolsChanged?(listener: () => void): () => void
   /** ipc.ts 注册时交进来，注销时交 null。 */
   bindToolRouteAccount?(hooks: ToolRouteAccountHooks | null): void
   /** 星芒窗口回到前台：等着外部客户端退出再换线路的，看一眼退了没有（同一个客户端两次至少隔 2 分钟）。 */
@@ -809,7 +814,7 @@ export interface SystemServiceOptions {
    */
   cliModelHints?: () => Promise<CliModelHints | null>
   /** 桌面客户端退出后的那次补查算账号工作（main.ts 的 accountWork）：换账号要等它写完。缺省 = 直接跑。 */
-  runAccountWork?: (task: () => Promise<void>) => Promise<void>
+  runAccountWork?: <T>(task: () => Promise<T>) => Promise<T>
   /** 换线路自动改了工具配置、出了重开提示、外部客户端换成了：叫一声，界面重读（main.ts 发 network:relay-route-changed）。 */
   onToolRouteFollowed?: () => void
   /** 换账号、换线路以后替 Antigravity 改完了设置：叫一声，界面只重读那两张卡（main.ts 发 antigravity:settings-followed）。 */
@@ -1534,6 +1539,25 @@ export function createSystemService(
     repairGrokHooksBeforeLaunch,
   })
 
+  const toolsChangedListeners = new Set<() => void>()
+  function noteToolsChanged(): void {
+    for (const listener of [...toolsChangedListeners]) {
+      try { listener() } catch { /* 一个订阅方出错不能让装好的工具报失败。 */ }
+    }
+  }
+  const accountToolSetup = createAccountToolSetup({
+    scanSystem: () => scanSystem(),
+    officialProviders: () => store.read().officialProviders ?? [],
+    ...(serviceOptions.runAccountWork ? { runAccountWork: serviceOptions.runAccountWork } : {}),
+    log: (level, event, message, detail) => runtimeLog?.log(level, 'config', event, message, detail),
+  })
+  async function changingTools<T>(operation: Promise<T>, installed?: ProviderId): Promise<T> {
+    const result = await operation
+    if (installed && isActiveProviderId(installed)) accountToolSetup.toolInstalled(installed)
+    noteToolsChanged()
+    return result
+  }
+
   // 设置快照里那条「新开 Codex 对话」的提示（codex-payload-limit.ts）：只给眼下这一条，过了半小时那边自己收起。
   function codexPayloadSnapshotFields(): { codexPayloadNotice?: CodexPayloadNotice } {
     const notice = serviceOptions.codexPayloadNotice?.()
@@ -1549,6 +1573,11 @@ export function createSystemService(
     followToolRoutes,
     noteRouteFollowRestart,
     noteCodexPayloadRestart,
+    accountToolSetup,
+    subscribeToolsChanged: (listener) => {
+      toolsChangedListeners.add(listener)
+      return () => { toolsChangedListeners.delete(listener) }
+    },
     bindToolRouteAccount,
     recheckPendingExternalRoutes,
     followExternalClientRoutesNow,
@@ -1557,7 +1586,7 @@ export function createSystemService(
     inspectCodexReadiness,
     getConfig: buildConfigSummary,
     revealApiKey,
-    saveConfig,
+    saveConfig: (...input) => changingTools(saveConfig(...input)),
     checkCodexDeepSeekKey,
     saveCodexDeepSeek,
     serializeToolConfigWrite: serializeConfigWrite,
@@ -1567,7 +1596,7 @@ export function createSystemService(
     saveStandingInstructions,
     autoRepairStaleCliHooks,
     restoreCliHooksRemovedByUninstall,
-    switchToOfficialAccount,
+    switchToOfficialAccount: (provider, mode) => changingTools(switchToOfficialAccount(provider, mode)),
     relayModelBeforeOfficial,
     setOfficialSourcePreference,
     restoreOfficialCredentials,
@@ -1593,7 +1622,7 @@ export function createSystemService(
     restartWindows,
     installPythonRuntime,
     installGitRuntime,
-    installCli,
+    installCli: (provider, target, version) => changingTools(installCli(provider, target, version), provider),
     workbenchInstall: {
       installed: workbenchCliInstalled,
       cli: installWorkbenchCli,
@@ -1601,12 +1630,12 @@ export function createSystemService(
       codexDesktop: installWorkbenchCodexDesktop,
     },
     cancelCliInstall,
-    uninstallCli,
+    uninstallCli: (provider, options) => changingTools(uninstallCli(provider, options)),
     cleanUninstallLeftovers,
     inspectCliUpdate,
-    installCodexDesktop,
+    installCodexDesktop: (target, request) => changingTools(installCodexDesktop(target, request), 'codex'),
     cancelCodexDesktopInstall,
-    uninstallCodexDesktop,
+    uninstallCodexDesktop: () => changingTools(uninstallCodexDesktop()),
     resetCodexDesktop,
     inspectCodexDesktopUpdate,
     launchProvider,

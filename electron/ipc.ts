@@ -521,7 +521,7 @@ export function registerIpcHandlers(options: IpcRegistrationOptions): () => void
   registerAccelerationHandlers(ctx)
   registerAccountBillingHandlers(ctx)
   registerAccountUsageHandlers(ctx)
-  registerAccountKeyHandlers(ctx)
+  const disposeAccountKeys = registerAccountKeyHandlers(ctx)
   registerAiChatHandlers(ctx)
   registerAiVideoHandlers(ctx, videoStudioRequests)
   registerAiLibraryHandlers(ctx)
@@ -533,6 +533,7 @@ export function registerIpcHandlers(options: IpcRegistrationOptions): () => void
   return () => {
     videoStudioRequests.cancelPending()
     disposeConfig()
+    disposeAccountKeys()
     disposeAntigravity()
     disposeRuntimeLog()
     disposeDataTransfer()
