@@ -378,6 +378,7 @@ test('the history-site package differs from the main one only in its update dire
     const [unmarked, mainSite, historySite] = loaded
     assert.deepEqual(mainSite, unmarked)
     assert.equal('xingmangPackageSite' in unmarked.extraMetadata, false)
+    assert.equal('xingmangUi' in unmarked.extraMetadata, false)
     assert.equal(unmarked.publish.url, NEW_UPDATE_URL)
     assert.equal(historySite.extraMetadata.xingmangPackageSite, 'api')
     assert.equal(historySite.publish.url, API_SITE_UPDATE_URL)
@@ -387,6 +388,18 @@ test('the history-site package differs from the main one only in its update dire
       { ...unmarked, publish: { ...unmarked.publish, url: null } },
     )
   }
+})
+
+test('XINGMANG_UI=1.0 only adds xingmangUi metadata without changing product identity or update feed', () => {
+  const unmarked = JSON.parse(loadSiteConfig({ XINGMANG_UNSIGNED_RELEASE: '1' }).stdout)
+  const uiNext = JSON.parse(loadSiteConfig({ XINGMANG_UNSIGNED_RELEASE: '1', XINGMANG_UI: '1.0' }).stdout)
+  assert.equal('xingmangUi' in unmarked.extraMetadata, false)
+  assert.equal(uiNext.extraMetadata.xingmangUi, '1.0')
+  const { xingmangUi, ...nextMetadata } = uiNext.extraMetadata
+  assert.deepEqual(
+    { ...uiNext, extraMetadata: nextMetadata },
+    unmarked,
+  )
 })
 
 test('a garbled package site or the other site\'s update directory stops the build before anything is produced', () => {
