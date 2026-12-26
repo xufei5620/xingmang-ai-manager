@@ -9,7 +9,7 @@ import type { UiAccountLease, UiDomainError, UiResult } from '../ui-bridge/core/
 import type { CodeWorkbenchChat } from './chat-host'
 import type { ProjectChangesReader } from './git-changes'
 import {
-  defaultTitle, deriveTitle, isActive, maxViewedChanges, projectPathKey, settleLayout, toProject, toSnapshot, toTask,
+  defaultTitle, deriveTitle, isActive, maxTitleLength, maxViewedChanges, projectPathKey, settleLayout, toProject, toSnapshot, toTask,
   type StoredConversation, type StoredProject, type StoredTask, type WorkbenchData, type WorkbenchOwner,
 } from './model'
 import type { CodeWorkbenchStore } from './store'
@@ -61,7 +61,7 @@ interface Session {
   account: WorkbenchAccount
   data: WorkbenchData | null
   loading: Promise<WorkbenchData> | null
-  /** 对话服务已经认得的。true 是以前开的、这次接回来的，那之前的内容它给不出来。 */
+  /** 对话服务已经认得的。true 是以前开的、这次接回来的。 */
   readonly opened: Map<string, boolean>
   readonly reads: Map<string, ChangesRead>
   version: number
@@ -319,13 +319,25 @@ export function createCodeWorkbench(options: CodeWorkbenchServiceOptions): CodeW
     project.conversations.splice(project.conversations.indexOf(oldest), 1)
   }
 
+  /** 对话本身已经没有了，这里也不能再列着。指派给它的任务回到待处理。 */
+  function forgetConversation(target: Session, project: StoredProject, conversationId: string): void {
+    project.conversations = project.conversations.filter((conversation) => conversation.conversationId !== conversationId)
+    if (project.layout) project.layout = settleLayout(project.layout, new Set(project.conversations.map((conversation) => conversation.conversationId)))
+    for (const task of target.data?.tasks ?? []) {
+      if (task.conversationId !== conversationId) continue
+      delete task.conversationId
+      if (!task.done) delete task.providerId
+    }
+    target.opened.delete(conversationId)
+  }
+
   function onChatEvent(event: ChatDomainEvent): void {
-    if (event.type !== 'turn-started' && event.type !== 'tool-activity' && event.type !== 'interactive-request-opened'
-      && event.type !== 'interactive-request-resolved' && event.type !== 'turn-completed' && event.type !== 'turn-stopped' && event.type !== 'turn-failed') return
+    if (event.type === 'message-delta' || event.type === 'reasoning-delta') return
+    const eventId = 'conversationId' in event ? event.conversationId : event.type === 'conversation-updated' ? event.conversation.conversationId : undefined
     const target = session
-    if (!target?.data || !isLive(target)) return
+    if (eventId === undefined || !target?.data || !isLive(target)) return
     for (const project of target.data.projects) {
-      const conversation = project.conversations.find(({ conversationId }) => conversationId === event.conversationId)
+      const conversation = project.conversations.find(({ conversationId }) => conversationId === eventId)
       if (conversation) return applyChatEvent(target, project, conversation, event)
     }
   }
@@ -346,6 +358,19 @@ export function createCodeWorkbench(options: CodeWorkbenchServiceOptions): CodeW
         if (conversation.state !== 'running') return
         conversation.detail = clean(event.message.activity?.label, maxDetailLength) ?? conversation.detail
         return emitSoon(target)
+      case 'conversation-updated': {
+        // 对话的名字以对话服务为准：客户在首页改过的，这里跟着改。
+        const { title } = event.conversation
+        if (title === defaultTitle || title === conversation.title || title.length > maxTitleLength) return
+        conversation.title = title
+        conversation.untitled = false
+        touch(target)
+        return emit(target)
+      }
+      case 'conversation-removed':
+        forgetConversation(target, project, conversation.conversationId)
+        touch(target)
+        return emit(target)
       case 'interactive-request-opened': {
         const { request } = event
         settle(conversation, request.kind === 'permission' ? 'awaiting-approval' : 'awaiting-answer')
@@ -462,7 +487,15 @@ export function createCodeWorkbench(options: CodeWorkbenchServiceOptions): CodeW
       const known = target.opened.get(conversationId)
       if (known !== undefined) return { resumed: known }
       const restored = await chat.hosted.restore(conversationId, project.path)
-      if (!restored.ok) refuseChat(restored.error)
+      if (!restored.ok) {
+        // 没打开软件这一页的时候删掉的。
+        if (restored.error.code === 'CONVERSATION_NOT_FOUND' && isLive(target)) {
+          forgetConversation(target, project, conversationId)
+          touch(target)
+          emit(target)
+        }
+        refuseChat(restored.error)
+      }
       target.opened.set(conversationId, true)
       return { resumed: true }
     }),

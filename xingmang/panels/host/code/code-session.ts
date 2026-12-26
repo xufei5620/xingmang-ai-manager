@@ -131,7 +131,11 @@ export function createCodeSession({ chat, now, notify, setTimer }: CodeSessionOp
     noteOpened(conversationId, { status: 'opening' })
     const run = ask((coding) => coding.openConversation({ projectId, conversationId })).then((result) => {
       noteOpened(conversationId, result.ok ? { status: 'ready', resumed: result.data.resumed } : { status: 'failed', text: result.error.customerMessage })
-      if (!result.ok) return false
+      if (!result.ok) {
+        // 对话已经删掉的，这一格跟着没了，得说一声。
+        if (result.error.code === 'CONVERSATION_NOT_FOUND') notify(result.error.customerMessage)
+        return false
+      }
       chat.open(conversationId)
       const draft = drafts.get(conversationId)
       drafts.delete(conversationId)

@@ -58,7 +58,7 @@ export interface WorkbenchData {
 export const defaultTitle = '新对话'
 export const maxViewedChanges = 1_000
 const maxPathLength = 4_096
-const maxTitleLength = 256
+export const maxTitleLength = 256
 const derivedTitleLength = 40
 
 const activeStates: ReadonlySet<CodeWorkbenchConversationState> = new Set(['running', 'awaiting-approval', 'awaiting-answer'])

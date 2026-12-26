@@ -167,7 +167,7 @@ export interface CodeWorkbenchDomainService {
   }): Reply<{ readonly conversationId: string }>
   /**
    * 读对话内容之前先叫一次：上次打开软件时的对话要先接回来，对话服务才认得。
-   * `resumed` 为 true 时能接着聊，但之前的内容对话服务还给不出来。
+   * `resumed` 为 true 时是以前开的、这次接回来的，之前的内容由对话服务从工具自己的记录里读。
    */
   openConversation(input: { readonly projectId: string; readonly conversationId: string }): Reply<{ readonly resumed: boolean }>
   saveLayout(input: { readonly projectId: string; readonly layout: CodeWorkbenchLayout }): Reply<{ readonly saved: true }>

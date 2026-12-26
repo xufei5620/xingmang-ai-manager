@@ -268,6 +268,38 @@ describe('code workbench conversations', () => {
     expect(await state()).toMatchObject({ state: 'failed', detail: '网络连接中断' })
   })
 
+  it('follows a name that was changed on the home page, and lets go of a conversation that was removed there', async () => {
+    const fixture = createFixture()
+    const { projectId } = await fixture.addProject()
+    const task = take(await fixture.service.addTask({ projectId, title: '改首页' }))
+    const { conversationId } = take(await fixture.service.assignTask({ taskId: task.taskId, providerId: 'claude' }))
+    const other = await fixture.open(projectId)
+    take(await fixture.service.saveLayout({ projectId, layout: { windowIds: [conversationId, other], focusedId: conversationId } }))
+    const rename = (title: string) => fixture.fake.emit({ type: 'conversation-updated', sessionRevision: 1, conversation: { conversationId, title } } as never)
+    rename('首页换颜色')
+    rename('新对话')
+    expect((await fixture.workspace()).projects[0].conversations[0].title).toBe('首页换颜色')
+
+    fixture.fake.emit({ type: 'conversation-removed', sessionRevision: 1, conversationId })
+    const { projects, tasks } = await fixture.workspace()
+    expect(projects[0]).toMatchObject({ conversations: [{ conversationId: other }], layout: { windowIds: [other] } })
+    expect(projects[0].layout).not.toHaveProperty('focusedId')
+    expect(tasks[0]).toMatchObject({ taskId: task.taskId, state: 'todo' })
+    expect(tasks[0]).not.toHaveProperty('conversationId')
+  })
+
+  it('lets go of a conversation that turns out to be gone when it is opened after a restart', async () => {
+    const first = createFixture()
+    const { projectId } = await first.addProject()
+    const ids = [await first.open(projectId), await first.open(projectId)]
+    await first.prepareToQuit()
+    first.fake.restart()
+    first.fake.forget(ids[0])
+    const second = createFixture({ disk: first.disk, fake: first.fake })
+    expect(await second.service.openConversation({ projectId, conversationId: ids[0] })).toMatchObject({ ok: false, error: { code: 'CONVERSATION_NOT_FOUND' } })
+    expect((await second.workspace()).projects[0].conversations.map(({ conversationId }) => conversationId)).toEqual([ids[1]])
+  })
+
   it('gathers the steps of a turn into one event and ignores conversations of other pages', async () => {
     const fixture = createFixture()
     const { projectId } = await fixture.addProject()

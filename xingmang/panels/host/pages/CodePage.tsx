@@ -36,10 +36,12 @@ interface CellProps extends Pick<HostConversationProps, 'chat' | 'state' | 'conv
   readonly code: CodeSession
   readonly opened: CodeSessionState['opened'][string] | undefined
   readonly projectId: string
+  /** 在里面说过话。没说过的，空着就是空着。 */
+  readonly used: boolean
 }
 
 /** 一格对话。内容、输入框、批准都是对话页那一套，这里只在读内容之前把旧对话接回来。 */
-function ConversationCell({ code, opened, projectId, ...conversation }: CellProps) {
+function ConversationCell({ code, opened, projectId, used, ...conversation }: CellProps) {
   const { conversationId, state } = conversation
   useEffect(() => {
     void code.prepare(projectId, conversationId)
@@ -52,7 +54,7 @@ function ConversationCell({ code, opened, projectId, ...conversation }: CellProp
   const empty = view?.detail?.messages.length === 0 && !view.outgoing
   return (
     <>
-      {opened.resumed && empty && <div className="code-cell-note" role="status">之前的内容暂时无法显示，可以继续对话</div>}
+      {opened.resumed && used && empty && <div className="code-cell-note" role="status">之前的内容暂时无法显示，可以继续对话</div>}
       <HostConversation {...conversation} />
     </>
   )
@@ -177,6 +179,7 @@ function ConnectedCodePage({ chat, chatState, domains, openFeatures, showToast, 
             code={code}
             opened={state.opened[conversation.id]}
             projectId={project.id}
+            used={source.conversations.some(({ conversationId, state: doing }) => conversationId === conversation.id && doing !== 'idle')}
             chat={chat}
             state={chatState}
             conversationId={conversation.id}

@@ -32,6 +32,10 @@ export function createFakeChat() {
     emit(event: ChatDomainEvent) {
       for (const listener of [...listeners]) listener(event)
     },
+    /** 客户在首页把这段对话删了。 */
+    forget(conversationId: string) {
+      saved.delete(conversationId)
+    },
     restart() {
       rooms.clear()
       grants.clear()
@@ -84,7 +88,7 @@ export function createFakeChat() {
         if (folder === undefined) return refused('CONVERSATION_NOT_FOUND')
         if (folder !== projectPath || controls.refusedFolders.has(projectPath)) return refused('INVALID_INPUT')
         rooms.add(conversationId)
-        return { ok: true, data: {} }
+        return { ok: true, data: {} as never }
       },
     },
   }
