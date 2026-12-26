@@ -718,6 +718,7 @@ function createNsisRuntime({
       if (line.startsWith('SetShellVarContext ')) {
         const current = line === 'SetShellVarContext current'
         vars.set('SMPROGRAMS', current ? 'C:\\UserPrograms' : 'C:\\CommonPrograms')
+        vars.set('DESKTOP', current ? 'C:\\UserDesktop' : 'C:\\CommonDesktop')
         ip += 1
         continue
       }
@@ -1092,7 +1093,7 @@ function simulateRelocation({
       xingmangInstallerIsDesktopUser(vars) {
         vars.set('R0', desktopUser)
       },
-      xingmangRetargetStartMenuShortcut(vars) {
+      xingmangRetargetUserShortcut(vars) {
         links.push([vars.get('R0'), vars.get('xingmangPreviousExe'), vars.get('appExe')])
       },
       xingmangRemoveEmptyDirectory(vars) {
@@ -1116,18 +1117,22 @@ function simulateRelocation({
   return { links, attempts, directories, vars: runtime.vars }
 }
 
-test('a move repairs the current-user menu link before launch even when the public link exists', () => {
+test('a move repairs the current-user menu and desktop links before launch even when the public ones exist', () => {
   const install = macroBody('customInstall')
   assert.match(install, /Call xingmangFinishRelocation/)
   assert.ok(install.indexOf('Call xingmangFinishRelocation') < install.indexOf('${IfNot} ${isUpdated}'))
   for (const version of ['0.2.27', '0.9.2']) {
     const { links, vars } = simulateRelocation({ version })
-    assert.deepEqual(links, [[
-      'C:\\UserPrograms\\星芒AI管理工具.lnk',
+    // The desktop link is the fallback customInstall leaves when the public
+    // desktop refuses writes. The old uninstaller runs with --updated and keeps
+    // it, and the create-if-missing step then skips it (A1-1).
+    assert.deepEqual(links, ['C:\\UserPrograms', 'C:\\UserDesktop'].map(folder => [
+      path.win32.join(folder, '星芒AI管理工具.lnk'),
       path.win32.join(oldFolder, HISTORICAL_EXECUTABLE),
       path.win32.join(newFolder, HISTORICAL_EXECUTABLE),
-    ]])
+    ]))
     assert.equal(vars.get('SMPROGRAMS'), 'C:\\CommonPrograms')
+    assert.equal(vars.get('DESKTOP'), 'C:\\CommonDesktop')
   }
 })
 
@@ -1148,6 +1153,33 @@ test('a move tries only known package directories, children first, and respects 
   ].map(relative => path.win32.join(oldFolder, relative))))
 })
 
+test('every folder the packaging config ships under resources is on the cleanup list', () => {
+  // A folder added to the package later would be left behind, empty, after a
+  // move, with nothing else turning red (A1-2).
+  const config = require('../electron-builder.config.cjs')
+  const shipped = new Set(['resources'])
+  for (const { from, to } of [...(config.extraResources ?? []), ...(config.win.extraResources ?? [])]) {
+    const source = path.join(root, from)
+    const nested = fs.existsSync(source) && fs.statSync(source).isDirectory()
+      ? fs.readdirSync(source, { recursive: true, withFileTypes: true })
+        .filter(entry => entry.isDirectory())
+        .map(entry => path.relative(source, path.join(entry.parentPath, entry.name)))
+      : []
+    // A single file lands in its parent folder; a folder lands under its own name.
+    const target = nested.length > 0 || !path.extname(to) ? to : path.dirname(to)
+    for (const relative of ['', ...nested]) {
+      let folder = path.win32.join('resources', target, relative.replaceAll(path.sep, '\\'))
+      while (folder !== 'resources' && folder !== '.') {
+        shipped.add(folder)
+        folder = path.win32.dirname(folder)
+      }
+    }
+  }
+  const listed = new Set([...packageFolders, 'resources\\acceleration'])
+  assert.ok(shipped.size > 5, 'the config lists the folders this test is about')
+  assert.deepEqual([...shipped].filter(folder => !listed.has(folder)), [])
+})
+
 test('release-only acceleration is pruned only when the old bundle was present and the directory is empty', () => {
   const acceleration = 'resources\\acceleration'
   const release = simulateRelocation({ version: '0.2.27' })
@@ -1164,10 +1196,10 @@ test('release-only acceleration is pruned only when the old bundle was present a
 test('a custom old /D= directory can own the shortcut without authorizing directory cleanup', () => {
   const previous = 'D:\\用户自选文件夹'
   const result = simulateRelocation({ previous, destination: oldFolder })
-  assert.deepEqual(result.links, [[
-    'C:\\UserPrograms\\星芒AI管理工具.lnk', path.win32.join(previous, HISTORICAL_EXECUTABLE),
+  assert.deepEqual(result.links, ['C:\\UserPrograms', 'C:\\UserDesktop'].map(folder => [
+    path.win32.join(folder, '星芒AI管理工具.lnk'), path.win32.join(previous, HISTORICAL_EXECUTABLE),
     path.win32.join(oldFolder, HISTORICAL_EXECUTABLE),
-  ]])
+  ]))
   assert.deepEqual(result.attempts, [])
 })
 
@@ -1206,7 +1238,7 @@ test('a matching name alone, an unrelated target, or a customized shortcut never
     for (const [index, value] of [target, args, appId, description, cwd, icon, iconIndex].entries()) {
       rt.vars.set('R' + index, value)
     }
-    rt.runFunction('xingmangIsManagedStartMenuShortcut')
+    rt.runFunction('xingmangIsManagedUserShortcut')
     return rt.vars.get('R7') === '1'
   }
   const fallback = { appId: '', description: '星芒AI管理工具', cwd: oldFolder, icon: oldExe }
@@ -1238,8 +1270,8 @@ test('elevated relocation uses only checked local handles and never follows or r
   assert.match(nativeSource, /ReadFile\(p R1,/)
   assert.match(nativeSource, /WriteFile\(p R1,/)
   assert.match(nativeSource, /PKEY_AppUserModel_ID/)
-  assert.match(nativeSource, /Call xingmangIsManagedStartMenuShortcut[\s\S]*IShellLink::SetPath/)
-  assert.doesNotMatch(nativeSource, /\$DESKTOP|\$newStartMenuLink/)
+  assert.match(nativeSource, /Call xingmangIsManagedUserShortcut[\s\S]*IShellLink::SetPath/)
+  assert.doesNotMatch(nativeSource, /\$newDesktopLink|\$newStartMenuLink/)
 })
 
 test('xingmangPreviousPackage freezes historical executable and uninstaller names without current build variables', () => {

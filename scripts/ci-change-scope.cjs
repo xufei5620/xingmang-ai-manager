@@ -169,6 +169,7 @@ const uninstallSmokeFiles = new Set([
   'scripts/windows-file-association-smoke.ps1',
   'scripts/windows-upgrade-blocked-smoke.ps1',
   'scripts/windows-upgrade-user-files-smoke.ps1',
+  'scripts/windows-install-move-smoke.ps1',
   'scripts/windows-installer-package-entries.cjs',
   '.github/workflows/windows-uninstall-smoke.yml',
 ])

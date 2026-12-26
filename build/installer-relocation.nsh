@@ -26,18 +26,31 @@ Function xingmangFinishRelocation
     Return
   ${EndIf}
 
-  !ifndef DO_NOT_CREATE_START_MENU_SHORTCUT
+  !ifdef DO_NOT_CREATE_DESKTOP_SHORTCUT & DO_NOT_CREATE_START_MENU_SHORTCUT
+    # 两种图标都不建，就没有要修的。
+  !else
     Call xingmangInstallerIsDesktopUser
     ${If} $R0 == "1"
-      # 公共图标存在时，当前用户的同名入口仍可能盖住它。别的账号的菜单不碰。
-      SetShellVarContext current
-      !ifdef MENU_FILENAME
-        StrCpy $R0 "$SMPROGRAMS\${MENU_FILENAME}\${SHORTCUT_NAME}.lnk"
-      !else
-        StrCpy $R0 "$SMPROGRAMS\${SHORTCUT_NAME}.lnk"
+      # 公共图标存在时，当前用户的同名入口仍可能盖住它。别的账号的菜单和桌面不碰。
+      # 公共桌面写不进去的电脑上，桌面唯一的图标就是补建在当前用户这里的：旧卸载程序带着
+      # --updated 不删它，后面补图标那一步看到它还在也不重写，只能在这里改（A1-1）。
+      # $SMPROGRAMS、$DESKTOP 随上下文变，每改一个之前都重新切到当前用户。
+      !ifndef DO_NOT_CREATE_START_MENU_SHORTCUT
+        SetShellVarContext current
+        !ifdef MENU_FILENAME
+          StrCpy $R0 "$SMPROGRAMS\${MENU_FILENAME}\${SHORTCUT_NAME}.lnk"
+        !else
+          StrCpy $R0 "$SMPROGRAMS\${SHORTCUT_NAME}.lnk"
+        !endif
+        !insertmacro xingmangRestoreShellVarContext
+        Call xingmangRetargetUserShortcut
       !endif
-      !insertmacro xingmangRestoreShellVarContext
-      Call xingmangRetargetStartMenuShortcut
+      !ifndef DO_NOT_CREATE_DESKTOP_SHORTCUT
+        SetShellVarContext current
+        StrCpy $R0 "$DESKTOP\${SHORTCUT_NAME}.lnk"
+        !insertmacro xingmangRestoreShellVarContext
+        Call xingmangRetargetUserShortcut
+      !endif
     ${EndIf}
   !endif
 
@@ -155,7 +168,9 @@ Function xingmangRemoveEmptyDirectory
   ${EndIf}
 FunctionEnd
 
-!ifndef DO_NOT_CREATE_START_MENU_SHORTCUT
+!ifdef DO_NOT_CREATE_DESKTOP_SHORTCUT & DO_NOT_CREATE_START_MENU_SHORTCUT
+  # 下面这些函数没人调用，makensis -WX 会报错。
+!else
 !include "Win\COM.nsh"
 !include "Win\Propkey.nsh"
 
@@ -212,7 +227,7 @@ FunctionEnd
 
 # $R0–$R6：目标、参数、AppUserModelID、说明、工作目录、图标路径和索引。
 # 应用自己的入口带 AppUserModelID；旧安装程序补建的没有，必须同时符合当时的完整写法。
-Function xingmangIsManagedStartMenuShortcut
+Function xingmangIsManagedUserShortcut
   StrCpy $R7 0
   ${If} $R0 != $xingmangPreviousExe
   ${OrIf} $R1 != ""
@@ -284,7 +299,7 @@ Function xingmangUpdateShellLink
   ${If} $R7 <> 0
     Return
   ${EndIf}
-  Call xingmangIsManagedStartMenuShortcut
+  Call xingmangIsManagedUserShortcut
   ${If} $R7 != 1
     Return
   ${EndIf}
@@ -307,7 +322,7 @@ FunctionEnd
 # $6 是 IPersistStream，$7 是 IStream。先在内存生成完整的新图标，任何一步失败都不碰原件。
 # COM.nsh 没有这两个接口的声明。IPersistStream 的 5/6 是 Load/Save，
 # IStream 的 3/5 是 Read/Seek。$3 返回新数据地址（失败为 0），$4 是字节数。
-Function xingmangEncodeStartMenuShortcut
+Function xingmangEncodeUserShortcut
   System::Call 'shlwapi::SHCreateMemStream(p r2, i r0) p .r7'
   ${If} $7 = 0
     Return
@@ -361,7 +376,7 @@ Function xingmangWriteShortcutBytes
   StrCpy $R4 0
 FunctionEnd
 
-Function xingmangRetargetStartMenuShortcut
+Function xingmangRetargetUserShortcut
   Push $R0
   StrCpy $R0 $appExe
   StrCpy $R2 "app"
@@ -390,7 +405,7 @@ Function xingmangRetargetStartMenuShortcut
           ${If} $R7 = 0
             ${IUnknown::QueryInterface} $5 '("{00000109-0000-0000-C000-000000000046}",.r6).R7'
             ${If} $R7 = 0
-              Call xingmangEncodeStartMenuShortcut
+              Call xingmangEncodeUserShortcut
               ${IUnknown::Release} $6 ""
             ${EndIf}
             ${IUnknown::Release} $5 ""

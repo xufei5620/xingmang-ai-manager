@@ -15,7 +15,7 @@
 #   9. customInstall：把画布项目文件（.xingcanvas）的「打开」命令重写成程序路径带引号的（见
 #      XINGMANG_CANVAS_PROGID 那段）。
 #  10. 换目录重装：在旧注册表记录被替换前记下已核验的安装位置，收尾时修正当前用户的
-#      开始菜单入口、收掉旧安装包留下的空目录（installer-relocation.nsh）。
+#      开始菜单入口和补建的桌面图标、收掉旧安装包留下的空目录（installer-relocation.nsh）。
 #
 # 2 和 3 是一对。老版本允许用户把安装目录选成任意已有目录（比如 D:\下载），
 # 而卸载时执行的是 electron-builder 默认的 `RMDir /r $INSTDIR`——整个目录连
@@ -984,7 +984,7 @@ Var xingmangManifestUninstaller
 #      安装成功，用户桌面上什么都没有。
 #
 # 所以补建只做加法：缺了才补，补不上公共桌面就退回执行安装的这个用户自己的
-# 桌面。换目录时单独核对旧开始菜单入口，见 xingmangFinishRelocation。补建本身不会
+# 桌面。换目录时单独核对旧的开始菜单入口和桌面图标，见 xingmangFinishRelocation。补建本身不会
 # 把用户自己挪过位置或改过名字的那一个删掉。更新器拉起的静默安装不走这里，
 # 用户主动删掉的图标不会被复活。补到当前用户那里的图标，模板卸载时不管，由
 # un.xingmangRemoveFallbackShortcuts 按同样的路径删掉，两边要一起改。
