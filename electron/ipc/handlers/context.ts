@@ -28,9 +28,11 @@ import type { IpcRegistrationOptions } from '../../ipc'
 import type { DetectionFailureLogLine } from './detection-failures'
 import type { CodexRemoteService } from '../../codex-remote-service'
 
+import type { TrustedIpcHandler } from '../trusted-handler'
+
 const MAX_REMEMBERED_EXPORTS = 16
 
-export type TrustedIpcHandler = (event: IpcMainInvokeEvent, ...args: unknown[]) => unknown
+export type { TrustedIpcHandler }
 
 export type ManagedCliProvisioningService = Parameters<typeof configureManagedClis>[0]
 

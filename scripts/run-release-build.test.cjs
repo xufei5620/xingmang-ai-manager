@@ -170,6 +170,12 @@ test('signed mode still forwards the configured certificate and drops the unsign
   assert.equal(environment.WIN_CSC_KEY_PASSWORD, 'secret')
 })
 
+test('both Windows release modes keep the 1.0 UI choice', () => {
+  for (const unsignedReleaseMode of [true, false]) {
+    assert.equal(buildReleaseEnvironment({ XINGMANG_UI: '1.0' }, { releaseOutputDirectory, unsignedReleaseMode }).XINGMANG_UI, '1.0')
+  }
+})
+
 test('the unsigned release still refuses to publish a version the update feed already carries', () => {
   const { assertRemoteVersionIsPublishable } = require('./verify-release-environment.cjs')
   const unsigned = { releaseMode: false, unsignedReleaseMode: true, publicReleaseMode: true }

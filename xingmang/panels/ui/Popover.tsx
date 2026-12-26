@@ -89,7 +89,8 @@ export function Popover({ anchor, boundary, width, label, compact, fromSidebar, 
   }
 
   if (!overlayRoot) return null
-  const position = fromSidebar ? sidebarPositions[fromSidebar] : placement ?? { left: 0, top: 0, visibility: 'hidden' as const }
+  // 位置还没算出来时不能用 visibility 藏：藏着的元素接不住焦点，菜单打开以后 Esc 和方向键都会不管用。
+  const position = fromSidebar ? sidebarPositions[fromSidebar] : placement ?? { left: 0, top: 0, opacity: 0 }
   return createPortal(
     <>
       <div className="xm-popover-scrim" onClick={onClose} />

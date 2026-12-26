@@ -12,8 +12,11 @@ interface AppShellProps {
   sidebar: Omit<SidebarProps, 'collapsed' | 'theme' | 'searchShortcut'>
   accountRef?: RefObject<HTMLButtonElement | null>
   messagesRef?: RefObject<HTMLButtonElement | null>
+  agentsRef?: RefObject<HTMLButtonElement | null>
   /** 进到应用里面时左侧栏收成图标，给应用自己的左栏让位置。 */
   insideApp?: boolean
+  /** 页面上有返回按钮时给，快捷键跟按钮是同一个动作：Alt ←，Mac 上是 ⌘ [。 */
+  onBack?(): void
   /** 页面顶上是整幅画面，窗口按钮改成浮在画上的样子。 */
   overHero?: boolean
   windowActions: WindowActions
@@ -46,19 +49,23 @@ export function AppShell(props: AppShellProps) {
   const narrow = useSyncExternalStore(subscribeToWidth, readNarrow, readNarrowOnServer)
   const collapsed = Boolean(props.insideApp) || narrow
   const macos = props.platform === 'macos'
+  const { onBack } = props
   const { onSearch } = props.sidebar
 
   useEffect(() => {
-    function openSearch(event: KeyboardEvent) {
+    function runShortcut(event: KeyboardEvent) {
+      // 弹窗开着时不再叠一个搜索上去，也不把底下的页面换掉。
+      if (event.shiftKey || overlayRoot.current?.querySelector('[role="dialog"]')) return
       const command = macos ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey
-      // 弹窗开着时不再叠一个搜索上去。
-      if (!command || event.altKey || event.shiftKey || event.key.toLowerCase() !== 'k' || overlayRoot.current?.querySelector('[role="dialog"]')) return
+      const back = macos ? command && !event.altKey && event.key === '[' : event.altKey && !event.ctrlKey && !event.metaKey && event.key === 'ArrowLeft'
+      const action = command && !event.altKey && event.key.toLowerCase() === 'k' ? onSearch : back ? onBack : undefined
+      if (!action) return
       event.preventDefault()
-      onSearch()
+      action()
     }
-    window.addEventListener('keydown', openSearch)
-    return () => window.removeEventListener('keydown', openSearch)
-  }, [macos, onSearch])
+    window.addEventListener('keydown', runShortcut)
+    return () => window.removeEventListener('keydown', runShortcut)
+  }, [macos, onBack, onSearch])
 
   return (
     <ShellOverlayRoot
@@ -73,7 +80,7 @@ export function AppShell(props: AppShellProps) {
       toast={props.toast}
       onToastDismiss={props.onToastDismiss}
     >
-      <Sidebar {...props.sidebar} accountRef={props.accountRef} messagesRef={props.messagesRef} collapsed={collapsed} theme={props.theme} searchShortcut={macos ? '⌘K' : 'Ctrl K'} />
+      <Sidebar {...props.sidebar} accountRef={props.accountRef} messagesRef={props.messagesRef} agentsRef={props.agentsRef} collapsed={collapsed} theme={props.theme} searchShortcut={macos ? '⌘K' : 'Ctrl K'} />
       <main className={classNames('xm-main', collapsed && 'wide', props.overHero && 'over-hero')}>
         <div className="xm-drag-strip" />
         {props.children}

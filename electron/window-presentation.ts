@@ -48,6 +48,18 @@ export const v4WindowChrome: WindowChrome = {
   },
 }
 
+export const v1WindowChrome: WindowChrome = {
+  titleBarHeight: 0,
+  palettes: {
+    light: { background: '#edf2f8', titleBar: '#edf2f8', symbol: '#1c2434' },
+    dark: { background: '#0f1928', titleBar: '#0f1928', symbol: '#e4eaf6' },
+  },
+}
+
+export interface PlatformWindowChromeOptions {
+  readonly customWindowButtons?: boolean
+}
+
 // 新界面在 desktop-entry 里、主窗口建出来之前换过来；只跑旧回滚界面时一直是旧的那套。
 let windowChrome = legacyWindowChrome
 
@@ -125,10 +137,25 @@ export function platformWindowOptions(
   platform: NodeJS.Platform,
   palette: WindowThemePalette,
   windowIcon: string,
+  options?: PlatformWindowChromeOptions,
 ): Pick<
   BrowserWindowConstructorOptions,
-  'autoHideMenuBar' | 'titleBarStyle' | 'titleBarOverlay' | 'trafficLightPosition' | 'icon'
+  'autoHideMenuBar' | 'frame' | 'titleBarStyle' | 'titleBarOverlay' | 'trafficLightPosition' | 'icon'
 > {
+  if (options?.customWindowButtons) {
+    if (platform === 'darwin') {
+      return {
+        autoHideMenuBar: false,
+        titleBarStyle: 'hiddenInset',
+        trafficLightPosition: { x: 20, y: 16 },
+      }
+    }
+    return {
+      autoHideMenuBar: true,
+      frame: false,
+      icon: windowIcon,
+    }
+  }
   if (platform === 'darwin') {
     return {
       autoHideMenuBar: false,
@@ -153,9 +180,10 @@ export function applyWindowTheme(
   target: ThemeableWindow,
   palette: WindowThemePalette,
   platform: NodeJS.Platform,
+  options?: PlatformWindowChromeOptions,
 ): void {
   target.setBackgroundColor(palette.background)
-  if (platform === 'darwin') return
+  if (platform === 'darwin' || options?.customWindowButtons) return
   // 高度归缩放那一处管（titleBarOverlayHeight）：换深浅色时再写一个固定高度，110% 下按钮那一条会先缩回去一下。
   target.setTitleBarOverlay({
     color: palette.titleBar,

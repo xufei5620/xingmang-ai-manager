@@ -1,0 +1,54 @@
+// 1.0 界面能叫到的领域总表。加一个领域，在自己那条注释下面加一行：
+//   export { mailDomain as mail } from './mail'
+// 别人的行不要动、不要重排：大家同时加，每条中间隔着注释就不会冲突。没有自己那条的，加在最后面。
+// 完整步骤见 docs/1.0/17-add-a-domain.md。
+
+// 自动任务（automations）
+
+// 邮件（mail）
+
+// 手机遥控（remoteControl）
+
+// 多 AI 分工（teamwork）
+
+// AI 群聊（groupChat）
+
+// 机器人（bots）
+
+// AI 智能体（agents）
+
+// 应用中心（appCenter）
+
+// 第一次打开（firstRun）
+
+// 任务撤回（taskRollback）
+
+// 公告和通知（announcements）
+
+// 用量（usage）
+
+// 充值付款（payments）
+
+// 发票（invoice）
+
+// 邀请（invites）
+
+// 灵感和作品（inspiration）
+
+// 插件和技能（skills）
+
+// 画布（canvas）
+
+// 智能编程（coding）
+
+// 电脑操控（desktopControl）
+
+// 语音（voice）
+
+// 设置（settings）
+
+// 软件更新（updates）
+
+// 帮助和诊断（diagnostics）
+
+export {}
