@@ -4,8 +4,6 @@ import { HomePage } from '../../pages/home/HomePage'
 import { quickStartItems } from '../../pages/home/quick-start-items'
 import type { HeroPreferences } from '../../pages/home/types'
 import { Button } from '../../ui/controls'
-import type { UiDomainApis } from '../bridge'
-import { createTeamworkStarter } from '../pages/teamwork/start-teamwork'
 import type { ChatSession, ChatSessionState } from './chat-session'
 import { unfinishedComposerProps } from './composer-props'
 import { describeMissingProvider, emptyChoice, toSelection } from './provider-options'
@@ -15,7 +13,7 @@ export interface HostHomeProps {
   readonly state: ChatSessionState
   readonly openFeatures: OpenFeatures
   /** 没接上时没有「多 AI 分工」开关。 */
-  readonly teamwork?: UiDomainApis['teamwork']
+  readonly startTeamwork?: () => Promise<string | undefined>
   readonly dark: boolean
   readonly hero: HeroPreferences
   onHeroChange(change: Partial<HeroPreferences>): void
@@ -46,25 +44,23 @@ function readImage(file: File): Promise<string | undefined> {
   })
 }
 
-export function HostHome({ chat, state, openFeatures, teamwork, dark, hero, onHeroChange, onOpenConversation, onOpenTeamwork, onNotify }: HostHomeProps) {
+export function HostHome({ chat, state, openFeatures, startTeamwork, dark, hero, onHeroChange, onOpenConversation, onOpenTeamwork, onNotify }: HostHomeProps) {
   const [now] = useState(() => new Date())
   const { catalog, providers, providerId, choices, notices, homeText, creating, folders, folderId } = state
   const provider = providers.find(({ id }) => id === providerId) ?? describeMissingProvider(providerId)
 
   const [teamworkEnabled, setTeamworkEnabled] = useState(false)
   const [startingTeamwork, setStartingTeamwork] = useState(false)
-  const [startTeamwork] = useState(() => createTeamworkStarter({ chat, notify: onNotify }))
-
-  async function sendToTeam(api: UiDomainApis['teamwork']) {
+  async function sendToTeam(start: () => Promise<string | undefined>) {
     if (startingTeamwork) return
     setStartingTeamwork(true)
-    const id = await startTeamwork(api)
+    const id = await start()
     setStartingTeamwork(false)
     if (id !== undefined) onOpenTeamwork(id)
   }
 
   async function send() {
-    if (teamwork && teamworkEnabled) return sendToTeam(teamwork)
+    if (startTeamwork && teamworkEnabled) return sendToTeam(startTeamwork)
     const id = await chat.sendFromHome()
     if (id !== undefined) onOpenConversation(id)
   }

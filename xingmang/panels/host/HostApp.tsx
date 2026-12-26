@@ -23,6 +23,7 @@ import { HostConversation } from './chat/HostConversation'
 import { HostHistory } from './chat/HostHistory'
 import { HostHome } from './chat/HostHome'
 import { createInitialHostState, defaultHostHeroPreferences, mountHostSession, ownerOf, type HostSession, type HostUiState } from './host-state'
+import { createTeamworkStarter } from './pages/teamwork/start-teamwork'
 import { teamworkEntryPrefix, toTeamworkHistoryEntry } from './pages/teamwork/to-teamwork'
 import { useTeamworkList } from './pages/teamwork/teamwork-list'
 import { readyHostPages, type HostPage } from './pages/define'
@@ -91,6 +92,7 @@ export function HostApp(props: HostAppProps) {
     now: () => new Date(),
     notify,
   }), [activeBridge, notify])
+  const startTeamwork = useMemo(() => chat && createTeamworkStarter({ chat, notify }), [chat, notify])
   const chatState = useSyncExternalStore(chat?.subscribe ?? noSubscription, chat?.getState ?? readEmptyChat, chat?.getState ?? readEmptyChat)
 
   const owner = ownerOf(hostState)
@@ -299,7 +301,7 @@ export function HostApp(props: HostAppProps) {
         chat={chat}
         state={chatState}
         openFeatures={openFeatures}
-        teamwork={teamwork}
+        startTeamwork={teamwork && startTeamwork ? () => startTeamwork(teamwork, owner) : undefined}
         dark={hostState.theme === 'dark'}
         hero={hero}
         onHeroChange={(change) => setHero((current) => ({ ...current, ...change }))}

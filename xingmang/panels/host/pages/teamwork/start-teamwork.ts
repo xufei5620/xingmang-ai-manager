@@ -6,12 +6,15 @@ interface StartTeamworkOptions {
   notify(text: string): void
 }
 
-/** 从首页开一组分工。回对话编号；没开成、说不准开没开成都是 undefined，话已经告诉客户了。 */
+/**
+ * 从首页开一组分工。整个窗口只建一份，离开首页再回来还是它：编号跟着首页一起没了，
+ * 客户回来重发同一句就会开出第二组。回对话编号；没开成、说不准开没开成都是 undefined，话已经告诉客户了。
+ */
 export function createTeamworkStarter({ chat, notify }: StartTeamworkOptions) {
-  /** 结果不明时再点一次还是同一组，不会开出两组、付两次钱。换了话才算新的。 */
-  let attempt: { readonly text: string; readonly conversationId: string; readonly clientRequestId: string } | null = null
+  /** 结果不明时再点一次还是同一组，不会开出两组、付两次钱。换了话、换了账号才算新的。 */
+  let attempt: { readonly owner: string | null; readonly text: string; readonly conversationId: string; readonly clientRequestId: string } | null = null
 
-  return async function startTeamwork(teamwork: UiDomainApis['teamwork']): Promise<string | undefined> {
+  return async function startTeamwork(teamwork: UiDomainApis['teamwork'], owner: string | null): Promise<string | undefined> {
     const { homeText, providerId, choices, folderId } = chat.getState()
     const choice = choices[providerId]
     if (homeText.trim() === '') return undefined
@@ -19,7 +22,7 @@ export function createTeamworkStarter({ chat, notify }: StartTeamworkOptions) {
       notify('请先选择权限')
       return undefined
     }
-    if (attempt?.text !== homeText) attempt = { text: homeText, conversationId: crypto.randomUUID(), clientRequestId: crypto.randomUUID() }
+    if (attempt?.text !== homeText || attempt.owner !== owner) attempt = { owner, text: homeText, conversationId: crypto.randomUUID(), clientRequestId: crypto.randomUUID() }
     const { conversationId, clientRequestId } = attempt
     const input = {
       conversationId, clientRequestId, projectId: folderId, coordinatorProviderId: providerId, permissionMode: choice.permissionMode, text: homeText.trim(),
