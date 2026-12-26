@@ -139,7 +139,7 @@ const outcomeLabels: Readonly<Record<UsageOutcome, string>> = { completed: '成�
 function describeBilling(billing: UsageBilling): string {
   switch (billing.kind) {
     case 'balance': return 'API'
-    case 'subscription': return billing.planTitle ? `订阅 · ${billing.planTitle}` : '订阅'
+    case 'subscription': return billing.planTitle ? `订阅 · ${billing.planTitle}` : '订阅套餐'
     case 'free': return '—'
     case 'unknown': return '不确定'
   }

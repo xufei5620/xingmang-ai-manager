@@ -6,7 +6,7 @@ describe('usage billing source', () => {
   it('writes what the site returned and never guesses', () => {
     expect(describeUsageBilling({ kind: 'balance' })).toBe('API')
     expect(describeUsageBilling({ kind: 'subscription', planTitle: '套餐二' })).toBe('订阅 · 套餐二')
-    expect(describeUsageBilling({ kind: 'subscription', planTitle: null })).toBe('订阅')
+    expect(describeUsageBilling({ kind: 'subscription', planTitle: null })).toBe('订阅套餐')
     expect(describeUsageBilling({ kind: 'free' })).toBe('—')
     expect(describeUsageBilling({ kind: 'unknown' })).toBe('不确定')
     expect(describeBillingSources([])).toBe('不确定')

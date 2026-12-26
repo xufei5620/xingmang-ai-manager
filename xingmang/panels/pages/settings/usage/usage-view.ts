@@ -42,7 +42,7 @@ export function isUsageFiltered({ sourceId, model, billing, search, conversation
 export function describeUsageBilling(source: UsageBillingSource): string {
   switch (source.kind) {
     case 'balance': return 'API'
-    case 'subscription': return source.planTitle ? `订阅 · ${source.planTitle}` : '订阅'
+    case 'subscription': return source.planTitle ? `订阅 · ${source.planTitle}` : '订阅套餐'
     case 'free': return '—'
     case 'unknown': return '不确定'
   }
@@ -54,7 +54,7 @@ export function describeBillingSources(sources: ReadonlyArray<UsageBillingSource
 
 export const billingFilterLabels: Readonly<Record<UsageBillingFilter, string>> = {
   balance: 'API',
-  subscription: '订阅',
+  subscription: '订阅套餐',
   free: '未扣费',
   unknown: '不确定',
   refunded: '退款',
