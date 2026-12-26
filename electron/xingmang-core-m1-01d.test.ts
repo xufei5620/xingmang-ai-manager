@@ -351,7 +351,7 @@ describe('xingmang/core M1-01 Batch 3 account, firstRun, chat additions & permis
     const twoFaResetConfirm = await xmBackend.account.submitTwoFactorCode({ twoFactorCode: '123456' })
     expect(twoFaResetConfirm.ok && twoFaResetConfirm.data.authenticated && twoFaResetConfirm.data.lease?.userId).toBe(10003)
 
-    // 8c. 找回口令：临时登录失败；临时登录已过但改设新口令失败（temporary 可补完改密 / unknown 回执未知）
+    // 8c. 找回密码：临时登录失败（newPasswordApplyFailed + 明确提示且不可复用）；临时登录已过但改设新密码失败（temporary 可补完改密 / unknown 回执未知）
     await xmBackend.account.sendPasswordResetCode({ email: 'demo@example.com' })
     xmBackend.mockAccount.setNextFailure('resetPasswordTempLogin', 'NETWORK_ERROR')
     const tempLoginFailReset = await xmBackend.account.resetPassword({
@@ -359,7 +359,26 @@ describe('xingmang/core M1-01 Batch 3 account, firstRun, chat additions & permis
       resetInput: 'https://example.test/reset?token=888666',
       newLoginPassword: 'TempResetFail9!',
     })
-    expect(!tempLoginFailReset.ok && tempLoginFailReset.error.code).toBe('NETWORK_ERROR')
+    expect(tempLoginFailReset.ok).toBe(true)
+    if (tempLoginFailReset.ok && tempLoginFailReset.data.status === 'newPasswordApplyFailed') {
+      expect(tempLoginFailReset.data.activeCredentialKind).toBe('temporary')
+      expect(tempLoginFailReset.data.authenticated).toBe(false)
+      expect(tempLoginFailReset.data.canRetryApplyNewPassword).toBe(false)
+      expect(tempLoginFailReset.data.customerMessage).toBe('原密码已失效，新密码还没有设置成功，请重新获取重置邮件。')
+    } else {
+      throw new Error('expected newPasswordApplyFailed result when resetPasswordTempLogin fails')
+    }
+    const oldAfterTempFail = await xmBackend.account.login({
+      identifier: 'demo@example.com',
+      loginPassword: 'ResetNew9!',
+    })
+    expect(!oldAfterTempFail.ok && oldAfterTempFail.error.code).toBe('INVALID_CREDENTIALS')
+    const reuseAfterTempFail = await xmBackend.account.resetPassword({
+      email: 'demo@example.com',
+      resetInput: 'https://example.test/reset?token=888666',
+      newLoginPassword: 'TempResetFail9!',
+    })
+    expect(!reuseAfterTempFail.ok && reuseAfterTempFail.error.code).toBe('EMAIL_CODE_INVALID')
 
     await xmBackend.account.sendPasswordResetCode({ email: 'demo@example.com' })
     xmBackend.mockAccount.setNextFailure('resetPasswordApplyNewPassword', 'SERVER_ERROR')
@@ -463,7 +482,7 @@ describe('xingmang/core M1-01 Batch 3 account, firstRun, chat additions & permis
     expect(logoutRes.ok && logoutRes.data.loggedOut).toBe(true)
     expect(xmBackend.getLease()).toBeNull()
 
-    // 10. I3 红线核查：全量返回体与事件绝对不含明文口令、临时重置口令或验证码
+    // 10. I3 红线核查：全量返回体与事件绝对不含明文密码、临时重置密码或验证码
     const serialized = JSON.stringify({ observedOutputs, xmEvents })
     for (const secretInput of [
       'Pass1234!',
@@ -484,6 +503,213 @@ describe('xingmang/core M1-01 Batch 3 account, firstRun, chat additions & permis
       'Reset#',
     ]) {
       expect(serialized.includes(secretInput)).toBe(false)
+    }
+  })
+
+  it('account 2660-9 & 2660-10: tracks pendingNewPasswordSetup across 2FA apply failure, changePassword, switchSavedAccount & logout', async () => {
+    const backend = createMockUiBackend({ scenario: 'ready', siteId: 'xm', platform: 'windows' })
+    const events: AccountDomainEvent[] = []
+    backend.account.subscribe((ev) => events.push(ev))
+
+    // 2660-9：同一在线账号重置时临时登录失败，必须令当前会话失效并发出明确提示、不可再以原密码或旧链接重试
+    await backend.account.sendPasswordResetCode({ email: 'demo@example.com' })
+    backend.mockAccount.setNextFailure('resetPasswordTempLogin', 'NETWORK_ERROR')
+    const sameUserTempFail = await backend.account.resetPassword({
+      email: 'demo@example.com',
+      resetInput: 'https://example.test/reset?token=888666',
+      newLoginPassword: 'NextFailPass9!',
+    })
+    expect(sameUserTempFail.ok).toBe(true)
+    if (sameUserTempFail.ok && sameUserTempFail.data.status === 'newPasswordApplyFailed') {
+      expect(sameUserTempFail.data.activeCredentialKind).toBe('temporary')
+      expect(sameUserTempFail.data.authenticated).toBe(false)
+      expect(sameUserTempFail.data.canRetryApplyNewPassword).toBe(false)
+      expect(sameUserTempFail.data.session?.authenticated).toBe(false)
+      expect(sameUserTempFail.data.session?.pendingNewPasswordSetup).toBe(false)
+      expect(sameUserTempFail.data.customerMessage).toBe('原密码已失效，新密码还没有设置成功，请重新获取重置邮件。')
+    } else {
+      throw new Error('expected same-user temp login failure to return newPasswordApplyFailed')
+    }
+    expect(events.some((ev) => ev.type === 'session-expired')).toBe(true)
+    const oldLoginRejected = await backend.account.login({ identifier: 'demo@example.com', loginPassword: 'Pass1234!' })
+    expect(!oldLoginRejected.ok && oldLoginRejected.error.code).toBe('INVALID_CREDENTIALS')
+    const sameLinkReuse = await backend.account.resetPassword({
+      email: 'demo@example.com',
+      resetInput: 'https://example.test/reset?token=888666',
+      newLoginPassword: 'NextFailPass9!',
+    })
+    expect(!sameLinkReuse.ok && sameLinkReuse.error.code).toBe('EMAIL_CODE_INVALID')
+
+    // 2660-10（a）：2FA 通过后 resetPasswordApplyNewPassword 失败 -> getSession 与 session-changed 均带 pendingNewPasswordSetup: true -> changePassword 后清零并发 session-changed
+    events.length = 0
+    await backend.account.sendPasswordResetCode({ email: '2fa@example.com' })
+    const twoFaInit = await backend.account.resetPassword({
+      email: '2fa@example.com',
+      resetInput: '您好，您的重置口令：888666',
+      newLoginPassword: 'TwoFaTarget9!',
+    })
+    expect(twoFaInit.ok && twoFaInit.data.status).toBe('needs-two-factor')
+    backend.mockAccount.setNextFailure('resetPasswordApplyNewPassword', 'SERVER_ERROR')
+    const twoFaPartial = await backend.account.submitTwoFactorCode({ twoFactorCode: '123456' })
+    expect(!twoFaPartial.ok).toBe(true)
+
+    const partialSess = await backend.account.getSession()
+    expect(partialSess.ok && partialSess.data.authenticated).toBe(true)
+    expect(partialSess.ok && partialSess.data.pendingNewPasswordSetup).toBe(true)
+    const lastChangedAfter2fa = [...events].reverse().find((ev) => ev.type === 'session-changed')
+    expect(
+      lastChangedAfter2fa?.type === 'session-changed' &&
+        lastChangedAfter2fa.session.authenticated &&
+        lastChangedAfter2fa.session.pendingNewPasswordSetup,
+    ).toBe(true)
+
+    events.length = 0
+    const finishSetup = await backend.account.changePassword({
+      useResetTemporaryCredential: true,
+      newPassword: 'CompletedSetup9!',
+    })
+    expect(finishSetup.ok && finishSetup.data.changed && !finishSetup.data.requiresRelogin).toBe(true)
+    const clearedEvent = [...events].reverse().find((ev) => ev.type === 'session-changed')
+    expect(
+      clearedEvent?.type === 'session-changed' &&
+        clearedEvent.session.authenticated &&
+        clearedEvent.session.pendingNewPasswordSetup === false,
+    ).toBe(true)
+    const afterSetupSess = await backend.account.getSession()
+    expect(afterSetupSess.ok && afterSetupSess.data.pendingNewPasswordSetup).toBe(false)
+
+    // 2660-10（b）：switchSavedAccount 必须清零 pendingNewPasswordSetup 并广播 false
+    await backend.account.sendPasswordResetCode({ email: 'demo@example.com' })
+    backend.mockAccount.setNextFailure('resetPasswordApplyNewPassword', 'SERVER_ERROR')
+    const partialDemo = await backend.account.resetPassword({
+      email: 'demo@example.com',
+      resetInput: 'https://example.test/reset?token=888666',
+      newLoginPassword: 'TempDemo9!',
+    })
+    expect(partialDemo.ok && partialDemo.data.status === 'newPasswordApplyFailed' && partialDemo.data.session?.pendingNewPasswordSetup).toBe(true)
+
+    events.length = 0
+    const switched = await backend.account.switchSavedAccount({ savedAccountId: 'saved-xm-10002' })
+    expect(switched.ok && switched.data.pendingNewPasswordSetup === false).toBe(true)
+    const switchedEvent = [...events].reverse().find((ev) => ev.type === 'session-changed')
+    expect(switchedEvent?.type === 'session-changed' && switchedEvent.session.pendingNewPasswordSetup === false).toBe(true)
+    const switchedBack = await backend.account.switchSavedAccount({ savedAccountId: 'saved-xm-10001' })
+    expect(switchedBack.ok && switchedBack.data.pendingNewPasswordSetup === false).toBe(true)
+
+    // 2660-10（c）：logout 必须清零 pendingNewPasswordSetup 并广播 false
+    await backend.account.sendPasswordResetCode({ email: 'demo@example.com' })
+    backend.mockAccount.setNextFailure('resetPasswordApplyNewPassword', 'SERVER_ERROR')
+    const partialForLogout = await backend.account.resetPassword({
+      email: 'demo@example.com',
+      resetInput: 'https://example.test/reset?token=888666',
+      newLoginPassword: 'TempLogout9!',
+    })
+    expect(partialForLogout.ok && partialForLogout.data.status === 'newPasswordApplyFailed' && partialForLogout.data.session?.pendingNewPasswordSetup).toBe(true)
+
+    events.length = 0
+    const logoutRes = await backend.account.logout()
+    expect(logoutRes.ok && logoutRes.data.loggedOut).toBe(true)
+    const logoutEvent = [...events].reverse().find((ev) => ev.type === 'session-changed')
+    expect(logoutEvent?.type === 'session-changed' && logoutEvent.session.pendingNewPasswordSetup === false).toBe(true)
+    const afterLogoutSess = await backend.account.getSession()
+    expect(afterLogoutSess.ok && afterLogoutSess.data.pendingNewPasswordSetup === false).toBe(true)
+  })
+
+  it('account & firstRun 2660-11: uses customer-facing wording free of 口令, 凭据, and 明确回执 across success and failure copy', async () => {
+    const xm = createMockUiBackend({ scenario: 'unauthenticated', siteId: 'xm', platform: 'windows' })
+    const api = createMockUiBackend({ scenario: 'unauthenticated', siteId: 'api', platform: 'windows' })
+    const linux = createMockUiBackend({ scenario: 'unauthenticated', siteId: 'xm', platform: 'linux' })
+    const messages: string[] = []
+    xm.account.subscribe((ev) => {
+      if (ev.type === 'session-expired') messages.push(ev.notice.customerMessage)
+    })
+    const collectMessage = (res: {
+      readonly ok: boolean
+      readonly data?: unknown
+      readonly error?: { readonly customerMessage?: string }
+    }) => {
+      if (res.ok && res.data && typeof res.data === 'object' && 'customerMessage' in res.data) {
+        const msg = (res.data as { customerMessage?: unknown }).customerMessage
+        if (typeof msg === 'string') messages.push(msg)
+      }
+      if (!res.ok && res.error?.customerMessage) messages.push(res.error.customerMessage)
+    }
+
+    collectMessage(await xm.account.login({}))
+    collectMessage(await xm.account.login({ identifier: 'bad', loginPassword: '' }))
+    collectMessage(await xm.account.login({ identifier: 'demo@example.com', loginPassword: 'WrongPassword1!' }))
+    collectMessage(await xm.account.login({ useStoredCredential: true }))
+    await xm.account.login({ identifier: 'demo@example.com', loginPassword: 'Pass1234!', rememberLogin: true })
+    collectMessage(await xm.account.login({ useStoredCredential: true, identifier: 'other@example.com' }))
+    collectMessage(await linux.account.login({ useStoredCredential: true }))
+    collectMessage(await linux.account.getRememberedLogin())
+    collectMessage(await linux.account.clearRememberedLogin())
+
+    collectMessage(await xm.account.submitTwoFactorCode({ twoFactorCode: '123456' }))
+    collectMessage(await xm.account.login({ identifier: '2fa@example.com', loginPassword: 'Pass1234!' }))
+    xm.mockAccount.expirePendingTwoFactor()
+    collectMessage(await xm.account.submitTwoFactorCode({ twoFactorCode: '123456' }))
+
+    xm.mockAccount.setRejectRegisteredEmailCode(true)
+    collectMessage(await xm.account.sendRegistrationCode({ email: 'demo@example.com' }))
+    collectMessage(await xm.account.register({ username: '', email: 'bad', registerPassword: '' }))
+    collectMessage(await xm.account.register({ username: 'fresh', email: 'fresh@example.com', registerPassword: 'short' }))
+
+    collectMessage(await api.account.sendPasswordResetCode({ email: 'legacy@example.com' }))
+    collectMessage(await xm.account.sendPasswordResetCode({ email: 'demo@example.com' }))
+    collectMessage(await api.account.resetPassword({ email: 'legacy@example.com', resetInput: '888666', newLoginPassword: 'NewPass12!' }))
+    collectMessage(await xm.account.resetPassword({ email: '', resetInput: '', newLoginPassword: '' }))
+    collectMessage(await xm.account.resetPassword({ email: 'demo@example.com', resetInput: '888666', newLoginPassword: 'short' }))
+    collectMessage(await xm.account.resetPassword({ email: 'demo@example.com', resetInput: 'no token here', newLoginPassword: 'NewPass12!' }))
+    collectMessage(await xm.account.resetPassword({ email: 'demo@example.com', resetInput: '000000', newLoginPassword: 'NewPass12!' }))
+
+    xm.mockAccount.setNextFailure('resetPasswordTempLogin', 'NETWORK_ERROR')
+    collectMessage(await xm.account.resetPassword({ email: 'demo@example.com', resetInput: '888666', newLoginPassword: 'NewPass12!' }))
+    await xm.account.sendPasswordResetCode({ email: 'demo@example.com' })
+    xm.mockAccount.setNextFailure('resetPasswordApplyNewPassword', 'PASSWORD_CHANGE_UNCONFIRMED')
+    collectMessage(await xm.account.resetPassword({ email: 'demo@example.com', resetInput: '888666', newLoginPassword: 'NewPass12!' }))
+    await xm.account.sendPasswordResetCode({ email: 'demo@example.com' })
+    xm.mockAccount.setNextFailure('resetPasswordApplyNewPassword', 'SESSION_EXPIRED')
+    collectMessage(await xm.account.resetPassword({ email: 'demo@example.com', resetInput: '888666', newLoginPassword: 'NewPass12!' }))
+    await xm.account.sendPasswordResetCode({ email: 'demo@example.com' })
+    xm.mockAccount.setNextFailure('resetPasswordApplyNewPassword', 'SERVER_ERROR')
+    collectMessage(await xm.account.resetPassword({ email: 'demo@example.com', resetInput: '888666', newLoginPassword: 'NewPass12!' }))
+
+    collectMessage(await xm.account.changePassword({ useResetTemporaryCredential: true, newPassword: 'ChangeViaTemp1!' }))
+    collectMessage(await xm.account.changePassword({ useResetTemporaryCredential: true, newPassword: 'ChangeViaTemp2!' }))
+    collectMessage(await xm.account.changePassword({ currentPassword: 'ChangeViaTemp1!', newPassword: 'short' }))
+    collectMessage(await xm.account.changePassword({ currentPassword: 'WrongCurrent1!', newPassword: 'NextPass1!' }))
+    xm.mockAccount.setNextFailure('changePassword', 'PASSWORD_CHANGE_UNCONFIRMED')
+    collectMessage(await xm.account.changePassword({ currentPassword: 'ChangeViaTemp1!', newPassword: 'NextPass1!' }))
+    collectMessage(await xm.account.changePassword({ currentPassword: 'ChangeViaTemp1!', newPassword: 'NextPass1!' }))
+    collectMessage(await xm.account.reauthenticate({ loginPassword: '' }))
+    collectMessage(await xm.account.reauthenticate({ loginPassword: 'WrongPassword!' }))
+    await xm.account.reauthenticate({ loginPassword: 'ChangeViaTemp1!' })
+    collectMessage(await xm.account.changePassword({ currentPassword: 'ChangeViaTemp1!', newPassword: 'ChangeSuccess1!' }))
+    xm.mockAccount.setCapabilitiesOverride({ supportsChangePassword: false })
+    collectMessage(await xm.account.changePassword({ currentPassword: 'ChangeSuccess1!', newPassword: 'AnotherPass1!' }))
+    xm.mockAccount.setCapabilitiesOverride(null)
+    await xm.account.sendPasswordResetCode({ email: 'demo@example.com' })
+    collectMessage(await xm.account.resetPassword({ email: 'demo@example.com', resetInput: '888666', newLoginPassword: 'ResetDone1!' }))
+    collectMessage(await xm.account.updateDisplayName({ displayName: 'sk-leak-check' }))
+
+    await api.account.login({ identifier: 'legacy@example.com', loginPassword: 'Pass1234!' })
+    collectMessage(await api.account.changePassword({ currentPassword: 'Pass1234!', newPassword: 'ApiChanged1!' }))
+
+    const readyBackend = createMockUiBackend({ scenario: 'ready', siteId: 'xm', platform: 'windows' })
+    readyBackend.mockFirstRun.configureCustomerProfile({ customerKind: 'returning', upgradedFromVersion: '0.2.27' })
+    const firstRunSnap = await readyBackend.firstRun.getState()
+    expect(firstRunSnap.ok).toBe(true)
+    if (firstRunSnap.ok) {
+      expect(firstRunSnap.data.upgradeNotice.relocationLinks.length).toBeGreaterThan(0)
+      for (const link of firstRunSnap.data.upgradeNotice.relocationLinks) {
+        messages.push(link.label, link.displayLocation)
+      }
+    }
+
+    expect(messages.length).toBeGreaterThan(20)
+    for (const msg of messages) {
+      expect(msg).not.toMatch(/口令|凭据|明确回执/)
     }
   })
 

@@ -98,10 +98,13 @@ function stableWindowsPathIdentity(value: string): StableWindowsPathIdentity | n
 function sameWindowsPathIdentity(left: string, right: string): boolean {
   try {
     const leftIdentity = stableWindowsPathIdentity(left)
+    if (!leftIdentity) return false
+    if (path.win32.resolve(left) === path.win32.resolve(right)) {
+      return true
+    }
     const rightIdentity = stableWindowsPathIdentity(right)
     return Boolean(
-      leftIdentity
-      && rightIdentity
+      rightIdentity
       && sameWindowsPathComponent(leftIdentity.stats, rightIdentity.stats)
       && normalizedWindowsNativePath(leftIdentity.nativePath)
         === normalizedWindowsNativePath(rightIdentity.nativePath),

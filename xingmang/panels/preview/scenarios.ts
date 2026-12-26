@@ -1,3 +1,4 @@
+import { loginFixtures, type LoginFixtureConfig } from '../fixtures/login'
 import { loadingBalanceAccount, lowBalanceAccount, maintenanceNotice, offlineNotice, unreadBalanceAccount } from '../fixtures/shell'
 import { firstReleaseFeatures } from '../fixtures/open-features'
 import type { OpenFeatures } from '../app/features'
@@ -6,6 +7,8 @@ import type { ComposerAttachment, HeroScene, VoiceInputState } from '../pages/ho
 import type { ToastMessage } from '../ui/Toast'
 
 export interface PreviewScenario {
+  page?: 'home' | 'login'
+  login?: LoginFixtureConfig
   theme?: 'light' | 'dark'
   scene?: Partial<HeroScene>
   account?: SidebarAccount
@@ -90,4 +93,30 @@ export const scenarios: Readonly<Record<string, PreviewScenario>> = {
       { id: 'studio', name: '工作室照片.jpg', icon: 'image', image: true },
     ],
   },
+  登录1_登录: { page: 'login', login: loginFixtures.登录1_登录 },
+  登录1_密码错误: { page: 'login', login: loginFixtures.登录1_密码错误 },
+  登录1_网络中断: { page: 'login', login: loginFixtures.登录1_网络中断 },
+  登录2_注册: { page: 'login', login: loginFixtures.登录2_注册 },
+  登录2_注册_邮箱拼写提示: { page: 'login', login: loginFixtures.登录2_注册_邮箱拼写提示 },
+  登录2_注册_邮箱已注册: { page: 'login', login: loginFixtures.登录2_注册_邮箱已注册 },
+  登录2_注册_填写信息: { page: 'login', login: loginFixtures.登录2_注册_填写信息 },
+  登录2_注册_验证码错误: { page: 'login', login: loginFixtures.登录2_注册_验证码错误 },
+  登录2_注册_重新发送: { page: 'login', login: loginFixtures.登录2_注册_重新发送 },
+  登录2_注册_注册后未登录: { page: 'login', login: loginFixtures.登录2_注册_注册后未登录 },
+  登录3_找回密码: { page: 'login', login: loginFixtures.登录3_找回密码 },
+  登录3_粘贴重置链接: { page: 'login', login: loginFixtures.登录3_粘贴重置链接 },
+  登录3_重新发送: { page: 'login', login: loginFixtures.登录3_重新发送 },
+  登录3_链接已过期: { page: 'login', login: loginFixtures.登录3_链接已过期 },
+  登录3_设置新密码: { page: 'login', login: loginFixtures.登录3_设置新密码 },
+  登录4_两步验证: { page: 'login', login: loginFixtures.登录4_两步验证 },
+  登录5_历史账号: { page: 'login', login: loginFixtures.登录5_历史账号 },
+  登录6_退出后: { page: 'login', login: loginFixtures.登录6_退出后 },
+  登录6_已保存的密码不正确: { page: 'login', login: loginFixtures.登录6_已保存的密码不正确 },
+  登录_深色: { page: 'login', theme: 'dark', login: loginFixtures.登录_深色 },
+  登录2_深色: { page: 'login', theme: 'dark', login: loginFixtures.登录2_深色 },
+  登录_验证码方式1_登录: { page: 'login', login: loginFixtures.登录_验证码方式1_登录 },
+  登录_验证码方式2_输入验证码: { page: 'login', login: loginFixtures.登录_验证码方式2_输入验证码 },
+  登录_验证码方式3_验证码错误: { page: 'login', login: loginFixtures.登录_验证码方式3_验证码错误 },
+  登录_验证码方式4_首次注册: { page: 'login', login: loginFixtures.登录_验证码方式4_首次注册 },
+  登录_验证码方式5_设置新密码: { page: 'login', login: loginFixtures.登录_验证码方式5_设置新密码 },
 }

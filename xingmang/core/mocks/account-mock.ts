@@ -430,6 +430,12 @@ export function createMockAccountService(reader: MockAccountStateReader): MockAc
       expiredNotice: lease === null && expiredNotice ? { ...expiredNotice } : null,
       pendingTwoFactor: buildPendingTwoFactorView(pendingTwoFactor),
       sessionOnly: !caps.supportsPersistentSession,
+      pendingNewPasswordSetup: Boolean(
+        lease &&
+        pendingResetTemporaryCredential &&
+        pendingResetTemporaryCredential.siteId === lease.siteId &&
+        pendingResetTemporaryCredential.userId === lease.userId,
+      ),
       capabilities: caps,
     }
   }
@@ -478,7 +484,7 @@ export function createMockAccountService(reader: MockAccountStateReader): MockAc
     if (code === 'PASSWORD_CHANGE_UNCONFIRMED') {
       return uiErr(
         'PASSWORD_CHANGE_UNCONFIRMED',
-        '修改密码请求已发出，但未收到服务明确回执；如果原密码无法登录，请用新密码重新登录。',
+        '修改密码请求已发出，但没有确认新密码是否生效；如果原密码无法登录，请用新密码重新登录。',
         { retryable: false, actionHint: 'sign-in' },
       )
     }
@@ -527,7 +533,7 @@ export function createMockAccountService(reader: MockAccountStateReader): MockAc
 
     async login(input: AccountLoginInput) {
       if (!input || typeof input !== 'object') {
-        return uiErr('INVALID_INPUT', '请填写完整的账号与口令。')
+        return uiErr('INVALID_INPUT', '请填写完整的账号与密码。')
       }
       const targetSite = reader.getSiteId()
       const caps = activeCapabilities(targetSite)
@@ -535,25 +541,25 @@ export function createMockAccountService(reader: MockAccountStateReader): MockAc
       let loginCredential = ''
       if (input.useStoredCredential === true) {
         if (!caps.supportsRememberLogin) {
-          return uiErr('UNSUPPORTED', '当前系统不支持使用已保存的登录凭据。')
+          return uiErr('UNSUPPORTED', '当前系统不支持使用已保存的登录信息。')
         }
         const stored = rememberedBySite.get(targetSite)
         if (!stored) {
-          return uiErr('INVALID_CREDENTIALS', '本机暂无已保存的登录凭据，请重新输入口令登录。', { actionHint: 'sign-in' })
+          return uiErr('INVALID_CREDENTIALS', '本机暂无已保存的登录信息，请重新输入密码登录。', { actionHint: 'sign-in' })
         }
         if (input.identifier !== undefined && input.identifier.trim().toLowerCase() !== stored.identifier.toLowerCase()) {
-          return uiErr('INVALID_CREDENTIALS', '所填账号与已保存凭据不匹配，请重新输入口令登录。', { actionHint: 'sign-in' })
+          return uiErr('INVALID_CREDENTIALS', '所填账号与已保存的登录信息不匹配，请重新输入密码登录。', { actionHint: 'sign-in' })
         }
         identifier = stored.identifier
         loginCredential = stored.credentialValue
       } else {
         if (typeof input.identifier !== 'string' || typeof input.loginPassword !== 'string') {
-          return uiErr('INVALID_INPUT', '请填写完整的账号与口令。')
+          return uiErr('INVALID_INPUT', '请填写完整的账号与密码。')
         }
         identifier = input.identifier.trim()
         loginCredential = input.loginPassword
         if (!identifier || !loginCredential || loginCredential.length > 256 || UNSAFE_TEXT_RE.test(identifier)) {
-          return uiErr('INVALID_INPUT', '请输入有效的账号或邮箱以及口令。')
+          return uiErr('INVALID_INPUT', '请输入有效的账号或邮箱以及密码。')
         }
       }
 
@@ -565,7 +571,7 @@ export function createMockAccountService(reader: MockAccountStateReader): MockAc
 
       const record = findRecordByIdentifier(targetSite, identifier)
       if (!record || record.credentialValue !== loginCredential) {
-        return uiErr('INVALID_CREDENTIALS', '账号或口令不正确，请核对后重试。', { actionHint: 'sign-in' })
+        return uiErr('INVALID_CREDENTIALS', '账号或密码不正确，请核对后重试。', { actionHint: 'sign-in' })
       }
 
       if (caps.supportsTwoFactorLogin && requiresTwoFactorForRecord(record)) {
@@ -655,11 +661,11 @@ export function createMockAccountService(reader: MockAccountStateReader): MockAc
         return uiErr('UNSUPPORTED', '当前账号服务不支持在客户端内完成两步验证。')
       }
       if (!pendingTwoFactor) {
-        return uiErr('TWO_FACTOR_EXPIRED', '两步验证已超时或尚未发起，请重新输入口令登录。', { actionHint: 'sign-in' })
+        return uiErr('TWO_FACTOR_EXPIRED', '两步验证已超时或尚未发起，请重新输入密码登录。', { actionHint: 'sign-in' })
       }
       if (currentTime().getTime() > pendingTwoFactor.expiresAtMs) {
         pendingTwoFactor = null
-        return uiErr('TWO_FACTOR_EXPIRED', '验证已超时，请重新输入口令登录。', { actionHint: 'sign-in' })
+        return uiErr('TWO_FACTOR_EXPIRED', '验证已超时，请重新输入密码登录。', { actionHint: 'sign-in' })
       }
       if (code !== pendingTwoFactor.expectedCode) {
         return uiErr('TWO_FACTOR_INVALID_CODE', '两步验证码错误或已过期，请核对验证器中的最新数字后重试。', {
@@ -681,11 +687,12 @@ export function createMockAccountService(reader: MockAccountStateReader): MockAc
             target.sessionExpired = true
             target.updatedAt = nowIso()
             updateRememberedForRecord(target.siteId, target, null)
+            pendingResetTemporaryCredential = null
             expiredNotice = {
               expiredUserId: target.userId,
               identifierHint: target.email,
               reason: 'passwordChanged',
-              customerMessage: '两步验证已通过，但无法确认新口令是否生效，请重新登录确认。',
+              customerMessage: '两步验证已通过，但没有确认新密码是否生效，请重新登录确认。',
             }
             const nextRev = currentRevision() + 1
             commitTransition({ nextLease: null, forceUnauthenticatedScenario: true })
@@ -714,7 +721,7 @@ export function createMockAccountService(reader: MockAccountStateReader): MockAc
           emit({ type: 'saved-accounts-changed', sessionRevision: session.sessionRevision, items: buildSavedEntries() })
           return uiErr(
             applyInjected.error.code,
-            '两步验证已通过并完成临时登录，但改设新口令未成功；当前仍使用临时凭据保持登录，请在账号安全中完成改密。',
+            '两步验证已通过并完成临时登录，但改设新密码未成功；当前仍保持临时登录状态，请在账号安全中完成改密。',
           )
         }
         target.credentialValue = challenge.pendingNewLoginPassword
@@ -757,7 +764,7 @@ export function createMockAccountService(reader: MockAccountStateReader): MockAc
 
     async reauthenticate(input: AccountReauthenticateInput) {
       if (!input || typeof input.loginPassword !== 'string' || !input.loginPassword || input.loginPassword.length > 256) {
-        return uiErr('INVALID_INPUT', '请填写账号口令后再重新验证登录。')
+        return uiErr('INVALID_INPUT', '请填写账号密码后再重新验证登录。')
       }
       const startRev = currentRevision()
       const currentSite = reader.getSiteId()
@@ -790,7 +797,7 @@ export function createMockAccountService(reader: MockAccountStateReader): MockAc
       }
 
       if (!target || target.credentialValue !== input.loginPassword) {
-        return uiErr('INVALID_CREDENTIALS', '重新登录验证未通过，请核对口令后重试。', { actionHint: 'sign-in' })
+        return uiErr('INVALID_CREDENTIALS', '重新登录验证未通过，请核对密码后重试。', { actionHint: 'sign-in' })
       }
 
       const caps = activeCapabilities(target.siteId)
@@ -862,7 +869,7 @@ export function createMockAccountService(reader: MockAccountStateReader): MockAc
       const injected = consumeInjectedFailure('getRememberedLogin')
       if (injected) return injected
       if (!activeCapabilities(targetSite).supportsRememberLogin) {
-        return uiErr('UNSUPPORTED', '当前系统不支持安全保存登录凭据。')
+        return uiErr('UNSUPPORTED', '当前系统不支持安全保存登录信息。')
       }
       const stored = rememberedBySite.get(targetSite) ?? null
       return uiOk<AccountRememberedLoginSnapshot>({
@@ -879,7 +886,7 @@ export function createMockAccountService(reader: MockAccountStateReader): MockAc
       const injected = consumeInjectedFailure('clearRememberedLogin')
       if (injected) return injected
       if (!activeCapabilities(targetSite).supportsRememberLogin) {
-        return uiErr('UNSUPPORTED', '当前系统不支持安全保存登录凭据。')
+        return uiErr('UNSUPPORTED', '当前系统不支持安全保存登录信息。')
       }
       rememberedBySite.delete(targetSite)
       return uiOk({ cleared: true as const })
@@ -905,7 +912,7 @@ export function createMockAccountService(reader: MockAccountStateReader): MockAc
       if (findRecordByEmail(targetSite, email)) {
         validEmailCodes.delete(codeSlot)
         if (rejectRegisteredEmailCode) {
-          return uiErr('ACCOUNT_ALREADY_EXISTS', '该邮箱已注册账号，请直接登录或找回口令。')
+          return uiErr('ACCOUNT_ALREADY_EXISTS', '该邮箱已注册账号，请直接登录或找回密码。')
         }
         return uiOk<AccountCodeSentResult>({
           sent: true,
@@ -928,7 +935,7 @@ export function createMockAccountService(reader: MockAccountStateReader): MockAc
         typeof input.email !== 'string' ||
         typeof input.registerPassword !== 'string'
       ) {
-        return uiErr('INVALID_INPUT', '请完整填写用户名、邮箱与口令。')
+        return uiErr('INVALID_INPUT', '请完整填写用户名、邮箱与密码。')
       }
       const username = input.username.trim()
       const email = input.email.trim().toLowerCase()
@@ -952,7 +959,7 @@ export function createMockAccountService(reader: MockAccountStateReader): MockAc
         input.registerPassword.length > caps.passwordMaxLength ||
         UNSAFE_TEXT_RE.test(input.registerPassword)
       ) {
-        return uiErr('INVALID_INPUT', `口令长度需为 ${caps.passwordMinLength} 到 ${caps.passwordMaxLength} 位。`)
+        return uiErr('INVALID_INPUT', `密码长度需为 ${caps.passwordMinLength} 到 ${caps.passwordMaxLength} 位。`)
       }
       if (findRecordByIdentifier(targetSite, username) || findRecordByEmail(targetSite, email)) {
         return uiErr('ACCOUNT_ALREADY_EXISTS', '用户名或邮箱已被占用，请更换后再试。')
@@ -1042,7 +1049,7 @@ export function createMockAccountService(reader: MockAccountStateReader): MockAc
       if (injected) return injected
 
       if (!activeCapabilities(targetSite).supportsPasswordReset) {
-        return uiErr('PASSWORD_RESET_UNSUPPORTED', '当前账号服务暂不支持在客户端内找回口令。')
+        return uiErr('PASSWORD_RESET_UNSUPPORTED', '当前账号服务暂不支持在客户端内找回密码。')
       }
       const email = input.email.trim().toLowerCase()
       const matched = findRecordByEmail(targetSite, email)
@@ -1054,7 +1061,7 @@ export function createMockAccountService(reader: MockAccountStateReader): MockAc
       return uiOk<AccountCodeSentResult>({
         sent: true,
         cooldownSeconds: 60,
-        customerMessage: '找回口令验证信息已发送至你的邮箱，请在收到后粘贴重置链接或邮件内容。',
+        customerMessage: '找回密码验证信息已发送至你的邮箱，请在收到后粘贴重置链接或邮件内容。',
       })
     },
 
@@ -1067,7 +1074,7 @@ export function createMockAccountService(reader: MockAccountStateReader): MockAc
         !VALID_EMAIL_RE.test(input.email.trim()) ||
         !input.resetInput.trim()
       ) {
-        return uiErr('INVALID_INPUT', '请填写绑定邮箱、粘贴的重置链接或邮件内容，以及要设置的新口令。')
+        return uiErr('INVALID_INPUT', '请填写绑定邮箱、粘贴的重置链接或邮件内容，以及要设置的新密码。')
       }
       const startRev = currentRevision()
       const targetSite = reader.getSiteId()
@@ -1078,18 +1085,18 @@ export function createMockAccountService(reader: MockAccountStateReader): MockAc
 
       const caps = activeCapabilities(targetSite)
       if (!caps.supportsPasswordReset) {
-        return uiErr('PASSWORD_RESET_UNSUPPORTED', '当前账号服务暂不支持在客户端内重置口令。')
+        return uiErr('PASSWORD_RESET_UNSUPPORTED', '当前账号服务暂不支持在客户端内重置密码。')
       }
       if (
         input.newLoginPassword.length < caps.passwordMinLength ||
         input.newLoginPassword.length > caps.passwordMaxLength ||
         UNSAFE_TEXT_RE.test(input.newLoginPassword)
       ) {
-        return uiErr('INVALID_INPUT', `新口令长度需为 ${caps.passwordMinLength} 到 ${caps.passwordMaxLength} 位。`)
+        return uiErr('INVALID_INPUT', `新密码长度需为 ${caps.passwordMinLength} 到 ${caps.passwordMaxLength} 位。`)
       }
       const extractedCode = extractResetTokenFromInput(input.resetInput)
       if (!extractedCode) {
-        return uiErr('INVALID_INPUT', '未从粘贴内容中识别出有效的重置口令，请粘贴完整的重置邮件或重置链接。')
+        return uiErr('INVALID_INPUT', '未从粘贴内容中识别出有效的重置链接或验证码，请粘贴完整的重置邮件或重置链接。')
       }
 
       const email = input.email.trim().toLowerCase()
@@ -1098,7 +1105,7 @@ export function createMockAccountService(reader: MockAccountStateReader): MockAc
       const consumedKey = `${targetSite}:${email}`
       const expected = validEmailCodes.get(resetSlot) ?? (consumedResetEmails.has(consumedKey) ? null : '888666')
       if (!matched || !expected || extractedCode !== expected) {
-        return uiErr('EMAIL_CODE_INVALID', '重置链接或口令无效或已过期，请重新发送后再试。')
+        return uiErr('EMAIL_CODE_INVALID', '重置链接或验证码无效或已过期，请重新发送后再试。')
       }
       validEmailCodes.delete(resetSlot)
       consumedResetEmails.add(consumedKey)
@@ -1111,6 +1118,8 @@ export function createMockAccountService(reader: MockAccountStateReader): MockAc
 
       const tempLoginInjected = consumeInjectedFailure('resetPasswordTempLogin')
       if (tempLoginInjected) {
+        pendingTwoFactor = null
+        pendingResetTemporaryCredential = null
         const currentLease = reader.getLease()
         if (currentLease && currentLease.siteId === matched.siteId && currentLease.userId === matched.userId) {
           matched.sessionExpired = true
@@ -1118,17 +1127,22 @@ export function createMockAccountService(reader: MockAccountStateReader): MockAc
             expiredUserId: matched.userId,
             identifierHint: matched.email,
             reason: 'passwordChanged',
-            customerMessage: '已完成重置验证，但自动登录失败，请重试或使用找回入口。',
+            customerMessage: '原密码已失效，新密码还没有设置成功，请重新获取重置邮件。',
           }
-          pendingTwoFactor = null
-          pendingResetTemporaryCredential = null
           commitTransition({ nextLease: null, forceUnauthenticatedScenario: true })
           const session = buildSessionSnapshot()
           emit({ type: 'session-expired', sessionRevision: session.sessionRevision, notice: expiredNotice })
           emit({ type: 'session-changed', sessionRevision: session.sessionRevision, session })
           emit({ type: 'saved-accounts-changed', sessionRevision: session.sessionRevision, items: buildSavedEntries() })
         }
-        return tempLoginInjected
+        return uiOk<AccountResetPasswordResult>({
+          status: 'newPasswordApplyFailed',
+          activeCredentialKind: 'temporary',
+          authenticated: false,
+          session: reader.getLease() ? null : buildSessionSnapshot(),
+          canRetryApplyNewPassword: false,
+          customerMessage: '原密码已失效，新密码还没有设置成功，请重新获取重置邮件。',
+        })
       }
 
       if (caps.supportsTwoFactorLogin && requiresTwoFactorForRecord(matched)) {
@@ -1173,7 +1187,7 @@ export function createMockAccountService(reader: MockAccountStateReader): MockAc
             expiredUserId: matched.userId,
             identifierHint: matched.email,
             reason: 'passwordChanged',
-            customerMessage: '已验证重置并尝试设置新口令，但未收到服务端明确回执；请尝试使用新口令登录或重新找回。',
+            customerMessage: '已验证重置并尝试设置新密码，但没有确认新密码是否生效；请尝试使用新密码登录或重新找回。',
           }
           commitTransition({ nextLease: null, forceUnauthenticatedScenario: true })
           const session = buildSessionSnapshot()
@@ -1197,7 +1211,7 @@ export function createMockAccountService(reader: MockAccountStateReader): MockAc
             expiredUserId: matched.userId,
             identifierHint: matched.email,
             reason: 'sessionExpired',
-            customerMessage: '临时登录已结束且新口令未能设上，当前账号仍以临时口令有效，请重新找回。',
+            customerMessage: '临时登录已结束且新密码未能设上，当前仍以临时密码有效，请重新找回。',
           }
           commitTransition({ nextLease: null, forceUnauthenticatedScenario: true })
           const session = buildSessionSnapshot()
@@ -1214,7 +1228,7 @@ export function createMockAccountService(reader: MockAccountStateReader): MockAc
           })
         }
 
-        // 临时登录仍在线且服务端明确拒绝改密：保持登录，并在内存中保留临时凭据以供后续补完改密
+        // 临时登录仍在线且服务端明确拒绝改密：保持登录，并在内存中保留临时登录密码以供后续补完改密
         expiredNotice = null
         pendingTwoFactor = null
         matched.sessionExpired = false
@@ -1238,7 +1252,7 @@ export function createMockAccountService(reader: MockAccountStateReader): MockAc
           authenticated: true,
           session,
           canRetryApplyNewPassword: true,
-          customerMessage: '已通过重置验证并登录，但改设新口令失败；当前临时口令仍有效并保持登录，请直接重新提交新口令。',
+          customerMessage: '已通过重置验证并登录，但改设新密码失败；当前仍保持临时登录状态，请直接重新提交新密码。',
         })
       }
 
@@ -1274,7 +1288,7 @@ export function createMockAccountService(reader: MockAccountStateReader): MockAc
       return uiOk<AccountResetPasswordResult>({
         status: 'signed-in',
         session,
-        customerMessage: '口令已重置并自动登录成功。',
+        customerMessage: '密码已重置并自动登录成功。',
       })
     },
 
@@ -1310,6 +1324,7 @@ export function createMockAccountService(reader: MockAccountStateReader): MockAc
       }
 
       pendingTwoFactor = null
+      pendingResetTemporaryCredential = null
       expiredNotice = null
       target.updatedAt = nowIso()
       const nextRev = currentRevision() + 1
@@ -1375,6 +1390,7 @@ export function createMockAccountService(reader: MockAccountStateReader): MockAc
       if (injected) return injected
 
       pendingTwoFactor = null
+      pendingResetTemporaryCredential = null
       expiredNotice = null
       commitTransition({ nextLease: null, forceUnauthenticatedScenario: true })
       const session = buildSessionSnapshot()
@@ -1410,7 +1426,7 @@ export function createMockAccountService(reader: MockAccountStateReader): MockAc
       }
       const nextName = input.displayName.trim()
       if (!nextName || nextName.length > 32 || UNSAFE_TEXT_RE.test(nextName) || SENSITIVE_DISPLAY_PREFIX_RE.test(nextName)) {
-        return uiErr('INVALID_INPUT', '名称需为 1 到 32 个正常字符，且不可包含敏感凭据片段。')
+        return uiErr('INVALID_INPUT', '名称需为 1 到 32 个正常字符，且不可包含敏感密钥或登录信息片段。')
       }
       const startRev = currentRevision()
       await waitGate('updateDisplayName')
@@ -1452,10 +1468,10 @@ export function createMockAccountService(reader: MockAccountStateReader): MockAc
 
     async changePassword(input: AccountChangePasswordInput) {
       if (!input || typeof input.newPassword !== 'string') {
-        return uiErr('INVALID_INPUT', '请输入当前口令与新口令。')
+        return uiErr('INVALID_INPUT', '请输入当前密码与新密码。')
       }
       if (!input.useResetTemporaryCredential && typeof input.currentPassword !== 'string') {
-        return uiErr('INVALID_INPUT', '请输入当前口令与新口令。')
+        return uiErr('INVALID_INPUT', '请输入当前密码与新密码。')
       }
 
       const startRev = currentRevision()
@@ -1465,12 +1481,12 @@ export function createMockAccountService(reader: MockAccountStateReader): MockAc
       const lease = reader.getLease()
       if (!lease) {
         nextFailureMethod = null
-        return uiErr('UNAUTHENTICATED', '请先登录后再修改口令。', { actionHint: 'sign-in' })
+        return uiErr('UNAUTHENTICATED', '请先登录后再修改密码。', { actionHint: 'sign-in' })
       }
       const caps = activeCapabilities(lease.siteId)
       if (!caps.supportsChangePassword) {
         nextFailureMethod = null
-        return uiErr('UNSUPPORTED', '当前账号服务不支持在客户端内修改口令。')
+        return uiErr('UNSUPPORTED', '当前账号服务不支持在客户端内修改密码。')
       }
 
       let currentToVerify: string | null = null
@@ -1481,14 +1497,14 @@ export function createMockAccountService(reader: MockAccountStateReader): MockAc
           pendingResetTemporaryCredential.userId !== lease.userId
         ) {
           nextFailureMethod = null
-          return uiErr('INVALID_INPUT', '当前没有待补完改密的临时重置凭据，请填写当前口令或重新找回。')
+          return uiErr('INVALID_INPUT', '当前没有待补完改密的临时重置状态，请填写当前密码或重新找回。')
         }
         currentToVerify = pendingResetTemporaryCredential.credentialValue
       } else {
         currentToVerify = input.currentPassword ?? ''
         if (!currentToVerify || currentToVerify.length > 256) {
           nextFailureMethod = null
-          return uiErr('INVALID_INPUT', '当前口令格式不正确。')
+          return uiErr('INVALID_INPUT', '当前密码格式不正确。')
         }
       }
 
@@ -1501,14 +1517,14 @@ export function createMockAccountService(reader: MockAccountStateReader): MockAc
         nextFailureMethod = null
         return uiErr(
           'INVALID_INPUT',
-          `新口令长度需为 ${caps.passwordMinLength} 到 ${caps.passwordMaxLength} 位且不能与当前口令相同。`,
+          `新密码长度需为 ${caps.passwordMinLength} 到 ${caps.passwordMaxLength} 位且不能与当前密码相同。`,
         )
       }
 
       const record = ensureRecordForLease(lease)
       if (record.credentialValue !== currentToVerify) {
         nextFailureMethod = null
-        return uiErr('INVALID_CREDENTIALS', '当前口令填写有误，请核对后再试。')
+        return uiErr('INVALID_CREDENTIALS', '当前密码填写有误，请核对后再试。')
       }
 
       const injected = consumeInjectedFailure('changePassword')
@@ -1546,6 +1562,11 @@ export function createMockAccountService(reader: MockAccountStateReader): MockAc
         return injected
       }
 
+      const hadPendingNewPasswordSetup = Boolean(
+        pendingResetTemporaryCredential &&
+        pendingResetTemporaryCredential.siteId === lease.siteId &&
+        pendingResetTemporaryCredential.userId === lease.userId,
+      )
       record.credentialValue = input.newPassword
       record.updatedAt = nowIso()
       pendingResetTemporaryCredential = null
@@ -1555,6 +1576,14 @@ export function createMockAccountService(reader: MockAccountStateReader): MockAc
       // 星芒账号确认改密成功保持登录且 sessionRevision 不变；历史账号成功则退出登录并递增 sessionRevision
       if (caps.accountKind === 'xingmang') {
         record.sessionExpired = false
+        if (hadPendingNewPasswordSetup) {
+          const session = buildSessionSnapshot()
+          emit({
+            type: 'session-changed',
+            sessionRevision: session.sessionRevision,
+            session,
+          })
+        }
         emit({
           type: 'saved-accounts-changed',
           sessionRevision: currentRevision(),
@@ -1564,7 +1593,7 @@ export function createMockAccountService(reader: MockAccountStateReader): MockAc
           changed: true,
           requiresRelogin: false,
           sessionRevision: currentRevision(),
-          customerMessage: '口令已更新，当前登录状态保持有效。',
+          customerMessage: '密码已更新，当前登录状态保持有效。',
         })
       }
 
@@ -1573,7 +1602,7 @@ export function createMockAccountService(reader: MockAccountStateReader): MockAc
         expiredUserId: record.userId,
         identifierHint: record.email,
         reason: 'passwordChanged',
-        customerMessage: '口令修改成功，当前登录已失效，请使用新口令重新登录。',
+        customerMessage: '密码修改成功，当前登录已失效，请使用新密码重新登录。',
       }
 
       commitTransition({ nextLease: null, forceUnauthenticatedScenario: true })
@@ -1598,7 +1627,7 @@ export function createMockAccountService(reader: MockAccountStateReader): MockAc
         changed: true,
         requiresRelogin: true,
         sessionRevision: session.sessionRevision,
-        customerMessage: '口令已更新，请使用新口令重新登录。',
+        customerMessage: '密码已更新，请使用新密码重新登录。',
       })
     },
 
@@ -1657,7 +1686,7 @@ export function createMockAccountService(reader: MockAccountStateReader): MockAc
           expiredUserId: record.userId,
           identifierHint: record.email,
           reason: 'sessionRevoked',
-          customerMessage: '当前设备登录已被移除，请重新输入口令登录。',
+          customerMessage: '当前设备登录已被移除，请重新输入密码登录。',
         }
         commitTransition({ nextLease: null, forceUnauthenticatedScenario: true })
         const session = buildSessionSnapshot()
@@ -1743,6 +1772,7 @@ export function createMockAccountService(reader: MockAccountStateReader): MockAc
             : '登录已过期，请重新输入密码登录以继续使用。',
       }
       pendingTwoFactor = null
+      pendingResetTemporaryCredential = null
       commitTransition({ nextLease: null, forceUnauthenticatedScenario: true })
       const session = buildSessionSnapshot()
       emit({

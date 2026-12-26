@@ -11,7 +11,7 @@ import { createAiVideoService } from './ai-video-service'
 import { AiVideoTaskStore } from './ai-video-task-store'
 import { createRecoveryAccount, probeRecoveryOwnership, recoverySnapshot } from './recovery-account'
 import { ownershipProbeRoot } from './recovery-files'
-import { recoveryHomeCases, withRecoveryHome } from './recovery-home.test-support'
+import { invalidateRecoveryHomeScope, recoveryHomeCases, withRecoveryHome } from './recovery-home.test-support'
 import { createRecoveryInbox } from './recovery-inbox'
 import { recoveryRecordPath } from './recovery-record-index'
 import { recoveryVideoId } from './recovery-video-id'
@@ -30,6 +30,7 @@ const initialPolicy = activeRelocatedFolderPolicy()
 const tempDirectories: string[] = []
 
 afterEach(() => {
+  invalidateRecoveryHomeScope()
   vi.restoreAllMocks()
   setRelocatedFolderPolicy(initialPolicy)
   for (const dir of tempDirectories.splice(0)) fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 })
@@ -536,5 +537,25 @@ describe('2571-9 relocated recovery flows and strict boundaries', () => {
       expect(fs.existsSync(path.join(f.root, 'recovered', 'v1', f.deliveryId, 'asset.mp4'))).toBe(false)
       expect(JSON.parse(fs.readFileSync(f.recordFile, 'utf8')).phase).toBe('pending')
     })
+  })
+
+  it('prevents a stale withRecoveryHome finally cleanup from clobbering a subsequent test policy', async () => {
+    let releaseStale!: () => void
+    const staleGate = new Promise<void>((resolve) => { releaseStale = resolve })
+    const staleRun = withRecoveryHome('plain', async () => {
+      await staleGate
+    })
+    await vi.waitFor(() => {
+      expect(activeRelocatedFolderPolicy()).not.toBeNull()
+    })
+
+    // Simulate Vitest timing out the stale test, running afterEach, and starting the next test.
+    invalidateRecoveryHomeScope()
+    const nextPolicy = configureRelocatedFolderAccess('same-user', { homeDirectory: os.tmpdir() })
+    expect(nextPolicy).not.toBeNull()
+
+    releaseStale()
+    await staleRun
+    expect(activeRelocatedFolderPolicy()).toBe(nextPolicy)
   })
 })

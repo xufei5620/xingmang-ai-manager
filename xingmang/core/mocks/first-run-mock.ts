@@ -147,7 +147,7 @@ const DEFAULT_RELOCATION_LINKS: readonly FirstRunRelocationLink[] = [
   {
     linkId: 'reloc-cli',
     kind: 'legacy-cli-config',
-    label: '查看原有工具与凭据配置',
+    label: '查看原有工具与密钥配置',
     displayLocation: '配置记录（原手动配置原样保留）',
   },
   {
