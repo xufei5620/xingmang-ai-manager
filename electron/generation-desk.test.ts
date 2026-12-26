@@ -585,6 +585,21 @@ describe('results that could not be saved', () => {
     expect(await f.desk.recover(7, f.key(value))).toMatchObject({ phase: 'saved' })
     expect(send).toHaveBeenCalledTimes(1)
   })
+
+  it('keeps a task number that came while signed out', async () => {
+    const f = await fixture()
+    const value = f.input()
+    await expect(f.desk.generate(7, value, async (context) => {
+      f.signOut()
+      await context.note({ taskId: 'task-1' })
+      return { kind: 'task' }
+    })).rejects.toThrow()
+    expect(f.desk.hasUnsavedResults()).toBe(true)
+    f.relogin()
+    const task = vi.fn(async (): Promise<Buffer[]> => [mp4])
+    expect(await f.desk.recover(7, f.key(value), { task })).toMatchObject({ phase: 'saved', taskId: 'task-1' })
+    expect(task).toHaveBeenCalledWith('task-1', expect.any(AbortSignal))
+  })
 })
 
 describe('checking the real charge afterwards', () => {
@@ -605,6 +620,29 @@ describe('checking the real charge afterwards', () => {
     expect(f.entry(kept)).toMatchObject({ phase: 'settled', settledMicros: 120_000, billingSource: 'API' })
     await expect(f.desk.settle(7, f.key(kept), { debitQuota: 5, refundQuota: 0, checkedAt }, { source: 'API', micros: 1 })).rejects.toThrow()
     expect(f.entry(kept).settledMicros).toBe(120_000)
+  })
+
+  it('still finds a stashed work whose charge was already settled', async () => {
+    const f = await fixture()
+    const value = f.input()
+    await f.desk.generate(7, value, async (context) => {
+      await context.note({ taskId: 'task-1' })
+      return { kind: 'task' }
+    })
+    await f.desk.settle(7, f.key(value), { debitQuota: 10, refundQuota: 0, checkedAt }, { source: null, micros: 10 })
+    expect(f.entry(value).phase).toBe('settled')
+    const stash = results.stashGenerationResult
+    vi.spyOn(results, 'stashGenerationResult').mockImplementationOnce(async (...args) => {
+      await stash(...args)
+      f.signOut()
+      throw new Error('power cut')
+    })
+    await expect(f.desk.recover(7, f.key(value), { task: async () => [mp4] })).rejects.toThrow()
+    f.relogin()
+    // The task is no longer available, and is not needed either.
+    const task = vi.fn(async (): Promise<Buffer[]> => { throw new Error('404') })
+    expect(await f.open().recover(7, f.key(value), { task })).toMatchObject({ phase: 'saved' })
+    expect(task).not.toHaveBeenCalled()
   })
 
   it('stays unverified while nothing is proven', async () => {

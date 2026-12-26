@@ -529,6 +529,20 @@ describe('when a move cannot finish', () => {
     expect(await f.service().resumeVideoTask(1, 7, 'two')).toMatchObject({ taskId: 'two' })
   })
 
+  it('does not bring back what was removed between an interruption and its continuation', async () => {
+    const f = fixture()
+    await f.deliver()
+    const project = (root: string) => path.join(f.account(root), 'projects', 'p1', 'project.json')
+    cutPower(f, 'verified')
+    await expect(f.move(f.b)).rejects.toThrow()
+    vi.restoreAllMocks()
+    await f.login()
+    fs.unlinkSync(project(f.a))
+    await f.manager.mediaRoots.continueMove(7)
+    expect(fs.existsSync(project(f.b))).toBe(false)
+    expect(works(f.account(f.b))).toEqual(works(f.account(f.a)))
+  })
+
   it('does not promise the old folder when the way back failed as well', async () => {
     const f = fixture()
     await f.deliver()

@@ -273,7 +273,8 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
       if (entry.trigger !== 'manual' && entry.phase !== 'released' && armedAt <= createdAt && armedAt > now() - WINDOW_MS) {
         recent += entry.unitCount
       }
-      if (entry.phase === 'armed') await settleArmed(desk, store, root, entry, orphans)
+      // A known charge says nothing about the work: it may still wait in the stash.
+      if (entry.phase === 'armed' || entry.phase === 'settled') await settleArmed(desk, store, root, entry, orphans)
     }
     desk.orphans = orphans
     // A restart must not hand out a fresh minute, whichever account is opened first.
@@ -299,7 +300,7 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
     // A damaged record is counted where the project is read.
     try { request = await store.readRequest(entry) } catch { return desk.session.assertCurrent() }
     if (!request) {
-      orphans.set(entry.projectId, (orphans.get(entry.projectId) ?? 0) + 1)
+      if (entry.phase === 'armed') orphans.set(entry.projectId, (orphans.get(entry.projectId) ?? 0) + 1)
       return
     }
     if (request.phase === 'not_submitted') {
@@ -599,7 +600,11 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
           throw new Error('服务没有返回可用的结果，请先核对用量记录。')
         }
       } catch (error) {
-        desk = follow(desk)
+        try { desk = follow(desk) } catch (gone) {
+          // A task number that came while signed out is the only way to the paid result.
+          hold(desk, id, { kind: 'task' }, ids)
+          throw gone
+        }
         if (error instanceof GenerationNotSubmitted) {
           await locked(desk, async (store) => {
             await release(desk, store, key)

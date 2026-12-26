@@ -318,6 +318,28 @@ async function removeStaged(directory: string, transactionId: string): Promise<v
   await fs.promises.rm(directory, { recursive: true, force: true, maxRetries: 3 })
 }
 
+/** Copies from before an interruption whose original is gone by now. Left there, they would come back with the switch. */
+async function removeOutdated(stage: string, files: readonly { path: string }[], assertCurrent: () => void): Promise<void> {
+  const wanted = new Set(files.map((file) => file.path))
+  const folders = new Set<string>()
+  for (const file of wanted) {
+    for (let at = file.lastIndexOf('/'); at > 0; at = file.lastIndexOf('/', at - 1)) folders.add(file.slice(0, at))
+  }
+  async function walk(relative: string) {
+    const folder = path.join(stage, relative)
+    assertRecoveryPath(folder)
+    for (const entry of await readDirectoryEntries(folder, MAXIMUM_ENTRIES, '素材文件夹')) {
+      assertCurrent()
+      const child = relative ? relative + '/' + entry.name : entry.name
+      if (entry.isDirectory() && folders.has(child)) await walk(child)
+      else if (!entry.isFile() || !wanted.has(child)) {
+        await fs.promises.rm(path.join(stage, child), { recursive: true, force: true, maxRetries: 3 })
+      }
+    }
+  }
+  await walk('')
+}
+
 /** A result that is already complete is kept, so continuing after a power cut does not start over. */
 async function copyVerified(
   source: string, name: string, target: string, bytes: number, assertCurrent: () => void,
@@ -529,6 +551,7 @@ async function buildStage(context: MoveContext): Promise<{
     ? [...to.predecessorRootIds]
     : (await reading(session, () => readLostRoots(session, source, from.generation))).filter((id) => to.predecessorRootIds.includes(id) || id === to.rootId)
   const returning = await listReturning(session, context, to, listing, rows, lost, assertCurrent)
+  await removeOutdated(stage, [...listing.files, ...returning.files], assertCurrent)
   const totalBytes = listing.bytes + returning.files.reduce((total, file) => total + file.bytes, 0)
   const progress = { files: 0, totalFiles: listing.files.length + returning.files.length, bytes: 0, totalBytes }
   options.onProgress?.({ ...progress })
