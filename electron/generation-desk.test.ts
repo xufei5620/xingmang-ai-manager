@@ -24,7 +24,7 @@ afterEach(() => {
   for (const folder of folders.splice(0)) fs.rmSync(folder, { recursive: true, force: true, maxRetries: 3 })
 })
 
-interface Shared { time: number; revision: number; userId: number; siteId: 'solov' | 'solov-api' }
+interface Shared { time: number; revision: number; userId: number; siteId: 'solov' | 'solov-api'; signedOut?: boolean }
 
 async function fixture(options: { base?: string; siteId?: Shared['siteId']; userId?: number } = {}) {
   const base = options.base ?? fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'xm-desk-'))
@@ -35,7 +35,7 @@ async function fixture(options: { base?: string; siteId?: Shared['siteId']; user
   const realmId = state.siteId === 'solov' ? 'xm-account' : 'api-account'
   const identities = createActiveIdentityReader({ siteId: state.siteId, realmId, accountOrigin: 'https://unit.test' }, {
     getSessionRevision: () => state.revision,
-    getSessionState: () => ({ authenticated: true, account: { userId: state.userId } }),
+    getSessionState: () => state.signedOut ? { authenticated: false, account: null } : { authenticated: true, account: { userId: state.userId } },
   })
   const desks: GenerationDesk[] = []
   const inbox = createRecoveryInbox({
@@ -96,7 +96,14 @@ async function fixture(options: { base?: string; siteId?: Shared['siteId']; user
   const entry = (value: GenerationInput) => parseGenerationLedgerEntry(fs.readFileSync(entryFile(key(value))), owner, key(value))
   return {
     base, custom, state, inbox, desk: open(), open, limiter, createLimiter, wait, waits, account, projectId, input, key, request, entry, requestFile, entryFile,
-    relogin: () => { state.revision += 2 },
+    relogin: () => {
+      state.revision += 2
+      state.signedOut = false
+    },
+    signOut: () => {
+      state.revision++
+      state.signedOut = true
+    },
   }
 }
 
@@ -209,10 +216,11 @@ describe('one paid request', () => {
     const value = f.input()
     const send = vi.fn(async (): Promise<GenerationReply> => {
       // From here on nothing can be written any more.
-      f.relogin()
+      f.signOut()
       throw new Error('power cut')
     })
     await expect(f.desk.generate(7, value, send)).rejects.toThrow()
+    f.relogin()
     if (entryPhase === 'registered') {
       const armed = f.entry(value)
       fs.writeFileSync(f.entryFile(f.key(value)), JSON.stringify({ ...armed, phase: 'registered', armedAt: null, revision: 1 }))
@@ -442,10 +450,11 @@ describe('results that could not be saved', () => {
       fs.writeFileSync(path.join(folder, randomUUID() + '.part'), png)
       fs.writeFileSync(path.join(folder, randomUUID() + '.png'), 'not a picture')
       // Everything after this point never happened.
-      f.state.revision += 2
+      f.signOut()
       return { kind: 'content', files: stashed }
     })
     await expect(f.desk.generate(7, value, send)).rejects.toThrow()
+    f.relogin()
     expect(f.request(value)).toMatchObject({ phase: 'unconfirmed', assets: [] })
     const desk = f.open()
     if (first === null) await expect(desk.recover(7, f.key(value))).rejects.toThrow(/暂无可恢复/)
@@ -510,17 +519,54 @@ describe('results that could not be saved', () => {
     expect(send).toHaveBeenCalledTimes(1)
   })
 
-  it('shows and stores nothing for a login that has ended', async () => {
+  it('shows and stores nothing once another person signed in', async () => {
     const f = await fixture()
     const value = f.input()
     const send = async (): Promise<GenerationReply> => {
       f.relogin()
+      f.state.userId = 8
+      await f.desk.list(8, f.projectId).catch(() => undefined)
       return { kind: 'content', files: [png] }
     }
     await expect(f.desk.generate(7, value, send)).rejects.toThrow()
+    expect(f.desk.hasUnsavedResults()).toBe(false)
+    f.state.userId = 7
+    f.relogin()
     expect(files(path.join(f.account(), 'assets'))).toEqual([])
     expect(files(path.join(f.account(), 'stash'))).toEqual([])
     expect((await f.desk.list(7, f.projectId)).requests).toMatchObject([{ phase: 'pending_reconcile' }])
+  })
+
+  it('still saves a result when the same person signed in again meanwhile', async () => {
+    const f = await fixture()
+    const value = f.input()
+    const send = vi.fn(async (context: GenerationSendContext): Promise<GenerationReply> => {
+      f.relogin()
+      // The new login must neither close the request nor send it once more.
+      expect((await f.desk.list(7, f.projectId)).requests).toMatchObject([{ phase: 'unconfirmed' }])
+      await expect(f.desk.generate(7, value, send)).rejects.toBeInstanceOf(GenerationNotSubmitted)
+      await context.note({ gatewayRequestId: 'gateway-1' })
+      return { kind: 'content', files: [png] }
+    })
+    expect((await f.desk.generate(7, value, send)).request).toMatchObject({ phase: 'saved', gatewayRequestId: 'gateway-1' })
+    expect(send).toHaveBeenCalledTimes(1)
+    expect((await f.desk.list(7, f.projectId)).requests).toMatchObject([{ phase: 'saved' }])
+    expect(f.desk.hasActiveRequests()).toBe(false)
+  })
+
+  it('keeps a result that came while signed out for the same person only', async () => {
+    const f = await fixture()
+    const value = f.input()
+    const send = vi.fn(async (): Promise<GenerationReply> => {
+      f.signOut()
+      return { kind: 'content', files: [png] }
+    })
+    await expect(f.desk.generate(7, value, send)).rejects.toThrow()
+    expect(files(path.join(f.account(), 'stash'))).toEqual([])
+    f.relogin()
+    expect((await f.desk.list(7, f.projectId)).requests).toMatchObject([{ phase: 'save_failed_after_charge', recovery: 'memory' }])
+    expect(await f.desk.recover(7, f.key(value))).toMatchObject({ phase: 'saved' })
+    expect(send).toHaveBeenCalledTimes(1)
   })
 })
 

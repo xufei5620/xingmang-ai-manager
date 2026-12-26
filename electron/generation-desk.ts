@@ -140,17 +140,47 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
     const known = desks.get(id)
     if (known) return known
     // Another login ended. Nothing of it may be shown, continued or downloaded.
+    // The same person on the same site signing in again is the exception: what is
+    // still on its way or only in memory was paid for by exactly this account.
+    let same: Desk | undefined
     for (const [other, desk] of desks) {
       for (const run of desk.runs.values()) run.abort()
-      desk.volatile.clear()
+      if (desk.session.inbox === session.inbox) same = desk
+      else desk.volatile.clear()
       if (!desk.active.size) desks.delete(other)
     }
     const desk: Desk = {
-      session, orphans: new Map(), projects: new Map(), active: new Set(), recovering: new Map(),
-      volatile: new Map(), runs: new Map(),
+      session, orphans: new Map(), projects: new Map(), active: same?.active ?? new Set(), recovering: new Map(),
+      volatile: same?.volatile ?? new Map(), runs: new Map(),
     }
     desks.set(id, desk)
     return desk
+  }
+
+  /** The desk a reply belongs to when it arrives: this login, or a later one of the same person on the same site. */
+  function follow(desk: Desk): Desk {
+    try {
+      desk.session.assertCurrent()
+      return desk
+    } catch (error) {
+      const userId = Number(desk.session.owner.userId)
+      let inbox: string | undefined
+      try { inbox = options.capture(userId).inbox } catch { /* Signed out, or someone else. */ }
+      if (inbox !== desk.session.inbox) throw error
+      return deskFor(userId)
+    }
+  }
+
+  /**
+   * The answer came while nobody was signed in. It is neither shown nor written,
+   * but kept in memory for the case that the same person comes back. Anyone else
+   * signing in drops it.
+   */
+  function hold(desk: Desk, id: string, reply: GenerationReply, ids: { gatewayRequestId?: string; taskId?: string }): void {
+    if ([...desks.values()].some((other) => other.session.inbox !== desk.session.inbox)) return
+    const files = reply.kind === 'content' && reply.files.every((content) => Buffer.isBuffer(content)) ? reply.files : undefined
+    const url = reply.kind === 'link' ? reply.url : undefined
+    if (files || url || ids.taskId) desk.volatile.set(id, { ...desk.volatile.get(id), ...ids, files, url })
   }
 
   /** Root lock, inbox lock, same generation and no move under way, for one short step. */
@@ -252,6 +282,8 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
       await store.writeEntry(entry, { ...entry, phase: 'released' })
       return
     }
+    // Sent before the same person signed in again, and its reply is still to come.
+    if (desk.active.has(keyOf(entry))) return
     if (!OPEN_PHASES.has(request.phase) || request.recovery === 'disk') return
     const stashed = await findStashedResults(desk.session, root, entry, request.assets)
     if (stashed.length) {
@@ -485,15 +517,15 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
     controls: { signal?: AbortSignal; onQueued?(queued: boolean): void } = {},
   ): Promise<GenerationResult> {
     const key = validate(input)
-    const desk = deskFor(userId)
-    const { session } = desk
+    let desk = deskFor(userId)
+    const { session, active } = desk
     const id = keyOf(key)
     const automatic = input.trigger !== 'manual'
     const signals = [controls.signal, automatic ? runSignal(desk, input.runId!) : undefined]
     const signal = AbortSignal.any(signals.filter((entry) => entry !== undefined))
     // Two clicks in the same moment share the id before either reached the disk.
-    if (desk.active.has(id)) throw new GenerationNotSubmitted('这次生成已经在进行，不用再点。')
-    desk.active.add(id)
+    if (active.has(id)) throw new GenerationNotSubmitted('这次生成已经在进行，不用再点。')
+    active.add(id)
     try {
       await open(desk)
       if (automatic) {
@@ -524,6 +556,7 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
           if (value !== undefined && isServerId(value)) ids[name] ??= value
         }
         // A failed write is made good when the reply is recorded.
+        desk = follow(desk)
         known = await record(desk, known, withIds)
       }
       let reply: GenerationReply
@@ -534,7 +567,7 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
           throw new Error('服务没有返回可用的结果，请先核对用量记录。')
         }
       } catch (error) {
-        session.assertCurrent()
+        desk = follow(desk)
         if (error instanceof GenerationNotSubmitted) {
           await locked(desk, async (store) => {
             await release(desk, store, key)
@@ -551,7 +584,10 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
         if (automatic && !stopped) await count(desk, input.runId!, '生成没有完成，结果待核对')
         throw error
       }
-      session.assertCurrent()
+      try { desk = follow(desk) } catch (error) {
+        hold(desk, id, reply, ids)
+        throw error
+      }
       let request: GenerationRequest
       if (reply.kind === 'content') {
         known = await record(desk, known, withIds)
@@ -573,7 +609,7 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
       }
       return { request, sent: true }
     } finally {
-      desk.active.delete(id)
+      active.delete(id)
     }
   }
 
