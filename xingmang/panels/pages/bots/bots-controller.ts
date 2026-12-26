@@ -46,7 +46,11 @@ export interface BotsController {
   reload(): void
 }
 
-type ShownDraftChange = Partial<Pick<CompanionDraft, 'name' | 'avatar' | 'description' | 'schedule' | 'ai'>>
+type ShownDraftChange = Partial<Pick<CompanionDraft, 'name' | 'avatar' | 'description' | 'schedule' | 'ai'>> & { readonly selectedFileIds?: readonly string[] }
+function applyDraftEdit(draft: CompanionDraft, { selectedFileIds, ...change }: ShownDraftChange): CompanionDraft {
+  return { ...draft, ...change, ...(selectedFileIds && { files: draft.files.map((file) => ({ ...file, selected: selectedFileIds.includes(file.fileId) })) }) }
+}
+
 type ShownBotChange = { readonly schedule?: CompanionSchedule; readonly ai?: CompanionDetail['ai']; readonly topics?: readonly string[] }
 
 /** 说不准到底收没收到时才沿用原来的编号；明确被拒绝的，下一次点就是新的一次。 */
@@ -72,7 +76,7 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
 
   function applyEdits(): BotsState {
     const { view } = server
-    if (view.page === 'create' && view.draft && draftEdits.length > 0) return { ...server, view: { ...view, draft: Object.assign({}, view.draft, ...draftEdits) as CompanionDraft } }
+    if (view.page === 'create' && view.draft && draftEdits.length > 0) return { ...server, view: { ...view, draft: draftEdits.reduce(applyDraftEdit, view.draft) } }
     if (view.page !== 'detail') return server
     let { bot } = view
     for (const { companionId, change: { topics, ...rest } } of botEdits) {
@@ -270,8 +274,8 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
       return true
     }),
     onChangeDraft(change: DraftChange) {
-      const { name, avatar, description, schedule, ai } = change
-      const edit: ShownDraftChange = { ...(name !== undefined && { name }), ...(avatar && { avatar }), ...(description !== undefined && { description }), ...(schedule && { schedule }), ...(ai && { ai }) }
+      const { name, avatar, description, schedule, ai, selectedFileIds } = change
+      const edit: ShownDraftChange = { ...(name !== undefined && { name }), ...(avatar && { avatar }), ...(description !== undefined && { description }), ...(schedule && { schedule }), ...(ai && { ai }), ...(selectedFileIds && { selectedFileIds }) }
       draftEdits.push(edit)
       commit()
       return enqueue('draft', async () => {

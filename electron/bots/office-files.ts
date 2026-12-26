@@ -11,6 +11,8 @@ export interface Sheet {
 export const officeLimits = { rows: 50_000, columns: 200, cells: 1_000_000, sheets: 20 } as const
 
 class OfficeFileError extends Error {}
+/** 有公式没带结果，客户自己打开保存一次就好，要单独说清楚。 */
+export class FormulaResultMissingError extends OfficeFileError {}
 
 function openPackage(data: Buffer): (name: string) => string | null {
   const entries = new Map(readSkillArchiveEntries(data).filter(({ directory }) => !directory).map((entry) => [entry.path.toLowerCase(), entry]))
@@ -104,8 +106,12 @@ function readSheet(name: string, xml: string, strings: readonly string[], styles
   let kind = ''
   let style = 0
   let value = ''
+  let formula = false
+  let hasValue = false
   let reading = false
   function store(): void {
+    // 有些软件导出的公式不带结果。当成空格子，合计会悄悄少算。
+    if (formula && !hasValue) throw new FormulaResultMissingError('公式没有保存结果')
     if (value === '') return
     cells += 1
     if (rowIndex >= officeLimits.rows || columnIndex >= officeLimits.columns || cells > officeLimits.cells) throw new OfficeFileError('表格太大')
@@ -135,7 +141,13 @@ function readSheet(name: string, xml: string, strings: readonly string[], styles
         kind = readAttribute(token.attributes, 't') ?? ''
         style = Number(readAttribute(token.attributes, 's') ?? 0)
         value = ''
-      } else if (token.name === 'v' || token.name === 't') reading = !token.closed
+        formula = false
+        hasValue = false
+      } else if (token.name === 'f') formula = true
+      else if (token.name === 'v' || token.name === 't') {
+        reading = !token.closed
+        hasValue = true
+      }
       else if (token.name === 'mergecell') merges.push(readAttribute(token.attributes, 'ref') ?? '')
     } else if (token.type === 'close') {
       if (token.name === 'v' || token.name === 't') reading = false

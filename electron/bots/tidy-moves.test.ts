@@ -19,7 +19,7 @@ function write(name: string, content = name): void {
 function plan(targets: Readonly<Record<string, string>>): MoveJournal {
   return {
     root, claimMark: createClaimMark(), startedAt: Date.now(), createdFolders: [],
-    moves: Object.entries(targets).map(([name, folderName], index): FileMove => ({ fileId: `file-${index}`, name, folderName, targetName: name, identity: inspectFile(path.join(root, name))! })),
+    moves: Object.entries(targets).map(([name, folderName], index): FileMove => ({ fileId: `file-${index}`, name, folderName, targetName: name, reserved: false, identity: inspectFile(path.join(root, name))! })),
   }
 }
 
@@ -67,6 +67,19 @@ describe('tidy moves', () => {
     write('a.txt', 'edited since')
     expect((await run(journal)).problems).toEqual([{ fileId: 'file-0', name: 'a.txt', reason: '文件有变动' }])
     expect(tree()).toEqual({ 'a.txt': 'edited since' })
+  })
+
+  it('never takes a file that was already in the target folder for the one it planned to move', async () => {
+    write('a.txt', 'mine')
+    write('文档/a.txt', 'old!')
+    const time = new Date('2026-12-01T00:00:00Z')
+    for (const name of ['a.txt', '文档/a.txt']) fs.utimesSync(path.join(root, name), time, time)
+    const start = plan({ 'a.txt': '文档' })
+    fs.rmSync(path.join(root, 'a.txt'))
+    const { journal, problems } = await run(start)
+    expect(problems).toEqual([{ fileId: 'file-0', name: 'a.txt', reason: '文件已不在原来的位置' }])
+    await restore(journal)
+    expect(tree()).toEqual({ '文档/a.txt': 'old!' })
   })
 
   it('refuses a target folder that is a link to somewhere else', async () => {

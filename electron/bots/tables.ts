@@ -186,7 +186,9 @@ export function calculateGroups(tables: readonly DataTable[], calculation: Calcu
   const groups = new Map<string, SelectedRow[]>()
   for (const row of selectRows(tables, calculation.tables, calculation.where)) {
     const label = row.cells[findColumn(row.table, by)] || '未填写'
-    groups.set(label, [...groups.get(label) ?? [], row])
+    const rows = groups.get(label)
+    if (rows) rows.push(row)
+    else groups.set(label, [row])
   }
   const sorted = [...groups].map(([label, rows]) => ({ label, rows, value: compute(rows, calculation) })).sort((first, second) => first.value < second.value ? 1 : first.value > second.value ? -1 : 0)
   if (sorted.length <= maximum) return sorted.map(({ label, value }) => ({ label, value }))

@@ -260,7 +260,7 @@ const isRun = shape({
 })
 const isJournal = shape({
   root: isFullPath, startedAt: isCount, claimMark: isCount,
-  moves: list(shape({ fileId: isId, name: isPlainName, folderName: isFolderName, targetName: isPlainName, identity: isIdentity }), tidyLimits.files),
+  moves: list(shape({ fileId: isId, name: isPlainName, folderName: isFolderName, targetName: isPlainName, reserved: oneOf(true, false), identity: isIdentity }), tidyLimits.files),
   createdFolders: list(isFolderName, tidyLimits.folders),
 })
 const isTidy = shape({

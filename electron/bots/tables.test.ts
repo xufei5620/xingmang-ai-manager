@@ -17,6 +17,14 @@ describe('tables', () => {
     expect(['（12.5）', '￥3', '1 000元', '-¥2', '12a', '1.2.3'].map(parseAmount)).toEqual([-12_500_000n, 3_000_000n, 1_000_000_000n, -2_000_000n, null, null])
   })
 
+  it('groups a table of 50,000 rows with one label without copying the group for every row', () => {
+    const large = buildTable('大表.csv', [['分类', '金额'], ...Array.from({ length: 49_999 }, () => ['杯子', '1'])])!
+    const started = process.cpuUsage()
+    expect(calculateGroups([large], sum(), '分类', 5)).toEqual([{ label: '杯子', value: 49_999_000_000n }])
+    // 每行都抄一遍前面的要十几秒，正常不到一秒。算的是用掉的处理器时间，机器忙不忙都一样。
+    expect(process.cpuUsage(started).user).toBeLessThan(5_000_000)
+  })
+
   it('names the table, row or column instead of guessing', () => {
     expect(() => calculate([sales], sum({ column: '实收' }))).toThrow('“销售.csv”中没有“实收”这一列')
     expect(() => calculate([sales], sum({ column: '商品' }))).toThrow('“销售.csv”第 3 行的“商品”不是数字')

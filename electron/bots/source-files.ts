@@ -5,7 +5,7 @@ import { DirectoryEntryLimitError, readDirectoryEntries } from '../bounded-direc
 import { readBoundedFile } from '../bounded-file'
 import { BotStepError } from './bot-errors'
 import { COMPANION_LIMITS, type CompanionSourceFile } from './contract'
-import { readWordText, readWorkbook } from './office-files'
+import { FormulaResultMissingError, readWordText, readWorkbook } from './office-files'
 import { buildTable, parseDelimited, type DataTable } from './tables'
 import { isPlainFileName, resolveTidyFolder, tidyLimits, type FolderGuardContext } from './tidy-folder'
 
@@ -87,7 +87,8 @@ export async function readSourceFiles(folder: string, context: FolderGuardContex
     if (total > sourceLimits.totalBytes) throw new BotStepError('other', step, '文件合计超过 30 MB，请减少文件')
     try {
       contents.push(parseSource(name, data))
-    } catch {
+    } catch (error) {
+      if (error instanceof FormulaResultMissingError) throw new BotStepError('other', step, `“${name}”中有公式没有保存结果，请用表格软件打开并保存后重试`)
       throw new BotStepError('other', step, `无法读取“${name}”，文件可能已损坏或设有密码`)
     }
     onProgress(contents.length)

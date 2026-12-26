@@ -251,6 +251,19 @@ describe('asking the customer', () => {
     expect(sent().at(-1)).toContain('客户没有回答')
   })
 
+  it('brings a stopped question back for an answer without asking the model again', async () => {
+    const { companionId, question: prompt } = await asked()
+    unwrap(await service.stopRun({ companionId }))
+    const before = kit.requests.length
+    const continued = unwrap(await service.continueRun({ companionId, clientRequestId: requestId() }))
+    expect(continued).toMatchObject({ state: 'awaiting-answer', stopReason: null, question: { requestId: prompt!.requestId } })
+    expect(kit.requests).toHaveLength(before)
+    answers(result())
+    unwrap(await service.answerQuestion({ companionId, requestId: prompt!.requestId, answers: { question: ['计入'] }, clientRequestId: requestId() }))
+    await until(read(companionId), ({ state }) => state === 'idle')
+    expect(kit.requests).toHaveLength(before + 1)
+  })
+
   it('keeps the question when the customer stops, or when the answer could not be sent', async () => {
     const { companionId, question: prompt } = await asked()
     expect(unwrap(await service.stopRun({ companionId }))).toMatchObject({ state: 'stopped', stopReason: 'customer', question: { requestId: prompt!.requestId } })

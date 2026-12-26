@@ -19,6 +19,10 @@ describe('answers of a bot the customer built', () => {
     expect(() => parseCustomAnswer(done({ type: 'headline', label: '合计', value: '¥999' }), [table])).toThrow('AI 的回复无法识别')
   })
 
+  it('accepts text that needs no numbers', () => {
+    expect(parseCustomAnswer(done({ type: 'text', text: '没有需要留意的', numbers: [] }), [table])).toMatchObject({ blocks: [{ type: 'text', text: '没有需要留意的' }] })
+  })
+
   it('works out the amount beside each choice when it asks', () => {
     const answer = parseCustomAnswer(JSON.stringify({ type: 'ask', question: '标注“调”的是否计入？', options: [{ label: '计入', description: '共 {{0}}', numbers: [total], recommended: true }, { label: '不计入' }] }), [table])
     expect(answer).toMatchObject({ type: 'ask', question: { options: [{ label: '计入', description: '共 ¥30.30', recommended: true }, { label: '不计入' }] } })

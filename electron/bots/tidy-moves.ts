@@ -11,6 +11,8 @@ export interface FileMove {
   readonly folderName: string
   /** 搬过去以后叫什么，重名时跟原来的不一样。 */
   readonly targetName: string
+  /** 开始搬以前看过，目标位置没有这个名字，并且存进了硬盘。没看过的，那里有同名文件也不是星芒搬去的。 */
+  readonly reserved: boolean
   readonly identity: FileIdentity
 }
 
@@ -51,9 +53,9 @@ export function locateMove(journal: MoveJournal, move: FileMove): MovePlace {
   const home = inspectFile(homePath(journal, move))
   if (home && sameIdentity(home, move.identity)) return 'home'
   const target = inspectFile(targetPath(journal, move))
-  // U 盘常用的格式没有固定编号，搬动以后会变，所以这里只比大小和时间。
-  if (target && target.size === move.identity.size && target.mtimeMs === move.identity.mtimeMs) return 'moved'
-  return home || target ? 'changed' : 'missing'
+  // U 盘常用的格式没有固定编号，搬动以后会变，所以只比大小和时间；先确认过那里原来没有这个文件，才能这样认。
+  if (move.reserved && target && target.size === move.identity.size && target.mtimeMs === move.identity.mtimeMs) return 'moved'
+  return home || (move.reserved && target) ? 'changed' : 'missing'
 }
 
 function numberedName(name: string, count: number): string {
@@ -122,6 +124,22 @@ function removeStaleClaim(target: string, mark: number): void {
   }
 }
 
+/** 一次看完所有目标名字、存一次盘，不用每个文件都存。 */
+function reserveNames(journal: MoveJournal): MoveJournal {
+  if (journal.moves.every(({ reserved }) => reserved)) return journal
+  return {
+    ...journal,
+    moves: journal.moves.map((move) => {
+      if (move.reserved || locateMove(journal, move) !== 'home') return move
+      for (let count = 0; count < maximumRenames; count += 1) {
+        const targetName = numberedName(move.name, count)
+        if (!fs.existsSync(path.join(journal.root, move.folderName, targetName))) return { ...move, targetName, reserved: true }
+      }
+      return move
+    }),
+  }
+}
+
 function prepareFolder(journal: MoveJournal, name: string): { path: string; created: boolean } {
   assertNoReparseComponents(journal.root, '文件夹')
   const folder = path.join(journal.root, name)
@@ -153,13 +171,17 @@ export interface MoveReport {
 export async function runMoves(start: MoveJournal, { signal, save, onProgress }: MoveOptions): Promise<MoveReport> {
   let journal = start
   const problems: MoveProblem[] = []
+  if (!signal.aborted) {
+    journal = reserveNames(start)
+    if (journal !== start) await save(journal)
+  }
   const fileNames = new Set(start.moves.map(({ name }) => name.toLowerCase()))
   for (const [index, original] of start.moves.entries()) {
     const { fileId, name } = original
     function fail(reason: string): void {
       problems.push({ fileId, name, reason })
     }
-    const place = locateMove(journal, original)
+    const place = locateMove(journal, journal.moves[index]!)
     if (place === 'moved') {
       onProgress(index + 1)
       continue
@@ -185,15 +207,16 @@ export async function runMoves(start: MoveJournal, { signal, save, onProgress }:
         journal = { ...journal, createdFolders: [...journal.createdFolders, original.folderName] }
         await save(journal)
       }
-      removeStaleClaim(targetPath(journal, original), journal.claimMark)
+      removeStaleClaim(targetPath(journal, journal.moves[index]!), journal.claimMark)
       let result: 'done' | 'occupied' | 'changed' = 'occupied'
       for (let count = 0; result === 'occupied' && count < maximumRenames; count += 1) {
         const targetName = numberedName(name, count)
         const target = path.join(folder.path, targetName)
         // 先跳过明摆着有人占的，免得为每个编号都写一次盘。
         if (fs.existsSync(target)) continue
-        if (journal.moves[index]?.targetName !== targetName) {
-          journal = { ...journal, moves: journal.moves.map((move, position) => position === index ? { ...move, targetName } : move) }
+        const current = journal.moves[index]!
+        if (current.targetName !== targetName || !current.reserved) {
+          journal = { ...journal, moves: journal.moves.map((move, position) => position === index ? { ...move, targetName, reserved: true } : move) }
           await save(journal)
         }
         result = await claimAndRename(homePath(journal, original), target, original.identity, journal.claimMark)

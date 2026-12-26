@@ -61,6 +61,26 @@ describe('createBotsController', () => {
     expect(calls).toMatchObject([['updateDraft', { revision: 4, name: '新名字' }], ['tryDraft', { revision: 5 }]])
   })
 
+  it('keeps every file that was clicked while the first click is still being saved', async () => {
+    const file = (fileId: string) => ({ ...allowedDraft.files[0]!, fileId, selected: false })
+    let draft = { ...allowedDraft, revision: 4, files: [file('a'), file('b')] }
+    const { actions, calls, controller } = await openDraft(draft, {
+      async updateDraft({ selectedFileIds }: { selectedFileIds: readonly string[] }) {
+        await settle()
+        draft = { ...draft, revision: draft.revision + 1, files: draft.files.map((entry) => ({ ...entry, selected: selectedFileIds.includes(entry.fileId) })) }
+        return ok(draft)
+      },
+    })
+    // 跟页面一样：照眼前勾着的，加上刚点的这一个。
+    const select = (fileId: string) => {
+      const { view } = controller.getState()
+      const shown = view.page === 'create' && view.draft ? view.draft.files.filter(({ selected }) => selected).map((entry) => entry.fileId) : []
+      return actions.onChangeDraft({ selectedFileIds: [...shown, fileId] })
+    }
+    await Promise.all([select('a'), select('b')])
+    expect(calls).toMatchObject([['updateDraft', { selectedFileIds: ['a'] }], ['updateDraft', { selectedFileIds: ['a', 'b'] }]])
+  })
+
   it('does not try, enable or confirm after an edit was refused', async () => {
     const draft = await openDraft({ ...reviewDraft, revision: 4 }, { updateDraft: () => refused('INVALID_INPUT', '名称太长') })
     void draft.actions.onChangeDraft({ name: 'x' })

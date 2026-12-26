@@ -96,7 +96,7 @@ export function parseCustomAnswer(answer: string, tables: readonly DataTable[]):
   /** 文字里要用数，写成 {{0}}，对着 numbers 里的第几个。 */
   function fill(text: unknown, numbers: unknown, maximum: number): string | null {
     const template = readText(text, maximum)
-    const amounts = numbers === undefined || numbers === null ? [] : readList(numbers, 20).map((entry) => compute(entry).text)
+    const amounts = numbers === undefined || numbers === null || (Array.isArray(numbers) && numbers.length === 0) ? [] : readList(numbers, 20).map((entry) => compute(entry).text)
     if (tables.length > 0 && hasOwnNumber(template.replace(/\{\{\d+\}\}/g, ''), known)) return null
     return template.replace(/\{\{(\d+)\}\}/g, (_, index: string) => {
       const amount = amounts[Number(index)]

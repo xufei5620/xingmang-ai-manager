@@ -611,7 +611,11 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
     continueRun: (input) => act(input, async (session, botId, fields) => {
       const requestId = readId(fields, 'clientRequestId')
       const { bot } = session.find(botId)
-      if ((bot.stopReason === null || bot.question) && !bot.requests.some(({ id }) => id === requestId)) throw invalid('没有可以继续的任务')
+      if (bot.question && bot.stopReason !== null) {
+        await session.reopenQuestion(botId)
+        return
+      }
+      if (bot.stopReason === null && !bot.requests.some(({ id }) => id === requestId)) throw invalid('没有可以继续的任务')
       await session.start(botId, requestId, 'continue', { resume: true, change: (bot) => ({ ...bot, paused: false }) })
     }),
     stopRun: (input) => act(input, (session, botId) => session.stop(botId)),

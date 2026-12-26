@@ -19,6 +19,14 @@ describe('office files', () => {
     expect(sheet).toEqual({ name: '日报', rows: [['日期', '', '金额'], [], ['2025-12-23', '', '0.3']] })
   })
 
+  it('refuses a formula saved without its result instead of reading it as blank', () => {
+    const cell = (formula: string) => () => readWorkbook(workbook(`<row r="1"><c r="A1"><v>10</v></c><c r="B1">${formula}</c></row>`))
+    expect(cell('<f>20*2</f>')).toThrow('公式没有保存结果')
+    expect(cell('<f t="shared" si="0"/>')).toThrow('公式没有保存结果')
+    // 算出来就是空的，不算没保存。
+    expect(readWorkbook(workbook('<row r="1"><c r="A1"><v>10</v></c><c r="B1" t="str"><f>IF(1,"")</f><v></v></c></row>'))[0]!.rows).toEqual([['10']])
+  })
+
   it('repeats a merged label down its rows but never a merged number', () => {
     const [sheet] = readWorkbook(workbook('<row r="1"><c r="A1" t="str"><v>店里</v></c><c r="B1"><v>5</v></c></row><row r="2"><c r="C2"><v>1</v></c></row>').subarray(0))
     expect(sheet!.rows[1]).toEqual(['', '', '1'])

@@ -427,7 +427,7 @@ export function createBotSession(options: BotSessionOptions) {
         root: tidy.root, startedAt: now().getTime(), claimMark: createClaimMark(), createdFolders: [],
         moves: tidy.files.flatMap(({ fileId, name, identity, targetFolderId }) => {
           const folderName = targetFolderId === null ? undefined : names.get(targetFolderId)
-          return folderName === undefined ? [] : [{ fileId, name, identity, folderName, targetName: name }]
+          return folderName === undefined ? [] : [{ fileId, name, identity, folderName, targetName: name, reserved: false }]
         }),
       }
       return { ...tidy, phase: 'moving', journal, notMoved: [] }
@@ -560,6 +560,10 @@ export function createBotSession(options: BotSessionOptions) {
       await update(entry, (bot) => ({ ...endRun(bot, '已停止'), paused: true }))
     },
     resume: (botId: string) => update(find(botId), (bot) => ({ ...bot, paused: false, ...rearmed(bot) })),
+    /** 停在问题上的，把问题重新摆出来，不请求模型。 */
+    reopenQuestion: (botId: string) => update(find(botId), (bot) => bot.question && bot.run
+      ? { ...bot, paused: false, stopReason: null, stopDetail: null, last: describeRun(bot, bot.run, 'awaiting-answer', '待回答') }
+      : bot),
     startMoves: (botId: string) => startMoves(find(botId)),
     startRestore: (botId: string) => startRestore(find(botId)),
     startPastRestore: (botId: string, planId: string) => startPastRestore(find(botId), planId),
