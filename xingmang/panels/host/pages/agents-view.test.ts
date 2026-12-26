@@ -1,0 +1,35 @@
+import { describe, expect, it } from 'vitest'
+import { agentLooks, blankSnapshot, isAgentToolId, toAgentStatus, toAgentTools } from './agents-view'
+
+describe('agents page view', () => {
+  it('shows every tool as unread instead of checking forever when the first read fails', () => {
+    const unread = blankSnapshot('unknown').tools
+    expect(unread.map(({ id }) => id)).toEqual(Object.keys(agentLooks))
+    expect(unread.every(({ status }) => status.kind === 'unknown')).toBe(true)
+  })
+
+  it('names the sources in customer words and keeps the model in use even when it is not listed', () => {
+    const [base] = blankSnapshot('checking').tools.filter(({ id }) => id === 'codex')
+    const [tool] = toAgentTools({
+      accountLabel: '星芒账号',
+      tools: [{ ...base, status: { kind: 'installed', version: '1.2.0', updateVersion: null }, sources: ['account', 'official'], source: 'account', modelId: 'model-b' }],
+    }, { codex: ['model-a'] })
+    expect(tool.sources).toEqual([
+      { id: 'account', label: '星芒账号', detail: '使用账号余额或订阅' },
+      { id: 'official', label: '官方账号', detail: 'ChatGPT 账号' },
+    ])
+    expect(tool.models?.map(({ id }) => id)).toEqual(['model-b', 'model-a'])
+    expect(tool.status).toEqual({ kind: 'installed', version: '1.2.0', updateVersion: undefined })
+  })
+
+  it('tells an update or an uninstall apart from an install', () => {
+    const running = { kind: 'running', step: 'install', percent: null, cancellable: false } as const
+    expect(toAgentStatus({ ...running, task: 'uninstall' })).toMatchObject({ uninstalling: true, updating: false, uncancellable: true })
+    expect(toAgentStatus({ ...running, task: 'update' })).toMatchObject({ uninstalling: false, updating: true })
+  })
+
+  it('only accepts tools it knows', () => {
+    expect(isAgentToolId('codex')).toBe(true)
+    expect(isAgentToolId('toString')).toBe(false)
+  })
+})

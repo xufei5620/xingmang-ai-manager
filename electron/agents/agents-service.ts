@@ -36,6 +36,7 @@ import {
   currentSource,
   detectedStatus,
   installDirectory,
+  mayUseAnotherAccount,
   replacesNativeInstall,
   type AgentToolFacts,
 } from './tool-facts'
@@ -554,7 +555,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
           if (message === null) return
           needsRestart.delete(toolId)
           publishChange()
-          notify(toolId, 'success', message)
+          notify(toolId, 'success', mayUseAnotherAccount(toolId, facts) ? `${message}。该工具可能未使用当前账号，请在管理中确认账号来源` : message)
         } catch (error) {
           deps.runtimeLog.exception('maintenance', 'agents.launch-failed', error, { tool: toolId })
           notify(toolId, 'problem', customerSentence(error, `未能打开 ${agentTools[toolId].name}，请重试或联系客服。`))

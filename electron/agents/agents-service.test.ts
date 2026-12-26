@@ -138,6 +138,15 @@ describe('agents service', () => {
     expect(await noWindow.service.launch({ toolId: 'claude' })).toMatchObject({ ok: false })
   })
 
+  it('says so when an opened tool may still spend another account, and changes nothing by itself', async () => {
+    const fixture = createFixture()
+    fixture.config.providers.claude = { ...fixture.config.providers.claude, configurationOwnership: 'unknown' }
+    await fixture.ready()
+    await fixture.service.launch({ toolId: 'claude' })
+    await vi.waitFor(() => expect(fixture.notices()).toEqual(['已打开 Claude Code。该工具可能未使用当前账号，请在管理中确认账号来源']))
+    expect(fixture.run.mock.calls.map(([channel]) => channel)).not.toContain('config:switch-account-source')
+  })
+
   it('switches the account source through the one path that backs up and rolls back', async () => {
     const fixture = createFixture({
       'config:switch-account-source': () => ({ message: '已切换到官方账号', runningTools: { running: ['claude'], unknown: [], codexDesktopRunning: false, canRestartCodexDesktop: false } }),

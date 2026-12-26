@@ -173,6 +173,17 @@ export function configProvider(id: AgentToolId): ActiveProviderId | null {
   return target.kind === 'cli' ? target.provider : target.kind === 'codex-desktop' ? 'codex' : null
 }
 
+/**
+ * 密钥是星芒的、却说不准是不是当前账号的：多半是换账号以前写的那把，接着用花的是原来账号的钱。
+ * 不替客户换，只在打开时告诉一声，换不换由客户在「账号来源」里选。
+ */
+export function mayUseAnotherAccount(id: AgentToolId, facts: AgentToolFacts): boolean {
+  const provider = configProvider(id)
+  const config = provider ? facts.config?.providers[provider] : undefined
+  return config !== undefined && config.hasApiKey && config.matchesRelay
+    && config.configurationOwnership === 'unknown' && config.configurationAccountMatched !== true
+}
+
 export function installDirectory(id: AgentToolId, facts: AgentToolFacts): string | null {
   const { target } = agentTools[id]
   if (target.kind === 'cli') return facts.system?.clis[target.provider]?.installDirectory ?? null
