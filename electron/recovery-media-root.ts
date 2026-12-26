@@ -23,13 +23,13 @@ export interface RecoveryRootOptions {
   readonly assertCurrent?: () => void
 }
 
-interface Location {
+export interface Location {
   rootId: string
   volumeId: string
   pathHint: string
 }
 
-interface Volumes {
+export interface Volumes {
   mounts: readonly string[]
   blocked: readonly string[]
 }
@@ -138,7 +138,7 @@ async function probeVolumes(): Promise<Volumes> {
 
 let probing: Promise<Volumes> | undefined
 
-async function localVolumes(options: RecoveryRootOptions): Promise<Volumes> {
+export async function localVolumes(options: RecoveryRootOptions): Promise<Volumes> {
   if (options.localVolumes) return { mounts: await options.localVolumes(), blocked: [] }
   // Share only a concurrent probe, never reuse a previous drive assignment.
   probing ??= probeVolumes().finally(() => { probing = undefined })
@@ -154,27 +154,27 @@ function comparable(value: string): string {
   return process.platform === 'linux' ? normalized : normalized.toLowerCase()
 }
 
-function contains(parent: string, child: string): boolean {
+export function contains(parent: string, child: string): boolean {
   const relative = path.relative(comparable(parent), comparable(child))
   return !relative || (!path.isAbsolute(relative) && relative !== '..' && !relative.startsWith('..' + path.sep))
 }
 
-function overlaps(a: string, b: string): boolean {
+export function overlaps(a: string, b: string): boolean {
   return contains(a, b) || contains(b, a)
 }
 
-function validHint(value: unknown): value is string {
+export function validHint(value: unknown): value is string {
   return typeof value === 'string' && value.length <= 4096 && value.split('/').every((part) =>
     part && part.length <= 255 && !/[\\:<>"|?*\x00-\x1f]|[. ]$/.test(part)
     && !/^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(part)
     && !/^(?:xm|api)-account$/i.test(part))
 }
 
-function volumeId(file: string): string {
+export function volumeId(file: string): string {
   return String(fs.lstatSync(file, { bigint: true }).dev)
 }
 
-function mapVolumes(volumes: Volumes, userData: string): Map<string, string> {
+export function mapVolumes(volumes: Volumes, userData: string): Map<string, string> {
   const byId = new Map<string, string>()
   if (!path.isAbsolute(userData) || volumes.blocked.some((dir) => contains(dir, userData))) invalid()
   for (const mount of volumes.mounts) {
@@ -189,12 +189,12 @@ function mapVolumes(volumes: Volumes, userData: string): Map<string, string> {
   return byId
 }
 
-function uniqueIds(value: unknown, rootId: string): value is string[] {
+export function uniqueIds(value: unknown, rootId: string): value is string[] {
   return Array.isArray(value) && value.every(isRecoveryUuid) && !value.includes(rootId)
     && new Set(value).size === value.length
 }
 
-function parseTable(value: unknown, owner: RecoveryOwner) {
+export function parseTable(value: unknown, owner: RecoveryOwner) {
   if (!isRealmRecord(value) || value.version !== 1 || value.siteId !== owner.siteId || value.userId !== owner.userId
     || Object.keys(value).length !== 7 || !isRecoveryUuid(value.activeRootId)
     || !uniqueIds(value.fallbackRootIds, value.activeRootId) || !Array.isArray(value.locations)
@@ -211,7 +211,7 @@ function parseTable(value: unknown, owner: RecoveryOwner) {
   return { activeRootId: value.activeRootId, generation: value.generation, fallbackRootIds: value.fallbackRootIds, locations }
 }
 
-function objectIndex(directory: string): string {
+export function objectIndex(directory: string): string {
   return path.join(directory, 'objects', 'v1')
 }
 
@@ -313,6 +313,13 @@ export async function resolveRecoveryRoot(
     excluded.push(directory)
   }
   return openRoot({ ...table, owner: identity, scope, directories, verifyTable, assertCurrent }, table.activeRootId)
+}
+
+/** Synchronous part of assertRecoveryRoot: same lease, table, marker, manifest and directories, and no move under way. */
+export function assertRecoveryRootHeld(root: RecoveryRoot): void {
+  const registry = registries.get(root) ?? invalid()
+  if (root.rootId !== registry.activeRootId) invalid()
+  registry.assertCurrent()
 }
 
 export async function assertRecoveryRoot(root: RecoveryRoot): Promise<void> {
