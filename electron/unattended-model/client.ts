@@ -62,7 +62,11 @@ const catalogLifetimeMs = 10 * 60_000
 interface Catalog {
   readonly key: string
   readonly loadedAt: number
-  readonly targets: Promise<ReadonlyMap<ModelFamily, { readonly group: string; readonly model: string }>>
+  readonly found: Promise<{
+    readonly targets: ReadonlyMap<ModelFamily, { readonly group: string; readonly model: string }>
+    /** 有分组没读出来时是 false。 */
+    readonly complete: boolean
+  }>
 }
 
 export function createUnattendedModelClient(options: UnattendedModelClientOptions): UnattendedModelClient {
@@ -71,10 +75,14 @@ export function createUnattendedModelClient(options: UnattendedModelClientOption
 
   async function findTargets() {
     const [groups, hints] = await Promise.all([options.listGroups(), options.loadGroupHints?.().catch(() => null) ?? null])
+    let complete = true
     const listed = new Map<string, Promise<readonly string[]>>()
     function modelsOf(group: string): Promise<readonly string[]> {
       // 一个分组读不出来，不连累别的分组。
-      const models = listed.get(group) ?? options.listModels(group).catch(() => [])
+      const models = listed.get(group) ?? options.listModels(group).catch(() => {
+        complete = false
+        return []
+      })
       listed.set(group, models)
       return models
     }
@@ -87,7 +95,7 @@ export function createUnattendedModelClient(options: UnattendedModelClientOption
         break
       }
     }
-    return targets
+    return { targets, complete }
   }
 
   function requireAccount() {
@@ -96,18 +104,18 @@ export function createUnattendedModelClient(options: UnattendedModelClientOption
     return account
   }
 
-  function loadTargets(): Catalog['targets'] {
+  async function loadTargets() {
     const { userId, revision } = requireAccount()
     const key = `${userId}:${revision}`
-    if (catalog?.key === key && now() - catalog.loadedAt < catalogLifetimeMs) return catalog.targets
-    const loading: Catalog = { key, loadedAt: now(), targets: findTargets() }
+    if (catalog?.key === key && now() - catalog.loadedAt < catalogLifetimeMs) return (await catalog.found).targets
+    const loading: Catalog = { key, loadedAt: now(), found: findTargets() }
     catalog = loading
-    loading.targets.then(
-      // 一家都没有多半是没读到，不记着，下次再问。
-      (targets) => { if (targets.size === 0 && catalog === loading) catalog = null },
+    loading.found.then(
+      // 有分组没读出来，或者一家都没有，都不记着，下次再问。
+      ({ targets, complete }) => { if ((!complete || targets.size === 0) && catalog === loading) catalog = null },
       () => { if (catalog === loading) catalog = null },
     )
-    return loading.targets
+    return (await loading.found).targets
   }
 
   async function listOptions(): Promise<readonly ModelFamilyOption[]> {

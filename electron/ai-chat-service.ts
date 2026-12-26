@@ -1132,8 +1132,10 @@ export function createAiChatService(options: AiChatServiceOptions): AiChatServic
         throw new StreamFailure('network-error', SAFE_ERROR_MESSAGES['network-error'])
       }
       if (!response.ok) {
+        const payload = await readBoundedErrorPayload(response, limits.errorBytes)
         answered = REFUSAL_STATUSES.has(response.status)
-        throw safeHttpFailure(response.status, response.headers, await readBoundedErrorPayload(response, limits.errorBytes), options.backend)
+          || (response.status === 503 && isJsonContentType(response.headers.get('content-type')) && noChannelPattern.test(extractRelayErrorDetail(payload)))
+        throw safeHttpFailure(response.status, response.headers, payload, options.backend)
       }
       const contentType = response.headers.get('content-type')?.toLowerCase() ?? ''
       if (!contentType.includes('text/event-stream') || !response.body) {

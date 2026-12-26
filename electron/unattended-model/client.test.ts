@@ -43,6 +43,13 @@ describe('unattended model client', () => {
     expect(fetch).not.toHaveBeenCalled()
   })
 
+  it('asks again next time when one group could not be read', async () => {
+    const { client, listModels } = setup(async () => sse(''))
+    listModels.mockRejectedValueOnce(new Error('offline'))
+    expect((await client.listOptions()).filter(({ available }) => available)).toHaveLength(2)
+    expect((await client.listOptions()).filter(({ available }) => available)).toHaveLength(3)
+  })
+
   it('does not send when the hand-over could not be written down', async () => {
     const { client, fetch } = setup(async () => sse('好'))
     await expect(client.complete(request({ onHandedOver: async () => { throw new Error('disk full') } }))).rejects.toMatchObject({ kind: 'not-sent', message: '没能保存，任务没有开始' })
@@ -73,6 +80,13 @@ describe('unattended model client', () => {
     const { client, fetch } = setup(async () => new Response('{"error":{"message":"bad"}}', { status, headers: { 'content-type': 'application/json' } }))
     await expect(client.complete(request())).rejects.toMatchObject({ kind })
     expect(fetch).toHaveBeenCalledTimes(1)
+  })
+
+  it('treats the relay saying it has no channel as a refusal, but not a gateway page', async () => {
+    const own = setup(async () => new Response(JSON.stringify({ error: { message: '当前分组 x 下对于模型 y 无可用渠道' } }), { status: 503, headers: { 'content-type': 'application/json' } }))
+    await expect(own.client.complete(request())).rejects.toMatchObject({ kind: 'rejected' })
+    const gateway = setup(async () => new Response('<html>524: A timeout occurred</html>', { status: 524, headers: { 'content-type': 'text/html' } }))
+    await expect(gateway.client.complete(request())).rejects.toMatchObject({ kind: 'unknown' })
   })
 
   it('refuses a family the account cannot use', async () => {

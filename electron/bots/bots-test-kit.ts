@@ -30,7 +30,7 @@ export function createFakeClock(start: string) {
     setTimer(callback: () => void, delayMs: number) {
       const timer = { at: time + delayMs, callback }
       timers.push(timer)
-      return () => { timers = timers.filter((other) => other !== timer) }
+      return () => { timers = timers.filter(({ callback: other }) => other !== callback) }
     },
     async advance(milliseconds: number) {
       const end = time + milliseconds
@@ -46,8 +46,12 @@ export function createFakeClock(start: string) {
       }
       time = end
     },
-    /** 睡眠、改系统时间：钟跳过去，定时器不走。 */
-    jump(to: string) { time = new Date(to).getTime() },
+    /** 睡眠、改系统时间：钟跳过去，定时器该等多久还等多久。 */
+    jump(to: string) {
+      const moved = new Date(to).getTime() - time
+      time += moved
+      timers = timers.map((timer) => ({ ...timer, at: timer.at + moved }))
+    },
   }
 }
 
