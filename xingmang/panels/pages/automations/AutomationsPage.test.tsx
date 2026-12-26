@@ -45,10 +45,18 @@ describe('automations page', () => {
 
   it('separates still reading, could not read, and nothing there', () => {
     expect(render({ overview: null })).toContain('正在读取')
-    const failed = render({ overview: null, loadError: '自动任务暂时无法读取' })
+    const failed = render({ overview: null, loadError: { text: '自动任务暂时无法读取', damaged: false } })
     expect(failed).toContain('自动任务暂时无法读取')
     expect(failed).toContain('重新读取')
+    expect(failed).not.toContain('重新开始')
     expect(render({ overview: emptyOverview })).toContain('暂无自动任务')
     expect(render({ overview: emptyOverview })).not.toContain('执行记录')
+  })
+
+  it('says what is lost before it offers to start over with a damaged file', () => {
+    const html = render({ overview: null, loadError: { text: '自动任务读取失败，原有内容未修改。', damaged: true } })
+    expect(html).toContain('之前的自动任务和执行记录会看不到')
+    expect(html).toContain('重新开始')
+    expect(html).not.toContain('重新读取')
   })
 })

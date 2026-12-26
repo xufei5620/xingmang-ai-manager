@@ -56,15 +56,22 @@ describe('automations host page', () => {
     expect(seen).toHaveLength(2)
   })
 
-  it('shows the reason when the read fails', async () => {
+  it('shows the reason when the read fails, and tells a damaged file from the rest', async () => {
     const onError = vi.fn()
     const refused = createSource()
     watchAutomations(refused.api, vi.fn(), onError)
     await refused.reply(uiErr('STORAGE_FAILED', '自动任务读取失败，原有内容未修改。'))
+    const damaged = createSource()
+    watchAutomations(damaged.api, vi.fn(), onError)
+    await damaged.reply(uiErr('STORAGE_DAMAGED', '自动任务读取失败，原有内容未修改。'))
     const lost = createSource()
     watchAutomations(lost.api, vi.fn(), onError)
     await lost.fail()
-    expect(onError.mock.calls).toEqual([['自动任务读取失败，原有内容未修改。'], ['自动任务读取失败']])
+    expect(onError.mock.calls).toEqual([
+      [{ text: '自动任务读取失败，原有内容未修改。', damaged: false }],
+      [{ text: '自动任务读取失败，原有内容未修改。', damaged: true }],
+      [{ text: '自动任务读取失败', damaged: false }],
+    ])
   })
 
   it('reports nothing after the customer has left the page or the sign-in has changed', async () => {

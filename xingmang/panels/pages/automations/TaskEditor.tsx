@@ -20,7 +20,7 @@ export interface TaskEditorProps {
   /** 草稿里只有文件夹编号，名字另外带着。 */
   folder: AutomationFolder | null
   restored: boolean
-  /** 改过还没保存。编辑时点空白处不关，免得改的内容没了。 */
+  /** 改过还没保存。编辑时点空白处、按 Esc 都不关，免得改的内容没了。 */
   changed: boolean
   busy: boolean
   aiOptions: ReadonlyArray<AutomationAiOption>
@@ -127,9 +127,9 @@ export function TaskEditor(props: TaskEditorProps) {
   }
 
   return (
-    <Dialog label={name} width={660} topPercent={schedule.frequency === 'weekly' ? 4 : 100 * 60 / 900} closeOnScrim={mode === 'create' || !props.changed} className="automations-editor" onClose={props.onClose}>
-      <div className="automations-editor-close"><IconButton icon="x" iconSize={19} label="关闭" title="关闭 Esc" onClick={props.onClose} /></div>
-      <div className={classNames('automations-editor-picture', template && 'from-template')} style={{ backgroundImage: `url("${template?.image ?? newTaskImage}")` }}>
+    <Dialog label={name} width={660} topPercent={schedule.frequency === 'weekly' ? 4 : 100 * 60 / 900} closeOnScrim className="automations-editor" onClose={props.changed ? undefined : props.onClose}>
+      <div className="automations-editor-close"><IconButton icon="x" iconSize={19} label="关闭" title={props.changed ? '关闭' : '关闭 Esc'} onClick={props.onClose} /></div>
+      <div className={classNames('automations-editor-picture', template && 'automations-from-template')} style={{ backgroundImage: `url("${template?.image ?? newTaskImage}")` }}>
         {restored && <span className="automations-restored">已恢复未完成的内容<button type="button" onClick={props.onClear}>清空</button></span>}
       </div>
       <div className="automations-editor-body">

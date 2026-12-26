@@ -40,7 +40,7 @@ export { createAutomationsRuntime as automations } from './automations'
 
 ## 停下来等客户确认
 
-自动任务固定用 `ask-every-write`：写文件、运行会改东西的命令都先停下来等客户。只读的命令，Codex 在 Linux 和 macOS 上直接运行，在 Windows 上也要问，所以 Windows 上让 Codex 做的任务，多半一开始就会停下来等确认。
+自动任务固定用 `ask-every-write`：写文件、运行会改东西的命令都先停下来等客户。只读的命令，Codex 在 Linux 和 macOS 上直接运行，在 Windows 上也要问。所以在 Windows 上交给 Codex 的任务，只要用到命令（读文件也是）就会停下来等确认，没人在时做不完。
 
 - 一次停下记作“待确认”，只能在对话里看过内容再同意；执行记录里只能拒绝或进去查看。
 - 等的时候不算那 1 小时，位置和文件夹让给别的任务；到了下一个时间点还没处理，那一次记“未运行，上次待处理”。

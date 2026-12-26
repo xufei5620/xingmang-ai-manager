@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import type { AutomationDomainService, AutomationOverview, AutomationTaskDraft } from '../../../core/automation-contract'
 import { AutomationsPage as AutomationsView } from '../../pages/automations/AutomationsPage'
-import type { AutomationNeed } from '../../pages/automations/types'
+import type { AutomationLoadError, AutomationNeed } from '../../pages/automations/types'
 import type { UiDomainApi } from '../bridge'
 import { defineHostPage, type HostPageProps } from './define'
 
@@ -23,7 +23,7 @@ const toldRestored = new WeakSet<object>()
 export function watchAutomations(
   api: Pick<AutomationsApi, 'getOverview' | 'subscribe'>,
   onOverview: (overview: AutomationOverview) => void,
-  onError: (reason: string) => void,
+  onError: (error: AutomationLoadError) => void,
 ): () => void {
   let current = true
   let heard = false
@@ -36,9 +36,9 @@ export function watchAutomations(
     .then((result) => {
       if (!current || heard) return
       if (result.ok) onOverview(result.data)
-      else onError(result.error.customerMessage)
+      else onError({ text: result.error.customerMessage, damaged: result.error.code === 'STORAGE_DAMAGED' })
     })
-    .catch(() => { if (current && !heard) onError('自动任务读取失败') })
+    .catch(() => { if (current && !heard) onError({ text: '自动任务读取失败', damaged: false }) })
   return () => {
     current = false
     unsubscribe()
@@ -48,7 +48,7 @@ export function watchAutomations(
 function AutomationsHostPage({ domains, showToast, navigate, openConversation }: HostPageProps<'automations'>) {
   const api = domains.automations
   const [overview, setOverview] = useState<AutomationOverview | null>(null)
-  const [loadError, setLoadError] = useState<string>()
+  const [loadError, setLoadError] = useState<AutomationLoadError>()
   const [attempt, setAttempt] = useState(0)
   const [now, setNow] = useState(() => new Date())
   const [unfinished, setUnfinished] = useState(() => drafts.get(domains) ?? null)

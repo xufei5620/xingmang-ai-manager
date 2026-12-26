@@ -13,12 +13,15 @@ import {
   describeRun,
   describeRunNote,
   describeSchedule,
+  describeStop,
   draftFromTask,
   draftFromTemplate,
+  keepUnfinished,
   resolveTaskLook,
   runActions,
   showTime,
   visibleTemplates,
+  type NewTaskEntry,
   type RunAction,
 } from './automation-state'
 import './automations.css'
@@ -26,12 +29,14 @@ import { TaskEditor } from './TaskEditor'
 import { automationTemplates, findTemplate, templateGroups, type AutomationTemplate, type TemplateGroup } from './templates'
 import type { AutomationsPageProps } from './types'
 
-interface EditorState {
+interface EditorState extends NewTaskEntry {
   /** 新建为 null。 */
   task: AutomationTaskView | null
-  draft: AutomationTaskDraft
   folder: AutomationFolder | null
-  restored: boolean
+}
+
+function startEditor(task: AutomationTaskView | null, draft: AutomationTaskDraft, restored = false): EditorState {
+  return { task, draft, opened: draft, folder: task?.folder ?? null, restored }
 }
 
 interface TaskCardProps {
@@ -49,7 +54,7 @@ function TaskCard({ task, attention, busy, onEdit, onToggle, onAttention }: Task
   const look = resolveTaskLook(task)
   const attentionLabel = attention && describeRun(attention)
   return (
-    <article className={classNames('automations-card', !task.enabled && 'off')}>
+    <article className={classNames('automations-card', !task.enabled && 'automations-card-off')}>
       <button type="button" className="automations-card-open" aria-label={`编辑 ${task.title}，${describeSchedule(task.schedule)}`} onClick={onEdit} />
       <div className="automations-card-top">
         {template
@@ -72,7 +77,7 @@ function TemplateCard({ template, added, onSelect }: { template: AutomationTempl
     <button type="button" className="automations-template" onClick={onSelect}>
       <span className="automations-template-picture" style={{ backgroundImage: `url("${template.image}")` }} />
       <span className="automations-template-text"><b className="xm-nowrap">{template.title}</b><small>{template.detail}</small></span>
-      <span className={classNames('automations-template-mark', added && 'added')} title={added ? '已添加' : '添加'}><Icon name={added ? 'check' : 'plus'} size={18} /></span>
+      <span className={classNames('automations-template-mark', added && 'automations-template-added')} title={added ? '已添加' : '添加'}><Icon name={added ? 'check' : 'plus'} size={18} /></span>
     </button>
   )
 }
@@ -97,7 +102,7 @@ function RunRow({ run, attention, now, busy, onAction }: RunRowProps) {
       {/* 没运行的那一次写它本来该几点，不写记下来的时间。 */}
       <span className="automations-run-time">{describeMoment(run.status === 'skipped' ? run.scheduledFor ?? run.startedAt : run.startedAt, now)}</span>
       <span className="automations-run-title"><b title={run.title}>{run.title}</b>{note && <small title={note}>{note}</small>}</span>
-      <span className="automations-run-state"><span className={look.tone} title={look.label}><Icon name={look.icon} size={16} /><span>{look.label}</span></span></span>
+      <span className="automations-run-state"><span className={`automations-tone-${look.tone}`} title={look.label}><Icon name={look.icon} size={16} /><span>{look.label}</span></span></span>
       <span className="automations-run-cost">{run.costLabel}</span>
       {runActions(run).map((action) => (
         <Button
@@ -114,16 +119,10 @@ function RunRow({ run, attention, now, busy, onAction }: RunRowProps) {
   )
 }
 
-function isUnfinished(draft: AutomationTaskDraft, overview: AutomationOverview): boolean {
-  const start = findTemplate(draft.templateId)
-  const blank = start ? draftFromTemplate(start, overview) : createBlankDraft(overview)
-  return draft.title !== blank.title || draft.content !== blank.content
-}
-
 export function AutomationsPage(props: AutomationsPageProps) {
   const { overview, loadError, now, available, actions, unfinished, onNotify } = props
   const [group, setGroup] = useState<TemplateGroup | '全部'>('全部')
-  const [editor, setEditor] = useState<EditorState | null>(() => props.initialDraft ? { task: null, draft: props.initialDraft, folder: null, restored: false } : null)
+  const [editor, setEditor] = useState<EditorState | null>(() => props.initialDraft ? startEditor(null, props.initialDraft) : null)
   const [busy, setBusy] = useState(false)
   const running = useRef(false)
   /** 同一件事再点一次用同一个编号，主进程就知道不是新的一次；内容改了才换。 */
@@ -159,7 +158,14 @@ export function AutomationsPage(props: AutomationsPageProps) {
       <div className="automations">
         <PageHeader title="自动任务" />
         <div className="automations-loading" role="status">
-          {loadError === undefined ? <><span className="xm-running-mark"><Icon name="loader-circle" size={18} /></span>正在读取</> : <><span>{loadError}</span><Button onClick={props.onReload}>重新读取</Button></>}
+          {loadError === undefined && <><span className="xm-running-mark"><Icon name="loader-circle" size={18} /></span>正在读取</>}
+          {loadError?.damaged === false && <><span>{loadError.text}</span><Button onClick={props.onReload}>重新读取</Button></>}
+          {loadError?.damaged && (
+            <>
+              <span>任务文件已损坏，无法读取<small>重新开始后，之前的自动任务和执行记录会看不到。</small></span>
+              <Button disabled={busy} onClick={() => void perform(() => actions.startOver(), props.onReload)}>重新开始</Button>
+            </>
+          )}
         </div>
       </div>
     )
@@ -178,20 +184,18 @@ export function AutomationsPage(props: AutomationsPageProps) {
   }
 
   function openNew() {
-    setEditor(unfinished
-      ? { task: null, draft: unfinished, folder: null, restored: true }
-      : { task: null, draft: createBlankDraft(loaded), folder: null, restored: false })
+    setEditor(startEditor(null, unfinished ?? createBlankDraft(loaded), unfinished !== null))
   }
 
   function openTask(task: AutomationTaskView) {
-    setEditor({ task, draft: draftFromTask(task), folder: task.folder, restored: false })
+    setEditor(startEditor(task, draftFromTask(task)))
   }
 
   function openTemplate(template: AutomationTemplate) {
     const existing = tasks.find(({ templateId }) => templateId === template.id)
     if (existing) openTask(existing)
     else if (props.onOpenBotPreset && (template.id === 'news' || template.id === 'tidy')) props.onOpenBotPreset(template.id)
-    else setEditor({ task: null, draft: draftFromTemplate(template, loaded), folder: null, restored: false })
+    else setEditor(startEditor(null, draftFromTemplate(template, loaded)))
   }
 
   function changeDraft(change: Partial<AutomationTaskDraft>) {
@@ -199,8 +203,7 @@ export function AutomationsPage(props: AutomationsPageProps) {
   }
 
   function closeEditor() {
-    // 文件夹的编号下次打开时可能已经失效，名字也没存，所以不留。
-    if (editor?.task === null) props.onUnfinishedChange(isUnfinished(editor.draft, loaded) ? { ...editor.draft, folderId: null } : null)
+    if (editor?.task === null) props.onUnfinishedChange(keepUnfinished(unfinished, editor))
     setEditor(null)
   }
 
@@ -223,11 +226,12 @@ export function AutomationsPage(props: AutomationsPageProps) {
     })
   }
 
-  function save({ task, draft }: EditorState) {
+  function save({ task, draft, restored }: EditorState) {
     if (task === null) {
       void perform(() => actions.createTask({ draft }), (created) => {
         setEditor(null)
-        props.onUnfinishedChange(null)
+        // 从推荐任务建的，留着的那份还没填完，不清。
+        if (restored) props.onUnfinishedChange(null)
         onNotify({
           text: `已创建，${describeSchedule(created.schedule)} 首次执行`,
           actionLabel: '撤销',
@@ -247,11 +251,15 @@ export function AutomationsPage(props: AutomationsPageProps) {
     })
   }
 
+  function stop(runId: string) {
+    void perform(() => actions.stopRun({ runId }), (run) => onNotify({ text: describeStop(run) }))
+  }
+
   function tryNow({ task, draft }: EditorState) {
     const key = `try:${task?.taskId ?? ''}:${JSON.stringify(draft)}`
     void perform(() => actions.tryTask({ clientRequestId: requestIdFor(key), taskId: task?.taskId ?? null, draft }), (run) => {
       requestIds.current.delete(key)
-      onNotify({ text: '正在试运行', actionLabel: '取消', onAction: () => void perform(() => actions.stopRun({ runId: run.runId })) })
+      onNotify({ text: '正在试运行', actionLabel: '取消', onAction: () => stop(run.runId) })
     })
   }
 
@@ -268,7 +276,7 @@ export function AutomationsPage(props: AutomationsPageProps) {
         return
       }
       case 'stop':
-        void perform(() => actions.stopRun({ runId: run.runId }), () => onNotify({ text: '已停止' }))
+        stop(run.runId)
         return
       case 'continue':
       case 'retry': {
@@ -313,7 +321,7 @@ export function AutomationsPage(props: AutomationsPageProps) {
           draft={editor.draft}
           folder={editor.folder}
           restored={editor.restored}
-          changed={editor.task !== null && JSON.stringify(editor.draft) !== JSON.stringify(draftFromTask(editor.task))}
+          changed={editor.task !== null && JSON.stringify(editor.draft) !== JSON.stringify(editor.opened)}
           busy={busy}
           aiOptions={aiOptions}
           launchAtLogin={loaded.launchAtLogin}
@@ -325,7 +333,7 @@ export function AutomationsPage(props: AutomationsPageProps) {
           onRemoveFolder={() => setEditor((current) => current && { ...current, folder: null, draft: { ...current.draft, folderId: null } })}
           onAddPlugin={props.onAddPlugin}
           onLaunchAtLogin={(enabled) => void perform(() => actions.setLaunchAtLogin({ enabled }), () => onNotify({ text: enabled ? '已开启开机自动启动' : '已关闭开机自动启动' }))}
-          onClear={() => { props.onUnfinishedChange(null); setEditor({ task: null, draft: createBlankDraft(loaded), folder: null, restored: false }) }}
+          onClear={() => { props.onUnfinishedChange(null); setEditor(startEditor(null, createBlankDraft(loaded))) }}
           onRemove={() => { if (editor.task) remove(editor.task) }}
           onTry={() => tryNow(editor)}
           onSave={() => save(editor)}

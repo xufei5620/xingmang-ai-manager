@@ -113,6 +113,11 @@ export function describeRun(run: AutomationRunView, attention?: AutomationRunVie
   }
 }
 
+/** 叫停以后写给客户的话。没确认停下的，AI 可能还在做、还在扣费，不能写「已停止」。 */
+export function describeStop(run: AutomationRunView): string {
+  return run.status === 'completed' ? '已完成' : describeRun(run).label
+}
+
 function describeSkip(run: AutomationRunView, attention: AutomationRunView | undefined): string {
   if (run.skipReason === 'still-running') return '未运行，上次仍在进行'
   if (run.skipReason === 'paused') return '未运行，任务已暂停'
@@ -206,6 +211,25 @@ export function draftFromTask(task: AutomationTaskView): AutomationTaskDraft {
     folderId: task.folder?.folderId ?? null,
     notifyOnCompletion: task.notifyOnCompletion,
   }
+}
+
+export interface NewTaskEntry {
+  draft: AutomationTaskDraft
+  /** 刚打开时的样子。 */
+  opened: AutomationTaskDraft
+  /** 接着上次没填完的那份填。 */
+  restored: boolean
+}
+
+/**
+ * 关掉新建窗口以后，下次「新建任务」接着填哪一份。从推荐任务打开、什么都没改的，不动原来留着的。
+ * 文件夹的编号下次打开时可能已经失效，名字也没存，所以不留。
+ */
+export function keepUnfinished(kept: AutomationTaskDraft | null, { draft, opened, restored }: NewTaskEntry): AutomationTaskDraft | null {
+  const left = { ...draft, folderId: null }
+  const empty = !draft.title.trim() && !draft.content.trim()
+  if (restored) return empty ? null : left
+  return empty || JSON.stringify(left) === JSON.stringify({ ...opened, folderId: null }) ? kept : left
 }
 
 /** 不能保存、不能试运行时，提示客户缺什么。 */

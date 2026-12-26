@@ -8,8 +8,11 @@ import {
   describeRun,
   describeRunNote,
   describeSchedule,
+  describeStop,
   draftFromTask,
+  draftFromTemplate,
   findDraftProblem,
+  keepUnfinished,
   resolveAiLogo,
   resolveTaskLook,
   runActions,
@@ -88,6 +91,38 @@ describe('automation run actions', () => {
   it('tells the customer which folder was used and that every extra send is counted', () => {
     expect(describeRunNote(run('completed'))).toBe('')
     expect(describeRunNote(run('completed', { folderName: '店铺资料', requestCount: 2 }))).toBe('店铺资料，已发送 2 次')
+  })
+})
+
+describe('stopping a run', () => {
+  it('says stopped only when the main process has confirmed it', () => {
+    expect(describeStop(run('stopped'))).toBe('已停止')
+    expect(describeStop(run('unconfirmed'))).toBe('结果未确认，请查看对话')
+    expect(describeStop(run('completed', { summary: '共 41 单' }))).toBe('已完成')
+  })
+})
+
+describe('the new task that was left unfinished', () => {
+  const blank = createBlankDraft(sampleOverview)
+  const template = draftFromTemplate(automationTemplates[0]!, sampleOverview)
+  const kept = { ...blank, content: '每天整理订单' }
+
+  it('is not touched by a recommended task that was only looked at', () => {
+    expect(keepUnfinished(kept, { draft: template, opened: template, restored: false })).toBe(kept)
+    expect(keepUnfinished(kept, { draft: { ...template, folderId: 'folder' }, opened: template, restored: false })).toBe(kept)
+    expect(keepUnfinished(kept, { draft: { ...template, title: '', content: ' ' }, opened: template, restored: false })).toBe(kept)
+  })
+
+  it('is replaced by a recommended task that was changed, also when only the time was', () => {
+    const changed = { ...template, schedule: { frequency: 'daily', time: '06:30' } } as const
+    expect(keepUnfinished(kept, { draft: { ...changed, folderId: 'folder' }, opened: template, restored: false })).toEqual(changed)
+  })
+
+  it('goes on with what was typed, keeps it when nothing was added, and is gone once it is emptied', () => {
+    expect(keepUnfinished(null, { draft: kept, opened: blank, restored: false })).toEqual(kept)
+    expect(keepUnfinished(null, { draft: blank, opened: blank, restored: false })).toBeNull()
+    expect(keepUnfinished(kept, { draft: kept, opened: kept, restored: true })).toEqual(kept)
+    expect(keepUnfinished(kept, { draft: blank, opened: kept, restored: true })).toBeNull()
   })
 })
 

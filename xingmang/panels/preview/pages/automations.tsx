@@ -16,8 +16,10 @@ interface AutomationsPreviewData {
 
 function AutomationsPreview({ data, context }: { data: AutomationsPreviewData; context: PreviewContext }) {
   const [overview, setOverview] = useState(data.overview)
+  // 界面稿里没有这一张：网址后面加 &damaged 看任务文件坏了的样子。
+  const [damaged, setDamaged] = useState(() => new URLSearchParams(window.location.search).has('damaged'))
   const [unfinished, setUnfinished] = useState<AutomationTaskDraft | null>(null)
-  const latest = useRef(overview)
+  const latest = useRef(data.overview)
   const [actions] = useState(() => createSampleActions(() => latest.current, (next) => {
     latest.current = next
     setOverview(next)
@@ -28,7 +30,8 @@ function AutomationsPreview({ data, context }: { data: AutomationsPreviewData; c
   }, [data.scrolledToEnd])
   return (
     <AutomationsPage
-      overview={overview}
+      overview={damaged ? null : overview}
+      loadError={damaged ? { text: '自动任务读取失败，原有内容未修改。', damaged } : undefined}
       now={sampleNow}
       available={everythingAvailable}
       actions={actions}
@@ -36,7 +39,7 @@ function AutomationsPreview({ data, context }: { data: AutomationsPreviewData; c
       initialDraft={data.initialDraft}
       folders={data.folders}
       onUnfinishedChange={setUnfinished}
-      onReload={context.notYet}
+      onReload={() => setDamaged(false)}
       onOpenConversation={() => context.goTo('conversation')}
       onAddPlugin={() => context.goTo('skills')}
       onNotify={context.notify}

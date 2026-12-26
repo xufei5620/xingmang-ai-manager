@@ -33,14 +33,14 @@ const usualRun = {
   folderName: null, requestCount: 1, resume: null, pendingRequestId: null, canRemember: false, costLabel: null,
 } satisfies Partial<AutomationRunView>
 
-const saleRun: AutomationRunView = { ...usualRun, runId: 'run-sale', taskId: 'sale', title: '每日销售报表', startedAt: moment(23, 9, 0), conversationId: 'sales', costLabel: '¥0.31' }
+const saleRun: AutomationRunView = { ...usualRun, runId: 'run-sale', taskId: 'sale', title: '每日销售报表', startedAt: moment(23, 9, 0), conversationId: 'sales', costLabel: '$0.31' }
 const runs: ReadonlyArray<AutomationRunView> = [
   { ...usualRun, runId: 'run-wall', taskId: null, title: '每周壁纸', status: 'awaiting-confirmation', startedAt: moment(23, 19, 40), conversationId: 'wall', pendingRequestId: 'request-1' },
   saleRun,
-  { ...usualRun, runId: 'run-order', taskId: 'order', title: '昨日订单检查', summary: '2 笔订单待退款', startedAt: moment(23, 8, 30), conversationId: 'orders', costLabel: '¥0.12' },
-  { ...usualRun, runId: 'run-night', taskId: null, title: '夜间测试', status: 'paused', pauseReason: 'ran-too-long', startedAt: moment(22, 3, 0), conversationId: 'night', resume: 'continue', costLabel: '¥0.52' },
-  { ...usualRun, runId: 'run-photo', taskId: 'photo', title: '备份照片', summary: '已备份 86 张', startedAt: moment(22, 22, 30), conversationId: 'photos', costLabel: '¥0.04' },
-  { ...usualRun, runId: 'run-price', taskId: 'price', title: '竞品价格监测', status: 'failed', failureReason: 'network', startedAt: moment(18, 18, 0), conversationId: 'prices', resume: 'continue', costLabel: '¥0.21' },
+  { ...usualRun, runId: 'run-order', taskId: 'order', title: '昨日订单检查', summary: '2 笔订单待退款', startedAt: moment(23, 8, 30), conversationId: 'orders', costLabel: '$0.12' },
+  { ...usualRun, runId: 'run-night', taskId: null, title: '夜间测试', status: 'paused', pauseReason: 'ran-too-long', startedAt: moment(22, 3, 0), conversationId: 'night', resume: 'continue', costLabel: '$0.52' },
+  { ...usualRun, runId: 'run-photo', taskId: 'photo', title: '备份照片', summary: '已备份 86 张', startedAt: moment(22, 22, 30), conversationId: 'photos', costLabel: '$0.04' },
+  { ...usualRun, runId: 'run-price', taskId: 'price', title: '竞品价格监测', status: 'failed', failureReason: 'network', startedAt: moment(18, 18, 0), conversationId: 'prices', resume: 'continue', costLabel: '$0.21' },
 ]
 
 export const sampleOverview: AutomationOverview = { tasks, runs, attentionCount: 2, aiOptions, launchAtLogin: true }
@@ -92,6 +92,10 @@ export function createSampleActions(read: () => AutomationOverview, write: (over
     return { ...usualTask, ...rest, taskId, title: draft.title.trim() || draft.content.trim().slice(0, 8), folder: folderId === null ? null : { folderId, displayName: '店铺资料' } }
   }
   return {
+    startOver: async () => {
+      write(emptyOverview)
+      return { ok: true, data: emptyOverview }
+    },
     createTask: async ({ draft }) => {
       const task = toTask(draft, `new-${created += 1}`)
       changeTasks((current) => [...current, task])
@@ -122,7 +126,10 @@ export function createSampleActions(read: () => AutomationOverview, write: (over
       return { ok: true, data: run }
     },
     continueRun: async ({ runId }) => replaceRun(runId, { status: 'running', resume: null, requestCount: (read().runs.find((run) => run.runId === runId)?.requestCount ?? 0) + 1 }),
-    stopRun: async ({ runId }) => replaceRun(runId, { status: 'stopped', resume: 'continue' }),
+    // 继续过的那一次停不下来，两种结果都点得到。
+    stopRun: async ({ runId }) => replaceRun(runId, (read().runs.find((run) => run.runId === runId)?.requestCount ?? 0) > 1
+      ? { status: 'unconfirmed', resume: null }
+      : { status: 'stopped', resume: 'continue' }),
     declineRequest: async ({ runId }) => replaceRun(runId, { status: 'stopped', pendingRequestId: null, resume: 'continue' }),
     chooseFolder: async () => ({ ok: true, data: { folderId: 'shop', displayName: '店铺资料' } }),
     setLaunchAtLogin: async ({ enabled }) => {

@@ -5,6 +5,7 @@
 .automations-body { padding: 10px 24px 28px; }
 .automations h2 { font-size: 18px; line-height: 1.4; }
 .automations-loading { flex: 1; display: flex; align-items: center; justify-content: center; gap: 12px; color: var(--ink-2); }
+.automations-loading small { display: block; font-size: 13px; color: var(--ink-3); }
 
 .automations-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(240px, 100%), 1fr)); gap: 14px; }
 .automations-card { position: relative; height: 156px; padding: 16px 16px 14px 18px; border-radius: 18px; background: var(--card); box-shadow: 0 0 0 1px var(--line), var(--shadow-card); display: flex; flex-direction: column; transition: .16s; }
@@ -18,7 +19,7 @@
 .automations-card-when > b { font-size: 24px; font-weight: 600; letter-spacing: .2px; }
 .automations-card-when > span { font-size: 14px; color: var(--ink-2); }
 .automations-card-title { font-size: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.automations-card.off :is(.automations-card-when, .automations-card-title) { opacity: .72; }
+.automations-card-off :is(.automations-card-when, .automations-card-title) { opacity: .72; }
 .automations-attention { height: 20px; line-height: 20px; padding: 0 7px; border-radius: 6px; background: var(--gold-fill); box-shadow: inset 0 0 0 1px var(--gold-line); color: var(--gold); font-size: 12px; font-weight: 600; flex: none; }
 
 .automations-empty { min-height: 156px; display: flex; align-items: center; justify-content: center; gap: 22px; }
@@ -34,8 +35,8 @@
 .automations-template-text > b { font-size: 16px; }
 .automations-template-text > small { font-size: 13px; color: var(--ink-3); margin-top: 1px; }
 .automations-template-mark { width: 36px; height: 36px; border-radius: 50%; display: grid; place-items: center; flex: none; color: var(--ink-3); transition: .16s; }
-.automations-template:hover .automations-template-mark:not(.added) { background: var(--blue); color: #fff; }
-.automations-template-mark.added { color: var(--success); }
+.automations-template:hover .automations-template-mark:not(.automations-template-added) { background: var(--blue); color: #fff; }
+.automations-template-mark.automations-template-added { color: var(--success); }
 
 .automations .automations-runs-title { display: flex; align-items: center; height: 36px; margin: 26px 0 9px; }
 .automations-runs { list-style: none; margin: 0; padding: 0; border-radius: 18px; background: var(--card); box-shadow: 0 0 0 1px var(--line), var(--shadow-card); overflow: hidden; }
@@ -49,12 +50,12 @@
 .automations-run-state { flex: 1; min-width: 0; }
 .automations-run-state > span { display: inline-flex; max-width: 100%; align-items: center; gap: 6px; font-size: 14px; font-weight: 500; white-space: nowrap; }
 .automations-run-state > span > span { overflow: hidden; text-overflow: ellipsis; }
-.automations-run-state .success { color: var(--success); }
-.automations-run-state .running { color: var(--blue); }
-.automations-run-state .running svg { animation: xm-spin 1.1s linear infinite; }
-.automations-run-state .attention { color: var(--gold); }
-.automations-run-state .failed { color: var(--danger); }
-.automations-run-state .idle { color: var(--ink-3); }
+.automations-tone-success { color: var(--success); }
+.automations-tone-running { color: var(--blue); }
+.automations-tone-running svg { animation: xm-spin 1.1s linear infinite; }
+.automations-tone-attention { color: var(--gold); }
+.automations-tone-failed { color: var(--danger); }
+.automations-tone-idle { color: var(--ink-3); }
 .automations-run-cost { width: 70px; flex: none; font-size: 14px; color: var(--ink-3); }
 .automations-run > .xm-button.quiet + .xm-button { margin-left: -8px; }
 
@@ -64,7 +65,7 @@
 .automations-editor-close > .xm-icon-button:hover { background: #fff; }
 /* 窗口矮的时候先让出图的高度 */
 .automations-editor-picture { position: relative; height: clamp(72px, 100cqb - 554px, 184px); background-size: cover; background-position: 50% 82%; }
-.automations-editor-picture.from-template { background-position: 50% 38%; }
+.automations-editor-picture.automations-from-template { background-position: 50% 38%; }
 .automations-restored { position: absolute; left: 18px; bottom: 14px; height: 34px; padding: 0 5px 0 14px; border-radius: 11px; background: #fffffff2; color: #16243d; font-size: 14px; display: flex; align-items: center; gap: 8px; box-shadow: 0 4px 12px #12294d2e; }
 .automations-restored > button { height: 26px; padding: 0 10px; border-radius: 8px; color: #2f6fce; font-weight: 500; }
 .automations-restored > button:hover { background: #2f6fce17; }

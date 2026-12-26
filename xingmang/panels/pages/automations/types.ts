@@ -14,6 +14,7 @@ type AnyError<TService> = {
 /** 页面用到的动作，形状就是主进程那份接口，接线时原样传进来。 */
 export type AutomationActions = AnyError<Pick<
   AutomationDomainService,
+  | 'startOver'
   | 'createTask'
   | 'updateTask'
   | 'setEnabled'
@@ -27,11 +28,17 @@ export type AutomationActions = AnyError<Pick<
   | 'setLaunchAtLogin'
 >>
 
+export interface AutomationLoadError {
+  text: string
+  /** 任务文件坏了，再读也一样，给「重新开始」。 */
+  damaged: boolean
+}
+
 export interface AutomationsPageProps {
   /** 还在读为 null。 */
   overview: AutomationOverview | null
   /** 没读到时写的原因，读到了不给。 */
-  loadError?: string
+  loadError?: AutomationLoadError
   now: Date
   /** 现在做得成的几样。 */
   available: ReadonlySet<AutomationNeed>
