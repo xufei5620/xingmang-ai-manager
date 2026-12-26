@@ -147,6 +147,21 @@ describe('createNativeChatStream', () => {
     expect(events.at(-1)).toMatchObject({ type: 'turn-completed', message: { content: expected.at(-1) } })
   })
 
+  it('keeps the start of a last message that begins like an earlier one', () => {
+    for (const [before, text, expected] of [
+      [[say('检查文件'), ...use('one')], '检查文件完成，未发现问题', ['检查文件', '检查文件完成，未发现问题']],
+      [[say('检查文件'), ...use('one'), say('检查')], '检查文件完成', ['检查文件', '检查文件完成']],
+      [[say('检查文件'), ...use('one')], '检查文件', ['检查文件']],
+      [[], '答案', ['答案']],
+    ] as const) {
+      const { stream } = fixture('codex')
+      for (const event of before) stream.accept(event)
+      stream.accept({ ...scope, type: 'turn-completed', text, lastMessageOnly: true })
+      stream.finish({ status: 'completed' })
+      expect(stream.messages().filter(message => message.role === 'assistant').map(message => message.content)).toEqual(expected)
+    }
+  })
+
   it('separates thinking too, and marks only the unfinished segment as stopped', () => {
     const { stream, delta, events } = fixture('claude')
     delta('想一', 'reasoning')

@@ -1743,6 +1743,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
         turnId,
         requestId: turn.requestId,
         ...(finalText ? { text: redactStringForContext(finalText, session) } : {}),
+        ...(turn.finalAnswer !== null ? { lastMessageOnly: true } : {}),
         ...(finalUsage ? { usage: finalUsage } : {}),
         stopReason: status === 'interrupted' ? 'interrupted' : 'completed',
       }, session)

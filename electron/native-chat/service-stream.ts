@@ -197,7 +197,7 @@ export function createNativeChatStream(options: NativeChatStreamOptions): Native
 
   // Claude echoes the entire turn, Codex just the last message, and a
   // non-streaming provider may only send text here.
-  function completeText(text: string): void {
+  function completeText(text: string, lastMessageOnly: boolean): void {
     if (truncated.has('assistant')) return
     const state = lanes.assistant
     const buffered = pending.get('assistant') ?? ''
@@ -205,7 +205,8 @@ export function createNativeChatStream(options: NativeChatStreamOptions): Native
     const shown = state.text + unseen
     const last = messages.get(segmentId('assistant'))?.content ?? ''
     const final = redactSecretPatterns(text.slice(0, MAX_LANE_CHARS + 1))
-    if (final.startsWith(shown)) {
+    // The last message may happen to begin with the words said before a tool.
+    if (!lastMessageOnly && final.startsWith(shown)) {
       const missing = final.slice(shown.length)
       append('assistant', state.open || unseen ? missing : missing.trimStart())
     } else if (state.open || unseen) {
@@ -272,7 +273,7 @@ export function createNativeChatStream(options: NativeChatStreamOptions): Native
         return
       case 'turn-completed': {
         receivedFinal = true
-        if (event.text) completeText(event.text)
+        if (event.text) completeText(event.text, event.lastMessageOnly === true)
         if (event.usage) updateUsage(event.usage)
         return
       }

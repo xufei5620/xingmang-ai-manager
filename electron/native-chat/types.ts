@@ -545,6 +545,8 @@ export interface NativeChatTurnCompletedEvent {
   readonly turnId: string
   readonly requestId?: string
   readonly text?: string
+  /** `text` is the last message alone. Without it, it may as well be the whole turn over again. */
+  readonly lastMessageOnly?: true
   readonly usage?: NativeChatTokenUsage
   readonly stopReason?: string
   readonly timestamp?: string

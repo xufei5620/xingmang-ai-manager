@@ -531,6 +531,7 @@ export function buildWhitelistedAdapterEvent(
         type: 'turn-completed',
         turnId: raw.turnId,
         ...(raw.text !== undefined ? { text: redactFinishedText(raw.text, secrets) } : {}),
+        ...(raw.lastMessageOnly === true ? { lastMessageOnly: true } : {}),
         ...(usage !== undefined ? { usage } : {}),
         ...(raw.stopReason !== undefined ? { stopReason: raw.stopReason } : {}),
       }
