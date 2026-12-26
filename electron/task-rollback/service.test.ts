@@ -160,6 +160,53 @@ describe('keeping the original before a write', () => {
     expect(await fileOf(service, 'a.txt')).toMatchObject({ canRollback: false, cannotRollbackCode: 'backup-missing-or-expired' })
   })
 
+  it('makes room for an undo without clearing the originals it is about to put back', async () => {
+    const service = create({ limits: { maxSingleFileBytes: 100, maxTotalBackupBytes: 22, retentionDays: 30 } })
+    for (const name of ['a.txt', 'b.txt', 'c.txt']) write(name, '123456')
+    await begin(service)
+    await change(service, 'a.txt', 'new-a')
+    await change(service, 'b.txt', 'new-b')
+    await service.recorder.finishTask(taskId, 'completed')
+    await begin(service, 'team-2')
+    await change(service, 'c.txt', 'new-c', { taskId: 'team-2' })
+    await service.recorder.finishTask('team-2', 'completed')
+    // 要撤销的最旧，地方从别的任务那里腾。
+    expect(await rollBack(service)).toMatchObject({ outcome: 'all-succeeded' })
+    expect([read('a.txt'), read('b.txt'), read('c.txt')]).toEqual(['123456', '123456', 'new-c'])
+    expect(await fileOf(service, 'c.txt', 'team-2')).toMatchObject({ canRollback: false, cannotRollbackCode: 'backup-missing-or-expired' })
+  })
+
+  it('stops before touching anything when an undo cannot keep the current files, and works once there is room', async () => {
+    const service = create({ limits: { maxSingleFileBytes: 100, maxTotalBackupBytes: 24, retentionDays: 30 } })
+    for (const name of ['a.txt', 'b.txt', 'c.txt', 'd.txt']) write(name, '123456')
+    await begin(service)
+    await change(service, 'a.txt', 'new-a')
+    await change(service, 'b.txt', 'new-b')
+    await service.recorder.finishTask(taskId, 'completed')
+    await begin(service, 'team-2')
+    await change(service, 'c.txt', 'new-c', { taskId: 'team-2' })
+    await service.recorder.finishTask('team-2', 'completed')
+    await begin(service, 'team-3')
+    await change(service, 'd.txt', '1', { taskId: 'team-3' })
+    const copies = path.join(base, 'data/task-rollback/xm-7', taskId, 'files')
+    const before = fs.readdirSync(copies)
+    const input = { taskId, scope: 'whole-task' as const, confirmRecycleBinDelete: true }
+    // 要另存 22 个字节，把做完的那个任务清了也不够：那就别白白清掉它。
+    write('a.txt', 'new-a-much-longer')
+    const preview = unwrap(await service.domain.previewRollback(input))
+    const execute = () => service.domain.executeRollback({ ...input, previewId: preview.previewId, customerFileChoices: preview.rollbackableFiles.map(({ fileChangeId }) => ({ fileChangeId, decision: 'overwrite' as const })) })
+    expect(await execute()).toMatchObject({ ok: false, error: { retryable: true, customerMessage: '保存原文件的空间不足，文件没有改动。请等其他任务完成后重试。' } })
+    expect([read('a.txt'), read('b.txt')]).toEqual(['new-a-much-longer', 'new-b'])
+    expect(fs.readdirSync(copies)).toEqual(before)
+    expect(await fileOf(service, 'c.txt', 'team-2')).toMatchObject({ canRollback: true })
+    await service.recorder.finishTask('team-3', 'completed')
+    expect(await execute()).toMatchObject({ ok: false, error: { customerMessage: '保存原文件的空间不足，文件没有改动。请一次少选几个文件。' } })
+    write('a.txt', 'new-a')
+    const again = unwrap(await service.domain.previewRollback(input))
+    expect(unwrap(await service.domain.executeRollback({ ...input, previewId: again.previewId })).outcome).toBe('all-succeeded')
+    expect([read('a.txt'), read('b.txt')]).toEqual(['123456', '123456'])
+  })
+
   it('forgets writes that never happened', async () => {
     write('a.txt', 'x')
     const service = create()
