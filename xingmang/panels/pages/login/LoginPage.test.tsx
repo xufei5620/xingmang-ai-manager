@@ -639,6 +639,25 @@ describe('LoginPage', () => {
     await Promise.resolve()
     expect(winNotify).toHaveBeenCalledWith('请按 Ctrl V 粘贴')
 
+    // Without a host callback the page must not try to read the clipboard itself.
+    const readText = vi.fn(async () => 'should never be read')
+    vi.stubGlobal('navigator', { clipboard: { readText } })
+    try {
+      const plainNotify = vi.fn()
+      const plainTree = renderWithHooks({
+        platform: 'windows',
+        initialState: { step: 'lnk', email: 'alex@example.com' },
+        onNotify: plainNotify,
+      })
+      findElement(plainTree, (element) => element.type === 'button' && Array.isArray(element.props.children) && element.props.children.includes('粘贴'))?.props.onClick?.()
+      await Promise.resolve()
+      await Promise.resolve()
+      expect(readText).not.toHaveBeenCalled()
+      expect(plainNotify).toHaveBeenCalledWith('请按 Ctrl V 粘贴')
+    } finally {
+      vi.unstubAllGlobals()
+    }
+
     const missingResult: LoginActionResult = JSON.parse('null')
     const failureCases: Array<{
       readonly props: LoginPageProps

@@ -108,6 +108,9 @@ export default function register({ check, open }) {
     await page.keyboard.press('Enter')
     await page.locator('[data-login-field="c6"]').waitFor()
     await page.locator('[data-login-field="c6"]').fill('3fa92c')
+    // A complete code moves the focus to the name one frame later. Going on before that
+    // lets it take the focus back from the agreement link, and Enter then opens nothing.
+    await page.locator('[data-login-field="nm"]:focus').waitFor()
     await page.locator('[data-login-field="nm"]').fill('新芽')
     await page.locator('[data-login-field="npw"]').fill('pass12345')
     await page.getByRole('button', { name: '《用户协议》' }).focus()
