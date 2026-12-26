@@ -8,6 +8,7 @@
 // - 不能跳走、不能开新窗口、不能下载、不能要权限；画完、超时、出错都立刻销毁窗口。
 import { BrowserWindow, session as electronSession, type BrowserWindowConstructorOptions, type Session } from 'electron'
 import { randomUUID } from 'node:crypto'
+import { isolatedWindowArguments } from '../isolated-window'
 import { isSafeRelativePath } from './file-rules'
 
 export type PageDevice = 'desktop' | 'phone'
@@ -136,6 +137,7 @@ function buildPageWindowOptions(target: Session, device: PageDevice): BrowserWin
       session: target,
       offscreen: true,
       sandbox: true,
+      additionalArguments: [...isolatedWindowArguments],
       contextIsolation: true,
       nodeIntegration: false,
       nodeIntegrationInSubFrames: false,
@@ -164,6 +166,8 @@ const settlePage = `(async () => {
   await wait(350)
   return height()
 })()`
+/** 画静态图片用不到实时通话，网页的脚本开始跑以前先拿掉。 */
+const removePeerConnections = 'delete globalThis.RTCPeerConnection; delete globalThis.webkitRTCPeerConnection'
 /** 星芒自己的脚本在单独的环境里跑，网页改不了它用的函数。 */
 const isolatedWorldId = 1001
 
@@ -180,6 +184,8 @@ async function drawPage(window: BrowserWindow, request: PagePictureRequest): Pro
   await inspector.sendCommand('Emulation.setDeviceMetricsOverride', { width, height: viewportHeight, deviceScaleFactor: scale, mobile: false })
   await inspector.sendCommand('Emulation.setScrollbarsHidden', { hidden: true })
   await inspector.sendCommand('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }, { name: 'prefers-color-scheme', value: 'light' }] })
+  await inspector.sendCommand('Page.enable')
+  await inspector.sendCommand('Page.addScriptToEvaluateOnNewDocument', { source: removePeerConnections })
   await window.loadURL(buildPageAddress(request.page))
   const height = clampPageHeight(await webContents.executeJavaScriptInIsolatedWorld(isolatedWorldId, [{ code: settlePage }]), viewportHeight)
   const { data } = await inspector.sendCommand('Page.captureScreenshot', {

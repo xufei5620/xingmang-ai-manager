@@ -1,6 +1,7 @@
 import type { BrowserWindow, BrowserWindowConstructorOptions, Session } from 'electron'
 import { EventEmitter } from 'node:events'
 import { describe, expect, it, vi } from 'vitest'
+import { isolatedWindowArguments } from '../isolated-window'
 import { buildPageAddress, clampPageHeight, createPagePictureMaker, describePageFile, isAllowedPageRequest, resolvePageFile, type PagePictureRequest } from './page-picture'
 
 vi.mock('electron', () => ({ BrowserWindow: class {}, session: {} }))
@@ -80,6 +81,29 @@ describe('createPagePictureMaker', () => {
     expect(contents.setWebRTCIPHandlingPolicy).toHaveBeenCalledWith('disable_non_proxied_udp')
     expect(contents.setWindowOpenHandler.mock.calls[0]?.[0]()).toEqual({ action: 'deny' })
     expect(window.destroy).toHaveBeenCalledTimes(2)
+  })
+
+  it('starts the window with the arguments every isolated window shares', async () => {
+    const { maker, windowOptions } = createFakes()
+    await maker.draw(request)
+    expect(windowOptions[0]?.webPreferences?.additionalArguments).toEqual(isolatedWindowArguments)
+  })
+
+  it('takes peer connections away before the page is opened', async () => {
+    const { maker, contents, window } = createFakes()
+    await maker.draw(request)
+    const { sendCommand } = contents.debugger
+    const calls = sendCommand.mock.calls as unknown as [string, { source?: string }?][]
+    const enabled = calls.findIndex(([command]) => command === 'Page.enable')
+    const added = calls.findIndex(([command]) => command === 'Page.addScriptToEvaluateOnNewDocument')
+    expect(enabled).toBeGreaterThanOrEqual(0)
+    expect(added).toBeGreaterThan(enabled)
+    const opened = window.loadURL.mock.calls.findIndex(([address]: unknown[]) => address === buildPageAddress('index.html'))
+    expect(sendCommand.mock.invocationCallOrder[added]).toBeLessThan(window.loadURL.mock.invocationCallOrder[opened])
+    // 真跑一遍这段脚本，两个名字都要没有。
+    const page = { RTCPeerConnection: class {}, webkitRTCPeerConnection: class {}, kept: 1 }
+    new Function('globalThis', calls[added][1]?.source ?? '')(page)
+    expect(page).toEqual({ kept: 1 })
   })
 
   it('refuses requests, permissions, downloads and navigation', async () => {
