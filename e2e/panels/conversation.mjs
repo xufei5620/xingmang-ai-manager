@@ -131,8 +131,9 @@ export default function register({ check, open }) {
     await panel.getByText('已运行 2 条命令').waitFor()
 
     await page.setViewportSize({ width: 960, height: 560 })
-    // 窗口大小换了要等页面重排，慢的机器上紧接着看，看到的还是原来的排法。
-    await panel.waitFor({ state: 'hidden' })
+    // 左侧栏收成图标有一段动画，中途对话区比最后窄。等它收完再看，不然看到的不是客户最后看到的。
+    await page.waitForFunction(() => document.querySelector('.conversation').clientWidth === 884)
+    assert.equal(await panel.isVisible(), false)
     assert.equal(await page.getByRole('button', { name: '文件和过程' }).isVisible(), false)
     assert.ok(await page.locator('.conversation-column').evaluate((element) => element.clientWidth) > 600)
   })
