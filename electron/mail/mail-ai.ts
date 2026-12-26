@@ -210,7 +210,7 @@ export function readDraftAnswer(answer: string, mail: MailForAi, intent: string,
   if (!draft) return null
   const sources = [mail.subject, mail.text, intent]
   const meaning = language ? readLine(value.meaning, 4_000) : null
-  return { parts: buildDraftParts(draft, sources), chineseMeaning: meaning && maskUnknownFacts(meaning, [...sources, draft]) }
+  return { parts: buildDraftParts(draft, sources), chineseMeaning: meaning && maskUnknownFacts(meaning, sources) }
 }
 
 export function buildTranslationMessages(mail: Pick<MailForAi, 'subject' | 'truncated'>, paragraphs: readonly string[], nonce: string): readonly AiChatMessage[] {

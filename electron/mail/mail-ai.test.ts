@@ -107,6 +107,10 @@ describe('reply drafts', () => {
     expect(readDraftAnswer(JSON.stringify({ draft: 'Yes, {{价格}}.', meaning: '可以，费用 99 元。' }), { ...mail, text: 'How much?' }, '可以', '英文')).toEqual({
       parts: [{ kind: 'text', text: 'Yes, ' }, { kind: 'blank', blankId: 'b1', blank: 'price', label: '价格' }, { kind: 'text', text: '.' }], chineseMeaning: '可以，费用 （价格待填）。',
     })
+    // 草稿里编的已经留空了，中文意思也不能把它说成真的。
+    const invented = readDraftAnswer(JSON.stringify({ draft: 'See you at 8 pm.', meaning: '晚上 8 点见。' }), { ...mail, text: 'See you at 8 am?' }, '可以', '英文')!
+    expect(invented.parts).toMatchObject([{ text: 'See you at ' }, { blank: 'date' }, { text: '.' }])
+    expect(invented.chineseMeaning).toBe('（日期待填）见。')
   })
 
   it('refuses an empty or shapeless answer', () => {
