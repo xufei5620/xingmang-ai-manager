@@ -46,7 +46,7 @@ export interface RealmSessionBackend {
 
 export type RealmErrorCode = 'INVALID' | 'UNSUPPORTED' | 'DISABLED' | 'BUSY' | 'STALE' | 'SIGNED_OUT'
   | 'STORAGE' | 'SAVED_EXPIRED' | 'ACCOUNT_LIMIT' | 'NETWORK' | 'UNAVAILABLE' | 'TIMEOUT' | 'ABORTED' | 'UNAUTHORIZED' | 'LOGIN_REJECTED' | 'TWO_FACTOR_REQUIRED' | 'PROTOCOL'
-  | 'OTHER_PACKAGE'
+  | 'OTHER_PACKAGE' | 'OTHER_ACCOUNT'
 
 const messages: Record<RealmErrorCode, string> = {
   INVALID: '账号参数无效', UNSUPPORTED: '当前账号暂不支持此功能', DISABLED: '当前账号服务尚未启用',
@@ -67,6 +67,8 @@ const messages: Record<RealmErrorCode, string> = {
   // 两套包各认一种账号（package-site.ts）。界面上本来就不给登另一种账号的入口，走到这里说明入参被改过或界面没跟上，
   // 照样说清楚该怎么办，不说成「账号或密码错误」。
   OTHER_PACKAGE: '本软件不支持该账号。',
+  // 「重新登录」只该把原来那个账号登回来，登上的却是另一个：不采用，原来的登录不动。
+  OTHER_ACCOUNT: '登录的不是原来的账号，当前登录未变化。',
 }
 
 /**
