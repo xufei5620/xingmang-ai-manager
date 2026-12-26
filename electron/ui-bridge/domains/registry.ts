@@ -42,6 +42,7 @@ export { announcementsDomain as announcements } from './announcements'
 // 插件和技能（skills）
 
 // 画布（canvas）
+export { canvasDomain as canvas } from './canvas'
 
 // 智能编程（coding）
 
