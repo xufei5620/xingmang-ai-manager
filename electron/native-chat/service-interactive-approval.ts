@@ -103,6 +103,22 @@ function fileScope(project: string | undefined, args: Record<string, unknown>, m
   }
 }
 
+// Codex asks about a whole patch, naming its files in the step it belongs to.
+// One file that cannot be confirmed makes the entire request unconfirmed.
+function patchScopes(project: string | undefined, changes: unknown): FileScope[] | null {
+  if (!Array.isArray(changes) || !changes.length || changes.length > 64) return null
+  const scopes: FileScope[] = []
+  for (const change of changes) {
+    if (!isRecord(change) || !isRecord(change.kind) || change.kind.move_path != null) return null
+    const { type } = change.kind
+    if (type !== 'add' && type !== 'update') return null
+    const scope = fileScope(project, { path: change.path }, type === 'add')
+    if (!scope) return null
+    scopes.push(scope)
+  }
+  return scopes
+}
+
 function commandText(value: unknown): string | undefined {
   if (visible(value, 8192)) return value
   // Preserve argument boundaries. An argv is not a shell string.
@@ -142,7 +158,7 @@ export function buildNativeApproval(event: NativeChatApprovalRequestedEvent, pro
   let complete = false
   let command: string | undefined
   let networkHost: string | undefined
-  let scope: FileScope | null = null
+  let scopes: FileScope[] | null = null
   let aiPurpose: string | undefined
   let showCommandReasons: ChatApprovalShowCommandReason[] = []
 
@@ -170,8 +186,16 @@ export function buildNativeApproval(event: NativeChatApprovalRequestedEvent, pro
       && !showCommandReasons.some(r => r.code === 'outside-project-folder' || r.code === 'ambiguous-delete')
   } else if (['edit', 'edit_file', 'write', 'write_file', 'filechange', 'delete', 'delete_file'].includes(name)) {
     kind = name.startsWith('delete') ? 'delete-file' : 'edit-file'
-    if (onlyFields(args, fileFields)) scope = fileScope(projectPath, args, name === 'write' || name === 'write_file')
-    complete = !!scope
+    if (name === 'filechange' && args.changes != null) {
+      if (Array.isArray(args.changes) && args.changes.some(change => isRecord(change) && isRecord(change.kind) && change.kind.type === 'delete')) {
+        kind = 'delete-file'
+      }
+      if (onlyFields(args, [...commonFields, 'changes', 'startedAtMs'])) scopes = patchScopes(projectPath, args.changes)
+    } else if (onlyFields(args, fileFields)) {
+      const scope = fileScope(projectPath, args, name === 'write' || name === 'write_file')
+      scopes = scope && [scope]
+    }
+    complete = !!scopes
   } else if (['webfetch', 'web_fetch', 'network', 'fetch'].includes(name)) {
     kind = 'network'
     if (onlyFields(args, networkFields)) networkHost = networkTarget(args)
@@ -179,9 +203,9 @@ export function buildNativeApproval(event: NativeChatApprovalRequestedEvent, pro
   }
 
   return {
-    toolName, unchanged: scope?.unchanged ?? (() => true),
+    toolName, unchanged: () => (scopes ?? []).every(scope => scope.unchanged()),
     approval: {
-      kind, files: scope ? [scope.item] : [], trashDisposition: 'unknown',
+      kind, files: (scopes ?? []).map(scope => scope.item), trashDisposition: 'unknown',
       ...(command ? { command } : {}), ...(networkHost ? { networkHost } : {}), ...(aiPurpose ? { aiPurpose } : {}),
       showCommandReasons, queuePosition: 1, queueTotal: 1,
       complete: complete && !event.detailsTruncated && completeDetails(args) && event.allowedDecisions.includes('allow-once'),
