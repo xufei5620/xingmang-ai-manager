@@ -75,6 +75,8 @@ export function createDiagnosticsRuntime(environment: UiDomainEnvironment): UiDo
   const installedNames = new Map<OptionalInstallId, string>()
   const exported = new Map<string, string>()
   let report: { readonly id: string; readonly text: string } | null = null
+  /** 关掉弹窗再打开会重新要一份，先要的那份晚写完也不能盖掉后要的。 */
+  let reportRequests = 0
   let screenshot: { readonly id: string; readonly png: Buffer } | null = null
 
   function emit(event: DiagnosticsDomainEvent): void {
@@ -134,7 +136,10 @@ export function createDiagnosticsRuntime(environment: UiDomainEnvironment): UiDo
       currentRun = null
       items = result.items
       installedNames.clear()
-      for (const id of [...fixed.keys()]) if (!items.some((item) => checkItemId(item.code) === id && item.state === 'pass')) fixed.delete(id)
+      for (const [id, { move }] of [...fixed]) {
+        const stillFixed = items.some((item) => checkItemId(item.code) === id && (item.state === 'pass' || (move !== null && resolveCheckFix(item) === null)))
+        if (!stillFixed) fixed.delete(id)
+      }
       run = { status: 'done', total: result.items.length, finishedAt: result.generatedAt }
     } catch (error) {
       runtimeLog.exception('diagnostics', 'check.failed', error)
@@ -282,7 +287,8 @@ export function createDiagnosticsRuntime(environment: UiDomainEnvironment): UiDo
           if (startedBy !== person) return { ok: true }
           if (after && after.state !== 'pass' && resolveCheckFix(after) !== null) return { ok: false, customerMessage: '处理后问题仍然存在，请联系客服' }
           if (applied.machineRemaining) return { ok: false, customerMessage: '还有一份作用于整台电脑的设置，需管理员权限才能修改，请联系客服' }
-          if (after && after.state !== 'pass') return { ok: false, customerMessage: after.summary }
+          // 文件已经挪走了，剩下的提醒是另一回事（比如“信任整个个人文件夹”）：算修好、能撤销，提醒照样留着。
+          if (after && after.state !== 'pass' && !move) return { ok: false, customerMessage: after.summary }
           // 这一项已经不用出了（比如那份文件挪开以后），也算好了。
           if (!after) items = items.filter(({ code }) => code !== item.code)
           fixed.set(issueId, { id: issueId, label: checkFixCopies[kind].fixedLabel, undoable: checkFixCopies[kind].undoable && move !== null, kind, move })
@@ -393,11 +399,13 @@ export function createDiagnosticsRuntime(environment: UiDomainEnvironment): UiDo
     }),
     createSupportReport: () => guarded('support.report-failed', 'READ_FAILED', '报告生成失败，可以不带报告继续', async () => {
       const startedBy = person
+      const request = reportRequests += 1
       const redactor = createRedactor()
       const text = redactor.text(await support.buildFeedbackReport((entry) => describeBundleLogEntry(entry, redactor)))
       if (startedBy !== person) return failed('READ_FAILED', '账号已变化，请重新生成报告')
-      report = { id: randomUUID(), text }
-      return ok({ reportId: report.id, report: text })
+      const created = { id: randomUUID(), text }
+      if (request === reportRequests) report = created
+      return ok({ reportId: created.id, report: text })
     }),
     captureWindow: () => guarded('support.capture-failed', 'READ_FAILED', '截图失败，请重试', async () => {
       const startedBy = person

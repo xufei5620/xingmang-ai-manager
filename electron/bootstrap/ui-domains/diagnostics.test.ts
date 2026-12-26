@@ -176,6 +176,24 @@ describe('diagnostics domain', () => {
     expect(await fixture.state()).toMatchObject({ issues: [{ id: 'codex-dotenv' }], fixed: [] })
   })
 
+  it('keeps a moved file undoable when another warning of the same item remains', async () => {
+    const leftovers = item('HOME_FOLDER_LEFTOVERS', { state: 'warn', summary: '说明和信任', details: { fix: 'set-aside-home-agents-md' } })
+    const trustOnly = item('HOME_FOLDER_LEFTOVERS', { state: 'warn', summary: '信任整个个人文件夹' })
+    const runCheck = vi.fn(async () => report([leftovers]))
+    const fixture = createFixture({ runCheck })
+    await fixture.check()
+    runCheck.mockImplementation(async () => report([trustOnly]))
+    await fixture.service.fixIssue({ issueId: 'home-folder-leftovers' })
+    expect(await fixture.settled()).toMatchObject({ ok: true })
+    const expected = { issues: [{ remedy: '信任整个个人文件夹', fixable: false }], fixed: [{ id: 'home-folder-leftovers', undoable: true }] }
+    expect(await fixture.state()).toMatchObject(expected)
+    await fixture.check()
+    expect(await fixture.state()).toMatchObject(expected)
+    await fixture.service.undoFix({ issueId: 'home-folder-leftovers' })
+    expect(await fixture.settled(2)).toMatchObject({ ok: true })
+    expect(fixture.support.restoreSetAside).toHaveBeenCalledWith({ source: 'a', target: 'b' })
+  })
+
   it('deletes settings only after the customer agrees in a system dialog', async () => {
     const fixture = createFixture({ confirm: async () => false })
     await fixture.check()
@@ -323,6 +341,21 @@ describe('diagnostics domain', () => {
     expect(text).toContain(info.data.report)
     expect(text).toContain('没到账')
     expect(text).not.toContain(relayKey)
+  })
+
+  it('keeps the report the customer sees when an earlier request finishes later', async () => {
+    const finish: Array<(text: string) => void> = []
+    const fixture = createFixture({ buildFeedbackReport: () => new Promise((resolve) => { finish.push(resolve) }) })
+    const earlier = fixture.service.createSupportReport()
+    const later = fixture.service.createSupportReport()
+    await vi.waitFor(() => expect(finish).toHaveLength(2))
+    finish[1]('后要的')
+    const shown = await later
+    finish[0]('先要的')
+    await earlier
+    if (!shown.ok) throw new Error('no report')
+    expect(await fixture.service.copySupportMessage({ topic: 'problem', text: 'x', reportId: shown.data.reportId, screenshotId: null })).toMatchObject({ ok: true })
+    expect(vi.mocked(fixture.support.copy).mock.calls[0][0]).toContain('后要的')
   })
 
   it('does not call the service healthy when its status could not be read', async () => {
