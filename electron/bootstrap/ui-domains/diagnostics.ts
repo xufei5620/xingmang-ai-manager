@@ -75,8 +75,9 @@ export function createDiagnosticsRuntime(environment: UiDomainEnvironment): UiDo
   const installedNames = new Map<OptionalInstallId, string>()
   const exported = new Map<string, string>()
   let report: { readonly id: string; readonly text: string } | null = null
-  /** 关掉弹窗再打开会重新要一份，先要的那份晚写完也不能盖掉后要的。 */
+  /** 关掉弹窗再打开会重新要报告、重新截图，先要的那份晚做完也不能盖掉后要的。 */
   let reportRequests = 0
+  let captureRequests = 0
   let screenshot: { readonly id: string; readonly png: Buffer } | null = null
 
   function emit(event: DiagnosticsDomainEvent): void {
@@ -409,11 +410,13 @@ export function createDiagnosticsRuntime(environment: UiDomainEnvironment): UiDo
     }),
     captureWindow: () => guarded('support.capture-failed', 'READ_FAILED', '截图失败，请重试', async () => {
       const startedBy = person
+      const request = captureRequests += 1
       const png = await support.captureWindow()
       if (startedBy !== person) return failed('READ_FAILED', '账号已变化，请重新截图')
       if (!png) return failed('READ_FAILED', '截图失败，请重试')
-      screenshot = { id: randomUUID(), png }
-      return ok({ screenshotId: screenshot.id, dataUrl: `data:image/png;base64,${png.toString('base64')}` })
+      const created = { id: randomUUID(), png }
+      if (request === captureRequests) screenshot = created
+      return ok({ screenshotId: created.id, dataUrl: `data:image/png;base64,${png.toString('base64')}` })
     }),
     copySupportMessage: ({ topic, text, reportId, screenshotId }) => guarded('support.copy-failed', 'WRITE_FAILED', '复制失败，请重试', async () => {
       if (reportId !== null && report?.id !== reportId) return failed('NOT_FOUND', '诊断报告已过期，请重新生成')

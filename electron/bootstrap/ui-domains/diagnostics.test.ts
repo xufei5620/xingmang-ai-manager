@@ -358,6 +358,20 @@ describe('diagnostics domain', () => {
     expect(vi.mocked(fixture.support.copy).mock.calls[0][0]).toContain('后要的')
   })
 
+  it('keeps the screenshot the customer sees when an earlier capture finishes later', async () => {
+    const finish: Array<(png: Buffer) => void> = []
+    const fixture = createFixture({ captureWindow: () => new Promise((resolve) => { finish.push(resolve) }) })
+    const earlier = fixture.service.captureWindow()
+    const later = fixture.service.captureWindow()
+    finish[1](Buffer.from('later'))
+    const shown = await later
+    finish[0](Buffer.from('earlier'))
+    await earlier
+    if (!shown.ok) throw new Error('no screenshot')
+    expect(await fixture.service.copySupportMessage({ topic: 'problem', text: 'x', reportId: null, screenshotId: shown.data.screenshotId })).toMatchObject({ ok: true })
+    expect(fixture.support.copy).toHaveBeenCalledWith(expect.any(String), Buffer.from('later'))
+  })
+
   it('does not call the service healthy when its status could not be read', async () => {
     expect(await createFixture({ readServiceStatus: async () => null }).service.getServiceStatus()).toMatchObject({ ok: false })
     expect(await createFixture({ readServiceStatus: async () => ({ maintenance: { message: null } }) }).service.getServiceStatus())
