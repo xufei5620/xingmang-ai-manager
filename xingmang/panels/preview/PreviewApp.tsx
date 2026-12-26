@@ -12,6 +12,7 @@ import type { WindowActions } from '../app/WindowControls'
 import { composerFolders, composerProviders, composerSelections, composerSkills, heroCities, heroPreferences, quickStartItems, recentWorks } from '../fixtures/home'
 import { createPreviewLoginHandlers, previewLegalDocuments } from '../fixtures/login'
 import { announcement, loadingBalanceAccount, messages as sampleMessages, searchEntries, sidebarAccount, sidebarApps, sidebarEntries } from '../fixtures/shell'
+import { allFeatures } from '../fixtures/open-features'
 import { PageError } from '../pages/error/PageError'
 import { Composer, type ComposerProps } from '../pages/home/Composer'
 import { settleSelection } from '../pages/home/composer-state'
@@ -65,6 +66,7 @@ export function PreviewApp() {
   const parameters = useMemo(() => new URLSearchParams(window.location.search), [])
   const scenario = scenarios[parameters.get('scenario') ?? ''] ?? {}
   const host = window.xingmangPreview ?? browserHost
+  const openFeatures = scenario.openFeatures ?? allFeatures
   const requested = parameters.get('platform')
   const platform = requested === 'macos' || requested === 'linux' ? requested : host.platform
 
@@ -126,7 +128,7 @@ export function PreviewApp() {
   const closePanel = () => setPanel(undefined)
   const popoverSide = narrow ? 'collapsed' as const : 'expanded' as const
 
-  const composer: ComposerProps = {
+  const composer: Omit<ComposerProps, 'openFeatures'> = {
     text,
     providers: composerProviders,
     providerId,
@@ -163,7 +165,7 @@ export function PreviewApp() {
     onCompact: notYet,
   }
   const closeDialog = () => setDialog(undefined)
-  const pageTitle = activeId === 'home' ? undefined : searchEntries.find(({ id }) => id === activeId)?.label ?? 'AI 智能体'
+  const pageTitle = activeId === 'home' ? undefined : searchEntries.find(({ id }) => id === activeId)?.label
   const openFromSearch = (id: string) => {
     closeDialog()
     setActiveId(id)
@@ -207,6 +209,7 @@ export function PreviewApp() {
       toast={toast}
       onToastDismiss={dismissToast}
       sidebar={{
+        openFeatures,
         entries: sidebarEntries,
         apps: sidebarApps,
         account,
@@ -224,6 +227,7 @@ export function PreviewApp() {
       }}
     >
       {pageFailed ? <PageError onReload={() => setPageFailed(false)} onHome={() => setPageFailed(false)} onSupport={notYet} /> : pageTitle !== undefined ? <UnfinishedPage title={pageTitle} onHome={() => setActiveId('home')} /> : <HomePage
+        openFeatures={openFeatures}
         dark={theme === 'dark'}
         now={now}
         hero={hero}
@@ -240,8 +244,8 @@ export function PreviewApp() {
         onAllWorks={notYet}
       />}
       {dialog === 'announcement' && <AnnouncementDialog announcement={announcement} onAccept={closeDialog} onClose={closeDialog} />}
-      {dialog === 'search' && <SearchDialog entries={searchEntries} onOpen={openFromSearch} onClose={closeDialog} />}
-      {dialog === 'new-conversation' && <NewConversationDialog composer={<Composer {...composer} />} suggestions={quickStartItems.slice(0, 4)} onSuggestion={(item) => setText(item.prompt)} onClose={closeDialog} />}
+      {dialog === 'search' && <SearchDialog entries={searchEntries} openFeatures={openFeatures} onOpen={openFromSearch} onClose={closeDialog} />}
+      {dialog === 'new-conversation' && <NewConversationDialog composer={<Composer {...composer} openFeatures={openFeatures} />} suggestions={quickStartItems.slice(0, 4)} onSuggestion={(item) => setText(item.prompt)} onClose={closeDialog} />}
       {dialog === 'relogin' && (
         <ReloginDialog
           name={account.name}
@@ -255,6 +259,7 @@ export function PreviewApp() {
       {panel === 'account' && (
         <Popover anchor={accountRef} width={288} label="账号" fromSidebar={popoverSide} onClose={closePanel}>
           <AccountMenu
+            openFeatures={openFeatures}
             account={account}
             showBalance={narrow}
             rewardLabel="可用返利 ¥12.00"

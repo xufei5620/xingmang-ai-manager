@@ -1,27 +1,13 @@
 import type { Announcement } from '../app/AnnouncementDialog'
 import type { MessageItem } from '../app/MessagesPanel'
+import { pageSearchEntries } from '../app/navigation'
 import type { SearchEntry } from '../app/SearchDialog'
 import announcementPicture from '../assets/announcements/release-1.0.webp'
-import type { SidebarAccount, SidebarApp, SidebarEntry, SidebarNotice } from '../app/types'
+import type { SidebarAccount, SidebarNotice } from '../app/types'
+
+export { sidebarApps, sidebarEntries } from '../app/navigation'
 
 // 界面稿里的示例数据，只给截图比对和离线预览用，正式界面不许引用这个目录。
-export const sidebarEntries: ReadonlyArray<SidebarEntry> = [
-  { id: 'home', label: '首页', icon: 'house' },
-  { id: 'history', label: '历史对话', icon: 'history' },
-  { id: 'apps', label: '应用中心', icon: 'layout-grid' },
-  { id: 'inspiration', label: '灵感广场', icon: 'lightbulb' },
-  { id: 'automations', label: '自动任务', icon: 'calendar-clock' },
-  { id: 'skills', label: '技能插件', icon: 'puzzle' },
-]
-
-export const sidebarApps: ReadonlyArray<SidebarApp> = [
-  { id: 'coding', label: '智能编程', icon: 'terminal', background: 'linear-gradient(150deg, #3f6fb0, #142c52)' },
-  { id: 'canvas', label: '无限画布', icon: 'brush', background: 'linear-gradient(150deg, #ffbd85, #e4653f)' },
-  { id: 'bots', label: 'Bot', icon: 'bird', background: 'linear-gradient(150deg, #f7c04a, #c9770c)' },
-  { id: 'group-chat', label: 'AI 群聊', icon: 'messages-square', background: 'linear-gradient(150deg, #58bfa6, #1c7768)' },
-  { id: 'mail', label: '邮件汇报', icon: 'mail-open', background: 'linear-gradient(150deg, #86bdf0, #2f6fce)' },
-]
-
 export const sidebarAccount: SidebarAccount = { name: 'Alex', balance: '128.50', unreadCount: 2 }
 export const lowBalanceAccount: SidebarAccount = { ...sidebarAccount, balance: '0.86', balanceLow: true }
 export const unreadBalanceAccount: SidebarAccount = { ...sidebarAccount, balance: null }
@@ -44,13 +30,12 @@ export const announcement: Announcement = {
 }
 
 export const searchEntries: ReadonlyArray<SearchEntry> = [
-  ...sidebarEntries.filter(({ id }) => id !== 'history'),
-  ...sidebarApps,
-  { id: 'agents', label: 'AI 智能体', icon: 'bot', keywords: '安装 配置 工具' },
-  { id: 'help', label: '帮助与客服', icon: 'life-buoy' },
-  { id: 'messages', label: '消息中心', icon: 'bell' },
-  { id: 'invite', label: '邀请好友', icon: 'gift', keywords: '返利' },
-  { id: 'history', label: '历史对话', icon: 'history' },
+  ...pageSearchEntries,
+  { id: 'pottery', label: '陶艺课预约', icon: 'calendar-check', page: 'history' },
+  { id: 'sales', label: '每日销售报表', icon: 'chart-column', page: 'history' },
+  { id: 'prices', label: '竞品价格表', icon: 'tag', page: 'history' },
+  { id: 'orders', label: '订单表格', icon: 'table-2', page: 'history' },
+  { id: 'bookkeeping', label: '记账小工具', icon: 'wallet', page: 'history' },
 ]
 
 export const messages: ReadonlyArray<MessageItem> = [
