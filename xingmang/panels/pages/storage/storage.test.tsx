@@ -1,0 +1,75 @@
+import { renderToStaticMarkup } from 'react-dom/server'
+import { describe, expect, it } from 'vitest'
+import { STORAGE_FOLDER_STATES, type StorageSnapshot } from '../../../core/storage-contract'
+import { describePlace, formatSpace, movePercent } from './storage-copy'
+import { StorageFolderCard } from './StorageFolderSection'
+
+const ready: StorageSnapshot = {
+  sessionRevision: 1, state: 'ready', displayLocation: 'D 盘 · 星芒AI素材', createdByDefault: false, earlierFolder: null, progress: null, lastMove: null,
+  waitingWorks: 0, needsReviewWorks: 0,
+}
+
+function draw(change: Partial<StorageSnapshot>, failure?: string) {
+  const nothing = () => {}
+  return renderToStaticMarkup(
+    <StorageFolderCard
+      snapshot={{ ...ready, ...change }} pending={false} failure={failure} onChoose={nothing} onFind={nothing} onRecheck={nothing}
+      onOpen={nothing} onContinue={nothing} onCancel={nothing} onViewUsage={nothing} onUseEarlier={nothing} onLost={nothing} onAcceptChanged={nothing}
+    />,
+  )
+}
+
+function buttons(html: string) {
+  return [...html.matchAll(/<button[^>]*>([^<]*)<\/button>/g)].map((match) => match[1])
+}
+
+describe('storage folder', () => {
+  it('offers exactly what works in each state', () => {
+    expect(Object.fromEntries(STORAGE_FOLDER_STATES.map((state) => [state, buttons(draw({ state }))]))).toEqual({
+      checking: [],
+      missing: ['找回原文件夹', '选择位置'],
+      ready: ['打开', '更换'],
+      unavailable: ['换新位置', '重新检查', '找回原文件夹'],
+      moving: ['取消'],
+      'move-paused': ['取消更换', '继续'],
+    })
+  })
+
+  it('shows the progress and hides the outcome of an earlier move', () => {
+    const lastMove = { result: 'failed', customerMessage: '新位置的空间不够', finishedAt: '', changedWorkPlaceId: null } as const
+    const moving = draw({ state: 'moving', lastMove, progress: { files: 3, totalFiles: 12, bytes: 25, totalBytes: 100 } })
+    expect(moving).toContain('aria-valuenow="25"')
+    expect(moving).toContain('已复制 3/12 个文件')
+    expect(moving).not.toContain('空间不够')
+    expect(draw({ state: 'moving', progress: { files: 12, totalFiles: 12, bytes: 100, totalBytes: 100 } })).toContain('文件已复制，正在核对')
+    expect(draw({ lastMove })).toMatch(/role="alert".*新位置的空间不够/)
+  })
+
+  it('offers the folder of an earlier installation first', () => {
+    const html = draw({ state: 'missing', earlierFolder: { foundId: 'a', displayLocation: 'D 盘 · 星芒AI素材', works: 36 } })
+    expect(html).toContain('D 盘 · 星芒AI素材，36 件作品。如果后来换过文件夹，请选后来那个')
+    expect(buttons(html)).toEqual(['选择其他位置', '继续使用'])
+  })
+
+  it('lets the customer move a changed work only after it was named', () => {
+    const lastMove = { result: 'failed', customerMessage: '作品「a.png」跟当初保存的不一样', finishedAt: '', changedWorkPlaceId: 'p' } as const
+    expect(buttons(draw({ lastMove }))).toContain('按现在的样子搬')
+    expect(buttons(draw({ lastMove: { ...lastMove, changedWorkPlaceId: null } }))).not.toContain('按现在的样子搬')
+  })
+
+  it('never offers to generate again while a result is unknown', () => {
+    const html = draw({ needsReviewWorks: 2 })
+    expect(html).toContain('2 件作品结果待核对')
+    expect(buttons(html)).toContain('查看用量')
+    expect(html).not.toContain('重试')
+  })
+
+  it('describes places in words a customer can compare', () => {
+    const place = { placeId: 'a', displayLocation: 'C 盘 · 星芒AI素材', availableBytes: 38.6 * 1024 ** 3, onSystemDisk: true, syncedBy: null }
+    expect(describePlace(place, true)).toBe('剩余 38 GB，系统盘')
+    expect(describePlace(place, false)).toBe('剩余 38 GB')
+    expect(describePlace({ ...place, availableBytes: null, syncedBy: 'OneDrive' }, true)).toBe('由 OneDrive 同步')
+    expect([formatSpace(2 * 1024 ** 4), formatSpace(1.5 * 1024 ** 3), formatSpace(10)]).toEqual(['2.0 TB', '1.5 GB', '1 MB'])
+    expect(movePercent({ files: 1, totalFiles: 4, bytes: 0, totalBytes: 0 })).toBe(25)
+  })
+})
