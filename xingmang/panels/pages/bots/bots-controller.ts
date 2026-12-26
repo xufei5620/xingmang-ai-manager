@@ -73,6 +73,8 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
   let visit = 0
   /** 离开新建那一页再回来，还是原来那张。 */
   let kept: CompanionDraft | null = null
+  /** 只在刚打开这一页时向主进程要一次，之后以这里的为准，晚到的总览不会把放弃的那份带回来。 */
+  let draftKnown = false
 
   function applyEdits(): BotsState {
     const { view } = server
@@ -167,10 +169,16 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
     if (server.view.page === 'detail') void openBot(server.view.bot.companionId)
   }
 
+  function showOverview(overview: CompanionOverview): void {
+    if (!draftKnown) kept = overview.draft ?? null
+    draftKnown = true
+    commit({ overview, loadFailed: null })
+  }
+
   function loadOverview(): Promise<unknown> {
     return options.service().getOverview().then(
       (reply) => {
-        if (reply.ok) commit({ overview: reply.data, loadFailed: null })
+        if (reply.ok) showOverview(reply.data)
         else if (server.overview === null) commit({ loadFailed: reply.error.customerMessage })
       },
       () => { if (server.overview === null) commit({ loadFailed: failedToReach }) },
@@ -264,6 +272,7 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
     onDescribe: (request) => once('describe', async () => {
       return pay(`describe:${request}`, (clientRequestId) => options.service().describeDraft({ request, clientRequestId }), (draft) => {
         kept = draft
+        draftKnown = true
         // 首次打开那一页也能直接描述；这时已经去看别的 Bot 的，不拉回来。
         if (server.view.page !== 'detail') commit({ view: { page: 'create', draft } })
       })
@@ -367,7 +376,7 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
   }
 
   function handle(event: CompanionDomainEvent): void {
-    if (event.type === 'overview-changed') commit({ overview: event.overview, loadFailed: null })
+    if (event.type === 'overview-changed') showOverview(event.overview)
     else if (event.type === 'companion-changed') showBot(event.detail)
     else if (event.type === 'draft-changed') showDraft(event.draft)
   }

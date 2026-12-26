@@ -234,6 +234,8 @@ export interface CompanionOverview {
   readonly suggestedKinds: readonly ('mail' | 'news' | 'tidy')[]
   /** 没开“开机自动启动”时为 false：重启电脑后没打开星芒，到点就不会运行。 */
   readonly runsWithoutOpening: boolean
+  /** 新建到一半的那一份。离开这一页再回来，靠它接着配置、停止试运行。 */
+  readonly draft?: CompanionDraft | null
 }
 
 export interface CompanionDraft {
