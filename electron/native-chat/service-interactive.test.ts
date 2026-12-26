@@ -214,6 +214,57 @@ describe('native chat interactive prompts', () => {
     }), { numRuns: 2000, examples: [[['wc']], [['pwd']]] })
   })
 
+  it('looks through long commands at once, whatever is in them', () => {
+    const blanks = ' '.repeat(8000)
+    for (const command of [
+      blanks + '"', `cat ${blanks}'`, `cat "${blanks}`, `rg "a${blanks}b" ${blanks}'`, `cat <<'E'\n${`${' '.repeat(60)}<p class="a">it's</p>\n`.repeat(90)}E`,
+      `Start-Process ${blanks}-Verb`, `git -c ${blanks}`, `git ${'-c '.repeat(2600)}`, `rsync ${blanks}`, `format ${blanks}`, `.${blanks}`,
+      '"\' '.repeat(2600), '('.repeat(8000), 'a/'.repeat(4000), `/bin/bash -lc "${blanks}`,
+    ]) {
+      const started = performance.now()
+      commandReasons(command, '看一眼')
+      expect([command.slice(0, 20), performance.now() - started < 1000]).toEqual([command.slice(0, 20), true])
+    }
+  })
+
+  it('understands what DeepSeek asks for in this mode, but nothing beyond the project folder', () => {
+    const wider = { sandbox_permissions: 'workspace-write', justification: '保存结果' }
+    const patch = (...lines: string[]) => ['*** Begin Patch', ...lines, '*** End Patch'].join('\n')
+    function approval(toolName: string, args: Record<string, unknown>) {
+      const p = fixture()
+      p.add({ ...permission, toolName, arguments: args })
+      const request = p.pending()
+      return request?.kind === 'permission' ? request.approval : undefined
+    }
+    for (const toolName of ['pwsh', 'bash']) {
+      const args = { command: 'Set-Content a.txt b', description: '写文件', timeoutMs: 1000, workdir: '.', ...wider }
+      expect(approval(toolName, args)).toMatchObject({ kind: 'command', command: args.command, aiPurpose: '保存结果', complete: true })
+      for (const beyond of [{ workdir: '..' }, { workdir: 'src' }, { workdir: 1 }, { sandbox_permissions: 'danger-full-access' }, { sandbox_permissions: ['workspace-write'] }]) {
+        expect(approval(toolName, { ...args, ...beyond })).toMatchObject({ command: args.command, complete: false })
+      }
+      expect(approval(toolName, { ...args, sandbox_permissions: 'danger-full-access' })!.showCommandReasons).toContainEqual({ code: 'requires-elevation' })
+    }
+    expect(approval('write', { file_path: 'new.txt', content: 'a', ...wider }))
+      .toMatchObject({ kind: 'edit-file', files: [{ displayName: 'new.txt' }], aiPurpose: '保存结果', complete: true })
+    expect(approval('edit', { file_path: 'AGENTS.md', old_string: 'a', new_string: 'b', ...wider })).toMatchObject({ complete: true })
+    const beyond = approval('write', { file_path: 'new.txt', content: 'a', ...wider, sandbox_permissions: 'danger-full-access' })
+    expect(beyond).toMatchObject({ complete: false, showCommandReasons: [{ code: 'requires-elevation' }] })
+
+    const update = ['*** Update File: AGENTS.md', '@@ # AGENTS.md', ' a', '-b', '+*** Delete File: x', '', '*** End of File']
+    expect(approval('apply_patch', { input: patch('*** Add File: new.txt', '+a', ...update), ...wider })).toMatchObject({
+      kind: 'edit-file', files: [{ displayName: 'new.txt' }, { displayName: 'AGENTS.md' }], aiPurpose: '保存结果', complete: true,
+    })
+    expect(approval('apply_patch', { input: patch(...update).replaceAll('\n', '\r\n'), ...wider })).toMatchObject({ complete: true })
+    // Each of these changes something that the card would not name, or that cannot be told for sure.
+    for (const input of [
+      patch(...update, '*** Delete File: AGENTS.md'), patch(...update, ' *** Delete File: README.md'), patch('*** Add File: a.txt', '+a', '\t*** Delete File: README.md'),
+      patch('*** Update File: AGENTS.md', '*** Move to: b.md', '@@', '+a'), patch('*** Add File:  a.txt', '+a'), patch('*** Add File: a.txt ', '+a'), patch('*** Add File: ../a.txt', '+a'),
+      patch(...update, '*** End Patch', '*** Add File: b.txt'), patch(...update, '\u0085*** Delete File: README.md'), patch(...update, '\r*** Delete File: README.md'),
+      patch('*** Environment ID: x', ...update), patch(), patch('+a', ...update), '<<EOF\n' + patch(...update) + '\nEOF', '', undefined, 1,
+    ]) expect([input, approval('apply_patch', { input, ...wider })?.complete]).toEqual([input, false])
+    expect(approval('apply_patch', { input: patch(...update), path: 'x', ...wider })).toMatchObject({ complete: false })
+  })
+
   it('treats a patch with anything unknown in it as incomplete', () => {
     const change = { path: path.join(process.cwd(), 'AGENTS.md'), kind: { type: 'update', move_path: null } }
     for (const [changes, complete] of [
