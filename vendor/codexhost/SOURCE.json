@@ -495,7 +495,7 @@
       "origin": "xingmang-added"
     },
     "runtime/worker.ts": {
-      "sha256": "13ff8293592fe800cf815f2cba1a2efe6a86a0d21c9cf14feffa1baee1cd2163",
+      "sha256": "6ff24384ff6a18fca21151c5ce436795620cd9fd090010dedd6160af25a4a106",
       "origin": "xingmang-added"
     },
     "test/deepseek-home-session.test.ts": {

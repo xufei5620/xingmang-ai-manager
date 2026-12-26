@@ -679,7 +679,6 @@ async function raceWithTimeout<T>(
       settled,
       new Promise<TimeoutRaceResult<T>>((resolve) => {
         timer = setTimeout(() => resolve({ kind: "timeout" }), timeoutMs);
-        timer.unref?.();
       }),
     ]);
   } finally {
@@ -1759,7 +1758,6 @@ export class CodexHostWorker {
         if (predicate()) finish();
       };
       const timer = setTimeout(finish, timeoutMs);
-      timer.unref?.();
       entry.stateWaiters.add(onState);
     });
   }
