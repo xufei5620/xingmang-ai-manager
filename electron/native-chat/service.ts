@@ -69,14 +69,19 @@ const hiddenRecords = 1_000
 export function createNativeChatService(options: NativeChatServiceOptions): NativeChatService {
   const models = createNativeChatAccountModels(options)
   const root = resolveRelocatedPath(options.userDataPath)
+  const ownFolder = (base: string, lease: UiAccountLease, name: string) =>
+    path.join(base, 'native-chat', 'v1', lease.siteId, 'user-' + lease.userId, name)
+  const hiddenRoot = path.join(root, 'native-chat-hidden')
   return createChatDomain({
     currentLease: options.currentLease,
     chooseFolder: options.chooseFolder,
-    store: createNativeChatIndexStore(options.hidden ? path.join(root, 'native-chat-hidden') : root),
+    store: createNativeChatIndexStore(options.hidden ? hiddenRoot : root),
     keepRecords: options.hidden ? hiddenRecords : undefined,
     listAccountModels: models.listAccountModels,
-    createRuntime: createNativeChatRuntimeFactory({ ...options, ...models }),
-    defaultProjectPath: lease => path.join(root, 'native-chat', 'v1', lease.siteId, 'user-' + lease.userId, 'workspace'),
+    createRuntime: createNativeChatRuntimeFactory({
+      ...options, ...models, ...(options.hidden ? { codexHome: lease => ownFolder(hiddenRoot, lease, 'codex') } : {}),
+    }),
+    defaultProjectPath: lease => ownFolder(root, lease, 'workspace'),
   })
 }
 

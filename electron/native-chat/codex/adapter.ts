@@ -78,6 +78,7 @@ import {
   resolveCodexCliCommand,
   resolveCodexLaunchHome,
 } from './launch-config'
+import { hasStandingCodexApprovals } from './standing-approvals'
 import {
   redactUnknownValue,
   startCodexLoopbackGateway,
@@ -2304,6 +2305,10 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
       env: options.env,
       userHome: options.userHome,
     })
+    if (askBeforeEveryWrite && hasStandingCodexApprovals(homeCtx.codexHome, input.projectFolder, homeCtx.userHome)) {
+      const message = '你在 Codex 里允许过一些命令以后不再询问，这里没法做到每次都先问你。请改用 Claude，或在 Codex 里去掉这些允许。'
+      throw new NativeChatAdapterError('PERMISSION_MODE_UNSUPPORTED', message, { customerMessage: message, retryable: false })
+    }
     const command = await resolveCodexExecutableOrThrow()
     ensureCodexHome(homeCtx.codexHome)
     const knownSensitiveValues = new Set<string>()

@@ -9,7 +9,7 @@ import { createNativeChatService, type NativeChatServiceOptions } from '../servi
 import type { UiAccountLease } from '../service-contract'
 import { take } from '../service-scope'
 import { createHostedChats } from './hosted-chats'
-import type { HostedChatEvent, HostedChatPermission } from './types'
+import type { HostedChatEvent, HostedChatOrigin, HostedChatPermission } from './types'
 
 // Like ../real-tools.test.ts: only runs when XINGMANG_REAL_TOOLS names a folder
 // with the recommended versions, against a model on this machine.
@@ -41,7 +41,10 @@ function frames(turn: number, reply: Reply): string[] {
   ]
 }
 
-async function start(replies: Reply[], permission: HostedChatPermission = 'ask-every-write', rules?: string) {
+async function start(replies: Reply[], options: {
+  permission?: HostedChatPermission; origin?: HostedChatOrigin; place?: string; rules?: string
+} = {}) {
+  const { permission = 'ask-every-write', origin = 'teamwork' } = options
   const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'xm-hosted-')))
   cleanups.push(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }))
   const home = path.join(root, 'home')
@@ -50,8 +53,10 @@ async function start(replies: Reply[], permission: HostedChatPermission = 'ask-e
   fs.mkdirSync(project, { recursive: true })
   fs.writeFileSync(path.join(project, 'notes.txt'), 'one\n')
   fs.mkdirSync(path.join(home, '.codex', 'rules'), { recursive: true })
-  if (rules) {
-    fs.writeFileSync(path.join(home, '.codex', 'rules', 'default.rules'), rules)
+  if (options.place && options.rules) {
+    const folder = options.place.startsWith('~') ? path.join(home, options.place.slice(2)) : path.join(project, options.place)
+    fs.mkdirSync(folder, { recursive: true })
+    fs.writeFileSync(path.join(folder, 'default.rules'), options.rules)
   }
   for (const key of ['HOME', 'USERPROFILE']) vi.stubEnv(key, home)
   vi.stubEnv('PATH', [path.join(tools!, 'bin'), '/usr/bin', '/bin'].join(path.delimiter))
@@ -71,7 +76,7 @@ async function start(replies: Reply[], permission: HostedChatPermission = 'ask-e
   cleanups.push(() => { site.closeAllConnections(); site.close() })
   const { port } = site.address() as { port: number }
   const models = [DEFAULT_CODEX_MODEL]
-  const options: NativeChatServiceOptions = {
+  const service: NativeChatServiceOptions = {
     currentLease: () => lease, chooseFolder: async () => null, userDataPath: path.join(root, 'data'),
     accountService: { getActiveSiteId: () => 'solov', listUsableGroups: async () => [{ name: 'GPT' }], listGroupModels: async () => models } as never,
     coordinator: { resolveCredential: async () => ({ userId: lease.userId, group: 'GPT', apiKey: 'sk-local-fixture-only', models }) as never },
@@ -83,10 +88,10 @@ async function start(replies: Reply[], permission: HostedChatPermission = 'ask-e
       return fetch(`http://127.0.0.1:${port}${target.pathname}${target.search}`, init)
     },
   }
-  const chat = createNativeChatService(options)
-  const chats = createHostedChats(options, chat)
+  const chat = createNativeChatService(service)
+  const chats = createHostedChats(service, chat)
   cleanups.push(async () => { await chats.dispose(); await chat.dispose() })
-  const entrance = chats.port('teamwork')
+  const entrance = chats.port(origin)
   const events: HostedChatEvent[] = []
   entrance.subscribe(event => events.push(event))
   const opened = await entrance.open({ lease, providerId: 'codex', projectPath: project, permission })
@@ -132,7 +137,7 @@ describe.runIf(tools)('Codex asking before every write', { timeout: 120_000 }, (
   })
 
   it('writes without asking under the ordinary mode, which is why this one exists', async () => {
-    const f = await start([{ patch: patch('*** Add File: made.txt', '+hello') }, { text: '好了' }], 'ask')
+    const f = await start([{ patch: patch('*** Add File: made.txt', '+hello') }, { text: '好了' }], { permission: 'ask' })
     await f.send()
     await f.next('completed')
     expect(f.events.filter(event => event.type === 'approval-opened')).toHaveLength(0)
@@ -148,7 +153,6 @@ describe.runIf(tools)('Codex asking before every write', { timeout: 120_000 }, (
     }))
     await f.next('completed')
     expect(f.requests).toHaveLength(2)
-    console.log(JSON.stringify((JSON.parse(f.requests[1]) as { input: unknown[] }).input.slice(-4), null, 1))
     expect(f.requests[1]).toContain('文件太大，请改写副本')
     expect(fs.existsSync(path.join(f.project, 'made.txt'))).toBe(false)
   })
@@ -157,21 +161,48 @@ describe.runIf(tools)('Codex asking before every write', { timeout: 120_000 }, (
     const f = await start([{ command: 'echo no > made.txt; echo no > ../outside.txt; echo no > /tmp/xm-hosted-leak.txt' }, { text: '写不了' }])
     await f.send()
     await f.next('completed')
-    console.log(f.requests[1].slice(-600), f.events.filter(event => event.type === 'approval-opened').length)
     for (const file of [path.join(f.project, 'made.txt'), path.join(f.project, '..', 'outside.txt'), '/tmp/xm-hosted-leak.txt']) {
       expect(fs.existsSync(file)).toBe(false)
     }
   })
 
-  it('still asks for a command that the own rules of the customer let through', async () => {
-    const f = await start(
-      [{ command: 'touch made.txt', escalate: true }, { text: '好了' }], 'ask-every-write', 'prefix_rule(pattern=["touch"], decision="allow")\n',
-    )
-    await f.send()
-    await vi.waitFor(() => {
-      if (!f.events.some(event => event.type === 'approval-opened' || event.type === 'completed')) throw new Error('waiting')
-    }, { timeout: 60_000 })
-    console.log(JSON.stringify(f.events.map(event => event.type)), fs.existsSync(path.join(f.project, 'made.txt')))
+  const allow = 'prefix_rule(pattern=["touch"], decision="allow")\n'
+
+  it.each(['~/.codex/rules', '.codex/rules'])('still asks for a command that the customer has let through for good in %s', async place => {
+    const f = await start([{ command: 'touch made.txt', escalate: true }, { text: '好了' }], { place, rules: allow })
+    expect(await f.send()).toMatchObject({ outcome: place.startsWith('~') ? 'accepted' : 'not-sent' })
+    if (!place.startsWith('~')) return
+    const { request, writeTargets } = await f.next('approval-opened')
+    expect(writeTargets).toBeNull()
+    take(await f.entrance.respondApproval({ lease, conversationId: f.conversationId, requestId: request.requestId, decision: 'deny' }))
+    await f.next('completed')
     expect(fs.existsSync(path.join(f.project, 'made.txt'))).toBe(false)
+  })
+
+  it('refuses in a conversation of the home page if it cannot promise to ask', async () => {
+    const f = await start([{ command: 'touch made.txt', escalate: true }], { place: '~/.codex/rules', rules: allow, origin: 'remote' })
+    expect(await f.send()).toMatchObject({ outcome: 'not-sent', error: { code: 'PERMISSION_MODE_UNSUPPORTED' } })
+    expect(f.requests).toHaveLength(0)
+  })
+
+  it('works in a conversation of the home page and leaves its settings alone', async () => {
+    const f = await start([{ patch: patch('*** Add File: made.txt', '+hello') }, { text: '好了' }], { origin: 'automation' })
+    await f.send()
+    const { request } = await f.next('approval-opened')
+    take(await f.entrance.respondApproval({ lease, conversationId: f.conversationId, requestId: request.requestId, decision: 'allow-once' }))
+    await f.next('completed')
+    const list = take(await f.chat.listConversations()).items
+    expect(list).toMatchObject([{ conversationId: f.conversationId, permissionMode: 'ask' }])
+  })
+
+  it('stops, closes the tool, and never lists or mixes hidden conversations', async () => {
+    const f = await start([{ patch: patch('*** Add File: made.txt', '+hello') }])
+    await f.send()
+    await f.next('approval-opened')
+    expect(take(await f.entrance.stop({ lease, conversationId: f.conversationId }))).toMatchObject({ toolClosed: true })
+    expect(await f.next('stopped')).toMatchObject({ toolClosed: true, hasProgress: true })
+    expect(take(await f.chat.listConversations()).items).toEqual([])
+    expect(fs.readdirSync(path.join(process.env.HOME!, '.codex'))).toEqual(['rules'])
+    expect(f.requests).toHaveLength(1)
   })
 })

@@ -27,6 +27,11 @@ export interface NativeChatRuntimeDependencies extends NativeChatAccountModels {
   bundledDeepSeekCodexModelCatalogPath?: string
   isPackaged?: boolean
   windowsExecutionMode?: WindowsCliExecutionMode
+  /**
+   * Keeps the records of Codex away from those of the customer. What the
+   * customer has told Codex never to ask about again does not count there.
+   */
+  codexHome?: (lease: UiAccountLease) => string
   resolveAttachment?: (
     lease: UiAccountLease, conversationId: string, attachment: Parameters<NativeChatAttachmentResolver>[0],
   ) => ReturnType<NativeChatAttachmentResolver>
@@ -192,6 +197,7 @@ export function createNativeChatRuntimeFactory(deps: NativeChatRuntimeDependenci
         case 'codex':
           return createCodexNativeChatAdapter({
             resolveUpstream, getSensitiveValues, resolveAttachment, isPackaged: deps.isPackaged, askBeforeEveryWrite,
+            ...(deps.codexHome ? { env: { ...process.env, CODEX_HOME: deps.codexHome(lease) } } : {}),
             resolveCommand: () => resolveCliCommand('codex', process.env, deps.windowsExecutionMode),
           })
         case 'claude':
