@@ -460,6 +460,68 @@ describe('DeepSeek native chat adapter (CodexhostHost bridge)', () => {
     expect(fs.existsSync(sessionAttDir)).toBe(false)
   })
 
+  it.each(['succeeded', 'failed', 'cancelled'] as const)(
+    '2684-16: delivers both guarded stream tails once and redacts split secrets when the turn ends (%s)',
+    async (outcome) => {
+      const secret = 'sk-dsh-test-private-value'
+      let finish!: (result: CodexhostSendResult) => void
+      const mock = createMockCodexhostHost({
+        onSend: () => new Promise<CodexhostSendResult>((resolve) => { finish = resolve }),
+      })
+      const adapter = createDeepSeekNativeChatAdapter({
+        codexhostHost: mock.host,
+        resolveRuntime: async () => ({ models: ['deepseek-chat'] }),
+        resolveUpstream: async () => { throw new Error('Unexpected upstream request') },
+      })
+      const guard = createNativeChatGuard(adapter, { sensitiveValues: [secret] })
+      cleanups.push(() => guard.close().then(() => undefined))
+      const events: NativeChatGuardEvent[] = []
+      guard.subscribe((event) => events.push(event))
+      const joined = (channel: 'text' | 'reasoning') => events
+        .filter((event) => event.type === 'text-delta')
+        .filter((event) => (event.channel ?? 'text') === channel)
+        .map((event) => event.delta).join('')
+
+      const opened = await guard.openOrResumeSession({ projectFolder: makeTempDir(), permissionMode: 'ask' })
+      expect(opened.ok).toBe(true)
+      if (!opened.ok) return
+      const { nativeSessionId: sessionId } = opened.data
+      const requestId = 'req-dsh-tail'
+      const sent = await guard.sendMessage({ nativeSessionId: sessionId, requestId, text: 'test', permissionMode: 'ask' })
+      expect(sent).toMatchObject({ ok: true, data: { accepted: true } })
+      if (!sent.ok) return
+
+      // "tests" and "task" end in different prefixes of the secret, so both channels hold a tail.
+      mock.emit({ type: 'textDelta', sessionId, channel: 'text', delta: 'reply ' + secret.slice(0, 7) })
+      mock.emit({ type: 'textDelta', sessionId, channel: 'reasoning', delta: 'check ' + secret.slice(0, 10) })
+      mock.emit({ type: 'textDelta', sessionId, channel: 'text', delta: secret.slice(7) + ' tests' })
+      mock.emit({ type: 'textDelta', sessionId, channel: 'reasoning', delta: secret.slice(10) + ' task' })
+      expect(joined('text')).toBe('reply [REDACTED] test')
+      expect(joined('reasoning')).toBe('check [REDACTED] ta')
+
+      if (outcome === 'cancelled') {
+        const stopped = await guard.stopTurn({ nativeSessionId: sessionId, requestId })
+        expect(stopped).toMatchObject({ ok: true, data: { stopped: true, stoppedTurnId: sent.data.turnId } })
+        mock.emit({ type: 'textDelta', sessionId, channel: 'text', delta: 'late' })
+      }
+      finish({ sessionId, turnId: 'worker-tail', outcome, text: 'reply ' + secret + ' tests' })
+      if (outcome === 'cancelled') {
+        // Let the late host result settle before checking for duplicates or an extra terminal event.
+        await new Promise<void>((resolve) => setImmediate(resolve))
+        expect(events.some((event) => event.type === 'turn-completed' || event.type === 'turn-failed')).toBe(false)
+      } else {
+        const terminal = outcome === 'succeeded' ? 'turn-completed' : 'turn-failed'
+        await vi.waitFor(() => expect(events.at(-1)?.type).toBe(terminal))
+      }
+      expect(joined('text')).toBe('reply [REDACTED] tests')
+      expect(joined('reasoning')).toBe('check [REDACTED] task')
+      expect(JSON.stringify(events)).not.toContain(secret)
+      if (outcome === 'succeeded') {
+        expect(events.at(-1)).toMatchObject({ type: 'turn-completed', text: joined('text') })
+      }
+    },
+  )
+
   it('supports resuming official DSH sessions via nativeSessionId and maps 403/500 errors without retry', async () => {
     const userHome = makeTempDir('dsh-resume-u-')
     const projectDir = makeTempDir('dsh-resume-ws-')
@@ -734,7 +796,6 @@ describe('DeepSeek native chat adapter (CodexhostHost bridge)', () => {
     let stopResult = false
     let closeReturnsClean = false
     let forceKillRejects = true
-    let quiesceRejects = false
     let holdSend!: (res: CodexhostSendResult) => void
 
     const mock = createMockCodexhostHost({
@@ -744,9 +805,7 @@ describe('DeepSeek native chat adapter (CodexhostHost bridge)', () => {
       onForceTerminateSession: async () => {
         if (forceKillRejects) throw new Error('process refused to die')
       },
-      onQuiesce: async () => {
-        if (quiesceRejects) throw new Error('quiesce failed')
-      },
+      onQuiesce: async () => { throw new Error('the shared process must survive') },
     })
 
     const adapter = createDeepSeekNativeChatAdapter({
@@ -769,8 +828,7 @@ describe('DeepSeek native chat adapter (CodexhostHost bridge)', () => {
 
     forceKillRejects = false
     closeReturnsClean = true
-    quiesceRejects = true
-    await expect(adapter.forceTerminate({ timeoutMs: 6_000 })).rejects.toThrow('quiesce failed')
+    await adapter.forceTerminate({ timeoutMs: 6_000 })
     holdSend({ sessionId: session.nativeSessionId, turnId: 't-1', outcome: 'cancelled', text: '' })
 
     let guardForceKillRejects = true
@@ -809,6 +867,30 @@ describe('DeepSeek native chat adapter (CodexhostHost bridge)', () => {
       expect(escOkClose.data).toMatchObject({ closed: true, forced: true })
     }
     expect(escMock.calls.forceTerminates).toContain(escOkOpen.data.nativeSessionId)
+  })
+
+  it('M27-13: still ends a session after close gave up on it, and says so while that fails', async () => {
+    let refuses = true
+    const mock = createMockCodexhostHost({
+      onClose: async () => ({ closed: false }),
+      onForceTerminateSession: async () => { if (refuses) throw new Error('process refused to die') },
+      onQuiesce: async () => { throw new Error('the shared process must survive') },
+    })
+    const adapter = createDeepSeekNativeChatAdapter({
+      codexhostHost: mock.host, userHome: makeTempDir('dsh-gone-u-'),
+      resolveRuntime: async () => ({ providerId: 'xingmang-gateway', models: [{ id: 'deepseek-chat' }] }),
+      resolveUpstream: async () => ({ baseUrl: 'https://xm.solov.cc/v1', apiKey: 'sk-gone' }),
+    })
+    const { nativeSessionId } = await adapter.openOrResumeSession({ projectFolder: makeTempDir('dsh-gone-ws-'), permissionMode: 'ask' })
+    expect(await adapter.close()).toMatchObject({ closed: false })
+    await expect(adapter.forceTerminate()).rejects.toThrow('refused to die')
+    expect(await adapter.close()).toMatchObject({ closed: false })
+    refuses = false
+    await adapter.forceTerminate()
+    expect(mock.calls.forceTerminates).toEqual([nativeSessionId, nativeSessionId])
+    expect(await adapter.close()).toMatchObject({ closed: true })
+    await adapter.forceTerminate()
+    expect(mock.calls.forceTerminates).toHaveLength(2)
   })
 
   it('2681-18, 2681-19, 2681-20 & Small-1..4: default os.tmpdir() resolution & symlink cleanup, positional raw question opt.value restore, bundled max effort, staging concurrency/limit, readBoundedFile safety, and reset reasoningEffort=null', async () => {

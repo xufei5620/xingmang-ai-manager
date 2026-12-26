@@ -354,6 +354,8 @@ export function createDeepSeekNativeChatAdapter(
 
   const listeners = new Set<(event: NativeChatAdapterEvent) => void>()
   const sessions = new Map<string, ActiveDeepSeekSession>()
+  // Out of use, but not proven gone: their tool may still be changing files.
+  const unclosed = new Set<string>()
   const approvalToSessionId = new Map<string, string>()
   const pendingQuestionMeta = new Map<string, PendingQuestionMeta>()
   const pendingCleanups = new Set<Promise<void>>()
@@ -1361,6 +1363,8 @@ export function createDeepSeekNativeChatAdapter(
     await session.gateway.close().catch(() => undefined)
     await fs.promises.rm(session.allowedAttachmentDir, { recursive: true, force: true }).catch(() => undefined)
     sessions.delete(session.nativeSessionId)
+    if (closedCleanly) unclosed.delete(session.nativeSessionId)
+    else unclosed.add(session.nativeSessionId)
     return {
       closed: closedCleanly,
       timedOut,
@@ -1374,7 +1378,7 @@ export function createDeepSeekNativeChatAdapter(
       const target = sessions.get(options.nativeSessionId)
       if (!target) {
         await Promise.allSettled([...pendingCleanups])
-        return { closed: true, forced: false, timedOut: false }
+        return { closed: !unclosed.has(options.nativeSessionId), forced: false, timedOut: false }
       }
       const res = await cleanupSession(target, timeoutMs)
       await Promise.allSettled([...pendingCleanups])
@@ -1385,7 +1389,7 @@ export function createDeepSeekNativeChatAdapter(
     const results = await Promise.all(targets.map((s) => cleanupSession(s, timeoutMs)))
     await Promise.allSettled([...pendingCleanups])
     unsubscribeHost()
-    const allClosed = results.every((r) => r.closed)
+    const allClosed = unclosed.size === 0
     const anyTimedOut = results.some((r) => r.timedOut)
     return { closed: allClosed, forced: false, timedOut: anyTimedOut }
   }
@@ -1404,6 +1408,7 @@ export function createDeepSeekNativeChatAdapter(
       if (needsForceKill) {
         try {
           await deps.codexhostHost.forceTerminateSession(targetId)
+          unclosed.delete(targetId)
         } catch (killErr) {
           firstError = killErr
         }
@@ -1414,25 +1419,21 @@ export function createDeepSeekNativeChatAdapter(
     }
 
     const targets = [...sessions.values()]
-    const cleanResults = await Promise.all(targets.map((s) => cleanupSession(s, timeoutMs)))
+    await Promise.all(targets.map((s) => cleanupSession(s, timeoutMs)))
     let firstError: unknown
-    for (let i = 0; i < targets.length; i += 1) {
-      const res = cleanResults[i]!
-      if (!res.closed) {
-        try {
-          await deps.codexhostHost.forceTerminateSession(targets[i]!.nativeSessionId)
-        } catch (killErr) {
-          if (!firstError) firstError = killErr
-        }
+    // Includes those an earlier `close` could not close.
+    for (const sessionId of [...unclosed]) {
+      try {
+        await deps.codexhostHost.forceTerminateSession(sessionId)
+        unclosed.delete(sessionId)
+      } catch (killErr) {
+        if (!firstError) firstError = killErr
       }
     }
     unsubscribeHost()
     await Promise.allSettled([...pendingCleanups])
-    try {
-      await deps.codexhostHost.quiesce()
-    } catch (quiesceErr) {
-      if (!firstError) firstError = quiesceErr
-    }
+    // Every DeepSeek conversation shares the host process. It is not ours to
+    // stop: main.ts does that when the account changes or the app quits.
     if (firstError) {
       throw firstError
     }

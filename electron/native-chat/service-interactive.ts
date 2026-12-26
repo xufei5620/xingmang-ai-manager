@@ -1,0 +1,286 @@
+import { randomUUID } from 'node:crypto'
+import { isRecord, isStringArray } from '../input-guards'
+import { buildNativeApproval } from './service-interactive-approval'
+import type { NativeChatGuard } from './guard'
+import type {
+  ChatDomainEvent,
+  ChatErrorCode,
+  ChatInteractiveRequest,
+  ChatInteractiveResponseInput,
+  ChatInteractiveResponseResult,
+  ChatQuestionPromptRequest,
+} from '../ui-bridge/core/chat-contract'
+import type { UiAccountLease, UiResult } from '../ui-bridge/core/common'
+import {
+  NATIVE_CHAT_QUESTION_LIMITS,
+  type NativeChatApprovalRequestedEvent, type NativeChatQuestionRequestedEvent, type NativeChatRespondQuestionInput,
+} from './types'
+
+type PromptEvent = NativeChatApprovalRequestedEvent | NativeChatQuestionRequestedEvent
+type Response = UiResult<ChatInteractiveResponseResult, ChatErrorCode>
+type QuestionAnswer = Extract<ChatInteractiveResponseInput, { kind: 'question' }>
+
+export interface NativeChatPromptOptions {
+  readonly lease: UiAccountLease
+  readonly conversationId: string
+  readonly turnId: string
+  readonly projectPath?: string
+  readonly guard: Pick<NativeChatGuard, 'respondApproval' | 'respondQuestion'>
+  readonly isCurrent: () => boolean
+  readonly isAccountCurrent?: () => boolean
+  readonly now: () => string
+  readonly emit: (event: ChatDomainEvent) => void
+  readonly onChange?: () => void
+}
+
+export interface NativeChatPrompts {
+  add(event: PromptEvent): void
+  pending(): ChatInteractiveRequest | null
+  /** The native action the card on screen is about. */
+  awaiting(): string | undefined
+  respond(input: ChatInteractiveResponseInput): Promise<Response>
+  close(reason?: 'completed'): void
+}
+
+interface Entry {
+  readonly nativeId: string
+  readonly nativeSessionId: string
+  readonly turnId?: string
+  readonly actionId?: string
+  readonly request: ChatInteractiveRequest
+  readonly questionIds: readonly string[]
+  readonly unchanged?: () => boolean
+  readonly canDeny?: boolean
+  changed?: boolean
+  responding?: boolean
+  completed?: boolean
+}
+
+const messages = {
+  ACCOUNT_SWITCHED: '账号已切换，原来的请求已失效。',
+  INVALID_INPUT: '请检查所选内容，并回答所有必答题。',
+  INTERACTIVE_REQUEST_EXPIRED: '这项请求已失效或已经处理。',
+  PERMISSION_MODE_UNSUPPORTED: '无法确认这次操作的完整范围或授权方式，请选择拒绝。',
+  PROVIDER_RESPONSE_FAILED: '未能确认工具是否收到答复，请查看对话进展。',
+}
+
+function failed(code: keyof typeof messages): Response {
+  return { ok: false, error: { code, customerMessage: messages[code], retryable: false } }
+}
+
+function guardFailure(code: ChatErrorCode): Response {
+  switch (code) {
+    case 'ACCOUNT_SWITCHED':
+    case 'INTERACTIVE_REQUEST_EXPIRED':
+    case 'PERMISSION_MODE_UNSUPPORTED':
+    case 'INVALID_INPUT':
+      return failed(code)
+    default:
+      return failed('PROVIDER_RESPONSE_FAILED')
+  }
+}
+
+function plainFields(value: unknown, fields: readonly string[]): boolean {
+  if (!isRecord(value) || ![null, Object.prototype].includes(Object.getPrototypeOf(value))) return false
+  return Reflect.ownKeys(value).every(key => {
+    const desc = Object.getOwnPropertyDescriptor(value, key)
+    return typeof key === 'string' && fields.includes(key) && !!desc?.enumerable && 'value' in desc
+  })
+}
+
+function questionAnswer(
+  input: QuestionAnswer, request: ChatQuestionPromptRequest, nativeIds: readonly string[],
+): Pick<NativeChatRespondQuestionInput, 'answers' | 'freeTextAnswers' | 'unanswered'> | null {
+  const ids = request.questions.map(q => q.id)
+  if (!plainFields(input.answers, ids)
+    || (input.freeTextAnswers !== undefined && !plainFields(input.freeTextAnswers, ids))
+    || (input.unanswered !== undefined && typeof input.unanswered !== 'boolean')
+    || (input.freeTextNote !== undefined && input.freeTextNote !== '')) return null
+
+  const choices = new Map<string, readonly string[]>()
+  const texts = new Map<string, string>()
+  for (const [index, q] of request.questions.entries()) {
+    const selected = Object.hasOwn(input.answers, q.id) ? input.answers[q.id] : []
+    const text = input.freeTextAnswers && Object.hasOwn(input.freeTextAnswers, q.id) ? input.freeTextAnswers[q.id] : ''
+    if (!isStringArray(selected, { maxItems: q.options.length, maxLength: NATIVE_CHAT_QUESTION_LIMITS.maxTextLength })
+      || new Set(selected).size !== selected.length || selected.some(label => !q.options.some(o => o.label === label))
+      || typeof text !== 'string' || text.length > NATIVE_CHAT_QUESTION_LIMITS.maxTextLength
+      || (text.length > 0 && !q.allowFreeText)) return null
+    const count = selected.length + (text.trim() ? 1 : 0)
+    if ((q.required && !count) || (!q.multiSelect && count > 1)) return null
+    if (selected.length) choices.set(nativeIds[index], [...selected])
+    if (text.trim()) texts.set(nativeIds[index], text)
+  }
+
+  if (input.unanswered && (Object.keys(input.answers).length || Object.keys(input.freeTextAnswers ?? {}).length)) return null
+  if (!choices.size && !texts.size) return { answers: {}, unanswered: true }
+  // Native question ids can include "__proto__". Never assign them as keys on a plain object.
+  return { answers: Object.fromEntries(choices), ...(texts.size ? { freeTextAnswers: Object.fromEntries(texts) } : {}) }
+}
+
+/** One queue per public turn. The service has already matched the guard event to the active turn. */
+export function createNativeChatPrompts(options: NativeChatPromptOptions): NativeChatPrompts {
+  const { conversationId, turnId, guard, isAccountCurrent, emit, now, onChange } = options
+  const { sessionRevision } = options.lease
+  const eventScope = { conversationId, sessionRevision }
+  const queue: Entry[] = []
+  const seen = new Set<string>()
+  let session: string | undefined
+  let position = 1
+  let closed = false
+
+  function isCurrent(): boolean {
+    return options.isCurrent() && (isAccountCurrent?.() ?? true)
+  }
+
+  function pending(): ChatInteractiveRequest | null {
+    const current = queue[0]
+    if (closed || !current || !isCurrent()) return null
+    const card = current.request
+    if (card.kind !== 'permission') return structuredClone(card)
+    return structuredClone({
+      ...card, approval: {
+        ...card.approval, complete: card.approval.complete && !current.changed,
+        queuePosition: position, queueTotal: position + queue.length - 1,
+      },
+    })
+  }
+
+  function awaiting(): string | undefined {
+    return closed ? undefined : queue[0]?.actionId
+  }
+
+  function show(): void {
+    const request = pending()
+    if (request) emit({ ...eventScope, type: 'interactive-request-opened', request })
+  }
+
+  function resolve(current: Entry): void {
+    if (queue[0] !== current) return
+    queue.shift()
+    position = queue.length ? position + 1 : 1
+    if (!isCurrent()) return
+    const next = queue[0]
+    emit({ ...eventScope, type: 'interactive-request-resolved', requestId: current.request.requestId })
+    if (next && queue[0] === next) show()
+    onChange?.()
+  }
+
+  function add(event: PromptEvent): void {
+    if (closed || !isCurrent() || !event.nativeSessionId || (session && event.nativeSessionId !== session)) return
+    const nativeId = event.type === 'approval-requested' ? event.approvalId : event.questionId
+    if (!nativeId || nativeId !== nativeId.trim()) return
+    session = event.nativeSessionId
+    // The native adapter might have replaced its callback. A repeated id must
+    // invalidate the old card as well, even if its visible text did not change.
+    if (seen.has(nativeId)) {
+      const index = queue.findIndex(entry => entry.nativeId === nativeId)
+      if (index === 0) resolve(queue[0])
+      else if (index > 0) {
+        queue.splice(index, 1)
+        onChange?.()
+      }
+      return
+    }
+    seen.add(nativeId)
+    const base = { ...eventScope, turnId, requestId: randomUUID(), createdAt: now() }
+    const ref = { nativeSessionId: session, nativeId, ...(event.turnId ? { turnId: event.turnId } : {}) }
+    if (event.type === 'approval-requested') {
+      const { approval, toolName, unchanged } = buildNativeApproval(event, options.projectPath)
+      queue.push({
+        ...ref, ...(event.actionId ? { actionId: event.actionId } : {}), questionIds: [], unchanged, canDeny: event.allowedDecisions.includes('deny'),
+        request: { ...base, kind: 'permission', toolName, approval, allowAlwaysSupported: false },
+      })
+    } else {
+      const questions = event.questions.map((q, index) => ({ ...structuredClone(q), id: 'q' + (index + 1) }))
+      queue.push({
+        ...ref, questionIds: event.questions.map(q => q.id),
+        request: { ...base, kind: 'question', questions, ...(event.replyAsMessage ? { replyAsMessage: true } : {}) },
+      })
+    }
+    if (queue.length === 1) show()
+    onChange?.()
+  }
+
+  async function respond(input: ChatInteractiveResponseInput): Promise<Response> {
+    const current = queue[0]
+    if (isAccountCurrent && !isAccountCurrent()) return failed('ACCOUNT_SWITCHED')
+    if (!current || current.responding || closed || !options.isCurrent()) return failed('INTERACTIVE_REQUEST_EXPIRED')
+    const { request, nativeSessionId, nativeId } = current
+    const fields = ['conversationId', 'requestId', 'sessionRevision', 'kind']
+    if (request.kind === 'permission') fields.push('decision')
+    else fields.push('answers', 'unanswered', 'freeTextAnswers', 'freeTextNote')
+    if (!plainFields(input, fields)) return failed('INVALID_INPUT')
+    if (input.sessionRevision !== undefined && input.sessionRevision !== sessionRevision) return failed('ACCOUNT_SWITCHED')
+    if (input.conversationId !== conversationId || input.requestId !== request.requestId || input.kind !== request.kind) {
+      return failed('INTERACTIVE_REQUEST_EXPIRED')
+    }
+
+    const ref = { nativeSessionId, ...(current.turnId ? { turnId: current.turnId } : {}) }
+    let error: Response | undefined
+    try {
+      // Once submitted the outcome may be unknown, even if the adapter throws.
+      // Only validation failures before dispatch leave the card available.
+      if (input.kind === 'permission' && request.kind === 'permission') {
+        const decision = input.decision
+        if (decision !== 'allow-once' && decision !== 'deny') return failed('PERMISSION_MODE_UNSUPPORTED')
+        if (decision === 'deny' ? !current.canDeny : !request.approval.complete || current.changed) {
+          return failed('PERMISSION_MODE_UNSUPPORTED')
+        }
+        if (decision === 'allow-once' && !current.unchanged?.()) {
+          current.changed = true
+          onChange?.()
+          return failed('PERMISSION_MODE_UNSUPPORTED')
+        }
+        current.responding = true
+        const result = await guard.respondApproval({ ...ref, approvalId: nativeId, decision })
+        if (!result.ok) error = guardFailure(result.error.code)
+        else if (result.data.accepted !== true || result.data.approvalId !== nativeId || result.data.decision !== decision) {
+          error = failed('PROVIDER_RESPONSE_FAILED')
+        }
+      } else if (input.kind === 'question' && request.kind === 'question') {
+        const answer = questionAnswer(input, request, current.questionIds)
+        if (!answer) return failed('INVALID_INPUT')
+        current.responding = true
+        const result = await guard.respondQuestion({ ...ref, questionId: nativeId, ...answer })
+        if (!result.ok) error = guardFailure(result.error.code)
+        else if (result.data.accepted !== true || result.data.questionId !== nativeId
+          || result.data.unanswered !== !!answer.unanswered) error = failed('PROVIDER_RESPONSE_FAILED')
+      } else return failed('INVALID_INPUT')
+    } catch {
+      if (!current.responding) return failed('INVALID_INPUT')
+      error = failed('PROVIDER_RESPONSE_FAILED')
+    }
+
+    if (current.completed) {
+      // Some adapters resume the tool and emit completion before the response
+      // promise settles. A matching receipt is still valid for the same owner.
+      if (!(isAccountCurrent ?? options.isCurrent)()) return failed('ACCOUNT_SWITCHED')
+    } else {
+      if (closed || queue[0] !== current || !isCurrent()) return failed('INTERACTIVE_REQUEST_EXPIRED')
+      resolve(current)
+    }
+    return error ?? {
+      ok: true,
+      data: {
+        conversationId, requestId: request.requestId, accepted: true,
+        runState: current.completed ? 'idle' : queue.length ? 'awaiting-answer' : 'running',
+      },
+    }
+  }
+
+  function close(reason?: 'completed'): void {
+    if (closed) return
+    closed = true
+    const current = queue[0]
+    if (reason === 'completed' && current?.responding) current.completed = true
+    queue.length = 0
+    seen.clear()
+    if (current && isCurrent()) {
+      emit({ ...eventScope, type: 'interactive-request-resolved', requestId: current.request.requestId })
+      onChange?.()
+    }
+  }
+
+  return { add, pending, awaiting, respond, close }
+}

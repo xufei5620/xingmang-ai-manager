@@ -1,0 +1,95 @@
+/* 账号资料 */
+.account-identity { display: flex; align-items: center; padding: 22px 24px; gap: 22px; margin-bottom: 14px; }
+.account-identity > :last-child { flex: 1; min-width: 0; }
+.account-avatar { position: relative; flex: none; border-radius: 50%; transition: .16s; }
+.account-avatar > i { position: absolute; right: -3px; bottom: -3px; width: 30px; height: 30px; border-radius: 50%; background: var(--card); color: var(--ink-2); display: grid; place-items: center; box-shadow: 0 0 0 1px var(--line-2), 0 3px 8px #12294d26; transition: .14s; }
+.account-avatar:hover > i { color: #fff; background: var(--primary); }
+.account-avatar.dragging { box-shadow: 0 0 0 4px var(--selected), 0 0 0 6px #4a86d8; }
+.account-name { display: flex; align-items: center; gap: 4px; margin-left: -1px; }
+.account-name b { min-width: 0; font-size: 24px; line-height: 1.35; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.account-name-editor > div { display: flex; align-items: center; gap: 8px; }
+.account-name-editor label { width: 300px; min-width: 0; height: 44px; border-radius: 13px; padding: 0 12px 0 14px; gap: 11px; display: flex; align-items: center; background: var(--card); box-shadow: 0 0 0 1px var(--line-2); font-size: 16px; }
+.account-name-editor label:focus-within { outline: 2px solid #4a86d8; outline-offset: 2px; }
+.account-name-editor label.invalid { box-shadow: 0 0 0 1.5px var(--danger); }
+.account-name-editor input { flex: 1; min-width: 0; width: 100%; height: 100%; }
+.account-name-editor label > span { font-size: 12px; font-weight: 500; color: var(--ink-3); font-variant-numeric: tabular-nums; }
+.account-name-editor > p { margin: 6px 0 0 2px; font-size: 14px; color: var(--danger); }
+.account-devices-note { font-weight: 400; color: var(--ink-3); }
+.account-device-confirm { display: flex; gap: 6px; }
+.account-delete-entry { display: flex; justify-content: flex-end; margin-top: 14px; }
+.account-delete-entry .xm-button { font-size: 13px; font-weight: 400; color: var(--ink-3); }
+
+/* 更换头像 */
+.xm-dialog.settings-sub.account-avatar-dialog { --top: 24px; --bottom: 22px; }
+.account-avatar-dialog h2, .account-password-dialog h2 { margin-bottom: 20px; }
+.account-avatar-editor { display: flex; align-items: stretch; gap: 28px; }
+.account-crop { position: relative; width: 236px; height: 236px; border-radius: 20px; background: var(--fill); display: grid; place-items: center; flex: none; overflow: hidden; }
+.account-crop.photo { cursor: grab; touch-action: none; }
+.account-crop.photo.grabbing { cursor: grabbing; }
+.account-crop.dropping { box-shadow: inset 0 0 0 2px #4a86d8; background: var(--selected); }
+.account-crop > img:not(.xm-avatar) { position: absolute; max-width: none; transform: translate(-50%, -50%); user-select: none; pointer-events: none; }
+.account-crop > i { position: absolute; inset: 8px; border-radius: 50%; box-shadow: 0 0 0 200px #0f1f3d99, inset 0 0 0 2px #ffffffd9; pointer-events: none; }
+.account-preset-picture { border-radius: 50%; display: grid; place-items: end center; overflow: hidden; box-shadow: inset 0 0 0 1px #14284a14; }
+.account-preset-picture img { margin-bottom: 9%; }
+.account-avatar-options { flex: 1; min-width: 0; display: flex; flex-direction: column; align-items: stretch; }
+.account-zoom { display: flex; align-items: center; gap: 10px; height: 26px; color: var(--ink-3); }
+.account-zoom input { flex: 1; min-width: 0; }
+.account-zoom + p { margin: 6px 0 16px; font-size: 14px; color: var(--ink-3); }
+.xm-button.account-upload { height: 42px; }
+.account-avatar-options > .settings-failure { margin-top: 8px; }
+.account-avatar-options h3 { margin: 18px 0 10px; font-size: 14px; font-weight: 500; }
+.account-presets { display: grid; grid-template-columns: repeat(6, 44px); justify-content: space-between; }
+.account-presets button { width: 44px; height: 44px; border-radius: 50%; display: grid; place-items: end center; padding-bottom: 4px; overflow: hidden; box-shadow: inset 0 0 0 1px #14284a14; transition: .14s; }
+.account-presets button:hover { transform: translateY(-2px); }
+.account-presets button[aria-pressed='true'] { box-shadow: 0 0 0 2px var(--card), 0 0 0 4px #4a86d8; }
+.account-use-initial { align-self: flex-start; margin-top: 14px; line-height: 22.5px; }
+.account-use-initial > span > span { margin-left: 2px; }
+.account-avatar-footer { flex: 1; display: flex; align-items: center; gap: 8px; padding-top: 18px; border-top: 1px solid var(--line); }
+.account-avatar-footer > span { flex: 1; font-size: 14px; color: var(--ink-3); }
+.account-avatar-footer > .xm-button.primary { height: 40px; padding: 0 22px; }
+
+/* 修改密码 */
+.xm-dialog.settings-sub.account-password-dialog { --top: 24px; --bottom: 26px; }
+.account-password-dialog .xm-link { display: inline-flex; align-items: center; gap: 2px; }
+.account-mail-note { margin: -14px 0 18px; font-size: 15px; line-height: 1.65; color: var(--ink-2); }
+.account-mail-note b { font-weight: 600; color: var(--ink); }
+.account-link-box { position: relative; border-radius: 14px; background: var(--card); box-shadow: 0 0 0 1px var(--line-2); }
+.account-link-box:focus-within { outline: 2px solid #4a86d8; outline-offset: 2px; }
+.account-link-box.invalid { box-shadow: 0 0 0 1.5px var(--danger); }
+.account-link-box textarea { display: block; width: 100%; height: 104px; padding: 13px 14px; font-size: 15px; line-height: 1.55; word-break: break-all; resize: none; border-radius: 14px; outline: 0; }
+.account-link-box .xm-button { position: absolute; right: 10px; bottom: 10px; }
+.account-link-ready { display: flex; align-items: center; gap: 9px; margin-bottom: 18px; color: var(--success); font-size: 14px; font-weight: 500; }
+.account-resend { display: flex; align-items: center; margin-top: 2px; font-size: 14px; color: var(--ink-3); }
+.account-use-current { margin-top: 20px; }
+.account-password-rule { display: flex; align-items: center; gap: 6px; height: 20px; margin: 9px 0 0 2px; font-size: 13px; color: var(--ink-3); }
+.account-password-rule.ok { color: var(--success); }
+.account-password-rule.no { color: var(--danger); }
+.account-relogin { margin: 16px 0 -4px; font-size: 14px; line-height: 1.65; color: var(--ink-3); }
+.account-password-dialog .xm-field-error { margin-bottom: 9px; }
+.account-password-dialog .account-password-save { height: 42px; padding: 0 24px; }
+
+/* 切换账号 */
+.account-switcher-title { display: flex; align-items: center; height: 40px; padding: 0 4px 0 2px; }
+.account-switcher-title .xm-button { padding: 0 8px 0 2px; font-size: 15px; color: var(--ink); }
+.account-switcher-row { position: relative; }
+.account-switcher-row > .xm-menu-row { height: 56px; }
+.account-switcher-row > .xm-menu-row > span:not(.xm-avatar) { flex: 1; min-width: 0; text-align: left; }
+.account-switcher-row :is(b, small) { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.account-switcher-row b { font-size: 15px; }
+.account-switcher-row small { font-size: 13px; color: var(--ink-3); }
+.account-switcher-row > .xm-icon-button { position: absolute; right: 8px; top: 12px; width: 32px; height: 32px; opacity: 0; }
+.account-switcher-row:hover > .xm-icon-button, .account-switcher-row > .xm-icon-button:focus-visible { opacity: 1; }
+.account-switcher-failure { padding: 8px 11px; font-size: 13px; color: var(--danger); }
+
+/* 退出、注销 */
+.account-sign-out .settings-sub-body { display: flex; flex-direction: column; align-items: center; text-align: center; }
+.xm-dialog.settings-sub.account-sign-out { --top: 30px; --bottom: 26px; }
+.account-sign-out h2 { margin: 14px 0 6px; }
+.account-sign-out p:not(.settings-failure) { line-height: 1.65; color: var(--ink-2); }
+.account-sign-out .settings-sub-footer > .xm-button { flex: 1; }
+.account-consequences { padding: 8px 16px; margin: 16px 0; list-style: none; }
+.account-consequences li { display: flex; align-items: center; gap: 12px; height: 44px; }
+.account-consequences li + li { border-top: 1px solid var(--line); }
+.account-consequences svg { color: var(--danger); }
+.account-delete .settings-check-line { margin-top: 0; }
+.account-sign-out .settings-sub-footer > .xm-button { height: 42px; }
