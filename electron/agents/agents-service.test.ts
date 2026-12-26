@@ -334,6 +334,15 @@ describe('agents service', () => {
     }
   })
 
+  it('tells an empty balance, a used-up limit and a refused group apart from a dead key', () => {
+    const describeProbe = (answer: string) => describeOwnKeyFailure(new Error(`模型查询失败，服务返回 ${answer}`), 'sk-customer-secret-value-0006')
+    expect(describeProbe('403：用户额度不足, 剩余额度: 0')).toContain('余额不足')
+    expect(describeProbe('403：token quota is not enough, token remain quota: 1')).toContain('请调高额度')
+    expect(describeProbe('403：无权访问 vip 分组')).toContain('分组不可用')
+    expect(describeProbe('401：无效的令牌')).toContain('API Key 无效')
+    for (const answer of ['403：用户额度不足', '403：token quota is not enough', '403：无权访问 vip 分组', '403：别的原因', '500']) expect(describeProbe(answer)).not.toContain('无效')
+  })
+
   it('never repeats the key in a failure message, whatever the failure says', () => {
     const words = fc.string({ maxLength: 40 })
     fc.assert(fc.property(fc.stringMatching(/^[A-Za-z0-9_-]{16,60}$/), words, words, (key, before, after) => {

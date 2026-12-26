@@ -13,7 +13,7 @@ import type { AccountKeyOptions, AccountKeysPage, AppConfigSummary } from '../ip
 import { classifyNetworkFailure } from '../network-failure'
 import { isMaskedApiKey, maskedApiKeyMessage, normalizePastedApiKey, pastedApiKeyFormatMessage } from '../pasted-api-key'
 import { redactSecretPatterns } from '../redaction-patterns'
-import { modelProbeFailurePrefix } from '../relay-quota-failure'
+import { isKeyGroupRejectionMessage, modelProbeFailurePrefix, relayQuotaFailureInMessage, type RelayQuotaFailure } from '../relay-quota-failure'
 import type { RunningToolsReport } from '../running-tools'
 import type { RuntimeLogStore } from '../runtime-log'
 import type { CliLaunchResult, RendererMessageTarget, SystemSnapshot, ToolUninstallResult } from '../system-service'
@@ -114,11 +114,20 @@ function modelsFor(provider: ActiveProviderId, models: readonly string[]): strin
   return usable.filter((model) => !/claude|grok|gemini/i.test(model))
 }
 
+/** 余额不足、额度用完、真的失效，客户要做的事不一样。额度用到 0 时服务端回的话跟失效一字不差，所以最后一句也提到它。 */
+const ownKeyRefusals: Readonly<Record<RelayQuotaFailure, string>> = {
+  balance: '该 API Key 所属账号余额不足，请充值后重试。',
+  keyLimit: '该 API Key 的额度已用完，请调高额度或更换。',
+  keyInvalid: 'API Key 无效、已停用或额度已用完，请核对后重新填写。',
+}
+
 /** 服务器的回话可能带着密钥，或者一段打码的；凡是带着的整句不要。 */
 export function describeOwnKeyFailure(error: unknown, apiKey: string): string {
   const fallback = 'API Key 未能保存，仍使用原来的设置。'
   const text = error instanceof Error ? error.message : ''
-  if (new RegExp(`^${modelProbeFailurePrefix} 40[13]`).test(text)) return 'API Key 无效或已停用，请核对后重新填写。'
+  if (isKeyGroupRejectionMessage(text)) return '该 API Key 所在的分组不可用，请更换后重试。'
+  const refusal = relayQuotaFailureInMessage(text)
+  if (refusal) return ownKeyRefusals[refusal]
   if (classifyNetworkFailure(error)) return '网络连接失败，API Key 未保存，请稍后重试。'
   if (text.includes(apiKey) || redactSecretPatterns(text) !== text || text.startsWith(modelProbeFailurePrefix)) return fallback
   return customerSentence(error, fallback)
