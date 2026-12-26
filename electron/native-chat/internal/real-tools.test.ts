@@ -3,6 +3,7 @@ import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { DEFAULT_CODEX_MODEL } from '../../cli-model-defaults'
 import type { CodexhostHost } from '../../codexhost-host'
 import { createNativeChatService, type NativeChatServiceOptions } from '../service'
 import type { UiAccountLease } from '../service-contract'
@@ -53,7 +54,7 @@ async function start(replies: Reply[], permission: HostedChatPermission = 'ask-e
     fs.writeFileSync(path.join(home, '.codex', 'rules', 'default.rules'), rules)
   }
   for (const key of ['HOME', 'USERPROFILE']) vi.stubEnv(key, home)
-  vi.stubEnv('PATH', [path.join(tools!, 'node_modules', '.bin'), path.join(tools!, 'nodebin'), '/usr/bin', '/bin'].join(path.delimiter))
+  vi.stubEnv('PATH', [path.join(tools!, 'bin'), '/usr/bin', '/bin'].join(path.delimiter))
   for (const key of ['CODEX_HOME', 'CLAUDE_CONFIG_DIR']) vi.stubEnv(key, undefined)
   cleanups.push(() => { vi.unstubAllEnvs() })
   const requests: string[] = []
@@ -69,7 +70,7 @@ async function start(replies: Reply[], permission: HostedChatPermission = 'ask-e
   await new Promise<void>(resolve => site.listen(0, '127.0.0.1', resolve))
   cleanups.push(() => { site.closeAllConnections(); site.close() })
   const { port } = site.address() as { port: number }
-  const models = ['gpt-5.6-sol']
+  const models = [DEFAULT_CODEX_MODEL]
   const options: NativeChatServiceOptions = {
     currentLease: () => lease, chooseFolder: async () => null, userDataPath: path.join(root, 'data'),
     accountService: { getActiveSiteId: () => 'solov', listUsableGroups: async () => [{ name: 'GPT' }], listGroupModels: async () => models } as never,
