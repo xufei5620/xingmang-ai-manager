@@ -45,6 +45,8 @@ export interface StoredProfile {
   /** 领了号、信还没收到的那一次。没碰过 AI，重开软件、网络恢复以后可以再收。 */
   readonly owed: string | null
   readonly mailboxes: readonly StoredMailbox[]
+  /** 这一份是上一份读不懂以后重新建的：那时候的邮箱编号，它们的汇报先留着，断开同一家邮箱时一起删。 */
+  readonly former?: readonly string[]
 }
 
 export interface StoredContact {
@@ -233,7 +235,7 @@ function readMailbox(value: unknown): StoredMailbox {
 export function parseMailProfile(value: unknown): StoredProfile | null {
   return parse(() => {
     const profile = record(value)
-    const { filtered, consent, before } = profile
+    const { filtered, consent, before, former } = profile
     const accepted = optional(consent, record)
     return {
       revision: count(profile.revision),
@@ -253,6 +255,7 @@ export function parseMailProfile(value: unknown): StoredProfile | null {
       ...(before === undefined ? {} : { before: slot(before) }),
       owed: optional(profile.owed, moment),
       mailboxes: list(profile.mailboxes, MAIL_LIMITS.maxMailboxes, readMailbox),
+      ...(former === undefined ? {} : { former: list(former, 100, identifier) }),
     }
   })
 }

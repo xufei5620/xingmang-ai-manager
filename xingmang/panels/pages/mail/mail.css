@@ -160,6 +160,8 @@ button.mail-entry:hover { box-shadow: 0 0 0 1px var(--line-2), 0 8px 20px #12294
 .mail-choose { display: flex; flex-direction: column; align-items: center; padding-top: 14px; }
 .mail-choose > h1 { font-size: 36px; letter-spacing: .01em; }
 .mail-choose > p { margin-top: 13px; color: var(--ink-2); font-size: 16px; text-align: center; }
+.mail-lost { width: min(600px, 100%); text-align: left; }
+.mail-choose > .mail-lost { margin-top: 24px; }
 .mail-choose > small { margin-top: 26px; font-size: 14px; color: var(--ink-3); }
 .mail-providers { display: flex; flex-wrap: wrap; justify-content: center; gap: 16px; margin-top: 32px; }
 .mail-providers button { width: 172px; height: 150px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; transition: .16s; }

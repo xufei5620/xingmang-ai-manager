@@ -57,14 +57,14 @@ afterEach(async () => { await rm(directory, { recursive: true, force: true }) })
 describe('mail store', () => {
   it('gives back exactly what was saved', async () => {
     const store = open()
-    expect(await store.load()).toEqual({ profile: null, reports: [], reminders: [] })
+    expect(await store.load()).toEqual({ profile: null, isProfileLost: false, reports: [], reminders: [] })
     await store.saveProfile(profile)
     await store.saveReport(report)
     await store.saveReminders([reminder])
-    expect(await open().load()).toEqual({ profile, reports: [report], reminders: [reminder] })
+    expect(await open().load()).toEqual({ profile, isProfileLost: false, reports: [report], reminders: [reminder] })
     await store.saveReminders([])
     await store.removeReport(report.reportId)
-    expect(await open().load()).toEqual({ profile, reports: [], reminders: [] })
+    expect(await open().load()).toEqual({ profile, isProfileLost: false, reports: [], reminders: [] })
   })
 
   it('leaves nothing readable on the disk', async () => {
@@ -91,7 +91,7 @@ describe('mail store', () => {
       await store.saveProfile(profile)
       await store.saveReport(report)
       await store.saveReminders([reminder])
-      expect(await store.load()).toEqual({ profile: null, reports: [], reminders: [] })
+      expect(await store.load()).toEqual({ profile: null, isProfileLost: false, reports: [], reminders: [] })
     }
     expect(await listFiles()).toEqual([])
   })
@@ -119,13 +119,23 @@ describe('mail store', () => {
   it('treats what it cannot decrypt as missing and clears it only after a while', async () => {
     await open().saveReport(report)
     const locked = open({ storage: fakeStorage(9) })
-    expect(await locked.load()).toEqual({ profile: null, reports: [], reminders: [] })
+    expect(await locked.load()).toEqual({ profile: null, isProfileLost: false, reports: [], reminders: [] })
     const [file] = await listFiles()
     expect(file).toBeDefined()
     const old = new Date(Date.now() - 9 * 86_400_000)
     await utimes(file!, old, old)
     await locked.load()
     expect(await listFiles()).toEqual([])
+  })
+
+  it('tells settings it cannot read from settings that were never there', async () => {
+    await open().saveProfile(profile)
+    await open().saveReport(report)
+    expect(await open({ storage: fakeStorage(9) }).load()).toEqual({ profile: null, isProfileLost: true, reports: [], reminders: [] })
+    // 只有设置那份坏了，汇报照样读得到。
+    const file = (await listFiles()).find((name) => name.endsWith('profile.dat'))
+    await writeFile(file!, 'broken')
+    expect(await open().load()).toEqual({ profile: null, isProfileLost: true, reports: [report], reminders: [] })
   })
 
   it('refuses report names that could leave the folder', async () => {

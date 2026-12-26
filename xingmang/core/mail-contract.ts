@@ -203,6 +203,8 @@ export interface MailAppState {
   readonly nextRunAt: string | null
   /** 系统没有可用的密钥保管：授权码和汇报只留在内存，退出就没了。 */
   readonly sessionOnly: boolean
+  /** 存着的邮箱和过滤设置读不出来了，每日汇报停着：要重新连接、重新设过滤。以前的汇报没有删。 */
+  readonly settingsLost: boolean
   /** 这次打开软件以后提醒过的。提醒时页面没开着，打开时补说一遍。 */
   readonly reminders: readonly MailReminder[]
 }

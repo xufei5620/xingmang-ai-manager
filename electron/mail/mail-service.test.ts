@@ -440,6 +440,59 @@ describe('closing and opening the app', () => {
     expect(unwrap(await reopened.service.getState())).toMatchObject({ mailboxes: [], reports: [], enabled: false })
   })
 
+  it('deletes nothing and asks to connect again when the settings cannot be read', async () => {
+    const bench = await createConnected()
+    const netease = await bench.connect('netease')
+    bench.servers.netease.options.mails = [mailFrom(1, new Date(bench.clock.getTime() - HOUR), { subject: '网易的信' })]
+    const before = await bench.accept()
+    await bench.service.dispose()
+    bench.disk.isProfileLost = true
+
+    let reopened = await createMailBench({ disk: bench.disk, now: bench.clock, servers: bench.servers })
+    expect(unwrap(await reopened.service.getState())).toMatchObject({ mailboxes: [], enabled: false, settingsLost: true, reports: [{ reportId: before.reportId }] })
+    await reopened.advance(HOUR)
+    expect(await reopened.latest()).toEqual(before)
+
+    // 重新连上 QQ，还没同意就又重开了一次：网易那边的信照样在。
+    await reopened.connect()
+    await reopened.service.dispose()
+    reopened = await createMailBench({ disk: bench.disk, now: reopened.clock, servers: bench.servers })
+    expect(unwrap(await reopened.service.getState())).toMatchObject({ mailboxes: [{ providerId: 'qq' }], enabled: false, settingsLost: true })
+    expect((await reopened.latest()).items).toHaveLength(3)
+
+    // 同一个地址认得出来：整理过的信不重列，也不再发一次。
+    expect((await reopened.accept()).items.map(({ subject }) => subject).sort()).toEqual(['网易的信', '茶杯 1', '茶杯 2'])
+    expect(reopened.model.calls).toEqual([])
+    expect(unwrap(await reopened.service.getState())).toMatchObject({ enabled: true, settingsLost: false })
+    const old = (await reopened.latest()).items.find(({ subject }) => subject === '网易的信')!
+    expect(old.mailboxId).toBe(netease)
+    unwrap(await reopened.service.draftReply({ reportId: (await reopened.latest()).reportId, mailId: old.mailId, source: { instruction: '好的' } }))
+
+    const { mailboxes } = unwrap(await reopened.service.getState())
+    expect(unwrap(await reopened.service.disconnectMailbox({ mailboxId: mailboxes[0]!.mailboxId }))).toMatchObject({ reports: [], settingsLost: false })
+    for (const subject of ['网易的信', '茶杯']) expect(diskText(reopened)).not.toContain(subject)
+  })
+
+  it('takes the old mail of a lost mailbox away once the same provider is disconnected', async () => {
+    const bench = await createConnected()
+    bench.servers.netease.options.mails = [mailFrom(1, new Date(bench.clock.getTime() - HOUR), { subject: '网易的信' })]
+    await bench.connect('netease')
+    await bench.accept()
+    await bench.service.dispose()
+    bench.disk.isProfileLost = true
+    const reopened = await createMailBench({ disk: bench.disk, now: bench.clock, servers: bench.servers })
+    await reopened.connect()
+    const icloud = await reopened.connect('icloud')
+    unwrap(await reopened.service.disconnectMailbox({ mailboxId: icloud }))
+    expect((await reopened.latest()).items).toHaveLength(3)
+    // 换了一个网易地址连，断开以后旧地址的信也不留。
+    const { mailboxId } = unwrap(await reopened.service.connectMailbox({ providerId: 'netease', address: 'other@163.com', credential }))
+    await reopened.settle()
+    unwrap(await reopened.service.disconnectMailbox({ mailboxId }))
+    expect((await reopened.latest()).items.map(({ subject }) => subject)).toEqual(['茶杯 1', '茶杯 2'])
+    expect(diskText(reopened)).not.toContain('网易的信')
+  })
+
   it('tries again instead of starting empty when the disk could not be read', async () => {
     const bench = await createConnected()
     await bench.accept()

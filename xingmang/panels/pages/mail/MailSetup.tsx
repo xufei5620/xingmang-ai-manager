@@ -49,11 +49,23 @@ const samples = [
   { letter: 'M', color: '#e6e2f4', title: '杂志申请刊登茶碗照片', name: 'Mia Keller', when: '1 月 5 日前', urgent: false },
 ]
 
-function ChooseStep({ sampleDay, onChoose }: { sampleDay: { monthDay: string; weekday: string }; onChoose(id: MailProviderId): void }) {
+/** 存着的设置读不出来了：每日汇报已经停了，不说的话客户只会觉得邮箱自己不见了。 */
+function LostNotice({ title, text }: { title: string; text: string }) {
+  return <div className="mail-notice mail-lost" role="status"><div><Icon name="unplug" size={21} /><div><b>{title}</b><span>{text}</span></div></div></div>
+}
+
+interface ChooseStepProps {
+  sampleDay: { monthDay: string; weekday: string }
+  state: MailData['state']
+  onChoose(id: MailProviderId): void
+}
+
+function ChooseStep({ sampleDay, state, onChoose }: ChooseStepProps) {
   return (
     <div className="mail-choose">
       <h1>每天一份邮件汇报</h1>
       <p>自动整理待回复和即将到期的邮件。仅读取，不会代发或删除。</p>
+      {state.settingsLost && <LostNotice title="请重新连接邮箱" text={`邮箱设置无法读取，每日汇报已停止。${state.reports.length > 0 ? '以前的汇报仍在本机，重新开始后可查看。' : ''}`} />}
       <div className="mail-providers">
         {mailProviderIds.map((id) => <button key={id} type="button" className="mail-card" onClick={() => onChoose(id)}><MailLogo providerId={id} size={44} /><b>{mailProviderNames[id]}</b></button>)}
       </div>
@@ -184,7 +196,7 @@ function ModelPicker({ data, actions }: Pick<MailSetupProps, 'data' | 'actions'>
 }
 
 function PrivacyStep({ data, actions, onView, onLeave }: MailSetupProps) {
-  const { settings, frequentSenders, aiOptions } = data.state
+  const { settings, frequentSenders, aiOptions, settingsLost } = data.state
   const model = aiOptions.find(({ family, available }) => family === settings.aiFamily && available)
   const [dailyTime, changeDailyTime] = useSentValue(settings.dailyTime, actions.setDailyTime)
   const [starting, setStarting] = useState(false)
@@ -202,7 +214,8 @@ function PrivacyStep({ data, actions, onView, onLeave }: MailSetupProps) {
       <section>
         <h1>隐私过滤</h1>
         <p>已过滤的邮件不会发送给 AI，汇报中仅显示数量。</p>
-        <PrivacyFilters settings={settings} senders={frequentSenders} onFilteredChange={actions.setFiltered} onSenderBlocked={actions.setSenderBlocked} onKeywordsChange={actions.setKeywords} />
+        {settingsLost && <LostNotice title="请重新设置过滤" text="以前指定的发件人和关键词无法读取。" />}
+        <PrivacyFilters settings={settings} senders={frequentSenders} showKeywords={settingsLost} onFilteredChange={actions.setFiltered} onSenderBlocked={actions.setSenderBlocked} onKeywordsChange={actions.setKeywords} />
       </section>
       <div className="mail-card mail-start">
         <img src={mailboxPicture} alt="" />
@@ -234,7 +247,7 @@ export function MailSetup(props: MailSetupProps) {
       <div className="mail-setup">
         <div className="mail-setup-back">{canGoBack && <IconButton icon="chevron-left" iconSize={20} label="返回" onClick={goBack} />}</div>
         <Steps current={view.step} />
-        {view.step === 'choose' && <ChooseStep sampleDay={describeDay(localDate(data.now))} onChoose={(providerId) => onView({ ...view, step: 'credential', providerId })} />}
+        {view.step === 'choose' && <ChooseStep sampleDay={describeDay(localDate(data.now))} state={data.state} onChoose={(providerId) => onView({ ...view, step: 'credential', providerId })} />}
         {view.step === 'credential' && <CredentialStep key={view.providerId} {...props} />}
         {view.step === 'privacy' && <PrivacyStep {...props} />}
       </div>

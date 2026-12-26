@@ -2,7 +2,7 @@ import type { MailAiFamily, MailReportStatus } from '../ui-bridge/core/mail-cont
 import type { MailConnectionFailure } from './imap-session'
 import { countMailsWithinLimit, type MailConclusion, type MailModelFailure } from './mail-ai'
 import { resolveDeadline } from './mail-dates'
-import type { StoredConclusion, StoredFilteredMail, StoredMail, StoredReport } from './mail-records'
+import type { StoredConclusion, StoredFilteredMail, StoredMail, StoredReminder, StoredReport } from './mail-records'
 import { findBlockReason, type MailBlockReason, type MailRuleSettings } from './mail-rules'
 
 /** 一次整理里怎么合并、挑哪些发、结果怎么记，全是纯函数；写盘和发请求在 mail-service.ts。 */
@@ -179,6 +179,10 @@ export function adoptConclusions(report: StoredReport, analyzed: StoredReport): 
   const adopted = idsOf(report.mails.filter((mail) => mail.state !== 'done' && finished.has(mail.mailId)))
   if (adopted.size === 0) return report
   return settle(changeMails(report, adopted, (mail) => ({ ...mail, state: 'done', conclusion: finished.get(mail.mailId)?.conclusion ?? null })))
+}
+
+export function listMailboxIds(reports: readonly StoredReport[], reminders: readonly StoredReminder[]): ReadonlySet<string> {
+  return new Set([...reports.flatMap(({ mails, filtered, failedMailboxIds }) => [...[...mails, ...filtered].map(({ mailboxId }) => mailboxId), ...failedMailboxIds]), ...reminders.map(({ mailboxId }) => mailboxId)])
 }
 
 /** 断开邮箱：它的信从每份汇报里拿走，返回 null 是这份已经没有内容了。 */

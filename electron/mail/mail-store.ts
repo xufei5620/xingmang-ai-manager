@@ -24,6 +24,8 @@ export class MailStoreError extends Error {
 
 export interface StoredMailData {
   readonly profile: StoredProfile | null
+  /** 有这份设置，但解不开、读不懂。跟从来没连过邮箱不是一回事。 */
+  readonly isProfileLost: boolean
   readonly reports: readonly StoredReport[]
   readonly reminders: readonly StoredReminder[]
 }
@@ -32,7 +34,7 @@ export interface StoredMailData {
 export interface MailStore {
   /** 系统不能加密：什么都不写，只留在内存，退出就没了。 */
   readonly sessionOnly: boolean
-  /** 解不开、读不懂的当没有；硬盘读不出来就报错，不能当成空的又写回去。 */
+  /** 解不开、读不懂的汇报和提醒当没有，设置读不懂要说出来；硬盘读不出来就报错，不能当成空的又写回去。 */
   load(): Promise<StoredMailData>
   saveProfile(profile: StoredProfile): Promise<void>
   saveReport(report: StoredReport): Promise<void>
@@ -139,12 +141,12 @@ export function createMailStore(options: MailStoreOptions): MailStore {
   return {
     sessionOnly,
     load() {
-      if (sessionOnly) return Promise.resolve({ profile: null, reports: [], reminders: [] })
+      if (sessionOnly) return Promise.resolve({ profile: null, isProfileLost: false, reports: [], reminders: [] })
       return guard('邮件汇报读取失败', async () => {
         if (findReparseComponent(directory)) throw new MailStoreError('邮件汇报读取失败')
         const profile = await read(profileFile, MAX_PROFILE_BYTES, parseMailProfile)
         const reminders = await read(remindersFile, MAX_REMINDERS_BYTES, parseMailReminders)
-        return { profile: profile?.value ?? null, reports: await loadReports(), reminders: reminders?.value ?? [] }
+        return { profile: profile?.value ?? null, isProfileLost: profile !== null && profile.value === null, reports: await loadReports(), reminders: reminders?.value ?? [] }
       })
     },
     saveProfile: (profile) => write(profileFile, profile, MAX_PROFILE_BYTES, parseMailProfile),

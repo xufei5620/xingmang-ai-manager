@@ -165,7 +165,7 @@ export function MailReportPage({ data, report, mailId, actions, replyWork, onVie
               <div className="mail-banner">
                 <div><b>{day.monthDay}</b><span>{day.weekday}</span>{report.lateGeneratedAt && <em><Icon name="power" size={14} />{formatReceivedAt(report.lateGeneratedAt, now).split(' ').at(-1)} 补充生成</em>}</div>
                 <h1 aria-live="polite">{reportHeadline(report)}</h1>
-                {report.skippedCount > 0 && !running && <p>邮件较多，仅处理了最新的 {report.receivedCount} 封，另有 {report.skippedCount} 封未处理</p>}
+                {report.skippedCount > 0 && !running && <p>仅处理了最新的 {report.receivedCount} 封，另有 {report.skippedCount} 封未处理</p>}
               </div>
               {failed.map(({ mailboxId, providerId, health }) => (
                 <div key={mailboxId} className="mail-notice" role="status">

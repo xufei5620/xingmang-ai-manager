@@ -88,10 +88,12 @@ export interface FakeDisk {
   readonly files: Map<string, string>
   isBroken: boolean
   isEncrypted: boolean
+  /** 设置那一份在，但解不开。重新写过就又读得懂了。 */
+  isProfileLost: boolean
 }
 
 export function createFakeDisk(): FakeDisk {
-  return { files: new Map(), isBroken: false, isEncrypted: true }
+  return { files: new Map(), isBroken: false, isEncrypted: true, isProfileLost: false }
 }
 
 function createDiskStore(disk: FakeDisk, owner: string, isCurrent: () => boolean): MailStore {
@@ -116,9 +118,12 @@ function createDiskStore(disk: FakeDisk, owner: string, isCurrent: () => boolean
       await Promise.resolve()
       if (disk.isBroken) throw new MailStoreError('邮件汇报读取失败')
       const reports = [...disk.files.keys()].filter((name) => name.startsWith(`${owner}/reports/`)).map((name) => read(name.slice(owner.length + 1), parseMailReport)!)
-      return { profile: read('profile', parseMailProfile), reports, reminders: read('reminders', parseMailReminders) ?? [] }
+      return { profile: disk.isProfileLost ? null : read('profile', parseMailProfile), isProfileLost: disk.isProfileLost, reports, reminders: read('reminders', parseMailReminders) ?? [] }
     },
-    saveProfile: (profile) => write('profile', profile),
+    async saveProfile(profile) {
+      await write('profile', profile)
+      disk.isProfileLost = false
+    },
     saveReport: (report) => write(`reports/${report.reportId}`, report),
     removeReport: (reportId) => run(() => { disk.files.delete(`${owner}/reports/${reportId}`) }),
     saveReminders: (reminders) => reminders.length === 0 ? run(() => { disk.files.delete(`${owner}/reminders`) }) : write('reminders', { reminders }),

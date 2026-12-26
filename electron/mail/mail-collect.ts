@@ -33,6 +33,14 @@ export function openMailbox({ providerId, address, credential }: MailboxAccess, 
   return openMailSession({ host, loginNames: mailLoginNames(providerId, address), credential, needsClientId: mailProviders[providerId].needsClientId, ...connection })
 }
 
+/**
+ * 同一个地址每次连接都是同一个编号：设置读不懂、重新连接以后，以前整理过的信还认得出来，不会再列一遍、再扣一次费。
+ * 掺了账号，两个账号连同一个邮箱也对不上。
+ */
+export function createMailboxId(ownerKey: string, address: string): string {
+  return createHash('sha256').update(`mailbox\n${ownerKey}\n${address}`).digest('hex').slice(0, 32)
+}
+
 export function createMailId(mailboxId: string, uidValidity: string, uid: number): string {
   return createHash('sha256').update(`${mailboxId}\n${uidValidity}\n${uid}`).digest('hex').slice(0, 32)
 }

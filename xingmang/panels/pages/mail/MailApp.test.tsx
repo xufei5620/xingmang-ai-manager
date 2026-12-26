@@ -107,6 +107,16 @@ describe('MailApp', () => {
     expect(html).not.toContain('复制并打开邮箱')
   })
 
+  it('says that the settings were lost, and lets the customer fill in the words again before agreeing', () => {
+    const lost: MailAppState = { ...mailState, enabled: false, mailboxes: [], settingsLost: true }
+    expect(draw(reportView, { state: lost })).toContain('邮箱设置无法读取，每日汇报已停止。以前的汇报仍在本机，重新开始后可查看。')
+    expect(draw(reportView, { state: { ...lost, reports: [] } })).not.toContain('以前的汇报')
+    expect(draw(reportView, { state: { ...lost, settingsLost: false } })).not.toContain('无法读取')
+    const privacy = draw(reportView, { state: { ...lost, mailboxes: mailState.mailboxes } })
+    expect(privacy).toContain('请重新设置过滤')
+    expect(privacy).toContain('添加关键词')
+  })
+
   it('brings back the filled blanks and the unsent sentence of a mail opened again', () => {
     const replyWork = createReplyWorkStore()
     const pieces = toDraftPieces({ mailId: 'chen', source: { optionId: 'accept' }, chineseMeaning: null, parts: [{ kind: 'text', text: '单价 ' }, { kind: 'blank', blankId: 'price', blank: 'price', label: '价格' }] })
