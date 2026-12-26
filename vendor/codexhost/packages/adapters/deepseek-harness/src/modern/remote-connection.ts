@@ -477,6 +477,163 @@ export class ModernRemoteConnection {
     }
   }
 
+  /** Upload raw bytes as a Session-scoped staged file receipt for `session/prompt`. */
+  async uploadFileBinary(
+    sessionId: string,
+    bytes: Uint8Array,
+    name?: string,
+    signal?: AbortSignal,
+  ): Promise<string> {
+    if (signal?.aborted) {
+      throw new ModernRemoteConnectionError(
+        "cancelled",
+        "DeepSeek Harness file upload was cancelled before startup",
+      );
+    }
+    if (typeof sessionId !== "string" || sessionId.trim() === "" || sessionId.includes("\0")) {
+      throw new ModernRemoteConnectionError(
+        "protocolError",
+        "DeepSeek Harness Session id is invalid",
+      );
+    }
+    await this.connect();
+    const origin = this.#origin as URL;
+    const cookie = this.#cookie as string;
+    const timeout = AbortSignal.timeout(this.#unaryTimeoutMs);
+    const requestSignal = AbortSignal.any([
+      this.#lifetime.signal,
+      timeout,
+      ...(signal ? [signal] : []),
+    ]);
+    const url = new URL("/api/session/uploadFileBinary", origin);
+    url.searchParams.set("sessionId", sessionId);
+    if (name !== undefined && name.trim() !== "") {
+      url.searchParams.set("name", name.trim());
+    }
+    const body = new Uint8Array(bytes.byteLength);
+    body.set(bytes);
+    let response: Response;
+    try {
+      requestSignal.throwIfAborted();
+      response = await this.#dependencies.fetch(url, {
+        method: "POST",
+        redirect: "manual",
+        headers: {
+          "content-type": "application/octet-stream",
+          cookie,
+        },
+        body,
+        signal: requestSignal,
+      });
+    } catch (error) {
+      if (signal?.aborted) {
+        throw new ModernRemoteConnectionError(
+          "cancelled",
+          "DeepSeek Harness file upload was cancelled",
+        );
+      }
+      if (this.#fault) throw this.#fault;
+      if (timeout.aborted) {
+        throw new ModernRemoteConnectionError(
+          "unavailable",
+          "DeepSeek Harness file upload timed out",
+        );
+      }
+      throw this.#transportFailure("File upload failed", error);
+    }
+    if (response.status === 401 || response.status === 403) {
+      await cancelResponse(response);
+      throw new ModernRemoteConnectionError(
+        "authenticationRequired",
+        "DeepSeek Harness Web authentication is no longer valid",
+      );
+    }
+    if (response.status >= 300 && response.status < 400) {
+      await cancelResponse(response);
+      throw new ModernRemoteConnectionError(
+        "protocolError",
+        "DeepSeek Harness file upload returned an unexpected redirect",
+      );
+    }
+    if (!response.ok) {
+      await cancelResponse(response);
+      throw new ModernRemoteConnectionError(
+        "unavailable",
+        `DeepSeek Harness file upload failed with HTTP ${String(response.status)}`,
+      );
+    }
+    const mediaType = response.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
+    if (mediaType !== "application/json") {
+      await cancelResponse(response);
+      throw new ModernRemoteConnectionError(
+        "protocolError",
+        "DeepSeek Harness file upload returned a non-JSON response",
+      );
+    }
+    let parsed: unknown;
+    try {
+      parsed = await readBoundedJson(response, this.#maxHttpResponseBytes);
+    } catch (error) {
+      if (signal?.aborted) {
+        throw new ModernRemoteConnectionError(
+          "cancelled",
+          "DeepSeek Harness file upload was cancelled",
+        );
+      }
+      if (this.#fault) throw this.#fault;
+      if (timeout.aborted) {
+        throw new ModernRemoteConnectionError(
+          "unavailable",
+          "DeepSeek Harness file upload timed out",
+        );
+      }
+      if (error instanceof BoundedResponseProtocolError) {
+        throw new ModernRemoteConnectionError(
+          "protocolError",
+          `DeepSeek Harness file upload returned an invalid response: ${error.message}`,
+        );
+      }
+      throw this.#transportFailure("File upload response body failed", error);
+    }
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      throw new ModernRemoteConnectionError(
+        "protocolError",
+        "DeepSeek Harness file upload returned an invalid payload",
+      );
+    }
+    const record = parsed as Record<string, unknown>;
+    if (record.ok === false) {
+      const errObj =
+        typeof record.error === "object" && record.error !== null && !Array.isArray(record.error)
+          ? (record.error as Record<string, unknown>)
+          : undefined;
+      const code = typeof errObj?.code === "string" ? errObj.code : "unavailable";
+      const message =
+        typeof errObj?.message === "string"
+          ? errObj.message
+          : "DeepSeek Harness file upload failed";
+      throw new ModernRemoteConnectionError("unavailable", message, code, {
+        code,
+        message,
+        details: {},
+      });
+    }
+    if (
+      record.ok !== true ||
+      typeof record.value !== "object" ||
+      record.value === null ||
+      Array.isArray(record.value) ||
+      typeof (record.value as Record<string, unknown>).receiptId !== "string" ||
+      (record.value as Record<string, unknown>).receiptId === ""
+    ) {
+      throw new ModernRemoteConnectionError(
+        "protocolError",
+        "DeepSeek Harness file upload returned an invalid receipt",
+      );
+    }
+    return (record.value as { receiptId: string }).receiptId;
+  }
+
   /** DSH 015 flushes its live log before replying to the export route's HEAD request. */
   async flushSession(sessionId: string, signal?: AbortSignal): Promise<void> {
     if (signal?.aborted) {

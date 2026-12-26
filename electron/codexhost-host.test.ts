@@ -1353,4 +1353,507 @@ describe('codexhost-host', () => {
       }, 'win32')?.toLowerCase()).toBe(fs.realpathSync.native(userBash).toLowerCase())
     }
   })
+
+  it('sanitizes reasoning channel, callId, questionRequest/respondQuestion, usage without zero-fill, and enforces allowedAttachmentDir containment (2681)', async () => {
+    const appRoot = makeTempDir('codexhost-2681-app-')
+    const stateDir = makeTempDir('codexhost-2681-state-')
+    const workDir = makeTempDir('codexhost-2681-ws-')
+    const attachDir = makeTempDir('codexhost-2681-att-')
+    const outsideDir = makeTempDir('codexhost-2681-out-')
+    fs.mkdirSync(path.join(appRoot, 'dist-codexhost'), { recursive: true })
+    fs.writeFileSync(path.join(appRoot, 'dist-codexhost', 'worker.cjs'), '// stub\n', 'utf8')
+    const validImg = path.join(attachDir, 'shot.png')
+    const escapedFile = path.join(outsideDir, 'secret.txt')
+    fs.writeFileSync(validImg, 'png-bytes', 'utf8')
+    fs.writeFileSync(escapedFile, 'nope', 'utf8')
+
+    const fakeClaude = path.join(appRoot, 'fake-claude.exe')
+    fs.writeFileSync(fakeClaude, 'stub', 'utf8')
+
+    const events: CodexhostHostEvent[] = []
+    let currentChild: MockUtilityChild | null = null
+
+    const host = createCodexhostHost({
+      appRoot,
+      stateDir,
+      windowsCliExecution: { mode: 'same-user', elapsedMs: 1, highIntegrity: false },
+      resolveClaudeCommand: async () => ({
+        executable: fakeClaude,
+        argv: [],
+      }),
+      forkWorker: () => {
+        const child = new MockUtilityChild(52681)
+        currentChild = child
+        const originalPost = child.postMessage.bind(child)
+        child.postMessage = (msg: unknown) => {
+          originalPost(msg)
+          const req = msg as Record<string, unknown>
+          if (req.type === 'open' || req.type === 'resume') {
+            queueMicrotask(() => child.emitWorkerMessage({
+              type: 'done',
+              requestId: req.id,
+              command: req.type,
+              sessionId: req.sessionId,
+              result: {
+                sessionId: req.sessionId,
+                engine: req.engine,
+                profile: req.profile ?? 'default',
+                sessionScope: req.sessionScope,
+                vendorSessionId: 'native-dsh-1',
+                effectiveModel: 'xingmang-gateway/deepseek-chat',
+                effectivePermissionModeId: req.permissionMode,
+              },
+            }))
+          } else if (req.type === 'send') {
+            queueMicrotask(() => {
+              child.emitWorkerMessage({
+                type: 'textDelta',
+                sessionId: req.sessionId,
+                requestId: req.id,
+                turnId: 'turn-1',
+                channel: 'reasoning',
+                delta: 'thinking step',
+              })
+              child.emitWorkerMessage({
+                type: 'approvalRequest',
+                approvalId: 'apr-2681',
+                sessionId: req.sessionId,
+                requestId: req.id,
+                toolName: 'edit',
+                callId: 'call-1-sk-secret999',
+                arguments: { file_path: 'a.txt' },
+                summary: 'Edit a.txt',
+                source: 'adapter',
+              })
+              child.emitWorkerMessage({
+                type: 'questionRequest',
+                questionId: 'q-2681',
+                sessionId: req.sessionId,
+                requestId: req.id,
+                turnId: 'turn-1',
+                title: '选择方案',
+                questions: [
+                  {
+                    id: 'q1',
+                    type: 'choice',
+                    prompt: 'Choose one',
+                    options: [{ value: 'A', label: 'Plan A' }],
+                    multiple: false,
+                    allowOther: false,
+                    optional: false,
+                  },
+                ],
+              })
+              // Invalid/empty usage events must be dropped, never filled with 0
+              child.emitWorkerMessage({
+                type: 'usage',
+                sessionId: req.sessionId,
+                requestId: req.id,
+                turnId: 'turn-1',
+                usage: {},
+              })
+              child.emitWorkerMessage({
+                type: 'usage',
+                sessionId: req.sessionId,
+                requestId: req.id,
+                turnId: 'turn-1',
+                usage: { inputTokens: Number.NaN, outputTokens: 5 },
+              })
+              child.emitWorkerMessage({
+                type: 'usage',
+                sessionId: req.sessionId,
+                requestId: req.id,
+                turnId: 'turn-1',
+                usage: { inputTokens: -1 },
+              })
+              child.emitWorkerMessage({
+                type: 'usage',
+                sessionId: req.sessionId,
+                requestId: req.id,
+                turnId: 'turn-1',
+                usage: { inputTokens: 120, outputTokens: 45 },
+              })
+              child.emitWorkerMessage({
+                type: 'done',
+                requestId: req.id,
+                command: 'send',
+                sessionId: req.sessionId,
+                result: {
+                  sessionId: req.sessionId,
+                  turnId: 'turn-1',
+                  text: 'done',
+                  usage: { inputTokens: 120, outputTokens: 45 },
+                },
+              })
+            })
+          } else if (req.type === 'respondQuestion') {
+            queueMicrotask(() => child.emitWorkerMessage({
+              type: 'done',
+              requestId: req.id,
+              command: 'respondQuestion',
+              result: { questionId: req.questionId, cancelled: req.cancelled === true },
+            }))
+          } else if (req.type === 'close') {
+            queueMicrotask(() => {
+              child.emitWorkerMessage({
+                type: 'done',
+                requestId: req.id,
+                command: 'close',
+                ...(req.sessionId ? { sessionId: req.sessionId } : {}),
+              })
+              if (!req.sessionId) child.emit('exit', 0)
+            })
+          }
+        }
+        queueMicrotask(() => child.emitWorkerMessage({ type: 'ready', pid: child.pid }))
+        return child
+      },
+      platform: 'win32',
+    })
+
+    const unsub = host.subscribe((ev) => { events.push(ev) })
+    try {
+      await expect(host.open({
+        sessionId: 'bad-rel-att',
+        engine: 'claude',
+        cwd: workDir,
+        allowedAttachmentDir: 'relative/attachments',
+      })).rejects.toMatchObject({ code: 'pathUnsafe' })
+
+      const opened = await host.open({
+        sessionId: 'sess-2681-host',
+        engine: 'claude',
+        cwd: workDir,
+        sessionScope: 'home',
+        permissionMode: 'read-only',
+        apiKey: 'sk-secret999',
+        allowedAttachmentDir: attachDir,
+      })
+      expect(opened.vendorSessionId).toBe('native-dsh-1')
+
+      // Escaping attachment rejected on host side before posting worker command
+      await expect(host.send({
+        sessionId: 'sess-2681-host',
+        text: 'escape',
+        attachments: [{ type: 'file', path: escapedFile, mimeType: 'text/plain' }],
+      })).rejects.toMatchObject({ code: 'pathUnsafe' })
+
+      // Unknown session attachment dir rejected on host side
+      await expect(host.send({
+        sessionId: 'sess-no-dir',
+        text: 'escape',
+        attachments: [{ type: 'image', path: validImg, mimeType: 'image/png' }],
+      })).rejects.toMatchObject({ code: 'pathUnsafe' })
+
+      const sent = await host.send({
+        sessionId: 'sess-2681-host',
+        text: 'ok',
+        attachments: [{ type: 'image', path: validImg, mimeType: 'image/png', name: 'shot.png' }],
+        model: 'deepseek-chat',
+        thinkingOptionId: 'high',
+        permissionMode: 'workspace-write',
+      })
+      expect(sent.usage).toEqual({ inputTokens: 120, outputTokens: 45 })
+
+      const qRes = await host.respondQuestion({
+        questionId: 'q-2681',
+        answers: { q1: ['A'] },
+      })
+      expect(qRes).toEqual({ questionId: 'q-2681', cancelled: false })
+
+      const deltaEv = events.find((e) => e.type === 'textDelta')
+      expect(deltaEv).toMatchObject({ type: 'textDelta', channel: 'reasoning', delta: 'thinking step' })
+      const apprEv = events.find((e) => e.type === 'approvalRequest')
+      expect(apprEv?.type === 'approvalRequest' && apprEv.callId).toBeTruthy()
+      expect(apprEv?.type === 'approvalRequest' && apprEv.callId?.includes('sk-secret999')).toBe(false)
+      const qEv = events.find((e) => e.type === 'questionRequest')
+      expect(qEv).toMatchObject({ type: 'questionRequest', questionId: 'q-2681', title: '选择方案' })
+      const usageEvents = events.filter((e) => e.type === 'usage')
+      expect(usageEvents).toHaveLength(1)
+      expect(usageEvents[0]).toMatchObject({ type: 'usage', usage: { inputTokens: 120, outputTokens: 45 } })
+
+      await host.close('sess-2681-host')
+      // Closing removes session attachment dir mapping
+      await expect(host.send({
+        sessionId: 'sess-2681-host',
+        text: 'after-close',
+        attachments: [{ type: 'image', path: validImg, mimeType: 'image/png' }],
+      })).rejects.toMatchObject({ code: 'pathUnsafe' })
+    } finally {
+      unsub()
+      await host.dispose().catch(() => undefined)
+      void currentChild
+    }
+  })
+
+  it('2681-15/16/17 & Small-2: forwards sessionClosed/interactionClosed, releases session resources, passes thinkingOptionId=null, and enforces forceTerminateSession', async () => {
+    const { appRoot, stateDir, workDir } = createFixtureDirs()
+    const attachDir = path.join(workDir, 'att-session')
+    fs.mkdirSync(attachDir, { recursive: true })
+    const validImg = path.join(attachDir, 'a.png')
+    fs.writeFileSync(validImg, 'png-bytes', 'utf8')
+    const fakeNode = path.join(workDir, 'fake-node.exe')
+    const fakeDsh = path.join(workDir, 'fake-dsh.mjs')
+    fs.writeFileSync(fakeNode, 'stub', 'utf8')
+    fs.writeFileSync(fakeDsh, '// stub\n', 'utf8')
+
+    let childRef: MockUtilityChild | null = null
+    let killBehavior: 'succeed' | 'throw' | 'still-alive' = 'succeed'
+    let inspectAlive = true
+    const killCalls: number[] = []
+    const events: CodexhostHostEvent[] = []
+
+    const host = createCodexhostHost({
+      appRoot,
+      stateDir,
+      windowsCliExecution: { mode: 'same-user', elapsedMs: 1, highIntegrity: false },
+      inspectProcessIdentity: async (pid) => ({
+        pid,
+        exists: inspectAlive,
+        commandLine: pid === 91001 ? 'dsh.exe --session s1' : 'other.exe',
+      }),
+      killTrackedChild: async (entry) => {
+        killCalls.push(entry.pid)
+        if (killBehavior === 'throw') {
+          throw new Error('kill blocked')
+        }
+        if (killBehavior === 'succeed') {
+          inspectAlive = false
+        }
+      },
+      forkWorker: () => {
+        const child = new MockUtilityChild(90001)
+        childRef = child
+        child.postMessage = (msg: unknown) => {
+          child.sentMessages.push(msg)
+          const req = msg as Record<string, unknown>
+          if (req.type === 'open') {
+            queueMicrotask(() => {
+              child.emitWorkerMessage({
+                type: 'childProcess',
+                phase: 'spawned',
+                pid: 91001,
+                engine: 'deepseek',
+                detached: true,
+                command: 'dsh.exe',
+                startedAtMs: 1_000,
+                sessionId: req.sessionId,
+              })
+              child.emitWorkerMessage({
+                type: 'done',
+                requestId: req.id,
+                command: 'open',
+                sessionId: req.sessionId,
+                result: { sessionId: req.sessionId, engine: 'deepseek', profile: 'default' },
+              })
+            })
+          } else if (req.type === 'send') {
+            queueMicrotask(() => child.emitWorkerMessage({
+              type: 'done',
+              requestId: req.id,
+              command: 'send',
+              sessionId: req.sessionId,
+              result: { sessionId: req.sessionId, turnId: 't-1', text: 'ok' },
+            }))
+          }
+        }
+        queueMicrotask(() => child.emitReady())
+        return child
+      },
+      platform: 'win32',
+    })
+
+    const unsub = host.subscribe((ev) => { events.push(ev) })
+    try {
+      await host.open({
+        sessionId: 'sess-host-r3',
+        engine: 'deepseek',
+        cwd: workDir,
+        sessionScope: 'home',
+        permissionMode: 'read-only',
+        allowedAttachmentDir: attachDir,
+        harnessLaunch: { nodeExecutable: fakeNode, entrypoint: fakeDsh },
+      })
+
+      // Small-2: null thinkingOptionId is preserved in wire message rather than dropped
+      await host.send({
+        sessionId: 'sess-host-r3',
+        text: 'reset effort',
+        thinkingOptionId: null,
+      })
+      const sendMsg = childRef!.sentMessages.find((m) => (m as { type?: string }).type === 'send') as Record<string, unknown>
+      expect(sendMsg.thinkingOptionId).toBeNull()
+
+      // 2681-16: interactionClosed forwarded with sanitized reason
+      childRef!.emitWorkerMessage({
+        type: 'interactionClosed',
+        sessionId: 'sess-host-r3',
+        interactionId: 'int-1',
+        kind: 'approval',
+        approvalId: 'apr-1',
+        reason: 'expired by runtime',
+      })
+      await vi.waitFor(() => {
+        expect(events.some((e) => e.type === 'interactionClosed' && e.approvalId === 'apr-1')).toBe(true)
+      })
+
+      // 2681-17: forceTerminateSession rejects when kill throws or process still exists, succeeds when gone
+      killBehavior = 'throw'
+      await expect(host.forceTerminateSession('sess-host-r3')).rejects.toThrow()
+      killBehavior = 'still-alive'
+      inspectAlive = true
+      await expect(host.forceTerminateSession('sess-host-r3')).rejects.toThrow()
+      killBehavior = 'succeed'
+      await host.forceTerminateSession('sess-host-r3')
+      expect(killCalls).toContain(91001)
+
+      // 2681-15: sessionClosed evicts activeSessions & sessionAttachmentDirs
+      await host.open({
+        sessionId: 'sess-host-closed',
+        engine: 'deepseek',
+        cwd: workDir,
+        sessionScope: 'home',
+        permissionMode: 'read-only',
+        allowedAttachmentDir: attachDir,
+        harnessLaunch: { nodeExecutable: fakeNode, entrypoint: fakeDsh },
+      })
+      expect(host.getState().activeSessions).toContain('sess-host-closed')
+      childRef!.emitWorkerMessage({
+        type: 'sessionClosed',
+        sessionId: 'sess-host-closed',
+        reason: 'faulted',
+        code: 'processExited',
+        message: 'DSH crashed cleanly',
+      })
+      await vi.waitFor(() => {
+        expect(events.some((e) => e.type === 'sessionClosed' && e.sessionId === 'sess-host-closed')).toBe(true)
+      })
+      await vi.waitFor(() => {
+        expect(host.getState().activeSessions).not.toContain('sess-host-closed')
+      })
+      await expect(host.send({
+        sessionId: 'sess-host-closed',
+        text: 'after sessionClosed',
+        attachments: [{ type: 'image', path: validImg, mimeType: 'image/png' }],
+      })).rejects.toMatchObject({ code: 'pathUnsafe' })
+    } finally {
+      unsub()
+      await host.dispose().catch(() => undefined)
+    }
+  })
+
+  it('2681-23: forceTerminateSession distinguishes unknown/timeout from confirmed exit, retries once, preserves tracking on failure, and checks Darwin ps exits', async () => {
+    const { interpretDarwinPsOutput } = await import('./codexhost-host')
+
+    // Darwin ps interpretation: only clean exit (null error or exit code 1 with empty stderr) means process does not exist;
+    // timeout (killed/signal), spawn errors, or stderr must return null (unknown).
+    expect(interpretDarwinPsOutput(1234, null, '', '')).toEqual({ pid: 1234, exists: false })
+    expect(interpretDarwinPsOutput(1234, { code: 1, killed: false, signal: null }, '', '')).toEqual({ pid: 1234, exists: false })
+    expect(interpretDarwinPsOutput(1234, { code: null, killed: true, signal: 'SIGTERM' }, '', '')).toBeNull()
+    expect(interpretDarwinPsOutput(1234, { code: 'ENOENT' }, '', '')).toBeNull()
+    expect(interpretDarwinPsOutput(1234, { code: 2 }, '', 'ps: invalid')).toBeNull()
+
+    const { appRoot, stateDir, workDir } = createFixtureDirs()
+    const attachDir = path.join(workDir, 'att-session-2681-23')
+    fs.mkdirSync(attachDir, { recursive: true })
+    const fakeNode = path.join(workDir, 'fake-node.exe')
+    const fakeDsh = path.join(workDir, 'fake-dsh.mjs')
+    fs.writeFileSync(fakeNode, 'stub', 'utf8')
+    fs.writeFileSync(fakeDsh, '// stub\n', 'utf8')
+
+    const startedAtMs = Date.now()
+    let mode: 'empty' | 'timeout' | 'retry-then-hit' | 'confirmed-gone' = 'empty'
+    let inspectCalls = 0
+    const killedPids: number[] = []
+
+    const host = createCodexhostHost({
+      appRoot,
+      stateDir,
+      platform: 'win32',
+      windowsCliExecution: { mode: 'same-user', elapsedMs: 1, highIntegrity: false },
+      inspectProcessIdentity: async (pid) => {
+        inspectCalls += 1
+        if (mode === 'empty') return null
+        if (mode === 'timeout') throw new Error('ps inspect timeout')
+        if (mode === 'retry-then-hit') {
+          if (inspectCalls === 1) return null
+          return { pid, exists: true, startTimeId: String(startedAtMs), commandLine: 'dsh.exe --session s2' }
+        }
+        return { pid, exists: false }
+      },
+      killTrackedChild: async (entry) => {
+        killedPids.push(entry.pid)
+        mode = 'confirmed-gone'
+      },
+      forkWorker: () => {
+        const child = new MockUtilityChild(90002)
+        child.postMessage = (msg: unknown) => {
+          child.sentMessages.push(msg)
+          const req = msg as { type: string; id: string; sessionId?: string }
+          if (req.type === 'open') {
+            queueMicrotask(() => {
+              child.emitWorkerMessage({
+                type: 'childProcess',
+                phase: 'spawned',
+                pid: 92001,
+                engine: 'deepseek',
+                detached: true,
+                command: 'dsh.exe',
+                startedAtMs,
+                sessionId: req.sessionId,
+              })
+              child.emitWorkerMessage({
+                type: 'done',
+                requestId: req.id,
+                command: 'open',
+                sessionId: req.sessionId,
+                result: { sessionId: req.sessionId, engine: 'deepseek', profile: 'default' },
+              })
+            })
+          }
+        }
+        queueMicrotask(() => child.emitReady())
+        return child
+      },
+    })
+
+    try {
+      await host.open({
+        sessionId: 'sess-2681-23',
+        engine: 'deepseek',
+        cwd: workDir,
+        sessionScope: 'home',
+        permissionMode: 'read-only',
+        allowedAttachmentDir: attachDir,
+        harnessLaunch: { nodeExecutable: fakeNode, entrypoint: fakeDsh },
+      })
+
+      // 1. Query returns empty (null) -> retries once, still null -> throws AND preserves record
+      mode = 'empty'
+      inspectCalls = 0
+      await expect(host.forceTerminateSession('sess-2681-23')).rejects.toThrow()
+      expect(inspectCalls).toBe(2)
+      expect(killedPids).toHaveLength(0)
+
+      // 2. Query times out / throws -> retries once, still null -> throws AND preserves record
+      mode = 'timeout'
+      inspectCalls = 0
+      await expect(host.forceTerminateSession('sess-2681-23')).rejects.toThrow()
+      expect(inspectCalls).toBe(2)
+      expect(killedPids).toHaveLength(0)
+
+      // 3. Record was preserved -> next call fails first inspect, hits on retry, kills child & confirms gone
+      mode = 'retry-then-hit'
+      inspectCalls = 0
+      await host.forceTerminateSession('sess-2681-23')
+      expect(killedPids).toEqual([92001])
+
+      // Record is now cleaned up; subsequent call finds nothing to kill and resolves cleanly
+      inspectCalls = 0
+      await host.forceTerminateSession('sess-2681-23')
+      expect(inspectCalls).toBe(0)
+    } finally {
+      await host.dispose().catch(() => undefined)
+    }
+  })
 })

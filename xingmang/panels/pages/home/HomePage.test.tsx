@@ -1,12 +1,16 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
+import type { OpenFeatures } from '../../app/features'
 import { composerFolders, composerProviders, composerSelections, composerSkills, heroCities, heroPreferences, quickStartItems, recentWorks } from '../../fixtures/home'
+import { allFeatures, firstReleaseFeatures } from '../../fixtures/open-features'
+import { BackgroundMenu } from './BackgroundMenu'
 import type { ComposerProps } from './Composer'
+import { AddMenu, ProviderMenu } from './ComposerMenus'
 import { HomePage } from './HomePage'
 
 function doNothing() {}
 
-const composer: ComposerProps = {
+const composer: Omit<ComposerProps, 'openFeatures'> = {
   text: '',
   providers: composerProviders,
   providerId: 'deepseek',
@@ -39,9 +43,10 @@ const composer: ComposerProps = {
   onCompact: doNothing,
 }
 
-function render(composerChange: Partial<ComposerProps> = {}, works = recentWorks): string {
+function render(composerChange: Partial<ComposerProps> = {}, works = recentWorks, openFeatures: OpenFeatures = allFeatures): string {
   return renderToStaticMarkup(
     <HomePage
+      openFeatures={openFeatures}
       dark={false}
       now={new Date(2026, 11, 14, 12)}
       hero={heroPreferences}
@@ -57,6 +62,10 @@ function render(composerChange: Partial<ComposerProps> = {}, works = recentWorks
       onAllWorks={doNothing}
     />,
   )
+}
+
+function readRows(html: string): string[] {
+  return [...html.matchAll(/<span class="xm-nowrap">([^<]*)<\/span>/g)].map(([, label = '']) => label)
 }
 
 describe('home page', () => {
@@ -108,5 +117,38 @@ describe('home page', () => {
   it('leaves out recent works for a new customer', () => {
     expect(render()).toContain('最近作品')
     expect(render({}, [])).not.toContain('最近作品')
+  })
+
+  it('leaves out every way into something that is not open yet', () => {
+    const full = render()
+    expect(full).toContain('更多灵感')
+    expect(full).toContain('aria-label="语音输入"')
+    expect(full).toContain('home-cover-helpers')
+    const html = render({}, recentWorks, firstReleaseFeatures)
+    expect(html).not.toContain('更多灵感')
+    expect(html).not.toContain('aria-label="语音输入"')
+    expect(html).not.toContain('home-cover-helpers')
+    expect(html).toContain('全部<')
+    expect(render({}, recentWorks, new Set())).not.toContain('全部<')
+  })
+
+  it('still shows that it is listening, and what is already chosen, whatever is open', () => {
+    const html = render({ voice: { status: 'listening', elapsedSeconds: 5 }, desktopControl: 'on', chosenSkillIds: composerSkills.slice(0, 1).map(({ id }) => id) }, [], new Set())
+    expect(html).toContain('aria-label="正在听写"')
+    expect(html).toContain('移除 电脑操控')
+    expect(html).toContain(`移除 ${composerSkills[0]?.name}`)
+  })
+
+  it('keeps only files and the folder in the add menu until the rest is open', () => {
+    const menu = (openFeatures: OpenFeatures) => readRows(renderToStaticMarkup(<AddMenu {...composer} openFeatures={openFeatures} acceptsImages modelName="DeepSeek Flash" />))
+    expect(menu(allFeatures)).toEqual(['上传图片和文件', '工作文件夹', '使用技能', '电脑操控', '从灵感开始'])
+    expect(menu(firstReleaseFeatures)).toEqual(['上传图片和文件', '工作文件夹'])
+  })
+
+  it('offers neither a team switch without teamwork nor weather without any city to read it for', () => {
+    expect(renderToStaticMarkup(<ProviderMenu providers={composerProviders} selectedId="deepseek" onSelect={doNothing} />)).not.toContain('多 AI 分工')
+    const background = (cities: typeof heroCities) => renderToStaticMarkup(<BackgroundMenu preferences={heroPreferences} cities={cities} dark={false} onChange={doNothing} onUpload={doNothing} />)
+    expect(background(heroCities)).toContain('随天气变化')
+    expect(background([])).not.toContain('随天气变化')
   })
 })

@@ -81,12 +81,61 @@ export const DSH_DISABLED_PLUGIN_IDS = [
   "tool-workflow",
   "tool-plugin-manager",
   "tool-session-control",
+  // Host/provider retry executor: disable everywhere so zero retries happen on errors
+  "llm-retry",
   // Stock presets shipped by dsh-web-app
   "preset-standard",
   "preset-chat",
   "preset-ptc",
   "preset-minimal",
   "preset-cordis",
+] as const;
+
+export const DSH_NATIVE_WORKSPACE_DISABLED_PLUGIN_IDS = [
+  // Telemetry, product analytics, and user feedback
+  "session-telemetry-otel",
+  "otel",
+  "desktop-product-telemetry",
+  "product-analytics",
+  "message-feedback",
+  "command-feedback",
+  "ui-message-feedback",
+  // Folder instruction readers, skill discovery, plugin/package managers, HMR
+  "agent-instructions",
+  "skill-filesystem",
+  "skill",
+  "skill-office",
+  "office-kit",
+  "upstream-skills",
+  "plugin-manager",
+  "plugin-inventory",
+  "plugin-package-inventory-deepseek",
+  "plugin-recommendations",
+  "creation-recommendations",
+  "session-log-download",
+  "ui-deliverables",
+  "hmr",
+  "mcp-account",
+  // Background LLM title generation & extraneous UI/CUA/import plugins
+  "session-title-llm",
+  "deepseek-chat-import",
+  "cua-runtime",
+  "ui-cua",
+  "workspace-changes",
+  "schedule",
+  "ui-agent-preset",
+  "entry-customization",
+  "tool-skill",
+  "tool-plugin-manager",
+  "tool-plugin-market",
+  // Disable autonomous goal/schedule wakeup loops while keeping manual background jobs quiet
+  "goal",
+  "goal-round-driver",
+  "command-goal",
+  "tool-goal",
+  "tool-schedule",
+  // Disable retry executor so failures never silently retry
+  "llm-retry",
 ] as const;
 
 export const DSH_OFFICIAL_PLUGIN_IDS = [
@@ -120,12 +169,15 @@ export interface DeepSeekCompactionOptions {
   readonly maxTokens?: number;
 }
 
+export type DeepSeekIsolationMode = "xingmang-isolated" | "native-workspace";
+
 export interface DeepSeekCustomProviderModel {
   readonly id: string;
   readonly name?: string;
   readonly contextWindow?: number;
   readonly maxTokens?: number;
   readonly input?: readonly ("text" | "image")[];
+  readonly reasoningEfforts?: false | Readonly<Record<string, string | null>>;
 }
 
 export interface DeepSeekCustomProviderConfig {
@@ -137,6 +189,8 @@ export interface DeepSeekCustomProviderConfig {
 }
 
 export interface DeepSeekIsolationOptions {
+  readonly mode?: DeepSeekIsolationMode;
+  readonly platform?: NodeJS.Platform;
   readonly agentPreset?: string;
   readonly dshHomeDir?: string;
   readonly dshHomeRoot?: string;
@@ -194,7 +248,191 @@ function renderYamlDocument(rows: readonly unknown[]): string {
   return `${lines.join("\n")}\n`;
 }
 
+const VALID_THINKING_LEVELS = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+
+function validateReasoningEfforts(
+  modelId: string,
+  efforts: false | Readonly<Record<string, string | null>>,
+): false | Record<string, string | null> {
+  if (efforts === false) return false;
+  const entries = Object.entries(efforts);
+  if (entries.length === 0) {
+    throw new Error(`DeepSeek isolation model ${JSON.stringify(modelId)} has empty reasoningEfforts`);
+  }
+  const normalized: Record<string, string | null> = {};
+  let hasActiveLevel = false;
+  for (const [level, wire] of entries) {
+    if (!VALID_THINKING_LEVELS.has(level)) {
+      throw new Error(`DeepSeek isolation model ${JSON.stringify(modelId)} has invalid reasoning level ${JSON.stringify(level)}`);
+    }
+    if (level !== "off") hasActiveLevel = true;
+    if (wire === null) {
+      if (level !== "off") {
+        throw new Error(`DeepSeek isolation model ${JSON.stringify(modelId)} reasoningEfforts.${level} cannot be null`);
+      }
+      normalized[level] = null;
+    } else {
+      assertValidId(wire, `customProvider.model.reasoningEfforts.${level}`);
+      normalized[level] = wire;
+    }
+  }
+  if (!hasActiveLevel) {
+    throw new Error(`DeepSeek isolation model ${JSON.stringify(modelId)} reasoningEfforts needs at least one non-off level`);
+  }
+  return normalized;
+}
+
+const DEFAULT_NATIVE_PLAN_MODE_SECTION =
+  "You are in plan mode. Explore read-only and prepare a concrete implementation plan before making changes; do not mutate workspace files until the user approves the plan through exit_plan_mode or switches out of plan mode.";
+
+function buildNativeWorkspacePresetPlugins(
+  options: DeepSeekIsolationOptions,
+  systemPromptPrefix: string,
+  compactionConfig: Record<string, unknown>,
+  allowedTools: readonly string[],
+): unknown[] {
+  const platform = options.platform ?? process.platform;
+  const plugins: unknown[] = [
+    {
+      id: "persona",
+      name: "@deepseek-ai/dsh-persona",
+      config: { prefix: systemPromptPrefix },
+    },
+    {
+      id: "time-context",
+      name: "@deepseek-ai/dsh-time-context",
+    },
+    {
+      id: "tool-bash",
+      name: "@deepseek-ai/dsh-tool-bash",
+      disabled: platform === "win32",
+    },
+    {
+      id: "tool-pwsh",
+      name: "@deepseek-ai/dsh-tool-pwsh",
+      disabled: platform !== "win32",
+    },
+    {
+      id: "tool-fs",
+      name: "@deepseek-ai/dsh-tool-fs",
+    },
+    {
+      id: "tool-fs-search",
+      name: "@deepseek-ai/dsh-tool-fs-search",
+      config: { sampleOverCapGlobResults: false },
+    },
+    {
+      id: "tool-jobs",
+      name: "@deepseek-ai/dsh-tool-jobs",
+      config: { completionDelivery: "quiet" },
+    },
+    {
+      id: "planning",
+      name: "cordis:group",
+      group: true,
+      isolate: { planMode: true },
+      config: [
+        {
+          id: "plan-mode",
+          name: "@deepseek-ai/dsh-plan-mode",
+          config: { section: DEFAULT_NATIVE_PLAN_MODE_SECTION },
+        },
+      ],
+    },
+    {
+      id: "compaction",
+      name: "cordis:group",
+      group: true,
+      isolate: { compaction: true, toolResultPruner: true },
+      config: [
+        {
+          id: "compaction-basic",
+          name: "@deepseek-ai/dsh-compaction-basic",
+          config: compactionConfig,
+        },
+        {
+          id: "command-compact",
+          name: "@deepseek-ai/dsh-command-compact",
+        },
+        {
+          id: "tool-result-pruner",
+          name: "@deepseek-ai/dsh-compaction-tool-result-pruner",
+          config: { thresholdChars: 8192, headChars: 4096, tailChars: 1024 },
+        },
+      ],
+    },
+    {
+      id: "delegation",
+      name: "cordis:group",
+      group: true,
+      isolate: { workflowEngine: true },
+      config: [
+        {
+          id: "tool-subagent-control",
+          name: "@deepseek-ai/dsh-tool-subagent-control",
+          config: { interrupt: false },
+        },
+        {
+          id: "tool-subagent",
+          name: "@deepseek-ai/dsh-tool-subagent",
+          config: {
+            provider: "spawn",
+            toolName: "subagent",
+            modelSelection: true,
+            modelDiscovery: true,
+          },
+        },
+        {
+          id: "tool-subagent-fork",
+          name: "@deepseek-ai/dsh-tool-subagent",
+          config: { provider: "fork", toolName: "subagent_fork" },
+        },
+      ],
+    },
+    {
+      id: "tool-ask-user",
+      name: "@deepseek-ai/dsh-tool-ask-user",
+    },
+    {
+      id: "tool-todo",
+      name: "@deepseek-ai/dsh-tool-todo",
+      config: { allowParallelInProgress: true },
+    },
+    {
+      id: "tool-web",
+      name: "@deepseek-ai/dsh-tool-web",
+      config: { fetch: true, searchTimeoutMs: 60000 },
+    },
+    {
+      id: "present",
+      name: "@deepseek-ai/dsh-tool-present",
+    },
+    {
+      id: "tool-document",
+      name: "@deepseek-ai/dsh-tool-document",
+    },
+  ];
+  if (allowedTools.length > 0) {
+    plugins.push({
+      id: "tool-registry-native",
+      name: "@deepseek-ai/dsh-tool-registry-native",
+      config: { allow: allowedTools },
+    });
+  }
+  return plugins;
+}
+
+const STOCK_PRESET_OVERRIDES = [
+  { rowId: "preset-standard", id: "standard", order: 1 },
+  { rowId: "preset-chat", id: "chat", order: 2 },
+  { rowId: "preset-ptc", id: "ptc", order: 3 },
+  { rowId: "preset-minimal", id: "minimal", order: 4 },
+  { rowId: "preset-cordis", id: "cordis", order: 5 },
+] as const;
+
 export function buildDeepSeekIsolationPatchYaml(options: DeepSeekIsolationOptions = {}): string {
+  const mode: DeepSeekIsolationMode = options.mode ?? "xingmang-isolated";
+  const isNativeWorkspace = mode === "native-workspace";
   const agentPreset = options.agentPreset ?? XINGMANG_DSH_AGENT_PRESET;
   assertValidId(agentPreset, "agentPreset");
 
@@ -208,8 +446,11 @@ export function buildDeepSeekIsolationPatchYaml(options: DeepSeekIsolationOption
   const disableOfficial = options.disableOfficialDeepSeek ?? customProvider !== undefined;
 
   const patchRows: unknown[] = [];
+  const disabledPluginIds = isNativeWorkspace
+    ? DSH_NATIVE_WORKSPACE_DISABLED_PLUGIN_IDS
+    : DSH_DISABLED_PLUGIN_IDS;
 
-  for (const pluginId of DSH_DISABLED_PLUGIN_IDS) {
+  for (const pluginId of disabledPluginIds) {
     patchRows.push({ id: pluginId, disabled: true });
   }
   if (disableOfficial) {
@@ -219,11 +460,13 @@ export function buildDeepSeekIsolationPatchYaml(options: DeepSeekIsolationOption
   }
 
   // Override host-plane native tool registry and preset registry.
-  patchRows.push({
-    id: "tool-registry-native",
-    disabled: false,
-    config: { allow: allowedTools },
-  });
+  if (!isNativeWorkspace || allowedTools.length > 0) {
+    patchRows.push({
+      id: "tool-registry-native",
+      disabled: false,
+      config: { allow: allowedTools },
+    });
+  }
   patchRows.push({
     id: "agent-preset-registry",
     disabled: false,
@@ -275,12 +518,17 @@ export function buildDeepSeekIsolationPatchYaml(options: DeepSeekIsolationOption
     }
     const models = customProvider.models.map((entry) => {
       assertValidId(entry.id, "customProvider.model.id");
+      const reasoningEfforts =
+        entry.reasoningEfforts !== undefined
+          ? validateReasoningEfforts(entry.id, entry.reasoningEfforts)
+          : undefined;
       return {
         id: entry.id,
         ...(entry.name !== undefined ? { name: entry.name } : {}),
         ...(entry.contextWindow !== undefined ? { contextWindow: entry.contextWindow } : {}),
         ...(entry.maxTokens !== undefined ? { maxTokens: entry.maxTokens } : {}),
         input: entry.input ? [...entry.input] : ["text"],
+        ...(reasoningEfforts !== undefined ? { reasoningEfforts } : {}),
       };
     });
     inserts.push({
@@ -291,6 +539,7 @@ export function buildDeepSeekIsolationPatchYaml(options: DeepSeekIsolationOption
         api: customProvider.api,
         baseURL: customProvider.baseURL,
         ...(customProvider.apiKeyEnv ? { apiKeyEnv: customProvider.apiKeyEnv } : {}),
+        retryPolicy: { mode: "normal", maxRetries: 0 },
         models,
       },
     });
@@ -367,50 +616,80 @@ function resolveMcpToolCallTimeoutMs(value: number | undefined): number {
     }
   }
 
-  // Mount compaction-basic exclusively inside preset-xingmang so long sessions auto-compact
-  // via the exact same routed provider/model and API key while keeping host-plane globals off.
-  inserts.push({
-    id: `preset-${agentPreset}`,
-    name: "@deepseek-ai/dsh-agent-preset",
-    config: {
-      id: agentPreset,
-      order: 1,
-      plugins: [
-        {
-          id: "persona",
-          name: "@deepseek-ai/dsh-persona",
-          config: {
-            prefix: systemPromptPrefix,
-            complete: true,
-            includeRuntimeContext: false,
-          },
+  if (isNativeWorkspace) {
+    const nativePlugins = buildNativeWorkspacePresetPlugins(
+      options,
+      systemPromptPrefix,
+      resolveCompactionPluginConfig(options),
+      allowedTools,
+    );
+    // Override stock presets so resuming an official dsh session keeps working without loading project rules/skills.
+    for (const stock of STOCK_PRESET_OVERRIDES) {
+      patchRows.push({
+        id: stock.rowId,
+        disabled: false,
+        config: {
+          id: stock.id,
+          order: stock.order,
+          plugins: nativePlugins,
         },
-        {
-          id: "compaction",
-          name: "cordis:group",
-          group: true,
-          isolate: { compaction: true },
-          config: [
-            {
-              id: "compaction-basic",
-              name: "@deepseek-ai/dsh-compaction-basic",
-              config: resolveCompactionPluginConfig(options),
+      });
+    }
+    inserts.push({
+      id: `preset-${agentPreset}`,
+      name: "@deepseek-ai/dsh-agent-preset",
+      config: {
+        id: agentPreset,
+        order: 1,
+        plugins: nativePlugins,
+      },
+    });
+  } else {
+    // Mount compaction-basic exclusively inside preset-xingmang so long sessions auto-compact
+    // via the exact same routed provider/model and API key while keeping host-plane globals off.
+    inserts.push({
+      id: `preset-${agentPreset}`,
+      name: "@deepseek-ai/dsh-agent-preset",
+      config: {
+        id: agentPreset,
+        order: 1,
+        plugins: [
+          {
+            id: "persona",
+            name: "@deepseek-ai/dsh-persona",
+            config: {
+              prefix: systemPromptPrefix,
+              complete: true,
+              includeRuntimeContext: false,
             },
-          ],
-        },
-        {
-          id: "optional-working-directory-context",
-          name: "@deepseek-ai/dsh-working-directory-context",
-          config: { required: false },
-        },
-        {
-          id: "tool-registry-native",
-          name: "@deepseek-ai/dsh-tool-registry-native",
-          config: { allow: allowedTools },
-        },
-      ],
-    },
-  });
+          },
+          {
+            id: "compaction",
+            name: "cordis:group",
+            group: true,
+            isolate: { compaction: true },
+            config: [
+              {
+                id: "compaction-basic",
+                name: "@deepseek-ai/dsh-compaction-basic",
+                config: resolveCompactionPluginConfig(options),
+              },
+            ],
+          },
+          {
+            id: "optional-working-directory-context",
+            name: "@deepseek-ai/dsh-working-directory-context",
+            config: { required: false },
+          },
+          {
+            id: "tool-registry-native",
+            name: "@deepseek-ai/dsh-tool-registry-native",
+            config: { allow: allowedTools },
+          },
+        ],
+      },
+    });
+  }
 
   patchRows.push({ insert: inserts });
   return renderYamlDocument(patchRows);

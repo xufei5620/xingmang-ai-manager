@@ -108,6 +108,12 @@ export interface AccountSessionSnapshot {
   readonly expiredNotice: AccountSessionExpiredNotice | null
   readonly pendingTwoFactor: AccountPendingTwoFactorState | null
   readonly sessionOnly: boolean
+  /**
+   * 仅本次运行内存有效，重开软件为 false；为 true 时界面可引导调用
+   * `changePassword({ useResetTemporaryCredential: true, newPassword })`；
+   * 设好、换账号、退出后清零；重开后由改密码页提供「忘记当前密码」路径。
+   */
+  readonly pendingNewPasswordSetup: boolean
   readonly capabilities: AccountCapabilities
 }
 

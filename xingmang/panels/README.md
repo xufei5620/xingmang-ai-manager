@@ -27,7 +27,7 @@ npm run panels:compare -- --mockup ../mockup/design/1.0-mockup 登录1   # 只�
 
 | 目录 | 放什么 |
 |---|---|
-| `app/` | 窗口外框、左侧栏、账号菜单、消息、搜索、公告、重新登录 |
+| `app/` | 窗口外框、左侧栏、账号菜单、消息、搜索、公告、重新登录；开放了哪些（`features.ts`）、左侧栏有哪些入口（`navigation.ts`） |
 | `ui/` | 公用部件。不许引用 `app/`、`pages/` |
 | `pages/<页面>/` | 一页一个文件夹：画面、参数类型、纯逻辑、自己的样式 |
 | `styles/` | `tokens.css` 是颜色、阴影、字体的唯一出处；`ui.css`、`shell.css`、`dialog.css` 是公用样式 |
@@ -49,12 +49,15 @@ npm run panels:compare -- --mockup ../mockup/design/1.0-mockup 登录1   # 只�
 - 菜单用 `Popover`，弹窗用 `Dialog`，提示条用 `useToast`。它们已经管好焦点、Esc、点空白处关闭和盖住窗口按钮的问题，别自己再写一套。
 - 要客户做决定的弹窗不写 `closeOnScrim`；不能关的不给 `onClose`。
 - 每个只有图标的按钮都要有 `label`。
+- **没开放的入口不显示，不画成灰的，也不留着点了没反应。** 哪些开放由接主程序的那一层定一份名单（`app/features.ts` 的 `OpenFeatures`），同一份传给左侧栏、账号菜单、搜索和首页；名单里没写的一律当作没开放。新加一个会打开别处的入口，先在 `featureIds` 里给它一个编号，再用 `openFeatures.has(…)` 包住。
+- 名单只管入口，不管数据。功能没开放时，传进来的数据也要是关着的（例如 `teamworkEnabled` 传 `false`、`desktopControl` 传 `off`）；已经选上的技能、正在听写照样显示，因为界面显示的就是会发出去的。
+- 左侧栏的名字和先后在 `app/navigation.ts`，正式界面和预览都用这一份。以后开放了哪个，它直接出现在原来的位置。
 - 图标从 `ui/icon-data.ts` 取，缺了就在 `scripts/generate-icons.mjs` 里加名字重新生成，不要从 `lucide-react` 引：仓库里那一版有些图形不一样。
 
 ## 做一页的步骤
 
 1. 在 [`testing/mockup-pages.md`](testing/mockup-pages.md) 找到这一页的画面和界面稿里的源码文件。
-2. `testing/mockup-states.json` 已经写好 406 张画面各自怎么打开：`page` 是页面编号，`script` 是打开以后做的动作。
+2. `testing/mockup-states.json` 已经写好 504 张画面各自怎么打开：`page` 是页面编号，`script` 是打开以后做的动作。
 3. 建 `pages/<页面>/`，照首页分成画面、参数类型、纯逻辑、样式四份，示例数据放 `fixtures/`。
 4. 在 `preview/scenarios.ts` 用同一个画面名登记，写清点哪个按钮打开。软件一打开就要在的弹窗用 `dialog`、`panel`，不要只试点出来的那种。
 5. 跑比对。没通过就看 `--out` 文件夹里的“差别”图，红的地方就是不一样的。
