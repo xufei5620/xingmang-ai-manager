@@ -380,6 +380,35 @@ describe('automation service', () => {
     expect((await fixture.overview()).runs[0]).toMatchObject({ status: 'stopped', pendingRequestId: null, resume: 'continue' })
   })
 
+  it('leaves a customer who is approving one step after another alone, and comes back when they have left', async () => {
+    const { fixture } = await createWithTask()
+    await fixture.advanceTo(nine)
+    function wait(id: string) {
+      fixture.conversations.emit('conversation-1', { type: 'waiting', kind: 'confirmation', requestId: id, canRemember: false })
+      return fixture.settle()
+    }
+    for (let step = 1; step <= 12; step += 1) {
+      await wait(`command-${step}`)
+      expect((await fixture.overview())).toMatchObject({ attentionCount: 1, runs: [{ status: 'awaiting-confirmation', pendingRequestId: `command-${step}`, requestCount: 1 }] })
+      fixture.conversations.emit('conversation-1', { type: 'resolved' })
+      await fixture.settle()
+    }
+    await fixture.advanceTo(new Date(2026, 11, 26, 9, 5))
+    expect(fixture.notices).toMatchObject([{ kind: 'awaiting-confirmation', body: '有操作需要确认' }])
+    await wait('command-13')
+    await fixture.advanceTo(new Date(2026, 11, 26, 9, 5, 29))
+    expect(fixture.notices).toHaveLength(1)
+    await fixture.advanceTo(new Date(2026, 11, 26, 9, 5, 30))
+    expect(fixture.notices).toHaveLength(2)
+    await fixture.advanceTo(new Date(2026, 11, 26, 9, 30))
+    expect(fixture.notices).toHaveLength(2)
+    fixture.conversations.emit('conversation-1', { type: 'resolved' })
+    await wait('command-14')
+    await fixture.service.switchAccount(null)
+    await fixture.advanceTo(new Date(2026, 11, 26, 9, 40))
+    expect(fixture.notices).toHaveLength(2)
+  })
+
   it('stops after three failures in a row until the customer continues', async () => {
     const { fixture } = await createWithTask()
     fixture.conversations.behavior.send = async () => ({ outcome: 'not-sent', reason: 'network' })

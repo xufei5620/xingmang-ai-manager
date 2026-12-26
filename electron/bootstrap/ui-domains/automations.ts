@@ -4,10 +4,10 @@ import { createFolderBook } from '../../automations/folder-book'
 import { createHostedConversations } from '../../automations/hosted-conversations'
 import { createAutomationService } from '../../automations/service'
 import { createAutomationStore } from '../../automations/store'
-import { sharedUnattendedRateLimiter } from '../../automations/unattended-rate-limiter'
 import type { HostedChats } from '../../native-chat/internal/types'
 import type { AutomationDomainService } from '../../ui-bridge/core/automation-contract'
 import type { UiDomainEnvironment, UiDomainRuntime } from './types'
+import { resolveUnattendedParts } from './unattended'
 
 /** 公用的那份环境里还没有的两样。main.ts 给了就用，没给的那一块不出现。 */
 export interface AutomationHostExtras {
@@ -18,16 +18,12 @@ export interface AutomationHostExtras {
   readonly writeLaunchAtLogin?: (enabled: boolean) => Promise<void>
 }
 
-type AutomationEnvironmentParts = Pick<
-  UiDomainEnvironment, 'userDataDirectory' | 'runtimeLog' | 'accountSessionReady' | 'captureAccount' | 'mainWindow' | 'notifyCustomer'
-> & AutomationHostExtras
-
 function startTimer(callback: () => void, delayMs: number): () => void {
   const timer = setTimeout(callback, delayMs)
   return () => clearTimeout(timer)
 }
 
-export function createAutomationsRuntime(environment: AutomationEnvironmentParts): UiDomainRuntime<AutomationDomainService> | null {
+export function createAutomationsRuntime(environment: UiDomainEnvironment & AutomationHostExtras): UiDomainRuntime<AutomationDomainService> | null {
   const { runtimeLog, hostedChats } = environment
   if (!hostedChats) return null
   const files = { userDataPath: environment.userDataDirectory, storage: safeStorage }
@@ -58,7 +54,7 @@ export function createAutomationsRuntime(environment: AutomationEnvironmentParts
         await environment.writeLaunchAtLogin(enabled)
       },
     },
-    limiter: sharedUnattendedRateLimiter,
+    limiter: resolveUnattendedParts(environment).limiter,
     now: () => new Date(),
     setTimer: startTimer,
     // 只记出了什么类型的错：系统的报错里会带完整路径。

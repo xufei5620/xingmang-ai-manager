@@ -9,7 +9,7 @@ import {
 } from './conversation-port'
 import type { FolderBook } from './folder-book'
 
-// 没人看着，写文件和运行命令一律先停下等客户。
+// 没人看着，写文件和会改东西的命令一律先停下等客户。只读的命令，Codex 在 Windows 上也要问，别的系统上直接运行。
 const permission = 'ask-every-write'
 const defaultFolderName = '默认文件夹'
 

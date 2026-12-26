@@ -11,6 +11,8 @@ import type { UiAccountLease } from '../../ui-bridge/core/common'
 import { automationsDomain } from '../../ui-bridge/domains/automations'
 import { createAutomationsRuntime, type AutomationHostExtras } from './automations'
 import { createUiDomainsHost } from './host'
+import type { UiDomainEnvironment, UiDomainHostParts } from './types'
+import { resolveUnattendedParts } from './unattended'
 
 const picked = vi.hoisted(() => ({ canceled: false, filePaths: [] as string[] }))
 vi.mock('electron', () => ({
@@ -39,6 +41,21 @@ function createDirectory(): string {
   return directory
 }
 
+const unused = (() => { throw new Error('unused') }) as never
+
+function createHostParts(parts: Partial<UiDomainHostParts> = {}): UiDomainHostParts {
+  return {
+    userDataDirectory: parts.userDataDirectory ?? createDirectory(),
+    platform: process.platform,
+    runtimeLog: { log: vi.fn(), exception: vi.fn() },
+    accountWork: unused, accountSessionReady: Promise.resolve(), readAccountLease: () => null, mainWindow: () => null,
+    showMainWindow: unused, systemService: unused, accountClient: unused, hostOptions: unused, authorizeAccountRequest: unused,
+    billing: unused, currentBusiness: unused, notify: unused, sessionFetch: unused, routedRelayFetch: unused,
+    notifyCustomer: () => 'requested',
+    ...parts,
+  }
+}
+
 /** 自动任务只拿自己那一个入口，别的都不该碰。 */
 function hosted(chats: ReturnType<typeof createFakeHostedChatPort>): HostedChats {
   return {
@@ -54,22 +71,23 @@ async function createFixture(extras: AutomationHostExtras = {}, userDataDirector
   const chats = createFakeHostedChatPort({ origin: 'automation', lease })
   const notices: CustomerNotification[] = []
   const log = vi.fn()
-  const runtime = createAutomationsRuntime({
-    userDataDirectory,
-    runtimeLog: { log, exception: vi.fn() },
-    accountSessionReady: Promise.resolve(),
+  const environment: UiDomainEnvironment & AutomationHostExtras = {
+    ...createHostParts({
+      userDataDirectory,
+      runtimeLog: { log, exception: vi.fn() },
+      notifyCustomer(notice) {
+        notices.push(notice)
+        return 'requested'
+      },
+    }),
     captureAccount: () => (lease ? { lease, isCurrent: () => true } : null),
-    mainWindow: () => null,
-    notifyCustomer(notice) {
-      notices.push(notice)
-      return 'requested'
-    },
     hostedChats: () => hosted(chats),
     ...extras,
-  })!
+  }
+  const runtime = createAutomationsRuntime(environment)!
   await vi.waitFor(async () => expect((await runtime.service.getOverview()).ok).toBe(true))
   return {
-    runtime, chats, notices, log, userDataDirectory,
+    runtime, environment, chats, notices, log, userDataDirectory,
     async tasks() {
       const reply = await runtime.service.getOverview()
       if (!reply.ok) throw new Error(reply.error.customerMessage)
@@ -153,19 +171,12 @@ describe('automations runtime', () => {
     try {
       let lease: UiAccountLease = alice
       const chats = createFakeHostedChatPort({ origin: 'automation', lease })
-      const unused = (() => { throw new Error('unused') }) as never
       let runtime!: NonNullable<ReturnType<typeof createAutomationsRuntime>>
       const host = createUiDomainsHost({
-        userDataDirectory: createDirectory(),
-        platform: process.platform,
-        runtimeLog: { log: vi.fn(), exception: vi.fn() },
-        accountWork: createAccountWorkGate({ assertReady: () => undefined, revision: () => lease.sessionRevision }),
-        accountSessionReady: Promise.resolve(),
-        readAccountLease: () => lease,
-        mainWindow: () => null,
-        showMainWindow: unused, systemService: unused, accountClient: unused, hostOptions: unused, authorizeAccountRequest: unused,
-        billing: unused, currentBusiness: unused, notify: unused, sessionFetch: unused, routedRelayFetch: unused,
-        notifyCustomer: () => 'requested',
+        ...createHostParts({
+          accountWork: createAccountWorkGate({ assertReady: () => undefined, revision: () => lease.sessionRevision }),
+          readAccountLease: () => lease,
+        }),
         urlPolicy: { rendererRoot: '/repo/dist-panels' },
         definitions: { automations: automationsDomain },
         factories: {
@@ -204,11 +215,7 @@ describe('automations runtime', () => {
   })
 
   it('stays away without the entrance to the conversations, and shows only the settings this computer has', async () => {
-    const parts = {
-      userDataDirectory: createDirectory(), runtimeLog: { log: vi.fn(), exception: vi.fn() }, accountSessionReady: Promise.resolve(),
-      captureAccount: () => null, mainWindow: () => null, notifyCustomer: vi.fn(),
-    }
-    expect(createAutomationsRuntime(parts)).toBeNull()
+    expect(createAutomationsRuntime({ ...createHostParts(), captureAccount: () => null })).toBeNull()
 
     const without = await createFixture({ hostedChats: () => null })
     expect(await without.tasks()).toMatchObject({ aiOptions: [], launchAtLogin: null })
@@ -220,6 +227,28 @@ describe('automations runtime', () => {
     const withIt = await createFixture({ readLaunchAtLogin: async () => enabled, writeLaunchAtLogin: async (next) => { enabled = next } })
     expect(await withIt.runtime.service.setLaunchAtLogin({ enabled: true })).toMatchObject({ ok: true })
     expect((await withIt.tasks()).launchAtLogin).toBe(true)
+  })
+
+  it('waits its turn behind the other features that send without anyone watching', async () => {
+    const fixture = await createFixture()
+    const { limiter } = resolveUnattendedParts(fixture.environment)
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date', 'performance'], now: new Date(2026, 11, 26, 8, 0) })
+    try {
+      await fixture.runtime.service.createTask({ draft })
+      await vi.advanceTimersByTimeAsync(3_600_000)
+      // 任务最晚会往后错开 4 分钟，这 5 份把头 5 分钟都占满。
+      const others = Array.from({ length: 5 }, () => limiter.acquire({ units: 12 }))
+      const acquire = vi.spyOn(limiter, 'acquire')
+      await vi.advanceTimersByTimeAsync(4 * 60_000 + 30_000)
+      await Promise.all(others)
+      await vi.waitFor(() => expect(acquire).toHaveBeenCalledOnce())
+      expect(fixture.chats.turns).toHaveLength(0)
+      await vi.advanceTimersByTimeAsync(60_000)
+      await vi.waitFor(() => expect(fixture.chats.turns).toHaveLength(1))
+      await fixture.runtime.prepareToQuit?.()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('makes up a slot slept through half a minute after waking up, when the network is back', async () => {

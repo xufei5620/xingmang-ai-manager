@@ -85,6 +85,8 @@ interface Flight {
   /** 交出去的结果。没有结果就先报了「没做成」的，要等它来了才知道钱有没有可能已经扣。 */
   outcome: AutomationSendResult['outcome'] | 'pending' | 'timed-out'
   earlyEnd: TurnEndEvent | null
+  /** 这一次里客户已经处理过一项。 */
+  attended: boolean
   activeMs: number
   activeSince: number | null
   cancelTimer: (() => void) | null
@@ -98,6 +100,7 @@ const OPEN_TIMEOUT_MS = 60_000
 const SEND_TIMEOUT_MS = 3 * 60_000
 const READ_ANSWER_TIMEOUT_MS = 3_000
 const RELOAD_DELAY_MS = 60_000
+const NEXT_REMINDER_MS = 30_000
 const REQUEST_ID_PATTERN = /^[a-zA-Z0-9-]{1,64}$/
 
 export function normalizeTitle(title: string, content: string): string {
@@ -223,6 +226,20 @@ export function createAutomationSession(
     }
   }
 
+  /**
+   * 一项只提醒一次，不写内容：里面可能有客户不想出现在屏幕角上的东西。
+   * 客户刚处理完一项，下一项往往马上就来（Windows 上 Codex 每条命令都要确认）：人就在跟前，
+   * 半分钟还没处理再提醒。每项都弹的话，十条命令就把别的任务的通知也挤掉了。
+   */
+  function remindCustomer(run: StoredRun, kind: 'answer' | 'confirmation', requestId: string, flight: Flight | undefined): void {
+    function remind(): void {
+      if (kind === 'answer') notify(run, 'awaiting-answer', '有问题需要回答', requestId)
+      else notify(run, 'awaiting-confirmation', '有操作需要确认', requestId)
+    }
+    if (flight?.attended) flight.cancelTimer = setTimer(remind, NEXT_REMINDER_MS)
+    else remind()
+  }
+
   function notifyFailure(runId: string): void {
     const run = state.runs.find((item) => item.runId === runId)
     if (!run) return
@@ -316,6 +333,7 @@ export function createAutomationSession(
       sent: null,
       outcome: 'pending',
       earlyEnd: null,
+      attended: false,
       activeMs: 0,
       activeSince: null,
       cancelTimer: null,
@@ -325,7 +343,7 @@ export function createAutomationSession(
   }
 
   /** AI 又在做了：占住位置、接着计时。拦不住它，只能让还没开始的等着，免得又多一个改同一个文件夹。 */
-  function resumeFlight(run: StoredRun, startedByCustomer: boolean): void {
+  function resumeFlight(run: StoredRun, startedByCustomer: boolean): Flight {
     const known = flights.get(run.runId)
     // 重新打开软件以后手上没有这一条，补一条。
     const flight = known ?? addFlight(run, true)
@@ -333,6 +351,7 @@ export function createAutomationSession(
     if (startedByCustomer || !known) flight.outcome = 'accepted'
     flight.occupying = true
     startClock(run.runId, flight)
+    return flight
   }
 
   function launch(run: StoredRun, requestedByCustomer: boolean): void {
@@ -634,14 +653,12 @@ export function createAutomationSession(
           flight.occupying = false
           pump()
         }
-        // 一个问题只提醒一次，不写问题内容：里面可能有客户不想出现在屏幕角上的东西。
-        if (event.kind === 'answer') notify(run, 'awaiting-answer', '有问题需要回答', event.requestId)
-        else notify(run, 'awaiting-confirmation', '有操作需要确认', event.requestId)
+        remindCustomer(run, event.kind, event.requestId, flight)
         return
       case 'resolved':
         if (!isAwaiting(run)) return
         await record(replaceRun(state, runId, (item) => ({ ...item, status: 'running', pendingRequestId: null })))
-        resumeFlight(run, false)
+        resumeFlight(run, false).attended = true
         return
       case 'completed':
         if (!inTurn) return

@@ -1,77 +1,32 @@
 # 19 · 自动任务怎么接到主程序
 
-自动任务照 [17](17-add-a-domain.md) 登记好了，还差公用文件里的几行。没接第 1 到 3 步之前，侧栏没有“自动任务”，也不发任何请求。
+自动任务的主进程和画面都写好了，照 [17](17-add-a-domain.md) 登记，只差主进程领域表里的一行。没加这一行，侧栏没有“自动任务”，也不发任何请求。
 
-要先有的：首页的对话服务（`createNativeChatService`）和它的内部入口（`electron/native-chat/internal/hosted-chats.ts`）。
+## 1. 等对话服务的内部入口
 
-## 1. `electron/bootstrap/ui-domains/types.ts`
+自动任务从 `environment.hostedChats()` 拿自己那一个 `port('automation')`。这个入口由对话服务那边接到主程序，自动任务不用改 `main.ts`、`host.ts`、`types.ts` 和 `ui-chat.ts`：
 
-```ts
-import type { HostedChats } from '../../native-chat/internal/types'
-```
+- `UiDomainHostParts` 里的 `hostedChats: () => HostedChats | null`，每次用的时候现取，没有对话服务时是 null。
+- 停、换账号、退出由 `ui-chat.ts` 跟首页的对话一起叫。换账号时首页那一半的 Promise 也由它传进去，领域里不用再叫一次。
+- 首页的“在跑几个”只算客户自己发的。自动任务在跑几个，用自己的 `activeWork` 报（`mayCost: true`），退出软件前会先问一句。
 
-`UiDomainHostParts` 里加：
+## 2. 登记
 
-```ts
-  /** 对话服务的内部入口。每次用的时候现取，没有对话服务时是 null。 */
-  readonly hostedChats: () => HostedChats | null
-```
-
-## 2. `electron/bootstrap/ui-domains/host.ts`
-
-`environment` 里加一行，`host.test.ts` 的夹具补 `hostedChats: () => null`：
+内部入口在的分支合进来以后，`electron/bootstrap/ui-domains/registry.ts` 里自动任务那条注释下面加一行：
 
 ```ts
-    hostedChats: options.hostedChats,
+export { createAutomationsRuntime as automations } from './automations'
 ```
 
-## 3. `electron/main.ts`
+`electron/bootstrap/ui-domains/automations.ts` 里的 `AutomationHostExtras.hostedChats` 这时跟公用环境里的重复了，可以删掉。
 
-把给 `createNativeChatService` 的那份参数存成 `nativeChatOptions`，两处用同一份，然后：
+60 秒 12 次的计数器用 `resolveUnattendedParts(environment)` 那一份，跟 Bot、邮件加在一起算，不要另建。
 
-```ts
-import { createHostedChats } from './native-chat/internal/hosted-chats'
-```
-
-```ts
-    const hostedChats = nativeChat ? createHostedChats(nativeChatOptions, nativeChat) : null
-```
-
-`domains: { … }` 里加：
-
-```ts
-        hostedChats: () => hostedChats,
-```
-
-内部入口自己还管着一份首页不显示的对话，下面几处要跟首页的一起叫，写在 `electron/bootstrap/ui-chat.ts` 的 `createUiChatHost` 里最省事。多给它一个 `hostedChats: HostedChats` 参数，再改成：
-
-```ts
-  function refreshTools(): void {
-    void Promise.all([service.toolsChanged(), hostedChats.toolsChanged()]).catch(onError)
-  }
-```
-
-```ts
-    // 这个数已经把首页的算在里面，不要再加一次。
-    getActiveTurnCount: () => hostedChats.getActiveTurnCount(),
-    async quiesce() { await Promise.all([service.quiesce(), hostedChats.quiesce()]) },
-    // 首页的先放开：内部入口随后会通知各处重新读一遍。
-    async accountSwitched() {
-      await service.accountSwitched()
-      await hostedChats.accountSwitched()
-    },
-    async dispose() {
-      for (const unsubscribe of unsubscribes) unsubscribe()
-      await hostedChats.dispose()
-      await service.dispose()
-    },
-```
-
-## 4. 开机启动
+## 3. 开机启动
 
 公用环境里有 `readLaunchAtLogin` 和 `writeLaunchAtLogin` 就自己接上，不用再写。没有的时候，页面上不出现那一行。
 
-## 5. `xingmang/panels/host/HostApp.tsx`
+## 4. `xingmang/panels/host/HostApp.tsx`
 
 `activePage.render({ … })` 里加一行，点某一次运行就直接打开那个对话：
 
@@ -81,7 +36,15 @@ import { createHostedChats } from './native-chat/internal/hosted-chats'
 
 `xingmang/panels/host/pages/define.ts` 里的 `openConversation?` 已经加好。没传的时候，点了先去历史对话。
 
-侧栏的数字（`counts`）现在没有人传。主进程已经给了 `attentionCount`（有几个在等客户），要给各页留一个报数字的口子才能显示。
+侧栏的数字（`counts`）现在没有人传。主进程已经给了 `attentionCount`（有几次在等客户，一次里连着问几项只算一次），要给各页留一个报数字的口子才能显示。
+
+## 停下来等客户确认
+
+自动任务固定用 `ask-every-write`：写文件、运行会改东西的命令都先停下来等客户。只读的命令，Codex 在 Linux 和 macOS 上直接运行，在 Windows 上也要问，所以 Windows 上让 Codex 做的任务，多半一开始就会停下来等确认。
+
+- 一次停下记作“待确认”，只能在对话里看过内容再同意；执行记录里只能拒绝或进去查看。
+- 等的时候不算那 1 小时，位置和文件夹让给别的任务；到了下一个时间点还没处理，那一次记“未运行，上次待处理”。
+- 第一项马上发通知。客户处理完一项，接着又来一项的，过半分钟还没处理再发。
 
 ## 接好以后核对
 
@@ -89,3 +52,4 @@ import { createHostedChats } from './native-chat/internal/hosted-chats'
 - 建一个两分钟以后的任务，到点只多一个对话，花费记录里只有一次。
 - 任务在跑时退出软件，会先问一句；再打开，那一次写着“已停止”或“结果未确认”，不自己重发。
 - 停用、删除以后重新打开，仍是停用、删除。
+- 任务文件坏了时，页面上有说明和「重新开始」，不点就不动原来的文件。
