@@ -690,6 +690,22 @@ describe('canvas controller, sign-in', () => {
     expect(fake.projects.get(projectId)!.document.nodes[0]).toMatchObject({ assetId: 'missed' })
   })
 
+  it('saves a board that never got stored once the sign-in is renewed', async () => {
+    const { fake, controller, disconnect } = await open()
+    fake.service.createProject.mockResolvedValue(uiErr('ACCOUNT_CHANGED', '请重新登录。'))
+    controller.board.create()
+    controller.board.update((history) => ({ ...history, present: addNodes(history.present, [createNode('text', 'note', { x: 0, y: 0 }, { text: '过期时写的' })], []) }))
+    await settleWork()
+    expect(controller.getState().board).toMatchObject({ projectId: undefined, saveProblem: 'failed' })
+    disconnect()
+    await settleWork()
+    const renewed = createFakeCanvas()
+    controller.connect(renewed.service)
+    await settleWork()
+    expect(controller.getState().board!.saveProblem).toBeUndefined()
+    expect([...renewed.projects.values()].map(({ document }) => document.nodes.map(({ id }) => id))).toEqual([['note']])
+  })
+
   it('ignores what the old interface still answers', async () => {
     const { fake, controller } = await open()
     let answer!: (value: ReturnType<typeof uiOk<never[]>>) => void

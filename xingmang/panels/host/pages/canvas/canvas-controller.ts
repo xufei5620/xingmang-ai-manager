@@ -206,13 +206,18 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
     if (fresh) await refreshTurns()
   }
 
+  /** 眼前那张新画布一次都没存成过时，还不在 `sessions` 里，要存的时候不能漏了它。 */
+  function openBoards(): ReadonlySet<BoardSession> {
+    return new Set([...sessions.values(), ...(session ? [session] : [])])
+  }
+
   /** 接口断过一次，中间的事件收不到，打开着的都重新对一遍。 */
   async function refreshTurns(): Promise<void> {
     await Promise.all([
       ...(['image', 'edit', 'kit'] as const).filter((place) => state.turns[place].length > 0).map((place) => loadTurns(place, true)),
       ...[...sessions].map(([projectId, board]) => load((current) => current.listTurns({ place: 'board', projectId }), (turns) => board.applyTurns(turns, true), true)),
     ])
-    for (const board of sessions.values()) await board.flush()
+    for (const board of openBoards()) await board.flush()
   }
 
   // ---- 会扣费的 ----
@@ -815,7 +820,7 @@ export function createCanvasController({ notify }: CanvasControllerOptions) {
   }
 
   function flush(): void {
-    for (const current of new Set([...sessions.values(), ...(session ? [session] : [])])) void current.flush()
+    for (const current of openBoards()) void current.flush()
   }
 
   return {
