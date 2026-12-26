@@ -1,0 +1,275 @@
+import type { ChatPermissionMode, ChatQuestionItem } from './chat-contract'
+import type { UiAccountLease, UiResult, UiSiteId, UiUnsubscribe } from './common'
+
+/**
+ * 多 AI 分工：客户只跟主 AI 说话，主进程负责派活、排队、检查和换人。
+ * 界面只持有编号，不传本地路径。
+ * 文件清单、撤销和恢复不在这里，走 task-rollback-contract.ts，两边用同一个 teamworkId 当 taskId。
+ */
+export const TEAMWORK_LIMITS = {
+  maxTasks: 8,
+  maxAutoReworkRounds: 2,
+  fileWaitTimeoutMs: 10 * 60 * 1000,
+} as const
+
+export type TeamworkErrorCode =
+  | 'UNAUTHENTICATED'
+  | 'PROJECT_NOT_FOUND'
+  | 'ACCOUNT_SWITCHED'
+  | 'INVALID_INPUT'
+  | 'TEAMWORK_NOT_FOUND'
+  | 'TASK_NOT_FOUND'
+  /** 清单、批准或状态已经变了，界面要按最新的重画。 */
+  | 'STALE_REVISION'
+  | 'PLAN_INCOMPLETE'
+  | 'PROVIDER_UNAVAILABLE'
+  | 'REVIEWER_UNAVAILABLE'
+  | 'INSUFFICIENT_BALANCE'
+  | 'REQUEST_EXPIRED'
+  | 'ACTION_NOT_ALLOWED'
+  | 'STORAGE_FAILED'
+
+export type TeamworkBillingSource = 'xingmang-account' | 'official-account' | 'customer-own-credential'
+
+export interface TeamworkProviderChoice {
+  readonly providerId: string
+  readonly displayName: string
+  readonly isCoordinator: boolean
+  readonly recommended: boolean
+  readonly available: boolean
+  /** 能不能领任务、能不能检查别人的；写文件前不会先问的那一家只能当主 AI。 */
+  readonly canWork: boolean
+  readonly canReview: boolean
+  /** 「未安装」「暂不可用」这类短词；可用时为 null。 */
+  readonly unavailableLabel: string | null
+  readonly billingSource: TeamworkBillingSource
+}
+
+export type TeamworkTaskStatus =
+  | 'waiting'
+  | 'running'
+  | 'awaiting-approval'
+  | 'awaiting-answer'
+  | 'checking'
+  | 'reworking'
+  | 'interrupted'
+  /** 自动退回到上限、检查结论读不出、文件互相等待这类，要客户决定。 */
+  | 'needs-decision'
+  | 'stopped'
+  | 'skipped'
+  | 'completed'
+
+export type TeamworkStepStatus = 'waiting' | 'running' | 'awaiting-customer' | 'failed' | 'completed'
+
+export interface TeamworkTaskStep {
+  readonly stepId: string
+  readonly title: string
+  readonly status: TeamworkStepStatus
+}
+
+export type TeamworkArtifactKind = 'spreadsheet' | 'document' | 'web-page' | 'image' | 'folder' | 'file'
+
+export interface TeamworkArtifact {
+  readonly fileChangeId: string | null
+  readonly displayName: string
+  readonly kind: TeamworkArtifactKind
+  readonly exists: boolean
+}
+
+export interface TeamworkReviewRound {
+  readonly reviewId: string
+  readonly round: number
+  readonly reviewerProviderId: string
+  readonly verdict: 'running' | 'passed' | 'returned' | 'unreadable' | 'failed'
+  readonly summary: string | null
+}
+
+export type TeamworkInterruptionKind =
+  | 'local-network-offline'
+  | 'service-unreachable'
+  | 'service-busy'
+  | 'insufficient-balance'
+  | 'no-available-account'
+  | 'tool-exited'
+  | 'app-restarted'
+  | 'unknown-error'
+
+export interface TeamworkInterruption {
+  readonly kind: TeamworkInterruptionKind
+  readonly customerMessage: string
+  /** 这一轮做没做过事，主进程说了算；做过的只能继续，不能从头重试。 */
+  readonly hasProgress: boolean
+  readonly allowTopup: boolean
+  /** 只列能用的；余额不足时只列不扣星芒余额的，没有就是空的。 */
+  readonly switchChoices: readonly TeamworkProviderChoice[]
+}
+
+export type TeamworkDecisionKind = 'rework-limit' | 'review-unreadable' | 'file-conflict' | 'session-lost' | 'backup-failed' | 'round-limit'
+
+export interface TeamworkTask {
+  readonly taskId: string
+  readonly title: string
+  /** 从 1 开始；同一个数字的同时做。 */
+  readonly stage: number
+  readonly providerId: string
+  /** 主 AI 建议的那一家，客户换过以后还标着「推荐」。 */
+  readonly suggestedProviderId: string
+  readonly reviewerProviderId: string | null
+  readonly status: TeamworkTaskStatus
+  readonly statusLabel: string
+  readonly steps: readonly TeamworkTaskStep[]
+  readonly artifact: TeamworkArtifact | null
+  /** 做完时说的一句。 */
+  readonly resultSummary: string | null
+  readonly customerNote: string | null
+  readonly reviews: readonly TeamworkReviewRound[]
+  readonly interruption: TeamworkInterruption | null
+  readonly decision: { readonly kind: TeamworkDecisionKind; readonly customerMessage: string } | null
+  readonly contextOmitted: boolean
+  /** 命令改了什么没有逐个核对时写明，不能当成已经查过。 */
+  readonly uncheckedNotice: string | null
+}
+
+export type TeamworkApprovalKind = 'write' | 'delete' | 'command' | 'oversized-file' | 'other'
+
+export type TeamworkApprovalChoice = 'allow-once' | 'deny' | 'edit-copy'
+
+export interface TeamworkApproval {
+  readonly approvalId: string
+  readonly taskId: string
+  readonly providerId: string
+  readonly kind: TeamworkApprovalKind
+  readonly title: string
+  readonly detail: string | null
+  readonly fileNames: readonly string[]
+  /** 命令原文；不是命令时为 null。 */
+  readonly command: string | null
+  readonly canUndo: boolean
+  /** 内容不完整时只有 deny。 */
+  readonly choices: readonly TeamworkApprovalChoice[]
+}
+
+export interface TeamworkQuestion {
+  readonly questionId: string
+  readonly taskId: string
+  readonly providerId: string
+  readonly questions: readonly ChatQuestionItem[]
+}
+
+export type TeamworkEntry =
+  | { readonly entryId: string; readonly kind: 'customer-message'; readonly text: string }
+  | { readonly entryId: string; readonly kind: 'coordinator-message'; readonly text: string }
+  | { readonly entryId: string; readonly kind: 'task-completed'; readonly taskId: string }
+  | { readonly entryId: string; readonly kind: 'task-returned'; readonly taskId: string; readonly reason: string }
+  | { readonly entryId: string; readonly kind: 'question-answered'; readonly taskId: string; readonly skipped: boolean; readonly questions: readonly ChatQuestionItem[]; readonly answerLabels: readonly string[] }
+  | { readonly entryId: string; readonly kind: 'notice'; readonly icon: 'deleted' | 'kept' | 'copied' | 'skipped' | 'switched' | 'retried'; readonly text: string }
+
+export type TeamworkStatus =
+  | 'planning'
+  | 'awaiting-start'
+  | 'running'
+  | 'awaiting-customer'
+  | 'stopped'
+  | 'summarizing'
+  | 'completed'
+  | 'plan-failed'
+
+export interface TeamworkSnapshot {
+  readonly teamworkId: string
+  readonly conversationId: string
+  readonly owner: Readonly<{ siteId: UiSiteId; userId: number }>
+  /** 每变一次加一。改清单和点「开始」时带回来，对不上就拒收；做起来以后变得勤，其余操作看那一项当下的状态。 */
+  readonly revision: number
+  readonly title: string
+  /** 客户最开始说的那句话。 */
+  readonly request: string
+  readonly folderName: string
+  readonly status: TeamworkStatus
+  readonly coordinatorProviderId: string
+  readonly permissionMode: ChatPermissionMode
+  readonly reviewEnabled: boolean
+  /** 只有一家能用时为 false。 */
+  readonly reviewAvailable: boolean
+  readonly providers: readonly TeamworkProviderChoice[]
+  readonly tasks: readonly TeamworkTask[]
+  /** 开始以前客户去掉的，可以加回来。 */
+  readonly removedTasks: readonly { readonly taskId: string; readonly title: string }[]
+  /**
+   * 点「开始」就等于同意写入的文件，由主进程核对过再给，写的是在文件夹里的位置。
+   * 只对这个 revision 有效；没写明的不在里面，做到时照样每次问。
+   */
+  readonly consentedFiles: readonly string[]
+  /** 还不能开始的原因；能开始时为 null。 */
+  readonly startBlockedReason: string | null
+  readonly approvals: readonly TeamworkApproval[]
+  readonly questions: readonly TeamworkQuestion[]
+  readonly entries: readonly TeamworkEntry[]
+  readonly summary: readonly string[]
+  /** 成果里最主要的那一份在哪一项。 */
+  readonly primaryTaskId: string | null
+  readonly updatedAt: string
+}
+
+export interface TeamworkTarget {
+  readonly teamworkId: string
+  readonly revision: number
+}
+
+export interface TeamworkTaskTarget extends TeamworkTarget {
+  readonly taskId: string
+}
+
+export interface TeamworkPlanChange extends TeamworkTarget {
+  readonly providerByTaskId?: Readonly<Record<string, string>>
+  readonly removeTaskIds?: readonly string[]
+  readonly restoreTaskIds?: readonly string[]
+  readonly reviewEnabled?: boolean
+}
+
+export type TeamworkTaskAction =
+  | { readonly kind: 'switch-provider'; readonly providerId: string }
+  /** 有没有做过事由主进程判断，界面按 hasProgress 写「继续」或「重试」。 */
+  | { readonly kind: 'resume' }
+  | { readonly kind: 'skip' }
+  | { readonly kind: 'accept' }
+  | { readonly kind: 'return'; readonly reason: string }
+  | { readonly kind: 'review-again'; readonly providerId: string }
+
+export type TeamworkEvent =
+  | { readonly type: 'teamwork-updated'; readonly sessionRevision: number; readonly snapshot: TeamworkSnapshot }
+  | { readonly type: 'account-scope-reset'; readonly sessionRevision: number; readonly lease: UiAccountLease | null }
+
+type TeamworkReply = Promise<UiResult<TeamworkSnapshot, TeamworkErrorCode>>
+
+export interface TeamworkDomainService {
+  /** 在首页打开「多 AI 分工」以后发的第一句：主 AI 只列清单，不改文件。同一个 clientRequestId 只发一次。 */
+  create(input: {
+    readonly clientRequestId: string
+    readonly conversationId: string
+    readonly projectId: string
+    readonly coordinatorProviderId: string
+    readonly permissionMode: ChatPermissionMode
+    readonly text: string
+  }): TeamworkReply
+  /** 清单读不出来时，客户点了才再列一次。 */
+  regeneratePlan(input: TeamworkTarget): TeamworkReply
+  getByConversation(input: { readonly conversationId: string }): Promise<UiResult<TeamworkSnapshot | null, TeamworkErrorCode>>
+  /** 开始前改清单，不发任何请求。 */
+  changePlan(input: TeamworkPlanChange): TeamworkReply
+  /** revision 必须是客户点下去那一刻看到的那一份，同意的文件以那一份为准。 */
+  start(input: TeamworkTarget): TeamworkReply
+  /** 跟主 AI 说一句；同一个 clientRequestId 只发一次。 */
+  sendMessage(input: { readonly teamworkId: string; readonly clientRequestId: string; readonly text: string }): TeamworkReply
+  respondApproval(input: { readonly teamworkId: string; readonly approvalId: string; readonly choice: TeamworkApprovalChoice }): TeamworkReply
+  respondQuestion(input: {
+    readonly teamworkId: string
+    readonly questionId: string
+    readonly answers?: Readonly<Record<string, readonly string[]>>
+    readonly freeTextAnswers?: Readonly<Record<string, string>>
+    readonly skipped?: boolean
+  }): TeamworkReply
+  actOnTask(input: TeamworkTaskTarget & { readonly action: TeamworkTaskAction }): TeamworkReply
+  stop(input: { readonly teamworkId: string }): TeamworkReply
+  resume(input: TeamworkTarget): TeamworkReply
+  subscribe(listener: (event: TeamworkEvent) => void): UiUnsubscribe
+}
