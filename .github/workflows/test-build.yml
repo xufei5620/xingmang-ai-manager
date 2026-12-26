@@ -21,7 +21,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: test-build-${{ github.ref }}
+  # 手动点的升级往返要跑很久，别被合并后自动跑的那次取消。
+  group: test-build-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -96,7 +97,23 @@ jobs:
           XINGMANG_UI: '1.0'
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
       - run: node scripts/verify-packaged-hardening.cjs release/win-unpacked
-      # 下面要真开星芒，先断网（AGENTS.md 的 T15）。旧安装包要从 GitHub 下，排在它前面。
+      # 对话那一步用真的命令行工具问假账号站，装的是客户默认装到的那一版。旁边放一份 node，
+      # 免得先找到机器自带的别的工具。
+      - name: Install the command line tools the chat step talks through
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          packages=$(node -p "const v = require('./dist-electron/cli-verified-versions.js').cliVerifiedVersions; '@openai/codex@' + v.codex.recommended.version + ' @anthropic-ai/claude-code@' + v.claude.recommended.version")
+          npm install -g --no-audit --no-fund --registry=https://registry.npmjs.org/ --prefix "$RUNNER_TEMP/walk-tools" $packages
+          cp "$(node -p process.execPath)" "$RUNNER_TEMP/walk-tools/"
+          # npm 装的 claude.exe 是个硬链接。runner 是管理员，星芒这时不认用户目录里的硬链接程序
+          # （trusted-native-cli.ts，不能放宽）；客户在星芒里装的在受保护的目录，碰不到这一条。
+          # 换成单独一份再测。
+          claude="$RUNNER_TEMP/walk-tools/node_modules/@anthropic-ai/claude-code/bin/claude.exe"
+          cp "$claude" "$claude.single"
+          mv -f "$claude.single" "$claude"
+      # 下面要真开星芒，先断网（AGENTS.md 的 T15）。旧安装包要从 GitHub 下，排在它前面，
+      # 校验值写死：发出去的旧包哪天被换了要红。
       - name: Download the versions customers have
         if: github.event_name == 'workflow_dispatch'
         shell: bash
@@ -106,15 +123,19 @@ jobs:
           for from in 0.2.27 0.2.19; do
             gh release download "v$from" --repo "$GITHUB_REPOSITORY" --pattern "XingMang-AI-Manager-$from-Setup.exe" --dir old-release
           done
+          cd old-release
+          sha256sum -c - <<'SUMS'
+          9d6dbe63e04437babc5e593850639f970cf59a935326db911ab779f33b448ebf  XingMang-AI-Manager-0.2.27-Setup.exe
+          2d1a1e28ed73f38f5e6a81c4dd09c3ff4e2a8f4cdd4781220505c8249c1b0fb3  XingMang-AI-Manager-0.2.19-Setup.exe
+          SUMS
       - name: Keep the launched client off the production servers
         id: offline
         run: node scripts/ci-block-production-hosts.cjs
       # 干净的机器上装一次：打开就是新界面 → 关掉再开 → 退回经典界面 → 换回来 → 登录、对话走一遍 → 卸载。
-      # 登录、对话接上以后把 login,chat,reopen 加进 --require，从那时起没走通就红。
       - name: Install, open and walk the package the way a customer does
         timeout-minutes: 25
         shell: bash
-        run: node e2e/installed-app-smoke.mjs --installer "release/XingMang-AI-Manager-$VERSION-Setup.exe" --version "$VERSION" --expected-ui 1.0 --require classic --out output/installed-app/fresh
+        run: node e2e/installed-app-smoke.mjs --installer "release/XingMang-AI-Manager-$VERSION-Setup.exe" --version "$VERSION" --expected-ui 1.0 --require login,chat,reopen,classic --tools "$RUNNER_TEMP/walk-tools" --out output/installed-app/fresh
       # 客户手上的旧版本升上来、退回去、再升上来，没做完的作品和设置一样不少。直接装，不走应用内更新
       # （那条路由 upgrade-smoke.yml 测）。上一遍没过也照样跑，一次就能看全。
       - name: Upgrade from 0.2.27, go back and upgrade again
@@ -175,7 +196,17 @@ jobs:
         env:
           XINGMANG_UI: '1.0'
         run: node scripts/run-macos-free-build.cjs --ci-temporary-signing --ci-keep-package
-      # 下面要真开星芒，先断网（AGENTS.md 的 T15）。旧安装包要从 GitHub 下，排在它前面。
+      # 对话那一步用真的命令行工具问假账号站，装的是客户默认装到的那一版。旁边放一份 node，
+      # 免得先找到机器自带的别的工具。
+      - name: Install the command line tools the chat step talks through
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          packages=$(node -p "const v = require('./dist-electron/cli-verified-versions.js').cliVerifiedVersions; '@openai/codex@' + v.codex.recommended.version + ' @anthropic-ai/claude-code@' + v.claude.recommended.version")
+          npm install -g --no-audit --no-fund --registry=https://registry.npmjs.org/ --prefix "$RUNNER_TEMP/walk-tools" $packages
+          cp "$(node -p process.execPath)" "$RUNNER_TEMP/walk-tools/bin/"
+      # 下面要真开星芒，先断网（AGENTS.md 的 T15）。旧安装包要从 GitHub 下，排在它前面，
+      # 校验值写死：发出去的旧包哪天被换了要红。
       - name: Download the versions customers have
         if: github.event_name == 'workflow_dispatch'
         shell: bash
@@ -185,15 +216,19 @@ jobs:
           for from in 0.2.27 0.2.19; do
             gh release download "v$from" --repo "$GITHUB_REPOSITORY" --pattern "XingMang-AI-Manager-$from-Apple-Silicon-arm64.dmg" --dir old-release
           done
+          cd old-release
+          shasum -a 256 -c - <<'SUMS'
+          4c68cdae73cad7744dbb1b5a6c3e607c8bb2f51ff92d48d40a51cf7874a432e4  XingMang-AI-Manager-0.2.27-Apple-Silicon-arm64.dmg
+          0f7054fb891fce2ed37627d35c8d5f00d91d019ef4f4cfab1c2779b36338c2de  XingMang-AI-Manager-0.2.19-Apple-Silicon-arm64.dmg
+          SUMS
       - name: Keep the launched client off the production servers
         id: offline
         run: node scripts/ci-block-production-hosts.cjs
       # 干净的机器上装一次：打开就是新界面 → 关掉再开 → 退回经典界面 → 换回来 → 登录、对话走一遍 → 卸载。
-      # 登录、对话接上以后把 login,chat,reopen 加进 --require，从那时起没走通就红。
       - name: Install, open and walk the package the way a customer does
         timeout-minutes: 25
         shell: bash
-        run: node e2e/installed-app-smoke.mjs --installer "release-free-ci-$VERSION/XingMang-AI-Manager-$VERSION-Apple-Silicon-arm64.dmg" --version "$VERSION" --expected-ui 1.0 --require classic --out output/installed-app/fresh
+        run: node e2e/installed-app-smoke.mjs --installer "release-free-ci-$VERSION/XingMang-AI-Manager-$VERSION-Apple-Silicon-arm64.dmg" --version "$VERSION" --expected-ui 1.0 --require login,chat,reopen,classic --tools "$RUNNER_TEMP/walk-tools" --out output/installed-app/fresh
       # 客户手上的旧版本升上来、退回去、再升上来，没做完的作品和设置一样不少。直接装，不走应用内更新
       # （那条路由 upgrade-smoke.yml 测）。上一遍没过也照样跑，一次就能看全。
       - name: Upgrade from 0.2.27, go back and upgrade again
