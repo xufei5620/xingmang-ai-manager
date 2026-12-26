@@ -230,7 +230,7 @@ const macPrivacyUsageDescriptions = {
 // Electron 自带的 Info.plist 写着麦克风、摄像头、录音、蓝牙五条英文用途说明（「This app needs
 // access to the microphone」这类），electron-builder 只往里合并不删，值写成 null 的键它才删
 // （26.15.3 的 macPackager.js applyCommonInfo）。星芒用不到的两条在这里删掉（SP-2），麦克风那条
-// 换成上面的中文（语音输入要用，2026-12-26 用户同意）：
+// 换成上面的中文（语音输入要用）：
 // - 摄像头、录音：主窗口和画布共用的会话把 media 一律拒（main.ts 的权限白名单，麦克风在那里也照旧
 //   拒，只有听写时那个看不见的录音窗口用自己单独的分区拿得到），付款、开票窗口什么都拒，也没设
 //   setDisplayMediaRequestHandler，网页碰不到这两样设备，Chromium 就不会去问系统；主进程也没有
