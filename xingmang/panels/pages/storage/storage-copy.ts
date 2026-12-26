@@ -1,6 +1,9 @@
 import type { UiResult } from '../../../core/common'
 import type { StorageDomainService, StoragePlace, StorageSnapshot } from '../../../core/storage-contract'
 
+/** 比这少的不值得客户操心。 */
+export const noticeableCopyBytes = 50 * 1024 ** 2
+
 export function formatSpace(bytes: number): string {
   const gigabytes = bytes / 1024 ** 3
   if (gigabytes >= 1024) return `${(gigabytes / 1024).toFixed(1)} TB`

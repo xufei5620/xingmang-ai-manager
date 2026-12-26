@@ -155,7 +155,12 @@ async function readTransaction(session: RecoverySession): Promise<MoveTransactio
 }
 
 /** One move at a time for this account, in any window. Released by the system if the app dies. */
-async function withMoveLock<T>(session: RecoverySession, work: () => Promise<T>): Promise<T> {
+/** A change of folder has started and is neither finished nor taken back. */
+export function isMoveOpen(session: RecoverySession): boolean {
+  return localPathPresentSync(transactionPath(session))
+}
+
+export async function withMoveLock<T>(session: RecoverySession, work: () => Promise<T>): Promise<T> {
   session.assertCurrent()
   const directory = path.dirname(mediaRootTablePath(session))
   if (!recoveryDirectoryExists(directory)) refuse('还没有设置素材文件夹。')

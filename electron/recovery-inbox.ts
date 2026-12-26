@@ -22,6 +22,7 @@ import {
 } from './media-root-move'
 import { readMediaRootTable } from './media-root-registry'
 import { takeOverRecovery, type RecoveryTakeoverOptions } from './recovery-takeover'
+import { measureOlderCopies, removeOlderCopies } from './media-root-tidy'
 import { localPathPresentSync } from './safe-local-data'
 
 interface RecoveryInboxOptions extends RecoveryAccountOptions {
@@ -387,6 +388,9 @@ export function createRecoveryInbox(options: RecoveryInboxOptions) {
     /** `acceptedMissing` is the number the customer was shown and agreed to. */
     adopt: (userId: number, directory: string, acceptedMissing?: number): Promise<void> =>
       withMediaRoot(userId, (session) => adoptMediaRoot(session, directory, acceptedMissing)),
+    /** Bytes that older contents of the folders take up although the same files are there again. */
+    measureOlderCopies: (userId: number): Promise<number> => withMediaRoot(userId, measureOlderCopies),
+    removeOlderCopies: (userId: number): Promise<number> => withMediaRoot(userId, removeOlderCopies),
   }
 
   function captureAuthorization(userId: number) { return capture(userId).assertCurrent }

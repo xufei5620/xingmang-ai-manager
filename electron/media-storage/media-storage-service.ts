@@ -421,6 +421,14 @@ export function createMediaStorageService(options: MediaStorageServiceOptions): 
       if (alive(session)) await refresh(session)
       return { ok: true, data: snapshot(session) }
     }),
+    measureOlderCopies: () => run(async (session) => {
+      if (session.state !== 'ready' || session.move) return { ok: true, data: { bytes: 0 } }
+      return { ok: true, data: { bytes: await recovery.mediaRoots.measureOlderCopies(session.lease.userId) } }
+    }),
+    removeOlderCopies: () => exclusive<{ readonly freedBytes: number }>(async (session) => {
+      if (session.state !== 'ready') return fail('MOVE_IN_PROGRESS', '素材文件夹还没有就绪，请稍后再清理。')
+      return { ok: true, data: { freedBytes: await recovery.mediaRoots.removeOlderCopies(session.lease.userId) } }
+    }),
     openFolder: () => run<null>(async (session) => {
       if (session.move) return fail('MOVE_IN_PROGRESS', '正在搬家，完成后再打开。')
       const { directory } = await recovery.mediaRoots.describe(session.lease.userId)

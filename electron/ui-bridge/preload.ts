@@ -224,7 +224,7 @@ const uiDomainMethods = {
   // 素材文件夹（storage）
   storage: [
     'getState', 'recheck', 'listPlaces', 'browseForPlace', 'chooseFolder', 'continueMove', 'cancelMove',
-    'browseForExistingFolder', 'useExistingFolder', 'openFolder',
+    'browseForExistingFolder', 'useExistingFolder', 'measureOlderCopies', 'removeOlderCopies', 'openFolder',
   ],
 
   // 软件更新（updates）

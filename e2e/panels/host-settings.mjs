@@ -47,6 +47,7 @@ function installFakeBridge() {
   const conversation = (change) => ({ conversationId: 'c1', providerId: 'codex', title: '周报', projectLabel: null, runState: 'running', activeTurnId: 't1', hasPendingRequest: false, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), ...change })
   const keychainRefused = { ok: false, error: { code: 'SERVER_ERROR', retryable: false, actionHint: 'restart-app', customerMessage: 'Mac 钥匙串未授权，星芒无法读取本机登录信息，已保存的账号不受影响。请点击「重新打开星芒」，在钥匙串弹窗中输入本机开机密码并点击「始终允许」。如持续提示密码错误，请尝试以前使用的开机密码。' } }
   let folder = { sessionRevision: 1, state: 'ready', displayLocation: 'C 盘 · 个人文件夹 · 星芒AI素材', createdByDefault: false, earlierFolder: null, progress: null, lastMove: null, waitingWorks: 0, needsReviewWorks: 1 }
+  let olderBytes = 97 * 1024 ** 2
   const setFolder = (change) => { folder = { ...folder, ...change }; emit('storage', { type: 'storage-changed', sessionRevision: 1, snapshot: folder }) }
   window.xingmangUi = {
     account: {
@@ -147,6 +148,12 @@ function installFakeBridge() {
           listPlaces: async () => ok([{ placeId: 'place-d', displayLocation: 'D 盘 · 星芒AI素材', availableBytes: 412 * 1024 ** 3, onSystemDisk: false, syncedBy: null }]),
           browseForExistingFolder: record('findStorage', async () => ok(null)),
           chooseFolder: record('chooseStorage', async () => { setFolder({ state: 'moving', progress: { files: 3, totalFiles: 12, bytes: 25, totalBytes: 100 } }); return ok(folder) }),
+          measureOlderCopies: async () => ok({ bytes: olderBytes }),
+          removeOlderCopies: async () => {
+            const freedBytes = olderBytes
+            olderBytes = 0
+            return ok({ freedBytes })
+          },
           subscribe: listen('storage'),
         },
         updates: {
@@ -425,6 +432,19 @@ export default function register({ check, open }) {
     await settings(page).getByRole('button', { name: '删除', exact: true }).click()
     await settings(page).getByText('暂未删除').waitFor()
     assert.equal(await settings(page).getByText('使用中的软件将无法连接').count(), 1)
+  })
+
+  check('duplicate copies in the media folder are only removed after the customer agreed', async (page) => {
+    await openSettings(page, { domains: ['deviceData', 'settings', 'storage'] }, '数据隐私')
+    const clean = settings(page).getByRole('button', { name: '清理重复的旧副本' })
+    await clean.click()
+    const dialog = page.getByRole('dialog', { name: '清理重复的旧副本' })
+    await dialog.getByText('约 97 MB，删除后无法恢复').waitFor()
+    await dialog.getByRole('button', { name: '取消' }).click()
+    await clean.click()
+    await dialog.getByRole('button', { name: '清理', exact: true }).click()
+    await settings(page).getByText('已清理，释放 97 MB').waitFor()
+    assert.equal(await clean.count(), 0)
   })
 
   check('storage is cleaned and a tool backup is made and restored', async (page) => {

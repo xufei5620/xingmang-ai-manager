@@ -4,6 +4,7 @@ import type {
 } from '../storage-contract'
 
 export interface StorageMockOptions {
+  readonly olderBytes?: number
   readonly state?: StorageFolderState
   readonly places?: readonly StoragePlace[]
   readonly waitingWorks?: number
@@ -28,6 +29,7 @@ export function createStorageMock(options: StorageMockOptions = {}): StorageMock
   const listeners = new Set<(event: StorageDomainEvent) => void>()
   const initial = options.state ?? 'missing'
   let target: string | null = null
+  let olderBytes = options.olderBytes ?? 0
   let snapshot: StorageSnapshot = {
     sessionRevision: 1, state: initial, progress: null, lastMove: null, createdByDefault: false, missingWorks: 0, earlierFolder: null,
     displayLocation: initial === 'missing' || initial === 'checking' ? null : 'D 盘 · 星芒AI素材',
@@ -88,6 +90,12 @@ export function createStorageMock(options: StorageMockOptions = {}): StorageMock
       if (input.foundId !== 'found-1' && input.foundId !== snapshot.earlierFolder?.foundId) return uiErr('PLACE_NOT_FOUND', '请重新选择素材文件夹。')
       show({ state: 'ready', displayLocation: 'E 盘 · 星芒AI素材', earlierFolder: null })
       return answer()
+    },
+    async measureOlderCopies() { return uiOk({ bytes: olderBytes }) },
+    async removeOlderCopies() {
+      const freedBytes = olderBytes
+      olderBytes = 0
+      return uiOk({ freedBytes })
     },
     async openFolder() { return uiOk(null) },
     subscribe(listener) {

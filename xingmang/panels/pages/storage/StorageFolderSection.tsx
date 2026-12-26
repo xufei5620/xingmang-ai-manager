@@ -7,7 +7,7 @@ import { FailureLine, ProgressBar } from '../settings/SettingsParts'
 import { SettingsSubdialog } from '../settings/SettingsSubdialog'
 import { useSettingsAction } from '../settings/use-settings-action'
 import { ChooseFolderDialog } from './ChooseFolderDialog'
-import { describeProgress, movePercent, summarizeFolder, type StorageFolderService } from './storage-copy'
+import { describeProgress, formatSpace, movePercent, noticeableCopyBytes, summarizeFolder, type StorageFolderService } from './storage-copy'
 import './storage.css'
 
 interface StorageFolderSectionProps {
@@ -34,6 +34,9 @@ interface StorageFolderCardProps {
   /** 改过的作品按现在的样子搬。 */
   onAcceptChanged(): void
   onViewUsage?(): void
+  /** 来回换文件夹留下的旧副本，太少就不提。 */
+  olderCopyBytes?: number
+  onCleanCopies?(): void
 }
 
 function FolderActions({ snapshot, pending, onChoose, onFind, onRecheck, onOpen, onContinue, onCancel, onUseEarlier, onLost }: StorageFolderCardProps) {
@@ -51,7 +54,7 @@ function FolderActions({ snapshot, pending, onChoose, onFind, onRecheck, onOpen,
 }
 
 export function StorageFolderCard(props: StorageFolderCardProps) {
-  const { snapshot, pending, failure, onAcceptChanged, onViewUsage } = props
+  const { snapshot, pending, failure, onAcceptChanged, onViewUsage, olderCopyBytes = 0, onCleanCopies } = props
   const { state, progress, lastMove, needsReviewWorks } = snapshot
   const { title, description } = summarizeFolder(snapshot)
   return (
@@ -69,6 +72,11 @@ export function StorageFolderCard(props: StorageFolderCardProps) {
             {onViewUsage && <Button onClick={onViewUsage}>查看用量</Button>}
           </SettingsRow>
         )}
+        {olderCopyBytes >= noticeableCopyBytes && (
+          <SettingsRow title="重复的旧副本" description={`更换文件夹时留下，约占 ${formatSpace(olderCopyBytes)}`}>
+            <Button disabled={pending} aria-label="清理重复的旧副本" onClick={onCleanCopies}>清理</Button>
+          </SettingsRow>
+        )}
       </SettingsCard>
       {state !== 'moving' && lastMove && lastMove.result !== 'failed' && <p className="storage-outcome" role="status">{lastMove.customerMessage}</p>}
       <FailureLine message={failure ?? (state !== 'moving' && lastMove?.result === 'failed' ? lastMove.customerMessage : undefined)} />
@@ -84,7 +92,22 @@ export function StorageFolderSection({ service, isWindows, onViewUsage }: Storag
   const [choosing, setChoosing] = useState<'choose' | 'lost'>()
   const [askingLost, setAskingLost] = useState(false)
   const [found, setFound] = useState<StorageFoundFolder>()
+  const [copies, setCopies] = useState<{ bytes: number; message?: string }>({ bytes: 0 })
+  const [askingCopies, setAskingCopies] = useState(false)
   const { pending, run } = useSettingsAction()
+  const ready = snapshot?.state === 'ready'
+  const lastMoveAt = snapshot?.lastMove?.finishedAt
+
+  // 换完一次会多出一份，所以每次换完都再看一眼。读不到就不提，不影响别的。
+  useEffect(() => {
+    setCopies({ bytes: 0 })
+    if (!ready) return
+    let current = true
+    service.measureOlderCopies().then((result) => {
+      if (current && result.ok) setCopies({ bytes: result.data.bytes })
+    }, () => undefined)
+    return () => { current = false }
+  }, [service, ready, lastMoveAt])
 
   useEffect(() => {
     let current = true
@@ -131,7 +154,7 @@ export function StorageFolderSection({ service, isWindows, onViewUsage }: Storag
           <StorageFolderCard
             snapshot={snapshot}
             pending={pending}
-            failure={found ? undefined : failure}
+            failure={found || askingCopies ? undefined : failure}
             onChoose={() => setChoosing('choose')}
             onFind={find}
             onLost={() => setAskingLost(true)}
@@ -149,9 +172,38 @@ export function StorageFolderSection({ service, isWindows, onViewUsage }: Storag
             onContinue={() => void act(() => service.continueMove(), setSnapshot)}
             onCancel={() => void act(() => service.cancelMove(), setSnapshot)}
             onViewUsage={onViewUsage}
+            olderCopyBytes={copies.bytes}
+            onCleanCopies={() => setAskingCopies(true)}
           />
         )
         : <><SettingsCard><SettingsRow title="正在读取" /></SettingsCard><FailureLine message={failure} /></>}
+      {copies.message && <p className="storage-outcome" role="status">{copies.message}</p>}
+      {askingCopies && (
+        <SettingsSubdialog
+          label="清理重复的旧副本"
+          width={420}
+          top={250}
+          className="small centered"
+          onClose={() => setAskingCopies(false)}
+          footer={(
+            <>
+              <Button disabled={pending} onClick={() => setAskingCopies(false)}>取消</Button>
+              <Button
+                variant="primary"
+                disabled={pending}
+                onClick={() => void act(() => service.removeOlderCopies(), ({ freedBytes }) => {
+                  setAskingCopies(false)
+                  setCopies({ bytes: 0, message: freedBytes > 0 ? `已清理，释放 ${formatSpace(freedBytes)}` : '没有可以清理的文件' })
+                })}
+              >{pending ? '正在清理' : '清理'}</Button>
+            </>
+          )}
+        >
+          <h2>清理重复的旧副本？</h2>
+          <p>只删除与现有作品完全相同的文件，约 {formatSpace(copies.bytes)}，删除后无法恢复。内容不同的文件会保留。</p>
+          <FailureLine message={failure} />
+        </SettingsSubdialog>
+      )}
       {choosing && (
         <ChooseFolderDialog
           service={service}
