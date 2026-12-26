@@ -1,6 +1,7 @@
 import type { InvoiceOrder } from '../../../../core/invoice-contract'
 import type { BillingCapabilities, BillingDomainService, BillingErrorCode, TopupOrder } from '../../../../core/billing-contract'
-import { uiOk, type UiResult } from '../../../../core/common'
+import type { UiResult } from '../../../../core/common'
+import { uiOk } from '../result'
 import type { OrderRecord } from '../../../pages/settings/orders/orders-view'
 import { toOrderRecord } from './mapping'
 

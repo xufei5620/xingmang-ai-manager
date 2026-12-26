@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { uiOk } from '../../../../core/common'
+import { uiOk } from '../result'
 import type { InvoiceOverview } from '../../../../core/invoice-contract'
 import type { PaymentSnapshot } from '../../../../core/payment-contract'
 import { OrdersPage, type OrdersData } from '../../../pages/settings/orders/OrdersPage'

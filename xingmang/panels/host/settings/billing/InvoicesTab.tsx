@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { uiOk, type UiResult } from '../../../../core/common'
+import type { UiResult } from '../../../../core/common'
+import { uiOk } from '../result'
 import type { InvoiceDefaults, InvoiceOverview, InvoiceProfile, InvoiceRequest, InvoiceSaveProfileInput, InvoiceSubmitInput } from '../../../../core/invoice-contract'
 import { InvoiceEmailDialog, InvoiceProfileDialog, InvoiceProfilesDialog, InvoiceRequestDialog } from '../../../pages/settings/invoices/InvoiceDialogs'
 import { InvoicesPage, type InvoicesData } from '../../../pages/settings/invoices/InvoicesPage'

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import type { TopupInfo } from '../../../../core/billing-contract'
-import { uiOk } from '../../../../core/common'
+import { uiOk } from '../result'
 import type { OrderRecord } from '../../../pages/settings/orders/orders-view'
 import { RechargeCodeDialog } from '../../../pages/settings/recharge/RechargeCodeDialog'
 import { RechargePage, type RechargeData } from '../../../pages/settings/recharge/RechargePage'

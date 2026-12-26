@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import type { BillingCapabilities, SubscriptionBillingPreference, SubscriptionPaymentInput, SubscriptionPlan, SubscriptionSelfSnapshot, TopupPaymentMethod } from '../../../../core/billing-contract'
-import { uiOk } from '../../../../core/common'
+import { uiOk } from '../result'
 import type { OrderRecord } from '../../../pages/settings/orders/orders-view'
 import { balancePaymentId, SubscriptionPage, type PlanOption, type SubscriptionData } from '../../../pages/settings/subscription/SubscriptionPage'
 import type { CurrentSubscription } from '../../../pages/settings/subscription/subscription-view'
