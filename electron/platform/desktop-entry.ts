@@ -4,7 +4,7 @@ import { app, ipcMain, nativeTheme } from 'electron'
 import { resolveActiveUiMode, type PackageUiMetadata } from '../package-ui'
 import { readUiTrialPreferenceSync } from '../ui-trial-preference'
 import { installRendererV2Platform } from './renderer-v2'
-import { installPlatformAppearanceObserver, installPlatformSystemApi } from './install-system-api'
+import { installPlatformSystemApi } from './install-system-api'
 import { platformAuditLogger } from './runtime-log-bridge'
 
 const applicationPackage = require('../../package.json') as PackageUiMetadata
@@ -25,20 +25,24 @@ const rendererV2Enabled = uiMode.activeUi === 'classic' && (usesDevServer ? requ
 if (rendererV2Enabled) {
   installRendererV2Platform(app)
   installPlatformSystemApi({
-    app, ipcMain, nativeTheme,
-    policy: () => ({
-      rendererRoot: path.join(__dirname, '..', '..', 'dist'),
-      devServerUrl: app.isPackaged ? undefined : process.env.VITE_DEV_SERVER_URL,
-      packagedBaseUrl: 'xingmang://app/',
-    }),
+    app, nativeTheme,
+    renderer: {
+      ipcMain,
+      policy: () => ({
+        rendererRoot: path.join(__dirname, '..', '..', 'dist'),
+        devServerUrl: app.isPackaged ? undefined : process.env.VITE_DEV_SERVER_URL,
+        packagedBaseUrl: 'xingmang://app/',
+      }),
+    },
     log: platformAuditLogger(),
     onError: (error) => console.error('[renderer-v2 platform]', error instanceof Error ? error.message : 'Platform service failed'),
   })
 } else if (uiMode.activeUi === '1.0') {
-  installPlatformAppearanceObserver({
+  // 1.0 界面没有 platform/preload.js 那条桥，系统设置和系统通知照样要有。
+  installPlatformSystemApi({
     app,
     nativeTheme,
-    onError: (error) => console.error('[1.0 platform appearance]', error instanceof Error ? error.message : 'Appearance observer failed'),
+    onError: (error) => console.error('[1.0 platform]', error instanceof Error ? error.message : 'Platform service failed'),
   })
 }
 require('../main')

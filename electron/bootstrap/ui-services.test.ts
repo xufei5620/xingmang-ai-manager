@@ -8,7 +8,7 @@ import { createAccountWorkGate } from '../account-work-gate'
 import type { BillingAdapterOptions } from '../adapters/billing'
 import type { PaymentWindowTerminalEvent } from '../payment-window'
 import { attachAppearanceChangeListener } from '../platform/appearance-change-bridge'
-import { installPlatformAppearanceObserver } from '../platform/install-system-api'
+import { installPlatformSystemApi } from '../platform/install-system-api'
 import { uiBridgeEventChannels, uiBridgeInvokeChannels, type UiWindowEvent } from '../ui-bridge/contract'
 import { registerUiBridgeHandlers } from '../ui-bridge/register'
 import { readUiTrialPreferenceSync, writeUiTrialPreference } from '../ui-trial-preference'
@@ -509,7 +509,7 @@ describe('ui-services bootstrap host', () => {
     expect(harness.win.listenerCount('focus')).toBe(0)
   })
 
-  it('produces a 1.0 window state-changed event when nativeTheme updates under installPlatformAppearanceObserver', async () => {
+  it('produces a 1.0 window state-changed event when nativeTheme updates under installPlatformSystemApi', async () => {
     const dir = await makeTempUserDataDir()
     await fs.writeFile(path.join(dir, 'settings.json'), JSON.stringify({
       version: 2,
@@ -591,7 +591,7 @@ describe('ui-services bootstrap host', () => {
       latestTheme = appearance.theme
       host.onThemeChanged(appearance.theme)
     })
-    const disposeObserver = installPlatformAppearanceObserver({
+    const disposeObserver = installPlatformSystemApi({
       app: app as unknown as App,
       nativeTheme: nativeTheme as unknown as NativeTheme,
     })

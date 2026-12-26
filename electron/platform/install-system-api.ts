@@ -13,7 +13,8 @@ import { isTrustedIpcSenderUrl, type ApplicationUrlPolicy } from '../security'
 import { platformChannels } from './contract'
 import { registerPlatformHandlers, type PlatformIpcLogger } from './ipc'
 import { PlatformSettingsStore } from './settings-store'
-import { PlatformSystemService, resolvePlatformAppearance } from './system-service'
+import { PlatformSystemService } from './system-service'
+import { attachPlatformSystemService, detachPlatformSystemService } from './system-service-bridge'
 import {
   attachHostNotifier,
   detachHostNotifier,
@@ -32,9 +33,12 @@ import {
 
 export interface InstallPlatformApiOptions {
   app: App
-  ipcMain: IpcMain
   nativeTheme: NativeTheme
-  policy: () => ApplicationUrlPolicy
+  /**
+   * 给经典界面的那一半：`xingmang-platform:*` 通道、platform/preload.js 和状态推送。1.0 界面不给，
+   * 只在主进程里建系统设置和系统通知，由设置那个领域来用（system-service-bridge.ts）。
+   */
+  renderer?: { ipcMain: IpcMain; policy: () => ApplicationUrlPolicy }
   isMainWindow?: (window: BrowserWindow) => boolean
   platformPreloadPath?: string
   onError?: (error: unknown) => void
@@ -42,20 +46,6 @@ export interface InstallPlatformApiOptions {
   /** 缺省用 Electron 的 shell.openExternal；测试里换成假的，不真去开系统设置。 */
   openExternal?: (url: string) => Promise<void>
   log?: PlatformIpcLogger
-}
-
-export interface InstallPlatformAppearanceObserverOptions {
-  app: Pick<App, 'getPath' | 'on' | 'once' | 'removeListener'>
-  nativeTheme: Pick<
-    NativeTheme,
-    | 'themeSource'
-    | 'shouldUseDarkColors'
-    | 'shouldUseHighContrastColors'
-    | 'on'
-    | 'removeListener'
-  >
-  isMainWindow?: (window: BrowserWindow) => boolean
-  onError?: (error: unknown) => void
 }
 
 function matchesMainWindow(
@@ -69,73 +59,6 @@ function matchesMainWindow(
       candidate.getTitle() === '星芒AI管理工具' &&
       candidate.getParentWindow() === null)
   return contents.getType() === 'window' && matcher(window)
-}
-
-/**
- * 1.0 新界面专用轻量系统外观监听（M1-26a）：仅同步系统深浅色与高对比度变化到 notifyAppearanceChanged，
- * 不注册经典 xingmang-platform:* IPC 通道，也不注入 platform/preload.js。
- */
-export function installPlatformAppearanceObserver(
-  options: InstallPlatformAppearanceObserverOptions,
-): () => void {
-  let store: PlatformSettingsStore | null = null
-  let disposed = false
-  let attachedTheme = false
-
-  const emitAppearance = () => {
-    if (disposed || !store) return
-    const appearance = resolvePlatformAppearance(store.read(), options.nativeTheme)
-    notifyAppearanceChanged({
-      theme: appearance.theme,
-      highContrast: appearance.highContrast,
-    })
-  }
-
-  const onThemeUpdate = () => {
-    try {
-      emitAppearance()
-    } catch (error) {
-      options.onError?.(error)
-    }
-  }
-
-  const onWindowCreated = (_event: Electron.Event, window: BrowserWindow) => {
-    queueMicrotask(() => {
-      if (disposed || store || window.isDestroyed()) return
-      if (!matchesMainWindow(window, options.isMainWindow)) return
-      try {
-        const userData = options.app.getPath('userData')
-        const existing = new AppSettingsStore(path.join(userData, 'settings.json'))
-        const platformStore = new PlatformSettingsStore(
-          path.join(userData, 'platform-settings.json'),
-          existing.read().theme,
-        )
-        const themeSource = platformStore.read().themePreference
-        store = platformStore
-        options.nativeTheme.themeSource = themeSource
-        options.nativeTheme.on('updated', onThemeUpdate)
-        attachedTheme = true
-        emitAppearance()
-      } catch (error) {
-        options.onError?.(error)
-      }
-    })
-  }
-
-  options.app.on('browser-window-created', onWindowCreated)
-  const dispose = () => {
-    if (disposed) return
-    disposed = true
-    options.app.removeListener('browser-window-created', onWindowCreated)
-    options.app.removeListener('will-quit', dispose)
-    if (attachedTheme) {
-      attachedTheme = false
-      options.nativeTheme.removeListener('updated', onThemeUpdate)
-    }
-    store = null
-  }
-  options.app.once('will-quit', dispose)
-  return dispose
 }
 
 export function installPlatformSystemApi(
@@ -168,10 +91,15 @@ export function installPlatformSystemApi(
   const extraPreload = path.resolve(
     options.platformPreloadPath ?? path.join(__dirname, 'preload.js'),
   )
-  const unregisterHandlers = registerPlatformHandlers({
-    ipcMain: options.ipcMain,
+  const { renderer } = options
+  const isTrustedOwner = (contents: WebContents | null): contents is WebContents => (
+    renderer !== undefined && contents !== null && !contents.isDestroyed() &&
+    isTrustedIpcSenderUrl(contents.getURL(), renderer.policy())
+  )
+  const unregisterHandlers = renderer && registerPlatformHandlers({
+    ipcMain: renderer.ipcMain,
     owner: () => owner,
-    policy: options.policy,
+    policy: renderer.policy,
     service: () => {
       if (!service) throw new Error('系统设置尚未准备好。')
       return service
@@ -197,7 +125,7 @@ export function installPlatformSystemApi(
     owner = contents
     mainWindow = window
     try {
-      if (!registrations.has(contents.session))
+      if (renderer && !registrations.has(contents.session))
         registrations.set(
           contents.session,
           contents.session.registerPreloadScript({
@@ -252,13 +180,9 @@ export function installPlatformSystemApi(
             // 地址到发的那一刻再看。
             openPage: (target) => {
               const page: RendererNavigationTarget = target
+              if (!renderer) return
               deliverToMainRenderer('onNavigate', () => {
-                if (
-                  owner &&
-                  !owner.isDestroyed() &&
-                  isTrustedIpcSenderUrl(owner.getURL(), options.policy())
-                )
-                  owner.send(ipcEventChannels.onNavigate, page)
+                if (isTrustedOwner(owner)) owner.send(ipcEventChannels.onNavigate, page)
               })
             },
             onError: (error) => options.onError?.(error),
@@ -312,14 +236,9 @@ export function installPlatformSystemApi(
             theme: state.appearance.theme,
             highContrast: state.appearance.highContrast,
           })
-          if (
-            !owner ||
-            owner.isDestroyed() ||
-            !isTrustedIpcSenderUrl(owner.getURL(), options.policy())
-          )
-            return
-          owner.send(platformChannels.stateChanged, state)
+          if (isTrustedOwner(owner)) owner.send(platformChannels.stateChanged, state)
         })
+        attachPlatformSystemService(service)
       }
       window.once('closed', () => {
         if (owner === contents) {
@@ -336,8 +255,9 @@ export function installPlatformSystemApi(
     disposed = true
     options.app.removeListener('browser-window-created', onWindowCreated)
     options.app.removeListener('will-quit', dispose)
-    unregisterHandlers()
+    unregisterHandlers?.()
     unsubscribe?.()
+    if (service) detachPlatformSystemService(service)
     service?.dispose()
     detachHostNotifier(hostNotifier)
     notifications?.dispose()
