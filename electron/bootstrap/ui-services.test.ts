@@ -367,6 +367,7 @@ describe('ui-services bootstrap host', () => {
           account: userId === null ? null : { userId, username: 'u', group: null, role: 1, quota: 0, usedQuota: 0 },
         }) as never,
       },
+      accountSessionReady: Promise.resolve(),
       createChat: () => ({
         service: createUnsupportedChatService(),
         getActiveTurnCount: () => running,
@@ -376,6 +377,9 @@ describe('ui-services bootstrap host', () => {
       }),
     })
     expect(host.activeWork()).toEqual([{ label: '对话', count: 2 }])
+    // 恢复登录可能在对话服务建好之前就做完了：开机总要告诉它一次现在是谁。
+    await vi.waitFor(() => expect(calls).toEqual(['switched:7']))
+    calls.length = 0
 
     // 静默续期、余额刷新：人和登录代次都没变，正在回复的不能断。
     host.onAccountChanged()
@@ -401,6 +405,12 @@ describe('ui-services bootstrap host', () => {
     revision = 3
     host.onAccountChanged()
     expect(calls.at(-1)).toBe('switched:null')
+
+    // 退到一半没退成，对话要能接着用；没停过的不用再说。
+    await host.prepareToQuit()
+    host.resumeAfterAbortedQuit()
+    host.resumeAfterAbortedQuit()
+    expect(calls.slice(-2)).toEqual(['quiesce', 'switched:null'])
 
     await host.prepareToQuit()
     host.dispose()

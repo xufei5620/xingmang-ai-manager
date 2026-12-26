@@ -240,6 +240,8 @@ import {
   windowIconFileName,
 } from './window-presentation'
 import { createUiServicesHost, resolveUiShellSelection, type UiServicesHost, type UiShellSelection } from './bootstrap/ui-services'
+import { createUiChatHost } from './bootstrap/ui-chat'
+import { createNativeChatService } from './native-chat/service'
 import { buildStartupFailureDialog, classifyStorageFailure, dataDriveLetter } from './startup-failure'
 import { installMainWindowFrameNavigationGuard } from './platform/frame-navigation'
 import { codexDesktopStoreUrl } from './codex-desktop-install-failure'
@@ -3351,6 +3353,34 @@ if (!hasSingleInstanceLock) {
           runtimeLog.log('warn', 'account', 'xingmang-ai-skill.clear', error instanceof Error ? error.message : '星芒AI Skill 配置清理失败')
         }),
       },
+      createChat: () => createUiChatHost({
+        service: createNativeChatService({
+          currentLease: () => resolveOrcaAccountLeaseFromSession(
+            accounts.getSiteId(),
+            accounts.client.getSessionState(),
+            accounts.client.getSessionRevision!(),
+          ),
+          chooseFolder: async () => {
+            const options = { title: '选择工作文件夹', properties: ['openDirectory', 'createDirectory'] as Array<'openDirectory' | 'createDirectory'> }
+            const parent = managedMainWindow && !managedMainWindow.isDestroyed() ? managedMainWindow : null
+            const result = await (parent ? dialog.showOpenDialog(parent, options) : dialog.showOpenDialog(options))
+            return result.canceled ? null : result.filePaths[0] ?? null
+          },
+          accountService,
+          getAccountGroupHints: readAccountGroupHints,
+          // 会扣费的请求不从 Electron 的网络栈发：断线时它会自己再发一次。不传 fetchImpl，用服务默认的那个。
+          routes: networkRoutes.relayRouting,
+          coordinator: chatCredentials,
+          codexhostHost,
+          userDataPath: managerDataDirectory,
+          bundledDeepSeekCodexModelCatalogPath: resolveBundledDeepSeekCodexModelCatalogPath(app.getAppPath()),
+          isPackaged: app.isPackaged,
+          windowsExecutionMode: windowsCliExecutionMode,
+        }),
+        onInstallationQueueChange: (listener) => systemService.onInstallationQueueChange(listener),
+        onRouteChange: (listener) => relayRouteController.subscribe(listener),
+        onError: (error) => runtimeLog.exception('ipc', 'ui-chat.tools-changed.failed', error),
+      }),
       readThemeChoice: () => {
         const preference = new PlatformSettingsStore(platformPreferencesPath, systemService.readStoredConfig().theme).read().themePreference
         return preference === 'system' ? 'auto' : preference
@@ -3891,6 +3921,7 @@ if (!hasSingleInstanceLock) {
       onUpdateQuitAborted: () => {
         canvasProjectFileInbox.resumeAfterAbortedQuit()
         accountRestoreRetry.resumeAfterAbortedQuit()
+        uiServices?.resumeAfterAbortedQuit()
       },
       prepareToQuit: async () => {
         canvasProjectFileInbox.suspendForQuit()

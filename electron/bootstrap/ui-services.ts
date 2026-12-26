@@ -145,6 +145,8 @@ export interface UiServicesHost {
   /** 各领域还有什么在做，退出、重启之前告诉客户。 */
   activeWork(): readonly UiDomainActiveWork[]
   prepareToQuit(): Promise<void>
+  /** 说好要退、又没退成（例如安装器没起来）：停掉的对话放开。 */
+  resumeAfterAbortedQuit(): void
   dispose(): void
 }
 
@@ -336,6 +338,7 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
       domainsQuiesced: () => Promise.resolve(),
       activeWork: () => [],
       prepareToQuit: () => Promise.resolve(),
+      resumeAfterAbortedQuit: noOpUnsubscribe,
       switchTrialUi,
       dispose: noOpUnsubscribe,
     }
@@ -502,6 +505,8 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
     if (disposed) return
     // 没有保存过账号、或者恢复时登录已失效，账号服务不一定再报变化；补一次，界面才不会停在「正在恢复」。
     account?.onSessionChanged()
+    // 对话服务刚建好时什么都拒绝，要告诉它现在是谁。恢复登录可能比这里先做完，不能只等下一次变化。
+    if (!chatPaused) settleChat(true)
     billingAdapter.setForeground(computeForeground())
     billingAdapter.startBalanceRefresh()
   })
@@ -521,10 +526,10 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
     ])
   }
 
-  function settleChat(): void {
+  function settleChat(always = false): void {
     if (!chat) return
     const owner = readChatOwner()
-    if (!chatPaused && owner === chatOwner) return
+    if (!always && !chatPaused && owner === chatOwner) return
     chatPaused = false
     chatOwner = owner
     void chat.accountSwitched().catch((error) => {
@@ -615,6 +620,9 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
     async prepareToQuit() {
       if (!disposed) pauseChat()
       await Promise.all([chatStopped, domains?.prepareToQuit()])
+    },
+    resumeAfterAbortedQuit() {
+      if (!disposed && chatPaused) settleChat()
     },
     onAccountChanged() {
       if (disposed) return
