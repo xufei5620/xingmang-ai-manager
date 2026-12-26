@@ -1,0 +1,713 @@
+import { randomUUID } from 'node:crypto'
+import type { RealmAccountOwner } from '../realm-account'
+import type { AutomationConversationEvent, AutomationConversationPort, AutomationHostPort, AutomationNotice } from './conversation-port'
+import {
+  CONTINUE_TEXT, failRun, interruptRun, isActive, isAwaiting, isBusy, markUnconfirmed, needsCustomer, rememberedLine,
+  replaceRun, replaceTask, resolveResume, resolveSkipReason, summarizeAnswer, toRunView, toTaskView,
+} from './run-state'
+import { isAutomationSchedule, localSlot } from './schedule'
+import { createTaskScheduler, type DueTask, type DueTaskOutcome, type TaskScheduler } from './scheduler'
+import { pruneRuns, type AutomationState, type AutomationStore, type StoredRun, type StoredTask } from './store'
+import {
+  AUTOMATION_LIMITS,
+  type AutomationErrorCode, type AutomationFailureReason, type AutomationFolder, type AutomationRunView,
+  type AutomationTaskDraft, type AutomationTaskView,
+} from './types'
+import type { UnattendedRateLimiter } from './unattended-rate-limiter'
+
+export class AutomationError extends Error {
+  constructor(readonly code: AutomationErrorCode, message: string) {
+    super(message)
+  }
+}
+
+export interface AutomationEnvironment {
+  readonly store: AutomationStore
+  readonly conversations: AutomationConversationPort
+  readonly host: AutomationHostPort
+  readonly limiter: UnattendedRateLimiter
+  readonly now: () => Date
+  readonly setTimer: (callback: () => void, delayMs: number) => () => void
+  readonly startDelay?: (taskId: string) => number
+  /** 只收种类和报错，不收任务名、内容和文件夹。 */
+  readonly onError: (error: unknown) => void
+}
+
+/** 一个账号的自动任务。换账号就关掉这一份，另开一份。 */
+export interface AutomationSession {
+  readonly owner: RealmAccountOwner
+  /** 读完、核对完上次没跑完的，才算好。读不出来就一直报那个错，不当作空的。 */
+  readonly ready: Promise<void>
+  getState(): AutomationState
+  createTask(draft: AutomationTaskDraft): Promise<AutomationTaskView>
+  updateTask(taskId: string, revision: number, draft: AutomationTaskDraft): Promise<AutomationTaskView>
+  setEnabled(taskId: string, enabled: boolean): Promise<AutomationTaskView>
+  removeTask(taskId: string): Promise<null>
+  restoreTask(taskId: string): Promise<AutomationTaskView>
+  tryTask(clientRequestId: string, taskId: string | null, draft: AutomationTaskDraft): Promise<AutomationRunView>
+  continueRun(clientRequestId: string, runId: string): Promise<AutomationRunView>
+  stopRun(runId: string): Promise<AutomationRunView>
+  declineRequest(runId: string, requestId: string): Promise<AutomationRunView>
+  rememberAnswer(runId: string, text: string): Promise<AutomationTaskView>
+  forgetAnswer(runId: string, text: string): Promise<AutomationTaskView>
+  /** 唤醒、网络恢复以后可以叫一下。 */
+  wake(): void
+  close(reason: 'app-restarted' | 'account-switched'): Promise<void>
+}
+
+interface Flight {
+  readonly controller: AbortController
+  /** 不受 60 秒 12 次限制：客户自己点的。 */
+  readonly requestedByCustomer: boolean
+  readonly folderKey: string
+  /** 占着一个位置。停下来等客户时让出来。 */
+  occupying: boolean
+  activeMs: number
+  activeSince: number | null
+  cancelTimer: (() => void) | null
+}
+
+const MAX_CONCURRENT_RUNS = 2
+const MAX_ACTIVE_MS = 3_600_000
+const STOP_TIMEOUT_MS = 20_000
+
+export function normalizeTitle(title: string, content: string): string {
+  return title.trim() || Array.from(content.trim().split(/\r?\n/)[0]).slice(0, 8).join('')
+}
+
+function assertDraft(draft: AutomationTaskDraft): void {
+  if (!draft.content.trim()) throw new AutomationError('INVALID_INPUT', '请输入任务内容。')
+  if (draft.content.length > AUTOMATION_LIMITS.contentLength) {
+    throw new AutomationError('INVALID_INPUT', `任务内容最多 ${AUTOMATION_LIMITS.contentLength} 字。`)
+  }
+  if (draft.title.trim().length > AUTOMATION_LIMITS.titleLength) {
+    throw new AutomationError('INVALID_INPUT', `任务名称最多 ${AUTOMATION_LIMITS.titleLength} 字。`)
+  }
+  if (!isAutomationSchedule(draft.schedule)) throw new AutomationError('INVALID_INPUT', '执行时间不正确。')
+  if (!draft.providerId) throw new AutomationError('INVALID_INPUT', '请选择使用的 AI。')
+}
+
+export function createAutomationSession(
+  environment: AutomationEnvironment,
+  owner: RealmAccountOwner,
+  onChange: () => void,
+): AutomationSession {
+  const { store, conversations, host, limiter, now, setTimer } = environment
+  let state: AutomationState = { tasks: [], runs: [] }
+  let chain: Promise<unknown> = Promise.resolve()
+  let closed = false
+  const flights = new Map<string, Flight>()
+  const waiting: string[] = []
+  const removed = new Map<string, { readonly task: StoredTask; readonly index: number }>()
+  const scheduler: TaskScheduler = createTaskScheduler({
+    now, setTimer, startDelay: environment.startDelay, onDue: claimDue, onError: environment.onError,
+  })
+
+  function isoNow(): string {
+    return now().toISOString()
+  }
+
+  function assertOpen(): void {
+    if (closed) throw new AutomationError('ACCOUNT_SWITCHED', '账号刚刚切换，请重试。')
+  }
+
+  /** 所有改动排成一条队，一件写完盘再做下一件。 */
+  function enqueue<T>(work: () => Promise<T>): Promise<T> {
+    const next = chain.then(work)
+    chain = next.catch(() => undefined)
+    return next
+  }
+
+  /** 写进硬盘才算数。领号、发送、改任务都走这里：写不进去就不能往下做。 */
+  async function save(next: AutomationState): Promise<void> {
+    if (next === state) return
+    const pruned = { ...next, runs: pruneRuns(next.runs, now()) }
+    await store.write(owner, pruned)
+    state = pruned
+    onChange()
+  }
+
+  /** 已经发生的事（做完了、停了）：写盘失败也要记住，下一次保存会一起写进去。 */
+  async function record(next: AutomationState): Promise<void> {
+    try {
+      await save(next)
+    } catch (error) {
+      state = next
+      onChange()
+      environment.onError(error)
+    }
+  }
+
+  function findTask(taskId: string): StoredTask {
+    const task = state.tasks.find((item) => item.taskId === taskId)
+    if (!task) throw new AutomationError('TASK_NOT_FOUND', '任务找不到了。')
+    return task
+  }
+
+  function findRun(runId: string): StoredRun {
+    const run = state.runs.find((item) => item.runId === runId)
+    if (!run) throw new AutomationError('RUN_NOT_FOUND', '这条记录找不到了。')
+    return run
+  }
+
+  function viewTask(taskId: string): AutomationTaskView {
+    return toTaskView(findTask(taskId), state, now())
+  }
+
+  function viewRun(runId: string): AutomationRunView {
+    return toRunView(findRun(runId))
+  }
+
+  function notify(run: StoredRun, kind: AutomationNotice['kind'], body: string): void {
+    try {
+      host.notify({ kind, title: run.title, body, conversationId: run.conversationId })
+    } catch (error) {
+      environment.onError(error)
+    }
+  }
+
+  function notifyFailure(runId: string): void {
+    const run = state.runs.find((item) => item.runId === runId)
+    if (!run) return
+    if (run.pauseReason === 'ran-too-long') notify(run, 'paused', '已经运行 1 小时，先停下了')
+    else if (run.pauseReason === 'failed-repeatedly') notify(run, 'paused', '连着 3 次没做成，先停下了')
+    else notify(run, 'failed', run.failureReason === 'insufficient-balance' ? '余额不足，未完成' : '未完成')
+  }
+
+  function buildRun(input: {
+    readonly task: StoredTask | null
+    readonly title: string
+    readonly content: string
+    readonly providerId: string
+    readonly folder: AutomationFolder | null
+    readonly notifyOnCompletion: boolean
+    readonly trigger: StoredRun['trigger']
+    readonly requestId: string
+    readonly scheduledFor: string | null
+  }): StoredRun {
+    return {
+      runId: randomUUID(),
+      taskId: input.task?.taskId ?? null,
+      title: input.title,
+      content: input.content,
+      providerId: input.providerId,
+      folderId: input.folder?.folderId ?? null,
+      folderName: input.folder?.displayName ?? null,
+      notifyOnCompletion: input.notifyOnCompletion,
+      trigger: input.trigger,
+      status: 'queued',
+      failureReason: null,
+      pauseReason: null,
+      skipReason: null,
+      summary: '',
+      scheduledFor: input.scheduledFor,
+      startedAt: isoNow(),
+      endedAt: null,
+      conversationId: null,
+      requestIds: [input.requestId],
+      sentCount: 0,
+      hasProgress: false,
+      pendingRequestId: null,
+      canRemember: false,
+      costLabel: null,
+    }
+  }
+
+  function claimDue(due: DueTask): Promise<DueTaskOutcome> {
+    return enqueue(async () => {
+      const task = state.tasks.find((item) => item.taskId === due.taskId)
+      if (closed || !task?.enabled) return 'claimed'
+      const skipReason = resolveSkipReason(state, task.taskId)
+      const queued = buildRun({
+        ...task, task, trigger: due.late ? 'catch-up' : 'schedule', requestId: randomUUID(),
+        scheduledFor: due.scheduledFor.toISOString(),
+      })
+      const run: StoredRun = skipReason
+        ? { ...queued, status: 'skipped', skipReason, requestIds: [], endedAt: queued.startedAt }
+        : queued
+      try {
+        // 时间点和这条记录一起写盘：要么都在，要么都不在，不会漏跑也不会跑两次。
+        await save(replaceTask({ ...state, runs: [run, ...state.runs] }, task.taskId, (item) => ({ ...item, after: due.slot })))
+      } catch (error) {
+        environment.onError(error)
+        return 'retry'
+      }
+      if (!skipReason) launch(run, false)
+      return 'claimed'
+    })
+  }
+
+  function launch(run: StoredRun, requestedByCustomer: boolean): void {
+    flights.set(run.runId, {
+      controller: new AbortController(),
+      requestedByCustomer,
+      folderKey: run.folderId ?? '',
+      occupying: false,
+      activeMs: 0,
+      activeSince: null,
+      cancelTimer: null,
+    })
+    if (requestedByCustomer) waiting.unshift(run.runId)
+    else waiting.push(run.runId)
+    pump()
+  }
+
+  /** 最多两个一起跑；同一个文件夹一次一个，免得互相改对方的文件。 */
+  function pump(): void {
+    const occupied = [...flights.values()].filter((flight) => flight.occupying)
+    for (const runId of [...waiting]) {
+      if (closed || occupied.length >= MAX_CONCURRENT_RUNS) return
+      const flight = flights.get(runId)
+      if (flight && occupied.some((other) => other.folderKey === flight.folderKey)) continue
+      waiting.splice(waiting.indexOf(runId), 1)
+      if (!flight) continue
+      flight.occupying = true
+      occupied.push(flight)
+      void start(runId, flight).catch(environment.onError)
+    }
+  }
+
+  function stopClock(flight: Flight): void {
+    flight.cancelTimer?.()
+    flight.cancelTimer = null
+    if (flight.activeSince !== null) flight.activeMs += performance.now() - flight.activeSince
+    flight.activeSince = null
+  }
+
+  /** 只算真的在跑的时间，等客户回答的不算。 */
+  function startClock(runId: string, flight: Flight): void {
+    if (flight.activeSince !== null) return
+    flight.activeSince = performance.now()
+    flight.cancelTimer = setTimer(() => void pauseLongRun(runId).catch(environment.onError), Math.max(1, MAX_ACTIVE_MS - flight.activeMs))
+  }
+
+  function land(runId: string): void {
+    const flight = flights.get(runId)
+    if (!flight) return
+    stopClock(flight)
+    flights.delete(runId)
+    pump()
+  }
+
+  function pauseLongRun(runId: string): Promise<void> {
+    return enqueue(async () => {
+      const run = state.runs.find((item) => item.runId === runId)
+      if (closed || run?.status !== 'running') return
+      flights.get(runId)?.controller.abort()
+      await stopConversation(run.conversationId)
+      await record(replaceRun(state, runId, (item) => ({
+        ...item, status: 'paused', pauseReason: 'ran-too-long', hasProgress: true, endedAt: isoNow(),
+      })))
+      land(runId)
+      notifyFailure(runId)
+    })
+  }
+
+  /** 停止在队里等着做，对话那边没有回应也不能把后面的全堵住。返回有没有确认停下。 */
+  async function stopConversation(conversationId: string | null): Promise<boolean> {
+    if (!conversationId) return true
+    let cancelTimer = () => {}
+    const timeout = new Promise<false>((resolve) => { cancelTimer = setTimer(() => resolve(false), STOP_TIMEOUT_MS) })
+    try {
+      return await Promise.race([conversations.stop(conversationId).then(() => true), timeout])
+    } catch (error) {
+      environment.onError(error)
+      return false
+    } finally {
+      cancelTimer()
+    }
+  }
+
+  async function finishFailed(runId: string, reason: AutomationFailureReason): Promise<void> {
+    await record(failRun(state, runId, reason, isoNow()))
+    land(runId)
+    notifyFailure(runId)
+  }
+
+  async function start(runId: string, flight: Flight): Promise<void> {
+    const { signal } = flight.controller
+    const queued = findRun(runId)
+    let { conversationId, folderName } = queued
+    if (!conversationId) {
+      const opened = await conversations.open({ title: queued.title, providerId: queued.providerId, folderId: queued.folderId })
+        .catch((error: unknown) => {
+          environment.onError(error)
+          return { ok: false as const, reason: 'other' as const }
+        })
+      if (!opened.ok) {
+        return enqueue(async () => {
+          if (!closed && !signal.aborted) await finishFailed(runId, opened.reason)
+        })
+      }
+      conversationId = opened.conversationId
+      folderName = opened.folderName ?? folderName
+    }
+    if (!flight.requestedByCustomer) {
+      try {
+        await limiter.acquire({ signal })
+      } catch {
+        return
+      }
+    }
+    // 先记下编号、写进硬盘，再交出去。写不进去就不发。
+    const requestId = await enqueue(async () => {
+      if (closed || signal.aborted || findRun(runId).status !== 'queued') return null
+      try {
+        await save(replaceRun(state, runId, (run) => ({
+          ...run, status: 'sending', conversationId, folderName, sentCount: run.sentCount + 1,
+        })))
+      } catch (error) {
+        environment.onError(error)
+        await finishFailed(runId, 'other')
+        return null
+      }
+      return findRun(runId).requestIds.at(-1) ?? null
+    })
+    if (!requestId) return
+    // 关掉以后就不再写盘，也不能再发。
+    if (closed || signal.aborted) return
+    const sent = await conversations.send({
+      conversationId, clientRequestId: requestId, text: queued.hasProgress ? CONTINUE_TEXT : queued.content,
+    }).catch((error: unknown) => {
+      environment.onError(error)
+      return { outcome: 'unknown' as const }
+    })
+    if (signal.aborted) {
+      // 停止点在交出去的那一瞬间：那时对话可能还没开始，再停一次，不能让它自己跑下去。
+      if (sent.outcome !== 'not-sent') await stopConversation(conversationId)
+      return
+    }
+    await enqueue(async () => {
+      // 事件比发送的结果先到时，已经记好了，不要改回去。
+      if (closed || findRun(runId).status !== 'sending') return
+      if (sent.outcome === 'accepted') {
+        await record(replaceRun(state, runId, (run) => ({ ...run, status: 'running' })))
+        startClock(runId, flight)
+        return
+      }
+      if (sent.outcome === 'not-sent') {
+        state = replaceRun(state, runId, (run) => ({ ...run, sentCount: run.sentCount - 1 }))
+        await finishFailed(runId, sent.reason)
+        return
+      }
+      await record(markUnconfirmed(state, runId, isoNow()))
+      land(runId)
+      if (findRun(runId).status === 'paused') notifyFailure(runId)
+      else notify(findRun(runId), 'failed', '结果未确认，请查看')
+    })
+  }
+
+  /** 客户在对话里自己接着聊，只认这个任务最近的那一次，不把很久以前的又变成进行中。 */
+  function canRejoin(run: StoredRun): boolean {
+    if (run.status !== 'unconfirmed' && !isAwaiting(run) && resolveResume(run) === null) return false
+    return state.runs.find((item) => item.taskId === run.taskId && item.status !== 'skipped')?.runId === run.runId
+  }
+
+  async function applyEvent(event: AutomationConversationEvent): Promise<void> {
+    const run = state.runs.find((item) => item.conversationId === event.conversationId)
+    if (closed || !run) return
+    const { runId } = run
+    const flight = flights.get(runId)
+    const inTurn = run.status === 'sending' || run.status === 'running' || isAwaiting(run) || run.status === 'unconfirmed'
+    switch (event.type) {
+      case 'turn-started':
+        if (run.status === 'sending') {
+          await record(replaceRun(state, runId, (item) => ({ ...item, status: 'running' })))
+          if (flight) startClock(runId, flight)
+        } else if (event.clientRequestId === null && canRejoin(run)) {
+          await record(replaceTask(replaceRun(state, runId, (item) => ({
+            ...item, status: 'running', failureReason: null, pauseReason: null, pendingRequestId: null, endedAt: null,
+          })), run.trigger === 'trial' ? null : run.taskId, (task) => ({ ...task, failures: 0 })))
+        }
+        return
+      case 'progress':
+        if (inTurn && !run.hasProgress) await record(replaceRun(state, runId, (item) => ({ ...item, hasProgress: true })))
+        return
+      case 'waiting':
+        if (!inTurn || run.pendingRequestId === event.requestId) return
+        await record(replaceRun(state, runId, (item) => ({
+          ...item,
+          status: event.kind === 'answer' ? 'awaiting-answer' : 'awaiting-confirmation',
+          pendingRequestId: event.requestId,
+          canRemember: event.kind === 'answer' && event.canRemember,
+          hasProgress: true,
+          endedAt: null,
+        })))
+        if (flight) {
+          stopClock(flight)
+          flight.occupying = false
+          pump()
+        }
+        // 一个问题只提醒一次，不写问题内容：里面可能有客户不想出现在屏幕角上的东西。
+        notify(run, event.kind === 'answer' ? 'awaiting-answer' : 'awaiting-confirmation', event.kind === 'answer' ? '有问题需要回答' : '有操作需要确认')
+        return
+      case 'resolved':
+        if (!isAwaiting(run)) return
+        await record(replaceRun(state, runId, (item) => ({ ...item, status: 'running', pendingRequestId: null })))
+        if (flight) startClock(runId, flight)
+        return
+      case 'completed': {
+        if (!inTurn) return
+        const summary = summarizeAnswer(event.text)
+        await record(replaceTask(replaceRun(state, runId, (item) => ({
+          ...item, status: 'completed', summary, hasProgress: true, pendingRequestId: null,
+          costLabel: event.costLabel ?? item.costLabel, endedAt: isoNow(),
+        })), run.trigger === 'trial' ? null : run.taskId, (task) => ({ ...task, failures: 0 })))
+        land(runId)
+        if (run.notifyOnCompletion) notify(run, 'completed', summary || '已完成')
+        return
+      }
+      case 'stopped':
+        if (!inTurn) return
+        await record(replaceRun(state, runId, (item) => ({ ...item, status: 'stopped', pendingRequestId: null, endedAt: isoNow() })))
+        land(runId)
+        return
+      case 'failed':
+        if (inTurn) await finishFailed(runId, event.reason)
+    }
+  }
+
+  async function haltRun(run: StoredRun): Promise<void> {
+    flights.get(run.runId)?.controller.abort()
+    const index = waiting.indexOf(run.runId)
+    if (index >= 0) waiting.splice(index, 1)
+    // 先停再记：停的时候对话那边会报一声「已停止」，跟这里记的是同一件事。
+    await stopConversation(run.conversationId)
+    await record(replaceRun(state, run.runId, (item) => ({ ...item, status: 'stopped', pendingRequestId: null, endedAt: isoNow() })))
+    land(run.runId)
+  }
+
+  async function haltTask(taskId: string, match: (run: StoredRun) => boolean): Promise<void> {
+    for (const run of state.runs.filter((item) => item.taskId === taskId && match(item))) await haltRun(run)
+  }
+
+  async function resolveDraftFolder(folderId: string | null, current: AutomationFolder | null): Promise<AutomationFolder | null> {
+    if (folderId === null) return null
+    if (current?.folderId === folderId) return current
+    const folder = await host.resolveFolder(folderId)
+    if (!folder) throw new AutomationError('INVALID_INPUT', '文件夹找不到了，请重新选择。')
+    return folder
+  }
+
+  function armTask(task: StoredTask): void {
+    if (task.enabled && !closed) scheduler.arm(task.taskId, { schedule: task.schedule, after: task.after })
+    else scheduler.cancel(task.taskId)
+  }
+
+  const ready = enqueue(async () => {
+    const stored = await store.read(owner)
+    if (closed) return
+    const endedAt = isoNow()
+    const recovered = { ...stored, runs: stored.runs.map((run) => interruptRun(run, 'app-restarted', endedAt)) }
+    await record(recovered)
+    for (const task of state.tasks) armTask(task)
+  })
+  ready.catch(() => undefined)
+
+  /** 改动前先等读完；读失败的一律报那个错，不能在空的上面保存，把原来的冲掉。 */
+  async function mutate<T>(work: () => Promise<T>): Promise<T> {
+    await ready
+    return enqueue(async () => {
+      assertOpen()
+      return work()
+    })
+  }
+
+  const unsubscribe = conversations.subscribe((event) => {
+    void enqueue(() => applyEvent(event)).catch(environment.onError)
+  })
+
+  return {
+    owner,
+    ready,
+    getState: () => state,
+    createTask: (draft) => mutate(async () => {
+      assertDraft(draft)
+      if (state.tasks.length >= AUTOMATION_LIMITS.tasks) {
+        throw new AutomationError('LIMIT_REACHED', `最多创建 ${AUTOMATION_LIMITS.tasks} 个自动任务。`)
+      }
+      const task: StoredTask = {
+        taskId: randomUUID(),
+        revision: 1,
+        templateId: draft.templateId,
+        title: normalizeTitle(draft.title, draft.content),
+        content: draft.content.trim(),
+        schedule: draft.schedule,
+        enabled: true,
+        providerId: draft.providerId,
+        folder: await resolveDraftFolder(draft.folderId, null),
+        notifyOnCompletion: draft.notifyOnCompletion,
+        after: localSlot(now()),
+        failures: 0,
+      }
+      await save({ ...state, tasks: [...state.tasks, task] })
+      armTask(task)
+      return viewTask(task.taskId)
+    }),
+    updateTask: (taskId, revision, draft) => mutate(async () => {
+      assertDraft(draft)
+      const task = findTask(taskId)
+      if (task.revision !== revision) throw new AutomationError('STALE_REVISION', '任务内容刚刚变了，请重新打开后修改。')
+      const rescheduled = JSON.stringify(task.schedule) !== JSON.stringify(draft.schedule)
+      const next: StoredTask = {
+        ...task,
+        revision: revision + 1,
+        title: normalizeTitle(draft.title, draft.content),
+        content: draft.content.trim(),
+        schedule: draft.schedule,
+        providerId: draft.providerId,
+        folder: await resolveDraftFolder(draft.folderId, task.folder),
+        notifyOnCompletion: draft.notifyOnCompletion,
+        after: rescheduled ? localSlot(now()) : task.after,
+      }
+      await save(replaceTask(state, taskId, () => next))
+      armTask(next)
+      return viewTask(taskId)
+    }),
+    setEnabled: (taskId, enabled) => mutate(async () => {
+      const task = findTask(taskId)
+      if (task.enabled !== enabled) {
+        const next: StoredTask = { ...task, enabled, revision: task.revision + 1, after: localSlot(now()), failures: 0 }
+        // 重新启用就是不再等那一次了，不然它还挡着，到点又不跑。
+        await save({
+          ...replaceTask(state, taskId, () => next),
+          runs: state.runs.map((run) => (enabled && run.taskId === taskId && run.status === 'paused'
+            ? { ...run, status: 'stopped', pauseReason: null } : run)),
+        })
+        armTask(next)
+        if (!enabled) await haltTask(taskId, isBusy)
+      }
+      return viewTask(taskId)
+    }),
+    removeTask: (taskId) => mutate(async () => {
+      const task = findTask(taskId)
+      const index = state.tasks.indexOf(task)
+      await save({ ...state, tasks: state.tasks.filter((item) => item !== task) })
+      scheduler.cancel(taskId)
+      removed.set(taskId, { task, index })
+      await haltTask(taskId, isActive)
+      return null
+    }),
+    restoreTask: (taskId) => mutate(async () => {
+      const entry = removed.get(taskId)
+      if (!entry) throw new AutomationError('TASK_NOT_FOUND', '任务找不到了。')
+      const task = { ...entry.task, after: localSlot(now()) }
+      const tasks = [...state.tasks]
+      tasks.splice(entry.index, 0, task)
+      await save({ ...state, tasks })
+      removed.delete(taskId)
+      armTask(task)
+      return viewTask(taskId)
+    }),
+    tryTask: (clientRequestId, taskId, draft) => mutate(async () => {
+      const known = state.runs.find((run) => run.requestIds.includes(clientRequestId))
+      if (known) return toRunView(known)
+      assertDraft(draft)
+      const task = taskId === null ? null : findTask(taskId)
+      if (state.runs.some((run) => run.taskId === taskId && isActive(run))) {
+        throw new AutomationError('ALREADY_RUNNING', '上一次还没结束，请稍后再试。')
+      }
+      const run = buildRun({
+        task,
+        title: normalizeTitle(draft.title, draft.content),
+        content: draft.content.trim(),
+        providerId: draft.providerId,
+        folder: await resolveDraftFolder(draft.folderId, task?.folder ?? null),
+        notifyOnCompletion: draft.notifyOnCompletion,
+        trigger: 'trial',
+        requestId: clientRequestId,
+        scheduledFor: null,
+      })
+      await save({ ...state, runs: [run, ...state.runs] })
+      launch(run, true)
+      return viewRun(run.runId)
+    }),
+    continueRun: (clientRequestId, runId) => mutate(async () => {
+      const run = findRun(runId)
+      if (run.requestIds.includes(clientRequestId)) return toRunView(run)
+      if (state.runs.some((item) => item.requestIds.includes(clientRequestId))) {
+        throw new AutomationError('INVALID_INPUT', '操作已失效，请重试。')
+      }
+      if (resolveResume(run) === null) throw new AutomationError('NOT_RESUMABLE', '这一次不能继续，请进入对话查看。')
+      if (state.runs.some((item) => item !== run && item.taskId === run.taskId && isActive(item))) {
+        throw new AutomationError('ALREADY_RUNNING', '这个任务正在运行。')
+      }
+      await save(replaceTask(replaceRun(state, runId, (item) => ({
+        ...item, status: 'queued', failureReason: null, pauseReason: null, endedAt: null,
+        requestIds: [...item.requestIds, clientRequestId],
+      })), run.taskId, (task) => ({ ...task, failures: 0 })))
+      launch(findRun(runId), true)
+      return viewRun(runId)
+    }),
+    stopRun: (runId) => mutate(async () => {
+      const run = findRun(runId)
+      if (isActive(run)) await haltRun(run)
+      return viewRun(runId)
+    }),
+    declineRequest: (runId, requestId) => mutate(async () => {
+      const run = findRun(runId)
+      if (run.status !== 'awaiting-confirmation' || run.pendingRequestId !== requestId || !run.conversationId
+        || !await conversations.decline({ conversationId: run.conversationId, requestId })) {
+        throw new AutomationError('REQUEST_EXPIRED', '这一项已经处理过了。')
+      }
+      return viewRun(runId)
+    }),
+    rememberAnswer: (runId, text) => mutate(async () => {
+      const run = findRun(runId)
+      const line = rememberedLine(text)
+      if (!run.canRemember || !run.taskId || !line) throw new AutomationError('INVALID_INPUT', '这一项不能写入任务内容。')
+      const task = findTask(run.taskId)
+      if (task.content.endsWith(line)) return viewTask(task.taskId)
+      if (task.content.length + line.length > AUTOMATION_LIMITS.contentLength) {
+        throw new AutomationError('LIMIT_REACHED', '任务内容已满，请先精简。')
+      }
+      await save(replaceTask(state, task.taskId, (item) => ({ ...item, content: item.content + line, revision: item.revision + 1 })))
+      return viewTask(task.taskId)
+    }),
+    forgetAnswer: (runId, text) => mutate(async () => {
+      const task = findTask(findRun(runId).taskId ?? '')
+      const line = rememberedLine(text)
+      if (!line || !task.content.endsWith(line)) throw new AutomationError('STALE_REVISION', '任务内容已经修改，请手动删除。')
+      await save(replaceTask(state, task.taskId, (item) => ({ ...item, content: item.content.slice(0, -line.length), revision: item.revision + 1 })))
+      return viewTask(task.taskId)
+    }),
+    wake: () => scheduler.wake(),
+    async close(reason) {
+      if (closed) return
+      scheduler.dispose()
+      for (const flight of flights.values()) {
+        flight.controller.abort()
+        stopClock(flight)
+      }
+      waiting.length = 0
+      await enqueue(async () => {
+        closed = true
+        unsubscribe()
+        const active = state.runs.filter(isActive)
+        const stopped = new Set<string>()
+        await Promise.all(active.map(async (run) => {
+          if (await stopConversation(run.conversationId)) stopped.add(run.runId)
+        }))
+        const endedAt = isoNow()
+        // 确认停下的写「已停止」，没等到回应的才写「结果未确认」。
+        if (active.length > 0) {
+          await record({
+            ...state,
+            runs: state.runs.map((run) => (run.status === 'running' && stopped.has(run.runId)
+              ? { ...run, status: 'stopped', failureReason: reason, hasProgress: true, endedAt }
+              : interruptRun(run, reason, endedAt))),
+          })
+        }
+        flights.clear()
+      })
+    },
+  }
+}
+
+export function countAttention(state: AutomationState): number {
+  return state.runs.filter(needsCustomer).length
+}
+
+export function countBusy(state: AutomationState): number {
+  return state.runs.filter(isBusy).length
+}

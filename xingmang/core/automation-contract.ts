@@ -1,0 +1,175 @@
+import type { UiResult, UiUnsubscribe } from './common'
+
+/**
+ * 自动任务（M1-06）：到点由星芒主进程新开一条普通对话，把任务内容发过去。
+ * 客户点「查看」「回答」进的就是那条对话，历史对话里也有。界面只拿编号和文件夹名字。
+ */
+export const AUTOMATION_LIMITS = {
+  tasks: 50,
+  titleLength: 40,
+  contentLength: 4_000,
+  rememberedLength: 80,
+  runs: 300,
+} as const
+
+export type AutomationSchedule =
+  | { readonly frequency: 'daily' | 'workdays'; readonly time: string }
+  | { readonly frequency: 'weekly'; readonly weekday: 1 | 2 | 3 | 4 | 5 | 6 | 7; readonly time: string }
+  | { readonly frequency: 'monthly'; readonly day: number; readonly time: string }
+
+export type AutomationErrorCode =
+  | 'UNAUTHENTICATED'
+  | 'ACCOUNT_SWITCHED'
+  | 'INVALID_INPUT'
+  | 'TASK_NOT_FOUND'
+  | 'RUN_NOT_FOUND'
+  | 'LIMIT_REACHED'
+  /** 编辑期间任务已经变了，例如在对话里写进了一句。 */
+  | 'STALE_REVISION'
+  | 'ALREADY_RUNNING'
+  | 'NOT_RESUMABLE'
+  | 'REQUEST_EXPIRED'
+  | 'STORAGE_UNAVAILABLE'
+  | 'STORAGE_FAILED'
+  | 'OPERATION_FAILED'
+
+export interface AutomationFolder {
+  readonly folderId: string
+  readonly displayName: string
+}
+
+export interface AutomationAiOption {
+  readonly providerId: string
+  readonly displayName: string
+  readonly available: boolean
+  readonly unavailableReason: string | null
+}
+
+export type AutomationRunStatus =
+  /** 已领号，还没发出去：前面的没跑完，或者 60 秒内次数满了。 */
+  | 'queued'
+  | 'running'
+  | 'awaiting-answer'
+  | 'awaiting-confirmation'
+  | 'completed'
+  | 'stopped'
+  | 'failed'
+  /** 停下等客户点「继续」，没点之前到点不再运行。原因见 pauseReason。 */
+  | 'paused'
+  /** 发出去了，不知道结果。不自动重发。 */
+  | 'unconfirmed'
+  | 'skipped'
+
+export type AutomationFailureReason =
+  | 'network'
+  | 'insufficient-balance'
+  | 'ai-unavailable'
+  | 'ai-busy'
+  | 'tool-exited'
+  | 'folder-unavailable'
+  | 'app-restarted'
+  | 'account-switched'
+  | 'other'
+
+export type AutomationPauseReason = 'ran-too-long' | 'failed-repeatedly'
+
+export type AutomationSkipReason = 'still-running' | 'awaiting-customer' | 'paused'
+
+export interface AutomationRunView {
+  readonly runId: string
+  /** 试运行还没创建的任务时为 null。 */
+  readonly taskId: string | null
+  readonly title: string
+  readonly trigger: 'schedule' | 'catch-up' | 'trial'
+  readonly status: AutomationRunStatus
+  readonly failureReason: AutomationFailureReason | null
+  readonly pauseReason: AutomationPauseReason | null
+  readonly skipReason: AutomationSkipReason | null
+  /** 完成后回答的第一句；没有就是空字符串。 */
+  readonly summary: string
+  readonly scheduledFor: string | null
+  readonly startedAt: string
+  readonly endedAt: string | null
+  readonly conversationId: string | null
+  /** 这一次用的文件夹。 */
+  readonly folderName: string | null
+  /** 向 AI 发了几次。客户每点一次「继续」加一，每次都另外计费。 */
+  readonly requestCount: number
+  /** 停下之前做过事给「继续」，什么都没做过给「重试」，不能接着做为 null。 */
+  readonly resume: 'continue' | 'retry' | null
+  /** 等客户批准的那一项，「拒绝」时带回来。 */
+  readonly pendingRequestId: string | null
+  /** 对话里的回答能不能写进任务内容。保密内容和批准不能。 */
+  readonly canRemember: boolean
+  readonly costLabel: string | null
+}
+
+export interface AutomationTaskView {
+  readonly taskId: string
+  readonly revision: number
+  /** 从哪条推荐任务来的，用来配图；自己写的为 null。 */
+  readonly templateId: string | null
+  readonly title: string
+  readonly content: string
+  readonly schedule: AutomationSchedule
+  readonly enabled: boolean
+  readonly providerId: string
+  /** null 用默认文件夹。 */
+  readonly folder: AutomationFolder | null
+  readonly notifyOnCompletion: boolean
+  readonly nextRunAt: string | null
+  /** 停下来等客户的那一次，卡片上的「待回答」点进去就是它。 */
+  readonly attentionRunId: string | null
+}
+
+export interface AutomationOverview {
+  readonly tasks: readonly AutomationTaskView[]
+  /** 最近的在前。 */
+  readonly runs: readonly AutomationRunView[]
+  /** 左侧栏的数字：待回答、待确认、已暂停。 */
+  readonly attentionCount: number
+  readonly aiOptions: readonly AutomationAiOption[]
+  /** 开机时启动没开，重启电脑后要打开星芒才会运行。读不到为 null，界面不显示那一行。 */
+  readonly launchAtLogin: boolean | null
+}
+
+export interface AutomationTaskDraft {
+  readonly templateId: string | null
+  /** 可以留空，由主进程取任务内容的开头。 */
+  readonly title: string
+  readonly content: string
+  readonly schedule: AutomationSchedule
+  readonly providerId: string
+  readonly folderId: string | null
+  readonly notifyOnCompletion: boolean
+}
+
+export type AutomationDomainEvent = { readonly type: 'overview-changed'; readonly overview: AutomationOverview }
+
+type Reply<TData> = Promise<UiResult<TData, AutomationErrorCode>>
+
+export interface AutomationDomainService {
+  getOverview(): Reply<AutomationOverview>
+  createTask(input: { readonly draft: AutomationTaskDraft }): Reply<AutomationTaskView>
+  updateTask(input: { readonly taskId: string; readonly revision: number; readonly draft: AutomationTaskDraft }): Reply<AutomationTaskView>
+  /** 停用时正在跑的也停下。 */
+  setEnabled(input: { readonly taskId: string; readonly enabled: boolean }): Reply<AutomationTaskView>
+  removeTask(input: { readonly taskId: string }): Reply<null>
+  /** 撤销刚才的删除。 */
+  restoreTask(input: { readonly taskId: string }): Reply<AutomationTaskView>
+  /** 按眼前填的内容马上跑一次，不保存任务。同一个 clientRequestId 只跑一次。 */
+  tryTask(input: { readonly clientRequestId: string; readonly taskId: string | null; readonly draft: AutomationTaskDraft }): Reply<AutomationRunView>
+  /** 客户点「继续」「重试」，是一次新的请求，会再计费。 */
+  continueRun(input: { readonly clientRequestId: string; readonly runId: string }): Reply<AutomationRunView>
+  stopRun(input: { readonly runId: string }): Reply<AutomationRunView>
+  /** 只能拒绝。允许要进对话，看过内容再点。 */
+  declineRequest(input: { readonly runId: string; readonly requestId: string }): Reply<AutomationRunView>
+  /** 「以后按此处理」：把客户看过的那句话加到任务内容末尾。 */
+  rememberAnswer(input: { readonly runId: string; readonly text: string }): Reply<AutomationTaskView>
+  /** 撤销刚写进去的那一句。 */
+  forgetAnswer(input: { readonly runId: string; readonly text: string }): Reply<AutomationTaskView>
+  /** 由主进程弹系统的选择框；取消为 null。 */
+  chooseFolder(): Reply<AutomationFolder | null>
+  setLaunchAtLogin(input: { readonly enabled: boolean }): Reply<null>
+  subscribe(listener: (event: AutomationDomainEvent) => void): UiUnsubscribe
+}

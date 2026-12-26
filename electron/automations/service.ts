@@ -1,0 +1,150 @@
+import type { RealmAccountOwner } from '../realm-account'
+import type { UiActionHint, UiResult } from '../native-chat/types'
+import { countAttention, countBusy, createAutomationSession, AutomationError, type AutomationEnvironment, type AutomationSession } from './session'
+import { toRunView, toTaskView } from './run-state'
+import { AutomationStoreError } from './store'
+import type { AutomationDomainEvent, AutomationDomainService, AutomationErrorCode, AutomationOverview } from './types'
+
+export interface AutomationMainService extends AutomationDomainService {
+  /** 登录、换账号、退出登录都叫它。先把旧账号正在跑的停下、记好，再换。 */
+  switchAccount(owner: RealmAccountOwner | null): Promise<void>
+  /** 退出软件前问客户用：还有几件在跑。等客户回答的不算。 */
+  countRunning(): number
+  /** 唤醒、断网恢复以后叫一下，不叫也会在一分钟内发现错过的。 */
+  wake(): void
+  dispose(): Promise<void>
+}
+
+const actionHints: Partial<Record<AutomationErrorCode, UiActionHint>> = { UNAUTHENTICATED: 'sign-in' }
+
+export function createAutomationService(environment: AutomationEnvironment): AutomationMainService {
+  const listeners = new Set<(event: AutomationDomainEvent) => void>()
+  let session: AutomationSession | null = null
+  let switching: Promise<void> = Promise.resolve()
+  let disposed = false
+  let version = 0
+  let target: RealmAccountOwner | null = null
+  let switchCount = 0
+
+  function requireSession(): AutomationSession {
+    if (!session) throw new AutomationError('UNAUTHENTICATED', '请先登录。')
+    return session
+  }
+
+  async function answer<T>(work: (current: AutomationSession) => Promise<T>): Promise<UiResult<T, AutomationErrorCode>> {
+    try {
+      const current = requireSession()
+      const data = await work(current)
+      if (session !== current) throw new AutomationError('ACCOUNT_SWITCHED', '账号刚刚切换，请重试。')
+      return { ok: true, data }
+    } catch (error) {
+      const known = error instanceof AutomationError || error instanceof AutomationStoreError
+      if (!known) environment.onError(error)
+      const code: AutomationErrorCode = known ? error.code : 'OPERATION_FAILED'
+      return {
+        ok: false,
+        error: {
+          code,
+          customerMessage: known ? error.message : '操作未完成，请稍后重试。',
+          retryable: code === 'STORAGE_FAILED' || code === 'OPERATION_FAILED',
+          ...(actionHints[code] ? { actionHint: actionHints[code] } : {}),
+        },
+      }
+    }
+  }
+
+  async function buildOverview(current: AutomationSession): Promise<AutomationOverview> {
+    await current.ready
+    const [aiOptions, launchAtLogin] = await Promise.all([
+      environment.conversations.listAiOptions().catch((error: unknown) => {
+        environment.onError(error)
+        return []
+      }),
+      environment.host.readLaunchAtLogin().catch(() => null),
+    ])
+    // 等上面两样的时候可能又变了，最后才取状态。
+    const state = current.getState()
+    const now = environment.now()
+    return {
+      tasks: state.tasks.map((task) => toTaskView(task, state, now)),
+      runs: state.runs.map(toRunView),
+      attentionCount: countAttention(state),
+      aiOptions,
+      launchAtLogin,
+    }
+  }
+
+  async function publish(): Promise<void> {
+    const current = session
+    if (!current || listeners.size === 0) return
+    version += 1
+    const own = version
+    const overview = await buildOverview(current)
+    // 后来又变过的，由后来那一次发，不让旧的盖住新的。
+    if (session !== current || own !== version) return
+    for (const listener of [...listeners]) {
+      try {
+        listener({ type: 'overview-changed', overview })
+      } catch (error) {
+        environment.onError(error)
+      }
+    }
+  }
+
+  function announceChange(): void {
+    void publish().catch(environment.onError)
+  }
+
+  function replaceSession(owner: RealmAccountOwner | null, reason: 'app-restarted' | 'account-switched'): Promise<void> {
+    switchCount += 1
+    const own = switchCount
+    target = owner
+    const previous = session
+    session = null
+    const closing = previous?.close(reason).catch(environment.onError)
+    switching = switching.then(() => closing).then(() => {
+      // 旧的收好才开新的：换回同一个账号时，两份同时写一个文件会互相盖掉。
+      if (disposed || !owner || own !== switchCount) return
+      session = createAutomationSession(environment, owner, announceChange)
+      announceChange()
+    })
+    return switching
+  }
+
+  return {
+    getOverview: () => answer(buildOverview),
+    createTask: ({ draft }) => answer((current) => current.createTask(draft)),
+    updateTask: ({ taskId, revision, draft }) => answer((current) => current.updateTask(taskId, revision, draft)),
+    setEnabled: ({ taskId, enabled }) => answer((current) => current.setEnabled(taskId, enabled)),
+    removeTask: ({ taskId }) => answer((current) => current.removeTask(taskId)),
+    restoreTask: ({ taskId }) => answer((current) => current.restoreTask(taskId)),
+    tryTask: ({ clientRequestId, taskId, draft }) => answer((current) => current.tryTask(clientRequestId, taskId, draft)),
+    continueRun: ({ clientRequestId, runId }) => answer((current) => current.continueRun(clientRequestId, runId)),
+    stopRun: ({ runId }) => answer((current) => current.stopRun(runId)),
+    declineRequest: ({ runId, requestId }) => answer((current) => current.declineRequest(runId, requestId)),
+    rememberAnswer: ({ runId, text }) => answer((current) => current.rememberAnswer(runId, text)),
+    forgetAnswer: ({ runId, text }) => answer((current) => current.forgetAnswer(runId, text)),
+    chooseFolder: () => answer(() => environment.host.chooseFolder()),
+    setLaunchAtLogin: ({ enabled }) => answer(async () => {
+      await environment.host.writeLaunchAtLogin(enabled)
+      announceChange()
+      return null
+    }),
+    subscribe(listener) {
+      listeners.add(listener)
+      return () => listeners.delete(listener)
+    },
+    switchAccount(owner) {
+      // 同一个账号重新登录、续期，正在跑的不用停。
+      if (owner && target && owner.realmId === target.realmId && owner.userId === target.userId) return switching
+      return replaceSession(owner, 'account-switched')
+    },
+    countRunning: () => (session ? countBusy(session.getState()) : 0),
+    wake: () => session?.wake(),
+    dispose() {
+      disposed = true
+      listeners.clear()
+      return replaceSession(null, 'app-restarted')
+    },
+  }
+}

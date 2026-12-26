@@ -1,0 +1,90 @@
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import type { SafeStorageLike } from '../account-session-store'
+import { createAutomationStore, pruneRuns, type AutomationState, type StoredRun, type StoredTask } from './store'
+
+let userDataPath: string
+beforeEach(() => { userDataPath = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-automations-'))) })
+afterEach(() => fs.rmSync(userDataPath, { recursive: true, force: true }))
+
+const owner = { realmId: 'xm-account', userId: '7' } as const
+
+function createStorage(available = true): SafeStorageLike {
+  return {
+    isEncryptionAvailable: () => available,
+    encryptString: (text) => Buffer.from(text, 'utf8').map((byte) => byte ^ 0x5a) as Buffer,
+    decryptString: (bytes) => Buffer.from(bytes.map((byte) => byte ^ 0x5a)).toString('utf8'),
+  }
+}
+
+const task: StoredTask = {
+  taskId: 't', revision: 1, templateId: null, title: '给妈妈打电话', content: '提醒我', schedule: { frequency: 'weekly', weekday: 7, time: '10:00' },
+  enabled: true, providerId: 'codex', folder: { folderId: 'f', displayName: '店里' }, notifyOnCompletion: true, after: '2026-12-26 09:00', failures: 0,
+}
+
+function createRun(overrides: Partial<StoredRun> = {}): StoredRun {
+  return {
+    runId: 'r', taskId: 't', title: '给妈妈打电话', content: '提醒我', providerId: 'codex', folderId: null, folderName: null, notifyOnCompletion: true,
+    trigger: 'schedule', status: 'completed', failureReason: null, pauseReason: null, skipReason: null, summary: '', scheduledFor: null,
+    startedAt: '2026-12-26T01:00:00.000Z', endedAt: null, conversationId: null, requestIds: ['1'], sentCount: 1, hasProgress: false,
+    pendingRequestId: null, canRemember: false, costLabel: null, ...overrides,
+  }
+}
+
+function findFile(): string {
+  return path.join(userDataPath, 'automations', 'v1', 'xm-account', 'user-7', 'state.dat')
+}
+
+describe('automation store', () => {
+  it('reads back what it wrote and leaves nothing readable on disk', async () => {
+    const store = createAutomationStore({ userDataPath, storage: createStorage() })
+    expect(await store.read(owner)).toEqual({ tasks: [], runs: [] })
+    const state: AutomationState = { tasks: [task], runs: [createRun()] }
+    await store.write(owner, state)
+    expect(await store.read(owner)).toEqual(state)
+    expect(fs.readFileSync(findFile(), 'utf8')).not.toContain('妈妈')
+    expect(await store.read({ ...owner, userId: '8' })).toEqual({ tasks: [], runs: [] })
+  })
+
+  it('refuses a file that belongs to another account, is damaged or comes from a newer version', async () => {
+    const storage = createStorage()
+    const store = createAutomationStore({ userDataPath, storage })
+    await store.write({ ...owner, userId: '8' }, { tasks: [task], runs: [] })
+    fs.mkdirSync(path.dirname(findFile()), { recursive: true })
+    fs.copyFileSync(findFile().replace('user-7', 'user-8'), findFile())
+    await expect(store.read(owner)).rejects.toMatchObject({ code: 'STORAGE_FAILED' })
+    for (const value of ['x', '{}', JSON.stringify({ version: 2, ...owner, tasks: [], runs: [] }), JSON.stringify({ version: 1, ...owner, tasks: [{ ...task, schedule: null }], runs: [] })]) {
+      fs.writeFileSync(findFile(), storage.encryptString(value).toString('base64'))
+      await expect(store.read(owner)).rejects.toMatchObject({ code: 'STORAGE_FAILED' })
+    }
+  })
+
+  it('never falls back to plain text', async () => {
+    const store = createAutomationStore({ userDataPath, storage: createStorage(false) })
+    await expect(store.write(owner, { tasks: [task], runs: [] })).rejects.toMatchObject({ code: 'STORAGE_UNAVAILABLE' })
+    await expect(store.read(owner)).rejects.toMatchObject({ code: 'STORAGE_UNAVAILABLE' })
+    expect(fs.existsSync(findFile())).toBe(false)
+  })
+
+  it.runIf(process.platform !== 'win32')('does not follow a link planted inside the data folder', async () => {
+    const outside = path.join(userDataPath, 'outside')
+    fs.mkdirSync(outside)
+    fs.symlinkSync(outside, path.join(userDataPath, 'automations'))
+    const store = createAutomationStore({ userDataPath, storage: createStorage() })
+    await expect(store.write(owner, { tasks: [task], runs: [] })).rejects.toMatchObject({ code: 'STORAGE_FAILED' })
+    expect(fs.readdirSync(outside)).toEqual([])
+  })
+
+  it('drops old and surplus records but never one that still needs the customer', () => {
+    const now = new Date('2026-12-26T10:00:00Z')
+    const many = Array.from({ length: 400 }, (_, index) => createRun({ runId: `done-${index}` }))
+    const waiting = createRun({ runId: 'waiting', status: 'awaiting-answer', startedAt: '2026-01-01T00:00:00.000Z' })
+    const unknown = createRun({ runId: 'unknown', status: 'unconfirmed' })
+    const kept = pruneRuns([...many, unknown, waiting, createRun({ runId: 'old', startedAt: '2026-01-01T00:00:00.000Z' })], now)
+    expect(kept).toHaveLength(300)
+    expect(kept.map(({ runId }) => runId)).toEqual(expect.arrayContaining(['done-0', 'unknown', 'waiting']))
+    expect(kept.some(({ runId }) => runId === 'old')).toBe(false)
+  })
+})

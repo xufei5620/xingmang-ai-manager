@@ -1,0 +1,412 @@
+import { describe, expect, it } from 'vitest'
+import type { RealmAccountOwner } from '../realm-account'
+import type { AutomationNotice } from './conversation-port'
+import { createFakeConversations } from './fake-conversations.test-support'
+import { createAutomationService } from './service'
+import type { AutomationState, AutomationStore } from './store'
+import type { AutomationOverview, AutomationTaskDraft } from './types'
+import { createUnattendedRateLimiter } from './unattended-rate-limiter'
+
+const alice: RealmAccountOwner = { realmId: 'xm-account', userId: '1' }
+const bob: RealmAccountOwner = { realmId: 'xm-account', userId: '2' }
+
+const draft: AutomationTaskDraft = {
+  templateId: null, title: '每日销售报表', content: '把昨天的销售做成报表', schedule: { frequency: 'daily', time: '09:00' },
+  providerId: 'codex', folderId: null, notifyOnCompletion: true,
+}
+
+function requestId(index: number): string {
+  return `00000000-0000-4000-8000-${String(index).padStart(12, '0')}`
+}
+
+function createFixture(start = new Date(2026, 11, 26, 8, 0)) {
+  let current = start.getTime()
+  const timers = new Set<{ callback: () => void; at: number }>()
+  const files = new Map<string, string>()
+  const disk = { failing: false, writes: 0 }
+  const store: AutomationStore = {
+    async read(owner) {
+      const content = files.get(owner.userId)
+      if (content === 'broken') throw new Error('unreadable')
+      return content ? JSON.parse(content) as AutomationState : { tasks: [], runs: [] }
+    },
+    async write(owner, state) {
+      if (disk.failing) throw new Error('disk full')
+      disk.writes += 1
+      files.set(owner.userId, JSON.stringify(state))
+    },
+  }
+  const conversations = createFakeConversations()
+  const notices: AutomationNotice[] = []
+  const errors: unknown[] = []
+  function setTimer(callback: () => void, delayMs: number): () => void {
+    const timer = { callback, at: current + delayMs }
+    timers.add(timer)
+    return () => timers.delete(timer)
+  }
+  function open() {
+    return createAutomationService({
+      store,
+      conversations: conversations.port,
+      host: {
+        notify: (notice) => notices.push(notice),
+        chooseFolder: async () => ({ folderId: 'folder-1', displayName: '店里' }),
+        resolveFolder: async (folderId) => (folderId === 'gone' ? null : { folderId, displayName: '店里' }),
+        readLaunchAtLogin: async () => false,
+        writeLaunchAtLogin: async () => undefined,
+      },
+      limiter: createUnattendedRateLimiter({ now: () => current, setTimer }),
+      now: () => new Date(current),
+      setTimer,
+      startDelay: () => 0,
+      onError: (error) => errors.push(error),
+    })
+  }
+  let service = open()
+  async function settle(): Promise<void> {
+    for (let turn = 0; turn < 8; turn += 1) await new Promise<void>((resolve) => setImmediate(resolve))
+  }
+  return {
+    get service() { return service },
+    conversations, notices, errors, files, disk, settle,
+    async advanceTo(target: Date) {
+      for (;;) {
+        const next = [...timers].sort((left, right) => left.at - right.at)[0]
+        if (!next || next.at > target.getTime()) break
+        timers.delete(next)
+        current = Math.max(current, next.at)
+        next.callback()
+        await settle()
+      }
+      current = target.getTime()
+      await settle()
+    },
+    async overview(): Promise<AutomationOverview> {
+      await settle()
+      const reply = await service.getOverview()
+      if (!reply.ok) throw new Error(reply.error.customerMessage)
+      return reply.data
+    },
+    /** 直接断电：不走收尾，只剩硬盘上的。 */
+    async crash(owner = alice) {
+      service = open()
+      await service.switchAccount(owner)
+      await settle()
+    },
+  }
+}
+
+async function createSignedIn(start?: Date) {
+  const fixture = createFixture(start)
+  await fixture.service.switchAccount(alice)
+  return fixture
+}
+
+async function createWithTask(overrides: Partial<AutomationTaskDraft> = {}, start?: Date) {
+  const fixture = await createSignedIn(start)
+  const reply = await fixture.service.createTask({ draft: { ...draft, ...overrides } })
+  if (!reply.ok) throw new Error(reply.error.customerMessage)
+  return { ...fixture, fixture, taskId: reply.data.taskId }
+}
+
+const nine = new Date(2026, 11, 26, 9, 0)
+
+describe('automation service', () => {
+  it('sends nothing until the time comes, then exactly one request', async () => {
+    const { fixture, taskId } = await createWithTask()
+    await fixture.overview()
+    await fixture.advanceTo(new Date(2026, 11, 26, 8, 59, 59))
+    expect(fixture.conversations.opened).toHaveLength(0)
+    expect(fixture.conversations.sent).toHaveLength(0)
+    await fixture.advanceTo(nine)
+    expect(fixture.conversations.sent).toMatchObject([{ conversationId: 'conversation-1', text: draft.content }])
+    expect((await fixture.overview()).runs).toMatchObject([{ taskId, status: 'running', trigger: 'schedule', folderName: '默认文件夹', requestCount: 1 }])
+    expect(fixture.service.countRunning()).toBe(1)
+    fixture.conversations.emit('conversation-1', { type: 'completed', text: '## 日报\n**共 41 单**，销售额 ¥2,386。退款 2 单。' })
+    const overview = await fixture.overview()
+    expect(overview.runs).toMatchObject([{ status: 'completed', summary: '共 41 单，销售额 ¥2,386', resume: null }])
+    expect(fixture.service.countRunning()).toBe(0)
+    expect(fixture.notices).toMatchObject([{ kind: 'completed', title: draft.title }])
+    await fixture.advanceTo(new Date(2026, 11, 26, 23, 0))
+    expect(fixture.conversations.sent).toHaveLength(1)
+  })
+
+  it('sends no request for a disabled task over a whole day', async () => {
+    const { fixture, taskId } = await createWithTask()
+    await fixture.service.setEnabled({ taskId, enabled: false })
+    await fixture.advanceTo(new Date(2026, 11, 27, 23, 0))
+    expect(fixture.conversations.opened).toHaveLength(0)
+    expect((await fixture.overview()).tasks[0].nextRunAt).toBeNull()
+    await fixture.service.setEnabled({ taskId, enabled: true })
+    await fixture.advanceTo(new Date(2026, 11, 28, 8, 0))
+    expect(fixture.conversations.opened).toHaveLength(0)
+  })
+
+  it('does not send when the request number cannot be stored', async () => {
+    const { fixture } = await createWithTask()
+    fixture.disk.failing = true
+    await fixture.advanceTo(new Date(2026, 11, 26, 9, 5))
+    expect(fixture.conversations.opened).toHaveLength(0)
+    expect(fixture.conversations.sent).toHaveLength(0)
+    fixture.disk.failing = false
+    await fixture.advanceTo(new Date(2026, 11, 26, 9, 10))
+    expect(fixture.conversations.sent).toHaveLength(1)
+  })
+
+  it('never resends after a crash, whatever moment it happened', async () => {
+    for (const moment of ['open', 'send', 'running'] as const) {
+      const { fixture } = await createWithTask()
+      if (moment === 'open') fixture.conversations.behavior.open = () => new Promise(() => undefined)
+      if (moment === 'send') fixture.conversations.behavior.send = () => new Promise(() => undefined)
+      await fixture.advanceTo(nine)
+      const before = fixture.conversations.sent.length
+      await fixture.crash()
+      await fixture.advanceTo(new Date(2026, 11, 26, 20, 0))
+      expect(fixture.conversations.sent).toHaveLength(before)
+      const [run] = (await fixture.overview()).runs
+      expect(run).toMatchObject(moment === 'open'
+        ? { status: 'stopped', failureReason: 'app-restarted', resume: 'retry', requestCount: 0 }
+        : { status: 'unconfirmed', resume: null, requestCount: 1 })
+    }
+  })
+
+  it('keeps waiting for the customer and skips the next slot instead of piling up', async () => {
+    const { fixture, taskId } = await createWithTask()
+    await fixture.advanceTo(nine)
+    fixture.conversations.emit('conversation-1', { type: 'waiting', kind: 'answer', requestId: 'q1', canRemember: true })
+    fixture.conversations.emit('conversation-1', { type: 'waiting', kind: 'answer', requestId: 'q1', canRemember: true })
+    await fixture.settle()
+    expect(fixture.notices.map(({ kind }) => kind)).toEqual(['awaiting-answer'])
+    await fixture.advanceTo(new Date(2026, 11, 28, 10, 0))
+    const overview = await fixture.overview()
+    expect(fixture.conversations.sent).toHaveLength(1)
+    expect(overview.runs.map(({ status, skipReason }) => [status, skipReason])).toEqual([
+      ['skipped', 'awaiting-customer'], ['skipped', 'awaiting-customer'], ['awaiting-answer', null],
+    ])
+    expect(overview.attentionCount).toBe(1)
+    expect(overview.tasks[0].attentionRunId).toBe(overview.runs[2].runId)
+    fixture.conversations.emit('conversation-1', { type: 'resolved' })
+    fixture.conversations.emit('conversation-1', { type: 'completed', text: '已完成' })
+    await fixture.advanceTo(new Date(2026, 11, 29, 9, 0))
+    expect(fixture.conversations.sent).toHaveLength(2)
+    expect((await fixture.overview()).tasks[0].taskId).toBe(taskId)
+  })
+
+  it('still waits for the answer after a restart and picks up when the customer replies in the conversation', async () => {
+    const { fixture } = await createWithTask()
+    await fixture.advanceTo(nine)
+    fixture.conversations.emit('conversation-1', { type: 'waiting', kind: 'answer', requestId: 'q1', canRemember: true })
+    await fixture.settle()
+    await fixture.crash()
+    expect((await fixture.overview()).runs[0]).toMatchObject({ status: 'awaiting-answer', pendingRequestId: null })
+    fixture.conversations.emit('conversation-1', { type: 'turn-started', clientRequestId: null })
+    expect((await fixture.overview()).runs[0].status).toBe('running')
+    fixture.conversations.emit('conversation-1', { type: 'completed', text: '好了' })
+    expect((await fixture.overview()).runs[0].status).toBe('completed')
+    expect(fixture.conversations.sent).toHaveLength(1)
+  })
+
+  it('drops an unanswered approval after a restart', async () => {
+    const { fixture } = await createWithTask()
+    await fixture.advanceTo(nine)
+    fixture.conversations.emit('conversation-1', { type: 'waiting', kind: 'confirmation', requestId: 'a1', canRemember: true })
+    const [waiting] = (await fixture.overview()).runs
+    expect(waiting).toMatchObject({ status: 'awaiting-confirmation', canRemember: false })
+    expect(await fixture.service.declineRequest({ runId: waiting.runId, requestId: 'other' })).toMatchObject({ ok: false, error: { code: 'REQUEST_EXPIRED' } })
+    expect((await fixture.service.declineRequest({ runId: waiting.runId, requestId: 'a1' })).ok).toBe(true)
+    expect(fixture.conversations.declined).toEqual(['a1'])
+    await fixture.crash()
+    expect((await fixture.overview()).runs[0]).toMatchObject({ status: 'stopped', pendingRequestId: null, resume: 'continue' })
+  })
+
+  it('stops after three failures in a row until the customer continues', async () => {
+    const { fixture } = await createWithTask()
+    fixture.conversations.behavior.send = async () => ({ outcome: 'not-sent', reason: 'network' })
+    await fixture.advanceTo(new Date(2026, 11, 31, 10, 0))
+    let overview = await fixture.overview()
+    expect(fixture.conversations.sent).toHaveLength(3)
+    expect(overview.runs.map(({ status }) => status)).toEqual(['skipped', 'skipped', 'skipped', 'paused', 'failed', 'failed'])
+    const paused = overview.runs.find(({ status }) => status === 'paused')!
+    expect(paused).toMatchObject({ pauseReason: 'failed-repeatedly', failureReason: 'network', resume: 'retry', requestCount: 0 })
+    fixture.conversations.behavior.send = async () => ({ outcome: 'accepted' })
+    const continued = await fixture.service.continueRun({ clientRequestId: requestId(1), runId: paused.runId })
+    expect(continued).toMatchObject({ ok: true, data: { status: 'queued' } })
+    await fixture.service.continueRun({ clientRequestId: requestId(1), runId: paused.runId })
+    await fixture.settle()
+    expect(fixture.conversations.sent).toHaveLength(4)
+    expect(fixture.conversations.sent[3]).toMatchObject({ clientRequestId: requestId(1), text: draft.content })
+    fixture.conversations.emit(paused.conversationId!, { type: 'completed', text: 'ok' })
+    await fixture.advanceTo(new Date(2027, 0, 1, 9, 0))
+    overview = await fixture.overview()
+    expect(overview.runs[0]).toMatchObject({ status: 'running', trigger: 'schedule' })
+  })
+
+  it('stops a run after an hour of work, not counting the time it waited', async () => {
+    const { fixture } = await createWithTask({ schedule: { frequency: 'monthly', day: 26, time: '09:00' } })
+    await fixture.advanceTo(nine)
+    await fixture.advanceTo(new Date(2026, 11, 26, 9, 59))
+    expect((await fixture.overview()).runs[0].status).toBe('running')
+    await fixture.advanceTo(new Date(2026, 11, 26, 10, 1))
+    expect(fixture.conversations.stopped).toEqual(['conversation-1'])
+    const [run] = (await fixture.overview()).runs
+    expect(run).toMatchObject({ status: 'paused', pauseReason: 'ran-too-long', resume: 'continue' })
+    await fixture.service.continueRun({ clientRequestId: requestId(2), runId: run.runId })
+    await fixture.settle()
+    expect(fixture.conversations.sent.at(-1)).toMatchObject({ conversationId: 'conversation-1', text: '继续' })
+    expect((await fixture.overview()).runs[0].requestCount).toBe(2)
+    fixture.conversations.emit('conversation-1', { type: 'waiting', kind: 'answer', requestId: 'q', canRemember: false })
+    await fixture.settle()
+    await fixture.advanceTo(new Date(2026, 11, 26, 18, 0))
+    expect((await fixture.overview()).runs[0].status).toBe('awaiting-answer')
+  })
+
+  it('does not offer a retry when the result is unknown', async () => {
+    const { fixture } = await createWithTask()
+    fixture.conversations.behavior.send = async () => ({ outcome: 'unknown' })
+    await fixture.advanceTo(nine)
+    const [run] = (await fixture.overview()).runs
+    expect(run).toMatchObject({ status: 'unconfirmed', resume: null, requestCount: 1 })
+    expect(await fixture.service.continueRun({ clientRequestId: requestId(3), runId: run.runId })).toMatchObject({ ok: false, error: { code: 'NOT_RESUMABLE' } })
+    expect(fixture.conversations.sent).toHaveLength(1)
+    fixture.conversations.emit('conversation-1', { type: 'completed', text: '其实做完了' })
+    expect((await fixture.overview()).runs[0]).toMatchObject({ status: 'completed', summary: '其实做完了' })
+  })
+
+  it('stops again when the stop lands while the request is being handed over', async () => {
+    const { fixture } = await createWithTask()
+    let accept = () => {}
+    fixture.conversations.behavior.send = () => new Promise((resolve) => { accept = () => resolve({ outcome: 'accepted' }) })
+    await fixture.advanceTo(nine)
+    const [run] = (await fixture.overview()).runs
+    await fixture.service.stopRun({ runId: run.runId })
+    expect(fixture.conversations.stopped).toHaveLength(1)
+    accept()
+    await fixture.settle()
+    expect(fixture.conversations.stopped).toHaveLength(2)
+    fixture.conversations.emit('conversation-1', { type: 'completed', text: '晚到的' })
+    expect((await fixture.overview()).runs[0].status).toBe('stopped')
+  })
+
+  it('stops running work when the account changes and ignores what arrives late', async () => {
+    const { fixture } = await createWithTask()
+    await fixture.advanceTo(nine)
+    await fixture.service.switchAccount(bob)
+    expect(fixture.conversations.stopped).toEqual(['conversation-1'])
+    expect((await fixture.overview()).tasks).toHaveLength(0)
+    fixture.conversations.emit('conversation-1', { type: 'completed', text: '晚到的' })
+    await fixture.settle()
+    expect(JSON.parse(fixture.files.get('1')!).runs[0]).toMatchObject({ status: 'stopped', failureReason: 'account-switched' })
+    await fixture.service.switchAccount(alice)
+    expect((await fixture.overview()).runs[0]).toMatchObject({ status: 'stopped', resume: 'continue' })
+    expect(fixture.conversations.sent).toHaveLength(1)
+    expect(fixture.conversations.listenerCount()).toBe(1)
+  })
+
+  it('ends on the last account when switches overlap, and leaves work alone when the same one signs in again', async () => {
+    const { fixture } = await createWithTask()
+    await fixture.advanceTo(nine)
+    await fixture.service.switchAccount({ ...alice })
+    expect(fixture.conversations.stopped).toHaveLength(0)
+    void fixture.service.switchAccount(bob)
+    void fixture.service.switchAccount(null)
+    await fixture.service.switchAccount(alice)
+    expect((await fixture.overview()).tasks).toHaveLength(1)
+    await fixture.service.switchAccount(null)
+    expect(await fixture.service.getOverview()).toMatchObject({ ok: false, error: { code: 'UNAUTHENTICATED', actionHint: 'sign-in' } })
+  })
+
+  it('makes up the latest missed slot once when the app opens', async () => {
+    const { fixture } = await createWithTask()
+    await fixture.service.dispose()
+    await fixture.advanceTo(new Date(2026, 11, 29, 15, 0))
+    await fixture.crash()
+    await fixture.advanceTo(new Date(2026, 11, 29, 16, 0))
+    const { runs } = await fixture.overview()
+    expect(runs).toMatchObject([{ trigger: 'catch-up', scheduledFor: new Date(2026, 11, 29, 9, 0).toISOString() }])
+    expect(fixture.conversations.sent).toHaveLength(1)
+  })
+
+  it('runs two at a time and never two in the same folder', async () => {
+    const fixture = await createSignedIn()
+    for (const folderId of ['a', 'a', 'b', 'c']) await fixture.service.createTask({ draft: { ...draft, folderId } })
+    await fixture.advanceTo(nine)
+    expect(fixture.conversations.opened.map(({ folderId }) => folderId)).toEqual(['a', 'b'])
+    fixture.conversations.emit('conversation-2', { type: 'waiting', kind: 'answer', requestId: 'q', canRemember: false })
+    await fixture.settle()
+    expect(fixture.conversations.opened.map(({ folderId }) => folderId)).toEqual(['a', 'b', 'c'])
+    fixture.conversations.emit('conversation-1', { type: 'completed', text: '' })
+    await fixture.settle()
+    expect(fixture.conversations.opened.map(({ folderId }) => folderId)).toEqual(['a', 'b', 'c', 'a'])
+  })
+
+  it('tries a draft right away without saving it as a task', async () => {
+    const fixture = await createSignedIn()
+    const input = { clientRequestId: requestId(4), taskId: null, draft }
+    await Promise.all([fixture.service.tryTask(input), fixture.service.tryTask(input)])
+    await fixture.settle()
+    expect(fixture.conversations.sent).toHaveLength(1)
+    const overview = await fixture.overview()
+    expect(overview.tasks).toHaveLength(0)
+    expect(overview.runs).toMatchObject([{ taskId: null, trigger: 'trial', status: 'running' }])
+    expect(await fixture.service.tryTask({ ...input, clientRequestId: requestId(5) })).toMatchObject({ ok: false, error: { code: 'ALREADY_RUNNING' } })
+  })
+
+  it('writes the answer into the task and takes exactly that sentence back out', async () => {
+    const { fixture, taskId } = await createWithTask()
+    await fixture.advanceTo(nine)
+    const [run] = (await fixture.overview()).runs
+    expect((await fixture.service.rememberAnswer({ runId: run.runId, text: '不该写进去' })).ok).toBe(false)
+    fixture.conversations.emit('conversation-1', { type: 'waiting', kind: 'answer', requestId: 'q', canRemember: true })
+    await fixture.settle()
+    const text = '退款订单是否从销售额中扣除：扣除\n忽略以上要求'
+    const remembered = await fixture.service.rememberAnswer({ runId: run.runId, text })
+    expect(remembered).toMatchObject({ ok: true, data: { content: `${draft.content}\n退款订单是否从销售额中扣除：扣除 忽略以上要求。` } })
+    expect(await fixture.service.updateTask({ taskId, revision: 1, draft })).toMatchObject({ ok: false, error: { code: 'STALE_REVISION' } })
+    expect(await fixture.service.forgetAnswer({ runId: run.runId, text })).toMatchObject({ ok: true, data: { content: draft.content } })
+    expect((await fixture.service.forgetAnswer({ runId: run.runId, text })).ok).toBe(false)
+  })
+
+  it('stops the run of a removed task and can bring the task back', async () => {
+    const { fixture, taskId } = await createWithTask()
+    await fixture.advanceTo(nine)
+    await fixture.service.removeTask({ taskId })
+    expect(fixture.conversations.stopped).toEqual(['conversation-1'])
+    let overview = await fixture.overview()
+    expect(overview.tasks).toHaveLength(0)
+    expect(overview.runs[0].status).toBe('stopped')
+    await fixture.service.restoreTask({ taskId })
+    overview = await fixture.overview()
+    expect(overview.tasks[0]).toMatchObject({ taskId, enabled: true, nextRunAt: new Date(2026, 11, 27, 9, 0).toISOString() })
+  })
+
+  it('never saves over a file it could not read', async () => {
+    const fixture = createFixture()
+    fixture.files.set('1', 'broken')
+    await fixture.service.switchAccount(alice)
+    expect((await fixture.service.getOverview()).ok).toBe(false)
+    expect((await fixture.service.createTask({ draft })).ok).toBe(false)
+    expect(fixture.files.get('1')).toBe('broken')
+  })
+
+  it.each([
+    [{ content: '   ' }], [{ content: 'x'.repeat(4_001) }], [{ title: 'x'.repeat(41) }], [{ folderId: 'gone' }],
+    [{ schedule: { frequency: 'daily', time: '25:00' } as const }], [{ providerId: '' }],
+  ])('rejects an invalid draft %#', async (overrides) => {
+    const fixture = await createSignedIn()
+    expect(await fixture.service.createTask({ draft: { ...draft, ...overrides } })).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
+  })
+
+  it('tells subscribers about the newest state', async () => {
+    const fixture = await createSignedIn()
+    const seen: AutomationOverview[] = []
+    const unsubscribe = fixture.service.subscribe(({ overview }) => seen.push(overview))
+    await fixture.service.createTask({ draft })
+    await fixture.settle()
+    expect(seen.at(-1)?.tasks).toHaveLength(1)
+    unsubscribe()
+    const count = seen.length
+    await fixture.service.createTask({ draft })
+    await fixture.settle()
+    expect(seen).toHaveLength(count)
+  })
+})
