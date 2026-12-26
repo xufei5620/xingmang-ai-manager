@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import type { AccountToolSetup, ToolSetupState } from '../account-tool-setup-service'
+import type { ActiveProviderId } from '../catalog'
 import { InstallCancelledError } from '../install-cancellation'
 import type { RendererMessageTarget } from '../system-service'
 import type { AgentsDomainEvent, AgentToolId } from '../ui-bridge/core/agents-contract'
-import { createAgentsService } from './agents-service'
+import { createAgentsService, type ExpiredKeyChoice } from './agents-service'
 
 function deferred<T>() {
   let resolve!: (value: T) => void
@@ -40,7 +42,11 @@ function createFixture(overrides: Record<string, Handler> = {}, window: Renderer
   let revision = 1
   let userId = 7
   const events: AgentsDomainEvent[] = []
-  const whenReady = vi.fn(async () => ({ status: 'ready' as const }))
+  const whenReady = vi.fn<AccountToolSetup['whenReady']>(async () => ({ status: 'ready' }))
+  const retry = vi.fn<AccountToolSetup['retry']>(async () => undefined)
+  const confirmReplacement = vi.fn<AccountToolSetup['confirmReplacement']>(async () => undefined)
+  const setupStates: Record<ActiveProviderId, ToolSetupState> = { claude: { kind: 'ready' }, codex: { kind: 'ready' }, grok: { kind: 'ready' } }
+  const confirmExpiredKey = vi.fn<(name: string) => Promise<ExpiredKeyChoice>>(async () => 'cancel')
   const service = createAgentsService({
     platform: 'win32',
     homeDirectory: '/home/x',
@@ -49,7 +55,7 @@ function createFixture(overrides: Record<string, Handler> = {}, window: Renderer
       scan: async () => ({ clis: Object.fromEntries(['codex', 'claude', 'grok', 'gemini'].map((id) => [id, cli(installed.has(id))])), desktopApps: { codex: cli(false) } }) as never,
       officialProviders: () => [],
       harness: { inspect: async () => ({ installedVersion: null, nodeVersion: null, ready: false }), install: vi.fn() },
-      toolSetup: { whenReady },
+      toolSetup: { whenReady, retry, confirmReplacement, states: () => setupStates },
     },
     captureAccount() {
       const captured = revision
@@ -57,6 +63,7 @@ function createFixture(overrides: Record<string, Handler> = {}, window: Renderer
     },
     beginAccountWork: vi.fn(),
     windowTarget: () => window,
+    confirmExpiredKey,
     openDirectory: vi.fn(async () => undefined),
     runtimeLog: { log: vi.fn(), exception: vi.fn() },
   })
@@ -71,7 +78,7 @@ function createFixture(overrides: Record<string, Handler> = {}, window: Renderer
     await vi.waitFor(async () => expect(await statusOf('claude')).toMatchObject({ kind: 'installed' }))
     await vi.waitFor(() => expect(run.mock.calls.map(([channel]) => channel)).toContain('config:get'))
   }
-  return { service, run, events, notices, statusOf, ready, whenReady, installed, config, switchUser() { revision += 1; userId += 1; service.accountChanged(true) } }
+  return { service, run, events, notices, statusOf, ready, whenReady, retry, confirmReplacement, setupStates, confirmExpiredKey, installed, config, switchUser() { revision += 1; userId += 1; service.accountChanged(true) } }
 }
 
 afterEach(() => vi.restoreAllMocks())
@@ -158,6 +165,75 @@ describe('agents service', () => {
     folder.resolve('/work/other')
     await vi.waitFor(() => expect(choosing.notices()).toEqual([expect.stringContaining('账号已更换，请重新打开')]))
     expect(choosing.run).not.toHaveBeenCalledWith('cli:launch', expect.anything(), expect.anything())
+  })
+
+  it('connects the account again on open when the last attempt failed, then opens the tool', async () => {
+    const fixture = createFixture()
+    await fixture.ready()
+    fixture.config.providers.claude.hasApiKey = false
+    fixture.whenReady.mockResolvedValueOnce({ status: 'needs-attention', reason: '文件被占用，请重试。', action: 'retry' })
+    await fixture.service.launch({ toolId: 'claude' })
+    await vi.waitFor(() => expect(fixture.notices()).toEqual(['已打开 Claude Code']))
+    expect(fixture.retry).toHaveBeenCalledWith('claude')
+    fixture.whenReady.mockResolvedValue({ status: 'needs-attention', reason: '文件被占用，请重试。', action: 'retry' })
+    fixture.run.mockClear()
+    await fixture.service.launch({ toolId: 'claude' })
+    await vi.waitFor(() => expect(fixture.notices()).toHaveLength(2))
+    expect(fixture.notices()[1]).toContain('文件被占用')
+    expect(fixture.run).not.toHaveBeenCalledWith('cli:launch', expect.anything(), expect.anything())
+  })
+
+  it('replaces an expired key only when the customer says so on open', async () => {
+    const fixture = createFixture()
+    await fixture.ready()
+    fixture.whenReady.mockResolvedValue({ status: 'needs-attention', reason: '原密钥已到期。', action: 'confirm-key' })
+    const launches = () => fixture.run.mock.calls.filter(([channel]) => channel === 'cli:launch').length
+    await fixture.service.launch({ toolId: 'claude' })
+    await vi.waitFor(() => expect(fixture.confirmExpiredKey).toHaveBeenCalledTimes(1))
+    await new Promise((resolve) => { setTimeout(resolve, 5) })
+    expect(launches()).toBe(0)
+    expect(fixture.confirmReplacement).not.toHaveBeenCalled()
+
+    fixture.confirmExpiredKey.mockResolvedValue('replace')
+    fixture.confirmReplacement.mockImplementationOnce(async () => { fixture.whenReady.mockResolvedValueOnce({ status: 'ready' }) })
+    await fixture.service.launch({ toolId: 'claude' })
+    await vi.waitFor(() => expect(launches()).toBe(1))
+    expect(fixture.confirmReplacement).toHaveBeenCalledWith('claude')
+
+    fixture.confirmExpiredKey.mockClear().mockResolvedValue('keep')
+    for (const count of [2, 3]) {
+      await vi.waitFor(async () => {
+        await fixture.service.launch({ toolId: 'claude' })
+        expect(launches()).toBe(count)
+      })
+    }
+    expect(fixture.confirmExpiredKey).toHaveBeenCalledTimes(1)
+    expect(fixture.confirmReplacement).toHaveBeenCalledTimes(1)
+  })
+
+  it('leaves an expired key alone when the account changed while the customer was being asked', async () => {
+    const fixture = createFixture()
+    await fixture.ready()
+    const answer = deferred<ExpiredKeyChoice>()
+    fixture.whenReady.mockResolvedValue({ status: 'needs-attention', reason: '原密钥已到期。', action: 'confirm-key' })
+    fixture.confirmExpiredKey.mockReturnValueOnce(answer.promise)
+    await fixture.service.launch({ toolId: 'claude' })
+    await vi.waitFor(() => expect(fixture.confirmExpiredKey).toHaveBeenCalled())
+    fixture.switchUser()
+    answer.resolve('replace')
+    await vi.waitFor(() => expect(fixture.notices()).toEqual([expect.stringContaining('账号已更换')]))
+    expect(fixture.confirmReplacement).not.toHaveBeenCalled()
+  })
+
+  it('connects what is still missing when the customer checks again', async () => {
+    const fixture = createFixture()
+    await fixture.ready()
+    fixture.installed.add('grok')
+    fixture.setupStates.claude = { kind: 'needs-attention', reason: '文件被占用', action: 'retry' }
+    fixture.setupStates.codex = { kind: 'not-installed' }
+    fixture.setupStates.grok = { kind: 'not-installed' }
+    await fixture.service.recheck()
+    await vi.waitFor(() => expect(fixture.retry.mock.calls.flat().sort()).toEqual(['claude', 'grok']))
   })
 
   it('says so when an opened tool may still spend another account, and changes nothing by itself', async () => {
