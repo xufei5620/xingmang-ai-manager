@@ -59,7 +59,7 @@
 - `features/tools/api.ts` — 首页的 IPC 封装：一次读取拆成 system / config / platform 三块，config 读失败只降级、不连坐整页；「最近对话」和余额用量按 60 秒缓存。
 - `features/tools/model.ts` — 工具的展示模型：哪些工具上界面（注册表里的，不含下线的 Gemini）、装没装、来源是当前账号/官方/手填/被改过/未确认、能不能卸、能不能换成星芒装的；首页、配置框、引导的判定都从这里出。
 - `features/tools/ConfigDialog.tsx` — 工具配置弹窗（v4 第 5 批）：三张来源卡、带说明的密钥下拉、模型行、两段折叠与行内重置；保存失败先说认得出的原因、原话跟在后面。
-- `features/tools/OtherModelsDialog.tsx` — Codex「换用别家模型」小弹窗：沿用工具里现成那把当前账号密钥（主进程的沿用通道，不读出、不换 Key，I3），只问用哪个型号；来源不对时先一键改用当前账号（备份、写入、自检都在主进程）。
+- `features/tools/OtherModelsDialog.tsx` — Codex「切换模型服务」小弹窗：沿用工具里现成那把当前账号密钥（主进程的沿用通道，不读出、不换 Key，I3），只问用哪个型号；来源不对时先一键改用当前账号（备份、写入、自检都在主进程）。
 - `features/tools/antigravity.ts` / `features/tools/useAntigravityActions.ts` — 首页 Antigravity 两张卡（命令行、桌面端，0.2.25 起）：这台电脑用不了（Linux，或主进程说 `supported` 为假）就一张不摆；安装进度挂在卡片上、装完那一句（设置没写成时接上主进程那句原因、用提醒色），打开时桌面端开着且拿不到这次设置就请客户先退出。装好以后来源牌能点开（同 `SourceMenu`，只有当前账号和 Google 账号两项），「…」里也有「改用当前账号 / 切回官方账号」；两张卡共用一份设置，一张在切时另一张的按钮也停着，切回官方的卡写「打开后使用 Google 账号登录」，打开不要求先登录。两张卡不是外接客户端，不借哪个工具的密钥、不进配置弹窗，卡片定义在 `registry/clients.ts` 的 `antigravityTools`；主进程那一簇见 `main-cli-clients.md` 的 Antigravity 一节。
 - `features/tools/ExternalClientDialog.tsx` — 接入外部桌面客户端（Claude Desktop、WorkBuddy、OpenCode）的配置弹窗：借哪个工具的密钥、选哪个型号，保存后跑一次可连接自检。
 - `features/tools/OptionPicker.tsx` / `features/tools/dialog-parts.tsx` — 弹窗里的小零件：一项两行（名字 + 灰字）的下拉，让同名密钥分得开；单选卡片组；有未保存修改时先亮离开条的「取消」和离开链接。
@@ -88,7 +88,7 @@
 - `features/tools/recent-display.ts` — 首页「最近」那一行的时间、副标题与「接着聊」提示（写明会用哪个工具打开）。
 - `features/tools/launch-notice.ts` — 打开工具之后的那句提醒（项目文件夹设置会盖过当前账号、Codex 中文没生效）、被用户拒绝的打开、「打开」排队时在等谁。
 - `features/tools/model-check.ts` — 打开前主进程核过的模型：默认型号用不了且挑得出替代时问一句换不换，挑不出就照常打开让工具自己报错。
-- `features/tools/model-filter.ts` — Codex 型号列表的显示过滤（藏掉写不对补丁格式的别家型号，已配上的不动）和「换用别家模型」的候选、保存检查。
+- `features/tools/model-filter.ts` — Codex 型号列表的显示过滤（藏掉写不对补丁格式的别家型号，已配上的不动）和「切换模型服务」的候选、保存检查。
 - `features/tools/external-client-defaults.ts` / `features/tools/external-client-notice.ts` / `features/tools/external-model.ts` — 外接客户端：默认借哪把密钥、哪个型号放进哪家拿得准（Claude Desktop 只认 Claude 型号）、保存结果用什么颜色、Linux 上整行不列、「连好了没有」的统一认法。
 - `features/tools/cc-switch-restore.tsx` — 被 CC Switch 接管的工具点「一键恢复」前后那两个框：转发方式先请客户退出 CC Switch（「继续恢复」才动手），普通方式恢复完说一句它再切换还会改掉；Claude Desktop 被接管的认法和「保留当前配置」记号在 `external-model.ts`。
 - `features/tools/route-label.ts` — 首页工具行开头的线路标签（界面只叫线路1、线路2，不说在哪）和服务端切换、网络把线路2 劫持后改走线路1 的提示。

@@ -1,5 +1,7 @@
 # 星芒精选扩展库（N6）
 
+> Gemini CLI 2026-10-14 下线，现在管的是 Claude Code、Codex CLI、Grok CLI 三家；下文写「四家」、提到 Gemini CLI 的是那之前核实的记录。
+
 清单本身在 `bundled-catalog/curated-extensions.json`，这份文档说明它为什么存在、一条条目凭什么进来、以及谁在什么时候复核。
 
 ## 为什么需要它

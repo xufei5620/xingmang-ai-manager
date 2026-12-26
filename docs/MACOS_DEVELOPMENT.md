@@ -10,6 +10,8 @@ npm run dev
 
 ## 本机加速开发
 
+> 网络加速 2026-10-30 已下线，界面上没有入口（见 [GLOBAL-ACCELERATION.md](GLOBAL-ACCELERATION.md) 开头）。这一节只在改恢复系统代理那套代码时有用。
+
 Mac 本地加速复用现有选线和每账号累计 20 分钟逻辑，仅接入系统代理。M 系列使用 arm64 Mihomo，Intel 使用 x64（上游命名 amd64-v1）。内核须从官方固定版本取得并核对 SHA-256；运行前会再次检查复制后的哈希、Mach-O 类型和 CPU 架构。
 
 `npm run dev` 会编译 Mac 原生代理组件，需 Xcode Command Line Tools。单独编译组件和运行隔离测试：
@@ -63,7 +65,7 @@ macOS 每次加锁、提交、生效都会再查一次授权，管理员凭据�
 
 ## Grok CLI 安装与更新
 
-macOS 上由应用管理的 Grok 安装和更新要求系统已经安装可用的 Node.js/npm 运行时；Node.js 的安装仍由用户在应用外部完成。应用只使用官方包 `@xai-official/grok`，不得替换为名称相近的未作用域包。
+macOS 上由应用管理的 Grok 安装和更新需要 Node.js/npm 运行时；电脑上没有或太旧时，应用会自己下载一份官方 Node.js 放进产品目录（`electron/macos-node-runtime.ts`），不提权。应用只使用官方包 `@xai-official/grok`，不得替换为名称相近的未作用域包。
 
 主进程先从 xAI 官方 stable manifest 获取 Darwin Grok 的固定发布版本，再从官方 npm registry 获取该**完全相同**版本的元数据；两者不一致会拒绝安装。随后比较完整依赖图及每项 SHA-512 integrity 值，以禁用脚本的方式填充缓存，再在已经验证的 resolution 工作区离线执行本地 `npm ci` 生命周期脚本。此命令不使用全局 npm bin 链接，因此不会覆盖旧版 shell 安装器保留的 `~/.local/bin/grok` 别名。
 

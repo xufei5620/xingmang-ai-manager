@@ -60,7 +60,7 @@ git fetch origin
 规范文档已在 `main` 上，clone 下来直接就有：
 
 ```bash
-ls AGENTS.md docs/ROADMAP.md docs/COLLABORATION.md
+ls AGENTS.md README.md docs/COLLABORATION.md
 ```
 
 三个文件都在就继续。如果缺失，说明你不在 `main`（或 fork 落后），先 `git checkout main && git pull`。
@@ -113,8 +113,8 @@ node -e "console.log(process.platform)"   # win32 → win，darwin → mac
 
 按顺序：
 
-1. **`docs/ROADMAP.md`** —— 整个项目在做什么、为什么。**这是背景，理解它再动手。**
-2. **`AGENTS.md`** —— 代码架构、关键不变量（I1-I15，破坏后不报错、只会静默变漏洞）、改动陷阱（T1-T14，其中 T14 是 legacy 冻结）。**这是保命的，必须读完。**
+1. **`README.md`** —— 这个软件是什么、有哪些功能。**这是背景，理解它再动手。** 其他文档从 `docs/README.md` 找。
+2. **`AGENTS.md`** —— 代码架构、关键不变量（I1-I15，破坏后不报错、只会静默变漏洞）、改动陷阱（T1-T15，其中 T14 是 legacy 冻结）。**这是保命的，必须读完。**
 3. **`docs/COLLABORATION.md`** —— 分支/PR 格式、冲突规避、验证门槛。
 
 读完再往下。
@@ -180,11 +180,11 @@ git checkout -b <用户名>/<ai>-<端>/<简短英文描述>
 - 涉及安全边界（`command-runner` / `windows-elevation` / `trusted-*` / `config-files`）的改动，先在测试里写清楚「为什么安全」
 - **不确定的地方不要猜**：在 issue 上提问，去做别的，等人回答
 
-### 6. 验证（硬门槛，两条都要过）
+### 6. 验证（硬门槛，四道都要过）
 
 ```bash
-npm run typecheck
-npm test
+npm run selfcheck     # typecheck、npm test、check:v2、test:v2 依次跑，结尾打印贴进 PR 的汇总
+npm run checklist     # 按这次改动列出可靠性清单里要查的几条
 ```
 
 ⚠️ **对比失败数，不要只看"红没红"**：先在干净的 `main` 上 `npm test` 记下失败数（基线见第 0.5 步），再在你的分支上对比。
@@ -211,8 +211,14 @@ gh pr create \
 
 Fixes #<编号>
 
+## 验证
+<照 PR 模板那一行写，没做的也照写>
+
 ## 自查
-<npm run typecheck、npm test（平台：___）各自结尾的汇总行原样贴上>"
+<npm run selfcheck 结尾那段汇总原样贴上（平台：___）>
+
+## 可靠性清单
+<npm run checklist -- --markdown 打出来的那段，每条写怎么查的>"
 ```
 
 `<类型>`：`feat` / `fix` / `docs` / `refactor` / `test` / `chore` / `perf`

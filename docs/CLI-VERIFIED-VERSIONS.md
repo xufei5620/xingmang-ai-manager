@@ -4,7 +4,7 @@
 
 ## 为什么需要它
 
-本产品把四个 CLI 的 base URL 全部指向自家中转，而这些 CLI 每周都在发版，**针对第三方 base URL 的回归是反复出现的，不是偶发**。
+本产品把各家 CLI（现在是 Claude Code、Codex CLI、Grok CLI 三家；Gemini CLI 2026-10-14 下线，下文写「四个」「四家」的是那之前的记录）的 base URL 全部指向自家中转，而这些 CLI 每周都在发版，**针对第三方 base URL 的回归是反复出现的，不是偶发**。
 Claude Code 官方 changelog 里就有两条直接命中本产品形态的：
 
 | 版本 | changelog 原文要点 |

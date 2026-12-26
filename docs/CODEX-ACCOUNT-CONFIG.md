@@ -1,6 +1,6 @@
 # Codex 账号切换与配置保存
 
-本文对应默认 v2 界面中 Codex CLI / Codex 桌面端配置面板的“使用星芒账号 / ChatGPT 账号”及“保存配置”操作。可从首页工具行的配置菜单进入；两个 Codex 工具行右侧更多菜单中的“非 GPT 模型”会打开同一面板，并预选“非 GPT 模型”筛选。首页工具行不再单独显示该按钮。
+本文对应默认 v2 界面中 Codex CLI / Codex 桌面端配置面板的“使用星芒账号 / ChatGPT 账号”及“保存配置”操作。可从首页工具行的配置菜单进入；两个 Codex 工具行右侧更多菜单中的「切换模型服务…」打开的是单独的小弹窗（`OtherModelsDialog.tsx`），它可能先切换账号来源再换模型，见下文「切换模型服务」。
 
 ## 什么时候写入
 
@@ -61,7 +61,7 @@ CLI 和桌面端使用同一个有效 Codex 配置目录。正式版优先使用
 
 - 来源是随包的官方名单 `bundled-catalog/codex-models/models.json`（原样拷自 openai/codex 的发布 tag，按 sha256 钉住），只挑当前 Key 的模型列表里有的型号，型号资料一个字不改，写成有效 Codex 配置目录下的 `xingmang-models.json`，再在 `config.toml` 顶层写 `model_catalog_json = "xingmang-models.json"`。写入走与 `config.toml` 同一次两阶段提交，名单文件先落盘；内容没变不重写。
 - 随包名单里还没有的新 GPT 型号（中转比 Codex 先上架，2026-11-18 的 GPT-6.2 就是这样），借随包名单里同系列最新那一项的资料：只换 `slug` 和显示名（`gpt-6.3-sol` → `GPT-6.3-Sol`），清掉那一项自己的上新提示和「换用新型号」，排在那一项前面（`borrowCodexModelEntry`）。只借比同系列都新的（`resolveOlderSiblingModel`：`gpt-6.3-sol` 借 `gpt-6.2-sol`，`gpt-6.2-terra` 借 `gpt-6.1-terra`），老型号、`-2026-11-17` 这类带日期的快照、认不出系列的不借；一次最多借 6 个，中转回一长串假名字也撑不大文件。不用发版就能进菜单，比 Codex 自己的通用资料近得多；等随包名单换了新的，官方那一项自然顶替。
-- 中转上了 DeepSeek 时（2026-12-01 起），DeepSeek 自己给 Codex 的型号资料也随包带着：`bundled-catalog/deepseek-codex-models/models.json`，原样拷自 DeepSeek「接入 Codex」文档，按 sha256 钉住（`bundledDeepSeekCodexModelCatalogSource`），接在官方名单后面一起按账号挑。账号有 `deepseek-flash`、`deepseek-v4-pro` 就写进去；旧名字 `deepseek-v4-flash`、`deepseek-v4-flash-vision-exp` 借 `deepseek-flash` 那份（DeepSeek 文档说旧名字由同一个型号回答）；new-api 的 DeepSeek 渠道还会列出 `-max`、`-low` 这类带推理档位后缀的名字，不进名单。不带它的时候，客户在「换用别家模型」选 DeepSeek，Codex 报 `Model metadata ... not found`、不发 `apply_patch` 改文件工具，默认型号不在名单里我们也不写名单（0.171.0、0.172.0 连本机假接口实测）。两项官方标的最低命令行版本是 0.164.0，低于它只少写这两项。这份读不成只是这次运行不带 DeepSeek，官方名单照用。
+- 中转上了 DeepSeek 时（2026-12-01 起），DeepSeek 自己给 Codex 的型号资料也随包带着：`bundled-catalog/deepseek-codex-models/models.json`，原样拷自 DeepSeek「接入 Codex」文档，按 sha256 钉住（`bundledDeepSeekCodexModelCatalogSource`），接在官方名单后面一起按账号挑。账号有 `deepseek-flash`、`deepseek-v4-pro` 就写进去；旧名字 `deepseek-v4-flash`、`deepseek-v4-flash-vision-exp` 借 `deepseek-flash` 那份（DeepSeek 文档说旧名字由同一个型号回答）；new-api 的 DeepSeek 渠道还会列出 `-max`、`-low` 这类带推理档位后缀的名字，不进名单。不带它的时候，客户在「切换模型服务」选 DeepSeek，Codex 报 `Model metadata ... not found`、不发 `apply_patch` 改文件工具，默认型号不在名单里我们也不写名单（0.171.0、0.172.0 连本机假接口实测）。两项官方标的最低命令行版本是 0.164.0，低于它只少写这两项。这份读不成只是这次运行不带 DeepSeek，官方名单照用。
 - 这份名单会整份替换 Codex 自带的名单，所以只写当前账号能用的型号，Codex 的默认型号也必须在里面（不在的话它丢了官方资料，宁可不写）。账号的型号变了，打开工具前那次每日核对（`tool-model-check.ts`）和开机那次会按新型号重写。开机那次与补设置同一套规矩：只动来源确认是当前账号的配置，Codex 开着或看不出开没开就留到下次，真要改先做一份与保存配置同样的备份。自己填写密钥的要重新保存一次。
 - 读这份名单的不只命令行，还有桌面端自带的那份 Codex。读不了它 Codex 就整个起不来（文件丢了、格式不对、空名单都会让命令行退出、桌面端开不了新对话），所以下面任何一条成立就不写，并收回本软件写的那一行：账号的型号随包名单里一个都没有、或挑出来的全是菜单里不显示的；这台电脑上的 Codex 命令行低于 0.147.0（再往上，官方标的最低版本高过本机命令行的型号只少写那一个，比如命令行低于 0.166.0 时不写 `gpt-6.2-sol`、`gpt-6.2-astra`，别的照写；少写的型号要是正好是默认型号，同样整份不写）；桌面端早于 26.917 那一批（版本号前两段就是批次，26.917 自带 0.155.0-alpha.16.3，26.930 自带 0.159.0-alpha.12.1）；名单文件的位置被换成了链接（这时只是不写名单，Key 照常保存）。看不出命令行或桌面端是哪一版时原样不动。命令行和桌面端的版本都在本机探，30 秒内复用上一次的结论，星芒自己装、卸、更新过就作废。
 - 版本变了不等联网核对：Codex 命令行装好 / 更新 / 退回之后（还在安装队列里，排在后面的打开不会先撞上）、星芒装好桌面端之后、每次从星芒打开 Codex 之前、开机那次（没登录也做），都先在本机看一眼：本软件写的名单文件丢了、读不进，或读它的命令行 / 桌面端太旧，就只收回 `config.toml`（和切回星芒用的那份快照）里那一行，其余一个字不动；不看账号、也不管工具开没开。打开前那次最多等 3 秒，名单好好的时候不排在别的写入后面。装好命令行或桌面端之后，当天那次核对的结论作废，版本够了下次打开就按账号补上。
@@ -94,23 +94,32 @@ CLI 和桌面端使用同一个有效 Codex 配置目录。正式版优先使用
 | 星芒 Claude / Gemini / Grok | 使用各工具既有星芒初始模板，写入选定 Key、模型和中转地址。 |
 | 官方 Claude / Gemini | Claude 重建最小 `settings.json`；Gemini 重建 OAuth 登录方式并清空原配置 `.env`。官方登录凭据独立保留。Grok 不提供官方账号来源。 |
 
+Gemini CLI 2026-10-14 下线，星芒不再改它的配置，上表里提到它的部分只作记录。
+
 权限、MCP、推理等自定义字段若位于被重建的配置中，会被重置；项目级配置、独立 MCP 文件和历史记录不属于这次写入范围。Codex 使用来源快照隔离；Claude/Gemini 重建的是当前工具配置。
 
 所有计划先写入临时文件，再备份、替换；替换失败尝试回滚。主进程检查配置路径，拒绝符号链接等不安全目标。明确重置星芒 Codex 时，不再解析旧星芒快照，损坏的快照可以被备份后替换。
 
 ## Codex 非 GPT 模型：协议限制与验证状态
 
-从首页 Codex 工具行右侧更多菜单中的“非 GPT 模型”进入后，选择当前工具已配置的星芒 Key、账号已有 Key 或自行填写 Key，点击“检测模型”，再显式选择本次检测出的非 GPT 模型。面板中也可以在“全部模型 / 非 GPT 模型”之间切换。已登录且保持当前工具已配置的星芒 Key 时，配置窗口打开（或换到另一个工具）就会先自动读一次模型，算作已检测；读不到不提示，仍可点“检测模型”。自动读取只填候选列表，不改已选模型。
+### 切换模型服务
 
-筛选按模型名称识别 GPT、ChatGPT、Codex、OpenAI 命名空间及 o 系列，只改变候选列表，不建立模型协议兼容性的结论。已有选择即使不符合筛选也会显示为不可选的当前项；不会自动将它换成另一个模型。未检测、检测结果没有非 GPT 模型或未显式选中合格候选时拒绝保存。使用 ChatGPT 官方账号或“自动准备专属密钥”时，非 GPT 模式会提示切换到已有星芒 Key 或手动 Key，再检测模型。
+两个 Codex 工具行「…」菜单里的「切换模型服务…」打开小弹窗（`OtherModelsDialog.tsx`）。单纯打开不会改任何配置，之后分两种情况：
+
+- **Codex 已在用当前账号或手动填写的星芒密钥**：已登录时弹窗自动读取模型，读不到可点「检测模型」。选好后点「保存」才写入，只换模型，沿用原来的密钥和来源。
+- **Codex 在用 ChatGPT 账号，或还没有可沿用的星芒密钥**：弹窗只给「改用当前账号并加载模型」。没登录时点它先去登录。已登录时点它**就会切换账号来源**，原配置先备份。这一步发生在选模型之前，之后不点「保存」，来源也已经换了。切换完成后再选模型、点「保存」。
+
+候选列表由 `model-filter.ts` 的 `otherModelChoices` 按模型名称给出，不代表模型协议兼容。没检测过、或没选中列表里的模型时，不能保存。
+
+### 协议限制
 
 当前 Codex 自定义 provider 始终使用 `wire_api = "responses"`，保存所选模型 ID 时不会根据模型家族改为 Chat Completions。2026-09-17 使用桌面端内置 `codex-cli 0.153.4` 在临时配置目录运行 `features list`：相同 DeepSeek 模型名配合 `chat` 时退出码为 1，报 `wire_api = "chat" is no longer supported`；改用 `responses` 时退出码为 0。该协议约束也与已核实的 [官方 WireApi 源码](https://github.com/openai/codex/blob/b0659c53865dd48b0cd69c454368cea3980017cc/codex-rs/model-provider-info/src/lib.rs#L91)一致。
 
 实际可用仍要求中转为该模型提供兼容的 `/v1/responses`、流式事件及工具调用；模型列表中出现名称不代表这些能力已经验证。只有 Chat Completions 的上游需要 Responses 协议适配，不能通过改 `wire_api` 实现。
 
-本轮进一步使用同一官方 CLI、隔离目录与当前真实配置写入器进行了 localhost mock 验证：非 GPT 模型 ID 的 Responses 流式文本、HTTP 400 错误处理、应用层取消三项通过；工具调用返回 `function_call_output`，但命令被本机执行策略阻断，完整工具执行断言未通过。取消后 HTTP 连接没有立即关闭。当前模板还会发送 `reasoning.effort=xhigh` 与 `summary=auto`，客户端对未知模型使用 fallback metadata；生产渠道是否支持这些字段尚未验证。完整证据和限制见 [Codex 隔离验证报告](../artifacts/codex-non-gpt-client-audit-report.md)，不能将该报告视为真实星芒推理或 Desktop UI 验收。
+本轮进一步使用同一官方 CLI、隔离目录与当前真实配置写入器进行了 localhost mock 验证：非 GPT 模型 ID 的 Responses 流式文本、HTTP 400 错误处理、应用层取消三项通过；工具调用返回 `function_call_output`，但命令被本机执行策略阻断，完整工具执行断言未通过。取消后 HTTP 连接没有立即关闭。当前模板还会发送 `reasoning.effort=xhigh` 与 `summary=auto`，客户端对未知模型使用 fallback metadata；生产渠道是否支持这些字段尚未验证。证据当时只存在本机，没有入库；不能将这次验证视为真实星芒推理或 Desktop UI 验收。
 
-本轮 v2 全 App 浏览器测试 78/78 通过，覆盖本轮界面接入及页面按需加载后的回归；定向单元测试验证筛选与保存边界。这些结果与真实非 GPT 上游验收分开记录。WorkBuddy、Claude Desktop 和 OpenCode 的首页入口及各自协议见 [外部客户端配置](EXTERNAL-CLIENT-CONFIG.md)。
+本轮 v2 全 App 浏览器测试 78/78 通过，覆盖本轮界面接入及页面按需加载后的回归；定向单元测试验证筛选与保存边界。这些结果与真实非 GPT 上游验收分开记录。WorkBuddy、Claude Desktop 的首页入口及各自协议见 [外部客户端配置](EXTERNAL-CLIENT-CONFIG.md)。
 
 ## 一次性上下文配置迁移
 
@@ -122,7 +131,7 @@ CLI 和桌面端使用同一个有效 Codex 配置目录。正式版优先使用
 
 | 源码 | 改动 |
 | --- | --- |
-| `src/renderer-v2/features/tools/Home.tsx`、`src/renderer-v2/App.tsx` | 默认 v2 首页 Codex 工具行的“非 GPT 模型”入口，打开共享配置面板并启用对应筛选。 |
+| `src/renderer-v2/features/tools/Home.tsx`、`src/renderer-v2/App.tsx` | 当时加的是首页“非 GPT 模型”入口，打开共享配置面板并启用筛选；现在改名「切换模型服务…」，打开单独的小弹窗。 |
 | `src/renderer-v2/features/tools/model-filter.ts` | 按名称筛选模型；要求先检测并显式选择，拒绝用不符合筛选的旧选择保存。 |
 | `src/renderer-v2/features/tools/ConfigDialog.tsx` | 模型筛选；保存弹窗展示两种动作；重置范围确认；所有来源透传保存方式；保留预览、错误重试、忙碌锁和取消草稿行为。 |
 | `src/renderer-v2/app.css` | 两个操作按钮分行展示标题与说明，适配明暗主题及长文本。 |
