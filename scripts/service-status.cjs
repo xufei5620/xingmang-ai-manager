@@ -84,6 +84,7 @@ const FEATURE_LABELS = {
   'computer-use': '电脑操控',
   'speech-local': '本地语音输入',
   'remote-control': '远程控制',
+  'mail-digest': '每日邮件汇报',
 }
 const FEATURE_TOOL_LABELS = {
   claude: 'Claude Code', codex: 'Codex CLI', grok: 'Grok CLI', codexDesktop: 'Codex 桌面端',
