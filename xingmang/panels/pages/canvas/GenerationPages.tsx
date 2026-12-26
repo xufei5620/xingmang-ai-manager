@@ -1,0 +1,187 @@
+import { useEffect, useRef, useState, type ReactNode } from 'react'
+import emptyBird from '../../assets/illustrations/empty-bird.png'
+import { PageHeader } from '../../app/PageHeader'
+import { Button } from '../../ui/controls'
+import { Icon } from '../../ui/Icon'
+import { ScrollArea } from '../../ui/ScrollArea'
+import { PromptBar, type PromptReference } from './GenerationControls'
+import { OutputTile, type OutputAction, type OutputRecovery } from './OutputTile'
+import { Picture } from './Picture'
+import type { EditTool, GenerationOptions, GenerationOutput, GenerationTurn, VideoTurn } from './types'
+
+interface PromptState {
+  text: string
+  references: ReadonlyArray<PromptReference>
+  submitting?: boolean
+  onTextChange(text: string): void
+  onAddReference(): void
+  onRemoveReference(id: string): void
+  onVoice?(): void
+  onSubmit(): void
+}
+
+export interface TurnActions {
+  onRegenerate(turnId: string): void
+  onStop(turnId: string): void
+  onCheck(turnId: string): void
+  onRecharge(): void
+}
+
+function isWaiting(output: GenerationOutput): boolean {
+  return output.status === 'running' || output.status === 'queued'
+}
+
+interface TurnHeaderProps {
+  turn: { id: string; prompt: string; detail: string; referenceUrl?: string }
+  outputs: ReadonlyArray<GenerationOutput>
+  actions: TurnActions
+}
+
+function TurnHeader({ turn, outputs, actions }: TurnHeaderProps) {
+  return (
+    <div className="canvas-turn-header">
+      {turn.referenceUrl && <Picture src={turn.referenceUrl} />}
+      <b title={turn.detail}>{turn.prompt}</b>
+      {outputs.some(isWaiting)
+        ? <Button variant="quiet" onClick={() => actions.onStop(turn.id)}><Icon name="square" size={13} />停止</Button>
+        : outputs.every(({ status }) => status === 'done') && <Button variant="quiet" onClick={() => actions.onRegenerate(turn.id)}><Icon name="refresh-cw" size={15} />重新生成</Button>}
+    </div>
+  )
+}
+
+function GenerationLayout({ title, video, options, prompt, count, focusRequest, children }: { title: string; video?: boolean; options: GenerationOptions; prompt: PromptState; count: number; focusRequest: number; children: ReactNode }) {
+  const view = useRef<HTMLDivElement>(null)
+  const bar = useRef<HTMLDivElement>(null)
+  const seen = useRef(count)
+  // 新的一轮加在最下面，翻到它那里；刚打开时停在最上面。
+  useEffect(() => {
+    if (count > seen.current && view.current) view.current.scrollTop = view.current.scrollHeight
+    seen.current = count
+  }, [count])
+  useEffect(() => {
+    if (focusRequest > 0) bar.current?.querySelector('input')?.focus()
+  }, [focusRequest])
+  return (
+    <div className="canvas-section">
+      <PageHeader title={title} />
+      <div className="canvas-scroll">
+        <ScrollArea viewRef={view}>
+          {count > 0
+            ? <div className="canvas-turns">{children}</div>
+            : <div className="canvas-nothing"><img src={emptyBird} height={170} alt="" /><b>{video ? '开始生成视频' : '开始生成图片'}</b><span>输入描述，或添加参考图</span></div>}
+        </ScrollArea>
+      </div>
+      <div className="canvas-floating-prompt" ref={bar}><PromptBar task={video ? 'video' : 'image'} options={options} {...prompt} /></div>
+    </div>
+  )
+}
+
+interface ImageGenerationPageProps {
+  turns: ReadonlyArray<GenerationTurn>
+  options: GenerationOptions
+  prompt: PromptState
+  actions: TurnActions
+  onAddToBoard(outputId: string): void
+  onEdit(outputId: string, tool: EditTool): void
+  onUpscale(outputId: string): void
+  onDownload(outputId: string): void
+}
+
+export function ImageGenerationPage({ turns, options, prompt, actions, onAddToBoard, onEdit, onUpscale, onDownload }: ImageGenerationPageProps) {
+  const [focusRequest, setFocusRequest] = useState(0)
+  function outputActions(output: GenerationOutput): OutputAction[] {
+    return [
+      { icon: 'workflow', label: '添加到画布', onClick: () => onAddToBoard(output.id) },
+      { icon: 'brush', label: '局部修改', onClick: () => onEdit(output.id, 'mask') },
+      { icon: 'maximize-2', label: '放大', onClick: () => onUpscale(output.id) },
+      { icon: 'download', label: '下载', onClick: () => onDownload(output.id) },
+    ]
+  }
+  function recovery(turn: GenerationTurn): OutputRecovery {
+    return {
+      onRetry: () => actions.onRegenerate(turn.id),
+      onEditPrompt: () => {
+        prompt.onTextChange(turn.prompt)
+        setFocusRequest((current) => current + 1)
+      },
+      onRecharge: actions.onRecharge,
+      onCheck: () => actions.onCheck(turn.id),
+    }
+  }
+  return (
+    <GenerationLayout title="生成图片" options={options} prompt={prompt} count={turns.length} focusRequest={focusRequest}>
+      {turns.map((turn, index) => (
+        <section key={turn.id}>
+          <TurnHeader turn={turn} outputs={turn.outputs} actions={actions} />
+          <div className="canvas-outputs">
+            {turn.outputs.map((output, position) => <OutputTile key={output.id} output={output} label={`${turn.prompt}，第 ${position + 1} 张`} highlighted={index === 0 && position === 0 && turns.length > 1} actions={outputActions(output)} {...recovery(turn)} />)}
+          </div>
+        </section>
+      ))}
+    </GenerationLayout>
+  )
+}
+
+interface VideoGenerationPageProps {
+  turns: ReadonlyArray<VideoTurn>
+  options: GenerationOptions
+  prompt: PromptState
+  actions: TurnActions
+  onAddToBoard(outputId: string): void
+  onGrabFrame(outputId: string, seconds: number): void
+  onDownload(outputId: string): void
+}
+
+function VideoTurnView({ turn, actions, onEditPrompt, ...handlers }: Pick<VideoGenerationPageProps, 'actions' | 'onAddToBoard' | 'onGrabFrame' | 'onDownload'> & { turn: VideoTurn; onEditPrompt(): void }) {
+  const [playing, setPlaying] = useState(false)
+  const player = useRef<HTMLVideoElement>(null)
+  const { output } = turn
+  return (
+    <section>
+      <TurnHeader turn={turn} outputs={[output]} actions={actions} />
+      <div className="canvas-video-row">
+        {output.status === 'done'
+          ? (
+            <Picture className="canvas-video" src={turn.posterUrl}>
+              {playing && turn.videoUrl
+                ? <video ref={player} src={turn.videoUrl} controls autoPlay />
+                : <><button type="button" className="canvas-play large" aria-label="播放视频" onClick={() => setPlaying(true)}><Icon name="play" size={29} /></button><span className="canvas-duration">{turn.durationLabel}</span></>}
+            </Picture>
+          )
+          : <div className="canvas-video"><OutputTile output={output} label={turn.prompt} actions={[]} onRetry={() => actions.onRegenerate(turn.id)} onEditPrompt={onEditPrompt} onRecharge={actions.onRecharge} onCheck={() => actions.onCheck(turn.id)} /></div>}
+        {(turn.firstFrameUrl || turn.lastFrameUrl) && (
+          <div className="canvas-frames">
+            {turn.firstFrameUrl && <Picture src={turn.firstFrameUrl} alt="首帧"><span>首帧</span></Picture>}
+            {turn.lastFrameUrl && <Picture src={turn.lastFrameUrl} alt="尾帧"><span>尾帧</span></Picture>}
+          </div>
+        )}
+      </div>
+      {output.status === 'done' && (
+        <div className="canvas-video-actions">
+          <Button onClick={() => handlers.onAddToBoard(output.id)}><Icon name="workflow" size={16} />添加到画布</Button>
+          <Button onClick={() => handlers.onGrabFrame(output.id, player.current?.currentTime ?? 0)}><Icon name="image" size={16} />截取画面</Button>
+          <Button onClick={() => handlers.onDownload(output.id)}><Icon name="download" size={16} />导出 MP4</Button>
+        </div>
+      )}
+    </section>
+  )
+}
+
+export function VideoGenerationPage({ turns, options, prompt, ...rest }: VideoGenerationPageProps) {
+  const [focusRequest, setFocusRequest] = useState(0)
+  return (
+    <GenerationLayout title="生成视频" video options={options} prompt={prompt} count={turns.length} focusRequest={focusRequest}>
+      {turns.map((turn) => (
+        <VideoTurnView
+          key={turn.id}
+          turn={turn}
+          onEditPrompt={() => {
+            prompt.onTextChange(turn.prompt)
+            setFocusRequest((current) => current + 1)
+          }}
+          {...rest}
+        />
+      ))}
+    </GenerationLayout>
+  )
+}
