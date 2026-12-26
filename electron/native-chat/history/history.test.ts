@@ -884,6 +884,10 @@ describe('shared history rules', () => {
   it('stops when the caller gives up', async () => {
     writeClaude([said('你好'), answered('在的。')])
     expect(await readClaude({ signal: AbortSignal.abort() })).toEqual(READ_FAILED)
+    // Also when the record is already being read by then.
+    let looks = 0
+    const signal = Object.defineProperty(new AbortController().signal, 'aborted', { get: () => looks++ > 0 })
+    expect(await readClaude({ signal })).toEqual(READ_FAILED)
   })
 
   it('skips lines over the limit and counts them', async () => {
