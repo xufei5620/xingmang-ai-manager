@@ -1,0 +1,349 @@
+import path from 'node:path'
+import { isRecord } from '../../input-guards'
+import { localPathPresentSync } from '../../safe-local-data'
+import type { ChatMessageAttachmentInput } from '../types'
+import {
+  forEachJsonLine,
+  historyReadFailed,
+  isPathInside,
+  listChildDirectories,
+  readHistoryFile,
+  sameProjectFolder,
+  throwIfAborted,
+} from './history-files'
+import {
+  UNKNOWN_TIME,
+  countLines,
+  createHistoryTurn,
+  toIsoTime,
+  type HistoryFileChangeInput,
+  type HistoryPathScope,
+  type HistoryStepInput,
+  type HistoryStepResult,
+  type HistoryTurnBuilder,
+  type HistoryTurnEnd,
+} from './transcript'
+import type { HistoryMessageRecord, NativeChatHistorySource } from './types'
+import { decompressZstdFrames } from './zstd-frames'
+
+const WORKER_SESSION_ID_RE = /^xm-dsh-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
+const VENDOR_SESSION_ID_RE = /^session-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
+const RECORD_FILE_NAME = 'session.v4.jsonl.zstd'
+const RECORD_VERSION = 4
+const MAX_WORKER_STATE_BYTES = 32 * 1024 * 1024
+const MAX_COMPRESSED_BYTES = 64 * 1024 * 1024
+const MAX_RECORD_BYTES = 256 * 1024 * 1024
+const MAX_LINE_BYTES = 48 * 1024 * 1024
+const MAX_SESSION_FOLDERS = 10_000
+
+export interface DeepSeekHistoryOptions {
+  /**
+   * 当前站点、当前账号自己的 workerState 目录（codexhost 的 stateDir），由主进程给。
+   * 编号只在这个目录里找，不会去别的账号的目录。
+   */
+  readonly stateDir: string
+  readonly userHome: string
+  /** 让 DeepSeek 用客户自己的 DSH 目录时传它；缺省只认 stateDir 里面的。 */
+  readonly sharedHomeDir?: string
+}
+
+function text(value: unknown): string {
+  return typeof value === 'string' ? value : ''
+}
+
+function records(value: unknown): Record<string, unknown>[] {
+  return Array.isArray(value) ? value.filter(isRecord) : []
+}
+
+function parseArguments(value: unknown): Record<string, unknown> {
+  if (isRecord(value)) return value
+  try {
+    const parsed: unknown = JSON.parse(text(value))
+    return isRecord(parsed) ? parsed : {}
+  } catch {
+    return {}
+  }
+}
+
+function describeDeepSeekTool(name: string, args: Record<string, unknown>): Omit<HistoryStepInput, 'id' | 'at'> {
+  const file = text(args.file_path) || text(args.path)
+  const files = file ? [file] : []
+  const mcp = /^mcp__(.+?)__(.+)$/.exec(name)
+  if (mcp) return { toolName: mcp[2]!, kind: 'connector', connectorName: mcp[1]! }
+  switch (name) {
+    case 'bash':
+    case 'pwsh':
+      return { toolName: name, kind: 'command', command: text(args.command), label: text(args.description) }
+    case 'read':
+    case 'read_image':
+      return { toolName: name, kind: 'read-file', files }
+    case 'glob':
+    case 'grep':
+      return { toolName: name, kind: 'search', label: text(args.pattern) }
+    case 'write':
+    case 'edit':
+    case 'apply_patch':
+    case 'str_replace_editor':
+      return { toolName: name, kind: 'edit-file', files }
+    case 'web_search':
+      return { toolName: name, kind: 'web', label: text(args.query) }
+    case 'web_fetch':
+      return { toolName: name, kind: 'web', label: text(args.url) }
+    case 'subagent':
+      return {
+        toolName: name,
+        kind: 'subagent',
+        subagent: { displayName: '子智能体', taskSummary: text(args.description) || text(args.prompt) },
+      }
+    default:
+      return { toolName: name, kind: 'other' }
+  }
+}
+
+function readFileChanges(meta: unknown, args: Record<string, unknown>): HistoryFileChangeInput[] {
+  if (!isRecord(meta)) return []
+  const target = text(meta.path)
+  if (meta.operation === 'create' && target) {
+    return [{ path: target, kind: 'added', ...(typeof args.content === 'string' ? { linesAdded: countLines(args.content), linesRemoved: 0 } : {}) }]
+  }
+  if (meta.operation === 'delete' && target) return [{ path: target, kind: 'deleted' }]
+  const changed = new Set(records(meta.diffs).map((diff) => text(diff.path)).filter(Boolean))
+  // 只有带对比的才算改动：读文件这类步骤的 meta 里也有 path。
+  if (changed.size === 0) return []
+  return [...(target ? [target] : changed)].map((file) => ({ path: file, kind: 'modified' }))
+}
+
+function contentText(content: unknown): string {
+  if (typeof content === 'string') return content
+  return records(content).filter((part) => part.type === 'text').map((part) => text(part.text)).filter(Boolean).join('\n')
+}
+
+function readTurnEnd(reason: unknown): HistoryTurnEnd {
+  const kind = isRecord(reason) ? reason.kind : null
+  if (kind === 'completed' || kind === 'max-tokens') return { kind: 'completed' }
+  if (kind === 'aborted') return { kind: 'stopped', reason: 'user-stopped' }
+  // 上次没收尾的一轮，工具下次打开时补记成 interrupted。
+  if (kind === 'interrupted') return { kind: 'stopped', reason: 'app-restarted' }
+  const error = isRecord(reason) && isRecord(reason.error) ? reason.error : {}
+  // 点停止、关掉软件、断网，记下来都是连接断开，不替它猜是哪种。
+  if (error.code === 'TRANSPORT') return { kind: 'stopped' }
+  return {
+    kind: 'failed',
+    error: { message: text(error.message), ...(typeof error.status === 'number' ? { statusCode: error.status } : {}) },
+  }
+}
+
+export interface DeepSeekTranscriptParser {
+  row(raw: unknown): void
+  finish(): {
+    header: Record<string, unknown> | null
+    messages: HistoryMessageRecord[]
+    title: string | null
+    modelId: string | null
+    updatedAt: string | null
+    unrecognized: number
+  }
+}
+
+export function createDeepSeekTranscriptParser(scope: HistoryPathScope): DeepSeekTranscriptParser {
+  const messages: HistoryMessageRecord[] = []
+  const argumentsByCall = new Map<string, Record<string, unknown>>()
+  const denied = new Set<string>()
+  const approvals = new Map<string, string>()
+  let header: Record<string, unknown> | null = null
+  let turn: HistoryTurnBuilder | null = null
+  let title: string | null = null
+  let modelId: string | null = null
+  let updatedAt: string | null = null
+  let unrecognized = 0
+
+  function closeTurn(end: HistoryTurnEnd): void {
+    if (turn) messages.push(...turn.finish(end, updatedAt ?? undefined))
+    turn = null
+  }
+
+  function startStep(callId: string, name: string, rawArguments: unknown, at: string): void {
+    if (!turn || !callId || turn.hasStep(callId)) return
+    const args = parseArguments(rawArguments)
+    argumentsByCall.set(callId, args)
+    turn.step({ id: callId, at, ...describeDeepSeekTool(name, args) })
+  }
+
+  function userMessage(data: Record<string, unknown>, id: string, at: string): void {
+    // 时间、权限变化、运行环境这些也写成 user，来源不是客户的不算客户说的话。
+    if (!isRecord(data.source) || data.source.kind !== 'user') return
+    const attachments: ChatMessageAttachmentInput[] = []
+    let words: string | null = null
+    for (const part of records(data.content)) {
+      if (part.type === 'text' && words === null) {
+        words = text(part.text)
+        continue
+      }
+      // 第一段是客户的话，后面的文字是随附的文本文件；工具没记文件名。
+      const kind = part.type === 'text' ? 'text' : part.type === 'image' ? 'image' : 'file'
+      attachments.push({
+        attachmentId: `history:${id}:${attachments.length + 1}`,
+        name: text(part.name) || (kind === 'image' ? '图片' : '附件'),
+        kind,
+        ...(text(part.mimeType) ? { mimeType: text(part.mimeType) } : {}),
+        sizeBytes: Buffer.byteLength(text(part.text)),
+      })
+    }
+    turn?.user(id, words ?? '', at, attachments)
+  }
+
+  function assistantMessage(data: Record<string, unknown>, id: string, at: string): void {
+    if (!turn || !isRecord(data.message)) return
+    const source = isRecord(data.message.source) ? data.message.source : {}
+    if (text(source.model)) modelId = text(source.model)
+    for (const [index, part] of records(data.message.content).entries()) {
+      if (part.type === 'reasoning') turn.reasoning(`${id}:${index}`, text(part.text), at)
+      if (part.type === 'text') turn.text(`${id}:${index}`, text(part.text), at)
+      if (part.type === 'tool-call') startStep(text(part.id), text(part.name), part.arguments, at)
+    }
+  }
+
+  /** 没说完的回答没有整段的文字，只留着一截一截的流。 */
+  function unfinishedAnswer(data: Record<string, unknown>, id: string, at: string): void {
+    const parts = new Map<number, { reasoning: boolean; text: string }>()
+    for (const event of records(data.stream)) {
+      if ((event.type !== 'text-chunks' && event.type !== 'reasoning-chunks') || !Array.isArray(event.texts)) continue
+      const index = typeof event.index === 'number' ? event.index : 0
+      const part = parts.get(index) ?? { reasoning: event.type === 'reasoning-chunks', text: '' }
+      part.text += event.texts.map(text).join('')
+      parts.set(index, part)
+    }
+    for (const [index, part] of parts) {
+      if (part.reasoning) turn?.reasoning(`${id}:${index}`, part.text, at)
+      else turn?.text(`${id}:${index}`, part.text, at)
+    }
+  }
+
+  function toolResult(data: Record<string, unknown>): void {
+    const message = isRecord(data.message) ? data.message : {}
+    const callId = text(message.toolCallId)
+    const output = contentText(message.content)
+    const error = isRecord(data.error) ? data.error : {}
+    let result: HistoryStepResult
+    if (denied.has(callId) || error.code === 'SANDBOX_ESCALATION_REJECTED') result = { status: 'denied' }
+    else if (message.isError === true) result = { status: 'failed', output }
+    else {
+      const args = argumentsByCall.get(callId) ?? {}
+      result = { status: 'completed', output, fileChanges: readFileChanges(data.meta, args) }
+    }
+    turn?.settleStep(callId, result)
+  }
+
+  return {
+    row(raw) {
+      if (!isRecord(raw) || typeof raw.type !== 'string') {
+        unrecognized += 1
+        return
+      }
+      if (raw.type === 'session') {
+        header ??= raw
+        return
+      }
+      const data = isRecord(raw.data) ? raw.data : {}
+      const at = toIsoTime(raw.time, updatedAt ?? UNKNOWN_TIME)
+      const id = typeof raw.seq === 'number' ? `event-${raw.seq}` : 'event'
+      switch (raw.type) {
+        case 'turn/start':
+          closeTurn({ kind: 'stopped', reason: 'app-restarted' })
+          turn = createHistoryTurn(`turn-${String(data.turn)}`, scope)
+          break
+        case 'turn/end':
+          updatedAt = at
+          closeTurn(readTurnEnd(data.reason))
+          return
+        case 'user/message':
+          userMessage(data, id, at)
+          break
+        case 'assistant/message':
+          assistantMessage(data, id, at)
+          break
+        case 'assistant/attempt':
+          unfinishedAnswer(data, id, at)
+          break
+        case 'tool/call':
+          startStep(text(data.callId), text(data.name), data.arguments, at)
+          break
+        case 'approval/asked':
+          approvals.set(text(data.id), text(data.callId))
+          break
+        case 'approval/decided': {
+          const callId = approvals.get(text(data.id))
+          if (callId && data.outcome === 'rejected') denied.add(callId)
+          break
+        }
+        case 'tool/result':
+          toolResult(data)
+          break
+        case 'session/title':
+          title = text(data.title) || title
+          return
+        default:
+          return
+      }
+      updatedAt = at
+    },
+    finish() {
+      closeTurn({ kind: 'stopped', reason: 'app-restarted' })
+      return { header, messages, title, modelId, updatedAt, unrecognized }
+    },
+  }
+}
+
+export function createDeepSeekHistorySource(options: DeepSeekHistoryOptions): NativeChatHistorySource {
+  async function readWorkerState(sessionId: string): Promise<{ vendorSessionId: string; sessionsDir: string; homeRoot: string; cwd: unknown }> {
+    const bytes = await readHistoryFile(options.stateDir, path.join(options.stateDir, `${sessionId}.session.json`), MAX_WORKER_STATE_BYTES)
+    let state: unknown
+    try {
+      state = JSON.parse(bytes.toString('utf8'))
+    } catch {
+      throw historyReadFailed('deepseek worker state malformed')
+    }
+    if (!isRecord(state) || state.sessionId !== sessionId || !VENDOR_SESSION_ID_RE.test(text(state.vendorSessionId))) {
+      throw historyReadFailed('deepseek worker state malformed')
+    }
+    const home = text(state.dshHomeDir)
+    const sessionsDir = text(state.sessionsDir) || path.join(home, 'sessions')
+    // 位置是从文件里读来的，只认得出是自己的目录才跟过去。
+    const homeRoot = [options.stateDir, options.sharedHomeDir].find((root) => root !== undefined && path.isAbsolute(sessionsDir) && isPathInside(root, sessionsDir))
+    if (!home || !homeRoot) throw historyReadFailed('deepseek record outside of its root')
+    return { vendorSessionId: text(state.vendorSessionId), sessionsDir, homeRoot, cwd: state.cwd }
+  }
+
+  /** 中间那层文件夹是按项目位置编码出来的，规则归工具管，所以按编号找，不自己推。 */
+  async function findRecord(sessionsDir: string, vendorSessionId: string): Promise<string> {
+    for (const folder of await listChildDirectories(sessionsDir, MAX_SESSION_FOLDERS)) {
+      const file = path.join(sessionsDir, folder, vendorSessionId, RECORD_FILE_NAME)
+      if (localPathPresentSync(file)) return file
+    }
+    throw historyReadFailed('deepseek record missing')
+  }
+
+  return async function readDeepSeekHistory(input) {
+    if (!WORKER_SESSION_ID_RE.test(input.nativeSessionId)) throw historyReadFailed('deepseek session id invalid')
+    const state = await readWorkerState(input.nativeSessionId)
+    if (!sameProjectFolder(state.cwd, input.projectFolder)) throw historyReadFailed('deepseek record belongs to another folder')
+    const file = await findRecord(state.sessionsDir, state.vendorSessionId)
+    const compressed = await readHistoryFile(state.homeRoot, file, MAX_COMPRESSED_BYTES)
+    throwIfAborted(input.signal)
+    let record: { content: Buffer; truncated: boolean }
+    try {
+      record = await decompressZstdFrames(compressed, MAX_RECORD_BYTES)
+    } catch {
+      throw historyReadFailed('deepseek record too large')
+    }
+    const parser = createDeepSeekTranscriptParser({
+      projectFolders: [input.projectFolder, text(state.cwd)],
+      userHome: options.userHome,
+    })
+    const lines = await forEachJsonLine(record.content, { maximumLineBytes: MAX_LINE_BYTES, signal: input.signal }, (row) => parser.row(row))
+    const { header, unrecognized, ...transcript } = parser.finish()
+    if (!header || header.id !== state.vendorSessionId) throw historyReadFailed('deepseek record malformed')
+    if (header.version !== RECORD_VERSION) throw historyReadFailed('deepseek record version unsupported')
+    return { ...transcript, earlierOmitted: false, incomplete: record.truncated || lines.skipped + unrecognized > 0 }
+  }
+}
