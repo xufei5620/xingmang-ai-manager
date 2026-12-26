@@ -255,6 +255,17 @@ describe('agents service', () => {
     expect(confirmElevatedInstall).toHaveBeenCalledTimes(2)
   })
 
+  it('installs a desktop app without waiting for the administrator question', async () => {
+    const answer = deferred<boolean>()
+    const fixture = createFixture({ 'desktop:install-codex': () => undefined }, undefined, { confirmElevatedInstall: () => answer.promise })
+    await fixture.ready()
+    await fixture.service.install({ toolIds: ['codex', 'codex-desktop'] })
+    await vi.waitFor(() => expect(fixture.run.mock.calls.map(([channel]) => channel)).toContain('desktop:install-codex'))
+    answer.resolve(false)
+    await new Promise((resolve) => { setTimeout(resolve, 5) })
+    expect(fixture.run.mock.calls.map(([channel]) => channel)).not.toContain('cli:install')
+  })
+
   it('says so when an opened tool may still spend another account, and changes nothing by itself', async () => {
     const fixture = createFixture()
     fixture.config.providers.claude = { ...fixture.config.providers.claude, configurationOwnership: 'unknown' }

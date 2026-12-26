@@ -553,20 +553,20 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
           : refused('NOT_SUPPORTED', idle.some((id) => detectedStatus(id, facts).kind === 'checking') ? '正在检测工具，请稍后再试。' : '所选工具已安装，或未能确认安装状态。', true)
       }
       const confirm = deps.confirmElevatedInstall
-      if (!confirm || elevatedInstallAccepted || !missing.some((id) => agentTools[id].target.kind === 'cli')) {
-        for (const id of missing) startInstall(id, 'install')
-        return accepted
-      }
+      const waiting = confirm && !elevatedInstallAccepted ? missing.filter((id) => agentTools[id].target.kind === 'cli') : []
+      // 桌面软件装在哪跟管理员身份无关，不跟着等。
+      for (const id of missing) if (!waiting.includes(id)) startInstall(id, 'install')
+      if (!confirm || waiting.length === 0) return accepted
       // 弹框开着又点一次，不再弹第二个。
       if (askingElevatedInstall) return accepted
       askingElevatedInstall = true
       void confirm().then((confirmed) => {
         if (!confirmed || disposed) return
         elevatedInstallAccepted = true
-        for (const id of missing) if (!isBusy(id)) startInstall(id, 'install')
+        for (const id of waiting) if (!isBusy(id)) startInstall(id, 'install')
       }).catch((error) => {
         deps.runtimeLog.exception('maintenance', 'agents.elevated-install-prompt-failed', error)
-        notify(missing[0], 'problem', '安装未开始，请重试。')
+        notify(waiting[0], 'problem', '安装未开始，请重试。')
       }).finally(() => { askingElevatedInstall = false })
       return accepted
     },
