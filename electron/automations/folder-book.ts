@@ -36,6 +36,7 @@ export function createFolderBook({ userDataPath, storage }: { readonly userDataP
     userDataPath, storage, name: 'folders.dat', maxBytes: 8 * 1024 * 1024, label: '自动任务文件夹',
     unavailableMessage: '系统安全存储不可用，无法使用自动任务。',
     readFailedMessage: '文件夹读取失败，请重新选择。',
+    newerMessage: '选过的文件夹由新版本的星芒 AI 保存，当前版本无法读取，请更新星芒 AI。',
     writeFailedMessage: '文件夹保存失败，请检查磁盘空间后重试。',
   })
   let queue: Promise<unknown> = Promise.resolve()

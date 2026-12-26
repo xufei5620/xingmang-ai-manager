@@ -64,12 +64,16 @@ describe('automations host page', () => {
     const damaged = createSource()
     watchAutomations(damaged.api, vi.fn(), onError)
     await damaged.reply(uiErr('STORAGE_DAMAGED', '自动任务读取失败，原有内容未修改。'))
+    const newer = createSource()
+    watchAutomations(newer.api, vi.fn(), onError)
+    await newer.reply(uiErr('STORAGE_NEWER', '由新版本保存，请更新星芒 AI。'))
     const lost = createSource()
     watchAutomations(lost.api, vi.fn(), onError)
     await lost.fail()
     expect(onError.mock.calls).toEqual([
       [{ text: '自动任务读取失败，原有内容未修改。', damaged: false }],
       [{ text: '自动任务读取失败，原有内容未修改。', damaged: true }],
+      [{ text: '由新版本保存，请更新星芒 AI。', damaged: false, newer: true }],
       [{ text: '自动任务读取失败', damaged: false }],
     ])
   })

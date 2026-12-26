@@ -37,6 +37,11 @@ function findFile(): string {
   return path.join(userDataPath, 'automations', 'v1', 'xm-account', 'user-7', 'state.dat')
 }
 
+function readFolder(): readonly (readonly [string, string])[] {
+  const folder = path.dirname(findFile())
+  return fs.readdirSync(folder).sort().map((name) => [name, fs.readFileSync(path.join(folder, name), 'utf8')])
+}
+
 describe('automation store', () => {
   it('reads back what it wrote and leaves nothing readable on disk', async () => {
     const store = createAutomationStore({ userDataPath, storage: createStorage() })
@@ -63,7 +68,27 @@ describe('automation store', () => {
       await expect(store.read(owner)).rejects.toMatchObject({ code: 'STORAGE_DAMAGED' })
     }
     fs.writeFileSync(findFile(), storage.encryptString(JSON.stringify({ version: 2, ...owner, tasks: [], runs: [] })).toString('base64'))
-    await expect(store.read(owner)).rejects.toMatchObject({ code: 'STORAGE_FAILED' })
+    await expect(store.read(owner)).rejects.toMatchObject({ code: 'STORAGE_NEWER' })
+  })
+
+  it('says that a file was written by a newer version, whatever that version made of the rest, and never writes over it', async () => {
+    const storage = createStorage()
+    const content = (value: object) => storage.encryptString(JSON.stringify(value)).toString('base64')
+    const current = content({ version: 1, ...owner, tasks: [task], runs: [] })
+    const newer = [{ version: 2, ...owner, tasks: { list: [] } }, { version: 3, account: 'xm-7' }].map(content)
+    // 头一份坏了、不见了，剩下的那份是新版本写的，也不能说成坏了。
+    for (const [main, previous] of [...newer.map((text) => [text, current]), ['x', newer[0]], [null, newer[1]]]) {
+      fs.mkdirSync(path.dirname(findFile()), { recursive: true })
+      if (main === null) await fs.promises.rm(findFile(), { force: true })
+      else fs.writeFileSync(findFile(), main)
+      fs.writeFileSync(`${findFile()}.previous`, previous!)
+      const before = readFolder()
+      const store = createAutomationStore({ userDataPath, storage })
+      await expect(store.read(owner)).rejects.toMatchObject({ code: 'STORAGE_NEWER', message: expect.stringContaining('请更新星芒 AI') })
+      await expect(store.write(owner, { tasks: [], runs: [] })).rejects.toMatchObject({ code: 'STORAGE_NEWER' })
+      await expect(store.refreshPrevious(owner)).rejects.toThrow()
+      expect(readFolder()).toEqual(before)
+    }
   })
 
   it('uses the save before the last one when the last one is damaged or gone, and keeps the damaged one', async () => {
@@ -98,7 +123,7 @@ describe('automation store', () => {
     await expect(reopened.read(owner)).rejects.toMatchObject({ code: 'STORAGE_FAILED' })
     await fs.promises.rm(`${findFile()}.second`)
     fs.writeFileSync(findFile(), storage.encryptString(JSON.stringify({ version: 2, ...owner, tasks: [], runs: [] })).toString('base64'))
-    await expect(reopened.read(owner)).rejects.toMatchObject({ code: 'STORAGE_FAILED' })
+    await expect(reopened.read(owner)).rejects.toMatchObject({ code: 'STORAGE_NEWER' })
     expect(fs.existsSync(`${findFile()}.damaged`)).toBe(false)
   })
 

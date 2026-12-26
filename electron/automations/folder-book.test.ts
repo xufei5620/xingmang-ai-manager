@@ -18,7 +18,7 @@ function createBook() {
     encryptString: (text: string) => Buffer.from(`encrypted:${Buffer.from(text).toString('hex')}`),
     decryptString: (data: Buffer) => Buffer.from(data.toString().slice('encrypted:'.length), 'hex').toString(),
   }
-  return { userDataPath, book: createFolderBook({ userDataPath, storage }), reopen: () => createFolderBook({ userDataPath, storage }) }
+  return { userDataPath, storage, book: createFolderBook({ userDataPath, storage }), reopen: () => createFolderBook({ userDataPath, storage }) }
 }
 
 afterEach(async () => {
@@ -68,6 +68,17 @@ describe('automation folder book', () => {
     await fs.promises.rm(`${file}.second`)
     expect(await later.pathOf(alice, folderId)).toBe(shop)
     expect(fs.existsSync(`${file}.damaged`)).toBe(false)
+  })
+
+  it('asks for an update instead of another choice when the list was written by a newer version', async () => {
+    const { userDataPath, book, reopen, storage } = createBook()
+    await book.add(alice, path.join(userDataPath, '店里'))
+    const file = path.join(userDataPath, 'automations', 'v1', 'xm-account', 'user-1', 'folders.dat')
+    const newer = storage.encryptString(JSON.stringify({ version: 2, ...alice, folders: {} })).toString('base64')
+    fs.writeFileSync(file, newer)
+    await expect(reopen().add(alice, path.join(userDataPath, '家里'))).rejects.toMatchObject({ code: 'STORAGE_NEWER', message: expect.stringContaining('请更新') })
+    expect(fs.readFileSync(file, 'utf8')).toBe(newer)
+    expect(fs.readdirSync(path.dirname(file))).toEqual(['folders.dat'])
   })
 
   it('refuses a whole drive', async () => {

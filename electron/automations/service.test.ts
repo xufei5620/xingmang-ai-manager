@@ -30,6 +30,7 @@ function createFixture(start = new Date(2026, 11, 26, 8, 0)) {
       const content = files.get(owner.userId)
       if (content === 'broken') throw new Error('unreadable')
       if (content === 'damaged') throw new AutomationStoreError('STORAGE_DAMAGED', '自动任务读取失败，原有内容未修改。')
+      if (content === 'newer') throw new AutomationStoreError('STORAGE_NEWER', '来自更新的版本')
       return content ? JSON.parse(content) as LoadedAutomationState : { tasks: [], runs: [] }
     },
     async write(owner, state) {
@@ -668,6 +669,28 @@ describe('automation service', () => {
     expect(fixture.conversations.sent).toHaveLength(1)
     await fixture.service.dispose()
     expect(fixture.timerCount()).toBe(0)
+  })
+
+  it('says at once that a newer version wrote the tasks, touches nothing, and goes on once they can be read', async () => {
+    const { fixture } = await createWithTask()
+    const content = fixture.files.get('1')!
+    await fixture.service.dispose()
+    fixture.files.set('1', 'newer')
+    await fixture.crash()
+    const { writes } = fixture.disk
+    expect(await fixture.service.getOverview()).toMatchObject({ ok: false, error: { code: 'STORAGE_NEWER', customerMessage: '来自更新的版本', retryable: false } })
+    expect(await fixture.service.startOver()).toMatchObject({ ok: false, error: { code: 'STORAGE_NEWER' } })
+    expect(await fixture.service.createTask({ draft })).toMatchObject({ ok: false, error: { code: 'STORAGE_NEWER' } })
+    // 再读多少次也一样：不每分钟重读，也只说一次。
+    expect(fixture.timerCount()).toBe(0)
+    await fixture.advanceTo(new Date(2026, 11, 26, 10, 0))
+    expect(fixture.notices.map(({ body }) => body)).toEqual(['任务由新版本保存，更新星芒 AI 后才会运行'])
+    expect(fixture.files.get('1')).toBe('newer')
+    expect(fixture.disk.writes).toBe(writes)
+    expect(fixture.conversations.sent).toHaveLength(0)
+
+    fixture.files.set('1', content)
+    expect((await fixture.overview()).tasks).toMatchObject([{ title: draft.title }])
   })
 
   it('takes a paused run off the list when its task is deleted or the customer stops it', async () => {

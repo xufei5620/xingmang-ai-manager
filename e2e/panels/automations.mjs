@@ -168,6 +168,13 @@ export default function register({ check, open }) {
     await page.getByText('暂无自动任务').waitFor()
   })
 
+  check('tasks that a newer version wrote can only be opened by updating', async (page) => {
+    await openPage()
+    await page.goto(`${page.url()}&newer`)
+    await page.getByRole('status').getByText('请更新星芒 AI').waitFor()
+    assert.deepEqual(await page.locator('.automations').getByRole('button').allInnerTexts(), ['前往更新'])
+  })
+
   check('a folder can be chosen and removed, and an AI that is not installed cannot be picked', async (page) => {
     await enterFromSidebar(page)
     await page.getByRole('button', { name: '新建任务', exact: true }).click()

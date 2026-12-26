@@ -33,6 +33,8 @@ export interface AutomationLoadError {
   text: string
   /** 任务文件坏了，再读也一样，给「重新开始」。 */
   damaged: boolean
+  /** 新版本的星芒写的，这一版再读也一样，只能更新。 */
+  newer?: boolean
 }
 
 export interface AutomationsPageProps {
@@ -55,6 +57,8 @@ export interface AutomationsPageProps {
   onUnfinishedChange(draft: AutomationTaskDraft | null): void
   onReload(): void
   onOpenConversation(conversationId: string): void
+  /** 去设置的「版本更新」。没开放就不给，页面上只写要更新。 */
+  onOpenUpdates?(): void
   /** 「每日资讯」「文件整理」有现成的 Bot，开放了就去那边建。 */
   onOpenBotPreset?(templateId: string): void
   /** 不给就不显示「添加插件」。 */
