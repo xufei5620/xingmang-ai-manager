@@ -112,5 +112,6 @@ describe('the one waiting message', () => {
     expect(readPendingMessage(pendingSend({ phase: 'dispatch-failed', actionHint: 'topup' }), files)?.failure).toBe('balance')
     expect(readPendingMessage(pendingSend({ phase: 'dispatch-failed', failureCode: 'NETWORK_ERROR' }), files)?.failure).toBe('network')
     expect(readPendingMessage(pendingSend({ phase: 'dispatch-failed', failureCode: 'SOMETHING_NEW' }), files)?.failure).toBe('service')
+    expect(readPendingMessage(pendingSend({ phase: 'dispatch-failed', failureCode: 'DISPATCH_UNCONFIRMED' }), files)?.failure).toBe('unconfirmed')
   })
 })

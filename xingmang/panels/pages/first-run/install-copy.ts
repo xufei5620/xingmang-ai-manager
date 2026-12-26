@@ -74,6 +74,7 @@ export function describeInstall(view: InstallView, name: string, platform: Deskt
 }
 
 export function describeSendFailure(failure: Exclude<SendFailure, 'balance'>): { title: string; detail: string } {
+  if (failure === 'unconfirmed') return { title: '未能确认是否已发送', detail: '请先在历史对话中查看，避免重复发送。' }
   return failure === 'network'
     ? { title: '网络连接中断', detail: '恢复连接后可重新发送。' }
     : { title: '服务暂时不可用', detail: '内容已保留，可稍后重新发送。' }

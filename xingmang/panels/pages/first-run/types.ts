@@ -47,7 +47,8 @@ export interface PendingAttachment {
   image?: boolean
 }
 
-export type SendFailure = 'balance' | 'service' | 'network'
+/** `unconfirmed` 是没等到回音：可能已经发出去、已经扣了钱，不请客户重新发送。 */
+export type SendFailure = 'balance' | 'service' | 'network' | 'unconfirmed'
 
 export interface PendingMessageView {
   text: string

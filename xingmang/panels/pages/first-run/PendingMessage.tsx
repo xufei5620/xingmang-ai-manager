@@ -68,6 +68,8 @@ function MessageEditor({ text, onSave, onCancel }: { text: string; onSave(text: 
 /** 还没发出去的那一条，虚线框。始终只有这一条，能改，能撤回。 */
 export function PendingMessage(props: PendingMessageProps) {
   const { message, editing, stopped, sending } = props
+  // 可能已经发出去了：改了再发会多花一次钱，只留撤回。
+  const unconfirmed = message.failure === 'unconfirmed'
   const { pending, run } = usePendingAction()
   const editButton = useRef<HTMLButtonElement>(null)
   const wasEditing = useRef(editing)
@@ -93,11 +95,11 @@ export function PendingMessage(props: PendingMessageProps) {
               )}
             </div>
             <div className="first-run-message-actions">
-              <span className={stopped ? 'stopped' : undefined} role="status">{sending ? '正在发送' : stopped ? '未发送' : '待发送'}</span>
+              <span className={stopped ? 'stopped' : undefined} role="status">{sending ? '正在发送' : unconfirmed ? '未能确认' : stopped ? '未发送' : '待发送'}</span>
               {!sending && (
                 <>
                   <i />
-                  <button ref={editButton} type="button" aria-disabled={pending || undefined} onClick={() => run(props.onEdit)}>修改</button>
+                  {!unconfirmed && <button ref={editButton} type="button" aria-disabled={pending || undefined} onClick={() => run(props.onEdit)}>修改</button>}
                   <button type="button" aria-disabled={pending || undefined} onClick={() => run(props.onWithdraw)}>撤回</button>
                 </>
               )}

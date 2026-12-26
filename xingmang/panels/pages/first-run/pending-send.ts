@@ -15,6 +15,7 @@ export function mergePendingAttachments(current: ReadonlyArray<string>, addition
 
 export function readSendFailure(pending: Pick<FirstRunPendingSendSnapshot, 'phase' | 'failureCode' | 'actionHint'>): SendFailure | undefined {
   if (pending.phase !== 'dispatch-failed') return undefined
+  if (pending.failureCode === 'DISPATCH_UNCONFIRMED') return 'unconfirmed'
   if (pending.actionHint === 'topup' || pending.failureCode === 'INSUFFICIENT_BALANCE') return 'balance'
   return pending.failureCode === 'NETWORK_ERROR' ? 'network' : 'service'
 }

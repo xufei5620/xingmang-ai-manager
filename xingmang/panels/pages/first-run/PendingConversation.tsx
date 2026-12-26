@@ -58,10 +58,12 @@ function SendFailureCard({ failure, onSend, onCheckNetwork }: { failure: Exclude
     <div className="first-run-card failed" role="alert">
       <b>{copy.title}</b>
       <p>{copy.detail}</p>
-      <span className="first-run-card-buttons">
-        <SendButton label="重新发送" onSend={onSend} />
-        {failure === 'network' && onCheckNetwork && <Button onClick={onCheckNetwork}>检测网络</Button>}
-      </span>
+      {failure !== 'unconfirmed' && (
+        <span className="first-run-card-buttons">
+          <SendButton label="重新发送" onSend={onSend} />
+          {failure === 'network' && onCheckNetwork && <Button onClick={onCheckNetwork}>检测网络</Button>}
+        </span>
+      )}
     </div>
   )
 }

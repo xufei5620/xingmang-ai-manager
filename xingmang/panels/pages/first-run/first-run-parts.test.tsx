@@ -71,6 +71,13 @@ describe('waiting conversation', () => {
     expect(renderConversation({ message, balance: { amount: '100.00', state: 'recharged' }, onRecharge: nothing })).toContain('>发送<')
   })
 
+  it('never invites a second send when it is unknown whether the first one went out', () => {
+    const html = renderConversation({ message: { text: '生成周报', attachments: [], failure: 'unconfirmed' }, install: { status: 'ready' } })
+    expect(html).toContain('未能确认是否已发送')
+    for (const text of ['重新发送<', '未发送', '>修改<']) expect(html).not.toContain(text)
+    expect(html).toContain('>撤回<')
+  })
+
   it('takes away the edit buttons once the message is on its way', () => {
     const html = renderConversation({ sending: true, install: { status: 'ready' } })
     expect(html).toContain('正在发送')
