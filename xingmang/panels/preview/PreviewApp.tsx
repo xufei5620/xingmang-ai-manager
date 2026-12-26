@@ -1,28 +1,30 @@
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { Fragment, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { AccountMenu } from '../app/AccountMenu'
 import { AnnouncementDialog } from '../app/AnnouncementDialog'
 import { AppShell, narrowWindowQuery } from '../app/AppShell'
 import { MessagesPanel } from '../app/MessagesPanel'
 import { NewConversationDialog } from '../app/NewConversationDialog'
+import { sidebarApps } from '../app/navigation'
+import { describePage, enterPage, leavePage, pageBehind, switchPage } from '../app/page-trail'
 import { ReloginDialog } from '../app/ReloginDialog'
 import { SearchDialog } from '../app/SearchDialog'
-import { SignedOutShell } from '../app/SignedOutShell'
+import { settingsSectionIds } from '../app/settings'
+import { SettingsDialog } from '../app/SettingsDialog'
 import type { DesktopPlatform, ThemeChoice } from '../app/types'
 import type { WindowActions } from '../app/WindowControls'
 import { composerFolders, composerProviders, composerSelections, composerSkills, heroCities, heroPreferences, quickStartItems, recentWorks } from '../fixtures/home'
-import { createPreviewLoginHandlers, previewLegalDocuments } from '../fixtures/login'
-import { announcement, loadingBalanceAccount, messages as sampleMessages, searchEntries, sidebarAccount, sidebarApps, sidebarEntries } from '../fixtures/shell'
+import { announcement, loadingBalanceAccount, messages as sampleMessages, searchEntries, sidebarAccount, sidebarEntries } from '../fixtures/shell'
 import { allFeatures } from '../fixtures/open-features'
 import { PageError } from '../pages/error/PageError'
 import { Composer, type ComposerProps } from '../pages/home/Composer'
 import { settleSelection } from '../pages/home/composer-state'
 import { HomePage } from '../pages/home/HomePage'
-import { LoginPage } from '../pages/login/LoginPage'
 import type { ComposerAttachment, VoiceInputState } from '../pages/home/types'
 import { Button } from '../ui/controls'
 import { Popover } from '../ui/Popover'
 import { useToast } from '../ui/Toast'
-import { scenarios } from './scenarios'
+import type { PreviewContext } from './preview-page'
+import { findPreviewPage, scenarios } from './scenarios'
 
 interface PreviewHost extends WindowActions {
   platform: DesktopPlatform
@@ -72,7 +74,9 @@ export function PreviewApp() {
 
   const [themeChoice, setThemeChoice] = useState<ThemeChoice>(scenario.theme ?? 'light')
   const [panel, setPanel] = useState(scenario.panel)
-  const [activeId, setActiveId] = useState('home')
+  const [trail, setTrail] = useState(() => switchPage(scenario.place === 'main' && scenario.pageId ? scenario.pageId : 'home'))
+  const activeId = trail.current
+  const [overId, setOverId] = useState(scenario.place === 'over' || scenario.place === 'settings' ? scenario.pageId : undefined)
   const [text, setText] = useState(scenario.text ?? '')
   const [attachments, setAttachments] = useState<ReadonlyArray<ComposerAttachment>>(scenario.attachments ?? [])
   const [providerId, setProviderId] = useState('deepseek')
@@ -89,6 +93,14 @@ export function PreviewApp() {
   const [voice, setVoice] = useState<VoiceInputState>(scenario.voice ?? { status: 'needs-download', sizeLabel: '241 MB' })
   const { toast, show: showToast, dismiss: dismissToast } = useToast()
   const notYet = () => showToast({ text: '这一步还没做' })
+  function goTo(id: string, from: 'page' | 'sidebar' = 'page') {
+    const place = findPreviewPage(id)?.place
+    if (place === 'over' || place === 'settings') setOverId(id)
+    else if (place === 'main' || (place === undefined && searchEntries.some((entry) => entry.id === id))) {
+      setOverId(undefined)
+      setTrail((current) => from === 'sidebar' ? switchPage(id) : enterPage(current, id))
+    } else notYet()
+  }
   const accountRef = useRef<HTMLButtonElement>(null)
   const messagesRef = useRef<HTMLButtonElement>(null)
   const systemDark = useMediaQuery(darkQuery)
@@ -148,7 +160,10 @@ export function PreviewApp() {
       const provider = composerProviders.find(({ id }) => id === providerId)
       return previous && provider ? { ...current, [providerId]: settleSelection(provider, { ...previous, ...change }) } : current
     }),
-    onSend: () => setText(''),
+    onSend: () => {
+      setText('')
+      if (findPreviewPage('conversation')) goTo('conversation')
+    },
     onUpload: () => setAttachments((current) => [...current, { id: String(current.length), name: '上课时间表.xlsx', icon: 'table-2' }]),
     onRemoveAttachment: (id) => setAttachments((current) => current.filter((attachment) => attachment.id !== id)),
     onTeamworkChange: setTeamworkEnabled,
@@ -165,44 +180,45 @@ export function PreviewApp() {
     onCompact: notYet,
   }
   const closeDialog = () => setDialog(undefined)
-  const pageTitle = activeId === 'home' ? undefined : searchEntries.find(({ id }) => id === activeId)?.label
+  const pageLabel = searchEntries.find(({ id }) => id === activeId)?.label ?? ''
   const openFromSearch = (id: string) => {
     closeDialog()
-    setActiveId(id)
+    goTo(id, 'sidebar')
+  }
+  const goBack = () => setTrail(leavePage)
+  const highlightId = findPreviewPage(activeId)?.highlightId ?? activeId
+
+  const context: PreviewContext = {
+    platform,
+    theme,
+    openFeatures,
+    windowActions: host,
+    toast,
+    onToastDismiss: dismissToast,
+    notify: showToast,
+    notYet,
+    goTo,
+    back: { label: describePage(pageBehind(trail)), shortcut: platform === 'macos' ? '⌘[' : 'Alt ←', onBack: goBack },
+    close: () => setOverId(undefined),
   }
 
-  if (scenario.page === 'login') {
-    const loginHandlers = createPreviewLoginHandlers({
-      site: scenario.login?.site,
-      codeLoginEnabled: scenario.login?.codeLoginEnabled,
-    })
-    return (
-      <SignedOutShell
-        platform={platform}
-        theme={theme}
-        windowActions={host}
-        toast={toast}
-        onToastDismiss={dismissToast}
-      >
-        <LoginPage
-          {...scenario.login}
-          platform={platform}
-          dark={theme === 'dark'}
-          legalDocuments={previewLegalDocuments}
-          {...loginHandlers}
-          onContactSupport={() => showToast({ text: '已打开帮助与客服' })}
-          onOpenWebsite={() => showToast({ text: '已在浏览器中打开' })}
-          onNotify={(message) => showToast({ text: message })}
-        />
-      </SignedOutShell>
-    )
+  if (scenario.place === 'window') return scenario.draw?.(context)
+
+  /** 指定了画面的那一页用画面自己的数据，从别处点进来的用平时那一份。 */
+  function drawPage(id: string) {
+    return id === scenario.pageId ? scenario.draw?.(context) : findPreviewPage(id)?.enter?.(context)
   }
+
+  const overPage = overId === undefined ? undefined : findPreviewPage(overId)
+  const settingsSection = overPage?.place === 'settings' ? settingsSectionIds.find((id) => id === (overPage.highlightId ?? overPage.id)) : undefined
 
   return (
     <AppShell
       platform={platform}
       theme={theme}
-      overHero={!pageFailed && pageTitle === undefined}
+      insideApp={sidebarApps.some(({ id }) => id === highlightId)}
+      onBack={activeId === 'home' ? undefined : goBack}
+      overHero={!pageFailed && activeId === 'home'}
       windowActions={host}
       accountRef={accountRef}
       messagesRef={messagesRef}
@@ -213,20 +229,21 @@ export function PreviewApp() {
         entries: sidebarEntries,
         apps: sidebarApps,
         account,
-        activeId: pageFailed ? '' : activeId,
+        activeId: pageFailed ? '' : highlightId,
+        counts: scenario.counts,
         notice: scenario.notice,
         openPanel: panel,
-        onNavigate: setActiveId,
-        onBrand: () => setActiveId('home'),
+        onNavigate: (id) => goTo(id, 'sidebar'),
+        onBrand: () => goTo('home', 'sidebar'),
         onSearch: () => setDialog('search'),
-        onRecharge: notYet,
+        onRecharge: () => goTo('recharge'),
         onReloadBalance: () => setBalanceReload('loading'),
         onOpenAccount: () => setPanel('account'),
         onOpenMessages: () => setPanel('messages'),
         onNoticeAction: notYet,
       }}
     >
-      {pageFailed ? <PageError onReload={() => setPageFailed(false)} onHome={() => setPageFailed(false)} onSupport={notYet} /> : pageTitle !== undefined ? <UnfinishedPage title={pageTitle} onHome={() => setActiveId('home')} /> : <HomePage
+      {pageFailed ? <PageError onReload={() => setPageFailed(false)} onHome={() => setPageFailed(false)} onSupport={notYet} /> : activeId !== 'home' ? <Fragment key={activeId}>{drawPage(activeId) ?? <UnfinishedPage title={pageLabel} onHome={() => goTo('home')} />}</Fragment> : <HomePage
         openFeatures={openFeatures}
         dark={theme === 'dark'}
         now={now}
@@ -243,6 +260,9 @@ export function PreviewApp() {
         onMoreIdeas={notYet}
         onAllWorks={notYet}
       />}
+      {overId !== undefined && (settingsSection
+        ? <SettingsDialog section={settingsSection} openFeatures={openFeatures} account={account} onOpen={goTo} onInvite={notYet} onClose={context.close}><Fragment key={overId}>{drawPage(overId)}</Fragment></SettingsDialog>
+        : <Fragment key={overId}>{drawPage(overId)}</Fragment>)}
       {dialog === 'announcement' && <AnnouncementDialog announcement={announcement} onAccept={closeDialog} onClose={closeDialog} />}
       {dialog === 'search' && <SearchDialog entries={searchEntries} openFeatures={openFeatures} onOpen={openFromSearch} onClose={closeDialog} />}
       {dialog === 'new-conversation' && <NewConversationDialog composer={<Composer {...composer} openFeatures={openFeatures} />} suggestions={quickStartItems.slice(0, 4)} onSuggestion={(item) => setText(item.prompt)} onClose={closeDialog} />}
