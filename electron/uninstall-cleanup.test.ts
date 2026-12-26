@@ -17,6 +17,7 @@ import {
   clearLoginRecords,
   clearUpdaterCache,
   codexRemoteDirectoryName,
+  remoteControlDirectoryName,
   describeCleanupFailure,
   hasProxyRecoveryRecords,
   inspectUninstallAccount,
@@ -360,6 +361,9 @@ describe('uninstall cleanup', () => {
     const bootstrap = fs.readFileSync(path.join(__dirname, 'bootstrap', 'codex-remote.ts'), 'utf8')
     expect(bootstrap).toContain("path.join(options.managerDataDirectory, 'codex-remote')")
     expect(codexRemoteDirectoryName).toBe('codex-remote')
+    const current = fs.readFileSync(path.join(__dirname, 'bootstrap', 'ui-domains', 'remote-control.ts'), 'utf8')
+    expect(current).toContain("path.join(userDataDirectory, 'remote-control')")
+    expect(remoteControlDirectoryName).toBe('remote-control')
     const main = readMainWiringSource()
     expect(main).toContain('codexRemote.dispose()')
     expect(main).toContain('return clearLoginAndRemoteRecords(managerDataDirectory, report)')
@@ -373,6 +377,8 @@ describe('uninstall cleanup', () => {
     fs.writeFileSync(path.join(dataDirectory, 'codex-remote', 'credential-feishu.bin'), 'enc-feishu')
     fs.writeFileSync(path.join(dataDirectory, 'codex-remote', 'credential-weixin.bin'), 'enc-weixin')
     fs.writeFileSync(path.join(remoteImages, '0123456789abcdef0123456789abcdef.png'), 'img')
+    fs.mkdirSync(path.join(dataDirectory, 'remote-control'))
+    fs.writeFileSync(path.join(dataDirectory, 'remote-control', 'state.json'), '{"version":1}')
     fs.writeFileSync(path.join(dataDirectory, 'managed-cli-keys.dat'), 'keys')
     fs.writeFileSync(path.join(dataDirectory, 'settings.json'), '{}')
 

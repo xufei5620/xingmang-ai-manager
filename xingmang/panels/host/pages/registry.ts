@@ -13,6 +13,7 @@ export { automationsPage } from './AutomationsPage'
 export { mailPage } from './MailPage'
 
 // 手机遥控（remoteControl）
+export { phonePage } from './PhoneHostPage'
 
 // 多 AI 分工（teamwork）
 export { teamworkPage } from './TeamworkPage'

@@ -10,6 +10,7 @@ export { automationsDomain as automations } from './automations'
 export { mailDomain as mail } from './mail'
 
 // 手机遥控（remoteControl）
+export { remoteControlDomain as remoteControl } from './remote-control'
 
 // 多 AI 分工（teamwork）
 export { teamworkDomain as teamwork } from './teamwork'
