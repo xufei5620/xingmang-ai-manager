@@ -1,0 +1,198 @@
+import { describe, expect, it, vi } from 'vitest'
+import type { FirstRunInstallPhase, FirstRunPendingSendDraft, FirstRunPendingSendSnapshot, FirstRunSnapshot } from '../../../core/first-run-contract'
+import { emptyChatState } from '../chat/chat-session'
+import { toComposerProvider } from '../chat/provider-options'
+import { createFakeProvider } from '../fake-bridge'
+import { createPendingControl, hasWaitingMessage, sendsWhenReady } from './pending-control'
+import { pickHomeInstall } from './use-first-run'
+
+const draft: FirstRunPendingSendDraft = {
+  providerId: 'codex', billingSourceKind: 'xingmang-account', text: '做周报', attachmentIds: [], skillIds: [], folderId: null,
+  modelId: null, reasoningEffort: null, permissionMode: null, interactionMode: null, fastMode: null,
+}
+
+function pendingOf(change: Partial<FirstRunPendingSendSnapshot> = {}): FirstRunPendingSendSnapshot {
+  return {
+    pendingSendId: 'p1', phase: 'queued-for-install', draft, dispatchedConversationId: null, dispatchedTurnId: null, canEdit: true, canWithdraw: true,
+    canRetryInstall: false, canRetryDispatch: false, failureCode: null, failureMessage: null, actionHint: 'none', restoreToComposer: false, customerMessage: '', ...change,
+  }
+}
+
+function snapshotOf(phase: FirstRunInstallPhase, pendingSend = pendingOf(), installState: object = {}): FirstRunSnapshot {
+  return {
+    defaultTool: { effectiveProviderId: 'codex', showInstallAction: false, notice: null },
+    installState: { phase, retryable: false, failureKind: null, ...installState },
+    pendingSend,
+  } as unknown as FirstRunSnapshot
+}
+
+const chosen = { modelId: 'codex-large', reasoningEffort: 'medium', permissionMode: 'ask', interactionMode: 'default', fastMode: null } as const
+
+function setup(snapshot: FirstRunSnapshot, { choice }: { choice?: typeof chosen } = {}) {
+  const ok = async (_input?: unknown) => ({ ok: true, data: pendingOf() })
+  const firstRun = {
+    enqueuePendingSend: vi.fn(ok),
+    beginEditPendingSend: vi.fn(ok),
+    commitEditPendingSend: vi.fn(ok),
+    retryDispatchPendingSend: vi.fn(ok),
+    retryDefaultToolInstall: vi.fn(ok),
+    withdrawPendingSend: vi.fn(async (_input?: unknown) => ({ ok: true, data: { pendingSendId: 'p1', returnedDraft: draft, snapshot: pendingOf({ phase: 'withdrawn', restoreToComposer: true, customerMessage: '已撤回' }) } })),
+  }
+  const state = { ...emptyChatState, homeText: '做周报', providerId: 'codex', providers: [toComposerProvider(createFakeProvider('codex'))], choices: choice ? { codex: choice } : {} }
+  const chat = { getState: () => state, sendFromHome: vi.fn(async () => 'c1'), reloadCatalog: vi.fn(async () => undefined), clearHome: vi.fn(), returnToHome: vi.fn() }
+  const page = { notify: vi.fn(), onOpenConversation: vi.fn(), onOpenPending: vi.fn(), onLeavePending: vi.fn() }
+  const control = createPendingControl({ firstRun, chat, getSnapshot: () => snapshot, ...page } as unknown as Parameters<typeof createPendingControl>[0])
+  return { firstRun, chat, page, control }
+}
+
+const refused = (code: string) => async () => ({ ok: false, error: { code, customerMessage: '说明', retryable: false } }) as never
+
+describe('sending before the tool is ready', () => {
+  it('queues only for the default tool that is still being prepared', () => {
+    for (const phase of ['checking', 'queued', 'installing-tool', 'waiting-elevation', 'verifying'] as const) expect(sendsWhenReady(snapshotOf(phase), 'codex')).toBe(true)
+    for (const phase of ['ready', 'failed', 'needs-restart', 'idle'] as const) expect(sendsWhenReady(snapshotOf(phase), 'codex')).toBe(false)
+    expect(sendsWhenReady(snapshotOf('idle', undefined, { retryable: true }), 'codex')).toBe(true)
+    expect(sendsWhenReady(snapshotOf('checking'), 'claude')).toBe(false)
+    expect(sendsWhenReady(null, 'codex')).toBe(false)
+  })
+
+  it('hands the words over without a model or permission and clears the composer', async () => {
+    const { control, firstRun, chat, page } = setup(snapshotOf('checking', pendingOf({ phase: 'none', draft: null })))
+    await control.send()
+    expect(firstRun.enqueuePendingSend).toHaveBeenCalledWith({ providerId: 'codex', text: '做周报' })
+    expect(chat.clearHome).toHaveBeenCalledWith('做周报')
+    expect(page.onOpenPending).toHaveBeenCalledOnce()
+    expect(chat.sendFromHome).not.toHaveBeenCalled()
+  })
+
+  it('sends normally when the tool turned out to be ready', async () => {
+    const { control, firstRun, chat, page } = setup(snapshotOf('checking'), { choice: chosen })
+    firstRun.enqueuePendingSend.mockImplementation(refused('TOOL_ALREADY_READY'))
+    await control.send()
+    expect(chat.sendFromHome).toHaveBeenCalledOnce()
+    expect(page.onOpenConversation).toHaveBeenCalledWith('c1')
+    expect(page.notify).not.toHaveBeenCalled()
+  })
+
+  it('does not send with a missing permission when the tool turned out to be ready', async () => {
+    const { control, firstRun, chat, page } = setup(snapshotOf('checking'))
+    firstRun.enqueuePendingSend.mockImplementation(refused('TOOL_ALREADY_READY'))
+    await control.send()
+    expect(chat.sendFromHome).not.toHaveBeenCalled()
+    expect(page.notify).toHaveBeenCalledOnce()
+  })
+
+  it('keeps the words and shows the waiting message when one is already waiting', async () => {
+    const { control, firstRun, chat, page } = setup(snapshotOf('checking'))
+    firstRun.enqueuePendingSend.mockImplementation(refused('PENDING_SEND_SLOT_OCCUPIED'))
+    await control.send()
+    expect(chat.clearHome).not.toHaveBeenCalled()
+    expect(page.onOpenPending).toHaveBeenCalledOnce()
+  })
+})
+
+describe('changing the waiting message', () => {
+  it('puts the original words back when editing is cancelled during the install', async () => {
+    const { control, firstRun } = setup(snapshotOf('installing-tool', pendingOf({ phase: 'editing', canEdit: false })))
+    await control.cancelEdit()
+    expect(firstRun.beginEditPendingSend).not.toHaveBeenCalled()
+    expect(firstRun.commitEditPendingSend).toHaveBeenCalledWith({ pendingSendId: 'p1', text: '做周报' })
+  })
+
+  it('never commits on cancel once the tool is ready, because that would send and charge', async () => {
+    const { control, firstRun, chat } = setup(snapshotOf('ready', pendingOf({ phase: 'editing', canEdit: false })))
+    await control.cancelEdit()
+    expect(firstRun.commitEditPendingSend).not.toHaveBeenCalled()
+    expect(chat.returnToHome).toHaveBeenCalledWith('做周报', null)
+  })
+
+  it('returns the words once although both the event and the answer say so', async () => {
+    const { control, firstRun, chat } = setup(snapshotOf('checking'))
+    const withdrawing = control.withdraw()
+    await control.takeReturned(pendingOf({ phase: 'withdrawn', restoreToComposer: true }))
+    await withdrawing
+    expect(chat.returnToHome).toHaveBeenCalledOnce()
+    expect(firstRun.withdrawPendingSend).toHaveBeenCalledOnce()
+  })
+
+  it('acknowledges a message the main process gave back, once', async () => {
+    const { control, firstRun, chat, page } = setup(snapshotOf('ready'))
+    const given = pendingOf({ phase: 'withdrawn', restoreToComposer: true, customerMessage: '已切换' })
+    await control.takeReturned(given)
+    await control.takeReturned(given)
+    expect(chat.returnToHome).toHaveBeenCalledOnce()
+    expect(firstRun.withdrawPendingSend).toHaveBeenCalledOnce()
+    expect(page.notify).toHaveBeenCalledWith('已切换')
+  })
+
+  it('does not save when the main process refuses to start editing', async () => {
+    const { control, firstRun } = setup(snapshotOf('checking'))
+    firstRun.beginEditPendingSend.mockImplementation(refused('PENDING_SEND_INVALID_STATE'))
+    expect(await control.append('加一张图')).toBe(false)
+    expect(firstRun.commitEditPendingSend).not.toHaveBeenCalled()
+  })
+
+  it('does not send because an option changed while the tool is ready', async () => {
+    const { control, firstRun } = setup(snapshotOf('ready', pendingOf({ phase: 'dispatch-failed', failureCode: 'INSUFFICIENT_BALANCE' })), { choice: chosen })
+    await control.changeOptions()
+    expect(firstRun.beginEditPendingSend).not.toHaveBeenCalled()
+  })
+})
+
+describe('sending again', () => {
+  const failed = (failureCode: string, change: Partial<FirstRunPendingSendSnapshot> = {}) => pendingOf({ phase: 'dispatch-failed', failureCode, ...change })
+
+  it('carries the permission the customer chose', async () => {
+    const { control, firstRun } = setup(snapshotOf('ready', failed('PERMISSION_MODE_REQUIRED')), { choice: chosen })
+    await control.resend()
+    expect(firstRun.retryDispatchPendingSend).not.toHaveBeenCalled()
+    expect(firstRun.commitEditPendingSend).toHaveBeenCalledWith(expect.objectContaining({ modelId: 'codex-large', permissionMode: 'ask' }))
+  })
+
+  it('asks for the permission instead of sending without one', async () => {
+    const { control, firstRun, page } = setup(snapshotOf('ready', failed('PERMISSION_MODE_REQUIRED')))
+    await control.resend()
+    expect(firstRun.beginEditPendingSend).not.toHaveBeenCalled()
+    expect(page.notify).toHaveBeenCalledOnce()
+  })
+
+  it('retries the same message when nothing changed', async () => {
+    const same = { ...draft, modelId: 'codex-large', reasoningEffort: 'medium', permissionMode: 'ask', interactionMode: 'default' } as const
+    const { control, firstRun } = setup(snapshotOf('ready', failed('NETWORK_ERROR', { draft: same })), { choice: chosen })
+    await control.resend()
+    expect(firstRun.retryDispatchPendingSend).toHaveBeenCalledWith({ pendingSendId: 'p1' })
+    expect(firstRun.commitEditPendingSend).not.toHaveBeenCalled()
+  })
+
+  it('only checks an unconfirmed message and never makes a new one of it', async () => {
+    const { control, firstRun } = setup(snapshotOf('ready', failed('DISPATCH_UNCONFIRMED', { canEdit: false })), { choice: chosen })
+    await control.recheck()
+    await control.resend()
+    expect(firstRun.retryDispatchPendingSend).toHaveBeenCalledTimes(2)
+    expect(firstRun.beginEditPendingSend).not.toHaveBeenCalled()
+  })
+})
+
+describe('installing from the home page', () => {
+  it('confirms the authorization only after the customer was told about it', async () => {
+    const waiting = setup(snapshotOf('waiting-elevation'))
+    await waiting.control.install()
+    expect(waiting.firstRun.retryDefaultToolInstall).toHaveBeenCalledWith({ elevationConfirmed: true })
+    await waiting.control.install('claude')
+    expect(waiting.firstRun.retryDefaultToolInstall).toHaveBeenLastCalledWith({ providerId: 'claude' })
+  })
+
+  it('offers to install another tool the customer picked, and says nothing for a ready one', () => {
+    const home = { snapshot: snapshotOf('installing-tool'), target: { id: 'codex', name: 'Codex', logo: 'openai' }, notice: { status: 'queued' } } as const
+    const claude = createFakeProvider('claude')
+    expect(pickHomeInstall(home, toComposerProvider(createFakeProvider('codex')))?.view.status).toBe('queued')
+    expect(pickHomeInstall(home, toComposerProvider(claude))).toBeUndefined()
+    expect(pickHomeInstall(home, toComposerProvider({ ...claude, availability: 'not-installed' }))).toMatchObject({ view: { status: 'missing' }, providerId: 'claude' })
+  })
+
+  it('stops showing a message that was sent or taken back', () => {
+    expect(hasWaitingMessage(pendingOf())).toBe(true)
+    expect(hasWaitingMessage(pendingOf({ phase: 'dispatched' }))).toBe(false)
+    expect(hasWaitingMessage(undefined)).toBe(false)
+  })
+})

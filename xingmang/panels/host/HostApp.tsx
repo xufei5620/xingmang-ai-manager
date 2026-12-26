@@ -11,6 +11,8 @@ import { SignedOutShell } from '../app/SignedOutShell'
 import type { SidebarEntry, SidebarNotice, ThemeChoice } from '../app/types'
 import type { WindowActions } from '../app/WindowControls'
 import type { AccountSessionSnapshot } from '../../core/index'
+import { InstallMark } from '../pages/first-run/InstallMark'
+import { UpgradeNotice } from '../pages/upgrade/UpgradeNotice'
 import { PageError } from '../pages/error/PageError'
 import type { HeroPreferences } from '../pages/home/types'
 import { Popover } from '../ui/Popover'
@@ -22,6 +24,9 @@ import { createChatSession, emptyChatState } from './chat/chat-session'
 import { HostConversation } from './chat/HostConversation'
 import { HostHistory } from './chat/HostHistory'
 import { HostHome } from './chat/HostHome'
+import { HostPendingMessage } from './first-run/HostPendingMessage'
+import { hasWaitingMessage } from './first-run/pending-control'
+import { useFirstRunHome } from './first-run/use-first-run'
 import { createInitialHostState, defaultHostHeroPreferences, mountHostSession, ownerOf, type HostSession, type HostUiState } from './host-state'
 import { readyHostPages, type HostPage } from './pages/define'
 import { resolveOpenFeatures } from './pages/open-features'
@@ -53,6 +58,8 @@ function visitKeyOf(trail: PageTrail, conversationId: string | null): string {
 }
 
 const pendingFeatureText = '该功能正在接入中'
+/** 装好之前就点了发送的那一条，还没有对话编号，先占对话页的位置。 */
+const pendingMessageId = 'pending-message'
 const conversationSearchPrefix = 'conversation:'
 
 function noSubscription() {
@@ -79,6 +86,7 @@ export function HostApp(props: HostAppProps) {
   /** 登录过期时改去登录页的原因。没有就是那张“登录已过期”的卡片。 */
   const [leftRelogin, setLeftRelogin] = useState<'switch-account' | 'forgot-password' | 'code' | null>(null)
   const accountRef = useRef<HTMLButtonElement>(null)
+  const agentsRef = useRef<HTMLButtonElement>(null)
   const session = useRef<HostSession | null>(null)
   const requestPage = useRef<(page: UiRequestedPage) => void>(() => undefined)
 
@@ -207,6 +215,26 @@ export function HostApp(props: HostAppProps) {
     moveTo(leavePage)
   }
 
+  const showingPending = place.trail.current === 'conversation' && place.conversationId === pendingMessageId
+  const firstRun = useFirstRunHome({
+    firstRun: hostState.phase === 'signed-in' && readyDomains.includes('firstRun') ? domains?.firstRun : undefined,
+    chat,
+    chatState,
+    balance: hostState.balance,
+    notify,
+    onOpenConversation: openConversation,
+    onOpenPending: () => openConversation(pendingMessageId),
+    onLeavePending: () => { if (showingPending) openPage('home', 'sidebar') },
+  })
+  const pendingSend = firstRun?.snapshot.pendingSend
+
+  useEffect(() => {
+    if (!showingPending || !pendingSend || hasWaitingMessage(pendingSend)) return
+    // 发出去了就换成那条对话；客户已经去了别的页面的，不把他拉回来。
+    if (pendingSend.phase === 'dispatched' && pendingSend.dispatchedConversationId !== null) moveTo((trail) => trail, pendingSend.dispatchedConversationId)
+    else openPage('home', 'sidebar')
+  }, [showingPending, pendingSend])
+
   const shell = {
     platform: hostState.platform,
     theme: hostState.theme,
@@ -250,6 +278,7 @@ export function HostApp(props: HostAppProps) {
   const notice: SidebarNotice | undefined = hostState.restoringMessage === null
     ? undefined
     : { tone: 'offline', icon: 'wifi-off', title: '正在重新连接', detail: hostState.restoringMessage, actionLabel: '' }
+  const upgradeNotice = atHome && panel === null && firstRun?.snapshot.upgradeNotice.visible === true && openFeatures.has('agents')
   const narrow = panel === 'account' && readNarrow()
 
   function drawPage(): ReactNode {
@@ -266,6 +295,20 @@ export function HostApp(props: HostAppProps) {
     }
     if (!chat) return null
     if (trail.current === 'history') return <HostHistory chat={chat} state={chatState} onOpen={openConversation} onNewConversation={() => openPage('home', 'sidebar')} />
+    if (showingPending) {
+      return firstRun && (
+        <HostPendingMessage
+          home={firstRun}
+          chat={chat}
+          state={chatState}
+          platform={hostState.platform}
+          openFeatures={openFeatures}
+          back={back}
+          onRecharge={() => openPage('recharge', 'page')}
+          onOpenConversation={openConversation}
+        />
+      )
+    }
     if (trail.current === 'conversation' && conversationId !== null) {
       return (
         <HostConversation
@@ -287,11 +330,14 @@ export function HostApp(props: HostAppProps) {
       <HostHome
         chat={chat}
         state={chatState}
+        firstRun={firstRun}
+        platform={hostState.platform}
         openFeatures={openFeatures}
         dark={hostState.theme === 'dark'}
         hero={hero}
         onHeroChange={(change) => setHero((current) => ({ ...current, ...change }))}
         onOpenConversation={openConversation}
+        onOpenPending={() => openConversation(pendingMessageId)}
         onNotify={notify}
       />
     )
@@ -313,6 +359,7 @@ export function HostApp(props: HostAppProps) {
       overHero={atHome}
       insideApp={activePage?.insideApp}
       accountRef={accountRef}
+      agentsRef={agentsRef}
       onBack={trail.current === 'conversation' ? goBack : undefined}
       sidebar={{
         entries: sidebarEntries.map(describeEntry),
@@ -321,6 +368,8 @@ export function HostApp(props: HostAppProps) {
         account,
         activeId: trail.current === 'conversation' ? 'history' : trail.current,
         notice,
+        agentsMark: !atHome && firstRun?.notice && <InstallMark name={firstRun.target.name} view={firstRun.notice} />,
+        agentsHighlighted: upgradeNotice,
         openPanel: panel === 'account' ? 'account' : undefined,
         onNavigate: (id) => openPage(id, 'sidebar'),
         onBrand: () => openPage('home', 'sidebar'),
@@ -332,6 +381,16 @@ export function HostApp(props: HostAppProps) {
       }}
       overlays={(
         <>
+          {upgradeNotice && (
+            <UpgradeNotice
+              anchor={agentsRef}
+              onView={() => {
+                void firstRun?.control.dismissUpgradeNotice()
+                openPage('agents', 'sidebar')
+              }}
+              onDismiss={() => void firstRun?.control.dismissUpgradeNotice()}
+            />
+          )}
           {panel === 'account' && (
             <Popover anchor={accountRef} width={288} label="账号" fromSidebar={narrow || activePage?.insideApp ? 'collapsed' : 'expanded'} onClose={() => setPanel(null)}>
               <AccountMenu

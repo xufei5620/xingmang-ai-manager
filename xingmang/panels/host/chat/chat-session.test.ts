@@ -424,3 +424,28 @@ describe('questions left open when a turn ends', () => {
     expect(view('talk-1')?.questionLog).toMatchObject([{ result: { kind: 'answered' } }])
   })
 })
+
+describe('the home page while the default tool is being prepared', () => {
+  it('follows the default tool until the customer picks one', async () => {
+    const { session } = await open({ setDefaultProvider: async () => uiOk({}) as never })
+    const others = session.getState().providers.map(({ id }) => id).filter((id) => id !== session.getState().providerId)
+    expect(others.length).toBeGreaterThan(0)
+    session.followDefaultProvider('missing')
+    expect(session.getState().providerId).not.toBe('missing')
+    session.followDefaultProvider(others[0])
+    expect(session.getState().providerId).toBe(others[0])
+    session.selectProvider('codex')
+    session.followDefaultProvider(others[0])
+    expect(session.getState().providerId).toBe('codex')
+  })
+
+  it('keeps both the returned words and what was typed meanwhile', async () => {
+    const { session } = await open()
+    session.setHomeText('做周报')
+    session.clearHome('做周报')
+    expect(session.getState().homeText).toBe('')
+    session.setHomeText('再画张图')
+    session.returnToHome('做周报', null)
+    expect(session.getState().homeText).toBe('做周报\n再画张图')
+  })
+})

@@ -137,6 +137,8 @@ export function createChatSession(options: ChatSessionOptions) {
   const heardWhileListing = new Map<string, ChatConversationSummary>()
   let listRead = 0
   let lastBalance: number | undefined
+  /** 客户自己点过首页的 AI。点过以后，不再跟着默认的那一家走。 */
+  let providerChosen = false
 
   function update(change: Partial<ChatSessionState>) {
     store.setState((current) => ({ ...current, ...change }))
@@ -460,6 +462,7 @@ export function createChatSession(options: ChatSessionOptions) {
     askedBefore.clear()
     inFlight.clear()
     lastBalance = undefined
+    providerChosen = false
     store.setState(() => emptyChatState)
   }
 
@@ -487,14 +490,39 @@ export function createChatSession(options: ChatSessionOptions) {
       update({ homeText: text })
     },
 
+    /** 首页默认用哪一家由主程序定。客户自己选过、或者名单里没有这一家，就不换。 */
+    followDefaultProvider(providerId: string) {
+      const current = store.getState()
+      if (providerChosen || current.providerId === providerId || !current.providers.some(({ id }) => id === providerId)) return
+      update({ providerId })
+      void loadDefaults(providerId)
+    },
+
+    /** 主程序先收下了这一句：清掉输入框。这时候又接着打了字的，留着。 */
+    clearHome(sentText: string) {
+      store.setState((current) => ({ ...current, homeText: current.homeText === sentText ? '' : current.homeText, folderId: null }))
+    },
+
+    /** 没发出去的一句退回输入框。这期间另外写了字的，接在后面，两边都不丢。 */
+    returnToHome(text: string, folderId: string | null) {
+      store.setState((current) => ({
+        ...current,
+        homeText: current.homeText.trim() === '' ? text : `${text.trimEnd()}\n${current.homeText}`,
+        folderId: current.folderId ?? (current.folders.some(({ id }) => id === folderId) ? folderId : null),
+      }))
+    },
+
+    dropFolder,
+
     selectProvider(providerId: string) {
+      providerChosen = true
       update({ providerId })
       void loadDefaults(providerId)
       void ask(() => chat.setDefaultProvider({ providerId }))
     },
 
-    changeHomeSelection(change: Partial<ComposerSelection>) {
-      const { providerId, choices } = store.getState()
+    changeHomeSelection(change: Partial<ComposerSelection>, providerId = store.getState().providerId) {
+      const { choices } = store.getState()
       const before = choices[providerId] ?? emptyChoice
       const after = applySelectionChange(providerOf(providerId), before, change)
       store.setState((current) => {
