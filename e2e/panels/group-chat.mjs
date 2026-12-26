@@ -123,6 +123,19 @@ export default function register({ check, open }) {
     assert.equal(await page.getByRole('dialog').count(), 0)
   })
 
+  check('a conflicting file named like a built-in still starts on keeping both', async (page) => {
+    await openGroupChat('5已完成')
+    await page.evaluate(async () => {
+      const { mockGroupChatAdoptionPreview } = await import('/xingmang/core/mocks/group-chat-mock.ts')
+      const [conflict] = mockGroupChatAdoptionPreview.conflicts
+      Object.assign(mockGroupChatAdoptionPreview, { conflicts: [{ ...conflict, relativePath: 'constructor' }] })
+    })
+    await page.getByRole('button', { name: '采用此版本', exact: true }).first().click()
+    const choices = page.getByRole('radiogroup', { name: 'constructor 怎么处理' })
+    await choices.waitFor()
+    assert.equal(await choices.getByRole('radio', { checked: true }).count(), 1)
+  })
+
   check('deleting a group says how much goes away and which versions were never adopted', async (page) => {
     await openGroupChat('6已采用')
     await page.locator('.group-chat-row', { hasText: '花店官网' }).hover()

@@ -63,7 +63,8 @@ interface AdoptDialogProps {
 export function AdoptDialog({ preview, replacesMissingFolder, members, busy, onAdopt, onClose }: AdoptDialogProps) {
   const { providerId, folderName, conflicts, deletions, added, modified } = preview
   const asking = conflicts.length + deletions.length > 0
-  const [chosen, setChosen] = useState<Readonly<Record<string, GroupChatConflictChoice>>>({})
+  // 用 Map：文件可以叫 constructor，空对象上查得到同名的东西。
+  const [chosen, setChosen] = useState<ReadonlyMap<string, GroupChatConflictChoice>>(new Map())
   const [deleting, setDeleting] = useState<ReadonlyArray<string>>([])
   const [listOpen, setListOpen] = useState(!asking)
   const listId = useId()
@@ -73,7 +74,7 @@ export function AdoptDialog({ preview, replacesMissingFolder, members, busy, onA
   const nothing = added.length + modified.length === 0 && !asking
   const adopt = () => onAdopt({
     previewId: preview.previewId,
-    conflictChoices: Object.fromEntries(conflicts.map(({ relativePath }) => [relativePath, chosen[relativePath] ?? 'both'])),
+    conflictChoices: Object.fromEntries(conflicts.map(({ relativePath }) => [relativePath, chosen.get(relativePath) ?? 'both'])),
     deletePaths: deleting,
   })
   return (
@@ -88,10 +89,10 @@ export function AdoptDialog({ preview, replacesMissingFolder, members, busy, onA
           <h3>存在冲突的文件</h3>
           <div className="group-chat-dialog-files">
             {conflicts.map((conflict) => {
-              const choice = chosen[conflict.relativePath] ?? 'both'
+              const choice = chosen.get(conflict.relativePath) ?? 'both'
               return (
                 <DialogFile key={conflict.relativePath} name={conflict.relativePath} detail={describeConflict(conflict, choice)}>
-                  <Segmented label={`${conflict.relativePath} 怎么处理`} options={choices} value={choice} onChange={(value) => setChosen({ ...chosen, [conflict.relativePath]: value })} />
+                  <Segmented label={`${conflict.relativePath} 怎么处理`} options={choices} value={choice} onChange={(value) => setChosen(new Map(chosen).set(conflict.relativePath, value))} />
                 </DialogFile>
               )
             })}
