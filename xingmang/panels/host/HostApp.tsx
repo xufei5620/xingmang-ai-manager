@@ -1,6 +1,7 @@
 import { Fragment, useEffect, useMemo, useState } from 'react'
 import { AppShell } from '../app/AppShell'
-import type { SidebarPageId } from '../app/features'
+import { isPageOpen, type SidebarPageId } from '../app/features'
+import { sidebarApps } from '../app/navigation'
 import type { WindowActions } from '../app/WindowControls'
 import { HomePage } from '../pages/home/HomePage'
 import type { HeroPreferences } from '../pages/home/types'
@@ -19,6 +20,7 @@ import {
 import { readyHostPages, type HostPage } from './pages/define'
 import { resolveOpenFeatures } from './pages/open-features'
 import * as shippedPages from './pages/registry'
+import { useSidebarApps } from './use-sidebar-apps'
 
 export interface HostAppProps {
   readonly bridge?: XingmangUiBridgeApi | null
@@ -51,6 +53,21 @@ export function HostApp(props: HostAppProps) {
     () => activeBridge?.domains.forSession(hostState.sessionRevision),
     [activeBridge, hostState.sessionRevision],
   )
+
+  const appCenterReady = readyDomains.includes('appCenter')
+  const pinnedApps = useSidebarApps({
+    appCenter: appCenterReady && hostState.authenticated ? domains?.appCenter : undefined,
+    userId: hostState.accountUserId,
+    activeId: activePage?.id ?? 'home',
+  })
+  const hasOpenApp = sidebarApps.some(({ id }) => isPageOpen(id, openFeatures))
+  const pageEntries = pages.flatMap(({ id, entry }) => {
+    // 应用只排在“我的应用”那一段，不在上面的页面里再出现一次。
+    if (!entry || (appCenterReady && sidebarApps.some((app) => app.id === id))) return []
+    // 一个应用都没开放时，应用中心点进去是空的，先不给入口。
+    if (id === 'apps' && !hasOpenApp) return []
+    return [{ id, ...entry }]
+  })
 
   useEffect(() => {
     if (!activeBridge) return
@@ -130,8 +147,8 @@ export function HostApp(props: HostAppProps) {
       toast={toast}
       onToastDismiss={dismissToast}
       sidebar={{
-        entries: [...defaultHostSidebarEntries, ...pages.flatMap(({ id, entry }) => (entry ? [{ id, ...entry }] : []))],
-        apps: [],
+        entries: [...defaultHostSidebarEntries, ...pageEntries],
+        apps: appCenterReady ? pinnedApps : [],
         openFeatures,
         account: {
           name: hostState.accountName,

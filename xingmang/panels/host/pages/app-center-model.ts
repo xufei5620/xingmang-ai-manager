@@ -1,0 +1,67 @@
+import type {
+  AppCenterAppDescriptor, AppCenterAppId, AppCenterAppResumeSnapshot, AppCenterSetMyAppsInput,
+} from '../../../core/app-center-contract'
+import type { UiResult } from '../../../core/common'
+import type { OpenFeatures, SidebarPageId } from '../../app/features'
+import { sidebarApps } from '../../app/navigation'
+import { appPresentations, sidebarIdOf } from '../../pages/app-center/app-presentation'
+import type { AppAttention } from '../../pages/app-center/types'
+import type { HostActionResult } from '../../pages/shared/host-action'
+
+/** 还没开放的应用不画卡片，跟左侧栏一样：不让客户点了才知道用不了。 */
+export function openApps(apps: readonly AppCenterAppDescriptor[], openFeatures: OpenFeatures): readonly AppCenterAppDescriptor[] {
+  return apps.filter(({ appId }) => {
+    const id = sidebarIdOf(appId)
+    return id !== undefined && openFeatures.has(id)
+  })
+}
+
+/** 卡片上只说一件事。有等客户点头的先说它，没有再说出了什么错；看过的错不再提。 */
+export function attentionOf({ pendingApprovals, recentAlerts }: Pick<AppCenterAppResumeSnapshot, 'pendingApprovals' | 'recentAlerts'>): AppAttention | undefined {
+  if (pendingApprovals.length > 0) return { kind: 'waiting', count: pendingApprovals.length }
+  const alert = recentAlerts.find(({ severity, acknowledged }) => severity === 'error' && !acknowledged)
+  return alert && { kind: 'error', message: alert.customerMessage }
+}
+
+/** 客户选的几个在左侧栏里叫什么。先后只认左侧栏自己的，不跟着接口变。 */
+export function sidebarIdsOf(apps: readonly Pick<AppCenterAppDescriptor, 'appId' | 'inMyApps'>[]): readonly string[] {
+  const chosen = new Set<string | undefined>(apps.filter(({ inMyApps }) => inMyApps).map(({ appId }) => sidebarIdOf(appId)))
+  return sidebarApps.filter(({ id }) => chosen.has(id)).map(({ id }) => id)
+}
+
+export function appIdOfPage(pageId: SidebarPageId): AppCenterAppId | undefined {
+  if (pageId === 'home') return undefined
+  return appPresentations.find(({ appId }) => sidebarIdOf(appId) === pageId)?.appId
+}
+
+type AppsResult = UiResult<readonly AppCenterAppDescriptor[], string>
+
+export interface MyAppsSaver {
+  /** 读到的、事件里来的最新一份。 */
+  accept(apps: readonly AppCenterAppDescriptor[]): void
+  set(appId: AppCenterAppId, inMyApps: boolean): Promise<HostActionResult>
+}
+
+/** 接口一次收一整份，所以连着点两个要排队：后一个照前一个存好的那份改，不会把前一个盖掉。 */
+export function createMyAppsSaver(save: (input: AppCenterSetMyAppsInput) => Promise<AppsResult>): MyAppsSaver {
+  let latest: readonly AppCenterAppDescriptor[] = []
+  let queue: Promise<unknown> = Promise.resolve()
+
+  async function saveOne(appId: AppCenterAppId, inMyApps: boolean): Promise<HostActionResult> {
+    const appIds = latest.flatMap((app) => (app.appId === appId ? inMyApps : app.inMyApps) ? [app.appId] : [])
+    const result = await save({ appIds })
+    // 页面自己写着是哪个应用、加还是移，比公用的那句清楚。
+    if (!result.ok) return result.error.code === 'UNAVAILABLE' ? { ok: false } : { ok: false, message: result.error.customerMessage }
+    latest = result.data
+    return { ok: true }
+  }
+
+  return {
+    accept(apps) { latest = apps },
+    set(appId, inMyApps) {
+      const saved = queue.then(() => saveOne(appId, inMyApps))
+      queue = saved.catch(() => undefined)
+      return saved
+    },
+  }
+}

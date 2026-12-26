@@ -18,6 +18,7 @@
 // AI 智能体（agents）
 
 // 应用中心（appCenter）
+export { appCenterDomain as appCenter } from './app-center'
 
 // 第一次打开（firstRun）
 

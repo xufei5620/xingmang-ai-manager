@@ -109,6 +109,10 @@ const uiDomainMethods = {
   // AI 智能体（agents）
 
   // 应用中心（appCenter）
+  appCenter: [
+    'listApps', 'setMyApps', 'getAppResumeSnapshot', 'getOverviewSnapshot',
+    'notifyViewVisibility', 'setOverlayState', 'acknowledgeAlert',
+  ],
 
   // 第一次打开（firstRun）
 

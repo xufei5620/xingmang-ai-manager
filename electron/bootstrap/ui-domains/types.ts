@@ -1,4 +1,5 @@
 import type { BrowserWindow } from 'electron'
+import type { AppActivity, AppActivityReport } from '../../app-center/service'
 import type { AccountWorkGate } from '../../account-work-gate'
 import type { createBillingAdapter } from '../../adapters/billing'
 import type { createRealmBusinesses } from '../ai-services'
@@ -51,6 +52,10 @@ export interface UiDomainHostParts {
 export interface UiDomainEnvironment extends UiDomainHostParts {
   /** 没登录、正在换账号时给 null。 */
   captureAccount(): UiAccountTicket | null
+  /** 这次打开建好了哪几个领域。都建完以后再问，建的时候问到的不全。 */
+  connectedDomainIds(): readonly string[]
+  /** 各领域的 `appActivity` 合在一起，给应用中心用。 */
+  readAppActivity(): AppActivityReport
 }
 
 export interface UiDomainAccountChange {
@@ -78,6 +83,8 @@ export interface UiDomainRuntime<TService> {
   /** 缩到托盘久了，界面进程关掉了。主进程的活照常做。 */
   rendererReleased?(): void
   activeWork?(): readonly UiDomainActiveWork[]
+  /** 应用中心要显示的：在做的、等客户点头的、出了什么错。只报当前账号的，从内存里拿，马上就回。 */
+  appActivity?(): AppActivity
   /** 客户已经确定退出：把还没写完的写完，最多等 2 秒。 */
   prepareToQuit?(): void | Promise<void>
   dispose?(): void

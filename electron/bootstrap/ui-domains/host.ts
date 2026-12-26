@@ -1,3 +1,4 @@
+import type { AppActivity } from '../../app-center/service'
 import type { UiAccountLease } from '../../ui-bridge/core/common'
 import type { UiBridgeConnection } from '../../ui-bridge/registrar'
 import * as definitionRegistry from '../../ui-bridge/domains/registry'
@@ -75,6 +76,21 @@ export function createUiDomainsHost(options: UiDomainsHostOptions): UiDomainsHos
     sessionFetch: options.sessionFetch,
     routedRelayFetch: options.routedRelayFetch,
     support: options.support,
+    connectedDomainIds: () => [...runtimes.keys()],
+    readAppActivity() {
+      const items: AppActivity[] = []
+      const failedDomainIds: string[] = []
+      for (const [id, runtime] of runtimes) {
+        try {
+          const activity = runtime.appActivity?.()
+          if (activity) items.push(activity)
+        } catch (error) {
+          failedDomainIds.push(id)
+          noteFailure(id, 'app-activity', error)
+        }
+      }
+      return { items, failedDomainIds }
+    },
     captureAccount() {
       const lease = transitioning || disposed ? null : readAccountLease()
       if (!lease) return null

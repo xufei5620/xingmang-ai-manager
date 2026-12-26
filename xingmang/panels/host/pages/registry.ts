@@ -21,6 +21,7 @@
 // AI 智能体（agents）
 
 // 应用中心（appCenter）
+export { appCenterPage } from './AppCenterHostPage'
 
 // 第一次打开（firstRun）
 
