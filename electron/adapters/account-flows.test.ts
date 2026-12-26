@@ -490,6 +490,35 @@ describe('account flows on the real client and account service', () => {
     })
   })
 
+  describe('going back from the two-factor step', () => {
+    it('forgets the waiting login and its password, signed out or not', async () => {
+      const f = fixture()
+      f.server.user(8).twoFactor = true
+      const input = { identifier: 'chen@example.com', loginPassword: 'old-password-1', rememberLogin: true }
+      const cancelled = { ok: true, data: { pendingTwoFactor: null } }
+      await expect(f.service.login(input)).resolves.toMatchObject({ ok: true, data: { status: 'two-factor-required' } })
+      // 没登录时，界面用现有的退出就能取消。
+      await expect(f.service.logout()).resolves.toMatchObject({ ok: true, data: { loggedOut: true } })
+      await expect(f.service.getSession()).resolves.toMatchObject({ ...cancelled, data: { ...cancelled.data, authenticated: false } })
+      await expect(f.service.submitTwoFactorCode({ twoFactorCode: '123456' })).resolves.toMatchObject({ ok: false, error: { code: 'TWO_FACTOR_EXPIRED' } })
+      await expect(f.service.logout()).resolves.toMatchObject({ ok: false, error: { code: 'UNAUTHENTICATED' } })
+      expect(f.remembered.solov).toBeUndefined()
+    })
+
+    it('leaves the signed-in account alone when adding another one is given up', async () => {
+      const f = await signedIn()
+      f.server.user(8).twoFactor = true
+      await expect(f.service.login({ identifier: 'chen@example.com', loginPassword: 'old-password-1' })).resolves.toMatchObject({ ok: true, data: { status: 'two-factor-required' } })
+      f.events.length = 0
+      await expect(f.adapter.cancelTwoFactorLogin()).resolves.toEqual({ ok: true, data: { cancelled: true } })
+      expect(f.events.map(event => event.type)).toEqual(['session-changed'])
+      await expect(f.service.getSession()).resolves.toMatchObject({ ok: true, data: { authenticated: true, lease: { userId: 7 }, pendingTwoFactor: null } })
+      await expect(f.service.submitTwoFactorCode({ twoFactorCode: '123456' })).resolves.toMatchObject({ ok: false, error: { code: 'TWO_FACTOR_EXPIRED' } })
+      await expect(f.adapter.cancelTwoFactorLogin()).resolves.toEqual({ ok: true, data: { cancelled: true } })
+      expect(f.events).toHaveLength(1)
+    })
+  })
+
   describe('signing in again', () => {
     it('never adopts another account, with or without two-factor, even when the vault cannot be written', async () => {
       const f = await signedIn()

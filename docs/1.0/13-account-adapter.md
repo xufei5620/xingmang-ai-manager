@@ -23,6 +23,7 @@
   - `authenticated: false`：还没登上。让客户用同一个链接再提交一次 `resetPassword` 即可，主进程接着用手里那串临时密码，不会把链接用第二遍。
   - `activeCredentialKind: 'unknown'`：不知道新密码生效没有，照 `customerMessage` 说，不要替客户下结论。
 - **复制临时密码**：`adapter.copyResetTemporaryPassword()` 由主进程直接写进敏感剪贴板，界面拿不到明文。它不在账号契约里，宿主另接一条专用入口。开了两步验证的账号，账号服务可能不让只凭密码改密码，这时它是客户唯一能拿到可用密码的办法。
+- **两步验证那一页点返回**：没登录时调 `logout()`，待验证的那次登录和暂存的密码一起清掉。登录着别的账号（加账号、重新登录）时调 `adapter.cancelTwoFactorLogin()`，当前账号照旧在线；它同样不在账号契约里，跟复制临时密码走同一条专用入口。
 - **改密码没等到回话**（`PASSWORD_CHANGE_UNCONFIRMED`）：不自动重试，也不再记着原密码。
 - **历史账号改密码**：改完本机也会退出，按 `requiresRelogin` 处理；它的服务端拒绝时不说原因，只能请客户核对当前密码。
 - **已保存账号的 `updatedAt`** 是空串：本机账号库没有存这个时间，界面不要显示。`sessionExpired` 只在这次运行里切换失败过才知道。
