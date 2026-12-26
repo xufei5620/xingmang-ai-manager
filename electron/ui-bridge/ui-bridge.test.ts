@@ -103,6 +103,10 @@ const VALID_SAMPLE_ARGS: Record<(typeof uiBridgeInvokeChannels)[keyof typeof uiB
   'xingmang-ui:chat.updateConversationOptions': [{ conversationId: 'conv-1', permissionMode: 'accept-edits' }],
   'xingmang-ui:chat.sendMessage': [{ conversationId: 'conv-1', clientRequestId: '6f3d1c2a-0b7e-4c55-9a0e-1d2f3a4b5c6d', text: 'SECRET_PROMPT_BODY_999', permissionMode: 'ask' }],
   'xingmang-ui:chat.stopTurn': [{ conversationId: 'conv-1', turnId: 'turn-1' }],
+  'xingmang-ui:chat.updateConversation': [{ conversationId: 'conv-1', title: 'SECRET_TITLE_303', pinned: true }],
+  'xingmang-ui:chat.removeConversation': [{ conversationId: 'conv-1' }],
+  'xingmang-ui:chat.exportConversation': [{ conversationId: 'conv-1' }],
+  'xingmang-ui:chat.resetConversationRecords': [],
   'xingmang-ui:chat.respondInteractiveRequest': [{ kind: 'permission', conversationId: 'conv-1', requestId: 'req-1', decision: 'allow-once' }],
   'xingmang-ui:chat.openInNativeApp': [{ conversationId: 'conv-1' }],
   'xingmang-ui:chat.forkConversationToCli': [{ conversationId: 'conv-1' }],
@@ -245,6 +249,10 @@ function createBridgeFixture(overrides?: {
     updateConversationOptions: okAsync() as never,
     sendMessage: okAsync() as never,
     stopTurn: okAsync() as never,
+    updateConversation: okAsync() as never,
+    removeConversation: okAsync() as never,
+    exportConversation: okAsync() as never,
+    resetConversationRecords: okAsync() as never,
     respondInteractiveRequest: okAsync() as never,
     openInNativeApp: okAsync() as never,
     forkConversationToCli: okAsync() as never,
@@ -321,14 +329,14 @@ function createBridgeFixture(overrides?: {
 }
 
 describe('1.0 UI bridge contracts, policies, validators, and registration', () => {
-  it('aligns every non-subscribe account/billing/chat method from UI_BACKEND_METHOD_IDS plus 5 window methods (70 total)', () => {
+  it('aligns every non-subscribe account/billing/chat method from UI_BACKEND_METHOD_IDS plus 5 window methods (74 total)', () => {
     const expectedDomainChannels = UI_BACKEND_METHOD_IDS
       .filter((id) => /^(?:account|billing|chat)\./.test(id) && !id.endsWith('.subscribe'))
       .map((id) => `xingmang-ui:${id}`)
       .sort()
     const registeredChannels = Object.values(uiBridgeInvokeChannels).sort()
 
-    expect(registeredChannels).toHaveLength(70)
+    expect(registeredChannels).toHaveLength(74)
     expect(registeredChannels).toEqual([
       ...expectedDomainChannels,
       'xingmang-ui:window.close',
@@ -350,7 +358,7 @@ describe('1.0 UI bridge contracts, policies, validators, and registration', () =
     const fixture = createBridgeFixture()
     expect([...fixture.handlers.keys()].sort()).toEqual(registeredChannels)
     fixture.dispose()
-    expect(fixture.removeHandler).toHaveBeenCalledTimes(70)
+    expect(fixture.removeHandler).toHaveBeenCalledTimes(74)
     expect(fixture.listeners.account.size).toBe(0)
     expect(fixture.listeners.billing.size).toBe(0)
     expect(fixture.listeners.chat.size).toBe(0)

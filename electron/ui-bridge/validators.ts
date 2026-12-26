@@ -30,6 +30,7 @@ import type {
   ChatStagedAttachmentDraft,
   ChatStartVoiceInputInput,
   ChatStopVoiceInputInput,
+  ChatUpdateConversationInput,
   ChatUpdateConversationOptionsInput,
   ChatUpdateDefaultsInput,
   SubscriptionBillingPreference,
@@ -707,6 +708,18 @@ function validateSendMessage(args: readonly unknown[]): ChatSendMessageInput {
   }
 }
 
+function validateUpdateConversation(args: readonly unknown[]): ChatUpdateConversationInput {
+  const obj = requirePlainObject(requireSingleArg(args), ['conversationId', 'title', 'pinned'], '对话更新参数')
+  const title = obj.title === undefined ? undefined : requireDisplayLabel(obj.title, '对话标题', 256)
+  const pinned = optionalBoolean(obj.pinned, '置顶')
+  if (title === undefined && pinned === undefined) fail('对话更新参数格式错误')
+  return {
+    conversationId: requireIdentifier(obj.conversationId, '对话标识'),
+    ...(title !== undefined ? { title } : {}),
+    ...(pinned !== undefined ? { pinned } : {}),
+  }
+}
+
 function validateStopTurn(args: readonly unknown[]): { readonly conversationId: string; readonly turnId?: string } {
   const obj = requirePlainObject(requireSingleArg(args), ['conversationId', 'turnId'], '停止回复参数')
   const turnId = obj.turnId === undefined ? undefined : requireIdentifier(obj.turnId, '轮次标识')
@@ -909,6 +922,10 @@ export const uiBridgeValidators: Readonly<Record<UiBridgeInvokeChannel, UiBridge
   'xingmang-ui:chat.updateConversationOptions': validateUpdateConversationOptions,
   'xingmang-ui:chat.sendMessage': validateSendMessage,
   'xingmang-ui:chat.stopTurn': validateStopTurn,
+  'xingmang-ui:chat.updateConversation': validateUpdateConversation,
+  'xingmang-ui:chat.removeConversation': validateConversationIdOnly,
+  'xingmang-ui:chat.exportConversation': validateConversationIdOnly,
+  'xingmang-ui:chat.resetConversationRecords': assertNoArgs,
   'xingmang-ui:chat.respondInteractiveRequest': validateRespondInteractiveRequest,
   'xingmang-ui:chat.openInNativeApp': validateConversationIdOnly,
   'xingmang-ui:chat.forkConversationToCli': validateConversationIdOnly,

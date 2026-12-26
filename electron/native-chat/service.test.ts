@@ -1,88 +1,16 @@
-import { mkdtempSync, realpathSync, rmSync } from 'node:fs'
-import os from 'node:os'
-import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { createFakeNativeChatAdapter, type FakeNativeChatAdapter, type FakeNativeChatAdapterConfig } from './fake-adapter.test-support'
-import { createChatDomain, type NativeChatService } from './service'
-import type { ChatDomainEvent, ChatSendMessageInput } from '../ui-bridge/core/chat-contract'
-import type { UiAccountLease } from '../ui-bridge/core/common'
-import { createNativeChatIndexStore } from './service-index'
-import type { NativeChatRuntimeFactory, ServiceProviderId } from './service-model'
+import type { ServiceProviderId } from './service-model'
+import { account, cleanUpServices, fixture } from './service.test-support'
 import { take } from './service-scope'
 import { NativeChatAdapterError } from './types'
 
-const cleanups: (() => Promise<void>)[] = []
-afterEach(async () => {
-  for (const cleanup of cleanups.splice(0).reverse()) await cleanup()
-})
+afterEach(cleanUpServices)
 
-const account: UiAccountLease = { siteId: 'xm', userId: 314, sessionRevision: 6 }
 const ask = {
   requireApproval: {
     approvalId: 'native-approval', toolName: 'bash', summary: '查看状态',
     arguments: { command: 'git status' }, allowedDecisions: ['allow-once', 'deny'] as const,
   },
-}
-
-function fixture(config: FakeNativeChatAdapterConfig = {}) {
-  const root = realpathSync.native(mkdtempSync(path.join(os.tmpdir(), 'xm-chat-flow-')))
-  const store = createNativeChatIndexStore(root)
-  const events: ChatDomainEvent[] = []
-  const operations: FakeNativeChatAdapter[] = []
-  const beginTurn = vi.fn(async (_: { requestId: string; modelId: string | null }) => {})
-  const endTurn = vi.fn()
-  // As a rule a fake turn has reached the site, unless a test says otherwise.
-  const hasForwarded = vi.fn(() => true)
-  const readOptions = vi.fn()
-  const resumedIds: (string | null)[] = []
-  let lease: UiAccountLease | null = account
-  const createRuntime: NativeChatRuntimeFactory = ({ providerId, conversationId }) => {
-    const adapter = createFakeNativeChatAdapter({ ...config, providerId: providerId === 'dsh' ? 'deepseek' : providerId })
-    // Separate fake processes otherwise all start their counter at session-1.
-    const open = adapter.openOrResumeSession
-    adapter.openOrResumeSession = async input => {
-      resumedIds.push(input.nativeSessionId ?? null)
-      const opened = await open({ ...input, nativeSessionId: input.nativeSessionId ?? 'native-' + conversationId })
-      return { ...opened, resumed: !!input.nativeSessionId }
-    }
-    if (conversationId) operations.push(adapter)
-    else readOptions(providerId)
-    return { adapter, beginTurn, endTurn, hasForwarded, getSensitiveValues: () => [] }
-  }
-  const listAccountModels = vi.fn(async () => ['fake-model-standard'])
-  const services: NativeChatService[] = []
-  function build() {
-    const app = createChatDomain({
-      currentLease: () => lease, createRuntime, store, listAccountModels, chooseFolder: async () => null,
-      defaultProjectPath: current => path.join(root, 'project', current.siteId, String(current.userId)),
-    })
-    services.push(app)
-    return app
-  }
-  const chat = build()
-  const unsubscribe = chat.subscribe(event => events.push(event))
-  cleanups.push(async () => {
-    await Promise.all(services.map(service => service.dispose()))
-    rmSync(root, { recursive: true, force: true })
-  })
-  async function create(providerId: ServiceProviderId = 'codex') {
-    return take(await chat.createConversation({ providerId, permissionMode: 'ask' })).conversationId
-  }
-  function input(conversationId: string, clientRequestId = 'first'): ChatSendMessageInput {
-    return { conversationId, clientRequestId, text: '只作为模拟消息，不能进索引' }
-  }
-  async function read(conversationId: string) {
-    return take(await chat.getConversation({ conversationId }))
-  }
-  async function idle() {
-    await vi.waitFor(() => expect(chat.getActiveTurnCount()).toBe(0), { timeout: 5000, interval: 10 })
-  }
-  function send(id: string, request?: string) { return chat.sendMessage(input(id, request)) }
-  return {
-    chat, store, operations, resumedIds, events, create, input, read, send, idle, build, beginTurn, endTurn, hasForwarded, readOptions, unsubscribe, listAccountModels,
-    renew() { lease = lease && { ...lease } },
-    switchTo(next: UiAccountLease | null) { lease = next; return chat.accountSwitched() },
-  }
 }
 
 describe('M1-27 native chat service', () => {
@@ -129,11 +57,13 @@ describe('M1-27 native chat service', () => {
     expect(await f.chat.sendMessage({ ...request, reasoningEffort: 'low' })).toMatchObject({ error: { code: 'INVALID_INPUT' } })
     const saved = await f.store.read(account)
     expect(saved.conversations[0]).toMatchObject({ activeTurnId: null, receipts: [{ requestId: 'first', status: 'accepted' }] })
-    expect(JSON.stringify(saved)).not.toContain(request.text)
-    expect(JSON.stringify(saved)).not.toContain('一二三')
+    // Two short lines for the list are all that is kept of what was said.
+    const { title, preview, ...rest } = saved.conversations[0]
+    expect([title, preview]).toEqual([request.text, '一二三'])
+    expect(JSON.stringify(rest)).not.toMatch(/模拟消息|一二三/)
     await f.chat.dispose()
     const restarted = f.build()
-    expect(take(await restarted.listConversations()).items).toEqual([])
+    expect(take(await restarted.listConversations()).items).toMatchObject([{ conversationId: id, runState: 'idle' }])
     expect(await restarted.sendMessage(request)).toEqual(result[0])
     expect(f.operations).toHaveLength(1)
     expect(f.operations[0].getCalls().sendMessage).toMatchObject([{ requestId: 'first', permissionMode: 'ask' }])
@@ -152,7 +82,7 @@ describe('M1-27 native chat service', () => {
     await f.chat.dispose()
     const again = f.build()
     expect(await again.sendMessage(f.input(id))).toMatchObject({
-      ok: false, error: { code: 'BACKEND_GUARD_BLOCKED', customerMessage: '未能确认上一次发送的结果，请先核对对话内容。' },
+      ok: false, error: { code: 'SEND_UNCONFIRMED', customerMessage: '未能确认上一次发送的结果，请先核对对话内容。' },
     })
     expect(f.operations).toHaveLength(1)
   })

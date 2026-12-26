@@ -1,0 +1,187 @@
+import type {
+  ChatContextUsage, ChatConversationDetail, ChatInteractiveRequest, ChatMessageRecord,
+} from '../ui-bridge/core/chat-contract'
+import type { UiAccountLease } from '../ui-bridge/core/common'
+import type { NativeChatHistoryPage, NativeChatHistoryReadInput } from './history'
+import type { IndexedConversation, NativeChatIndexStore } from './service-model'
+import type { NativeChatQuestionLog } from './service-question-log'
+import { settleStaleTurn } from './service-receipts'
+import { reject, ServiceFault, type ChatScope } from './service-scope'
+import type { NativeChatStream } from './service-stream'
+import { toChatUiError, type NativeChatResult } from './types'
+
+/** Reads the tool's own record of a conversation. Nothing it returns is ever stored. */
+export type NativeChatHistory = (
+  lease: UiAccountLease, input: NativeChatHistoryReadInput,
+) => Promise<NativeChatResult<NativeChatHistoryPage>>
+
+export interface ChatRoom {
+  record: IndexedConversation
+  /** What has been read back so far, and what was said since. Never serialize this with the index. */
+  messages: ChatMessageRecord[]
+  /** Whether the tool's record goes back further than `messages` does. */
+  earlier: 'unread' | 'more' | 'none'
+  /** Where to go on reading. Our own notes in between are unknown to the tool. */
+  anchor: string | null
+  usage: ChatContextUsage
+  /** The last answer that was given in full while this app was running. */
+  answer?: { text: string; turnId: string }
+  live?: { stream: NativeChatStream; turnId: string; pending(): ChatInteractiveRequest | null; stopping: boolean }
+  editing: boolean
+  failed: boolean
+}
+
+export function newRoom(record: IndexedConversation): ChatRoom {
+  return {
+    record, messages: [], earlier: record.nativeSessionId ? 'unread' : 'none', anchor: null,
+    usage: { status: 'unknown', reason: 'before-first-reply' }, editing: false, failed: false,
+  }
+}
+
+interface RoomDependencies {
+  scope: ChatScope
+  store: NativeChatIndexStore
+  history?: NativeChatHistory
+  questions?: NativeChatQuestionLog
+  busy(id: string): boolean
+}
+
+/** The order the tool gives stays as it is. A note goes behind everything that was said before it. */
+function withNotes(messages: readonly ChatMessageRecord[], notes: readonly ChatMessageRecord[]): ChatMessageRecord[] {
+  const all = [...messages]
+  for (const note of notes) {
+    let index = all.length
+    while (index > 0 && all[index - 1].createdAt > note.createdAt) index--
+    all.splice(index, 0, note)
+  }
+  return all
+}
+
+/** A tool may keep whole seconds only. */
+function turnsBefore(messages: readonly ChatMessageRecord[], time: string): ChatMessageRecord[] {
+  const started = new Map<string, string>()
+  for (const { turnId, createdAt } of messages) if (!started.has(turnId)) started.set(turnId, createdAt)
+  const second = time.slice(0, 19)
+  return messages.filter(({ turnId }) => started.get(turnId)!.slice(0, 19) < second)
+}
+
+export function createRooms({ scope, store, history, questions, busy }: RoomDependencies) {
+  const rooms = new Map<string, ChatRoom>()
+  const reading = new Map<string, Promise<void>>()
+
+  /**
+   * Turns that nothing runs any more: the app was closed in between. This is
+   * the only place that owns them, so it can say so before anybody asks.
+   */
+  async function settle(lease: UiAccountLease): Promise<IndexedConversation[]> {
+    const { conversations } = await store.read(lease)
+    scope.check(lease)
+    const abandoned = (item: IndexedConversation) => !!item.activeTurnId && !busy(item.conversationId)
+    if (!conversations.some(abandoned)) return conversations
+    return store.update(lease, draft => {
+      scope.check(lease)
+      for (const item of draft.conversations.filter(abandoned)) {
+        settleStaleTurn(item, item.updatedAt)
+        const room = rooms.get(item.conversationId)
+        if (room) room.record = structuredClone(item)
+      }
+      return structuredClone(draft.conversations)
+    })
+  }
+
+  async function open(lease: UiAccountLease, id: string): Promise<ChatRoom | undefined> {
+    const known = rooms.get(id)
+    if (known) return known
+    const record = (await settle(lease)).find(item => item.conversationId === id)
+    scope.check(lease)
+    if (!record) return undefined
+    const opened = rooms.get(id) ?? newRoom(record)
+    rooms.set(id, opened)
+    return opened
+  }
+
+  // The tool knows that a turn was cut short, but not always why, and never
+  // whether anything was charged for it. That is in our own record.
+  function explain(messages: readonly ChatMessageRecord[], record: IndexedConversation): ChatMessageRecord[] {
+    const turnId = messages.at(-1)?.turnId
+    if (!record.lastStopReason) return [...messages]
+    return messages.map(message => message.turnId !== turnId || (message.status !== 'stopped' && message.status !== 'failed') ? message : {
+      ...message, stopReason: message.stopReason ?? record.lastStopReason!,
+      hasProgress: record.lastStopHasProgress, requestSent: record.lastStopRequestSent,
+    })
+  }
+
+  async function read(lease: UiAccountLease, room: ChatRoom, limit: number): Promise<void> {
+    const { record } = room
+    const newest = room.earlier === 'unread'
+    if (!history || !record.nativeSessionId) {
+      room.earlier = 'none'
+      return
+    }
+    const result = await history(lease, {
+      providerId: record.providerId === 'dsh' ? 'deepseek' : record.providerId, nativeSessionId: record.nativeSessionId,
+      projectFolder: record.projectPath, limit, ...(room.anchor ? { beforeMessageId: room.anchor } : {}),
+    })
+    scope.check(lease)
+    // It may have been removed, or lost its session, while we were reading.
+    const current = (await store.read(lease)).conversations.find(item => item.conversationId === record.conversationId)
+    scope.check(lease)
+    if (!current || rooms.get(record.conversationId) !== room) reject('CONVERSATION_NOT_FOUND')
+    if (current.nativeSessionId !== record.nativeSessionId || current.projectPath !== record.projectPath) reject('CONVERSATION_READ_FAILED')
+    if (!result.ok) throw new ServiceFault(toChatUiError(result.error))
+    const page = result.data
+    // What was said since the app started is already here, more completely
+    // than the tool tells it, and must not show up a second time.
+    const since = newest ? (room.messages[0] ?? room.live?.stream.messages()[0])?.createdAt : undefined
+    const older = since ? turnsBefore(page.messages, since) : newest ? explain(page.messages, current) : page.messages
+    const from = page.hasEarlier ? page.messages[0]?.createdAt : undefined
+    const until = room.messages[0]?.createdAt
+    const notes = (await questions?.read(lease, record.conversationId) ?? []).filter(note => (!from || note.createdAt >= from)
+      && (!until || note.createdAt < until) && !room.messages.some(message => message.messageId === note.messageId))
+    room.messages.unshift(...withNotes(older, notes))
+    room.anchor = page.nextBeforeMessageId
+    room.earlier = page.hasEarlier && page.nextBeforeMessageId ? 'more' : 'none'
+  }
+
+  /** One reader at a time for each conversation, so that no page is put in twice. */
+  async function readEarlier(lease: UiAccountLease, room: ChatRoom, limit: number): Promise<void> {
+    const id = room.record.conversationId
+    const running = reading.get(id)
+    if (running) return running
+    const work = read(lease, room, limit).finally(() => { if (reading.get(id) === work) reading.delete(id) })
+    reading.set(id, work)
+    return work
+  }
+
+  async function page(
+    lease: UiAccountLease, room: ChatRoom, before: string | undefined, limit = 100,
+  ): Promise<Pick<ChatConversationDetail, 'messages' | 'historyPagination'>> {
+    if (!Number.isInteger(limit) || limit < 1 || limit > 200) reject('INVALID_INPUT')
+    const all = () => room.live ? room.messages.concat(room.live.stream.messages()) : room.messages
+    function find(): number {
+      if (before === undefined) return all().length
+      const index = all().findIndex(message => message.messageId === before)
+      return index < 0 ? reject('INVALID_INPUT') : index
+    }
+    if (room.earlier === 'unread' || (before !== undefined && room.earlier === 'more' && find() < limit)) {
+      try {
+        await readEarlier(lease, room, limit)
+      } catch (error) {
+        // What we have is worth showing. The older part can be asked for again.
+        if (!find()) throw error
+      }
+    }
+    const messages = all()
+    const end = find()
+    const start = Math.max(0, end - limit)
+    const hasEarlier = start > 0 || room.earlier !== 'none'
+    return {
+      messages: messages.slice(start, end),
+      historyPagination: { hasEarlier, nextBeforeMessageId: hasEarlier ? messages[start]?.messageId ?? null : null },
+    }
+  }
+
+  return { rooms, open, settle, page }
+}
+
+export type ChatRooms = ReturnType<typeof createRooms>

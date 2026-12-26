@@ -1,9 +1,11 @@
 import { createHash } from 'node:crypto'
 import type { ChatSendMessageInput, ChatSendMessageResult, ChatTurnStopReason } from '../ui-bridge/core/chat-contract'
 import type { UiAccountLease } from '../ui-bridge/core/common'
-import { checkRoom, indexEntry, optionFields, type ChatRoom } from './service-conversations'
+import { checkRoom, indexEntry, optionFields } from './service-conversations'
 import type { ChatSendReceipt, IndexedConversation, NativeChatIndexStore, ServicePreferences } from './service-model'
+import type { ChatRoom } from './service-rooms'
 import { checkFields, failure, reject, ServiceFault, validId, type ChatScope } from './service-scope'
+import { previewOf, titleOf } from './service-text'
 
 export type Accepted = Extract<ChatSendMessageResult, { accepted: true }>
 
@@ -43,13 +45,11 @@ export function submission(value: ChatSendMessageInput, extra?: string): Submiss
   return { input, digest: hash.digest('hex') }
 }
 
-// The interface shows this one apart from an ordinary refusal: the message may
-// or may not have reached the site, so it must not be offered as "not sent".
-const unconfirmedMessage = '未能确认上一次发送的结果，请先核对对话内容。'
-
+// Apart from every ordinary refusal: the message may or may not have reached
+// the site, so it must not be offered as "not sent".
 export class UnconfirmedSend extends ServiceFault {
   constructor() {
-    super(failure('BACKEND_GUARD_BLOCKED', unconfirmedMessage))
+    super(failure('SEND_UNCONFIRMED'))
   }
 }
 
@@ -62,7 +62,7 @@ export function settleStaleTurn(item: IndexedConversation, at: string): boolean 
   if (!item.activeTurnId) return false
   const receipt = item.receipts.find(r => r.turnId === item.activeTurnId)
   if (receipt?.status === 'pending') receipt.status = 'interrupted'
-  Object.assign(item, { activeTurnId: null, lastStopReason: 'app-restarted', lastStopHasProgress: true, updatedAt: at })
+  Object.assign(item, { activeTurnId: null, lastStopReason: 'app-restarted', lastStopHasProgress: true, lastStopRequestSent: true, updatedAt: at })
   return true
 }
 
@@ -106,7 +106,7 @@ export function journal(
   // As soon as dispatch becomes ambiguous, the pending receipt must survive.
   async function write(
     status: 'opened' | 'accepted' | 'finished' | 'unused' | 'unknown',
-    details: { nativeSessionId?: string; unopened?: boolean; reason?: ChatTurnStopReason | null; progress?: boolean } = {},
+    details: { nativeSessionId?: string; unopened?: boolean; reason?: ChatTurnStopReason | null; progress?: boolean; requestSent?: boolean; answer?: string } = {},
   ): Promise<void> {
     const snapshot = await store.update(lease, draft => {
       if (status === 'opened') scope.check(lease)
@@ -120,7 +120,12 @@ export function journal(
         item.nativeSessionId = details.nativeSessionId
       } else if (status === 'accepted') {
         const { permissionMode } = keepPermission ? item : selection
-        Object.assign(item, selection, { permissionMode, lastStopReason: null, lastStopHasProgress: false })
+        Object.assign(item, selection, {
+          permissionMode, lastStopReason: null, lastStopHasProgress: false, lastStopRequestSent: false,
+          preview: previewOf(request.input.text) ?? item.preview,
+        })
+        const title = item.titleSource === 'default' ? titleOf(request.input.text) : null
+        if (title) Object.assign(item, { title, titleSource: 'message' })
         pending.status = 'accepted'
       } else {
         if (status === 'unused') {
@@ -137,6 +142,8 @@ export function journal(
           if (status === 'unknown' && pending.status !== 'accepted') pending.status = 'interrupted'
           item.lastStopReason = details.reason ?? null
           item.lastStopHasProgress = !!details.progress
+          item.lastStopRequestSent = !!item.lastStopReason && !!details.requestSent
+          item.preview = previewOf(details.answer ?? '') ?? item.preview
           item.updatedAt = scope.now()
         }
         item.activeTurnId = null

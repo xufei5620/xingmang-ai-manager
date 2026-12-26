@@ -10,8 +10,10 @@ import type {
   ChatTurnStopReason,
 } from '../ui-bridge/core/chat-contract'
 import type { UiAccountLease } from '../ui-bridge/core/common'
-import { changes, checkRoom, indexEntry, preferences, updated, type ChatRoom } from './service-conversations'
+import { changes, checkRoom, indexEntry, preferences, updated } from './service-conversations'
 import type { NativeChatFolders } from './service-folders'
+import { buildQuestionNote, type NativeChatQuestionLog } from './service-question-log'
+import type { ChatRooms } from './service-rooms'
 import type { NativeChatSupportedImageMime } from './attachments'
 import type { NativeWriteTarget } from './service-interactive-approval'
 import { createNativeChatPrompts } from './service-interactive'
@@ -55,7 +57,8 @@ export interface NativeChatTurnExtras {
 
 interface TurnDeps {
   scope: ChatScope
-  rooms: Map<string, ChatRoom>
+  rooms: ChatRooms
+  questions?: NativeChatQuestionLog
   store: NativeChatIndexStore
   catalog: NativeChatCatalog
   folders: NativeChatFolders
@@ -78,10 +81,10 @@ function begin(
   deps: TurnDeps, lease: UiAccountLease, request: Submission, origin: NativeChatTurnOrigin,
   extras: NativeChatTurnExtras, release: (toolClosed: boolean) => void,
 ) {
-  const { scope, rooms, catalog, store, folders } = deps
+  const { scope, rooms, catalog, store, folders, questions } = deps
   const { input } = request
   const { conversationId, clientRequestId: requestId } = input
-  const room = rooms.get(conversationId)
+  const room = rooms.rooms.get(conversationId)
   const images = new Map(extras.images?.map((image, index) => ['image-' + (index + 1), image]))
   const attachments = [...images].map(([attachmentId, { mimeType, bytes }]) =>
     ({ attachmentId, name: attachmentId, kind: 'image' as const, mimeType, sizeBytes: bytes.byteLength }))
@@ -103,6 +106,7 @@ function begin(
   let unconfirmed = false
   let progress = false
   let toolClosed = false
+  let answer = ''
   let terminal: NativeChatStreamResult | undefined
   let closing: Promise<void> | undefined
   let stopWork: Promise<void> | undefined
@@ -198,7 +202,7 @@ function begin(
           const reason = result && result.status !== 'completed' ? result.reason : null
           try {
             await log.write(acknowledged ? 'finished' : unsent ? 'unused' : 'unknown', {
-              reason, progress: progress || unconfirmed, unopened: !sessionId && !!result && result.status === 'failed',
+              reason, progress: progress || unconfirmed, requestSent: requestSent(), answer, unopened: !sessionId && !!result && result.status === 'failed',
             })
           } catch (error) {
             // The number is still taken on disk, whatever happened to the message.
@@ -222,10 +226,16 @@ function begin(
     return closing
   }
 
+  /** Every request goes through our own relay, so it knows. Without one, rather say yes. */
+  function requestSent(): boolean {
+    return dispatched && (observed || !runtime || runtime.hasForwarded())
+  }
+
   function publish(result: NativeChatStreamResult | undefined, uncertain = false) {
     if (!result || !stream || !room || room.live?.stream !== stream) return
     if (uncertain) stream.start()
-    stream.finish(result, uncertain)
+    stream.finish(result, uncertain, requestSent())
+    answer = stream.answer()
     progress = stream.hasProgress()
     room.failed = result.status === 'failed'
     room.messages.push(...stream.messages())
@@ -282,7 +292,7 @@ function begin(
     if (!room) reject('CONVERSATION_NOT_FOUND')
     checkRoom(record, room)
     if (room.editing || room.live) reject('TURN_ALREADY_RUNNING')
-    if (!await unlessStopped(folders.verify(lease, record))) reject('BACKEND_GUARD_BLOCKED')
+    await unlessStopped(folders.confirm(lease, record))
     check()
     const { providerId, projectPath } = record
     const options = take(await unlessStopped(catalog.resolve(lease, providerId, record, changes(providerId, input), projectPath)))
@@ -307,7 +317,7 @@ function begin(
     })
     await unlessStopped(runtime.beginTurn({ requestId, modelId }))
     check()
-    if (!await unlessStopped(folders.verify(lease, record))) reject('BACKEND_GUARD_BLOCKED')
+    await unlessStopped(folders.confirm(lease, record))
     check()
     const params = { permissionMode, modelId, interactionMode, reasoningEffort, signal: controller.signal }
     const opened = take(await guard.openOrResumeSession({
@@ -335,6 +345,12 @@ function begin(
       ...context, guard, projectPath, isAccountCurrent: () => scope.isCurrent(lease),
       emit: event => { observe(event); scope.emit(event) },
       onWriteTargets: (id, targets) => extras.onWriteTargets?.(id, targets),
+      onQuestion: (request, given, state) => {
+        const message = buildQuestionNote(request, given, `${turnId}-question-${request.requestId}`, state)
+        stream?.note(message)
+        // Losing the note must not cost the customer the answer.
+        void questions?.append(lease, conversationId, message).catch(() => undefined)
+      },
       onChange: () => {
         stream?.awaitApproval(prompts?.awaiting())
         updated(scope, lease, room)
@@ -412,6 +428,8 @@ export function createTurns(deps: TurnDeps) {
     const request = submission(value, askBeforeEveryWrite || images?.length
       ? JSON.stringify([!!askBeforeEveryWrite, ...(images ?? []).map(({ bytes }) => createHash('sha256').update(bytes).digest('hex'))]) : undefined)
     const { conversationId, clientRequestId } = request.input
+    // Somebody may write to a conversation that nobody has looked at yet.
+    await deps.rooms.open(lease, conversationId)
     // The customer sees a finished answer, so the next message just waits a moment.
     for (;;) {
       const last = active.get(conversationId)

@@ -1,21 +1,29 @@
+import os from 'node:os'
 import path from 'node:path'
 import { resolveRelocatedPath } from '../relocated-folders'
+import { resolveCliCommand } from '../tool-installation'
 import { createNativeChatGuard, type NativeChatGuard } from './guard'
 import { createNativeChatCatalog, type NativeChatCatalogDeps } from './service-catalog'
 import type {
   ChatDomainService,
   ChatInteractiveResponseInput,
   ChatInteractiveResponseResult,
+  ChatMessageRecord,
   ChatProjectFolderRef,
   ChatSendMessageInput,
 } from '../ui-bridge/core/chat-contract'
 import type { UiAccountLease } from '../ui-bridge/core/common'
-import { checkRoom, createConversations, type ChatRoom } from './service-conversations'
+import { checkRoom, createConversations } from './service-conversations'
+import { buildConversationMarkdown, exportFileName } from './service-export'
 import { createNativeChatFolders } from './service-folders'
-import { createNativeChatIndexStore } from './service-index'
+import { createNativeChatHistoryReader } from './history'
+import { buildHistoryPathScope } from './history/transcript'
+import { createNativeChatIndexStore, nativeChatIndexLimits } from './service-index'
+import { createNativeChatQuestionLog, type NativeChatQuestionLog } from './service-question-log'
+import { createRooms, type ChatRoom, type NativeChatHistory } from './service-rooms'
 import type { IndexedConversation, NativeChatIndexStore, NativeChatRuntimeFactory } from './service-model'
 import { createNativeChatAccountModels, createNativeChatRuntimeFactory, type NativeChatRuntimeDependencies } from './service-runtime'
-import { createChatScope, failure, reject, take, validId, type ChatResult } from './service-scope'
+import { checkFields, createChatScope, failure, reject, take, validId, type ChatResult } from './service-scope'
 import {
   createTurns, type NativeChatActiveTurn, type NativeChatSubmitOutcome, type NativeChatTurnExtras, type NativeChatTurnOrigin,
 } from './service-turns'
@@ -59,15 +67,21 @@ export interface NativeChatService extends ChatDomainService {
 interface Host {
   currentLease(): UiAccountLease | null
   chooseFolder(): Promise<string | null>
+  /** Shows the save dialog and writes the file. False if the customer changed their mind. */
+  saveExport?(fileName: string, markdown: string): Promise<boolean>
 }
 
 export type NativeChatServiceOptions = Host & Parameters<typeof createNativeChatAccountModels>[0] &
   Omit<NativeChatRuntimeDependencies, 'resolveGroup' | 'listAccountModels' | 'resolveAttachment'> & {
     /** Conversations that must never show up in the list on the home page keep their own index. */
     hidden?: boolean
+    /** Where the DeepSeek tool keeps its conversations. Without it they cannot be read back. */
+    deepSeekStateDirectory?: string
+    /** Only a code for the reason. */
+    log?: (event: string, detail: { readonly providerId: string; readonly reason: string }) => void
   }
 
-// The index holds 2,000 at most. Nobody can tidy up conversations they cannot see.
+// Nobody can tidy up conversations they cannot see.
 const hiddenRecords = 1_000
 
 export function createNativeChatService(options: NativeChatServiceOptions): NativeChatService {
@@ -76,14 +90,29 @@ export function createNativeChatService(options: NativeChatServiceOptions): Nati
   const ownFolder = (base: string, lease: UiAccountLease, name: string) =>
     path.join(base, 'native-chat', 'v1', lease.siteId, 'user-' + lease.userId, name)
   const hiddenRoot = path.join(root, 'native-chat-hidden')
+  const codexHome = (lease: UiAccountLease) => ownFolder(hiddenRoot, lease, 'codex')
+  const userHome = os.homedir()
+  const history: NativeChatHistory = (lease, input) => createNativeChatHistoryReader({
+    codex: {
+      userHome, isPackaged: options.isPackaged,
+      env: options.hidden ? { ...process.env, CODEX_HOME: codexHome(lease) } : process.env,
+      resolveCommand: () => resolveCliCommand('codex', process.env, options.windowsExecutionMode),
+    },
+    claude: { userHome, env: process.env },
+    ...(options.deepSeekStateDirectory ? { deepseek: { userHome, stateDir: options.deepSeekStateDirectory } } : {}),
+    log: options.log,
+  }).read(input)
   return createChatDomain({
-    currentLease: options.currentLease,
-    chooseFolder: options.chooseFolder,
+    currentLease: options.currentLease, chooseFolder: options.chooseFolder, saveExport: options.saveExport, history,
+    questions: createNativeChatQuestionLog(options.hidden ? hiddenRoot : root), homeFolder: userHome,
+    // Where a program of lower trust could edit the records, only a fresh
+    // choice in a dialog may open a folder again.
+    rememberFolders: options.windowsExecutionMode === 'same-user' || process.platform !== 'win32',
     store: createNativeChatIndexStore(options.hidden ? hiddenRoot : root),
     keepRecords: options.hidden ? hiddenRecords : undefined,
     listAccountModels: models.listAccountModels,
     createRuntime: createNativeChatRuntimeFactory({
-      ...options, ...models, ...(options.hidden ? { codexHome: lease => ownFolder(hiddenRoot, lease, 'codex') } : {}),
+      ...options, ...models, ...(options.hidden ? { codexHome } : {}),
     }),
     defaultProjectPath: lease => ownFolder(root, lease, 'workspace'),
   })
@@ -95,6 +124,10 @@ interface ChatDependencies extends Host {
   defaultProjectPath(lease: UiAccountLease): string
   createRuntime: NativeChatRuntimeFactory
   keepRecords?: number
+  history?: NativeChatHistory
+  questions?: NativeChatQuestionLog
+  rememberFolders?: boolean
+  homeFolder?: string
   now?: () => string
 }
 
@@ -105,17 +138,17 @@ async function unsupported(): Promise<ChatResult<never>> {
 export function createChatDomain(deps: ChatDependencies): NativeChatService {
   const { store, createRuntime } = deps
   const scope = createChatScope(deps.currentLease, deps.now)
-  const rooms = new Map<string, ChatRoom>()
   const checks = new Set<NativeChatGuard>()
   const folders = createNativeChatFolders({
     store, getLease: scope.getLease, isCurrent: scope.isCurrent,
     defaultProjectPath: deps.defaultProjectPath, chooseFolder: deps.chooseFolder,
+    rememberFolders: deps.rememberFolders,
   })
   const catalog = createNativeChatCatalog({
     store, now: scope.now, getLease: scope.getLease, isCurrent: scope.isCurrent, emit: scope.emit,
     listAccountModels: deps.listAccountModels, defaultProjectFolder: folders.defaultProjectFolder,
     async verifyProject(lease, entry) {
-      const room = rooms.get(entry.conversationId)
+      const room = await rooms.open(lease, entry.conversationId)
       if (!room) return false
       checkRoom(entry, room)
       return folders.verify(lease, entry)
@@ -133,12 +166,15 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
       }
     },
   })
-  const turns = createTurns({ scope, rooms, store, catalog, folders, createRuntime })
+  const { questions } = deps
+  const rooms = createRooms({ scope, store, history: deps.history, questions, busy: id => turns.busy(id) })
+  const turns = createTurns({ scope, rooms, store, catalog, folders, createRuntime, questions })
   const { restore, ...conversations } = createConversations({
-    scope, rooms, store, catalog, folders, busy: turns.busy, keepRecords: deps.keepRecords,
+    scope, rooms, store, catalog, folders, questions, busy: turns.busy,
+    keepRecords: deps.keepRecords ?? nativeChatIndexLimits.conversations,
   })
   function room(id: string): ChatRoom {
-    const found = validId(id) ? rooms.get(id) : undefined
+    const found = validId(id) ? rooms.rooms.get(id) : undefined
     return found ?? reject('CONVERSATION_NOT_FOUND')
   }
   const hosted: NativeChatHostedAccess = {
@@ -172,6 +208,24 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
     setDefaultProvider: catalog.setDefaultProvider, getDefaults: catalog.getDefaults,
     updateDefaults: catalog.updateDefaults, getProviderOptions: catalog.getProviderOptions,
     selectProjectFolder: folders.selectProjectFolder, ...conversations, ...turns.methods,
+    exportConversation: input => scope.scoped(async lease => {
+      checkFields(input, ['conversationId'])
+      if (!deps.saveExport) reject('UNSUPPORTED')
+      const opened = validId(input.conversationId) ? await rooms.open(lease, input.conversationId) : undefined
+      if (!opened) reject('CONVERSATION_NOT_FOUND')
+      const all: ChatMessageRecord[] = []
+      let before: string | undefined
+      do {
+        const { messages, historyPagination } = await rooms.page(lease, opened, before, 200)
+        all.unshift(...messages)
+        before = historyPagination?.nextBeforeMessageId ?? undefined
+        if (all.length > 20_000) reject('CONVERSATION_READ_FAILED', '这段对话过长，暂时无法导出。')
+      } while (before)
+      scope.check(lease)
+      const { title, projectPath } = opened.record
+      const markdown = buildConversationMarkdown(title, all, buildHistoryPathScope([projectPath], deps.homeFolder ?? os.homedir()))
+      return { canceled: !await deps.saveExport(exportFileName(title), markdown) }
+    }),
     subscribe: scope.subscribe, getActiveTurnCount: turns.count, getActiveTurns: turns.list,
     submitTurn: (input, origin) => turns.submitTurn(input, origin), hosted,
     async toolsChanged() {
@@ -191,14 +245,14 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
       scope.settle((next, same) => {
         catalog.forget()
         folders.clear(next)
-        if (!same) rooms.clear()
+        if (!same) rooms.rooms.clear()
       })
     },
     async dispose() {
       const waiting = quiesce()
       scope.close()
       await waiting
-      rooms.clear()
+      rooms.rooms.clear()
       folders.clear()
     },
     selectAttachments: unsupported, removeAttachment: unsupported,

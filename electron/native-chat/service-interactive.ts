@@ -32,6 +32,8 @@ export interface NativeChatPromptOptions {
   readonly now: () => string
   readonly emit: (event: ChatDomainEvent) => void
   readonly onChange?: () => void
+  /** Called once for every question that was on screen, with the answer that the tool has been given, if any. */
+  readonly onQuestion?: (request: ChatQuestionPromptRequest, answer: QuestionAnswer | null, state?: 'expired') => void
   /** Called before the request opens. For callers inside the main process only. */
   readonly onWriteTargets?: (requestId: string, targets: readonly NativeWriteTarget[] | null) => void
 }
@@ -57,6 +59,8 @@ interface Entry {
   readonly canDeny?: boolean
   changed?: boolean
   responding?: boolean
+  answer?: QuestionAnswer
+  recorded?: boolean
   completed?: boolean
 }
 
@@ -171,7 +175,15 @@ export function createNativeChatPrompts(options: NativeChatPromptOptions): Nativ
     if (request) emit({ ...eventScope, type: 'interactive-request-opened', request })
   }
 
+  function record(current: Entry, answer: QuestionAnswer | null): void {
+    if (current.request.kind !== 'question' || current.recorded) return
+    current.recorded = true
+    options.onQuestion?.(current.request, answer, answer ? undefined : 'expired')
+  }
+
   function resolve(current: Entry): void {
+    if (queue[0] !== current) return
+    record(current, null)
     if (queue[0] !== current) return
     queue.shift()
     position = queue.length ? position + 1 : 1
@@ -280,10 +292,12 @@ export function createNativeChatPrompts(options: NativeChatPromptOptions): Nativ
         const answer = questionAnswer(input, request, current.questionIds)
         if (!answer) return failed('INVALID_INPUT')
         current.responding = true
+        current.answer = input
         const result = await guard.respondQuestion({ ...ref, questionId: nativeId, ...answer })
         if (!result.ok) error = guardFailure(result.error.code)
         else if (result.data.accepted !== true || result.data.questionId !== nativeId
           || result.data.unanswered !== !!answer.unanswered) error = failed('PROVIDER_RESPONSE_FAILED')
+        if (!error) record(current, input)
       } else return failed('INVALID_INPUT')
     } catch {
       if (!current.responding) return failed('INVALID_INPUT')
@@ -309,8 +323,12 @@ export function createNativeChatPrompts(options: NativeChatPromptOptions): Nativ
 
   function close(reason?: 'completed'): void {
     if (closed) return
-    closed = true
     const current = queue[0]
+    // A tool may finish the turn before it confirms the answer it went on with.
+    // Otherwise an answer on its way is recorded when the tool has taken it.
+    if (current && !current.responding) record(current, null)
+    else if (current?.answer && reason === 'completed') record(current, current.answer)
+    closed = true
     if (reason === 'completed' && current?.responding) current.completed = true
     queue.length = 0
     seen.clear()

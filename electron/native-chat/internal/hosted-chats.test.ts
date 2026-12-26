@@ -209,7 +209,7 @@ describe('hosted chats', () => {
     await until('completed')
     await f.chats.dispose()
     const again = f.build().chats.port('teamwork')
-    expect(await again.send(input('two'))).toMatchObject({ outcome: 'not-sent', error: { code: 'CONVERSATION_NOT_FOUND' } })
+    expect(await again.send(input('two'))).toMatchObject({ outcome: 'not-sent', error: { code: 'PROJECT_FOLDER_NOT_FOUND' } })
     const other = path.join(f.root, 'other')
     mkdirSync(other)
     for (const projectPath of [other, null, 'project']) {

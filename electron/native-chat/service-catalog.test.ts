@@ -47,7 +47,7 @@ function fixture() {
   }))
   const listAccountModels = vi.fn<NativeChatCatalogDeps['listAccountModels']>(async () => ['plain', 'shared', 'remote-only'])
   const deps: NativeChatCatalogDeps = {
-    store: { async read() { return index }, async update(_lease, change) { return change(index) } },
+    store: { async read() { return index }, async update(_lease, change) { return change(index) }, reset: async () => false },
     verifyProject: async () => true,
     getLease: () => state.lease,
     isCurrent: (lease) => state.lease?.siteId === lease.siteId && state.lease.userId === lease.userId
@@ -156,7 +156,7 @@ describe('native chat catalog', () => {
       ...preferences, conversationId: 'conversation', nativeSessionId: null, providerId: 'codex',
       billingSourceKind: 'xingmang-account', title: '测试', projectLabel: null, projectFolder: folder,
       projectPath: '/private/example', createdAt: now, activeTurnId: null, lastStopReason: null,
-      lastStopHasProgress: false, receipts: [],
+      titleSource: 'default', pinned: false, preview: null, folderIdentity: null, lastStopHasProgress: false, lastStopRequestSent: false, receipts: [],
     })
     const input = { ...codex, conversationId: 'conversation' }
     const verifyProject = vi.spyOn(deps, 'verifyProject')

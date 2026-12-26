@@ -35,7 +35,9 @@ export interface NativeChatStream {
   /** Marks the step the card on screen is about; undefined when no card is left. */
   awaitApproval(actionId: string | undefined): void
   /** `unconfirmed`: nobody can tell whether the site has started on this turn. */
-  finish(result: NativeChatStreamResult, unconfirmed?: boolean): void
+  finish(result: NativeChatStreamResult, unconfirmed?: boolean, requestSent?: boolean): void
+  /** Something this app adds, like what the customer answered. It takes its place in time. */
+  note(message: ChatMessageRecord): void
   dispose(): void
   messages(): readonly ChatMessageRecord[]
   usage(): ChatContextUsage
@@ -279,7 +281,15 @@ export function createNativeChatStream(options: NativeChatStreamOptions): Native
     }
   }
 
-  function finish(result: NativeChatStreamResult, unconfirmed = false): void {
+  function note(message: ChatMessageRecord): void {
+    if (!started || closed || !current()) return
+    closeSegments()
+    if (closed || !current()) return
+    messages.set(message.messageId, message)
+    options.emit({ type: 'question-recorded', ...scope, message })
+  }
+
+  function finish(result: NativeChatStreamResult, unconfirmed = false, requestSent = unconfirmed): void {
     if (!started || closed || !current()) return
     closed = true
     if (unconfirmed || (result.status !== 'completed' && result.reason === 'app-restarted')) progress = true
@@ -292,7 +302,7 @@ export function createNativeChatStream(options: NativeChatStreamOptions): Native
       const message: ChatMessageRecord = {
         ...previous, status: activity ? 'stopped' : result.status,
         ...(activity ? { activity: { ...activity, status: 'stopped' as const } } : {}),
-        ...(result.status !== 'completed' ? { stopReason: result.reason, hasProgress: progress } : {}),
+        ...(result.status !== 'completed' ? { stopReason: result.reason, hasProgress: progress, requestSent } : {}),
       }
       messages.set(id, message)
       if (activity) {
@@ -314,7 +324,7 @@ export function createNativeChatStream(options: NativeChatStreamOptions): Native
       options.emit({ type: 'turn-completed', ...scope, message, contextUsage })
     } else if (result.status === 'stopped') {
       options.emit({
-        type: 'turn-stopped', ...scope, reason: result.reason, hasProgress: progress,
+        type: 'turn-stopped', ...scope, reason: result.reason, hasProgress: progress, requestSent,
         ...(assistant ? { partialMessageId: messageId } : {}),
       })
     } else {
@@ -323,14 +333,14 @@ export function createNativeChatStream(options: NativeChatStreamOptions): Native
       const failureId = `${turnId}-failure`
       messages.set(failureId, {
         messageId: failureId, turnId, role: 'system', content: error.customerMessage, createdAt: now(),
-        status: 'failed', failure: error, stopReason: result.reason, hasProgress: progress,
+        status: 'failed', failure: error, stopReason: result.reason, hasProgress: progress, requestSent,
       })
-      options.emit({ type: 'turn-failed', ...scope, error, stopReason: result.reason, hasProgress: progress })
+      options.emit({ type: 'turn-failed', ...scope, error, stopReason: result.reason, hasProgress: progress, requestSent })
     }
   }
 
   return {
-    start, accept, awaitApproval, finish, dispose, messages: () => [...messages.values()],
+    start, accept, awaitApproval, note, finish, dispose, messages: () => [...messages.values()],
     usage: () => contextUsage, answer: () => messages.get(segmentId('assistant'))?.content ?? '', hasProgress: () => progress,
   }
 }

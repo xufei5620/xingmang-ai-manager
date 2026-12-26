@@ -23,7 +23,8 @@ import { ZstdOutputLimitError, decompressZstdFrames, splitZstdFrames } from './z
 type AssertEqual<A, B> =
   (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends B ? 1 : 2) ? true : never
 
-const _verifyMessageParity: AssertEqual<HistoryMessageRecord, ChatMessageRecord> = true
+// The tools keep neither of the two fields left out here. The service adds them from its own records.
+const _verifyMessageParity: AssertEqual<HistoryMessageRecord, Omit<ChatMessageRecord, 'question' | 'requestSent'>> = true
 const _verifyActivityParity: AssertEqual<HistoryActivityRecord, ChatActivityRecord> = true
 const _verifyFileChangesParity: AssertEqual<HistoryTurnFileChanges, ChatTurnFileChanges> = true
 void [_verifyMessageParity, _verifyActivityParity, _verifyFileChangesParity]
