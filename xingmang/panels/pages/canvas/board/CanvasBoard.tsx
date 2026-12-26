@@ -10,7 +10,7 @@ import { PromptBar } from '../GenerationControls'
 import type { CanvasFeatures, EditTool, GenerationOptions, GenerationTask } from '../types'
 import { endGesture, record, redo, restoreRemoved, undo, type BoardHistory } from './board-history'
 import {
-  addNodes, canConnect, clampScale, connect, createNode, edgePath, fitView, groupNodes, inputPort, linkedTexts, maximumNodes, moveNodes, nearestNode, nodeRect, nodesInRect, outputPort, overlaps,
+  addNodes, canConnect, clampScale, connect, createNode, edgePath, fitView, groupNodes, inputPort, limitText, linkedTexts, maximumNodes, moveNodes, nearestNode, nodeRect, nodesInRect, outputPort, overlaps,
   pasteNodes, pickNodes, rectBetween, referencesOf, regroup, removeNodes, resizeNode, textHeight, titleHeight, toBoard, zoomAt, zoomLabel,
   type BoardDocument, type BoardNode, type BoardNodeKind, type BoardView, type Insets, type Point,
 } from './board-model'
@@ -404,8 +404,10 @@ export function CanvasBoard(props: CanvasBoardProps) {
     }
     const files = [...event.clipboardData.files]
     if (files.length > 0) return props.onImport(files, centerPoint())
-    const text = event.clipboardData.getData('text/plain').trim()
+    const pasted = event.clipboardData.getData('text/plain').trim()
+    const text = limitText(pasted)
     if (!text || !hasRoom(1)) return
+    if (text !== pasted) onNotify({ text: '文字太长，只保留了前面 2 万字' })
     const width = text.length > 120 ? 360 : 200
     const node = createNode('text', newId(), centerPoint(), { text, width, height: textHeight(text, width) })
     edit((current) => addNodes(current, [node], []))

@@ -8,7 +8,7 @@ import { Icon } from '../../ui/Icon'
 import { Popover, PopoverCard } from '../../ui/Popover'
 import { ProviderLogo } from '../../ui/ProviderLogo'
 import { Picture } from './Picture'
-import { amountLabel, amountsFor, blockTexts, findModel, findProvider, providerTasks, ratiosFor, settleGeneration, sizeLabel, spendTitle, unavailableReason } from './generation-options'
+import { amountLabel, amountsFor, blockTexts, findModel, findProvider, maximumPrompt, providerTasks, ratiosFor, settleGeneration, sizeLabel, spendTitle, unavailableReason } from './generation-options'
 import { useSubmitOnce } from './use-submit-once'
 import type { GenerationLogoName, GenerationOptions, GenerationTask } from './types'
 
@@ -211,8 +211,8 @@ export function PromptBar({ task, options, text, references = [], multiline, sub
         </div>
       )}
       {multiline
-        ? <textarea aria-label={placeholder} placeholder={placeholder} value={text} onChange={(event) => onTextChange(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.nativeEvent.isComposing) submit() }} />
-        : <div className="canvas-prompt-line"><input aria-label={placeholder} placeholder={placeholder} value={text} onChange={(event) => onTextChange(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter' && !event.nativeEvent.isComposing) submit() }} /></div>}
+        ? <textarea maxLength={maximumPrompt} aria-label={placeholder} placeholder={placeholder} value={text} onChange={(event) => onTextChange(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.nativeEvent.isComposing) submit() }} />
+        : <div className="canvas-prompt-line"><input maxLength={maximumPrompt} aria-label={placeholder} placeholder={placeholder} value={text} onChange={(event) => onTextChange(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter' && !event.nativeEvent.isComposing) submit() }} /></div>}
       <div className="canvas-prompt-tools">
         <IconButton icon="plus" iconSize={20} label="添加参考图" className="canvas-add" onClick={onAddReference} />
         <SizePicker task={task} options={options} />

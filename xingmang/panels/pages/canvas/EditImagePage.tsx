@@ -9,6 +9,7 @@ import { useBoardSize } from './board/use-board-size'
 import { cropRatios, dragCrop, fitCrop, type CropHandle } from './crop'
 import { editToolAvailable } from './features'
 import { BlockNotice, ModelBar, pictureWork, SizePicker, SpendButton } from './GenerationControls'
+import { maximumPrompt } from './generation-options'
 import { MaskSurface, MaskToolbar } from './MaskEditor'
 import { describeProblem, ProblemButton } from './OutputTile'
 import { useSubmitOnce } from './use-submit-once'
@@ -239,7 +240,7 @@ export function EditImagePage({ features, image, versions, currentVersionId, bac
     const task = tool === 'mask' ? 'mask' as const : 'edit' as const
     panel = (
       <div className="canvas-card canvas-edit-panel describe">
-        <textarea aria-label={placeholders[tool]} placeholder={placeholders[tool]} value={prompt} onChange={(event) => setPrompts({ ...prompts, [tool]: event.target.value })} />
+        <textarea maxLength={maximumPrompt} aria-label={placeholders[tool]} placeholder={placeholders[tool]} value={prompt} onChange={(event) => setPrompts({ ...prompts, [tool]: event.target.value })} />
         <div className="canvas-edit-models"><ModelBar task={task} options={options} /></div>
         <BlockNotice options={options} />
         <div className="canvas-edit-submit"><SizePicker task={task} options={options} /><span className="xm-spacer" />{generateButton(task)}</div>

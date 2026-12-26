@@ -263,6 +263,35 @@ export default function register({ check, open }) {
     assert.equal(await page.getByRole('button', { name: '未能保存，点此重试' }).count(), 1)
   })
 
+  check('canvas asks before paying again when the last result is still unclear, and imports old canvases once', async (page) => {
+    await openExtra(page, 'unresolved', '.canvas-unresolved')
+    assert.equal(await page.evaluate(() => document.activeElement.textContent), '先不生成')
+    await page.keyboard.press('Escape')
+    assert.equal(await page.locator('.canvas-unresolved').count(), 0)
+    assert.equal(await page.locator('.xm-toast').count(), 0)
+    await openExtra(page, 'unresolved', '.canvas-unresolved')
+    await page.getByRole('dialog').getByRole('button', { name: '重新生成' }).click()
+    await page.locator('.xm-toast', { hasText: '已提交 1 次' }).waitFor()
+    await openExtra(page, 'classic', '.canvas-classic')
+    await page.getByRole('button', { name: '导入春季海报' }).dblclick()
+    await page.locator('.xm-toast', { hasText: '已提交 1 次' }).waitFor()
+  })
+
+  check('canvas assets load page by page while scrolling, not all at once', async (page) => {
+    await openExtra(page, 'pagedAssets', '.canvas-assets')
+    const shown = () => page.locator('.canvas-assets > button').count()
+    await page.waitForFunction(() => document.querySelector('.canvas-more-below').getBoundingClientRect().top > innerHeight + 600)
+    await page.waitForTimeout(200)
+    const first = await shown()
+    assert.ok(first < 80)
+    for (let step = 0; step < 30 && await shown() < 80; step += 1) {
+      await page.locator('.canvas-more-below').evaluate((mark) => mark.scrollIntoView())
+      await page.waitForTimeout(50)
+    }
+    assert.equal(await shown(), 80)
+    assert.equal(await page.locator('.canvas-more-below').count(), 0)
+  })
+
   check('canvas has no way into video when video is switched off', async (page) => {
     for (const [name, ready] of [['noVideo', '.canvas-board'], ['noVideoAssets', '.canvas-filters'], ['noVideoAssistant', '.canvas-assistant']]) {
       await openExtra(page, name, ready)

@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import templateCover from '../../assets/canvas/template-ecommerce.webp'
 import { PageHeader } from '../../app/PageHeader'
 import { Button, IconButton, Segmented } from '../../ui/controls'
@@ -6,7 +6,8 @@ import { Dialog } from '../../ui/Dialog'
 import { Icon } from '../../ui/Icon'
 import { ScrollArea } from '../../ui/ScrollArea'
 import { Picture } from './Picture'
-import type { CanvasAsset, CanvasEntry, CanvasTemplate, PromptSample } from './types'
+import type { CanvasAsset, CanvasEntry, CanvasTemplate, ClassicBoard, PromptSample } from './types'
+import { useSubmitOnce } from './use-submit-once'
 
 function SearchField({ label, value, onChange }: { label: string; value: string; onChange(value: string): void }) {
   return <label className="canvas-search"><Icon name="search" size={17} /><input aria-label={label} placeholder={label} value={value} onChange={(event) => onChange(event.target.value)} /></label>
@@ -26,9 +27,33 @@ const boardProblems: Readonly<Record<NonNullable<CanvasEntry['problem']>, string
   'newer-version': '这张画布是用更新版本保存的，更新星芒后再打开。',
 }
 
-export function AllBoardsPage({ boards, onNew, onOpen }: { boards: ReadonlyArray<CanvasEntry>; onNew(): void; onOpen(id: string): void }) {
+interface AllBoardsPageProps {
+  boards: ReadonlyArray<CanvasEntry>
+  /** 旧版画布里还没导入的；没有就不显示这一段。 */
+  classic?: { boards: ReadonlyArray<ClassicBoard>; importingId?: string; onImport(id: string): void }
+  onNew(): void
+  onOpen(id: string): void
+}
+
+function ClassicBoards({ boards, importingId, onImport }: NonNullable<AllBoardsPageProps['classic']>) {
+  const once = useSubmitOnce(importingId !== undefined)
+  return (
+    <section className="canvas-classic">
+      <h2>旧版画布</h2><p>导入时另存一份，旧的不会改动</p>
+      {boards.map((board) => (
+        <div key={board.id} className="canvas-card">
+          <Icon name="frame" size={20} /><span><b>{board.name}</b><small>{board.nodeCount} 项，{board.editedLabel}</small></span>
+          <Button small disabled={importingId !== undefined} aria-label={`导入${board.name}`} onClick={() => once(() => onImport(board.id))}>{importingId === board.id ? '正在导入' : '导入'}</Button>
+        </div>
+      ))}
+    </section>
+  )
+}
+
+export function AllBoardsPage({ boards, classic, onNew, onOpen }: AllBoardsPageProps) {
   const [search, setSearch] = useState('')
   const shown = boards.filter(({ name }) => matches(search, name))
+  const oldBoards = classic?.boards.filter(({ name }) => matches(search, name)) ?? []
   return (
     <div className="canvas-section">
       <PageHeader title="全部画布"><SearchField label="搜索画布" value={search} onChange={setSearch} /></PageHeader>
@@ -42,11 +67,30 @@ export function AllBoardsPage({ boards, onNew, onOpen }: { boards: ReadonlyArray
               </button>
             ))}
           </div>
-          {search.trim() && shown.length === 0 && <NothingFound text="没有找到这个画布" />}
+          {search.trim() && shown.length === 0 && oldBoards.length === 0 && <NothingFound text="没有找到这个画布" />}
+          {classic && oldBoards.length > 0 && <ClassicBoards {...classic} boards={oldBoards} />}
         </ScrollArea>
       </div>
     </div>
   )
+}
+
+/** 快滚到底时要下一页。加完一页还没占满窗口就接着要。 */
+function MoreBelow({ count, onReach }: { count: number; onReach(): void }) {
+  const mark = useRef<HTMLDivElement>(null)
+  const latest = useRef(onReach)
+  useEffect(() => {
+    latest.current = onReach
+  })
+  useEffect(() => {
+    if (!mark.current) return undefined
+    const watcher = new IntersectionObserver((entries) => {
+      if (entries.some(({ isIntersecting }) => isIntersecting)) latest.current()
+    }, { root: mark.current.closest('.xm-scroll-view'), rootMargin: '600px' })
+    watcher.observe(mark.current)
+    return () => watcher.disconnect()
+  }, [count])
+  return <div ref={mark} className="canvas-more-below" />
 }
 
 type AssetFilter = 'all' | CanvasAsset['kind']
@@ -63,13 +107,15 @@ interface AssetsPageProps {
   openId?: string
   onOpen(id: string | undefined): void
   onUpload(): void
+  /** 还有没拿来的才给：快滚到底时叫一次。 */
+  onReachEnd?(): void
   onAddToBoard(id: string): void
   onEdit(id: string): void
   onDownload(id: string): void
   onDelete(id: string): void
 }
 
-export function AssetsPage({ kinds, assets, openId, onOpen, onUpload, ...actions }: AssetsPageProps) {
+export function AssetsPage({ kinds, assets, openId, onOpen, onUpload, onReachEnd, ...actions }: AssetsPageProps) {
   const [filter, setFilter] = useState<AssetFilter>('all')
   const [search, setSearch] = useState('')
   const shown = assets.filter((asset) => (filter === 'all' || asset.kind === filter) && matches(search, asset.title))
@@ -98,7 +144,8 @@ export function AssetsPage({ kinds, assets, openId, onOpen, onUpload, ...actions
                 ))}
               </div>
             )
-            : <NothingFound text={assets.length === 0 ? '还没有素材，生成或上传的内容会放在这里' : '没有找到素材'} />}
+            : <NothingFound text={onReachEnd ? '正在查找' : assets.length === 0 ? '还没有素材，生成或上传的内容会放在这里' : '没有找到素材'} />}
+          {onReachEnd && <MoreBelow count={assets.length} onReach={onReachEnd} />}
         </ScrollArea>
       </div>
       {open && <AssetViewer asset={open} alone={shown.length < 2} onMove={move} onClose={() => onOpen(undefined)} {...actions} />}

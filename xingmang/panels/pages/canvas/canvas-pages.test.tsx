@@ -12,6 +12,7 @@ import { ImageGenerationPage } from './GenerationPages'
 import { AllBoardsPage, AssetsPage, PromptLibraryPage } from './LibraryPages'
 import { ProductKitPage } from './ProductKitPage'
 import type { CanvasFeatures, GenerationOptions, GenerationOutput } from './types'
+import { UnresolvedDialog } from './UnresolvedDialog'
 import { UpscalePage } from './UpscalePage'
 
 const nothing = vi.fn()
@@ -134,6 +135,17 @@ describe('canvas saving', () => {
     expect(html).toContain('旧画布')
     expect(html).toContain('原文件还留着')
     expect(html).toMatch(/canvas-board-card" disabled=""/)
+  })
+})
+
+describe('old canvases', () => {
+  it('offers the ones that are not imported yet and promises to leave them alone', () => {
+    const classic = { boards: [{ id: 'old', name: '春季海报', editedLabel: '11 月 3 日', nodeCount: 18 }], onImport: nothing }
+    const html = draw(<AllBoardsPage boards={[]} classic={classic} onNew={nothing} onOpen={nothing} />)
+    expect(html).toContain('春季海报')
+    expect(html).toContain('旧的不会改动')
+    expect(button(draw(<AllBoardsPage boards={[]} classic={{ ...classic, importingId: 'old' }} onNew={nothing} onOpen={nothing} />), '正在导入')).toContain('disabled=""')
+    expect(draw(<AllBoardsPage boards={[]} classic={{ ...classic, boards: [] }} onNew={nothing} onOpen={nothing} />)).not.toContain('旧版画布')
   })
 })
 

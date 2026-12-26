@@ -11,6 +11,7 @@ import { EditImagePage } from '../../pages/canvas/EditImagePage'
 import { ImageGenerationPage, VideoGenerationPage } from '../../pages/canvas/GenerationPages'
 import { AllBoardsPage, AssetsPage, PromptLibraryPage, TemplatesPage } from '../../pages/canvas/LibraryPages'
 import { ProductKitPage } from '../../pages/canvas/ProductKitPage'
+import { UnresolvedDialog } from '../../pages/canvas/UnresolvedDialog'
 import { UpscalePage } from '../../pages/canvas/UpscalePage'
 import type { AssistantState, CanvasFeatures, CanvasSection, EditTool, GenerationOptions, GenerationTurn } from '../../pages/canvas/types'
 import { definePreviewPage, type PreviewContext } from '../preview-page'
@@ -43,7 +44,7 @@ function CanvasPreview({ screen, context }: { screen: CanvasScreen; context: Pre
   const [prompt, setPrompt] = useState('')
   const [videoPrompt, setVideoPrompt] = useState('')
   const [editTool, setEditTool] = useState<EditTool>()
-  const [assets, setAssets] = useState(sampleAssets)
+  const [assets, setAssets] = useState(screen.pagedAssets ? sampleAssets.slice(0, 5) : sampleAssets)
   const [assetId, setAssetId] = useState(screen.assetId)
   const [kitItems, setKitItems] = useState(sampleKitItems)
   const [prompts, setPrompts] = useState(samplePrompts)
@@ -83,6 +84,7 @@ function CanvasPreview({ screen, context }: { screen: CanvasScreen; context: Pre
       notify({ text: '已生成 3 张图片' })
     }, 1800)
   }
+  const [unresolved, setUnresolved] = useState(Boolean(screen.unresolved))
   /** 演示里不真的发，只让点了几次看得出来。 */
   function submitted() {
     submissions.current += 1
@@ -95,7 +97,7 @@ function CanvasPreview({ screen, context }: { screen: CanvasScreen; context: Pre
   }
 
   const page = {
-    all: () => <AllBoardsPage boards={boards} onNew={() => showBoard(undefined)} onOpen={showBoard} />,
+    all: () => <AllBoardsPage boards={boards} classic={screen.classic && { boards: screen.classic, onImport: () => submitted() }} onNew={() => showBoard(undefined)} onOpen={showBoard} />,
     board: () => (
       <CanvasBoard
         key={boardId ?? 'new'}
@@ -212,6 +214,7 @@ function CanvasPreview({ screen, context }: { screen: CanvasScreen; context: Pre
         openId={assetId}
         onOpen={setAssetId}
         onUpload={notYet}
+        onReachEnd={screen.pagedAssets && assets.length < 80 ? () => setAssets([...assets, ...sampleAssets.slice(0, 5).map((asset, index) => ({ ...asset, id: `${asset.id}-${assets.length + index}` }))]) : undefined}
         onAddToBoard={() => showBoard('perfume')}
         onEdit={() => editImage()}
         onDownload={notYet}
@@ -232,6 +235,7 @@ function CanvasPreview({ screen, context }: { screen: CanvasScreen; context: Pre
   return (
     <CanvasPage back={screen.fromApps ? context.back : { ...context.back, label: '首页' }} section={section} features={features} boardId={boardId} boards={boards} onOpen={(next) => { setEditTool(undefined); setSection(next) }} onOpenBoard={showBoard}>
       {page[section]()}
+      {unresolved && <UnresolvedDialog onCancel={() => setUnresolved(false)} onStartNew={() => { setUnresolved(false); submitted() }} />}
     </CanvasPage>
   )
 }

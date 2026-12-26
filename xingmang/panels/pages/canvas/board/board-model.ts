@@ -67,6 +67,10 @@ export const maximumScale = 2.5
 /** 画板的坐标按放到 80% 时屏幕上的像素记，所以显示的百分比要乘它。 */
 export const unitZoom = .8
 export const maximumNodes = 500
+/** 主程序存盘时也按这几个数核对，超了整份不收，所以在这里先拦住。 */
+export const maximumEdges = 2_000
+export const maximumNodeText = 20_000
+const maximumTitle = 200
 
 const defaultSizes: Readonly<Record<BoardNodeKind, { width: number; height: number; title: string }>> = {
   image: { width: 240, height: 180, title: '图片' },
@@ -79,6 +83,43 @@ const defaultSizes: Readonly<Record<BoardNodeKind, { width: number; height: numb
 export function createNode(kind: BoardNodeKind, id: string, center: Point, change: Partial<BoardNode> = {}): BoardNode {
   const { width, height, title } = { ...defaultSizes[kind], ...change }
   return { ...change, id, kind, title, width, height, x: Math.round(center.x - width / 2), y: Math.round(center.y - (height + titleHeight) / 2) }
+}
+
+/** 太长的字只留前面这些，按字数算，不把一个表情从中间切开。 */
+export function limitText(text: string, limit = maximumNodeText): string {
+  return text.length <= limit ? text : [...text].slice(0, limit).join('')
+}
+
+export interface SavedBoardNode {
+  id: string
+  kind: BoardNodeKind
+  title: string
+  x: number
+  y: number
+  width: number
+  height: number
+  text?: string
+  assetId?: string
+  durationLabel?: string
+  groupId?: string
+  state?: NonNullable<BoardNode['state']>
+  operationId?: string
+}
+
+export interface SavedBoardDocument {
+  nodes: SavedBoardNode[]
+  edges: BoardEdge[]
+}
+
+/** 交给主程序存盘的样子。图片地址、扣没扣费只拿来显示，带上了主程序整份不收。 */
+export function savedDocument({ nodes, edges }: BoardDocument): SavedBoardDocument {
+  return {
+    nodes: nodes.map(({ id, kind, title, x, y, width, height, text, assetId, durationLabel, groupId, state, operationId }) => ({
+      id, kind, title: limitText(title, maximumTitle), x, y, width, height,
+      ...(text !== undefined && { text: limitText(text) }), ...(assetId && { assetId }), ...(durationLabel && { durationLabel }), ...(groupId && { groupId }), ...(state && { state }), ...(operationId && { operationId }),
+    })),
+    edges: edges.map(({ id, from, to }) => ({ id, from, to })),
+  }
 }
 
 /** 粘贴进来的一段字大概要多高。多留一点没关系，不能把后半段藏掉。 */
@@ -201,7 +242,7 @@ export function addNodes(document: BoardDocument, nodes: ReadonlyArray<BoardNode
   const all = [...document.nodes, ...nodes]
   const ids = new Set(all.map(({ id }) => id))
   const known = new Set(document.edges.map(({ id }) => id))
-  return { nodes: all, edges: [...document.edges, ...edges.filter((edge) => !known.has(edge.id) && ids.has(edge.from) && ids.has(edge.to))] }
+  return { nodes: all, edges: [...document.edges, ...edges.filter((edge) => !known.has(edge.id) && ids.has(edge.from) && ids.has(edge.to))].slice(0, maximumEdges) }
 }
 
 /** 沿着连线能不能从一格走到另一格，用来挡住绕圈的连线。 */
@@ -218,6 +259,7 @@ function reaches(edges: ReadonlyArray<BoardEdge>, start: string, target: string)
 }
 
 export function canConnect(document: BoardDocument, from: string, to: string): boolean {
+  if (document.edges.length >= maximumEdges) return false
   const source = document.nodes.find(({ id }) => id === from)
   const target = document.nodes.find(({ id }) => id === to)
   if (!source || !target || source.kind === 'group' || target.kind === 'group') return false

@@ -5,7 +5,7 @@ import { Icon, type IconName } from '../../../ui/Icon'
 import { chargeLabel, spendTitle } from '../generation-options'
 import { Picture } from '../Picture'
 import { useSubmitOnce } from '../use-submit-once'
-import { titleHeight, type BoardNode, type BoardNodeKind } from './board-model'
+import { maximumNodeText, titleHeight, type BoardNode, type BoardNodeKind } from './board-model'
 
 const nodeIcons: Readonly<Record<BoardNodeKind, IconName>> = { image: 'image', text: 'type', video: 'video', audio: 'music', group: 'frame' }
 
@@ -61,6 +61,7 @@ function TextBody({ node, editing, onText, onEditEnd }: TextBodyProps) {
       className="canvas-node-text"
       aria-label="文字内容"
       data-board-control
+      maxLength={maximumNodeText}
       value={node.text ?? ''}
       onChange={(event) => {
         event.target.style.height = '0'

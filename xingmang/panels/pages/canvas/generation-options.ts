@@ -14,6 +14,8 @@ const imageRatios: ReadonlyArray<RatioOption> = [
   { value: '16:9', width: 21, height: 12 },
 ]
 const videoRatios = ['16:9', '9:16', '1:1'].flatMap((value) => imageRatios.filter((ratio) => ratio.value === value))
+/** 跟主程序收描述的上限一样。 */
+export const maximumPrompt = 8_000
 const amounts = { image: [1, 2, 4], video: [5, 10, 15] } as const
 
 export function findProvider(providers: ReadonlyArray<GenerationProvider>, selection: GenerationSelection): GenerationProvider | undefined {
