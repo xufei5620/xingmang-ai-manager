@@ -11,7 +11,7 @@ import { createActiveIdentityReader } from '../active-identity'
 import type { AccountWorkGate } from '../account-work-gate'
 import { createHarnessAccountStore } from '../harness-account-store'
 import { createHarnessService } from '../harness-service'
-import { sharedUnattendedRateLimiter } from '../automations/unattended-rate-limiter'
+import { createUnattendedRateLimiter } from '../automations/unattended-rate-limiter'
 import { createSessionCache } from '../canvas-projects/canvas-folder'
 import { createCanvasPictureSender } from '../canvas-projects/canvas-picture-sender'
 import { createGenerationDesk, type GenerationDesk } from '../generation-desk'
@@ -279,7 +279,9 @@ export function createRealmBusinesses(options: RealmBusinessesOptions) {
     })
     // 1.0 的扣费生成都从这一份 generation-desk 走，画布的存盘跟它排同一个队，两边不会同时改账号文件夹。
     const captureRecovery = createSessionCache((userId) => recovery.capture(userId))
-    const generationDesk: GenerationDesk = createGenerationDesk({ capture: captureRecovery, limiter: sharedUnattendedRateLimiter })
+    // 这一份只给画布用，每次都是客户自己点的（trigger 一律 manual），不算「没人看着」，从不排队，所以用自己的计数器，
+    // 不占自动任务、Bot 和邮件那一分钟 12 次。没人看着的要从这里出图时，得先换成 resolveUnattendedParts 那一个传进来。
+    const generationDesk: GenerationDesk = createGenerationDesk({ capture: captureRecovery, limiter: createUnattendedRateLimiter() })
     async function readRecoveryKey(userId: number, group: string) {
       if (siteId !== 'solov') return undefined
       const check = recovery.captureAuthorization(userId)

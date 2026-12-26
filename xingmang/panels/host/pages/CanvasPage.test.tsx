@@ -12,15 +12,15 @@ function render(change: Partial<ReturnType<typeof createInitialHostState>>, read
   )
 }
 
-const signedIn = { authenticated: true, accountName: '示例', accountUserId: 7, sessionRevision: 4 }
+const signedIn = { phase: 'signed-in' as const, siteId: 'xm' as const, authenticated: true, accountName: '示例', accountUserId: 7, sessionRevision: 4 }
 
 describe('canvas host page', () => {
   it('has no entry before the main process has the canvas ready', () => {
     expect(render(signedIn, [])).not.toContain('无限画布')
   })
 
-  it('asks a signed-out customer to sign in and shows no tools', () => {
-    const html = render({})
+  it('shows no tools while the last sign-in is still being restored', () => {
+    const html = render({ phase: 'restoring', restoringMessage: '网络恢复后会自动登录' })
     expect(html).toContain('登录后使用无限画布')
     expect(html).not.toContain('生成图片')
   })

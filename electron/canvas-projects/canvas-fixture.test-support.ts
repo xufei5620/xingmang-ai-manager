@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { deflateSync } from 'node:zlib'
+import { vi } from 'vitest'
 import { createActiveIdentityReader } from '../active-identity'
 import { createGenerationDesk } from '../generation-desk'
 import { createRecoveryInbox } from '../recovery-inbox'
@@ -49,9 +50,11 @@ export async function canvasFixture(options: { readonly siteId?: 'solov' | 'solo
   const capture = createSessionCache((userId) => inbox.capture(userId))
   const openFolder = createCanvasFolders(capture)
   const now = () => state.time
-  const openDesk = () => createGenerationDesk({ capture, now, limiter: { acquire: async () => undefined } })
+  /** 没人看着时才排的队。画布全是客户自己点的，叫到它就是错了。 */
+  const limiter = { acquire: vi.fn(async () => undefined) }
+  const openDesk = () => createGenerationDesk({ capture, now, limiter })
   return {
-    base, userData, state, inbox, capture, openFolder, now, openDesk,
+    base, userData, state, inbox, capture, openFolder, now, limiter, openDesk,
     folder: () => openFolder(state.userId),
     account: () => path.join(mediaRoot, realmId, 'user-' + state.userId),
     /** 同一个人退出又登录，或者换成别人。以前拿到的都作废。 */

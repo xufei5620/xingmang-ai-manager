@@ -253,7 +253,8 @@ export function CanvasHostPage({ domains, signedIn, platform, showToast, navigat
   }, [controller])
 
   let content: ReactNode
-  if (!signedIn) content = <CanvasNotice text="登录后使用无限画布" detail="画布和图片按账号分开保存" />
+  // 登录过期时密码框盖在上面，下面还是客户正看着的那一页；续上以后没存的会接着存。
+  if (!signedIn && !state.overview) content = <CanvasNotice text="登录后使用无限画布" detail="画布和图片按账号分开保存" />
   else if (state.problem !== undefined) content = <CanvasNotice text={state.problem} actionLabel="重试" onAction={controller.retry} />
   else if (!state.overview) content = null
   else content = <CanvasScreen controller={controller} state={state} platform={platform} navigate={navigate} notify={showToast} />

@@ -42,6 +42,7 @@ describe('canvas service: generating pictures', () => {
     expect(assets[0]).toMatchObject({ kind: 'image', origin: 'generated', title: '一杯咖啡', width: 8, height: 8 })
     expect(assets.map(({ assetId }) => assetId).sort()).toEqual(shown.outputs.map(({ assetId }) => assetId!).sort())
     expect(events.some(({ type }) => type === 'assets-changed')).toBe(true)
+    expect(fixture.limiter.acquire).not.toHaveBeenCalled()
   })
 
   it('answers a repeated click with the first round instead of sending again', async () => {
