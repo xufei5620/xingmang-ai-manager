@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import type { ChatConversationDetail, ChatDomainEvent, ChatMessageRecord, ChatPlanDecision } from '../../core/chat-contract'
 import { applyChatEvent, createEventBuffer, prependEarlier } from '../pages/conversation/conversation-store'
+import type { QuestionResponse } from '../pages/conversation/question-draft'
+import { logQuestionEvent, logQuestionResponse, settleQuestion, type QuestionLogEntry } from '../pages/conversation/question-log'
 import { findLast } from '../pages/conversation/find-last'
 
 const answerParts = [
@@ -20,13 +22,13 @@ function writeAnswer(question: string): string {
 }
 
 /** 用定时器扮演工具，把示例对话接着聊下去：走的是真的事件，只是没有真的 AI。只给预览用。 */
-export function useLiveConversation(initial: ChatConversationDetail | undefined) {
-  const [detail, setDetail] = useState(initial)
+export function useLiveConversation(initial: ChatConversationDetail | undefined, initialLog: ReadonlyArray<QuestionLogEntry> = []) {
+  const [{ detail, questionLog }, setLive] = useState({ detail: initial, questionLog: initialLog })
   const [sent, setSent] = useState(false)
   const [earlier, setEarlier] = useState<'idle' | 'loading'>('idle')
   const timers = useRef(new Set<number>())
   const turn = useRef(0)
-  const [buffer] = useState(() => createEventBuffer((events) => setDetail((current) => current && events.reduce((next, event) => applyChatEvent(next, event, () => new Date()), current))))
+  const [buffer] = useState(() => createEventBuffer((events) => setLive((current) => events.reduce((next, event) => next.detail ? { detail: applyChatEvent(next.detail, event, () => new Date()), questionLog: logQuestionEvent(next.questionLog, next.detail, event) } : next, current))))
 
   useEffect(() => {
     const running = timers.current
@@ -50,7 +52,7 @@ export function useLiveConversation(initial: ChatConversationDetail | undefined)
     timers.current.clear()
   }
 
-  if (!detail) return { detail, sent, earlier, send: () => undefined, stop: () => undefined, decide: () => undefined, decidePlan: () => undefined, loadEarlier: () => undefined }
+  if (!detail) return { detail, questionLog, sent, earlier, answerQuestion: () => undefined, answerLate: () => undefined, send: () => undefined, stop: () => undefined, decide: () => undefined, decidePlan: () => undefined, loadEarlier: () => undefined }
   const { conversationId, contextUsage, activeTurnId } = detail
 
   function push(event: ChatDomainEvent) {
@@ -99,6 +101,19 @@ export function useLiveConversation(initial: ChatConversationDetail | undefined)
     if (activeTurnId !== null) later(300, () => stream(activeTurnId, ''))
   }
 
+  function answerQuestion(requestId: string, response: QuestionResponse) {
+    const request = detail?.pendingRequest
+    if (request?.kind !== 'question' || request.requestId !== requestId) return
+    setSent(true)
+    setLive((current) => current.detail ? { ...current, questionLog: logQuestionResponse(current.questionLog, current.detail, request, response) } : current)
+    decide(requestId)
+  }
+
+  function answerLate(text: string, requestId: string) {
+    setLive((current) => ({ ...current, questionLog: settleQuestion(current.questionLog, requestId) }))
+    send(text)
+  }
+
   function decidePlan(requestId: string, decision: ChatPlanDecision) {
     if (decision === 'start-execution') return decide(requestId)
     const request = detail?.pendingRequest
@@ -120,10 +135,10 @@ export function useLiveConversation(initial: ChatConversationDetail | undefined)
           { messageId: `${turnId}:answer`, turnId, role: 'assistant', content: writeAnswer(''), createdAt, status: 'completed' },
         ]
       }).flat()
-      setDetail((current) => current && prependEarlier(current, { ...detail, messages, historyPagination: { hasEarlier: false, nextBeforeMessageId: null } }))
+      setLive((current) => current.detail ? { ...current, detail: prependEarlier(current.detail, { ...detail, messages, historyPagination: { hasEarlier: false, nextBeforeMessageId: null } }) } : current)
       setEarlier('idle')
     })
   }
 
-  return { detail, sent, earlier, send, stop, decide, decidePlan, loadEarlier }
+  return { detail, questionLog, sent, earlier, answerQuestion, answerLate, send, stop, decide, decidePlan, loadEarlier }
 }

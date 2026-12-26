@@ -2,6 +2,7 @@ import type { ChatActivityRecord, ChatApprovalDetails, ChatConversationDetail, C
 import type { ComposerSelection } from '../pages/home/types'
 import type { ConversationPageProps } from '../pages/conversation/ConversationPage'
 import type { FileDiff } from '../pages/conversation/FileChanges'
+import { questionScenarios } from './questions'
 
 /** 示例数据里的一刻：正在跑的那一步从这时往前算。 */
 const now = new Date(2025, 11, 26, 14, 32, 0)
@@ -223,7 +224,11 @@ const names = { subagentId: 'names', displayName: '统一客户名称', taskSumm
 
 export interface ConversationScenario {
   theme?: 'dark'
-  provider?: 'codex' | 'claude-code'
+  provider?: 'codex' | 'claude-code' | 'deepseek'
+  title?: string
+  questionLog?: ConversationPageProps['questionLog']
+  /** 打开、点完以后往提问卡片里填的字。 */
+  typed?: string
   selection?: Partial<ComposerSelection>
   state?: ConversationPageProps['state']['status']
   detail?: Partial<ChatConversationDetail>
@@ -339,6 +344,7 @@ export const conversationScenarios: Readonly<Record<string, ConversationScenario
   对话状态_深色5_排版样式: { ...styles, scroll: 'top', hidesLatestButton: true, theme: 'dark' },
   对话状态_深色6_宽表格: { ...longConversation, scroll: 'table-end', theme: 'dark' },
   对话状态_深色7_批准_内容不完整: { ...incomplete, theme: 'dark' },
+  ...questionScenarios,
 }
 
 const baseDetail: ChatConversationDetail = {
