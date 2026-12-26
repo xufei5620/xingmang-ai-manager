@@ -364,6 +364,28 @@ describe('M1-27 native chat service', () => {
       expect((await f.store.read(account)).conversations[0].receipts).toMatchObject([{ status: 'interrupted' }])
     })
 
+    it('starts no second tool until the last one is really gone, and says so on stop', async () => {
+      const f = fixture({ defaultScript: ask, closeReturnsFalse: true, forceTerminateError: new Error('private-raw') })
+      const id = await f.create()
+      expect(await f.chat.submitTurn(f.input(id), 'home')).toMatchObject({ outcome: 'accepted' })
+      const blocked = { code: 'BACKEND_GUARD_BLOCKED', customerMessage: expect.stringContaining('还没有完全关闭') }
+      expect(await f.chat.stopTurn({ conversationId: id })).toMatchObject({ ok: false, error: blocked })
+      expect(await f.chat.submitTurn(f.input(id, 'second'), 'home')).toMatchObject({ outcome: 'not-sent', error: blocked })
+      expect(f.operations).toHaveLength(1)
+      // What was sent before is still answered from the record.
+      expect(await f.chat.submitTurn(f.input(id), 'home')).toMatchObject({ outcome: 'accepted' })
+      // Other conversations go on, and so do signing out and quitting.
+      const other = await f.create()
+      expect(await f.chat.submitTurn(f.input(other), 'home')).toMatchObject({ outcome: 'accepted' })
+      await f.chat.quiesce()
+      await f.chat.accountSwitched()
+      f.operations[0].setCloseReturnsFalse(false)
+      expect(await f.chat.submitTurn(f.input(id, 'second'), 'home')).toMatchObject({ outcome: 'accepted' })
+      expect(f.operations).toHaveLength(3)
+      for (const tool of f.operations) tool.setCloseReturnsFalse(false)
+      await f.chat.dispose()
+    })
+
     it('tells the main process who is running, with the permission of this turn only', async () => {
       const f = fixture({ defaultScript: ask })
       const id = await f.create()
