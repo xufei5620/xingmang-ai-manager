@@ -395,6 +395,45 @@ describe('when a move cannot finish', () => {
     expect(await again.login()).toMatchObject({ mediaRoot: 'ready' })
   })
 
+  it.each(['building', 'verified'] as const)('continues a replacement of a lost disk after a power cut without the old disk (%s)', async (step) => {
+    const f = fixture()
+    await f.deliver()
+    const lost = f.markerOf(f.a)
+    fs.renameSync(f.a, f.a + '-unplugged')
+    if (step === 'building') {
+      const write = recoveryFiles.writeRecoveryJson
+      vi.spyOn(recoveryFiles, 'writeRecoveryJson').mockImplementation(async (file, ...rest) => {
+        if (path.basename(file) !== 'manifest.json') return write(file, ...rest)
+        f.expire()
+        throw new Error('power cut')
+      })
+    } else cutPower(f, step)
+    await expect(f.manager.mediaRoots.replaceLost(7, f.b)).rejects.toThrow()
+    vi.restoreAllMocks()
+    expect(await f.login()).toMatchObject({ mediaRoot: 'moving' })
+    await f.manager.mediaRoots.continueMove(7)
+    expect(f.table()).toMatchObject({ generation: 2, activeRootId: f.markerOf(f.b), fallbackRootIds: [lost] })
+    expect(await f.login()).toMatchObject({ mediaRoot: 'ready' })
+    expect(await f.service().resumeVideoTask(1, 7, 'two')).toMatchObject({ taskId: 'two' })
+    fs.renameSync(f.a + '-unplugged', f.a)
+    await f.login()
+    expect(await f.service().resumeVideoTask(1, 7, 'one')).toMatchObject({ taskId: 'one' })
+  })
+
+  it('goes back to the old disk when it returned before the replacement was continued', async () => {
+    const f = fixture()
+    await f.deliver()
+    fs.renameSync(f.a, f.a + '-unplugged')
+    cutPower(f, 'verified')
+    await expect(f.manager.mediaRoots.replaceLost(7, f.b)).rejects.toThrow()
+    vi.restoreAllMocks()
+    fs.renameSync(f.a + '-unplugged', f.a)
+    expect(await f.login()).toMatchObject({ mediaRoot: 'moving' })
+    await expect(f.manager.mediaRoots.continueMove(7)).rejects.toThrow(/还在/)
+    expect(await f.login()).toMatchObject({ mediaRoot: 'ready' })
+    expect(f.table()).toMatchObject({ generation: 1, activeRootId: f.markerOf(f.a) })
+  })
+
   it.each([false, true])('brings the old works along when going back to a disk that was given up (by way of a third folder: %s)', async (detour) => {
     const f = fixture()
     await f.deliver()
@@ -651,6 +690,23 @@ describe('finding the media folder again', () => {
       ...table, locations: table.locations.map((entry: object) => ({ ...entry, volumeId: '9999999' })),
     })
     expect(await f.login()).toMatchObject({ mediaRoot: 'unavailable' })
+  })
+
+  it('finds an earlier folder again when only its own disk got another number', async () => {
+    const f = fixture()
+    await f.deliver()
+    fs.renameSync(f.a, f.a + '-unplugged')
+    await f.manager.mediaRoots.replaceLost(7, f.b)
+    await f.login()
+    const table = f.table()
+    save(path.join(f.registry, 'roots.json'), {
+      ...table, locations: table.locations.map((entry: { rootId: string }) =>
+        entry.rootId === table.activeRootId ? entry : { ...entry, volumeId: '9999999' }),
+    })
+    fs.renameSync(f.a + '-unplugged', f.a)
+    expect(await f.login()).toMatchObject({ mediaRoot: 'ready' })
+    expect(await f.service().resumeVideoTask(1, 7, 'one')).toMatchObject({ taskId: 'one' })
+    expect(f.table()).toEqual(table)
   })
 
   it('accepts the active folder at a new path, but neither an older folder nor a copy', async () => {

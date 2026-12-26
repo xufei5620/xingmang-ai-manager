@@ -284,10 +284,14 @@ export function createRecoveryInbox(options: RecoveryInboxOptions) {
   async function openMediaRoot(session: RecoverySession): Promise<'ready' | 'unavailable' | 'moving'> {
     try {
       if (await settleInterruptedMove(session) === 'waiting') return 'moving'
-      await rootFor(session).catch(async (error: unknown) => {
-        if (!await refreshMediaRootLocations(session)) throw error
-        return rootFor(session)
+      // Older folders count as well: the one in use may open while the disk of an
+      // earlier one came back under another number and would stay out of reach.
+      const moved = await refreshMediaRootLocations(session).catch(() => {
+        session.assertCurrent()
+        return false
       })
+      if (moved) media = undefined
+      await rootFor(session)
       // A disk that was given up may be back. What it holds is a bonus, never a reason to stop.
       await reconnectLostRoots(session).catch(() => session.assertCurrent())
       return 'ready'

@@ -103,6 +103,8 @@ interface Desk {
   session: RecoverySession
   root?: Promise<RecoveryRoot>
   opened?: Promise<void>
+  /** The opened folder that the ledger was last compared with. */
+  settled?: RecoveryRoot
   /** Sent according to the ledger, but their request record is gone from the folder. By project. */
   orphans: Map<string, number>
   projects: Map<string, { requests: Map<string, GenerationRequest>; damaged: number }>
@@ -111,6 +113,8 @@ interface Desk {
   volatile: Map<string, Volatile>
   runs: Map<string, AbortController>
 }
+
+const notStoredReason = '作品没有存下来'
 
 function keyOf(key: GenerationKey): string {
   return key.projectId + '/' + key.requestId
@@ -131,7 +135,8 @@ function shortReason(value: string): string {
 export function createGenerationDesk(options: GenerationDeskOptions) {
   const now = options.now ?? Date.now
   const createdAt = now()
-  let counted = false
+  /** Accounts whose automatic work from before this start is already in the shared counter. */
+  const counted = new Set<string>()
   const desks = new Map<string, Desk>()
 
   function deskFor(userId: number): Desk {
@@ -204,6 +209,7 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
         const busy = error instanceof RecoveryBusy
         if (!busy && desk.root === pending) {
           desk.root = undefined
+          desk.opened = undefined
           desk.projects.clear()
         }
         if (attempt >= (busy ? pauses.length : 1)) throw error
@@ -239,29 +245,47 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
     }
   }
 
-  // Runs once per login, before the first new request. "Armed" is written last,
-  // so without it nothing was sent. With it, only the server knows.
+  /**
+   * Like locked, with the ledger compared to the folder first. The folder can
+   * change during a login, and a new one does not know the orders of a lost one.
+   */
+  function reconciled<T>(desk: Desk, work: (store: GenerationStore, root: RecoveryRoot) => Promise<T>): Promise<T> {
+    return locked(desk, async (store, root) => {
+      if (desk.settled !== root) {
+        await reconcile(desk, store, root)
+        desk.settled = root
+      }
+      return work(store, root)
+    })
+  }
+
+  // Before the first new request of a login and of every folder. "Armed" is
+  // written last, so without it nothing was sent. With it, only the server knows.
+  async function reconcile(desk: Desk, store: GenerationStore, root: RecoveryRoot): Promise<void> {
+    const orphans = new Map<string, number>()
+    let recent = 0
+    for (const entry of await store.entries()) {
+      if (entry.phase === 'registered') {
+        await release(desk, store, entry)
+        continue
+      }
+      const armedAt = Date.parse(entry.armedAt ?? '')
+      if (entry.trigger !== 'manual' && entry.phase !== 'released' && armedAt <= createdAt && armedAt > now() - WINDOW_MS) {
+        recent += entry.unitCount
+      }
+      if (entry.phase === 'armed') await settleArmed(desk, store, root, entry, orphans)
+    }
+    desk.orphans = orphans
+    // A restart must not hand out a fresh minute, whichever account is opened first.
+    if (recent && !counted.has(desk.session.inbox)) {
+      void options.limiter.acquire({ units: Math.min(recent, WINDOW_UNITS) }).catch(() => undefined)
+    }
+    counted.add(desk.session.inbox)
+  }
+
   function open(desk: Desk): Promise<void> {
     if (desk.opened) return desk.opened
-    const opened = locked(desk, async (store, root) => {
-      const orphans = new Map<string, number>()
-      let recent = 0
-      for (const entry of await store.entries()) {
-        if (entry.phase === 'registered') {
-          await release(desk, store, entry)
-          continue
-        }
-        const armedAt = Date.parse(entry.armedAt ?? '')
-        if (entry.trigger !== 'manual' && entry.phase !== 'released' && armedAt <= createdAt && armedAt > createdAt - WINDOW_MS) {
-          recent += entry.unitCount
-        }
-        if (entry.phase === 'armed') await settleArmed(desk, store, root, entry, orphans)
-      }
-      desk.orphans = orphans
-      // A restart must not hand out a fresh minute.
-      if (recent && !counted) void options.limiter.acquire({ units: Math.min(recent, WINDOW_UNITS) }).catch(() => undefined)
-      counted = true
-    })
+    const opened = reconciled(desk, async () => undefined)
     desk.opened = opened
     opened.catch(() => { if (desk.opened === opened) desk.opened = undefined })
     return opened
@@ -341,6 +365,14 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
     await locked(desk, (store) => countOutcome(store, runId, failure)).catch(() => desk.session.assertCurrent())
   }
 
+  /** A task that ended after its run had gone on. A run nobody started automatically has nothing to count. */
+  async function countTask(desk: Desk, key: GenerationKey, result: GenerationRequest): Promise<void> {
+    await locked(desk, async (store) => {
+      const runId = (await store.readEntry(key))?.runId
+      if (runId) await countOutcome(store, runId, result.phase === 'saved' ? null : notStoredReason)
+    }).catch(() => desk.session.assertCurrent())
+  }
+
   /** Automatic work is neither refused nor asked about, it waits. */
   async function takeTurn(units: number, signal: AbortSignal, onQueued: ((queued: boolean) => void) | undefined): Promise<void> {
     let queued = false
@@ -366,7 +398,7 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
   async function admit(desk: Desk, input: GenerationInput, key: GenerationKey, signal: AbortSignal): Promise<Admission> {
     const { session } = desk
     const automatic = input.trigger !== 'manual'
-    return locked(desk, async (store, root) => {
+    return reconciled(desk, async (store, root) => {
       signal.throwIfAborted()
       const known = await alreadyKnown(desk, store, input, key)
       if (known) return { known }
@@ -604,7 +636,7 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
       }
       if (automatic) {
         const failure = reply.kind === 'failed' ? reply.reason
-          : request.phase === 'save_failed_after_charge' ? '作品没有存下来' : null
+          : request.phase === 'save_failed_after_charge' ? notStoredReason : null
         if (reply.kind !== 'task') await count(desk, input.runId!, failure)
       }
       return { request, sent: true }
@@ -663,7 +695,10 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
       if (request.recovery === 'task' && request.taskId && sources.task) {
         const files = await sources.task(request.taskId, signal)
         desk.session.assertCurrent()
-        return keep(desk, request, files)
+        const result = await keep(desk, request, files)
+        // Its outcome was still open when the run went on. A result that is already there was counted then.
+        if (request.phase === 'pending_reconcile') await countTask(desk, key, result)
+        return result
       }
       if (request.recovery !== saved.recovery || request.phase !== saved.phase) {
         await update(desk, key, () => ({ phase: request.phase, recovery: request.recovery }))
@@ -707,7 +742,7 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
   async function list(userId: number, projectId: string): Promise<{ requests: GenerationRequest[]; damaged: number }> {
     const desk = deskFor(userId)
     await open(desk)
-    return locked(desk, async (store) => {
+    return reconciled(desk, async (store) => {
       const { requests, damaged } = await project(desk, store, projectId)
       return {
         requests: [...requests.values()].map((request) => effective(desk, request)), damaged: damaged + (desk.orphans.get(projectId) ?? 0),

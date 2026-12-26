@@ -91,6 +91,8 @@ interface MoveTransaction {
   volumeId: string
   pathHint: string
   digest: string | null
+  /** The customer confirmed that the old disk is gone for good. Continuing must not ask for it again. */
+  sourceLost?: true
 }
 
 interface ListedFile {
@@ -136,7 +138,8 @@ async function readTransaction(session: RecoverySession): Promise<MoveTransactio
   const value = await readMediaRootDocument(file, session.assertCurrent)
   if (value === null) return null
   const { owner } = session
-  if (!isRealmRecord(value) || Object.keys(value).length !== 11 || value.version !== 1
+  if (!isRealmRecord(value) || Object.keys(value).length !== ('sourceLost' in value ? 12 : 11) || value.version !== 1
+    || ('sourceLost' in value && value.sourceLost !== true)
     || value.siteId !== owner.siteId || value.userId !== owner.userId || !isRecoveryUuid(value.transactionId)
     || !isRecoveryUuid(value.fromRootId) || !isRecoveryUuid(value.toRootId) || value.fromRootId === value.toRootId
     || typeof value.expectedGeneration !== 'number' || !Number.isSafeInteger(value.expectedGeneration)
@@ -871,6 +874,7 @@ export async function replaceLostMediaRoot(
       const transaction: MoveTransaction = {
         version: 1, transactionId: randomUUID(), siteId: session.owner.siteId, userId: session.owner.userId,
         fromRootId: table.activeRootId, toRootId, expectedGeneration: table.generation, phase: 'prepared', ...location, digest: null,
+        sourceLost: true,
       }
       await startTransaction(session, transaction, assertQuiet)
       return { session, transaction, raw, table, source: null, receipts, custom: directory, options }
@@ -933,8 +937,9 @@ export async function continueMediaRootMove(
       await completeSwitched(session, state.transaction, table, custom)
       return null
     }
-    const source = await activeSource(session, table)
     let { transaction } = state
+    const source = transaction.sourceLost ? null : await activeSource(session, table)
+    let receipts: RecoveryRecord[] | undefined
     const { live, stage, previous } = targetPaths(session, custom, transaction.transactionId)
     await session.locked(async () => {
       // Go back to one known state. Finished copies stay and are checked again.
@@ -945,8 +950,13 @@ export async function continueMediaRootMove(
         await updateTransaction(session, transaction, restarted)
         transaction = restarted
       }
-    }, source)
-    return run({ session, transaction, raw, table, source, custom, options })
+      if (source === null) {
+        const index = await readRecoveryIndex(session.inbox, session.owner, session.assertCurrent)
+        requireEvidence(!index.hasUncommittedRecords)
+        receipts = [...index.byId.values()]
+      }
+    }, source ?? undefined)
+    return run({ session, transaction, raw, table, source, receipts, custom, options })
   })
 }
 

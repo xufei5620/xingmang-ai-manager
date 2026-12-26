@@ -483,6 +483,23 @@ describe('results that could not be saved', () => {
     await desk.generate(7, f.input({ operationId: value.operationId, startNew: true }), send)
   })
 
+  it('still knows an unclear order after its lost folder was replaced during the same login', async () => {
+    const f = await fixture()
+    const value = f.input()
+    await f.desk.generate(7, value, async (context) => {
+      await context.note({ taskId: 'task-1' })
+      return { kind: 'task' }
+    })
+    await fs.promises.rm(f.custom, { recursive: true })
+    await f.inbox.mediaRoots.replaceLost(7, path.join(f.base, '新硬盘'))
+    const send = vi.fn(picture)
+    await expect(f.desk.generate(7, f.input({ operationId: value.operationId }), send)).rejects.toThrow(/还没有核对清楚/)
+    expect(send).not.toHaveBeenCalled()
+    expect(await f.desk.list(7, f.projectId)).toEqual({ requests: [], damaged: 1 })
+    await f.desk.generate(7, f.input({ operationId: value.operationId, startNew: true }), send)
+    expect(send).toHaveBeenCalledTimes(1)
+  })
+
   it('downloads a short-lived address once for two clicks, and forgets it when it has expired', async () => {
     const f = await fixture()
     const url = 'https://files.example.test/result?token=secret'
@@ -633,6 +650,33 @@ describe('automatic work', () => {
     expect(f.waits).toEqual([60_000])
   })
 
+  it('counts the last minute of every account after a restart, once each', async () => {
+    const f = await fixture()
+    const runId = randomUUID()
+    await f.desk.generate(7, automatic(f, runId, { unitCount: 8 }), picture)
+    await f.desk.generate(7, automatic(f, runId, { unitCount: 4 }), picture)
+    // Another person, who made nothing, is the first to sign in after the restart.
+    const signIn = async (userId: number) => {
+      f.relogin()
+      f.state.userId = userId
+      await f.inbox.takeOver(userId)
+    }
+    await signIn(8)
+    await f.inbox.chooseFirstRoot(8, path.join(f.base, '另一个人'))
+    const limiter = f.createLimiter()
+    const desk = f.open(limiter)
+    await desk.list(8, f.projectId)
+    await signIn(7)
+    await desk.list(7, f.projectId)
+    expect(limiter.acquire.mock.calls.map(([{ units }]) => units)).toEqual([12])
+    await signIn(8)
+    await desk.list(8, f.projectId)
+    await signIn(7)
+    await desk.generate(7, automatic(f, runId), picture)
+    expect(limiter.acquire.mock.calls.map(([{ units }]) => units)).toEqual([12, 1])
+    expect(f.waits).toEqual([60_000])
+  })
+
   it('takes no turn for the customer, for finished work or for a run that has stopped', async () => {
     const f = await fixture()
     const runId = randomUUID()
@@ -667,6 +711,33 @@ describe('automatic work', () => {
     expect(await desk.generate(7, { ...finished, requestId: randomUUID() }, send)).toMatchObject({ sent: false, request: { phase: 'saved' } })
     expect(send).not.toHaveBeenCalled()
     expect(await desk.generate(7, automatic(f, runId), send)).toMatchObject({ sent: true })
+  })
+
+  it('ends a row of failures with a task that is fetched later, and counts one that cannot be stored', async () => {
+    const f = await fixture()
+    const runId = randomUUID()
+    const fail = async (): Promise<GenerationReply> => ({ kind: 'failed', reason: '内容不符合要求' })
+    const task = async (context: GenerationSendContext): Promise<GenerationReply> => {
+      await context.note({ taskId: 'task-1' })
+      return { kind: 'task' }
+    }
+    const failures = async () => (await f.desk.inspectRun(7, runId))?.consecutiveFailures
+    const [first, second] = [automatic(f, runId), automatic(f, runId)]
+    for (const send of [fail, fail]) await f.desk.generate(7, automatic(f, runId), send)
+    await f.desk.generate(7, first, task)
+    expect(await failures()).toBe(2)
+    await f.desk.recover(7, f.key(first), { task: async () => [mp4] })
+    expect(await failures()).toBe(0)
+    await f.desk.generate(7, automatic(f, runId), fail)
+    // Asked for once more: this success was already counted.
+    await f.desk.recover(7, f.key(first), { task: async () => [mp4] })
+    expect(await failures()).toBe(1)
+    await f.desk.generate(7, second, task)
+    vi.spyOn(results, 'stashGenerationResult').mockRejectedValueOnce(new Error('disk'))
+    await f.desk.recover(7, f.key(second), { task: async () => [mp4] })
+    expect(await failures()).toBe(2)
+    expect(await f.desk.recover(7, f.key(second))).toMatchObject({ phase: 'saved' })
+    expect(await failures()).toBe(2)
   })
 
   it('stops after an hour, keeps what is done, and other runs go on', async () => {
